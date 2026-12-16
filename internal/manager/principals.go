@@ -2338,7 +2338,7 @@ const managerIDHeader = "X-JM-Manager-ID"
 // handleEnroll is POST /api/principals/enroll. No admin key: the Mac proves
 // itself only by its secret on later polls.
 //
-// GET answers {"manager_id": ...} and nothing else. A Mac whose Manager
+// GET answers {"manager_id": ..., "server_version": ...} and nothing else. A Mac whose Manager
 // address changed spelling asks this first and sends its secret only when
 // the ID is the one its enrollment is bound to.
 func (p *principalsAPI) handleEnroll(w http.ResponseWriter, r *http.Request) {

@@ -1438,6 +1438,7 @@ func (a *API) streamJob(w http.ResponseWriter, r *http.Request, id string) {
 
 // handleStatic serves the embedded UI assets.
 func (a *API) handleStatic(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w.Header())
 	path := strings.TrimPrefix(r.URL.Path, "/")
 	if path == "" {
 		path = "index.html"
@@ -1452,7 +1453,6 @@ func (a *API) handleStatic(w http.ResponseWriter, r *http.Request) {
 	// previous RC's CSS or client logic after the container is replaced.
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	setSecurityHeaders(w.Header())
 	switch filepath.Ext(path) {
 	case ".html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

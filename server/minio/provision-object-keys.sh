@@ -293,24 +293,111 @@ ensure_bucket() {
 	echo "[object-keys] zpool: bucket ready"
 }
 
-# managed_rule <ilm json>: sets RULE_ID and RULE_DAYS to this script's rule,
-# the enabled rule that has no filter, no current-version expiry and only a
-# noncurrent-version expiry plus the delete-marker clean-up; a rule with the
-# wanted day count is preferred. Empty RULE_ID = none. Rules an operator made
-# for any other purpose never match. Bash only, no jq: mc prints each rule as
-# {"Expiration":{...},"ID":...,"NoncurrentVersionExpiration":{...},"Status":...}.
+# json_members <json text>: sets MEMBERS to the top-level elements of the
+# object or array that starts the text, each with its whitespace outside
+# strings removed. A character scanner that tracks string and escape state and
+# bracket depth, so commas and braces inside a string or a nested value never
+# split an element. Bash builtins only (the minio image has no jq).
+MEMBERS=()
+json_members() {
+	local s="$1" c cur='' i depth=0 instr=0 esc=0 n
+	n=${#s}
+	MEMBERS=()
+	for ((i = 0; i < n; i++)); do
+		c="${s:i:1}"
+		if ((instr)); then
+			cur+="$c"
+			if ((esc)); then
+				esc=0
+			elif [ "$c" = '\' ]; then
+				esc=1
+			elif [ "$c" = '"' ]; then
+				instr=0
+			fi
+			continue
+		fi
+		case "$c" in
+		'"') instr=1; cur+="$c" ;;
+		'{' | '[')
+			depth=$((depth + 1))
+			((depth == 1)) || cur+="$c" ;;
+		'}' | ']')
+			depth=$((depth - 1))
+			if ((depth <= 0)); then
+				[ -z "$cur" ] || MEMBERS+=("$cur")
+				return 0
+			fi
+			cur+="$c" ;;
+		',')
+			if ((depth == 1)); then
+				MEMBERS+=("$cur")
+				cur=''
+			else
+				cur+="$c"
+			fi ;;
+		[[:space:]]) ;;
+		*) cur+="$c" ;;
+		esac
+	done
+}
+
+# member_value <members-element> <key>: the value of "key":value, or fail.
+member_value() {
+	[[ "$1" == '"'"$2"'":'* ]] || return 1
+	printf '%s' "${1#*:}"
+}
+
+# managed_rule <ilm json>: sets RULE_ID and RULE_DAYS to this script's rule;
+# a rule with the wanted day count is preferred. Empty RULE_ID = none.
+# Matched by allowlist: the rule object holds exactly these four members, in
+# any order, and nothing else, at any depth:
+#   "Expiration":{"ExpiredObjectDeleteMarker":true}
+#   "ID":"<id>"
+#   "NoncurrentVersionExpiration":{"NoncurrentDays":<positive integer>}
+#   "Status":"Enabled"
+# So a rule with a filter, a current-version expiry, a transition, a kept-
+# version count (NewerNoncurrentVersions), an abort-multipart action, or a
+# Disabled status is an operator's and is never matched, edited or spliced.
 RULE_ID='' RULE_DAYS=''
 managed_rule() {
-	local json="$1" chunk id days
-	local -a chunks
+	local json="$1" m v id days exp st nm i j
+	local -a top=() cfg=() rules=() fields=()
 	RULE_ID='' RULE_DAYS=''
-	IFS=$'\x01' read -r -d '' -a chunks <<<"${json//'{"Expiration":'/$'\x01'}" || true
-	for chunk in "${chunks[@]:1}"; do
-		[[ "$chunk" == '{"ExpiredObjectDeleteMarker":true}'* ]] || continue
-		[[ "$chunk" != *'"Filter"'* && "$chunk" != *'"Prefix"'* && "$chunk" != *'"Days":'* && "$chunk" != *'"Date"'* ]] || continue
-		[[ "$chunk" =~ \"Status\":\"Enabled\" ]] || continue
-		[[ "$chunk" =~ \"ID\":\"([^\"]+)\" ]] && id="${BASH_REMATCH[1]}" || continue
-		[[ "$chunk" =~ \"NoncurrentDays\":([0-9]+) ]] && days="${BASH_REMATCH[1]}" || continue
+	# MEMBERS is overwritten by every json_members call, so each level is
+	# copied out first (a plain "${arr[@]}" of an empty array fails under set -u).
+	json_members "$json"
+	if ((${#MEMBERS[@]})); then top=("${MEMBERS[@]}"); fi
+	for ((i = 0; i < ${#top[@]}; i++)); do
+		if v="$(member_value "${top[i]}" config)"; then
+			json_members "$v"
+			if ((${#MEMBERS[@]})); then cfg=("${MEMBERS[@]}"); fi
+		fi
+	done
+	for ((i = 0; i < ${#cfg[@]}; i++)); do
+		if v="$(member_value "${cfg[i]}" Rules)"; then
+			json_members "$v"
+			if ((${#MEMBERS[@]})); then rules=("${MEMBERS[@]}"); fi
+		fi
+	done
+	for ((i = 0; i < ${#rules[@]}; i++)); do
+		json_members "${rules[i]}"
+		fields=()
+		if ((${#MEMBERS[@]})); then fields=("${MEMBERS[@]}"); fi
+		id='' days='' exp=0 st=0 nm=0
+		for ((j = 0; j < ${#fields[@]}; j++)); do
+			m="${fields[j]}"
+			case "$m" in
+			'"Expiration":{"ExpiredObjectDeleteMarker":true}') exp=$((exp + 1)) ;;
+			'"Status":"Enabled"') st=$((st + 1)) ;;
+			'"ID":"'*)
+				if [[ "$m" =~ ^\"ID\":\"([^\"\\]+)\"$ ]]; then id="${BASH_REMATCH[1]}"; fi ;;
+			'"NoncurrentVersionExpiration":{'*)
+				if [[ "$m" =~ ^\"NoncurrentVersionExpiration\":\{\"NoncurrentDays\":([1-9][0-9]*)\}$ ]]; then
+					days="${BASH_REMATCH[1]}" nm=$((nm + 1))
+				fi ;;
+			esac
+		done
+		[ "${#fields[@]}" = 4 ] && [ "$exp" = 1 ] && [ "$st" = 1 ] && [ "$nm" = 1 ] && [ -n "$id" ] || continue
 		if [ -z "$RULE_ID" ] || [ "$days" = "$EXPIRE_DAYS" ]; then
 			RULE_ID="$id" RULE_DAYS="$days"
 		fi

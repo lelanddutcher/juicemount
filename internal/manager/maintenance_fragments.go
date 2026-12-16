@@ -250,6 +250,9 @@ func (e *estimateRunner) get(ctx context.Context, refresh bool, scan func(contex
 	if e.now != nil {
 		now = e.now
 	}
+	if err := ctx.Err(); err != nil { // already gone: start nothing
+		return compactEstimate{}, time.Time{}, false, err
+	}
 	e.mu.Lock()
 	f := e.flight
 	if f == nil {
@@ -266,10 +269,13 @@ func (e *estimateRunner) get(ctx context.Context, refresh bool, scan func(contex
 			est, err := scan(scanCtx)
 			e.mu.Lock()
 			f.est, f.err, f.at = est, err, now()
-			if err == nil {
-				e.cached, e.cachedAt = &est, f.at
-			}
+			// Only the current scan may write the cache. One that every
+			// waiter left was detached (and cancelled): its result, even a
+			// clean one, must not replace a newer scan's.
 			if e.flight == f {
+				if err == nil && scanCtx.Err() == nil {
+					e.cached, e.cachedAt = &est, f.at
+				}
 				e.flight = nil
 			}
 			e.mu.Unlock()
