@@ -11,6 +11,9 @@ extern "C" {
 // Packaging/readiness checks; neither starts or tears down storage.
 int NFSServerUsesServingService(void);
 int NFSServerServiceReady(void);
+// Read-only refinement of the above: 0 = nothing listens on control.sock,
+// 1 = ready, 2 = something answers (other build, busy, or not ready).
+int NFSServerServiceStatus(void);
 int NFSServerAutoStartEligible(void);
 char* NFSServerStart(char* configJSON);
 char* NFSServerStartAutomatic(char* configJSON);

@@ -28,8 +28,8 @@ func LogEvents(e Event) {
 		jmlog.Info("engine helper ready", append(kv, "start_ms", e.Elapsed.Milliseconds())...)
 	case EventLaunch, EventBackoff:
 		jmlog.Debug("engine helper "+e.Kind, kv...)
-	case EventStopped:
-		jmlog.Info("engine helper stopped", kv...)
+	case EventStopped, EventPaused:
+		jmlog.Info("engine helper "+e.Kind, kv...)
 	case EventPersistent, EventRefused:
 		jmlog.Error("engine helper "+e.Kind, kv...)
 	default:

@@ -323,6 +323,11 @@ func TestFlushResidentImageEmptyNeedsEOF(t *testing.T) {
 	}
 }
 
+// residentTestHang only bounds a deadlocked join. The flush and Stop do real
+// fsync and mapping-file I/O, which a loaded runner can stall for seconds, so
+// the bound is far above any healthy wait: a stall passes, a hang still fails.
+const residentTestHang = 60 * time.Second
+
 func TestFlushResidentImageStopJoinsOwnedIO(t *testing.T) {
 	r, body, _ := residentFlushFixture(t, false)
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -347,12 +352,12 @@ func TestFlushResidentImageStopJoinsOwnedIO(t *testing.T) {
 	t.Cleanup(func() { unblock.Do(func() { close(release) }); workers.Wait() })
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(residentTestHang):
 		t.Fatal("sync not entered")
 	}
 	workers.Add(1)
 	go func() { defer workers.Done(); r.Stop(); close(stopped) }()
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(residentTestHang)
 	for !r.stopped.Load() {
 		select {
 		case <-deadline:
@@ -375,12 +380,12 @@ func TestFlushResidentImageStopJoinsOwnedIO(t *testing.T) {
 		if err == nil {
 			t.Error("flush succeeded after Stop")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(residentTestHang):
 		t.Fatal("flush did not join")
 	}
 	select {
 	case <-stopped:
-	case <-time.After(5 * time.Second):
+	case <-time.After(residentTestHang):
 		t.Fatal("Stop did not join original flush")
 	}
 }

@@ -156,7 +156,15 @@ if pgrep -x JuiceMount >/dev/null 2>&1; then
         if pgrep -x JuiceMount >/dev/null 2>&1; then
             warn "still running after ${waited}s — sending SIGKILL"
             pkill -KILL -x JuiceMount 2>/dev/null || true
-            sleep 2
+            # SIGKILL is asynchronous: poll up to 5 s (0.2 s steps) for exit.
+            killed=0
+            while pgrep -x JuiceMount >/dev/null 2>&1 && [ "$killed" -lt 25 ]; do
+                sleep 0.2
+                killed=$((killed + 1))
+            done
+            if pgrep -x JuiceMount >/dev/null 2>&1; then
+                warn "JuiceMount is still running 5s after SIGKILL — continuing, but it may still hold files or mounts."
+            fi
         else
             note "stopped after ${waited}s."
         fi

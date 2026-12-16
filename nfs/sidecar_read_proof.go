@@ -257,7 +257,7 @@ func sidecarSourceMatches(proof *sidecarReadProof, fd *os.File, src metrics.FUSE
 	if proof == nil || fd == nil {
 		return false
 	}
-	bound := fuseStatTimeout
+	bound := fuseStatTimeout()
 	if src == metrics.FUSESrcSidecarWarm {
 		bound = warmOpTimeout()
 	}

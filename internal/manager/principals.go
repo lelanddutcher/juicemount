@@ -644,6 +644,11 @@ type PrincipalStore struct {
 	// The next commit rewrites and re-signals even if it changes nothing
 	// the proxy enforces.
 	proxyDirty bool
+	// reconcileRetryAt, reconcileErr: after a failed reconcile of the reload
+	// request (principals_reconcile.go), no new try until this time, and the
+	// error to report meanwhile.
+	reconcileRetryAt time.Time
+	reconcileErr     error
 	// restrictUnassigned: Macs with no person may not write. On from the
 	// first grant until an admin turns it off (people.go).
 	restrictUnassigned bool
@@ -2690,6 +2695,9 @@ func (a *API) registerH8B(mux routeMux, prefix string, cfg Config) {
 			if c, err := NewRedisLeaseClientAs(metaURL, user, pw); err == nil {
 				la.client = c
 				act.store = c
+				if a.overview != nil {
+					a.overview.probeMode = c.GetMode
+				}
 			} else {
 				log.Printf("manager: lease admin client unavailable: %v", err)
 			}

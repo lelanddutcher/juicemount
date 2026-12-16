@@ -45,6 +45,10 @@ enum AppIsolation {
 
     static func requireValid() throws { _ = try checked.get() }
 
+    /// The validated environment, for the startup contract in AppEntryPoint.
+    /// Reads only the environment and the private root, never user state.
+    static var inspection: Result<Scope?, Error> { checked }
+
     static var active: Scope? {
         switch checked {
         case .success(let scope): return scope

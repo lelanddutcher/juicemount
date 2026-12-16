@@ -77,6 +77,7 @@ ones that steer a kernel mount, and reads its secrets from a private pipe.`,
 type jmEngineVFS struct {
 	v      *vfs.VFS
 	format *meta.Format
+	sid    uint64
 	reg    *prometheus.Registry
 	ro     bool
 }
@@ -84,8 +85,9 @@ type jmEngineVFS struct {
 func (e *jmEngineVFS) VolumeID() string   { return e.format.UUID }
 func (e *jmEngineVFS) VolumeName() string { return e.format.Name }
 
-// SessionID is 0: a read-only engine records no session (step 1).
-func (e *jmEngineVFS) SessionID() uint64 { return 0 }
+// SessionID returns the JuiceFS session ID recorded by metaCli.NewSession
+// (0 for a read-only engine, which creates no session record in baseMeta).
+func (e *jmEngineVFS) SessionID() uint64 { return e.sid }
 func (e *jmEngineVFS) ReadOnly() bool    { return e.ro }
 
 func (e *jmEngineVFS) GetAttr(ctx context.Context, ino uint64) (wire.Attr, syscall.Errno) {
@@ -206,7 +208,7 @@ func jmEngine(c *cli.Context) error {
 	srv := jmengine.New(jmengine.Config{
 		Listener: ul, Token: token, Version: version.Version(),
 		Epoch:  binary.BigEndian.Uint64(eb[:]),
-		Engine: &jmEngineVFS{v: v, format: format, reg: registry, ro: metaConf.ReadOnly},
+		Engine: &jmEngineVFS{v: v, format: format, sid: metaConf.Sid, reg: registry, ro: metaConf.ReadOnly},
 		Logf:   logger.Infof,
 	})
 	srv.NoteMetaOK() // the volume settings just loaded

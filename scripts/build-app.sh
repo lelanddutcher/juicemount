@@ -22,6 +22,8 @@
 # JM_BUILD_NUMBER must exceed every build in the published feed (SUFeedURL,
 # fetched live; JM_PREVIOUS_APPCAST may supply a downloaded copy). JM_APPCAST is
 # refused outside --distribution; only --distribution stamps JMBuildChannel.
+# JM_REQUIRE_ISOLATION=1 (test bundles; needs JM_ADHOC=1 JM_QUICK=1) stamps
+# JMRequireIsolation, so the app and service refuse to start un-isolated.
 
 set -eo pipefail
 
@@ -34,13 +36,31 @@ while [ $# -gt 0 ]; do
         --debug) CONFIG="--debug"; SWIFT_CONFIG="debug" ;;
         --distribution) CONFIG="--distribution"; SWIFT_CONFIG="release"; DISTRIBUTION=1 ;;
         -h|--help)
-            sed -n '1,23p' "$0" | sed 's/^# \?//'
+            sed -n '1,26p' "$0" | sed 's/^# \?//'
             exit 0
             ;;
         *) echo "ERROR: unknown build mode: $1" >&2; exit 2 ;;
     esac
     shift
 done
+
+# JM_REQUIRE_ISOLATION=1 stamps JMRequireIsolation into Info.plist: the bundle
+# then refuses to start (GUI and service) without a valid JM_APP_ISOLATION
+# namespace. Test/acceptance bundles only. It is never combined with
+# --distribution, a Developer ID signature or notarization, so it needs both
+# JM_ADHOC=1 and JM_QUICK=1. Decided before any network or build work.
+REQUIRE_ISOLATION=0
+case "${JM_REQUIRE_ISOLATION:-}" in
+    ""|0) ;;
+    1)
+        if [ "$DISTRIBUTION" = 1 ] || [ "${JM_ADHOC:-}" != 1 ] || [ "${JM_QUICK:-}" != 1 ] || [ "${JM_BUILD_CHANNEL:-}" = distribution ]; then
+            echo "ERROR: JM_REQUIRE_ISOLATION=1 is for ad-hoc test bundles only: it needs JM_ADHOC=1 and JM_QUICK=1 and forbids --distribution" >&2
+            exit 1
+        fi
+        REQUIRE_ISOLATION=1
+        ;;
+    *) echo "ERROR: JM_REQUIRE_ISOLATION must be unset, 0 or 1" >&2; exit 2 ;;
+esac
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 # Resolve an explicit output root before network access or any build write.
@@ -478,6 +498,9 @@ fi
 # Artifact-level channel: verify-build.sh --release refuses anything but
 # "distribution", so a dev bundle cannot pass the shipping gate by accident.
 "$PLISTBUDDY" -c "Add :JMBuildChannel string $JM_BUILD_CHANNEL" "$APP_DIR/Contents/Info.plist"
+if [ "$REQUIRE_ISOLATION" = 1 ]; then
+    "$PLISTBUDDY" -c "Add :JMRequireIsolation bool true" "$APP_DIR/Contents/Info.plist"
+fi
 
 # --- Icon rendering (Phase 3 identity) -------------------------------------
 # Render the state-tinted citrus mark SVGs to menu-bar PNGs and the AppIcon
