@@ -42,9 +42,24 @@ type GenerationReservation struct {
 type generationAnchor struct {
 	LogicalPath string             `json:"logical_path"`
 	Root        generationIdentity `json:"root"`
+	// BootID is the host boot in which Root was last confirmed. Anchors
+	// written before it existed lack it; they are treated as an earlier boot.
+	BootID string `json:"boot_id,omitempty"`
 }
 
-func checkGenerationAnchor(parent, root *os.File, name, logical, rootPath string, created bool) error {
+// checkGenerationAnchor creates (created) or verifies the anchor that binds
+// the generation root to its logical path and directory identity.
+//
+// bootID is the current host boot, or "" for a caller that must not refresh
+// the anchor (explicit recovery of a retained generation, which only exists
+// in the boot that made it). Within the anchor's own boot the path, device and
+// inode must all match. macOS APFS may give the same directory a new st_dev
+// after a reboot (observed on 27.2.1: 16777232 -> 16777229, same path and
+// inode), so in a later boot, or for an anchor without a boot, a changed
+// device alone is accepted when the logical path, path and inode match and
+// the root is on its parent's device (nothing is mounted over it). The anchor
+// is then rewritten atomically with the new device and boot.
+func checkGenerationAnchor(parent, root *os.File, name, logical, rootPath, bootID string, created bool) error {
 	actual, err := generationFileIdentity(root, rootPath)
 	if err != nil {
 		return err
@@ -58,28 +73,11 @@ func checkGenerationAnchor(parent, root *os.File, name, logical, rootPath string
 		return fmt.Errorf("generation anchor unavailable: %w", err)
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || stat.Nlink != 1 || int(stat.Uid) != os.Geteuid() {
+	if err := generationPrivateFile(f); err != nil {
 		return errors.New("generation anchor is not private")
 	}
 	if created {
-		raw, err := json.Marshal(generationAnchor{LogicalPath: logical, Root: actual})
-		if err != nil {
-			return err
-		}
-		if n, err := f.Write(append(raw, '\n')); err != nil {
-			return err
-		} else if n != len(raw)+1 {
-			return io.ErrShortWrite
-		}
-		if err := f.Sync(); err != nil {
-			return err
-		}
-		return parent.Sync()
+		return writeGenerationAnchor(f, parent, generationAnchor{LogicalPath: logical, Root: actual, BootID: bootID})
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 4097))
 	if err != nil {
@@ -92,10 +90,132 @@ func checkGenerationAnchor(parent, root *os.File, name, logical, rootPath string
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		return err
 	}
-	if saved.LogicalPath != logical || saved.Root != actual {
+	if saved.LogicalPath != logical {
 		return errors.New("generation root moved or replaced")
 	}
+	sameBoot := saved.BootID != "" && saved.BootID == bootID
+	if saved.Root == actual {
+		if bootID == "" || sameBoot {
+			return nil
+		}
+		// Confirmed in this boot: record it, so a device change later in
+		// this boot is refused.
+		return replaceGenerationAnchor(parent, name, generationAnchor{LogicalPath: logical, Root: actual, BootID: bootID})
+	}
+	if bootID == "" || sameBoot || saved.Root.Path != actual.Path || saved.Root.Inode != actual.Inode {
+		return errors.New("generation root moved or replaced")
+	}
+	parentDev, err := generationDevice(parent)
+	if err != nil || parentDev != actual.Device {
+		return errors.New("generation root moved or replaced")
+	}
+	log.Printf("generation root %s: device number changed across a reboot (%d -> %d, inode %d); anchor refreshed",
+		rootPath, saved.Root.Device, actual.Device, actual.Inode)
+	return replaceGenerationAnchor(parent, name, generationAnchor{LogicalPath: logical, Root: actual, BootID: bootID})
+}
+
+func generationPrivateFile(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || stat.Nlink != 1 || int(stat.Uid) != os.Geteuid() {
+		return errors.New("not a private regular file")
+	}
 	return nil
+}
+
+func generationDevice(f *os.File) (uint64, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, errors.New("device unavailable")
+	}
+	return uint64(stat.Dev), nil
+}
+
+// writeGenerationAnchor writes a into the empty file f and makes it durable.
+func writeGenerationAnchor(f, parent *os.File, a generationAnchor) error {
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	if n, err := f.Write(append(raw, '\n')); err != nil {
+		return err
+	} else if n != len(raw)+1 {
+		return io.ErrShortWrite
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	return parent.Sync()
+}
+
+// replaceGenerationAnchor atomically replaces name.anchor in parent with a:
+// a private temporary file, fsync, rename over the anchor, parent fsync. A
+// crash leaves the old or the new anchor, never a torn one.
+func replaceGenerationAnchor(parent *os.File, name string, a generationAnchor) error {
+	tmp := name + ".anchor.tmp"
+	if err := unix.Unlinkat(int(parent.Fd()), tmp, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("generation anchor refresh: %w", err)
+	}
+	f, err := privatefile.OpenAt(parent, tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("generation anchor refresh: %w", err)
+	}
+	err = generationPrivateFile(f)
+	if err == nil {
+		err = writeGenerationAnchor(f, parent, a)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = unix.Renameat(int(parent.Fd()), tmp, int(parent.Fd()), name+".anchor")
+	}
+	if err != nil {
+		_ = unix.Unlinkat(int(parent.Fd()), tmp, 0)
+		return fmt.Errorf("generation anchor refresh: %w", err)
+	}
+	return parent.Sync()
+}
+
+// generationAncestryMatches reports whether saved, an ancestry recorded in
+// a generation ledger, still names the directories in actual. In the boot
+// that recorded it every field must match. In an earlier boot (or one not
+// recorded) path and inode must match and the device numbers must map
+// one-to-one from old to new: APFS may renumber st_dev across a reboot
+// (checkGenerationAnchor), but a directory on a different filesystem than
+// its old neighbours is still refused.
+func generationAncestryMatches(saved, actual []generationIdentity, sameBoot bool) bool {
+	if len(saved) != len(actual) {
+		return false
+	}
+	oldToNew, newToOld := map[uint64]uint64{}, map[uint64]uint64{}
+	for i := range saved {
+		s, a := saved[i], actual[i]
+		if sameBoot {
+			if s != a {
+				return false
+			}
+			continue
+		}
+		if s.Path != a.Path || s.Inode != a.Inode {
+			return false
+		}
+		if n, ok := oldToNew[s.Device]; ok && n != a.Device {
+			return false
+		}
+		if o, ok := newToOld[a.Device]; ok && o != s.Device {
+			return false
+		}
+		oldToNew[s.Device], newToOld[a.Device] = a.Device, s.Device
+	}
+	return true
 }
 
 type generationIdentity struct {
@@ -368,7 +488,7 @@ func reserveFUSEGeneration(logical string, digest string, observe func(context.C
 	if err = generationPrivateDir(r.root); err != nil {
 		return nil, err
 	}
-	if err = checkGenerationAnchor(parent, r.root, rootName, logical, rootPath, created); err != nil {
+	if err = checkGenerationAnchor(parent, r.root, rootName, logical, rootPath, snapshot.BootID, created); err != nil {
 		return nil, err
 	}
 	if err = parent.Sync(); err != nil {
@@ -577,13 +697,8 @@ func reserveFUSEGeneration(logical string, digest string, observe func(context.C
 			return nil, fmt.Errorf("generation tombstone path unavailable: %w", inspectErr)
 		}
 		fd.Close()
-		if len(actual) != len(event.Parents) {
+		if !generationAncestryMatches(event.Parents, actual, event.BootID != "" && event.BootID == r.bootID) {
 			return nil, errors.New("generation tombstone ancestry changed")
-		}
-		for i := range actual {
-			if actual[i] != event.Parents[i] {
-				return nil, errors.New("generation tombstone ancestry changed")
-			}
 		}
 	}
 	if highest == ^uint64(0) {
@@ -1145,7 +1260,7 @@ func openRetainedGeneration(spec RetainedGenerationRecovery) (_ *GenerationReser
 	if err = generationPrivateDir(r.root); err != nil {
 		return nil, observedGeneration{}, nil, err
 	}
-	if err = checkGenerationAnchor(parent, r.root, rootName, spec.LogicalPath, rootPath, false); err != nil {
+	if err = checkGenerationAnchor(parent, r.root, rootName, spec.LogicalPath, rootPath, "", false); err != nil {
 		return nil, observedGeneration{}, nil, err
 	}
 	r.lock, err = privatefile.OpenAt(r.root, "ledger.lock", os.O_RDWR, 0)
