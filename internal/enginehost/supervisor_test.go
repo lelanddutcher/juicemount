@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -42,15 +44,71 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-type fakeEngine struct{}
+type fakeEngine struct {
+	blockInode uint64
+}
 
 func (fakeEngine) VolumeID() string   { return "vol-uuid" }
 func (fakeEngine) VolumeName() string { return "vol" }
 func (fakeEngine) SessionID() uint64  { return 0 }
 func (fakeEngine) ReadOnly() bool     { return true }
 func (fakeEngine) Metrics() string    { return "" }
-func (fakeEngine) GetAttr(_ context.Context, ino uint64) (wire.Attr, syscall.Errno) {
+func (f fakeEngine) GetAttr(ctx context.Context, ino uint64) (wire.Attr, syscall.Errno) {
+	if f.blockInode != 0 && ino == f.blockInode {
+		<-ctx.Done()
+		return wire.Attr{}, syscall.ETIMEDOUT
+	}
 	return wire.Attr{Inode: ino, Size: 11}, 0
+}
+
+func fakeHelperPingEBUSY(ul *net.UnixListener, start *os.File) int {
+	appGone := make(chan struct{})
+	go func() { _, _ = io.Copy(io.Discard, start); close(appGone) }()
+	go func() {
+		<-appGone
+		_ = ul.Close()
+	}()
+	for {
+		c, err := ul.AcceptUnix()
+		if err != nil {
+			return 0
+		}
+		go func(conn *net.UnixConn) {
+			defer conn.Close()
+			req, err := wire.ReadRequest(conn)
+			if err != nil || req.Op != wire.OpHello {
+				return
+			}
+			body, _ := json.Marshal(wire.HelloReply{
+				ProtoMajor: wire.ProtoMajor, ProtoMinor: wire.ProtoMinor,
+				JuiceFSVersion: "test-ok", VolumeID: "vol-uuid", VolumeName: "vol",
+				Epoch: 77, PID: os.Getpid(), ReadOnly: true,
+			})
+			if wire.WriteReply(conn, wire.Reply{Body: body}) != nil {
+				return
+			}
+			for {
+				req, err := wire.ReadRequest(conn)
+				if err != nil {
+					return
+				}
+				switch req.Op {
+				case wire.OpPing:
+					if wire.WriteReply(conn, wire.Reply{Status: uint32(syscall.EBUSY)}) != nil {
+						return
+					}
+				case wire.OpShutdown:
+					_ = wire.WriteReply(conn, wire.Reply{})
+					_ = ul.Close()
+					return
+				default:
+					if wire.WriteReply(conn, wire.Reply{Status: uint32(syscall.ENOSYS)}) != nil {
+						return
+					}
+				}
+			}
+		}(c)
+	}
 }
 
 func fakeHelper(mode string) int {
@@ -78,7 +136,12 @@ func fakeHelper(mode string) int {
 	if err != nil {
 		return 6
 	}
-	cfg := jmengine.Config{Listener: ln.(*net.UnixListener), Token: token, Engine: fakeEngine{}, Version: "test-ok"}
+	ul := ln.(*net.UnixListener)
+	if mode == "ping-ebusy" {
+		return fakeHelperPingEBUSY(ul, start)
+	}
+	eng := fakeEngine{}
+	cfg := jmengine.Config{Listener: ul, Token: token, Engine: eng, Version: "test-ok"}
 	var eb [8]byte
 	_, _ = rand.Read(eb[:])
 	cfg.Epoch = binary.BigEndian.Uint64(eb[:]) | 1
@@ -87,6 +150,17 @@ func fakeHelper(mode string) int {
 		cfg.Version = "test-bad"
 	case "proto":
 		cfg.ProtoMajor = wire.ProtoMajor + 1
+	case "busy-bulk":
+		cfg.Engine = fakeEngine{blockInode: 999}
+		cfg.ClassCaps = map[wire.Class]int{wire.ClassBulk: 260}
+	case "spawn-grandchild":
+		if gcFile := os.Getenv("JM_ENGINEHOST_GRANDCHILD_FILE"); gcFile != "" {
+			gc := exec.Command("sleep", "60")
+			if err := gc.Start(); err != nil {
+				return 7
+			}
+			_ = os.WriteFile(gcFile, []byte(strconv.Itoa(gc.Process.Pid)), 0o600)
+		}
 	}
 	srv := jmengine.New(cfg)
 	go srv.Serve()
@@ -95,6 +169,10 @@ func fakeHelper(mode string) int {
 	if mode == "ignore-shutdown" {
 		signal.Ignore(syscall.SIGHUP)
 		select {} // only a signal ends it
+	}
+	if mode == "spawn-grandchild" {
+		signal.Ignore(syscall.SIGHUP, syscall.SIGTERM)
+		select {} // only SIGKILL ends it
 	}
 	select {
 	case <-srv.ShutdownRequested():
@@ -117,7 +195,11 @@ func dialAsOther(path, token string) int {
 }
 
 func fakeApp() int {
-	s := New(fakeConfig("ok", nil))
+	cfg := fakeConfig("ok", nil)
+	if base := os.Getenv("JM_ENGINEHOST_SOCKBASE"); base != "" {
+		cfg.SocketBase = base
+	}
+	s := New(cfg)
 	s.Start()
 	st, err := s.WaitReady(context.Background())
 	if err != nil {
@@ -125,6 +207,20 @@ func fakeApp() int {
 	}
 	fmt.Println(st.PID)
 	select {}
+}
+
+func shortTestSocketBase(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if len(dir)+SocketLeafMaxLen <= MaxSocketPath {
+		return dir
+	}
+	d, err := os.MkdirTemp("/tmp", "jme-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(d) })
+	return d
 }
 
 func fakeConfig(mode string, events func(Event)) Config {
@@ -180,6 +276,9 @@ func (r *recorder) waitFor(t *testing.T, kind string, n int, within time.Duratio
 
 func startSupervisor(t *testing.T, cfg Config) *Supervisor {
 	t.Helper()
+	if cfg.SocketBase == "" {
+		cfg.SocketBase = shortTestSocketBase(t)
+	}
 	s := New(cfg)
 	s.Start()
 	t.Cleanup(func() { s.Stop() })
@@ -482,7 +581,11 @@ func runSelf(t *testing.T, cred *syscall.Credential, env ...string) (string, err
 // The app is killed: the pipe closes and the helper exits by itself.
 func TestHelperExitsWhenAppKilled(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = []string{"JM_ENGINEHOST_APP=1", "PATH=" + os.Getenv("PATH")}
+	cmd.Env = []string{
+		"JM_ENGINEHOST_APP=1",
+		"JM_ENGINEHOST_SOCKBASE=" + shortTestSocketBase(t),
+		"PATH=" + os.Getenv("PATH"),
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -530,4 +633,249 @@ func TestSocketPathBound(t *testing.T) {
 	if _, err := s.launch(); err == nil || !strings.Contains(err.Error(), "socket path") {
 		t.Fatalf("long socket path: %v", err)
 	}
+}
+
+func TestDefaultSocketBaseNotInTempDir(t *testing.T) {
+	base, err := DefaultSocketBase()
+	if err != nil {
+		t.Fatalf("DefaultSocketBase: %v", err)
+	}
+	tmp := filepath.Clean(os.TempDir())
+	rel, err := filepath.Rel(tmp, filepath.Clean(base))
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		t.Fatalf("DefaultSocketBase %q is inside os.TempDir() %q", base, tmp)
+	}
+	if len(base)+SocketLeafMaxLen > MaxSocketPath {
+		t.Fatalf("DefaultSocketBase %q + leaf (%d) exceeds MaxSocketPath (%d)", base, len(base)+SocketLeafMaxLen, MaxSocketPath)
+	}
+}
+
+func TestBusyHelper256PlusBulkPingNoRestart(t *testing.T) {
+	const bulkInFlight = 260
+	rec := &recorder{}
+	cfg := fakeConfig("busy-bulk", rec.add)
+	cfg.PingInterval = 50 * time.Millisecond
+	cfg.PingTimeout = 500 * time.Millisecond
+	s := startSupervisor(t, cfg)
+	st := waitReady(t, s, 10*time.Second)
+
+	s.mu.Lock()
+	sock, token := s.cur.sock, append([]byte(nil), s.cur.client.token...)
+	s.mu.Unlock()
+
+	// Hold 260 blocked ClassBulk requests in flight on the helper simultaneously.
+	body, _ := json.Marshal(wire.GetAttrRequest{Inode: 999})
+	conns := make([]net.Conn, 0, bulkInFlight)
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	for i := 0; i < bulkInFlight; i++ {
+		c, _, err := dialHello(sock, token, wire.ProtoMajor, time.Now().Add(5*time.Second))
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		conns = append(conns, c)
+		if err := wire.WriteRequest(c, wire.Request{Op: wire.OpGetAttr, Class: wire.ClassBulk, DeadlineMs: 30000, Body: body}); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+
+	cl := s.Client()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p, err := cl.Ping(time.Second)
+		if err != nil {
+			t.Fatalf("ping while busy: %v", err)
+		}
+		if p.InFlight >= bulkInFlight {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/%d bulk requests in flight", p.InFlight, bulkInFlight)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Keep all 260 blocked across several supervisor ping intervals.
+	time.Sleep(300 * time.Millisecond)
+
+	// Control/meta requests still complete in < 100 ms.
+	t0 := time.Now()
+	if p, err := cl.Ping(time.Second); err != nil || p.Epoch != st.Epoch || time.Since(t0) > 100*time.Millisecond {
+		t.Fatalf("ping under 260 bulk in-flight: %+v err=%v elapsed=%s", p, err, time.Since(t0))
+	}
+	t1 := time.Now()
+	if a, err := cl.GetAttr(1, time.Second); err != nil || a.Size != 11 || time.Since(t1) > 100*time.Millisecond {
+		t.Fatalf("getattr under 260 bulk in-flight: %+v err=%v elapsed=%s", a, err, time.Since(t1))
+	}
+
+	cur := s.Status()
+	if cur.PID != st.PID || cur.Epoch != st.Epoch || cur.Restarts != 0 {
+		t.Fatalf("busy helper restarted: %+v (was %+v)", cur, st)
+	}
+	if rec.count(EventPingMiss) != 0 || rec.count(EventUnresponsive) != 0 {
+		t.Fatalf("unexpected ping misses (%d) or unresponsive (%d)", rec.count(EventPingMiss), rec.count(EventUnresponsive))
+	}
+}
+
+func TestSupervisorTreatsPingEBUSYAsAlive(t *testing.T) {
+	rec := &recorder{}
+	cfg := fakeConfig("ping-ebusy", rec.add)
+	cfg.PingInterval = 40 * time.Millisecond
+	cfg.MissLimit = 3
+	s := startSupervisor(t, cfg)
+	st := waitReady(t, s, 10*time.Second)
+
+	// Wait across > 6 ping intervals: EBUSY must not count as a miss or trigger tight retries.
+	time.Sleep(300 * time.Millisecond)
+
+	cur := s.Status()
+	if cur.PID != st.PID || cur.Restarts != 0 {
+		t.Fatalf("helper answering EBUSY to ping was restarted: %+v (was %+v)", cur, st)
+	}
+	if rec.count(EventPingMiss) != 0 || rec.count(EventUnresponsive) != 0 {
+		t.Fatalf("EBUSY ping counted as miss (%d) or unresponsive (%d)", rec.count(EventPingMiss), rec.count(EventUnresponsive))
+	}
+}
+
+func TestClientPerClassLanesBulkSaturatedControlFast(t *testing.T) {
+	s := startSupervisor(t, fakeConfig("busy-bulk", nil))
+	waitReady(t, s, 10*time.Second)
+	cl := s.Client()
+
+	bulkLimit := DefaultClassLimits()[wire.ClassBulk]
+	errCh := make(chan error, bulkLimit)
+	for i := 0; i < bulkLimit; i++ {
+		go func() {
+			_, err := cl.Call(wire.ClassBulk, wire.OpGetAttr, wire.GetAttrRequest{Inode: 999}, 5*time.Second)
+			errCh <- err
+		}()
+	}
+	// Wait until all ClassBulk slots are occupied on the helper.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		p, err := cl.Ping(time.Second)
+		if err != nil {
+			t.Fatalf("ping: %v", err)
+		}
+		if p.InFlight >= int64(bulkLimit) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("bulk calls did not occupy %d slots (in_flight=%d)", bulkLimit, p.InFlight)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Next bulk call must fail fast with EBUSY from the client semaphore.
+	t0 := time.Now()
+	_, err := cl.Call(wire.ClassBulk, wire.OpGetAttr, wire.GetAttrRequest{Inode: 1}, 5*time.Second)
+	if !errors.Is(err, syscall.EBUSY) || time.Since(t0) > 100*time.Millisecond {
+		t.Fatalf("overflow bulk call: err=%v elapsed=%s, want fast EBUSY", err, time.Since(t0))
+	}
+
+	// Control, meta, and read lanes must complete in < 100 ms.
+	t1 := time.Now()
+	if _, err := cl.Stats(time.Second); err != nil || time.Since(t1) > 100*time.Millisecond {
+		t.Fatalf("ctl stats under saturated bulk: err=%v elapsed=%s", err, time.Since(t1))
+	}
+	t2 := time.Now()
+	if a, err := cl.GetAttr(1, time.Second); err != nil || a.Size != 11 || time.Since(t2) > 100*time.Millisecond {
+		t.Fatalf("meta getattr under saturated bulk: attr=%+v err=%v elapsed=%s", a, err, time.Since(t2))
+	}
+	t3 := time.Now()
+	if _, err := cl.Call(wire.ClassRead, wire.OpGetAttr, wire.GetAttrRequest{Inode: 1}, time.Second); err != nil || time.Since(t3) > 100*time.Millisecond {
+		t.Fatalf("read class under saturated bulk: err=%v elapsed=%s", err, time.Since(t3))
+	}
+
+	// Stop cancels the helper and unblocks the background bulk goroutines cleanly.
+	s.Stop()
+	for i := 0; i < bulkLimit; i++ {
+		select {
+		case <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("blocked bulk goroutine did not exit after stop")
+		}
+	}
+}
+
+func TestAllowGatePausesAndNotifyResumes(t *testing.T) {
+	var allowed atomic.Bool
+	rec := &recorder{}
+	cfg := fakeConfig("ok", rec.add)
+	cfg.Allow = allowed.Load
+	cfg.AllowPollInterval = 10 * time.Second // only NotifyAllowed can wake promptly
+	cfg.Backoff = []time.Duration{20 * time.Millisecond}
+	s := startSupervisor(t, cfg)
+
+	// While disallowed, supervisor stays paused with zero launches.
+	rec.waitFor(t, EventPaused, 1, 2*time.Second)
+	time.Sleep(200 * time.Millisecond)
+	if n := rec.count(EventLaunch); n != 0 {
+		t.Fatalf("launched %d times while Allow()==false, want 0", n)
+	}
+	if st := s.Status(); st.State != StatePaused {
+		t.Fatalf("state %q while disallowed, want paused", st.State)
+	}
+
+	// Flip to allowed and notify: must wake and become ready promptly.
+	allowed.Store(true)
+	t0 := time.Now()
+	s.NotifyAllowed()
+	first := waitReady(t, s, 3*time.Second)
+	if time.Since(t0) > 3*time.Second {
+		t.Fatalf("resume took %s", time.Since(t0))
+	}
+
+	// Disallow again and kill the helper: respawn loop must halt (0 respawns).
+	allowed.Store(false)
+	_ = syscall.Kill(first.PID, syscall.SIGKILL)
+	rec.waitFor(t, EventPaused, 2, 3*time.Second)
+	launchesBefore := rec.count(EventLaunch)
+	time.Sleep(200 * time.Millisecond)
+	if n := rec.count(EventLaunch); n != launchesBefore {
+		t.Fatalf("respawned %d times while Allow()==false, want 0", n-launchesBefore)
+	}
+
+	// Flip back to allowed and notify: resumes promptly.
+	allowed.Store(true)
+	s.NotifyAllowed()
+	rec.waitFor(t, EventReady, 2, 3*time.Second)
+}
+
+func TestProcessGroupTeardownKillsGrandchild(t *testing.T) {
+	gcFile := filepath.Join(t.TempDir(), "gc.pid")
+	cfg := fakeConfig("spawn-grandchild", nil)
+	cfg.Env = append(cfg.Env, "JM_ENGINEHOST_GRANDCHILD_FILE="+gcFile)
+	cfg.StopBound = 200 * time.Millisecond
+	s := startSupervisor(t, cfg)
+	st := waitReady(t, s, 10*time.Second)
+
+	// Wait for grandchild PID file.
+	var gcPID int
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if b, err := os.ReadFile(gcFile); err == nil {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && p > 0 {
+				gcPID = p
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("grandchild PID not recorded")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !alive(gcPID) {
+		t.Fatalf("grandchild %d not alive before stop", gcPID)
+	}
+
+	how, _ := s.Stop()
+	if how != "kill" {
+		t.Fatalf("stopped by %q, want kill", how)
+	}
+	waitGone(t, st.PID, 2*time.Second)
+	waitGone(t, gcPID, 2*time.Second)
 }
