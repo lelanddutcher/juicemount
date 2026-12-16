@@ -160,6 +160,7 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 		return nil
 	}
 
+	checkedAt := time.Now()
 	v, err := p.side.Do(p.cfg.VolumeDB, strArgs("INFO", "server")...)
 	if err != nil {
 		p.fenceDirty.Store(true)
@@ -177,20 +178,20 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 		// Minimal/fake test server that does not implement INFO server.
 		p.fenceDirty.Store(false)
 		p.fenceBlocked.Store(false)
-		p.fenceCheckedAt = time.Now()
+		p.fenceCheckedAt = checkedAt
 		return nil
 	}
 	runID := parseInfoRunID(string(v.Str))
 	if runID == "" {
 		p.fenceDirty.Store(false)
 		p.fenceBlocked.Store(false)
-		p.fenceCheckedAt = time.Now()
+		p.fenceCheckedAt = checkedAt
 		return nil
 	}
 
 	if p.fencedRunID == runID && !p.fenceBlocked.Load() {
 		p.fenceDirty.Store(false)
-		p.fenceCheckedAt = time.Now()
+		p.fenceCheckedAt = checkedAt
 		return nil
 	}
 
@@ -211,7 +212,7 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 		if strings.HasPrefix(strings.ToUpper(rerr.Error()), "READONLY") {
 			p.fenceDirty.Store(false)
 			p.fenceBlocked.Store(false)
-			p.fenceCheckedAt = time.Now()
+			p.fenceCheckedAt = checkedAt
 			p.Logf("respproxy: crash fence: redis is read-only; skipping write: %v", rerr)
 			return nil
 		}
@@ -232,26 +233,26 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 		// Do not cache fencedRunID so the fence arms as soon as the DB is formatted.
 		p.fenceDirty.Store(false)
 		p.fenceBlocked.Store(false)
-		p.fenceCheckedAt = time.Now()
+		p.fenceCheckedAt = checkedAt
 		return nil
 	case "init":
 		p.fencedRunID = runID
 		p.fenceDirty.Store(false)
 		p.fenceBlocked.Store(false)
-		p.fenceCheckedAt = time.Now()
+		p.fenceCheckedAt = checkedAt
 		p.Logf("respproxy: crash fence: recorded initial Redis run_id %s", runID)
 		return nil
 	case "match":
 		p.fencedRunID = runID
 		p.fenceDirty.Store(false)
 		p.fenceBlocked.Store(false)
-		p.fenceCheckedAt = time.Now()
+		p.fenceCheckedAt = checkedAt
 		return nil
 	case "fenced":
 		p.fencedRunID = runID
 		p.fenceDirty.Store(false)
 		p.fenceBlocked.Store(false)
-		p.fenceCheckedAt = time.Now()
+		p.fenceCheckedAt = checkedAt
 		p.Logf("respproxy: crash fence: Redis run_id changed to %s; bumped %d existing counter(s) by +%d",
 			runID, bumped, CrashFenceIDMargin)
 		return nil
@@ -262,22 +263,19 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 	}
 }
 
-// isIDAllocatorIncr reports whether u increments one of the crash-fenced
-// JuiceFS allocator counters (nextchunk, nextinode, nextsession). Admin
-// SET/DEL repairs are intentionally excluded so operators can fix a corrupt
-// counter while allocations remain fenced closed.
-func isIDAllocatorIncr(u *Unit) bool {
-	if u.Kind != UnitBare || len(u.Cmds) != 1 {
-		return false
-	}
-	name := u.Cmds[0].Info.Name
-	if name != "INCR" && name != "INCRBY" {
-		return false
-	}
+// allocatesIDCounter reports whether any command in u (bare or inside MULTI)
+// advances one of the crash-fenced JuiceFS allocator counters (nextchunk,
+// nextinode, nextsession) with a positive net delta (INCR, INCRBY, or
+// DECRBY -N, matching guard.go's counterDelta). Admin SET/DEL repairs are
+// intentionally excluded so operators can fix a corrupt counter while
+// allocations remain fenced closed.
+func allocatesIDCounter(u *Unit) bool {
 	for _, w := range u.Writes {
 		switch w.Key.Shape {
 		case "nextchunk", "nextinode", "nextsession":
-			return true
+			if d, ok := counterDelta(u.Cmds[w.Cmd]); ok && d > 0 {
+				return true
+			}
 		}
 	}
 	return false

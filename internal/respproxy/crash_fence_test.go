@@ -439,10 +439,31 @@ func TestCrashFenceLive(t *testing.T) {
 	if got := rdb.Get(ctx, LastRunIDKey).Val(); got != "prior-before-corrupt" {
 		t.Fatalf("corrupt nextinode updated LastRunIDKey prematurely: %q", got)
 	}
-	// While corrupt/blocked, Mac ID allocation fails closed with PROXY_FENCED.
+	// While corrupt/blocked, Mac ID allocation fails closed with PROXY_FENCED
+	// for both INCRBY and negative-delta DECRBY (H1), and bg MULTI/EXEC
+	// allocations on nextinode also fail closed (L1).
 	macCorrupt := tpCorrupt.raw(t)
 	macCorrupt.login("mac1")
-	mustDeny(t, macCorrupt.do("INCRBY", "nextchunk", "4096"), ReasonProxyFenced, "alloc while crash fence blocked")
+	mustDeny(t, macCorrupt.do("INCRBY", "nextchunk", "4096"), ReasonProxyFenced, "INCRBY nextchunk while crash fence blocked")
+	mustDeny(t, macCorrupt.do("DECRBY", "nextchunk", "-4096"), ReasonProxyFenced, "DECRBY nextchunk -4096 while crash fence blocked")
+	mustDeny(t, macCorrupt.do("DECRBY", "nextinode", "-1024"), ReasonProxyFenced, "DECRBY nextinode -1024 while crash fence blocked")
+	mustDeny(t, macCorrupt.do("DECRBY", "nextsession", "-1"), ReasonProxyFenced, "DECRBY nextsession -1 while crash fence blocked")
+
+	bgCorrupt := tpCorrupt.raw(t)
+	bgCorrupt.login("bg1")
+	mustOK(t, bgCorrupt.do("MULTI"), "bg MULTI")
+	mustOK(t, bgCorrupt.do("INCRBY", "nextinode", "1024"), "bg queued INCRBY nextinode")
+	mustDeny(t, bgCorrupt.do("EXEC"), ReasonProxyFenced, "bg MULTI/EXEC INCRBY nextinode while crash fence blocked")
+	mustOK(t, bgCorrupt.do("MULTI"), "bg MULTI decrby")
+	mustOK(t, bgCorrupt.do("DECRBY", "nextinode", "-1"), "bg queued DECRBY nextinode")
+	mustDeny(t, bgCorrupt.do("EXEC"), ReasonProxyFenced, "bg MULTI/EXEC DECRBY nextinode while crash fence blocked")
+
+	if got, err := rdb.Get(ctx, "nextchunk").Int64(); err != nil || got != 4096 {
+		t.Fatalf("blocked DECRBY mutated nextchunk: got %d (%v), want 4096", got, err)
+	}
+	if got, err := rdb.Get(ctx, "nextsession").Int64(); err != nil || got != 9 {
+		t.Fatalf("blocked DECRBY mutated nextsession: got %d (%v), want 9", got, err)
+	}
 	// Admin can repair the corrupt counter via SET, after which allocation fences cleanly.
 	adminCorrupt := tpCorrupt.raw(t)
 	adminCorrupt.login("admin1")

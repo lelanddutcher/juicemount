@@ -1505,7 +1505,7 @@ func (c *conn) gateBare(args [][]byte, info Command) error {
 	u := c.newUnit(UnitBare, cmds)
 	d, v, effects := c.decide(u)
 	done := v.Done
-	if d == nil && isIDAllocatorIncr(u) {
+	if d == nil && allocatesIDCounter(u) {
 		if err := c.p.ensureCrashFenceForAlloc(); err != nil {
 			d = &Denial{Reason: ReasonProxyFenced, Detail: "crash fence not established: " + err.Error()}
 			c.p.Stats.recordDecision(DecDeny, d, *c.principal, u)
@@ -1635,7 +1635,7 @@ func (c *conn) exec() error {
 		d, v, effects = c.decide(u)
 	}
 	done := v.Done
-	if d == nil && isIDAllocatorIncr(u) {
+	if d == nil && allocatesIDCounter(u) {
 		if err := c.p.ensureCrashFenceForAlloc(); err != nil {
 			d = &Denial{Reason: ReasonProxyFenced, Detail: "crash fence not established: " + err.Error()}
 			c.p.Stats.recordDecision(DecDeny, d, *c.principal, u)
