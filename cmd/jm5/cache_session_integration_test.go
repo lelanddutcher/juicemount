@@ -48,10 +48,14 @@ func TestCLICacheSessionIntegrationQualificationAndStop(t *testing.T) {
 	t.Cleanup(rc.Stop)
 	// Match CLI's constructor order: owner first, actual Session publishes
 	// initial false through owner, then Session is installed on the owner.
+	cacheOpts, err := redisurl.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	o := serve.NewCacheNetworkOwner(nil, rc)
 	s, err := cache.NewSession(cache.SessionConfig{
 		Store: store, LogicalURL: raw, Selection: []string{"", "", ""},
-		Options: rc.RawDB().Options(), StateDir: t.TempDir(),
+		Options: cacheOpts, StateDir: t.TempDir(),
 		VerifyReader: func(*cache.Reader) error { return cache.ErrReaderUnavailable },
 		OnQualified:  o.QualificationChanged,
 	})

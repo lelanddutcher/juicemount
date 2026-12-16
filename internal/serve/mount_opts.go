@@ -24,7 +24,7 @@ import (
 // remote labs run jm5 with --no-mount and talk to the NFS TCP port directly.
 // JM_NFS_ACREG="min,max", JM_NFS_ACDIR="min,max", and JM_NFS_LEGACY_ACTIMEO=1
 // preserve bridge's field overrides.
-func NFSMountOpts(port string, _ netprofile.LinkClass, _ bool) string {
+func NFSMountOpts(port string) string {
 	acreg := "acregmin=1,acregmax=3"
 	if v := os.Getenv("JM_NFS_ACREG"); v != "" {
 		if lo, hi, ok := parseACRegWindow(v); ok {

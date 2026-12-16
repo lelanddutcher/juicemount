@@ -25,7 +25,6 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/manager"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
-	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	"github.com/lelanddutcher/juicemount/internal/nfscustody"
 	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 	"github.com/lelanddutcher/juicemount/internal/serve"
@@ -106,8 +105,12 @@ func main() {
 	}
 
 	var cacheSizeMB int64
-	if v, err := strconv.ParseInt(strings.TrimSpace(*cacheSize), 10, 64); err == nil && v > 0 {
-		cacheSizeMB = v
+	if raw := strings.TrimSpace(*cacheSize); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err != nil || v <= 0 {
+			jmlog.Warn("invalid --cache-size ignored; using juicefs default", "raw", *cacheSize)
+		} else {
+			cacheSizeMB = v
+		}
 	}
 
 	var spoolMaxBytes int64
@@ -156,7 +159,6 @@ func main() {
 		DBPath:              *dbPath,
 		MountPoint:          *mountPoint,
 		FUSEPath:            *fusePath,
-		CacheDir:            strings.TrimSpace(os.Getenv("JM_CACHE_DIR")),
 		CacheSizeMB:         cacheSizeMB,
 		FreeSpaceRatio:      serve.DefaultFreeSpaceRatio,
 		NFSListenAddr:       *listenAddr,
@@ -322,7 +324,7 @@ func mountNFSWithProvisioning(addr, exportPath, mountPoint, metadataPath string,
 		MountPath: mountPoint, Source: source, Endpoint: addr,
 		ExportPath: exportPath, MetadataPath: metadataPath,
 	}
-	opts := serve.NFSMountOpts(port, netprofile.Default().Class(), false)
+	opts := serve.NFSMountOpts(port)
 	cliNFSMu.Lock()
 	if cliNFSStopping || cliNFSCustody != nil {
 		cliNFSMu.Unlock()

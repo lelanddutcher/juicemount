@@ -6,6 +6,7 @@ package serve
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -39,7 +40,7 @@ type Config struct {
 	DBPath          string // defaults to filepath.Join(DataDir, "metadata.db")
 	MountPoint      string // user-visible NFS mount point
 	FUSEPath        string // logical FUSE path (generation path replaces it)
-	CacheDir        string // JuiceFS block cache dir ("" = juicefs default)
+	FUSECacheDir    string // JuiceFS --cache-dir base (NOT JM_CACHE_DIR per-UUID dir; "" = juicefs default)
 	CacheSizeMB     int64  // 0 = juicefs default
 	FreeSpaceRatio  string // "" becomes DefaultFreeSpaceRatio ("0.01")
 	NFSListenAddr   string // defaults to "127.0.0.1:11049"
@@ -50,7 +51,6 @@ type Config struct {
 	MinIOURL        string // object-store liveness URL for HealthMonitor
 
 	// Policies.
-	ReadOnly            bool
 	SpoolEnabled        bool
 	SpoolDir            string // "" = platform default
 	SpoolMaxBytes       int64  // 0 = auto-size to free disk
@@ -86,6 +86,37 @@ func ValidateReplacementRecovery(enabled, spoolConfigured bool) error {
 	return nil
 }
 
+// validFreeSpaceRatio accepts only plain non-negative ASCII decimals in [0, 1),
+// rejecting NaN, Inf, signs ("-0"), underscores ("0.0_1"), hex ("0x1p-4"), and
+// scientific notation before forwarding to juicefs --free-space-ratio.
+func validFreeSpaceRatio(s string) bool {
+	if s == "" {
+		return false
+	}
+	dotSeen := false
+	digitsBefore := 0
+	digitsAfter := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			if dotSeen {
+				digitsAfter++
+			} else {
+				digitsBefore++
+			}
+		} else if c == '.' && !dotSeen {
+			dotSeen = true
+		} else {
+			return false
+		}
+	}
+	if digitsBefore == 0 || (dotSeen && digitsAfter == 0) {
+		return false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	return err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v < 1
+}
+
 // Normalize applies canonical defaults and rejects unusable configurations.
 // FreeSpaceRatio is always populated with "0.01" when blank so no host inherits
 // JuiceFS's 0.10 eviction floor.
@@ -93,8 +124,8 @@ func (c *Config) Normalize() error {
 	if c.FreeSpaceRatio == "" {
 		c.FreeSpaceRatio = DefaultFreeSpaceRatio
 	}
-	if v, err := strconv.ParseFloat(c.FreeSpaceRatio, 64); err != nil || v < 0 || v >= 1 {
-		return fmt.Errorf("serve: invalid free space ratio %q (want 0 <= ratio < 1)", c.FreeSpaceRatio)
+	if !validFreeSpaceRatio(c.FreeSpaceRatio) {
+		return fmt.Errorf("serve: invalid free space ratio %q (want plain decimal 0 <= ratio < 1)", c.FreeSpaceRatio)
 	}
 	if c.BootSyncTimeout <= 0 {
 		c.BootSyncTimeout = DefaultBootSyncTimeout

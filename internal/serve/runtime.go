@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -38,12 +39,13 @@ const (
 
 // Runtime is one live, assembled JuiceMount client stack.
 type Runtime struct {
-	cfg      Config
-	hooks    Hooks
-	cleanup  StartupCleanup
-	stopMu   sync.Mutex
-	stage    int
-	stopping atomic.Bool
+	cfg          Config
+	hooks        Hooks
+	cleanup      StartupCleanup
+	stopMu       sync.Mutex
+	stage        int
+	partialStart bool
+	stopping     atomic.Bool
 
 	store        *metadata.Store
 	rc           *metadata.RedisClient
@@ -62,6 +64,9 @@ type Runtime struct {
 	metricsSrv   *metrics.Server
 	engineShadow *enginehost.Supervisor
 	candidates   chan metadata.CacheCandidate
+
+	// Test seam for deterministic rollback-incomplete coverage.
+	rollbackFUSEHook func() error
 }
 
 func (r *Runtime) Config() Config                     { return r.cfg }
@@ -112,6 +117,19 @@ func OpenCheckedStore(path string) (*metadata.Store, error) {
 		return nil, fmt.Errorf("inspect spool publication before serving: %w", err)
 	}
 	return store, nil
+}
+
+// unfinishedSpoolRows counts undrained spool_entries and pending_symlinks
+// matching bridge/cbridge.go's startupUnfinishedSpoolRows.
+func unfinishedSpoolRows(db *sql.DB) (int, error) {
+	var files, symlinks int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM spool_entries WHERE drain_state != ?`, metadata.DrainDone).Scan(&files); err != nil {
+		return 0, err
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pending_symlinks`).Scan(&symlinks); err != nil {
+		return 0, err
+	}
+	return files + symlinks, nil
 }
 
 // FailStartup retires the listener, quiesces clients, stops the handler, and
@@ -191,6 +209,21 @@ func PrepareServerShutdown(srv *jmnfs.Server, deadline time.Duration) bool {
 	return srv.QuiesceClients(deadline)
 }
 
+func buildFUSEConfig(cfg Config, juiceFSBin, routeAddr string) health.FUSEConfig {
+	return health.FUSEConfig{
+		RedisURL:        cfg.RedisURL,
+		MountPoint:      cfg.FUSEPath,
+		JuiceFSBin:      juiceFSBin,
+		BucketOverride:  cfg.BucketOverride,
+		CacheDir:        cfg.FUSECacheDir,
+		CacheSize:       cacheSizeArg(cfg.CacheSizeMB),
+		FreeSpaceRatio:  cfg.FreeSpaceRatio,
+		FUSEMetricsAddr: cfg.FUSEMetricsAddr,
+		RouteTarget:     routeAddr,
+		ObjectKey:       health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
+	}
+}
+
 func retryCleanup(ctx context.Context, attempt func() error) error {
 	for {
 		err := attempt()
@@ -207,19 +240,51 @@ func retryCleanup(ctx context.Context, attempt func() error) error {
 }
 
 // Start assembles and starts every JuiceMount client subsystem in canonical
-// order. Partial startup failures unwind every acquired dependency cleanly.
+// order. When startup fails and teardown completes, Start returns (nil, err).
+// If ctx expires while teardown is still incomplete (errors.Is(err,
+// ErrCleanupIncomplete)), Start returns (r, err) so the caller retains custody
+// of the live dependencies and can retry r.Stop until settled.
 func Start(ctx context.Context, cfg Config, hooks Hooks) (*Runtime, error) {
 	if err := cfg.Normalize(); err != nil {
 		return nil, err
 	}
 	r := &Runtime{cfg: cfg, hooks: hooks, candidates: make(chan metadata.CacheCandidate, 16)}
-	store, err := OpenCheckedStore(cfg.DBPath)
+	return startRuntime(ctx, r)
+}
+
+func startRuntime(ctx context.Context, r *Runtime) (*Runtime, error) {
+	store, err := OpenCheckedStore(r.cfg.DBPath)
 	if err != nil {
 		return nil, fmt.Errorf("open metadata store: %w", err)
 	}
 	r.store = store
 	r.cleanup.Add(func() { _ = store.Close() })
+
+	// Parity with bridge/cbridge.go: even if spool is disabled, unfinished
+	// entries from a prior run must force spool recovery on before SyncOnce so
+	// reconciliation never prunes undrained LocalOnly rows.
+	unfinished, err := unfinishedSpoolRows(store.DB())
+	if err != nil {
+		return nil, r.cleanup.Fail(fmt.Errorf("inspect unfinished spool entries: %w", err))
+	}
+	if !r.cfg.SpoolEnabled && unfinished > 0 {
+		jmlog.Warn("spool disabled but unfinished entries exist — enabling spool for recovery before serving",
+			"unfinished_files", unfinished)
+		r.cfg.SpoolEnabled = true
+		if r.cfg.SpoolDir == "" {
+			if envDir := os.Getenv("JM_SPOOL_DIR"); envDir != "" {
+				r.cfg.SpoolDir = envDir
+			} else {
+				r.cfg.SpoolDir = defaultSpoolDir()
+			}
+		}
+	}
+
 	if err := r.assemble(ctx); err != nil {
+		if errors.Is(err, ErrCleanupIncomplete) {
+			r.partialStart = true
+			return r, err
+		}
 		return nil, err
 	}
 	return r, nil
@@ -277,26 +342,29 @@ func (r *Runtime) assemble(ctx context.Context) error {
 	if err != nil {
 		return r.cleanup.Fail(fmt.Errorf("bind cache session: %w", err))
 	}
+	// Clear process singletons AFTER cacheSession.Stop() and cacheNet.Stop()
+	// finish (LIFO) so Stop callbacks cannot leave autoOffline latched true.
+	r.cleanup.Add(func() { pin.SetAutoOffline(false, "") })
 	r.cleanup.Add(r.cacheSession.Stop)
 	r.cacheNet.SetSession(r.cacheSession)
 	r.cleanup.Add(r.cacheNet.Stop)
 
 	routeAddr, _, _ := metadata.ParseRedisURL(cfg.RedisURL)
 	if !cfg.NoFUSE {
-		r.fuseMgr, err = health.NewGenerationFUSEManager(health.FUSEConfig{
-			RedisURL: cfg.RedisURL, MountPoint: cfg.FUSEPath, JuiceFSBin: juiceFSBin,
-			BucketOverride: cfg.BucketOverride, CacheDir: cfg.CacheDir,
-			CacheSize: cacheSizeArg(cfg.CacheSizeMB), FreeSpaceRatio: cfg.FreeSpaceRatio,
-			FUSEMetricsAddr: cfg.FUSEMetricsAddr, RouteTarget: routeAddr,
-			ObjectKey: health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
-		})
+		r.fuseMgr, err = health.NewGenerationFUSEManager(buildFUSEConfig(*cfg, juiceFSBin, routeAddr))
 		if err != nil {
 			return r.cleanup.Fail(fmt.Errorf("reserve FUSE generation: %w", err))
 		}
 		cfg.FUSEPath = r.fuseMgr.MountPoint()
+		pin.SetBlockCacheMetricsAddr(r.fuseMgr.EffectiveMetricsAddr())
+		r.cleanup.Add(func() { pin.SetBlockCacheMetricsAddr("") })
+	} else if cfg.FUSEMetricsAddr != "" {
+		pin.SetBlockCacheMetricsAddr(cfg.FUSEMetricsAddr)
+		r.cleanup.Add(func() { pin.SetBlockCacheMetricsAddr("") })
 	}
 
 	pin.SetFUSEIdentityPath(cfg.FUSEPath)
+	r.cleanup.Add(func() { pin.SetFUSEIdentityPath("") })
 	r.srv = jmnfs.NewServer(jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName}, r.store)
 	h := r.srv.Handler()
 	h.SetBoundCacheSession(r.cacheSession, rc, cachePaths)
@@ -380,6 +448,9 @@ func (r *Runtime) prepareFUSE() error {
 }
 
 func (r *Runtime) rollbackFUSE() error {
+	if r.rollbackFUSEHook != nil {
+		return r.rollbackFUSEHook()
+	}
 	if r.fuseMgr != nil {
 		if result := r.fuseMgr.Stop(); !result.Complete() {
 			return fmt.Errorf("FUSE: %s", result.String())
@@ -444,6 +515,9 @@ func (r *Runtime) bootSync(ctx context.Context) {
 		jmlog.Warn("cache backend qualification unavailable; serving local mirror", "error", err)
 	}
 	cancel()
+	// Lift automatic offline synchronously before opening the NFS listener so
+	// a healthy qualified boot never serves a 1-second false-offline window.
+	r.cacheNet.RecoverIfSafe(r.cfg.FUSEPath)
 	jmlog.Info("initial metadata sync starting")
 	start := time.Now()
 	if err := r.rc.SyncOnce(); err != nil {
@@ -664,9 +738,21 @@ func genericHealthSnapshot(st health.HealthStatus, _ bool) metrics.HealthSnapsho
 	}}
 }
 
+func resetProcessSingletons() {
+	metadata.SetClassSignals(nil, nil)
+	metrics.Default().SetHealthProvider(nil)
+	metrics.Default().SetBackendProvider(nil)
+	metrics.Default().SetNetworkProvider(nil)
+	jmlibnfs.SetObserver(nil)
+	pin.SetBlockCacheMetricsAddr("")
+	pin.SetFUSEIdentityPath("")
+	pin.SetAutoOffline(false, "")
+}
+
 // Stop performs ordered, resumable teardown: quiesce NFS, stop handler/drainer,
 // stop leases/helpers/FUSE, then stop monitors, metrics, cache session, Redis,
-// and SQLite. Returns ErrCleanupIncomplete if a stage cannot prove completion.
+// reset process singletons, and close SQLite. Also safely completes teardown on
+// a partially-started Runtime returned with ErrCleanupIncomplete from Start.
 func (r *Runtime) Stop(ctx context.Context) error {
 	r.stopMu.Lock()
 	defer r.stopMu.Unlock()
@@ -684,6 +770,9 @@ func (r *Runtime) Stop(ctx context.Context) error {
 
 var stopStages = []func(*Runtime) error{
 	func(r *Runtime) error {
+		if r.srv == nil {
+			return nil
+		}
 		if !PrepareServerShutdown(r.srv, 7*time.Second) {
 			return errors.Join(ErrCleanupIncomplete, errors.New("NFS clients still active"))
 		}
@@ -697,16 +786,14 @@ var stopStages = []func(*Runtime) error{
 			r.leases.Stop()
 		}
 		enginehost.StopShadow(r.engineShadow)
-		if r.hooks.BeforeBackendStop != nil {
+		if !r.partialStart && r.hooks.BeforeBackendStop != nil {
 			r.hooks.BeforeBackendStop()
 		}
 		return nil
 	},
 	func(r *Runtime) error {
-		if r.fuseMgr != nil {
-			if result := r.fuseMgr.Stop(); !result.Complete() {
-				return errors.Join(ErrCleanupIncomplete, fmt.Errorf("FUSE: %s", result.String()))
-			}
+		if err := r.rollbackFUSE(); err != nil {
+			return errors.Join(ErrCleanupIncomplete, err)
 		}
 		return nil
 	},
@@ -720,16 +807,29 @@ var stopStages = []func(*Runtime) error{
 		if r.monitor != nil {
 			r.monitor.Stop()
 		}
-		r.cacheNet.Stop()
+		if r.partialStart {
+			_ = r.cleanup.Fail(nil)
+			r.cacheHandler.Store(nil)
+			resetProcessSingletons()
+			return nil
+		}
+		if r.cacheNet != nil {
+			r.cacheNet.Stop()
+		}
 		r.cacheHandler.Store(nil)
-		r.srv.Handler().SidecarPersistStop()
-		r.cacheSession.Stop()
-		r.rc.Stop()
-		metadata.SetClassSignals(nil, nil)
-		metrics.Default().SetHealthProvider(nil)
-		metrics.Default().SetBackendProvider(nil)
-		metrics.Default().SetNetworkProvider(nil)
-		_ = r.store.Close()
+		if r.srv != nil {
+			r.srv.Handler().SidecarPersistStop()
+		}
+		if r.cacheSession != nil {
+			r.cacheSession.Stop()
+		}
+		if r.rc != nil {
+			r.rc.Stop()
+		}
+		resetProcessSingletons()
+		if r.store != nil {
+			_ = r.store.Close()
+		}
 		return nil
 	},
 }
