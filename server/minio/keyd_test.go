@@ -136,9 +136,9 @@ func (r *keydRig) desired(body string) {
 	}
 }
 
-func (r *keydRig) run(env ...string) (string, error) {
+func (r *keydRig) runArgs(args []string, env ...string) (string, error) {
 	r.t.Helper()
-	cmd := exec.Command(keydBash(r.t), "keyd.sh")
+	cmd := exec.Command(keydBash(r.t), append([]string{"keyd.sh"}, args...)...)
 	cmd.Env = append([]string{
 		"PATH=/usr/bin:/bin", "TMPDIR=" + r.state, "MC=" + filepath.Join(r.state, "mc"),
 		"FAKE_MC_STATE=" + r.state, "JM_OBJ_PER_MAC_SERVER=1", "JM_KEYD_ONCE=1",
@@ -147,6 +147,11 @@ func (r *keydRig) run(env ...string) (string, error) {
 	}, env...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+func (r *keydRig) run(env ...string) (string, error) {
+	r.t.Helper()
+	return r.runArgs(nil, env...)
 }
 
 func (r *keydRig) mustRun(env ...string) string {
@@ -886,10 +891,12 @@ func TestKeydSwitchIsStrictAndSeparateFromManager(t *testing.T) {
 // carried between cycles in one process (the parse cache, the hold) is
 // exercised.
 type keydLoop struct {
-	r    *keydRig
-	cmd  *exec.Cmd
-	out  *keydOutput
-	done chan error
+	r       *keydRig
+	cmd     *exec.Cmd
+	out     *keydOutput
+	done    chan error
+	exited  chan struct{}
+	waitErr error
 }
 
 // keydOutput collects keyd's output. exec copies it from a pipe on its own
@@ -914,8 +921,9 @@ func (o *keydOutput) String() string {
 
 func (r *keydRig) startLoop(env ...string) *keydLoop {
 	r.t.Helper()
-	l := &keydLoop{r: r, out: &keydOutput{}, done: make(chan error, 1)}
+	l := &keydLoop{r: r, out: &keydOutput{}, done: make(chan error, 1), exited: make(chan struct{})}
 	l.cmd = exec.Command(keydBash(r.t), "keyd.sh")
+	l.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	l.cmd.Stdout, l.cmd.Stderr = l.out, l.out
 	l.cmd.Env = append([]string{
 		"PATH=/usr/bin:/bin", "TMPDIR=" + r.state, "MC=" + filepath.Join(r.state, "mc"),
@@ -926,11 +934,28 @@ func (r *keydRig) startLoop(env ...string) *keydLoop {
 	if err := l.cmd.Start(); err != nil {
 		r.t.Fatal(err)
 	}
-	go func() { l.done <- l.cmd.Wait() }()
+	go func() {
+		err := l.cmd.Wait()
+		l.waitErr = err
+		l.done <- err
+		close(l.exited)
+	}()
+	// Registered after newKeydRig's t.TempDir() calls, so LIFO cleanup stops
+	// and waits for keyd and its process group before TempDir runs RemoveAll.
 	r.t.Cleanup(func() {
-		if l.cmd.ProcessState == nil {
-			_ = l.cmd.Process.Kill()
+		pid := l.cmd.Process.Pid
+		select {
+		case <-l.exited:
+		default:
+			_ = syscall.Kill(-pid, syscall.SIGTERM)
+			select {
+			case <-l.exited:
+			case <-time.After(3 * time.Second):
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				<-l.exited
+			}
 		}
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	})
 	return l
 }
@@ -967,17 +992,17 @@ func (l *keydLoop) stop(limit time.Duration) time.Duration {
 		l.r.t.Fatal(err)
 	}
 	select {
-	case err := <-l.done:
-		if err != nil {
-			l.r.t.Fatalf("keyd exit: %v\n%s", err, l.out.String())
+	case <-l.exited:
+		if l.waitErr != nil {
+			l.r.t.Fatalf("keyd exit: %v\n%s", l.waitErr, l.out.String())
 		}
 	case <-time.After(limit):
 		// Record what keyd was doing before the kill: whether the TERM is
 		// pending, blocked or ignored, where it sleeps, and its children.
 		state := keydProcState(l.cmd.Process.Pid)
-		_ = l.cmd.Process.Kill()
+		_ = syscall.Kill(-l.cmd.Process.Pid, syscall.SIGKILL)
 		select {
-		case <-l.done: // exec has copied all output
+		case <-l.exited: // exec has copied all output
 		case <-time.After(limit):
 		}
 		// keyd starts every cycle with svcacct ls. New cycles after the TERM
@@ -1630,4 +1655,154 @@ func TestKeydInfoCostBoundedPerCycle(t *testing.T) {
 		return ok && k.Parent == "jm-gc"
 	})
 	l.stop(10 * time.Second)
+}
+
+func TestKeydBreakGlassRevokeSingleAndPrefix(t *testing.T) {
+	r := newKeydRig(t)
+	mac1g1 := macName(1, 1)
+	mac1g2 := macName(1, 2)
+	mac2g1 := macName(2, 1)
+	r.key(mac1g1, "jm-macs")
+	r.key(mac1g2, "jm-macs")
+	r.key(mac2g1, "jm-macs")
+	r.key("jm-client", "jm-client")
+	r.key("jm-gc", "jm-gc")
+
+	// Break-glass revoke must work even when desired.json is corrupt and JM_OBJ_PER_MAC_SERVER=0.
+	r.desired(`{corrupt json`)
+
+	// Exact generation revoke removes only that generation.
+	out, err := r.runArgs([]string{"--revoke", mac1g1}, "JM_OBJ_PER_MAC_SERVER=0")
+	if err != nil {
+		t.Fatalf("--revoke exact failed: %v\n%s", err, out)
+	}
+	if r.exists(mac1g1) || !r.exists(mac1g2) || !r.exists(mac2g1) {
+		t.Fatalf("--revoke exact wrong state: g1=%v g2=%v mac2=%v\n%s", r.exists(mac1g1), r.exists(mac1g2), r.exists(mac2g1), out)
+	}
+	if strings.Contains(out, keyadminSecret) {
+		t.Fatalf("--revoke leaked keyadmin secret in output")
+	}
+
+	// Prefix revoke removes all remaining generations for that Mac, without touching others.
+	r.key(macName(1, 3), "jm-macs")
+	prefix := strings.TrimSuffix(mac1g2, "-2")
+	out, err = r.runArgs([]string{"--revoke", prefix}, "JM_OBJ_PER_MAC_SERVER=0", "JM_OBJKEYS_DIR="+filepath.Join(r.state, "nonexistent-dir"))
+	if err != nil {
+		t.Fatalf("--revoke prefix failed: %v\n%s", err, out)
+	}
+	if r.exists(mac1g2) || r.exists(macName(1, 3)) {
+		t.Fatalf("--revoke prefix left keys behind:\n%s", out)
+	}
+	if !r.exists(mac2g1) || !r.exists("jm-client") || !r.exists("jm-gc") {
+		t.Fatalf("--revoke prefix touched unrelated accounts:\n%s", out)
+	}
+	if !strings.Contains(out, "removed 2 key(s)") {
+		t.Fatalf("--revoke prefix summary missing count:\n%s", out)
+	}
+}
+
+func TestKeydBreakGlassRevokeAllRequiresYesAndScopesToManagedMacs(t *testing.T) {
+	r := newKeydRig(t)
+	k1, k2 := macName(1, 1), macName(2, 1)
+	r.key(k1, "jm-macs")
+	r.key(k2, "jm-macs")
+	r.key("manual-admin-key", "jm-macs") // unmanaged name under jm-macs
+	r.key("jm-client", "jm-client")
+	r.key("jm-gc", "jm-gc")
+
+	// Without --yes: refused before calling mc.
+	out, err := r.runArgs([]string{"--revoke-all"})
+	if err == nil {
+		t.Fatalf("--revoke-all without --yes unexpectedly succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "--yes") {
+		t.Fatalf("--revoke-all without --yes error unclear:\n%s", out)
+	}
+	if len(r.calls("rm")) != 0 || len(r.calls("ls")) != 0 {
+		t.Fatalf("--revoke-all without --yes touched mc: %s", r.argv())
+	}
+	if !r.exists(k1) || !r.exists(k2) {
+		t.Fatalf("--revoke-all without --yes deleted keys")
+	}
+
+	// With --yes and absent JM_OBJKEYS_DIR: removes all managed jm-macs keys only.
+	out, err = r.runArgs([]string{"--revoke-all", "--yes"}, "JM_OBJ_PER_MAC_SERVER=0", "JM_OBJKEYS_DIR="+filepath.Join(r.state, "missing-dir"))
+	if err != nil {
+		t.Fatalf("--revoke-all --yes failed: %v\n%s", err, out)
+	}
+	if r.exists(k1) || r.exists(k2) {
+		t.Fatalf("--revoke-all --yes left managed Mac keys behind:\n%s", out)
+	}
+	if !r.exists("manual-admin-key") || !r.exists("jm-client") || !r.exists("jm-gc") {
+		t.Fatalf("--revoke-all --yes touched unmanaged or non-jm-macs keys:\n%s", out)
+	}
+	if !strings.Contains(out, "removed 2 key(s)") {
+		t.Fatalf("--revoke-all --yes summary missing count:\n%s", out)
+	}
+	if strings.Contains(out, keyadminSecret) {
+		t.Fatalf("--revoke-all --yes leaked keyadmin secret")
+	}
+}
+
+func TestKeydBreakGlassRefusesInvalidNamesForeignParentsAndForeignEnv(t *testing.T) {
+	// Invalid target names and CLI flag errors are refused before calling mc.
+	badArgs := [][]string{
+		{"--revoke"},
+		{"--revoke", "jm-client"},
+		{"--revoke", "jm-gc"},
+		{"--revoke", "juicemount"},
+		{"--revoke", "mac-short"},
+		{"--revoke", "mac-4f1c2a9e7b01-0"},
+		{"--revoke", "*"},
+		{"--revoke", macName(1, 1), "--yes"},
+		{"--yes"},
+		{"--revoke", macName(1, 1), "--revoke-all", "--yes"},
+		{"--bogus-flag"},
+	}
+	for _, args := range badArgs {
+		r := newKeydRig(t)
+		r.key(macName(1, 1), "jm-macs")
+		out, err := r.runArgs(args)
+		if err == nil {
+			t.Fatalf("args %v unexpectedly succeeded:\n%s", args, out)
+		}
+		if len(r.calls("rm")) != 0 {
+			t.Fatalf("args %v called svcacct rm: %s", args, r.argv())
+		}
+	}
+
+	// Foreign parent key (even if named like a Mac key) is refused.
+	r := newKeydRig(t)
+	foreign := macName(9, 1)
+	r.key(foreign, "jm-gc")
+	if err := os.WriteFile(filepath.Join(r.state, "parent."+foreign), []byte("jm-gc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.runArgs([]string{"--revoke", foreign})
+	if err == nil {
+		t.Fatalf("--revoke foreign-parent key unexpectedly succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "REFUSED") || !r.exists(foreign) || len(r.calls("rm")) != 0 {
+		t.Fatalf("--revoke did not refuse foreign-parent key:\n%s", out)
+	}
+
+	// Same foreign-parent refusal under --revoke-all --yes.
+	out, err = r.runArgs([]string{"--revoke-all", "--yes"})
+	if err == nil {
+		t.Fatalf("--revoke-all --yes with foreign-parent key unexpectedly succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "REFUSED") || !r.exists(foreign) || len(r.calls("rm")) != 0 {
+		t.Fatalf("--revoke-all --yes did not refuse foreign-parent key:\n%s", out)
+	}
+
+	// Fail-closed env checks still refuse foreign credentials in break-glass mode.
+	for _, v := range []string{"MINIO_ROOT_PASSWORD=rootpass", "JM_OBJ_GC_SECRET_KEY=gcsecret", "JM_OBJ_CLIENT_SECRET_KEY=clientsecret"} {
+		r := newKeydRig(t)
+		k := macName(1, 1)
+		r.key(k, "jm-macs")
+		out, err := r.runArgs([]string{"--revoke", k}, v)
+		if err == nil || !r.exists(k) || len(r.calls("rm")) != 0 {
+			t.Fatalf("--revoke with %s was not refused: err=%v\n%s", v, err, out)
+		}
+	}
 }

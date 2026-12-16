@@ -120,9 +120,11 @@ type Proxy struct {
 	// inodeOwners is Guard.inodes; inodeMark caches InodeMarkKey once read
 	// (it is set once and never changes).
 	inodeOwners *redisRanges
-	inodeMarkMu sync.Mutex
-	inodeMarkV  uint64
-	inodeMarkOK bool
+	inodeMarkMu  sync.Mutex
+	inodeMarkV   uint64
+	inodeMarkOK  bool
+	crashFenceMu sync.Mutex
+	fencedRunID  string // last Redis run_id durably recorded in VolumeDB
 
 	mu           sync.Mutex
 	preAuth      map[string]*ipGate // client IP -> unauthenticated connections
@@ -298,6 +300,9 @@ func (p *Proxy) Start() error {
 		p.bgwg.Add(1)
 		go p.renewLoop()
 	}
+	if !p.fenced() {
+		p.checkCrashFence()
+	}
 	p.bgwg.Add(1)
 	go func() {
 		defer p.bgwg.Done()
@@ -309,6 +314,9 @@ func (p *Proxy) Start() error {
 				return
 			case <-t.C:
 				p.pollMode()
+				if !p.fenced() {
+					p.checkCrashFence()
+				}
 			}
 		}
 	}()

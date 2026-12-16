@@ -68,3 +68,39 @@ func TestManagerBuildTagsDropCGOMetadataEngines(t *testing.T) {
 		}
 	}
 }
+
+func TestManagerImageVerifiesHeadscaleChecksums(t *testing.T) {
+	src, err := os.ReadFile("Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	const (
+		amd64SHA = "8dc183758024ed7095cf610fedea0790233613c71353bc8be2715d82ba29b92c"
+		arm64SHA = "ecf0099f9aa1efb56e7c74718342a493f7d44a840626a2877ca526e675040f4e"
+	)
+	for _, want := range []string{
+		"amd64) sum=" + amd64SHA,
+		"arm64) sum=" + arm64SHA,
+		`echo "$sum  /usr/local/bin/headscale" | sha256sum -c -`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("Dockerfile must verify Headscale SHA-256: missing %q", want)
+		}
+	}
+	verifyIdx := strings.Index(s, "sha256sum -c -")
+	chmodIdx := strings.Index(s, "chmod +x /usr/local/bin/headscale")
+	if verifyIdx < 0 || chmodIdx < 0 || verifyIdx > chmodIdx {
+		t.Fatalf("Dockerfile must run sha256sum -c - before chmod +x /usr/local/bin/headscale")
+	}
+
+	// Dockerfile.binary-only inherits /usr/local/bin/headscale from BASE_IMAGE
+	// and must not introduce an unverified Headscale download.
+	binOnly, err := os.ReadFile("Dockerfile.binary-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(binOnly), "github.com/juanfont/headscale") {
+		t.Fatalf("Dockerfile.binary-only must not download Headscale without checksum verification")
+	}
+}
