@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -225,4 +226,170 @@ func exportRPC(t *testing.T, conn net.Conn, program, proc uint32, opaque []byte)
 		t.Fatalf("unexpected RPC reply header: %x", reply)
 	}
 	return reply[24:]
+}
+
+func TestExportIdentityDisplayNameAndSanitization(t *testing.T) {
+	store, err := metadata.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	validCases := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{name: "volume-name", cfg: Config{VolumeName: "zpool-dev"}, want: "zpool-dev"},
+		{name: "volume-name-with-space", cfg: Config{VolumeName: "Studio Media"}, want: "Studio Media"},
+		{name: "trimmed-volume-name", cfg: Config{VolumeName: "  Studio Media  "}, want: "Studio Media"},
+		{name: "cafe-nfc", cfg: Config{VolumeName: "Caf\u00e9"}, want: "Caf\u00e9"},
+		{name: "cafe-nfd", cfg: Config{VolumeName: "Cafe\u0301"}, want: "Cafe\u0301"},
+		{name: "colon-sanitized", cfg: Config{VolumeName: "Edit:2026"}, want: "Edit-2026"},
+		{name: "comma-sanitized", cfg: Config{VolumeName: "a,b"}, want: "a-b"},
+		{name: "semicolon-sanitized", cfg: Config{VolumeName: "a;b"}, want: "a-b"},
+		{name: "at-sanitized", cfg: Config{VolumeName: "a@b"}, want: "a-b"},
+		{name: "percent-sanitized", cfg: Config{VolumeName: "a%20b"}, want: "a-20b"},
+		{name: "bidi-rlo-stripped", cfg: Config{VolumeName: "\u202Eevil"}, want: "evil"},
+		{name: "traversal-sanitized", cfg: Config{VolumeName: "../etc"}, want: "etc"},
+		{name: "slash-sanitized", cfg: Config{VolumeName: "a/b"}, want: "a-b"},
+		{name: "backslash-sanitized", cfg: Config{VolumeName: `a\b`}, want: "a-b"},
+		{name: "nul-sanitized", cfg: Config{VolumeName: "vol\x00name"}, want: "vol-name"},
+		{name: "newline-sanitized", cfg: Config{VolumeName: "vol\nname"}, want: "vol-name"},
+		{name: "fallback-mountpoint-base", cfg: Config{MountPoint: "/Volumes/zpool-dev"}, want: "zpool-dev"},
+		{name: "fallback-mountpoint-trailing-slash", cfg: Config{MountPoint: "/Volumes/Studio Media/"}, want: "Studio Media"},
+		{name: "whitespace-volume-falls-back-to-mountpoint", cfg: Config{VolumeName: "   ", MountPoint: "/Volumes/zpool-dev"}, want: "zpool-dev"},
+		{name: "slashes-volume-falls-back-to-mountpoint", cfg: Config{VolumeName: "///", MountPoint: "/Volumes/zpool-dev"}, want: "zpool-dev"},
+		{name: "dotdot-volume-falls-back-to-mountpoint", cfg: Config{VolumeName: "..", MountPoint: "/Volumes/zpool-dev"}, want: "zpool-dev"},
+		{name: "zwsp-volume-falls-back-to-mountpoint", cfg: Config{VolumeName: "\u200B", MountPoint: "/Volumes/zpool-dev"}, want: "zpool-dev"},
+		{name: "volume-overrides-mountpoint", cfg: Config{VolumeName: "Studio Media", MountPoint: "/Users/alice/mnt"}, want: "Studio Media"},
+		{name: "overlong-ascii-capped-64", cfg: Config{VolumeName: strings.Repeat("a", 80)}, want: strings.Repeat("a", 64)},
+		{name: "overlong-utf8-nfc-boundary", cfg: Config{VolumeName: strings.Repeat("a", 63) + "\u00e9"}, want: strings.Repeat("a", 63)},
+		{name: "overlong-utf8-nfd-boundary", cfg: Config{VolumeName: strings.Repeat("a", 63) + "e\u0301"}, want: strings.Repeat("a", 63)},
+		{name: "overlong-trims-trailing-space", cfg: Config{VolumeName: strings.Repeat("a", 60) + "    " + "extra"}, want: strings.Repeat("a", 60)},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(tc.cfg, store)
+			defer srv.Handler().StopHandler()
+			got := srv.ExportPath()
+			if !strings.HasPrefix(got, "/jm-") {
+				t.Fatalf("ExportPath() = %q, missing /jm- prefix", got)
+			}
+			wantSuffix := "/" + tc.want
+			if !strings.HasSuffix(got, wantSuffix) || len(got) != 36+len(wantSuffix) {
+				t.Fatalf("ExportPath() = %q, want /jm-<32-hex>%s", got, wantSuffix)
+			}
+			if !utf8.ValidString(got) || len(tc.want) > maxExportDisplayNameBytes {
+				t.Fatalf("ExportPath() = %q is invalid UTF-8 or over cap", got)
+			}
+		})
+	}
+
+	fallbackBareCases := []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "empty", cfg: Config{}},
+		{name: "whitespace-only", cfg: Config{VolumeName: "   "}},
+		{name: "dot", cfg: Config{VolumeName: "."}},
+		{name: "dotdot", cfg: Config{VolumeName: ".."}},
+		{name: "slashes-only", cfg: Config{VolumeName: "///"}},
+		{name: "zwsp-only", cfg: Config{VolumeName: "\u200B"}},
+		{name: "bidi-only", cfg: Config{VolumeName: "\u202E"}},
+		{name: "control-only", cfg: Config{VolumeName: "\x00\n\r\t\x7f"}},
+		{name: "invalid-utf8", cfg: Config{VolumeName: "bad\xffname"}},
+		{name: "root-mountpoint", cfg: Config{MountPoint: "/"}},
+		{name: "dots-and-spaces-only", cfg: Config{VolumeName: "." + strings.Repeat(" ", 64) + "."}},
+	}
+	for _, tc := range fallbackBareCases {
+		t.Run("bare-"+tc.name, func(t *testing.T) {
+			srv := NewServer(tc.cfg, store)
+			defer srv.Handler().StopHandler()
+			got := srv.ExportPath()
+			if !strings.HasPrefix(got, "/jm-") || len(got) != 36 || strings.Count(got, "/") != 1 {
+				t.Fatalf("ExportPath() = %q, want bare /jm-<32-hex>", got)
+			}
+		})
+	}
+
+	t.Run("invalid-internal-display-name-fails-closed", func(t *testing.T) {
+		id := newExportIdentity(strings.NewReader("0123456789abcdef"))
+		id.displayName = "../evil"
+		h := &JuiceMountHandler{export: id}
+		srv := &Server{handler: h, config: Config{ListenAddr: "127.0.0.1:0"}}
+		if srv.ExportPath() != "" {
+			t.Fatalf("invalid displayName published export %q", srv.ExportPath())
+		}
+		if err := srv.Start(); err == nil {
+			t.Fatal("invalid displayName published listener")
+		}
+		status, fs, _ := h.Mount(nil, nil, nfslib.MountRequest{Dirpath: []byte("/jm-30313233343536373839616263646566/../evil")})
+		if status == nfslib.MountStatusOk || fs != nil {
+			t.Fatal("invalid displayName accepted MOUNT")
+		}
+	})
+}
+
+func TestExportIdentityNamedEncodedRPC(t *testing.T) {
+	h := NewHandler(nil, "", WithExportName("Studio Media"))
+	defer h.StopHandler()
+	other := NewHandler(nil, "", WithExportName("Studio Media"))
+	defer other.StopHandler()
+
+	export := h.ExportPath()
+	bare := export[:36]
+	if !strings.HasSuffix(export, "/Studio Media") {
+		t.Fatalf("ExportPath() = %q, want /Studio Media suffix", export)
+	}
+
+	server := nfslib.NewManagedServer(h)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+	if err != nil {
+		_ = listener.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = conn.Close()
+		_ = listener.Close()
+		if !server.Quiesce(time.Second) {
+			t.Error("RPC server did not quiesce")
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("Serve did not return")
+		}
+	})
+
+	for name, path := range map[string]string{
+		"exact":          export,
+		"bare-token":     bare,
+		"wrong-name":     bare + "/Other",
+		"trailing-slash": export + "/",
+		"other-server":   other.ExportPath(),
+		"root":           "/",
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := exportRPC(t, conn, 100005, 1, []byte(path))
+			status := binary.BigEndian.Uint32(body)
+			if name == "exact" {
+				if status != 0 {
+					t.Fatalf("exact named MOUNT denied: %d", status)
+				}
+				handle, err := xdr.ReadOpaque(bytes.NewReader(body[4:]))
+				if err != nil || !bytes.Equal(handle, h.ToHandle(nil, nil)) {
+					t.Fatalf("root handle mismatch: %x %v", handle, err)
+				}
+			} else if status != uint32(nfslib.MountStatusErrAcces) || len(body) != 4 {
+				t.Fatalf("denied MOUNT for %q must emit status only: %x", path, body)
+			}
+		})
+	}
 }

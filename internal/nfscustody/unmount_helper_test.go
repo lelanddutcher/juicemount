@@ -51,6 +51,7 @@ type fakeUnmountd struct {
 	retires     []retireCall
 	leases      []*fakeLease
 	registerErr error
+	registerFn  func(attempt int, rr client.RegisterRequest) error
 	retireState string // final state to report; "" = RETIRED
 	retireErr   error
 	onRetire    func(retireCall)
@@ -81,7 +82,12 @@ func (f *fakeUnmountd) Register(_ context.Context, rr client.RegisterRequest) (U
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.registers = append(f.registers, rr)
-	if f.registerErr != nil {
+	attempt := len(f.registers)
+	if f.registerFn != nil {
+		if err := f.registerFn(attempt, rr); err != nil {
+			return nil, err
+		}
+	} else if f.registerErr != nil {
 		return nil, f.registerErr
 	}
 	l := &fakeLease{op: rr.OpID, lost: make(chan struct{})}
@@ -221,6 +227,247 @@ func TestNFSRegisterFailureKeepsDescriptorBehaviour(t *testing.T) {
 	if err := c.Stop(context.Background(), 5*time.Second); err != nil {
 		t.Fatalf("descriptor Stop: %v", err)
 	}
+}
+
+func TestRegisterWithHelperExtractsGenerationTokenFromNamedExport(t *testing.T) {
+	token := strings.Repeat("0123456789abcdef", 2)
+	opID := strings.Repeat("fedcba9876543210", 2)
+
+	for _, tc := range []struct {
+		name       string
+		exportPath string
+	}{
+		{"legacy", "/jm-" + token},
+		{"named-hyphen", "/jm-" + token + "/zpool-dev"},
+		{"named-space", "/jm-" + token + "/Studio Media"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Controller{}
+			fake := &fakeUnmountd{}
+			c.SetUnmountHelper(fake)
+			source := "127.0.0.1:" + tc.exportPath
+			rec := mountbroker.Record{
+				Version:     1,
+				OperationID: opID,
+				BootID:      "boot",
+				Spec: mountbroker.Spec{
+					MountPath:    "/Volumes/zpool-dev",
+					Source:       source,
+					Endpoint:     "127.0.0.1:12049",
+					ExportPath:   tc.exportPath,
+					MetadataPath: "/private/meta.db",
+				},
+				State: mountbroker.Observed,
+				Mount: &mounttable.MountEntry{
+					Path:   "/Volumes/zpool-dev",
+					Source: source,
+					Type:   "nfs",
+					FSID:   [2]int32{31, 41},
+				},
+			}
+			c.registerWithHelper(rec)
+			regs, _, _ := fake.snapshot()
+			if len(regs) != 1 {
+				t.Fatalf("got %d Register calls, want 1 (status=%+v)", len(regs), c.HelperStatus())
+			}
+			if regs[0].Token != token || len(regs[0].Token) != 32 {
+				t.Fatalf("Register Token = %q (len %d), want 32-char %q", regs[0].Token, len(regs[0].Token), token)
+			}
+			if regs[0].MntFromName != source {
+				t.Fatalf("Register MntFromName = %q, want %q", regs[0].MntFromName, source)
+			}
+			if st := c.HelperStatus(); st.State != HelperStateRegistered {
+				t.Fatalf("HelperStatus = %+v, want registered", st)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		exportPath string
+	}{
+		{"traversal", "/jm-" + token + "/../etc"},
+		{"extra-slash", "/jm-" + token + "/a/b"},
+		{"all-zero", "/jm-00000000000000000000000000000000/zpool"},
+		{"foreign", "/foreign"},
+	} {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			c := &Controller{}
+			fake := &fakeUnmountd{}
+			c.SetUnmountHelper(fake)
+			rec := mountbroker.Record{
+				Version:     1,
+				OperationID: opID,
+				BootID:      "boot",
+				Spec: mountbroker.Spec{
+					MountPath:    "/Volumes/zpool-dev",
+					Source:       "127.0.0.1:" + tc.exportPath,
+					Endpoint:     "127.0.0.1:12049",
+					ExportPath:   tc.exportPath,
+					MetadataPath: "/private/meta.db",
+				},
+				State: mountbroker.Observed,
+				Mount: &mounttable.MountEntry{
+					Path:   "/Volumes/zpool-dev",
+					Source: "127.0.0.1:" + tc.exportPath,
+					Type:   "nfs",
+					FSID:   [2]int32{31, 41},
+				},
+			}
+			c.registerWithHelper(rec)
+			regs, _, _ := fake.snapshot()
+			if len(regs) != 0 {
+				t.Fatalf("invalid export %q called helper Register: %+v", tc.exportPath, regs)
+			}
+			if st := c.HelperStatus(); st.State != HelperStateRegisterFailed {
+				t.Fatalf("invalid export %q HelperStatus = %+v, want register_failed", tc.exportPath, st)
+			}
+		})
+	}
+}
+
+func TestRegisterWithHelperNamedExportRetryRecoversAndCancels(t *testing.T) {
+	token := strings.Repeat("0123456789abcdef", 2)
+	opID := strings.Repeat("fedcba9876543210", 2)
+	namedRec := func() mountbroker.Record {
+		exportPath := "/jm-" + token + "/Studio Media"
+		source := "127.0.0.1:" + exportPath
+		return mountbroker.Record{
+			Version:     1,
+			OperationID: opID,
+			BootID:      "boot",
+			Spec: mountbroker.Spec{
+				MountPath:    "/Volumes/Studio Media",
+				Source:       source,
+				Endpoint:     "127.0.0.1:12049",
+				ExportPath:   exportPath,
+				MetadataPath: "/private/meta.db",
+			},
+			State: mountbroker.Observed,
+			Mount: &mounttable.MountEntry{
+				Path:   "/Volumes/Studio Media",
+				Source: source,
+				Type:   "nfs",
+				FSID:   [2]int32{31, 41},
+			},
+		}
+	}
+
+	t.Run("recovers-once-upgraded-unmountd-takes-over", func(t *testing.T) {
+		oldDelay := helperRegisterRetryDelay
+		helperRegisterRetryDelay = 15 * time.Millisecond
+		t.Cleanup(func() { helperRegisterRetryDelay = oldDelay })
+
+		c := &Controller{}
+		fake := &fakeUnmountd{
+			registerFn: func(attempt int, rr client.RegisterRequest) error {
+				if attempt == 1 {
+					return errors.New("invalid receipt: kernel strings do not carry the token")
+				}
+				return nil
+			},
+		}
+		c.SetUnmountHelper(fake)
+		c.registerWithHelper(namedRec())
+
+		if st := c.HelperStatus(); st.State != HelperStateRegisterFailed {
+			t.Fatalf("initial HelperStatus = %+v, want register_failed", st)
+		}
+		c.mu.Lock()
+		done := c.unmountdRetryDone
+		c.mu.Unlock()
+		if done == nil {
+			t.Fatal("expected bounded retry goroutine to be scheduled for named export")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("named-export retry did not finish")
+		}
+
+		regs, _, leases := fake.snapshot()
+		if len(regs) != 2 {
+			t.Fatalf("Register attempts = %d, want 2", len(regs))
+		}
+		if regs[1].Token != token || len(regs[1].Token) != 32 {
+			t.Fatalf("retry Token = %q, want 32-char %q", regs[1].Token, token)
+		}
+		if st := c.HelperStatus(); st.State != HelperStateRegistered || st.Error != "" {
+			t.Fatalf("post-retry HelperStatus = %+v, want registered", st)
+		}
+		if len(leases) != 1 || leases[0].isClosed() {
+			t.Fatalf("expected one live lease after retry, got %d", len(leases))
+		}
+		c.finishHelperReceipt(time.Second)
+		if !leases[0].isClosed() {
+			t.Fatal("finishHelperReceipt did not close recovered lease")
+		}
+	})
+
+	t.Run("bounded-to-one-retry-on-persistent-failure", func(t *testing.T) {
+		oldDelay := helperRegisterRetryDelay
+		helperRegisterRetryDelay = 10 * time.Millisecond
+		t.Cleanup(func() { helperRegisterRetryDelay = oldDelay })
+
+		c := &Controller{}
+		fake := &fakeUnmountd{registerErr: errors.New("still old daemon")}
+		c.SetUnmountHelper(fake)
+		c.registerWithHelper(namedRec())
+
+		c.mu.Lock()
+		done := c.unmountdRetryDone
+		c.mu.Unlock()
+		if done == nil {
+			t.Fatal("expected retry goroutine")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("retry did not finish")
+		}
+		regs, _, _ := fake.snapshot()
+		if len(regs) != 2 {
+			t.Fatalf("Register attempts = %d, want exactly 2 (initial + 1 retry)", len(regs))
+		}
+		if st := c.HelperStatus(); st.State != HelperStateRegisterFailed {
+			t.Fatalf("HelperStatus = %+v, want register_failed", st)
+		}
+	})
+
+	t.Run("cancels-promptly-on-stop-without-second-register", func(t *testing.T) {
+		oldDelay := helperRegisterRetryDelay
+		helperRegisterRetryDelay = 10 * time.Second
+		t.Cleanup(func() { helperRegisterRetryDelay = oldDelay })
+
+		c := &Controller{gate: make(chan struct{}, 1)}
+		c.gate <- struct{}{}
+		fake := &fakeUnmountd{registerErr: errors.New("old daemon rejected named export")}
+		c.SetUnmountHelper(fake)
+		c.registerWithHelper(namedRec())
+
+		c.mu.Lock()
+		done := c.unmountdRetryDone
+		c.mu.Unlock()
+		if done == nil {
+			t.Fatal("expected pending retry goroutine")
+		}
+		start := time.Now()
+		if err := c.Stop(context.Background(), time.Second); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("Stop took %v waiting for retry cancel", elapsed)
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("retry goroutine still running after Stop")
+		}
+		regs, _, _ := fake.snapshot()
+		if len(regs) != 1 {
+			t.Fatalf("Register attempts after Stop cancel = %d, want 1", len(regs))
+		}
+	})
 }
 
 // A busy volume: the descriptor detach is retained. Stop hands the

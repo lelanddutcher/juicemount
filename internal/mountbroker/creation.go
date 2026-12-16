@@ -22,6 +22,7 @@ import (
 	"syscall"
 
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 	"golang.org/x/sys/unix"
 )
 
@@ -88,14 +89,27 @@ type Creator struct {
 	syncDir   func(*os.File) error
 }
 
-func (s Spec) validate() error {
+// ExportToken validates an NFS export path and returns its 32-character
+// lowercase hex generation token. Valid shapes are:
+//   - "/jm-<32-hex>"
+//   - "/jm-<32-hex>/<safeSegment>"
+//
+// Validation rules are defined once in internal/nfsexport so nfs, mountbroker,
+// bridge, and unmountd enforce the exact same character set.
+func ExportToken(exportPath string) (string, bool) {
+	token, _, ok := nfsexport.ParseExportPath(exportPath)
+	return token, ok
+}
+
+// Validate checks that the mount specification carries canonical paths, an
+// enforced export generation (with optional sanitized display segment), a
+// valid NFS endpoint, and an exact matching mount source.
+func (s Spec) Validate() error {
 	if s.MountPath == "/" || !filepath.IsAbs(s.MountPath) || filepath.Clean(s.MountPath) != s.MountPath ||
 		!filepath.IsAbs(s.MetadataPath) || filepath.Clean(s.MetadataPath) != s.MetadataPath {
 		return errors.New("mount creation requires canonical absolute mount and metadata paths")
 	}
-	generation := strings.TrimPrefix(s.ExportPath, "/jm-")
-	b, err := hex.DecodeString(generation)
-	if err != nil || len(generation) != 32 || len(b) != 16 || strings.ToLower(generation) != generation || generation == strings.Repeat("0", 32) || s.ExportPath != "/jm-"+generation {
+	if _, ok := ExportToken(s.ExportPath); !ok {
 		return errors.New("mount creation requires an enforced export generation")
 	}
 	host, port, err := net.SplitHostPort(s.Endpoint)
@@ -111,6 +125,8 @@ func (s Spec) validate() error {
 	}
 	return nil
 }
+
+func (s Spec) validate() error { return s.Validate() }
 
 // Create retains the original callback API for existing callers. A caller
 // that needs to bind a live custodian to the durable operation uses CreateBound.

@@ -331,3 +331,141 @@ func TestIncompleteSnapshotNeverProvesAbsenceOrAdmitsCreation(t *testing.T) {
 		}
 	}
 }
+
+func TestExportTokenAndSpecValidate(t *testing.T) {
+	const tok = "0123456789abcdef0123456789abcdef"
+
+	validExports := []struct {
+		name       string
+		exportPath string
+		endpoint   string
+		hostPrefix string
+	}{
+		{"legacy-bare", "/jm-" + tok, "127.0.0.1:11049", "127.0.0.1"},
+		{"named-hyphen", "/jm-" + tok + "/zpool-dev", "127.0.0.1:11049", "127.0.0.1"},
+		{"named-space", "/jm-" + tok + "/Studio Media", "127.0.0.1:11049", "127.0.0.1"},
+		{"named-cafe-nfc", "/jm-" + tok + "/Caf\u00e9", "127.0.0.1:11049", "127.0.0.1"},
+		{"named-cafe-nfd", "/jm-" + tok + "/Cafe\u0301", "127.0.0.1:11049", "127.0.0.1"},
+		{"named-ipv6", "/jm-" + tok + "/Studio Media", "[::1]:11049", "[::1]"},
+		{"named-max-64", "/jm-" + tok + "/" + strings.Repeat("a", 64), "127.0.0.1:11049", "127.0.0.1"},
+	}
+	for _, tc := range validExports {
+		t.Run("valid-"+tc.name, func(t *testing.T) {
+			got, ok := ExportToken(tc.exportPath)
+			if !ok || got != tok || len(got) != 32 {
+				t.Fatalf("ExportToken(%q) = (%q, %v), want (%q, true)", tc.exportPath, got, ok, tok)
+			}
+			spec := Spec{
+				MountPath:    "/Volumes/owned",
+				Source:       tc.hostPrefix + ":" + tc.exportPath,
+				Endpoint:     tc.endpoint,
+				ExportPath:   tc.exportPath,
+				MetadataPath: "/private/owned/meta.db",
+			}
+			if err := spec.Validate(); err != nil {
+				t.Fatalf("Spec.Validate() unexpected error for %q: %v", tc.exportPath, err)
+			}
+		})
+	}
+
+	invalidExports := []struct {
+		name       string
+		exportPath string
+	}{
+		{"empty", ""},
+		{"root", "/"},
+		{"prefix-only", "/jm-"},
+		{"all-zero", "/jm-00000000000000000000000000000000"},
+		{"all-zero-named", "/jm-00000000000000000000000000000000/zpool"},
+		{"short-token", "/jm-0123456789abcdef0123456789abcde"},
+		{"uppercase-hex", "/jm-0123456789abcdef0123456789abcdeF"},
+		{"non-hex", "/jm-0123456789abcdef0123456789abcdeg"},
+		{"extra-no-slash", "/jm-" + tok + "extra"},
+		{"trailing-slash", "/jm-" + tok + "/"},
+		{"double-slash", "/jm-" + tok + "//zpool"},
+		{"extra-slash", "/jm-" + tok + "/a/b"},
+		{"named-trailing-slash", "/jm-" + tok + "/zpool/"},
+		{"dot", "/jm-" + tok + "/."},
+		{"dotdot", "/jm-" + tok + "/.."},
+		{"traversal", "/jm-" + tok + "/../etc"},
+		{"backslash", "/jm-" + tok + `/a\b`},
+		{"colon", "/jm-" + tok + "/Edit:2026"},
+		{"comma", "/jm-" + tok + "/a,b"},
+		{"semicolon", "/jm-" + tok + "/a;b"},
+		{"at", "/jm-" + tok + "/a@b"},
+		{"percent", "/jm-" + tok + "/a%20b"},
+		{"bidi-rlo", "/jm-" + tok + "/\u202Eevil"},
+		{"zwsp", "/jm-" + tok + "/\u200B"},
+		{"line-separator", "/jm-" + tok + "/a\u2028b"},
+		{"paragraph-separator", "/jm-" + tok + "/a\u2029b"},
+		{"nbsp", "/jm-" + tok + "/a\u00a0b"},
+		{"standalone-combining-mark", "/jm-" + tok + "/\u0301abc"},
+		{"nul", "/jm-" + tok + "/a\x00b"},
+		{"newline", "/jm-" + tok + "/a\nb"},
+		{"tab", "/jm-" + tok + "/a\tb"},
+		{"del", "/jm-" + tok + "/a\x7fb"},
+		{"whitespace-only", "/jm-" + tok + "/   "},
+		{"leading-space", "/jm-" + tok + "/ lead"},
+		{"trailing-space", "/jm-" + tok + "/trail "},
+		{"overlong-65", "/jm-" + tok + "/" + strings.Repeat("a", 65)},
+		{"invalid-utf8", "/jm-" + tok + "/bad\xffname"},
+	}
+	for _, tc := range invalidExports {
+		t.Run("invalid-"+tc.name, func(t *testing.T) {
+			if got, ok := ExportToken(tc.exportPath); ok || got != "" {
+				t.Fatalf("ExportToken(%q) = (%q, %v), want (\"\", false)", tc.exportPath, got, ok)
+			}
+			spec := Spec{
+				MountPath:    "/Volumes/owned",
+				Source:       "127.0.0.1:" + tc.exportPath,
+				Endpoint:     "127.0.0.1:11049",
+				ExportPath:   tc.exportPath,
+				MetadataPath: "/private/owned/meta.db",
+			}
+			if err := spec.Validate(); err == nil {
+				t.Fatalf("Spec.Validate() accepted invalid export %q", tc.exportPath)
+			}
+		})
+	}
+
+	t.Run("source-mismatch-rejected", func(t *testing.T) {
+		spec := Spec{
+			MountPath:    "/Volumes/owned",
+			Source:       "127.0.0.1:/jm-" + tok,
+			Endpoint:     "127.0.0.1:11049",
+			ExportPath:   "/jm-" + tok + "/zpool-dev",
+			MetadataPath: "/private/owned/meta.db",
+		}
+		if err := spec.Validate(); err == nil {
+			t.Fatal("Spec.Validate() accepted mismatched Source and ExportPath")
+		}
+	})
+
+	t.Run("named-export-create-roundtrip", func(t *testing.T) {
+		c := testCreator(t)
+		spec := Spec{
+			MountPath:    "/Volumes/owned",
+			Source:       "127.0.0.1:/jm-" + tok + "/Studio Media",
+			Endpoint:     "127.0.0.1:11049",
+			ExportPath:   "/jm-" + tok + "/Studio Media",
+			MetadataPath: "/private/owned/meta.db",
+		}
+		entry := mounttable.MountEntry{Path: spec.MountPath, Source: spec.Source, Type: "nfs", FSID: [2]int32{12, 34}}
+		n := 0
+		c.Observe = func(context.Context) (mounttable.Snapshot, error) {
+			n++
+			if n == 1 {
+				return testSnapshot(), nil
+			}
+			return testSnapshot(entry), nil
+		}
+		res := c.Create(context.Background(), spec, func() error { return nil })
+		if res.Failure() != nil || res.Record == nil || res.Record.Spec != spec {
+			t.Fatalf("named export Create failed: %+v", res)
+		}
+		rec := readRecord(t, c)
+		if rec == nil || rec.State != Observed || rec.Spec != spec || rec.Mount == nil || *rec.Mount != entry {
+			t.Fatalf("named export persisted record mismatch: %+v", rec)
+		}
+	})
+}

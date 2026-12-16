@@ -16,6 +16,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+
+	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 )
 
 const (
@@ -51,7 +54,7 @@ type Receipt struct {
 // validate checks a receipt's internal consistency, including that the
 // kernel strings carry the token in the type-specific place:
 //
-//   - nfs:     mntfromname = "<host>:/jm-<token>" (mountbroker export generation);
+//   - nfs:     mntfromname = "<host>:/jm-<token>" or "<host>:/jm-<token>/<safeSegment>" (mountbroker export generation);
 //   - macfuse: mntonname   = ".../<token>/<generation %016x>/mount"
 //     (health/fuse_generation.go installation nonce + generation directory).
 func (r Receipt) validate() error {
@@ -101,7 +104,7 @@ func validToken(t string) bool {
 func tokenCarried(typ MountType, token string, generation uint64, onName, fromName string) bool {
 	switch typ {
 	case TypeNFS:
-		return strings.HasSuffix(fromName, ":/jm-"+token)
+		return nfsTokenCarried(token, fromName)
 	case TypeMacFUSE:
 		if generation == 0 {
 			return false
@@ -109,6 +112,24 @@ func tokenCarried(typ MountType, token string, generation uint64, onName, fromNa
 		return strings.HasSuffix(onName, "/"+token+"/"+fmt.Sprintf("%016x", generation)+"/mount")
 	}
 	return false
+}
+
+func nfsTokenCarried(token, fromName string) bool {
+	if !validToken(token) {
+		return false
+	}
+	idx := strings.Index(fromName, ":/")
+	if idx <= 0 {
+		return false
+	}
+	host := fromName[:idx]
+	for _, r := range host {
+		if r == '/' || r == '\\' || r == 0 || r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	parsedToken, _, ok := nfsexport.ParseExportPath(fromName[idx+1:])
+	return ok && parsedToken == token
 }
 
 // Store is the root-owned receipt directory:

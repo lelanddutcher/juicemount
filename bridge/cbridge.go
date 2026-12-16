@@ -49,6 +49,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	jmlibnfs "github.com/lelanddutcher/juicemount/internal/nfs"
+	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
 	"github.com/lelanddutcher/juicemount/internal/testguard"
 	"github.com/lelanddutcher/juicemount/internal/thumbcache"
@@ -296,6 +297,7 @@ type ServerConfig struct {
 	RedisURL        string `json:"redis_url"`
 	FUSEPath        string `json:"fuse_path"`
 	MountPoint      string `json:"mount_point"`
+	VolumeName      string `json:"volume_name,omitempty"`
 	ListenAddr      string `json:"listen_addr"`
 	DBPath          string `json:"db_path"`
 	CacheSize       string `json:"cache_size"`
@@ -1223,6 +1225,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	globalDBPath = cfg.DBPath
 	globalMetricsAddr = cfg.MetricsAddr
 	globalVolumeName = filepath.Base(cfg.MountPoint)
+	if name := nfsexport.SanitizeName(cfg.VolumeName); name != "" {
+		globalVolumeName = name
+	}
 	globalInstanceID = cplane.LoadOrMintInstanceID(cfg.DBPath)
 	// Preserve the configured backend solely for route-policy classification.
 	// JM_DEBUG_META_ADDR and JuiceMount Link both replace the runtime endpoint
@@ -2150,16 +2155,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// before either Session or Reachability starts background callbacks.
 
 	// NFS server
-	srv := jmnfs.NewServer(jmnfs.Config{
-		ListenAddr: cfg.ListenAddr,
-		FUSEPath:   cfg.FUSEPath,
-		// LB-4: membuf tuning from preferences. 0/absent → package
-		// defaults (2 GiB budget, 128 MB file limit) via NewMemoryBuffer's
-		// <= 0 fallback, so old config JSON behaves identically.
-		MemBufBudgetMB:    cfg.MemoryBufferMB,
-		MemBufFileLimitMB: cfg.MemBufFileLimitMB,
-		NativePreviewWarm: &cfg.NativePreviewWarm,
-	}, store)
+	srv := jmnfs.NewServer(nfsServerConfig(cfg), store)
 
 	// NewServer prepares the handler without opening the listener. Wire every
 	// dependency before Start so the first accepted RPC cannot race partially
@@ -4437,19 +4433,24 @@ func nfsMountArgs(serverAddr, exportPath string) (source, opts string, err error
 	return host + ":" + exportPath, opts, nil
 }
 
+func nfsServerConfig(cfg ServerConfig) jmnfs.Config {
+	return jmnfs.Config{
+		ListenAddr: cfg.ListenAddr,
+		FUSEPath:   cfg.FUSEPath,
+		VolumeName: cfg.VolumeName,
+		MountPoint: cfg.MountPoint,
+		// LB-4: membuf tuning from preferences. 0/absent → package
+		// defaults (2 GiB budget, 128 MB file limit) via NewMemoryBuffer's
+		// <= 0 fallback, so old config JSON behaves identically.
+		MemBufBudgetMB:    cfg.MemoryBufferMB,
+		MemBufFileLimitMB: cfg.MemBufFileLimitMB,
+		NativePreviewWarm: &cfg.NativePreviewWarm,
+	}
+}
+
 func validNFSExportPath(path string) bool {
-	if len(path) != 36 || !strings.HasPrefix(path, "/jm-") {
-		return false
-	}
-	nonzero := false
-	for i := 4; i < len(path); i++ {
-		b := path[i]
-		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
-			return false
-		}
-		nonzero = nonzero || b != '0'
-	}
-	return nonzero
+	_, ok := mountbroker.ExportToken(path)
+	return ok
 }
 
 // Both callers use the retained user-owned mount controller. Only an explicit

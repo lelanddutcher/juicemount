@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -19,6 +20,11 @@ import (
 type Config struct {
 	ListenAddr string // e.g. "127.0.0.1:11049"
 	FUSEPath   string // path to hidden JuiceFS FUSE mount
+	// VolumeName is the optional Finder display name appended to the NFS export
+	// path ("/jm-<32-hex>/<name>"). When empty, filepath.Base(MountPoint) is
+	// used if MountPoint is set; otherwise ExportPath() stays "/jm-<32-hex>".
+	VolumeName string
+	MountPoint string
 
 	// LB-4 (Phase 3b): user-tunable memory-buffer limits, in MB to match
 	// the app preferences UI. 0 (or absent in the config JSON) keeps the
@@ -57,7 +63,12 @@ func NewServer(config Config, store *metadata.Store) *Server {
 	// enter it; it also needs to be able to prepare a server while a deferred
 	// JuiceFS/FUSE mount is still recovering. NewHandler only initializes local
 	// state — it does not touch FUSE until an operation is served.
+	exportName := sanitizeExportName(s.config.VolumeName)
+	if exportName == "" && s.config.MountPoint != "" {
+		exportName = sanitizeExportName(filepath.Base(s.config.MountPoint))
+	}
 	s.handler = NewHandler(s.store, s.config.FUSEPath,
+		WithExportName(exportName),
 		WithNativePreviewWarm(s.config.NativePreviewWarm),
 		WithMemBufLimits(
 			int64(s.config.MemBufFileLimitMB)<<20,
