@@ -3,8 +3,10 @@ package manager
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -366,4 +368,189 @@ func TestMergeProgress(t *testing.T) {
 			t.Errorf("Current: got %q want %q", got.Current, "new.mov")
 		}
 	})
+}
+
+// state.json is written atomically with owner-only permissions: the final
+// file is 0600 and no temp file is left behind.
+func TestSaveStateAtomic0600(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	m := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
+	m.SetStateFile(path)
+	m.SaveState()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("state.json mode = %v, want 0600", fi.Mode().Perm())
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 {
+		t.Errorf("leftover files after save: %v", ents)
+	}
+	// Overwriting keeps it 0600 even when a looser file was there before.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.SaveState()
+	if fi, _ = os.Stat(path); fi.Mode().Perm() != 0o600 {
+		t.Errorf("after rewrite mode = %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+// A damaged state.json is copied aside (0600) before the first save replaces
+// it, the load says so loudly, and the Overview warning carries the path.
+func TestCorruptStateFileIsPreserved(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	// A truncated write: the schedules it held would be lost on the next save.
+	damaged := `{"schema_version":2,"jobs":{},"order":[],"maintenance_schedules":[{"kind":"gc","cron":"0 3 * * 0","enabled":true}`
+	if err := os.WriteFile(path, []byte(damaged), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
+	m.SetStateFile(path)
+
+	w := m.StateWarning()
+	if w == "" || !strings.Contains(w, "not valid JSON") || !strings.Contains(w, "state.json.corrupt.") {
+		t.Fatalf("StateWarning = %q", w)
+	}
+	matches, _ := filepath.Glob(path + ".corrupt.*")
+	if len(matches) != 1 {
+		t.Fatalf("corrupt copies = %v", matches)
+	}
+	got, err := os.ReadFile(matches[0])
+	if err != nil || string(got) != damaged {
+		t.Fatalf("copy differs from the damaged file: %q err=%v", got, err)
+	}
+	if fi, _ := os.Stat(matches[0]); fi.Mode().Perm() != 0o600 {
+		t.Errorf("corrupt copy mode = %v, want 0600", fi.Mode().Perm())
+	}
+	// A save (a background tick, a job) must NOT replace the damaged file:
+	// it stays byte for byte until an operator repairs it.
+	m.SaveState()
+	if cur, _ := os.ReadFile(path); string(cur) != damaged {
+		t.Fatalf("SaveState replaced the damaged state.json: %q", cur)
+	}
+	if m.StateWarning() == "" {
+		t.Error("warning cleared by a save")
+	}
+	// After an operator repairs the file and restarts, it loads and saves.
+	if err := os.WriteFile(path, []byte(`{"schema_version":2,"jobs":{},"order":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m2 := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
+	m2.SetStateFile(path)
+	if m2.StateWarning() != "" {
+		t.Errorf("a repaired file warned: %q", m2.StateWarning())
+	}
+	m2.SaveState()
+	if got, _ := os.ReadFile(matches[0]); string(got) != damaged {
+		t.Error("the corrupt copy was changed by a later save")
+	}
+}
+
+// An unreadable state.json (not "missing") gets the same protection as a
+// corrupt one: a warning, and no save over it.
+func TestUnreadableStateFileIsNotOverwritten(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.Mkdir(path, 0o700); err != nil { // read fails with EISDIR
+		t.Fatal(err)
+	}
+	m := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
+	m.SetStateFile(path)
+	if w := m.StateWarning(); !strings.Contains(w, "could not be read") {
+		t.Fatalf("StateWarning = %q", w)
+	}
+	m.SaveState()
+	if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
+		t.Fatalf("SaveState replaced the unreadable state path: %v %v", fi, err)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+		t.Errorf("stray files after a blocked save: %v", ents)
+	}
+}
+
+// A missing state.json is a fresh install, not an error.
+func TestMissingStateFileIsFine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	m := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
+	m.SetStateFile(path)
+	if m.StateWarning() != "" {
+		t.Fatalf("fresh install warned: %q", m.StateWarning())
+	}
+	m.SaveState()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("fresh install did not save: %v", err)
+	}
+}
+
+// With a damaged state.json the default weekly compact must stay off (it
+// would run, record itself and, were saves allowed, replace the file), and
+// the damaged file stays as it was.
+func TestDamagedStateKeepsDefaultCompactOff(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := Register(http.NewServeMux(), "", Config{JuiceFSBin: "/dev/null", FUSEMount: "/mnt/juicefs", DestMount: "/jfs", StateFile: path, AdminKey: destTestAdminKey})
+	t.Cleanup(mgr.StopAll)
+	ms, ok := mgr.maintenanceSchedules.(*maintenanceScheduler)
+	if !ok || ms == nil {
+		t.Fatal("maintenance scheduler not wired")
+	}
+	for _, info := range ms.list() {
+		if info.Enabled {
+			t.Errorf("%s is on by default although state.json is damaged", info.Kind)
+		}
+	}
+	mgr.SaveState()
+	if got, _ := os.ReadFile(path); string(got) != "{broken" {
+		t.Errorf("damaged state.json replaced: %q", got)
+	}
+	if m, _ := filepath.Glob(path + ".corrupt.*"); len(m) != 1 {
+		t.Errorf("quarantined copies = %v", m)
+	}
+
+	// Control: a healthy state file keeps the default on.
+	good := filepath.Join(dir, "good", "state.json")
+	mgr2 := Register(http.NewServeMux(), "", Config{JuiceFSBin: "/dev/null", FUSEMount: "/mnt/juicefs", DestMount: "/jfs", StateFile: good, AdminKey: destTestAdminKey})
+	t.Cleanup(mgr2.StopAll)
+	ms2 := mgr2.maintenanceSchedules.(*maintenanceScheduler)
+	on := false
+	for _, info := range ms2.list() {
+		on = on || info.Enabled
+	}
+	if !on {
+		t.Error("default compact-meta not on with a healthy (new) state file")
+	}
+}
+
+// When no copy of a damaged file can be made, the file is never replaced.
+func TestCorruptStateFileNotOverwrittenWithoutCopy(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions do not stop root")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	m := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
+	m.SetStateFile(path)
+	if !strings.Contains(m.StateWarning(), "could not be copied aside") {
+		t.Fatalf("StateWarning = %q", m.StateWarning())
+	}
+	os.Chmod(dir, 0o700)
+	m.SaveState()
+	if got, _ := os.ReadFile(path); string(got) != "{broken" {
+		t.Errorf("damaged state file was overwritten: %q", got)
+	}
 }

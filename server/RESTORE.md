@@ -1,0 +1,231 @@
+# Restoring a JuiceMount server
+
+This page tells you how to bring the volume back when its Redis data is lost.
+Read it before you need it. It also lists what else to back up.
+
+## What holds what
+
+A JuiceMount volume lives in two places.
+
+| Store | Holds | Where (default compose) |
+|---|---|---|
+| **Redis** | The **metadata**: names, folders, sizes, which chunks make up each file. | `<data>/redis` |
+| **Object store (MinIO/SILO)** | The **chunks**: the bytes of your files. | `<data>/bucket` |
+
+Chunks without metadata are useless. Nothing can tell which chunks belong to
+which file. **Redis is the single point of failure.** Redis keeps its own
+copy on disk (AOF and RDB), but that copy is lost together with the disk, and a
+damaged AOF may not load.
+
+## Metadata backups
+
+The `juicefs` service in `docker-compose.yml` runs the volume's background
+jobs. One job dumps all metadata to the object store every **6 hours**
+(`--backup-meta 6h`). Each dump is one file:
+
+```text
+<bucket>/<volume name>/meta/dump-YYYY-MM-DD-HHMMSS.json.gz     (UTC)
+```
+
+With the default compose this is `zpool/zpool/meta/` (bucket `zpool`, volume
+`zpool`). JuiceFS keeps every dump for 2 days, then one per day for 2 weeks,
+one per week for 2 months, and one per month after that.
+
+**Why 6 hours and not 1 hour.** JuiceFS skips the dump, and only writes a line
+to the log, when the interval is 1 hour or less and the volume holds more than
+1,000,000 inodes (files, folders and links). A server that grows past that
+number would silently stop backing up. An interval above 1 hour is never
+skipped. Do not set `--backup-meta` back to `1h` or `3600`.
+
+**How to see that it works.** The Manager's **Overview → Data safety** card
+shows the age of the newest dump. It warns when there is none, or when the
+newest is older than 24 hours. The Manager lists the `meta/` folder of the
+bucket with its own object key, so the card needs `JM_MINIO_URL`,
+`JM_VOL_NAME` and `JM_OBJ_GC_ACCESS_KEY`/`JM_OBJ_GC_SECRET_KEY`, all of which
+the compose file sets.
+
+**What a dump does not hold.** A dump holds the JuiceFS metadata only. It does
+not hold the proxy's own Redis keys: `jmlease:*` (the lease mode and the open
+leases) and `juicefarm:*` (the farm's job queue). After a restore the proxy
+runs the mode in `JM_RESPPROXY_MODE` until you set the mode again in the
+Manager, and the farm queue is empty until the next sweep. (Checked in a drill: after
+`dump` and `load`, `jmlease:v1:cfg` and the farm queue were gone and the
+`setting` key was back.)
+
+## What else to back up
+
+Redis and the object store are not enough. Back up these files with the data.
+Each is small.
+
+| File | Why |
+|---|---|
+| `<data>/compose/.env` | **Every secret.** Without it the data cannot be opened. The tools never generate new secrets for existing data. |
+| `<data>/manager-state/` (the whole folder) | The Manager's own state: `state.json` (backup and maintenance schedules, saved destinations, job history), `principals-store.json` and its Manager ID file (the enrolled Macs, people and agent tokens), `audit-anchors.json`, and the small files of smart folders and Overview. Copy the folder, not single files. If `state.json` is damaged, the Manager keeps the damaged copy beside it as `state.json.corrupt.<time>`, shows a critical warning in Overview, and saves nothing until you repair or remove the file and restart it. |
+| `<data>/respproxy/principals.json` | What the proxy enforces. The proxy writes the server entries at each start; the Manager writes the Macs. |
+| `<data>/headscale/` | JuiceMount Link state (only if Link is on): the tailnet's keys and nodes. Without it every device must join again. |
+| `<data>/objkeys/` | Per-Mac object keys. Back it up **together with** `principals-store.json` and restore them together. See `COMPOSE-ROLLOUT.md`, "objkeys/ emptied". |
+
+Copy them while the Manager is idle, or stop the Manager first. All of them
+are secrets: keep the copies at mode `0600`, off the NAS, and out of git.
+
+Also copy the newest dump out of the bucket now and then (step 2 below). A
+dump stored only in the bucket is lost if the whole NAS is lost.
+
+## Restore the metadata
+
+Use this when Redis lost its data and the object store is intact.
+
+All commands below ran in the drill (see "The drill" at the end), against a
+scratch Redis and a scratch object store, except where a step says **not run
+in the drill**.
+
+### 1. Stop everything that writes
+
+Stop every service except `redis` and `minio`:
+
+```bash
+docker compose stop juicemount-manager juicefarm juicefs respproxy
+```
+
+(Use your `jm-compose` wrapper, or the same `-f`/`--env-file` flags as the
+install, if you have overlays.)
+
+### 2. Get the newest dump
+
+If the Manager's Overview still works, note the name of the newest dump. List
+and copy the dumps with `juicefs sync` (run `juicefs` from the image named in
+step 4 if it is not installed on the host). The object key goes in the
+environment, not on the command line. Reading needs only the no-delete
+`jm-client` key from `.env`:
+
+```bash
+DATA=/mnt/zSSD/juicemount          # your data folder (<data>)
+mkdir -p ~/jm-restore/meta && chmod 700 ~/jm-restore
+# The subshell reads the key from .env; it never appears on a command line
+# or in shell history.
+( set -a; . "$DATA/compose/.env"; set +a
+  MINIO_ACCESS_KEY="${JM_OBJ_CLIENT_ACCESS_KEY:-jm-client}" MINIO_SECRET_KEY="$JM_OBJ_CLIENT_SECRET_KEY" \
+  juicefs sync --include 'dump-*' --exclude '*' \
+  minio://<minio host>:30151/zpool/zpool/meta/ ~/jm-restore/meta/ )
+ls -l ~/jm-restore/meta/          # names sort by time; take the last
+gzip -t ~/jm-restore/meta/dump-<newest>.json.gz && echo ok
+```
+
+(`.env` holds plain `KEY=value` lines with URL-safe values, so `.` can read it.
+If you keep the key somewhere else, use `read -rs MINIO_SECRET_KEY; export
+MINIO_SECRET_KEY` instead of typing it into the command.)
+
+(Drill 3: this `sync` form, with keys in the environment and a volume whose
+`setting` holds no key, copied the dump from a real SILO server. The drill
+used the SILO root key; the `jm-client` policy allows List and Get, as
+`server/minio/jm-client-policy.json` shows.)
+
+### 3. Start from an empty Redis
+
+`juicefs load` refuses a database that is not empty. Move the old data aside,
+do not delete it. `<data>/redis` is usually a ZFS dataset on TrueNAS, and a
+mounted dataset cannot itself be moved (`mv` fails with "Device or resource
+busy"), so move the files **inside** it into a subfolder:
+
+```bash
+docker compose stop redis
+R="$DATA/redis"; LOST="$R/lost-$(date +%F)"
+mkdir "$LOST"
+find "$R" -mindepth 1 -maxdepth 1 ! -name 'lost-*' -exec mv -t "$LOST" {} +
+ls -A "$R"                          # must list only the lost-* folder(s)
+docker compose up -d redis
+```
+
+(If you prefer ZFS tools: `zfs snapshot` the dataset first, or `zfs rename` it
+and create a new dataset at the same mountpoint. Check the new folder is empty
+either way.) Redis starts empty and writes its new files beside the `lost-*`
+folder, which it ignores.
+
+(Drill: a fresh, empty Redis showed `DBSIZE 0` and `juicefs status` failed
+with "volume not found". That is the starting state.)
+
+### 4. Load the dump
+
+```bash
+juicefs load redis://<user>@<redis host>:<port>/1 ~/jm-restore/meta/dump-<newest>.json.gz
+```
+
+Verified in the drill with a plain Redis. In this stack Redis refuses every
+login except `jm-proxy` and `jm-admin`, and the `jm-admin` secret exists only
+inside the Redis container. **This step is not run in the drill against the
+real ACL.** The way to do it without putting the secret in a command line:
+
+```bash
+REDIS=$(docker compose ps -q redis)
+JFS_IMAGE=juicedata/mount:ce-v1.3.1@sha256:ddba2917edee5af0e0dc367c79aae55f91de4666f8c13795d238b937d44e3b3c
+docker exec "$REDIS" cat /run/jm-redis/admin.pass | docker run --rm -i \
+  --network "container:$REDIS" --entrypoint sh \
+  -v "$HOME/jm-restore/meta:/dump:ro" "$JFS_IMAGE" -c \
+  'META_PASSWORD="$(cat)" exec juicefs load redis://jm-admin@127.0.0.1:6379/1 /dump/dump-<newest>.json.gz'
+```
+
+If Redis answers that the database is not empty, step 3 did not start from
+empty data.
+
+### 5. Start the stack and check
+
+```bash
+docker compose up -d
+```
+
+Open the Manager and check:
+
+1. **Overview → Volume** shows the volume name and the file count you expect.
+2. **Overview → Data safety** has no critical warning. The newest dump is new
+   after the next 6-hour run.
+3. The **Principals** page shows the proxy live.
+4. Open a few files from a Mac. A file made after the last dump is gone from the
+   listing, but its chunks are still in the bucket. Garbage collection
+   (Manager → Maintenance) removes such chunks later. **Do not run it until
+   you have finished checking.**
+
+Everything written after the newest dump is lost from the listing. With a
+6-hour interval that is up to 6 hours of work.
+
+## The drill
+
+The drill proves that a dump brings the files back byte for byte. It runs on a
+scratch Redis and a scratch object store, never on the NAS:
+
+1. Start a throwaway Redis. Format a volume on a scratch object directory.
+2. Mount it, write 145 files (small, medium, a few 30–70 MiB files across the
+   4 MiB block size, an empty file, a name with spaces and accents, a symlink,
+   nested folders), and record `sha256sum` for each.
+3. `juicefs dump <redis> dump.json.gz`.
+4. Delete the Redis container and its data. Start a new, empty Redis.
+5. `juicefs load <new redis> dump.json.gz`.
+6. Mount the restored volume. `sha256sum -c` over every file.
+
+Result (2026-12-16, juicefs 1.3.1 with the JuiceMount patches, this
+repository's `third_party/juicefs`):
+
+| Drill | Dump from | Object store | Files | SHA-256 match |
+|---|---|---|---|---|
+| 1 | `juicefs dump` | local directory | 145 | 145 / 145 |
+| 2 | the file the `--backup-meta` job wrote | local directory | 40 | 40 / 40 |
+| 3 | the file the `--backup-meta` job wrote, fetched with `juicefs sync` | SILO (the compose image), keys in the environment | 40 | 40 / 40 |
+
+Drill 3 also ran the Manager's Overview probe (`TestMetaBackupProbeLiveObjectStore`,
+`internal/manager/overview_safety_lab_test.go`) against the real SILO server:
+it read the dump as fresh, and a wrong key read as "could not be checked".
+
+To repeat the drill in your own setup, set `JM_LIVE_BUCKET_URL`,
+`JM_LIVE_VOL`, `JM_LIVE_AK` and `JM_LIVE_SK` and run that test.
+
+Run the drill on a copy of your own settings at least once a year, and after
+any Redis or MinIO upgrade.
+
+## Other failures
+
+- **A Redis AOF that will not load.** Run `redis-check-aof --fix` on a copy
+  first. If the AOF cannot be saved, restore from the newest dump above.
+  Do not replay a damaged AOF into a live Redis: a partial replay can leave
+  metadata that disagrees with itself.
+- **The object store lost, Redis intact.** The dump does not help. The files'
+  chunks are gone. Restore the bucket dataset from your own backup.
+- **`.env` lost.** Back it up. Secrets cannot be recovered from the data.

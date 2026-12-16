@@ -70,6 +70,19 @@
             <p class="overview-error" hidden></p>
           </article>
 
+          <!-- Data safety: newest metadata backup, trash, proxy mode and the
+               Manager's own saved state, from /api/overview .safety. -->
+          <article class="overview-card overview-card-wide" data-card="safety">
+            <header><h3>Data safety</h3><span class="overview-card-state"></span></header>
+            <dl>
+              <dt>Metadata backup</dt><dd data-field="meta_backup">—</dd>
+              <dt>Trash</dt><dd data-field="trash">—</dd>
+              <dt>Redis proxy mode</dt><dd data-field="proxy_mode">—</dd>
+            </dl>
+            <ul class="overview-jobs" data-field="warnings"></ul>
+            <p class="overview-error" hidden></p>
+          </article>
+
           <!-- T1.3 home polish: farm health at a glance. Worker presence +
                queue depth come from /api/farm/jobs, sweep progress from the
                /api/farm rollup — both polled on the same 10s cadence as

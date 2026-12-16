@@ -381,7 +381,10 @@ func Register(outer *http.ServeMux, prefix string, cfg Config) *JobManager {
 		ms := newMaintenanceScheduler(a.maintenance)
 		// Without a state file a choice of Off is lost at restart, so the
 		// default-on schedule would come back each time (embedded jm5).
-		ms.noDefaults = cfg.StateFile == ""
+		// Also when state.json is damaged or unreadable: nothing is saved
+		// then, so a default-on weekly compact would run unrecorded and
+		// come back after every restart (jobs.go stateBlocked).
+		ms.noDefaults = cfg.StateFile == "" || mgr.StateWarning() != ""
 		a.maintenanceSched = ms
 		ms.SetOnChange(mgr.SaveState)
 		mgr.SetMaintenanceSchedules(ms)
