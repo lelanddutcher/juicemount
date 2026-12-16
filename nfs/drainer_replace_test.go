@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -49,29 +48,53 @@ func inodeOfPath(t *testing.T, p string) uint64 {
 }
 
 // replaceObservation is what a second Mac sees at the name while this Mac
-// drains: one Lstat per sample, classified by inode.
+// drains: one Lstat per sample, classified by inode. sawOld closes after the
+// observer has sampled the old file enough times to catch a gap, and sawNew
+// at the first sample of the replacement. They are readiness signals, so the
+// test never races a fixed sleep against a scheduler that may not have run
+// the observer yet.
 type replaceObservation struct {
-	samples, absent, old, new, other int64
+	samples, absent, old, new int64
+	sawOld, sawNew, done      chan struct{}
 }
 
+const replaceObserverWarmup = 10
+
 func observeReplace(dest string, oldIno uint64, stop <-chan struct{}) *replaceObservation {
-	r := &replaceObservation{}
-	for {
-		select {
-		case <-stop:
-			return r
-		default:
+	r := &replaceObservation{sawOld: make(chan struct{}), sawNew: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(r.done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			r.samples++
+			fi, err := os.Lstat(dest)
+			switch {
+			case err != nil:
+				r.absent++
+			case uint64(fi.Sys().(*syscall.Stat_t).Ino) == oldIno:
+				if r.old++; r.old == replaceObserverWarmup {
+					close(r.sawOld)
+				}
+			default:
+				if r.new++; r.new == 1 {
+					close(r.sawNew)
+				}
+			}
 		}
-		r.samples++
-		fi, err := os.Lstat(dest)
-		switch {
-		case err != nil:
-			r.absent++
-		case uint64(fi.Sys().(*syscall.Stat_t).Ino) == oldIno:
-			r.old++
-		default:
-			r.new++
-		}
+	}()
+	return r
+}
+
+func waitObserver(t *testing.T, what string, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("VALIDITY: observer never %s; refusing to judge", what)
 	}
 }
 
@@ -83,18 +106,27 @@ func TestF1AtomicSaveNeverLeavesNameMissing(t *testing.T) {
 		t.Fatalf("F1: the rename removed or replaced the server file (inode %d -> %d)", oldIno, got)
 	}
 	stop := make(chan struct{})
-	var obs *replaceObservation
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() { defer wg.Done(); obs = observeReplace(dest, oldIno, stop) }()
-	time.Sleep(2 * time.Millisecond)
+	obs := observeReplace(dest, oldIno, stop)
+	waitObserver(t, "sampled the old file", obs.sawOld)
 	if k := spool.sweepOnce(0); k < 1 {
-		t.Fatalf("sweep finalized %d", k)
+		// The handler's own idle sweeper may have finalized the entry first
+		// when the runner stalled past the idle window between the write and
+		// here. That is the same state this step needs; anything else is not.
+		e, ok := spool.LookupActive("edit.prproj")
+		if !ok {
+			t.Fatalf("sweep finalized %d and the entry is not in the spool index", k)
+		}
+		e.mu.Lock()
+		closed := e.closed
+		e.mu.Unlock()
+		if !closed {
+			t.Fatalf("sweep finalized %d and the entry is still open for writing", k)
+		}
 	}
 	drainAllForTest(t, d)
-	time.Sleep(2 * time.Millisecond)
+	waitObserver(t, "saw the replacement", obs.sawNew)
 	close(stop)
-	wg.Wait()
+	<-obs.done // the observer owns the counters until it exits
 	// Validity gate: the observer must have seen both sides of the swap.
 	if obs.samples < 10 || obs.old == 0 || obs.new == 0 {
 		t.Fatalf("VALIDITY: observer saw samples=%d old=%d new=%d; refusing to judge", obs.samples, obs.old, obs.new)

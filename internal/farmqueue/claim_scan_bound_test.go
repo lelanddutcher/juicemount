@@ -26,6 +26,11 @@ func claimScanTestQueue(t *testing.T) (*Client, context.Context) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = q.Close() })
+	// go-redis defaults to 3 s I/O timeouts. The measured costs below are
+	// milliseconds, but on an oversubscribed runner the Redis process can go
+	// unscheduled for longer than that, which fails setup rather than timing
+	// anything. The test's 2 minute context still bounds a real hang.
+	q.rdb.Options().ReadTimeout, q.rdb.Options().WriteTimeout = time.Minute, time.Minute
 	if err := q.rdb.FlushDB(ctx).Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -87,13 +92,18 @@ func recordClaimScripts(t *testing.T, q *Client, ctx context.Context) func() (ca
 // this worker, so none of them is eligible for it.
 func pushPinnedBacklog(t *testing.T, q *Client, ctx context.Context, n int) {
 	t.Helper()
-	pipe := q.rdb.Pipeline()
-	for i := 0; i < n; i++ {
-		raw := fmt.Sprintf(`{"id":"pinned-%d","path":"/jfs/p/%d.mov","kinds":["proxy"],"queue_class":"cpu","required_capabilities":["cpu","worker-name:gpu1"]}`, i, i)
-		pipe.LPush(ctx, classQueue(KindProxy, QueueClassCPU), raw)
-	}
-	if _, err := pipe.Exec(ctx); err != nil {
-		t.Fatal(err)
+	// One pipeline per batch: a single 100k-command write must finish inside
+	// the client's write timeout, which a loaded runner cannot promise.
+	const batch = 2000
+	for start := 0; start < n; start += batch {
+		pipe := q.rdb.Pipeline()
+		for i := start; i < min(start+batch, n); i++ {
+			raw := fmt.Sprintf(`{"id":"pinned-%d","path":"/jfs/p/%d.mov","kinds":["proxy"],"queue_class":"cpu","required_capabilities":["cpu","worker-name:gpu1"]}`, i, i)
+			pipe.LPush(ctx, classQueue(KindProxy, QueueClassCPU), raw)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -347,8 +357,16 @@ func TestNewJobBehindLargeIneligibleBacklogIsClaimedPromptly(t *testing.T) {
 // worst case is the middle of the lane: half a lane walk, not a scan step (about
 // 2.5 ms at 100k against a 0.25 ms step). LREM from the claim end walked the
 // whole distance from that end. Bounds are relative to a full walk of the same
-// lane in the same Redis, the minimum of three trials each, so they hold on any
-// machine and still catch a walk from the wrong end or of the whole lane.
+// lane in the same Redis, so they hold on any machine and still catch a walk
+// from the wrong end or of the whole lane.
+//
+// The measure is Redis-side wall time, and scheduler noise on a loaded runner
+// only ever adds to it (the Redis process is preempted mid-command). So the
+// cost of a step is its minimum over as many trials as it takes to show it
+// within the bound, up to deepClaimMaxTrials. A real regression is above the
+// bound in every trial and still fails; a noisy runner needs one quiet trial.
+const deepClaimMaxTrials = 25
+
 func TestDeepClaimCostIsAtMostHalfALaneWalk(t *testing.T) {
 	q, ctx := claimScanTestQueue(t)
 	lane := classQueue(KindProxy, QueueClassCPU)
@@ -357,7 +375,7 @@ func TestDeepClaimCostIsAtMostHalfALaneWalk(t *testing.T) {
 	_ = recordClaimScripts(t, q, ctx)
 
 	fullWalk := time.Duration(1<<63 - 1)
-	for trial := 0; trial < 3; trial++ {
+	for trial := 0; trial < 9; trial++ {
 		// LREM of a value that is not in the lane walks all of it.
 		if err := q.rdb.LRem(ctx, lane, 0, "absent").Err(); err != nil {
 			t.Fatal(err)
@@ -376,14 +394,16 @@ func TestDeepClaimCostIsAtMostHalfALaneWalk(t *testing.T) {
 		}
 	}
 
-	// claimAt places an eligible job at head index h and returns the cheapest
-	// claim step and median scan step over three fresh workers. A fresh worker
-	// has no lane sequence yet, so its cursor walks to the job.
-	claimAt := func(name string, h int64) (claimStep, median time.Duration) {
+	// claimAt places an eligible job at head index h per trial, claims it with a
+	// fresh worker (no lane sequence yet, so its cursor walks to the job), and
+	// returns the cheapest claim step and the cheapest median scan step seen,
+	// stopping at the first trial whose cheapest claim step is within limit.
+	claimAt := func(name string, h int64, limit func(median time.Duration) time.Duration) (claimStep, median, bound time.Duration, trials int) {
 		claimStep, median = time.Duration(1<<63-1), time.Duration(1<<63-1)
-		for trial := 0; trial < 3; trial++ {
-			worker := scanTestWorker(t, q, ctx, fmt.Sprintf("%s-%d", name, trial))
-			job := newCPUJob(fmt.Sprintf("/jfs/%s-%d.mov", name, trial))
+		for trials < deepClaimMaxTrials {
+			worker := scanTestWorker(t, q, ctx, fmt.Sprintf("%s-%d", name, trials))
+			job := newCPUJob(fmt.Sprintf("/jfs/%s-%d.mov", name, trials))
+			trials++
 			raw, _ := json.Marshal(job)
 			if err := q.rdb.LSet(ctx, lane, h, raw).Err(); err != nil {
 				t.Fatal(err)
@@ -398,24 +418,25 @@ func TestDeepClaimCostIsAtMostHalfALaneWalk(t *testing.T) {
 			slices.Sort(steps)
 			claimStep = min(claimStep, durations[len(durations)-1])
 			median = min(median, steps[len(steps)/2])
+			if bound = limit(median); claimStep <= bound {
+				break
+			}
 		}
-		return claimStep, median
+		return claimStep, median, bound, trials
 	}
 
 	// The middle: either end is half a walk away.
-	step, median := claimAt("middle", backlog/2)
-	limit := 2*median + fullWalk*3/4
-	t.Logf("middle: claim step %v; median scan step %v; full lane walk %v; limit %v", step, median, fullWalk, limit)
+	step, median, limit, trials := claimAt("middle", backlog/2, func(m time.Duration) time.Duration { return 2*m + fullWalk*3/4 })
+	t.Logf("middle: claim step %v; median scan step %v; full lane walk %v; limit %v; trials %d", step, median, fullWalk, limit, trials)
 	if step > limit {
-		t.Fatalf("mid-lane claim step took %v; want at most %v (half a lane walk plus scan cost)", step, limit)
+		t.Fatalf("mid-lane claim step took %v in each of %d trials; want at most %v (half a lane walk plus scan cost)", step, trials, limit)
 	}
 	// A quarter from the enqueue end: removing from the claim end would walk
 	// three quarters of the lane.
-	step, median = claimAt("quarter", backlog/4)
-	limit = 2*median + fullWalk/2
-	t.Logf("quarter: claim step %v; median scan step %v; limit %v", step, median, limit)
+	step, median, limit, trials = claimAt("quarter", backlog/4, func(m time.Duration) time.Duration { return 2*m + fullWalk/2 })
+	t.Logf("quarter: claim step %v; median scan step %v; limit %v; trials %d", step, median, limit, trials)
 	if step > limit {
-		t.Fatalf("claim a quarter from the enqueue end took %v; want at most %v (a quarter walk plus scan cost)", step, limit)
+		t.Fatalf("claim a quarter from the enqueue end took %v in each of %d trials; want at most %v (a quarter walk plus scan cost)", step, trials, limit)
 	}
 }
 
