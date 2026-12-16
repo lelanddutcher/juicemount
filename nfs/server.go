@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -64,9 +63,9 @@ func NewServer(config Config, store *metadata.Store) *Server {
 	// enter it; it also needs to be able to prepare a server while a deferred
 	// JuiceFS/FUSE mount is still recovering. NewHandler only initializes local
 	// state — it does not touch FUSE until an operation is served.
-	exportName := s.config.VolumeName
-	if strings.TrimSpace(exportName) == "" && s.config.MountPoint != "" {
-		exportName = filepath.Base(s.config.MountPoint)
+	exportName := sanitizeExportName(s.config.VolumeName)
+	if exportName == "" && s.config.MountPoint != "" {
+		exportName = sanitizeExportName(filepath.Base(s.config.MountPoint))
 	}
 	s.handler = NewHandler(s.store, s.config.FUSEPath,
 		WithExportName(exportName),

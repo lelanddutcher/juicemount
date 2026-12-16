@@ -49,6 +49,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	jmlibnfs "github.com/lelanddutcher/juicemount/internal/nfs"
+	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
 	"github.com/lelanddutcher/juicemount/internal/testguard"
 	"github.com/lelanddutcher/juicemount/internal/thumbcache"
@@ -1224,7 +1225,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	globalDBPath = cfg.DBPath
 	globalMetricsAddr = cfg.MetricsAddr
 	globalVolumeName = filepath.Base(cfg.MountPoint)
-	if name := strings.TrimSpace(cfg.VolumeName); name != "" {
+	if name := nfsexport.SanitizeName(cfg.VolumeName); name != "" {
 		globalVolumeName = name
 	}
 	globalInstanceID = cplane.LoadOrMintInstanceID(cfg.DBPath)

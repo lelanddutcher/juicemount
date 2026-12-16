@@ -20,10 +20,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 	"golang.org/x/sys/unix"
 )
 
@@ -90,72 +89,16 @@ type Creator struct {
 	syncDir   func(*os.File) error
 }
 
-const maxExportSegmentBytes = 64
-
 // ExportToken validates an NFS export path and returns its 32-character
 // lowercase hex generation token. Valid shapes are:
 //   - "/jm-<32-hex>"
 //   - "/jm-<32-hex>/<safeSegment>"
 //
-// where <32-hex> is 16 random bytes (never all zeros) and <safeSegment> is a
-// single non-empty display-name segment (<= 64 bytes, valid UTF-8, trimmed of
-// leading/trailing whitespace, never "." or "..", and containing no '/', '\\',
-// NUL, or control characters).
+// Validation rules are defined once in internal/nfsexport so nfs, mountbroker,
+// bridge, and unmountd enforce the exact same character set.
 func ExportToken(exportPath string) (string, bool) {
-	if !strings.HasPrefix(exportPath, "/jm-") {
-		return "", false
-	}
-	rest := exportPath[len("/jm-"):]
-	if len(rest) < 32 {
-		return "", false
-	}
-	token := rest[:32]
-	if !validExportToken(token) {
-		return "", false
-	}
-	tail := rest[32:]
-	if tail == "" {
-		return token, true
-	}
-	if !strings.HasPrefix(tail, "/") {
-		return "", false
-	}
-	if !validExportSegment(tail[1:]) {
-		return "", false
-	}
-	return token, true
-}
-
-func validExportToken(token string) bool {
-	if len(token) != 32 {
-		return false
-	}
-	nonzero := false
-	for i := 0; i < 32; i++ {
-		b := token[i]
-		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
-			return false
-		}
-		if b != '0' {
-			nonzero = true
-		}
-	}
-	return nonzero
-}
-
-func validExportSegment(seg string) bool {
-	if seg == "" || len(seg) > maxExportSegmentBytes || !utf8.ValidString(seg) {
-		return false
-	}
-	if strings.TrimSpace(seg) != seg || seg == "." || seg == ".." {
-		return false
-	}
-	for _, r := range seg {
-		if r == '/' || r == '\\' || r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
+	token, _, ok := nfsexport.ParseExportPath(exportPath)
+	return token, ok
 }
 
 // Validate checks that the mount specification carries canonical paths, an

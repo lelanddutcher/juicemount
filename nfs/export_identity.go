@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
+	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 )
 
 const (
@@ -20,7 +18,7 @@ const (
 	exportHandleSize = 4 + exportGenerationSize + 8
 	// Cap the optional Finder display segment to keep mount source paths
 	// compact and well within kernel MAXPATHLEN / custody frame limits.
-	maxExportDisplayNameBytes = 64
+	maxExportDisplayNameBytes = nfsexport.MaxSegmentBytes
 )
 
 // An export identity separates server lifetimes. It is not an authentication
@@ -42,46 +40,14 @@ func newExportIdentity(entropy io.Reader) exportIdentity {
 
 func newExportIdentityWithName(entropy io.Reader, displayName string) exportIdentity {
 	identity := newExportIdentity(entropy)
-	identity.displayName = sanitizeExportDisplayName(displayName)
+	identity.displayName = sanitizeExportName(displayName)
 	return identity
 }
 
-// sanitizeExportDisplayName normalizes an optional single-segment Finder volume
-// display name for the NFS export path. It returns "" when raw is empty or
-// contains path separators, NUL, control characters, invalid UTF-8, or dot
-// traversal segments so callers fall back cleanly to "/jm-<32-hex>".
-func sanitizeExportDisplayName(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" || !utf8.ValidString(s) {
-		return ""
-	}
-	for _, r := range s {
-		if r == '/' || r == '\\' || r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			return ""
-		}
-	}
-	if len(s) > maxExportDisplayNameBytes {
-		s = truncateUTF8Bytes(s, maxExportDisplayNameBytes)
-		s = strings.TrimSpace(s)
-	}
-	if s == "" || s == "." || s == ".." {
-		return ""
-	}
-	return s
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := 0
-	for i := range s {
-		if i > maxBytes {
-			break
-		}
-		cut = i
-	}
-	return s[:cut]
+// sanitizeExportName normalizes an optional single-segment Finder volume
+// display name for the NFS export path using the shared strict allow-list.
+func sanitizeExportName(raw string) string {
+	return nfsexport.SanitizeName(raw)
 }
 
 func (e exportIdentity) validate() error {
@@ -91,7 +57,7 @@ func (e exportIdentity) validate() error {
 	if e.generation == [exportGenerationSize]byte{} {
 		return errors.New("NFS export identity is uninitialized")
 	}
-	if e.displayName != "" && sanitizeExportDisplayName(e.displayName) != e.displayName {
+	if e.displayName != "" && !nfsexport.ValidSegment(e.displayName) {
 		return errors.New("NFS export display name is invalid")
 	}
 	return nil

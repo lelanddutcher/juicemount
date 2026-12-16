@@ -15,6 +15,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 	"golang.org/x/sys/unix"
 )
@@ -57,13 +58,16 @@ type Controller struct {
 	provisionReceipt   *provisionReceipt
 	// H-3 L4: the privileged unmount helper. All fields are guarded by mu
 	// and are never held across a helper call.
-	unmountd        UnmountHelper
-	unmountdLease   UnmountLease
-	unmountdOp      string
-	unmountdState   string
-	unmountdErr     string
-	unmountdProof   *mountbroker.HelperRetirement
-	abandonedKeeper bool
+	unmountd            UnmountHelper
+	unmountdLease       UnmountLease
+	unmountdOp          string
+	unmountdState       string
+	unmountdErr         string
+	unmountdProof       *mountbroker.HelperRetirement
+	unmountdRetryCancel context.CancelFunc
+	unmountdRetryDone   chan struct{}
+	unmountdStopping    bool
+	abandonedKeeper     bool
 	// retireGate orders helper retire requests against withdrawals and owns
 	// the eject-now busy window (/eject-now forces only after the founder's
 	// 30 s floor measured from it). It has its own locks; never held with mu.
@@ -621,6 +625,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 			return errors.New("NFS creation job still active")
 		}
 	}
+	c.cancelHelperRegisterRetry()
 	c.mu.Lock()
 	r, done, s, cmd, probe := c.record, c.commandDone, c.session, c.command, c.capability
 	finalized := c.finalized
@@ -869,6 +874,11 @@ const (
 // waits longer than this for an optional helper.
 var helperRegisterTimeout = 5 * time.Second
 
+// helperRegisterRetryDelay waits once after a failed named-export registration
+// so an upgraded unmountd daemon (whose old instance exits after its idle
+// window) can take over and accept the named receipt.
+var helperRegisterRetryDelay = 35 * time.Second
+
 // HelperStatus is the helper view of this controller for /health and logs.
 type HelperStatus struct {
 	OpID  string `json:"op_id,omitempty"`
@@ -925,6 +935,9 @@ func (c *Controller) HelperOpID() string {
 // registerWithHelper records a receipt for the exact Observed mount and
 // holds the lease. A helper failure never fails the mount: the GUI gates
 // Start on helper approval separately, and the descriptor tier still works.
+// For a named export, one bounded cancellable retry runs after
+// helperRegisterRetryDelay so an upgraded unmountd binary that replaces an
+// idle-cycling older daemon still receives the receipt while the mount is live.
 func (c *Controller) registerWithHelper(rec mountbroker.Record) {
 	c.mu.Lock()
 	h := c.unmountd
@@ -938,7 +951,7 @@ func (c *Controller) registerWithHelper(rec mountbroker.Record) {
 		c.setHelperState("", HelperStateRegisterFailed, "observed record lacks a mount identity")
 		return
 	}
-	token, ok := mountbroker.ExportToken(rec.Spec.ExportPath)
+	token, segment, ok := nfsexport.ParseExportPath(rec.Spec.ExportPath)
 	if !ok {
 		c.setHelperState(op, HelperStateRegisterFailed, "observed record lacks a valid export token")
 		return
@@ -950,24 +963,103 @@ func (c *Controller) registerWithHelper(rec mountbroker.Record) {
 		MntOnName:   rec.Mount.Path,
 		MntFromName: rec.Mount.Source,
 	}}
-	ctx, cancel := context.WithTimeout(context.Background(), helperRegisterTimeout)
+	if err := c.attemptHelperRegister(context.Background(), h, req); err != nil {
+		log.Printf("[nfs] unmount helper register %s failed; descriptor custody only: %v", op, err)
+		c.setHelperState(op, HelperStateRegisterFailed, err.Error())
+		if segment != "" {
+			c.scheduleHelperRegisterRetry(req)
+		}
+	}
+}
+
+func (c *Controller) attemptHelperRegister(parent context.Context, h UnmountHelper, req client.RegisterRequest) error {
+	ctx, cancel := context.WithTimeout(parent, helperRegisterTimeout)
 	lease, err := h.Register(ctx, req)
 	cancel()
 	if err == nil && lease == nil {
 		err = errors.New("helper returned no lease")
 	}
 	if err != nil {
-		log.Printf("[nfs] unmount helper register %s failed; descriptor custody only: %v", op, err)
-		c.setHelperState(op, HelperStateRegisterFailed, err.Error())
-		return
+		return err
 	}
 	c.mu.Lock()
+	if c.retired || c.unmountdStopping || c.unmountdLease != nil {
+		c.mu.Unlock()
+		lease.Close()
+		return nil
+	}
 	c.unmountdLease = lease
-	c.unmountdOp = op
+	c.unmountdOp = req.OpID
 	c.unmountdState = HelperStateRegistered
 	c.unmountdErr = ""
 	c.mu.Unlock()
-	log.Printf("[nfs] unmount helper receipt %s registered (fsid %v)", op, rec.Mount.FSID)
+	log.Printf("[nfs] unmount helper receipt %s registered (fsid %v)", req.OpID, req.FSID)
+	return nil
+}
+
+func (c *Controller) scheduleHelperRegisterRetry(req client.RegisterRequest) {
+	delay := helperRegisterRetryDelay
+	if delay <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.retired || c.unmountdStopping || c.unmountdLease != nil || c.unmountdRetryDone != nil || c.unmountd == nil {
+		c.mu.Unlock()
+		return
+	}
+	retryCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	c.unmountdRetryCancel = cancel
+	c.unmountdRetryDone = done
+	c.mu.Unlock()
+
+	go func() {
+		defer close(done)
+		defer cancel()
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-retryCtx.Done():
+			return
+		}
+		c.mu.Lock()
+		if c.retired || c.unmountdStopping || c.unmountdLease != nil || c.unmountd == nil {
+			c.mu.Unlock()
+			return
+		}
+		h := c.unmountd
+		c.mu.Unlock()
+		if err := c.attemptHelperRegister(retryCtx, h, req); err != nil {
+			if retryCtx.Err() != nil {
+				return
+			}
+			log.Printf("[nfs] unmount helper register retry %s failed; descriptor custody only: %v", req.OpID, err)
+			c.mu.Lock()
+			if !c.retired && !c.unmountdStopping && c.unmountdLease == nil {
+				c.unmountdOp = req.OpID
+				c.unmountdState = HelperStateRegisterFailed
+				c.unmountdErr = err.Error()
+			}
+			c.mu.Unlock()
+		}
+	}()
+}
+
+func (c *Controller) cancelHelperRegisterRetry() {
+	c.mu.Lock()
+	c.unmountdStopping = true
+	cancel := c.unmountdRetryCancel
+	done := c.unmountdRetryDone
+	c.unmountdRetryCancel = nil
+	c.unmountdRetryDone = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func (c *Controller) setHelperState(op, state, detail string) {
@@ -1082,6 +1174,7 @@ func (c *Controller) helperProof() *mountbroker.HelperRetirement {
 // Failure is harmless (the helper's orphan sweep retires an absent fsid), so
 // it is only logged. The lease is released afterwards either way.
 func (c *Controller) finishHelperReceipt(wait time.Duration) {
+	c.cancelHelperRegisterRetry()
 	c.mu.Lock()
 	h, op, lease, proof := c.unmountd, c.unmountdOp, c.unmountdLease, c.unmountdProof
 	c.unmountdLease = nil

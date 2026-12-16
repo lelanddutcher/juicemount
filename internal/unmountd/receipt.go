@@ -17,7 +17,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
-	"unicode/utf8"
+
+	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 )
 
 const (
@@ -97,8 +98,6 @@ func validToken(t string) bool {
 	return err == nil && len(b) == 16 && strings.ToLower(t) == t && t != strings.Repeat("0", 32)
 }
 
-const maxExportSegmentBytes = 64
-
 // tokenCarried is the token leg of the predicate, applied to both the receipt
 // and the live entry. The string positions are those written by the creators
 // in internal/mountbroker and health/fuse_generation.go.
@@ -129,30 +128,8 @@ func nfsTokenCarried(token, fromName string) bool {
 			return false
 		}
 	}
-	exportPath := fromName[idx+1:]
-	prefix := "/jm-" + token
-	if exportPath == prefix {
-		return true
-	}
-	if !strings.HasPrefix(exportPath, prefix+"/") {
-		return false
-	}
-	return validExportSegment(exportPath[len(prefix)+1:])
-}
-
-func validExportSegment(seg string) bool {
-	if seg == "" || len(seg) > maxExportSegmentBytes || !utf8.ValidString(seg) {
-		return false
-	}
-	if strings.TrimSpace(seg) != seg || seg == "." || seg == ".." {
-		return false
-	}
-	for _, r := range seg {
-		if r == '/' || r == '\\' || r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
+	parsedToken, _, ok := nfsexport.ParseExportPath(fromName[idx+1:])
+	return ok && parsedToken == token
 }
 
 // Store is the root-owned receipt directory:
