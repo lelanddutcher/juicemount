@@ -11,11 +11,42 @@ set -euo pipefail
 
 version=5.3
 expected_sha256=0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba
+cache_dir="${JM_CI_BASH_CACHE_DIR:-}"
+
+check_version() {
+  local bin="$1"
+  local ver
+  ver="$("$bin" --version)"
+  ver="${ver%%$'\n'*}"
+  case "$ver" in
+    'GNU bash, version 5.3.0('*')-release '*)
+      printf '%s\n' "$ver"
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+if [ -n "$cache_dir" ]; then
+  cached_binary="${cache_dir}/bash-${version}"
+  if [ -f "$cached_binary" ] && [ ! -L "$cached_binary" ] && [ -x "$cached_binary" ]; then
+    if selected_version="$(check_version "$cached_binary" 2>/dev/null)"; then
+      printf 'JM_TEST_KEYD_BASH=%s\n' "$cached_binary" >> "$GITHUB_ENV"
+      printf 'keyd tests use cached %s at %s\n' "$selected_version" "$cached_binary"
+      exit 0
+    fi
+    printf 'cached private Bash at %s failed version check; rebuilding\n' "$cached_binary" >&2
+  fi
+fi
+
 work="$(mktemp -d "${RUNNER_TEMP}/jm-ci-bash-5.3.XXXXXXXX")"
 chmod 700 "$work"
 archive="$work/bash-${version}.tar.gz"
 
 curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+  --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
   --max-time 180 "https://ftp.gnu.org/gnu/bash/bash-${version}.tar.gz" \
   --output "$archive"
 printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum --check --status
@@ -31,11 +62,21 @@ source_dir="$work/bash-${version}"
 
 binary="$source_dir/bash"
 test -x "$binary"
-selected_version="$("$binary" --version)"
-selected_version="${selected_version%%$'\n'*}"
-case "$selected_version" in
-  'GNU bash, version 5.3.0('*')-release '*) ;;
-  *) printf 'unexpected private Bash version: %s\n' "$selected_version" >&2; exit 1 ;;
-esac
+if ! selected_version="$(check_version "$binary")"; then
+  actual="$("$binary" --version | head -n 1 || true)"
+  printf 'unexpected private Bash version: %s\n' "$actual" >&2
+  exit 1
+fi
+
+if [ -n "$cache_dir" ]; then
+  mkdir -p "$cache_dir"
+  chmod 700 "$cache_dir"
+  tmp_cached="$(mktemp "${cache_dir}/bash-${version}.XXXXXXXX")"
+  cp "$binary" "$tmp_cached"
+  chmod 755 "$tmp_cached"
+  mv -f "$tmp_cached" "${cache_dir}/bash-${version}"
+  binary="${cache_dir}/bash-${version}"
+fi
+
 printf 'JM_TEST_KEYD_BASH=%s\n' "$binary" >> "$GITHUB_ENV"
 printf 'keyd tests use %s at %s\n' "$selected_version" "$binary"

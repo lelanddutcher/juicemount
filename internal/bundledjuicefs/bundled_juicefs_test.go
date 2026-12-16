@@ -243,18 +243,31 @@ func TestSDKSourceMatchesManifest(t *testing.T) {
 	args := []string{"-I", "-B", filepath.Join("..", "..", "scripts", "verify-juicefs-sdk.py")}
 	modcache := os.Getenv("GOMODCACHE")
 	if modcache == "" {
+		if out, err := exec.Command("go", "env", "GOMODCACHE").Output(); err == nil {
+			modcache = strings.TrimSpace(string(out))
+		}
+	}
+	if modcache == "" {
 		if home, err := os.UserHomeDir(); err == nil {
 			modcache = filepath.Join(home, "go", "pkg", "mod")
 		}
 	}
 	archive := filepath.Join(modcache, "cache", "download", "github.com", "juicedata", "juicefs", "@v", "v1.3.1.zip")
+	requireArchive := os.Getenv("CI") == "true" || os.Getenv("CI") == "1" || os.Getenv("JM_REQUIRE_UPSTREAM_ARCHIVE") == "1"
+	archivePresent := false
 	if _, err := os.Stat(archive); err == nil {
 		args = append(args, "--archive", archive)
+		archivePresent = true
+	} else if requireArchive {
+		t.Fatalf("upstream archive absent (%s) with CI/JM_REQUIRE_UPSTREAM_ARCHIVE set; run scripts/fetch-upstream-juicefs-archive.sh", archive)
 	} else {
 		t.Logf("upstream archive absent (%s); verifying recorded hashes only", archive)
 	}
 	out, err := exec.Command(python, args...).CombinedOutput()
 	if err != nil || !strings.Contains(string(out), `"result": "PASS"`) {
 		t.Fatalf("verify-juicefs-sdk.py: %v\n%s", err, out)
+	}
+	if archivePresent && !strings.Contains(string(out), `"upstream_archive_verified": true`) {
+		t.Fatalf("verify-juicefs-sdk.py did not verify upstream archive:\n%s", out)
 	}
 }
