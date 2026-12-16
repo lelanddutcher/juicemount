@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 	_ "modernc.org/sqlite"
@@ -899,6 +900,9 @@ func TestRecoverKeepsUserRowsWithoutMirrorInodeFailClosed(t *testing.T) {
 		"/.juicemount/derivatives/../user.mov",
 		"/.juicemount/derivatives//x.jpg",
 		"/.juicemount/derivativesX/x.jpg",
+		"/.juicemount/derivatives/..\\user.mov",
+		"/.JUICEMOUNT/derivatives/x.jpg",
+		"/.juicemount/Derivatives/x.jpg",
 	} {
 		t.Run(p, func(t *testing.T) {
 			s, root := newOwnedSpoolForRecovery(t)
@@ -945,4 +949,213 @@ func TestRecoverDerivativePruneDoesNotUnblockOrphanFiles(t *testing.T) {
 	if want := fmt.Sprintf("WARN 2 unindexed file(s) in %s preserved untouched", filepath.Join(root, SpoolFilesSubdir)); !strings.Contains(logs.String(), want) {
 		t.Fatalf("orphan diagnostics missing %q in: %s", want, logs)
 	}
+}
+
+func TestIsDerivativeSpoolPathRejectsHostileBytes(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/.juicemount/derivatives/a/poster.jpg":  true,
+		".juicemount/derivatives/poster.jpg":     true,
+		"/.juicemount/derivatives/a\\b.jpg":      false,
+		"/.juicemount/derivatives/a\x00b.jpg":    false,
+		"/.juicemount/derivatives/..\\x":         false,
+		"/.JUICEMOUNT/derivatives/x.jpg":         false,
+		"/.juicemount/Derivatives/x.jpg":         false,
+		"/.juicemount/derivatives/":              false,
+		"/.juicemount/derivatives/a/../../x.mov": false,
+	} {
+		if got := isDerivativeSpoolPath(p); got != want {
+			t.Errorf("isDerivativeSpoolPath(%q)=%v, want %v", p, got, want)
+		}
+	}
+}
+
+// addMirrorFile gives a user path a qualified mirror inode.
+func addMirrorFile(t *testing.T, s *SpoolStore, name string, size int64, ino uint64) {
+	t.Helper()
+	if err := s.Meta().Owner().Insert(metadata.MakeEntry(name, false, size, time.Unix(1700000000, 0), ino)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecoverPrunesDerivativeQualificationFailures(t *testing.T) {
+	for _, kind := range []string{"missing-digest", "hash-mismatch", "continuation-custody"} {
+		t.Run(kind, func(t *testing.T) {
+			s, root := newOwnedSpoolForRecovery(t)
+			logs := captureLog(t)
+			const name = "/.juicemount/derivatives/x/wave.png"
+			id, file := readySpoolRow(t, s, root, name, "deriv-1")
+			switch kind {
+			case "missing-digest":
+				if _, err := s.Meta().Owner().DB().Exec(`UPDATE spool_entries SET sha256=NULL WHERE id=?`, id); err != nil {
+					t.Fatal(err)
+				}
+			case "hash-mismatch":
+				if err := os.WriteFile(file, bytes.Repeat([]byte("x"), len("saved bytes for "+name)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "continuation-custody":
+				if _, err := s.Meta().Owner().DB().Exec(`INSERT INTO spool_bindings(spool_id, incarnation) VALUES(?, 'gone')`, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			report, err := s.RecoverOnBoot(context.Background())
+			if err != nil || report.StaleDerivativesPruned != 1 {
+				t.Fatalf("recovery = (%+v, %v), want one pruned derivative", report, err)
+			}
+			if row, err := s.Meta().Get(id); err == nil && row != nil {
+				t.Fatalf("row survived: %+v", row)
+			}
+			if _, err := os.Lstat(file); !os.IsNotExist(err) {
+				t.Fatalf("spool file survived: %v", err)
+			}
+			if s.ReadFault(name) || s.ReadFaultUnder("/.juicemount/derivatives") {
+				t.Fatal("pruned derivative left a read fault")
+			}
+			if used, _ := s.Capacity(); used != 0 {
+				t.Fatalf("used=%d, want 0", used)
+			}
+			if !strings.Contains(logs.String(), "WARN pruned 1 stale regenerable derivative") {
+				t.Fatalf("missing summary warning: %s", logs)
+			}
+		})
+	}
+}
+
+func TestRecoverMixedUserAndDerivativeKeepsUserState(t *testing.T) {
+	s, root := newOwnedSpoolForRecovery(t)
+	userID, userFile := readySpoolRow(t, s, root, "/Projects/clip.mov", "user-1")
+	userSize := int64(len("saved bytes for /Projects/clip.mov"))
+	addMirrorFile(t, s, "Projects/clip.mov", userSize, 4242)
+	_, derivFile := readySpoolRow(t, s, root, "/.juicemount/derivatives/p/poster.jpg", "deriv-1")
+
+	report, err := s.RecoverOnBoot(context.Background())
+	if err != nil || report.StaleDerivativesPruned != 1 || report.ReadyResumed != 2 {
+		t.Fatalf("recovery = (%+v, %v)", report, err)
+	}
+	if used, _ := s.Capacity(); used != userSize {
+		t.Fatalf("used=%d, want only the user's %d bytes", used, userSize)
+	}
+	if e, ok := s.index.Lookup("/Projects/clip.mov"); !ok || e.ID() != userID {
+		t.Fatalf("user entry missing from index: (%v, %v)", e, ok)
+	}
+	if _, err := os.Lstat(userFile); err != nil {
+		t.Fatalf("user file touched: %v", err)
+	}
+	if _, err := os.Lstat(derivFile); !os.IsNotExist(err) {
+		t.Fatalf("derivative file survived: %v", err)
+	}
+	if s.ReadFault("/.juicemount/derivatives/p/poster.jpg") || s.ReadFaultUnder("/.juicemount/derivatives") || s.ReadFault("/Projects/clip.mov") {
+		t.Fatal("unexpected read fault")
+	}
+}
+
+// A crash after the private file was unlinked but before the row was deleted
+// must be finished by the next boot, without charging or releasing capacity.
+func TestRecoverFinishesDerivativeWhoseFileAlreadyUnlinked(t *testing.T) {
+	s, root := newOwnedSpoolForRecovery(t)
+	userID, _ := readySpoolRow(t, s, root, "/Projects/clip.mov", "user-1")
+	userSize := int64(len("saved bytes for /Projects/clip.mov"))
+	addMirrorFile(t, s, "Projects/clip.mov", userSize, 4242)
+	id, file := readySpoolRow(t, s, root, "/.juicemount/derivatives/p/poster.jpg", "deriv-1")
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	for boot := 1; boot <= 2; boot++ {
+		report, err := s.RecoverOnBoot(context.Background())
+		wantPruned := 0
+		if boot == 1 {
+			wantPruned = 1
+		}
+		if err != nil || report.StaleDerivativesPruned != wantPruned || report.OrphanRowsFailed != 0 {
+			t.Fatalf("boot %d = (%+v, %v)", boot, report, err)
+		}
+		if row, err := s.Meta().Get(id); err == nil && row != nil {
+			t.Fatalf("boot %d: derivative row survived: %+v", boot, row)
+		}
+		if used, _ := s.Capacity(); used != userSize {
+			t.Fatalf("boot %d: used=%d, want %d", boot, used, userSize)
+		}
+		if e, ok := s.index.Lookup("/Projects/clip.mov"); !ok || e.ID() != userID {
+			t.Fatalf("boot %d: user entry lost", boot)
+		}
+		if s.ReadFault("/.juicemount/derivatives/p/poster.jpg") || s.ReadFaultUnder("/.juicemount/derivatives") {
+			t.Fatalf("boot %d: read fault on derivatives", boot)
+		}
+	}
+}
+
+func TestPruneStaleDerivativeRefusesUnsafeSpoolFiles(t *testing.T) {
+	const name = "/.juicemount/derivatives/p/poster.jpg"
+	prune := func(t *testing.T, s *SpoolStore, id int64) {
+		t.Helper()
+		row, err := s.Meta().Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report RecoveryReport
+		if ok, err := s.pruneStaleDerivative(row, &report, true, false); ok || err != nil || report.StaleDerivativesPruned != 0 {
+			t.Fatalf("prune = (%v, %v, %+v), want refusal", ok, err, report)
+		}
+		if after, err := s.Meta().Get(id); err != nil || after == nil {
+			t.Fatalf("row removed: (%v, %v)", after, err)
+		}
+	}
+	t.Run("non-canonical", func(t *testing.T) {
+		s, root := newOwnedSpoolForRecovery(t)
+		_, userFile := readySpoolRow(t, s, root, "/Projects/clip.mov", "user-1")
+		alias := filepath.Join(root, SpoolFilesSubdir) + "/sub/../user-1" // Join would clean it
+		id, err := s.Meta().Insert(name, alias)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prune(t, s, id)
+		if got, err := os.ReadFile(userFile); err != nil || len(got) == 0 {
+			t.Fatalf("aliased user file touched: (%q, %v)", got, err)
+		}
+	})
+	t.Run("symlink-leaf", func(t *testing.T) {
+		s, root := newOwnedSpoolForRecovery(t)
+		target := filepath.Join(t.TempDir(), "outside")
+		if err := os.WriteFile(target, []byte("outside"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(root, SpoolFilesSubdir, "deriv-link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		id, err := s.Meta().Insert(name, link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prune(t, s, id)
+		if _, err := os.Lstat(link); err != nil {
+			t.Fatalf("symlink removed: %v", err)
+		}
+		if got, err := os.ReadFile(target); err != nil || string(got) != "outside" {
+			t.Fatalf("target touched: (%q, %v)", got, err)
+		}
+	})
+	t.Run("symlinked-files-dir", func(t *testing.T) {
+		s, root := newOwnedSpoolForRecovery(t)
+		elsewhere := t.TempDir()
+		victim := filepath.Join(elsewhere, "deriv-1")
+		if err := os.WriteFile(victim, []byte("victim"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		filesDir := filepath.Join(root, SpoolFilesSubdir)
+		if err := os.Remove(filesDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(elsewhere, filesDir); err != nil {
+			t.Fatal(err)
+		}
+		id, err := s.Meta().Insert(name, filepath.Join(filesDir, "deriv-1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		prune(t, s, id)
+		if got, err := os.ReadFile(victim); err != nil || string(got) != "victim" {
+			t.Fatalf("file behind symlinked dir touched: (%q, %v)", got, err)
+		}
+	})
 }

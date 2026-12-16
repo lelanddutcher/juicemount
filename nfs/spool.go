@@ -26,6 +26,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
+	"golang.org/x/sys/unix"
 )
 
 // SpoolFilesSubdir is the sub-directory under the spool root that holds
@@ -1588,6 +1589,11 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 
 		case metadata.DrainReady:
 			if !fileExists {
+				if pruned, err := s.pruneMissingDerivative(r, &report); err != nil {
+					return report, err
+				} else if pruned {
+					continue
+				}
 				if changed, mErr := s.meta.MarkFailed(r.ID, "ready-state row missing spool file after crash"); mErr != nil {
 					return report, fmt.Errorf("recover: mark ready row %d failed: %w", r.ID, mErr)
 				} else if !changed {
@@ -1602,6 +1608,11 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 
 		case metadata.DrainDraining:
 			if !fileExists {
+				if pruned, err := s.pruneMissingDerivative(r, &report); err != nil {
+					return report, err
+				} else if pruned {
+					continue
+				}
 				if changed, mErr := s.meta.MarkFailed(r.ID, "draining-state row missing spool file after crash"); mErr != nil {
 					return report, fmt.Errorf("recover: mark draining row %d failed: %w", r.ID, mErr)
 				} else if !changed {
@@ -1650,6 +1661,9 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			//   • ambiguous (row.Size > 0 but size mismatch): PRESERVE, leave
 			//     failed for the operator. We do not delete >0 finalized bytes.
 			if !fileExists {
+				if _, err := s.pruneMissingDerivative(r, &report); err != nil {
+					return report, err
+				}
 				break // already lost upstream; nothing on disk to recover
 			}
 			fi, statErr := os.Stat(r.SpoolFile)
@@ -1791,7 +1805,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			return fmt.Errorf("recover row %d: unexpected state %s", r.ID, r.DrainState)
 		}
 		if len(r.SHA256) != sha256.Size {
-			if pruned, err := s.pruneStaleDerivative(r, report); err != nil {
+			if pruned, err := s.pruneStaleDerivative(r, report, true, false); err != nil {
 				return err
 			} else if pruned {
 				continue
@@ -1805,7 +1819,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 		}
 		sha, size, err := s.hashFileOnRecovery(r.SpoolFile)
 		if err != nil || size != r.Size || !bytes.Equal(sha, r.SHA256) {
-			if pruned, pErr := s.pruneStaleDerivative(r, report); pErr != nil {
+			if pruned, pErr := s.pruneStaleDerivative(r, report, true, false); pErr != nil {
 				return pErr
 			} else if pruned {
 				continue
@@ -1827,7 +1841,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			continue
 		} // standalone spool recovery has no NFS listener
 		if _, err := s.meta.InspectSpoolContinuation(r.ID, r.NFSPath, r.SpoolFile); err != nil {
-			if pruned, pErr := s.pruneStaleDerivative(r, report); pErr != nil {
+			if pruned, pErr := s.pruneStaleDerivative(r, report, true, false); pErr != nil {
 				return pErr
 			} else if pruned {
 				continue
@@ -1839,7 +1853,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			mirror = owner.LookupByPath(strings.TrimPrefix(r.NFSPath, "/"))
 		}
 		if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
-			if pruned, pErr := s.pruneStaleDerivative(r, report); pErr != nil {
+			if pruned, pErr := s.pruneStaleDerivative(r, report, true, false); pErr != nil {
 				return pErr
 			} else if pruned {
 				continue
@@ -1866,48 +1880,93 @@ const derivativesSpoolPrefix = ".juicemount/derivatives/"
 
 // isDerivativeSpoolPath reports whether nfsPath is a canonical file path
 // strictly beneath .juicemount/derivatives/. Anything non-canonical (".."
-// segments, doubled or trailing slashes) or equal to the directory itself is
-// treated as a user path.
+// segments, doubled or trailing slashes), containing a backslash or NUL, or
+// equal to the directory itself is treated as a user path. Matching is
+// case-sensitive.
 func isDerivativeSpoolPath(nfsPath string) bool {
 	rel := strings.TrimPrefix(nfsPath, "/")
-	if rel == "" || path.Clean(rel) != rel {
+	if rel == "" || strings.ContainsAny(rel, "\\\x00") || path.Clean(rel) != rel {
 		return false
 	}
 	return strings.HasPrefix(rel, derivativesSpoolPrefix) && len(rel) > len(derivativesSpoolPrefix)
 }
 
+// privateSpoolLeaf returns the leaf name of a canonical private spool file
+// path (<root>/files/<leaf>) without touching the filesystem.
+func (s *SpoolStore) privateSpoolLeaf(file string) (string, bool) {
+	if !filepath.IsAbs(file) || filepath.Clean(file) != file || filepath.Dir(file) != filepath.Join(s.root, SpoolFilesSubdir) {
+		return "", false
+	}
+	base := filepath.Base(file)
+	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "/\\\x00") {
+		return "", false
+	}
+	return base, true
+}
+
 // pruneStaleDerivative retires a regenerable derivative row that failed boot
 // qualification so it cannot brick startup. It reports false, without touching
-// anything, for every non-derivative path, for a spool file outside the private
-// files dir, and for a non-regular file: those keep the fail-closed behavior.
-// The private file is removed before the row so a failed removal leaves the
-// row intact; a crash in between only leaves a ready row with a missing file,
-// which the next boot fails without blocking startup.
-func (s *SpoolStore) pruneStaleDerivative(r *metadata.SpoolRow, report *RecoveryReport) (bool, error) {
+// anything, for every non-derivative path, a non-canonical spool file name, a
+// row with a replacement witness, a non-regular leaf, or a symlinked private
+// directory: those keep the fail-closed behavior. The private file is unlinked
+// through pinned directory descriptors before the row is deleted, so a failed
+// unlink leaves the row intact; a crash in between is finished by the
+// missing-file path of the next boot. accounted says whether recovery already
+// charged r.Size to s.used; requireAbsent restricts pruning to rows whose file
+// is confirmed gone.
+func (s *SpoolStore) pruneStaleDerivative(r *metadata.SpoolRow, report *RecoveryReport, accounted, requireAbsent bool) (bool, error) {
 	if !isDerivativeSpoolPath(r.NFSPath) {
 		return false, nil
 	}
-	file := filepath.Clean(r.SpoolFile)
-	if filepath.Dir(file) != filepath.Join(s.root, SpoolFilesSubdir) {
+	base, ok := s.privateSpoolLeaf(r.SpoolFile)
+	if !ok {
 		return false, nil
 	}
-	if fi, err := os.Lstat(file); err == nil {
-		if !fi.Mode().IsRegular() {
+	if w, err := s.meta.ReplacementWitness(r); err != nil || w != nil {
+		return false, nil
+	}
+	rootFD, err := unix.Open(s.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false, nil
+	}
+	root := os.NewFile(uintptr(rootFD), s.root)
+	defer root.Close()
+	files, err := birthOpenDirectoryAt(root, SpoolFilesSubdir)
+	if err != nil {
+		return false, nil
+	}
+	defer files.Close()
+	var st unix.Stat_t
+	switch err := unix.Fstatat(int(files.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case err == nil:
+		if requireAbsent || st.Mode&unix.S_IFMT != unix.S_IFREG {
 			return false, nil
 		}
-		if err := os.Remove(file); err != nil {
-			return false, fmt.Errorf("recover row %d: prune stale derivative file %s: %w", r.ID, file, err)
+		if err := unix.Unlinkat(int(files.Fd()), base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return false, fmt.Errorf("recover row %d: prune stale derivative file %s: %w", r.ID, r.SpoolFile, err)
 		}
-	} else if !os.IsNotExist(err) {
-		return false, fmt.Errorf("recover row %d: inspect stale derivative file %s: %w", r.ID, file, err)
+	case !errors.Is(err, unix.ENOENT):
+		return false, nil
 	}
 	if err := s.meta.Delete(r.ID); err != nil {
 		return false, fmt.Errorf("recover row %d: prune stale derivative row %s: %w", r.ID, r.NFSPath, err)
 	}
-	s.releaseCapacity(r.Size)
+	if accounted {
+		s.releaseCapacity(r.Size)
+	}
 	report.StaleDerivativesPruned++
-	log.Printf("spool recover: WARN pruned stale derivative row %d %s (spool file %s)", r.ID, r.NFSPath, file)
+	log.Printf("spool recover: WARN pruned stale derivative row %d %s (spool file %s)", r.ID, r.NFSPath, r.SpoolFile)
 	return true, nil
+}
+
+// pruneMissingDerivative finishes retiring a derivative row whose private file
+// is already gone (e.g. a crash between unlink and row delete) so it is not
+// failed, held and read-faulted on every boot. No capacity was charged for it.
+func (s *SpoolStore) pruneMissingDerivative(r *metadata.SpoolRow, report *RecoveryReport) (bool, error) {
+	if s.meta.Owner() == nil {
+		return false, nil
+	}
+	return s.pruneStaleDerivative(r, report, false, true)
 }
 
 // logUnindexedSpoolEntries tells operators exactly what recovery is preserving.
