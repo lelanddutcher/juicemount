@@ -45,6 +45,10 @@ type generationAnchor struct {
 	// BootID is the host boot in which Root was last confirmed. Anchors
 	// written before it existed lack it; they are treated as an earlier boot.
 	BootID string `json:"boot_id,omitempty"`
+
+	// previousDevice carries the prior st_dev for one-time post-refresh logging
+	// (unexported; omitted from serialized anchor JSON).
+	previousDevice uint64
 }
 
 // checkGenerationAnchor creates (created) or verifies the anchor that binds
@@ -80,10 +84,25 @@ func checkGenerationAnchor(parent, root *os.File, name, logical, rootPath, bootI
 	if err != nil {
 		return nil, fmt.Errorf("generation anchor unavailable: %w", err)
 	}
-	defer f.Close()
 	if err := generationPrivateFile(f); err != nil {
-		return nil, errors.New("generation anchor is not private")
+		// An atomic replaceGenerationAnchor under ledger.lock unlinks the
+		// previous inode via Renameat; a concurrent pre-lock reader that
+		// opened it just before the rename observes st_nlink == 0. Reopen
+		// once and enforce the full privacy check on the replacement inode.
+		if !created && isUnlinkedRegularFile(f) {
+			_ = f.Close()
+			f, err = privatefile.OpenAt(parent, name+".anchor", os.O_RDONLY, 0600)
+			if err != nil {
+				return nil, fmt.Errorf("generation anchor unavailable: %w", err)
+			}
+			err = generationPrivateFile(f)
+		}
+		if err != nil {
+			_ = f.Close()
+			return nil, errors.New("generation anchor is not private")
+		}
 	}
+	defer f.Close()
 	if created {
 		if err := writeGenerationAnchor(f, generationAnchor{LogicalPath: logical, Root: actual, BootID: bootID}); err != nil {
 			return nil, err
@@ -120,9 +139,17 @@ func checkGenerationAnchor(parent, root *os.File, name, logical, rootPath, bootI
 	if bootID == "" || sameBoot || saved.Root.Path != actual.Path || saved.Root.Inode != actual.Inode {
 		return nil, errors.New("generation root moved or replaced")
 	}
-	log.Printf("generation root %s: device number changed across a reboot (%d -> %d, inode %d); anchor refresh due",
-		rootPath, saved.Root.Device, actual.Device, actual.Inode)
+	current.previousDevice = saved.Root.Device
 	return current, nil
+}
+
+func isUnlinkedRegularFile(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.Mode().IsRegular() && info.Mode().Perm()&0077 == 0 && stat.Nlink == 0 && int(stat.Uid) == os.Geteuid()
 }
 
 func generationPrivateFile(f *os.File) error {
@@ -531,6 +558,10 @@ func reserveFUSEGeneration(logical string, digest string, observe func(context.C
 	if refresh != nil {
 		if err = replaceGenerationAnchor(parent, rootName, *refresh); err != nil {
 			return nil, err
+		}
+		if refresh.previousDevice != 0 && refresh.previousDevice != refresh.Root.Device {
+			log.Printf("generation root %s: device number changed across a reboot (%d -> %d, inode %d); anchor refreshed",
+				rootPath, refresh.previousDevice, refresh.Root.Device, refresh.Root.Inode)
 		}
 	}
 	r.ledger, err = privatefile.OpenAt(r.root, "ledger.jsonl", os.O_RDWR|os.O_CREATE, 0600)
