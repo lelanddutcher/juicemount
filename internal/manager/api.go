@@ -58,6 +58,7 @@ type API struct {
 	// in unit tests that bypass Register; the maintenance handlers
 	// defensively return 501 in that case rather than NPE'ing.
 	maintenance *MaintenanceManager
+	compactEst  estimateRunner // shared, cached compact estimate
 
 	// dests is the SLICE-4 destinations store. Nil in unit tests that
 	// bypass Register; handlers return 503 in that case rather than
@@ -1451,9 +1452,11 @@ func (a *API) handleStatic(w http.ResponseWriter, r *http.Request) {
 	// previous RC's CSS or client logic after the container is replaced.
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	setSecurityHeaders(w.Header())
 	switch filepath.Ext(path) {
 	case ".html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", cspForHTML(data))
 	case ".js":
 		w.Header().Set("Content-Type", "application/javascript")
 	case ".css":

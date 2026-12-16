@@ -133,7 +133,7 @@ func (m *agentRouteMux) Handle(pattern string, handler http.Handler) {
 			next.ServeHTTP(w, r)
 		})
 	}
-	m.mux.Handle(pattern, handler)
+	m.mux.Handle(pattern, withSecurityHeaders(handler))
 }
 
 // routesRegistered, when set, receives every pattern Register registered

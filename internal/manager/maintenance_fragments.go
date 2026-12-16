@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
@@ -211,9 +212,100 @@ func (mm *MaintenanceManager) bgRedisOptions() (*redis.Options, error) {
 	return opts, nil
 }
 
+// compactEstimateTTL is how long a finished estimate answers repeat requests.
+const (
+	compactEstimateTTL = 5 * time.Minute
+	compactEstimateCap = 30 * time.Minute // one scan's limit, whoever waits
+)
+
+// estimateRunner makes the estimate cheap to ask for: at most one scan runs
+// at a time (a second request joins it), and a successful result answers
+// every request for compactEstimateTTL. The zero value is ready to use.
+// The scan runs on its own context, so one caller that leaves does not stop
+// it; the last caller to leave does.
+type estimateRunner struct {
+	mu           sync.Mutex
+	cached       *compactEstimate
+	cachedAt     time.Time
+	flight       *estimateFlight
+	scanOverride func(context.Context) (compactEstimate, error) // tests
+	now          func() time.Time                               // tests
+}
+
+type estimateFlight struct {
+	done    chan struct{}
+	waiters int
+	cancel  context.CancelFunc
+	est     compactEstimate
+	at      time.Time
+	err     error
+}
+
+// get returns an estimate, whether it came from the cache, and when it was
+// made. refresh skips the cache, but never starts a second scan: while one
+// runs, the caller joins it. A failed scan is returned to every waiter and
+// is not cached. A caller whose ctx ends returns at once with ctx.Err().
+func (e *estimateRunner) get(ctx context.Context, refresh bool, scan func(context.Context) (compactEstimate, error)) (compactEstimate, time.Time, bool, error) {
+	now := time.Now
+	if e.now != nil {
+		now = e.now
+	}
+	e.mu.Lock()
+	f := e.flight
+	if f == nil {
+		if e.cached != nil && !refresh && now().Sub(e.cachedAt) < compactEstimateTTL {
+			est, at := *e.cached, e.cachedAt
+			e.mu.Unlock()
+			return est, at, true, nil
+		}
+		scanCtx, cancel := context.WithTimeout(context.Background(), compactEstimateCap)
+		f = &estimateFlight{done: make(chan struct{}), cancel: cancel}
+		e.flight = f
+		go func() {
+			defer cancel()
+			est, err := scan(scanCtx)
+			e.mu.Lock()
+			f.est, f.err, f.at = est, err, now()
+			if err == nil {
+				e.cached, e.cachedAt = &est, f.at
+			}
+			if e.flight == f {
+				e.flight = nil
+			}
+			e.mu.Unlock()
+			close(f.done)
+		}()
+	}
+	f.waiters++
+	e.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.est, f.at, false, f.err
+	case <-ctx.Done():
+		e.mu.Lock()
+		if f.waiters--; f.waiters == 0 {
+			f.cancel()
+			if e.flight == f { // the next request starts a fresh scan
+				e.flight = nil
+			}
+		}
+		e.mu.Unlock()
+		return compactEstimate{}, time.Time{}, false, ctx.Err()
+	}
+}
+
+// compactEstimateReply is the estimate plus where it came from (additive).
+type compactEstimateReply struct {
+	compactEstimate
+	Cached   bool   `json:"cached"`
+	CachedAt string `json:"cached_at"` // when the estimate was made
+}
+
 // handleCompactEstimate is GET /api/maintenance/compact-meta/estimate: how
 // many chunks, files and bytes the next Compact sweep would repack. Scans
-// the whole chunk keyspace; on a big volume it takes a while (30 min cap).
+// the whole chunk keyspace; on a big volume it takes a while (30 min cap),
+// so concurrent requests share one scan and a result is reused for 5
+// minutes. ?refresh=1 asks for a new scan (it joins one already running).
 func (a *API) handleCompactEstimate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "GET", http.StatusMethodNotAllowed)
@@ -223,19 +315,26 @@ func (a *API) handleCompactEstimate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "estimate requires metaURL", http.StatusNotImplemented)
 		return
 	}
-	opts, err := a.maintenance.bgRedisOptions()
-	if err != nil {
-		http.Error(w, "metadata URL: "+err.Error(), http.StatusInternalServerError)
-		return
+	scan := a.compactEst.scanOverride
+	if scan == nil {
+		opts, err := a.maintenance.bgRedisOptions()
+		if err != nil {
+			http.Error(w, "metadata URL: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		scan = func(ctx context.Context) (compactEstimate, error) {
+			rdb := redis.NewClient(opts)
+			defer rdb.Close()
+			return estimateCompaction(ctx, rdb)
+		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
-	defer cancel()
-	rdb := redis.NewClient(opts)
-	defer rdb.Close()
-	est, err := estimateCompaction(ctx, rdb)
+	est, at, cached, err := a.compactEst.get(r.Context(), r.URL.Query().Get("refresh") == "1", scan)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return // the client left
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	writeJSON(w, http.StatusOK, est)
+	writeJSON(w, http.StatusOK, compactEstimateReply{est, cached, at.UTC().Format(time.RFC3339)})
 }
