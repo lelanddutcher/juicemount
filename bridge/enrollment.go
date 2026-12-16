@@ -357,21 +357,40 @@ var macPrincipalRe = regexp.MustCompile(`^mac-[0-9a-f]{12}$`)
 // the serving process does. There the check runs in the serving process
 // ("enroll-verify", verifyPrincipalLoginForwarded). The app checks over macOS
 // networking itself only when the serving process's control socket cannot be
-// reached at all; once the request was sent, a lost or late answer is a
-// failed check, never a second check by another route (service_control.go:
-// no failed call is replaced by an in-process operation).
+// reached at all, or when the serving process answered that it has never been
+// started (so it holds no route and checked nothing); once the request was
+// sent, a lost or late answer is a failed check, never a second check by
+// another route (service_control.go: no failed call is replaced by an
+// in-process operation).
 var verifyPrincipalLogin = func(redisURL, principal, secret string) (bool, string) {
 	if serviceClientBuild {
-		if ok, why, forwarded := verifyPrincipalLoginForwarded(redisURL, principal, secret); forwarded {
-			return ok, why
-		}
+		return verifyPrincipalLoginDesktop(redisURL, principal, secret)
+	}
+	return verifyPrincipalLoginVia(currentPrincipalLoginRoute(redisURL), redisURL, principal, secret)
+}
+
+// verifyPrincipalLoginDesktop is the desktop archive's check: in the serving
+// process, or from the app when the serving process cannot check
+// (verifyPrincipalLoginForwarded's forwarded is false).
+func verifyPrincipalLoginDesktop(redisURL, principal, secret string) (bool, string) {
+	if ok, why, forwarded := verifyPrincipalLoginForwarded(redisURL, principal, secret); forwarded {
+		return ok, why
 	}
 	return verifyPrincipalLoginVia(currentPrincipalLoginRoute(redisURL), redisURL, principal, secret)
 }
 
 // verifyPrincipalLoginForwarded asks the serving process to run the check
 // (its Link node or volume owner is the mount's route). forwarded is false
-// only when the control socket could not be reached, so nothing was sent.
+// only when nothing was checked and the serving process holds no route:
+//   - the control socket could not be reached, so nothing was sent; or
+//   - the serving process answered NotStarted: it is running (its
+//     LaunchAgent is loaded) but no Start has ever given it a Redis address.
+//
+// The second case is the first enrollment on a Mac: Start needs the approved
+// login, and the serving process can only check a login once Start has run.
+// Without this fallback the approved credentials could never be adopted.
+// Every other answer stands: a refusal for another endpoint or a non-Mac
+// principal, a lost or late reply, a failed check (review 3 finding 4).
 func verifyPrincipalLoginForwarded(redisURL, principal, secret string) (ok bool, why string, forwarded bool) {
 	res, reached := forwardServiceCallReached("enroll-verify", []string{redisURL, principal, secret}, nil)
 	if !reached {
@@ -386,14 +405,27 @@ func verifyPrincipalLoginForwarded(redisURL, principal, secret string) (ok bool,
 	if err := json.Unmarshal([]byte(res.Text), &out); err != nil {
 		return false, "the JuiceMount service's answer to the login check could not be read; it is checked again automatically", true
 	}
+	if out.NotStarted && !out.Live && out.Route == enrollVerifyRouteRefused && macPrincipalRe.MatchString(principal) {
+		jmlog.Info("enrollment login check: the serving process has not been started yet; checking from the app over macOS networking")
+		return false, "", false
+	}
 	return out.Live, out.Reason, true
 }
+
+// enrollVerifyRouteRefused is the Route of an "enroll-verify" refusal.
+const enrollVerifyRouteRefused = "refused"
 
 // enrollVerifyResult is the "enroll-verify" answer (never a secret).
 type enrollVerifyResult struct {
 	Live   bool   `json:"live"`
 	Reason string `json:"reason,omitempty"`
 	Route  string `json:"route"`
+	// NotStarted is set only with Route "refused" when the refusal is that
+	// this serving process has never been started with a Redis address: it
+	// checked nothing and holds no route, so the app may check itself
+	// (verifyPrincipalLoginForwarded). Older apps ignore it and keep the
+	// refusal; older serving processes never set it.
+	NotStarted bool `json:"not_started,omitempty"`
 	// ObjectKey is this serving process's object-key status: the
 	// access-key ID its juicefs uses and the refusals seen since that child
 	// started (never a secret). Set only on an object-key status call
@@ -420,7 +452,7 @@ func objectKeyStatusInServingProcess() string {
 // process's Link node to try logins against any host:port on the tailnet.
 func enrollVerifyInServingProcess(redisURL, principal, secret string) string {
 	refuse := func(why string) string {
-		b, _ := json.Marshal(enrollVerifyResult{Live: false, Reason: why, Route: "refused"})
+		b, _ := json.Marshal(enrollVerifyResult{Live: false, Reason: why, Route: enrollVerifyRouteRefused})
 		return string(b)
 	}
 	if redisURL == enrollVerifyOpObjectKeyStatus && principal == "" && secret == "" {
@@ -431,7 +463,11 @@ func enrollVerifyInServingProcess(redisURL, principal, secret string) string {
 	}
 	configured := servingRedisURL.Load()
 	if configured == nil || strings.TrimSpace(*configured) == "" {
-		return refuse("the JuiceMount service has not been started with a Redis address yet, so this Mac's new login was not checked")
+		// Checked after the principal: only a Mac principal's check may move
+		// to the app.
+		b, _ := json.Marshal(enrollVerifyResult{Live: false, Route: enrollVerifyRouteRefused, NotStarted: true,
+			Reason: "the JuiceMount service has not been started with a Redis address yet, so this Mac's new login was not checked"})
+		return string(b)
 	}
 	if !sameRedisEndpoint(*configured, redisURL) {
 		return refuse("the Redis address in Settings is not the one the JuiceMount service runs with, so this Mac's new login was not checked")
