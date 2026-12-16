@@ -938,10 +938,15 @@ func (c *Controller) registerWithHelper(rec mountbroker.Record) {
 		c.setHelperState("", HelperStateRegisterFailed, "observed record lacks a mount identity")
 		return
 	}
+	token, ok := mountbroker.ExportToken(rec.Spec.ExportPath)
+	if !ok {
+		c.setHelperState(op, HelperStateRegisterFailed, "observed record lacks a valid export token")
+		return
+	}
 	req := client.RegisterRequest{OpID: op, RegisterArgs: client.RegisterArgs{
 		Type:        "nfs",
 		FSID:        rec.Mount.FSID,
-		Token:       strings.TrimPrefix(rec.Spec.ExportPath, "/jm-"),
+		Token:       token,
 		MntOnName:   rec.Mount.Path,
 		MntFromName: rec.Mount.Source,
 	}}

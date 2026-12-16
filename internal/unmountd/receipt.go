@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -51,7 +53,7 @@ type Receipt struct {
 // validate checks a receipt's internal consistency, including that the
 // kernel strings carry the token in the type-specific place:
 //
-//   - nfs:     mntfromname = "<host>:/jm-<token>" (mountbroker export generation);
+//   - nfs:     mntfromname = "<host>:/jm-<token>" or "<host>:/jm-<token>/<safeSegment>" (mountbroker export generation);
 //   - macfuse: mntonname   = ".../<token>/<generation %016x>/mount"
 //     (health/fuse_generation.go installation nonce + generation directory).
 func (r Receipt) validate() error {
@@ -95,13 +97,15 @@ func validToken(t string) bool {
 	return err == nil && len(b) == 16 && strings.ToLower(t) == t && t != strings.Repeat("0", 32)
 }
 
+const maxExportSegmentBytes = 64
+
 // tokenCarried is the token leg of the predicate, applied to both the receipt
 // and the live entry. The string positions are those written by the creators
 // in internal/mountbroker and health/fuse_generation.go.
 func tokenCarried(typ MountType, token string, generation uint64, onName, fromName string) bool {
 	switch typ {
 	case TypeNFS:
-		return strings.HasSuffix(fromName, ":/jm-"+token)
+		return nfsTokenCarried(token, fromName)
 	case TypeMacFUSE:
 		if generation == 0 {
 			return false
@@ -109,6 +113,46 @@ func tokenCarried(typ MountType, token string, generation uint64, onName, fromNa
 		return strings.HasSuffix(onName, "/"+token+"/"+fmt.Sprintf("%016x", generation)+"/mount")
 	}
 	return false
+}
+
+func nfsTokenCarried(token, fromName string) bool {
+	if !validToken(token) {
+		return false
+	}
+	idx := strings.Index(fromName, ":/")
+	if idx <= 0 {
+		return false
+	}
+	host := fromName[:idx]
+	for _, r := range host {
+		if r == '/' || r == '\\' || r == 0 || r <= 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	exportPath := fromName[idx+1:]
+	prefix := "/jm-" + token
+	if exportPath == prefix {
+		return true
+	}
+	if !strings.HasPrefix(exportPath, prefix+"/") {
+		return false
+	}
+	return validExportSegment(exportPath[len(prefix)+1:])
+}
+
+func validExportSegment(seg string) bool {
+	if seg == "" || len(seg) > maxExportSegmentBytes || !utf8.ValidString(seg) {
+		return false
+	}
+	if strings.TrimSpace(seg) != seg || seg == "." || seg == ".." {
+		return false
+	}
+	for _, r := range seg {
+		if r == '/' || r == '\\' || r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // Store is the root-owned receipt directory:

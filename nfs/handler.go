@@ -920,6 +920,16 @@ type handlerOptions struct {
 	memBufBudget         int64 // bytes; <= 0 → DefaultMemBufBudget
 	nativePreviewWarmSet bool
 	nativePreviewWarm    bool
+	exportName           string
+}
+
+// WithExportName sets an optional Finder display-name segment appended to the
+// handler's canonical export path ("/jm-<32-hex>/<name>"). Empty or unsafe
+// names fall back cleanly to the bare "/jm-<32-hex>" path.
+func WithExportName(name string) HandlerOption {
+	return func(o *handlerOptions) {
+		o.exportName = name
+	}
 }
 
 // WithNativePreviewWarm copies a mount-scoped opt-in. Nil retains the legacy
@@ -955,7 +965,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 	}
 	fdPool := NewFDPool()
 	h := &JuiceMountHandler{
-		export:    newExportIdentity(rand.Reader),
+		export:    newExportIdentityWithName(rand.Reader, ho.exportName),
 		store:     store,
 		fusePath:  fusePath,
 		fdPool:    fdPool,

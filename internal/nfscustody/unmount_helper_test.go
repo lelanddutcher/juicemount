@@ -223,6 +223,103 @@ func TestNFSRegisterFailureKeepsDescriptorBehaviour(t *testing.T) {
 	}
 }
 
+func TestRegisterWithHelperExtractsGenerationTokenFromNamedExport(t *testing.T) {
+	token := strings.Repeat("0123456789abcdef", 2)
+	opID := strings.Repeat("fedcba9876543210", 2)
+
+	for _, tc := range []struct {
+		name       string
+		exportPath string
+	}{
+		{"legacy", "/jm-" + token},
+		{"named-hyphen", "/jm-" + token + "/zpool-dev"},
+		{"named-space", "/jm-" + token + "/Studio Media"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Controller{}
+			fake := &fakeUnmountd{}
+			c.SetUnmountHelper(fake)
+			source := "127.0.0.1:" + tc.exportPath
+			rec := mountbroker.Record{
+				Version:     1,
+				OperationID: opID,
+				BootID:      "boot",
+				Spec: mountbroker.Spec{
+					MountPath:    "/Volumes/zpool-dev",
+					Source:       source,
+					Endpoint:     "127.0.0.1:12049",
+					ExportPath:   tc.exportPath,
+					MetadataPath: "/private/meta.db",
+				},
+				State: mountbroker.Observed,
+				Mount: &mounttable.MountEntry{
+					Path:   "/Volumes/zpool-dev",
+					Source: source,
+					Type:   "nfs",
+					FSID:   [2]int32{31, 41},
+				},
+			}
+			c.registerWithHelper(rec)
+			regs, _, _ := fake.snapshot()
+			if len(regs) != 1 {
+				t.Fatalf("got %d Register calls, want 1 (status=%+v)", len(regs), c.HelperStatus())
+			}
+			if regs[0].Token != token || len(regs[0].Token) != 32 {
+				t.Fatalf("Register Token = %q (len %d), want 32-char %q", regs[0].Token, len(regs[0].Token), token)
+			}
+			if regs[0].MntFromName != source {
+				t.Fatalf("Register MntFromName = %q, want %q", regs[0].MntFromName, source)
+			}
+			if st := c.HelperStatus(); st.State != HelperStateRegistered {
+				t.Fatalf("HelperStatus = %+v, want registered", st)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		exportPath string
+	}{
+		{"traversal", "/jm-" + token + "/../etc"},
+		{"extra-slash", "/jm-" + token + "/a/b"},
+		{"all-zero", "/jm-00000000000000000000000000000000/zpool"},
+		{"foreign", "/foreign"},
+	} {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			c := &Controller{}
+			fake := &fakeUnmountd{}
+			c.SetUnmountHelper(fake)
+			rec := mountbroker.Record{
+				Version:     1,
+				OperationID: opID,
+				BootID:      "boot",
+				Spec: mountbroker.Spec{
+					MountPath:    "/Volumes/zpool-dev",
+					Source:       "127.0.0.1:" + tc.exportPath,
+					Endpoint:     "127.0.0.1:12049",
+					ExportPath:   tc.exportPath,
+					MetadataPath: "/private/meta.db",
+				},
+				State: mountbroker.Observed,
+				Mount: &mounttable.MountEntry{
+					Path:   "/Volumes/zpool-dev",
+					Source: "127.0.0.1:" + tc.exportPath,
+					Type:   "nfs",
+					FSID:   [2]int32{31, 41},
+				},
+			}
+			c.registerWithHelper(rec)
+			regs, _, _ := fake.snapshot()
+			if len(regs) != 0 {
+				t.Fatalf("invalid export %q called helper Register: %+v", tc.exportPath, regs)
+			}
+			if st := c.HelperStatus(); st.State != HelperStateRegisterFailed {
+				t.Fatalf("invalid export %q HelperStatus = %+v, want register_failed", tc.exportPath, st)
+			}
+		})
+	}
+}
+
 // A busy volume: the descriptor detach is retained. Stop hands the
 // registered fsid to the helper; after the helper's RETIRED proof and a
 // fresh absence it kills only the held custodian and retires the journal.
