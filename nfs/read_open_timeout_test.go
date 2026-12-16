@@ -144,7 +144,7 @@ func TestReadOpenTimeoutFollowsTransportChanges(t *testing.T) {
 	p := netprofile.Default()
 	p.ResetForTransportChange()
 	t.Cleanup(func() { p.ForceClass(nil); p.ResetForTransportChange() })
-	base := fuseStatTimeout
+	base := fuseStatTimeout()
 	for _, c := range []netprofile.LinkClass{netprofile.ClassFast, netprofile.ClassSlow, netprofile.ClassMetered, netprofile.ClassMedium} {
 		c := c
 		p.ForceClass(&c)
@@ -155,7 +155,7 @@ func TestReadOpenTimeoutFollowsTransportChanges(t *testing.T) {
 		if got := readOpenTimeout(); got != want {
 			t.Errorf("class %v bound=%v, want %v", c, got, want)
 		}
-		if fuseStatTimeout != base {
+		if fuseStatTimeout() != base {
 			t.Fatal("read profile changed global metadata bound")
 		}
 	}
