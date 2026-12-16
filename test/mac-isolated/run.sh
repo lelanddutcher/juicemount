@@ -27,7 +27,7 @@ done
 die() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "== $*"; }
 [ "$(uname -s)" = Darwin ] || die "macOS only"
-for tool in redis-server python3 shasum curl pgrep; do command -v "$tool" >/dev/null || die "missing tool: $tool"; done
+for tool in redis-server python3 shasum curl pkill; do command -v "$tool" >/dev/null || die "missing tool: $tool"; done
 case "$ISO" in /*) ;; *) die "--iso-root must be absolute" ;; esac
 ISO="${ISO%/}"
 case "$ISO" in *[[:space:]]*) die "--iso-root may not contain whitespace" ;; esac
@@ -39,36 +39,58 @@ PLIST="$APP/Contents/Info.plist"
 GUI_BIN="$APP/Contents/MacOS/JuiceMount"
 SERVICE_BIN="${SERVICE_BIN:-$APP/Contents/MacOS/juicemount-service}"
 JUICEFS_BIN="${JUICEFS_BIN:-$APP/Contents/MacOS/juicefs}"
-SELF_CMD="$(ps -o command= -p $$)"
-# This script's ancestors (a wrapper shell may also name $ISO) are never orphans.
-ANCESTORS=" $$"; p=$$
-while [ "${p:-0}" -gt 1 ]; do p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"; ANCESTORS="$ANCESTORS $p"; done
 SERVICE_PID=""; REDIS_PID=""; CLEANUP_DONE=0; CLEANUP_PROBLEMS=0
 
 # Processes of this user that name the isolation root, either as an argv/path
 # token ($ISO or $ISO/...) or as JM_APP_ISOLATION_ROOT=$ISO in their environment
-# (juicemount-service never has $ISO in argv). `ps eww` appends the environment.
-# Exact boundaries: $ISO-2 or $ISO.x are other roots. Skips the scanner, this
-# script, its subshells (same command line) and its ancestors. If ps itself
-# fails it reports "?" so a broken scan is never mistaken for a clean one.
+# (juicemount-service never has $ISO in argv). On macOS, `ps -U UID -E -w -w`
+# includes all user processes (with or without a TTY) and appends their full
+# environment. Exact boundaries: $ISO-2 or $ISO.x are other roots. Skips the
+# scanner itself and its real ppid ancestor chain (subshell, run.sh, wrappers)
+# without masking a concurrent sibling run.sh. On ps failure it prints
+# SCAN_ERROR so a broken scan is never mistaken for a clean one.
 ORPHAN_PY='
 import os, re, subprocess, sys
-iso, uid, ancestors, self_cmd = sys.argv[1:5]
-skip = set(ancestors.split()) | {str(os.getpid())}
+iso, uid = sys.argv[1:3]
 pat = re.compile(r"(?:^|[\s=])" + re.escape(iso) + r"(?:/|\s|$)")
 try:
-    out = subprocess.run(["ps", "-u", uid, "eww", "-o", "pid=,command="], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(
+        ["ps", "-U", uid, "-E", "-w", "-w", "-o", "pid=,ppid=,command="],
+        capture_output=True, text=True, check=True,
+    ).stdout
 except Exception:
-    print("?"); sys.exit(0)
+    print("SCAN_ERROR"); sys.exit(0)
+rows = []
+ppids = {}
 for line in out.splitlines():
-    parts = line.strip().split(None, 1)
-    if len(parts) < 2 or parts[0] in skip or (self_cmd and parts[1].startswith(self_cmd)):
+    parts = line.strip().split(None, 2)
+    if len(parts) < 3:
         continue
-    if pat.search(parts[1]):
-        print(parts[0])
+    pid, ppid, cmd = parts
+    ppids[pid] = ppid
+    rows.append((pid, cmd))
+skip = set()
+cur = str(os.getpid())
+while cur and cur not in skip:
+    skip.add(cur)
+    nxt = ppids.get(cur)
+    if not nxt or nxt == "0" or nxt == "1":
+        break
+    cur = nxt
+for pid, cmd in rows:
+    if pid in skip:
+        continue
+    if pat.search(cmd):
+        print(pid)
 '
-orphans() { python3 -I -c "$ORPHAN_PY" "$ISO" "$(id -u)" "$ANCESTORS" "$SELF_CMD"; }
-kill_orphans() { local pid; for pid in $(orphans); do kill "-$1" "$pid" 2>/dev/null; done; }
+orphans() { python3 -I -c "$ORPHAN_PY" "$ISO" "$(id -u)"; }
+kill_orphans() {
+    local pid
+    for pid in $(orphans); do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        kill "-$1" "$pid" 2>/dev/null || true
+    done
+}
 volume_mounted() { mount | grep -F " on $ISO/volume " >/dev/null; }
 # Mount points at or under $ISO (volume, fuse-internal, ...), deepest first.
 iso_mounts() {
@@ -126,7 +148,17 @@ cleanup() {
         echo "WARN: processes still name $ISO; terminating" >&2
         kill_orphans TERM; poll 50 no_orphans || { kill_orphans KILL; poll 30 no_orphans; }
     }
-    if ! no_orphans; then echo "FAIL: orphan processes remain:" >&2; for pid in $(orphans); do ps -p "$pid" -o pid=,command= >&2; done; CLEANUP_PROBLEMS=1; fi
+    if ! no_orphans; then
+        echo "FAIL: orphan processes remain:" >&2
+        for pid in $(orphans); do
+            case "$pid" in
+                SCAN_ERROR) echo "  (process scan failed)" >&2 ;;
+                ''|*[!0-9]*) echo "  (unexpected scanner output: $pid)" >&2 ;;
+                *) ps -p "$pid" -o pid=,command= >&2 || true ;;
+            esac
+        done
+        CLEANUP_PROBLEMS=1
+    fi
     if ! no_mounts; then echo "FAIL: mounts remain under $ISO:" >&2; iso_mounts >&2; CLEANUP_PROBLEMS=1; fi
     [ "$CLEANUP_PROBLEMS" = 1 ] && [ "$rc" = 0 ] && rc=3
     [ "$rc" = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL (exit $rc); logs in $ISO/logs" >&2
