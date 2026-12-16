@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# JuiceMount pre-commit: scan ONLY the staged changes for secrets.
+# Enable once per clone:  git config core.hooksPath .githooks
+set -u
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "pre-commit: gitleaks not found on PATH; skipping secret scan (install: brew install gitleaks)." >&2
+    exit 0
+fi
+
+if ! gitleaks protect --staged --no-banner --redact; then
+    echo "" >&2
+    echo "pre-commit: gitleaks found a possible secret in the staged changes." >&2
+    echo "Remove it (and rotate it if real), or allow a false positive in .gitleaksignore." >&2
+    exit 1
+fi

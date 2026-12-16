@@ -110,6 +110,12 @@ public enum RemediationCategory {
             return "The /verify-pins endpoint didn't respond. The " +
                    "NFS server may be shutting down or already stopped."
         case .startFailed:
+            if lower.contains("belongs to another app build") || lower.contains("background service is unavailable") {
+                return "Another JuiceMount copy or a stale Login Item " +
+                       "registration may be holding the background " +
+                       "service, so this copy can't use it. Your " +
+                       "existing storage was left untouched."
+            }
             return "The NFS server couldn't initialize. The most " +
                    "common cause is a configuration error: wrong " +
                    "Redis URL, wrong bucket, or wrong credentials."
@@ -118,6 +124,11 @@ public enum RemediationCategory {
                    "may be in an inconsistent state — check " +
                    "Activity Monitor for stray juicefs processes."
         case .mountFailed:
+            if lower.contains("mount already in flight") {
+                return "A mount, or a macOS administrator permission " +
+                       "prompt for one, is already waiting. The password " +
+                       "dialog may be hidden behind other windows."
+            }
             return "macOS couldn't mount the NFS volume. Common " +
                    "causes: the admin-password prompt was cancelled, " +
                    "or something else is occupying the mount point."
@@ -129,7 +140,8 @@ public enum RemediationCategory {
     /// Concrete next-step instructions for the user. Per-category
     /// scripts; intentionally specific rather than generic
     /// "try restarting" advice.
-    fileprivate func tryThis() -> String {
+    fileprivate func tryThis(for rawError: String) -> String {
+        let lower = rawError.lowercased()
         switch self {
         case .pinFailed:
             return "Open Preferences and confirm the server is " +
@@ -155,6 +167,11 @@ public enum RemediationCategory {
                    "If any are red, fix the backend first " +
                    "(usually a network issue)."
         case .startFailed:
+            if lower.contains("belongs to another app build") || lower.contains("background service is unavailable") {
+                return "Quit any other JuiceMount copy, then open System " +
+                       "Settings → General → Login Items & Extensions, " +
+                       "toggle JuiceMount off and on, and click Start again."
+            }
             return "Open Preferences, verify the active profile's " +
                    "Redis URL and bucket URL. Test them from " +
                    "terminal with:\n" +
@@ -166,6 +183,12 @@ public enum RemediationCategory {
                    "Monitor for stray 'juicefs' processes and kill " +
                    "any you find."
         case .mountFailed:
+            if lower.contains("mount already in flight") {
+                return "Look for the macOS password dialog (check behind " +
+                       "other windows or the Dock) and approve it. If it " +
+                       "already closed, wait a moment while the mount " +
+                       "finishes, then check the menu bar before trying again."
+            }
             return "Click Mount Now again and approve the password " +
                    "prompt. If a stuck volume still occupies the mount " +
                    "point, quit JuiceMount and restart the Mac. " +
@@ -203,7 +226,7 @@ public func presentRemediation(
             \(category.cause(for: rawError))
 
             Try this:
-            \(category.tryThis())
+            \(category.tryThis(for: rawError))
             """
         alert.alertStyle = .warning
 

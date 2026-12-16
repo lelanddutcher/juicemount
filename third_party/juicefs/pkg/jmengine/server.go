@@ -53,9 +53,15 @@ type Config struct {
 	// AllowPeer decides on the kernel's peer credentials. nil = same user ID
 	// as this process and the parent process of this process.
 	AllowPeer func(uid, pid int) bool
-	// MaxInFlight caps requests being served at once; over it the server
-	// answers EBUSY at once. 0 = 256.
+	// MaxInFlight caps requests being served at once when ClassCaps is nil;
+	// over it the server answers EBUSY at once. 0 = 256.
+	// OpPing, OpHello, and OpShutdown are always exempt.
 	MaxInFlight int
+	// ClassCaps caps requests being served at once per wire.Class. Each class
+	// gets its own reserved slots so saturating bulk cannot starve control,
+	// metadata, or demand reads. nil uses DefaultClassCaps (or scales them
+	// when MaxInFlight is set).
+	ClassCaps map[wire.Class]int
 	// DefaultDeadline bounds a request that names none. 0 = 60 s.
 	DefaultDeadline time.Duration
 	// ProtoMajor/ProtoMinor override the protocol version (tests only).
@@ -63,26 +69,116 @@ type Config struct {
 	Logf                   func(format string, args ...interface{})
 }
 
+const numClasses = 5
+
+// DefaultClassCaps returns the default per-class concurrency caps (sum 256).
+// Each class owns reserved capacity so saturating bulk/background requests
+// cannot starve control, metadata, or demand reads.
+func DefaultClassCaps() map[wire.Class]int {
+	return map[wire.Class]int{
+		wire.ClassCtl:   32,
+		wire.ClassRead:  96,
+		wire.ClassMeta:  64,
+		wire.ClassWrite: 32,
+		wire.ClassBulk:  32,
+	}
+}
+
+func normalizeClass(c wire.Class) wire.Class {
+	if c >= numClasses {
+		return wire.ClassBulk
+	}
+	return c
+}
+
+func className(c wire.Class) string {
+	switch c {
+	case wire.ClassCtl:
+		return "ctl"
+	case wire.ClassRead:
+		return "read"
+	case wire.ClassMeta:
+		return "meta"
+	case wire.ClassWrite:
+		return "write"
+	case wire.ClassBulk:
+		return "bulk"
+	default:
+		return "bulk"
+	}
+}
+
+func resolveClassCaps(maxInFlight int, custom map[wire.Class]int) ([numClasses]int, int) {
+	defaults := DefaultClassCaps()
+	var caps [numClasses]int
+	if custom != nil {
+		for c, v := range defaults {
+			caps[c] = v
+		}
+		for c, v := range custom {
+			if c < numClasses && v > 0 {
+				caps[c] = v
+			}
+		}
+		return caps, 0
+	}
+	if maxInFlight <= 0 || maxInFlight == 256 {
+		for c, v := range defaults {
+			caps[c] = v
+		}
+		return caps, 0
+	}
+	if maxInFlight < numClasses {
+		for c := wire.Class(0); c < numClasses; c++ {
+			caps[c] = maxInFlight
+		}
+		return caps, maxInFlight
+	}
+	// Scale defaults proportionally while reserving at least 1 slot per class.
+	remaining := maxInFlight
+	for c := wire.Class(0); c < numClasses; c++ {
+		caps[c] = 1
+		remaining--
+	}
+	if remaining > 0 {
+		for c := wire.Class(0); c < numClasses; c++ {
+			share := remaining * defaults[c] / 256
+			caps[c] += share
+		}
+		used := 0
+		for c := wire.Class(0); c < numClasses; c++ {
+			used += caps[c]
+		}
+		// Give any rounding remainder to ClassRead first.
+		caps[wire.ClassRead] += maxInFlight - used
+	}
+	return caps, 0
+}
+
 // Server serves one engine on one listener.
 type Server struct {
-	cfg      Config
-	start    time.Time
-	shutdown chan struct{}
-	shutOnce sync.Once
-	closing  atomic.Bool
-	inFlight atomic.Int64
-	conns    atomic.Int64
-	metaOK   atomic.Int64 // unix nanos of the last good engine metadata call
-	objOK    atomic.Int64 // unix nanos of the last good object request (none in step 1)
-	mu       sync.Mutex
-	live     map[net.Conn]struct{}
-	requests sync.Map // op name -> *atomic.Uint64
-	refused  sync.Map // reason -> *atomic.Uint64
-	wg       sync.WaitGroup
+	cfg           Config
+	classCaps     [numClasses]int
+	globalCap     int
+	classInFlight [numClasses]atomic.Int64
+	start         time.Time
+	shutdown      chan struct{}
+	shutOnce      sync.Once
+	closing       atomic.Bool
+	inFlight      atomic.Int64
+	conns         atomic.Int64
+	metaOK        atomic.Int64 // unix nanos of the last good engine metadata call
+	objOK         atomic.Int64 // unix nanos of the last good object request (none in step 1)
+	mu            sync.Mutex
+	live          map[net.Conn]struct{}
+	requests      sync.Map // op name -> *atomic.Uint64
+	refused       sync.Map // reason -> *atomic.Uint64
+	wg            sync.WaitGroup
 }
 
 // New returns a server; call Serve.
 func New(cfg Config) *Server {
+	classCaps, globalCap := resolveClassCaps(cfg.MaxInFlight, cfg.ClassCaps)
 	if cfg.MaxInFlight <= 0 {
 		cfg.MaxInFlight = 256
 	}
@@ -99,7 +195,10 @@ func New(cfg Config) *Server {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...interface{}) {}
 	}
-	return &Server{cfg: cfg, start: time.Now(), shutdown: make(chan struct{}), live: map[net.Conn]struct{}{}}
+	return &Server{
+		cfg: cfg, classCaps: classCaps, globalCap: globalCap,
+		start: time.Now(), shutdown: make(chan struct{}), live: map[net.Conn]struct{}{},
+	}
 }
 
 // Ops is the list of operations this server answers.
@@ -229,16 +328,47 @@ func (s *Server) serveConn(c *net.UnixConn) {
 	if wire.WriteReply(c, wire.Reply{Body: reply}) != nil {
 		return
 	}
-	for {
-		req, err := wire.ReadRequest(c)
-		if err != nil {
-			return
+	connCtx, connCancel := context.WithCancel(context.Background())
+	defer connCancel()
+
+	// Dedicated reader goroutine: blocks in ReadRequest while a handler runs,
+	// so client disconnect (EOF / reset) cancels connCtx promptly without
+	// consuming or corrupting pipelined requests on keep-alive connections.
+	readCh := make(chan wire.Request, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer close(readCh)
+		for {
+			req, err := wire.ReadRequest(c)
+			if err != nil {
+				connCancel()
+				return
+			}
+			select {
+			case readCh <- req:
+			case <-connCtx.Done():
+				return
+			}
 		}
-		rep, closeAfter := s.handle(req)
+	}()
+
+	for {
+		req, ok := <-readCh
+		if !ok {
+			break
+		}
+		rep, closeAfter := s.handle(connCtx, req)
+		if connCtx.Err() != nil {
+			break
+		}
 		if wire.WriteReply(c, rep) != nil || closeAfter {
-			return
+			break
 		}
 	}
+	connCancel()
+	_ = c.Close()
+	<-readerDone
 }
 
 func (s *Server) helloReply() []byte {
@@ -273,22 +403,58 @@ func jsonReply(v interface{}) wire.Reply {
 	return wire.Reply{Body: b}
 }
 
-func (s *Server) handle(req wire.Request) (wire.Reply, bool) {
-	if s.inFlight.Add(1) > int64(s.cfg.MaxInFlight) {
-		s.inFlight.Add(-1)
-		count(&s.refused, "busy")
-		return errReply(syscall.EBUSY), false
+func (s *Server) acquireSlot(raw wire.Class) (func(), bool) {
+	c := normalizeClass(raw)
+	if s.classInFlight[c].Add(1) > int64(s.classCaps[c]) {
+		s.classInFlight[c].Add(-1)
+		return nil, false
 	}
-	defer s.inFlight.Add(-1)
-	count(&s.requests, req.Op.String())
+	if s.globalCap > 0 {
+		if s.inFlight.Add(1) > int64(s.globalCap) {
+			s.inFlight.Add(-1)
+			s.classInFlight[c].Add(-1)
+			return nil, false
+		}
+	} else {
+		s.inFlight.Add(1)
+	}
+	return func() {
+		s.inFlight.Add(-1)
+		s.classInFlight[c].Add(-1)
+	}, true
+}
+
+func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply, bool) {
+	// Liveness and lifecycle ops are always exempt from in-flight caps so a
+	// busy healthy helper always answers pings and shutdown promptly.
 	switch req.Op {
 	case wire.OpPing:
+		count(&s.requests, req.Op.String())
 		// No engine call, no lock, no network: answers while the NAS is gone.
 		return jsonReply(wire.PingReply{
 			Epoch: s.cfg.Epoch, UptimeMs: time.Since(s.start).Milliseconds(),
 			MetaOKAgeMs: ageMs(s.metaOK.Load()), ObjectOKAgeMs: ageMs(s.objOK.Load()),
-			InFlight: s.inFlight.Load() - 1,
+			InFlight: s.inFlight.Load(),
 		}), false
+	case wire.OpShutdown:
+		count(&s.requests, req.Op.String())
+		s.shutOnce.Do(func() { close(s.shutdown) })
+		return wire.Reply{}, true
+	case wire.OpHello:
+		count(&s.requests, req.Op.String())
+		return errReply(syscall.EINVAL), false
+	}
+
+	release, ok := s.acquireSlot(req.Class)
+	if !ok {
+		count(&s.refused, "busy")
+		count(&s.refused, "busy:"+className(normalizeClass(req.Class)))
+		return errReply(syscall.EBUSY), false
+	}
+	defer release()
+
+	count(&s.requests, req.Op.String())
+	switch req.Op {
 	case wire.OpStats:
 		return jsonReply(wire.StatsReply{
 			Epoch: s.cfg.Epoch, UptimeMs: time.Since(s.start).Milliseconds(),
@@ -305,22 +471,17 @@ func (s *Server) handle(req wire.Request) (wire.Reply, bool) {
 		if req.DeadlineMs > 0 {
 			d = time.Duration(req.DeadlineMs) * time.Millisecond
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), d)
+		ctx, cancel := context.WithTimeout(parentCtx, d)
 		defer cancel()
 		a, st := s.cfg.Engine.GetAttr(ctx, r.Inode)
 		if st != 0 {
-			if st != syscall.ETIMEDOUT && st != syscall.EINTR && st != syscall.EIO {
+			if parentCtx.Err() == nil && st != syscall.ETIMEDOUT && st != syscall.EINTR && st != syscall.EIO && st != syscall.ECANCELED {
 				s.NoteMetaOK() // an answer such as ENOENT is a good round trip
 			}
 			return errReply(st), false
 		}
 		s.NoteMetaOK()
 		return jsonReply(a), false
-	case wire.OpShutdown:
-		s.shutOnce.Do(func() { close(s.shutdown) })
-		return wire.Reply{}, true
-	case wire.OpHello:
-		return errReply(syscall.EINVAL), false
 	}
 	return errReply(syscall.ENOSYS), false
 }
