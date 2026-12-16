@@ -95,8 +95,9 @@ type FDPool struct {
 	// openRead is the read-slot opener; nil means os.Open. Tests set it to
 	// script a slow or failing open.
 	openRead func(string) (*os.File, error)
-	// closeFD closes a descriptor the invalidation paths dropped; nil means
-	// fd.Close. Tests set it to script a close that blocks (a busy daemon).
+	// closeFD closes a descriptor the pool dropped (invalidate, displace,
+	// flush, evict, stop); nil means fd.Close. Tests set it to script a close
+	// that blocks (a busy daemon).
 	closeFD func(*os.File)
 	// touched is when each path last began a FUSE open through the pool
 	// (read or write slot). RecentlyOpened uses it to tell whether juicefs
@@ -195,6 +196,11 @@ func (p *FDPool) Get(path string) (*os.File, error) {
 	// open may have looked the path up before a peer's create landed, so
 	// this caller opens on its own once instead of reporting a stale miss.
 	ownOpen := false
+	// toClose collects displaced 0-ref stale fds. They close on return, after
+	// p.mu is released and after this caller's open flight has finished, so
+	// neither other paths nor joiners of this path wait on the close.
+	var toClose []*os.File
+	defer func() { p.closeAll(toClose) }()
 	for {
 		p.mu.Lock()
 		if p.stopped {
@@ -208,7 +214,7 @@ func (p *FDPool) Get(path string) (*os.File, error) {
 			p.mu.Unlock()
 			return fd, nil
 		} else if ok {
-			p.displaceStaleLocked(k, entry)
+			p.displaceStaleLocked(k, entry, &toClose)
 		}
 		if lead := p.readFlights[path]; !ownOpen && lead != nil && !lead.poisoned && time.Since(lead.started) < fdOpenJoinMax {
 			lead.joiners++
@@ -226,13 +232,14 @@ func (p *FDPool) Get(path string) (*os.File, error) {
 			// return ErrClosed).
 			continue
 		}
-		return p.openReadLocked(k)
+		return p.openReadLocked(k, &toClose)
 	}
 }
 
 // openReadLocked is Get's miss path: it runs the open as the leader of a new
-// single-flight record. Caller holds p.mu; it is released on return.
-func (p *FDPool) openReadLocked(k fdKey) (*os.File, error) {
+// single-flight record. Caller holds p.mu; it is released on return. A stale
+// entry it displaces is appended to toClose for the caller to close unlocked.
+func (p *FDPool) openReadLocked(k fdKey, toClose *[]*os.File) (*os.File, error) {
 	rec := p.beginOpenLocked(k)
 	rec.done = make(chan struct{})
 	rec.started = time.Now()
@@ -280,7 +287,7 @@ func (p *FDPool) openReadLocked(k fdKey) (*os.File, error) {
 		fd.Close() // close the one we just opened
 		return existingFD, nil
 	} else if ok {
-		p.displaceStaleLocked(k, entry)
+		p.displaceStaleLocked(k, entry, toClose)
 	}
 	p.entries[k] = &poolEntry{
 		fd:       fd,
@@ -314,6 +321,8 @@ func (p *FDPool) finishFlightLocked(rec *openRec, err error) {
 // previously-cached read fd never satisfies a write call.
 func (p *FDPool) GetWrite(path string, flag int, perm os.FileMode) (*os.File, error) {
 	k := fdKey{path: path, write: true}
+	var toClose []*os.File // displaced 0-ref stale fds; closed unlocked on return
+	defer func() { p.closeAll(toClose) }()
 	p.mu.Lock()
 	if p.stopped {
 		p.mu.Unlock()
@@ -326,7 +335,7 @@ func (p *FDPool) GetWrite(path string, flag int, perm os.FileMode) (*os.File, er
 		p.mu.Unlock()
 		return fd, nil
 	} else if ok {
-		p.displaceStaleLocked(k, entry)
+		p.displaceStaleLocked(k, entry, &toClose)
 	}
 	rec := p.beginOpenLocked(k)
 	p.mu.Unlock()
@@ -358,7 +367,7 @@ func (p *FDPool) GetWrite(path string, flag int, perm os.FileMode) (*os.File, er
 		fd.Close()
 		return existingFD, nil
 	} else if ok {
-		p.displaceStaleLocked(k, entry)
+		p.displaceStaleLocked(k, entry, &toClose)
 	}
 	p.entries[k] = &poolEntry{
 		fd:       fd,
@@ -405,7 +414,8 @@ func (p *FDPool) poisonOpensLocked(match func(fdKey) bool) {
 }
 
 // displaceStaleLocked removes a stale entry from the map so a fresh open can
-// take its slot. A 0-ref stale fd closes immediately; a HELD one is moved to
+// take its slot. A 0-ref stale fd is queued on toClose, which the caller
+// closes once p.mu is released (a FUSE close can block); a HELD one is moved to
 // the orphan list, whose fds are grace-closed by the evict loop (their
 // holders' Releases are key-based and can no longer reach them).
 //
@@ -424,10 +434,10 @@ func (p *FDPool) poisonOpensLocked(match func(fdKey) bool) {
 // fdOrphanGrace anyway.
 //
 // Caller holds p.mu.
-func (p *FDPool) displaceStaleLocked(k fdKey, entry *poolEntry) {
+func (p *FDPool) displaceStaleLocked(k fdKey, entry *poolEntry, toClose *[]*os.File) {
 	delete(p.entries, k)
 	if entry.refCount <= 0 {
-		entry.fd.Close()
+		*toClose = append(*toClose, entry.fd)
 		return
 	}
 	p.orphans = append(p.orphans, orphanEntry{fd: entry.fd, orphaned: time.Now()})
@@ -457,16 +467,20 @@ func (p *FDPool) takePendingLocked(k fdKey) int {
 // Idle entries close immediately; held entries are marked stale so the
 // next Get/GetWrite displaces them with a fresh open through the new
 // mount. Returns (closed, marked) for the caller's log line.
+//
+// The idle fds close after p.mu is released: FlushStale runs right after a
+// remount, when a close through the dead or stalled mount is most likely to
+// block, and holding p.mu across it would stall every READ on every file.
 func (p *FDPool) FlushStale() (closed, marked int) {
+	var toClose []*os.File
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	// An open that started BEFORE the remount may have resolved through the DEAD
 	// mount; pooling it would re-create the #12 "stale fd → 0-byte reads" state
 	// this call exists to clear. Same in-flight hole Invalidate has, same fix.
 	p.poisonOpensLocked(func(fdKey) bool { return true })
 	for k, e := range p.entries {
 		if e.refCount <= 0 {
-			e.fd.Close()
+			toClose = append(toClose, e.fd)
 			delete(p.entries, k)
 			closed++
 		} else if !e.stale {
@@ -474,6 +488,8 @@ func (p *FDPool) FlushStale() (closed, marked int) {
 			marked++
 		}
 	}
+	p.mu.Unlock()
+	p.closeAll(toClose)
 	return closed, marked
 }
 
@@ -625,6 +641,9 @@ func (p *FDPool) invalidatePathClose(path string, includeWrite, deferClose bool)
 	return closed, marked
 }
 
+// closeAll closes descriptors the pool has already unmapped. Callers MUST NOT
+// hold p.mu: a JuiceFS FUSE close flushes and can block for seconds on a busy
+// or remounted daemon, and every Get/GetWrite/Release waits on p.mu.
 func (p *FDPool) closeAll(fds []*os.File) {
 	for _, fd := range fds {
 		if p.closeFD != nil {
@@ -685,9 +704,7 @@ func (p *FDPool) invalidateTree(root string, includeWrite bool) (closed, marked 
 	// Descendant opens already in flight — same hole as Invalidate's.
 	p.poisonOpensLocked(inScope)
 	p.mu.Unlock()
-	for _, fd := range toClose {
-		fd.Close()
-	}
+	p.closeAll(toClose)
 	return closed, marked
 }
 
@@ -842,9 +859,7 @@ func (p *FDPool) evictLoop() {
 				}
 			}
 			p.mu.Unlock()
-			for _, fd := range toClose {
-				fd.Close()
-			}
+			p.closeAll(toClose)
 		}
 	}
 }

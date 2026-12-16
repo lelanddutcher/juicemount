@@ -349,51 +349,84 @@ func fuseGateForSource(src metrics.FUSESource) (chan struct{}, metrics.FUSEGate)
 // abort the Finder operation.
 var errFUSETimeout = nfslib.ErrFUSETimeout
 
-// fuseStatTimeout is the base bound for hot-path FUSE metadata operations.
+// fuseStatTimeout is the bound for hot-path FUSE metadata operations.
 // Foreground READ descriptor acquisition uses readOpenTimeout below.
 // Long enough that a healthy cold-cache fetch (Redis + a MinIO range get on a
 // slow link) completes, short enough that a wedge fails the RPC well within
 // the client's mount timeout.
 //
-// Default is WAN-aware: 800ms on LAN, 2s when JM_WAN_MODE=1. On a LAN the
-// hot-path stats are existence checks served from the SQLite mirror first
-// (FUSE is fallback-only), and a genuine cold fetch is Redis (~1ms) + a
-// MinIO range GET (tens of ms) — 800ms is ample headroom while still
-// failing a wedge fast. 800ms was validated against a real recursive
-// CFexpress-card Finder copy (2026-06-14): with the cache-only CREATE/LOOKUP
-// path it kept CREATE/LOOKUP tail latency ~10x under the soft-mount timeout
-// and the deep-tree copy cleared the metadata danger zone that used to trip
-// "error 100060". Baking it in as the LAN default makes that durable (the
-// prior launchctl setenv was reboot-only). On WAN (high-RTT MinIO over
-// Tailscale/cellular) a cold range GET legitimately takes longer, so the
-// default stays 2s there to avoid spurious JUKEBOX retries.
+// It follows the live link (netprofile), like readOpenTimeout and
+// fuseReadTimeout: 800ms on a fast/medium link, 2s on a slow, metered or
+// high-latency one. On a LAN the hot-path stats are existence checks served
+// from the SQLite mirror first (FUSE is fallback-only), and a genuine cold
+// fetch is Redis (~1ms) + a MinIO range GET (tens of ms) — 800ms is ample
+// headroom while still failing a wedge fast. 800ms was validated against a
+// real recursive CFexpress-card Finder copy (2026-06-14): with the cache-only
+// CREATE/LOOKUP path it kept CREATE/LOOKUP tail latency ~10x under the
+// soft-mount timeout and the deep-tree copy cleared the metadata danger zone
+// that used to trip "error 100060". On a far link (high-RTT MinIO over
+// Tailscale/cellular) a cold range GET legitimately takes longer, so the bound
+// is 2s there to avoid spurious JUKEBOX retries.
 //
-// An explicit JM_FUSE_OP_TIMEOUT_MS always wins over the WAN-aware default.
-var fuseStatTimeout = func() time.Duration {
+// The 2s value used to be gated on JM_WAN_MODE=1, read once at process start
+// and set by nothing a shipped app can reach, so every build ran at 800ms even
+// abroad. The live profile replaces it and follows Wi-Fi/cellular transitions.
+//
+// An explicit JM_FUSE_OP_TIMEOUT_MS always wins over the link-aware default.
+func fuseStatTimeout() time.Duration {
+	if d := time.Duration(fuseStatTimeoutTestOverride.Load()); d > 0 {
+		return d
+	}
+	if d, ok := explicitFUSEOpTimeout(); ok {
+		return d
+	}
+	p := netprofile.Default()
+	return fuseStatTimeoutFor(p.Class(), p.HighLatency())
+}
+
+const (
+	lanFUSEStatTimeout  = 800 * time.Millisecond
+	slowFUSEStatTimeout = 2 * time.Second
+)
+
+func fuseStatTimeoutFor(class netprofile.LinkClass, highLatency bool) time.Duration {
+	if highLatency || class == netprofile.ClassSlow || class == netprofile.ClassMetered {
+		return slowFUSEStatTimeout
+	}
+	return lanFUSEStatTimeout
+}
+
+// fuseStatTimeoutTestOverride, when positive, pins fuseStatTimeout (tests
+// only; atomic because background goroutines of earlier tests still read it).
+var fuseStatTimeoutTestOverride atomic.Int64
+
+// setFUSEStatTimeoutForTest pins fuseStatTimeout to d and returns the restore.
+func setFUSEStatTimeoutForTest(d time.Duration) (restore func()) {
+	old := fuseStatTimeoutTestOverride.Swap(int64(d))
+	return func() { fuseStatTimeoutTestOverride.Store(old) }
+}
+
+// explicitFUSEOpTimeout parses the JM_FUSE_OP_TIMEOUT_MS operator bound.
+func explicitFUSEOpTimeout() (time.Duration, bool) {
 	if v := os.Getenv("JM_FUSE_OP_TIMEOUT_MS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return time.Duration(n) * time.Millisecond
+			return time.Duration(n) * time.Millisecond, true
 		}
 	}
-	if os.Getenv("JM_WAN_MODE") == "1" {
-		return 2 * time.Second
-	}
-	return 800 * time.Millisecond
-}()
+	return 0, false
+}
 
 // readOpenTimeout bounds descriptor acquisition for a foreground READ. A cold
 // absolute-path open can spend more than 800ms resolving metadata on a healthy
 // remote link, before any body read begins. Follow the live profile so a Wi-Fi
-// to WAN transition does not require relaunching with JM_WAN_MODE. Stat/Lstat,
+// to WAN transition does not require a relaunch. Stat/Lstat,
 // ReadDir and mutation budgets remain independent. Explicit operator bounds win.
 func readOpenTimeout() time.Duration {
-	if v := os.Getenv("JM_FUSE_OP_TIMEOUT_MS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return time.Duration(n) * time.Millisecond
-		}
+	if d, ok := explicitFUSEOpTimeout(); ok {
+		return d
 	}
 	p := netprofile.Default()
-	return readOpenTimeoutFor(p.Class(), p.HighLatency(), fuseStatTimeout)
+	return readOpenTimeoutFor(p.Class(), p.HighLatency(), fuseStatTimeout())
 }
 
 func readOpenTimeoutFor(class netprofile.LinkClass, highLatency bool, base time.Duration) time.Duration {
@@ -437,7 +470,7 @@ func mutationOpTimeout() time.Duration {
 		}
 	}
 	p := netprofile.Default()
-	return mutationOpTimeoutFor(p.Class(), p.HighLatency(), fuseStatTimeout)
+	return mutationOpTimeoutFor(p.Class(), p.HighLatency(), fuseStatTimeout())
 }
 
 func mutationOpTimeoutFor(class netprofile.LinkClass, highLatency bool, base time.Duration) time.Duration {
@@ -981,6 +1014,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 	h.readahead.refuseFUSEContentReads = h.testRefuseFUSEContentReads
 	h.readahead.previewRun = h.runNativePreview
 	h.contentRefresh = newContentRefresher(h.refreshContentNow)
+	h.contentRefresh.held = h.fdPool.RecentlyOpened
 	h.readahead.mappingCapture = h.captureReadaheadMapping
 	h.memBuf.refuseFUSEContentReads = h.testRefuseFUSEContentReads
 	// Subtree-rename → pooled-fd invalidation (serving-path integrity).
@@ -1704,7 +1738,7 @@ func (h *JuiceMountHandler) prefetchChildren(dirname string) {
 	// load these background ReadDirs block on the saturated FUSE daemon, and if
 	// they shared nfsLstatGate they'd starve foreground cache-miss metadata RPCs
 	// and head-of-line-block Finder's NFS connection. See prefetchGate's doc.
-	dirEntries, err, ok := readDirWithTimeout(metrics.FUSESrcPrefetch, fusePath, fuseStatTimeout, prefetchGate)
+	dirEntries, err, ok := readDirWithTimeout(metrics.FUSESrcPrefetch, fusePath, fuseStatTimeout(), prefetchGate)
 	if !ok {
 		return
 	}
@@ -1956,7 +1990,7 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 			return
 		}
 
-		isNotExist, ok := lstatNotExistWithTimeout(metrics.FUSESrcPhantomPurge, fusePath, fuseStatTimeout)
+		isNotExist, ok := lstatNotExistWithTimeout(metrics.FUSESrcPhantomPurge, fusePath, fuseStatTimeout())
 		if ok && isNotExist {
 			// Confirm the entry is still the same phantom before deleting —
 			// a concurrent recreate/drain could have re-inserted it.
@@ -3078,12 +3112,9 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	// mount. statWithTimeout returns ok=false on a wedge so we fail this RPC
 	// fast (errFUSETimeout → JUKEBOX) and free the slot instead of blocking.
 	fusePath := jfs.fullPath(filename)
-	info, err, ok := statWithTimeout(metrics.FUSESrcForeground, fusePath, fuseStatTimeout)
-	if !ok {
-		return nil, errFUSETimeout
-	}
-	if err != nil {
-		return nil, os.ErrNotExist
+	info, err, ok := statWithTimeout(metrics.FUSESrcForeground, fusePath, fuseStatTimeout())
+	if err := fallbackStatError(filename, err, ok); err != nil {
+		return nil, err
 	}
 
 	// Cache this stat result into SQLite so we don't fall back again
@@ -3102,6 +3133,27 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 		return &writeSizeInfo{FileInfo: info, size: writeSize}, nil
 	}
 	return info, nil
+}
+
+// fallbackStatError maps the result of the mirror-miss FUSE stat in Stat.
+// Only a definite "not there" (ENOENT, ENOTDIR) is os.ErrNotExist. A timeout is
+// errFUSETimeout. Any other error (EIO, EACCES, a Redis or network failure in
+// the JuiceFS client) says nothing about whether the file exists, so it is a
+// retryable backend error (errBackendBlip → NFS3ERR_JUKEBOX), never NOENT:
+// NOENT makes Finder drop a live file from the window and invalidates the
+// client's handle cache. The cause is kept as text only, so os.IsNotExist and
+// errors.Is(…, fs.ErrNotExist) stay false for it.
+func fallbackStatError(filename string, err error, ok bool) error {
+	switch {
+	case !ok:
+		return errFUSETimeout
+	case err == nil:
+		return nil
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ENOTDIR):
+		return os.ErrNotExist
+	default:
+		return fmt.Errorf("%w: fallback stat %q: %v", errBackendBlip, filename, err)
+	}
 }
 
 // writeSizeInfo wraps FileInfo to override the size with tracked write data.
@@ -3209,7 +3261,7 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	// ModeSymlink entry. Regular files and dirs — and a wedge/ENOENT — fall
 	// through to Stat unchanged, so the regular-file hot path is untouched.
 	fusePath := jfs.fullPath(filename)
-	if fi, ok := lstatWithTimeout(metrics.FUSESrcForeground, fusePath, fuseStatTimeout); ok && fi != nil && fi.Mode()&os.ModeSymlink != 0 {
+	if fi, ok := lstatWithTimeout(metrics.FUSESrcForeground, fusePath, fuseStatTimeout()); ok && fi != nil && fi.Mode()&os.ModeSymlink != 0 {
 		var inode uint64
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
 			inode = st.Ino
@@ -3435,7 +3487,7 @@ func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 	if !jfs.handler.dirListingRetryAllowed(dirname) {
 		return []os.FileInfo{}, nil
 	}
-	dirEntries, err, ok := readDirWithTimeout(metrics.FUSESrcForeground, fusePath, fuseStatTimeout, nfsLstatGate)
+	dirEntries, err, ok := readDirWithTimeout(metrics.FUSESrcForeground, fusePath, fuseStatTimeout(), nfsLstatGate)
 	if !ok {
 		return nil, errFUSETimeout
 	}
@@ -3598,7 +3650,7 @@ func (jfs *juiceFS) coldDirListing(src metrics.FUSESource, dirname string, dirEn
 			if wedged.Load() {
 				return
 			}
-			info, err, ok, held := infoWithTimeout(src, de, gateWait, fuseStatTimeout, gate)
+			info, err, ok, held := infoWithTimeout(src, de, gateWait, fuseStatTimeout(), gate)
 			if !ok {
 				// FUSE wedged/slow mid-listing. Flag it so later workers bail.
 				if wedged.CompareAndSwap(false, true) {
@@ -3678,7 +3730,7 @@ func (jfs *juiceFS) coldDirListing(src metrics.FUSESource, dirname string, dirEn
 // on a hung FUSE call, so several stat budgets without a free slot means the
 // gate is held by hung calls: the pass ends incomplete and is retried later.
 func coldListGateWait() time.Duration {
-	return 4 * fuseStatTimeout
+	return 4 * fuseStatTimeout()
 }
 
 // coldListingEntriesHook lets tests substitute the FUSE readdir result that
@@ -3843,7 +3895,7 @@ func (jfs *juiceFS) refreshUnmirroredDir(dirname, fusePath string) []os.FileInfo
 		return nil
 	}
 
-	dirEntries, err, ok, parked := readDirBounded(metrics.FUSESrcDirRefresh, fusePath, fuseStatTimeout, prefetchGate)
+	dirEntries, err, ok, parked := readDirBounded(metrics.FUSESrcDirRefresh, fusePath, fuseStatTimeout(), prefetchGate)
 	if !ok {
 		// FUSE wedged/slow — give up. The record keeps the next readdir from
 		// re-issuing this while the parked readdir still holds its slot.
@@ -5409,7 +5461,7 @@ func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOper
 	now := time.Now()
 	inode := uint64(0)
 	if !pin.IsOffline() {
-		if fi, ok := lstatWithTimeout(metrics.FUSESrcForeground, jfs.fullPath(dirname), fuseStatTimeout); ok && fi != nil {
+		if fi, ok := lstatWithTimeout(metrics.FUSESrcForeground, jfs.fullPath(dirname), fuseStatTimeout()); ok && fi != nil {
 			if st, sok := fi.Sys().(*syscall.Stat_t); sok && st.Ino != 0 {
 				inode = st.Ino
 			}
@@ -6239,7 +6291,7 @@ func (f *cachedFile) LiveSize() (int64, bool) {
 }
 
 func boundedDescriptorStat(fd *os.File) (os.FileInfo, error) {
-	return boundedDescriptorStatFromSource(metrics.FUSESrcForeground, fd, fuseStatTimeout)
+	return boundedDescriptorStatFromSource(metrics.FUSESrcForeground, fd, fuseStatTimeout())
 }
 
 func boundedDescriptorStatFromSource(src metrics.FUSESource, fd *os.File, bound time.Duration) (os.FileInfo, error) {
@@ -7158,7 +7210,7 @@ func (f *billyFile) LiveSize() (int64, bool) {
 	}
 	// Attribution: FOREGROUND, same as cachedFile.LiveSize — a READ RPC waits.
 	start := time.Now()
-	timer := time.NewTimer(fuseStatTimeout)
+	timer := time.NewTimer(fuseStatTimeout())
 	defer timer.Stop()
 	gateWait, depth, acquired := acquireFUSEGate(fuseFstatGate, timer)
 	if !acquired {
@@ -7338,20 +7390,16 @@ func (r *rootDirInfo) Sys() any {
 // fuseStatTimeout is 800ms. Every jitter spike blows it. So 258 reads each
 // burned the full 800ms and populated nothing.
 //
-// fuseStatTimeout ALREADY specifies 2s for this case — "On WAN (high-RTT MinIO
-// over Tailscale/cellular) a cold range GET legitimately takes longer, so the
-// default stays 2s there" — gated on JM_WAN_MODE=1, a variable set in nothing
-// but test files. Same dead knob that kept the WAN metadata TTLs from ever
-// shipping. This routes it off the measured link instead.
+// fuseStatTimeout specified 2s for this case, but gated on JM_WAN_MODE=1, a
+// variable set in nothing but test files. Same dead knob that kept the WAN
+// metadata TTLs from ever shipping. This routes it off the measured link.
+// fuseStatTimeout itself now follows the live link too (2s on a slow, metered
+// or high-latency link), so on a far link the two budgets meet at 2s; the
+// warmer keeps its own floor and kill switch so it never depends on the
+// foreground class rule.
 //
-// ONLY the warmers get the longer budget, deliberately:
-//   - The foreground path is HEALTHY at 800ms (10 timeouts in 6228 calls).
-//     Raising ITS bound trades a fast failure for a slow one on the RPC a client
-//     is blocked on, and a longer foreground FUSE wait is precisely the JUKEBOX
-//     generator behind "connection interrupted" (see the mount-facts note in
-//     the audit). That is a separate decision with its own evidence bar.
-//   - Warmers already run on their own gate (warmGate) and nobody waits on
-//     them, so a longer bound costs only background time.
+// Warmers run on their own gate (warmGate) and nobody waits on them, so a
+// longer bound costs only background time.
 //
 // The futility breaker still wraps this: if warming fails anyway, it parks.
 // Kill switch JM_WARM_OP_TIMEOUT_MS pins an explicit value.
@@ -7362,10 +7410,9 @@ func warmOpTimeout() time.Duration {
 		}
 	}
 	if netprofile.Default().HighLatency() {
-		// The value fuseStatTimeout already documents for WAN, now reachable.
-		if fuseStatTimeout < 2*time.Second {
+		if d := fuseStatTimeout(); d < 2*time.Second {
 			return 2 * time.Second
 		}
 	}
-	return fuseStatTimeout
+	return fuseStatTimeout()
 }

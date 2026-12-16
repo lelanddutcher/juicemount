@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
 // Peer edits on a Mac (laptop run 2026-11-14, bugs P1 and P2).
@@ -200,10 +201,24 @@ type contentRefresher struct {
 	// maxGap is refreshMaxGap; tests set it.
 	maxGap time.Duration
 
-	// failedCount counts paths whose last refresh failed.
+	// failedCount counts paths whose last refresh failed. While it is above
+	// zero every READ of every file takes mu, so failed paths are swept (see
+	// sweepLocked) and it returns to zero.
 	failedCount atomic.Int64
 
-	refreshed, failed atomic.Int64
+	// held reports whether the pool may still hold fusePath open
+	// (FDPool.RecentlyOpened); nil means always. A failed path the pool no
+	// longer holds is swept: its next open goes to juicefs afresh, the same
+	// rule refreshContent applies before it starts a refresh.
+	held func(fusePath string) bool
+	// spentTTL is how long a path whose retry budget is spent stays after its
+	// last run (refreshSpentTTL); sweepEvery spaces the sweeps
+	// (refreshSweepEvery); spentLogEvery spaces the "budget spent" warning of
+	// one path (refreshSpentLogEvery). Tests set them.
+	spentTTL, sweepEvery, spentLogEvery time.Duration
+	lastSweep                           time.Time // guarded by mu
+
+	refreshed, failed, staleReads, pruned atomic.Int64
 }
 
 // refreshPath is the refresh state of one path. Guarded by contentRefresher.mu.
@@ -219,8 +234,15 @@ type refreshPath struct {
 	attempts int
 	running  bool // a goroutine owns the runs (pending or running)
 	retry    bool // a READ asks for one more run after a failure
-	lastEnd  time.Time
-	lastRun  time.Duration // how long the last run took
+	// pruned: sweepLocked removed the path from paths and from failedCount; a
+	// READ or run that still holds the pointer must not count it again.
+	pruned bool
+	// spentLogAt is when the "budget spent" warning was last logged;
+	// spentQuiet counts the stale READs since then.
+	spentLogAt time.Time
+	spentQuiet int64
+	lastEnd    time.Time
+	lastRun    time.Duration // how long the last run took
 	// ended is closed when a run ends, then replaced.
 	ended chan struct{}
 }
@@ -246,8 +268,64 @@ var errRefreshUnconfirmed = errors.New("kernel did not accept the page notify")
 // refreshMaxGap caps the pause between two refreshes of one path.
 const refreshMaxGap = time.Second
 
+// A path whose retry budget is spent is kept refreshSpentTTL after its last
+// run, then swept; until then each of its READs counts in
+// metrics.RefreshStaleReads and its warning logs at most once per
+// refreshSpentLogEvery (a playing clip READs hundreds of times a second).
+// Sweeps run at most once per refreshSweepEvery, on a READ that already took
+// the lock.
+const (
+	refreshSpentTTL      = time.Minute
+	refreshSweepEvery    = 10 * time.Second
+	refreshSpentLogEvery = 10 * time.Second
+)
+
 func newContentRefresher(run func(uint64, string) error) *contentRefresher {
-	return &contentRefresher{paths: make(map[string]*refreshPath), run: run, maxGap: refreshMaxGap}
+	return &contentRefresher{
+		paths: make(map[string]*refreshPath), run: run, maxGap: refreshMaxGap,
+		spentTTL: refreshSpentTTL, sweepEvery: refreshSweepEvery, spentLogEvery: refreshSpentLogEvery,
+	}
+}
+
+// setFailedLocked moves failedCount when p's failed state changes. Caller
+// holds c.mu.
+func (c *contentRefresher) setFailedLocked(p *refreshPath, wasFailed bool) {
+	if p.pruned {
+		return
+	}
+	if nowFailed := p.failed(); nowFailed != wasFailed {
+		if nowFailed {
+			c.failedCount.Add(1)
+		} else {
+			c.failedCount.Add(-1)
+		}
+	}
+}
+
+// sweepLocked forgets failed paths that no READ will retry: no run going,
+// and either the retry budget is spent and the last run ended spentTTL ago,
+// or the pool no longer holds the file. It runs at most once per sweepEvery.
+// Caller holds c.mu.
+func (c *contentRefresher) sweepLocked(now time.Time) {
+	if c.failedCount.Load() == 0 || now.Sub(c.lastSweep) < c.sweepEvery {
+		return
+	}
+	c.lastSweep = now
+	for name, p := range c.paths {
+		if p.running || !p.failed() {
+			continue
+		}
+		spent := p.attempts >= refreshRetryBudget && now.Sub(p.lastEnd) >= c.spentTTL
+		if !spent && (c.held == nil || c.held(p.fusePath)) {
+			continue
+		}
+		delete(c.paths, name)
+		p.pruned = true
+		c.failedCount.Add(-1)
+		c.pruned.Add(1)
+		jmlog.Info("content refresh: forgot a failed refresh", "path", name,
+			"failed_refreshes", p.attempts, "stale_reads_since_log", p.spentQuiet, "budget_spent", spent)
+	}
 }
 
 // begin records a content hook of name and makes sure a run will cover it.
@@ -323,13 +401,7 @@ func (c *contentRefresher) loop(name string, p *refreshPath) {
 			p.failedAt = target
 			p.attempts++
 		}
-		if nowFailed := p.failed(); nowFailed != wasFailed {
-			if nowFailed {
-				c.failedCount.Add(1)
-			} else {
-				c.failedCount.Add(-1)
-			}
-		}
+		c.setFailedLocked(p, wasFailed)
 		p.lastEnd = time.Now()
 		p.lastRun = p.lastEnd.Sub(start)
 		close(p.ended)
@@ -356,6 +428,7 @@ func (c *contentRefresher) wait(name string, bound time.Duration) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sweepLocked(time.Now())
 	p := c.paths[name]
 	if p == nil {
 		return nil
@@ -365,7 +438,7 @@ func (c *contentRefresher) wait(name string, bound time.Duration) error {
 	// tried: this READ has seen a run end, or has started one itself.
 	tried := false
 	for {
-		if p.covered >= target || c.unsupported.Load() {
+		if p.covered >= target || c.unsupported.Load() || p.pruned {
 			return nil
 		}
 		if p.failedAt >= target {
@@ -375,8 +448,7 @@ func (c *contentRefresher) wait(name string, bound time.Duration) error {
 				// Review L2 of #97. begin resets attempts on every hook, so
 				// during a continuous save this cap never applies: READs keep
 				// answering JUKEBOX while refreshes fail, never old bytes.
-				jmlog.Warn("content refresh: retry budget spent; the READ reads on and may return old bytes",
-					"path", name, "failed_refreshes", p.attempts)
+				c.noteStaleReadLocked(name, p)
 				return nil
 			case p.running && p.started > p.failedAt:
 				// A newer run is already going: wait for it.
@@ -409,6 +481,22 @@ func (c *contentRefresher) wait(name string, bound time.Duration) error {
 	}
 }
 
+// noteStaleReadLocked counts a READ that reads on with the retry budget
+// spent, and logs it at most once per spentLogEvery for the path: a playing
+// clip READs hundreds of times a second, and a warning per READ was a log
+// storm. Caller holds c.mu.
+func (c *contentRefresher) noteStaleReadLocked(name string, p *refreshPath) {
+	c.staleReads.Add(1)
+	metrics.Default().RecordRefreshStaleRead()
+	p.spentQuiet++
+	if now := time.Now(); p.spentLogAt.IsZero() || now.Sub(p.spentLogAt) >= c.spentLogEvery {
+		jmlog.Warn("content refresh: retry budget spent; the READ reads on and may return old bytes",
+			"path", name, "failed_refreshes", p.attempts, "stale_reads", p.spentQuiet)
+		p.spentLogAt = now
+		p.spentQuiet = 0
+	}
+}
+
 // pending reports whether a READ of name would wait in wait: a hook of it
 // is not yet covered by a successful run (or the last run failed).
 func (c *contentRefresher) pending(name string) bool {
@@ -417,6 +505,7 @@ func (c *contentRefresher) pending(name string) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sweepLocked(time.Now())
 	p := c.paths[name]
 	return p != nil && p.covered < p.want
 }
