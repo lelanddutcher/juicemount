@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
         --debug) CONFIG="--debug"; SWIFT_CONFIG="debug" ;;
         --distribution) CONFIG="--distribution"; SWIFT_CONFIG="release"; DISTRIBUTION=1 ;;
         -h|--help)
-            sed -n '1,25p' "$0" | sed 's/^# \?//'
+            sed -n '1,26p' "$0" | sed 's/^# \?//'
             exit 0
             ;;
         *) echo "ERROR: unknown build mode: $1" >&2; exit 2 ;;
@@ -53,7 +53,7 @@ REQUIRE_ISOLATION=0
 case "${JM_REQUIRE_ISOLATION:-}" in
     ""|0) ;;
     1)
-        if [ "$DISTRIBUTION" = 1 ] || [ -z "${JM_ADHOC:-}" ] || [ -z "${JM_QUICK:-}" ] || [ "${JM_BUILD_CHANNEL:-}" = distribution ]; then
+        if [ "$DISTRIBUTION" = 1 ] || [ "${JM_ADHOC:-}" != 1 ] || [ "${JM_QUICK:-}" != 1 ] || [ "${JM_BUILD_CHANNEL:-}" = distribution ]; then
             echo "ERROR: JM_REQUIRE_ISOLATION=1 is for ad-hoc test bundles only: it needs JM_ADHOC=1 and JM_QUICK=1 and forbids --distribution" >&2
             exit 1
         fi

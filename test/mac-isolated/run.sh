@@ -3,8 +3,9 @@
 # See README.md. Never touches /Applications, /Volumes, launchctl, SMAppService,
 # the Keychain or sudo. Needs macOS, redis-server and python3.
 set -u -o pipefail
+USER="${USER:-$(id -un)}"
 
-usage() { sed -n '2,3p' "$0" | sed 's/^# \?//'; echo "Usage: $0 [--build] [--build-dir DIR] [--iso-root DIR] [--volume-name NAME] [--no-isolation-negative-test]"; }
+usage() { sed -n '2,3p' "$0" | sed -E 's/^# ?//'; echo "Usage: $0 [--build] [--build-dir DIR] [--iso-root DIR] [--volume-name NAME] [--no-isolation-negative-test]"; }
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 BUILD=0; BUILD_DIR="$HOME/jm-test-build"; ISO="$HOME/jm-iso"; VOLNAME=""; NEGATIVE=1
@@ -29,6 +30,7 @@ step() { echo "== $*"; }
 for tool in redis-server python3 shasum curl pgrep; do command -v "$tool" >/dev/null || die "missing tool: $tool"; done
 case "$ISO" in /*) ;; *) die "--iso-root must be absolute" ;; esac
 ISO="${ISO%/}"
+case "$ISO" in *[[:space:]]*) die "--iso-root may not contain whitespace" ;; esac
 case "$ISO" in ""|/|/tmp|/tmp/*|/private/tmp|/private/tmp/*|/var/tmp|/var/tmp/*|/Applications|/Applications/*|/Volumes|/Volumes/*|"$HOME"|"$HOME/Library"|"$HOME/Library/"*|"$HOME/.juicemount"*|"$HOME/.juicefs"*)
     die "unsafe --iso-root: $ISO" ;; esac
 [ $((${#ISO} + 7)) -le 103 ] || die "--iso-root too long: $ISO/s.sock must be <= 103 bytes"
@@ -43,22 +45,41 @@ ANCESTORS=" $$"; p=$$
 while [ "${p:-0}" -gt 1 ]; do p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"; ANCESTORS="$ANCESTORS $p"; done
 SERVICE_PID=""; REDIS_PID=""; CLEANUP_DONE=0; CLEANUP_PROBLEMS=0
 
-# Processes whose command line names the isolation root, excluding this script
-# and its subshells (their command line is ours).
-orphans() {
-    local pid
-    for pid in $(pgrep -f -- "$ISO" 2>/dev/null); do
-        case "$ANCESTORS " in *" $pid "*) continue ;; esac
-        [ "$(ps -o command= -p "$pid" 2>/dev/null)" = "$SELF_CMD" ] && continue
-        kill -0 "$pid" 2>/dev/null && echo "$pid"
-    done
-}
+# Processes of this user that name the isolation root, either as an argv/path
+# token ($ISO or $ISO/...) or as JM_APP_ISOLATION_ROOT=$ISO in their environment
+# (juicemount-service never has $ISO in argv). `ps eww` appends the environment.
+# Exact boundaries: $ISO-2 or $ISO.x are other roots. Skips the scanner, this
+# script, its subshells (same command line) and its ancestors. If ps itself
+# fails it reports "?" so a broken scan is never mistaken for a clean one.
+ORPHAN_PY='
+import os, re, subprocess, sys
+iso, uid, ancestors, self_cmd = sys.argv[1:5]
+skip = set(ancestors.split()) | {str(os.getpid())}
+pat = re.compile(r"(?:^|[\s=])" + re.escape(iso) + r"(?:/|\s|$)")
+try:
+    out = subprocess.run(["ps", "-u", uid, "eww", "-o", "pid=,command="], capture_output=True, text=True, check=True).stdout
+except Exception:
+    print("?"); sys.exit(0)
+for line in out.splitlines():
+    parts = line.strip().split(None, 1)
+    if len(parts) < 2 or parts[0] in skip or (self_cmd and parts[1].startswith(self_cmd)):
+        continue
+    if pat.search(parts[1]):
+        print(parts[0])
+'
+orphans() { python3 -I -c "$ORPHAN_PY" "$ISO" "$(id -u)" "$ANCESTORS" "$SELF_CMD"; }
+kill_orphans() { local pid; for pid in $(orphans); do kill "-$1" "$pid" 2>/dev/null; done; }
 volume_mounted() { mount | grep -F " on $ISO/volume " >/dev/null; }
+# Mount points at or under $ISO (volume, fuse-internal, ...), deepest first.
+iso_mounts() {
+    mount | sed -n 's/^.* on \(.*\) ([^()]*)$/\1/p' |
+        awk -v iso="$ISO" 'index($0, iso "/") == 1 || $0 == iso { print length($0), $0 }' | sort -rn | cut -d' ' -f2-
+}
+no_mounts() { [ -z "$(iso_mounts)" ]; }
 # Poll COND (a function) up to N tenths of a second.
 poll() { local n="$1"; shift; while [ "$n" -gt 0 ]; do "$@" && return 0; sleep 0.1; n=$((n - 1)); done; return 1; }
 wait_gone() { ! kill -0 "$1" 2>/dev/null; }
 no_orphans() { [ -z "$(orphans)" ]; }
-not_mounted() { ! volume_mounted; }
 
 FRAME_PY='
 import json, socket, struct, sys
@@ -78,7 +99,7 @@ r = json.loads(read(struct.unpack(">I", read(4))[0]))
 if r.get("error"): raise SystemExit("service error: " + r["error"])
 print("%s|%s" % (r.get("int", 0), r.get("text", "")))
 '
-call() { python3 -I -c "$FRAME_PY" "$ISO/s.sock" "$COMMIT" "$1" "$2" "${@:3}"; }
+call() { local method="$1" timeout="$2"; shift 2; python3 -I -c "$FRAME_PY" "$ISO/s.sock" "$COMMIT" "$method" "$timeout" "$@"; }
 
 cleanup() {
     local rc=$?
@@ -86,27 +107,31 @@ cleanup() {
     CLEANUP_DONE=1; trap - EXIT
     step "teardown"
     if [ -n "$SERVICE_PID" ] && kill -0 "$SERVICE_PID" 2>/dev/null; then
+        # shutdown unmounts and replies, but --serve keeps listening until signalled.
         call shutdown 60 >/dev/null 2>&1 || true
-        poll 600 wait_gone "$SERVICE_PID" || { kill "$SERVICE_PID" 2>/dev/null; poll 100 wait_gone "$SERVICE_PID" || kill -9 "$SERVICE_PID" 2>/dev/null; }
+        kill -TERM "$SERVICE_PID" 2>/dev/null
+        poll 100 wait_gone "$SERVICE_PID" || kill -9 "$SERVICE_PID" 2>/dev/null
     fi
-    if volume_mounted; then
-        umount "$ISO/volume" 2>/dev/null || diskutil unmount force "$ISO/volume" >/dev/null 2>&1 || true
-        poll 100 not_mounted
-    fi
+    for pass in 1 2; do
+        no_mounts && break
+        for m in $(iso_mounts); do
+            umount "$m" 2>/dev/null || diskutil unmount force "$m" >/dev/null 2>&1 || true
+        done
+        poll 50 no_mounts && break
+    done
     if [ -n "$REDIS_PID" ] && kill -0 "$REDIS_PID" 2>/dev/null; then
         kill "$REDIS_PID" 2>/dev/null; poll 100 wait_gone "$REDIS_PID" || kill -9 "$REDIS_PID" 2>/dev/null
     fi
     poll 200 no_orphans || {
         echo "WARN: processes still name $ISO; terminating" >&2
-        orphans | xargs kill 2>/dev/null; poll 50 no_orphans || { orphans | xargs kill -9 2>/dev/null; poll 30 no_orphans; }
+        kill_orphans TERM; poll 50 no_orphans || { kill_orphans KILL; poll 30 no_orphans; }
     }
-    if ! no_orphans; then echo "FAIL: orphan processes remain:" >&2; orphans | xargs ps -o pid=,command= -p >&2; CLEANUP_PROBLEMS=1; fi
-    if volume_mounted; then echo "FAIL: $ISO/volume is still mounted" >&2; CLEANUP_PROBLEMS=1; fi
+    if ! no_orphans; then echo "FAIL: orphan processes remain:" >&2; for pid in $(orphans); do ps -p "$pid" -o pid=,command= >&2; done; CLEANUP_PROBLEMS=1; fi
+    if ! no_mounts; then echo "FAIL: mounts remain under $ISO:" >&2; iso_mounts >&2; CLEANUP_PROBLEMS=1; fi
     [ "$CLEANUP_PROBLEMS" = 1 ] && [ "$rc" = 0 ] && rc=3
     [ "$rc" = 0 ] && echo "RESULT: PASS" || echo "RESULT: FAIL (exit $rc); logs in $ISO/logs" >&2
     exit "$rc"
 }
-trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 if [ "$BUILD" = 1 ]; then
@@ -128,23 +153,44 @@ COMMIT="${JM_COMMIT:-$(/usr/libexec/PlistBuddy -c 'Print :JMBuildCommit' "$PLIST
 REQUIRED="$(/usr/libexec/PlistBuddy -c 'Print :JMRequireIsolation' "$PLIST" 2>/dev/null || true)"
 
 step "preflight ($ISO, commit ${COMMIT:0:12})"
-if mount | grep -F "$ISO" >/dev/null; then die "a mount under $ISO already exists"; fi
+# Refuse before the cleanup trap exists: a session that already owns $ISO must
+# never be torn down by a refused second run.
+no_mounts || die "a mount at or under $ISO already exists"
 no_orphans || die "processes already name $ISO"
+trap cleanup EXIT
 umask 077
 for d in "" tmp data logs spool fuse-internal volume .juicefs .juicefs/cache .juicemount Library Library/Logs \
          Library/Logs/JuiceMount Library/Logs/JuiceMount/stall-dumps mount-transactions objstore redis; do
     mkdir -p "$ISO/$d" && chmod 700 "$ISO/$d" || die "cannot create $ISO/$d"
 done
 
+# Run a command without isolation, bounded to 10 s; output and exit code go to
+# $ISO/logs/neg-NAME.{out,rc}. Returns 1 (after killing it) if it hangs.
+run_neg() {
+    local name="$1" pid; shift
+    ( env -i HOME="$HOME" USER="$USER" PATH="$PATH" "$@" >"$ISO/logs/neg-$name.out" 2>&1; echo $? >"$ISO/logs/neg-$name.rc" ) &
+    pid=$!
+    poll 100 wait_gone "$pid" && return 0
+    pkill -9 -P "$pid" 2>/dev/null; kill -9 "$pid" 2>/dev/null
+    return 1
+}
+real_service="$(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$SERVICE_BIN")"
+SERVICE_REQUIRED="$(/usr/libexec/PlistBuddy -c 'Print :JMRequireIsolation' "$(dirname "$real_service")/../Info.plist" 2>/dev/null || true)"
 if [ "$NEGATIVE" = 1 ] && [ "$REQUIRED" = true ]; then
     step "negative test: bundle must refuse to start without isolation"
-    ( env -i HOME="$HOME" USER="$USER" PATH="$PATH" "$GUI_BIN" >"$ISO/logs/neg-gui.out" 2>&1; echo $? >"$ISO/logs/neg-gui.rc" ) &
-    neg=$!
-    poll 100 wait_gone "$neg" || { pkill -9 -P "$neg" 2>/dev/null; kill -9 "$neg" 2>/dev/null; die "GUI binary without isolation did not exit within 10 s"; }
+    run_neg gui "$GUI_BIN" || die "GUI binary without isolation did not exit within 10 s"
     [ "$(cat "$ISO/logs/neg-gui.rc")" = 78 ] || die "GUI binary without isolation exited $(cat "$ISO/logs/neg-gui.rc"), want 78"
-    env -i HOME="$HOME" USER="$USER" PATH="$PATH" "$SERVICE_BIN" --serve >"$ISO/logs/neg-service.out" 2>&1 && die "service without isolation started"
-    [ ! -e "$ISO/s.sock" ] && ! volume_mounted || die "refused bundle left a socket or mount"
-    echo "ok: GUI exit 78, service refused, no socket or mount"
+    if [ "$SERVICE_REQUIRED" = true ]; then
+        run_neg service "$SERVICE_BIN" --serve || die "service without isolation did not exit within 10 s"
+        [ "$(cat "$ISO/logs/neg-service.rc")" != 0 ] || die "service without isolation started"
+        # Another service already holding control.sock would also fail; only a
+        # JMRequireIsolation refusal proves the guard.
+        grep -q JMRequireIsolation "$ISO/logs/neg-service.out" || die "service refusal did not cite JMRequireIsolation (see $ISO/logs/neg-service.out)"
+    else
+        echo "skip service negative test: $SERVICE_BIN is not in a JMRequireIsolation bundle"
+    fi
+    [ ! -e "$ISO/s.sock" ] && no_mounts || die "refused bundle left a socket or mount"
+    echo "ok: GUI exit 78, service refusal checked, no socket or mount"
 elif [ "$NEGATIVE" = 1 ]; then
     echo "skip negative test: bundle does not carry JMRequireIsolation=true"
 fi
@@ -158,7 +204,7 @@ REDIS_PID=$!
 redis_up() { kill -0 "$REDIS_PID" 2>/dev/null && (exec 3<>"/dev/tcp/127.0.0.1/$REDIS_PORT") 2>/dev/null; }
 poll 100 redis_up || die "redis did not start (port $REDIS_PORT busy?)"
 # `format` rejects --no-usage-report; it only needs the scratch store.
-env HOME="$HOME" TMPDIR="$ISO/tmp" "$JUICEFS_BIN" format --storage file --bucket "$ISO/objstore" \
+env -i HOME="$ISO" USER="$USER" PATH="$PATH" TMPDIR="$ISO/tmp" "$JUICEFS_BIN" format --storage file --bucket "$ISO/objstore" \
     "redis://127.0.0.1:$REDIS_PORT/1" jm-iso-vol >"$ISO/logs/format.log" 2>&1 || die "juicefs format failed (see $ISO/logs/format.log)"
 
 step "start service"

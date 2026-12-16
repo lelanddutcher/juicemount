@@ -39,14 +39,14 @@ func currentWith(full bool, lstat func(string) (os.FileInfo, error)) (Scope, boo
 	required, bundleErr := bundleRequiresIsolation()
 	enabled, haveEnabled := os.LookupEnv("JM_APP_ISOLATION")
 	root, haveRoot := os.LookupEnv("JM_APP_ISOLATION_ROOT")
+	if bundleErr != nil {
+		return Scope{}, false, bundleErr
+	}
 	if !haveEnabled && !haveRoot {
 		if required {
 			return Scope{}, false, errors.New("this app bundle requires an isolated namespace (JMRequireIsolation); set JM_APP_ISOLATION=1 and JM_APP_ISOLATION_ROOT")
 		}
 		return Scope{}, false, nil
-	}
-	if bundleErr != nil {
-		return Scope{}, false, bundleErr
 	}
 	if !haveEnabled || enabled != "1" || !haveRoot || root == "" {
 		return Scope{}, false, errors.New("incomplete app isolation opt-in")

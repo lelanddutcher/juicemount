@@ -30,15 +30,17 @@ Ports (loopback only): `JM_ISO_REDIS_PORT` 21379, `JM_ISO_NFS_PORT` 21049,
 
 1. **Negative test.** If the bundle carries `JMRequireIsolation=true`, the GUI
    binary started without `JM_APP_ISOLATION` must exit `78` within 10 s, the
-   service `--serve` must refuse, and no socket or mount may appear.
+   service `--serve` (if its bundle carries the key) must exit non-zero citing
+   `JMRequireIsolation`, and no socket or mount may appear. Both are time-bounded.
 2. Scratch Redis + `juicefs format`, service start, framed `ready` and `start`.
 3. A mount on `$ISO/volume` within 15 s, `/health` on the metrics port.
 4. A 4 MiB+ random file: write + fsync, SHA-256 read-back, rename, SHA-256, unlink.
-5. Teardown: framed `shutdown`, unmount, stop Redis, and no process left whose
-   command line names the root. Exit `0` on pass, `3` if only teardown failed.
+5. Teardown: framed `shutdown`, then `SIGTERM` to the service, unmount everything
+   under the root (`volume` and `fuse-internal`), stop Redis, and no process left
+   that names the root in argv or in `JM_APP_ISOLATION_ROOT`. Exit `0` on pass, `3` if only teardown failed.
 
-Logs stay in `$ISO/logs`. A new run refuses to start if a mount or process
-already names the root. Remove the root yourself when done.
+Logs stay in `$ISO/logs`. A new run refuses to start, without touching the
+existing session, if a mount or process already names the root. Remove the root yourself when done.
 
 `JM_REQUIRE_ISOLATION=1` is for test bundles only: `build-app.sh` refuses it with
 `--distribution` and without `JM_ADHOC=1 JM_QUICK=1`.
