@@ -19,7 +19,8 @@
 # --distribution is the fail-closed shipping path: it requires explicit exact
 # source identity, Developer ID signing, notarization, stapling, Sparkle
 # appcast signing, and final artifact verification.
-# JM_BUILD_NUMBER must exceed every build in the published feed (SUFeedURL,
+# JM_BUILD_NUMBER must also exceed every build in release/builds.tsv (the
+# ledger of all issued numbers, private test builds included) and every build in the published feed (SUFeedURL,
 # fetched live; JM_PREVIOUS_APPCAST may supply a downloaded copy). JM_APPCAST is
 # refused outside --distribution; only --distribution stamps JMBuildChannel.
 # JM_REQUIRE_ISOLATION=1 (test bundles; needs JM_ADHOC=1 JM_QUICK=1) stamps
@@ -36,7 +37,7 @@ while [ $# -gt 0 ]; do
         --debug) CONFIG="--debug"; SWIFT_CONFIG="debug" ;;
         --distribution) CONFIG="--distribution"; SWIFT_CONFIG="release"; DISTRIBUTION=1 ;;
         -h|--help)
-            sed -n '1,26p' "$0" | sed 's/^# \?//'
+            sed -n '1,27p' "$0" | sed 's/^# \?//'
             exit 0
             ;;
         *) echo "ERROR: unknown build mode: $1" >&2; exit 2 ;;
@@ -145,6 +146,40 @@ if [ "$DISTRIBUTION" = 1 ]; then
        (( ${#JM_BUNDLE_BUILD_NUMBER} > 15 )) ||
        (( JM_BUNDLE_BUILD_NUMBER <= 13 )); then
         echo "ERROR: JM_BUILD_NUMBER must be a positive decimal integer greater than 13 (the current RC build)" >&2
+        exit 1
+    fi
+    # Every build number ever issued (public or private test) is recorded in
+    # release/builds.tsv. A number in the ledger is spent even if it never
+    # reached the feed, so a private test build can never be reused publicly.
+    # Append a row for each new build. Fail closed on any parse problem.
+    if ! LEDGER_MAX_BUILD="$(python3 -I -B - "$PROJECT_ROOT/release/builds.tsv" <<'PY'
+import re, sys
+try:
+    lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+except (OSError, UnicodeDecodeError) as err:
+    sys.exit("cannot read ledger: %s" % err)
+if lines and lines[-1] == "":
+    lines.pop()
+if not lines or lines[0].split("\t") != ["build", "version", "channel", "commit", "notes"]:
+    sys.exit("missing or wrong header")
+seen = set()
+for number, line in enumerate(lines[1:], 2):
+    fields = line.split("\t")
+    if len(fields) != 5 or not re.fullmatch(r"[1-9][0-9]{0,14}", fields[0]):
+        sys.exit("malformed row at line %d" % number)
+    if fields[0] in seen:
+        sys.exit("duplicate build %s at line %d" % (fields[0], number))
+    seen.add(fields[0])
+if not seen:
+    sys.exit("ledger lists no builds")
+print(max(int(b) for b in seen))
+PY
+)"; then
+        echo "ERROR: release/builds.tsv is missing or invalid; refusing distribution build" >&2
+        exit 1
+    fi
+    if (( JM_BUNDLE_BUILD_NUMBER <= LEDGER_MAX_BUILD )); then
+        echo "ERROR: JM_BUILD_NUMBER ($JM_BUNDLE_BUILD_NUMBER) must exceed the highest build in release/builds.tsv ($LEDGER_MAX_BUILD); issued numbers are never reused" >&2
         exit 1
     fi
     # Sparkle offers an update only when the new CFBundleVersion compares
