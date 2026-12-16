@@ -229,6 +229,7 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 	const batchSize = 256
 	changed := make(map[string]struct{})
 	observedAttrs := make(map[string]ResidentAttr, len(entries))
+	revalidatedAt := time.Now()
 	for start := 0; start < len(keys); start += batchSize {
 		end := min(start+batchSize, len(keys))
 		pipe := rdb.Pipeline()
@@ -268,7 +269,6 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 		}
 	}
 
-	revalidatedAt := time.Now()
 	if r.testBeforeRevalidatePublish != nil {
 		r.testBeforeRevalidatePublish()
 	}
