@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -63,21 +64,27 @@ func (f *fakeConn) requests() []Request {
 }
 
 func clientWith(conns ...*fakeConn) (*Client, *int) {
+	return clientWithOptions(Options{CallTimeout: 100 * time.Millisecond, ReclaimWindow: 300 * time.Millisecond}, conns...)
+}
+
+// clientWithOptions is clientWith with the timings (and anything else but the
+// dialer) chosen by the test.
+func clientWithOptions(opts Options, conns ...*fakeConn) (*Client, *int) {
 	n := 0
 	var mu sync.Mutex
-	return New(Options{CallTimeout: 100 * time.Millisecond, ReclaimWindow: 300 * time.Millisecond,
-		Dial: func(service, req string) (Conn, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if service != MachService || req != DaemonRequirement() {
-				return nil, errors.New("dialed the wrong service or without the daemon requirement")
-			}
-			c := conns[n]
-			if n < len(conns)-1 {
-				n++
-			}
-			return c, nil
-		}}), &n
+	opts.Dial = func(service, req string) (Conn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if service != MachService || req != DaemonRequirement() {
+			return nil, errors.New("dialed the wrong service or without the daemon requirement")
+		}
+		c := conns[n]
+		if n < len(conns)-1 {
+			n++
+		}
+		return c, nil
+	}
+	return New(opts), &n
 }
 
 func TestDaemonCodesAreTypedErrors(t *testing.T) {
@@ -182,7 +189,19 @@ func TestLeaseRebindsAfterDaemonRestart(t *testing.T) {
 		}
 		return Response{Code: CodeBadRequest}, nil
 	})
-	c, _ := clientWith(conn)
+	// The fake answers instantly, so the call timeout and reclaim window here
+	// only bound a real hang. They must not be tight: on an oversubscribed
+	// runner a 100 ms call or a 300 ms window (shorter than rebind's 250 ms
+	// first backoff plus a scheduling stall) expires on a healthy lease.
+	// Readiness is the client's own "re-bound" log line, not a poll.
+	rebound := make(chan struct{})
+	var reboundOnce sync.Once
+	c, _ := clientWithOptions(Options{CallTimeout: 30 * time.Second, ReclaimWindow: 60 * time.Second,
+		Logf: func(format string, _ ...any) {
+			if strings.Contains(format, "re-bound") {
+				reboundOnce.Do(func() { close(rebound) })
+			}
+		}}, conn)
 	reg := validRegister()
 	l, rec, err := c.Register(context.Background(), RegisterRequest{OpID: reg.OpID, RegisterArgs: *reg.Register})
 	if err != nil || rec.OpID != reg.OpID {
@@ -190,23 +209,17 @@ func TestLeaseRebindsAfterDaemonRestart(t *testing.T) {
 	}
 	defer l.Close()
 	conn.events <- EventInterrupted
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		n := 0
-		for _, r := range conn.requests() {
-			if r.Op == OpReclaim {
-				n++
-			}
-		}
-		if n >= 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-rebound:
+	case <-l.Lost():
+		t.Fatalf("lease lost after a recoverable restart: %v", l.Err())
+	case <-time.After(30 * time.Second):
+		t.Fatal("lease never re-bound after the daemon restart")
 	}
 	select {
 	case <-l.Lost():
 		t.Fatalf("lease lost after a recoverable restart: %v", l.Err())
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 	var reclaims int
 	for _, r := range conn.requests() {

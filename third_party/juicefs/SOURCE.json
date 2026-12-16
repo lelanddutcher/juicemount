@@ -1108,7 +1108,7 @@
     }
   },
   "local_files": {
-    "cmd/jm_engine.go": "49411022662bbb95505d536e4b3539695e20bcb634439cd45922516e69160ec8",
+    "cmd/jm_engine.go": "237a48f1d9bbc892fa45e041cf686537ae0890ccbd9ab9e04789f1d8be90337f",
     "cmd/jm_fence.go": "11959cce13a1e10985fed61e172cff969bd04c1d8200ab79e723d611b9210b33",
     "pkg/chunk/demand_first.go": "568b12cddfe47830985e8774214b3123316a3b268b385d4c998e1e9c1675d790",
     "pkg/chunk/demand_first_test.go": "7ed56d3b9ae0b73535c18b563a7206618c24b39f0ff699ab90e81833b316b0b4",
@@ -1130,8 +1130,8 @@
     "pkg/jmengine/peer_darwin.go": "01d15bdaecf072d2235d0bd9dab4a1ba7dea709a82c24663a4cb0a7804c61dc1",
     "pkg/jmengine/peer_linux.go": "9cad03baf72d92816eedc89981ae5239f5dbc5832a317a9daf5f47ef6ef340b9",
     "pkg/jmengine/peer_other.go": "9d97fc58eabc7789c911599e6df833a8eef4ac315effeaf71e6c499114963644",
-    "pkg/jmengine/server.go": "9e366b45996e62c7829508e7dc3035cb8bf981304f5dd5da43dd0f9281121a12",
-    "pkg/jmengine/server_test.go": "c25bf4d68b8039bc803c45cfef36442f05a38f7ad5b8b22c108233311017c79b",
+    "pkg/jmengine/server.go": "3b3c34171bd7adf7a89c416f2a51d1e4e51f778ed0376783b69b0615bc4b229d",
+    "pkg/jmengine/server_test.go": "6ffa36f6b809060c7300c7783a918b0567c244f3fdd063f6753e0cf11086b66c",
     "pkg/jmengine/wire/wire.go": "78eba391623b8a626d13ac9d3e9c2137f9e284959fb6fa4b0efdd7c801cc3daa",
     "pkg/jmengine/wire/wire_test.go": "2bc7cab06cf4e85cd9a3f8d4054128cd0560b954224ae6ce2900a5d8f3f87327",
     "pkg/jmsignal/jmsignal.go": "f06bc817d1e03cd66d10159ad282057ce22aa64ce0fa89562c6e3b06b37d3348",

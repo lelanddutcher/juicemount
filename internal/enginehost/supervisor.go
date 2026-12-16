@@ -34,12 +34,24 @@ type Config struct {
 	MetaPassword string    // Redis password: start message only
 	ObjectKey    ObjectKey // object key: start message only
 
-	SocketBase string // parent of the private socket folder; "" = os.TempDir()
+	SocketBase string // parent of the private socket folder; "" = DefaultSocketBase()
 	LogPath    string // helper stdout and stderr, appended; "" = discarded
 
 	// ExpectVersion is the juicefs version string this app build expects in
 	// the hello. "" accepts any version with the same protocol major.
 	ExpectVersion string
+
+	// ClassLimits overrides DefaultClassLimits for the client's per-class
+	// concurrency semaphores. nil uses DefaultClassLimits.
+	ClassLimits map[wire.Class]int
+
+	// Allow gates launching and respawning the helper. When non-nil and
+	// returning false (e.g. offline or NAS unreachable), the supervisor enters
+	// StatePaused instead of looping in backoff, and resumes promptly when
+	// NotifyAllowed is called.
+	Allow func() bool
+	// AllowPollInterval is the fallback recheck cadence while paused (5 s).
+	AllowPollInterval time.Duration
 
 	StartTimeout time.Duration   // launch → hello answered (60 s)
 	PingInterval time.Duration   // between pings while ready (2 s)
@@ -85,6 +97,9 @@ func (c *Config) defaults() {
 	if c.FailureReport <= 0 {
 		c.FailureReport = 5
 	}
+	if c.AllowPollInterval <= 0 {
+		c.AllowPollInterval = 5 * time.Second
+	}
 }
 
 // Event kinds.
@@ -97,6 +112,7 @@ const (
 	EventPingMiss     = "ping-miss"    // one ping failed (Attempt = misses in a row)
 	EventUnresponsive = "unresponsive" // MissLimit misses: dump, kill, restart
 	EventBackoff      = "backoff"      // waiting Elapsed before the next launch
+	EventPaused       = "paused"       // Allow() returned false: waiting for NotifyAllowed
 	EventPersistent   = "persistent"   // FailureReport start failures in a row
 	EventStopped      = "stopped"      // Stop finished (Err = how, if not clean)
 )
@@ -119,6 +135,7 @@ const (
 	StateStarting State = "starting"
 	StateReady    State = "ready"
 	StateBackoff  State = "backoff"
+	StatePaused   State = "paused"  // Allow() returned false: waiting to resume
 	StateRefused  State = "refused" // version mismatch: stays down
 	StateStopped  State = "stopped"
 )
@@ -157,16 +174,17 @@ type child struct {
 
 // Supervisor owns at most one helper at a time.
 type Supervisor struct {
-	cfg     Config
-	mu      sync.Mutex
-	status  Status
-	cur     *child
-	changed chan struct{} // closed and replaced on every status change
-	started bool
-	stopCh  chan struct{}
-	done    chan struct{}
-	stopOne sync.Once
-	how     string // how the last child was stopped
+	cfg       Config
+	mu        sync.Mutex
+	status    Status
+	cur       *child
+	changed   chan struct{} // closed and replaced on every status change
+	started   bool
+	allowWake chan struct{}
+	stopCh    chan struct{}
+	done      chan struct{}
+	stopOne   sync.Once
+	how       string // how the last child was stopped
 }
 
 // New returns a supervisor; call Start.
@@ -174,7 +192,17 @@ func New(cfg Config) *Supervisor {
 	cfg.defaults()
 	return &Supervisor{
 		cfg: cfg, status: Status{State: StateIdle},
-		changed: make(chan struct{}), stopCh: make(chan struct{}), done: make(chan struct{}),
+		changed: make(chan struct{}), allowWake: make(chan struct{}, 1),
+		stopCh: make(chan struct{}), done: make(chan struct{}),
+	}
+}
+
+// NotifyAllowed wakes the supervisor immediately if it is paused waiting for
+// Config.Allow to return true. Safe to call from any goroutine at any time.
+func (s *Supervisor) NotifyAllowed() {
+	select {
+	case s.allowWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -276,11 +304,40 @@ func (s *Supervisor) stopping() bool {
 	}
 }
 
+func (s *Supervisor) waitAllowed() bool {
+	t := time.NewTicker(s.cfg.AllowPollInterval)
+	defer t.Stop()
+	for {
+		if s.stopping() {
+			return false
+		}
+		if s.cfg.Allow == nil || s.cfg.Allow() {
+			return true
+		}
+		select {
+		case <-s.stopCh:
+			return false
+		case <-s.allowWake:
+		case <-t.C:
+		}
+	}
+}
+
 func (s *Supervisor) run() {
 	defer close(s.done)
 	backoffIdx := 0
 	failures := 0
 	for !s.stopping() {
+		if s.cfg.Allow != nil && !s.cfg.Allow() {
+			s.update(func(st *Status) { st.State = StatePaused; st.PID = 0 })
+			s.event(Event{Kind: EventPaused})
+			if !s.waitAllowed() {
+				break
+			}
+			backoffIdx = 0
+			failures = 0
+			continue
+		}
 		s.update(func(st *Status) { st.State = StateStarting })
 		c, err := s.launch()
 		if err != nil {
@@ -322,6 +379,9 @@ func (s *Supervisor) run() {
 				st.ConsecutiveFailures = 0
 			})
 		}
+		if s.cfg.Allow != nil && !s.cfg.Allow() {
+			continue
+		}
 		d := s.cfg.Backoff[min(backoffIdx, len(s.cfg.Backoff)-1)]
 		backoffIdx++
 		s.update(func(st *Status) { st.State = StateBackoff })
@@ -340,14 +400,66 @@ func (s *Supervisor) run() {
 	s.event(Event{Kind: EventStopped, Err: err})
 }
 
-// privateDir makes the socket folder: mode 0700, owned by this user.
+// MaxSocketPath is the maximum Unix socket path length safe on Darwin
+// (sockaddr_un.sun_path is 104 bytes including the trailing NUL).
+const MaxSocketPath = 103
+
+// SocketLeafMaxLen is the length added beneath SocketBase by privateDir + "/s"
+// ("/e-XXXXXXXX/s" = 13 bytes).
+const SocketLeafMaxLen = 13
+
+// DefaultSocketBase returns a private per-user run directory outside
+// os.TempDir() so macOS temp cleaners cannot unlink the engine socket.
+func DefaultSocketBase() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", errors.New("engine socket base: user home directory unavailable")
+	}
+	candidates := []string{
+		filepath.Join(home, ".juicemount", "run"),
+		filepath.Join(home, ".jm"),
+	}
+	for _, dir := range candidates {
+		if len(dir)+SocketLeafMaxLen <= MaxSocketPath {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return "", err
+			}
+			return dir, nil
+		}
+	}
+	return "", fmt.Errorf("engine socket path under %s exceeds %d bytes", home, MaxSocketPath)
+}
+
+// privateDir makes the socket folder: mode 0700, owned by this user, with a
+// compact name ("e-XXXXXXXX") so total socket paths stay within MaxSocketPath.
 func privateDir(base string) (string, error) {
 	if base == "" {
-		base = os.TempDir()
-	}
-	dir, err := os.MkdirTemp(base, "jme-")
-	if err != nil {
+		var err error
+		base, err = DefaultSocketBase()
+		if err != nil {
+			return "", err
+		}
+	} else if err := os.MkdirAll(base, 0o700); err != nil {
 		return "", err
+	}
+	var dir string
+	for tries := 0; tries < 64; tries++ {
+		var rb [4]byte
+		if _, err := rand.Read(rb[:]); err != nil {
+			return "", err
+		}
+		cand := filepath.Join(base, "e-"+hex.EncodeToString(rb[:]))
+		err := os.Mkdir(cand, 0o700)
+		if err == nil {
+			dir = cand
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	if dir == "" {
+		return "", fmt.Errorf("engine socket folder under %s: could not allocate unique directory", base)
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		os.RemoveAll(dir)
@@ -369,8 +481,61 @@ func privateDir(base string) (string, error) {
 // shutdown request has to exit on its own before SIGKILL.
 const failedShutdownGrace = 2 * time.Second
 
-// maxSocketPath is below macOS's 104-byte sun_path.
-const maxSocketPath = 100
+// processGroupDrainBound bounds waiting for dying process-group members after
+// SIGKILL (ECO-001: macOS SIGKILL teardown can briefly leave group members
+// visible unless the entire process group is signalled and drained).
+const processGroupDrainBound = 5 * time.Second
+
+func signalGroup(pid int, sig syscall.Signal) {
+	if pid <= 0 || pid == os.Getpid() || pid == syscall.Getpgrp() {
+		return
+	}
+	_ = syscall.Kill(-pid, sig)
+}
+
+func waitGroupGone(pid int, bound time.Duration) {
+	if pid <= 0 || pid == os.Getpid() || pid == syscall.Getpgrp() {
+		return
+	}
+	deadline := time.Now().Add(bound)
+	for {
+		err := syscall.Kill(-pid, 0)
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM) {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func drainGroupAfterExit(pid int, bound time.Duration) {
+	if pid <= 0 || pid == os.Getpid() || pid == syscall.Getpgrp() {
+		return
+	}
+	if syscall.Kill(-pid, 0) != nil {
+		return
+	}
+	signalGroup(pid, syscall.SIGKILL)
+	waitGroupGone(pid, bound)
+}
+
+func killAndDrainChild(c *child, bound time.Duration) {
+	if c == nil || c.cmd == nil || c.cmd.Process == nil {
+		return
+	}
+	signalGroup(c.pid, syscall.SIGKILL)
+	_ = c.cmd.Process.Kill()
+	deadline := time.Now().Add(bound)
+	select {
+	case <-c.exited:
+	case <-time.After(bound):
+	}
+	if rem := time.Until(deadline); rem > 0 {
+		waitGroupGone(c.pid, rem)
+	}
+}
 
 func (s *Supervisor) launch() (*child, error) {
 	dir, err := privateDir(s.cfg.SocketBase)
@@ -383,14 +548,13 @@ func (s *Supervisor) launch() (*child, error) {
 			c.pipeW.Close()
 		}
 		if c.cmd != nil && c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-			<-c.exited
+			killAndDrainChild(c, processGroupDrainBound)
 		}
 		os.RemoveAll(dir)
 		return nil, err
 	}
-	if len(c.sock) > maxSocketPath {
-		return fail(fmt.Errorf("engine socket path is %d bytes, over %d", len(c.sock), maxSocketPath))
+	if len(c.sock) > MaxSocketPath {
+		return fail(fmt.Errorf("engine socket path is %d bytes, over %d", len(c.sock), MaxSocketPath))
 	}
 	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: c.sock, Net: "unix"})
 	if err != nil {
@@ -495,7 +659,7 @@ func (s *Supervisor) launch() (*child, error) {
 		return fail(fmt.Errorf("%w: juicefs %q, this app expects %q", ErrRefused, r.hello.JuiceFSVersion, s.cfg.ExpectVersion))
 	}
 	c.hello = r.hello
-	c.client = newClient(c.sock, token)
+	c.client = newClientWithLimits(c.sock, token, s.cfg.ClassLimits)
 	c.client.put(wire.ClassCtl, r.conn)
 	elapsed := time.Since(launched)
 	s.mu.Lock()
@@ -515,6 +679,14 @@ func (s *Supervisor) launch() (*child, error) {
 	return c, nil
 }
 
+func isBusy(err error) bool {
+	var se *StatusError
+	if errors.As(err, &se) && se.Status == syscall.EBUSY {
+		return true
+	}
+	return errors.Is(err, syscall.EBUSY)
+}
+
 // watch returns "exit", "unresponsive" or "stop".
 func (s *Supervisor) watch(c *child) string {
 	t := time.NewTimer(s.cfg.PingInterval)
@@ -529,6 +701,11 @@ func (s *Supervisor) watch(c *child) string {
 			return "stop"
 		case <-t.C:
 			if _, err := c.client.Ping(s.cfg.PingTimeout); err == nil {
+				misses = 0
+				t.Reset(s.cfg.PingInterval)
+				continue
+			} else if isBusy(err) {
+				// Helper replied EBUSY: it is alive under load, not frozen.
 				misses = 0
 				t.Reset(s.cfg.PingInterval)
 				continue
@@ -553,21 +730,19 @@ func (s *Supervisor) watch(c *child) string {
 }
 
 // dumpAndKill asks the Go runtime for a goroutine dump (SIGQUIT writes it to
-// the helper's log and exits), then kills. SIGCONT lets a stopped helper
-// take the SIGQUIT.
+// the helper's log and exits), then kills the helper's process group and waits
+// boundedly for process-group drain. SIGCONT lets a stopped helper take SIGQUIT.
 func (s *Supervisor) dumpAndKill(c *child) {
 	_ = c.cmd.Process.Signal(syscall.SIGQUIT)
+	signalGroup(c.pid, syscall.SIGCONT)
 	_ = c.cmd.Process.Signal(syscall.SIGCONT)
 	select {
 	case <-c.exited:
+		drainGroupAfterExit(c.pid, processGroupDrainBound)
 		return
 	case <-time.After(500 * time.Millisecond):
 	}
-	_ = c.cmd.Process.Kill()
-	select {
-	case <-c.exited:
-	case <-time.After(5 * time.Second):
-	}
+	killAndDrainChild(c, processGroupDrainBound)
 }
 
 // retire releases a child that already exited or was killed.
@@ -581,9 +756,9 @@ func (s *Supervisor) retire(c *child) {
 	c.pipeW.Close()
 	select {
 	case <-c.exited:
-	case <-time.After(5 * time.Second):
-		_ = c.cmd.Process.Kill()
-		<-c.exited
+		drainGroupAfterExit(c.pid, processGroupDrainBound)
+	case <-time.After(processGroupDrainBound):
+		killAndDrainChild(c, processGroupDrainBound)
 	}
 	os.RemoveAll(c.dir)
 }
@@ -592,9 +767,9 @@ func (s *Supervisor) retire(c *child) {
 //
 // A helper that did not answer the shutdown request (frozen, or stuck in
 // an engine call) gets SIGCONT and failedShutdownGrace to exit on the
-// pipe's end of file, then SIGKILL. A step-1 helper is read-only and holds
-// nothing to flush, so waiting out StopBound for it would only delay quit.
-// A step that holds writes must revisit this.
+// pipe's end of file, then SIGKILL on its process group. A step-1 helper is
+// read-only and holds nothing to flush, so waiting out StopBound for it would
+// only delay quit. A step that holds writes must revisit this.
 func (s *Supervisor) shutdownChild(c *child) {
 	how := "shutdown"
 	deadline := time.Now().Add(s.cfg.StopBound)
@@ -603,6 +778,7 @@ func (s *Supervisor) shutdownChild(c *child) {
 	c.pipeW.Close() // end of file: the helper stops even if it missed the message
 	if !answered {
 		how = "pipe"
+		signalGroup(c.pid, syscall.SIGCONT)
 		_ = c.cmd.Process.Signal(syscall.SIGCONT)
 		if until := time.Until(deadline); until > failedShutdownGrace {
 			deadline = time.Now().Add(failedShutdownGrace)
@@ -610,21 +786,22 @@ func (s *Supervisor) shutdownChild(c *child) {
 	}
 	select {
 	case <-c.exited:
+		drainGroupAfterExit(c.pid, processGroupDrainBound)
 	case <-time.After(time.Until(deadline)):
 		if !answered {
 			how = "kill"
-			_ = c.cmd.Process.Kill()
-			<-c.exited
+			killAndDrainChild(c, processGroupDrainBound)
 			break
 		}
 		how = "term"
+		signalGroup(c.pid, syscall.SIGTERM)
 		_ = c.cmd.Process.Signal(syscall.SIGTERM)
 		select {
 		case <-c.exited:
+			drainGroupAfterExit(c.pid, processGroupDrainBound)
 		case <-time.After(2 * time.Second):
 			how = "kill"
-			_ = c.cmd.Process.Kill()
-			<-c.exited
+			killAndDrainChild(c, processGroupDrainBound)
 		}
 	}
 	s.mu.Lock()

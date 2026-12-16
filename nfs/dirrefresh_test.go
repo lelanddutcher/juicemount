@@ -462,9 +462,7 @@ func TestColdDirListingBreaksOnWedgedStat(t *testing.T) {
 	jfs, _, fuseRoot := newDirRefreshHarness(t)
 	t.Setenv("JM_COLD_LIST_FANOUT", "0") // force serial break semantics
 
-	oldTimeout := fuseStatTimeout
-	fuseStatTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { fuseStatTimeout = oldTimeout })
+	t.Cleanup(setFUSEStatTimeoutForTest(50 * time.Millisecond))
 
 	// Two REAL healthy entries with a wedged fake between them; the entry
 	// after the wedge must never be reached.
@@ -503,9 +501,7 @@ func TestColdDirListingParallelWedgeCompletes(t *testing.T) {
 	// Default class (medium) → fan-out 24; be explicit for clarity.
 	t.Setenv("JM_COLD_LIST_FANOUT", "24")
 
-	oldTimeout := fuseStatTimeout
-	fuseStatTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { fuseStatTimeout = oldTimeout })
+	t.Cleanup(setFUSEStatTimeoutForTest(50 * time.Millisecond))
 
 	mkFUSEDir(t, fuseRoot, "d", "a.txt", "c.txt")
 	real, err := os.ReadDir(filepath.Join(fuseRoot, "d"))

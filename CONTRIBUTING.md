@@ -37,6 +37,10 @@ brew install --cask macfuse        # approve the system extension if macOS asks
 
 Requires macOS 14+, Go 1.26+, and Xcode command-line tools. Architecture and the data-safety story are in [`ARCHITECTURE_juicemount.md`](ARCHITECTURE_juicemount.md) and [`MENU_BAR_APP.md`](MENU_BAR_APP.md).
 
+## Git hooks
+
+Optional but recommended: `git config core.hooksPath .githooks` enables a staged-diff `gitleaks` scan and a commit-message guard against AI-attribution trailers. See [`.githooks/README.md`](.githooks/README.md).
+
 ## Non-negotiables
 
 So you do not waste a PR, these are firm:
