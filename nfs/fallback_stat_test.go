@@ -22,13 +22,16 @@ func TestFallbackStatErrorMapping(t *testing.T) {
 		ok       bool
 		notExist bool
 		jukebox  bool
+		passErr  syscall.Errno // permanent: returned as is
 	}{
-		{"ENOENT", pathErr(syscall.ENOENT), true, true, false},
-		{"ENOTDIR", pathErr(syscall.ENOTDIR), true, true, false},
-		{"EIO", pathErr(syscall.EIO), true, false, true},
-		{"EACCES", pathErr(syscall.EACCES), true, false, true},
-		{"backend", errors.New("redis: connection refused"), true, false, true},
-		{"timeout", nil, false, false, true},
+		{"ENOENT", pathErr(syscall.ENOENT), true, true, false, 0},
+		{"ENOTDIR", pathErr(syscall.ENOTDIR), true, true, false, 0},
+		{"EIO", pathErr(syscall.EIO), true, false, true, 0},
+		{"EACCES", pathErr(syscall.EACCES), true, false, true, 0},
+		{"backend", errors.New("redis: connection refused"), true, false, true, 0},
+		{"timeout", nil, false, false, true, 0},
+		{"ELOOP", pathErr(syscall.ELOOP), true, false, false, syscall.ELOOP},
+		{"ENAMETOOLONG", pathErr(syscall.ENAMETOOLONG), true, false, false, syscall.ENAMETOOLONG},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,6 +41,9 @@ func TestFallbackStatErrorMapping(t *testing.T) {
 			}
 			if os.IsNotExist(got) != tc.notExist || errors.Is(got, fs.ErrNotExist) != tc.notExist {
 				t.Errorf("not-exist = %v/%v, want %v (err %v)", os.IsNotExist(got), errors.Is(got, fs.ErrNotExist), tc.notExist, got)
+			}
+			if tc.passErr != 0 && !errors.Is(got, tc.passErr) {
+				t.Errorf("permanent error = %v, want %v passed through", got, tc.passErr)
 			}
 			jukebox := errors.Is(got, nfslib.ErrFUSETimeout) || errors.Is(got, nfslib.ErrBackendBlip)
 			if jukebox != tc.jukebox {

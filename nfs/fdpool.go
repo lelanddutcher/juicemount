@@ -891,12 +891,14 @@ func (p *FDPool) Stop() {
 		p.mu.Unlock()
 
 		close(p.stopCh)
+		toClose := make([]*os.File, 0, len(entries)+len(orphans))
 		for _, entry := range entries {
-			entry.fd.Close()
+			toClose = append(toClose, entry.fd)
 		}
 		for _, o := range orphans {
-			o.fd.Close()
+			toClose = append(toClose, o.fd)
 		}
+		p.closeAll(toClose)
 		log.Printf("fdpool: stopped")
 	})
 }

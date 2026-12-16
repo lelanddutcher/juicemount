@@ -303,9 +303,10 @@ func (c *contentRefresher) setFailedLocked(p *refreshPath, wasFailed bool) {
 }
 
 // sweepLocked forgets failed paths that no READ will retry: no run going,
-// and either the retry budget is spent and the last run ended spentTTL ago,
-// or the pool no longer holds the file. It runs at most once per sweepEvery.
-// Caller holds c.mu.
+// and either juicefs has no refresh message (unsupported: every READ reads
+// on), the retry budget is spent and the last run ended spentTTL ago, or the
+// pool no longer holds the file. It runs at most once per sweepEvery. Caller
+// holds c.mu.
 func (c *contentRefresher) sweepLocked(now time.Time) {
 	if c.failedCount.Load() == 0 || now.Sub(c.lastSweep) < c.sweepEvery {
 		return
@@ -315,8 +316,9 @@ func (c *contentRefresher) sweepLocked(now time.Time) {
 		if p.running || !p.failed() {
 			continue
 		}
+		unsupported := c.unsupported.Load()
 		spent := p.attempts >= refreshRetryBudget && now.Sub(p.lastEnd) >= c.spentTTL
-		if !spent && (c.held == nil || c.held(p.fusePath)) {
+		if !unsupported && !spent && (c.held == nil || c.held(p.fusePath)) {
 			continue
 		}
 		delete(c.paths, name)

@@ -1,42 +1,35 @@
 package nfs
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
 )
 
-// fuseStatTimeout follows the live link class: 800 ms on a fast or medium
-// link, 2 s on a slow, metered or high-latency one. It used to be frozen at
-// process start (JM_WAN_MODE, set by nothing), so a Mac that moved from the
-// office LAN to a hotel link kept the 800 ms LAN bound.
-func TestStatTimeoutFollowsLiveLinkClass(t *testing.T) {
+// fuseStatTimeout is 800 ms on every link. The dead JM_WAN_MODE switch (read
+// once at start, set by nothing a shipped app reaches) no longer moves it, and
+// neither does the link class: the budgets that need more on a far link
+// (READ open, mutation, warmers) adapt on their own, and coldListGateWait and
+// the Lstat/Stat fallbacks scale with this bound.
+func TestStatTimeoutStaysAt800msOnEveryLink(t *testing.T) {
 	t.Setenv("JM_FUSE_OP_TIMEOUT_MS", "")
 	t.Setenv("JM_WAN_MODE", "1") // the dead switch must not matter
 	p := netprofile.Default()
 	p.ResetForTransportChange()
 	t.Cleanup(func() { p.ForceClass(nil); p.ResetForTransportChange() })
 
-	want := map[netprofile.LinkClass]time.Duration{
-		netprofile.ClassFast:    800 * time.Millisecond,
-		netprofile.ClassMedium:  800 * time.Millisecond,
-		netprofile.ClassSlow:    2 * time.Second,
-		netprofile.ClassMetered: 2 * time.Second,
-	}
-	// Order matters: LAN → abroad → LAN proves the bound moves both ways live.
-	for _, c := range []netprofile.LinkClass{netprofile.ClassFast, netprofile.ClassSlow, netprofile.ClassMedium, netprofile.ClassMetered, netprofile.ClassFast} {
+	for _, c := range []netprofile.LinkClass{netprofile.ClassFast, netprofile.ClassMedium, netprofile.ClassSlow, netprofile.ClassMetered} {
 		c := c
 		p.ForceClass(&c)
-		if got := fuseStatTimeout(); got != want[c] {
-			t.Errorf("class %v: fuseStatTimeout = %v, want %v", c, got, want[c])
+		if got := fuseStatTimeout(); got != 800*time.Millisecond {
+			t.Errorf("class %v: fuseStatTimeout = %v, want 800ms", c, got)
 		}
-		if got := mutationOpTimeout(); got < fuseStatTimeout() {
-			t.Errorf("class %v: mutation bound %v below stat bound %v", c, got, fuseStatTimeout())
+		if got := coldListGateWait(); got != 3200*time.Millisecond {
+			t.Errorf("class %v: coldListGateWait = %v, want 3.2s", c, got)
 		}
 	}
-
-	// High latency alone (measured RTT, class not slow) also widens it.
 	fast := netprofile.ClassFast
 	p.ForceClass(&fast)
 	for i := 0; i < 6; i++ {
@@ -45,28 +38,27 @@ func TestStatTimeoutFollowsLiveLinkClass(t *testing.T) {
 	if !p.HighLatency() {
 		t.Fatal("precondition: profile did not enter high latency")
 	}
-	if got := fuseStatTimeout(); got != 2*time.Second {
-		t.Errorf("high-latency fuseStatTimeout = %v, want 2s", got)
-	}
-	p.ResetForTransportChange()
 	if got := fuseStatTimeout(); got != 800*time.Millisecond {
-		t.Errorf("after transport change fuseStatTimeout = %v, want 800ms", got)
+		t.Errorf("high latency: fuseStatTimeout = %v, want 800ms", got)
+	}
+	// The far-link budgets still adapt independently.
+	if got := warmOpTimeout(); got < 2*time.Second {
+		t.Errorf("high latency: warmOpTimeout = %v, want >= 2s", got)
+	}
+	if got := readOpenTimeout(); got != slowReadOpenTimeout {
+		t.Errorf("high latency: readOpenTimeout = %v, want %v", got, slowReadOpenTimeout)
 	}
 }
 
 func TestStatTimeoutExplicitOverrideWins(t *testing.T) {
-	p := netprofile.Default()
-	slow := netprofile.ClassSlow
-	p.ForceClass(&slow)
-	t.Cleanup(func() { p.ForceClass(nil) })
 	t.Setenv("JM_FUSE_OP_TIMEOUT_MS", "1234")
 	if got := fuseStatTimeout(); got != 1234*time.Millisecond {
 		t.Fatalf("override: %v, want 1.234s", got)
 	}
 	for _, bad := range []string{"garbage", "0", "-5"} {
 		t.Setenv("JM_FUSE_OP_TIMEOUT_MS", bad)
-		if got := fuseStatTimeout(); got != 2*time.Second {
-			t.Errorf("invalid override %q gave %v, want the slow-class 2s", bad, got)
+		if got := fuseStatTimeout(); got != 800*time.Millisecond {
+			t.Errorf("invalid override %q gave %v, want 800ms", bad, got)
 		}
 	}
 	restore := setFUSEStatTimeoutForTest(50 * time.Millisecond)
@@ -74,7 +66,39 @@ func TestStatTimeoutExplicitOverrideWins(t *testing.T) {
 		t.Errorf("test override: %v", got)
 	}
 	restore()
-	if got := fuseStatTimeout(); got != 2*time.Second {
-		t.Errorf("after restore: %v, want 2s", got)
+	if got := fuseStatTimeout(); got != 800*time.Millisecond {
+		t.Errorf("after restore: %v, want 800ms", got)
+	}
+}
+
+// A cache-miss Lstat whose no-follow probe times out answers JUKEBOX at once.
+// It used to fall through to Stat and spend a second full bound on the same
+// wedged mount (1.6 s instead of 0.8 s at the default).
+func TestStatLstatProbeTimeoutAnswersJukeboxOnce(t *testing.T) {
+	jfs, _, _ := newDirRefreshHarness(t)
+	const bound = 150 * time.Millisecond
+	t.Cleanup(setFUSEStatTimeoutForTest(bound))
+
+	// Hold every nfsLstatGate slot: both the Lstat probe and a Stat fallback
+	// wait the full bound for a slot, like a wedged mount.
+	held := 0
+	for len(nfsLstatGate) < cap(nfsLstatGate) {
+		nfsLstatGate <- struct{}{}
+		held++
+	}
+	t.Cleanup(func() {
+		for i := 0; i < held; i++ {
+			<-nfsLstatGate
+		}
+	})
+
+	start := time.Now()
+	_, err := jfs.Lstat("cold/clip.mov")
+	elapsed := time.Since(start)
+	if !errors.Is(err, errFUSETimeout) {
+		t.Fatalf("Lstat = %v, want errFUSETimeout (JUKEBOX)", err)
+	}
+	if elapsed >= 2*bound {
+		t.Fatalf("Lstat took %v: it waited a second bound in Stat (bound %v)", elapsed, bound)
 	}
 }

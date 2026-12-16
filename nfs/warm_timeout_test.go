@@ -17,8 +17,8 @@ import (
 // fuseStatTimeout is 800ms — a 23ms margin that every jitter spike blows. 258
 // reads each burned the full budget and populated nothing.
 //
-// fuseStatTimeout documented 2s for exactly this case, gated on JM_WAN_MODE=1
-// — set in nothing but test files. Both now follow the live link.
+// fuseStatTimeout documented 2s for exactly this case, gated on
+// JM_WAN_MODE=1 — set in nothing but test files.
 func TestWarmOpTimeout_LongerOnHighLatency(t *testing.T) {
 	t.Setenv("JM_WARM_OP_TIMEOUT_MS", "")
 	t.Setenv("JM_NET_LATENCY_CEILING", "")
@@ -42,25 +42,20 @@ func TestWarmOpTimeout_LongerOnHighLatency(t *testing.T) {
 		t.Errorf("warm timeout on a far link = %v, want >= 2s — a 777ms `._` read "+
 			"under an 800ms budget is why 258 of 264 warms timed out", got)
 	}
-	if got < fuseStatTimeout() {
-		t.Errorf("warm timeout %v is below the foreground bound %v", got, fuseStatTimeout())
+	if got <= fuseStatTimeout() {
+		t.Errorf("warm timeout %v did not exceed the foreground bound %v", got, fuseStatTimeout())
 	}
 }
 
-// The warmer budget never drops below the foreground bound, whichever class
-// the link is in.
-func TestWarmOpTimeout_NeverBelowForegroundBound(t *testing.T) {
-	t.Setenv("JM_WARM_OP_TIMEOUT_MS", "")
+// The FOREGROUND bound must be untouched. It is healthy at 800ms (10 timeouts
+// in 6228 calls), and a longer foreground FUSE wait is the JUKEBOX generator
+// behind "connection interrupted". Raising it is a separate decision.
+func TestWarmOpTimeout_ForegroundBoundUnchanged(t *testing.T) {
+	t.Setenv("JM_WAN_MODE", "")
 	t.Setenv("JM_FUSE_OP_TIMEOUT_MS", "")
-	p := netprofile.Default()
-	p.ResetForTransportChange()
-	t.Cleanup(func() { p.ForceClass(nil); p.ResetForTransportChange() })
-	for _, c := range []netprofile.LinkClass{netprofile.ClassFast, netprofile.ClassMedium, netprofile.ClassSlow, netprofile.ClassMetered} {
-		c := c
-		p.ForceClass(&c)
-		if w, f := warmOpTimeout(), fuseStatTimeout(); w < f {
-			t.Errorf("class %v: warm %v < foreground %v", c, w, f)
-		}
+	if fuseStatTimeout() != 800*time.Millisecond {
+		t.Errorf("fuseStatTimeout() = %v, want 800ms — W1 must not move the "+
+			"foreground budget", fuseStatTimeout())
 	}
 }
 

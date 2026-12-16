@@ -226,3 +226,40 @@ func TestRefreshSweepIsSpaced(t *testing.T) {
 		t.Fatalf("held asked %d times in 100 READs, want 1 (one sweep per interval)", n)
 	}
 }
+
+// When juicefs turns out to lack the refresh message, every READ reads on, so
+// a failed path still held by the pool is forgotten and failedCount returns
+// to 0.
+func TestRefreshFailedEntrySweptWhenUnsupported(t *testing.T) {
+	captureRefreshLogs(t)
+	var unsupported atomic.Bool
+	c := newContentRefresher(func(uint64, string) error {
+		if unsupported.Load() {
+			return errControlUnsupported
+		}
+		return errors.New("boom")
+	})
+	c.maxGap = 0
+	c.sweepEvery = 0
+	c.spentTTL = time.Hour
+	c.held = func(string) bool { return true }
+
+	c.begin("held.mov", 9, "/fuse/held.mov")
+	waitRefreshIdle(t, c)
+	if got := c.failedCount.Load(); got != 1 {
+		t.Fatalf("failedCount = %d, want 1", got)
+	}
+	// Another path's refresh learns the bundled juicefs has no message.
+	unsupported.Store(true)
+	c.begin("other.mov", 10, "/fuse/other.mov")
+	waitRefreshIdle(t, c)
+	if !c.unsupported.Load() {
+		t.Fatal("precondition: refresher not marked unsupported")
+	}
+	if err := c.wait("held.mov", time.Second); err != nil {
+		t.Fatalf("READ with refresh unsupported: %v", err)
+	}
+	if got := c.failedCount.Load(); got != 0 {
+		t.Fatalf("failedCount = %d with refresh unsupported, want 0", got)
+	}
+}

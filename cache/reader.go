@@ -1155,6 +1155,9 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 		var items []string
 		var attr ResidentAttr
 		var err error
+		// The mapping's age counts from before the round trip, so a slow link
+		// cannot stretch the effective max age past mappingMaxAge.
+		fetchedAt := time.Now()
 		rdb := r.rdb.Load()
 		switch {
 		case r.testFetchMapping != nil:
@@ -1194,14 +1197,18 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 			return nil, flight.err
 		}
 		// Both modes publish through the same map+attr authority transaction.
+		attrChanged := false
 		if prior, known := r.inodeAttr[inode]; known && prior != attr {
 			r.clearInodeWitnessLocked(inode)
 			// The file changed: its other chunks' mappings may be old too.
 			r.expireInodeMappingsLocked(inode)
 			r.inodeEpoch[inode]++
+			attrChanged = true
 		}
+		oldSlices, hadOld := r.sliceCache[key]
+		oldWitness, hadWitness := r.attrWitness[key]
 		r.sliceCache[key] = slices
-		r.sliceFetched[key] = time.Now()
+		r.sliceFetched[key] = fetchedAt
 		if attr.Valid {
 			r.attrWitness[key] = attr
 			r.inodeAttr[inode] = attr
@@ -1209,8 +1216,15 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 			delete(r.attrWitness, key)
 			delete(r.inodeAttr, inode)
 		}
+		// A max-age re-read usually confirms what is cached. The snapshot
+		// holds slices and witnesses, not fetch times, so rewrite it (encode,
+		// fsync) only when one of those changed.
+		persist := attrChanged || !hadOld || !sliceMappingsEqual(oldSlices, slices) ||
+			hadWitness != attr.Valid || (attr.Valid && oldWitness != attr)
 		r.sliceMu.Unlock()
-		r.scheduleMappingPersist()
+		if persist {
+			r.scheduleMappingPersist()
+		}
 		flight.slices = slices
 		return slices, nil
 	}
