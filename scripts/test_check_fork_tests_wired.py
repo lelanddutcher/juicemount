@@ -26,14 +26,24 @@ def load_checker():
 checker = load_checker()
 
 
-def write_fixture(root: Path, local_files: dict[str, str], ci_yaml: str) -> tuple[Path, Path]:
+def write_fixture(
+    root: Path,
+    local_files: dict[str, str],
+    ci_yaml: str,
+    patches: dict[str, str] | None = None,
+    extra_files: dict[str, str] | None = None,
+) -> tuple[Path, Path]:
     sdk = root / "third_party/juicefs"
     sdk.mkdir(parents=True)
-    for rel, content in local_files.items():
-        path = sdk / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-    manifest = {"local_files": {rel: "0" * 64 for rel in local_files}}
+    for group in (local_files, patches or {}, extra_files or {}):
+        for rel, content in group.items():
+            path = sdk / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+    manifest = {
+        "local_files": {rel: "0" * 64 for rel in local_files},
+        "patches": {rel: "0" * 64 for rel in (patches or {})},
+    }
     (sdk / "SOURCE.json").write_text(json.dumps(manifest))
     ci = root / "ci.yml"
     ci.write_text(ci_yaml)
@@ -41,14 +51,16 @@ def write_fixture(root: Path, local_files: dict[str, str], ci_yaml: str) -> tupl
 
 
 class CheckForkTestsWiredTest(unittest.TestCase):
-    def test_repo_ci_wires_all_local_fork_tests(self):
+    def test_repo_ci_wires_all_fork_tests(self):
         tests, uncovered, race_covered = checker.verify_wired(
             ROOT / "third_party/juicefs",
             ROOT / ".github/workflows/ci.yml",
         )
-        self.assertGreater(len(tests), 150)
+        self.assertGreater(len(tests), 170)
         self.assertEqual(uncovered, [])
         self.assertEqual(race_covered, len(tests))
+        names = {t.name for t in tests}
+        self.assertIn("TestInodeSliceAllocationSerializesInitialAndFlush", names)
         self.assertTrue(any(t.os == "darwin" for t in tests))
         self.assertTrue(any(t.os == "linux" for t in tests))
 
@@ -79,7 +91,53 @@ jobs:
             self.assertEqual(len(tests), 2)
             self.assertEqual([t.name for t in uncovered], ["TestJMControlLaneNamespace"])
 
-    def test_darwin_test_requires_macos_job(self):
+    def test_discovers_tests_added_in_patches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk, ci = write_fixture(
+                Path(tmp),
+                {},
+                """
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - working-directory: third_party/juicefs
+        run: go test -count=1 -race -run 'TestJMPin' ./pkg/vfs
+""",
+                patches={
+                    "patches/0003-test.patch": (
+                        "--- a/pkg/vfs/helpers_test.go\n"
+                        "+++ b/pkg/vfs/helpers_test.go\n"
+                        "@@ -1,2 +1,5 @@\n"
+                        " package vfs\n"
+                        "+func TestPatchedForkBehavior(t *testing.T) {}\n"
+                    ),
+                },
+                extra_files={
+                    "pkg/vfs/helpers_test.go": (
+                        "package vfs\nimport \"testing\"\n"
+                        "func TestPatchedForkBehavior(t *testing.T) {}\n"
+                    ),
+                },
+            )
+            _, uncovered, _ = checker.verify_wired(sdk, ci)
+            self.assertEqual([t.name for t in uncovered], ["TestPatchedForkBehavior"])
+
+            ci.write_text(
+                """
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - working-directory: third_party/juicefs
+        run: go test -count=1 -race -run 'TestJMPin|TestPatchedForkBehavior' ./pkg/vfs
+"""
+            )
+            _, uncovered, race_covered = checker.verify_wired(sdk, ci)
+            self.assertEqual(uncovered, [])
+            self.assertEqual(race_covered, 1)
+
+    def test_darwin_tests_require_macos_job(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdk, ci = write_fixture(
                 Path(tmp),
@@ -88,18 +146,24 @@ jobs:
                         "package fuse\nimport \"testing\"\n"
                         "func TestDarwinRename(t *testing.T) {}\n"
                     ),
+                    "pkg/fuse/special_test.go": (
+                        "//go:build darwin && cgo\npackage fuse\nimport \"testing\"\n"
+                        "func TestDarwinTagOnly(t *testing.T) {}\n"
+                    ),
                 },
                 """
 jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - working-directory: third_party/juicefs
-        run: go test -count=1 -race ./pkg/fuse
+      - run: (cd third_party/juicefs && go test -count=1 -race ./pkg/fuse)
 """,
             )
             _, uncovered, _ = checker.verify_wired(sdk, ci)
-            self.assertEqual([t.name for t in uncovered], ["TestDarwinRename"])
+            self.assertEqual(
+                sorted(t.name for t in uncovered),
+                ["TestDarwinRename", "TestDarwinTagOnly"],
+            )
 
             ci.write_text(
                 """
@@ -113,16 +177,28 @@ jobs:
             )
             _, uncovered, race_covered = checker.verify_wired(sdk, ci)
             self.assertEqual(uncovered, [])
-            self.assertEqual(race_covered, 1)
+            self.assertEqual(race_covered, 2)
 
-    def test_darwin_build_tag_without_filename_suffix(self):
+    def test_compound_build_tags_subshell_leak_pipe_and_cd_dotdot(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdk, ci = write_fixture(
                 Path(tmp),
                 {
-                    "pkg/fuse/special_test.go": (
-                        "//go:build darwin\npackage fuse\nimport \"testing\"\n"
-                        "func TestDarwinTagOnly(t *testing.T) {}\n"
+                    "pkg/meta/compound_test.go": (
+                        "//go:build linux && !noetcd\npackage meta\nimport \"testing\"\n"
+                        "func TestCompoundTagEtcd(t *testing.T) {}\n"
+                    ),
+                    "pkg/vfs/leaked_test.go": (
+                        "package vfs\nimport \"testing\"\n"
+                        "func TestAfterSubshell(t *testing.T) {}\n"
+                    ),
+                    "pkg/sync/piped_test.go": (
+                        "package sync\nimport \"testing\"\n"
+                        "func TestPipedRun(t *testing.T) {}\n"
+                    ),
+                    "pkg/slicegraph/dotdot_test.go": (
+                        "package slicegraph\nimport \"testing\"\n"
+                        "func TestAfterDotDot(t *testing.T) {}\n"
                     ),
                 },
                 """
@@ -130,21 +206,43 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - run: (cd third_party/juicefs && go test -count=1 -race ./pkg/fuse)
+      - run: |
+          (cd third_party/juicefs && go test -count=1 -race -tags noetcd ./pkg/meta); go test -count=1 -race ./pkg/vfs
+          cd third_party/juicefs && go test -count=1 -race ./pkg/sync | tee out.log
+          cd .. && go test -count=1 -race ./pkg/slicegraph
 """,
             )
-            _, uncovered, _ = checker.verify_wired(sdk, ci)
-            self.assertEqual([t.name for t in uncovered], ["TestDarwinTagOnly"])
+            _, uncovered, race_covered = checker.verify_wired(sdk, ci)
+            # Only TestPipedRun is genuinely covered:
+            # - TestCompoundTagEtcd is excluded by -tags noetcd under `linux && !noetcd`
+            # - TestAfterSubshell runs outside third_party/juicefs after `);`
+            # - TestAfterDotDot runs in third_party/ after `cd ..`
+            self.assertEqual(
+                sorted(t.name for t in uncovered),
+                ["TestAfterDotDot", "TestAfterSubshell", "TestCompoundTagEtcd"],
+            )
+            self.assertEqual(race_covered, 1)
 
-    def test_respects_negated_build_tags_wildcards_cd_and_skip(self):
+            ci.write_text(
+                """
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          (cd third_party/juicefs && go test -count=1 -race ./pkg/meta | tee meta.log); cd third_party/juicefs && go test -count=1 -race ./pkg/vfs ./pkg/sync
+          cd ../juicefs && go test -count=1 -race ./pkg/slicegraph
+"""
+            )
+            _, uncovered, race_covered = checker.verify_wired(sdk, ci)
+            self.assertEqual(uncovered, [])
+            self.assertEqual(race_covered, 4)
+
+    def test_wildcards_and_skip(self):
         with tempfile.TemporaryDirectory() as tmp:
             sdk, ci = write_fixture(
                 Path(tmp),
                 {
-                    "pkg/meta/tkv_etcd_test.go": (
-                        "//go:build !noetcd\npackage meta\nimport \"testing\"\n"
-                        "func TestEtcdTLSConfig(t *testing.T) {}\n"
-                    ),
                     "pkg/jmengine/wire/wire_test.go": (
                         "package wire\nimport \"testing\"\n"
                         "func TestRoundTrips(t *testing.T) {}\n"
@@ -155,31 +253,12 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          cd third_party/juicefs && go test -count=1 -tags noetcd ./pkg/meta
-          go test -count=1 -race -skip TestRoundTrips ./pkg/jmengine/...
+      - working-directory: third_party/juicefs
+        run: go test -count=1 -race -skip TestRoundTrips ./pkg/jmengine/...
 """,
             )
             _, uncovered, _ = checker.verify_wired(sdk, ci)
-            self.assertEqual(
-                sorted(t.name for t in uncovered),
-                ["TestEtcdTLSConfig", "TestRoundTrips"],
-            )
-
-            ci.write_text(
-                """
-jobs:
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - run: |
-          cd third_party/juicefs && go test -count=1 -race -run TestEtcdTLS ./pkg/meta
-          go test -count=1 -race ./pkg/jmengine/...
-"""
-            )
-            _, uncovered, race_covered = checker.verify_wired(sdk, ci)
-            self.assertEqual(uncovered, [])
-            self.assertEqual(race_covered, 2)
+            self.assertEqual([t.name for t in uncovered], ["TestRoundTrips"])
 
 
 if __name__ == "__main__":

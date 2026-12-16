@@ -240,10 +240,23 @@ func TestSDKSourceMatchesManifest(t *testing.T) {
 	if _, err := os.Stat(python); err != nil {
 		t.Skip("python3 unavailable")
 	}
+	raw, err := os.ReadFile(filepath.Join(sdkRoot, "SOURCE.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Module  string `json:"module"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &manifest); err != nil || manifest.Module == "" || manifest.Version == "" {
+		t.Fatalf("SOURCE.json module/version: %v", err)
+	}
 	args := []string{"-I", "-B", filepath.Join("..", "..", "scripts", "verify-juicefs-sdk.py")}
 	modcache := os.Getenv("GOMODCACHE")
 	if modcache == "" {
-		if out, err := exec.Command("go", "env", "GOMODCACHE").Output(); err == nil {
+		cmd := exec.Command("go", "env", "GOMODCACHE")
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local")
+		if out, err := cmd.Output(); err == nil {
 			modcache = strings.TrimSpace(string(out))
 		}
 	}
@@ -252,7 +265,7 @@ func TestSDKSourceMatchesManifest(t *testing.T) {
 			modcache = filepath.Join(home, "go", "pkg", "mod")
 		}
 	}
-	archive := filepath.Join(modcache, "cache", "download", "github.com", "juicedata", "juicefs", "@v", "v1.3.1.zip")
+	archive := filepath.Join(modcache, "cache", "download", filepath.FromSlash(manifest.Module), "@v", manifest.Version+".zip")
 	requireArchive := os.Getenv("CI") == "true" || os.Getenv("CI") == "1" || os.Getenv("JM_REQUIRE_UPSTREAM_ARCHIVE") == "1"
 	archivePresent := false
 	if _, err := os.Stat(archive); err == nil {

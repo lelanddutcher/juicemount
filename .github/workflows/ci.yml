@@ -92,13 +92,14 @@ jobs:
           # The whole package without -race: upstream disk-cache tests race
           # in their background goroutines.
           go test -count=1 -overlay "$RUNNER_TEMP/chunk-overlay.json" ./pkg/chunk
+          # Patch 0003: inode-bound slice allocation serialization.
           # Patch 0024: the small-upload lane through the vfs write, background
           # flush and fsync paths. Patch 0025: the pin control message.
           # Patch 0027: the live link policy message. Patch 0030: a stored
           # read error is retried, and a read whose slice finished
           # before a drop is not an EIO. Patch 0031: the open-file refresh message.
           # Patch 0033: the control lane.
-          go test -count=1 -race -run 'TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMControlLane' ./pkg/vfs
+          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMControlLane' ./pkg/vfs
           # Fork-owned packages (replacement guards, slice graph, engine helper,
           # signal policy) plus the non-Darwin FUSE rename-flag check.
           go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/...
@@ -302,6 +303,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/isolation-contract-probe" \
             app/JuiceMount/Tests/IsolationContractProbe.swift app/JuiceMount/Sources/JuiceMount/Core/IsolationContract.swift
           "$scratch/isolation-contract-probe"
+          swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
+            app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
+          "$scratch/serving-agent-decision-probe"
           export P96_PRIVATE_TMPDIR="$scratch"
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py

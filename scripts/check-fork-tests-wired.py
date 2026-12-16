@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Verify every local fork test in third_party/juicefs/SOURCE.json is wired in CI."""
+"""Verify every local and patched fork test in third_party/juicefs/SOURCE.json is wired in CI."""
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import sys
@@ -16,6 +17,8 @@ TEST_FUNC_RE = re.compile(
     re.MULTILINE,
 )
 NEGATED_TAG_RE = re.compile(r"^!([A-Za-z0-9_]+)$")
+PUNCT_CHARS = set(";&|()")
+PUNCT_SPLIT_RE = re.compile(r"&&|\|\||[;&|()]")
 GO_TEST_VALUE_FLAGS = frozenset({
     "-asmflags", "-bench", "-benchtime", "-blockprofile", "-blockprofilerate",
     "-C", "-compiler", "-count", "-covermode", "-coverpkg", "-coverprofile",
@@ -55,6 +58,13 @@ def _norm_pkg(pkg: str) -> str:
     return pkg[2:].rstrip("/") or "." if pkg.startswith("./") else pkg.rstrip("/") or "."
 
 
+def _resolve_cd(cwd: str, target: str) -> str:
+    if target.startswith("/"):
+        return posixpath.normpath(target)
+    joined = target if cwd == "." else f"{cwd}/{target}"
+    return _norm_pkg(posixpath.normpath(joined))
+
+
 def _parse_build_constraints(rel_path: str, text: str) -> tuple[str, frozenset[str]]:
     excluded: set[str] = set()
     darwin_required = False
@@ -65,26 +75,66 @@ def _parse_build_constraints(rel_path: str, text: str) -> tuple[str, frozenset[s
         if not s.startswith("//go:build "):
             continue
         expr = s[len("//go:build "):].strip()
-        if m := NEGATED_TAG_RE.match(expr):
-            excluded.add(m.group(1))
-        tokens = re.findall(r"!?[A-Za-z0-9_]+", expr)
-        if "darwin" in tokens and "!darwin" not in tokens and "||" not in expr:
-            darwin_required = True
+        if "||" not in expr:
+            for clause in expr.split("&&"):
+                atom = clause.strip().strip("()").strip()
+                if m := NEGATED_TAG_RE.match(atom):
+                    excluded.add(m.group(1))
+                elif atom == "darwin":
+                    darwin_required = True
     target_os = "darwin" if Path(rel_path).name.endswith("_darwin_test.go") or darwin_required else "linux"
     return target_os, frozenset(excluded)
+
+
+def _discover_patched_tests(sdk_dir: Path, manifest: dict) -> list[tuple[str, str]]:
+    """Find fork test functions added by patches in manifest['patches']."""
+    added_by_file: dict[str, set[str]] = {}
+    removed_by_file: dict[str, set[str]] = {}
+    for patch_rel in sorted((manifest.get("patches") or {}).keys()):
+        cur_file: str | None = None
+        for line in (sdk_dir / patch_rel).read_text().splitlines():
+            if line.startswith("+++ b/"):
+                cur_file = line[len("+++ b/"):]
+            elif line.startswith("--- "):
+                continue
+            elif cur_file and cur_file.endswith("_test.go") and line[:1] in ("+", "-"):
+                if m := TEST_FUNC_RE.match(line[1:]):
+                    bucket = added_by_file if line[0] == "+" else removed_by_file
+                    bucket.setdefault(cur_file, set()).add(m.group(1))
+    results: list[tuple[str, str]] = []
+    for rel in sorted(added_by_file):
+        for fn in sorted(added_by_file[rel] - removed_by_file.get(rel, set())):
+            results.append((rel, fn))
+    return results
 
 
 def discover_local_tests(sdk_dir: Path) -> list[LocalTest]:
     manifest = json.loads((sdk_dir / "SOURCE.json").read_text())
     tests: list[LocalTest] = []
-    for rel in sorted(manifest["local_files"]):
+    seen: set[tuple[str, str]] = set()
+    for rel in sorted(manifest.get("local_files") or {}):
         if not rel.endswith("_test.go"):
             continue
         text = (sdk_dir / rel).read_text()
         target_os, excluded = _parse_build_constraints(rel, text)
         pkg = _norm_pkg(Path(rel).parent.as_posix())
         for fn in TEST_FUNC_RE.findall(text):
-            tests.append(LocalTest(rel, pkg, fn, target_os, excluded))
+            if (rel, fn) not in seen:
+                seen.add((rel, fn))
+                tests.append(LocalTest(rel, pkg, fn, target_os, excluded))
+    for rel, fn in _discover_patched_tests(sdk_dir, manifest):
+        if (rel, fn) in seen:
+            continue
+        path = sdk_dir / rel
+        if not path.is_file():
+            continue
+        text = path.read_text()
+        if fn not in TEST_FUNC_RE.findall(text):
+            continue
+        target_os, excluded = _parse_build_constraints(rel, text)
+        pkg = _norm_pkg(Path(rel).parent.as_posix())
+        seen.add((rel, fn))
+        tests.append(LocalTest(rel, pkg, fn, target_os, excluded))
     return tests
 
 
@@ -111,12 +161,13 @@ def _split_shell_commands(script: str) -> list[list[str]]:
             continue
         cur: list[str] = []
         for tok in tokens:
-            if tok in ("&&", "||", ";", "(", ")"):
-                if cur:
-                    commands.append(cur)
-                    cur = []
-                if tok in ("(", ")"):
-                    commands.append([tok])
+            if tok and set(tok) <= PUNCT_CHARS:
+                for op in PUNCT_SPLIT_RE.findall(tok):
+                    if cur:
+                        commands.append(cur)
+                        cur = []
+                    if op in ("(", ")"):
+                        commands.append([op])
             else:
                 cur.append(tok)
         if cur:
@@ -190,8 +241,7 @@ def parse_ci_go_tests(ci_path: Path, sdk_rel: str = "third_party/juicefs") -> li
                 elif argv == [")"]:
                     cwd = stack.pop() if stack else cwd
                 elif argv[0] == "cd" and len(argv) >= 2:
-                    t = argv[1]
-                    cwd = t if t.startswith("/") else _norm_pkg(t if cwd == "." else str(Path(cwd) / t))
+                    cwd = _resolve_cd(cwd, argv[1])
                 elif cwd == norm_sdk:
                     if inv := _parse_go_test_argv(job_name, job_os, argv):
                         invocations.append(inv)
@@ -241,13 +291,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     tests, uncovered, race_covered = verify_wired(args.sdk_dir, args.ci)
     if uncovered:
-        print(f"ERROR: {len(uncovered)} of {len(tests)} local fork tests in {args.sdk_dir} are not wired in {args.ci}:", file=sys.stderr)
+        print(f"ERROR: {len(uncovered)} of {len(tests)} fork tests in {args.sdk_dir} are not wired in {args.ci}:", file=sys.stderr)
         for t in uncovered:
             print(f"  - {t.file}: {t.name} (pkg=./{t.package}, os={t.os})", file=sys.stderr)
         return 1
     linux_n = sum(1 for t in tests if t.os == "linux")
     darwin_n = sum(1 for t in tests if t.os == "darwin")
-    print(f"OK: verified {len(tests)} local fork tests ({linux_n} linux, {darwin_n} darwin; {race_covered} with -race) are wired in {args.ci.name}")
+    print(f"OK: verified {len(tests)} fork tests ({linux_n} linux, {darwin_n} darwin; {race_covered} with -race) are wired in {args.ci.name}")
     return 0
 
 

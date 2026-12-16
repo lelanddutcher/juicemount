@@ -21,14 +21,45 @@ if [ -z "$modcache" ]; then
   exit 1
 fi
 
-archive="${modcache}/cache/download/${module}/@v/${version}.zip"
-if [ ! -f "$archive" ]; then
+verify_archive() {
+  python3 -I -B - "$1" "$2" <<'PY'
+import base64, hashlib, sys, zipfile
+
+archive, expected = sys.argv[1], sys.argv[2]
+try:
+    with zipfile.ZipFile(archive) as zipped:
+        h = hashlib.sha256()
+        for name in sorted(zipped.namelist()):
+            digest = hashlib.sha256(zipped.read(name)).hexdigest()
+            h.update((digest + "  " + name + "\n").encode())
+except (OSError, zipfile.BadZipFile) as exc:
+    sys.exit(f"ERROR: upstream archive unreadable ({archive}): {exc}")
+actual = "h1:" + base64.b64encode(h.digest()).decode()
+if actual != expected:
+    sys.exit(f"ERROR: upstream archive checksum mismatch: got {actual}, want {expected}")
+PY
+}
+
+download_archive() {
+  local scratch
   scratch="$(mktemp -d)"
-  trap 'rm -rf "$scratch"' EXIT
   (
+    trap 'rm -rf "$scratch"' EXIT
     cd "$scratch"
     GOWORK=off GOTOOLCHAIN=local go mod download "${module}@${version}"
   )
+}
+
+archive="${modcache}/cache/download/${module}/@v/${version}.zip"
+if [ -f "$archive" ]; then
+  if ! verify_archive "$archive" "$expected_sum" 2>/dev/null; then
+    printf 'WARNING: cached upstream archive failed verification (%s); removing and re-downloading once\n' "$archive" >&2
+    chmod u+w "$(dirname "$archive")" "$archive" 2>/dev/null || true
+    rm -f "$archive"
+    download_archive
+  fi
+else
+  download_archive
 fi
 
 if [ ! -f "$archive" ]; then
@@ -36,18 +67,5 @@ if [ ! -f "$archive" ]; then
   exit 1
 fi
 
-python3 -I -B - "$archive" "$expected_sum" <<'PY'
-import base64, hashlib, sys, zipfile
-
-archive, expected = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(archive) as zipped:
-    h = hashlib.sha256()
-    for name in sorted(zipped.namelist()):
-        digest = hashlib.sha256(zipped.read(name)).hexdigest()
-        h.update((digest + "  " + name + "\n").encode())
-actual = "h1:" + base64.b64encode(h.digest()).decode()
-if actual != expected:
-    sys.exit(f"ERROR: upstream archive checksum mismatch: got {actual}, want {expected}")
-PY
-
+verify_archive "$archive" "$expected_sum"
 printf '%s\n' "$archive"

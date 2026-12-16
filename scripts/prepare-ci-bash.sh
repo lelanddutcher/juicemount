@@ -30,14 +30,21 @@ check_version() {
 }
 
 if [ -n "$cache_dir" ]; then
-  cached_binary="${cache_dir}/bash-${version}"
-  if [ -f "$cached_binary" ] && [ ! -L "$cached_binary" ] && [ -x "$cached_binary" ]; then
-    if selected_version="$(check_version "$cached_binary" 2>/dev/null)"; then
-      printf 'JM_TEST_KEYD_BASH=%s\n' "$cached_binary" >> "$GITHUB_ENV"
-      printf 'keyd tests use cached %s at %s\n' "$selected_version" "$cached_binary"
-      exit 0
+  if [ -L "$cache_dir" ]; then
+    printf 'ERROR: JM_CI_BASH_CACHE_DIR must not be a symlink: %s\n' "$cache_dir" >&2
+    exit 1
+  fi
+  if [ -d "$cache_dir" ]; then
+    chmod 700 "$cache_dir"
+    cached_binary="${cache_dir}/bash-${version}"
+    if [ -f "$cached_binary" ] && [ ! -L "$cached_binary" ] && [ -x "$cached_binary" ]; then
+      if selected_version="$(check_version "$cached_binary" 2>/dev/null)"; then
+        printf 'JM_TEST_KEYD_BASH=%s\n' "$cached_binary" >> "$GITHUB_ENV"
+        printf 'keyd tests use cached %s at %s\n' "$selected_version" "$cached_binary"
+        exit 0
+      fi
+      printf 'cached private Bash at %s failed version check; rebuilding\n' "$cached_binary" >&2
     fi
-    printf 'cached private Bash at %s failed version check; rebuilding\n' "$cached_binary" >&2
   fi
 fi
 
@@ -76,6 +83,7 @@ if [ -n "$cache_dir" ]; then
   chmod 755 "$tmp_cached"
   mv -f "$tmp_cached" "${cache_dir}/bash-${version}"
   binary="${cache_dir}/bash-${version}"
+  rm -rf "$work"
 fi
 
 printf 'JM_TEST_KEYD_BASH=%s\n' "$binary" >> "$GITHUB_ENV"

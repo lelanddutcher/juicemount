@@ -37,16 +37,15 @@ PY
 )
 
 archive="$(go env GOMODCACHE)/cache/download/${module}/@v/${version}.zip"
-verify_args=()
 if [ -f "$archive" ]; then
-  verify_args=(--archive "$archive")
+  python3 scripts/verify-juicefs-sdk.py --archive "$archive"
 elif [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ] || [ "${JM_REQUIRE_UPSTREAM_ARCHIVE:-}" = "1" ]; then
   printf 'ERROR: upstream JuiceFS archive missing (%s); run scripts/fetch-upstream-juicefs-archive.sh first\n' "$archive" >&2
   exit 1
 else
   printf 'WARNING: upstream JuiceFS archive absent (%s); verifying recorded hashes only\n' "$archive" >&2
+  python3 scripts/verify-juicefs-sdk.py
 fi
-python3 scripts/verify-juicefs-sdk.py "${verify_args[@]}"
 
 printf 'Security scan compiler: '
 go version
