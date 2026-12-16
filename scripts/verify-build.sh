@@ -183,6 +183,13 @@ APPEX_CHANNEL="$(/usr/libexec/PlistBuddy -c 'Print :JMBuildChannel' "$APPEX_PLIS
 if [[ $CHECK_RELEASE -eq 1 ]]; then
     check_equal "bundle build channel" "$APP_CHANNEL" "distribution"
     check_equal "QuickLook extension build channel" "$APPEX_CHANNEL" "distribution"
+    # Defense in depth: an isolation-required test bundle must never ship.
+    if /usr/libexec/PlistBuddy -c 'Print :JMRequireIsolation' "$PLIST" >/dev/null 2>&1; then
+        fail "release bundle carries JMRequireIsolation (test-only key)"
+        FAILURES=$((FAILURES + 1))
+    else
+        pass "release bundle has no JMRequireIsolation"
+    fi
 else
     info "build channel: ${APP_CHANNEL:-<unstamped>}"
 fi

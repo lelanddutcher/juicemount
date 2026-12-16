@@ -34,9 +34,18 @@ func CurrentControl() (Scope, bool, error) {
 // lstat is per-call so a filesystem error can be tested without mutable
 // process-wide hooks. Production always supplies os.Lstat.
 func currentWith(full bool, lstat func(string) (os.FileInfo, error)) (Scope, bool, error) {
+	// A test/acceptance bundle (JMRequireIsolation in its Info.plist) refuses
+	// to run on the ordinary user's state, whatever the environment says.
+	required, bundleErr := bundleRequiresIsolation()
 	enabled, haveEnabled := os.LookupEnv("JM_APP_ISOLATION")
 	root, haveRoot := os.LookupEnv("JM_APP_ISOLATION_ROOT")
+	if bundleErr != nil {
+		return Scope{}, false, bundleErr
+	}
 	if !haveEnabled && !haveRoot {
+		if required {
+			return Scope{}, false, errors.New("this app bundle requires an isolated namespace (JMRequireIsolation); set JM_APP_ISOLATION=1 and JM_APP_ISOLATION_ROOT")
+		}
 		return Scope{}, false, nil
 	}
 	if !haveEnabled || enabled != "1" || !haveRoot || root == "" {
