@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/enrollclient"
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
@@ -234,8 +235,11 @@ func TestH8BEnrollVerifyRefusesCallerChosenTarget(t *testing.T) {
 	}
 	// Never started: nothing is checked.
 	setServingRedisURL(t, "")
-	if out := call(routeNASRedis, "mac-4f1c2a9e7b3d", "principal-check-fixture-aaaaaaaaaaaaaaaaaaaaaa"); out.Live || out.Route != "refused" {
+	if out := call(routeNASRedis, "mac-4f1c2a9e7b3d", "principal-check-fixture-aaaaaaaaaaaaaaaaaaaaaa"); out.Live || out.Route != "refused" || !out.NotStarted {
 		t.Fatalf("no configured endpoint: %+v", out)
+	}
+	if out := call(routeNASRedis, "admin", "guess-1"); out.Live || out.Route != "refused" || out.NotStarted {
+		t.Fatalf("no configured endpoint, not a Mac principal: %+v", out)
 	}
 	setServingRedisURL(t, routeNASRedis)
 	for _, tc := range []struct{ url, user, pass string }{
@@ -245,7 +249,7 @@ func TestH8BEnrollVerifyRefusesCallerChosenTarget(t *testing.T) {
 		{routeNASRedis, "someuser", "guess-1"},                         // the right endpoint, not a Mac principal
 		{routeNASRedis, "admin", "guess-1"},
 	} {
-		if out := call(tc.url, tc.user, tc.pass); out.Live || out.Route != "refused" || strings.Contains(out.Reason, tc.pass) {
+		if out := call(tc.url, tc.user, tc.pass); out.Live || out.Route != "refused" || out.NotStarted || strings.Contains(out.Reason, tc.pass) {
 			t.Fatalf("%s as %s: %+v", tc.url, tc.user, out)
 		}
 	}
@@ -255,5 +259,170 @@ func TestH8BEnrollVerifyRefusesCallerChosenTarget(t *testing.T) {
 	// The configured endpoint as a Mac principal is checked.
 	if out := call("redis://192.0.2.10:6379/1", "mac-4f1c2a9e7b3d", "principal-check-fixture-aaaaaaaaaaaaaaaaaaaaaa"); !out.Live || out.Route != "link" {
 		t.Fatalf("own endpoint: %+v", out)
+	}
+}
+
+// stubServingProcess makes fn the serving process at the far end of
+// control.sock and records each request it receives.
+func stubServingProcess(t *testing.T, fn func(servicecontrol.Request) (servicecontrol.Response, error)) *[]servicecontrol.Request {
+	t.Helper()
+	var mu sync.Mutex
+	got := &[]servicecontrol.Request{}
+	oldCall, oldPath := callServingProcess, servingSocketPath
+	callServingProcess = func(_ context.Context, _ string, req servicecontrol.Request) (servicecontrol.Response, error) {
+		mu.Lock()
+		*got = append(*got, req)
+		mu.Unlock()
+		return fn(req)
+	}
+	servingSocketPath = func() (string, error) { return "/private/fixture/control.sock", nil }
+	t.Cleanup(func() { callServingProcess, servingSocketPath = oldCall, oldPath })
+	return got
+}
+
+// servedByThisProcess answers control.sock with this process's real
+// serving-side dispatch.
+func servedByThisProcess(req servicecontrol.Request) (servicecontrol.Response, error) {
+	return dispatchServingRequest(req), nil
+}
+
+func (f *fakeRESP) auths() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.authUsers...)
+}
+
+// Bug 2026-12-16 #2: first enrollment on a Mac whose JuiceMount service runs
+// (LaunchAgent loaded) but was never started. Start needs the approved login;
+// the service could not check the login until Start had run. It answered
+// "refused", the app took that as the check's result, and the Mac stayed
+// stuck. The service now marks that refusal NotStarted and the app checks
+// over macOS networking itself.
+func TestVerifyPrincipalUnstartedServingProcessFallsBackToApp(t *testing.T) {
+	installFakeLink(t, nil)
+	setServingRedisURL(t, "")
+	const principal, secret = "mac-4f1c2a9e7b3d", "principal-check-fixture-aaaaaaaaaaaaaaaaaaaaaa"
+	direct := newFakeRESP(t, principal, secret)
+	got := stubServingProcess(t, servedByThisProcess)
+	ok, why := verifyPrincipalLoginDesktop("redis://"+direct.ln.Addr().String()+"/1", principal, secret)
+	if !ok {
+		t.Fatalf("unstarted serving process: the app did not check itself: %q", why)
+	}
+	if len(*got) != 1 || (*got)[0].Method != "enroll-verify" {
+		t.Fatalf("serving process requests = %+v", *got)
+	}
+	if a := direct.auths(); len(a) != 1 || a[0] != principal {
+		t.Fatalf("direct check AUTH users = %v", a)
+	}
+	// A wrong secret is still a failed check, by the app's route.
+	if ok, _ := verifyPrincipalLoginDesktop("redis://"+direct.ln.Addr().String()+"/1", principal, "wrong"); ok {
+		t.Fatal("wrong secret accepted by the fallback check")
+	}
+}
+
+// Review 3 finding 4 still holds: a started serving process with another
+// Redis endpoint refuses, and the app does not check by another route.
+func TestVerifyPrincipalStartedServingProcessOtherEndpointRefuses(t *testing.T) {
+	installFakeLink(t, nil)
+	const principal, secret = "mac-4f1c2a9e7b3d", "principal-check-fixture-aaaaaaaaaaaaaaaaaaaaaa"
+	direct := newFakeRESP(t, principal, secret)
+	setServingRedisURL(t, routeNASRedis)
+	stubServingProcess(t, servedByThisProcess)
+	ok, why := verifyPrincipalLoginDesktop("redis://"+direct.ln.Addr().String()+"/1", principal, secret)
+	if ok || !strings.Contains(why, "not the one the JuiceMount service runs with") {
+		t.Fatalf("other endpoint: ok=%v %q", ok, why)
+	}
+	// Unstarted, but not a Mac principal: refused, no fallback.
+	setServingRedisURL(t, "")
+	ok, why = verifyPrincipalLoginDesktop("redis://"+direct.ln.Addr().String()+"/1", "admin", secret)
+	if ok || !strings.Contains(why, "only checks a Mac principal") {
+		t.Fatalf("non-Mac principal: ok=%v %q", ok, why)
+	}
+	if a := direct.auths(); len(a) != 0 {
+		t.Fatalf("refused checks were repeated by the app: %v", a)
+	}
+}
+
+// Once the request was sent, a lost, late or unreadable answer, or a check
+// that ran and failed, is the result: no second check by another route. A
+// NotStarted mark on anything but a plain refusal for a Mac principal is
+// ignored.
+func TestVerifyPrincipalNoFallbackAfterSendOrCheck(t *testing.T) {
+	installFakeLink(t, nil)
+	setServingRedisURL(t, "")
+	const principal, secret = "mac-4f1c2a9e7b3d", "principal-check-fixture-aaaaaaaaaaaaaaaaaaaaaa"
+	direct := newFakeRESP(t, principal, secret)
+	url := "redis://" + direct.ln.Addr().String() + "/1"
+	for _, tc := range []struct {
+		name      string
+		principal string
+		reply     func(servicecontrol.Request) (servicecontrol.Response, error)
+	}{
+		{"deadline", principal, func(servicecontrol.Request) (servicecontrol.Response, error) {
+			return servicecontrol.Response{}, context.DeadlineExceeded
+		}},
+		{"lost reply", principal, func(servicecontrol.Request) (servicecontrol.Response, error) {
+			return servicecontrol.Response{}, &net.OpError{Op: "read", Net: "unix", Err: errors.New("i/o timeout")}
+		}},
+		{"transport error", principal, func(servicecontrol.Request) (servicecontrol.Response, error) {
+			return servicecontrol.Response{}, errors.New("service control response version mismatch")
+		}},
+		{"error answer", principal, func(servicecontrol.Request) (servicecontrol.Response, error) {
+			return servicecontrol.Response{Version: 1, Error: "busy"}, nil
+		}},
+		{"unreadable", principal, func(servicecontrol.Request) (servicecontrol.Response, error) {
+			return servicecontrol.Response{Version: 1, Text: "{"}, nil
+		}},
+		{"checked, not live", principal, func(servicecontrol.Request) (servicecontrol.Response, error) {
+			return servicecontrol.Response{Version: 1, Text: `{"live":false,"route":"link","reason":"login refused"}`}, nil
+		}},
+		{"old serving process, unstarted", principal, func(servicecontrol.Request) (servicecontrol.Response, error) {
+			return servicecontrol.Response{Version: 1, Text: `{"live":false,"route":"refused","reason":"not started"}`}, nil
+		}},
+		{"not-started mark on a checked route", principal, func(servicecontrol.Request) (servicecontrol.Response, error) {
+			return servicecontrol.Response{Version: 1, Text: `{"live":false,"route":"link","not_started":true}`}, nil
+		}},
+		{"not-started mark for a non-Mac principal", "admin", func(servicecontrol.Request) (servicecontrol.Response, error) {
+			return servicecontrol.Response{Version: 1, Text: `{"live":false,"route":"refused","not_started":true}`}, nil
+		}},
+	} {
+		stubServingProcess(t, tc.reply)
+		if ok, why := verifyPrincipalLoginDesktop(url, tc.principal, secret); ok {
+			t.Fatalf("%s: accepted (%q)", tc.name, why)
+		}
+	}
+	if a := direct.auths(); len(a) != 0 {
+		t.Fatalf("the app checked by another route after the request was sent: %v", a)
+	}
+}
+
+// A started serving process checks over its own route, as before, and the
+// app does not check again.
+func TestVerifyPrincipalStartedServingProcessChecksViaService(t *testing.T) {
+	const principal, secret = "mac-4f1c2a9e7b3d", "principal-check-fixture-aaaaaaaaaaaaaaaaaaaaaa"
+	proxy := newFakeRESP(t, principal, secret)
+	link := &fakeLink{routes: map[string]string{"192.0.2.10:6379": proxy.ln.Addr().String()}}
+	installFakeLink(t, link)
+	setServingRedisURL(t, "redis://legacyuser@192.0.2.10:6379/1")
+	var replies []enrollVerifyResult
+	got := stubServingProcess(t, func(req servicecontrol.Request) (servicecontrol.Response, error) {
+		res := dispatchServingRequest(req)
+		var out enrollVerifyResult
+		_ = json.Unmarshal([]byte(res.Text), &out)
+		replies = append(replies, out)
+		return res, nil
+	})
+	start := time.Now()
+	if ok, why := verifyPrincipalLoginDesktop(routeNASRedis, principal, secret); !ok {
+		t.Fatalf("started serving process: %q", why)
+	}
+	if len(*got) != 1 || len(replies) != 1 || !replies[0].Live || replies[0].Route != "link" || replies[0].NotStarted {
+		t.Fatalf("serving process requests %d, replies %+v", len(*got), replies)
+	}
+	if a := proxy.auths(); len(a) != 1 || !link.sawDial("192.0.2.10:6379") {
+		t.Fatalf("checks through the serving route = %v (dials %v)", a, link.dialed)
+	}
+	if d := time.Since(start); d > enrollVerifyDeadline {
+		t.Fatalf("check took %v", d)
 	}
 }
