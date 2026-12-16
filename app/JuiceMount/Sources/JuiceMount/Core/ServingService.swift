@@ -1,4 +1,5 @@
 import Foundation
+import os
 import ServiceManagement
 import JuiceMountCore
 
@@ -7,6 +8,7 @@ import JuiceMountCore
 /// custody; this per-user service owns the existing NFS/Link/FUSE runtime.
 enum ServingService {
     private static let lock = NSLock()
+    private static let log = Logger(subsystem: "com.juicemount.app", category: "ServingService")
     private static let agent = SMAppService.agent(plistName: "com.juicemount.serving.plist")
 
     enum Failure: LocalizedError {
@@ -142,7 +144,11 @@ enum ServingService {
                     probe = latest
                     continue
                 }
-                try? agent.unregister()
+                do {
+                    try agent.unregister()
+                } catch {
+                    log.warning("ServingService self-heal unregister failed (continuing to register): \(error.localizedDescription, privacy: .public)")
+                }
                 do { try agent.register() } catch {
                     throw Failure.unavailable("\(ServingAgentDecision.unreachableMessage) (\(error.localizedDescription))")
                 }

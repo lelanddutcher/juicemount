@@ -9,12 +9,15 @@ if [ -z "$msg_file" ] || [ ! -r "$msg_file" ]; then
     exit 1
 fi
 
-# Ignore git's own '#' comment lines. Match only attribution trailers and
-# generator footers, never ordinary prose that merely mentions a product.
+# Drop git's verbose scissor diff section and blank out '#' comment lines so
+# reported line numbers still match the original commit message file.
+# Match only attribution trailers and generator footers (with optional leading
+# emoji/bullet), never ordinary prose that merely mentions a product.
 ai='(claude|anthropic|gemini|antigravity|openai|chatgpt|copilot)'
-hits=$(grep -v '^[[:space:]]*#' "$msg_file" | grep -inE \
+hits=$(sed -e '/^# ------------------------ >8 ------------------------$/,$d' \
+           -e 's/^[[:space:]]*#.*$//' "$msg_file" | grep -inE \
     -e "^[[:space:]]*co-authored-by:.*${ai}" \
-    -e "^[[:space:]]*generated (with|by).*${ai}" || true)
+    -e "^[[:space:]]*([^[:alnum:][:space:]]+[[:space:]]*)?generated (with|by).*${ai}" || true)
 
 if [ -n "$hits" ]; then
     echo "commit-msg: AI attribution is not allowed in commit messages:" >&2
