@@ -11,6 +11,7 @@ package manager
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -115,6 +116,10 @@ type JobManager struct {
 	// accidental) would re-read the on-disk snapshot and clobber any
 	// jobs submitted since the first call. Set once in SetStateFile.
 	stateFileLoaded bool
+	// stateWarning is set when state.json could not be read at startup
+	// (corrupt JSON): the saved schedules and history did not load. The raw
+	// file is kept beside it (state.json.corrupt.<ts>). Shown in Overview.
+	stateWarning string
 
 	// stateFile is an optional JSON file the manager loads on startup
 	// and writes after every job state transition. Bind-mount the
@@ -334,7 +339,13 @@ func (m *JobManager) SetStateFile(path string) {
 	}
 	var s persistedState
 	if err := json.Unmarshal(data, &s); err != nil {
-		log.Printf("manager: parse state file %s: %v (starting fresh)", path, err)
+		var kept bool
+		m.stateWarning, kept = quarantineCorruptState(path, data, err)
+		if !kept {
+			// No copy of the damaged file exists, so never replace it:
+			// run without persistence until an operator looks.
+			m.stateFile = ""
+		}
 		return
 	}
 	for _, j := range s.Jobs {
@@ -577,18 +588,42 @@ func (m *JobManager) saveStateLocked() {
 		log.Printf("manager: marshal state: %v", err)
 		return
 	}
-	tmp := m.stateFile + ".tmp"
 	if err := os.MkdirAll(filepath.Dir(m.stateFile), 0o755); err != nil {
 		log.Printf("manager: mkdir state dir: %v", err)
 		return
 	}
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		log.Printf("manager: write state tmp: %v", err)
-		return
+	// Temp file in the same directory, fsync, 0600, rename, then fsync of
+	// the directory: a crash leaves the old file or the new one, never a
+	// torn one. The file holds encrypted destination credentials and job
+	// paths, so it is owner-only.
+	if err := writeFileAtomic0600Durable(m.stateFile, data); err != nil {
+		log.Printf("manager: write state %s: %v", m.stateFile, err)
 	}
-	if err := os.Rename(tmp, m.stateFile); err != nil {
-		log.Printf("manager: rename state: %v", err)
+}
+
+// StateWarning returns why saved state did not load at startup ("" = fine).
+func (m *JobManager) StateWarning() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stateWarning
+}
+
+// quarantineCorruptState keeps a copy of an unreadable state file as
+// <path>.corrupt.<unix-ms> (0600) before the Manager starts from defaults and
+// its next save replaces the original, logs loudly, and returns the text for
+// the Overview warning (kept: false when no copy could be made, in which
+// case the caller must not overwrite the original). The saved backup schedules, maintenance schedules and
+// destinations are in that copy; an operator can repair the JSON and put it
+// back.
+func quarantineCorruptState(path string, data []byte, parseErr error) (warning string, kept bool) {
+	dest := fmt.Sprintf("%s.corrupt.%d", path, time.Now().UnixMilli())
+	msg := fmt.Sprintf("state file %s is not valid JSON (%v): saved backup and maintenance schedules, destinations and job history were NOT loaded", path, parseErr)
+	if err := writeFileAtomic0600(dest, data); err != nil {
+		log.Printf("manager: CRITICAL: %s; could not keep a copy at %s: %v", msg, dest, err)
+		return msg + "; the damaged file could not be copied aside (" + err.Error() + "), so it is left untouched and nothing is saved until this is fixed", false
 	}
+	log.Printf("manager: CRITICAL: %s; the damaged file is kept at %s", msg, dest)
+	return msg + "; the damaged file is kept at " + dest, true
 }
 
 // SetRunner swaps the underlying sync implementation. Test-only.

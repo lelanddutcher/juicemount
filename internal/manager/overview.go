@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,9 @@ type OverviewSnapshot struct {
 	Redis       RedisStatusSection  `json:"redis"`
 	MinIO       MinIOStatusSection  `json:"minio"`
 	Jobs        RecentJobsSection   `json:"jobs"`
+	// Safety: metadata backup age, trash, proxy mode and the Manager's own
+	// saved-state health, with plain-words warnings (overview_safety.go).
+	Safety SafetySection `json:"safety"`
 }
 
 // VolumeStatusSection captures the `juicefs status` output: volume
@@ -56,8 +60,11 @@ type VolumeStatusSection struct {
 	// Files is the total inode count reported by juicefs. Reported as
 	// a separate number from UsedBytes — juicefs decouples logical file
 	// count from the slice/object footprint that backs them.
-	Files int64  `json:"files,omitempty"`
-	Error string `json:"error,omitempty"`
+	Files int64 `json:"files,omitempty"`
+	// TrashDays is the volume's trash retention (Setting.TrashDays); nil
+	// when `juicefs status` did not report it.
+	TrashDays *int   `json:"trash_days,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // RedisStatusSection captures the Redis INFO probe result. LatencyMs
@@ -123,6 +130,11 @@ type overviewSource struct {
 	probeRedis  func(ctx context.Context) RedisStatusSection
 	probeMinIO  func(ctx context.Context) MinIOStatusSection
 	probeJobs   func(ctx context.Context) RecentJobsSection
+	// probeMetaBackup and probeMode feed OverviewSnapshot.Safety. nil =
+	// not configured (the section then says unknown). probeMode returns the
+	// proxy's lease mode ("" = unset in jmlease:v1:cfg).
+	probeMetaBackup func(ctx context.Context) MetaBackupSection
+	probeMode       func(ctx context.Context) (string, error)
 }
 
 // newOverviewSource constructs an overviewSource wired up to the real
@@ -139,6 +151,8 @@ func newOverviewSource(mgr *JobManager, juicefsBin, metaURL, minioURL string) *o
 	s.probeRedis = s.realProbeRedis
 	s.probeMinIO = s.realProbeMinIO
 	s.probeJobs = s.realProbeJobs
+	s.probeMetaBackup = metaBackupProbe(objectStoreBucketURL(), strings.TrimSpace(os.Getenv("JM_VOL_NAME")),
+		strings.TrimSpace(os.Getenv("JM_OBJ_GC_ACCESS_KEY")), os.Getenv("JM_OBJ_GC_SECRET_KEY"), time.Now)
 	return s
 }
 
@@ -180,8 +194,35 @@ func (s *overviewSource) collectOverview(ctx context.Context) OverviewSnapshot {
 	run(func(pctx context.Context) { snap.Redis = s.probeRedis(pctx) })
 	run(func(pctx context.Context) { snap.MinIO = s.probeMinIO(pctx) })
 	run(func(pctx context.Context) { snap.Jobs = s.probeJobs(pctx) })
+	var mb MetaBackupSection
+	run(func(pctx context.Context) {
+		if s.probeMetaBackup == nil {
+			mb = MetaBackupSection{Status: metaBackupUnknown, Detail: "not configured"}
+			return
+		}
+		mb = s.probeMetaBackup(pctx)
+	})
+	var mode, modeSource string
+	run(func(pctx context.Context) {
+		if s.probeMode == nil {
+			return
+		}
+		m, err := s.probeMode(pctx)
+		if err != nil {
+			return
+		}
+		mode, modeSource = m, "cfg"
+		if m == "" {
+			modeSource = "proxy-start"
+		}
+	})
 
 	wg.Wait()
+	stateWarning := ""
+	if s.mgr != nil {
+		stateWarning = s.mgr.StateWarning()
+	}
+	snap.Safety = buildSafety(snap.Volume, mb, mode, modeSource, stateWarning)
 	return snap
 }
 
@@ -205,6 +246,7 @@ func (a *API) handleOverview(w http.ResponseWriter, r *http.Request) {
 			Redis:       RedisStatusSection{Error: "overview not configured"},
 			MinIO:       MinIOStatusSection{Error: "overview not configured"},
 			Jobs:        RecentJobsSection{Error: "overview not configured"},
+			Safety:      SafetySection{Warnings: []SafetyWarning{}},
 		})
 		return
 	}
@@ -270,10 +312,12 @@ func parseJuicefsStatusJSON(raw []byte) VolumeStatusSection {
 	// Setting block has the volume name.
 	if setting, ok := doc["Setting"]; ok {
 		var s struct {
-			Name string `json:"Name"`
+			Name      string `json:"Name"`
+			TrashDays *int   `json:"TrashDays"`
 		}
 		_ = json.Unmarshal(setting, &s)
 		out.Name = s.Name
+		out.TrashDays = s.TrashDays
 	}
 	// Used bytes — try common aliases.
 	for _, k := range []string{"UsedSpace", "used_space", "Used", "used"} {

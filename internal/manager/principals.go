@@ -2690,6 +2690,9 @@ func (a *API) registerH8B(mux routeMux, prefix string, cfg Config) {
 			if c, err := NewRedisLeaseClientAs(metaURL, user, pw); err == nil {
 				la.client = c
 				act.store = c
+				if a.overview != nil {
+					a.overview.probeMode = c.GetMode
+				}
 			} else {
 				log.Printf("manager: lease admin client unavailable: %v", err)
 			}

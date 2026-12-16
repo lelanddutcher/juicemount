@@ -2301,6 +2301,51 @@
       setField(card, 'latency', v.latency_ms != null ? v.latency_ms + ' ms' : '—');
     });
     renderOverviewJobs(snap.jobs);
+    renderOverviewSafety(snap.safety);
+  }
+
+  // renderOverviewSafety fills the Data safety card from snap.safety: the
+  // newest metadata backup's age, trash retention, proxy mode, and one line
+  // per warning. The pill is "ok" with no warnings, "check" with warn/info
+  // lines, and "error" when any line is critical.
+  function renderOverviewSafety(sf) {
+    const card = overviewCardEl('safety');
+    if (!card || !sf) return;
+    const mb = sf.meta_backup || {};
+    let mbTxt = 'unknown';
+    if (mb.status === 'none') {
+      mbTxt = 'none found';
+    } else if (mb.status === 'ok' || mb.status === 'stale') {
+      mbTxt = formatDuration((mb.age_seconds || 0) * 1000) + ' ago' +
+        (mb.last_backup_at ? ' (' + new Date(mb.last_backup_at).toLocaleString() + ')' : '') +
+        (mb.status === 'stale' ? ' — STALE' : '');
+    }
+    setField(card, 'meta_backup', mbTxt);
+    setField(card, 'trash', sf.trash_days == null ? 'unknown'
+      : (sf.trash_days === 0 ? 'OFF (deleted files cannot be recovered)' : sf.trash_days + ' days'));
+    setField(card, 'proxy_mode', sf.proxy_mode
+      ? sf.proxy_mode
+      : (sf.proxy_mode_source === 'proxy-start' ? 'not set (runs its start mode)' : 'unknown'));
+    const list = card.querySelector('[data-field="warnings"]');
+    list.innerHTML = '';
+    const warns = sf.warnings || [];
+    for (const w of warns) {
+      const li = document.createElement('li');
+      li.textContent = (w.level === 'critical' ? 'CRITICAL: ' : w.level === 'warn' ? 'Warning: ' : '') + w.message;
+      list.appendChild(li);
+    }
+    setOverviewCardError(card, '');
+    const stateEl = card.querySelector('.overview-card-state');
+    if (warns.some(w => w.level === 'critical')) {
+      stateEl.textContent = 'critical';
+      stateEl.className = 'overview-card-state error';
+    } else if (warns.length) {
+      stateEl.textContent = warns.length + (warns.length === 1 ? ' warning' : ' warnings');
+      stateEl.className = 'overview-card-state warn';
+    } else {
+      stateEl.textContent = 'ok';
+      stateEl.className = 'overview-card-state ok';
+    }
   }
 
   // renderOverviewCard updates one stat-card. Each card has a section
