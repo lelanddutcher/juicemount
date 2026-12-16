@@ -21,16 +21,19 @@ func claimScanTestQueue(t *testing.T) (*Client, context.Context) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
-	q, err := Open(metaURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = q.Close() })
 	// go-redis defaults to 3 s I/O timeouts. The measured costs below are
 	// milliseconds, but on an oversubscribed runner the Redis process can go
 	// unscheduled for longer than that, which fails setup rather than timing
 	// anything. The test's 2 minute context still bounds a real hang.
-	q.rdb.Options().ReadTimeout, q.rdb.Options().WriteTimeout = time.Minute, time.Minute
+	opt, err := redis.ParseURL(metaURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt.ReadTimeout = time.Minute
+	opt.WriteTimeout = time.Minute
+	opt.PoolTimeout = time.Minute
+	q := Wrap(redis.NewClient(opt))
+	t.Cleanup(func() { _ = q.Close() })
 	if err := q.rdb.FlushDB(ctx).Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +421,7 @@ func TestDeepClaimCostIsAtMostHalfALaneWalk(t *testing.T) {
 			slices.Sort(steps)
 			claimStep = min(claimStep, durations[len(durations)-1])
 			median = min(median, steps[len(steps)/2])
-			if bound = limit(median); claimStep <= bound {
+			if bound = limit(median); trials >= 3 && claimStep <= bound {
 				break
 			}
 		}

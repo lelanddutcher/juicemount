@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -107,11 +108,18 @@ func TestF1AtomicSaveNeverLeavesNameMissing(t *testing.T) {
 	}
 	stop := make(chan struct{})
 	obs := observeReplace(dest, oldIno, stop)
+	var stopOnce sync.Once
+	stopObserver := func() {
+		stopOnce.Do(func() { close(stop) })
+		<-obs.done
+	}
+	t.Cleanup(stopObserver)
 	waitObserver(t, "sampled the old file", obs.sawOld)
 	if k := spool.sweepOnce(0); k < 1 {
 		// The handler's own idle sweeper may have finalized the entry first
 		// when the runner stalled past the idle window between the write and
-		// here. That is the same state this step needs; anything else is not.
+		// here. Wait until its off-lock MarkReady commits to SQLite before
+		// draining so drainAllForTest never observes DrainWriting.
 		e, ok := spool.LookupActive("edit.prproj")
 		if !ok {
 			t.Fatalf("sweep finalized %d and the entry is not in the spool index", k)
@@ -122,11 +130,21 @@ func TestF1AtomicSaveNeverLeavesNameMissing(t *testing.T) {
 		if !closed {
 			t.Fatalf("sweep finalized %d and the entry is still open for writing", k)
 		}
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			row, err := spool.Meta().LookupByPath("edit.prproj")
+			if err == nil && row.DrainState == metadata.DrainReady {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("entry closed by idle sweeper never reached DrainReady (err=%v state=%v)", err, row.DrainState)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	drainAllForTest(t, d)
 	waitObserver(t, "saw the replacement", obs.sawNew)
-	close(stop)
-	<-obs.done // the observer owns the counters until it exits
+	stopObserver() // the observer owns the counters until it exits
 	// Validity gate: the observer must have seen both sides of the swap.
 	if obs.samples < 10 || obs.old == 0 || obs.new == 0 {
 		t.Fatalf("VALIDITY: observer saw samples=%d old=%d new=%d; refusing to judge", obs.samples, obs.old, obs.new)
