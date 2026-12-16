@@ -580,9 +580,10 @@ services:
     # confined by its own limit, and if the host is short anyway the kernel
     # kills it first (+500) rather than Redis or MinIO (-900).
     # JM_FARM_MEM_LIMIT: size to your NAS (default 12g), for example 24g on a
-    # 64 GB machine.
+    # 64 GB machine. JM_FARM_MEM_RESERVATION (default 2g) is the soft floor and
+    # must not exceed the limit: lower it too if you set a small limit.
     mem_limit: "${JM_FARM_MEM_LIMIT:-12g}"
-    mem_reservation: 2g
+    mem_reservation: "${JM_FARM_MEM_RESERVATION:-2g}"
     oom_score_adj: 500
     environment:
       # H-8B: principal `farm` through the proxy; the secret is env only

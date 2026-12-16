@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -173,11 +175,13 @@ func TestCollectOverviewSafety(t *testing.T) {
 	mgr := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
 	mgr.stateWarning = "state file x is not valid JSON"
 	src := &overviewSource{
-		mgr:         mgr,
-		probeVolume: func(context.Context) VolumeStatusSection { return VolumeStatusSection{Name: "zpool", TrashDays: intp(0)} },
-		probeRedis:  func(context.Context) RedisStatusSection { return RedisStatusSection{Reachable: true} },
-		probeMinIO:  func(context.Context) MinIOStatusSection { return MinIOStatusSection{Reachable: true} },
-		probeJobs:   func(context.Context) RecentJobsSection { return RecentJobsSection{} },
+		mgr: mgr,
+		probeVolume: func(context.Context) VolumeStatusSection {
+			return VolumeStatusSection{Name: "zpool", TrashDays: intp(0)}
+		},
+		probeRedis: func(context.Context) RedisStatusSection { return RedisStatusSection{Reachable: true} },
+		probeMinIO: func(context.Context) MinIOStatusSection { return MinIOStatusSection{Reachable: true} },
+		probeJobs:  func(context.Context) RecentJobsSection { return RecentJobsSection{} },
 		probeMetaBackup: func(context.Context) MetaBackupSection {
 			return MetaBackupSection{Status: metaBackupNone}
 		},
@@ -199,5 +203,189 @@ func TestCollectOverviewSafety(t *testing.T) {
 	}).collectOverview(context.Background())
 	if bare.Safety.MetaBackup.Status != metaBackupUnknown || hasCode(bare.Safety, "meta_backup_none") {
 		t.Errorf("bare: %+v", bare.Safety)
+	}
+}
+
+// The newest dump is on the LAST page (keys come oldest first). A listing the
+// Manager cannot finish must read "unknown", never "stale" from an old key.
+func TestListBucketKeysTruncatedPastCapIsAnError(t *testing.T) {
+	var pages int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pages++
+		if got := r.URL.Query().Get("prefix"); got != "zpool/meta/dump-" {
+			http.Error(w, "prefix "+got, 400)
+			return
+		}
+		// Always another page; every page holds an OLD dump.
+		fmt.Fprintf(w, `<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t%d</NextContinuationToken><Contents><Key>zpool/meta/dump-2020-01-01-%06d.json.gz</Key></Contents></ListBucketResult>`, pages, pages)
+	}))
+	defer srv.Close()
+	keys, err := listBucketKeys(context.Background(), srv.Client(), srv.URL+"/zpool", "zpool/meta/dump-", "ak", "sk")
+	if err == nil || keys != nil || err != errTooManyBackups {
+		t.Fatalf("keys=%v err=%v, want errTooManyBackups", keys, err)
+	}
+	if pages != metaBackupMaxPages {
+		t.Errorf("pages = %d, want the cap %d", pages, metaBackupMaxPages)
+	}
+
+	got := metaBackupProbe(srv.URL+"/zpool", "zpool", "ak", "sk", time.Now)(context.Background())
+	if got.Status != metaBackupUnknown || !strings.Contains(got.Detail, "too many metadata backup files") {
+		t.Fatalf("probe = %+v, want unknown with the too-many message", got)
+	}
+}
+
+func TestListBucketKeysTruncatedWithoutTokenIsAnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a</Key></Contents></ListBucketResult>`)
+	}))
+	defer srv.Close()
+	if _, err := listBucketKeys(context.Background(), srv.Client(), srv.URL+"/zpool", "p", "ak", "sk"); err == nil {
+		t.Fatal("a truncated listing with no token must be an error")
+	}
+}
+
+func TestListBucketKeysOversizedPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `<ListBucketResult>`)
+		chunk := strings.Repeat(" ", 1<<20)
+		for i := 0; i < 5; i++ {
+			fmt.Fprint(w, chunk)
+		}
+		fmt.Fprint(w, `</ListBucketResult>`)
+	}))
+	defer srv.Close()
+	_, err := listBucketKeys(context.Background(), srv.Client(), srv.URL+"/zpool", "p", "ak", "sk")
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+const oneDumpListing = `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>zpool/meta/dump-2026-12-16-100000.json.gz</Key></Contents></ListBucketResult>`
+
+// Concurrent Overview polls share one request.
+func TestMetaBackupProbeSharesOneRequest(t *testing.T) {
+	var calls int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		<-release
+		fmt.Fprint(w, oneDumpListing)
+	}))
+	defer srv.Close()
+	clock := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	probe := metaBackupProbe(srv.URL+"/zpool", "zpool", "ak", "sk", func() time.Time { return clock })
+
+	var wg sync.WaitGroup
+	results := make([]MetaBackupSection, 5)
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i] = probe(context.Background())
+		}(i)
+	}
+	time.Sleep(150 * time.Millisecond) // all five are waiting on the one listing
+	close(release)
+	wg.Wait()
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("object store requests = %d, want 1", n)
+	}
+	for i, r := range results {
+		if r.Status != metaBackupOK || r.AgeSeconds != 2*3600 {
+			t.Errorf("caller %d: %+v", i, r)
+		}
+	}
+}
+
+// A caller whose context ends while the listing is slow returns at once; the
+// listing carries on for the others and fills the cache.
+func TestMetaBackupProbeCallerCancelReturnsPromptly(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		fmt.Fprint(w, oneDumpListing)
+	}))
+	defer srv.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	clock := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	probe := metaBackupProbe(srv.URL+"/zpool", "zpool", "ak", "sk", func() time.Time { return clock })
+
+	// The leader and a waiter both give up early.
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		start := time.Now()
+		got := probe(ctx)
+		cancel()
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("caller %d waited %v for a slow listing", i, d)
+		}
+		if got.Status != metaBackupUnknown {
+			t.Fatalf("caller %d: %+v", i, got)
+		}
+	}
+	// The slow listing then finishes and the next caller gets its answer.
+	close(release)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := probe(context.Background())
+		if got.Status == metaBackupOK {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("never became ok: %+v", got)
+		}
+	}
+}
+
+// A failing object store is asked once per negative-cache window, not once per
+// poll.
+func TestMetaBackupProbeNegativeCache(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		http.Error(w, "boom", 500)
+	}))
+	defer srv.Close()
+	var mu sync.Mutex
+	clock := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	probe := metaBackupProbe(srv.URL+"/zpool", "zpool", "ak", "sk", now)
+	for i := 0; i < 5; i++ {
+		if got := probe(context.Background()); got.Status != metaBackupUnknown {
+			t.Fatalf("call %d: %+v", i, got)
+		}
+	}
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("requests after 5 back-to-back polls = %d, want 1", n)
+	}
+	mu.Lock()
+	clock = clock.Add(metaBackupNegativeTTL + time.Second)
+	mu.Unlock()
+	probe(context.Background())
+	if n := atomic.LoadInt32(&calls); n != 2 {
+		t.Fatalf("requests after the window = %d, want 2", n)
+	}
+}
+
+// A dump dated after this clock (a clock that stepped back) never shows a
+// negative age, on the first answer or from the cache.
+func TestMetaBackupProbeCacheHitClampsNegativeAge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>zpool/meta/dump-2026-12-16-130000.json.gz</Key></Contents></ListBucketResult>`)
+	}))
+	defer srv.Close()
+	clock := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	probe := metaBackupProbe(srv.URL+"/zpool", "zpool", "ak", "sk", func() time.Time { return clock })
+	for i := 0; i < 2; i++ { // miss, then hit
+		got := probe(context.Background())
+		if got.Status != metaBackupOK || got.AgeSeconds != 0 {
+			t.Fatalf("call %d: %+v, want ok with age 0", i, got)
+		}
 	}
 }

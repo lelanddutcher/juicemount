@@ -60,9 +60,9 @@ Each is small.
 | File | Why |
 |---|---|
 | `<data>/compose/.env` | **Every secret.** Without it the data cannot be opened. The tools never generate new secrets for existing data. |
-| `<data>/manager-state/state.json` | Backup and maintenance schedules, saved destinations, job history. If it is damaged, the Manager keeps the damaged copy beside it as `state.json.corrupt.<time>` and shows a critical warning in Overview. |
-| `<data>/manager-state/principals-store.json` | The enrolled Macs, people and agent tokens. |
+| `<data>/manager-state/` (the whole folder) | The Manager's own state: `state.json` (backup and maintenance schedules, saved destinations, job history), `principals-store.json` and its Manager ID file (the enrolled Macs, people and agent tokens), `audit-anchors.json`, and the small files of smart folders and Overview. Copy the folder, not single files. If `state.json` is damaged, the Manager keeps the damaged copy beside it as `state.json.corrupt.<time>`, shows a critical warning in Overview, and saves nothing until you repair or remove the file and restart it. |
 | `<data>/respproxy/principals.json` | What the proxy enforces. The proxy writes the server entries at each start; the Manager writes the Macs. |
+| `<data>/headscale/` | JuiceMount Link state (only if Link is on): the tailnet's keys and nodes. Without it every device must join again. |
 | `<data>/objkeys/` | Per-Mac object keys. Back it up **together with** `principals-store.json` and restore them together. See `COMPOSE-ROLLOUT.md`, "objkeys/ emptied". |
 
 Copy them while the Manager is idle, or stop the Manager first. All of them
@@ -99,13 +99,21 @@ environment, not on the command line. Reading needs only the no-delete
 `jm-client` key from `.env`:
 
 ```bash
+DATA=/mnt/zSSD/juicemount          # your data folder (<data>)
 mkdir -p ~/jm-restore/meta && chmod 700 ~/jm-restore
-MINIO_ACCESS_KEY=jm-client MINIO_SECRET_KEY='<JM_OBJ_CLIENT_SECRET_KEY from .env>' \
+# The subshell reads the key from .env; it never appears on a command line
+# or in shell history.
+( set -a; . "$DATA/compose/.env"; set +a
+  MINIO_ACCESS_KEY="${JM_OBJ_CLIENT_ACCESS_KEY:-jm-client}" MINIO_SECRET_KEY="$JM_OBJ_CLIENT_SECRET_KEY" \
   juicefs sync --include 'dump-*' --exclude '*' \
-  minio://<minio host>:30151/zpool/zpool/meta/ ~/jm-restore/meta/
+  minio://<minio host>:30151/zpool/zpool/meta/ ~/jm-restore/meta/ )
 ls -l ~/jm-restore/meta/          # names sort by time; take the last
 gzip -t ~/jm-restore/meta/dump-<newest>.json.gz && echo ok
 ```
+
+(`.env` holds plain `KEY=value` lines with URL-safe values, so `.` can read it.
+If you keep the key somewhere else, use `read -rs MINIO_SECRET_KEY; export
+MINIO_SECRET_KEY` instead of typing it into the command.)
 
 (Drill 3: this `sync` form, with keys in the environment and a volume whose
 `setting` holds no key, copied the dump from a real SILO server. The drill
@@ -115,14 +123,23 @@ used the SILO root key; the `jm-client` policy allows List and Get, as
 ### 3. Start from an empty Redis
 
 `juicefs load` refuses a database that is not empty. Move the old data aside,
-do not delete it:
+do not delete it. `<data>/redis` is usually a ZFS dataset on TrueNAS, and a
+mounted dataset cannot itself be moved (`mv` fails with "Device or resource
+busy"), so move the files **inside** it into a subfolder:
 
 ```bash
 docker compose stop redis
-mv /mnt/zSSD/juicemount/redis /mnt/zSSD/juicemount/redis.lost-$(date +%F)
-mkdir /mnt/zSSD/juicemount/redis
+R="$DATA/redis"; LOST="$R/lost-$(date +%F)"
+mkdir "$LOST"
+find "$R" -mindepth 1 -maxdepth 1 ! -name 'lost-*' -exec mv -t "$LOST" {} +
+ls -A "$R"                          # must list only the lost-* folder(s)
 docker compose up -d redis
 ```
+
+(If you prefer ZFS tools: `zfs snapshot` the dataset first, or `zfs rename` it
+and create a new dataset at the same mountpoint. Check the new folder is empty
+either way.) Redis starts empty and writes its new files beside the `lost-*`
+folder, which it ignores.
 
 (Drill: a fresh, empty Redis showed `DBSIZE 0` and `juicefs status` failed
 with "volume not found". That is the starting state.)

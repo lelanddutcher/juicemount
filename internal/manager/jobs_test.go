@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -426,15 +427,105 @@ func TestCorruptStateFileIsPreserved(t *testing.T) {
 	if fi, _ := os.Stat(matches[0]); fi.Mode().Perm() != 0o600 {
 		t.Errorf("corrupt copy mode = %v, want 0600", fi.Mode().Perm())
 	}
-	// The next save replaces state.json with a valid file; the copy stays.
+	// A save (a background tick, a job) must NOT replace the damaged file:
+	// it stays byte for byte until an operator repairs it.
 	m.SaveState()
+	if cur, _ := os.ReadFile(path); string(cur) != damaged {
+		t.Fatalf("SaveState replaced the damaged state.json: %q", cur)
+	}
+	if m.StateWarning() == "" {
+		t.Error("warning cleared by a save")
+	}
+	// After an operator repairs the file and restarts, it loads and saves.
+	if err := os.WriteFile(path, []byte(`{"schema_version":2,"jobs":{},"order":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	m2 := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
 	m2.SetStateFile(path)
 	if m2.StateWarning() != "" {
-		t.Errorf("a clean file warned: %q", m2.StateWarning())
+		t.Errorf("a repaired file warned: %q", m2.StateWarning())
 	}
+	m2.SaveState()
 	if got, _ := os.ReadFile(matches[0]); string(got) != damaged {
 		t.Error("the corrupt copy was changed by a later save")
+	}
+}
+
+// An unreadable state.json (not "missing") gets the same protection as a
+// corrupt one: a warning, and no save over it.
+func TestUnreadableStateFileIsNotOverwritten(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.Mkdir(path, 0o700); err != nil { // read fails with EISDIR
+		t.Fatal(err)
+	}
+	m := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
+	m.SetStateFile(path)
+	if w := m.StateWarning(); !strings.Contains(w, "could not be read") {
+		t.Fatalf("StateWarning = %q", w)
+	}
+	m.SaveState()
+	if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
+		t.Fatalf("SaveState replaced the unreadable state path: %v %v", fi, err)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+		t.Errorf("stray files after a blocked save: %v", ents)
+	}
+}
+
+// A missing state.json is a fresh install, not an error.
+func TestMissingStateFileIsFine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	m := NewJobManager("/dev/null", RunSyncSpec{Mode: ModeEmbedded, FUSEMount: "/mnt/juicefs"})
+	m.SetStateFile(path)
+	if m.StateWarning() != "" {
+		t.Fatalf("fresh install warned: %q", m.StateWarning())
+	}
+	m.SaveState()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("fresh install did not save: %v", err)
+	}
+}
+
+// With a damaged state.json the default weekly compact must stay off (it
+// would run, record itself and, were saves allowed, replace the file), and
+// the damaged file stays as it was.
+func TestDamagedStateKeepsDefaultCompactOff(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := Register(http.NewServeMux(), "", Config{JuiceFSBin: "/dev/null", FUSEMount: "/mnt/juicefs", DestMount: "/jfs", StateFile: path, AdminKey: destTestAdminKey})
+	t.Cleanup(mgr.StopAll)
+	ms, ok := mgr.maintenanceSchedules.(*maintenanceScheduler)
+	if !ok || ms == nil {
+		t.Fatal("maintenance scheduler not wired")
+	}
+	for _, info := range ms.list() {
+		if info.Enabled {
+			t.Errorf("%s is on by default although state.json is damaged", info.Kind)
+		}
+	}
+	mgr.SaveState()
+	if got, _ := os.ReadFile(path); string(got) != "{broken" {
+		t.Errorf("damaged state.json replaced: %q", got)
+	}
+	if m, _ := filepath.Glob(path + ".corrupt.*"); len(m) != 1 {
+		t.Errorf("quarantined copies = %v", m)
+	}
+
+	// Control: a healthy state file keeps the default on.
+	good := filepath.Join(dir, "good", "state.json")
+	mgr2 := Register(http.NewServeMux(), "", Config{JuiceFSBin: "/dev/null", FUSEMount: "/mnt/juicefs", DestMount: "/jfs", StateFile: good, AdminKey: destTestAdminKey})
+	t.Cleanup(mgr2.StopAll)
+	ms2 := mgr2.maintenanceSchedules.(*maintenanceScheduler)
+	on := false
+	for _, info := range ms2.list() {
+		on = on || info.Enabled
+	}
+	if !on {
+		t.Error("default compact-meta not on with a healthy (new) state file")
 	}
 }
 

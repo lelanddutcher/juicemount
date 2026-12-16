@@ -120,6 +120,10 @@ type JobManager struct {
 	// (corrupt JSON): the saved schedules and history did not load. The raw
 	// file is kept beside it (state.json.corrupt.<ts>). Shown in Overview.
 	stateWarning string
+	// stateBlocked: state.json could not be read or parsed at startup. The
+	// file is never replaced (saveStateLocked is a no-op) until an operator
+	// repairs or removes it and restarts the Manager.
+	stateBlocked bool
 
 	// stateFile is an optional JSON file the manager loads on startup
 	// and writes after every job state transition. Bind-mount the
@@ -333,19 +337,22 @@ func (m *JobManager) SetStateFile(path string) {
 	}
 	if err != nil {
 		if !os.IsNotExist(err) {
-			log.Printf("manager: read state file %s: %v", path, err)
+			// Unreadable (permissions, I/O error, a directory in the way):
+			// the saved state may be intact, so never replace it.
+			m.stateWarning = fmt.Sprintf("state file %s could not be read (%v): saved backup and maintenance schedules, destinations and job history were NOT loaded, "+
+				"and nothing is saved until the file is readable again (fix it, then restart the Manager)", path, err)
+			m.stateBlocked = true
+			log.Printf("manager: CRITICAL: %s", m.stateWarning)
 		}
 		return
 	}
 	var s persistedState
 	if err := json.Unmarshal(data, &s); err != nil {
-		var kept bool
-		m.stateWarning, kept = quarantineCorruptState(path, data, err)
-		if !kept {
-			// No copy of the damaged file exists, so never replace it:
-			// run without persistence until an operator looks.
-			m.stateFile = ""
-		}
+		// Whether or not a copy could be made, the original is never
+		// replaced: a background save (a schedule run, a job) must not
+		// turn a repairable file into an empty one.
+		m.stateWarning, _ = quarantineCorruptState(path, data, err)
+		m.stateBlocked = true
 		return
 	}
 	for _, j := range s.Jobs {
@@ -515,7 +522,7 @@ func (m *JobManager) SetMountOwner(uid, gid int) {
 // errors but never blocks the caller; persistence is convenience, not
 // correctness-critical.
 func (m *JobManager) saveStateLocked() {
-	if m.stateFile == "" {
+	if m.stateFile == "" || m.stateBlocked {
 		return
 	}
 	// Snapshot under read of each job's mutex so we don't catch a
@@ -602,6 +609,7 @@ func (m *JobManager) saveStateLocked() {
 }
 
 // StateWarning returns why saved state did not load at startup ("" = fine).
+// While it is set, nothing is saved to the state file.
 func (m *JobManager) StateWarning() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -611,19 +619,20 @@ func (m *JobManager) StateWarning() string {
 // quarantineCorruptState keeps a copy of an unreadable state file as
 // <path>.corrupt.<unix-ms> (0600) before the Manager starts from defaults and
 // its next save replaces the original, logs loudly, and returns the text for
-// the Overview warning (kept: false when no copy could be made, in which
-// case the caller must not overwrite the original). The saved backup schedules, maintenance schedules and
+// the Overview warning (kept: false when no durable copy could be made). The saved backup schedules, maintenance schedules and
 // destinations are in that copy; an operator can repair the JSON and put it
 // back.
 func quarantineCorruptState(path string, data []byte, parseErr error) (warning string, kept bool) {
 	dest := fmt.Sprintf("%s.corrupt.%d", path, time.Now().UnixMilli())
 	msg := fmt.Sprintf("state file %s is not valid JSON (%v): saved backup and maintenance schedules, destinations and job history were NOT loaded", path, parseErr)
-	if err := writeFileAtomic0600(dest, data); err != nil {
+	const tail = ". Nothing is saved until you repair or remove the file and restart the Manager; the default weekly compact stays off meanwhile"
+	// Durable: the copy counts only when it and its directory entry are synced.
+	if err := writeFileAtomic0600Durable(dest, data); err != nil {
 		log.Printf("manager: CRITICAL: %s; could not keep a copy at %s: %v", msg, dest, err)
-		return msg + "; the damaged file could not be copied aside (" + err.Error() + "), so it is left untouched and nothing is saved until this is fixed", false
+		return msg + "; the damaged file could not be copied aside (" + err.Error() + "), so it is left untouched" + tail, false
 	}
 	log.Printf("manager: CRITICAL: %s; the damaged file is kept at %s", msg, dest)
-	return msg + "; the damaged file is kept at " + dest, true
+	return msg + "; the damaged file is kept at " + dest + tail, true
 }
 
 // SetRunner swaps the underlying sync implementation. Test-only.

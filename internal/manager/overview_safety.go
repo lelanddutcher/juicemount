@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -160,13 +161,25 @@ func metaBackupFromKeys(keys []string, now time.Time) MetaBackupSection {
 	return MetaBackupSection{Status: st, LastBackupAt: newest.UnixMilli(), AgeSeconds: int64(age.Seconds()), Count: n}
 }
 
-// listBucketKeys lists up to maxPages*1000 keys under prefix in the bucket at
-// bucketURL (path style, http://minio:9000/zpool) with an AWS SigV4 request.
+// metaBackupMaxPages bounds the listing: 20 pages of up to 1,000 dumps. The
+// bucket returns keys oldest first, so the newest dump is on the LAST page; a
+// listing cut short would name an old dump as the newest, so reaching the
+// bound is an error, never a result.
+const metaBackupMaxPages = 20
+
+// maxListBody caps one page of listing XML.
+const maxListBody = 4 << 20
+
+var errTooManyBackups = errors.New("too many metadata backup files to inspect; check the bucket cleanup of <volume>/meta/")
+
+// listBucketKeys lists every key under prefix in the bucket at bucketURL (path
+// style, http://minio:9000/zpool) with an AWS SigV4 request. It returns an
+// error rather than a partial list when it cannot see the whole listing.
 func listBucketKeys(ctx context.Context, client *http.Client, bucketURL, prefix, ak, sk string) ([]string, error) {
 	base := strings.TrimRight(bucketURL, "/")
 	var keys []string
 	token := ""
-	for page := 0; page < 5; page++ {
+	for page := 0; page < metaBackupMaxPages; page++ {
 		q := url.Values{}
 		q.Set("list-type", "2")
 		q.Set("prefix", prefix)
@@ -186,8 +199,14 @@ func listBucketKeys(ctx context.Context, client *http.Client, bucketURL, prefix,
 		if err != nil {
 			return nil, err
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxListBody+1))
 		resp.Body.Close()
+		if rerr != nil {
+			return nil, fmt.Errorf("reading the bucket listing: %w", rerr)
+		}
+		if len(body) > maxListBody {
+			return nil, fmt.Errorf("the bucket listing page is larger than %d MiB", maxListBody>>20)
+		}
 		if resp.StatusCode != http.StatusOK {
 			var e struct {
 				Code string `xml:"Code"`
@@ -211,47 +230,94 @@ func listBucketKeys(ctx context.Context, client *http.Client, bucketURL, prefix,
 		for _, c := range lr.Contents {
 			keys = append(keys, c.Key)
 		}
-		if !lr.Truncated || lr.Next == "" {
+		if !lr.Truncated {
 			sort.Strings(keys)
 			return keys, nil
 		}
+		if lr.Next == "" {
+			return nil, errors.New("the object store says the listing continues but gave no continuation token")
+		}
 		token = lr.Next
 	}
-	sort.Strings(keys)
-	return keys, nil
+	return nil, errTooManyBackups
 }
+
+// metaBackupNegativeTTL: how long a failed check is remembered, so several
+// open Overview tabs do not each hammer a dead or slow object store.
+const metaBackupNegativeTTL = 15 * time.Second
 
 // metaBackupProbe returns a cached probe of the newest metadata dump, read
 // from the bucket with the Manager's object key (the same jm-gc key its other
 // juicefs subprocesses use). The Manager's view of the bucket and volume name
 // is objectStoreBucketURL / JM_VOL_NAME.
+//
+// One listing runs at a time. Callers that arrive meanwhile wait for it, but
+// each returns "unknown" when its own context ends first; no lock is held
+// during the request. A good answer is kept for metaBackupCacheTTL and a
+// failure for metaBackupNegativeTTL.
 func metaBackupProbe(bucketURL, volName, ak, sk string, now func() time.Time) func(ctx context.Context) MetaBackupSection {
-	var mu sync.Mutex
-	var cached MetaBackupSection
-	var at time.Time
+	var (
+		mu       sync.Mutex
+		cached   MetaBackupSection
+		at       time.Time
+		inflight chan struct{}
+	)
 	client := &http.Client{Timeout: overviewBackendTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	prefix := strings.Trim(volName, "/") + "/meta/dump-"
 	return func(ctx context.Context) MetaBackupSection {
 		if bucketURL == "" || volName == "" || ak == "" || sk == "" {
 			return MetaBackupSection{Status: metaBackupUnknown, Detail: "the Manager has no object-store address or key to list the bucket (JM_MINIO_URL, JM_VOL_NAME, JM_OBJ_GC_ACCESS_KEY / JM_OBJ_GC_SECRET_KEY)."}
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		if cached.Status != "" && cached.Status != metaBackupUnknown && now().Sub(at) < metaBackupCacheTTL {
-			// Age moves while the listing is cached.
-			out := cached
-			if out.LastBackupAt > 0 {
-				out.AgeSeconds = int64(now().Sub(time.UnixMilli(out.LastBackupAt)).Seconds())
-				if out.AgeSeconds > int64(metaBackupStaleAfter.Seconds()) {
-					out.Status = metaBackupStale
+		for {
+			mu.Lock()
+			if cached.Status != "" {
+				ttl := metaBackupCacheTTL
+				if cached.Status == metaBackupUnknown {
+					ttl = metaBackupNegativeTTL
+				}
+				if age := now().Sub(at); age >= 0 && age < ttl {
+					out := cached
+					mu.Unlock()
+					if out.LastBackupAt > 0 {
+						// The dump ages while the listing is cached.
+						sec := int64(now().Sub(time.UnixMilli(out.LastBackupAt)).Seconds())
+						if sec < 0 {
+							sec = 0
+						}
+						out.AgeSeconds = sec
+						if sec > int64(metaBackupStaleAfter.Seconds()) {
+							out.Status = metaBackupStale
+						}
+					}
+					return out
 				}
 			}
-			return out
+			ch := inflight
+			if ch == nil {
+				ch = make(chan struct{})
+				inflight = ch
+				go func() {
+					lctx, cancel := context.WithTimeout(context.Background(), overviewBackendTimeout)
+					defer cancel()
+					keys, err := listBucketKeys(lctx, client, bucketURL, prefix, ak, sk)
+					var res MetaBackupSection
+					if err != nil {
+						res = MetaBackupSection{Status: metaBackupUnknown, Detail: err.Error()}
+					} else {
+						res = metaBackupFromKeys(keys, now())
+					}
+					mu.Lock()
+					cached, at, inflight = res, now(), nil
+					mu.Unlock()
+					close(ch)
+				}()
+			}
+			mu.Unlock()
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return MetaBackupSection{Status: metaBackupUnknown, Detail: "the check did not finish in time: " + ctx.Err().Error()}
+			}
 		}
-		keys, err := listBucketKeys(ctx, client, bucketURL, strings.Trim(volName, "/")+"/meta/", ak, sk)
-		if err != nil {
-			return MetaBackupSection{Status: metaBackupUnknown, Detail: err.Error()}
-		}
-		cached, at = metaBackupFromKeys(keys, now()), now()
-		return cached
 	}
 }

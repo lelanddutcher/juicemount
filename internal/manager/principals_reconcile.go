@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // reconcileProxyRequestLocked repairs a stale reload handshake.
@@ -22,9 +23,17 @@ import (
 //
 // It returns true when it rewrote the files. A missing principals file means
 // no proxy has started yet; nothing is done (NewPrincipalStore wrote the
-// first request). Caller holds s.mu.
+// first request). Only the Manager's own request file is repaired: a custom
+// signaler does not write one. When the rewrite does not produce a new
+// request (reload.request cannot be written) it returns an error, and does
+// not try again for reconcileBackoff, returning the same error meanwhile so
+// the caller logs it once instead of rewriting the files every tick.
+// Caller holds s.mu.
 func (s *PrincipalStore) reconcileProxyRequestLocked() (bool, error) {
 	if s.opts.ProxyDir == "" {
+		return false, nil
+	}
+	if _, ok := s.opts.Signal.(fileSignaler); !ok {
 		return false, nil
 	}
 	body, err := os.ReadFile(filepath.Join(s.opts.ProxyDir, proxyPrincipalsName))
@@ -37,10 +46,27 @@ func (s *PrincipalStore) reconcileProxyRequestLocked() (bool, error) {
 	sum := sha256.Sum256(body)
 	want := hex.EncodeToString(sum[:])
 	if f := strings.Fields(requestLine(filepath.Join(s.opts.ProxyDir, reloadRequestName))); len(f) > 0 && f[0] == want {
+		s.reconcileErr = nil
 		return false, nil
 	}
-	if err := s.writeProxyFilesLocked(); err != nil {
+	if time.Now().Before(s.reconcileRetryAt) {
+		return false, s.reconcileErr
+	}
+	before := s.issuedSeq
+	err = s.writeProxyFilesLocked()
+	if err == nil && s.issuedSeq == before {
+		// writeProxyFilesLocked logs a failed signal and returns nil.
+		err = errors.New("reload.request could not be written, so the proxy cannot be asked to reload")
+	}
+	if err != nil {
+		s.reconcileRetryAt = time.Now().Add(reconcileBackoff)
+		s.reconcileErr = err
 		return false, err
 	}
+	s.reconcileErr = nil
 	return true, nil
 }
+
+// reconcileBackoff: how long to wait after a failed reconcile before the
+// next try. A variable for tests.
+var reconcileBackoff = 30 * time.Second

@@ -2316,7 +2316,7 @@
     if (mb.status === 'none') {
       mbTxt = 'none found';
     } else if (mb.status === 'ok' || mb.status === 'stale') {
-      mbTxt = formatDuration((mb.age_seconds || 0) * 1000) + ' ago' +
+      mbTxt = ((mb.age_seconds || 0) < 1 ? 'just now' : formatDuration(mb.age_seconds * 1000) + ' ago') +
         (mb.last_backup_at ? ' (' + new Date(mb.last_backup_at).toLocaleString() + ')' : '') +
         (mb.status === 'stale' ? ' — STALE' : '');
     }
