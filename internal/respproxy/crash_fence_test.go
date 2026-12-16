@@ -3,7 +3,9 @@ package respproxy
 import (
 	"bufio"
 	"fmt"
+	"math"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -33,9 +35,11 @@ type fakeCrashFenceRedis struct {
 	runID    string
 	readOnly bool
 	noRunID  bool
+	failEval string // if non-empty, EVAL returns this raw RESP error reply
 	evals    int
 	lastKey  string
 	counters map[string]int64
+	conns    map[net.Conn]struct{}
 }
 
 func startFakeCrashFenceRedis(t testing.TB, runID string) *fakeCrashFenceRedis {
@@ -49,22 +53,47 @@ func startFakeCrashFenceRedis(t testing.TB, runID string) *fakeCrashFenceRedis {
 		ln:       ln,
 		runID:    runID,
 		counters: map[string]int64{},
+		conns:    map[net.Conn]struct{}{},
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	t.Cleanup(func() {
+		_ = ln.Close()
+		f.closeAllConns()
+	})
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
+			f.mu.Lock()
+			f.conns[c] = struct{}{}
+			f.mu.Unlock()
 			go f.serve(c)
 		}
 	}()
 	return f
 }
 
+func (f *fakeCrashFenceRedis) closeAllConns() {
+	f.mu.Lock()
+	conns := make([]net.Conn, 0, len(f.conns))
+	for c := range f.conns {
+		conns = append(conns, c)
+	}
+	f.conns = map[net.Conn]struct{}{}
+	f.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
 func (f *fakeCrashFenceRedis) serve(c net.Conn) {
-	defer c.Close()
+	defer func() {
+		f.mu.Lock()
+		delete(f.conns, c)
+		f.mu.Unlock()
+		_ = c.Close()
+	}()
 	r := bufio.NewReader(c)
 	w := bufio.NewWriter(c)
 	for {
@@ -76,10 +105,39 @@ func (f *fakeCrashFenceRedis) serve(c net.Conn) {
 		var reply string
 		f.mu.Lock()
 		switch cmd {
-		case "SELECT", "CLIENT":
+		case "PING":
+			reply = "+PONG\r\n"
+		case "SELECT":
 			reply = "+OK\r\n"
+		case "CLIENT":
+			if len(args) >= 2 && strings.EqualFold(string(args[1]), "ID") {
+				reply = ":1\r\n"
+			} else {
+				reply = "+OK\r\n"
+			}
 		case "HGET":
 			reply = "$-1\r\n"
+		case "INCR":
+			if len(args) >= 2 {
+				k := string(args[1])
+				f.counters[k]++
+				reply = fmt.Sprintf(":%d\r\n", f.counters[k])
+			} else {
+				reply = "-ERR wrong args\r\n"
+			}
+		case "INCRBY":
+			if len(args) >= 3 {
+				k := string(args[1])
+				d, err := strconv.ParseInt(string(args[2]), 10, 64)
+				if err != nil {
+					reply = "-ERR bad int\r\n"
+				} else {
+					f.counters[k] += d
+					reply = fmt.Sprintf(":%d\r\n", f.counters[k])
+				}
+			} else {
+				reply = "-ERR wrong args\r\n"
+			}
 		case "INFO":
 			if f.noRunID {
 				body := "# Server\r\nredis_version:7.4.0\r\n"
@@ -90,7 +148,9 @@ func (f *fakeCrashFenceRedis) serve(c net.Conn) {
 			}
 		case "EVAL":
 			f.evals++
-			if f.readOnly {
+			if f.failEval != "" {
+				reply = f.failEval
+			} else if f.readOnly {
 				reply = "-READONLY You can't write against a read only replica.\r\n"
 			} else if len(args) >= 9 && string(args[1]) == crashFenceLua {
 				curr := string(args[7])
@@ -112,8 +172,12 @@ func (f *fakeCrashFenceRedis) serve(c net.Conn) {
 					f.lastKey = curr
 					reply = fmt.Sprintf("*2\r\n$6\r\nfenced\r\n:%d\r\n", bumped)
 				}
+			} else if len(args) >= 7 && string(args[1]) == inodeAllocLua {
+				d, _ := strconv.ParseInt(string(args[6]), 10, 64)
+				f.counters["nextinode"] += d
+				reply = fmt.Sprintf(":%d\r\n", f.counters["nextinode"])
 			} else {
-				reply = "-ERR unexpected eval\r\n"
+				reply = ":1\r\n"
 			}
 		default:
 			reply = "+OK\r\n"
@@ -354,4 +418,185 @@ func TestCrashFenceLive(t *testing.T) {
 		}
 	}
 	_ = tp4.Close()
+
+	// (d) F4 regression: corrupt non-integer nextinode must NOT partially bump
+	// nextchunk/nextsession; allocations fail closed until admin repairs it.
+	if err := rdb.MSet(ctx,
+		"nextchunk", 4096,
+		"nextinode", "not-an-integer",
+		"nextsession", 9,
+		LastRunIDKey, "prior-before-corrupt",
+	).Err(); err != nil {
+		t.Fatal(err)
+	}
+	tpCorrupt := startProxy(t, addr, ModeEnforce, func(c *Config) { c.ModePoll = time.Hour })
+	if got, err := rdb.Get(ctx, "nextchunk").Int64(); err != nil || got != 4096 {
+		t.Fatalf("corrupt nextinode caused partial bump of nextchunk: got %d (%v), want 4096", got, err)
+	}
+	if got, err := rdb.Get(ctx, "nextsession").Int64(); err != nil || got != 9 {
+		t.Fatalf("corrupt nextinode caused partial bump of nextsession: got %d (%v), want 9", got, err)
+	}
+	if got := rdb.Get(ctx, LastRunIDKey).Val(); got != "prior-before-corrupt" {
+		t.Fatalf("corrupt nextinode updated LastRunIDKey prematurely: %q", got)
+	}
+	// While corrupt/blocked, Mac ID allocation fails closed with PROXY_FENCED.
+	macCorrupt := tpCorrupt.raw(t)
+	macCorrupt.login("mac1")
+	mustDeny(t, macCorrupt.do("INCRBY", "nextchunk", "4096"), ReasonProxyFenced, "alloc while crash fence blocked")
+	// Admin can repair the corrupt counter via SET, after which allocation fences cleanly.
+	adminCorrupt := tpCorrupt.raw(t)
+	adminCorrupt.login("admin1")
+	mustOK(t, adminCorrupt.do("SET", "nextinode", "2048"), "admin repair nextinode")
+	gotAlloc := macCorrupt.do("INCRBY", "nextchunk", "4096")
+	if gotAlloc.Type != ':' || gotAlloc.Int != 4096+CrashFenceIDMargin+4096 {
+		t.Fatalf("post-repair INCRBY nextchunk 4096 = %+v, want %d", gotAlloc, 4096+CrashFenceIDMargin+4096)
+	}
+	_ = tpCorrupt.Close()
+
+	// Non-string type at nextinode must also leave nextchunk untouched.
+	if err := rdb.Del(ctx, "nextinode").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.HSet(ctx, "nextinode", "f", "v").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.MSet(ctx, "nextchunk", 4096, LastRunIDKey, "prior-non-string").Err(); err != nil {
+		t.Fatal(err)
+	}
+	tpType := startProxy(t, addr, ModeEnforce, func(c *Config) { c.ModePoll = time.Hour })
+	if got, err := rdb.Get(ctx, "nextchunk").Int64(); err != nil || got != 4096 {
+		t.Fatalf("hash nextinode partially bumped nextchunk: got %d (%v), want 4096", got, err)
+	}
+	_ = tpType.Close()
+	_ = rdb.Del(ctx, "nextinode").Err()
+
+	// Near-overflow nextinode (would reach TrashInode) must refuse without partial bump.
+	if err := rdb.MSet(ctx,
+		"nextchunk", 4096,
+		"nextinode", strconv.FormatUint(TrashInode-uint64(CrashFenceIDMargin), 10),
+		"nextsession", 9,
+		LastRunIDKey, "prior-trash-overflow",
+	).Err(); err != nil {
+		t.Fatal(err)
+	}
+	tpTrash := startProxy(t, addr, ModeEnforce, func(c *Config) { c.ModePoll = time.Hour })
+	if got, err := rdb.Get(ctx, "nextchunk").Int64(); err != nil || got != 4096 {
+		t.Fatalf("TrashInode ceiling overflow partially bumped nextchunk: got %d (%v), want 4096", got, err)
+	}
+	_ = tpTrash.Close()
+
+	// Exactly TrashInode - CrashFenceIDMargin - 1 succeeds and stays strictly below TrashInode.
+	if err := rdb.Set(ctx, "nextinode", strconv.FormatUint(TrashInode-uint64(CrashFenceIDMargin)-1, 10), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	tpTrashOK := startProxy(t, addr, ModeEnforce, func(c *Config) { c.ModePoll = time.Hour })
+	if got, err := rdb.Get(ctx, "nextinode").Uint64(); err != nil || got != TrashInode-1 {
+		t.Fatalf("max safe nextinode = %d (%v), want %d", got, err, TrashInode-1)
+	}
+	_ = tpTrashOK.Close()
+
+	// Near-overflow nextchunk (> MaxInt64 - margin) must refuse without bumping nextinode/nextsession.
+	if err := rdb.MSet(ctx,
+		"nextchunk", strconv.FormatInt(math.MaxInt64-CrashFenceIDMargin+1, 10),
+		"nextinode", 2048,
+		"nextsession", 9,
+		LastRunIDKey, "prior-int64-overflow",
+	).Err(); err != nil {
+		t.Fatal(err)
+	}
+	tpMax := startProxy(t, addr, ModeEnforce, func(c *Config) { c.ModePoll = time.Hour })
+	if got, err := rdb.Get(ctx, "nextinode").Int64(); err != nil || got != 2048 {
+		t.Fatalf("int64 overflow partially bumped nextinode: got %d (%v), want 2048", got, err)
+	}
+	if got, err := rdb.Get(ctx, "nextsession").Int64(); err != nil || got != 9 {
+		t.Fatalf("int64 overflow partially bumped nextsession: got %d (%v), want 9", got, err)
+	}
+	_ = tpMax.Close()
+}
+
+// Regression test for F3 (part 1): SidePool.Do must discard a dead idle socket
+// from before a Redis restart and transparently retry once on a fresh dial.
+func TestSidePoolStaleIdleSocketRecovery(t *testing.T) {
+	f := startFakeCrashFenceRedis(t, "run-side-1")
+	p, err := New(Config{Upstream: f.ln.Addr().String(), Principals: principalsForTest(t), VolumeDB: testDB, ModePoll: time.Hour, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	// First call populates the idle pool.
+	v, err := p.Side().Do(testDB, strArgs("PING")...)
+	if err != nil || string(v.Str) != "PONG" {
+		t.Fatalf("initial PING: v=%+v err=%v", v, err)
+	}
+	// Abruptly kill all server-side sockets (simulating Redis crash/restart).
+	f.closeAllConns()
+	// Wait briefly for kernel FIN/RST delivery to the idle client socket.
+	time.Sleep(20 * time.Millisecond)
+
+	// Next SidePool.Do must recover on a fresh dial without surfacing EOF.
+	v, err = p.Side().Do(testDB, strArgs("PING")...)
+	if err != nil || string(v.Str) != "PONG" {
+		t.Fatalf("post-reset PING failed: v=%+v err=%v", v, err)
+	}
+}
+
+// Regression test for F3 (parts 2 & 3):
+//   - A mid-run Redis restart (with ModePoll disabled / 1h) must fence
+//     immediately when a client dials and runs INCRBY nextchunk 4096, without
+//     waiting for the 2s ModePoll tick.
+//   - If crashFenceLua fails with -LOADING/-BUSY after observing a new run_id,
+//     ID allocator commands fail closed with -JMDENY PROXY_FENCED until fencing
+//     succeeds.
+func TestCrashFenceMidRunRestartImmediateAllocFenced(t *testing.T) {
+	f := startFakeCrashFenceRedis(t, "run-mid-1")
+	f.counters["nextchunk"] = 4096
+	f.counters["nextinode"] = 2048
+	f.counters["nextsession"] = 7
+
+	// ModePoll=1h ensures the background ticker cannot mask a missing dial/alloc fence.
+	tp := startProxy(t, f.ln.Addr().String(), ModeEnforce, func(c *Config) { c.ModePoll = time.Hour })
+	f.mu.Lock()
+	if f.lastKey != "run-mid-1" || f.counters["nextchunk"] != 4096 {
+		f.mu.Unlock()
+		t.Fatalf("unexpected initial state: lastKey=%q counters=%v", f.lastKey, f.counters)
+	}
+	// Simulate Redis crash + restart: new run_id and all pre-crash sockets
+	// (including SidePool idle sockets) are severed.
+	f.runID = "run-mid-2"
+	f.mu.Unlock()
+	f.closeAllConns()
+
+	// Immediately dial a client (no waiting for ModePoll) and allocate nextchunk.
+	rc := tp.raw(t)
+	rc.login("mac1")
+	v := rc.do("INCRBY", "nextchunk", "4096")
+	want := int64(4096 + CrashFenceIDMargin + 4096)
+	if v.Type != ':' || v.Int != want {
+		t.Fatalf("immediate post-restart INCRBY nextchunk 4096 = %+v, want :%d", v, want)
+	}
+
+	// Now simulate a second Redis restart where Redis initially replies -LOADING
+	// to crashFenceLua: ID allocations must fail closed until fencing succeeds.
+	f.mu.Lock()
+	f.runID = "run-mid-3"
+	f.failEval = "-LOADING Redis is loading the dataset in memory\r\n"
+	f.mu.Unlock()
+	f.closeAllConns()
+
+	rc2 := tp.raw(t)
+	rc2.login("mac1")
+	mustDeny(t, rc2.do("INCRBY", "nextchunk", "4096"), ReasonProxyFenced, "nextchunk while -LOADING")
+	mustDeny(t, rc2.do("INCRBY", "nextinode", "1024"), ReasonProxyFenced, "nextinode while -LOADING")
+	mustDeny(t, rc2.do("INCRBY", "nextsession", "1"), ReasonProxyFenced, "nextsession while -LOADING")
+
+	// Once Redis finishes loading, the next allocation fences synchronously and succeeds.
+	f.mu.Lock()
+	f.failEval = ""
+	f.mu.Unlock()
+	v2 := rc2.do("INCRBY", "nextchunk", "4096")
+	want2 := want + CrashFenceIDMargin + 4096
+	if v2.Type != ':' || v2.Int != want2 {
+		t.Fatalf("post-recovery INCRBY nextchunk 4096 = %+v, want :%d", v2, want2)
+	}
 }

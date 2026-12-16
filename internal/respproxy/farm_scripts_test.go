@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type noImports struct{}
@@ -191,5 +192,126 @@ func TestFarmScriptAllowListPinned(t *testing.T) {
 		if d, _, _ := guardRun(g, admin, UnitBare, cmd); d != nil {
 			t.Fatalf("admin %v refused: %+v", cmd, d)
 		}
+	}
+}
+
+// Regression test for F1: numkeys near MaxInt64 must not overflow 3+nk and
+// panic Classify on either read-only AllowedScripts or AllowedFarmScripts.
+func TestClassifyNumkeysOverflowNoPanic(t *testing.T) {
+	roSHA := "8526c64984678fc27f67f44755c8ba7dcdf7ea60"
+	farmSHA := "eb04987b903d9f859056a023f7483888244dc788"
+	farmBody := farmqueueScriptBySHA(t, farmSHA)
+	badCounts := []string{
+		"9223372036854775807", // math.MaxInt64: 3+nk overflows negative
+		"9223372036854775806",
+		"9223372036854775805",
+		"-1",
+		"99999999999999999999999999999",
+	}
+	for _, nk := range badCounts {
+		for _, argv := range [][]string{
+			{"EVALSHA", roSHA, nk},
+			{"EVALSHA_RO", roSHA, nk},
+			{"EVALSHA", farmSHA, nk},
+			{"EVAL", farmBody, nk},
+		} {
+			got := Classify(bytesArgs(argv...))
+			if got.Class != ClassScript || got.Script != "" || got.FarmScript != "" {
+				t.Fatalf("Classify(%v) = %+v, want unpinned ClassScript", argv, got)
+			}
+		}
+	}
+}
+
+// Live wire regression test for F1: a pre-auth or post-auth client sending
+// EVALSHA <pinned> 9223372036854775807 must receive a clean error reply
+// without crashing the proxy process.
+func TestLiveNumkeysOverflowWireNoCrash(t *testing.T) {
+	f := startFakeCrashFenceRedis(t, "run-f1")
+	tp := startProxy(t, f.ln.Addr().String(), ModeEnforce, func(c *Config) { c.ModePoll = time.Hour })
+
+	// Pre-auth packet (66 bytes) with MaxInt64 numkeys.
+	rc := tp.raw(t)
+	v := rc.do("EVALSHA", "8526c64984678fc27f67f44755c8ba7dcdf7ea60", "9223372036854775807")
+	mustDeny(t, v, ReasonAuthRequired, "pre-auth EVALSHA MaxInt64 numkeys")
+
+	// Proxy is still alive; post-auth MaxInt64 numkeys on both read-only and
+	// farm pinned SHAs returns clean -JMDENY ADMIN_ONLY without panicking.
+	rc2 := tp.raw(t)
+	rc2.login("farm1")
+	for _, sha := range []string{
+		"8526c64984678fc27f67f44755c8ba7dcdf7ea60",
+		"eb04987b903d9f859056a023f7483888244dc788",
+	} {
+		mustDeny(t, rc2.do("EVALSHA", sha, "9223372036854775807"), ReasonAdminOnly, "post-auth EVALSHA MaxInt64 "+sha)
+	}
+	if pong := rc2.do("PING"); string(pong.Str) != "PONG" {
+		t.Fatalf("proxy unhealthy after MaxInt64 EVALSHA: %+v", pong)
+	}
+}
+
+// Regression test for F2: a compromised farm principal staging custody_source
+// outside juicefarm:queue:watch-v2:* (e.g. a JuiceFS chunk list c123_0 or
+// proxy metadata key jmproxy:v1:last_run_id) must be rejected by
+// recoverTrackedTransferScript without mutating either target key.
+func TestLiveRecoverTrackedTransferKeyspaceEscapeDenied(t *testing.T) {
+	addr := redisAddr(t, false)
+	rdb := direct(t, addr)
+	ctx := ctx5(t)
+
+	// Seed a JuiceFS chunk key and a formatted counter so LastRunIDKey is armed.
+	if err := rdb.Set(ctx, "nextchunk", 4096, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.RPush(ctx, "c123_0", "existing-slice").Err(); err != nil {
+		t.Fatal(err)
+	}
+	tp := startProxy(t, addr, ModeEnforce)
+	origRunID := rdb.Get(ctx, LastRunIDKey).Val()
+	if origRunID == "" {
+		t.Fatal("expected LastRunIDKey to be initialized on formatted DB")
+	}
+
+	farm := tp.client(t, "farm1")
+	script := farmqueueScriptBySHA(t, "8c47004595b3a8fa6b1216fa5783ceb1fa6f4a44")
+
+	for i, target := range []string{"c123_0", LastRunIDKey, "juicefarm:config", "juicefarm:queue:watch-v2:"} {
+		jobID := "evil-" + string(rune('a'+i))
+		raw := `{"id":"` + jobID + `"}`
+		procKey := "juicefarm:watch:v2:processing:worker-evil"
+		if err := farm.HSet(ctx, "juicefarm:job:"+jobID,
+			"claim_phase", "transfer",
+			"lease_owner", "worker-evil",
+			"claim_generation", "1",
+			"custody_source", target,
+			"custody_raw", raw,
+			"custody_processing_raw", raw,
+		).Err(); err != nil {
+			t.Fatalf("stage job %s: %v", jobID, err)
+		}
+		if err := farm.LPush(ctx, procKey, raw).Err(); err != nil {
+			t.Fatalf("stage processing %s: %v", jobID, err)
+		}
+		err := farm.Eval(ctx, script, []string{
+			"juicefarm:job:" + jobID,
+			"juicefarm:watch:v2:custody:jobs",
+			"juicefarm:leases",
+			"juicefarm:watch:v2:processing",
+		}, jobID).Err()
+		if err == nil || !strings.Contains(err.Error(), "invalid tracked transfer metadata") {
+			t.Fatalf("custody_source=%q: got err=%v, want invalid tracked transfer metadata", target, err)
+		}
+	}
+
+	// Verify neither c123_0 nor jmproxy:v1:last_run_id (nor :seq keys) were modified.
+	elems, err := rdb.LRange(ctx, "c123_0", 0, -1).Result()
+	if err != nil || len(elems) != 1 || elems[0] != "existing-slice" {
+		t.Fatalf("c123_0 tampered: elems=%v err=%v", elems, err)
+	}
+	if n := rdb.Exists(ctx, "c123_0:seq", LastRunIDKey+":seq").Val(); n != 0 {
+		t.Fatalf("unexpected :seq key created outside farm queue namespace: %d", n)
+	}
+	if got := rdb.Get(ctx, LastRunIDKey).Val(); got != origRunID {
+		t.Fatalf("LastRunIDKey tampered: got %q, want %q", got, origRunID)
 	}
 }

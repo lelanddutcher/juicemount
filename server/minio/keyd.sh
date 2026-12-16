@@ -82,6 +82,17 @@
 # whether jm-keyadmin can target jm-gc, and whether svcacct info needs
 # more than ListServiceAccounts.
 #
+# Break-glass operator CLI (runs independently of desired.json, JM_OBJKEYS_DIR,
+# and JM_OBJ_PER_MAC_SERVER, while enforcing all credential env checks):
+#   keyd.sh --revoke <mac-12hex>          revoke all generations for that Mac
+#   keyd.sh --revoke <mac-12hex>-<gen>    revoke one exact service account
+#   keyd.sh --revoke-all --yes            revoke every managed jm-macs key
+# Every target is verified against parent=jm-macs before removal; jm-client,
+# jm-gc, root, and unmanaged accounts are never touched. If the keyd daemon is
+# still running with JM_OBJ_PER_MAC_SERVER=1, also revoke the Mac(s) in the
+# Manager (or stop keyd / set JM_OBJ_PER_MAC_SERVER=0) so desired.json does
+# not re-mint the revoked key(s) on the next reconciliation cycle.
+#
 # Environment:
 #   JM_OBJ_PER_MAC_SERVER       1 = run; 0 or unset = idle; anything else
 #                               is reported and keyd idles. (Rollout step

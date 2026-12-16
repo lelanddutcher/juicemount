@@ -466,7 +466,7 @@ var AllowedFarmScripts = map[string]string{
 	"23885f5c1d30688f16a602769f1bf136fe186c4c": "farmqueue AckClaim (claim.go)",
 	"f642d6b4a4436af312563d0503d3036184742c35": "farmqueue requeueClaimAs (claim.go)",
 	"d11a3e3571c78ccf7e235c3329fe57741ec4bcc9": "farmqueue requeueClaimAs (claim.go)",
-	"4c6331dcc43883e52a1b5059cf8636f4fc094038": "farmqueue recoverTrackedTransfer/recoverTrackedTransferScript (claim.go)",
+	"8c47004595b3a8fa6b1216fa5783ceb1fa6f4a44": "farmqueue recoverTrackedTransfer/recoverTrackedTransferScript (claim.go)",
 	"f52b547958299c8d11977c587b0c982fdcb5e334": "farmqueue recoverUnstartedLegacyClaims/stampLegacyClaimScript (claim.go)",
 	"b8ccd730cd588a667225e7d0248406d2dbf33012": "farmqueue reclaimTrackedReservation/reclaimTrackedReservationScript (claim.go)",
 	"986a1ceb499aa48e8bca9d400f1c3a00afd68a90": "farmqueue reclaimUnreservedTrackedChild/reclaimUnreservedTrackedChildScript (claim.go)",
@@ -561,7 +561,7 @@ func classifyScript(name string, args [][]byte) (Class, []KeyRef, []string, stri
 		return ClassScript, nil, nil, "", ""
 	}
 	nk, err := strconv.Atoi(string(args[2]))
-	if err != nil || nk < 0 || 3+nk > len(args) {
+	if err != nil || nk < 0 || nk > len(args)-3 {
 		return ClassScript, nil, nil, "", ""
 	}
 	// JuiceFS passes non-key data in KEYS (scriptLookup: [d<parent>, name]),
