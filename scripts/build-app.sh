@@ -151,13 +151,25 @@ if [ "$DISTRIBUTION" = 1 ]; then
     # Every build number ever issued (public or private test) is recorded in
     # release/builds.tsv. A number in the ledger is spent even if it never
     # reached the feed, so a private test build can never be reused publicly.
-    # Append a row for each new build. Fail closed on any parse problem.
+    # Append a row after each build is issued, never before it is built.
+    # Fail closed on any parse problem, symlink or non-regular file.
     if ! LEDGER_MAX_BUILD="$(python3 -I -B - "$PROJECT_ROOT/release/builds.tsv" <<'PY'
-import re, sys
+import os, re, stat, sys
 try:
-    lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)
+except OSError as err:
+    sys.exit("cannot open ledger: %s" % err)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        sys.exit("ledger is not a regular file")
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        fd = None
+        lines = handle.read().split("\n")
 except (OSError, UnicodeDecodeError) as err:
     sys.exit("cannot read ledger: %s" % err)
+finally:
+    if fd is not None:
+        os.close(fd)
 if lines and lines[-1] == "":
     lines.pop()
 if not lines or lines[0].split("\t") != ["build", "version", "channel", "commit", "notes"]:

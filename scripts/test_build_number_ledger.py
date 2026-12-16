@@ -41,12 +41,13 @@ class BuildNumberLedger(unittest.TestCase):
         self.env.pop("JM_BUILD_DIR", None)
         shutil.copyfile(LEDGER, self.project / "release/builds.tsv")
 
-    def run_build(self, number):
+    def run_build(self, number, mode="--distribution", allow_stubs=False):
         env = dict(self.env, JM_BUILD_NUMBER=str(number))
-        result = subprocess.run(["/bin/bash", str(self.project / "scripts/build-app.sh"), "--distribution"],
+        result = subprocess.run(["/bin/bash", str(self.project / "scripts/build-app.sh"), mode],
                                 cwd=self.project, env=env, text=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=10, check=False)
-        self.assertFalse(self.sentinel.exists(), result.stdout)
+        if not allow_stubs:
+            self.assertFalse(self.sentinel.exists(), result.stdout)
         return result
 
     def write_ledger(self, text):
@@ -66,12 +67,39 @@ class BuildNumberLedger(unittest.TestCase):
         result = self.run_build(41)
         self.assertNotIn("release/builds.tsv", result.stdout)
         self.assertNotIn("never reused", result.stdout)
+        # It got past the ledger and stopped at the next gate (no PlistBuddy here).
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SUFeedURL", result.stdout)
 
     def test_missing_or_unreadable_ledger_fails_closed(self):
+        ledger = self.project / "release/builds.tsv"
+        ledger.chmod(0o000)
+        if os.access(ledger, os.R_OK):
+            ledger.chmod(0o644)  # running as root: permissions cannot be tested
+        else:
+            self.assert_refused(self.run_build(41))
+        ledger.chmod(0o644)
+        ledger.unlink()
+        self.assert_refused(self.run_build(41))
+        ledger.mkdir()
+        self.assert_refused(self.run_build(41))
+
+    def assert_refused(self, result):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or invalid", result.stdout)
+
+    def test_symlinked_ledger_is_refused_even_when_valid(self):
+        external = self.project.parent / "external.tsv"
+        external.write_text(HEADER + "1\t0.0.1\tdistribution\t-\told\n")
+        ledger = self.project / "release/builds.tsv"
+        ledger.unlink()
+        ledger.symlink_to(external)
+        self.assert_refused(self.run_build(41))
+
+    def test_non_distribution_build_ignores_the_ledger(self):
         (self.project / "release/builds.tsv").unlink()
-        self.assertIn("missing or invalid", self.run_build(41).stdout)
-        (self.project / "release/builds.tsv").mkdir()
-        self.assertIn("missing or invalid", self.run_build(41).stdout)
+        result = self.run_build(1, mode="--release", allow_stubs=True)
+        self.assertNotIn("release/builds.tsv", result.stdout)
 
     def test_empty_malformed_and_duplicate_ledgers_fail_closed(self):
         row = "%d\t0.5.2\tdistribution\t" + COMMIT + "\tnote\n"

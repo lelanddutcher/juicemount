@@ -12,6 +12,7 @@ JM_PROBE_BUILD_DIR names a private writable directory (required).
 from pathlib import Path
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,8 @@ BUILD = Path(os.environ["JM_PROBE_BUILD_DIR"]).resolve()
 BUILD.mkdir(parents=True, exist_ok=True)
 # The pin is whatever the vendored engine records; never hardcode a -jmN.
 PINNED = json.loads((ROOT / "third_party/juicefs/SOURCE.json").read_text())["binary"]["version_output"]
-assert PINNED.startswith("juicefs version ") and "-jm" in PINNED, PINNED
+if not re.fullmatch(r"juicefs version .+-jm[0-9]+", PINNED):
+    raise SystemExit("SOURCE.json version_output is not a -jmN engine version: %r" % PINNED)
 
 source = SOURCE.read_text()
 start = source.index("// BEGIN BundledJuiceFS")
