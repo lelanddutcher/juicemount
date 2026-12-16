@@ -116,10 +116,11 @@ func TestContentHookBlockedCloseDoesNotHoldCaller(t *testing.T) {
 	defer p.Stop()
 	release := make(chan struct{})
 	closed := make(chan struct{})
+	var closedOnce sync.Once
 	p.closeFD = func(fd *os.File) {
 		<-release // a FUSE FLUSH/RELEASE stuck behind a busy daemon
 		fd.Close()
-		close(closed)
+		closedOnce.Do(func() { close(closed) })
 	}
 	h := &JuiceMountHandler{fdPool: p, fusePath: dir}
 	store.SetOnContentInvalidated(h.onContentInvalidated)

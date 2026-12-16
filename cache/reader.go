@@ -62,6 +62,20 @@ type Reader struct {
 	// Cached chunk→slice mappings: key = "inode_chunkIndex"
 	sliceMu    sync.RWMutex
 	sliceCache map[string][]SliceInfo
+	// sliceFetched is when each mapping was last read from (or confirmed by)
+	// Redis. A mapping without one (restored from the snapshot) counts as
+	// expired. See mappingMaxAge.
+	sliceFetched map[string]time.Time
+	// mappingMaxAge bounds how long the remote lookup path (lookupSlices)
+	// serves a mapping without reading it from Redis again; <= 0 disables it.
+	// Issue #120 item 4: the only other expiry is a peer invalidation hook
+	// (InvalidateSliceCache/InvalidateAll). The old chunk blocks stay on the
+	// SSD and pass their checksums, so one dropped hook served a teammate's
+	// file with old bytes for as long as the process ran. Expiry re-reads only
+	// the small slice list; the SSD chunk bytes stay hot. Resident reads
+	// (ReadResidentRange, ResidentEOF) do not expire: they need the mirror's
+	// attributes to match the mapping's witness, and they must work offline.
+	mappingMaxAge atomic.Int64
 	// Each witness was observed in the same Redis EVAL as its chunk mapping.
 	// Legacy snapshots have no witness and can serve bytes, never terminal EOF.
 	attrWitness     map[string]ResidentAttr
@@ -102,6 +116,8 @@ type Reader struct {
 	testSyncMappingDirectory        func(*os.File) error
 	testSyncResident                func(*os.File, bool) error
 	testMappingSnapshotMaxBytes     int64
+	// Test-only remote: replaces the Redis mapping fetch in lookupSlices.
+	testFetchMapping func(key string, inode uint64) ([]string, ResidentAttr, error)
 }
 
 type sliceFlight struct {
@@ -213,6 +229,7 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 	const batchSize = 256
 	changed := make(map[string]struct{})
 	observedAttrs := make(map[string]ResidentAttr, len(entries))
+	revalidatedAt := time.Now()
 	for start := 0; start < len(keys); start += batchSize {
 		end := min(start+batchSize, len(keys))
 		pipe := rdb.Pipeline()
@@ -283,6 +300,7 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 		}
 		if _, differs := changed[key]; differs {
 			delete(r.sliceCache, key)
+			delete(r.sliceFetched, key)
 			delete(r.attrWitness, key)
 			// A prepared resident range may already have copied bytes from
 			// this mapping. Revoke its token when revalidation learns that
@@ -296,6 +314,8 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 				// fresh atomic observation. Revoke any concurrent token.
 				changedInodes[inode] = struct{}{}
 			}
+			// The pipeline above just confirmed it against Redis.
+			r.sliceFetched[key] = revalidatedAt
 			kept++
 		}
 	}
@@ -304,6 +324,7 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 	}
 	for inode := range conflictInodes {
 		r.clearInodeWitnessLocked(inode)
+		r.expireInodeMappingsLocked(inode)
 		delete(r.inodeAttr, inode)
 		if _, changed := changedInodes[inode]; !changed {
 			r.inodeEpoch[inode]++
@@ -359,16 +380,61 @@ func NewReader(cacheDir string, blockSize int64, rdb *redis.Client) *Reader {
 		blockSize = DefaultBlockSize
 	}
 	r := &Reader{
-		cacheDir:    cacheDir,
-		blockSize:   blockSize,
-		sliceCache:  make(map[string][]SliceInfo),
-		attrWitness: make(map[string]ResidentAttr),
-		inodeAttr:   make(map[uint64]ResidentAttr),
-		inodeEpoch:  make(map[uint64]uint64),
-		flights:     make(map[string]*sliceFlight),
+		cacheDir:     cacheDir,
+		blockSize:    blockSize,
+		sliceCache:   make(map[string][]SliceInfo),
+		sliceFetched: make(map[string]time.Time),
+		attrWitness:  make(map[string]ResidentAttr),
+		inodeAttr:    make(map[uint64]ResidentAttr),
+		inodeEpoch:   make(map[uint64]uint64),
+		flights:      make(map[string]*sliceFlight),
 	}
+	r.mappingMaxAge.Store(int64(DefaultMappingMaxAge))
 	r.rdb.Store(rdb)
 	return r
+}
+
+// DefaultMappingMaxAge is one metadata reconcile interval: a dropped peer
+// invalidation can serve old bytes through the remote lookup path for at most
+// this long.
+const DefaultMappingMaxAge = 30 * time.Second
+
+// SetMappingMaxAge sets how long the remote lookup path serves a chunk
+// mapping before it reads it from Redis again; d <= 0 disables the expiry.
+func (r *Reader) SetMappingMaxAge(d time.Duration) {
+	if r != nil {
+		r.mappingMaxAge.Store(int64(d))
+	}
+}
+
+// servableSlicesLocked returns key's mapping when the remote lookup path may
+// serve it: it is younger than mappingMaxAge, or no remote read is possible
+// (suspended, stopped, or no Redis client), so nothing fresher can be had and
+// the path behaves as before. Caller holds sliceMu.
+func (r *Reader) servableSlicesLocked(key string, now time.Time) ([]SliceInfo, bool) {
+	slices, ok := r.sliceCache[key]
+	if !ok {
+		return nil, false
+	}
+	maxAge := time.Duration(r.mappingMaxAge.Load())
+	if maxAge <= 0 || r.remoteSuspended || r.stopped.Load() || (r.rdb.Load() == nil && r.testFetchMapping == nil) {
+		return slices, true
+	}
+	if fetched, ok := r.sliceFetched[key]; ok && now.Sub(fetched) < maxAge {
+		return slices, true
+	}
+	return nil, false
+}
+
+// expireInodeMappingsLocked makes every chunk mapping of inode due for a
+// remote re-read. Caller holds sliceMu for writing.
+func (r *Reader) expireInodeMappingsLocked(inode uint64) {
+	prefix := strconv.FormatUint(inode, 10) + "_"
+	for key := range r.sliceFetched {
+		if strings.HasPrefix(key, prefix) {
+			delete(r.sliceFetched, key)
+		}
+	}
 }
 
 // SetMappingSnapshotPath enables durable local working-set metadata. Loading
@@ -452,6 +518,7 @@ func (r *Reader) loadMappingSnapshot() (int, error) {
 	// resident tokens and replace every old pair, including witness-less keys.
 	r.resetEpoch++
 	clear(r.sliceCache)
+	clear(r.sliceFetched) // restored mappings are due for a remote re-read
 	clear(r.attrWitness)
 	clear(r.inodeAttr)
 	conflicting := make(map[uint64]struct{})
@@ -1003,7 +1070,7 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 	}
 	key := fmt.Sprintf("%d_%d", inode, chunkIndex)
 	r.sliceMu.RLock()
-	if slices, ok := r.sliceCache[key]; ok {
+	if slices, ok := r.servableSlicesLocked(key, time.Now()); ok {
 		r.sliceMu.RUnlock()
 		return slices, nil
 	}
@@ -1016,7 +1083,7 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 	retriedPreparation := false
 	for {
 		r.sliceMu.RLock()
-		if slices, ok := r.sliceCache[key]; ok {
+		if slices, ok := r.servableSlicesLocked(key, time.Now()); ok {
 			r.sliceMu.RUnlock()
 			return slices, nil
 		}
@@ -1062,7 +1129,7 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 		// Lock order is flightMu then sliceMu; publication releases sliceMu
 		// before its deferred flight completion takes flightMu.
 		r.sliceMu.RLock()
-		if slices, ok := r.sliceCache[key]; ok {
+		if slices, ok := r.servableSlicesLocked(key, time.Now()); ok {
 			r.sliceMu.RUnlock()
 			r.flightMu.Unlock()
 			return slices, nil
@@ -1084,23 +1151,28 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 			close(flight.done)
 			r.flightMu.Unlock()
 		}()
-		rdb := r.rdb.Load()
-		if rdb == nil {
-			flight.err = errors.New("no Redis client")
-			return nil, flight.err
-		}
 		redisKey := "c" + key
 		var items []string
 		var attr ResidentAttr
 		var err error
-		if prepare {
+		// The mapping's age counts from before the round trip, so a slow link
+		// cannot stretch the effective max age past mappingMaxAge.
+		fetchedAt := time.Now()
+		rdb := r.rdb.Load()
+		switch {
+		case r.testFetchMapping != nil:
+			items, attr, err = r.testFetchMapping(redisKey, inode)
+		case rdb == nil:
+			flight.err = errors.New("no Redis client")
+			return nil, flight.err
+		case prepare:
 			items, attr, err = r.fetchMappingWithAttrBounded(ctx, rdb, redisKey, inode)
-		} else {
+		default:
 			items, attr, err = r.fetchMappingWithAttr(ctx, rdb, redisKey, inode)
 		}
 		// A transport swap may retire the old client. Retry the same mode,
 		// never substitute an unbounded foreground fetch for preparation.
-		if err != nil && !errors.Is(err, ErrVolumeBinding) {
+		if err != nil && rdb != nil && r.testFetchMapping == nil && !errors.Is(err, ErrVolumeBinding) {
 			if replacement := r.rdb.Load(); replacement != nil && replacement != rdb {
 				if prepare {
 					items, attr, err = r.fetchMappingWithAttrBounded(ctx, replacement, redisKey, inode)
@@ -1125,11 +1197,18 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 			return nil, flight.err
 		}
 		// Both modes publish through the same map+attr authority transaction.
+		attrChanged := false
 		if prior, known := r.inodeAttr[inode]; known && prior != attr {
 			r.clearInodeWitnessLocked(inode)
+			// The file changed: its other chunks' mappings may be old too.
+			r.expireInodeMappingsLocked(inode)
 			r.inodeEpoch[inode]++
+			attrChanged = true
 		}
+		oldSlices, hadOld := r.sliceCache[key]
+		oldWitness, hadWitness := r.attrWitness[key]
 		r.sliceCache[key] = slices
+		r.sliceFetched[key] = fetchedAt
 		if attr.Valid {
 			r.attrWitness[key] = attr
 			r.inodeAttr[inode] = attr
@@ -1137,8 +1216,15 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 			delete(r.attrWitness, key)
 			delete(r.inodeAttr, inode)
 		}
+		// A max-age re-read usually confirms what is cached. The snapshot
+		// holds slices and witnesses, not fetch times, so rewrite it (encode,
+		// fsync) only when one of those changed.
+		persist := attrChanged || !hadOld || !sliceMappingsEqual(oldSlices, slices) ||
+			hadWitness != attr.Valid || (attr.Valid && oldWitness != attr)
 		r.sliceMu.Unlock()
-		r.scheduleMappingPersist()
+		if persist {
+			r.scheduleMappingPersist()
+		}
 		flight.slices = slices
 		return slices, nil
 	}
@@ -1172,6 +1258,7 @@ func (r *Reader) InvalidateSliceCache(inode uint64) {
 	for key := range r.sliceCache {
 		if strings.HasPrefix(key, fmt.Sprintf("%d_", inode)) {
 			delete(r.sliceCache, key)
+			delete(r.sliceFetched, key)
 			delete(r.attrWitness, key)
 		}
 	}
@@ -1198,6 +1285,7 @@ func (r *Reader) InvalidateAll() {
 	r.resetEpoch++
 	clear(r.inodeEpoch)
 	clear(r.sliceCache)
+	clear(r.sliceFetched)
 	clear(r.attrWitness)
 	clear(r.inodeAttr)
 	r.sliceMu.Unlock()

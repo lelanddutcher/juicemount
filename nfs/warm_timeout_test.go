@@ -17,7 +17,7 @@ import (
 // fuseStatTimeout is 800ms — a 23ms margin that every jitter spike blows. 258
 // reads each burned the full budget and populated nothing.
 //
-// fuseStatTimeout ALREADY documents 2s for exactly this case, gated on
+// fuseStatTimeout documented 2s for exactly this case, gated on
 // JM_WAN_MODE=1 — set in nothing but test files.
 func TestWarmOpTimeout_LongerOnHighLatency(t *testing.T) {
 	t.Setenv("JM_WARM_OP_TIMEOUT_MS", "")
@@ -27,8 +27,8 @@ func TestWarmOpTimeout_LongerOnHighLatency(t *testing.T) {
 	for i := 0; i < 60; i++ { // settle LAN-fast first
 		np.ObserveRTT(300 * time.Microsecond)
 	}
-	if got := warmOpTimeout(); got != fuseStatTimeout {
-		t.Fatalf("LAN warm timeout = %v, want the foreground default %v", got, fuseStatTimeout)
+	if got := warmOpTimeout(); got != fuseStatTimeout() {
+		t.Fatalf("LAN warm timeout = %v, want the foreground default %v", got, fuseStatTimeout())
 	}
 
 	for i := 0; i < 6; i++ { // drive high-latency
@@ -42,8 +42,8 @@ func TestWarmOpTimeout_LongerOnHighLatency(t *testing.T) {
 		t.Errorf("warm timeout on a far link = %v, want >= 2s — a 777ms `._` read "+
 			"under an 800ms budget is why 258 of 264 warms timed out", got)
 	}
-	if got <= fuseStatTimeout {
-		t.Errorf("warm timeout %v did not exceed the foreground bound %v", got, fuseStatTimeout)
+	if got <= fuseStatTimeout() {
+		t.Errorf("warm timeout %v did not exceed the foreground bound %v", got, fuseStatTimeout())
 	}
 }
 
@@ -52,9 +52,10 @@ func TestWarmOpTimeout_LongerOnHighLatency(t *testing.T) {
 // behind "connection interrupted". Raising it is a separate decision.
 func TestWarmOpTimeout_ForegroundBoundUnchanged(t *testing.T) {
 	t.Setenv("JM_WAN_MODE", "")
-	if fuseStatTimeout != 800*time.Millisecond {
-		t.Errorf("fuseStatTimeout = %v, want 800ms — W1 must not move the "+
-			"foreground budget", fuseStatTimeout)
+	t.Setenv("JM_FUSE_OP_TIMEOUT_MS", "")
+	if fuseStatTimeout() != 800*time.Millisecond {
+		t.Errorf("fuseStatTimeout() = %v, want 800ms — W1 must not move the "+
+			"foreground budget", fuseStatTimeout())
 	}
 }
 
@@ -68,7 +69,7 @@ func TestWarmOpTimeout_ExplicitOverride(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		np.ObserveRTT(300 * time.Microsecond)
 	}
-	if got := warmOpTimeout(); got != fuseStatTimeout {
-		t.Errorf("unparseable override gave %v, want the LAN default %v", got, fuseStatTimeout)
+	if got := warmOpTimeout(); got != fuseStatTimeout() {
+		t.Errorf("unparseable override gave %v, want the LAN default %v", got, fuseStatTimeout())
 	}
 }

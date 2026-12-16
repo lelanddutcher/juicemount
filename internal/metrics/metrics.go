@@ -324,6 +324,12 @@ type Registry struct {
 	// finalize), QA-35-safe.
 	zeroTailSuspect atomic.Uint64
 
+	// refreshStaleRead counts READs that read on after a teammate's edit
+	// although no refresh of the file's caches succeeded (the retry budget was
+	// spent): those READs may have served old bytes. Cold path: only after
+	// three failed refreshes of one edit.
+	refreshStaleRead atomic.Uint64
+
 	// FUSE metadata attribution (per-source, per-op counters + gate
 	// saturation). Fixed preallocated arrays of atomics — see fuse_attrib.go
 	// for the rationale and the hot-path cost contract. Embedded rather than
@@ -907,6 +913,13 @@ func (r *Registry) IncReaddirFsReaddir() { r.readdirFsReaddir.Add(1) }
 // download signature (#104). Detection-only; the drain is never gated on it.
 func (r *Registry) IncZeroTailSuspect() { r.zeroTailSuspect.Add(1) }
 
+// RecordRefreshStaleRead records a READ that read on, possibly serving old
+// bytes, because every refresh of a teammate's edit of the file failed.
+func (r *Registry) RecordRefreshStaleRead() { r.refreshStaleRead.Add(1) }
+
+// RefreshStaleReads returns the RecordRefreshStaleRead total.
+func (r *Registry) RefreshStaleReads() uint64 { return r.refreshStaleRead.Load() }
+
 // Snapshot is the JSON shape returned by /metrics.
 type Snapshot struct {
 	UptimeSec         int64             `json:"uptime_sec"`
@@ -960,6 +973,10 @@ type Snapshot struct {
 	// Spool zero-tail detection (#104): entries that finalized with unwritten
 	// hole(s) below their written size (drained full-size with zero tails).
 	ZeroTailSuspect uint64 `json:"zero_tail_suspect_total"`
+
+	// READs that read on, possibly serving old bytes, after every refresh of
+	// a teammate's edit failed (content refresh retry budget spent).
+	RefreshStaleReads uint64 `json:"refresh_stale_reads_total"`
 
 	// FUSE metadata attribution: WHO issued each bounded FUSE metadata
 	// syscall, what it cost, how much of that was queueing for a gate, and
@@ -1065,7 +1082,8 @@ func (r *Registry) Snapshot() Snapshot {
 		ReaddirVerifierHit:   r.readdirVerifierHit.Load(),
 		ReaddirFsReaddir:     r.readdirFsReaddir.Load(),
 
-		ZeroTailSuspect: r.zeroTailSuspect.Load(),
+		ZeroTailSuspect:   r.zeroTailSuspect.Load(),
+		RefreshStaleReads: r.refreshStaleRead.Load(),
 
 		FUSEAttrib: r.snapshotFUSEAttrib(),
 
