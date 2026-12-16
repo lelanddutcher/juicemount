@@ -22,7 +22,16 @@ OUT="${1:?usage: build-bundled-juicefs.sh OUT}"
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 JUICEFS_SRC="$PROJECT_ROOT/third_party/juicefs"
 
-JUICEFS_ARCHIVE="$(go env GOMODCACHE)/cache/download/github.com/juicedata/juicefs/@v/v1.3.1.zip"
+# Resolve the Go toolchain required by the root go.mod before entering
+# third_party/juicefs (whose go.mod pins an older minimum Go version) so the
+# bundled juicefs binary is always compiled with the root module's Go version.
+ROOT_GO="$(cd "$PROJECT_ROOT" && GOWORK=off go env GOROOT)/bin/go"
+if [ ! -x "$ROOT_GO" ]; then
+    echo "ERROR: could not resolve root Go binary ($ROOT_GO)" >&2
+    exit 1
+fi
+
+JUICEFS_ARCHIVE="$(cd "$PROJECT_ROOT" && GOTOOLCHAIN=local GOWORK=off "$ROOT_GO" env GOMODCACHE)/cache/download/github.com/juicedata/juicefs/@v/v1.3.1.zip"
 VERIFY_ARGS=()
 if [ -f "$JUICEFS_ARCHIVE" ]; then
     VERIFY_ARGS=(--archive "$JUICEFS_ARCHIVE")
@@ -51,7 +60,7 @@ mkdir -p "$(dirname "$OUT")"
     MACOSX_DEPLOYMENT_TARGET=26.0 \
     CGO_CFLAGS="${CGO_CFLAGS:-} -mmacosx-version-min=26.0" \
     CGO_LDFLAGS="${CGO_LDFLAGS:-} -mmacosx-version-min=26.0" \
-    CGO_ENABLED=1 GOWORK=off go build "${VCS_ARGS[@]}" -trimpath -tags "$TAGS" -ldflags "$LDFLAGS" -o "$OUT" .
+    CGO_ENABLED=1 GOTOOLCHAIN=local GOWORK=off "$ROOT_GO" build "${VCS_ARGS[@]}" -trimpath -tags "$TAGS" -ldflags "$LDFLAGS" -o "$OUT" .
 ) || {
     echo "ERROR: bundled JuiceFS build failed; there is no other JuiceFS to run." >&2
     echo "       Its Go modules must be in the module cache (cd third_party/juicefs && go mod download)." >&2
