@@ -160,6 +160,9 @@ const provisionAppleScript = `on run argv
  else
    set promptText to "JuiceMount requests permission to create the folder " & targetPath & " for local user ID " & targetUID
  end if
+ try
+   activate
+ end try
  return do shell script commandText with administrator privileges with prompt promptText
 end run`
 
