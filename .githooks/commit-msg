@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# JuiceMount commit-msg: refuse AI-attribution trailers/footers.
+# Enable once per clone:  git config core.hooksPath .githooks
+set -u
+
+msg_file="${1:-}"
+if [ -z "$msg_file" ] || [ ! -r "$msg_file" ]; then
+    echo "commit-msg: no readable commit message file given; refusing." >&2
+    exit 1
+fi
+
+# Ignore git's own '#' comment lines. Match only attribution trailers and
+# generator footers, never ordinary prose that merely mentions a product.
+ai='(claude|anthropic|gemini|antigravity|openai|chatgpt|copilot)'
+hits=$(grep -v '^[[:space:]]*#' "$msg_file" | grep -inE \
+    -e "^[[:space:]]*co-authored-by:.*${ai}" \
+    -e "^[[:space:]]*generated (with|by).*${ai}" || true)
+
+if [ -n "$hits" ]; then
+    echo "commit-msg: AI attribution is not allowed in commit messages:" >&2
+    echo "$hits" | sed 's/^/    /' >&2
+    echo "Remove the Co-Authored-By / 'Generated with' line and commit again." >&2
+    exit 1
+fi

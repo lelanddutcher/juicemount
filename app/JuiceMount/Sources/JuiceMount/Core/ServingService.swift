@@ -123,11 +123,45 @@ enum ServingService {
                 throw Failure.unavailable(message)
             }
         }
-        let deadline = ProcessInfo.processInfo.systemUptime + 5
-        repeat {
-            if NFSServerServiceReady() != 0 { return }
+        // SMAppService can report .enabled for an orphaned BTM entry or an
+        // unloaded launchd job. If nothing answers control.sock, re-register
+        // exactly once. If anything answers (another build, busy), refuse and
+        // leave the registration alone: a mount may be live behind it.
+        var probe = pollServiceStatus(seconds: 5)
+        // A registration made moments ago by the loop above is not retried.
+        var reRegistered = attemptedRegister
+        while true {
+            switch ServingAgentDecision.recovery(agentStatus: agent.status, probe: probe, alreadyReRegistered: reRegistered) {
+            case .ready:
+                return
+            case .reRegisterOnce:
+                reRegistered = true
+                // Re-check right before the destructive step.
+                let latest = ServingServiceProbe(rawStatus: NFSServerServiceStatus())
+                guard latest == .unreachable else {
+                    probe = latest
+                    continue
+                }
+                try? agent.unregister()
+                do { try agent.register() } catch {
+                    throw Failure.unavailable("\(ServingAgentDecision.unreachableMessage) (\(error.localizedDescription))")
+                }
+                probe = pollServiceStatus(seconds: 5)
+            case .fail(let message):
+                throw Failure.unavailable(message)
+            }
+        }
+    }
+
+    /// Polls the read-only status until the service is ready or the budget
+    /// ends; returns the last observation. Sends nothing but "ready".
+    private static func pollServiceStatus(seconds: Double) -> ServingServiceProbe {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        var probe = ServingServiceProbe(rawStatus: NFSServerServiceStatus())
+        while probe != .ready && ProcessInfo.processInfo.systemUptime < deadline {
             Thread.sleep(forTimeInterval: 0.05)
-        } while ProcessInfo.processInfo.systemUptime < deadline
-        throw Failure.unavailable("The background service is unavailable or belongs to another app build. Existing storage has been retained; Start was not sent.")
+            probe = ServingServiceProbe(rawStatus: NFSServerServiceStatus())
+        }
+        return probe
     }
 }

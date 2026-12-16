@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -221,6 +222,53 @@ func NFSServerServiceReady() C.int {
 		return forwardServiceInt("ready", nil, nil)
 	}
 	return 1
+}
+
+// Results of NFSServerServiceStatus. Only serviceProbeUnreachable is a licence
+// to re-register the LaunchAgent; the others mean something owns control.sock.
+const (
+	serviceProbeUnreachable = 0 // nothing listens: socket absent or connection refused
+	serviceProbeReady       = 1 // this build's service answered "ready"
+	serviceProbeOccupied    = 2 // anything else: another build, busy, or not ready
+)
+
+// classifyServiceProbe maps one "ready" exchange to a serviceProbe* value. It
+// is deliberately conservative: unreachable only when the dial itself failed
+// with ENOENT or ECONNREFUSED, i.e. no process holds the socket. A timeout, a
+// peer of another user, a build mismatch or an answer that is not ready all
+// count as occupied, so a live service is never mistaken for a dead one.
+func classifyServiceProbe(resp servicecontrol.Response, err error) int {
+	if err != nil {
+		if errors.Is(err, servicecontrol.ErrNotSent) &&
+			(errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)) {
+			return serviceProbeUnreachable
+		}
+		return serviceProbeOccupied
+	}
+	if resp.Error == "" && resp.Int != 0 {
+		return serviceProbeReady
+	}
+	return serviceProbeOccupied
+}
+
+// NFSServerServiceStatus is a read-only refinement of NFSServerServiceReady for
+// stale-registration recovery: 0 = no listener on control.sock, 1 = ready,
+// 2 = something answers or owns it (build mismatch or busy). It sends only the
+// "ready" read method and never starts, stops or retries anything.
+//
+//export NFSServerServiceStatus
+func NFSServerServiceStatus() C.int {
+	if !serviceClientBuild {
+		return serviceProbeReady
+	}
+	path, err := servingSocketPath()
+	if err != nil {
+		return serviceProbeOccupied // cannot locate it: not proof of absence
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), serviceDeadline("ready"))
+	defer cancel()
+	resp, err := callServingProcess(ctx, path, servicecontrol.Request{Version: 1, Build: version.Commit, Method: "ready"})
+	return C.int(classifyServiceProbe(resp, err))
 }
 
 //export NFSServerAutoStartEligible
