@@ -10,9 +10,11 @@ package health
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -50,6 +52,18 @@ func writeTestAnchor(t *testing.T, logical string, v any) {
 // device to, as an APFS volume renumbered by a reboot would appear.
 func renumberTestLedger(t *testing.T, logical string, from, to uint64) {
 	t.Helper()
+	editTestLedger(t, logical, func(e *generationEvent) {
+		for i := range e.Parents {
+			if e.Parents[i].Device == from {
+				e.Parents[i].Device = to
+			}
+		}
+	})
+}
+
+// editTestLedger rewrites each ledger event through edit.
+func editTestLedger(t *testing.T, logical string, edit func(*generationEvent)) {
+	t.Helper()
 	path := filepath.Join(logical+".generations", "ledger.jsonl")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -62,11 +76,7 @@ func renumberTestLedger(t *testing.T, logical string, from, to uint64) {
 		if err := json.Unmarshal(scan.Bytes(), &e); err != nil {
 			t.Fatal(err)
 		}
-		for i := range e.Parents {
-			if e.Parents[i].Device == from {
-				e.Parents[i].Device = to
-			}
-		}
+		edit(&e)
 		line, err := json.Marshal(e)
 		if err != nil {
 			t.Fatal(err)
@@ -222,6 +232,29 @@ func TestGenerationAnchorLegacyWithoutBootID(t *testing.T) {
 	}
 }
 
+// openTestAnchorDirs opens the generation root's parent and the root, as
+// the reservation and recovery paths hold them.
+func openTestAnchorDirs(t *testing.T, logical string) (parent, root *os.File) {
+	t.Helper()
+	parent, err := os.Open(filepath.Dir(logical))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { parent.Close() })
+	root, err = os.Open(logical + ".generations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return parent, root
+}
+
+func recoveryCheckTestAnchor(t *testing.T, logical string) (*generationAnchor, error) {
+	t.Helper()
+	parent, root := openTestAnchorDirs(t, logical)
+	return checkGenerationAnchor(parent, root, filepath.Base(logical)+".generations", logical, logical+".generations", "", false)
+}
+
 // Explicit recovery passes no boot: it never refreshes the anchor.
 func TestGenerationAnchorRecoveryNeverRefreshes(t *testing.T) {
 	logical := generationTestPath(t)
@@ -231,22 +264,169 @@ func TestGenerationAnchorRecoveryNeverRefreshes(t *testing.T) {
 	old.Root.Device += 3
 	old.BootID = ""
 	writeTestAnchor(t, logical, old)
-	parent, err := os.Open(filepath.Dir(logical))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer parent.Close()
-	root, err := os.Open(logical + ".generations")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	err = checkGenerationAnchor(parent, root, filepath.Base(logical)+".generations", logical, logical+".generations", "", false)
-	if err == nil || !strings.Contains(err.Error(), "moved or replaced") {
-		t.Fatalf("recovery accepted a device change: %v", err)
+	refresh, err := recoveryCheckTestAnchor(t, logical)
+	if err == nil || !strings.Contains(err.Error(), "moved or replaced") || refresh != nil {
+		t.Fatalf("recovery accepted a device change: %+v %v", refresh, err)
 	}
 	if after, _ := readTestAnchor(t, logical); after != old {
 		t.Fatalf("recovery rewrote the anchor: %+v", after)
+	}
+}
+
+// Explicit recovery with a matching legacy anchor passes and leaves the
+// file byte for byte as it was.
+func TestGenerationAnchorRecoveryMatchingLegacyAnchorUnchanged(t *testing.T) {
+	logical := generationTestPath(t)
+	reserveAndRelease(t, logical, "boot-a")
+	_, fields := readTestAnchor(t, logical)
+	delete(fields, "boot_id")
+	writeTestAnchor(t, logical, fields)
+	before, err := os.ReadFile(logical + ".generations.anchor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, _ := os.Stat(logical + ".generations.anchor")
+	refresh, err := recoveryCheckTestAnchor(t, logical)
+	if err != nil || refresh != nil {
+		t.Fatalf("recovery with a matching legacy anchor: %+v %v", refresh, err)
+	}
+	after, _ := os.ReadFile(logical + ".generations.anchor")
+	afterInfo, _ := os.Stat(logical + ".generations.anchor")
+	if string(after) != string(before) || !os.SameFile(beforeInfo, afterInfo) {
+		t.Fatalf("recovery rewrote the anchor: %s -> %s", before, after)
+	}
+}
+
+// A root on another device than its parent is a mount over it: refused in
+// every boot, whether or not the anchor matches.
+func TestGenerationAnchorRootOffParentDeviceFails(t *testing.T) {
+	logical := generationTestPath(t)
+	reserveAndRelease(t, logical, "boot-a")
+	a, _ := readTestAnchor(t, logical)
+	old := generationParentDevice
+	generationParentDevice = func(*os.File) (uint64, error) { return a.Root.Device + 11, nil }
+	t.Cleanup(func() { generationParentDevice = old })
+	for _, tc := range []struct {
+		name   string
+		anchor generationAnchor
+		boot   string
+	}{
+		{"same boot, anchor matches", a, "boot-a"},
+		{"later boot, anchor matches", a, "boot-b"},
+		{"later boot, device changed", func() generationAnchor { x := a; x.Root.Device += 3; return x }(), "boot-b"},
+	} {
+		writeTestAnchor(t, logical, tc.anchor)
+		_, err := reserveFUSEGeneration(logical, "digest", generationBootSnapshot(tc.boot))
+		if err == nil || !strings.Contains(err.Error(), "parent's device") {
+			t.Fatalf("%s: root off its parent's device accepted: %v", tc.name, err)
+		}
+		if after, _ := readTestAnchor(t, logical); after != tc.anchor {
+			t.Fatalf("%s: a refused anchor was rewritten: %+v", tc.name, after)
+		}
+	}
+	if _, err := recoveryCheckTestAnchor(t, logical); err == nil || !strings.Contains(err.Error(), "parent's device") {
+		t.Fatalf("recovery: root off its parent's device accepted: %v", err)
+	}
+}
+
+// An anchor without a device or inode is not healed into a valid one.
+func TestGenerationAnchorZeroIdentityFails(t *testing.T) {
+	logical := generationTestPath(t)
+	reserveAndRelease(t, logical, "boot-a")
+	a, fields := readTestAnchor(t, logical)
+	for _, field := range []string{"device", "inode"} {
+		for _, drop := range []bool{false, true} {
+			bad := map[string]any{"logical_path": a.LogicalPath, "boot_id": "boot-a",
+				"root": map[string]any{"path": a.Root.Path, "device": a.Root.Device, "inode": a.Root.Inode}}
+			root := bad["root"].(map[string]any)
+			if drop {
+				delete(root, field)
+			} else {
+				root[field] = 0
+			}
+			writeTestAnchor(t, logical, bad)
+			before, _ := os.ReadFile(logical + ".generations.anchor")
+			_, err := reserveFUSEGeneration(logical, "digest", generationBootSnapshot("boot-b"))
+			if err == nil || !strings.Contains(err.Error(), "anchor invalid") {
+				t.Fatalf("%s zero (dropped %v): accepted: %v", field, drop, err)
+			}
+			if after, _ := os.ReadFile(logical + ".generations.anchor"); string(after) != string(before) {
+				t.Fatalf("%s zero: anchor rewritten to %s", field, after)
+			}
+		}
+	}
+	writeTestAnchor(t, logical, fields)
+	reserveAndRelease(t, logical, "boot-b")
+}
+
+// Every build writes a boot with each "ready" event. One without is not
+// treated as an earlier boot (which would relax its ancestry check).
+func TestGenerationLedgerReadyWithoutBootFails(t *testing.T) {
+	logical := generationTestPath(t)
+	reserveAndRelease(t, logical, "boot-a")
+	editTestLedger(t, logical, func(e *generationEvent) {
+		if e.State == "ready" {
+			e.BootID = ""
+		}
+	})
+	_, err := reserveFUSEGeneration(logical, "digest", generationBootSnapshot("boot-a"))
+	if err == nil || !strings.Contains(err.Error(), "ready event without a boot") {
+		t.Fatalf("ready event without a boot accepted: %v", err)
+	}
+}
+
+// Reservations racing after a reboot: only the holder of ledger.lock writes
+// the anchor, through a temporary file of its own. The anchor is never
+// empty or torn, no temporary file is left, and the only refusal is the
+// lock's.
+func TestGenerationAnchorConcurrentRefreshNeverTears(t *testing.T) {
+	logical := generationTestPath(t)
+	reserveAndRelease(t, logical, "boot-a")
+	a, _ := readTestAnchor(t, logical)
+	real := a.Root.Device
+	renumberTestLedger(t, logical, real, real+3)
+	for round := 0; round < 6; round++ {
+		old := a
+		old.Root.Device = real + 3
+		old.BootID = fmt.Sprintf("boot-%d", round)
+		writeTestAnchor(t, logical, old)
+		boot := fmt.Sprintf("boot-%d", round+1)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var won int
+		var errs []error
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r, err := reserveFUSEGeneration(logical, "digest", generationBootSnapshot(boot))
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					errs = append(errs, err)
+					return
+				}
+				won++
+				r.close()
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if !strings.Contains(err.Error(), "already owned") {
+				t.Fatalf("round %d: refusal other than the lock's: %v", round, err)
+			}
+		}
+		if won == 0 {
+			t.Fatalf("round %d: no reservation succeeded: %v", round, errs)
+		}
+		got, _ := readTestAnchor(t, logical)
+		if got.Root != a.Root || got.BootID != boot || got.LogicalPath != logical {
+			t.Fatalf("round %d: anchor = %+v", round, got)
+		}
+		tmps, _ := filepath.Glob(logical + ".generations.anchor*.tmp")
+		if len(tmps) != 0 {
+			t.Fatalf("round %d: temporary files left: %v", round, tmps)
+		}
 	}
 }
 
