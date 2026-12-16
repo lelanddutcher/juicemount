@@ -3,11 +3,14 @@ package nfs
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -807,5 +810,139 @@ func TestRecoverOnBootStillResumesUnpunchedFailedRows(t *testing.T) {
 	if report.FailedResumed != 1 {
 		t.Errorf("FailedResumed=%d, want 1 — the punched_end guard must not stop "+
 			"ordinary failed-row recovery", report.FailedResumed)
+	}
+}
+
+// newOwnedSpoolForRecovery wires a spool to a mirror Store, as production does,
+// so boot recovery runs the mirror-inode qualification.
+func newOwnedSpoolForRecovery(t *testing.T) (*SpoolStore, string) {
+	t.Helper()
+	store, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatalf("metadata.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+	meta := metadata.NewSpoolStore(store.DB())
+	store.SetSpoolStore(meta)
+	root := t.TempDir()
+	s, err := NewSpoolStore(root, 0, meta)
+	if err != nil {
+		t.Fatalf("new spool: %v", err)
+	}
+	t.Cleanup(s.Stop)
+	return s, root
+}
+
+// readySpoolRow inserts a ready row whose bytes and digest are intact, so the
+// only failing qualification is the missing mirror inode.
+func readySpoolRow(t *testing.T, s *SpoolStore, root, nfsPath, name string) (int64, string) {
+	t.Helper()
+	data := []byte("saved bytes for " + nfsPath)
+	file := dropFile(t, root, name, data)
+	id, err := s.Meta().Insert(nfsPath, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if err := s.Meta().MarkReady(id, int64(len(data)), sum[:]); err != nil {
+		t.Fatal(err)
+	}
+	return id, file
+}
+
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return &buf
+}
+
+func TestRecoverPrunesStaleDerivativeWithoutMirrorInode(t *testing.T) {
+	s, root := newOwnedSpoolForRecovery(t)
+	logs := captureLog(t)
+	id, file := readySpoolRow(t, s, root, "/.juicemount/derivatives/foo/poster.jpg", "poster-1")
+
+	report, err := s.RecoverOnBoot(context.Background())
+	if err != nil {
+		t.Fatalf("recover must not brick startup on a stale derivative: %v", err)
+	}
+	if report.StaleDerivativesPruned != 1 {
+		t.Fatalf("StaleDerivativesPruned=%d, want 1", report.StaleDerivativesPruned)
+	}
+	if row, err := s.Meta().Get(id); err == nil && row != nil {
+		t.Fatalf("derivative row survived: %+v", row)
+	}
+	if _, err := os.Lstat(file); !os.IsNotExist(err) {
+		t.Fatalf("derivative spool file not removed: %v", err)
+	}
+	if used, _ := s.Capacity(); used != 0 {
+		t.Fatalf("capacity=%d after prune, want 0", used)
+	}
+	if !strings.Contains(logs.String(), "WARN pruned 1 stale regenerable derivative") {
+		t.Fatalf("missing prune warning in log: %s", logs)
+	}
+	if _, err := s.RecoverOnBoot(context.Background()); err != nil {
+		t.Fatalf("second recovery: %v", err)
+	}
+}
+
+func TestRecoverKeepsUserRowsWithoutMirrorInodeFailClosed(t *testing.T) {
+	for _, p := range []string{
+		"/Projects/clip.mov",
+		"/.juicemount/other.dat",
+		"/.juicemount/derivatives",
+		"/.juicemount/derivatives/",
+		"/.juicemount/derivatives/../user.mov",
+		"/.juicemount/derivatives//x.jpg",
+		"/.juicemount/derivativesX/x.jpg",
+	} {
+		t.Run(p, func(t *testing.T) {
+			s, root := newOwnedSpoolForRecovery(t)
+			id, file := readySpoolRow(t, s, root, p, "user-1")
+			before, err := s.Meta().Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.RecoverOnBoot(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "saved bytes have no qualified mirror inode") {
+				t.Fatalf("recovery error = %v, want fail-closed no qualified mirror inode", err)
+			}
+			if row, err := s.Meta().Get(id); err != nil || !reflect.DeepEqual(row, before) {
+				t.Fatalf("user row changed: (%+v, %v)", row, err)
+			}
+			if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("user spool bytes changed: (%q, %v)", got, err)
+			}
+		})
+	}
+}
+
+func TestRecoverDerivativePruneDoesNotUnblockOrphanFiles(t *testing.T) {
+	s, root := newOwnedSpoolForRecovery(t)
+	logs := captureLog(t)
+	_, derivFile := readySpoolRow(t, s, root, "/.juicemount/derivatives/a.jpg", "deriv-1")
+	orphan := dropFile(t, root, "opaque-orphan", []byte("maybe the last copy"))
+	dropFile(t, root, "opaque-orphan-2", nil)
+
+	report, err := s.RecoverOnBoot(context.Background())
+	if !errors.Is(err, ErrSpoolOrphanBytes) || report != (RecoveryReport{}) {
+		t.Fatalf("recovery = (%+v, %v), want ErrSpoolOrphanBytes", report, err)
+	}
+	if got, err := os.ReadFile(orphan); err != nil || string(got) != "maybe the last copy" {
+		t.Fatalf("orphan changed: (%q, %v)", got, err)
+	}
+	if _, err := os.Lstat(derivFile); err != nil {
+		t.Fatalf("indexed file touched before orphan refusal: %v", err)
+	}
+	if want := fmt.Sprintf("WARN 2 unindexed file(s) in %s preserved untouched", filepath.Join(root, SpoolFilesSubdir)); !strings.Contains(logs.String(), want) {
+		t.Fatalf("orphan diagnostics missing %q in: %s", want, logs)
 	}
 }
