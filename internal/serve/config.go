@@ -58,6 +58,7 @@ type Config struct {
 	NoFUSE              bool   // serve an externally owned FUSE mount at FUSEPath
 	ExternalBundled     bool   // with NoFUSE: external mount runs bundled juicefs
 	EngineShadow        bool   // run idle read-only engine helper beside FUSE
+	EngineLevel         string // engine-direct switch (JM_ENGINE): ""/"fuse", "shadow", "reads", "control"
 	SkipNFSMount        bool   // server-only: skip client NFS mount & health probe
 	AutoMountNFS        bool   // mount via Hooks.MountNFS on Start
 	DisableNetWatcher   bool   // skip active-interface polling

@@ -24,25 +24,36 @@ func TestEngineLevelConfigWinsOverEnvironment(t *testing.T) {
 	if got := engineLevel(ServerConfig{EngineLevel: "fuse"}); got != enginehost.LevelFUSE {
 		t.Fatalf("config fuse over environment shadow: %v", got)
 	}
+	t.Setenv("JM_ENGINE", "reads")
+	if got := engineLevel(ServerConfig{}); got != enginehost.LevelReads {
+		t.Fatalf("environment reads: %v", got)
+	}
+	t.Setenv("JM_ENGINE", "control")
+	if got := engineLevel(ServerConfig{}); got != enginehost.LevelControl {
+		t.Fatalf("environment control: %v", got)
+	}
 	t.Setenv("JM_ENGINE", "")
-	for _, bad := range []string{"direct", "reads", "nonsense"} {
+	for _, bad := range []string{"meta", "writes", "direct", "nonsense"} {
 		if got := engineLevel(ServerConfig{EngineLevel: bad}); got != enginehost.LevelFUSE {
 			t.Fatalf("%q: %v, want fuse", bad, got)
 		}
 	}
 }
 
-// Unset, the switch starts nothing and the config encodes as before.
+// Unset (and reads/control), the shadow supervisor starts nothing and the config encodes as before.
 func TestEngineShadowOffByDefault(t *testing.T) {
-	t.Setenv("JM_ENGINE", "")
-	globalMu.Lock()
-	startEngineShadowLocked(ServerConfig{JuiceFSBin: "/nonexistent/juicefs"}, "")
-	started := globalEngine != nil
-	globalMu.Unlock()
-	if started {
-		stopEngineShadow()
-		t.Fatal("a helper started with the level unset")
+	for _, lvl := range []string{"", "fuse", "reads", "control"} {
+		t.Setenv("JM_ENGINE", lvl)
+		globalMu.Lock()
+		startEngineShadowLocked(ServerConfig{JuiceFSBin: "/nonexistent/juicefs"}, "")
+		started := globalEngine != nil
+		globalMu.Unlock()
+		if started {
+			stopEngineShadow()
+			t.Fatalf("level %q started a separate shadow helper", lvl)
+		}
 	}
+	t.Setenv("JM_ENGINE", "")
 	b, err := json.Marshal(ServerConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +61,18 @@ func TestEngineShadowOffByDefault(t *testing.T) {
 	if strings.Contains(string(b), "engine_level") {
 		t.Fatalf("an unset level changes the config encoding: %s", b)
 	}
+}
+
+func TestPrepareEngineDoorClosesCleanly(t *testing.T) {
+	t.Setenv("JM_APP_ISOLATION", "")
+	t.Setenv("JM_APP_ISOLATION_ROOT", "")
+	_ = os.Unsetenv("JM_APP_ISOLATION")
+	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
+	door := prepareEngineDoor(ServerConfig{})
+	if door == nil {
+		t.Fatal("prepareEngineDoor returned nil")
+	}
+	door.Close()
 }
 
 func TestEngineSocketBaseOutsideTempDirAndWithinSunPath(t *testing.T) {

@@ -38,24 +38,32 @@ type hPrefetchCall struct {
 	length   uint32
 }
 
-// hClient is a fake door client over one in-memory file.
-type hClient struct {
-	mu                                        sync.Mutex
-	unsupported                               bool
-	data                                      []byte
-	attr                                      wire.Attr
-	openErr, readErr, releaseErr, prefetchErr error
-	attrErr                                   error
-	openHook                                  func(ctx context.Context) error
-	readHook, prefetchHook                    func(ctx context.Context, call int) error // call: 1-based
-	attrHook                                  func(timeout time.Duration) (wire.Attr, error)
-	opens, releases                           int
-	reads                                     []hReadCall
-	prefetches                                []hPrefetchCall
-	attrTimeouts                              []time.Duration
+type hControlCall struct {
+	cmd     uint32
+	payload []byte
 }
 
-func (c *hClient) SupportsReads() bool { return !c.unsupported }
+// hClient is a fake door client over one in-memory file.
+type hClient struct {
+	mu                                                    sync.Mutex
+	unsupported, controlUnsupported                       bool
+	data                                                  []byte
+	attr                                                  wire.Attr
+	openErr, readErr, releaseErr, prefetchErr, controlErr error
+	attrErr                                               error
+	openHook                                              func(ctx context.Context) error
+	readHook, prefetchHook                                func(ctx context.Context, call int) error // call: 1-based
+	attrHook                                              func(timeout time.Duration) (wire.Attr, error)
+	controlHook                                           func(ctx context.Context, cmd uint32, payload []byte) ([]byte, error)
+	opens, releases                                       int
+	reads                                                 []hReadCall
+	prefetches                                            []hPrefetchCall
+	controls                                              []hControlCall
+	attrTimeouts                                          []time.Duration
+}
+
+func (c *hClient) SupportsReads() bool   { return !c.unsupported }
+func (c *hClient) SupportsControl() bool { return !c.controlUnsupported }
 
 func (c *hClient) Open(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error) {
 	c.mu.Lock()
@@ -125,10 +133,30 @@ func (c *hClient) GetAttr(ino uint64, timeout time.Duration) (wire.Attr, error) 
 	return a, err
 }
 
+func (c *hClient) Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, error) {
+	c.mu.Lock()
+	c.controls = append(c.controls, hControlCall{cmd: cmd, payload: append([]byte(nil), payload...)})
+	hook, err := c.controlHook, c.controlErr
+	c.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, cmd, payload)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return []byte{0}, nil
+}
+
 func (c *hClient) snapshot() (opens, releases int, reads []hReadCall, pf []hPrefetchCall) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.opens, c.releases, append([]hReadCall(nil), c.reads...), append([]hPrefetchCall(nil), c.prefetches...)
+}
+
+func (c *hClient) controlCalls() []hControlCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]hControlCall(nil), c.controls...)
 }
 
 // hDoor is a fake door: like the real one it calls its watchers in order.
@@ -851,6 +879,37 @@ func init() {
 	}
 }
 
+type hLiveControlEngine struct {
+	hLiveEngine
+	ctlBlock chan struct{}
+}
+
+func (e *hLiveControlEngine) Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
+	if cmd == jfsMsgPinCache && len(payload) > 0 && payload[0] == 0xff {
+		t := time.NewTimer(150 * time.Millisecond)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			return nil, syscall.ETIMEDOUT
+		}
+		return []byte{0}, 0
+	}
+	switch cmd {
+	case jfsMsgPinCache:
+		return []byte{0}, 0
+	case jfsMsgLinkPolicy:
+		return append([]byte{0}, encodeLinkPolicy(jfsLinkUpstream)...), 0
+	case jfsMsgRefreshInode:
+		r := make([]byte, jfsRefreshReplyLen)
+		r[1] = jfsRefreshKernelNone
+		binary.BigEndian.PutUint64(r[2:10], 4096)
+		binary.BigEndian.PutUint64(r[10:18], 9_000_000_042)
+		return r, 0
+	}
+	return nil, syscall.EPERM
+}
+
 func hLiveMount() int {
 	_, _ = fmt.Sscan(os.Getenv("JM_NFS_HYBRID_CUT"), &hLiveCut)
 	var sfd, lfd int
@@ -875,7 +934,11 @@ func hLiveMount() int {
 	ul.SetUnlinkOnClose(false)
 	var eb [8]byte
 	_, _ = rand.Read(eb[:])
-	srv := jmengine.New(jmengine.Config{Listener: ul, Token: token, Engine: hLiveEngine{}, Version: "test-door",
+	var eng jmengine.Engine = hLiveEngine{}
+	if os.Getenv("JM_NFS_HYBRID_CONTROL") == "1" {
+		eng = &hLiveControlEngine{}
+	}
+	srv := jmengine.New(jmengine.Config{Listener: ul, Token: token, Engine: eng, Version: "test-door",
 		Epoch: binary.BigEndian.Uint64(eb[:]) | 1})
 	go func() { _ = srv.Serve() }()
 	appGone := make(chan struct{})
@@ -1359,5 +1422,256 @@ func TestHybridEngineCloseSuppressesGoneSocket(t *testing.T) {
 	f.cl.releaseErr = syscall.EIO
 	if err := h.Close(); err != syscall.EIO {
 		t.Fatalf("Close = %v, want EIO", err)
+	}
+}
+
+func TestHybridEngineControlRoutingAndFallback(t *testing.T) {
+	ctx := context.Background()
+	setupFUSEControls := func(t *testing.T, root string) (*atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		var sharedCalls, quickCalls atomic.Int32
+		t.Cleanup(func() {
+			jfsControlsMu.Lock()
+			delete(jfsControls, root)
+			delete(jfsLanes, root)
+			jfsControlsMu.Unlock()
+		})
+		sharedJFSControl(root).testExchange = func(msg []byte, _ int) ([]byte, error) {
+			sharedCalls.Add(1)
+			return []byte{0, 0xaa}, nil
+		}
+		refreshJFSControl(root).testExchange = func(msg []byte, _ int) ([]byte, error) {
+			quickCalls.Add(1)
+			return []byte{0, 0xbb}, nil
+		}
+		return &sharedCalls, &quickCalls
+	}
+	mkMsg := func(cmd uint32, payload []byte) []byte {
+		return append(controlHeader(cmd, len(payload)), payload...)
+	}
+	one := func(b []byte) int { return len(b) }
+
+	// When WithControlOverDoor is false, 1105/1106/1107 go to FUSE, not door.
+	fOff := newHFixture(t)
+	sharedOff, quickOff := setupFUSEControls(t, fOff.fuse.root)
+	if fOff.e.Caps().SupportsControlRPC {
+		t.Fatal("SupportsControlRPC true when controlOverDoor is false")
+	}
+	for _, tc := range []struct {
+		cmd   uint32
+		class ControlClass
+	}{{jfsMsgPinCache, ControlMeta}, {jfsMsgLinkPolicy, ControlMeta}, {jfsMsgRefreshInode, ControlQuick}} {
+		if _, err := fOff.e.Control(ctx, tc.class, mkMsg(tc.cmd, []byte{1}), 8, one); err != nil {
+			t.Fatalf("cmd %d off: %v", tc.cmd, err)
+		}
+	}
+	if len(fOff.cl.controlCalls()) != 0 || sharedOff.Load() != 2 || quickOff.Load() != 1 {
+		t.Fatalf("controlOverDoor=false: door=%d shared=%d quick=%d", len(fOff.cl.controlCalls()), sharedOff.Load(), quickOff.Load())
+	}
+
+	// WithControlOverDoor(true): 1105/1106/1107 go over door; 1101..1103 stay on FUSE.
+	root := t.TempDir()
+	shared, quick := setupFUSEControls(t, root)
+	door := &hDoor{}
+	cl := &hClient{data: hPattern(64), attr: wire.Attr{Inode: 1, Type: 1, Mode: 0o644, Size: 64}}
+	cl.controlHook = func(_ context.Context, cmd uint32, payload []byte) ([]byte, error) {
+		return append([]byte{0, byte(cmd & 0xff)}, payload...), nil
+	}
+	door.setClient(cl)
+	e := newHybridEngine(NewFUSEEngine(root), door, WithControlOverDoor(true))
+	t.Cleanup(func() { _ = e.Close() })
+	if !e.Caps().SupportsControlRPC {
+		t.Fatal("expected SupportsControlRPC=true when controlOverDoor=true and peer supports control")
+	}
+
+	for _, tc := range []struct {
+		cmd     uint32
+		class   ControlClass
+		payload []byte
+	}{
+		{jfsMsgPinCache, ControlMeta, []byte{jfsPinOpCheck, 1, 2}},
+		{jfsMsgLinkPolicy, ControlMeta, []byte{jfsLinkPolicyVersion}},
+		{jfsMsgRefreshInode, ControlQuick, []byte{jfsRefreshAsync, 0, 0, 0, 0, 0, 0, 0, 5}},
+	} {
+		got, err := e.Control(ctx, tc.class, mkMsg(tc.cmd, tc.payload), 32, one)
+		if err != nil {
+			t.Fatalf("door cmd %d: %v", tc.cmd, err)
+		}
+		want := append([]byte{0, byte(tc.cmd & 0xff)}, tc.payload...)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("door cmd %d reply = %x, want %x", tc.cmd, got, want)
+		}
+	}
+	if shared.Load() != 0 || quick.Load() != 0 || len(cl.controlCalls()) != 3 {
+		t.Fatalf("door routing: shared=%d quick=%d door=%d", shared.Load(), quick.Load(), len(cl.controlCalls()))
+	}
+
+	// Commands outside 1105-1107 delegate straight to FUSE.
+	if got, err := e.Control(ctx, ControlMeta, mkMsg(jfsMsgReserveInodes, []byte{0, 0, 0, 1}), 16, one); err != nil || !bytes.Equal(got, []byte{0, 0xaa}) {
+		t.Fatalf("1101 on FUSE: got %x, %v", got, err)
+	}
+	if shared.Load() != 1 || len(cl.controlCalls()) != 3 {
+		t.Fatalf("1101 should not reach door: shared=%d door=%d", shared.Load(), len(cl.controlCalls()))
+	}
+
+	// Transient/transport failures, unsupported control, and down door fall back to FUSE.
+	cl.controlHook = nil
+	for name, cerr := range map[string]error{
+		"ENOSYS":         syscall.ENOSYS,
+		"EBUSY":          syscall.EBUSY,
+		"Status EBUSY":   &enginehost.StatusError{Op: wire.OpControl, Status: syscall.EBUSY},
+		"ECONNRESET":     syscall.ECONNRESET,
+		"EPIPE":          syscall.EPIPE,
+		"EOF":            io.EOF,
+		"UnexpectedEOF":  io.ErrUnexpectedEOF,
+		"net.ErrClosed":  net.ErrClosed,
+		"ErrClosed":      enginehost.ErrClosed,
+		"net.OpError":    &net.OpError{Op: "write", Err: syscall.EPIPE},
+		"Status OpHello": &enginehost.StatusError{Op: wire.OpHello, Status: syscall.EACCES},
+	} {
+		before := quick.Load()
+		cl.controlErr = cerr
+		got, err := e.Control(ctx, ControlQuick, mkMsg(jfsMsgRefreshInode, []byte{2, 0, 0, 0, 0, 0, 0, 0, 5}), 16, one)
+		if err != nil || !bytes.Equal(got, []byte{0, 0xbb}) || quick.Load() != before+1 {
+			t.Fatalf("%s: got %x, %v (quick %d->%d), want FUSE fallback", name, got, err, before, quick.Load())
+		}
+	}
+	cl.controlErr = nil
+	cl.controlUnsupported = true
+	if e.Caps().SupportsControlRPC {
+		t.Fatal("expected SupportsControlRPC=false when peer lacks control")
+	}
+	before := shared.Load()
+	if got, err := e.Control(ctx, ControlMeta, mkMsg(jfsMsgLinkPolicy, []byte{1}), 16, one); err != nil || !bytes.Equal(got, []byte{0, 0xaa}) || shared.Load() != before+1 {
+		t.Fatalf("!SupportsControl fallback: got %x, %v", got, err)
+	}
+	cl.controlUnsupported = false
+	door.setClient(nil)
+	before = shared.Load()
+	if got, err := e.Control(ctx, ControlMeta, mkMsg(jfsMsgPinCache, []byte{3}), 16, one); err != nil || !bytes.Equal(got, []byte{0, 0xaa}) || shared.Load() != before+1 {
+		t.Fatalf("door nil fallback: got %x, %v", got, err)
+	}
+	door.setClient(cl)
+
+	// Semantic POSIX errors and context cancellation/deadline do NOT fall back.
+	for name, cerr := range map[string]syscall.Errno{
+		"EINVAL":  syscall.EINVAL,
+		"EPERM":   syscall.EPERM,
+		"ENOENT":  syscall.ENOENT,
+		"ENOTSUP": syscall.ENOTSUP,
+	} {
+		before = shared.Load()
+		cl.controlErr = cerr
+		if _, err := e.Control(ctx, ControlMeta, mkMsg(jfsMsgPinCache, []byte{3}), 16, one); !errors.Is(err, cerr) || shared.Load() != before {
+			t.Fatalf("semantic %s: err=%v shared=%d->%d (must not fall back)", name, err, before, shared.Load())
+		}
+	}
+	cl.controlErr = nil
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	before = shared.Load()
+	if _, err := e.Control(cctx, ControlMeta, mkMsg(jfsMsgPinCache, []byte{3}), 16, one); !errors.Is(err, context.Canceled) || shared.Load() != before {
+		t.Fatalf("canceled ctx: err=%v shared=%d->%d", err, before, shared.Load())
+	}
+	cl.controlHook = func(ctx context.Context, _ uint32, _ []byte) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	dctx, dcancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer dcancel()
+	if _, err := e.Control(dctx, ControlMeta, mkMsg(jfsMsgPinCache, []byte{3}), 16, one); !errors.Is(err, context.DeadlineExceeded) || shared.Load() != before {
+		t.Fatalf("deadline ctx: err=%v shared=%d->%d", err, before, shared.Load())
+	}
+}
+
+func TestHybridEngineLiveControlDoorAndFallback(t *testing.T) {
+	base := hSocketBase(t)
+	door := enginehost.NewDoor(enginehost.DoorConfig{
+		SocketBase:     base,
+		ExpectVersion:  "test-door",
+		ConnectTimeout: 20 * time.Second,
+		ClassLimits:    map[wire.Class]int{wire.ClassCtl: 1},
+		OnEvent:        func(enginehost.Event) {},
+	})
+	t.Cleanup(door.Close)
+
+	root := t.TempDir()
+	t.Cleanup(func() {
+		jfsControlsMu.Lock()
+		delete(jfsControls, root)
+		delete(jfsLanes, root)
+		jfsControlsMu.Unlock()
+	})
+	var fuseCalls atomic.Int32
+	sharedJFSControl(root).testExchange = func(msg []byte, _ int) ([]byte, error) {
+		fuseCalls.Add(1)
+		return []byte{0, 0xee}, nil
+	}
+	refreshJFSControl(root).testExchange = func(msg []byte, _ int) ([]byte, error) {
+		fuseCalls.Add(1)
+		r := make([]byte, jfsRefreshReplyLen)
+		r[1] = jfsRefreshKernelAccepted
+		return r, nil
+	}
+
+	e := NewHybridEngine(NewFUSEEngine(root), door, WithControlOverDoor(true))
+	t.Cleanup(func() { _ = e.Close() })
+
+	cmd, exited := hStartLiveMount(t, door, "JM_NFS_HYBRID_CONTROL=1")
+	if !e.Caps().SupportsControlRPC {
+		t.Fatal("expected SupportsControlRPC=true on live control door")
+	}
+
+	ctx := context.Background()
+	one := func(b []byte) int { return len(b) }
+
+	// 1105 over live door.
+	if got, err := e.Control(ctx, ControlMeta, append(controlHeader(jfsMsgPinCache, 1), jfsPinOpCheck), 8, one); err != nil || !bytes.Equal(got, []byte{0}) {
+		t.Fatalf("live 1105 = %x, %v", got, err)
+	}
+	// 1106 over live door via linkFollower.
+	f := newLinkFollower(engineControl{e, ControlMeta})
+	if p, err := f.exchange(nil); err != nil || p != jfsLinkUpstream {
+		t.Fatalf("live 1106 = %+v, %v", p, err)
+	}
+	// 1107 via refreshContentNow with JMRefreshKernelNone (flags == 2) completes immediately as success.
+	h := &JuiceMountHandler{fusePath: filepath.Join(root, "missing"), engine: e}
+	start := time.Now()
+	if err := h.refreshContentNow(5, filepath.Join(root, "missing")); err != nil {
+		t.Fatalf("live 1107 JMRefreshKernelNone failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("1107 JMRefreshKernelNone took %v (entered poll loop?)", elapsed)
+	}
+	if fuseCalls.Load() != 0 {
+		t.Fatalf("expected 0 FUSE fallback calls while door handled 1105/1106/1107, got %d", fuseCalls.Load())
+	}
+
+	// EBUSY on saturated ClassCtl=1 lane falls back cleanly to FUSE.
+	slowDone := make(chan error, 1)
+	go func() {
+		_, err := e.Control(ctx, ControlMeta, append(controlHeader(jfsMsgPinCache, 1), 0xff), 8, one)
+		slowDone <- err
+	}()
+	// Wait briefly so the slow 1105 holds the sole ClassCtl slot, then send 1106 which hits EBUSY -> FUSE.
+	time.Sleep(25 * time.Millisecond)
+	got, err := e.Control(ctx, ControlMeta, append(controlHeader(jfsMsgLinkPolicy, 1), jfsLinkPolicyVersion), 16, one)
+	if err != nil || !bytes.Equal(got, []byte{0, 0xee}) || fuseCalls.Load() == 0 {
+		t.Fatalf("EBUSY fallback: got %x, %v, fuseCalls=%d", got, err, fuseCalls.Load())
+	}
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow 1105: %v", err)
+	}
+
+	// Door down falls back cleanly to FUSE.
+	_ = cmd.Process.Kill()
+	<-exited
+	deadline := time.Now().Add(10 * time.Second)
+	for door.Ready() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	before := fuseCalls.Load()
+	if got, err := e.Control(ctx, ControlMeta, append(controlHeader(jfsMsgPinCache, 1), jfsPinOpCheck), 8, one); err != nil || !bytes.Equal(got, []byte{0, 0xee}) || fuseCalls.Load() != before+1 {
+		t.Fatalf("door-down fallback: got %x, %v, fuseCalls=%d->%d", got, err, before, fuseCalls.Load())
 	}
 }

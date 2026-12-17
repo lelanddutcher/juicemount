@@ -40,8 +40,14 @@ const (
 	// patch 0036, netprofile.JuiceFSReadCompaction). A juicefs without the
 	// patch ignores the bit and never reports it; see linkFollower.noReadCompUnsupported.
 	jfsLinkFlagNoReadComp = 2
-	jfsLinkReplyLen       = 1 + 1 + 4 + 4 + 1
-	jfsLinkTimeout        = 10 * time.Second
+	// jfsLinkFlagPrefetchWorkers: live prefetcher worker count 0..32 (juicefs
+	// patch 0039). A juicefs without the patch returns EINVAL on the 2-byte
+	// query or 12-byte body; see linkFollower.prefetchWorkersUnsupported.
+	jfsLinkFlagPrefetchWorkers = 4
+	jfsLinkPrefetchWorkersMax  = 32
+	jfsLinkReplyLen            = 1 + 1 + 4 + 4 + 1
+	jfsLinkPrefetchReplyLen    = jfsLinkReplyLen + 2
+	jfsLinkTimeout             = 10 * time.Second
 )
 
 // jfsLinkPolicy is the set of juicefs settings that follow the link.
@@ -54,6 +60,10 @@ type jfsLinkPolicy struct {
 	// by jfsLinkPolicyFor; the follower adds it from
 	// netprofile.JuiceFSReadCompaction.
 	NoReadCompaction bool
+	// HasPrefetchWorkers / PrefetchWorkers: live prefetcher worker count
+	// (0..32, patch 0039).
+	HasPrefetchWorkers bool
+	PrefetchWorkers    int
 }
 
 // The upstream defaults: what a fast mount runs with (a medium mount adds
@@ -78,6 +88,19 @@ func jfsLinkPolicyFor(class, readClass netprofile.LinkClass) jfsLinkPolicy {
 			p.GetTimeout, p.PutTimeout, p.IORetries = 2*time.Minute, 3*time.Minute, 3
 		}
 	}
+	if os.Getenv("JM_JFS_PREFETCH_WORKERS") != "0" {
+		p.HasPrefetchWorkers = true
+		switch readClass {
+		case netprofile.ClassFast:
+			p.PrefetchWorkers = 12
+		case netprofile.ClassMedium:
+			p.PrefetchWorkers = 4
+		case netprofile.ClassSlow:
+			p.PrefetchWorkers = 1
+		default: // ClassMetered
+			p.PrefetchWorkers = 0
+		}
+	}
 	return p
 }
 
@@ -89,36 +112,80 @@ func encodeLinkPolicy(p jfsLinkPolicy) []byte {
 	if p.NoReadCompaction {
 		flags |= jfsLinkFlagNoReadComp
 	}
+	if p.HasPrefetchWorkers {
+		flags |= jfsLinkFlagPrefetchWorkers
+	}
 	b := []byte{flags}
 	b = binary.BigEndian.AppendUint32(b, uint32(p.GetTimeout/time.Millisecond))
 	b = binary.BigEndian.AppendUint32(b, uint32(p.PutTimeout/time.Millisecond))
-	return append(b, byte(p.IORetries))
+	b = append(b, byte(p.IORetries))
+	if p.HasPrefetchWorkers {
+		w := min(max(p.PrefetchWorkers, 0), jfsLinkPrefetchWorkersMax)
+		b = binary.BigEndian.AppendUint16(b, uint16(w))
+	}
+	return b
 }
 
 func decodeLinkPolicy(b []byte) jfsLinkPolicy {
-	return jfsLinkPolicy{
-		DemandFirst:      b[0]&jfsLinkFlagDemandFirst != 0,
-		NoReadCompaction: b[0]&jfsLinkFlagNoReadComp != 0,
-		GetTimeout:       time.Duration(binary.BigEndian.Uint32(b[1:5])) * time.Millisecond,
-		PutTimeout:       time.Duration(binary.BigEndian.Uint32(b[5:9])) * time.Millisecond,
-		IORetries:        int(b[9]),
+	p := jfsLinkPolicy{
+		DemandFirst:        b[0]&jfsLinkFlagDemandFirst != 0,
+		NoReadCompaction:   b[0]&jfsLinkFlagNoReadComp != 0,
+		HasPrefetchWorkers: b[0]&jfsLinkFlagPrefetchWorkers != 0,
+		GetTimeout:         time.Duration(binary.BigEndian.Uint32(b[1:5])) * time.Millisecond,
+		PutTimeout:         time.Duration(binary.BigEndian.Uint32(b[5:9])) * time.Millisecond,
+		IORetries:          int(b[9]),
 	}
+	if p.HasPrefetchWorkers && len(b) >= 12 {
+		p.PrefetchWorkers = int(binary.BigEndian.Uint16(b[10:12]))
+	}
+	return p
+}
+
+func linkPolicyWantLen(r []byte) int {
+	if len(r) > 0 && r[0] != 0 {
+		return 1
+	}
+	if len(r) >= 2 && r[1]&jfsLinkFlagPrefetchWorkers != 0 {
+		return jfsLinkPrefetchReplyLen
+	}
+	return jfsLinkReplyLen
 }
 
 // linkPolicyOver queries (set == nil) or sets the policy; it returns the policy
 // in force afterwards. errControlUnsupported: a juicefs without patch 0027.
 func linkPolicyOver(c controlChannel, set *jfsLinkPolicy) (jfsLinkPolicy, error) {
-	body := []byte{jfsLinkPolicyVersion}
-	if set != nil {
-		body = append(body, encodeLinkPolicy(*set)...)
+	return linkPolicyOverWithPrefetch(c, set, true)
+}
+
+func linkPolicyOverWithPrefetch(c controlChannel, set *jfsLinkPolicy, queryPrefetch bool) (jfsLinkPolicy, error) {
+	send := func(body []byte) ([]byte, error) {
+		msg := append(controlHeader(jfsMsgLinkPolicy, len(body)), body...)
+		return exchangeOver(c, msg, jfsLinkPrefetchReplyLen, linkPolicyWantLen, jfsLinkTimeout)
 	}
-	msg := append(controlHeader(jfsMsgLinkPolicy, len(body)), body...)
-	reply, err := exchangeOver(c, msg, jfsLinkReplyLen, func(r []byte) int {
-		if len(r) > 0 && r[0] != 0 {
-			return 1
+	var body []byte
+	if set == nil {
+		if queryPrefetch {
+			body = []byte{jfsLinkPolicyVersion, jfsLinkFlagPrefetchWorkers}
+		} else {
+			body = []byte{jfsLinkPolicyVersion}
 		}
-		return jfsLinkReplyLen
-	}, jfsLinkTimeout)
+	} else {
+		body = append([]byte{jfsLinkPolicyVersion}, encodeLinkPolicy(*set)...)
+	}
+	reply, err := send(body)
+	if err == nil && len(reply) > 0 && syscall.Errno(reply[0]) == syscall.EINVAL {
+		if set == nil && queryPrefetch {
+			// A binary without patch 0039 rejects the 2-byte extended query with EINVAL;
+			// fall back to the legacy 1-byte query before concluding patch 0027 is absent.
+			reply, err = send([]byte{jfsLinkPolicyVersion})
+		} else if set != nil && set.HasPrefetchWorkers {
+			// A binary without patch 0039 rejects the 12-byte body with EINVAL;
+			// fall back to the legacy 10-byte body.
+			legacy := *set
+			legacy.HasPrefetchWorkers, legacy.PrefetchWorkers = false, 0
+			reply, err = send(append([]byte{jfsLinkPolicyVersion}, encodeLinkPolicy(legacy)...))
+		}
+	}
 	if err != nil {
 		return jfsLinkPolicy{}, err
 	}
@@ -134,7 +201,7 @@ func linkPolicyOver(c controlChannel, set *jfsLinkPolicy) (jfsLinkPolicy, error)
 	if err := controlErrno(reply[0]); err != nil {
 		return jfsLinkPolicy{}, err
 	}
-	if len(reply) < jfsLinkReplyLen {
+	if len(reply) < jfsLinkReplyLen || (reply[1]&jfsLinkFlagPrefetchWorkers != 0 && len(reply) < jfsLinkPrefetchReplyLen) {
 		return jfsLinkPolicy{}, errors.New("juicefs link policy: short reply")
 	}
 	return decodeLinkPolicy(reply[1:]), nil
@@ -165,6 +232,7 @@ type linkHysteresis struct {
 	demand   linkHold[bool]
 	timeouts linkHold[jfsLinkTimeouts]
 	noComp   linkHold[bool]
+	prefetch linkHold[int]
 }
 
 type jfsLinkTimeouts struct {
@@ -220,7 +288,19 @@ func (h *linkHysteresis) observe(now time.Time, want jfsLinkPolicy) jfsLinkPolic
 	wt := jfsLinkTimeouts{want.GetTimeout, want.PutTimeout, want.IORetries}
 	t := h.timeouts.observe(now, wt, wt.get > h.timeouts.stable.get)
 	nc := h.noComp.observe(now, want.NoReadCompaction, want.NoReadCompaction && !h.noComp.stable)
-	return jfsLinkPolicy{DemandFirst: d, GetTimeout: t.get, PutTimeout: t.put, IORetries: t.retries, NoReadCompaction: nc}
+	pf := 0
+	if want.HasPrefetchWorkers {
+		pf = h.prefetch.observe(now, want.PrefetchWorkers, want.PrefetchWorkers < h.prefetch.stable)
+	}
+	return jfsLinkPolicy{
+		DemandFirst:        d,
+		GetTimeout:         t.get,
+		PutTimeout:         t.put,
+		IORetries:          t.retries,
+		NoReadCompaction:   nc,
+		HasPrefetchWorkers: want.HasPrefetchWorkers,
+		PrefetchWorkers:    pf,
+	}
 }
 
 // linkFollower keeps the juicefs policy equal to the hysteresis output.
@@ -234,6 +314,10 @@ type linkFollower struct {
 	// without it (a juicefs without patch 0036). The follower stops asking
 	// for it, so it does not send the policy again every tick.
 	noReadCompUnsupported bool
+	// prefetchWorkersUnsupported: juicefs lacks patch 0039 (returned EINVAL
+	// on the 12-byte body or answered without bit 4). The follower stops
+	// asking for it so it does not retry every tick.
+	prefetchWorkersUnsupported bool
 
 	hyst        linkHysteresis
 	applied     jfsLinkPolicy
@@ -255,13 +339,16 @@ type linkFollower struct {
 const linkStartupGrace = 30 * time.Second
 
 func newLinkFollower(ctl controlChannel) *linkFollower {
-	return &linkFollower{
-		exchange: func(set *jfsLinkPolicy) (jfsLinkPolicy, error) { return linkPolicyOver(ctl, set) },
+	f := &linkFollower{
 		classes: func() (netprofile.LinkClass, netprofile.LinkClass) {
 			return jfsLinkClasses(netprofile.Default())
 		},
 		readCompaction: func() bool { return netprofile.Default().JuiceFSReadCompaction() },
 	}
+	f.exchange = func(set *jfsLinkPolicy) (jfsLinkPolicy, error) {
+		return linkPolicyOverWithPrefetch(ctl, set, !f.prefetchWorkersUnsupported)
+	}
+	return f
 }
 
 // tick runs one step at now. It talks to juicefs only when the target
@@ -277,9 +364,15 @@ func (f *linkFollower) tick(now time.Time) {
 	class, readClass := f.classes()
 	want := jfsLinkPolicyFor(class, readClass)
 	want.NoReadCompaction = f.readCompaction != nil && !f.readCompaction() && !f.noReadCompUnsupported
+	if f.prefetchWorkersUnsupported {
+		want.HasPrefetchWorkers, want.PrefetchWorkers = false, 0
+	}
 	target := f.hyst.observe(now, want)
 	if f.noReadCompUnsupported {
 		target.NoReadCompaction = false
+	}
+	if f.prefetchWorkersUnsupported {
+		target.HasPrefetchWorkers, target.PrefetchWorkers = false, 0
 	}
 	if f.haveApplied && f.applied == target && now.Sub(f.verifiedAt) < linkVerifyPeriod {
 		return
@@ -293,11 +386,17 @@ func (f *linkFollower) tick(now time.Time) {
 				"demand_first", set.DemandFirst, "was_demand_first", cur.DemandFirst,
 				"get_timeout_s", int(set.GetTimeout.Seconds()), "was_get_timeout_s", int(cur.GetTimeout.Seconds()),
 				"put_timeout_s", int(set.PutTimeout.Seconds()), "io_retries", set.IORetries,
-				"read_compaction", !set.NoReadCompaction, "was_read_compaction", !cur.NoReadCompaction)
+				"read_compaction", !set.NoReadCompaction, "was_read_compaction", !cur.NoReadCompaction,
+				"prefetch_workers", set.PrefetchWorkers, "was_prefetch_workers", cur.PrefetchWorkers)
 			if target.NoReadCompaction && !set.NoReadCompaction {
 				f.noReadCompUnsupported = true
 				jmlog.Info("juicefs link policy: this juicefs cannot turn read compaction off; reads compact as upstream")
 				target.NoReadCompaction = false
+			}
+			if target.HasPrefetchWorkers && !set.HasPrefetchWorkers {
+				f.prefetchWorkersUnsupported = true
+				target.HasPrefetchWorkers, target.PrefetchWorkers = false, 0
+				jmlog.Info("juicefs link policy: this juicefs has no dynamic prefetch workers (patch 0039); keeping mount --prefetch")
 			}
 			cur = set
 		}

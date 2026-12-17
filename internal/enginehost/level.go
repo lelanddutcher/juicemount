@@ -49,11 +49,10 @@ func (l Level) String() string {
 var laterLevels = map[string]bool{"writes": true, "direct": true}
 
 // ParseLevel reads a JM_ENGINE value for the levels the app wires today:
-// fuse and shadow. Empty is LevelFUSE. "reads", "control", "meta" and later
+// fuse, shadow, reads and control. Empty is LevelFUSE. "meta" and later
 // levels, and unknown words, are errors; the caller then keeps LevelFUSE. The
-// app's switch moves to ParseLevelWithReads / ParseLevelWithControl /
-// ParseLevelWithMeta when it wires each path.
-func ParseLevel(raw string) (Level, error) { return parseLevel(raw, false, false, false) }
+// app's switch moves to ParseLevelWithMeta when it wires step 4.
+func ParseLevel(raw string) (Level, error) { return parseLevel(raw, true, true, false) }
 
 // ParseLevelWithReads is ParseLevel that also accepts "reads".
 func ParseLevelWithReads(raw string) (Level, error) { return parseLevel(raw, true, false, false) }

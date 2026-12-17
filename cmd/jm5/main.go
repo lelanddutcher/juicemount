@@ -124,12 +124,7 @@ func main() {
 		}
 	}
 
-	engineShadow := false
-	if level, err := enginehost.ParseLevel(os.Getenv("JM_ENGINE")); err != nil {
-		jmlog.Warn("JM_ENGINE ignored; no engine helper", "error", err.Error())
-	} else if level == enginehost.LevelShadow {
-		engineShadow = true
-	}
+	engineLevel, engineShadow := resolveJMEngineConfig(os.Getenv("JM_ENGINE"))
 
 	effectiveSourceRoots := *managerSourceRoots
 	if effectiveSourceRoots == "" {
@@ -171,6 +166,7 @@ func main() {
 		NoFUSE:              *noFuse,
 		ExternalBundled:     *externalBundled,
 		EngineShadow:        engineShadow,
+		EngineLevel:         engineLevel,
 		SkipNFSMount:        *noMount,
 		AutoMountNFS:        !*noMount,
 	}
@@ -433,6 +429,19 @@ func jm5WhoAmI(instanceID, mountPoint, addr, dbPath string, served []string) cpl
 		WireTerms:       cplane.WireTerms,
 		Capabilities:    cplane.DeriveCapabilities(served),
 	}
+}
+
+func resolveJMEngineConfig(raw string) (engineLevel string, engineShadow bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	level, err := enginehost.ParseLevel(raw)
+	if err != nil {
+		jmlog.Warn("JM_ENGINE ignored; no engine helper", "error", err.Error())
+		return "", false
+	}
+	return level.String(), level == enginehost.LevelShadow
 }
 
 func syncJuicefsBin() string {

@@ -41,6 +41,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/cplane"
 	"github.com/lelanddutcher/juicemount/internal/derivatives"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/farm"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
@@ -1614,6 +1615,10 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			}
 			ps.Close()
 		}
+		var door *enginehost.Door
+		if engineLevel(cfg) >= enginehost.LevelReads {
+			door = prepareEngineDoor(cfg)
+		}
 		fm, err := health.NewGenerationFUSEManager(health.FUSEConfig{
 			JuiceFSBin:     cfg.JuiceFSBin,
 			RedisURL:       cfg.RedisURL,
@@ -1631,10 +1636,14 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			}(),
 			OpenCacheTTL: cfg.OpenCacheTTL,
 			ObjectKey:    health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
+			EngineDoor:   door,
 			RouteTarget:  backendRouteTarget(routePolicyURL),
 			LinkRTT:      linkMountRTT(linkNode, linkProbeURL),
 		})
 		if err != nil {
+			if door != nil {
+				door.Close()
+			}
 			generationErr = fmt.Errorf("reserve FUSE generation: %w", err)
 			return
 		}
@@ -1678,6 +1687,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		}
 		fm.StartMonitor()
 		globalFUSE = fm
+		globalEngineDoor = door
 		globalFUSEBinary = cfg.JuiceFSBin
 		globalFUSEConfig = &requestedConfig
 		if !backendUp {
@@ -2156,7 +2166,17 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// before either Session or Reachability starts background callbacks.
 
 	// NFS server
-	srv := jmnfs.NewServer(nfsServerConfig(cfg), store)
+	var srv *jmnfs.Server
+	if level := engineLevel(cfg); !ownerMode && level >= enginehost.LevelReads && cfg.FUSEPath != "" {
+		hybrid := jmnfs.NewHybridEngine(
+			jmnfs.NewFUSEEngine(cfg.FUSEPath),
+			globalEngineDoor,
+			jmnfs.WithControlOverDoor(level >= enginehost.LevelControl),
+		)
+		srv = jmnfs.NewServerWithOptions(nfsServerConfig(cfg), store, jmnfs.WithEngine(hybrid))
+	} else {
+		srv = jmnfs.NewServer(nfsServerConfig(cfg), store)
+	}
 
 	// NewServer prepares the handler without opening the listener. Wire every
 	// dependency before Start so the first accepted RPC cannot race partially
@@ -3610,6 +3630,9 @@ func closeServerResourcesSerialized() {
 		// loss on a hard kill to the last interval).
 		jmlog.Info("shutdown step", "component", "SidecarPersistStop")
 		server.Handler().SidecarPersistStop()
+		if eng, ok := server.Handler().Engine().(*jmnfs.HybridEngine); ok {
+			_ = eng.Close()
+		}
 		warmupReset()
 	}
 	if metricsSrv != nil {
@@ -4062,6 +4085,10 @@ func shutdownServer(allowPending bool) C.int {
 	closeServerResourcesSerialized()
 	globalMu.Lock()
 	globalFUSE = nil
+	if globalEngineDoor != nil {
+		globalEngineDoor.Close()
+		globalEngineDoor = nil
+	}
 	globalOwner = nil
 	globalOwnerStopID = ""
 	globalFUSEBinary = ""
