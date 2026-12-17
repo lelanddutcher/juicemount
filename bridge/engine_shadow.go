@@ -1,18 +1,17 @@
 package main
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 
 	"github.com/lelanddutcher/juicemount/health"
-	"github.com/lelanddutcher/juicemount/internal/appisolation"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/internal/serve"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
 // globalEngine is the engine helper of level shadow (engine-direct step 1),
@@ -20,6 +19,10 @@ import (
 // manager; a soft stop and start keeps it. If the app process dies, the
 // helper's start pipe closes and it exits by itself.
 var globalEngine *enginehost.Supervisor
+
+// globalEngineDoor is the step-2/3 engine door inside `juicefs mount`
+// (guarded by globalMu), sharing globalFUSE's lifetime across soft stops.
+var globalEngineDoor *enginehost.Door
 
 // engineReach holds the active reachability monitor for lock-free reads from
 // the supervisor's Allow gate (avoids taking globalMu on the supervisor loop).
@@ -51,75 +54,10 @@ func isWithinDir(path, dir string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func isInTempDir(path string) bool {
-	tmp := os.TempDir()
-	if isWithinDir(path, tmp) {
-		return true
-	}
-	if resolvedTmp, err := filepath.EvalSymlinks(tmp); err == nil && resolvedTmp != tmp {
-		if isWithinDir(path, resolvedTmp) {
-			return true
-		}
-		if resolvedPath, err := filepath.EvalSymlinks(path); err == nil && isWithinDir(resolvedPath, resolvedTmp) {
-			return true
-		}
-	}
-	return false
-}
+func isInTempDir(path string) bool { return serve.IsInTempDir(path) }
 
-// engineSocketBase returns the private run directory for the engine helper
-// socket. It never places production sockets in os.TempDir() (which macOS temp
-// cleaners can unlink), respects AppIsolation when active, and ensures the
-// resulting socket path fits within Darwin's 103-byte sun_path limit.
 func engineSocketBase(cfg ServerConfig) (string, error) {
-	scope, isolated, err := appisolation.CurrentControl()
-	if err != nil {
-		return "", err
-	}
-	if isolated {
-		runDir := filepath.Join(scope.Root, "run")
-		if len(runDir)+enginehost.SocketLeafMaxLen <= enginehost.MaxSocketPath {
-			if err := scope.RequirePrivateChild(runDir, true); err != nil {
-				return "", err
-			}
-			if err := os.MkdirAll(runDir, 0o700); err != nil {
-				return "", err
-			}
-			return runDir, nil
-		}
-		if len(scope.Root)+enginehost.SocketLeafMaxLen <= enginehost.MaxSocketPath {
-			return scope.Root, nil
-		}
-		return "", fmt.Errorf("isolated engine socket base %s exceeds %d-byte Unix socket limit", scope.Root, enginehost.MaxSocketPath)
-	}
-
-	var candidates []string
-	if cfg.DBPath != "" {
-		if parent := filepath.Dir(cfg.DBPath); parent != "" && parent != "." && filepath.IsAbs(parent) && !isInTempDir(parent) {
-			candidates = append(candidates, filepath.Join(parent, "run"))
-		}
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if runtime.GOOS == "darwin" {
-			candidates = append(candidates, filepath.Join(home, "Library", "Application Support", "JuiceMount", "run"))
-		}
-		candidates = append(candidates,
-			filepath.Join(home, ".juicemount", "run"),
-			filepath.Join(home, ".jm"),
-		)
-	}
-	for _, cand := range candidates {
-		if isInTempDir(cand) {
-			continue
-		}
-		if len(cand)+enginehost.SocketLeafMaxLen <= enginehost.MaxSocketPath {
-			if err := os.MkdirAll(cand, 0o700); err != nil {
-				return "", err
-			}
-			return cand, nil
-		}
-	}
-	return "", fmt.Errorf("no private engine socket directory outside temp dir fits within %d bytes", enginehost.MaxSocketPath)
+	return serve.EngineSocketBase(cfg.DBPath, "")
 }
 
 // engineLevel resolves the switch: the config (the app's hidden
@@ -152,10 +90,37 @@ func engineHelperLogPath(fuseLog string) string {
 	return filepath.Join(dir, "juicefs-engine.log")
 }
 
+func resolveStartEngineConfigs(cfg ServerConfig, level enginehost.Level) (requestedConfig, fuseReuseConfig ServerConfig, doorRequired bool) {
+	requestedConfig = cfg
+	requestedConfig.EngineLevel = ""
+	fuseReuseConfig = requestedConfig
+	doorRequired = level >= enginehost.LevelReads
+	if doorRequired {
+		fuseReuseConfig.EngineLevel = "reads"
+	}
+	return requestedConfig, fuseReuseConfig, doorRequired
+}
+
 // startEngineShadowLocked starts the helper once per serving lifetime when
-// the level is shadow. With the level unset it does nothing at all.
-// Caller holds globalMu.
+// the level is shadow and no Door is active. If an existing shadow supervisor is
+// running while the level is no longer shadow or a Door is active, it stops it
+// cleanly off-lock. Caller holds globalMu.
 func startEngineShadowLocked(cfg ServerConfig, fuseLog string) {
+	startEngineShadowWithLevelLocked(cfg, engineLevel(cfg), fuseLog)
+}
+
+func startEngineShadowWithLevelLocked(cfg ServerConfig, level enginehost.Level, fuseLog string) {
+	if globalEngine != nil && (level != enginehost.LevelShadow || globalEngineDoor != nil) {
+		stale := globalEngine
+		globalEngine = nil
+		engineReach.Store(nil)
+		globalMu.Unlock()
+		enginehost.StopShadow(stale)
+		globalMu.Lock()
+	}
+	if globalEngineDoor != nil || level != enginehost.LevelShadow {
+		return
+	}
 	engineReach.Store(globalReach)
 	if globalEngine != nil {
 		if globalReach != nil {
@@ -169,9 +134,6 @@ func startEngineShadowLocked(cfg ServerConfig, fuseLog string) {
 		if engineHelperAllowed() {
 			globalEngine.NotifyAllowed()
 		}
-		return
-	}
-	if engineLevel(cfg) != enginehost.LevelShadow {
 		return
 	}
 	socketBase, err := engineSocketBase(cfg)
@@ -211,4 +173,23 @@ func stopEngineShadow() {
 	globalMu.Unlock()
 	engineReach.Store(nil)
 	enginehost.StopShadow(s)
+}
+
+func prepareEngineDoor(cfg ServerConfig) *enginehost.Door {
+	socketBase, err := engineSocketBase(cfg)
+	if err != nil {
+		jmlog.Warn("engine socket not prepared; reads stay on FUSE", "error", err.Error())
+		return nil
+	}
+	return enginehost.NewDoor(enginehost.DoorConfig{
+		SocketBase:    socketBase,
+		ExpectVersion: enginehost.ExpectedJuiceFSVersion,
+	})
+}
+
+func newServerBlockPinner(srv *jmnfs.Server) *jmnfs.JFSBlockPinner {
+	if srv == nil {
+		return jmnfs.NewJFSBlockPinnerOn(nil)
+	}
+	return jmnfs.NewJFSBlockPinnerOn(srv.Handler().Engine())
 }

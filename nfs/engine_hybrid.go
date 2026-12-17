@@ -2,12 +2,14 @@ package nfs
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"io/fs"
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/metadata"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,9 +27,11 @@ import (
 // peer without protocol 1.1, an unknown inode) use the FUSEEngine.
 // Close closes the FUSEEngine only. The caller (FUSEManager) owns the Door.
 type HybridEngine struct {
-	fuse   *FUSEEngine
-	door   hybridDoor
-	closed atomic.Bool
+	fuse            *FUSEEngine
+	door            hybridDoor
+	controlOverDoor bool
+	cancelDoorWatch func()
+	closed          atomic.Bool
 	// epoch grows by one on every door or FUSE epoch change (the door's own
 	// epochs are random, 0 on exit): the one epoch of every handle.
 	epoch    atomic.Uint64
@@ -45,11 +50,13 @@ type hybridDoor interface {
 
 type hybridClient interface {
 	SupportsReads() bool
+	SupportsControl() bool
 	Open(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error)
 	ReadInto(ctx context.Context, ino, fh, off uint64, dst []byte) (int, error)
 	Release(ctx context.Context, ino, fh uint64) error
 	Prefetch(ctx context.Context, ino, off uint64, length uint32) error
 	GetAttr(ino uint64, timeout time.Duration) (wire.Attr, error)
+	Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, error)
 }
 
 type realDoor struct{ *enginehost.Door }
@@ -61,26 +68,68 @@ func (r realDoor) Client() hybridClient {
 	return nil
 }
 
-// NewHybridEngine returns the engine over fuse and door (nil door: reads
-// stay on FUSE). It panics when fuse is nil.
-func NewHybridEngine(fuse *FUSEEngine, door *enginehost.Door) *HybridEngine {
-	if door == nil {
-		return newHybridEngine(fuse, nil)
-	}
-	return newHybridEngine(fuse, realDoor{door})
+// HybridEngineOption configures a HybridEngine.
+type HybridEngineOption func(*HybridEngine)
+
+// WithControlOverDoor routes allowlisted control messages (1105/1106/1107)
+// over the engine door when the peer speaks protocol 1.2+.
+func WithControlOverDoor(enabled bool) HybridEngineOption {
+	return func(e *HybridEngine) { e.controlOverDoor = enabled }
 }
 
-func newHybridEngine(fuse *FUSEEngine, door hybridDoor) *HybridEngine {
+// NewHybridEngine returns the engine over fuse and door (nil door: reads
+// stay on FUSE). It panics when fuse is nil.
+func NewHybridEngine(fuse *FUSEEngine, door *enginehost.Door, opts ...HybridEngineOption) *HybridEngine {
+	if door == nil {
+		return newHybridEngine(fuse, nil, opts...)
+	}
+	return newHybridEngine(fuse, realDoor{door}, opts...)
+}
+
+func newHybridEngine(fuse *FUSEEngine, door hybridDoor, opts ...HybridEngineOption) *HybridEngine {
 	if fuse == nil {
 		panic("nfs: NewHybridEngine needs a FUSEEngine")
 	}
 	e := &HybridEngine{fuse: fuse, door: door}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(e)
+		}
+	}
 	e.epoch.Store(1)
 	fuse.OnEpochChange(func(uint64) { e.bump() })
 	if door != nil {
-		door.OnEpochChange(func(uint64) { e.bump() })
+		if cd, ok := door.(interface{ OnEpochChangeCancel(func(uint64)) func() }); ok {
+			e.cancelDoorWatch = cd.OnEpochChangeCancel(func(uint64) { e.bump() })
+		} else {
+			door.OnEpochChange(func(uint64) { e.bump() })
+		}
 	}
 	return e
+}
+
+// NewServerWithOptions constructs an NFS server with additional handler options
+// such as WithEngine while preserving all Config-derived handler defaults.
+func NewServerWithOptions(config Config, store *metadata.Store, opts ...HandlerOption) *Server {
+	installNFSLogBridge()
+	s := &Server{
+		config: config,
+		store:  store,
+	}
+	exportName := sanitizeExportName(s.config.VolumeName)
+	if exportName == "" && s.config.MountPoint != "" {
+		exportName = sanitizeExportName(filepath.Base(s.config.MountPoint))
+	}
+	allOpts := append([]HandlerOption{
+		WithExportName(exportName),
+		WithNativePreviewWarm(s.config.NativePreviewWarm),
+		WithMemBufLimits(
+			int64(s.config.MemBufFileLimitMB)<<20,
+			int64(s.config.MemBufBudgetMB)<<20,
+		),
+	}, opts...)
+	s.handler = NewHandler(s.store, s.config.FUSEPath, allOpts...)
+	return s
 }
 
 // bump starts the next epoch and tells the listeners in order (not after Close).
@@ -127,8 +176,12 @@ func (e *HybridEngine) client() hybridClient {
 }
 
 func (e *HybridEngine) Caps() EngineCaps {
-	if e.client() != nil {
-		return EngineCaps{SupportsDirectPrefetch: true, ReadLaneWidth: 32}
+	if cl := e.client(); cl != nil {
+		return EngineCaps{
+			SupportsDirectPrefetch: true,
+			SupportsControlRPC:     e.controlOverDoor && cl.SupportsControl(),
+			ReadLaneWidth:          32,
+		}
 	}
 	return e.fuse.Caps()
 }
@@ -146,9 +199,44 @@ func (e *HybridEngine) Identity(ctx context.Context) (EngineIdentity, error) {
 	return id, nil
 }
 
+func isDoorControlCmd(cmd uint32) bool {
+	return cmd == jfsMsgPinCache || cmd == jfsMsgLinkPolicy || cmd == jfsMsgRefreshInode
+}
+
+func controlAnswered(ctx context.Context, err error) (error, bool) {
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr, true
+	}
+	for _, transient := range []error{
+		syscall.ENOSYS, syscall.EBUSY, syscall.ECONNRESET, syscall.EPIPE,
+		io.EOF, io.ErrUnexpectedEOF, net.ErrClosed, enginehost.ErrClosed,
+	} {
+		if errors.Is(err, transient) {
+			return err, false
+		}
+	}
+	return answered(ctx, err)
+}
+
 func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []byte, maxReply int, wantLen func([]byte) int) ([]byte, error) {
 	if err := e.live(ctx); err != nil {
 		return nil, err
+	}
+	if e.controlOverDoor && e.door != nil && len(msg) >= 8 {
+		cmd := binary.BigEndian.Uint32(msg[0:4])
+		bodyLen := int(binary.BigEndian.Uint32(msg[4:8]))
+		payload := msg[8:]
+		if isDoorControlCmd(cmd) && bodyLen == len(payload) && len(payload) <= wire.MaxRequestBody-wire.ControlHeaderLen {
+			if cl := e.door.Client(); cl != nil && cl.SupportsControl() {
+				reply, err := cl.Control(ctx, cmd, payload)
+				if err == nil {
+					return reply, nil
+				}
+				if out, done := controlAnswered(ctx, err); done {
+					return nil, out
+				}
+			}
+		}
 	}
 	return e.fuse.Control(ctx, class, msg, maxReply, wantLen)
 }
@@ -157,6 +245,9 @@ func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []by
 func (e *HybridEngine) Close() error {
 	if !e.closed.CompareAndSwap(false, true) {
 		return nil
+	}
+	if e.cancelDoorWatch != nil {
+		e.cancelDoorWatch()
 	}
 	e.mu.Lock()
 	e.fns = nil

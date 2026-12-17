@@ -41,6 +41,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/cplane"
 	"github.com/lelanddutcher/juicemount/internal/derivatives"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/farm"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
@@ -1168,9 +1169,12 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	}
 	// A retained manager still owns the old mount and its recovery work. A
 	// new configuration cannot redirect that ownership to another path.
-	requestedConfig := cfg
-	// The engine level does not select the FUSE child or its generation.
-	requestedConfig.EngineLevel = ""
+	// Keep EngineLevel cleared in requestedConfig so serving-desired.json,
+	// launchd crash recovery, and ownerMode servingConfigDigest stay invariant.
+	// fuseReuseConfig preserves whether a Door (>= LevelReads) is required for
+	// in-process FUSE manager reuse checks.
+	level := engineLevel(cfg)
+	requestedConfig, fuseReuseConfig, doorRequired := resolveStartEngineConfigs(cfg, level)
 	ownerMode, scopeErr := selectedOwnerMode()
 	if scopeErr != nil {
 		return C.CString("error: " + scopeErr.Error())
@@ -1179,7 +1183,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	var ownerReceipt volumeOwnerReceipt
 	logicalRedisURL := cfg.RedisURL // immutable selector before debug/Link proxy rewrites
 	if globalFUSE != nil {
-		if globalFUSEConfig == nil || *globalFUSEConfig != requestedConfig {
+		if globalFUSEConfig == nil || *globalFUSEConfig != fuseReuseConfig || (globalEngineDoor != nil) != doorRequired {
 			return C.CString("error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted")
 		}
 		if !globalFUSE.CanReuse(globalFUSEPath, globalRedisURL) {
@@ -1614,6 +1618,10 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			}
 			ps.Close()
 		}
+		var door *enginehost.Door
+		if doorRequired {
+			door = prepareEngineDoor(cfg)
+		}
 		fm, err := health.NewGenerationFUSEManager(health.FUSEConfig{
 			JuiceFSBin:     cfg.JuiceFSBin,
 			RedisURL:       cfg.RedisURL,
@@ -1631,10 +1639,14 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			}(),
 			OpenCacheTTL: cfg.OpenCacheTTL,
 			ObjectKey:    health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
+			EngineDoor:   door,
 			RouteTarget:  backendRouteTarget(routePolicyURL),
 			LinkRTT:      linkMountRTT(linkNode, linkProbeURL),
 		})
 		if err != nil {
+			if door != nil {
+				door.Close()
+			}
 			generationErr = fmt.Errorf("reserve FUSE generation: %w", err)
 			return
 		}
@@ -1678,8 +1690,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		}
 		fm.StartMonitor()
 		globalFUSE = fm
+		globalEngineDoor = door
 		globalFUSEBinary = cfg.JuiceFSBin
-		globalFUSEConfig = &requestedConfig
+		globalFUSEConfig = &fuseReuseConfig
 		if !backendUp {
 			jmlog.Warn("deferred FUSE mount — backend unreachable at startup; the watchdog will mount it once the backend returns",
 				"path", physicalFUSEPath)
@@ -2156,7 +2169,17 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// before either Session or Reachability starts background callbacks.
 
 	// NFS server
-	srv := jmnfs.NewServer(nfsServerConfig(cfg), store)
+	var srv *jmnfs.Server
+	if !ownerMode && doorRequired && cfg.FUSEPath != "" {
+		hybrid := jmnfs.NewHybridEngine(
+			jmnfs.NewFUSEEngine(cfg.FUSEPath),
+			globalEngineDoor,
+			jmnfs.WithControlOverDoor(level >= enginehost.LevelControl),
+		)
+		srv = jmnfs.NewServerWithOptions(nfsServerConfig(cfg), store, jmnfs.WithEngine(hybrid))
+	} else {
+		srv = jmnfs.NewServer(nfsServerConfig(cfg), store)
+	}
 
 	// NewServer prepares the handler without opening the listener. Wire every
 	// dependency before Start so the first accepted RPC cannot race partially
@@ -2270,7 +2293,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			if os.Getenv("JM_PIN_WHOLE_BLOCKS") == "0" {
 				clearJuiceFSPins = true
 			} else {
-				globalPrefetcher.SetBlockPinner(jmnfs.NewJFSBlockPinner(cfg.FUSEPath))
+				globalPrefetcher.SetBlockPinner(newServerBlockPinner(srv))
 				// One download per fill on a slow or metered link, so pins
 				// do not crowd out reads the editor waits for.
 				globalPrefetcher.SetFillWorkers(func() int {
@@ -2297,7 +2320,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			// silently inherit these still-running closures (review MEDIUM).
 			pf := globalPrefetcher
 			pinCtx := pf.Context()
-			fusePath := cfg.FUSEPath
+			eng := srv.Handler().Engine()
 			startPinWorkers = func() {
 				if clearJuiceFSPins {
 					// Rollback: juicefs still loads the pins an earlier run
@@ -2305,7 +2328,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 					// for ever. One empty SWEEP unpins them all (retried
 					// every 30 s for 10 min until the FUSE mount answers).
 					pf.Go(func() {
-						_ = pin.ClearBlockPins(pinCtx, jmnfs.NewJFSBlockPinner(fusePath), 30*time.Second, 20)
+						_ = pin.ClearBlockPins(pinCtx, jmnfs.NewJFSBlockPinnerOn(eng), 30*time.Second, 20)
 					})
 				}
 				// Restore local witnesses first; then the pin guard pins their
@@ -3055,7 +3078,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	})
 
 	// Engine-direct step 1: an idle helper beside FUSE when the level says so.
-	startEngineShadowLocked(cfg, privatePaths.FUSELog)
+	startEngineShadowWithLevelLocked(cfg, level, privatePaths.FUSELog)
 
 	// A2 — kick off the post-mount self-test in the background so it doesn't
 	// block the Swift Start completion handler (a slow probe shouldn't gate
@@ -3610,6 +3633,9 @@ func closeServerResourcesSerialized() {
 		// loss on a hard kill to the last interval).
 		jmlog.Info("shutdown step", "component", "SidecarPersistStop")
 		server.Handler().SidecarPersistStop()
+		if eng, ok := server.Handler().Engine().(*jmnfs.HybridEngine); ok {
+			_ = eng.Close()
+		}
 		warmupReset()
 	}
 	if metricsSrv != nil {
@@ -4062,12 +4088,17 @@ func shutdownServer(allowPending bool) C.int {
 	closeServerResourcesSerialized()
 	globalMu.Lock()
 	globalFUSE = nil
+	door := globalEngineDoor
+	globalEngineDoor = nil
 	globalOwner = nil
 	globalOwnerStopID = ""
 	globalFUSEBinary = ""
 	globalFUSEConfig = nil
 	globalFUSEPath = ""
 	globalMu.Unlock()
+	if door != nil {
+		door.Close()
+	}
 	// Link owns the loopback endpoints used by the FUSE daemon, so it must
 	// outlive soft stops (which intentionally leave FUSE mounted). A hard
 	// shutdown is the matching lifecycle boundary: FUSE is gone and all tsnet

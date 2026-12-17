@@ -25,22 +25,27 @@ var (
 )
 
 func TestJFSLinkPolicyForClasses(t *testing.T) {
-	// Fast: the upstream defaults, demand-first off until a wired
-	// multi-gigabit Mac is measured (PR #90 review MEDIUM-1).
-	if lanPolicy != jfsLinkUpstream {
-		t.Fatalf("fast policy %+v, want the upstream defaults", lanPolicy)
+	// Fast: upstream timeouts/retries, demand-first off, 12 prefetch workers.
+	wantFast := jfsLinkPolicy{GetTimeout: time.Minute, PutTimeout: time.Minute, IORetries: 10, HasPrefetchWorkers: true, PrefetchWorkers: 12}
+	if lanPolicy != wantFast {
+		t.Fatalf("fast policy %+v, want %+v", lanPolicy, wantFast)
 	}
-	// Medium: the upstream deadlines with demand-first (measured on lan
-	// 2026-11-13).
-	if p, want := jfsLinkPolicyFor(netprofile.ClassMedium, netprofile.ClassMedium), (jfsLinkPolicy{DemandFirst: true, GetTimeout: time.Minute, PutTimeout: time.Minute, IORetries: 10}); p != want {
+	// Medium: upstream deadlines with demand-first and 4 prefetch workers.
+	if p, want := jfsLinkPolicyFor(netprofile.ClassMedium, netprofile.ClassMedium), (jfsLinkPolicy{DemandFirst: true, GetTimeout: time.Minute, PutTimeout: time.Minute, IORetries: 10, HasPrefetchWorkers: true, PrefetchWorkers: 4}); p != want {
 		t.Fatalf("medium policy %+v, want %+v", p, want)
 	}
-	want := jfsLinkPolicy{DemandFirst: true, GetTimeout: 3 * time.Minute, PutTimeout: 5 * time.Minute, IORetries: 2}
+	// Slow: 2m/3m/3 retries, demand-first on, 1 prefetch worker.
+	if p, want := jfsLinkPolicyFor(netprofile.ClassSlow, netprofile.ClassSlow), (jfsLinkPolicy{DemandFirst: true, GetTimeout: 2 * time.Minute, PutTimeout: 3 * time.Minute, IORetries: 3, HasPrefetchWorkers: true, PrefetchWorkers: 1}); p != want {
+		t.Fatalf("slow policy %+v, want %+v", p, want)
+	}
+	// Abroad (Slow/Metered): 3m/5m/2 retries, demand-first on, 0 prefetch workers.
+	want := jfsLinkPolicy{DemandFirst: true, GetTimeout: 3 * time.Minute, PutTimeout: 5 * time.Minute, IORetries: 2, HasPrefetchWorkers: true, PrefetchWorkers: 0}
 	if abroadPolicy != want {
 		t.Fatalf("abroad (far, thin) policy %+v, want %+v", abroadPolicy, want)
 	}
 	t.Setenv("JM_JFS_DEMAND_FIRST", "0")
 	t.Setenv("JM_JFS_OBJECT_TIMEOUTS", "0")
+	t.Setenv("JM_JFS_PREFETCH_WORKERS", "0")
 	if p := jfsLinkPolicyFor(netprofile.ClassMetered, netprofile.ClassMetered); p != jfsLinkUpstream {
 		t.Fatalf("rollback switches ignored: %+v", p)
 	}
@@ -59,15 +64,24 @@ func TestJFSLinkPolicyExchange(t *testing.T) {
 	if err != nil || got != abroadPolicy {
 		t.Fatalf("set: %+v %v", got, err)
 	}
-	if binary.BigEndian.Uint32(sent) != 1106 || binary.BigEndian.Uint32(sent[4:]) != 11 {
+	if binary.BigEndian.Uint32(sent) != 1106 || binary.BigEndian.Uint32(sent[4:]) != 13 {
 		t.Fatalf("header % x", sent[:8])
 	}
-	wantBody := []byte{1, 1, 0, 0x02, 0xbf, 0x20, 0, 0x04, 0x93, 0xe0, 2} // v1, demand, 180000 ms, 300000 ms, 2
+	wantBody := []byte{1, 1 | jfsLinkFlagPrefetchWorkers, 0, 0x02, 0xbf, 0x20, 0, 0x04, 0x93, 0xe0, 2, 0, 0} // v1, demand|prefetch, 180000 ms, 300000 ms, 2, 0 workers
 	if !bytes.Equal(sent[8:], wantBody) {
 		t.Fatalf("body % x, want % x", sent[8:], wantBody)
 	}
-	if _, err := linkPolicyOver(c, nil); err != nil || len(sent) != 9 || sent[8] != 1 {
-		t.Fatalf("query: % x %v", sent, err)
+	fast12 := jfsLinkPolicyFor(netprofile.ClassFast, netprofile.ClassFast)
+	reply = append([]byte{0}, encodeLinkPolicy(fast12)...)
+	gotFast, err := linkPolicyOver(c, &fast12)
+	if err != nil || gotFast != fast12 {
+		t.Fatalf("set fast12: %+v %v", gotFast, err)
+	}
+	if gotFast.PrefetchWorkers != 12 || sent[len(sent)-1] != 12 {
+		t.Fatalf("fast12 wire/decode: %x -> %+v", sent, gotFast)
+	}
+	if _, err := linkPolicyOver(c, nil); err != nil || len(sent) != 10 || sent[8] != 1 || sent[9] != jfsLinkFlagPrefetchWorkers {
+		t.Fatalf("extended query: % x %v", sent, err)
 	}
 	reply = []byte{byte(syscall.ENOTSUP)}
 	if _, err := linkPolicyOver(c, nil); !errors.Is(err, errControlUnsupported) {
@@ -78,9 +92,56 @@ func TestJFSLinkPolicyExchange(t *testing.T) {
 		t.Fatalf("EINVAL to a set: %v", err)
 	}
 	// A juicefs without patch 0027 answers the unknown message with EINVAL
-	// (pkg/vfs/internal.go default); to the bare query that means unsupported.
+	// (pkg/vfs/internal.go default); to the query that means unsupported.
 	if _, err := linkPolicyOver(c, nil); !errors.Is(err, errControlUnsupported) {
 		t.Fatalf("EINVAL to the query: %v, want unsupported", err)
+	}
+}
+
+func TestJFSLinkPolicyPrefetchWorkersBackwardsCompat(t *testing.T) {
+	// Simulate pre-0039 juicefs: rejects 2-byte [1,4] query and 12-byte body
+	// with EINVAL, accepts 1-byte [1] query and 10-byte legacy body.
+	var bodies [][]byte
+	cur := jfsLinkUpstream
+	c := &jfsControl{testExchange: func(msg []byte, maxLen int) ([]byte, error) {
+		body := append([]byte(nil), msg[8:]...)
+		bodies = append(bodies, body)
+		switch len(body) {
+		case 1:
+			return append([]byte{0}, encodeLinkPolicy(cur)...), nil
+		case 11:
+			cur = decodeLinkPolicy(body[1:])
+			return append([]byte{0}, encodeLinkPolicy(cur)...), nil
+		default:
+			return []byte{byte(syscall.EINVAL)}, nil
+		}
+	}}
+
+	// Direct 12-byte set falls back to 10-byte legacy set on EINVAL.
+	fast12 := jfsLinkPolicyFor(netprofile.ClassFast, netprofile.ClassFast)
+	got, err := linkPolicyOver(c, &fast12)
+	if err != nil || got.HasPrefetchWorkers || len(bodies) != 2 {
+		t.Fatalf("12-byte fallback: got=%+v err=%v bodies=%d", got, err, len(bodies))
+	}
+
+	// Follower latches prefetchWorkersUnsupported=true and stops sending bit 4.
+	bodies = nil
+	class := [2]netprofile.LinkClass{netprofile.ClassSlow, netprofile.ClassSlow}
+	f := newLinkFollower(c)
+	f.classes = func() (netprofile.LinkClass, netprofile.LinkClass) { return class[0], class[1] }
+	f.readCompaction = nil
+	t0 := time.Unix(1000, 0)
+	f.tick(t0)
+	if !f.prefetchWorkersUnsupported {
+		t.Fatal("expected prefetchWorkersUnsupported to latch on pre-0039 binary")
+	}
+	firstBodies := len(bodies)
+	class = [2]netprofile.LinkClass{netprofile.ClassFast, netprofile.ClassFast}
+	f.tick(t0.Add(linkFasterHold + 2*linkFollowTick))
+	for i := firstBodies; i < len(bodies); i++ {
+		if len(bodies[i]) == 2 || len(bodies[i]) == 13 {
+			t.Fatalf("follower still sent extended query/set after latching unsupported: body[%d]=%x", i, bodies[i])
+		}
 	}
 }
 
@@ -256,8 +317,8 @@ func TestLinkFollowerStopsOnEINVALFromOldJuiceFS(t *testing.T) {
 	for i := 0; i < 600; i++ {
 		f.tick(t0.Add(time.Duration(i) * linkFollowTick))
 	}
-	if !f.unsupported || sent != 1 {
-		t.Fatalf("unsupported %v after %d messages, want true after 1", f.unsupported, sent)
+	if !f.unsupported || sent != 2 {
+		t.Fatalf("unsupported %v after %d messages, want true after 2 (extended+legacy probe on first tick)", f.unsupported, sent)
 	}
 }
 
@@ -336,5 +397,90 @@ func TestLinkFollowerQuietBeforeJuiceFSAnswers(t *testing.T) {
 	f.tick(t0.Add(linkStartupGrace))
 	if warnings != 1 {
 		t.Fatalf("juicefs never answered: %d warnings after the grace, want 1", warnings)
+	}
+}
+
+func TestLinkFollowerPrefetchWorkersKillSwitchNoSpuriousSets(t *testing.T) {
+	t.Setenv("JM_JFS_PREFETCH_WORKERS", "0")
+	t.Setenv("JM_JFS_DEMAND_FIRST", "")
+	t.Setenv("JM_JFS_OBJECT_TIMEOUTS", "")
+
+	var queries [][]byte
+	var sets int
+	// Patch-0039 server holding 12 prefetch workers; only returns bit 4 when queried with [1, 4].
+	cur := jfsLinkPolicy{GetTimeout: time.Minute, PutTimeout: time.Minute, IORetries: 10}
+	c := &jfsControl{testExchange: func(msg []byte, _ int) ([]byte, error) {
+		body := append([]byte(nil), msg[8:]...)
+		if len(body) <= 2 {
+			queries = append(queries, body)
+			reply := cur
+			if len(body) == 2 && body[1] == jfsLinkFlagPrefetchWorkers {
+				reply.HasPrefetchWorkers = true
+				reply.PrefetchWorkers = 12
+			}
+			return append([]byte{0}, encodeLinkPolicy(reply)...), nil
+		}
+		sets++
+		cur = decodeLinkPolicy(body[1:])
+		return append([]byte{0}, encodeLinkPolicy(cur)...), nil
+	}}
+
+	f := newLinkFollower(c)
+	f.classes = func() (netprofile.LinkClass, netprofile.LinkClass) {
+		return netprofile.ClassFast, netprofile.ClassFast
+	}
+	f.readCompaction = nil
+
+	t0 := time.Unix(1000, 0)
+	for i := 0; i < 5; i++ {
+		f.tick(t0.Add(time.Duration(i) * (linkVerifyPeriod + time.Second)))
+	}
+	if sets != 0 {
+		t.Fatalf("JM_JFS_PREFETCH_WORKERS=0 caused %d spurious sets across verify ticks, want 0", sets)
+	}
+	for i, q := range queries {
+		if !bytes.Equal(q, []byte{jfsLinkPolicyVersion}) {
+			t.Fatalf("query[%d] = %x, want legacy 1-byte [01]", i, q)
+		}
+	}
+}
+
+func TestLinkFollowerCacheSizeZeroLatchesPrefetchWorkers(t *testing.T) {
+	t.Setenv("JM_JFS_PREFETCH_WORKERS", "")
+	t.Setenv("JM_JFS_DEMAND_FIRST", "")
+	t.Setenv("JM_JFS_OBJECT_TIMEOUTS", "")
+
+	var sets int
+	// Simulate --cache-size 0: accepts 12-byte body and returns HasPrefetchWorkers=true, PrefetchWorkers=0.
+	cur := jfsLinkPolicy{GetTimeout: time.Minute, PutTimeout: time.Minute, IORetries: 10, HasPrefetchWorkers: true, PrefetchWorkers: 0}
+	c := &jfsControl{testExchange: func(msg []byte, _ int) ([]byte, error) {
+		body := msg[8:]
+		if len(body) <= 2 {
+			reply := cur
+			if len(body) == 1 {
+				reply.HasPrefetchWorkers, reply.PrefetchWorkers = false, 0
+			}
+			return append([]byte{0}, encodeLinkPolicy(reply)...), nil
+		}
+		sets++
+		p := decodeLinkPolicy(body[1:])
+		p.PrefetchWorkers = 0 // --cache-size 0 keeps prefetcher disabled at 0
+		cur = p
+		return append([]byte{0}, encodeLinkPolicy(cur)...), nil
+	}}
+
+	f := newLinkFollower(c)
+	f.classes = func() (netprofile.LinkClass, netprofile.LinkClass) {
+		return netprofile.ClassFast, netprofile.ClassFast
+	}
+	f.readCompaction = nil
+
+	t0 := time.Unix(1000, 0)
+	for i := 0; i < 10; i++ {
+		f.tick(t0.Add(time.Duration(i) * linkFollowTick))
+	}
+	f.tick(t0.Add(linkVerifyPeriod + 30*time.Second))
+	if !f.prefetchWorkersUnsupported || sets != 1 {
+		t.Fatalf("cache-size 0: unsupported=%v sets=%d, want true after 1 set", f.prefetchWorkersUnsupported, sets)
 	}
 }
