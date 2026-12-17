@@ -90,12 +90,26 @@ func engineHelperLogPath(fuseLog string) string {
 	return filepath.Join(dir, "juicefs-engine.log")
 }
 
+func resolveStartEngineConfigs(cfg ServerConfig, level enginehost.Level) (requestedConfig, fuseReuseConfig ServerConfig, doorRequired bool) {
+	requestedConfig = cfg
+	requestedConfig.EngineLevel = ""
+	fuseReuseConfig = requestedConfig
+	doorRequired = level >= enginehost.LevelReads
+	if doorRequired {
+		fuseReuseConfig.EngineLevel = "reads"
+	}
+	return requestedConfig, fuseReuseConfig, doorRequired
+}
+
 // startEngineShadowLocked starts the helper once per serving lifetime when
 // the level is shadow and no Door is active. If an existing shadow supervisor is
 // running while the level is no longer shadow or a Door is active, it stops it
 // cleanly off-lock. Caller holds globalMu.
 func startEngineShadowLocked(cfg ServerConfig, fuseLog string) {
-	level := engineLevel(cfg)
+	startEngineShadowWithLevelLocked(cfg, engineLevel(cfg), fuseLog)
+}
+
+func startEngineShadowWithLevelLocked(cfg ServerConfig, level enginehost.Level, fuseLog string) {
 	if globalEngine != nil && (level != enginehost.LevelShadow || globalEngineDoor != nil) {
 		stale := globalEngine
 		globalEngine = nil

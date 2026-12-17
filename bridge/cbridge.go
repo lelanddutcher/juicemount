@@ -1169,15 +1169,12 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	}
 	// A retained manager still owns the old mount and its recovery work. A
 	// new configuration cannot redirect that ownership to another path.
-	requestedConfig := cfg
-	// Preserve whether the configuration requires a Door (>= LevelReads) for
-	// FUSE reuse checks, while keeping non-Door levels (fuse <-> shadow) compatible.
-	doorRequired := engineLevel(cfg) >= enginehost.LevelReads
-	if doorRequired {
-		requestedConfig.EngineLevel = "reads"
-	} else {
-		requestedConfig.EngineLevel = ""
-	}
+	// Keep EngineLevel cleared in requestedConfig so serving-desired.json,
+	// launchd crash recovery, and ownerMode servingConfigDigest stay invariant.
+	// fuseReuseConfig preserves whether a Door (>= LevelReads) is required for
+	// in-process FUSE manager reuse checks.
+	level := engineLevel(cfg)
+	requestedConfig, fuseReuseConfig, doorRequired := resolveStartEngineConfigs(cfg, level)
 	ownerMode, scopeErr := selectedOwnerMode()
 	if scopeErr != nil {
 		return C.CString("error: " + scopeErr.Error())
@@ -1186,7 +1183,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	var ownerReceipt volumeOwnerReceipt
 	logicalRedisURL := cfg.RedisURL // immutable selector before debug/Link proxy rewrites
 	if globalFUSE != nil {
-		if globalFUSEConfig == nil || *globalFUSEConfig != requestedConfig || (globalEngineDoor != nil) != doorRequired {
+		if globalFUSEConfig == nil || *globalFUSEConfig != fuseReuseConfig || (globalEngineDoor != nil) != doorRequired {
 			return C.CString("error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted")
 		}
 		if !globalFUSE.CanReuse(globalFUSEPath, globalRedisURL) {
@@ -1622,7 +1619,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			ps.Close()
 		}
 		var door *enginehost.Door
-		if engineLevel(cfg) >= enginehost.LevelReads {
+		if doorRequired {
 			door = prepareEngineDoor(cfg)
 		}
 		fm, err := health.NewGenerationFUSEManager(health.FUSEConfig{
@@ -1695,7 +1692,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		globalFUSE = fm
 		globalEngineDoor = door
 		globalFUSEBinary = cfg.JuiceFSBin
-		globalFUSEConfig = &requestedConfig
+		globalFUSEConfig = &fuseReuseConfig
 		if !backendUp {
 			jmlog.Warn("deferred FUSE mount — backend unreachable at startup; the watchdog will mount it once the backend returns",
 				"path", physicalFUSEPath)
@@ -2173,7 +2170,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 
 	// NFS server
 	var srv *jmnfs.Server
-	if level := engineLevel(cfg); !ownerMode && level >= enginehost.LevelReads && cfg.FUSEPath != "" {
+	if !ownerMode && doorRequired && cfg.FUSEPath != "" {
 		hybrid := jmnfs.NewHybridEngine(
 			jmnfs.NewFUSEEngine(cfg.FUSEPath),
 			globalEngineDoor,
@@ -3081,7 +3078,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	})
 
 	// Engine-direct step 1: an idle helper beside FUSE when the level says so.
-	startEngineShadowLocked(cfg, privatePaths.FUSELog)
+	startEngineShadowWithLevelLocked(cfg, level, privatePaths.FUSELog)
 
 	// A2 — kick off the post-mount self-test in the background so it doesn't
 	// block the Swift Start completion handler (a slow probe shouldn't gate

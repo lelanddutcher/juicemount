@@ -285,3 +285,66 @@ func TestBridgeReuseAndShadowDoorMutualExclusion(t *testing.T) {
 		t.Fatal("startEngineShadowLocked kept shadow supervisor alive when level switched to fuse")
 	}
 }
+
+func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T) {
+	t.Setenv("JM_APP_ISOLATION", "")
+	t.Setenv("JM_APP_ISOLATION_ROOT", "")
+	_ = os.Unsetenv("JM_APP_ISOLATION")
+	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
+
+	base := ServerConfig{
+		FUSEPath:     "/tmp/jm-recovery-fuse",
+		DBPath:       filepath.Join(t.TempDir(), "metadata.db"),
+		RedisURL:     "redis://127.0.0.1:6379/1",
+		MetricsAddr:  "127.0.0.1:0",
+		ListenAddr:   "127.0.0.1:0",
+		LogFile:      filepath.Join(t.TempDir(), "missing", "dir", "recovery.log"),
+		EngineLevel:  "",
+	}
+	basePersist := persistableServerConfig(base)
+	baseDigest, err := servingConfigDigest(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		level        string
+		wantDoor     bool
+		wantReuseLvl string
+	}{
+		{"", false, ""},
+		{"fuse", false, ""},
+		{"shadow", false, ""},
+		{"reads", true, "reads"},
+		{"control", true, "reads"},
+	} {
+		cfg := base
+		cfg.EngineLevel = tc.level
+		reqCfg, reuseCfg, doorReq := resolveStartEngineConfigs(cfg, engineLevel(cfg))
+		if doorReq != tc.wantDoor || reuseCfg.EngineLevel != tc.wantReuseLvl {
+			t.Fatalf("level %q: doorReq=%v reuseLvl=%q, want (%v, %q)", tc.level, doorReq, reuseCfg.EngineLevel, tc.wantDoor, tc.wantReuseLvl)
+		}
+		if reqCfg.EngineLevel != "" || persistableServerConfig(reqCfg) != basePersist {
+			t.Fatalf("level %q shifted persistableServerConfig(requestedConfig): %+v", tc.level, reqCfg)
+		}
+		digest, err := servingConfigDigest(reqCfg)
+		if err != nil || digest != baseDigest {
+			t.Fatalf("level %q shifted servingConfigDigest: %q vs %q (err=%v)", tc.level, digest, baseDigest, err)
+		}
+	}
+
+	// Verify launchd crash recovery under JM_ENGINE=reads/control does not reject
+	// the saved servingDesiredRecord with "recovery requested configuration changed".
+	for _, envLvl := range []string{"reads", "control"} {
+		t.Setenv("JM_ENGINE", envLvl)
+		reqCfg, _, _ := resolveStartEngineConfigs(base, engineLevel(base))
+		rec := servingDesiredRecord{
+			Revision: 1,
+			Config:   persistableServerConfig(reqCfg),
+		}
+		err := startServingRecoverySerialized(rec)
+		if err == nil || strings.Contains(err.Error(), "recovery requested configuration changed") {
+			t.Fatalf("JM_ENGINE=%s launchd recovery rejected saved record: %v", envLvl, err)
+		}
+	}
+}
