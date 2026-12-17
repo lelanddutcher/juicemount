@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.5.2 — 2026-12-17 (build 42)
+
+### Highlights
+
+- **Mac app & read-path reliability:** Go 1.26.12 toolchain, Finder volume display-name fix, parallel `ClassFast`/`ClassMedium` readahead with `(ino, blockIdx)` deduplication and `1 MiB` subread tuning, canonical `internal/serve` engine wiring, monotonic `release/builds.tsv` build ledger, and fail-closed `JMRequireIsolation` for isolated acceptance runs.
+- **Server hardening (S1–S5):** Automatic 6-hour `--backup-meta` schedules, Redis OOM `-900` protection, loopback-only MinIO console default (`127.0.0.1:30152`, reachable via SSH tunnel), disaster-recovery guide (`server/RESTORE.md`), optional MinIO bucket versioning (`JM_OBJ_VERSIONING`), 38 pinned `juicefarm` Lua SHAs, Redis `run_id` crash fence, `keyd.sh --revoke`, atomic file helpers, and `juicemount-setup.sh --upgrade` with 0.5.0 ACL refusal, downgrade guard, and fail-closed automatic rollback.
+- **Agent-friendly setup:** Added turnkey setup skill (`skills/juicemount-setup/SKILL.md`) and guide (`docs/agent-setup.md`) so an AI coding agent can install, verify, and upgrade a NAS + Mac setup safely.
+- **Engine-direct foundation (off by default, bundled JuiceFS `-jm28`):** Built the engine-direct wire protocol (Steps 1–6: zero-copy reads, `OpPrefetch`, dynamic `1106 PrefetchWorkers`, `OpControl` 1101–1107, metadata/write RPCs, standalone `jm-engine --jm-direct`), `nfs.readHandlePool`, `nfs.HybridEngine`, `nfs.MetaEngine`, `nfs.WriteEngine`, and standalone `nfs.DirectEngine`. Default runtime remains `JM_ENGINE=fuse`.
+
 ### App
 
 - Engine-direct, step 1 (off by default). The app can start the bundled
