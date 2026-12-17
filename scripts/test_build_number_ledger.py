@@ -64,7 +64,9 @@ class BuildNumberLedger(unittest.TestCase):
                 self.assertIn("never reused", result.stdout)
 
     def test_next_number_passes_the_ledger_check(self):
-        result = self.run_build(41)
+        rows = [line.split("\t") for line in LEDGER.read_text().splitlines()[1:]]
+        next_build = max(int(r[0]) for r in rows) + 1
+        result = self.run_build(next_build)
         self.assertNotIn("release/builds.tsv", result.stdout)
         self.assertNotIn("never reused", result.stdout)
         # It got past the ledger and stopped at the next gate (no PlistBuddy here).
