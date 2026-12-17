@@ -30,6 +30,7 @@ type HybridEngine struct {
 	fuse            *FUSEEngine
 	door            hybridDoor
 	controlOverDoor bool
+	metaOverDoor    bool
 	cancelDoorWatch func()
 	closed          atomic.Bool
 	// epoch grows by one on every door or FUSE epoch change (the door's own
@@ -57,6 +58,11 @@ type hybridClient interface {
 	Prefetch(ctx context.Context, ino, off uint64, length uint32) error
 	GetAttr(ino uint64, timeout time.Duration) (wire.Attr, error)
 	Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, error)
+	SupportsMeta() bool
+	Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error)
+	ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, error)
+	Readlink(ctx context.Context, ino uint64) (string, error)
+	StatFS(ctx context.Context) (wire.StatFSReply, error)
 }
 
 type realDoor struct{ *enginehost.Door }
@@ -75,6 +81,11 @@ type HybridEngineOption func(*HybridEngine)
 // over the engine door when the peer speaks protocol 1.2+.
 func WithControlOverDoor(enabled bool) HybridEngineOption {
 	return func(e *HybridEngine) { e.controlOverDoor = enabled }
+}
+
+// WithMetaOverDoor routes the MetaEngine ops over the door when the peer speaks 1.3+ meta.
+func WithMetaOverDoor(enabled bool) HybridEngineOption {
+	return func(e *HybridEngine) { e.metaOverDoor = enabled }
 }
 
 // NewHybridEngine returns the engine over fuse and door (nil door: reads
@@ -175,15 +186,33 @@ func (e *HybridEngine) client() hybridClient {
 	return nil
 }
 
+// metaClient: the door's client when meta over the door is on and it speaks meta.
+func (e *HybridEngine) metaClient() hybridClient {
+	if e.metaOverDoor && e.door != nil {
+		if cl := e.door.Client(); cl != nil && cl.SupportsMeta() {
+			return cl
+		}
+	}
+	return nil
+}
+
 func (e *HybridEngine) Caps() EngineCaps {
-	if cl := e.client(); cl != nil {
+	var cl hybridClient
+	if e.door != nil {
+		cl = e.door.Client()
+	}
+	meta := e.metaOverDoor && cl != nil && cl.SupportsMeta()
+	if cl != nil && cl.SupportsReads() {
 		return EngineCaps{
 			SupportsDirectPrefetch: true,
 			SupportsControlRPC:     e.controlOverDoor && cl.SupportsControl(),
+			SupportsMetaRPC:        meta,
 			ReadLaneWidth:          32,
 		}
 	}
-	return e.fuse.Caps()
+	c := e.fuse.Caps()
+	c.SupportsMetaRPC = meta
+	return c
 }
 
 func (e *HybridEngine) Identity(ctx context.Context) (EngineIdentity, error) {
