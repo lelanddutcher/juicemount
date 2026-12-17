@@ -177,6 +177,9 @@ func (p *readHandlePool) acquire(ref NodeRef) (*readHandleLease, error) {
 }
 
 func (p *readHandlePool) acquireCtx(ctx context.Context, ref NodeRef) (*readHandleLease, error) {
+	if p == nil || p.eng == nil {
+		return nil, os.ErrInvalid
+	}
 	if syntheticInode(ref.Ino) {
 		return nil, syscall.EINVAL
 	}
@@ -210,10 +213,11 @@ func (p *readHandlePool) acquireCtx(ctx context.Context, ref NodeRef) (*readHand
 				return nil, ctx.Err()
 			case <-lead.done:
 				if lead.err != nil && !lead.poisoned {
-					if !errors.Is(lead.err, fs.ErrNotExist) && !errors.Is(lead.err, context.Canceled) && !errors.Is(lead.err, context.DeadlineExceeded) {
-						return nil, lead.err
+					if lead.rel != rel || errors.Is(lead.err, fs.ErrNotExist) || errors.Is(lead.err, context.Canceled) || errors.Is(lead.err, context.DeadlineExceeded) {
+						ownOpen = true
+						continue
 					}
-					ownOpen = true
+					return nil, lead.err
 				}
 				continue
 			}
@@ -241,6 +245,7 @@ func (p *readHandlePool) openLocked(ctx context.Context, ref NodeRef, rel string
 	}
 	p.mu.Unlock()
 	h, attr, err := p.eng.OpenRead(ctx, ref)
+	bindRel := rel != "" && (ref.Ino == 0 || p.eng.Caps().UsesFUSE)
 	var toClose []ReadHandle
 	p.mu.Lock()
 	delete(p.activeFlights, fl)
@@ -265,7 +270,12 @@ func (p *readHandlePool) openLocked(ctx context.Context, ref NodeRef, rel string
 	}
 	ino := h.Ino()
 	if ino == 0 {
-		ino = max(attr.Ino, ref.Ino)
+		ino = attr.Ino
+	}
+	if ino == 0 {
+		close(fl.done)
+		p.mu.Unlock()
+		return newUnpooledLease(h), nil
 	}
 	p.lastEpoch, now = max(p.lastEpoch, h.Epoch()), p.nowFn()
 	var lease *readHandleLease
@@ -279,7 +289,9 @@ func (p *readHandlePool) openLocked(ctx context.Context, ref NodeRef, rel string
 		p.entries[ino], p.touched[ino] = e, now
 		lease = &readHandleLease{pool: p, entry: e, h: h}
 	}
-	p.bindRelLocked(lease.entry, rel)
+	if bindRel {
+		p.bindRelLocked(lease.entry, rel)
+	}
 	p.evictLRULocked(&toClose)
 	close(fl.done)
 	p.mu.Unlock()
@@ -384,7 +396,7 @@ func (p *readHandlePool) invalidateInode(ino uint64) (closed, marked int) {
 	p.mu.Lock()
 	e := p.entries[ino]
 	for fl := range p.activeFlights {
-		if fl.ino == ino || (fl.ino == 0 && e != nil && e.rels[fl.rel]) {
+		if fl.ino == ino || fl.ino == 0 {
 			fl.poisoned = true
 		}
 	}
@@ -395,7 +407,7 @@ func (p *readHandlePool) invalidateInode(ino uint64) (closed, marked int) {
 }
 
 func (p *readHandlePool) renamePath(oldRel, newRel string) {
-	if oldRel, newRel = normRel(oldRel), normRel(newRel); oldRel == "" || newRel == "" || oldRel == newRel {
+	if oldRel, newRel = normRel(oldRel), normRel(newRel); p == nil || oldRel == "" || newRel == "" || oldRel == newRel {
 		return
 	}
 	type relMove struct {
@@ -427,6 +439,9 @@ func (p *readHandlePool) renamePath(oldRel, newRel string) {
 func (p *readHandlePool) FlushStale() (closed, marked int) { return p.FlushStaleBefore(0) }
 
 func (p *readHandlePool) FlushStaleBefore(beforeEpoch uint64) (closed, marked int) {
+	if p == nil {
+		return 0, 0
+	}
 	var toClose []ReadHandle
 	p.mu.Lock()
 	p.minValidEpoch = max(p.minValidEpoch, beforeEpoch)
@@ -468,7 +483,7 @@ func (p *readHandlePool) hasEntryInoLocked(ino uint64, needRefs bool) bool {
 }
 
 func (p *readHandlePool) HasOpenInode(ino uint64) bool {
-	if ino == 0 {
+	if p == nil || ino == 0 {
 		return false
 	}
 	p.mu.Lock()
@@ -493,6 +508,9 @@ func (p *readHandlePool) RecentlyOpened(ino uint64, within time.Duration) bool {
 }
 
 func (p *readHandlePool) Stats() readPoolStats {
+	if p == nil {
+		return readPoolStats{}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	inUse := len(p.unmapped)

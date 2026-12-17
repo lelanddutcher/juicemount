@@ -38,6 +38,7 @@ func (h *poolMockHandle) Close() error {
 
 type poolMockEngine struct {
 	mu        sync.Mutex
+	caps      EngineCaps
 	epoch     uint64
 	listeners []func(uint64)
 	openFn    func(ctx context.Context, ref NodeRef, seq int) (ReadHandle, EngineAttr, error)
@@ -48,10 +49,13 @@ type poolMockEngine struct {
 }
 
 func newPoolMockEngine() *poolMockEngine {
-	return &poolMockEngine{byPath: make(map[string]uint64)}
+	return &poolMockEngine{
+		caps:   EngineCaps{UsesFUSE: true, ReadLaneWidth: 4},
+		byPath: make(map[string]uint64),
+	}
 }
 
-func (e *poolMockEngine) Caps() EngineCaps { return EngineCaps{ReadLaneWidth: 4} }
+func (e *poolMockEngine) Caps() EngineCaps { return e.caps }
 func (e *poolMockEngine) Identity(context.Context) (EngineIdentity, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1033,4 +1037,254 @@ func TestReadPoolConcurrentStressRace(t *testing.T) {
 	if s := p.Stats(); s.cached != 0 || s.unmapped != 0 || s.inUse != 0 || s.inFlight != 0 {
 		t.Fatalf("leaks after stress+Stop: %+v", s)
 	}
+}
+
+// H1: invalidateInode(ino) must poison in-flight path-only (fl.ino == 0) opens even when uncached.
+func TestReadPoolInvalidateInodePoisonsInFlightPathOnlyOpen(t *testing.T) {
+	eng := newPoolMockEngine()
+	gate := make(chan struct{})
+	hPre := &poolMockHandle{ino: 5, epoch: 0}
+	hFresh := &poolMockHandle{ino: 5, epoch: 0}
+
+	eng.openFn = func(ctx context.Context, ref NodeRef, seq int) (ReadHandle, EngineAttr, error) {
+		if seq == 1 {
+			<-gate
+			return hPre, EngineAttr{Ino: 5}, nil
+		}
+		return hFresh, EngineAttr{Ino: 5}, nil
+	}
+
+	p := newReadHandlePool(eng, 16, time.Minute)
+	defer p.Stop()
+
+	res1 := make(chan *readHandleLease, 1)
+	go func() {
+		l, err := p.acquire(NodeRef{RelPath: "a"})
+		if err != nil {
+			t.Errorf("acquire(a): %v", err)
+		}
+		res1 <- l
+	}()
+	waitPoolFlights(t, p, 1)
+
+	// Inode 5 is not cached yet, so invalidateInode(5) must still poison the fl.ino==0 flight.
+	if c, m := p.invalidateInode(5); c != 0 || m != 0 {
+		t.Fatalf("invalidateInode(5) = (%d,%d), want (0,0)", c, m)
+	}
+
+	close(gate)
+	l1 := <-res1
+	if s := p.Stats(); s.cached != 0 {
+		t.Fatalf("poisoned fl.ino==0 flight entered pool: stats=%+v", s)
+	}
+	l1.Release()
+	if hPre.closes.Load() != 1 {
+		t.Fatalf("poisoned unpooled handle closes = %d, want 1", hPre.closes.Load())
+	}
+
+	l2, err := p.acquire(NodeRef{Ino: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l2.Handle() != hFresh || eng.opens.Load() != 2 {
+		t.Fatalf("expected fresh open hFresh (opens=%d)", eng.opens.Load())
+	}
+	l2.Release()
+}
+
+// M1: Joiner with a different rel must retry on its own instead of inheriting leader's ESTALE/EINVAL.
+func TestReadPoolJoinerDifferentRelDoesNotInheritESTALE(t *testing.T) {
+	t.Run("different_rel_retries_and_succeeds", func(t *testing.T) {
+		eng := newPoolMockEngine()
+		gate := make(chan struct{})
+		eng.openFn = func(ctx context.Context, ref NodeRef, seq int) (ReadHandle, EngineAttr, error) {
+			if ref.RelPath == "old" {
+				<-gate
+				return nil, EngineAttr{}, syscall.ESTALE
+			}
+			return &poolMockHandle{ino: 5, epoch: 0}, EngineAttr{Ino: 5}, nil
+		}
+
+		p := newReadHandlePool(eng, 16, time.Minute)
+		defer p.Stop()
+
+		leadErr := make(chan error, 1)
+		go func() {
+			_, err := p.acquire(NodeRef{Ino: 5, RelPath: "old"})
+			leadErr <- err
+		}()
+		waitPoolFlights(t, p, 1)
+
+		type joinRes struct {
+			l   *readHandleLease
+			err error
+		}
+		joinCh := make(chan joinRes, 1)
+		go func() {
+			l, err := p.acquire(NodeRef{Ino: 5, RelPath: "new"})
+			joinCh <- joinRes{l, err}
+		}()
+		waitPoolJoiners(t, p, flightKey{ino: 5}, 1)
+
+		close(gate)
+		if err := <-leadErr; !errors.Is(err, syscall.ESTALE) {
+			t.Fatalf("leader err = %v, want ESTALE", err)
+		}
+		jr := <-joinCh
+		if jr.err != nil || jr.l == nil || jr.l.Ino() != 5 {
+			t.Fatalf("joiner with different rel failed: (%v, %v)", jr.l, jr.err)
+		}
+		jr.l.Release()
+		if eng.opens.Load() != 2 {
+			t.Fatalf("OpenRead calls = %d, want 2", eng.opens.Load())
+		}
+	})
+
+	t.Run("same_rel_inherits_ESTALE", func(t *testing.T) {
+		eng := newPoolMockEngine()
+		gate := make(chan struct{})
+		eng.openFn = func(ctx context.Context, ref NodeRef, seq int) (ReadHandle, EngineAttr, error) {
+			<-gate
+			return nil, EngineAttr{}, syscall.ESTALE
+		}
+
+		p := newReadHandlePool(eng, 16, time.Minute)
+		defer p.Stop()
+
+		errs := make(chan error, 2)
+		go func() {
+			_, err := p.acquire(NodeRef{Ino: 5, RelPath: "old"})
+			errs <- err
+		}()
+		waitPoolFlights(t, p, 1)
+		go func() {
+			_, err := p.acquire(NodeRef{Ino: 5, RelPath: "old"})
+			errs <- err
+		}()
+		waitPoolJoiners(t, p, flightKey{ino: 5}, 1)
+
+		close(gate)
+		for i := 0; i < 2; i++ {
+			if err := <-errs; !errors.Is(err, syscall.ESTALE) {
+				t.Fatalf("caller %d err = %v, want ESTALE", i, err)
+			}
+		}
+		if eng.opens.Load() != 1 {
+			t.Fatalf("OpenRead calls = %d, want 1", eng.opens.Load())
+		}
+	})
+}
+
+// L1: Never cache ino == 0 in p.entries[0]; return an unpooled owning lease.
+func TestReadPoolNeverCachesInoZero(t *testing.T) {
+	eng := newPoolMockEngine()
+	var handles []*poolMockHandle
+	eng.openFn = func(ctx context.Context, ref NodeRef, seq int) (ReadHandle, EngineAttr, error) {
+		h := &poolMockHandle{ino: 0, epoch: 0}
+		handles = append(handles, h)
+		return h, EngineAttr{Ino: 0}, nil
+	}
+
+	p := newReadHandlePool(eng, 16, time.Minute)
+	defer p.Stop()
+
+	l1, err := p.acquire(NodeRef{RelPath: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := p.Stats(); s.cached != 0 {
+		t.Fatalf("ino==0 cached in pool: stats=%+v", s)
+	}
+	p.mu.Lock()
+	hasZero := p.entries[0] != nil
+	p.mu.Unlock()
+	if hasZero {
+		t.Fatal("p.entries[0] must never be populated")
+	}
+	l1.Release()
+	if handles[0].closes.Load() != 1 {
+		t.Fatalf("unpooled ino==0 handle not closed on Release: %d", handles[0].closes.Load())
+	}
+
+	l2, err := p.acquire(NodeRef{RelPath: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2.Release()
+	if eng.opens.Load() != 2 || handles[1].closes.Load() != 1 {
+		t.Fatalf("second acquire({RelPath:\"\"}) reused cached entry[0]: opens=%d closes=%d", eng.opens.Load(), handles[1].closes.Load())
+	}
+}
+
+// L2: Non-FUSE engines (Caps().UsesFUSE == false) must not bind p.byRel on ref.Ino != 0 misses.
+func TestReadPoolNonFUSEEngineDoesNotBindByRelOnInodeMiss(t *testing.T) {
+	eng := newPoolMockEngine()
+	eng.caps.UsesFUSE = false
+	eng.openFn = func(ctx context.Context, ref NodeRef, seq int) (ReadHandle, EngineAttr, error) {
+		if ref.Ino != 0 {
+			return &poolMockHandle{ino: ref.Ino, epoch: 0}, EngineAttr{Ino: ref.Ino}, nil
+		}
+		return &poolMockHandle{ino: 20, epoch: 0}, EngineAttr{Ino: 20}, nil
+	}
+
+	p := newReadHandlePool(eng, 16, time.Minute)
+	defer p.Stop()
+
+	l1, err := p.acquire(NodeRef{Ino: 10, RelPath: "old"})
+	if err != nil || l1.Ino() != 10 {
+		t.Fatalf("acquire(10, old) = (%v, %v)", l1, err)
+	}
+	l1.Release()
+
+	p.mu.Lock()
+	bound := p.byRel["old"]
+	p.mu.Unlock()
+	if bound != nil || p.HasOpenRefs("old") {
+		t.Fatalf("non-FUSE engine bound byRel[old] = %+v on Ino!=0 miss", bound)
+	}
+
+	// An Ino == 0 open STILL binds byRel["old"] to the resolved inode (20).
+	l2, err := p.acquire(NodeRef{Ino: 0, RelPath: "old"})
+	if err != nil || l2.Ino() != 20 {
+		t.Fatalf("acquire(0, old) = (%v, %v), want ino=20", l2, err)
+	}
+	l2.Release()
+
+	p.mu.Lock()
+	boundAfter := p.byRel["old"]
+	p.mu.Unlock()
+	if boundAfter == nil || boundAfter.ino != 20 {
+		t.Fatalf("Ino==0 open did not bind byRel[old] -> 20: %+v", boundAfter)
+	}
+}
+
+// L3: Nil *readHandlePool receivers must be safe across all methods.
+func TestReadPoolNilSafety(t *testing.T) {
+	var nilPool *readHandlePool
+	if l, err := nilPool.acquire(NodeRef{Ino: 1}); l != nil || !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("nil.acquire = (%v, %v)", l, err)
+	}
+	if l, err := nilPool.acquireCtx(context.Background(), NodeRef{Ino: 1}); l != nil || !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("nil.acquireCtx = (%v, %v)", l, err)
+	}
+	if c, m := nilPool.invalidatePath("a", true); c != 0 || m != 0 {
+		t.Fatalf("nil.invalidatePath = (%d,%d)", c, m)
+	}
+	if c, m := nilPool.invalidateInode(1); c != 0 || m != 0 {
+		t.Fatalf("nil.invalidateInode = (%d,%d)", c, m)
+	}
+	nilPool.renamePath("a", "b")
+	if c, m := nilPool.FlushStale(); c != 0 || m != 0 {
+		t.Fatalf("nil.FlushStale = (%d,%d)", c, m)
+	}
+	if c, m := nilPool.FlushStaleBefore(1); c != 0 || m != 0 {
+		t.Fatalf("nil.FlushStaleBefore = (%d,%d)", c, m)
+	}
+	if nilPool.HasOpenRefs("a") || nilPool.HasOpenInode(1) || nilPool.RecentlyOpened(1, time.Second) {
+		t.Fatal("nil pool reported open/recent state")
+	}
+	if s := nilPool.Stats(); s != (readPoolStats{}) {
+		t.Fatalf("nil.Stats = %+v", s)
+	}
+	nilPool.Stop()
 }
