@@ -32,6 +32,9 @@ func TestParseLevelWiredReadsAndControl(t *testing.T) {
 		}
 	}
 
+	if got, err := ParseLevelWithWrites("writes"); err != nil || got != LevelWrites {
+		t.Fatalf("ParseLevelWithWrites(\"writes\") = %v, %v; want LevelWrites", got, err)
+	}
 	if got, err := ParseLevelWithMeta("meta"); err != nil || got != LevelMeta {
 		t.Fatalf("ParseLevelWithMeta(\"meta\") = %v, %v; want LevelMeta", got, err)
 	}

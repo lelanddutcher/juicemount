@@ -17,11 +17,12 @@
 //
 //	status u32 (0 or an errno of this host) | flags u16 | reserved u16 | body_len u32
 //
-// Bodies are JSON, except OpRead, OpPrefetch, and OpControl: OpRead and
-// OpPrefetch request bodies are fixed-size binary (ReadArgs, PrefetchArgs),
-// and OpControl is [cmd u32 BE][payload]. The OpRead reply body is the raw
-// file bytes; OpPrefetch reply is empty (step 2, protocol 1.1); OpControl
-// reply body is the raw control response bytes (step 3, protocol 1.2).
+// Bodies are JSON, except OpRead, OpPrefetch, OpControl, and OpWrite: OpRead
+// and OpPrefetch request bodies are fixed-size binary (ReadArgs, PrefetchArgs),
+// OpControl is [cmd u32 BE][payload], and OpWrite is [fh u64 BE][offset u64 BE][data]
+// with a 4-byte [written u32 BE] reply (step 5, protocol 1.4). The OpRead reply
+// body is the raw file bytes; OpPrefetch reply is empty (step 2, protocol 1.1);
+// OpControl reply body is the raw control response bytes (step 3, protocol 1.2).
 package wire
 
 import (
@@ -36,8 +37,8 @@ import (
 // Protocol version. A different major is refused by both sides.
 const (
 	ProtoMajor = 1
-	// ProtoMinor 3 (step 4): metadata (OpLookup, OpReadDir, OpReadlink, OpStatFS).
-	ProtoMinor = 3
+	// ProtoMinor 4 (step 5): write and namespace mutation RPCs (15..24).
+	ProtoMinor = 4
 )
 
 const (
@@ -45,6 +46,8 @@ const (
 	ReplyHeaderLen   = 12
 	// MaxRequestBody bounds a request body. Step 1 requests are tiny.
 	MaxRequestBody = 64 << 10
+	// MaxBulkControlBody bounds an OpControl request on ClassBulk (e.g., 1104 JMCreateFiles).
+	MaxBulkControlBody = 4 << 20
 	// MaxReplyBody bounds a reply body (stats carries the metrics text).
 	MaxReplyBody = 8 << 20
 	// MaxStartMessage bounds the start message on the private pipe.
@@ -53,6 +56,12 @@ const (
 	MaxReadLength = 4 << 20
 	// MaxPrefetchLength bounds one OpPrefetch range.
 	MaxPrefetchLength = 64 << 20
+	// WriteHeaderLen is the 16-byte binary header of OpWrite: [fh u64 BE][offset u64 BE].
+	WriteHeaderLen = 16
+	// MaxWriteChunk bounds the raw data payload of one OpWrite request (1 MiB).
+	MaxWriteChunk = 1 << 20
+	// WriteReplyLen is the 4-byte big-endian uint32 reply of OpWrite (bytes written).
+	WriteReplyLen = 4
 )
 
 // Op is one engine operation.
@@ -73,6 +82,16 @@ const (
 	OpReadDir  Op = 12 // step 4, ClassMeta
 	OpReadlink Op = 13 // step 4, ClassMeta
 	OpStatFS   Op = 14 // step 4, ClassMeta
+	OpMkdir    Op = 15 // step 5, ClassMeta
+	OpUnlink   Op = 16 // step 5, ClassMeta
+	OpRmdir    Op = 17 // step 5, ClassMeta
+	OpRename   Op = 18 // step 5, ClassMeta
+	OpSetAttr  Op = 19 // step 5, ClassMeta
+	OpSymlink  Op = 20 // step 5, ClassMeta
+	OpLink     Op = 21 // step 5, ClassMeta
+	OpCreate   Op = 22 // step 5, ClassWrite
+	OpWrite    Op = 23 // step 5, ClassWrite
+	OpFsync    Op = 24 // step 5, ClassWrite
 )
 
 // String names an operation for logs and the hello's list.
@@ -106,6 +125,26 @@ func (o Op) String() string {
 		return "readlink"
 	case OpStatFS:
 		return "statfs"
+	case OpMkdir:
+		return "mkdir"
+	case OpUnlink:
+		return "unlink"
+	case OpRmdir:
+		return "rmdir"
+	case OpRename:
+		return "rename"
+	case OpSetAttr:
+		return "setattr"
+	case OpSymlink:
+		return "symlink"
+	case OpLink:
+		return "link"
+	case OpCreate:
+		return "create"
+	case OpWrite:
+		return "write"
+	case OpFsync:
+		return "fsync"
 	}
 	return fmt.Sprintf("op%d", uint16(o))
 }
@@ -141,10 +180,32 @@ type Reply struct {
 // ErrTooLarge is returned for a body over the bound.
 var ErrTooLarge = errors.New("engine wire: body too large")
 
-// WriteRequest writes one request in a single write.
+func maxRequestBodyForReq(op Op, class Class) int {
+	if op == OpWrite {
+		return WriteHeaderLen + MaxWriteChunk
+	}
+	if op == OpControl && class == ClassBulk {
+		return MaxBulkControlBody
+	}
+	return MaxRequestBody
+}
+
+// WriteRequest writes one request. Large bodies (OpWrite, bulk OpControl) go
+// out with the header in one vectored write, without copying the payload.
 func WriteRequest(w io.Writer, r Request) error {
-	if len(r.Body) > MaxRequestBody {
+	if len(r.Body) > maxRequestBodyForReq(r.Op, r.Class) {
 		return ErrTooLarge
+	}
+	if len(r.Body) > 64<<10 {
+		var h [RequestHeaderLen]byte
+		binary.BigEndian.PutUint16(h[0:], uint16(r.Op))
+		h[2] = byte(r.Class)
+		h[3] = r.Flags
+		binary.BigEndian.PutUint32(h[4:], r.DeadlineMs)
+		binary.BigEndian.PutUint32(h[8:], uint32(len(r.Body)))
+		bufs := net.Buffers{h[:], r.Body}
+		_, err := bufs.WriteTo(w)
+		return err
 	}
 	buf := make([]byte, RequestHeaderLen+len(r.Body))
 	binary.BigEndian.PutUint16(buf[0:], uint16(r.Op))
@@ -163,13 +224,16 @@ func ReadRequest(rd io.Reader) (Request, error) {
 	if _, err := io.ReadFull(rd, h[:]); err != nil {
 		return Request{}, err
 	}
+	op := Op(binary.BigEndian.Uint16(h[0:]))
+	class := Class(h[2])
 	n := binary.BigEndian.Uint32(h[8:])
-	if n > MaxRequestBody {
+	maxLen := maxRequestBodyForReq(op, class)
+	if int(n) > maxLen || n > uint32(maxLen) {
 		return Request{}, ErrTooLarge
 	}
 	r := Request{
-		Op:         Op(binary.BigEndian.Uint16(h[0:])),
-		Class:      Class(h[2]),
+		Op:         op,
+		Class:      class,
 		Flags:      h[3],
 		DeadlineMs: binary.BigEndian.Uint32(h[4:]),
 	}
@@ -342,12 +406,11 @@ type GetAttrRequest struct {
 	Inode uint64 `json:"inode"`
 }
 
-// OpenRequest is the body of OpOpen: open one file by inode. Flags must be
-// a read-only open (O_RDONLY, optionally with harmless flags); anything that
-// writes, creates, truncates or appends is refused.
+// OpenRequest is the body of OpOpen: open one file by inode. Flags uses portable
+// wire OpenFlag* bits (0 = read-only O_RDONLY).
 type OpenRequest struct {
 	Inode uint64 `json:"inode"`
-	Flags uint32 `json:"flags"`
+	Flags uint32 `json:"flags,omitempty"`
 }
 
 // OpenReply is the body of the answer to OpOpen. Handle is valid only on
@@ -529,4 +592,136 @@ type StatFSReply struct {
 	Avail  uint64 `json:"avail"`
 	IUsed  uint64 `json:"iused"`
 	IAvail uint64 `json:"iavail"`
+}
+
+// Portable open, create, rename, and setattr wire flags (OS-independent).
+const (
+	OpenFlagWrite uint32 = 1 << 0 // open existing file O_RDWR
+	OpenFlagTrunc uint32 = 1 << 1 // O_TRUNC with OpenFlagWrite
+
+	CreateFlagExcl  uint32 = 1 << 0 // O_EXCL
+	CreateFlagTrunc uint32 = 1 << 1 // O_TRUNC
+
+	RenameFlagNoReplace uint32 = 1 << 0 // maps to meta.RenameNoReplace
+	RenameFlagExchange  uint32 = 1 << 1 // maps to meta.RenameExchange
+
+	SetAttrMode     uint32 = 1 << 0
+	SetAttrUid      uint32 = 1 << 1
+	SetAttrGid      uint32 = 1 << 2
+	SetAttrSize     uint32 = 1 << 3
+	SetAttrAtime    uint32 = 1 << 4
+	SetAttrMtime    uint32 = 1 << 5
+	SetAttrAtimeNow uint32 = 1 << 7
+	SetAttrMtimeNow uint32 = 1 << 8
+)
+
+// MkdirRequest is the body of OpMkdir. Name is raw bytes (base64 in JSON).
+type MkdirRequest struct {
+	Parent uint64 `json:"parent"`
+	Name   []byte `json:"name"`
+	Mode   uint16 `json:"mode"`
+	Umask  uint16 `json:"umask,omitempty"`
+}
+
+// UnlinkRequest is the body of OpUnlink. Name is raw bytes (base64 in JSON).
+type UnlinkRequest struct {
+	Parent uint64 `json:"parent"`
+	Name   []byte `json:"name"`
+}
+
+// RmdirRequest is the body of OpRmdir. Name is raw bytes (base64 in JSON).
+type RmdirRequest struct {
+	Parent uint64 `json:"parent"`
+	Name   []byte `json:"name"`
+}
+
+// RenameRequest is the body of OpRename. Names are raw bytes (base64 in JSON).
+type RenameRequest struct {
+	Parent    uint64 `json:"parent"`
+	Name      []byte `json:"name"`
+	NewParent uint64 `json:"new_parent"`
+	NewName   []byte `json:"new_name"`
+	Flags     uint32 `json:"flags,omitempty"`
+}
+
+// SetAttrRequest is the body of OpSetAttr. Set uses portable wire SetAttr* bits.
+type SetAttrRequest struct {
+	Ino       uint64 `json:"ino"`
+	Set       uint32 `json:"set"`
+	Mode      uint16 `json:"mode,omitempty"`
+	Uid       uint32 `json:"uid,omitempty"`
+	Gid       uint32 `json:"gid,omitempty"`
+	Size      uint64 `json:"size,omitempty"`
+	Atime     int64  `json:"atime,omitempty"`
+	Mtime     int64  `json:"mtime,omitempty"`
+	Atimensec uint32 `json:"atimensec,omitempty"`
+	Mtimensec uint32 `json:"mtimensec,omitempty"`
+}
+
+// SymlinkRequest is the body of OpSymlink. Name and Target are raw bytes.
+type SymlinkRequest struct {
+	Parent uint64 `json:"parent"`
+	Name   []byte `json:"name"`
+	Target []byte `json:"target"`
+}
+
+// LinkRequest is the body of OpLink. NewName is raw bytes.
+type LinkRequest struct {
+	Ino       uint64 `json:"ino"`
+	NewParent uint64 `json:"new_parent"`
+	NewName   []byte `json:"new_name"`
+}
+
+// CreateRequest is the body of OpCreate. Name is raw bytes; Flags uses CreateFlag*.
+type CreateRequest struct {
+	Parent uint64 `json:"parent"`
+	Name   []byte `json:"name"`
+	Mode   uint16 `json:"mode"`
+	Umask  uint16 `json:"umask,omitempty"`
+	Flags  uint32 `json:"flags,omitempty"`
+}
+
+// CreateReply is the body of the answer to OpCreate.
+type CreateReply struct {
+	FH   uint64 `json:"fh"`
+	Attr Attr   `json:"attr"`
+}
+
+// FsyncRequest is the body of OpFsync.
+type FsyncRequest struct {
+	FH    uint64 `json:"fh"`
+	Ino   uint64 `json:"ino"`
+	Flush bool   `json:"flush,omitempty"`
+}
+
+// EncodeWrite encodes an OpWrite request body: [fh u64 BE][offset u64 BE][data].
+func EncodeWrite(fh, offset uint64, data []byte) []byte {
+	b := make([]byte, WriteHeaderLen+len(data))
+	binary.BigEndian.PutUint64(b[0:], fh)
+	binary.BigEndian.PutUint64(b[8:], offset)
+	copy(b[WriteHeaderLen:], data)
+	return b
+}
+
+// DecodeWrite parses an OpWrite request body into fh, offset, and raw data slice.
+func DecodeWrite(b []byte) (fh, offset uint64, data []byte, err error) {
+	if len(b) < WriteHeaderLen {
+		return 0, 0, nil, ErrBadLength
+	}
+	return binary.BigEndian.Uint64(b[0:]), binary.BigEndian.Uint64(b[8:]), b[WriteHeaderLen:], nil
+}
+
+// EncodeWriteReply encodes an OpWrite reply body: [written u32 BE].
+func EncodeWriteReply(written uint32) []byte {
+	var b [WriteReplyLen]byte
+	binary.BigEndian.PutUint32(b[:], written)
+	return b[:]
+}
+
+// DecodeWriteReply parses an OpWrite 4-byte reply body into bytes written.
+func DecodeWriteReply(b []byte) (uint32, error) {
+	if len(b) != WriteReplyLen {
+		return 0, ErrBadLength
+	}
+	return binary.BigEndian.Uint32(b), nil
 }

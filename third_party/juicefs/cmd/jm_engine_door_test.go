@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"os"
@@ -608,7 +609,7 @@ func TestJMDoorControlRoundTrip(t *testing.T) {
 	}
 
 	// Disallowed command and special inode are refused before VFS.
-	for _, cmd := range []uint32{meta.JMCreateFiles, meta.Rmr} {
+	for _, cmd := range []uint32{meta.CompactPath, meta.Rmr} {
 		r = jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(cmd, []byte{1}))
 		if r.Status != uint32(syscall.EPERM) {
 			t.Fatalf("cmd %d: status %d, want EPERM", cmd, r.Status)
@@ -1240,4 +1241,353 @@ func TestJMDoorMetaDedupAndCookieSeed(t *testing.T) {
 	if v3 := c3.put(1, false, sample); v3 != 1 {
 		t.Fatalf("wrapped CookieVerf = %d, want 1", v3)
 	}
+}
+
+func TestJMDoorWriteBackend(t *testing.T) {
+	v, _, _ := jmDoorTestVFS(t)
+	token := bytes.Repeat([]byte{27}, 32)
+	path, _, stop := jmDoorStart(t, v, token)
+	defer stop()
+	c, err := jmDoorDial(t, path, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Create -> Write -> Fsync -> Release -> Open (RO) -> Read exact bytes.
+	cb, _ := json.Marshal(wire.CreateRequest{Parent: 1, Name: []byte("step5.bin"), Mode: 0o644})
+	r := jmDoorCall(t, c, wire.OpCreate, cb)
+	if r.Status != 0 {
+		t.Fatalf("Create status = %d", r.Status)
+	}
+	var cr wire.CreateReply
+	if err := json.Unmarshal(r.Body, &cr); err != nil || cr.FH == 0 || cr.Attr.Inode == 0 {
+		t.Fatalf("CreateReply = %+v, err=%v", cr, err)
+	}
+	want := bytes.Repeat([]byte("JUICEMOUNT-STEP5-"), 5000)
+	if r := jmDoorCall(t, c, wire.OpWrite, wire.EncodeWrite(cr.FH, 0, want)); r.Status != 0 {
+		t.Fatalf("Write status = %d", r.Status)
+	} else if n, err := wire.DecodeWriteReply(r.Body); err != nil || n != uint32(len(want)) {
+		t.Fatalf("WriteReply = %d, %v", n, err)
+	}
+	fsb, _ := json.Marshal(wire.FsyncRequest{FH: cr.FH, Ino: cr.Attr.Inode, Flush: true})
+	if r := jmDoorCall(t, c, wire.OpFsync, fsb); r.Status != 0 {
+		t.Fatalf("Fsync status = %d", r.Status)
+	}
+	relb, _ := json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: cr.FH})
+	if r := jmDoorCall(t, c, wire.OpRelease, relb); r.Status != 0 {
+		t.Fatalf("Release status = %d", r.Status)
+	}
+
+	ob, _ := json.Marshal(wire.OpenRequest{Inode: cr.Attr.Inode})
+	r = jmDoorCall(t, c, wire.OpOpen, ob)
+	var or wire.OpenReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &or) != nil {
+		t.Fatalf("Open RO status = %d", r.Status)
+	}
+	rr := jmDoorCall(t, c, wire.OpRead, wire.ReadArgs{Inode: cr.Attr.Inode, Handle: or.Handle, Offset: 0, Length: uint32(len(want))}.Encode())
+	if rr.Status != 0 || !bytes.Equal(rr.Body, want) {
+		t.Fatalf("Read after Create/Write/Fsync/Release failed: status=%d len=%d", rr.Status, len(rr.Body))
+	}
+	relRO, _ := json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: or.Handle})
+	_ = jmDoorCall(t, c, wire.OpRelease, relRO)
+
+	// 2. OpenWrite + OpenFlagTrunc in-place overwrite.
+	owb, _ := json.Marshal(wire.OpenRequest{Inode: cr.Attr.Inode, Flags: wire.OpenFlagWrite | wire.OpenFlagTrunc})
+	r = jmDoorCall(t, c, wire.OpOpen, owb)
+	var owr wire.OpenReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &owr) != nil || owr.Attr.Size != 0 {
+		t.Fatalf("OpenWrite+Trunc = status %d %+v", r.Status, owr)
+	}
+	short := []byte("truncated-overwrite")
+	if r := jmDoorCall(t, c, wire.OpWrite, wire.EncodeWrite(owr.Handle, 0, short)); r.Status != 0 {
+		t.Fatalf("Write after trunc = %d", r.Status)
+	}
+	relOW, _ := json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: owr.Handle})
+	if r := jmDoorCall(t, c, wire.OpRelease, relOW); r.Status != 0 {
+		t.Fatalf("Release after trunc write = %d", r.Status)
+	}
+	r = jmDoorCall(t, c, wire.OpOpen, ob)
+	_ = json.Unmarshal(r.Body, &or)
+	rr = jmDoorCall(t, c, wire.OpRead, wire.ReadArgs{Inode: cr.Attr.Inode, Handle: or.Handle, Offset: 0, Length: 1024}.Encode())
+	if rr.Status != 0 || !bytes.Equal(rr.Body, short) {
+		t.Fatalf("Read after OpenWrite+Trunc = %q (status %d), want %q", rr.Body, rr.Status, short)
+	}
+	relRO, _ = json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: or.Handle})
+	_ = jmDoorCall(t, c, wire.OpRelease, relRO)
+
+	// 3. Mkdir / Rename (normal, NoReplace->EEXIST, cross-dir) / SetAttr / Symlink / Link / Unlink / Rmdir.
+	mkb, _ := json.Marshal(wire.MkdirRequest{Parent: 1, Name: []byte("d1"), Mode: 0o755})
+	r = jmDoorCall(t, c, wire.OpMkdir, mkb)
+	var d1 wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &d1) != nil {
+		t.Fatalf("Mkdir d1 = %d", r.Status)
+	}
+	mkb2, _ := json.Marshal(wire.MkdirRequest{Parent: 1, Name: []byte("d2"), Mode: 0o755})
+	r = jmDoorCall(t, c, wire.OpMkdir, mkb2)
+	var d2 wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &d2) != nil {
+		t.Fatalf("Mkdir d2 = %d", r.Status)
+	}
+
+	// Create target in d2 so RenameFlagNoReplace returns EEXIST.
+	cb2, _ := json.Marshal(wire.CreateRequest{Parent: d2.Inode, Name: []byte("taken"), Mode: 0o644})
+	r = jmDoorCall(t, c, wire.OpCreate, cb2)
+	var cr2 wire.CreateReply
+	_ = json.Unmarshal(r.Body, &cr2)
+	rel2, _ := json.Marshal(wire.ReleaseRequest{Inode: cr2.Attr.Inode, Handle: cr2.FH})
+	_ = jmDoorCall(t, c, wire.OpRelease, rel2)
+
+	rnb, _ := json.Marshal(wire.RenameRequest{Parent: 1, Name: []byte("step5.bin"), NewParent: d2.Inode, NewName: []byte("taken"), Flags: wire.RenameFlagNoReplace})
+	if r := jmDoorCall(t, c, wire.OpRename, rnb); r.Status != uint32(syscall.EEXIST) {
+		t.Fatalf("Rename NoReplace on existing = %d, want EEXIST", r.Status)
+	}
+	rnb, _ = json.Marshal(wire.RenameRequest{Parent: 1, Name: []byte("step5.bin"), NewParent: d2.Inode, NewName: []byte("moved.bin")})
+	if r := jmDoorCall(t, c, wire.OpRename, rnb); r.Status != 0 {
+		t.Fatalf("cross-dir Rename = %d", r.Status)
+	}
+
+	sab, _ := json.Marshal(wire.SetAttrRequest{
+		Ino: cr.Attr.Inode, Set: wire.SetAttrMode | wire.SetAttrSize | wire.SetAttrMtime,
+		Mode: 0o600, Size: 5, Mtime: 1700000000, Mtimensec: 123,
+	})
+	r = jmDoorCall(t, c, wire.OpSetAttr, sab)
+	var sa wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &sa) != nil || sa.Mode&0o777 != 0o600 || sa.Size != 5 || sa.Mtime != 1700000000*1e9+123 {
+		t.Fatalf("SetAttr = status %d %+v", r.Status, sa)
+	}
+
+	rawTgt := []byte("/dir/caf\xe9\xff")
+	slb, _ := json.Marshal(wire.SymlinkRequest{Parent: d1.Inode, Name: []byte("sym"), Target: rawTgt})
+	r = jmDoorCall(t, c, wire.OpSymlink, slb)
+	var sla wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &sla) != nil {
+		t.Fatalf("Symlink = %d", r.Status)
+	}
+	rlb, _ := json.Marshal(wire.ReadlinkRequest{Ino: sla.Inode})
+	r = jmDoorCall(t, c, wire.OpReadlink, rlb)
+	var rlr wire.ReadlinkReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &rlr) != nil || !bytes.Equal(rlr.Target, rawTgt) {
+		t.Fatalf("Readlink = %d %x, want %x", r.Status, rlr.Target, rawTgt)
+	}
+
+	lnb, _ := json.Marshal(wire.LinkRequest{Ino: cr.Attr.Inode, NewParent: d1.Inode, NewName: []byte("hard")})
+	r = jmDoorCall(t, c, wire.OpLink, lnb)
+	var la wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &la) != nil || la.Nlink != 2 {
+		t.Fatalf("Link = status %d %+v", r.Status, la)
+	}
+
+	for _, name := range []string{"sym", "hard"} {
+		ub, _ := json.Marshal(wire.UnlinkRequest{Parent: d1.Inode, Name: []byte(name)})
+		if r := jmDoorCall(t, c, wire.OpUnlink, ub); r.Status != 0 {
+			t.Fatalf("Unlink(%s) = %d", name, r.Status)
+		}
+	}
+	rmb, _ := json.Marshal(wire.RmdirRequest{Parent: 1, Name: []byte("d1")})
+	if r := jmDoorCall(t, c, wire.OpRmdir, rmb); r.Status != 0 {
+		t.Fatalf("Rmdir d1 = %d", r.Status)
+	}
+
+	// 4. OpControl 1101..1104 through the door.
+	r = jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMReserveInodes, binary.BigEndian.AppendUint32(nil, 2)))
+	if r.Status != 0 || len(r.Body) != 13 || r.Body[0] != 0 {
+		t.Fatalf("OpControl 1101 = status %d body %x", r.Status, r.Body)
+	}
+	ino0 := binary.BigEndian.Uint64(r.Body[1:9])
+	mk1102 := binary.BigEndian.AppendUint64(nil, 1)
+	mk1102 = binary.BigEndian.AppendUint64(mk1102, ino0)
+	mk1102 = binary.BigEndian.AppendUint16(mk1102, 0o755)
+	mk1102 = binary.BigEndian.AppendUint16(mk1102, 0)
+	mk1102 = append(mk1102, 6)
+	mk1102 = append(mk1102, "resdir"...)
+	if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMMkdirInode, mk1102)); r.Status != 0 || len(r.Body) != 1 || r.Body[0] != 0 {
+		t.Fatalf("OpControl 1102 = status %d body %x", r.Status, r.Body)
+	}
+	rel1103 := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(nil, ino0+1), 1)
+	if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMReleaseInodes, rel1103)); r.Status != 0 || len(r.Body) != 5 || r.Body[0] != 0 || binary.BigEndian.Uint32(r.Body[1:]) != 1 {
+		t.Fatalf("OpControl 1103 = status %d body %x", r.Status, r.Body)
+	}
+	// 1104 reaches jmHandleCreateFiles (memkv returns marked ENOTSUP reply rather than server EPERM).
+	p1104 := binary.BigEndian.AppendUint16(nil, 1)
+	p1104 = binary.BigEndian.AppendUint64(p1104, 1)
+	p1104 = binary.BigEndian.AppendUint64(p1104, 0)
+	p1104 = binary.BigEndian.AppendUint16(p1104, 0o644)
+	p1104 = binary.BigEndian.AppendUint16(p1104, 0)
+	p1104 = binary.BigEndian.AppendUint64(p1104, 1700000000)
+	p1104 = binary.BigEndian.AppendUint32(p1104, 0)
+	p1104 = append(p1104, 4)
+	p1104 = append(p1104, "f104"...)
+	p1104 = binary.BigEndian.AppendUint32(p1104, 2)
+	p1104 = append(p1104, "hi"...)
+	if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMCreateFiles, p1104)); r.Status != 0 || len(r.Body) < 2 || r.Body[0] != 0xA5 {
+		t.Fatalf("OpControl 1104 = status %d body %x", r.Status, r.Body)
+	}
+
+	// 5. Read-only jmDoorVFS refuses all write ops and write control cmds (M-1).
+	roDoor := &jmDoorVFS{jmEngineVFS: jmEngineVFS{v: v, format: &v.Conf.Format, ro: true}}
+	if _, st := roDoor.Mkdir(context.Background(), 1, []byte("ro"), 0o755, 0); st != syscall.EROFS {
+		t.Fatalf("roDoor.Mkdir = %v, want EROFS", st)
+	}
+	if _, _, st := roDoor.OpenWrite(context.Background(), cr.Attr.Inode, wire.OpenFlagWrite); st != syscall.EROFS {
+		t.Fatalf("roDoor.OpenWrite = %v, want EROFS", st)
+	}
+	if _, st := roDoor.Control(context.Background(), meta.JMReserveInodes, binary.BigEndian.AppendUint32(nil, 1)); st != syscall.EROFS {
+		t.Fatalf("roDoor.Control(1101) = %v, want EROFS", st)
+	}
+}
+
+func TestJMDoorWriteRegressions(t *testing.T) {
+	// H-2: 0444 and FlagImmutable files must refuse Create(flags=0/Trunc) and OpenWrite(Trunc)
+	// with both OpenCache=0 and OpenCache=5s, leaving file contents intact.
+	for _, openCache := range []time.Duration{0, 5 * time.Second} {
+		v, _, _ := jmDoorTestVFS(t)
+		v.Conf.Meta.OpenCache = openCache
+		e := &jmDoorVFS{jmEngineVFS: jmEngineVFS{v: v, format: &v.Conf.Format}}
+		ctx := context.Background()
+
+		// Brand-new Create with mode 0444 succeeds (POSIX).
+		fhNew, aNew, st := e.Create(ctx, 1, []byte("new0444"), 0o444, 0, 0)
+		if st != 0 {
+			t.Fatalf("OpenCache=%v brand-new Create(0444): %s", openCache, st)
+		}
+		if _, st := e.Write(ctx, aNew.Inode, fhNew, []byte("keepme"), 0); st != 0 {
+			t.Fatalf("Write to new 0444: %s", st)
+		}
+		_ = e.Fsync(ctx, aNew.Inode, fhNew, true)
+		e.Release(aNew.Inode, fhNew)
+
+		// Warm open cache via read-only Open when OpenCache > 0.
+		if rofh, _, st := e.Open(ctx, aNew.Inode); st != 0 {
+			t.Fatalf("Open(0444) RO: %s", st)
+		} else {
+			e.Release(aNew.Inode, rofh)
+		}
+
+		// Non-root: existing 0444 must refuse Create(0), Create(Trunc), OpenWrite(Trunc).
+		if os.Getuid() != 0 {
+			if _, _, st := e.Create(ctx, 1, []byte("new0444"), 0o644, 0, 0); st != syscall.EACCES {
+				t.Fatalf("OpenCache=%v Create(0) on 0444 = %v, want EACCES", openCache, st)
+			}
+			if _, _, st := e.Create(ctx, 1, []byte("new0444"), 0o644, 0, wire.CreateFlagTrunc); st != syscall.EACCES {
+				t.Fatalf("OpenCache=%v Create(Trunc) on 0444 = %v, want EACCES", openCache, st)
+			}
+			if _, _, st := e.OpenWrite(ctx, aNew.Inode, wire.OpenFlagWrite|wire.OpenFlagTrunc); st != syscall.EACCES {
+				t.Fatalf("OpenCache=%v OpenWrite(Trunc) on 0444 = %v, want EACCES", openCache, st)
+			}
+		}
+
+		// FlagImmutable (even as root): must refuse Create(0), Create(Trunc), OpenWrite(Trunc).
+		fhImm, aImm, st := e.Create(ctx, 1, []byte("imm"), 0o644, 0, 0)
+		if st != 0 {
+			t.Fatalf("Create(imm): %s", st)
+		}
+		_, _ = e.Write(ctx, aImm.Inode, fhImm, []byte("immutable-data"), 0)
+		_ = e.Fsync(ctx, aImm.Inode, fhImm, true)
+		e.Release(aImm.Inode, fhImm)
+		if st := v.Meta.SetAttr(meta.Background(), meta.Ino(aImm.Inode), meta.SetAttrFlag, 0, &meta.Attr{Flags: meta.FlagImmutable}); st != 0 {
+			t.Fatalf("SetAttr FlagImmutable: %s", st)
+		}
+		if rofh, _, st := e.Open(ctx, aImm.Inode); st != 0 {
+			t.Fatalf("Open(imm) RO: %s", st)
+		} else {
+			e.Release(aImm.Inode, rofh)
+		}
+		if _, _, st := e.Create(ctx, 1, []byte("imm"), 0o644, 0, 0); st != syscall.EPERM {
+			t.Fatalf("OpenCache=%v Create(0) on FlagImmutable = %v, want EPERM", openCache, st)
+		}
+		if _, _, st := e.Create(ctx, 1, []byte("imm"), 0o644, 0, wire.CreateFlagTrunc); st != syscall.EPERM {
+			t.Fatalf("OpenCache=%v Create(Trunc) on FlagImmutable = %v, want EPERM", openCache, st)
+		}
+		if _, _, st := e.OpenWrite(ctx, aImm.Inode, wire.OpenFlagWrite|wire.OpenFlagTrunc); st != syscall.EPERM {
+			t.Fatalf("OpenCache=%v OpenWrite(Trunc) on FlagImmutable = %v, want EPERM", openCache, st)
+		}
+		// Verify contents and size stayed intact.
+		if aGot, st := e.GetAttr(ctx, aImm.Inode); st != 0 || aGot.Size != 14 {
+			t.Fatalf("imm attr after refused creates: %+v, %s", aGot, st)
+		}
+		// Create on existing directory -> EISDIR.
+		if _, st := e.Mkdir(ctx, 1, []byte("subdir"), 0o755, 0); st != 0 {
+			t.Fatal(st)
+		}
+		if _, _, st := e.Create(ctx, 1, []byte("subdir"), 0o644, 0, 0); st != syscall.EISDIR {
+			t.Fatalf("Create on existing dir = %v, want EISDIR", st)
+		}
+	}
+
+	// M-3: cancelled context returns ETIMEDOUT immediately without mutating.
+	v, ino, _ := jmDoorTestVFS(t)
+	e := &jmDoorVFS{jmEngineVFS: jmEngineVFS{v: v, format: &v.Conf.Format}}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, st := e.Mkdir(cctx, 1, []byte("never"), 0o755, 0); st != syscall.ETIMEDOUT {
+		t.Fatalf("cancelled Mkdir = %v, want ETIMEDOUT", st)
+	}
+	if _, st := e.Lookup(context.Background(), 1, []byte("never")); st != syscall.ENOENT {
+		t.Fatalf("cancelled Mkdir created directory: %v", st)
+	}
+	if _, _, st := e.Open(cctx, uint64(ino)); st != syscall.ETIMEDOUT {
+		t.Fatalf("cancelled Open = %v, want ETIMEDOUT", st)
+	}
+
+	// H-3: Fsync with short deadline while sibling holds Wlock returns ETIMEDOUT without cancelling sibling.
+	blob, _ := object.CreateStorage("mem", "", "", "", "")
+	slow := &jmSlowPutStorage{ObjectStorage: blob, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	metaConf := meta.DefaultConf()
+	metaConf.MountPoint = "/jfs"
+	m3 := meta.NewClient("memkv://", metaConf)
+	fmt3 := &meta.Format{Name: "test", UUID: uuid.New().String(), Storage: "mem", BlockSize: jmDoorBlock >> 10}
+	if err := m3.Init(fmt3, true); err != nil {
+		t.Fatal(err)
+	}
+	reg3 := prometheus.NewRegistry()
+	chunkCfg3 := chunk.Config{
+		BlockSize: jmDoorBlock, MaxUpload: 2, BufferSize: 30 << 20,
+		CacheSize: 10 << 20, CacheDir: "memory", PutTimeout: 10 * time.Second, GetTimeout: time.Second,
+	}
+	v3 := vfs.NewVFS(&vfs.Config{Meta: metaConf, Format: *fmt3, Version: "test", FuseOpts: &vfs.FuseOptions{}, Chunk: &chunkCfg3},
+		m3, chunk.NewCachedStore(slow, chunkCfg3, reg3), reg3, reg3)
+	e3 := &jmDoorVFS{jmEngineVFS: jmEngineVFS{v: v3, format: &v3.Conf.Format}}
+	fhS, aS, st := e3.Create(context.Background(), 1, []byte("slow.bin"), 0o644, 0, 0)
+	if st != 0 {
+		t.Fatal(st)
+	}
+	defer e3.Release(aS.Inode, fhS)
+	if _, st := e3.Write(context.Background(), aS.Inode, fhS, []byte("payload"), 0); st != 0 {
+		t.Fatal(st)
+	}
+	sibDone := make(chan syscall.Errno, 1)
+	go func() {
+		sibDone <- e3.Fsync(context.Background(), aS.Inode, fhS, false)
+	}()
+	<-slow.entered
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer shortCancel()
+	if st := e3.Fsync(shortCtx, aS.Inode, fhS, true); st != syscall.ETIMEDOUT {
+		t.Fatalf("deadline Fsync(Flush=true) = %v, want ETIMEDOUT", st)
+	}
+	// Sibling must NOT have been cancelled by the timed-out Fsync!
+	select {
+	case st := <-sibDone:
+		t.Fatalf("sibling Fsync exited prematurely with %v", st)
+	default:
+	}
+	close(slow.release)
+	if st := <-sibDone; st != 0 {
+		t.Fatalf("sibling Fsync failed after slow Put released: %v", st)
+	}
+}
+
+type jmSlowPutStorage struct {
+	object.ObjectStorage
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *jmSlowPutStorage) Put(key string, in io.Reader, getters ...object.AttrGetter) error {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-s.release
+	return s.ObjectStorage.Put(key, in, getters...)
 }
