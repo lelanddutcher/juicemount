@@ -207,10 +207,11 @@ var fuseUnlink = unix.Unlink // tests inject Darwin's answer
 
 // Unlink: Darwin answers EPERM for a directory where Linux and NFS say EISDIR.
 func (e *FUSEEngine) Unlink(ctx context.Context, parent NodeRef, name string) error {
+	unlink, lstat := fuseUnlink, fuseLstat // read here: the call may outlive its caller and a test's restore
 	_, err := e.mutate(ctx, parent, name, func(c string) error {
-		err := fuseUnlink(c)
+		err := unlink(c)
 		var st unix.Stat_t
-		if errors.Is(err, syscall.EPERM) && fuseLstat(c, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		if errors.Is(err, syscall.EPERM) && lstat(c, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
 			return syscall.EISDIR
 		}
 		return err
@@ -308,13 +309,13 @@ func openPinned(full string, flag int, pre EngineMetaAttr) (*os.File, error) {
 	return f, nil
 }
 
-// chmodPinned changes the mode through a descriptor of the checked node; a
-// node that cannot be opened for reading is changed by path, never through a symlink.
+// chmodPinned changes the mode through a descriptor of the checked node; one
+// that cannot be opened for reading (mode 0, a socket) goes to chmodNoOpen.
 func chmodPinned(full string, pre EngineMetaAttr, mode uint16) error {
 	m := uint32(mode & 0o7777)
 	f, err := openPinned(full, os.O_RDONLY, pre)
-	if errors.Is(err, syscall.EACCES) {
-		return unix.Fchmodat(unix.AT_FDCWD, full, m, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EOPNOTSUPP) {
+		return chmodNoOpen(full, pre, m)
 	}
 	if err != nil {
 		return err
@@ -343,10 +344,10 @@ func applySetAttr(full string, pre EngineMetaAttr, req EngineSetAttr) error {
 		}
 	}
 	if req.Set&wire.SetAttrSize != 0 {
-		f, err := openPinned(full, os.O_RDWR, pre)
-		if errors.Is(err, syscall.EACCES) && req.Set&wire.SetAttrMode != 0 { // a read-only file this call makes writable
+		f, err := openPinned(full, os.O_WRONLY, pre)
+		if errors.Is(err, syscall.EACCES) && req.Set&wire.SetAttrMode != 0 && req.Mode&0o222 != 0 { // a read-only file this call makes writable
 			if err = chmodPinned(full, pre, req.Mode); err == nil {
-				f, err = openPinned(full, os.O_RDWR, pre)
+				f, err = openPinned(full, os.O_WRONLY, pre)
 			}
 		}
 		if err != nil {
@@ -398,7 +399,7 @@ func timeSpec(set, setBit, nowBit uint32, t time.Time) unix.Timespec {
 // openBounded is os.OpenFile bounded by ctx and readOpenTimeout; a descriptor
 // that arrives after the caller gave up is closed.
 func openBounded(ctx context.Context, full string, flag int, mode os.FileMode) (*os.File, error) {
-	if err := ctx.Err(); err != nil {
+	if err := ctxEnd(ctx); err != nil {
 		return nil, err
 	}
 	type result struct {
@@ -529,11 +530,12 @@ func (h *fuseWriteHandle) Stat(ctx context.Context) (EngineMetaAttr, error) {
 	if err := liveWrite(&h.closed, ctx); err != nil {
 		return EngineMetaAttr{}, err
 	}
+	fstat := fuseFstat // read here, as lstatMeta does
 	st, err := fuseCall(ctx, fuseStatTimeout(), func() (unix.Stat_t, error) {
 		var st unix.Stat_t
 		rc, err := h.f.SyscallConn() // holds the descriptor open, even if Stat gave up
 		if err == nil {
-			if cerr := rc.Control(func(fd uintptr) { err = fuseFstat(int(fd), &st) }); cerr != nil {
+			if cerr := rc.Control(func(fd uintptr) { err = fstat(int(fd), &st) }); cerr != nil {
 				err = cerr
 			}
 		}

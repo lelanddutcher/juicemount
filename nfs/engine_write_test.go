@@ -1030,6 +1030,101 @@ func TestFUSEEngineSetAttrNeverFollowsASwappedPath(t *testing.T) {
 	}
 }
 
+// A node that cannot be opened for reading (mode 0) is changed only if it still is the node
+// that was checked: a different 0000 file swapped in is refused, never chmodded.
+func TestFUSEEngineSetAttrNeverChmodsASwappedUnreadableFile(t *testing.T) {
+	f := newWFFixture(t)
+	ino := writeEngineFile(t, f.root, "f", []byte("original"))
+	if err := os.Chmod(filepath.Join(f.root, "f"), 0); err != nil {
+		t.Fatal(err)
+	}
+	pre, full, err := f.e.statRef(f.ctx, NodeRef{Ino: ino, RelPath: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := writeEngineFile(t, f.root, "impostor", []byte("impostor")) // made first: no inode reuse
+	if other == ino {
+		t.Fatal("same inode")
+	}
+	if err := os.Chmod(filepath.Join(f.root, "impostor"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(f.root, "impostor"), full); err != nil {
+		t.Fatal(err)
+	}
+	if err := chmodNoOpen(full, pre, 0o777); !errors.Is(err, syscall.ESTALE) {
+		t.Fatalf("chmodNoOpen of a swapped-in file = %v, want ESTALE", err)
+	}
+	if err := applySetAttr(full, pre, EngineSetAttr{Set: wire.SetAttrMode, Mode: 0o777}); !errors.Is(err, syscall.ESTALE) {
+		t.Fatalf("applySetAttr on a swapped-in 0000 file = %v, want ESTALE", err)
+	}
+	if _, err := f.e.SetAttr(f.ctx, NodeRef{Ino: ino, RelPath: "f"}, EngineSetAttr{Set: wire.SetAttrMode, Mode: 0o777}); !errors.Is(err, syscall.ESTALE) {
+		t.Fatalf("SetAttr with the old inode = %v, want ESTALE", err)
+	}
+	if m := f.mode(t, "f").Perm(); m != 0 {
+		t.Fatalf("the impostor was chmodded to %o", m)
+	}
+	// the node it names is changed
+	pre, full, err = f.e.statRef(f.ctx, NodeRef{RelPath: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chmodNoOpen(full, pre, 0o640); err != nil || f.mode(t, "f").Perm() != 0o640 {
+		t.Fatalf("chmodNoOpen = %v, mode %v", err, f.mode(t, "f"))
+	}
+}
+
+// A Unix domain socket cannot be opened at all; its mode still changes.
+func TestFUSEEngineSetAttrModeOfASocket(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "jmh-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	e := NewFUSEEngine(root)
+	t.Cleanup(func() { _ = e.Close() })
+	ln, err := net.Listen("unix", filepath.Join(root, "s"))
+	if err != nil {
+		t.Skipf("no unix socket: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	a, err := e.SetAttr(context.Background(), NodeRef{RelPath: "s"}, EngineSetAttr{Set: wire.SetAttrMode, Mode: 0o600})
+	if err != nil || a.Mode.Perm() != 0o600 || a.Mode.Type() != fs.ModeSocket {
+		t.Fatalf("SetAttr mode of a socket = %+v, %v", a, err)
+	}
+}
+
+// Truncate needs write access only, and a refused truncate leaves the mode alone.
+func TestFUSEEngineSetAttrSizeNeedsOnlyWriteAccess(t *testing.T) {
+	f := newWFFixture(t)
+	ino := writeEngineFile(t, f.root, "w", []byte("0123456789"))
+	ref := NodeRef{Ino: ino, RelPath: "w"}
+	if err := os.Chmod(filepath.Join(f.root, "w"), 0o200); err != nil {
+		t.Fatal(err)
+	}
+	a, err := f.e.SetAttr(f.ctx, ref, EngineSetAttr{Set: wire.SetAttrSize, Size: 2})
+	if err != nil || a.Size != 2 || a.Mode.Perm() != 0o200 {
+		t.Fatalf("Size on a write-only file = %+v, %v", a, err)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root writes to a 0444 file")
+	}
+	if err := os.Chmod(filepath.Join(f.root, "w"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.e.SetAttr(f.ctx, ref, EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrSize, Mode: 0o400, Size: 0})
+	wantErr(t, "Mode 0400 + Size on a 0444 file", err, syscall.EACCES)
+	if m := f.mode(t, "w").Perm(); m != 0o444 {
+		t.Fatalf("the refused call left mode %o, want 444", m)
+	}
+	if fi, _ := os.Stat(filepath.Join(f.root, "w")); fi.Size() != 2 {
+		t.Fatalf("size = %d", fi.Size())
+	}
+	if a, err = f.e.SetAttr(f.ctx, ref, EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrSize, Mode: 0o644, Size: 0}); err != nil || a.Size != 0 || a.Mode.Perm() != 0o644 {
+		t.Fatalf("Mode 0644 + Size on a 0444 file = %+v, %v", a, err)
+	}
+}
+
 // A symlink anywhere above the last component ends the call: the mount is not left.
 func TestFUSEEngineWriteRefusesIntermediateSymlinks(t *testing.T) {
 	f := newWFFixture(t)
