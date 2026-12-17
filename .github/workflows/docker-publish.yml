@@ -67,8 +67,15 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Fetch upstream JuiceFS archive for patch replay
+        run: bash scripts/fetch-upstream-juicefs-archive.sh
+      - name: Cache private Bash for keyd tests
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/jm-ci-bash
+          key: jm-ci-bash-5.3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/prepare-ci-bash.sh') }}
       - name: Prepare private Bash for keyd tests
-        run: bash scripts/prepare-ci-bash.sh
+        run: JM_CI_BASH_CACHE_DIR="$HOME/.cache/jm-ci-bash" bash scripts/prepare-ci-bash.sh
       - name: Go tests
         env:
           JM_REQUIRE_GATE_HISTORY: '1'
@@ -129,8 +136,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Scan macOS Go module graphs
-        run: bash scripts/check-go-security.sh
+      - name: Fetch upstream JuiceFS archive for patch replay
+        run: bash scripts/fetch-upstream-juicefs-archive.sh
       - name: Media-tool cancellation and cleanup controls
         run: python3 scripts/test-release-security-regressions.py --farm-cancellation
       - name: Build signed-equivalent app
@@ -138,6 +145,8 @@ jobs:
           JM_ADHOC: '1'
           JM_QUICK: '1'
         run: scripts/build-app.sh --release
+      - name: Scan macOS Go module graphs
+        run: bash scripts/check-go-security.sh --mac-shipped
       - name: Verify exact source identity
         run: |
           commit="$(git rev-parse HEAD)"

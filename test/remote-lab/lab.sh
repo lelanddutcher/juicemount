@@ -155,7 +155,7 @@ MOUNT_FLAGS=(
   --buffer-size 512 --prefetch 1
   --get-timeout 2m --put-timeout 3m --io-retries 3
   --attr-cache 10 --entry-cache 60 --dir-entry-cache 60 --negative-entry-cache 5
-  --cache-dir /var/jfscache --cache-size 20480
+  --cache-dir /var/jfscache --cache-size 20480 --free-space-ratio 0.01
 )
 # JMLAB_DEMAND_FIRST=0 mounts without --demand-first, for a before/after
 # comparison (the app's own rollback switch is JM_JFS_DEMAND_FIRST=0).

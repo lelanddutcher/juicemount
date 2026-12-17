@@ -113,7 +113,7 @@ peer_mount() {
   # slow too; every delay is measured from its close().
   # shellcheck disable=SC2016
   "$LAB" exec sh -c 'mkdir -p /jfs-peer /var/jfscache-peer
-    juicefs mount -d "redis://admin@'"$PROXY_IP"':6379/1" /jfs-peer --cache-dir /var/jfscache-peer \
+    juicefs mount -d "redis://admin@'"$PROXY_IP"':6379/1" /jfs-peer --cache-dir /var/jfscache-peer --free-space-ratio 0.01 \
       --no-usage-report --log /var/log/juicefs-peer.log >/dev/null
     grep -q " /jfs-peer fuse" /proc/mounts'
 }
