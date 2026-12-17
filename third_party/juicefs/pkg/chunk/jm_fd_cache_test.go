@@ -317,3 +317,104 @@ func TestJMFDCacheConcurrentRaceStress(t *testing.T) {
 		t.Fatalf("LRU exceeded bound %d: %d", jmFDCacheCap, n)
 	}
 }
+
+func TestJMFDCachePinFreeUnpinnedAndCacheSync(t *testing.T) {
+	dir := t.TempDir()
+	conf := defaultConf
+	conf.CacheDir = dir
+	conf.CacheSize = 64 << 20
+	conf.FreeSpace = 0.0001
+	conf.CacheScanInterval = -1
+	conf.CacheChecksum = CsExtend
+	cm := newCacheManager(&conf, nil, nil).(*cacheManager)
+	s := cm.stores[0]
+	t.Cleanup(s.close)
+
+	k1, _ := writeTestBlock(t, s, 601, 16<<10)
+	k2, _ := writeTestBlock(t, s, 602, 16<<10)
+	for _, k := range []string{k1, k2} {
+		rc, err := s.load(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rc.Close()
+	}
+
+	// jmFreeUnpinned must evict unlinked blocks from fdLRU and close their FDs.
+	s.Lock()
+	s.keys[s.getCacheKey(k1)] = cacheItem{size: 16 << 10, atime: 1}
+	s.fdLRU.mu.Lock()
+	cf1 := s.fdLRU.entries[k1].cf
+	s.fdLRU.mu.Unlock()
+	s.Unlock()
+
+	if freed := s.jmFreeUnpinned(1); freed == 0 {
+		t.Fatal("jmFreeUnpinned freed 0 bytes")
+	}
+	s.fdLRU.mu.Lock()
+	_, k1InLRU := s.fdLRU.entries[k1]
+	s.fdLRU.mu.Unlock()
+	if k1InLRU {
+		t.Fatal("jmFreeUnpinned left unlinked key in fdLRU")
+	}
+	var probe [16]byte
+	if _, err := cf1.ReadAt(probe[:], 0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("jmFreeUnpinned did not close evicted cf1: %v", err)
+	}
+
+	// jmCacheSync overwriting k2 must evict k2 so subsequent load reads new bytes.
+	newData := bytes.Repeat([]byte{0x5a}, 16<<10)
+	p := NewPage(newData)
+	defer p.Release()
+	if err := cm.jmCacheSync(k2, p); err != nil {
+		t.Fatalf("jmCacheSync: %v", err)
+	}
+	rc2, err := s.load(k2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc2.Close()
+	got := make([]byte, len(newData))
+	if n, err := rc2.ReadAt(got, 0); err != nil || n != len(newData) || !bytes.Equal(got, newData) {
+		t.Fatalf("after jmCacheSync overwrite: n=%d err=%v matched=%v", n, err, bytes.Equal(got, newData))
+	}
+}
+
+func TestJMFDCacheLoadVsRemoveRace(t *testing.T) {
+	s := newTestFDStore(t)
+	s.Lock()
+	s.scanned = true
+	s.Unlock()
+
+	const iters = 450
+	for i := 0; i < iters; i++ {
+		k, _ := writeTestBlock(t, s, 1000+i, 4096)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			if rc, err := s.load(k); err == nil {
+				var buf [64]byte
+				_, _ = rc.ReadAt(buf[:], 0)
+				_ = rc.Close()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			s.remove(k, false)
+		}()
+		close(start)
+		wg.Wait()
+
+		s.fdLRU.mu.Lock()
+		_, leaked := s.fdLRU.entries[k]
+		s.fdLRU.mu.Unlock()
+		if leaked {
+			t.Fatalf("iter %d: unlinked key %s retained in fdLRU after remove", i, k)
+		}
+	}
+}

@@ -402,6 +402,7 @@ func (cache *cacheStore) cleanupExpire() {
 			key := cache.getPathFromKey(k)
 			cache.fdLRU.evict(key)
 			_ = cache.removeFile(cache.cachePath(key))
+			cache.fdLRU.evict(key)
 		}
 		todel = todel[:0]
 		time.Sleep(interval / 1000 * time.Duration((cnt+1-deleted)*1000/(cnt+1)))
@@ -640,6 +641,7 @@ func (cache *cacheStore) remove(key string, staging bool) {
 		if err := cache.removeFile(path); err != nil && !os.IsNotExist(err) {
 			logger.Warnf("remove %s failed: %s", path, err)
 		}
+		cache.fdLRU.evict(key)
 		if staging {
 			if err := cache.removeStage(key); err != nil && !os.IsNotExist(err) {
 				logger.Warnf("remove stage %s failed: %s", cache.stagePath(key), err)
@@ -687,11 +689,16 @@ func (cache *cacheStore) load(key string) (ReadCloser, error) {
 
 	cache.Lock()
 	if err == nil {
-		if it, ok := cache.keys[k]; ok {
+		it, ok := cache.keys[k]
+		if ok {
 			// update atime
 			cache.keys[k] = cacheItem{it.size, uint32(time.Now().Unix())}
 		}
+		scanned := cache.scanned
 		cache.Unlock()
+		if scanned && !ok {
+			return &jmPooledCacheFile{entry: &jmFDEntry{cf: f, refs: 1, evicted: true}}, nil
+		}
 		return cache.fdLRU.put(key, cache.checksum, f, seq), nil
 	}
 	if it, ok := cache.keys[k]; ok {
@@ -751,7 +758,9 @@ func (cache *cacheStore) flush() {
 		w := <-cache.pending
 		cache.fdLRU.evict(w.key)
 		path := cache.cachePath(w.key)
-		if cache.enabled() && cache.flushPage(path, w.page.Data, w.dropCache) == nil {
+		okFlush := cache.enabled() && cache.flushPage(path, w.page.Data, w.dropCache) == nil
+		cache.fdLRU.evict(w.key)
+		if okFlush {
 			cache.add(w.key, int32(len(w.page.Data)), uint32(time.Now().Unix()))
 		}
 		cache.Lock()
@@ -809,7 +818,9 @@ func (cache *cacheStore) stage(key string, data []byte) (string, error) {
 			cache.fdLRU.evict(key)
 			path := cache.cachePath(key)
 			cache.createDir(filepath.Dir(path))
-			if err = os.Link(stagingPath, path); err == nil {
+			err = os.Link(stagingPath, path)
+			cache.fdLRU.evict(key)
+			if err == nil {
 				cache.add(key, -int32(len(data)), uint32(time.Now().Unix()))
 			} else {
 				logger.Warnf("link %s to %s failed: %s", stagingPath, path, err)
@@ -923,6 +934,7 @@ func (cache *cacheStore) cleanupFull() {
 		key := cache.getPathFromKey(k)
 		cache.fdLRU.evict(key)
 		_ = cache.removeFile(cache.cachePath(key))
+		cache.fdLRU.evict(key)
 	}
 	cache.Lock()
 }

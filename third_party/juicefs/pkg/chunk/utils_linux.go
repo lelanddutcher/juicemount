@@ -32,6 +32,12 @@ func getAtime(fi os.FileInfo) time.Time {
 }
 
 func dropOSCache(r ReadCloser) {
+	if pf, ok := r.(*jmPooledCacheFile); ok {
+		if pf.closed.Load() {
+			return
+		}
+		r = pf.entry.cf
+	}
 	if cf, ok := r.(*cacheFile); ok {
 		_ = unix.Fadvise(int(cf.Fd()), 0, 0, unix.FADV_DONTNEED)
 	} else if f, ok := r.(*os.File); ok {

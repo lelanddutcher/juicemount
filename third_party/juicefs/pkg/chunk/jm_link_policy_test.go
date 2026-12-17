@@ -262,8 +262,8 @@ func TestJMLinkPolicyPrefetchWorkers(t *testing.T) {
 		PutTimeout:  time.Minute,
 		MaxRetries:  5,
 	}
-	if got, ok := store.JMSetLinkPolicy(pNoPrefetch); !ok || got.HasPrefetchWorkers || store.prefetchWorkers() != 1 {
-		t.Fatalf("unexpected change without HasPrefetchWorkers: got=%+v ok=%v workers=%d", got, ok, store.prefetchWorkers())
+	if got, ok := store.JMSetLinkPolicy(pNoPrefetch); !ok || got.HasPrefetchWorkers || store.JMPrefetchWorkers() != 1 {
+		t.Fatalf("unexpected change without HasPrefetchWorkers: got=%+v ok=%v workers=%d", got, ok, store.JMPrefetchWorkers())
 	}
 
 	// Out-of-bounds PrefetchWorkers are refused without changing policy.
@@ -272,8 +272,8 @@ func TestJMLinkPolicyPrefetchWorkers(t *testing.T) {
 		pBad := pNoPrefetch
 		pBad.HasPrefetchWorkers = true
 		pBad.PrefetchWorkers = bad
-		if got, ok := store.JMSetLinkPolicy(pBad); ok || got != before || store.prefetchWorkers() != 1 {
-			t.Fatalf("bad PrefetchWorkers=%d accepted: ok=%v got=%+v workers=%d", bad, ok, got, store.prefetchWorkers())
+		if got, ok := store.JMSetLinkPolicy(pBad); ok || got != before || store.JMPrefetchWorkers() != 1 {
+			t.Fatalf("bad PrefetchWorkers=%d accepted: ok=%v got=%+v workers=%d", bad, ok, got, store.JMPrefetchWorkers())
 		}
 	}
 
@@ -284,8 +284,8 @@ func TestJMLinkPolicyPrefetchWorkers(t *testing.T) {
 	if got, ok := store.JMSetLinkPolicy(p12); !ok || !got.HasPrefetchWorkers || got.PrefetchWorkers != 12 {
 		t.Fatalf("set 12 failed: ok=%v got=%+v", ok, got)
 	}
-	if got, ok := store.JMSetLinkPolicy(pNoPrefetch); !ok || got.PrefetchWorkers != 12 {
-		t.Fatalf("legacy policy reset prefetch workers: ok=%v got=%+v", ok, got)
+	if got, ok := store.JMSetLinkPolicy(pNoPrefetch); !ok || got.HasPrefetchWorkers || store.JMPrefetchWorkers() != 12 {
+		t.Fatalf("legacy policy reset prefetch workers: ok=%v got=%+v workers=%d", ok, got, store.JMPrefetchWorkers())
 	}
 
 	// Concurrent reads + policy toggles (0 <-> 12) must be race-free.
