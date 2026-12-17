@@ -359,11 +359,11 @@ func latencyListingWithCount(r latencyReply, wantEntries int) (int, error) {
 	}
 	for i := 0; i < 100; i++ {
 		name := fmt.Sprintf("item-%03d.bin", i)
-		if seen[name] != uint64(1001+i) {
-			return 0, fmt.Errorf("listing %s inode=%d want=%d", name, seen[name], 1001+i)
+		if want := latencyInode(name, uint64(1001+i)); seen[name] != want {
+			return 0, fmt.Errorf("listing %s inode=%d want=%d", name, seen[name], want)
 		}
 	}
-	if seen["slow.bin"] != 2001 {
+	if seen["slow.bin"] != latencyInode("slow.bin", 2001) {
 		return 0, fmt.Errorf("listing slow.bin inode=%d", seen["slow.bin"])
 	}
 	if wantEntries == 104 && seen["catalog"] != 3001 {
@@ -389,8 +389,8 @@ func latencyCheckNav(kind string, r latencyReply, wantHandle []byte) (int, error
 		if err := xdr.Read(reader, &attr); err != nil {
 			return 0, err
 		}
-		if attr.Fileid != 1051 || attr.Filesize != 51 || reader.Len() != 0 {
-			return 0, fmt.Errorf("GETATTR id=%d size=%d trailing=%d, want 1051/51/0", attr.Fileid, attr.Filesize, reader.Len())
+		if want := latencyInode("item-050.bin", 1051); attr.Fileid != want || attr.Filesize != 51 || reader.Len() != 0 {
+			return 0, fmt.Errorf("GETATTR id=%d size=%d trailing=%d, want %d/51/0", attr.Fileid, attr.Filesize, reader.Len(), want)
 		}
 		return 0, nil
 	case "lookup":
@@ -502,8 +502,24 @@ func TestNavigationLatency(t *testing.T) {
 	}
 }
 
+// latencyInodes holds the real st_ino of every seeded backing file. The
+// engine refuses a read whose mirror inode the file does not have (ESTALE),
+// so the mirror rows carry these. Scenarios run one at a time.
+var latencyInodes = map[string]uint64{}
+
+// latencyInode is the inode the mirror holds for name: the file's real one
+// when a scenario seeded latencyInodes, else fallback.
+func latencyInode(name string, fallback uint64) uint64 {
+	if ino, ok := latencyInodes[name]; ok {
+		return ino
+	}
+	return fallback
+}
+
 func latencyScenario(t *testing.T, hold time.Duration, held bool) {
 	fuseRoot := t.TempDir()
+	latencyInodes = map[string]uint64{}
+	t.Cleanup(func() { latencyInodes = map[string]uint64{} })
 	store, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -524,12 +540,14 @@ func latencyScenario(t *testing.T, hold time.Duration, held bool) {
 		if err := os.WriteFile(filepath.Join(fuseRoot, name), bytes.Repeat([]byte{'x'}, i+1), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		entries = append(entries, metadata.MakeEntry(name, false, int64(i+1), now, uint64(1001+i)))
+		latencyInodes[name] = inodeOfPath(t, filepath.Join(fuseRoot, name))
+		entries = append(entries, metadata.MakeEntry(name, false, int64(i+1), now, latencyInodes[name]))
 	}
 	if err := os.WriteFile(filepath.Join(fuseRoot, "slow.bin"), []byte(latencyPayload), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	entries = append(entries, metadata.MakeEntry("slow.bin", false, int64(len(latencyPayload)), now, 2001))
+	latencyInodes["slow.bin"] = inodeOfPath(t, filepath.Join(fuseRoot, "slow.bin"))
+	entries = append(entries, metadata.MakeEntry("slow.bin", false, int64(len(latencyPayload)), now, latencyInodes["slow.bin"]))
 	if err := store.BulkInsert(entries, 101); err != nil {
 		t.Fatal(err)
 	}

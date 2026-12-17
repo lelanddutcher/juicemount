@@ -45,7 +45,7 @@ func rulesOnWindow(t *testing.T, blocks int, prof *netprofile.Profile) (*Readahe
 	if prof == nil {
 		prof = slowProfile(t)
 	}
-	rm := NewReadaheadManager(dir, nil, prof)
+	rm := newReadaheadForTest(dir, prof)
 	rm.demand = newDemandGate()
 	ar := &armedReads{br: newBlockingReads()}
 	rm.prefetchReadAt = ar.readAt

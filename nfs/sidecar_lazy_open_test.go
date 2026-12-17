@@ -46,14 +46,14 @@ func TestSidecarRAMOpenDoesNotAcquireBackend(t *testing.T) {
 			if !ok {
 				t.Fatalf("read handle=%T", f)
 			}
-			if cf.fuseFD != nil {
+			if cf.lease != nil {
 				t.Error("complete RAM metadata hit acquired backend descriptor at Open")
 			}
 			got := make([]byte, len(body))
 			if n, err := f.ReadAt(got, 0); n != len(body) || err != nil || !bytes.Equal(got, body) {
 				t.Fatalf("ReadAt=%d,%v body=%q", n, err, got)
 			}
-			if cf.fuseFD != nil {
+			if cf.lease != nil {
 				t.Error("complete RAM metadata hit acquired backend descriptor at ReadAt")
 			}
 		})
@@ -133,7 +133,7 @@ func TestStrongSidecarProofInvalidation(t *testing.T) {
 			if n, err := f.ReadAt(out, 0); n != 0 || !errors.Is(err, pin.ErrSpoolIncomplete) {
 				t.Fatalf("read=%d,%v", n, err)
 			}
-			if f.fuseFD != nil {
+			if f.lease != nil {
 				t.Fatal("invalid clamped proof fell through to backend")
 			}
 		})
@@ -237,7 +237,7 @@ func TestAuthoritativeSizeReturnsDescriptorFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			fd.Close()
-			f.fuseFD = fd
+			f.lease = ownedFileLease(fd)
 		}
 		if _, err := f.AuthoritativeSize(); err == nil {
 			t.Fatal("missing/closed backend accepted as mirror EOF")

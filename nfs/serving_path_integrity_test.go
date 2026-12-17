@@ -80,10 +80,9 @@ func seedFile(t *testing.T, jfs *juiceFS, store *metadata.Store, fuseRoot, rel s
 }
 
 // mirror inserts (or refreshes) the metadata entry for rel with the REAL
-// on-disk size, mimicking what a scan/reconcile would record. A fresh unique
-// inode is minted per call: the mirror's inode is deliberately NOT load-bearing
-// here — the FDPool is keyed by PATH ALONE, which is the entire bug — and
-// minting a new one per recreation matches what a real re-create produces.
+// on-disk size and inode, mimicking what a scan/reconcile would record. The
+// inode is load-bearing: a read goes through the engine, which refuses (ESTALE)
+// a mirror inode the file does not have. A re-create gets a new one on disk.
 func mirror(t *testing.T, store *metadata.Store, fuseRoot, rel string, isDir bool) {
 	t.Helper()
 	full := filepath.Join(fuseRoot, rel)
@@ -91,8 +90,7 @@ func mirror(t *testing.T, store *metadata.Store, fuseRoot, rel string, isDir boo
 	if err != nil {
 		t.Fatalf("stat %s: %v", full, err)
 	}
-	testInodeCounter++
-	if err := store.Insert(metadata.MakeEntry(rel, isDir, fi.Size(), fi.ModTime(), testInodeCounter)); err != nil {
+	if err := store.Insert(metadata.MakeEntry(rel, isDir, fi.Size(), fi.ModTime(), inodeOfPath(t, full))); err != nil {
 		t.Fatalf("persist mirror %s: %v", rel, err)
 	}
 }
@@ -799,7 +797,7 @@ func TestReadOpenDefersFUSEUntilDirectCacheMiss(t *testing.T) {
 	if !ok {
 		t.Fatalf("OpenFile returned %T, want *cachedFile", f)
 	}
-	if cf.fuseFD != nil {
+	if cf.lease != nil {
 		t.Fatal("read-only OpenFile eagerly acquired FUSE despite an attached direct-cache reader")
 	}
 	buf := make([]byte, len("coherent-fallback"))
@@ -809,7 +807,7 @@ func TestReadOpenDefersFUSEUntilDirectCacheMiss(t *testing.T) {
 	if string(buf) != "coherent-fallback" {
 		t.Fatalf("fallback bytes = %q", buf)
 	}
-	if cf.fuseFD == nil {
+	if cf.lease == nil {
 		t.Fatal("direct-cache miss did not lazily acquire the coherent FUSE descriptor")
 	}
 	if err := cf.Close(); err != nil {
@@ -852,7 +850,7 @@ func TestSidecarRAMHitPrecedesDirectCacheMetadataLookup(t *testing.T) {
 	if after.DirectSSDCacheMiss != before.DirectSSDCacheMiss {
 		t.Fatalf("RAM hit paid a direct-cache metadata lookup: misses = %d -> %d", before.DirectSSDCacheMiss, after.DirectSSDCacheMiss)
 	}
-	if cf.fuseFD != nil {
+	if cf.lease != nil {
 		t.Fatal("RAM sidecar hit acquired a FUSE descriptor")
 	}
 }

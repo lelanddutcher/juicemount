@@ -26,9 +26,9 @@ import (
 // path after replacement. It intentionally does not exercise the hourly mount
 // scheduler or Manager's separate background-job orchestration.
 func TestReplacementDeferredGCThroughBG(t *testing.T) {
-	const oldTracking = "3:65536"
 	body := bytes.Repeat([]byte("new-live-gc-"), 18000)
 	f, rt := newReplacementFreshFixture(t, body)
+	oldTracking := fmt.Sprintf("%d:65536", boundIno.Load())
 	oldObject := filepath.Join(rt.objectRoot, "chunks", "0", "0", "77_0_65536")
 	if err := os.MkdirAll(filepath.Dir(oldObject), 0700); err != nil {
 		t.Fatal(err)
@@ -65,15 +65,15 @@ func TestReplacementDeferredGCThroughBG(t *testing.T) {
 		t.Fatalf("publication factory=%d rename=%d", f.factories, f.backend.renames)
 	}
 	current, err := f.backend.Stat("clip.mov")
-	if err != nil || current.Inode == 3 || current.Length != uint64(len(body)) {
+	if err != nil || current.Inode == boundIno.Load() || current.Length != uint64(len(body)) {
 		t.Fatalf("published destination=%+v err=%v", current, err)
 	}
 	raw := f.x.rdb
 	rctx := context.Background()
-	if n, err := raw.Exists(rctx, "i3").Result(); err != nil || n != 0 {
+	if n, err := raw.Exists(rctx, boundInodeKey()).Result(); err != nil || n != 0 {
 		t.Fatalf("old inode remains: n=%d err=%v", n, err)
 	}
-	oldGraph, err := raw.LRange(rctx, "c3_0", 0, -1).Result()
+	oldGraph, err := raw.LRange(rctx, boundChunkKey(0), 0, -1).Result()
 	if err != nil || len(oldGraph) != 1 || len(oldGraph[0]) != 24 || binary.BigEndian.Uint64([]byte(oldGraph[0])[4:12]) != 77 {
 		t.Fatalf("old graph=%d slices err=%v", len(oldGraph), err)
 	}
@@ -156,7 +156,7 @@ func TestReplacementDeferredGCThroughBG(t *testing.T) {
 	beforeMacScan := rt.proxy.Stats.Snapshot()
 	macScanStart := time.Now()
 	if err := macMeta.ScanDeletedObject(jfsmeta.Background(), nil, nil, nil, func(ino jfsmeta.Ino, size uint64, _ int64) (bool, error) {
-		if ino != 3 || size != 65536 {
+		if uint64(ino) != boundIno.Load() || size != 65536 {
 			return false, fmt.Errorf("unexpected pending file %d:%d", ino, size)
 		}
 		macSeen++
@@ -173,7 +173,7 @@ func TestReplacementDeferredGCThroughBG(t *testing.T) {
 	}
 	matchedGCUnit := false
 	for _, d := range afterMacScan.Recent {
-		if !d.Time.Before(macScanStart) && d.Principal == "mac-test" && d.Kind == respproxy.KindMac && d.Outcome == respproxy.DecDeny && d.Reason == respproxy.ReasonUnknownKey && strings.Contains(d.Unit, "DEL c3_0") && strings.Contains(d.Unit, "HINCRBY sliceRef") {
+		if !d.Time.Before(macScanStart) && d.Principal == "mac-test" && d.Kind == respproxy.KindMac && d.Outcome == respproxy.DecDeny && d.Reason == respproxy.ReasonUnknownKey && strings.Contains(d.Unit, "DEL "+boundChunkKey(0)) && strings.Contains(d.Unit, "HINCRBY sliceRef") {
 			matchedGCUnit = true
 			break
 		}
@@ -183,7 +183,7 @@ func TestReplacementDeferredGCThroughBG(t *testing.T) {
 	}
 	checkOldPresent := func() {
 		t.Helper()
-		graph, err := raw.LRange(rctx, "c3_0", 0, -1).Result()
+		graph, err := raw.LRange(rctx, boundChunkKey(0), 0, -1).Result()
 		if err != nil || !reflect.DeepEqual(graph, oldGraph) {
 			t.Fatalf("Mac changed old graph: %v", err)
 		}
@@ -253,7 +253,7 @@ func TestReplacementDeferredGCThroughBG(t *testing.T) {
 	bgSeen := 0
 	bgScan := func() error {
 		return bgMeta.ScanDeletedObject(jfsmeta.Background(), nil, nil, nil, func(ino jfsmeta.Ino, size uint64, _ int64) (bool, error) {
-			if ino != 3 || size != 65536 {
+			if uint64(ino) != boundIno.Load() || size != 65536 {
 				return false, fmt.Errorf("unexpected BG pending file %d:%d", ino, size)
 			}
 			bgSeen++
@@ -274,7 +274,7 @@ func TestReplacementDeferredGCThroughBG(t *testing.T) {
 	}
 	checkCleaned := func() {
 		t.Helper()
-		for _, key := range []string{"i3", "c3_0"} {
+		for _, key := range []string{boundInodeKey(), "c3_0"} {
 			if n, err := raw.Exists(rctx, key).Result(); err != nil || n != 0 {
 				t.Fatalf("old key %s remains: n=%d err=%v", key, n, err)
 			}

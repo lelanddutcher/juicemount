@@ -251,6 +251,7 @@ func replacementProcessRefuse(t *testing.T, root, raw string) {
 		t.Fatalf("private image: %v", err)
 	}
 	x := &boundCacheFixture{raw: raw, volumeUUID: replacementProcessUUID, db: filepath.Join(root, "metadata.db"), state: filepath.Join(root, "state"), fuseRoot: filepath.Join(root, "fuse"), want: bytes.Repeat([]byte{'B'}, 65536), store: store}
+	replacementProcessLoadIno(t, root, x)
 	x.rc, err = metadata.NewRedisClientDeferred(raw, store)
 	if err != nil {
 		t.Fatal(err)

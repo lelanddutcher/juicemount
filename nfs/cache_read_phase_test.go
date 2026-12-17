@@ -44,7 +44,7 @@ func (h *phaseMappingHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook
 		}
 		mapping := false
 		for _, arg := range cmd.Args() {
-			if fmt.Sprint(arg) == "c3_0" {
+			if fmt.Sprint(arg) == boundChunkKey(0) {
 				mapping = true
 				break
 			}
@@ -122,8 +122,8 @@ func assertPhaseRead(t *testing.T, cf *cachedFile, marker byte, backing bool) {
 	t.Helper()
 	got := make([]byte, 4096)
 	n, err := cf.ReadAt(got, 0)
-	if n != len(got) || err != nil || !bytes.Equal(got, bytes.Repeat([]byte{marker}, len(got))) || (cf.fuseFD != nil) != backing {
-		t.Fatalf("read = n=%d err=%v first=%q backingOpen=%v; want %q backing=%v", n, err, got[:min(n, 8)], cf.fuseFD != nil, marker, backing)
+	if n != len(got) || err != nil || !bytes.Equal(got, bytes.Repeat([]byte{marker}, len(got))) || (cf.lease != nil) != backing {
+		t.Fatalf("read = n=%d err=%v first=%q backingOpen=%v; want %q backing=%v", n, err, got[:min(n, 8)], cf.lease != nil, marker, backing)
 	}
 }
 
@@ -132,8 +132,8 @@ func assertPhaseTracedRead(t *testing.T, cf *cachedFile, marker byte, backing bo
 	trace := cachedReadTrace{QualificationNS: 1, DescriptorAcquireNS: 1, FinalRoute: "stale", Reader: cache.ReadTrace{Outcome: "stale"}}
 	got := make([]byte, 4096)
 	n, err := cf.readAtTraced(got, 0, &trace)
-	if n != len(got) || err != nil || !bytes.Equal(got, bytes.Repeat([]byte{marker}, len(got))) || (cf.fuseFD != nil) != backing {
-		t.Fatalf("traced read = n=%d err=%v backingOpen=%v trace=%+v", n, err, cf.fuseFD != nil, trace)
+	if n != len(got) || err != nil || !bytes.Equal(got, bytes.Repeat([]byte{marker}, len(got))) || (cf.lease != nil) != backing {
+		t.Fatalf("traced read = n=%d err=%v backingOpen=%v trace=%+v", n, err, cf.lease != nil, trace)
 	}
 	if trace.ReturnedBytes != n || trace.FinalResultClass != "ok" || trace.TotalNS <= 0 {
 		t.Fatalf("traced reply does not describe returned bytes: %+v", trace)
@@ -176,7 +176,7 @@ func TestBoundCacheReadPhaseHeldMappingFallsBackWithResidentBytes(t *testing.T) 
 		warmTrace.FinalRoute != "verified_ssd" || warmTrace.DescriptorAcquireNS != 0 || warmTrace.FUSEReadNS != 0 {
 		t.Fatalf("warm same-call attribution = %+v", warmTrace)
 	}
-	reader.InvalidateSliceCache(3)
+	reader.InvalidateSliceCache(boundIno.Load())
 	assertPhasePathQualified(t, x, reader)
 	blockDir, err := cache.VolumeCacheDir("selected-volume")
 	if err != nil {
@@ -257,8 +257,8 @@ func TestBoundCacheReadPhaseHeldMappingFallsBackWithResidentBytes(t *testing.T) 
 	select {
 	case r := <-done:
 		if r.err != nil || r.n != 4096 || !bytes.Equal(r.data, bytes.Repeat([]byte{'F'}, 4096)) ||
-			cf.fuseFD == nil || r.mappingFinished != 2 {
-			t.Fatalf("mapping miss fallback = n=%d err=%v backingOpen=%v finishedMappings=%d", r.n, r.err, cf.fuseFD != nil, r.mappingFinished)
+			cf.lease == nil || r.mappingFinished != 2 {
+			t.Fatalf("mapping miss fallback = n=%d err=%v backingOpen=%v finishedMappings=%d", r.n, r.err, cf.lease != nil, r.mappingFinished)
 		}
 		if r.trace.Reader.Outcome != "mapping_deadline" || r.trace.Reader.MappingRemoteSharedCount != 1 ||
 			r.trace.Reader.MappingLookupCount != 1 || r.trace.FinalRoute != "fuse_online" ||
@@ -357,7 +357,7 @@ func TestBoundCacheReadPhaseCorruptBlockIsUnverified(t *testing.T) {
 	}
 	hook.armed.Store(true)
 	stale := cache.ReadTrace{Outcome: "block_unavailable", MappingLookupCount: 99, MappingRemoteSharedCount: 99}
-	if n, err := reader.ReadBlockWithMappingTimeoutTrace(context.Background(), 3, 0, make([]byte, 4096), 500*time.Millisecond, &stale); n != 0 || !errors.Is(err, cache.ErrCacheMiss) ||
+	if n, err := reader.ReadBlockWithMappingTimeoutTrace(context.Background(), boundIno.Load(), 0, make([]byte, 4096), 500*time.Millisecond, &stale); n != 0 || !errors.Is(err, cache.ErrCacheMiss) ||
 		stale.Outcome != "block_unverified_or_read_error" || stale.MappingLookupCount != 1 || stale.MappingRemoteSharedCount != 0 {
 		t.Fatalf("reused reader trace retained stale outcome: n=%d err=%v trace=%+v", n, err, stale)
 	}

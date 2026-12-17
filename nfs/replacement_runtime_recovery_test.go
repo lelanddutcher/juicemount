@@ -171,7 +171,7 @@ func TestReplacementBornRuntimeLeaseChanges(t *testing.T) {
 				t.Fatalf("birth: %+v %v", born, err)
 			}
 			used, _ := f.spool.Capacity()
-			keys := []string{"i3", "c3_0", "d4", "i" + fmt.Sprint(stage.Inode), "c" + fmt.Sprint(stage.Inode) + "_0", opKey, replaceguard.BirthInodeKey(stage.Inode), replaceguard.Key(stage.Inode)}
+			keys := []string{boundInodeKey(), boundChunkKey(0), "d4", "i" + fmt.Sprint(stage.Inode), "c" + fmt.Sprint(stage.Inode) + "_0", opKey, replaceguard.BirthInodeKey(stage.Inode), replaceguard.Key(stage.Inode)}
 			snapshot := func() []string {
 				t.Helper()
 				out := make([]string, len(keys))

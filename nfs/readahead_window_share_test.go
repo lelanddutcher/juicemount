@@ -57,7 +57,7 @@ func testSlowWindowLeavesDrainerASlotMode(t *testing.T, fgHeld int, fgLate, rule
 	resetFUSEDataGateCounts()
 	t.Cleanup(func() { resetFUSEDataGateCounts() })
 	dir, name := windowTestFile(t, 400)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	warmup := 200 * time.Millisecond
 	if rulesOn {
 		rm.demand = newDemandGate()
@@ -159,7 +159,7 @@ func TestSlowWindowsLeaveForegroundBulkTokens(t *testing.T) {
 		t.Skip("Read-QoS disabled")
 	}
 	dir, name := windowTestFile(t, 400)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	defer rm.Stop()
 	rm.prefetchReadAt = func(fd *os.File, buf []byte, off int64) (int, error) {
 		time.Sleep(500 * time.Millisecond)
@@ -213,7 +213,7 @@ func TestSlowWindowRoundsAreBounded(t *testing.T) {
 	resetPrefetchOfflineState(t)
 	forceDefaultClass(t, netprofile.ClassSlow)
 	dir, name := windowTestFile(t, 40)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	defer rm.Stop()
 	var captures atomic.Int32
 	rm.mappingCapture = func(uint64, string) *readaheadMappingJob {
@@ -259,7 +259,7 @@ func TestSlowWindowStopsOnMeteredHandoff(t *testing.T) {
 	forceDefaultClass(t, netprofile.ClassSlow)
 	dir, name := windowTestFile(t, 64)
 	prof := slowProfile(t)
-	rm := NewReadaheadManager(dir, nil, prof)
+	rm := newReadaheadForTest(dir, prof)
 	windowMechanicsOnly(rm)
 	defer rm.Stop()
 	br := newBlockingReads()
@@ -286,7 +286,7 @@ func TestSlowWindowStopsOnBindingShutdown(t *testing.T) {
 	resetPrefetchOfflineState(t)
 	forceDefaultClass(t, netprofile.ClassSlow)
 	dir, name := windowTestFile(t, 64)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	windowMechanicsOnly(rm)
 	defer rm.Stop()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -338,7 +338,7 @@ func TestSlowWindowEndsRoundWhenGateFull(t *testing.T) {
 		held = append(held, rel)
 	}
 	dir, name := windowTestFile(t, 32)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	defer rm.Stop()
 	var reads atomic.Int32
 	rm.prefetchReadAt = func(fd *os.File, buf []byte, off int64) (int, error) {
@@ -374,7 +374,7 @@ func TestSlowWindowStopsAtEOF(t *testing.T) {
 	forceDefaultClass(t, netprofile.ClassSlow)
 	const blocks = 5
 	dir, name := windowTestFile(t, blocks)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	defer rm.Stop()
 	var pastEOF atomic.Int32
 	var log readLog
@@ -438,7 +438,7 @@ func TestSlowWindowNextRoundStartsWhileLastBlocksDrain(t *testing.T) {
 	resetFUSEDataGateCounts()
 	t.Cleanup(func() { resetFUSEDataGateCounts() })
 	dir, name := windowTestFile(t, 32)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	defer rm.Stop()
 	rm.policyOverride = func() netprofile.ReadaheadPolicy {
 		return netprofile.ReadaheadPolicy{Enabled: true, SeqThreshold: 4, Blocks: 2, Workers: 4, ParallelFetch: true}
@@ -476,7 +476,7 @@ func TestSlowWindowFollowsAGrowingFile(t *testing.T) {
 	resetPrefetchOfflineState(t)
 	forceDefaultClass(t, netprofile.ClassSlow)
 	dir, name := windowTestFile(t, 5)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	defer rm.Stop()
 	rm.sizeHintTTL = 20 * time.Millisecond
 	var pastOldEnd atomic.Int32

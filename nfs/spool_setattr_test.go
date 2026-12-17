@@ -534,7 +534,7 @@ func TestOfflineCompleteMetadataReadWithEOFSeedsFollowingRewrite(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fuseRoot, name), original, 0o644); err != nil {
 		t.Fatalf("seed FUSE-created sidecar: %v", err)
 	}
-	meta := metadata.MakeEntry(name, false, int64(len(original)), time.Now().Add(-time.Minute), 727272)
+	meta := metadata.MakeEntry(name, false, int64(len(original)), time.Now().Add(-time.Minute), inodeOfPath(t, filepath.Join(fuseRoot, name)))
 	if err := jfs.handler.store.Insert(meta); err != nil {
 		t.Fatalf("seed sidecar metadata: %v", err)
 	}

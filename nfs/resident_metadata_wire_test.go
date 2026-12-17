@@ -155,7 +155,7 @@ func TestResidentMetadataRefusesMissingAndChangedAuthority(t *testing.T) {
 			if preparedErr == nil && admissionErr == nil {
 				t.Fatal("changed authority retained both resident and READ-admission proof")
 			}
-			if f.fuseFD != nil {
+			if f.lease != nil {
 				t.Fatal("authority check opened backing descriptor")
 			}
 		})

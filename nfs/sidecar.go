@@ -505,7 +505,8 @@ func (h *JuiceMountHandler) cacheWrittenMetadataFromFUSE(name string, fd *os.Fil
 		return
 	}
 	proof := h.beginStrongSidecarRead(name)
-	if !sidecarSourceMatches(proof, fd, metrics.FUSESrcForeground) {
+	fl := fileLease(fd) // the caller owns fd
+	if !sidecarSourceMatches(proof, fl, metrics.FUSESrcForeground) {
 		proof = nil
 	}
 	body := make([]byte, size+1)
@@ -514,7 +515,7 @@ func (h *JuiceMountHandler) cacheWrittenMetadataFromFUSE(name string, fd *os.Fil
 		return
 	}
 	h.publishMetadataSnapshot(name, generation, body[:n], mtime, size)
-	if sidecarSourceMatches(proof, fd, metrics.FUSESrcForeground) {
+	if sidecarSourceMatches(proof, fl, metrics.FUSESrcForeground) {
 		h.publishStrongSidecarRead(proof, body[:n])
 	}
 }
@@ -713,7 +714,8 @@ func (h *JuiceMountHandler) warmSidecar(name, fusePath string) bool {
 		return false
 	}
 	defer f.Close()
-	if !sidecarSourceMatches(proof, f, metrics.FUSESrcSidecarWarm) {
+	fl := fileLease(f) // this function owns f
+	if !sidecarSourceMatches(proof, fl, metrics.FUSESrcSidecarWarm) {
 		proof = nil
 	}
 	// The extra byte distinguishes a whole body from a stale-low mirror prefix.
@@ -732,7 +734,7 @@ func (h *JuiceMountHandler) warmSidecar(name, fusePath string) bool {
 		return false
 	}
 	h.sidecar.put(name, buf[:n], mtime, size)
-	if sidecarSourceMatches(proof, f, metrics.FUSESrcSidecarWarm) {
+	if sidecarSourceMatches(proof, fl, metrics.FUSESrcSidecarWarm) {
 		h.publishStrongSidecarRead(proof, buf[:n])
 	}
 	metrics.Default().IncSidecarWarmPopulated()
@@ -1199,6 +1201,12 @@ func (h *JuiceMountHandler) onSidecarSkipped(nfsPath string) bool {
 		return false
 	}
 	if h.fdPool != nil && h.fdPool.HasOpenRefs(h.fusePath+"/"+nfsPath) {
+		return false
+	}
+	if h.reads.HasOpenRefs(nfsPath) {
+		return false
+	}
+	if e := h.store.LookupByPath(nfsPath); e != nil && h.reads.HasOpenInode(e.Inode) {
 		return false
 	}
 	h.sidecar.invalidate(nfsPath)

@@ -95,7 +95,7 @@ func TestPrefetchIsGated(t *testing.T) {
 	// Baseline FIRST, ungated. Without it a shed inside prefetch for an
 	// unrelated reason (bulk-QoS token, worker budget, fd open) would make the
 	// gated assertion below pass while proving nothing.
-	base := NewReadaheadManager(dir, nil, nil)
+	base := newReadaheadForTest(dir, nil)
 	base.prefetch("big.bin", 0, 2*readaheadBlockSize, 4)
 	base.statsMu.Lock()
 	baseline := base.prefetched
@@ -108,7 +108,7 @@ func TestPrefetchIsGated(t *testing.T) {
 	drain := fillFUSEDataGate(t)
 	defer drain()
 
-	rm := NewReadaheadManager(dir, nil, nil)
+	rm := newReadaheadForTest(dir, nil)
 	rm.prefetch("big.bin", 0, 2*readaheadBlockSize, 4)
 	rm.statsMu.Lock()
 	got := rm.prefetched

@@ -100,7 +100,7 @@ func TestUnpinnedResidentWireReadNeedsNoRemoteMetadata(t *testing.T) {
 	// missing mapping was not misclassified as a resident SSD hit.
 	pin.SetOffline(false)
 	reader.SetRemoteAvailable(true) // negative control must reach the armed mapping hook
-	reader.InvalidateSliceCache(3)
+	reader.InvalidateSliceCache(boundIno.Load())
 	assertPhasePathQualified(t, x, reader)
 	beforeMappings, beforeProofs := hook.calls.Load(), remoteProofs.Load()
 	beforeFUSE := fuseCellCounts(t)

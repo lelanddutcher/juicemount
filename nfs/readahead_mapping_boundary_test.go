@@ -94,7 +94,7 @@ func TestOrdinaryReadaheadPreparesSuccessfulTargetMapping(t *testing.T) {
 	pipe := x.rdb.Pipeline()
 	pipe.HSet(ctx, "d2", "clip.mov", edge[:])
 	pipe.Set(ctx, "i"+strconv.FormatUint(inode, 10), (&meta.Attr{Typ: meta.TypeFile, Parent: 2, Length: uint64(sourceSize), Mtime: 1700000000, Mtimensec: 123}).Marshal(), 0)
-	pipe.Del(ctx, "c3_0")
+	pipe.Del(ctx, boundChunkKey(0))
 	for chunk := 0; chunk < 2; chunk++ {
 		key := "c" + strconv.FormatUint(inode, 10) + "_" + strconv.Itoa(chunk)
 		for part := 0; part < 16; part++ {
@@ -153,8 +153,8 @@ func TestOrdinaryReadaheadPreparesSuccessfulTargetMapping(t *testing.T) {
 	t.Cleanup(func() { h.StopHandler(); reader.Stop(); _ = serviceClient.Close() })
 	cf := openBoundCacheFile(t, x)
 	first := make([]byte, 4096)
-	if n, err := cf.ReadAt(first, 0); n != len(first) || err != nil || !bytes.Equal(first, make([]byte, len(first))) || cf.fuseFD != nil {
-		t.Fatalf("ordinary first-chunk qualification n=%d err=%v FUSE=%v", n, err, cf.fuseFD != nil)
+	if n, err := cf.ReadAt(first, 0); n != len(first) || err != nil || !bytes.Equal(first, make([]byte, len(first))) || cf.lease != nil {
+		t.Fatalf("ordinary first-chunk qualification n=%d err=%v FUSE=%v", n, err, cf.lease != nil)
 	}
 	selected := metadata.CachePathBinding{Digest: binding.Backend, FormatUUID: binding.UUID}
 	if !x.paths.CachePathEligible(selected, id) {
@@ -184,8 +184,8 @@ func TestOrdinaryReadaheadPreparesSuccessfulTargetMapping(t *testing.T) {
 	cf.readahead = rm
 	for _, off := range []int64{48 << 20, 52 << 20, 56 << 20, 60 << 20} {
 		got := make([]byte, readaheadBlockSize)
-		if n, err := cf.ReadAt(got, off); n != len(got) || err != nil || !bytes.Equal(got, zeroBlock) || cf.fuseFD != nil {
-			t.Fatalf("ordinary chunk-zero demand off=%d n=%d err=%v FUSE=%v", off, n, err, cf.fuseFD != nil)
+		if n, err := cf.ReadAt(got, off); n != len(got) || err != nil || !bytes.Equal(got, zeroBlock) || cf.lease != nil {
+			t.Fatalf("ordinary chunk-zero demand off=%d n=%d err=%v FUSE=%v", off, n, err, cf.lease != nil)
 		}
 	}
 	select {
@@ -239,8 +239,8 @@ func TestOrdinaryReadaheadPreparesSuccessfulTargetMapping(t *testing.T) {
 	fuseBefore := fuseCellCounts(t)
 	control := openBoundCacheFile(t, x)
 	controlBuf := make([]byte, 4096)
-	if n, err := control.ReadAt(controlBuf, 0); n != len(controlBuf) || err != nil || !bytes.Equal(controlBuf, make([]byte, len(controlBuf))) || control.fuseFD != nil {
-		t.Fatalf("mapped control n=%d err=%v FUSE=%v", n, err, control.fuseFD != nil)
+	if n, err := control.ReadAt(controlBuf, 0); n != len(controlBuf) || err != nil || !bytes.Equal(controlBuf, make([]byte, len(controlBuf))) || control.lease != nil {
+		t.Fatalf("mapped control n=%d err=%v FUSE=%v", n, err, control.lease != nil)
 	}
 	if hook.calls.Load() != 0 || unexpectedProofs.Load() != 0 || metrics.Default().Snapshot().DirectSSDCacheHit-beforeControl.DirectSSDCacheHit != 1 {
 		t.Fatalf("mapped control consulted metadata: mapping=%d proof=%d SSDdelta=%d", hook.calls.Load(), unexpectedProofs.Load(), metrics.Default().Snapshot().DirectSSDCacheHit-beforeControl.DirectSSDCacheHit)
@@ -253,8 +253,8 @@ func TestOrdinaryReadaheadPreparesSuccessfulTargetMapping(t *testing.T) {
 	target := openBoundCacheFile(t, x)
 	targetBuf := make([]byte, 4096)
 	n, readErr := target.ReadAt(targetBuf, cache.ChunkSize)
-	if n != len(targetBuf) || readErr != nil || !bytes.Equal(targetBuf, make([]byte, len(targetBuf))) || target.fuseFD != nil {
-		t.Fatalf("first target demand n=%d err=%v FUSE=%v", n, readErr, target.fuseFD != nil)
+	if n != len(targetBuf) || readErr != nil || !bytes.Equal(targetBuf, make([]byte, len(targetBuf))) || target.lease != nil {
+		t.Fatalf("first target demand n=%d err=%v FUSE=%v", n, readErr, target.lease != nil)
 	}
 	if hook.calls.Load() != 0 || unexpectedProofs.Load() != 0 || metrics.Default().Snapshot().DirectSSDCacheHit-beforeTarget.DirectSSDCacheHit != 1 {
 		t.Fatalf("first target demand consulted remote metadata: mapping=%d proof=%d SSDdelta=%d", hook.calls.Load(), unexpectedProofs.Load(), metrics.Default().Snapshot().DirectSSDCacheHit-beforeTarget.DirectSSDCacheHit)

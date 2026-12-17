@@ -37,6 +37,7 @@ func replacementProcessBody() []byte {
 }
 
 type replacementProcessReady struct {
+	BoundIno             uint64 `json:"bound_ino"` // the child fixture's real inode of the original file
 	Cut                  string `json:"cut"`
 	PID                  int    `json:"pid"`
 	RowID                int64  `json:"row_id"`
@@ -97,11 +98,11 @@ func replacementProcessOriginalHashes(t *testing.T, x *boundCacheFixture) (strin
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	attr, err := x.rdb.Get(ctx, "i3").Bytes()
+	attr, err := x.rdb.Get(ctx, boundInodeKey()).Bytes()
 	if err != nil {
 		t.Fatal(err)
 	}
-	graph, err := x.rdb.LRange(ctx, "c3_0", 0, -1).Result()
+	graph, err := x.rdb.LRange(ctx, boundChunkKey(0), 0, -1).Result()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,6 +250,22 @@ func (f *replacementProcessBlockFile) WriteAt(p []byte, off int64) (int, error) 
 	return n, err
 }
 
+// replacementProcessLoadIno gives a process that reopens the seed's fixture
+// the inode the seed's file had: the seed wrote it into ready.json.
+func replacementProcessLoadIno(t *testing.T, root string, x *boundCacheFixture) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, "ready.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ready replacementProcessReady
+	if err := json.Unmarshal(data, &ready); err != nil {
+		t.Fatal(err)
+	}
+	x.ino = ready.BoundIno
+	boundIno.Store(ready.BoundIno)
+}
+
 func replacementProcessSeed(t *testing.T, root, raw, cut string) {
 	t.Helper()
 	for _, name := range []string{"state", "fuse", "spool", "objects"} {
@@ -312,8 +329,9 @@ func replacementProcessSeed(t *testing.T, root, raw, cut string) {
 		opBirth, inodeBirth := replacementProcessBirthHashes(t, x, w.OperationID, stage.Inode)
 		used, _ := spool.Capacity()
 		replacementProcessReceipt(t, root, "ready.json", replacementProcessReady{
-			Cut: cut,
-			PID: os.Getpid(), RowID: row.ID, SpoolPath: row.SpoolFile, OperationID: w.OperationID,
+			BoundIno: boundIno.Load(),
+			Cut:      cut,
+			PID:      os.Getpid(), RowID: row.ID, SpoolPath: row.SpoolFile, OperationID: w.OperationID,
 			Phase: publication.Phase, StagePath: publication.StagePath, StageInode: stage.Inode,
 			StageLength: stage.Length, ProxyURL: rt.url, ProxyIncarnation: rt.proxy.Incarnation(),
 			OriginalAttrSHA256: originalAttr, OriginalGraphSHA256: originalGraph,
@@ -458,6 +476,7 @@ func replacementProcessResume(t *testing.T, root, raw string) {
 	x := &boundCacheFixture{raw: raw, volumeUUID: replacementProcessUUID, db: filepath.Join(root, "metadata.db"),
 		state: filepath.Join(root, "state"), fuseRoot: filepath.Join(root, "fuse"),
 		want: bytes.Repeat([]byte{'B'}, 65536), store: store}
+	replacementProcessLoadIno(t, root, x)
 	x.rc, err = metadata.NewRedisClientDeferred(raw, store)
 	if err != nil {
 		t.Fatal(err)
@@ -561,6 +580,7 @@ func replacementProcessResume(t *testing.T, root, raw string) {
 	if err := json.Unmarshal(readyData, &ready); err != nil {
 		t.Fatal(err)
 	}
+	boundIno.Store(ready.BoundIno)
 	if ready.Cut != cut || ready.ServerRecordSHA256 != serverHash ||
 		ready.PID == os.Getpid() || ready.OperationID != w.OperationID || ready.RowID != row.ID ||
 		ready.StagePath != publication.StagePath || ready.StageInode != stage.Inode ||

@@ -147,7 +147,7 @@ func (f *cachedFile) readLegacySidecarUpgrade(proof *sidecarReadProof, p []byte)
 		return 0, nil, false
 	}
 	body := make([]byte, proof.identity.Size+1)
-	n, err := boundedFUSEFileReadAt(f.fuseFD, body, 0, fuseReadTimeout())
+	n, err := boundedFUSELeaseReadAt(f.lease, body, 0, fuseReadTimeout())
 	if int64(n) != proof.identity.Size || !errors.Is(err, io.EOF) {
 		return 0, nil, false
 	}
@@ -253,15 +253,15 @@ func (f *cachedFile) completedSidecarSourceProof() *sidecarReadProof {
 
 // EOF alone could describe an old descriptor retained across replacement.
 // Ineligible sources stay on the legacy lane; they never mint a strong proof.
-func sidecarSourceMatches(proof *sidecarReadProof, fd *os.File, src metrics.FUSESource) bool {
-	if proof == nil || fd == nil {
+func sidecarSourceMatches(proof *sidecarReadProof, l *readHandleLease, src metrics.FUSESource) bool {
+	if proof == nil || l == nil {
 		return false
 	}
 	bound := fuseStatTimeout()
 	if src == metrics.FUSESrcSidecarWarm {
 		bound = warmOpTimeout()
 	}
-	info, err := boundedDescriptorStatFromSource(src, fd, bound)
+	info, err := leaseStat(src, l, bound)
 	if err != nil {
 		return false
 	}
@@ -294,7 +294,7 @@ func (f *cachedFile) captureSidecarSourceProof(off int64, count int) *sidecarRea
 	if proof == nil || int64(count) < proof.identity.Size {
 		return nil
 	}
-	if !sidecarSourceMatches(proof, f.fuseFD, metrics.FUSESrcForeground) {
+	if !sidecarSourceMatches(proof, f.lease, metrics.FUSESrcForeground) {
 		return nil
 	}
 	return proof
@@ -331,7 +331,7 @@ func (f *cachedFile) publishSidecarSourceProof(proof *sidecarReadProof, body []b
 	if proof == nil || int64(len(body)) != proof.identity.Size {
 		return
 	}
-	if sidecarSourceMatches(proof, f.fuseFD, metrics.FUSESrcForeground) {
+	if sidecarSourceMatches(proof, f.lease, metrics.FUSESrcForeground) {
 		f.handler.publishStrongSidecarRead(proof, body)
 		// Keep the proof of these bytes separate from the immutable Open-time
 		// cache handle. Concurrent reads may publish the same identity, but must

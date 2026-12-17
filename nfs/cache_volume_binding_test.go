@@ -8,10 +8,12 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -33,8 +35,18 @@ type boundCacheFixture struct {
 	session                              *cache.Session
 	paths                                *metadata.CachePathEligibility
 	want                                 []byte
+	ino                                  uint64 // the real st_ino of media/clip.mov: the engine refuses another
 	raw, db, state, fuseRoot, volumeUUID string
 }
+
+// boundIno is the inode of media/clip.mov in the fixture in use (tests run
+// one at a time). It is the real st_ino of the backing file, so Redis keys
+// and mirror rows built from it agree with what the engine reads.
+var boundIno atomic.Uint64
+
+func boundInodeKey() string { return fmt.Sprintf("i%d", boundIno.Load()) }
+
+func boundChunkKey(index int) string { return fmt.Sprintf("c%d_%d", boundIno.Load(), index) }
 
 func newBoundCacheFixture(t *testing.T, handlerOpts ...HandlerOption) *boundCacheFixture {
 	t.Helper()
@@ -98,6 +110,17 @@ func seedBoundCacheFixture(t *testing.T, x *boundCacheFixture, handlerOpts ...Ha
 		binary.BigEndian.PutUint64(v[1:], inode)
 		return v
 	}
+	// The Redis graph and the mirror name the file by its real inode: a read
+	// goes through the engine, which refuses a mirror inode the file lacks.
+	backing := filepath.Join(x.fuseRoot, "media/clip.mov")
+	if err = os.MkdirAll(filepath.Dir(backing), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(backing, bytes.Repeat([]byte{'F'}, len(x.want)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	x.ino = inodeOfPath(t, backing)
+	boundIno.Store(x.ino)
 	var record [24]byte
 	binary.BigEndian.PutUint64(record[4:12], 77)
 	binary.BigEndian.PutUint32(record[12:16], uint32(len(x.want)))
@@ -107,24 +130,17 @@ func seedBoundCacheFixture(t *testing.T, x *boundCacheFixture, handlerOpts ...Ha
 	pipe.Set(ctx, "i1", attr(meta.TypeDirectory, 1, 0), 0)
 	pipe.HSet(ctx, "d1", "media", edge(meta.TypeDirectory, 2))
 	pipe.Set(ctx, "i2", attr(meta.TypeDirectory, 1, 0), 0)
-	pipe.HSet(ctx, "d2", "clip.mov", edge(meta.TypeFile, 3))
-	pipe.Set(ctx, "i3", attr(meta.TypeFile, 2, uint64(len(x.want))), 0)
-	pipe.RPush(ctx, "c3_0", string(record[:]))
+	pipe.HSet(ctx, "d2", "clip.mov", edge(meta.TypeFile, x.ino))
+	pipe.Set(ctx, boundInodeKey(), attr(meta.TypeFile, 2, uint64(len(x.want))), 0)
+	pipe.RPush(ctx, boundChunkKey(0), string(record[:]))
 	if _, err = pipe.Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range []*metadata.Entry{metadata.MakeEntry("media", true, 0, time.Unix(1700000000, 123), 2), metadata.MakeEntry("media/clip.mov", false, int64(len(x.want)), time.Unix(1700000000, 123), 3)} {
+	for _, e := range []*metadata.Entry{metadata.MakeEntry("media", true, 0, time.Unix(1700000000, 123), 2), metadata.MakeEntry("media/clip.mov", false, int64(len(x.want)), time.Unix(1700000000, 123), x.ino)} {
 		e.MtimeNsecKnown = true
 		if err = x.store.Insert(e); err != nil {
 			t.Fatal(err)
 		}
-	}
-	backing := filepath.Join(x.fuseRoot, "media/clip.mov")
-	if err = os.MkdirAll(filepath.Dir(backing), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(backing, bytes.Repeat([]byte{'F'}, len(x.want)), 0600); err != nil {
-		t.Fatal(err)
 	}
 	chunks, err := cache.VolumeCacheDir(x.volumeUUID)
 	if err != nil {
@@ -188,8 +204,8 @@ func TestBoundCacheProvesLegacyPathThenReadsOffline(t *testing.T) {
 	x := newBoundCacheFixture(t)
 	cf := openBoundCacheFile(t, x)
 	got := make([]byte, len(x.want))
-	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, x.want) || cf.fuseFD != nil {
-		t.Fatalf("qualified direct read = %d %v, FUSE=%v", n, err, cf.fuseFD != nil)
+	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, x.want) || cf.lease != nil {
+		t.Fatalf("qualified direct read = %d %v, FUSE=%v", n, err, cf.lease != nil)
 	}
 	b, _ := x.session.Reader().VolumeBinding()
 	id, ok := x.store.LookupCachedFileIdentity("media/clip.mov")
@@ -198,11 +214,11 @@ func TestBoundCacheProvesLegacyPathThenReadsOffline(t *testing.T) {
 	}
 	x.session.SetOnline(false)
 	pin.SetOffline(true)
-	if err := x.rdb.Del(context.Background(), "setting", "d1", "d2", "i1", "i2", "i3", "c3_0").Err(); err != nil {
+	if err := x.rdb.Del(context.Background(), "setting", "d1", "d2", "i1", "i2", boundInodeKey(), boundChunkKey(0)).Err(); err != nil {
 		t.Fatal(err)
 	}
 	clear(got)
-	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, x.want) || cf.fuseFD != nil {
+	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, x.want) || cf.lease != nil {
 		t.Fatalf("offline qualified read = %d %v", n, err)
 	}
 }
@@ -218,7 +234,7 @@ func TestBoundCacheWrongLegacyAncestryDoesNotServe(t *testing.T) {
 	cf := openBoundCacheFile(t, x)
 	got := make([]byte, len(x.want))
 	n, err := cf.ReadAt(got, 0)
-	if err != nil || n != len(got) || !bytes.Equal(got, bytes.Repeat([]byte{'F'}, len(got))) || cf.fuseFD == nil {
+	if err != nil || n != len(got) || !bytes.Equal(got, bytes.Repeat([]byte{'F'}, len(got))) || cf.lease == nil {
 		t.Fatalf("unproven cache did not fall through coherently = %d %v", n, err)
 	}
 	b, _ := x.session.Reader().VolumeBinding()
@@ -241,7 +257,7 @@ func TestReadCacheVolumeMismatchNeverFallsThrough(t *testing.T) {
 			if _, err := cf.ReadAt(got, 0); err != nil {
 				t.Fatal(err)
 			}
-			x.session.Reader().InvalidateSliceCache(3)
+			x.session.Reader().InvalidateSliceCache(boundIno.Load())
 			if err := x.rdb.Set(context.Background(), "setting", `{"UUID":"other-volume","BlockSize":4096}`, 0).Err(); err != nil {
 				t.Fatal(err)
 			}
@@ -252,7 +268,7 @@ func TestReadCacheVolumeMismatchNeverFallsThrough(t *testing.T) {
 				if n != 0 || !errors.Is(err, syscall.EIO) || !errors.Is(err, cache.ErrVolumeBinding) {
 					t.Fatalf("identity refusal %d = %d %v", i, n, err)
 				}
-				if cf.fuseFD != nil || !bytes.Equal(got, make([]byte, len(got))) {
+				if cf.lease != nil || !bytes.Equal(got, make([]byte, len(got))) {
 					t.Fatal("identity refusal exposed backing bytes")
 				}
 			}
@@ -267,7 +283,7 @@ func TestBoundCacheRetainedHandleRefusesReplacement(t *testing.T) {
 	if _, err := cf.ReadAt(got, 0); err != nil {
 		t.Fatal(err)
 	}
-	e := metadata.MakeEntry("media/clip.mov", false, int64(len(x.want)), time.Unix(1700000000, 123), 3)
+	e := metadata.MakeEntry("media/clip.mov", false, int64(len(x.want)), time.Unix(1700000000, 123), x.ino)
 	e.MtimeNsecKnown = true
 	if err := x.store.Delete("media/clip.mov"); err != nil {
 		t.Fatal(err)
@@ -277,7 +293,7 @@ func TestBoundCacheRetainedHandleRefusesReplacement(t *testing.T) {
 	}
 	clear(got)
 	n, err := cf.ReadAt(got, 0)
-	if n != 0 || !errors.Is(err, syscall.EAGAIN) || cf.fuseFD != nil || !bytes.Equal(got, make([]byte, len(got))) {
+	if n != 0 || !errors.Is(err, syscall.EAGAIN) || cf.lease != nil || !bytes.Equal(got, make([]byte, len(got))) {
 		t.Fatalf("retained handle crossed local replacement = %d %v", n, err)
 	}
 }
@@ -302,8 +318,8 @@ func assertBoundCacheRefusal(t *testing.T, cf *cachedFile, want error) {
 	t.Helper()
 	got := make([]byte, 4096)
 	n, err := cf.ReadAt(got, 0)
-	if n != 0 || !errors.Is(err, want) || cf.fuseFD != nil || !bytes.Equal(got, make([]byte, len(got))) {
-		t.Fatalf("refusal = %d %v, FUSE=%v", n, err, cf.fuseFD != nil)
+	if n != 0 || !errors.Is(err, want) || cf.lease != nil || !bytes.Equal(got, make([]byte, len(got))) {
+		t.Fatalf("refusal = %d %v, FUSE=%v", n, err, cf.lease != nil)
 	}
 }
 
@@ -336,7 +352,7 @@ func TestBoundCacheProofFormatRefusalSurvivesSecondObservation(t *testing.T) {
 			if after == "deadline-expired" {
 				got := make([]byte, 4096)
 				n, err := cf.ReadAt(got, 0)
-				if n != 0 || (!errors.Is(err, syscall.EAGAIN) && !errors.Is(err, cache.ErrVolumeBinding)) || cf.fuseFD != nil || !bytes.Equal(got, make([]byte, len(got))) {
+				if n != 0 || (!errors.Is(err, syscall.EAGAIN) && !errors.Is(err, cache.ErrVolumeBinding)) || cf.lease != nil || !bytes.Equal(got, make([]byte, len(got))) {
 					t.Fatalf("expired proof exposed bytes: %d %v", n, err)
 				}
 				select {
@@ -471,7 +487,7 @@ func TestBoundCacheHardRefusalPreservesQualifiedLocalRead(t *testing.T) {
 	}
 	x.jfs.handler.cacheBinding.Load().refuseIdentity(cache.ErrVolumeBinding)
 	clear(got)
-	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, x.want) || cf.fuseFD != nil {
+	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, x.want) || cf.lease != nil {
 		t.Fatalf("selected local hit refused: %d %v", n, err)
 	}
 }

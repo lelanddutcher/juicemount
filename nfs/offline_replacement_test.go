@@ -38,8 +38,8 @@ func newOfflineReplacementFixture(t *testing.T, prepareSecondChunk bool) (*bound
 	binary.BigEndian.PutUint32(second[12:16], 12)
 	binary.BigEndian.PutUint32(second[20:24], 12)
 	pipe := x.rdb.Pipeline()
-	pipe.Set(ctx, "i3", attr, 0)
-	pipe.RPush(ctx, "c3_1", string(second[:]))
+	pipe.Set(ctx, boundInodeKey(), attr, 0)
+	pipe.RPush(ctx, boundChunkKey(1), string(second[:]))
 	if _, err := pipe.Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -60,15 +60,15 @@ func newOfflineReplacementFixture(t *testing.T, prepareSecondChunk bool) (*bound
 	if err := os.Chtimes(backing, stamp, stamp); err != nil {
 		t.Fatal(err)
 	}
-	entry := metadata.MakeEntry("media/clip.mov", false, replacementOriginalSize, stamp, 3)
+	entry := metadata.MakeEntry("media/clip.mov", false, replacementOriginalSize, stamp, boundIno.Load())
 	entry.MtimeNsecKnown = true
 	if err := x.store.Insert(entry); err != nil {
 		t.Fatal(err)
 	}
 	cf := openBoundCacheFile(t, x)
 	warm := make([]byte, len(x.want))
-	if n, err := cf.ReadAt(warm, 0); err != nil || n != len(warm) || !bytes.Equal(warm, x.want) || cf.fuseFD != nil {
-		t.Fatalf("original qualified SSD read n=%d err=%v FUSE=%v", n, err, cf.fuseFD != nil)
+	if n, err := cf.ReadAt(warm, 0); err != nil || n != len(warm) || !bytes.Equal(warm, x.want) || cf.lease != nil {
+		t.Fatalf("original qualified SSD read n=%d err=%v FUSE=%v", n, err, cf.lease != nil)
 	}
 	if err := cf.Close(); err != nil {
 		t.Fatal(err)
@@ -78,10 +78,10 @@ func newOfflineReplacementFixture(t *testing.T, prepareSecondChunk bool) (*bound
 		t.Fatal("bound reader missing")
 	}
 	if prepareSecondChunk {
-		if err := reader.PrepareChunkMapping(ctx, 3, 1); err != nil {
+		if err := reader.PrepareChunkMapping(ctx, boundIno.Load(), 1); err != nil {
 			t.Fatalf("prepare second original chunk: %v", err)
 		}
-		export, err := reader.ExportContentGraph(3, cache.ResidentAttr{Size: replacementOriginalSize, MtimeNS: stamp.UnixNano(), Valid: true})
+		export, err := reader.ExportContentGraph(boundIno.Load(), cache.ResidentAttr{Size: replacementOriginalSize, MtimeNS: stamp.UnixNano(), Valid: true})
 		if err != nil || len(export.Graph().Chunks) != 2 || export.Graph().Length != uint64(replacementOriginalSize) {
 			t.Fatalf("incomplete original graph: %+v err=%v", export.Graph(), err)
 		}
@@ -189,7 +189,7 @@ func TestOfflineReplacementWritingAndSecondSaveRestart(t *testing.T) {
 	}
 	x.session.SetOnline(false)
 	pin.SetOffline(true)
-	if err := x.rdb.Del(context.Background(), "setting", "d2", "i3", "c3_0", "c3_1").Err(); err != nil {
+	if err := x.rdb.Del(context.Background(), "setting", "d2", boundInodeKey(), boundChunkKey(0), boundChunkKey(1)).Err(); err != nil {
 		t.Fatal(err)
 	}
 	if err := x.jfs.Rename(firstTemp, "media/clip.mov"); err != nil {
@@ -307,7 +307,7 @@ func TestOfflineReplacementRefusesMissingOriginalGraph(t *testing.T) {
 	original := x.store.LookupByPath("media/clip.mov")
 	x.session.SetOnline(false)
 	pin.SetOffline(true)
-	if err := x.rdb.Del(context.Background(), "c3_1").Err(); err != nil {
+	if err := x.rdb.Del(context.Background(), boundChunkKey(1)).Err(); err != nil {
 		t.Fatal(err)
 	}
 	if err := x.jfs.Rename(temp, "media/clip.mov"); err == nil {

@@ -68,11 +68,11 @@ func TestReplacementInterruptedUploadRetainsUnownedStage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			originalAttr, err := f.x.rdb.Get(context.Background(), "i3").Bytes()
+			originalAttr, err := f.x.rdb.Get(context.Background(), boundInodeKey()).Bytes()
 			if err != nil {
 				t.Fatal(err)
 			}
-			originalGraph, err := f.x.rdb.LRange(context.Background(), "c3_0", 0, -1).Result()
+			originalGraph, err := f.x.rdb.LRange(context.Background(), boundChunkKey(0), 0, -1).Result()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -170,8 +170,8 @@ func TestReplacementInterruptedUploadRetainsUnownedStage(t *testing.T) {
 			if err != nil || currentStage != stage {
 				t.Fatalf("unowned stage changed: %+v %v", currentStage, err)
 			}
-			gotAttr, attrErr := f.x.rdb.Get(context.Background(), "i3").Bytes()
-			gotGraph, graphErr := f.x.rdb.LRange(context.Background(), "c3_0", 0, -1).Result()
+			gotAttr, attrErr := f.x.rdb.Get(context.Background(), boundInodeKey()).Bytes()
+			gotGraph, graphErr := f.x.rdb.LRange(context.Background(), boundChunkKey(0), 0, -1).Result()
 			gotName, nameErr := f.x.rdb.HGet(context.Background(), "d4", "clip.mov").Bytes()
 			if attrErr != nil || graphErr != nil || nameErr != nil || !bytes.Equal(gotAttr, originalAttr) || !reflect.DeepEqual(gotGraph, originalGraph) || !bytes.Equal(gotName, originalName) {
 				t.Fatal("original remote namespace or content mapping changed")

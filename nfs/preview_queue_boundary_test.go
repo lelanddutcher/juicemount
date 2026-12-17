@@ -159,8 +159,8 @@ func TestSlowPreviewQueueDoesNotBlockTargetForegroundProof(t *testing.T) {
 	}
 	cf := openBoundCacheFile(t, x)
 	got := make([]byte, 4096)
-	if n, err := cf.ReadAt(got, 0); n != len(got) || err != nil || !bytes.Equal(got, x.want[:len(got)]) || cf.fuseFD != nil {
-		t.Fatalf("target foreground read while earlier proof held: n=%d err=%v FUSE=%v", n, err, cf.fuseFD != nil)
+	if n, err := cf.ReadAt(got, 0); n != len(got) || err != nil || !bytes.Equal(got, x.want[:len(got)]) || cf.lease != nil {
+		t.Fatalf("target foreground read while earlier proof held: n=%d err=%v FUSE=%v", n, err, cf.lease != nil)
 	}
 	select {
 	case <-enteredTarget:
@@ -194,8 +194,8 @@ func TestSlowPreviewQueueDoesNotBlockTargetForegroundProof(t *testing.T) {
 	refuseProof.Store(true)
 	fresh := openBoundCacheFile(t, x)
 	clear(got)
-	if n, err := fresh.ReadAt(got, 0); n != len(got) || err != nil || !bytes.Equal(got, x.want[:len(got)]) || fresh.fuseFD != nil {
-		t.Fatalf("completed target local read: n=%d err=%v FUSE=%v", n, err, fresh.fuseFD != nil)
+	if n, err := fresh.ReadAt(got, 0); n != len(got) || err != nil || !bytes.Equal(got, x.want[:len(got)]) || fresh.lease != nil {
+		t.Fatalf("completed target local read: n=%d err=%v FUSE=%v", n, err, fresh.lease != nil)
 	}
 	if refusedProofs.Load() != 0 || guard.calls.Load() != 0 || targetProofs.Load() != 1 {
 		t.Fatalf("completed target requested remote proof/mapping: proof_refusals=%d mapping_refusals=%d target_proofs=%d", refusedProofs.Load(), guard.calls.Load(), targetProofs.Load())

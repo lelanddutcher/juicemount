@@ -75,7 +75,7 @@ func p86ColdVideo(t *testing.T) (*boundCacheFixture, string) {
 	pipe := x.rdb.Pipeline()
 	pipe.HSet(ctx, "d2", "clip.mov", edge)
 	pipe.Set(ctx, "i"+p86Uint(inode), attr, 0)
-	pipe.Del(ctx, "c3_0")
+	pipe.Del(ctx, boundChunkKey(0))
 	pipe.RPush(ctx, "c"+p86Uint(inode)+"_0", string(record[:]))
 	if _, err := pipe.Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -198,8 +198,8 @@ func TestP86ReadDirPreparesBoundOfflineVideo(t *testing.T) {
 	for _, off := range []int64{0, 5 << 20} {
 		got := make([]byte, 128<<10)
 		n, err := cf.ReadAt(got, off)
-		if err != nil || n != len(got) || !bytes.Equal(got, x.want[off:off+int64(len(got))]) || cf.fuseFD != nil {
-			t.Fatalf("offline bound read off=%d n=%d err=%v fd=%v", off, n, err, cf.fuseFD)
+		if err != nil || n != len(got) || !bytes.Equal(got, x.want[off:off+int64(len(got))]) || cf.lease != nil {
+			t.Fatalf("offline bound read off=%d n=%d err=%v fd=%v", off, n, err, cf.lease)
 		}
 	}
 	for _, off := range []int64{8 << 20, 8<<20 - (32 << 10)} {
@@ -320,8 +320,8 @@ func TestP90ReadDirDelayedFirstPublicationStillPreparesTwoBlocks(t *testing.T) {
 	for _, off := range []int64{0, 5 << 20} {
 		buf := make([]byte, 128<<10)
 		n, err := cf.ReadAt(buf, off)
-		if err != nil || n != len(buf) || !bytes.Equal(buf, x.want[off:off+int64(n)]) || cf.fuseFD != nil {
-			t.Fatalf("delayed-publication offline bound read off=%d n=%d err=%v fd=%v", off, n, err, cf.fuseFD)
+		if err != nil || n != len(buf) || !bytes.Equal(buf, x.want[off:off+int64(n)]) || cf.lease != nil {
+			t.Fatalf("delayed-publication offline bound read off=%d n=%d err=%v fd=%v", off, n, err, cf.lease)
 		}
 	}
 }

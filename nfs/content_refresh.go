@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -208,11 +207,11 @@ type contentRefresher struct {
 	// sweepLocked) and it returns to zero.
 	failedCount atomic.Int64
 
-	// held reports whether the pool may still hold fusePath open
-	// (FDPool.RecentlyOpened); nil means always. A failed path the pool no
-	// longer holds is swept: its next open goes to juicefs afresh, the same
-	// rule refreshContent applies before it starts a refresh.
-	held func(fusePath string) bool
+	// held reports whether the read pool may still hold the inode open
+	// (readHandlePool.RecentlyOpened); nil means always. A failed path the
+	// pool no longer holds is swept: its next open goes to juicefs afresh,
+	// the same rule refreshContent applies before it starts a refresh.
+	held func(inode uint64, fusePath string) bool
 	// spentTTL is how long a path whose retry budget is spent stays after its
 	// last run (refreshSpentTTL); sweepEvery spaces the sweeps
 	// (refreshSweepEvery); spentLogEvery spaces the "budget spent" warning of
@@ -321,7 +320,7 @@ func (c *contentRefresher) sweepLocked(now time.Time) {
 		}
 		unsupported := c.unsupported.Load()
 		spent := p.attempts >= refreshRetryBudget && now.Sub(p.lastEnd) >= c.spentTTL
-		if !unsupported && !spent && (c.held == nil || c.held(p.fusePath)) {
+		if !unsupported && !spent && (c.held == nil || c.held(p.inode, p.fusePath)) {
 			continue
 		}
 		delete(c.byInode, ino)
@@ -614,11 +613,11 @@ func (h *JuiceMountHandler) refreshContentNow(inode uint64, fusePath string) err
 // BEFORE the pooled descriptor is dropped (the deferred close would hide that
 // a handle is still open) and before the mirror changes.
 func (h *JuiceMountHandler) refreshContent(inMountPath string, inode uint64) {
-	if h == nil || h.contentRefresh == nil || inMountPath == "" || inode == 0 || syntheticInode(inode) || h.fdPool == nil {
+	if h == nil || h.contentRefresh == nil || inMountPath == "" || inode == 0 || syntheticInode(inode) || h.reads == nil {
 		return
 	}
 	full := path.Join(h.fusePath, inMountPath)
-	if !h.recentlyOpened(full) {
+	if !h.recentlyOpened(inode, full) {
 		// The pool no longer holds the path: forget its last length
 		// (review L3 of #97), so the next refresh of it stats again.
 		if _, had := h.refreshLengths.LoadAndDelete(inode); had {
@@ -633,18 +632,10 @@ func (h *JuiceMountHandler) refreshContent(inMountPath string, inode uint64) {
 	h.contentRefresh.begin(inMountPath, inode, full)
 }
 
-// recentlyOpened is FDPool.RecentlyOpened for any spelling of a FUSE path:
-// both paths are cleaned before the mount prefix is stripped.
-func (h *JuiceMountHandler) recentlyOpened(fusePath string) bool {
-	if h == nil || h.fdPool == nil || fusePath == "" {
-		return false
-	}
-	root, full := path.Clean(h.fusePath), path.Clean(fusePath)
-	prefix := strings.TrimSuffix(root, "/") + "/"
-	if !strings.HasPrefix(full, prefix) {
-		return false
-	}
-	return h.fdPool.RecentlyOpened(path.Join(root, strings.TrimPrefix(full, prefix)))
+// recentlyOpened reports whether the read pool holds, or lately held, a
+// handle of inode.
+func (h *JuiceMountHandler) recentlyOpened(inode uint64, _ string) bool {
+	return h != nil && h.reads.RecentlyOpened(inode, 0)
 }
 
 // contentRefreshPending reports whether a READ of inode would wait for a

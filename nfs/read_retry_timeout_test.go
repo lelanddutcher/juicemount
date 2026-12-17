@@ -96,9 +96,9 @@ func TestColdReadRetryLaterOfflineRefusalStops(t *testing.T) {
 func TestColdReadInitialOfflineAndEOFNeverRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		n   int
-		err error
-		off int64
+		n    int
+		err  error
+		off  int64
 	}{
 		{name: "offline", err: pin.ErrOfflineNotAvailable},
 		{name: "genuine EOF", err: io.EOF, off: 100},

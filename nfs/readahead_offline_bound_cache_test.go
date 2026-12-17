@@ -23,7 +23,7 @@ func TestBoundDirectSSDOfflineSequentialHitsDoNotPrefetch(t *testing.T) {
 	if n, err := cf.ReadAt(warm, 0); err != nil || n != len(warm) || !bytes.Equal(warm, x.want) {
 		t.Fatalf("warm verified SSD read = %d %v", n, err)
 	}
-	if cf.fuseFD != nil {
+	if cf.lease != nil {
 		t.Fatal("warm read acquired the backing FUSE descriptor")
 	}
 	rm := x.jfs.handler.readahead
@@ -38,7 +38,7 @@ func TestBoundDirectSSDOfflineSequentialHitsDoNotPrefetch(t *testing.T) {
 	cf.readahead = rm
 	x.session.SetOnline(false)
 	pin.SetOffline(true)
-	if err := x.rdb.Del(context.Background(), "setting", "d1", "d2", "i1", "i2", "i3", "c3_0").Err(); err != nil {
+	if err := x.rdb.Del(context.Background(), "setting", "d1", "d2", "i1", "i2", boundInodeKey(), boundChunkKey(0)).Err(); err != nil {
 		t.Fatal(err)
 	}
 	const chunk = 4096
@@ -48,7 +48,7 @@ func TestBoundDirectSSDOfflineSequentialHitsDoNotPrefetch(t *testing.T) {
 		if err != nil || n != chunk || !bytes.Equal(got, x.want[off:off+chunk]) {
 			t.Fatalf("offline verified SSD read at %d = %d %v", off, n, err)
 		}
-		if cf.fuseFD != nil {
+		if cf.lease != nil {
 			t.Fatalf("offline direct SSD hit at %d opened FUSE", off)
 		}
 	}

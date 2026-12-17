@@ -103,7 +103,7 @@ func TestResidentTailDeclinesStaleLowAndMissingRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	attr := (&meta.Attr{Typ: meta.TypeFile, Parent: 2, Length: 131072, Mtime: 1700000000, Mtimensec: 123}).Marshal()
-	if err := x.rdb.Set(t.Context(), "i3", attr, 0).Err(); err != nil {
+	if err := x.rdb.Set(t.Context(), boundInodeKey(), attr, 0).Err(); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -116,7 +116,7 @@ func TestResidentTailDeclinesStaleLowAndMissingRange(t *testing.T) {
 		t.Fatalf("stale-low mirror minted EOF: proof=%v err=%v", prepared != nil, err)
 	}
 	// A missing resident mapping cannot mint terminal EOF either.
-	x.session.Reader().InvalidateSliceCache(3)
+	x.session.Reader().InvalidateSliceCache(boundIno.Load())
 	prepared, err = f.PrepareResidentRead(61440, 65536)
 	if err != nil || prepared != nil {
 		t.Fatalf("missing mapping minted EOF: proof=%v err=%v", prepared != nil, err)

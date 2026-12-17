@@ -47,7 +47,7 @@ func TestCellularContentGuardKeepsLocalServingAndWritesButRefusesFUSEMiss(t *tes
 	if n, readErr := local.ReadAt(buf, 0); readErr != nil || n != len(buf) || !bytes.Equal(buf, sidecarBody) {
 		t.Fatalf("local sidecar hit = %d, %v, %q", n, readErr, buf)
 	}
-	if local.fuseFD != nil {
+	if local.lease != nil {
 		t.Fatal("local cache hit acquired a FUSE descriptor")
 	}
 	_ = local.Close()
@@ -68,7 +68,7 @@ func TestCellularContentGuardKeepsLocalServingAndWritesButRefusesFUSEMiss(t *tes
 	if strings.Contains(readErr.Error(), "clip.mov") || strings.Contains(readErr.Error(), fuseRoot) {
 		t.Fatalf("guard error leaked a source path: %q", readErr)
 	}
-	if cold.fuseFD != nil {
+	if cold.lease != nil {
 		t.Fatal("guarded miss acquired a FUSE descriptor")
 	}
 	_ = cold.Close()
@@ -114,7 +114,7 @@ func TestCellularContentGuardCoversMetadataMissFileAndBackgroundReaders(t *testi
 		t.Fatalf("billyFile.Read = %v, want test refusal", err)
 	}
 
-	rm := NewReadaheadManager(dir, nil, nil)
+	rm := newReadaheadForTest(dir, nil)
 	rm.refuseFUSEContentReads = true
 	defer rm.Stop()
 	for i := 0; i < 10; i++ {
