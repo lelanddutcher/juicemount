@@ -13,6 +13,7 @@ import (
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/netprofile"
 )
 
 type nfsReadArgs struct {
@@ -56,6 +57,40 @@ const CheckRead = 1 << 15
 // chunk's cached pages. Large enough that subdivision overhead is
 // negligible (~4 subreads per 1 MiB request).
 const subreadSize = 256 * 1024
+
+// maxSubreadSize caps a single sub-read at 1 MiB (used on fast/medium links
+// or when a FileHandle advertises a warm/local offset via SubreadSizer).
+const maxSubreadSize = 1 << 20
+
+// SubreadSizer allows a FileHandle to advertise its preferred sub-read
+// granularity for a given read offset (e.g. 1 MiB for local spool or
+// verified SSD cache hits even on a slow link). Values <= 0 fall back
+// to link-class sizing; positive values are clamped to [subreadSize, maxSubreadSize].
+type SubreadSizer interface {
+	SubreadSize(offset int64) int
+}
+
+func effectiveSubreadSize(fh interface{}, offset int64, class netprofile.LinkClass) int {
+	if s, ok := fh.(SubreadSizer); ok {
+		if n := s.SubreadSize(offset); n > 0 {
+			if n < subreadSize {
+				return subreadSize
+			}
+			if n > maxSubreadSize {
+				return maxSubreadSize
+			}
+			return n
+		}
+	}
+	switch class {
+	case netprofile.ClassFast, netprofile.ClassMedium:
+		return maxSubreadSize
+	case netprofile.ClassSlow, netprofile.ClassMetered:
+		return subreadSize
+	default:
+		return subreadSize
+	}
+}
 
 // [JM6] subreadDeadline is the wall-clock budget for a single NFS READ
 // RPC's handler-side work. Must be strictly less than the kernel's
@@ -366,8 +401,8 @@ func onReadWithOpenTrace(ctx context.Context, w *response, userHandle Handler, t
 		}
 		remaining := want - cnt
 		chunk := remaining
-		if chunk > subreadSize {
-			chunk = subreadSize
+		if chunkLimit := effectiveSubreadSize(fh, int64(obj.Offset)+int64(cnt), netprofile.Default().Class()); chunk > chunkLimit {
+			chunk = chunkLimit
 		}
 		var subStart time.Time
 		if trace {
