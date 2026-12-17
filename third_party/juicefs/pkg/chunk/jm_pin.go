@@ -675,7 +675,10 @@ func (cache *cacheStore) jmFreeUnpinned(need int64) int64 {
 		if !cache.available() {
 			break
 		}
-		_ = cache.removeFile(cache.cachePath(cache.getPathFromKey(k)))
+		key := cache.getPathFromKey(k)
+		cache.fdLRU.evict(key)
+		_ = cache.removeFile(cache.cachePath(key))
+		cache.fdLRU.evict(key)
 	}
 	if len(todel) > 0 {
 		logger.Debugf("pinned blocks: freed %d cached blocks (%d MB) in %s for a pinned block", len(todel), freed>>20, cache.dir)
@@ -704,7 +707,10 @@ func (m *cacheManager) jmCacheSync(key string, p *Page) error {
 	if s == nil || !s.enabled() {
 		return errCacheDown
 	}
-	if err := s.flushPage(s.cachePath(key), p.Data, false); err != nil {
+	s.fdLRU.evict(key)
+	err := s.flushPage(s.cachePath(key), p.Data, false)
+	s.fdLRU.evict(key)
+	if err != nil {
 		return err
 	}
 	s.add(key, int32(len(p.Data)), uint32(time.Now().Unix()))

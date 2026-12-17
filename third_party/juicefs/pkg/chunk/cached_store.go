@@ -160,7 +160,7 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 	// With --demand-first the read goes through demand spans (demand_spans.go),
 	// at any offset, and queues no whole-block prefetch.
 	spans := s.store.spansOn()
-	if s.store.seekable && !s.store.conf.Encrypted && len(p) <= blockSize/4 && (boff > 0 || spans || s.store.fetcher != nil && s.store.fetcher.workers > 0) {
+	if s.store.seekable && !s.store.conf.Encrypted && len(p) <= blockSize/4 && (boff > 0 || spans || s.store.fetcher != nil && s.store.fetcher.workers.Load() > 0) {
 		if s.store.downLimit != nil && !spans {
 			s.store.downLimit.Wait(int64(len(p)))
 		}

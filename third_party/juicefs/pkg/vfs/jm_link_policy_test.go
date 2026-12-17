@@ -5,12 +5,17 @@ package vfs
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func linkMsg(v *VFS, body []byte) []byte {
@@ -24,6 +29,10 @@ func linkSet(flags byte, getMS, putMS uint32, retries byte) []byte {
 	b = binary.BigEndian.AppendUint32(b, getMS)
 	b = binary.BigEndian.AppendUint32(b, putMS)
 	return append(b, retries)
+}
+
+func linkSetWithPrefetch(flags byte, getMS, putMS uint32, retries byte, workers uint16) []byte {
+	return binary.BigEndian.AppendUint16(linkSet(flags|jmLinkFlagPrefetchWorkers, getMS, putMS, retries), workers)
 }
 
 // Query, set slow, set fast: each reply holds the settings in force.
@@ -126,5 +135,85 @@ func TestJMLinkPolicyReadCompactionBit(t *testing.T) {
 	}
 	if g.JMReadCompaction() {
 		t.Fatal("a refused message turned read compaction on")
+	}
+}
+
+func TestJMLinkPolicyPrefetchWorkers(t *testing.T) {
+	dir, err := os.MkdirTemp("", "jmlinkprefetch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaConf := meta.DefaultConf()
+	metaConf.MountPoint = "/jfs"
+	m := meta.NewClient("memkv://", metaConf)
+	format := &meta.Format{Name: "pin", UUID: uuid.New().String(), Storage: "mem", BlockSize: 1024, Compression: "none"}
+	if err := m.Init(format, true); err != nil {
+		t.Fatal(err)
+	}
+	conf := &Config{
+		Meta: metaConf, Format: *format, Version: "Juicefs", FuseOpts: &FuseOptions{},
+		Chunk: &chunk.Config{BlockSize: 1 << 20, Compress: "none", MaxUpload: 2, BufferSize: 64 << 20,
+			CacheSize: 64 << 20, CacheDir: dir, FreeSpace: 0.0001, CacheMode: 0600, AutoCreate: true,
+			PutTimeout: time.Minute, GetTimeout: time.Minute, MaxRetries: 1, Prefetch: 3},
+	}
+	blob, _ := object.CreateStorage("mem", "", "", "", "")
+	registry := prometheus.NewRegistry()
+	v := NewVFS(conf, m, chunk.NewCachedStore(blob, *conf.Chunk, registry), prometheus.WrapRegistererWithPrefix("juicefs_", registry), registry)
+
+	// Extended 2-byte query BEFORE any SET returns 13 bytes with initial --prefetch=3.
+	extQuery := []byte{jmLinkPolicyVersion, jmLinkFlagPrefetchWorkers}
+	wantInit := linkSetWithPrefetch(0, 60000, 60000, 1, 3)
+	if got := linkMsg(v, extQuery); !bytes.Equal(got, append([]byte{0}, wantInit[1:]...)) {
+		t.Fatalf("initial extended query: % x, want % x", got, append([]byte{0}, wantInit[1:]...))
+	}
+
+	// Set PrefetchWorkers=12 with the extended 12-byte body.
+	fast12 := linkSetWithPrefetch(0, 60000, 60000, 10, 12)
+	if got := linkMsg(v, fast12); !bytes.Equal(got, append([]byte{0}, fast12[1:]...)) {
+		t.Fatalf("set 12: % x, want % x", got, append([]byte{0}, fast12[1:]...))
+	}
+	if got := linkMsg(v, extQuery); !bytes.Equal(got, append([]byte{0}, fast12[1:]...)) {
+		t.Fatalf("extended query after 12: % x", got)
+	}
+
+	// Legacy 1-byte query AFTER extended SET MUST still return exact 11-byte reply with bit 4 clear.
+	wantLegacyQuery := linkSet(0, 60000, 60000, 10)
+	if got := linkMsg(v, []byte{jmLinkPolicyVersion}); len(got) != 1+jmLinkPolicyBodyLen || !bytes.Equal(got, append([]byte{0}, wantLegacyQuery[1:]...)) {
+		t.Fatalf("legacy query after extended SET: % x (len %d), want % x", got, len(got), append([]byte{0}, wantLegacyQuery[1:]...))
+	}
+
+	// Legacy 10-byte SET AFTER extended SET MUST return exact 11-byte reply with bit 4 clear
+	// and leave PrefetchWorkers at 12.
+	legacy := linkSet(jmLinkFlagDemandFirst, 120000, 180000, 3)
+	if got := linkMsg(v, legacy); len(got) != 1+jmLinkPolicyBodyLen || !bytes.Equal(got, append([]byte{0}, legacy[1:]...)) {
+		t.Fatalf("legacy SET after 12: % x (len %d), want % x", got, len(got), append([]byte{0}, legacy[1:]...))
+	}
+	wantAfterLegacy := linkSetWithPrefetch(jmLinkFlagDemandFirst, 120000, 180000, 3, 12)
+	if got := linkMsg(v, extQuery); !bytes.Equal(got, append([]byte{0}, wantAfterLegacy[1:]...)) {
+		t.Fatalf("extended query after legacy SET: % x, want % x", got, append([]byte{0}, wantAfterLegacy[1:]...))
+	}
+
+	// Set PrefetchWorkers=0 (metered).
+	metered0 := linkSetWithPrefetch(jmLinkFlagDemandFirst, 180000, 300000, 2, 0)
+	if got := linkMsg(v, metered0); !bytes.Equal(got, append([]byte{0}, metered0[1:]...)) {
+		t.Fatalf("set 0: % x", got)
+	}
+
+	// Out-of-range (33) and malformed length/flag combinations return EINVAL without mutating state.
+	before := linkMsg(v, extQuery)
+	for name, bad := range map[string][]byte{
+		"workers 33":          linkSetWithPrefetch(0, 60000, 60000, 10, 33),
+		"ext query bad flag":  {jmLinkPolicyVersion, 0},
+		"ext query flag 1":    {jmLinkPolicyVersion, jmLinkFlagDemandFirst},
+		"flag without bytes":  linkSet(jmLinkFlagPrefetchWorkers, 60000, 60000, 10),
+		"bytes without flag":  binary.BigEndian.AppendUint16(linkSet(0, 60000, 60000, 10), 4),
+		"extra trailing byte": append(linkSetWithPrefetch(0, 60000, 60000, 10, 4), 0),
+	} {
+		if got := linkMsg(v, bad); !bytes.Equal(got, []byte{uint8(syscall.EINVAL)}) {
+			t.Fatalf("%s: got % x, want EINVAL", name, got)
+		}
+	}
+	if after := linkMsg(v, extQuery); !bytes.Equal(after, before) {
+		t.Fatalf("refused message changed policy: % x -> % x", before, after)
 	}
 }
