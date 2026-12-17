@@ -23,6 +23,8 @@ class BuildOutputGuard(unittest.TestCase):
         script = self.project / "scripts/build-app.sh"
         script.parent.mkdir(parents=True)
         shutil.copyfile(SCRIPT, script)
+        # build-app.sh runs this provenance check first; the fake project has none.
+        (script.parent / "verify-juicefs-sdk.py").write_text("")
         self.script = script
         self.sentinel = self.base / "build-or-network-command-ran"
         stub_dir = self.base / "stubs"

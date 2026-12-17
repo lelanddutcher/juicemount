@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -68,6 +69,45 @@ func TestDistributionBuildNumberPreflight(t *testing.T) {
 	}
 }
 
+// The ledger records every issued number, so a build number at or below its
+// maximum is refused even when the published appcast would allow it, and a
+// missing ledger refuses before any network access.
+func TestDistributionBuildChecksLedger(t *testing.T) {
+	bin := t.TempDir()
+	repo := t.TempDir()
+	script := writeBuildGuardFixture(t, repo, bin)
+	writeFakeCurl(t, bin)
+	published13 := writeAppcast(t, bin, "published13.xml", `<item><sparkle:version>13</sparkle:version></item>`)
+	run := func(t *testing.T) string {
+		t.Helper()
+		cmd := exec.Command("bash", script, "--distribution")
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"JM_VERSION=0.5.0", "JM_COMMIT="+strings.Repeat("a", 40),
+			"JM_BUILD_NUMBER=15", "JM_PREVIOUS_APPCAST="+published13, "FAKE_FEED=")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected a refusal, got success: %s", out)
+		}
+		return string(out)
+	}
+	t.Run("number already in ledger", func(t *testing.T) {
+		writeLedger(t, repo, 15)
+		if out := run(t); !strings.Contains(out, "must exceed the highest build in release/builds.tsv (15)") {
+			t.Fatalf("unexpected output: %s", out)
+		}
+	})
+	t.Run("ledger missing", func(t *testing.T) {
+		if err := os.Remove(filepath.Join(repo, "release", "builds.tsv")); err != nil {
+			t.Fatal(err)
+		}
+		if out := run(t); !strings.Contains(out, "release/builds.tsv is missing or invalid") {
+			t.Fatalf("unexpected output: %s", out)
+		}
+	})
+}
+
 func TestDistributionBuildRejectsUntrackedSource(t *testing.T) {
 	repo := t.TempDir()
 	stubs := t.TempDir()
@@ -84,7 +124,7 @@ func TestDistributionBuildRejectsUntrackedSource(t *testing.T) {
 	}
 	writeFakeCurl(t, stubs)
 	git("init", "-q")
-	git("add", "scripts/build-app.sh", "scripts/verify-juicefs-sdk.py", "app/JuiceMount/Resources/Info.plist")
+	git("add", "scripts/build-app.sh", "scripts/verify-juicefs-sdk.py", "app/JuiceMount/Resources/Info.plist", "release/builds.tsv")
 	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
 	if err := os.MkdirAll(filepath.Join(repo, "app", "JuiceMount", "Sources"), 0755); err != nil {
 		t.Fatal(err)
@@ -150,6 +190,9 @@ func writeBuildGuardFixture(t *testing.T, repo, bin string) string {
 	if err := os.WriteFile(filepath.Join(scriptDir, "verify-juicefs-sdk.py"), []byte("# preflight fixture\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	// Minimal valid build-number ledger (max 13, the floor) so the later
+	// appcast and source gates are reached; tests of the ledger overwrite it.
+	writeLedger(t, repo, 13)
 	plist, err := os.ReadFile("../../app/JuiceMount/Resources/Info.plist")
 	if err != nil {
 		t.Fatal(err)
@@ -172,6 +215,19 @@ print(value)
 		t.Fatal(err)
 	}
 	return scriptPath
+}
+
+func writeLedger(t *testing.T, repo string, maxBuild int) {
+	t.Helper()
+	dir := filepath.Join(repo, "release")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	row := "build\tversion\tchannel\tcommit\tnotes\n" +
+		strconv.Itoa(maxBuild) + "\t0.0.0\tprivate-test\t-\tfixture\n"
+	if err := os.WriteFile(filepath.Join(dir, "builds.tsv"), []byte(row), 0644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func writeAppcast(t *testing.T, dir, name, items string) string {

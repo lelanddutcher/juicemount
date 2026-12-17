@@ -48,7 +48,7 @@ of artifact you got:
 | `JM_SIGN_IDENTITY`   | Override auto-detection. Pass either the full cert name (`"Developer ID Application: Jane Doe (TEAMID12)"`) or a SHA-1 hash. |
 | `JM_NOTARY_PROFILE`  | Name of the `notarytool` keychain profile to use. Default: `JuiceMount`.                                       |
 | `JM_QUICK`           | If set (any value), skip notarization entirely. Use this for inner-loop dev iteration.                         |
-| `JM_BUILD_NUMBER`    | Positive decimal `CFBundleVersion`. Optional for local builds; required and greater than 13 for `--distribution`. Must be greater than every `sparkle:version` in the published feed, or the build refuses. |
+| `JM_BUILD_NUMBER`    | Positive decimal `CFBundleVersion`. Optional for local builds; required and greater than 13 for `--distribution`. Must be greater than every `sparkle:version` in the published feed and every build in `release/builds.tsv` (append a row after each build is issued), or the build refuses. |
 | `JM_PREVIOUS_APPCAST` | Optional path to a downloaded copy of the published feed (`SUFeedURL`: `https://github.com/lelanddutcher/juicemount/releases/latest/download/appcast.xml`). Download it at release time. When unset, `--distribution` fetches the feed itself and refuses if the fetch fails. When set, the live feed is still checked if reachable, and an older local copy refuses. |
 | `JM_APPCAST`         | Refused unless `--distribution` is used. Only the distribution path produces a signed update feed. |
 | `JM_VERSION`         | Marketing version (`CFBundleShortVersionString`), required for `--distribution`. |
