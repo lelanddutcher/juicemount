@@ -267,7 +267,39 @@ jobs:
                   else:
                       raise RuntimeError("Redis readiness did not match owned child")
                   env = dict(os.environ, JM_RESPPROXY_TEST_REDIS="127.0.0.1:6380")
-                  subprocess.run(["go", "test", "-count=1", "./..."], env=env, check=True)
+                  proc = subprocess.Popen(
+                      ["go", "test", "-count=1", "./..."],
+                      env=env,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      text=True,
+                      errors="replace",
+                  )
+                  lines = []
+                  assert proc.stdout is not None
+                  for line in proc.stdout:
+                      print(line, end="", flush=True)
+                      lines.append(line)
+                  rc = proc.wait()
+                  if rc != 0:
+                      print("\n=== GO TEST FAILURE SUMMARY ===", flush=True)
+                      summary = []
+                      end = 0
+                      for idx, line in enumerate(lines):
+                          if (
+                              "--- FAIL:" in line
+                              or line.startswith("FAIL\t")
+                              or "panic:" in line
+                              or "WARNING: DATA RACE" in line
+                              or "test timed out" in line
+                          ):
+                              lo = max(end, idx - 3)
+                              hi = min(len(lines), idx + 35)
+                              summary.extend(lines[lo:hi])
+                              end = hi
+                      for line in summary[-180:]:
+                          print(line, end="", flush=True)
+                      raise SystemExit(rc)
               finally:
                   if child.poll() is None:
                       child.terminate()
