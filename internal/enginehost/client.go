@@ -1,6 +1,7 @@
 package enginehost
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -475,9 +476,11 @@ func (cl *Client) Lookup(ctx context.Context, parent uint64, name string) (wire.
 // CookieVerf, and last entry Name so an evicted or expired snapshot resumes
 // deterministically without skipping or duplicating entries.
 //
-// Progress invariant: a non-EOF reply must either return entries under a new
-// snapshot cookie (CookieVerf != cookieVerf) or advance NextOffset > offset on
-// the same snapshot (or cookie-less server); stalled replies return EIO.
+// Progress invariant: a non-EOF reply must return non-empty entries and
+// advance: under the same non-zero CookieVerf NextOffset must exceed offset;
+// for cookie-less replies (CookieVerf == 0) with AfterName the first entry must
+// sort strictly after AfterName, or without AfterName NextOffset must exceed
+// offset. Stalled replies return EIO.
 func (cl *Client) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, error) {
 	body, _ := json.Marshal(wire.ReadDirRequest{
 		Ino: ino, Plus: plus, Offset: offset, MaxEntries: maxEntries,
@@ -491,8 +494,21 @@ func (cl *Client) ReadDir(ctx context.Context, ino uint64, plus bool, offset uin
 	if err := json.Unmarshal(b, &r); err != nil {
 		return wire.ReadDirReply{}, err
 	}
-	if !r.EOF && (len(r.Entries) == 0 || (r.CookieVerf == cookieVerf && r.NextOffset <= offset)) {
-		return wire.ReadDirReply{}, syscall.EIO
+	if !r.EOF {
+		if len(r.Entries) == 0 {
+			return wire.ReadDirReply{}, syscall.EIO
+		}
+		if r.CookieVerf != 0 {
+			if r.CookieVerf == cookieVerf && r.NextOffset <= offset {
+				return wire.ReadDirReply{}, syscall.EIO
+			}
+		} else if len(afterName) > 0 {
+			if bytes.Compare(r.Entries[0].Name, afterName) <= 0 {
+				return wire.ReadDirReply{}, syscall.EIO
+			}
+		} else if r.NextOffset <= offset {
+			return wire.ReadDirReply{}, syscall.EIO
+		}
 	}
 	return r, nil
 }

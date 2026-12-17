@@ -885,6 +885,27 @@ func TestClientReadDirProgressInvariant(t *testing.T) {
 	if rep, err := cl.ReadDir(ctx, 1, false, 3, 10, 1, []byte("a")); err != nil || rep.CookieVerf != 2 || rep.NextOffset != 2 {
 		t.Fatalf("rebuilt-snapshot ReadDir = %+v, %v", rep, err)
 	}
+	// Cookie-less (CookieVerf == 0) with AfterName="f0004", NextOffset <= offset, returning ["f0005"] -> succeeds!
+	eng.reply = wire.ReadDirReply{
+		Entries: []wire.ReadDirEntry{{Name: []byte("f0005"), Ino: 15}}, NextOffset: 5, CookieVerf: 0, EOF: false,
+	}
+	if rep, err := cl.ReadDir(ctx, 1, false, 5, 10, 0, []byte("f0004")); err != nil || rep.NextOffset != 5 {
+		t.Fatalf("cookie-less AfterName ReadDir = %+v, %v", rep, err)
+	}
+	// Cookie-less (CookieVerf == 0) with AfterName="f0004" returning ["f0004"] (not strictly greater) -> EIO!
+	eng.reply = wire.ReadDirReply{
+		Entries: []wire.ReadDirEntry{{Name: []byte("f0004"), Ino: 14}}, NextOffset: 6, CookieVerf: 0, EOF: false,
+	}
+	if _, err := cl.ReadDir(ctx, 1, false, 5, 10, 0, []byte("f0004")); err != syscall.EIO {
+		t.Fatalf("stalled cookie-less AfterName ReadDir = %v, want EIO", err)
+	}
+	// Cookie-less (CookieVerf == 0) without AfterName and NextOffset <= offset -> EIO!
+	eng.reply = wire.ReadDirReply{
+		Entries: []wire.ReadDirEntry{{Name: []byte("f0005"), Ino: 15}}, NextOffset: 5, CookieVerf: 0, EOF: false,
+	}
+	if _, err := cl.ReadDir(ctx, 1, false, 5, 10, 0, nil); err != syscall.EIO {
+		t.Fatalf("stalled cookie-less offset ReadDir = %v, want EIO", err)
+	}
 }
 
 func TestLevelMeta(t *testing.T) {

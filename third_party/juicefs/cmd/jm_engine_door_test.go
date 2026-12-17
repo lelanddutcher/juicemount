@@ -1176,3 +1176,68 @@ func TestJMDoorMetaNonUTF8BytesOverWire(t *testing.T) {
 		t.Fatalf("Readlink non-UTF-8 = status %d %x, want %x", r.Status, rlr.Target, []byte(rawTarget))
 	}
 }
+
+func TestJMDoorMetaDedupAndCookieSeed(t *testing.T) {
+	// M-1: deduplicate adjacent equal Names after sorting.
+	dups := []wire.ReadDirEntry{
+		{Name: []byte("a"), Ino: 10},
+		{Name: []byte("b"), Ino: 11},
+		{Name: []byte("b"), Ino: 12},
+		{Name: []byte("c"), Ino: 13},
+		{Name: []byte("c"), Ino: 14},
+		{Name: []byte("c"), Ino: 15},
+		{Name: []byte("d"), Ino: 16},
+	}
+	got := dedupSortedDirEntries(dups)
+	var names []string
+	for _, ent := range got {
+		names = append(names, string(ent.Name))
+	}
+	if !slices.Equal(names, []string{"a", "b", "c", "d"}) {
+		t.Fatalf("dedupSortedDirEntries = %v, want [a b c d]", names)
+	}
+	if len(dedupSortedDirEntries(nil)) != 0 || len(dedupSortedDirEntries([]wire.ReadDirEntry{{Name: []byte("x")}})) != 1 {
+		t.Fatal("dedupSortedDirEntries failed on 0/1 length slice")
+	}
+
+	// Concurrent ReadDir readers under -race against the snapshot cache.
+	v, _, _ := jmDoorTestVFS(t)
+	sctx := vfs.NewLogContext(meta.NewContext(1, 0, []uint32{0}))
+	extra, efh, est := v.Create(sctx, 1, "extra.mov", 0644, 0, syscall.O_RDWR)
+	if est != 0 {
+		t.Fatal(est)
+	}
+	v.Release(sctx, extra.Inode, efh)
+	e := &jmDoorVFS{jmEngineVFS: jmEngineVFS{v: v, format: &v.Conf.Format}}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p1, st := e.ReadDir(context.Background(), 1, true, 0, 1, 0, nil)
+			if st != 0 || len(p1.Entries) != 1 || p1.EOF || p1.CookieVerf == 0 {
+				t.Errorf("concurrent ReadDir p1 = %+v, %s", p1, st)
+				return
+			}
+			p2, st := e.ReadDir(context.Background(), 1, true, p1.NextOffset, 1, p1.CookieVerf, p1.Entries[0].Name)
+			if st != 0 || len(p2.Entries) != 1 || !p2.EOF {
+				t.Errorf("concurrent ReadDir p2 = %+v, %s", p2, st)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// M-2: two dirSnapshotCache instances seed distinct non-zero random CookieVerfs.
+	var c1, c2 dirSnapshotCache
+	sample := []wire.ReadDirEntry{{Name: []byte("x"), Ino: 10}}
+	v1 := c1.put(1, false, sample)
+	v2 := c2.put(1, false, sample)
+	if v1 == 0 || v2 == 0 || v1 == v2 {
+		t.Fatalf("snapshot cookies not distinct non-zero random values: v1=%d v2=%d", v1, v2)
+	}
+	// Wrap-around past ^uint64(0) skips 0.
+	c3 := dirSnapshotCache{seeded: true, nextVerf: ^uint64(0)}
+	if v3 := c3.put(1, false, sample); v3 != 1 {
+		t.Fatalf("wrapped CookieVerf = %d, want 1", v3)
+	}
+}

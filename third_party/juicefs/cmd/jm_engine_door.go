@@ -77,6 +77,7 @@ type dirSnapshot struct {
 
 type dirSnapshotCache struct {
 	mu              sync.Mutex
+	seeded          bool
 	nextVerf        uint64
 	totalEntries    int
 	byVerf          map[uint64]*dirSnapshot
@@ -154,7 +155,19 @@ func (c *dirSnapshotCache) put(ino uint64, plus bool, entries []wire.ReadDirEntr
 	if c.byVerf == nil {
 		c.byVerf = make(map[uint64]*dirSnapshot)
 	}
+	if !c.seeded {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err == nil {
+			c.nextVerf = binary.BigEndian.Uint64(b[:])
+		} else {
+			c.nextVerf = uint64(time.Now().UnixNano())
+		}
+		c.seeded = true
+	}
 	c.nextVerf++
+	if c.nextVerf == 0 {
+		c.nextVerf = 1
+	}
 	verf := c.nextVerf
 	c.byVerf[verf] = &dirSnapshot{
 		verf: verf, ino: ino, plus: plus, entries: entries,
@@ -399,7 +412,21 @@ func (e *jmDoorVFS) listDirSnapshot(ctx context.Context, ino uint64, plus bool) 
 	sort.Slice(entries, func(i, j int) bool {
 		return bytes.Compare(entries[i].Name, entries[j].Name) < 0
 	})
-	return entries, 0
+	return dedupSortedDirEntries(entries), 0
+}
+
+func dedupSortedDirEntries(entries []wire.ReadDirEntry) []wire.ReadDirEntry {
+	if len(entries) < 2 {
+		return entries
+	}
+	w := 1
+	for i := 1; i < len(entries); i++ {
+		if !bytes.Equal(entries[i].Name, entries[w-1].Name) {
+			entries[w] = entries[i]
+			w++
+		}
+	}
+	return entries[:w]
 }
 
 func sliceDirPage(entries []wire.ReadDirEntry, startIdx int, maxEntries uint32, maxReplyBytes int) ([]wire.ReadDirEntry, int, bool, syscall.Errno) {
