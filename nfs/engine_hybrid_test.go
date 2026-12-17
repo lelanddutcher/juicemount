@@ -1675,3 +1675,91 @@ func TestHybridEngineLiveControlDoorAndFallback(t *testing.T) {
 		t.Fatalf("door-down fallback: got %x, %v, fuseCalls=%d->%d", got, err, before, fuseCalls.Load())
 	}
 }
+
+func TestJFSBlockPinnerOnHybridEngineRoutes1105(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(func() {
+		jfsControlsMu.Lock()
+		delete(jfsControls, root)
+		jfsControlsMu.Unlock()
+	})
+	var fuseCalls atomic.Int32
+	sharedJFSControl(root).testExchange = func(msg []byte, _ int) ([]byte, error) {
+		fuseCalls.Add(1)
+		return []byte{0}, nil
+	}
+	door := &hDoor{}
+	cl := &hClient{}
+	cl.controlHook = func(_ context.Context, cmd uint32, payload []byte) ([]byte, error) {
+		if cmd != jfsMsgPinCache || len(payload) == 0 || payload[0] != jfsPinOpStart {
+			return nil, syscall.EINVAL
+		}
+		return []byte{0}, nil
+	}
+	door.setClient(cl)
+	e := newHybridEngine(NewFUSEEngine(root), door, WithControlOverDoor(true))
+	t.Cleanup(func() { _ = e.Close() })
+
+	if err := NewJFSBlockPinnerOn(e).Start(42, 2); err != nil {
+		t.Fatalf("NewJFSBlockPinnerOn(HybridEngine).Start: %v", err)
+	}
+	if calls := cl.controlCalls(); len(calls) != 1 || calls[0].cmd != jfsMsgPinCache {
+		t.Fatalf("door calls = %+v, want 1 call for 1105", calls)
+	}
+	if fuseCalls.Load() != 0 {
+		t.Fatalf("expected 0 FUSE calls, got %d", fuseCalls.Load())
+	}
+}
+
+func TestHybridEngineControlOversizedPayloadFallsBackToFUSE(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(func() {
+		jfsControlsMu.Lock()
+		delete(jfsControls, root)
+		jfsControlsMu.Unlock()
+	})
+	var fuseBytes atomic.Int64
+	sharedJFSControl(root).testExchange = func(msg []byte, _ int) ([]byte, error) {
+		fuseBytes.Store(int64(len(msg)))
+		return []byte{0}, nil
+	}
+	door := &hDoor{}
+	cl := &hClient{}
+	door.setClient(cl)
+	e := newHybridEngine(NewFUSEEngine(root), door, WithControlOverDoor(true))
+	t.Cleanup(func() { _ = e.Close() })
+
+	// > wire.MaxRequestBody - wire.ControlHeaderLen (65,532 B), e.g. large 1105 Verify batch.
+	oversizedPayload := make([]byte, 98_310)
+	oversizedPayload[0] = jfsPinOpVerify
+	msg := append(controlHeader(jfsMsgPinCache, len(oversizedPayload)), oversizedPayload...)
+	got, err := e.Control(context.Background(), ControlMeta, msg, 16, func(b []byte) int { return len(b) })
+	if err != nil || !bytes.Equal(got, []byte{0}) {
+		t.Fatalf("oversized Control = %x, %v; want FUSE fallback [0]", got, err)
+	}
+	if len(cl.controlCalls()) != 0 {
+		t.Fatalf("oversized payload reached door %d times, want 0", len(cl.controlCalls()))
+	}
+	if fuseBytes.Load() != int64(len(msg)) {
+		t.Fatalf("FUSE received %d bytes, want %d", fuseBytes.Load(), len(msg))
+	}
+}
+
+func TestHybridEngineCloseCancelsDoorWatcher(t *testing.T) {
+	door := enginehost.NewDoor(enginehost.DoorConfig{SocketBase: hSocketBase(t), OnEvent: func(enginehost.Event) {}})
+	t.Cleanup(door.Close)
+
+	root := t.TempDir()
+	var bumps atomic.Int32
+	for i := 0; i < 5; i++ {
+		e := NewHybridEngine(NewFUSEEngine(root), door)
+		e.OnEpochChange(func(uint64) { bumps.Add(1) })
+		_ = e.Close()
+	}
+
+	// Trigger a live mount ready event on door: none of the closed engines should bump.
+	hStartLiveMount(t, door)
+	if bumps.Load() != 0 {
+		t.Fatalf("closed engines received %d door epoch callbacks, want 0", bumps.Load())
+	}
+}

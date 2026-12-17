@@ -439,7 +439,7 @@ func resolveJMEngineConfig(raw string) (engineLevel string, engineShadow bool) {
 	level, err := enginehost.ParseLevel(raw)
 	if err != nil {
 		jmlog.Warn("JM_ENGINE ignored; no engine helper", "error", err.Error())
-		return "", false
+		return "fuse", false
 	}
 	return level.String(), level == enginehost.LevelShadow
 }

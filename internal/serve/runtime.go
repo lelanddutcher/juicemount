@@ -621,26 +621,36 @@ func (r *Runtime) startWorkers(h *jmnfs.JuiceMountHandler) {
 	r.cacheNet.start(r.cfg.FUSEPath)
 }
 
+func (r *Runtime) startShadowHelper() {
+	if r.engineLevel != enginehost.LevelShadow {
+		return
+	}
+	cfg := &r.cfg
+	socketBase, sockErr := engineSocketBase(*cfg)
+	if sockErr != nil {
+		jmlog.Warn("engine helper not started; socket directory unavailable", "error", sockErr.Error())
+		return
+	}
+	bin := cfg.JuiceFSBin
+	if bin == "" {
+		bin = health.ResolveJuiceFSBinary()
+	}
+	logDir := cfg.LogDir
+	if logDir == "" {
+		logDir = cfg.DataDir
+	}
+	args, metaPassword := health.EngineHelperArgs(cfg.RedisURL, cfg.BucketOverride)
+	r.engineShadow = enginehost.StartShadow(enginehost.Config{
+		Bin: bin, Args: args, Env: health.EngineHelperEnvironment(), MetaPassword: metaPassword,
+		ObjectKey:  enginehost.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
+		SocketBase: socketBase,
+		LogPath:    filepath.Join(logDir, "juicefs-engine.log"),
+	})
+}
+
 func (r *Runtime) finishStart() {
 	cfg := &r.cfg
-	if r.engineLevel == enginehost.LevelShadow {
-		bin := cfg.JuiceFSBin
-		if bin == "" {
-			bin = health.ResolveJuiceFSBinary()
-		}
-		logDir := cfg.LogDir
-		if logDir == "" {
-			logDir = cfg.DataDir
-		}
-		socketBase, _ := engineSocketBase(*cfg)
-		args, metaPassword := health.EngineHelperArgs(cfg.RedisURL, cfg.BucketOverride)
-		r.engineShadow = enginehost.StartShadow(enginehost.Config{
-			Bin: bin, Args: args, Env: health.EngineHelperEnvironment(), MetaPassword: metaPassword,
-			ObjectKey:  enginehost.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
-			SocketBase: socketBase,
-			LogPath:    filepath.Join(logDir, "juicefs-engine.log"),
-		})
-	}
+	r.startShadowHelper()
 	jmlibnfs.SetObserver(metrics.ObserveRPC)
 	r.startHTTP()
 

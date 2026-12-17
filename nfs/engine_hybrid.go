@@ -30,6 +30,7 @@ type HybridEngine struct {
 	fuse            *FUSEEngine
 	door            hybridDoor
 	controlOverDoor bool
+	cancelDoorWatch func()
 	closed          atomic.Bool
 	// epoch grows by one on every door or FUSE epoch change (the door's own
 	// epochs are random, 0 on exit): the one epoch of every handle.
@@ -98,7 +99,11 @@ func newHybridEngine(fuse *FUSEEngine, door hybridDoor, opts ...HybridEngineOpti
 	e.epoch.Store(1)
 	fuse.OnEpochChange(func(uint64) { e.bump() })
 	if door != nil {
-		door.OnEpochChange(func(uint64) { e.bump() })
+		if cd, ok := door.(interface{ OnEpochChangeCancel(func(uint64)) func() }); ok {
+			e.cancelDoorWatch = cd.OnEpochChangeCancel(func(uint64) { e.bump() })
+		} else {
+			door.OnEpochChange(func(uint64) { e.bump() })
+		}
 	}
 	return e
 }
@@ -220,9 +225,10 @@ func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []by
 	if e.controlOverDoor && e.door != nil && len(msg) >= 8 {
 		cmd := binary.BigEndian.Uint32(msg[0:4])
 		bodyLen := int(binary.BigEndian.Uint32(msg[4:8]))
-		if isDoorControlCmd(cmd) && bodyLen == len(msg)-8 {
+		payload := msg[8:]
+		if isDoorControlCmd(cmd) && bodyLen == len(payload) && len(payload) <= wire.MaxRequestBody-wire.ControlHeaderLen {
 			if cl := e.door.Client(); cl != nil && cl.SupportsControl() {
-				reply, err := cl.Control(ctx, cmd, msg[8:])
+				reply, err := cl.Control(ctx, cmd, payload)
 				if err == nil {
 					return reply, nil
 				}
@@ -239,6 +245,9 @@ func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []by
 func (e *HybridEngine) Close() error {
 	if !e.closed.CompareAndSwap(false, true) {
 		return nil
+	}
+	if e.cancelDoorWatch != nil {
+		e.cancelDoorWatch()
 	}
 	e.mu.Lock()
 	e.fns = nil

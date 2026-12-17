@@ -11,6 +11,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/serve"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
 // globalEngine is the engine helper of level shadow (engine-direct step 1),
@@ -90,9 +91,22 @@ func engineHelperLogPath(fuseLog string) string {
 }
 
 // startEngineShadowLocked starts the helper once per serving lifetime when
-// the level is shadow. With the level unset it does nothing at all.
-// Caller holds globalMu.
+// the level is shadow and no Door is active. If an existing shadow supervisor is
+// running while the level is no longer shadow or a Door is active, it stops it
+// cleanly off-lock. Caller holds globalMu.
 func startEngineShadowLocked(cfg ServerConfig, fuseLog string) {
+	level := engineLevel(cfg)
+	if globalEngine != nil && (level != enginehost.LevelShadow || globalEngineDoor != nil) {
+		stale := globalEngine
+		globalEngine = nil
+		engineReach.Store(nil)
+		globalMu.Unlock()
+		enginehost.StopShadow(stale)
+		globalMu.Lock()
+	}
+	if globalEngineDoor != nil || level != enginehost.LevelShadow {
+		return
+	}
 	engineReach.Store(globalReach)
 	if globalEngine != nil {
 		if globalReach != nil {
@@ -106,9 +120,6 @@ func startEngineShadowLocked(cfg ServerConfig, fuseLog string) {
 		if engineHelperAllowed() {
 			globalEngine.NotifyAllowed()
 		}
-		return
-	}
-	if engineLevel(cfg) != enginehost.LevelShadow {
 		return
 	}
 	socketBase, err := engineSocketBase(cfg)
@@ -160,4 +171,11 @@ func prepareEngineDoor(cfg ServerConfig) *enginehost.Door {
 		SocketBase:    socketBase,
 		ExpectVersion: enginehost.ExpectedJuiceFSVersion,
 	})
+}
+
+func newServerBlockPinner(srv *jmnfs.Server) *jmnfs.JFSBlockPinner {
+	if srv == nil {
+		return jmnfs.NewJFSBlockPinnerOn(nil)
+	}
+	return jmnfs.NewJFSBlockPinnerOn(srv.Handler().Engine())
 }

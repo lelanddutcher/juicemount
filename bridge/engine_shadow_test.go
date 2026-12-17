@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,10 @@ import (
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
+	"github.com/lelanddutcher/juicemount/internal/version"
+	"github.com/lelanddutcher/juicemount/metadata"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
 func TestEngineLevelConfigWinsOverEnvironment(t *testing.T) {
@@ -159,5 +164,124 @@ func TestEngineHelperAllowedReflectsOfflineAndReachability(t *testing.T) {
 	engineReach.Store(r)
 	if engineHelperAllowed() {
 		t.Fatal("expected disallowed when reachability monitor reports unreachable")
+	}
+}
+
+func TestNewServerBlockPinnerRoutes1105ThroughHybridEngine(t *testing.T) {
+	dir := t.TempDir()
+	store, err := metadata.Open(filepath.Join(dir, "metadata.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	fuseDir := filepath.Join(dir, "fuse")
+	if err := os.MkdirAll(fuseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hybrid := jmnfs.NewHybridEngine(jmnfs.NewFUSEEngine(fuseDir), nil, jmnfs.WithControlOverDoor(true))
+	defer hybrid.Close()
+
+	srv := jmnfs.NewServerWithOptions(jmnfs.Config{ListenAddr: "127.0.0.1:0", FUSEPath: fuseDir}, store, jmnfs.WithEngine(hybrid))
+	if _, ok := srv.Handler().Engine().(*jmnfs.HybridEngine); !ok {
+		t.Fatalf("server engine = %T, want *nfs.HybridEngine", srv.Handler().Engine())
+	}
+	pinner := newServerBlockPinner(srv)
+	if pinner == nil {
+		t.Fatal("newServerBlockPinner returned nil")
+	}
+	// With no mounted .control file and no live door, Start exercises HybridEngine -> FUSEEngine fallback
+	// (distinct from ErrBlockPinUnsupported returned by a nil-engine pinner).
+	if err := pinner.Start(42, 2); err == nil || errors.Is(err, pin.ErrBlockPinUnsupported) {
+		t.Fatalf("pinner.Start(42, 2) = %v, want underlying FUSE control error (proving HybridEngine routing)", err)
+	}
+}
+
+func TestBridgeReuseAndShadowDoorMutualExclusion(t *testing.T) {
+	t.Setenv("JM_APP_ISOLATION", "")
+	t.Setenv("JM_APP_ISOLATION_ROOT", "")
+	_ = os.Unsetenv("JM_APP_ISOLATION")
+	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
+	t.Setenv("JM_ENGINE", "")
+
+	base := ServerConfig{FUSEPath: "/retained", DBPath: filepath.Join(t.TempDir(), "metadata.db"), RedisURL: "redis://fixture.invalid:6379/1"}
+	manager := health.NewFUSEManager(health.FUSEConfig{MountPoint: base.FUSEPath, RedisURL: base.RedisURL, JuiceFSBin: "/unused"})
+	door := enginehost.NewDoor(enginehost.DoorConfig{SocketBase: t.TempDir()})
+	defer door.Close()
+
+	globalMu.Lock()
+	oldManager, oldConfig, oldPath, oldDoor, oldEngine := globalFUSE, globalFUSEConfig, globalFUSEPath, globalEngineDoor, globalEngine
+	globalFUSE, globalFUSEPath = manager, base.FUSEPath
+	globalMu.Unlock()
+	t.Cleanup(func() {
+		stopEngineShadow()
+		globalMu.Lock()
+		globalFUSE, globalFUSEConfig, globalFUSEPath, globalEngineDoor, globalEngine = oldManager, oldConfig, oldPath, oldDoor, oldEngine
+		globalMu.Unlock()
+	})
+
+	startReq := func(level string) string {
+		cfg := base
+		cfg.EngineLevel = level
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dispatchServingRequest(servicecontrol.Request{Version: 1, Build: version.Commit, Method: "start", Strings: []string{string(raw)}}).Text
+	}
+
+	// 1. Retained reads mount (Door active) refuses restart as shadow or fuse.
+	readsCfg := base
+	readsCfg.EngineLevel = "reads"
+	globalMu.Lock()
+	globalFUSEConfig = &readsCfg
+	globalEngineDoor = door
+	globalMu.Unlock()
+	for _, next := range []string{"shadow", "fuse"} {
+		if got := startReq(next); got != "error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted" {
+			t.Fatalf("reads -> %s: got %q, want reuse refusal", next, got)
+		}
+	}
+	// reads -> control passes the config/door check and proceeds to CanReuse (which rejects fake manager without receipt).
+	if got := startReq("control"); got != "error: the current volume is not ready to restart; saved settings remain pending" {
+		t.Fatalf("reads -> control: got %q, want CanReuse check (allowed reuse compatibility)", got)
+	}
+
+	// 2. Retained fuse/shadow mount (no Door) refuses restart as reads or control.
+	fuseCfg := base
+	fuseCfg.EngineLevel = ""
+	globalMu.Lock()
+	globalFUSEConfig = &fuseCfg
+	globalEngineDoor = nil
+	globalMu.Unlock()
+	for _, next := range []string{"reads", "control"} {
+		if got := startReq(next); got != "error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted" {
+			t.Fatalf("fuse/shadow -> %s: got %q, want reuse refusal", next, got)
+		}
+	}
+
+	// 3. startEngineShadowLocked refuses to run when Door is active and stops stale shadow off-lock on transition.
+	sup := enginehost.New(enginehost.Config{Bin: "/nonexistent/juicefs", SocketBase: t.TempDir()})
+	sup.Start()
+	globalMu.Lock()
+	globalEngine = sup
+	globalEngineDoor = door
+	startEngineShadowLocked(ServerConfig{EngineLevel: "shadow"}, "")
+	stillRunning := globalEngine != nil
+	globalMu.Unlock()
+	if stillRunning {
+		t.Fatal("startEngineShadowLocked kept shadow supervisor alive while Door was active")
+	}
+
+	sup2 := enginehost.New(enginehost.Config{Bin: "/nonexistent/juicefs", SocketBase: t.TempDir()})
+	sup2.Start()
+	globalMu.Lock()
+	globalEngine = sup2
+	globalEngineDoor = nil
+	startEngineShadowLocked(ServerConfig{EngineLevel: "fuse"}, "")
+	stillRunning = globalEngine != nil
+	globalMu.Unlock()
+	if stillRunning {
+		t.Fatal("startEngineShadowLocked kept shadow supervisor alive when level switched to fuse")
 	}
 }

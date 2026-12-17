@@ -1170,8 +1170,14 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// A retained manager still owns the old mount and its recovery work. A
 	// new configuration cannot redirect that ownership to another path.
 	requestedConfig := cfg
-	// The engine level does not select the FUSE child or its generation.
-	requestedConfig.EngineLevel = ""
+	// Preserve whether the configuration requires a Door (>= LevelReads) for
+	// FUSE reuse checks, while keeping non-Door levels (fuse <-> shadow) compatible.
+	doorRequired := engineLevel(cfg) >= enginehost.LevelReads
+	if doorRequired {
+		requestedConfig.EngineLevel = "reads"
+	} else {
+		requestedConfig.EngineLevel = ""
+	}
 	ownerMode, scopeErr := selectedOwnerMode()
 	if scopeErr != nil {
 		return C.CString("error: " + scopeErr.Error())
@@ -1180,7 +1186,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	var ownerReceipt volumeOwnerReceipt
 	logicalRedisURL := cfg.RedisURL // immutable selector before debug/Link proxy rewrites
 	if globalFUSE != nil {
-		if globalFUSEConfig == nil || *globalFUSEConfig != requestedConfig {
+		if globalFUSEConfig == nil || *globalFUSEConfig != requestedConfig || (globalEngineDoor != nil) != doorRequired {
 			return C.CString("error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted")
 		}
 		if !globalFUSE.CanReuse(globalFUSEPath, globalRedisURL) {
@@ -2290,7 +2296,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			if os.Getenv("JM_PIN_WHOLE_BLOCKS") == "0" {
 				clearJuiceFSPins = true
 			} else {
-				globalPrefetcher.SetBlockPinner(jmnfs.NewJFSBlockPinner(cfg.FUSEPath))
+				globalPrefetcher.SetBlockPinner(newServerBlockPinner(srv))
 				// One download per fill on a slow or metered link, so pins
 				// do not crowd out reads the editor waits for.
 				globalPrefetcher.SetFillWorkers(func() int {
@@ -2317,7 +2323,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			// silently inherit these still-running closures (review MEDIUM).
 			pf := globalPrefetcher
 			pinCtx := pf.Context()
-			fusePath := cfg.FUSEPath
+			eng := srv.Handler().Engine()
 			startPinWorkers = func() {
 				if clearJuiceFSPins {
 					// Rollback: juicefs still loads the pins an earlier run
@@ -2325,7 +2331,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 					// for ever. One empty SWEEP unpins them all (retried
 					// every 30 s for 10 min until the FUSE mount answers).
 					pf.Go(func() {
-						_ = pin.ClearBlockPins(pinCtx, jmnfs.NewJFSBlockPinner(fusePath), 30*time.Second, 20)
+						_ = pin.ClearBlockPins(pinCtx, jmnfs.NewJFSBlockPinnerOn(eng), 30*time.Second, 20)
 					})
 				}
 				// Restore local witnesses first; then the pin guard pins their
@@ -4085,16 +4091,17 @@ func shutdownServer(allowPending bool) C.int {
 	closeServerResourcesSerialized()
 	globalMu.Lock()
 	globalFUSE = nil
-	if globalEngineDoor != nil {
-		globalEngineDoor.Close()
-		globalEngineDoor = nil
-	}
+	door := globalEngineDoor
+	globalEngineDoor = nil
 	globalOwner = nil
 	globalOwnerStopID = ""
 	globalFUSEBinary = ""
 	globalFUSEConfig = nil
 	globalFUSEPath = ""
 	globalMu.Unlock()
+	if door != nil {
+		door.Close()
+	}
 	// Link owns the loopback endpoints used by the FUSE daemon, so it must
 	// outlive soft stops (which intentionally leave FUSE mounted). A hard
 	// shutdown is the matching lifecycle boundary: FUSE is gone and all tsnet

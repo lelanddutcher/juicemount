@@ -119,3 +119,21 @@ func TestStartStopEngineWiringLevels(t *testing.T) {
 		})
 	}
 }
+
+func TestStartShadowHelperAppIsolationFailClosed(t *testing.T) {
+	t.Setenv("JM_APP_ISOLATION", "1")
+	t.Setenv("JM_APP_ISOLATION_ROOT", "")
+	r := &Runtime{
+		cfg: Config{
+			JuiceFSBin: "/nonexistent/juicefs",
+			RedisURL:   "redis://127.0.0.1:6379/1",
+			DataDir:    t.TempDir(),
+		},
+		engineLevel: enginehost.LevelShadow,
+	}
+	r.startShadowHelper()
+	if r.engineShadow != nil {
+		enginehost.StopShadow(r.engineShadow)
+		t.Fatal("startShadowHelper bypassed AppIsolation check and started shadow supervisor")
+	}
+}

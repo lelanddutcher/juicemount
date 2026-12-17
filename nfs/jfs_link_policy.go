@@ -315,9 +315,13 @@ type linkFollower struct {
 	// for it, so it does not send the policy again every tick.
 	noReadCompUnsupported bool
 	// prefetchWorkersUnsupported: juicefs lacks patch 0039 (returned EINVAL
-	// on the 12-byte body or answered without bit 4). The follower stops
-	// asking for it so it does not retry every tick.
+	// on the 12-byte body or answered without bit 4) or runs with --cache-size 0
+	// (no prefetcher to scale). The follower stops asking for it so it does not
+	// retry every tick.
 	prefetchWorkersUnsupported bool
+	// skipPrefetchQuery: true during tick when JM_JFS_PREFETCH_WORKERS=0 or
+	// prefetchWorkersUnsupported, so queries use legacy [version=1].
+	skipPrefetchQuery bool
 
 	hyst        linkHysteresis
 	applied     jfsLinkPolicy
@@ -346,7 +350,7 @@ func newLinkFollower(ctl controlChannel) *linkFollower {
 		readCompaction: func() bool { return netprofile.Default().JuiceFSReadCompaction() },
 	}
 	f.exchange = func(set *jfsLinkPolicy) (jfsLinkPolicy, error) {
-		return linkPolicyOverWithPrefetch(ctl, set, !f.prefetchWorkersUnsupported)
+		return linkPolicyOverWithPrefetch(ctl, set, !f.skipPrefetchQuery && !f.prefetchWorkersUnsupported)
 	}
 	return f
 }
@@ -374,10 +378,14 @@ func (f *linkFollower) tick(now time.Time) {
 	if f.prefetchWorkersUnsupported {
 		target.HasPrefetchWorkers, target.PrefetchWorkers = false, 0
 	}
+	f.skipPrefetchQuery = !target.HasPrefetchWorkers || f.prefetchWorkersUnsupported
 	if f.haveApplied && f.applied == target && now.Sub(f.verifiedAt) < linkVerifyPeriod {
 		return
 	}
 	cur, err := f.exchange(nil)
+	if err == nil && f.prefetchWorkersUnsupported {
+		cur.HasPrefetchWorkers, cur.PrefetchWorkers = false, 0
+	}
 	if err == nil && cur != target {
 		var set jfsLinkPolicy
 		if set, err = f.exchange(&target); err == nil {
@@ -393,10 +401,11 @@ func (f *linkFollower) tick(now time.Time) {
 				jmlog.Info("juicefs link policy: this juicefs cannot turn read compaction off; reads compact as upstream")
 				target.NoReadCompaction = false
 			}
-			if target.HasPrefetchWorkers && !set.HasPrefetchWorkers {
+			if target.HasPrefetchWorkers && (!set.HasPrefetchWorkers || (target.PrefetchWorkers > 0 && set.PrefetchWorkers == 0)) {
 				f.prefetchWorkersUnsupported = true
 				target.HasPrefetchWorkers, target.PrefetchWorkers = false, 0
-				jmlog.Info("juicefs link policy: this juicefs has no dynamic prefetch workers (patch 0039); keeping mount --prefetch")
+				set.HasPrefetchWorkers, set.PrefetchWorkers = false, 0
+				jmlog.Info("juicefs link policy: this juicefs cannot scale prefetch workers (pre-0039 or --cache-size 0); keeping mount --prefetch")
 			}
 			cur = set
 		}
