@@ -5864,6 +5864,11 @@ func (deletedHandleChange) Chtimes(string, time.Time, time.Time) error { return 
 func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 	h := jc.handler
 	rel := strings.TrimPrefix(name, "/")
+	cleanRel, pathErr := writeRel(rel, false)
+	if pathErr != nil {
+		return pathErr
+	}
+	rel = cleanRel
 	h.clearExclusiveCreate(rel)
 	type chmodResult struct {
 		observed, spoolChecked, spoolPending, backendAttempted, backendApplied bool

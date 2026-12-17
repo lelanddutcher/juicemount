@@ -968,8 +968,10 @@ func (d *Drainer) materializePendingSymlinks() bool {
 		serr := d.nsSymlink(rt, p.Target, p.LinkPath)
 		if serr != nil && os.IsNotExist(serr) {
 			// Parent dir not present yet — create it and retry once.
-			if mErr := d.nsMkdirAll(rt, path.Dir(p.LinkPath), 0o755); mErr == nil {
-				serr = d.nsSymlink(rt, p.Target, p.LinkPath)
+			if dir := path.Dir(p.LinkPath); dir != "." && dir != "" {
+				if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr == nil {
+					serr = d.nsSymlink(rt, p.Target, p.LinkPath)
+				}
 			}
 		}
 		if serr != nil && !os.IsExist(serr) {

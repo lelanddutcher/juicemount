@@ -71,6 +71,12 @@ func foregroundErr(err error) error {
 // name is the filesystem's to say, not a lexical clean-up's), and a trailing
 // "/" only for a folder to make (dir). "" is the root.
 func writeRel(rel string, dir bool) (string, error) {
+	if strings.ContainsRune(rel, 0) {
+		return "", syscall.EINVAL
+	}
+	if rel == "/" {
+		return "", nil
+	}
 	if strings.HasSuffix(rel, "/") && !dir {
 		return "", syscall.EINVAL
 	}
@@ -82,6 +88,7 @@ func writeRel(rel string, dir bool) (string, error) {
 	if dir {
 		rel = strings.TrimRight(rel, "/")
 	}
+	rel = strings.TrimPrefix(rel, "/")
 	return rel, nil
 }
 
@@ -213,9 +220,13 @@ func (h *JuiceMountHandler) engineSymlink(ctx context.Context, me MetaEngine, we
 
 // engineChmod is os.Chmod: a symlink is followed, to its target.
 func (h *JuiceMountHandler) engineChmod(me MetaEngine, we WriteEngine, rel string, mode os.FileMode) error {
+	cleanRel, err := writeRel(rel, false)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	_, ref, err := h.metaResolve(ctx, me, rel, true)
+	_, ref, err := h.metaResolve(ctx, me, cleanRel, true)
 	if err != nil {
 		return foregroundErr(err)
 	}

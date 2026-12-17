@@ -829,8 +829,10 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 			if d.spool.pendingAncestor(p.Path) {
 				return errPendingParent
 			}
-			if mErr := d.nsMkdirAll(rt, path.Dir(p.Path), 0o755); mErr != nil {
-				return mErr
+			if dir := path.Dir(p.Path); dir != "." && dir != "" {
+				if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr != nil {
+					return mErr
+				}
 			}
 			err = d.nsMkdir(rt, p.Path, mode)
 		}

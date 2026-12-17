@@ -445,6 +445,24 @@ func TestWritePathRejectsRawDotSegmentsBeforeMutation(t *testing.T) {
 			t.Errorf("%s: error = %v, want EINVAL", tc.name, err)
 		}
 	}
+	for _, root := range []string{"", "/"} {
+		if clean, err := writeRel(root, false); err != nil || clean != "" {
+			t.Errorf("writeRel(%q, false) = %q, %v; want root empty path", root, clean, err)
+		}
+	}
+	me, we := f.h.writeRoute()
+	for _, rel := range []string{"f/nonexistent/..", "ne/x/", "a/.", "\x00"} {
+		before := len(f.cl.opLog())
+		if err := f.h.engineChmod(me, we, rel, 0o600); !errors.Is(err, syscall.EINVAL) {
+			t.Errorf("engineChmod(%q) = %v, want EINVAL", rel, err)
+		}
+		if err := (&juiceChange{handler: f.h}).Chmod(rel, 0o600); !errors.Is(err, syscall.EINVAL) {
+			t.Errorf("jc.Chmod(%q) = %v, want EINVAL", rel, err)
+		}
+		if got := len(f.cl.opLog()); got != before {
+			t.Errorf("invalid chmod %q issued backend mutations: %d -> %d", rel, before, got)
+		}
+	}
 	if !f.cl.has(1, "f") || !f.cl.has(11, "x") || !f.cl.has(1, "a") || f.cl.has(1, "a_moved") {
 		t.Fatal("invalid paths changed the backend namespace")
 	}
