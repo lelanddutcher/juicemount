@@ -653,13 +653,25 @@ func (p jmRefreshPlan) describe() string {
 	return fmt.Sprintf("%d ranges (%d bytes)", len(p.ranges), n)
 }
 
+var jmClosedNotifyCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // jmStartKernel sends the notifies of plan on a goroutine and calls finish
 // with the flags when they end. A notify waits for the reads of its pages in
 // flight, so it may take seconds; it is never cut short (the kernel answers
-// it), only the reply stops waiting for it.
+// it), only the reply stops waiting for it. When no invalidator is registered
+// (fp == nil), finish(JMRefreshKernelNone) runs synchronously inline without
+// spawning a goroutine so async refreshes never race to JMRefreshKernelPending.
 func (v *VFS) jmStartKernel(inode Ino, plan jmRefreshPlan, finish func(uint8)) *jmNotifyJob {
-	job := &jmNotifyJob{done: make(chan struct{})}
 	fp := jmInodeInvalidator.Load()
+	if fp == nil {
+		finish(JMRefreshKernelNone)
+		return &jmNotifyJob{done: jmClosedNotifyCh, flags: JMRefreshKernelNone}
+	}
+	job := &jmNotifyJob{done: make(chan struct{})}
 	var ranges [][2]int64
 	switch {
 	case plan.whole:
@@ -673,22 +685,18 @@ func (v *VFS) jmStartKernel(inode Ino, plan jmRefreshPlan, finish func(uint8)) *
 	}
 	go func() {
 		flags := uint8(JMRefreshKernelAccepted)
-		if fp == nil {
-			flags = JMRefreshKernelNone
-		} else {
-			for _, rg := range ranges {
-				eno := (*fp)(inode, rg[0], rg[1])
-				if eno == 0 {
-					continue
-				}
-				if eno == syscall.ENOSYS || eno == syscall.ENOTSUP {
-					flags = JMRefreshKernelNone
-				} else {
-					logger.Warnf("refresh inode %d: kernel notify: %s", inode, eno)
-					flags = JMRefreshKernelFailed
-				}
-				break
+		for _, rg := range ranges {
+			eno := (*fp)(inode, rg[0], rg[1])
+			if eno == 0 {
+				continue
 			}
+			if eno == syscall.ENOSYS || eno == syscall.ENOTSUP {
+				flags = JMRefreshKernelNone
+			} else {
+				logger.Warnf("refresh inode %d: kernel notify: %s", inode, eno)
+				flags = JMRefreshKernelFailed
+			}
+			break
 		}
 		job.flags = flags
 		finish(flags)

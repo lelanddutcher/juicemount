@@ -18,6 +18,8 @@ package vfs
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -313,6 +315,42 @@ type jmFolderInodes interface {
 	JMReserveInodes(n uint32) (meta.Ino, uint32, syscall.Errno)
 	JMMkdirInode(ctx meta.Context, parent meta.Ino, name string, mode, cumask uint16, ino meta.Ino, attr *meta.Attr) syscall.Errno
 	JMReleaseInodes(first meta.Ino, n uint32) (uint32, syscall.Errno)
+}
+
+// IsAllowedJMControlCmd reports whether cmd is in the engine-direct control allowlist.
+func IsAllowedJMControlCmd(cmd uint32) bool {
+	switch cmd {
+	case meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode:
+		return true
+	}
+	return false
+}
+
+// HandleJMControl runs an allowlisted control message (1105/1106/1107) and
+// returns its raw reply bytes, propagating ctx cancellation to meta.Context.
+func (v *VFS) HandleJMControl(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
+	if !IsAllowedJMControlCmd(cmd) {
+		return nil, syscall.EPERM
+	}
+	if cmd == meta.JMRefreshInode && len(payload) == 9 {
+		ino := Ino(binary.BigEndian.Uint64(payload[1:9]))
+		if ino == 0 || IsSpecialNode(ino) || uint64(ino) >= 1<<63 {
+			return nil, syscall.EINVAL
+		}
+	}
+	mctx := meta.NewContext(uint32(os.Getpid()), uint32(os.Getuid()), []uint32{uint32(os.Getgid())})
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, mctx.Cancel)
+		defer stop()
+	}
+	rb := utils.NewBuffer(uint32(len(payload)))
+	copy(rb.Bytes(), payload)
+	var out bytes.Buffer
+	v.handleInternalMsg(mctx, cmd, rb, &out)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, syscall.ETIMEDOUT
+	}
+	return out.Bytes(), 0
 }
 
 func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, out io.Writer) {

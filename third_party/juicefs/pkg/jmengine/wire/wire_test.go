@@ -83,8 +83,23 @@ func TestStep2BinaryArgs(t *testing.T) {
 			t.Fatalf("op %d is %q", op, op.String())
 		}
 	}
-	if ProtoMinor != 1 || OpOpen != 6 || OpRead != 7 || OpRelease != 8 || OpPrefetch != 9 {
-		t.Fatal("step-2 protocol numbers moved")
+	if ProtoMinor != 2 || OpOpen != 6 || OpRead != 7 || OpRelease != 8 || OpPrefetch != 9 || OpControl != 10 {
+		t.Fatal("protocol numbers moved")
+	}
+	if OpControl.String() != "control" {
+		t.Fatalf("OpControl.String() = %q", OpControl.String())
+	}
+	for _, payload := range [][]byte{nil, {1, 2, 3, 4}} {
+		enc := EncodeControl(1107, payload)
+		cmd, got, err := DecodeControl(enc)
+		if err != nil || cmd != 1107 || !bytes.Equal(got, payload) {
+			t.Fatalf("DecodeControl(%x) = %d, %x, %v", enc, cmd, got, err)
+		}
+	}
+	for _, n := range []int{0, 1, 2, 3} {
+		if _, _, err := DecodeControl(make([]byte, n)); err != ErrBadLength {
+			t.Fatalf("DecodeControl(%d bytes) = %v, want ErrBadLength", n, err)
+		}
 	}
 }
 

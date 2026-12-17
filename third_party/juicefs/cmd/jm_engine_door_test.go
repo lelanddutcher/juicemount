@@ -7,6 +7,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -553,5 +555,66 @@ func TestJMDoorDescriptorFlagsMustBePairedAndDistinct(t *testing.T) {
 				_ = syscall.Close(fd)
 			}
 		}
+	}
+}
+
+func TestJMDoorControlRoundTrip(t *testing.T) {
+	v, ino, _ := jmDoorTestVFS(t)
+	token := bytes.Repeat([]byte{9}, 32)
+	path, _, stop := jmDoorStart(t, v, token)
+	defer stop()
+
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		for i := 0; i < 100 && err != nil; i++ {
+			time.Sleep(20 * time.Millisecond)
+			c, err = net.Dial("unix", path)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer c.Close()
+	hb, _ := json.Marshal(wire.HelloRequest{ProtoMajor: wire.ProtoMajor, ProtoMinor: wire.ProtoMinor, Token: hex.EncodeToString(token)})
+	hr := jmDoorCall(t, c, wire.OpHello, hb)
+	var hello wire.HelloReply
+	if hr.Status != 0 || json.Unmarshal(hr.Body, &hello) != nil {
+		t.Fatalf("hello: status %d err", hr.Status)
+	}
+	if hello.ProtoMinor != wire.ProtoMinor || !slices.Contains(hello.Ops, wire.OpControl.String()) {
+		t.Fatalf("hello did not advertise control: %+v", hello)
+	}
+
+	// 1106 (JMLinkPolicy) query returns 1 + 10 bytes starting with errno 0.
+	r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMLinkPolicy, []byte{1}))
+	if r.Status != 0 || len(r.Body) != 11 || r.Body[0] != 0 {
+		t.Fatalf("JMLinkPolicy query: status %d body %x", r.Status, r.Body)
+	}
+
+	// 1107 (JMRefreshInode) async returns errno 0 + JMRefreshKernelNone (no FUSE invalidator).
+	vfs.JMSetInodeInvalidator(nil)
+	rb := binary.BigEndian.AppendUint64([]byte{2}, uint64(ino))
+	r = jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMRefreshInode, rb))
+	if r.Status != 0 || len(r.Body) != 18 || r.Body[0] != 0 || r.Body[1] != vfs.JMRefreshKernelNone {
+		t.Fatalf("JMRefreshInode: status %d body %x", r.Status, r.Body)
+	}
+
+	// 1105 (JMPinCache) check reaches jmPinMsg and returns a control reply.
+	pb := binary.BigEndian.AppendUint64([]byte{meta.JMPinOpCheck}, uint64(ino))
+	r = jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMPinCache, pb))
+	if r.Status != 0 || len(r.Body) == 0 {
+		t.Fatalf("JMPinCache check: status %d body %x", r.Status, r.Body)
+	}
+
+	// Disallowed command and special inode are refused before VFS.
+	for _, cmd := range []uint32{meta.JMCreateFiles, meta.Rmr} {
+		r = jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(cmd, []byte{1}))
+		if r.Status != uint32(syscall.EPERM) {
+			t.Fatalf("cmd %d: status %d, want EPERM", cmd, r.Status)
+		}
+	}
+	bad := binary.BigEndian.AppendUint64([]byte{2}, jmDoorControlIno)
+	if r = jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMRefreshInode, bad)); r.Status != uint32(syscall.EINVAL) {
+		t.Fatalf("refresh control inode: status %d, want EINVAL", r.Status)
 	}
 }

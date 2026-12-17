@@ -15,6 +15,7 @@ package jmengine
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,8 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/vfs"
 )
 
 // Engine is what the server needs from the engine. The jm-engine command
@@ -55,6 +58,13 @@ type ReadBackend interface {
 	Release(ino, handle uint64)
 	// Prefetch warms the blocks of [off, off+length) into the local cache.
 	Prefetch(ctx context.Context, ino, off uint64, length uint32) syscall.Errno
+}
+
+// ControlBackend is the control path of step 3 (protocol 1.2); an engine
+// without it answers ENOSYS. The server enforces the 1105/1106/1107 allowlist
+// and OpControl framing before calling Control.
+type ControlBackend interface {
+	Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno)
 }
 
 // MaxHandles bounds the handles one server holds open (over it: EMFILE).
@@ -244,9 +254,17 @@ var Ops = []wire.Op{wire.OpHello, wire.OpPing, wire.OpStats, wire.OpGetAttr, wir
 // ReadOps are answered when the engine is a ReadBackend (step 2).
 var ReadOps = []wire.Op{wire.OpOpen, wire.OpRead, wire.OpRelease, wire.OpPrefetch}
 
+// AllowedControlCmds are the JuiceFS control messages OpControl serves.
+var AllowedControlCmds = []int{meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode}
+
 func (s *Server) readBackend() ReadBackend {
 	rb, _ := s.cfg.Engine.(ReadBackend)
 	return rb
+}
+
+func (s *Server) controlBackend() ControlBackend {
+	cb, _ := s.cfg.Engine.(ControlBackend)
+	return cb
 }
 
 // OpenHandles is the number of handles clients hold (stats, tests).
@@ -446,9 +464,14 @@ func (s *Server) serveConn(c *net.UnixConn) {
 }
 
 func (s *Server) helloReply() []byte {
-	all := Ops
+	all := append([]wire.Op{}, Ops...)
 	if s.readBackend() != nil {
-		all = append(append([]wire.Op{}, Ops...), ReadOps...)
+		all = append(all, ReadOps...)
+	}
+	control := []int{}
+	if s.controlBackend() != nil {
+		all = append(all, wire.OpControl)
+		control = append([]int(nil), AllowedControlCmds...)
 	}
 	ops := make([]string, len(all))
 	for i, o := range all {
@@ -456,7 +479,7 @@ func (s *Server) helloReply() []byte {
 	}
 	b, _ := json.Marshal(wire.HelloReply{
 		ProtoMajor: s.cfg.ProtoMajor, ProtoMinor: s.cfg.ProtoMinor,
-		JuiceFSVersion: s.cfg.Version, Ops: ops, Control: []int{},
+		JuiceFSVersion: s.cfg.Version, Ops: ops, Control: control,
 		VolumeID: s.cfg.Engine.VolumeID(), VolumeName: s.cfg.Engine.VolumeName(),
 		SessionID: s.cfg.Engine.SessionID(), Epoch: s.cfg.Epoch, PID: os.Getpid(),
 		ReadOnly: s.cfg.Engine.ReadOnly(),
@@ -575,6 +598,14 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 		default:
 			return s.prefetch(ctx, rb, req), false, nil
 		}
+	case wire.OpControl:
+		cb := s.controlBackend()
+		if cb == nil {
+			return errReply(syscall.ENOSYS), false, nil
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, s.deadline(req))
+		defer cancel()
+		return s.control(ctx, cb, req), false, nil
 	}
 	return errReply(syscall.ENOSYS), false, nil
 }
@@ -590,6 +621,8 @@ func (s *Server) deadline(req wire.Request) time.Duration {
 // lane: prefetch is always bulk, so it never takes a demand read's slot.
 func opClass(req wire.Request) wire.Class {
 	switch req.Op {
+	case wire.OpControl:
+		return wire.ClassCtl
 	case wire.OpOpen, wire.OpRead, wire.OpRelease:
 		return wire.ClassRead
 	case wire.OpPrefetch:
@@ -733,4 +766,34 @@ func (s *Server) prefetch(ctx context.Context, rb ReadBackend, req wire.Request)
 	}
 	s.objOK.Store(time.Now().UnixNano())
 	return wire.Reply{}
+}
+
+func (s *Server) control(ctx context.Context, cb ControlBackend, req wire.Request) wire.Reply {
+	if len(req.Body) > wire.MaxRequestBody {
+		return errReply(syscall.EINVAL)
+	}
+	cmd, payload, err := wire.DecodeControl(req.Body)
+	if err != nil {
+		return errReply(syscall.EINVAL)
+	}
+	if !vfs.IsAllowedJMControlCmd(cmd) {
+		return errReply(syscall.EPERM)
+	}
+	if cmd == meta.JMRefreshInode {
+		if len(payload) != 9 {
+			return errReply(syscall.EINVAL)
+		}
+		ino := binary.BigEndian.Uint64(payload[1:9])
+		if badInode(ino) || vfs.IsSpecialNode(meta.Ino(ino)) {
+			return errReply(syscall.EINVAL)
+		}
+	}
+	out, st := cb.Control(ctx, cmd, payload)
+	if st != 0 {
+		return errReply(st)
+	}
+	if len(out) > wire.MaxReplyBody {
+		return errReply(syscall.EMSGSIZE)
+	}
+	return wire.Reply{Body: out}
 }
