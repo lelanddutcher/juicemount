@@ -74,14 +74,9 @@ type Engine interface {
 	Close() error
 }
 
-// syntheticInodeBit marks nextSyntheticInode's local-only inodes.
-const syntheticInodeBit = 1 << 63
-
-func isSyntheticInode(ino uint64) bool { return ino&syntheticInodeBit != 0 }
-
 // checkEngineRef refuses a node that exists only locally.
 func checkEngineRef(ref NodeRef) error {
-	if isSyntheticInode(ref.Ino) {
+	if syntheticInode(ref.Ino) {
 		return syscall.EINVAL
 	}
 	return nil

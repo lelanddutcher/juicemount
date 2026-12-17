@@ -409,9 +409,8 @@ func TestJUKEBOXInvalidationBeforeAdoptIsNotLost(t *testing.T) {
 			waitUntil(t, "the pread to start", func() bool { return fp.calls.Load() == 1 })
 			time.Sleep(20 * time.Millisecond)
 			switch mode { // the write lands; nothing is registered yet
-			case "file": // invalidateReadCaches: the path and its inode
+			case "file": // an unpaired path-only invalidation
 				pendingFUSEReadResults.forget("dir/reel.mov", false)
-				pendingFUSEReadResults.forgetIno(7)
 			case "tree":
 				pendingFUSEReadResults.forget("dir", true)
 			case "reset":

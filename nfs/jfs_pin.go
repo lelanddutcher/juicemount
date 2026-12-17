@@ -44,6 +44,9 @@ func NewJFSBlockPinner(fuseRoot string) *JFSBlockPinner {
 
 // NewJFSBlockPinnerOn sends the pin messages (1105) through e.
 func NewJFSBlockPinnerOn(e Engine) *JFSBlockPinner {
+	if fe, ok := e.(*FUSEEngine); e == nil || ok && fe == nil {
+		return &JFSBlockPinner{} // no engine: every op reports unsupported
+	}
 	return &JFSBlockPinner{c: engineControl{e, ControlMeta}}
 }
 
@@ -61,6 +64,9 @@ func pinErrno(b byte) error {
 }
 
 func (b *JFSBlockPinner) op(op byte, body []byte, replyLen int, more func([]byte) int) ([]byte, error) {
+	if b == nil || b.c == nil {
+		return nil, pin.ErrBlockPinUnsupported
+	}
 	msg := controlHeader(jfsMsgPinCache, 1+len(body))
 	msg = append(msg, op)
 	msg = append(msg, body...)

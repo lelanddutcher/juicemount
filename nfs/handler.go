@@ -47,6 +47,7 @@ type JuiceMountHandler struct {
 	demandDone     chan struct{}
 	fdPool         *FDPool
 	engine         Engine // engine.go: WithEngine's, or a FUSEEngine on fusePath
+	ownsEngine     bool   // the handler made engine; StopHandler closes it
 	// contentRefresh makes juicefs drop its caches of a file another client
 	// changed, and holds READs of that file until it has (content_refresh.go).
 	contentRefresh *contentRefresher
@@ -1015,7 +1016,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		engine:                     ho.engine,
 	}
 	if h.engine == nil && fusePath != "" {
-		h.engine = NewFUSEEngine(fusePath)
+		h.engine, h.ownsEngine = NewFUSEEngine(fusePath), true
 	}
 	h.readahead.refuseFUSEContentReads = h.testRefuseFUSEContentReads
 	h.readahead.previewRun = h.runNativePreview
@@ -2274,6 +2275,9 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	}
 	if h.fdPool != nil {
 		h.fdPool.Stop()
+	}
+	if h.ownsEngine {
+		_ = h.engine.Close()
 	}
 	h.stopDone = true
 	return true
@@ -6123,7 +6127,7 @@ func boundedFUSEFileReadAt(fd *os.File, p []byte, off int64, bound time.Duration
 func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off int64, bound time.Duration, demand *demandGate, key *pendingReadKey) (n int, err error, refused bool) {
 	var epoch uint64
 	if key != nil {
-		epoch = pendingFUSEReadResults.epoch(key.ino) // before the pread starts
+		epoch = pendingFUSEReadResults.epoch(key.ino, key.name) // before the pread starts
 	}
 	trace := key != nil && readTimelineOn()
 	var id uint64
@@ -6196,7 +6200,7 @@ func (f *cachedFile) boundedFUSEReadAt(p []byte, off int64) (int, error) {
 // takes (AppleDouble ._ files, .DS_Store and the like), because a complete
 // read of one seeds that shared cache.
 func (f *cachedFile) pendingReadKey(off int64, n int) *pendingReadKey {
-	if f.cachedInfo == nil || f.fuseFD == nil || f.inode == 0 || isSyntheticInode(f.inode) ||
+	if f.cachedInfo == nil || f.fuseFD == nil || f.inode == 0 || syntheticInode(f.inode) ||
 		isAppleDoubleNFSPath(f.name) || cacheableMetaName(path.Base(f.name)) {
 		return nil
 	}

@@ -260,24 +260,27 @@ type pendingFUSEReads struct {
 	max int
 	// A pread reads its inode's epoch before it starts; adopt refuses it if
 	// the epoch moved, so an invalidation before registration is not lost.
-	// An epoch is max(epochs[ino], allAt): it never goes back. A full map
-	// is dropped behind a new allAt (preads unjoinable, never wrong).
+	// An epoch is max(epochs[ino], nameAt[name], allAt): it never goes back
+	// (nameAt: a path-only invalidation). A full map is dropped behind a new
+	// allAt (preads unjoinable, never wrong).
 	seq    uint64
 	allAt  uint64
 	epochs map[uint64]uint64
+	nameAt map[string]uint64
 }
 
 const pendingEpochsMax = 4096 // bounds epochs
 
-// epoch is the invalidation epoch of ino, read before a pread starts.
-func (r *pendingFUSEReads) epoch(ino uint64) uint64 {
+// epoch is the invalidation epoch of ino read under name, before a pread
+// starts.
+func (r *pendingFUSEReads) epoch(ino uint64, name string) uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.epochLocked(ino)
+	return r.epochLocked(ino, name)
 }
 
-func (r *pendingFUSEReads) epochLocked(ino uint64) uint64 {
-	return max(r.epochs[ino], r.allAt)
+func (r *pendingFUSEReads) epochLocked(ino uint64, name string) uint64 {
+	return max(r.epochs[ino], r.nameAt[name], r.allAt)
 }
 
 // bumpAllLocked invalidates every epoch. Caller holds r.mu.
@@ -285,10 +288,11 @@ func (r *pendingFUSEReads) bumpAllLocked() {
 	r.seq++
 	r.allAt = r.seq
 	clear(r.epochs)
+	clear(r.nameAt)
 }
 
 func newPendingFUSEReads(max int) *pendingFUSEReads {
-	return &pendingFUSEReads{m: make(map[pendingReadKey]*pendingFUSERead), max: max, epochs: make(map[uint64]uint64)}
+	return &pendingFUSEReads{m: make(map[pendingReadKey]*pendingFUSERead), max: max, epochs: make(map[uint64]uint64), nameAt: make(map[string]uint64)}
 }
 
 // pendingFUSEReadResults is the process-wide registry. Its size is also
@@ -318,12 +322,12 @@ func pendingReadJoinEnabled() bool {
 // syscall returns. It reports false (and registers nothing) when the
 // registry is full or already holds key.
 //
-// epoch is r.epoch(key.ino) read before the pread started: if the inode was
+// epoch is r.epoch(key.ino, key.name) read before the pread started: if the inode was
 // invalidated since, the pread may hold old bytes and is not registered.
 func (r *pendingFUSEReads) adopt(key pendingReadKey, buf []byte, late <-chan readResult, epoch uint64) bool {
 	id := key.id()
 	r.mu.Lock()
-	if _, ok := r.m[id]; ok || len(r.m) >= r.max || r.epochLocked(key.ino) != epoch {
+	if _, ok := r.m[id]; ok || len(r.m) >= r.max || r.epochLocked(key.ino, key.name) != epoch {
 		r.mu.Unlock()
 		return false
 	}
@@ -351,15 +355,21 @@ func (r *pendingFUSEReads) drop(key pendingReadKey, pr *pendingFUSERead) {
 // it stale, so retries already waiting get JUKEBOX and read again. The
 // handler calls it wherever it invalidates a path's read caches or pooled
 // descriptors (write, overwrite, rename, remove, remote events). A tree
-// also moves every epoch; forgetIno moves one inode's.
+// also moves every epoch; a file moves name's epoch, so an unpaired
+// path-only invalidation (no inode known) still refuses a pread of name that
+// has not registered yet; forgetIno moves one inode's.
 func (r *pendingFUSEReads) forget(name string, tree bool) {
 	if name == "" {
 		return
 	}
 	prefix := strings.TrimSuffix(name, "/") + "/"
 	r.mu.Lock()
-	if tree {
+	if tree || len(r.nameAt) >= pendingEpochsMax {
 		r.bumpAllLocked()
+	}
+	if !tree {
+		r.seq++
+		r.nameAt[name] = r.seq
 	}
 	for k, pr := range r.m {
 		if pr.name == name || tree && strings.HasPrefix(pr.name, prefix) {
@@ -371,17 +381,18 @@ func (r *pendingFUSEReads) forget(name string, tree bool) {
 }
 
 // forgetIno drops and marks stale every entry of ino and moves its epoch.
-// ino 0 (not known) moves every epoch; a synthetic inode has no preads.
+// ino 0 (not known: a rename may have left an entry under another name)
+// forgets every entry; a synthetic inode has no preads.
 func (r *pendingFUSEReads) forgetIno(ino uint64) {
-	if isSyntheticInode(ino) {
+	if syntheticInode(ino) {
+		return
+	}
+	if ino == 0 {
+		r.forgetAll()
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if ino == 0 {
-		r.bumpAllLocked()
-		return
-	}
 	if len(r.epochs) >= pendingEpochsMax {
 		r.bumpAllLocked()
 	}

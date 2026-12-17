@@ -5,13 +5,20 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"golang.org/x/sys/unix"
 )
+
+const syntheticInodeBit = 1 << 63
 
 // mockEngine records control messages and answers them with reply.
 type mockEngine struct {
@@ -459,18 +466,18 @@ func TestContentHooksForgetInodeWithoutCacheReader(t *testing.T) {
 	waitPreadsDone(t)
 
 	fp = startPendingPread(t, readKey("old/name.mov", 77, 1, 0, 4))
-	before := pendingFUSEReadResults.epoch(77)
+	before := pendingFUSEReadResults.epoch(77, "")
 	h.onScanContentInvalidated("dir/other.mov", 77)
-	if pendingFUSEReadResults.len() != 0 || pendingFUSEReadResults.epoch(77) == before {
+	if pendingFUSEReadResults.len() != 0 || pendingFUSEReadResults.epoch(77, "") == before {
 		t.Fatal("onScanContentInvalidated kept the inode's pread or epoch")
 	}
 	fp.unblock()
 	waitPreadsDone(t)
 
 	// An unknown path moves every epoch: no pread may register after it.
-	before = pendingFUSEReadResults.epoch(5)
+	before = pendingFUSEReadResults.epoch(5, "")
 	h.invalidateReadCaches("not/mirrored.mov")
-	if pendingFUSEReadResults.epoch(5) == before {
+	if pendingFUSEReadResults.epoch(5, "") == before {
 		t.Fatal("an unresolved invalidation left the epochs")
 	}
 }
@@ -485,9 +492,9 @@ func TestFlushStaleFDsForgetsPreadsAndAdvancesEpoch(t *testing.T) {
 	var seen uint64
 	fe.OnEpochChange(func(n uint64) { seen = n })
 	fp := startPendingPread(t, readKey("a.mov", 7, 1, 0, 4))
-	before := pendingFUSEReadResults.epoch(7)
+	before := pendingFUSEReadResults.epoch(7, "")
 	h.FlushStaleFDs()
-	if pendingFUSEReadResults.len() != 0 || pendingFUSEReadResults.epoch(7) == before {
+	if pendingFUSEReadResults.len() != 0 || pendingFUSEReadResults.epoch(7, "") == before {
 		t.Fatal("FlushStaleFDs kept a pread of the old mount")
 	}
 	if seen != 1 || fe.epoch.Load() != 1 {
@@ -501,14 +508,310 @@ func TestFlushStaleFDsForgetsPreadsAndAdvancesEpoch(t *testing.T) {
 func TestPendingEpochsBounded(t *testing.T) {
 	r := newPendingFUSEReads(4)
 	r.forgetIno(1)
-	e1 := r.epoch(1)
+	e1 := r.epoch(1, "")
 	for i := uint64(2); i < pendingEpochsMax+10; i++ {
 		r.forgetIno(i)
 	}
 	if len(r.epochs) > pendingEpochsMax {
 		t.Fatalf("epochs map grew to %d", len(r.epochs))
 	}
-	if r.epoch(1) < e1 {
+	if r.epoch(1, "") < e1 {
 		t.Fatal("an epoch went back")
+	}
+}
+
+// forgetIno(0) forgets every entry: a pread adopted under its old name
+// survives a rename's invalidation of the new name otherwise.
+func TestForgetInoZeroDropsRenamedEntries(t *testing.T) {
+	resetPendingReads(t)
+	fp := startPendingPread(t, readKey("a.mov", 7, 1, 0, 4))
+	got := make(chan error, 1)
+	go func() {
+		_, err := joinOrReadFUSE(fp.read, readKey("a.mov", 7, 1, 0, 4), "a.mov", make([]byte, 4), 0, 5*time.Second)
+		got <- err
+	}()
+	time.Sleep(20 * time.Millisecond) // the retry waits on the pread
+	before := pendingFUSEReadResults.epoch(7, "a.mov")
+	pendingFUSEReadResults.forgetIno(0)
+	if pendingFUSEReadResults.len() != 0 || pendingFUSEReadResults.epoch(7, "a.mov") == before {
+		t.Fatal("forgetIno(0) kept an entry or an epoch")
+	}
+	fp.unblock()
+	if err := <-got; !errors.Is(err, errFUSETimeout) {
+		t.Fatalf("waiting retry err %v, want JUKEBOX", err)
+	}
+	waitPreadsDone(t)
+}
+
+// The renamed file's name misses the store: the hooks must not leave the
+// entry adopted under the old name joinable by its inode.
+func TestInvalidationOfUnresolvedNameDropsRenamedEntry(t *testing.T) {
+	jfs, _, _ := newIntegrityHarness(t)
+	h := jfs.handler
+	for name, call := range map[string]func(){
+		"invalidateReadCaches":      func() { h.invalidateReadCaches("b.mov") },
+		"onScanContentInvalidated0": func() { h.onScanContentInvalidated("b.mov", 0) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetPendingReads(t)
+			fp := startPendingPread(t, readKey("a.mov", 7, 1, 0, 4))
+			call()
+			if pendingFUSEReadResults.len() != 0 {
+				t.Fatal("a pre-rename entry stayed joinable")
+			}
+			if _, _, ok := pendingFUSEReadResults.join(*readKey("b.mov", 7, 1, 0, 4), make([]byte, 4), time.Millisecond); ok {
+				t.Fatal("the renamed file's retry joined the pre-rename pread")
+			}
+			fp.unblock()
+			waitPreadsDone(t)
+		})
+	}
+}
+
+// A path-only invalidation moves that name's epoch (and no other's), so a
+// pread that has not registered yet is refused.
+func TestUnpairedPathForgetRefusesPreAdoptPread(t *testing.T) {
+	resetPendingReads(t)
+	reg := pendingFUSEReadResults
+	mine, other := reg.epoch(7, "a.mov"), reg.epoch(8, "other.mov")
+	reg.forget("a.mov", false)
+	late := func() <-chan readResult { c := make(chan readResult); return c }
+	if reg.adopt(*readKey("a.mov", 7, 1, 0, 4), make([]byte, 4), late(), mine) {
+		t.Fatal("a pread started before the invalidation was adopted")
+	}
+	if !reg.adopt(*readKey("other.mov", 8, 1, 0, 4), make([]byte, 4), late(), other) {
+		t.Fatal("an unrelated name's pread was refused")
+	}
+	if reg.epoch(7, "a.mov") <= mine {
+		t.Fatal("the name's epoch did not advance")
+	}
+}
+
+// The handler's path-only hooks each advance the epoch of the name.
+func TestPathOnlyHooksAdvanceNameEpoch(t *testing.T) {
+	jfs, _, _ := newIntegrityHarness(t)
+	h := jfs.handler
+	for name, call := range map[string]func(){
+		"invalidatePooledFDs":        func() { h.invalidatePooledFDs("a.mov") },
+		"invalidatePooledReadFDs":    func() { h.invalidatePooledReadFDs("a.mov") },
+		"onRemotePathInvalidated(f)": func() { h.onRemotePathInvalidated("a.mov", false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetPendingReads(t)
+			before := pendingFUSEReadResults.epoch(7, "a.mov")
+			call()
+			if pendingFUSEReadResults.epoch(7, "a.mov") == before {
+				t.Fatal("the epoch did not move")
+			}
+		})
+	}
+}
+
+// Prefetch counts remaining bytes: off+length may exceed MaxInt64.
+func TestFUSEEnginePrefetchNoOverflowSkip(t *testing.T) {
+	root := t.TempDir()
+	writeEngineFile(t, root, "a", bytes.Repeat([]byte{1}, 1<<20))
+	e := NewFUSEEngine(root)
+	ctx := context.Background()
+	resetFUSEDataGateCounts()
+	t.Cleanup(resetFUSEDataGateCounts)
+	// With every background slot taken, a loop that runs reports EAGAIN; the
+	// old wrapped end skipped it and returned nil.
+	var releases []func()
+	for {
+		rel, ok := tryAcquireFUSEDataBackground()
+		if !ok {
+			break
+		}
+		releases = append(releases, rel)
+	}
+	err := e.Prefetch(ctx, NodeRef{RelPath: "a"}, 4096, math.MaxInt64)
+	for _, rel := range releases {
+		rel()
+	}
+	if !errors.Is(err, syscall.EAGAIN) {
+		t.Fatalf("Prefetch(4096, MaxInt64) with a full gate = %v, want EAGAIN (the loop ran)", err)
+	}
+	if err := e.Prefetch(ctx, NodeRef{RelPath: "a"}, 4096, math.MaxInt64); err != nil {
+		t.Fatalf("Prefetch to EOF: %v", err)
+	}
+	if err := e.Prefetch(ctx, NodeRef{RelPath: "a"}, math.MaxInt64-1<<20, math.MaxInt64); err != nil {
+		t.Fatalf("Prefetch at the end of the offset space: %v", err)
+	}
+	if inUse, _ := fuseDataGateDepth(); inUse != 0 {
+		t.Fatalf("prefetch leaked %d data slots", inUse)
+	}
+}
+
+func TestFUSEEnginePrefetchValidatesPathBeforeLength(t *testing.T) {
+	e := NewFUSEEngine(t.TempDir())
+	for _, n := range []int64{0, -1} {
+		if err := e.Prefetch(context.Background(), NodeRef{RelPath: "../a"}, 0, n); !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("length %d: %v, want EINVAL", n, err)
+		}
+	}
+}
+
+// OpenRead, like Prefetch, reports a closed engine before a bad ref.
+func TestFUSEEngineOpenReadChecksLivenessFirst(t *testing.T) {
+	e := NewFUSEEngine(t.TempDir())
+	_ = e.Close()
+	if _, _, err := e.OpenRead(context.Background(), NodeRef{Ino: syntheticInodeBit | 1, RelPath: "a"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("err %v, want ErrClosed", err)
+	}
+}
+
+// Every POSIX type maps to its fs.FileMode bit, never IsRegular.
+func TestFUSEFileModeMapsAllTypes(t *testing.T) {
+	for _, tc := range []struct {
+		m    uint32
+		want fs.FileMode
+	}{
+		{unix.S_IFREG | 0o644, 0o644},
+		{unix.S_IFDIR | 0o755, fs.ModeDir | 0o755},
+		{unix.S_IFLNK | 0o777, fs.ModeSymlink | 0o777},
+		{unix.S_IFIFO | 0o600, fs.ModeNamedPipe | 0o600},
+		{unix.S_IFSOCK | 0o600, fs.ModeSocket | 0o600},
+		{unix.S_IFCHR | 0o600, fs.ModeDevice | fs.ModeCharDevice | 0o600},
+		{unix.S_IFBLK | 0o600, fs.ModeDevice | 0o600},
+		{unix.S_IFREG | unix.S_ISUID | unix.S_ISGID | unix.S_ISVTX | 0o755, fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky | 0o755},
+	} {
+		if got := fuseFileMode(tc.m); got != tc.want {
+			t.Errorf("fuseFileMode(%#o) = %v, want %v", tc.m, got, tc.want)
+		}
+	}
+}
+
+func TestFUSEReadHandleStatFIFONotRegular(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "pipe")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	f, err := os.OpenFile(fifo, os.O_RDWR, 0) // RDWR never blocks on a FIFO
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	attr, err := (&fuseReadHandle{f: f}).Stat(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attr.Mode.IsRegular() || attr.Mode&fs.ModeNamedPipe == 0 {
+		t.Fatalf("FIFO mode %v: want ModeNamedPipe and not regular", attr.Mode)
+	}
+}
+
+// A wedged fstat fails Stat on the context or the stat bound, and the
+// descriptor stays usable until the syscall returns.
+func TestFUSEReadHandleStatBounded(t *testing.T) {
+	f, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	old := fuseFstat
+	finished := make(chan struct{}, 3)
+	fuseFstat = func(fd int, st *unix.Stat_t) error {
+		defer func() { finished <- struct{}{} }()
+		<-release
+		return old(fd, st)
+	}
+	defer func() { fuseFstat = old }()
+	defer setFUSEStatTimeoutForTest(50 * time.Millisecond)()
+	h := &fuseReadHandle{f: f}
+
+	start := time.Now()
+	if _, err := h.Stat(context.Background()); !errors.Is(err, errFUSETimeout) {
+		t.Fatalf("wedged Stat = %v, want errFUSETimeout", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := h.Stat(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stat with a deadline = %v", err)
+	}
+	cctx, ccancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(10 * time.Millisecond); ccancel() }()
+	t0 := time.Now()
+	if _, err := h.Stat(cctx); !errors.Is(err, context.Canceled) && !errors.Is(err, errFUSETimeout) {
+		t.Fatalf("cancelled Stat = %v", err)
+	}
+	if time.Since(start) > 2*time.Second || time.Since(t0) > time.Second {
+		t.Fatal("Stat did not return promptly")
+	}
+	_ = f.Close() // closes behind the in-flight fstat without a race
+	close(release)
+	for range 3 { // no fstat goroutine outlives the test
+		<-finished
+	}
+}
+
+// lateCtx reports a deadline already past while Err is still nil: the
+// window between live() and the dispatch.
+type lateCtx struct{ context.Context }
+
+func (lateCtx) Deadline() (time.Time, bool) { return time.Now().Add(-time.Second), true }
+
+// An expired deadline never reaches the .control channel.
+func TestFUSEEngineControlTimedExpiredDeadline(t *testing.T) {
+	root := t.TempDir()
+	e := NewFUSEEngine(root)
+	dl, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, class := range []ControlClass{ControlMeta, ControlQuick} {
+		// ctx.Err() would also catch this; the guard covers a deadline that
+		// passes between live() and the dispatch, so test it directly.
+		if _, _, _, err := e.controlTimed(dl, class, controlHeader(jfsMsgPinCache, 0), 1, func([]byte) int { return 1 }); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("controlTimed class %v = %v", class, err)
+		}
+	}
+	for _, class := range []ControlClass{ControlMeta, ControlQuick} {
+		if _, _, _, err := e.controlTimed(lateCtx{context.Background()}, class, controlHeader(jfsMsgPinCache, 0), 1, func([]byte) int { return 1 }); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("controlTimed with a late deadline, class %v = %v", class, err)
+		}
+	}
+	// exchangeUntilTimed with a spent timeout builds an already-expired ctx.
+	ec := engineControl{e, ControlMeta}
+	if _, _, _, err := ec.exchangeUntilTimed(controlHeader(jfsMsgPinCache, 0), 1, func([]byte) int { return 1 }, -time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("exchangeUntilTimed with a spent timeout = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".control")); err == nil {
+		t.Fatal("a message was dispatched to .control")
+	}
+}
+
+// StopHandler closes the engine it made, never a caller's WithEngine.
+func TestStopHandlerClosesOnlyOwnedEngine(t *testing.T) {
+	h := NewHandler(nil, t.TempDir())
+	own := h.Engine().(*FUSEEngine)
+	if !h.StopHandler() {
+		t.Fatal("StopHandler failed")
+	}
+	if !own.closed.Load() {
+		t.Fatal("the handler-owned engine stayed open")
+	}
+	m := &mockEngine{}
+	h2 := NewHandler(nil, t.TempDir(), WithEngine(m))
+	if !h2.StopHandler() {
+		t.Fatal("StopHandler failed")
+	}
+	if m.closed {
+		t.Fatal("StopHandler closed the caller's engine")
+	}
+}
+
+func TestNewJFSBlockPinnerOnNilIsSafe(t *testing.T) {
+	var fe *FUSEEngine
+	for _, e := range []Engine{nil, fe} {
+		b := NewJFSBlockPinnerOn(e)
+		if b == nil {
+			t.Fatal("nil pinner")
+		}
+		if err := b.Start(1, 1); !errors.Is(err, pin.ErrBlockPinUnsupported) {
+			t.Fatalf("Start on a nil engine = %v, want unsupported", err)
+		}
+	}
+	var nilPinner *JFSBlockPinner
+	if _, err := nilPinner.Status(1); !errors.Is(err, pin.ErrBlockPinUnsupported) {
+		t.Fatalf("nil pinner Status = %v", err)
 	}
 }

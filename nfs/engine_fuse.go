@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -96,10 +97,10 @@ func (e *FUSEEngine) fusePathOf(ref NodeRef) (string, error) {
 // OpenRead samples the epoch before the open (an open racing a remount
 // keeps the old one); a path now naming another inode than ref.Ino: ESTALE.
 func (e *FUSEEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, EngineAttr, error) {
-	if err := checkEngineRef(ref); err != nil {
+	if err := e.live(ctx); err != nil {
 		return nil, EngineAttr{}, err
 	}
-	if err := e.live(ctx); err != nil {
+	if err := checkEngineRef(ref); err != nil {
 		return nil, EngineAttr{}, err
 	}
 	full, err := e.fusePathOf(ref)
@@ -139,7 +140,7 @@ func (e *FUSEEngine) Prefetch(ctx context.Context, ref NodeRef, off, length int6
 	if err := checkEngineRef(ref); err != nil {
 		return err
 	}
-	if off < 0 {
+	if _, err := e.fusePathOf(ref); err != nil || off < 0 {
 		return syscall.EINVAL
 	}
 	if length <= 0 {
@@ -151,7 +152,7 @@ func (e *FUSEEngine) Prefetch(ctx context.Context, ref NodeRef, off, length int6
 	}
 	defer h.Close()
 	f := h.(*fuseReadHandle).f
-	for end := off + length; off < end; {
+	for rem := length; rem > 0; { // remaining bytes: off+length may overflow
 		if err := e.live(ctx); err != nil {
 			return err
 		}
@@ -159,7 +160,7 @@ func (e *FUSEEngine) Prefetch(ctx context.Context, ref NodeRef, off, length int6
 		if !ok {
 			return syscall.EAGAIN
 		}
-		buf := offlineReadBuf(int(min(end-off, offlineReadBufCap)))
+		buf := offlineReadBuf(int(min(rem, offlineReadBufCap)))
 		n, err, done := readAtCallBounded(f.ReadAt, buf, off, fuseReadTimeout(), release)
 		releaseOfflineReadBuf(buf, done)
 		switch {
@@ -170,7 +171,11 @@ func (e *FUSEEngine) Prefetch(ctx context.Context, ref NodeRef, off, length int6
 		case err != nil:
 			return err
 		}
+		if off > math.MaxInt64-int64(n) {
+			return nil // end of the offset space
+		}
 		off += int64(n)
+		rem -= int64(n)
 	}
 	return nil
 }
@@ -190,6 +195,9 @@ func (e *FUSEEngine) controlTimed(ctx context.Context, class ControlClass, msg [
 	timeout := engineControlTimeout
 	if d, ok := ctx.Deadline(); ok {
 		timeout = time.Until(d)
+	}
+	if timeout <= 0 {
+		return nil, 0, 0, context.DeadlineExceeded
 	}
 	c := sharedJFSControl(e.root)
 	if class == ControlQuick {
@@ -243,23 +251,57 @@ func (r *fuseReadHandle) ReadAt(ctx context.Context, p []byte, off int64) (int, 
 	return n, err
 }
 
+var fuseFstat = unix.Fstat // tests wedge it
+
+// Stat is one fstat bounded by ctx and fuseStatTimeout: a wedged mount
+// cannot hang its caller.
 func (r *fuseReadHandle) Stat(ctx context.Context) (EngineAttr, error) {
 	if err := ctx.Err(); err != nil {
 		return EngineAttr{}, err
 	}
 	var st unix.Stat_t
-	if err := unix.Fstat(int(r.f.Fd()), &st); err != nil {
+	ch := make(chan error, 1)
+	go func() {
+		rc, err := r.f.SyscallConn() // holds the descriptor open, even if Stat gave up
+		if err == nil {
+			if cerr := rc.Control(func(fd uintptr) { err = fuseFstat(int(fd), &st) }); cerr != nil {
+				err = cerr
+			}
+		}
+		ch <- err
+	}()
+	t := time.NewTimer(fuseStatTimeout())
+	defer t.Stop()
+	var err error
+	select {
+	case err = <-ch:
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-t.C:
+		err = errFUSETimeout
+	}
+	if err != nil {
 		return EngineAttr{}, err
 	}
-	mode := fs.FileMode(st.Mode & 0o777)
-	switch st.Mode & unix.S_IFMT {
-	case unix.S_IFDIR:
-		mode |= fs.ModeDir
-	case unix.S_IFLNK:
-		mode |= fs.ModeSymlink
-	}
-	return EngineAttr{Ino: uint64(st.Ino), Dev: uint64(st.Dev), Mode: mode, Size: st.Size, //nolint:unconvert
+	return EngineAttr{Ino: uint64(st.Ino), Dev: uint64(st.Dev), Mode: fuseFileMode(uint32(st.Mode)), Size: st.Size, //nolint:unconvert
 		Mtime: time.Unix(st.Mtim.Unix())}, nil
+}
+
+var fuseTypeModes = map[uint32]fs.FileMode{
+	unix.S_IFDIR: fs.ModeDir, unix.S_IFLNK: fs.ModeSymlink, unix.S_IFIFO: fs.ModeNamedPipe,
+	unix.S_IFSOCK: fs.ModeSocket, unix.S_IFCHR: fs.ModeDevice | fs.ModeCharDevice, unix.S_IFBLK: fs.ModeDevice,
+}
+
+// fuseFileMode maps st_mode to fs.FileMode: every file type (a FIFO, socket
+// or device is never regular) and the setuid, setgid and sticky bits.
+func fuseFileMode(m uint32) fs.FileMode {
+	mode := fs.FileMode(m&0o777) | fuseTypeModes[m&unix.S_IFMT]
+	for bit, f := range map[uint32]fs.FileMode{unix.S_ISUID: fs.ModeSetuid, unix.S_ISGID: fs.ModeSetgid, unix.S_ISVTX: fs.ModeSticky} {
+		if m&bit != 0 {
+			mode |= f
+		}
+	}
+	return mode
 }
 
 // controlChannel exchanges a control message: a jfsControl or an Engine.

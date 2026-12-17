@@ -337,7 +337,7 @@ func (c *contentRefresher) sweepLocked(now time.Time) {
 // It never blocks on FUSE: the content hooks call it while the metadata
 // Store holds its locks.
 func (c *contentRefresher) begin(name string, inode uint64, fusePath string) {
-	if c == nil || inode == 0 || isSyntheticInode(inode) || c.unsupported.Load() {
+	if c == nil || inode == 0 || syntheticInode(inode) || c.unsupported.Load() {
 		return
 	}
 	c.mu.Lock()
@@ -614,7 +614,7 @@ func (h *JuiceMountHandler) refreshContentNow(inode uint64, fusePath string) err
 // BEFORE the pooled descriptor is dropped (the deferred close would hide that
 // a handle is still open) and before the mirror changes.
 func (h *JuiceMountHandler) refreshContent(inMountPath string, inode uint64) {
-	if h == nil || h.contentRefresh == nil || inMountPath == "" || inode == 0 || isSyntheticInode(inode) || h.fdPool == nil {
+	if h == nil || h.contentRefresh == nil || inMountPath == "" || inode == 0 || syntheticInode(inode) || h.fdPool == nil {
 		return
 	}
 	full := path.Join(h.fusePath, inMountPath)
