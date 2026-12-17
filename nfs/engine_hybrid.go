@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"math"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -81,10 +83,13 @@ func newHybridEngine(fuse *FUSEEngine, door hybridDoor) *HybridEngine {
 	return e
 }
 
-// bump starts the next epoch and tells the listeners in epoch order.
+// bump starts the next epoch and tells the listeners in order (not after Close).
 func (e *HybridEngine) bump() {
 	e.notifyMu.Lock()
 	defer e.notifyMu.Unlock()
+	if e.closed.Load() {
+		return
+	}
 	n := e.epoch.Add(1)
 	e.mu.Lock()
 	fns := append([]func(uint64){}, e.fns...)
@@ -95,10 +100,10 @@ func (e *HybridEngine) bump() {
 }
 
 func (e *HybridEngine) OnEpochChange(fn func(uint64)) {
-	if fn != nil {
-		e.mu.Lock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if fn != nil && !e.closed.Load() {
 		e.fns = append(e.fns, fn)
-		e.mu.Unlock()
 	}
 }
 
@@ -132,9 +137,13 @@ func (e *HybridEngine) Identity(ctx context.Context) (EngineIdentity, error) {
 	if err := e.live(ctx); err != nil {
 		return EngineIdentity{}, err
 	}
+	gen := e.epoch.Load() // before the stat: a remount during it is the next epoch's
 	id, err := e.fuse.Identity(ctx)
-	id.MountGen = e.epoch.Load()
-	return id, err
+	if err != nil {
+		return EngineIdentity{}, err
+	}
+	id.MountGen = gen
+	return id, nil
 }
 
 func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []byte, maxReply int, wantLen func([]byte) int) ([]byte, error) {
@@ -146,10 +155,13 @@ func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []by
 
 // Close closes the FUSEEngine, not the Door.
 func (e *HybridEngine) Close() error {
-	if e.closed.CompareAndSwap(false, true) {
-		return e.fuse.Close()
+	if !e.closed.CompareAndSwap(false, true) {
+		return nil
 	}
-	return nil
+	e.mu.Lock()
+	e.fns = nil
+	e.mu.Unlock()
+	return e.fuse.Close()
 }
 
 // hybridErr maps a helper answer to an errno; posix reports that the helper
@@ -158,6 +170,9 @@ func hybridErr(err error) (out error, posix bool) {
 	var se *enginehost.StatusError
 	en, ok := err.(syscall.Errno) // only a bare one: a wrapped errno is a socket error
 	if errors.As(err, &se) {
+		if se.Op == wire.OpHello { // a refused dial is the transport's, not the file's
+			return err, false
+		}
 		en, ok = se.Status, true
 	}
 	if ok {
@@ -166,18 +181,23 @@ func hybridErr(err error) (out error, posix bool) {
 	return err, false
 }
 
+// mapErr is hybridErr's error; an io.EOF is a cut connection (a file's end is
+// n < len with no error), never a file EOF.
 func mapErr(err error) error {
 	out, _ := hybridErr(err)
+	if errors.Is(out, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
 	return out
 }
 
 // answered: err ends the call (no FUSE fallback) as the helper answered or ctx ended.
 func answered(ctx context.Context, err error) (error, bool) {
-	if out, posix := hybridErr(err); posix {
-		return out, true
+	if cerr := ctx.Err(); cerr != nil { // a helper ETIMEDOUT at the deadline is the ctx's
+		return cerr, true
 	}
-	cerr := ctx.Err()
-	return cerr, cerr != nil
+	out, posix := hybridErr(err)
+	return out, posix
 }
 
 func (e *HybridEngine) checkRef(ctx context.Context, ref NodeRef) error {
@@ -243,13 +263,33 @@ func (e *HybridEngine) Prefetch(ctx context.Context, ref NodeRef, off, length in
 	if ref.Ino == 0 || cl == nil {
 		return e.fuse.Prefetch(ctx, ref, off, length)
 	}
+	fail := func(err error) (error, bool) {
+		out, done := answered(ctx, err)
+		if out == syscall.EBUSY {
+			out = syscall.EAGAIN
+		}
+		return out, done
+	}
+	if length > prefetchStep { // "to the end" (MaxInt64): the helper answers 0 past EOF, so ask the size
+		a, err := attrCtx(ctx, cl, ref.Ino)
+		if err != nil {
+			if out, done := fail(err); done {
+				return out
+			}
+			return e.fuse.Prefetch(ctx, ref, off, length)
+		}
+		if uint64(off) >= a.Size {
+			return nil
+		}
+		length = int64(min(uint64(length), a.Size-uint64(off)))
+	}
 	for rem := length; rem > 0 && off < math.MaxInt64; { // rem: off+length may overflow
+		if err := e.live(ctx); err != nil {
+			return err
+		}
 		step := min(rem, prefetchStep, math.MaxInt64-off)
 		if err := cl.Prefetch(ctx, ref.Ino, uint64(off), uint32(step)); err != nil {
-			if out, done := answered(ctx, err); done {
-				if out == syscall.EBUSY {
-					out = syscall.EAGAIN
-				}
+			if out, done := fail(err); done {
 				return out
 			}
 			return e.fuse.Prefetch(ctx, ref, off, rem)
@@ -290,7 +330,10 @@ func (h *doorReadHandle) ReadAt(ctx context.Context, p []byte, off int64) (int, 
 	}
 	total := 0
 	for total < len(p) {
-		chunk := p[total:min(len(p), total+wire.MaxReadLength)]
+		if err := h.live(ctx); err != nil {
+			return total, err
+		}
+		chunk := p[total : total+min(len(p)-total, wire.MaxReadLength)]
 		n, err := h.cl.ReadInto(ctx, h.ino, h.fh, uint64(off)+uint64(total), chunk)
 		if err != nil {
 			if cerr := ctx.Err(); cerr != nil {
@@ -310,18 +353,37 @@ func (h *doorReadHandle) ReadAt(ctx context.Context, p []byte, off int64) (int, 
 
 const doorStatTimeout = 2 * time.Second
 
-// Stat reads the attributes from the helper, bounded by ctx's deadline or 2 s.
+// attrCtx is one GetAttr bounded by ctx's deadline and 2 s; ctx's end returns at once.
+func attrCtx(ctx context.Context, cl hybridClient, ino uint64) (wire.Attr, error) {
+	timeout := doorStatTimeout
+	if d, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(d))
+	}
+	if timeout <= 0 {
+		return wire.Attr{}, context.DeadlineExceeded
+	}
+	type result struct {
+		a   wire.Attr
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() { a, err := cl.GetAttr(ino, timeout); ch <- result{a, err} }()
+	select {
+	case r := <-ch:
+		if cerr := ctx.Err(); r.err != nil && cerr != nil {
+			r.err = cerr
+		}
+		return r.a, r.err
+	case <-ctx.Done():
+		return wire.Attr{}, ctx.Err()
+	}
+}
+
 func (h *doorReadHandle) Stat(ctx context.Context) (EngineAttr, error) {
 	if err := h.live(ctx); err != nil {
 		return EngineAttr{}, err
 	}
-	timeout := doorStatTimeout
-	if d, ok := ctx.Deadline(); ok {
-		if timeout = time.Until(d); timeout <= 0 {
-			return EngineAttr{}, context.DeadlineExceeded
-		}
-	}
-	attr, err := h.cl.GetAttr(h.ino, timeout)
+	attr, err := attrCtx(ctx, h.cl, h.ino)
 	if err != nil {
 		return EngineAttr{}, mapErr(err)
 	}
@@ -335,10 +397,13 @@ func (h *doorReadHandle) Close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), doorStatTimeout)
 	defer cancel()
-	if err := h.cl.Release(ctx, h.ino, h.fh); !errors.Is(err, enginehost.ErrClosed) {
-		return mapErr(err)
+	err := h.cl.Release(ctx, h.ino, h.fh)
+	for _, gone := range []error{enginehost.ErrClosed, io.EOF, io.ErrUnexpectedEOF, syscall.EPIPE, syscall.ECONNRESET, net.ErrClosed} {
+		if errors.Is(err, gone) {
+			return nil
+		}
 	}
-	return nil
+	return mapErr(err)
 }
 
 var wireTypes = map[uint8]uint32{1: unix.S_IFREG, 2: unix.S_IFDIR, 3: unix.S_IFLNK, 4: unix.S_IFIFO, 5: unix.S_IFBLK, 6: unix.S_IFCHR, 7: unix.S_IFSOCK}
@@ -346,5 +411,9 @@ var wireTypes = map[uint8]uint32{1: unix.S_IFREG, 2: unix.S_IFDIR, 3: unix.S_IFL
 // wireAttrToEngineAttr maps the helper's attributes with the FUSE rules (fuseFileMode).
 func wireAttrToEngineAttr(a wire.Attr) EngineAttr {
 	m := uint32(a.Mode)&0o7777 | wireTypes[a.Type]
-	return EngineAttr{Ino: a.Inode, Mode: fuseFileMode(m), Size: int64(min(a.Size, math.MaxInt64)), Mtime: time.Unix(0, a.Mtime)}
+	mode := fuseFileMode(m)
+	if wireTypes[a.Type] == 0 {
+		mode |= fs.ModeIrregular // never a regular file
+	}
+	return EngineAttr{Ino: a.Inode, Mode: mode, Size: int64(min(a.Size, math.MaxInt64)), Mtime: time.Unix(0, a.Mtime)}
 }

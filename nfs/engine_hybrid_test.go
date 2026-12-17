@@ -14,7 +14,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -45,6 +47,8 @@ type hClient struct {
 	openErr, readErr, releaseErr, prefetchErr error
 	attrErr                                   error
 	openHook                                  func(ctx context.Context) error
+	readHook, prefetchHook                    func(ctx context.Context, call int) error // call: 1-based
+	attrHook                                  func(timeout time.Duration) (wire.Attr, error)
 	opens, releases                           int
 	reads                                     []hReadCall
 	prefetches                                []hPrefetchCall
@@ -71,8 +75,16 @@ func (c *hClient) Open(ctx context.Context, ino uint64, flags uint32) (uint64, w
 
 func (c *hClient) ReadInto(ctx context.Context, ino, fh, off uint64, dst []byte) (int, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.reads = append(c.reads, hReadCall{off, len(dst)})
+	hook, call := c.readHook, len(c.reads)
+	c.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, call); err != nil {
+			return 0, err
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.readErr != nil {
 		return 0, c.readErr
 	}
@@ -91,16 +103,26 @@ func (c *hClient) Release(ctx context.Context, ino, fh uint64) error {
 
 func (c *hClient) Prefetch(ctx context.Context, ino, off uint64, length uint32) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.prefetches = append(c.prefetches, hPrefetchCall{ino, off, length})
-	return c.prefetchErr
+	hook, call, err := c.prefetchHook, len(c.prefetches), c.prefetchErr
+	c.mu.Unlock()
+	if hook != nil {
+		if herr := hook(ctx, call); herr != nil {
+			return herr
+		}
+	}
+	return err
 }
 
 func (c *hClient) GetAttr(ino uint64, timeout time.Duration) (wire.Attr, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.attrTimeouts = append(c.attrTimeouts, timeout)
-	return c.attr, c.attrErr
+	hook, a, err := c.attrHook, c.attr, c.attrErr
+	c.mu.Unlock()
+	if hook != nil {
+		return hook(timeout)
+	}
+	return a, err
 }
 
 func (c *hClient) snapshot() (opens, releases int, reads []hReadCall, pf []hPrefetchCall) {
@@ -505,6 +527,7 @@ func TestHybridEnginePrefetchSendsOverflowSafeChunks(t *testing.T) {
 	f := newHFixture(t)
 	ctx := context.Background()
 	ino := f.ref.Ino
+	f.cl.attr.Size = 64 << 20 // the file is longer than the range
 	if err := f.e.Prefetch(ctx, f.ref, 1000, 40<<20); err != nil {
 		t.Fatal(err)
 	}
@@ -516,12 +539,22 @@ func TestHybridEnginePrefetchSendsOverflowSafeChunks(t *testing.T) {
 	// off+length overflows int64: the last chunk stops at the offset space.
 	f.cl.mu.Lock()
 	f.cl.prefetches = nil
+	f.cl.attr.Size = math.MaxInt64
 	f.cl.mu.Unlock()
 	if err := f.e.Prefetch(ctx, f.ref, math.MaxInt64-5, math.MaxInt64); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, pf = f.cl.snapshot(); len(pf) != 1 || pf[0] != (hPrefetchCall{ino, math.MaxInt64 - 5, 5}) {
 		t.Fatalf("overflow chunks %+v", pf)
+	}
+	f.cl.mu.Lock()
+	f.cl.prefetches = nil
+	f.cl.mu.Unlock()
+	if err := f.e.Prefetch(ctx, f.ref, math.MaxInt64-5, 1000); err != nil { // no size query needed
+		t.Fatal(err)
+	}
+	if _, _, _, pf = f.cl.snapshot(); len(pf) != 1 || pf[0] != (hPrefetchCall{ino, math.MaxInt64 - 5, 5}) {
+		t.Fatalf("overflow chunks (short length) %+v", pf)
 	}
 	// No bytes cross: zero length, negative values.
 	f.cl.mu.Lock()
@@ -756,6 +789,18 @@ func hLiveByte(ino, off uint64) byte { return byte(ino*13 + off*5 + off>>11) }
 // hLiveSize bytes, except 403 (EACCES) and 404 (ENOENT).
 type hLiveEngine struct{}
 
+const hLiveBigIno = 500 // a file of 9 MiB: three wire reads
+
+var hLiveReads atomic.Int64 // reads served; the child exits on read hLiveCut
+var hLiveCut int64
+
+func hLiveSizeOf(ino uint64) uint64 {
+	if ino == hLiveBigIno {
+		return 9 << 20
+	}
+	return hLiveSize
+}
+
 func (hLiveEngine) VolumeID() string   { return "vol-uuid" }
 func (hLiveEngine) VolumeName() string { return "vol" }
 func (hLiveEngine) SessionID() uint64  { return 0 }
@@ -765,7 +810,7 @@ func (hLiveEngine) GetAttr(_ context.Context, ino uint64) (wire.Attr, syscall.Er
 	if ino == 404 {
 		return wire.Attr{}, syscall.ENOENT
 	}
-	return wire.Attr{Inode: ino, Type: 1, Mode: 0o4640, Size: hLiveSize, Mtime: 9_000_000_042}, 0
+	return wire.Attr{Inode: ino, Type: 1, Mode: 0o4640, Size: hLiveSizeOf(ino), Mtime: 9_000_000_042}, 0
 }
 func (e hLiveEngine) Open(ctx context.Context, ino uint64) (uint64, wire.Attr, syscall.Errno) {
 	switch ino {
@@ -778,10 +823,13 @@ func (e hLiveEngine) Open(ctx context.Context, ino uint64) (uint64, wire.Attr, s
 	return 1, a, 0
 }
 func (hLiveEngine) Read(_ context.Context, ino, _ uint64, buf []byte, off uint64) (int, syscall.Errno) {
-	if off >= hLiveSize {
+	if hLiveCut > 0 && hLiveReads.Add(1) == hLiveCut {
+		os.Exit(9) // the helper dies before it answers
+	}
+	if off >= hLiveSizeOf(ino) {
 		return 0, 0
 	}
-	n := int(min(uint64(len(buf)), hLiveSize-off))
+	n := int(min(uint64(len(buf)), hLiveSizeOf(ino)-off))
 	for i := 0; i < n; i++ {
 		buf[i] = hLiveByte(ino, off+uint64(i))
 	}
@@ -804,6 +852,7 @@ func init() {
 }
 
 func hLiveMount() int {
+	_, _ = fmt.Sscan(os.Getenv("JM_NFS_HYBRID_CUT"), &hLiveCut)
 	var sfd, lfd int
 	for _, a := range os.Args[1:] {
 		_, _ = fmt.Sscanf(a, "--jm-door-start-fd=%d", &sfd)
@@ -839,17 +888,52 @@ func hLiveMount() int {
 	return 0
 }
 
+// hSocketBase is a folder whose socket paths stay under 103 bytes: the test
+// temp folder, or a short one under /tmp when TMPDIR is long (macOS).
+func hSocketBase(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	if len(base)+enginehost.SocketLeafMaxLen <= enginehost.MaxSocketPath {
+		return base
+	}
+	d, err := os.MkdirTemp("/tmp", "jmh-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(d) })
+	if len(d)+enginehost.SocketLeafMaxLen > enginehost.MaxSocketPath {
+		t.Fatalf("socket folder %q is too long", d)
+	}
+	return d
+}
+
+// hStartLiveMount starts the mount child (this binary) on door and waits
+// until the door is ready. env adds to the child's environment.
+func hStartLiveMount(t *testing.T, door *enginehost.Door, env ...string) (*exec.Cmd, chan struct{}) {
+	t.Helper()
+	l, err := door.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "mount")
+	cmd.Env = append([]string{"JM_NFS_HYBRID_MOUNT=1", "PATH=" + os.Getenv("PATH")}, env...)
+	if err := l.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); l.MountExited(); close(exited) }()
+	t.Cleanup(func() { _ = cmd.Process.Kill(); <-exited })
+	wctx, wcancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer wcancel()
+	if err := door.WaitReady(wctx); err != nil {
+		t.Fatalf("door not ready: %v", err)
+	}
+	return cmd, exited
+}
+
 func TestHybridEngineLiveDoor(t *testing.T) {
 	// A socket path must stay under 103 bytes.
-	base := t.TempDir()
-	if len(base)+enginehost.SocketLeafMaxLen > enginehost.MaxSocketPath {
-		d, err := os.MkdirTemp("", "jmh-")
-		if err != nil || len(d)+enginehost.SocketLeafMaxLen > enginehost.MaxSocketPath {
-			t.Skipf("no short socket folder (%v)", err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(d) })
-		base = d
-	}
+	base := hSocketBase(t)
 	door := enginehost.NewDoor(enginehost.DoorConfig{SocketBase: base, ExpectVersion: "test-door", ConnectTimeout: 20 * time.Second,
 		OnEvent: func(enginehost.Event) {}})
 	t.Cleanup(door.Close)
@@ -865,23 +949,7 @@ func TestHybridEngineLiveDoor(t *testing.T) {
 		t.Fatalf("before the mount: %+v", got)
 	}
 
-	l, err := door.Prepare()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(os.Args[0], "mount")
-	cmd.Env = []string{"JM_NFS_HYBRID_MOUNT=1", "PATH=" + os.Getenv("PATH")}
-	if err := l.Start(cmd); err != nil {
-		t.Fatal(err)
-	}
-	exited := make(chan struct{})
-	go func() { _ = cmd.Wait(); l.MountExited(); close(exited) }()
-	t.Cleanup(func() { _ = cmd.Process.Kill(); <-exited })
-	wctx, wcancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer wcancel()
-	if err := door.WaitReady(wctx); err != nil {
-		t.Fatalf("door not ready: %v", err)
-	}
+	cmd, exited := hStartLiveMount(t, door)
 	if got := e.Caps(); got.UsesFUSE || !got.SupportsDirectPrefetch || got.ReadLaneWidth != 32 {
 		t.Fatalf("door ready: %+v", got)
 	}
@@ -971,5 +1039,325 @@ func TestHybridEngineLiveDoor(t *testing.T) {
 	}
 	if _, _, err := e.OpenRead(ctx, ref); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("OpenRead after Close: %v", err)
+	}
+}
+
+// A helper that dies before it answers cuts the connection: ReadInto gets a
+// bare io.EOF, which is never the end of the file.
+func TestHybridEngineLiveCutConnectionIsNeverFileEOF(t *testing.T) {
+	for _, cut := range []int{1, 2} {
+		door := enginehost.NewDoor(enginehost.DoorConfig{SocketBase: hSocketBase(t), ExpectVersion: "test-door",
+			ConnectTimeout: 20 * time.Second, OnEvent: func(enginehost.Event) {}})
+		t.Cleanup(door.Close)
+		root := t.TempDir()
+		e := NewHybridEngine(NewFUSEEngine(root), door)
+		hStartLiveMount(t, door, "JM_NFS_HYBRID_CUT="+string(rune('0'+cut)))
+		ref := NodeRef{Ino: hLiveBigIno, RelPath: "x"}
+		h, _, err := e.OpenRead(context.Background(), ref)
+		if err != nil {
+			t.Fatalf("cut %d: OpenRead: %v", cut, err)
+		}
+		n, err := h.ReadAt(context.Background(), make([]byte, 9<<20), 0)
+		if err == nil || errors.Is(err, io.EOF) {
+			t.Fatalf("cut %d: ReadAt = %d, %v; a cut connection must not look like the end of the file", cut, n, err)
+		}
+		if want := (cut - 1) * wire.MaxReadLength; n != want {
+			t.Fatalf("cut %d: n = %d, want %d", cut, n, want)
+		}
+		if cut == 1 && !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("cut %d: err = %v, want ErrUnexpectedEOF", cut, err)
+		}
+		_ = h.Close()
+		_ = e.Close()
+	}
+}
+
+func TestHybridEngineCutConnectionIsNeverFileEOF(t *testing.T) {
+	f := newHFixture(t)
+	h, _, err := f.e.OpenRead(context.Background(), f.ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, cut := range map[string]error{"bare": io.EOF, "wrapped": fmt.Errorf("read reply: %w", io.EOF), "unexpected": io.ErrUnexpectedEOF} {
+		f.cl.readErr, f.cl.attrErr = cut, cut
+		if n, err := h.ReadAt(context.Background(), make([]byte, 100), 0); n != 0 || err == nil || errors.Is(err, io.EOF) {
+			t.Fatalf("%s: ReadAt = %d, %v", name, n, err)
+		}
+		if _, err := h.Stat(context.Background()); err == nil || errors.Is(err, io.EOF) {
+			t.Fatalf("%s: Stat = %v", name, err)
+		}
+	}
+	// A real end of file is still io.EOF.
+	f.cl.readErr, f.cl.attrErr = nil, nil
+	if n, err := h.ReadAt(context.Background(), make([]byte, 100), int64(len(f.cl.data))-5); n != 5 || err != io.EOF {
+		t.Fatalf("real EOF = %d, %v", n, err)
+	}
+}
+
+func TestHybridEnginePrefetchToTheEndAsksTheSize(t *testing.T) {
+	ctx := context.Background()
+	f := newHFixture(t)
+	size := uint64(len(f.cl.data)) // 8 MiB + 100
+	if err := f.e.Prefetch(ctx, f.ref, 4096, math.MaxInt64); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, pf := f.cl.snapshot(); len(pf) != 1 || pf[0] != (hPrefetchCall{f.ref.Ino, 4096, uint32(size - 4096)}) {
+		t.Fatalf("calls %+v, want one chunk to the end of the file", pf)
+	}
+	f.cl.mu.Lock()
+	f.cl.prefetches = nil
+	f.cl.mu.Unlock()
+	if err := f.e.Prefetch(ctx, f.ref, int64(size), math.MaxInt64); err != nil { // at or past the end: nothing
+		t.Fatal(err)
+	}
+	if _, _, _, pf := f.cl.snapshot(); len(pf) != 0 {
+		t.Fatalf("past the end: %+v", pf)
+	}
+	// A file longer than a step is cut into steps.
+	f.cl.mu.Lock()
+	f.cl.attr.Size = 40 << 20
+	f.cl.mu.Unlock()
+	if err := f.e.Prefetch(ctx, f.ref, 0, math.MaxInt64); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, pf := f.cl.snapshot(); len(pf) != 3 || pf[2].length != 8<<20 {
+		t.Fatalf("40 MiB: %+v", pf)
+	}
+	// The size call's errors: an answer is returned, a broken transport is FUSE's.
+	for name, c := range map[string]struct{ err, want error }{
+		"ENOENT": {&enginehost.StatusError{Op: wire.OpGetAttr, Status: syscall.ENOENT}, syscall.ENOENT},
+		"EBUSY":  {syscall.EBUSY, syscall.EAGAIN},
+	} {
+		f := newHFixture(t)
+		f.cl.attrErr = c.err
+		if err := f.e.Prefetch(ctx, f.ref, 0, math.MaxInt64); err != c.want {
+			t.Fatalf("%s: %v, want %v", name, err, c.want)
+		}
+	}
+	f = newHFixture(t)
+	f.cl.attrErr = enginehost.ErrClosed
+	if err := f.e.Prefetch(ctx, NodeRef{Ino: 5, RelPath: "missing"}, 0, math.MaxInt64); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("transport failure must reach FUSE: %v", err)
+	}
+	if err := f.e.Prefetch(ctx, f.ref, 0, math.MaxInt64); err != nil {
+		t.Fatalf("FUSE prefetch of the real file: %v", err)
+	}
+	if _, _, _, pf := f.cl.snapshot(); len(pf) != 0 {
+		t.Fatalf("helper prefetch calls: %+v", pf)
+	}
+}
+
+func TestHybridEnginePrefetchStopsWhenTheEngineCloses(t *testing.T) {
+	f := newHFixture(t)
+	f.cl.attr.Size = 64 << 20
+	f.cl.prefetchHook = func(_ context.Context, call int) error {
+		if call == 1 {
+			_ = f.e.Close()
+		}
+		return nil
+	}
+	if err := f.e.Prefetch(context.Background(), f.ref, 0, 48<<20); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("err %v, want ErrClosed", err)
+	}
+	if _, _, _, pf := f.cl.snapshot(); len(pf) != 1 {
+		t.Fatalf("%d prefetch calls after Close, want 1", len(pf))
+	}
+}
+
+func TestHybridEngineStatHonoursCtx(t *testing.T) {
+	f := newHFixture(t)
+	h, _, err := f.e.OpenRead(context.Background(), f.ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	setHook := func(fn func(time.Duration) (wire.Attr, error)) {
+		f.cl.mu.Lock()
+		f.cl.attrHook = fn
+		f.cl.mu.Unlock()
+	}
+	setHook(func(time.Duration) (wire.Attr, error) { <-release; return wire.Attr{}, syscall.ETIMEDOUT })
+
+	// Cancel in the middle of the call.
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	start := time.Now()
+	if _, err := h.Stat(ctx); !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
+		t.Fatalf("mid-call cancel: %v after %v", err, time.Since(start))
+	}
+	// A short deadline: context.DeadlineExceeded, not the helper's ETIMEDOUT.
+	dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer dcancel()
+	if _, err := h.Stat(dctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short deadline: %v", err)
+	}
+	// The helper's timeout reply at the deadline is the ctx's error too.
+	setHook(func(time.Duration) (wire.Attr, error) {
+		time.Sleep(60 * time.Millisecond)
+		return wire.Attr{}, &enginehost.StatusError{Op: wire.OpGetAttr, Status: syscall.ETIMEDOUT}
+	})
+	dctx2, dcancel2 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer dcancel2()
+	if _, err := h.Stat(dctx2); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ETIMEDOUT at the deadline: %v", err)
+	}
+	// A long deadline is capped at the 2 s bound.
+	f.cl.mu.Lock()
+	f.cl.attrTimeouts = nil
+	f.cl.mu.Unlock()
+	time.Sleep(100 * time.Millisecond) // the sleeping call of the last case ends
+	setHook(nil)
+	f.cl.mu.Lock()
+	f.cl.attrTimeouts = nil
+	f.cl.mu.Unlock()
+	lctx, lcancel := context.WithTimeout(context.Background(), time.Minute)
+	defer lcancel()
+	if _, err := h.Stat(lctx); err != nil {
+		t.Fatal(err)
+	}
+	f.cl.mu.Lock()
+	defer f.cl.mu.Unlock()
+	if len(f.cl.attrTimeouts) != 1 || f.cl.attrTimeouts[0] != doorStatTimeout {
+		t.Fatalf("timeouts %v, want [%v]", f.cl.attrTimeouts, doorStatTimeout)
+	}
+}
+
+func TestHybridEngineHelloRefusalIsTransport(t *testing.T) {
+	f := newHFixture(t)
+	f.cl.openErr = &enginehost.StatusError{Op: wire.OpHello, Status: syscall.EACCES}
+	h, _, err := f.e.OpenRead(context.Background(), f.ref)
+	if err != nil || !bytes.Equal(readAllFrom(t, h), hFuseData) {
+		t.Fatalf("a refused dial must fall back to FUSE: %v", err)
+	}
+	if out, posix := hybridErr(f.cl.openErr); posix || out == nil {
+		t.Fatalf("hybridErr = %v, %v", out, posix)
+	}
+	// The same status on a real op is the file's.
+	if out, posix := hybridErr(&enginehost.StatusError{Op: wire.OpOpen, Status: syscall.EACCES}); !posix || out != syscall.EACCES {
+		t.Fatalf("hybridErr(open) = %v, %v", out, posix)
+	}
+}
+
+func TestHybridEngineIdentityErrorIsZero(t *testing.T) {
+	f := newHFixture(t)
+	f.door.fire(5)
+	if id, err := f.e.Identity(context.Background()); err != nil || id.MountGen != 2 {
+		t.Fatalf("Identity = %+v, %v", id, err)
+	}
+	bad := newHybridEngine(NewFUSEEngine(filepath.Join(t.TempDir(), "missing")), nil)
+	bad.epoch.Store(9)
+	if id, err := bad.Identity(context.Background()); err == nil || id != (EngineIdentity{}) {
+		t.Fatalf("Identity of a missing mount = %+v, %v; want the zero value and an error", id, err)
+	}
+}
+
+func TestHybridEngineCloseStopsEpochNotifications(t *testing.T) {
+	f := newHFixture(t)
+	calls := 0
+	f.e.OnEpochChange(func(uint64) { calls++ })
+	f.door.fire(5)
+	if calls != 1 {
+		t.Fatalf("calls %d before Close", calls)
+	}
+	_ = f.e.Close()
+	f.e.mu.Lock()
+	held := len(f.e.fns)
+	f.e.mu.Unlock()
+	if held != 0 {
+		t.Fatalf("%d listeners held after Close", held)
+	}
+	f.e.OnEpochChange(func(uint64) { calls++ }) // ignored
+	f.door.fire(6)
+	f.fuse.advanceEpoch()
+	if calls != 1 || f.e.epoch.Load() != 2 {
+		t.Fatalf("after Close: %d calls, epoch %d", calls, f.e.epoch.Load())
+	}
+}
+
+func TestHybridEngineCtxEndBeatsHelperTimeout(t *testing.T) {
+	f := newHFixture(t)
+	waitThenETIMEDOUT := func(ctx context.Context, _ int) error {
+		<-ctx.Done()
+		return syscall.ETIMEDOUT
+	}
+	timeout := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 30*time.Millisecond)
+	}
+	f.cl.openHook = func(ctx context.Context) error { return waitThenETIMEDOUT(ctx, 0) }
+	ctx, cancel := timeout()
+	if _, _, err := f.e.OpenRead(ctx, f.ref); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("OpenRead: %v", err)
+	}
+	cancel()
+	f.cl.openHook = nil
+	h, _, _ := f.e.OpenRead(context.Background(), f.ref)
+	f.cl.readHook, f.cl.prefetchHook = waitThenETIMEDOUT, waitThenETIMEDOUT
+	ctx, cancel = timeout()
+	if _, err := h.ReadAt(ctx, make([]byte, 10), 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	cancel()
+	ctx, cancel = timeout()
+	if err := f.e.Prefetch(ctx, f.ref, 0, 10); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Prefetch: %v", err)
+	}
+	cancel()
+}
+
+func TestHybridEngineReadAtStopsWhenTheHandleCloses(t *testing.T) {
+	f := newHFixture(t)
+	h, _, err := f.e.OpenRead(context.Background(), f.ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cl.readHook = func(_ context.Context, call int) error {
+		if call == 1 {
+			_ = h.Close() // between the first and the second chunk
+		}
+		return nil
+	}
+	n, err := h.ReadAt(context.Background(), make([]byte, 2*wire.MaxReadLength), 0)
+	if n != wire.MaxReadLength || !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("ReadAt = %d, %v; want one chunk and ErrClosed", n, err)
+	}
+	if _, _, reads, _ := f.cl.snapshot(); len(reads) != 1 {
+		t.Fatalf("%d wire reads", len(reads))
+	}
+}
+
+func TestHybridEngineUnknownTypeIsNeverRegular(t *testing.T) {
+	for _, typ := range []uint8{0, 8, 200} {
+		a := wireAttrToEngineAttr(wire.Attr{Type: typ, Mode: 0o644})
+		if a.Mode.IsRegular() || a.Mode&fs.ModeIrregular == 0 || a.Mode.Perm() != 0o644 {
+			t.Fatalf("type %d: mode %v", typ, a.Mode)
+		}
+	}
+	if a := wireAttrToEngineAttr(wire.Attr{Type: 1, Mode: 0o644}); !a.Mode.IsRegular() {
+		t.Fatalf("a file is regular: %v", a.Mode)
+	}
+}
+
+func TestHybridEngineCloseSuppressesGoneSocket(t *testing.T) {
+	for name, rerr := range map[string]error{
+		"EOF": io.EOF, "unexpected EOF": io.ErrUnexpectedEOF, "EPIPE": syscall.EPIPE, "ECONNRESET": syscall.ECONNRESET,
+		"net closed": net.ErrClosed, "wrapped": &net.OpError{Op: "write", Err: syscall.EPIPE}, "client closed": enginehost.ErrClosed,
+	} {
+		f := newHFixture(t)
+		h, _, _ := f.e.OpenRead(context.Background(), f.ref)
+		f.cl.releaseErr = rerr
+		if err := h.Close(); err != nil {
+			t.Fatalf("%s: Close = %v", name, err)
+		}
+		if _, releases, _, _ := f.cl.snapshot(); releases != 1 {
+			t.Fatalf("%s: %d releases", name, releases)
+		}
+	}
+	// Anything else is still the caller's to see.
+	f := newHFixture(t)
+	h, _, _ := f.e.OpenRead(context.Background(), f.ref)
+	f.cl.releaseErr = syscall.EIO
+	if err := h.Close(); err != syscall.EIO {
+		t.Fatalf("Close = %v, want EIO", err)
 	}
 }
