@@ -145,7 +145,7 @@ func recordingMount(t *testing.T, out string) string {
 	script := `#!/bin/sh
 printf '%s\n' "$@" > '` + out + `/args'
 env > '` + out + `/env'
-/bin/true <&3 2>/dev/null && echo open > '` + out + `/fd3'
+true <&3 2>/dev/null && echo open > '` + out + `/fd3'
 if [ -e '` + out + `/fd3' ]; then head -c 80 <&3 > '` + out + `/msg'; fi
 exit 7
 `
@@ -322,8 +322,12 @@ func TestFUSEManagerStopClosesEngineDoor(t *testing.T) {
 		t.Fatalf("Prepare after Stop = %v, want ErrClosed", err)
 	}
 	// Prepare failing (with manager not stopping) costs only the socket: the child still starts.
-	fmOpen := newFakeMountManager(t, FUSEConfig{JuiceFSBin: "/bin/true", EngineDoor: door})
-	cmd := exec.Command("/bin/true", "mount")
+	trueBin, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmOpen := newFakeMountManager(t, FUSEConfig{JuiceFSBin: trueBin, EngineDoor: door})
+	cmd := exec.Command(trueBin, "mount")
 	l, err := fmOpen.startWithEngineDoor(cmd)
 	if l != nil || err != nil {
 		t.Fatalf("a closed door changed the mount: launch=%v err=%v", l, err)
