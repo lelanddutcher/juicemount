@@ -2,7 +2,6 @@ package nfs
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -254,7 +253,7 @@ func resetPendingReads(t *testing.T) {
 var testFD = new(os.File)
 
 func readKey(name string, inode uint64, mtime int64, off int64, n int) *pendingReadKey {
-	return &pendingReadKey{name: name, inode: inode, size: 64 << 20, mtime: mtime, fd: testFD, off: off, n: n}
+	return &pendingReadKey{name: name, ino: inode, size: 64 << 20, mtime: mtime, fd: testFD, off: off, n: n}
 }
 
 func waitPreadsDone(t *testing.T) {
@@ -410,7 +409,7 @@ func TestJUKEBOXInvalidationBeforeAdoptIsNotLost(t *testing.T) {
 			waitUntil(t, "the pread to start", func() bool { return fp.calls.Load() == 1 })
 			time.Sleep(20 * time.Millisecond)
 			switch mode { // the write lands; nothing is registered yet
-			case "file":
+			case "file": // an unpaired path-only invalidation
 				pendingFUSEReadResults.forget("dir/reel.mov", false)
 			case "tree":
 				pendingFUSEReadResults.forget("dir", true)
@@ -437,18 +436,18 @@ func TestJUKEBOXInvalidationBeforeAdoptIsNotLost(t *testing.T) {
 	}
 }
 
-// An invalidation of another name (in another bucket) does not stop a pread
-// from being joined.
+// An invalidation of another file (another name and inode) does not stop a
+// pread from being joined.
 func TestJUKEBOXOtherNameInvalidationKeepsJoin(t *testing.T) {
 	resetPendingReads(t)
-	other := "other.mov"
-	for i := 0; pendingEpochBucket(other) == pendingEpochBucket("reel.mov"); i++ {
-		other = fmt.Sprintf("other%d.mov", i)
-	}
 	fp := newFakePread('O')
 	key := readKey("reel.mov", 7, 1, 0, 4)
 	p := make([]byte, 4)
-	go func() { time.Sleep(10 * time.Millisecond); pendingFUSEReadResults.forget(other, false) }()
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		pendingFUSEReadResults.forget("other.mov", false)
+		pendingFUSEReadResults.forgetIno(8)
+	}()
 	joinOrReadFUSE(fp.read, key, "reel.mov", p, 0, 40*time.Millisecond)
 	if pendingFUSEReadResults.len() != 1 {
 		t.Fatal("an unrelated invalidation stopped the pread from being registered")
@@ -538,7 +537,7 @@ func TestCachedFilePendingReadKey(t *testing.T) {
 	mt := time.Unix(100, 5)
 	f := &cachedFile{name: "dir/reel.mov", inode: 9, fuseFD: testFD, cachedInfo: &snapshotFileInfo{size: 77, mtime: mt}}
 	k := f.pendingReadKey(4096, 512)
-	if k == nil || k.name != "dir/reel.mov" || k.inode != 9 || k.size != 77 || k.mtime != mt.UnixNano() ||
+	if k == nil || k.name != "dir/reel.mov" || k.ino != 9 || k.size != 77 || k.mtime != mt.UnixNano() ||
 		k.fd != testFD || k.off != 4096 || k.n != 512 {
 		t.Fatalf("key = %+v", k)
 	}
@@ -549,7 +548,7 @@ func TestCachedFilePendingReadKey(t *testing.T) {
 		t.Fatal(".DS_Store (sidecar-cached) must not join")
 	}
 	v := metadata.MirrorToken{Incarnation: "i", Revision: 3}
-	g := &cachedFile{name: "x", fuseFD: testFD, cachedInfo: &snapshotFileInfo{}, cacheIdentity: metadata.CachedFileIdentity{Version: v}}
+	g := &cachedFile{name: "x", inode: 4, fuseFD: testFD, cachedInfo: &snapshotFileInfo{}, cacheIdentity: metadata.CachedFileIdentity{Version: v}}
 	if k := g.pendingReadKey(0, 1); k == nil || k.version != v {
 		t.Fatalf("the mirror revision must be part of the key: %+v", k)
 	}

@@ -105,15 +105,15 @@ func decodeLinkPolicy(b []byte) jfsLinkPolicy {
 	}
 }
 
-// linkPolicy queries (set == nil) or sets the policy; it returns the policy
+// linkPolicyOver queries (set == nil) or sets the policy; it returns the policy
 // in force afterwards. errControlUnsupported: a juicefs without patch 0027.
-func (c *jfsControl) linkPolicy(set *jfsLinkPolicy) (jfsLinkPolicy, error) {
+func linkPolicyOver(c controlChannel, set *jfsLinkPolicy) (jfsLinkPolicy, error) {
 	body := []byte{jfsLinkPolicyVersion}
 	if set != nil {
 		body = append(body, encodeLinkPolicy(*set)...)
 	}
 	msg := append(controlHeader(jfsMsgLinkPolicy, len(body)), body...)
-	reply, err := c.exchangeUntil(msg, jfsLinkReplyLen, func(r []byte) int {
+	reply, err := exchangeOver(c, msg, jfsLinkReplyLen, func(r []byte) int {
 		if len(r) > 0 && r[0] != 0 {
 			return 1
 		}
@@ -254,9 +254,9 @@ type linkFollower struct {
 // about once the window ends.
 const linkStartupGrace = 30 * time.Second
 
-func newLinkFollower(ctl *jfsControl) *linkFollower {
+func newLinkFollower(ctl controlChannel) *linkFollower {
 	return &linkFollower{
-		exchange: ctl.linkPolicy,
+		exchange: func(set *jfsLinkPolicy) (jfsLinkPolicy, error) { return linkPolicyOver(ctl, set) },
 		classes: func() (netprofile.LinkClass, netprofile.LinkClass) {
 			return jfsLinkClasses(netprofile.Default())
 		},
@@ -334,9 +334,10 @@ var (
 )
 
 // startLinkFollower starts the follower of the juicefs at fuseRoot, once.
-// JM_JFS_LIVE_POLICY=0 is the field rollback: the mount flags then hold
-// until the next remount, as before patch 0027.
-func startLinkFollower(fuseRoot string) {
+// The policy (1106) goes through eng's shared channel; nil eng is a
+// FUSEEngine on fuseRoot. JM_JFS_LIVE_POLICY=0 is the field rollback: the
+// mount flags then hold until the next remount, as before patch 0027.
+func startLinkFollower(fuseRoot string, eng Engine) {
 	if fuseRoot == "" || os.Getenv("JM_JFS_LIVE_POLICY") == "0" {
 		return
 	}
@@ -347,7 +348,10 @@ func startLinkFollower(fuseRoot string) {
 	}
 	stop := make(chan struct{})
 	linkFollowers[fuseRoot] = stop
-	f := newLinkFollower(sharedJFSControl(fuseRoot))
+	if eng == nil {
+		eng = NewFUSEEngine(fuseRoot)
+	}
+	f := newLinkFollower(engineControl{eng, ControlMeta})
 	go func() {
 		t := time.NewTicker(linkFollowTick)
 		defer t.Stop()

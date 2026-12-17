@@ -10,7 +10,9 @@ JM_PROBE_BUILD_DIR names a private writable directory (required).
 """
 
 from pathlib import Path
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +21,10 @@ ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "app/JuiceMount/Sources/JuiceMount/UI/OnboardingWindowView.swift"
 BUILD = Path(os.environ["JM_PROBE_BUILD_DIR"]).resolve()
 BUILD.mkdir(parents=True, exist_ok=True)
-PINNED = "juicefs version 1.3.1+2025-12-02.e0032b2ae5e9-jm1"
+# The pin is whatever the vendored engine records; never hardcode a -jmN.
+PINNED = json.loads((ROOT / "third_party/juicefs/SOURCE.json").read_text())["binary"]["version_output"]
+if not re.fullmatch(r"juicefs version .+-jm[0-9]+", PINNED):
+    raise SystemExit("SOURCE.json version_output is not a -jmN engine version: %r" % PINNED)
 
 source = SOURCE.read_text()
 start = source.index("// BEGIN BundledJuiceFS")
@@ -93,7 +98,7 @@ fake.write_text("#!/bin/sh\necho '%s'\n" % PINNED)
 fake.chmod(0o755)
 expect("missing bundle, juicefs on PATH", run(bundle("missing", present=False), path=str(on_path)),
        "FAIL The bundled JuiceFS engine is missing")
-expect("unpinned version", run(bundle("unpinned", version="juicefs version 1.3.1+2025-12-02.e0032b2ae5e9")),
+expect("unpinned version", run(bundle("unpinned", version=PINNED.rsplit("-jm", 1)[0])),
        "FAIL The bundled JuiceFS engine is not the version")
 expect("unsigned engine", run(bundle("unsigned", signed=False)), "FAIL The bundled JuiceFS engine is not signed")
 expect("no recorded version", run(good, expected=None), "FAIL This copy of JuiceMount does not record")

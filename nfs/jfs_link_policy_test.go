@@ -55,7 +55,7 @@ func TestJFSLinkPolicyExchange(t *testing.T) {
 		return reply, nil
 	}}
 	reply = append([]byte{0}, encodeLinkPolicy(abroadPolicy)...)
-	got, err := c.linkPolicy(&abroadPolicy)
+	got, err := linkPolicyOver(c, &abroadPolicy)
 	if err != nil || got != abroadPolicy {
 		t.Fatalf("set: %+v %v", got, err)
 	}
@@ -66,20 +66,20 @@ func TestJFSLinkPolicyExchange(t *testing.T) {
 	if !bytes.Equal(sent[8:], wantBody) {
 		t.Fatalf("body % x, want % x", sent[8:], wantBody)
 	}
-	if _, err := c.linkPolicy(nil); err != nil || len(sent) != 9 || sent[8] != 1 {
+	if _, err := linkPolicyOver(c, nil); err != nil || len(sent) != 9 || sent[8] != 1 {
 		t.Fatalf("query: % x %v", sent, err)
 	}
 	reply = []byte{byte(syscall.ENOTSUP)}
-	if _, err := c.linkPolicy(nil); !errors.Is(err, errControlUnsupported) {
+	if _, err := linkPolicyOver(c, nil); !errors.Is(err, errControlUnsupported) {
 		t.Fatalf("ENOTSUP: %v", err)
 	}
 	reply = []byte{byte(syscall.EINVAL)}
-	if _, err := c.linkPolicy(&abroadPolicy); !errors.Is(err, syscall.EINVAL) {
+	if _, err := linkPolicyOver(c, &abroadPolicy); !errors.Is(err, syscall.EINVAL) {
 		t.Fatalf("EINVAL to a set: %v", err)
 	}
 	// A juicefs without patch 0027 answers the unknown message with EINVAL
 	// (pkg/vfs/internal.go default); to the bare query that means unsupported.
-	if _, err := c.linkPolicy(nil); !errors.Is(err, errControlUnsupported) {
+	if _, err := linkPolicyOver(c, nil); !errors.Is(err, errControlUnsupported) {
 		t.Fatalf("EINVAL to the query: %v, want unsupported", err)
 	}
 }
@@ -249,7 +249,7 @@ func TestLinkFollowerStopsOnEINVALFromOldJuiceFS(t *testing.T) {
 		return []byte{byte(syscall.EINVAL)}, nil
 	}}
 	class := [2]netprofile.LinkClass{netprofile.ClassSlow, netprofile.ClassMetered}
-	f := &linkFollower{exchange: c.linkPolicy, classes: func() (netprofile.LinkClass, netprofile.LinkClass) {
+	f := &linkFollower{exchange: func(set *jfsLinkPolicy) (jfsLinkPolicy, error) { return linkPolicyOver(c, set) }, classes: func() (netprofile.LinkClass, netprofile.LinkClass) {
 		return class[0], class[1]
 	}}
 	t0 := time.Unix(1000, 0)

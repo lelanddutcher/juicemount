@@ -338,11 +338,11 @@ func TestPeerEditRefreshOnlyForFilesThePoolOpened(t *testing.T) {
 func TestPeerEditUpdateEventRefreshesHeldFile(t *testing.T) {
 	jfs, store, s, file := peerEditHarness(t, true)
 	store.NotifyContentInvalidated(file, false)
-	if jfs.handler.contentRefresh.wait(file, 2*time.Second) != nil || s.calls.Load() != 0 {
+	if jfs.handler.contentRefresh.wait(store.LookupByPath(file).Inode, 2*time.Second) != nil || s.calls.Load() != 0 {
 		t.Fatalf("echo-capable content hook: %d refreshes, want 0", s.calls.Load())
 	}
 	store.NotifyContentChanged(file, store.LookupByPath(file).Inode)
-	if jfs.handler.contentRefresh.wait(file, 2*time.Second) != nil || s.calls.Load() != 1 {
+	if jfs.handler.contentRefresh.wait(store.LookupByPath(file).Inode, 2*time.Second) != nil || s.calls.Load() != 1 {
 		t.Fatalf("update event: %d refreshes", s.calls.Load())
 	}
 }
@@ -357,14 +357,14 @@ func TestContentRefreshCoalescesAndBoundsTheWait(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		c.begin("f", 7, "/x/f")
 	}
-	if !errors.Is(c.wait("f", 30*time.Millisecond), errRefreshPending) {
+	if !errors.Is(c.wait(7, 30*time.Millisecond), errRefreshPending) {
 		t.Fatal("wait returned while the refresh was blocked")
 	}
-	if c.wait("other", time.Millisecond) != nil {
+	if c.wait(8, time.Millisecond) != nil {
 		t.Fatal("an unrelated path waited")
 	}
 	close(release)
-	if c.wait("f", 2*time.Second) != nil {
+	if c.wait(7, 2*time.Second) != nil {
 		t.Fatal("wait did not end")
 	}
 	if got := runs.Load(); got != 2 {
@@ -376,7 +376,7 @@ func TestContentRefreshCoalescesAndBoundsTheWait(t *testing.T) {
 	// An old juicefs: stop sending.
 	c2 := newContentRefresher(func(uint64, string) error { return errControlUnsupported })
 	c2.begin("f", 7, "/x/f")
-	if err := c2.wait("f", time.Second); err != nil {
+	if err := c2.wait(7, time.Second); err != nil {
 		t.Fatalf("old juicefs: the READ must read on, got %v", err)
 	}
 	c2.begin("f", 7, "/x/f")

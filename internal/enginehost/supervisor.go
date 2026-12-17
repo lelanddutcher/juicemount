@@ -660,6 +660,7 @@ func (s *Supervisor) launch() (*child, error) {
 	}
 	c.hello = r.hello
 	c.client = newClientWithLimits(c.sock, token, s.cfg.ClassLimits)
+	c.client.noteHello(r.hello)
 	c.client.put(wire.ClassCtl, r.conn)
 	elapsed := time.Since(launched)
 	s.mu.Lock()
@@ -794,6 +795,8 @@ func (s *Supervisor) shutdownChild(c *child) {
 			break
 		}
 		how = "term"
+		signalGroup(c.pid, syscall.SIGCONT)
+		_ = c.cmd.Process.Signal(syscall.SIGCONT)
 		signalGroup(c.pid, syscall.SIGTERM)
 		_ = c.cmd.Process.Signal(syscall.SIGTERM)
 		select {

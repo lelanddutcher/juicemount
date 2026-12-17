@@ -33,6 +33,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/appisolation"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/fusecustody"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/juicefsbin"
@@ -673,6 +674,13 @@ type FUSEConfig struct {
 	// juicefs child as MINIO_ACCESS_KEY / MINIO_SECRET_KEY, never argv.
 	// Excluded from JSON so generationConfigDigest never hashes it.
 	ObjectKey ObjectKey `json:"-"`
+
+	// EngineDoor, when set (JM_ENGINE=reads, engine-direct step 2), opens
+	// the engine socket inside every juicefs mount child this manager
+	// starts: two doors into one engine. nil (the default) changes nothing.
+	// The manager owns it: Stop closes it, so use one door per manager.
+	// Excluded from JSON: the switch is compared before a mount is reused.
+	EngineDoor *enginehost.Door `json:"-"`
 
 	// RouteTarget is the host:port of the ORIGINAL backend: the configured
 	// metadata address, before a Link proxy or JM_DEBUG_META_ADDR rewrites
@@ -1630,7 +1638,8 @@ func (fm *FUSEManager) MountWithReceipt() (*MountReceipt, error) {
 			return nil, fmt.Errorf("persist generation launch intent: %w", err)
 		}
 	}
-	if err := cmd.Start(); err != nil {
+	doorLaunch, err := fm.startWithEngineDoor(cmd)
+	if err != nil {
 		if juiceFSLog != nil {
 			_ = juiceFSLog.Close()
 		}
@@ -1644,6 +1653,7 @@ func (fm *FUSEManager) MountWithReceipt() (*MountReceipt, error) {
 	receipt := &MountReceipt{owner: fm, generation: fm.generation, process: cmd.Process, tailStop: make(chan struct{}),
 		juiceFSLogStart: juiceFSLogStart}
 	processExit := startFUSEChildWaiter(cmd, juiceFSLog, receipt)
+	watchEngineDoorExit(doorLaunch, receipt.waitDone)
 	fm.activeReceipt = receipt // exact waiter exists before any post-spawn journal work
 	if fm.generation != nil {
 		if err := fm.generation.markChild(cmd.Process.Pid); err != nil {
