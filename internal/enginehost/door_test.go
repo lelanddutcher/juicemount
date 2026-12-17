@@ -423,14 +423,23 @@ func TestDoorPrivateSocketFolder(t *testing.T) {
 		t.Fatal("Prepare accepted a socket path over the sun_path limit")
 	}
 	// With no base the folder is the private run directory, not the temp dir.
-	t.Setenv("HOME", base)
+	homeBase := base
+	if len(filepath.Join(homeBase, ".juicemount", "run"))+SocketLeafMaxLen > MaxSocketPath {
+		d, err := os.MkdirTemp("/tmp", "jmh-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(d) })
+		homeBase = d
+	}
+	t.Setenv("HOME", homeBase)
 	home := NewDoor(DoorConfig{OnEvent: func(Event) {}})
 	hl, err := home.Prepare()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer hl.Abort(errors.New("test over"))
-	if want := filepath.Join(base, ".juicemount", "run"); filepath.Dir(hl.dir) != want {
+	if want := filepath.Join(homeBase, ".juicemount", "run"); filepath.Dir(hl.dir) != want {
 		t.Fatalf("default folder %s, want under %s", hl.dir, want)
 	}
 }
