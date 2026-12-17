@@ -52,13 +52,15 @@ const CheckRead = 1 << 15
 // for the remainder. This effectively spreads cold-fetch latency across
 // multiple kernel RPCs, none of which exceed the kernel's per-RPC budget.
 //
-// 256 KiB is small enough to fit comfortably in JuiceFS's chunk size
-// (4 MiB) without crossing chunk boundaries — most subreads hit a single
-// chunk's cached pages. Large enough that subdivision overhead is
-// negligible (~4 subreads per 1 MiB request).
+// 256 KiB is the default/slow-link floor: small enough to bound cold-fetch
+// overshoot on slow/medium/metered links and preserve the 3 ms throughput
+// sampler floor (~85 MiB/s) on ClassMedium. On ClassFast links or when a
+// FileHandle advertises local/warm offsets via SubreadSizer, effectiveSubreadSize
+// raises the per-subread cap up to maxSubreadSize (1 MiB) to cut round-trips.
+// Set JM_NFS_SUBREAD_ADAPTIVE=0 to pin all reads to subreadSize (256 KiB).
 const subreadSize = 256 * 1024
 
-// maxSubreadSize caps a single sub-read at 1 MiB (used on fast/medium links
+// maxSubreadSize caps a single sub-read at 1 MiB (used on ClassFast links
 // or when a FileHandle advertises a warm/local offset via SubreadSizer).
 const maxSubreadSize = 1 << 20
 
@@ -66,11 +68,24 @@ const maxSubreadSize = 1 << 20
 // granularity for a given read offset (e.g. 1 MiB for local spool or
 // verified SSD cache hits even on a slow link). Values <= 0 fall back
 // to link-class sizing; positive values are clamped to [subreadSize, maxSubreadSize].
+// Disabled when JM_NFS_SUBREAD_ADAPTIVE=0.
 type SubreadSizer interface {
 	SubreadSize(offset int64) int
 }
 
-func effectiveSubreadSize(fh interface{}, offset int64, class netprofile.LinkClass) int {
+// effectiveSubreadSize returns the adaptive sub-read cap for fh at offset.
+// It checks the JM_NFS_SUBREAD_ADAPTIVE=0 kill-switch first, then SubreadSizer,
+// and only queries netprofile.Default().Class() when falling back to link class.
+func effectiveSubreadSize(fh interface{}, offset int64) int {
+	return effectiveSubreadSizeWithClass(fh, offset, func() netprofile.LinkClass {
+		return netprofile.Default().Class()
+	})
+}
+
+func effectiveSubreadSizeWithClass(fh interface{}, offset int64, classFn func() netprofile.LinkClass) int {
+	if os.Getenv("JM_NFS_SUBREAD_ADAPTIVE") == "0" {
+		return subreadSize
+	}
 	if s, ok := fh.(SubreadSizer); ok {
 		if n := s.SubreadSize(offset); n > 0 {
 			if n < subreadSize {
@@ -82,14 +97,10 @@ func effectiveSubreadSize(fh interface{}, offset int64, class netprofile.LinkCla
 			return n
 		}
 	}
-	switch class {
-	case netprofile.ClassFast, netprofile.ClassMedium:
+	if classFn != nil && classFn() == netprofile.ClassFast {
 		return maxSubreadSize
-	case netprofile.ClassSlow, netprofile.ClassMetered:
-		return subreadSize
-	default:
-		return subreadSize
 	}
+	return subreadSize
 }
 
 // [JM6] subreadDeadline is the wall-clock budget for a single NFS READ
@@ -393,25 +404,36 @@ func onReadWithOpenTrace(ctx context.Context, w *response, userHandle Handler, t
 		// Deadline check between subreads. We commit to completing
 		// the current subread once started — Go file I/O is not
 		// interruptible at this level — so the worst-case latency is
-		// subreadDeadline + one subread's duration. With subreadSize
-		// = 256 KiB and even a slow ~10 MB/s cold-fetch path, that's
-		// ~25 ms of overshoot. Comfortable inside the kernel budget.
+		// subreadDeadline + one subread's duration. Default/slow links
+		// use subreadSize (256 KiB; ~25 ms overshoot at ~10 MB/s), while
+		// ClassFast or SubreadSizer-backed handles scale up to 1 MiB.
 		if cnt > 0 && time.Since(start) >= subreadDeadline {
 			break
 		}
+		if uint64(cnt) > uint64(math.MaxInt64)-obj.Offset {
+			break
+		}
+		subOff := int64(obj.Offset) + int64(cnt)
 		remaining := want - cnt
 		chunk := remaining
-		if chunkLimit := effectiveSubreadSize(fh, int64(obj.Offset)+int64(cnt), netprofile.Default().Class()); chunk > chunkLimit {
-			chunk = chunkLimit
+		if subOff < math.MaxInt64 {
+			if maxSpan := math.MaxInt64 - subOff; int64(chunk) > maxSpan {
+				chunk = int(maxSpan)
+			}
+		}
+		if chunk > subreadSize {
+			if limit := effectiveSubreadSize(fh, subOff); chunk > limit {
+				chunk = limit
+			}
 		}
 		var subStart time.Time
 		if trace {
 			subStart = time.Now()
 		}
-		n, err := fh.ReadAt(resp.Data[cnt:cnt+chunk], int64(obj.Offset)+int64(cnt))
+		n, err := fh.ReadAt(resp.Data[cnt:cnt+chunk], subOff)
 		subreads++
 		if trace {
-			ReadTimeline("rt nfs subread", "xid", w.req.xid, "offset", int64(obj.Offset)+int64(cnt),
+			ReadTimeline("rt nfs subread", "xid", w.req.xid, "offset", subOff,
 				"len", chunk, "n", n, "ms", time.Since(subStart).Milliseconds(), "err", errString(err))
 		}
 		if n > 0 {
