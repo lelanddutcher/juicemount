@@ -8,13 +8,26 @@
 ![Status: beta](assets/readme/badges/status-beta.svg)
 [![As seen on Open Source Alternatives](https://www.opensourcealternatives.to/badge-osa.svg)](https://www.opensourcealternatives.to)
 
-**[juicemount.com](https://juicemount.com)** · [Install](#quick-start) · [0.5 release notes](docs/release-0.5.md) · [FAQ](#faq)
+**[juicemount.com](https://juicemount.com)** · [Install](#quick-start) · [Set up with an AI agent](#let-an-ai-agent-set-it-up-for-you) · [0.5 release notes](docs/release-0.5.md) · [Docs map](#documentation-map) · [FAQ](#faq)
 
 **Browse and edit media from a self-hosted JuiceFS volume in Finder.** JuiceMount presents a local NFS volume backed by a local metadata database, SSD cache, write spool, and a bundled JuiceFS client. Reads fetch missing file ranges from your server. Performance depends on the project, cache state, and network.
 
 > An open-source, self-hosted macOS client for media stored in JuiceFS.
 
 > **Status:** beta, macOS-only, self-hosted. Version 0.5.1 is the current release, with open Finder, offline, and multi-Mac acceptance work described in the [release notes](docs/release-0.5.md).
+>
+> **macFUSE is required on the Mac today.** The bundled JuiceFS engine mounts through macFUSE. A direct engine that does not need macFUSE is in progress and is off by default.
+
+### At a glance
+
+| | |
+|---|---|
+| **What it is** | A Mac menu-bar app that shows a self-hosted [JuiceFS](https://github.com/juicedata/juicefs) volume in Finder through a local NFS mount, with a local metadata mirror, SSD cache and write spool. |
+| **What you run** | A server stack on a NAS: Redis (metadata), an S3-compatible object store (file data), an authenticated Redis proxy, and a Manager web UI. TrueNAS SCALE or any Linux host with Docker Compose v2. |
+| **Clients** | macOS 26 or later, Apple Silicon (Intel unverified). macFUSE required. |
+| **Server install** | One command: [`server/scripts/juicemount-setup.sh`](server/scripts/juicemount-setup.sh). See [Quick start](#quick-start). |
+| **Maturity** | Beta. Full Finder, offline, two-Mac and remote acceptance is still open: [current limits](docs/release-0.5.md#current-limits). |
+| **Have an AI agent do it** | [`skills/juicemount-setup/SKILL.md`](skills/juicemount-setup/SKILL.md), explained in [`docs/agent-setup.md`](docs/agent-setup.md). |
 
 ---
 
@@ -65,15 +78,15 @@ Honest list. This is a self-hosted system, and there is a server side.
 **On the Mac (client):**
 
 - macOS 26.0 or later (the app’s minimum system version). Developed and tested on Apple Silicon; Intel builds are unverified.
-- [macFUSE](https://macfuse.github.io/), required by the JuiceFS client. The first-run Setup Assistant preflight checks that it's installed and walks you through it if not.
+- [macFUSE](https://macfuse.github.io/), required by the JuiceFS client today. The first-run Setup Assistant preflight checks that it's installed and walks you through it if not. A direct engine that removes this requirement is in progress and off by default.
 - The pinned JuiceFS engine is bundled with the app. Setup Assistant checks its signature and version; no separate JuiceFS installation is needed.
 - The bundled eject helper must be enabled and answering in **System Settings → General → Login Items & Extensions** before Start. macOS may ask for administrator approval when JuiceMount creates the mount folder; `mount_nfs` itself runs without elevation.
-- For source builds: Go 1.26+ and Xcode command-line tools (Swift 5.9+). Intel builds remain unverified.
+- For source builds: Go 1.26.12 (the version in `go.mod`) and Xcode command-line tools (Swift 5.9+). Intel builds remain unverified. See [`docs/dev-setup.md`](docs/dev-setup.md).
 
 **On the server (any of these):**
 
-- TrueNAS SCALE (the documented YAML install path, see [`server/INSTALL-TrueNAS.md`](server/INSTALL-TrueNAS.md)), or
-- Any Linux box / Synology DSM 7+ / laptop with Docker + Docker Compose.
+- TrueNAS SCALE 24.10 or later (see [`server/INSTALL-TrueNAS.md`](server/INSTALL-TrueNAS.md)), or
+- Any Linux box / Synology DSM 7+ / laptop with Docker Engine + Docker Compose v2.
 - Disk for two things: the MinIO object bucket (your actual media) and a small Redis dataset (metadata; AOF-persisted).
 - A trusted LAN or private route: the authenticated RESP proxy owns port 30179, Redis itself has no published port, and MinIO serves object data on 30151. Keep them private (see [`server/README.md` § Security notes](server/README.md)).
 
@@ -87,7 +100,13 @@ Honest list. This is a self-hosted system, and there is a server side.
 
 ### 1. Server
 
-Follow the [0.5 server install guide](server/INSTALL-TrueNAS.md) with the release's accepted image manifest. The compose needs four published image digests, durable Manager and storage credentials, named Redis proxy principals, and host storage paths before rendering. TrueNAS users paste the rendered YAML into **Apps → Discover → ⋮ → Install via YAML**; other Docker hosts use the same canonical compose and private environment file. The [server README](server/README.md) explains the services and upgrade path.
+Run one command as root on the NAS (TrueNAS: **System → Shell**, through `sudo`), or on any Linux host with Docker Compose v2. Add `--dry-run` first to run every check and change nothing:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash
+```
+
+It finds the storage, takes the compose file and image digests from the same release, generates every secret into `<data>/compose/.env` (mode 0600), starts the stack, and prints the Manager URL and sign-in key. You type no password, digest or path. It never changes a secret or data on a re-run, and it does not upgrade a started install. Back up `.env` with your data. The [server install guide](server/INSTALL-TrueNAS.md) lists every option, and the [server README](server/README.md) explains the services. For restore and backups, see [`server/RESTORE.md`](server/RESTORE.md).
 
 ### 2. Mac
 
@@ -120,6 +139,19 @@ On first launch the **Setup Assistant** opens automatically: it checks the bundl
 The Manager delivers this Mac's Redis principal and object key after approval; the app stores them in Keychain.
 
 Enable the bundled eject helper in **System Settings → General → Login Items & Extensions** if prompted, then hit **Start**. macOS may ask for administrator approval to create the mount folder. `/Volumes/<name>` appears in Finder; point your NLE's media browser at it and edit.
+
+To check the helper from a terminal, run `/Applications/JuiceMount.app/Contents/MacOS/JuiceMount --eject-helper-status`. It prints one JSON line and exits 0 when the helper is ready (details in [`docs/signing.md`](docs/signing.md)).
+
+---
+
+## Let an AI agent set it up for you
+
+You can give the whole setup to a coding agent (Claude Code, Codex, Cursor, Antigravity and similar). The repository ships a standard Agent Skill with the exact steps, the safety rules, and a verification checklist:
+
+- [`skills/juicemount-setup/SKILL.md`](skills/juicemount-setup/SKILL.md): the skill the agent follows. It covers server install, Mac install, enrollment, upgrades, restore, and troubleshooting.
+- [`docs/agent-setup.md`](docs/agent-setup.md): how to hand it to your agent, what the agent does, and what stays with you.
+
+The agent never prints your secrets, never deletes data, and asks before `sudo`. **You** approve each Mac in the Manager and click the macOS prompts. If you want an agent to *use* the volume (find files, curate collections) once it is running, see [`docs/agent-mcp.md`](docs/agent-mcp.md).
 
 ---
 
@@ -277,6 +309,22 @@ JuiceMount exists because [JuiceFS](https://github.com/juicedata/juicefs) (Apach
 
 If JuiceFS itself fits your (non-video, non-macOS) problem, use it directly — it's excellent.
 
+## Documentation map
+
+| I want to... | Read |
+|---|---|
+| Install the server | [`server/INSTALL-TrueNAS.md`](server/INSTALL-TrueNAS.md), [`server/README.md`](server/README.md) |
+| Back up and restore the server | [`server/RESTORE.md`](server/RESTORE.md) |
+| Install or upgrade the Mac app, know the current limits | [`docs/release-0.5.md`](docs/release-0.5.md) |
+| Have an AI agent do the setup | [`skills/juicemount-setup/SKILL.md`](skills/juicemount-setup/SKILL.md), [`docs/agent-setup.md`](docs/agent-setup.md) |
+| Let an agent find files on the volume | [`docs/agent-mcp.md`](docs/agent-mcp.md) |
+| Sign, notarize and verify a build; check the eject helper | [`docs/signing.md`](docs/signing.md) |
+| Build from source, git hooks, test on a Mac with no password | [`docs/dev-setup.md`](docs/dev-setup.md), [`test/mac-isolated/run.sh`](test/mac-isolated/run.sh) |
+| Understand the design | [`ARCHITECTURE_juicemount.md`](ARCHITECTURE_juicemount.md), [`MENU_BAR_APP.md`](MENU_BAR_APP.md) |
+| Why there is no File Provider | [`docs/no-fileprovider.md`](docs/no-fileprovider.md) |
+| Measure performance | [`docs/PERFORMANCE_METHODOLOGY.md`](docs/PERFORMANCE_METHODOLOGY.md) |
+| See what changed | [`CHANGELOG.md`](CHANGELOG.md) |
+
 ## License
 
 [Apache License 2.0](LICENSE). Third-party attributions (JuiceFS, go-nfs, go-nfs-client) are in [`NOTICE`](NOTICE); JuiceFS and go-nfs are likewise Apache-2.0, go-nfs-client is BSD-2-Clause.
@@ -286,6 +334,6 @@ If JuiceFS itself fits your (non-video, non-macOS) problem, use it directly — 
 - **Bugs:** open an issue with the diagnostic zip (menu-bar → Export Diagnostics) — it bundles logs, mount table, and backend health.
 - **Code:** one theme per PR — stability fixes never share a commit with features. Run `go vet ./...` and `go test -race` on touched packages; request-path changes get an adversarial review pass.
 - **Testing on real hardware** is the most valuable contribution: different NAS vendors, network shapes, and NLE versions. Real Finder/Resolve/Premiere testing beats synthetic checks — that rule is earned.
-- **Developer setup** (local test workflows, headless CLI, config reference): [`docs/dev-setup.md`](docs/dev-setup.md).
+- **Developer setup** (Go version, git hooks, local test workflows, the passwordless Mac test harness, headless CLI, config reference): [`docs/dev-setup.md`](docs/dev-setup.md).
 
 *Non-negotiables, so you don't waste a PR:* no telemetry without opt-in, no proprietary dependencies for self-hosters, no FileProviderExtension (ever — [`docs/no-fileprovider.md`](docs/no-fileprovider.md) is the postmortem), reliability beats novelty.
