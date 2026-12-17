@@ -13,6 +13,7 @@
 package jmengine
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
@@ -67,8 +68,20 @@ type ControlBackend interface {
 	Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno)
 }
 
+// MetaBackend is the metadata path of step 4 (protocol 1.3); an engine without
+// it answers ENOSYS. The server validates inodes and names before calling it.
+type MetaBackend interface {
+	Lookup(ctx context.Context, parent uint64, name []byte) (wire.Attr, syscall.Errno)
+	ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, syscall.Errno)
+	Readlink(ctx context.Context, ino uint64) ([]byte, syscall.Errno)
+	StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errno)
+}
+
 // MaxHandles bounds the handles one server holds open (over it: EMFILE).
 const MaxHandles = 4096
+
+// MaxDirEntries caps entries returned per OpReadDir call (and is the default when 0).
+const MaxDirEntries = 4096
 
 // readBufSize is the size of a pooled read reply buffer: one NFS READ.
 const readBufSize = 1 << 20
@@ -254,6 +267,9 @@ var Ops = []wire.Op{wire.OpHello, wire.OpPing, wire.OpStats, wire.OpGetAttr, wir
 // ReadOps are answered when the engine is a ReadBackend (step 2).
 var ReadOps = []wire.Op{wire.OpOpen, wire.OpRead, wire.OpRelease, wire.OpPrefetch}
 
+// MetaOps are answered when the engine is a MetaBackend (step 4).
+var MetaOps = []wire.Op{wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS}
+
 // AllowedControlCmds are the JuiceFS control messages OpControl serves.
 var AllowedControlCmds = []int{meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode}
 
@@ -265,6 +281,11 @@ func (s *Server) readBackend() ReadBackend {
 func (s *Server) controlBackend() ControlBackend {
 	cb, _ := s.cfg.Engine.(ControlBackend)
 	return cb
+}
+
+func (s *Server) metaBackend() MetaBackend {
+	mb, _ := s.cfg.Engine.(MetaBackend)
+	return mb
 }
 
 // OpenHandles is the number of handles clients hold (stats, tests).
@@ -473,6 +494,9 @@ func (s *Server) helloReply() []byte {
 		all = append(all, wire.OpControl)
 		control = append([]int(nil), AllowedControlCmds...)
 	}
+	if s.metaBackend() != nil {
+		all = append(all, MetaOps...)
+	}
 	ops := make([]string, len(all))
 	for i, o := range all {
 		ops[i] = o.String()
@@ -500,6 +524,9 @@ func jsonReply(v interface{}) wire.Reply {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return errReply(syscall.EIO)
+	}
+	if len(b) > wire.MaxReplyBody {
+		return errReply(syscall.EMSGSIZE)
 	}
 	return wire.Reply{Body: b}
 }
@@ -606,6 +633,23 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 		ctx, cancel := context.WithTimeout(parentCtx, s.deadline(req))
 		defer cancel()
 		return s.control(ctx, cb, req), false, nil
+	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS:
+		mb := s.metaBackend()
+		if mb == nil {
+			return errReply(syscall.ENOSYS), false, nil
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, s.deadline(req))
+		defer cancel()
+		switch req.Op {
+		case wire.OpLookup:
+			return s.lookup(ctx, parentCtx, mb, req), false, nil
+		case wire.OpReadDir:
+			return s.readDir(ctx, parentCtx, mb, req), false, nil
+		case wire.OpReadlink:
+			return s.readlink(ctx, parentCtx, mb, req), false, nil
+		default:
+			return s.statFS(ctx, parentCtx, mb), false, nil
+		}
 	}
 	return errReply(syscall.ENOSYS), false, nil
 }
@@ -625,6 +669,8 @@ func opClass(req wire.Request) wire.Class {
 		return wire.ClassCtl
 	case wire.OpOpen, wire.OpRead, wire.OpRelease:
 		return wire.ClassRead
+	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS:
+		return wire.ClassMeta
 	case wire.OpPrefetch:
 		return wire.ClassBulk
 	}
@@ -634,6 +680,26 @@ func opClass(req wire.Request) wire.Class {
 // badInode reports an inode a client may never name: 0, or a high-bit
 // inode (the engine's internal files).
 func badInode(ino uint64) bool { return ino == 0 || ino >= 1<<63 }
+
+// badMetaInode rejects 0, high-bit synthetic inodes, and JuiceFS internal nodes.
+// Root (1) is valid.
+func badMetaInode(ino uint64) bool {
+	return badInode(ino) || vfs.IsSpecialNode(meta.Ino(ino))
+}
+
+// IsForbiddenMetaName reports whether name is an internal JuiceFS file that
+// must never be exposed under parent. ".control" and ".jmcontrol" are
+// forbidden in any folder; other special names (e.g. ".stats", ".config",
+// ".accesslog", ".trash") are forbidden only in the root folder (parent == 1).
+func IsForbiddenMetaName(parent uint64, name string) bool {
+	if name == "" {
+		return false
+	}
+	if name == ".control" || name == ".jmcontrol" {
+		return true
+	}
+	return parent == 1 && vfs.IsSpecialName(name)
+}
 
 // netFailure reports an engine answer that says the NAS was not reached.
 func netFailure(st syscall.Errno) bool {
@@ -796,4 +862,74 @@ func (s *Server) control(ctx context.Context, cb ControlBackend, req wire.Reques
 		return errReply(syscall.EMSGSIZE)
 	}
 	return wire.Reply{Body: out}
+}
+
+func (s *Server) metaErr(parentCtx context.Context, st syscall.Errno) wire.Reply {
+	if parentCtx.Err() == nil && !netFailure(st) {
+		s.NoteMetaOK()
+	}
+	return errReply(st)
+}
+
+func (s *Server) lookup(ctx, parentCtx context.Context, mb MetaBackend, req wire.Request) wire.Reply {
+	var r wire.LookupRequest
+	if json.Unmarshal(req.Body, &r) != nil || badMetaInode(r.Parent) {
+		return errReply(syscall.EINVAL)
+	}
+	if len(r.Name) == 0 || bytes.IndexByte(r.Name, '/') >= 0 || bytes.IndexByte(r.Name, 0) >= 0 {
+		return errReply(syscall.EINVAL)
+	}
+	if len(r.Name) > 255 {
+		return errReply(syscall.ENAMETOOLONG)
+	}
+	if IsForbiddenMetaName(r.Parent, string(r.Name)) {
+		return errReply(syscall.ENOENT)
+	}
+	a, st := mb.Lookup(ctx, r.Parent, r.Name)
+	if st != 0 {
+		return s.metaErr(parentCtx, st)
+	}
+	if badMetaInode(a.Inode) {
+		return errReply(syscall.ENOENT)
+	}
+	s.NoteMetaOK()
+	return jsonReply(wire.LookupReply{Attr: a})
+}
+
+func (s *Server) readDir(ctx, parentCtx context.Context, mb MetaBackend, req wire.Request) wire.Reply {
+	var r wire.ReadDirRequest
+	if json.Unmarshal(req.Body, &r) != nil || badMetaInode(r.Ino) {
+		return errReply(syscall.EINVAL)
+	}
+	if r.MaxEntries == 0 || r.MaxEntries > MaxDirEntries {
+		r.MaxEntries = MaxDirEntries
+	}
+	rep, st := mb.ReadDir(ctx, r.Ino, r.Plus, r.Offset, r.MaxEntries, r.CookieVerf, r.AfterName)
+	if st != 0 {
+		return s.metaErr(parentCtx, st)
+	}
+	s.NoteMetaOK()
+	return jsonReply(rep)
+}
+
+func (s *Server) readlink(ctx, parentCtx context.Context, mb MetaBackend, req wire.Request) wire.Reply {
+	var r wire.ReadlinkRequest
+	if json.Unmarshal(req.Body, &r) != nil || badMetaInode(r.Ino) {
+		return errReply(syscall.EINVAL)
+	}
+	target, st := mb.Readlink(ctx, r.Ino)
+	if st != 0 {
+		return s.metaErr(parentCtx, st)
+	}
+	s.NoteMetaOK()
+	return jsonReply(wire.ReadlinkReply{Target: target})
+}
+
+func (s *Server) statFS(ctx, parentCtx context.Context, mb MetaBackend) wire.Reply {
+	rep, st := mb.StatFS(ctx)
+	if st != 0 {
+		return s.metaErr(parentCtx, st)
+	}
+	s.NoteMetaOK()
+	return jsonReply(rep)
 }

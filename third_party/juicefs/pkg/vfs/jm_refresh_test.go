@@ -881,4 +881,21 @@ func TestJMRefreshHandleJMControl(t *testing.T) {
 	if _, st := v.HandleJMControl(cctx, meta.JMRefreshInode, refreshBody(fe.Inode)); st != syscall.ETIMEDOUT {
 		t.Fatalf("HandleJMControl(cancelled) = %v, want ETIMEDOUT", st)
 	}
+
+	// An already-cancelled context must never mutate JMLinkPolicy state.
+	beforePolicy, st := v.HandleJMControl(context.Background(), meta.JMLinkPolicy, []byte{1})
+	if st != 0 || len(beforePolicy) < 2 || beforePolicy[0] != 0 {
+		t.Fatalf("JMLinkPolicy query = % x, %v", beforePolicy, st)
+	}
+	setPolicy := make([]byte, 11)
+	setPolicy[0] = 1
+	setPolicy[1] = beforePolicy[1] ^ 1 // flip demand-first bit
+	copy(setPolicy[2:], []byte{0, 0, 11, 184, 0, 0, 11, 184, 7})
+	if _, st := v.HandleJMControl(cctx, meta.JMLinkPolicy, setPolicy); st != syscall.ETIMEDOUT {
+		t.Fatalf("HandleJMControl(cancelled JMLinkPolicy) = %v, want ETIMEDOUT", st)
+	}
+	afterPolicy, st := v.HandleJMControl(context.Background(), meta.JMLinkPolicy, []byte{1})
+	if st != 0 || !bytes.Equal(afterPolicy, beforePolicy) {
+		t.Fatalf("cancelled JMLinkPolicy mutated state: before=%x after=%x (st=%v)", beforePolicy, afterPolicy, st)
+	}
 }

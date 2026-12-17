@@ -329,6 +329,9 @@ func IsAllowedJMControlCmd(cmd uint32) bool {
 // HandleJMControl runs an allowlisted control message (1105/1106/1107) and
 // returns its raw reply bytes, propagating ctx cancellation to meta.Context.
 func (v *VFS) HandleJMControl(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, syscall.ETIMEDOUT
+	}
 	if !IsAllowedJMControlCmd(cmd) {
 		return nil, syscall.EPERM
 	}

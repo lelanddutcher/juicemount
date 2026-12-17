@@ -21,13 +21,17 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -49,9 +53,140 @@ func jmDoorFlags() []cli.Flag {
 	}
 }
 
-// jmDoorVFS is the mount's engine: the step-1 adapter plus ReadBackend.
+// jmDoorVFS is the mount's engine: the step-1 adapter plus ReadBackend,
+// ControlBackend, and MetaBackend (with bounded ReadDir snapshot caching).
 type jmDoorVFS struct {
 	jmEngineVFS
+	dirCache dirSnapshotCache
+}
+
+const (
+	maxDirSnapshots            = 32
+	maxDirSnapshotTotalEntries = 262144
+	dirSnapshotTTL             = 30 * time.Second
+)
+
+type dirSnapshot struct {
+	verf     uint64
+	ino      uint64
+	plus     bool
+	entries  []wire.ReadDirEntry
+	expires  time.Time
+	lastUsed time.Time
+}
+
+type dirSnapshotCache struct {
+	mu              sync.Mutex
+	seeded          bool
+	nextVerf        uint64
+	totalEntries    int
+	byVerf          map[uint64]*dirSnapshot
+	now             func() time.Time // nil -> time.Now
+	maxSnapshots    int              // 0 -> maxDirSnapshots
+	maxTotalEntries int              // 0 -> maxDirSnapshotTotalEntries
+	ttl             time.Duration    // 0 -> dirSnapshotTTL
+}
+
+func (c *dirSnapshotCache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *dirSnapshotCache) ttlOrDefault() time.Duration {
+	if c.ttl > 0 {
+		return c.ttl
+	}
+	return dirSnapshotTTL
+}
+
+func (c *dirSnapshotCache) pruneLocked(now time.Time) {
+	for k, s := range c.byVerf {
+		if !now.Before(s.expires) {
+			c.totalEntries -= len(s.entries)
+			delete(c.byVerf, k)
+		}
+	}
+}
+
+func (c *dirSnapshotCache) get(verf, ino uint64, plus bool) ([]wire.ReadDirEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.clock()
+	c.pruneLocked(now)
+	s := c.byVerf[verf]
+	if s == nil || s.ino != ino || s.plus != plus {
+		return nil, false
+	}
+	s.lastUsed = now
+	s.expires = now.Add(c.ttlOrDefault())
+	return s.entries, true
+}
+
+func (c *dirSnapshotCache) put(ino uint64, plus bool, entries []wire.ReadDirEntry) uint64 {
+	ms, mt := maxDirSnapshots, maxDirSnapshotTotalEntries
+	if c.maxSnapshots > 0 {
+		ms = c.maxSnapshots
+	}
+	if c.maxTotalEntries > 0 {
+		mt = c.maxTotalEntries
+	}
+	if len(entries) > mt {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.clock()
+	c.pruneLocked(now)
+	for len(c.byVerf) >= ms || c.totalEntries+len(entries) > mt {
+		var oldest *dirSnapshot
+		for _, s := range c.byVerf {
+			if oldest == nil || s.lastUsed.Before(oldest.lastUsed) {
+				oldest = s
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		c.totalEntries -= len(oldest.entries)
+		delete(c.byVerf, oldest.verf)
+	}
+	if c.byVerf == nil {
+		c.byVerf = make(map[uint64]*dirSnapshot)
+	}
+	if !c.seeded {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err == nil {
+			c.nextVerf = binary.BigEndian.Uint64(b[:])
+		} else {
+			c.nextVerf = uint64(time.Now().UnixNano())
+		}
+		c.seeded = true
+	}
+	c.nextVerf++
+	if c.nextVerf == 0 {
+		c.nextVerf = 1
+	}
+	verf := c.nextVerf
+	c.byVerf[verf] = &dirSnapshot{
+		verf: verf, ino: ino, plus: plus, entries: entries,
+		expires: now.Add(c.ttlOrDefault()), lastUsed: now,
+	}
+	c.totalEntries += len(entries)
+	return verf
+}
+
+func (c *dirSnapshotCache) del(verf uint64) {
+	if verf == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s, ok := c.byVerf[verf]; ok {
+		c.totalEntries -= len(s.entries)
+		delete(c.byVerf, verf)
+	}
 }
 
 // jmDoorAllowPeer overrides the server's peer rule (tests only). nil keeps the
@@ -190,6 +325,218 @@ func (e *jmDoorVFS) Control(ctx context.Context, cmd uint32, payload []byte) ([]
 	return e.v.HandleJMControl(ctx, cmd, payload)
 }
 
+// Lookup resolves one child name under parent. Forbidden internal files are never exposed.
+func (e *jmDoorVFS) Lookup(ctx context.Context, parent uint64, name []byte) (wire.Attr, syscall.Errno) {
+	if parent == 0 || parent >= 1<<63 || vfs.IsSpecialNode(meta.Ino(parent)) || len(name) == 0 {
+		return wire.Attr{}, syscall.EINVAL
+	}
+	if jmengine.IsForbiddenMetaName(parent, string(name)) {
+		return wire.Attr{}, syscall.ENOENT
+	}
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	entry, st := e.v.Lookup(vfs.NewLogContext(mctx), meta.Ino(parent), string(name))
+	if st != 0 {
+		return wire.Attr{}, jmDoorErrno(ctx, st)
+	}
+	if entry == nil || entry.Attr == nil || vfs.IsSpecialNode(entry.Inode) || uint64(entry.Inode) >= 1<<63 {
+		return wire.Attr{}, syscall.ENOENT
+	}
+	return jmWireAttr(entry.Inode, entry.Attr), 0
+}
+
+// ReadDir lists directory entries using a bounded snapshot cache on cache hits
+// and single-call Opendir -> Readdir -> defer Releasedir on cache misses.
+func (e *jmDoorVFS) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, syscall.Errno) {
+	return e.readDirWithMaxBytes(ctx, ino, plus, offset, maxEntries, cookieVerf, afterName, wire.MaxReplyBody)
+}
+
+func (e *jmDoorVFS) listDirSnapshot(ctx context.Context, ino uint64, plus bool) ([]wire.ReadDirEntry, syscall.Errno) {
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	lctx := vfs.NewLogContext(mctx)
+	fh, st := e.v.Opendir(lctx, meta.Ino(ino), syscall.O_RDONLY)
+	if st != 0 {
+		return nil, jmDoorErrno(ctx, st)
+	}
+	defer e.v.Releasedir(lctx, meta.Ino(ino), fh)
+
+	var entries []wire.ReadDirEntry
+	batchOff := 0
+	for {
+		raw, _, st := e.v.Readdir(lctx, meta.Ino(ino), 0, batchOff, fh, plus)
+		if st != 0 {
+			return nil, jmDoorErrno(ctx, st)
+		}
+		if ctx.Err() != nil {
+			return nil, syscall.ETIMEDOUT
+		}
+		if batchOff == 0 && len(raw) > 0 {
+			for _, ent := range raw {
+				if string(ent.Name) == "." && ent.Attr != nil && ent.Attr.Typ != 0 && ent.Attr.Typ != meta.TypeDirectory {
+					return nil, syscall.ENOTDIR
+				}
+			}
+		}
+		if len(raw) == 0 {
+			break
+		}
+		for _, ent := range raw {
+			if len(ent.Name) == 0 {
+				continue
+			}
+			name := string(ent.Name)
+			if name == "." || name == ".." || jmengine.IsForbiddenMetaName(ino, name) ||
+				vfs.IsSpecialNode(ent.Inode) || uint64(ent.Inode) >= 1<<63 {
+				continue
+			}
+			var typ uint8
+			var wattr *wire.Attr
+			if ent.Attr != nil {
+				typ = ent.Attr.Typ
+				// Only expose Attr when Full=true; never fabricate zeroed attributes.
+				if plus && ent.Attr.Full {
+					a := jmWireAttr(ent.Inode, ent.Attr)
+					wattr = &a
+				}
+			}
+			entries = append(entries, wire.ReadDirEntry{
+				Name: append([]byte(nil), ent.Name...),
+				Ino:  uint64(ent.Inode),
+				Type: typ,
+				Attr: wattr,
+			})
+		}
+		batchOff += len(raw)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return bytes.Compare(entries[i].Name, entries[j].Name) < 0
+	})
+	return dedupSortedDirEntries(entries), 0
+}
+
+func dedupSortedDirEntries(entries []wire.ReadDirEntry) []wire.ReadDirEntry {
+	if len(entries) < 2 {
+		return entries
+	}
+	w := 1
+	for i := 1; i < len(entries); i++ {
+		if !bytes.Equal(entries[i].Name, entries[w-1].Name) {
+			entries[w] = entries[i]
+			w++
+		}
+	}
+	return entries[:w]
+}
+
+func sliceDirPage(entries []wire.ReadDirEntry, startIdx int, maxEntries uint32, maxReplyBytes int) ([]wire.ReadDirEntry, int, bool, syscall.Errno) {
+	if startIdx >= len(entries) {
+		return []wire.ReadDirEntry{}, len(entries), true, 0
+	}
+	const jsonEnvelopeOverhead = 128
+	usedBytes := jsonEnvelopeOverhead
+	out := make([]wire.ReadDirEntry, 0, min(int(maxEntries), len(entries)-startIdx))
+	idx := startIdx
+	for idx < len(entries) {
+		de := entries[idx]
+		eb, err := json.Marshal(de)
+		if err != nil {
+			return nil, 0, false, syscall.EIO
+		}
+		sep := 0
+		if len(out) > 0 {
+			sep = 1
+		}
+		if len(out) >= int(maxEntries) || (len(out) > 0 && usedBytes+sep+len(eb) > maxReplyBytes) {
+			return out, idx, false, 0
+		}
+		if len(out) == 0 && usedBytes+len(eb) > maxReplyBytes {
+			return nil, 0, false, syscall.EMSGSIZE
+		}
+		usedBytes += sep + len(eb)
+		out = append(out, de)
+		idx++
+	}
+	return out, idx, true, 0
+}
+
+func (e *jmDoorVFS) readDirWithMaxBytes(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte, maxReplyBytes int) (wire.ReadDirReply, syscall.Errno) {
+	if ino == 0 || ino >= 1<<63 || vfs.IsSpecialNode(meta.Ino(ino)) {
+		return wire.ReadDirReply{}, syscall.EINVAL
+	}
+	if maxEntries == 0 || maxEntries > jmengine.MaxDirEntries {
+		maxEntries = jmengine.MaxDirEntries
+	}
+	var entries []wire.ReadDirEntry
+	var verf uint64
+	if offset > 0 && cookieVerf != 0 {
+		if cached, ok := e.dirCache.get(cookieVerf, ino, plus); ok {
+			entries = cached
+			verf = cookieVerf
+		}
+	}
+	cacheMiss := entries == nil
+	if cacheMiss {
+		var st syscall.Errno
+		if entries, st = e.listDirSnapshot(ctx, ino, plus); st != 0 {
+			return wire.ReadDirReply{}, st
+		}
+	}
+	startIdx := len(entries)
+	if offset <= math.MaxInt {
+		startIdx = min(int(offset), len(entries))
+	}
+	if cacheMiss && offset > 0 && len(afterName) > 0 {
+		startIdx = sort.Search(len(entries), func(i int) bool {
+			return bytes.Compare(entries[i].Name, afterName) > 0
+		})
+	}
+
+	page, nextIdx, eof, st := sliceDirPage(entries, startIdx, maxEntries, maxReplyBytes)
+	if st != 0 {
+		return wire.ReadDirReply{}, st
+	}
+	if eof {
+		if verf != 0 {
+			e.dirCache.del(verf)
+		}
+		return wire.ReadDirReply{Entries: page, NextOffset: uint64(nextIdx), EOF: true}, 0
+	}
+	if verf == 0 {
+		verf = e.dirCache.put(ino, plus, entries)
+	}
+	return wire.ReadDirReply{Entries: page, NextOffset: uint64(nextIdx), CookieVerf: verf, EOF: false}, 0
+}
+
+// Readlink reads a symlink target as raw bytes.
+func (e *jmDoorVFS) Readlink(ctx context.Context, ino uint64) ([]byte, syscall.Errno) {
+	if ino == 0 || ino >= 1<<63 || vfs.IsSpecialNode(meta.Ino(ino)) {
+		return nil, syscall.EINVAL
+	}
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	target, st := e.v.Readlink(vfs.NewLogContext(mctx), meta.Ino(ino))
+	if st != 0 {
+		return nil, jmDoorErrno(ctx, st)
+	}
+	return append([]byte(nil), target...), 0
+}
+
+// StatFS returns volume space and inode counters.
+func (e *jmDoorVFS) StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errno) {
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	stfs, st := e.v.StatFS(vfs.NewLogContext(mctx), 1)
+	if st != 0 || ctx.Err() != nil {
+		return wire.StatFSReply{}, jmDoorErrno(ctx, st)
+	}
+	var iused uint64
+	if stfs.Files >= stfs.Favail {
+		iused = stfs.Files - stfs.Favail
+	}
+	return wire.StatFSReply{Total: stfs.Total, Avail: stfs.Avail, IUsed: iused, IAvail: stfs.Favail}, 0
+}
+
 var jmDoorStopper atomic.Pointer[func()] // the mount's door, once started
 
 func jmStopEngineDoor() {
@@ -252,7 +599,7 @@ func jmStartEngineDoor(c *cli.Context, v *vfs.VFS, format *meta.Format, sid uint
 		srv := jmengine.New(jmengine.Config{
 			Listener: ul, Token: token, Version: version.Version(),
 			Epoch:  binary.BigEndian.Uint64(eb[:]),
-			Engine: &jmDoorVFS{jmEngineVFS{v: v, format: format, sid: sid, reg: registry, ro: ro}},
+			Engine: &jmDoorVFS{jmEngineVFS: jmEngineVFS{v: v, format: format, sid: sid, reg: registry, ro: ro}},
 			Logf:   logger.Infof, AllowPeer: allowPeer,
 		})
 		srv.NoteMetaOK()
