@@ -13,6 +13,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/redistestfixture"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
+	"github.com/lelanddutcher/juicemount/internal/serve"
 	"github.com/lelanddutcher/juicemount/metadata"
 	"github.com/redis/go-redis/v9"
 )
@@ -47,19 +48,23 @@ func TestCLICacheSessionIntegrationQualificationAndStop(t *testing.T) {
 	t.Cleanup(rc.Stop)
 	// Match CLI's constructor order: owner first, actual Session publishes
 	// initial false through owner, then Session is installed on the owner.
-	o := newCLICacheNetworkOwner(nil, rc)
+	cacheOpts, err := redisurl.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := serve.NewCacheNetworkOwner(nil, rc)
 	s, err := cache.NewSession(cache.SessionConfig{
 		Store: store, LogicalURL: raw, Selection: []string{"", "", ""},
-		Options: rc.RawDB().Options(), StateDir: t.TempDir(),
+		Options: cacheOpts, StateDir: t.TempDir(),
 		VerifyReader: func(*cache.Reader) error { return cache.ErrReaderUnavailable },
-		OnQualified:  o.qualificationChanged,
+		OnQualified:  o.QualificationChanged,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Stop)
-	o.session = s
-	t.Cleanup(o.stop)
+	o.SetSession(s)
+	t.Cleanup(o.Stop)
 	if err := rc.SyncOnce(); !errors.Is(err, metadata.ErrBackendUnqualified) {
 		t.Fatalf("constructor metadata admission = %v", err)
 	}
@@ -76,30 +81,30 @@ func TestCLICacheSessionIntegrationQualificationAndStop(t *testing.T) {
 		}
 	}
 	qualify()
-	if !o.recoverIfSafe("") || pin.IsAutoOffline() {
+	if !o.RecoverIfSafe("") || pin.IsAutoOffline() {
 		t.Fatal("actual CLI Session callback did not permit fresh recovery")
 	}
 	if err := rc.SyncOnce(); err != nil {
 		t.Fatalf("qualified metadata sync: %v", err)
 	}
-	epoch, _ := o.recoveryCandidate()
+	epoch, _ := o.RecoveryCandidate()
 	s.SetOnline(false)
-	if o.clearAutoOfflineIfCurrent(epoch) || !pin.IsAutoOffline() {
+	if o.ClearAutoOfflineIfCurrent(epoch) || !pin.IsAutoOffline() {
 		t.Fatal("actual Session loss did not reject retained CLI recovery candidate")
 	}
 	if err := rc.SyncOnce(); !errors.Is(err, metadata.ErrBackendUnqualified) {
 		t.Fatalf("loss metadata admission = %v", err)
 	}
 	qualify()
-	if !o.recoverIfSafe("") {
+	if !o.RecoverIfSafe("") {
 		t.Fatal("fresh CLI Session qualification failed to recover")
 	}
-	o.stop()
+	o.Stop()
 	// Even a real successful qualification delivered after owner shutdown
 	// cannot reenable metadata or clear automatic offline during teardown.
 	s.SetOnline(false)
 	qualify()
-	if o.recoverIfSafe("") || !pin.IsAutoOffline() {
+	if o.RecoverIfSafe("") || !pin.IsAutoOffline() {
 		t.Fatal("late Session qualification reopened stopped CLI owner")
 	}
 	if err := rc.SyncOnce(); !errors.Is(err, metadata.ErrBackendUnqualified) {
