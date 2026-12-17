@@ -13,7 +13,7 @@ func TestJFSLinkPolicyReadCompactionWire(t *testing.T) {
 	p := abroadPolicy
 	p.NoReadCompaction = true
 	b := encodeLinkPolicy(p)
-	if b[0] != jfsLinkFlagDemandFirst|jfsLinkFlagNoReadComp {
+	if b[0] != jfsLinkFlagDemandFirst|jfsLinkFlagNoReadComp|jfsLinkFlagPrefetchWorkers {
 		t.Fatalf("flags %#x", b[0])
 	}
 	if got := decodeLinkPolicy(b); got != p {

@@ -33,9 +33,10 @@ type Door struct {
 	cur         *DoorLaunch // launch not yet ended
 	last        *DoorLaunch // most recent launch (kept for WaitReady until next Prepare)
 	live        *DoorLaunch // cur once its hello is verified
-	shut        bool
-	watchers    []func(epoch uint64)
-	notifyQueue []uint64
+	shut          bool
+	nextWatcherID uint64
+	watchers      []doorWatcher
+	notifyQueue   []uint64
 	wg          sync.WaitGroup
 	notifyMu    sync.Mutex // serializes OnEpochChange outside d.mu (order: notifyMu -> d.mu)
 }
@@ -87,6 +88,11 @@ type DoorLaunch struct {
 	hello             wire.HelloReply
 	err               error
 	finished, retired bool
+}
+
+type doorWatcher struct {
+	id uint64
+	fn func(uint64)
 }
 
 type endResult struct {
@@ -358,8 +364,8 @@ func (d *Door) flushNotifications() {
 		watchers := slices.Clone(d.watchers)
 		d.mu.Unlock()
 		for _, epoch := range batch {
-			for _, fn := range watchers {
-				fn(epoch)
+			for _, w := range watchers {
+				w.fn(epoch)
 			}
 		}
 	}
@@ -459,9 +465,28 @@ func (d *Door) Ready() bool {
 // OnEpochChange registers fn, called with the new epoch on ready and 0 on exit.
 // Calls are serialized in state-change order outside d.mu: keep fn short.
 func (d *Door) OnEpochChange(fn func(epoch uint64)) {
+	_ = d.OnEpochChangeCancel(fn)
+}
+
+// OnEpochChangeCancel registers fn like OnEpochChange and returns an idempotent
+// cancel function that unregisters fn so closed consumers do not accumulate.
+func (d *Door) OnEpochChangeCancel(fn func(epoch uint64)) (cancel func()) {
+	if fn == nil {
+		return func() {}
+	}
 	d.mu.Lock()
-	d.watchers = append(d.watchers, fn)
+	d.nextWatcherID++
+	id := d.nextWatcherID
+	d.watchers = append(d.watchers, doorWatcher{id: id, fn: fn})
 	d.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			d.mu.Lock()
+			d.watchers = slices.DeleteFunc(d.watchers, func(w doorWatcher) bool { return w.id == id })
+			d.mu.Unlock()
+		})
+	}
 }
 
 // WaitReady waits for the most recent launch's hello or failure.

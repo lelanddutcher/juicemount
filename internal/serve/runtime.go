@@ -9,13 +9,16 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/cache"
 	"github.com/lelanddutcher/juicemount/health"
+	"github.com/lelanddutcher/juicemount/internal/appisolation"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -63,6 +66,9 @@ type Runtime struct {
 	monitor      *health.HealthMonitor
 	metricsSrv   *metrics.Server
 	engineShadow *enginehost.Supervisor
+	engineDoor   *enginehost.Door
+	engine       jmnfs.Engine
+	engineLevel  enginehost.Level
 	candidates   chan metadata.CacheCandidate
 
 	// Test seam for deterministic rollback-incomplete coverage.
@@ -349,9 +355,24 @@ func (r *Runtime) assemble(ctx context.Context) error {
 	r.cacheNet.SetSession(r.cacheSession)
 	r.cleanup.Add(r.cacheNet.Stop)
 
+	r.engineLevel = resolveEngineLevel(*cfg)
+	if r.engineLevel >= enginehost.LevelReads && !cfg.NoFUSE {
+		if socketBase, sockErr := engineSocketBase(*cfg); sockErr != nil {
+			jmlog.Warn("engine socket directory unavailable; reads stay on FUSE", "error", sockErr.Error())
+		} else {
+			r.engineDoor = enginehost.NewDoor(enginehost.DoorConfig{
+				SocketBase:    socketBase,
+				ExpectVersion: enginehost.ExpectedJuiceFSVersion,
+			})
+			r.cleanup.Add(r.engineDoor.Close)
+		}
+	}
+
 	routeAddr, _, _ := metadata.ParseRedisURL(cfg.RedisURL)
 	if !cfg.NoFUSE {
-		r.fuseMgr, err = health.NewGenerationFUSEManager(buildFUSEConfig(*cfg, juiceFSBin, routeAddr))
+		fuseCfg := buildFUSEConfig(*cfg, juiceFSBin, routeAddr)
+		fuseCfg.EngineDoor = r.engineDoor
+		r.fuseMgr, err = health.NewGenerationFUSEManager(fuseCfg)
 		if err != nil {
 			return r.cleanup.Fail(fmt.Errorf("reserve FUSE generation: %w", err))
 		}
@@ -365,7 +386,19 @@ func (r *Runtime) assemble(ctx context.Context) error {
 
 	pin.SetFUSEIdentityPath(cfg.FUSEPath)
 	r.cleanup.Add(func() { pin.SetFUSEIdentityPath("") })
-	r.srv = jmnfs.NewServer(jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName}, r.store)
+	srvCfg := jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName}
+	if r.engineLevel >= enginehost.LevelReads {
+		hybrid := jmnfs.NewHybridEngine(
+			jmnfs.NewFUSEEngine(cfg.FUSEPath),
+			r.engineDoor,
+			jmnfs.WithControlOverDoor(r.engineLevel >= enginehost.LevelControl),
+		)
+		r.engine = hybrid
+		r.cleanup.Add(func() { _ = hybrid.Close() })
+		r.srv = jmnfs.NewServerWithOptions(srvCfg, r.store, jmnfs.WithEngine(hybrid))
+	} else {
+		r.srv = jmnfs.NewServer(srvCfg, r.store)
+	}
 	h := r.srv.Handler()
 	h.SetBoundCacheSession(r.cacheSession, rc, cachePaths)
 	r.cacheHandler.Store(h)
@@ -588,23 +621,36 @@ func (r *Runtime) startWorkers(h *jmnfs.JuiceMountHandler) {
 	r.cacheNet.start(r.cfg.FUSEPath)
 }
 
+func (r *Runtime) startShadowHelper() {
+	if r.engineLevel != enginehost.LevelShadow {
+		return
+	}
+	cfg := &r.cfg
+	socketBase, sockErr := engineSocketBase(*cfg)
+	if sockErr != nil {
+		jmlog.Warn("engine helper not started; socket directory unavailable", "error", sockErr.Error())
+		return
+	}
+	bin := cfg.JuiceFSBin
+	if bin == "" {
+		bin = health.ResolveJuiceFSBinary()
+	}
+	logDir := cfg.LogDir
+	if logDir == "" {
+		logDir = cfg.DataDir
+	}
+	args, metaPassword := health.EngineHelperArgs(cfg.RedisURL, cfg.BucketOverride)
+	r.engineShadow = enginehost.StartShadow(enginehost.Config{
+		Bin: bin, Args: args, Env: health.EngineHelperEnvironment(), MetaPassword: metaPassword,
+		ObjectKey:  enginehost.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
+		SocketBase: socketBase,
+		LogPath:    filepath.Join(logDir, "juicefs-engine.log"),
+	})
+}
+
 func (r *Runtime) finishStart() {
 	cfg := &r.cfg
-	if cfg.EngineShadow {
-		bin := cfg.JuiceFSBin
-		if bin == "" {
-			bin = health.ResolveJuiceFSBinary()
-		}
-		logDir := cfg.LogDir
-		if logDir == "" {
-			logDir = cfg.DataDir
-		}
-		args, metaPassword := health.EngineHelperArgs(cfg.RedisURL, cfg.BucketOverride)
-		r.engineShadow = enginehost.StartShadow(enginehost.Config{
-			Bin: bin, Args: args, Env: health.EngineHelperEnvironment(), MetaPassword: metaPassword,
-			LogPath: filepath.Join(logDir, "juicefs-engine.log"),
-		})
-	}
+	r.startShadowHelper()
 	jmlibnfs.SetObserver(metrics.ObserveRPC)
 	r.startHTTP()
 
@@ -795,6 +841,12 @@ var stopStages = []func(*Runtime) error{
 		if err := r.rollbackFUSE(); err != nil {
 			return errors.Join(ErrCleanupIncomplete, err)
 		}
+		if r.engineDoor != nil {
+			r.engineDoor.Close()
+		}
+		if r.engine != nil {
+			_ = r.engine.Close()
+		}
 		return nil
 	},
 	func(r *Runtime) error {
@@ -832,4 +884,112 @@ var stopStages = []func(*Runtime) error{
 		}
 		return nil
 	},
+}
+
+func resolveEngineLevel(cfg Config) enginehost.Level {
+	raw := cfg.EngineLevel
+	if raw == "" {
+		raw = os.Getenv("JM_ENGINE")
+	}
+	if raw != "" {
+		level, err := enginehost.ParseLevel(raw)
+		if err != nil {
+			jmlog.Warn("engine level ignored; using default FUSE engine", "error", err.Error())
+			return enginehost.LevelFUSE
+		}
+		return level
+	}
+	if cfg.EngineShadow {
+		return enginehost.LevelShadow
+	}
+	return enginehost.LevelFUSE
+}
+
+func isWithinDir(path, dir string) bool {
+	if path == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// IsInTempDir reports whether path resides inside os.TempDir() (resolving symlinks).
+func IsInTempDir(path string) bool {
+	tmp := os.TempDir()
+	if isWithinDir(path, tmp) {
+		return true
+	}
+	if resolvedTmp, err := filepath.EvalSymlinks(tmp); err == nil && resolvedTmp != tmp {
+		if isWithinDir(path, resolvedTmp) {
+			return true
+		}
+		if resolvedPath, err := filepath.EvalSymlinks(path); err == nil && isWithinDir(resolvedPath, resolvedTmp) {
+			return true
+		}
+	}
+	return false
+}
+
+// EngineSocketBase returns the private run directory for the engine helper
+// socket, respecting AppIsolation, avoiding os.TempDir(), and staying within
+// Darwin's 103-byte sun_path limit.
+func EngineSocketBase(dbPath, dataDir string) (string, error) {
+	scope, isolated, err := appisolation.CurrentControl()
+	if err != nil {
+		return "", err
+	}
+	if isolated {
+		runDir := filepath.Join(scope.Root, "run")
+		if len(runDir)+enginehost.SocketLeafMaxLen <= enginehost.MaxSocketPath {
+			if err := scope.RequirePrivateChild(runDir, true); err != nil {
+				return "", err
+			}
+			if err := os.MkdirAll(runDir, 0o700); err != nil {
+				return "", err
+			}
+			return runDir, nil
+		}
+		if len(scope.Root)+enginehost.SocketLeafMaxLen <= enginehost.MaxSocketPath {
+			return scope.Root, nil
+		}
+		return "", fmt.Errorf("isolated engine socket base %s exceeds %d-byte Unix socket limit", scope.Root, enginehost.MaxSocketPath)
+	}
+
+	var candidates []string
+	if dbPath != "" && dbPath != ":memory:" {
+		if parent := filepath.Dir(dbPath); parent != "" && parent != "." && filepath.IsAbs(parent) && !IsInTempDir(parent) {
+			candidates = append(candidates, filepath.Join(parent, "run"))
+		}
+	}
+	if dataDir != "" && filepath.IsAbs(dataDir) && !IsInTempDir(dataDir) {
+		candidates = append(candidates, filepath.Join(dataDir, "run"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if runtime.GOOS == "darwin" {
+			candidates = append(candidates, filepath.Join(home, "Library", "Application Support", "JuiceMount", "run"))
+		}
+		candidates = append(candidates,
+			filepath.Join(home, ".juicemount", "run"),
+			filepath.Join(home, ".jm"),
+		)
+	}
+	for _, cand := range candidates {
+		if IsInTempDir(cand) {
+			continue
+		}
+		if len(cand)+enginehost.SocketLeafMaxLen <= enginehost.MaxSocketPath {
+			if err := os.MkdirAll(cand, 0o700); err != nil {
+				return "", err
+			}
+			return cand, nil
+		}
+	}
+	return "", fmt.Errorf("no private engine socket directory outside temp dir fits within %d bytes", enginehost.MaxSocketPath)
+}
+
+func engineSocketBase(cfg Config) (string, error) {
+	return EngineSocketBase(cfg.DBPath, cfg.DataDir)
 }

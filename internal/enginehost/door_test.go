@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -625,4 +626,33 @@ func (r *recorder) snapshot() []Event {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]Event(nil), r.events...)
+}
+
+func TestDoorOnEpochChangeCancelUnregistersWatcher(t *testing.T) {
+	d := NewDoor(DoorConfig{SocketBase: shortTestSocketBase(t), OnEvent: func(Event) {}})
+	t.Cleanup(d.Close)
+
+	var keptCalls, canceledCalls atomic.Int32
+	_ = d.OnEpochChangeCancel(func(uint64) { keptCalls.Add(1) })
+	cancel := d.OnEpochChangeCancel(func(uint64) { canceledCalls.Add(1) })
+	if len(d.watchers) != 2 {
+		t.Fatalf("watchers = %d, want 2", len(d.watchers))
+	}
+	cancel()
+	cancel() // idempotent
+	if len(d.watchers) != 1 {
+		t.Fatalf("watchers after cancel = %d, want 1", len(d.watchers))
+	}
+
+	l, err := d.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := newClient(l.sock, l.token)
+	if !l.markReady(cl, wire.HelloReply{Epoch: 42}) {
+		t.Fatal("markReady failed")
+	}
+	if keptCalls.Load() != 1 || canceledCalls.Load() != 0 {
+		t.Fatalf("kept=%d canceled=%d, want 1 and 0", keptCalls.Load(), canceledCalls.Load())
+	}
 }

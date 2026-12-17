@@ -655,10 +655,8 @@ func TestLevelControl(t *testing.T) {
 	if !(LevelFUSE < LevelShadow && LevelShadow < LevelReads && LevelReads < LevelControl) {
 		t.Fatalf("unexpected level ordering: %d %d %d %d", LevelFUSE, LevelShadow, LevelReads, LevelControl)
 	}
-	for _, fn := range []func(string) (Level, error){ParseLevel, ParseLevelWithReads} {
-		if got, err := fn("control"); err == nil || got != LevelFUSE {
-			t.Fatalf("unwired parser accepted control: %v, %v", got, err)
-		}
+	if got, err := ParseLevelWithReads("control"); err == nil || got != LevelFUSE {
+		t.Fatalf("ParseLevelWithReads accepted control: %v, %v", got, err)
 	}
 	for in, want := range map[string]Level{
 		"":          LevelFUSE,
