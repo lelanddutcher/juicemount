@@ -13,6 +13,7 @@
 package jmengine
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
@@ -22,7 +23,6 @@ import (
 	"net"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -71,9 +71,9 @@ type ControlBackend interface {
 // MetaBackend is the metadata path of step 4 (protocol 1.3); an engine without
 // it answers ENOSYS. The server validates inodes and names before calling it.
 type MetaBackend interface {
-	Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, syscall.Errno)
-	ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32) (wire.ReadDirReply, syscall.Errno)
-	Readlink(ctx context.Context, ino uint64) (string, syscall.Errno)
+	Lookup(ctx context.Context, parent uint64, name []byte) (wire.Attr, syscall.Errno)
+	ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, syscall.Errno)
+	Readlink(ctx context.Context, ino uint64) ([]byte, syscall.Errno)
 	StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errno)
 }
 
@@ -687,6 +687,20 @@ func badMetaInode(ino uint64) bool {
 	return badInode(ino) || vfs.IsSpecialNode(meta.Ino(ino))
 }
 
+// IsForbiddenMetaName reports whether name is an internal JuiceFS file that
+// must never be exposed under parent. ".control" and ".jmcontrol" are
+// forbidden in any folder; other special names (e.g. ".stats", ".config",
+// ".accesslog", ".trash") are forbidden only in the root folder (parent == 1).
+func IsForbiddenMetaName(parent uint64, name string) bool {
+	if name == "" {
+		return false
+	}
+	if name == ".control" || name == ".jmcontrol" {
+		return true
+	}
+	return parent == 1 && vfs.IsSpecialName(name)
+}
+
 // netFailure reports an engine answer that says the NAS was not reached.
 func netFailure(st syscall.Errno) bool {
 	return st == syscall.ETIMEDOUT || st == syscall.EINTR || st == syscall.EIO || st == syscall.ECANCELED
@@ -862,10 +876,13 @@ func (s *Server) lookup(ctx, parentCtx context.Context, mb MetaBackend, req wire
 	if json.Unmarshal(req.Body, &r) != nil || badMetaInode(r.Parent) {
 		return errReply(syscall.EINVAL)
 	}
-	if r.Name == "" || r.Name == "." || r.Name == ".." || len(r.Name) > 255 || strings.ContainsAny(r.Name, "/\x00") {
+	if len(r.Name) == 0 || bytes.IndexByte(r.Name, '/') >= 0 || bytes.IndexByte(r.Name, 0) >= 0 {
 		return errReply(syscall.EINVAL)
 	}
-	if vfs.IsSpecialName(r.Name) {
+	if len(r.Name) > 255 {
+		return errReply(syscall.ENAMETOOLONG)
+	}
+	if IsForbiddenMetaName(r.Parent, string(r.Name)) {
 		return errReply(syscall.ENOENT)
 	}
 	a, st := mb.Lookup(ctx, r.Parent, r.Name)
@@ -887,7 +904,7 @@ func (s *Server) readDir(ctx, parentCtx context.Context, mb MetaBackend, req wir
 	if r.MaxEntries == 0 || r.MaxEntries > MaxDirEntries {
 		r.MaxEntries = MaxDirEntries
 	}
-	rep, st := mb.ReadDir(ctx, r.Ino, r.Plus, r.Offset, r.MaxEntries)
+	rep, st := mb.ReadDir(ctx, r.Ino, r.Plus, r.Offset, r.MaxEntries, r.CookieVerf, r.AfterName)
 	if st != 0 {
 		return s.metaErr(parentCtx, st)
 	}

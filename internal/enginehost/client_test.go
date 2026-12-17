@@ -698,23 +698,23 @@ func (e *metaEngine) waitMeta(ctx context.Context) syscall.Errno {
 	return syscall.ETIMEDOUT
 }
 
-func (e *metaEngine) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, syscall.Errno) {
+func (e *metaEngine) Lookup(ctx context.Context, parent uint64, name []byte) (wire.Attr, syscall.Errno) {
 	if st := e.waitMeta(ctx); st != 0 {
 		return wire.Attr{}, st
 	}
-	if name == "missing" {
+	if string(name) == "missing" {
 		return wire.Attr{}, syscall.ENOENT
 	}
 	return wire.Attr{Inode: parent + 100, Type: 1, Mode: 0o644, Size: 512}, 0
 }
 
-func (e *metaEngine) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32) (wire.ReadDirReply, syscall.Errno) {
+func (e *metaEngine) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, syscall.Errno) {
 	if st := e.waitMeta(ctx); st != 0 {
 		return wire.ReadDirReply{}, st
 	}
 	all := []wire.ReadDirEntry{
-		{Name: "a", Ino: 10, Type: 1, Attr: &wire.Attr{Inode: 10, Size: 1}},
-		{Name: "b", Ino: 11, Type: 2, Attr: &wire.Attr{Inode: 11}},
+		{Name: []byte("a"), Ino: 10, Type: 1, Attr: &wire.Attr{Inode: 10, Size: 1}},
+		{Name: []byte("caf\xe9"), Ino: 11, Type: 2, Attr: &wire.Attr{Inode: 11}},
 	}
 	if int(offset) >= len(all) {
 		return wire.ReadDirReply{Entries: []wire.ReadDirEntry{}, NextOffset: offset, EOF: true}, 0
@@ -727,17 +727,17 @@ func (e *metaEngine) ReadDir(ctx context.Context, ino uint64, plus bool, offset 
 		}
 		out = append(out, ent)
 	}
-	return wire.ReadDirReply{Entries: out, NextOffset: uint64(end), EOF: end == len(all)}, 0
+	return wire.ReadDirReply{Entries: out, NextOffset: uint64(end), CookieVerf: 1, EOF: end == len(all)}, 0
 }
 
-func (e *metaEngine) Readlink(ctx context.Context, ino uint64) (string, syscall.Errno) {
+func (e *metaEngine) Readlink(ctx context.Context, ino uint64) ([]byte, syscall.Errno) {
 	if st := e.waitMeta(ctx); st != 0 {
-		return "", st
+		return nil, st
 	}
 	if ino == 77 {
-		return "/target", 0
+		return []byte("/target\xff"), 0
 	}
-	return "", syscall.EINVAL
+	return nil, syscall.EINVAL
 }
 
 func (e *metaEngine) StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errno) {
@@ -762,7 +762,7 @@ func TestClientMetaRoundTripAndCapabilities(t *testing.T) {
 		if _, err := cl.Lookup(ctx, 1, "a"); err != syscall.ENOSYS {
 			t.Fatalf("minor %d Lookup = %v, want ENOSYS", minor, err)
 		}
-		if _, err := cl.ReadDir(ctx, 1, false, 0, 10); err != syscall.ENOSYS {
+		if _, err := cl.ReadDir(ctx, 1, false, 0, 10, 0, nil); err != syscall.ENOSYS {
 			t.Fatalf("minor %d ReadDir = %v, want ENOSYS", minor, err)
 		}
 		if _, err := cl.Readlink(ctx, 2); err != syscall.ENOSYS {
@@ -794,7 +794,7 @@ func TestClientMetaRoundTripAndCapabilities(t *testing.T) {
 		t.Fatal("expected SupportsMeta=true for 1.3 MetaBackend")
 	}
 
-	attr, err := cl.Lookup(ctx, 1, "clip.mov")
+	attr, err := cl.Lookup(ctx, 1, "caf\xe9.mov")
 	if err != nil || attr.Inode != 101 || attr.Size != 512 {
 		t.Fatalf("Lookup = %+v, %v", attr, err)
 	}
@@ -807,18 +807,21 @@ func TestClientMetaRoundTripAndCapabilities(t *testing.T) {
 	if _, err := cl.Lookup(ctx, 1, "../x"); err != syscall.EINVAL {
 		t.Fatalf("Lookup(../x) = %v, want EINVAL", err)
 	}
+	if _, err := cl.Lookup(ctx, 1, strings.Repeat("x", 256)); err != syscall.ENAMETOOLONG {
+		t.Fatalf("Lookup(256B) = %v, want ENAMETOOLONG", err)
+	}
 
-	p1, err := cl.ReadDir(ctx, 1, false, 0, 1)
-	if err != nil || len(p1.Entries) != 1 || p1.EOF || p1.NextOffset != 1 || p1.Entries[0].Attr != nil {
+	p1, err := cl.ReadDir(ctx, 1, false, 0, 1, 0, nil)
+	if err != nil || len(p1.Entries) != 1 || p1.EOF || p1.NextOffset != 1 || p1.CookieVerf != 1 || p1.Entries[0].Attr != nil {
 		t.Fatalf("ReadDir p1 = %+v, %v", p1, err)
 	}
-	p2, err := cl.ReadDir(ctx, 1, true, p1.NextOffset, 10)
-	if err != nil || len(p2.Entries) != 1 || !p2.EOF || p2.Entries[0].Attr == nil {
+	p2, err := cl.ReadDir(ctx, 1, true, p1.NextOffset, 10, p1.CookieVerf, p1.Entries[0].Name)
+	if err != nil || len(p2.Entries) != 1 || !p2.EOF || p2.Entries[0].Attr == nil || !bytes.Equal(p2.Entries[0].Name, []byte("caf\xe9")) {
 		t.Fatalf("ReadDir p2 = %+v, %v", p2, err)
 	}
 
-	if tgt, err := cl.Readlink(ctx, 77); err != nil || tgt != "/target" {
-		t.Fatalf("Readlink = %q, %v", tgt, err)
+	if tgt, err := cl.Readlink(ctx, 77); err != nil || tgt != "/target\xff" {
+		t.Fatalf("Readlink = %x, %v", []byte(tgt), err)
 	}
 	if sf, err := cl.StatFS(ctx); err != nil || sf.Total != 1<<30 || sf.IUsed != 10 {
 		t.Fatalf("StatFS = %+v, %v", sf, err)
@@ -844,6 +847,43 @@ func TestClientMetaRoundTripAndCapabilities(t *testing.T) {
 	case <-eng.metaCancel:
 	case <-time.After(2 * time.Second):
 		t.Fatal("server did not see Lookup cancellation")
+	}
+}
+
+type stalledMetaEngine struct {
+	*metaEngine
+	reply wire.ReadDirReply
+}
+
+func (e *stalledMetaEngine) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, syscall.Errno) {
+	return e.reply, 0
+}
+
+func TestClientReadDirProgressInvariant(t *testing.T) {
+	ctx := context.Background()
+	eng := &stalledMetaEngine{metaEngine: &metaEngine{controlEngine: &controlEngine{readEngine: newReadEngine()}}}
+	cl, _ := startReadServer(t, eng, -1, nil)
+
+	// Same CookieVerf with NextOffset <= offset and !EOF -> EIO.
+	eng.reply = wire.ReadDirReply{
+		Entries: []wire.ReadDirEntry{{Name: []byte("a"), Ino: 10}}, NextOffset: 3, CookieVerf: 1, EOF: false,
+	}
+	if _, err := cl.ReadDir(ctx, 1, false, 3, 10, 1, []byte("a")); err != syscall.EIO {
+		t.Fatalf("stalled same-cookie ReadDir = %v, want EIO", err)
+	}
+	// Empty entries with !EOF (even with new CookieVerf) -> EIO.
+	eng.reply = wire.ReadDirReply{
+		Entries: []wire.ReadDirEntry{}, NextOffset: 4, CookieVerf: 2, EOF: false,
+	}
+	if _, err := cl.ReadDir(ctx, 1, false, 3, 10, 1, []byte("a")); err != syscall.EIO {
+		t.Fatalf("empty non-EOF ReadDir = %v, want EIO", err)
+	}
+	// New snapshot CookieVerf (rebuilt shorter dir) with NextOffset <= old offset and non-empty entries -> succeeds!
+	eng.reply = wire.ReadDirReply{
+		Entries: []wire.ReadDirEntry{{Name: []byte("b"), Ino: 11}}, NextOffset: 2, CookieVerf: 2, EOF: false,
+	}
+	if rep, err := cl.ReadDir(ctx, 1, false, 3, 10, 1, []byte("a")); err != nil || rep.CookieVerf != 2 || rep.NextOffset != 2 {
+		t.Fatalf("rebuilt-snapshot ReadDir = %+v, %v", rep, err)
 	}
 }
 

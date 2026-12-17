@@ -1,6 +1,7 @@
 package jmengine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
@@ -22,9 +23,10 @@ type fakeMeta struct {
 	readlinkCall int
 	statfsCalls  int
 	lastMaxEnts  uint32
+	lastLookup   []byte
 	dirEntries   []wire.ReadDirEntry
 	lookupAttr   wire.Attr
-	symlinkTgt   string
+	symlinkTgt   []byte
 	statfs       wire.StatFSReply
 	block        chan struct{}
 	started      chan struct{}
@@ -55,15 +57,16 @@ func (f *fakeMeta) waitBlock(ctx context.Context) syscall.Errno {
 	}
 }
 
-func (f *fakeMeta) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, syscall.Errno) {
+func (f *fakeMeta) Lookup(ctx context.Context, parent uint64, name []byte) (wire.Attr, syscall.Errno) {
 	f.mu.Lock()
 	f.lookupCalls++
+	f.lastLookup = append([]byte(nil), name...)
 	a := f.lookupAttr
 	f.mu.Unlock()
 	if st := f.waitBlock(ctx); st != 0 {
 		return wire.Attr{}, st
 	}
-	if name == "missing" {
+	if string(name) == "missing" {
 		return wire.Attr{}, syscall.ENOENT
 	}
 	if a.Inode == 0 {
@@ -72,7 +75,7 @@ func (f *fakeMeta) Lookup(ctx context.Context, parent uint64, name string) (wire
 	return a, 0
 }
 
-func (f *fakeMeta) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32) (wire.ReadDirReply, syscall.Errno) {
+func (f *fakeMeta) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, syscall.Errno) {
 	f.mu.Lock()
 	f.readdirCalls++
 	f.lastMaxEnts = maxEntries
@@ -100,16 +103,16 @@ func (f *fakeMeta) ReadDir(ctx context.Context, ino uint64, plus bool, offset ui
 	return wire.ReadDirReply{Entries: out, NextOffset: uint64(end), EOF: eof}, 0
 }
 
-func (f *fakeMeta) Readlink(ctx context.Context, ino uint64) (string, syscall.Errno) {
+func (f *fakeMeta) Readlink(ctx context.Context, ino uint64) ([]byte, syscall.Errno) {
 	f.mu.Lock()
 	f.readlinkCall++
-	tgt := f.symlinkTgt
+	tgt := append([]byte(nil), f.symlinkTgt...)
 	f.mu.Unlock()
 	if st := f.waitBlock(ctx); st != 0 {
-		return "", st
+		return nil, st
 	}
 	if ino == 99 {
-		return "", syscall.EINVAL
+		return nil, syscall.EINVAL
 	}
 	return tgt, 0
 }
@@ -137,7 +140,7 @@ func TestJMMetaNoBackendIsENOSYS(t *testing.T) {
 			t.Fatalf("hello advertised %s without MetaBackend: %v", op, hello.Ops)
 		}
 	}
-	if r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 1, Name: "a"}); r.Status != uint32(syscall.ENOSYS) {
+	if r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 1, Name: []byte("a")}); r.Status != uint32(syscall.ENOSYS) {
 		t.Fatalf("OpLookup without MetaBackend: status %d, want ENOSYS", r.Status)
 	}
 	if r := callClass(t, c, wire.ClassMeta, wire.OpReadDir, wire.ReadDirRequest{Ino: 1}); r.Status != uint32(syscall.ENOSYS) {
@@ -167,25 +170,32 @@ func TestJMMetaLookupGuards(t *testing.T) {
 
 	// Bad parents (0, internal special nodes, synthetic high-bit) -> EINVAL before backend.
 	for _, parent := range []uint64{0, 0x7FFFFFFF00000000, 0x7FFFFFFF00000002, uint64(meta.TrashInode), 1 << 63, ^uint64(0)} {
-		r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: parent, Name: "ok"})
+		r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: parent, Name: []byte("ok")})
 		if r.Status != uint32(syscall.EINVAL) {
 			t.Fatalf("bad parent %#x: status %d, want EINVAL", parent, r.Status)
 		}
 	}
-	// Bad names ("", ".", "..", slash, NUL, >255 bytes) -> EINVAL before backend.
-	for _, name := range []string{"", ".", "..", "a/b", "a\x00b", strings.Repeat("x", 256)} {
+	// Bad names ("", slash, NUL) -> EINVAL; >255 bytes -> ENAMETOOLONG before backend.
+	for _, name := range [][]byte{{}, []byte("a/b"), []byte("a\x00b")} {
 		r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 1, Name: name})
 		if r.Status != uint32(syscall.EINVAL) {
 			t.Fatalf("bad name %q: status %d, want EINVAL", name, r.Status)
 		}
 	}
-	// Special internal names -> ENOENT before backend (for root and non-root parents).
-	for _, parent := range []uint64{1, 42} {
-		for _, name := range []string{".control", ".jmcontrol", ".stats", ".config", ".accesslog", ".trash"} {
-			r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: parent, Name: name})
-			if r.Status != uint32(syscall.ENOENT) {
-				t.Fatalf("special name (%d, %q): status %d, want ENOENT", parent, name, r.Status)
-			}
+	if r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 1, Name: bytes.Repeat([]byte("x"), 256)}); r.Status != uint32(syscall.ENAMETOOLONG) {
+		t.Fatalf("256B name: status %d, want ENAMETOOLONG", r.Status)
+	}
+	// Root internal names and control files in any dir -> ENOENT before backend.
+	for _, name := range []string{".control", ".jmcontrol", ".stats", ".config", ".accesslog", ".trash"} {
+		r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 1, Name: []byte(name)})
+		if r.Status != uint32(syscall.ENOENT) {
+			t.Fatalf("root special name %q: status %d, want ENOENT", name, r.Status)
+		}
+	}
+	for _, name := range []string{".control", ".jmcontrol"} {
+		r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 42, Name: []byte(name)})
+		if r.Status != uint32(syscall.ENOENT) {
+			t.Fatalf("subdir control name %q: status %d, want ENOENT", name, r.Status)
 		}
 	}
 	fm.mu.Lock()
@@ -195,8 +205,38 @@ func TestJMMetaLookupGuards(t *testing.T) {
 		t.Fatalf("rejected lookups reached backend: %d", calls)
 	}
 
-	// Root parent (1) and 255-byte name succeed.
-	r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 1, Name: strings.Repeat("a", 255)})
+	// Non-root user files named .stats/.config/.trash/.accesslog MUST be allowed!
+	for _, name := range []string{".stats", ".config", ".accesslog", ".trash"} {
+		r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 42, Name: []byte(name)})
+		if r.Status != 0 {
+			t.Fatalf("subdir user name %q: status %d, want 0", name, r.Status)
+		}
+	}
+
+	// "." and ".." are allowed in Lookup.
+	for _, parent := range []uint64{1, 42} {
+		for _, name := range []string{".", ".."} {
+			r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: parent, Name: []byte(name)})
+			if r.Status != 0 {
+				t.Fatalf("lookup(%d, %q): status %d, want 0", parent, name, r.Status)
+			}
+		}
+	}
+
+	// Non-UTF-8 bytes round-trip losslessly and 255-byte name succeeds.
+	rawName := []byte("caf\xe9.mov")
+	r := callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 1, Name: rawName})
+	if r.Status != 0 {
+		t.Fatalf("non-UTF-8 lookup status = %d", r.Status)
+	}
+	fm.mu.Lock()
+	gotRaw := fm.lastLookup
+	fm.mu.Unlock()
+	if !bytes.Equal(gotRaw, rawName) {
+		t.Fatalf("non-UTF-8 lookup name = %x, want %x", gotRaw, rawName)
+	}
+
+	r = callClass(t, c, wire.ClassMeta, wire.OpLookup, wire.LookupRequest{Parent: 1, Name: bytes.Repeat([]byte("a"), 255)})
 	if r.Status != 0 {
 		t.Fatalf("valid lookup status = %d", r.Status)
 	}
@@ -210,9 +250,9 @@ func TestJMMetaReadDirGuardsAndCap(t *testing.T) {
 	fm := &fakeMeta{
 		fakeReader: *newFakeReader(),
 		dirEntries: []wire.ReadDirEntry{
-			{Name: "a", Ino: 10, Type: meta.TypeFile, Attr: &wire.Attr{Inode: 10, Size: 5}},
-			{Name: "b", Ino: 11, Type: meta.TypeDirectory, Attr: &wire.Attr{Inode: 11}},
-			{Name: "c", Ino: 12, Type: meta.TypeSymlink, Attr: &wire.Attr{Inode: 12}},
+			{Name: []byte("a"), Ino: 10, Type: meta.TypeFile, Attr: &wire.Attr{Inode: 10, Size: 5}},
+			{Name: []byte("b"), Ino: 11, Type: meta.TypeDirectory, Attr: &wire.Attr{Inode: 11}},
+			{Name: []byte("caf\xe9"), Ino: 12, Type: meta.TypeSymlink, Attr: &wire.Attr{Inode: 12}},
 		},
 	}
 	_, path := serve(t, Config{Engine: fm})
@@ -244,7 +284,7 @@ func TestJMMetaReadDirGuardsAndCap(t *testing.T) {
 		}
 	}
 
-	// Paginated ReadDir with Plus=false omits Attr.
+	// Paginated ReadDir with Plus=false omits Attr; non-UTF-8 entry name survives base64 JSON.
 	r1 := callClass(t, c, wire.ClassMeta, wire.OpReadDir, wire.ReadDirRequest{Ino: 1, Plus: false, Offset: 0, MaxEntries: 2})
 	var p1 wire.ReadDirReply
 	if r1.Status != 0 || json.Unmarshal(r1.Body, &p1) != nil || len(p1.Entries) != 2 || p1.EOF || p1.NextOffset != 2 {
@@ -258,10 +298,13 @@ func TestJMMetaReadDirGuardsAndCap(t *testing.T) {
 	if r2.Status != 0 || json.Unmarshal(r2.Body, &p2) != nil || len(p2.Entries) != 1 || !p2.EOF || p2.Entries[0].Attr == nil {
 		t.Fatalf("page 2 = status %d, %+v", r2.Status, p2)
 	}
+	if !bytes.Equal(p2.Entries[0].Name, []byte("caf\xe9")) {
+		t.Fatalf("non-UTF-8 readdir name = %x, want caf\\xe9", p2.Entries[0].Name)
+	}
 
 	// Oversized reply from a misbehaving backend returns EMSGSIZE instead of breaking the connection.
 	huge := make([]wire.ReadDirEntry, 4096)
-	longName := strings.Repeat("n", 2500)
+	longName := []byte(strings.Repeat("n", 2500))
 	for i := range huge {
 		huge[i] = wire.ReadDirEntry{Name: longName, Ino: uint64(i + 10), Type: meta.TypeFile}
 	}
@@ -276,7 +319,7 @@ func TestJMMetaReadDirGuardsAndCap(t *testing.T) {
 func TestJMMetaReadlinkAndStatFS(t *testing.T) {
 	fm := &fakeMeta{
 		fakeReader: *newFakeReader(),
-		symlinkTgt: "/dir/target",
+		symlinkTgt: []byte("/dir/tgt\xff"),
 		statfs:     wire.StatFSReply{Total: 1000, Avail: 600, IUsed: 12, IAvail: 88},
 	}
 	_, path := serve(t, Config{Engine: fm})
@@ -296,7 +339,7 @@ func TestJMMetaReadlinkAndStatFS(t *testing.T) {
 
 	r := callClass(t, c, wire.ClassMeta, wire.OpReadlink, wire.ReadlinkRequest{Ino: 25})
 	var rl wire.ReadlinkReply
-	if r.Status != 0 || json.Unmarshal(r.Body, &rl) != nil || rl.Target != "/dir/target" {
+	if r.Status != 0 || json.Unmarshal(r.Body, &rl) != nil || !bytes.Equal(rl.Target, fm.symlinkTgt) {
 		t.Fatalf("readlink = status %d, %+v", r.Status, rl)
 	}
 	if r := callClass(t, c, wire.ClassMeta, wire.OpReadlink, wire.ReadlinkRequest{Ino: 99}); r.Status != uint32(syscall.EINVAL) {
@@ -325,7 +368,7 @@ func TestJMMetaLaneAndCancel(t *testing.T) {
 	defer close(fm.block)
 	_, path := serve(t, Config{Engine: fm})
 	c, _ := dialHello(t, path, testToken, wire.ProtoMajor)
-	b, _ := json.Marshal(wire.LookupRequest{Parent: 1, Name: "slow"})
+	b, _ := json.Marshal(wire.LookupRequest{Parent: 1, Name: []byte("slow")})
 	if err := wire.WriteRequest(c, wire.Request{Op: wire.OpLookup, Class: wire.ClassMeta, Body: b}); err != nil {
 		t.Fatal(err)
 	}

@@ -457,7 +457,7 @@ func (cl *Client) Control(ctx context.Context, cmd uint32, payload []byte) ([]by
 
 // Lookup resolves one child name under parent on ClassMeta.
 func (cl *Client) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
-	body, _ := json.Marshal(wire.LookupRequest{Parent: parent, Name: name})
+	body, _ := json.Marshal(wire.LookupRequest{Parent: parent, Name: []byte(name)})
 	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpLookup, body, nil, false)
 	if err != nil {
 		return wire.Attr{}, err
@@ -469,9 +469,20 @@ func (cl *Client) Lookup(ctx context.Context, parent uint64, name string) (wire.
 	return r.Attr, nil
 }
 
-// ReadDir lists directory entries on ClassMeta with offset pagination.
-func (cl *Client) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32) (wire.ReadDirReply, error) {
-	body, _ := json.Marshal(wire.ReadDirRequest{Ino: ino, Plus: plus, Offset: offset, MaxEntries: maxEntries})
+// ReadDir lists directory entries on ClassMeta using snapshot cookies and
+// AfterName fallback. For the initial call pass offset=0, cookieVerf=0,
+// afterName=nil; for subsequent pages pass the previous reply's NextOffset,
+// CookieVerf, and last entry Name so an evicted or expired snapshot resumes
+// deterministically without skipping or duplicating entries.
+//
+// Progress invariant: a non-EOF reply must either return entries under a new
+// snapshot cookie (CookieVerf != cookieVerf) or advance NextOffset > offset on
+// the same snapshot (or cookie-less server); stalled replies return EIO.
+func (cl *Client) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, error) {
+	body, _ := json.Marshal(wire.ReadDirRequest{
+		Ino: ino, Plus: plus, Offset: offset, MaxEntries: maxEntries,
+		CookieVerf: cookieVerf, AfterName: afterName,
+	})
 	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpReadDir, body, nil, false)
 	if err != nil {
 		return wire.ReadDirReply{}, err
@@ -479,6 +490,9 @@ func (cl *Client) ReadDir(ctx context.Context, ino uint64, plus bool, offset uin
 	var r wire.ReadDirReply
 	if err := json.Unmarshal(b, &r); err != nil {
 		return wire.ReadDirReply{}, err
+	}
+	if !r.EOF && (len(r.Entries) == 0 || (r.CookieVerf == cookieVerf && r.NextOffset <= offset)) {
+		return wire.ReadDirReply{}, syscall.EIO
 	}
 	return r, nil
 }
@@ -494,7 +508,7 @@ func (cl *Client) Readlink(ctx context.Context, ino uint64) (string, error) {
 	if err := json.Unmarshal(b, &r); err != nil {
 		return "", err
 	}
-	return r.Target, nil
+	return string(r.Target), nil
 }
 
 // StatFS returns volume space and inode counters on ClassMeta.

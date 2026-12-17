@@ -473,10 +473,11 @@ type Attr struct {
 	Ctime int64  `json:"ctime_ns"`
 }
 
-// LookupRequest is the body of OpLookup.
+// LookupRequest is the body of OpLookup. Name is raw bytes (base64 in JSON)
+// so non-UTF-8 filenames round-trip losslessly.
 type LookupRequest struct {
 	Parent uint64 `json:"parent"`
-	Name   string `json:"name"`
+	Name   []byte `json:"name"`
 }
 
 // LookupReply is the body of the answer to OpLookup.
@@ -490,11 +491,14 @@ type ReadDirRequest struct {
 	Plus       bool   `json:"plus,omitempty"`
 	Offset     uint64 `json:"offset,omitempty"`
 	MaxEntries uint32 `json:"max_entries,omitempty"`
+	CookieVerf uint64 `json:"cookie_verf,omitempty"`
+	AfterName  []byte `json:"after_name,omitempty"`
 }
 
-// ReadDirEntry is one directory entry in ReadDirReply.
+// ReadDirEntry is one directory entry in ReadDirReply. Name is raw bytes
+// (base64 in JSON) so non-UTF-8 filenames round-trip losslessly.
 type ReadDirEntry struct {
-	Name string `json:"name"`
+	Name []byte `json:"name"`
 	Ino  uint64 `json:"ino"`
 	Type uint8  `json:"type"`
 	Attr *Attr  `json:"attr,omitempty"`
@@ -504,6 +508,7 @@ type ReadDirEntry struct {
 type ReadDirReply struct {
 	Entries    []ReadDirEntry `json:"entries"`
 	NextOffset uint64         `json:"next_offset"`
+	CookieVerf uint64         `json:"cookie_verf,omitempty"`
 	EOF        bool           `json:"eof"`
 }
 
@@ -512,9 +517,10 @@ type ReadlinkRequest struct {
 	Ino uint64 `json:"ino"`
 }
 
-// ReadlinkReply is the body of the answer to OpReadlink.
+// ReadlinkReply is the body of the answer to OpReadlink. Target is raw bytes
+// (base64 in JSON) so non-UTF-8 symlink targets round-trip losslessly.
 type ReadlinkReply struct {
-	Target string `json:"target"`
+	Target []byte `json:"target"`
 }
 
 // StatFSReply is the body of the answer to OpStatFS.
