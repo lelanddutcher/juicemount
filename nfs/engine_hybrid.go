@@ -83,8 +83,7 @@ func WithControlOverDoor(enabled bool) HybridEngineOption {
 	return func(e *HybridEngine) { e.controlOverDoor = enabled }
 }
 
-// WithMetaOverDoor routes Stat, Lookup, ReadDir, Readlink and StatFS over the
-// engine door when the peer speaks protocol 1.3+ with the meta ops.
+// WithMetaOverDoor routes the MetaEngine ops over the door when the peer speaks 1.3+ meta.
 func WithMetaOverDoor(enabled bool) HybridEngineOption {
 	return func(e *HybridEngine) { e.metaOverDoor = enabled }
 }
@@ -198,8 +197,12 @@ func (e *HybridEngine) metaClient() hybridClient {
 }
 
 func (e *HybridEngine) Caps() EngineCaps {
-	meta := e.metaClient() != nil
-	if cl := e.client(); cl != nil {
+	var cl hybridClient
+	if e.door != nil {
+		cl = e.door.Client()
+	}
+	meta := e.metaOverDoor && cl != nil && cl.SupportsMeta()
+	if cl != nil && cl.SupportsReads() {
 		return EngineCaps{
 			SupportsDirectPrefetch: true,
 			SupportsControlRPC:     e.controlOverDoor && cl.SupportsControl(),

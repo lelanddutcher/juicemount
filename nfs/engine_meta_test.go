@@ -7,14 +7,17 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"golang.org/x/sys/unix"
 )
@@ -112,6 +115,27 @@ func TestFUSEEngineMetaLookup(t *testing.T) {
 	if a, err = m.e.Lookup(ctx, parent, "."); err != nil || a.Ino != m.dir {
 		t.Fatalf(". = %+v, %v", a, err)
 	}
+	// A parent that is no directory, a symlink to one included (lstat: never
+	// followed), is ENOTDIR for every name and for ".", with or without an inode.
+	outside := t.TempDir()
+	writeEngineFile(t, outside, "secret", []byte("s"))
+	if err := os.Symlink("sub", filepath.Join(m.root, "lnsub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(m.root, "lnout")); err != nil {
+		t.Fatal(err)
+	}
+	for _, par := range []NodeRef{
+		{RelPath: "lnsub"}, {Ino: inoOf(t, filepath.Join(m.root, "lnsub")), RelPath: "lnsub"},
+		{RelPath: "lnout"}, {Ino: inoOf(t, filepath.Join(m.root, "lnout")), RelPath: "lnout"},
+		{RelPath: "f.txt"}, {Ino: m.file, RelPath: "f.txt"}, {Ino: m.link, RelPath: "ln"},
+	} {
+		for _, name := range []string{"child", "secret", "."} {
+			if a, err := m.e.Lookup(ctx, par, name); !errors.Is(err, syscall.ENOTDIR) || a.Ino != 0 {
+				t.Errorf("Lookup(%+v, %q) = %+v, %v; want ENOTDIR and no attributes", par, name, a, err)
+			}
+		}
+	}
 	for name, tc := range map[string]struct {
 		parent NodeRef
 		child  string
@@ -142,7 +166,7 @@ func TestFUSEEngineMetaReadDir(t *testing.T) {
 	root := t.TempDir()
 	e := NewFUSEEngine(root)
 	t.Cleanup(func() { _ = e.Close() })
-	names := []string{"b", "a", "B", "z", "a.txt", "é", "m", "k", "d", "c"}
+	names := []string{"b", "a", "A0", "z", "a.txt", "é", "m", "k", "d", "c"}
 	for _, n := range names {
 		writeEngineFile(t, root, "d/"+n, []byte(n))
 	}
@@ -151,7 +175,7 @@ func TestFUSEEngineMetaReadDir(t *testing.T) {
 	}
 	dir := NodeRef{Ino: inoOf(t, filepath.Join(root, "d")), RelPath: "d"}
 	ctx := context.Background()
-	want := []string{"B", "a", "a.txt", "b", "c", "d", "k", "m", "sub", "z", "é"} // byte order
+	want := []string{"A0", "a", "a.txt", "b", "c", "d", "k", "m", "sub", "z", "é"} // byte order
 	all, err := e.ReadDir(ctx, dir, false, 0, 0, 0, "")
 	if err != nil || !all.EOF || all.CookieVerf != 0 || all.NextOffset != uint64(len(want)) {
 		t.Fatalf("all = %+v, %v", all, err)
@@ -196,8 +220,8 @@ func TestFUSEEngineMetaReadDir(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, "d", last)); err != nil {
 		t.Fatal(err)
 	}
-	writeEngineFile(t, root, "d/a0", []byte("late")) // sorts before the cursor: not seen
-	writeEngineFile(t, root, "d/zz", []byte("late")) // sorts after: seen
+	writeEngineFile(t, root, "d/a-0", []byte("late")) // sorts before the cursor: not seen
+	writeEngineFile(t, root, "d/zz", []byte("late"))  // sorts after: seen
 	p2, err := e.ReadDir(ctx, dir, false, 999, 0, 0, last)
 	if err != nil || !p2.EOF || len(p2.Entries) != 8 || p2.Entries[0].Name != "c" || p2.Entries[7].Name != "é" || p2.Entries[6].Name != "zz" {
 		t.Fatalf("after %q = %+v, %v", last, p2, err)
@@ -510,9 +534,11 @@ func TestHybridEngineMetaOverDoorRoutesAndConverts(t *testing.T) {
 	if a, err = f.h.Lookup(ctx, NodeRef{Ino: f.dir, RelPath: "sub"}, "child"); err != nil || a.Size != doorSize {
 		t.Fatalf("Lookup = %+v, %v", a, err)
 	}
+	f.cl.attr.Type = 2 // "." is the parent's Stat, and the parent is a directory
 	if a, err = f.h.Lookup(ctx, NodeRef{Ino: f.dir, RelPath: "sub"}, "."); err != nil || a.Size != doorSize {
-		t.Fatalf("Lookup . = %+v, %v", a, err) // the parent's Stat, over the door
+		t.Fatalf("Lookup . = %+v, %v", a, err)
 	}
+	f.cl.attr.Type = 1
 	if got := f.cl.n("lookup"); got != 1 {
 		t.Fatalf("door lookups = %d, want 1 ('.' is a Stat)", got)
 	}
@@ -824,3 +850,172 @@ func TestHybridEngineMetaLiveDoor(t *testing.T) {
 		t.Fatalf("StatFS = %+v, %v", s, err)
 	}
 }
+
+func TestFUSEEngineMetaSatMul(t *testing.T) {
+	for _, tc := range []struct{ a, b, want uint64 }{
+		{0, 5, 0}, {7, 0, 0}, {3, 4096, 12288}, {1 << 32, 1 << 31, 1 << 63},
+		{1 << 32, 1 << 32, math.MaxUint64}, {math.MaxUint64, 2, math.MaxUint64}, {math.MaxUint64, 1, math.MaxUint64},
+	} {
+		if got := satMul(tc.a, tc.b); got != tc.want {
+			t.Errorf("satMul(%d, %d) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestFUSEEngineMetaFuseCallRefusesAnEndedCtx(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var ran atomic.Bool
+	for i := 0; i < 50; i++ {
+		if _, err := fuseCall(ctx, time.Minute, func() (int, error) { ran.Store(true); return 1, nil }); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	if ran.Load() {
+		t.Fatal("fn ran on an ended ctx")
+	}
+}
+
+// ReadDir stops between entries when the engine closes or ctx ends.
+func TestFUSEEngineMetaReadDirStopsBetweenEntries(t *testing.T) {
+	m := newMetaTree(t)
+	for i := 0; i < 5; i++ {
+		writeEngineFile(t, m.root, fmt.Sprintf("many/n%d", i), nil)
+	}
+	old := fuseLstat
+	var calls atomic.Int32
+	fuseLstat = func(path string, st *unix.Stat_t) error {
+		if filepath.Base(path) != "many" && calls.Add(1) == 2 {
+			_ = m.e.Close() // the engine closes after the second entry
+		}
+		return old(path, st)
+	}
+	t.Cleanup(func() { fuseLstat = old })
+	if _, err := m.e.ReadDir(context.Background(), NodeRef{RelPath: "many"}, false, 0, 0, 0, ""); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("err = %v", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("lstat calls = %d, want 2", n)
+	}
+}
+
+// With the gate armed on a plain folder (no mount), nothing is answered from it:
+// not an attribute, not a listing, and not a phantom ENOENT either.
+func TestFUSEEngineMetaPlainFolderMountpointIsRefused(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "mnt")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e := NewFUSEEngine(root)
+	t.Cleanup(func() { _ = e.Close() })
+	writeEngineFile(t, root, "f.txt", []byte("x"))
+	if err := os.Symlink("f.txt", filepath.Join(root, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// unarmed: the engine answers, ENOENT included
+	if _, err := e.Stat(ctx, NodeRef{RelPath: "nope"}); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("unarmed missing = %v", err)
+	}
+	pin.SetFUSEIdentityPath(root)
+	t.Cleanup(func() { pin.SetFUSEIdentityPath("") })
+	gate := func(op string, err error) {
+		t.Helper()
+		if !errors.Is(err, pin.ErrFUSEIdentityGate) {
+			t.Errorf("%s = %v, want the identity gate", op, err)
+		}
+	}
+	_, err := e.Stat(ctx, NodeRef{RelPath: "f.txt"})
+	gate("Stat existing", err)
+	_, err = e.Stat(ctx, NodeRef{RelPath: "nope"})
+	gate("Stat missing", err)
+	_, err = e.Lookup(ctx, NodeRef{RelPath: ""}, "f.txt")
+	gate("Lookup existing", err)
+	_, err = e.Lookup(ctx, NodeRef{RelPath: ""}, "nope")
+	gate("Lookup missing", err)
+	_, err = e.ReadDir(ctx, NodeRef{RelPath: ""}, true, 0, 0, 0, "")
+	gate("ReadDir", err)
+	_, err = e.Readlink(ctx, NodeRef{RelPath: "ln"})
+	gate("Readlink", err)
+	_, err = e.StatFS(ctx)
+	gate("StatFS", err)
+}
+
+// A deadline that passed while ctx.Err() is still nil ends a door call: no FUSE answer.
+func TestHybridEngineMetaPastDeadlineIsNotATransportFailure(t *testing.T) {
+	f := newMFixture(t, WithMetaOverDoor(true))
+	f.cl.hClient.attrHook = func(time.Duration) (wire.Attr, error) { return wire.Attr{}, context.DeadlineExceeded }
+	ctx := lateCtx{context.Background()}
+	if a, err := f.h.Stat(ctx, f.fileRef()); !errors.Is(err, context.DeadlineExceeded) || a.Size != 0 {
+		t.Fatalf("Stat = %+v, %v", a, err)
+	}
+	f.cl.setErr(context.DeadlineExceeded)
+	for op, err := range f.runAll(ctx) {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s = %v, want the deadline, not the FUSE's answer", op, err)
+		}
+	}
+}
+
+func TestHybridEngineMetaLookupDotNeedsADirectory(t *testing.T) {
+	f := newMFixture(t, WithMetaOverDoor(true))
+	ctx := context.Background()
+	// over the door: a regular file, then a symlink
+	for _, typ := range []uint8{1, 3} {
+		f.cl.attr.Type = typ
+		if a, err := f.h.Lookup(ctx, f.fileRef(), "."); !errors.Is(err, syscall.ENOTDIR) {
+			t.Errorf("door type %d: Lookup . = %+v, %v", typ, a, err)
+		}
+	}
+	// on the FUSE (door off)
+	g := newMFixture(t)
+	for _, ref := range []NodeRef{g.fileRef(), {Ino: g.link, RelPath: "ln"}, {RelPath: "f.txt"}} {
+		if a, err := g.h.Lookup(ctx, ref, "."); !errors.Is(err, syscall.ENOTDIR) {
+			t.Errorf("FUSE %+v: Lookup . = %+v, %v", ref, a, err)
+		}
+	}
+}
+
+func TestHybridEngineMetaReadDirPlainListingHasNoAttrs(t *testing.T) {
+	f := newMFixture(t, WithMetaOverDoor(true))
+	f.cl.reply.Entries[1].Attr.Inode = 0 // the helper left it out
+	dir := NodeRef{Ino: f.dir, RelPath: "sub"}
+	p, err := f.h.ReadDir(context.Background(), dir, false, 0, 0, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range p.Entries {
+		if e.Attr != nil {
+			t.Errorf("plus=false entry %q has Attr", e.Name)
+		}
+	}
+	if !p.Entries[1].Mode.IsDir() {
+		t.Errorf("plain entry mode = %v, want the type from the wire type", p.Entries[1].Mode)
+	}
+	p, err = f.h.ReadDir(context.Background(), dir, true, 0, 0, 0, "")
+	if err != nil || p.Entries[1].Attr == nil || p.Entries[1].Attr.Ino != 8 {
+		t.Fatalf("plus entry = %+v, %v", p.Entries[1], err)
+	}
+}
+
+// Caps reads the door once, so a door that goes down mid-call cannot give a mixed answer.
+func TestHybridEngineMetaCapsSamplesTheClientOnce(t *testing.T) {
+	f := newMFixture(t, WithMetaOverDoor(true), WithControlOverDoor(true))
+	cd := &countDoor{hDoor: f.h.door.(*hDoor)}
+	f.h.door = cd
+	if c := f.h.Caps(); !c.SupportsMetaRPC || !c.SupportsControlRPC || !c.SupportsDirectPrefetch {
+		t.Fatalf("caps = %+v", c)
+	}
+	if n := cd.clients.Load(); n != 1 {
+		t.Fatalf("Caps asked the door for its client %d times, want 1", n)
+	}
+}
+
+type countDoor struct {
+	*hDoor
+	clients atomic.Int32
+}
+
+func (d *countDoor) Client() hybridClient { d.clients.Add(1); return d.hDoor.Client() }

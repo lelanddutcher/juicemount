@@ -2,7 +2,10 @@ package nfs
 
 import (
 	"context"
+	"errors"
 	"io/fs"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,11 +19,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// MetaEngine is the metadata side of engine-direct step 4 (Issue #120):
-// Stat, Lookup, ReadDir, Readlink and StatFS with no handler-side FUSE call
-// when the engine speaks them over RPC (EngineCaps.SupportsMetaRPC). Every
-// method refuses a synthetic inode with EINVAL, answers os.ErrClosed after
-// Close, and answers ESTALE when a path now names another inode than ref.Ino.
+// MetaEngine is the metadata side of engine-direct step 4 (Issue #120), over
+// RPC when EngineCaps.SupportsMetaRPC. Every method refuses a synthetic inode
+// with EINVAL, answers os.ErrClosed after Close, and ESTALE when a path now
+// names another inode than ref.Ino.
 type MetaEngine interface {
 	Stat(ctx context.Context, ref NodeRef) (EngineMetaAttr, error)
 	Lookup(ctx context.Context, parent NodeRef, name string) (EngineMetaAttr, error)
@@ -29,10 +31,7 @@ type MetaEngine interface {
 	StatFS(ctx context.Context) (EngineStatFS, error)
 }
 
-var (
-	_ MetaEngine = (*FUSEEngine)(nil)
-	_ MetaEngine = (*HybridEngine)(nil)
-)
+var _, _ MetaEngine = (*FUSEEngine)(nil), (*HybridEngine)(nil)
 
 // EngineMetaAttr is EngineAttr plus the owner, link count and more times.
 type EngineMetaAttr struct {
@@ -68,6 +67,10 @@ var fuseLstat = unix.Lstat // tests wedge it
 // fuseCall runs fn off the caller's goroutine, bounded by ctx and d: a wedged
 // mount cannot hang its caller (fn finishes in the background).
 func fuseCall[T any](ctx context.Context, d time.Duration, fn func() (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil { // an ended ctx starts no call
+		return zero, err
+	}
 	type result struct {
 		v   T
 		err error
@@ -76,7 +79,6 @@ func fuseCall[T any](ctx context.Context, d time.Duration, fn func() (T, error))
 	go func() { v, err := fn(); ch <- result{v, err} }()
 	t := time.NewTimer(d)
 	defer t.Stop()
-	var zero T
 	select {
 	case r := <-ch:
 		return r.v, r.err
@@ -97,6 +99,11 @@ func (e *FUSEEngine) lstatMeta(ctx context.Context, full string) (EngineMetaAttr
 		return st, err
 	})
 	if err != nil {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) { // a plain folder in place of the mount says this: no answer
+			if gerr := e.rootGate(ctx); gerr != nil {
+				err = gerr
+			}
+		}
 		return EngineMetaAttr{}, err
 	}
 	a := EngineMetaAttr{
@@ -109,6 +116,19 @@ func (e *FUSEEngine) lstatMeta(ctx context.Context, full string) (EngineMetaAttr
 		return EngineMetaAttr{}, err
 	}
 	return a, nil
+}
+
+// rootGate refuses a plain folder that stands in for a missing mount.
+func (e *FUSEEngine) rootGate(ctx context.Context) error {
+	dev, err := fuseCall(ctx, fuseStatTimeout(), func() (uint64, error) {
+		var st unix.Stat_t
+		err := unix.Stat(e.root, &st)
+		return uint64(st.Dev), err //nolint:unconvert // int32 on Darwin
+	})
+	if err != nil {
+		return err
+	}
+	return pin.FUSEIdentityCheckDev(dev)
 }
 
 // metaTarget checks the engine and ref and maps ref under the mount.
@@ -152,17 +172,15 @@ func (e *FUSEEngine) Lookup(ctx context.Context, parent NodeRef, name string) (E
 	if name != "." && !validMetaName(name) {
 		return EngineMetaAttr{}, syscall.EINVAL
 	}
-	if parent.Ino != 0 || name == "." {
-		pa, _, err := e.statRef(ctx, parent)
-		if err != nil {
-			return EngineMetaAttr{}, err
-		}
-		if name == "." {
-			return pa, nil
-		}
-		if !pa.Mode.IsDir() {
-			return EngineMetaAttr{}, syscall.ENOTDIR
-		}
+	pa, _, err := e.statRef(ctx, parent) // lstat: a symlink parent is no directory
+	if err != nil {
+		return EngineMetaAttr{}, err
+	}
+	if !pa.Mode.IsDir() {
+		return EngineMetaAttr{}, syscall.ENOTDIR
+	}
+	if name == "." {
+		return pa, nil
 	}
 	return e.lstatMeta(ctx, filepath.Join(full, name))
 }
@@ -191,6 +209,7 @@ func (e *FUSEEngine) ReadDir(ctx context.Context, dir NodeRef, plus bool, offset
 		return EngineReadDirPage{}, err
 	}
 	slices.Sort(names)
+	names = slices.Compact(names)
 	start := len(names)
 	if afterName != "" {
 		start = sort.Search(len(names), func(i int) bool { return names[i] > afterName })
@@ -203,6 +222,9 @@ func (e *FUSEEngine) ReadDir(ctx context.Context, dir NodeRef, plus bool, offset
 	page := EngineReadDirPage{}
 	i := start
 	for ; i < len(names) && len(page.Entries) < int(maxEntries); i++ {
+		if err := e.live(ctx); err != nil {
+			return EngineReadDirPage{}, err
+		}
 		a, err := e.lstatMeta(ctx, filepath.Join(full, names[i]))
 		if err == syscall.ENOENT {
 			continue
@@ -237,28 +259,32 @@ func (e *FUSEEngine) StatFS(ctx context.Context) (EngineStatFS, error) {
 	if err := e.live(ctx); err != nil {
 		return EngineStatFS{}, err
 	}
+	if err := e.rootGate(ctx); err != nil {
+		return EngineStatFS{}, err
+	}
 	return fuseCall(ctx, fuseStatTimeout(), func() (EngineStatFS, error) {
-		var rst unix.Stat_t
-		if err := unix.Stat(e.root, &rst); err != nil {
-			return EngineStatFS{}, err
-		}
-		if err := pin.FUSEIdentityCheckDev(uint64(rst.Dev)); err != nil { //nolint:unconvert // int32 on Darwin
-			return EngineStatFS{}, err
-		}
 		var st unix.Statfs_t
 		if err := unix.Statfs(e.root, &st); err != nil {
 			return EngineStatFS{}, err
 		}
-		bs := uint64(st.Bsize)                                                                                      //nolint:unconvert // int64 or uint32
-		out := EngineStatFS{Total: uint64(st.Blocks) * bs, Avail: uint64(st.Bavail) * bs, IAvail: uint64(st.Ffree)} //nolint:unconvert
-		if st.Files >= st.Ffree {
-			out.IUsed = uint64(st.Files - st.Ffree) //nolint:unconvert
+		var bs uint64
+		if st.Bsize > 0 {
+			bs = uint64(st.Bsize) //nolint:unconvert // int64 or uint32
 		}
+		out := EngineStatFS{Total: satMul(uint64(st.Blocks), bs), Avail: satMul(uint64(st.Bavail), bs), IAvail: uint64(st.Ffree)} //nolint:unconvert
+		out.IUsed = uint64(st.Files - min(st.Files, st.Ffree))                                                                    //nolint:unconvert
 		return out, nil
 	})
 }
 
-// ---- HybridEngine ------------------------------------------------------
+// satMul is a*b, or MaxUint64 when that overflows.
+func satMul(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	if hi != 0 {
+		return math.MaxUint64
+	}
+	return lo
+}
 
 // wireTypeToFileMode maps a wire type to the type bits of an fs.FileMode.
 func wireTypeToFileMode(t uint8) fs.FileMode {
@@ -273,11 +299,16 @@ func wireAttrToEngineMetaAttr(a wire.Attr) EngineMetaAttr {
 		Atime: time.Unix(0, a.Atime), Ctime: time.Unix(0, a.Ctime)}
 }
 
-// metaFail ends a door call: a helper answer or an ended ctx is returned as it
-// is; false means a door that is down or unreachable, so the FUSE answers.
-func metaFail(ctx context.Context, err error) (error, bool) {
-	out, done := answered(ctx, err)
-	return mapErr(out), done
+// metaEnd is the error that ends a failed door call: a helper answer or an
+// ended ctx. nil means a door that is down or unreachable, so the FUSE answers.
+func metaEnd(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) { // a deadline can pass before ctx.Err() shows it
+		return err
+	}
+	if out, done := answered(ctx, err); done {
+		return mapErr(out)
+	}
+	return nil
 }
 
 func (e *HybridEngine) Stat(ctx context.Context, ref NodeRef) (EngineMetaAttr, error) {
@@ -289,7 +320,7 @@ func (e *HybridEngine) Stat(ctx context.Context, ref NodeRef) (EngineMetaAttr, e
 		if err == nil {
 			return wireAttrToEngineMetaAttr(a), nil
 		}
-		if out, done := metaFail(ctx, err); done {
+		if out := metaEnd(ctx, err); out != nil {
 			return EngineMetaAttr{}, out
 		}
 	}
@@ -301,7 +332,11 @@ func (e *HybridEngine) Lookup(ctx context.Context, parent NodeRef, name string) 
 		return EngineMetaAttr{}, err
 	}
 	if name == "." {
-		return e.Stat(ctx, parent)
+		a, err := e.Stat(ctx, parent)
+		if err == nil && !a.Mode.IsDir() {
+			err = syscall.ENOTDIR
+		}
+		return a, err
 	}
 	if !validMetaName(name) {
 		return EngineMetaAttr{}, syscall.EINVAL
@@ -311,7 +346,7 @@ func (e *HybridEngine) Lookup(ctx context.Context, parent NodeRef, name string) 
 		if err == nil {
 			return wireAttrToEngineMetaAttr(a), nil
 		}
-		if out, done := metaFail(ctx, err); done {
+		if out := metaEnd(ctx, err); out != nil {
 			return EngineMetaAttr{}, out
 		}
 	}
@@ -323,24 +358,23 @@ func (e *HybridEngine) ReadDir(ctx context.Context, dir NodeRef, plus bool, offs
 		return EngineReadDirPage{}, err
 	}
 	if cl := e.metaClient(); cl != nil && dir.Ino != 0 {
-		var after []byte
-		if afterName != "" {
-			after = []byte(afterName)
-		}
-		r, err := cl.ReadDir(ctx, dir.Ino, plus, offset, maxEntries, cookieVerf, after)
+		r, err := cl.ReadDir(ctx, dir.Ino, plus, offset, maxEntries, cookieVerf, []byte(afterName)) // "" is omitted on the wire
 		if err == nil {
 			page := EngineReadDirPage{Entries: make([]EngineDirEntry, len(r.Entries)), NextOffset: r.NextOffset, CookieVerf: r.CookieVerf, EOF: r.EOF}
 			for i, ent := range r.Entries {
 				d := EngineDirEntry{Name: string(ent.Name), Ino: ent.Ino, Mode: wireTypeToFileMode(ent.Type)}
-				if ent.Attr != nil {
+				if plus && ent.Attr != nil {
 					a := wireAttrToEngineMetaAttr(*ent.Attr)
+					if a.Ino == 0 {
+						a.Ino = ent.Ino
+					}
 					d.Mode, d.Attr = a.Mode, &a
 				}
 				page.Entries[i] = d
 			}
 			return page, nil
 		}
-		if out, done := metaFail(ctx, err); done {
+		if out := metaEnd(ctx, err); out != nil {
 			return EngineReadDirPage{}, out
 		}
 	}
@@ -356,7 +390,7 @@ func (e *HybridEngine) Readlink(ctx context.Context, ref NodeRef) (string, error
 		if err == nil {
 			return target, nil
 		}
-		if out, done := metaFail(ctx, err); done {
+		if out := metaEnd(ctx, err); out != nil {
 			return "", out
 		}
 	}
@@ -372,7 +406,7 @@ func (e *HybridEngine) StatFS(ctx context.Context) (EngineStatFS, error) {
 		if err == nil {
 			return EngineStatFS{Total: r.Total, Avail: r.Avail, IUsed: r.IUsed, IAvail: r.IAvail}, nil
 		}
-		if out, done := metaFail(ctx, err); done {
+		if out := metaEnd(ctx, err); out != nil {
 			return EngineStatFS{}, out
 		}
 	}
