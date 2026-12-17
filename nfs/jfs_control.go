@@ -36,6 +36,10 @@ var errControlUnsupported = errors.New("juicefs control: folder inode messages n
 // per process and control file, so one message per file runs at a time.
 type jfsControl struct {
 	root string
+	// eng routes write control messages through the storage engine when it
+	// supports writes. The nil value preserves the .control implementation.
+	engMu sync.RWMutex
+	eng   Engine
 	// file is the control file in root: ".control", or the lane (below).
 	file string
 	mu   sync.Mutex
@@ -56,6 +60,26 @@ type jfsControl struct {
 
 func newJFSControl(root string) *jfsControl {
 	return &jfsControl{root: root, file: ".control", replyTimeout: 60 * time.Second}
+}
+
+func (c *jfsControl) engineWrites() bool {
+	e := c.engine()
+	return e != nil && e.Caps().SupportsWriteRPC
+}
+
+func (c *jfsControl) engine() Engine {
+	if c == nil {
+		return nil
+	}
+	c.engMu.RLock()
+	defer c.engMu.RUnlock()
+	return c.eng
+}
+
+func (c *jfsControl) setEngine(e Engine) {
+	c.engMu.Lock()
+	c.eng = e
+	c.engMu.Unlock()
 }
 
 // jfsControlLaneFile is the second control file of the bundled juicefs
@@ -94,6 +118,14 @@ func (c *jfsControl) exchangeUntil(msg []byte, maxLen int, want func([]byte) int
 // message number, so a slow message's effect on the drainer, pins and the
 // link follower shows (review M1 of #97).
 func (c *jfsControl) exchangeUntilTimed(msg []byte, maxLen int, want func([]byte) int, timeout time.Duration) ([]byte, time.Duration, time.Duration, error) {
+	if e := c.engine(); e != nil && e.Caps().SupportsWriteRPC {
+		class := ControlMeta
+		if len(msg) >= 4 && binary.BigEndian.Uint32(msg[:4]) == jfsMsgCreateFiles {
+			// ControlBulk selection is made by Engine.Control from the opcode.
+			class = ControlMeta
+		}
+		return engineControl{e: e, class: class}.exchangeUntilTimed(msg, maxLen, want, timeout)
+	}
 	if c.fallback != nil && c.laneMissing.Load() {
 		return c.fallback.exchangeUntilTimed(msg, maxLen, want, timeout)
 	}
@@ -145,6 +177,9 @@ func (c *jfsControl) exchangeOwn(msg []byte, maxLen int, want func([]byte) int, 
 // controlFileReachable reports whether the control file exists in the
 // mount. Tests that replace the exchange count it as reachable.
 func (c *jfsControl) controlFileReachable() bool {
+	if e := c.engine(); e != nil && e.Caps().SupportsWriteRPC {
+		return e.Caps().SupportsControlRPC
+	}
 	if c.testReachable != nil {
 		return c.testReachable()
 	}

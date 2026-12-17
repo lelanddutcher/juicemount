@@ -413,11 +413,20 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 	// One control client per mount (sharedJFSControl): macOS juicefs keeps
 	// one control handle per process, so messages must not interleave. The
 	// direct publisher sends each file with a number from the same pool.
-	if (spooledMkdirEnabled() || drainDirectEnabled()) && cfg.FuseRoot != "" {
-		d.dirInodes = newDirInodePool(sharedJFSControl(cfg.FuseRoot))
+	engineRoute := d.nsRoute()
+	if (spooledMkdirEnabled() || drainDirectEnabled()) && (cfg.FuseRoot != "" || engineRoute.we != nil) {
+		ctl := sharedJFSControl(cfg.FuseRoot)
+		if d.ns != nil {
+			ctl.setEngine(d.ns.engine)
+		}
+		d.dirInodes = newDirInodePool(ctl)
 	}
-	if drainDirectEnabled() && cfg.FuseRoot != "" {
-		d.direct = newDirectPublisher(sharedJFSControl(cfg.FuseRoot))
+	if drainDirectEnabled() && (cfg.FuseRoot != "" || engineRoute.we != nil) {
+		ctl := sharedJFSControl(cfg.FuseRoot)
+		if d.ns != nil {
+			ctl.setEngine(d.ns.engine)
+		}
+		d.direct = newDirectPublisher(ctl)
 	}
 	// H-8B: every new spool row records the base identity of the file it
 	// replaces. The drainer owns the FUSE root, so it supplies the probe.
@@ -511,7 +520,8 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 		// wedged mount never answers, so it runs aside and Stop waits for it
 		// at most 2 s; it is skipped when the mount check already fails.
 		d.dirInodes.close()
-		if pin.FUSEIdentityOK() {
+		rt := d.nsRoute()
+		if rt.active() || pin.FUSEIdentityOK() {
 			released := make(chan struct{})
 			go func() {
 				defer close(released)
@@ -752,7 +762,8 @@ func (d *Drainer) dispatchLoop() {
 		// seconds and resume draining promptly. Online, the wake signal drives
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
-		if pin.IsOffline() || !pin.FUSEIdentityOK() || symlinkCheckNeeded || dirsRemaining {
+		rt := d.nsRoute()
+		if pin.IsOffline() || (!rt.active() && !pin.FUSEIdentityOK()) || symlinkCheckNeeded || dirsRemaining {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -787,17 +798,20 @@ func (d *Drainer) dispatchLoop() {
 		// 2026-07-01 174GB stranded-writes incident. Park exactly like
 		// offline: the spool is the durable safe place; drains resume (with
 		// the reconnect requeue below) the moment the mount is real again.
-		if ok, reason := pin.FUSEIdentityState(); !ok {
-			// Lever 1: flush before parking (see the offline branch).
-			d.flushBatch()
-			if !identityParked {
-				log.Printf("drainer: PARKED — FUSE identity gate failed (%s); writes stay in the spool until the mount is real", reason)
-				identityParked = true
+		if ok, reason := rt.active(), ""; !ok {
+			ok, reason = pin.FUSEIdentityState()
+			if !ok {
+				// Lever 1: flush before parking (see the offline branch).
+				d.flushBatch()
+				if !identityParked {
+					log.Printf("drainer: PARKED — FUSE identity gate failed (%s); writes stay in the spool until the mount is real", reason)
+					identityParked = true
+				}
+				d.noteIdentityPause(reason)
+				wasOffline = true
+				symlinkCheckNeeded = true
+				continue
 			}
-			d.noteIdentityPause(reason)
-			wasOffline = true
-			symlinkCheckNeeded = true
-			continue
 		}
 		if identityParked {
 			log.Printf("drainer: FUSE identity restored — resuming drains")
@@ -846,6 +860,10 @@ func (d *Drainer) dispatchLoop() {
 			// the outer loop re-evaluates and parks. In-flight workers finish
 			// or fail-transient (treated as an offline pause, not a per-file
 			// failure — see failTransient).
+			rt = d.nsRoute()
+			// File publication still uses the FUSE-backed stage/in-place
+			// publisher in this slice. Keep its identity gate even when the
+			// namespace route is active; PR 0c-2b-2 routes those handles.
 			if pin.IsOffline() || !pin.FUSEIdentityOK() {
 				break
 			}
@@ -861,6 +879,7 @@ func (d *Drainer) dispatchLoop() {
 			dispatched := 0
 			var laneFull *metadata.SpoolRow
 			for _, row := range rows {
+				rt = d.nsRoute()
 				if pin.IsOffline() || !pin.FUSEIdentityOK() {
 					break
 				}
@@ -1025,6 +1044,11 @@ func (d *Drainer) materializePendingSymlinks() bool {
 // send unblocking and the goroutine actually executing Add. Stop would
 // then return prematurely with workers still mid-drain.
 func (d *Drainer) dispatchRow(row *metadata.SpoolRow) bool {
+	// The staged and in-place file publisher still writes through FUSE. Do not
+	// claim a file on an engine-only mount until PR 0c-2b-2 routes that path.
+	if pin.IsOffline() || !pin.FUSEIdentityOK() {
+		return true
+	}
 	// The inclusive list is valid only while no lease client is wired. Sample
 	// the current client again at claim time; a newly installed client keeps
 	// the ordinary wait guard. The worker checks the live lease gate again
@@ -1500,6 +1524,7 @@ func (d *Drainer) drainOneWithWait(row *metadata.SpoolRow, laneWait time.Duratio
 var pendingLaneWait sync.Map
 
 func (d *Drainer) drainOne(row *metadata.SpoolRow) {
+	rt := d.nsRoute()
 	if d.onDrainCommit == nil && (d.batch == nil || d.onBatchDrainComplete == nil) {
 		d.holdCompletion(row, errors.New("exact-size completion hook not wired"))
 		return
@@ -1547,7 +1572,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 		return
 	}
 	dest := filepath.Join(d.fuseRoot, row.NFSPath)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	if err := d.nsMkdirAll(rt, filepath.Dir(row.NFSPath), 0o755); err != nil {
 		d.failTransient(row, fmt.Errorf("mkdir parent: %w", err))
 		return
 	}
@@ -1592,7 +1617,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// deriv_clobber_guard.go —
 	// on 2026-08-11 this was 14 uploads that would each have replaced a
 	// full-resolution farm waveform with a 2,000-pixel preview.
-	if cerr := checkDerivClobber(row.NFSPath, dest, row.SpoolFile, row.Size); cerr != nil {
+	if cerr := d.checkDerivClobberRoute(rt, row.NFSPath, dest, row.SpoolFile, row.Size); cerr != nil {
 		d.failPermanent(row, cerr.Error())
 		return
 	}
@@ -1602,7 +1627,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// write permission on the file, which we do not have on a root-owned 0644
 	// blob even though we own the directory. The drain then takes the new-name
 	// path below.
-	if err := prepareDerivOverwrite(row.NFSPath, dest); err != nil {
+	if err := d.prepareDerivOverwriteRoute(rt, row.NFSPath, dest); err != nil {
 		d.failTransient(row, err)
 		return
 	}
@@ -1629,12 +1654,12 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 		if mtime.IsZero() {
 			mtime = time.Now()
 		}
-		d.finishPublished(row, dest, tgt.adoptIno, tgt.adoptDev, mtime, data, ph)
+		d.finishPublished(rt, row, dest, tgt.adoptIno, tgt.adoptDev, mtime, data, ph)
 		return
 	}
 	if tgt.direct {
 		// A small file under a free name: published whole, no stage.
-		if d.drainDirect(row, src, dest, spoolMtime, tainted, ph) {
+		if d.drainDirect(rt, row, src, dest, spoolMtime, tainted, ph) {
 			return
 		}
 		instance, _ := d.instanceID()
@@ -1810,7 +1835,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// healthy mount is cheap; on a wedged one it can block — same hazard
 	// class as the at-rest re-read above (drainer worker, not the hot path).
 	if destDevValid {
-		if fi, statErr := os.Stat(d.fuseRoot); statErr == nil {
+		if fi, statErr := d.nsRootStat(rt); statErr == nil {
 			if sys, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(sys.Dev) != destDev {
 				tgt.abandon()
 				d.failTransient(row, fmt.Errorf("dest device %d != current mount device %d (remount raced the copy): %w",
@@ -1847,7 +1872,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	}
 	if !spoolMtime.IsZero() {
 		markOwn(spoolMtime)
-		if err := os.Chtimes(tgt.path, spoolMtime, spoolMtime); err != nil {
+		if err := d.nsChtimes(rt, tgt.path, spoolMtime, spoolMtime); err != nil {
 			log.Printf("drain: preserve client mtime failed (non-fatal) path=%s: %v", row.NFSPath, err)
 		} else {
 			// Metadata and Redis events store whole Unix seconds, so this is the
@@ -1860,7 +1885,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 		// Rare fallback only: avoid adding a FUSE GETATTR to every successful
 		// drain. If Chtimes failed (or no source timestamp existed), sample the
 		// backend inode so the mirror still agrees with the next reconcile.
-		if fi, statErr := os.Stat(tgt.path); statErr == nil {
+		if fi, statErr := d.nsStat(rt, tgt.path, true); statErr == nil {
 			drainedMtime = time.Unix(fi.ModTime().Unix(), 0)
 			markOwn(fi.ModTime()) // known only after the fact
 		}

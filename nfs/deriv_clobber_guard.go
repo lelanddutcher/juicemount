@@ -139,10 +139,20 @@ func (e *errDerivClobber) Error() string {
 // only. Our own blob does not need this (we can already write it), and nothing
 // outside the tree is touched.
 func prepareDerivOverwrite(nfsPath, dest string) error {
+	return prepareDerivOverwriteWith(nfsPath, dest, os.Lstat, os.Remove)
+}
+
+func (d *Drainer) prepareDerivOverwriteRoute(rt drainRoute, nfsPath, dest string) error {
+	return prepareDerivOverwriteWith(nfsPath, dest, func(name string) (os.FileInfo, error) {
+		return d.nsStat(rt, name, false)
+	}, func(name string) error { return d.nsUnlink(rt, name) })
+}
+
+func prepareDerivOverwriteWith(nfsPath, dest string, lstat func(string) (os.FileInfo, error), remove func(string) error) error {
 	if !isDerivativeBlobPath(nfsPath) {
 		return nil
 	}
-	fi, err := os.Lstat(dest)
+	fi, err := lstat(dest)
 	if err != nil || fi.IsDir() {
 		return nil
 	}
@@ -150,7 +160,7 @@ func prepareDerivOverwrite(nfsPath, dest string) error {
 	if !ok || int(st.Uid) == derivClobberEUID() {
 		return nil
 	}
-	if err := os.Remove(dest); err != nil {
+	if err := remove(dest); err != nil {
 		return fmt.Errorf("clearing %s for an approved overwrite: %w", nfsPath, err)
 	}
 	return nil
@@ -166,10 +176,20 @@ func prepareDerivOverwrite(nfsPath, dest string) error {
 // exists to stop a known, measured data downgrade, not to become a new way for
 // drains to fail on a filesystem that reports ownership differently.
 func checkDerivClobber(nfsPath, dest, incomingPath string, incomingSize int64) error {
+	return checkDerivClobberWith(nfsPath, dest, incomingPath, incomingSize, os.Lstat)
+}
+
+func (d *Drainer) checkDerivClobberRoute(rt drainRoute, nfsPath, dest, incomingPath string, incomingSize int64) error {
+	return checkDerivClobberWith(nfsPath, dest, incomingPath, incomingSize, func(name string) (os.FileInfo, error) {
+		return d.nsStat(rt, name, false)
+	})
+}
+
+func checkDerivClobberWith(nfsPath, dest, incomingPath string, incomingSize int64, lstat func(string) (os.FileInfo, error)) error {
 	if !isDerivativeBlobPath(nfsPath) {
 		return nil
 	}
-	fi, err := os.Lstat(dest)
+	fi, err := lstat(dest)
 	if err != nil {
 		return nil // does not exist (the normal case) or unreadable — let the write proceed
 	}

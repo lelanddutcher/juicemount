@@ -386,7 +386,7 @@ func (p *dirInodePool) startRefillLocked() chan struct{} {
 	if p.refilling != nil {
 		return p.refilling
 	}
-	if time.Now().Before(p.retryAt) || pin.IsOffline() || !pin.FUSEIdentityOK() {
+	if time.Now().Before(p.retryAt) || pin.IsOffline() || (!p.ctl.engineWrites() && !pin.FUSEIdentityOK()) {
 		return nil
 	}
 	done := make(chan struct{})
@@ -687,7 +687,8 @@ func hasAncestorIn(set map[string]bool, p string) bool {
 // materializeDir creates one pending folder. It returns false when the row
 // must stay for a later attempt.
 func (d *Drainer) materializeDir(p metadata.PendingDir) bool {
-	if pin.IsOffline() || !pin.FUSEIdentityOK() {
+	rt := d.nsRoute()
+	if pin.IsOffline() || (!rt.active() && !pin.FUSEIdentityOK()) {
 		return false
 	}
 	if leases := d.ProjectLeases(); leases != nil {
@@ -706,7 +707,7 @@ func (d *Drainer) materializeDir(p metadata.PendingDir) bool {
 			return false // a client operation owns the name; next round
 		}
 	}
-	err := d.materializeDirOwned(p, op)
+	err := d.materializeDirOwned(rt, p, op)
 	if op != nil {
 		op.finish(nil)
 	}
@@ -767,7 +768,7 @@ func (l *dirCreateLocks) lock(p string) func() {
 }
 
 // materializeDirOwned runs while the caller owns p.Path in the namespace.
-func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperation) error {
+func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *namespaceOperation) error {
 	defer d.dirCreate.lock(p.Path)()
 	cur, ok := d.spool.pendingDir(p.Path)
 	if !ok || cur.ID != p.ID {
@@ -783,7 +784,6 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 			mode = e.Mode.Perm()
 		}
 	}
-	rt := d.nsRoute() // once per folder
 	name := path.Base(p.Path)
 	err := error(syscall.ESRCH)
 	if !syntheticInode(p.Inode) && d.dirInodes != nil {
@@ -931,6 +931,7 @@ func (d *Drainer) parentInodeFromMount(rt drainRoute, parent string) (uint64, er
 // namespace, which covers its ancestors. It is for an operation that must
 // find the folder on the volume, such as a rename into it.
 func (d *Drainer) materializeChainOwned(p string, includeSelf bool) error {
+	rt := d.nsRoute()
 	var pending []metadata.PendingDir // outermost first
 	start := path.Dir(p)
 	if includeSelf {
@@ -949,7 +950,7 @@ func (d *Drainer) materializeChainOwned(p string, includeSelf bool) error {
 	if pin.IsOffline() {
 		return errPendingChainOffline
 	}
-	if !pin.FUSEIdentityOK() {
+	if !rt.active() && !pin.FUSEIdentityOK() {
 		return pin.ErrFUSEIdentityGate
 	}
 	if leases := d.ProjectLeases(); leases != nil {
@@ -960,7 +961,7 @@ func (d *Drainer) materializeChainOwned(p string, includeSelf bool) error {
 		}
 	}
 	for _, row := range pending {
-		if err := d.materializeDirOwned(row, nil); err != nil {
+		if err := d.materializeDirOwned(rt, row, nil); err != nil {
 			if errors.Is(err, errPendingDirIsFile) {
 				d.spool.SignalReady() // the drainer renames it to a conflict name
 			}

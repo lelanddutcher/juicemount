@@ -236,24 +236,35 @@ const directInodeWait = 2 * time.Second
 // changed nothing, when juicefs refused the file for a reason the stage path
 // handles (no support, an ACL parent, a reserved name): the caller then drains
 // it through a stage. Otherwise it disposed of the row.
-func (d *Drainer) drainDirect(row *metadata.SpoolRow, src *os.File, dest string, spoolMtime time.Time, tainted bool, ph *drainPhases) bool {
+func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.File, dest string, spoolMtime time.Time, tainted bool, ph *drainPhases) bool {
 	data, sum, ok := d.directReadSpool(row, src)
 	if !ok {
 		return true
 	}
-	var pst unix.Stat_t
-	if err := unix.Stat(filepath.Dir(dest), &pst); err != nil {
+	parentPath := filepath.Dir(row.NFSPath)
+	if !rt.active() {
+		parentPath = filepath.Dir(dest)
+	}
+	parentInfo, err := d.nsStat(rt, parentPath, true)
+	if err != nil {
 		d.failTransient(row, fmt.Errorf("stat parent: %w", err))
 		return true
 	}
-	if pst.Mode&unix.S_IFMT != unix.S_IFDIR {
+	if !parentInfo.IsDir() {
 		d.failTransient(row, fmt.Errorf("parent of %q is not a folder", row.NFSPath))
 		return true
 	}
-	dev := uint64(pst.Dev) //nolint:unconvert // int32 on Darwin
-	if err := pin.FUSEIdentityCheckDev(dev); err != nil {
-		d.failTransient(row, err)
+	pst, ok := parentInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		d.failTransient(row, syscall.EIO)
 		return true
+	}
+	dev := uint64(pst.Dev) //nolint:unconvert // int32 on Darwin
+	if !rt.active() {
+		if err := pin.FUSEIdentityCheckDev(dev); err != nil {
+			d.failTransient(row, err)
+			return true
+		}
 	}
 	mode := d.directMode(row)
 	mtime := spoolMtime
@@ -311,7 +322,7 @@ func (d *Drainer) drainDirect(row *metadata.SpoolRow, src *os.File, dest string,
 		d.failTransient(row, fmt.Errorf("direct publish: an earlier send of %q is still running: %w", row.NFSPath, res.err))
 		return true
 	case res.refused && errors.Is(res.err, syscall.EEXIST):
-		if ino, own := d.directOwnAtName(dest, file.preIno); own {
+		if ino, own := d.directOwnAtName(rt, dest, file.preIno); own {
 			res.ino = ino // our own earlier send committed
 			break
 		}
@@ -344,12 +355,12 @@ func (d *Drainer) drainDirect(row *metadata.SpoolRow, src *os.File, dest string,
 		if op != nil {
 			op.mutated = true
 		}
-		if ino, own := d.directOwnAtName(dest, file.preIno); own {
+		if ino, own := d.directOwnAtName(rt, dest, file.preIno); own {
 			res.ino = ino
 			break
 		}
 		if file.preIno == 0 {
-			if ino, same := directAdoptIdentical(dest, row.Size, sum[:]); same {
+			if ino, same := d.directAdoptIdenticalRoute(rt, dest, row.Size, sum[:]); same {
 				jmlog.Info("drain: direct publish had no clear answer; the name holds exactly these bytes, adopting it",
 					"path", row.NFSPath, "error", res.err.Error())
 				res.ino = ino
@@ -375,7 +386,7 @@ func (d *Drainer) drainDirect(row *metadata.SpoolRow, src *os.File, dest string,
 		}
 	}
 	finish()
-	d.finishPublished(row, dest, res.ino, dev, mtime, data, ph)
+	d.finishPublished(rt, row, dest, res.ino, dev, mtime, data, ph)
 	return true
 }
 
@@ -406,15 +417,16 @@ func (d *Drainer) directReadSpool(row *metadata.SpoolRow, src *os.File) ([]byte,
 
 // directOwnAtName reports whether dest is a regular file with inode ino (the
 // number this row recorded before sending): our own file.
-func (d *Drainer) directOwnAtName(dest string, ino uint64) (uint64, bool) {
+func (d *Drainer) directOwnAtName(rt drainRoute, rel string, ino uint64) (uint64, bool) {
 	if ino == 0 {
 		return 0, false
 	}
-	var st unix.Stat_t
-	if err := unix.Lstat(dest, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || uint64(st.Ino) != ino {
+	fi, err := d.nsStat(rt, rel, false)
+	if err != nil || !fi.Mode().IsRegular() {
 		return 0, false
 	}
-	return ino, true
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ino, ok && uint64(st.Ino) == ino
 }
 
 // directNegativeCache is how long the kernel may answer ENOENT for a name the
@@ -444,12 +456,12 @@ func directNegativeCache() time.Duration {
 // entry answers ENOENT until it expires; juicefs said the file exists, so
 // wait it out instead of failing the drain (which would resend and, before the
 // reserved number, make a conflict copy of our own file).
-func (d *Drainer) openPublished(dest string) (*os.File, error) {
+func (d *Drainer) openPublished(rt drainRoute, rel string) (drainReadFile, error) {
 	deadline := time.Now().Add(directNegativeCache())
 	wait := 100 * time.Millisecond
 	waited := false
 	for {
-		f, err := os.OpenFile(dest, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		f, err := d.nsOpenRead(rt, rel)
 		if err == nil || !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
 			if waited && err == nil {
 				d.metrics.DirectOpenWaits.Add(1)
@@ -467,10 +479,10 @@ func (d *Drainer) openPublished(dest string) (*os.File, error) {
 // finishPublished completes a row whose bytes the name dest holds as inode
 // ino (published by this drain, or recognised as its own): the same checks
 // and completion as the stage path after its rename.
-func (d *Drainer) finishPublished(row *metadata.SpoolRow, dest string, ino, dev uint64, mtime time.Time, data []byte, ph *drainPhases) {
+func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest string, ino, dev uint64, mtime time.Time, data []byte, ph *drainPhases) {
 	// The completion keeps a descriptor of the published file (its identity,
 	// the effects' chmod).
-	f, err := d.openPublished(dest)
+	f, err := d.openPublished(rt, dest)
 	if err != nil {
 		d.failTransient(row, fmt.Errorf("open published file: %w", err))
 		return
@@ -486,6 +498,36 @@ func (d *Drainer) finishPublished(row *metadata.SpoolRow, dest string, ino, dev 
 		d.failTransient(row, fmt.Errorf("stat published file: %w", err))
 		return
 	}
+	if _, ok := f.(*os.File); !ok {
+		// HybridEngine may read over its door while this slice still needs a
+		// retained FUSE descriptor for acknowledged completion effects.
+		if rt.eng == nil || !rt.eng.Caps().UsesFUSE {
+			_ = f.Close()
+			d.holdCompletion(row, errors.New("direct engine drain completion requires the publisher handle refactor"))
+			return
+		}
+		fd, openErr := os.OpenFile(dest, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		if openErr != nil {
+			d.failTransient(row, fmt.Errorf("retain hybrid published file: %w", openErr))
+			return
+		}
+		if gateErr := pin.FUSEIdentityCheckFD(fd.Fd()); gateErr != nil {
+			_ = fd.Close()
+			_ = f.Close()
+			d.failTransient(row, gateErr)
+			return
+		}
+		fuseInfo, statErr := fd.Stat()
+		if statErr != nil || fuseInfo.Size() != ofi.Size() || !fuseInfo.Mode().IsRegular() {
+			_ = fd.Close()
+			_ = f.Close()
+			d.failTransient(row, errors.Join(errors.New("hybrid published file changed before retention"), statErr))
+			return
+		}
+		_ = f.Close()
+		f = fd
+		ofi = fuseInfo
+	}
 	st, ok := ofi.Sys().(*syscall.Stat_t)
 	if !ok || uint64(st.Ino) != ino || uint64(st.Dev) != dev || !ofi.Mode().IsRegular() || ofi.Size() != row.Size { //nolint:unconvert // int32 on Darwin
 		// The identities, so a field run tells a stale kernel entry, a
@@ -500,9 +542,11 @@ func (d *Drainer) finishPublished(row *metadata.SpoolRow, dest string, ino, dev 
 		d.failTransient(row, fmt.Errorf("published file %q changed before it was opened: %w", row.NFSPath, metadata.ErrMirrorConflict))
 		return
 	}
-	if err := pin.FUSEIdentityCheckDev(dev); err != nil {
-		d.failTransient(row, err)
-		return
+	if !rt.active() {
+		if err := pin.FUSEIdentityCheckDev(dev); err != nil {
+			d.failTransient(row, err)
+			return
+		}
 	}
 	destIdentity := fmt.Sprintf("%d:%d", dev, st.Ino)
 	if d.atRestVerify && len(row.SHA256) > 0 {
@@ -516,8 +560,22 @@ func (d *Drainer) finishPublished(row *metadata.SpoolRow, dest string, ino, dev 
 			return
 		}
 	}
-	if fi, statErr := os.Stat(d.fuseRoot); statErr == nil {
-		if sys, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(sys.Dev) != dev { //nolint:unconvert // int32 on Darwin
+	var rootInfo os.FileInfo
+	var rootErr error
+	if rt.active() {
+		ctx, cancel := writeCtx()
+		a, err := rt.me.Stat(ctx, NodeRef{Ino: directRootInode, RelPath: ""})
+		cancel()
+		if err != nil {
+			rootErr = err
+		} else {
+			rootInfo = engineFileInfo{name: "", a: a}
+		}
+	} else {
+		rootInfo, rootErr = os.Stat(d.fuseRoot)
+	}
+	if fi, statErr := rootInfo, rootErr; statErr == nil {
+		if sys, ok := fi.Sys().(*syscall.Stat_t); ok && sys.Dev != 0 && uint64(sys.Dev) != dev { //nolint:unconvert // int32 on Darwin
 			d.failTransient(row, fmt.Errorf("dest device %d != current mount device %d (remount raced the publish): %w",
 				dev, sys.Dev, pin.ErrFUSEIdentityGate))
 			return
@@ -534,8 +592,14 @@ func (d *Drainer) finishPublished(row *metadata.SpoolRow, dest string, ino, dev 
 		}
 		sidecarBody = data
 	}
+	osFD, ok := f.(*os.File)
+	if !ok {
+		_ = f.Close()
+		d.holdCompletion(row, errors.New("engine read handle cannot be retained by drain effects"))
+		return
+	}
 	keep = true
-	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: drainedMtime, fd: f, sidecarBody: sidecarBody, backingIdentity: destIdentity}
+	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: drainedMtime, fd: osFD, sidecarBody: sidecarBody, backingIdentity: destIdentity}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 	} else {
@@ -569,7 +633,8 @@ func (d *Drainer) directAdoptTarget(row *metadata.SpoolRow, dest string, base me
 	default:
 		return false
 	}
-	ino, same := directAdoptIdentical(dest, row.Size, row.SHA256)
+	rt := d.nsRoute()
+	ino, same := d.directAdoptIdenticalRoute(rt, dest, row.Size, row.SHA256)
 	return same && ino == uint64(st.Ino)
 }
 
@@ -594,8 +659,8 @@ func (d *Drainer) directConflictCopy(file jfsNewFile, dest string) (string, erro
 
 // directAdoptIdentical reports whether dest is a regular file holding exactly
 // size bytes with SHA-256 sum, and its inode.
-func directAdoptIdentical(dest string, size int64, sum []byte) (uint64, bool) {
-	f, err := os.OpenFile(dest, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func (d *Drainer) directAdoptIdenticalRoute(rt drainRoute, rel string, size int64, sum []byte) (uint64, bool) {
+	f, err := d.nsOpenRead(rt, rel)
 	if err != nil {
 		return 0, false
 	}
@@ -609,7 +674,7 @@ func directAdoptIdentical(dest string, size int64, sum []byte) (uint64, bool) {
 		return 0, false
 	}
 	h := sha256.New()
-	if n, err := io.Copy(h, io.LimitReader(f, size+1)); err != nil || n != size {
+	if n, err := io.Copy(h, io.NewSectionReader(f, 0, size+1)); err != nil || n != size {
 		return 0, false
 	}
 	if !bytes.Equal(h.Sum(nil), sum) {
