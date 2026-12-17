@@ -290,14 +290,16 @@ func TestReadaheadInflightBlockDedup(t *testing.T) {
 	}
 	<-entered
 
-	// Wait until round 1 finishes claiming its remaining blocks so round 2 can start
-	// while block 4 MiB is still blocked inside prefetchFn.
+	// Wait until round 1 finishes claiming its remaining blocks AND every
+	// non-blocked round-1 goroutine (including 8 MiB) has left inflightBlocks,
+	// so only 4 MiB remains in flight when round 2 starts.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		rm.mu.Lock()
 		pumping := rm.trackers[inode].pumping
+		inflight := len(rm.inflightBlocks)
 		rm.mu.Unlock()
-		if !pumping {
+		if !pumping && inflight == 1 {
 			break
 		}
 		time.Sleep(time.Millisecond)
