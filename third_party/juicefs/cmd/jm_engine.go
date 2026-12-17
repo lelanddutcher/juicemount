@@ -9,7 +9,10 @@
  * device.
  *
  * Step 1 ("shadow"): read-only, no block cache, and only hello, ping,
- * stats, getattr and shutdown. Nothing serves user data through it.
+ * stats, getattr and shutdown. Nothing serves user data through it. It
+ * speaks protocol 1.1 but is not a jmengine.ReadBackend, so it answers
+ * ENOSYS to open, read, release and prefetch; from step 2 those are served
+ * by the socket inside `juicefs mount` (jm_engine_door.go, patch 0038).
  *
  * File descriptors from the app:
  *
@@ -101,14 +104,17 @@ func (e *jmEngineVFS) GetAttr(ctx context.Context, ino uint64) (wire.Attr, sysca
 		}
 		return wire.Attr{}, st
 	}
-	a := entry.Attr
+	return jmWireAttr(entry.Inode, entry.Attr), 0
+}
+
+func jmWireAttr(ino meta.Ino, a *meta.Attr) wire.Attr {
 	return wire.Attr{
-		Inode: uint64(entry.Inode), Type: a.Typ, Mode: a.Mode, Uid: a.Uid, Gid: a.Gid,
+		Inode: uint64(ino), Type: a.Typ, Mode: a.Mode, Uid: a.Uid, Gid: a.Gid,
 		Nlink: a.Nlink, Size: a.Length,
 		Atime: a.Atime*1e9 + int64(a.Atimensec),
 		Mtime: a.Mtime*1e9 + int64(a.Mtimensec),
 		Ctime: a.Ctime*1e9 + int64(a.Ctimensec),
-	}, 0
+	}
 }
 
 func (e *jmEngineVFS) Metrics() string {

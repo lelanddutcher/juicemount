@@ -76,7 +76,7 @@ $ juicefs mount redis://localhost /mnt/jfs -d --read-only
 
 # Disable metadata backup
 $ juicefs mount redis://localhost /mnt/jfs --backup-meta 0`,
-		Flags: expandFlags(mountFlags(), clientFlags(1.0), shareInfoFlags()),
+		Flags: append(expandFlags(mountFlags(), clientFlags(1.0), shareInfoFlags()), jmDoorFlags()...), // JuiceMount patch 0038
 	}
 }
 
@@ -663,7 +663,9 @@ func mount(c *cli.Context) error {
 	installHandler(metaCli, mp, v, blob)
 	v.UpdateFormat = updateFormat(c)
 	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
+	jmStopDoor := jmStartEngineDoor(c, v, format, metaConf.Sid, metaConf.ReadOnly, registry) // JuiceMount patch 0038
 	mountMain(v, c)
+	jmStopDoor()
 	if err := v.FlushAll(""); err != nil {
 		logger.Errorf("flush all delayed data: %s", err)
 	}

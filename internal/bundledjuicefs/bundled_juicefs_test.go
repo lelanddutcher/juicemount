@@ -68,6 +68,8 @@ func TestInstallHandlerDelegatesToOwnerPolicy(t *testing.T) {
 	allowed := map[string]bool{
 		"signal.Ignore": true, "make": true, "signal.Notify": true,
 		"jmsignal.Handle": true, "v.FlushAll": true, "object.Shutdown": true,
+		// Patch 0038: Stop first stops the engine socket, then FUSE.
+		"jmStopEngineDoor": true, "fuse.Shutdown": true,
 	}
 	delegated := false
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -91,7 +93,7 @@ func TestInstallHandlerWiresRealEffects(t *testing.T) {
 	fset, f := parseFile(t, "cmd/mount_unix.go")
 	fn := funcDecl(t, f, "installHandler")
 	want := map[string]string{
-		"Stop":         "fuse.Shutdown",
+		"Stop":         "func() bool { jmStopEngineDoor(); return fuse.Shutdown() }",
 		"Flush":        `func() error { return v.FlushAll("") }`,
 		"CloseSession": "m.CloseSession",
 		"Shutdown":     "func() { object.Shutdown(blob) }",

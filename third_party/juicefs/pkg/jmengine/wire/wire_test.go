@@ -52,3 +52,57 @@ func TestBounds(t *testing.T) {
 		t.Fatalf("large start message read: %v", err)
 	}
 }
+
+func TestStep2BinaryArgs(t *testing.T) {
+	ra := ReadArgs{Inode: 1<<40 + 3, Handle: 77, Offset: 1<<33 + 5, Length: MaxReadLength}
+	b := ra.Encode()
+	if len(b) != ReadArgsLen || ReadArgsLen != 28 {
+		t.Fatalf("read args %d bytes", len(b))
+	}
+	if got, err := DecodeReadArgs(b); err != nil || got != ra {
+		t.Fatalf("read args %+v %v", got, err)
+	}
+	pa := PrefetchArgs{Inode: 9, Offset: 64 << 20, Length: MaxPrefetchLength}
+	b = pa.Encode()
+	if len(b) != PrefetchArgsLen || PrefetchArgsLen != 24 {
+		t.Fatalf("prefetch args %d bytes", len(b))
+	}
+	if got, err := DecodePrefetchArgs(b); err != nil || got != pa {
+		t.Fatalf("prefetch args %+v %v", got, err)
+	}
+	for _, n := range []int{0, 1, 23, 25, 27, 29} {
+		if _, err := DecodeReadArgs(make([]byte, n)); n != ReadArgsLen && err != ErrBadLength {
+			t.Fatalf("read args of %d bytes: %v", n, err)
+		}
+		if _, err := DecodePrefetchArgs(make([]byte, n)); n != PrefetchArgsLen && err != ErrBadLength {
+			t.Fatalf("prefetch args of %d bytes: %v", n, err)
+		}
+	}
+	for op, name := range map[Op]string{OpOpen: "open", OpRead: "read", OpRelease: "release", OpPrefetch: "prefetch"} {
+		if op.String() != name {
+			t.Fatalf("op %d is %q", op, op.String())
+		}
+	}
+	if ProtoMinor != 1 || OpOpen != 6 || OpRead != 7 || OpRelease != 8 || OpPrefetch != 9 {
+		t.Fatal("step-2 protocol numbers moved")
+	}
+}
+
+func TestLargeReplyVectoredAndReadInto(t *testing.T) {
+	var b bytes.Buffer
+	body := bytes.Repeat([]byte{0xA5}, 1<<20)
+	if err := WriteReply(&b, Reply{Status: 0, Body: body}); err != nil {
+		t.Fatal(err)
+	}
+	dst := make([]byte, 2<<20)
+	st, n, err := ReadReplyInto(&b, dst)
+	if err != nil || st != 0 || n != len(body) || !bytes.Equal(dst[:n], body) {
+		t.Fatalf("read into: status %d n %d err %v", st, n, err)
+	}
+	if err := WriteReply(&b, Reply{Body: body}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadReplyInto(&b, make([]byte, 10)); err != ErrTooLarge {
+		t.Fatalf("over-long body: %v", err)
+	}
+}
