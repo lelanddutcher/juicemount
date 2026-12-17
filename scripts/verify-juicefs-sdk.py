@@ -62,7 +62,8 @@ PATCH_FILES = {
     "patches/0034-opentelemetry-security-update.patch": ["go.mod", "go.sum"],
     "patches/0036-no-read-compaction.patch": ["cmd/flags.go", "cmd/mount.go", "pkg/meta/base.go"],
     "patches/0037-engine-helper.patch": ["cmd/main.go"],
-    "patches/0038-engine-step2-reads-prefetch.patch": ["cmd/mount.go", "pkg/chunk/cached_store.go"],
+    "patches/0038-engine-step2-reads-prefetch.patch": [
+        "cmd/mount.go", "cmd/mount_unix.go", "pkg/chunk/cached_store.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

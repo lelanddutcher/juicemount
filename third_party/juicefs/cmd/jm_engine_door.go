@@ -2,25 +2,20 @@
  * JuiceMount patch 0038, step 2 ("reads"): the engine socket inside
  * `juicefs mount` ("both doors").
  *
- * At the app's engine levels `reads` to `writes` the socket is served by the
- * mount process itself, beside the kernel mount: two doors into one engine,
- * one block cache, one set of open files, one upload queue, one pin table.
- * A read through the socket and a read through the kernel see the same
- * engine state, and a refresh message sent through the control file
- * (patches 0031/0032) refreshes every open reader of the inode, the socket's
- * included.
+ * At the app's engine levels `reads` to `writes` the mount process serves the
+ * socket beside the kernel mount: two doors into one engine (one block cache,
+ * one set of open files, one upload queue, one pin table).
  *
  * The app passes two inherited descriptors and two flags:
  *
  *	--jm-door-start-fd N   the read end of a private pipe; the first message
- *	                       is the start message (only the launch token is
- *	                       used: the mount gets its secrets as today)
+ *	                       is the start message (only the launch token is used)
  *	--jm-door-listen-fd M  the listening Unix socket, in a folder only the
  *	                       app's user can open
  *
- * Without the flags (the default) nothing here runs. The door never stops
- * the mount: when the app closes the pipe, the door stops serving and the
- * mount carries on. When the mount stops, the door stops first.
+ * Without the flags (the default) nothing here runs. When the app closes the
+ * pipe the door stops and the mount carries on; when the mount stops, the
+ * door stops first.
  */
 
 package cmd
@@ -34,6 +29,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -53,15 +49,13 @@ func jmDoorFlags() []cli.Flag {
 	}
 }
 
-// jmDoorVFS is the engine of a mount, served through the socket: the step-1
-// adapter plus jmengine.ReadBackend.
+// jmDoorVFS is the mount's engine: the step-1 adapter plus ReadBackend.
 type jmDoorVFS struct {
 	jmEngineVFS
 }
 
-// jmDoorAllowPeer overrides the server's peer rule (tests only). nil keeps
-// the default: the mount's parent, the app, which starts the mount with
-// JFS_SUPERVISOR so the serving process is its child.
+// jmDoorAllowPeer overrides the server's peer rule (tests only). nil keeps the
+// default: the mount's parent, the app (it starts the mount with JFS_SUPERVISOR).
 var jmDoorAllowPeer func(uid, pid int) bool
 
 // jmRangePrefetcher is the chunk store's block warmer (patch 0038).
@@ -74,13 +68,20 @@ func jmDoorContext(ctx context.Context) (meta.Context, func() bool) {
 	return mctx, context.AfterFunc(ctx, mctx.Cancel)
 }
 
-// jmDoorErrno turns an engine answer into the reply status: a call cut by
-// its deadline or the client's close is a timeout.
+// jmDoorErrno is the reply status: a call cut short is a timeout.
 func jmDoorErrno(ctx context.Context, st syscall.Errno) syscall.Errno {
 	if ctx.Err() != nil {
 		return syscall.ETIMEDOUT
 	}
 	return st
+}
+
+// jmDoorNotFile: EISDIR for a folder, EINVAL for any other non-file (as pin).
+func jmDoorNotFile(a *meta.Attr) syscall.Errno {
+	if a != nil && a.Typ == meta.TypeDirectory {
+		return syscall.EISDIR
+	}
+	return syscall.EINVAL
 }
 
 // Open opens one regular file read-only. The control and other internal
@@ -97,8 +98,11 @@ func (e *jmDoorVFS) Open(ctx context.Context, ino uint64) (uint64, wire.Attr, sy
 		return 0, wire.Attr{}, jmDoorErrno(ctx, st)
 	}
 	if entry == nil || entry.Attr == nil || entry.Attr.Typ != meta.TypeFile {
-		e.v.Release(lctx, meta.Ino(ino), fh)
-		return 0, wire.Attr{}, syscall.EISDIR
+		e.Release(ino, fh)
+		if entry == nil {
+			return 0, wire.Attr{}, syscall.EINVAL
+		}
+		return 0, wire.Attr{}, jmDoorNotFile(entry.Attr)
 	}
 	return fh, jmWireAttr(entry.Inode, entry.Attr), 0
 }
@@ -108,13 +112,18 @@ func (e *jmDoorVFS) Read(ctx context.Context, ino, fh uint64, buf []byte, off ui
 	mctx, stop := jmDoorContext(ctx)
 	defer stop()
 	lctx := vfs.NewLogContext(mctx)
+	return jmDoorReadFull(ctx, buf, off, func(b []byte, o uint64) (int, syscall.Errno) {
+		return e.v.Read(lctx, meta.Ino(ino), b, o, fh)
+	})
+}
+
+// jmDoorReadFull loops read until buf is full or the file ends. An error is
+// never a short success: the app would take it for the end of the file.
+func jmDoorReadFull(ctx context.Context, buf []byte, off uint64, read func([]byte, uint64) (int, syscall.Errno)) (int, syscall.Errno) {
 	got := 0
 	for got < len(buf) {
-		n, st := e.v.Read(lctx, meta.Ino(ino), buf[got:], off+uint64(got), fh)
+		n, st := read(buf[got:], off+uint64(got))
 		if st != 0 {
-			if got > 0 && st == syscall.EIO && ctx.Err() == nil {
-				break // the bytes so far are good; the app asks again for the rest
-			}
 			return 0, jmDoorErrno(ctx, st)
 		}
 		if n == 0 {
@@ -149,7 +158,10 @@ func (e *jmDoorVFS) Prefetch(ctx context.Context, ino, off uint64, length uint32
 		return jmDoorErrno(ctx, st)
 	}
 	if attr.Typ != meta.TypeFile {
-		return syscall.EISDIR
+		return jmDoorNotFile(&attr)
+	}
+	if off >= attr.Length {
+		return 0 // nothing past the end: no chunk lookup
 	}
 	end := min(off+uint64(length), attr.Length)
 	for indx := off / meta.ChunkSize; indx*meta.ChunkSize < end; indx++ {
@@ -173,16 +185,30 @@ func (e *jmDoorVFS) Prefetch(ctx context.Context, ino, off uint64, length uint32
 	return 0
 }
 
+var jmDoorStopper atomic.Pointer[func()] // the mount's door, once started
+
+func jmStopEngineDoor() {
+	if stop := jmDoorStopper.Load(); stop != nil {
+		(*stop)()
+	}
+}
+
 // jmStartEngineDoor starts the engine socket of a mount when the app asked
-// for one. It returns at once; the socket serves on its own goroutines. The
-// returned func stops the socket and releases its handles (mount shutdown).
-func jmStartEngineDoor(c *cli.Context, v *vfs.VFS, format *meta.Format, sid uint64, ro bool, registry *prometheus.Registry) func() {
+// for one and returns at once. The returned func (also run by the signal
+// handler, via jmStopEngineDoor) stops it and releases its handles; twice is safe.
+func jmStartEngineDoor(c *cli.Context, v *vfs.VFS, format *meta.Format, sid uint64, ro bool, registry *prometheus.Registry) (stop func()) {
+	defer func() { jmDoorStopper.Store(&stop) }()
 	sfd, lfd := c.Int("jm-door-start-fd"), c.Int("jm-door-listen-fd")
-	if sfd <= 0 || lfd <= 0 {
+	allowPeer := jmDoorAllowPeer // read here, never from the goroutine
+	if sfd <= 0 || lfd <= 0 || sfd == lfd {
+		for i, fd := range []int{sfd, lfd} { // close what was given
+			if fd > 0 && (i == 0 || fd != sfd) {
+				_ = syscall.Close(fd)
+			}
+		}
 		return func() {}
 	}
-	// A non-blocking pipe joins the poller, so closing it at mount stop
-	// wakes a read that waits for the app.
+	// A non-blocking pipe joins the poller: closing it wakes a waiting read.
 	_ = syscall.SetNonblock(sfd, true)
 	start := os.NewFile(uintptr(sfd), "jm-door-start")
 	lfile := os.NewFile(uintptr(lfd), "jm-door-listen")
@@ -194,7 +220,7 @@ func jmStartEngineDoor(c *cli.Context, v *vfs.VFS, format *meta.Format, sid uint
 	_ = lfile.Close()
 	ul, ok := ln.(*net.UnixListener)
 	if err != nil || !ok {
-		logger.Errorf("jm-door: inherited socket is not a listening Unix socket (%v); no engine socket", err)
+		logger.Errorf("jm-door: inherited socket is not a listening Unix socket; no engine socket")
 		if ln != nil {
 			_ = ln.Close()
 		}
@@ -210,7 +236,8 @@ func jmStartEngineDoor(c *cli.Context, v *vfs.VFS, format *meta.Format, sid uint
 		msg, err := wire.ReadStartMessage(start)
 		token, terr := hex.DecodeString(msg.Token)
 		if err != nil || terr != nil || len(token) < 16 {
-			logger.Errorf("jm-door: no valid start message (%v); no engine socket", err)
+			// Never the token, nor hex's error (it names a byte of it).
+			logger.Errorf("jm-door: no valid start message (unreadable, or its token is missing, not hex or too short); no engine socket")
 			return
 		}
 		var eb [8]byte
@@ -221,13 +248,15 @@ func jmStartEngineDoor(c *cli.Context, v *vfs.VFS, format *meta.Format, sid uint
 			Listener: ul, Token: token, Version: version.Version(),
 			Epoch:  binary.BigEndian.Uint64(eb[:]),
 			Engine: &jmDoorVFS{jmEngineVFS{v: v, format: format, sid: sid, reg: registry, ro: ro}},
-			Logf:   logger.Infof, AllowPeer: jmDoorAllowPeer,
+			Logf:   logger.Infof, AllowPeer: allowPeer,
 		})
 		srv.NoteMetaOK()
 		logger.Infof("jm-door ready: engine socket beside the mount, volume %s, version %s", format.Name, version.Version())
+		failed := make(chan struct{})
 		go func() {
 			if err := srv.Serve(); err != nil {
 				logger.Errorf("jm-door: socket failed: %s", err)
+				close(failed)
 			}
 		}()
 		appGone := make(chan struct{})
@@ -235,6 +264,9 @@ func jmStartEngineDoor(c *cli.Context, v *vfs.VFS, format *meta.Format, sid uint
 		select {
 		case <-appGone:
 			logger.Infof("jm-door: the app closed the start pipe; the engine socket stops")
+		case <-srv.ShutdownRequested():
+			logger.Infof("jm-door: the app asked the engine socket to stop; the mount carries on")
+		case <-failed:
 		case <-quit:
 		}
 		srv.Close(5 * time.Second)

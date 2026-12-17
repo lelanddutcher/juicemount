@@ -10,6 +10,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
 )
@@ -133,5 +134,65 @@ func TestJMPrefetchRangeSharesDownloads(t *testing.T) {
 	// download this would be up to 32 downloads.
 	if n := cs.total(); n < 4 || n > 8 {
 		t.Fatalf("%d downloads for 4 blocks and 8 warmers", n)
+	}
+}
+
+func TestJMPrefetchRangeCacheDisabledIsNoOp(t *testing.T) {
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	const id = 11
+	data := writeBlocks(t, mem, id, 3)
+	cs := &countingStorage{ObjectStorage: mem, gets: map[string]int{}}
+	conf := rangedConf(t, 0)
+	conf.CacheSize = 0
+	store := NewCachedStore(cs, conf, nil).(*cachedStore)
+	if err := store.PrefetchRange(context.Background(), id, len(data), 0, len(data)); err != nil || cs.total() != 0 {
+		t.Fatalf("cache disabled: err %v, %d object GETs (want none)", err, cs.total())
+	}
+}
+
+// holdStorage holds every Get until gate is closed.
+type holdStorage struct {
+	object.ObjectStorage
+	started chan struct{}
+	gate    chan struct{}
+}
+
+func (g *holdStorage) Get(key string, off, limit int64, getters ...object.AttrGetter) (io.ReadCloser, error) {
+	g.started <- struct{}{}
+	<-g.gate
+	return g.ObjectStorage.Get(key, off, limit, getters...)
+}
+
+func TestJMPrefetchRangeIsVisibleToDemandFirst(t *testing.T) {
+	mem, _ := object.CreateStorage("mem", "", "", "", "")
+	const id = 12
+	data := writeBlocks(t, mem, id, 2)
+	gs := &holdStorage{ObjectStorage: mem, started: make(chan struct{}, 1), gate: make(chan struct{})}
+	store := NewCachedStore(gs, rangedConf(t, 0), nil).(*cachedStore)
+	store.demand.on.Store(true)
+	key := sliceForRead(id, len(data), store).key(0)
+	done := make(chan error, 1)
+	go func() { done <- store.PrefetchRange(context.Background(), id, len(data), 0, 1) }()
+	<-gs.started
+	store.demand.mu.Lock()
+	_, tracked := store.demand.fullAt[key]
+	store.demand.mu.Unlock()
+	if !tracked {
+		t.Fatal("a ranged read cannot see the whole-block prefetch in flight")
+	}
+	close(gs.gate)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("prefetch hung")
+	}
+	store.demand.mu.Lock()
+	left := len(store.demand.fullAt)
+	store.demand.mu.Unlock()
+	if _, ok := store.bcache.exist(key); !ok || left != 0 {
+		t.Fatalf("after the download: cached %v, %d downloads still tracked", ok, left)
 	}
 }

@@ -842,7 +842,7 @@ func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorag
 	// Server.Shutdown does not unmount), flush, close the session and exit
 	// within a deadline. See pkg/jmsignal.
 	go jmsignal.Handle(signalChan, jmsignal.Actions{
-		Stop:         fuse.Shutdown,
+		Stop:         func() bool { jmStopEngineDoor(); return fuse.Shutdown() }, // JuiceMount patch 0038: the engine socket stops first
 		Flush:        func() error { return v.FlushAll("") },
 		CloseSession: m.CloseSession,
 		Shutdown:     func() { object.Shutdown(blob) },

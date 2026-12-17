@@ -147,7 +147,7 @@
       "upstream_sha256": "7e2a9c3dbd8e90cad55394191b8d0a1bfd652bf80edafb2fa67b6301ddeab754"
     },
     "cmd/mount_unix.go": {
-      "sha256": "81f290304f8b5d337b9831233b6bf39edc9ea0aa1c5a6dc3e442dbe474591121",
+      "sha256": "6ed05a6c76e83d223a525aa8deac56b1a2e291ea00829341dcc6f1d8400b7a77",
       "upstream_sha256": "95b533d4e1089cee3be6f120b8b5c59bcd5c8125360aacd767fd06b351b14f47"
     },
     "cmd/mount_windows.go": {
@@ -267,7 +267,7 @@
       "upstream_sha256": "6ab77a5713c65761e6227fcfe622031258875afb095ef04d873ae00ce8193e31"
     },
     "pkg/chunk/cached_store.go": {
-      "sha256": "dcf9e17adf37840f9b9dc0a54caae5e65affa451ca7a224220e7fa4ce333b6e0",
+      "sha256": "23c5d41b729203dfd6bf01a8a4c63e4f074667380828e4465883f7d0e78284ab",
       "upstream_sha256": "9f7a408ad17392705751c58e4e56767ad4ba8db4b0d60bffbd32844ebf496d1a"
     },
     "pkg/chunk/cached_store_test.go": {
@@ -1109,8 +1109,8 @@
   },
   "local_files": {
     "cmd/jm_engine.go": "d075debabdded43e4ca78d7a2679645edf5139e8e431214749411d5aa40645c4",
-    "cmd/jm_engine_door.go": "3e1fa849575d7c1ef32dea364ff79abdbdd7248003ffa75234cb3dc92c88e534",
-    "cmd/jm_engine_door_test.go": "bd088cf00d7b406320a1e44412d4c8f499ec2b2edd62304b8d734dcd38c47c9b",
+    "cmd/jm_engine_door.go": "55d2a601c57f8f5796470ff70245f82b3257a680392b105d5f80195b7e842be7",
+    "cmd/jm_engine_door_test.go": "79410b52fbbf05cba5307ac179cfa3e4a92cc1fb6631ed4736d198d254958277",
     "cmd/jm_fence.go": "11959cce13a1e10985fed61e172cff969bd04c1d8200ab79e723d611b9210b33",
     "pkg/chunk/demand_first.go": "568b12cddfe47830985e8774214b3123316a3b268b385d4c998e1e9c1675d790",
     "pkg/chunk/demand_first_test.go": "7ed56d3b9ae0b73535c18b563a7206618c24b39f0ff699ab90e81833b316b0b4",
@@ -1120,7 +1120,7 @@
     "pkg/chunk/jm_link_policy_test.go": "6c19d2915ac40b964380ec7849f6cf0bebfafba842a3d2cb8743337965691a3f",
     "pkg/chunk/jm_pin.go": "b531018daf829c205376c950844fa644d06a6db4f5be40dde420fcce2d7f3467",
     "pkg/chunk/jm_pin_test.go": "1cd89b295edb3a4b63c29debc1f8b587024002ef6fc8b64ca5e7e5473c0b0ed6",
-    "pkg/chunk/jm_prefetch_range_test.go": "fd51147a5d2422d81ce8fc9d549097a1b1d074cd20aea97e815be1afab3e1102",
+    "pkg/chunk/jm_prefetch_range_test.go": "9b965a63c81486c608ee92c03dfc28e241188aa3db531671839933b113986fa4",
     "pkg/chunk/jm_upload_lane.go": "b5723b388d774efab56c0839cd1fa5637f2c6cace7bc5f02bc00dd6f901640d5",
     "pkg/chunk/jm_upload_lane_test.go": "aa177c18e17e3761b73eef4c960b0683687206c9b3e8e72eea1ceeac2b5431b8",
     "pkg/chunk/ranged_first_read_test.go": "0b2c6bfdd311a2824e650b4fd3f019199c1a9b2caa64993eacfbbd81dab77ac9",
@@ -1133,8 +1133,8 @@
     "pkg/jmengine/peer_darwin.go": "01d15bdaecf072d2235d0bd9dab4a1ba7dea709a82c24663a4cb0a7804c61dc1",
     "pkg/jmengine/peer_linux.go": "9cad03baf72d92816eedc89981ae5239f5dbc5832a317a9daf5f47ef6ef340b9",
     "pkg/jmengine/peer_other.go": "9d97fc58eabc7789c911599e6df833a8eef4ac315effeaf71e6c499114963644",
-    "pkg/jmengine/server.go": "7a435263a842600ffdfe2eb529f474aaa87f514b3ad6803aa3b452e93eb24a8a",
-    "pkg/jmengine/server_read_test.go": "a4bf32884f385856933e56fba0adb5124df8b6d298efdd6516ce56c5d748c50f",
+    "pkg/jmengine/server.go": "d051e04641aa4080e5bec1e13373589c62ab872482ee649b471c5ed8b71deb00",
+    "pkg/jmengine/server_read_test.go": "1349fb140919aae8df158f3fd6021aaa50be75c0ab0ce7d3ee3fb86c59a0cd10",
     "pkg/jmengine/server_test.go": "3a708a7dac4a0fbbde92610c41c5eb22ee13627a92839a01b121691ce7785fad",
     "pkg/jmengine/wire/wire.go": "baae01d31cf5bad0ccc572a1fc8c11614b030a294a343b0584a3df45668f5ab7",
     "pkg/jmengine/wire/wire_test.go": "c79f7783b73ead027719e50cb74166cff261ed3233bdade81ef0e403a59140be",
@@ -1236,7 +1236,7 @@
     "patches/0034-opentelemetry-security-update.patch": "8efca1a64e8953a20c4b2d9f20dcd2619fa2c413f7c130adbe5382879ec96d12",
     "patches/0036-no-read-compaction.patch": "be102f543e039f802fc3d87656d756d8da366b7eb57e98c2d345f3d688d03946",
     "patches/0037-engine-helper.patch": "0dd4c0f29d2fd90a55b3474a050290ef844e9433d6e12ed34844774a503670a8",
-    "patches/0038-engine-step2-reads-prefetch.patch": "ae56f6088b5744dba7c39b229c05810cc79fa76305ba5e6810d7699933d3010b"
+    "patches/0038-engine-step2-reads-prefetch.patch": "c4802d88927b9634bfde445fa7b4944f6ea0857ff3a1190e780ff16f540025ce"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",

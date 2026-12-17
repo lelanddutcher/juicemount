@@ -14,6 +14,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -23,9 +25,11 @@ import (
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/vfs"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/urfave/cli/v2"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -164,13 +168,26 @@ func TestJMDoorBackend(t *testing.T) {
 	}
 }
 
+// jmDoorSocketPath is a socket path under the Unix limit: t.TempDir() when it
+// is short enough, else a short folder in /tmp (macOS /var/folders/...).
+func jmDoorSocketPath(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "s")
+	if len(path) <= 100 {
+		return path
+	}
+	dir, err := os.MkdirTemp("/tmp", "jmd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return filepath.Join(dir, "s")
+}
+
 // jmDoorStart starts the door on a fresh socket and pipe, as the app does.
 func jmDoorStart(t *testing.T, v *vfs.VFS, token []byte) (path string, pipeW *os.File, stop func()) {
 	t.Helper()
-	path = filepath.Join(t.TempDir(), "s")
-	if len(path) > 100 {
-		t.Skip("socket path too long")
-	}
+	path = jmDoorSocketPath(t)
 	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
@@ -324,4 +341,217 @@ func TestJMDoorOffByDefault(t *testing.T) {
 	set.Int("jm-door-start-fd", 0, "")
 	set.Int("jm-door-listen-fd", 0, "")
 	jmStartEngineDoor(cli.NewContext(nil, set, nil), nil, nil, 0, false, nil)() // no socket, no panic
+}
+
+func TestJMDoorReadNeverTurnsAnErrorIntoAShortReply(t *testing.T) {
+	ctx := context.Background()
+	calls := 0
+	read := func(b []byte, off uint64) (int, syscall.Errno) {
+		calls++
+		if calls == 1 {
+			return 100, 0 // good bytes, then the engine fails
+		}
+		return 0, syscall.EIO
+	}
+	if n, st := jmDoorReadFull(ctx, make([]byte, 300), 7, read); n != 0 || st != syscall.EIO {
+		t.Fatalf("EIO after good bytes: n %d status %s", n, st)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	calls = 0
+	if _, st := jmDoorReadFull(cctx, make([]byte, 300), 0, read); st != syscall.ETIMEDOUT {
+		t.Fatalf("EIO after the client left: %s", st)
+	}
+	short := func(b []byte, off uint64) (int, syscall.Errno) { // the file has 150 bytes
+		if off >= 150 {
+			return 0, 0
+		}
+		return min(len(b), 150-int(off)), 0
+	}
+	if n, st := jmDoorReadFull(ctx, make([]byte, 300), 0, short); n != 150 || st != 0 {
+		t.Fatalf("end of file: n %d status %s", n, st)
+	}
+}
+
+// jmCountingMeta counts chunk lookups.
+type jmCountingMeta struct {
+	meta.Meta
+	mu    sync.Mutex
+	reads int
+}
+
+func (m *jmCountingMeta) Read(ctx meta.Context, ino meta.Ino, indx uint32, slices *[]meta.Slice) syscall.Errno {
+	m.mu.Lock()
+	m.reads++
+	m.mu.Unlock()
+	return m.Meta.Read(ctx, ino, indx, slices)
+}
+
+func (m *jmCountingMeta) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reads
+}
+
+func TestJMDoorPrefetchPastTheEndAsksNoChunk(t *testing.T) {
+	v, ino, data := jmDoorTestVFS(t)
+	cm := &jmCountingMeta{Meta: v.Meta}
+	v.Meta = cm
+	e := &jmDoorVFS{jmEngineVFS{v: v, format: &v.Conf.Format}}
+	ctx := context.Background()
+	// Inside the last chunk, but at or past the end of the file.
+	for _, off := range []uint64{uint64(len(data)), uint64(len(data)) + 4096} {
+		if st := e.Prefetch(ctx, uint64(ino), off, 4096); st != 0 || cm.count() != 0 {
+			t.Fatalf("prefetch at %d: status %s, %d chunk lookups", off, st, cm.count())
+		}
+	}
+	if st := e.Prefetch(ctx, uint64(ino), 0, 4096); st != 0 || cm.count() != 1 {
+		t.Fatalf("prefetch inside the file: status %s, %d chunk lookups", st, cm.count())
+	}
+	// Anything that is not a regular file is EINVAL (a folder is EISDIR).
+	sctx := vfs.NewLogContext(meta.NewContext(1, 0, []uint32{0}))
+	link, st := v.Symlink(sctx, "/clip.mov", 1, "ln")
+	if st != 0 {
+		t.Fatalf("symlink: %s", st)
+	}
+	if st := e.Prefetch(ctx, uint64(link.Inode), 0, 4096); st != syscall.EINVAL {
+		t.Fatalf("prefetch a symlink: %s", st)
+	}
+	if _, _, st := e.Open(ctx, uint64(link.Inode)); st == 0 {
+		t.Fatal("opened a symlink")
+	}
+}
+
+func TestJMDoorStoppedBySignalHandler(t *testing.T) {
+	v, _, _ := jmDoorTestVFS(t)
+	token := bytes.Repeat([]byte{6}, 32)
+	path, _, stop := jmDoorStart(t, v, token)
+	c, err := jmDoorDial(t, path, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { jmStopEngineDoor(); close(done) }() // what the mount's SIGTERM handler runs first
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stopping the door from the signal handler hung")
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := wire.ReadReply(c); err == nil {
+		t.Fatal("connection still open after the signal handler stopped the door")
+	}
+	if _, err := net.Dial("unix", path); err == nil {
+		t.Fatal("door still accepts after the signal handler stopped it")
+	}
+	stop() // the normal-exit stop after it is safe
+	jmStopEngineDoor()
+}
+
+func TestJMDoorShutdownStopsOnlyTheDoor(t *testing.T) {
+	v, ino, _ := jmDoorTestVFS(t)
+	token := bytes.Repeat([]byte{8}, 32)
+	path, _, stop := jmDoorStart(t, v, token)
+	c, err := jmDoorDial(t, path, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := jmDoorCall(t, c, wire.OpShutdown, nil); r.Status != 0 {
+		t.Fatalf("shutdown: status %d", r.Status)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c2, err := net.Dial("unix", path)
+		if err != nil {
+			break
+		}
+		c2.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("door still accepts after the app asked it to stop")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The mount's engine is untouched: it still serves the kernel door.
+	e := &jmDoorVFS{jmEngineVFS{v: v, format: &v.Conf.Format}}
+	fh, _, st := e.Open(context.Background(), uint64(ino))
+	if st != 0 {
+		t.Fatalf("engine after the door stopped: %s", st)
+	}
+	e.Release(uint64(ino), fh)
+	stop()
+}
+
+// jmLogBuffer is a log sink that is safe to read while the door logs.
+type jmLogBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *jmLogBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *jmLogBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func TestJMDoorBadStartMessageLogsNoSecret(t *testing.T) {
+	for _, tc := range []struct{ name, token string }{
+		{"too short", "abcdef0123456789"}, // 8 bytes
+		{"not hex", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, _, _ := jmDoorTestVFS(t)
+			var logs jmLogBuffer
+			utils.SetOutput(&logs)
+			t.Cleanup(func() { utils.SetOutput(os.Stderr) })
+			_, pw, stop := jmDoorStart(t, v, nil)
+			if err := wire.WriteStartMessage(pw, wire.StartMessage{Token: tc.token}); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 500 && !strings.Contains(logs.String(), "no valid start message"); i++ {
+				time.Sleep(10 * time.Millisecond)
+			}
+			stop()
+			out := logs.String()
+			if !strings.Contains(out, "no valid start message") || strings.Contains(out, "<nil>") ||
+				strings.Contains(out, tc.token) || strings.Contains(out, "invalid byte") {
+				t.Fatalf("log: %q", out)
+			}
+		})
+	}
+}
+
+func TestJMDoorDescriptorFlagsMustBePairedAndDistinct(t *testing.T) {
+	r, w, _ := os.Pipe()
+	defer r.Close()
+	defer w.Close()
+	dup := func() int {
+		fd, err := syscall.Dup(int(r.Fd()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fd
+	}
+	for name, mk := range map[string]func() (int, int){
+		"only start":  func() (int, int) { return dup(), 0 },
+		"only listen": func() (int, int) { return 0, dup() },
+		"the same":    func() (int, int) { fd := dup(); return fd, fd },
+	} {
+		start, listen := mk()
+		set := flag.NewFlagSet("mount", flag.ContinueOnError)
+		set.Int("jm-door-start-fd", start, "")
+		set.Int("jm-door-listen-fd", listen, "")
+		jmStartEngineDoor(cli.NewContext(nil, set, nil), nil, nil, 0, false, nil)()
+		for _, fd := range []int{start, listen} {
+			if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); fd > 0 && err == nil {
+				t.Errorf("%s: descriptor %d left open", name, fd)
+				_ = syscall.Close(fd)
+			}
+		}
+	}
 }

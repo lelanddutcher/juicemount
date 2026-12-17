@@ -25,6 +25,14 @@ type fakeReader struct {
 	readBlock chan struct{} // non-nil: Read waits for it or ctx
 	readStart chan struct{}
 	cancelled chan struct{}
+	// stale counts reads and releases of a handle the engine no longer has
+	// open: the engine would reopen it (the real VFS resurrects odd handles)
+	// or close it twice.
+	stale, doubleRel int
+	readDelay        time.Duration // Read takes this long before touching the file
+	readIgnoreCtx    bool          // a blocked Read waits for readBlock only
+	openUntilCancel  bool          // Open waits for its ctx to end, then succeeds anyway
+	openStart        chan struct{}
 }
 
 func newFakeReader() *fakeReader {
@@ -35,6 +43,10 @@ func newFakeReader() *fakeReader {
 }
 
 func (f *fakeReader) Open(ctx context.Context, ino uint64) (uint64, wire.Attr, syscall.Errno) {
+	if f.openUntilCancel {
+		f.openStart <- struct{}{}
+		<-ctx.Done()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	data, ok := f.files[ino]
@@ -49,15 +61,23 @@ func (f *fakeReader) Open(ctx context.Context, ino uint64) (uint64, wire.Attr, s
 func (f *fakeReader) Read(ctx context.Context, ino, fh uint64, buf []byte, off uint64) (int, syscall.Errno) {
 	if f.readBlock != nil {
 		f.readStart <- struct{}{}
+		var done <-chan struct{}
+		if !f.readIgnoreCtx {
+			done = ctx.Done()
+		}
 		select {
 		case <-f.readBlock:
-		case <-ctx.Done():
+		case <-done:
 			close(f.cancelled)
 			return 0, syscall.ETIMEDOUT
 		}
 	}
+	time.Sleep(f.readDelay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, ok := f.open[fh]; !ok {
+		f.stale++
+	}
 	if f.open[fh] != ino {
 		return 0, syscall.EBADF
 	}
@@ -71,6 +91,9 @@ func (f *fakeReader) Read(ctx context.Context, ino, fh uint64, buf []byte, off u
 func (f *fakeReader) Release(ino, fh uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, ok := f.open[fh]; !ok {
+		f.doubleRel++
+	}
 	delete(f.open, fh)
 	f.released++
 }
@@ -356,4 +379,137 @@ func TestJMPrefetchCannotTakeReadSlots(t *testing.T) {
 	if opClass(wire.Request{Op: wire.OpGetAttr, Class: wire.ClassMeta}) != wire.ClassMeta {
 		t.Fatal("step-1 ops must keep their declared lane")
 	}
+}
+
+// noLeaks asserts every handle the server opened is closed in the engine
+// exactly once and never used after its close.
+func (f *fakeReader) noLeaks(t *testing.T, s *Server, released int) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s.OpenHandles() != 0 || len(f.open) != 0 || f.stale != 0 || f.doubleRel != 0 || f.released != released {
+		t.Fatalf("server %d, engine %d open, %d stale uses, %d double releases, released %d (want %d)",
+			s.OpenHandles(), len(f.open), f.stale, f.doubleRel, f.released, released)
+	}
+}
+
+// rpc is a request/reply round trip that is safe off the test goroutine.
+func rpc(c net.Conn, op wire.Op, body []byte) (wire.Reply, error) {
+	if err := wire.WriteRequest(c, wire.Request{Op: op, Class: wire.ClassRead, Body: body}); err != nil {
+		return wire.Reply{}, err
+	}
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	return wire.ReadReply(c)
+}
+
+func TestJMReadReleaseRace(t *testing.T) {
+	fr := newFakeReader()
+	fr.readDelay = time.Millisecond // the release lands while the read is in the engine
+	s, path := serve(t, Config{Engine: fr})
+	c0, _ := dialHello(t, path, testToken, wire.ProtoMajor)
+	c1, _ := dialHello(t, path, testToken, wire.ProtoMajor)
+	c2, _ := dialHello(t, path, testToken, wire.ProtoMajor)
+	const rounds = 200
+	for i := 0; i < rounds; i++ {
+		o, st := openFile(t, c0, 10, syscall.O_RDONLY)
+		if st != 0 {
+			t.Fatalf("open: %d", st)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			r, err := rpc(c1, wire.OpRead, wire.ReadArgs{Inode: 10, Handle: o.Handle, Length: 100}.Encode())
+			if err != nil || (r.Status != 0 && r.Status != uint32(syscall.EBADF)) || (r.Status == 0 && len(r.Body) != 100) {
+				t.Errorf("read: %v status %d", err, r.Status)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			rel, _ := json.Marshal(wire.ReleaseRequest{Inode: 10, Handle: o.Handle})
+			if r, err := rpc(c2, wire.OpRelease, rel); err != nil || r.Status != 0 {
+				t.Errorf("release: %v status %d", err, r.Status)
+			}
+		}()
+		close(start)
+		wg.Wait()
+	}
+	fr.noLeaks(t, s, rounds)
+}
+
+func TestJMReadCloseDuringRead(t *testing.T) {
+	fr := newFakeReader()
+	fr.readBlock, fr.readStart, fr.cancelled = make(chan struct{}), make(chan struct{}, 1), make(chan struct{})
+	fr.readIgnoreCtx = true // an engine read that outlives the server's Close
+	s, path := serve(t, Config{Engine: fr})
+	c, _ := dialHello(t, path, testToken, wire.ProtoMajor)
+	o, _ := openFile(t, c, 10, syscall.O_RDONLY)
+	if err := wire.WriteRequest(c, wire.Request{Op: wire.OpRead, Class: wire.ClassRead,
+		Body: wire.ReadArgs{Inode: 10, Handle: o.Handle, Length: 10}.Encode()}); err != nil {
+		t.Fatal(err)
+	}
+	<-fr.readStart
+	s.Close(20 * time.Millisecond) // gives up waiting for the read
+	fr.locked(func() {
+		if fr.released != 0 || s.OpenHandles() != 0 {
+			t.Fatalf("the engine handle was closed under a running read: released %d", fr.released)
+		}
+	})
+	close(fr.readBlock)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fr.mu.Lock()
+		n := fr.released
+		fr.mu.Unlock()
+		if n == 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	fr.noLeaks(t, s, 1)
+}
+
+func TestJMOpenClientGoneReleases(t *testing.T) {
+	fr := newFakeReader()
+	fr.openUntilCancel, fr.openStart = true, make(chan struct{}, 1)
+	s, path := serve(t, Config{Engine: fr})
+	c, _ := dialHello(t, path, testToken, wire.ProtoMajor)
+	body, _ := json.Marshal(wire.OpenRequest{Inode: 10})
+	if err := wire.WriteRequest(c, wire.Request{Op: wire.OpOpen, Class: wire.ClassRead, Body: body}); err != nil {
+		t.Fatal(err)
+	}
+	<-fr.openStart
+	c.Close() // the engine opens the file after the client left
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fr.mu.Lock()
+		n := fr.released
+		fr.mu.Unlock()
+		if n == 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	fr.noLeaks(t, s, 1)
+}
+
+func TestJMOpenReplyNotDeliveredReleases(t *testing.T) {
+	fr := newFakeReader()
+	s, _ := serve(t, Config{Engine: fr})
+	body, _ := json.Marshal(wire.OpenRequest{Inode: 10})
+	for _, delivered := range []bool{false, true} {
+		rep, _, done := s.handle(context.Background(), wire.Request{Op: wire.OpOpen, Body: body})
+		if rep.Status != 0 || done == nil || s.OpenHandles() != 1 {
+			t.Fatalf("open: status %d handles %d", rep.Status, s.OpenHandles())
+		}
+		done(delivered)
+		if want := map[bool]int{true: 1, false: 0}[delivered]; s.OpenHandles() != want {
+			t.Fatalf("delivered %v: %d handles", delivered, s.OpenHandles())
+		}
+	}
+	s.Close(time.Second) // gives the delivered one back
+	fr.noLeaks(t, s, 2)
 }
