@@ -1,0 +1,556 @@
+package nfs
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// readHandleLease is a refcounted handle lease; each instance tracks its own
+// released flag so double-Release is idempotent and Retain returns a fresh lease.
+type readHandleLease struct {
+	pool      *readHandlePool
+	entry     *rhEntry
+	h         ReadHandle
+	ownedRefs *atomic.Int64 // non-nil for unpooled owning leases
+	released  atomic.Bool
+}
+
+func fileLease(f *os.File) *readHandleLease {
+	if f == nil {
+		return nil
+	}
+	return &readHandleLease{h: &fuseReadHandle{f: f}}
+}
+
+func ownedFileLease(f *os.File) *readHandleLease {
+	if f == nil {
+		return nil
+	}
+	return newUnpooledLease(&fuseReadHandle{f: f})
+}
+
+func newUnpooledLease(h ReadHandle) *readHandleLease {
+	refs := &atomic.Int64{}
+	refs.Store(1)
+	return &readHandleLease{h: h, ownedRefs: refs}
+}
+
+func (l *readHandleLease) Handle() ReadHandle {
+	if l == nil {
+		return nil
+	}
+	return l.h
+}
+
+func (l *readHandleLease) Ino() uint64 {
+	if l == nil || l.h == nil {
+		return 0
+	}
+	return l.h.Ino()
+}
+
+func (l *readHandleLease) Epoch() uint64 {
+	if l == nil || l.h == nil {
+		return 0
+	}
+	return l.h.Epoch()
+}
+
+func (l *readHandleLease) Retain() *readHandleLease {
+	if l == nil || l.released.Load() {
+		return nil
+	}
+	if l.pool != nil {
+		l.pool.mu.Lock()
+		defer l.pool.mu.Unlock()
+		if l.released.Load() {
+			return nil
+		}
+		l.entry.refs++
+		return &readHandleLease{pool: l.pool, entry: l.entry, h: l.h}
+	}
+	for l.ownedRefs != nil {
+		if cur := l.ownedRefs.Load(); cur <= 0 || l.released.Load() {
+			return nil
+		} else if l.ownedRefs.CompareAndSwap(cur, cur+1) {
+			return &readHandleLease{h: l.h, ownedRefs: l.ownedRefs}
+		}
+	}
+	return &readHandleLease{h: l.h}
+}
+
+func (l *readHandleLease) Release() {
+	if l == nil || !l.released.CompareAndSwap(false, true) {
+		return
+	}
+	if l.pool != nil {
+		l.pool.releaseEntry(l.entry)
+	} else if l.ownedRefs != nil && l.ownedRefs.Add(-1) == 0 && l.h != nil {
+		_ = l.h.Close()
+	}
+}
+
+type readPoolStats struct{ cached, inUse, unmapped, inFlight int }
+type flightKey struct {
+	ino uint64
+	rel string
+}
+type rhFlight struct {
+	key        flightKey
+	ino, epoch uint64
+	rel        string
+	started    time.Time
+	done       chan struct{}
+	err        error
+	poisoned   bool
+	joiners    int
+}
+type rhEntry struct {
+	ino, seq uint64
+	h        ReadHandle
+	rels     map[string]bool
+	refs     int
+	lastUsed time.Time
+	unmapped bool
+}
+
+// readHandlePool caches Engine ReadHandles by inode with a strict 1:1 secondary
+// path index (byRel) for Ino==0 lookups, single-flight opens, and off-lock Close.
+type readHandlePool struct {
+	eng                              Engine
+	maxEntries                       int
+	idleTTL, joinMax                 time.Duration
+	nowFn                            func() time.Time
+	mu                               sync.Mutex
+	stopOnce                         sync.Once
+	stopped                          bool
+	stopCh                           chan struct{}
+	entries                          map[uint64]*rhEntry
+	byRel                            map[string]*rhEntry
+	unmapped                         map[*rhEntry]struct{}
+	flights                          map[flightKey]*rhFlight
+	activeFlights                    map[*rhFlight]struct{}
+	minValidEpoch, lastEpoch, lruSeq uint64
+	touched                          map[uint64]time.Time
+}
+
+func newReadHandlePool(eng Engine, maxEntries int, idleTTL time.Duration) *readHandlePool {
+	if maxEntries <= 0 {
+		maxEntries = 512
+	}
+	if idleTTL <= 0 {
+		idleTTL = 2 * time.Minute
+	}
+	p := &readHandlePool{
+		eng: eng, maxEntries: maxEntries, idleTTL: idleTTL, joinMax: fdOpenJoinMax, nowFn: time.Now,
+		stopCh: make(chan struct{}), entries: map[uint64]*rhEntry{}, byRel: map[string]*rhEntry{},
+		unmapped: map[*rhEntry]struct{}{}, flights: map[flightKey]*rhFlight{},
+		activeFlights: map[*rhFlight]struct{}{}, touched: map[uint64]time.Time{},
+	}
+	if eng != nil {
+		eng.OnEpochChange(func(newEpoch uint64) { p.FlushStaleBefore(newEpoch) })
+	}
+	go p.sweepLoop()
+	return p
+}
+
+func normRel(rel string) string {
+	if rel = strings.Trim(rel, "/"); rel == "" || rel == "." {
+		return ""
+	}
+	return path.Clean(rel)
+}
+
+func relMatches(c, root string, sub bool) bool {
+	return c != "" && (c == root || (sub && strings.HasPrefix(c, root+"/")))
+}
+func (p *readHandlePool) acquire(ref NodeRef) (*readHandleLease, error) {
+	return p.acquireCtx(context.Background(), ref)
+}
+
+func (p *readHandlePool) acquireCtx(ctx context.Context, ref NodeRef) (*readHandleLease, error) {
+	if syntheticInode(ref.Ino) {
+		return nil, syscall.EINVAL
+	}
+	rel, fk := normRel(ref.RelPath), flightKey{ino: ref.Ino}
+	if fk.ino == 0 {
+		fk.rel = rel
+	}
+	for ownOpen := false; ; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p.mu.Lock()
+		if p.stopped {
+			p.mu.Unlock()
+			return nil, os.ErrClosed
+		}
+		e := p.entries[ref.Ino] // Invariant B: ref.Ino!=0 hits entries ONLY; never writes byRel
+		if ref.Ino == 0 && rel != "" {
+			e = p.byRel[rel]
+		}
+		if e != nil {
+			lease := p.useEntryLocked(e, p.nowFn())
+			p.mu.Unlock()
+			return lease, nil
+		}
+		if lead := p.flights[fk]; fk != (flightKey{}) && !ownOpen && lead != nil && !lead.poisoned && p.nowFn().Sub(lead.started) < p.joinMax {
+			lead.joiners++
+			p.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-lead.done:
+				if lead.err != nil && !lead.poisoned {
+					if !errors.Is(lead.err, fs.ErrNotExist) && !errors.Is(lead.err, context.Canceled) && !errors.Is(lead.err, context.DeadlineExceeded) {
+						return nil, lead.err
+					}
+					ownOpen = true
+				}
+				continue
+			}
+		}
+		return p.openLocked(ctx, ref, rel, fk)
+	}
+}
+
+func (p *readHandlePool) useEntryLocked(e *rhEntry, now time.Time) *readHandleLease {
+	p.lruSeq++
+	e.refs++
+	e.lastUsed, e.seq, p.touched[e.ino] = now, p.lruSeq, now
+	return &readHandleLease{pool: p, entry: e, h: e.h}
+}
+
+func (p *readHandlePool) openLocked(ctx context.Context, ref NodeRef, rel string, fk flightKey) (*readHandleLease, error) {
+	now := p.nowFn()
+	fl := &rhFlight{key: fk, ino: ref.Ino, epoch: max(p.lastEpoch, p.minValidEpoch), rel: rel, started: now, done: make(chan struct{})}
+	if ref.Ino != 0 {
+		p.touched[ref.Ino] = now
+	}
+	p.activeFlights[fl] = struct{}{}
+	if fk != (flightKey{}) {
+		p.flights[fk] = fl
+	}
+	p.mu.Unlock()
+	h, attr, err := p.eng.OpenRead(ctx, ref)
+	var toClose []ReadHandle
+	p.mu.Lock()
+	delete(p.activeFlights, fl)
+	if p.flights[fk] == fl {
+		delete(p.flights, fk)
+	}
+	if err != nil || p.stopped {
+		if p.stopped {
+			err, toClose = os.ErrClosed, append(toClose, h)
+		}
+		fl.err = err
+		close(fl.done)
+		p.mu.Unlock()
+		closeHandles(toClose)
+		return nil, err
+	}
+	if fl.poisoned || (p.minValidEpoch > 0 && h.Epoch() < p.minValidEpoch) {
+		fl.poisoned = true
+		close(fl.done)
+		p.mu.Unlock()
+		return newUnpooledLease(h), nil
+	}
+	ino := h.Ino()
+	if ino == 0 {
+		ino = max(attr.Ino, ref.Ino)
+	}
+	p.lastEpoch, now = max(p.lastEpoch, h.Epoch()), p.nowFn()
+	var lease *readHandleLease
+	if existing := p.entries[ino]; existing != nil && h.Epoch() <= existing.h.Epoch() {
+		toClose = append(toClose, h)
+		lease = p.useEntryLocked(existing, now)
+	} else {
+		p.unmapLocked(existing, &toClose)
+		p.lruSeq++
+		e := &rhEntry{ino: ino, seq: p.lruSeq, h: h, refs: 1, lastUsed: now}
+		p.entries[ino], p.touched[ino] = e, now
+		lease = &readHandleLease{pool: p, entry: e, h: h}
+	}
+	p.bindRelLocked(lease.entry, rel)
+	p.evictLRULocked(&toClose)
+	close(fl.done)
+	p.mu.Unlock()
+	closeHandles(toClose)
+	return lease, nil
+}
+
+func (p *readHandlePool) bindRelLocked(e *rhEntry, rel string) {
+	if rel == "" {
+		return
+	}
+	if prev := p.byRel[rel]; prev != nil && prev != e {
+		delete(prev.rels, rel)
+	}
+	if e.rels == nil {
+		e.rels = map[string]bool{}
+	}
+	e.rels[rel], p.byRel[rel] = true, e
+}
+
+func (p *readHandlePool) evictLRULocked(toClose *[]ReadHandle) {
+	for len(p.entries) > p.maxEntries {
+		var victim *rhEntry
+		for _, e := range p.entries {
+			if e.refs <= 0 && (victim == nil || e.seq < victim.seq) {
+				victim = e
+			}
+		}
+		if victim == nil {
+			return
+		}
+		p.unmapLocked(victim, toClose)
+	}
+}
+
+func (p *readHandlePool) unmapLocked(e *rhEntry, toClose *[]ReadHandle) (closed, marked int) {
+	if e == nil || e.unmapped {
+		return 0, 0
+	}
+	e.unmapped = true
+	delete(p.entries, e.ino)
+	for r := range e.rels {
+		if p.byRel[r] == e {
+			delete(p.byRel, r)
+		}
+	}
+	e.rels = nil
+	if e.refs <= 0 {
+		*toClose = append(*toClose, e.h)
+		return 1, 0
+	}
+	p.unmapped[e] = struct{}{}
+	return 0, 1
+}
+
+func (p *readHandlePool) releaseEntry(e *rhEntry) {
+	var toClose []ReadHandle
+	p.mu.Lock()
+	if e.refs--; e.refs <= 0 {
+		e.refs = 0
+		if e.unmapped {
+			delete(p.unmapped, e)
+			toClose = append(toClose, e.h)
+		} else {
+			e.lastUsed = p.nowFn()
+			p.evictLRULocked(&toClose)
+		}
+	}
+	p.mu.Unlock()
+	closeHandles(toClose)
+}
+
+func (p *readHandlePool) invalidatePath(rel string, includeSubtree bool) (closed, marked int) {
+	if rel = normRel(rel); p == nil || rel == "" {
+		return 0, 0
+	}
+	var toClose []ReadHandle
+	p.mu.Lock()
+	hitInos := map[uint64]bool{}
+	for r, e := range p.byRel {
+		if relMatches(r, rel, includeSubtree) {
+			hitInos[e.ino] = true
+			c, m := p.unmapLocked(e, &toClose)
+			closed, marked = closed+c, marked+m
+		}
+	}
+	for fl := range p.activeFlights {
+		if hitInos[fl.ino] || relMatches(fl.rel, rel, includeSubtree) {
+			fl.poisoned = true
+		}
+	}
+	p.mu.Unlock()
+	closeHandles(toClose)
+	return closed, marked
+}
+
+func (p *readHandlePool) invalidateInode(ino uint64) (closed, marked int) {
+	if p == nil || ino == 0 {
+		return 0, 0
+	}
+	var toClose []ReadHandle
+	p.mu.Lock()
+	e := p.entries[ino]
+	for fl := range p.activeFlights {
+		if fl.ino == ino || (fl.ino == 0 && e != nil && e.rels[fl.rel]) {
+			fl.poisoned = true
+		}
+	}
+	closed, marked = p.unmapLocked(e, &toClose)
+	p.mu.Unlock()
+	closeHandles(toClose)
+	return closed, marked
+}
+
+func (p *readHandlePool) renamePath(oldRel, newRel string) {
+	if oldRel, newRel = normRel(oldRel), normRel(newRel); oldRel == "" || newRel == "" || oldRel == newRel {
+		return
+	}
+	type relMove struct {
+		dst string
+		e   *rhEntry
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for fl := range p.activeFlights {
+		if relMatches(fl.rel, oldRel, true) || relMatches(fl.rel, newRel, true) {
+			fl.poisoned = true
+		}
+	}
+	var moves []relMove
+	for r, e := range p.byRel {
+		if relMatches(r, oldRel, true) {
+			moves = append(moves, relMove{newRel + strings.TrimPrefix(r, oldRel), e})
+		}
+		if relMatches(r, oldRel, true) || relMatches(r, newRel, true) {
+			delete(e.rels, r)
+			delete(p.byRel, r)
+		}
+	}
+	for _, m := range moves {
+		p.bindRelLocked(m.e, m.dst)
+	}
+}
+
+func (p *readHandlePool) FlushStale() (closed, marked int) { return p.FlushStaleBefore(0) }
+
+func (p *readHandlePool) FlushStaleBefore(beforeEpoch uint64) (closed, marked int) {
+	var toClose []ReadHandle
+	p.mu.Lock()
+	p.minValidEpoch = max(p.minValidEpoch, beforeEpoch)
+	for fl := range p.activeFlights {
+		if beforeEpoch == 0 || fl.epoch < beforeEpoch {
+			fl.poisoned = true
+		}
+	}
+	for _, e := range p.entries {
+		if beforeEpoch == 0 || e.h.Epoch() < beforeEpoch {
+			c, m := p.unmapLocked(e, &toClose)
+			closed, marked = closed+c, marked+m
+		}
+	}
+	p.mu.Unlock()
+	closeHandles(toClose)
+	return closed, marked
+}
+
+func (p *readHandlePool) HasOpenRefs(rel string) bool {
+	if rel = normRel(rel); p == nil || rel == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.byRel[rel] != nil && p.byRel[rel].refs > 0
+}
+
+func (p *readHandlePool) hasEntryInoLocked(ino uint64, needRefs bool) bool {
+	if e := p.entries[ino]; e != nil && (!needRefs || e.refs > 0) {
+		return true
+	}
+	for e := range p.unmapped {
+		if e.ino == ino {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *readHandlePool) HasOpenInode(ino uint64) bool {
+	if ino == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hasEntryInoLocked(ino, true)
+}
+
+func (p *readHandlePool) RecentlyOpened(ino uint64, within time.Duration) bool {
+	if p == nil || ino == 0 {
+		return false
+	}
+	if within <= 0 {
+		within = p.idleTTL + 3*time.Minute
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.hasEntryInoLocked(ino, false) {
+		return true
+	}
+	at, ok := p.touched[ino]
+	return ok && p.nowFn().Sub(at) <= within
+}
+
+func (p *readHandlePool) Stats() readPoolStats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	inUse := len(p.unmapped)
+	for _, e := range p.entries {
+		if e.refs > 0 {
+			inUse++
+		}
+	}
+	return readPoolStats{cached: len(p.entries), inUse: inUse, unmapped: len(p.unmapped), inFlight: len(p.activeFlights)}
+}
+
+func (p *readHandlePool) sweepLoop() {
+	ticker := time.NewTicker(min(30*time.Second, max(p.idleTTL/2, 5*time.Millisecond)))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.stopCh:
+			return
+		case <-ticker.C:
+			var toClose []ReadHandle
+			p.mu.Lock()
+			if !p.stopped {
+				now := p.nowFn()
+				for _, e := range p.entries {
+					if e.refs <= 0 && now.Sub(e.lastUsed) >= p.idleTTL {
+						p.unmapLocked(e, &toClose)
+					}
+				}
+				for ino, at := range p.touched {
+					if now.Sub(at) > p.idleTTL+3*time.Minute {
+						delete(p.touched, ino)
+					}
+				}
+			}
+			p.mu.Unlock()
+			closeHandles(toClose)
+		}
+	}
+}
+
+func (p *readHandlePool) Stop() {
+	if p == nil {
+		return
+	}
+	p.stopOnce.Do(func() {
+		p.mu.Lock()
+		p.stopped = true
+		p.touched = map[uint64]time.Time{}
+		p.mu.Unlock()
+		close(p.stopCh)
+		p.FlushStale()
+	})
+}
+
+func closeHandles(handles []ReadHandle) {
+	for _, h := range handles {
+		if h != nil {
+			_ = h.Close()
+		}
+	}
+}
