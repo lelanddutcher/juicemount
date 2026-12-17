@@ -1,4 +1,68 @@
-# Dev setup — passwordless mount/unmount for automated testing
+# Dev setup
+
+This guide is for people who build or test JuiceMount from source. It covers:
+
+1. [Toolchain and git hooks](#toolchain-and-git-hooks)
+2. [Testing on a Mac with no password and no side effects](#isolated-mac-testing-no-password-no-side-effects) (`test/mac-isolated/run.sh`)
+3. [Passwordless mount/unmount for the real app](#passwordless-mountunmount-for-automated-testing)
+4. [Build numbers and `release/builds.tsv`](#build-numbers-and-releasebuildstsv)
+5. [Developer reference](#developer-reference): build, headless CLI, configuration, logs, layout
+
+If you only want to install JuiceMount, use the [README](../README.md#quick-start). To have an AI agent do the
+install for you, see [`agent-setup.md`](agent-setup.md).
+
+## Toolchain and git hooks
+
+- **Go 1.26.12.** This is the `go` line in `go.mod`. A different toolchain may build, but this is the one the
+  repository pins.
+- **macOS 26 or later with Xcode command-line tools** (Swift 5.9+) to build the app. Much of the server-side
+  Go code (the Manager, the Redis proxy) also builds and tests on Linux.
+- **macFUSE.** The bundled JuiceFS engine still mounts through macFUSE, so a Mac that runs the app needs it.
+  A direct engine that does not is in progress and off by default.
+- **gitleaks** (`brew install gitleaks`) for the pre-commit hook.
+
+Enable the versioned hooks once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+- `.githooks/pre-commit` runs `gitleaks protect --staged` on the staged changes only. It prints a hint and
+  skips if `gitleaks` is not installed. Remove a real secret (and rotate it); allow a false positive in
+  a `.gitleaksignore` file (the repository does not ship one yet).
+- `.githooks/commit-msg` rejects `Co-Authored-By:` trailers and "Generated with ..." footers that name an AI tool.
+  This repository does not carry AI attribution in commits or PRs.
+
+See [`.githooks/README.md`](../.githooks/README.md). Beyond the hooks: one theme per PR, run `go vet ./...` and
+`go test -race` on the packages you touched.
+
+## Isolated Mac testing: no password, no side effects
+
+`test/mac-isolated/run.sh` builds (optionally), mounts and exercises JuiceMount on a Mac without a password
+prompt and without touching your real install. It uses a private scratch root, a scratch loopback Redis and a
+scratch JuiceFS volume, runs the bundled service with `JM_APP_ISOLATION=1`, mounts at `$ISO/volume`, writes and
+reads a random file with SHA-256 checks, then tears everything down and fails if any process or mount is left.
+
+It never touches `/Applications/JuiceMount.app`, `/Volumes`, `launchctl`, `SMAppService`, the Keychain or `sudo`.
+It needs macOS, `redis-server` and `python3`.
+
+```sh
+test/mac-isolated/run.sh --build                     # ad-hoc build, then run
+test/mac-isolated/run.sh                             # reuse the bundle in --build-dir
+test/mac-isolated/run.sh --volume-name "My Pool"
+```
+
+Options: `--build`, `--build-dir DIR` (default `$HOME/jm-test-build`), `--iso-root DIR` (default `$HOME/jm-iso`),
+`--volume-name NAME`, `--no-isolation-negative-test`. Loopback ports `21379`, `21049`, `21050` and `21568`
+(override with `JM_ISO_REDIS_PORT`, `JM_ISO_NFS_PORT`, `JM_ISO_METRICS_PORT`, `JM_ISO_FUSE_METRICS_PORT`).
+Exit `0` is a pass, `3` means only teardown failed. Logs stay in `$ISO/logs`. The full check list and option
+table are in [`test/mac-isolated/README.md`](../test/mac-isolated/README.md).
+
+The harness is for engine and mount behavior. It does not register the production eject helper (the
+isolated app refuses `--prepare-eject-helper`). Test the helper path with a Developer ID build, as described
+in [`signing.md`](signing.md).
+
+## Passwordless mount/unmount for automated testing
 
 JuiceMount's mount and unmount paths require root privileges
 because macOS's `mount_nfs(8)` and `umount(8)` are restricted system
@@ -16,7 +80,7 @@ on your local machine. With it configured:
 
 ## Why this is safe
 
-The sudoers entry grants password-free execution of exactly four
+The sudoers entry grants password-free execution of exactly three
 binaries with restricted argument shapes:
 
 - `/sbin/mount_nfs` — mount an NFS volume
@@ -124,13 +188,25 @@ For headless testing or non-app deployment, `cmd/jm5` runs the same NFS
 server as a standalone process:
 
 ```bash
-./scripts/build-cli.sh                # builds /tmp/jm5
-/tmp/jm5 --redis redis://127.0.0.1:6379/1 \
-         --mount /Volumes/zpool \
-         --listen 127.0.0.1:11049 \
-         --db /tmp/jm5.db \
-         --cache-size 100000
+./scripts/build-cli.sh                # builds build/jm5, plus the juicefs and mount probe beside it
+./build/jm5 --redis redis://127.0.0.1:6379/1 \
+            --mount /Volumes/zpool \
+            --listen 127.0.0.1:11049 \
+            --db "$HOME/jm5.db" \
+            --cache-size 100000
 ```
+
+`jm5` runs only the pinned `juicefs` that `build-cli.sh` places beside it, never one found on `PATH`.
+
+## Build numbers and `release/builds.tsv`
+
+`release/builds.tsv` is the ledger of issued build numbers: tab-separated columns `build`, `version`,
+`channel`, `commit`, `notes`. A distribution build (`./scripts/build-app.sh --distribution`) refuses unless its
+`JM_BUILD_NUMBER` is greater than every row in the ledger and every `sparkle:version` in the published update
+feed. Append a row after each build is issued. Rows marked `private-test` reserve their number: do not reuse it.
+At the time of writing the public builds are 37 (0.5.0) and 38 (0.5.1), and the next public build must be 41
+or higher. Check the file itself, not this paragraph, before you build. Signing, notarization and the other
+`JM_*` variables are in [`signing.md`](signing.md).
 
 ## Configuration reference
 
@@ -177,42 +253,44 @@ End users configure everything through the app's Preferences window
 ## Repo layout
 
 ```
-JuiceMount6/
-├── README.md                  — public-facing overview
-├── ROADMAP.md                 — phased status
-├── ARCHITECTURE_juicemount.md — system architecture, data flows
-├── MENU_BAR_APP.md            — popover features, shortcuts, troubleshooting
-├── CHANGELOG.md               — release notes
-├── credentials.md             — sensitive infra config (gitignored)
+juicemount/
+├── README.md                  - public-facing overview
+├── ARCHITECTURE_juicemount.md - system architecture, data flows
+├── MENU_BAR_APP.md            - popover features, shortcuts, troubleshooting
+├── CHANGELOG.md               - release notes
+├── .githooks/                 - pre-commit (gitleaks) and commit-msg hooks
+├── release/builds.tsv         - ledger of issued build numbers
+├── skills/juicemount-setup/   - Agent Skill: install, enroll, verify, troubleshoot
 │
-├── app/JuiceMount/            — Swift Package: menu-bar app
+├── app/JuiceMount/            - Swift Package: menu-bar app
 │   └── Sources/
-│       ├── JuiceMountCore/    — C interop layer over libnfsd.h
-│       └── JuiceMount/        — App.swift, UI, ServerController, NFSBridge
+│       ├── JuiceMountCore/    - C interop layer over libnfsd.h
+│       └── JuiceMount/        - App.swift, UI, ServerController, NFSBridge
 │
-├── bridge/cbridge.go          — Go c-archive exports (Start/Stop/Stats/Pin/...)
-├── cmd/jm5/                   — headless server CLI
-├── cmd/juicemount/            — control client CLI (talks to the app via HTTP)
-├── cmd/juicemount-manager/    — server-side Manager web UI binary
+├── bridge/cbridge.go          - Go c-archive exports (Start/Stop/Stats/Pin/...)
+├── cmd/jm5/                   - headless server CLI
+├── cmd/juicemount/            - control client CLI (talks to the app via HTTP)
+├── cmd/juicemount-manager/    - server-side Manager web UI binary
 │
-├── nfs/                       — NFS handler, read/write paths, fd pool,
+├── nfs/                       - NFS handler, read/write paths, fd pool,
 │                                readahead, membuf, write spool + drainer
-├── metadata/                  — SQLite store + Redis sync + FTS5 search
-├── cache/                     — direct SSD cache reader (Priority-2 reads)
-├── health/                    — FUSEManager, monitor loop, network watcher
+├── metadata/                  - SQLite store + Redis sync + FTS5 search
+├── cache/                     - direct SSD cache reader (Priority-2 reads)
+├── health/                    - FUSEManager, monitor loop, network watcher
 │
 ├── internal/
-│   ├── cache/pin/             — pin store + prefetcher + verify-and-repair
-│   ├── jmlog/                 — structured JSON logging with rotation
-│   ├── manager/               — JuiceMount Manager server implementation
-│   ├── metrics/               — RPC counters, /metrics HTTP endpoint
-│   ├── nfs/                   — vendored go-nfs fork (see NOTICE)
-│   └── nle/                   — Premiere/Resolve/FCPX project parsers
+│   ├── cache/pin/             - pin store + prefetcher + verify-and-repair
+│   ├── jmlog/                 - structured JSON logging with rotation
+│   ├── manager/               - JuiceMount Manager server implementation
+│   ├── metrics/               - RPC counters, /metrics HTTP endpoint
+│   ├── nfs/                   - vendored go-nfs fork (see NOTICE)
+│   └── nle/                   - Premiere/Resolve/FCPX project parsers
 │
-├── server/                    — docker-compose stack + TrueNAS install docs
-├── scripts/                   — build, install, uninstall, QA suite
-├── test/                      — integration / e2e / workflow / benchmarks
-└── docs/                      — engineering docs, QA procedure, state
+├── server/                    - docker-compose stack, juicemount-setup.sh, install and restore docs
+├── scripts/                   - build, install, uninstall, QA suite
+├── test/                      - integration / e2e / workflow / benchmarks
+│   └── mac-isolated/          - zero-password isolated Mac harness (run.sh)
+└── docs/                      - engineering docs, signing, agent setup
 ```
 
 ## How a read happens
@@ -248,5 +326,4 @@ Close → fsync → mark "ready" → ACK to Finder   (durable + fast; no wait on
 Reads of a just-written file are served from the spool until the drainer
 copies it through (3-tier read lookup: spool → cache/readahead/memBuf →
 FUSE). With the spool disabled, writes use the direct-to-FUSE path
-unchanged. Full detail: `ARCHITECTURE_juicemount.md` § 15 and
-`docs/ROADMAP/option-2-spool.md`.
+unchanged. Full detail: `ARCHITECTURE_juicemount.md` § 15.
