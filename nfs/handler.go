@@ -6253,12 +6253,6 @@ func (f *cachedFile) ensureLease() (*readHandleLease, error) {
 	return f.retainLease()
 }
 
-func (f *cachedFile) peekLease() *readHandleLease {
-	f.fdMu.Lock()
-	defer f.fdMu.Unlock()
-	return f.lease
-}
-
 // openReadLease opens or joins the read handle of ref within the read-open
 // bound. Without a pool the file at fusePath opens unpooled, and its lease
 // owns the descriptor: the last Release closes it, even after a timeout.
@@ -6450,7 +6444,7 @@ func (f *cachedFile) boundedFUSEReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	read, unused := leasedRead(l)
-	n, err := joinOrReadFUSE(read, f.pendingReadKey(off, len(p)), f.name, p, off, fuseReadTimeout())
+	n, err := joinOrReadFUSE(read, f.pendingReadKey(l, off, len(p)), f.name, p, off, fuseReadTimeout())
 	unused()
 	return n, err
 }
@@ -6459,8 +6453,7 @@ func (f *cachedFile) boundedFUSEReadAt(p []byte, off int64) (int, error) {
 // when it must never join: no open-time identity, or a name the sidecar cache
 // takes (AppleDouble ._ files, .DS_Store and the like), because a complete
 // read of one seeds that shared cache.
-func (f *cachedFile) pendingReadKey(off int64, n int) *pendingReadKey {
-	l := f.peekLease()
+func (f *cachedFile) pendingReadKey(l *readHandleLease, off int64, n int) *pendingReadKey {
 	if f.cachedInfo == nil || l == nil || f.inode == 0 || syntheticInode(f.inode) ||
 		isAppleDoubleNFSPath(f.name) || cacheableMetaName(path.Base(f.name)) {
 		return nil
@@ -6620,10 +6613,13 @@ func boundedDescriptorStatRelease(src metrics.FUSESource, fd *os.File, bound tim
 	}
 	ch := make(chan result, 1)
 	go func() {
-		fi, err := fd.Stat()
-		ch <- result{fi, err}
-		<-gate
-		release()
+		var r result
+		func() {
+			defer release()
+			defer func() { <-gate }()
+			r.info, r.err = fd.Stat()
+		}()
+		ch <- r
 	}()
 	select {
 	case r := <-ch:

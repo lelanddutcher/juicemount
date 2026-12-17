@@ -428,7 +428,7 @@ func TestJUKEBOXJoinFollowsInodeAcrossRename(t *testing.T) {
 	if pendingFUSEReadResults.len() != 1 {
 		t.Fatal("a synthetic forget dropped a real inode's pread")
 	}
-	if (&cachedFile{name: "s", inode: syntheticInodeBit | 1, lease: testLease, cachedInfo: &snapshotFileInfo{}}).pendingReadKey(0, 1) != nil {
+	if (&cachedFile{name: "s", inode: syntheticInodeBit | 1, cachedInfo: &snapshotFileInfo{}}).pendingReadKey(testLease, 0, 1) != nil {
 		t.Fatal("a synthetic inode got a join key")
 	}
 	fp.unblock()

@@ -536,24 +536,24 @@ func TestJUKEBOXJoinOffCases(t *testing.T) {
 // files without identity never join (a sidecar read seeds the shared cache).
 func TestCachedFilePendingReadKey(t *testing.T) {
 	mt := time.Unix(100, 5)
-	f := &cachedFile{name: "dir/reel.mov", inode: 9, lease: testLease, cachedInfo: &snapshotFileInfo{size: 77, mtime: mt}}
-	k := f.pendingReadKey(4096, 512)
+	f := &cachedFile{name: "dir/reel.mov", inode: 9, cachedInfo: &snapshotFileInfo{size: 77, mtime: mt}}
+	k := f.pendingReadKey(testLease, 4096, 512)
 	if k == nil || k.name != "dir/reel.mov" || k.ino != 9 || k.size != 77 || k.mtime != mt.UnixNano() ||
 		k.epoch != 1 || k.off != 4096 || k.n != 512 {
 		t.Fatalf("key = %+v", k)
 	}
-	if (&cachedFile{name: "dir/._reel.mov", lease: testLease, cachedInfo: &snapshotFileInfo{}}).pendingReadKey(0, 1) != nil {
+	if (&cachedFile{name: "dir/._reel.mov", cachedInfo: &snapshotFileInfo{}}).pendingReadKey(testLease, 0, 1) != nil {
 		t.Fatal("an AppleDouble sidecar must not join")
 	}
-	if (&cachedFile{name: "dir/.DS_Store", lease: testLease, cachedInfo: &snapshotFileInfo{}}).pendingReadKey(0, 1) != nil {
+	if (&cachedFile{name: "dir/.DS_Store", cachedInfo: &snapshotFileInfo{}}).pendingReadKey(testLease, 0, 1) != nil {
 		t.Fatal(".DS_Store (sidecar-cached) must not join")
 	}
 	v := metadata.MirrorToken{Incarnation: "i", Revision: 3}
-	g := &cachedFile{name: "x", inode: 4, lease: testLease, cachedInfo: &snapshotFileInfo{}, cacheIdentity: metadata.CachedFileIdentity{Version: v}}
-	if k := g.pendingReadKey(0, 1); k == nil || k.version != v {
+	g := &cachedFile{name: "x", inode: 4, cachedInfo: &snapshotFileInfo{}, cacheIdentity: metadata.CachedFileIdentity{Version: v}}
+	if k := g.pendingReadKey(testLease, 0, 1); k == nil || k.version != v {
 		t.Fatalf("the mirror revision must be part of the key: %+v", k)
 	}
-	if (&cachedFile{name: "x", lease: testLease}).pendingReadKey(0, 1) != nil {
+	if (&cachedFile{name: "x"}).pendingReadKey(testLease, 0, 1) != nil {
 		t.Fatal("a file without open-time identity must not join")
 	}
 }

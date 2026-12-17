@@ -541,7 +541,9 @@ func (rm *ReadaheadManager) acquireRead(ref NodeRef) (*readHandleLease, error) {
 	}
 	reads := rm.reads
 	rm.mu.Unlock()
-	return reads.acquire(ref)
+	ctx, cancel := rm.stopContext(readOpenTimeout())
+	defer cancel()
+	return reads.acquireCtx(ctx, ref)
 }
 
 // shareReads makes the manager lease from the handler's pool.
@@ -555,10 +557,10 @@ func (rm *ReadaheadManager) shareReads(p *readHandlePool) {
 	}
 }
 
-// statContext bounds a handle stat by fuseStatTimeout and ends it when the
-// manager stops, so a hung stat cannot hold Stop.
-func (rm *ReadaheadManager) statContext() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
+// stopContext bounds a handle call by bound and ends it when the manager
+// stops, so a hung call cannot hold Stop.
+func (rm *ReadaheadManager) stopContext(bound time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	go func() {
 		select {
 		case <-rm.stopCh:
@@ -567,6 +569,12 @@ func (rm *ReadaheadManager) statContext() (context.Context, context.CancelFunc) 
 		}
 	}()
 	return ctx, cancel
+}
+
+// statContext bounds a handle stat by fuseStatTimeout and ends it when the
+// manager stops, so a hung stat cannot hold Stop.
+func (rm *ReadaheadManager) statContext() (context.Context, context.CancelFunc) {
+	return rm.stopContext(fuseStatTimeout())
 }
 
 // blockGate is the background data-gate slot a speculative block holds. A

@@ -2,6 +2,8 @@ package nfs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -12,9 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/slicegraph"
+	"github.com/lelanddutcher/juicemount/cache"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	"github.com/lelanddutcher/juicemount/metadata"
+	"github.com/redis/go-redis/v9"
 )
 
 // blockHandle is a handle whose ReadAt waits for release (or Stat for ctx).
@@ -513,6 +519,231 @@ func TestAsyncConfirmPhantomPurgeSkippedNonFUSE(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if store.LookupByPath("clip.mov") == nil {
 		t.Fatal("asyncConfirmPhantomPurge purged a valid entry on a non-FUSE engine")
+	}
+}
+
+// acceptOfflineReplacement on a non-FUSE engine must evict any pooled read
+// handle at the pre-mutation destination inode (even though Store already
+// rewrote destination.Path before cache/handle invalidation runs).
+func TestOfflineReplacementEvictsDestinationHandleNonFUSE(t *testing.T) {
+	oldOffline := pin.IsOffline()
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(oldOffline) })
+
+	eng := newPoolMockEngine()
+	eng.caps.UsesFUSE = false
+	h, store := engineHandler(t, eng, t.TempDir())
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	spoolMeta := metadata.NewSpoolStore(store.DB())
+	store.SetSpoolStore(spoolMeta)
+	spool, err := NewSpoolStore(t.TempDir(), 0, spoolMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { spool.Stop() })
+	if _, err := NewDrainer(spool, DrainerConfig{FuseRoot: h.fusePath}); err != nil {
+		t.Fatal(err)
+	}
+	h.SetSpool(spool, nil)
+
+	const logicalURL = "redis://127.0.0.1:6379/1"
+	backendDigest, err := cache.BackendIdentity(logicalURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := cache.VolumeBinding{
+		Version:   1,
+		Backend:   backendDigest,
+		UUID:      "format-one",
+		BlockSize: cache.DefaultBlockSize,
+	}
+	if err := cache.SaveVolumeBinding(store, binding); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := cache.NewSession(cache.SessionConfig{
+		Store:        store,
+		LogicalURL:   logicalURL,
+		StateDir:     t.TempDir(),
+		Options:      &redis.Options{Addr: "127.0.0.1:6379"},
+		VerifyReader: func(*cache.Reader) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sess.Stop() })
+	gate, err := metadata.OpenCachePathEligibility(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetBoundCacheSession(sess, nil, gate)
+
+	const destIno = uint64(42)
+	origDest := metadata.MakeEntry("clip.mov", false, 12, time.Unix(1700000001, 0), 41)
+	origDest.MtimeNsecKnown = true
+	if err := store.Insert(origDest); err != nil {
+		t.Fatal(err)
+	}
+
+	obs, err := gate.CaptureCachePath("clip.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pathBinding := metadata.CachePathBinding{Digest: binding.Backend, FormatUUID: binding.UUID}
+	proof := metadata.RedisPathProof{
+		FormatUUID: binding.UUID,
+		Path:       obs.Path,
+		Root:       metadata.RedisPathNode{Path: ".", Inode: 1, ParentInode: 1, Type: 2},
+		Nodes: []metadata.RedisPathNode{{
+			Path: "clip.mov", Inode: 41, ParentInode: 1, Size: 12, Type: 1, MtimeSec: 1700000001,
+		}},
+	}
+	if err := gate.ConfirmCachePath(pathBinding, obs, proof); err != nil {
+		t.Fatal(err)
+	}
+	id, ok := store.LookupCachedFileIdentity("clip.mov")
+	if !ok {
+		t.Fatal("missing cached destination identity")
+	}
+	destRef, ok := gate.SnapshotEligibleCachePath(pathBinding, id)
+	if !ok {
+		t.Fatal("destination not snapshot-eligible")
+	}
+	priorSpool, err := spool.OpenWrite("prior.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorSrc := metadata.MakeEntry("prior.mov", false, 5, time.Unix(1700000002, 0), destIno)
+	priorSrc.LocalOnly = true
+	priorSrc.MtimeNsecKnown = true
+	if err := store.Insert(priorSrc); err != nil {
+		t.Fatal(err)
+	}
+	priorParents, err := store.CaptureSpoolRenameParents("prior.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorTok, err := store.CaptureMirror("prior.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := priorSpool.WriteAt([]byte("prior"), 0); err != nil {
+		t.Fatal(err)
+	}
+	priorSpool.ReleaseHandle()
+	priorImg, err := spool.openReplacementImage(priorSpool.spoolFile, priorSpool.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorMeta, err := priorImg.Seal()
+	if err != nil {
+		priorImg.Close()
+		t.Fatal(err)
+	}
+	_ = priorSpool.file.Close()
+	priorSpool.file = nil
+	priorSpool.closed = true
+	priorSpool.writing.Store(false)
+	priorSpool.writtenEnd, priorSpool.contiguousEnd = priorMeta.Size, priorMeta.Size
+
+	graph := slicegraph.Graph{
+		Version: slicegraph.Version,
+		Length:  12,
+		Chunks:  []slicegraph.Chunk{{Index: 0, Extents: []slicegraph.Extent{{Pos: 0, SliceID: 101, Size: 12, Len: 12}}}},
+	}
+	encodedGraph, err := graph.Canonical()
+	if err != nil {
+		priorImg.Close()
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(encodedGraph)
+	op1, err := metadata.NewSpoolCustodyID()
+	if err != nil {
+		priorImg.Close()
+		t.Fatal(err)
+	}
+	_, priorSourceEpoch, err := spoolMeta.DrainBase(priorSpool.id)
+	if err != nil {
+		priorImg.Close()
+		t.Fatal(err)
+	}
+	priorW := metadata.SpoolReplacementWitness{
+		Version:            1,
+		OperationID:        op1,
+		SourceRowID:        priorSpool.id,
+		SourceFile:         priorSpool.spoolFile,
+		SourceIdentity:     priorImg.identity,
+		Source:             priorTok,
+		SourceParents:      priorParents,
+		Image:              priorMeta,
+		CurrentDestination: destRef.Chain[len(destRef.Chain)-1].Token,
+		Destination:        destRef,
+		Binding:            pathBinding,
+		Graph:              encodedGraph,
+		GraphDigest:        hex.EncodeToString(digest[:]),
+		SourceEpoch:        priorSourceEpoch,
+		AcceptedEpoch:      priorSourceEpoch,
+	}
+	if _, err := store.AcceptSpoolReplacement(priorW, func() error { return nil }); err != nil {
+		priorImg.Close()
+		t.Fatal(err)
+	}
+	priorImg.Close()
+	priorSpool.replacement = &priorW
+	priorSpool.nfsPath = "clip.mov"
+	if !spool.index.Move("prior.mov", "clip.mov", priorSpool) {
+		t.Fatal("failed to move prior replacement in spool index")
+	}
+
+	// Cache a pooled read handle at the pre-mutation destination inode.
+	eng.setPath("clip.mov", destIno)
+	lease, err := h.reads.acquire(NodeRef{Ino: destIno, RelPath: "clip.mov"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	h.reads.mu.Lock()
+	_, cachedBefore := h.reads.entries[destIno]
+	h.reads.mu.Unlock()
+	if !cachedBefore {
+		t.Fatal("expected pooled read handle at destination inode before replacement")
+	}
+
+	destEntry := store.LookupByPath("clip.mov")
+	if destEntry == nil || destEntry.Inode != destIno || !destEntry.LocalOnly {
+		t.Fatalf("unexpected pre-replacement destination entry: %+v", destEntry)
+	}
+	srcSpool, err := spool.OpenWrite("src.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcSpool.WriteAt([]byte("new-edit"), 0); err != nil {
+		t.Fatal(err)
+	}
+	srcSpool.ReleaseHandle()
+	srcEntry := metadata.MakeEntry("src.mov", false, 8, time.Unix(1700000003, 0), h.nextSyntheticInode())
+	srcEntry.LocalOnly = true
+	srcEntry.MtimeNsecKnown = true
+	if err := store.Insert(srcEntry); err != nil {
+		t.Fatal(err)
+	}
+	srcEntry = store.LookupByPath("src.mov")
+
+	jfs := &juiceFS{handler: h}
+	handled, err := jfs.acceptOfflineReplacement(srcEntry, destEntry, &namespaceOperation{})
+	if !handled || err != nil {
+		t.Fatalf("acceptOfflineReplacement handled=%v err=%v", handled, err)
+	}
+
+	h.reads.mu.Lock()
+	_, cachedAfter := h.reads.entries[destIno]
+	h.reads.mu.Unlock()
+	if cachedAfter {
+		t.Fatalf("pooled read handle at destination inode %d remained cached after offline replacement", destIno)
+	}
+	if eng.handles[0].closes.Load() != 1 {
+		t.Fatalf("destination handle closes = %d, want 1", eng.handles[0].closes.Load())
 	}
 }
 

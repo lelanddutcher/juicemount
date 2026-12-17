@@ -172,14 +172,23 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 		op.blockReads()
 		return refuse(metadata.ErrMirrorConflict)
 	}
-	sourceIno := h.invalidateReadCaches(source.Path)
-	destinationIno := h.invalidateReadCaches(destination.Path)
-	h.invalidatePooledFDs(source.Path)
-	h.invalidatePooledFDs(destination.Path)
-	h.reads.invalidateInode(sourceIno)
-	h.reads.invalidateInode(destinationIno)
-	h.clearWriteSize(source.Path)
-	h.clearWriteSize(destination.Path)
+	for _, p := range []string{source.Path, destination.Path} {
+		if h.memBuf != nil {
+			h.memBuf.Invalidate(p)
+		}
+		h.invalidatePooledFDs(p)
+		h.clearWriteSize(p)
+	}
+	for _, ino := range []uint64{source.Inode, destination.Inode} {
+		if ino == 0 {
+			continue
+		}
+		pendingFUSEReadResults.forgetIno(ino)
+		if cr := h.cacheReader.Load(); cr != nil {
+			cr.InvalidateSliceCache(ino)
+		}
+		h.reads.invalidateInode(ino)
+	}
 	// Local acceptance is not a remote namespace change. Peers must not see
 	// a rename event until a conditional remote publication has committed.
 	return true, nil
