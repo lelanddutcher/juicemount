@@ -1591,3 +1591,344 @@ func (s *jmSlowPutStorage) Put(key string, in io.Reader, getters ...object.AttrG
 	<-s.release
 	return s.ObjectStorage.Put(key, in, getters...)
 }
+
+func startJMEngineInTest(t *testing.T, includeNoAgent bool, extraArgs ...string) (string, *os.File, <-chan error) {
+	t.Helper()
+	m := meta.NewClient("memkv://", nil)
+	format := &meta.Format{
+		Name:      "direct-test",
+		UUID:      uuid.New().String(),
+		Storage:   "mem",
+		BlockSize: jmDoorBlock >> 10,
+	}
+	if err := m.Init(format, true); err != nil {
+		t.Fatalf("memkv init: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove("/tmp/juicefs.memkv.setting.json") })
+
+	path := jmDoorSocketPath(t)
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.SetUnlinkOnClose(false)
+	lf, err := l.File()
+	_ = l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		_ = lf.Close()
+		t.Fatal(err)
+	}
+	lfd, err := syscall.Dup(int(lf.Fd()))
+	if err != nil {
+		_ = lf.Close()
+		_ = pr.Close()
+		_ = pw.Close()
+		t.Fatal(err)
+	}
+	sfd, err := syscall.Dup(int(pr.Fd()))
+	if err != nil {
+		_ = syscall.Close(lfd)
+		_ = lf.Close()
+		_ = pr.Close()
+		_ = pw.Close()
+		t.Fatal(err)
+	}
+	_ = lf.Close()
+	_ = pr.Close()
+
+	// LIFO order: close pw and wait for jmEngine goroutine BEFORE resetting jmDoorAllowPeer.
+	jmDoorAllowPeer = func(int, int) bool { return true }
+	t.Cleanup(func() { jmDoorAllowPeer = nil })
+
+	app := &cli.App{
+		Name:     "juicefs",
+		Flags:    globalFlags(),
+		Commands: []*cli.Command{cmdJMEngine()},
+	}
+	args := []string{"juicefs", "jm-engine"}
+	if includeNoAgent {
+		args = append(args, "--no-agent")
+	}
+	args = append(args,
+		"--no-usage-report",
+		fmt.Sprintf("--jm-start-fd=%d", sfd),
+		fmt.Sprintf("--jm-listen-fd=%d", lfd),
+	)
+	args = append(args, extraArgs...)
+	args = append(args, "memkv://")
+
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		errCh <- app.Run(reorderOptions(app, args))
+	}()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		<-done
+	})
+	return path, pw, errCh
+}
+
+func dialJMEngineHello(t *testing.T, path string, token []byte) (net.Conn, wire.HelloReply) {
+	t.Helper()
+	var c net.Conn
+	var err error
+	for i := 0; i < 100; i++ {
+		if c, err = net.Dial("unix", path); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	hb, _ := json.Marshal(wire.HelloRequest{
+		ProtoMajor: wire.ProtoMajor, ProtoMinor: wire.ProtoMinor,
+		Token: hex.EncodeToString(token),
+	})
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	hr := jmDoorCall(t, c, wire.OpHello, hb)
+	var hello wire.HelloReply
+	if hr.Status != 0 || json.Unmarshal(hr.Body, &hello) != nil {
+		t.Fatalf("hello: status %d body %s", hr.Status, hr.Body)
+	}
+	return c, hello
+}
+
+func shutdownJMEngineTest(t *testing.T, c net.Conn, pw *os.File, errCh <-chan error) {
+	t.Helper()
+	if r := jmDoorCall(t, c, wire.OpShutdown, nil); r.Status != 0 {
+		t.Fatalf("shutdown status = %d", r.Status)
+	}
+	_ = pw.Close()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("jmEngine exit error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("jmEngine did not exit after shutdown")
+	}
+}
+
+func TestJMDoorDirectEndToEnd(t *testing.T) {
+	t.Run("shadow default stays read-only", func(t *testing.T) {
+		token := bytes.Repeat([]byte{0x11}, 32)
+		path, pw, errCh := startJMEngineInTest(t, true)
+		if err := wire.WriteStartMessage(pw, wire.StartMessage{Token: hex.EncodeToString(token)}); err != nil {
+			t.Fatal(err)
+		}
+		c, hello := dialJMEngineHello(t, path, token)
+		defer shutdownJMEngineTest(t, c, pw, errCh)
+
+		if !hello.ReadOnly {
+			t.Fatalf("default jm-engine ReadOnly = false, want true")
+		}
+		for _, op := range []string{"open", "create", "mkdir", "control", "lookup"} {
+			if slices.Contains(hello.Ops, op) {
+				t.Fatalf("default jm-engine advertised %s: %v", op, hello.Ops)
+			}
+		}
+		ob, _ := json.Marshal(wire.OpenRequest{Inode: 1})
+		if r := jmDoorCall(t, c, wire.OpOpen, ob); r.Status != uint32(syscall.ENOSYS) {
+			t.Fatalf("default OpOpen = %d, want ENOSYS", r.Status)
+		}
+		cb, _ := json.Marshal(wire.CreateRequest{Parent: 1, Name: []byte("ro.txt"), Mode: 0o644})
+		if r := jmDoorCall(t, c, wire.OpCreate, cb); r.Status != uint32(syscall.ENOSYS) {
+			t.Fatalf("default OpCreate = %d, want ENOSYS", r.Status)
+		}
+		mb, _ := json.Marshal(wire.MkdirRequest{Parent: 1, Name: []byte("dir"), Mode: 0o755})
+		if r := jmDoorCall(t, c, wire.OpMkdir, mb); r.Status != uint32(syscall.ENOSYS) {
+			t.Fatalf("default OpMkdir = %d, want ENOSYS", r.Status)
+		}
+		for _, cmd := range []uint32{meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles} {
+			if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(cmd, []byte{1})); r.Status != uint32(syscall.ENOSYS) {
+				t.Fatalf("default OpControl(%d) = %d, want ENOSYS", cmd, r.Status)
+			}
+		}
+	})
+
+	t.Run("jm-direct RW with real cache dir and no pprof listener", func(t *testing.T) {
+		probeLn, probeErr := net.Listen("tcp", "127.0.0.1:6060")
+		if probeErr == nil {
+			_ = probeLn.Close()
+		}
+		cacheDir := filepath.Join(t.TempDir(), "jfs-cache")
+		token := bytes.Repeat([]byte{0x22}, 32)
+		// Deliberately omit --no-agent to prove jmEngine forces it off unconditionally (H2).
+		path, pw, errCh := startJMEngineInTest(t, false,
+			"--jm-direct",
+			"--cache-dir="+cacheDir,
+			"--cache-size=64",
+			"--prefetch=1",
+		)
+		if err := wire.WriteStartMessage(pw, wire.StartMessage{Token: hex.EncodeToString(token)}); err != nil {
+			t.Fatal(err)
+		}
+		c, hello := dialJMEngineHello(t, path, token)
+		defer shutdownJMEngineTest(t, c, pw, errCh)
+
+		if probeErr == nil {
+			if ln, err := net.Listen("tcp", "127.0.0.1:6060"); err != nil {
+				t.Fatalf("jm-engine opened pprof listener on 127.0.0.1:6060: %v", err)
+			} else {
+				_ = ln.Close()
+			}
+		}
+		if hello.Epoch == 0 {
+			t.Fatalf("jm-direct Epoch = 0, want non-zero")
+		}
+
+		if hello.ReadOnly || hello.SessionID == 0 {
+			t.Fatalf("jm-direct hello = %+v, want ReadOnly=false and SessionID>0", hello)
+		}
+		for _, op := range []string{"open", "read", "release", "control", "lookup", "readdir", "create", "write", "fsync", "setattr", "rename", "unlink"} {
+			if !slices.Contains(hello.Ops, op) {
+				t.Fatalf("jm-direct hello missing %s: %v", op, hello.Ops)
+			}
+		}
+
+		// Create -> Write -> Fsync -> Release.
+		cb, _ := json.Marshal(wire.CreateRequest{Parent: 1, Name: []byte("direct.bin"), Mode: 0o644})
+		r := jmDoorCall(t, c, wire.OpCreate, cb)
+		var cr wire.CreateReply
+		if r.Status != 0 || json.Unmarshal(r.Body, &cr) != nil || cr.FH == 0 || cr.Attr.Inode == 0 {
+			t.Fatalf("Create = status %d %+v", r.Status, cr)
+		}
+		payload := bytes.Repeat([]byte("DIRECT-STEP6-"), 4096)
+		if r := jmDoorCall(t, c, wire.OpWrite, wire.EncodeWrite(cr.FH, 0, payload)); r.Status != 0 {
+			t.Fatalf("Write = %d", r.Status)
+		}
+		fsb, _ := json.Marshal(wire.FsyncRequest{FH: cr.FH, Ino: cr.Attr.Inode, Flush: true})
+		if r := jmDoorCall(t, c, wire.OpFsync, fsb); r.Status != 0 {
+			t.Fatalf("Fsync = %d", r.Status)
+		}
+		relb, _ := json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: cr.FH})
+		if r := jmDoorCall(t, c, wire.OpRelease, relb); r.Status != 0 {
+			t.Fatalf("Release = %d", r.Status)
+		}
+
+		// Open -> Read exact bytes -> Release.
+		ob, _ := json.Marshal(wire.OpenRequest{Inode: cr.Attr.Inode})
+		r = jmDoorCall(t, c, wire.OpOpen, ob)
+		var or wire.OpenReply
+		if r.Status != 0 || json.Unmarshal(r.Body, &or) != nil {
+			t.Fatalf("Open = %d", r.Status)
+		}
+		rr := jmDoorCall(t, c, wire.OpRead, wire.ReadArgs{Inode: cr.Attr.Inode, Handle: or.Handle, Offset: 0, Length: uint32(len(payload))}.Encode())
+		if rr.Status != 0 || !bytes.Equal(rr.Body, payload) {
+			t.Fatalf("Read = status %d len %d", rr.Status, len(rr.Body))
+		}
+		relRO, _ := json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: or.Handle})
+		_ = jmDoorCall(t, c, wire.OpRelease, relRO)
+
+		// Lookup + ReadDir + SetAttr + Rename + Unlink.
+		lb, _ := json.Marshal(wire.LookupRequest{Parent: 1, Name: []byte("direct.bin")})
+		if r := jmDoorCall(t, c, wire.OpLookup, lb); r.Status != 0 {
+			t.Fatalf("Lookup = %d", r.Status)
+		}
+		db, _ := json.Marshal(wire.ReadDirRequest{Ino: 1, Plus: true})
+		var dr wire.ReadDirReply
+		if r := jmDoorCall(t, c, wire.OpReadDir, db); r.Status != 0 || json.Unmarshal(r.Body, &dr) != nil || len(dr.Entries) != 1 {
+			t.Fatalf("ReadDir = %d %+v", r.Status, dr)
+		}
+		sab, _ := json.Marshal(wire.SetAttrRequest{Ino: cr.Attr.Inode, Set: wire.SetAttrMode, Mode: 0o600})
+		var sa wire.Attr
+		if r := jmDoorCall(t, c, wire.OpSetAttr, sab); r.Status != 0 || json.Unmarshal(r.Body, &sa) != nil || sa.Mode&0o777 != 0o600 {
+			t.Fatalf("SetAttr = %d %+v", r.Status, sa)
+		}
+		rnb, _ := json.Marshal(wire.RenameRequest{Parent: 1, Name: []byte("direct.bin"), NewParent: 1, NewName: []byte("renamed.bin")})
+		if r := jmDoorCall(t, c, wire.OpRename, rnb); r.Status != 0 {
+			t.Fatalf("Rename = %d", r.Status)
+		}
+
+		// Control 1105 / 1106 / 1107 (JMRefreshKernelNone with zero FUSE mount).
+		pb := binary.BigEndian.AppendUint64([]byte{meta.JMPinOpCheck}, cr.Attr.Inode)
+		if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMPinCache, pb)); r.Status != 0 || len(r.Body) == 0 {
+			t.Fatalf("1105 = %d %x", r.Status, r.Body)
+		}
+		if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMLinkPolicy, []byte{1})); r.Status != 0 || len(r.Body) != 11 || r.Body[0] != 0 {
+			t.Fatalf("1106 = %d %x", r.Status, r.Body)
+		}
+		rb := binary.BigEndian.AppendUint64([]byte{2}, cr.Attr.Inode)
+		if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMRefreshInode, rb)); r.Status != 0 || len(r.Body) != 18 || r.Body[0] != 0 || r.Body[1] != vfs.JMRefreshKernelNone {
+			t.Fatalf("1107 = %d %x", r.Status, r.Body)
+		}
+
+		ub, _ := json.Marshal(wire.UnlinkRequest{Parent: 1, Name: []byte("renamed.bin")})
+		if r := jmDoorCall(t, c, wire.OpUnlink, ub); r.Status != 0 {
+			t.Fatalf("Unlink = %d", r.Status)
+		}
+		if _, err := os.Stat(cacheDir); err != nil {
+			t.Fatalf("temp cache dir %s not initialized: %v", cacheDir, err)
+		}
+	})
+
+	t.Run("jm-direct honors read-only flag", func(t *testing.T) {
+		cacheDir := filepath.Join(t.TempDir(), "jfs-ro-cache")
+		token := bytes.Repeat([]byte{0x33}, 32)
+		path, pw, errCh := startJMEngineInTest(t, true, "--jm-direct", "--read-only", "--cache-dir="+cacheDir, "--cache-size=16")
+		if err := wire.WriteStartMessage(pw, wire.StartMessage{Token: hex.EncodeToString(token)}); err != nil {
+			t.Fatal(err)
+		}
+		c, hello := dialJMEngineHello(t, path, token)
+		defer shutdownJMEngineTest(t, c, pw, errCh)
+
+		if !hello.ReadOnly {
+			t.Fatalf("jm-direct --read-only ReadOnly = false, want true")
+		}
+		for _, op := range []string{"open", "read", "lookup", "readdir"} {
+			if !slices.Contains(hello.Ops, op) {
+				t.Fatalf("jm-direct --read-only missing %s: %v", op, hello.Ops)
+			}
+		}
+		for _, op := range []string{"create", "mkdir", "write", "unlink"} {
+			if slices.Contains(hello.Ops, op) {
+				t.Fatalf("jm-direct --read-only advertised write op %s", op)
+			}
+		}
+
+		// Reads / metadata succeed; writes and 1101..1104 are refused.
+		lb, _ := json.Marshal(wire.LookupRequest{Parent: 1, Name: []byte(".")})
+		if r := jmDoorCall(t, c, wire.OpLookup, lb); r.Status != 0 {
+			t.Fatalf("OpLookup(.) = %d", r.Status)
+		}
+		db, _ := json.Marshal(wire.ReadDirRequest{Ino: 1, Plus: true})
+		if r := jmDoorCall(t, c, wire.OpReadDir, db); r.Status != 0 {
+			t.Fatalf("OpReadDir(1) = %d", r.Status)
+		}
+		ob, _ := json.Marshal(wire.OpenRequest{Inode: 1})
+		if r := jmDoorCall(t, c, wire.OpOpen, ob); r.Status != uint32(syscall.EISDIR) {
+			t.Fatalf("OpOpen(1) = %d, want EISDIR", r.Status)
+		}
+		cb, _ := json.Marshal(wire.CreateRequest{Parent: 1, Name: []byte("ro.txt"), Mode: 0o644})
+		if r := jmDoorCall(t, c, wire.OpCreate, cb); r.Status != uint32(syscall.EROFS) {
+			t.Fatalf("OpCreate = %d, want EROFS", r.Status)
+		}
+		for _, cmd := range []uint32{meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles} {
+			if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(cmd, []byte{1})); r.Status != uint32(syscall.EPERM) {
+				t.Fatalf("OpControl(%d) = %d, want EPERM", cmd, r.Status)
+			}
+		}
+
+		// Also verify ReadOnly jmDoorVFS over a populated volume serves Open/Read/Lookup/ReadDir while refusing writes.
+		v, fileIno, want := jmDoorTestVFS(t)
+		roDoor := &jmDoorVFS{jmEngineVFS: jmEngineVFS{v: v, format: &v.Conf.Format, ro: true}}
+		ctx := context.Background()
+		fh, attr, st := roDoor.Open(ctx, uint64(fileIno))
+		if st != 0 || attr.Size != uint64(len(want)) {
+			t.Fatalf("roDoor.Open = %d, %s", attr.Size, st)
+		}
+		got := make([]byte, len(want))
+		if n, st := roDoor.Read(ctx, uint64(fileIno), fh, got, 0); st != 0 || n != len(want) || !bytes.Equal(got, want) {
+			t.Fatalf("roDoor.Read = %d, %s", n, st)
+		}
+		roDoor.Release(uint64(fileIno), fh)
+	})
+}
