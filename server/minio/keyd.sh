@@ -82,6 +82,17 @@
 # whether jm-keyadmin can target jm-gc, and whether svcacct info needs
 # more than ListServiceAccounts.
 #
+# Break-glass operator CLI (runs independently of desired.json, JM_OBJKEYS_DIR,
+# and JM_OBJ_PER_MAC_SERVER, while enforcing all credential env checks):
+#   keyd.sh --revoke <mac-12hex>          revoke all generations for that Mac
+#   keyd.sh --revoke <mac-12hex>-<gen>    revoke one exact service account
+#   keyd.sh --revoke-all --yes            revoke every managed jm-macs key
+# Every target is verified against parent=jm-macs before removal; jm-client,
+# jm-gc, root, and unmanaged accounts are never touched. If the keyd daemon is
+# still running with JM_OBJ_PER_MAC_SERVER=1, also revoke the Mac(s) in the
+# Manager (or stop keyd / set JM_OBJ_PER_MAC_SERVER=0) so desired.json does
+# not re-mint the revoked key(s) on the next reconciliation cycle.
+#
 # Environment:
 #   JM_OBJ_PER_MAC_SERVER       1 = run; 0 or unset = idle; anything else
 #                               is reported and keyd idles. (Rollout step
@@ -111,6 +122,7 @@ LC_ALL=C
 MC="${MC:-mc}"
 PARENT=jm-macs
 NAME_RE='^mac-[0-9a-f]{12}-[1-9][0-9]{0,2}$'
+MAC_PREFIX_RE='^mac-[0-9a-f]{12}$'
 MASS_MAX=3
 MASS_PCT=25
 KA_AK="${JM_OBJ_KEYADMIN_ACCESS_KEY:-jm-keyadmin}"
@@ -130,22 +142,59 @@ die() {
 	exit 2
 }
 
-case "${JM_OBJ_PER_MAC_SERVER:-}" in
-1) PER_MAC_SERVER=1 ;;
-0 | '') PER_MAC_SERVER=0 ;;
-*)
-	PER_MAC_SERVER=0
-	log "ERROR: JM_OBJ_PER_MAC_SERVER='${JM_OBJ_PER_MAC_SERVER//[^A-Za-z0-9 ]/?}' is not 1 or 0; per-Mac object keys stay off"
-	;;
-esac
-if [ "$PER_MAC_SERVER" != 1 ]; then
-	log "per-Mac object keys are off (JM_OBJ_PER_MAC_SERVER is not 1); idle"
-	[ "$ONCE" = 1 ] && exit 0
-	trap 'exit 0' TERM INT
-	while :; do
-		sleep 3600 &
-		wait $! 2>/dev/null || true
-	done
+# Explicit break-glass operator modes (--revoke <mac-name>, --revoke-all --yes).
+# Parsed fail-closed before daemon startup; all credential env checks still run.
+CLI_MODE=''
+REVOKE_TARGET=''
+REVOKE_YES=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--revoke)
+		[ -z "$CLI_MODE" ] || die "usage: keyd.sh [--revoke <mac-name> | --revoke-all --yes]"
+		[ $# -ge 2 ] || die "--revoke requires a target (mac-<12 hex> or mac-<12 hex>-<gen>)"
+		CLI_MODE=revoke
+		REVOKE_TARGET="$2"
+		shift 2
+		;;
+	--revoke-all)
+		[ -z "$CLI_MODE" ] || die "usage: keyd.sh [--revoke <mac-name> | --revoke-all --yes]"
+		CLI_MODE=revoke-all
+		shift
+		;;
+	--yes)
+		REVOKE_YES=1
+		shift
+		;;
+	*)
+		die "unknown argument: ${1//[^A-Za-z0-9._-]/\?}; usage: keyd.sh [--revoke <mac-name> | --revoke-all --yes]"
+		;;
+	esac
+done
+if [ "$CLI_MODE" = revoke ] && [ "$REVOKE_YES" = 1 ]; then
+	die "--yes is only valid with --revoke-all"
+fi
+if [ -z "$CLI_MODE" ] && [ "$REVOKE_YES" = 1 ]; then
+	die "--yes requires --revoke-all"
+fi
+
+if [ -z "$CLI_MODE" ]; then
+	case "${JM_OBJ_PER_MAC_SERVER:-}" in
+	1) PER_MAC_SERVER=1 ;;
+	0 | '') PER_MAC_SERVER=0 ;;
+	*)
+		PER_MAC_SERVER=0
+		log "ERROR: JM_OBJ_PER_MAC_SERVER='${JM_OBJ_PER_MAC_SERVER//[^A-Za-z0-9 ]/?}' is not 1 or 0; per-Mac object keys stay off"
+		;;
+	esac
+	if [ "$PER_MAC_SERVER" != 1 ]; then
+		log "per-Mac object keys are off (JM_OBJ_PER_MAC_SERVER is not 1); idle"
+		[ "$ONCE" = 1 ] && exit 0
+		trap 'exit 0' TERM INT
+		while :; do
+			sleep 3600 &
+			wait $! 2>/dev/null || true
+		done
+	fi
 fi
 
 # keyd holds jm-keyadmin and nothing else.
@@ -160,6 +209,13 @@ esac
 [[ "$INTERVAL" =~ ^[1-9][0-9]{0,3}$ ]] || die "JM_KEYD_INTERVAL must be a whole number of seconds"
 [[ "$HOLD_MAX" =~ ^[1-9][0-9]?$ ]] || die "JM_KEYD_HOLD_MAX must be 1-99 seconds"
 [[ "$REVERIFY" =~ ^(0|[1-9][0-9]{0,3})$ ]] || die "JM_KEYD_REVERIFY must be a whole number of seconds"
+if [ "$CLI_MODE" = revoke ]; then
+	if ! [[ "$REVOKE_TARGET" =~ $NAME_RE ]] && ! [[ "$REVOKE_TARGET" =~ $MAC_PREFIX_RE ]]; then
+		die "refused --revoke target '${REVOKE_TARGET//[^A-Za-z0-9-]/?}': must match mac-<12 hex> or mac-<12 hex>-<1-999>"
+	fi
+elif [ "$CLI_MODE" = revoke-all ] && [ "$REVOKE_YES" != 1 ]; then
+	die "refused --revoke-all without explicit --yes confirmation"
+fi
 
 urlenc() {
 	local s="$1" out='' c i
@@ -177,8 +233,13 @@ export MC_HOST_jmkeyd="${BASH_REMATCH[1]}://$(urlenc "$KA_AK"):$(urlenc "$KA_SK"
 KA_SK=''
 unset JM_OBJ_KEYADMIN_SECRET_KEY
 export MC_CONFIG_DIR="${TMPDIR:-/tmp}/jm-keyd-mc-$$"
-MC_TMP="$DIR/.keyd-mc"
-NOW_TMP="$DIR/.keyd-now"
+if [ -n "$CLI_MODE" ]; then
+	MC_TMP="$MC_CONFIG_DIR/.keyd-mc"
+	NOW_TMP="$MC_CONFIG_DIR/.keyd-now"
+else
+	MC_TMP="$DIR/.keyd-mc"
+	NOW_TMP="$DIR/.keyd-now"
+fi
 trap 'rm -rf "$MC_CONFIG_DIR"; rm -f "$MC_TMP" "$NOW_TMP"' EXIT
 
 # A stop that arrives while a key is being created is held until its
@@ -191,6 +252,7 @@ STOP_DEADLINE=0
 GAVE_UP=0
 MC_PID=''
 TIMER_PID=''
+SLEEP_PID=''
 # arm_timer: kill the running mc at STOP_DEADLINE.
 arm_timer() {
 	local left=$((STOP_DEADLINE - SECONDS)) pid="$MC_PID"
@@ -213,6 +275,16 @@ on_stop() {
 			[ -n "$MC_PID" ] && arm_timer
 		fi
 		return 0
+	fi
+	if [ -n "$MC_PID" ]; then
+		kill -TERM "$MC_PID" 2>/dev/null
+		wait "$MC_PID" 2>/dev/null
+		MC_PID=''
+	fi
+	if [ -n "$SLEEP_PID" ]; then
+		kill -TERM "$SLEEP_PID" 2>/dev/null
+		wait "$SLEEP_PID" 2>/dev/null
+		SLEEP_PID=''
 	fi
 	exit 0
 }
@@ -275,6 +347,7 @@ mcq() {
 	done
 	if [ -n "$TIMER_PID" ]; then
 		kill "$TIMER_PID" 2>/dev/null
+		wait "$TIMER_PID" 2>/dev/null
 		TIMER_PID=''
 	fi
 	MC_PID=''
@@ -297,11 +370,16 @@ mcq() {
 }
 
 umask 077
-mkdir -p "$DIR/results" || die "cannot create $DIR/results"
-chmod 0700 "$DIR" "$DIR/results" || die "cannot set mode 0700 on $DIR"
-[ -d "$MC_TMP" ] && die "$MC_TMP is a directory; remove it"
-[ -d "$NOW_TMP" ] && die "$NOW_TMP is a directory; remove it"
-rm -f "$MC_TMP" "$NOW_TMP"
+if [ -n "$CLI_MODE" ]; then
+	mkdir -p "$MC_CONFIG_DIR" || die "cannot create $MC_CONFIG_DIR"
+	chmod 0700 "$MC_CONFIG_DIR" || die "cannot set mode 0700 on $MC_CONFIG_DIR"
+else
+	mkdir -p "$DIR/results" || die "cannot create $DIR/results"
+	chmod 0700 "$DIR" "$DIR/results" || die "cannot set mode 0700 on $DIR"
+	[ -d "$MC_TMP" ] && die "$MC_TMP is a directory; remove it"
+	[ -d "$NOW_TMP" ] && die "$NOW_TMP is a directory; remove it"
+	rm -f "$MC_TMP" "$NOW_TMP"
+fi
 
 # mc --json reply patterns. Values keyd uses from mc never contain quotes.
 RE_AK='"accessKey"[[:space:]]*:[[:space:]]*"([^"]*)"'
@@ -788,7 +866,7 @@ parse_desired() {
 # --- end of desired.json parser -----------------------------------------
 
 LAST_SEQ=0
-if [ -f "$DIR/applied.json" ]; then
+if [ -z "$CLI_MODE" ] && [ -f "$DIR/applied.json" ]; then
 	read_file "$DIR/applied.json"
 	prev="$RF"
 	[[ "$prev" =~ $RE_SEQ ]] && LAST_SEQ="${BASH_REMATCH[1]}"
@@ -803,7 +881,7 @@ fi
 SEQFILE="$DIR/keyd-created-seq"
 RE_SEQLINE='^(mac-[0-9a-f]{12}-[1-9][0-9]{0,2}) ([0-9]{1,15})( [pc])?$'
 CREATED=''
-if [ -f "$SEQFILE" ]; then
+if [ -z "$CLI_MODE" ] && [ -f "$SEQFILE" ]; then
 	while IFS= read -r line || [ -n "$line" ]; do
 		[[ "$line" =~ $RE_SEQLINE ]] && CREATED+="$line$nl"
 	done <"$SEQFILE"
@@ -1071,11 +1149,56 @@ cycle() {
 	write_applied
 }
 
+run_breakglass_revoke() {
+	local removed=0 failed=0 k
+	if [ "$CLI_MODE" = revoke ]; then
+		if [[ "$REVOKE_TARGET" =~ $NAME_RE ]]; then
+			if remove_key "$REVOKE_TARGET"; then
+				removed=1
+			else
+				failed=1
+			fi
+		else
+			list_keys || return 1
+			for k in $MANAGED; do
+				if [ "${k%-*}" = "$REVOKE_TARGET" ]; then
+					if remove_key "$k"; then
+						removed=$((removed + 1))
+					else
+						failed=$((failed + 1))
+					fi
+				fi
+			done
+		fi
+		log "break-glass revoke $REVOKE_TARGET: removed $removed key(s), failed $failed"
+		[ "$failed" -eq 0 ]
+		return $?
+	fi
+	list_keys || return 1
+	for k in $MANAGED; do
+		if remove_key "$k"; then
+			removed=$((removed + 1))
+		else
+			failed=$((failed + 1))
+		fi
+	done
+	log "break-glass revoke-all: removed $removed key(s), failed $failed"
+	[ "$failed" -eq 0 ]
+	return $?
+}
+
+if [ -n "$CLI_MODE" ]; then
+	run_breakglass_revoke
+	exit $?
+fi
+
 log "managing service accounts under $PARENT as $KA_AK in $DIR"
 while :; do
 	cycle
 	rc=$?
 	[ "$ONCE" = 1 ] && exit "$rc"
 	sleep "$INTERVAL" &
-	wait $! 2>/dev/null || true
+	SLEEP_PID=$!
+	wait "$SLEEP_PID" 2>/dev/null || true
+	SLEEP_PID=''
 done

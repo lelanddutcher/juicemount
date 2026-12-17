@@ -199,9 +199,32 @@ func TestLiveScriptsPinned(t *testing.T) {
 	if evalRO(t, rdb) <= before {
 		t.Fatal("pinned script was not forwarded as EVAL_RO/EVALSHA_RO")
 	}
+	for _, who := range []string{"farm1", "mgr1"} {
+		cli := tp.client(t, who)
+		if err := cli.Eval(ctx, "return redis.call('SET', KEYS[1], 'job')", []string{"juicefarm:test"}).Err(); err == nil || !strings.HasPrefix(err.Error(), "JMDENY ADMIN_ONLY ") {
+			t.Fatalf("%s arbitrary EVAL: got %v, want JMDENY ADMIN_ONLY", who, err)
+		}
+		if err := cli.Eval(ctx, "return redis.call('FLUSHALL')", nil).Err(); err == nil || !strings.HasPrefix(err.Error(), "JMDENY ADMIN_ONLY ") {
+			t.Fatalf("%s FLUSHALL EVAL: got %v, want JMDENY ADMIN_ONLY", who, err)
+		}
+	}
+	// Pinned farmqueue script executes via Script.Run (EVALSHA -> NOSCRIPT -> EVAL)
+	// and writes the farm keyspace without being rewritten to EVAL_RO.
 	farm := tp.client(t, "farm1")
-	if err := farm.Eval(ctx, "return redis.call('SET', KEYS[1], 'job')", []string{"juicefarm:test"}).Err(); err != nil {
-		t.Fatalf("farm script: %v", err)
+	rdb.Set(ctx, "juicefarm:watch:leader", "worker-1", 0)
+	releaseLeader := farmqueueScriptBySHA(t, "eb04987b903d9f859056a023f7483888244dc788")
+	rdb.ScriptFlush(ctx)
+	if n, err := redis.NewScript(releaseLeader).Run(ctx, farm, []string{"juicefarm:watch:leader"}, "worker-1").Int(); err != nil || n != 1 {
+		t.Fatalf("pinned farm script via Script.Run (NOSCRIPT->EVAL): n=%d err=%v", n, err)
+	}
+	// Second run hits cached EVALSHA directly.
+	rdb.Set(ctx, "juicefarm:watch:leader", "worker-2", 0)
+	if n, err := redis.NewScript(releaseLeader).Run(ctx, farm, []string{"juicefarm:watch:leader"}, "worker-2").Int(); err != nil || n != 1 {
+		t.Fatalf("pinned farm script via Script.Run (EVALSHA): n=%d err=%v", n, err)
+	}
+	// Confused-deputy defense: same pinned script pointed at a non-farm key is refused.
+	if err := redis.NewScript(releaseLeader).Run(ctx, farm, []string{"setting"}, "x").Err(); err == nil || !strings.HasPrefix(err.Error(), "JMDENY ADMIN_ONLY ") {
+		t.Fatalf("pinned farm script on non-farm key: got %v, want JMDENY ADMIN_ONLY", err)
 	}
 }
 

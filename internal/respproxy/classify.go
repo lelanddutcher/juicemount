@@ -198,6 +198,7 @@ const (
 	ShapeJMFarm    = "jmfarm:*"
 	ShapeJMCtl     = "jmctl:*"
 	ShapeLease     = "jmlease:*"
+	ShapeProxy     = "jmproxy:*"
 	ShapeChannel   = "juicemount:metadata"
 )
 
@@ -308,6 +309,8 @@ func ParseKey(k string) KeyRef {
 		return KeyRef{Shape: ShapeJMCtl, Group: "farm", Suffix: k[len("jmctl:"):]}
 	case strings.HasPrefix(k, "jmlease:"):
 		return KeyRef{Shape: ShapeLease, Group: "lease", Suffix: k[len("jmlease:"):]}
+	case strings.HasPrefix(k, "jmproxy:"):
+		return KeyRef{Shape: ShapeProxy, Group: "lease", Suffix: k[len("jmproxy:"):]}
 	case k == "juicemount:metadata":
 		return KeyRef{Shape: ShapeChannel, Group: "channel"}
 	}
@@ -416,8 +419,11 @@ type Command struct {
 	Class Class
 	Keys  []KeyRef
 	Raw   []string // raw keys, parallel to Keys
-	// Script names the allow-listed script an EVAL/EVALSHA runs ("" if none).
+	// Script names the allow-listed read-only script an EVAL/EVALSHA runs ("" if none).
 	Script string
+	// FarmScript names the allow-listed farm-queue script an EVAL/EVALSHA/SCRIPT LOAD
+	// runs ("" if none). Only farm, manager, and admin principals may invoke these.
+	FarmScript string
 }
 
 // AllowedScripts pins, by SHA1, the only Lua bodies a non-server principal
@@ -436,6 +442,52 @@ var AllowedScripts = map[string]string{
 	"70871faf1a8e776fa9dd0d48552178f9aa5c5384": "cache boundMappingAttrLua (cache/volume.go)",
 	"116ebec64bd055ba335345057adcf93bdfe298b9": "cache boundedPrepareMappingAttrLua (cache/volume.go)",
 	"251df9c21a32cbd8e343158f9a65c863357fac06": "cache ReadVolumeBinding inline script (cache/volume.go)",
+}
+
+// AllowedFarmScripts pins, by SHA1, the only write-capable Lua scripts that
+// farm and manager principals may execute or load. Arbitrary Lua execution is
+// restricted to admin principals. TestFarmScriptAllowListPinned recomputes
+// every SHA1 directly from internal/farmqueue/*.go so any script change fails
+// CI until re-reviewed and re-pinned here.
+var AllowedFarmScripts = map[string]string{
+	"92697dc49e50e18221b14a2ef284d0854be5cd54": "farmqueue ClaimForWorker/claimForWorkerScript (claim.go)",
+	"a0f347050dfea72f7a27b4304092a5ddb2eed70d": "farmqueue releaseLegacyClaimByToken/findLegacyClaimReplayScript (claim.go)",
+	"e0d4772596d890d70260a772be641d069e5bfb86": "farmqueue RecoverUnserviceableReady (claim.go)",
+	"62c5d5bcf0b0810ee2b1a3b9b25b40ed9a9faed6": "farmqueue PromoteServiceableReady (claim.go)",
+	"ad1068bdf049e09c8bf2b68a27aa0c5760aa7f77": "farmqueue MarkClaimRunningWithDeadline (claim.go)",
+	"62abb5127de90151161d1acc3da5a6e0b98cee74": "farmqueue MarkClaimRunningWithDeadline (claim.go)",
+	"2286ba480fd1ac8d078af8bd99a973633706592d": "farmqueue MarkClaimRunningWithDeadline (claim.go)",
+	"17c7cc8e4970ff5c11c11899b8c4e7f240dd212c": "farmqueue RenewClaimWithDeadline (claim.go)",
+	"9e45462d177264d25c2dba6bbbc94da522b14377": "farmqueue RenewClaimWithDeadline (claim.go)",
+	"fbc4949945e18805f25884e646e6243f504d8a6f": "farmqueue RenewClaimWithDeadline (claim.go)",
+	"49e6b04432c88bef0e8afac0dd98b1f0fb1727c9": "farmqueue CompleteClaim (claim.go)",
+	"a589d26381455274f7da807bb18b8c6b722268cd": "farmqueue completeLegacyClaim/legacyTerminalScript (claim.go)",
+	"49f304ae7e3624c74c47eadb8218e55a7c3cbe23": "farmqueue AckClaim (claim.go)",
+	"23885f5c1d30688f16a602769f1bf136fe186c4c": "farmqueue AckClaim (claim.go)",
+	"f642d6b4a4436af312563d0503d3036184742c35": "farmqueue requeueClaimAs (claim.go)",
+	"d11a3e3571c78ccf7e235c3329fe57741ec4bcc9": "farmqueue requeueClaimAs (claim.go)",
+	"8c47004595b3a8fa6b1216fa5783ceb1fa6f4a44": "farmqueue recoverTrackedTransfer/recoverTrackedTransferScript (claim.go)",
+	"f52b547958299c8d11977c587b0c982fdcb5e334": "farmqueue recoverUnstartedLegacyClaims/stampLegacyClaimScript (claim.go)",
+	"b8ccd730cd588a667225e7d0248406d2dbf33012": "farmqueue reclaimTrackedReservation/reclaimTrackedReservationScript (claim.go)",
+	"986a1ceb499aa48e8bca9d400f1c3a00afd68a90": "farmqueue reclaimUnreservedTrackedChild/reclaimUnreservedTrackedChildScript (claim.go)",
+	"2f64bca9ec56c4e77fb17cec7dfb6e7477c4ddf2": "farmqueue requeueMalformedClaim (claim.go)",
+	"eb04987b903d9f859056a023f7483888244dc788": "farmqueue ReleaseWatchLeadership (control.go)",
+	"96b38ddba3545bf6f64a56e6b6c801f27e7fb1b9": "farmqueue HoldClaim/holdClaimScript (hold.go)",
+	"8780e48cb6249de510e7a6f09cab9b64512d51c3": "farmqueue updateUnheldJob (hold.go)",
+	"8a86cf1066e8499235b84cb3148eb5a51dbfe320": "farmqueue RequestJobCancel/requestCancelScript (job_control.go)",
+	"8e9e8222126adecadac63a49c0bdff8af1cd8d5a": "farmqueue pruneJobIndexBatchScript (queue.go)",
+	"6c7761862612dd8d750ec0568fb21ba9311aa87b": "farmqueue pruneMissingJobIDs (queue.go)",
+	"364c0e482eac2d732dda6d0502c1e356dc6c2478": "farmqueue ClearFinished/clearScript (queue.go)",
+	"af3f6c9fb947da00a1f1e60686f8f245250b16ca": "farmqueue publishTrackedPlanAtomic (shard.go)",
+	"e76bfee56574a5caf63c40499d59895c7145bccd": "farmqueue enqueueCPUFallbackSubset/enqueueCPUFallbackSubsetScript (split.go)",
+	"81ec9a324eab2d0305aecdc1ec9c9c26aed678f8": "farmqueue StartWatchEpoch (watch_epoch.go)",
+	"e3e54cf174200a4ac2119800e1f3961f7a0cabb3": "farmqueue EnsureWatchEpochParents (watch_epoch.go)",
+	"1dcbe0e56ead48bddf58154ec5833ccec420dfd0": "farmqueue CommitWatchEpoch (watch_epoch.go)",
+	"63d00823b74202e28d75a9943fd50f0e5ce2ba7b": "farmqueue AdvanceWatchIdleCursor (watch_epoch.go)",
+	"798b0c104c6cafe6dc5504618922262e43fad930": "farmqueue deferTrackedClaim (watch_epoch.go)",
+	"4e3db3878eb63b663c67d8e1fa9c01b606cc66dc": "farmqueue PromoteWatchRetries (watch_epoch.go)",
+	"80fbafe15908b77d06a66115632c86582f86e3e4": "farmqueue retireTrackedTerminalOnce (watch_epoch.go)",
+	"618dc3ab7e989d0d83a5f7612491c85386499d56": "farmqueue retireCoverageLedgerOnce (watch_epoch.go)",
 }
 
 // ScriptSHA is the Redis script id of a body.
@@ -457,6 +509,11 @@ func Classify(args [][]byte) Command {
 	}
 	if cl, ok := classifySub(name, args); ok {
 		c.Class = cl
+		if name == "SCRIPT" && cl == ClassScript && len(args) == 3 && strings.EqualFold(string(args[1]), "LOAD") {
+			if sha := ScriptSHA(args[2]); AllowedFarmScripts[sha] != "" {
+				c.FarmScript = sha
+			}
+		}
 		return c
 	}
 	info, ok := commands[name]
@@ -466,7 +523,7 @@ func Classify(args [][]byte) Command {
 	}
 	c.Class = info.class
 	if info.class == ClassScript {
-		c.Class, c.Keys, c.Raw, c.Script = classifyScript(name, args)
+		c.Class, c.Keys, c.Raw, c.Script, c.FarmScript = classifyScript(name, args)
 		return c
 	}
 	if info.keys.step == 0 {
@@ -483,11 +540,14 @@ func Classify(args [][]byte) Command {
 	return c
 }
 
-// classifyScript: an allow-listed body is a read (its KEYS are recorded);
-// anything else is ClassScript, which only server principals may run.
-func classifyScript(name string, args [][]byte) (Class, []KeyRef, []string, string) {
+// classifyScript: an allow-listed read-only body is ClassRead (its KEYS are
+// recorded and the proxy forwards it as EVAL_RO / EVALSHA_RO); a pinned
+// farm-queue script stays ClassScript with FarmScript set so the guard admits
+// it only for farm/manager/admin principals on farm keys; anything else is
+// unpinned ClassScript, which only admin may run.
+func classifyScript(name string, args [][]byte) (Class, []KeyRef, []string, string, string) {
 	if len(args) < 3 {
-		return ClassScript, nil, nil, ""
+		return ClassScript, nil, nil, "", ""
 	}
 	var sha string
 	if strings.HasPrefix(name, "EVALSHA") {
@@ -495,26 +555,31 @@ func classifyScript(name string, args [][]byte) (Class, []KeyRef, []string, stri
 	} else {
 		sha = ScriptSHA(args[1])
 	}
-	if AllowedScripts[sha] == "" {
-		return ClassScript, nil, nil, ""
+	isRO := AllowedScripts[sha] != ""
+	isFarm := !isRO && AllowedFarmScripts[sha] != ""
+	if !isRO && !isFarm {
+		return ClassScript, nil, nil, "", ""
 	}
 	nk, err := strconv.Atoi(string(args[2]))
-	if err != nil || nk < 0 || 3+nk > len(args) {
-		return ClassScript, nil, nil, ""
+	if err != nil || nk < 0 || nk > len(args)-3 {
+		return ClassScript, nil, nil, "", ""
 	}
 	// JuiceFS passes non-key data in KEYS (scriptLookup: [d<parent>, name]),
-	// so only a parseable key is reported as a key.
+	// so only a parseable key is reported as a key for read-only scripts.
 	var keys []KeyRef
 	var raw []string
 	for _, k := range args[3 : 3+nk] {
 		ref := ParseKey(string(k))
-		if ref.Shape == ShapeUnknown {
+		if isRO && ref.Shape == ShapeUnknown {
 			ref = KeyRef{Shape: "script-arg", Group: "script-arg"}
 		}
 		keys = append(keys, ref)
 		raw = append(raw, string(k))
 	}
-	return ClassRead, keys, raw, sha
+	if isRO {
+		return ClassRead, keys, raw, sha, ""
+	}
+	return ClassScript, keys, raw, "", sha
 }
 
 // sessionIDs extracts the session ids a write on a session-group key
