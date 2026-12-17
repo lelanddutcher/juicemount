@@ -1,0 +1,65 @@
+--- a/cmd/mount.go
++++ b/cmd/mount.go
+@@ -76,7 +76,7 @@
+ 
+ # Disable metadata backup
+ $ juicefs mount redis://localhost /mnt/jfs --backup-meta 0`,
+-		Flags: expandFlags(mountFlags(), clientFlags(1.0), shareInfoFlags()),
++		Flags: append(expandFlags(mountFlags(), clientFlags(1.0), shareInfoFlags()), jmDoorFlags()...), // JuiceMount patch 0038
+ 	}
+ }
+ 
+@@ -663,7 +663,9 @@
+ 	installHandler(metaCli, mp, v, blob)
+ 	v.UpdateFormat = updateFormat(c)
+ 	initBackgroundTasks(c, vfsConf, metaConf, metaCli, blob, registerer, registry)
++	jmStopDoor := jmStartEngineDoor(c, v, format, metaConf.Sid, metaConf.ReadOnly, registry) // JuiceMount patch 0038
+ 	mountMain(v, c)
++	jmStopDoor()
+ 	if err := v.FlushAll(""); err != nil {
+ 		logger.Errorf("flush all delayed data: %s", err)
+ 	}
+--- a/pkg/chunk/cached_store.go
++++ b/pkg/chunk/cached_store.go
+@@ -1257,6 +1257,41 @@
+ 	return err
+ }
+ 
++// PrefetchRange warms the blocks of slice id (length bytes) that overlap
++// [startOff, endOff) into the local cache (JuiceMount patch 0038: the engine
++// socket's prefetch). Cached blocks are skipped; a concurrent read of the
++// same block shares one download. It stops at the first error or when ctx
++// ends.
++func (store *cachedStore) PrefetchRange(ctx context.Context, id uint64, length int, startOff, endOff int) error {
++	if endOff > length {
++		endOff = length
++	}
++	if id == 0 || startOff < 0 || startOff >= endOff {
++		return nil
++	}
++	r := sliceForRead(id, length, store)
++	for indx := r.index(startOff); indx <= r.index(endOff-1); indx++ {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		k := r.key(indx)
++		if _, ok := store.bcache.exist(k); ok {
++			continue
++		}
++		p := NewOffPage(r.blockSize(indx))
++		block, err := store.group.Execute(k, func() (*Page, error) {
++			p.Acquire()
++			return p, store.load(k, p, true, true)
++		})
++		block.Release()
++		p.Release()
++		if err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
+ func (store *cachedStore) EvictCache(id uint64, length uint32) error {
+ 	r := sliceForRead(id, int(length), store)
+ 	keys := r.keys()

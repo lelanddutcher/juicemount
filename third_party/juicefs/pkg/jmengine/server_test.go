@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -179,10 +181,38 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
+// refusedPeerErr reports a socket error a client may see when the server
+// refuses its peer and closes the connection before the hello is written or
+// read back.
+func refusedPeerErr(err error) bool {
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF)
+}
+
 func TestPeerRefused(t *testing.T) {
-	_, path := serve(t, Config{AllowPeer: func(uid, pid int) bool { return false }})
-	if _, r := dialHello(t, path, testToken, wire.ProtoMajor); r.Status != uint32(syscall.EACCES) {
+	s, path := serve(t, Config{AllowPeer: func(uid, pid int) bool { return false }})
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	b, _ := json.Marshal(wire.HelloRequest{ProtoMajor: wire.ProtoMajor, Token: hex.EncodeToString(testToken)})
+	// The server may refuse and close before this write finishes: the client
+	// then sees EPIPE or ECONNRESET on either side, or the EACCES reply.
+	if err := wire.WriteRequest(c, wire.Request{Op: wire.OpHello, Body: b}); err != nil && !refusedPeerErr(err) {
+		t.Fatalf("write hello: %v", err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if r, err := wire.ReadReply(c); err == nil && r.Status != uint32(syscall.EACCES) {
 		t.Fatalf("peer: status %d", r.Status)
+	} else if err != nil && !refusedPeerErr(err) {
+		t.Fatalf("read reply: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for snapshot(&s.refused)["peer is not the app"] == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("refusal not counted: %v", snapshot(&s.refused))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

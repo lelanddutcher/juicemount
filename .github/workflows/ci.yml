@@ -103,6 +103,9 @@ jobs:
           # Fork-owned packages (replacement guards, slice graph, engine helper,
           # signal policy) plus the non-Darwin FUSE rename-flag check.
           go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/...
+          # Patch 0038: the engine socket inside juicefs mount (reads, prefetch).
+          # -vet=off: upstream cmd/debug.go fails go vet's printf check.
+          go test -count=1 -race -vet=off -run TestJMDoor ./cmd
           go test -count=1 -race -run TestNonDarwin ./pkg/fuse
       - name: Vendored juicefs Redis metadata tests
         working-directory: third_party/juicefs

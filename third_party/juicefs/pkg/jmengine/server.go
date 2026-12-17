@@ -43,6 +43,32 @@ type Engine interface {
 	Metrics() string
 }
 
+// ReadBackend is the read path of step 2 ("reads", protocol 1.1). An engine
+// that has it answers open, read, release and prefetch; one that does not
+// (the read-only step-1 helper) answers ENOSYS. Every call names the file by
+// inode; the server has already refused inode 0 and synthetic high-bit inodes.
+type ReadBackend interface {
+	// Open opens one regular file read-only and returns the engine's handle.
+	Open(ctx context.Context, ino uint64) (handle uint64, attr wire.Attr, st syscall.Errno)
+	// Read fills buf from off, looping until buf is full or the file ends.
+	// n < len(buf) with st 0 means the file ends at off+n.
+	Read(ctx context.Context, ino, handle uint64, buf []byte, off uint64) (n int, st syscall.Errno)
+	// Release closes a handle from Open. It never waits on the NAS.
+	Release(ino, handle uint64)
+	// Prefetch warms the blocks of [off, off+length) into the local cache.
+	// No file bytes return to the caller.
+	Prefetch(ctx context.Context, ino, off uint64, length uint32) syscall.Errno
+}
+
+// MaxHandles bounds the handles one server holds open for its clients. Over
+// the bound, open answers EMFILE.
+const MaxHandles = 4096
+
+// readBufSize is the size of a pooled read reply buffer: one NFS READ.
+const readBufSize = 1 << 20
+
+var readBufPool = sync.Pool{New: func() interface{} { b := make([]byte, readBufSize); return &b }}
+
 // Config configures a Server.
 type Config struct {
 	Listener *net.UnixListener
@@ -174,6 +200,11 @@ type Server struct {
 	requests      sync.Map // op name -> *atomic.Uint64
 	refused       sync.Map // reason -> *atomic.Uint64
 	wg            sync.WaitGroup
+	// handles: every handle this server opened for a client and not yet
+	// released (handle -> inode). A read names a handle from this table
+	// only, so a client can never read through a handle of the kernel door.
+	hmu     sync.Mutex
+	handles map[uint64]uint64
 }
 
 // New returns a server; call Serve.
@@ -198,11 +229,27 @@ func New(cfg Config) *Server {
 	return &Server{
 		cfg: cfg, classCaps: classCaps, globalCap: globalCap,
 		start: time.Now(), shutdown: make(chan struct{}), live: map[net.Conn]struct{}{},
+		handles: map[uint64]uint64{},
 	}
 }
 
 // Ops is the list of operations this server answers.
 var Ops = []wire.Op{wire.OpHello, wire.OpPing, wire.OpStats, wire.OpGetAttr, wire.OpShutdown}
+
+// ReadOps are answered when the engine is a ReadBackend (step 2).
+var ReadOps = []wire.Op{wire.OpOpen, wire.OpRead, wire.OpRelease, wire.OpPrefetch}
+
+func (s *Server) readBackend() ReadBackend {
+	rb, _ := s.cfg.Engine.(ReadBackend)
+	return rb
+}
+
+// OpenHandles is the number of handles clients hold (stats, tests).
+func (s *Server) OpenHandles() int {
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	return len(s.handles)
+}
 
 // ShutdownRequested is closed when a client sent OpShutdown.
 func (s *Server) ShutdownRequested() <-chan struct{} { return s.shutdown }
@@ -254,6 +301,16 @@ func (s *Server) Close(bound time.Duration) {
 	case <-done:
 	case <-time.After(bound):
 		s.cfg.Logf("jm-engine: %d requests still running at close", s.inFlight.Load())
+	}
+	// No client can use a handle any more: give them all back.
+	s.hmu.Lock()
+	hs := s.handles
+	s.handles = map[uint64]uint64{}
+	s.hmu.Unlock()
+	if rb := s.readBackend(); rb != nil {
+		for fh, ino := range hs {
+			rb.Release(ino, fh)
+		}
 	}
 }
 
@@ -358,11 +415,12 @@ func (s *Server) serveConn(c *net.UnixConn) {
 		if !ok {
 			break
 		}
-		rep, closeAfter := s.handle(connCtx, req)
-		if connCtx.Err() != nil {
-			break
+		rep, closeAfter, done := s.handle(connCtx, req)
+		stop := connCtx.Err() != nil || wire.WriteReply(c, rep) != nil || closeAfter
+		if done != nil {
+			done() // the reply is written: its pooled buffer may be reused
 		}
-		if wire.WriteReply(c, rep) != nil || closeAfter {
+		if stop {
 			break
 		}
 	}
@@ -372,8 +430,12 @@ func (s *Server) serveConn(c *net.UnixConn) {
 }
 
 func (s *Server) helloReply() []byte {
-	ops := make([]string, len(Ops))
-	for i, o := range Ops {
+	all := Ops
+	if s.readBackend() != nil {
+		all = append(append([]wire.Op{}, Ops...), ReadOps...)
+	}
+	ops := make([]string, len(all))
+	for i, o := range all {
 		ops[i] = o.String()
 	}
 	b, _ := json.Marshal(wire.HelloReply{
@@ -424,7 +486,7 @@ func (s *Server) acquireSlot(raw wire.Class) (func(), bool) {
 	}, true
 }
 
-func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply, bool) {
+func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply, bool, func()) {
 	// Liveness and lifecycle ops are always exempt from in-flight caps so a
 	// busy healthy helper always answers pings and shutdown promptly.
 	switch req.Op {
@@ -435,21 +497,21 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 			Epoch: s.cfg.Epoch, UptimeMs: time.Since(s.start).Milliseconds(),
 			MetaOKAgeMs: ageMs(s.metaOK.Load()), ObjectOKAgeMs: ageMs(s.objOK.Load()),
 			InFlight: s.inFlight.Load(),
-		}), false
+		}), false, nil
 	case wire.OpShutdown:
 		count(&s.requests, req.Op.String())
 		s.shutOnce.Do(func() { close(s.shutdown) })
-		return wire.Reply{}, true
+		return wire.Reply{}, true, nil
 	case wire.OpHello:
 		count(&s.requests, req.Op.String())
-		return errReply(syscall.EINVAL), false
+		return errReply(syscall.EINVAL), false, nil
 	}
 
-	release, ok := s.acquireSlot(req.Class)
+	release, ok := s.acquireSlot(opClass(req))
 	if !ok {
 		count(&s.refused, "busy")
-		count(&s.refused, "busy:"+className(normalizeClass(req.Class)))
-		return errReply(syscall.EBUSY), false
+		count(&s.refused, "busy:"+className(normalizeClass(opClass(req))))
+		return errReply(syscall.EBUSY), false, nil
 	}
 	defer release()
 
@@ -461,27 +523,177 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 			Requests: snapshot(&s.requests), Refused: snapshot(&s.refused),
 			Connections: s.conns.Load(), Goroutines: runtime.NumGoroutine(),
 			Metrics: s.cfg.Engine.Metrics(),
-		}), false
+		}), false, nil
 	case wire.OpGetAttr:
 		var r wire.GetAttrRequest
 		if json.Unmarshal(req.Body, &r) != nil || r.Inode == 0 {
-			return errReply(syscall.EINVAL), false
+			return errReply(syscall.EINVAL), false, nil
 		}
-		d := s.cfg.DefaultDeadline
-		if req.DeadlineMs > 0 {
-			d = time.Duration(req.DeadlineMs) * time.Millisecond
-		}
-		ctx, cancel := context.WithTimeout(parentCtx, d)
+		ctx, cancel := context.WithTimeout(parentCtx, s.deadline(req))
 		defer cancel()
 		a, st := s.cfg.Engine.GetAttr(ctx, r.Inode)
 		if st != 0 {
 			if parentCtx.Err() == nil && st != syscall.ETIMEDOUT && st != syscall.EINTR && st != syscall.EIO && st != syscall.ECANCELED {
 				s.NoteMetaOK() // an answer such as ENOENT is a good round trip
 			}
-			return errReply(st), false
+			return errReply(st), false, nil
 		}
 		s.NoteMetaOK()
-		return jsonReply(a), false
+		return jsonReply(a), false, nil
+	case wire.OpOpen, wire.OpRead, wire.OpRelease, wire.OpPrefetch:
+		rb := s.readBackend()
+		if rb == nil {
+			return errReply(syscall.ENOSYS), false, nil
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, s.deadline(req))
+		defer cancel()
+		switch req.Op {
+		case wire.OpOpen:
+			return s.open(ctx, rb, req), false, nil
+		case wire.OpRead:
+			rep, done := s.read(ctx, rb, req)
+			return rep, false, done
+		case wire.OpRelease:
+			return s.release(rb, req), false, nil
+		default:
+			return s.prefetch(ctx, rb, req), false, nil
+		}
 	}
-	return errReply(syscall.ENOSYS), false
+	return errReply(syscall.ENOSYS), false, nil
+}
+
+func (s *Server) deadline(req wire.Request) time.Duration {
+	if req.DeadlineMs > 0 {
+		return time.Duration(req.DeadlineMs) * time.Millisecond
+	}
+	return s.cfg.DefaultDeadline
+}
+
+// opClass is the lane a request is counted in. Step 2 operations have a
+// fixed lane whatever the client declares: prefetch always runs in the bulk
+// lane, so it can never take a demand read's slot.
+func opClass(req wire.Request) wire.Class {
+	switch req.Op {
+	case wire.OpOpen, wire.OpRead, wire.OpRelease:
+		return wire.ClassRead
+	case wire.OpPrefetch:
+		return wire.ClassBulk
+	}
+	return req.Class
+}
+
+// badInode reports an inode a client may never name: 0, or a synthetic
+// high-bit inode (the engine's internal files live below this bound and the
+// backend refuses those as well).
+func badInode(ino uint64) bool { return ino == 0 || ino >= 1<<63 }
+
+// netFailure reports an engine answer that says the NAS was not reached.
+func netFailure(st syscall.Errno) bool {
+	return st == syscall.ETIMEDOUT || st == syscall.EINTR || st == syscall.EIO || st == syscall.ECANCELED
+}
+
+// openFlagsRefused lists open flags that could change the file.
+const openFlagsRefused = syscall.O_CREAT | syscall.O_TRUNC | syscall.O_APPEND | syscall.O_EXCL
+
+func (s *Server) open(ctx context.Context, rb ReadBackend, req wire.Request) wire.Reply {
+	var r wire.OpenRequest
+	if json.Unmarshal(req.Body, &r) != nil || badInode(r.Inode) {
+		return errReply(syscall.EINVAL)
+	}
+	if r.Flags&syscall.O_ACCMODE != syscall.O_RDONLY {
+		return errReply(syscall.EROFS)
+	}
+	if r.Flags&openFlagsRefused != 0 {
+		return errReply(syscall.EINVAL)
+	}
+	if s.OpenHandles() >= MaxHandles {
+		count(&s.refused, "too many handles")
+		return errReply(syscall.EMFILE)
+	}
+	fh, a, st := rb.Open(ctx, r.Inode)
+	if st != 0 {
+		if !netFailure(st) {
+			s.NoteMetaOK()
+		}
+		return errReply(st)
+	}
+	s.NoteMetaOK()
+	s.hmu.Lock()
+	if s.closing.Load() || len(s.handles) >= MaxHandles {
+		s.hmu.Unlock()
+		rb.Release(r.Inode, fh)
+		return errReply(syscall.EMFILE)
+	}
+	s.handles[fh] = r.Inode
+	s.hmu.Unlock()
+	return jsonReply(wire.OpenReply{Handle: fh, Attr: a})
+}
+
+// owns reports whether the server opened fh for ino and has not released it.
+func (s *Server) owns(fh, ino uint64) bool {
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	got, ok := s.handles[fh]
+	return ok && got == ino
+}
+
+// read answers OpRead. A read of at most 1 MiB borrows a pooled buffer; the
+// returned func gives it back once the reply has been written.
+func (s *Server) read(ctx context.Context, rb ReadBackend, req wire.Request) (wire.Reply, func()) {
+	r, err := wire.DecodeReadArgs(req.Body)
+	if err != nil || r.Length == 0 || r.Length > wire.MaxReadLength || r.Offset+uint64(r.Length) < r.Offset {
+		return errReply(syscall.EINVAL), nil
+	}
+	if badInode(r.Inode) || !s.owns(r.Handle, r.Inode) {
+		return errReply(syscall.EBADF), nil
+	}
+	var buf []byte
+	var done func()
+	if r.Length <= readBufSize {
+		bp := readBufPool.Get().(*[]byte)
+		buf, done = (*bp)[:r.Length], func() { readBufPool.Put(bp) }
+	} else {
+		buf = make([]byte, r.Length)
+	}
+	n, st := rb.Read(ctx, r.Inode, r.Handle, buf, r.Offset)
+	if st != 0 {
+		if done != nil {
+			done()
+		}
+		return errReply(st), nil
+	}
+	s.objOK.Store(time.Now().UnixNano()) // bytes came from the cache or the object store
+	return wire.Reply{Body: buf[:n]}, done
+}
+
+func (s *Server) release(rb ReadBackend, req wire.Request) wire.Reply {
+	var r wire.ReleaseRequest
+	if json.Unmarshal(req.Body, &r) != nil {
+		return errReply(syscall.EINVAL)
+	}
+	s.hmu.Lock()
+	ino, ok := s.handles[r.Handle]
+	ok = ok && ino == r.Inode
+	if ok {
+		delete(s.handles, r.Handle)
+	}
+	s.hmu.Unlock()
+	if !ok {
+		return errReply(syscall.EBADF)
+	}
+	rb.Release(r.Inode, r.Handle)
+	return wire.Reply{}
+}
+
+func (s *Server) prefetch(ctx context.Context, rb ReadBackend, req wire.Request) wire.Reply {
+	r, err := wire.DecodePrefetchArgs(req.Body)
+	if err != nil || r.Reserved != 0 || badInode(r.Inode) || r.Length == 0 ||
+		r.Length > wire.MaxPrefetchLength || r.Offset+uint64(r.Length) < r.Offset {
+		return errReply(syscall.EINVAL)
+	}
+	if st := rb.Prefetch(ctx, r.Inode, r.Offset, r.Length); st != 0 {
+		return errReply(st)
+	}
+	s.objOK.Store(time.Now().UnixNano())
+	return wire.Reply{}
 }

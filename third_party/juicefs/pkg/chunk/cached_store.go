@@ -1257,6 +1257,41 @@ func (store *cachedStore) FillCache(id uint64, length uint32) error {
 	return err
 }
 
+// PrefetchRange warms the blocks of slice id (length bytes) that overlap
+// [startOff, endOff) into the local cache (JuiceMount patch 0038: the engine
+// socket's prefetch). Cached blocks are skipped; a concurrent read of the
+// same block shares one download. It stops at the first error or when ctx
+// ends.
+func (store *cachedStore) PrefetchRange(ctx context.Context, id uint64, length int, startOff, endOff int) error {
+	if endOff > length {
+		endOff = length
+	}
+	if id == 0 || startOff < 0 || startOff >= endOff {
+		return nil
+	}
+	r := sliceForRead(id, length, store)
+	for indx := r.index(startOff); indx <= r.index(endOff-1); indx++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		k := r.key(indx)
+		if _, ok := store.bcache.exist(k); ok {
+			continue
+		}
+		p := NewOffPage(r.blockSize(indx))
+		block, err := store.group.Execute(k, func() (*Page, error) {
+			p.Acquire()
+			return p, store.load(k, p, true, true)
+		})
+		block.Release()
+		p.Release()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (store *cachedStore) EvictCache(id uint64, length uint32) error {
 	r := sliceForRead(id, int(length), store)
 	keys := r.keys()
