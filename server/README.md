@@ -335,8 +335,8 @@ curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/serve
 snapshot in `<data>/compose/.upgrade-backup-<timestamp>/`, updates only the four
 image digests and support files (keeping all secrets, settings, and overlays),
 recreates only the scoped first-party app services (`respproxy`,
-`juicemount-manager`, `juicefarm`, and `minio-keyd` when active — never `redis`,
-`minio`, `minio-keys`, or `juicefs-init`), and rolls back automatically if `up -d`
+`juicemount-manager`, `juicefarm`, plus `juicemount-link` and `minio-keyd` when
+active — never `redis`, `minio`, `minio-keys`, or `juicefs-init`), and rolls back automatically if `up -d`
 or Manager health verification fails.
 
 TrueNAS Apps-generated Compose projects are **not** covered by that script.

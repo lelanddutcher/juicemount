@@ -442,8 +442,12 @@ render_compose() { # staged compose -> project compose with host paths
 # compose only from .env: the environment is cleared except what reaches the
 # Docker daemon (DOCKER_*, XDG_RUNTIME_DIR for rootless Docker, SSH_AUTH_SOCK
 # for DOCKER_HOST=ssh://).
+# Writes an executable wrapper atomically via a sibling temp file, refusing symlinks.
 write_wrapper() { # path, project folder
-  cat > "$1" <<WRAP
+  local tmp
+  [ ! -L "$1" ] || return 1
+  tmp="$(mktemp "$1.new.XXXXXX")" || return 1
+  if cat > "$tmp" <<WRAP && chmod 755 "$tmp" && [ ! -L "$1" ] && [ ! -d "$1" ] && mv -f "$tmp" "$1"; then
 #!/usr/bin/env bash
 # Written by juicemount-setup. Runs docker compose for the JuiceMount install
 # in this folder: its .env, docker-compose.yml, docker-compose.override.yml
@@ -459,7 +463,10 @@ for v in DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_CERT_PATH DOCKER_TLS_VE
 done
 exec env -i "\${keep[@]}" docker compose --project-name '$PROJECT' --project-directory "\$d" --env-file "\$d/.env" "\${files[@]}" "\$@"
 WRAP
-  chmod 755 "$1"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
 }
 
 dc() { "$DC" "$@"; }
@@ -571,21 +578,27 @@ write_env() { # path: a new .env, never over an existing one
 # Existing install update: new digests and setup records. Every other
 # line, every secret among them, stays byte for byte.
 update_env_release() { # path
-  local tmp k v line sig
-  [ ! -L "$1" ] && [ -f "$1" ] || die "$1 is missing or a symbolic link; refusing to modify it."
+  local tmp="" k v line sig keep_sig=0
+  if [ ! -L "$1" ] && [ -f "$1" ]; then :; else
+    say "juicemount-setup: $1 is missing or a symbolic link; refusing to modify it."
+    return 1
+  fi
   sig="$(options_signature)"
-  tmp="$(mktemp "$CDIR/.env.new.XXXXXX")" || die "could not create temporary .env."
-  (
+  [ "$UPGRADE" = 1 ] && no_content_options && grep -q '^JM_SETUP_OPTIONS=' "$1" && keep_sig=1
+  tmp="$(mktemp "$CDIR/.env.new.XXXXXX")" || { say "juicemount-setup: could not create temporary .env."; return 1; }
+  if ! (
     umask 077
     while IFS= read -r line || [ -n "$line" ]; do
-      k="${line%%=*}"
-      case "$k" in
-        JM_SETUP_RELEASE) line="$k=$RELEASE_NAME" ;;
-        JM_SETUP_COMMIT) line="$k=$COMMIT" ;;
-        JM_SETUP_OPTIONS) line="$k=$sig" ;;
-        JM_SETUP_COMPOSE_VERSION) line="$k=$(compose_version)" ;;
-        JM_MANAGER_DIGEST|JM_FARM_DIGEST|JM_FARM_RENDER_DIGEST|JM_RESPPROXY_DIGEST) v="DIG_$k"; line="$k=${!v}" ;;
-      esac
+      if [[ "$line" == *=* ]]; then
+        k="${line%%=*}"
+        case "$k" in
+          JM_SETUP_RELEASE) line="$k=$RELEASE_NAME" ;;
+          JM_SETUP_COMMIT) line="$k=$COMMIT" ;;
+          JM_SETUP_OPTIONS) [ "$keep_sig" = 1 ] || line="$k=$sig" ;;
+          JM_SETUP_COMPOSE_VERSION) line="$k=$(compose_version)" ;;
+          JM_MANAGER_DIGEST|JM_FARM_DIGEST|JM_FARM_RENDER_DIGEST|JM_RESPPROXY_DIGEST) v="DIG_$k"; line="$k=${!v}" ;;
+        esac
+      fi
       printf '%s\n' "$line"
     done < "$1" > "$tmp"
     # An .env from an older setup may lack a record: add it.
@@ -593,15 +606,18 @@ update_env_release() { # path
     grep -q '^JM_SETUP_COMMIT=' "$tmp" || printf 'JM_SETUP_COMMIT=%s\n' "$COMMIT" >> "$tmp"
     grep -q '^JM_SETUP_OPTIONS=' "$tmp" || printf 'JM_SETUP_OPTIONS=%s\n' "$sig" >> "$tmp"
     grep -q '^JM_SETUP_COMPOSE_VERSION=' "$tmp" || printf 'JM_SETUP_COMPOSE_VERSION=%s\n' "$(compose_version)" >> "$tmp"
-  )
+  ); then
+    rm -f "$tmp"; say "juicemount-setup: could not stage updated $1."; return 1
+  fi
   for k in "${DIGESTS[@]}"; do
     v="DIG_$k"
-    [ "$(env_get "$tmp" "$k")" = "${!v}" ] || { rm -f "$tmp"; die "could not record $k in $1."; }
+    if [ "$(env_get "$tmp" "$k")" != "${!v}" ]; then
+      rm -f "$tmp"; say "juicemount-setup: could not record $k in $1."; return 1
+    fi
   done
-  [ ! -L "$1" ] || { rm -f "$tmp"; die "$1 became a symbolic link; refusing to modify it."; }
-  chmod 600 "$tmp"
-  mv -f "$tmp" "$1"
-  chmod 600 "$1"
+  if [ -L "$1" ] || [ -d "$1" ] || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$1" || ! chmod 600 "$1"; then
+    rm -f "$tmp"; say "juicemount-setup: could not replace $1 atomically."; return 1
+  fi
 }
 
 check_env() { # path: every key present and plausible
@@ -669,11 +685,12 @@ check_redis_acl() {
   [ "$file_old$last_old" != 00 ] || return 0
   if [ "$running" = true ]; then
     if [ "$last_old" = 1 ]; then
-      say "WARNING: Redis is running with the 0.5.0 ACL. This run leaves it alone, but its next restart (a NAS reboot counts) will drop recent metadata."
+      say "WARNING: Redis is running with the 0.5.0 ACL. ${UPGRADE:+--upgrade refuses to overwrite $CDIR/redis.acl until its AOF is rewritten; otherwise }its next restart (a NAS reboot counts) will drop recent metadata."
     else
-      say "WARNING: $CDIR/redis.acl has the 0.5.0 ACL, and Redis will use it at its next start (a NAS reboot counts), which will drop recent metadata. This run leaves the running Redis alone."
+      say "WARNING: $CDIR/redis.acl has the 0.5.0 ACL, and Redis will use it at its next start (a NAS reboot counts), which will drop recent metadata."
     fi
     say "Update it in the order of $REDIS_SAFE_ORDER: keep Redis running; copy $ROOT/redis somewhere safe; run BGREWRITEAOF and wait until INFO persistence shows aof_rewrite_scheduled:0, aof_rewrite_in_progress:0 and aof_last_bgrewrite_status:ok; only then update $CDIR/redis.acl and restart Redis."
+    [ "$UPGRADE" = 0 ] || die "refusing --upgrade while Redis or $CDIR/redis.acl uses the 0.5.0 ACL; complete BGREWRITEAOF first. Nothing was changed."
     return 0
   fi
   if [ "$file_old" = 1 ]; then
@@ -947,7 +964,7 @@ start_and_report() {
 
 refuse_symlinks() {
   local p
-  for p in "$CDIR" "$CDIR/minio" "$CDIR/overlays" "$CDIR/.env" "$CDIR/docker-compose.override.yml" "${SUPPORT_FILES[@]/#/$CDIR/}"; do
+  for p in "$ROOT" "$CDIR" "$CDIR/minio" "$CDIR/overlays" "$CDIR/.env" "$CDIR/jm-compose" "$CDIR/docker-compose.override.yml" "${SUPPORT_FILES[@]/#/$CDIR/}"; do
     [ ! -L "$p" ] || die "$p is a symbolic link; refusing to modify it."
   done
 }
@@ -961,7 +978,7 @@ atomic_replace() { # src dst mode
   [ ! -L "$2" ] || return 1
   mkdir -p "$(dirname "$2")" || return 1
   tmp="$(mktemp "$2.new.XXXXXX")" || return 1
-  if cp "$1" "$tmp" && chmod "$3" "$tmp" && [ ! -L "$2" ] && mv -f "$tmp" "$2"; then
+  if cp "$1" "$tmp" && chmod "$3" "$tmp" && [ ! -L "$2" ] && [ ! -d "$2" ] && mv -f "$tmp" "$2"; then
     return 0
   fi
   rm -f "$tmp"
@@ -972,7 +989,7 @@ atomic_replace() { # src dst mode
 upgrade_services() {
   local svc active running_kd
   active="$(dc config --services 2>/dev/null || true)"
-  for svc in respproxy juicemount-manager juicefarm; do
+  for svc in respproxy juicemount-manager juicemount-link juicefarm; do
     ! printf '%s\n' "$active" | grep -qx "$svc" || printf '%s\n' "$svc"
   done
   running_kd="$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=minio-keyd" | sed -n 1p)"
@@ -981,24 +998,72 @@ upgrade_services() {
   fi
 }
 
-rollback_upgrade() { # backup_dir had_override svcs...
-  local bdir="$1" had_override="$2" s
-  shift 2
-  (umask 077 && atomic_replace "$bdir/.env" "$CDIR/.env" 600) || say "CRITICAL: could not restore $CDIR/.env from $bdir/.env."
-  for s in "${SUPPORT_FILES[@]}"; do
-    [ ! -f "$bdir/$s" ] || atomic_replace "$bdir/$s" "$CDIR/$s" "$(mode_for_support "$s")" || say "CRITICAL: could not restore $CDIR/$s from $bdir/$s."
+services_need_converge() { # live_compose_cmd svcs...
+  local live_dc="$1" hashes svc want id have running
+  shift
+  hashes="$("$live_dc" config --hash '*' 2>/dev/null || true)"
+  for svc in "$@"; do
+    id="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=$svc" | sed -n 1p)"
+    [ -n "$id" ] || return 0
+    running="$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null || echo false)"
+    [ "$running" = true ] || return 0
+    want="$(printf '%s\n' "$hashes" | awk -v s="$svc" '$1 == s { print $NF; exit }')"
+    [ -n "$want" ] || continue
+    have="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$id" 2>/dev/null || true)"
+    [ "$have" = "$want" ] || return 0
   done
-  if [ "$had_override" = 1 ]; then
-    atomic_replace "$bdir/docker-compose.override.yml" "$CDIR/docker-compose.override.yml" 644 || say "CRITICAL: could not restore docker-compose.override.yml."
-  elif [ -n "$OVERRIDE" ]; then
-    rm -f "$CDIR/docker-compose.override.yml"
+  return 1
+}
+
+restore_or_remove() { # bdir rel mode -> returns 1 on error
+  local b="$1/$2" dst="$CDIR/$2"
+  if [ -f "$b" ]; then
+    atomic_replace "$b" "$dst" "$3" || { say "CRITICAL: could not restore $dst from $b."; return 1; }
+  elif [ -e "$dst" ] || [ -L "$dst" ]; then
+    if [ -L "$dst" ]; then
+      say "CRITICAL: $dst is a symbolic link; refusing to remove it during rollback."; return 1
+    fi
+    rm -f "$dst" || { say "CRITICAL: could not remove $dst during rollback."; return 1; }
   fi
+}
+
+rollback_upgrade() { # bdir containers_touched svcs...
+  local bdir="$1" touched="$2" s rc=0
+  shift 2
+  (umask 077 && atomic_replace "$bdir/.env" "$CDIR/.env" 600) || { say "CRITICAL: could not restore $CDIR/.env from $bdir/.env."; rc=1; }
+  for s in "${SUPPORT_FILES[@]}"; do
+    restore_or_remove "$bdir" "$s" "$(mode_for_support "$s")" || rc=1
+  done
+  restore_or_remove "$bdir" docker-compose.override.yml 644 || rc=1
+  restore_or_remove "$bdir" jm-compose 755 || rc=1
+  if [ "$touched" = 1 ]; then
+    DC="$CDIR/jm-compose"
+    if ! dc up -d --no-deps --pull never "$@" >&2; then
+      say "WARN: rollback --pull never failed; retrying with --pull missing..."
+      dc up -d --no-deps --pull missing "$@" >&2 || { say "CRITICAL: rollback compose up failed; inspect $bdir and $CDIR."; rc=1; }
+    fi
+  fi
+  return "$rc"
+}
+
+apply_live_upgrade() { # P
+  local P="$1" s
+  refuse_symlinks
+  for s in "${SUPPORT_FILES[@]}"; do
+    atomic_replace "$P/$s" "$CDIR/$s" "$(mode_for_support "$s")" || { say "juicemount-setup: could not write $CDIR/$s."; return 1; }
+  done
+  if [ -n "$OVERRIDE" ]; then
+    atomic_replace "$P/docker-compose.override.yml" "$CDIR/docker-compose.override.yml" 644 || { say "juicemount-setup: could not write $CDIR/docker-compose.override.yml."; return 1; }
+  fi
+  write_wrapper "$CDIR/jm-compose" "$CDIR" || { say "juicemount-setup: could not write $CDIR/jm-compose."; return 1; }
   DC="$CDIR/jm-compose"
-  dc up -d --no-deps "$@" >&2 || say "CRITICAL: rollback compose up failed; inspect $bdir and $CDIR."
+  update_env_release "$CDIR/.env" || return 1
+  (check_env "$CDIR/.env") || return 1
+  dc config --quiet || return 1
 }
 
 upgrade_install() {
-  local s k v old_d new_d digests_changed=0 files_changed=0 had_override=0 old_rel bdir sub subs P port key
+  local s k v old_d new_d digests_changed=0 files_changed=0 need_converge=0 old_rel bdir sub subs P live_dc port key touched=0
   local -a changed_files=() svcs=()
 
   [ -d "$CDIR" ] && { [ -e "$CDIR/.env" ] || [ -L "$CDIR/.env" ]; } && { [ -e "$CDIR/docker-compose.yml" ] || [ -L "$CDIR/docker-compose.yml" ]; } ||
@@ -1066,9 +1131,17 @@ upgrade_install() {
   fi
   say "  Files:     ${changed_files[*]:-(unchanged)}"
   say "  Services:  ${svcs[*]} (scoped --no-deps; redis and minio untouched)"
+  if [ "$digests_changed" = 0 ] && [ "$files_changed" = 0 ]; then
+    live_dc="$STAGE/jm-compose-live"
+    write_wrapper "$live_dc" "$CDIR"
+    if services_need_converge "$live_dc" "${svcs[@]}"; then
+      need_converge=1
+      say "  State:     scoped containers missing, stopped, or drifted; will converge"
+    fi
+  fi
   say ""
 
-  if [ "$digests_changed" = 0 ] && [ "$files_changed" = 0 ]; then
+  if [ "$digests_changed" = 0 ] && [ "$files_changed" = 0 ] && [ "$need_converge" = 0 ]; then
     say "Already up to date (release $RELEASE_NAME); nothing changed."
     return 0
   fi
@@ -1081,23 +1154,16 @@ upgrade_install() {
   say "Downloading images..."
   dc pull --quiet "${svcs[@]}" || die "could not download an image (message above). Nothing was changed."
 
-  bdir="$CDIR/.upgrade-backup-$(date -u +%Y%m%dT%H%M%SZ)"
-  if ! (umask 077 && mkdir "$bdir") 2>/dev/null; then
-    bdir="$bdir-$$"
-    (umask 077 && mkdir "$bdir") || die "could not create backup directory $bdir."
-  fi
+  bdir="$(umask 077 && mktemp -d "$CDIR/.upgrade-backup-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")" ||
+    die "could not create backup directory in $CDIR."
   chmod 700 "$bdir"
   mkdir -p "$bdir/minio"
   (umask 077 && cp "$CDIR/.env" "$bdir/.env")
   chmod 600 "$bdir/.env"
   cmp -s "$CDIR/.env" "$bdir/.env" || die "backup verification failed for .env."
-  for s in "${SUPPORT_FILES[@]}"; do
-    [ ! -f "$CDIR/$s" ] || cp "$CDIR/$s" "$bdir/$s"
+  for s in "${SUPPORT_FILES[@]}" docker-compose.override.yml jm-compose; do
+    [ ! -f "$CDIR/$s" ] || cp -p "$CDIR/$s" "$bdir/$s"
   done
-  if [ -f "$CDIR/docker-compose.override.yml" ]; then
-    had_override=1
-    cp "$CDIR/docker-compose.override.yml" "$bdir/docker-compose.override.yml"
-  fi
   say "Backup snapshot saved at $bdir"
 
   if [ "$MODE" = zfs ]; then
@@ -1108,30 +1174,32 @@ upgrade_install() {
     for sub in $subs; do mkdir -p "$ROOT/$sub"; done
   fi
 
-  refuse_symlinks
-  for s in "${SUPPORT_FILES[@]}"; do
-    atomic_replace "$P/$s" "$CDIR/$s" "$(mode_for_support "$s")" || die "could not write $CDIR/$s."
-  done
-  if [ -n "$OVERRIDE" ]; then
-    atomic_replace "$P/docker-compose.override.yml" "$CDIR/docker-compose.override.yml" 644 || die "could not write $CDIR/docker-compose.override.yml."
+  if ! apply_live_upgrade "$P"; then
+    say "ERROR: live file update failed; rolling back from $bdir..."
+    if rollback_upgrade "$bdir" 0 "${svcs[@]}"; then
+      die "upgrade failed during file update and was rolled back (backup kept at $bdir)."
+    fi
+    die "CRITICAL: upgrade failed during file update and automatic rollback ALSO failed; inspect $bdir and $CDIR."
   fi
-  write_wrapper "$CDIR/jm-compose" "$CDIR"
-  DC="$CDIR/jm-compose"
-  update_env_release "$CDIR/.env"
-  check_env "$CDIR/.env"
 
   say "Upgrading services (${svcs[*]})..."
-  port="$(dc port juicemount-manager 8080 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | sed -n 1p)"
-  port="${port:-30190}"
-  key="$(env_get "$CDIR/.env" JM_ADMIN_KEY)"
-  if ! dc config --quiet || ! dc up -d --no-deps "${svcs[@]}" >&2 || ! wait_for_manager "$port" "$key"; then
-    say "ERROR: upgrade failed; rolling back to prior release from $bdir..."
-    rollback_upgrade "$bdir" "$had_override" "${svcs[@]}"
-    die "upgrade failed and was rolled back (backup kept at $bdir)."
+  touched=1
+  if dc up -d --no-deps "${svcs[@]}" >&2; then
+    port="$(dc port juicemount-manager 8080 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | sed -n 1p)"
+    port="${port:-30190}"
+    key="$(env_get "$CDIR/.env" JM_ADMIN_KEY)"
+    if wait_for_manager "$port" "$key"; then
+      printf 'Manager URL:  http://%s:%s\n' "$HOST" "$port"
+      printf 'Sign-in key:  %s\n' "$key"
+      return 0
+    fi
   fi
 
-  printf 'Manager URL:  http://%s:%s\n' "$HOST" "$port"
-  printf 'Sign-in key:  %s\n' "$key"
+  say "ERROR: upgrade failed; rolling back to prior release from $bdir..."
+  if rollback_upgrade "$bdir" "$touched" "${svcs[@]}"; then
+    die "upgrade failed and was rolled back (backup kept at $bdir)."
+  fi
+  die "CRITICAL: upgrade failed and automatic rollback ALSO failed; inspect $bdir and $CDIR."
 }
 
 # ---- main -------------------------------------------------------------------

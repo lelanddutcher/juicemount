@@ -243,7 +243,8 @@ curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/serve
    `<data>/compose/.upgrade-backup-<timestamp>/` (with `0600` `.env`, prior
    `docker-compose.yml`, and support files), updates only the four image digests
    and changed support files, and runs `docker compose up -d --no-deps` on
-   `respproxy`, `juicemount-manager`, `juicefarm` (and `minio-keyd` when active).
+   `respproxy`, `juicemount-manager`, `juicefarm` (plus `juicemount-link` and
+   `minio-keyd` when active).
 3. **Automatic rollback:** if `up -d` or the Manager health probe fails, it
    automatically restores `.env`, `docker-compose.yml`, and support files from
    the backup snapshot, runs scoped `up -d --no-deps` for the prior release,
