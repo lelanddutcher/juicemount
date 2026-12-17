@@ -88,7 +88,7 @@ func TestContentRefreshRunsBesideTheDrainOnTheControlLane(t *testing.T) {
 	}()
 
 	start := time.Now()
-	flags, _, _, tm, err := lane.refreshInodeTimed(5, time.Second)
+	flags, _, _, tm, err := refreshInodeOver(lane, 5, time.Second)
 	took := time.Since(start)
 	if err != nil || flags != jfsRefreshKernelAccepted {
 		t.Fatalf("refresh during the create: flags %d err %v", flags, err)
@@ -133,7 +133,7 @@ func TestContentRefreshLaneFallsBackToTheSharedChannel(t *testing.T) {
 		return refreshReply(jfsRefreshKernelAccepted), nil
 	}
 	for i := 0; i < 2; i++ {
-		if flags, _, _, _, err := lane.refreshInodeTimed(5, time.Second); err != nil || flags != jfsRefreshKernelAccepted {
+		if flags, _, _, _, err := refreshInodeOver(lane, 5, time.Second); err != nil || flags != jfsRefreshKernelAccepted {
 			t.Fatalf("refresh %d: flags %d err %v", i, flags, err)
 		}
 	}
@@ -148,7 +148,7 @@ func TestContentRefreshLaneFallsBackToTheSharedChannel(t *testing.T) {
 		t.Error("an EIO on the lane fell back to the shared channel")
 		return nil, nil
 	}
-	if _, _, _, _, err := lane2.refreshInodeTimed(5, time.Second); err == nil {
+	if _, _, _, _, err := refreshInodeOver(lane2, 5, time.Second); err == nil {
 		t.Fatal("EIO on the lane: no error")
 	}
 	if lane2.laneMissing.Load() {
@@ -174,14 +174,14 @@ func TestContentRefreshLaneSurvivesAMissingMount(t *testing.T) {
 	shared.testLocked = func([]byte, int) ([]byte, error) {
 		return nil, &errControlNotSent{&fs.PathError{Op: "open", Path: ".control", Err: syscall.ENOENT}}
 	}
-	if _, _, _, _, err := lane.refreshInodeTimed(5, time.Second); err == nil {
+	if _, _, _, _, err := refreshInodeOver(lane, 5, time.Second); err == nil {
 		t.Fatal("refresh with the mount gone: no error")
 	}
 	if lane.laneMissing.Load() {
 		t.Fatal("a missing mount turned the lane off")
 	}
 	mountUp = true
-	if flags, _, _, _, err := lane.refreshInodeTimed(5, time.Second); err != nil || flags != jfsRefreshKernelAccepted {
+	if flags, _, _, _, err := refreshInodeOver(lane, 5, time.Second); err != nil || flags != jfsRefreshKernelAccepted {
 		t.Fatalf("refresh after the mount returned: flags %d err %v", flags, err)
 	}
 	if laneTries.Load() != 2 {

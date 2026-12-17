@@ -54,10 +54,10 @@ func waitRefreshIdle(t *testing.T, c *contentRefresher) {
 
 // spendBudget drives READs of name until a failing refresh spends its retry
 // budget and wait lets the READ read on.
-func spendBudget(t *testing.T, c *contentRefresher, name string) {
+func spendBudget(t *testing.T, c *contentRefresher, ino uint64) {
 	t.Helper()
 	for i := 0; i < 20; i++ {
-		if err := c.wait(name, 2*time.Second); err == nil {
+		if err := c.wait(ino, 2*time.Second); err == nil {
 			return
 		}
 	}
@@ -78,13 +78,13 @@ func TestRefreshSpentBudgetRateLimitsLogAndCountsStaleReads(t *testing.T) {
 	before := metrics.Default().RefreshStaleReads()
 
 	c.begin("clip.mov", 9, "/fuse/clip.mov")
-	spendBudget(t, c, "clip.mov")
+	spendBudget(t, c, 9)
 	waitRefreshIdle(t, c)
 
 	const burst = 1000
 	start := time.Now()
 	for i := 0; i < burst; i++ {
-		if err := c.wait("clip.mov", time.Second); err != nil {
+		if err := c.wait(9, time.Second); err != nil {
 			t.Fatalf("READ %d: %v, want read-on", i, err)
 		}
 	}
@@ -103,7 +103,7 @@ func TestRefreshSpentBudgetRateLimitsLogAndCountsStaleReads(t *testing.T) {
 	// After the interval the warning logs again, with the count it held back.
 	n := logs.count(spentMsg)
 	time.Sleep(c.spentLogEvery + 50*time.Millisecond)
-	if err := c.wait("clip.mov", time.Second); err != nil {
+	if err := c.wait(9, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if got := logs.count(spentMsg); got != n+1 {
@@ -121,25 +121,25 @@ func TestRefreshSpentEntrySweptFailedCountReturnsToZero(t *testing.T) {
 	c.spentTTL = 50 * time.Millisecond
 
 	c.begin("clip.mov", 9, "/fuse/clip.mov")
-	spendBudget(t, c, "clip.mov")
+	spendBudget(t, c, 9)
 	waitRefreshIdle(t, c)
 	if got := c.failedCount.Load(); got != 1 {
 		t.Fatalf("failedCount = %d, want 1 before the TTL", got)
 	}
 	// Before the TTL the READ of an unrelated file sweeps nothing.
-	_ = c.wait("other.mov", time.Second)
+	_ = c.wait(10, time.Second)
 	if got := c.failedCount.Load(); got != 1 {
 		t.Fatalf("swept before the TTL: failedCount = %d", got)
 	}
 	time.Sleep(c.spentTTL + 20*time.Millisecond)
-	if err := c.wait("other.mov", time.Second); err != nil {
+	if err := c.wait(10, time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.failedCount.Load(); got != 0 {
 		t.Fatalf("failedCount = %d after the TTL, want 0", got)
 	}
 	c.mu.Lock()
-	left := len(c.paths)
+	left := len(c.byInode)
 	c.mu.Unlock()
 	if left != 0 || c.pruned.Load() != 1 {
 		t.Fatalf("paths left %d, pruned %d; want 0, 1", left, c.pruned.Load())
@@ -158,7 +158,7 @@ func TestRefreshSpentEntrySweptFailedCountReturnsToZero(t *testing.T) {
 		return errors.New("boom")
 	}
 	c.begin("clip.mov", 9, "/fuse/clip.mov")
-	if err := c.wait("clip.mov", 2*time.Second); err != nil {
+	if err := c.wait(9, 2*time.Second); err != nil {
 		t.Fatalf("new edit after the sweep: %v", err)
 	}
 	waitRefreshIdle(t, c)
@@ -190,20 +190,20 @@ func TestRefreshFailedEntrySweptWhenNoLongerHeld(t *testing.T) {
 	if got := c.failedCount.Load(); got != 1 {
 		t.Fatalf("failedCount = %d, want 1", got)
 	}
-	if !c.pending("clip.mov") {
+	if !c.pending(9) {
 		t.Fatal("a held, failed path must stay pending")
 	}
 	if got := c.failedCount.Load(); got != 1 {
 		t.Fatalf("swept while held: failedCount = %d", got)
 	}
 	held.Store(false)
-	if c.pending("clip.mov") {
+	if c.pending(9) {
 		t.Fatal("a path the pool no longer holds is still pending")
 	}
 	if got := c.failedCount.Load(); got != 0 {
 		t.Fatalf("failedCount = %d once not held, want 0", got)
 	}
-	if err := c.wait("clip.mov", time.Second); err != nil {
+	if err := c.wait(9, time.Second); err != nil {
 		t.Fatalf("READ after the sweep: %v", err)
 	}
 }
@@ -220,7 +220,7 @@ func TestRefreshSweepIsSpaced(t *testing.T) {
 	c.begin("clip.mov", 9, "/fuse/clip.mov")
 	waitRefreshIdle(t, c)
 	for i := 0; i < 100; i++ {
-		_ = c.pending("clip.mov")
+		_ = c.pending(9)
 	}
 	if n := asked.Load(); n != 1 {
 		t.Fatalf("held asked %d times in 100 READs, want 1 (one sweep per interval)", n)
@@ -256,7 +256,7 @@ func TestRefreshFailedEntrySweptWhenUnsupported(t *testing.T) {
 	if !c.unsupported.Load() {
 		t.Fatal("precondition: refresher not marked unsupported")
 	}
-	if err := c.wait("held.mov", time.Second); err != nil {
+	if err := c.wait(9, time.Second); err != nil {
 		t.Fatalf("READ with refresh unsupported: %v", err)
 	}
 	if got := c.failedCount.Load(); got != 0 {

@@ -33,12 +33,18 @@ const (
 // except VERIFY with slices, which juicefs bounds to 5 s.
 const jfsPinTimeout = 20 * time.Second
 
-// JFSBlockPinner implements pin.BlockPinner over the mount's .control file.
-type JFSBlockPinner struct{ c *jfsControl }
+// JFSBlockPinner implements pin.BlockPinner over an Engine's shared control
+// channel (ControlMeta: the mount's .control file for FUSEEngine).
+type JFSBlockPinner struct{ c controlChannel }
 
 // NewJFSBlockPinner talks to the juicefs mounted at fuseRoot.
 func NewJFSBlockPinner(fuseRoot string) *JFSBlockPinner {
-	return &JFSBlockPinner{c: sharedJFSControl(fuseRoot)}
+	return NewJFSBlockPinnerOn(NewFUSEEngine(fuseRoot))
+}
+
+// NewJFSBlockPinnerOn sends the pin messages (1105) through e.
+func NewJFSBlockPinnerOn(e Engine) *JFSBlockPinner {
+	return &JFSBlockPinner{c: engineControl{e, ControlMeta}}
 }
 
 func pinErrno(b byte) error {
@@ -63,7 +69,7 @@ func (b *JFSBlockPinner) op(op byte, body []byte, replyLen int, more func([]byte
 	if more != nil {
 		maxLen = max(replyLen, 5+17*jfsPinBatch)
 	}
-	reply, err := b.c.exchangeUntil(msg, maxLen, pinReplyWant(replyLen, maxLen, more), jfsPinTimeout)
+	reply, err := exchangeOver(b.c, msg, maxLen, pinReplyWant(replyLen, maxLen, more), jfsPinTimeout)
 	if err != nil {
 		return nil, err
 	}

@@ -1,7 +1,6 @@
 package nfs
 
 import (
-	"hash/fnv"
 	"os"
 	"strings"
 	"sync"
@@ -209,16 +208,17 @@ func demandStreamCap(sequentialBytes int64, max int) int {
 }
 
 // pendingReadKey names one foreground pread. A JUKEBOX retry repeats the
-// name, offset and length; the rest pins what the bytes came from:
-//   - inode, size and mtime are the open-time identity of the file, so a
-//     replacement by rename or an in-place write (new mtime, new size) never
-//     matches a pread of the old content;
+// inode, offset and length; the rest pins what the bytes came from:
+//   - ino, size and mtime are the open-time identity of the file, so a
+//     replacement by rename (a new inode) or an in-place write (new mtime,
+//     new size) never matches a pread of the old content. The name is not
+//     part of the identity (id): a rename keeps the inode;
 //   - fd is the FUSE descriptor the pread used. A remount (ensureFuseFD after
 //     the pool was invalidated) hands out new descriptors, so retries stop
 //     joining a pread stuck on the dead mount.
 type pendingReadKey struct {
-	name    string // in-mount path, for invalidation
-	inode   uint64
+	name    string // in-mount path, for path invalidation and logs only
+	ino     uint64
 	size    int64
 	mtime   int64
 	version metadata.MirrorToken // the mirror revision the open observed
@@ -226,6 +226,9 @@ type pendingReadKey struct {
 	off     int64
 	n       int
 }
+
+// id is the registry's key: k without the name.
+func (k pendingReadKey) id() pendingReadKey { k.name = ""; return k }
 
 type readResult struct {
 	n   int
@@ -236,6 +239,7 @@ type readResult struct {
 // buffer; n and err are valid once done is closed. stale is set when the
 // file was invalidated while the pread ran: its bytes then answer nobody.
 type pendingFUSERead struct {
+	name  string // the key's in-mount path
 	done  chan struct{}
 	buf   []byte
 	n     int
@@ -254,29 +258,37 @@ type pendingFUSEReads struct {
 	mu  sync.Mutex
 	m   map[pendingReadKey]*pendingFUSERead
 	max int
-	// epochs count invalidations, per hash bucket of the name. A pread reads
-	// its bucket before it starts; adopt refuses it if the bucket moved, so
-	// an invalidation that lands while the pread runs but before it is
-	// registered (the first 8 s) is not lost. A collision only makes a
-	// pread unjoinable, never wrong.
-	epochs [pendingEpochBuckets]atomic.Uint64
+	// A pread reads its inode's epoch before it starts; adopt refuses it if
+	// the epoch moved, so an invalidation before registration is not lost.
+	// An epoch is max(epochs[ino], allAt): it never goes back. A full map
+	// is dropped behind a new allAt (preads unjoinable, never wrong).
+	seq    uint64
+	allAt  uint64
+	epochs map[uint64]uint64
 }
 
-const pendingEpochBuckets = 256
+const pendingEpochsMax = 4096 // bounds epochs
 
-func pendingEpochBucket(name string) int {
-	h := fnv.New32a()
-	h.Write([]byte(name))
-	return int(h.Sum32() % pendingEpochBuckets)
+// epoch is the invalidation epoch of ino, read before a pread starts.
+func (r *pendingFUSEReads) epoch(ino uint64) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.epochLocked(ino)
 }
 
-// epoch is the invalidation count for name, read before a pread starts.
-func (r *pendingFUSEReads) epoch(name string) uint64 {
-	return r.epochs[pendingEpochBucket(name)].Load()
+func (r *pendingFUSEReads) epochLocked(ino uint64) uint64 {
+	return max(r.epochs[ino], r.allAt)
+}
+
+// bumpAllLocked invalidates every epoch. Caller holds r.mu.
+func (r *pendingFUSEReads) bumpAllLocked() {
+	r.seq++
+	r.allAt = r.seq
+	clear(r.epochs)
 }
 
 func newPendingFUSEReads(max int) *pendingFUSEReads {
-	return &pendingFUSEReads{m: make(map[pendingReadKey]*pendingFUSERead), max: max}
+	return &pendingFUSEReads{m: make(map[pendingReadKey]*pendingFUSERead), max: max, epochs: make(map[uint64]uint64)}
 }
 
 // pendingFUSEReadResults is the process-wide registry. Its size is also
@@ -306,21 +318,22 @@ func pendingReadJoinEnabled() bool {
 // syscall returns. It reports false (and registers nothing) when the
 // registry is full or already holds key.
 //
-// epoch is r.epoch(key.name) read before the pread started: if the name was
+// epoch is r.epoch(key.ino) read before the pread started: if the inode was
 // invalidated since, the pread may hold old bytes and is not registered.
 func (r *pendingFUSEReads) adopt(key pendingReadKey, buf []byte, late <-chan readResult, epoch uint64) bool {
+	id := key.id()
 	r.mu.Lock()
-	if _, ok := r.m[key]; ok || len(r.m) >= r.max || r.epoch(key.name) != epoch {
+	if _, ok := r.m[id]; ok || len(r.m) >= r.max || r.epochLocked(key.ino) != epoch {
 		r.mu.Unlock()
 		return false
 	}
-	pr := &pendingFUSERead{done: make(chan struct{}), buf: buf, start: time.Now()}
-	r.m[key] = pr
+	pr := &pendingFUSERead{name: key.name, done: make(chan struct{}), buf: buf, start: time.Now()}
+	r.m[id] = pr
 	r.mu.Unlock()
 	go func() {
 		res := <-late
 		pr.n, pr.err = res.n, res.err
-		r.drop(key, pr) // before done: a later read never sees the result
+		r.drop(id, pr) // before done: a later read never sees the result
 		close(pr.done)
 	}()
 	return true
@@ -337,7 +350,8 @@ func (r *pendingFUSEReads) drop(key pendingReadKey, pr *pendingFUSERead) {
 // forget drops every entry for name (and, with tree, beneath it) and marks
 // it stale, so retries already waiting get JUKEBOX and read again. The
 // handler calls it wherever it invalidates a path's read caches or pooled
-// descriptors (write, overwrite, rename, remove, remote events).
+// descriptors (write, overwrite, rename, remove, remote events). A tree
+// also moves every epoch; forgetIno moves one inode's.
 func (r *pendingFUSEReads) forget(name string, tree bool) {
 	if name == "" {
 		return
@@ -345,14 +359,10 @@ func (r *pendingFUSEReads) forget(name string, tree bool) {
 	prefix := strings.TrimSuffix(name, "/") + "/"
 	r.mu.Lock()
 	if tree {
-		for i := range r.epochs {
-			r.epochs[i].Add(1)
-		}
-	} else {
-		r.epochs[pendingEpochBucket(name)].Add(1)
+		r.bumpAllLocked()
 	}
 	for k, pr := range r.m {
-		if k.name == name || tree && strings.HasPrefix(k.name, prefix) {
+		if pr.name == name || tree && strings.HasPrefix(pr.name, prefix) {
 			pr.stale.Store(true)
 			delete(r.m, k)
 		}
@@ -360,13 +370,36 @@ func (r *pendingFUSEReads) forget(name string, tree bool) {
 	r.mu.Unlock()
 }
 
+// forgetIno drops and marks stale every entry of ino and moves its epoch.
+// ino 0 (not known) moves every epoch; a synthetic inode has no preads.
+func (r *pendingFUSEReads) forgetIno(ino uint64) {
+	if isSyntheticInode(ino) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ino == 0 {
+		r.bumpAllLocked()
+		return
+	}
+	if len(r.epochs) >= pendingEpochsMax {
+		r.bumpAllLocked()
+	}
+	r.seq++
+	r.epochs[ino] = r.seq
+	for k, pr := range r.m {
+		if k.ino == ino {
+			pr.stale.Store(true)
+			delete(r.m, k)
+		}
+	}
+}
+
 // forgetAll drops every entry and invalidates every running pread (a
-// content reset after metadata reconciliation).
+// content reset after metadata reconciliation, a remount).
 func (r *pendingFUSEReads) forgetAll() {
 	r.mu.Lock()
-	for i := range r.epochs {
-		r.epochs[i].Add(1)
-	}
+	r.bumpAllLocked()
 	for k, pr := range r.m {
 		pr.stale.Store(true)
 		delete(r.m, k)
@@ -386,10 +419,11 @@ func (r *pendingFUSEReads) len() int {
 // bytes into p and returns its result; if not, or the file was invalidated,
 // it returns errFUSETimeout, so the client retries again without a new pread.
 func (r *pendingFUSEReads) join(key pendingReadKey, p []byte, bound time.Duration) (n int, err error, ok bool) {
+	id := key.id()
 	r.mu.Lock()
-	pr := r.m[key]
+	pr := r.m[id]
 	if pr != nil && time.Since(pr.start) > pendingReadJoinMaxAge {
-		delete(r.m, key) // presumed wedged; the retry reads on its own
+		delete(r.m, id) // presumed wedged; the retry reads on its own
 		pr = nil
 	}
 	r.mu.Unlock()
