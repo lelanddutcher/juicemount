@@ -106,7 +106,7 @@ Run one command as root on the NAS (TrueNAS: **System → Shell**, through `sudo
 curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash
 ```
 
-It finds the storage, takes the compose file and image digests from the same release, generates every secret into `<data>/compose/.env` (mode 0600), starts the stack, and prints the Manager URL and sign-in key. You type no password, digest or path. It never changes a secret or data on a re-run, and it does not upgrade a started install. Back up `.env` with your data. The [server install guide](server/INSTALL-TrueNAS.md) lists every option, and the [server README](server/README.md) explains the services. For restore and backups, see [`server/RESTORE.md`](server/RESTORE.md).
+It finds the storage, takes the compose file and image digests from the same release, generates every secret into `<data>/compose/.env` (mode 0600), starts the stack, and prints the Manager URL and sign-in key. You type no password, digest or path. It never changes a secret or data on a re-run, and a plain re-run does not upgrade a started install. Upgrades use `--upgrade` from a repository checkout (on `main`, with a Redis ACL guard, a downgrade guard and automatic rollback; no release newer than 0.5.1 exists yet to upgrade to). Back up `.env` with your data. The [server install guide](server/INSTALL-TrueNAS.md) lists every option, and the [server README](server/README.md) explains the services. For restore and backups, see [`server/RESTORE.md`](server/RESTORE.md).
 
 ### 2. Mac
 

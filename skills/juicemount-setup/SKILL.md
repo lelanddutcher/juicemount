@@ -29,7 +29,10 @@ cover, stop and tell the human. Do not improvise around a safety check.
   the next release. Where this file says "main only", the 0.5.1 install does not have it.
 - **`<data>`** means the install folder on the server: `/mnt/<pool>/juicemount` on TrueNAS, `/srv/juicemount`
   on other hosts, or the `--dir` path.
-- **The setup script cannot upgrade a running install.** There is no `--upgrade` flag. See step 3.
+- **`--upgrade` is on `main`, not in a release yet.** The newest published release is 0.5.1, which is what a
+  plain install gets. `juicemount-setup.sh --upgrade` (0.5.0 Redis ACL guard, downgrade guard, automatic
+  rollback) exists on `main` and has no newer release to upgrade to until the next one ships. It must run
+  from a checkout, not through `curl | bash`. See step 3.1.
 
 ## Safety rules (read before running anything)
 
@@ -126,7 +129,8 @@ What the script does, in order:
 Exit codes: `0` running, `1` refused or failed (message says why), `2` bad usage.
 
 Re-running is safe: it never changes a secret or data, only starts what is stopped. It refuses when a
-started install differs from its files or from the options it was installed with.
+started install differs from its files or from the options it was installed with. A plain re-run never
+upgrades; that takes `--upgrade` (step 3.1).
 
 ### 1.3 What a 0.5.1 install has, and what is main only
 
@@ -136,6 +140,9 @@ started install differs from its files or from the options it was installed with
 | MinIO console `:30152` | published on all addresses | loopback only (`127.0.0.1:30152`; `ssh -L 30152:127.0.0.1:30152 <nas>`, or `JM_MINIO_CONSOLE_BIND`) |
 | Bucket versioning (`JM_OBJ_VERSIONING=on`, 8-day noncurrent expiry) | written to `.env`, no effect (compose does not read it) | active |
 | Manager Overview "Data safety" card (age of the newest metadata dump) | not confirmed for 0.5.1 | present (see `server/RESTORE.md`) |
+
+The installer script itself always comes from `main`, so its `--upgrade` mode exists today (step 3.1) even though
+the compose it installs is the release's.
 
 Tell the human which column applies. Check what is actually running:
 
@@ -273,22 +280,59 @@ backend up, `--eject-helper-status` exits 0, and the human has the Manager key a
 
 ### 3.1 Server upgrades
 
-`juicemount-setup.sh` does **not** upgrade a started install. It refuses with "upgrading a setup-made
-install is not supported yet", and `--release` other than the installed release is refused. Do not run
-`server/scripts/rollout-compose.sh` or `update-server.sh` on a setup-made install either: they expect a git
-checkout and would recreate services from the unrendered compose.
+**Status.** `juicemount-setup.sh --upgrade` is merged on `main`. The newest published release is still 0.5.1,
+so today there is no newer public release to upgrade a 0.5.1 install to. Use this section when the next
+release is published (or when the human names a specific `--release`). Installs made before the setup script
+existed, or by hand, are not covered: `server/INSTALL-TrueNAS.md`, "Upgrading installs made by hand".
 
-For an upgrade request:
+What `--upgrade` does, as documented in `server/INSTALL-TrueNAS.md` and the script:
+
+- Needs an existing `<data>/compose/.env` and `docker-compose.yml`. Finds the install through the running
+  Compose project (or the TrueNAS `<pool>/juicemount` dataset).
+- **0.5.0 Redis ACL guard.** Before changing any file or calling `up -d`, it refuses if `redis.acl`, the
+  running Redis, or a stopped Redis still has the 0.5.0 default ACL. Follow `CHANGELOG.md`, 0.5.1,
+  "Upgrading the Redis proxy and Manager" first, then run `--upgrade` again.
+- **Downgrade guard.** It refuses a target older than the installed release unless `--allow-downgrade` is
+  passed. Never pass that flag without the human's explicit yes.
+- **Pulls images first**, then snapshots `.env`, `docker-compose.yml`, `jm-compose`, `minio/` and any override
+  file under `<data>/compose/.upgrade-snap.*`, then writes the new files atomically. Secrets, `redis.acl`,
+  `redis.conf`, `COMPOSE_PROFILES` and overlays are kept. The new `redis.acl` and `redis.conf` from the
+  release are **not** applied.
+- **Automatic rollback** of the compose files and image digests if startup or the Manager health check
+  fails. It does **not** roll back volume data or Redis metadata. If rollback itself fails, it prints the
+  snapshot directory: restore from it by hand before running `--upgrade` again.
+- `--dry-run` runs every check and changes nothing. `--release vX.Y.Z` picks the target (default: latest).
+
+It must run **from a checkout**, because it loads `server/scripts/lib/atomic_file.sh` from beside the script.
+`curl | sudo bash` cannot do it. The script refuses a script folder or lib file that is group or world
+writable, or owned by an untrusted user.
+
+Procedure for an upgrade request:
 
 1. Confirm backups (rule 4): `.env`, `<data>/redis`, `<data>/manager-state`, `<data>/respproxy`,
-   `<data>/objkeys`, and a metadata dump copied off the NAS.
+   `<data>/objkeys`, and a metadata dump copied off the NAS. Rollback does not cover data.
 2. Read the target version's section in `CHANGELOG.md` and its release notes. Each of the farm, the Redis
    proxy and Manager, and Link has its own steps.
-3. Never change `redis.acl` or restart Redis out of order. Redis must keep running while the new ACL is
-   rolled out (`CHANGELOG.md`, 0.5.1, "Upgrading the Redis proxy and Manager"), or recent metadata is lost
-   at the next restart. Setup warns when it sees the old ACL.
-4. Tell the human the supported answer today: stay on the installed release until an upgrade path for
-   setup-made installs exists, or follow the changelog by hand with their sign-off.
+3. **Versioning warning.** An install made by `juicemount-setup.sh` has `JM_OBJ_VERSIONING=on` in `.env`
+   (check by name only: `sudo grep -c '^JM_OBJ_VERSIONING=on' <data>/compose/.env`). A 0.5.1 compose ignores it.
+   A newer compose reads it, so the upgrade turns bucket versioning on. It cannot be switched off later, only
+   suspended, and deleted chunks then stay for 8 days. Ask the human about free space before upgrading.
+4. Get a checkout of `main` (or the target release's tag) with sane permissions, and dry-run first:
+
+   ```sh
+   git clone https://github.com/lelanddutcher/juicemount && cd juicemount
+   sudo bash server/scripts/juicemount-setup.sh --upgrade --dry-run          # add --release vX.Y.Z if named
+   ```
+
+   Expect `Dry run: every check passed; nothing was changed.` and a line `Release: <current> -> <target>`.
+5. With the human's yes, run the same command without `--dry-run` (add `--yes` when there is no terminal, and
+   send stdout to `/dev/null` as in 1.2). Expect the Manager URL and key lines on success, or
+   `rolling back` messages on failure. Report which, and the snapshot path if rollback failed.
+6. Verify as in 1.4, then re-read 1.3: an upgrade to a release that includes the `main` changes is what moves
+   an install from the left column to the right.
+
+Do not run `server/scripts/rollout-compose.sh` or `update-server.sh` on a setup-made install: they expect a
+git checkout of the server tree and would recreate services from the unrendered compose.
 
 ### 3.2 Mac app upgrades
 

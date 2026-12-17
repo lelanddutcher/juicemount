@@ -42,9 +42,10 @@ The skill tells the agent to stop and ask for these. Expect to do them yourself:
 - **macOS 26 or later, Apple Silicon.** Intel is untested.
 - **Beta.** Full Finder, offline, two-Mac and remote acceptance is still open. See
   [Current limits](release-0.5.md#current-limits).
-- **No upgrade command for a running server.** `juicemount-setup.sh` installs the latest release. It never
-  upgrades a started install and has no `--upgrade` flag. The skill says so and sends the agent to the
-  changelog steps instead.
+- **Server upgrades are on `main`, not in a release yet.** `juicemount-setup.sh --upgrade` refuses a Redis
+  that still has the 0.5.0 ACL, refuses a downgrade, and rolls back config and images if the upgrade fails
+  (not data). It must run from a checkout, and the newest published release is still 0.5.1, so there is
+  nothing newer to upgrade to until the next release ships. A plain install or re-run never upgrades.
 - **The installer uses the latest release's compose file.** A few hardening changes are on `main` and arrive
   with the next release. The skill lists which is which, so the agent does not promise a feature your server
   does not have.
