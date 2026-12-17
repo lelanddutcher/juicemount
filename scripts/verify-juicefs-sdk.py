@@ -68,6 +68,7 @@ PATCH_FILES = {
         "pkg/chunk/cached_store.go", "pkg/chunk/disk_cache.go", "pkg/chunk/prefetch.go",
         "pkg/chunk/utils_linux.go"],
     "patches/0040-jmengine-step3-control-and-refresh-none.patch": ["pkg/vfs/internal.go"],
+    "patches/0041-jmengine-step4-meta-ops.patch": ["pkg/vfs/internal.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

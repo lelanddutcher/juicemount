@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"math/rand"
 	"net"
 	"os"
@@ -616,5 +617,263 @@ func TestJMDoorControlRoundTrip(t *testing.T) {
 	bad := binary.BigEndian.AppendUint64([]byte{2}, jmDoorControlIno)
 	if r = jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMRefreshInode, bad)); r.Status != uint32(syscall.EINVAL) {
 		t.Fatalf("refresh control inode: status %d, want EINVAL", r.Status)
+	}
+}
+
+type jmCloseCountingDirHandler struct {
+	meta.DirHandler
+	closes *int
+}
+
+func (h *jmCloseCountingDirHandler) Close() {
+	*h.closes++
+	h.DirHandler.Close()
+}
+
+type jmCloseCountingMeta struct {
+	meta.Meta
+	opens  int
+	closes int
+}
+
+func (m *jmCloseCountingMeta) NewDirHandler(ctx meta.Context, inode meta.Ino, plus bool, entries []*meta.Entry) (meta.DirHandler, syscall.Errno) {
+	dh, st := m.Meta.NewDirHandler(ctx, inode, plus, entries)
+	if st != 0 {
+		return nil, st
+	}
+	m.opens++
+	return &jmCloseCountingDirHandler{DirHandler: dh, closes: &m.closes}, 0
+}
+
+func TestJMDoorMetaBackend(t *testing.T) {
+	v, fileIno, data := jmDoorTestVFS(t)
+	sctx := vfs.NewLogContext(meta.NewContext(1, 0, []uint32{0}))
+	sub, st := v.Mkdir(sctx, 1, "sub", 0755, 0)
+	if st != 0 {
+		t.Fatalf("mkdir: %s", st)
+	}
+	var wantSub []string
+	for i := 0; i < 7; i++ {
+		name := fmt.Sprintf("f%02d", i)
+		e, fh, st := v.Create(sctx, sub.Inode, name, 0644, 0, syscall.O_RDWR)
+		if st != 0 {
+			t.Fatalf("create %s: %s", name, st)
+		}
+		v.Release(sctx, e.Inode, fh)
+		wantSub = append(wantSub, name)
+	}
+	link, st := v.Symlink(sctx, "/clip.mov", 1, "sym")
+	if st != 0 {
+		t.Fatalf("symlink: %s", st)
+	}
+
+	cm := &jmCloseCountingMeta{Meta: v.Meta}
+	v.Meta = cm
+	e := &jmDoorVFS{jmEngineVFS{v: v, format: &v.Conf.Format}}
+	ctx := context.Background()
+
+	// Lookup valid, missing, and special/invalid.
+	a, st := e.Lookup(ctx, 1, "clip.mov")
+	if st != 0 || a.Inode != uint64(fileIno) || a.Size != uint64(len(data)) {
+		t.Fatalf("Lookup(clip.mov) = %+v, %s", a, st)
+	}
+	if _, st := e.Lookup(ctx, 1, "nope"); st != syscall.ENOENT {
+		t.Fatalf("Lookup(missing) = %s, want ENOENT", st)
+	}
+	for _, special := range []string{".control", ".jmcontrol", ".stats", ".config", ".trash"} {
+		if _, st := e.Lookup(ctx, 1, special); st != syscall.ENOENT {
+			t.Fatalf("Lookup(%q) = %s, want ENOENT", special, st)
+		}
+	}
+	if _, st := e.Lookup(ctx, jmDoorControlIno, "x"); st != syscall.ENOENT {
+		t.Fatalf("Lookup(special parent) = %s, want ENOENT", st)
+	}
+
+	// ReadDir on root strips ., .., and all internal special names.
+	rootRep, st := e.ReadDir(ctx, 1, true, 0, 0)
+	if st != 0 || !rootRep.EOF {
+		t.Fatalf("ReadDir(root) = %+v, %s", rootRep, st)
+	}
+	var rootNames []string
+	for _, ent := range rootRep.Entries {
+		rootNames = append(rootNames, ent.Name)
+		if ent.Name == "." || ent.Name == ".." || vfs.IsSpecialName(ent.Name) {
+			t.Fatalf("ReadDir(root) leaked special entry %q", ent.Name)
+		}
+		if ent.Attr == nil || ent.Attr.Inode != ent.Ino {
+			t.Fatalf("ReadDir(root, Plus=true) missing Attr for %+v", ent)
+		}
+	}
+	slices.Sort(rootNames)
+	if !slices.Equal(rootNames, []string{"clip.mov", "sub", "sym"}) {
+		t.Fatalf("ReadDir(root) names = %v", rootNames)
+	}
+
+	// ReadDir pagination by MaxEntries and Plus=false.
+	var got []string
+	var off uint64
+	for {
+		rep, st := e.ReadDir(ctx, uint64(sub.Inode), false, off, 3)
+		if st != 0 {
+			t.Fatalf("ReadDir(sub, off=%d) = %s", off, st)
+		}
+		for _, ent := range rep.Entries {
+			if ent.Attr != nil {
+				t.Fatalf("Plus=false included Attr for %q", ent.Name)
+			}
+			got = append(got, ent.Name)
+		}
+		if rep.EOF {
+			break
+		}
+		if rep.NextOffset <= off {
+			t.Fatalf("non-advancing NextOffset %d <= %d", rep.NextOffset, off)
+		}
+		off = rep.NextOffset
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, wantSub) {
+		t.Fatalf("paginated ReadDir(sub) = %v, want %v", got, wantSub)
+	}
+
+	// Byte-budget pagination (small maxBytes) paginates without EMSGSIZE.
+	got = nil
+	off = 0
+	for {
+		rep, st := e.readDirWithMaxBytes(ctx, uint64(sub.Inode), true, off, 4096, 420)
+		if st != 0 {
+			t.Fatalf("budgeted ReadDir(off=%d) = %s", off, st)
+		}
+		b, err := json.Marshal(rep)
+		if err != nil || len(b) > 420 {
+			t.Fatalf("budgeted ReadDir encoded %d bytes (>420), err=%v", len(b), err)
+		}
+		for _, ent := range rep.Entries {
+			got = append(got, ent.Name)
+		}
+		if rep.EOF {
+			break
+		}
+		off = rep.NextOffset
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, wantSub) {
+		t.Fatalf("budgeted ReadDir(sub) = %v, want %v", got, wantSub)
+	}
+
+	// Past-EOF offset returns empty + EOF=true without panic.
+	if rep, st := e.ReadDir(ctx, uint64(sub.Inode), false, 99999, 10); st != 0 || !rep.EOF || len(rep.Entries) != 0 {
+		t.Fatalf("past-EOF ReadDir = %+v, %s", rep, st)
+	}
+	// Regular file ReadDir returns ENOTDIR (at offset 0 and >0).
+	for _, o := range []uint64{0, 5} {
+		if _, st := e.ReadDir(ctx, uint64(fileIno), false, o, 10); st != syscall.ENOTDIR {
+			t.Fatalf("ReadDir(file, off=%d) = %s, want ENOTDIR", o, st)
+		}
+	}
+	// Every Opendir released its DirHandler.
+	if cm.opens == 0 || cm.opens != cm.closes {
+		t.Fatalf("dir handles leaked: opens=%d closes=%d", cm.opens, cm.closes)
+	}
+
+	// Readlink valid + non-symlink + special/missing.
+	if tgt, st := e.Readlink(ctx, uint64(link.Inode)); st != 0 || tgt != "/clip.mov" {
+		t.Fatalf("Readlink(sym) = %q, %s", tgt, st)
+	}
+	if _, st := e.Readlink(ctx, uint64(fileIno)); st != syscall.EINVAL {
+		t.Fatalf("Readlink(file) = %s, want EINVAL", st)
+	}
+	if _, st := e.Readlink(ctx, 999999); st != syscall.ENOENT {
+		t.Fatalf("Readlink(missing) = %s, want ENOENT", st)
+	}
+	if _, st := e.Readlink(ctx, jmDoorControlIno); st != syscall.EINVAL {
+		t.Fatalf("Readlink(special) = %s, want EINVAL", st)
+	}
+
+	// StatFS returns volume counters.
+	if sf, st := e.StatFS(ctx); st != 0 || sf.Total == 0 || sf.IUsed == 0 {
+		t.Fatalf("StatFS = %+v, %s", sf, st)
+	}
+}
+
+func TestJMDoorMetaRoundTrip(t *testing.T) {
+	v, fileIno, data := jmDoorTestVFS(t)
+	sctx := vfs.NewLogContext(meta.NewContext(1, 0, []uint32{0}))
+	if _, st := v.Symlink(sctx, "/clip.mov", 1, "sym"); st != 0 {
+		t.Fatalf("symlink: %s", st)
+	}
+	token := bytes.Repeat([]byte{11}, 32)
+	path, _, stop := jmDoorStart(t, v, token)
+	defer stop()
+
+	c, err := net.Dial("unix", path)
+	if err != nil {
+		for i := 0; i < 100 && err != nil; i++ {
+			time.Sleep(20 * time.Millisecond)
+			c, err = net.Dial("unix", path)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer c.Close()
+
+	hb, _ := json.Marshal(wire.HelloRequest{ProtoMajor: wire.ProtoMajor, ProtoMinor: wire.ProtoMinor, Token: hex.EncodeToString(token)})
+	hr := jmDoorCall(t, c, wire.OpHello, hb)
+	var hello wire.HelloReply
+	if hr.Status != 0 || json.Unmarshal(hr.Body, &hello) != nil {
+		t.Fatalf("hello: status %d", hr.Status)
+	}
+	for _, op := range []string{"lookup", "readdir", "readlink", "statfs"} {
+		if !slices.Contains(hello.Ops, op) {
+			t.Fatalf("hello missing %s: %v", op, hello.Ops)
+		}
+	}
+
+	// Lookup valid + special name refused.
+	lb, _ := json.Marshal(wire.LookupRequest{Parent: 1, Name: "clip.mov"})
+	r := jmDoorCall(t, c, wire.OpLookup, lb)
+	var lr wire.LookupReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &lr) != nil || lr.Attr.Inode != uint64(fileIno) || lr.Attr.Size != uint64(len(data)) {
+		t.Fatalf("OpLookup: status %d %s", r.Status, r.Body)
+	}
+	for _, bad := range []string{"", ".", "..", "a/b", strings.Repeat("x", 256)} {
+		bb, _ := json.Marshal(wire.LookupRequest{Parent: 1, Name: bad})
+		if r := jmDoorCall(t, c, wire.OpLookup, bb); r.Status != uint32(syscall.EINVAL) {
+			t.Fatalf("OpLookup(%q) = %d, want EINVAL", bad, r.Status)
+		}
+	}
+	for _, sp := range []string{".control", ".jmcontrol", ".stats", ".config"} {
+		bb, _ := json.Marshal(wire.LookupRequest{Parent: 1, Name: sp})
+		if r := jmDoorCall(t, c, wire.OpLookup, bb); r.Status != uint32(syscall.ENOENT) {
+			t.Fatalf("OpLookup(%q) = %d, want ENOENT", sp, r.Status)
+		}
+	}
+
+	// ReadDir root.
+	db, _ := json.Marshal(wire.ReadDirRequest{Ino: 1, Plus: true})
+	r = jmDoorCall(t, c, wire.OpReadDir, db)
+	var dr wire.ReadDirReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &dr) != nil || len(dr.Entries) != 2 || !dr.EOF {
+		t.Fatalf("OpReadDir = status %d %+v", r.Status, dr)
+	}
+
+	// Readlink sym.
+	symAttr, st := (&jmDoorVFS{jmEngineVFS{v: v, format: &v.Conf.Format}}).Lookup(context.Background(), 1, "sym")
+	if st != 0 {
+		t.Fatal(st)
+	}
+	rlb, _ := json.Marshal(wire.ReadlinkRequest{Ino: symAttr.Inode})
+	r = jmDoorCall(t, c, wire.OpReadlink, rlb)
+	var rlr wire.ReadlinkReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &rlr) != nil || rlr.Target != "/clip.mov" {
+		t.Fatalf("OpReadlink = status %d %+v", r.Status, rlr)
+	}
+
+	// StatFS.
+	r = jmDoorCall(t, c, wire.OpStatFS, nil)
+	var sfr wire.StatFSReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &sfr) != nil || sfr.Total == 0 {
+		t.Fatalf("OpStatFS = status %d %+v", r.Status, sfr)
 	}
 }

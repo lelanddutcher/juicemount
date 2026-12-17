@@ -78,16 +78,17 @@ func TestStep2BinaryArgs(t *testing.T) {
 			t.Fatalf("prefetch args of %d bytes: %v", n, err)
 		}
 	}
-	for op, name := range map[Op]string{OpOpen: "open", OpRead: "read", OpRelease: "release", OpPrefetch: "prefetch"} {
+	for op, name := range map[Op]string{
+		OpOpen: "open", OpRead: "read", OpRelease: "release", OpPrefetch: "prefetch",
+		OpControl: "control", OpLookup: "lookup", OpReadDir: "readdir", OpReadlink: "readlink", OpStatFS: "statfs",
+	} {
 		if op.String() != name {
 			t.Fatalf("op %d is %q", op, op.String())
 		}
 	}
-	if ProtoMinor != 2 || OpOpen != 6 || OpRead != 7 || OpRelease != 8 || OpPrefetch != 9 || OpControl != 10 {
+	if ProtoMinor != 3 || OpOpen != 6 || OpRead != 7 || OpRelease != 8 || OpPrefetch != 9 || OpControl != 10 ||
+		OpLookup != 11 || OpReadDir != 12 || OpReadlink != 13 || OpStatFS != 14 {
 		t.Fatal("protocol numbers moved")
-	}
-	if OpControl.String() != "control" {
-		t.Fatalf("OpControl.String() = %q", OpControl.String())
 	}
 	for _, payload := range [][]byte{nil, {1, 2, 3, 4}} {
 		enc := EncodeControl(1107, payload)

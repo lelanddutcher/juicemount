@@ -36,7 +36,7 @@ const numClasses = 5
 // work can never starve control, metadata, or demand reads.
 func DefaultClassLimits() map[wire.Class]int {
 	return map[wire.Class]int{
-		wire.ClassCtl:   4,
+		wire.ClassCtl:   16,
 		wire.ClassRead:  32,
 		wire.ClassMeta:  8,
 		wire.ClassWrite: 8,
@@ -65,6 +65,7 @@ type Client struct {
 	// The peer's protocol version and capabilities from its latest hello.
 	peerMajor, peerMinor atomic.Int32
 	peerControl          atomic.Bool
+	peerMeta             atomic.Bool
 }
 
 func newClient(path string, token []byte) *Client {
@@ -134,11 +135,17 @@ func dialHelloCtx(ctx context.Context, path string, token []byte, major int) (ne
 	return c, h, nil
 }
 
-// noteHello records the peer's protocol version and advertised control support.
+// noteHello records the peer's protocol version and advertised capabilities.
 func (cl *Client) noteHello(h wire.HelloReply) {
 	cl.peerMajor.Store(int32(h.ProtoMajor))
 	cl.peerMinor.Store(int32(h.ProtoMinor))
 	cl.peerControl.Store(slices.Contains(h.Ops, wire.OpControl.String()))
+	cl.peerMeta.Store(
+		slices.Contains(h.Ops, wire.OpLookup.String()) &&
+			slices.Contains(h.Ops, wire.OpReadDir.String()) &&
+			slices.Contains(h.Ops, wire.OpReadlink.String()) &&
+			slices.Contains(h.Ops, wire.OpStatFS.String()),
+	)
 }
 
 // SupportsReads reports whether the peer speaks protocol 1.1 or later:
@@ -151,6 +158,12 @@ func (cl *Client) SupportsReads() bool {
 // advertises OpControl in its hello (engine-direct step 3).
 func (cl *Client) SupportsControl() bool {
 	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 2 && cl.peerControl.Load()
+}
+
+// SupportsMeta reports whether the peer speaks protocol 1.3 or later and
+// advertises lookup, readdir, readlink and statfs in its hello (engine-direct step 4).
+func (cl *Client) SupportsMeta() bool {
+	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 3 && cl.peerMeta.Load()
 }
 
 func (cl *Client) isClosed() bool {
@@ -317,8 +330,11 @@ func (cl *Client) Close() {
 // returned as the bare syscall.Errno it carries; a full lane is EBUSY.
 func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, body, dst []byte, into bool) ([]byte, int, error) {
 	supported := cl.SupportsReads()
-	if op == wire.OpControl {
+	switch op {
+	case wire.OpControl:
 		supported = cl.SupportsControl()
+	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS:
+		supported = cl.SupportsMeta()
 	}
 	if !supported {
 		return nil, 0, syscall.ENOSYS
@@ -437,4 +453,59 @@ func (cl *Client) Control(ctx context.Context, cmd uint32, payload []byte) ([]by
 	}
 	b, _, err := cl.exchange(ctx, wire.ClassCtl, wire.OpControl, wire.EncodeControl(cmd, payload), nil, false)
 	return b, err
+}
+
+// Lookup resolves one child name under parent on ClassMeta.
+func (cl *Client) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
+	body, _ := json.Marshal(wire.LookupRequest{Parent: parent, Name: name})
+	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpLookup, body, nil, false)
+	if err != nil {
+		return wire.Attr{}, err
+	}
+	var r wire.LookupReply
+	if err := json.Unmarshal(b, &r); err != nil {
+		return wire.Attr{}, err
+	}
+	return r.Attr, nil
+}
+
+// ReadDir lists directory entries on ClassMeta with offset pagination.
+func (cl *Client) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32) (wire.ReadDirReply, error) {
+	body, _ := json.Marshal(wire.ReadDirRequest{Ino: ino, Plus: plus, Offset: offset, MaxEntries: maxEntries})
+	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpReadDir, body, nil, false)
+	if err != nil {
+		return wire.ReadDirReply{}, err
+	}
+	var r wire.ReadDirReply
+	if err := json.Unmarshal(b, &r); err != nil {
+		return wire.ReadDirReply{}, err
+	}
+	return r, nil
+}
+
+// Readlink reads a symlink target on ClassMeta.
+func (cl *Client) Readlink(ctx context.Context, ino uint64) (string, error) {
+	body, _ := json.Marshal(wire.ReadlinkRequest{Ino: ino})
+	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpReadlink, body, nil, false)
+	if err != nil {
+		return "", err
+	}
+	var r wire.ReadlinkReply
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", err
+	}
+	return r.Target, nil
+}
+
+// StatFS returns volume space and inode counters on ClassMeta.
+func (cl *Client) StatFS(ctx context.Context) (wire.StatFSReply, error) {
+	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpStatFS, nil, nil, false)
+	if err != nil {
+		return wire.StatFSReply{}, err
+	}
+	var r wire.StatFSReply
+	if err := json.Unmarshal(b, &r); err != nil {
+		return wire.StatFSReply{}, err
+	}
+	return r, nil
 }

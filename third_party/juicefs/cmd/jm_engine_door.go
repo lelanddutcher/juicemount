@@ -25,6 +25,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -188,6 +189,153 @@ func (e *jmDoorVFS) Prefetch(ctx context.Context, ino, off uint64, length uint32
 // Control runs one allowlisted control message (1105/1106/1107) on the mount's VFS.
 func (e *jmDoorVFS) Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
 	return e.v.HandleJMControl(ctx, cmd, payload)
+}
+
+// Lookup resolves one child name under parent. Special internal files are never exposed.
+func (e *jmDoorVFS) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, syscall.Errno) {
+	if vfs.IsSpecialNode(meta.Ino(parent)) || name == "" || vfs.IsSpecialName(name) {
+		return wire.Attr{}, syscall.ENOENT
+	}
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	entry, st := e.v.Lookup(vfs.NewLogContext(mctx), meta.Ino(parent), name)
+	if st != 0 {
+		return wire.Attr{}, jmDoorErrno(ctx, st)
+	}
+	if entry == nil || entry.Attr == nil {
+		return wire.Attr{}, syscall.ENOENT
+	}
+	return jmWireAttr(entry.Inode, entry.Attr), 0
+}
+
+// ReadDir lists directory entries with single-call Opendir -> Readdir -> defer Releasedir.
+func (e *jmDoorVFS) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32) (wire.ReadDirReply, syscall.Errno) {
+	return e.readDirWithMaxBytes(ctx, ino, plus, offset, maxEntries, wire.MaxReplyBody)
+}
+
+func (e *jmDoorVFS) readDirWithMaxBytes(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, maxReplyBytes int) (wire.ReadDirReply, syscall.Errno) {
+	if ino == 0 || ino >= 1<<63 || vfs.IsSpecialNode(meta.Ino(ino)) {
+		return wire.ReadDirReply{}, syscall.EINVAL
+	}
+	if maxEntries == 0 || maxEntries > jmengine.MaxDirEntries {
+		maxEntries = jmengine.MaxDirEntries
+	}
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	lctx := vfs.NewLogContext(mctx)
+	fh, st := e.v.Opendir(lctx, meta.Ino(ino), syscall.O_RDONLY)
+	if st != 0 {
+		return wire.ReadDirReply{}, jmDoorErrno(ctx, st)
+	}
+	defer e.v.Releasedir(lctx, meta.Ino(ino), fh)
+
+	out := []wire.ReadDirEntry{}
+	const jsonEnvelopeOverhead = 96
+	usedBytes := jsonEnvelopeOverhead
+	batchOff := 0
+	nextOff := offset
+	for {
+		raw, _, st := e.v.Readdir(lctx, meta.Ino(ino), 0, batchOff, fh, plus)
+		if st != 0 {
+			return wire.ReadDirReply{}, jmDoorErrno(ctx, st)
+		}
+		if ctx.Err() != nil {
+			return wire.ReadDirReply{}, syscall.ETIMEDOUT
+		}
+		if batchOff == 0 && len(raw) > 0 {
+			for _, ent := range raw {
+				if string(ent.Name) == "." && ent.Attr != nil && ent.Attr.Typ != 0 && ent.Attr.Typ != meta.TypeDirectory {
+					return wire.ReadDirReply{}, syscall.ENOTDIR
+				}
+			}
+		}
+		if len(raw) == 0 {
+			if uint64(batchOff) > nextOff {
+				nextOff = uint64(batchOff)
+			}
+			return wire.ReadDirReply{Entries: out, NextOffset: nextOff, EOF: true}, 0
+		}
+		if uint64(batchOff)+uint64(len(raw)) <= offset {
+			batchOff += len(raw)
+			continue
+		}
+		startIdx := 0
+		if uint64(batchOff) < offset {
+			startIdx = int(offset - uint64(batchOff))
+		}
+		for i := startIdx; i < len(raw); i++ {
+			rawIdx := batchOff + i
+			ent := raw[i]
+			name := string(ent.Name)
+			if name == "" || name == "." || name == ".." || vfs.IsSpecialName(name) ||
+				vfs.IsSpecialNode(ent.Inode) || uint64(ent.Inode) >= 1<<63 {
+				nextOff = uint64(rawIdx + 1)
+				continue
+			}
+			var typ uint8
+			var wattr *wire.Attr
+			if ent.Attr != nil {
+				typ = ent.Attr.Typ
+				if plus {
+					a := jmWireAttr(ent.Inode, ent.Attr)
+					wattr = &a
+				}
+			}
+			de := wire.ReadDirEntry{Name: name, Ino: uint64(ent.Inode), Type: typ, Attr: wattr}
+			eb, err := json.Marshal(de)
+			if err != nil {
+				return wire.ReadDirReply{}, syscall.EIO
+			}
+			sep := 0
+			if len(out) > 0 {
+				sep = 1
+			}
+			if len(out) >= int(maxEntries) || (len(out) > 0 && usedBytes+sep+len(eb) > maxReplyBytes) {
+				return wire.ReadDirReply{Entries: out, NextOffset: uint64(rawIdx), EOF: false}, 0
+			}
+			if len(out) == 0 && usedBytes+len(eb) > maxReplyBytes {
+				return wire.ReadDirReply{}, syscall.EMSGSIZE
+			}
+			usedBytes += sep + len(eb)
+			out = append(out, de)
+			nextOff = uint64(rawIdx + 1)
+		}
+		batchOff += len(raw)
+	}
+}
+
+// Readlink reads a symlink target.
+func (e *jmDoorVFS) Readlink(ctx context.Context, ino uint64) (string, syscall.Errno) {
+	if ino == 0 || ino >= 1<<63 || vfs.IsSpecialNode(meta.Ino(ino)) {
+		return "", syscall.EINVAL
+	}
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	target, st := e.v.Readlink(vfs.NewLogContext(mctx), meta.Ino(ino))
+	if st != 0 {
+		return "", jmDoorErrno(ctx, st)
+	}
+	return string(target), 0
+}
+
+// StatFS returns volume space and inode counters.
+func (e *jmDoorVFS) StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errno) {
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	stfs, st := e.v.StatFS(vfs.NewLogContext(mctx), 1)
+	if st != 0 || ctx.Err() != nil {
+		return wire.StatFSReply{}, jmDoorErrno(ctx, st)
+	}
+	var iused uint64
+	if stfs.Files >= stfs.Favail {
+		iused = stfs.Files - stfs.Favail
+	}
+	return wire.StatFSReply{
+		Total:  stfs.Total,
+		Avail:  stfs.Avail,
+		IUsed:  iused,
+		IAvail: stfs.Favail,
+	}, 0
 }
 
 var jmDoorStopper atomic.Pointer[func()] // the mount's door, once started

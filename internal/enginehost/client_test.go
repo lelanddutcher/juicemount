@@ -674,3 +674,207 @@ func TestLevelControl(t *testing.T) {
 		}
 	}
 }
+
+type metaEngine struct {
+	*controlEngine
+	blockMeta  bool
+	metaEnter  chan struct{}
+	metaCancel chan struct{}
+}
+
+func (e *metaEngine) waitMeta(ctx context.Context) syscall.Errno {
+	if !e.blockMeta {
+		return 0
+	}
+	select {
+	case e.metaEnter <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case e.metaCancel <- struct{}{}:
+	default:
+	}
+	return syscall.ETIMEDOUT
+}
+
+func (e *metaEngine) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, syscall.Errno) {
+	if st := e.waitMeta(ctx); st != 0 {
+		return wire.Attr{}, st
+	}
+	if name == "missing" {
+		return wire.Attr{}, syscall.ENOENT
+	}
+	return wire.Attr{Inode: parent + 100, Type: 1, Mode: 0o644, Size: 512}, 0
+}
+
+func (e *metaEngine) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32) (wire.ReadDirReply, syscall.Errno) {
+	if st := e.waitMeta(ctx); st != 0 {
+		return wire.ReadDirReply{}, st
+	}
+	all := []wire.ReadDirEntry{
+		{Name: "a", Ino: 10, Type: 1, Attr: &wire.Attr{Inode: 10, Size: 1}},
+		{Name: "b", Ino: 11, Type: 2, Attr: &wire.Attr{Inode: 11}},
+	}
+	if int(offset) >= len(all) {
+		return wire.ReadDirReply{Entries: []wire.ReadDirEntry{}, NextOffset: offset, EOF: true}, 0
+	}
+	end := min(int(offset)+int(maxEntries), len(all))
+	out := make([]wire.ReadDirEntry, 0, end-int(offset))
+	for _, ent := range all[offset:end] {
+		if !plus {
+			ent.Attr = nil
+		}
+		out = append(out, ent)
+	}
+	return wire.ReadDirReply{Entries: out, NextOffset: uint64(end), EOF: end == len(all)}, 0
+}
+
+func (e *metaEngine) Readlink(ctx context.Context, ino uint64) (string, syscall.Errno) {
+	if st := e.waitMeta(ctx); st != 0 {
+		return "", st
+	}
+	if ino == 77 {
+		return "/target", 0
+	}
+	return "", syscall.EINVAL
+}
+
+func (e *metaEngine) StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errno) {
+	if st := e.waitMeta(ctx); st != 0 {
+		return wire.StatFSReply{}, st
+	}
+	return wire.StatFSReply{Total: 1 << 30, Avail: 1 << 29, IUsed: 10, IAvail: 1000}, 0
+}
+
+func TestClientMetaRoundTripAndCapabilities(t *testing.T) {
+	if got := DefaultClassLimits()[wire.ClassCtl]; got != 16 {
+		t.Fatalf("DefaultClassLimits()[ClassCtl] = %d, want 16", got)
+	}
+	ctx := context.Background()
+
+	// Server without MetaBackend -> SupportsMeta is false and ops return ENOSYS.
+	for _, minor := range []int{0, 1, 2, -1} {
+		cl, _ := startReadServer(t, newReadEngine(), minor, nil)
+		if cl.SupportsMeta() {
+			t.Fatalf("minor %d without MetaBackend reported SupportsMeta=true", minor)
+		}
+		if _, err := cl.Lookup(ctx, 1, "a"); err != syscall.ENOSYS {
+			t.Fatalf("minor %d Lookup = %v, want ENOSYS", minor, err)
+		}
+		if _, err := cl.ReadDir(ctx, 1, false, 0, 10); err != syscall.ENOSYS {
+			t.Fatalf("minor %d ReadDir = %v, want ENOSYS", minor, err)
+		}
+		if _, err := cl.Readlink(ctx, 2); err != syscall.ENOSYS {
+			t.Fatalf("minor %d Readlink = %v, want ENOSYS", minor, err)
+		}
+		if _, err := cl.StatFS(ctx); err != syscall.ENOSYS {
+			t.Fatalf("minor %d StatFS = %v, want ENOSYS", minor, err)
+		}
+	}
+
+	eng := &metaEngine{
+		controlEngine: &controlEngine{readEngine: newReadEngine()},
+		metaEnter:     make(chan struct{}, 4),
+		metaCancel:    make(chan struct{}, 4),
+	}
+	// ProtoMinor=1 or ProtoMinor=2 with MetaBackend -> SupportsMeta must be false.
+	for _, minor := range []int{1, 2} {
+		clOld, _ := startReadServer(t, eng, minor, nil)
+		if clOld.SupportsMeta() {
+			t.Fatalf("minor %d server reported SupportsMeta=true", minor)
+		}
+		if _, err := clOld.Lookup(ctx, 1, "a"); err != syscall.ENOSYS {
+			t.Fatalf("minor %d Lookup = %v, want ENOSYS", minor, err)
+		}
+	}
+
+	cl, _ := startReadServer(t, eng, -1, map[wire.Class]int{wire.ClassMeta: 1})
+	if !cl.SupportsMeta() {
+		t.Fatal("expected SupportsMeta=true for 1.3 MetaBackend")
+	}
+
+	attr, err := cl.Lookup(ctx, 1, "clip.mov")
+	if err != nil || attr.Inode != 101 || attr.Size != 512 {
+		t.Fatalf("Lookup = %+v, %v", attr, err)
+	}
+	if _, err := cl.Lookup(ctx, 1, "missing"); err != syscall.ENOENT {
+		t.Fatalf("Lookup(missing) = %v, want ENOENT", err)
+	}
+	if _, err := cl.Lookup(ctx, 1, ".control"); err != syscall.ENOENT {
+		t.Fatalf("Lookup(.control) = %v, want ENOENT", err)
+	}
+	if _, err := cl.Lookup(ctx, 1, "../x"); err != syscall.EINVAL {
+		t.Fatalf("Lookup(../x) = %v, want EINVAL", err)
+	}
+
+	p1, err := cl.ReadDir(ctx, 1, false, 0, 1)
+	if err != nil || len(p1.Entries) != 1 || p1.EOF || p1.NextOffset != 1 || p1.Entries[0].Attr != nil {
+		t.Fatalf("ReadDir p1 = %+v, %v", p1, err)
+	}
+	p2, err := cl.ReadDir(ctx, 1, true, p1.NextOffset, 10)
+	if err != nil || len(p2.Entries) != 1 || !p2.EOF || p2.Entries[0].Attr == nil {
+		t.Fatalf("ReadDir p2 = %+v, %v", p2, err)
+	}
+
+	if tgt, err := cl.Readlink(ctx, 77); err != nil || tgt != "/target" {
+		t.Fatalf("Readlink = %q, %v", tgt, err)
+	}
+	if sf, err := cl.StatFS(ctx); err != nil || sf.Total != 1<<30 || sf.IUsed != 10 {
+		t.Fatalf("StatFS = %+v, %v", sf, err)
+	}
+
+	// Context cancellation closes the socket, cancels server call, and full ClassMeta lane returns EBUSY.
+	eng.blockMeta = true
+	cctx, cancel := context.WithCancel(ctx)
+	res := make(chan error, 1)
+	go func() {
+		_, err := cl.Lookup(cctx, 1, "slow")
+		res <- err
+	}()
+	<-eng.metaEnter
+	if _, err := cl.StatFS(ctx); err != syscall.EBUSY {
+		t.Fatalf("StatFS on full ClassMeta lane = %v, want EBUSY", err)
+	}
+	cancel()
+	if err := <-res; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Lookup = %v, want context.Canceled", err)
+	}
+	select {
+	case <-eng.metaCancel:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not see Lookup cancellation")
+	}
+}
+
+func TestLevelMeta(t *testing.T) {
+	if LevelMeta.String() != "meta" {
+		t.Fatalf("LevelMeta.String() = %q", LevelMeta.String())
+	}
+	if !(LevelControl < LevelMeta) {
+		t.Fatalf("unexpected level ordering: %d %d", LevelControl, LevelMeta)
+	}
+	for _, fn := range []func(string) (Level, error){ParseLevel, ParseLevelWithReads, ParseLevelWithControl} {
+		if got, err := fn("meta"); err == nil || got != LevelFUSE {
+			t.Fatalf("unwired parser accepted meta: %v, %v", got, err)
+		}
+	}
+	for in, want := range map[string]Level{
+		"":        LevelFUSE,
+		"fuse":    LevelFUSE,
+		"shadow":  LevelShadow,
+		"reads":   LevelReads,
+		"control": LevelControl,
+		" META ":  LevelMeta,
+	} {
+		if got, err := ParseLevelWithMeta(in); err != nil || got != want {
+			t.Fatalf("ParseLevelWithMeta(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"writes", "direct", "bogus"} {
+		got, err := ParseLevelWithMeta(in)
+		if err == nil || got != LevelFUSE || !strings.Contains(err.Error(), "meta") {
+			t.Fatalf("ParseLevelWithMeta(%q) = %v, %v", in, got, err)
+		}
+	}
+}

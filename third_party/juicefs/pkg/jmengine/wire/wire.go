@@ -36,8 +36,8 @@ import (
 // Protocol version. A different major is refused by both sides.
 const (
 	ProtoMajor = 1
-	// ProtoMinor 2 (step 3): control (JMPinCache, JMLinkPolicy, JMRefreshInode).
-	ProtoMinor = 2
+	// ProtoMinor 3 (step 4): metadata (OpLookup, OpReadDir, OpReadlink, OpStatFS).
+	ProtoMinor = 3
 )
 
 const (
@@ -69,6 +69,10 @@ const (
 	OpRelease  Op = 8  // step 2, ClassRead
 	OpPrefetch Op = 9  // step 2, ClassBulk
 	OpControl  Op = 10 // step 3, ClassCtl
+	OpLookup   Op = 11 // step 4, ClassMeta
+	OpReadDir  Op = 12 // step 4, ClassMeta
+	OpReadlink Op = 13 // step 4, ClassMeta
+	OpStatFS   Op = 14 // step 4, ClassMeta
 )
 
 // String names an operation for logs and the hello's list.
@@ -94,6 +98,14 @@ func (o Op) String() string {
 		return "prefetch"
 	case OpControl:
 		return "control"
+	case OpLookup:
+		return "lookup"
+	case OpReadDir:
+		return "readdir"
+	case OpReadlink:
+		return "readlink"
+	case OpStatFS:
+		return "statfs"
 	}
 	return fmt.Sprintf("op%d", uint16(o))
 }
@@ -459,4 +471,56 @@ type Attr struct {
 	Atime int64  `json:"atime_ns"`
 	Mtime int64  `json:"mtime_ns"`
 	Ctime int64  `json:"ctime_ns"`
+}
+
+// LookupRequest is the body of OpLookup.
+type LookupRequest struct {
+	Parent uint64 `json:"parent"`
+	Name   string `json:"name"`
+}
+
+// LookupReply is the body of the answer to OpLookup.
+type LookupReply struct {
+	Attr Attr `json:"attr"`
+}
+
+// ReadDirRequest is the body of OpReadDir.
+type ReadDirRequest struct {
+	Ino        uint64 `json:"ino"`
+	Plus       bool   `json:"plus,omitempty"`
+	Offset     uint64 `json:"offset,omitempty"`
+	MaxEntries uint32 `json:"max_entries,omitempty"`
+}
+
+// ReadDirEntry is one directory entry in ReadDirReply.
+type ReadDirEntry struct {
+	Name string `json:"name"`
+	Ino  uint64 `json:"ino"`
+	Type uint8  `json:"type"`
+	Attr *Attr  `json:"attr,omitempty"`
+}
+
+// ReadDirReply is the body of the answer to OpReadDir.
+type ReadDirReply struct {
+	Entries    []ReadDirEntry `json:"entries"`
+	NextOffset uint64         `json:"next_offset"`
+	EOF        bool           `json:"eof"`
+}
+
+// ReadlinkRequest is the body of OpReadlink.
+type ReadlinkRequest struct {
+	Ino uint64 `json:"ino"`
+}
+
+// ReadlinkReply is the body of the answer to OpReadlink.
+type ReadlinkReply struct {
+	Target string `json:"target"`
+}
+
+// StatFSReply is the body of the answer to OpStatFS.
+type StatFSReply struct {
+	Total  uint64 `json:"total"`
+	Avail  uint64 `json:"avail"`
+	IUsed  uint64 `json:"iused"`
+	IAvail uint64 `json:"iavail"`
 }

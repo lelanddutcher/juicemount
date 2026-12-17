@@ -26,6 +26,9 @@ const (
 	// LevelControl (step 3) serves allowlisted control messages (1105/1106/1107)
 	// through the engine socket.
 	LevelControl
+	// LevelMeta (step 4) serves metadata RPCs (lookup, readdir, readlink, statfs)
+	// through the engine socket.
+	LevelMeta
 )
 
 func (l Level) String() string {
@@ -36,27 +39,45 @@ func (l Level) String() string {
 		return "reads"
 	case LevelControl:
 		return "control"
+	case LevelMeta:
+		return "meta"
 	}
 	return "fuse"
 }
 
 // laterLevels are the design's levels this build does not have yet.
-var laterLevels = map[string]bool{"meta": true, "writes": true, "direct": true}
+var laterLevels = map[string]bool{"writes": true, "direct": true}
 
 // ParseLevel reads a JM_ENGINE value for the levels the app wires today:
-// fuse and shadow. Empty is LevelFUSE. "reads", "control" and later levels,
-// and unknown words, are errors; the caller then keeps LevelFUSE. The app's
-// switch moves to ParseLevelWithReads / ParseLevelWithControl when it wires
-// the Door and control path.
-func ParseLevel(raw string) (Level, error) { return parseLevel(raw, false, false) }
+// fuse and shadow. Empty is LevelFUSE. "reads", "control", "meta" and later
+// levels, and unknown words, are errors; the caller then keeps LevelFUSE. The
+// app's switch moves to ParseLevelWithReads / ParseLevelWithControl /
+// ParseLevelWithMeta when it wires each path.
+func ParseLevel(raw string) (Level, error) { return parseLevel(raw, false, false, false) }
 
 // ParseLevelWithReads is ParseLevel that also accepts "reads".
-func ParseLevelWithReads(raw string) (Level, error) { return parseLevel(raw, true, false) }
+func ParseLevelWithReads(raw string) (Level, error) { return parseLevel(raw, true, false, false) }
 
 // ParseLevelWithControl is ParseLevel that also accepts "reads" and "control".
-func ParseLevelWithControl(raw string) (Level, error) { return parseLevel(raw, true, true) }
+func ParseLevelWithControl(raw string) (Level, error) { return parseLevel(raw, true, true, false) }
 
-func parseLevel(raw string, reads, control bool) (Level, error) {
+// ParseLevelWithMeta is ParseLevel that also accepts "reads", "control" and "meta".
+func ParseLevelWithMeta(raw string) (Level, error) { return parseLevel(raw, true, true, true) }
+
+func levelHint(reads, control, meta bool) string {
+	if meta {
+		return "fuse, shadow, reads, control or meta"
+	}
+	if control {
+		return "fuse, shadow, reads or control"
+	}
+	if reads {
+		return "fuse, shadow or reads"
+	}
+	return "fuse or shadow"
+}
+
+func parseLevel(raw string, reads, control, meta bool) (Level, error) {
 	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
 	case "", "fuse":
 		return LevelFUSE, nil
@@ -72,13 +93,13 @@ func parseLevel(raw string, reads, control bool) (Level, error) {
 			return LevelControl, nil
 		}
 		return LevelFUSE, fmt.Errorf("engine level %q is not wired in this build", v)
-	default:
-		hint := "fuse or shadow"
-		if control {
-			hint = "fuse, shadow, reads or control"
-		} else if reads {
-			hint = "fuse, shadow or reads"
+	case "meta":
+		if meta {
+			return LevelMeta, nil
 		}
+		return LevelFUSE, fmt.Errorf("engine level %q is not wired in this build (it has %s)", v, levelHint(reads, control, meta))
+	default:
+		hint := levelHint(reads, control, meta)
 		if laterLevels[v] {
 			return LevelFUSE, fmt.Errorf("engine level %q is not in this build (it has %s)", v, hint)
 		}
