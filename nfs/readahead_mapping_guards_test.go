@@ -29,8 +29,8 @@ func readaheadGuardJob(t *testing.T, x *boundCacheFixture) *readaheadMappingJob 
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	x.session.Reader().InvalidateSliceCache(3)
-	j := x.jfs.handler.captureReadaheadMapping(3, "media/clip.mov")
+	x.session.Reader().InvalidateSliceCache(boundIno.Load())
+	j := x.jfs.handler.captureReadaheadMapping(boundIno.Load(), "media/clip.mov")
 	if j == nil {
 		t.Fatal("unchanged resident source could not capture metadata authority")
 	}
@@ -76,7 +76,7 @@ func TestReadaheadMappingRejectsChangedProducerAuthority(t *testing.T) {
 			j.prepare()
 			buf := make([]byte, 4096)
 			witness := cache.ResidentAttr{Size: j.identity.Size, MtimeNS: j.identity.MtimeNS, Valid: true}
-			_, err := j.reader.ReadResidentRange(3, 0, buf, witness)
+			_, err := j.reader.ReadResidentRange(boundIno.Load(), 0, buf, witness)
 			if tc.mutate == nil {
 				if err != nil || !bytes.Equal(buf, bytes.Repeat([]byte{'B'}, len(buf))) {
 					t.Fatalf("unchanged producer failed to publish map: err=%v", err)
@@ -110,10 +110,10 @@ func TestReadaheadMappingPublishesOnlyActualPositiveReads(t *testing.T) {
 			j.release() // The actual worker acquires its own captured authority.
 			rm := x.jfs.handler.readahead
 			rm.prefetchReadAt = tc.read
-			rm.prefetchWithInode(3, "media/clip.mov", 0, 4096, 1)
+			rm.prefetchWithInode(boundIno.Load(), "media/clip.mov", 0, 4096, 1)
 			buf := make([]byte, 4096)
 			witness := cache.ResidentAttr{Size: j.identity.Size, MtimeNS: j.identity.MtimeNS, Valid: true}
-			_, err := j.reader.ReadResidentRange(3, 0, buf, witness)
+			_, err := j.reader.ReadResidentRange(boundIno.Load(), 0, buf, witness)
 			if tc.wantMap {
 				// The 4 KiB CRC bytes were preseeded. A 2 KiB source read
 				// establishes map preparation, not new residency of its remainder.
@@ -142,7 +142,7 @@ func (h *readaheadHeldMappingHook) ProcessHook(next redis.ProcessHook) redis.Pro
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		if cmd.Name() == "eval" && h.armed.Load() {
 			for _, arg := range cmd.Args() {
-				if fmt.Sprint(arg) == "c3_0" {
+				if fmt.Sprint(arg) == boundChunkKey(0) {
 					select {
 					case h.entered <- struct{}{}:
 					default:
@@ -177,8 +177,8 @@ func TestReadaheadMappingShutdownJoinsHeldPreparation(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r.InvalidateSliceCache(3)
-	j := x.jfs.handler.captureReadaheadMapping(3, "media/clip.mov")
+	r.InvalidateSliceCache(boundIno.Load())
+	j := x.jfs.handler.captureReadaheadMapping(boundIno.Load(), "media/clip.mov")
 	if j == nil {
 		t.Fatal("cannot capture mapping job")
 	}
@@ -233,8 +233,8 @@ func TestReadaheadMappingHeldFetchRejectsChangedOwner(t *testing.T) {
 			if err := f.Close(); err != nil {
 				t.Fatal(err)
 			}
-			r.InvalidateSliceCache(3)
-			j := x.jfs.handler.captureReadaheadMapping(3, "media/clip.mov")
+			r.InvalidateSliceCache(boundIno.Load())
+			j := x.jfs.handler.captureReadaheadMapping(boundIno.Load(), "media/clip.mov")
 			if j == nil {
 				t.Fatal("cannot capture mapping job")
 			}

@@ -116,6 +116,7 @@ func awaitReplacementProcessReady(t *testing.T, root string, child *replacementP
 		data, err := os.ReadFile(filepath.Join(root, "ready.json"))
 		_, complete := os.Stat(filepath.Join(root, "ready.done"))
 		if err == nil && complete == nil && json.Unmarshal(data, &ready) == nil {
+			boundIno.Store(ready.BoundIno) // the child seeded the fixture
 			phase, length := metadata.ReplacementPublicationIntent, uint64(1<<20)
 			if cut == replacementProcessCommittedRename {
 				phase, length = metadata.ReplacementPublicationArmed, uint64(len(replacementProcessBody()))
@@ -188,7 +189,7 @@ func verifyReplacementProcessCut(t *testing.T, root string, rdb *redis.Client, r
 	}
 	if committed {
 		saved, err := replaceguard.Decode([]byte(publication.Record))
-		if err != nil || saved.Phase != "prepared" || saved.OperationID != ready.OperationID || saved.Stage.Inode != ready.StageInode || saved.Stage.Name != path.Base(ready.StagePath) || saved.Stage.Length != uint64(row.Size) || saved.Proxy != ready.ProxyIncarnation || saved.Owner != "mac-test" || saved.Epoch == 0 || saved.Destination.Inode != 3 || saved.Destination.Name != "clip.mov" {
+		if err != nil || saved.Phase != "prepared" || saved.OperationID != ready.OperationID || saved.Stage.Inode != ready.StageInode || saved.Stage.Name != path.Base(ready.StagePath) || saved.Stage.Length != uint64(row.Size) || saved.Proxy != ready.ProxyIncarnation || saved.Owner != "mac-test" || saved.Epoch == 0 || saved.Destination.Inode != boundIno.Load() || saved.Destination.Name != "clip.mov" {
 			t.Fatalf("local prepared authority: %+v %v", saved, err)
 		}
 		saved.Phase = "committed"
@@ -216,16 +217,16 @@ func verifyReplacementProcessCut(t *testing.T, root string, rdb *redis.Client, r
 		t.Fatal("durable image digest differs")
 	}
 	if !committed {
-		attr, err := rdb.Get(ctx, "i3").Bytes()
+		attr, err := rdb.Get(ctx, boundInodeKey()).Bytes()
 		if err != nil || replacementProcessHash(attr) != ready.OriginalAttrSHA256 {
 			t.Fatalf("original attrs changed: %v", err)
 		}
-		graph, err := rdb.LRange(ctx, "c3_0", 0, -1).Result()
+		graph, err := rdb.LRange(ctx, boundChunkKey(0), 0, -1).Result()
 		if err != nil || replacementProcessGraphHash(graph) != ready.OriginalGraphSHA256 {
 			t.Fatalf("original graph changed: %v", err)
 		}
 		entry, err := rdb.HGet(ctx, "d4", "clip.mov").Bytes()
-		if err != nil || replacementProcessHash(entry) != ready.OriginalDentrySHA256 || len(entry) != 9 || binary.BigEndian.Uint64(entry[1:]) != 3 {
+		if err != nil || replacementProcessHash(entry) != ready.OriginalDentrySHA256 || len(entry) != 9 || binary.BigEndian.Uint64(entry[1:]) != boundIno.Load() {
 			t.Fatalf("original namespace changed: %v", err)
 		}
 		original, err := os.ReadFile(filepath.Join(root, "objects/chunks/0/0/77_0_65536"))

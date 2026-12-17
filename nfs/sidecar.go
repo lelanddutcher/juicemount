@@ -505,7 +505,8 @@ func (h *JuiceMountHandler) cacheWrittenMetadataFromFUSE(name string, fd *os.Fil
 		return
 	}
 	proof := h.beginStrongSidecarRead(name)
-	if !sidecarSourceMatches(proof, fd, metrics.FUSESrcForeground) {
+	fl := fileLease(fd) // the caller owns fd
+	if !sidecarSourceMatches(proof, fl, metrics.FUSESrcForeground) {
 		proof = nil
 	}
 	body := make([]byte, size+1)
@@ -514,7 +515,7 @@ func (h *JuiceMountHandler) cacheWrittenMetadataFromFUSE(name string, fd *os.Fil
 		return
 	}
 	h.publishMetadataSnapshot(name, generation, body[:n], mtime, size)
-	if sidecarSourceMatches(proof, fd, metrics.FUSESrcForeground) {
+	if sidecarSourceMatches(proof, fl, metrics.FUSESrcForeground) {
 		h.publishStrongSidecarRead(proof, body[:n])
 	}
 }
@@ -708,12 +709,28 @@ func (h *JuiceMountHandler) warmSidecar(name, fusePath string) bool {
 	// (fuseGateForSource, audit P0): 48-way opportunistic warming could
 	// otherwise hold every foreground slot on a high-latency link, so a user
 	// navigating right then queued behind work nobody was waiting for.
-	f, err, opened := openFileWithTimeout(metrics.FUSESrcSidecarWarm, fusePath, os.O_RDONLY, 0, warmOpTimeout())
-	if !opened || err != nil {
-		return false
+	var fl *readHandleLease
+	if h.engineUsesFUSE() {
+		// FUSEEngine.OpenRead would draw from the foreground gate, which
+		// warming must not (above): open the mount file under the warm gate.
+		f, err, opened := openFileWithTimeout(metrics.FUSESrcSidecarWarm, fusePath, os.O_RDONLY, 0, warmOpTimeout())
+		if !opened || err != nil {
+			return false
+		}
+		fl = ownedFileLease(f)
+	} else {
+		// An engine that does not read the mount: the host path means nothing.
+		if h.reads == nil {
+			return false
+		}
+		l, err, ok := readHandleOpenWithTimeout(h.reads, readRefOf(h.sidecarInode(name), name), warmOpTimeout())
+		if !ok || err != nil {
+			return false
+		}
+		fl = l
 	}
-	defer f.Close()
-	if !sidecarSourceMatches(proof, f, metrics.FUSESrcSidecarWarm) {
+	defer fl.Release()
+	if !sidecarSourceMatches(proof, fl, metrics.FUSESrcSidecarWarm) {
 		proof = nil
 	}
 	// The extra byte distinguishes a whole body from a stale-low mirror prefix.
@@ -723,7 +740,14 @@ func (h *JuiceMountHandler) warmSidecar(name, fusePath string) bool {
 		noteFUSEDataRefused()
 		return false
 	}
-	n, readErr, done := readAtCallBounded(f.ReadAt, buf, 0, warmOpTimeout(), release)
+	rl := fl.Retain() // held until a timed-out pread returns
+	if rl == nil {
+		release()
+		return false
+	}
+	read, unused := leasedRead(rl)
+	n, readErr, done := readAtCallBounded(read, buf, 0, warmOpTimeout(), release)
+	unused()
 	if !done || int64(n) != size || !errors.Is(readErr, io.EOF) {
 		return false
 	}
@@ -732,11 +756,19 @@ func (h *JuiceMountHandler) warmSidecar(name, fusePath string) bool {
 		return false
 	}
 	h.sidecar.put(name, buf[:n], mtime, size)
-	if sidecarSourceMatches(proof, f, metrics.FUSESrcSidecarWarm) {
+	if sidecarSourceMatches(proof, fl, metrics.FUSESrcSidecarWarm) {
 		h.publishStrongSidecarRead(proof, buf[:n])
 	}
 	metrics.Default().IncSidecarWarmPopulated()
 	return true
+}
+
+// sidecarInode is the mirror's inode of name, 0 when unknown.
+func (h *JuiceMountHandler) sidecarInode(name string) uint64 {
+	if e := h.store.LookupByPath(name); e != nil {
+		return e.Inode
+	}
+	return 0
 }
 
 // sidecarWarmDirAsync front-runs Finder: on a readdir, background-warm the
@@ -1199,6 +1231,9 @@ func (h *JuiceMountHandler) onSidecarSkipped(nfsPath string) bool {
 		return false
 	}
 	if h.fdPool != nil && h.fdPool.HasOpenRefs(h.fusePath+"/"+nfsPath) {
+		return false
+	}
+	if h.hasOpenReadHandle(nfsPath, 0) {
 		return false
 	}
 	h.sidecar.invalidate(nfsPath)

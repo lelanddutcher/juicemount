@@ -101,7 +101,7 @@ func TestSlowPreviewForegroundOverlapsHeldPathProof(t *testing.T) {
 	}
 	<-foregroundDone
 	foregroundDone = nil
-	if cf.fuseFD != nil {
+	if cf.lease != nil {
 		t.Fatal("foreground overlap read opened FUSE")
 	}
 	select {
@@ -209,8 +209,8 @@ func TestCacheProofFlightExpiredRefusesFallback(t *testing.T) {
 			}
 			select {
 			case got := <-result:
-				if got.n != 0 || !errors.Is(got.err, syscall.EAGAIN) || cf.fuseFD != nil || !bytes.Equal(got.buf, make([]byte, len(got.buf))) {
-					t.Fatalf("expired shared proof allowed fallback: n=%d err=%v FUSE=%v", got.n, got.err, cf.fuseFD != nil)
+				if got.n != 0 || !errors.Is(got.err, syscall.EAGAIN) || cf.lease != nil || !bytes.Equal(got.buf, make([]byte, len(got.buf))) {
+					t.Fatalf("expired shared proof allowed fallback: n=%d err=%v FUSE=%v", got.n, got.err, cf.lease != nil)
 				}
 			case <-time.After(4 * time.Second):
 				t.Fatal("expired proof did not refuse foreground")
@@ -321,8 +321,8 @@ func TestSlowPreviewProofOwnerCancellationRetainsLiveJoiner(t *testing.T) {
 	releaseOnce.Do(func() { close(release) })
 	select {
 	case got := <-readDone:
-		if got.err != nil || got.n != len(got.buf) || !bytes.Equal(got.buf, x.want[:len(got.buf)]) || cf.fuseFD != nil {
-			t.Fatalf("joined foreground read n=%d err=%v FUSE=%v", got.n, got.err, cf.fuseFD != nil)
+		if got.err != nil || got.n != len(got.buf) || !bytes.Equal(got.buf, x.want[:len(got.buf)]) || cf.lease != nil {
+			t.Fatalf("joined foreground read n=%d err=%v FUSE=%v", got.n, got.err, cf.lease != nil)
 		}
 	case <-time.After(6 * time.Second):
 		t.Fatal("joined foreground read did not settle")

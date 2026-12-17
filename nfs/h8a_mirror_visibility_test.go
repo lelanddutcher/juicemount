@@ -27,10 +27,13 @@ func TestH8aMirrorVisibility(t *testing.T) {
 
 	const name = "replacement.mov"
 	full := filepath.Join(fuseRoot, name)
-	knownGood := metadata.MakeEntry(name, false, 7, time.Now(), 41001)
 	if err := os.WriteFile(full, []byte("olddata"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// The engine refuses a mirror inode the file lacks, so the rows carry the
+	// real one; the rewrite below keeps it.
+	fileIno := inodeOfPath(t, full)
+	knownGood := metadata.MakeEntry(name, false, 7, time.Now(), fileIno)
 	if err := store.Insert(knownGood); err != nil {
 		t.Fatalf("insert known-good row: %v", err)
 	}
@@ -76,14 +79,15 @@ func TestH8aMirrorVisibility(t *testing.T) {
 		}
 		_ = f.Close()
 	}
-	assertVisible("unreadable replacement", 7, 41001)
+	assertVisible("unreadable replacement", 7, fileIno)
 
-	zero := metadata.MakeEntry("empty.dat", false, 0, time.Now(), 41002)
-	if err := store.Insert(zero); err != nil {
-		t.Fatalf("insert genuine zero row: %v", err)
-	}
 	if err := os.WriteFile(filepath.Join(fuseRoot, "empty.dat"), nil, 0o644); err != nil {
 		t.Fatal(err)
+	}
+	zeroIno := inodeOfPath(t, filepath.Join(fuseRoot, "empty.dat"))
+	zero := metadata.MakeEntry("empty.dat", false, 0, time.Now(), zeroIno)
+	if err := store.Insert(zero); err != nil {
+		t.Fatalf("insert genuine zero row: %v", err)
 	}
 	info, err := jfs.Stat("empty.dat")
 	if err != nil || info.Size() != 0 {
@@ -95,13 +99,13 @@ func TestH8aMirrorVisibility(t *testing.T) {
 	}
 	zeroFile, ok := f.(*cachedFile)
 	_ = f.Close()
-	if !ok || zeroFile.fileSize != 0 || zeroFile.inode != 41002 {
-		t.Fatalf("genuine zero read-open handle = %T; want cached size=0 inode=41002", f)
+	if !ok || zeroFile.fileSize != 0 || zeroFile.inode != zeroIno {
+		t.Fatalf("genuine zero read-open handle = %T; want cached size=0 inode=%d", f, zeroIno)
 	}
 
-	corrected := metadata.MakeEntry(name, false, int64(len(replacement)), time.Now(), 41003)
+	corrected := metadata.MakeEntry(name, false, int64(len(replacement)), time.Now(), fileIno)
 	if err := store.Insert(corrected); err != nil {
 		t.Fatalf("durable correction: %v", err)
 	}
-	assertVisible("corrected replacement", int64(len(replacement)), 41003)
+	assertVisible("corrected replacement", int64(len(replacement)), fileIno)
 }

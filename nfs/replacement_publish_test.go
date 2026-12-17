@@ -247,7 +247,7 @@ func seedReplacementNestedFixtureBody(t *testing.T, x *boundCacheFixture, body [
 	pipe.Set(ctx, "i1", attr(jfsmeta.TypeDirectory, 1, 4096), 0)
 	pipe.Set(ctx, "i2", attr(jfsmeta.TypeDirectory, 1, 4096), 0)
 	pipe.Set(ctx, "i4", attr(jfsmeta.TypeDirectory, 2, 4096), 0)
-	pipe.Set(ctx, "i3", old, 0)
+	pipe.Set(ctx, boundInodeKey(), old, 0)
 	// The base fixture seeds inode/chunk values directly. Real JuiceFS create
 	// needs allocators beyond those values and nonnegative usage counters.
 	pipe.Set(ctx, "nextinode", "4", 0)
@@ -256,7 +256,7 @@ func seedReplacementNestedFixtureBody(t *testing.T, x *boundCacheFixture, body [
 	pipe.Set(ctx, "totalInodes", "4", 0)
 	pipe.HDel(ctx, "d2", "clip.mov")
 	pipe.HSet(ctx, "d2", "project", edge(jfsmeta.TypeDirectory, 4))
-	pipe.HSet(ctx, "d4", "clip.mov", edge(jfsmeta.TypeFile, 3))
+	pipe.HSet(ctx, "d4", "clip.mov", edge(jfsmeta.TypeFile, x.ino))
 	if _, err := pipe.Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func seedReplacementNestedFixtureBody(t *testing.T, x *boundCacheFixture, body [
 	for _, e := range []*metadata.Entry{
 		metadata.MakeEntry("media", true, 4096, time.Unix(1700000000, 123), 2),
 		metadata.MakeEntry("media/project", true, 4096, time.Unix(1700000000, 123), 4),
-		metadata.MakeEntry("media/project/clip.mov", false, int64(len(x.want)), time.Unix(1700000000, 123), 3),
+		metadata.MakeEntry("media/project/clip.mov", false, int64(len(x.want)), time.Unix(1700000000, 123), x.ino),
 	} {
 		e.MtimeNsecKnown = true
 		if err := x.store.Insert(e); err != nil {
@@ -321,8 +321,8 @@ func seedReplacementNestedFixtureBody(t *testing.T, x *boundCacheFixture, body [
 	if err := cached.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if n != len(warmed) || readErr != nil || !bytes.Equal(warmed, x.want) || cached.fuseFD != nil {
-		t.Fatalf("original graph read n=%d err=%v FUSE=%v", n, readErr, cached.fuseFD != nil)
+	if n != len(warmed) || readErr != nil || !bytes.Equal(warmed, x.want) || cached.lease != nil {
+		t.Fatalf("original graph read n=%d err=%v FUSE=%v", n, readErr, cached.lease != nil)
 	}
 	if err := metadata.InitSpoolSchema(x.store.DB()); err != nil {
 		t.Fatal(err)
@@ -495,7 +495,7 @@ func TestReplacementPublishActualJuiceFSNoMount(t *testing.T) {
 				t.Fatalf("committed journal=%+v err=%v", journal, err)
 			}
 			receipt, err := replaceguard.Decode([]byte(journal.Record))
-			if err != nil || receipt.Phase != "committed" || receipt.GraphDigest != witness.GraphDigest || receipt.Destination.Inode != 3 {
+			if err != nil || receipt.Phase != "committed" || receipt.GraphDigest != witness.GraphDigest || receipt.Destination.Inode != x.ino {
 				t.Fatalf("canonical committed receipt=%+v err=%v", receipt, err)
 			}
 			if got, err := os.ReadFile(row.SpoolFile); err != nil || !bytes.Equal(got, body) {

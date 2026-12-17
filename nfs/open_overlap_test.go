@@ -25,20 +25,34 @@ func overlapMapping(t *testing.T, inRAM bool) {
 	t.Cleanup(func() { chunkMappingInRAM = prev })
 }
 
-func overlapFile(t *testing.T, p *FDPool, path string) *cachedFile {
+// overlapEngine is a pool engine whose opens wait for release.
+func overlapEngine(release chan struct{}) *poolMockEngine {
+	eng := newPoolMockEngine()
+	eng.openFn = func(_ context.Context, ref NodeRef, _ int) (ReadHandle, EngineAttr, error) {
+		<-release
+		h := &poolMockHandle{ino: 7}
+		eng.mu.Lock()
+		eng.handles = append(eng.handles, h)
+		eng.mu.Unlock()
+		return h, EngineAttr{Ino: 7}, nil
+	}
+	return eng
+}
+
+func overlapFile(t *testing.T, reads *readHandlePool) *cachedFile {
 	t.Helper()
 	return &cachedFile{
-		name: "clip.mov", fusePath: path, fdPool: p, handler: &JuiceMountHandler{},
+		name: "clip.mov", reads: reads, handler: &JuiceMountHandler{},
 		cacheReader: cache.NewReader(t.TempDir(), 4<<20, nil), inode: 7, fileSize: 4,
 	}
 }
 
-func waitOpens(t *testing.T, so *scriptedOpen, n int) {
+func waitOpens(t *testing.T, eng *poolMockEngine, n int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for so.count() < n {
+	for int(eng.opens.Load()) < n {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %d open(s), have %d", n, so.count())
+			t.Fatalf("timed out waiting for %d open(s), have %d", n, eng.opens.Load())
 		}
 		time.Sleep(200 * time.Microsecond)
 	}
@@ -71,52 +85,56 @@ func TestOverlappedOpenOtherFarLinks(t *testing.T) {
 }
 
 func testOverlappedOpenJoined(t *testing.T) {
-	path := seedPoolFile(t, "clip.mov")
-	p := NewFDPool()
-	defer p.Stop()
-	so := &scriptedOpen{release: make(chan struct{})}
-	p.openRead = so.open
-	f := overlapFile(t, p, path)
+	release := make(chan struct{})
+	eng := overlapEngine(release)
+	reads := newReadHandlePool(eng, 0, 0)
+	defer reads.Stop()
+	f := overlapFile(t, reads)
 
 	f.startOverlappedOpen(0)
-	waitOpens(t, so, 1)
+	waitOpens(t, eng, 1)
 	f.startOverlappedOpen(1 << 20) // once per file
 	done := make(chan error, 1)
 	go func() { done <- f.ensureFuseFD() }()
-	waitJoiners(t, p, path, 1)
-	close(so.release)
+	waitPoolJoiners(t, reads, flightKey{ino: 7}, 1)
+	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("ensureFuseFD: %v", err)
 	}
-	if so.count() != 1 {
-		t.Fatalf("%d opens, want 1 shared open", so.count())
+	if eng.opens.Load() != 1 {
+		t.Fatalf("%d opens, want 1 shared open", eng.opens.Load())
 	}
-	if f.fuseFD != so.firstFD() {
-		t.Fatal("the read did not get the overlapped open's descriptor")
+	if f.lease.Handle() != ReadHandle(eng.handles[0]) {
+		t.Fatal("the read did not get the overlapped open's handle")
 	}
-	// The overlapped open's reference is released; the read holds one.
+	// The overlapped open's lease is released; the read holds one.
 	deadline := time.Now().Add(5 * time.Second)
-	for {
-		e := readEntry(p, path)
-		if e != nil && e.refCount == 1 {
-			break
-		}
+	for entryRefs(reads, 7) != 1 {
 		if time.Now().After(deadline) {
-			t.Fatalf("pool entry = %+v, want one reference (the read's)", e)
+			t.Fatalf("entry holds %d leases, want 1 (the read's)", entryRefs(reads, 7))
 		}
 		time.Sleep(200 * time.Microsecond)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if e := readEntry(p, path); e == nil || e.refCount != 0 {
-		t.Fatalf("after close the entry = %+v, want an idle pooled descriptor", e)
+	if st := reads.Stats(); entryRefs(reads, 7) != 0 || st.cached != 1 {
+		t.Fatalf("after close the pool = %+v, want one idle pooled handle", st)
 	}
+}
+
+// entryRefs is the number of leases held on the pooled handle of ino.
+func entryRefs(p *readHandlePool, ino uint64) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.entries[ino]; e != nil {
+		return e.refs
+	}
+	return -1
 }
 
 // No overlapped open where it cannot help or is not allowed.
 func TestOverlappedOpenSkips(t *testing.T) {
-	path := seedPoolFile(t, "clip.mov")
 	for _, tc := range []struct {
 		name  string
 		class netprofile.LinkClass
@@ -135,8 +153,8 @@ func TestOverlappedOpenSkips(t *testing.T) {
 		{name: "no SSD reader", class: netprofile.ClassSlow, setup: func(t *testing.T, f *cachedFile) {
 			f.cacheReader = nil
 		}},
-		{name: "no FD pool", class: netprofile.ClassSlow, setup: func(t *testing.T, f *cachedFile) {
-			f.fdPool = nil
+		{name: "no read pool", class: netprofile.ClassSlow, setup: func(t *testing.T, f *cachedFile) {
+			f.reads = nil
 		}},
 		{name: "mapping in RAM", class: netprofile.ClassSlow, setup: func(t *testing.T, f *cachedFile) {
 			overlapMapping(t, true)
@@ -148,20 +166,20 @@ func TestOverlappedOpenSkips(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			overlapClass(t, tc.class)
-			p := NewFDPool()
-			defer p.Stop()
-			so := &scriptedOpen{release: make(chan struct{})}
-			close(so.release)
-			p.openRead = so.open
-			f := overlapFile(t, p, path)
+			release := make(chan struct{})
+			close(release)
+			eng := overlapEngine(release)
+			reads := newReadHandlePool(eng, 0, 0)
+			defer reads.Stop()
+			f := overlapFile(t, reads)
 			if tc.setup != nil {
 				tc.setup(t, f)
 			}
 			before := overlapOpenStarted.Load()
 			f.startOverlappedOpen(0)
 			time.Sleep(20 * time.Millisecond)
-			if so.count() != 0 || overlapOpenStarted.Load() != before {
-				t.Fatalf("an overlapped open ran (%d opens)", so.count())
+			if eng.opens.Load() != 0 || overlapOpenStarted.Load() != before {
+				t.Fatalf("an overlapped open ran (%d opens)", eng.opens.Load())
 			}
 		})
 	}

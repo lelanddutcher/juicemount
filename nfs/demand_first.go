@@ -213,16 +213,15 @@ func demandStreamCap(sequentialBytes int64, max int) int {
 //     replacement by rename (a new inode) or an in-place write (new mtime,
 //     new size) never matches a pread of the old content. The name is not
 //     part of the identity (id): a rename keeps the inode;
-//   - fd is the FUSE descriptor the pread used. A remount (ensureFuseFD after
-//     the pool was invalidated) hands out new descriptors, so retries stop
-//     joining a pread stuck on the dead mount.
+//   - epoch is the engine epoch of the read handle the pread used. A remount
+//     moves it, so retries stop joining a pread stuck on the dead mount.
 type pendingReadKey struct {
 	name    string // in-mount path, for path invalidation and logs only
 	ino     uint64
 	size    int64
 	mtime   int64
 	version metadata.MirrorToken // the mirror revision the open observed
-	fd      *os.File
+	epoch   uint64
 	off     int64
 	n       int
 }
@@ -307,7 +306,7 @@ var pendingFUSEReadResults = newPendingFUSEReads(64)
 // still progressing on a lossy link (about 50 s in the 2026-11-11 laptop lab)
 // started a second pread of the same bytes, which took another data slot and
 // was refused "data gate full". A pread stuck on a dead mount needs no age
-// limit to be left: the remount hands out new descriptors, and the fd is part
+// limit to be left: the remount moves the engine epoch, which is part
 // of the key.
 var pendingReadJoinMaxAge = 150 * time.Second
 

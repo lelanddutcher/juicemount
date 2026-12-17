@@ -86,7 +86,7 @@ func slowMetadataFixture(t *testing.T, enabled bool) (*boundCacheFixture, <-chan
 	pipe := x.rdb.Pipeline()
 	pipe.HSet(ctx, "d2", "clip.mov", edge[:])
 	pipe.Set(ctx, "i"+strconv.FormatUint(inode, 10), (&meta.Attr{Typ: meta.TypeFile, Parent: 2, Length: uint64(len(x.want)), Mtime: 1700000000, Mtimensec: 123}).Marshal(), 0)
-	pipe.Rename(ctx, "c3_0", "c"+strconv.FormatUint(inode, 10)+"_0")
+	pipe.Rename(ctx, boundChunkKey(0), "c"+strconv.FormatUint(inode, 10)+"_0")
 	if _, err := pipe.Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -155,8 +155,8 @@ func TestSlowPreviewMetadataPreparesResidentReadWithoutOriginal(t *testing.T) {
 	}
 	cf := openBoundCacheFile(t, x)
 	got := make([]byte, 4096)
-	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, x.want[:len(got)]) || cf.fuseFD != nil {
-		t.Fatalf("offline foreground resident read = %d %v fd=%v", n, err, cf.fuseFD)
+	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, x.want[:len(got)]) || cf.lease != nil {
+		t.Fatalf("offline foreground resident read = %d %v fd=%v", n, err, cf.lease)
 	}
 	if len(h.readahead.previewQueue) != 0 {
 		t.Fatal("metadata-only job left queued source work")
@@ -184,8 +184,8 @@ func TestSlowPreviewMetadataDoesNotFetchMissingContent(t *testing.T) {
 	x.session.SetOnline(false) // hot proof/map remain; no new Redis authority
 	cf := openBoundCacheFile(t, x)
 	got := make([]byte, 4096)
-	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, bytes.Repeat([]byte{'F'}, len(got))) || cf.fuseFD == nil {
-		t.Fatalf("missing-content negative control = %d %v fd=%v", n, err, cf.fuseFD)
+	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, bytes.Repeat([]byte{'F'}, len(got))) || cf.lease == nil {
+		t.Fatalf("missing-content negative control = %d %v fd=%v", n, err, cf.lease)
 	}
 }
 

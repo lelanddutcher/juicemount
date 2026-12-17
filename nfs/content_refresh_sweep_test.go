@@ -178,7 +178,7 @@ func TestRefreshFailedEntrySweptWhenNoLongerHeld(t *testing.T) {
 	c.spentTTL = time.Hour
 	var held atomic.Bool
 	held.Store(true)
-	c.held = func(fusePath string) bool {
+	c.held = func(_ uint64, fusePath string) bool {
 		if fusePath != "/fuse/clip.mov" {
 			t.Errorf("held asked for %q", fusePath)
 		}
@@ -216,7 +216,7 @@ func TestRefreshSweepIsSpaced(t *testing.T) {
 	c.maxGap = 0
 	c.sweepEvery = time.Hour
 	var asked atomic.Int32
-	c.held = func(string) bool { asked.Add(1); return true }
+	c.held = func(uint64, string) bool { asked.Add(1); return true }
 	c.begin("clip.mov", 9, "/fuse/clip.mov")
 	waitRefreshIdle(t, c)
 	for i := 0; i < 100; i++ {
@@ -242,7 +242,7 @@ func TestRefreshFailedEntrySweptWhenUnsupported(t *testing.T) {
 	c.maxGap = 0
 	c.sweepEvery = 0
 	c.spentTTL = time.Hour
-	c.held = func(string) bool { return true }
+	c.held = func(uint64, string) bool { return true }
 
 	c.begin("held.mov", 9, "/fuse/held.mov")
 	waitRefreshIdle(t, c)

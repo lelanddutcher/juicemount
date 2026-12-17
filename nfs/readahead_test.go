@@ -11,7 +11,7 @@ import (
 )
 
 func TestReadaheadSequentialDetection(t *testing.T) {
-	rm := NewReadaheadManager(t.TempDir(), nil, nil)
+	rm := newReadaheadForTest(t.TempDir(), nil)
 	defer rm.Stop()
 
 	inode := uint64(42)
@@ -31,7 +31,7 @@ func TestReadaheadSequentialDetection(t *testing.T) {
 }
 
 func TestReadaheadRandomNoTrigger(t *testing.T) {
-	rm := NewReadaheadManager(t.TempDir(), nil, nil)
+	rm := newReadaheadForTest(t.TempDir(), nil)
 	defer rm.Stop()
 
 	inode := uint64(42)
@@ -120,7 +120,7 @@ func slowProfile(t *testing.T) *netprofile.Profile {
 // prefetch scheduling — even a long sequential run never trips.
 func TestReadaheadServerKillSwitch(t *testing.T) {
 	t.Setenv("JM_SERVER_READAHEAD", "0")
-	rm := NewReadaheadManager(t.TempDir(), nil, nil)
+	rm := newReadaheadForTest(t.TempDir(), nil)
 	defer rm.Stop()
 
 	inode := uint64(77)
@@ -147,7 +147,7 @@ func TestReadaheadShortRunGuard(t *testing.T) {
 
 	// Short run: 5 sequential blocks. SeqThreshold(slow)=4 trips at hit 4, but
 	// the guard (6) suppresses hits 4 and 5 as preview probes.
-	shortRM := NewReadaheadManager(t.TempDir(), nil, slowProfile(t))
+	shortRM := newReadaheadForTest(t.TempDir(), slowProfile(t))
 	defer shortRM.Stop()
 
 	before := metrics.Default().Snapshot().ReadaheadSuppressed
@@ -164,7 +164,7 @@ func TestReadaheadShortRunGuard(t *testing.T) {
 
 	// Long run: 12 sequential blocks. Once the run passes the guard (6) the
 	// trip escalates.
-	longRM := NewReadaheadManager(t.TempDir(), nil, slowProfile(t))
+	longRM := newReadaheadForTest(t.TempDir(), slowProfile(t))
 	defer longRM.Stop()
 	inode2 := uint64(202)
 	for i := 0; i < 12; i++ {
@@ -184,7 +184,7 @@ func TestMeteredReadaheadStartsOnlyAfterStrongSequentialSignal(t *testing.T) {
 	p := netprofile.New()
 	c := netprofile.ClassMetered
 	p.ForceClass(&c)
-	rm := NewReadaheadManager(t.TempDir(), nil, p)
+	rm := newReadaheadForTest(t.TempDir(), p)
 	defer rm.Stop()
 
 	inode := uint64(252)
@@ -211,7 +211,7 @@ func TestMeteredReadaheadRecognizesSubdividedOneMiBRun(t *testing.T) {
 	p := netprofile.New()
 	c := netprofile.ClassMetered
 	p.ForceClass(&c)
-	rm := NewReadaheadManager(t.TempDir(), nil, p)
+	rm := newReadaheadForTest(t.TempDir(), p)
 	defer rm.Stop()
 
 	const chunk = 256 << 10
@@ -238,7 +238,7 @@ func TestReadaheadGuardOffOnFastLink(t *testing.T) {
 	c := netprofile.ClassFast
 	p.ForceClass(&c)
 
-	rm := NewReadaheadManager(t.TempDir(), nil, p)
+	rm := newReadaheadForTest(t.TempDir(), p)
 	defer rm.Stop()
 
 	inode := uint64(303)
@@ -252,7 +252,7 @@ func TestReadaheadGuardOffOnFastLink(t *testing.T) {
 }
 
 func TestReadaheadCleanup(t *testing.T) {
-	rm := NewReadaheadManager(t.TempDir(), nil, nil)
+	rm := newReadaheadForTest(t.TempDir(), nil)
 	defer rm.Stop()
 
 	// Add some trackers

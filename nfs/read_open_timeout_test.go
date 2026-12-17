@@ -42,13 +42,13 @@ func testBlockedReadOpen(t *testing.T, lane string, delay time.Duration, wantTim
 	var open func() (io.Closer, error)
 	switch lane {
 	case "lazy-pooled", "lazy-unpooled":
-		f := &cachedFile{fusePath: fifo}
+		f := &cachedFile{fusePath: fifo, name: rel}
 		if lane == "lazy-pooled" {
-			f.fdPool = jfs.handler.fdPool
+			f.reads = jfs.handler.reads
 		}
 		open = func() (io.Closer, error) { return f, f.ensureFuseFD() }
 	case "mirror-without-reader":
-		if err := store.Insert(metadata.MakeEntry(rel, false, 4096, time.Now(), 100)); err != nil {
+		if err := store.Insert(metadata.MakeEntry(rel, false, 4096, time.Now(), inodeOfPath(t, fifo))); err != nil {
 			t.Fatal(err)
 		}
 		open = func() (io.Closer, error) { return jfs.OpenFile(rel, os.O_RDONLY, 0) }

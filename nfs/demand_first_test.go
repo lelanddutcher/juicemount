@@ -81,7 +81,7 @@ func demandWindowManager(t *testing.T, blocks int) (*ReadaheadManager, *blocking
 	resetFUSEDataGateCounts()
 	t.Cleanup(func() { resetFUSEDataGateCounts() })
 	dir, name := windowTestFile(t, blocks)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	g := newDemandGate()
 	rm.demand = g
 	br := newBlockingReads()
@@ -187,7 +187,7 @@ func TestMediumReadaheadDoesNotWaitForDemand(t *testing.T) {
 	p := netprofile.New()
 	c := netprofile.ClassMedium
 	p.ForceClass(&c)
-	rm := NewReadaheadManager(dir, nil, p)
+	rm := newReadaheadForTest(dir, p)
 	g := newDemandGate()
 	rm.demand = g
 	defer g.begin()() // a demand read in flight throughout
@@ -250,10 +250,11 @@ func resetPendingReads(t *testing.T) {
 	})
 }
 
-var testFD = new(os.File)
+// testLease is a lease of a handle at engine epoch 1; it reads nothing.
+var testLease = newUnpooledLease(&fuseReadHandle{epoch: 1})
 
 func readKey(name string, inode uint64, mtime int64, off int64, n int) *pendingReadKey {
-	return &pendingReadKey{name: name, ino: inode, size: 64 << 20, mtime: mtime, fd: testFD, off: off, n: n}
+	return &pendingReadKey{name: name, ino: inode, size: 64 << 20, mtime: mtime, epoch: 1, off: off, n: n}
 }
 
 func waitPreadsDone(t *testing.T) {
@@ -482,7 +483,7 @@ func TestJUKEBOXJoinNeedsSameRead(t *testing.T) {
 	fp := newFakePread(0x22)
 	p := make([]byte, 4096)
 	other := *readKey("a", 1, 1, 0, 4096)
-	other.fd = new(os.File) // after a remount: a new descriptor
+	other.epoch = 2 // after a remount: a new engine epoch
 	for _, k := range []*pendingReadKey{
 		readKey("a", 1, 1, 0, 4096), readKey("a", 1, 1, 4096, 4096),
 		readKey("b", 2, 1, 0, 4096), readKey("a", 1, 1, 0, 1024), &other,
@@ -535,24 +536,24 @@ func TestJUKEBOXJoinOffCases(t *testing.T) {
 // files without identity never join (a sidecar read seeds the shared cache).
 func TestCachedFilePendingReadKey(t *testing.T) {
 	mt := time.Unix(100, 5)
-	f := &cachedFile{name: "dir/reel.mov", inode: 9, fuseFD: testFD, cachedInfo: &snapshotFileInfo{size: 77, mtime: mt}}
-	k := f.pendingReadKey(4096, 512)
+	f := &cachedFile{name: "dir/reel.mov", inode: 9, cachedInfo: &snapshotFileInfo{size: 77, mtime: mt}}
+	k := f.pendingReadKey(testLease, 4096, 512)
 	if k == nil || k.name != "dir/reel.mov" || k.ino != 9 || k.size != 77 || k.mtime != mt.UnixNano() ||
-		k.fd != testFD || k.off != 4096 || k.n != 512 {
+		k.epoch != 1 || k.off != 4096 || k.n != 512 {
 		t.Fatalf("key = %+v", k)
 	}
-	if (&cachedFile{name: "dir/._reel.mov", fuseFD: testFD, cachedInfo: &snapshotFileInfo{}}).pendingReadKey(0, 1) != nil {
+	if (&cachedFile{name: "dir/._reel.mov", cachedInfo: &snapshotFileInfo{}}).pendingReadKey(testLease, 0, 1) != nil {
 		t.Fatal("an AppleDouble sidecar must not join")
 	}
-	if (&cachedFile{name: "dir/.DS_Store", fuseFD: testFD, cachedInfo: &snapshotFileInfo{}}).pendingReadKey(0, 1) != nil {
+	if (&cachedFile{name: "dir/.DS_Store", cachedInfo: &snapshotFileInfo{}}).pendingReadKey(testLease, 0, 1) != nil {
 		t.Fatal(".DS_Store (sidecar-cached) must not join")
 	}
 	v := metadata.MirrorToken{Incarnation: "i", Revision: 3}
-	g := &cachedFile{name: "x", inode: 4, fuseFD: testFD, cachedInfo: &snapshotFileInfo{}, cacheIdentity: metadata.CachedFileIdentity{Version: v}}
-	if k := g.pendingReadKey(0, 1); k == nil || k.version != v {
+	g := &cachedFile{name: "x", inode: 4, cachedInfo: &snapshotFileInfo{}, cacheIdentity: metadata.CachedFileIdentity{Version: v}}
+	if k := g.pendingReadKey(testLease, 0, 1); k == nil || k.version != v {
 		t.Fatalf("the mirror revision must be part of the key: %+v", k)
 	}
-	if (&cachedFile{name: "x", fuseFD: testFD}).pendingReadKey(0, 1) != nil {
+	if (&cachedFile{name: "x"}).pendingReadKey(testLease, 0, 1) != nil {
 		t.Fatal("a file without open-time identity must not join")
 	}
 }

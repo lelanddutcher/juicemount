@@ -35,7 +35,7 @@ func (h *demandFirstMappingMiss) ProcessHook(next redis.ProcessHook) redis.Proce
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		if cmd.Name() == "eval" {
 			for _, arg := range cmd.Args() {
-				if fmt.Sprint(arg) == "c3_0" {
+				if fmt.Sprint(arg) == boundChunkKey(0) {
 					call := h.calls.Add(1)
 					if call == 1 {
 						return fmt.Errorf("first mapping deadline: %w", context.DeadlineExceeded)
@@ -89,9 +89,9 @@ func TestDemandMappingSuccessfulFallbackPreparesFreshRead(t *testing.T) {
 	before := metrics.Default().Snapshot()
 	var firstTrace cachedReadTrace
 	n, err := first.readAtTraced(buf, off, &firstTrace)
-	if n != len(buf) || err != nil || !bytes.Equal(buf, x.want[off:off+4096]) || first.fuseFD == nil ||
+	if n != len(buf) || err != nil || !bytes.Equal(buf, x.want[off:off+4096]) || first.lease == nil ||
 		firstTrace.Reader.Outcome != "mapping_deadline" || firstTrace.FinalRoute != "fuse_online" {
-		t.Fatalf("first demand n=%d err=%v route=%+v sourceOpen=%v", n, err, firstTrace, first.fuseFD != nil)
+		t.Fatalf("first demand n=%d err=%v route=%+v sourceOpen=%v", n, err, firstTrace, first.lease != nil)
 	}
 	// The admission barrier joins the original physical metadata worker. A
 	// fast return here without preparing a map makes the fresh control fail.
@@ -109,11 +109,11 @@ func TestDemandMappingSuccessfulFallbackPreparesFreshRead(t *testing.T) {
 	clear(buf)
 	n, err = second.ReadAt(buf, off)
 	after := metrics.Default().Snapshot()
-	if n != len(buf) || err != nil || !bytes.Equal(buf, x.want[off:off+4096]) || second.fuseFD != nil ||
+	if n != len(buf) || err != nil || !bytes.Equal(buf, x.want[off:off+4096]) || second.lease != nil ||
 		hook.calls.Load() != 2 || after.DirectSSDCacheHit-before.DirectSSDCacheHit != 1 ||
 		phaseForegroundOpenCount(after)-phaseForegroundOpenCount(before) != 1 {
 		t.Fatalf("fresh read n=%d err=%v sourceOpen=%v mapping=%d SSDhit=%d FUSEopen=%d", n, err,
-			second.fuseFD != nil, hook.calls.Load(), after.DirectSSDCacheHit-before.DirectSSDCacheHit,
+			second.lease != nil, hook.calls.Load(), after.DirectSSDCacheHit-before.DirectSSDCacheHit,
 			phaseForegroundOpenCount(after)-phaseForegroundOpenCount(before))
 	}
 	if errors.Is(err, cache.ErrVolumeBinding) {
@@ -158,7 +158,7 @@ func TestDemandMappingHeldPhysicalWorkSurvivesBindingReplacement(t *testing.T) {
 	cf := openBoundCacheFile(t, x)
 	var trace cachedReadTrace
 	n, err := cf.readAtTraced(buf, off, &trace)
-	if n != len(buf) || err != nil || cf.fuseFD == nil || trace.Reader.Outcome != "mapping_deadline" {
+	if n != len(buf) || err != nil || cf.lease == nil || trace.Reader.Outcome != "mapping_deadline" {
 		t.Fatalf("source demand n=%d err=%v trace=%+v", n, err, trace)
 	}
 	select {
@@ -213,7 +213,7 @@ func TestDemandMappingCapturedAuthorityRejectsMutation(t *testing.T) {
 			if n, err := f.ReadAt(buf[:], 0); n != len(buf) || err != nil {
 				t.Fatalf("ordinary qualification n=%d err=%v", n, err)
 			}
-			x.session.Reader().InvalidateSliceCache(3)
+			x.session.Reader().InvalidateSliceCache(boundIno.Load())
 			j := h.captureDemandMapping(f)
 			if j == nil {
 				t.Fatal("unchanged qualified path failed demand capture")
@@ -274,8 +274,8 @@ func TestDemandMappingBusyLeavesOriginalFUSEResponse(t *testing.T) {
 	f := openBoundCacheFile(t, x)
 	var tr cachedReadTrace
 	n, err := f.readAtTraced(buf, off, &tr)
-	if n != len(buf) || err != nil || !bytes.Equal(buf, x.want[off:off+4096]) || f.fuseFD == nil ||
+	if n != len(buf) || err != nil || !bytes.Equal(buf, x.want[off:off+4096]) || f.lease == nil ||
 		tr.Reader.Outcome != "mapping_deadline" || tr.FinalRoute != "fuse_online" || hook.calls.Load() != 1 {
-		t.Fatalf("busy demand changed original response n=%d err=%v open=%v trace=%+v maps=%d", n, err, f.fuseFD != nil, tr, hook.calls.Load())
+		t.Fatalf("busy demand changed original response n=%d err=%v open=%v trace=%+v maps=%d", n, err, f.lease != nil, tr, hook.calls.Load())
 	}
 }

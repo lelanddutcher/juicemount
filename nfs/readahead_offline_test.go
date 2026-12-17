@@ -57,7 +57,7 @@ func TestReadaheadOfflineSourcesAndOnlineResume(t *testing.T) {
 	resetPrefetchOfflineState(t)
 	t.Setenv("JM_SERVER_READAHEAD", "")
 	dir, name := prefetchTestFile(t)
-	rm := NewReadaheadManager(dir, nil, nil)
+	rm := newReadaheadForTest(dir, nil)
 	defer rm.Stop()
 	var acquisitions atomic.Int32
 	rm.afterPrefetchAcquire = func(*os.File) { acquisitions.Add(1) }
@@ -102,7 +102,7 @@ func TestQueuedReadaheadUsesCurrentOfflineState(t *testing.T) {
 	for _, outcome := range []string{"offline", "back-online"} {
 		t.Run(outcome, func(t *testing.T) {
 			pin.SetOffline(false)
-			rm := NewReadaheadManager(dir, nil, nil)
+			rm := newReadaheadForTest(dir, nil)
 			entered := make(chan struct{})
 			release := make(chan struct{})
 			var once sync.Once
@@ -156,7 +156,7 @@ func TestQueuedReadaheadUsesCurrentOfflineState(t *testing.T) {
 func TestReadaheadAfterAcquireOfflineReleasesAndStopJoins(t *testing.T) {
 	resetPrefetchOfflineState(t)
 	t.Setenv("JM_SERVER_READAHEAD", "")
-	for _, pooled := range []bool{false, true} {
+	for _, pooled := range []bool{true} {
 		for _, stopDuringAcquire := range []bool{false, true} {
 			name := "direct"
 			if pooled {
@@ -170,12 +170,7 @@ func TestReadaheadAfterAcquireOfflineReleasesAndStopJoins(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				pin.SetOffline(false)
 				dir, file := prefetchTestFile(t)
-				var pool *FDPool
-				if pooled {
-					pool = NewFDPool()
-					defer pool.Stop()
-				}
-				rm := NewReadaheadManager(dir, pool, nil)
+				rm := newReadaheadForTest(dir, nil)
 				acquired := make(chan *os.File, 1)
 				exited := make(chan struct{})
 				rm.prefetchWorkerExit = func() { close(exited) }
@@ -194,11 +189,8 @@ func TestReadaheadAfterAcquireOfflineReleasesAndStopJoins(t *testing.T) {
 				}
 				triggerRealPrefetch(rm, file)
 				fd := awaitPrefetchSignal(t, acquired)
-				if pool != nil {
-					_, active := pool.Stats()
-					if active != 1 {
-						t.Fatalf("pooled descriptor has %d active refs, want 1", active)
-					}
+				if st := rm.reads.Stats(); st.inUse != 1 {
+					t.Fatalf("pooled descriptor has %d active refs, want 1", st.inUse)
 				}
 				pin.SetOffline(true)
 				var stopped chan struct{}
@@ -221,13 +213,15 @@ func TestReadaheadAfterAcquireOfflineReleasesAndStopJoins(t *testing.T) {
 				if reads.Load() != 0 {
 					t.Fatalf("read %d blocks after acquisition was refused", reads.Load())
 				}
-				if pool != nil {
-					open, active := pool.Stats()
-					if open != 1 || active != 0 {
-						t.Fatalf("pooled descriptor cleanup = open %d active %d", open, active)
-					}
-				} else if _, err := fd.Stat(); !errors.Is(err, os.ErrClosed) {
-					t.Fatalf("direct descriptor was not closed: %v", err)
+				wantCached := 1 // Stop also stops the owned pool, which closes it
+				if stopDuringAcquire {
+					wantCached = 0
+				}
+				if st := rm.reads.Stats(); st.cached != wantCached || st.inUse != 0 {
+					t.Fatalf("pooled descriptor cleanup = %+v, want %d idle handle(s)", st, wantCached)
+				}
+				if _, err := fd.Stat(); stopDuringAcquire != errors.Is(err, os.ErrClosed) {
+					t.Fatalf("descriptor closed = %v after stop=%v: %v", errors.Is(err, os.ErrClosed), stopDuringAcquire, err)
 				}
 			})
 		}
@@ -241,7 +235,7 @@ func TestReadaheadAfterGateOfflineReleasesToken(t *testing.T) {
 	resetPrefetchOfflineState(t)
 	t.Setenv("JM_SERVER_READAHEAD", "")
 	dir, name := prefetchTestFile(t)
-	rm := NewReadaheadManager(dir, nil, nil)
+	rm := newReadaheadForTest(dir, nil)
 	exited := make(chan struct{})
 	rm.prefetchWorkerExit = func() { close(exited) }
 	gateHeld := make(chan struct{})
@@ -286,7 +280,7 @@ func TestReadaheadDuringReadKeepsOwnershipUntilCompletion(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			pin.SetOffline(false)
 			dir, file := prefetchTestFile(t)
-			rm := NewReadaheadManager(dir, nil, nil)
+			rm := newReadaheadForTest(dir, nil)
 			readStarted := make(chan struct{})
 			readResult := make(chan struct {
 				n   int

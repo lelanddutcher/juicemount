@@ -121,7 +121,7 @@ func TestSlowWindowReadsAlignedBlocksOnce(t *testing.T) {
 	resetPrefetchOfflineState(t)
 	forceDefaultClass(t, netprofile.ClassSlow)
 	dir, name := windowTestFile(t, 32)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	defer rm.Stop()
 	var log readLog
 	rm.prefetchReadAt = func(fd *os.File, buf []byte, off int64) (int, error) {
@@ -211,7 +211,7 @@ func TestSlowWindowFetchesInParallelUpToWorkers(t *testing.T) {
 	resetFUSEDataGateCounts()
 	t.Cleanup(func() { resetFUSEDataGateCounts() })
 	dir, name := windowTestFile(t, 32)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	windowMechanicsOnly(rm)
 	defer rm.Stop()
 	br := newBlockingReads()
@@ -257,7 +257,7 @@ func TestSlowWindowLeavesForegroundReserve(t *testing.T) {
 	resetFUSEDataGateCounts()
 	t.Cleanup(func() { resetFUSEDataGateCounts() })
 	dir, name := windowTestFile(t, 32)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	windowMechanicsOnly(rm)
 	defer rm.Stop()
 	br := newBlockingReads()
@@ -314,7 +314,7 @@ func TestMeteredReadaheadStaysSerialOneBlock(t *testing.T) {
 	p := netprofile.New()
 	c := netprofile.ClassMetered
 	p.ForceClass(&c)
-	rm := NewReadaheadManager(dir, nil, p)
+	rm := newReadaheadForTest(dir, p)
 	defer rm.Stop()
 	var log readLog
 	var inflight, peak atomic.Int32
@@ -358,7 +358,7 @@ func TestSlowWindowStopsForAbandonedReader(t *testing.T) {
 	resetFUSEDataGateCounts()
 	t.Cleanup(func() { resetFUSEDataGateCounts() })
 	dir, name := windowTestFile(t, 32)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	windowMechanicsOnly(rm)
 	defer rm.Stop()
 	rm.windowIdle = 20 * time.Millisecond
@@ -392,7 +392,7 @@ func TestSlowWindowSeekStopsOldWindow(t *testing.T) {
 	resetFUSEDataGateCounts()
 	t.Cleanup(func() { resetFUSEDataGateCounts() })
 	dir, name := windowTestFile(t, 64)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	windowMechanicsOnly(rm)
 	defer rm.Stop()
 	br := newBlockingReads()
@@ -422,7 +422,7 @@ func TestSlowWindowOfflineReleasesGate(t *testing.T) {
 	resetFUSEDataGateCounts()
 	t.Cleanup(func() { resetFUSEDataGateCounts() })
 	dir, name := windowTestFile(t, 32)
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	windowMechanicsOnly(rm)
 	br := newBlockingReads()
 	rm.prefetchReadAt = br.readAt

@@ -393,24 +393,24 @@ func TestContentRefreshFollowsInodeAcrossRename(t *testing.T) {
 	}
 }
 
-func TestRecentlyOpenedCleansPaths(t *testing.T) {
-	h := &JuiceMountHandler{fusePath: "/fuse/root/", fdPool: NewFDPool()}
-	h.fdPool.mu.Lock()
-	if h.fdPool.touched == nil {
-		h.fdPool.touched = make(map[string]time.Time)
+func TestRecentlyOpenedFollowsTheReadPool(t *testing.T) {
+	eng := newPoolMockEngine()
+	eng.setPath("dir/clip.mov", 5)
+	h := &JuiceMountHandler{reads: newReadHandlePool(eng, 0, 0)}
+	defer h.reads.Stop()
+	if h.recentlyOpened(5, "") {
+		t.Fatal("an inode never opened counts as recently opened")
 	}
-	h.fdPool.touched["/fuse/root/dir/clip.mov"] = time.Now()
-	h.fdPool.mu.Unlock()
-	for p, want := range map[string]bool{
-		"/fuse/root/dir/clip.mov":         true,
-		"/fuse/root//dir/./x/../clip.mov": true,
-		"/fuse/root/other.mov":            false,
-		"/fuse/rootdir/clip.mov":          false,
-		"/elsewhere/dir/clip.mov":         false,
-	} {
-		if got := h.recentlyOpened(p); got != want {
-			t.Errorf("recentlyOpened(%q) = %v, want %v", p, got, want)
-		}
+	l, err := h.reads.acquire(NodeRef{Ino: 5, RelPath: "dir/clip.mov"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Release()
+	if !h.recentlyOpened(5, "") || h.recentlyOpened(6, "") {
+		t.Fatal("recentlyOpened does not follow the inode the pool opened")
+	}
+	if (&JuiceMountHandler{}).recentlyOpened(5, "") {
+		t.Fatal("a handler without a pool holds nothing open")
 	}
 }
 
@@ -428,7 +428,7 @@ func TestJUKEBOXJoinFollowsInodeAcrossRename(t *testing.T) {
 	if pendingFUSEReadResults.len() != 1 {
 		t.Fatal("a synthetic forget dropped a real inode's pread")
 	}
-	if (&cachedFile{name: "s", inode: syntheticInodeBit | 1, fuseFD: testFD, cachedInfo: &snapshotFileInfo{}}).pendingReadKey(0, 1) != nil {
+	if (&cachedFile{name: "s", inode: syntheticInodeBit | 1, cachedInfo: &snapshotFileInfo{}}).pendingReadKey(testLease, 0, 1) != nil {
 		t.Fatal("a synthetic inode got a join key")
 	}
 	fp.unblock()

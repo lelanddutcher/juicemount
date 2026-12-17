@@ -24,7 +24,7 @@ func TestOfflineReplacementRemoveRetainsAcceptedSave(t *testing.T) {
 	simulateNFSCreateThenWrite(t, x.jfs, temp, body, len(body))
 	x.session.SetOnline(false)
 	pin.SetOffline(true)
-	if err := x.rdb.Del(context.Background(), "setting", "d2", "i3", "c3_0", "c3_1").Err(); err != nil {
+	if err := x.rdb.Del(context.Background(), "setting", "d2", boundInodeKey(), boundChunkKey(0), boundChunkKey(1)).Err(); err != nil {
 		t.Fatal(err)
 	}
 	if err := x.jfs.Rename(temp, target); err != nil {

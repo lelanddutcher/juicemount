@@ -2,13 +2,13 @@ package nfs
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync/atomic"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/cache"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
-	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
 )
 
@@ -46,23 +46,54 @@ var (
 // overlapOpenStarted counts overlapped opens (tests and diagnostics).
 var overlapOpenStarted atomic.Int64
 
-// startOverlappedOpen begins the pooled FUSE open of a file whose read is
-// about to consult the SSD reader. The open's descriptor goes to the FD pool
-// and its reference is released at once; the read's own ensureFuseFD then
-// finds the pooled entry or joins the open in flight. At most one per
-// cachedFile.
+// readHandleOpenWithTimeout is the pooled read open within timeout. The
+// engine gates and bounds the FUSE open itself, so no second gate is taken
+// here. A lease that arrives after the bound is released by a watcher.
+func readHandleOpenWithTimeout(reads *readHandlePool, ref NodeRef, timeout time.Duration) (*readHandleLease, error, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	type result struct {
+		l   *readHandleLease
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		l, err := reads.acquireCtx(ctx, ref)
+		ch <- result{l, err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		if r.l == nil && ctx.Err() != nil && errors.Is(r.err, ctx.Err()) {
+			return nil, nil, false // the bound passed first: a timeout, not an error
+		}
+		return r.l, r.err, true
+	case <-timer.C:
+		go func() {
+			if r := <-ch; r.l != nil {
+				r.l.Release()
+			}
+		}()
+		return nil, nil, false
+	}
+}
+
+// startOverlappedOpen begins the pooled open of a file whose read is about to
+// consult the SSD reader. The handle goes to the read pool and its lease is
+// released at once; the read's own ensureFuseFD then finds the pooled entry
+// or joins the open in flight. At most one per cachedFile.
 func (f *cachedFile) startOverlappedOpen(off int64) {
-	if openOverlapOff || f.fdPool == nil || f.handler == nil || f.handler.testRefuseFUSEContentReads ||
+	if openOverlapOff || f.reads == nil || f.handler == nil || f.handler.testRefuseFUSEContentReads ||
 		pin.IsOffline() || off < 0 || f.cacheReader == nil || chunkMappingInRAM(f.cacheReader, f.inode, off/cache.ChunkSize) ||
 		!farLink() || !f.overlapOpen.CompareAndSwap(false, true) {
 		return
 	}
-	pool, path := f.fdPool, f.fusePath
+	reads, ref := f.reads, f.readRef()
 	overlapOpenStarted.Add(1)
 	go func() {
-		fd, err, ok := pooledReadOpenWithTimeout(metrics.FUSESrcForeground, pool, path, readOpenTimeout())
-		if ok && err == nil && fd != nil {
-			pool.Release(path)
+		if l, err, ok := readHandleOpenWithTimeout(reads, ref, readOpenTimeout()); ok && err == nil {
+			l.Release()
 		}
 	}()
 }

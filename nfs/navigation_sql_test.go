@@ -38,17 +38,21 @@ func navigationSQLContention(t *testing.T, operation string) {
 	jfs, store, root := newDirRefreshHarness(t)
 	stamp := time.Unix(1700000000, 0)
 	entries := make([]*metadata.Entry, 0, 101)
+	latencyInodes = map[string]uint64{} // real inodes: the engine refuses others
+	t.Cleanup(func() { latencyInodes = map[string]uint64{} })
 	for i := 0; i < 100; i++ {
 		name := fmt.Sprintf("item-%03d.bin", i)
 		if err := os.WriteFile(filepath.Join(root, name), make([]byte, i+1), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		entries = append(entries, metadata.MakeEntry(name, false, int64(i+1), stamp, uint64(1001+i)))
+		latencyInodes[name] = inodeOfPath(t, filepath.Join(root, name))
+		entries = append(entries, metadata.MakeEntry(name, false, int64(i+1), stamp, latencyInodes[name]))
 	}
 	if err := os.WriteFile(filepath.Join(root, "slow.bin"), []byte(latencyPayload), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	entries = append(entries, metadata.MakeEntry("slow.bin", false, int64(len(latencyPayload)), stamp, 2001))
+	latencyInodes["slow.bin"] = inodeOfPath(t, filepath.Join(root, "slow.bin"))
+	entries = append(entries, metadata.MakeEntry("slow.bin", false, int64(len(latencyPayload)), stamp, latencyInodes["slow.bin"]))
 	if err := store.BulkInsert(entries, 101); err != nil {
 		t.Fatal(err)
 	}

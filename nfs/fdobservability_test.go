@@ -23,7 +23,7 @@ import (
 func TestFDPoolIsReportedInMetrics(t *testing.T) {
 	pool := NewFDPool()
 	mb := NewMemoryBuffer(1<<20, 1<<24)
-	publishFDStatsSource(pool, mb)
+	publishFDStatsSource(pool, nil, mb)
 
 	snap := metrics.Default().Snapshot()
 	if snap.FDPool == nil {

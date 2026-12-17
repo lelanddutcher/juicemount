@@ -342,8 +342,8 @@ func TestOwnedPinProducerThreeChunksTailAndReopen(t *testing.T) {
 			t.Fatal("fresh handle did not retain owned generation")
 		}
 		got := make([]byte, 1024)
-		if n, err := f.ReadAt(got, offset); n != len(got) || err != nil || !bytes.Equal(got, make([]byte, len(got))) || f.fuseFD != nil {
-			t.Fatalf("local read offset=%d n=%d err=%v FUSE=%v", offset, n, err, f.fuseFD != nil)
+		if n, err := f.ReadAt(got, offset); n != len(got) || err != nil || !bytes.Equal(got, make([]byte, len(got))) || f.lease != nil {
+			t.Fatalf("local read offset=%d n=%d err=%v FUSE=%v", offset, n, err, f.lease != nil)
 		}
 		if err := f.Close(); err != nil {
 			t.Fatal(err)
@@ -491,8 +491,8 @@ func TestOwnedPinProducerThreeChunksTailAndReopen(t *testing.T) {
 	}
 	f := openBoundCacheFile(t, y)
 	got := make([]byte, 4096)
-	if n, err := f.ReadAt(got, 0); n != len(got) || err != nil || f.fuseFD != nil {
-		t.Fatalf("restored local read %d %v FUSE=%v", n, err, f.fuseFD != nil)
+	if n, err := f.ReadAt(got, 0); n != len(got) || err != nil || f.lease != nil {
+		t.Fatalf("restored local read %d %v FUSE=%v", n, err, f.lease != nil)
 	}
 	// A transient namespace owner must refuse, then release without converting
 	// the immutable witness into an unrelated generation.
@@ -517,14 +517,14 @@ func TestOwnedPinProducerThreeChunksTailAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	clear(got)
-	if n, err := f.ReadAt(got, middleOffset); n != 0 || err == nil || f.fuseFD != nil || !bytes.Equal(got, make([]byte, len(got))) {
-		t.Fatalf("evicted block fell through to FUSE: n=%d err=%v FUSE=%v", n, err, f.fuseFD != nil)
+	if n, err := f.ReadAt(got, middleOffset); n != 0 || err == nil || f.lease != nil || !bytes.Equal(got, make([]byte, len(got))) {
+		t.Fatalf("evicted block fell through to FUSE: n=%d err=%v FUSE=%v", n, err, f.lease != nil)
 	}
 	if err := os.WriteFile(block, []byte("corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := f.ReadAt(got, middleOffset); n != 0 || err == nil || f.fuseFD != nil {
-		t.Fatalf("corrupt middle block fell through: n=%d err=%v FUSE=%v", n, err, f.fuseFD != nil)
+	if n, err := f.ReadAt(got, middleOffset); n != 0 || err == nil || f.lease != nil {
+		t.Fatalf("corrupt middle block fell through: n=%d err=%v FUSE=%v", n, err, f.lease != nil)
 	}
 	newHandler.incActiveWriter("media/clip.mov")
 	var releaseWriter sync.Once
@@ -540,8 +540,8 @@ func TestOwnedPinProducerThreeChunksTailAndReopen(t *testing.T) {
 	if reopened.IsPinnedReady(canonical) {
 		t.Fatal("repin retained old admission")
 	}
-	if n, err := f.ReadAt(got, 0); n != 0 || err == nil || f.fuseFD != nil {
-		t.Fatalf("retained handle served successor: n=%d err=%v FUSE=%v", n, err, f.fuseFD != nil)
+	if n, err := f.ReadAt(got, 0); n != 0 || err == nil || f.lease != nil {
+		t.Fatalf("retained handle served successor: n=%d err=%v FUSE=%v", n, err, f.lease != nil)
 	}
 	if remoteAttempts.Load() != remoteBaseline || metadataDeny.calls.Load() != metadataBaseline {
 		t.Fatal("negative safety checks attempted remote command/connection")

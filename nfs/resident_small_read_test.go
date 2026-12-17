@@ -64,7 +64,7 @@ func TestResidentSmallCrossEOFRejectsInvalidationBeforeReply(t *testing.T) {
 	x.jfs.handler.testReadCachedInfo = func(name string) {
 		if name == "media/clip.mov" {
 			hooks.Add(1)
-			x.session.Reader().InvalidateSliceCache(3)
+			x.session.Reader().InvalidateSliceCache(boundIno.Load())
 		}
 	}
 	client := localSidecarLoopback(t, x.jfs.handler)

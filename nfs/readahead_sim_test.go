@@ -166,7 +166,7 @@ func runReadaheadSim(t *testing.T, scale float64, rateMbit float64, latency time
 		caches[filepath.Join(dir, names[r])] = newSimCache()
 	}
 	link := &simLink{rate: rateMbit * 1e6 / 8 * scale, latency: time.Duration(float64(latency) / scale)}
-	rm := NewReadaheadManager(dir, nil, slowProfile(t))
+	rm := newReadaheadForTest(dir, slowProfile(t))
 	defer rm.Stop()
 	if v.policy != nil {
 		pol := *v.policy

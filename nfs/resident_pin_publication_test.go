@@ -118,8 +118,8 @@ func TestOwnedPinPublicationFencesEachMutation(t *testing.T) {
 					t.Fatal("fresh positive handle lost generation")
 				}
 				var b [4096]byte
-				if n, err := f.ReadAt(b[:], 0); n != len(b) || err != nil || f.fuseFD != nil {
-					t.Fatalf("positive local read n=%d err=%v FUSE=%v", n, err, f.fuseFD != nil)
+				if n, err := f.ReadAt(b[:], 0); n != len(b) || err != nil || f.lease != nil {
+					t.Fatalf("positive local read n=%d err=%v FUSE=%v", n, err, f.lease != nil)
 				}
 				if err := f.Close(); err != nil {
 					t.Fatal(err)
@@ -199,8 +199,8 @@ func TestOwnedPinRestoreRefusesMissingDurableDependency(t *testing.T) {
 			}
 			old := openBoundCacheFile(t, x)
 			var control [4096]byte
-			if n, err := old.ReadAt(control[:], 0); n != len(control) || err != nil || old.fuseFD != nil {
-				t.Fatalf("positive local control n=%d err=%v FUSE=%v", n, err, old.fuseFD != nil)
+			if n, err := old.ReadAt(control[:], 0); n != len(control) || err != nil || old.lease != nil {
+				t.Fatalf("positive local control n=%d err=%v FUSE=%v", n, err, old.lease != nil)
 			}
 			if err := old.Close(); err != nil {
 				t.Fatal(err)

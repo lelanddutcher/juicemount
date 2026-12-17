@@ -36,7 +36,7 @@ func TestResidentPreparedProofRejectsKnownChanges(t *testing.T) {
 		}},
 		{"leaf-replacement", func(t *testing.T, x *boundCacheFixture) { replaceBoundCacheEntry(t, x, "media/clip.mov") }},
 		{"ancestor-replacement", func(t *testing.T, x *boundCacheFixture) { replaceBoundCacheEntry(t, x, "media") }},
-		{"mapping-invalidation", func(t *testing.T, x *boundCacheFixture) { x.session.Reader().InvalidateSliceCache(3) }},
+		{"mapping-invalidation", func(t *testing.T, x *boundCacheFixture) { x.session.Reader().InvalidateSliceCache(boundIno.Load()) }},
 		{"volume-refusal", func(t *testing.T, x *boundCacheFixture) { x.session.RefuseIdentity(cache.ErrVolumeBinding) }},
 		{"session-stop", func(t *testing.T, x *boundCacheFixture) { x.session.Stop() }},
 	} {
@@ -54,7 +54,7 @@ func TestResidentPreparedProofRejectsKnownChanges(t *testing.T) {
 			if err := prepared.Check(); err == nil {
 				t.Fatal("known change retained terminal proof")
 			}
-			if f.fuseFD != nil {
+			if f.lease != nil {
 				t.Fatal("proof validation opened backing descriptor")
 			}
 		})
@@ -68,7 +68,7 @@ func TestResidentWireRefusesInvalidationBeforeReply(t *testing.T) {
 	x.jfs.handler.testReadCachedInfo = func(name string) {
 		if name == "media/clip.mov" {
 			calls.Add(1)
-			x.session.Reader().InvalidateSliceCache(3)
+			x.session.Reader().InvalidateSliceCache(boundIno.Load())
 		}
 	}
 	client := localSidecarLoopback(t, x.jfs.handler)

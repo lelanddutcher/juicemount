@@ -276,7 +276,7 @@ func TestP79SnapshotRevokedBeforeReply(t *testing.T) {
 			if n, err := f.ReadAt(make([]byte, 1<<20), 0); n != 0 || !errors.Is(err, pin.ErrSpoolIncomplete) {
 				t.Fatalf("stale read=%d,%v", n, err)
 			}
-			if f.fuseFD != nil {
+			if f.lease != nil {
 				t.Fatal("revoked snapshot fell through to source")
 			}
 		})

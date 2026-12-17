@@ -41,8 +41,8 @@ func TestBoundCachePeerSaveDuringReadFallsThroughToLiveRead(t *testing.T) {
 		}
 		got := make([]byte, 4096)
 		n, err := cf.ReadAt(got, 0)
-		if err != nil || n != len(got) || !bytes.Equal(got, bytes.Repeat([]byte{'F'}, len(got))) || cf.fuseFD == nil {
-			t.Fatalf("grow %d: read during a teammate's save = %d %v, FUSE=%v (want the live bytes, no JUKEBOX)", grow, n, err, cf.fuseFD != nil)
+		if err != nil || n != len(got) || !bytes.Equal(got, bytes.Repeat([]byte{'F'}, len(got))) || cf.lease == nil {
+			t.Fatalf("grow %d: read during a teammate's save = %d %v, FUSE=%v (want the live bytes, no JUKEBOX)", grow, n, err, cf.lease != nil)
 		}
 	}
 }
