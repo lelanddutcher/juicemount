@@ -70,9 +70,10 @@ SECRETS=(
 # new install starts with them on, so every approved Mac gets its own object
 # key and a revoke removes it. These lines go only into a new install's .env;
 # an existing install keeps what its .env says (no line = off), and
-# check_env does not require them.
+# check_env does not require them. JM_OBJ_VERSIONING=on is the same kind of
+# new-install default: zpool bucket versioning with an 8-day noncurrent expiry.
 NEW_SECRETS=(JM_OBJ_KEYADMIN_SECRET_KEY:20)
-NEW_SETTINGS=(JM_OBJ_PER_MAC_SERVER=1 JM_OBJ_PER_MAC=1 COMPOSE_PROFILES=per-mac)
+NEW_SETTINGS=(JM_OBJ_PER_MAC_SERVER=1 JM_OBJ_PER_MAC=1 COMPOSE_PROFILES=per-mac JM_OBJ_VERSIONING=on)
 DIGESTS=(JM_MANAGER_DIGEST JM_FARM_DIGEST JM_FARM_RENDER_DIGEST JM_RESPPROXY_DIGEST)
 SAFE_PATH_RE='^/[A-Za-z0-9._/-]*$'
 FIRST_PARTY_RE='lelanddutcher/(juicemount-manager|juicemount-migrator|jm-respproxy|juicefarm)'
@@ -545,7 +546,7 @@ write_env() { # path: a new .env, never over an existing one
       printf '%s\n' "${lines[@]}"
       printf 'JM_FARM_STORAGE_CAPACITY_BYTES=%s\n' "$CAPACITY"
       printf 'JM_FARM_NODE_META_URL=redis://farm@%s:30179/1\n' "$HOST"
-      printf '# Per-Mac object keys: on for this new install (COMPOSE-ROLLOUT.md, "Per-Mac object keys").\n'
+      printf '# Per-Mac object keys and bucket versioning: on for this new install (COMPOSE-ROLLOUT.md).\n'
       printf '%s\n' "${NEW_SETTINGS[@]}"
     } > "$tmp"
   )

@@ -162,14 +162,17 @@ services:
       - /mnt/zSSD/juicemount/respproxy:/etc/jm-respproxy   # EDIT — shared with Manager
 
   # ── MinIO: S3 object store for chunks ────────────────────────────
-  # Bucket versioning and MinIO audit logging are deliberately NOT enabled
-  # here (Teams slice 1). Versioning cannot be turned off once on (only
-  # suspended), and juicefs gc deletes without a version id, so every
-  # deleted or compacted object would stay on disk as a noncurrent version
-  # until an ILM expiry rule and MinIO's scanner remove it: space freed by
-  # gc would come back days later, on a NAS that may already be full.
-  # MinIO's audit log has no file target (webhook or Kafka only), so it
-  # needs a receiver this compose does not ship.
+  # Bucket versioning is OFF here and switched on by JM_OBJ_VERSIONING=on
+  # (minio-keys, below; juicemount-setup sets it for a new install).
+  # Versioning cannot be turned off once on (only suspended), and juicefs gc
+  # deletes without a version id, so every deleted or compacted object
+  # stays on disk as a noncurrent version until the expiry rule minio-keys
+  # adds (JM_OBJ_VERSIONING_EXPIRE_DAYS, default 8) and MinIO's scanner
+  # remove it: space freed by gc comes back after that many days, on a NAS
+  # that may already be full. Check free space before turning it on.
+  # MinIO audit logging is deliberately NOT enabled: its audit log has no
+  # file target (webhook or Kafka only), so it needs a receiver this compose
+  # does not ship.
   minio:
     # SILO is a maintained community fork of MinIO: same S3 API, settings,
     # mc client and on-disk format. The old minio/minio pin can no longer be
@@ -238,6 +241,14 @@ services:
       JM_OBJ_PER_MAC_SERVER: "${JM_OBJ_PER_MAC_SERVER:-0}"
       JM_OBJ_KEYADMIN_ACCESS_KEY: "${JM_OBJ_KEYADMIN_ACCESS_KEY:-jm-keyadmin}"
       JM_OBJ_KEYADMIN_SECRET_KEY: "${JM_OBJ_KEYADMIN_SECRET_KEY:-}"
+      # Bucket versioning with noncurrent-version expiry (on in a new
+      # juicemount-setup install; off here keeps an existing stack as it
+      # is). The zpool bucket exists by now: this script creates it
+      # (mb --ignore-existing) before any other step. Expiry = juicefs
+      # trash-days 7 + 1, integer 1-3650. A failure is logged and does not
+      # fail this service. server/COMPOSE-ROLLOUT.md, "Bucket versioning".
+      JM_OBJ_VERSIONING: "${JM_OBJ_VERSIONING:-off}"
+      JM_OBJ_VERSIONING_EXPIRE_DAYS: "${JM_OBJ_VERSIONING_EXPIRE_DAYS:-8}"
     entrypoint: ["/bin/bash", "/jm-minio/provision-object-keys.sh"]
     volumes:
       - ./minio:/jm-minio:ro
