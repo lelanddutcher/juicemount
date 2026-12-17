@@ -318,3 +318,11 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **VFS & Door.** `pkg/vfs/internal.go` adds `1101..1104` to `IsAllowedJMControlCmd` and length/parent validation in `HandleJMControl`; `jmDoorVFS` (`cmd/jm_engine_door.go`) implements `WriteBackend` over `VFS` (mapping portable flags and running `Truncate` for `OpenFlagTrunc`/`CreateFlagTrunc`).
 - **Gates.** `pkg/jmengine/wire/wire_test.go`, `pkg/jmengine/server_write_test.go`, `pkg/vfs/jm_refresh_test.go` (`TestJMRefreshHandleJMControl`), and `cmd/jm_engine_door_test.go` (`TestJMDoorWriteBackend`), all run with `-race`.
 - **Version.** The build suffix moved to `-jm27`. The Manager still requires `-jm3` or later.
+
+## Step 6 (Direct Standalone)
+
+`cmd/jm_engine.go` adds `--jm-direct` (default `false`): standalone zero-macFUSE, zero-kernel-mount engine-direct mode.
+- **Shadow default unchanged.** Without `--jm-direct`, `jm-engine` stays read-only (`jmEngineVFS`), cache-free (`CacheSize=0`, `CacheDir="memory"`, `Writeback=false`, `Prefetch=0`), and `NoBGJob=true`.
+- **Direct mode (`--jm-direct`).** Honors `--read-only` if explicitly set (otherwise read-write), keeps the real `getChunkConf`/`getVfsConf` cache and background-job settings (matching `cmd/mount.go`), calls `vfs.JMSetInodeInvalidator(nil)` so `1107` returns `JMRefreshKernelNone`, and serves `&jmDoorVFS{...}` (all 24 RPCs: `ReadBackend`, `ControlBackend`, `MetaBackend`, and `WriteBackend` when `!ReadOnly`) over the inherited private Unix socket with clean flush/session-close/object-shutdown on exit.
+- **Gates.** `cmd/jm_engine_door_test.go` (`TestJMDoorDirectEndToEnd`, run with `-race`).
+- **Version.** The build suffix moved to `-jm28`. The Manager still requires `-jm3` or later.

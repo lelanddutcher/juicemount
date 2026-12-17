@@ -42,7 +42,7 @@ func DefaultClassLimits() map[wire.Class]int {
 		wire.ClassRead:  32,
 		wire.ClassMeta:  8,
 		wire.ClassWrite: 8,
-		wire.ClassBulk:  4,
+		wire.ClassBulk:  12,
 	}
 }
 

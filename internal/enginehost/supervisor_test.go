@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -929,4 +930,125 @@ func TestProcessGroupTeardownKillsGrandchild(t *testing.T) {
 	}
 	waitGone(t, st.PID, 2*time.Second)
 	waitGone(t, gcPID, 2*time.Second)
+}
+
+func TestStartShadowForcesDirectOffAndBuildArgs(t *testing.T) {
+	// StartShadow / New always force Direct=false and strip --jm-direct from Args.
+	cfg := fakeConfig("ok", nil)
+	cfg.SocketBase = shortTestSocketBase(t)
+	cfg.Direct = true
+	cfg.Args = append(cfg.Args, "--jm-direct", "-jm-direct=true")
+	s := StartShadow(cfg)
+	t.Cleanup(func() { s.Stop() })
+	if s.cfg.Direct {
+		t.Fatal("StartShadow left Direct=true")
+	}
+	for _, a := range s.cfg.Args {
+		if isDirectFlag(a) {
+			t.Fatalf("StartShadow retained direct flag %q in %v", a, s.cfg.Args)
+		}
+	}
+	// Note: StartShadow sets ExpectVersion=ExpectedJuiceFSVersion when empty, so set it explicitly for fake helper New test too.
+	s2 := New(cfg)
+	if s2.cfg.Direct || slices.Contains(s2.cfg.Args, "--jm-direct") {
+		t.Fatalf("New did not force direct off: direct=%v args=%v", s2.cfg.Direct, s2.cfg.Args)
+	}
+
+	// buildArgs for Direct=true emits --jm-direct and typed flags with zero secret leakage.
+	dirCfg := Config{
+		Args:             []string{"jm-engine", "redis://mac-a@nas.local:6379/1", "--no-usage-report"},
+		Env:              []string{"PATH=/usr/bin"},
+		MetaPassword:     "pw-secret",
+		ObjectKey:        ObjectKey{AccessKey: "ak", SecretKey: "sk-secret"},
+		Direct:           true,
+		ReadOnly:         true,
+		CacheDir:         "/tmp/jm cache dir",
+		CacheSizeMB:      1024,
+		FreeSpaceRatio:   "0.15",
+		BucketOverride:   "http://minio.local:9000/bucket",
+		NoReadCompaction: true,
+		ExtraFlags:       []string{"--demand-first", "--prefetch=8"},
+	}
+	args, err := buildArgs(dirCfg)
+	if err != nil {
+		t.Fatalf("buildArgs(direct) unexpected error: %v", err)
+	}
+	want := []string{
+		"jm-engine", "redis://mac-a@nas.local:6379/1", "--no-usage-report",
+		"--jm-direct", "--cache-dir", "/tmp/jm cache dir", "--cache-size", "1024",
+		"--free-space-ratio", "0.15", "--bucket", "http://minio.local:9000/bucket",
+		"--no-read-compaction", "--read-only", "--demand-first", "--prefetch=8",
+	}
+	if !slices.Equal(args, want) {
+		t.Fatalf("buildArgs(direct) = %v, want %v", args, want)
+	}
+	for _, a := range args {
+		if strings.Contains(a, "pw-secret") || strings.Contains(a, "sk-secret") {
+			t.Fatalf("secret leaked into argv: %q", a)
+		}
+	}
+
+	// Unsafe / malformed direct configs are rejected cleanly.
+	badCases := []struct {
+		name string
+		mod  func(*Config)
+	}{
+		{"wrong subcommand", func(c *Config) { c.Args = []string{"mount", "redis://nas/1"} }},
+		{"missing meta url", func(c *Config) { c.Args = []string{"jm-engine"} }},
+		{"flag as meta url", func(c *Config) { c.Args = []string{"jm-engine", "--evil"} }},
+		{"url password in args", func(c *Config) { c.Args = []string{"jm-engine", "redis://:pw@nas/1"} }},
+		{"secret in args", func(c *Config) { c.Args = []string{"jm-engine", "redis://nas/1", "--subdir=pw-secret"} }},
+		{"jm-direct=false in args", func(c *Config) { c.Args = append(slices.Clone(c.Args), "--jm-direct=false") }},
+		{"flag injection CacheDir", func(c *Config) { c.CacheDir = "--read-only" }},
+		{"nul in CacheDir", func(c *Config) { c.CacheDir = "/tmp/a\x00b" }},
+		{"negative CacheSizeMB", func(c *Config) { c.CacheSizeMB = -5 }},
+		{"bad FreeSpaceRatio text", func(c *Config) { c.FreeSpaceRatio = "abc" }},
+		{"bad FreeSpaceRatio >=1", func(c *Config) { c.FreeSpaceRatio = "1.0" }},
+		{"bad FreeSpaceRatio hex", func(c *Config) { c.FreeSpaceRatio = "0x1p-2" }},
+		{"flag injection Bucket", func(c *Config) { c.BucketOverride = "--evil" }},
+		{"password in Bucket", func(c *Config) { c.BucketOverride = "s3://ak:sk@bucket" }},
+		{"unsupported ExtraFlag", func(c *Config) { c.ExtraFlags = []string{"--eval=bad"} }},
+		{"ExtraFlag overriding jm-direct", func(c *Config) { c.ExtraFlags = []string{"--jm-direct=false"} }},
+		{"ExtraFlag overriding read-only", func(c *Config) { c.ExtraFlags = []string{"--read-only"} }},
+		{"ExtraFlag shell meta", func(c *Config) { c.ExtraFlags = []string{"--prefetch=8;rm"} }},
+		{"ExtraFlag missing value", func(c *Config) { c.ExtraFlags = []string{"--prefetch"} }},
+		{"ExtraFlag positional", func(c *Config) { c.ExtraFlags = []string{"positional"} }},
+	}
+	for _, tc := range badCases {
+		c := dirCfg
+		c.Args = slices.Clone(dirCfg.Args)
+		c.ExtraFlags = slices.Clone(dirCfg.ExtraFlags)
+		tc.mod(&c)
+		if _, err := buildArgs(c); err == nil {
+			t.Errorf("%s: expected buildArgs error, got nil", tc.name)
+		}
+	}
+
+	// StartDirect rejects missing Bin and secret env vars, and launches cleanly with secrets via pipe only.
+	if _, err := StartDirect(dirCfg); err == nil {
+		t.Fatal("StartDirect with empty Bin should fail")
+	}
+	envLeak := fakeConfig("check-secrets", nil)
+	envLeak.Env = append(slices.Clone(envLeak.Env), "META_PASSWORD=pw-secret")
+	if _, err := StartDirect(envLeak); err == nil {
+		t.Fatal("StartDirect with META_PASSWORD in Env should fail")
+	}
+
+	liveCfg := fakeConfig("check-secrets", nil)
+	liveCfg.SocketBase = shortTestSocketBase(t)
+	liveCfg.MetaPassword = "pw-secret"
+	liveCfg.ObjectKey = ObjectKey{AccessKey: "ak", SecretKey: "sk"}
+	liveCfg.CacheDir = t.TempDir()
+	liveCfg.CacheSizeMB = 128
+	liveCfg.BucketOverride = "http://minio.local:9000/b"
+	liveCfg.NoReadCompaction = true
+	ds, err := StartDirect(liveCfg)
+	if err != nil {
+		t.Fatalf("StartDirect: %v", err)
+	}
+	t.Cleanup(func() { ds.Stop() })
+	if !ds.cfg.Direct || !slices.Contains(ds.cfg.Args, "--jm-direct") {
+		t.Fatalf("StartDirect cfg not direct: %+v", ds.cfg)
+	}
+	waitReady(t, ds, 10*time.Second)
 }

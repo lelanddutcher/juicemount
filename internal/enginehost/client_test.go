@@ -755,6 +755,9 @@ func TestClientMetaRoundTripAndCapabilities(t *testing.T) {
 	if got := DefaultClassLimits()[wire.ClassCtl]; got != 16 {
 		t.Fatalf("DefaultClassLimits()[ClassCtl] = %d, want 16", got)
 	}
+	if got := DefaultClassLimits()[wire.ClassBulk]; got != 12 {
+		t.Fatalf("DefaultClassLimits()[ClassBulk] = %d, want 12", got)
+	}
 	ctx := context.Background()
 
 	// Server without MetaBackend -> SupportsMeta is false and ops return ENOSYS.

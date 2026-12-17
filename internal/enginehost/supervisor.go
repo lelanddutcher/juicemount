@@ -6,13 +6,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 )
@@ -33,6 +38,18 @@ type Config struct {
 
 	MetaPassword string    // Redis password: start message only
 	ObjectKey    ObjectKey // object key: start message only
+
+	// Direct enables standalone zero-macFUSE engine-direct mode (--jm-direct).
+	// New and StartShadow always force Direct=false; use StartDirect to launch
+	// a direct helper.
+	Direct           bool
+	ReadOnly         bool     // pass --read-only when Direct is true
+	CacheDir         string   // pass --cache-dir when non-empty and Direct is true
+	CacheSizeMB      int      // pass --cache-size <N> (MiB) when > 0 and Direct is true
+	FreeSpaceRatio   string   // pass --free-space-ratio when non-empty and Direct is true
+	BucketOverride   string   // pass --bucket when non-empty and Direct is true
+	NoReadCompaction bool     // pass --no-read-compaction when Direct is true
+	ExtraFlags       []string // validated "--flag" or "--flag=value" options for Direct mode
 
 	SocketBase string // parent of the private socket folder; "" = DefaultSocketBase()
 	LogPath    string // helper stdout and stderr, appended; "" = discarded
@@ -187,14 +204,207 @@ type Supervisor struct {
 	how       string // how the last child was stopped
 }
 
-// New returns a supervisor; call Start.
+// New returns a supervisor for non-direct mode; call Start.
+// Direct mode is always forced off here so shadow callers cannot launch RW;
+// use StartDirect to launch a standalone direct helper.
 func New(cfg Config) *Supervisor {
+	cfg.Direct = false
+	cfg.Args = stripDirectFlags(cfg.Args)
+	return newSupervisor(cfg)
+}
+
+// StartDirect validates cfg, constructs sanitized direct-mode arguments
+// (including --jm-direct and typed cache/bucket flags), starts the supervised
+// helper, and returns the Supervisor.
+func StartDirect(cfg Config) (*Supervisor, error) {
+	cfg.Direct = true
+	if strings.TrimSpace(cfg.Bin) == "" {
+		return nil, errors.New("engine direct: Bin is required")
+	}
+	args, err := buildArgs(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateEnvNoSecrets(cfg); err != nil {
+		return nil, err
+	}
+	cfg.Args = args
+	s := newSupervisor(cfg)
+	s.Start()
+	return s, nil
+}
+
+func newSupervisor(cfg Config) *Supervisor {
 	cfg.defaults()
 	return &Supervisor{
 		cfg: cfg, status: Status{State: StateIdle},
 		changed: make(chan struct{}), allowWake: make(chan struct{}, 1),
 		stopCh: make(chan struct{}), done: make(chan struct{}),
 	}
+}
+
+var directExtraFlags = map[string]bool{
+	"no-usage-report": true, "no-agent": true, "no-bgjob": true, "demand-first": true,
+	"writeback": true, "cache-partial-only": true, "cache-large-write": true,
+	"sort-dir": true, "fast-statfs": true, "quiet": true, "verbose": true, "no-color": true,
+	"max-deletes": false, "prefetch": false, "buffer-size": false, "max-readahead": false,
+	"max-uploads": false, "small-uploads": false, "get-timeout": false, "put-timeout": false,
+	"io-retries": false, "open-cache": false, "open-cache-limit": false, "heartbeat": false,
+	"upload-limit": false, "download-limit": false, "upload-delay": false, "upload-hours": false,
+	"cache-mode": false, "cache-items": false, "verify-cache-checksum": false,
+	"cache-eviction": false, "cache-scan-interval": false, "cache-expire": false,
+	"atime-mode": false, "skip-dir-nlink": false, "skip-dir-mtime": false,
+	"subdir": false, "umask": false, "backup-meta": false,
+}
+
+func isDirectFlag(arg string) bool {
+	return arg == "--jm-direct" || arg == "-jm-direct" ||
+		strings.HasPrefix(arg, "--jm-direct=") || strings.HasPrefix(arg, "-jm-direct=")
+}
+
+func stripDirectFlags(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if !isDirectFlag(a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func hasControlOrNUL(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r == 0 || r == '\r' || r == '\n' }) >= 0
+}
+
+func hasWhitespaceOrShellMeta(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(";&|$`<>()", r)
+	}) >= 0
+}
+
+func containsSecretOrURLPassword(s string, cfg Config) bool {
+	for _, sec := range []string{cfg.MetaPassword, cfg.ObjectKey.SecretKey} {
+		if sec != "" && strings.Contains(s, sec) {
+			return true
+		}
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.User != nil {
+			if _, hasPass := u.User.Password(); hasPass {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateExtraFlag(f string, cfg Config) error {
+	if !strings.HasPrefix(f, "--") || strings.HasPrefix(f, "---") ||
+		hasControlOrNUL(f) || hasWhitespaceOrShellMeta(f) || containsSecretOrURLPassword(f, cfg) {
+		return fmt.Errorf("engine direct: unsafe extra flag %q", f)
+	}
+	name, val, hasEq := strings.Cut(f[2:], "=")
+	isBool, ok := directExtraFlags[name]
+	if !ok {
+		return fmt.Errorf("engine direct: unsupported extra flag %q", f)
+	}
+	if isBool {
+		if hasEq && val != "true" && val != "false" {
+			return fmt.Errorf("engine direct: invalid boolean extra flag %q", f)
+		}
+		return nil
+	}
+	if !hasEq || val == "" {
+		return fmt.Errorf("engine direct: extra flag %q must use --flag=value", f)
+	}
+	return nil
+}
+
+func validateEnvNoSecrets(cfg Config) error {
+	for _, kv := range cfg.Env {
+		k, v, _ := strings.Cut(kv, "=")
+		switch k {
+		case "META_PASSWORD", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY":
+			return fmt.Errorf("engine direct: secret env var %s must go via start pipe only", k)
+		}
+		if containsSecretOrURLPassword(v, cfg) {
+			return fmt.Errorf("engine direct: env var %s leaks secret", k)
+		}
+	}
+	return nil
+}
+
+// buildArgs returns sanitized child argv for cfg. When cfg.Direct is false,
+// --jm-direct flags are stripped; when true, --jm-direct and validated typed
+// cache/bucket/read-only flags are appended with no secret leakage.
+func buildArgs(cfg Config) ([]string, error) {
+	if !cfg.Direct {
+		return stripDirectFlags(cfg.Args), nil
+	}
+	if len(cfg.Args) < 2 || cfg.Args[0] != "jm-engine" || cfg.Args[1] == "" || strings.HasPrefix(cfg.Args[1], "-") {
+		return nil, errors.New("engine direct: Args must start with \"jm-engine\", <META-URL>")
+	}
+	out := make([]string, 0, len(cfg.Args)+10+len(cfg.ExtraFlags))
+	for _, a := range cfg.Args {
+		if hasControlOrNUL(a) || containsSecretOrURLPassword(a, cfg) {
+			return nil, errors.New("engine direct: unsafe or secret-bearing argument in Args")
+		}
+		if isDirectFlag(a) {
+			if strings.HasSuffix(a, "=false") {
+				return nil, errors.New("engine direct: Args cannot disable --jm-direct")
+			}
+			continue
+		}
+		out = append(out, a)
+	}
+	out = append(out, "--jm-direct")
+	if cfg.CacheDir != "" {
+		if hasControlOrNUL(cfg.CacheDir) || strings.HasPrefix(cfg.CacheDir, "-") {
+			return nil, fmt.Errorf("engine direct: invalid CacheDir %q", cfg.CacheDir)
+		}
+		for _, seg := range strings.Split(cfg.CacheDir, string(os.PathListSeparator)) {
+			if seg == "" || strings.HasPrefix(seg, "-") {
+				return nil, fmt.Errorf("engine direct: invalid CacheDir %q", cfg.CacheDir)
+			}
+		}
+		out = append(out, "--cache-dir", cfg.CacheDir)
+	}
+	if cfg.CacheSizeMB < 0 {
+		return nil, fmt.Errorf("engine direct: negative CacheSizeMB %d", cfg.CacheSizeMB)
+	}
+	if cfg.CacheSizeMB > 0 {
+		out = append(out, "--cache-size", strconv.Itoa(cfg.CacheSizeMB))
+	}
+	if cfg.FreeSpaceRatio != "" {
+		if hasControlOrNUL(cfg.FreeSpaceRatio) || hasWhitespaceOrShellMeta(cfg.FreeSpaceRatio) || strings.HasPrefix(cfg.FreeSpaceRatio, "-") {
+			return nil, fmt.Errorf("engine direct: invalid FreeSpaceRatio %q", cfg.FreeSpaceRatio)
+		}
+		r, err := strconv.ParseFloat(cfg.FreeSpaceRatio, 64)
+		if err != nil || math.IsNaN(r) || math.IsInf(r, 0) || r < 0 || r >= 1 || strings.ContainsAny(cfg.FreeSpaceRatio, "xXpP_") {
+			return nil, fmt.Errorf("engine direct: FreeSpaceRatio %q must be in [0, 1)", cfg.FreeSpaceRatio)
+		}
+		out = append(out, "--free-space-ratio", cfg.FreeSpaceRatio)
+	}
+	if cfg.BucketOverride != "" {
+		if hasControlOrNUL(cfg.BucketOverride) || hasWhitespaceOrShellMeta(cfg.BucketOverride) ||
+			strings.HasPrefix(cfg.BucketOverride, "-") || containsSecretOrURLPassword(cfg.BucketOverride, cfg) {
+			return nil, fmt.Errorf("engine direct: invalid BucketOverride %q", cfg.BucketOverride)
+		}
+		out = append(out, "--bucket", cfg.BucketOverride)
+	}
+	if cfg.NoReadCompaction {
+		out = append(out, "--no-read-compaction")
+	}
+	if cfg.ReadOnly {
+		out = append(out, "--read-only")
+	}
+	for _, f := range cfg.ExtraFlags {
+		if err := validateExtraFlag(f, cfg); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, nil
 }
 
 // NotifyAllowed wakes the supervisor immediately if it is paused waiting for
