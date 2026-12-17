@@ -100,9 +100,13 @@ Honest list. This is a self-hosted system, and there is a server side.
 
 ### 1. Server
 
-Run one command as root on the NAS (TrueNAS: **System → Shell**, through `sudo`), or on any Linux host with Docker Compose v2. Add `--dry-run` first to run every check and change nothing:
+Run one command as root on the NAS (TrueNAS: **System → Shell**, through `sudo`), or on any Linux host with Docker Compose v2. Do a dry run first: it runs every check and changes nothing. Options after `bash -s --` reach the script:
 
 ```sh
+# dry run: checks only, changes nothing
+curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash -s -- --dry-run
+
+# install
 curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash
 ```
 

@@ -11,7 +11,7 @@ store for file data, an authenticated Redis proxy, and the Manager web UI). The 
 signed menu-bar app that serves a local NFS mount.
 
 This file is the whole workflow. Follow it in order. Every command and flag below was checked
-against the repository at `main` (`dee6fad2`). If a command fails in a way this file does not
+against the repository at `main` (`c3b42bab`, which includes `--upgrade`). If a command fails in a way this file does not
 cover, stop and tell the human. Do not improvise around a safety check.
 
 ## Facts to keep straight
@@ -69,7 +69,7 @@ Ask these together, in one message. Use the answers for every later step.
 | 4 | Is there existing media to import? Which folders? | Each becomes a read-only `--import <folder>`. |
 | 5 | Per-Mac object keys and bucket versioning: setup turns both on for a new install. Is there free space for 8 days of deleted chunks, and is that acceptable? (Versioning is active only with `main`'s compose, see 1.3.) | Versioning cannot be switched off later, only suspended. |
 | 6 | Mac: Apple Silicon or Intel, macOS version, is macFUSE installed? Which volume name (default `zpool`, mount `/Volumes/zpool`)? | Needs macOS 26+. Same name on every Mac if projects use absolute paths. |
-| 7 | What time zone is the team in? | The Manager runs schedules in UTC unless `TZ` is set in `.env`. |
+| 7 | What time zone is the team in? | The Manager runs schedules in UTC. `TZ` in `.env` changes that only with `main`'s compose (see 1.3). |
 | 8 | Do backups of the NAS exist? | Rule 4. |
 
 On a Mac, also check, without asking: `sw_vers -productVersion`, `uname -m`,
@@ -92,7 +92,8 @@ Add the options from step 0: `--pool NAME` (ZFS) or `--dir PATH` (folder), `--im
 `--pool` and `--dir` are exclusive. `--dir` may not be a system folder or a pool root.
 
 Expect: a plan listing storage, the release (`0.5.1`, with its commit), the generated secrets
-location, ports `30151 30152 30179 127.0.0.1:30180 30190`, and the last line
+location, ports `30151/tcp 30152/tcp 30179/tcp 127.0.0.1:30180/tcp 30190/tcp` (the script prints the
+`/tcp` suffixes), and the last line
 `Dry run: every check passed; nothing was changed.`
 
 If it refuses, read the message. It says what to do. Typical causes: Docker not running, a port in
@@ -108,7 +109,8 @@ curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/serve
 
 `--yes` is required without a terminal. Sending stdout to `/dev/null` keeps the Manager sign-in key
 out of the agent's transcript (the script prints the URL and key only on stdout; progress and errors
-go to stderr). The Manager URL is `http://<host>:30190`.
+go to stderr). The Manager URL is `http://<host>:30190`. Success is exit code `0`, with
+`Waiting for the Manager...` on stderr. Keep the redirect on every run, including re-runs and `--upgrade`.
 
 What the script does, in order:
 
@@ -139,7 +141,8 @@ upgrades; that takes `--upgrade` (step 3.1).
 | Metadata dump job | `--backup-meta 3600` (hourly; JuiceFS skips it above 1,000,000 inodes) | `--backup-meta 6h` (never skipped) |
 | MinIO console `:30152` | published on all addresses | loopback only (`127.0.0.1:30152`; `ssh -L 30152:127.0.0.1:30152 <nas>`, or `JM_MINIO_CONSOLE_BIND`) |
 | Bucket versioning (`JM_OBJ_VERSIONING=on`, 8-day noncurrent expiry) | written to `.env`, no effect (compose does not read it) | active |
-| Manager Overview "Data safety" card (age of the newest metadata dump) | not confirmed for 0.5.1 | present (see `server/RESTORE.md`) |
+| Manager time zone (`TZ` in `.env`) | no effect (the 0.5.1 Manager compose has no `TZ`; schedules stay in UTC) | active (`TZ: "${TZ:-}"` on `juicemount-manager`) |
+| Manager Overview "Data safety" card (age of the newest metadata dump) | absent | present (see `server/RESTORE.md`) |
 
 The installer script itself always comes from `main`, so its `--upgrade` mode exists today (step 3.1) even though
 the compose it installs is the release's.
@@ -163,7 +166,8 @@ sudo <data>/compose/jm-compose ps
 ```
 
 `jm-compose` runs `docker compose` for this install with exactly its files. Expect `redis`,
-`respproxy`, `minio`, `juicefs`, `juicemount-manager` and `juicefarm` running or healthy, and the one-shot
+`respproxy`, `minio`, `minio-keyd`, `juicefs`, `juicemount-manager` and `juicefarm` running or healthy
+(`minio-keyd` starts because a new install sets `COMPOSE_PROFILES=per-mac`), and the one-shot
 services `juicefs-init` and `minio-keys` exited with code 0. If `juicefs-init` failed, the script prints
 its exit code and meaning.
 
@@ -172,8 +176,10 @@ Then:
 - Ask the human to open `http://<host>:30190` and sign in with the key, which they can read from
   `<data>/compose/.env` (`JM_ADMIN_KEY`). Do not read it yourself.
 - Backups: `.env` must be copied off the NAS with the data (`server/RESTORE.md`, "What else to back up").
-- Time zone: add `TZ=<IANA zone>` to `<data>/compose/.env` and recreate the Manager only if the human
-  gave one in step 0.7. On TrueNAS, exclude `<pool>/juicemount/bucket` from recursive snapshot tasks.
+- Time zone: only with `main`'s compose (1.3). A 0.5.1 install ignores `TZ`: tell the human its schedules
+  (Backups, Maintenance, the weekly compact Sunday 03:00) run in UTC. With `main`'s compose, add
+  `TZ=<IANA zone>` to `<data>/compose/.env` and recreate the Manager, if the human gave a zone in step 0.7.
+- On TrueNAS, exclude `<pool>/juicemount/bucket` from recursive snapshot tasks.
 - Optional (ask first): BBR, Link, migration. See `server/INSTALL-TrueNAS.md`.
 
 ## Step 2: Mac client install and enrollment
@@ -205,15 +211,25 @@ spctl -a -vv -t install JuiceMount.app                      # expect: accepted, 
 xcrun stapler validate JuiceMount.app                       # expect: The validate action worked!
 ```
 
-Stop if any check fails. Then check for a running copy and pending uploads (rule 7), and move the app:
+Stop if any check fails. Then check for a running copy and pending uploads (rule 7):
 
 ```sh
-pgrep -fl JuiceMount          # a running copy means: Stop and Quit it first, through the app
-mv JuiceMount.app /Applications/
+pgrep -fil juicemount         # any hit (the app, juicemount-service, juicefs, probes): Stop and Quit through the app first
 ```
 
-Replacing an existing install: follow `docs/release-0.5.md`, "Upgrading an existing install". Keep the old
-bundle. Never delete the local spool, `~/.juicemount` or the pending-upload records.
+**Fresh install only** (nothing at `/Applications/JuiceMount.app`). The guard stops `mv` from nesting the new
+app inside an existing bundle:
+
+```sh
+[ ! -e /Applications/JuiceMount.app ] && mv JuiceMount.app /Applications/ || echo "JuiceMount.app already exists: use the upgrade path below"
+```
+
+**Replacing an existing install:** do not `mv`. Check pending uploads first (`curl -s http://127.0.0.1:11050/spool`),
+Stop and Quit through the app, then from a repository checkout run
+`scripts/install.sh --source "$HOME/jm-download/JuiceMount.app"`. It verifies a staged copy, keeps the previous
+bundle, refuses while any JuiceMount process runs, and never quits or kills anything. Details:
+`docs/release-0.5.md`, "Upgrading an existing install". Never delete the local spool, `~/.juicemount` or the
+pending-upload records.
 
 An app built from source with an ad-hoc signature cannot Start a mount: the eject helper accepts only a
 JuiceMount Developer ID identity. Do not suggest a source build for setup.
@@ -326,8 +342,10 @@ Procedure for an upgrade request:
 
    Expect `Dry run: every check passed; nothing was changed.` and a line `Release: <current> -> <target>`.
 5. With the human's yes, run the same command without `--dry-run` (add `--yes` when there is no terminal, and
-   send stdout to `/dev/null` as in 1.2). Expect the Manager URL and key lines on success, or
-   `rolling back` messages on failure. Report which, and the snapshot path if rollback failed.
+   keep stdout redirected to `/dev/null` as in 1.2: the `Manager URL:` and `Sign-in key:` lines go to stdout
+   and must not appear in the transcript). Success is exit code `0`, with `Waiting for the Manager...` on
+   stderr. Failure is a non-zero exit with `rolling back` messages on stderr. Report which, and the
+   snapshot path if rollback failed.
 6. Verify as in 1.4, then re-read 1.3: an upgrade to a release that includes the `main` changes is what moves
    an install from the left column to the right.
 
