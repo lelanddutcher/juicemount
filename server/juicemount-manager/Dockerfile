@@ -84,10 +84,16 @@ RUN command -v curl >/dev/null \
     && printf '%s\n' "$curl_caps" \
     && printf '%s\n' "$curl_caps" | grep -Eq '^Protocols:.*[[:space:]]https([[:space:]]|$)' \
     && printf '%s\n' "$curl_caps" | grep -Eq '^Features:.*[[:space:]]SSL([[:space:]]|$)'
-RUN case "$TARGETARCH" in amd64|arm64) ;; *) echo "unsupported Headscale architecture: $TARGETARCH" >&2; exit 1 ;; esac \
+RUN case "$TARGETARCH" in \
+      amd64) sum=8dc183758024ed7095cf610fedea0790233613c71353bc8be2715d82ba29b92c ;; \
+      arm64) sum=ecf0099f9aa1efb56e7c74718342a493f7d44a840626a2877ca526e675040f4e ;; \
+      *) echo "unsupported Headscale architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
     && curl -q -fsSL --cacert /etc/ssl/certs/ca-certificates.crt \
       https://github.com/juanfont/headscale/releases/download/v0.29.3/headscale_0.29.3_linux_${TARGETARCH} \
-      -o /usr/local/bin/headscale && chmod +x /usr/local/bin/headscale
+      -o /usr/local/bin/headscale \
+    && echo "$sum  /usr/local/bin/headscale" | sha256sum -c - \
+    && chmod +x /usr/local/bin/headscale
 
 COPY --from=builder /out/juicemount-manager /usr/local/bin/juicemount-manager
 COPY --from=builder /out/juicefs /usr/local/bin/juicefs

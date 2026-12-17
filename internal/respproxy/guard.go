@@ -353,12 +353,9 @@ func needsGate(c Command) bool {
 
 func deny(r Reason, detail string) *Denial { return &Denial{Reason: r, Detail: detail} }
 
-// serverPrincipal: the farm and manager run farmqueue's Lua scripts, which
-// write the juicefarm: keyspace with keys built inside the body. The proxy
-// does not parse bodies, so these principals are TRUSTED for scripts: any
-// script they send is forwarded unexamined (full access). Every other
-// principal may run only AllowedScripts.
-func serverPrincipal(p Principal) bool {
+// farmScriptPrincipal reports whether p may run/load pinned farm-queue Lua
+// scripts (AllowedFarmScripts). Arbitrary unpinned Lua is admin-only.
+func farmScriptPrincipal(p Principal) bool {
 	return p.Kind == KindFarm || p.Kind == KindManager || p.Kind == KindAdmin
 }
 
@@ -605,8 +602,19 @@ func (g *Guard) Check(p Principal, u *Unit) (*Denial, []guardEffect) {
 			}
 			continue
 		case ClassScript:
-			if !serverPrincipal(p) {
+			if admin {
+				continue
+			}
+			if c.Info.FarmScript == "" || !farmScriptPrincipal(p) {
 				return deny(ReasonAdminOnly, name+": script not on the allow-list"), nil
+			}
+			// Pinned farm-queue scripts operate only on the farm keyspace;
+			// refuse any non-farm KEYS argument so a pinned script cannot be
+			// pointed at JuiceFS, session, or proxy/lease keys.
+			for j, k := range c.Info.Keys {
+				if k.Group != "farm" {
+					return deny(ReasonAdminOnly, name+": farm script key "+c.Info.Raw[j]+" outside farm keyspace"), nil
+				}
 			}
 			continue
 		case ClassLocal:

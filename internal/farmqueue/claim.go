@@ -2020,7 +2020,8 @@ local sourceRaw = redis.call('HGET', KEYS[1], 'custody_raw')
 local processingRaw = redis.call('HGET', KEYS[1], 'custody_processing_raw')
 local generation = tonumber(redis.call('HGET', KEYS[1], 'claim_generation') or '')
 if not owner or owner == '' or not source or not sourceRaw or not processingRaw or
-   not generation or generation < 1 or math.floor(generation) ~= generation then
+   not generation or generation < 1 or math.floor(generation) ~= generation or
+   string.sub(source, 1, 25) ~= 'juicefarm:queue:watch-v2:' or #source <= 25 then
   return redis.error_reply('invalid tracked transfer metadata')
 end
 local processing = 'juicefarm:watch:v2:processing:' .. owner

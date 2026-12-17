@@ -120,9 +120,14 @@ type Proxy struct {
 	// inodeOwners is Guard.inodes; inodeMark caches InodeMarkKey once read
 	// (it is set once and never changes).
 	inodeOwners *redisRanges
-	inodeMarkMu sync.Mutex
-	inodeMarkV  uint64
-	inodeMarkOK bool
+	inodeMarkMu    sync.Mutex
+	inodeMarkV     uint64
+	inodeMarkOK    bool
+	crashFenceMu   sync.Mutex
+	fencedRunID    string      // last Redis run_id durably recorded in VolumeDB
+	fenceCheckedAt time.Time   // last successful crash-fence INFO check
+	fenceDirty     atomic.Bool // set on upstream transport failure; triggers re-check
+	fenceBlocked   atomic.Bool // set when live run_id fencing failed; blocks ID allocs
 
 	mu           sync.Mutex
 	preAuth      map[string]*ipGate // client IP -> unauthenticated connections
@@ -208,7 +213,7 @@ func New(cfg Config) (*Proxy, error) {
 		stop:      make(chan struct{}),
 		closeDone: make(chan struct{}),
 	}
-	p.side = &SidePool{dial: p.dialUpstream, max: 8}
+	p.side = &SidePool{dial: p.dialUpstream, max: 8, onTransportErr: p.markCrashFenceDirty}
 	p.Guard = NewGuard(&redisSessions{p: p, cache: map[uint64]string{}}, sideChunks{p})
 	p.Guard.slices = &redisSlices{redisRanges: redisRanges{p: p, key: SliceOwnersKey}}
 	p.inodeOwners = &redisRanges{p: p, key: InodeOwnersKey}
@@ -298,6 +303,9 @@ func (p *Proxy) Start() error {
 		p.bgwg.Add(1)
 		go p.renewLoop()
 	}
+	if !p.fenced() {
+		_ = p.checkCrashFence()
+	}
 	p.bgwg.Add(1)
 	go func() {
 		defer p.bgwg.Done()
@@ -309,6 +317,9 @@ func (p *Proxy) Start() error {
 				return
 			case <-t.C:
 				p.pollMode()
+				if !p.fenced() {
+					_ = p.checkCrashFence()
+				}
 			}
 		}
 	}()
@@ -817,7 +828,14 @@ func (c *conn) preAuth() bool {
 func (c *conn) startUpstream() error {
 	up, ur, err := c.p.dialUpstream()
 	if err != nil {
+		c.p.markCrashFenceDirty()
 		return err
+	}
+	// Verify the crash fence synchronously on new upstream dials (coalesced
+	// across concurrent dials) so a mid-run Redis restart is fenced before
+	// the new connection's first command executes.
+	if !c.revoked.Load() {
+		c.p.checkCrashFenceOnDial()
 	}
 	c.p.track(up, true)
 	c.transportMu.Lock()
@@ -930,6 +948,9 @@ func (c *conn) writeNoSlot(args [][]byte) error {
 func (c *conn) replyLoop() {
 	for {
 		if err := c.frame(); err != nil {
+			if !c.p.closed.Load() && !errors.Is(err, net.ErrClosed) {
+				c.p.markCrashFenceDirty()
+			}
 			if !isClosed(err) {
 				c.p.Stats.protoErrors.Add(1)
 				c.p.Logf("respproxy: conn %d: %v", c.id, err)
@@ -1484,6 +1505,12 @@ func (c *conn) gateBare(args [][]byte, info Command) error {
 	u := c.newUnit(UnitBare, cmds)
 	d, v, effects := c.decide(u)
 	done := v.Done
+	if d == nil && allocatesIDCounter(u) {
+		if err := c.p.ensureCrashFenceForAlloc(); err != nil {
+			d = &Denial{Reason: ReasonProxyFenced, Detail: "crash fence not established: " + err.Error()}
+			c.p.Stats.recordDecision(DecDeny, d, *c.principal, u)
+		}
+	}
 	if d == nil {
 		if done, d = c.auditStart(u, v.Done); d != nil {
 			c.p.Stats.recordDecision(DecDeny, d, *c.principal, u)
@@ -1608,6 +1635,12 @@ func (c *conn) exec() error {
 		d, v, effects = c.decide(u)
 	}
 	done := v.Done
+	if d == nil && allocatesIDCounter(u) {
+		if err := c.p.ensureCrashFenceForAlloc(); err != nil {
+			d = &Denial{Reason: ReasonProxyFenced, Detail: "crash fence not established: " + err.Error()}
+			c.p.Stats.recordDecision(DecDeny, d, *c.principal, u)
+		}
+	}
 	if d == nil {
 		if done, d = c.auditStart(u, v.Done); d != nil {
 			c.p.Stats.recordDecision(DecDeny, d, *c.principal, u)
@@ -2189,8 +2222,9 @@ func (s sideChunks) ChunkElems(db int, key string) ([][]byte, error) {
 // connections for side reads and proxy bookkeeping. It never shares a
 // connection with a client.
 type SidePool struct {
-	dial func() (net.Conn, *bufio.Reader, error)
-	max  int
+	dial           func() (net.Conn, *bufio.Reader, error)
+	max            int
+	onTransportErr func()
 
 	mu     sync.Mutex
 	idle   []*sideConn
@@ -2204,19 +2238,30 @@ type sideConn struct {
 	db int
 }
 
-func (sp *SidePool) get() (*sideConn, error) {
+func (sp *SidePool) get() (*sideConn, bool, error) {
 	sp.mu.Lock()
 	if sp.closed {
 		sp.mu.Unlock()
-		return nil, errors.New("respproxy: side pool closed")
+		return nil, false, errors.New("respproxy: side pool closed")
 	}
 	if n := len(sp.idle); n > 0 {
 		sc := sp.idle[n-1]
 		sp.idle = sp.idle[:n-1]
 		sp.mu.Unlock()
-		return sc, nil
+		return sc, true, nil
 	}
 	sp.mu.Unlock()
+	sc, err := sp.dialFresh()
+	return sc, false, err
+}
+
+func (sp *SidePool) dialFresh() (*sideConn, error) {
+	sp.mu.Lock()
+	closed := sp.closed
+	sp.mu.Unlock()
+	if closed {
+		return nil, errors.New("respproxy: side pool closed")
+	}
 	c, r, err := sp.dial()
 	if err != nil {
 		return nil, err
@@ -2227,6 +2272,16 @@ func (sp *SidePool) get() (*sideConn, error) {
 		return nil, err
 	}
 	return sc, nil
+}
+
+func (sp *SidePool) drainIdle() {
+	sp.mu.Lock()
+	idle := sp.idle
+	sp.idle = nil
+	sp.mu.Unlock()
+	for _, sc := range idle {
+		sc.c.Close()
+	}
 }
 
 func (sp *SidePool) put(sc *sideConn) {
@@ -2257,27 +2312,57 @@ func (sc *sideConn) roundTrip(args [][]byte, out *Value) error {
 	return nil
 }
 
-// Do runs one command on DB db and returns its reply. A Redis error reply is
-// returned as a Value (check Value.Err); err is a transport failure.
-func (sp *SidePool) Do(db int, args ...[]byte) (Value, error) {
-	sc, err := sp.get()
-	if err != nil {
-		return Value{}, err
-	}
+func (sp *SidePool) doOn(sc *sideConn, db int, args [][]byte) (Value, bool, error) {
 	if sc.db != db {
 		var v Value
-		if err := sc.roundTrip(strArgs("SELECT", strconv.Itoa(db)), &v); err != nil || v.Err() != nil {
-			sc.c.Close()
-			if err == nil {
-				err = v.Err()
-			}
-			return Value{}, err
+		if err := sc.roundTrip(strArgs("SELECT", strconv.Itoa(db)), &v); err != nil {
+			return Value{}, true, err
+		}
+		if rerr := v.Err(); rerr != nil {
+			return Value{}, false, rerr
 		}
 		sc.db = db
 	}
 	var v Value
 	if err := sc.roundTrip(args, &v); err != nil {
+		return Value{}, true, err
+	}
+	return v, false, nil
+}
+
+// Do runs one command on DB db and returns its reply. A Redis error reply is
+// returned as a Value (check Value.Err); err is a transport failure. If an
+// idle pooled socket fails with a transport error (e.g. after Redis restarts),
+// stale idle sockets are discarded and the command is retried once on a fresh
+// dial.
+func (sp *SidePool) Do(db int, args ...[]byte) (Value, error) {
+	sc, fromIdle, err := sp.get()
+	if err != nil {
+		return Value{}, err
+	}
+	v, transportErr, err := sp.doOn(sc, db, args)
+	if err == nil {
+		sp.put(sc)
+		return v, nil
+	}
+	sc.c.Close()
+	if transportErr && sp.onTransportErr != nil {
+		sp.onTransportErr()
+	}
+	if !transportErr || !fromIdle {
+		return Value{}, err
+	}
+	sp.drainIdle()
+	sc, err = sp.dialFresh()
+	if err != nil {
+		return Value{}, err
+	}
+	v, transportErr, err = sp.doOn(sc, db, args)
+	if err != nil {
 		sc.c.Close()
+		if transportErr && sp.onTransportErr != nil {
+			sp.onTransportErr()
+		}
 		return Value{}, err
 	}
 	sp.put(sc)
