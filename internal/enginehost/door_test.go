@@ -103,7 +103,7 @@ func startDoorMount(t *testing.T, d *Door, mode string) *doorMount {
 		t.Fatalf("start: %v", err)
 	}
 	m := &doorMount{launch: l, cmd: cmd, done: make(chan struct{})}
-	go func() { _ = cmd.Wait(); close(m.done); l.MountExited() }()
+	go func() { _ = cmd.Wait(); l.MountExited(); close(m.done) }()
 	t.Cleanup(func() { _ = cmd.Process.Kill(); <-m.done })
 	return m
 }
@@ -237,8 +237,10 @@ func TestDoorLifecycleRemountAndTeardown(t *testing.T) {
 	if len(seen) != 4 || seen[0] != e1 || seen[1] != 0 || seen[2] != e2 || seen[3] != 0 {
 		t.Fatalf("epoch changes = %v, want [%d 0 %d 0]", seen, e1, e2)
 	}
+	ev.waitFor(t, EventReady, 2, 3*time.Second)
+	ev.waitFor(t, EventExit, 1, 3*time.Second)
 	if ev.count(EventReady) != 2 || ev.count(EventExit) < 1 {
-		t.Fatalf("events: %+v", ev.events)
+		t.Fatalf("events: %+v", ev.snapshot())
 	}
 }
 
@@ -606,7 +608,7 @@ func TestDoorDynamicExtraFilesOffset(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done); l.MountExited() }()
+	go func() { _ = cmd.Wait(); l.MountExited(); close(done) }()
 	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
 
 	if cmd.ExtraFiles[0] != pr || len(cmd.ExtraFiles) != 3 {
@@ -617,4 +619,10 @@ func TestDoorDynamicExtraFilesOffset(t *testing.T) {
 	}
 	waitDoor(t, d)
 	readThroughDoor(t, d.Client(), 9)
+}
+
+func (r *recorder) snapshot() []Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]Event(nil), r.events...)
 }
