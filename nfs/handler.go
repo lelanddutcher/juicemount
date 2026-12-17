@@ -6274,6 +6274,14 @@ func openReadLease(reads *readHandlePool, ref NodeRef, fusePath string) (*readHa
 	return l, err
 }
 
+func unwrapFuseHandle(h ReadHandle) *fuseReadHandle {
+	if eh, ok := h.(epochHandle); ok {
+		h = eh.ReadHandle
+	}
+	fh, _ := h.(*fuseReadHandle)
+	return fh
+}
+
 // handleReadAt is one pread of h with no bound of its own. A FUSE handle reads
 // its descriptor directly: the caller's bounded call holds the data gate, the
 // clock and a private buffer, which the handle's own ReadAt would nest.
@@ -6281,7 +6289,7 @@ func handleReadAt(h ReadHandle, p []byte, off int64) (int, error) {
 	if h == nil {
 		return 0, os.ErrClosed
 	}
-	if fh, ok := h.(*fuseReadHandle); ok {
+	if fh := unwrapFuseHandle(h); fh != nil {
 		return fh.f.ReadAt(p, off)
 	}
 	return h.ReadAt(context.Background(), p, off)
@@ -6289,11 +6297,11 @@ func handleReadAt(h ReadHandle, p []byte, off int64) (int, error) {
 
 // handleLabel names h in read timelines.
 func handleLabel(h ReadHandle) string {
-	switch h := h.(type) {
-	case nil:
+	if h == nil {
 		return ""
-	case *fuseReadHandle:
-		return h.f.Name()
+	}
+	if fh := unwrapFuseHandle(h); fh != nil {
+		return fh.f.Name()
 	}
 	return fmt.Sprintf("ino:%d", h.Ino())
 }
@@ -6325,7 +6333,7 @@ func leaseStat(src metrics.FUSESource, l *readHandleLease, bound time.Duration) 
 	if h == nil {
 		return nil, os.ErrClosed
 	}
-	if fh, ok := h.(*fuseReadHandle); ok {
+	if fh := unwrapFuseHandle(h); fh != nil {
 		rl := l.Retain() // held until a timed-out fstat returns
 		if rl == nil {
 			return nil, os.ErrClosed
@@ -6663,16 +6671,60 @@ var cacheReaderServeEnabled = os.Getenv("JM_ENABLE_CACHE_READER") != "0"
 // size-revalidation + invalidation-on-content-change.
 var memBufServeEnabled = os.Getenv("JM_ENABLE_MEMBUF_SERVE") == "1"
 
-// coldSubreadDur is the wall-clock threshold that classifies a Priority-3 FUSE
-// subread as COLD (a real backend/MinIO GET over the link) vs WARM (an SSD
-// block-cache hit). It MIRRORS internal/netprofile.minThroughputDur (3ms) — the
-// SAME discriminator ObserveThroughput uses to decide whether a read sample
-// reflects the wire or the SSD cache. Reusing that threshold keeps the
-// read_cold_subread / read_warm_subread counters consistent with the link
-// estimator, and — crucially (QA-35) — the signal is the read's OWN measured
-// duration (already captured as readStart for ObserveThroughput), so classifying
-// it adds NO syscall and NO lock, just one atomic increment.
+// coldSubreadDur is the baseline 256 KiB wall-clock threshold that classifies
+// a Priority-3 FUSE subread as COLD vs WARM. coldSubreadDurFor scales
+// monotonically from 3 ms (<= 256 KiB) to 12 ms (>= 1 MiB), matching
+// ObserveThroughput's subread filter without dropping above 1 MiB.
 const coldSubreadDur = 3 * time.Millisecond
+
+func coldSubreadDurFor(bytes int) time.Duration {
+	const (
+		baseBytes = 256 * 1024
+		maxBytes  = 1 << 20
+	)
+	if bytes <= baseBytes {
+		return coldSubreadDur
+	}
+	if bytes >= maxBytes {
+		bytes = maxBytes
+	}
+	return coldSubreadDur * time.Duration(bytes) / baseBytes
+}
+
+var (
+	_ nfslib.SubreadSizer = (*cachedFile)(nil)
+	_ nfslib.SubreadSizer = (*spoolReadFile)(nil)
+)
+
+const fastSubreadSize = 1 << 20
+
+// SubreadSize implements internal/nfs.SubreadSizer on *cachedFile. It raises
+// the per-subread cap to 1 MiB only for guaranteed-local proofs/owned-pin
+// reads (or ClassFast with a non-FUSE engine); cold or unverified remote reads
+// return 0 so effectiveSubreadSize applies ClassFast (1 MiB) vs WAN/Medium
+// (256 KiB) slicing cleanly.
+func (f *cachedFile) SubreadSize(offset int64) int {
+	if f == nil {
+		return 0
+	}
+	if f.snapshotProof != nil || f.sidecarProof != nil || f.pinGeneration != "" {
+		return fastSubreadSize
+	}
+	if f.handler != nil && f.handler.engine != nil && !f.handler.engine.Caps().UsesFUSE &&
+		netprofile.Default().Class() == netprofile.ClassFast {
+		return fastSubreadSize
+	}
+	return 0
+}
+
+// SubreadSize implements internal/nfs.SubreadSizer on *spoolReadFile. Active
+// spool reads are served from local SSD, so they always use 1 MiB subreads.
+func (f *spoolReadFile) SubreadSize(int64) int {
+	if f == nil {
+		return 0
+	}
+	return fastSubreadSize
+}
 
 // IncompleteAt implements internal/nfs.incompleteReader so onRead's size-clamp
 // branch (nfs_onread.go, the off >= size case) can tell "genuine EOF" from "the
@@ -6871,7 +6923,7 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 				trace.FinalRoute = "memory_buffer"
 			}
 			if f.readahead != nil {
-				f.readahead.OnRead(f.inode, off, n, f.name)
+				f.readahead.OnReadSized(f.inode, off, n, f.name, f.fileSize)
 			}
 			metrics.Default().AddBytesRead(int64(n))
 			// [JM6] Surface EOF when the buffered file ran out under us.
@@ -7012,7 +7064,7 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 		if bn > 0 {
 			copy(p, tmp[:bn])
 			if f.readahead != nil {
-				f.readahead.OnRead(f.inode, off, bn, f.name)
+				f.readahead.OnReadSized(f.inode, off, bn, f.name, f.fileSize)
 			}
 			metrics.Default().AddBytesRead(int64(bn))
 		}
@@ -7139,18 +7191,18 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 		err = nil
 	}
 	if n > 0 && f.readahead != nil {
-		f.readahead.OnRead(f.inode, off, n, f.name)
+		f.readahead.OnReadSized(f.inode, off, n, f.name, f.fileSize)
 	}
 	if n > 0 {
 		metrics.Default().AddBytesRead(int64(n))
 		elapsed := time.Since(readStart)
 		// WAVE 0 (RC-1/RC-3 grader): split this Priority-3 FUSE subread into
 		// cold (real backend/MinIO GET over the link) vs warm (local SSD block
-		// cache) using the read's OWN measured duration — the SAME >=3ms
+		// cache) using the read's OWN measured duration — the SAME size-scaled
 		// discriminator ObserveThroughput uses below. No new syscall: elapsed is
 		// already measured for the link estimator. The cold ratio is the grader
 		// for whether preview READs hit MinIO or the local SSD cache.
-		if elapsed >= coldSubreadDur {
+		if elapsed >= coldSubreadDurFor(n) {
 			metrics.Default().IncReadColdSubread()
 		} else {
 			metrics.Default().IncReadWarmSubread()
@@ -7248,7 +7300,7 @@ func (f *cachedFile) readVerifiedSSD(p []byte, off int64, trace *cachedReadTrace
 		// alternating cache hits and cold blocks reset the WAN detector and
 		// serialize every miss across the Link.
 		if f.readahead != nil {
-			f.readahead.OnRead(f.inode, off, n, f.name)
+			f.readahead.OnReadSized(f.inode, off, n, f.name, f.fileSize)
 		}
 		metrics.Default().AddBytesRead(int64(n))
 		return n, nil, true

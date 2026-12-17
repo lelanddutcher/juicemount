@@ -22,9 +22,35 @@ import (
 //
 // These target Apple /sbin/mount_nfs (used by internal/nfscustody); Linux
 // remote labs run jm5 with --no-mount and talk to the NFS TCP port directly.
-// JM_NFS_ACREG="min,max", JM_NFS_ACDIR="min,max", and JM_NFS_LEGACY_ACTIMEO=1
-// preserve bridge's field overrides.
+// JM_NFS_ACREG="min,max", JM_NFS_ACDIR="min,max", JM_NFS_LEGACY_ACTIMEO=1, and
+// opt-in JM_NFS_READAHEAD="0..16" preserve/extend field overrides.
+const maxNFSReadahead = 16
+
 func NFSMountOpts(port string) string {
+	ra := netprofile.Default().NFSReadahead()
+	if v := strings.TrimSpace(os.Getenv("JM_NFS_READAHEAD")); v != "" {
+		n, err := strconv.Atoi(v)
+		switch {
+		case err != nil || n < 0:
+			jmlog.Warn("JM_NFS_READAHEAD ignored: want whole integer 0..16", "value", v)
+		case n > maxNFSReadahead:
+			jmlog.Warn("JM_NFS_READAHEAD clamped to 16", "value", v)
+			ra = maxNFSReadahead
+		default:
+			ra = n
+		}
+	}
+	return NFSMountOptsWithReadahead(port, ra)
+}
+
+// NFSMountOptsWithReadahead builds the canonical macOS mount_nfs option string
+// with an explicit kernel readahead block count clamped safely to [0, 16].
+func NFSMountOptsWithReadahead(port string, readahead int) string {
+	if readahead < 0 {
+		readahead = 0
+	} else if readahead > maxNFSReadahead {
+		readahead = maxNFSReadahead
+	}
 	acreg := "acregmin=1,acregmax=3"
 	if v := os.Getenv("JM_NFS_ACREG"); v != "" {
 		if lo, hi, ok := parseACRegWindow(v); ok {
@@ -46,7 +72,7 @@ func NFSMountOpts(port string) string {
 	}
 	return fmt.Sprintf(
 		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nolocks,locallocks,rsize=1048576,wsize=1048576,dsize=1048576,readahead=%d,%s,vers=3,tcp",
-		port, port, netprofile.Default().NFSReadahead(), ac)
+		port, port, readahead, ac)
 }
 
 func parseACRegWindow(v string) (lo, hi int, ok bool) {
