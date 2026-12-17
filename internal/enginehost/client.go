@@ -41,7 +41,7 @@ func DefaultClassLimits() map[wire.Class]int {
 		wire.ClassRead:  32,
 		wire.ClassMeta:  8,
 		wire.ClassWrite: 8,
-		wire.ClassBulk:  2,
+		wire.ClassBulk:  4,
 	}
 }
 
@@ -67,6 +67,7 @@ type Client struct {
 	peerMajor, peerMinor atomic.Int32
 	peerControl          atomic.Bool
 	peerMeta             atomic.Bool
+	peerWrites           atomic.Bool
 }
 
 func newClient(path string, token []byte) *Client {
@@ -147,6 +148,19 @@ func (cl *Client) noteHello(h wire.HelloReply) {
 			slices.Contains(h.Ops, wire.OpReadlink.String()) &&
 			slices.Contains(h.Ops, wire.OpStatFS.String()),
 	)
+	cl.peerWrites.Store(
+		!h.ReadOnly &&
+			slices.Contains(h.Ops, wire.OpMkdir.String()) &&
+			slices.Contains(h.Ops, wire.OpUnlink.String()) &&
+			slices.Contains(h.Ops, wire.OpRmdir.String()) &&
+			slices.Contains(h.Ops, wire.OpRename.String()) &&
+			slices.Contains(h.Ops, wire.OpSetAttr.String()) &&
+			slices.Contains(h.Ops, wire.OpSymlink.String()) &&
+			slices.Contains(h.Ops, wire.OpLink.String()) &&
+			slices.Contains(h.Ops, wire.OpCreate.String()) &&
+			slices.Contains(h.Ops, wire.OpWrite.String()) &&
+			slices.Contains(h.Ops, wire.OpFsync.String()),
+	)
 }
 
 // SupportsReads reports whether the peer speaks protocol 1.1 or later:
@@ -165,6 +179,12 @@ func (cl *Client) SupportsControl() bool {
 // advertises lookup, readdir, readlink and statfs in its hello (engine-direct step 4).
 func (cl *Client) SupportsMeta() bool {
 	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 3 && cl.peerMeta.Load()
+}
+
+// SupportsWrites reports whether the peer speaks protocol 1.4 or later, is not
+// read-only, and advertises all 10 write/namespace ops in its hello (step 5).
+func (cl *Client) SupportsWrites() bool {
+	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 4 && cl.peerWrites.Load()
 }
 
 func (cl *Client) isClosed() bool {
@@ -336,6 +356,9 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 		supported = cl.SupportsControl()
 	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS:
 		supported = cl.SupportsMeta()
+	case wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr,
+		wire.OpSymlink, wire.OpLink, wire.OpCreate, wire.OpWrite, wire.OpFsync:
+		supported = cl.SupportsWrites()
 	}
 	if !supported {
 		return nil, 0, syscall.ENOSYS
@@ -538,4 +561,128 @@ func (cl *Client) StatFS(ctx context.Context) (wire.StatFSReply, error) {
 		return wire.StatFSReply{}, err
 	}
 	return r, nil
+}
+
+func exchangeJSON[T any](cl *Client, ctx context.Context, class wire.Class, op wire.Op, req any) (T, error) {
+	var zero T
+	body, err := json.Marshal(req)
+	if err != nil {
+		return zero, err
+	}
+	b, _, err := cl.exchange(ctx, class, op, body, nil, false)
+	if err != nil {
+		return zero, err
+	}
+	var out T
+	if err := json.Unmarshal(b, &out); err != nil {
+		return zero, err
+	}
+	return out, nil
+}
+
+func (cl *Client) exchangeEmpty(ctx context.Context, class wire.Class, op wire.Op, req any) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	_, _, err = cl.exchange(ctx, class, op, body, nil, false)
+	return err
+}
+
+// Mkdir creates a directory under parent on ClassMeta.
+func (cl *Client) Mkdir(ctx context.Context, parent uint64, name string, mode, umask uint16) (wire.Attr, error) {
+	return exchangeJSON[wire.Attr](cl, ctx, wire.ClassMeta, wire.OpMkdir,
+		wire.MkdirRequest{Parent: parent, Name: []byte(name), Mode: mode, Umask: umask})
+}
+
+// Unlink removes a directory entry on ClassMeta.
+func (cl *Client) Unlink(ctx context.Context, parent uint64, name string) error {
+	return cl.exchangeEmpty(ctx, wire.ClassMeta, wire.OpUnlink, wire.UnlinkRequest{Parent: parent, Name: []byte(name)})
+}
+
+// Rmdir removes an empty directory on ClassMeta.
+func (cl *Client) Rmdir(ctx context.Context, parent uint64, name string) error {
+	return cl.exchangeEmpty(ctx, wire.ClassMeta, wire.OpRmdir, wire.RmdirRequest{Parent: parent, Name: []byte(name)})
+}
+
+// Rename renames or exchanges a directory entry on ClassMeta.
+func (cl *Client) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
+	return cl.exchangeEmpty(ctx, wire.ClassMeta, wire.OpRename, wire.RenameRequest{
+		Parent: parent, Name: []byte(name), NewParent: newParent, NewName: []byte(newName), Flags: flags,
+	})
+}
+
+// SetAttr updates inode metadata/size on ClassMeta.
+func (cl *Client) SetAttr(ctx context.Context, req wire.SetAttrRequest) (wire.Attr, error) {
+	return exchangeJSON[wire.Attr](cl, ctx, wire.ClassMeta, wire.OpSetAttr, req)
+}
+
+// Symlink creates a symlink under parent on ClassMeta.
+func (cl *Client) Symlink(ctx context.Context, parent uint64, name, target string) (wire.Attr, error) {
+	return exchangeJSON[wire.Attr](cl, ctx, wire.ClassMeta, wire.OpSymlink,
+		wire.SymlinkRequest{Parent: parent, Name: []byte(name), Target: []byte(target)})
+}
+
+// Link creates a hard link under newParent on ClassMeta.
+func (cl *Client) Link(ctx context.Context, ino, newParent uint64, newName string) (wire.Attr, error) {
+	return exchangeJSON[wire.Attr](cl, ctx, wire.ClassMeta, wire.OpLink,
+		wire.LinkRequest{Ino: ino, NewParent: newParent, NewName: []byte(newName)})
+}
+
+// Create creates or opens a regular file on ClassWrite and returns a writable handle.
+func (cl *Client) Create(ctx context.Context, parent uint64, name string, mode, umask uint16, flags uint32) (uint64, wire.Attr, error) {
+	r, err := exchangeJSON[wire.CreateReply](cl, ctx, wire.ClassWrite, wire.OpCreate,
+		wire.CreateRequest{Parent: parent, Name: []byte(name), Mode: mode, Umask: umask, Flags: flags})
+	if err != nil {
+		return 0, wire.Attr{}, err
+	}
+	return r.FH, r.Attr, nil
+}
+
+// OpenWrite opens an existing regular file for writing on ClassRead.
+func (cl *Client) OpenWrite(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error) {
+	if !cl.SupportsWrites() {
+		return 0, wire.Attr{}, syscall.ENOSYS
+	}
+	if flags&^(wire.OpenFlagWrite|wire.OpenFlagTrunc) != 0 {
+		return 0, wire.Attr{}, syscall.EINVAL
+	}
+	r, err := exchangeJSON[wire.OpenReply](cl, ctx, wire.ClassRead, wire.OpOpen,
+		wire.OpenRequest{Inode: ino, Flags: flags | wire.OpenFlagWrite})
+	if err != nil {
+		return 0, wire.Attr{}, err
+	}
+	return r.Handle, r.Attr, nil
+}
+
+// Write writes data at off through fh on ClassWrite using binary framing.
+func (cl *Client) Write(ctx context.Context, fh, off uint64, data []byte) (uint32, error) {
+	if len(data) > wire.MaxWriteChunk {
+		return 0, syscall.EINVAL
+	}
+	if off > math.MaxInt64 || off+uint64(len(data)) < off || off+uint64(len(data)) > math.MaxInt64 {
+		return 0, syscall.EFBIG
+	}
+	b, _, err := cl.exchange(ctx, wire.ClassWrite, wire.OpWrite, wire.EncodeWrite(fh, off, data), nil, false)
+	if err != nil {
+		return 0, err
+	}
+	return wire.DecodeWriteReply(b)
+}
+
+// Fsync flushes buffered writes on ClassWrite.
+func (cl *Client) Fsync(ctx context.Context, fh, ino uint64, flush bool) error {
+	return cl.exchangeEmpty(ctx, wire.ClassWrite, wire.OpFsync, wire.FsyncRequest{FH: fh, Ino: ino, Flush: flush})
+}
+
+// ControlBulk sends a bulk mutating control message (e.g. 1104 JMCreateFiles) on ClassBulk.
+func (cl *Client) ControlBulk(ctx context.Context, cmd uint32, payload []byte) ([]byte, error) {
+	if !cl.SupportsControl() || !cl.SupportsWrites() {
+		return nil, syscall.ENOSYS
+	}
+	if len(payload) > wire.MaxRequestBody-wire.ControlHeaderLen {
+		return nil, syscall.EINVAL
+	}
+	b, _, err := cl.exchange(ctx, wire.ClassBulk, wire.OpControl, wire.EncodeControl(cmd, payload), nil, false)
+	return b, err
 }

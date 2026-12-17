@@ -898,4 +898,29 @@ func TestJMRefreshHandleJMControl(t *testing.T) {
 	if st != 0 || !bytes.Equal(afterPolicy, beforePolicy) {
 		t.Fatalf("cancelled JMLinkPolicy mutated state: before=%x after=%x (st=%v)", beforePolicy, afterPolicy, st)
 	}
+
+	// Step 5: 1101..1104 are in IsAllowedJMControlCmd; malformed lengths fail closed with EINVAL.
+	for _, cmd := range []uint32{meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles} {
+		if !IsAllowedJMControlCmd(cmd) {
+			t.Fatalf("IsAllowedJMControlCmd(%d) = false, want true", cmd)
+		}
+	}
+	if _, st := v.HandleJMControl(context.Background(), meta.JMReserveInodes, []byte{1, 2}); st != syscall.EINVAL {
+		t.Fatalf("malformed 1101 = %v, want EINVAL", st)
+	}
+	if _, st := v.HandleJMControl(context.Background(), meta.JMReleaseInodes, []byte{1, 2}); st != syscall.EINVAL {
+		t.Fatalf("malformed 1103 = %v, want EINVAL", st)
+	}
+	if _, st := v.HandleJMControl(context.Background(), meta.JMMkdirInode, []byte{1, 2}); st != syscall.EINVAL {
+		t.Fatalf("malformed 1102 = %v, want EINVAL", st)
+	}
+	resRep, st := v.HandleJMControl(context.Background(), meta.JMReserveInodes, binary.BigEndian.AppendUint32(nil, 2))
+	if st != 0 || len(resRep) != 13 || resRep[0] != 0 {
+		t.Fatalf("HandleJMControl(1101) = %x, %v", resRep, st)
+	}
+	firstIno := binary.BigEndian.Uint64(resRep[1:9])
+	relPayload := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(nil, firstIno), 2)
+	if relRep, st := v.HandleJMControl(context.Background(), meta.JMReleaseInodes, relPayload); st != 0 || len(relRep) != 5 || relRep[0] != 0 {
+		t.Fatalf("HandleJMControl(1103) = %x, %v", relRep, st)
+	}
 }

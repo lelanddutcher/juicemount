@@ -1,0 +1,52 @@
+--- a/pkg/vfs/internal.go
++++ b/pkg/vfs/internal.go
+@@ -320,13 +320,14 @@
+ // IsAllowedJMControlCmd reports whether cmd is in the engine-direct control allowlist.
+ func IsAllowedJMControlCmd(cmd uint32) bool {
+ 	switch cmd {
+-	case meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode:
++	case meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles,
++		meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode:
+ 		return true
+ 	}
+ 	return false
+ }
+ 
+-// HandleJMControl runs an allowlisted control message (1105/1106/1107) and
++// HandleJMControl runs an allowlisted control message (1101..1107) and
+ // returns its raw reply bytes, propagating ctx cancellation to meta.Context.
+ func (v *VFS) HandleJMControl(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
+ 	if ctx != nil && ctx.Err() != nil {
+@@ -335,10 +336,29 @@
+ 	if !IsAllowedJMControlCmd(cmd) {
+ 		return nil, syscall.EPERM
+ 	}
+-	if cmd == meta.JMRefreshInode && len(payload) == 9 {
+-		ino := Ino(binary.BigEndian.Uint64(payload[1:9]))
+-		if ino == 0 || IsSpecialNode(ino) || uint64(ino) >= 1<<63 {
++	switch cmd {
++	case meta.JMReserveInodes:
++		if len(payload) != 4 {
+ 			return nil, syscall.EINVAL
++		}
++	case meta.JMReleaseInodes:
++		if len(payload) != 12 {
++			return nil, syscall.EINVAL
++		}
++	case meta.JMMkdirInode:
++		if len(payload) < 21 || len(payload) != 21+int(payload[20]) {
++			return nil, syscall.EINVAL
++		}
++		parent := Ino(binary.BigEndian.Uint64(payload[0:8]))
++		if parent == 0 || IsSpecialNode(parent) || uint64(parent) >= 1<<63 {
++			return nil, syscall.EINVAL
++		}
++	case meta.JMRefreshInode:
++		if len(payload) == 9 {
++			ino := Ino(binary.BigEndian.Uint64(payload[1:9]))
++			if ino == 0 || IsSpecialNode(ino) || uint64(ino) >= 1<<63 {
++				return nil, syscall.EINVAL
++			}
+ 		}
+ 	}
+ 	mctx := meta.NewContext(uint32(os.Getpid()), uint32(os.Getuid()), []uint32{uint32(os.Getgid())})

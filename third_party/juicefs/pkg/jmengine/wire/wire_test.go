@@ -81,13 +81,17 @@ func TestStep2BinaryArgs(t *testing.T) {
 	for op, name := range map[Op]string{
 		OpOpen: "open", OpRead: "read", OpRelease: "release", OpPrefetch: "prefetch",
 		OpControl: "control", OpLookup: "lookup", OpReadDir: "readdir", OpReadlink: "readlink", OpStatFS: "statfs",
+		OpMkdir: "mkdir", OpUnlink: "unlink", OpRmdir: "rmdir", OpRename: "rename", OpSetAttr: "setattr",
+		OpSymlink: "symlink", OpLink: "link", OpCreate: "create", OpWrite: "write", OpFsync: "fsync",
 	} {
 		if op.String() != name {
 			t.Fatalf("op %d is %q", op, op.String())
 		}
 	}
-	if ProtoMinor != 3 || OpOpen != 6 || OpRead != 7 || OpRelease != 8 || OpPrefetch != 9 || OpControl != 10 ||
-		OpLookup != 11 || OpReadDir != 12 || OpReadlink != 13 || OpStatFS != 14 {
+	if ProtoMinor != 4 || OpOpen != 6 || OpRead != 7 || OpRelease != 8 || OpPrefetch != 9 || OpControl != 10 ||
+		OpLookup != 11 || OpReadDir != 12 || OpReadlink != 13 || OpStatFS != 14 ||
+		OpMkdir != 15 || OpUnlink != 16 || OpRmdir != 17 || OpRename != 18 || OpSetAttr != 19 ||
+		OpSymlink != 20 || OpLink != 21 || OpCreate != 22 || OpWrite != 23 || OpFsync != 24 {
 		t.Fatal("protocol numbers moved")
 	}
 	for _, payload := range [][]byte{nil, {1, 2, 3, 4}} {
@@ -120,5 +124,52 @@ func TestLargeReplyVectoredAndReadInto(t *testing.T) {
 	}
 	if _, _, err := ReadReplyInto(&b, make([]byte, 10)); err != ErrTooLarge {
 		t.Fatalf("over-long body: %v", err)
+	}
+}
+
+func TestStep5WriteWireAndFlags(t *testing.T) {
+	if OpenFlagWrite != 1 || OpenFlagTrunc != 2 || CreateFlagExcl != 1 || CreateFlagTrunc != 2 ||
+		RenameFlagNoReplace != 1 || RenameFlagExchange != 2 ||
+		SetAttrMode != 1<<0 || SetAttrUid != 1<<1 || SetAttrGid != 1<<2 || SetAttrSize != 1<<3 ||
+		SetAttrAtime != 1<<4 || SetAttrMtime != 1<<5 || SetAttrAtimeNow != 1<<7 || SetAttrMtimeNow != 1<<8 {
+		t.Fatal("portable bitflag constants changed")
+	}
+
+	payload := bytes.Repeat([]byte{0x5C}, MaxWriteChunk)
+	enc := EncodeWrite(0x1122334455667788, 1<<35+9, payload)
+	if len(enc) != WriteHeaderLen+MaxWriteChunk {
+		t.Fatalf("EncodeWrite len = %d", len(enc))
+	}
+	var b bytes.Buffer
+	if err := WriteRequest(&b, Request{Op: OpWrite, Class: ClassWrite, Body: enc}); err != nil {
+		t.Fatalf("WriteRequest(1MiB OpWrite): %v", err)
+	}
+	req, err := ReadRequest(&b)
+	if err != nil {
+		t.Fatalf("ReadRequest(1MiB OpWrite): %v", err)
+	}
+	fh, off, data, err := DecodeWrite(req.Body)
+	if err != nil || fh != 0x1122334455667788 || off != 1<<35+9 || !bytes.Equal(data, payload) {
+		t.Fatalf("DecodeWrite = %#x, %#x, len=%d, err=%v", fh, off, len(data), err)
+	}
+	for _, n := range []int{0, 1, 15} {
+		if _, _, _, err := DecodeWrite(make([]byte, n)); err != ErrBadLength {
+			t.Fatalf("DecodeWrite(%d) = %v, want ErrBadLength", n, err)
+		}
+	}
+	oversize := EncodeWrite(1, 0, make([]byte, MaxWriteChunk+1))
+	if err := WriteRequest(&bytes.Buffer{}, Request{Op: OpWrite, Body: oversize}); err != ErrTooLarge {
+		t.Fatalf("WriteRequest(MaxWriteChunk+1) = %v, want ErrTooLarge", err)
+	}
+
+	rep := EncodeWriteReply(1048576)
+	got, err := DecodeWriteReply(rep)
+	if err != nil || got != 1048576 {
+		t.Fatalf("DecodeWriteReply = %d, %v", got, err)
+	}
+	for _, n := range []int{0, 3, 5} {
+		if _, err := DecodeWriteReply(make([]byte, n)); err != ErrBadLength {
+			t.Fatalf("DecodeWriteReply(%d) = %v, want ErrBadLength", n, err)
+		}
 	}
 }

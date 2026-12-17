@@ -608,7 +608,7 @@ func TestJMDoorControlRoundTrip(t *testing.T) {
 	}
 
 	// Disallowed command and special inode are refused before VFS.
-	for _, cmd := range []uint32{meta.JMCreateFiles, meta.Rmr} {
+	for _, cmd := range []uint32{meta.CompactPath, meta.Rmr} {
 		r = jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(cmd, []byte{1}))
 		if r.Status != uint32(syscall.EPERM) {
 			t.Fatalf("cmd %d: status %d, want EPERM", cmd, r.Status)
@@ -1239,5 +1239,184 @@ func TestJMDoorMetaDedupAndCookieSeed(t *testing.T) {
 	c3 := dirSnapshotCache{seeded: true, nextVerf: ^uint64(0)}
 	if v3 := c3.put(1, false, sample); v3 != 1 {
 		t.Fatalf("wrapped CookieVerf = %d, want 1", v3)
+	}
+}
+
+func TestJMDoorWriteBackend(t *testing.T) {
+	v, _, _ := jmDoorTestVFS(t)
+	token := bytes.Repeat([]byte{27}, 32)
+	path, _, stop := jmDoorStart(t, v, token)
+	defer stop()
+	c, err := jmDoorDial(t, path, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Create -> Write -> Fsync -> Release -> Open (RO) -> Read exact bytes.
+	cb, _ := json.Marshal(wire.CreateRequest{Parent: 1, Name: []byte("step5.bin"), Mode: 0o644})
+	r := jmDoorCall(t, c, wire.OpCreate, cb)
+	if r.Status != 0 {
+		t.Fatalf("Create status = %d", r.Status)
+	}
+	var cr wire.CreateReply
+	if err := json.Unmarshal(r.Body, &cr); err != nil || cr.FH == 0 || cr.Attr.Inode == 0 {
+		t.Fatalf("CreateReply = %+v, err=%v", cr, err)
+	}
+	want := bytes.Repeat([]byte("JUICEMOUNT-STEP5-"), 5000)
+	if r := jmDoorCall(t, c, wire.OpWrite, wire.EncodeWrite(cr.FH, 0, want)); r.Status != 0 {
+		t.Fatalf("Write status = %d", r.Status)
+	} else if n, err := wire.DecodeWriteReply(r.Body); err != nil || n != uint32(len(want)) {
+		t.Fatalf("WriteReply = %d, %v", n, err)
+	}
+	fsb, _ := json.Marshal(wire.FsyncRequest{FH: cr.FH, Ino: cr.Attr.Inode, Flush: true})
+	if r := jmDoorCall(t, c, wire.OpFsync, fsb); r.Status != 0 {
+		t.Fatalf("Fsync status = %d", r.Status)
+	}
+	relb, _ := json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: cr.FH})
+	if r := jmDoorCall(t, c, wire.OpRelease, relb); r.Status != 0 {
+		t.Fatalf("Release status = %d", r.Status)
+	}
+
+	ob, _ := json.Marshal(wire.OpenRequest{Inode: cr.Attr.Inode})
+	r = jmDoorCall(t, c, wire.OpOpen, ob)
+	var or wire.OpenReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &or) != nil {
+		t.Fatalf("Open RO status = %d", r.Status)
+	}
+	rr := jmDoorCall(t, c, wire.OpRead, wire.ReadArgs{Inode: cr.Attr.Inode, Handle: or.Handle, Offset: 0, Length: uint32(len(want))}.Encode())
+	if rr.Status != 0 || !bytes.Equal(rr.Body, want) {
+		t.Fatalf("Read after Create/Write/Fsync/Release failed: status=%d len=%d", rr.Status, len(rr.Body))
+	}
+	relRO, _ := json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: or.Handle})
+	_ = jmDoorCall(t, c, wire.OpRelease, relRO)
+
+	// 2. OpenWrite + OpenFlagTrunc in-place overwrite.
+	owb, _ := json.Marshal(wire.OpenRequest{Inode: cr.Attr.Inode, Flags: wire.OpenFlagWrite | wire.OpenFlagTrunc})
+	r = jmDoorCall(t, c, wire.OpOpen, owb)
+	var owr wire.OpenReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &owr) != nil || owr.Attr.Size != 0 {
+		t.Fatalf("OpenWrite+Trunc = status %d %+v", r.Status, owr)
+	}
+	short := []byte("truncated-overwrite")
+	if r := jmDoorCall(t, c, wire.OpWrite, wire.EncodeWrite(owr.Handle, 0, short)); r.Status != 0 {
+		t.Fatalf("Write after trunc = %d", r.Status)
+	}
+	relOW, _ := json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: owr.Handle})
+	if r := jmDoorCall(t, c, wire.OpRelease, relOW); r.Status != 0 {
+		t.Fatalf("Release after trunc write = %d", r.Status)
+	}
+	r = jmDoorCall(t, c, wire.OpOpen, ob)
+	_ = json.Unmarshal(r.Body, &or)
+	rr = jmDoorCall(t, c, wire.OpRead, wire.ReadArgs{Inode: cr.Attr.Inode, Handle: or.Handle, Offset: 0, Length: 1024}.Encode())
+	if rr.Status != 0 || !bytes.Equal(rr.Body, short) {
+		t.Fatalf("Read after OpenWrite+Trunc = %q (status %d), want %q", rr.Body, rr.Status, short)
+	}
+	relRO, _ = json.Marshal(wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: or.Handle})
+	_ = jmDoorCall(t, c, wire.OpRelease, relRO)
+
+	// 3. Mkdir / Rename (normal, NoReplace->EEXIST, cross-dir) / SetAttr / Symlink / Link / Unlink / Rmdir.
+	mkb, _ := json.Marshal(wire.MkdirRequest{Parent: 1, Name: []byte("d1"), Mode: 0o755})
+	r = jmDoorCall(t, c, wire.OpMkdir, mkb)
+	var d1 wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &d1) != nil {
+		t.Fatalf("Mkdir d1 = %d", r.Status)
+	}
+	mkb2, _ := json.Marshal(wire.MkdirRequest{Parent: 1, Name: []byte("d2"), Mode: 0o755})
+	r = jmDoorCall(t, c, wire.OpMkdir, mkb2)
+	var d2 wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &d2) != nil {
+		t.Fatalf("Mkdir d2 = %d", r.Status)
+	}
+
+	// Create target in d2 so RenameFlagNoReplace returns EEXIST.
+	cb2, _ := json.Marshal(wire.CreateRequest{Parent: d2.Inode, Name: []byte("taken"), Mode: 0o644})
+	r = jmDoorCall(t, c, wire.OpCreate, cb2)
+	var cr2 wire.CreateReply
+	_ = json.Unmarshal(r.Body, &cr2)
+	rel2, _ := json.Marshal(wire.ReleaseRequest{Inode: cr2.Attr.Inode, Handle: cr2.FH})
+	_ = jmDoorCall(t, c, wire.OpRelease, rel2)
+
+	rnb, _ := json.Marshal(wire.RenameRequest{Parent: 1, Name: []byte("step5.bin"), NewParent: d2.Inode, NewName: []byte("taken"), Flags: wire.RenameFlagNoReplace})
+	if r := jmDoorCall(t, c, wire.OpRename, rnb); r.Status != uint32(syscall.EEXIST) {
+		t.Fatalf("Rename NoReplace on existing = %d, want EEXIST", r.Status)
+	}
+	rnb, _ = json.Marshal(wire.RenameRequest{Parent: 1, Name: []byte("step5.bin"), NewParent: d2.Inode, NewName: []byte("moved.bin")})
+	if r := jmDoorCall(t, c, wire.OpRename, rnb); r.Status != 0 {
+		t.Fatalf("cross-dir Rename = %d", r.Status)
+	}
+
+	sab, _ := json.Marshal(wire.SetAttrRequest{
+		Ino: cr.Attr.Inode, Set: wire.SetAttrMode | wire.SetAttrSize | wire.SetAttrMtime,
+		Mode: 0o600, Size: 5, Mtime: 1700000000, Mtimensec: 123,
+	})
+	r = jmDoorCall(t, c, wire.OpSetAttr, sab)
+	var sa wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &sa) != nil || sa.Mode&0o777 != 0o600 || sa.Size != 5 || sa.Mtime != 1700000000*1e9+123 {
+		t.Fatalf("SetAttr = status %d %+v", r.Status, sa)
+	}
+
+	rawTgt := []byte("/dir/caf\xe9\xff")
+	slb, _ := json.Marshal(wire.SymlinkRequest{Parent: d1.Inode, Name: []byte("sym"), Target: rawTgt})
+	r = jmDoorCall(t, c, wire.OpSymlink, slb)
+	var sla wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &sla) != nil {
+		t.Fatalf("Symlink = %d", r.Status)
+	}
+	rlb, _ := json.Marshal(wire.ReadlinkRequest{Ino: sla.Inode})
+	r = jmDoorCall(t, c, wire.OpReadlink, rlb)
+	var rlr wire.ReadlinkReply
+	if r.Status != 0 || json.Unmarshal(r.Body, &rlr) != nil || !bytes.Equal(rlr.Target, rawTgt) {
+		t.Fatalf("Readlink = %d %x, want %x", r.Status, rlr.Target, rawTgt)
+	}
+
+	lnb, _ := json.Marshal(wire.LinkRequest{Ino: cr.Attr.Inode, NewParent: d1.Inode, NewName: []byte("hard")})
+	r = jmDoorCall(t, c, wire.OpLink, lnb)
+	var la wire.Attr
+	if r.Status != 0 || json.Unmarshal(r.Body, &la) != nil || la.Nlink != 2 {
+		t.Fatalf("Link = status %d %+v", r.Status, la)
+	}
+
+	for _, name := range []string{"sym", "hard"} {
+		ub, _ := json.Marshal(wire.UnlinkRequest{Parent: d1.Inode, Name: []byte(name)})
+		if r := jmDoorCall(t, c, wire.OpUnlink, ub); r.Status != 0 {
+			t.Fatalf("Unlink(%s) = %d", name, r.Status)
+		}
+	}
+	rmb, _ := json.Marshal(wire.RmdirRequest{Parent: 1, Name: []byte("d1")})
+	if r := jmDoorCall(t, c, wire.OpRmdir, rmb); r.Status != 0 {
+		t.Fatalf("Rmdir d1 = %d", r.Status)
+	}
+
+	// 4. OpControl 1101..1104 through the door.
+	r = jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMReserveInodes, binary.BigEndian.AppendUint32(nil, 2)))
+	if r.Status != 0 || len(r.Body) != 13 || r.Body[0] != 0 {
+		t.Fatalf("OpControl 1101 = status %d body %x", r.Status, r.Body)
+	}
+	ino0 := binary.BigEndian.Uint64(r.Body[1:9])
+	mk1102 := binary.BigEndian.AppendUint64(nil, 1)
+	mk1102 = binary.BigEndian.AppendUint64(mk1102, ino0)
+	mk1102 = binary.BigEndian.AppendUint16(mk1102, 0o755)
+	mk1102 = binary.BigEndian.AppendUint16(mk1102, 0)
+	mk1102 = append(mk1102, 6)
+	mk1102 = append(mk1102, "resdir"...)
+	if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMMkdirInode, mk1102)); r.Status != 0 || len(r.Body) != 1 || r.Body[0] != 0 {
+		t.Fatalf("OpControl 1102 = status %d body %x", r.Status, r.Body)
+	}
+	rel1103 := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(nil, ino0+1), 1)
+	if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMReleaseInodes, rel1103)); r.Status != 0 || len(r.Body) != 5 || r.Body[0] != 0 || binary.BigEndian.Uint32(r.Body[1:]) != 1 {
+		t.Fatalf("OpControl 1103 = status %d body %x", r.Status, r.Body)
+	}
+	// 1104 reaches jmHandleCreateFiles (memkv returns marked ENOTSUP reply rather than server EPERM).
+	if r := jmDoorCall(t, c, wire.OpControl, wire.EncodeControl(meta.JMCreateFiles, []byte{0, 0})); r.Status != 0 || len(r.Body) < 2 || r.Body[0] != 0xA5 {
+		t.Fatalf("OpControl 1104 = status %d body %x", r.Status, r.Body)
+	}
+
+	// 5. Read-only jmDoorVFS refuses all write ops directly.
+	roDoor := &jmDoorVFS{jmEngineVFS: jmEngineVFS{v: v, format: &v.Conf.Format, ro: true}}
+	if _, st := roDoor.Mkdir(context.Background(), 1, []byte("ro"), 0o755, 0); st != syscall.EROFS {
+		t.Fatalf("roDoor.Mkdir = %v, want EROFS", st)
+	}
+	if _, _, st := roDoor.OpenWrite(context.Background(), cr.Attr.Inode, wire.OpenFlagWrite); st != syscall.EROFS {
+		t.Fatalf("roDoor.OpenWrite = %v, want EROFS", st)
 	}
 }
