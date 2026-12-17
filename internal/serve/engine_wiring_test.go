@@ -30,7 +30,10 @@ func TestResolveEngineLevel(t *testing.T) {
 	if got := resolveEngineLevel(Config{EngineLevel: "fuse"}); got != enginehost.LevelFUSE {
 		t.Fatalf("Config.EngineLevel=fuse over env = %v, want fuse", got)
 	}
-	for _, bad := range []string{"meta", "writes", "direct", "bogus"} {
+	if got := resolveEngineLevel(Config{EngineLevel: "meta"}); got != enginehost.LevelMeta {
+		t.Fatalf("Config.EngineLevel=meta = %v, want meta", got)
+	}
+	for _, bad := range []string{"writes", "direct", "bogus"} {
 		if got := resolveEngineLevel(Config{EngineLevel: bad}); got != enginehost.LevelFUSE {
 			t.Fatalf("%q = %v, want fuse", bad, got)
 		}
@@ -78,6 +81,7 @@ func TestStartStopEngineWiringLevels(t *testing.T) {
 		{level: "fuse", wantHybrid: false},
 		{level: "reads", wantHybrid: true},
 		{level: "control", wantHybrid: true},
+		{level: "meta", wantHybrid: true},
 	} {
 		t.Run("level_"+tc.level, func(t *testing.T) {
 			dir := t.TempDir()

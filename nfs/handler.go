@@ -45,9 +45,10 @@ type JuiceMountHandler struct {
 	demandActive   bool
 	demandStopping bool
 	demandDone     chan struct{}
-	fdPool         *FDPool         // write handles (and the legacy path-keyed pool)
-	reads          *readHandlePool // read handles by inode, over engine (nil: no engine)
-	engine         Engine          // engine.go: WithEngine's, or a FUSEEngine on fusePath
+	fdPool         *FDPool                    // write handles (and the legacy path-keyed pool)
+	reads          *readHandlePool            // read handles by inode, over engine (nil: no engine)
+	engine         Engine                     // engine.go: WithEngine's, or a FUSEEngine on fusePath
+	fsStat         atomic.Pointer[fsStatSnap] // engine_metapath.go: StatFS of the engine, a few seconds old
 	// staleClosed/staleMarked total what flushStaleReads dropped, so
 	// FlushStaleFDs reports reads flushed by an epoch change too.
 	flushFDsMu               sync.Mutex // serializes FlushStaleFDs
@@ -1825,11 +1826,6 @@ func (h *JuiceMountHandler) prefetchChildren(dirname string) {
 	h.prefetched[dirname] = time.Now()
 	h.prefetchMu.Unlock()
 
-	fusePath := path.Join(h.fusePath, dirname)
-	if dirname == "." {
-		fusePath = h.fusePath
-	}
-
 	readStart := time.Now()
 	// Bounded: this background scan must never park its goroutine (and its OS
 	// thread) on a wedged/slow FUSE mount. readDirWithTimeout returns ok=false
@@ -1839,7 +1835,7 @@ func (h *JuiceMountHandler) prefetchChildren(dirname string) {
 	// load these background ReadDirs block on the saturated FUSE daemon, and if
 	// they shared nfsLstatGate they'd starve foreground cache-miss metadata RPCs
 	// and head-of-line-block Finder's NFS connection. See prefetchGate's doc.
-	dirEntries, err, ok := readDirWithTimeout(metrics.FUSESrcPrefetch, fusePath, fuseStatTimeout(), prefetchGate)
+	dirEntries, err, ok, _ := h.readDirRel(metrics.FUSESrcPrefetch, dirname, fuseStatTimeout(), prefetchGate)
 	if !ok {
 		return
 	}
@@ -2094,7 +2090,7 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 			return
 		}
 
-		isNotExist, ok := lstatNotExistWithTimeout(metrics.FUSESrcPhantomPurge, fusePath, fuseStatTimeout())
+		isNotExist, ok := h.lstatNotExistRel(metrics.FUSESrcPhantomPurge, filename, fuseStatTimeout())
 		if ok && isNotExist {
 			// Confirm the entry is still the same phantom before deleting —
 			// a concurrent recreate/drain could have re-inserted it.
@@ -2399,6 +2395,10 @@ func (h *JuiceMountHandler) FSStat(ctx context.Context, f billy.Filesystem, stat
 	stat.FreeFiles = 1 << 19
 	stat.AvailableFiles = 1 << 19
 	stat.CacheHint = 0
+	if s, ok := h.engineStatFS(); ok {
+		stat.TotalSize, stat.FreeSize, stat.AvailableSize = s.Total, s.Avail, s.Avail
+		stat.TotalFiles, stat.FreeFiles, stat.AvailableFiles = s.IUsed+s.IAvail, s.IAvail, s.IAvail
+	}
 	return nil
 }
 
@@ -2472,7 +2472,7 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 	// LOOKUP that succeeds.
 	isDir := false
 	// (parameter `path` shadows the package here; use string concat.)
-	if fi, ok := lstatWithTimeout(metrics.FUSESrcForeground, h.fusePath+"/"+fullPath, 2*time.Second); ok && fi != nil {
+	if fi, ok := h.lstatRel(metrics.FUSESrcForeground, fullPath, 2*time.Second); ok && fi != nil {
 		isDir = fi.IsDir()
 	}
 	entry := metadata.MakeEntry(fullPath, isDir, 0, time.Now(), inode)
@@ -2756,8 +2756,7 @@ func (h *JuiceMountHandler) tryRecoverEvicted(inode uint64) (*metadata.Entry, bo
 	}
 
 	// Verify the path actually exists in FUSE before recovering.
-	fusePath := h.fusePath + "/" + strings.TrimLeft(shadow.Path, "/")
-	fi, fok := lstatWithTimeout(metrics.FUSESrcForeground, fusePath, 2*time.Second)
+	fi, fok := h.lstatRel(metrics.FUSESrcForeground, strings.TrimLeft(shadow.Path, "/"), 2*time.Second)
 	if !fok {
 		// Lstat timed out — FUSE is degraded. Don't recover, don't
 		// cache negative (might succeed next time).
@@ -3219,8 +3218,7 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	// that exhausts the NFS server's concurrency budget and stales the whole
 	// mount. statWithTimeout returns ok=false on a wedge so we fail this RPC
 	// fast (errFUSETimeout → JUKEBOX) and free the slot instead of blocking.
-	fusePath := jfs.fullPath(filename)
-	info, err, ok := statWithTimeout(metrics.FUSESrcForeground, fusePath, fuseStatTimeout())
+	info, err, ok := jfs.handler.statRel(metrics.FUSESrcForeground, filename, fuseStatTimeout())
 	if err := fallbackStatError(filename, err, ok); err != nil {
 		return nil, err
 	}
@@ -3373,8 +3371,7 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	// ModeSymlink entry. Regular files and dirs — and ENOENT — fall
 	// through to Stat unchanged, so the regular-file hot path is untouched. A
 	// timed-out probe answers JUKEBOX at once (see below).
-	fusePath := jfs.fullPath(filename)
-	fi, ok := lstatWithTimeout(metrics.FUSESrcForeground, fusePath, fuseStatTimeout())
+	fi, ok := jfs.handler.lstatRel(metrics.FUSESrcForeground, filename, fuseStatTimeout())
 	if !ok {
 		// The probe timed out (wedged mount or a full gate). Stat would spend
 		// a second full bound on the same mount; answer JUKEBOX now.
@@ -3606,7 +3603,7 @@ func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 	if !jfs.handler.dirListingRetryAllowed(dirname) {
 		return []os.FileInfo{}, nil
 	}
-	dirEntries, err, ok := readDirWithTimeout(metrics.FUSESrcForeground, fusePath, fuseStatTimeout(), nfsLstatGate)
+	dirEntries, err, ok, _ := jfs.handler.readDirRel(metrics.FUSESrcForeground, dirname, fuseStatTimeout(), nfsLstatGate)
 	if !ok {
 		return nil, errFUSETimeout
 	}
@@ -4004,7 +4001,7 @@ func (jfs *juiceFS) refreshUnmirroredDir(dirname, fusePath string) []os.FileInfo
 	}
 	// V2.3 G0: a plain-dir mountpoint (kext not loaded / mount absent) makes
 	// the readdir answer meaningless — do not scan it, do not insert from it.
-	if !pin.FUSEIdentityOK() {
+	if h.metaRoute() == nil && !pin.FUSEIdentityOK() { // the engine gates its own mount fallback
 		return nil
 	}
 	// Batch-3 adversarial review #2 (defense in depth): never scan or mirror
@@ -4014,7 +4011,7 @@ func (jfs *juiceFS) refreshUnmirroredDir(dirname, fusePath string) []os.FileInfo
 		return nil
 	}
 
-	dirEntries, err, ok, parked := readDirBounded(metrics.FUSESrcDirRefresh, fusePath, fuseStatTimeout(), prefetchGate)
+	dirEntries, err, ok, parked := h.readDirRel(metrics.FUSESrcDirRefresh, dirname, fuseStatTimeout(), prefetchGate)
 	if !ok {
 		// FUSE wedged/slow — give up. The record keeps the next readdir from
 		// re-issuing this while the parked readdir still holds its slot.
@@ -4476,7 +4473,7 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 						"path", filename, "reason", identReason)
 					return nil, err
 				}
-				isNotExist, ok := lstatNotExistWithTimeout(metrics.FUSESrcForeground, fusePath, 2*time.Second)
+				isNotExist, ok := jfs.handler.lstatNotExistRel(metrics.FUSESrcForeground, filename, 2*time.Second)
 				if !ok {
 					jmlog.Debug("open ENOENT but Lstat-verify timed out — NOT purging (FUSE degraded)",
 						"path", filename)
@@ -5150,7 +5147,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if spool := jfs.handler.spool.Load(); spool != nil && oldEntry == nil && oldpath != newpath {
 		if _, ok := spool.LookupActive(oldpath); !ok {
 			if row, err := spool.meta.LookupByPath(oldpath); err != nil || row == nil {
-				if _, err := os.Lstat(jfs.fullPath(oldpath)); os.IsNotExist(err) {
+				if _, err := jfs.handler.lstatErr(oldpath); os.IsNotExist(err) {
 					return err
 				}
 			}
@@ -5376,7 +5373,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// os.Stat follows the link, so this branch used to insert the
 		// TARGET's type/size under the link's path (same type-flip class
 		// as the MakeEntry clobber above), or skip dangling links entirely.
-		info, err := os.Lstat(jfs.fullPath(newpath))
+		info, err := jfs.handler.lstatErr(newpath)
 		if err == nil {
 			var inode uint64
 			if st, ok := info.Sys().(*syscall.Stat_t); ok {
@@ -5620,7 +5617,7 @@ func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOper
 	now := time.Now()
 	inode := uint64(0)
 	if !pin.IsOffline() {
-		if fi, ok := lstatWithTimeout(metrics.FUSESrcForeground, jfs.fullPath(dirname), fuseStatTimeout()); ok && fi != nil {
+		if fi, ok := jfs.handler.lstatRel(metrics.FUSESrcForeground, dirname, fuseStatTimeout()); ok && fi != nil {
 			if st, sok := fi.Sys().(*syscall.Stat_t); sok && st.Ino != 0 {
 				inode = st.Ino
 			}
@@ -5747,7 +5744,7 @@ func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 	var size int64
 	inode := uint64(0)
 	if !offline {
-		if fi, err := os.Lstat(fusePath); err == nil {
+		if fi, err := jfs.handler.lstatErr(link); err == nil {
 			size = fi.Size()
 			now = fi.ModTime()
 			// REAL INODE AT BIRTH (#70): this Lstat already runs for size/mtime
@@ -5788,7 +5785,7 @@ func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 // correct NFS status.
 func (jfs *juiceFS) Readlink(link string) (string, error) {
 	link = strings.TrimPrefix(link, "/")
-	target, err := os.Readlink(jfs.fullPath(link))
+	target, err := jfs.handler.readlinkRel(link)
 	if err == nil {
 		return target, nil
 	}

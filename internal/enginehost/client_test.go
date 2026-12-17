@@ -920,7 +920,10 @@ func TestLevelMeta(t *testing.T) {
 	if !(LevelControl < LevelMeta) {
 		t.Fatalf("unexpected level ordering: %d %d", LevelControl, LevelMeta)
 	}
-	for _, fn := range []func(string) (Level, error){ParseLevel, ParseLevelWithReads, ParseLevelWithControl} {
+	if got, err := ParseLevel("meta"); err != nil || got != LevelMeta {
+		t.Fatalf("ParseLevel(meta) = %v, %v; want LevelMeta", got, err)
+	}
+	for _, fn := range []func(string) (Level, error){ParseLevelWithReads, ParseLevelWithControl} {
 		if got, err := fn("meta"); err == nil || got != LevelFUSE {
 			t.Fatalf("unwired parser accepted meta: %v, %v", got, err)
 		}
