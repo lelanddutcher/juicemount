@@ -368,3 +368,34 @@ func TestComposeKeydHoldsOnlyKeyAdmin(t *testing.T) {
 		}
 	}
 }
+
+// Bucket versioning follows the same rollout rule as per-Mac keys: the
+// compose default is off (an existing stack is not changed without an
+// operator choice), only minio-keys reads the switch, and the example env
+// documents it commented out.
+func TestComposeVersioningDefaultsOffAndOnlyMinioKeysReadsIt(t *testing.T) {
+	keys := service(t, "minio-keys")
+	for _, want := range []string{
+		`JM_OBJ_VERSIONING: "${JM_OBJ_VERSIONING:-off}"`,
+		`JM_OBJ_VERSIONING_EXPIRE_DAYS: "${JM_OBJ_VERSIONING_EXPIRE_DAYS:-8}"`,
+	} {
+		if !strings.Contains(keys, want) {
+			t.Errorf("minio-keys lacks %q", want)
+		}
+	}
+	compose := mustRead(t, "../docker-compose.yml")
+	if n := strings.Count(compose, "${JM_OBJ_VERSIONING:"); n != 1 {
+		t.Errorf("JM_OBJ_VERSIONING is read %d times, want once (minio-keys)", n)
+	}
+	for _, l := range strings.Split(compose, "\n") {
+		if strings.Contains(l, "JM_OBJ_VERSIONING") && strings.Contains(l, ":?") {
+			t.Errorf("a versioning input is required at render time: %s", strings.TrimSpace(l))
+		}
+	}
+	env := mustRead(t, "../release.env.example")
+	for _, v := range []string{"# JM_OBJ_VERSIONING=on", "# JM_OBJ_VERSIONING_EXPIRE_DAYS=8"} {
+		if !strings.Contains(env, "\n"+v) {
+			t.Errorf("release.env.example lacks the commented %s", v)
+		}
+	}
+}

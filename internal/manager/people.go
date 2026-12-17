@@ -664,6 +664,14 @@ func (s *PrincipalStore) StartPeopleSync() (stop func()) {
 			}
 			s.mu.Lock()
 			err := s.syncPeopleLocked()
+			if err == nil {
+				// A proxy that restarted re-rendered principals.json: ask it
+				// to apply the new bytes (principals_reconcile.go).
+				var fixed bool
+				if fixed, err = s.reconcileProxyRequestLocked(); fixed {
+					log.Printf("manager: reload.request did not match principals.json (proxy restarted?); rewrote the proxy files and requested a reload")
+				}
+			}
 			s.mu.Unlock()
 			if err != nil && err.Error() != lastErr {
 				log.Printf("manager: people: rewriting the proxy principals file: %v", err)

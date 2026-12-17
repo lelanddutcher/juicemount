@@ -50,6 +50,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/argon2"
+
+	buildversion "github.com/lelanddutcher/juicemount/internal/version"
 )
 
 // PrincipalStatus is the enrollment state of one Mac.
@@ -251,6 +253,9 @@ type EnrollResponse struct {
 	// is not active yet. The Mac keeps the key it has and polls at its
 	// pending interval instead of the approved one.
 	ObjectKeyPending bool `json:"object_key_pending,omitempty"`
+	// ServerVersion is this Manager's release version, so a client can tell
+	// a server/client version skew. Additive: older clients ignore it.
+	ServerVersion string `json:"server_version,omitempty"`
 }
 
 // withObjectKey adds this Manager's ID to a response, and the object key to
@@ -260,6 +265,7 @@ type EnrollResponse struct {
 // with the mode off, the shared jm-client key.
 func (s *PrincipalStore) withObjectKey(r EnrollResponse, rec *MacPrincipal) EnrollResponse {
 	r.ManagerID = s.managerID
+	r.ServerVersion = buildversion.Version
 	if r.Status != PrincipalApproved {
 		return r
 	}
@@ -644,6 +650,11 @@ type PrincipalStore struct {
 	// The next commit rewrites and re-signals even if it changes nothing
 	// the proxy enforces.
 	proxyDirty bool
+	// reconcileRetryAt, reconcileErr: after a failed reconcile of the reload
+	// request (principals_reconcile.go), no new try until this time, and the
+	// error to report meanwhile.
+	reconcileRetryAt time.Time
+	reconcileErr     error
 	// restrictUnassigned: Macs with no person may not write. On from the
 	// first grant until an admin turns it off (people.go).
 	restrictUnassigned bool
@@ -2327,7 +2338,7 @@ const managerIDHeader = "X-JM-Manager-ID"
 // handleEnroll is POST /api/principals/enroll. No admin key: the Mac proves
 // itself only by its secret on later polls.
 //
-// GET answers {"manager_id": ...} and nothing else. A Mac whose Manager
+// GET answers {"manager_id": ..., "server_version": ...} and nothing else. A Mac whose Manager
 // address changed spelling asks this first and sends its secret only when
 // the ID is the one its enrollment is bound to.
 func (p *principalsAPI) handleEnroll(w http.ResponseWriter, r *http.Request) {
@@ -2346,7 +2357,7 @@ func (p *principalsAPI) handleEnroll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, http.StatusOK, map[string]string{"manager_id": p.store.ManagerID()})
+		writeJSON(w, http.StatusOK, map[string]string{"manager_id": p.store.ManagerID(), "server_version": buildversion.Version})
 		return
 	}
 	var req EnrollRequest
@@ -2690,6 +2701,9 @@ func (a *API) registerH8B(mux routeMux, prefix string, cfg Config) {
 			if c, err := NewRedisLeaseClientAs(metaURL, user, pw); err == nil {
 				la.client = c
 				act.store = c
+				if a.overview != nil {
+					a.overview.probeMode = c.GetMode
+				}
 			} else {
 				log.Printf("manager: lease admin client unavailable: %v", err)
 			}
