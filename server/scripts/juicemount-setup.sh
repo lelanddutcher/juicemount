@@ -32,12 +32,16 @@
 #   6. Prints two lines on stdout: the Manager URL and the Manager sign-in key.
 #
 # Re-running is safe. A secret is never generated over an existing .env, and
-# data is never touched. A started install is never changed: a re-run only
-# starts what is stopped and prints the same two lines, and refuses when the
-# running services differ from their files (setup never recreates them) or
-# when options differ from the first install. Upgrading a setup-made install
-# is not supported yet. Overlays in <data>/compose/overlays/*.yml (for
-# example docker-compose.link.yml) are always applied.
+# data is never touched. A started install is never changed by a plain re-run:
+# a re-run only starts what is stopped and prints the same two lines, and
+# refuses when the running services differ from their files (setup never
+# recreates them) or when options differ from the first install. Pass --upgrade
+# to upgrade an existing setup-made install: it validates the target release in
+# staging first, prints the digest/file diff, backs up .env and compose files,
+# updates only the image digests and support files, recreates only the scoped
+# first-party app services (never redis/minio), and rolls back automatically on
+# failure. Overlays in <data>/compose/overlays/*.yml (for example
+# docker-compose.link.yml) are always applied.
 #
 # Exit codes: 0 running; 1 refused or failed (the message says why); 2 bad
 # usage. Options: --help.
@@ -86,6 +90,8 @@ juicemount-setup: install a JuiceMount server with one command.
 Run it as root (TrueNAS: in System > Shell). Options, all optional:
   --yes             do not ask for confirmation (needed without a terminal)
   --dry-run         run every check, show the plan, change nothing
+  --upgrade         upgrade an existing setup-made install (scoped rollout +
+                    automatic rollback on failure)
   --pool NAME       ZFS: create <pool>/juicemount datasets on this pool
   --dir PATH        keep all data in this folder; create no dataset
   --release TAG     install release TAG (default: the latest release)
@@ -104,8 +110,9 @@ HELP
   exit 2
 }
 
-YES=0 DRY=0 POOL="" DIR="" SOURCE="" RELEASE="latest" IMAGES_ENV="" OVERRIDE="" PROJECT="juicemount" HOST=""
+YES=0 DRY=0 UPGRADE=0 POOL="" DIR="" SOURCE="" RELEASE="latest" IMAGES_ENV="" OVERRIDE="" PROJECT="juicemount" HOST=""
 IMPORTS=()
+PRESERVED_IMPORTS=""
 STAGE="" LOCK="" DC=""
 
 cleanup() {
@@ -133,6 +140,7 @@ parse_args() {
     case "$1" in
       --yes|-y) YES=1; shift ;;
       --dry-run) DRY=1; shift ;;
+      --upgrade) UPGRADE=1; shift ;;
       --pool|--dir|--source|--release|--images-env|--override|--import|--project|--host)
         [ $# -ge 2 ] && [ -n "$2" ] || { say "$1 needs a value"; usage; }
         case "$1" in
@@ -397,7 +405,11 @@ data_subdirs() { # compose file, prefix
 import_lines() {
   local p name used=" " i out=""
   if [ ${#IMPORTS[@]} -eq 0 ]; then
-    printf '%s:/sources/import:ro\n' "$ROOT/import"
+    if [ -n "$PRESERVED_IMPORTS" ]; then
+      printf '%s\n' "$PRESERVED_IMPORTS"
+    else
+      printf '%s:/sources/import:ro\n' "$ROOT/import"
+    fi
     return
   fi
   for p in "${IMPORTS[@]}"; do
@@ -556,11 +568,13 @@ write_env() { # path: a new .env, never over an existing one
   chmod 600 "$1"
 }
 
-# Install that never started: new digests and setup records. Every other
+# Existing install update: new digests and setup records. Every other
 # line, every secret among them, stays byte for byte.
 update_env_release() { # path
-  local tmp="$CDIR/.env.new.$$" k v line sig
+  local tmp k v line sig
+  [ ! -L "$1" ] && [ -f "$1" ] || die "$1 is missing or a symbolic link; refusing to modify it."
   sig="$(options_signature)"
+  tmp="$(mktemp "$CDIR/.env.new.XXXXXX")" || die "could not create temporary .env."
   (
     umask 077
     while IFS= read -r line || [ -n "$line" ]; do
@@ -584,6 +598,8 @@ update_env_release() { # path
     v="DIG_$k"
     [ "$(env_get "$tmp" "$k")" = "${!v}" ] || { rm -f "$tmp"; die "could not record $k in $1."; }
   done
+  [ ! -L "$1" ] || { rm -f "$tmp"; die "$1 became a symbolic link; refusing to modify it."; }
+  chmod 600 "$tmp"
   mv -f "$tmp" "$1"
   chmod 600 "$1"
 }
@@ -887,9 +903,9 @@ wait_for_manager() { # port key
       curl -sS -o /dev/null -w '%{http_code}' -m 5 -H @- "http://127.0.0.1:$1/api/overview" 2>/dev/null || true)"
     case "$code" in
       200) return 0 ;;
-      401) die "the Manager on port $1 refuses this install's key: another Manager owns the port, or .env was edited." ;;
+      401) say "juicemount-setup: the Manager on port $1 refuses this install's key: another Manager owns the port, or .env was edited."; return 1 ;;
     esac
-    [ "$(date +%s)" -lt "$deadline" ] || { say "The Manager did not answer on port $1 in time (last HTTP status: ${code:-none})."; dc ps -a >&2 || true; dc logs --no-color --tail 30 juicemount-manager >&2 2>&1 || true; exit 1; }
+    [ "$(date +%s)" -lt "$deadline" ] || { say "The Manager did not answer on port $1 in time (last HTTP status: ${code:-none})."; dc ps -a >&2 || true; dc logs --no-color --tail 30 juicemount-manager >&2 2>&1 || true; return 1; }
     sleep 3
   done
 }
@@ -927,6 +943,197 @@ start_and_report() {
   printf 'Sign-in key:  %s\n' "$key"
 }
 
+# ---- upgrade ----------------------------------------------------------------
+
+refuse_symlinks() {
+  local p
+  for p in "$CDIR" "$CDIR/minio" "$CDIR/overlays" "$CDIR/.env" "$CDIR/docker-compose.override.yml" "${SUPPORT_FILES[@]/#/$CDIR/}"; do
+    [ ! -L "$p" ] || die "$p is a symbolic link; refusing to modify it."
+  done
+}
+
+mode_for_support() {
+  case "$1" in minio/*.sh) echo 755 ;; *) echo 644 ;; esac
+}
+
+atomic_replace() { # src dst mode
+  local tmp
+  [ ! -L "$2" ] || return 1
+  mkdir -p "$(dirname "$2")" || return 1
+  tmp="$(mktemp "$2.new.XXXXXX")" || return 1
+  if cp "$1" "$tmp" && chmod "$3" "$tmp" && [ ! -L "$2" ] && mv -f "$tmp" "$2"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# Scoped first-party app services only (never redis, minio, minio-keys, juicefs-init).
+upgrade_services() {
+  local svc active running_kd
+  active="$(dc config --services 2>/dev/null || true)"
+  for svc in respproxy juicemount-manager juicefarm; do
+    ! printf '%s\n' "$active" | grep -qx "$svc" || printf '%s\n' "$svc"
+  done
+  running_kd="$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=minio-keyd" | sed -n 1p)"
+  if printf '%s\n' "$active" | grep -qx minio-keyd || [ -n "$running_kd" ]; then
+    printf '%s\n' minio-keyd
+  fi
+}
+
+rollback_upgrade() { # backup_dir had_override svcs...
+  local bdir="$1" had_override="$2" s
+  shift 2
+  (umask 077 && atomic_replace "$bdir/.env" "$CDIR/.env" 600) || say "CRITICAL: could not restore $CDIR/.env from $bdir/.env."
+  for s in "${SUPPORT_FILES[@]}"; do
+    [ ! -f "$bdir/$s" ] || atomic_replace "$bdir/$s" "$CDIR/$s" "$(mode_for_support "$s")" || say "CRITICAL: could not restore $CDIR/$s from $bdir/$s."
+  done
+  if [ "$had_override" = 1 ]; then
+    atomic_replace "$bdir/docker-compose.override.yml" "$CDIR/docker-compose.override.yml" 644 || say "CRITICAL: could not restore docker-compose.override.yml."
+  elif [ -n "$OVERRIDE" ]; then
+    rm -f "$CDIR/docker-compose.override.yml"
+  fi
+  DC="$CDIR/jm-compose"
+  dc up -d --no-deps "$@" >&2 || say "CRITICAL: rollback compose up failed; inspect $bdir and $CDIR."
+}
+
+upgrade_install() {
+  local s k v old_d new_d digests_changed=0 files_changed=0 had_override=0 old_rel bdir sub subs P port key
+  local -a changed_files=() svcs=()
+
+  [ -d "$CDIR" ] && { [ -e "$CDIR/.env" ] || [ -L "$CDIR/.env" ]; } && { [ -e "$CDIR/docker-compose.yml" ] || [ -L "$CDIR/docker-compose.yml" ]; } ||
+    die "no existing juicemount-setup install found in $CDIR; --upgrade never creates a fresh install."
+  refuse_symlinks
+  [ -f "$CDIR/.env" ] && [ -f "$CDIR/docker-compose.yml" ] ||
+    die "no existing juicemount-setup install found in $CDIR; --upgrade never creates a fresh install."
+  check_env "$CDIR/.env"
+  check_redis_acl
+
+  if [ ${#IMPORTS[@]} -eq 0 ]; then
+    PRESERVED_IMPORTS="$(sed -n 's/^[[:space:]]*- \([^#[:space:]]*:\/sources\/[^[:space:]]*:ro\).*/\1/p' "$CDIR/docker-compose.yml")"
+  fi
+
+  stage_release
+  stage_files
+  subs="$(data_subdirs "$STAGE/src/docker-compose.yml" "$COMPOSE_DATA_PREFIX")"
+  [ -n "$subs" ] || die "docker-compose.yml mounts no data folder."
+  if [ "$MODE" = zfs ]; then
+    for sub in $subs; do
+      zfs_exists "$ROOT_DS/$sub" && continue
+      ! has_content "$ROOT/$sub" || die "$ROOT/$sub is a folder with content, not a dataset; a new dataset would hide it. Nothing was changed."
+    done
+  fi
+
+  P="$STAGE/compose"
+  mkdir -p "$P/minio" "$P/overlays"
+  render_compose "$STAGE/src/docker-compose.yml" "$P/docker-compose.yml"
+  for s in "${SUPPORT_FILES[@]}"; do [ "$s" = docker-compose.yml ] || cp "$STAGE/src/$s" "$P/$s"; done
+  if [ -n "$OVERRIDE" ]; then cp "$OVERRIDE" "$P/docker-compose.override.yml"
+  elif [ -f "$CDIR/docker-compose.override.yml" ]; then cp "$CDIR/docker-compose.override.yml" "$P/"; fi
+  [ ! -d "$CDIR/overlays" ] || cp -R "$CDIR/overlays/." "$P/overlays/"
+  write_check_env "$P/.env" "$CDIR/.env"
+  DC="$P/jm-compose"
+  write_wrapper "$DC" "$P"
+  validate_compose "$ROOT"
+  check_tcp_congestion
+
+  mapfile -t svcs < <(upgrade_services)
+  [ ${#svcs[@]} -gt 0 ] || die "no upgradeable first-party services found in compose configuration."
+
+  old_rel="$(env_get "$CDIR/.env" JM_SETUP_RELEASE)"
+  say ""
+  say "JuiceMount upgrade ($ROOT)"
+  say "  Release:   ${old_rel:-unknown} -> $RELEASE_NAME (commit $COMMIT)"
+  for k in "${DIGESTS[@]}"; do
+    old_d="$(env_get "$CDIR/.env" "$k")"
+    v="DIG_$k"; new_d="${!v}"
+    if [ "$old_d" = "$new_d" ]; then
+      say "  $k: $old_d (unchanged)"
+    else
+      say "  $k: $old_d -> $new_d"
+      digests_changed=1
+    fi
+  done
+  for s in "${SUPPORT_FILES[@]}"; do
+    if [ ! -f "$CDIR/$s" ] || ! cmp -s "$P/$s" "$CDIR/$s"; then
+      changed_files+=("$s")
+      files_changed=1
+    fi
+  done
+  if [ -n "$OVERRIDE" ] && { [ ! -f "$CDIR/docker-compose.override.yml" ] || ! cmp -s "$P/docker-compose.override.yml" "$CDIR/docker-compose.override.yml"; }; then
+    changed_files+=(docker-compose.override.yml)
+    files_changed=1
+  fi
+  say "  Files:     ${changed_files[*]:-(unchanged)}"
+  say "  Services:  ${svcs[*]} (scoped --no-deps; redis and minio untouched)"
+  say ""
+
+  if [ "$digests_changed" = 0 ] && [ "$files_changed" = 0 ]; then
+    say "Already up to date (release $RELEASE_NAME); nothing changed."
+    return 0
+  fi
+  [ "$DRY" = 0 ] || { say "Dry run: every check passed; nothing was changed."; return 0; }
+  confirm
+
+  take_lock
+  [ -z "$(env_get "$CDIR/.env" JM_SETUP_RELEASE)" ] || secure_root fix
+
+  say "Downloading images..."
+  dc pull --quiet "${svcs[@]}" || die "could not download an image (message above). Nothing was changed."
+
+  bdir="$CDIR/.upgrade-backup-$(date -u +%Y%m%dT%H%M%SZ)"
+  if ! (umask 077 && mkdir "$bdir") 2>/dev/null; then
+    bdir="$bdir-$$"
+    (umask 077 && mkdir "$bdir") || die "could not create backup directory $bdir."
+  fi
+  chmod 700 "$bdir"
+  mkdir -p "$bdir/minio"
+  (umask 077 && cp "$CDIR/.env" "$bdir/.env")
+  chmod 600 "$bdir/.env"
+  cmp -s "$CDIR/.env" "$bdir/.env" || die "backup verification failed for .env."
+  for s in "${SUPPORT_FILES[@]}"; do
+    [ ! -f "$CDIR/$s" ] || cp "$CDIR/$s" "$bdir/$s"
+  done
+  if [ -f "$CDIR/docker-compose.override.yml" ]; then
+    had_override=1
+    cp "$CDIR/docker-compose.override.yml" "$bdir/docker-compose.override.yml"
+  fi
+  say "Backup snapshot saved at $bdir"
+
+  if [ "$MODE" = zfs ]; then
+    local -a zopts=(-o acltype=posixacl)
+    if zfs get -H -o value aclmode "$POOL" >/dev/null 2>&1; then zopts+=(-o aclmode=discard); fi
+    for sub in $subs; do zfs_exists "$ROOT_DS/$sub" || zfs create -p "${zopts[@]}" "$ROOT_DS/$sub" || die "could not create dataset $ROOT_DS/$sub."; done
+  else
+    for sub in $subs; do mkdir -p "$ROOT/$sub"; done
+  fi
+
+  refuse_symlinks
+  for s in "${SUPPORT_FILES[@]}"; do
+    atomic_replace "$P/$s" "$CDIR/$s" "$(mode_for_support "$s")" || die "could not write $CDIR/$s."
+  done
+  if [ -n "$OVERRIDE" ]; then
+    atomic_replace "$P/docker-compose.override.yml" "$CDIR/docker-compose.override.yml" 644 || die "could not write $CDIR/docker-compose.override.yml."
+  fi
+  write_wrapper "$CDIR/jm-compose" "$CDIR"
+  DC="$CDIR/jm-compose"
+  update_env_release "$CDIR/.env"
+  check_env "$CDIR/.env"
+
+  say "Upgrading services (${svcs[*]})..."
+  port="$(dc port juicemount-manager 8080 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | sed -n 1p)"
+  port="${port:-30190}"
+  key="$(env_get "$CDIR/.env" JM_ADMIN_KEY)"
+  if ! dc config --quiet || ! dc up -d --no-deps "${svcs[@]}" >&2 || ! wait_for_manager "$port" "$key"; then
+    say "ERROR: upgrade failed; rolling back to prior release from $bdir..."
+    rollback_upgrade "$bdir" "$had_override" "${svcs[@]}"
+    die "upgrade failed and was rolled back (backup kept at $bdir)."
+  fi
+
+  printf 'Manager URL:  http://%s:%s\n' "$HOST" "$port"
+  printf 'Sign-in key:  %s\n' "$key"
+}
+
 # ---- main -------------------------------------------------------------------
 
 main() {
@@ -940,6 +1147,11 @@ main() {
   check_project_owner
   STAGE="$(mktemp -d)"
   check_zfs_state
+
+  if [ "$UPGRADE" = 1 ]; then
+    upgrade_install
+    return
+  fi
 
   local installed=0 started=0 sub subs datasets="" created="" s P
   [ -f "$CDIR/.env" ] && installed=1
@@ -957,7 +1169,7 @@ main() {
     # A started install is never changed, and never upgraded.
     if { [ "$RELEASE" != latest ] && [ "$RELEASE" != "v$(env_get "$CDIR/.env" JM_SETUP_RELEASE)" ]; } ||
        { ! no_content_options && [ "$(options_signature)" != "$(env_get "$CDIR/.env" JM_SETUP_OPTIONS)" ]; }; then
-      die "$ROOT is a started install. juicemount-setup never changes it, and upgrading a setup-made install is not supported yet. Run it again with no options, or with exactly the options of the first install; nothing was changed."
+      die "$ROOT is a started install. Without --upgrade, juicemount-setup never changes it; pass --upgrade to upgrade it, or run it again with no options or with exactly the options of the first install. Nothing was changed."
     fi
     DC="$CDIR/jm-compose"
     if [ ! -x "$DC" ]; then DC="$STAGE/jm-compose"; write_wrapper "$DC" "$CDIR"; fi

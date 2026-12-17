@@ -211,8 +211,8 @@ Running the same command again is safe:
     Manager");
   - a started install is given options other than the ones it was installed
     with (`--source`, `--images-env`, `--override`, `--import`, or a
-    `--release` other than the one it runs). Run it with no options, or with
-    exactly the same ones;
+    `--release` other than the one it runs) without `--upgrade`. Run it
+    with no options, with exactly the same ones, or pass `--upgrade`;
   - the Compose project name already runs from another folder: setup never
     takes over another install;
   - a data folder already holds data but `.env` is missing, or `.env` lacks a
@@ -224,11 +224,34 @@ Running the same command again is safe:
   `--release` (new compose files and digests), `--override` or `--import`.
   Its secrets stay as they are.
 
-**Upgrading a setup-made install is not supported yet.** The command never
-upgrades a started install. Do not use `server/scripts/rollout-compose.sh` or
-`update-server.sh` on it: they expect a git checkout and would recreate
-services from the unrendered compose, with its sample paths. Keep the install
-on its release until an upgrade path for setup-made installs exists.
+### Upgrading a setup-made install
+
+Pass `--upgrade` to upgrade an existing setup-made install (never creates a
+fresh install, never touches secrets, settings, overlays, `redis`, `minio`,
+`minio-keys`, or `juicefs-init`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash -s -- --upgrade --dry-run
+curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash -s -- --upgrade
+```
+
+1. **Pre-flight & diff:** validates the target release's `SHA256SUMS`,
+   `release-manifest.json`, digests, and rendered compose in staging first, then
+   prints a per-service digest diff and changed support files. If nothing
+   changed, it exits 0 without recreating anything; `--dry-run` stops here.
+2. **Snapshot & scoped rollout:** saves a `0700` backup in
+   `<data>/compose/.upgrade-backup-<timestamp>/` (with `0600` `.env`, prior
+   `docker-compose.yml`, and support files), updates only the four image digests
+   and changed support files, and runs `docker compose up -d --no-deps` on
+   `respproxy`, `juicemount-manager`, `juicefarm` (and `minio-keyd` when active).
+3. **Automatic rollback:** if `up -d` or the Manager health probe fails, it
+   automatically restores `.env`, `docker-compose.yml`, and support files from
+   the backup snapshot, runs scoped `up -d --no-deps` for the prior release,
+   prints the backup path, and exits 1.
+
+Do not use `server/scripts/rollout-compose.sh` or `update-server.sh` on a
+setup-made install: they expect a git checkout and would recreate services from
+the unrendered compose.
 
 ### All options
 
@@ -236,6 +259,7 @@ on its release until an upgrade path for setup-made installs exists.
 |---|---|
 | `--yes` | Do not ask for confirmation. |
 | `--dry-run` | Run every check and show the plan; change nothing. |
+| `--upgrade` | Upgrade an existing setup-made install (digest diff, backup snapshot, scoped rollout, automatic rollback). |
 | `--pool NAME` | ZFS: create the datasets on this pool. |
 | `--dir PATH` | Keep all data in this folder; create no dataset. |
 | `--release vX.Y.Z` | Install this release (compose files and image digests) instead of the latest. |
@@ -428,8 +452,8 @@ service.
 ## Upgrading installs made by hand
 
 The sections below apply to installs made by hand (appendix) or before the
-setup command existed. They do not upgrade a setup-made install; upgrading
-those is not supported yet (see "Running it again").
+setup command existed. For setup-made installs, use `--upgrade` (see
+"Upgrading a setup-made install").
 
 ## Upgrading from --trash-days 0 (SLICE 3 trash retention)
 

@@ -321,9 +321,23 @@ use the service-scoped [Compose rollout procedure](COMPOSE-ROLLOUT.md).
 It verifies the previous configuration and digest-pinned images, updates only
 Manager and farm, and restores previous images on failed verification.
 
-An install made by `juicemount-setup` is **not** covered by that script
-either: it is not a git checkout, and the script would recreate services from
-the unrendered compose. Upgrading a setup-made install is not supported yet.
+An install made by `juicemount-setup` is **not** covered by `rollout-compose.sh`
+either: it is not a git checkout, and that script would recreate services from
+the unrendered compose. Instead, pass `--upgrade` to `juicemount-setup.sh`
+(use `--dry-run` first to inspect the digest diff and scoped service plan):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash -s -- --upgrade --dry-run
+curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash -s -- --upgrade
+```
+
+`--upgrade` validates the target release in staging, saves a `0700` backup
+snapshot in `<data>/compose/.upgrade-backup-<timestamp>/`, updates only the four
+image digests and support files (keeping all secrets, settings, and overlays),
+recreates only the scoped first-party app services (`respproxy`,
+`juicemount-manager`, `juicefarm`, and `minio-keyd` when active — never `redis`,
+`minio`, `minio-keys`, or `juicefs-init`), and rolls back automatically if `up -d`
+or Manager health verification fails.
 
 TrueNAS Apps-generated Compose projects are **not** covered by that script.
 Do not run the standalone `update-server.sh` against Compose-owned services

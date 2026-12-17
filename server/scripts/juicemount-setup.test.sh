@@ -92,6 +92,7 @@ case "$1" in
   ps)
     case "$*" in
       *com.docker.compose.service=redis*) [ ! -f "$FAKE_DIR/running" ] || [ -n "${FAKE_NO_REDIS:-}" ] || echo cid-redis ;;
+      *com.docker.compose.service=minio-keyd*) [ -z "${FAKE_KEYD_RUNNING:-}" ] || echo cid-keyd ;;
       *) [ -f "$FAKE_DIR/running" ] && echo cid-1 ;;
     esac
     [ "$*" != "ps -aq" ] || [ -z "${FAKE_OTHER:-}" ] || echo cid-other
@@ -148,6 +149,23 @@ case "$cmd $*" in
         echo "$img"
       done ;;
   "config --hash *") printf 'juicemount-manager hash-1\nredis hash-1\n' ;;
+  "config --services")
+    profs="$(sed -n 's/^COMPOSE_PROFILES=//p' "$envf" | tail -n 1)"
+    awk -v profs="$profs" '
+      BEGIN { split(profs, pa, ",") }
+      function has_prof(line,   i) {
+        for (i in pa) if (pa[i] != "" && index(line, pa[i]) > 0) return 1
+        return 0
+      }
+      /^services:/ { in_s = 1; next }
+      in_s && /^[^[:space:]#]/ { in_s = 0 }
+      in_s && /^  [a-z0-9-]+:/ {
+        if (svc != "" && show) print svc
+        svc = $1; sub(/:.*/, "", svc); show = 1; next
+      }
+      in_s && svc != "" && /^    profiles:/ { if (!has_prof($0)) show = 0 }
+      END { if (svc != "" && show) print svc }
+    ' "${files[@]}" ;;
   "config ")
     grep -v '^[[:space:]]*#' "${files[0]}" | sed -n 's/^[[:space:]]*- \([./][^:]*\):.*/\1/p' | while read -r s; do
       case "$s" in ./*) s="$dir/${s#./}" ;; esac
@@ -156,9 +174,13 @@ case "$cmd $*" in
     printf '      - mode: ingress\n        target: 80\n        published: "%s"\n        protocol: %s\n' "${FAKE_PORT:-1}" "${FAKE_PORT_PROTO:-tcp}"
     # What Compose renders from sysctls/environment in the files (test 4b).
     [ -z "${FAKE_CONFIG_EXTRA:-}" ] || printf '%b\n' "$FAKE_CONFIG_EXTRA" ;;
-  "pull --quiet") [ "${FAKE_FAIL:-}" = pull ] && { echo 'pull denied' >&2; exit 1; }; exit 0 ;;
-  "up -d")
+  "pull --quiet"*) [ "${FAKE_FAIL:-}" = pull ] && { echo 'pull denied' >&2; exit 1; }; exit 0 ;;
+  "up -d"*)
     [ "${FAKE_FAIL:-}" = up ] && { echo 'juicefs-init did not complete successfully' >&2; exit 1; }
+    if [ -n "${FAKE_UPGRADE_FAIL:-}" ] && [ ! -f "$FAKE_DIR/up_failed_once" ]; then
+      : > "$FAKE_DIR/up_failed_once"
+      echo 'simulated up failure' >&2; exit 1
+    fi
     printf '%s\n' "$dir" > "$FAKE_DIR/running" ;;
   "ps -aq "*) echo "cid-${*: -1}" ;;
   "port juicemount-manager 8080") echo 0.0.0.0:30190 ;;
@@ -257,7 +279,7 @@ run_plain() {
 reset() {
   rm -rf "$FAKE_DIR" "$WORK/data"; mkdir -p "$FAKE_DIR"; : > "$FAKE_LOG"; write_release a b
   unset FAKE_FAIL FAKE_HTTP FAKE_INIT_EXIT FAKE_OLD_RELEASE FAKE_OTHER FAKE_PORT FAKE_PORT_PROTO FAKE_HAVE_HASH FAKE_UNMOUNTED FAKE_LOCKED FAKE_COMPOSE_VERSION
-  unset FAKE_NO_REDIS FAKE_RENDERED_ACL FAKE_HAVE_HASH_REDIS FAKE_REDIS_RUNNING FAKE_NFSV4 FAKE_NO_ACLMODE
+  unset FAKE_NO_REDIS FAKE_RENDERED_ACL FAKE_HAVE_HASH_REDIS FAKE_REDIS_RUNNING FAKE_NFSV4 FAKE_NO_ACLMODE FAKE_KEYD_RUNNING FAKE_UPGRADE_FAIL
 }
 envval() { sed -n "s/^$2=//p" "$1"; }
 secrets_of() { grep -E '^(JM_ADMIN_KEY|MINIO_ROOT_PASSWORD|JM_[A-Z_]*_PASSWORD|JM_OBJ_[A-Z]*_SECRET_KEY)=' "$1"; }
@@ -341,7 +363,7 @@ ok "re-runs (with --dir, with no options, with --release of the installed releas
 
 # 3. Started install: identical options accepted, other options refused.
 run_plain --dir "$D" --release v1.2.3
-[ "$rc" = 1 ] && grep -q 'upgrading a setup-made install is not supported yet' "$WORK/err" || fail "--release on a started install refused"
+[ "$rc" = 1 ] && grep -q 'pass --upgrade' "$WORK/err" || fail "--release on a started install refused"
 run_plain --dir "$D" --override "$SERVER/docker-compose.link.yml"
 [ "$rc" = 1 ] && grep -q 'never changes it' "$WORK/err" || fail "--override on a started install refused"
 [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml redis.conf minio/*)" = "$sum" ] || fail "refusals change nothing"
@@ -723,5 +745,170 @@ for cut in 2 4 8; do
   [ "$rc" != 0 ] && [ ! -s "$FAKE_LOG" ] || fail "a download cut by $cut bytes runs nothing"
 done
 ok "piped --help prints the options; a truncated download runs nothing"
+
+# ---- --upgrade tests ----------------------------------------------------
+write_target_release() { # m f r p ver
+  {
+    echo "JM_MANAGER_DIGEST=sha256:$(hex64 "$1")"
+    echo "JM_FARM_DIGEST=sha256:$(hex64 "$2")"
+    echo "JM_FARM_RENDER_DIGEST=sha256:$(hex64 "$3")"
+    echo "JM_RESPPROXY_DIGEST=sha256:$(hex64 "$4")"
+  } > "$FAKE_DIR/server-images.env"
+  cat > "$FAKE_DIR/release-manifest.json" <<JSON
+{
+  "build_number": "100",
+  "commit": "$FAKE_COMMIT",
+  "server_images": {
+    "JM_FARM_DIGEST": {
+      "digest": "sha256:$(hex64 "$2")"
+    },
+    "JM_FARM_RENDER_DIGEST": {
+      "digest": "sha256:$(hex64 "$3")"
+    },
+    "JM_MANAGER_DIGEST": {
+      "digest": "sha256:$(hex64 "$1")"
+    },
+    "JM_RESPPROXY_DIGEST": {
+      "digest": "sha256:$(hex64 "$4")"
+    }
+  },
+  "version": "$5"
+}
+JSON
+  (cd "$FAKE_DIR" && sha256sum release-manifest.json server-images.env > SHA256SUMS)
+}
+
+# 21. --upgrade refused when no existing install exists.
+reset
+run_plain --upgrade --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q 'no existing juicemount-setup install found' "$WORK/err" && nothing_written "$D/compose" ||
+  fail "--upgrade on missing install refused"
+ok "--upgrade refuses an empty directory and never creates a fresh install"
+
+# 22. --upgrade --dry-run prints digest diff and scoped plan, leaves disk & Docker untouched.
+reset
+run_plain --yes --dir "$D"
+[ "$rc" = 0 ] || fail "setup before upgrade dry-run failed"
+printf 'TZ=America/Chicago\nJM_SMART_FOLDERS=on\n' >> "$D/compose/.env"
+cp "$SERVER/docker-compose.link.yml" "$D/compose/overlays/docker-compose.link.yml"
+snap_before="$(cd "$D/compose" && sha256sum .env docker-compose.yml redis.conf redis.acl minio/* overlays/docker-compose.link.yml)"
+cp -a "$SERVER" "$WORK/upsrc"
+printf '\n# upgraded comment\n' >> "$WORK/upsrc/minio/keyd.sh"
+write_target_release e f 1 2 9.9.10
+: > "$FAKE_LOG"
+run_plain --upgrade --dry-run --dir "$D" --source "$WORK/upsrc" --release v9.9.10
+[ "$rc" = 0 ] || fail "--upgrade --dry-run exits 0 (rc=$rc)"
+grep -q "JM_MANAGER_DIGEST: sha256:$(hex64 a) -> sha256:$(hex64 e)" "$WORK/err" &&
+  grep -q "JM_FARM_DIGEST: sha256:$(hex64 b) -> sha256:$(hex64 f)" "$WORK/err" &&
+  grep -q "JM_FARM_RENDER_DIGEST: sha256:$(hex64 c) -> sha256:$(hex64 1)" "$WORK/err" &&
+  grep -q "JM_RESPPROXY_DIGEST: sha256:$(hex64 d) -> sha256:$(hex64 2)" "$WORK/err" &&
+  grep -q 'minio/keyd.sh' "$WORK/err" &&
+  grep -q 'Services:  respproxy juicemount-manager juicefarm minio-keyd' "$WORK/err" ||
+  fail "--upgrade --dry-run prints digest diff, changed files, and scoped services"
+[ "$(cd "$D/compose" && sha256sum .env docker-compose.yml redis.conf redis.acl minio/* overlays/docker-compose.link.yml)" = "$snap_before" ] ||
+  fail "--upgrade --dry-run modifies no files"
+! grep -q 'pull\|up -d' "$FAKE_LOG" && [ -z "$(find "$D/compose" -maxdepth 1 -name '.upgrade-backup-*')" ] ||
+  fail "--upgrade --dry-run does not pull, recreate, or create backup"
+ok "--upgrade --dry-run prints digest diff and scoped service plan without touching disk or Docker"
+
+# 23. --upgrade --yes updates digests + changed support files, preserves secrets/settings/perms,
+#     creates 0700 backup snapshot, and runs scoped up -d --no-deps (never redis/minio).
+secrets_before="$(secrets_of "$D/compose/.env")"
+: > "$FAKE_LOG"
+run_plain --upgrade --yes --dir "$D" --source "$WORK/upsrc" --release v9.9.10
+[ "$rc" = 0 ] || fail "--upgrade --yes exits 0 (rc=$rc)"
+[ "$(wc -l < "$WORK/out")" = 2 ] && grep -qx 'Manager URL:  http://nas.example:30190' "$WORK/out" ||
+  fail "--upgrade --yes prints Manager URL and Sign-in key"
+[ "$(secrets_of "$D/compose/.env")" = "$secrets_before" ] || fail "all secrets preserved byte for byte"
+[ "$(envval "$D/compose/.env" TZ)" = "America/Chicago" ] &&
+  [ "$(envval "$D/compose/.env" JM_SMART_FOLDERS)" = on ] &&
+  [ "$(envval "$D/compose/.env" JM_OBJ_VERSIONING)" = on ] &&
+  [ "$(envval "$D/compose/.env" JM_OBJ_PER_MAC_SERVER)" = 1 ] &&
+  [ "$(envval "$D/compose/.env" COMPOSE_PROFILES)" = per-mac ] ||
+  fail "existing settings and custom operator lines preserved"
+[ "$(envval "$D/compose/.env" JM_MANAGER_DIGEST)" = "sha256:$(hex64 e)" ] &&
+  [ "$(envval "$D/compose/.env" JM_FARM_DIGEST)" = "sha256:$(hex64 f)" ] &&
+  [ "$(envval "$D/compose/.env" JM_FARM_RENDER_DIGEST)" = "sha256:$(hex64 1)" ] &&
+  [ "$(envval "$D/compose/.env" JM_RESPPROXY_DIGEST)" = "sha256:$(hex64 2)" ] &&
+  [ "$(envval "$D/compose/.env" JM_SETUP_RELEASE)" = 9.9.10 ] ||
+  fail "all 4 digests and release updated"
+[ "$(stat -c %a "$D/compose/.env")" = 600 ] || fail ".env permissions remain 0600"
+cmp -s "$WORK/upsrc/minio/keyd.sh" "$D/compose/minio/keyd.sh" && [ -x "$D/compose/minio/keyd.sh" ] ||
+  fail "changed support file updated with 0755 mode"
+cmp -s "$SERVER/docker-compose.link.yml" "$D/compose/overlays/docker-compose.link.yml" ||
+  fail "overlays preserved"
+bdir="$(find "$D/compose" -maxdepth 1 -type d -name '.upgrade-backup-*' | head -n 1)"
+[ -n "$bdir" ] && [ "$(stat -c %a "$bdir")" = 700 ] && [ "$(stat -c %a "$bdir/.env")" = 600 ] &&
+  [ "$(envval "$bdir/.env" JM_MANAGER_DIGEST)" = "sha256:$(hex64 a)" ] &&
+  [ -f "$bdir/docker-compose.yml" ] && [ -f "$bdir/minio/keyd.sh" ] ||
+  fail "0700 backup snapshot with 0600 .env and support files created"
+up_line="$(grep 'up -d --no-deps' "$FAKE_LOG" | tail -n 1)"
+[[ "$up_line" == *"up -d --no-deps respproxy juicemount-manager juicefarm minio-keyd" ]] ||
+  fail "scoped services passed to up -d --no-deps (got: $up_line)"
+for forbidden in redis minio minio-keys juicefs-init; do
+  [[ " ${up_line#*up -d --no-deps } " != *" $forbidden "* ]] || fail "forbidden service $forbidden passed to up -d"
+done
+ok "--upgrade --yes updates digests/files, preserves secrets/settings/0600, saves backup, and recreates only scoped app services"
+
+# 24. Re-running --upgrade --yes against the same target is a clean no-op; without per-mac, minio-keyd is omitted.
+: > "$FAKE_LOG"
+bcount_before="$(find "$D/compose" -maxdepth 1 -type d -name '.upgrade-backup-*' | wc -l)"
+run_plain --upgrade --yes --dir "$D" --source "$WORK/upsrc" --release v9.9.10
+[ "$rc" = 0 ] && grep -q 'Already up to date' "$WORK/err" &&
+  ! grep -q 'pull\|up -d' "$FAKE_LOG" &&
+  [ "$(find "$D/compose" -maxdepth 1 -type d -name '.upgrade-backup-*' | wc -l)" = "$bcount_before" ] ||
+  fail "re-running --upgrade against same target must be a no-op"
+sed -i '/^COMPOSE_PROFILES=/d' "$D/compose/.env"
+write_target_release 3 4 5 6 9.9.11
+: > "$FAKE_LOG"
+run_plain --upgrade --yes --dir "$D" --source "$WORK/upsrc" --release v9.9.11
+[ "$rc" = 0 ] || fail "--upgrade without per-mac profile exits 0"
+up_line="$(grep 'up -d --no-deps' "$FAKE_LOG" | tail -n 1)"
+[[ "$up_line" == *"up -d --no-deps respproxy juicemount-manager juicefarm" ]] &&
+  ! printf '%s\n' "$up_line" | grep -qw minio-keyd ||
+  fail "minio-keyd omitted when per-mac profile is not active (got: $up_line)"
+ok "re-running --upgrade on same release is a clean no-op; minio-keyd is skipped when profile is inactive"
+
+# 25. Failed Manager readiness (and up -d failure) triggers automatic rollback.
+pre_env_sha="$(sha256sum < "$D/compose/.env")"
+pre_yml_sha="$(sha256sum < "$D/compose/docker-compose.yml")"
+pre_keyd_sha="$(sha256sum < "$D/compose/minio/keyd.sh")"
+printf '\n# bad change\n' >> "$WORK/upsrc/minio/keyd.sh"
+write_target_release 7 8 9 0 9.9.12
+: > "$FAKE_LOG"
+JM_SETUP_WAIT_SECONDS=0 FAKE_HTTP=503 run_plain --upgrade --yes --dir "$D" --source "$WORK/upsrc" --release v9.9.12
+[ "$rc" = 1 ] && grep -q 'rolled back' "$WORK/err" && grep -q '.upgrade-backup-' "$WORK/err" ||
+  fail "failed readiness triggers rollback with diagnostics and backup location (rc=$rc)"
+[ "$(sha256sum < "$D/compose/.env")" = "$pre_env_sha" ] &&
+  [ "$(sha256sum < "$D/compose/docker-compose.yml")" = "$pre_yml_sha" ] &&
+  [ "$(sha256sum < "$D/compose/minio/keyd.sh")" = "$pre_keyd_sha" ] &&
+  [ "$(stat -c %a "$D/compose/.env")" = 600 ] ||
+  fail "automatic rollback restores .env, docker-compose.yml, and support files byte for byte"
+[ "$(grep -c 'up -d --no-deps respproxy juicemount-manager juicefarm' "$FAKE_LOG")" -ge 2 ] ||
+  fail "scoped rollback up -d --no-deps ran"
+: > "$FAKE_LOG"
+FAKE_UPGRADE_FAIL=1 run_plain --upgrade --yes --dir "$D" --source "$WORK/upsrc" --release v9.9.12
+[ "$rc" = 1 ] && [ "$(sha256sum < "$D/compose/.env")" = "$pre_env_sha" ] &&
+  [ "$(grep -c 'up -d --no-deps respproxy juicemount-manager juicefarm' "$FAKE_LOG")" -eq 2 ] ||
+  fail "failed up -d also rolls back files and runs scoped rollback up -d"
+ok "failed Manager readiness or up -d triggers automatic byte-for-byte rollback and scoped restore"
+
+# 26. Symlinked .env or compose files are refused safely.
+cp "$D/compose/.env" "$WORK/real.env"
+echo "UNCHANGED" > "$WORK/secret-target"
+mv "$D/compose/.env" "$D/compose/.env.orig"
+ln -s "$WORK/secret-target" "$D/compose/.env"
+run_plain --upgrade --yes --dir "$D" --source "$WORK/upsrc" --release v9.9.12
+[ "$rc" = 1 ] && grep -q 'symbolic link' "$WORK/err" && [ "$(cat "$WORK/secret-target")" = UNCHANGED ] ||
+  fail "symlinked .env refused without modifying target"
+mv -f "$D/compose/.env.orig" "$D/compose/.env"
+mv "$D/compose/docker-compose.yml" "$D/compose/docker-compose.yml.orig"
+ln -s "$WORK/secret-target" "$D/compose/docker-compose.yml"
+run_plain --upgrade --yes --dir "$D" --source "$WORK/upsrc" --release v9.9.12
+[ "$rc" = 1 ] && grep -q 'symbolic link' "$WORK/err" && [ "$(cat "$WORK/secret-target")" = UNCHANGED ] ||
+  fail "symlinked docker-compose.yml refused without modifying target"
+mv -f "$D/compose/docker-compose.yml.orig" "$D/compose/docker-compose.yml"
+rm -rf "$WORK/upsrc"
+ok "symlinked .env and compose files are refused safely without touching symlink targets"
 
 echo "juicemount-setup tests: $pass passed"
