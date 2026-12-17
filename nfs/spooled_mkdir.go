@@ -787,7 +787,7 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 	name := path.Base(p.Path)
 	err := error(syscall.ESRCH)
 	if !syntheticInode(p.Inode) && d.dirInodes != nil {
-		parentIno, perr := d.parentInode(store, path.Dir(p.Path))
+		parentIno, perr := d.parentInode(rt, store, path.Dir(p.Path))
 		if perr != nil {
 			return perr
 		}
@@ -795,7 +795,7 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 		if errors.Is(err, syscall.ENOENT) {
 			// A stale mirror inode, or the parent was removed remotely:
 			// resolve it on the mount, recreating the chain if needed.
-			if parentIno, perr = d.parentInodeFromMount(path.Dir(p.Path)); perr != nil {
+			if parentIno, perr = d.parentInodeFromMount(rt, path.Dir(p.Path)); perr != nil {
 				return perr
 			}
 			err = d.dirInodes.ctl.mkdirInode(parentIno, name, mode, p.Inode)
@@ -885,7 +885,7 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 
 // parentInode resolves the volume inode of folder parent without a round
 // trip when the mirror knows it.
-func (d *Drainer) parentInode(store *metadata.Store, parent string) (uint64, error) {
+func (d *Drainer) parentInode(rt drainRoute, store *metadata.Store, parent string) (uint64, error) {
 	if parent == "." || parent == "" {
 		return 1, nil
 	}
@@ -896,19 +896,18 @@ func (d *Drainer) parentInode(store *metadata.Store, parent string) (uint64, err
 			}
 		}
 	}
-	return d.parentInodeFromMount(parent)
+	return d.parentInodeFromMount(rt, parent)
 }
 
 // parentInodeFromMount resolves parent on the mount, recreating it (and its
 // own parents) when it was removed remotely, as a file drain does.
-func (d *Drainer) parentInodeFromMount(parent string) (uint64, error) {
+func (d *Drainer) parentInodeFromMount(rt drainRoute, parent string) (uint64, error) {
 	if parent == "." || parent == "" {
 		return 1, nil
 	}
 	if d.spool.pendingAtOrAbove(parent) {
 		return 0, errPendingParent
 	}
-	rt := d.nsRoute()
 	fi, err := d.nsLstat(rt, parent)
 	if errors.Is(err, os.ErrNotExist) {
 		if err = d.nsMkdirAll(rt, parent, 0o755); err == nil {
@@ -1012,7 +1011,7 @@ func (h *JuiceMountHandler) resolvePendingDirNameTaken(p string) (string, error)
 		if h.store.LookupByPath(c) != nil {
 			continue
 		}
-		if _, err := os.Lstat(jfs.fullPath(c)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := h.lstatErr(c); !errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err := jfs.Rename(p, c); err != nil {

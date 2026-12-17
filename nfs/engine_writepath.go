@@ -7,7 +7,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 )
@@ -41,13 +43,55 @@ func (h *JuiceMountHandler) writeRoute() (MetaEngine, WriteEngine) {
 	return nil, nil
 }
 
+// writeCtx bounds a drainer call.
 func writeCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), mutationOpTimeout())
+}
+
+// retainedWriteTimeout bounds a foreground mutation. runNamespaceOperation
+// answers its RPC at mutationOpTimeout but keeps the worker, so the engine
+// call must outlive that deadline or the worker is cut as JUKEBOX goes out and
+// can neither finish nor record the late completion a resend is answered from.
+var retainedWriteTimeout = func() time.Duration { return max(4*mutationOpTimeout(), time.Minute) }
+
+func foregroundCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), retainedWriteTimeout())
+}
+
+// foregroundErr turns an ended deadline into the retryable answer (JUKEBOX): any
+// other error is the volume's and stays as it is.
+func foregroundErr(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errFUSETimeout
+	}
+	return err
+}
+
+// writeRel is rel as a mutation names it: no "." or ".." segment (what they
+// name is the filesystem's to say, not a lexical clean-up's), and a trailing
+// "/" only for a folder to make (dir). "" is the root.
+func writeRel(rel string, dir bool) (string, error) {
+	if strings.HasSuffix(rel, "/") && !dir {
+		return "", syscall.EINVAL
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "." || seg == ".." {
+			return "", syscall.EINVAL
+		}
+	}
+	if dir {
+		rel = strings.TrimRight(rel, "/")
+	}
+	return rel, nil
 }
 
 // writeParent resolves the directory holding rel (symlinks followed) and the
 // name of rel in it.
 func (h *JuiceMountHandler) writeParent(ctx context.Context, me MetaEngine, rel string) (NodeRef, string, error) {
+	rel, err := writeRel(rel, false)
+	if err != nil {
+		return NodeRef{}, "", err
+	}
 	dir, base := path.Split(path.Clean("/" + rel))
 	if !validWriteName(base) {
 		return NodeRef{}, "", syscall.EINVAL
@@ -65,17 +109,17 @@ func (h *JuiceMountHandler) fsRename(oldrel, newrel string) error {
 	if we == nil {
 		return os.Rename(path.Join(h.fusePath, oldrel), path.Join(h.fusePath, newrel))
 	}
-	ctx, cancel := writeCtx()
+	ctx, cancel := foregroundCtx()
 	defer cancel()
 	op, ob, err := h.writeParent(ctx, me, oldrel)
 	if err != nil {
-		return err
+		return foregroundErr(err)
 	}
 	np, nb, err := h.writeParent(ctx, me, newrel)
 	if err != nil {
-		return err
+		return foregroundErr(err)
 	}
-	return we.Rename(ctx, op, ob, np, nb, 0)
+	return foregroundErr(we.Rename(ctx, op, ob, np, nb, 0))
 }
 
 // fsRemove is os.Remove: a directory by rmdir, anything else by unlink.
@@ -84,20 +128,20 @@ func (h *JuiceMountHandler) fsRemove(rel string) error {
 	if we == nil {
 		return os.Remove(path.Join(h.fusePath, rel))
 	}
-	ctx, cancel := writeCtx()
+	ctx, cancel := foregroundCtx()
 	defer cancel()
 	parent, base, err := h.writeParent(ctx, me, rel)
 	if err != nil {
-		return err
+		return foregroundErr(err)
 	}
 	a, err := me.Lookup(ctx, parent, base)
 	switch {
 	case err != nil:
-		return err
+		return foregroundErr(err)
 	case a.Mode.IsDir():
-		return we.Rmdir(ctx, parent, base)
+		return foregroundErr(we.Rmdir(ctx, parent, base))
 	}
-	return we.Unlink(ctx, parent, base)
+	return foregroundErr(we.Unlink(ctx, parent, base))
 }
 
 // fsMkdirAll is os.MkdirAll of a volume path.
@@ -106,19 +150,23 @@ func (h *JuiceMountHandler) fsMkdirAll(rel string, perm os.FileMode) error {
 	if we == nil {
 		return os.MkdirAll(path.Join(h.fusePath, rel), perm)
 	}
-	return h.engineMkdirAll(me, we, rel, perm)
+	ctx, cancel := foregroundCtx()
+	defer cancel()
+	return foregroundErr(h.engineMkdirAll(ctx, me, we, rel, perm))
 }
 
 // engineMkdirAll makes each missing folder of rel in turn. A name that is a
 // file, or a link to one, is ENOTDIR; a link to a folder is followed.
-func (h *JuiceMountHandler) engineMkdirAll(me MetaEngine, we WriteEngine, rel string, perm os.FileMode) error {
-	ctx, cancel := writeCtx()
-	defer cancel()
+func (h *JuiceMountHandler) engineMkdirAll(ctx context.Context, me MetaEngine, we WriteEngine, rel string, perm os.FileMode) error {
+	rel, err := writeRel(rel, true)
+	if err != nil {
+		return err
+	}
 	_, cur, err := h.metaResolve(ctx, me, "", true)
 	if err != nil {
 		return err
 	}
-	for _, seg := range metaSegments(path.Clean("/" + rel)) {
+	for _, seg := range metaSegments(rel) {
 		a, err := me.Lookup(ctx, cur, seg)
 		if errors.Is(err, os.ErrNotExist) {
 			if a, err = we.Mkdir(ctx, cur, seg, uint16(perm.Perm())); errors.Is(err, syscall.EEXIST) {
@@ -128,6 +176,9 @@ func (h *JuiceMountHandler) engineMkdirAll(me MetaEngine, we WriteEngine, rel st
 		next := NodeRef{Ino: a.Ino, RelPath: path.Join(cur.RelPath, seg)}
 		if err == nil && a.Mode&fs.ModeSymlink != 0 {
 			a, next, err = h.metaResolve(ctx, me, next.RelPath, true)
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+				err = syscall.EEXIST // as os.MkdirAll: a link to nothing is a name that is taken
+			}
 		}
 		if err == nil && !a.Mode.IsDir() {
 			err = syscall.ENOTDIR
@@ -146,12 +197,12 @@ func (h *JuiceMountHandler) fsSymlink(target, rel string) error {
 	if we == nil {
 		return os.Symlink(target, path.Join(h.fusePath, rel))
 	}
-	return h.engineSymlink(me, we, target, rel)
+	ctx, cancel := foregroundCtx()
+	defer cancel()
+	return foregroundErr(h.engineSymlink(ctx, me, we, target, rel))
 }
 
-func (h *JuiceMountHandler) engineSymlink(me MetaEngine, we WriteEngine, target, rel string) error {
-	ctx, cancel := writeCtx()
-	defer cancel()
+func (h *JuiceMountHandler) engineSymlink(ctx context.Context, me MetaEngine, we WriteEngine, target, rel string) error {
 	parent, base, err := h.writeParent(ctx, me, rel)
 	if err != nil {
 		return err
@@ -162,14 +213,14 @@ func (h *JuiceMountHandler) engineSymlink(me MetaEngine, we WriteEngine, target,
 
 // engineChmod is os.Chmod: a symlink is followed, to its target.
 func (h *JuiceMountHandler) engineChmod(me MetaEngine, we WriteEngine, rel string, mode os.FileMode) error {
-	ctx, cancel := writeCtx()
+	ctx, cancel := foregroundCtx()
 	defer cancel()
 	_, ref, err := h.metaResolve(ctx, me, rel, true)
 	if err != nil {
-		return err
+		return foregroundErr(err)
 	}
 	_, err = we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrMode, Mode: uint16(mode.Perm())})
-	return err
+	return foregroundErr(err)
 }
 
 // removeProbe is the type of an unmirrored name for REMOVE/RMDIR, on the
@@ -220,14 +271,18 @@ func (d *Drainer) nsMkdirAll(r drainRoute, rel string, perm os.FileMode) error {
 	if r.we == nil {
 		return os.MkdirAll(filepath.Join(d.fuseRoot, rel), perm)
 	}
-	return d.ns.engineMkdirAll(r.me, r.we, rel, perm)
+	ctx, cancel := writeCtx()
+	defer cancel()
+	return d.ns.engineMkdirAll(ctx, r.me, r.we, rel, perm)
 }
 
 func (d *Drainer) nsSymlink(r drainRoute, target, rel string) error {
 	if r.we == nil {
 		return os.Symlink(target, filepath.Join(d.fuseRoot, rel))
 	}
-	return d.ns.engineSymlink(r.me, r.we, target, rel)
+	ctx, cancel := writeCtx()
+	defer cancel()
+	return d.ns.engineSymlink(ctx, r.me, r.we, target, rel)
 }
 
 func (d *Drainer) nsReadlink(r drainRoute, rel string) (string, error) {

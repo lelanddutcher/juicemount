@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -22,6 +23,8 @@ type mutClient struct {
 	*dClient
 	next uint64
 	ops  []string
+	// gate, when set, runs first in every namespace mutation; its error ends the call.
+	gate func(ctx context.Context) error
 }
 
 // newMutClient's volume: / holds a/ (empty), ne/ (holds x), f (file), lf -> f,
@@ -79,10 +82,13 @@ func (m *mutClient) slot(parent uint64, name string, free bool) error {
 	return nil
 }
 
-func (m *mutClient) Mkdir(_ context.Context, parent uint64, name string, mode, _ uint16) (wire.Attr, error) {
+func (m *mutClient) Mkdir(ctx context.Context, parent uint64, name string, mode, _ uint16) (wire.Attr, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.note("mkdir")
+	if err := m.runGate(ctx); err != nil {
+		return wire.Attr{}, err
+	}
 	if m.writeErr != nil {
 		return wire.Attr{}, m.writeErr
 	}
@@ -92,10 +98,13 @@ func (m *mutClient) Mkdir(_ context.Context, parent uint64, name string, mode, _
 	return m.add(parent, name, wire.Attr{Type: 2, Mode: mode, Nlink: 2}), nil
 }
 
-func (m *mutClient) Symlink(_ context.Context, parent uint64, name, target string) (wire.Attr, error) {
+func (m *mutClient) Symlink(ctx context.Context, parent uint64, name, target string) (wire.Attr, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.note("symlink")
+	if err := m.runGate(ctx); err != nil {
+		return wire.Attr{}, err
+	}
 	if m.writeErr != nil {
 		return wire.Attr{}, m.writeErr
 	}
@@ -107,10 +116,13 @@ func (m *mutClient) Symlink(_ context.Context, parent uint64, name, target strin
 	return a, nil
 }
 
-func (m *mutClient) Unlink(_ context.Context, parent uint64, name string) error {
+func (m *mutClient) Unlink(ctx context.Context, parent uint64, name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.note("unlink")
+	if err := m.runGate(ctx); err != nil {
+		return err
+	}
 	if m.writeErr != nil {
 		return m.writeErr
 	}
@@ -124,10 +136,13 @@ func (m *mutClient) Unlink(_ context.Context, parent uint64, name string) error 
 	return nil
 }
 
-func (m *mutClient) Rmdir(_ context.Context, parent uint64, name string) error {
+func (m *mutClient) Rmdir(ctx context.Context, parent uint64, name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.note("rmdir")
+	if err := m.runGate(ctx); err != nil {
+		return err
+	}
 	if m.writeErr != nil {
 		return m.writeErr
 	}
@@ -145,10 +160,13 @@ func (m *mutClient) Rmdir(_ context.Context, parent uint64, name string) error {
 	return nil
 }
 
-func (m *mutClient) Rename(_ context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
+func (m *mutClient) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.note("rename")
+	if err := m.runGate(ctx); err != nil {
+		return err
+	}
 	m.lastRename.parent, m.lastRename.name, m.lastRename.newParent, m.lastRename.newName, m.lastRename.flags = parent, name, newParent, newName, flags
 	if m.writeErr != nil {
 		return m.writeErr
@@ -181,6 +199,17 @@ func (m *mutClient) SetAttr(ctx context.Context, req wire.SetAttrRequest) (wire.
 	m.note("setattr")
 	m.mu.Unlock()
 	return m.dClient.SetAttr(ctx, req)
+}
+
+// runGate runs the gate with the lock released: a gate may wait on the test.
+func (m *mutClient) runGate(ctx context.Context) error {
+	if m.gate == nil {
+		return nil
+	}
+	gate := m.gate
+	m.mu.Unlock()
+	defer m.mu.Lock()
+	return gate(ctx)
 }
 
 func (m *mutClient) has(parent uint64, name string) bool {
@@ -362,6 +391,161 @@ func TestWritePathMkdirAllNoFUSE(t *testing.T) {
 	noFUSEOnDisk(t)
 }
 
+func TestWritePathForegroundDeadlineMapsToJukebox(t *testing.T) {
+	f := newWritePathFixture(t)
+	f.cl.mu.Lock()
+	f.cl.writeErr = context.DeadlineExceeded
+	f.cl.mu.Unlock()
+	for name, call := range map[string]func() error{
+		"rename":  func() error { return f.h.fsRename("f", "g") },
+		"remove":  func() error { return f.h.fsRemove("f") },
+		"mkdir":   func() error { return f.h.fsMkdirAll("new-dir", 0o755) },
+		"symlink": func() error { return f.h.fsSymlink("target", "new-link") },
+		"chmod": func() error {
+			me, we := f.h.writeRoute()
+			return f.h.engineChmod(me, we, "f", 0o600)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := call(); !errors.Is(err, errFUSETimeout) {
+				t.Fatalf("error = %v, want retryable errFUSETimeout", err)
+			}
+		})
+	}
+}
+
+func TestWritePathMkdirAllDanglingSymlinkIsExist(t *testing.T) {
+	f := newWritePathFixture(t)
+	if err := f.h.fsSymlink("missing-target", "dangling"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.h.fsSymlink("../outside", "esc"); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"dangling", "dangling/sub", "esc", "esc/sub"} {
+		if err := f.h.fsMkdirAll(rel, 0o755); !os.IsExist(err) {
+			t.Errorf("fsMkdirAll(%q) = %v, want EEXIST", rel, err)
+		}
+	}
+}
+
+func TestWritePathRejectsRawDotSegmentsBeforeMutation(t *testing.T) {
+	f := newWritePathFixture(t)
+	cases := []struct {
+		name string
+		call func() error
+	}{
+		{"remove traversal", func() error { return f.h.fsRemove("f/nonexistent/..") }},
+		{"remove trailing slash", func() error { return f.h.fsRemove("ne/x/") }},
+		{"rename dot segment", func() error { return f.h.fsRename("a/.", "a_moved") }},
+		{"symlink dotdot", func() error { return f.h.fsSymlink("t", "a/..") }},
+	}
+	for _, tc := range cases {
+		if err := tc.call(); !errors.Is(err, syscall.EINVAL) {
+			t.Errorf("%s: error = %v, want EINVAL", tc.name, err)
+		}
+	}
+	if !f.cl.has(1, "f") || !f.cl.has(11, "x") || !f.cl.has(1, "a") || f.cl.has(1, "a_moved") {
+		t.Fatal("invalid paths changed the backend namespace")
+	}
+	noFUSEOnDisk(t)
+}
+
+func TestWritePathRetainedNamespaceWorkerOutlivesRPCDeadline(t *testing.T) {
+	for _, kind := range []string{"rename", "remove"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newWritePathFixture(t)
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			returned := make(chan error, 1)
+			var once sync.Once
+			f.cl.mu.Lock()
+			f.cl.gate = func(ctx context.Context) error {
+				once.Do(func() { entered <- struct{}{} })
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					returned <- ctx.Err()
+					return ctx.Err()
+				}
+			}
+			f.cl.mu.Unlock()
+
+			// Seed the mirror so the retained worker must publish its backend result.
+			if err := f.h.store.Insert(metadata.MakeEntry("f", false, 18, time.Now(), 20)); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "rename" {
+				if err := f.h.store.Insert(metadata.MakeEntry("a", true, 0, time.Now(), 10)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			jfs := f.jfs
+			var firstErr error
+			if kind == "rename" {
+				firstErr = jfs.Rename("f", "a/g")
+			} else {
+				firstErr = jfs.Remove("f")
+			}
+			if !errors.Is(firstErr, errFUSETimeout) {
+				t.Fatalf("first RPC error = %v, want errFUSETimeout", firstErr)
+			}
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("engine mutation did not reach its gate")
+			}
+			// The retained worker's engine context must still be live after the
+			// caller has received its bounded JUKEBOX response.
+			select {
+			case err := <-returned:
+				t.Fatalf("engine context ended with the first RPC: %v", err)
+			case <-time.After(25 * time.Millisecond):
+			}
+			close(release)
+			waitForNamespaceIdle(t, f.h)
+
+			if kind == "rename" {
+				if f.cl.has(1, "f") || !f.cl.has(10, "g") || f.h.store.LookupByPath("f") != nil || f.h.store.LookupByPath("a/g") == nil {
+					t.Fatal("late rename did not update backend and mirror")
+				}
+			} else if f.cl.has(1, "f") || f.h.store.LookupByPath("f") != nil {
+				t.Fatal("late remove did not update backend and mirror")
+			}
+			before := len(f.cl.opLog())
+			var replayErr error
+			if kind == "rename" {
+				replayErr = jfs.Rename("f", "a/g")
+			} else {
+				replayErr = jfs.Remove("f")
+			}
+			if replayErr != nil {
+				t.Fatalf("late completion replay = %v", replayErr)
+			}
+			if got := len(f.cl.opLog()); got != before {
+				t.Fatalf("replay issued another backend mutation: ops %d -> %d", before, got)
+			}
+		})
+	}
+}
+
+func waitForNamespaceIdle(t *testing.T, h *JuiceMountHandler) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.namespace.mu.Lock()
+		idle := len(h.namespace.active) == 0
+		h.namespace.mu.Unlock()
+		if idle {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("retained namespace worker did not finish")
+}
+
 func TestWritePathSymlinkNoFUSE(t *testing.T) {
 	f := newWritePathFixture(t)
 	if err := f.jfs.Symlink("some/target", "a/new"); err != nil {
@@ -521,13 +705,90 @@ func TestWritePathSpooledMkdirNoFUSE(t *testing.T) {
 	delete(f.cl.children[1], "w")
 	f.cl.mu.Unlock()
 	rt := drainer.nsRoute()
-	if _, err := drainer.parentInodeFromMount("w"); err != nil || rt.we == nil {
+	if _, err := drainer.parentInodeFromMount(rt, "w"); err != nil || rt.we == nil {
 		t.Fatalf("parentInodeFromMount = %v (route %v)", err, rt.we != nil)
 	}
 	if !f.cl.has(1, "w") {
 		t.Fatal("the lost parent was not made over the engine")
 	}
 	noFUSEOnDisk(t)
+}
+
+func TestDirectWritePathConflictCandidateUsesEngineLstat(t *testing.T) {
+	f, spool, _ := newDrainWritePathFixture(t)
+	drainConflictHost = func() string { return "review" }
+	drainConflictNow = func() time.Time { return time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC) }
+	t.Cleanup(func() { drainConflictHost, drainConflictNow = defaultConflictHost, time.Now })
+	const pending = "w/pending"
+	if err := spool.addPendingDir(pending, 900); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.h.store.Insert(metadata.MakeEntry(pending, true, 0, time.Now(), 900)); err != nil {
+		t.Fatal(err)
+	}
+	one := conflictFolderPath(pending, "review", time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC), 1)
+	two := conflictFolderPath(pending, "review", time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC), 2)
+	if _, err := f.cl.Mkdir(context.Background(), 60, filepath.Base(one), 0o755, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.h.fusePath, one)); !os.IsNotExist(err) {
+		t.Fatalf("conflict candidate unexpectedly exists on FUSE path: %v", err)
+	}
+	got, err := f.h.resolvePendingDirNameTaken(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != two {
+		t.Fatalf("conflict destination = %q, want candidate 2 %q", got, two)
+	}
+	if !f.cl.has(60, filepath.Base(one)) || f.cl.has(60, filepath.Base(two)) {
+		t.Fatal("candidate probing collided with or mutated the existing backend name")
+	}
+	noFUSEOnDisk(t)
+}
+
+func TestHybridWritePathCapturedRouteKeepsIdentityGateAfterDoorDrop(t *testing.T) {
+	root := t.TempDir()
+	cl := newMutClient()
+	door := &hDoor{}
+	door.setClient(cl)
+	he := newHybridEngine(NewFUSEEngine(root), door, WithMetaOverDoor(true), WithWritesOverDoor(true))
+	t.Cleanup(func() { _ = he.Close() })
+	h := NewHandler(newMetaPathStore(t), root, WithEngine(he))
+	t.Cleanup(func() { h.StopHandler() })
+	if err := metadata.InitSpoolSchema(h.store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(h.store.DB()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainer, err := NewDrainer(spool, DrainerConfig{FuseRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetSpool(spool, drainer)
+	t.Cleanup(func() { drainer.Stop(5 * time.Second) })
+	if err := h.store.Insert(metadata.MakeEntry("parent", true, 0, time.Now(), 60)); err != nil {
+		t.Fatal(err)
+	}
+	badIdentity := t.TempDir()
+	pin.SetFUSEIdentityPath(badIdentity)
+	t.Cleanup(pin.ResetFUSEIdentityForTest)
+	if pin.FUSEIdentityOK() {
+		t.Skip("the identity gate cannot be armed in this environment")
+	}
+	rt := drainer.nsRoute()
+	if rt.we == nil || rt.me == nil {
+		t.Fatal("expected a captured HybridEngine route")
+	}
+	door.setClient(nil)
+	if _, err := drainer.parentInodeFromMount(rt, "parent/child"); !errors.Is(err, pin.ErrFUSEIdentityGate) {
+		t.Fatalf("parentInodeFromMount after door drop = %v, want FUSE identity gate", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "parent")); !os.IsNotExist(err) {
+		t.Fatalf("identity-gated lookup created a plain mountpoint path: %v", err)
+	}
 }
 
 // ---- HybridEngine (JM_ENGINE=writes) ----------------------------------------
