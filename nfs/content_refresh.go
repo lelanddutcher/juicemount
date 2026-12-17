@@ -600,7 +600,8 @@ func (h *JuiceMountHandler) refreshContentNow(inode uint64, fusePath string) err
 		"length", length, "kernel_notify_accepted", flags&jfsRefreshKernelAccepted != 0, "ms", time.Since(start).Milliseconds(),
 		"control_wait_ms", tm.wait.Milliseconds(), "control_hold_ms", tm.hold.Milliseconds(), "polls", tm.polls,
 		"notify_ms", exchanged.Sub(start).Milliseconds(), "stat_ms", time.Since(exchanged).Milliseconds(), "stat", statted)
-	if flags&jfsRefreshKernelAccepted == 0 {
+	noneAccepted := !h.engineUsesFUSE() && flags&jfsRefreshKernelNone != 0 && flags&(jfsRefreshKernelTimeout|jfsRefreshKernelFailed) == 0
+	if flags&jfsRefreshKernelAccepted == 0 && !noneAccepted {
 		jmlog.Warn("content refresh: the kernel did not accept the notify that drops the file's pages", "inode", inode,
 			"no_notify", flags&jfsRefreshKernelNone != 0, "timeout", flags&jfsRefreshKernelTimeout != 0,
 			"failed", flags&jfsRefreshKernelFailed != 0)
