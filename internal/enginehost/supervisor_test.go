@@ -1114,8 +1114,31 @@ func TestStartShadowForcesDirectOffAndBuildArgs(t *testing.T) {
 		t.Fatalf("buildArgs(direct) = %v, want %v", args, want)
 	}
 	for _, a := range args {
-		if strings.Contains(a, "pw-secret") || strings.Contains(a, "sk-secret") || strings.Contains(a, "ak-secret") {
+		if strings.Contains(a, "pw-secret") || strings.Contains(a, "sk-secret") {
 			t.Fatalf("secret leaked into argv: %q", a)
+		}
+	}
+
+	// M-3: AccessKey is a username (e.g. "juicemount") and must be allowed in BucketOverride,
+	// while SecretKey in BucketOverride or Args is still rejected.
+	akCfg := dirCfg
+	akCfg.ObjectKey = ObjectKey{AccessKey: "juicemount", SecretKey: "sk-secret"}
+	akCfg.BucketOverride = "http://nas:9000/juicemount"
+	if _, err := buildArgs(akCfg); err != nil {
+		t.Fatalf("AccessKey in BucketOverride falsely rejected: %v", err)
+	}
+	akSecretCfg := akCfg
+	akSecretCfg.BucketOverride = "http://nas:9000/sk-secret"
+	if _, err := buildArgs(akSecretCfg); err == nil {
+		t.Fatal("SecretKey in BucketOverride should be rejected")
+	}
+
+	// M-2: Bare-scheme META-URLs without password succeed; with password fail.
+	for _, okBare := range []string{"nas:6379/1", "mac-a@nas:6379/1"} {
+		bc := dirCfg
+		bc.Args = []string{"jm-engine", okBare}
+		if _, err := buildArgs(bc); err != nil {
+			t.Fatalf("bare META-URL %q falsely rejected: %v", okBare, err)
 		}
 	}
 
@@ -1136,13 +1159,14 @@ func TestStartShadowForcesDirectOffAndBuildArgs(t *testing.T) {
 		{"jm-direct=0 in Args", func(c *Config) { c.Args = append(slices.Clone(c.Args), "--jm-direct=0") }},
 		{"jm-direct=FALSE in Args", func(c *Config) { c.Args = append(slices.Clone(c.Args), "-jm-direct=FALSE") }},
 		{"url password in Args", func(c *Config) { c.Args = []string{"jm-engine", "redis://:pw@nas/1"} }},
+		{"bare url password in Args", func(c *Config) { c.Args = []string{"jm-engine", ":otherpw@nas:6379/1"} }},
 		{"unparseable url in Args", func(c *Config) { c.Args = []string{"jm-engine", "redis://mac-a:p%ZZss@nas/1"} }},
 		{"secret in Args", func(c *Config) { c.Args = []string{"jm-engine", "redis://nas/1", "--subdir=pw-secret"} }},
-		{"access key in Args", func(c *Config) { c.Args = []string{"jm-engine", "redis://nas/1", "--subdir=ak-secret"} }},
+		{"secret key in Args", func(c *Config) { c.Args = []string{"jm-engine", "redis://nas/1", "--subdir=sk-secret"} }},
 		{"flag injection CacheDir", func(c *Config) { c.CacheDir = "--read-only" }},
 		{"nul in CacheDir", func(c *Config) { c.CacheDir = "/tmp/a\x00b" }},
 		{"tab control in CacheDir", func(c *Config) { c.CacheDir = "/tmp/a\tb" }},
-		{"secret in CacheDir", func(c *Config) { c.CacheDir = "/tmp/ak-secret" }},
+		{"secret in CacheDir", func(c *Config) { c.CacheDir = "/tmp/sk-secret" }},
 		{"negative CacheSizeMB", func(c *Config) { c.CacheSizeMB = -5 }},
 		{"bad FreeSpaceRatio text", func(c *Config) { c.FreeSpaceRatio = "abc" }},
 		{"bad FreeSpaceRatio >=1", func(c *Config) { c.FreeSpaceRatio = "1.0" }},
@@ -1167,6 +1191,8 @@ func TestStartShadowForcesDirectOffAndBuildArgs(t *testing.T) {
 		{"ExtraFlag missing value", func(c *Config) { c.ExtraFlags = []string{"--prefetch"} }},
 		{"ExtraFlag positional", func(c *Config) { c.ExtraFlags = []string{"positional"} }},
 		{"ExtraFlag url password", func(c *Config) { c.ExtraFlags = []string{"--subdir=http://u:p@h/x"} }},
+		{"ExtraFlag path-prefixed url password", func(c *Config) { c.ExtraFlags = []string{"--subdir=a/http://u:p@h"} }},
+		{"ExtraFlag second url password", func(c *Config) { c.ExtraFlags = []string{"--subdir=http://a/http://u:p@h"} }},
 	}
 	for _, tc := range badCases {
 		c := dirCfg

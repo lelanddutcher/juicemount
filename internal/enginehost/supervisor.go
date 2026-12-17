@@ -325,25 +325,28 @@ func hasWhitespaceOrShellMeta(s string) bool {
 	}) >= 0
 }
 
-func extractURLSubstr(s string) (string, bool) {
-	idx := strings.Index(s, "://")
-	if idx < 0 {
-		return "", false
-	}
-	if eq := strings.LastIndexByte(s[:idx], '='); eq >= 0 {
-		return s[eq+1:], true
-	}
-	return s, true
+func isSchemeChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
 }
 
 func containsSecretOrURLPassword(s string, cfg Config) bool {
-	for _, sec := range []string{cfg.MetaPassword, cfg.ObjectKey.SecretKey, cfg.ObjectKey.AccessKey} {
+	for _, sec := range []string{cfg.MetaPassword, cfg.ObjectKey.SecretKey} {
 		if sec != "" && strings.Contains(s, sec) {
 			return true
 		}
 	}
-	if rawURL, ok := extractURLSubstr(s); ok {
-		u, err := url.Parse(rawURL)
+	for off := 0; off < len(s); {
+		rel := strings.Index(s[off:], "://")
+		if rel < 0 {
+			break
+		}
+		sep := off + rel
+		start := sep
+		for start > 0 && isSchemeChar(s[start-1]) {
+			start--
+		}
+		u, err := url.Parse(s[start:])
 		if err != nil {
 			return true // fail closed on unparseable URL
 		}
@@ -352,6 +355,7 @@ func containsSecretOrURLPassword(s string, cfg Config) bool {
 				return true
 			}
 		}
+		off = sep + 3
 	}
 	return false
 }
@@ -472,6 +476,17 @@ func buildArgs(cfg Config) ([]string, error) {
 	if hasControlOrNUL(cfg.Args[1]) || containsSecretOrURLPassword(cfg.Args[1], cfg) {
 		return nil, errors.New("engine direct: unsafe or secret-bearing META-URL in Args")
 	}
+	if !strings.Contains(cfg.Args[1], "://") {
+		u, err := url.Parse("redis://" + cfg.Args[1])
+		if err != nil {
+			return nil, errors.New("engine direct: invalid bare META-URL in Args")
+		}
+		if u.User != nil {
+			if _, hasPass := u.User.Password(); hasPass {
+				return nil, errors.New("engine direct: bare META-URL must not embed password")
+			}
+		}
+	}
 	out := make([]string, 0, len(cfg.Args)+12+len(cfg.ExtraFlags))
 	out = append(out, cfg.Args[0], cfg.Args[1])
 	for _, a := range cfg.Args[2:] {
@@ -519,8 +534,8 @@ func buildArgs(cfg Config) ([]string, error) {
 			strings.HasPrefix(cfg.BucketOverride, "-") || containsSecretOrURLPassword(cfg.BucketOverride, cfg) {
 			return nil, fmt.Errorf("engine direct: invalid BucketOverride %q", cfg.BucketOverride)
 		}
-		if rawURL, ok := extractURLSubstr(cfg.BucketOverride); ok {
-			if u, err := url.Parse(rawURL); err != nil || u.User != nil {
+		if strings.Contains(cfg.BucketOverride, "://") {
+			if u, err := url.Parse(cfg.BucketOverride); err != nil || u.User != nil {
 				return nil, fmt.Errorf("engine direct: BucketOverride %q must not embed URL credentials", cfg.BucketOverride)
 			}
 		}
@@ -1137,11 +1152,11 @@ func (s *Supervisor) retire(c *child) {
 
 // shutdownChild stops a ready child in order (design 2.7).
 //
-// A helper that did not answer the shutdown request (frozen, or stuck in
-// an engine call) gets SIGCONT and failedShutdownGrace to exit on the
-// pipe's end of file, then SIGKILL on its process group. A step-1 helper is
-// read-only and holds nothing to flush, so waiting out StopBound for it would
-// only delay quit. A step that holds writes must revisit this.
+// A read-only/shadow helper that did not answer the shutdown request gets
+// SIGCONT and failedShutdownGrace (2 s) to exit on the pipe's end of file,
+// then SIGKILL on its process group. A writable direct helper may be flushing
+// buffered writes and closing its session, so on !answered it gets SIGCONT +
+// SIGTERM and a fresh StopBound before escalating to SIGKILL.
 func (s *Supervisor) shutdownChild(c *child) {
 	how := "shutdown"
 	deadline := time.Now().Add(s.cfg.StopBound)
@@ -1154,11 +1169,10 @@ func (s *Supervisor) shutdownChild(c *child) {
 		signalGroup(c.pid, syscall.SIGCONT)
 		_ = c.cmd.Process.Signal(syscall.SIGCONT)
 		if directRW {
-			// Direct RW helpers may be flushing buffered writes; send SIGTERM
-			// and honor the full StopBound before escalating to SIGKILL.
 			how = "term"
 			signalGroup(c.pid, syscall.SIGTERM)
 			_ = c.cmd.Process.Signal(syscall.SIGTERM)
+			deadline = time.Now().Add(s.cfg.StopBound)
 		} else if until := time.Until(deadline); until > failedShutdownGrace {
 			deadline = time.Now().Add(failedShutdownGrace)
 		}
