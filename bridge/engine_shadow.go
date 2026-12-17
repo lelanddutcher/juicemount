@@ -90,6 +90,15 @@ func engineHelperLogPath(fuseLog string) string {
 	return filepath.Join(dir, "juicefs-engine.log")
 }
 
+// engineHybridOptions routes control (level control) and metadata (level meta)
+// over the door; each level includes the ones below it.
+func engineHybridOptions(level enginehost.Level) []jmnfs.HybridEngineOption {
+	return []jmnfs.HybridEngineOption{
+		jmnfs.WithControlOverDoor(level >= enginehost.LevelControl),
+		jmnfs.WithMetaOverDoor(level >= enginehost.LevelMeta),
+	}
+}
+
 func resolveStartEngineConfigs(cfg ServerConfig, level enginehost.Level) (requestedConfig, fuseReuseConfig ServerConfig, doorRequired bool) {
 	requestedConfig = cfg
 	requestedConfig.EngineLevel = ""

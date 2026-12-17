@@ -2174,7 +2174,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		hybrid := jmnfs.NewHybridEngine(
 			jmnfs.NewFUSEEngine(cfg.FUSEPath),
 			globalEngineDoor,
-			jmnfs.WithControlOverDoor(level >= enginehost.LevelControl),
+			engineHybridOptions(level)...,
 		)
 		srv = jmnfs.NewServerWithOptions(nfsServerConfig(cfg), store, jmnfs.WithEngine(hybrid))
 	} else {

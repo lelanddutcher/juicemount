@@ -392,6 +392,7 @@ func (r *Runtime) assemble(ctx context.Context) error {
 			jmnfs.NewFUSEEngine(cfg.FUSEPath),
 			r.engineDoor,
 			jmnfs.WithControlOverDoor(r.engineLevel >= enginehost.LevelControl),
+			jmnfs.WithMetaOverDoor(r.engineLevel >= enginehost.LevelMeta),
 		)
 		r.engine = hybrid
 		r.cleanup.Add(func() { _ = hybrid.Close() })

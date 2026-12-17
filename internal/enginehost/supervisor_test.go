@@ -772,14 +772,14 @@ func TestParseLevel(t *testing.T) {
 			t.Fatalf("ParseLevel(%q) = %v, %v", in, got, err)
 		}
 	}
-	// ParseLevel accepts fuse, shadow, reads and control, rejecting meta and later levels.
-	for _, in := range []string{"meta", "writes", "direct", "bogus"} {
+	// ParseLevel accepts fuse, shadow, reads, control and meta, rejecting writes and later levels.
+	for _, in := range []string{"writes", "direct", "bogus"} {
 		got, err := ParseLevel(in)
 		if err == nil || got != LevelFUSE {
 			t.Fatalf("ParseLevel(%q) = %v, %v; want fuse and an error", in, got, err)
 		}
-		if !strings.Contains(err.Error(), "control") {
-			t.Fatalf("ParseLevel(%q) error %q should mention control", in, err)
+		if !strings.Contains(err.Error(), "meta") {
+			t.Fatalf("ParseLevel(%q) error %q should mention meta", in, err)
 		}
 	}
 	for in, want := range map[string]Level{"": LevelFUSE, "fuse": LevelFUSE, "shadow": LevelShadow, " READS ": LevelReads} {

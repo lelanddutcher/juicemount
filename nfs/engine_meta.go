@@ -313,6 +313,16 @@ func metaEnd(ctx context.Context, err error) error {
 	return nil
 }
 
+// fuseRoot clears the inode of the volume root before a FUSE fallback: the
+// mount's own root inode need not be 1, and the mount root is gated by
+// lstatMeta already.
+func fuseRoot(ref NodeRef) NodeRef {
+	if ref.RelPath == "" && ref.Ino == directRootInode {
+		ref.Ino = 0
+	}
+	return ref
+}
+
 func (e *HybridEngine) Stat(ctx context.Context, ref NodeRef) (EngineMetaAttr, error) {
 	if err := e.checkRef(ctx, ref); err != nil {
 		return EngineMetaAttr{}, err
@@ -326,7 +336,7 @@ func (e *HybridEngine) Stat(ctx context.Context, ref NodeRef) (EngineMetaAttr, e
 			return EngineMetaAttr{}, out
 		}
 	}
-	return e.fuse.Stat(ctx, ref)
+	return e.fuse.Stat(ctx, fuseRoot(ref))
 }
 
 func (e *HybridEngine) Lookup(ctx context.Context, parent NodeRef, name string) (EngineMetaAttr, error) {
@@ -352,7 +362,7 @@ func (e *HybridEngine) Lookup(ctx context.Context, parent NodeRef, name string) 
 			return EngineMetaAttr{}, out
 		}
 	}
-	return e.fuse.Lookup(ctx, parent, name)
+	return e.fuse.Lookup(ctx, fuseRoot(parent), name)
 }
 
 func (e *HybridEngine) ReadDir(ctx context.Context, dir NodeRef, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName string) (EngineReadDirPage, error) {
@@ -380,7 +390,7 @@ func (e *HybridEngine) ReadDir(ctx context.Context, dir NodeRef, plus bool, offs
 			return EngineReadDirPage{}, out
 		}
 	}
-	return e.fuse.ReadDir(ctx, dir, plus, offset, maxEntries, cookieVerf, afterName)
+	return e.fuse.ReadDir(ctx, fuseRoot(dir), plus, offset, maxEntries, cookieVerf, afterName)
 }
 
 func (e *HybridEngine) Readlink(ctx context.Context, ref NodeRef) (string, error) {
@@ -396,7 +406,7 @@ func (e *HybridEngine) Readlink(ctx context.Context, ref NodeRef) (string, error
 			return "", out
 		}
 	}
-	return e.fuse.Readlink(ctx, ref)
+	return e.fuse.Readlink(ctx, fuseRoot(ref))
 }
 
 func (e *HybridEngine) StatFS(ctx context.Context) (EngineStatFS, error) {
