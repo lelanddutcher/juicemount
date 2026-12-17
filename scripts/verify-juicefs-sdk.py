@@ -69,6 +69,7 @@ PATCH_FILES = {
         "pkg/chunk/utils_linux.go"],
     "patches/0040-jmengine-step3-control-and-refresh-none.patch": ["pkg/vfs/internal.go"],
     "patches/0041-jmengine-step4-meta-ops.patch": ["pkg/vfs/internal.go"],
+    "patches/0042-jmengine-step5-write-ops.patch": ["pkg/vfs/internal.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

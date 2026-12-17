@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"runtime"
@@ -75,6 +76,23 @@ type MetaBackend interface {
 	ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, syscall.Errno)
 	Readlink(ctx context.Context, ino uint64) ([]byte, syscall.Errno)
 	StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errno)
+}
+
+// WriteBackend is the write and namespace-mutation path of step 5 (protocol 1.4);
+// an engine without it (or with ReadOnly() == true) answers ENOSYS / EROFS.
+type WriteBackend interface {
+	Mkdir(ctx context.Context, parent uint64, name []byte, mode, umask uint16) (wire.Attr, syscall.Errno)
+	Unlink(ctx context.Context, parent uint64, name []byte) syscall.Errno
+	Rmdir(ctx context.Context, parent uint64, name []byte) syscall.Errno
+	Rename(ctx context.Context, parent uint64, name []byte, newParent uint64, newName []byte, flags uint32) syscall.Errno
+	SetAttr(ctx context.Context, req wire.SetAttrRequest) (wire.Attr, syscall.Errno)
+	Symlink(ctx context.Context, parent uint64, name, target []byte) (wire.Attr, syscall.Errno)
+	Link(ctx context.Context, ino, newParent uint64, newName []byte) (wire.Attr, syscall.Errno)
+	Create(ctx context.Context, parent uint64, name []byte, mode, umask uint16, flags uint32) (handle uint64, attr wire.Attr, st syscall.Errno)
+	OpenWrite(ctx context.Context, ino uint64, flags uint32) (handle uint64, attr wire.Attr, st syscall.Errno)
+	Write(ctx context.Context, ino, handle uint64, data []byte, off uint64) (written uint32, st syscall.Errno)
+	Fsync(ctx context.Context, ino, handle uint64, flush bool) syscall.Errno
+	Flush(ctx context.Context, ino, handle uint64) syscall.Errno
 }
 
 // MaxHandles bounds the handles one server holds open (over it: EMFILE).
@@ -222,17 +240,22 @@ type Server struct {
 	// handles: every handle this server opened for a client and not yet
 	// released. A read names a handle from this table only, so a client can
 	// never read through a handle of the kernel door.
-	hmu     sync.Mutex
-	handles map[uint64]*handle
+	hmu             sync.Mutex
+	handles         map[uint64]*handle
+	reservedHandles int
 }
 
 // handle is one open engine handle. A released handle leaves the table at
-// once; the engine closes it when its last read ends, so no read touches a
+// once; the engine closes it when its last op ends, so no op touches a
 // handle the engine has closed or reopened.
 type handle struct {
-	fh, ino  uint64
-	refs     int
-	released bool
+	fh, ino   uint64
+	refs      int
+	released  bool
+	writable  bool
+	drained   chan struct{}
+	syncFlush bool
+	claimed   bool
 }
 
 // New returns a server; call Serve.
@@ -270,8 +293,17 @@ var ReadOps = []wire.Op{wire.OpOpen, wire.OpRead, wire.OpRelease, wire.OpPrefetc
 // MetaOps are answered when the engine is a MetaBackend (step 4).
 var MetaOps = []wire.Op{wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS}
 
+// WriteOps are answered when the engine is a writable WriteBackend (step 5).
+var WriteOps = []wire.Op{
+	wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr,
+	wire.OpSymlink, wire.OpLink, wire.OpCreate, wire.OpWrite, wire.OpFsync,
+}
+
 // AllowedControlCmds are the JuiceFS control messages OpControl serves.
 var AllowedControlCmds = []int{meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode}
+
+// AllowedWriteControlCmds are the mutating JuiceFS control messages served when WriteBackend is enabled.
+var AllowedWriteControlCmds = []int{meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles}
 
 func (s *Server) readBackend() ReadBackend {
 	rb, _ := s.cfg.Engine.(ReadBackend)
@@ -286,6 +318,14 @@ func (s *Server) controlBackend() ControlBackend {
 func (s *Server) metaBackend() MetaBackend {
 	mb, _ := s.cfg.Engine.(MetaBackend)
 	return mb
+}
+
+func (s *Server) writeBackend() WriteBackend {
+	if s.cfg.Engine == nil || s.cfg.Engine.ReadOnly() || s.readBackend() == nil {
+		return nil
+	}
+	wb, _ := s.cfg.Engine.(WriteBackend)
+	return wb
 }
 
 // OpenHandles is the number of handles clients hold (stats, tests).
@@ -346,18 +386,29 @@ func (s *Server) Close(bound time.Duration) {
 	case <-time.After(bound):
 		s.cfg.Logf("jm-engine: %d requests still running at close", s.inFlight.Load())
 	}
-	// No client can use a handle now: give them back (a running read closes its own).
-	if rb := s.readBackend(); rb != nil {
+	// No client can use a handle now: flush writable handles and release all.
+	rb := s.readBackend()
+	wb := s.writeBackend()
+	if rb != nil || wb != nil {
 		var idle []*handle
 		s.hmu.Lock()
 		for _, h := range s.handles {
 			if s.dropLocked(h) {
+				h.claimed = true
 				idle = append(idle, h)
 			}
 		}
 		s.hmu.Unlock()
-		for _, h := range idle {
-			rb.Release(h.ino, h.fh)
+		if len(idle) > 0 {
+			d := bound
+			if d <= 0 {
+				d = s.cfg.DefaultDeadline
+			}
+			fctx, cancel := context.WithTimeout(context.Background(), d)
+			for _, h := range idle {
+				s.releaseEngineHandle(fctx, rb, wb, h)
+			}
+			cancel()
 		}
 	}
 }
@@ -497,6 +548,12 @@ func (s *Server) helloReply() []byte {
 	if s.metaBackend() != nil {
 		all = append(all, MetaOps...)
 	}
+	if s.writeBackend() != nil {
+		all = append(all, WriteOps...)
+		if s.controlBackend() != nil {
+			control = append(control, AllowedWriteControlCmds...)
+		}
+	}
 	ops := make([]string, len(all))
 	for i, o := range all {
 		ops[i] = o.String()
@@ -621,7 +678,7 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 			rep, done := s.read(ctx, rb, req)
 			return rep, false, done
 		case wire.OpRelease:
-			return s.release(rb, req), false, nil
+			return s.release(ctx, rb, req), false, nil
 		default:
 			return s.prefetch(ctx, rb, req), false, nil
 		}
@@ -650,6 +707,18 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 		default:
 			return s.statFS(ctx, parentCtx, mb), false, nil
 		}
+	case wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr,
+		wire.OpSymlink, wire.OpLink, wire.OpCreate, wire.OpWrite, wire.OpFsync:
+		wb := s.writeBackend()
+		if wb == nil {
+			if _, ok := s.cfg.Engine.(WriteBackend); ok && s.cfg.Engine.ReadOnly() {
+				return errReply(syscall.EROFS), false, nil
+			}
+			return errReply(syscall.ENOSYS), false, nil
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, s.deadline(req))
+		defer cancel()
+		return s.handleWrite(ctx, parentCtx, wb, req)
 	}
 	return errReply(syscall.ENOSYS), false, nil
 }
@@ -666,11 +735,17 @@ func (s *Server) deadline(req wire.Request) time.Duration {
 func opClass(req wire.Request) wire.Class {
 	switch req.Op {
 	case wire.OpControl:
+		if len(req.Body) >= wire.ControlHeaderLen && binary.BigEndian.Uint32(req.Body[:4]) == meta.JMCreateFiles {
+			return wire.ClassBulk
+		}
 		return wire.ClassCtl
 	case wire.OpOpen, wire.OpRead, wire.OpRelease:
 		return wire.ClassRead
-	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS:
+	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS,
+		wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr, wire.OpSymlink, wire.OpLink:
 		return wire.ClassMeta
+	case wire.OpCreate, wire.OpWrite, wire.OpFsync:
+		return wire.ClassWrite
 	case wire.OpPrefetch:
 		return wire.ClassBulk
 	}
@@ -684,21 +759,17 @@ func badInode(ino uint64) bool { return ino == 0 || ino >= 1<<63 }
 // badMetaInode rejects 0, high-bit synthetic inodes, and JuiceFS internal nodes.
 // Root (1) is valid.
 func badMetaInode(ino uint64) bool {
-	return badInode(ino) || vfs.IsSpecialNode(meta.Ino(ino))
+	return vfs.IsBadJMMetaInode(meta.Ino(ino))
 }
 
 // IsForbiddenMetaName reports whether name is an internal JuiceFS file that
-// must never be exposed under parent. ".control" and ".jmcontrol" are
-// forbidden in any folder; other special names (e.g. ".stats", ".config",
-// ".accesslog", ".trash") are forbidden only in the root folder (parent == 1).
+// must never be exposed under parent.
 func IsForbiddenMetaName(parent uint64, name string) bool {
-	if name == "" {
-		return false
-	}
-	if name == ".control" || name == ".jmcontrol" {
-		return true
-	}
-	return parent == 1 && vfs.IsSpecialName(name)
+	return vfs.IsForbiddenJMMetaName(meta.Ino(parent), name)
+}
+
+func validateMutateName(parent uint64, name []byte) syscall.Errno {
+	return vfs.ValidateJMMutateName(meta.Ino(parent), name)
 }
 
 // netFailure reports an engine answer that says the NAS was not reached.
@@ -706,25 +777,37 @@ func netFailure(st syscall.Errno) bool {
 	return st == syscall.ETIMEDOUT || st == syscall.EINTR || st == syscall.EIO || st == syscall.ECANCELED
 }
 
-// openFlagsRefused lists open flags that could change the file.
-const openFlagsRefused = syscall.O_CREAT | syscall.O_TRUNC | syscall.O_APPEND | syscall.O_EXCL
-
 func (s *Server) open(ctx context.Context, rb ReadBackend, req wire.Request) (wire.Reply, func(bool)) {
-	var r wire.OpenRequest
-	if json.Unmarshal(req.Body, &r) != nil || badInode(r.Inode) {
+	r, ok := parseReq[wire.OpenRequest](req.Body)
+	if !ok || badMetaInode(r.Inode) {
 		return errReply(syscall.EINVAL), nil
 	}
-	if r.Flags&syscall.O_ACCMODE != syscall.O_RDONLY {
+	if r.Flags&^(wire.OpenFlagWrite|wire.OpenFlagTrunc) != 0 || (r.Flags != 0 && r.Flags&wire.OpenFlagWrite == 0) {
+		return errReply(syscall.EINVAL), nil
+	}
+	wb := s.writeBackend()
+	writable := r.Flags != 0
+	if writable && wb == nil {
 		return errReply(syscall.EROFS), nil
 	}
-	if r.Flags&openFlagsRefused != 0 {
-		return errReply(syscall.EINVAL), nil
-	}
-	if s.OpenHandles() >= MaxHandles {
+	if !s.reserveHandleSlot() {
 		count(&s.refused, "too many handles")
 		return errReply(syscall.EMFILE), nil
 	}
-	fh, a, st := rb.Open(ctx, r.Inode)
+	reserved := true
+	defer func() {
+		if reserved {
+			s.unreserveHandleSlot()
+		}
+	}()
+	var fh uint64
+	var a wire.Attr
+	var st syscall.Errno
+	if writable {
+		fh, a, st = wb.OpenWrite(ctx, r.Inode, r.Flags)
+	} else {
+		fh, a, st = rb.Open(ctx, r.Inode)
+	}
 	if st != 0 {
 		if !netFailure(st) {
 			s.NoteMetaOK()
@@ -732,65 +815,183 @@ func (s *Server) open(ctx context.Context, rb ReadBackend, req wire.Request) (wi
 		return errReply(st), nil
 	}
 	s.NoteMetaOK()
-	s.hmu.Lock()
-	switch {
-	case ctx.Err() != nil: // the client left or the request timed out
-		st = syscall.ETIMEDOUT
-	case s.closing.Load() || len(s.handles) >= MaxHandles:
-		st = syscall.EMFILE
-	default:
-		s.handles[fh] = &handle{fh: fh, ino: r.Inode}
-	}
-	s.hmu.Unlock()
-	if st != 0 {
-		rb.Release(r.Inode, fh)
+	reserved = false
+	if st := s.insertHandle(ctx, rb, wb, r.Inode, fh, writable); st != 0 {
 		return errReply(st), nil
 	}
-	return jsonReply(wire.OpenReply{Handle: fh, Attr: a}), func(delivered bool) {
+	return jsonReply(wire.OpenReply{Handle: fh, Attr: a}), s.undeliveredCloser(rb, wb, fh, r.Inode)
+}
+
+func (s *Server) reserveHandleSlot() bool {
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	if s.closing.Load() || len(s.handles)+s.reservedHandles >= MaxHandles {
+		return false
+	}
+	s.reservedHandles++
+	return true
+}
+
+func (s *Server) unreserveHandleSlot() {
+	s.hmu.Lock()
+	s.reservedHandles--
+	s.hmu.Unlock()
+}
+
+func (s *Server) undeliveredCloser(rb ReadBackend, wb WriteBackend, fh, ino uint64) func(bool) {
+	return func(delivered bool) {
 		if !delivered {
-			s.closeHandle(rb, fh, r.Inode)
+			fctx, cancel := context.WithTimeout(context.Background(), s.cfg.DefaultDeadline)
+			s.closeHandle(fctx, rb, wb, fh, ino, false)
+			cancel()
 		}
 	}
 }
 
-// closeHandle releases fh of ino if the table still has it (a read in
-// flight closes it later) and reports whether it did.
-func (s *Server) closeHandle(rb ReadBackend, fh, ino uint64) bool {
+func (s *Server) insertHandle(ctx context.Context, rb ReadBackend, wb WriteBackend, ino, fh uint64, writable bool) syscall.Errno {
+	var st syscall.Errno
+	s.hmu.Lock()
+	s.reservedHandles--
+	switch {
+	case ctx.Err() != nil:
+		st = syscall.ETIMEDOUT
+	case s.closing.Load() || len(s.handles) >= MaxHandles:
+		st = syscall.EMFILE
+	default:
+		s.handles[fh] = &handle{fh: fh, ino: ino, writable: writable, drained: make(chan struct{})}
+	}
+	s.hmu.Unlock()
+	if st != 0 {
+		fctx, cancel := context.WithTimeout(context.Background(), s.cfg.DefaultDeadline)
+		s.releaseEngineHandle(fctx, rb, wb, &handle{fh: fh, ino: ino, writable: writable})
+		cancel()
+	}
+	return st
+}
+
+func (s *Server) useHandle(ino, fh uint64, needWrite bool) *handle {
+	if ino == 0 || fh == 0 {
+		return nil
+	}
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	h := s.handles[fh]
+	if h == nil || h.released || h.ino != ino || (needWrite && !h.writable) {
+		return nil
+	}
+	h.refs++
+	return h
+}
+
+func (s *Server) useHandleByFH(fh uint64, needWrite bool) *handle {
+	if fh == 0 {
+		return nil
+	}
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	h := s.handles[fh]
+	if h == nil || h.released || (needWrite && !h.writable) {
+		return nil
+	}
+	h.refs++
+	return h
+}
+
+func (s *Server) unuseHandle(rb ReadBackend, wb WriteBackend, h *handle) {
+	s.hmu.Lock()
+	h.refs--
+	var claim bool
+	if h.released && h.refs == 0 {
+		close(h.drained)
+		if !h.syncFlush && !h.claimed {
+			h.claimed = true
+			claim = true
+		}
+	}
+	s.hmu.Unlock()
+	if claim {
+		fctx, cancel := context.WithTimeout(context.Background(), s.cfg.DefaultDeadline)
+		s.releaseEngineHandle(fctx, rb, wb, h)
+		cancel()
+	}
+}
+
+func (s *Server) releaseEngineHandle(ctx context.Context, rb ReadBackend, wb WriteBackend, h *handle) syscall.Errno {
+	var st syscall.Errno
+	if h.writable && wb != nil {
+		st = wb.Flush(ctx, h.ino, h.fh)
+	}
+	if rb != nil {
+		rb.Release(h.ino, h.fh)
+	}
+	return st
+}
+
+// closeHandle releases fh of ino if the table still has it. When waitWrite is
+// true and h is a writable handle with in-flight ops, it waits until they drain
+// (or ctx expires) and runs Flush synchronously so errors propagate to OpRelease.
+func (s *Server) closeHandle(ctx context.Context, rb ReadBackend, wb WriteBackend, fh, ino uint64, waitWrite bool) (bool, syscall.Errno) {
 	s.hmu.Lock()
 	h, ok := s.handles[fh]
 	ok = ok && h.ino == ino
-	now := ok && s.dropLocked(h)
-	s.hmu.Unlock()
-	if now {
-		rb.Release(ino, fh)
+	if !ok {
+		s.hmu.Unlock()
+		return false, 0
 	}
-	return ok
+	now := s.dropLocked(h)
+	if now {
+		h.claimed = true
+		s.hmu.Unlock()
+		return true, s.releaseEngineHandle(ctx, rb, wb, h)
+	}
+	if !waitWrite || !h.writable {
+		s.hmu.Unlock()
+		return true, 0
+	}
+	h.syncFlush = true
+	s.hmu.Unlock()
+
+	select {
+	case <-h.drained:
+		s.hmu.Lock()
+		claim := !h.claimed
+		if claim {
+			h.claimed = true
+		}
+		s.hmu.Unlock()
+		if claim {
+			return true, s.releaseEngineHandle(ctx, rb, wb, h)
+		}
+		return true, 0
+	case <-ctx.Done():
+		s.hmu.Lock()
+		h.syncFlush = false
+		claim := h.released && h.refs == 0 && !h.claimed
+		if claim {
+			h.claimed = true
+		}
+		s.hmu.Unlock()
+		if claim {
+			fctx, cancel := context.WithTimeout(context.Background(), s.cfg.DefaultDeadline)
+			s.releaseEngineHandle(fctx, rb, wb, h)
+			cancel()
+		}
+		return true, syscall.ETIMEDOUT
+	}
 }
 
 // read answers OpRead. A read of at most 1 MiB borrows a pooled buffer; the
 // returned func gives it back once the reply has been written.
 func (s *Server) read(ctx context.Context, rb ReadBackend, req wire.Request) (wire.Reply, func(bool)) {
 	r, err := wire.DecodeReadArgs(req.Body)
-	if err != nil || r.Length == 0 || r.Length > wire.MaxReadLength || r.Offset+uint64(r.Length) < r.Offset {
+	if err != nil || r.Inode == 0 || r.Length == 0 || r.Length > wire.MaxReadLength || r.Offset+uint64(r.Length) < r.Offset {
 		return errReply(syscall.EINVAL), nil
 	}
-	s.hmu.Lock()
-	h := s.handles[r.Handle] // a table handle's inode was checked at open
-	if h == nil || h.ino != r.Inode || h.released {
-		s.hmu.Unlock()
+	h := s.useHandle(r.Inode, r.Handle, false)
+	if h == nil {
 		return errReply(syscall.EBADF), nil
 	}
-	h.refs++
-	s.hmu.Unlock()
-	defer func() {
-		s.hmu.Lock()
-		h.refs--
-		last := h.released && h.refs == 0
-		s.hmu.Unlock()
-		if last { // released while this read ran: this read closes it
-			rb.Release(h.ino, h.fh)
-		}
-	}()
+	defer s.unuseHandle(rb, s.writeBackend(), h)
 	var buf []byte
 	var done func(bool)
 	if r.Length <= readBufSize {
@@ -799,7 +1000,7 @@ func (s *Server) read(ctx context.Context, rb ReadBackend, req wire.Request) (wi
 	} else {
 		buf = make([]byte, r.Length)
 	}
-	n, st := rb.Read(ctx, r.Inode, r.Handle, buf, r.Offset)
+	n, st := rb.Read(ctx, h.ino, h.fh, buf, r.Offset)
 	if st != 0 {
 		if done != nil {
 			done(false)
@@ -810,13 +1011,17 @@ func (s *Server) read(ctx context.Context, rb ReadBackend, req wire.Request) (wi
 	return wire.Reply{Body: buf[:n]}, done
 }
 
-func (s *Server) release(rb ReadBackend, req wire.Request) wire.Reply {
+func (s *Server) release(ctx context.Context, rb ReadBackend, req wire.Request) wire.Reply {
 	var r wire.ReleaseRequest
 	if json.Unmarshal(req.Body, &r) != nil {
 		return errReply(syscall.EINVAL)
 	}
-	if !s.closeHandle(rb, r.Handle, r.Inode) {
+	ok, st := s.closeHandle(ctx, rb, s.writeBackend(), r.Handle, r.Inode, true)
+	if !ok {
 		return errReply(syscall.EBADF)
+	}
+	if st != 0 {
+		return errReply(st)
 	}
 	return wire.Reply{}
 }
@@ -835,24 +1040,24 @@ func (s *Server) prefetch(ctx context.Context, rb ReadBackend, req wire.Request)
 }
 
 func (s *Server) control(ctx context.Context, cb ControlBackend, req wire.Request) wire.Reply {
-	if len(req.Body) > wire.MaxRequestBody {
+	if len(req.Body) > wire.MaxBulkControlBody {
 		return errReply(syscall.EINVAL)
 	}
 	cmd, payload, err := wire.DecodeControl(req.Body)
 	if err != nil {
 		return errReply(syscall.EINVAL)
 	}
+	if cmd != meta.JMCreateFiles && len(req.Body) > wire.MaxRequestBody {
+		return errReply(syscall.EINVAL)
+	}
 	if !vfs.IsAllowedJMControlCmd(cmd) {
 		return errReply(syscall.EPERM)
 	}
-	if cmd == meta.JMRefreshInode {
-		if len(payload) != 9 {
-			return errReply(syscall.EINVAL)
-		}
-		ino := binary.BigEndian.Uint64(payload[1:9])
-		if badInode(ino) || vfs.IsSpecialNode(meta.Ino(ino)) {
-			return errReply(syscall.EINVAL)
-		}
+	if vfs.IsWriteJMControlCmd(cmd) && s.writeBackend() == nil {
+		return errReply(syscall.EPERM)
+	}
+	if st := vfs.ValidateJMControlPayload(cmd, payload); st != 0 {
+		return errReply(st)
 	}
 	out, st := cb.Control(ctx, cmd, payload)
 	if st != 0 {
@@ -932,4 +1137,186 @@ func (s *Server) statFS(ctx, parentCtx context.Context, mb MetaBackend) wire.Rep
 	}
 	s.NoteMetaOK()
 	return jsonReply(rep)
+}
+
+const validSetAttrMask = wire.SetAttrMode | wire.SetAttrUid | wire.SetAttrGid | wire.SetAttrSize |
+	wire.SetAttrAtime | wire.SetAttrMtime | wire.SetAttrAtimeNow | wire.SetAttrMtimeNow
+
+func (s *Server) attrOrErr(parentCtx context.Context, a wire.Attr, st syscall.Errno) wire.Reply {
+	if st != 0 {
+		return s.metaErr(parentCtx, st)
+	}
+	s.NoteMetaOK()
+	return jsonReply(a)
+}
+
+func (s *Server) errOrEmpty(parentCtx context.Context, st syscall.Errno) wire.Reply {
+	if st != 0 {
+		return s.metaErr(parentCtx, st)
+	}
+	s.NoteMetaOK()
+	return wire.Reply{}
+}
+
+func parseReq[T any](body []byte) (T, bool) {
+	var v T
+	return v, json.Unmarshal(body, &v) == nil
+}
+
+func (s *Server) handleWrite(ctx, parentCtx context.Context, wb WriteBackend, req wire.Request) (wire.Reply, bool, func(bool)) {
+	switch req.Op {
+	case wire.OpMkdir:
+		r, ok := parseReq[wire.MkdirRequest](req.Body)
+		if !ok || badMetaInode(r.Parent) || r.Mode&^0o7777 != 0 {
+			return errReply(syscall.EINVAL), false, nil
+		}
+		if st := validateMutateName(r.Parent, r.Name); st != 0 {
+			return errReply(st), false, nil
+		}
+		a, st := wb.Mkdir(ctx, r.Parent, r.Name, r.Mode, r.Umask)
+		return s.attrOrErr(parentCtx, a, st), false, nil
+	case wire.OpUnlink, wire.OpRmdir:
+		r, ok := parseReq[wire.UnlinkRequest](req.Body)
+		if !ok || badMetaInode(r.Parent) {
+			return errReply(syscall.EINVAL), false, nil
+		}
+		if st := validateMutateName(r.Parent, r.Name); st != 0 {
+			return errReply(st), false, nil
+		}
+		if req.Op == wire.OpUnlink {
+			return s.errOrEmpty(parentCtx, wb.Unlink(ctx, r.Parent, r.Name)), false, nil
+		}
+		return s.errOrEmpty(parentCtx, wb.Rmdir(ctx, r.Parent, r.Name)), false, nil
+	case wire.OpRename:
+		r, ok := parseReq[wire.RenameRequest](req.Body)
+		if !ok || badMetaInode(r.Parent) || badMetaInode(r.NewParent) ||
+			r.Flags&^(wire.RenameFlagNoReplace|wire.RenameFlagExchange) != 0 ||
+			r.Flags == (wire.RenameFlagNoReplace|wire.RenameFlagExchange) {
+			return errReply(syscall.EINVAL), false, nil
+		}
+		if st := validateMutateName(r.Parent, r.Name); st != 0 {
+			return errReply(st), false, nil
+		}
+		if st := validateMutateName(r.NewParent, r.NewName); st != 0 {
+			return errReply(st), false, nil
+		}
+		return s.errOrEmpty(parentCtx, wb.Rename(ctx, r.Parent, r.Name, r.NewParent, r.NewName, r.Flags)), false, nil
+	case wire.OpSetAttr:
+		r, ok := parseReq[wire.SetAttrRequest](req.Body)
+		if !ok || badMetaInode(r.Ino) || r.Set&^validSetAttrMask != 0 ||
+			(r.Set&wire.SetAttrMode != 0 && r.Mode&^0o7777 != 0) ||
+			(r.Set&wire.SetAttrSize != 0 && r.Size > math.MaxInt64) ||
+			(r.Set&wire.SetAttrAtime != 0 && (r.Atime < 0 || r.Atime > math.MaxInt64/1_000_000_000-1 || r.Atimensec >= 1_000_000_000)) ||
+			(r.Set&wire.SetAttrMtime != 0 && (r.Mtime < 0 || r.Mtime > math.MaxInt64/1_000_000_000-1 || r.Mtimensec >= 1_000_000_000)) {
+			return errReply(syscall.EINVAL), false, nil
+		}
+		a, st := wb.SetAttr(ctx, r)
+		return s.attrOrErr(parentCtx, a, st), false, nil
+	case wire.OpSymlink:
+		r, ok := parseReq[wire.SymlinkRequest](req.Body)
+		if !ok || badMetaInode(r.Parent) {
+			return errReply(syscall.EINVAL), false, nil
+		}
+		if st := validateMutateName(r.Parent, r.Name); st != 0 {
+			return errReply(st), false, nil
+		}
+		if len(r.Target) == 0 || bytes.IndexByte(r.Target, 0) >= 0 {
+			return errReply(syscall.EINVAL), false, nil
+		}
+		if len(r.Target) > 4096 {
+			return errReply(syscall.ENAMETOOLONG), false, nil
+		}
+		a, st := wb.Symlink(ctx, r.Parent, r.Name, r.Target)
+		return s.attrOrErr(parentCtx, a, st), false, nil
+	case wire.OpLink:
+		r, ok := parseReq[wire.LinkRequest](req.Body)
+		if !ok || badMetaInode(r.Ino) || badMetaInode(r.NewParent) {
+			return errReply(syscall.EINVAL), false, nil
+		}
+		if st := validateMutateName(r.NewParent, r.NewName); st != 0 {
+			return errReply(st), false, nil
+		}
+		a, st := wb.Link(ctx, r.Ino, r.NewParent, r.NewName)
+		return s.attrOrErr(parentCtx, a, st), false, nil
+	case wire.OpCreate:
+		rep, done := s.create(ctx, parentCtx, wb, req)
+		return rep, false, done
+	case wire.OpWrite:
+		return s.write(ctx, wb, req), false, nil
+	case wire.OpFsync:
+		return s.fsync(ctx, wb, req), false, nil
+	}
+	return errReply(syscall.ENOSYS), false, nil
+}
+
+func (s *Server) create(ctx, parentCtx context.Context, wb WriteBackend, req wire.Request) (wire.Reply, func(bool)) {
+	r, ok := parseReq[wire.CreateRequest](req.Body)
+	if !ok || badMetaInode(r.Parent) || r.Mode&^0o7777 != 0 || r.Flags&^(wire.CreateFlagExcl|wire.CreateFlagTrunc) != 0 {
+		return errReply(syscall.EINVAL), nil
+	}
+	if st := validateMutateName(r.Parent, r.Name); st != 0 {
+		return errReply(st), nil
+	}
+	if !s.reserveHandleSlot() {
+		count(&s.refused, "too many handles")
+		return errReply(syscall.EMFILE), nil
+	}
+	reserved := true
+	defer func() {
+		if reserved {
+			s.unreserveHandleSlot()
+		}
+	}()
+	fh, a, st := wb.Create(ctx, r.Parent, r.Name, r.Mode, r.Umask, r.Flags)
+	if st != 0 {
+		return s.metaErr(parentCtx, st), nil
+	}
+	s.NoteMetaOK()
+	rb := s.readBackend()
+	reserved = false
+	if st := s.insertHandle(ctx, rb, wb, a.Inode, fh, true); st != 0 {
+		return errReply(st), nil
+	}
+	return jsonReply(wire.CreateReply{FH: fh, Attr: a}), s.undeliveredCloser(rb, wb, fh, a.Inode)
+}
+
+func (s *Server) write(ctx context.Context, wb WriteBackend, req wire.Request) wire.Reply {
+	fh, off, data, err := wire.DecodeWrite(req.Body)
+	if err != nil || len(data) > wire.MaxWriteChunk {
+		return errReply(syscall.EINVAL)
+	}
+	if off > math.MaxInt64 || off+uint64(len(data)) < off || off+uint64(len(data)) > math.MaxInt64 {
+		return errReply(syscall.EFBIG)
+	}
+	h := s.useHandleByFH(fh, true)
+	if h == nil {
+		return errReply(syscall.EBADF)
+	}
+	defer s.unuseHandle(s.readBackend(), wb, h)
+	if len(data) == 0 {
+		return wire.Reply{Body: wire.EncodeWriteReply(0)}
+	}
+	written, st := wb.Write(ctx, h.ino, h.fh, data, off)
+	if st != 0 {
+		return errReply(st)
+	}
+	s.objOK.Store(time.Now().UnixNano())
+	return wire.Reply{Body: wire.EncodeWriteReply(written)}
+}
+
+func (s *Server) fsync(ctx context.Context, wb WriteBackend, req wire.Request) wire.Reply {
+	r, ok := parseReq[wire.FsyncRequest](req.Body)
+	if !ok || r.Ino == 0 {
+		return errReply(syscall.EINVAL)
+	}
+	h := s.useHandle(r.Ino, r.FH, true)
+	if h == nil {
+		return errReply(syscall.EBADF)
+	}
+	defer s.unuseHandle(s.readBackend(), wb, h)
+	if st := wb.Fsync(ctx, h.ino, h.fh, r.Flush); st != 0 {
+		return errReply(st)
+	}
+	s.objOK.Store(time.Now().UnixNano())
+	return wire.Reply{}
 }

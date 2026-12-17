@@ -898,4 +898,92 @@ func TestJMRefreshHandleJMControl(t *testing.T) {
 	if st != 0 || !bytes.Equal(afterPolicy, beforePolicy) {
 		t.Fatalf("cancelled JMLinkPolicy mutated state: before=%x after=%x (st=%v)", beforePolicy, afterPolicy, st)
 	}
+
+	// Step 5: 1101..1104 are in IsAllowedJMControlCmd; malformed lengths fail closed with EINVAL.
+	for _, cmd := range []uint32{meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles} {
+		if !IsAllowedJMControlCmd(cmd) {
+			t.Fatalf("IsAllowedJMControlCmd(%d) = false, want true", cmd)
+		}
+	}
+	if _, st := v.HandleJMControl(context.Background(), meta.JMReserveInodes, []byte{1, 2}); st != syscall.EINVAL {
+		t.Fatalf("malformed 1101 = %v, want EINVAL", st)
+	}
+	if _, st := v.HandleJMControl(context.Background(), meta.JMReleaseInodes, []byte{1, 2}); st != syscall.EINVAL {
+		t.Fatalf("malformed 1103 = %v, want EINVAL", st)
+	}
+	if _, st := v.HandleJMControl(context.Background(), meta.JMMkdirInode, []byte{1, 2}); st != syscall.EINVAL {
+		t.Fatalf("malformed 1102 = %v, want EINVAL", st)
+	}
+	resRep, st := v.HandleJMControl(context.Background(), meta.JMReserveInodes, binary.BigEndian.AppendUint32(nil, 2))
+	if st != 0 || len(resRep) != 13 || resRep[0] != 0 {
+		t.Fatalf("HandleJMControl(1101) = %x, %v", resRep, st)
+	}
+	firstIno := binary.BigEndian.Uint64(resRep[1:9])
+	relPayload := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint64(nil, firstIno), 2)
+	if relRep, st := v.HandleJMControl(context.Background(), meta.JMReleaseInodes, relPayload); st != 0 || len(relRep) != 5 || relRep[0] != 0 {
+		t.Fatalf("HandleJMControl(1103) = %x, %v", relRep, st)
+	}
+
+	// C-1: 1102 and 1104 reject bad parents and forbidden names before dispatch.
+	mk1102 := func(parent uint64, name string) []byte {
+		b := binary.BigEndian.AppendUint64(nil, parent)
+		b = binary.BigEndian.AppendUint64(b, firstIno)
+		b = binary.BigEndian.AppendUint16(b, 0o755)
+		b = binary.BigEndian.AppendUint16(b, 0)
+		b = append(b, byte(len(name)))
+		return append(b, name...)
+	}
+	for _, tc := range []struct {
+		parent uint64
+		name   string
+		want   syscall.Errno
+	}{
+		{0, "ok", syscall.EINVAL},
+		{1, ".control", syscall.EPERM},
+		{1, ".config", syscall.EPERM},
+		{42, ".control", syscall.EPERM},
+	} {
+		if _, st := v.HandleJMControl(context.Background(), meta.JMMkdirInode, mk1102(tc.parent, tc.name)); st != tc.want {
+			t.Fatalf("HandleJMControl(1102 %d/%q) = %v, want %v", tc.parent, tc.name, st, tc.want)
+		}
+	}
+	mk1104 := func(parent uint64, name string) []byte {
+		b := binary.BigEndian.AppendUint16(nil, 1)
+		b = binary.BigEndian.AppendUint64(b, parent)
+		b = binary.BigEndian.AppendUint64(b, 0)
+		b = binary.BigEndian.AppendUint16(b, 0o644)
+		b = binary.BigEndian.AppendUint16(b, 0)
+		b = binary.BigEndian.AppendUint64(b, 1700000000)
+		b = binary.BigEndian.AppendUint32(b, 0)
+		b = append(b, byte(len(name)))
+		b = append(b, name...)
+		return binary.BigEndian.AppendUint32(b, 0)
+	}
+	for _, tc := range []struct {
+		parent uint64
+		name   string
+		want   syscall.Errno
+	}{
+		{0, "escape", syscall.EINVAL},
+		{controlInode, "bad", syscall.EINVAL},
+		{1 << 63, "bad", syscall.EINVAL},
+		{1, ".control", syscall.EPERM},
+		{1, ".trash", syscall.EPERM},
+		{42, ".jmcontrol", syscall.EPERM},
+	} {
+		if _, st := v.HandleJMControl(context.Background(), meta.JMCreateFiles, mk1104(tc.parent, tc.name)); st != tc.want {
+			t.Fatalf("HandleJMControl(1104 %d/%q) = %v, want %v", tc.parent, tc.name, st, tc.want)
+		}
+	}
+
+	// M-1: ReadOnly VFS rejects 1101..1104 with EROFS.
+	origRO := v.Conf.Meta.ReadOnly
+	v.Conf.Meta.ReadOnly = true
+	defer func() { v.Conf.Meta.ReadOnly = origRO }()
+	if _, st := v.HandleJMControl(context.Background(), meta.JMReserveInodes, binary.BigEndian.AppendUint32(nil, 1)); st != syscall.EROFS {
+		t.Fatalf("ReadOnly HandleJMControl(1101) = %v, want EROFS", st)
+	}
+	if _, st := v.HandleJMControl(context.Background(), meta.JMCreateFiles, mk1104(1, "ok")); st != syscall.EROFS {
+		t.Fatalf("ReadOnly HandleJMControl(1104) = %v, want EROFS", st)
+	}
 }
