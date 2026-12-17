@@ -51,6 +51,7 @@ import (
 	jmlibnfs "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/internal/nfsexport"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
+	"github.com/lelanddutcher/juicemount/internal/serve"
 	"github.com/lelanddutcher/juicemount/internal/testguard"
 	"github.com/lelanddutcher/juicemount/internal/thumbcache"
 	"github.com/lelanddutcher/juicemount/internal/version"
@@ -1619,7 +1620,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			MountPoint:     cfg.FUSEPath,
 			CacheSize:      cfg.CacheSize,
 			CacheDir:       privatePaths.CacheBase,
-			FreeSpaceRatio: "0.01",
+			FreeSpaceRatio: serve.DefaultFreeSpaceRatio,
 			BucketOverride: cfg.BucketOverride,
 			PinnedBytes:    pinnedBytes,
 			FUSEMetricsAddr: func() string {
@@ -1702,7 +1703,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			jmlog.Info("juicefs FUSE mounted",
 				"path", physicalFUSEPath,
 				"effective_cache_size_mb", fm.EffectiveCacheSize(),
-				"free_space_ratio", "0.01")
+				"free_space_ratio", serve.DefaultFreeSpaceRatio)
 			// Pin-capacity audit (2026-07-14): the user's cache budget is a
 			// hard ceiling on what juicefs will keep resident — capacity
 			// verdicts must cap at it, or a budget-exceeding pin set is
@@ -4464,209 +4465,12 @@ func mountNFSWithPrompt(serverAddr, exportPath, mountPoint string) error {
 	return startOwnedNFSMount(serverAddr, exportPath, mountPoint, true)
 }
 
-// nfsMountOpts builds the mount_nfs -o option string for our loopback
-// NFS server listening on `port`.
-//
-// Timeout policy. Tuned for a localhost NFS server (us). The kernel
-// client's timeo is in 0.1-second units. CURRENT VALUE IS timeo=400
-// (40 s initial timeout, ~120 s worst-case dead-server detection) — set
-// by QA-36 below. retrans=2 means at most 2 retries before returning EIO
-// to the calling syscall.
-//
-// The historical notes below are kept for the reasoning, but they quote
-// the values that were current when written (timeo=100, then 200). Read
-// the format string at the bottom for what is actually passed; that
-// drift cost a re-read on 2026-08-06.
-//
-// QA-29 (2026-05-21): bumped from timeo=100 (10 s) to timeo=200 (20 s).
-// Under heavy folder-copy load (Editor Resource Vault with thousands
-// of small files), per-RPC measurements showed CREATE max = 29.02 s
-// while WRITE max stayed at 5.07 s. CREATE chains JuiceFS LOOKUP +
-// Create + metadata.Store Insert — the SQLite writeMu contends with
-// the reconcile loop's BulkInsert which holds the lock per 500-entry
-// batch. The previous timeo=100 (~30 s budget) was right at the edge;
-// any TCP RTT pushed CREATEs over the kernel's retransmit window and
-// surfaced ETIMEDOUT to Finder as "operation can't be completed
-// (error 100060)" mid-copy. timeo=200 gives ~60 s budget — comfortable
-// margin for CREATE stalls during metadata sync.
-//
-// QA-27 (2026-05-21): bumped from timeo=10 (1 s) to timeo=100 (10 s)
-// after measuring WRITE p99=1.88 s, worst=6.23 s when JuiceFS disk
-// cache was 94% full. That fix covered WRITE-side stalls; QA-29 closes
-// the CREATE-side gap.
-//
-// Why this matters: with the previous timeo=300,retrans=5 settings,
-// when the JuiceMount user-space server died but the kernel mount
-// table still had /Volumes/zpool registered, every stat() that landed
-// on that path would wait 150 s before returning EIO. Finder, on
-// launch, enumerates /Volumes/ to populate the sidebar — that
-// enumeration includes a stat per mount, so Finder would hang for
-// 150 s+. Force-quitting Finder didn't help because the relaunched
-// process repeated the same enumeration. The user perceived "Finder
-// won't launch."
-//
-// The tradeoff: real backend hiccups now surface as EIO after ~60 s
-// instead of after ~150 s. For our localhost-only NFS path, that's
-// the right policy — a 60 s blip is annoying, a 150 s blip looks
-// indistinguishable from a system hang. (Original aggressive 3 s
-// budget was too tight for big-file copy under JuiceFS writeback
-// pressure; QA-27/QA-29 moved the dial to 60 s.)
-// [QA-31] rsize=1048576 (1 MiB). Was 262144 (256 KiB).
-//
-// History: QA-31 (2026-05-25): bumped back to 1 MiB. Live
-// measurement on a hot cached MP4 showed NFS throughput at 9.5
-// MB/s vs FUSE-direct 1.3 GB/s — a 140× slowdown isolated to the
-// per-NFS-RPC overhead (each READ RPC chains an Open via fdPool +
-// two Stats via fs.Stat/tryStat which each go through JuiceFS's
-// FUSE layer + cachedFile.ReadAt). At rsize=256 KiB this overhead
-// fires 4× per MiB; bumping back to 1 MiB cuts the per-MiB
-// overhead to a quarter immediately. The original reason to drop
-// rsize was timeo=10's tight ~7s per-RPC budget; we're now at
-// timeo=200 (60s budget) so 1 MiB even on a cold MinIO fetch is
-// safely within budget.
-//
-// Earlier history: 2026-05-16 cold-read instrumentation showed
-// individual NFS READ RPCs for 1 MiB chunks taking up to 4 s
-// when JuiceFS-over-MinIO was slow. That problem was fixed at the
-// timeout layer (QA-29 timeo=200) and is no longer the binding
-// constraint. The server's internal 256-KiB subdivision in
-// nfs_onread.go remains as a deadline-protection guarantee inside
-// each NFS RPC; the OUTER kernel RPC can again be 1 MiB.
-//
-// Write size stays at 1 MiB — writes are sequential and the
-// failure mode there is different.
-// [RC-0.5 2026-08-27] dsize=1048576. macOS otherwise keeps its TCP default
-// directory-read size of 32 KiB even though rsize is 1 MiB. A real 5,000-entry
-// Finder fixture then takes dozens of sequential READDIRPLUS round trips and
-// repeatedly missed the 200 ms local/offline listing gate (380-535 ms), while
-// the server spent only ~1 ms in each RPC. mount_nfs documents dsize as bounded
-// by rsize; using the same 1 MiB ceiling lets this loopback-only NFS hop return
-// the listing in one or a few replies without increasing the protocol's
-// existing maximum record size.
-// QA-36 (2026-06-13): bumped timeo=200 -> timeo=400 (~120 s budget). During a
-// heavy OpenLoupe + native-Finder ingest, a CREATE/first-WRITE RPC stalled past
-// the ~60 s budget and Finder aborted with "operation can't be completed
-// (error 100060)" = ETIMEDOUT. Root cause traced to metadata.db SQLite
-// contention: the spool's synchronous Insert on the OpenWrite hot path
-// (spool.go, held under openMu) competes at the SQLite writer with the reconcile
-// loop's BulkInsert, amplified by a bloated WAL. This is a STOPGAP to stop the
-// aborts; the real fix removes that spool-insert vs reconcile contention so the
-// write path never stalls this long. Tradeoff: a genuinely dead backend now
-// surfaces EIO after ~120 s instead of ~60 s, which lengthens the worst-case
-// Finder /Volumes-enumeration hang in the dead-server case (see QA-29 below).
+// nfsMountOpts delegates to serve.NFSMountOpts, the canonical macOS mount_nfs
+// option string shared with internal/serve (including timeo=400, hard, intr,
+// mutejukebox, nonegnamecache, dsize=1048576, and validated JM_NFS_ACREG /
+// JM_NFS_ACDIR / JM_NFS_LEGACY_ACTIMEO handling).
 func nfsMountOpts(port string) string {
-	// readahead=16 (was 128 — 8x the macOS default). [torn-read 2026-06-15]
-	// readahead=128 over-drives the macOS NFS client's prefetch machinery: under
-	// high concurrent reads the client occasionally DELIVERS A TRUNCATED FILE to
-	// the app (silent — server serves every byte correctly, proven via per-read
-	// logging; the client drops prefetched tail). ~0.5-1.3% of files at 12-18way.
-	// Backing off to the stock readahead is the leading mitigation. CANDIDATE —
-	// validate a concurrent-readback SHA sweep shows 0 torn before trusting it.
-	// hard (was soft): [mmap-SIGBUS 2026-06-15] a `soft` mount returns ETIMEDOUT
-	// (errno 60) when a read RPC times out under cold-fetch contention, and a
-	// timed-out mmap PAGEIN becomes SIGBUS — crashing any app that mmaps media
-	// (NLEs, Quick Look, Preview). Found: 8-26 of 692 cold concurrent mmap reads
-	// SIGBUS'd at 8-16way (0 serial, 0 warm). `hard` retries the read instead of
-	// timing out → no SIGBUS. The dead-backend hang `soft` guarded against is now
-	// covered by offline mode (auto-offline returns NXIO fast) + the FUSE
-	// watchdog, so a truly-unresponsive backend no longer hangs reads forever.
-	// [#16 phase 2.5] Link-aware readahead. The juicefs FUSE mount (which runs
-	// first at startup) has already fed netprofile an RTT sample, so the class is
-	// known here. We only ever LOWER readahead below 16 on slow/metered links
-	// (strictly safer for the truncation bug + shrinks the whole-file
-	// amplification); medium/fast keep 16. nfsReadahead() falls back to 16 if
-	// netprofile has no signal, so behavior is unchanged absent a classification.
-	ra := netprofile.Default().NFSReadahead()
-	// [B4' Fix B] actimeo=3600 → split attribute caching: acreg stayed 3600
-	// (file attrs; 1..3 s since the peer-edit change below), but acdir
-	// drops hard. With actimeo=3600 the client cached DIRECTORY attributes
-	// — and therefore its name cache, including NEGATIVE entries — for up to
-	// AN HOUR: one NoEnt answered during the ~3s keyspace-push window and
-	// server-created content (farm output, another machine's import, a
-	// folder move) stayed invisible until a manual readdir flushed it.
-	// Measured live on cellular: content never appeared (>120s, sprint B4').
-	//
-	// [T6v2 2026-08-21] acdirmin/max 3/15 → 1/2. The negative-entry window is
-	// now the LAST-MILE bound on external-write visibility, and it is pure
-	// loss: live proof — keyspace push mirrors a server-side WebDAV write in
-	// ~220ms (reconcileDir upsert log), a mount created after the upsert sees
-	// the file instantly, yet mounts whose kernel cached the earlier ENOENT
-	// stayed blind 15-24s (negative dentries live to acdirmax). With the
-	// metadata mirror serving GETATTR/LOOKUP from RAM in µs over loopback,
-	// re-validating directory attrs every 1-2s costs nothing measurable and
-	// bounds new-content visibility at ~(push ≤3s + acdirmax 2s) ≈ ≤5s worst
-	// case, ~2s typical. nonegnamecache is equally load-bearing: the default
-	// negative-name cache can retain an ENOENT after keyspace push has already
-	// inserted the child into our local mirror. Disabling it adds only a
-	// loopback, RAM-served LOOKUP and prevents a pre-push miss from masking the
-	// now-present file. JM_NFS_LEGACY_ACTIMEO=1 restores actimeo=3600;
-	// JM_NFS_ACDIR="min,max" overrides the split values.
-	//
-	// [peer edits 2026-11-14] The FILE attribute window is 1..3 s (it was
-	// 3600). The macOS client sends no GETATTR when it opens a file whose
-	// cached attributes are younger than acregmin, so with 3600 a teammate's
-	// append or re-export kept its old size and mtime on the Mac for up to an
-	// hour: for stat, for a new open and for an open file (laptop run
-	// 2026-11-14: 0 of 18 trials saw it within 30 s; with 1,3: 18 of 18 in
-	// 1.1-2.9 s on lan, 2.2-5.1 s abroad). It matches the folder window. The
-	// cost: an idle file sends nothing; a file in use is revalidated at most
-	// once per 1-3 s, and its READ replies carry attributes that reset the
-	// timer. Every GETATTR is answered from the RAM mirror over loopback
-	// (about 4 us of server work, no WAN round trip): 0.3-1.4 GETATTR/s
-	// measured on the laptop. The local-write check (extend: write, then
-	// fstat, stat, a new open) passed 20 of 20 with 1,3.
-	// JM_NFS_ACREG="min,max" overrides it (two whole seconds, min <= max);
-	// JM_NFS_ACREG=3600,3600 restores the old window.
-	acreg := "acregmin=1,acregmax=3"
-	if v := os.Getenv("JM_NFS_ACREG"); v != "" {
-		if lo, hi, ok := parseACRegWindow(v); ok {
-			acreg = "acregmin=" + strconv.Itoa(lo) + ",acregmax=" + strconv.Itoa(hi)
-		} else {
-			jmlog.Warn("JM_NFS_ACREG ignored: want two whole seconds \"min,max\" with min <= max", "value", v)
-		}
-	}
-	acOpts := acreg + ",acdirmin=1,acdirmax=2"
-	if v := os.Getenv("JM_NFS_ACDIR"); v != "" {
-		if parts := strings.SplitN(v, ",", 2); len(parts) == 2 {
-			acOpts = acreg + ",acdirmin=" + strings.TrimSpace(parts[0]) + ",acdirmax=" + strings.TrimSpace(parts[1])
-		}
-	}
-	if os.Getenv("JM_NFS_LEGACY_ACTIMEO") == "1" {
-		acOpts = "actimeo=3600"
-	}
-	// mutejukebox (L3, 2026-08-06). NFS3ERR_JUKEBOX is the documented trigger for
-	// macOS declaring a volume unresponsive — `man mount_nfs`: mutejukebox
-	// suppresses the "server is not responding" alert for jukebox replies. We
-	// RETURN JUKEBOX BY DESIGN on several paths: the FUSE stat budget
-	// (errFUSETimeout), the FUSE data ceiling shedding at its ceiling, and the
-	// spool in-flight hole hold (spoolReadFile.ReadAt) all surface as a jukebox
-	// retry rather than an error, because retrying is correct and failing is not.
-	//
-	// So every one of those deliberate holds also pops "connection interrupted"
-	// at the user — the symptom chased in [[project_lookup_flicker_rootcause]]
-	// and [[project_slow_copy_fsetxattr]]. The retry semantics are what we want;
-	// only the alert is wrong. This mutes the alert and changes nothing else.
-	return fmt.Sprintf(
-		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nolocks,locallocks,rsize=1048576,wsize=1048576,dsize=1048576,readahead=%d,%s,vers=3,tcp",
-		port, port, ra, acOpts)
-}
-
-// parseACRegWindow parses JM_NFS_ACREG: exactly two non-negative whole
-// numbers of seconds, "min,max", with min <= max. Anything else is refused,
-// so a typo can never inject another mount option into the string.
-func parseACRegWindow(v string) (lo, hi int, ok bool) {
-	parts := strings.Split(v, ",")
-	if len(parts) != 2 {
-		return 0, 0, false
-	}
-	var err error
-	if lo, err = strconv.Atoi(strings.TrimSpace(parts[0])); err != nil || lo < 0 {
-		return 0, 0, false
-	}
-	if hi, err = strconv.Atoi(strings.TrimSpace(parts[1])); err != nil || hi < lo {
-		return 0, 0, false
-	}
-	return lo, hi, true
+	return serve.NFSMountOpts(port)
 }
 
 // runProcessBounded starts a cleanup process and returns at the deadline even
