@@ -483,6 +483,29 @@ func TestStopEscalatesToTerm(t *testing.T) {
 	}
 }
 
+func isStoppedState(pid int) bool {
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+		if i := strings.LastIndexByte(string(b), ')'); i >= 0 {
+			return strings.HasPrefix(strings.TrimSpace(string(b[i+1:])), "T")
+		}
+		return false
+	}
+	out, err := exec.Command("ps", "-o", "state=", "-p", strconv.Itoa(pid)).Output()
+	return err == nil && strings.Contains(strings.TrimSpace(string(out)), "T")
+}
+
+func waitStopped(t *testing.T, pid int, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if isStoppedState(pid) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("pid %d did not enter stopped state within %s", pid, within)
+}
+
 // A frozen helper that never answers the shutdown request is killed within
 // the request timeout plus the grace, not after StopBound (review F3).
 func TestStopKillsFrozenHelperPromptly(t *testing.T) {
@@ -494,6 +517,7 @@ func TestStopKillsFrozenHelperPromptly(t *testing.T) {
 	if err := syscall.Kill(st.PID, syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
+	waitStopped(t, st.PID, 5*time.Second)
 	how, took := s.Stop()
 	if how != "kill" && how != "pipe" {
 		t.Fatalf("stopped by %q, want kill (or pipe after SIGCONT)", how)

@@ -795,6 +795,8 @@ func (s *Supervisor) shutdownChild(c *child) {
 			break
 		}
 		how = "term"
+		signalGroup(c.pid, syscall.SIGCONT)
+		_ = c.cmd.Process.Signal(syscall.SIGCONT)
 		signalGroup(c.pid, syscall.SIGTERM)
 		_ = c.cmd.Process.Signal(syscall.SIGTERM)
 		select {
