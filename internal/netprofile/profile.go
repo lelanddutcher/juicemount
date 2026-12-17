@@ -366,10 +366,31 @@ func (p *Profile) HighLatency() bool {
 // backend transfer. A 4 MB cache hit returns in microseconds and would inflate
 // the estimate toward "infinitely fast", so we only fold in samples that moved
 // enough bytes over enough time to reflect the wire, not the SSD cache.
+//
+// For handler subreads (256 KiB .. 1 MiB), MinThroughputDuration scales
+// minThroughputDur proportionally with bytes / minThroughputBytes (3 ms at
+// 256 KiB -> 12 ms at 1 MiB), keeping the implicit cache-hit ceiling at
+// ~85.3 MiB/s so warm 1 MiB SSD reads (~0.5-5 ms) never falsely promote a
+// Wi-Fi/GbE link to ClassFast. Multi-MiB readahead blocks (> 1 MiB, e.g. 4 MiB)
+// keep the 3 ms floor so 10GbE wire reads (375-1218 MB/s = 3.3-10.7 ms for
+// 4 MiB) remain observable as ClassFast.
 const (
-	minThroughputBytes = 256 * 1024
-	minThroughputDur   = 3 * time.Millisecond
+	minThroughputBytes       = 256 * 1024
+	maxScaledThroughputBytes = 1 << 20 // 1 MiB subread ceiling
+	minThroughputDur         = 3 * time.Millisecond
 )
+
+// MinThroughputDuration returns the minimum read duration required for a
+// sample of bytes to count as a backend transfer rather than an SSD cache hit.
+func MinThroughputDuration(bytes int64) time.Duration {
+	if bytes <= minThroughputBytes {
+		return minThroughputDur
+	}
+	if bytes <= maxScaledThroughputBytes {
+		return minThroughputDur * time.Duration(bytes) / time.Duration(minThroughputBytes)
+	}
+	return minThroughputDur
+}
 
 // throughput window tuning.
 const (
@@ -399,7 +420,7 @@ const (
 // `dur` is the read's own duration, used both as the cache-hit filter and to
 // anchor a fresh window's start (the read began ~dur before now).
 func (p *Profile) ObserveThroughput(bytes int64, dur time.Duration) {
-	if bytes < minThroughputBytes || dur < minThroughputDur {
+	if bytes < minThroughputBytes || dur < MinThroughputDuration(bytes) {
 		return
 	}
 	now := p.now()
@@ -870,11 +891,11 @@ func (p *Profile) Readahead() ReadaheadPolicy {
 		// preview-sized runs.
 		return ReadaheadPolicy{Enabled: true, SeqThreshold: 4, Blocks: 6, Workers: 4, ParallelFetch: true}
 	case ClassFast:
-		// 10GbE / LAN: go deep + wide to keep enough 4 MB blocks in flight to
-		// MinIO to actually fill the pipe (addresses the ~3 Gbit/s-of-10 starve).
-		return ReadaheadPolicy{Enabled: true, SeqThreshold: 2, Blocks: 16, Workers: 8}
-	default: // ClassMedium — bounded; Fast alone earns the deep/wide path
-		return ReadaheadPolicy{Enabled: true, SeqThreshold: 3, Blocks: 4, Workers: 2}
+		// 10GbE / LAN: go deep + wide with windowed parallel fetch to keep
+		// enough 4 MB blocks in flight to MinIO to fill a 10GbE pipe.
+		return ReadaheadPolicy{Enabled: true, SeqThreshold: 2, Blocks: 16, Workers: 8, ParallelFetch: true}
+	default: // ClassMedium — bounded windowed parallel fetch
+		return ReadaheadPolicy{Enabled: true, SeqThreshold: 4, Blocks: 8, Workers: 4, ParallelFetch: true}
 	}
 }
 

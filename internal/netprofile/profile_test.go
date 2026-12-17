@@ -34,8 +34,8 @@ func TestUnknownDefaultsToMedium(t *testing.T) {
 		t.Fatalf("no-signal class = %v, want medium (unchanged behavior)", c)
 	}
 	ra := p.Readahead()
-	if ra.SeqThreshold != 3 || ra.Blocks != 4 || ra.Workers != 2 || !ra.Enabled {
-		t.Fatalf("medium policy %+v != bounded live default {Enabled:true Seq:3 Blocks:4 Workers:2}", ra)
+	if ra.SeqThreshold != 4 || ra.Blocks != 8 || ra.Workers != 4 || !ra.Enabled || !ra.ParallelFetch {
+		t.Fatalf("medium policy %+v != {Enabled:true Seq:4 Blocks:8 Workers:4 ParallelFetch:true}", ra)
 	}
 }
 
@@ -415,6 +415,51 @@ func TestSamplerObservabilityFloor(t *testing.T) {
 		t.Fatalf("20 MB/s via 256 KiB subreads → %v, want slow", cl)
 	}
 	_ = prefetchBlk
+}
+
+func TestThroughputCacheHitFilterScaling(t *testing.T) {
+	if got := MinThroughputDuration(256 * 1024); got != 3*time.Millisecond {
+		t.Fatalf("MinThroughputDuration(256KiB) = %v, want 3ms", got)
+	}
+	if got := MinThroughputDuration(512 * 1024); got != 6*time.Millisecond {
+		t.Fatalf("MinThroughputDuration(512KiB) = %v, want 6ms", got)
+	}
+	if got := MinThroughputDuration(1 << 20); got != 12*time.Millisecond {
+		t.Fatalf("MinThroughputDuration(1MiB) = %v, want 12ms", got)
+	}
+	if got := MinThroughputDuration(4 << 20); got != 3*time.Millisecond {
+		t.Fatalf("MinThroughputDuration(4MiB) = %v, want 3ms", got)
+	}
+
+	// 1 MiB SSD cache hits (0.5-11ms) must not register or promote Wi-Fi/GbE to ClassFast.
+	p := New()
+	c := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	p.now = c.now
+	for _, d := range []time.Duration{500 * time.Microsecond, 1500 * time.Microsecond, 5 * time.Millisecond, 11 * time.Millisecond} {
+		for i := 0; i < 20; i++ {
+			c.advance(d)
+			p.ObserveThroughput(1<<20, d)
+		}
+	}
+	if p.Snapshot().HaveBW {
+		t.Fatalf("1 MiB SSD hits <12ms must not register, got %+v", p.Snapshot())
+	}
+
+	// 1 MiB wire transfer at 12ms (~85 MiB/s) registers as ClassMedium.
+	for i := 0; i < 16; i++ {
+		c.advance(12 * time.Millisecond)
+		p.ObserveThroughput(1<<20, 12*time.Millisecond)
+	}
+	if snap := p.Snapshot(); !snap.HaveBW || snap.Class != ClassMedium {
+		t.Fatalf("1 MiB at 12ms → %+v, want HaveBW=true ClassMedium", snap)
+	}
+
+	// 4 MiB readahead blocks at 5ms (~800 MiB/s) register as ClassFast.
+	fast := New()
+	sampleFor(fast, 800*1024*1024, 8)
+	if snap := fast.Snapshot(); !snap.HaveBW || snap.Class != ClassFast {
+		t.Fatalf("4 MiB at 800 MiB/s → %+v, want ClassFast", snap)
+	}
 }
 
 // TestNoReadsMeansNoBandwidth documents the state the live control plane was

@@ -102,8 +102,8 @@ func TestSlowPolicyIsWindowedAndMeteredIsNot(t *testing.T) {
 	}{
 		{netprofile.ClassSlow, netprofile.ReadaheadPolicy{Enabled: true, SeqThreshold: 4, Blocks: 6, Workers: 4, ParallelFetch: true}},
 		{netprofile.ClassMetered, netprofile.ReadaheadPolicy{Enabled: true, SeqThreshold: 6, Blocks: 1, Workers: 1}},
-		{netprofile.ClassMedium, netprofile.ReadaheadPolicy{Enabled: true, SeqThreshold: 3, Blocks: 4, Workers: 2}},
-		{netprofile.ClassFast, netprofile.ReadaheadPolicy{Enabled: true, SeqThreshold: 2, Blocks: 16, Workers: 8}},
+		{netprofile.ClassMedium, netprofile.ReadaheadPolicy{Enabled: true, SeqThreshold: 4, Blocks: 8, Workers: 4, ParallelFetch: true}},
+		{netprofile.ClassFast, netprofile.ReadaheadPolicy{Enabled: true, SeqThreshold: 2, Blocks: 16, Workers: 8, ParallelFetch: true}},
 	} {
 		p := netprofile.New()
 		c := tc.cls
