@@ -1,12 +1,17 @@
 package enginehost
 
 import (
+	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,7 +37,7 @@ const numClasses = 5
 // work can never starve control, metadata, or demand reads.
 func DefaultClassLimits() map[wire.Class]int {
 	return map[wire.Class]int{
-		wire.ClassCtl:   4,
+		wire.ClassCtl:   16,
 		wire.ClassRead:  32,
 		wire.ClassMeta:  8,
 		wire.ClassWrite: 8,
@@ -57,6 +62,11 @@ type Client struct {
 	mu      sync.Mutex
 	idle    map[wire.Class][]net.Conn
 	shut    bool
+
+	// The peer's protocol version and capabilities from its latest hello.
+	peerMajor, peerMinor atomic.Int32
+	peerControl          atomic.Bool
+	peerMeta             atomic.Bool
 }
 
 func newClient(path string, token []byte) *Client {
@@ -82,15 +92,23 @@ func newClientWithLimits(path string, token []byte, limits map[wire.Class]int) *
 	return cl
 }
 
-// dial opens a connection and completes the hello.
+// dialHello opens a connection and completes the hello before deadline.
 func dialHello(path string, token []byte, major int, deadline time.Time) (net.Conn, wire.HelloReply, error) {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	return dialHelloCtx(ctx, path, token, major)
+}
+
+// dialHelloCtx is dialHello bounded by ctx: when ctx ends the connection is
+// closed, so a dial or hello that waits on a slow peer returns at once.
+func dialHelloCtx(ctx context.Context, path string, token []byte, major int) (net.Conn, wire.HelloReply, error) {
 	var h wire.HelloReply
-	d := net.Dialer{Deadline: deadline}
-	c, err := d.Dial("unix", path)
+	var d net.Dialer
+	c, err := d.DialContext(ctx, "unix", path)
 	if err != nil {
 		return nil, h, err
 	}
-	_ = c.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	body, _ := json.Marshal(wire.HelloRequest{ProtoMajor: major, ProtoMinor: wire.ProtoMinor, Token: hex.EncodeToString(token)})
 	werr := wire.WriteRequest(c, wire.Request{Op: wire.OpHello, Class: wire.ClassCtl, Body: body})
 	// A refused peer gets its answer before it writes; read it either way.
@@ -98,8 +116,14 @@ func dialHello(path string, token []byte, major int, deadline time.Time) (net.Co
 	if err != nil && werr != nil {
 		err = werr
 	}
-	if err != nil {
+	if !stop() || err != nil {
 		c.Close()
+		if cerr := ctx.Err(); cerr != nil {
+			err = cerr
+		}
+		if err == nil {
+			err = ErrClosed
+		}
 		return nil, h, err
 	}
 	if len(r.Body) > 0 {
@@ -109,8 +133,38 @@ func dialHello(path string, token []byte, major int, deadline time.Time) (net.Co
 		c.Close()
 		return nil, h, &StatusError{Op: wire.OpHello, Status: syscall.Errno(r.Status)}
 	}
-	_ = c.SetDeadline(time.Time{})
 	return c, h, nil
+}
+
+// noteHello records the peer's protocol version and advertised capabilities.
+func (cl *Client) noteHello(h wire.HelloReply) {
+	cl.peerMajor.Store(int32(h.ProtoMajor))
+	cl.peerMinor.Store(int32(h.ProtoMinor))
+	cl.peerControl.Store(slices.Contains(h.Ops, wire.OpControl.String()))
+	cl.peerMeta.Store(
+		slices.Contains(h.Ops, wire.OpLookup.String()) &&
+			slices.Contains(h.Ops, wire.OpReadDir.String()) &&
+			slices.Contains(h.Ops, wire.OpReadlink.String()) &&
+			slices.Contains(h.Ops, wire.OpStatFS.String()),
+	)
+}
+
+// SupportsReads reports whether the peer speaks protocol 1.1 or later:
+// OpOpen, OpRead, OpRelease and OpPrefetch (engine-direct step 2).
+func (cl *Client) SupportsReads() bool {
+	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 1
+}
+
+// SupportsControl reports whether the peer speaks protocol 1.2 or later and
+// advertises OpControl in its hello (engine-direct step 3).
+func (cl *Client) SupportsControl() bool {
+	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 2 && cl.peerControl.Load()
+}
+
+// SupportsMeta reports whether the peer speaks protocol 1.3 or later and
+// advertises lookup, readdir, readlink and statfs in its hello (engine-direct step 4).
+func (cl *Client) SupportsMeta() bool {
+	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 3 && cl.peerMeta.Load()
 }
 
 func (cl *Client) isClosed() bool {
@@ -121,6 +175,15 @@ func (cl *Client) isClosed() bool {
 }
 
 func (cl *Client) get(class wire.Class, deadline time.Time) (net.Conn, error) {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	return cl.getCtx(ctx, class)
+}
+
+// helloBound bounds a new connection's hello when ctx has no deadline.
+const helloBound = 10 * time.Second
+
+func (cl *Client) getCtx(ctx context.Context, class wire.Class) (net.Conn, error) {
 	class = normalizeClass(class)
 	cl.mu.Lock()
 	if cl.shut {
@@ -134,7 +197,15 @@ func (cl *Client) get(class wire.Class, deadline time.Time) (net.Conn, error) {
 		return c, nil
 	}
 	cl.mu.Unlock()
-	c, _, err := dialHello(cl.path, cl.token, wire.ProtoMajor, deadline)
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, helloBound)
+		defer cancel()
+	}
+	c, h, err := dialHelloCtx(ctx, cl.path, cl.token, wire.ProtoMajor)
+	if err == nil {
+		cl.noteHello(h)
+	}
 	return c, err
 }
 
@@ -250,4 +321,221 @@ func (cl *Client) Close() {
 		}
 		delete(cl.idle, k)
 	}
+}
+
+// exchange is one request on a class lane for the step-2 operations. The
+// reply body comes back as bytes, or when into is set goes straight into dst
+// (raw file bytes: no second buffer). ctx is the cancel: when it ends the
+// connection is closed, which cancels the blocked call in the helper at once
+// (design 2.9); a connection that was cut is never reused. A reply status is
+// returned as the bare syscall.Errno it carries; a full lane is EBUSY.
+func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, body, dst []byte, into bool) ([]byte, int, error) {
+	supported := cl.SupportsReads()
+	switch op {
+	case wire.OpControl:
+		supported = cl.SupportsControl()
+	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS:
+		supported = cl.SupportsMeta()
+	}
+	if !supported {
+		return nil, 0, syscall.ENOSYS
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if cl.isClosed() {
+		return nil, 0, ErrClosed
+	}
+	class = normalizeClass(class)
+	select {
+	case cl.sems[class] <- struct{}{}:
+		defer func() { <-cl.sems[class] }()
+	default:
+		return nil, 0, syscall.EBUSY
+	}
+	c, err := cl.getCtx(ctx, class)
+	if err != nil {
+		return nil, 0, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	var ms uint32
+	if dl, ok := ctx.Deadline(); ok {
+		ms = uint32(min(max(time.Until(dl)/time.Millisecond, 1), math.MaxUint32))
+	}
+	var status uint32
+	var n int
+	var rbody []byte
+	err = wire.WriteRequest(c, wire.Request{Op: op, Class: class, DeadlineMs: ms, Body: body})
+	if err == nil && into {
+		status, n, err = wire.ReadReplyInto(c, dst)
+	} else if err == nil {
+		var r wire.Reply
+		r, err = wire.ReadReply(c)
+		status, rbody = r.Status, r.Body
+	}
+	// stop() false: ctx ended and its func closes (or closed) the connection.
+	// A reply read in full is still a good answer.
+	if live := stop(); err != nil || !live {
+		c.Close()
+	} else {
+		cl.put(class, c)
+	}
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			err = cerr
+		}
+		return nil, 0, err
+	}
+	if status != 0 {
+		return nil, 0, syscall.Errno(status)
+	}
+	return rbody, n, nil
+}
+
+// Open opens one regular file read-only (ClassRead) and returns the helper's
+// handle, valid for this helper (epoch) until Release.
+func (cl *Client) Open(ctx context.Context, ino uint64, flags uint32) (fh uint64, attr wire.Attr, err error) {
+	body, _ := json.Marshal(wire.OpenRequest{Inode: ino, Flags: flags})
+	b, _, err := cl.exchange(ctx, wire.ClassRead, wire.OpOpen, body, nil, false)
+	if err != nil {
+		return 0, wire.Attr{}, err
+	}
+	var r wire.OpenReply
+	if err := json.Unmarshal(b, &r); err != nil {
+		return 0, wire.Attr{}, err
+	}
+	return r.Handle, r.Attr, nil
+}
+
+// ReadInto reads len(dst) bytes at off (ClassRead), the reply body going
+// straight from the socket into dst. A result shorter than dst means the file
+// ends at off+n. An empty dst answers 0, nil without a round trip; one over
+// wire.MaxReadLength is EINVAL. On an error or a cancelled ctx dst may hold
+// partial bytes and n is 0.
+func (cl *Client) ReadInto(ctx context.Context, ino, fh, off uint64, dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if len(dst) > wire.MaxReadLength || off+uint64(len(dst)) < off {
+		return 0, syscall.EINVAL
+	}
+	args := wire.ReadArgs{Inode: ino, Handle: fh, Offset: off, Length: uint32(len(dst))}
+	_, n, err := cl.exchange(ctx, wire.ClassRead, wire.OpRead, args.Encode(), dst, true)
+	return n, err
+}
+
+// Release closes a handle from Open (ClassRead).
+func (cl *Client) Release(ctx context.Context, ino, fh uint64) error {
+	body, _ := json.Marshal(wire.ReleaseRequest{Inode: ino, Handle: fh})
+	_, _, err := cl.exchange(ctx, wire.ClassRead, wire.OpRelease, body, nil, false)
+	return err
+}
+
+// Prefetch asks the helper to warm the blocks of [off, off+length) into its
+// local cache (ClassBulk, so it never takes a demand read's lane). No file
+// bytes cross the socket: the reply is empty. A zero length is a no-op.
+func (cl *Client) Prefetch(ctx context.Context, ino, off uint64, length uint32) error {
+	if length == 0 {
+		return nil
+	}
+	if length > wire.MaxPrefetchLength || off+uint64(length) < off {
+		return syscall.EINVAL
+	}
+	args := wire.PrefetchArgs{Inode: ino, Offset: off, Length: length}
+	_, _, err := cl.exchange(ctx, wire.ClassBulk, wire.OpPrefetch, args.Encode(), nil, false)
+	return err
+}
+
+// Control sends one JuiceFS control message on ClassCtl and returns the raw
+// control reply bytes. A payload exceeding wire.MaxRequestBody-4 returns EINVAL.
+func (cl *Client) Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, error) {
+	if len(payload) > wire.MaxRequestBody-wire.ControlHeaderLen {
+		return nil, syscall.EINVAL
+	}
+	b, _, err := cl.exchange(ctx, wire.ClassCtl, wire.OpControl, wire.EncodeControl(cmd, payload), nil, false)
+	return b, err
+}
+
+// Lookup resolves one child name under parent on ClassMeta.
+func (cl *Client) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
+	body, _ := json.Marshal(wire.LookupRequest{Parent: parent, Name: []byte(name)})
+	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpLookup, body, nil, false)
+	if err != nil {
+		return wire.Attr{}, err
+	}
+	var r wire.LookupReply
+	if err := json.Unmarshal(b, &r); err != nil {
+		return wire.Attr{}, err
+	}
+	return r.Attr, nil
+}
+
+// ReadDir lists directory entries on ClassMeta using snapshot cookies and
+// AfterName fallback. For the initial call pass offset=0, cookieVerf=0,
+// afterName=nil; for subsequent pages pass the previous reply's NextOffset,
+// CookieVerf, and last entry Name so an evicted or expired snapshot resumes
+// deterministically without skipping or duplicating entries.
+//
+// Progress invariant: a non-EOF reply must return non-empty entries and
+// advance: under the same non-zero CookieVerf NextOffset must exceed offset;
+// for cookie-less replies (CookieVerf == 0) with AfterName the first entry must
+// sort strictly after AfterName, or without AfterName NextOffset must exceed
+// offset. Stalled replies return EIO.
+func (cl *Client) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, error) {
+	body, _ := json.Marshal(wire.ReadDirRequest{
+		Ino: ino, Plus: plus, Offset: offset, MaxEntries: maxEntries,
+		CookieVerf: cookieVerf, AfterName: afterName,
+	})
+	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpReadDir, body, nil, false)
+	if err != nil {
+		return wire.ReadDirReply{}, err
+	}
+	var r wire.ReadDirReply
+	if err := json.Unmarshal(b, &r); err != nil {
+		return wire.ReadDirReply{}, err
+	}
+	if !r.EOF {
+		if len(r.Entries) == 0 {
+			return wire.ReadDirReply{}, syscall.EIO
+		}
+		if r.CookieVerf != 0 {
+			if r.CookieVerf == cookieVerf && r.NextOffset <= offset {
+				return wire.ReadDirReply{}, syscall.EIO
+			}
+		} else if len(afterName) > 0 {
+			if bytes.Compare(r.Entries[0].Name, afterName) <= 0 {
+				return wire.ReadDirReply{}, syscall.EIO
+			}
+		} else if r.NextOffset <= offset {
+			return wire.ReadDirReply{}, syscall.EIO
+		}
+	}
+	return r, nil
+}
+
+// Readlink reads a symlink target on ClassMeta.
+func (cl *Client) Readlink(ctx context.Context, ino uint64) (string, error) {
+	body, _ := json.Marshal(wire.ReadlinkRequest{Ino: ino})
+	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpReadlink, body, nil, false)
+	if err != nil {
+		return "", err
+	}
+	var r wire.ReadlinkReply
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", err
+	}
+	return string(r.Target), nil
+}
+
+// StatFS returns volume space and inode counters on ClassMeta.
+func (cl *Client) StatFS(ctx context.Context) (wire.StatFSReply, error) {
+	b, _, err := cl.exchange(ctx, wire.ClassMeta, wire.OpStatFS, nil, nil, false)
+	if err != nil {
+		return wire.StatFSReply{}, err
+	}
+	var r wire.StatFSReply
+	if err := json.Unmarshal(b, &r); err != nil {
+		return wire.StatFSReply{}, err
+	}
+	return r, nil
 }

@@ -1,0 +1,419 @@
+package nfs
+
+import (
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"math"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"golang.org/x/sys/unix"
+)
+
+// HybridEngine is the Engine of engine-direct step 2 (Issue #120/#119):
+// reads and prefetch go through the engine door (internal/enginehost) while
+// it is ready; identity, control and every fallback (a door that is down, a
+// peer without protocol 1.1, an unknown inode) use the FUSEEngine.
+// Close closes the FUSEEngine only. The caller (FUSEManager) owns the Door.
+type HybridEngine struct {
+	fuse   *FUSEEngine
+	door   hybridDoor
+	closed atomic.Bool
+	// epoch grows by one on every door or FUSE epoch change (the door's own
+	// epochs are random, 0 on exit): the one epoch of every handle.
+	epoch    atomic.Uint64
+	notifyMu sync.Mutex // orders bumps and their callbacks
+	mu       sync.Mutex // guards fns
+	fns      []func(uint64)
+}
+
+var _ Engine = (*HybridEngine)(nil)
+
+// hybridDoor and hybridClient: what is used of *enginehost.Door and *Client.
+type hybridDoor interface {
+	Client() hybridClient // nil when the door is not ready
+	OnEpochChange(fn func(uint64))
+}
+
+type hybridClient interface {
+	SupportsReads() bool
+	Open(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error)
+	ReadInto(ctx context.Context, ino, fh, off uint64, dst []byte) (int, error)
+	Release(ctx context.Context, ino, fh uint64) error
+	Prefetch(ctx context.Context, ino, off uint64, length uint32) error
+	GetAttr(ino uint64, timeout time.Duration) (wire.Attr, error)
+}
+
+type realDoor struct{ *enginehost.Door }
+
+func (r realDoor) Client() hybridClient {
+	if cl := r.Door.Client(); cl != nil {
+		return cl
+	}
+	return nil
+}
+
+// NewHybridEngine returns the engine over fuse and door (nil door: reads
+// stay on FUSE). It panics when fuse is nil.
+func NewHybridEngine(fuse *FUSEEngine, door *enginehost.Door) *HybridEngine {
+	if door == nil {
+		return newHybridEngine(fuse, nil)
+	}
+	return newHybridEngine(fuse, realDoor{door})
+}
+
+func newHybridEngine(fuse *FUSEEngine, door hybridDoor) *HybridEngine {
+	if fuse == nil {
+		panic("nfs: NewHybridEngine needs a FUSEEngine")
+	}
+	e := &HybridEngine{fuse: fuse, door: door}
+	e.epoch.Store(1)
+	fuse.OnEpochChange(func(uint64) { e.bump() })
+	if door != nil {
+		door.OnEpochChange(func(uint64) { e.bump() })
+	}
+	return e
+}
+
+// bump starts the next epoch and tells the listeners in order (not after Close).
+func (e *HybridEngine) bump() {
+	e.notifyMu.Lock()
+	defer e.notifyMu.Unlock()
+	if e.closed.Load() {
+		return
+	}
+	n := e.epoch.Add(1)
+	e.mu.Lock()
+	fns := append([]func(uint64){}, e.fns...)
+	e.mu.Unlock()
+	for _, fn := range fns {
+		fn(n)
+	}
+}
+
+func (e *HybridEngine) OnEpochChange(fn func(uint64)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if fn != nil && !e.closed.Load() {
+		e.fns = append(e.fns, fn)
+	}
+}
+
+func liveCtx(closed *atomic.Bool, ctx context.Context) error {
+	if closed.Load() {
+		return os.ErrClosed
+	}
+	return ctx.Err()
+}
+
+func (e *HybridEngine) live(ctx context.Context) error { return liveCtx(&e.closed, ctx) }
+
+// client: the door's client when it is up and speaks reads, else nil.
+func (e *HybridEngine) client() hybridClient {
+	if e.door != nil {
+		if cl := e.door.Client(); cl != nil && cl.SupportsReads() {
+			return cl
+		}
+	}
+	return nil
+}
+
+func (e *HybridEngine) Caps() EngineCaps {
+	if e.client() != nil {
+		return EngineCaps{SupportsDirectPrefetch: true, ReadLaneWidth: 32}
+	}
+	return e.fuse.Caps()
+}
+
+func (e *HybridEngine) Identity(ctx context.Context) (EngineIdentity, error) {
+	if err := e.live(ctx); err != nil {
+		return EngineIdentity{}, err
+	}
+	gen := e.epoch.Load() // before the stat: a remount during it is the next epoch's
+	id, err := e.fuse.Identity(ctx)
+	if err != nil {
+		return EngineIdentity{}, err
+	}
+	id.MountGen = gen
+	return id, nil
+}
+
+func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []byte, maxReply int, wantLen func([]byte) int) ([]byte, error) {
+	if err := e.live(ctx); err != nil {
+		return nil, err
+	}
+	return e.fuse.Control(ctx, class, msg, maxReply, wantLen)
+}
+
+// Close closes the FUSEEngine, not the Door.
+func (e *HybridEngine) Close() error {
+	if !e.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	e.mu.Lock()
+	e.fns = nil
+	e.mu.Unlock()
+	return e.fuse.Close()
+}
+
+// hybridErr maps a helper answer to an errno; posix reports that the helper
+// answered (no FUSE fallback). ENOSYS (a peer without reads) does not count.
+func hybridErr(err error) (out error, posix bool) {
+	var se *enginehost.StatusError
+	en, ok := err.(syscall.Errno) // only a bare one: a wrapped errno is a socket error
+	if errors.As(err, &se) {
+		if se.Op == wire.OpHello { // a refused dial is the transport's, not the file's
+			return err, false
+		}
+		en, ok = se.Status, true
+	}
+	if ok {
+		return en, en != syscall.ENOSYS
+	}
+	return err, false
+}
+
+// mapErr is hybridErr's error; an io.EOF is a cut connection (a file's end is
+// n < len with no error), never a file EOF.
+func mapErr(err error) error {
+	out, _ := hybridErr(err)
+	if errors.Is(out, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return out
+}
+
+// answered: err ends the call (no FUSE fallback) as the helper answered or ctx ended.
+func answered(ctx context.Context, err error) (error, bool) {
+	if cerr := ctx.Err(); cerr != nil { // a helper ETIMEDOUT at the deadline is the ctx's
+		return cerr, true
+	}
+	out, posix := hybridErr(err)
+	return out, posix
+}
+
+func (e *HybridEngine) checkRef(ctx context.Context, ref NodeRef) error {
+	if err := e.live(ctx); err != nil {
+		return err
+	}
+	return checkEngineRef(ref)
+}
+
+// epochHandle stamps the engine epoch on a FUSE handle.
+type epochHandle struct {
+	ReadHandle
+	epoch uint64
+}
+
+func (h epochHandle) Epoch() uint64 { return h.epoch }
+
+func (e *HybridEngine) fuseOpen(ctx context.Context, ref NodeRef, gen uint64) (ReadHandle, EngineAttr, error) {
+	h, attr, err := e.fuse.OpenRead(ctx, ref)
+	if err != nil {
+		return nil, EngineAttr{}, err
+	}
+	return epochHandle{h, gen}, attr, nil
+}
+
+// OpenRead opens through the door when it is up; the epoch is sampled before
+// the open. A helper answer (ENOENT, ESTALE, ...) and a ended ctx are returned
+// as they are; only a door that is down or unreachable falls back to FUSE.
+func (e *HybridEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, EngineAttr, error) {
+	if err := e.checkRef(ctx, ref); err != nil {
+		return nil, EngineAttr{}, err
+	}
+	gen := e.epoch.Load()
+	cl := e.client()
+	if ref.Ino == 0 || cl == nil {
+		return e.fuseOpen(ctx, ref, gen)
+	}
+	fh, attr, err := cl.Open(ctx, ref.Ino, syscall.O_RDONLY)
+	if err == nil {
+		return &doorReadHandle{cl: cl, ino: ref.Ino, fh: fh, epoch: gen}, wireAttrToEngineAttr(attr), nil
+	}
+	if out, done := answered(ctx, err); done {
+		return nil, EngineAttr{}, out
+	}
+	return e.fuseOpen(ctx, ref, gen)
+}
+
+const prefetchStep = 16 << 20 // the most one OpPrefetch asks for
+
+// Prefetch asks the helper to warm [off, off+length); no bytes cross the
+// socket. A full lane answers EAGAIN, as the FUSE gate does.
+func (e *HybridEngine) Prefetch(ctx context.Context, ref NodeRef, off, length int64) error {
+	if err := e.checkRef(ctx, ref); err != nil {
+		return err
+	}
+	if off < 0 || length < 0 {
+		return syscall.EINVAL
+	}
+	if length == 0 {
+		return nil
+	}
+	cl := e.client()
+	if ref.Ino == 0 || cl == nil {
+		return e.fuse.Prefetch(ctx, ref, off, length)
+	}
+	fail := func(err error) (error, bool) {
+		out, done := answered(ctx, err)
+		if out == syscall.EBUSY {
+			out = syscall.EAGAIN
+		}
+		return out, done
+	}
+	if length > prefetchStep { // "to the end" (MaxInt64): the helper answers 0 past EOF, so ask the size
+		a, err := attrCtx(ctx, cl, ref.Ino)
+		if err != nil {
+			if out, done := fail(err); done {
+				return out
+			}
+			return e.fuse.Prefetch(ctx, ref, off, length)
+		}
+		if uint64(off) >= a.Size {
+			return nil
+		}
+		length = int64(min(uint64(length), a.Size-uint64(off)))
+	}
+	for rem := length; rem > 0 && off < math.MaxInt64; { // rem: off+length may overflow
+		if err := e.live(ctx); err != nil {
+			return err
+		}
+		step := min(rem, prefetchStep, math.MaxInt64-off)
+		if err := cl.Prefetch(ctx, ref.Ino, uint64(off), uint32(step)); err != nil {
+			if out, done := fail(err); done {
+				return out
+			}
+			return e.fuse.Prefetch(ctx, ref, off, rem)
+		}
+		off += step
+		rem -= step
+	}
+	return nil
+}
+
+// doorReadHandle is a helper handle bound to the client (one door epoch).
+type doorReadHandle struct {
+	cl             hybridClient
+	ino, fh, epoch uint64
+	closed         atomic.Bool
+}
+
+func (h *doorReadHandle) Ino() uint64   { return h.ino }
+func (h *doorReadHandle) Epoch() uint64 { return h.epoch }
+
+func (h *doorReadHandle) live(ctx context.Context) error { return liveCtx(&h.closed, ctx) }
+
+// ReadAt fills p straight from the socket in pieces of wire.MaxReadLength;
+// like os.File.ReadAt it returns io.EOF with n < len(p) at the end of the file.
+func (h *doorReadHandle) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := h.live(ctx); err != nil {
+		return 0, err
+	}
+	if off < 0 {
+		return 0, syscall.EINVAL
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	want := len(p)
+	if room := math.MaxInt64 - off; int64(want) > room { // never past the offset space
+		p = p[:room]
+	}
+	total := 0
+	for total < len(p) {
+		if err := h.live(ctx); err != nil {
+			return total, err
+		}
+		chunk := p[total : total+min(len(p)-total, wire.MaxReadLength)]
+		n, err := h.cl.ReadInto(ctx, h.ino, h.fh, uint64(off)+uint64(total), chunk)
+		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				err = cerr
+			}
+			return total, mapErr(err)
+		}
+		if total += n; n < len(chunk) {
+			break
+		}
+	}
+	if total < want {
+		return total, io.EOF
+	}
+	return total, nil
+}
+
+const doorStatTimeout = 2 * time.Second
+
+// attrCtx is one GetAttr bounded by ctx's deadline and 2 s; ctx's end returns at once.
+func attrCtx(ctx context.Context, cl hybridClient, ino uint64) (wire.Attr, error) {
+	timeout := doorStatTimeout
+	if d, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(d))
+	}
+	if timeout <= 0 {
+		return wire.Attr{}, context.DeadlineExceeded
+	}
+	type result struct {
+		a   wire.Attr
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() { a, err := cl.GetAttr(ino, timeout); ch <- result{a, err} }()
+	select {
+	case r := <-ch:
+		if cerr := ctx.Err(); r.err != nil && cerr != nil {
+			r.err = cerr
+		}
+		return r.a, r.err
+	case <-ctx.Done():
+		return wire.Attr{}, ctx.Err()
+	}
+}
+
+func (h *doorReadHandle) Stat(ctx context.Context) (EngineAttr, error) {
+	if err := h.live(ctx); err != nil {
+		return EngineAttr{}, err
+	}
+	attr, err := attrCtx(ctx, h.cl, h.ino)
+	if err != nil {
+		return EngineAttr{}, mapErr(err)
+	}
+	return wireAttrToEngineAttr(attr), nil
+}
+
+// Close releases the helper handle once; a door that has gone is not an error.
+func (h *doorReadHandle) Close() error {
+	if !h.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), doorStatTimeout)
+	defer cancel()
+	err := h.cl.Release(ctx, h.ino, h.fh)
+	for _, gone := range []error{enginehost.ErrClosed, io.EOF, io.ErrUnexpectedEOF, syscall.EPIPE, syscall.ECONNRESET, net.ErrClosed} {
+		if errors.Is(err, gone) {
+			return nil
+		}
+	}
+	return mapErr(err)
+}
+
+var wireTypes = map[uint8]uint32{1: unix.S_IFREG, 2: unix.S_IFDIR, 3: unix.S_IFLNK, 4: unix.S_IFIFO, 5: unix.S_IFBLK, 6: unix.S_IFCHR, 7: unix.S_IFSOCK}
+
+// wireAttrToEngineAttr maps the helper's attributes with the FUSE rules (fuseFileMode).
+func wireAttrToEngineAttr(a wire.Attr) EngineAttr {
+	m := uint32(a.Mode)&0o7777 | wireTypes[a.Type]
+	mode := fuseFileMode(m)
+	if wireTypes[a.Type] == 0 {
+		mode |= fs.ModeIrregular // never a regular file
+	}
+	return EngineAttr{Ino: a.Inode, Mode: mode, Size: int64(min(a.Size, math.MaxInt64)), Mtime: time.Unix(0, a.Mtime)}
+}

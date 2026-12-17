@@ -78,13 +78,29 @@ func TestStep2BinaryArgs(t *testing.T) {
 			t.Fatalf("prefetch args of %d bytes: %v", n, err)
 		}
 	}
-	for op, name := range map[Op]string{OpOpen: "open", OpRead: "read", OpRelease: "release", OpPrefetch: "prefetch"} {
+	for op, name := range map[Op]string{
+		OpOpen: "open", OpRead: "read", OpRelease: "release", OpPrefetch: "prefetch",
+		OpControl: "control", OpLookup: "lookup", OpReadDir: "readdir", OpReadlink: "readlink", OpStatFS: "statfs",
+	} {
 		if op.String() != name {
 			t.Fatalf("op %d is %q", op, op.String())
 		}
 	}
-	if ProtoMinor != 1 || OpOpen != 6 || OpRead != 7 || OpRelease != 8 || OpPrefetch != 9 {
-		t.Fatal("step-2 protocol numbers moved")
+	if ProtoMinor != 3 || OpOpen != 6 || OpRead != 7 || OpRelease != 8 || OpPrefetch != 9 || OpControl != 10 ||
+		OpLookup != 11 || OpReadDir != 12 || OpReadlink != 13 || OpStatFS != 14 {
+		t.Fatal("protocol numbers moved")
+	}
+	for _, payload := range [][]byte{nil, {1, 2, 3, 4}} {
+		enc := EncodeControl(1107, payload)
+		cmd, got, err := DecodeControl(enc)
+		if err != nil || cmd != 1107 || !bytes.Equal(got, payload) {
+			t.Fatalf("DecodeControl(%x) = %d, %x, %v", enc, cmd, got, err)
+		}
+	}
+	for _, n := range []int{0, 1, 2, 3} {
+		if _, _, err := DecodeControl(make([]byte, n)); err != ErrBadLength {
+			t.Fatalf("DecodeControl(%d bytes) = %v, want ErrBadLength", n, err)
+		}
 	}
 }
 

@@ -35,6 +35,9 @@ func TestMain(m *testing.M) {
 	if mode := os.Getenv("JM_ENGINEHOST_FAKE"); mode != "" {
 		os.Exit(fakeHelper(mode))
 	}
+	if mode := os.Getenv("JM_ENGINEHOST_DOORMOUNT"); mode != "" {
+		os.Exit(fakeDoorMount(mode))
+	}
 	if path := os.Getenv("JM_ENGINEHOST_DIAL"); path != "" {
 		os.Exit(dialAsOther(path, os.Getenv("JM_ENGINEHOST_TOKEN")))
 	}
@@ -480,6 +483,29 @@ func TestStopEscalatesToTerm(t *testing.T) {
 	}
 }
 
+func isStoppedState(pid int) bool {
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+		if i := strings.LastIndexByte(string(b), ')'); i >= 0 {
+			return strings.HasPrefix(strings.TrimSpace(string(b[i+1:])), "T")
+		}
+		return false
+	}
+	out, err := exec.Command("ps", "-o", "state=", "-p", strconv.Itoa(pid)).Output()
+	return err == nil && strings.Contains(strings.TrimSpace(string(out)), "T")
+}
+
+func waitStopped(t *testing.T, pid int, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if isStoppedState(pid) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("pid %d did not enter stopped state within %s", pid, within)
+}
+
 // A frozen helper that never answers the shutdown request is killed within
 // the request timeout plus the grace, not after StopBound (review F3).
 func TestStopKillsFrozenHelperPromptly(t *testing.T) {
@@ -491,6 +517,7 @@ func TestStopKillsFrozenHelperPromptly(t *testing.T) {
 	if err := syscall.Kill(st.PID, syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
+	waitStopped(t, st.PID, 5*time.Second)
 	how, took := s.Stop()
 	if how != "kill" && how != "pipe" {
 		t.Fatalf("stopped by %q, want kill (or pipe after SIGCONT)", how)
@@ -615,9 +642,33 @@ func TestParseLevel(t *testing.T) {
 			t.Fatalf("ParseLevel(%q) = %v, %v", in, got, err)
 		}
 	}
+	// The app's switch does not take "reads" until it wires the door.
 	for _, in := range []string{"reads", "direct", "bogus"} {
-		if got, err := ParseLevel(in); err == nil || got != LevelFUSE {
+		got, err := ParseLevel(in)
+		if err == nil || got != LevelFUSE {
 			t.Fatalf("ParseLevel(%q) = %v, %v; want fuse and an error", in, got, err)
+		}
+		if in != "reads" && strings.Contains(err.Error(), "reads") {
+			t.Fatalf("ParseLevel(%q) error %q should not advertise reads", in, err)
+		}
+	}
+	for in, want := range map[string]Level{"": LevelFUSE, "fuse": LevelFUSE, "shadow": LevelShadow, " READS ": LevelReads} {
+		if got, err := ParseLevelWithReads(in); err != nil || got != want {
+			t.Fatalf("ParseLevelWithReads(%q) = %v, %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"direct", "writes", "bogus"} {
+		got, err := ParseLevelWithReads(in)
+		if err == nil || got != LevelFUSE {
+			t.Fatalf("ParseLevelWithReads(%q) = %v, %v; want fuse and an error", in, got, err)
+		}
+		if !strings.Contains(err.Error(), "reads") {
+			t.Fatalf("ParseLevelWithReads(%q) error %q should mention reads", in, err)
+		}
+	}
+	for l, want := range map[Level]string{LevelFUSE: "fuse", LevelShadow: "shadow", LevelReads: "reads"} {
+		if l.String() != want {
+			t.Fatalf("Level(%d).String() = %q, want %q", l, l.String(), want)
 		}
 	}
 }

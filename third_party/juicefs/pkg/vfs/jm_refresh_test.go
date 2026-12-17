@@ -4,7 +4,9 @@ package vfs
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -791,5 +793,109 @@ func TestJMRefreshAsyncNotifyPolls(t *testing.T) {
 	JMSetInodeInvalidator(func(Ino, int64, int64) syscall.Errno { return 0 })
 	if r := refreshMsg(v, body(jmRefreshVersionAsync)); r[0] != 0 || r[1] != JMRefreshKernelAccepted {
 		t.Fatalf("async refresh with a quick notify: % x", r)
+	}
+}
+
+// Risk #15: when no kernel invalidator is registered (fp == nil),
+// JMRefreshInode executes synchronously inline and returns JMRefreshKernelNone
+// without spawning a goroutine, so async refresh never races to Pending.
+func TestJMRefreshNilInvalidatorIsSynchronous(t *testing.T) {
+	v := pinVFS(t)
+	ctx := NewLogContext(meta.NewContext(10, 1, []uint32{2, 3}))
+	fe, fh, e := v.Create(ctx, 1, "sync-none", 0644, 0, syscall.O_RDWR)
+	if e != 0 {
+		t.Fatal(e)
+	}
+	v.Release(ctx, fe.Inode, fh)
+
+	JMSetInodeInvalidator(nil)
+	oldWait := jmRefreshAsyncWait
+	jmRefreshAsyncWait = 0
+	defer func() { jmRefreshAsyncWait = oldWait }()
+
+	body := binary.BigEndian.AppendUint64([]byte{jmRefreshVersionAsync}, uint64(fe.Inode))
+	for i := 0; i < 100; i++ {
+		r := refreshMsg(v, body)
+		if len(r) != jmRefreshReplyOK || r[0] != 0 || r[1] != JMRefreshKernelNone {
+			t.Fatalf("iter %d: reply % x, want errno 0 + JMRefreshKernelNone", i, r)
+		}
+		if _, pending := jmNotifies.Load(jmNotifyKey{v, fe.Inode}); pending {
+			t.Fatalf("iter %d: unexpected pending notify stored for nil invalidator", i)
+		}
+	}
+
+	// Verify jmStartKernel directly runs finish inline and spawns no goroutines.
+	var called atomic.Int32
+	baseG := runtime.NumGoroutine()
+	for i := 0; i < 100; i++ {
+		inline := false
+		job := v.jmStartKernel(fe.Inode, jmRefreshPlan{whole: true, why: "test"}, func(flags uint8) {
+			if flags != JMRefreshKernelNone {
+				t.Fatalf("finish flags = %d, want JMRefreshKernelNone", flags)
+			}
+			inline = true
+			called.Add(1)
+		})
+		if !inline {
+			t.Fatalf("iter %d: finish did not run synchronously inline", i)
+		}
+		if flags := job.wait(0); flags != JMRefreshKernelNone {
+			t.Fatalf("iter %d: job.wait(0) = %d, want JMRefreshKernelNone", i, flags)
+		}
+	}
+	if called.Load() != 100 {
+		t.Fatalf("finish called %d times, want 100", called.Load())
+	}
+	if delta := runtime.NumGoroutine() - baseG; delta > 2 {
+		t.Fatalf("goroutine count grew by %d after 100 synchronous jmStartKernel calls", delta)
+	}
+}
+
+func TestJMRefreshHandleJMControl(t *testing.T) {
+	v := pinVFS(t)
+	ctx := NewLogContext(meta.NewContext(10, 1, []uint32{2, 3}))
+	fe, fh, e := v.Create(ctx, 1, "ctl", 0644, 0, syscall.O_RDWR)
+	if e != 0 {
+		t.Fatal(e)
+	}
+	v.Release(ctx, fe.Inode, fh)
+	JMSetInodeInvalidator(nil)
+
+	if _, st := v.HandleJMControl(context.Background(), meta.Rmr, []byte{1}); st != syscall.EPERM {
+		t.Fatalf("HandleJMControl(Rmr) = %v, want EPERM", st)
+	}
+	if _, st := v.HandleJMControl(context.Background(), meta.JMRefreshInode, refreshBody(controlInode)); st != syscall.EINVAL {
+		t.Fatalf("HandleJMControl(controlInode) = %v, want EINVAL", st)
+	}
+	if _, st := v.HandleJMControl(context.Background(), meta.JMRefreshInode, refreshBody(1<<63)); st != syscall.EINVAL {
+		t.Fatalf("HandleJMControl(high-bit) = %v, want EINVAL", st)
+	}
+
+	reply, st := v.HandleJMControl(context.Background(), meta.JMRefreshInode, binary.BigEndian.AppendUint64([]byte{jmRefreshVersionAsync}, uint64(fe.Inode)))
+	if st != 0 || len(reply) != jmRefreshReplyOK || reply[0] != 0 || reply[1] != JMRefreshKernelNone {
+		t.Fatalf("HandleJMControl(JMRefreshInode) = % x, %v", reply, st)
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, st := v.HandleJMControl(cctx, meta.JMRefreshInode, refreshBody(fe.Inode)); st != syscall.ETIMEDOUT {
+		t.Fatalf("HandleJMControl(cancelled) = %v, want ETIMEDOUT", st)
+	}
+
+	// An already-cancelled context must never mutate JMLinkPolicy state.
+	beforePolicy, st := v.HandleJMControl(context.Background(), meta.JMLinkPolicy, []byte{1})
+	if st != 0 || len(beforePolicy) < 2 || beforePolicy[0] != 0 {
+		t.Fatalf("JMLinkPolicy query = % x, %v", beforePolicy, st)
+	}
+	setPolicy := make([]byte, 11)
+	setPolicy[0] = 1
+	setPolicy[1] = beforePolicy[1] ^ 1 // flip demand-first bit
+	copy(setPolicy[2:], []byte{0, 0, 11, 184, 0, 0, 11, 184, 7})
+	if _, st := v.HandleJMControl(cctx, meta.JMLinkPolicy, setPolicy); st != syscall.ETIMEDOUT {
+		t.Fatalf("HandleJMControl(cancelled JMLinkPolicy) = %v, want ETIMEDOUT", st)
+	}
+	afterPolicy, st := v.HandleJMControl(context.Background(), meta.JMLinkPolicy, []byte{1})
+	if st != 0 || !bytes.Equal(afterPolicy, beforePolicy) {
+		t.Fatalf("cancelled JMLinkPolicy mutated state: before=%x after=%x (st=%v)", beforePolicy, afterPolicy, st)
 	}
 }

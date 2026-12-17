@@ -17,9 +17,11 @@
 //
 //	status u32 (0 or an errno of this host) | flags u16 | reserved u16 | body_len u32
 //
-// Bodies are JSON, except OpRead and OpPrefetch: their request bodies are
-// fixed-size binary (ReadArgs, PrefetchArgs). The OpRead reply body is the
-// raw file bytes; the OpPrefetch reply is empty (step 2, protocol 1.1).
+// Bodies are JSON, except OpRead, OpPrefetch, and OpControl: OpRead and
+// OpPrefetch request bodies are fixed-size binary (ReadArgs, PrefetchArgs),
+// and OpControl is [cmd u32 BE][payload]. The OpRead reply body is the raw
+// file bytes; OpPrefetch reply is empty (step 2, protocol 1.1); OpControl
+// reply body is the raw control response bytes (step 3, protocol 1.2).
 package wire
 
 import (
@@ -34,8 +36,8 @@ import (
 // Protocol version. A different major is refused by both sides.
 const (
 	ProtoMajor = 1
-	// ProtoMinor 1 (step 2): open, read, release, prefetch.
-	ProtoMinor = 1
+	// ProtoMinor 3 (step 4): metadata (OpLookup, OpReadDir, OpReadlink, OpStatFS).
+	ProtoMinor = 3
 )
 
 const (
@@ -62,10 +64,15 @@ const (
 	OpStats    Op = 3
 	OpGetAttr  Op = 4
 	OpShutdown Op = 5
-	OpOpen     Op = 6 // step 2, ClassRead
-	OpRead     Op = 7 // step 2, ClassRead
-	OpRelease  Op = 8 // step 2, ClassRead
-	OpPrefetch Op = 9 // step 2, ClassBulk
+	OpOpen     Op = 6  // step 2, ClassRead
+	OpRead     Op = 7  // step 2, ClassRead
+	OpRelease  Op = 8  // step 2, ClassRead
+	OpPrefetch Op = 9  // step 2, ClassBulk
+	OpControl  Op = 10 // step 3, ClassCtl
+	OpLookup   Op = 11 // step 4, ClassMeta
+	OpReadDir  Op = 12 // step 4, ClassMeta
+	OpReadlink Op = 13 // step 4, ClassMeta
+	OpStatFS   Op = 14 // step 4, ClassMeta
 )
 
 // String names an operation for logs and the hello's list.
@@ -89,6 +96,16 @@ func (o Op) String() string {
 		return "release"
 	case OpPrefetch:
 		return "prefetch"
+	case OpControl:
+		return "control"
+	case OpLookup:
+		return "lookup"
+	case OpReadDir:
+		return "readdir"
+	case OpReadlink:
+		return "readlink"
+	case OpStatFS:
+		return "statfs"
 	}
 	return fmt.Sprintf("op%d", uint16(o))
 }
@@ -423,6 +440,25 @@ func DecodePrefetchArgs(b []byte) (PrefetchArgs, error) {
 	}, nil
 }
 
+// ControlHeaderLen is the 4-byte command prefix of an OpControl request body.
+const ControlHeaderLen = 4
+
+// EncodeControl encodes an OpControl request body: [cmd u32 BE][payload].
+func EncodeControl(cmd uint32, payload []byte) []byte {
+	b := make([]byte, ControlHeaderLen+len(payload))
+	binary.BigEndian.PutUint32(b[0:], cmd)
+	copy(b[ControlHeaderLen:], payload)
+	return b
+}
+
+// DecodeControl parses an OpControl request body into its command and payload.
+func DecodeControl(b []byte) (cmd uint32, payload []byte, err error) {
+	if len(b) < ControlHeaderLen {
+		return 0, nil, ErrBadLength
+	}
+	return binary.BigEndian.Uint32(b[0:]), b[ControlHeaderLen:], nil
+}
+
 // Attr is the body of the answer to OpGetAttr. Times are Unix nanoseconds.
 type Attr struct {
 	Inode uint64 `json:"inode"`
@@ -435,4 +471,62 @@ type Attr struct {
 	Atime int64  `json:"atime_ns"`
 	Mtime int64  `json:"mtime_ns"`
 	Ctime int64  `json:"ctime_ns"`
+}
+
+// LookupRequest is the body of OpLookup. Name is raw bytes (base64 in JSON)
+// so non-UTF-8 filenames round-trip losslessly.
+type LookupRequest struct {
+	Parent uint64 `json:"parent"`
+	Name   []byte `json:"name"`
+}
+
+// LookupReply is the body of the answer to OpLookup.
+type LookupReply struct {
+	Attr Attr `json:"attr"`
+}
+
+// ReadDirRequest is the body of OpReadDir.
+type ReadDirRequest struct {
+	Ino        uint64 `json:"ino"`
+	Plus       bool   `json:"plus,omitempty"`
+	Offset     uint64 `json:"offset,omitempty"`
+	MaxEntries uint32 `json:"max_entries,omitempty"`
+	CookieVerf uint64 `json:"cookie_verf,omitempty"`
+	AfterName  []byte `json:"after_name,omitempty"`
+}
+
+// ReadDirEntry is one directory entry in ReadDirReply. Name is raw bytes
+// (base64 in JSON) so non-UTF-8 filenames round-trip losslessly.
+type ReadDirEntry struct {
+	Name []byte `json:"name"`
+	Ino  uint64 `json:"ino"`
+	Type uint8  `json:"type"`
+	Attr *Attr  `json:"attr,omitempty"`
+}
+
+// ReadDirReply is the body of the answer to OpReadDir.
+type ReadDirReply struct {
+	Entries    []ReadDirEntry `json:"entries"`
+	NextOffset uint64         `json:"next_offset"`
+	CookieVerf uint64         `json:"cookie_verf,omitempty"`
+	EOF        bool           `json:"eof"`
+}
+
+// ReadlinkRequest is the body of OpReadlink.
+type ReadlinkRequest struct {
+	Ino uint64 `json:"ino"`
+}
+
+// ReadlinkReply is the body of the answer to OpReadlink. Target is raw bytes
+// (base64 in JSON) so non-UTF-8 symlink targets round-trip losslessly.
+type ReadlinkReply struct {
+	Target []byte `json:"target"`
+}
+
+// StatFSReply is the body of the answer to OpStatFS.
+type StatFSReply struct {
+	Total  uint64 `json:"total"`
+	Avail  uint64 `json:"avail"`
+	IUsed  uint64 `json:"iused"`
+	IAvail uint64 `json:"iavail"`
 }

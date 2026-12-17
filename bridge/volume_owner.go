@@ -22,6 +22,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/appisolation"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
+	"github.com/lelanddutcher/juicemount/internal/serve"
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
 	"github.com/lelanddutcher/juicemount/internal/version"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
@@ -670,7 +671,7 @@ func (o *volumeOwner) claim(raw string, pinnedBytes int64, policy netprofile.Lin
 	}
 	fm, err := o.newFUSEManager(health.FUSEConfig{
 		JuiceFSBin: cfg.JuiceFSBin, RedisURL: cfg.RedisURL, MountPoint: cfg.FUSEPath,
-		CacheSize: cfg.CacheSize, CacheDir: privatePaths.CacheBase, FreeSpaceRatio: "0.01", BucketOverride: cfg.BucketOverride,
+		CacheSize: cfg.CacheSize, CacheDir: privatePaths.CacheBase, FreeSpaceRatio: serve.DefaultFreeSpaceRatio, BucketOverride: cfg.BucketOverride,
 		PinnedBytes: pinnedBytes, FUSEMetricsAddr: cfg.FUSEMetricsAddr, OpenCacheTTL: cfg.OpenCacheTTL,
 		ObjectKey:   health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
 		RouteTarget: backendRouteTarget(routePolicyURL),
