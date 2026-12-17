@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -91,20 +92,20 @@ type refreshTiming struct {
 // refreshInode asks juicefs to drop its caches of inode. It returns the
 // reply's kernel flags and the file's length and mtime as juicefs read them.
 func (c *jfsControl) refreshInode(inode uint64, timeout time.Duration) (flags byte, length uint64, mtimeNS uint64, err error) {
-	flags, length, mtimeNS, _, err = c.refreshInodeTimed(inode, timeout)
+	flags, length, mtimeNS, _, err = refreshInodeOver(c, inode, timeout)
 	return flags, length, mtimeNS, err
 }
 
-// refreshInodeTimed sends version 2 and polls a pending notify with short
+// refreshInodeOver sends version 2 and polls a pending notify with short
 // version 3 exchanges, so the control channel, which the drainer, pins and
 // the link follower share, is not held while the notify waits for the
 // file's reads in flight (review M1 of #97: version 1 held it up to 6.4 s).
 // A juicefs without version 2 gets version 1.
-func (c *jfsControl) refreshInodeTimed(inode uint64, timeout time.Duration) (flags byte, length uint64, mtimeNS uint64, tm refreshTiming, err error) {
+func refreshInodeOver(c controlChannel, inode uint64, timeout time.Duration) (flags byte, length uint64, mtimeNS uint64, tm refreshTiming, err error) {
 	start := time.Now()
-	reply, err := c.refreshExchange(jfsRefreshAsync, inode, jfsRefreshReplyLen, timeout, &tm)
+	reply, err := refreshExchange(c, jfsRefreshAsync, inode, jfsRefreshReplyLen, timeout, &tm)
 	if err == nil && len(reply) == 1 && syscall.Errno(reply[0]) == syscall.EINVAL {
-		reply, err = c.refreshExchange(jfsRefreshSync, inode, jfsRefreshReplyLen, timeout, &tm)
+		reply, err = refreshExchange(c, jfsRefreshSync, inode, jfsRefreshReplyLen, timeout, &tm)
 	}
 	if err != nil {
 		return 0, 0, 0, tm, err
@@ -132,7 +133,7 @@ func (c *jfsControl) refreshInodeTimed(inode uint64, timeout time.Duration) (fla
 		time.Sleep(pause)
 		pause = min(2*pause, 100*time.Millisecond)
 		tm.polls++
-		p, err := c.refreshExchange(jfsRefreshPoll, inode, 2, timeout, &tm)
+		p, err := refreshExchange(c, jfsRefreshPoll, inode, 2, timeout, &tm)
 		switch {
 		case err != nil:
 			return 0, 0, 0, tm, err
@@ -147,7 +148,7 @@ func (c *jfsControl) refreshInodeTimed(inode uint64, timeout time.Duration) (fla
 	return flags, length, mtimeNS, tm, nil
 }
 
-func (c *jfsControl) refreshExchange(version byte, inode uint64, replyLen int, timeout time.Duration, tm *refreshTiming) ([]byte, error) {
+func refreshExchange(c controlChannel, version byte, inode uint64, replyLen int, timeout time.Duration, tm *refreshTiming) ([]byte, error) {
 	body := binary.BigEndian.AppendUint64([]byte{version}, inode)
 	msg := append(controlHeader(jfsMsgRefreshInode, len(body)), body...)
 	reply, wait, hold, err := c.exchangeUntilTimed(msg, replyLen, func(r []byte) int {
@@ -161,8 +162,9 @@ func (c *jfsControl) refreshExchange(version byte, inode uint64, replyLen int, t
 	return reply, err
 }
 
-// contentRefresher runs the refreshes of each path, one at a time, and lets
-// READs of the path wait for the refresh that covers them.
+// contentRefresher runs the refreshes of each file, one at a time, and lets
+// READs of the file wait for the refresh that covers them. Keyed by inode:
+// a file renamed during an edit keeps its state; synthetic inodes are skipped.
 //
 // Generations (bug F1, laptop run 2026-11-14). Each content hook of a path
 // adds one to the path's want count. A refresh run takes the want count when
@@ -188,8 +190,8 @@ func (c *jfsControl) refreshExchange(version byte, inode uint64, replyLen int, t
 // trips and drops the kernel's pages of the file, which the player then
 // reads again.
 type contentRefresher struct {
-	mu    sync.Mutex
-	paths map[string]*refreshPath
+	mu      sync.Mutex
+	byInode map[uint64]*refreshInodeState
 	// waiting counts paths with a refresh pending or running; READs check it
 	// (with failedCount) without the lock.
 	waiting atomic.Int64
@@ -221,9 +223,10 @@ type contentRefresher struct {
 	refreshed, failed, staleReads, pruned atomic.Int64
 }
 
-// refreshPath is the refresh state of one path. Guarded by contentRefresher.mu.
-type refreshPath struct {
+// refreshInodeState is one inode's state. Guarded by contentRefresher.mu.
+type refreshInodeState struct {
 	inode    uint64
+	name     string // the in-mount path of the latest hook, for logs
 	fusePath string
 	want     uint64 // content hooks so far
 	started  uint64 // the want count the current (or last) run took
@@ -234,7 +237,7 @@ type refreshPath struct {
 	attempts int
 	running  bool // a goroutine owns the runs (pending or running)
 	retry    bool // a READ asks for one more run after a failure
-	// pruned: sweepLocked removed the path from paths and from failedCount; a
+	// pruned: sweepLocked removed the state from byInode and failedCount; a
 	// READ or run that still holds the pointer must not count it again.
 	pruned bool
 	// spentLogAt is when the "budget spent" warning was last logged;
@@ -247,7 +250,7 @@ type refreshPath struct {
 	ended chan struct{}
 }
 
-func (p *refreshPath) failed() bool { return p.failedAt != 0 && p.failedAt > p.covered }
+func (p *refreshInodeState) failed() bool { return p.failedAt != 0 && p.failedAt > p.covered }
 
 // refreshRetryBudget is the number of failed refreshes in a row, for one
 // edit of one path, after which its READs read on instead of answering EAGAIN.
@@ -282,14 +285,14 @@ const (
 
 func newContentRefresher(run func(uint64, string) error) *contentRefresher {
 	return &contentRefresher{
-		paths: make(map[string]*refreshPath), run: run, maxGap: refreshMaxGap,
+		byInode: make(map[uint64]*refreshInodeState), run: run, maxGap: refreshMaxGap,
 		spentTTL: refreshSpentTTL, sweepEvery: refreshSweepEvery, spentLogEvery: refreshSpentLogEvery,
 	}
 }
 
 // setFailedLocked moves failedCount when p's failed state changes. Caller
 // holds c.mu.
-func (c *contentRefresher) setFailedLocked(p *refreshPath, wasFailed bool) {
+func (c *contentRefresher) setFailedLocked(p *refreshInodeState, wasFailed bool) {
 	if p.pruned {
 		return
 	}
@@ -312,7 +315,7 @@ func (c *contentRefresher) sweepLocked(now time.Time) {
 		return
 	}
 	c.lastSweep = now
-	for name, p := range c.paths {
+	for ino, p := range c.byInode {
 		if p.running || !p.failed() {
 			continue
 		}
@@ -321,11 +324,11 @@ func (c *contentRefresher) sweepLocked(now time.Time) {
 		if !unsupported && !spent && (c.held == nil || c.held(p.fusePath)) {
 			continue
 		}
-		delete(c.paths, name)
+		delete(c.byInode, ino)
 		p.pruned = true
 		c.failedCount.Add(-1)
 		c.pruned.Add(1)
-		jmlog.Info("content refresh: forgot a failed refresh", "path", name,
+		jmlog.Info("content refresh: forgot a failed refresh", "path", p.name, "inode", ino,
 			"failed_refreshes", p.attempts, "stale_reads_since_log", p.spentQuiet, "budget_spent", spent)
 	}
 }
@@ -334,37 +337,37 @@ func (c *contentRefresher) sweepLocked(now time.Time) {
 // It never blocks on FUSE: the content hooks call it while the metadata
 // Store holds its locks.
 func (c *contentRefresher) begin(name string, inode uint64, fusePath string) {
-	if c == nil || inode == 0 || c.unsupported.Load() {
+	if c == nil || inode == 0 || syntheticInode(inode) || c.unsupported.Load() {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := c.paths[name]
+	p := c.byInode[inode]
 	if p == nil {
-		p = &refreshPath{ended: make(chan struct{})}
-		c.paths[name] = p
+		p = &refreshInodeState{inode: inode, ended: make(chan struct{})}
+		c.byInode[inode] = p
 	}
 	p.want++
-	p.inode, p.fusePath = inode, fusePath
+	p.name, p.fusePath = name, fusePath
 	// A new edit: its refresh gets the whole retry budget again. So while a
 	// teammate's save keeps sending hooks, the budget never runs out and a
 	// failing refresh keeps its READs on JUKEBOX (see wait).
 	p.attempts = 0
-	c.ensureRunningLocked(name, p)
+	c.ensureRunningLocked(p)
 }
 
-func (c *contentRefresher) ensureRunningLocked(name string, p *refreshPath) {
+func (c *contentRefresher) ensureRunningLocked(p *refreshInodeState) {
 	if p.running {
 		return
 	}
 	p.running = true
 	c.waiting.Add(1)
-	go c.loop(name, p)
+	go c.loop(p)
 }
 
-// loop runs refreshes of name until every hook is covered by a run that
+// loop runs refreshes of p until every hook is covered by a run that
 // started after it (or a READ's retry is done).
-func (c *contentRefresher) loop(name string, p *refreshPath) {
+func (c *contentRefresher) loop(p *refreshInodeState) {
 	c.mu.Lock()
 	for (p.started < p.want || p.retry) && !c.unsupported.Load() {
 		if gap := min(p.lastRun, c.maxGap); gap > 0 && !p.lastEnd.IsZero() {
@@ -375,7 +378,7 @@ func (c *contentRefresher) loop(name string, p *refreshPath) {
 			}
 		}
 		p.retry = false
-		target, inode, fusePath := p.want, p.inode, p.fusePath
+		target, inode, fusePath, name := p.want, p.inode, p.fusePath, p.name
 		p.started = target
 		c.mu.Unlock()
 		start := time.Now()
@@ -411,27 +414,27 @@ func (c *contentRefresher) loop(name string, p *refreshPath) {
 	}
 	p.running = false
 	c.waiting.Add(-1)
-	// Forget a path that is fully covered; a READ holding p still sees the
+	// Forget an inode that is fully covered; a READ holding p still sees the
 	// final state through its own pointer.
-	if !p.failed() && p.covered >= p.want && c.paths[name] == p {
-		delete(c.paths, name)
+	if !p.failed() && p.covered >= p.want && c.byInode[p.inode] == p {
+		delete(c.byInode, p.inode)
 	}
 	c.mu.Unlock()
 }
 
-// wait blocks until a refresh covers every content hook of name so far, at
-// most bound. nil: the READ may read (covered, no hook ever, or the path's
+// wait blocks until a refresh covers every content hook of inode so far, at
+// most bound. nil: the READ may read (covered, no hook ever, or the file's
 // retry budget is spent). errRefreshPending: the bound passed.
 // errRefreshFailed: the covering refresh did not confirm; the next READ
 // starts it again and waits for that one.
-func (c *contentRefresher) wait(name string, bound time.Duration) error {
-	if c == nil || c.waiting.Load()+c.failedCount.Load() == 0 {
+func (c *contentRefresher) wait(inode uint64, bound time.Duration) error {
+	if c == nil || inode == 0 || c.waiting.Load()+c.failedCount.Load() == 0 {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sweepLocked(time.Now())
-	p := c.paths[name]
+	p := c.byInode[inode]
 	if p == nil {
 		return nil
 	}
@@ -450,7 +453,7 @@ func (c *contentRefresher) wait(name string, bound time.Duration) error {
 				// Review L2 of #97. begin resets attempts on every hook, so
 				// during a continuous save this cap never applies: READs keep
 				// answering JUKEBOX while refreshes fail, never old bytes.
-				c.noteStaleReadLocked(name, p)
+				c.noteStaleReadLocked(p)
 				return nil
 			case p.running && p.started > p.failedAt:
 				// A newer run is already going: wait for it.
@@ -460,7 +463,7 @@ func (c *contentRefresher) wait(name string, bound time.Duration) error {
 				// Send it again and wait for that one (review C2).
 				tried = true
 				p.retry = true
-				c.ensureRunningLocked(name, p)
+				c.ensureRunningLocked(p)
 			}
 		}
 		if timer == nil {
@@ -487,28 +490,28 @@ func (c *contentRefresher) wait(name string, bound time.Duration) error {
 // spent, and logs it at most once per spentLogEvery for the path: a playing
 // clip READs hundreds of times a second, and a warning per READ was a log
 // storm. Caller holds c.mu.
-func (c *contentRefresher) noteStaleReadLocked(name string, p *refreshPath) {
+func (c *contentRefresher) noteStaleReadLocked(p *refreshInodeState) {
 	c.staleReads.Add(1)
 	metrics.Default().RecordRefreshStaleRead()
 	p.spentQuiet++
 	if now := time.Now(); p.spentLogAt.IsZero() || now.Sub(p.spentLogAt) >= c.spentLogEvery {
 		jmlog.Warn("content refresh: retry budget spent; the READ reads on and may return old bytes",
-			"path", name, "failed_refreshes", p.attempts, "stale_reads", p.spentQuiet)
+			"path", p.name, "inode", p.inode, "failed_refreshes", p.attempts, "stale_reads", p.spentQuiet)
 		p.spentLogAt = now
 		p.spentQuiet = 0
 	}
 }
 
-// pending reports whether a READ of name would wait in wait: a hook of it
+// pending reports whether a READ of inode would wait in wait: a hook of it
 // is not yet covered by a successful run (or the last run failed).
-func (c *contentRefresher) pending(name string) bool {
-	if c == nil || c.waiting.Load()+c.failedCount.Load() == 0 || c.unsupported.Load() {
+func (c *contentRefresher) pending(inode uint64) bool {
+	if c == nil || inode == 0 || c.waiting.Load()+c.failedCount.Load() == 0 || c.unsupported.Load() {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sweepLocked(time.Now())
-	p := c.paths[name]
+	p := c.byInode[inode]
 	return p != nil && p.covered < p.want
 }
 
@@ -559,7 +562,12 @@ const contentRefreshTimeout = 10 * time.Second
 // refresh's own read, with no round trip, patch 0028).
 func (h *JuiceMountHandler) refreshContentNow(inode uint64, fusePath string) error {
 	start := time.Now()
-	flags, length, _, tm, err := refreshJFSControl(h.fusePath).refreshInodeTimed(inode, contentRefreshTimeout)
+	// 1107 on the engine's quick channel; with no engine, the mount's lane.
+	var ch controlChannel = engineControl{h.engine, ControlQuick}
+	if h.engine == nil {
+		ch = refreshJFSControl(h.fusePath)
+	}
+	flags, length, _, tm, err := refreshInodeOver(ch, inode, contentRefreshTimeout)
 	exchanged := time.Now()
 	if err != nil {
 		jmlog.Warn("content refresh: exchange failed", "path", fusePath, "inode", inode,
@@ -606,11 +614,11 @@ func (h *JuiceMountHandler) refreshContentNow(inode uint64, fusePath string) err
 // BEFORE the pooled descriptor is dropped (the deferred close would hide that
 // a handle is still open) and before the mirror changes.
 func (h *JuiceMountHandler) refreshContent(inMountPath string, inode uint64) {
-	if h == nil || h.contentRefresh == nil || inMountPath == "" || inode == 0 || h.fdPool == nil {
+	if h == nil || h.contentRefresh == nil || inMountPath == "" || inode == 0 || syntheticInode(inode) || h.fdPool == nil {
 		return
 	}
 	full := path.Join(h.fusePath, inMountPath)
-	if !h.fdPool.RecentlyOpened(full) {
+	if !h.recentlyOpened(full) {
 		// The pool no longer holds the path: forget its last length
 		// (review L3 of #97), so the next refresh of it stats again.
 		if _, had := h.refreshLengths.LoadAndDelete(inode); had {
@@ -625,20 +633,34 @@ func (h *JuiceMountHandler) refreshContent(inMountPath string, inode uint64) {
 	h.contentRefresh.begin(inMountPath, inode, full)
 }
 
-// contentRefreshPending reports whether a READ of name would wait for a
+// recentlyOpened is FDPool.RecentlyOpened for any spelling of a FUSE path:
+// both paths are cleaned before the mount prefix is stripped.
+func (h *JuiceMountHandler) recentlyOpened(fusePath string) bool {
+	if h == nil || h.fdPool == nil || fusePath == "" {
+		return false
+	}
+	root, full := path.Clean(h.fusePath), path.Clean(fusePath)
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	if !strings.HasPrefix(full, prefix) {
+		return false
+	}
+	return h.fdPool.RecentlyOpened(path.Join(root, strings.TrimPrefix(full, prefix)))
+}
+
+// contentRefreshPending reports whether a READ of inode would wait for a
 // refresh (readAtRouted then tries the verified SSD route first, bug F2).
-func (h *JuiceMountHandler) contentRefreshPending(name string) bool {
-	return h != nil && h.contentRefresh != nil && h.contentRefresh.pending(name)
+func (h *JuiceMountHandler) contentRefreshPending(inode uint64) bool {
+	return h != nil && h.contentRefresh != nil && h.contentRefresh.pending(inode)
 }
 
 // awaitContentRefresh is the READ side of the ordering above. A non-nil
 // result is syscall.EAGAIN: the READ answers JUKEBOX and reads no byte.
-func (h *JuiceMountHandler) awaitContentRefresh(name string) error {
+func (h *JuiceMountHandler) awaitContentRefresh(name string, inode uint64) error {
 	if h == nil || h.contentRefresh == nil {
 		return nil
 	}
-	if err := h.contentRefresh.wait(name, contentRefreshBound()); err != nil {
-		jmlog.Warn("content refresh: READ answers JUKEBOX", "path", name, "reason", err)
+	if err := h.contentRefresh.wait(inode, contentRefreshBound()); err != nil {
+		jmlog.Warn("content refresh: READ answers JUKEBOX", "path", name, "inode", inode, "reason", err)
 		return fmt.Errorf("%w: %w", syscall.EAGAIN, err)
 	}
 	return nil

@@ -46,7 +46,7 @@ func TestContentRefreshContinuousSaveNeverStarvesReads(t *testing.T) {
 	var longest time.Duration
 	for end := time.Now().Add(1200 * time.Millisecond); time.Now().Before(end); {
 		start := time.Now()
-		if err := c.wait("clip", 2*time.Second); err != nil {
+		if err := c.wait(9, 2*time.Second); err != nil {
 			starved++
 		}
 		longest = max(longest, time.Since(start))
@@ -67,7 +67,7 @@ func TestContentRefreshContinuousSaveNeverStarvesReads(t *testing.T) {
 	if h, r := hooks.Load(), runs.Load(); r*3 > h {
 		t.Fatalf("%d refreshes for %d hooks: not coalesced", r, h)
 	}
-	if err := c.wait("clip", 2*time.Second); err != nil {
+	if err := c.wait(9, 2*time.Second); err != nil {
 		t.Fatalf("after the save: %v", err)
 	}
 	for deadline := time.Now().Add(2 * time.Second); c.waiting.Load() != 0; {
@@ -77,7 +77,7 @@ func TestContentRefreshContinuousSaveNeverStarvesReads(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	c.mu.Lock()
-	left := len(c.paths)
+	left := len(c.byInode)
 	c.mu.Unlock()
 	if left != 0 {
 		t.Fatalf("%d covered paths kept", left)
@@ -95,7 +95,7 @@ func TestContentRefreshReadWaitsOnlyForEarlierHooks(t *testing.T) {
 	<-started
 	c.begin("f", 3, "/x/f") // hook 2, during run 1
 	res := make(chan error, 1)
-	go func() { res <- c.wait("f", 5*time.Second) }() // needs hook 2: run 2
+	go func() { res <- c.wait(3, 5*time.Second) }() // needs hook 2: run 2
 	time.Sleep(20 * time.Millisecond)
 	gate <- struct{}{} // run 1 ends; run 2 starts
 	<-started
@@ -244,7 +244,7 @@ func TestJFSRefreshPollsAPendingNotify(t *testing.T) {
 		}
 		return nil, errors.New("unexpected version")
 	}}
-	flags, length, _, tm, err := c.refreshInodeTimed(5, time.Second)
+	flags, length, _, tm, err := refreshInodeOver(c, 5, time.Second)
 	if err != nil || flags != jfsRefreshKernelAccepted || length != 7<<20 || tm.polls != 3 {
 		t.Fatalf("pending then accepted: flags %d length %d polls %d err %v (versions %v)", flags, length, tm.polls, err, versions)
 	}
@@ -257,7 +257,7 @@ func TestJFSRefreshPollsAPendingNotify(t *testing.T) {
 		}
 		return head(jfsRefreshKernelAccepted), nil
 	}
-	if flags, _, _, _, err := c.refreshInodeTimed(5, time.Second); err != nil || flags != jfsRefreshKernelAccepted ||
+	if flags, _, _, _, err := refreshInodeOver(c, 5, time.Second); err != nil || flags != jfsRefreshKernelAccepted ||
 		!bytes.Equal(versions, []byte{jfsRefreshAsync, jfsRefreshSync}) {
 		t.Fatalf("version 1 fallback: flags %d err %v versions %v", flags, err, versions)
 	}
@@ -268,7 +268,7 @@ func TestJFSRefreshPollsAPendingNotify(t *testing.T) {
 		}
 		return head(jfsRefreshPending), nil
 	}
-	if flags, _, _, _, err := c.refreshInodeTimed(5, time.Second); err != nil || flags&jfsRefreshKernelAccepted != 0 {
+	if flags, _, _, _, err := refreshInodeOver(c, 5, time.Second); err != nil || flags&jfsRefreshKernelAccepted != 0 {
 		t.Fatalf("lost notify: flags %d err %v", flags, err)
 	}
 	// Pending past the budget.
@@ -281,7 +281,7 @@ func TestJFSRefreshPollsAPendingNotify(t *testing.T) {
 		}
 		return head(jfsRefreshPending), nil
 	}
-	if flags, _, _, _, err := c.refreshInodeTimed(5, time.Second); err != nil || flags != jfsRefreshKernelTimeout {
+	if flags, _, _, _, err := refreshInodeOver(c, 5, time.Second); err != nil || flags != jfsRefreshKernelTimeout {
 		t.Fatalf("pending past the budget: flags %d err %v", flags, err)
 	}
 }

@@ -114,7 +114,7 @@ func (s *Server) Start() error {
 	)
 	// The juicefs read and object settings follow the live link class
 	// while this server serves (jfs_link_policy.go).
-	startLinkFollower(s.config.FUSEPath)
+	startLinkFollower(s.config.FUSEPath, s.handler.Engine())
 
 	// [JM5] Serve the handler directly — JuiceMountHandler implements
 	// deterministic inode-based ToHandle/FromHandle plus VerifierFor/
