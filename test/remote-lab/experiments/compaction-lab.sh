@@ -79,7 +79,7 @@ near_up() { # a teammate's juicefs on the NAS network (contend case)
   docker run -d --name "$NEAR" --network "${JMLAB_PROJECT:-jmlab}_nas" --device /dev/fuse --cap-add SYS_ADMIN \
     --security-opt apparmor:unconfined --env-file "$envf" --entrypoint /bin/sh jmlab:local -ec \
     'mkdir -p /jfs-near /var/jfscache-near
-     juicefs mount -d "redis://admin@'"$PROXY_IP"':6379/1" /jfs-near --cache-dir /var/jfscache-near \
+     juicefs mount -d "redis://admin@'"$PROXY_IP"':6379/1" /jfs-near --cache-dir /var/jfscache-near --free-space-ratio 0.01 \
        --no-usage-report --log /var/log/juicefs-near.log >/dev/null
      exec sleep infinity' >/dev/null
   rm -f "$envf"
@@ -148,7 +148,7 @@ settle() {
 peer_mount() {
   # shellcheck disable=SC2016
   cx sh -c 'mkdir -p /jfs-peer /var/jfscache-peer
-    juicefs mount -d "redis://admin@'"$PROXY_IP"':6379/1" /jfs-peer --cache-dir /var/jfscache-peer \
+    juicefs mount -d "redis://admin@'"$PROXY_IP"':6379/1" /jfs-peer --cache-dir /var/jfscache-peer --free-space-ratio 0.01 \
       --no-usage-report --log /var/log/juicefs-peer.log >/dev/null
     grep -q " /jfs-peer fuse" /proc/mounts'
 }

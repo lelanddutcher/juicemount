@@ -1,4 +1,4 @@
-package main
+package serve
 
 import (
 	"context"
@@ -11,9 +11,9 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
-// cliCacheNetworkOwner joins callbacks that can outlive Reachability.Stop or
-// NetWatcher.Stop. The Session and Redis client remain live until it returns.
-type cliCacheNetworkOwner struct {
+// CacheNetworkOwner joins callbacks that can outlive Reachability.Stop or
+// NetWatcher.Stop. The Session and Redis client remain live until Stop returns.
+type CacheNetworkOwner struct {
 	mu               sync.Mutex
 	closed           bool
 	wg               sync.WaitGroup
@@ -23,18 +23,23 @@ type cliCacheNetworkOwner struct {
 	rc               *metadata.RedisClient
 	reach            *health.Reachability
 	fusePath         string
+	onReach          func(online bool)
 	cancel           context.CancelFunc
 	recoveryDone     chan struct{}
 }
 
-func newCLICacheNetworkOwner(s *cache.Session, rc *metadata.RedisClient) *cliCacheNetworkOwner {
-	return &cliCacheNetworkOwner{session: s, rc: rc}
+// NewCacheNetworkOwner constructs an owner binding cache qualification and
+// reachability transitions to auto-offline and metadata admission.
+func NewCacheNetworkOwner(s *cache.Session, rc *metadata.RedisClient) *CacheNetworkOwner {
+	return &CacheNetworkOwner{session: s, rc: rc}
 }
 
-// Session calls this under its own publication lock. Owner methods must
-// release mu before calling Session, so loss and a late recovery flag write
-// share one linearization point without a reverse lock edge.
-func (o *cliCacheNetworkOwner) qualificationChanged(qualified bool) {
+// SetSession installs the cache session after Session construction.
+func (o *CacheNetworkOwner) SetSession(s *cache.Session) { o.session = s }
+
+// QualificationChanged updates auto-offline and metadata admission under one
+// linearization point without calling back into Session under mu.
+func (o *CacheNetworkOwner) QualificationChanged(qualified bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed {
@@ -50,7 +55,8 @@ func (o *cliCacheNetworkOwner) qualificationChanged(qualified bool) {
 	}
 }
 
-func (o *cliCacheNetworkOwner) closePublication() {
+// ClosePublication revokes backend qualification and closes further recovery.
+func (o *CacheNetworkOwner) ClosePublication() {
 	o.mu.Lock()
 	o.closed = true
 	o.publicationEpoch++
@@ -62,13 +68,15 @@ func (o *cliCacheNetworkOwner) closePublication() {
 	o.mu.Unlock()
 }
 
-func (o *cliCacheNetworkOwner) recoveryCandidate() (uint64, bool) {
+// RecoveryCandidate snapshots the current publication epoch and readiness.
+func (o *CacheNetworkOwner) RecoveryCandidate() (uint64, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.publicationEpoch, !o.closed && o.qualified
 }
 
-func (o *cliCacheNetworkOwner) clearAutoOfflineIfCurrent(epoch uint64) bool {
+// ClearAutoOfflineIfCurrent clears auto-offline only if epoch is still live.
+func (o *CacheNetworkOwner) ClearAutoOfflineIfCurrent(epoch uint64) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed || !o.qualified || o.publicationEpoch != epoch {
@@ -78,8 +86,9 @@ func (o *cliCacheNetworkOwner) clearAutoOfflineIfCurrent(epoch uint64) bool {
 	return true
 }
 
-func (o *cliCacheNetworkOwner) recoverIfSafe(fusePath string) bool {
-	epoch, qualified := o.recoveryCandidate()
+// RecoverIfSafe clears auto-offline once session, reachability, and FUSE agree.
+func (o *CacheNetworkOwner) RecoverIfSafe(fusePath string) bool {
+	epoch, qualified := o.RecoveryCandidate()
 	if !qualified || !o.session.Qualified() || (o.reach != nil && !o.reach.Reachable()) {
 		return false
 	}
@@ -88,10 +97,10 @@ func (o *cliCacheNetworkOwner) recoverIfSafe(fusePath string) bool {
 			return false
 		}
 	}
-	return o.clearAutoOfflineIfCurrent(epoch)
+	return o.ClearAutoOfflineIfCurrent(epoch)
 }
 
-func (o *cliCacheNetworkOwner) callback(fn func()) {
+func (o *CacheNetworkOwner) callback(fn func()) {
 	o.mu.Lock()
 	if o.closed {
 		o.mu.Unlock()
@@ -103,12 +112,10 @@ func (o *cliCacheNetworkOwner) callback(fn func()) {
 	fn()
 }
 
-func (o *cliCacheNetworkOwner) start(redisURL, fusePath string) {
+func (o *CacheNetworkOwner) start(fusePath string) {
 	o.fusePath = fusePath
 	o.session.Start()
-	addr, _, _ := metadata.ParseRedisURL(redisURL)
-	if addr != "" {
-		o.reach = health.NewReachability(addr)
+	if o.reach != nil {
 		o.reach.OnChange(func(up bool, reason string) {
 			o.callback(func() {
 				o.session.SetOnline(up)
@@ -117,6 +124,9 @@ func (o *cliCacheNetworkOwner) start(redisURL, fusePath string) {
 					o.rc.TriggerSync()
 				} else {
 					pin.SetAutoOffline(true, reason)
+				}
+				if o.onReach != nil {
+					o.onReach(up)
 				}
 			})
 		})
@@ -135,12 +145,12 @@ func (o *cliCacheNetworkOwner) start(redisURL, fusePath string) {
 				return
 			case <-ticker.C:
 			}
-			o.recoverIfSafe(fusePath)
+			o.RecoverIfSafe(fusePath)
 		}
 	}()
 }
 
-func (o *cliCacheNetworkOwner) interfaceChanged() {
+func (o *CacheNetworkOwner) interfaceChanged() {
 	o.callback(func() {
 		o.session.SetOnline(false)
 		o.session.TransportChanged()
@@ -153,8 +163,9 @@ func (o *cliCacheNetworkOwner) interfaceChanged() {
 	})
 }
 
-func (o *cliCacheNetworkOwner) stop() {
-	o.closePublication()
+// Stop closes publication, halts reachability, and joins all callbacks.
+func (o *CacheNetworkOwner) Stop() {
+	o.ClosePublication()
 	if o.reach != nil {
 		o.reach.Stop()
 	}

@@ -186,6 +186,45 @@ case "$1 $2 $3" in
 "admin user info")
   [ -f "$st/user.$5" ] || exit 1
   printf '{"status":"success","accessKey":"%s","policyName":"%s","userStatus":"enabled"}\n' "$5" "$(cat "$st/attach.$5" 2>/dev/null)" ;;
+"version enable jmkeys/zpool")
+  [ "${FAKE_MC_VERSION_FAIL:-}" = enable ] && { echo "mc: enable failed" >&2; exit 1; }
+  [ "${FAKE_MC_VERSION_FAIL:-}" = noop ] || printf Enabled > "$st/versioning" ;;
+"version info jmkeys/zpool")
+  printf '{"Op":"info","status":"success","url":"jmkeys/zpool","versioning":{"status":"%s","MFADelete":""}}\n' "$(cat "$st/versioning" 2>/dev/null)" ;;
+"ilm rule ls")
+  [ "${FAKE_MC_ILM_FAIL:-}" = ls ] && { echo '{"status":"error","error":{"message":"Access Denied"}}'; exit 1; }
+  [ -s "$st/ilm" ] || { echo '{"status":"error","error":{"cause":{"error":{"Code":"NoSuchLifecycleConfiguration"}}}}'; exit 1; }
+  printf '{"status":"success","target":"jmkeys/zpool","config":{"Rules":['
+  sep=
+  while IFS='|' read -r id kind days; do
+    printf '%s' "$sep"; sep=,
+    case "$kind" in
+    operator)
+      printf '{"Expiration":{"Days":%s},"ID":"%s","Filter":{"Prefix":"keepme/"},"Status":"Enabled"}' "$days" "$id" ;;
+    operator-noncurrent) # no Expiration member: an operator's prefix rule
+      printf '{"Filter":{"Prefix":"keepme/"},"ID":"%s","NoncurrentVersionExpiration":{"NoncurrentDays":%s},"Status":"Enabled"}' "$id" "$days" ;;
+    operator-bare) # whole bucket, noncurrent expiry only, no delete-marker member
+      printf '{"ID":"%s","NoncurrentVersionExpiration":{"NoncurrentDays":%s},"Status":"Enabled"}' "$id" "$days" ;;
+    operator-newer) # keeps 5 newer noncurrent versions
+      printf '{"Expiration":{"ExpiredObjectDeleteMarker":true},"ID":"%s","NoncurrentVersionExpiration":{"NewerNoncurrentVersions":5,"NoncurrentDays":%s},"Status":"Enabled"}' "$id" "$days" ;;
+    operator-disabled)
+      printf '{"Expiration":{"ExpiredObjectDeleteMarker":true},"ID":"%s","NoncurrentVersionExpiration":{"NoncurrentDays":%s},"Status":"Disabled"}' "$id" "$days" ;;
+    operator-abort)
+      printf '{"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":3},"Expiration":{"ExpiredObjectDeleteMarker":true},"ID":"%s","NoncurrentVersionExpiration":{"NoncurrentDays":%s},"Status":"Enabled"}' "$id" "$days" ;;
+    *)
+      printf '{"Expiration":{"ExpiredObjectDeleteMarker":true},"ID":"%s","NoncurrentVersionExpiration":{"NoncurrentDays":%s},"Status":"Enabled"}' "$id" "$days" ;;
+    esac
+  done < "$st/ilm"
+  printf ']},"updatedAt":"x"}\n' ;;
+"ilm rule add")
+  [ "${FAKE_MC_ILM_FAIL:-}" = add ] && { echo "mc: add failed" >&2; exit 1; }
+  [ "$4 $6" = "--noncurrent-expire-days --expire-delete-marker" ] || { echo "fake mc: unexpected ilm add $*" >&2; exit 9; }
+  n=$(wc -l < "$st/ilm" 2>/dev/null || echo 0)
+  printf 'rule%s|managed|%s\n' "$((n + 1))" "$5" >> "$st/ilm" ;;
+"ilm rule edit")
+  [ "${FAKE_MC_ILM_FAIL:-}" = edit ] && { echo "mc: edit failed" >&2; exit 1; }
+  [ "$4 $6" = "--id --noncurrent-expire-days" ] || { echo "fake mc: unexpected ilm edit $*" >&2; exit 9; }
+  awk -F'|' -v id="$5" -v d="$7" 'BEGIN{OFS="|"} $1==id{$3=d} {print}' "$st/ilm" > "$st/ilm.new" && mv "$st/ilm.new" "$st/ilm" ;;
 *) echo "fake mc: unexpected $*" >&2; exit 9 ;;
 esac
 `
@@ -765,5 +804,222 @@ func TestProvisionRefusesClientPolicyWithoutSelfDeny(t *testing.T) {
 			readOpt(filepath.Join(state, "argv")) != "" {
 			t.Fatalf("%s: err=%v out=%s argv=%q", name, err, out, readOpt(filepath.Join(state, "argv")))
 		}
+	}
+}
+
+func ilmRules(t *testing.T, state string) []string {
+	t.Helper()
+	return strings.Fields(readOpt(filepath.Join(state, "ilm")))
+}
+
+// JM_OBJ_VERSIONING unset, off, or empty is exactly what provisioning was:
+// no versioning or lifecycle call at all, so an existing stack is unchanged.
+func TestProvisionVersioningOffTouchesNothing(t *testing.T) {
+	for name, env := range map[string][]string{
+		"unset":     nil,
+		"off":       {"JM_OBJ_VERSIONING=off"},
+		"empty":     {"JM_OBJ_VERSIONING="},
+		"days only": {"JM_OBJ_VERSIONING_EXPIRE_DAYS=14"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			out, err := runProvision(t, state, env...)
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			argv := readOpt(filepath.Join(state, "argv"))
+			if strings.Contains(argv, "version") || strings.Contains(argv, "ilm") || strings.Contains(out, "ERROR") {
+				t.Fatalf("versioning off, but mc saw it or the log errored:\n%s\n%s", argv, out)
+			}
+		})
+	}
+}
+
+// Two runs leave one rule: Enabled versioning, noncurrent expiry 8 days
+// (the default), and a rule an operator made is never edited or removed.
+func TestProvisionVersioningIsIdempotentAndKeepsOperatorRules(t *testing.T) {
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "ilm"), []byte("op1|operator|400\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for run := 1; run <= 3; run++ {
+		out, err := runProvision(t, state, "JM_OBJ_VERSIONING=on")
+		if err != nil || !strings.Contains(out, "versioning enabled, noncurrent versions expire after 8 days") {
+			t.Fatalf("run %d: %v\n%s", run, err, out)
+		}
+	}
+	if got := readOpt(filepath.Join(state, "versioning")); got != "Enabled" {
+		t.Fatalf("versioning = %q", got)
+	}
+	if got := ilmRules(t, state); !slices.Equal(got, []string{"op1|operator|400", "rule2|managed|8"}) {
+		t.Fatalf("rules after 3 runs = %v, want the operator's rule and exactly one managed rule", got)
+	}
+	argv := readOpt(filepath.Join(state, "argv"))
+	if n := strings.Count(argv, "ilm rule add"); n != 1 {
+		t.Fatalf("ilm rule add ran %d times over 3 runs:\n%s", n, argv)
+	}
+	if strings.Contains(argv, "ilm rule edit") || strings.Contains(argv, "rm") {
+		t.Fatalf("an unchanged rule was edited or removed:\n%s", argv)
+	}
+	if !strings.Contains(argv, "ilm rule add --noncurrent-expire-days 8 --expire-delete-marker jmkeys/zpool") {
+		t.Fatalf("rule not added with the expected flags:\n%s", argv)
+	}
+	assertPrivateMCConfigRetired(t, state)
+}
+
+func TestProvisionVersioningChangedDaysEditsTheSameRule(t *testing.T) {
+	state := t.TempDir()
+	for _, days := range []string{"8", "14", "14", "8"} {
+		out, err := runProvision(t, state, "JM_OBJ_VERSIONING=on", "JM_OBJ_VERSIONING_EXPIRE_DAYS="+days)
+		if err != nil || !strings.Contains(out, "expire after "+days+" days") {
+			t.Fatalf("days %s: %v\n%s", days, err, out)
+		}
+	}
+	if got := ilmRules(t, state); !slices.Equal(got, []string{"rule1|managed|8"}) {
+		t.Fatalf("rules = %v, want one managed rule at 8 days", got)
+	}
+}
+
+// Bad values are reported and nothing is configured; the stack still starts.
+func TestProvisionVersioningRefusesBadValues(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env  []string
+		want string
+	}{
+		"flag yes":   {[]string{"JM_OBJ_VERSIONING=yes"}, "JM_OBJ_VERSIONING='yes' is not on or off"},
+		"flag 1":     {[]string{"JM_OBJ_VERSIONING=1"}, "JM_OBJ_VERSIONING='1' is not on or off"},
+		"days zero":  {[]string{"JM_OBJ_VERSIONING=on", "JM_OBJ_VERSIONING_EXPIRE_DAYS=0"}, "is not an integer from 1 to 3650"},
+		"days big":   {[]string{"JM_OBJ_VERSIONING=on", "JM_OBJ_VERSIONING_EXPIRE_DAYS=3651"}, "is not an integer from 1 to 3650"},
+		"days text":  {[]string{"JM_OBJ_VERSIONING=on", "JM_OBJ_VERSIONING_EXPIRE_DAYS=eight"}, "is not an integer from 1 to 3650"},
+		"days lead0": {[]string{"JM_OBJ_VERSIONING=on", "JM_OBJ_VERSIONING_EXPIRE_DAYS=08"}, "is not an integer from 1 to 3650"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			out, err := runProvision(t, state, tc.env...)
+			if err != nil {
+				t.Fatalf("a bad versioning value failed minio-keys: %v\n%s", err, out)
+			}
+			for _, want := range []string{"ERROR: bucket versioning NOT configured", tc.want, "[object-keys] jm-gc: policy jm-gc, enabled"} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("output lacks %q:\n%s", want, out)
+				}
+			}
+			argv := readOpt(filepath.Join(state, "argv"))
+			if strings.Contains(argv, "version") || strings.Contains(argv, "ilm") {
+				t.Fatalf("configured despite the bad value:\n%s", argv)
+			}
+		})
+	}
+	state := t.TempDir()
+	if _, err := runProvision(t, state, "JM_OBJ_VERSIONING=on", "JM_OBJ_VERSIONING_EXPIRE_DAYS=3650"); err != nil || !slices.Equal(ilmRules(t, state), []string{"rule1|managed|3650"}) {
+		t.Fatalf("3650 days is allowed: %v %v", err, ilmRules(t, state))
+	}
+	state = t.TempDir()
+	if _, err := runProvision(t, state, "JM_OBJ_VERSIONING=on", "JM_OBJ_VERSIONING_EXPIRE_DAYS=1"); err != nil || !slices.Equal(ilmRules(t, state), []string{"rule1|managed|1"}) {
+		t.Fatalf("1 day is allowed: %v %v", err, ilmRules(t, state))
+	}
+}
+
+// A versioning failure is loud but never blocks juicefs-init, and the
+// per-Mac / user steps are unaffected. A silent enable that did not take
+// (versioning still off) is caught by the read-back.
+func TestProvisionVersioningFailureDoesNotBlockStack(t *testing.T) {
+	for name, tc := range map[string]struct{ fail, want string }{
+		"enable fails":         {"FAKE_MC_VERSION_FAIL=enable", "cannot enable versioning"},
+		"enable no effect":     {"FAKE_MC_VERSION_FAIL=noop", "versioning is not Enabled"},
+		"lifecycle unreadable": {"FAKE_MC_ILM_FAIL=ls", "cannot read the lifecycle rules"},
+		"rule add fails":       {"FAKE_MC_ILM_FAIL=add", "cannot add the noncurrent-version expiry rule"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			out, err := runProvision(t, state, "JM_OBJ_VERSIONING=on", tc.fail)
+			if err != nil {
+				t.Fatalf("a versioning failure failed minio-keys: %v\n%s", err, out)
+			}
+			for _, want := range []string{tc.want, "ERROR: bucket versioning NOT configured", "[object-keys] jm-client: policy jm-client, enabled", "[object-keys] jm-gc: policy jm-gc, enabled"} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("output lacks %q:\n%s", want, out)
+				}
+			}
+			assertPrivateMCConfigRetired(t, state)
+		})
+	}
+	state := t.TempDir()
+	if _, err := runProvision(t, state, "JM_OBJ_VERSIONING=on"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runProvision(t, state, "JM_OBJ_VERSIONING=on", "JM_OBJ_VERSIONING_EXPIRE_DAYS=14", "FAKE_MC_ILM_FAIL=edit")
+	if err != nil || !strings.Contains(out, "cannot change the noncurrent-version expiry rule to 14 days") {
+		t.Fatalf("edit failure: %v\n%s", err, out)
+	}
+}
+
+func seedILM(t *testing.T, state string, lines ...string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(state, "ilm"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An operator's rule that has no "Expiration" member (a prefix rule with only
+// a noncurrent expiry) must not shift the scan: raising the day count edits
+// the managed rule in place, leaves the operator's rule alone, and leaves no
+// orphaned 8-day rule.
+func TestProvisionVersioningOperatorRuleWithoutExpirationAfterManaged(t *testing.T) {
+	state := t.TempDir()
+	if out, err := runProvision(t, state, "JM_OBJ_VERSIONING=on"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	f, err := os.OpenFile(filepath.Join(state, "ilm"), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("op2|operator-noncurrent|30\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	for run := 0; run < 2; run++ {
+		out, err := runProvision(t, state, "JM_OBJ_VERSIONING=on", "JM_OBJ_VERSIONING_EXPIRE_DAYS=30")
+		if err != nil || !strings.Contains(out, "expire after 30 days") {
+			t.Fatalf("run %d: %v\n%s", run, err, out)
+		}
+	}
+	if got := ilmRules(t, state); !slices.Equal(got, []string{"rule1|managed|30", "op2|operator-noncurrent|30"}) {
+		t.Fatalf("rules = %v, want the managed rule edited to 30 in place, the operator's untouched, no 8-day rule", got)
+	}
+	if n := strings.Count(readOpt(filepath.Join(state, "argv")), "ilm rule add"); n != 1 {
+		t.Fatalf("ilm rule add ran %d times, want 1", n)
+	}
+}
+
+// Other operators' rules are never matched, whatever they hold, and are
+// never spliced with a neighbour: a new managed rule is added next to them.
+func TestProvisionVersioningNeverMatchesOperatorRules(t *testing.T) {
+	for name, seed := range map[string][]string{
+		"kept newer versions":          {"op1|operator-newer|30"},
+		"disabled then enabled prefix": {"op1|operator-disabled|8", "op2|operator-noncurrent|8"},
+		"disabled then bare enabled":   {"op1|operator-disabled|8", "op2|operator-bare|8"},
+		"abort-multipart action":       {"op1|operator-abort|8"},
+		"prefix noncurrent only":       {"op1|operator-noncurrent|8"},
+		"current expiry with filter":   {"op1|operator|400"},
+		"disabled alone, same days":    {"op1|operator-disabled|8"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			seedILM(t, state, seed...)
+			for run := 0; run < 2; run++ {
+				if out, err := runProvision(t, state, "JM_OBJ_VERSIONING=on"); err != nil || !strings.Contains(out, "expire after 8 days") {
+					t.Fatalf("run %d: %v\n%s", run, err, out)
+				}
+			}
+			want := append(slices.Clone(seed), "rule"+string(rune('0'+len(seed)+1))+"|managed|8")
+			if got := ilmRules(t, state); !slices.Equal(got, want) {
+				t.Fatalf("rules = %v, want %v (operator rules untouched, one managed rule added once)", got, want)
+			}
+			argv := readOpt(filepath.Join(state, "argv"))
+			if strings.Contains(argv, "ilm rule edit") || strings.Count(argv, "ilm rule add") != 1 {
+				t.Fatalf("an operator's rule was edited, or the rule was added twice:\n%s", argv)
+			}
+		})
 	}
 }
