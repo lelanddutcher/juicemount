@@ -58,6 +58,7 @@ type API struct {
 	// in unit tests that bypass Register; the maintenance handlers
 	// defensively return 501 in that case rather than NPE'ing.
 	maintenance *MaintenanceManager
+	compactEst  estimateRunner // shared, cached compact estimate
 
 	// dests is the SLICE-4 destinations store. Nil in unit tests that
 	// bypass Register; handlers return 503 in that case rather than
@@ -1437,6 +1438,7 @@ func (a *API) streamJob(w http.ResponseWriter, r *http.Request, id string) {
 
 // handleStatic serves the embedded UI assets.
 func (a *API) handleStatic(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w.Header())
 	path := strings.TrimPrefix(r.URL.Path, "/")
 	if path == "" {
 		path = "index.html"
@@ -1454,6 +1456,7 @@ func (a *API) handleStatic(w http.ResponseWriter, r *http.Request) {
 	switch filepath.Ext(path) {
 	case ".html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", cspForHTML(data))
 	case ".js":
 		w.Header().Set("Content-Type", "application/javascript")
 	case ".css":

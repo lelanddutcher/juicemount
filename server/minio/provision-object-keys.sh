@@ -35,6 +35,19 @@
 # because juicefs-init waits for it and a full `up` must still mount. A
 # failure for jm-client or jm-gc exits 2.
 #
+# Bucket versioning (JM_OBJ_VERSIONING=on; off or unset changes nothing, so an
+# existing stack is never altered without an operator choice): after the
+# bucket exists, enable versioning on zpool and keep one lifecycle rule that
+# expires noncurrent versions after JM_OBJ_VERSIONING_EXPIRE_DAYS (default 8
+# = juicefs trash-days 7 + 1) and removes delete markers left with no
+# version behind them. juicefs gc deletes without a version id, so with
+# versioning on every deleted or overwritten chunk stays on disk as a
+# noncurrent version until that rule and the object store's scanner remove
+# it: space freed by gc comes back after the expiry. Versioning cannot be
+# turned off (only suspended). Idempotent: a re-run adds no second rule, and
+# a changed day count edits the existing rule. A failure here is logged
+# loudly and does not fail this service (juicefs-init waits for it).
+#
 # Neither key is ever stored in the volume `setting` key: after the H-8B
 # object-key switch `setting` holds no key at all and every juicefs client
 # reads MINIO_ACCESS_KEY / MINIO_SECRET_KEY from its environment.
@@ -57,6 +70,9 @@
 #                              0 or unset = no; anything else is reported
 #   JM_OBJ_KEYADMIN_ACCESS_KEY default jm-keyadmin
 #   JM_OBJ_KEYADMIN_SECRET_KEY required when JM_OBJ_PER_MAC_SERVER=1, 32-40 chars [A-Za-z0-9]
+#   JM_OBJ_VERSIONING          on = enable zpool versioning + noncurrent expiry;
+#                              off or unset = no change; anything else is reported
+#   JM_OBJ_VERSIONING_EXPIRE_DAYS  default 8, integer 1-3650
 #   JM_MINIO_POLICY_DIR        default: this script's directory
 #   MC                         default mc
 #
@@ -73,6 +89,8 @@ CLIENT_SK="${JM_OBJ_CLIENT_SECRET_KEY:-}"
 GC_AK="${JM_OBJ_GC_ACCESS_KEY:-jm-gc}"
 GC_SK="${JM_OBJ_GC_SECRET_KEY:-}"
 PER_MAC="${JM_OBJ_PER_MAC_SERVER:-}"
+VERSIONING="${JM_OBJ_VERSIONING:-}"
+EXPIRE_DAYS="${JM_OBJ_VERSIONING_EXPIRE_DAYS:-8}"
 MACS_AK=jm-macs # hard-coded: minio-keyd mints only under this parent
 KEYADMIN_AK="${JM_OBJ_KEYADMIN_ACCESS_KEY:-jm-keyadmin}"
 KEYADMIN_SK="${JM_OBJ_KEYADMIN_SECRET_KEY:-}"
@@ -148,6 +166,26 @@ case "$PER_MAC" in
 *)
 	per_mac_skip "JM_OBJ_PER_MAC_SERVER='${PER_MAC//[^A-Za-z0-9 ]/?}' is not 1 or 0 (unset means 0)"
 	PER_MAC=0
+	;;
+esac
+
+# versioning_skip reason: report loudly; users and policies still proceed.
+VERSIONING_SKIP=''
+versioning_skip() {
+	echo "[object-keys] ERROR: bucket versioning NOT configured: $*" >&2
+	VERSIONING_SKIP="$*"
+}
+case "$VERSIONING" in
+off | '') VERSIONING=off ;;
+on)
+	if ! [[ "$EXPIRE_DAYS" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$EXPIRE_DAYS" -gt 3650 ]; then
+		versioning_skip "JM_OBJ_VERSIONING_EXPIRE_DAYS='${EXPIRE_DAYS//[^A-Za-z0-9 ]/?}' is not an integer from 1 to 3650"
+		VERSIONING=off
+	fi
+	;;
+*)
+	versioning_skip "JM_OBJ_VERSIONING='${VERSIONING//[^A-Za-z0-9 ]/?}' is not on or off (unset means off)"
+	VERSIONING=off
 	;;
 esac
 
@@ -255,6 +293,145 @@ ensure_bucket() {
 	echo "[object-keys] zpool: bucket ready"
 }
 
+# json_members <json text>: sets MEMBERS to the top-level elements of the
+# object or array that starts the text, each with its whitespace outside
+# strings removed. A character scanner that tracks string and escape state and
+# bracket depth, so commas and braces inside a string or a nested value never
+# split an element. Bash builtins only (the minio image has no jq).
+MEMBERS=()
+json_members() {
+	local s="$1" c cur='' i depth=0 instr=0 esc=0 n
+	n=${#s}
+	MEMBERS=()
+	for ((i = 0; i < n; i++)); do
+		c="${s:i:1}"
+		if ((instr)); then
+			cur+="$c"
+			if ((esc)); then
+				esc=0
+			elif [ "$c" = '\' ]; then
+				esc=1
+			elif [ "$c" = '"' ]; then
+				instr=0
+			fi
+			continue
+		fi
+		case "$c" in
+		'"') instr=1; cur+="$c" ;;
+		'{' | '[')
+			depth=$((depth + 1))
+			((depth == 1)) || cur+="$c" ;;
+		'}' | ']')
+			depth=$((depth - 1))
+			if ((depth <= 0)); then
+				[ -z "$cur" ] || MEMBERS+=("$cur")
+				return 0
+			fi
+			cur+="$c" ;;
+		',')
+			if ((depth == 1)); then
+				MEMBERS+=("$cur")
+				cur=''
+			else
+				cur+="$c"
+			fi ;;
+		[[:space:]]) ;;
+		*) cur+="$c" ;;
+		esac
+	done
+}
+
+# member_value <members-element> <key>: the value of "key":value, or fail.
+member_value() {
+	[[ "$1" == '"'"$2"'":'* ]] || return 1
+	printf '%s' "${1#*:}"
+}
+
+# managed_rule <ilm json>: sets RULE_ID and RULE_DAYS to this script's rule;
+# a rule with the wanted day count is preferred. Empty RULE_ID = none.
+# Matched by allowlist: the rule object holds exactly these four members, in
+# any order, and nothing else, at any depth:
+#   "Expiration":{"ExpiredObjectDeleteMarker":true}
+#   "ID":"<id>"
+#   "NoncurrentVersionExpiration":{"NoncurrentDays":<positive integer>}
+#   "Status":"Enabled"
+# So a rule with a filter, a current-version expiry, a transition, a kept-
+# version count (NewerNoncurrentVersions), an abort-multipart action, or a
+# Disabled status is an operator's and is never matched, edited or spliced.
+RULE_ID='' RULE_DAYS=''
+managed_rule() {
+	local json="$1" m v id days exp st nm i j
+	local -a top=() cfg=() rules=() fields=()
+	RULE_ID='' RULE_DAYS=''
+	# MEMBERS is overwritten by every json_members call, so each level is
+	# copied out first (a plain "${arr[@]}" of an empty array fails under set -u).
+	json_members "$json"
+	if ((${#MEMBERS[@]})); then top=("${MEMBERS[@]}"); fi
+	for ((i = 0; i < ${#top[@]}; i++)); do
+		if v="$(member_value "${top[i]}" config)"; then
+			json_members "$v"
+			if ((${#MEMBERS[@]})); then cfg=("${MEMBERS[@]}"); fi
+		fi
+	done
+	for ((i = 0; i < ${#cfg[@]}; i++)); do
+		if v="$(member_value "${cfg[i]}" Rules)"; then
+			json_members "$v"
+			if ((${#MEMBERS[@]})); then rules=("${MEMBERS[@]}"); fi
+		fi
+	done
+	for ((i = 0; i < ${#rules[@]}; i++)); do
+		json_members "${rules[i]}"
+		fields=()
+		if ((${#MEMBERS[@]})); then fields=("${MEMBERS[@]}"); fi
+		id='' days='' exp=0 st=0 nm=0
+		for ((j = 0; j < ${#fields[@]}; j++)); do
+			m="${fields[j]}"
+			case "$m" in
+			'"Expiration":{"ExpiredObjectDeleteMarker":true}') exp=$((exp + 1)) ;;
+			'"Status":"Enabled"') st=$((st + 1)) ;;
+			'"ID":"'*)
+				if [[ "$m" =~ ^\"ID\":\"([^\"\\]+)\"$ ]]; then id="${BASH_REMATCH[1]}"; fi ;;
+			'"NoncurrentVersionExpiration":{'*)
+				if [[ "$m" =~ ^\"NoncurrentVersionExpiration\":\{\"NoncurrentDays\":([1-9][0-9]*)\}$ ]]; then
+					days="${BASH_REMATCH[1]}" nm=$((nm + 1))
+				fi ;;
+			esac
+		done
+		[ "${#fields[@]}" = 4 ] && [ "$exp" = 1 ] && [ "$st" = 1 ] && [ "$nm" = 1 ] && [ -n "$id" ] || continue
+		if [ -z "$RULE_ID" ] || [ "$days" = "$EXPIRE_DAYS" ]; then
+			RULE_ID="$id" RULE_DAYS="$days"
+		fi
+		[ "$days" != "$EXPIRE_DAYS" ] || return 0
+	done
+}
+read_rules() { # sets RULES; a bucket with no lifecycle yet reads as empty
+	RULES="$("$MC" --json ilm rule ls "$ALIAS/zpool" 2>&1)" && return 0
+	[[ "$RULES" == *NoSuchLifecycleConfiguration* ]] && { RULES=''; return 0; }
+	die "cannot read the lifecycle rules of zpool"
+}
+
+# ensure_versioning: versioning Enabled (mc ignores a repeat), then exactly one
+# managed expiry rule with EXPIRE_DAYS, then both read back.
+ensure_versioning() {
+	local info RULES
+	"$MC" --json version enable "$ALIAS/zpool" >/dev/null 2>&1 || die "cannot enable versioning on zpool"
+	info="$("$MC" --json version info "$ALIAS/zpool" 2>/dev/null)" || die "cannot read the versioning state of zpool"
+	[[ "$info" =~ \"versioning\":\{\"status\":\"Enabled\" ]] || die "zpool versioning is not Enabled after enabling it"
+	read_rules
+	managed_rule "$RULES"
+	if [ -z "$RULE_ID" ]; then
+		"$MC" --json ilm rule add --noncurrent-expire-days "$EXPIRE_DAYS" --expire-delete-marker "$ALIAS/zpool" >/dev/null 2>&1 ||
+			die "cannot add the noncurrent-version expiry rule"
+	elif [ "$RULE_DAYS" != "$EXPIRE_DAYS" ]; then
+		"$MC" --json ilm rule edit --id "$RULE_ID" --noncurrent-expire-days "$EXPIRE_DAYS" "$ALIAS/zpool" >/dev/null 2>&1 ||
+			die "cannot change the noncurrent-version expiry rule to $EXPIRE_DAYS days"
+	fi
+	read_rules
+	managed_rule "$RULES"
+	[ "$RULE_DAYS" = "$EXPIRE_DAYS" ] || die "the noncurrent-version expiry rule is not $EXPIRE_DAYS days after setting it"
+	echo "[object-keys] zpool: versioning enabled, noncurrent versions expire after $EXPIRE_DAYS days"
+}
+
 ensure_bucket
 ensure_user "$CLIENT_AK" CLIENT_SK jm-client
 ensure_user "$GC_AK" GC_SK jm-gc
@@ -266,6 +443,13 @@ if [ "$PER_MAC" = 1 ]; then
 	); then
 		per_mac_skip "jm-macs / jm-keyadmin provisioning failed (see the line above)"
 	fi
+fi
+if [ "$VERSIONING" = on ]; then
+	# A subshell, so a die inside fails the versioning part only.
+	(ensure_versioning) || versioning_skip "enabling versioning or its expiry rule failed (see the line above)"
+fi
+if [ -n "$VERSIONING_SKIP" ]; then
+	echo "[object-keys] bucket versioning is NOT configured until this is fixed: $VERSIONING_SKIP" >&2
 fi
 if [ -n "$PER_MAC_SKIP" ]; then
 	echo "[object-keys] jm-client and jm-gc are ready; per-Mac keys are OFF until this is fixed: $PER_MAC_SKIP" >&2

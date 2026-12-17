@@ -963,3 +963,30 @@ no `--secret-key`, `svcacct ls/info/rm`, `parentUser`, `accountStatus`,
 `impliedPolicy`, `secretKey`) on the pinned release, and that `jm-keyadmin`
 manages `jm-macs`'s keys, `svcacct info` included, with create, remove and
 list only.
+
+### Bucket versioning
+
+With `JM_OBJ_VERSIONING=on`, `minio-keys` enables versioning on the `zpool`
+bucket and keeps one lifecycle rule: noncurrent versions expire after
+`JM_OBJ_VERSIONING_EXPIRE_DAYS` days (default `8`, the juicefs `trash-days`
+of 7 plus 1; integer 1 to 3650), and delete markers left with no version
+behind them are removed. A chunk that was overwritten, or deleted by `juicefs
+gc`, can then be restored from its noncurrent version for that long.
+
+`juicemount-setup` turns it on for a new install. An existing stack stays off
+(unset or `off` = no change) until you set it in `.env` and run `up` again.
+`minio-keys` creates the bucket itself (`mb --ignore-existing`) before any
+other step, so the order against `juicefs-init` does not matter. A repeat
+`up` adds no second rule; a changed day count edits the same rule; a rule an
+operator made for another purpose is never touched. A failure is logged as
+`ERROR: bucket versioning NOT configured` and does not stop the stack.
+
+**Cost.** `gc` deletes without a version id, so every deleted or compacted
+chunk stays on disk for the expiry period. Space that `gc` frees comes back
+that many days later. Check free space before turning it on.
+
+**Rollback.** Versioning cannot be turned off, only suspended
+(`mc version suspend <alias>/zpool`). Set `JM_OBJ_VERSIONING=off`, which only
+stops `minio-keys` from managing it. Existing noncurrent versions still
+expire under the rule. Restore an object with `mc cp --vid <version id>
+<alias>/zpool/<key> <alias>/zpool/<key>`, or `mc ls --versions` to list.
