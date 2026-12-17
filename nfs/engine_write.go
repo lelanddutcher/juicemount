@@ -15,7 +15,6 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
-	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"golang.org/x/sys/unix"
 )
 
@@ -41,7 +40,8 @@ type WriteEngine interface {
 var _, _ WriteEngine = (*FUSEEngine)(nil), (*HybridEngine)(nil)
 
 // WriteHandle is an open writer bound to one engine epoch. After a WriteAt that
-// ends with a timeout the caller must not reuse p: the call may still run.
+// returns a timeout or a context error the caller must not reuse p: the FUSE
+// call may still be running on it.
 type WriteHandle interface {
 	Ino() uint64
 	Epoch() uint64
@@ -64,10 +64,12 @@ type EngineSetAttr struct {
 const setAttrKnown = wire.SetAttrMode | wire.SetAttrUid | wire.SetAttrGid | wire.SetAttrSize |
 	wire.SetAttrAtime | wire.SetAttrMtime | wire.SetAttrAtimeNow | wire.SetAttrMtimeNow
 
-// doorWriteCloseTimeout bounds the flush a door handle's Close waits for.
-const doorWriteCloseTimeout = 5 * time.Second
+// doorWriteCloseTimeout bounds the flush a door handle's Close waits for (a slow link uploads blocks).
+const doorWriteCloseTimeout = 30 * time.Second
 
-func badRenameFlags(f uint32) bool { return f&^(wire.RenameFlagNoReplace|wire.RenameFlagExchange) != 0 }
+func badRenameFlags(f uint32) bool {
+	return f&^(wire.RenameFlagNoReplace|wire.RenameFlagExchange) != 0 || f == wire.RenameFlagNoReplace|wire.RenameFlagExchange
+}
 func badCreateFlags(f uint32) bool { return f&^(wire.CreateFlagExcl|wire.CreateFlagTrunc) != 0 }
 func badOpenFlags(f uint32) bool   { return f&^(wire.OpenFlagWrite|wire.OpenFlagTrunc) != 0 }
 
@@ -76,9 +78,13 @@ func validWriteName(name string) bool { return name != "." && validMetaName(name
 
 func validTarget(t string) bool { return t != "" && strings.IndexByte(t, 0) < 0 }
 
-// checkWrite orders the checks: closed or ended ctx (live), synthetic inodes,
+// checkWrite orders the checks: closed engine or ended ctx (live is the
+// engine's answer; a deadline that passed counts too), synthetic inodes,
 // unknown flag bits, entry names.
-func checkWrite(live error, refs []NodeRef, badFlags bool, names ...string) error {
+func checkWrite(ctx context.Context, live error, refs []NodeRef, badFlags bool, names ...string) error {
+	if live == nil {
+		live = ctxEnd(ctx)
+	}
 	if live != nil {
 		return live
 	}
@@ -98,8 +104,8 @@ func checkWrite(live error, refs []NodeRef, badFlags bool, names ...string) erro
 	return nil
 }
 
-func checkSetAttr(live error, ref NodeRef, req EngineSetAttr) error {
-	if err := checkWrite(live, []NodeRef{ref}, req.Set&^setAttrKnown != 0); err != nil {
+func checkSetAttr(ctx context.Context, live error, ref NodeRef, req EngineSetAttr) error {
+	if err := checkWrite(ctx, live, []NodeRef{ref}, req.Set&^setAttrKnown != 0); err != nil {
 		return err
 	}
 	if req.Set&wire.SetAttrSize != 0 && req.Size > math.MaxInt64 {
@@ -129,10 +135,35 @@ func statToMeta(st *unix.Stat_t) EngineMetaAttr {
 
 // ---- FUSE -----------------------------------------------------------------
 
+// statWrite is statRef for a mutation: every directory above ref's last
+// component must lstat as a directory too, else ENOTDIR. A symlink there would
+// be followed by the kernel, out of the mount.
+func (e *FUSEEngine) statWrite(ctx context.Context, ref NodeRef) (EngineMetaAttr, string, error) {
+	full, err := e.metaTarget(ctx, ref)
+	if err != nil {
+		return EngineMetaAttr{}, "", err
+	}
+	rel, err := filepath.Rel(e.root, full)
+	if err != nil {
+		return EngineMetaAttr{}, "", syscall.EINVAL
+	}
+	comps := strings.Split(rel, string(filepath.Separator))
+	for i := 1; i < len(comps); i++ {
+		a, err := e.lstatMeta(ctx, filepath.Join(e.root, filepath.Join(comps[:i]...)))
+		if err == nil && !a.Mode.IsDir() {
+			err = syscall.ENOTDIR
+		}
+		if err != nil {
+			return EngineMetaAttr{}, "", err
+		}
+	}
+	return e.statRef(ctx, ref)
+}
+
 // dirOf is the path of a parent that lstats as a directory (a symlink is not
 // one), behind the identity gate. Every mutation names its parents through it.
 func (e *FUSEEngine) dirOf(ctx context.Context, ref NodeRef) (string, error) {
-	a, full, err := e.statRef(ctx, ref)
+	a, full, err := e.statWrite(ctx, ref)
 	if err == nil && !a.Mode.IsDir() {
 		err = syscall.ENOTDIR
 	}
@@ -147,7 +178,7 @@ func fuseMut(ctx context.Context, fn func() error) error {
 
 // mutate checks the args, resolves the parent and runs fn on the child's path.
 func (e *FUSEEngine) mutate(ctx context.Context, parent NodeRef, name string, fn func(child string) error) (string, error) {
-	if err := checkWrite(e.live(ctx), []NodeRef{parent}, false, name); err != nil {
+	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent}, false, name); err != nil {
 		return "", err
 	}
 	dir, err := e.dirOf(ctx, parent)
@@ -172,8 +203,18 @@ func (e *FUSEEngine) Mkdir(ctx context.Context, parent NodeRef, name string, mod
 	return e.created(ctx, parent, name, func(c string) error { return unix.Mkdir(c, uint32(mode&0o7777)) })
 }
 
+var fuseUnlink = unix.Unlink // tests inject Darwin's answer
+
+// Unlink: Darwin answers EPERM for a directory where Linux and NFS say EISDIR.
 func (e *FUSEEngine) Unlink(ctx context.Context, parent NodeRef, name string) error {
-	_, err := e.mutate(ctx, parent, name, unix.Unlink)
+	_, err := e.mutate(ctx, parent, name, func(c string) error {
+		err := fuseUnlink(c)
+		var st unix.Stat_t
+		if errors.Is(err, syscall.EPERM) && fuseLstat(c, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			return syscall.EISDIR
+		}
+		return err
+	})
 	return err
 }
 
@@ -183,15 +224,15 @@ func (e *FUSEEngine) Rmdir(ctx context.Context, parent NodeRef, name string) err
 }
 
 func (e *FUSEEngine) Symlink(ctx context.Context, parent NodeRef, name, target string) (EngineMetaAttr, error) {
-	if !validTarget(target) {
-		return EngineMetaAttr{}, syscall.EINVAL
+	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent}, !validTarget(target), name); err != nil {
+		return EngineMetaAttr{}, err
 	}
 	return e.created(ctx, parent, name, func(c string) error { return unix.Symlink(target, c) })
 }
 
 // Rename: plain rename(2) only; NOREPLACE and EXCHANGE have no portable form.
 func (e *FUSEEngine) Rename(ctx context.Context, parent NodeRef, name string, newParent NodeRef, newName string, flags uint32) error {
-	if err := checkWrite(e.live(ctx), []NodeRef{parent, newParent}, badRenameFlags(flags), name, newName); err != nil {
+	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent, newParent}, badRenameFlags(flags), name, newName); err != nil {
 		return err
 	}
 	if flags != 0 {
@@ -210,10 +251,10 @@ func (e *FUSEEngine) Rename(ctx context.Context, parent NodeRef, name string, ne
 // Link makes a hard link to ref (never to a directory); linkat with no flags
 // never follows a symlink, on Linux and on Darwin.
 func (e *FUSEEngine) Link(ctx context.Context, ref NodeRef, newParent NodeRef, newName string) (EngineMetaAttr, error) {
-	if err := checkWrite(e.live(ctx), []NodeRef{ref, newParent}, false, newName); err != nil {
+	if err := checkWrite(ctx, e.live(ctx), []NodeRef{ref, newParent}, false, newName); err != nil {
 		return EngineMetaAttr{}, err
 	}
-	a, src, err := e.statRef(ctx, ref)
+	a, src, err := e.statWrite(ctx, ref)
 	if err != nil {
 		return EngineMetaAttr{}, err
 	}
@@ -226,30 +267,69 @@ func (e *FUSEEngine) Link(ctx context.Context, ref NodeRef, newParent NodeRef, n
 }
 
 func (e *FUSEEngine) SetAttr(ctx context.Context, ref NodeRef, req EngineSetAttr) (EngineMetaAttr, error) {
-	if err := checkSetAttr(e.live(ctx), ref, req); err != nil {
+	if err := checkSetAttr(ctx, e.live(ctx), ref, req); err != nil {
 		return EngineMetaAttr{}, err
 	}
-	a, full, err := e.statRef(ctx, ref)
+	pre, full, err := e.statWrite(ctx, ref)
+	switch { // refuse by type before anything changes
+	case err != nil:
+	case req.Set&wire.SetAttrMode != 0 && pre.Mode&fs.ModeSymlink != 0:
+		err = syscall.ENOTSUP
+	case req.Set&wire.SetAttrSize != 0 && !pre.Mode.IsRegular():
+		err = notRegular(pre.Mode)
+	default:
+		err = fuseMut(ctx, func() error { return applySetAttr(full, pre, req) })
+	}
 	if err != nil {
-		return EngineMetaAttr{}, err
-	}
-	if err := fuseMut(ctx, func() error { return applySetAttr(full, a.Mode, req) }); err != nil {
 		return EngineMetaAttr{}, err
 	}
 	return e.lstatMeta(ctx, full)
 }
 
-// applySetAttr applies the requested fields; none follows a symlink (a mode
-// change on one is ENOTSUP, a size change EINVAL).
-func applySetAttr(full string, mode fs.FileMode, req EngineSetAttr) error {
-	if req.Set&wire.SetAttrMode != 0 {
-		if mode&fs.ModeSymlink != 0 {
-			return syscall.ENOTSUP
-		}
-		if err := unix.Chmod(full, uint32(req.Mode&0o7777)); err != nil {
-			return err
+// openPinned opens full without following a symlink and checks that it still
+// is the node pre named (inode and type) on the mount.
+func openPinned(full string, flag int, pre EngineMetaAttr) (*os.File, error) {
+	f, err := os.OpenFile(full, flag|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil {
+		if st, _ := fi.Sys().(*syscall.Stat_t); st == nil || uint64(st.Ino) != pre.Ino || fi.Mode().Type() != pre.Mode.Type() { //nolint:unconvert
+			err = syscall.ESTALE
+		} else {
+			err = pin.FUSEIdentityCheckDev(uint64(st.Dev)) //nolint:unconvert // int32 on Darwin
 		}
 	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// chmodPinned changes the mode through a descriptor of the checked node; a
+// node that cannot be opened for reading is changed by path, never through a symlink.
+func chmodPinned(full string, pre EngineMetaAttr, mode uint16) error {
+	m := uint32(mode & 0o7777)
+	f, err := openPinned(full, os.O_RDONLY, pre)
+	if errors.Is(err, syscall.EACCES) {
+		return unix.Fchmodat(unix.AT_FDCWD, full, m, unix.AT_SYMLINK_NOFOLLOW)
+	}
+	if err != nil {
+		return err
+	}
+	err = f.Chmod(fuseFileMode(m))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// applySetAttr applies the fields in an order that keeps them all: the owner
+// first (a chown clears setuid), then the size, then the times, the mode last.
+// The size and the mode go through descriptors of the checked node.
+func applySetAttr(full string, pre EngineMetaAttr, req EngineSetAttr) error {
 	if req.Set&(wire.SetAttrUid|wire.SetAttrGid) != 0 {
 		uid, gid := -1, -1 // -1 keeps the owner
 		if req.Set&wire.SetAttrUid != 0 {
@@ -263,18 +343,33 @@ func applySetAttr(full string, mode fs.FileMode, req EngineSetAttr) error {
 		}
 	}
 	if req.Set&wire.SetAttrSize != 0 {
-		if !mode.IsRegular() {
-			return notRegular(mode)
+		f, err := openPinned(full, os.O_RDWR, pre)
+		if errors.Is(err, syscall.EACCES) && req.Set&wire.SetAttrMode != 0 { // a read-only file this call makes writable
+			if err = chmodPinned(full, pre, req.Mode); err == nil {
+				f, err = openPinned(full, os.O_RDWR, pre)
+			}
 		}
-		if err := unix.Truncate(full, int64(req.Size)); err != nil {
+		if err != nil {
+			return err
+		}
+		err = f.Truncate(int64(req.Size))
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
 			return err
 		}
 	}
-	if req.Set&(wire.SetAttrAtime|wire.SetAttrMtime|wire.SetAttrAtimeNow|wire.SetAttrMtimeNow) == 0 {
-		return nil
+	if req.Set&(wire.SetAttrAtime|wire.SetAttrMtime|wire.SetAttrAtimeNow|wire.SetAttrMtimeNow) != 0 {
+		ts := []unix.Timespec{timeSpec(req.Set, wire.SetAttrAtime, wire.SetAttrAtimeNow, req.Atime), timeSpec(req.Set, wire.SetAttrMtime, wire.SetAttrMtimeNow, req.Mtime)}
+		if err := unix.UtimesNanoAt(unix.AT_FDCWD, full, ts, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
 	}
-	ts := []unix.Timespec{timeSpec(req.Set, wire.SetAttrAtime, wire.SetAttrAtimeNow, req.Atime), timeSpec(req.Set, wire.SetAttrMtime, wire.SetAttrMtimeNow, req.Mtime)}
-	return unix.UtimesNanoAt(unix.AT_FDCWD, full, ts, unix.AT_SYMLINK_NOFOLLOW)
+	if req.Set&wire.SetAttrMode != 0 {
+		return chmodPinned(full, pre, req.Mode)
+	}
+	return nil
 }
 
 // notRegular is the errno of a data op on a node that is no regular file.
@@ -300,22 +395,54 @@ func timeSpec(set, setBit, nowBit uint32, t time.Time) unix.Timespec {
 	return unix.Timespec{Nsec: omit}
 }
 
+// openBounded is os.OpenFile bounded by ctx and readOpenTimeout; a descriptor
+// that arrives after the caller gave up is closed.
+func openBounded(ctx context.Context, full string, flag int, mode os.FileMode) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type result struct {
+		f   *os.File
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() { f, err := os.OpenFile(full, flag, mode); ch <- result{f, err} }()
+	t := time.NewTimer(readOpenTimeout())
+	defer t.Stop()
+	var err error
+	select {
+	case r := <-ch:
+		return r.f, r.err
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-t.C:
+		err = errFUSETimeout
+	}
+	go func() {
+		if r := <-ch; r.f != nil {
+			_ = r.f.Close()
+		}
+	}()
+	return nil, err
+}
+
 // openWrite opens full without following a symlink; the epoch is sampled
-// before the open, as OpenRead does. want, if set, is the node it must be;
-// trunc empties the file, but only after the opened inode is checked.
+// before the open, as OpenRead does. The node must be a regular file, and
+// when want is set the one it names. trunc empties the file, but only after
+// the opened inode is checked.
 func (e *FUSEEngine) openWrite(ctx context.Context, full string, flag int, mode os.FileMode, want *EngineMetaAttr, trunc bool) (WriteHandle, EngineMetaAttr, error) {
 	epoch := e.epoch.Load()
-	f, err, ok := openFileWithTimeout(metrics.FUSESrcForeground, full, flag|unix.O_NOFOLLOW, mode, readOpenTimeout())
-	if !ok {
-		return nil, EngineMetaAttr{}, errFUSETimeout
-	}
+	f, err := openBounded(ctx, full, flag|unix.O_NOFOLLOW, mode)
 	if err != nil {
 		return nil, EngineMetaAttr{}, err
 	}
 	h := &fuseWriteHandle{f: f, epoch: epoch}
 	a, err := h.Stat(ctx)
-	if err == nil && want != nil && (a.Ino != want.Ino || !a.Mode.IsRegular()) {
+	if err == nil && want != nil && a.Ino != want.Ino {
 		err = syscall.ESTALE // the path names another node than the one checked
+	}
+	if err == nil && !a.Mode.IsRegular() {
+		err = notRegular(a.Mode)
 	}
 	if err == nil && trunc {
 		if err = fuseMut(ctx, func() error { return f.Truncate(0) }); err == nil {
@@ -323,7 +450,7 @@ func (e *FUSEEngine) openWrite(ctx context.Context, full string, flag int, mode 
 		}
 	}
 	if err != nil {
-		_ = f.Close()
+		_ = h.Close()
 		return nil, EngineMetaAttr{}, err
 	}
 	h.ino = a.Ino
@@ -331,7 +458,7 @@ func (e *FUSEEngine) openWrite(ctx context.Context, full string, flag int, mode 
 }
 
 func (e *FUSEEngine) Create(ctx context.Context, parent NodeRef, name string, mode uint16, flags uint32) (WriteHandle, EngineMetaAttr, error) {
-	if err := checkWrite(e.live(ctx), []NodeRef{parent}, badCreateFlags(flags), name); err != nil {
+	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent}, badCreateFlags(flags), name); err != nil {
 		return nil, EngineMetaAttr{}, err
 	}
 	dir, err := e.dirOf(ctx, parent)
@@ -344,16 +471,16 @@ func (e *FUSEEngine) Create(ctx context.Context, parent NodeRef, name string, mo
 			flag |= f
 		}
 	}
-	return e.openWrite(ctx, filepath.Join(dir, name), flag, os.FileMode(mode&0o777), nil, false)
+	return e.openWrite(ctx, filepath.Join(dir, name), flag, fuseFileMode(uint32(mode&0o7777)), nil, false)
 }
 
 // OpenWrite never lets O_TRUNC touch a node other than ref: the open has no
 // O_TRUNC and no symlink follow, and openWrite checks the opened inode first.
 func (e *FUSEEngine) OpenWrite(ctx context.Context, ref NodeRef, flags uint32) (WriteHandle, EngineMetaAttr, error) {
-	if err := checkWrite(e.live(ctx), []NodeRef{ref}, badOpenFlags(flags)); err != nil {
+	if err := checkWrite(ctx, e.live(ctx), []NodeRef{ref}, badOpenFlags(flags)); err != nil {
 		return nil, EngineMetaAttr{}, err
 	}
-	pre, full, err := e.statRef(ctx, ref)
+	pre, full, err := e.statWrite(ctx, ref)
 	if err == nil && !pre.Mode.IsRegular() {
 		err = notRegular(pre.Mode)
 	}
@@ -372,17 +499,36 @@ type fuseWriteHandle struct { // a FUSE descriptor bound to one epoch
 func (h *fuseWriteHandle) Ino() uint64   { return h.ino }
 func (h *fuseWriteHandle) Epoch() uint64 { return h.epoch }
 
+// liveWrite: a closed handle, or an ended ctx (a passed deadline too).
+func liveWrite(closed *atomic.Bool, ctx context.Context) error {
+	if closed.Load() {
+		return os.ErrClosed
+	}
+	return ctxEnd(ctx)
+}
+
 func (h *fuseWriteHandle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := liveWrite(&h.closed, ctx); err != nil {
+		return 0, err
+	}
 	if err := checkOffset(off, len(p)); err != nil {
 		return 0, err
 	}
 	return fuseCall(ctx, fuseReadTimeout(), func() (int, error) { return h.f.WriteAt(p, off) })
 }
 
-func (h *fuseWriteHandle) Sync(ctx context.Context, _ bool) error { return fuseMut(ctx, h.f.Sync) }
+func (h *fuseWriteHandle) Sync(ctx context.Context, _ bool) error {
+	if err := liveWrite(&h.closed, ctx); err != nil {
+		return err
+	}
+	return fuseMut(ctx, h.f.Sync)
+}
 
 // Stat is one fstat bounded by ctx and fuseStatTimeout, behind the identity gate.
 func (h *fuseWriteHandle) Stat(ctx context.Context) (EngineMetaAttr, error) {
+	if err := liveWrite(&h.closed, ctx); err != nil {
+		return EngineMetaAttr{}, err
+	}
 	st, err := fuseCall(ctx, fuseStatTimeout(), func() (unix.Stat_t, error) {
 		var st unix.Stat_t
 		rc, err := h.f.SyscallConn() // holds the descriptor open, even if Stat gave up
@@ -452,7 +598,7 @@ func writeErr(ctx context.Context, err error) error {
 // have run, so it is never replayed.
 func hybridWrite[T any](ctx context.Context, e *HybridEngine, refs []NodeRef, bad bool, names []string, viaDoor func(hybridClient) (T, error), viaFUSE func() (T, error)) (T, error) {
 	var zero T
-	if err := checkWrite(e.live(ctx), refs, bad, names...); err != nil {
+	if err := checkWrite(ctx, e.live(ctx), refs, bad, names...); err != nil {
 		return zero, err
 	}
 	cl := e.writeClient()
@@ -474,8 +620,8 @@ func hybridWrite[T any](ctx context.Context, e *HybridEngine, refs []NodeRef, ba
 }
 
 // hybridAttr is hybridWrite for an op that answers one node's attributes.
-func hybridAttr(ctx context.Context, e *HybridEngine, refs []NodeRef, names []string, viaDoor func(hybridClient) (wire.Attr, error), viaFUSE func() (EngineMetaAttr, error)) (EngineMetaAttr, error) {
-	return hybridWrite(ctx, e, refs, false, names, func(cl hybridClient) (EngineMetaAttr, error) {
+func hybridAttr(ctx context.Context, e *HybridEngine, refs []NodeRef, bad bool, names []string, viaDoor func(hybridClient) (wire.Attr, error), viaFUSE func() (EngineMetaAttr, error)) (EngineMetaAttr, error) {
+	return hybridWrite(ctx, e, refs, bad, names, func(cl hybridClient) (EngineMetaAttr, error) {
 		a, err := viaDoor(cl)
 		return wireAttrToEngineMetaAttr(a), err
 	}, viaFUSE)
@@ -489,7 +635,7 @@ func hybridDone(ctx context.Context, e *HybridEngine, refs []NodeRef, bad bool, 
 }
 
 func (e *HybridEngine) Mkdir(ctx context.Context, parent NodeRef, name string, mode uint16) (EngineMetaAttr, error) {
-	return hybridAttr(ctx, e, []NodeRef{parent}, []string{name}, func(cl hybridClient) (wire.Attr, error) {
+	return hybridAttr(ctx, e, []NodeRef{parent}, false, []string{name}, func(cl hybridClient) (wire.Attr, error) {
 		return cl.Mkdir(ctx, parent.Ino, name, mode&0o7777, 0)
 	}, func() (EngineMetaAttr, error) { return e.fuse.Mkdir(ctx, parent, name, mode) })
 }
@@ -511,32 +657,36 @@ func (e *HybridEngine) Rename(ctx context.Context, parent NodeRef, name string, 
 }
 
 func (e *HybridEngine) SetAttr(ctx context.Context, ref NodeRef, req EngineSetAttr) (EngineMetaAttr, error) {
-	if err := checkSetAttr(e.live(ctx), ref, req); err != nil {
+	if err := checkSetAttr(ctx, e.live(ctx), ref, req); err != nil {
 		return EngineMetaAttr{}, err
 	}
-	return hybridAttr(ctx, e, []NodeRef{ref}, nil, func(cl hybridClient) (wire.Attr, error) {
-		w := wire.SetAttrRequest{Ino: ref.Ino, Set: req.Set, Mode: req.Mode, Uid: req.Uid, Gid: req.Gid, Size: req.Size}
-		if req.Set&wire.SetAttrAtime != 0 {
-			w.Atime, w.Atimensec = req.Atime.Unix(), uint32(req.Atime.Nanosecond())
+	return hybridAttr(ctx, e, []NodeRef{ref}, false, nil, func(cl hybridClient) (wire.Attr, error) {
+		w := wire.SetAttrRequest{Ino: ref.Ino, Set: req.Set, Uid: req.Uid, Gid: req.Gid, Size: req.Size}
+		if req.Set&wire.SetAttrMode != 0 {
+			w.Mode = req.Mode & 0o7777
 		}
-		if req.Set&wire.SetAttrMtime != 0 {
+		if req.Set&(wire.SetAttrAtime|wire.SetAttrAtimeNow) == wire.SetAttrAtime { // "now" wins, as on FUSE
+			w.Atime, w.Atimensec = req.Atime.Unix(), uint32(req.Atime.Nanosecond())
+		} else {
+			w.Set &^= wire.SetAttrAtime
+		}
+		if req.Set&(wire.SetAttrMtime|wire.SetAttrMtimeNow) == wire.SetAttrMtime {
 			w.Mtime, w.Mtimensec = req.Mtime.Unix(), uint32(req.Mtime.Nanosecond())
+		} else {
+			w.Set &^= wire.SetAttrMtime
 		}
 		return cl.SetAttr(ctx, w)
 	}, func() (EngineMetaAttr, error) { return e.fuse.SetAttr(ctx, ref, req) })
 }
 
 func (e *HybridEngine) Symlink(ctx context.Context, parent NodeRef, name, target string) (EngineMetaAttr, error) {
-	if !validTarget(target) {
-		return EngineMetaAttr{}, syscall.EINVAL
-	}
-	return hybridAttr(ctx, e, []NodeRef{parent}, []string{name}, func(cl hybridClient) (wire.Attr, error) {
+	return hybridAttr(ctx, e, []NodeRef{parent}, !validTarget(target), []string{name}, func(cl hybridClient) (wire.Attr, error) {
 		return cl.Symlink(ctx, parent.Ino, name, target)
 	}, func() (EngineMetaAttr, error) { return e.fuse.Symlink(ctx, parent, name, target) })
 }
 
 func (e *HybridEngine) Link(ctx context.Context, ref NodeRef, newParent NodeRef, newName string) (EngineMetaAttr, error) {
-	return hybridAttr(ctx, e, []NodeRef{ref, newParent}, []string{newName}, func(cl hybridClient) (wire.Attr, error) {
+	return hybridAttr(ctx, e, []NodeRef{ref, newParent}, false, []string{newName}, func(cl hybridClient) (wire.Attr, error) {
 		return cl.Link(ctx, ref.Ino, newParent.Ino, newName)
 	}, func() (EngineMetaAttr, error) { return e.fuse.Link(ctx, ref, newParent, newName) })
 }
@@ -594,11 +744,14 @@ type doorWriteHandle struct {
 func (h *doorWriteHandle) Ino() uint64   { return h.ino }
 func (h *doorWriteHandle) Epoch() uint64 { return h.epoch }
 
-func (h *doorWriteHandle) live(ctx context.Context) error { return liveCtx(&h.closed, ctx) }
+func (h *doorWriteHandle) live(ctx context.Context) error { return liveWrite(&h.closed, ctx) }
 
 // WriteAt sends p in pieces of wire.MaxWriteChunk; on an error it returns the
 // bytes the helper confirmed before it.
 func (h *doorWriteHandle) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := h.live(ctx); err != nil {
+		return 0, err
+	}
 	if err := checkOffset(off, len(p)); err != nil {
 		return 0, err
 	}
@@ -612,6 +765,9 @@ func (h *doorWriteHandle) WriteAt(ctx context.Context, p []byte, off int64) (int
 		}
 		chunk := p[total : total+min(len(p)-total, wire.MaxWriteChunk)]
 		n, err := h.cl.Write(ctx, h.fh, uint64(off)+uint64(total), chunk)
+		if int(n) > len(chunk) {
+			return total, syscall.EIO // more than was sent
+		}
 		total += int(n)
 		if err != nil {
 			return total, writeErr(ctx, err)

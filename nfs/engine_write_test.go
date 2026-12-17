@@ -186,6 +186,7 @@ func TestFUSEEngineWriteValidatesBeforeAnySyscall(t *testing.T) {
 	_, err = f.e.Symlink(f.ctx, root, "l", "a\x00b")
 	wantErr(t, "Symlink with a NUL target", err, syscall.EINVAL)
 	wantErr(t, "Rename unknown flag", f.e.Rename(f.ctx, root, "a", root, "b", 1<<7), syscall.EINVAL)
+	wantErr(t, "Rename NOREPLACE|EXCHANGE", f.e.Rename(f.ctx, root, "a", root, "b", wire.RenameFlagNoReplace|wire.RenameFlagExchange), syscall.EINVAL)
 	_, _, err = f.e.Create(f.ctx, root, "c", 0o644, 1<<5)
 	wantErr(t, "Create unknown flag", err, syscall.EINVAL)
 	_, _, err = f.e.OpenWrite(f.ctx, root, 1<<5)
@@ -353,6 +354,9 @@ type wClient struct {
 	failAt  int      // Write number (1-based) that fails with err; 0: err applies to all
 	bulk    []hControlCall
 	nWrites int
+	lastSet wire.SetAttrRequest
+	over    bool          // Write confirms one byte more than it was sent
+	relDL   time.Duration // time left on the ctx of the last Release
 }
 
 func (c *wClient) SupportsWrites() bool { return c.writes }
@@ -381,8 +385,19 @@ func (c *wClient) Rmdir(context.Context, uint64, string) error  { return c.note(
 func (c *wClient) Rename(_ context.Context, _ uint64, _ string, _ uint64, _ string, fl uint32) error {
 	return c.note(fmt.Sprintf("rename/%d", fl))
 }
-func (c *wClient) SetAttr(context.Context, wire.SetAttrRequest) (wire.Attr, error) {
+func (c *wClient) SetAttr(_ context.Context, r wire.SetAttrRequest) (wire.Attr, error) {
+	c.mu.Lock()
+	c.lastSet = r
+	c.mu.Unlock()
 	return wAttr(1), c.note("setattr")
+}
+func (c *wClient) Release(ctx context.Context, ino, fh uint64) error {
+	if d, ok := ctx.Deadline(); ok {
+		c.mu.Lock()
+		c.relDL = time.Until(d)
+		c.mu.Unlock()
+	}
+	return c.hClient.Release(ctx, ino, fh)
 }
 func (c *wClient) Symlink(context.Context, uint64, string, string) (wire.Attr, error) {
 	return wAttr(3), c.note("symlink")
@@ -404,6 +419,9 @@ func (c *wClient) Write(_ context.Context, _, off uint64, data []byte) (uint32, 
 	c.chunks, c.offsets = append(c.chunks, len(data)), append(c.offsets, off)
 	if c.err != nil && (c.failAt == 0 || c.failAt == c.nWrites) {
 		return 0, c.err
+	}
+	if c.over {
+		return uint32(len(data)) + 1, nil
 	}
 	return uint32(len(data)), nil
 }
@@ -683,6 +701,7 @@ func TestHybridEngineWriteValidatesBeforeTheDoor(t *testing.T) {
 	_, err := f.e.Symlink(f.ctx, f.dir, "l", "")
 	wantErr(t, "empty target", err, syscall.EINVAL)
 	wantErr(t, "rename flags", f.e.Rename(f.ctx, f.dir, "a", f.dir, "b", 1<<4), syscall.EINVAL)
+	wantErr(t, "rename NOREPLACE|EXCHANGE", f.e.Rename(f.ctx, f.dir, "a", f.dir, "b", wire.RenameFlagNoReplace|wire.RenameFlagExchange), syscall.EINVAL)
 	_, _, err = f.e.Create(f.ctx, f.dir, "c", 0, 1<<3)
 	wantErr(t, "create flags", err, syscall.EINVAL)
 	_, _, err = f.e.OpenWrite(f.ctx, f.file, 1<<3)
@@ -801,63 +820,452 @@ func TestHybridEngineDoorWriteAtChunksAndMapsErrors(t *testing.T) {
 	}
 }
 
+func (f *wFixture) bulkCalls() []hControlCall {
+	f.cl.mu.Lock()
+	defer f.cl.mu.Unlock()
+	return append([]hControlCall(nil), f.cl.bulk...)
+}
+
+// 1104 (create files, with file data) goes on the bulk lane; 1101-1103 on the control lane.
 func TestHybridEngineBulkControlRouting(t *testing.T) {
 	msg := func(cmd uint32, body []byte) []byte { return append(controlHeader(cmd, len(body)), body...) }
-	big := make([]byte, 100<<10) // over the 64 KiB control limit, under the bulk one
+	small, big := []byte{1, 2, 3, 4}, make([]byte, 100<<10) // big: over the 64 KiB control limit, under the bulk one
 	one := func([]byte) int { return 1 }
 	f := newWFixture(t, WithWritesOverDoor(true), WithControlOverDoor(true))
 	for cmd := uint32(jfsMsgReserveInodes); cmd <= jfsMsgCreateFiles; cmd++ {
-		reply, err := f.e.Control(f.ctx, ControlMeta, msg(cmd, big), 8, one)
-		if err != nil || len(reply) != 1 {
+		body := small
+		if cmd == jfsMsgCreateFiles {
+			body = big
+		}
+		if reply, err := f.e.Control(f.ctx, ControlMeta, msg(cmd, body), 8, one); err != nil || len(reply) != 1 {
 			t.Fatalf("%d: %v, %v", cmd, reply, err)
 		}
 	}
-	f.cl.mu.Lock()
-	if len(f.cl.bulk) != 4 || f.cl.bulk[0].cmd != 1101 || f.cl.bulk[3].cmd != 1104 || len(f.cl.bulk[3].payload) != len(big) {
-		t.Fatalf("bulk calls %+v", f.cl.bulk)
+	if b := f.bulkCalls(); len(b) != 1 || b[0].cmd != jfsMsgCreateFiles || len(b[0].payload) != len(big) {
+		t.Fatalf("bulk calls: %+v, want only 1104", b)
 	}
-	f.cl.mu.Unlock()
-	if _, err := f.e.Control(f.ctx, ControlMeta, msg(jfsMsgPinCache, []byte{0}), 8, one); err != nil || len(f.cl.controls) != 1 {
-		t.Fatalf("1105 stays on Control: %v %v", err, f.cl.controls)
+	ctl := f.cl.controlCalls()
+	if len(ctl) != 3 || ctl[0].cmd != 1101 || ctl[1].cmd != 1102 || ctl[2].cmd != 1103 {
+		t.Fatalf("control calls: %+v, want 1101-1103", ctl)
 	}
-	// a body that does not match its length is not routed
-	bad := controlHeader(jfsMsgCreateFiles, 5)
-	if _, err := f.e.Control(f.ctx, ControlMeta, append(bad, 1), 8, one); err == nil {
-		t.Fatal("a short body was answered")
+	if _, err := f.e.Control(f.ctx, ControlMeta, msg(jfsMsgPinCache, []byte{0}), 8, one); err != nil || len(f.cl.controlCalls()) != 4 {
+		t.Fatalf("1105 stays on Control: %v", err)
 	}
-	f.cl.mu.Lock()
-	n := len(f.cl.bulk)
-	f.cl.mu.Unlock()
-	if n != 4 {
-		t.Fatalf("a malformed body went to the door (%d calls)", n)
-	}
-	for _, tc := range []struct {
-		name string
-		err  error
-		want error
-	}{{"EIO", syscall.EIO, syscall.EIO}, {"EOF", io.EOF, io.ErrUnexpectedEOF}, {"ECONNRESET", syscall.ECONNRESET, syscall.ECONNRESET},
-		{"EPERM", syscall.EPERM, syscall.EPERM}} {
-		f.cl.setErr(tc.err)
-		before := len(f.cl.bulk)
-		_, err := f.e.Control(f.ctx, ControlMeta, msg(jfsMsgCreateFiles, []byte{1}), 8, one)
-		if !errors.Is(err, tc.want) || len(f.cl.bulk) != before+1 {
-			t.Errorf("%s: %v (door calls %d)", tc.name, err, len(f.cl.bulk)-before)
+	// an oversized 1101-1103 body sends no doomed frame: FUSE (no .control here) answers
+	for _, cmd := range []uint32{jfsMsgReserveInodes, jfsMsgMkdirInode, jfsMsgReleaseInodes} {
+		if _, err := f.e.Control(f.ctx, ControlMeta, msg(cmd, big), 8, one); err == nil {
+			t.Errorf("%d: oversized body was answered by the door", cmd)
 		}
 	}
-	// ENOSYS: refused unrun, FUSE (no .control in this folder) answers instead
-	f.cl.setErr(syscall.ENOSYS)
-	before := len(f.cl.bulk)
-	_, err := f.e.Control(f.ctx, ControlMeta, msg(jfsMsgCreateFiles, []byte{1}), 8, one)
-	if len(f.cl.bulk) != before+1 || errors.Is(err, syscall.ENOSYS) || err == nil {
-		t.Errorf("ENOSYS: %v, door calls %d", err, len(f.cl.bulk)-before)
+	// a body that does not match its length is not routed
+	if _, err := f.e.Control(f.ctx, ControlMeta, append(controlHeader(jfsMsgCreateFiles, 5), 1), 8, one); err == nil {
+		t.Fatal("a short body was answered")
+	}
+	if len(f.bulkCalls()) != 1 || len(f.cl.controlCalls()) != 4 {
+		t.Fatalf("a malformed or oversized body went to the door")
+	}
+	// the same no-replay rule on both lanes
+	for _, cmd := range []uint32{jfsMsgReserveInodes, jfsMsgCreateFiles} {
+		for _, tc := range []struct{ err, want error }{
+			{syscall.EIO, syscall.EIO}, {io.EOF, io.ErrUnexpectedEOF}, {syscall.ECONNRESET, syscall.ECONNRESET}, {syscall.EPERM, syscall.EPERM},
+		} {
+			f.cl.setErr(tc.err)
+			f.cl.hClient.mu.Lock()
+			f.cl.hClient.controlErr = tc.err
+			f.cl.hClient.mu.Unlock()
+			nb, nc := len(f.bulkCalls()), len(f.cl.controlCalls())
+			_, err := f.e.Control(f.ctx, ControlMeta, msg(cmd, small), 8, one)
+			if !errors.Is(err, tc.want) || len(f.bulkCalls())+len(f.cl.controlCalls()) != nb+nc+1 {
+				t.Errorf("%d/%v: %v", cmd, tc.err, err)
+			}
+		}
+		// ENOSYS: refused unrun, so FUSE (no .control in this folder) answers instead
+		f.cl.setErr(syscall.ENOSYS)
+		f.cl.hClient.mu.Lock()
+		f.cl.hClient.controlErr = syscall.ENOSYS
+		f.cl.hClient.mu.Unlock()
+		nb, nc := len(f.bulkCalls()), len(f.cl.controlCalls())
+		_, err := f.e.Control(f.ctx, ControlMeta, msg(cmd, small), 8, one)
+		if len(f.bulkCalls())+len(f.cl.controlCalls()) != nb+nc+1 || errors.Is(err, syscall.ENOSYS) || err == nil {
+			t.Errorf("%d ENOSYS: %v", cmd, err)
+		}
 	}
 	// a peer without writes is never asked
 	f.cl.setErr(nil)
 	f.cl.writes = false
-	before = len(f.cl.bulk)
-	_, _ = f.e.Control(f.ctx, ControlMeta, msg(jfsMsgCreateFiles, []byte{1}), 8, one)
-	if len(f.cl.bulk) != before {
-		t.Errorf("ControlBulk used on a peer without writes")
+	nb, nc := len(f.bulkCalls()), len(f.cl.controlCalls())
+	_, _ = f.e.Control(f.ctx, ControlMeta, msg(jfsMsgCreateFiles, small), 8, one)
+	_, _ = f.e.Control(f.ctx, ControlMeta, msg(jfsMsgReserveInodes, small), 8, one)
+	if len(f.bulkCalls()) != nb || len(f.cl.controlCalls()) != nc {
+		t.Errorf("the door was asked on a peer without writes")
+	}
+}
+
+// ---- round-1 review fixes ---------------------------------------------------
+
+// Darwin's unlink(2) answers EPERM for a directory; the engine says EISDIR as Linux and NFS do.
+func TestFUSEEngineUnlinkOfADirectoryIsEISDIR(t *testing.T) {
+	f := newWFFixture(t)
+	if err := os.Mkdir(filepath.Join(f.root, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeEngineFile(t, f.root, "f", []byte("x"))
+	orig := fuseUnlink
+	t.Cleanup(func() { fuseUnlink = orig })
+	fuseUnlink = func(string) error { return syscall.EPERM } // what Darwin answers
+	wantErr(t, "Unlink of a dir on Darwin", f.e.Unlink(f.ctx, NodeRef{}, "d"), syscall.EISDIR)
+	wantErr(t, "Unlink of a file refused with EPERM", f.e.Unlink(f.ctx, NodeRef{}, "f"), syscall.EPERM)
+	fuseUnlink = orig
+	wantErr(t, "Unlink of a dir", f.e.Unlink(f.ctx, NodeRef{}, "d"), syscall.EISDIR)
+}
+
+func (f *wfFixture) mode(t *testing.T, rel string) os.FileMode {
+	t.Helper()
+	fi, err := os.Lstat(filepath.Join(f.root, rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode()
+}
+
+// The mode goes last, so the special bits survive the owner and size changes, and
+// a mode that makes a file read-only does not stop the truncate.
+func TestFUSEEngineSetAttrAppliesTheModeLast(t *testing.T) {
+	f := newWFFixture(t)
+	ino := writeEngineFile(t, f.root, "f", []byte("0123456789"))
+	ref := NodeRef{Ino: ino, RelPath: "f"}
+	set := func(r EngineSetAttr) EngineMetaAttr {
+		t.Helper()
+		a, err := f.e.SetAttr(f.ctx, ref, r)
+		if err != nil {
+			t.Fatalf("SetAttr %+v: %v", r, err)
+		}
+		return a
+	}
+	if a := set(EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrSize, Mode: 0o444, Size: 4}); a.Size != 4 || a.Mode.Perm() != 0o444 {
+		t.Fatalf("Mode 0444 + Size 4 = %+v", a)
+	}
+	if a := set(EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrSize, Mode: 0o2755, Size: 2}); a.Size != 2 || a.Mode.Perm() != 0o755 || a.Mode&fs.ModeSetgid == 0 {
+		t.Fatalf("Mode 02755 + Size 2 = %+v (setgid must survive the truncate)", a)
+	}
+	if a := set(EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrUid | wire.SetAttrGid, Mode: 0o2755, Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid())}); a.Mode&fs.ModeSetgid == 0 {
+		t.Fatalf("Mode 02755 + Uid + Gid = %+v (setgid must survive the chown)", a)
+	}
+	if err := os.Chmod(filepath.Join(f.root, "f"), 0); err != nil { // not even readable: the mode opens it up
+		t.Fatal(err)
+	}
+	if a := set(EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrSize, Mode: 0o644, Size: 1}); a.Size != 1 || a.Mode.Perm() != 0o644 {
+		t.Fatalf("0000 -> Mode 0644 + Size 1 = %+v", a)
+	}
+	if a := set(EngineSetAttr{Set: wire.SetAttrMode, Mode: 0o000}); a.Mode.Perm() != 0 { // chmod of an unreadable file
+		t.Fatalf("Mode 0 = %+v", a)
+	}
+	if a := set(EngineSetAttr{Set: wire.SetAttrMode, Mode: 0o600}); a.Mode.Perm() != 0o600 {
+		t.Fatalf("Mode 0600 on an unreadable file = %+v", a)
+	}
+}
+
+// A type that cannot take part of the request refuses all of it before anything changes.
+func TestFUSEEngineSetAttrRefusesByTypeBeforeMutating(t *testing.T) {
+	f := newWFFixture(t)
+	if err := os.Mkdir(filepath.Join(f.root, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	_ = syscall.Stat(filepath.Join(f.root, "d"), &st)
+	_, err := f.e.SetAttr(f.ctx, NodeRef{Ino: uint64(st.Ino), RelPath: "d"}, EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrSize, Mode: 0o700, Size: 1}) //nolint:unconvert
+	wantErr(t, "Mode + Size on a dir", err, syscall.EISDIR)
+	if m := f.mode(t, "d").Perm(); m != 0o755 {
+		t.Fatalf("the dir's mode changed to %o before the refusal", m)
+	}
+	if err := os.Symlink("d", filepath.Join(f.root, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	_ = syscall.Lstat(filepath.Join(f.root, "ln"), &st)
+	_, err = f.e.SetAttr(f.ctx, NodeRef{Ino: uint64(st.Ino), RelPath: "ln"}, EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrMtime, Mode: 0o700, Mtime: time.Unix(5, 0)}) //nolint:unconvert
+	wantErr(t, "Mode on a symlink", err, syscall.ENOTSUP)
+	if fi, _ := os.Stat(filepath.Join(f.root, "d")); fi.ModTime().Unix() == 5 {
+		t.Fatal("the symlink's target got the time")
+	}
+}
+
+// The size and the mode go through a descriptor of the checked node: a symlink or
+// another file swapped in after the check is never followed or changed.
+func TestFUSEEngineSetAttrNeverFollowsASwappedPath(t *testing.T) {
+	f := newWFFixture(t)
+	writeEngineFile(t, f.root, "victim", []byte("keep me"))
+	ino := writeEngineFile(t, f.root, "f", []byte("original"))
+	pre, full, err := f.e.statRef(f.ctx, NodeRef{Ino: ino, RelPath: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(full); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("victim", full); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []EngineSetAttr{{Set: wire.SetAttrSize, Size: 0}, {Set: wire.SetAttrMode, Mode: 0o777}} {
+		if err := applySetAttr(full, pre, r); err == nil {
+			t.Fatalf("%+v through a swapped-in symlink succeeded", r)
+		}
+	}
+	other := writeEngineFile(t, f.root, "impostor", []byte("impostor")) // another regular file, made first: no inode reuse
+	if other == pre.Ino {
+		t.Fatal("same inode")
+	}
+	if err := os.Rename(filepath.Join(f.root, "impostor"), full); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []EngineSetAttr{{Set: wire.SetAttrSize, Size: 0}, {Set: wire.SetAttrMode, Mode: 0o777}} {
+		if err := applySetAttr(full, pre, r); !errors.Is(err, syscall.ESTALE) {
+			t.Fatalf("%+v on a swapped-in file = %v, want ESTALE", r, err)
+		}
+	}
+	if got := f.read(t, "victim"); got != "keep me" || f.mode(t, "victim").Perm() != 0o644 {
+		t.Fatalf("victim = %q mode %v", got, f.mode(t, "victim"))
+	}
+	if got := f.read(t, "f"); got != "impostor" || f.mode(t, "f").Perm() != 0o644 {
+		t.Fatalf("impostor = %q mode %v", got, f.mode(t, "f"))
+	}
+}
+
+// A symlink anywhere above the last component ends the call: the mount is not left.
+func TestFUSEEngineWriteRefusesIntermediateSymlinks(t *testing.T) {
+	f := newWFFixture(t)
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(outside, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vino := writeEngineFile(t, outside, "sub/victim", []byte("keep me"))
+	if err := os.Symlink(outside, filepath.Join(f.root, "esc")); err != nil {
+		t.Fatal(err)
+	}
+	sub := NodeRef{RelPath: "esc/sub"}
+	victim := NodeRef{Ino: vino, RelPath: "esc/sub/victim"}
+	_, err := f.e.Mkdir(f.ctx, sub, "pwned", 0o755)
+	wantErr(t, "Mkdir", err, syscall.ENOTDIR)
+	_, _, err = f.e.Create(f.ctx, sub, "pwned", 0o644, 0)
+	wantErr(t, "Create", err, syscall.ENOTDIR)
+	_, err = f.e.Symlink(f.ctx, sub, "pwned", "t")
+	wantErr(t, "Symlink", err, syscall.ENOTDIR)
+	wantErr(t, "Unlink", f.e.Unlink(f.ctx, sub, "victim"), syscall.ENOTDIR)
+	wantErr(t, "Rmdir", f.e.Rmdir(f.ctx, NodeRef{RelPath: "esc"}, "sub"), syscall.ENOTDIR)
+	wantErr(t, "Rename", f.e.Rename(f.ctx, sub, "victim", NodeRef{}, "stolen", 0), syscall.ENOTDIR)
+	_, err = f.e.Link(f.ctx, victim, NodeRef{}, "hl")
+	wantErr(t, "Link source", err, syscall.ENOTDIR)
+	_, err = f.e.SetAttr(f.ctx, victim, EngineSetAttr{Set: wire.SetAttrSize, Size: 0})
+	wantErr(t, "SetAttr", err, syscall.ENOTDIR)
+	_, _, err = f.e.OpenWrite(f.ctx, victim, wire.OpenFlagWrite|wire.OpenFlagTrunc)
+	wantErr(t, "OpenWrite", err, syscall.ENOTDIR)
+	if ents, _ := os.ReadDir(filepath.Join(outside, "sub")); len(ents) != 1 {
+		t.Fatalf("a mutation reached the outside folder: %v", ents)
+	}
+	if b, _ := os.ReadFile(filepath.Join(outside, "sub/victim")); string(b) != "keep me" {
+		t.Fatalf("victim = %q", b)
+	}
+	if ents, _ := os.ReadDir(f.root); len(ents) != 1 {
+		t.Fatalf("the mount was touched: %v", ents)
+	}
+}
+
+func TestFUSEEngineCreateRefusesAFIFO(t *testing.T) {
+	f := newWFFixture(t)
+	if err := syscall.Mkfifo(filepath.Join(f.root, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, _, err := f.e.Create(f.ctx, NodeRef{}, "fifo", 0o644, 0); done <- err }()
+	select {
+	case err := <-done:
+		wantErr(t, "Create of a FIFO", err, syscall.EINVAL)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Create of a FIFO hangs")
+	}
+}
+
+// An open that wedges ends at the ctx or the timeout, and a descriptor that arrives later is closed.
+func TestFUSEEngineOpenBoundedByCtxAndTimeout(t *testing.T) {
+	f := newWFFixture(t)
+	fifo := filepath.Join(f.root, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JM_FUSE_OP_TIMEOUT_MS", "100")
+	start := time.Now()
+	if _, err := openBounded(f.ctx, fifo, os.O_RDONLY, 0); !errors.Is(err, errFUSETimeout) || time.Since(start) > 5*time.Second {
+		t.Fatalf("wedged open = %v after %v", err, time.Since(start))
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 30*time.Millisecond)
+	defer cancel()
+	if _, err := openBounded(ctx, fifo, os.O_RDONLY, 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ctx deadline = %v", err)
+	}
+	w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0) // lets the late opens finish
+	if err == nil {
+		_ = w.Close()
+	}
+	cctx, ccancel := context.WithCancel(f.ctx)
+	ccancel()
+	if _, err := openBounded(cctx, fifo, os.O_RDONLY, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ended ctx = %v", err)
+	}
+}
+
+func TestFUSEEngineWriteHandleRefusesAfterCloseAndOnLateCtx(t *testing.T) {
+	f := newWFFixture(t)
+	h, _, err := f.e.Create(f.ctx, NodeRef{}, "f", 0o644, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := lateCtx{f.ctx}
+	if _, err := h.WriteAt(late, []byte("x"), 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("WriteAt on a late ctx = %v", err)
+	}
+	if _, err := h.WriteAt(late, []byte("x"), -1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("WriteAt on a late ctx, bad offset = %v (the ctx comes first)", err)
+	}
+	if err := h.Sync(late, false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Sync on a late ctx = %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.WriteAt(f.ctx, []byte("x"), 0); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("WriteAt after Close = %v", err)
+	}
+	if _, err := h.WriteAt(f.ctx, []byte("x"), -1); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("WriteAt after Close, bad offset = %v (closed comes first)", err)
+	}
+	if err := h.Sync(f.ctx, false); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("Sync after Close = %v", err)
+	}
+	if _, err := h.Stat(f.ctx); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("Stat after Close = %v", err)
+	}
+}
+
+// Create keeps the setuid, setgid and sticky bits, as Mkdir does.
+func TestFUSEEngineCreateKeepsSpecialModeBits(t *testing.T) {
+	f := newWFFixture(t)
+	h, a, err := f.e.Create(f.ctx, NodeRef{}, "f", 0o2755, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Close()
+	if a.Mode&fs.ModeSetgid == 0 || f.mode(t, "f")&fs.ModeSetgid == 0 {
+		t.Fatalf("mode %v: setgid lost", a.Mode)
+	}
+}
+
+// A bad target never beats a closed engine or an ended ctx.
+func TestWriteEngineSymlinkChecksTheEngineBeforeTheTarget(t *testing.T) {
+	f := newWFFixture(t)
+	h := newWFixture(t, WithWritesOverDoor(true))
+	ended, cancel := context.WithCancel(f.ctx)
+	cancel()
+	for name, e := range map[string]WriteEngine{"fuse": f.e, "hybrid": h.e} {
+		_, err := e.Symlink(ended, h.dir, "l", "")
+		wantErr(t, name+": ended ctx, empty target", err, context.Canceled)
+		_, err = e.Symlink(f.ctx, h.dir, "l", "")
+		wantErr(t, name+": empty target", err, syscall.EINVAL)
+		_ = e.(interface{ Close() error }).Close()
+		_, err = e.Symlink(f.ctx, h.dir, "l", "")
+		wantErr(t, name+": closed, empty target", err, os.ErrClosed)
+	}
+}
+
+// A deadline that passed though ctx.Err() is nil dispatches nothing, anywhere.
+func TestHybridEngineWriteLateCtxDispatchesNothing(t *testing.T) {
+	f := newWFixture(t, WithWritesOverDoor(true))
+	late := lateCtx{context.Background()}
+	for op, err := range f.runAll(late, f.dir, f.file) {
+		wantErr(t, op, err, context.DeadlineExceeded)
+	}
+	h, _, err := f.e.Create(f.ctx, f.dir, "c", 0o644, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(f.cl.opCalls())
+	if _, err := h.WriteAt(late, []byte("x"), -1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("WriteAt late, bad offset = %v (the ctx comes first)", err)
+	}
+	if err := h.Sync(late, false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Sync late = %v", err)
+	}
+	if _, err := h.Stat(late); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Stat late = %v", err)
+	}
+	if got := f.cl.opCalls(); len(got) != n {
+		t.Fatalf("a late ctx reached the door: %v", got[n-1:])
+	}
+	_ = h.Close()
+	if _, err := h.WriteAt(f.ctx, []byte("x"), -1); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("WriteAt after Close, bad offset = %v (closed comes first)", err)
+	}
+}
+
+// The wire request names only what the caller asked: a masked mode, and "now" without a time.
+func TestHybridEngineSetAttrWireRequest(t *testing.T) {
+	f := newWFixture(t, WithWritesOverDoor(true))
+	last := func() wire.SetAttrRequest {
+		f.cl.mu.Lock()
+		defer f.cl.mu.Unlock()
+		return f.cl.lastSet
+	}
+	set := func(r EngineSetAttr) wire.SetAttrRequest {
+		t.Helper()
+		if _, err := f.e.SetAttr(f.ctx, f.file, r); err != nil {
+			t.Fatal(err)
+		}
+		return last()
+	}
+	mt, at := time.Unix(1_700_000_000, 7), time.Unix(1_600_000_000, 9)
+	if w := set(EngineSetAttr{Set: wire.SetAttrMode, Mode: 0o100644}); w.Mode != 0o644 {
+		t.Errorf("Mode 0100644 sent as %o", w.Mode)
+	}
+	if w := set(EngineSetAttr{Set: wire.SetAttrSize, Size: 5, Mode: 0o4755}); w.Mode != 0 || w.Size != 5 {
+		t.Errorf("a mode that was not asked for was sent: %+v", w)
+	}
+	if w := set(EngineSetAttr{Set: wire.SetAttrMtime | wire.SetAttrMtimeNow}); w.Set != wire.SetAttrMtimeNow || w.Mtime != 0 || w.Mtimensec != 0 {
+		t.Errorf("Mtime + MtimeNow (zero time) sent as %+v", w)
+	}
+	if w := set(EngineSetAttr{Set: wire.SetAttrAtime | wire.SetAttrAtimeNow | wire.SetAttrMtime, Mtime: mt}); w.Set != wire.SetAttrAtimeNow|wire.SetAttrMtime || w.Atime != 0 || w.Mtime != mt.Unix() || w.Mtimensec != 7 {
+		t.Errorf("Atime + AtimeNow, Mtime sent as %+v", w)
+	}
+	if w := set(EngineSetAttr{Set: wire.SetAttrAtime | wire.SetAttrMtime, Atime: at, Mtime: mt}); w.Set != wire.SetAttrAtime|wire.SetAttrMtime || w.Atime != at.Unix() || w.Atimensec != 9 {
+		t.Errorf("times sent as %+v", w)
+	}
+}
+
+func TestHybridEngineDoorWriteAtRefusesAnOvershoot(t *testing.T) {
+	f := newWFixture(t, WithWritesOverDoor(true))
+	h, _, err := f.e.Create(f.ctx, f.dir, "c", 0o644, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.cl.mu.Lock()
+	f.cl.over = true
+	f.cl.mu.Unlock()
+	if n, err := h.WriteAt(f.ctx, []byte("abc"), 0); n != 0 || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("WriteAt with a helper that confirms too much = %d, %v", n, err)
+	}
+}
+
+func TestHybridEngineDoorWriteCloseWaitsForASlowFlush(t *testing.T) {
+	f := newWFixture(t, WithWritesOverDoor(true))
+	h, _, err := f.e.Create(f.ctx, f.dir, "c", 0o644, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.cl.mu.Lock()
+	left := f.cl.relDL
+	f.cl.mu.Unlock()
+	if left < 25*time.Second || left > 30*time.Second {
+		t.Fatalf("Close gave the flush %v, want about 30 s", left)
 	}
 }
 
@@ -1224,6 +1632,10 @@ func TestHybridEngineWriteLiveDoor(t *testing.T) {
 	st, err := e.SetAttr(ctx, fref, EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrSize | wire.SetAttrMtime, Mode: 0o600, Size: 3, Mtime: time.Unix(1_700_000_000, 5)})
 	if err != nil || st.Mode.Perm() != 0o600 || st.Size != 3 || !st.Mtime.Equal(time.Unix(1_700_000_000, 5)) {
 		t.Fatalf("SetAttr = %+v, %v", st, err)
+	}
+	// a full st_mode and a zero time beside a "now" are accepted by the server: the engine sends only what is asked
+	if st, err := e.SetAttr(ctx, fref, EngineSetAttr{Set: wire.SetAttrMode | wire.SetAttrMtime | wire.SetAttrMtimeNow, Mode: 0o100640}); err != nil || st.Mode.Perm() != 0o640 {
+		t.Fatalf("SetAttr with st_mode bits and Mtime+MtimeNow = %+v, %v", st, err)
 	}
 	ln, err := e.Symlink(ctx, dref, "ln", "f")
 	if err != nil || ln.Mode&fs.ModeSymlink == 0 {

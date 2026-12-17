@@ -274,12 +274,15 @@ func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []by
 		return nil, err
 	}
 	if e.writesOverDoor && e.door != nil && len(msg) >= 8 {
-		cmd := binary.BigEndian.Uint32(msg[0:4])
-		payload := msg[8:]
-		if cmd >= jfsMsgReserveInodes && cmd <= jfsMsgCreateFiles && int(binary.BigEndian.Uint32(msg[4:8])) == len(payload) &&
-			len(payload) <= wire.MaxBulkControlBody-wire.ControlHeaderLen {
+		// 1104 (create files) carries file data on the bulk lane; 1101-1103 are small, on the control lane.
+		cmd, payload := binary.BigEndian.Uint32(msg[0:4]), msg[8:]
+		send, limit := hybridClient.Control, wire.MaxRequestBody-wire.ControlHeaderLen
+		if cmd == jfsMsgCreateFiles {
+			send, limit = hybridClient.ControlBulk, wire.MaxBulkControlBody-wire.ControlHeaderLen
+		}
+		if cmd >= jfsMsgReserveInodes && cmd <= jfsMsgCreateFiles && int(binary.BigEndian.Uint32(msg[4:8])) == len(payload) && len(payload) <= limit {
 			if cl := e.door.Client(); cl != nil && cl.SupportsControl() && cl.SupportsWrites() {
-				reply, err := cl.ControlBulk(ctx, cmd, payload)
+				reply, err := send(cl, ctx, cmd, payload)
 				if err == nil {
 					return reply, nil
 				}
