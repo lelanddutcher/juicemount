@@ -410,16 +410,15 @@ func onReadWithOpenTrace(ctx context.Context, w *response, userHandle Handler, t
 		if cnt > 0 && time.Since(start) >= subreadDeadline {
 			break
 		}
-		if uint64(cnt) > uint64(math.MaxInt64)-obj.Offset {
+		if uint64(cnt) >= uint64(math.MaxInt64)-obj.Offset {
+			hitEOF = true
 			break
 		}
 		subOff := int64(obj.Offset) + int64(cnt)
 		remaining := want - cnt
 		chunk := remaining
-		if subOff < math.MaxInt64 {
-			if maxSpan := math.MaxInt64 - subOff; int64(chunk) > maxSpan {
-				chunk = int(maxSpan)
-			}
+		if maxSpan := math.MaxInt64 - subOff; int64(chunk) > maxSpan {
+			chunk = int(maxSpan)
 		}
 		if chunk > subreadSize {
 			if limit := effectiveSubreadSize(fh, subOff); chunk > limit {

@@ -236,9 +236,7 @@ func TestEffectiveSubreadSize(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.adaptiveEnv != "" {
-				t.Setenv("JM_NFS_SUBREAD_ADAPTIVE", tc.adaptiveEnv)
-			}
+			t.Setenv("JM_NFS_SUBREAD_ADAPTIVE", tc.adaptiveEnv)
 			classCalls := 0
 			got := effectiveSubreadSizeWithClass(tc.fh, tc.offset, func() netprofile.LinkClass {
 				classCalls++
@@ -291,9 +289,7 @@ func TestOnReadAdaptiveSubreadSize(t *testing.T) {
 		{"killswitch-fast-and-sizer", netprofile.ClassFast, "0", func(int64) int { return mib1 }, []int{kib256, kib256, kib256, kib256}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.adaptiveEnv != "" {
-				t.Setenv("JM_NFS_SUBREAD_ADAPTIVE", tc.adaptiveEnv)
-			}
+			t.Setenv("JM_NFS_SUBREAD_ADAPTIVE", tc.adaptiveEnv)
 			forceNetClass(t, tc.class)
 			track := &subreadTrackingFile{body: body}
 			var file billy.File = track
@@ -322,6 +318,7 @@ func TestOnReadAdaptiveSubreadSize(t *testing.T) {
 }
 
 func TestOnReadAdaptiveEdgeCases(t *testing.T) {
+	t.Setenv("JM_NFS_SUBREAD_ADAPTIVE", "")
 	const (
 		kib256 = 256 * 1024
 		mib1   = 1 << 20
@@ -391,52 +388,38 @@ func TestOnReadAdaptiveEdgeCases(t *testing.T) {
 		const nearEnd = uint64(math.MaxInt64 - 1024)
 		var sizerOffsets []int64
 		track := &subreadTrackingFile{
-			custom: func(p []byte, off int64, callIdx int) (int, error) {
-				if off < 0 {
-					t.Fatalf("ReadAt received negative offset %d", off)
+			custom: func(p []byte, off int64, _ int) (int, error) {
+				if off < 0 || off > math.MaxInt64-int64(len(p)) {
+					t.Fatalf("ReadAt out-of-bounds span: off=%d len=%d", off, len(p))
 				}
-				if off < math.MaxInt64 && off > math.MaxInt64-int64(len(p)) {
-					t.Fatalf("ReadAt span overflows int64: off=%d len=%d", off, len(p))
+				for i := range p {
+					p[i] = 'Z'
 				}
-				if callIdx == 0 {
-					for i := range p {
-						p[i] = 'Z'
-					}
-					return len(p), nil
-				}
-				return 0, io.EOF
+				return len(p), nil
 			},
 		}
 		file := &subreadSizedFile{track, func(off int64) int {
 			sizerOffsets = append(sizerOffsets, off)
-			if off < 0 {
-				t.Fatalf("SubreadSize received negative offset %d", off)
-			}
 			return mib1
 		}}
 		got := execOnRead(t, file, math.MaxInt64, nearEnd, mib2)
 		if got.Count != 1024 || got.EOF != 1 || !bytes.Equal(got.Data, bytes.Repeat([]byte{'Z'}, 1024)) {
 			t.Fatalf("near-maxint64 Count=%d EOF=%d len=%d", got.Count, got.EOF, len(got.Data))
 		}
-		if len(sizerOffsets) != 1 || sizerOffsets[0] != math.MaxInt64 {
-			t.Fatalf("expected short-circuit on 1024B read and non-negative MaxInt64 probe, got sizerOffsets=%v", sizerOffsets)
+		if len(sizerOffsets) != 0 {
+			t.Fatalf("expected short-circuit below subreadSize near MaxInt64, got sizerOffsets=%v", sizerOffsets)
 		}
-		wantCalls := []readCall{
-			{math.MaxInt64 - 1024, 1024},
-			{math.MaxInt64, mib1},
-		}
-		if len(track.calls) != len(wantCalls) || track.calls[0] != wantCalls[0] || track.calls[1] != wantCalls[1] {
+		wantCalls := []readCall{{math.MaxInt64 - 1024, 1024}}
+		if len(track.calls) != 1 || track.calls[0] != wantCalls[0] {
 			t.Fatalf("calls=%+v, want %+v", track.calls, wantCalls)
 		}
 	})
 
-	t.Run("offset-exact-maxint64-single-probe-eof", func(t *testing.T) {
+	t.Run("offset-exact-maxint64-eof", func(t *testing.T) {
 		forceNetClass(t, netprofile.ClassFast)
 		track := &subreadTrackingFile{
 			custom: func(p []byte, off int64, _ int) (int, error) {
-				if off != math.MaxInt64 {
-					t.Fatalf("ReadAt off=%d, want math.MaxInt64", off)
-				}
+				t.Fatalf("unexpected ReadAt at off=%d len=%d", off, len(p))
 				return 0, io.EOF
 			},
 		}
@@ -444,8 +427,47 @@ func TestOnReadAdaptiveEdgeCases(t *testing.T) {
 		if got.Count != 0 || got.EOF != 1 {
 			t.Fatalf("exact MaxInt64 Count=%d EOF=%d", got.Count, got.EOF)
 		}
-		if len(track.calls) != 1 || track.calls[0] != (readCall{math.MaxInt64, mib1}) {
-			t.Fatalf("calls=%+v", track.calls)
+		if len(track.calls) != 0 {
+			t.Fatalf("calls=%+v, want 0 calls", track.calls)
+		}
+	})
+
+	t.Run("offset-maxint64-minus-1", func(t *testing.T) {
+		forceNetClass(t, netprofile.ClassFast)
+		for _, tc := range []struct {
+			name    string
+			retN    int
+			wantEOF uint32
+		}{
+			{"reads-final-byte-sets-eof", 1, 1},
+			{"zero-short-read-no-eof", 0, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				track := &subreadTrackingFile{
+					custom: func(p []byte, off int64, _ int) (int, error) {
+						if off < 0 || off > math.MaxInt64-int64(len(p)) {
+							t.Fatalf("ReadAt out-of-bounds span: off=%d len=%d", off, len(p))
+						}
+						if off != math.MaxInt64-1 || len(p) != 1 {
+							t.Fatalf("got off=%d len=%d, want off=%d len=1", off, len(p), math.MaxInt64-1)
+						}
+						if tc.retN == 1 {
+							p[0] = 'X'
+						}
+						return tc.retN, nil
+					},
+				}
+				got := execOnRead(t, track, math.MaxInt64, math.MaxInt64-1, mib1)
+				if got.Count != uint32(tc.retN) || got.EOF != tc.wantEOF {
+					t.Fatalf("Count=%d EOF=%d, want Count=%d EOF=%d", got.Count, got.EOF, tc.retN, tc.wantEOF)
+				}
+				if tc.retN == 1 && !bytes.Equal(got.Data, []byte{'X'}) {
+					t.Fatalf("Data=%q, want X", got.Data)
+				}
+				if len(track.calls) != 1 || track.calls[0] != (readCall{math.MaxInt64 - 1, 1}) {
+					t.Fatalf("calls=%+v", track.calls)
+				}
+			})
 		}
 	})
 
@@ -455,22 +477,11 @@ func TestOnReadAdaptiveEdgeCases(t *testing.T) {
 		const nearEnd = uint64(math.MaxInt64 - span)
 		var sizerOffsets []int64
 		track := &subreadTrackingFile{
-			custom: func(p []byte, off int64, callIdx int) (int, error) {
-				if off < 0 {
-					t.Fatalf("negative offset %d", off)
-				}
-				if off < math.MaxInt64 && off > math.MaxInt64-int64(len(p)) {
+			custom: func(p []byte, off int64, _ int) (int, error) {
+				if off < 0 || off > math.MaxInt64-int64(len(p)) {
 					t.Fatalf("overflow: off=%d len=%d", off, len(p))
 				}
-				if callIdx == 0 {
-					return len(p), nil
-				}
-				if off != math.MaxInt64 {
-					t.Fatalf("callIdx=%d off=%d, want math.MaxInt64", callIdx, off)
-				}
-				// Even if a buggy handle returns 1 byte without error at MaxInt64,
-				// the loop must stop without wrapping subOff negative.
-				return 1, nil
+				return len(p), nil
 			},
 		}
 		file := &subreadSizedFile{track, func(off int64) int {
@@ -481,13 +492,13 @@ func TestOnReadAdaptiveEdgeCases(t *testing.T) {
 			return mib1
 		}}
 		got := execOnRead(t, file, math.MaxInt64, nearEnd, mib2)
-		if got.Count != span+1 || got.EOF != 0 {
-			t.Fatalf("Count=%d EOF=%d, want %d and 0", got.Count, got.EOF, span+1)
+		if got.Count != span || got.EOF != 1 {
+			t.Fatalf("Count=%d EOF=%d, want %d and 1", got.Count, got.EOF, span)
 		}
-		if len(sizerOffsets) != 2 || sizerOffsets[0] != math.MaxInt64-span || sizerOffsets[1] != math.MaxInt64 {
+		if len(sizerOffsets) != 1 || sizerOffsets[0] != math.MaxInt64-span {
 			t.Fatalf("sizerOffsets=%v", sizerOffsets)
 		}
-		if len(track.calls) != 2 || track.calls[0] != (readCall{math.MaxInt64 - span, span}) || track.calls[1] != (readCall{math.MaxInt64, mib1}) {
+		if len(track.calls) != 1 || track.calls[0] != (readCall{math.MaxInt64 - span, span}) {
 			t.Fatalf("calls=%+v", track.calls)
 		}
 	})
