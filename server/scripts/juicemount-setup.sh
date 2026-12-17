@@ -32,16 +32,32 @@
 #   6. Prints two lines on stdout: the Manager URL and the Manager sign-in key.
 #
 # Re-running is safe. A secret is never generated over an existing .env, and
-# data is never touched. A started install is never changed: a re-run only
-# starts what is stopped and prints the same two lines, and refuses when the
-# running services differ from their files (setup never recreates them) or
-# when options differ from the first install. Upgrading a setup-made install
-# is not supported yet. Overlays in <data>/compose/overlays/*.yml (for
-# example docker-compose.link.yml) are always applied.
+# data is never touched. A plain re-run never changes a started install: it
+# only starts what is stopped and prints the same two lines, and refuses when
+# the running services differ from their files or when options differ from the
+# first install. Pass --upgrade to upgrade an existing install with atomic
+# snapshots, 0.5.0 Redis ACL refusal, health checks, and automatic rollback.
+# Overlays in <data>/compose/overlays/*.yml (e.g. docker-compose.link.yml)
+# are always applied.
 #
 # Exit codes: 0 running; 1 refused or failed (the message says why); 2 bad
 # usage. Options: --help.
 set -euo pipefail
+
+JM_ATOMIC_LIB_LOADED=0
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  _jm_self="${BASH_SOURCE[0]}"
+  if command -v realpath >/dev/null 2>&1; then
+    _jm_self="$(realpath "$_jm_self" 2>/dev/null || printf '%s' "$_jm_self")"
+  fi
+  SCRIPT_DIR="$(cd "$(dirname "$_jm_self")" 2>/dev/null && pwd)" || SCRIPT_DIR=""
+  unset _jm_self
+  if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/lib/atomic_file.sh" ]; then
+    # shellcheck source=lib/atomic_file.sh
+    . "$SCRIPT_DIR/lib/atomic_file.sh" || exit 1
+    JM_ATOMIC_LIB_LOADED=1
+  fi
+fi
 
 REPO_SLUG="lelanddutcher/juicemount"
 RAW="https://raw.githubusercontent.com/$REPO_SLUG"
@@ -86,6 +102,7 @@ juicemount-setup: install a JuiceMount server with one command.
 Run it as root (TrueNAS: in System > Shell). Options, all optional:
   --yes             do not ask for confirmation (needed without a terminal)
   --dry-run         run every check, show the plan, change nothing
+  --upgrade         upgrade an existing install to --release (or latest)
   --pool NAME       ZFS: create <pool>/juicemount datasets on this pool
   --dir PATH        keep all data in this folder; create no dataset
   --release TAG     install release TAG (default: the latest release)
@@ -104,12 +121,17 @@ HELP
   exit 2
 }
 
-YES=0 DRY=0 POOL="" DIR="" SOURCE="" RELEASE="latest" IMAGES_ENV="" OVERRIDE="" PROJECT="juicemount" HOST=""
+YES=0 DRY=0 UPGRADE=0 POOL="" DIR="" SOURCE="" RELEASE="latest" IMAGES_ENV="" OVERRIDE="" PROJECT="juicemount" HOST=""
 IMPORTS=()
-STAGE="" LOCK="" DC=""
+STAGE="" LOCK="" DC="" SNAP_DIR="" UPGRADE_MUTATED=0
+UPGRADE_SNAP_NAMES=()
+UPGRADE_SNAP_PATHS=()
 
 cleanup() {
   [ -z "$STAGE" ] || rm -rf "$STAGE"
+  if [ "${UPGRADE_MUTATED:-0}" = "0" ] && [ -n "${SNAP_DIR:-}" ]; then
+    rm -rf "$SNAP_DIR"
+  fi
   [ -z "$LOCK" ] || rmdir "$LOCK" 2>/dev/null
   return 0
 }
@@ -133,6 +155,7 @@ parse_args() {
     case "$1" in
       --yes|-y) YES=1; shift ;;
       --dry-run) DRY=1; shift ;;
+      --upgrade) UPGRADE=1; shift ;;
       --pool|--dir|--source|--release|--images-env|--override|--import|--project|--host)
         [ $# -ge 2 ] && [ -n "$2" ] || { say "$1 needs a value"; usage; }
         case "$1" in
@@ -176,6 +199,9 @@ parse_args() {
     IMPORTS[i]="$(real "${IMPORTS[$i]}")"
     [[ "${IMPORTS[$i]}" =~ $SAFE_PATH_RE ]] || die "--import ${IMPORTS[$i]} may contain only letters, digits and . _ - /"
   done
+  if [ "${UPGRADE:-0}" = "1" ] && [ "${JM_ATOMIC_LIB_LOADED:-0}" != "1" ]; then
+    die "--upgrade requires lib/atomic_file.sh alongside juicemount-setup.sh."
+  fi
   return 0
 }
 
@@ -395,8 +421,15 @@ data_subdirs() { # compose file, prefix
 }
 
 import_lines() {
-  local p name used=" " i out=""
+  local p name used=" " i out="" existing=""
   if [ ${#IMPORTS[@]} -eq 0 ]; then
+    if [ "${UPGRADE:-0}" = "1" ] && [ -n "${CDIR:-}" ] && [ -f "$CDIR/docker-compose.yml" ]; then
+      existing="$(sed -n 's/^[[:space:]]*-[[:space:]]*\([^#[:space:]]*:\/sources\/[^[:space:]]*:ro\).*/\1/p' "$CDIR/docker-compose.yml")"
+      if [ -n "$existing" ]; then
+        printf '%s\n' "$existing"
+        return
+      fi
+    fi
     printf '%s:/sources/import:ro\n' "$ROOT/import"
     return
   fi
@@ -658,6 +691,9 @@ check_redis_acl() {
       say "WARNING: $CDIR/redis.acl has the 0.5.0 ACL, and Redis will use it at its next start (a NAS reboot counts), which will drop recent metadata. This run leaves the running Redis alone."
     fi
     say "Update it in the order of $REDIS_SAFE_ORDER: keep Redis running; copy $ROOT/redis somewhere safe; run BGREWRITEAOF and wait until INFO persistence shows aof_rewrite_scheduled:0, aof_rewrite_in_progress:0 and aof_last_bgrewrite_status:ok; only then update $CDIR/redis.acl and restart Redis."
+    if [ "${UPGRADE:-0}" = "1" ]; then
+      die "refusing --upgrade while Redis or $CDIR/redis.acl has the 0.5.0 ACL; nothing was changed."
+    fi
     return 0
   fi
   if [ "$file_old" = 1 ]; then
@@ -887,9 +923,16 @@ wait_for_manager() { # port key
       curl -sS -o /dev/null -w '%{http_code}' -m 5 -H @- "http://127.0.0.1:$1/api/overview" 2>/dev/null || true)"
     case "$code" in
       200) return 0 ;;
-      401) die "the Manager on port $1 refuses this install's key: another Manager owns the port, or .env was edited." ;;
+      401)
+        say "juicemount-setup: the Manager on port $1 refuses this install's key: another Manager owns the port, or .env was edited."
+        return 1 ;;
     esac
-    [ "$(date +%s)" -lt "$deadline" ] || { say "The Manager did not answer on port $1 in time (last HTTP status: ${code:-none})."; dc ps -a >&2 || true; dc logs --no-color --tail 30 juicemount-manager >&2 2>&1 || true; exit 1; }
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      say "The Manager did not answer on port $1 in time (last HTTP status: ${code:-none})."
+      dc ps -a >&2 || true
+      dc logs --no-color --tail 30 juicemount-manager >&2 2>&1 || true
+      return 1
+    fi
     sleep 3
   done
 }
@@ -922,7 +965,191 @@ start_and_report() {
   port="${port:-30190}"
   key="$(env_get "$CDIR/.env" JM_ADMIN_KEY)"
   say "Waiting for the Manager..."
-  wait_for_manager "$port" "$key"
+  wait_for_manager "$port" "$key" || exit 1
+  printf 'Manager URL:  http://%s:%s\n' "$HOST" "$port"
+  printf 'Sign-in key:  %s\n' "$key"
+}
+
+run_compose_direct() { # compose_dir args...
+  local d="$1" f v
+  shift
+  local -a files=(-f "$d/docker-compose.yml") keep=("PATH=$PATH" "HOME=${HOME:-/root}")
+  [ ! -f "$d/docker-compose.override.yml" ] || files+=(-f "$d/docker-compose.override.yml")
+  for f in $(LC_ALL=C ls -1 "$d/overlays" 2>/dev/null | grep -E '[.]ya?ml$' || true); do
+    files+=(-f "$d/overlays/$f")
+  done
+  for v in DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_CERT_PATH DOCKER_TLS_VERIFY XDG_RUNTIME_DIR SSH_AUTH_SOCK; do
+    [ -z "${!v:-}" ] || keep+=("$v=${!v}")
+  done
+  env -i "${keep[@]}" docker compose --project-name "$PROJECT" --project-directory "$d" --env-file "$d/.env" "${files[@]}" "$@"
+}
+
+rollback_upgrade() {
+  local rb_ok=1 i name path
+  [ -n "${SNAP_DIR:-}" ] && [ -d "$SNAP_DIR" ] || {
+    say "juicemount-setup: rollback failed; snapshot directory is missing."
+    return 1
+  }
+  for i in "${!UPGRADE_SNAP_NAMES[@]}"; do
+    name="${UPGRADE_SNAP_NAMES[$i]}"
+    path="${UPGRADE_SNAP_PATHS[$i]}"
+    if ! jm_snapshot_was_absent "$SNAP_DIR" "$name"; then
+      jm_restore_snapshot "$SNAP_DIR" "$name" "$path" || rb_ok=0
+    fi
+  done
+  if [ "$rb_ok" = "1" ]; then
+    run_compose_direct "$CDIR" up -d >&2 || rb_ok=0
+  fi
+  for i in "${!UPGRADE_SNAP_NAMES[@]}"; do
+    name="${UPGRADE_SNAP_NAMES[$i]}"
+    path="${UPGRADE_SNAP_PATHS[$i]}"
+    if jm_snapshot_was_absent "$SNAP_DIR" "$name"; then
+      jm_restore_snapshot "$SNAP_DIR" "$name" "$path" || rb_ok=0
+    fi
+  done
+  if [ "$rb_ok" = "1" ]; then
+    rm -rf -- "$SNAP_DIR" || { say "juicemount-setup: rollback succeeded, but could not remove snapshot at $SNAP_DIR"; return 1; }
+    SNAP_DIR=""
+    UPGRADE_MUTATED=0
+    say "juicemount-setup: rolled back to pre-upgrade configuration."
+    return 0
+  fi
+  say "juicemount-setup: rollback failed; pre-upgrade snapshot preserved at: $SNAP_DIR"
+  return 1
+}
+
+upgrade_install() {
+  [ -f "$CDIR/.env" ] && [ -f "$CDIR/docker-compose.yml" ] ||
+    die "$ROOT has no existing install ($CDIR/.env and $CDIR/docker-compose.yml are required for --upgrade); nothing was changed."
+  check_env "$CDIR/.env"
+  check_redis_acl
+  stage_release
+  stage_files
+  local subs sub s P mode sig port key cur_rel
+  subs="$(data_subdirs "$STAGE/src/docker-compose.yml" "$COMPOSE_DATA_PREFIX")"
+  [ -n "$subs" ] || die "docker-compose.yml mounts no data folder."
+
+  P="$STAGE/compose"
+  mkdir -p "$P/minio" "$P/overlays"
+  render_compose "$STAGE/src/docker-compose.yml" "$P/docker-compose.yml"
+  for s in "${SUPPORT_FILES[@]}"; do
+    [ "$s" = docker-compose.yml ] && continue
+    [ "$s" = redis.acl ] && continue
+    cp "$STAGE/src/$s" "$P/$s"
+  done
+  [ ! -f "$CDIR/redis.acl" ] || cp "$CDIR/redis.acl" "$P/redis.acl"
+  [ ! -f "$CDIR/redis.conf" ] || cp "$CDIR/redis.conf" "$P/redis.conf"
+  if [ -n "$OVERRIDE" ]; then cp "$OVERRIDE" "$P/docker-compose.override.yml"
+  elif [ -f "$CDIR/docker-compose.override.yml" ]; then cp "$CDIR/docker-compose.override.yml" "$P/"; fi
+  [ ! -d "$CDIR/overlays" ] || cp -R "$CDIR/overlays/." "$P/overlays/"
+  write_check_env "$P/.env" "$CDIR/.env"
+  DC="$P/jm-compose"
+  write_wrapper "$DC" "$P"
+  validate_compose "$ROOT"
+  check_tcp_congestion
+  check_no_other_juicemount
+  [ -n "$(project_containers)" ] || check_ports_free
+
+  cur_rel="$(env_get "$CDIR/.env" JM_SETUP_RELEASE)"
+  say ""
+  say "JuiceMount upgrade"
+  say "  Install:   $ROOT (project $PROJECT)"
+  say "  Release:   ${cur_rel:-unknown} -> $RELEASE_NAME (commit $COMMIT)"
+  [ -z "$OVERRIDE" ] || say "  Override:  $OVERRIDE"
+  say "  Manager:   http://$HOST:30190"
+  say ""
+  [ "$DRY" = 0 ] || { say "Dry run: every check passed; nothing was changed."; exit 0; }
+  confirm
+  take_lock
+  [ -z "$cur_rel" ] || secure_root fix
+
+  SNAP_DIR="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/juicemount-upgrade-snap.XXXXXX")" ||
+    die "could not create snapshot directory; nothing was changed."
+  chmod 00700 -- "$SNAP_DIR" || die "could not secure snapshot directory; nothing was changed."
+
+  UPGRADE_SNAP_NAMES=(dot_env docker-compose.yml jm-compose)
+  UPGRADE_SNAP_PATHS=("$CDIR/.env" "$CDIR/docker-compose.yml" "$CDIR/jm-compose")
+  if [ -n "$OVERRIDE" ]; then
+    UPGRADE_SNAP_NAMES+=(docker-compose.override.yml)
+    UPGRADE_SNAP_PATHS+=("$CDIR/docker-compose.override.yml")
+  fi
+  for s in "${SUPPORT_FILES[@]}"; do
+    case "$s" in minio/*)
+      UPGRADE_SNAP_NAMES+=("minio__${s#minio/}")
+      UPGRADE_SNAP_PATHS+=("$CDIR/$s") ;;
+    esac
+  done
+
+  local i
+  for i in "${!UPGRADE_SNAP_NAMES[@]}"; do
+    jm_snapshot_file "$SNAP_DIR" "${UPGRADE_SNAP_NAMES[$i]}" "${UPGRADE_SNAP_PATHS[$i]}" ||
+      die "could not snapshot ${UPGRADE_SNAP_PATHS[$i]}; nothing was changed."
+  done
+  UPGRADE_MUTATED=1
+
+  for sub in $subs; do
+    if [ ! -d "$ROOT/$sub" ]; then
+      mkdir -p "$ROOT/$sub" || { rollback_upgrade || true; return 1; }
+    fi
+  done
+  if [ ! -d "$CDIR/minio" ]; then
+    mkdir -p "$CDIR/minio" || { rollback_upgrade || true; return 1; }
+  fi
+
+  jm_write_file_atomic "$CDIR/docker-compose.yml" 0644 "$P/docker-compose.yml" || { rollback_upgrade || true; return 1; }
+  if [ -n "$OVERRIDE" ]; then
+    jm_write_file_atomic "$CDIR/docker-compose.override.yml" 0644 "$OVERRIDE" || { rollback_upgrade || true; return 1; }
+  fi
+  for s in "${SUPPORT_FILES[@]}"; do
+    case "$s" in minio/*)
+      mode=0644
+      case "$s" in *.sh) mode=0755 ;; esac
+      jm_write_file_atomic "$CDIR/$s" "$mode" "$P/$s" || { rollback_upgrade || true; return 1; } ;;
+    esac
+  done
+
+  write_wrapper "$STAGE/jm-compose.real" "$CDIR" || { rollback_upgrade || true; return 1; }
+  jm_write_file_atomic "$CDIR/jm-compose" 0755 "$STAGE/jm-compose.real" || { rollback_upgrade || true; return 1; }
+  DC="$CDIR/jm-compose"
+
+  if no_content_options && [ -n "$(env_get "$CDIR/.env" JM_SETUP_OPTIONS)" ]; then
+    sig="$(env_get "$CDIR/.env" JM_SETUP_OPTIONS)"
+  else
+    sig="$(options_signature)"
+  fi
+  jm_update_env_key_atomic "$CDIR/.env" JM_SETUP_RELEASE "$RELEASE_NAME" || { rollback_upgrade || true; return 1; }
+  jm_update_env_key_atomic "$CDIR/.env" JM_SETUP_COMMIT "$COMMIT" || { rollback_upgrade || true; return 1; }
+  jm_update_env_key_atomic "$CDIR/.env" JM_SETUP_OPTIONS "$sig" || { rollback_upgrade || true; return 1; }
+  jm_update_env_key_atomic "$CDIR/.env" JM_SETUP_COMPOSE_VERSION "$(compose_version)" || { rollback_upgrade || true; return 1; }
+  local k v
+  for k in "${DIGESTS[@]}"; do
+    v="DIG_$k"
+    jm_update_env_key_atomic "$CDIR/.env" "$k" "${!v}" || { rollback_upgrade || true; return 1; }
+  done
+
+  say "Downloading images..."
+  run_compose_direct "$CDIR" pull --quiet || { say "juicemount-setup: could not download an image; rolling back."; rollback_upgrade || true; return 1; }
+  say "Upgrading JuiceMount..."
+  if ! run_compose_direct "$CDIR" up -d >&2; then
+    explain_failure
+    say "juicemount-setup: upgrade failed during startup; rolling back."
+    rollback_upgrade || true
+    return 1
+  fi
+
+  port="$(run_compose_direct "$CDIR" port juicemount-manager 8080 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | sed -n 1p)"
+  port="${port:-30190}"
+  key="$(env_get "$CDIR/.env" JM_ADMIN_KEY)"
+  say "Waiting for the Manager..."
+  if ! wait_for_manager "$port" "$key"; then
+    say "juicemount-setup: Manager health check failed after upgrade; rolling back."
+    rollback_upgrade || true
+    return 1
+  fi
+
+  UPGRADE_MUTATED=0
+  rm -rf -- "$SNAP_DIR" || true
+  SNAP_DIR=""
   printf 'Manager URL:  http://%s:%s\n' "$HOST" "$port"
   printf 'Sign-in key:  %s\n' "$key"
 }
@@ -941,6 +1168,11 @@ main() {
   STAGE="$(mktemp -d)"
   check_zfs_state
 
+  if [ "${UPGRADE:-0}" = "1" ]; then
+    upgrade_install
+    return
+  fi
+
   local installed=0 started=0 sub subs datasets="" created="" s P
   [ -f "$CDIR/.env" ] && installed=1
   if [ "$installed" = 1 ]; then
@@ -957,7 +1189,7 @@ main() {
     # A started install is never changed, and never upgraded.
     if { [ "$RELEASE" != latest ] && [ "$RELEASE" != "v$(env_get "$CDIR/.env" JM_SETUP_RELEASE)" ]; } ||
        { ! no_content_options && [ "$(options_signature)" != "$(env_get "$CDIR/.env" JM_SETUP_OPTIONS)" ]; }; then
-      die "$ROOT is a started install. juicemount-setup never changes it, and upgrading a setup-made install is not supported yet. Run it again with no options, or with exactly the options of the first install; nothing was changed."
+      die "$ROOT is a started install. juicemount-setup never changes it on a plain re-run (upgrading a setup-made install is not supported yet without --upgrade). Pass --upgrade to upgrade, or run it again with no options, or with exactly the options of the first install; nothing was changed."
     fi
     DC="$CDIR/jm-compose"
     if [ ! -x "$DC" ]; then DC="$STAGE/jm-compose"; write_wrapper "$DC" "$CDIR"; fi

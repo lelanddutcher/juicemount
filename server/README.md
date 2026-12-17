@@ -321,9 +321,14 @@ use the service-scoped [Compose rollout procedure](COMPOSE-ROLLOUT.md).
 It verifies the previous configuration and digest-pinned images, updates only
 Manager and farm, and restores previous images on failed verification.
 
-An install made by `juicemount-setup` is **not** covered by that script
-either: it is not a git checkout, and the script would recreate services from
-the unrendered compose. Upgrading a setup-made install is not supported yet.
+An install made by `juicemount-setup` is **not** covered by `rollout-compose.sh`:
+it is not a git checkout, and that script would recreate services from the
+unrendered compose. Instead, run `sudo bash server/scripts/juicemount-setup.sh --upgrade`
+(from a checkout with `lib/atomic_file.sh`). It runs pre-flight checks, refuses
+to proceed if running/stopped Redis or `redis.acl` still uses the 0.5.0 ACL,
+snapshots compose state before updating `.env` and `docker-compose.yml` atomically
+(preserving secrets, `redis.acl`, and `COMPOSE_PROFILES`), verifies Manager health,
+automatically rolls back on failure, and is safe to re-run.
 
 TrueNAS Apps-generated Compose projects are **not** covered by that script.
 Do not run the standalone `update-server.sh` against Compose-owned services

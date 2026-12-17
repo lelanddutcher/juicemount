@@ -158,7 +158,11 @@ case "$cmd $*" in
     [ -z "${FAKE_CONFIG_EXTRA:-}" ] || printf '%b\n' "$FAKE_CONFIG_EXTRA" ;;
   "pull --quiet") [ "${FAKE_FAIL:-}" = pull ] && { echo 'pull denied' >&2; exit 1; }; exit 0 ;;
   "up -d")
-    [ "${FAKE_FAIL:-}" = up ] && { echo 'juicefs-init did not complete successfully' >&2; exit 1; }
+    if [ "${FAKE_FAIL:-}" = up ]; then echo 'juicefs-init did not complete successfully' >&2; exit 1; fi
+    if [ "${FAKE_FAIL:-}" = up-once ] && [ ! -f "$FAKE_DIR/up-failed-once" ]; then
+      : > "$FAKE_DIR/up-failed-once"
+      echo 'juicefs-init did not complete successfully' >&2; exit 1
+    fi
     printf '%s\n' "$dir" > "$FAKE_DIR/running" ;;
   "ps -aq "*) echo "cid-${*: -1}" ;;
   "port juicemount-manager 8080") echo 0.0.0.0:30190 ;;
@@ -723,5 +727,191 @@ for cut in 2 4 8; do
   [ "$rc" != 0 ] && [ ! -s "$FAKE_LOG" ] || fail "a download cut by $cut bytes runs nothing"
 done
 ok "piped --help prints the options; a truncated download runs nothing"
+
+# 21. --upgrade refuses missing/fresh install and missing lib/atomic_file.sh.
+reset
+: > "$FAKE_LOG"
+run_plain --upgrade --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q 'no existing install' "$WORK/err" && nothing_written "$D" || fail "--upgrade on empty dir refused"
+mkdir -p "$D/compose"; touch "$D/compose/.env"
+run_plain --upgrade --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q 'no existing install' "$WORK/err" && [ ! -e "$D/compose/docker-compose.yml" ] || fail "--upgrade without docker-compose.yml refused"
+mkdir -p "$WORK/standalone"
+cp "$SCRIPT" "$WORK/standalone/juicemount-setup.sh"
+set +e
+PATH="$PLAIN:$PATH" setsid bash "$WORK/standalone/juicemount-setup.sh" --host nas.example --upgrade --yes --dir "$D" > "$WORK/out" 2> "$WORK/err" < /dev/null
+rc=$?
+set -e
+[ "$rc" = 1 ] && grep -q 'requires lib/atomic_file.sh' "$WORK/err" || fail "--upgrade without lib/atomic_file.sh fails closed"
+rm -rf "$WORK/standalone"
+ok "--upgrade refuses fresh/incomplete install and missing lib/atomic_file.sh"
+
+# Helper: establish a valid installed stack on release 9.9.9 in $D.
+setup_v999() {
+  reset
+  mkdir -p "$WORK/src-import"
+  run_plain --yes --dir "$D" --import "$WORK/src-import"
+  [ "$rc" = 0 ] || fail "setup_v999 failed (rc=$rc)"
+  printf 'TZ=America/Chicago\n' >> "$D/compose/.env"
+  chmod 0600 "$D/compose/.env"
+}
+
+# 22. --upgrade refuses 0.5.0 Redis ACL (running, stopped, and on-disk); plain re-run still warns.
+setup_v999
+OLD_ACL='user default off resetpass resetkeys resetchannels -@all'
+NEW_ACL='user default off resetpass resetkeys resetchannels ~* &* +@all'
+write_release e b 9.9.10
+sed -i "s/sha256:$(hex64 a)/sha256:$(hex64 e)/" "$FAKE_DIR/release-manifest.json"
+(cd "$FAKE_DIR" && sha256sum release-manifest.json server-images.env > SHA256SUMS)
+pre_sum="$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)"
+: > "$FAKE_LOG"
+FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$OLD_ACL" run_plain --upgrade --yes --dir "$D" --release v9.9.10
+[ "$rc" = 1 ] && grep -q 'refusing --upgrade' "$WORK/err" && grep -q 'BGREWRITEAOF' "$WORK/err" &&
+  ! grep -q ' up -d' "$FAKE_LOG" && [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)" = "$pre_sum" ] || fail "--upgrade with running 0.5.0 Redis ACL refused"
+: > "$FAKE_LOG"
+FAKE_REDIS_RUNNING=false FAKE_RENDERED_ACL="$OLD_ACL" run_plain --upgrade --yes --dir "$D" --release v9.9.10
+[ "$rc" = 1 ] && ! grep -q ' up -d' "$FAKE_LOG" && [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)" = "$pre_sum" ] || fail "--upgrade with stopped 0.5.0 Redis ACL refused"
+# Plain re-run when running Redis has 0.5.0 ACL still warns and exits 0.
+FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$OLD_ACL" run_plain --dir "$D"
+[ "$rc" = 0 ] && grep -q 'WARNING: Redis is running with the 0.5.0 ACL' "$WORK/err" || fail "plain re-run with running 0.5.0 ACL still warns and exits 0"
+# On-disk redis.acl with 0.5.0 ACL while running Redis has fixed ACL.
+cp "$D/compose/redis.acl" "$WORK/acl.good"
+sed -i "s/^user default .*/$OLD_ACL/" "$D/compose/redis.acl"
+disk_acl_sum="$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)"
+: > "$FAKE_LOG"
+FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$NEW_ACL" run_plain --upgrade --yes --dir "$D" --release v9.9.10
+[ "$rc" = 1 ] && grep -q 'refusing --upgrade' "$WORK/err" && ! grep -q ' up -d' "$FAKE_LOG" &&
+  [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)" = "$disk_acl_sum" ] || fail "--upgrade with on-disk 0.5.0 redis.acl refused"
+FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$NEW_ACL" run_plain --dir "$D"
+[ "$rc" = 0 ] && grep -q 'WARNING: .*redis.acl has the 0.5.0 ACL' "$WORK/err" || fail "plain re-run with on-disk 0.5.0 ACL still warns and exits 0"
+cp "$WORK/acl.good" "$D/compose/redis.acl"
+ok "--upgrade refuses 0.5.0 Redis ACL (running, stopped, and on-disk) before mutation; plain re-run still warns"
+
+# 23. Happy-path --upgrade (plus --dry-run) updates atomically and preserves secrets, redis.acl, COMPOSE_PROFILES, TZ, and imports.
+setup_v999
+key_before="$(envval "$D/compose/.env" JM_ADMIN_KEY)"
+secrets_before="$(secrets_of "$D/compose/.env")"
+printf '# custom-acl-marker\n' >> "$D/compose/redis.acl"
+acl_sum_before="$(sha256sum < "$D/compose/redis.acl")"
+cp "$SERVER/docker-compose.link.yml" "$D/compose/overlays/docker-compose.link.yml"
+write_release e b 9.9.10
+sed -i "s/sha256:$(hex64 a)/sha256:$(hex64 e)/" "$FAKE_DIR/release-manifest.json"
+(cd "$FAKE_DIR" && sha256sum release-manifest.json server-images.env > SHA256SUMS)
+pre_all_sum="$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)"
+: > "$FAKE_LOG"
+run_plain --upgrade --dry-run --dir "$D" --release v9.9.10
+[ "$rc" = 0 ] && grep -q 'Dry run: every check passed; nothing was changed' "$WORK/err" &&
+  [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)" = "$pre_all_sum" ] &&
+  ! grep -q ' up -d' "$FAKE_LOG" || fail "--upgrade --dry-run writes nothing"
+: > "$FAKE_LOG"
+FAKE_COMMIT_NEW=2222222222222222222222222222222222222222
+FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$NEW_ACL" run_plain --upgrade --yes --dir "$D" --release v9.9.10
+[ "$rc" = 0 ] || fail "happy-path --upgrade exits 0 (rc=$rc)"
+[ "$(wc -l < "$WORK/out")" = 2 ] && [ "$(sed -n 's/^Sign-in key:  //p' "$WORK/out")" = "$key_before" ] || fail "upgrade prints Manager URL and preserved key"
+[ "$(envval "$D/compose/.env" JM_SETUP_RELEASE)" = 9.9.10 ] &&
+  [ "$(envval "$D/compose/.env" JM_MANAGER_DIGEST)" = "sha256:$(hex64 e)" ] || fail ".env release & digest updated"
+[ "$(secrets_of "$D/compose/.env")" = "$secrets_before" ] || fail "secrets preserved byte-for-byte"
+[ "$(envval "$D/compose/.env" COMPOSE_PROFILES)" = per-mac ] && [ "$(envval "$D/compose/.env" TZ)" = "America/Chicago" ] || fail "COMPOSE_PROFILES and TZ preserved"
+[ "$(stat -c %a "$D/compose/.env")" = 600 ] || fail ".env stays 0600"
+[ "$(sha256sum < "$D/compose/redis.acl")" = "$acl_sum_before" ] || fail "redis.acl never overwritten"
+grep -q -- "$WORK/src-import:/sources/src-import:ro" "$D/compose/docker-compose.yml" || fail "existing --import mount preserved"
+grep -q -- "-f $D/compose/overlays/docker-compose.link.yml up -d" "$FAKE_LOG" || fail "overlay applied during upgrade"
+ok "happy-path --upgrade updates atomically, preserves secrets, redis.acl, COMPOSE_PROFILES, TZ, and imports"
+
+# 24. Auto-rollback on up -d failure and health-check failure when jm-compose EXISTED pre-upgrade.
+setup_v999
+write_release e b 9.9.10
+sed -i "s/sha256:$(hex64 a)/sha256:$(hex64 e)/" "$FAKE_DIR/release-manifest.json"
+(cd "$FAKE_DIR" && sha256sum release-manifest.json server-images.env > SHA256SUMS)
+printf '# pre-upgrade-compose-marker\n' >> "$D/compose/docker-compose.yml"
+printf '# pre-upgrade-wrapper-marker\n' >> "$D/compose/jm-compose"
+pre_sum="$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)"
+: > "$FAKE_LOG"
+FAKE_FAIL=up-once run_plain --upgrade --yes --dir "$D" --release v9.9.10
+[ "$rc" = 1 ] && [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)" = "$pre_sum" ] &&
+  [ "$(grep -c -- ' up -d$' "$FAKE_LOG")" = 2 ] && grep -q 'rolled back to pre-upgrade configuration' "$WORK/err" || fail "auto-rollback on up -d failure"
+: > "$FAKE_LOG"
+FAKE_HTTP=503 JM_SETUP_WAIT_SECONDS=0 run_plain --upgrade --yes --dir "$D" --release v9.9.10
+[ "$rc" = 1 ] && [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)" = "$pre_sum" ] &&
+  [ "$(grep -c -- ' up -d$' "$FAKE_LOG")" = 2 ] && grep -q 'Manager health check failed after upgrade' "$WORK/err" || fail "auto-rollback on health-check failure"
+# When rollback up -d itself fails, snapshot dir is preserved and printed.
+: > "$FAKE_LOG"
+FAKE_FAIL=up run_plain --upgrade --yes --dir "$D" --release v9.9.10
+snap_kept="$(sed -n 's/.*pre-upgrade snapshot preserved at: //p' "$WORK/err" | tail -n 1)"
+[ "$rc" = 1 ] && [ -n "$snap_kept" ] && [ -d "$snap_kept" ] &&
+  [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)" = "$pre_sum" ] || fail "failed rollback leaves snapshot dir and prints path"
+rm -rf "$snap_kept"
+ok "auto-rollback on up -d and health-check failure restores exact pre-upgrade files (and preserves snapshot if rollback fails)"
+
+# 25. Auto-rollback when jm-compose was ABSENT pre-upgrade: rollback up -d succeeds without jm-compose, then removes newly created jm-compose.
+setup_v999
+write_release e b 9.9.10
+sed -i "s/sha256:$(hex64 a)/sha256:$(hex64 e)/" "$FAKE_DIR/release-manifest.json"
+(cd "$FAKE_DIR" && sha256sum release-manifest.json server-images.env > SHA256SUMS)
+rm -f "$D/compose/jm-compose"
+printf '# pre-upgrade-absent-wrapper-marker\n' >> "$D/compose/docker-compose.yml"
+pre_sum_nowrp="$(cd "$D/compose" && sha256sum .env docker-compose.yml redis.acl)"
+: > "$FAKE_LOG"
+FAKE_HTTP=503 JM_SETUP_WAIT_SECONDS=0 run_plain --upgrade --yes --dir "$D" --release v9.9.10
+[ "$rc" = 1 ] && [ ! -e "$D/compose/jm-compose" ] &&
+  [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml redis.acl)" = "$pre_sum_nowrp" ] &&
+  [ "$(grep -c -- ' up -d$' "$FAKE_LOG")" = 2 ] && grep -q 'rolled back to pre-upgrade configuration' "$WORK/err" || fail "auto-rollback with absent jm-compose (health failure)"
+: > "$FAKE_LOG"
+FAKE_FAIL=up-once run_plain --upgrade --yes --dir "$D" --release v9.9.10
+[ "$rc" = 1 ] && [ ! -e "$D/compose/jm-compose" ] &&
+  [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml redis.acl)" = "$pre_sum_nowrp" ] &&
+  [ "$(grep -c -- ' up -d$' "$FAKE_LOG")" = 2 ] || fail "auto-rollback with absent jm-compose (up failure)"
+ok "auto-rollback when jm-compose was absent pre-upgrade restores files, runs rollback up -d, and removes newly created jm-compose"
+
+# 26. Failed .env update (shadowed key, symlink .env) triggers fail-closed rollback even under `if !`.
+setup_v999
+write_release e b 9.9.10
+sed -i "s/sha256:$(hex64 a)/sha256:$(hex64 e)/" "$FAKE_DIR/release-manifest.json"
+(cd "$FAKE_DIR" && sha256sum release-manifest.json server-images.env > SHA256SUMS)
+rm -f "$D/compose/jm-compose"
+printf 'export JM_MANAGER_DIGEST=sha256:%s\n' "$(hex64 a)" >> "$D/compose/.env"
+printf '# pre-shadow-marker\n' >> "$D/compose/docker-compose.yml"
+pre_sum_shadow="$(cd "$D/compose" && sha256sum .env docker-compose.yml redis.acl)"
+save_fakes
+if ! (
+  PATH="$PLAIN:$PATH"
+  if ! bash "$SCRIPT" --host nas.example --upgrade --yes --dir "$D" --release v9.9.10 > "$WORK/out" 2> "$WORK/err" < /dev/null; then
+    exit 1
+  fi
+  exit 0
+); then
+  :
+else
+  fail "shadowed .env passed under if !"
+fi
+[ ! -e "$D/compose/jm-compose" ] &&
+  [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml redis.acl)" = "$pre_sum_shadow" ] &&
+  grep -q 'rolled back to pre-upgrade configuration' "$WORK/err" || fail "shadowed .env rollback failed"
+# Also test upgrade_install directly inside `if !` (where bash disables set -e inside the callee).
+set +e
+(
+  set -euo pipefail
+  export PATH="$PLAIN:$PATH"
+  eval "$(sed '$d' "$SCRIPT")"
+  UPGRADE=1 YES=1 DIR="$D" RELEASE=v9.9.10 HOST=nas.example
+  locate_install; CDIR="$ROOT/compose"; STAGE="$(mktemp -d)"
+  trap cleanup EXIT
+  if ! upgrade_install > "$WORK/out" 2> "$WORK/err"; then
+    exit 42
+  fi
+  exit 0
+)
+rc=$?
+set -e
+[ "$rc" = 42 ] && [ ! -e "$D/compose/jm-compose" ] &&
+  [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml redis.acl)" = "$pre_sum_shadow" ] || fail "direct if ! upgrade_install failed to roll back cleanly (rc=$rc)"
+# Symlink .env must fail closed before mutating anything.
+setup_v999
+mv "$D/compose/.env" "$WORK/real.env"
+ln -s "$WORK/real.env" "$D/compose/.env"
+pre_yml_sum="$(sha256sum < "$D/compose/docker-compose.yml")"
+run_plain --upgrade --yes --dir "$D" --release v9.9.10
+[ "$rc" = 1 ] && [ -L "$D/compose/.env" ] && [ "$(sha256sum < "$D/compose/docker-compose.yml")" = "$pre_yml_sum" ] || fail "symlink .env refused before mutation"
+ok "failed .env update (shadowed key, symlink) triggers fail-closed rollback even under if !"
 
 echo "juicemount-setup tests: $pass passed"
