@@ -2032,7 +2032,12 @@ func (h *JuiceMountHandler) prefetchChildren(dirname string) {
 var phantomConfirmMode = os.Getenv("JM_PHANTOM_CONFIRM")
 
 func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) {
-	if h == nil || (h.metaRoute() == nil && !h.engineUsesFUSE()) {
+	if h == nil {
+		return
+	}
+	// One look at the route: the checks below and the probe must agree on it.
+	me := h.metaRoute()
+	if me == nil && !h.engineUsesFUSE() {
 		return
 	}
 	// Slow-link gate (2026-07-13, cellular nav diagnosis): each confirmation
@@ -2089,11 +2094,11 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 		// makes Lstat-ENOENT meaningless — every backend file "confirms" as
 		// a phantom. Keep the entry; a future Stat reverifies once the mount
 		// is real.
-		if h.metaRoute() == nil && !pin.FUSEIdentityOK() { // the engine answers by name, not by mount
+		if me == nil && !pin.FUSEIdentityOK() { // the engine answers by name, not by mount
 			return
 		}
 
-		isNotExist, ok := h.lstatNotExistRel(metrics.FUSESrcPhantomPurge, filename, fuseStatTimeout())
+		isNotExist, ok := h.lstatNotExistWith(me, metrics.FUSESrcPhantomPurge, filename, fuseStatTimeout())
 		if ok && isNotExist {
 			// Confirm the entry is still the same phantom before deleting —
 			// a concurrent recreate/drain could have re-inserted it.
@@ -4009,7 +4014,8 @@ func (jfs *juiceFS) refreshUnmirroredDir(dirname, fusePath string) []os.FileInfo
 	}
 	// V2.3 G0: a plain-dir mountpoint (kext not loaded / mount absent) makes
 	// the readdir answer meaningless — do not scan it, do not insert from it.
-	if h.metaRoute() == nil && !pin.FUSEIdentityOK() { // the engine gates its own mount fallback
+	me := h.metaRoute()                     // the one look: the gate and the listing agree on it
+	if me == nil && !pin.FUSEIdentityOK() { // the engine gates its own mount fallback
 		return nil
 	}
 	// Batch-3 adversarial review #2 (defense in depth): never scan or mirror
@@ -4019,7 +4025,7 @@ func (jfs *juiceFS) refreshUnmirroredDir(dirname, fusePath string) []os.FileInfo
 		return nil
 	}
 
-	dirEntries, err, ok, parked := h.readDirRel(metrics.FUSESrcDirRefresh, dirname, fuseStatTimeout(), prefetchGate)
+	dirEntries, err, ok, parked := h.readDirWith(me, metrics.FUSESrcDirRefresh, dirname, fuseStatTimeout(), prefetchGate)
 	if !ok {
 		// FUSE wedged/slow — give up. The record keeps the next readdir from
 		// re-issuing this while the parked readdir still holds its slot.
@@ -4466,7 +4472,8 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 						"path", filename)
 					return nil, err
 				}
-				routed := jfs.handler.metaRoute() != nil // its Lookup is the answer, not the mount's
+				me := jfs.handler.metaRoute() // its Lookup is the answer, not the mount's
+				routed := me != nil
 				if !routed && !jfs.handler.engineUsesFUSE() {
 					// The engine does not read the mount: an Lstat of fusePath
 					// says nothing about the file.
@@ -4482,7 +4489,7 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 						"path", filename, "reason", identReason)
 					return nil, err
 				}
-				isNotExist, ok := jfs.handler.lstatNotExistRel(metrics.FUSESrcForeground, filename, 2*time.Second)
+				isNotExist, ok := jfs.handler.lstatNotExistWith(me, metrics.FUSESrcForeground, filename, 2*time.Second)
 				if !ok {
 					jmlog.Debug("open ENOENT but Lstat-verify timed out — NOT purging (FUSE degraded)",
 						"path", filename)

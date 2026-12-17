@@ -3,12 +3,14 @@ package nfs
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -128,6 +130,12 @@ func newMetaPathTree() *pagedDClient {
 	link(1, 44, "ae", "a/../../file")
 	link(1, 45, "emp", "")
 	link(1, 46, "nul", "a\x00b")
+	link(1, 47, "fdd", "file/..")
+	link(1, 48, "fdda", "file/../a/b/c")
+	link(1, 49, "tslash", "file/")
+	link(1, 50, "tdot", "file/.")
+	link(1, 51, "dslash", "a/")
+	link(1, 52, "ddot", "a/.")
 	link(10, 40, "cur", "b")
 	link(10, 41, "link", "cur/c")
 	// What a peer changed after the mirror last saw it: names rebound to new inodes.
@@ -260,13 +268,17 @@ func TestMetaPathStatFollowsSymlinks(t *testing.T) {
 	for rel, want := range map[string]error{
 		"sym":     syscall.ENOENT, // "target" does not exist: dangling
 		"loop1":   syscall.ELOOP,
-		"abs":     syscall.ENOENT, // an absolute target leaves the volume
-		"esc":     syscall.ENOENT, // so does one climbing above the root
-		"up":      syscall.ENOENT, // ../file, though /file exists
-		"upup":    syscall.ENOENT, // ..
-		"ae":      syscall.ENOENT, // a/../../file
-		"emp":     syscall.ENOENT, // an empty target
-		"nul":     syscall.ENOENT, // a NUL in the target
+		"abs":     syscall.ENOENT,  // an absolute target leaves the volume
+		"esc":     syscall.ENOENT,  // so does one climbing above the root
+		"up":      syscall.ENOENT,  // ../file, though /file exists
+		"upup":    syscall.ENOENT,  // ..
+		"ae":      syscall.ENOENT,  // a/../../file
+		"emp":     syscall.ENOENT,  // an empty target
+		"nul":     syscall.ENOENT,  // a NUL in the target
+		"fdd":     syscall.ENOTDIR, // file/..
+		"fdda":    syscall.ENOTDIR, // file/../a/b/c
+		"tslash":  syscall.ENOTDIR, // file/ names a directory
+		"tdot":    syscall.ENOTDIR, // file/.
 		"loop1/x": syscall.ELOOP,
 	} {
 		if fi, err := stat(rel); !errors.Is(err, want) || fi != nil {
@@ -281,6 +293,11 @@ func TestMetaPathStatFollowsSymlinks(t *testing.T) {
 	}
 	if fi, err := stat("dots"); err != nil || fi.Size() != 18 { // a/../a/b/c
 		t.Fatalf("Stat(dots) = %v, %v", fi, err)
+	}
+	for _, rel := range []string{"dslash", "ddot"} { // a/ and a/. are directories: fine
+		if fi, err := stat(rel); err != nil || !fi.IsDir() {
+			t.Fatalf("Stat(%s) = %v, %v", rel, fi, err)
+		}
 	}
 	// Links in the middle of a path are followed: a/cur -> b, a/link -> cur/c.
 	for _, rel := range []string{"a/link", "a/cur/c"} {
@@ -613,6 +630,36 @@ func TestMetaPathReadDirStallIsEIO(t *testing.T) {
 		"no cookie, empty name": {func(int, uint64, string) wire.ReadDirReply {
 			return wire.ReadDirReply{Entries: []wire.ReadDirEntry{ent("")}, NextOffset: 1}
 		}, 1},
+		"cookie ping-pong": {func(call int, _ uint64, _ string) wire.ReadDirReply {
+			if call == 1 {
+				return wire.ReadDirReply{Entries: []wire.ReadDirEntry{ent("a")}, NextOffset: 1, CookieVerf: 77}
+			}
+			return wire.ReadDirReply{}
+		}, 2},
+		"cookie ping-pong after an offset-only page": {func(call int, _ uint64, _ string) wire.ReadDirReply {
+			switch call {
+			case 1:
+				return wire.ReadDirReply{Entries: []wire.ReadDirEntry{ent("x")}, NextOffset: 1, CookieVerf: 77}
+			case 2:
+				return wire.ReadDirReply{NextOffset: 2} // all vanished: a real advance
+			}
+			return wire.ReadDirReply{Entries: []wire.ReadDirEntry{ent("x")}, NextOffset: 1, CookieVerf: 77}
+		}, 3},
+		"empty page wipes the resume name": {func(call int, _ uint64, _ string) wire.ReadDirReply {
+			switch call {
+			case 1:
+				return wire.ReadDirReply{Entries: []wire.ReadDirEntry{ent("z")}, NextOffset: 1}
+			case 2:
+				return wire.ReadDirReply{NextOffset: 2}
+			}
+			return wire.ReadDirReply{Entries: []wire.ReadDirEntry{ent("a")}, NextOffset: 3}
+		}, 3},
+		"name and empty page alternate": {func(call int, _ uint64, _ string) wire.ReadDirReply {
+			if call%2 == 1 {
+				return wire.ReadDirReply{Entries: []wire.ReadDirEntry{ent("z")}, NextOffset: 1}
+			}
+			return wire.ReadDirReply{NextOffset: 1}
+		}, 2},
 		"no cookie, empty page, offset stuck": {func(int, uint64, string) wire.ReadDirReply { return wire.ReadDirReply{} }, 1},
 	} {
 		f := newMetaPathFixture(t)
@@ -771,5 +818,91 @@ func TestMetaPathPhantomPurgeOnRoutedEngine(t *testing.T) {
 	}
 	if f.h.store.LookupByPath("file") == nil {
 		t.Fatal("a live file was purged")
+	}
+}
+
+// The door can drop at any moment; the mount is then asked, even for the root
+// (whose inode on the mount need not be 1) and for names the walk gave
+// the mount's own inodes.
+func TestMetaPathHybridDoorDropFallsBackToFUSE(t *testing.T) {
+	for name, derr := range map[string]error{"EOF": io.EOF, "ENOSYS": syscall.ENOSYS} {
+		h, cl, root := newHybridDoorFixture(t, WithMetaOverDoor(true))
+		if rootIno := inoOf(t, root); rootIno == directRootInode {
+			t.Skip("the temp dir has inode 1")
+		}
+		cl.mu.Lock()
+		cl.lookupErr, cl.readdirErr, cl.readlinkErr, cl.attrErr, cl.statfsErr = derr, derr, derr, derr, derr
+		cl.mu.Unlock()
+		if h.metaRoute() == nil {
+			t.Fatalf("%s: the door still claims meta", name)
+		}
+		if fi, ok := h.lstatRel(metrics.FUSESrcForeground, "file", time.Second); !ok || fi == nil || fi.Size() != 5 {
+			t.Fatalf("%s: lstat = %v %v", name, fi, ok)
+		}
+		if fi, err, ok := h.statRel(metrics.FUSESrcForeground, "file", time.Second); !ok || err != nil || fi.Size() != 5 {
+			t.Fatalf("%s: stat file = %v %v %v", name, fi, err, ok)
+		}
+		if fi, err, ok := h.statRel(metrics.FUSESrcForeground, "", time.Second); !ok || err != nil || !fi.IsDir() {
+			t.Fatalf("%s: stat root = %v %v %v", name, fi, err, ok)
+		}
+		if fi, err := h.lstatErr("sub/child"); err != nil || fi.Size() != 1 {
+			t.Fatalf("%s: lstatErr = %v %v", name, fi, err)
+		}
+		if ents, err, ok, _ := h.readDirRel(metrics.FUSESrcForeground, "", time.Second, nfsLstatGate); err != nil || !ok || len(ents) != 3 {
+			t.Fatalf("%s: readdir root = %d %v %v", name, len(ents), err, ok)
+		}
+		if ents, err, ok, _ := h.readDirRel(metrics.FUSESrcForeground, "sub", time.Second, nfsLstatGate); err != nil || !ok || len(ents) != 1 {
+			t.Fatalf("%s: readdir sub = %d %v %v", name, len(ents), err, ok)
+		}
+		if got, err := h.readlinkRel("ln"); err != nil || got != "fuse-target" {
+			t.Fatalf("%s: readlink = %q %v", name, got, err)
+		}
+	}
+}
+
+// flapDoor serves its client left more times (never, when left < 0), then none.
+type flapDoor struct {
+	*hDoor
+	left atomic.Int32
+}
+
+func (d *flapDoor) Client() hybridClient {
+	if n := d.left.Load(); n >= 0 {
+		if n == 0 {
+			return nil
+		}
+		d.left.Add(-1)
+	}
+	return d.hDoor.Client()
+}
+
+// A door that drops between the route check and the probe must not move a
+// phantom purge onto an unmounted mountpoint: the mount's own gate refuses.
+func TestMetaPathPhantomPurgeSurvivesADoorDropOnAPlainFolder(t *testing.T) {
+	forceLinkClass(t, netprofile.ClassFast)
+	root := t.TempDir() // a plain folder where the mount should be
+	pin.SetFUSEIdentityPath(root)
+	t.Cleanup(pin.ResetFUSEIdentityForTest)
+	door := &flapDoor{hDoor: &hDoor{}}
+	door.left.Store(-1)
+	door.setClient(newMetaPathTree())
+	he := newHybridEngine(NewFUSEEngine(root), door, WithMetaOverDoor(true))
+	t.Cleanup(func() { _ = he.Close() })
+	h := NewHandler(newMetaPathStore(t), root, WithEngine(he))
+	t.Cleanup(func() { h.StopHandler() })
+	if err := h.store.Insert(metadata.MakeEntry("ghost", false, 18, time.Now(), 777)); err != nil {
+		t.Fatal(err)
+	}
+	door.left.Store(1) // the route check sees the door; the probe does not
+	h.asyncConfirmPhantomPurge("ghost", filepath.Join(root, "ghost"))
+	if !pollUntil(t, 5*time.Second, func() bool {
+		h.phantomPurgeMu.Lock()
+		defer h.phantomPurgeMu.Unlock()
+		return len(h.phantomPurgeInFlight) == 0
+	}) {
+		t.Fatal("confirmation still running")
+	}
+	if h.store.LookupByPath("ghost") == nil {
+		t.Fatal("a phantom was purged on the word of a plain folder")
 	}
 }

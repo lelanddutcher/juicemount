@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -92,10 +93,16 @@ func (h *JuiceMountHandler) metaResolve(ctx context.Context, me MetaEngine, rel 
 		}
 		return strings.Join(append(names, extra...), "/")
 	}
-	todo, hops := metaSegments(path.Clean("/"+rel)), 0
+	// needDir holds the len(todo) at which the node just reached must be a
+	// directory: a symlink target that ends in "/" or "/." says so.
+	todo, hops, needDir := metaSegments(path.Clean("/"+rel)), 0, []int(nil)
 	for len(todo) > 0 {
 		seg := todo[0]
 		todo = todo[1:]
+		top := stack[len(stack)-1].a
+		if !top.Mode.IsDir() { // "file/.." is no path either
+			return EngineMetaAttr{}, NodeRef{}, syscall.ENOTDIR
+		}
 		if seg == ".." {
 			if len(stack) == 1 {
 				return EngineMetaAttr{}, NodeRef{}, syscall.ENOENT
@@ -103,15 +110,15 @@ func (h *JuiceMountHandler) metaResolve(ctx context.Context, me MetaEngine, rel 
 			stack = stack[:len(stack)-1]
 			continue
 		}
-		top := stack[len(stack)-1].a
-		if !top.Mode.IsDir() {
-			return EngineMetaAttr{}, NodeRef{}, syscall.ENOTDIR
-		}
 		a, err := me.Lookup(ctx, NodeRef{Ino: top.Ino, RelPath: stackPath()}, seg)
 		if err != nil {
 			return EngineMetaAttr{}, NodeRef{}, err
 		}
 		if a.Mode&fs.ModeSymlink == 0 || (len(todo) == 0 && !followFinal) {
+			if !a.Mode.IsDir() && slices.Contains(needDir, len(todo)) {
+				return EngineMetaAttr{}, NodeRef{}, syscall.ENOTDIR
+			}
+			needDir = slices.DeleteFunc(needDir, func(n int) bool { return n >= len(todo) }) // spent
 			stack = append(stack, node{seg, a})
 			continue
 		}
@@ -125,12 +132,16 @@ func (h *JuiceMountHandler) metaResolve(ctx context.Context, me MetaEngine, rel 
 		if target == "" || target[0] == '/' || strings.IndexByte(target, 0) >= 0 {
 			return EngineMetaAttr{}, NodeRef{}, syscall.ENOENT
 		}
+		if target == "." || strings.HasSuffix(target, "/") || strings.HasSuffix(target, "/.") {
+			needDir = append(needDir, len(todo))
+		}
 		todo = append(metaSegments(target), todo...)
 	}
 	top := stack[len(stack)-1].a
 	ref := NodeRef{Ino: top.Ino, RelPath: stackPath()}
 	if len(stack) == 1 { // the root's own attributes
 		top, err := me.Stat(ctx, ref)
+		ref.Ino = top.Ino
 		return top, ref, err
 	}
 	return top, ref, nil
@@ -176,7 +187,13 @@ func (h *JuiceMountHandler) statRel(src metrics.FUSESource, rel string, timeout 
 
 // lstatNotExistRel is lstatNotExistWithTimeout of rel.
 func (h *JuiceMountHandler) lstatNotExistRel(src metrics.FUSESource, rel string, timeout time.Duration) (isNotExist, ok bool) {
-	me := h.metaRoute()
+	return h.lstatNotExistWith(h.metaRoute(), src, rel, timeout)
+}
+
+// lstatNotExistWith runs on the engine the caller saw (me) even if the route
+// has changed since: a caller that gated on the route must not fall onto the
+// mount ungated.
+func (h *JuiceMountHandler) lstatNotExistWith(me MetaEngine, src metrics.FUSESource, rel string, timeout time.Duration) (isNotExist, ok bool) {
 	if me == nil {
 		return lstatNotExistWithTimeout(src, path.Join(h.fusePath, rel), timeout)
 	}
@@ -194,7 +211,11 @@ func (h *JuiceMountHandler) lstatErr(rel string) (os.FileInfo, error) {
 
 // readDirRel is readDirBounded of rel: the whole listing, paged through the engine.
 func (h *JuiceMountHandler) readDirRel(src metrics.FUSESource, rel string, timeout time.Duration, gate chan struct{}) ([]os.DirEntry, error, bool, <-chan struct{}) {
-	me := h.metaRoute()
+	return h.readDirWith(h.metaRoute(), src, rel, timeout, gate)
+}
+
+// readDirWith is readDirRel on the engine the caller saw (see lstatNotExistWith).
+func (h *JuiceMountHandler) readDirWith(me MetaEngine, src metrics.FUSESource, rel string, timeout time.Duration, gate chan struct{}) ([]os.DirEntry, error, bool, <-chan struct{}) {
 	if me == nil {
 		return readDirBounded(src, path.Join(h.fusePath, rel), timeout, gate)
 	}
@@ -216,12 +237,14 @@ func (h *JuiceMountHandler) metaReadDir(ctx context.Context, me MetaEngine, rel 
 		return nil, syscall.ENOTDIR
 	}
 	var (
-		out       []os.DirEntry
-		off, verf uint64
-		afterName string
+		out         []os.DirEntry
+		off, verf   uint64
+		maxOff      uint64 // the furthest offset any page reached
+		afterName   string // the furthest name any page ended on
+		resumeAfter string // what the next call sends: afterName, in a cookieless page
 	)
 	for {
-		page, err := me.ReadDir(ctx, ref, true, off, maxMetaDirEntries, verf, afterName)
+		page, err := me.ReadDir(ctx, ref, true, off, maxMetaDirEntries, verf, resumeAfter)
 		if err != nil {
 			return nil, err
 		}
@@ -236,16 +259,20 @@ func (h *JuiceMountHandler) metaReadDir(ctx context.Context, me MetaEngine, rel 
 		if n := len(page.Entries); n > 0 {
 			last = page.Entries[n-1].Name
 		}
-		progress := page.NextOffset > off
+		progress := page.NextOffset > maxOff // against the high water, so pages cannot trade places
 		if page.CookieVerf == 0 && len(page.Entries) > 0 {
 			progress = last != "" && (afterName == "" || last > afterName)
 		}
 		if !progress {
 			return nil, syscall.EIO
 		}
-		off, verf, afterName = page.NextOffset, page.CookieVerf, ""
-		if verf == 0 && last != "" { // no snapshot: resume by name
+		maxOff = max(maxOff, page.NextOffset)
+		if page.CookieVerf == 0 && last != "" {
 			afterName = last
+		}
+		off, verf, resumeAfter = page.NextOffset, page.CookieVerf, ""
+		if verf == 0 { // no snapshot: resume by name
+			resumeAfter = afterName
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
