@@ -1240,7 +1240,8 @@ func TestFUSEEngineWriteHandleRefusesAfterCloseAndOnLateCtx(t *testing.T) {
 	}
 }
 
-// Create keeps the setuid, setgid and sticky bits, as Mkdir does.
+// Create keeps the setuid, setgid and sticky bits, as Mkdir does, without
+// overwriting the mode of an already-existing file.
 func TestFUSEEngineCreateKeepsSpecialModeBits(t *testing.T) {
 	f := newWFFixture(t)
 	h, a, err := f.e.Create(f.ctx, NodeRef{}, "f", 0o2755, 0)
@@ -1250,6 +1251,15 @@ func TestFUSEEngineCreateKeepsSpecialModeBits(t *testing.T) {
 	_ = h.Close()
 	if a.Mode&fs.ModeSetgid == 0 || f.mode(t, "f")&fs.ModeSetgid == 0 {
 		t.Fatalf("mode %v: setgid lost", a.Mode)
+	}
+	writeEngineFile(t, f.root, "existing", []byte("keep"))
+	h2, a2, err := f.e.Create(f.ctx, NodeRef{}, "existing", 0o2755, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h2.Close()
+	if a2.Mode&fs.ModeSetgid != 0 || f.mode(t, "existing")&fs.ModeSetgid != 0 {
+		t.Fatalf("existing file mode %v: Create overwrote special bits", a2.Mode)
 	}
 }
 

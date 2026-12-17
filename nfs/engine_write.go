@@ -467,12 +467,38 @@ func (e *FUSEEngine) Create(ctx context.Context, parent NodeRef, name string, mo
 		return nil, EngineMetaAttr{}, err
 	}
 	flag := os.O_RDWR | os.O_CREATE
-	for bit, f := range map[uint32]int{wire.CreateFlagExcl: os.O_EXCL, wire.CreateFlagTrunc: os.O_TRUNC} {
-		if flags&bit != 0 {
-			flag |= f
+	if flags&wire.CreateFlagExcl != 0 {
+		flag |= os.O_EXCL
+	}
+	if flags&wire.CreateFlagTrunc != 0 {
+		flag |= os.O_TRUNC
+	}
+	full := filepath.Join(dir, name)
+	perm := fuseFileMode(uint32(mode & 0o7777))
+	if mode&0o7000 == 0 {
+		return e.openWrite(ctx, full, flag, perm, nil, false)
+	}
+	// macOS XNU strips S_ISUID/S_ISGID/S_ISVTX in open(O_CREAT). Try O_EXCL
+	// first so special bits are fchmod'd only onto a newly created file.
+	h, a, err := e.openWrite(ctx, full, flag|os.O_EXCL, perm, nil, false)
+	if err != nil {
+		if errors.Is(err, syscall.EEXIST) && flags&wire.CreateFlagExcl == 0 {
+			return e.openWrite(ctx, full, flag, perm, nil, false)
+		}
+		return nil, EngineMetaAttr{}, err
+	}
+	special := perm & (fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	if a.Mode&(fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky) != special {
+		fh := h.(*fuseWriteHandle)
+		if err = fuseMut(ctx, func() error { return fh.f.Chmod((a.Mode & fs.ModePerm) | special) }); err == nil {
+			a, err = fh.Stat(ctx)
+		}
+		if err != nil {
+			_ = h.Close()
+			return nil, EngineMetaAttr{}, err
 		}
 	}
-	return e.openWrite(ctx, filepath.Join(dir, name), flag, fuseFileMode(uint32(mode&0o7777)), nil, false)
+	return h, a, nil
 }
 
 // OpenWrite never lets O_TRUNC touch a node other than ref: the open has no
