@@ -1213,7 +1213,7 @@ func (rm *ReadaheadManager) clampWindowEOFLocked(tr *readTracker, eof int64) {
 }
 
 // windowBlockCap is the manager-wide limit on windowed blocks in flight:
-//   - capped at min(pol.Workers, pol.Blocks) across all classes;
+//   - capped at pol.Workers across all classes (Fast=8, Medium=4, Slow=4);
 //   - when UsesFUSE is true (or engine is nil): also capped below the
 //     background FUSE data share and maxReadaheadWorkers;
 //   - when !engine.Caps().UsesFUSE: keeps foreground headroom below
@@ -1223,9 +1223,6 @@ func (rm *ReadaheadManager) windowBlockCap(pol netprofile.ReadaheadPolicy) int64
 		return int64(rm.windowCapOverride)
 	}
 	limit := int64(pol.Workers)
-	if pol.Blocks > 0 && int64(pol.Blocks) < limit {
-		limit = int64(pol.Blocks)
-	}
 	if eng := rm.engine(); eng != nil {
 		caps := eng.Caps()
 		if !caps.UsesFUSE {
@@ -1670,11 +1667,15 @@ func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, k
 	if rm.afterPrefetchGate != nil {
 		rm.afterPrefetchGate()
 	}
-	if !rm.prefetchAllowed() || (cancel != nil && cancel()) {
+	if !rm.prefetchAllowed() {
 		finish(windowResult{off: off, err: errPrefetchStopped})
 		return
 	}
 	if rh.directOK.Load() && rh.eng != nil && rh.eng.Caps().SupportsDirectPrefetch {
+		if cancel != nil && cancel() {
+			finish(windowResult{off: off, err: errPrefetchStopped})
+			return
+		}
 		blockLen := int64(readaheadBlockSize)
 		if knownSize > 0 {
 			if off >= knownSize {

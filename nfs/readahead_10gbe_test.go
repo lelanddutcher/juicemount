@@ -664,6 +664,9 @@ func TestReadaheadSeekGuardAndMultiShedDrain(t *testing.T) {
 				}
 				return syscall.EAGAIN
 			}
+			// Other blocks remain in flight until release4M so claimedTotal
+			// does not reach maxBlocks (16) before 8M's fast EAGAIN is handled.
+			<-release4M
 			return nil
 		}
 		pool := newReadHandlePool(eng, 0, 0)
