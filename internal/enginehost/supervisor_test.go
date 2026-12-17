@@ -35,6 +35,9 @@ func TestMain(m *testing.M) {
 	if mode := os.Getenv("JM_ENGINEHOST_FAKE"); mode != "" {
 		os.Exit(fakeHelper(mode))
 	}
+	if mode := os.Getenv("JM_ENGINEHOST_DOORMOUNT"); mode != "" {
+		os.Exit(fakeDoorMount(mode))
+	}
 	if path := os.Getenv("JM_ENGINEHOST_DIAL"); path != "" {
 		os.Exit(dialAsOther(path, os.Getenv("JM_ENGINEHOST_TOKEN")))
 	}
@@ -615,9 +618,25 @@ func TestParseLevel(t *testing.T) {
 			t.Fatalf("ParseLevel(%q) = %v, %v", in, got, err)
 		}
 	}
+	// The app's switch does not take "reads" until it wires the door.
 	for _, in := range []string{"reads", "direct", "bogus"} {
 		if got, err := ParseLevel(in); err == nil || got != LevelFUSE {
 			t.Fatalf("ParseLevel(%q) = %v, %v; want fuse and an error", in, got, err)
+		}
+	}
+	for in, want := range map[string]Level{"": LevelFUSE, "fuse": LevelFUSE, "shadow": LevelShadow, " READS ": LevelReads} {
+		if got, err := ParseLevelWithReads(in); err != nil || got != want {
+			t.Fatalf("ParseLevelWithReads(%q) = %v, %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"direct", "writes", "bogus"} {
+		if got, err := ParseLevelWithReads(in); err == nil || got != LevelFUSE {
+			t.Fatalf("ParseLevelWithReads(%q) = %v, %v; want fuse and an error", in, got, err)
+		}
+	}
+	for l, want := range map[Level]string{LevelFUSE: "fuse", LevelShadow: "shadow", LevelReads: "reads"} {
+		if l.String() != want {
+			t.Fatalf("Level(%d).String() = %q, want %q", l, l.String(), want)
 		}
 	}
 }

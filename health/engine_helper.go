@@ -1,5 +1,10 @@
 package health
 
+import (
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
+)
+
 // Engine helper (engine-direct step 1, `JM_ENGINE=shadow`): the flags and
 // environment of `juicefs jm-engine`. The supervisor lives in
 // internal/enginehost; this file only shares the juicefs child policy of
@@ -38,4 +43,33 @@ func EngineHelperArgs(redisURL, bucketOverride string) (args []string, metaPassw
 		args = append(args, "--bucket", bucketOverride)
 	}
 	return args, metaPassword
+}
+
+// prepareEngineDoor adds the engine socket's flags to the mount's arguments
+// (engine-direct step 2). With no EngineDoor it returns args untouched and a
+// nil launch: the mount is exactly what it was. A door that cannot be
+// prepared costs only the socket.
+func (fm *FUSEManager) prepareEngineDoor(args []string) ([]string, *enginehost.DoorLaunch) {
+	if fm.cfg.EngineDoor == nil {
+		return args, nil
+	}
+	launch, err := fm.cfg.EngineDoor.Prepare()
+	if err != nil {
+		jmlog.Warn("engine socket not prepared; reads stay on the mount", "error", err.Error())
+		return args, nil
+	}
+	return append(args, launch.Args()...), launch
+}
+
+// watchEngineDoorExit ends the door's launch when its mount child exits, so
+// a handshake still waiting returns at once and the door reads as not ready.
+// A nil launch (no door) starts nothing.
+func watchEngineDoorExit(launch *enginehost.DoorLaunch, waitDone <-chan struct{}) {
+	if launch == nil {
+		return
+	}
+	go func() {
+		<-waitDone
+		launch.MountExited()
+	}()
 }

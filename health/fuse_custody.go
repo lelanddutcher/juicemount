@@ -414,6 +414,10 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 	}
 	fm.stopping.Store(true)
 	fm.stopOnce.Do(func() { close(fm.stopCh) })
+	if fm.cfg.EngineDoor != nil {
+		// A stopping manager starts no mount: end the socket, let the mount carry on.
+		fm.cfg.EngineDoor.Close()
+	}
 	fm.monitorState.CompareAndSwap(0, 2)
 	if !fm.QuiesceRemountCallbacks(joinWait) {
 		return FUSEStopResult{FUSEInFlight, "remount callback still active"}

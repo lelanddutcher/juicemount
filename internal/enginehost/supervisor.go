@@ -660,6 +660,7 @@ func (s *Supervisor) launch() (*child, error) {
 	}
 	c.hello = r.hello
 	c.client = newClientWithLimits(c.sock, token, s.cfg.ClassLimits)
+	c.client.noteHello(r.hello)
 	c.client.put(wire.ClassCtl, r.conn)
 	elapsed := time.Since(launched)
 	s.mu.Lock()
