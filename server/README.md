@@ -325,10 +325,13 @@ An install made by `juicemount-setup` is **not** covered by `rollout-compose.sh`
 it is not a git checkout, and that script would recreate services from the
 unrendered compose. Instead, run `sudo bash server/scripts/juicemount-setup.sh --upgrade`
 (from a checkout with `lib/atomic_file.sh`). It runs pre-flight checks, refuses
-to proceed if running/stopped Redis or `redis.acl` still uses the 0.5.0 ACL,
-snapshots compose state before updating `.env` and `docker-compose.yml` atomically
-(preserving secrets, `redis.acl`, and `COMPOSE_PROFILES`), verifies Manager health,
-automatically rolls back on failure, and is safe to re-run.
+downgrades unless `--allow-downgrade` is passed, refuses if running/stopped
+Redis or `redis.acl` still uses the 0.5.0 ACL, pulls images first, snapshots
+under `<data>/compose/.upgrade-snap.*`, updates `.env` and `docker-compose.yml`
+atomically (preserving secrets, `redis.acl`, `redis.conf`, and `COMPOSE_PROFILES`),
+verifies Manager health, automatically rolls back config and images (not data or
+Redis metadata) on failure, and is safe to re-run (if rollback itself fails,
+restore manually from the printed `<data>/compose/.upgrade-snap.*` path first).
 
 TrueNAS Apps-generated Compose projects are **not** covered by that script.
 Do not run the standalone `update-server.sh` against Compose-owned services

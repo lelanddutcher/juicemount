@@ -234,18 +234,23 @@ sudo bash server/scripts/juicemount-setup.sh --upgrade [--release vX.Y.Z]
 ```
 
 - **Pre-flight checks:** Requires an existing `<data>/compose/.env` and
-  `docker-compose.yml`, validates the rendered compose and ports/kernel settings
-  before changing anything, and supports `--dry-run`.
+  `docker-compose.yml`, validates the rendered compose, ports, and kernel
+  settings, refuses downgrades unless `--allow-downgrade` is passed, and
+  supports `--dry-run`.
 - **0.5.0 Redis ACL refusal:** Fails closed before modifying any file or calling
   `up -d` if `redis.acl`, the running Redis, or a stopped Redis still uses the
   0.5.0 default ACL; follow CHANGELOG.md (0.5.1) first, then re-run `--upgrade`.
-- **Atomic updates and automatic rollback:** Snapshots `.env`, `docker-compose.yml`,
-  `jm-compose`, `minio/`, and any `--override` file first, preserves all user
-  secrets, `COMPOSE_PROFILES`, and `redis.acl`, and automatically rolls back to
-  the pre-upgrade stack if image pull, `up -d`, or the Manager health check fails.
-- **Safe to re-run:** Whether an upgrade succeeded or rolled back, re-running
-  `--upgrade` is idempotent. Do not use `rollout-compose.sh` or `update-server.sh`
-  on a setup-made install.
+- **Atomic updates and automatic rollback:** Pulls images first, snapshots
+  `.env`, `docker-compose.yml`, `jm-compose`, `minio/`, and any `--override`
+  file under `<data>/compose/.upgrade-snap.*`, preserves user secrets,
+  `COMPOSE_PROFILES`, `redis.acl`, and `redis.conf` untouched, and automatically
+  rolls back compose configuration and image digests (not volume data or Redis
+  metadata) if startup or the Manager health check fails.
+- **Recovery & re-runs:** After a successful upgrade or clean rollback,
+  re-running `--upgrade` is safe. If rollback itself fails, restore manually
+  from the printed `<data>/compose/.upgrade-snap.*` directory before re-running
+  `--upgrade`. Do not use `rollout-compose.sh` or `update-server.sh` on a
+  setup-made install.
 
 ### All options
 
@@ -254,6 +259,7 @@ sudo bash server/scripts/juicemount-setup.sh --upgrade [--release vX.Y.Z]
 | `--yes` | Do not ask for confirmation. |
 | `--dry-run` | Run every check and show the plan; change nothing. |
 | `--upgrade` | Upgrade an existing setup install to `--release` (or latest) with auto-rollback. |
+| `--allow-downgrade` | With `--upgrade`, allow installing an older release version. |
 | `--pool NAME` | ZFS: create the datasets on this pool. |
 | `--dir PATH` | Keep all data in this folder; create no dataset. |
 | `--release vX.Y.Z` | Install this release (compose files and image digests) instead of the latest. |

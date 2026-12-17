@@ -45,19 +45,6 @@
 set -euo pipefail
 
 JM_ATOMIC_LIB_LOADED=0
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-  _jm_self="${BASH_SOURCE[0]}"
-  if command -v realpath >/dev/null 2>&1; then
-    _jm_self="$(realpath "$_jm_self" 2>/dev/null || printf '%s' "$_jm_self")"
-  fi
-  SCRIPT_DIR="$(cd "$(dirname "$_jm_self")" 2>/dev/null && pwd)" || SCRIPT_DIR=""
-  unset _jm_self
-  if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/lib/atomic_file.sh" ]; then
-    # shellcheck source=lib/atomic_file.sh
-    . "$SCRIPT_DIR/lib/atomic_file.sh" || exit 1
-    JM_ATOMIC_LIB_LOADED=1
-  fi
-fi
 
 REPO_SLUG="lelanddutcher/juicemount"
 RAW="https://raw.githubusercontent.com/$REPO_SLUG"
@@ -103,6 +90,7 @@ Run it as root (TrueNAS: in System > Shell). Options, all optional:
   --yes             do not ask for confirmation (needed without a terminal)
   --dry-run         run every check, show the plan, change nothing
   --upgrade         upgrade an existing install to --release (or latest)
+  --allow-downgrade allow --upgrade to install an older release version
   --pool NAME       ZFS: create <pool>/juicemount datasets on this pool
   --dir PATH        keep all data in this folder; create no dataset
   --release TAG     install release TAG (default: the latest release)
@@ -121,11 +109,50 @@ HELP
   exit 2
 }
 
-YES=0 DRY=0 UPGRADE=0 POOL="" DIR="" SOURCE="" RELEASE="latest" IMAGES_ENV="" OVERRIDE="" PROJECT="juicemount" HOST=""
+YES=0 DRY=0 UPGRADE=0 ALLOW_DOWNGRADE=0 POOL="" DIR="" SOURCE="" RELEASE="latest" IMAGES_ENV="" OVERRIDE="" PROJECT="juicemount" HOST=""
 IMPORTS=()
-STAGE="" LOCK="" DC="" SNAP_DIR="" UPGRADE_MUTATED=0
+STAGE="" LOCK="" DC="" SNAP_DIR="" UPGRADE_MUTATED=0 UPGRADE_CONTAINERS_TOUCHED=0
 UPGRADE_SNAP_NAMES=()
 UPGRADE_SNAP_PATHS=()
+
+load_atomic_lib() {
+  [ "${JM_ATOMIC_LIB_LOADED:-0}" != "1" ] || return 0
+  local self="" dir="" libdir="" lib="" uid="" self_owner="" p="" mode="" owner="" dir_mode=""
+  [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ] ||
+    die "--upgrade requires lib/atomic_file.sh alongside juicemount-setup.sh."
+  self="${BASH_SOURCE[0]}"
+  if command -v realpath >/dev/null 2>&1; then
+    self="$(realpath "$self" 2>/dev/null)" || die "--upgrade cannot resolve script path for lib/atomic_file.sh."
+  fi
+  dir="$(cd "$(dirname "$self")" 2>/dev/null && pwd)" || die "--upgrade cannot resolve script directory."
+  libdir="$dir/lib"
+  lib="$libdir/atomic_file.sh"
+  [ -e "$libdir" ] && [ -d "$libdir" ] && [ ! -L "$libdir" ] ||
+    die "--upgrade requires lib/atomic_file.sh (missing or unsafe directory $libdir)."
+  [ -e "$lib" ] && [ -f "$lib" ] && [ ! -L "$lib" ] ||
+    die "--upgrade requires lib/atomic_file.sh (missing or unsafe file $lib)."
+  uid="$(id -u)"
+  self_owner="$(stat -c %u -- "$self" 2>/dev/null || stat -f %u -- "$self" 2>/dev/null)" ||
+    die "--upgrade cannot stat owner of $self."
+  dir_mode="$(stat -c %a -- "$dir" 2>/dev/null || stat -f %Lp -- "$dir" 2>/dev/null)" ||
+    die "--upgrade cannot stat $dir."
+  [[ "$dir_mode" =~ ^[0-7]{1,4}$ ]] && [ $((8#$dir_mode & 8#022)) -eq 0 ] ||
+    die "--upgrade refuses group/world-writable script directory $dir (mode $dir_mode)."
+  for p in "$libdir" "$lib"; do
+    mode="$(stat -c %a -- "$p" 2>/dev/null || stat -f %Lp -- "$p" 2>/dev/null)" ||
+      die "--upgrade cannot stat $p."
+    [[ "$mode" =~ ^[0-7]{1,4}$ ]] || die "--upgrade invalid permissions on $p."
+    [ $((8#$mode & 8#022)) -eq 0 ] ||
+      die "--upgrade refuses group/world-writable $p (mode $mode)."
+    owner="$(stat -c %u -- "$p" 2>/dev/null || stat -f %u -- "$p" 2>/dev/null)" ||
+      die "--upgrade cannot stat owner of $p."
+    [ "$owner" = 0 ] || [ "$owner" = "$self_owner" ] || { [ "$uid" != 0 ] && [ "$owner" = "$uid" ]; } ||
+      die "--upgrade refuses $p owned by untrusted uid $owner."
+  done
+  # shellcheck source=lib/atomic_file.sh
+  . "$lib" || die "--upgrade failed to load $lib."
+  JM_ATOMIC_LIB_LOADED=1
+}
 
 cleanup() {
   [ -z "$STAGE" ] || rm -rf "$STAGE"
@@ -156,6 +183,7 @@ parse_args() {
       --yes|-y) YES=1; shift ;;
       --dry-run) DRY=1; shift ;;
       --upgrade) UPGRADE=1; shift ;;
+      --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
       --pool|--dir|--source|--release|--images-env|--override|--import|--project|--host)
         [ $# -ge 2 ] && [ -n "$2" ] || { say "$1 needs a value"; usage; }
         case "$1" in
@@ -199,8 +227,11 @@ parse_args() {
     IMPORTS[i]="$(real "${IMPORTS[$i]}")"
     [[ "${IMPORTS[$i]}" =~ $SAFE_PATH_RE ]] || die "--import ${IMPORTS[$i]} may contain only letters, digits and . _ - /"
   done
-  if [ "${UPGRADE:-0}" = "1" ] && [ "${JM_ATOMIC_LIB_LOADED:-0}" != "1" ]; then
-    die "--upgrade requires lib/atomic_file.sh alongside juicemount-setup.sh."
+  if [ "${ALLOW_DOWNGRADE:-0}" = "1" ] && [ "${UPGRADE:-0}" != "1" ]; then
+    die "--allow-downgrade requires --upgrade."
+  fi
+  if [ "${UPGRADE:-0}" = "1" ]; then
+    load_atomic_lib
   fi
   return 0
 }
@@ -984,8 +1015,37 @@ run_compose_direct() { # compose_dir args...
   env -i "${keep[@]}" docker compose --project-name "$PROJECT" --project-directory "$d" --env-file "$d/.env" "${files[@]}" "$@"
 }
 
+semver_lt() { # a b -> 0 if a < b, 1 otherwise (non-semver returns 1)
+  local a="${1#v}" b="${2#v}"
+  local re='^([0-9]+)\.([0-9]+)\.([0-9]+)([.-]([A-Za-z0-9.]+))?$'
+  [[ "$a" =~ $re ]] || return 1
+  local a1="${BASH_REMATCH[1]}" a2="${BASH_REMATCH[2]}" a3="${BASH_REMATCH[3]}" a_pre="${BASH_REMATCH[5]:-}"
+  [[ "$b" =~ $re ]] || return 1
+  local b1="${BASH_REMATCH[1]}" b2="${BASH_REMATCH[2]}" b3="${BASH_REMATCH[3]}" b_pre="${BASH_REMATCH[5]:-}"
+  if [ "$((10#$a1))" -ne "$((10#$b1))" ]; then [ "$((10#$a1))" -lt "$((10#$b1))" ]; return; fi
+  if [ "$((10#$a2))" -ne "$((10#$b2))" ]; then [ "$((10#$a2))" -lt "$((10#$b2))" ]; return; fi
+  if [ "$((10#$a3))" -ne "$((10#$b3))" ]; then [ "$((10#$a3))" -lt "$((10#$b3))" ]; return; fi
+  if [ -n "$a_pre" ] && [ -z "$b_pre" ]; then return 0; fi
+  if [ -z "$a_pre" ] && [ -n "$b_pre" ]; then return 1; fi
+  if [ -n "$a_pre" ] && [ -n "$b_pre" ] && [ "$a_pre" != "$b_pre" ]; then
+    [ "$(printf '%s\n%s\n' "$a_pre" "$b_pre" | sort -V | head -n 1)" = "$a_pre" ]
+    return
+  fi
+  return 1
+}
+
+on_upgrade_signal() {
+  trap - INT TERM HUP
+  if [ "${UPGRADE_MUTATED:-0}" = "1" ]; then
+    say "juicemount-setup: interrupted during upgrade; rolling back."
+    rollback_upgrade || true
+  fi
+  exit 1
+}
+
 rollback_upgrade() {
-  local rb_ok=1 i name path
+  local rb_ok=1 i name path has_absent_wrapper=0
+  trap - INT TERM HUP
   [ -n "${SNAP_DIR:-}" ] && [ -d "$SNAP_DIR" ] || {
     say "juicemount-setup: rollback failed; snapshot directory is missing."
     return 1
@@ -995,22 +1055,23 @@ rollback_upgrade() {
     path="${UPGRADE_SNAP_PATHS[$i]}"
     if ! jm_snapshot_was_absent "$SNAP_DIR" "$name"; then
       jm_restore_snapshot "$SNAP_DIR" "$name" "$path" || rb_ok=0
-    fi
-  done
-  if [ "$rb_ok" = "1" ]; then
-    run_compose_direct "$CDIR" up -d >&2 || rb_ok=0
-  fi
-  for i in "${!UPGRADE_SNAP_NAMES[@]}"; do
-    name="${UPGRADE_SNAP_NAMES[$i]}"
-    path="${UPGRADE_SNAP_PATHS[$i]}"
-    if jm_snapshot_was_absent "$SNAP_DIR" "$name"; then
+    elif [ "$name" = "jm-compose" ]; then
+      has_absent_wrapper=1
+    else
       jm_restore_snapshot "$SNAP_DIR" "$name" "$path" || rb_ok=0
     fi
   done
+  if [ "$rb_ok" = "1" ] && [ "${UPGRADE_CONTAINERS_TOUCHED:-0}" = "1" ]; then
+    run_compose_direct "$CDIR" up -d >&2 || rb_ok=0
+  fi
+  if [ "$has_absent_wrapper" = "1" ]; then
+    jm_restore_snapshot "$SNAP_DIR" "jm-compose" "$CDIR/jm-compose" || rb_ok=0
+  fi
   if [ "$rb_ok" = "1" ]; then
     rm -rf -- "$SNAP_DIR" || { say "juicemount-setup: rollback succeeded, but could not remove snapshot at $SNAP_DIR"; return 1; }
     SNAP_DIR=""
     UPGRADE_MUTATED=0
+    UPGRADE_CONTAINERS_TOUCHED=0
     say "juicemount-setup: rolled back to pre-upgrade configuration."
     return 0
   fi
@@ -1019,13 +1080,19 @@ rollback_upgrade() {
 }
 
 upgrade_install() {
+  [ "${JM_ATOMIC_LIB_LOADED:-0}" = "1" ] || load_atomic_lib
   [ -f "$CDIR/.env" ] && [ -f "$CDIR/docker-compose.yml" ] ||
     die "$ROOT has no existing install ($CDIR/.env and $CDIR/docker-compose.yml are required for --upgrade); nothing was changed."
   check_env "$CDIR/.env"
   check_redis_acl
   stage_release
+  local cur_rel
+  cur_rel="$(env_get "$CDIR/.env" JM_SETUP_RELEASE)"
+  if [ "${ALLOW_DOWNGRADE:-0}" != "1" ] && [ -n "$cur_rel" ] && semver_lt "$RELEASE_NAME" "$cur_rel"; then
+    die "refusing downgrade from $cur_rel to $RELEASE_NAME (pass --allow-downgrade to allow it); nothing was changed."
+  fi
   stage_files
-  local subs sub s P mode sig port key cur_rel
+  local subs sub s P mode sig port key
   subs="$(data_subdirs "$STAGE/src/docker-compose.yml" "$COMPOSE_DATA_PREFIX")"
   [ -n "$subs" ] || die "docker-compose.yml mounts no data folder."
 
@@ -1050,7 +1117,6 @@ upgrade_install() {
   check_no_other_juicemount
   [ -n "$(project_containers)" ] || check_ports_free
 
-  cur_rel="$(env_get "$CDIR/.env" JM_SETUP_RELEASE)"
   say ""
   say "JuiceMount upgrade"
   say "  Install:   $ROOT (project $PROJECT)"
@@ -1063,9 +1129,14 @@ upgrade_install() {
   take_lock
   [ -z "$cur_rel" ] || secure_root fix
 
-  SNAP_DIR="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/juicemount-upgrade-snap.XXXXXX")" ||
+  say "Downloading images..."
+  run_compose_direct "$P" pull --quiet ||
+    die "could not download an image (message above); nothing was changed."
+
+  SNAP_DIR="$(umask 077 && mktemp -d "$CDIR/.upgrade-snap.XXXXXX")" ||
     die "could not create snapshot directory; nothing was changed."
-  chmod 00700 -- "$SNAP_DIR" || die "could not secure snapshot directory; nothing was changed."
+  chmod u=rwx,go=,u-s,g-s,o-t -- "$SNAP_DIR" ||
+    die "could not secure snapshot directory; nothing was changed."
 
   UPGRADE_SNAP_NAMES=(dot_env docker-compose.yml jm-compose)
   UPGRADE_SNAP_PATHS=("$CDIR/.env" "$CDIR/docker-compose.yml" "$CDIR/jm-compose")
@@ -1086,6 +1157,8 @@ upgrade_install() {
       die "could not snapshot ${UPGRADE_SNAP_PATHS[$i]}; nothing was changed."
   done
   UPGRADE_MUTATED=1
+  UPGRADE_CONTAINERS_TOUCHED=0
+  trap on_upgrade_signal INT TERM HUP
 
   for sub in $subs; do
     if [ ! -d "$ROOT/$sub" ]; then
@@ -1127,9 +1200,8 @@ upgrade_install() {
     jm_update_env_key_atomic "$CDIR/.env" "$k" "${!v}" || { rollback_upgrade || true; return 1; }
   done
 
-  say "Downloading images..."
-  run_compose_direct "$CDIR" pull --quiet || { say "juicemount-setup: could not download an image; rolling back."; rollback_upgrade || true; return 1; }
   say "Upgrading JuiceMount..."
+  UPGRADE_CONTAINERS_TOUCHED=1
   if ! run_compose_direct "$CDIR" up -d >&2; then
     explain_failure
     say "juicemount-setup: upgrade failed during startup; rolling back."
@@ -1137,7 +1209,7 @@ upgrade_install() {
     return 1
   fi
 
-  port="$(run_compose_direct "$CDIR" port juicemount-manager 8080 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | sed -n 1p)"
+  port="$({ run_compose_direct "$CDIR" port juicemount-manager 8080 2>/dev/null || true; } | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | sed -n 1p)"
   port="${port:-30190}"
   key="$(env_get "$CDIR/.env" JM_ADMIN_KEY)"
   say "Waiting for the Manager..."
@@ -1148,6 +1220,8 @@ upgrade_install() {
   fi
 
   UPGRADE_MUTATED=0
+  UPGRADE_CONTAINERS_TOUCHED=0
+  trap - INT TERM HUP
   rm -rf -- "$SNAP_DIR" || true
   SNAP_DIR=""
   printf 'Manager URL:  http://%s:%s\n' "$HOST" "$port"
@@ -1189,7 +1263,7 @@ main() {
     # A started install is never changed, and never upgraded.
     if { [ "$RELEASE" != latest ] && [ "$RELEASE" != "v$(env_get "$CDIR/.env" JM_SETUP_RELEASE)" ]; } ||
        { ! no_content_options && [ "$(options_signature)" != "$(env_get "$CDIR/.env" JM_SETUP_OPTIONS)" ]; }; then
-      die "$ROOT is a started install. juicemount-setup never changes it on a plain re-run (upgrading a setup-made install is not supported yet without --upgrade). Pass --upgrade to upgrade, or run it again with no options, or with exactly the options of the first install; nothing was changed."
+      die "$ROOT is a started install. juicemount-setup never changes it on a plain re-run; pass --upgrade to upgrade it, or run it again with no options (or with exactly the options of the first install). Nothing was changed."
     fi
     DC="$CDIR/jm-compose"
     if [ ! -x "$DC" ]; then DC="$STAGE/jm-compose"; write_wrapper "$DC" "$CDIR"; fi
