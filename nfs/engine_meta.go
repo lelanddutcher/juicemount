@@ -64,8 +64,7 @@ const maxMetaDirEntries = 4096 // most entries of one ReadDir page
 
 var fuseLstat = unix.Lstat // tests wedge it
 
-// fuseCall runs fn off the caller's goroutine, bounded by ctx and d: a wedged
-// mount cannot hang its caller (fn finishes in the background).
+// fuseCall runs fn off the caller's goroutine, bounded by ctx and d (a wedged mount cannot hang it).
 func fuseCall[T any](ctx context.Context, d time.Duration, fn func() (T, error)) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil { // an ended ctx starts no call
@@ -89,8 +88,7 @@ func fuseCall[T any](ctx context.Context, d time.Duration, fn func() (T, error))
 	}
 }
 
-// lstatMeta is one bounded lstat (a symlink is never followed) that refuses a
-// plain folder standing in for a missing mount.
+// lstatMeta is one bounded lstat (no symlink followed) behind the identity gate.
 func (e *FUSEEngine) lstatMeta(ctx context.Context, full string) (EngineMetaAttr, error) {
 	lstat := fuseLstat // read here: a call that outlives its caller must not race a test's restore
 	st, err := fuseCall(ctx, fuseStatTimeout(), func() (unix.Stat_t, error) {
@@ -150,7 +148,7 @@ func (e *FUSEEngine) statRef(ctx context.Context, ref NodeRef) (EngineMetaAttr, 
 	}
 	a, err := e.lstatMeta(ctx, full)
 	if err == nil && ref.Ino != 0 && a.Ino != ref.Ino {
-		err = syscall.ESTALE
+		return EngineMetaAttr{}, "", syscall.ESTALE
 	}
 	return a, full, err
 }
@@ -165,14 +163,17 @@ func validMetaName(name string) bool {
 }
 
 func (e *FUSEEngine) Lookup(ctx context.Context, parent NodeRef, name string) (EngineMetaAttr, error) {
-	full, err := e.metaTarget(ctx, parent)
+	err := e.live(ctx) // checks in this order: closed, synthetic inode, bad name
+	if err == nil {
+		err = checkEngineRef(parent)
+	}
+	if err == nil && name != "." && !validMetaName(name) {
+		err = syscall.EINVAL
+	}
 	if err != nil {
 		return EngineMetaAttr{}, err
 	}
-	if name != "." && !validMetaName(name) {
-		return EngineMetaAttr{}, syscall.EINVAL
-	}
-	pa, _, err := e.statRef(ctx, parent) // lstat: a symlink parent is no directory
+	pa, full, err := e.statRef(ctx, parent) // lstat: a symlink parent is no directory
 	if err != nil {
 		return EngineMetaAttr{}, err
 	}
@@ -185,10 +186,9 @@ func (e *FUSEEngine) Lookup(ctx context.Context, parent NodeRef, name string) (E
 	return e.lstatMeta(ctx, filepath.Join(full, name))
 }
 
-// ReadDir lists dir in byte order of name, so a page resumes by offset or,
-// after a concurrent change, by afterName (strictly greater). The FUSE
-// listing has no snapshot cookie: CookieVerf is 0. An entry that vanishes
-// before its lstat is skipped; every entry costs one lstat, for its inode.
+// ReadDir lists dir in byte order of name; a page resumes by offset or by afterName
+// (strictly greater). No snapshot cookie: CookieVerf is 0. Every entry costs one
+// lstat, for its inode; one that vanished meanwhile is skipped.
 func (e *FUSEEngine) ReadDir(ctx context.Context, dir NodeRef, plus bool, offset uint64, maxEntries uint32, _ uint64, afterName string) (EngineReadDirPage, error) {
 	da, full, err := e.statRef(ctx, dir)
 	if err != nil {
@@ -299,11 +299,13 @@ func wireAttrToEngineMetaAttr(a wire.Attr) EngineMetaAttr {
 		Atime: time.Unix(0, a.Atime), Ctime: time.Unix(0, a.Ctime)}
 }
 
-// metaEnd is the error that ends a failed door call: a helper answer or an
-// ended ctx. nil means a door that is down or unreachable, so the FUSE answers.
+// metaEnd: the error ending a failed door call (a helper answer, an ended ctx); nil: the FUSE answers.
 func metaEnd(ctx context.Context, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) { // a deadline can pass before ctx.Err() shows it
-		return err
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if d, ok := ctx.Deadline(); ok && time.Until(d) <= 0 { // passed, though ctx.Err() does not show it yet
+		return context.DeadlineExceeded
 	}
 	if out, done := answered(ctx, err); done {
 		return mapErr(out)
@@ -334,7 +336,7 @@ func (e *HybridEngine) Lookup(ctx context.Context, parent NodeRef, name string) 
 	if name == "." {
 		a, err := e.Stat(ctx, parent)
 		if err == nil && !a.Mode.IsDir() {
-			err = syscall.ENOTDIR
+			return EngineMetaAttr{}, syscall.ENOTDIR
 		}
 		return a, err
 	}

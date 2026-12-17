@@ -90,6 +90,9 @@ func TestFUSEEngineMetaStat(t *testing.T) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
 		}
 	}
+	if a, err := m.e.Stat(ctx, NodeRef{Ino: m.file + 1000000, RelPath: "f.txt"}); !errors.Is(err, syscall.ESTALE) || a.Ino != 0 {
+		t.Errorf("ESTALE must carry no attributes: %+v, %v", a, err)
+	}
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := m.e.Stat(cctx, NodeRef{RelPath: "f.txt"}); !errors.Is(err, context.Canceled) {
@@ -965,14 +968,14 @@ func TestHybridEngineMetaLookupDotNeedsADirectory(t *testing.T) {
 	// over the door: a regular file, then a symlink
 	for _, typ := range []uint8{1, 3} {
 		f.cl.attr.Type = typ
-		if a, err := f.h.Lookup(ctx, f.fileRef(), "."); !errors.Is(err, syscall.ENOTDIR) {
+		if a, err := f.h.Lookup(ctx, f.fileRef(), "."); !errors.Is(err, syscall.ENOTDIR) || a.Ino != 0 {
 			t.Errorf("door type %d: Lookup . = %+v, %v", typ, a, err)
 		}
 	}
 	// on the FUSE (door off)
 	g := newMFixture(t)
 	for _, ref := range []NodeRef{g.fileRef(), {Ino: g.link, RelPath: "ln"}, {RelPath: "f.txt"}} {
-		if a, err := g.h.Lookup(ctx, ref, "."); !errors.Is(err, syscall.ENOTDIR) {
+		if a, err := g.h.Lookup(ctx, ref, "."); !errors.Is(err, syscall.ENOTDIR) || a.Ino != 0 {
 			t.Errorf("FUSE %+v: Lookup . = %+v, %v", ref, a, err)
 		}
 	}
@@ -1019,3 +1022,37 @@ type countDoor struct {
 }
 
 func (d *countDoor) Client() hybridClient { d.clients.Add(1); return d.hDoor.Client() }
+
+// metaEnd reads the caller's ctx, not the error: a door timeout under a live ctx
+// is a failed door (the FUSE answers); a passed deadline ends the call whatever
+// error the door gave.
+func TestHybridEngineMetaEndReadsTheCallersCtx(t *testing.T) {
+	f := newMFixture(t, WithMetaOverDoor(true))
+	f.cl.setErr(context.DeadlineExceeded) // the door's own internal timeout
+	for op, err := range f.runAll(context.Background()) {
+		if err != nil {
+			t.Errorf("live ctx, door timeout: %s = %v, want the FUSE's answer", op, err)
+		}
+	}
+	if a, err := f.h.Stat(context.Background(), f.fileRef()); err != nil || a.Size != 5 {
+		t.Errorf("Stat = %+v, %v; want the FUSE file", a, err)
+	}
+	f.cl.setErr(io.EOF) // a transport error, but the caller's deadline has passed
+	late := lateCtx{context.Background()}
+	for op, err := range f.runAll(late) {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("late ctx, io.EOF: %s = %v, want DeadlineExceeded", op, err)
+		}
+	}
+	if err := metaEnd(late, io.EOF); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("metaEnd(late, io.EOF) = %v", err)
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := metaEnd(cctx, io.EOF); !errors.Is(err, context.Canceled) {
+		t.Errorf("metaEnd(cancelled, io.EOF) = %v", err)
+	}
+	if err := metaEnd(context.Background(), io.EOF); err != nil {
+		t.Errorf("metaEnd(live, io.EOF) = %v, want nil (fall back)", err)
+	}
+}
