@@ -2,6 +2,9 @@ package nfs
 
 import (
 	"context"
+	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -187,12 +190,13 @@ func TestReadaheadLiftsWindowCapWithoutFUSE(t *testing.T) {
 		t.Fatalf("UsesFUSE=true windowBlockCap = %d, want <= 7", got)
 	}
 
-	// UsesFUSE=false lifts windowBlockCap up to policy.Blocks (16 on ClassFast).
+	// UsesFUSE=false lifts windowBlockCap to pol.Workers (8 on ClassFast, 4 on
+	// ClassSlow), strictly above the FUSE gate cap without exceeding pol.Workers.
 	eng := &prefetchMockEngine{poolMockEngine: newPoolMockEngine()}
 	eng.caps = EngineCaps{UsesFUSE: false, SupportsDirectPrefetch: true, ReadLaneWidth: 32}
 	var inflight, peak atomic.Int32
 	gate := make(chan struct{})
-	allSixteen := make(chan struct{})
+	allEight := make(chan struct{})
 	eng.prefetchFn = func(context.Context, NodeRef, int64, int64) error {
 		cur := inflight.Add(1)
 		for {
@@ -201,11 +205,11 @@ func TestReadaheadLiftsWindowCapWithoutFUSE(t *testing.T) {
 				break
 			}
 		}
-		if cur == 16 {
+		if cur == 8 {
 			select {
-			case <-allSixteen:
+			case <-allEight:
 			default:
-				close(allSixteen)
+				close(allEight)
 			}
 		}
 		<-gate
@@ -218,8 +222,11 @@ func TestReadaheadLiftsWindowCapWithoutFUSE(t *testing.T) {
 	rm := NewReadaheadManager(t.TempDir(), nil, fastProfile(t))
 	defer rm.Stop()
 	rm.shareReads(pool)
-	if got := rm.windowBlockCap(fastPol); got != 16 {
-		t.Fatalf("UsesFUSE=false windowBlockCap = %d, want 16", got)
+	if got := rm.windowBlockCap(fastPol); got != 8 {
+		t.Fatalf("UsesFUSE=false ClassFast windowBlockCap = %d, want 8 (pol.Workers)", got)
+	}
+	if got := rm.windowBlockCap(slowProfile(t).Readahead()); got != 4 {
+		t.Fatalf("UsesFUSE=false ClassSlow windowBlockCap = %d, want 4 (pol.Workers)", got)
 	}
 
 	const inode = uint64(704)
@@ -227,10 +234,14 @@ func TestReadaheadLiftsWindowCapWithoutFUSE(t *testing.T) {
 		rm.OnReadSized(inode, int64(i)*1<<20, 1<<20, "big.mov", 128<<20)
 	}
 	select {
-	case <-allSixteen:
+	case <-allEight:
 	case <-time.After(3 * time.Second):
 		close(gate)
-		t.Fatalf("peak concurrent prefetch blocks = %d, want 16", peak.Load())
+		t.Fatalf("peak concurrent prefetch blocks = %d, want 8", peak.Load())
+	}
+	if peak.Load() > 8 {
+		close(gate)
+		t.Fatalf("peak concurrent prefetch blocks = %d, exceeded pol.Workers=8", peak.Load())
 	}
 	close(gate)
 	waitWindowIdle(t, rm, inode)
@@ -318,12 +329,313 @@ func TestReadaheadInflightBlockDedup(t *testing.T) {
 	close(release)
 	waitWindowIdle(t, rm, inode)
 
+	// L1: inflightBlocks must be empty immediately after rounds settle.
+	rm.mu.Lock()
+	remainingInflight := len(rm.inflightBlocks)
+	rm.mu.Unlock()
+	if remainingInflight != 0 {
+		t.Fatalf("inflightBlocks not cleared after completion: %d", remainingInflight)
+	}
 	if maxConc4M.Load() > 1 {
 		t.Fatalf("block 4 MiB peak concurrency = %d, want 1", maxConc4M.Load())
 	}
 	if got8M < 2 || got4M != 1 {
 		t.Fatalf("while 4 MiB was in flight: counts[4MiB]=%d (want 1) counts[8MiB]=%d (want >=2)", got4M, got8M)
 	}
+}
+
+// C1 regression: two concurrent streams saturating windowCapOverride=2 must not
+// deadlock stream 2 when admitWindowBlock returns false with inflight==0.
+func TestReadaheadNoDeadlockWhenWindowSlotsSaturated(t *testing.T) {
+	t.Setenv("JM_SERVER_READAHEAD", "")
+	resetPrefetchOfflineState(t)
+	forceDefaultClass(t, netprofile.ClassFast)
+
+	eng := &prefetchMockEngine{poolMockEngine: newPoolMockEngine()}
+	eng.caps = EngineCaps{UsesFUSE: false, SupportsDirectPrefetch: true, ReadLaneWidth: 32}
+	twoInflight := make(chan struct{})
+	release := make(chan struct{})
+	var count atomic.Int32
+	eng.prefetchFn = func(ctx context.Context, _ NodeRef, _, _ int64) error {
+		if count.Add(1) == 2 {
+			close(twoInflight)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	}
+	pool := newReadHandlePool(eng, 0, 0)
+	defer pool.Stop()
+
+	rm := NewReadaheadManager(t.TempDir(), nil, fastProfile(t))
+	rm.windowCapOverride = 2
+	rm.shareReads(pool)
+
+	// Stream 1 saturates both manager-wide window slots.
+	for i := 0; i < 3; i++ {
+		rm.OnReadSized(710, int64(i)*1<<20, 1<<20, "s1.mov", 64<<20)
+	}
+	select {
+	case <-twoInflight:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("stream 1 never saturated windowCapOverride=2")
+	}
+
+	// Stream 2 triggers while all slots are busy (inflight==0 for stream 2);
+	// its pump must exit immediately rather than deadlocking on <-done.
+	for i := 0; i < 3; i++ {
+		rm.OnReadSized(711, int64(i)*1<<20, 1<<20, "s2.mov", 64<<20)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		rm.mu.Lock()
+		tr := rm.trackers[711]
+		pumping := tr != nil && tr.pumping
+		rm.mu.Unlock()
+		if !pumping {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rm.mu.Lock()
+	stillPumping := rm.trackers[711].pumping
+	rm.mu.Unlock()
+	if stillPumping {
+		close(release)
+		t.Fatal("stream 2 deadlocked (still pumping with saturated slots)")
+	}
+
+	close(release)
+	stopped := make(chan struct{})
+	go func() {
+		rm.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("rm.Stop deadlocked with saturated window slots")
+	}
+}
+
+// C2 regression: simulated ClassBulk=2 returning EAGAIN on blocks 3..8 must roll
+// back tr.windowNext to the lowest shed offset so zero blocks are skipped.
+func TestReadaheadEAGAINShedRollsBackWindowNext(t *testing.T) {
+	t.Setenv("JM_SERVER_READAHEAD", "")
+	resetPrefetchOfflineState(t)
+	forceDefaultClass(t, netprofile.ClassFast)
+
+	eng := &prefetchMockEngine{poolMockEngine: newPoolMockEngine()}
+	eng.caps = EngineCaps{UsesFUSE: false, SupportsDirectPrefetch: true, ReadLaneWidth: 32}
+	bulkSem := make(chan struct{}, 2)
+	var rejectExtra atomic.Bool
+	rejectExtra.Store(true)
+	var mu sync.Mutex
+	succeeded := map[int64]bool{}
+	eng.prefetchFn = func(_ context.Context, _ NodeRef, off, _ int64) error {
+		if rejectExtra.Load() {
+			select {
+			case bulkSem <- struct{}{}:
+				defer func() { <-bulkSem }()
+				time.Sleep(15 * time.Millisecond)
+			default:
+				return syscall.EAGAIN
+			}
+		}
+		mu.Lock()
+		succeeded[off] = true
+		mu.Unlock()
+		return nil
+	}
+	pool := newReadHandlePool(eng, 0, 0)
+	defer pool.Stop()
+
+	rm := NewReadaheadManager(t.TempDir(), nil, fastProfile(t))
+	defer rm.Stop()
+	rm.shareReads(pool)
+
+	const inode = uint64(712)
+	const fileSize = int64(36 << 20) // blocks 4..32 MiB ahead of [0..3 MiB]
+	for i := 0; i < 3; i++ {
+		rm.OnReadSized(inode, int64(i)*1<<20, 1<<20, "bulk.mov", fileSize)
+	}
+	waitWindowIdle(t, rm, inode)
+
+	rm.mu.Lock()
+	rolledBackNext := rm.trackers[inode].windowNext
+	rm.mu.Unlock()
+	if rolledBackNext >= 36<<20 {
+		t.Fatalf("tr.windowNext = %d after EAGAIN sheds, want rollback to lowest shed offset", rolledBackNext)
+	}
+
+	// Lift bulk contention and resume sequential reads; all remaining blocks must warm.
+	rejectExtra.Store(false)
+	rm.OnReadSized(inode, 3<<20, 1<<20, "bulk.mov", fileSize)
+	waitWindowIdle(t, rm, inode)
+
+	mu.Lock()
+	defer mu.Unlock()
+	for off := int64(4 << 20); off < fileSize; off += readaheadBlockSize {
+		if !succeeded[off] {
+			t.Fatalf("block %d was permanently skipped after EAGAIN rollback (succeeded=%v)", off, succeeded)
+		}
+	}
+}
+
+type statterMockEngine struct {
+	*prefetchMockEngine
+	statCalls atomic.Int64
+	statSize  int64
+}
+
+func (e *statterMockEngine) Stat(context.Context, NodeRef) (EngineAttr, error) {
+	e.statCalls.Add(1)
+	return EngineAttr{Ino: 713, Size: e.statSize, Mode: 0o644}, nil
+}
+
+// H2 regression: direct Engine.Prefetch must NOT feed ObserveThroughput or
+// promote Medium->Fast on fast warm replies, and fileSize==0 stats once and
+// stops cleanly at EOF.
+func TestReadaheadDirectPrefetchDoesNotContaminateBandwidthAndStatsZeroSize(t *testing.T) {
+	t.Setenv("JM_SERVER_READAHEAD", "")
+	resetPrefetchOfflineState(t)
+	forceDefaultClass(t, netprofile.ClassMedium)
+
+	base := &prefetchMockEngine{poolMockEngine: newPoolMockEngine()}
+	base.caps = EngineCaps{UsesFUSE: false, SupportsDirectPrefetch: true, ReadLaneWidth: 32}
+	base.prefetchFn = func(context.Context, NodeRef, int64, int64) error {
+		time.Sleep(8 * time.Millisecond) // 4 MiB / 8 ms = 500 MiB/s if fed to ObserveThroughput!
+		return nil
+	}
+	eng := &statterMockEngine{prefetchMockEngine: base, statSize: 10 << 20}
+	pool := newReadHandlePool(eng, 0, 0)
+	defer pool.Stop()
+
+	prof := netprofile.New() // unforced ClassMedium
+	rm := NewReadaheadManager(t.TempDir(), nil, prof)
+	defer rm.Stop()
+	rm.shareReads(pool)
+
+	const inode = uint64(713)
+	// Call OnRead without fileSize (fileSize == 0).
+	for i := 0; i < 5; i++ {
+		rm.OnRead(inode, int64(i)*1<<20, 1<<20, "warm.mov")
+	}
+	waitWindowIdle(t, rm, inode)
+
+	if snap := prof.Snapshot(); snap.HaveBW || prof.Class() != netprofile.ClassMedium {
+		t.Fatalf("direct Prefetch contaminated bandwidth: snap=%+v class=%v", snap, prof.Class())
+	}
+	if sc := eng.statCalls.Load(); sc != 1 {
+		t.Fatalf("statCalls = %d, want 1", sc)
+	}
+	for _, call := range eng.snapshotCalls() {
+		if call.off >= eng.statSize {
+			t.Fatalf("prefetched past EOF (%d): %+v", eng.statSize, call)
+		}
+	}
+}
+
+// M1 regression: mid-round failover from direct-prefetch (ENOSYS) to a FUSE
+// handle must acquire the FUSE data gate (shed when full, run when free).
+func TestReadaheadDirectPrefetchFailoverAcquiresFUSEGate(t *testing.T) {
+	t.Setenv("JM_SERVER_READAHEAD", "")
+	resetPrefetchOfflineState(t)
+	forceDefaultClass(t, netprofile.ClassFast)
+	if !fuseDataGateEnabled {
+		t.Skip("FUSE data gate disabled")
+	}
+	resetFUSEDataGateCounts()
+	t.Cleanup(resetFUSEDataGateCounts)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "failover.mov")
+	if err := os.WriteFile(path, make([]byte, 8<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &prefetchMockEngine{poolMockEngine: newPoolMockEngine()}
+	eng.caps = EngineCaps{UsesFUSE: false, SupportsDirectPrefetch: true, ReadLaneWidth: 32}
+	eng.prefetchFn = func(context.Context, NodeRef, int64, int64) error {
+		return syscall.ENOSYS
+	}
+	eng.openFn = func(context.Context, NodeRef, int) (ReadHandle, EngineAttr, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, EngineAttr{}, err
+		}
+		return &fuseReadHandle{f: f, ino: 714, epoch: 1}, EngineAttr{Ino: 714, Size: 8 << 20, Mode: 0o644}, nil
+	}
+	pool := newReadHandlePool(eng, 0, 0)
+	defer pool.Stop()
+
+	rm := NewReadaheadManager(dir, nil, fastProfile(t))
+	defer rm.Stop()
+	rm.shareReads(pool)
+
+	// Fill the background FUSE gate so ENOSYS failover must shed rather than bypass.
+	var releases []func()
+	for {
+		rel, ok := acquireWindowGate()
+		if !ok {
+			break
+		}
+		releases = append(releases, rel)
+	}
+	defer func() {
+		for _, rel := range releases {
+			rel()
+		}
+	}()
+
+	gateSeen := false
+	rm.prefetchReadAt = nil
+	const inode = uint64(714)
+	for i := 0; i < 3; i++ {
+		rm.OnReadSized(inode, int64(i)*1<<20, 1<<20, "failover.mov", 8<<20)
+	}
+	waitWindowIdle(t, rm, inode)
+
+	if _, pref := rm.Stats(); pref != 0 {
+		t.Fatalf("failover bypassed full FUSE data gate: prefetched=%d, want 0", pref)
+	}
+
+	// Release gate slots and verify failover succeeds now.
+	for _, rel := range releases {
+		rel()
+	}
+	releases = nil
+	rm.OnReadSized(inode, 3<<20, 1<<20, "failover.mov", 8<<20)
+	waitWindowIdle(t, rm, inode)
+	if _, pref := rm.Stats(); pref > 0 {
+		gateSeen = true
+	}
+	if !gateSeen {
+		t.Fatal("failover did not complete after FUSE data gate freed")
+	}
+}
+
+// M2 regression: offsets near math.MaxInt64 must never overflow negative.
+func TestReadaheadMaxInt64NoOverflow(t *testing.T) {
+	if got := alignUpBlock(math.MaxInt64 - 1024); got != math.MaxInt64 || got < 0 {
+		t.Fatalf("alignUpBlock(MaxInt64-1024) = %d, want MaxInt64", got)
+	}
+	if got := advanceBlock(math.MaxInt64 - 1024); got != math.MaxInt64 || got < 0 {
+		t.Fatalf("advanceBlock(MaxInt64-1024) = %d, want MaxInt64", got)
+	}
+
+	t.Setenv("JM_SERVER_READAHEAD", "")
+	resetPrefetchOfflineState(t)
+	rm := newReadaheadForTest(t.TempDir(), fastProfile(t))
+	defer rm.Stop()
+
+	rm.OnReadSized(715, math.MaxInt64-3*readaheadBlockSize, 1<<20, "huge.mov", math.MaxInt64)
+	rm.OnReadSized(715, math.MaxInt64-2*readaheadBlockSize, 1<<20, "huge.mov", math.MaxInt64)
+	rm.OnReadSized(715, math.MaxInt64-1024, 1024, "huge.mov", math.MaxInt64)
+	waitWindowIdle(t, rm, 715)
 }
 
 func TestReadaheadOneMiBSubreadsAlignment(t *testing.T) {

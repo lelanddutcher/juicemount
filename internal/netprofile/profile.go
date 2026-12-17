@@ -868,8 +868,10 @@ func (p *Profile) slowRTTFloorAppliedLocked() bool {
 		p.haveBW && p.bwBps < thrMeteredBps && p.highLatency && slowRTTFloorEnabled()
 }
 
-// Readahead maps the current class to concrete prefetch policy. ClassMedium is
-// byte-for-byte the historical default; nothing regresses on a normal LAN.
+// Readahead maps the current class to concrete prefetch policy. ClassFast and
+// ClassMedium use bounded windowed parallel fetch (ParallelFetch: true);
+// ClassSlow keeps its WAN-bounded parallel window; ClassMetered stays serial
+// with 1 block / 1 worker.
 func (p *Profile) Readahead() ReadaheadPolicy {
 	switch p.ReadPolicyClass() {
 	case ClassMetered:

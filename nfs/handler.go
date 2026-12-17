@@ -6664,25 +6664,37 @@ var cacheReaderServeEnabled = os.Getenv("JM_ENABLE_CACHE_READER") != "0"
 var memBufServeEnabled = os.Getenv("JM_ENABLE_MEMBUF_SERVE") == "1"
 
 // coldSubreadDur is the baseline 256 KiB wall-clock threshold that classifies
-// a Priority-3 FUSE subread as COLD vs WARM. For larger subreads (up to 1 MiB),
-// coldSubreadDurFor scales proportionally via netprofile.MinThroughputDuration
-// (3 ms at 256 KiB -> 12 ms at 1 MiB) so read_cold_subread / read_warm_subread
-// stays consistent with ObserveThroughput's cache-hit filter.
+// a Priority-3 FUSE subread as COLD vs WARM. coldSubreadDurFor scales
+// monotonically from 3 ms (<= 256 KiB) to 12 ms (>= 1 MiB), matching
+// ObserveThroughput's subread filter without dropping above 1 MiB.
 const coldSubreadDur = 3 * time.Millisecond
 
 func coldSubreadDurFor(bytes int) time.Duration {
-	return netprofile.MinThroughputDuration(int64(bytes))
+	const (
+		baseBytes = 256 * 1024
+		maxBytes  = 1 << 20
+	)
+	if bytes <= baseBytes {
+		return coldSubreadDur
+	}
+	if bytes >= maxBytes {
+		bytes = maxBytes
+	}
+	return coldSubreadDur * time.Duration(bytes) / baseBytes
 }
 
-var _ nfslib.SubreadSizer = (*cachedFile)(nil)
+var (
+	_ nfslib.SubreadSizer = (*cachedFile)(nil)
+	_ nfslib.SubreadSizer = (*spoolReadFile)(nil)
+)
 
 const fastSubreadSize = 1 << 20
 
 // SubreadSize implements internal/nfs.SubreadSizer on *cachedFile. It raises
-// the per-subread cap to 1 MiB when the read at offset is known local/fast
-// (RAM/snapshot proof, owned pin, active spool, verified SSD chunk mapping in
-// RAM, or a non-FUSE engine on ClassFast); otherwise it returns 0 to fall back
-// to effectiveSubreadSize's link-class default.
+// the per-subread cap to 1 MiB only for guaranteed-local proofs/owned-pin
+// reads (or ClassFast with a non-FUSE engine); cold or unverified remote reads
+// return 0 so effectiveSubreadSize applies ClassFast (1 MiB) vs WAN/Medium
+// (256 KiB) slicing cleanly.
 func (f *cachedFile) SubreadSize(offset int64) int {
 	if f == nil {
 		return 0
@@ -6690,23 +6702,20 @@ func (f *cachedFile) SubreadSize(offset int64) int {
 	if f.snapshotProof != nil || f.sidecarProof != nil || f.pinGeneration != "" {
 		return fastSubreadSize
 	}
-	if f.handler != nil {
-		if sp := f.handler.spool.Load(); sp != nil {
-			if _, ok := sp.LookupActive(f.name); ok {
-				return fastSubreadSize
-			}
-		}
-	}
-	if offset >= 0 && f.verifiedSSDEnabled() && f.cacheReader != nil && f.inode != 0 && !f.cacheIdentityConflict {
-		if f.cacheReader.HasChunkMapping(f.inode, offset/cache.ChunkSize) {
-			return fastSubreadSize
-		}
-	}
 	if f.handler != nil && f.handler.engine != nil && !f.handler.engine.Caps().UsesFUSE &&
 		netprofile.Default().Class() == netprofile.ClassFast {
 		return fastSubreadSize
 	}
 	return 0
+}
+
+// SubreadSize implements internal/nfs.SubreadSizer on *spoolReadFile. Active
+// spool reads are served from local SSD, so they always use 1 MiB subreads.
+func (f *spoolReadFile) SubreadSize(int64) int {
+	if f == nil {
+		return 0
+	}
+	return fastSubreadSize
 }
 
 // IncompleteAt implements internal/nfs.incompleteReader so onRead's size-clamp
