@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"strings"
@@ -56,54 +57,92 @@ func (h *JuiceMountHandler) metaRoute() MetaEngine {
 	return nil
 }
 
-// metaRef names rel for the engine: the mirror's real inode when it has one
-// (a synthetic inode is never sent: Ino 0 lets the engine resolve the path).
-func (h *JuiceMountHandler) metaRef(rel string) NodeRef {
-	rel = strings.Trim(path.Clean("/"+rel), "/")
-	if rel == "" {
-		return NodeRef{Ino: directRootInode}
-	}
-	ref := NodeRef{RelPath: rel}
-	if h.store != nil {
-		if e := h.store.LookupByPath(rel); e != nil && !syntheticInode(e.Inode) {
-			ref.Ino = e.Inode
-		}
-	}
-	return ref
-}
-
 func metaTimedOut(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errFUSETimeout)
 }
 
-// metaStat is stat (follow) or lstat of rel through me. A followed symlink
-// resolves inside the volume only: an absolute or escaping target is ENOENT.
-func (h *JuiceMountHandler) metaStat(ctx context.Context, me MetaEngine, rel string, follow bool) (os.FileInfo, error) {
-	name := path.Base("/" + strings.Trim(rel, "/"))
-	cur := rel
-	for hops := 0; ; hops++ {
-		ref := h.metaRef(cur)
-		a, err := me.Stat(ctx, ref)
-		if err != nil {
-			return nil, err
-		}
-		if !follow || a.Mode&fs.ModeSymlink == 0 {
-			return engineFileInfo{name: name, a: a}, nil
-		}
-		if hops >= maxSymlinkHops {
-			return nil, syscall.ELOOP
-		}
-		target, err := me.Readlink(ctx, ref)
-		if err != nil {
-			return nil, err
-		}
-		if strings.HasPrefix(target, "/") {
-			return nil, syscall.ENOENT
-		}
-		if cur = path.Join(path.Dir("/"+strings.Trim(cur, "/")), target); cur == ".." || strings.HasPrefix(cur, "../") {
-			return nil, syscall.ENOENT
+// metaSegments splits a path or symlink target; empty and "." segments vanish.
+func metaSegments(p string) []string {
+	var out []string
+	for _, s := range strings.Split(p, "/") {
+		if s != "" && s != "." {
+			out = append(out, s)
 		}
 	}
+	return out
+}
+
+// metaResolve walks rel from the root inode with me.Lookup, so every name is
+// bound live (a mirror inode may be stale) and every call has a parent inode
+// (a HybridEngine sends those over its door). Symlinks in the middle are always
+// followed, the last one only with followFinal; all share maxSymlinkHops. A
+// target that is empty, absolute, holds a NUL or climbs above the root names
+// nothing in the volume: ENOENT. It returns the node's attributes and its ref
+// (live inode, symlink-free RelPath).
+func (h *JuiceMountHandler) metaResolve(ctx context.Context, me MetaEngine, rel string, followFinal bool) (EngineMetaAttr, NodeRef, error) {
+	type node struct {
+		name string
+		a    EngineMetaAttr
+	}
+	stack := []node{{a: EngineMetaAttr{EngineAttr: EngineAttr{Ino: directRootInode, Mode: fs.ModeDir}}}}
+	stackPath := func(extra ...string) string {
+		var names []string
+		for _, n := range stack[1:] {
+			names = append(names, n.name)
+		}
+		return strings.Join(append(names, extra...), "/")
+	}
+	todo, hops := metaSegments(path.Clean("/"+rel)), 0
+	for len(todo) > 0 {
+		seg := todo[0]
+		todo = todo[1:]
+		if seg == ".." {
+			if len(stack) == 1 {
+				return EngineMetaAttr{}, NodeRef{}, syscall.ENOENT
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		top := stack[len(stack)-1].a
+		if !top.Mode.IsDir() {
+			return EngineMetaAttr{}, NodeRef{}, syscall.ENOTDIR
+		}
+		a, err := me.Lookup(ctx, NodeRef{Ino: top.Ino, RelPath: stackPath()}, seg)
+		if err != nil {
+			return EngineMetaAttr{}, NodeRef{}, err
+		}
+		if a.Mode&fs.ModeSymlink == 0 || (len(todo) == 0 && !followFinal) {
+			stack = append(stack, node{seg, a})
+			continue
+		}
+		if hops++; hops > maxSymlinkHops {
+			return EngineMetaAttr{}, NodeRef{}, syscall.ELOOP
+		}
+		target, err := me.Readlink(ctx, NodeRef{Ino: a.Ino, RelPath: stackPath(seg)})
+		if err != nil {
+			return EngineMetaAttr{}, NodeRef{}, err
+		}
+		if target == "" || target[0] == '/' || strings.IndexByte(target, 0) >= 0 {
+			return EngineMetaAttr{}, NodeRef{}, syscall.ENOENT
+		}
+		todo = append(metaSegments(target), todo...)
+	}
+	top := stack[len(stack)-1].a
+	ref := NodeRef{Ino: top.Ino, RelPath: stackPath()}
+	if len(stack) == 1 { // the root's own attributes
+		top, err := me.Stat(ctx, ref)
+		return top, ref, err
+	}
+	return top, ref, nil
+}
+
+// metaStat is stat (follow) or lstat of rel through me.
+func (h *JuiceMountHandler) metaStat(ctx context.Context, me MetaEngine, rel string, follow bool) (os.FileInfo, error) {
+	a, _, err := h.metaResolve(ctx, me, rel, follow)
+	if err != nil {
+		return nil, err
+	}
+	return engineFileInfo{name: path.Base("/" + strings.Trim(rel, "/")), a: a}, nil
 }
 
 // metaStatBounded is metaStat bounded by timeout.
@@ -113,14 +152,16 @@ func (h *JuiceMountHandler) metaStatBounded(me MetaEngine, rel string, follow bo
 	return h.metaStat(ctx, me, rel, follow)
 }
 
-// lstatRel is lstatWithTimeout of rel: engine-routed or on the mount.
+// lstatRel is lstatWithTimeout of rel: engine-routed or on the mount. Routed,
+// ok is false for anything but an answer or a plain "not there" (a timeout, a
+// helper that is down): the caller must not take that for a gone file.
 func (h *JuiceMountHandler) lstatRel(src metrics.FUSESource, rel string, timeout time.Duration) (os.FileInfo, bool) {
 	me := h.metaRoute()
 	if me == nil {
 		return lstatWithTimeout(src, path.Join(h.fusePath, rel), timeout)
 	}
 	fi, err := h.metaStatBounded(me, rel, false, timeout)
-	return fi, !metaTimedOut(err)
+	return fi, err == nil || os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR)
 }
 
 // statRel is statWithTimeout of rel (follows a symlink).
@@ -167,7 +208,13 @@ func (h *JuiceMountHandler) readDirRel(src metrics.FUSESource, rel string, timeo
 }
 
 func (h *JuiceMountHandler) metaReadDir(ctx context.Context, me MetaEngine, rel string) ([]os.DirEntry, error) {
-	ref := h.metaRef(rel)
+	a, ref, err := h.metaResolve(ctx, me, rel, true)
+	if err != nil {
+		return nil, err
+	}
+	if !a.Mode.IsDir() {
+		return nil, syscall.ENOTDIR
+	}
 	var (
 		out       []os.DirEntry
 		off, verf uint64
@@ -179,17 +226,26 @@ func (h *JuiceMountHandler) metaReadDir(ctx context.Context, me MetaEngine, rel 
 			return nil, err
 		}
 		for _, e := range page.Entries {
-			out = append(out, engineDirEntry{e})
+			out = append(out, engineDirEntry{e: e, me: me, rel: path.Join(ref.RelPath, e.Name)})
 		}
 		if page.EOF {
 			return out, nil
 		}
-		if len(page.Entries) == 0 && page.NextOffset <= off { // no progress: never loop
+		// Every page must move the listing on, or a bad helper spins this loop.
+		last := ""
+		if n := len(page.Entries); n > 0 {
+			last = page.Entries[n-1].Name
+		}
+		progress := page.NextOffset > off
+		if page.CookieVerf == 0 && len(page.Entries) > 0 {
+			progress = last != "" && (afterName == "" || last > afterName)
+		}
+		if !progress {
 			return nil, syscall.EIO
 		}
 		off, verf, afterName = page.NextOffset, page.CookieVerf, ""
-		if verf == 0 && len(page.Entries) > 0 { // no snapshot: resume by name
-			afterName = page.Entries[len(page.Entries)-1].Name
+		if verf == 0 && last != "" { // no snapshot: resume by name
+			afterName = last
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -199,12 +255,20 @@ func (h *JuiceMountHandler) metaReadDir(ctx context.Context, me MetaEngine, rel 
 
 // readlinkRel is os.Readlink of rel.
 func (h *JuiceMountHandler) readlinkRel(rel string) (string, error) {
-	if me := h.metaRoute(); me != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
-		defer cancel()
-		return me.Readlink(ctx, h.metaRef(rel))
+	me := h.metaRoute()
+	if me == nil {
+		return os.Readlink(path.Join(h.fusePath, rel))
 	}
-	return os.Readlink(path.Join(h.fusePath, rel))
+	ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
+	defer cancel()
+	a, ref, err := h.metaResolve(ctx, me, rel, false)
+	if err != nil {
+		return "", err
+	}
+	if a.Mode&fs.ModeSymlink == 0 {
+		return "", syscall.EINVAL
+	}
+	return me.Readlink(ctx, ref)
 }
 
 type fsStatSnap struct {
@@ -212,8 +276,17 @@ type fsStatSnap struct {
 	at time.Time
 }
 
-// engineStatFS is the volume's space from the engine, cached a few seconds.
-func (h *JuiceMountHandler) engineStatFS() (EngineStatFS, bool) {
+// files is the inode count, saturating.
+func (s EngineStatFS) files() uint64 {
+	if sum := s.IUsed + s.IAvail; sum >= s.IUsed {
+		return sum
+	}
+	return math.MaxUint64
+}
+
+// engineStatFS is the volume's space from the engine, cached a few seconds
+// (an epoch change drops the cache); ctx bounds the call.
+func (h *JuiceMountHandler) engineStatFS(ctx context.Context) (EngineStatFS, bool) {
 	me := h.metaRoute()
 	if me == nil {
 		return EngineStatFS{}, false
@@ -221,7 +294,10 @@ func (h *JuiceMountHandler) engineStatFS() (EngineStatFS, bool) {
 	if c := h.fsStat.Load(); c != nil && time.Since(c.at) < fsStatTTL {
 		return c.s, true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, fuseStatTimeout())
 	defer cancel()
 	s, err := me.StatFS(ctx)
 	if err != nil || s.Total == 0 {
@@ -229,6 +305,15 @@ func (h *JuiceMountHandler) engineStatFS() (EngineStatFS, bool) {
 	}
 	h.fsStat.Store(&fsStatSnap{s: s, at: time.Now()})
 	return s, true
+}
+
+// cachedEngineInfo is the FileInfo of a listing entry that carries its
+// attributes: no call, so no FUSE gate.
+func cachedEngineInfo(de os.DirEntry) (os.FileInfo, bool) {
+	if d, ok := de.(engineDirEntry); ok && d.e.Attr != nil {
+		return engineFileInfo{name: d.e.Name, a: *d.e.Attr}, true
+	}
+	return nil, false
 }
 
 // engineFileInfo is an engine attribute as an os.FileInfo; Sys is a *syscall.Stat_t.
@@ -244,17 +329,31 @@ func (i engineFileInfo) ModTime() time.Time { return i.a.Mtime }
 func (i engineFileInfo) IsDir() bool        { return i.a.Mode.IsDir() }
 func (i engineFileInfo) Sys() any           { return engineStatT(i.a) }
 
-// engineDirEntry is a listing entry; Info costs no call.
-type engineDirEntry struct{ e EngineDirEntry }
+// engineDirEntry is a listing entry; Info costs no call when the page carried
+// the attributes, else one bounded Stat (never invented zeros).
+type engineDirEntry struct {
+	e   EngineDirEntry
+	me  MetaEngine
+	rel string
+}
 
 func (d engineDirEntry) Name() string      { return d.e.Name }
 func (d engineDirEntry) IsDir() bool       { return d.e.Mode.IsDir() }
 func (d engineDirEntry) Type() fs.FileMode { return d.e.Mode.Type() }
 func (d engineDirEntry) Info() (fs.FileInfo, error) {
-	if d.e.Attr != nil {
-		return engineFileInfo{name: d.e.Name, a: *d.e.Attr}, nil
+	if fi, ok := cachedEngineInfo(d); ok {
+		return fi, nil
 	}
-	return engineFileInfo{name: d.e.Name, a: EngineMetaAttr{EngineAttr: EngineAttr{Ino: d.e.Ino, Mode: d.e.Mode}}}, nil
+	if d.me == nil || d.e.Ino == 0 {
+		return nil, syscall.EIO
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
+	defer cancel()
+	a, err := d.me.Stat(ctx, NodeRef{Ino: d.e.Ino, RelPath: d.rel})
+	if err != nil {
+		return nil, err
+	}
+	return engineFileInfo{name: d.e.Name, a: a}, nil
 }
 
 // engineStMode is st_mode of m (fuseFileMode's inverse).
@@ -273,6 +372,7 @@ func engineStMode(m fs.FileMode) uint32 {
 		v |= unix.S_IFCHR
 	case m&fs.ModeDevice != 0:
 		v |= unix.S_IFBLK
+	case m&fs.ModeIrregular != 0: // no type bits: never a regular file
 	default:
 		v |= unix.S_IFREG
 	}
@@ -290,3 +390,6 @@ func engineTimespec(t time.Time) syscall.Timespec {
 	}
 	return syscall.NsecToTimespec(t.UnixNano())
 }
+
+// clampU16 is v saturated to a uint16 (Darwin's st_nlink).
+func clampU16(v uint32) uint16 { return uint16(min(v, math.MaxUint16)) }

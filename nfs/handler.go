@@ -1029,7 +1029,10 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		// The pool must not register its own epoch listener: the handler's
 		// listener below also tallies what it flushes for FlushStaleFDs.
 		h.reads = newReadHandlePool(noEpochEngine{h.engine}, 0, 0)
-		h.engine.OnEpochChange(func(newEpoch uint64) { h.flushStaleReads(newEpoch) })
+		h.engine.OnEpochChange(func(newEpoch uint64) {
+			h.fsStat.Store(nil) // the helper may be another volume state
+			h.flushStaleReads(newEpoch)
+		})
 		h.readahead.shareReads(h.reads)
 	}
 	h.readahead.refuseFUSEContentReads = h.testRefuseFUSEContentReads
@@ -2029,7 +2032,7 @@ func (h *JuiceMountHandler) prefetchChildren(dirname string) {
 var phantomConfirmMode = os.Getenv("JM_PHANTOM_CONFIRM")
 
 func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) {
-	if h == nil || !h.engineUsesFUSE() {
+	if h == nil || (h.metaRoute() == nil && !h.engineUsesFUSE()) {
 		return
 	}
 	// Slow-link gate (2026-07-13, cellular nav diagnosis): each confirmation
@@ -2086,7 +2089,7 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 		// makes Lstat-ENOENT meaningless — every backend file "confirms" as
 		// a phantom. Keep the entry; a future Stat reverifies once the mount
 		// is real.
-		if !pin.FUSEIdentityOK() {
+		if h.metaRoute() == nil && !pin.FUSEIdentityOK() { // the engine answers by name, not by mount
 			return
 		}
 
@@ -2395,9 +2398,9 @@ func (h *JuiceMountHandler) FSStat(ctx context.Context, f billy.Filesystem, stat
 	stat.FreeFiles = 1 << 19
 	stat.AvailableFiles = 1 << 19
 	stat.CacheHint = 0
-	if s, ok := h.engineStatFS(); ok {
+	if s, ok := h.engineStatFS(ctx); ok {
 		stat.TotalSize, stat.FreeSize, stat.AvailableSize = s.Total, s.Avail, s.Avail
-		stat.TotalFiles, stat.FreeFiles, stat.AvailableFiles = s.IUsed+s.IAvail, s.IAvail, s.IAvail
+		stat.TotalFiles, stat.FreeFiles, stat.AvailableFiles = s.files(), s.IAvail, s.IAvail
 	}
 	return nil
 }
@@ -3766,7 +3769,12 @@ func (jfs *juiceFS) coldDirListing(src metrics.FUSESource, dirname string, dirEn
 			if wedged.Load() {
 				return
 			}
-			info, err, ok, held := infoWithTimeout(src, de, gateWait, fuseStatTimeout(), gate)
+			info, ok := cachedEngineInfo(de)
+			var err error
+			var held <-chan struct{}
+			if !ok {
+				info, err, ok, held = infoWithTimeout(src, de, gateWait, fuseStatTimeout(), gate)
+			}
 			if !ok {
 				// FUSE wedged/slow mid-listing. Flag it so later workers bail.
 				if wedged.CompareAndSwap(false, true) {
@@ -4458,7 +4466,8 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 						"path", filename)
 					return nil, err
 				}
-				if !jfs.handler.engineUsesFUSE() {
+				routed := jfs.handler.metaRoute() != nil // its Lookup is the answer, not the mount's
+				if !routed && !jfs.handler.engineUsesFUSE() {
 					// The engine does not read the mount: an Lstat of fusePath
 					// says nothing about the file.
 					jmlog.Debug("open ENOENT on a non-FUSE engine — NOT purging", "path", filename)
@@ -4468,7 +4477,7 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 				// not loaded / mount absent), FUSE Lstat-ENOENT is true for
 				// EVERY backend file not locally present — purging on it would
 				// erode the mirror wholesale. Identity first, then Lstat.
-				if identOK, identReason := pin.FUSEIdentityState(); !identOK {
+				if identOK, identReason := pin.FUSEIdentityState(); !routed && !identOK {
 					jmlog.Debug("open ENOENT but FUSE identity gate failed — NOT purging",
 						"path", filename, "reason", identReason)
 					return nil, err
