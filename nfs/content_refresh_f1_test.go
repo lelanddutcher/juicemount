@@ -23,9 +23,14 @@ import (
 // coalesced, not one per hook.
 func TestContentRefreshContinuousSaveNeverStarvesReads(t *testing.T) {
 	var runs atomic.Int32
+	var maxRun atomic.Int64
 	c := newContentRefresher(func(uint64, string) error {
+		t0 := time.Now()
 		runs.Add(1)
 		time.Sleep(60 * time.Millisecond)
+		d := int64(time.Since(t0))
+		for cur := maxRun.Load(); d > cur && !maxRun.CompareAndSwap(cur, d); cur = maxRun.Load() {
+		}
 		return nil
 	})
 	stop := make(chan struct{})
@@ -54,15 +59,19 @@ func TestContentRefreshContinuousSaveNeverStarvesReads(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	close(stop)
-	t.Logf("%d hooks, %d refreshes, %d READs, %d starved, longest wait %s", hooks.Load(), runs.Load(), reads, starved, longest)
+	observedMaxRun := time.Duration(maxRun.Load())
+	t.Logf("%d hooks, %d refreshes, %d READs, %d starved, longest wait %s (maxRun %s)", hooks.Load(), runs.Load(), reads, starved, longest, observedMaxRun)
 	if starved != 0 {
 		t.Fatalf("%d of %d READs waited past the bound during a continuous save", starved, reads)
 	}
 	// A READ waits for the run going when it arrives, a pause no longer than
-	// that run, and one full run: about 3 x 60 ms. The limit leaves room for
-	// a loaded CI runner (review L3 of #97); the old gate waited the bound.
-	if longest > time.Second {
-		t.Fatalf("longest READ wait %s, want about three refresh times", longest)
+	// that run, and one full run: about 3 x actual refresh time. Scale with
+	// observedMaxRun so a loaded CI runner (e.g. macos-26 running parallel
+	// packages where a 60 ms sleep stretches past 300 ms) does not flake on a
+	// fixed 1 s wall-clock cap, while staying strictly below the 2 s bound.
+	limit := min(1800*time.Millisecond, max(time.Second, 4*observedMaxRun+250*time.Millisecond))
+	if longest > limit {
+		t.Fatalf("longest READ wait %s (maxRun %s, limit %s), want about three refresh times", longest, observedMaxRun, limit)
 	}
 	if h, r := hooks.Load(), runs.Load(); r*3 > h {
 		t.Fatalf("%d refreshes for %d hooks: not coalesced", r, h)

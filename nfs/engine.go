@@ -25,6 +25,7 @@ type EngineCaps struct {
 	SupportsDirectPrefetch bool // Prefetch warms the cache with no copy here
 	SupportsControlRPC     bool // Control runs over RPC, not .control
 	ReadLaneWidth          int  // most reads in flight at once
+	SupportsMetaRPC        bool // Stat/Lookup/ReadDir/Readlink/StatFS run over RPC, not FUSE
 }
 
 // EngineIdentity identifies the mounted volume. MountGen is the epoch.

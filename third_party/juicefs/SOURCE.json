@@ -2,12 +2,12 @@
   "archive_sha256": "9351a0655185f4a48accae2ae3af70db932de1ee38acfa4f153e3050b817806d",
   "binary": {
     "bundle_path": "Contents/MacOS/juicefs",
-    "ldflags": "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=e0032b2ae5e9-jm27 -X github.com/juicedata/juicefs/pkg/version.revisionDate=2025-12-02",
+    "ldflags": "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=e0032b2ae5e9-jm28 -X github.com/juicedata/juicefs/pkg/version.revisionDate=2025-12-02",
     "package": ".",
     "tags": "nogateway,nowebdav,nocos,nobos,nohdfs,noibmcos,noobs,nooss,noqingstor,nosftp,noswift,noazure,nogs,noufile,nob2,nonfs,nodragonfly,nosqlite,nomysql,nopg,notikv,nobadger,noetcd",
     "upstream_commit": "e0032b2ae5e9603403ca955eed7d05426f6f2f8c",
     "upstream_tag": "v1.3.1",
-    "version_output": "juicefs version 1.3.1+2025-12-02.e0032b2ae5e9-jm27"
+    "version_output": "juicefs version 1.3.1+2025-12-02.e0032b2ae5e9-jm28"
   },
   "files": {
     "LICENSE": {
@@ -1108,9 +1108,9 @@
     }
   },
   "local_files": {
-    "cmd/jm_engine.go": "d075debabdded43e4ca78d7a2679645edf5139e8e431214749411d5aa40645c4",
+    "cmd/jm_engine.go": "e5c3f921dfbbcdf9ef2f97b800843b2742f1e87b3009e259e552d7e147a04ba1",
     "cmd/jm_engine_door.go": "e687659af95d6c15d58dc23eea018d0d25d9994aaaaa522fdc00115d667bf07b",
-    "cmd/jm_engine_door_test.go": "9ce35e6717f147a1a99b24c8dbf31fa96cdd1d9a9316ad15a560edc7067560f8",
+    "cmd/jm_engine_door_test.go": "7b875d50782cccc0a5e2040d1bd188103ba12b3b758cbaed8b3369c489a44f6e",
     "cmd/jm_fence.go": "11959cce13a1e10985fed61e172cff969bd04c1d8200ab79e723d611b9210b33",
     "pkg/chunk/demand_first.go": "568b12cddfe47830985e8774214b3123316a3b268b385d4c998e1e9c1675d790",
     "pkg/chunk/demand_first_test.go": "7ed56d3b9ae0b73535c18b563a7206618c24b39f0ff699ab90e81833b316b0b4",

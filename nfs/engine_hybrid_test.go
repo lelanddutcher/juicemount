@@ -65,6 +65,19 @@ type hClient struct {
 func (c *hClient) SupportsReads() bool   { return !c.unsupported }
 func (c *hClient) SupportsControl() bool { return !c.controlUnsupported }
 
+// The meta ops: this fake speaks none (mClient in engine_meta_test.go does).
+func (c *hClient) SupportsMeta() bool { return false }
+func (c *hClient) Lookup(context.Context, uint64, string) (wire.Attr, error) {
+	return wire.Attr{}, syscall.ENOSYS
+}
+func (c *hClient) ReadDir(context.Context, uint64, bool, uint64, uint32, uint64, []byte) (wire.ReadDirReply, error) {
+	return wire.ReadDirReply{}, syscall.ENOSYS
+}
+func (c *hClient) Readlink(context.Context, uint64) (string, error) { return "", syscall.ENOSYS }
+func (c *hClient) StatFS(context.Context) (wire.StatFSReply, error) {
+	return wire.StatFSReply{}, syscall.ENOSYS
+}
+
 func (c *hClient) Open(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error) {
 	c.mu.Lock()
 	c.opens++
@@ -937,6 +950,9 @@ func hLiveMount() int {
 	var eng jmengine.Engine = hLiveEngine{}
 	if os.Getenv("JM_NFS_HYBRID_CONTROL") == "1" {
 		eng = &hLiveControlEngine{}
+	}
+	if os.Getenv("JM_NFS_HYBRID_META") == "1" {
+		eng = hLiveMetaEngine{}
 	}
 	srv := jmengine.New(jmengine.Config{Listener: ul, Token: token, Engine: eng, Version: "test-door",
 		Epoch: binary.BigEndian.Uint64(eb[:]) | 1})

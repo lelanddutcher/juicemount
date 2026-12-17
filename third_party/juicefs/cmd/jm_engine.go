@@ -30,6 +30,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -54,14 +55,19 @@ import (
 )
 
 // jmEngineStopBound bounds the flush and session close at exit (the app's
-// quit policy is the same 30 s).
-const jmEngineStopBound = 30 * time.Second
+// quit policy is the same 30 s). jmEngineCloseReserve keeps 5 s for
+// CloseSession and object.Shutdown, matching pkg/jmsignal.
+const (
+	jmEngineStopBound    = 30 * time.Second
+	jmEngineCloseReserve = 5 * time.Second
+)
 
 func cmdJMEngine() *cli.Command {
 	flags := expandFlags(mountFlags(), clientFlags(1.0), shareInfoFlags())
 	flags = append(flags,
 		&cli.IntFlag{Name: "jm-start-fd", Value: 3, Usage: "pipe with the start message from the app (JuiceMount)"},
 		&cli.IntFlag{Name: "jm-listen-fd", Value: 4, Usage: "inherited listening Unix socket (JuiceMount)"},
+		&cli.BoolFlag{Name: "jm-direct", Usage: "serve full engine-direct RPCs with disk cache and read-write access (no mount)"},
 	)
 	return &cli.Command{
 		Name:      "jm-engine",
@@ -130,19 +136,41 @@ func (e *jmEngineVFS) Metrics() string {
 }
 
 func jmEngine(c *cli.Context) error {
+	signal.Ignore(syscall.SIGPIPE)
+	_ = c.Set("no-agent", "true")
 	setup(c, 1)
 	addr := c.Args().Get(0)
-	start := os.NewFile(uintptr(c.Int("jm-start-fd")), "jm-start")
-	lfile := os.NewFile(uintptr(c.Int("jm-listen-fd")), "jm-listen")
-	if start == nil || lfile == nil {
+	removePassword(addr)
+	sfd, lfd := c.Int("jm-start-fd"), c.Int("jm-listen-fd")
+	if sfd <= 0 || lfd <= 0 || sfd == lfd {
+		if sfd > 0 {
+			_ = syscall.Close(sfd)
+		}
+		if lfd > 0 && lfd != sfd {
+			_ = syscall.Close(lfd)
+		}
 		return fmt.Errorf("jm-engine: the start pipe and the socket must be inherited")
 	}
+	start := os.NewFile(uintptr(sfd), "jm-start")
+	lfile := os.NewFile(uintptr(lfd), "jm-listen")
+	if start == nil || lfile == nil {
+		if start != nil {
+			_ = start.Close()
+		}
+		if lfile != nil {
+			_ = lfile.Close()
+		}
+		return fmt.Errorf("jm-engine: the start pipe and the socket must be inherited")
+	}
+	defer start.Close()
 	msg, err := wire.ReadStartMessage(start)
 	if err != nil {
+		_ = lfile.Close()
 		return fmt.Errorf("jm-engine: read start message: %w", err)
 	}
 	token, err := hex.DecodeString(msg.Token)
 	if err != nil || len(token) < 16 {
+		_ = lfile.Close()
 		return fmt.Errorf("jm-engine: the start message has no valid launch token")
 	}
 	// Secrets stay inside this process: the Redis client reads
@@ -156,35 +184,47 @@ func jmEngine(c *cli.Context) error {
 		}
 	}
 	ln, err := net.FileListener(lfile)
+	_ = lfile.Close()
 	if err != nil {
 		return fmt.Errorf("jm-engine: inherited socket: %w", err)
 	}
-	_ = lfile.Close()
 	ul, ok := ln.(*net.UnixListener)
 	if !ok {
+		if ln != nil {
+			_ = ln.Close()
+		}
 		return fmt.Errorf("jm-engine: inherited socket is not a Unix socket")
 	}
 	ul.SetUnlinkOnClose(false) // the app owns the path
 
-	// Step 1: read-only, no block cache, no background jobs.
-	metaConf := getMetaConf(c, "jm-engine", true)
-	metaConf.NoBGJob = true
+	direct := c.Bool("jm-direct")
+	// Step 1 ("shadow"): read-only, no block cache, no background jobs.
+	// Step 6 ("--jm-direct"): full engine-direct RPCs with real cache and RW unless --read-only is set.
+	metaConf := getMetaConf(c, "jm-engine", !direct || c.Bool("read-only"))
+	if !direct {
+		metaConf.NoBGJob = true
+	}
 	metaCli := meta.NewClient(addr, metaConf)
 	format, err := metaCli.Load(true)
 	if err != nil {
+		_ = ul.Close()
 		return err
 	}
 	chunkConf := getChunkConf(c, format)
-	chunkConf.CacheSize = 0
-	chunkConf.CacheDir = "memory"
-	chunkConf.Writeback = false
-	chunkConf.Prefetch = 0
+	if !direct {
+		chunkConf.CacheSize = 0
+		chunkConf.CacheDir = "memory"
+		chunkConf.Writeback = false
+		chunkConf.Prefetch = 0
+	}
 	vfsConf := getVfsConf(c, metaConf, format, chunkConf)
 	blob, err := NewReloadableStorage(format, metaCli, updateFormat(c))
 	if err != nil {
+		_ = ul.Close()
 		return fmt.Errorf("object storage: %s", err)
 	}
 	if st := metaCli.Chroot(meta.Background(), metaConf.Subdir); st != 0 {
+		_ = ul.Close()
 		return st
 	}
 	registry := prometheus.NewRegistry() // never exposed on a port
@@ -197,6 +237,7 @@ func jmEngine(c *cli.Context) error {
 		g.JMSetReadCompaction(false) // JuiceMount patch 0036, as in mount
 	}
 	if err = metaCli.NewSession(true); err != nil {
+		_ = ul.Close()
 		return fmt.Errorf("new session: %s", err)
 	}
 	metaCli.OnReload(func(f *meta.Format) {
@@ -204,21 +245,30 @@ func jmEngine(c *cli.Context) error {
 		store.UpdateLimit(f.UploadLimit, f.DownloadLimit)
 	})
 	v := vfs.NewVFS(vfsConf, metaCli, store, registerer, registry)
+	v.UpdateFormat = updateFormat(c)
 	metaCli.InitMetrics(registerer)
 	vfs.InitMetrics(registerer)
 
 	var eb [8]byte
 	if _, err := rand.Read(eb[:]); err != nil {
+		_ = ul.Close()
 		return err
+	}
+	baseEng := jmEngineVFS{v: v, format: format, sid: metaConf.Sid, reg: registry, ro: metaConf.ReadOnly}
+	var eng jmengine.Engine = &baseEng
+	if direct {
+		vfs.JMSetInodeInvalidator(nil)
+		eng = &jmDoorVFS{jmEngineVFS: baseEng}
 	}
 	srv := jmengine.New(jmengine.Config{
 		Listener: ul, Token: token, Version: version.Version(),
-		Epoch:  binary.BigEndian.Uint64(eb[:]),
-		Engine: &jmEngineVFS{v: v, format: format, sid: metaConf.Sid, reg: registry, ro: metaConf.ReadOnly},
-		Logf:   logger.Infof,
+		Epoch:     binary.BigEndian.Uint64(eb[:]) | 1,
+		Engine:    eng,
+		Logf:      logger.Infof,
+		AllowPeer: jmDoorAllowPeer,
 	})
 	srv.NoteMetaOK() // the volume settings just loaded
-	logger.Infof("jm-engine ready: volume %s, version %s, read-only %v", format.Name, version.Version(), metaConf.ReadOnly)
+	logger.Infof("jm-engine ready: volume %s, version %s, read-only %v, direct %v", format.Name, version.Version(), metaConf.ReadOnly, direct)
 
 	appGone := make(chan struct{})
 	go func() {
@@ -229,6 +279,7 @@ func jmEngine(c *cli.Context) error {
 	}()
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	defer signal.Stop(sigs)
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve() }()
 
@@ -251,14 +302,30 @@ func jmEngine(c *cli.Context) error {
 			os.Exit(3)
 		}
 	})
-	srv.Close(5 * time.Second)
-	if err := v.FlushAll(""); err != nil {
-		logger.Errorf("flush all delayed data: %s", err)
+	drainBound := 5 * time.Second
+	if direct && !metaConf.ReadOnly {
+		drainBound = 10 * time.Second
 	}
-	err = metaCli.CloseSession()
+	flushBudget := jmEngineStopBound - jmEngineCloseReserve
+	flushed := make(chan error, 1)
+	go func() {
+		srv.Close(drainBound)
+		flushed <- v.FlushAll("")
+	}()
+	var flushErr error
+	select {
+	case flushErr = <-flushed:
+		if flushErr != nil {
+			logger.Errorf("flush all delayed data: %s", flushErr)
+		}
+	case <-time.After(flushBudget):
+		flushErr = fmt.Errorf("flush did not finish within %s", flushBudget)
+		logger.Errorf("jm-engine: %s; closing session", flushErr)
+	}
+	closeErr := metaCli.CloseSession()
 	object.Shutdown(blob)
 	done.Store(true)
 	timer.Stop()
 	logger.Infof("jm-engine exit: %s", why)
-	return err
+	return errors.Join(flushErr, closeErr)
 }
