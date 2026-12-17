@@ -1301,3 +1301,95 @@ func TestStartDirectRWSlowStopHonorsStopBound(t *testing.T) {
 	}
 	waitGone(t, st.PID, 2*time.Second)
 }
+
+func TestSupervisorOnEpochChangeCancel(t *testing.T) {
+	rec := &recorder{}
+	cfg := fakeConfig("ok", rec.add)
+	cfg.SocketBase = shortTestSocketBase(t)
+	s := New(cfg)
+	t.Cleanup(func() { s.Stop() })
+
+	// Nil callback returns an idempotent no-op cancel.
+	nilCancel := s.OnEpochChangeCancel(nil)
+	nilCancel()
+	nilCancel()
+
+	var mu sync.Mutex
+	var gotAll, gotCancelled []uint64
+	notifyCh := make(chan uint64, 16)
+
+	cancelAll := s.OnEpochChangeCancel(func(ep uint64) {
+		// Verify s.mu is NOT held during callbacks by calling Status and Client.
+		st := s.Status()
+		cl := s.Client()
+		if ep != 0 && (st.State != StateReady || cl == nil || st.Epoch != ep) {
+			t.Errorf("ready callback ep=%d saw state=%s epoch=%d clientNil=%v", ep, st.State, st.Epoch, cl == nil)
+		}
+		if ep == 0 && (st.State == StateReady || cl != nil) {
+			t.Errorf("retire callback ep=0 saw state=%s clientNil=%v", st.State, cl == nil)
+		}
+		mu.Lock()
+		gotAll = append(gotAll, ep)
+		mu.Unlock()
+		notifyCh <- ep
+	})
+	defer cancelAll()
+
+	cancelEarly := s.OnEpochChangeCancel(func(ep uint64) {
+		mu.Lock()
+		gotCancelled = append(gotCancelled, ep)
+		mu.Unlock()
+	})
+
+	s.Start()
+	first := waitReady(t, s, 10*time.Second)
+
+	waitEpoch := func(wantZero bool) uint64 {
+		t.Helper()
+		select {
+		case ep := <-notifyCh:
+			if wantZero && ep != 0 {
+				t.Fatalf("got epoch %d, want 0", ep)
+			}
+			if !wantZero && ep == 0 {
+				t.Fatalf("got epoch 0, want non-zero")
+			}
+			return ep
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for epoch (wantZero=%v)", wantZero)
+			return 0
+		}
+	}
+
+	ep1 := waitEpoch(false)
+	if ep1 != first.Epoch {
+		t.Fatalf("first callback epoch %d != status epoch %d", ep1, first.Epoch)
+	}
+
+	// Cancel second watcher before crash; calling twice must be idempotent.
+	cancelEarly()
+	cancelEarly()
+
+	// Kill first helper -> expect 0 (retire), then new non-zero epoch (restart).
+	_ = syscall.Kill(first.PID, syscall.SIGKILL)
+	waitEpoch(true)
+	ep2 := waitEpoch(false)
+	if ep2 == ep1 {
+		t.Fatalf("restarted epoch %d == first epoch %d", ep2, ep1)
+	}
+
+	// Stop supervisor -> expect 0 (shutdown).
+	s.Stop()
+	waitEpoch(true)
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantAll := []uint64{ep1, 0, ep2, 0}
+	if !slices.Equal(gotAll, wantAll) {
+		t.Fatalf("watcher got %v, want %v", gotAll, wantAll)
+	}
+	wantCancelled := []uint64{ep1}
+	if !slices.Equal(gotCancelled, wantCancelled) {
+		t.Fatalf("cancelled watcher got %v, want %v", gotCancelled, wantCancelled)
+	}
+}

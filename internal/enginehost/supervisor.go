@@ -165,6 +165,7 @@ type Status struct {
 	Epoch               uint64
 	Version             string
 	VolumeID            string
+	SessionID           uint64
 	Restarts            int
 	ConsecutiveFailures int
 	LastError           string
@@ -203,6 +204,11 @@ type Supervisor struct {
 	done      chan struct{}
 	stopOne   sync.Once
 	how       string // how the last child was stopped
+
+	nextWatcherID uint64
+	watchers      []doorWatcher
+	notifyQueue   []uint64
+	notifyMu      sync.Mutex // serializes OnEpochChangeCancel outside s.mu (order: notifyMu -> s.mu)
 }
 
 // New returns a supervisor for non-direct mode; call Start.
@@ -594,6 +600,63 @@ func (s *Supervisor) Client() *Client {
 		return nil
 	}
 	return s.cur.client
+}
+
+// OnEpochChangeCancel registers fn, called with the new epoch on ready and 0
+// when a ready child is retired or stopped. Serialized outside s.mu; cancel is idempotent.
+func (s *Supervisor) OnEpochChangeCancel(fn func(epoch uint64)) (cancel func()) {
+	if fn == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.nextWatcherID++
+	id := s.nextWatcherID
+	s.watchers = append(s.watchers, doorWatcher{id: id, fn: fn})
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.watchers = slices.DeleteFunc(s.watchers, func(w doorWatcher) bool { return w.id == id })
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *Supervisor) flushNotifications() {
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+	for {
+		s.mu.Lock()
+		batch := s.notifyQueue
+		if len(batch) == 0 {
+			s.mu.Unlock()
+			return
+		}
+		s.notifyQueue = nil
+		watchers := slices.Clone(s.watchers)
+		s.mu.Unlock()
+		for _, ep := range batch {
+			for _, w := range watchers {
+				w.fn(ep)
+			}
+		}
+	}
+}
+
+func (s *Supervisor) clearCurrent(c *child) {
+	s.mu.Lock()
+	if s.cur != c {
+		s.mu.Unlock()
+		return
+	}
+	s.cur = nil
+	s.status.State, s.status.Epoch, s.status.SessionID = StateIdle, 0, 0
+	s.notifyQueue = append(s.notifyQueue, 0)
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.mu.Unlock()
+	s.flushNotifications()
 }
 
 // Start launches the run loop. It returns at once; see WaitReady.
@@ -1051,17 +1114,14 @@ func (s *Supervisor) launch() (*child, error) {
 	elapsed := time.Since(launched)
 	s.mu.Lock()
 	s.cur = c
+	st := &s.status
+	st.State, st.Epoch, st.Version = StateReady, r.hello.Epoch, r.hello.JuiceFSVersion
+	st.VolumeID, st.SessionID = r.hello.VolumeID, r.hello.SessionID
+	st.ReadySince, st.LastStart, st.LastError, st.ConsecutiveFailures = time.Now(), elapsed, "", 0
+	s.notifyQueue = append(s.notifyQueue, r.hello.Epoch)
 	s.mu.Unlock()
-	s.update(func(st *Status) {
-		st.State = StateReady
-		st.Epoch = r.hello.Epoch
-		st.Version = r.hello.JuiceFSVersion
-		st.VolumeID = r.hello.VolumeID
-		st.ReadySince = time.Now()
-		st.LastStart = elapsed
-		st.LastError = ""
-		st.ConsecutiveFailures = 0
-	})
+	s.flushNotifications()
+	s.update(func(*Status) {})
 	s.event(Event{Kind: EventReady, PID: c.pid, Epoch: r.hello.Epoch, Elapsed: elapsed})
 	return c, nil
 }
@@ -1134,11 +1194,7 @@ func (s *Supervisor) dumpAndKill(c *child) {
 
 // retire releases a child that already exited or was killed.
 func (s *Supervisor) retire(c *child) {
-	s.mu.Lock()
-	if s.cur == c {
-		s.cur = nil
-	}
-	s.mu.Unlock()
+	s.clearCurrent(c)
 	c.client.Close()
 	c.pipeW.Close()
 	select {
@@ -1158,6 +1214,7 @@ func (s *Supervisor) retire(c *child) {
 // buffered writes and closing its session, so on !answered it gets SIGCONT +
 // SIGTERM and a fresh StopBound before escalating to SIGKILL.
 func (s *Supervisor) shutdownChild(c *child) {
+	s.clearCurrent(c)
 	how := "shutdown"
 	deadline := time.Now().Add(s.cfg.StopBound)
 	answered := c.client.Shutdown(min(5*time.Second, s.cfg.StopBound)) == nil
@@ -1200,9 +1257,6 @@ func (s *Supervisor) shutdownChild(c *child) {
 		}
 	}
 	s.mu.Lock()
-	if s.cur == c {
-		s.cur = nil
-	}
 	s.how = how
 	s.mu.Unlock()
 	os.RemoveAll(c.dir)
