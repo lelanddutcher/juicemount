@@ -499,7 +499,7 @@ func (rm *ReadaheadManager) runRound(inode uint64, filePath string, maxWorkers i
 	// retain a source handle or any per-read FUSE data gate.
 	func() {
 		defer qosRelease()
-		lease, err := rm.acquireRead(NodeRef{Ino: inode, RelPath: filePath})
+		lease, err := rm.acquireRead(readRefOf(inode, filePath))
 		if err != nil {
 			return
 		}
@@ -547,8 +547,26 @@ func (rm *ReadaheadManager) acquireRead(ref NodeRef) (*readHandleLease, error) {
 // shareReads makes the manager lease from the handler's pool.
 func (rm *ReadaheadManager) shareReads(p *readHandlePool) {
 	rm.mu.Lock()
-	rm.reads = p
+	old, owned := rm.reads, rm.ownsReads
+	rm.reads, rm.ownsReads = p, false
 	rm.mu.Unlock()
+	if owned && old != p {
+		old.Stop()
+	}
+}
+
+// statContext bounds a handle stat by fuseStatTimeout and ends it when the
+// manager stops, so a hung stat cannot hold Stop.
+func (rm *ReadaheadManager) statContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
+	go func() {
+		select {
+		case <-rm.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 // blockGate is the background data-gate slot a speculative block holds. A
@@ -1088,7 +1106,10 @@ func (rm *ReadaheadManager) windowBlocks(inode uint64, tr *readTracker, gen uint
 				// One fstat per round, after the first admitted claim, so a
 				// gate-full round costs no metadata call. It bounds this
 				// round only; the tracker keeps it as a short-lived hint.
-				if attr, err := h.Stat(context.Background()); err == nil && attr.Mode.IsRegular() {
+				sctx, scancel := rm.statContext()
+				attr, serr := h.Stat(sctx)
+				scancel()
+				if serr == nil && attr.Mode.IsRegular() {
 					sizeLimit = attr.Size
 					rm.mu.Lock()
 					tr.sizeHint, tr.sizeHintAt = sizeLimit, time.Now()

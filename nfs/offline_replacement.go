@@ -172,10 +172,12 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 		op.blockReads()
 		return refuse(metadata.ErrMirrorConflict)
 	}
-	h.invalidateReadCaches(source.Path)
-	h.invalidateReadCaches(destination.Path)
+	sourceIno := h.invalidateReadCaches(source.Path)
+	destinationIno := h.invalidateReadCaches(destination.Path)
 	h.invalidatePooledFDs(source.Path)
 	h.invalidatePooledFDs(destination.Path)
+	h.reads.invalidateInode(sourceIno)
+	h.reads.invalidateInode(destinationIno)
 	h.clearWriteSize(source.Path)
 	h.clearWriteSize(destination.Path)
 	// Local acceptance is not a remote namespace change. Peers must not see

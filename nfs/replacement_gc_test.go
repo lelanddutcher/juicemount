@@ -274,7 +274,7 @@ func TestReplacementDeferredGCThroughBG(t *testing.T) {
 	}
 	checkCleaned := func() {
 		t.Helper()
-		for _, key := range []string{boundInodeKey(), "c3_0"} {
+		for _, key := range []string{boundInodeKey(), boundChunkKey(0)} {
 			if n, err := raw.Exists(rctx, key).Result(); err != nil || n != 0 {
 				t.Fatalf("old key %s remains: n=%d err=%v", key, n, err)
 			}

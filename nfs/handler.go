@@ -50,6 +50,7 @@ type JuiceMountHandler struct {
 	engine         Engine          // engine.go: WithEngine's, or a FUSEEngine on fusePath
 	// staleClosed/staleMarked total what flushStaleReads dropped, so
 	// FlushStaleFDs reports reads flushed by an epoch change too.
+	flushFDsMu               sync.Mutex // serializes FlushStaleFDs
 	staleFlushMu             sync.Mutex
 	staleClosed, staleMarked int
 	ownsEngine               bool // the handler made engine; StopHandler closes it
@@ -1137,11 +1138,28 @@ func (h *JuiceMountHandler) flushStaleReads(beforeEpoch uint64) (closed, marked 
 	if h == nil || h.reads == nil {
 		return 0, 0
 	}
+	pendingFUSEReadResults.forgetAll() // a new epoch: no old pread answers a retry
 	closed, marked = h.reads.FlushStaleBefore(beforeEpoch)
 	h.staleFlushMu.Lock()
 	h.staleClosed, h.staleMarked = h.staleClosed+closed, h.staleMarked+marked
 	h.staleFlushMu.Unlock()
 	return closed, marked
+}
+
+// hasOpenReadHandle reports whether a reader holds a read handle of the file,
+// by path or by inode (ino 0: the mirror's). The inode also finds a handle the
+// path no longer names: one unmapped while held, or an engine that binds by
+// inode alone.
+func (h *JuiceMountHandler) hasOpenReadHandle(filename string, ino uint64) bool {
+	if h == nil || h.reads == nil {
+		return false
+	}
+	if ino == 0 && h.store != nil {
+		if e := h.store.LookupByPath(filename); e != nil {
+			ino = e.Inode
+		}
+	}
+	return h.reads.HasOpenRefs(filename) || (ino != 0 && h.reads.HasOpenInode(ino))
 }
 
 // invalidatePooledFDs drops the pooled read AND write fds for one in-mount
@@ -1259,17 +1277,11 @@ func (h *JuiceMountHandler) onContentInvalidated(inMountPath string, isDir bool)
 	}
 }
 
-// dropReadHandles unmaps a file's read handles (by inode and by path) and
-// closes them on their own goroutine: a close is a FUSE call, and the caller
-// holds the Store's or the event intake's locks.
+// dropReadHandles unmaps a file's read handles (by inode and by path) before
+// it returns, so no later open can lease a stale one. The closes run on their
+// own goroutine (invalidateDeferClose).
 func (h *JuiceMountHandler) dropReadHandles(inMountPath string, ino uint64) {
-	if h.reads == nil {
-		return
-	}
-	go func() {
-		h.reads.invalidateInode(ino)
-		h.reads.invalidatePath(inMountPath, false)
-	}()
+	h.reads.invalidateDeferClose(ino, inMountPath, false)
 }
 
 // onScanContentInvalidated is called while Store holds its conditional
@@ -1322,7 +1334,7 @@ func (h *JuiceMountHandler) invalidatePooledReadFDs(inMountPath string) {
 		return
 	}
 	pendingFUSEReadResults.forget(inMountPath, false)
-	h.reads.invalidatePath(inMountPath, false)
+	h.reads.invalidateDeferClose(0, inMountPath, false)
 	if h.fdPool != nil {
 		h.fdPool.InvalidateReads(path.Join(h.fusePath, inMountPath))
 	}
@@ -1333,7 +1345,7 @@ func (h *JuiceMountHandler) invalidatePooledReadFDTree(inMountPath string) {
 		return
 	}
 	pendingFUSEReadResults.forget(inMountPath, true)
-	h.reads.invalidatePath(inMountPath, true)
+	h.reads.invalidateDeferClose(0, inMountPath, true)
 	if h.fdPool != nil {
 		h.fdPool.InvalidateReadsTree(path.Join(h.fusePath, inMountPath))
 	}
@@ -1369,6 +1381,8 @@ func (h *JuiceMountHandler) FlushStaleFDs() (closed, marked int) {
 	// A new mount: no old pread answers a retry; the epoch moves before
 	// the dead descriptors close.
 	pendingFUSEReadResults.forgetAll()
+	h.flushFDsMu.Lock() // one flush at a time, so each reports only its own drops
+	defer h.flushFDsMu.Unlock()
 	h.staleFlushMu.Lock()
 	c0, m0 := h.staleClosed, h.staleMarked
 	h.staleFlushMu.Unlock()
@@ -2019,6 +2033,9 @@ func (h *JuiceMountHandler) prefetchChildren(dirname string) {
 var phantomConfirmMode = os.Getenv("JM_PHANTOM_CONFIRM")
 
 func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) {
+	if h == nil || !h.engineUsesFUSE() {
+		return
+	}
 	// Slow-link gate (2026-07-13, cellular nav diagnosis): each confirmation
 	// is one background FUSE Lstat — µs on LAN, but 100-500ms over a tunnel,
 	// and ONE 500-entry Finder listing spawns hundreds of them (deduped per
@@ -2063,7 +2080,7 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 		if h.hasActiveWriter(filename) {
 			return
 		}
-		if (h.fdPool != nil && h.fdPool.HasOpenRefs(fusePath)) || h.reads.HasOpenRefs(filename) {
+		if (h.fdPool != nil && h.fdPool.HasOpenRefs(fusePath)) || h.hasOpenReadHandle(filename, 0) {
 			return
 		}
 		if spool := h.spool.Load(); spool != nil && spool.HasPending(filename) {
@@ -3062,7 +3079,7 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 				// no active writer still gets purged on the next stat.
 				// Reproducer: scripts/qa-suite/04-fio.sh seqwrite-1m
 				// firing at ~52s into a 512 MiB write.
-			} else if jfs.handler.reads.HasOpenRefs(filename) || (jfs.handler.fdPool != nil && jfs.handler.fdPool.HasOpenRefs(jfs.fullPath(filename))) {
+			} else if jfs.handler.hasOpenReadHandle(filename, 0) || (jfs.handler.fdPool != nil && jfs.handler.fdPool.HasOpenRefs(jfs.fullPath(filename))) {
 				// QA-35 (2026-05-26): NEVER purge a file with an active
 				// reader OR writer. fdPool.HasOpenRefs returns true when
 				// at least one outstanding Get OR GetWrite holds a FD on
@@ -4444,6 +4461,12 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 						"path", filename)
 					return nil, err
 				}
+				if !jfs.handler.engineUsesFUSE() {
+					// The engine does not read the mount: an Lstat of fusePath
+					// says nothing about the file.
+					jmlog.Debug("open ENOENT on a non-FUSE engine — NOT purging", "path", filename)
+					return nil, err
+				}
 				// V2.3 G0: with the mountpoint a plain directory (macFUSE kext
 				// not loaded / mount absent), FUSE Lstat-ENOENT is true for
 				// EVERY backend file not locally present — purging on it would
@@ -4643,6 +4666,9 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 	if err := jfs.handler.cacheBackendError(); err != nil {
 		return nil, err
 	}
+	if !jfs.handler.engineUsesFUSE() && jfs.handler.reads != nil {
+		return jfs.openUnmirroredRead(filename, fullPath, isPinned)
+	}
 	// BOUNDED open: a wedged JuiceFS can't hang this OPEN/READ RPC path.
 	f, err, ok := openFileWithTimeout(metrics.FUSESrcForeground, fullPath, flag, perm, readOpenTimeout())
 	if !ok {
@@ -4656,6 +4682,30 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 	// branch (e == nil, no metadata cache) pick up the same offline policy
 	// as the cachedFile branch.
 	return &billyFile{File: f, name: filename, pinned: isPinned, handler: jfs.handler}, nil
+}
+
+// openUnmirroredRead opens a file the mirror does not hold through the
+// engine's read pool, for an engine that does not read the mount: the host
+// path means nothing to it.
+func (jfs *juiceFS) openUnmirroredRead(filename, fullPath string, pinned bool) (billy.File, error) {
+	h := jfs.handler
+	lease, err := openReadLease(h.reads, NodeRef{RelPath: filename}, fullPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := leaseStat(metrics.FUSESrcForeground, lease, fuseStatTimeout())
+	if err != nil {
+		lease.Release()
+		return nil, err
+	}
+	snap := &snapshotFileInfo{name: path.Base(filename), size: info.Size(), mode: info.Mode(), mtime: info.ModTime(), inode: lease.Ino()}
+	return &cachedFile{name: filename, lease: lease, reads: h.reads, fusePath: fullPath, handler: h, inode: snap.inode,
+		fileSize: snap.size, pinned: pinned, cachedInfo: snap}, nil
+}
+
+// engineUsesFUSE: the engine reads the hidden mount (true without an engine).
+func (h *JuiceMountHandler) engineUsesFUSE() bool {
+	return h == nil || h.engine == nil || h.engine.Caps().UsesFUSE
 }
 
 // TruncateFile implements internal/nfs.FileTruncater. While online the normal
@@ -5245,11 +5295,17 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	//
 	// READ handles move with the name instead (renamePath): they follow the
 	// inode, so only the replaced destination's inode is dropped.
-	jfs.handler.reads.renamePath(oldpath, newpath)
-	if destEntry != nil && !destEntry.IsDir {
-		jfs.handler.reads.invalidateInode(destEntry.Inode)
-	}
+	// A destination the mirror does not hold (or holds under another inode)
+	// still had its own handle bound to the name: drop it before the move
+	// rebinds the name. A rename onto itself moves nothing.
 	tree := oldEntry == nil || oldEntry.IsDir
+	if oldpath != newpath {
+		jfs.handler.reads.invalidatePath(newpath, tree)
+		jfs.handler.reads.renamePath(oldpath, newpath)
+		if destEntry != nil && !destEntry.IsDir && (oldEntry == nil || oldEntry.Inode != destEntry.Inode) {
+			jfs.handler.reads.invalidateInode(destEntry.Inode)
+		}
+	}
 	jfs.handler.invalidateWriteFDs(oldpath, tree)
 	jfs.handler.invalidateWriteFDs(newpath, tree)
 
@@ -6174,6 +6230,35 @@ func readRefOf(ino uint64, name string) NodeRef {
 	return NodeRef{Ino: ino, RelPath: name}
 }
 
+// retainLease returns a reference of the read handle that outlives Close: a
+// pread or stat that times out keeps running on its handle, which must stay
+// open until it returns. Nothing reads f.lease outside fdMu.
+func (f *cachedFile) retainLease() (*readHandleLease, error) {
+	f.fdMu.Lock()
+	defer f.fdMu.Unlock()
+	if f.closed || f.lease == nil {
+		return nil, os.ErrClosed
+	}
+	if l := f.lease.Retain(); l != nil {
+		return l, nil
+	}
+	return nil, os.ErrClosed
+}
+
+// ensureLease is ensureFuseFD and then retainLease. The caller releases it.
+func (f *cachedFile) ensureLease() (*readHandleLease, error) {
+	if err := f.ensureFuseFD(); err != nil {
+		return nil, err
+	}
+	return f.retainLease()
+}
+
+func (f *cachedFile) peekLease() *readHandleLease {
+	f.fdMu.Lock()
+	defer f.fdMu.Unlock()
+	return f.lease
+}
+
 // openReadLease opens or joins the read handle of ref within the read-open
 // bound. Without a pool the file at fusePath opens unpooled, and its lease
 // owns the descriptor: the last Release closes it, even after a timeout.
@@ -6199,6 +6284,9 @@ func openReadLease(reads *readHandlePool, ref NodeRef, fusePath string) (*readHa
 // its descriptor directly: the caller's bounded call holds the data gate, the
 // clock and a private buffer, which the handle's own ReadAt would nest.
 func handleReadAt(h ReadHandle, p []byte, off int64) (int, error) {
+	if h == nil {
+		return 0, os.ErrClosed
+	}
 	if fh, ok := h.(*fuseReadHandle); ok {
 		return fh.f.ReadAt(p, off)
 	}
@@ -6216,10 +6304,25 @@ func handleLabel(h ReadHandle) string {
 	return fmt.Sprintf("ino:%d", h.Ino())
 }
 
-// leaseReadFunc is the pread of a lease's handle, see handleReadAt.
-func leaseReadFunc(l *readHandleLease) func([]byte, int64) (int, error) {
-	h := l.Handle()
-	return func(p []byte, off int64) (int, error) { return handleReadAt(h, p, off) }
+// leasedRead is the pread of l, a reference the caller hands over. The
+// reference is released when the pread returns, so a Close after a timeout
+// cannot close the handle under it. unused releases it when the bounded call
+// never started the pread (data gate full, or it joined a pending pread).
+func leasedRead(l *readHandleLease) (read func([]byte, int64) (int, error), unused func()) {
+	var state atomic.Int32 // 0 not started, 1 running, 2 given up
+	read = func(p []byte, off int64) (int, error) {
+		if !state.CompareAndSwap(0, 1) {
+			return 0, os.ErrClosed
+		}
+		defer l.Release()
+		return handleReadAt(l.Handle(), p, off)
+	}
+	unused = func() {
+		if state.CompareAndSwap(0, 2) {
+			l.Release()
+		}
+	}
+	return read, unused
 }
 
 // leaseStat is one bounded stat of a lease's handle, as an os.FileInfo.
@@ -6229,20 +6332,34 @@ func leaseStat(src metrics.FUSESource, l *readHandleLease, bound time.Duration) 
 		return nil, os.ErrClosed
 	}
 	if fh, ok := h.(*fuseReadHandle); ok {
-		return boundedDescriptorStatFromSource(src, fh.f, bound)
+		rl := l.Retain() // held until a timed-out fstat returns
+		if rl == nil {
+			return nil, os.ErrClosed
+		}
+		return boundedDescriptorStatRelease(src, fh.f, bound, rl.Release)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
 	a, err := h.Stat(ctx)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil, errFUSETimeout // JUKEBOX, not EIO
+		}
 		return nil, err
 	}
 	return &snapshotFileInfo{size: a.Size, mode: a.Mode, mtime: a.Mtime, isDir: a.Mode.IsDir(), inode: a.Ino}, nil
 }
 
-// boundedFUSELeaseReadAt is boundedFUSEFileReadAt over a lease.
+// boundedFUSELeaseReadAt is boundedFUSEFileReadAt over a lease. It keeps its
+// own reference for as long as the pread runs; the caller keeps theirs.
 func boundedFUSELeaseReadAt(l *readHandleLease, p []byte, off int64, bound time.Duration) (int, error) {
-	n, err, _ := boundedFUSEReadCall(leaseReadFunc(l), p, off, bound, nil, nil)
+	rl := l.Retain()
+	if rl == nil {
+		return 0, os.ErrClosed
+	}
+	read, unused := leasedRead(rl)
+	n, err, _ := boundedFUSEReadCall(read, p, off, bound, nil, nil)
+	unused()
 	return n, err
 }
 
@@ -6328,7 +6445,14 @@ func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off in
 }
 
 func (f *cachedFile) boundedFUSEReadAt(p []byte, off int64) (int, error) {
-	return joinOrReadFUSE(leaseReadFunc(f.lease), f.pendingReadKey(off, len(p)), f.name, p, off, fuseReadTimeout())
+	l, err := f.retainLease()
+	if err != nil {
+		return 0, err
+	}
+	read, unused := leasedRead(l)
+	n, err := joinOrReadFUSE(read, f.pendingReadKey(off, len(p)), f.name, p, off, fuseReadTimeout())
+	unused()
+	return n, err
 }
 
 // pendingReadKey names this read for the JUKEBOX-retry join, or returns nil
@@ -6336,13 +6460,14 @@ func (f *cachedFile) boundedFUSEReadAt(p []byte, off int64) (int, error) {
 // takes (AppleDouble ._ files, .DS_Store and the like), because a complete
 // read of one seeds that shared cache.
 func (f *cachedFile) pendingReadKey(off int64, n int) *pendingReadKey {
-	if f.cachedInfo == nil || f.lease == nil || f.inode == 0 || syntheticInode(f.inode) ||
+	l := f.peekLease()
+	if f.cachedInfo == nil || l == nil || f.inode == 0 || syntheticInode(f.inode) ||
 		isAppleDoubleNFSPath(f.name) || cacheableMetaName(path.Base(f.name)) {
 		return nil
 	}
 	return &pendingReadKey{
 		name: f.name, ino: f.inode, size: f.cachedInfo.size, mtime: f.cachedInfo.mtime.UnixNano(),
-		version: f.cacheIdentity.Version, epoch: f.lease.Epoch(), off: off, n: n,
+		version: f.cacheIdentity.Version, epoch: l.Epoch(), off: off, n: n,
 	}
 }
 
@@ -6443,10 +6568,12 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 	f.sourceProof = nil
 	f.sourceProofMu.Unlock()
 	proof := f.handler.beginStrongSidecarRead(f.name)
-	if err := f.ensureFuseFD(); err != nil {
+	l, err := f.ensureLease()
+	if err != nil {
 		return 0, err
 	}
-	info, err := leaseStat(metrics.FUSESrcForeground, f.lease, fuseStatTimeout())
+	defer l.Release()
+	info, err := leaseStat(metrics.FUSESrcForeground, l, fuseStatTimeout())
 	if err != nil {
 		return 0, err
 	}
@@ -6465,6 +6592,15 @@ func (f *cachedFile) LiveSize() (int64, bool) {
 }
 
 func boundedDescriptorStatFromSource(src metrics.FUSESource, fd *os.File, bound time.Duration) (os.FileInfo, error) {
+	return boundedDescriptorStatRelease(src, fd, bound, nil)
+}
+
+// boundedDescriptorStatRelease runs release once the fstat has returned (or
+// never ran): fd stays valid for a stat that outlives the bound.
+func boundedDescriptorStatRelease(src metrics.FUSESource, fd *os.File, bound time.Duration, release func()) (os.FileInfo, error) {
+	if release == nil {
+		release = func() {}
+	}
 	gate, gateLabel := fuseFstatGate, metrics.FUSEGateFstat
 	if src == metrics.FUSESrcSidecarWarm {
 		gate, gateLabel = fuseGateForSource(src)
@@ -6475,6 +6611,7 @@ func boundedDescriptorStatFromSource(src metrics.FUSESource, fd *os.File, bound 
 	gateWait, depth, acquired := acquireFUSEGate(gate, timer)
 	if !acquired {
 		metrics.Default().ObserveFUSECall(src, metrics.FUSEOpFstat, gateLabel, 0, gateWait, time.Since(start), metrics.FUSEOutcomeGateTimeout)
+		release()
 		return nil, errFUSETimeout
 	}
 	type result struct {
@@ -6486,6 +6623,7 @@ func boundedDescriptorStatFromSource(src metrics.FUSESource, fd *os.File, bound 
 		fi, err := fd.Stat()
 		ch <- result{fi, err}
 		<-gate
+		release()
 	}()
 	select {
 	case r := <-ch:
@@ -6859,7 +6997,14 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 		if trace != nil {
 			fuseStart = time.Now()
 		}
-		bn, berr, done := readAtCallBounded(leaseReadFunc(f.lease), tmp, off, bound, nil)
+		rl, lerr := f.retainLease()
+		if lerr != nil {
+			releaseOfflineReadBuf(tmp, true) // no pread started
+			return 0, pin.ErrOfflineNotAvailable
+		}
+		read, unused := leasedRead(rl)
+		bn, berr, done := readAtCallBounded(read, tmp, off, bound, nil)
+		unused()
 		if trace != nil {
 			trace.FUSEReadNS += time.Since(fuseStart).Nanoseconds()
 		}
@@ -7145,7 +7290,9 @@ func (f *cachedFile) readUnprotected(p []byte) (int, error) {
 	f.fdMu.Unlock()
 	n, err := f.boundedFUSEReadAt(p, pos)
 	f.fdMu.Lock()
-	f.pos = pos + int64(n)
+	if !f.closed {
+		f.pos = pos + int64(n)
+	}
 	f.fdMu.Unlock()
 	return n, err
 }
@@ -7154,24 +7301,33 @@ func (f *cachedFile) readUnprotected(p []byte) (int, error) {
 func (f *cachedFile) Write(p []byte) (int, error) { return 0, syscall.EBADF }
 
 func (f *cachedFile) Seek(offset int64, whence int) (int64, error) {
-	if err := f.ensureFuseFD(); err != nil {
-		return 0, err
+	if whence != io.SeekStart && whence != io.SeekCurrent && whence != io.SeekEnd {
+		return 0, syscall.EINVAL
 	}
-	f.fdMu.Lock()
-	defer f.fdMu.Unlock()
-	var base int64
-	switch whence {
-	case io.SeekStart:
-	case io.SeekCurrent:
-		base = f.pos
-	case io.SeekEnd:
-		attr, err := f.lease.Handle().Stat(context.Background())
+	var size int64
+	if whence == io.SeekEnd {
+		// The stat can wait on a busy mount: it runs with no lock held.
+		l, err := f.ensureLease()
 		if err != nil {
 			return 0, err
 		}
-		base = attr.Size
-	default:
-		return 0, syscall.EINVAL
+		info, err := leaseStat(metrics.FUSESrcForeground, l, fuseStatTimeout())
+		l.Release()
+		if err != nil {
+			return 0, err
+		}
+		size = info.Size()
+	}
+	f.fdMu.Lock()
+	defer f.fdMu.Unlock()
+	if f.closed {
+		return 0, os.ErrClosed
+	}
+	base := size
+	if whence == io.SeekCurrent {
+		base = f.pos
+	} else if whence == io.SeekStart {
+		base = 0
 	}
 	if base+offset < 0 {
 		return 0, syscall.EINVAL

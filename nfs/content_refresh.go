@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -613,7 +614,7 @@ func (h *JuiceMountHandler) refreshContentNow(inode uint64, fusePath string) err
 // BEFORE the pooled descriptor is dropped (the deferred close would hide that
 // a handle is still open) and before the mirror changes.
 func (h *JuiceMountHandler) refreshContent(inMountPath string, inode uint64) {
-	if h == nil || h.contentRefresh == nil || inMountPath == "" || inode == 0 || syntheticInode(inode) || h.reads == nil {
+	if h == nil || h.contentRefresh == nil || inMountPath == "" || inode == 0 || syntheticInode(inode) || (h.reads == nil && h.fdPool == nil) {
 		return
 	}
 	full := path.Join(h.fusePath, inMountPath)
@@ -633,9 +634,24 @@ func (h *JuiceMountHandler) refreshContent(inMountPath string, inode uint64) {
 }
 
 // recentlyOpened reports whether the read pool holds, or lately held, a
-// handle of inode.
-func (h *JuiceMountHandler) recentlyOpened(inode uint64, _ string) bool {
-	return h != nil && h.reads.RecentlyOpened(inode, 0)
+// handle of inode, or the write pool (FDPool.RecentlyOpened) fusePath: both
+// paths are cleaned before the mount prefix is stripped.
+func (h *JuiceMountHandler) recentlyOpened(inode uint64, fusePath string) bool {
+	if h == nil {
+		return false
+	}
+	if h.reads.RecentlyOpened(inode, 0) {
+		return true
+	}
+	if h.fdPool == nil || fusePath == "" {
+		return false
+	}
+	root, full := path.Clean(h.fusePath), path.Clean(fusePath)
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	if !strings.HasPrefix(full, prefix) {
+		return false
+	}
+	return h.fdPool.RecentlyOpened(path.Join(root, strings.TrimPrefix(full, prefix)))
 }
 
 // contentRefreshPending reports whether a READ of inode would wait for a
