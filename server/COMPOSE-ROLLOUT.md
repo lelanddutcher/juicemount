@@ -944,36 +944,47 @@ the key of a revoked Mac by hand (`mc admin user svcacct rm <alias>
 <access key>`), or switch per-Mac keys on again and the Manager removes the
 keys of revoked Macs.
 
-**Rotating `jm-keyadmin` and break-glass revoke.** Keep
-`JM_OBJ_KEYADMIN_ACCESS_KEY=jm-keyadmin` (renaming it leaves the old user
-active until removed with `mcroot admin user rm r <old>`):
+**Rotating `jm-keyadmin` and break-glass revoke.** On a setup install (no
+checkout), substitute `<data>/compose/jm-compose` for
+`$C -f server/docker-compose.yml`. Keep `JM_OBJ_KEYADMIN_ACCESS_KEY=jm-keyadmin`
+(renaming it leaves the old user active until removed with
+`mcroot admin user rm r <old>`):
 
-1. Generate a new 32-40 char `[A-Za-z0-9]` secret (`openssl rand -hex 20`)
+1. Generate a new 32–40 char `[A-Za-z0-9]` secret (`openssl rand -hex 20`)
    and update `JM_OBJ_KEYADMIN_SECRET_KEY` in `server/.env` (or
-   `<data>/compose/.env` on a setup install). If compromise is suspected,
-   first run `mcroot admin user rm r jm-keyadmin` (and inspect
-   `mcroot admin user svcacct ls r jm-gc` / `jm-client` for stray keys),
-   since `jm-keyadmin` can mint service accounts under any non-root user.
-2. Re-run `minio-keys` and recreate `minio-keyd`:
-   `$C -f server/docker-compose.yml up --no-deps minio-keys && $C -f server/docker-compose.yml up -d --no-deps minio-keyd`.
-   Check `minio-keys` logs for `jm-keyadmin: policy jm-keyadmin, enabled`
-   and `minio-keyd` logs for `managing service accounts under jm-macs`.
-3. Verify the previous secret fails (same `M` as "Rotating the shared object
-   key"; `read -rs OLD && export OLD`):
-   `docker exec -e OLD "$M" sh -c 'MC_HOST_o="http://jm-keyadmin:$OLD@127.0.0.1:9000" mc admin user svcacct ls o jm-macs' 2>&1 | grep -q 'signature we calculated does not match' && echo OLD-REFUSED; unset OLD`.
+   `<data>/compose/.env`). If compromise is suspected, first run
+   `mcroot admin user rm r jm-keyadmin` and audit `mcroot admin user ls r`
+   plus `mcroot admin user svcacct ls r` on `jm-gc`, `jm-client`, and
+   `jm-macs` for stray accounts (`jm-keyadmin` can mint service accounts
+   under any non-root user).
+2. Re-run `minio-keys`: `$C -f server/docker-compose.yml up --no-deps minio-keys`.
+   Because `minio-keys` exits `0` even if `jm-keyadmin` provisioning fails,
+   verify its log shows `jm-keyadmin: policy jm-keyadmin, enabled` and has
+   no `ERROR: per-Mac object keys NOT provisioned` **before** recreating
+   `minio-keyd`: `$C -f server/docker-compose.yml up -d --no-deps minio-keyd`.
+   `minio-keyd` logs `managing service accounts under jm-macs` before its
+   first MinIO call, so also check its log has no `svcacct ls jm-macs failed`
+   error (or verify `objkeys/applied.json` advances `verified_ms` cleanly).
+3. Verify the previous secret fails and the new secret works (same `M` as
+   "Rotating the shared object key"; `read -rs OLD && export OLD`, then `NEW`):
+   `docker exec -e OLD "$M" sh -c 'MC_HOST_o="http://jm-keyadmin:$OLD@127.0.0.1:9000" mc admin user svcacct ls o jm-macs' 2>&1 | grep -q 'signature we calculated does not match' && echo OLD-REFUSED; unset OLD`
+   and `docker exec -e NEW "$M" sh -c 'MC_HOST_n="http://jm-keyadmin:$NEW@127.0.0.1:9000" mc admin user svcacct ls n jm-macs >/dev/null' && echo NEW-OK; unset NEW`.
 
 For emergency or offline Mac key revocation from the NAS CLI (runs
-`server/minio/keyd.sh` against `jm-macs`-parented keys only; independent of
-`desired.json`, `JM_OBJKEYS_DIR`, and `JM_OBJ_PER_MAC_SERVER`):
+`server/minio/keyd.sh` against managed `mac-<12hex>-<gen>` keys under
+`jm-macs` only; independent of `desired.json`, `JM_OBJKEYS_DIR`, and
+`JM_OBJ_PER_MAC_SERVER`):
 
 ```bash
 $C -f server/docker-compose.yml run --rm --no-deps --entrypoint /bin/bash \
   minio-keyd /jm-minio/keyd.sh --revoke mac-<12hex>          # or mac-<12hex>-<gen>, or --revoke-all --yes
 ```
 
-If `minio-keyd` is still running with `JM_OBJ_PER_MAC_SERVER=1`, also
-revoke the Mac(s) in the Manager (or stop `minio-keyd`) so `desired.json`
-does not re-mint them on the next cycle.
+`--revoke-all --yes` removes only managed `mac-<12hex>-<gen>` keys under
+`jm-macs`, not rogue unmanaged keys an attacker may have minted. If
+`minio-keyd` is still running with `JM_OBJ_PER_MAC_SERVER=1`, also revoke
+the Mac(s) in the Manager (or stop `minio-keyd`) so `desired.json` does not
+re-mint them on the next cycle.
 
 Offline tests for the scripts (fake `mc`, no MinIO needed):
 
