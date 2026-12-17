@@ -20,9 +20,8 @@ import (
 
 const (
 	// Readahead triggers after this many consecutive sequential reads on the same
-	// inode. Historical default; the live value comes from the network profile
-	// (netprofile.ReadaheadPolicy.SeqThreshold) when one is wired — medium-class
-	// policy equals this exactly, so an unprofiled/LAN run is unchanged.
+	// inode when no profile is wired. Wired profiles supply per-class thresholds
+	// via netprofile.ReadaheadPolicy (e.g., ClassFast=2, ClassMedium=4).
 	sequentialThreshold = 3
 
 	// Number of blocks to prefetch ahead of the current read position.
@@ -58,9 +57,13 @@ const (
 // it, so a reader that is merely waiting is not dropped.
 const windowIdleStop = 5 * time.Second
 
-// errPrefetchStopped marks a windowed block that gave its gate back because
-// offline or Stop won after admission.
-var errPrefetchStopped = errors.New("readahead: stopped")
+// errPrefetchStopped marks a windowed block that stopped because offline,
+// Stop, or cancellation won after admission. errPrefetchShed marks a block that
+// was shed due to FUSE gate or backend bulk-lane contention.
+var (
+	errPrefetchStopped = errors.New("readahead: stopped")
+	errPrefetchShed    = errors.New("readahead: shed")
+)
 
 // windowBufPool recycles 4 MB block buffers between windowed block reads.
 var windowBufPool = sync.Pool{New: func() any {
@@ -99,8 +102,8 @@ type ReadaheadManager struct {
 	mappingCapture func(uint64, string) *readaheadMappingJob
 
 	// profile drives link-aware prefetch policy (depth/width/enable) and is fed
-	// throughput samples from prefetch block reads. nil → historical defaults
-	// (medium policy), so an unwired manager behaves exactly as before.
+	// throughput samples from prefetch block reads. nil → standalone defaults
+	// (SeqThreshold: 3, Blocks: 8, Workers: 4, serial).
 	profile *netprofile.Profile
 
 	mu             sync.Mutex
@@ -201,8 +204,10 @@ type readTracker struct {
 	// past it (the file grew).
 	windowEOF int64
 	// roundGen identifies the round that owns pumping; a round clears
-	// pumping only while it still owns it.
+	// pumping only while it still owns it. seekGen increments on real seeks so
+	// delayed sheds from a pre-seek round never rewind a post-seek window.
 	roundGen uint64
+	seekGen  uint64
 	// sizeHint is the file size a round last saw with fstat, at sizeHintAt.
 	// It is a hint, not an EOF: within sizeHintTTL no new round starts for
 	// blocks at or past it, and after that a round re-checks, so a file that
@@ -409,6 +414,7 @@ func (rm *ReadaheadManager) OnReadSized(inode uint64, offset int64, size int, fi
 		// subreads (within one block back) keeps the window.
 		if (offset <= math.MaxInt64-readaheadBlockSize && offset+readaheadBlockSize < tracker.lastOffset) || offset > maxSeqOffset {
 			tracker.windowNext, tracker.windowEnd, tracker.windowEOF = 0, 0, 0
+			tracker.seekGen++
 		}
 	}
 	tracker.lastOffset = offset
@@ -776,10 +782,10 @@ func (rm *ReadaheadManager) runRoundWithHandle(inode uint64, filePath string, ma
 	return ran
 }
 
-// handleFile is the descriptor behind a FUSE handle, nil for any other. The
-// test hooks above take it.
+// handleFile is the descriptor behind a FUSE handle (including epochHandle
+// wrappers), nil for any other. The test hooks above take it.
 func handleFile(h ReadHandle) *os.File {
-	if fh, ok := h.(*fuseReadHandle); ok {
+	if fh := unwrapFuseHandle(h); fh != nil {
 		return fh.f
 	}
 	return nil
@@ -879,7 +885,7 @@ func (rm *ReadaheadManager) readBlock(h ReadHandle, buf []byte, off int64, g *bl
 				rel, ok := g.acquire()
 				if !ok {
 					metrics.Default().IncReadQoSPrefetchShed()
-					return got, active, errPrefetchStopped
+					return got, active, errPrefetchShed
 				}
 				g.release = rel
 			}
@@ -1016,6 +1022,8 @@ func (rm *ReadaheadManager) serialBlocks(rh *roundHandle, mapping *readaheadMapp
 
 		var stopErr error
 		func() {
+			g := &blockGate{}
+			defer g.drop()
 			defer rm.releaseInflightBlock(key)
 			cancelFn := func() bool {
 				return !rm.effectivePolicy().Enabled || (mapping != nil && mapping.b.workCtx.Err() != nil)
@@ -1054,26 +1062,25 @@ func (rm *ReadaheadManager) serialBlocks(rh *roundHandle, mapping *readaheadMapp
 				}
 				rh.directOK.Store(false)
 			}
-			gateRelease, gateOK, hasGate := func() {}, true, false
+			hasGate := false
 			if rm.usesFUSE() {
-				gateRelease, gateOK = tryAcquireFUSEDataBackground()
+				rel, gateOK := tryAcquireFUSEDataBackground()
 				if !gateOK {
 					metrics.Default().IncReadQoSPrefetchShed()
 					return
 				}
+				g.release = rel
 				hasGate = true
 			}
 			if rm.afterPrefetchGate != nil {
 				rm.afterPrefetchGate()
 			}
 			if !rm.prefetchAllowed() {
-				gateRelease()
 				stopErr = errPrefetchStopped
 				return
 			}
 			h, herr := rh.ensureHandle()
 			if herr != nil {
-				gateRelease()
 				stopErr = herr
 				return
 			}
@@ -1081,10 +1088,10 @@ func (rm *ReadaheadManager) serialBlocks(rh *roundHandle, mapping *readaheadMapp
 				rel, ok := tryAcquireFUSEDataBackground()
 				if !ok {
 					metrics.Default().IncReadQoSPrefetchShed()
-					stopErr = errPrefetchStopped
+					stopErr = errPrefetchShed
 					return
 				}
-				gateRelease = rel
+				g.release = rel
 				hasGate = true
 			}
 			if buf == nil {
@@ -1095,12 +1102,12 @@ func (rm *ReadaheadManager) serialBlocks(rh *roundHandle, mapping *readaheadMapp
 				readTimeline("rt readahead block start", "path", handleLabel(h), "offset", off, "kind", "serial")
 			}
 			t0 := time.Now()
-			g := &blockGate{release: gateRelease, acquire: func() (func(), bool) {
+			g.acquire = func() (func(), bool) {
 				if hasGate || handleFile(h) != nil || rm.usesFUSE() {
 					return tryAcquireFUSEDataBackground()
 				}
 				return func() {}, true
-			}}
+			}
 			n, active, err := rm.readBlock(h, buf, off, g, cancelFn)
 			g.drop()
 			if trace {
@@ -1176,6 +1183,7 @@ func (rm *ReadaheadManager) extendWindowLocked(inode uint64, tracker *readTracke
 	tracker.pumping = true
 	tracker.roundGen++
 	gen := tracker.roundGen
+	seekGen := tracker.seekGen
 	rm.statsMu.Lock()
 	rm.triggered++
 	rm.statsMu.Unlock()
@@ -1183,7 +1191,7 @@ func (rm *ReadaheadManager) extendWindowLocked(inode uint64, tracker *readTracke
 	rm.wg.Add(1)
 	go func() {
 		defer rm.wg.Done()
-		rm.pumpWindow(inode, tracker, filePath, policy, gen)
+		rm.pumpWindow(inode, tracker, filePath, policy, gen, seekGen)
 	}()
 }
 
@@ -1401,14 +1409,14 @@ func acquireWindowGate() (release func(), ok bool) {
 // mapping preparation run for each round's chunks. The round gives up
 // pumping as soon as it stops claiming, before it waits out its last blocks
 // and before mapping preparation, so the next read can start the next round.
-func (rm *ReadaheadManager) pumpWindow(inode uint64, tr *readTracker, filePath string, policy netprofile.ReadaheadPolicy, gen uint64) {
+func (rm *ReadaheadManager) pumpWindow(inode uint64, tr *readTracker, filePath string, policy netprofile.ReadaheadPolicy, gen, seekGen uint64) {
 	defer func() {
 		rm.mu.Lock()
 		releaseRoundLocked(tr, gen)
 		rm.mu.Unlock()
 	}()
 	rm.runRoundWithHandle(inode, filePath, policy.Workers, func(rh *roundHandle, mapping *readaheadMappingJob) {
-		rm.windowBlocks(inode, tr, filePath, gen, rh, mapping, policy.Blocks)
+		rm.windowBlocks(inode, tr, filePath, gen, seekGen, rh, mapping, policy.Blocks)
 	})
 }
 
@@ -1421,7 +1429,7 @@ func (rm *ReadaheadManager) pumpWindow(inode uint64, tr *readTracker, filePath s
 // offline/Stop. When it stops claiming it releases pumping in the same
 // critical section as that decision where the decision depends on the
 // window, so a read that extends the window right then starts a new round.
-func (rm *ReadaheadManager) windowBlocks(inode uint64, tr *readTracker, filePath string, gen uint64, rh *roundHandle, mapping *readaheadMappingJob, maxBlocks int) {
+func (rm *ReadaheadManager) windowBlocks(inode uint64, tr *readTracker, filePath string, gen, seekGen uint64, rh *roundHandle, mapping *readaheadMappingJob, maxBlocks int) {
 	chanCap := maxReadaheadWorkers
 	if maxBlocks > chanCap {
 		chanCap = maxBlocks
@@ -1535,6 +1543,11 @@ func (rm *ReadaheadManager) windowBlocks(inode uint64, tr *readTracker, filePath
 				} else if rh.directOK.Load() {
 					sz, serr := rm.statDirectRoundSize(rh)
 					if serr != nil || sz <= 0 {
+						if serr == nil && sz == 0 {
+							rm.mu.Lock()
+							tr.sizeHint, tr.sizeHintAt = 0, time.Now()
+							rm.mu.Unlock()
+						}
 						gateRelease()
 						ok = false
 					} else {
@@ -1566,11 +1579,13 @@ func (rm *ReadaheadManager) windowBlocks(inode uint64, tr *readTracker, filePath
 			metrics.Default().IncReadQoSPrefetchShed()
 			rm.mu.Lock()
 			delete(rm.inflightBlocks, claimedKey)
-			if tr.windowNext == advanceBlock(off) {
+			if tr.roundGen == gen && tr.seekGen == seekGen && tr.windowNext == advanceBlock(off) {
 				tr.windowNext = off
 			}
 			stopClaims = true
-			releaseRoundLocked(tr, gen)
+			if inflight == 0 {
+				releaseRoundLocked(tr, gen)
+			}
 			rm.mu.Unlock()
 			if inflight == 0 {
 				return
@@ -1591,10 +1606,19 @@ func (rm *ReadaheadManager) windowBlocks(inode uint64, tr *readTracker, filePath
 		if r.err != nil {
 			if r.shed {
 				rm.mu.Lock()
-				if tr.windowNext > r.off && tr.windowEnd > r.off && (tr.lastOffset < readaheadBlockSize || tr.lastOffset-readaheadBlockSize < r.off) {
+				if tr.roundGen == gen && tr.seekGen == seekGen && tr.windowNext > r.off {
 					tr.windowNext = r.off
 				}
 				rm.mu.Unlock()
+				// Drain remaining in-flight blocks before releasing tr.pumping
+				// so a follow-up round cannot race ahead past the lowest shed offset.
+				stopClaims = true
+				if inflight == 0 {
+					rm.mu.Lock()
+					releaseRoundLocked(tr, gen)
+					rm.mu.Unlock()
+				}
+				continue
 			}
 			if errors.Is(r.err, io.EOF) {
 				eof := int64(math.MaxInt64)
@@ -1605,7 +1629,7 @@ func (rm *ReadaheadManager) windowBlocks(inode uint64, tr *readTracker, filePath
 				rm.clampWindowEOFLocked(tr, eof)
 				rm.mu.Unlock()
 			}
-			stop() // EOF, error, shed, or offline/Stop after admission
+			stop() // EOF, error, or offline/Stop after admission
 		}
 	}
 }
@@ -1626,8 +1650,11 @@ func (rm *ReadaheadManager) windowBlockCancel(inode uint64, tr *readTracker, off
 }
 
 // windowBlock reads or directly prefetches one aligned block while holding any
-// acquired gate slot, releasing the in-flight dedup key BEFORE sending on done.
+// acquired gate slot, releasing both the gate slot and the in-flight dedup key
+// BEFORE sending on done (and via defer on panic).
 func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, key blockInflightKey, hasGate bool, gateRelease func(), mapping *readaheadMappingJob, done chan<- windowResult, cancel func() bool) {
+	g := &blockGate{release: gateRelease}
+	defer g.drop()
 	released := false
 	defer func() {
 		if !released {
@@ -1635,6 +1662,7 @@ func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, k
 		}
 	}()
 	finish := func(res windowResult) {
+		g.drop()
 		released = true
 		rm.releaseInflightBlock(key)
 		done <- res
@@ -1643,7 +1671,6 @@ func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, k
 		rm.afterPrefetchGate()
 	}
 	if !rm.prefetchAllowed() || (cancel != nil && cancel()) {
-		gateRelease()
 		finish(windowResult{off: off, err: errPrefetchStopped})
 		return
 	}
@@ -1651,7 +1678,6 @@ func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, k
 		blockLen := int64(readaheadBlockSize)
 		if knownSize > 0 {
 			if off >= knownSize {
-				gateRelease()
 				finish(windowResult{off: off, err: io.EOF, direct: true})
 				return
 			}
@@ -1663,22 +1689,19 @@ func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, k
 			blockLen = math.MaxInt64 - off
 		}
 		if blockLen <= 0 {
-			gateRelease()
 			finish(windowResult{off: off, err: io.EOF, direct: true})
 			return
 		}
 		perr := rm.directPrefetchBlock(rh.eng, rh.inode, rh.filePath, off, blockLen, mapping, cancel)
 		if perr == nil {
-			gateRelease()
 			finish(windowResult{off: off, n: int(blockLen), direct: true})
 			return
 		}
 		if !errors.Is(perr, syscall.ENOSYS) {
-			gateRelease()
 			shed := false
 			if errors.Is(perr, syscall.EAGAIN) || errors.Is(perr, syscall.EBUSY) {
 				metrics.Default().IncReadQoSPrefetchShed()
-				perr = errPrefetchStopped
+				perr = errPrefetchShed
 				shed = true
 			}
 			finish(windowResult{off: off, err: perr, direct: true, shed: shed})
@@ -1688,7 +1711,6 @@ func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, k
 	}
 	h, herr := rh.ensureHandle()
 	if herr != nil {
-		gateRelease()
 		finish(windowResult{off: off, err: herr})
 		return
 	}
@@ -1696,10 +1718,10 @@ func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, k
 		rel, ok := acquireWindowGate()
 		if !ok {
 			metrics.Default().IncReadQoSPrefetchShed()
-			finish(windowResult{off: off, err: errPrefetchStopped, shed: true})
+			finish(windowResult{off: off, err: errPrefetchShed, shed: true})
 			return
 		}
-		gateRelease = rel
+		g.release = rel
 		hasGate = true
 	}
 	bp := windowBufPool.Get().(*[]byte)
@@ -1710,12 +1732,12 @@ func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, k
 			"gate_total", total, "gate_background", bg, "demand_inflight", foregroundDemand.inflight())
 	}
 	t0 := time.Now()
-	g := &blockGate{release: gateRelease, acquire: func() (func(), bool) {
+	g.acquire = func() (func(), bool) {
 		if hasGate || handleFile(h) != nil || rm.usesFUSE() {
 			return acquireWindowGate()
 		}
 		return func() {}, true
-	}}
+	}
 	n, dur, err := rm.readBlock(h, *bp, off, g, cancel)
 	g.drop()
 	if trace {
@@ -1726,8 +1748,7 @@ func (rm *ReadaheadManager) windowBlock(rh *roundHandle, off, knownSize int64, k
 	if err == nil && n < readaheadBlockSize {
 		err = io.EOF
 	}
-	shed := errors.Is(err, errPrefetchStopped) && rm.prefetchAllowed() && (cancel == nil || !cancel())
-	finish(windowResult{off: off, n: n, err: err, dur: dur, shed: shed})
+	finish(windowResult{off: off, n: n, err: err, dur: dur, shed: errors.Is(err, errPrefetchShed)})
 }
 
 // Stats returns readahead statistics.

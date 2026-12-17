@@ -638,6 +638,226 @@ func TestReadaheadMaxInt64NoOverflow(t *testing.T) {
 	waitWindowIdle(t, rm, 715)
 }
 
+// High #1 regression: Round 1 drain-before-release on shed + seekGen guard.
+func TestReadaheadSeekGuardAndMultiShedDrain(t *testing.T) {
+	t.Setenv("JM_SERVER_READAHEAD", "")
+	resetPrefetchOfflineState(t)
+	forceDefaultClass(t, netprofile.ClassFast)
+
+	t.Run("multi-shed-drains-to-lowest-offset", func(t *testing.T) {
+		eng := &prefetchMockEngine{poolMockEngine: newPoolMockEngine()}
+		eng.caps = EngineCaps{UsesFUSE: false, SupportsDirectPrefetch: true, ReadLaneWidth: 32}
+		entered4M := make(chan struct{})
+		release4M := make(chan struct{})
+		shed8M := make(chan struct{})
+		eng.prefetchFn = func(_ context.Context, _ NodeRef, off, _ int64) error {
+			if off == 4<<20 {
+				close(entered4M)
+				<-release4M
+				return syscall.EAGAIN
+			}
+			if off == 8<<20 {
+				select {
+				case <-shed8M:
+				default:
+					close(shed8M)
+				}
+				return syscall.EAGAIN
+			}
+			return nil
+		}
+		pool := newReadHandlePool(eng, 0, 0)
+		defer pool.Stop()
+
+		rm := NewReadaheadManager(t.TempDir(), nil, fastProfile(t))
+		defer rm.Stop()
+		rm.shareReads(pool)
+
+		const inode = uint64(716)
+		for i := 0; i < 3; i++ {
+			rm.OnReadSized(inode, int64(i)*1<<20, 1<<20, "multished.mov", 128<<20)
+		}
+		<-entered4M
+		<-shed8M
+		// Give windowBlocks a moment to process 8M's shed while 4M is still draining.
+		time.Sleep(20 * time.Millisecond)
+		rm.mu.Lock()
+		pumpingWhile4MHeld := rm.trackers[inode].pumping
+		rm.mu.Unlock()
+		if !pumpingWhile4MHeld {
+			close(release4M)
+			t.Fatal("tr.pumping was released before 4M finished draining")
+		}
+		close(release4M)
+		waitWindowIdle(t, rm, inode)
+
+		rm.mu.Lock()
+		next := rm.trackers[inode].windowNext
+		rm.mu.Unlock()
+		if next != 4<<20 {
+			t.Fatalf("tr.windowNext = %d after out-of-order sheds (8M then 4M), want 4MiB", next)
+		}
+	})
+
+	t.Run("delayed-shed-never-rewinds-post-seek-round", func(t *testing.T) {
+		eng := &prefetchMockEngine{poolMockEngine: newPoolMockEngine()}
+		eng.caps = EngineCaps{UsesFUSE: false, SupportsDirectPrefetch: true, ReadLaneWidth: 32}
+		entered4M := make(chan struct{})
+		release4M := make(chan struct{})
+		var round1Done atomic.Bool
+		eng.prefetchFn = func(_ context.Context, _ NodeRef, off, _ int64) error {
+			if off == 4<<20 && !round1Done.Swap(true) {
+				close(entered4M)
+				<-release4M
+				return syscall.EAGAIN
+			}
+			return nil
+		}
+		pool := newReadHandlePool(eng, 0, 0)
+		defer pool.Stop()
+
+		rm := NewReadaheadManager(t.TempDir(), nil, fastProfile(t))
+		defer rm.Stop()
+		rm.shareReads(pool)
+
+		const inode = uint64(717)
+		for i := 0; i < 3; i++ {
+			rm.OnReadSized(inode, int64(i)*1<<20, 1<<20, "seekguard.mov", 256<<20)
+		}
+		<-entered4M
+
+		// Seek far forward to 100 MiB and clear pumping on the old round once it exits,
+		// or trigger Round 2 at 100..103 MiB right after seek resets seekGen.
+		rm.OnReadSized(inode, 100<<20, 1<<20, "seekguard.mov", 256<<20)
+		rm.OnReadSized(inode, 101<<20, 1<<20, "seekguard.mov", 256<<20)
+		rm.OnReadSized(inode, 102<<20, 1<<20, "seekguard.mov", 256<<20)
+
+		// Now release Round 1's delayed 4 MiB EAGAIN shed.
+		close(release4M)
+		waitWindowIdle(t, rm, inode)
+
+		rm.mu.Lock()
+		next := rm.trackers[inode].windowNext
+		rm.mu.Unlock()
+		if next < 104<<20 && next != 0 {
+			t.Fatalf("delayed Round 1 shed rewound post-seek windowNext to %d", next)
+		}
+	})
+}
+
+// High #2 regression: failover returning epochHandle{ReadHandle: *fuseReadHandle}
+// (HybridEngine.OpenRead wrapper) must still enforce the FUSE data gate.
+func TestReadaheadFailoverEpochHandleAcquiresFUSEGate(t *testing.T) {
+	t.Setenv("JM_SERVER_READAHEAD", "")
+	resetPrefetchOfflineState(t)
+	forceDefaultClass(t, netprofile.ClassFast)
+	if !fuseDataGateEnabled {
+		t.Skip("FUSE data gate disabled")
+	}
+	resetFUSEDataGateCounts()
+	t.Cleanup(resetFUSEDataGateCounts)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "epoch_failover.mov")
+	if err := os.WriteFile(path, make([]byte, 8<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &prefetchMockEngine{poolMockEngine: newPoolMockEngine()}
+	eng.caps = EngineCaps{UsesFUSE: false, SupportsDirectPrefetch: true, ReadLaneWidth: 32}
+	eng.prefetchFn = func(context.Context, NodeRef, int64, int64) error {
+		return syscall.ENOSYS
+	}
+	eng.openFn = func(context.Context, NodeRef, int) (ReadHandle, EngineAttr, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, EngineAttr{}, err
+		}
+		return epochHandle{ReadHandle: &fuseReadHandle{f: f, ino: 718, epoch: 1}, epoch: 1}, EngineAttr{Ino: 718, Size: 8 << 20, Mode: 0o644}, nil
+	}
+	pool := newReadHandlePool(eng, 0, 0)
+	defer pool.Stop()
+
+	rm := NewReadaheadManager(dir, nil, fastProfile(t))
+	defer rm.Stop()
+	rm.shareReads(pool)
+
+	var releases []func()
+	for {
+		rel, ok := acquireWindowGate()
+		if !ok {
+			break
+		}
+		releases = append(releases, rel)
+	}
+	defer func() {
+		for _, rel := range releases {
+			rel()
+		}
+	}()
+
+	const inode = uint64(718)
+	for i := 0; i < 3; i++ {
+		rm.OnReadSized(inode, int64(i)*1<<20, 1<<20, "epoch_failover.mov", 8<<20)
+	}
+	waitWindowIdle(t, rm, inode)
+
+	if _, pref := rm.Stats(); pref != 0 {
+		t.Fatalf("epochHandle failover bypassed saturated FUSE gate: prefetched=%d, want 0", pref)
+	}
+}
+
+// Medium #3 regression: panics inside windowBlock / serialBlocks must not leak
+// FUSE background data gate slots.
+func TestReadaheadGatePanicSafety(t *testing.T) {
+	if !fuseDataGateEnabled {
+		t.Skip("FUSE data gate disabled")
+	}
+	resetFUSEDataGateCounts()
+	t.Cleanup(resetFUSEDataGateCounts)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "panic.mov")
+	if err := os.WriteFile(path, make([]byte, 8<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	rm := newReadaheadForTest(dir, fastProfile(t))
+	defer rm.Stop()
+	rm.prefetchReadAt = func(*os.File, []byte, int64) (int, error) {
+		panic("boom")
+	}
+	rh := &roundHandle{rm: rm, inode: 719, filePath: "panic.mov", h: &fuseReadHandle{f: f, ino: 719, epoch: 1}}
+
+	// windowBlock panic recovery
+	gateRelease, ok := acquireWindowGate()
+	if !ok {
+		t.Fatal("acquireWindowGate failed")
+	}
+	done := make(chan windowResult, 1)
+	func() {
+		defer func() { _ = recover() }()
+		rm.windowBlock(rh, 4<<20, 8<<20, makeBlockInflightKey(719, "panic.mov", 4<<20), true, gateRelease, nil, done, nil)
+	}()
+	if total, bg := fuseGateCounts(); total != 0 || bg != 0 {
+		t.Fatalf("after windowBlock panic: fuseGateCounts = (%d, %d), want (0, 0)", total, bg)
+	}
+
+	// serialBlocks panic recovery
+	func() {
+		defer func() { _ = recover() }()
+		rm.serialBlocks(rh, nil, 4<<20, 8<<20, 8<<20)
+	}()
+	if total, bg := fuseGateCounts(); total != 0 || bg != 0 {
+		t.Fatalf("after serialBlocks panic: fuseGateCounts = (%d, %d), want (0, 0)", total, bg)
+	}
+}
+
 func TestReadaheadOneMiBSubreadsAlignment(t *testing.T) {
 	t.Setenv("JM_SERVER_READAHEAD", "")
 	resetPrefetchOfflineState(t)

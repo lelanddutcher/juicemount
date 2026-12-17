@@ -6274,6 +6274,14 @@ func openReadLease(reads *readHandlePool, ref NodeRef, fusePath string) (*readHa
 	return l, err
 }
 
+func unwrapFuseHandle(h ReadHandle) *fuseReadHandle {
+	if eh, ok := h.(epochHandle); ok {
+		h = eh.ReadHandle
+	}
+	fh, _ := h.(*fuseReadHandle)
+	return fh
+}
+
 // handleReadAt is one pread of h with no bound of its own. A FUSE handle reads
 // its descriptor directly: the caller's bounded call holds the data gate, the
 // clock and a private buffer, which the handle's own ReadAt would nest.
@@ -6281,7 +6289,7 @@ func handleReadAt(h ReadHandle, p []byte, off int64) (int, error) {
 	if h == nil {
 		return 0, os.ErrClosed
 	}
-	if fh, ok := h.(*fuseReadHandle); ok {
+	if fh := unwrapFuseHandle(h); fh != nil {
 		return fh.f.ReadAt(p, off)
 	}
 	return h.ReadAt(context.Background(), p, off)
@@ -6289,11 +6297,11 @@ func handleReadAt(h ReadHandle, p []byte, off int64) (int, error) {
 
 // handleLabel names h in read timelines.
 func handleLabel(h ReadHandle) string {
-	switch h := h.(type) {
-	case nil:
+	if h == nil {
 		return ""
-	case *fuseReadHandle:
-		return h.f.Name()
+	}
+	if fh := unwrapFuseHandle(h); fh != nil {
+		return fh.f.Name()
 	}
 	return fmt.Sprintf("ino:%d", h.Ino())
 }
@@ -6325,7 +6333,7 @@ func leaseStat(src metrics.FUSESource, l *readHandleLease, bound time.Duration) 
 	if h == nil {
 		return nil, os.ErrClosed
 	}
-	if fh, ok := h.(*fuseReadHandle); ok {
+	if fh := unwrapFuseHandle(h); fh != nil {
 		rl := l.Retain() // held until a timed-out fstat returns
 		if rl == nil {
 			return nil, os.ErrClosed
