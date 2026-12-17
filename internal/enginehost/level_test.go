@@ -17,6 +17,8 @@ func TestParseLevelWiredReadsAndControl(t *testing.T) {
 		" CONTROL ": LevelControl,
 		"meta":      LevelMeta,
 		" META ":    LevelMeta,
+		"writes":    LevelWrites,
+		" WRITES ":  LevelWrites,
 	} {
 		got, err := ParseLevel(in)
 		if err != nil || got != want {
@@ -24,13 +26,13 @@ func TestParseLevelWiredReadsAndControl(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"writes", "direct", "unknown"} {
+	for _, bad := range []string{"direct", "unknown"} {
 		got, err := ParseLevel(bad)
 		if err == nil || got != LevelFUSE {
 			t.Fatalf("ParseLevel(%q) = %v, %v; want LevelFUSE and error", bad, got, err)
 		}
-		if !strings.Contains(err.Error(), "meta") {
-			t.Fatalf("ParseLevel(%q) error = %q; want hint listing meta", bad, err)
+		if !strings.Contains(err.Error(), "writes") {
+			t.Fatalf("ParseLevel(%q) error = %q; want hint listing writes", bad, err)
 		}
 	}
 

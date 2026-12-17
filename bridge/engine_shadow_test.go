@@ -41,8 +41,12 @@ func TestEngineLevelConfigWinsOverEnvironment(t *testing.T) {
 	if got := engineLevel(ServerConfig{}); got != enginehost.LevelMeta {
 		t.Fatalf("environment meta: %v", got)
 	}
+	t.Setenv("JM_ENGINE", "writes")
+	if got := engineLevel(ServerConfig{}); got != enginehost.LevelWrites {
+		t.Fatalf("environment writes: %v", got)
+	}
 	t.Setenv("JM_ENGINE", "")
-	for _, bad := range []string{"writes", "direct", "nonsense"} {
+	for _, bad := range []string{"direct", "nonsense"} {
 		if got := engineLevel(ServerConfig{EngineLevel: bad}); got != enginehost.LevelFUSE {
 			t.Fatalf("%q: %v, want fuse", bad, got)
 		}
@@ -322,6 +326,7 @@ func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T)
 		{"reads", true, "reads"},
 		{"control", true, "reads"},
 		{"meta", true, "reads"},
+		{"writes", true, "reads"},
 	} {
 		cfg := base
 		cfg.EngineLevel = tc.level
@@ -340,7 +345,7 @@ func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T)
 
 	// Verify launchd crash recovery under JM_ENGINE=reads/control does not reject
 	// the saved servingDesiredRecord with "recovery requested configuration changed".
-	for _, envLvl := range []string{"reads", "control", "meta"} {
+	for _, envLvl := range []string{"reads", "control", "meta", "writes"} {
 		t.Setenv("JM_ENGINE", envLvl)
 		reqCfg, _, _ := resolveStartEngineConfigs(base, engineLevel(base))
 		rec := servingDesiredRecord{
@@ -355,12 +360,12 @@ func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T)
 }
 
 func TestEngineHybridOptionsPerLevel(t *testing.T) {
-	// Each level up to meta hands the hybrid engine both door options; the app
-	// builds its engine from this list, so a level that dropped one would
+	// Each level up to writes hands the hybrid engine all three door options; the
+	// app builds its engine from this list, so a level that dropped one would
 	// silently keep that traffic on FUSE.
-	for _, lvl := range []enginehost.Level{enginehost.LevelReads, enginehost.LevelControl, enginehost.LevelMeta} {
-		if got := len(engineHybridOptions(lvl)); got != 2 {
-			t.Fatalf("level %v: %d options, want 2", lvl, got)
+	for _, lvl := range []enginehost.Level{enginehost.LevelReads, enginehost.LevelControl, enginehost.LevelMeta, enginehost.LevelWrites} {
+		if got := len(engineHybridOptions(lvl)); got != 3 {
+			t.Fatalf("level %v: %d options, want 3", lvl, got)
 		}
 	}
 	dir := t.TempDir()

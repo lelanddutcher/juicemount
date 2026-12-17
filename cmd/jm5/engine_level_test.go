@@ -15,7 +15,8 @@ func TestResolveJMEngineConfig(t *testing.T) {
 		{" CONTROL ", "control", false},
 		{"meta", "meta", false},
 		{" META ", "meta", false},
-		{"writes", "fuse", false},
+		{"writes", "writes", false},
+		{" WRITES ", "writes", false},
 		{"direct", "fuse", false},
 		{"bogus", "fuse", false},
 	}
