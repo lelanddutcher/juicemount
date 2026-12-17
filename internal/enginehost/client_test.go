@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -237,8 +238,11 @@ func TestClientOpenReadReleaseRoundTrip(t *testing.T) {
 	if _, _, err := cl.Open(ctx, 404, syscall.O_RDONLY); err != syscall.ENOENT {
 		t.Fatalf("Open of a missing inode = %v, want ENOENT", err)
 	}
-	if _, _, err := cl.Open(ctx, 7, syscall.O_RDWR); !errors.Is(err, syscall.EROFS) {
+	if _, _, err := cl.Open(ctx, 7, wire.OpenFlagWrite); !errors.Is(err, syscall.EROFS) {
 		t.Fatalf("write open = %v, want EROFS", err)
+	}
+	if _, _, err := cl.Open(ctx, 7, syscall.O_RDWR); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("OS O_RDWR open = %v, want EINVAL", err)
 	}
 }
 
@@ -1199,8 +1203,22 @@ func TestClientWritesRoundTripAndCapabilities(t *testing.T) {
 	if err := cl.Rmdir(ctx, 1, "sub"); err != nil {
 		t.Fatalf("Rmdir = %v", err)
 	}
-	if rep, err := cl.ControlBulk(ctx, 1104, []byte{1, 2}); err != nil || !bytes.Equal(rep, wire.EncodeControl(1104, []byte{1, 2})) {
-		t.Fatalf("ControlBulk = %x, %v", rep, err)
+	big1104 := binary.BigEndian.AppendUint16(nil, 1)
+	big1104 = binary.BigEndian.AppendUint64(big1104, 1)
+	big1104 = binary.BigEndian.AppendUint64(big1104, 0)
+	big1104 = binary.BigEndian.AppendUint16(big1104, 0o644)
+	big1104 = binary.BigEndian.AppendUint16(big1104, 0)
+	big1104 = binary.BigEndian.AppendUint64(big1104, 1700000000)
+	big1104 = binary.BigEndian.AppendUint32(big1104, 0)
+	big1104 = append(big1104, 3)
+	big1104 = append(big1104, "b10"...)
+	big1104 = binary.BigEndian.AppendUint32(big1104, 100<<10)
+	big1104 = append(big1104, make([]byte, 100<<10)...)
+	if rep, err := cl.ControlBulk(ctx, 1104, big1104); err != nil || !bytes.Equal(rep, wire.EncodeControl(1104, big1104)) {
+		t.Fatalf("ControlBulk(100KiB) = len=%d, %v", len(rep), err)
+	}
+	if _, err := cl.Control(ctx, 1105, make([]byte, 100<<10)); err != syscall.EINVAL {
+		t.Fatalf("oversized ClassCtl Control = %v, want EINVAL", err)
 	}
 
 	// Context cancellation + full ClassWrite lane EBUSY.
@@ -1262,5 +1280,35 @@ func TestLevelWrites(t *testing.T) {
 		if err == nil || got != LevelFUSE || !strings.Contains(err.Error(), "writes") {
 			t.Fatalf("ParseLevelWithWrites(%q) = %v, %v", in, got, err)
 		}
+	}
+}
+
+func TestClientWriteReplyValidation(t *testing.T) {
+	// L-1: Client.Write rejects written > len(data) (EIO) and written == 0 for non-empty write (io.ErrShortWrite).
+	var replyCount uint32
+	cl, _ := startSpy(t, func(req wire.Request) wire.Reply {
+		if req.Op == wire.OpWrite {
+			return wire.Reply{Body: wire.EncodeWriteReply(replyCount)}
+		}
+		return wire.Reply{Status: uint32(syscall.ENOSYS)}
+	})
+	// Prime a ClassWrite idle connection first so getCtx reuses it after noteHello.
+	c, _, err := dialHello(cl.path, cl.token, wire.ProtoMajor, time.Now().Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.put(wire.ClassWrite, c)
+	cl.noteHello(wire.HelloReply{
+		ProtoMajor: wire.ProtoMajor, ProtoMinor: wire.ProtoMinor, ReadOnly: false,
+		Ops: []string{"create", "write", "fsync", "mkdir", "unlink", "rmdir", "rename", "setattr", "symlink", "link"},
+	})
+	ctx := context.Background()
+	replyCount = 100
+	if _, err := cl.Write(ctx, 1, 0, []byte("abc")); err != syscall.EIO {
+		t.Fatalf("Write(written > len) = %v, want EIO", err)
+	}
+	replyCount = 0
+	if _, err := cl.Write(ctx, 1, 0, []byte("abc")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("Write(written == 0) = %v, want io.ErrShortWrite", err)
 	}
 }

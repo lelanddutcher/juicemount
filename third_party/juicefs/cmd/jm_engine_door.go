@@ -225,6 +225,9 @@ func (e *jmDoorVFS) Open(ctx context.Context, ino uint64) (uint64, wire.Attr, sy
 }
 
 func (e *jmDoorVFS) openFile(ctx context.Context, ino uint64, oflags uint32, trunc bool) (uint64, wire.Attr, syscall.Errno) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, wire.Attr{}, syscall.ETIMEDOUT
+	}
 	if vfs.IsSpecialNode(meta.Ino(ino)) {
 		return 0, wire.Attr{}, syscall.ENOENT
 	}
@@ -235,12 +238,28 @@ func (e *jmDoorVFS) openFile(ctx context.Context, ino uint64, oflags uint32, tru
 	if st != 0 {
 		return 0, wire.Attr{}, jmDoorErrno(ctx, st)
 	}
+	if ctx != nil && ctx.Err() != nil {
+		e.Release(ino, fh)
+		return 0, wire.Attr{}, syscall.ETIMEDOUT
+	}
 	if entry == nil || entry.Attr == nil || entry.Attr.Typ != meta.TypeFile {
 		e.Release(ino, fh)
 		if entry == nil {
 			return 0, wire.Attr{}, syscall.EINVAL
 		}
 		return 0, wire.Attr{}, jmDoorNotFile(entry.Attr)
+	}
+	if oflags != syscall.O_RDONLY {
+		if entry.Attr.Flags&(meta.FlagImmutable|meta.FlagAppend) != 0 || entry.Attr.Parent > meta.TrashInode {
+			e.Release(ino, fh)
+			return 0, wire.Attr{}, syscall.EPERM
+		}
+		if e.v.Conf != nil && e.v.Conf.Meta != nil && e.v.Conf.Meta.OpenCache > 0 {
+			if ast := e.v.Meta.Access(mctx, meta.Ino(ino), meta.MODE_MASK_R|meta.MODE_MASK_W, entry.Attr); ast != 0 {
+				e.Release(ino, fh)
+				return 0, wire.Attr{}, jmDoorErrno(ctx, ast)
+			}
+		}
 	}
 	if trunc {
 		var tattr meta.Attr
@@ -331,8 +350,11 @@ func (e *jmDoorVFS) Prefetch(ctx context.Context, ino, off uint64, length uint32
 	return 0
 }
 
-// Control runs one allowlisted control message (1105/1106/1107) on the mount's VFS.
+// Control runs one allowlisted control message (1101..1107) on the mount's VFS.
 func (e *jmDoorVFS) Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
+	if e.ro && vfs.IsWriteJMControlCmd(cmd) {
+		return nil, syscall.EROFS
+	}
 	return e.v.HandleJMControl(ctx, cmd, payload)
 }
 
@@ -549,6 +571,9 @@ func (e *jmDoorVFS) StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errno
 }
 
 func (e *jmDoorVFS) callMut(ctx context.Context, fn func(vfs.Context) syscall.Errno) syscall.Errno {
+	if ctx != nil && ctx.Err() != nil {
+		return syscall.ETIMEDOUT
+	}
 	if e.ro {
 		return syscall.EROFS
 	}
@@ -643,36 +668,45 @@ func (e *jmDoorVFS) Link(ctx context.Context, ino, newParent uint64, newName []b
 }
 
 func (e *jmDoorVFS) Create(ctx context.Context, parent uint64, name []byte, mode, umask uint16, flags uint32) (uint64, wire.Attr, syscall.Errno) {
-	var fh uint64
-	var attr wire.Attr
-	st := e.callMut(ctx, func(lctx vfs.Context) syscall.Errno {
-		oflags := uint32(syscall.O_RDWR | syscall.O_CREAT)
-		if flags&wire.CreateFlagExcl != 0 {
-			oflags |= syscall.O_EXCL
+	if ctx != nil && ctx.Err() != nil {
+		return 0, wire.Attr{}, syscall.ETIMEDOUT
+	}
+	if e.ro {
+		return 0, wire.Attr{}, syscall.EROFS
+	}
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	lctx := vfs.NewLogContext(mctx)
+	oflags := uint32(syscall.O_RDWR | syscall.O_CREAT | syscall.O_EXCL)
+	if flags&wire.CreateFlagTrunc != 0 {
+		oflags |= syscall.O_TRUNC
+	}
+	entry, fh, st := e.v.Create(lctx, meta.Ino(parent), string(name), mode, umask, oflags)
+	if st == syscall.EEXIST && flags&wire.CreateFlagExcl == 0 {
+		existing, lst := e.v.Lookup(lctx, meta.Ino(parent), string(name))
+		if lst != 0 {
+			return 0, wire.Attr{}, jmDoorErrno(ctx, lst)
 		}
+		if existing == nil || existing.Attr == nil {
+			return 0, wire.Attr{}, syscall.ENOENT
+		}
+		if existing.Attr.Typ != meta.TypeFile {
+			return 0, wire.Attr{}, jmDoorNotFile(existing.Attr)
+		}
+		wflags := wire.OpenFlagWrite
 		if flags&wire.CreateFlagTrunc != 0 {
-			oflags |= syscall.O_TRUNC
+			wflags |= wire.OpenFlagTrunc
 		}
-		entry, h, st := e.v.Create(lctx, meta.Ino(parent), string(name), mode, umask, oflags)
-		if st != 0 {
-			return st
-		}
-		if entry == nil || entry.Attr == nil {
-			e.Release(0, h)
-			return syscall.EIO
-		}
-		if flags&wire.CreateFlagTrunc != 0 && flags&wire.CreateFlagExcl == 0 && entry.Attr.Length > 0 {
-			var tattr meta.Attr
-			if st := e.v.Truncate(lctx, entry.Inode, 0, h, &tattr); st != 0 {
-				e.Release(uint64(entry.Inode), h)
-				return st
-			}
-			entry.Attr = &tattr
-		}
-		fh, attr = h, jmWireAttr(entry.Inode, entry.Attr)
-		return 0
-	})
-	return fh, attr, st
+		return e.OpenWrite(ctx, uint64(existing.Inode), wflags)
+	}
+	if st != 0 {
+		return 0, wire.Attr{}, jmDoorErrno(ctx, st)
+	}
+	if entry == nil || entry.Attr == nil {
+		e.Release(0, fh)
+		return 0, wire.Attr{}, syscall.EIO
+	}
+	return fh, jmWireAttr(entry.Inode, entry.Attr), 0
 }
 
 func (e *jmDoorVFS) OpenWrite(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, syscall.Errno) {
@@ -697,16 +731,13 @@ func (e *jmDoorVFS) Write(ctx context.Context, ino, fh uint64, data []byte, off 
 
 func (e *jmDoorVFS) Fsync(ctx context.Context, ino, fh uint64, flush bool) syscall.Errno {
 	return e.callMut(ctx, func(lctx vfs.Context) syscall.Errno {
-		if flush {
-			return e.v.Flush(lctx, meta.Ino(ino), fh, 0)
-		}
 		return e.v.Fsync(lctx, meta.Ino(ino), 0, fh)
 	})
 }
 
 func (e *jmDoorVFS) Flush(ctx context.Context, ino, fh uint64) syscall.Errno {
 	return e.callMut(ctx, func(lctx vfs.Context) syscall.Errno {
-		return e.v.Flush(lctx, meta.Ino(ino), fh, 0)
+		return e.v.Fsync(lctx, meta.Ino(ino), 0, fh)
 	})
 }
 

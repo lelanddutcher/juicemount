@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"slices"
@@ -415,9 +416,21 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 	return rbody, n, nil
 }
 
-// Open opens one regular file read-only (ClassRead) and returns the helper's
-// handle, valid for this helper (epoch) until Release.
+// Open opens one regular file (ClassRead) and returns the helper's handle,
+// valid for this helper (epoch) until Release. Non-zero flags must be portable
+// wire OpenFlag* bits and require SupportsWrites.
 func (cl *Client) Open(ctx context.Context, ino uint64, flags uint32) (fh uint64, attr wire.Attr, err error) {
+	if !cl.SupportsReads() {
+		return 0, wire.Attr{}, syscall.ENOSYS
+	}
+	if flags != 0 {
+		if flags&^(wire.OpenFlagWrite|wire.OpenFlagTrunc) != 0 || flags&wire.OpenFlagWrite == 0 {
+			return 0, wire.Attr{}, syscall.EINVAL
+		}
+		if !cl.SupportsWrites() {
+			return 0, wire.Attr{}, syscall.EROFS
+		}
+	}
 	body, _ := json.Marshal(wire.OpenRequest{Inode: ino, Flags: flags})
 	b, _, err := cl.exchange(ctx, wire.ClassRead, wire.OpOpen, body, nil, false)
 	if err != nil {
@@ -667,7 +680,17 @@ func (cl *Client) Write(ctx context.Context, fh, off uint64, data []byte) (uint3
 	if err != nil {
 		return 0, err
 	}
-	return wire.DecodeWriteReply(b)
+	n, err := wire.DecodeWriteReply(b)
+	if err != nil {
+		return 0, err
+	}
+	if n > uint32(len(data)) {
+		return 0, syscall.EIO
+	}
+	if len(data) > 0 && n == 0 {
+		return 0, io.ErrShortWrite
+	}
+	return n, nil
 }
 
 // Fsync flushes buffered writes on ClassWrite.
@@ -680,7 +703,7 @@ func (cl *Client) ControlBulk(ctx context.Context, cmd uint32, payload []byte) (
 	if !cl.SupportsControl() || !cl.SupportsWrites() {
 		return nil, syscall.ENOSYS
 	}
-	if len(payload) > wire.MaxRequestBody-wire.ControlHeaderLen {
+	if len(payload) > wire.MaxBulkControlBody-wire.ControlHeaderLen {
 		return nil, syscall.EINVAL
 	}
 	b, _, err := cl.exchange(ctx, wire.ClassBulk, wire.OpControl, wire.EncodeControl(cmd, payload), nil, false)

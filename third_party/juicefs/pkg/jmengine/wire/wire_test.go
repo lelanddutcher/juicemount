@@ -172,4 +172,20 @@ func TestStep5WriteWireAndFlags(t *testing.T) {
 			t.Fatalf("DecodeWriteReply(%d) = %v, want ErrBadLength", n, err)
 		}
 	}
+
+	// H-1: bulk OpControl (ClassBulk) permits up to MaxBulkControlBody; ClassCtl stays capped at MaxRequestBody.
+	bulkCtl := EncodeControl(1104, make([]byte, 100<<10))
+	var cb bytes.Buffer
+	if err := WriteRequest(&cb, Request{Op: OpControl, Class: ClassBulk, Body: bulkCtl}); err != nil {
+		t.Fatalf("WriteRequest(100KiB ClassBulk OpControl): %v", err)
+	}
+	if req, err := ReadRequest(&cb); err != nil || len(req.Body) != len(bulkCtl) {
+		t.Fatalf("ReadRequest(100KiB ClassBulk OpControl) = len=%d err=%v", len(req.Body), err)
+	}
+	if err := WriteRequest(&bytes.Buffer{}, Request{Op: OpControl, Class: ClassCtl, Body: bulkCtl}); err != ErrTooLarge {
+		t.Fatalf("WriteRequest(100KiB ClassCtl OpControl) = %v, want ErrTooLarge", err)
+	}
+	if err := WriteRequest(&bytes.Buffer{}, Request{Op: OpControl, Class: ClassBulk, Body: make([]byte, MaxBulkControlBody+1)}); err != ErrTooLarge {
+		t.Fatalf("WriteRequest(MaxBulkControlBody+1) = %v, want ErrTooLarge", err)
+	}
 }

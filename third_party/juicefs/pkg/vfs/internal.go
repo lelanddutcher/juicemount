@@ -327,6 +327,126 @@ func IsAllowedJMControlCmd(cmd uint32) bool {
 	return false
 }
 
+// IsWriteJMControlCmd reports whether cmd mutates filesystem metadata or state.
+func IsWriteJMControlCmd(cmd uint32) bool {
+	switch cmd {
+	case meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles:
+		return true
+	}
+	return false
+}
+
+// IsBadJMMetaInode rejects 0, JuiceFS internal nodes, and high-bit synthetic inodes.
+func IsBadJMMetaInode(ino Ino) bool {
+	return ino == 0 || IsSpecialNode(ino) || uint64(ino) >= 1<<63
+}
+
+// IsForbiddenJMMetaName reports whether name is an internal JuiceFS file that
+// must never be exposed or mutated under parent.
+func IsForbiddenJMMetaName(parent Ino, name string) bool {
+	if name == "" {
+		return false
+	}
+	if name == ".control" || name == ".jmcontrol" {
+		return true
+	}
+	return parent == 1 && IsSpecialName(name)
+}
+
+// ValidateJMMutateName checks name validity for namespace-mutating operations.
+func ValidateJMMutateName(parent Ino, name []byte) syscall.Errno {
+	if len(name) == 0 || bytes.Equal(name, []byte(".")) || bytes.Equal(name, []byte("..")) ||
+		bytes.IndexByte(name, '/') >= 0 || bytes.IndexByte(name, 0) >= 0 {
+		return syscall.EINVAL
+	}
+	if len(name) > 255 {
+		return syscall.ENAMETOOLONG
+	}
+	if IsForbiddenJMMetaName(parent, string(name)) {
+		return syscall.EPERM
+	}
+	return 0
+}
+
+// ValidateJMControlPayload validates framing, inodes, and names for control commands.
+func ValidateJMControlPayload(cmd uint32, payload []byte) syscall.Errno {
+	switch cmd {
+	case meta.JMReserveInodes:
+		if len(payload) != 4 {
+			return syscall.EINVAL
+		}
+	case meta.JMReleaseInodes:
+		if len(payload) != 12 {
+			return syscall.EINVAL
+		}
+	case meta.JMMkdirInode:
+		if len(payload) < 21 || len(payload) != 21+int(payload[20]) {
+			return syscall.EINVAL
+		}
+		parent := Ino(binary.BigEndian.Uint64(payload[0:8]))
+		if IsBadJMMetaInode(parent) {
+			return syscall.EINVAL
+		}
+		return ValidateJMMutateName(parent, payload[21:])
+	case meta.JMCreateFiles:
+		return validateJMCreateFilesPayload(payload)
+	case meta.JMRefreshInode:
+		if len(payload) != 9 {
+			return syscall.EINVAL
+		}
+		ino := Ino(binary.BigEndian.Uint64(payload[1:9]))
+		if IsBadJMMetaInode(ino) {
+			return syscall.EINVAL
+		}
+	}
+	return 0
+}
+
+func validateJMCreateFilesPayload(payload []byte) syscall.Errno {
+	if len(payload) < 2 {
+		return syscall.EINVAL
+	}
+	r := utils.ReadBuffer(payload)
+	n := int(r.Get16())
+	if n == 0 || n > jmCreateFilesMaxCount {
+		return syscall.EINVAL
+	}
+	for i := 0; i < n; i++ {
+		if r.Left() < 8+8+2+2+8+4+1 {
+			return syscall.EINVAL
+		}
+		parent := Ino(r.Get64())
+		preIno := Ino(r.Get64())
+		_ = r.Get16()
+		_ = r.Get16()
+		sec := r.Get64()
+		nsec := r.Get32()
+		if nsec >= 1e9 || sec > 1<<62 || IsBadJMMetaInode(parent) {
+			return syscall.EINVAL
+		}
+		if preIno != 0 && IsBadJMMetaInode(preIno) {
+			return syscall.EINVAL
+		}
+		nl := int(r.Get8())
+		if r.Left() < nl+4 {
+			return syscall.EINVAL
+		}
+		name := r.Get(nl)
+		if st := ValidateJMMutateName(parent, name); st != 0 {
+			return st
+		}
+		dl := int(r.Get32())
+		if dl > jmCreateFilesMaxBytes || r.Left() < dl {
+			return syscall.EINVAL
+		}
+		_ = r.Get(dl)
+	}
+	if r.HasMore() {
+		return syscall.EINVAL
+	}
+	return 0
+}
+
 // HandleJMControl runs an allowlisted control message (1101..1107) and
 // returns its raw reply bytes, propagating ctx cancellation to meta.Context.
 func (v *VFS) HandleJMControl(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
@@ -336,30 +456,11 @@ func (v *VFS) HandleJMControl(ctx context.Context, cmd uint32, payload []byte) (
 	if !IsAllowedJMControlCmd(cmd) {
 		return nil, syscall.EPERM
 	}
-	switch cmd {
-	case meta.JMReserveInodes:
-		if len(payload) != 4 {
-			return nil, syscall.EINVAL
-		}
-	case meta.JMReleaseInodes:
-		if len(payload) != 12 {
-			return nil, syscall.EINVAL
-		}
-	case meta.JMMkdirInode:
-		if len(payload) < 21 || len(payload) != 21+int(payload[20]) {
-			return nil, syscall.EINVAL
-		}
-		parent := Ino(binary.BigEndian.Uint64(payload[0:8]))
-		if parent == 0 || IsSpecialNode(parent) || uint64(parent) >= 1<<63 {
-			return nil, syscall.EINVAL
-		}
-	case meta.JMRefreshInode:
-		if len(payload) == 9 {
-			ino := Ino(binary.BigEndian.Uint64(payload[1:9]))
-			if ino == 0 || IsSpecialNode(ino) || uint64(ino) >= 1<<63 {
-				return nil, syscall.EINVAL
-			}
-		}
+	if IsWriteJMControlCmd(cmd) && v.Conf != nil && v.Conf.Meta != nil && v.Conf.Meta.ReadOnly {
+		return nil, syscall.EROFS
+	}
+	if st := ValidateJMControlPayload(cmd, payload); st != 0 {
+		return nil, st
 	}
 	mctx := meta.NewContext(uint32(os.Getpid()), uint32(os.Getuid()), []uint32{uint32(os.Getgid())})
 	if ctx != nil {

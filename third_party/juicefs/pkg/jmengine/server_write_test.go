@@ -30,6 +30,7 @@ type fakeWriter struct {
 	writeStarted chan struct{}
 	ctlBlock     chan struct{}
 	ctlStarted   chan struct{}
+	flushErrno   syscall.Errno
 	releasedOrder []string
 }
 
@@ -250,7 +251,7 @@ func (f *fakeWriter) Flush(ctx context.Context, ino, fh uint64) syscall.Errno {
 	}
 	f.flushed = append(f.flushed, fh)
 	f.releasedOrder = append(f.releasedOrder, "flush")
-	return 0
+	return f.flushErrno
 }
 
 func (f *fakeWriter) Release(ino, fh uint64) {
@@ -415,12 +416,35 @@ func TestJMWriteValidationGuards(t *testing.T) {
 	if r := rawCall(t, c, wire.OpWrite, wire.ClassWrite, wire.EncodeWrite(roOpen.Handle, math.MaxInt64, []byte("ab"))); r.Status != uint32(syscall.EFBIG) {
 		t.Fatalf("Write offset overflow: %d, want EFBIG", r.Status)
 	}
+	// C-2: OpRead with Inode=0 and OpFsync with Ino=0 must fail and never pass inode 0.
+	if r := readAt(t, c, wire.ReadArgs{Inode: 0, Handle: roOpen.Handle, Length: 4}); r.Status != uint32(syscall.EINVAL) {
+		t.Fatalf("Read Inode=0: %d, want EINVAL", r.Status)
+	}
+	// M-2: OpSetAttr overflow/negative timestamps and high Mode bits -> EINVAL.
+	for _, sa := range []wire.SetAttrRequest{
+		{Ino: 10, Set: wire.SetAttrMtime, Mtime: math.MaxInt64},
+		{Ino: 10, Set: wire.SetAttrMtime, Mtime: -5},
+		{Ino: 10, Set: wire.SetAttrAtime, Atime: -1},
+		{Ino: 10, Set: wire.SetAttrAtime, Atime: math.MaxInt64 / 1_000_000_000},
+		{Ino: 10, Set: wire.SetAttrMode, Mode: 0o100644},
+	} {
+		if r := callClass(t, c, wire.ClassMeta, wire.OpSetAttr, sa); r.Status != uint32(syscall.EINVAL) {
+			t.Fatalf("SetAttr invalid %+v: %d, want EINVAL", sa, r.Status)
+		}
+	}
+	if r := callClass(t, c, wire.ClassMeta, wire.OpMkdir, wire.MkdirRequest{Parent: 1, Name: []byte("m"), Mode: 0o100755}); r.Status != uint32(syscall.EINVAL) {
+		t.Fatalf("Mkdir high mode bits: %d, want EINVAL", r.Status)
+	}
+	if r := callClass(t, c, wire.ClassWrite, wire.OpCreate, wire.CreateRequest{Parent: 1, Name: []byte("m"), Mode: 0o100644}); r.Status != uint32(syscall.EINVAL) {
+		t.Fatalf("Create high mode bits: %d, want EINVAL", r.Status)
+	}
 
 	fw.mu.Lock()
 	mutCalls := fw.mutCalls
+	ctlCalls := len(fw.ctlCalls)
 	fw.mu.Unlock()
-	if mutCalls != 0 {
-		t.Fatalf("rejected mutations reached backend: %d", mutCalls)
+	if mutCalls != 0 || ctlCalls != 0 {
+		t.Fatalf("rejected mutations reached backend: mut=%d ctl=%d", mutCalls, ctlCalls)
 	}
 
 	// Subdir user file named .stats/.trash is permitted.
@@ -459,6 +483,10 @@ func TestJMWriteRoundTripAndHandleLifecycle(t *testing.T) {
 	if n, err := wire.DecodeWriteReply(r.Body); err != nil || n != uint32(len(payload)) {
 		t.Fatalf("WriteReply = %d, %v", n, err)
 	}
+	// C-2: OpFsync with Ino=0 on valid writable FH must fail with EINVAL.
+	if r := callClass(t, c, wire.ClassWrite, wire.OpFsync, wire.FsyncRequest{FH: cr.FH, Ino: 0}); r.Status != uint32(syscall.EINVAL) {
+		t.Fatalf("Fsync Ino=0 status = %d, want EINVAL", r.Status)
+	}
 	if r := callClass(t, c, wire.ClassWrite, wire.OpFsync, wire.FsyncRequest{FH: cr.FH, Ino: cr.Attr.Inode, Flush: true}); r.Status != 0 {
 		t.Fatalf("Fsync status = %d", r.Status)
 	}
@@ -481,9 +509,11 @@ func TestJMWriteRoundTripAndHandleLifecycle(t *testing.T) {
 	}
 	_ = callClass(t, c, wire.ClassRead, wire.OpRelease, wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: o.Handle})
 
-	// Race test: OpWrite in flight when OpRelease arrives -> Flush+Release wait until Write completes!
+	// Race test + H-4: OpWrite in flight when OpRelease arrives -> OpRelease waits for Write
+	// and propagates Flush error (EROFS) synchronously!
 	fw.writeBlock = make(chan struct{})
 	fw.writeStarted = make(chan struct{}, 1)
+	fw.flushErrno = syscall.EROFS
 	fw.releasedOrder = nil
 	ow, st := openFile(t, c, cr.Attr.Inode, wire.OpenFlagWrite|wire.OpenFlagTrunc)
 	if st != 0 {
@@ -495,20 +525,31 @@ func TestJMWriteRoundTripAndHandleLifecycle(t *testing.T) {
 		writeDone <- rawCall(t, c2, wire.OpWrite, wire.ClassWrite, wire.EncodeWrite(ow.Handle, 0, []byte("new-data")))
 	}()
 	<-fw.writeStarted
-	if r := callClass(t, c, wire.ClassRead, wire.OpRelease, wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: ow.Handle}); r.Status != 0 {
-		t.Fatalf("concurrent Release status = %d", r.Status)
-	}
-	// Handle must not have been released while Write is still running!
+	relDone := make(chan wire.Reply, 1)
+	go func() {
+		relDone <- callClass(t, c, wire.ClassRead, wire.OpRelease, wire.ReleaseRequest{Inode: cr.Attr.Inode, Handle: ow.Handle})
+	}()
+	// Give Release a moment to enter wait; handle must NOT be flushed/released while Write is running.
+	time.Sleep(30 * time.Millisecond)
 	fw.mu.Lock()
 	premature := len(fw.releasedOrder)
 	fw.mu.Unlock()
 	if premature != 0 {
 		t.Fatalf("handle flushed/released while Write in flight: %v", fw.releasedOrder)
 	}
+	select {
+	case r := <-relDone:
+		t.Fatalf("OpRelease returned %d while Write was still in flight", r.Status)
+	default:
+	}
 	close(fw.writeBlock)
 	if wr := <-writeDone; wr.Status != 0 {
 		t.Fatalf("in-flight Write failed: %d", wr.Status)
 	}
+	if rr := <-relDone; rr.Status != uint32(syscall.EROFS) {
+		t.Fatalf("concurrent Release status = %d, want EROFS from Flush", rr.Status)
+	}
+	fw.flushErrno = 0
 	fw.mu.Lock()
 	order = append([]string(nil), fw.releasedOrder...)
 	stale := fw.stale
@@ -534,7 +575,30 @@ func TestJMWriteRoundTripAndHandleLifecycle(t *testing.T) {
 	}
 }
 
-func TestJMWriteControl1104BulkLane(t *testing.T) {
+func make1102Body(parent, ino uint64, name string) []byte {
+	b := binary.BigEndian.AppendUint64(nil, parent)
+	b = binary.BigEndian.AppendUint64(b, ino)
+	b = binary.BigEndian.AppendUint16(b, 0o755)
+	b = binary.BigEndian.AppendUint16(b, 0)
+	b = append(b, byte(len(name)))
+	return append(b, name...)
+}
+
+func make1104Body(parent, preIno uint64, name string, data []byte) []byte {
+	b := binary.BigEndian.AppendUint16(nil, 1)
+	b = binary.BigEndian.AppendUint64(b, parent)
+	b = binary.BigEndian.AppendUint64(b, preIno)
+	b = binary.BigEndian.AppendUint16(b, 0o644)
+	b = binary.BigEndian.AppendUint16(b, 0)
+	b = binary.BigEndian.AppendUint64(b, 1700000000)
+	b = binary.BigEndian.AppendUint32(b, 0)
+	b = append(b, byte(len(name)))
+	b = append(b, name...)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(data)))
+	return append(b, data...)
+}
+
+func TestJMWriteControl1104BulkLaneAndGuards(t *testing.T) {
 	fw := newFakeWriter()
 	fw.ctlBlock = make(chan struct{})
 	fw.ctlStarted = make(chan struct{}, 1)
@@ -551,14 +615,52 @@ func TestJMWriteControl1104BulkLane(t *testing.T) {
 		}
 	}
 
+	// C-1: 1102 and 1104 reject bad parents, bad preIno, and forbidden/invalid names before backend.
+	for _, tc := range []struct {
+		cmd     uint32
+		payload []byte
+		want    syscall.Errno
+	}{
+		{meta.JMMkdirInode, make1102Body(0, 5, "ok"), syscall.EINVAL},
+		{meta.JMMkdirInode, make1102Body(1<<63, 5, "ok"), syscall.EINVAL},
+		{meta.JMMkdirInode, make1102Body(1, 5, ".control"), syscall.EPERM},
+		{meta.JMMkdirInode, make1102Body(1, 5, ".config"), syscall.EPERM},
+		{meta.JMMkdirInode, make1102Body(42, 5, ".control"), syscall.EPERM},
+		{meta.JMMkdirInode, make1102Body(1, 5, ".."), syscall.EINVAL},
+		{meta.JMCreateFiles, make1104Body(0, 0, "esc", []byte("x")), syscall.EINVAL},
+		{meta.JMCreateFiles, make1104Body(0x7FFFFFFF00000002, 0, "esc", []byte("x")), syscall.EINVAL},
+		{meta.JMCreateFiles, make1104Body(1<<63, 0, "esc", []byte("x")), syscall.EINVAL},
+		{meta.JMCreateFiles, make1104Body(1, 1<<63, "ok", []byte("x")), syscall.EINVAL},
+		{meta.JMCreateFiles, make1104Body(1, 0, ".control", []byte("x")), syscall.EPERM},
+		{meta.JMCreateFiles, make1104Body(1, 0, ".trash", []byte("x")), syscall.EPERM},
+		{meta.JMCreateFiles, make1104Body(42, 0, ".jmcontrol", []byte("x")), syscall.EPERM},
+		{meta.JMCreateFiles, make1104Body(1, 0, "a/b", []byte("x")), syscall.EINVAL},
+	} {
+		if r := rawCall(t, c1, wire.OpControl, wire.ClassCtl, wire.EncodeControl(tc.cmd, tc.payload)); r.Status != uint32(tc.want) {
+			t.Fatalf("cmd %d invalid payload: status %d, want %d", tc.cmd, r.Status, tc.want)
+		}
+	}
+	fw.mu.Lock()
+	if len(fw.ctlCalls) != 0 {
+		fw.mu.Unlock()
+		t.Fatalf("rejected 1102/1104 reached backend: %v", fw.ctlCalls)
+	}
+	fw.mu.Unlock()
+
+	// H-1: 1105 with > 64 KiB on ClassBulk is rejected with EINVAL by Server.control.
+	if r := rawCall(t, c1, wire.OpControl, wire.ClassBulk, wire.EncodeControl(meta.JMPinCache, make([]byte, 100<<10))); r.Status != uint32(syscall.EINVAL) {
+		t.Fatalf("oversized 1105 on ClassBulk: status %d, want EINVAL", r.Status)
+	}
+
 	c2, _ := dialHello(t, path, testToken, wire.ProtoMajor)
+	big1104 := make1104Body(1, 0, "big.bin", make([]byte, 100<<10))
 	done := make(chan wire.Reply, 1)
 	go func() {
-		done <- rawCall(t, c1, wire.OpControl, wire.ClassCtl, wire.EncodeControl(meta.JMCreateFiles, []byte{1, 2}))
+		done <- rawCall(t, c1, wire.OpControl, wire.ClassBulk, wire.EncodeControl(meta.JMCreateFiles, big1104))
 	}()
 	<-fw.ctlStarted
 	// Even if client sends ClassCtl, server opClass pins 1104 to ClassBulk -> 2nd 1104 gets EBUSY.
-	if r := rawCall(t, c2, wire.OpControl, wire.ClassCtl, wire.EncodeControl(meta.JMCreateFiles, []byte{3})); r.Status != uint32(syscall.EBUSY) {
+	if r := rawCall(t, c2, wire.OpControl, wire.ClassCtl, wire.EncodeControl(meta.JMCreateFiles, make1104Body(1, 0, "b.bin", []byte("hi")))); r.Status != uint32(syscall.EBUSY) {
 		t.Fatalf("second 1104 while bulk full: status %d, want EBUSY", r.Status)
 	}
 	// ClassCtl (1106 / 1101) is NOT starved by saturated 1104!
@@ -570,6 +672,75 @@ func TestJMWriteControl1104BulkLane(t *testing.T) {
 	}
 	close(fw.ctlBlock)
 	if r := <-done; r.Status != 0 {
-		t.Fatalf("1104 failed: %d", r.Status)
+		t.Fatalf("100 KiB 1104 failed: %d", r.Status)
+	}
+}
+
+type writeOnlyEngine struct {
+	fakeEngine
+}
+
+func (writeOnlyEngine) ReadOnly() bool { return false }
+func (writeOnlyEngine) Mkdir(context.Context, uint64, []byte, uint16, uint16) (wire.Attr, syscall.Errno) {
+	return wire.Attr{}, 0
+}
+func (writeOnlyEngine) Unlink(context.Context, uint64, []byte) syscall.Errno { return 0 }
+func (writeOnlyEngine) Rmdir(context.Context, uint64, []byte) syscall.Errno  { return 0 }
+func (writeOnlyEngine) Rename(context.Context, uint64, []byte, uint64, []byte, uint32) syscall.Errno {
+	return 0
+}
+func (writeOnlyEngine) SetAttr(context.Context, wire.SetAttrRequest) (wire.Attr, syscall.Errno) {
+	return wire.Attr{}, 0
+}
+func (writeOnlyEngine) Symlink(context.Context, uint64, []byte, []byte) (wire.Attr, syscall.Errno) {
+	return wire.Attr{}, 0
+}
+func (writeOnlyEngine) Link(context.Context, uint64, uint64, []byte) (wire.Attr, syscall.Errno) {
+	return wire.Attr{}, 0
+}
+func (writeOnlyEngine) Create(context.Context, uint64, []byte, uint16, uint16, uint32) (uint64, wire.Attr, syscall.Errno) {
+	return 0, wire.Attr{}, 0
+}
+func (writeOnlyEngine) OpenWrite(context.Context, uint64, uint32) (uint64, wire.Attr, syscall.Errno) {
+	return 0, wire.Attr{}, 0
+}
+func (writeOnlyEngine) Write(context.Context, uint64, uint64, []byte, uint64) (uint32, syscall.Errno) {
+	return 0, 0
+}
+func (writeOnlyEngine) Fsync(context.Context, uint64, uint64, bool) syscall.Errno { return 0 }
+func (writeOnlyEngine) Flush(context.Context, uint64, uint64) syscall.Errno       { return 0 }
+
+func TestJMWriteRequiresReadBackendAndHandleReserve(t *testing.T) {
+	// L-5: WriteBackend without ReadBackend does not advertise WriteOps.
+	_, path0 := serve(t, Config{Engine: writeOnlyEngine{}})
+	_, h0 := dialHello(t, path0, testToken, wire.ProtoMajor)
+	var hello wire.HelloReply
+	_ = json.Unmarshal(h0.Body, &hello)
+	for _, op := range WriteOps {
+		if slices.Contains(hello.Ops, op.String()) {
+			t.Fatalf("WriteBackend without ReadBackend advertised %s", op)
+		}
+	}
+
+	// L-2: MaxHandles reservation stops concurrent Create before calling backend.
+	fw := newFakeWriter()
+	_, path := serve(t, Config{Engine: fw})
+	c, _ := dialHello(t, path, testToken, wire.ProtoMajor)
+	for i := 0; i < MaxHandles; i++ {
+		if _, st := openFile(t, c, 10, 0); st != 0 {
+			t.Fatalf("open %d: %d", i, st)
+		}
+	}
+	fw.mu.Lock()
+	beforeMut := fw.mutCalls
+	fw.mu.Unlock()
+	if r := callClass(t, c, wire.ClassWrite, wire.OpCreate, wire.CreateRequest{Parent: 1, Name: []byte("overflow"), Mode: 0o644}); r.Status != uint32(syscall.EMFILE) {
+		t.Fatalf("Create at MaxHandles = %d, want EMFILE", r.Status)
+	}
+	fw.mu.Lock()
+	afterMut := fw.mutCalls
+	fw.mu.Unlock()
+	if afterMut != beforeMut {
+		t.Fatalf("Create at MaxHandles called backend (%d -> %d)", beforeMut, afterMut)
 	}
 }

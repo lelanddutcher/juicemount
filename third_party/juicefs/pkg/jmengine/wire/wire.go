@@ -46,6 +46,8 @@ const (
 	ReplyHeaderLen   = 12
 	// MaxRequestBody bounds a request body. Step 1 requests are tiny.
 	MaxRequestBody = 64 << 10
+	// MaxBulkControlBody bounds an OpControl request on ClassBulk (e.g., 1104 JMCreateFiles).
+	MaxBulkControlBody = 4 << 20
 	// MaxReplyBody bounds a reply body (stats carries the metrics text).
 	MaxReplyBody = 8 << 20
 	// MaxStartMessage bounds the start message on the private pipe.
@@ -178,17 +180,20 @@ type Reply struct {
 // ErrTooLarge is returned for a body over the bound.
 var ErrTooLarge = errors.New("engine wire: body too large")
 
-func maxRequestBodyForOp(op Op) int {
+func maxRequestBodyForReq(op Op, class Class) int {
 	if op == OpWrite {
 		return WriteHeaderLen + MaxWriteChunk
+	}
+	if op == OpControl && class == ClassBulk {
+		return MaxBulkControlBody
 	}
 	return MaxRequestBody
 }
 
-// WriteRequest writes one request. Large bodies (OpWrite) go out with the
-// header in one vectored write, without copying the payload.
+// WriteRequest writes one request. Large bodies (OpWrite, bulk OpControl) go
+// out with the header in one vectored write, without copying the payload.
 func WriteRequest(w io.Writer, r Request) error {
-	if len(r.Body) > maxRequestBodyForOp(r.Op) {
+	if len(r.Body) > maxRequestBodyForReq(r.Op, r.Class) {
 		return ErrTooLarge
 	}
 	if len(r.Body) > 64<<10 {
@@ -220,13 +225,15 @@ func ReadRequest(rd io.Reader) (Request, error) {
 		return Request{}, err
 	}
 	op := Op(binary.BigEndian.Uint16(h[0:]))
+	class := Class(h[2])
 	n := binary.BigEndian.Uint32(h[8:])
-	if int(n) > maxRequestBodyForOp(op) || n > uint32(maxRequestBodyForOp(op)) {
+	maxLen := maxRequestBodyForReq(op, class)
+	if int(n) > maxLen || n > uint32(maxLen) {
 		return Request{}, ErrTooLarge
 	}
 	r := Request{
 		Op:         op,
-		Class:      Class(h[2]),
+		Class:      class,
 		Flags:      h[3],
 		DeadlineMs: binary.BigEndian.Uint32(h[4:]),
 	}
