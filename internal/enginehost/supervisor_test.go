@@ -644,8 +644,12 @@ func TestParseLevel(t *testing.T) {
 	}
 	// The app's switch does not take "reads" until it wires the door.
 	for _, in := range []string{"reads", "direct", "bogus"} {
-		if got, err := ParseLevel(in); err == nil || got != LevelFUSE {
+		got, err := ParseLevel(in)
+		if err == nil || got != LevelFUSE {
 			t.Fatalf("ParseLevel(%q) = %v, %v; want fuse and an error", in, got, err)
+		}
+		if in != "reads" && strings.Contains(err.Error(), "reads") {
+			t.Fatalf("ParseLevel(%q) error %q should not advertise reads", in, err)
 		}
 	}
 	for in, want := range map[string]Level{"": LevelFUSE, "fuse": LevelFUSE, "shadow": LevelShadow, " READS ": LevelReads} {
@@ -654,8 +658,12 @@ func TestParseLevel(t *testing.T) {
 		}
 	}
 	for _, in := range []string{"direct", "writes", "bogus"} {
-		if got, err := ParseLevelWithReads(in); err == nil || got != LevelFUSE {
+		got, err := ParseLevelWithReads(in)
+		if err == nil || got != LevelFUSE {
 			t.Fatalf("ParseLevelWithReads(%q) = %v, %v; want fuse and an error", in, got, err)
+		}
+		if !strings.Contains(err.Error(), "reads") {
+			t.Fatalf("ParseLevelWithReads(%q) error %q should mention reads", in, err)
 		}
 	}
 	for l, want := range map[Level]string{LevelFUSE: "fuse", LevelShadow: "shadow", LevelReads: "reads"} {

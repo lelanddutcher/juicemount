@@ -31,8 +31,12 @@ import (
 func fakeDoorMount(mode string) int {
 	args := os.Args[1:]
 	flagFD := func(name string) int {
-		for i := 0; i+1 < len(args); i++ {
-			if args[i] == name {
+		for i, a := range args {
+			if v, ok := strings.CutPrefix(a, name+"="); ok {
+				n, _ := strconv.Atoi(v)
+				return n
+			}
+			if a == name && i+1 < len(args) {
 				n, _ := strconv.Atoi(args[i+1])
 				return n
 			}
@@ -85,23 +89,17 @@ type doorMount struct {
 	done   chan struct{} // the child exited and was reaped
 }
 
-// startDoorMount does what the mount's owner does: Prepare, start the child
-// with the files and flags, Started, and MountExited when the child ends.
+// startDoorMount does what the mount's owner does: Prepare, Start(cmd), and
+// MountExited when the child ends.
 func startDoorMount(t *testing.T, d *Door, mode string) *doorMount {
 	t.Helper()
 	l, err := d.Prepare()
 	if err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
-	cmd := exec.Command(os.Args[0], append([]string{"mount"}, l.Args()...)...)
+	cmd := exec.Command(os.Args[0], "mount")
 	cmd.Env = []string{"JM_ENGINEHOST_DOORMOUNT=" + mode, "PATH=" + os.Getenv("PATH")}
-	cmd.ExtraFiles = l.ExtraFiles()
-	if len(cmd.ExtraFiles) != 2 {
-		t.Fatalf("ExtraFiles = %d, want the pipe and the socket", len(cmd.ExtraFiles))
-	}
-	err = cmd.Start()
-	l.Started(err)
-	if err != nil {
+	if err := l.Start(cmd); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	m := &doorMount{launch: l, cmd: cmd, done: make(chan struct{})}
@@ -416,7 +414,7 @@ func TestDoorPrivateSocketFolder(t *testing.T) {
 	if len(l.sock) > MaxSocketPath {
 		t.Fatalf("socket path is %d bytes", len(l.sock))
 	}
-	if got := l.Args(); strings.Join(got, " ") != "--jm-door-start-fd 3 --jm-door-listen-fd 4" {
+	if got := l.Args(); strings.Join(got, " ") != "--jm-door-start-fd=3 --jm-door-listen-fd=4" {
 		t.Fatalf("flags = %v", got)
 	}
 	// A base too deep for sun_path is refused before anything is made.
@@ -435,4 +433,179 @@ func TestDoorPrivateSocketFolder(t *testing.T) {
 	if want := filepath.Join(base, ".juicemount", "run"); filepath.Dir(hl.dir) != want {
 		t.Fatalf("default folder %s, want under %s", hl.dir, want)
 	}
+}
+
+func TestDoorStartConcurrentWithCloseHasNoFDRace(t *testing.T) {
+	baseFDs := openFDs(t)
+	base := shortTestSocketBase(t)
+	for i := 0; i < 20; i++ {
+		d := NewDoor(DoorConfig{SocketBase: base, ExpectVersion: "test-door", OnEvent: func(Event) {}})
+		l, err := d.Prepare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(os.Args[0], "mount")
+		cmd.Env = []string{"JM_ENGINEHOST_DOORMOUNT=ok", "PATH=" + os.Getenv("PATH")}
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			d.Close()
+		}()
+		err = l.Start(cmd)
+		<-closeDone
+		if err == nil {
+			_ = cmd.Wait()
+			l.MountExited()
+		} else if !errors.Is(err, ErrClosed) {
+			t.Fatalf("iter %d: Start = %v, want nil or ErrClosed", i, err)
+		}
+		if d.Ready() {
+			t.Fatalf("iter %d: door ready after Close", i)
+		}
+	}
+	waitFDsBack(t, baseFDs)
+}
+
+func TestDoorPrepareSupersedesAndCloseNoResurrectionOrPanic(t *testing.T) {
+	base := shortTestSocketBase(t)
+	for i := 0; i < 30; i++ {
+		d := NewDoor(DoorConfig{SocketBase: base, ExpectVersion: "test-door", OnEvent: func(Event) {}})
+		prev, err := d.Prepare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			prev.Started(nil)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = d.Prepare()
+		}()
+		go func() {
+			defer wg.Done()
+			d.Close()
+		}()
+		wg.Wait()
+		// Even a stray late markReady on prev must never resurrect d.live.
+		cl := newClient(prev.sock, prev.token)
+		if prev.markReady(cl, wire.HelloReply{Epoch: 777}) {
+			t.Fatalf("iter %d: superseded/closed launch marked ready", i)
+		}
+		cl.Close()
+		if d.Ready() || d.Client() != nil || d.Epoch() != 0 {
+			t.Fatalf("iter %d: door resurrected after Close", i)
+		}
+	}
+}
+
+func TestDoorWaitReadyReturnsErrorAfterFastRefusal(t *testing.T) {
+	ev := &recorder{}
+	d := newTestDoor(t, ev)
+	startDoorMount(t, d, "proto0")
+	// Wait until refusal completes BEFORE calling WaitReady.
+	ev.waitFor(t, EventRefused, 1, 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := d.WaitReady(ctx); !errors.Is(err, ErrRefused) {
+		t.Fatalf("WaitReady after fast refusal = %v, want ErrRefused", err)
+	}
+}
+
+func TestDoorEpochChangeOrderingAndReentrantReads(t *testing.T) {
+	base := shortTestSocketBase(t)
+	for iter := 0; iter < 15; iter++ {
+		d := NewDoor(DoorConfig{SocketBase: base, OnEvent: func(Event) {}})
+		var mu sync.Mutex
+		var got []uint64
+		d.OnEpochChange(func(epoch uint64) {
+			// Re-entrant reads of Door state must never deadlock.
+			_ = d.Epoch()
+			_ = d.Client()
+			_ = d.Ready()
+			mu.Lock()
+			got = append(got, epoch)
+			mu.Unlock()
+		})
+		l1, err := d.Prepare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl1 := newClient(l1.sock, l1.token)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if !l1.markReady(cl1, wire.HelloReply{Epoch: 101}) {
+				cl1.Close()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = d.Prepare()
+		}()
+		wg.Wait()
+		l2, err := d.Prepare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cl2 := newClient(l2.sock, l2.token)
+		if !l2.markReady(cl2, wire.HelloReply{Epoch: 202}) {
+			t.Fatal("l2 markReady failed")
+		}
+		d.Close()
+
+		mu.Lock()
+		seq := append([]uint64(nil), got...)
+		mu.Unlock()
+		// Every non-zero epoch must be followed by 0 before the next non-zero epoch.
+		expectZero := false
+		for idx, e := range seq {
+			if expectZero && e != 0 {
+				t.Fatalf("iter %d: out-of-order epochs %v at %d", iter, seq, idx)
+			}
+			if !expectZero && e == 0 {
+				t.Fatalf("iter %d: unexpected 0 epoch %v at %d", iter, seq, idx)
+			}
+			expectZero = e != 0
+		}
+		if expectZero || len(seq) < 2 || seq[len(seq)-2] != 202 || seq[len(seq)-1] != 0 {
+			t.Fatalf("iter %d: final epochs = %v, want trailing [..., 202, 0]", iter, seq)
+		}
+	}
+}
+
+func TestDoorDynamicExtraFilesOffset(t *testing.T) {
+	d := newTestDoor(t, &recorder{})
+	l, err := d.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+
+	cmd := exec.Command(os.Args[0], "mount")
+	cmd.Env = []string{"JM_ENGINEHOST_DOORMOUNT=ok", "PATH=" + os.Getenv("PATH")}
+	cmd.ExtraFiles = []*os.File{pr} // pre-existing fd 3; door must use 4 and 5
+	if err := l.Start(cmd); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done); l.MountExited() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
+
+	if cmd.ExtraFiles[0] != pr || len(cmd.ExtraFiles) != 3 {
+		t.Fatalf("ExtraFiles = %v, want pre-existing entry preserved plus 2 door FDs", cmd.ExtraFiles)
+	}
+	if !strings.Contains(strings.Join(cmd.Args, " "), "--jm-door-start-fd=4 --jm-door-listen-fd=5") {
+		t.Fatalf("cmd.Args = %v, want --jm-door-start-fd=4 --jm-door-listen-fd=5", cmd.Args)
+	}
+	waitDoor(t, d)
+	readThroughDoor(t, d.Client(), 9)
 }

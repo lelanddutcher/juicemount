@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -19,52 +21,32 @@ import (
 )
 
 // Door is the engine socket inside `juicefs mount` (engine-direct step 2,
-// level "reads"): two doors into one engine, the kernel mount and this
-// socket, with one block cache and one set of open files. No second engine
-// runs.
-//
-// The mount's owner calls Prepare before each `juicefs mount` child and
-// Started right after cmd.Start. Prepare makes a fresh private socket
-// folder (0700, under a base outside the temp dir) and a start pipe; the
-// child inherits the listening socket and the pipe's read end as
-// descriptors 3 and 4. Started closes this process's copies of them, sends
-// the 256-bit launch token over the pipe and connects in the background. A
-// remount is a new launch: a new socket, a new token, a new epoch. The
-// token never goes to argv, the environment, disk or the log.
-//
-// Who may connect is the same as for the helper (design 2.9): the folder
-// is 0700, the mount accepts only its own parent process and user, and
-// every connection starts with the token. The pipe's write end closes only
-// when a launch ends; its end of file is how the mount's door learns the app
-// is gone (the mount itself carries on).
+// level "reads"): two doors into one engine with one block cache and one set
+// of open files. Prepare allocates a private 0700 socket folder and start
+// pipe; DoorLaunch.Start attaches them to cmd dynamically, holds startMu across
+// cmd.Start so Close cannot close them in flight, sends the 256-bit launch
+// token over the pipe only, and connects in the background.
 type Door struct {
 	cfg DoorConfig
 
-	mu       sync.Mutex
-	cur      *DoorLaunch // the launch not yet ended
-	live     *DoorLaunch // cur, once its hello is verified
-	shut     bool
-	watchers []func(epoch uint64)
-	wg       sync.WaitGroup // connect goroutines
+	mu          sync.Mutex
+	cur         *DoorLaunch // launch not yet ended
+	last        *DoorLaunch // most recent launch (kept for WaitReady until next Prepare)
+	live        *DoorLaunch // cur once its hello is verified
+	shut        bool
+	watchers    []func(epoch uint64)
+	notifyQueue []uint64
+	wg          sync.WaitGroup
+	notifyMu    sync.Mutex // serializes OnEpochChange outside d.mu (order: notifyMu -> d.mu)
 }
 
 // DoorConfig configures a Door.
 type DoorConfig struct {
-	// SocketBase is the parent of the private socket folder. "" takes
-	// DefaultSocketBase (never the temp dir). The folder's path is checked
-	// against MaxSocketPath.
-	SocketBase string
-	// ExpectVersion is the juicefs version this app build expects in the
-	// hello. "" accepts any version with a usable protocol.
-	ExpectVersion string
-	// ConnectTimeout bounds Prepare → first good hello (120 s: a mount
-	// abroad loads its settings over several round trips first).
+	SocketBase     string
+	ExpectVersion  string
 	ConnectTimeout time.Duration
-	// ClassLimits overrides DefaultClassLimits for the client.
-	ClassLimits map[wire.Class]int
-	// OnEvent gets EventReady, EventStartFailed, EventRefused and EventExit.
-	// Keep it short. nil logs them (LogDoorEvents).
-	OnEvent func(Event)
+	ClassLimits    map[wire.Class]int
+	OnEvent        func(Event)
 }
 
 // NewDoor returns a door with no launch yet.
@@ -78,10 +60,9 @@ func NewDoor(cfg DoorConfig) *Door {
 	return &Door{cfg: cfg}
 }
 
-// DoorArgs are the mount flags for a socket whose start pipe and listening
-// socket are the first two entries of cmd.ExtraFiles (descriptors 3 and 4).
-func DoorArgs() []string {
-	return []string{"--jm-door-start-fd", "3", "--jm-door-listen-fd", "4"}
+// DoorArgs returns the mount flags for a socket starting at descriptor firstFD.
+func DoorArgs(firstFD int) []string {
+	return []string{"--jm-door-start-fd=" + strconv.Itoa(firstFD), "--jm-door-listen-fd=" + strconv.Itoa(firstFD+1)}
 }
 
 // DoorLaunch is one `juicefs mount` child's socket. Every method is safe
@@ -93,23 +74,31 @@ type DoorLaunch struct {
 	token    []byte
 	pipeW    *os.File
 	prepared time.Time
-	ctx      context.Context // ends with the launch or ConnectTimeout
+	ctx      context.Context
 	cancel   context.CancelFunc
-	ready    chan struct{} // closed when the hello is settled or the launch ends
+	ready    chan struct{}
+
+	// startMu serializes cmd.Start against closing child descriptors (order: startMu -> d.mu).
+	startMu sync.Mutex
+	child   []*os.File
 
 	// Guarded by d.mu.
-	child             []*os.File // this process's copies of the child's ends
 	client            *Client
 	hello             wire.HelloReply
 	err               error
 	finished, retired bool
 }
 
+type endResult struct {
+	retired bool
+	wasLive bool
+	client  *Client
+}
+
 var errMountExited = errors.New("engine door: the mount exited")
 
-// Prepare makes the socket and the pipe for the next mount child and ends
-// the previous launch. Pass Args to the mount and ExtraFiles to cmd. Call
-// exactly one of Started or Abort next.
+// Prepare creates the socket and pipe for the next mount child and retires
+// any previous launch atomically under d.mu.
 func (d *Door) Prepare() (*DoorLaunch, error) {
 	l, err := d.newLaunch()
 	if err != nil {
@@ -118,14 +107,18 @@ func (d *Door) Prepare() (*DoorLaunch, error) {
 	d.mu.Lock()
 	if d.shut {
 		d.mu.Unlock()
-		l.end(ErrClosed)
+		l.dispose()
 		return nil, ErrClosed
 	}
 	prev := d.cur
-	d.cur = l
+	var prevRes endResult
+	if prev != nil {
+		prevRes = prev.retireLocked(ErrClosed)
+	}
+	d.cur, d.last = l, l
 	d.mu.Unlock()
 	if prev != nil {
-		prev.end(ErrClosed)
+		prev.finishEnd(prevRes)
 	}
 	return l, nil
 }
@@ -138,14 +131,7 @@ func (d *Door) newLaunch() (*DoorLaunch, error) {
 	l := &DoorLaunch{d: d, dir: dir, sock: filepath.Join(dir, "s"), prepared: time.Now(), ready: make(chan struct{})}
 	l.ctx, l.cancel = context.WithDeadline(context.Background(), l.prepared.Add(d.cfg.ConnectTimeout))
 	fail := func(err error) (*DoorLaunch, error) {
-		l.cancel()
-		for _, f := range l.child {
-			f.Close()
-		}
-		if l.pipeW != nil {
-			l.pipeW.Close()
-		}
-		os.RemoveAll(dir)
+		l.dispose()
 		return nil, err
 	}
 	if len(l.sock) > MaxSocketPath {
@@ -155,13 +141,13 @@ func (d *Door) newLaunch() (*DoorLaunch, error) {
 	if err != nil {
 		return fail(err)
 	}
-	ln.SetUnlinkOnClose(false) // the app owns the path
+	ln.SetUnlinkOnClose(false)
 	if err := os.Chmod(l.sock, 0o600); err != nil {
 		ln.Close()
 		return fail(err)
 	}
 	lf, err := ln.File()
-	ln.Close() // the mount holds the only listening descriptor from here on
+	ln.Close()
 	if err != nil {
 		return fail(err)
 	}
@@ -178,43 +164,95 @@ func (d *Door) newLaunch() (*DoorLaunch, error) {
 	return l, nil
 }
 
-// Args are the flags to add to the mount's arguments.
-func (l *DoorLaunch) Args() []string { return DoorArgs() }
+// Args returns the default mount flags for descriptors 3 and 4.
+func (l *DoorLaunch) Args() []string { return DoorArgs(3) }
 
-// ExtraFiles are the descriptors for cmd.ExtraFiles, in this order: the
-// start pipe's read end (3), the listening socket (4).
+// ExtraFiles returns a clone of this launch's child descriptors.
 func (l *DoorLaunch) ExtraFiles() []*os.File {
-	l.d.mu.Lock()
-	defer l.d.mu.Unlock()
+	l.startMu.Lock()
+	defer l.startMu.Unlock()
 	return slices.Clone(l.child)
 }
 
-func (l *DoorLaunch) closeChild() {
-	l.d.mu.Lock()
+func (l *DoorLaunch) closeChildLocked() {
 	child := l.child
 	l.child = nil
-	l.d.mu.Unlock()
 	for _, f := range child {
-		f.Close()
+		_ = f.Close()
 	}
 }
 
-// Started is called right after cmd.Start, with its error. It closes this
-// process's copies of the child's descriptors (start or fail), then sends the
-// start message and connects in the background. A failed start ends the
-// launch like Abort.
-func (l *DoorLaunch) Started(startErr error) {
-	l.closeChild()
-	if startErr == nil {
-		startErr = wire.WriteStartMessage(l.pipeW, wire.StartMessage{Token: hex.EncodeToString(l.token)})
+func (l *DoorLaunch) dispose() {
+	l.cancel()
+	l.startMu.Lock()
+	l.closeChildLocked()
+	l.startMu.Unlock()
+	if l.pipeW != nil {
+		_ = l.pipeW.Close()
 	}
+	os.RemoveAll(l.dir)
+}
+
+// Start attaches the door descriptors to cmd at dynamic ExtraFiles indices
+// (base := 3 + len(cmd.ExtraFiles)), appends --jm-door-*-fd flags, and runs
+// cmd.Start under startMu so Close cannot close descriptors in flight.
+func (l *DoorLaunch) Start(cmd *exec.Cmd) error {
+	if cmd == nil {
+		err := errors.New("engine door: nil command")
+		l.Abort(err)
+		return err
+	}
+	l.startMu.Lock()
+	d := l.d
+	d.mu.Lock()
+	if l.retired || d.shut || d.cur != l || len(l.child) != 2 {
+		d.mu.Unlock()
+		l.startMu.Unlock()
+		return ErrClosed
+	}
+	base := 3 + len(cmd.ExtraFiles)
+	if len(cmd.Args) == 0 && cmd.Path != "" {
+		cmd.Args = []string{cmd.Path}
+	}
+	cmd.Args = append(cmd.Args, DoorArgs(base)...)
+	cmd.ExtraFiles = append(cmd.ExtraFiles, l.child...)
+	d.mu.Unlock()
+
+	err := cmd.Start()
+	l.closeChildLocked()
+	l.startMu.Unlock()
+
+	l.finishStart(err)
+	return err
+}
+
+// Started closes the parent's copies of child descriptors after an external
+// cmd.Start, sends the launch token, and starts connecting.
+func (l *DoorLaunch) Started(startErr error) {
+	l.startMu.Lock()
+	l.closeChildLocked()
+	l.startMu.Unlock()
+	l.finishStart(startErr)
+}
+
+func (l *DoorLaunch) finishStart(startErr error) {
 	if startErr != nil {
 		l.fail(EventStartFailed, fmt.Errorf("engine door: %w", startErr))
 		return
 	}
 	d := l.d
 	d.mu.Lock()
-	if l.retired {
+	active := !l.retired && !d.shut && d.cur == l
+	d.mu.Unlock()
+	if !active {
+		return
+	}
+	if err := wire.WriteStartMessage(l.pipeW, wire.StartMessage{Token: hex.EncodeToString(l.token)}); err != nil {
+		l.fail(EventStartFailed, fmt.Errorf("engine door: %w", err))
+		return
+	}
+	d.mu.Lock()
+	if l.retired || d.shut || d.cur != l {
 		d.mu.Unlock()
 		return
 	}
@@ -226,64 +264,62 @@ func (l *DoorLaunch) Started(startErr error) {
 	}()
 }
 
-// Abort ends a launch whose mount never started (a refusal before
-// cmd.Start, or a start that failed). Safe after Started too.
+// Abort ends a launch whose mount never started. Safe after Start/Started too.
 func (l *DoorLaunch) Abort(err error) {
-	l.closeChild()
 	l.fail(EventStartFailed, fmt.Errorf("engine door: %w", err))
 }
 
-// MountExited ends the launch: the mount exited, before or after its hello.
-// A connect still waiting returns at once; the door is not ready until the
-// next launch's hello.
+// MountExited ends the launch when the mount process exits.
 func (l *DoorLaunch) MountExited() {
 	if l.end(errMountExited) {
 		l.d.event(Event{Kind: EventExit, Err: errMountExited})
 	}
 }
 
-// end ends the launch for good, whatever its state: it closes every
-// descriptor and the client, removes the folder and tells the epoch
-// watchers when it was the ready launch. It reports whether this call ended
-// it (not an earlier one).
-func (l *DoorLaunch) end(err error) bool {
-	d := l.d
-	d.mu.Lock()
+func (l *DoorLaunch) retireLocked(err error) endResult {
 	if l.retired {
-		d.mu.Unlock()
-		return false
+		return endResult{}
 	}
 	l.retired = true
 	if !l.finished {
 		l.finished, l.err = true, err
 		close(l.ready)
 	}
+	d := l.d
 	wasLive := d.live == l
 	if wasLive {
 		d.live = nil
+		d.notifyQueue = append(d.notifyQueue, 0)
 	}
 	if d.cur == l {
 		d.cur = nil
 	}
-	child, client := l.child, l.client
-	l.child = nil
-	watchers := slices.Clone(d.watchers)
-	d.mu.Unlock()
+	client := l.client
+	l.client = nil
 	l.cancel()
-	for _, f := range child {
-		f.Close()
+	return endResult{retired: true, wasLive: wasLive, client: client}
+}
+
+func (l *DoorLaunch) finishEnd(res endResult) {
+	if !res.retired {
+		return
 	}
-	if client != nil {
-		client.Close()
+	if res.client != nil {
+		res.client.Close()
 	}
-	l.pipeW.Close() // end of file: the mount's door stops; the mount carries on
-	os.RemoveAll(l.dir)
-	if wasLive {
-		for _, fn := range watchers {
-			fn(0)
-		}
+	l.dispose()
+	if res.wasLive {
+		l.d.flushNotifications()
 	}
-	return true
+}
+
+func (l *DoorLaunch) end(err error) bool {
+	d := l.d
+	d.mu.Lock()
+	res := l.retireLocked(err)
+	d.mu.Unlock()
+	l.finishEnd(res)
+	return res.retired
 }
 
 func (l *DoorLaunch) fail(kind string, err error) {
@@ -292,29 +328,43 @@ func (l *DoorLaunch) fail(kind string, err error) {
 	}
 }
 
-// markReady records a verified hello. It reports false when the launch ended
-// meanwhile (the caller closes cl).
 func (l *DoorLaunch) markReady(cl *Client, h wire.HelloReply) bool {
 	d := l.d
 	d.mu.Lock()
-	if l.retired || l.finished {
+	if l.retired || l.finished || d.shut || d.cur != l {
 		d.mu.Unlock()
 		return false
 	}
 	l.finished, l.client, l.hello = true, cl, h
 	d.live = l
+	d.notifyQueue = append(d.notifyQueue, h.Epoch)
 	close(l.ready)
-	watchers := slices.Clone(d.watchers)
 	d.mu.Unlock()
-	for _, fn := range watchers {
-		fn(h.Epoch)
-	}
+	d.flushNotifications()
 	return true
 }
 
-// connect dials the mount's socket until a good hello, a refusal, the end
-// of the launch or ConnectTimeout. The socket exists from Prepare, so the
-// first dial queues behind the mount's start and waits there.
+func (d *Door) flushNotifications() {
+	d.notifyMu.Lock()
+	defer d.notifyMu.Unlock()
+	for {
+		d.mu.Lock()
+		if len(d.notifyQueue) == 0 {
+			d.mu.Unlock()
+			return
+		}
+		batch := d.notifyQueue
+		d.notifyQueue = nil
+		watchers := slices.Clone(d.watchers)
+		d.mu.Unlock()
+		for _, epoch := range batch {
+			for _, fn := range watchers {
+				fn(epoch)
+			}
+		}
+	}
+}
+
 func (l *DoorLaunch) connect() {
 	d := l.d
 	wait := 50 * time.Millisecond
@@ -342,8 +392,6 @@ func (l *DoorLaunch) connect() {
 			l.fail(EventStartFailed, fmt.Errorf("engine door: no hello within %s: %w", d.cfg.ConnectTimeout, err))
 			return
 		case errors.As(err, &se) && se.Status == syscall.EACCES:
-			// Wrong token, or the mount is not this process's direct child
-			// (the app sets JFS_SUPERVISOR). Retrying cannot help.
 			l.fail(EventRefused, fmt.Errorf("%w: the mount refused this process (EACCES); is juicefs its direct child?", ErrRefused))
 			return
 		case errors.As(err, &se) && se.Status == syscall.EPROTONOSUPPORT:
@@ -359,7 +407,6 @@ func (l *DoorLaunch) connect() {
 	}
 }
 
-// verify accepts a mount whose engine socket serves the step-2 reads.
 func (d *Door) verify(h wire.HelloReply) error {
 	if h.ProtoMajor != wire.ProtoMajor || h.ProtoMinor < 1 {
 		return fmt.Errorf("%w: protocol %d.%d has no reads, app speaks %d.%d", ErrRefused,
@@ -382,9 +429,7 @@ func (d *Door) event(e Event) {
 	}
 }
 
-// Client returns the client of the ready launch, or nil while the socket is
-// not ready (before the first hello, after a failure or a mount exit, after
-// Close). The caller then reads through the mount door, as today.
+// Client returns the ready launch's client, or nil when not ready.
 func (d *Door) Client() *Client {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -394,9 +439,7 @@ func (d *Door) Client() *Client {
 	return d.live.client
 }
 
-// Epoch is the ready launch's epoch, a random number each mount start picks.
-// 0 means not ready. A remount gives a new epoch: handles of the old launch
-// are then refused and the caller reopens by inode.
+// Epoch returns the ready launch's epoch, or 0 when not ready.
 func (d *Door) Epoch() uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -413,20 +456,18 @@ func (d *Door) Ready() bool {
 	return d.live != nil
 }
 
-// OnEpochChange registers fn, called with the new epoch when a launch
-// becomes ready and with 0 when the ready launch ends. Calls come from the
-// goroutine that caused the change, outside the door's lock: keep fn short.
+// OnEpochChange registers fn, called with the new epoch on ready and 0 on exit.
+// Calls are serialized in state-change order outside d.mu: keep fn short.
 func (d *Door) OnEpochChange(fn func(epoch uint64)) {
 	d.mu.Lock()
 	d.watchers = append(d.watchers, fn)
 	d.mu.Unlock()
 }
 
-// WaitReady waits for the current launch's hello. It returns the launch's
-// error when it ended first, and never waits past ctx.
+// WaitReady waits for the most recent launch's hello or failure.
 func (d *Door) WaitReady(ctx context.Context) error {
 	d.mu.Lock()
-	l := d.cur
+	l := d.last
 	d.mu.Unlock()
 	if l == nil {
 		return errors.New("engine door: no launch")
@@ -441,16 +482,20 @@ func (d *Door) WaitReady(ctx context.Context) error {
 	}
 }
 
-// Close ends the current launch and stops its connect. Later Prepare calls
-// fail with ErrClosed. It returns once no goroutine of the door runs.
+// Close ends the current launch, waits for connect goroutines, and prevents future launches.
 func (d *Door) Close() {
 	d.mu.Lock()
 	d.shut = true
 	l := d.cur
+	var res endResult
+	if l != nil {
+		res = l.retireLocked(ErrClosed)
+	}
 	d.mu.Unlock()
 	if l != nil {
-		l.end(ErrClosed)
+		l.finishEnd(res)
 	}
+	d.flushNotifications()
 	d.wg.Wait()
 }
 

@@ -1,6 +1,8 @@
 package health
 
 import (
+	"os/exec"
+
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 )
@@ -45,20 +47,22 @@ func EngineHelperArgs(redisURL, bucketOverride string) (args []string, metaPassw
 	return args, metaPassword
 }
 
-// prepareEngineDoor adds the engine socket's flags to the mount's arguments
-// (engine-direct step 2). With no EngineDoor it returns args untouched and a
-// nil launch: the mount is exactly what it was. A door that cannot be
-// prepared costs only the socket.
-func (fm *FUSEManager) prepareEngineDoor(args []string) ([]string, *enginehost.DoorLaunch) {
+// startWithEngineDoor prepares an EngineDoor launch and starts cmd with the
+// door descriptors attached atomically under the launch's start lock. With no
+// EngineDoor, or if Prepare fails, cmd starts normally without door flags.
+func (fm *FUSEManager) startWithEngineDoor(cmd *exec.Cmd) (*enginehost.DoorLaunch, error) {
 	if fm.cfg.EngineDoor == nil {
-		return args, nil
+		return nil, cmd.Start()
 	}
 	launch, err := fm.cfg.EngineDoor.Prepare()
 	if err != nil {
 		jmlog.Warn("engine socket not prepared; reads stay on the mount", "error", err.Error())
-		return args, nil
+		return nil, cmd.Start()
 	}
-	return append(args, launch.Args()...), launch
+	if err := launch.Start(cmd); err != nil {
+		return nil, err
+	}
+	return launch, nil
 }
 
 // watchEngineDoorExit ends the door's launch when its mount child exits, so

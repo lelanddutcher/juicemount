@@ -59,9 +59,13 @@ func parseLevel(raw string, reads bool) (Level, error) {
 		}
 		return LevelFUSE, fmt.Errorf("engine level %q is not wired in this build", v)
 	default:
-		if laterLevels[v] {
-			return LevelFUSE, fmt.Errorf("engine level %q is not in this build (it has fuse, shadow and reads)", v)
+		hint := "fuse or shadow"
+		if reads {
+			hint = "fuse, shadow or reads"
 		}
-		return LevelFUSE, fmt.Errorf("unknown engine level %q (fuse, shadow or reads)", v)
+		if laterLevels[v] {
+			return LevelFUSE, fmt.Errorf("engine level %q is not in this build (it has %s)", v, hint)
+		}
+		return LevelFUSE, fmt.Errorf("unknown engine level %q (%s)", v, hint)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -88,8 +89,10 @@ func (fakeDoorEngine) Prefetch(context.Context, uint64, uint64, uint32) syscall.
 
 func fakeDoorMount() int {
 	fds := map[string]int{}
-	for i := 0; i+1 < len(os.Args); i++ {
-		if strings.HasPrefix(os.Args[i], "--jm-door-") {
+	for i := 0; i < len(os.Args); i++ {
+		if k, v, ok := strings.Cut(os.Args[i], "="); ok && strings.HasPrefix(k, "--jm-door-") {
+			fds[k], _ = strconv.Atoi(v)
+		} else if strings.HasPrefix(os.Args[i], "--jm-door-") && i+1 < len(os.Args) {
 			fds[os.Args[i]], _ = strconv.Atoi(os.Args[i+1])
 		}
 	}
@@ -211,8 +214,7 @@ func TestFUSEManagerPassesEngineDoorToMount(t *testing.T) {
 	}
 	argsRaw, _ := os.ReadFile(filepath.Join(out, "args"))
 	args := strings.Fields(string(argsRaw))
-	i := slices.Index(args, "--jm-door-start-fd")
-	if i < 0 || len(args) < i+4 || args[i+1] != "3" || args[i+2] != "--jm-door-listen-fd" || args[i+3] != "4" {
+	if !slices.Contains(args, "--jm-door-start-fd=3") || !slices.Contains(args, "--jm-door-listen-fd=4") {
 		t.Fatalf("door flags missing or wrong in:\n%s", argsRaw)
 	}
 	// The token reaches the child by the start pipe only.
@@ -319,9 +321,44 @@ func TestFUSEManagerStopClosesEngineDoor(t *testing.T) {
 	if _, err := door.Prepare(); !errors.Is(err, enginehost.ErrClosed) {
 		t.Fatalf("Prepare after Stop = %v, want ErrClosed", err)
 	}
-	// Prepare failing costs only the socket: the mount's arguments stay as they were.
-	args, l := fm.prepareEngineDoor([]string{"mount"})
-	if l != nil || len(args) != 1 {
-		t.Fatalf("a closed door changed the mount: %v %v", args, l)
+	// Prepare failing (with manager not stopping) costs only the socket: the child still starts.
+	fmOpen := newFakeMountManager(t, FUSEConfig{JuiceFSBin: "/bin/true", EngineDoor: door})
+	cmd := exec.Command("/bin/true", "mount")
+	l, err := fmOpen.startWithEngineDoor(cmd)
+	if l != nil || err != nil {
+		t.Fatalf("a closed door changed the mount: launch=%v err=%v", l, err)
+	}
+	_ = cmd.Wait()
+}
+
+func TestFUSEManagerStopConcurrentWithMountStartHasNoFDRace(t *testing.T) {
+	baseFDs := doorFDs(t)
+	base := shortDoorBase(t)
+	bin := filepath.Join(t.TempDir(), "fake-juicefs")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 7\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 15; i++ {
+		door := enginehost.NewDoor(enginehost.DoorConfig{SocketBase: base, OnEvent: func(enginehost.Event) {}})
+		fm := newFakeMountManager(t, FUSEConfig{JuiceFSBin: bin, RedisURL: "redis://127.0.0.1:1/0", EngineDoor: door})
+		stopDone := make(chan FUSEStopResult, 1)
+		mountDone := make(chan struct{})
+		go func() {
+			defer close(mountDone)
+			receipt, _ := fm.MountWithReceipt()
+			_ = settleMount(receipt)
+		}()
+		go func() {
+			stopDone <- fm.stopWithBounds(2*time.Second, 2*time.Second)
+		}()
+		<-mountDone
+		<-stopDone
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for doorFDs(t) > baseFDs && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := doorFDs(t); got > baseFDs {
+		t.Fatalf("%d descriptors after concurrent Stop+Mount (was %d)", got, baseFDs)
 	}
 }
