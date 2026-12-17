@@ -107,6 +107,7 @@ type cacheStore struct {
 
 	jmPins  *jmPinSet    // JuiceMount patch 0026: eviction skips pinned keys
 	jmExtra atomic.Int64 // JuiceMount patch 0026: capacity added at run time (SETCAP)
+	fdLRU   *jmFDLRU     // JuiceMount patch 0039: bounded warm read-only block-FD cache
 }
 
 func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64, pendingPages int, config *Config, uploader func(key, path string, force bool) bool) *cacheStore {
@@ -137,6 +138,7 @@ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64
 	}
 	c.stateLock = sync.Mutex{}
 	c.jmPins = jmPinsForDir(dir) // JuiceMount patch 0026: before any scan or eviction
+	c.fdLRU = newJMFDLRU(jmFDCacheCap)
 	if config.Writeback {
 		c.state = newDCState(dcUnchanged, c)
 	} else {
@@ -350,7 +352,12 @@ func (cache *cacheStore) checkFreeSpace() {
 		}
 		time.Sleep(time.Second)
 	}
+	cache.close()
 	logger.Infof("stop checkFreeSpace at %s", cache.dir)
+}
+
+func (cache *cacheStore) close() {
+	cache.fdLRU.closeAll()
 }
 
 func (cache *cacheStore) cleanupExpire() {
@@ -392,7 +399,9 @@ func (cache *cacheStore) cleanupExpire() {
 			if !cache.available() {
 				break
 			}
-			_ = cache.removeFile(cache.cachePath(cache.getPathFromKey(k)))
+			key := cache.getPathFromKey(k)
+			cache.fdLRU.evict(key)
+			_ = cache.removeFile(cache.cachePath(key))
 		}
 		todel = todel[:0]
 		time.Sleep(interval / 1000 * time.Duration((cnt+1-deleted)*1000/(cnt+1)))
@@ -626,6 +635,7 @@ func (cache *cacheStore) remove(key string, staging bool) {
 	}
 	cache.Unlock()
 
+	cache.fdLRU.evict(key)
 	if path != "" {
 		if err := cache.removeFile(path); err != nil && !os.IsNotExist(err) {
 			logger.Warnf("remove %s failed: %s", path, err)
@@ -638,22 +648,40 @@ func (cache *cacheStore) remove(key string, staging bool) {
 	}
 }
 
+var jmOpenCacheFile = openCacheFile
+
 func (cache *cacheStore) load(key string) (ReadCloser, error) {
 	cache.Lock()
-	defer cache.Unlock()
 	if p, ok := cache.pages[key]; ok {
+		cache.Unlock()
 		return NewPageReader(p), nil
 	}
 	k := cache.getCacheKey(key)
 	if cache.scanned && cache.keys[k].atime == 0 {
+		cache.Unlock()
 		return nil, errNotCached
 	}
 	cache.Unlock()
 
+	if !cache.available() {
+		cache.close()
+		return nil, errCacheDown
+	}
+	lease, seq := cache.fdLRU.get(key, cache.checksum)
+	if lease != nil {
+		now := uint32(time.Now().Unix())
+		cache.Lock()
+		if it, ok := cache.keys[k]; ok && it.atime != now {
+			cache.keys[k] = cacheItem{it.size, now}
+		}
+		cache.Unlock()
+		return lease, nil
+	}
+
 	var f *cacheFile
 	var err error
 	err = cache.checkErr(func() error {
-		f, err = openCacheFile(cache.cachePath(key), parseObjOrigSize(key), cache.checksum)
+		f, err = jmOpenCacheFile(cache.cachePath(key), parseObjOrigSize(key), cache.checksum)
 		return err
 	})
 
@@ -663,13 +691,17 @@ func (cache *cacheStore) load(key string) (ReadCloser, error) {
 			// update atime
 			cache.keys[k] = cacheItem{it.size, uint32(time.Now().Unix())}
 		}
-	} else if it, ok := cache.keys[k]; ok {
+		cache.Unlock()
+		return cache.fdLRU.put(key, cache.checksum, f, seq), nil
+	}
+	if it, ok := cache.keys[k]; ok {
 		if it.size > 0 {
 			cache.used -= int64(it.size + 4096)
 		}
 		delete(cache.keys, k)
 	}
-	return f, err
+	cache.Unlock()
+	return nil, err
 }
 
 func (cache *cacheStore) exist(key string) (bool, error) {
@@ -717,6 +749,7 @@ func (cache *cacheStore) stagePath(key string) string {
 func (cache *cacheStore) flush() {
 	for {
 		w := <-cache.pending
+		cache.fdLRU.evict(w.key)
 		path := cache.cachePath(w.key)
 		if cache.enabled() && cache.flushPage(path, w.page.Data, w.dropCache) == nil {
 			cache.add(w.key, int32(len(w.page.Data)), uint32(time.Now().Unix()))
@@ -773,6 +806,7 @@ func (cache *cacheStore) stage(key string, data []byte) (string, error) {
 		cache.m.stageBlockBytes.Add(float64(len(data)))
 		cache.m.stageWriteBytes.Add(float64(len(data)))
 		if cache.enabled() {
+			cache.fdLRU.evict(key)
 			path := cache.cachePath(key)
 			cache.createDir(filepath.Dir(path))
 			if err = os.Link(stagingPath, path); err == nil {
@@ -886,7 +920,9 @@ func (cache *cacheStore) cleanupFull() {
 		if !cache.available() {
 			break
 		}
-		_ = cache.removeFile(cache.cachePath(cache.getPathFromKey(k)))
+		key := cache.getPathFromKey(k)
+		cache.fdLRU.evict(key)
+		_ = cache.removeFile(cache.cachePath(key))
 	}
 	cache.Lock()
 }
@@ -1210,7 +1246,8 @@ func (m *cacheManager) removeStore(id string) {
 	m.Lock()
 	m.consistentMap.Remove(id)
 	var dir string
-	if s := m.storeMap[id]; s != nil {
+	s := m.storeMap[id]
+	if s != nil {
 		dir = s.dir
 	}
 	delete(m.storeMap, id)
@@ -1220,6 +1257,9 @@ func (m *cacheManager) removeStore(id string) {
 		}
 	}
 	m.Unlock()
+	if s != nil {
+		s.close()
+	}
 	logger.Errorf("cache dir `%s`(%s) is unavailable, removed", dir, id)
 }
 

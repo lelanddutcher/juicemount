@@ -1,0 +1,312 @@
+--- a/pkg/chunk/cached_store.go
++++ b/pkg/chunk/cached_store.go
+@@ -160,7 +160,7 @@
+ 	// With --demand-first the read goes through demand spans (demand_spans.go),
+ 	// at any offset, and queues no whole-block prefetch.
+ 	spans := s.store.spansOn()
+-	if s.store.seekable && !s.store.conf.Encrypted && len(p) <= blockSize/4 && (boff > 0 || spans || s.store.fetcher != nil && s.store.fetcher.workers > 0) {
++	if s.store.seekable && !s.store.conf.Encrypted && len(p) <= blockSize/4 && (boff > 0 || spans || s.store.fetcher != nil && s.store.fetcher.workers.Load() > 0) {
+ 		if s.store.downLimit != nil && !spans {
+ 			s.store.downLimit.Wait(int64(len(p)))
+ 		}
+--- a/pkg/chunk/disk_cache.go
++++ b/pkg/chunk/disk_cache.go
+@@ -107,6 +107,7 @@
+ 
+ 	jmPins  *jmPinSet    // JuiceMount patch 0026: eviction skips pinned keys
+ 	jmExtra atomic.Int64 // JuiceMount patch 0026: capacity added at run time (SETCAP)
++	fdLRU   *jmFDLRU     // JuiceMount patch 0039: bounded warm read-only block-FD cache
+ }
+ 
+ func newCacheStore(m *cacheManagerMetrics, dir string, cacheSize, maxItems int64, pendingPages int, config *Config, uploader func(key, path string, force bool) bool) *cacheStore {
+@@ -137,6 +138,7 @@
+ 	}
+ 	c.stateLock = sync.Mutex{}
+ 	c.jmPins = jmPinsForDir(dir) // JuiceMount patch 0026: before any scan or eviction
++	c.fdLRU = newJMFDLRU(jmFDCacheCap)
+ 	if config.Writeback {
+ 		c.state = newDCState(dcUnchanged, c)
+ 	} else {
+@@ -350,7 +352,12 @@
+ 		}
+ 		time.Sleep(time.Second)
+ 	}
++	cache.close()
+ 	logger.Infof("stop checkFreeSpace at %s", cache.dir)
++}
++
++func (cache *cacheStore) close() {
++	cache.fdLRU.closeAll()
+ }
+ 
+ func (cache *cacheStore) cleanupExpire() {
+@@ -392,7 +399,9 @@
+ 			if !cache.available() {
+ 				break
+ 			}
+-			_ = cache.removeFile(cache.cachePath(cache.getPathFromKey(k)))
++			key := cache.getPathFromKey(k)
++			cache.fdLRU.evict(key)
++			_ = cache.removeFile(cache.cachePath(key))
+ 		}
+ 		todel = todel[:0]
+ 		time.Sleep(interval / 1000 * time.Duration((cnt+1-deleted)*1000/(cnt+1)))
+@@ -626,6 +635,7 @@
+ 	}
+ 	cache.Unlock()
+ 
++	cache.fdLRU.evict(key)
+ 	if path != "" {
+ 		if err := cache.removeFile(path); err != nil && !os.IsNotExist(err) {
+ 			logger.Warnf("remove %s failed: %s", path, err)
+@@ -638,22 +648,40 @@
+ 	}
+ }
+ 
++var jmOpenCacheFile = openCacheFile
++
+ func (cache *cacheStore) load(key string) (ReadCloser, error) {
+ 	cache.Lock()
+-	defer cache.Unlock()
+ 	if p, ok := cache.pages[key]; ok {
++		cache.Unlock()
+ 		return NewPageReader(p), nil
+ 	}
+ 	k := cache.getCacheKey(key)
+ 	if cache.scanned && cache.keys[k].atime == 0 {
++		cache.Unlock()
+ 		return nil, errNotCached
+ 	}
+ 	cache.Unlock()
++
++	if !cache.available() {
++		cache.close()
++		return nil, errCacheDown
++	}
++	lease, seq := cache.fdLRU.get(key, cache.checksum)
++	if lease != nil {
++		now := uint32(time.Now().Unix())
++		cache.Lock()
++		if it, ok := cache.keys[k]; ok && it.atime != now {
++			cache.keys[k] = cacheItem{it.size, now}
++		}
++		cache.Unlock()
++		return lease, nil
++	}
+ 
+ 	var f *cacheFile
+ 	var err error
+ 	err = cache.checkErr(func() error {
+-		f, err = openCacheFile(cache.cachePath(key), parseObjOrigSize(key), cache.checksum)
++		f, err = jmOpenCacheFile(cache.cachePath(key), parseObjOrigSize(key), cache.checksum)
+ 		return err
+ 	})
+ 
+@@ -663,13 +691,17 @@
+ 			// update atime
+ 			cache.keys[k] = cacheItem{it.size, uint32(time.Now().Unix())}
+ 		}
+-	} else if it, ok := cache.keys[k]; ok {
++		cache.Unlock()
++		return cache.fdLRU.put(key, cache.checksum, f, seq), nil
++	}
++	if it, ok := cache.keys[k]; ok {
+ 		if it.size > 0 {
+ 			cache.used -= int64(it.size + 4096)
+ 		}
+ 		delete(cache.keys, k)
+ 	}
+-	return f, err
++	cache.Unlock()
++	return nil, err
+ }
+ 
+ func (cache *cacheStore) exist(key string) (bool, error) {
+@@ -717,6 +749,7 @@
+ func (cache *cacheStore) flush() {
+ 	for {
+ 		w := <-cache.pending
++		cache.fdLRU.evict(w.key)
+ 		path := cache.cachePath(w.key)
+ 		if cache.enabled() && cache.flushPage(path, w.page.Data, w.dropCache) == nil {
+ 			cache.add(w.key, int32(len(w.page.Data)), uint32(time.Now().Unix()))
+@@ -773,6 +806,7 @@
+ 		cache.m.stageBlockBytes.Add(float64(len(data)))
+ 		cache.m.stageWriteBytes.Add(float64(len(data)))
+ 		if cache.enabled() {
++			cache.fdLRU.evict(key)
+ 			path := cache.cachePath(key)
+ 			cache.createDir(filepath.Dir(path))
+ 			if err = os.Link(stagingPath, path); err == nil {
+@@ -886,7 +920,9 @@
+ 		if !cache.available() {
+ 			break
+ 		}
+-		_ = cache.removeFile(cache.cachePath(cache.getPathFromKey(k)))
++		key := cache.getPathFromKey(k)
++		cache.fdLRU.evict(key)
++		_ = cache.removeFile(cache.cachePath(key))
+ 	}
+ 	cache.Lock()
+ }
+@@ -1210,7 +1246,8 @@
+ 	m.Lock()
+ 	m.consistentMap.Remove(id)
+ 	var dir string
+-	if s := m.storeMap[id]; s != nil {
++	s := m.storeMap[id]
++	if s != nil {
+ 		dir = s.dir
+ 	}
+ 	delete(m.storeMap, id)
+@@ -1220,6 +1257,9 @@
+ 		}
+ 	}
+ 	m.Unlock()
++	if s != nil {
++		s.close()
++	}
+ 	logger.Errorf("cache dir `%s`(%s) is unavailable, removed", dir, id)
+ }
+ 
+--- a/pkg/chunk/prefetch.go
++++ b/pkg/chunk/prefetch.go
+@@ -16,48 +16,122 @@
+ 
+ package chunk
+ 
+-import "sync"
++import (
++	"sync"
++	"sync/atomic"
++)
++
++const (
++	jmMaxPrefetchWorkers = 32
++	jmPrefetchQueueMin   = 10
++	jmPrefetchQueueCap   = 64
++)
+ 
+ type prefetcher struct {
+ 	sync.Mutex
+-	pending chan string
+-	busy    map[string]bool
+-	op      func(key string)
+-	workers int
++	cond          *sync.Cond
++	queue         []string
++	busy          map[string]bool
++	op            func(key string)
++	targetWorkers int
++	liveWorkers   int
++	workers       atomic.Int32
++}
++
++func clampPrefetchWorkers(n int) int {
++	if n < 0 {
++		return 0
++	}
++	if n > jmMaxPrefetchWorkers {
++		return jmMaxPrefetchWorkers
++	}
++	return n
+ }
+ 
+ func newPrefetcher(parallel int, fetch func(string)) *prefetcher {
++	n := clampPrefetchWorkers(parallel)
+ 	p := &prefetcher{
+-		pending: make(chan string, 10),
+-		busy:    make(map[string]bool),
+-		op:      fetch,
+-		workers: max(parallel, 0),
++		busy:          make(map[string]bool),
++		op:            fetch,
++		targetWorkers: n,
+ 	}
+-	for i := 0; i < parallel; i++ {
++	p.cond = sync.NewCond(p)
++	p.workers.Store(int32(n))
++	p.Lock()
++	for p.liveWorkers < p.targetWorkers {
++		p.liveWorkers++
+ 		go p.do()
+ 	}
++	p.Unlock()
+ 	return p
+ }
+ 
++func (p *prefetcher) queueCap() int {
++	if p.targetWorkers <= 2 {
++		return jmPrefetchQueueMin
++	}
++	return max(jmPrefetchQueueCap, p.targetWorkers*4)
++}
++
++func (p *prefetcher) setWorkers(n int) {
++	n = clampPrefetchWorkers(n)
++	p.Lock()
++	defer p.Unlock()
++	p.targetWorkers = n
++	p.workers.Store(int32(n))
++	if n == 0 && len(p.queue) > 0 {
++		for _, k := range p.queue {
++			delete(p.busy, k)
++		}
++		clear(p.queue)
++		p.queue = p.queue[:0]
++	}
++	for p.liveWorkers < p.targetWorkers {
++		p.liveWorkers++
++		go p.do()
++	}
++	p.cond.Broadcast()
++}
++
+ func (p *prefetcher) do() {
+-	for key := range p.pending {
++	p.Lock()
++	defer func() {
++		p.liveWorkers--
++		p.Unlock()
++	}()
++	for {
++		for len(p.queue) == 0 && p.liveWorkers <= p.targetWorkers {
++			p.cond.Wait()
++		}
++		if p.liveWorkers > p.targetWorkers {
++			return
++		}
++		key := p.queue[0]
++		copy(p.queue, p.queue[1:])
++		p.queue[len(p.queue)-1] = ""
++		p.queue = p.queue[:len(p.queue)-1]
++		p.Unlock()
++
+ 		p.op(key)
+ 
+ 		p.Lock()
+ 		delete(p.busy, key)
+-		p.Unlock()
+ 	}
+ }
+ 
+ func (p *prefetcher) fetch(key string) {
+ 	p.Lock()
+ 	defer p.Unlock()
++	if p.targetWorkers <= 0 {
++		return
++	}
+ 	if _, ok := p.busy[key]; ok {
+ 		return
+ 	}
+-	select {
+-	case p.pending <- key:
+-		p.busy[key] = true
+-	default:
++	if len(p.queue) >= p.queueCap() {
++		return
+ 	}
++	p.busy[key] = true
++	p.queue = append(p.queue, key)
++	p.cond.Signal()
+ }

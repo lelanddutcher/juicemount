@@ -26,6 +26,10 @@ func linkSet(flags byte, getMS, putMS uint32, retries byte) []byte {
 	return append(b, retries)
 }
 
+func linkSetWithPrefetch(flags byte, getMS, putMS uint32, retries byte, workers uint16) []byte {
+	return binary.BigEndian.AppendUint16(linkSet(flags|jmLinkFlagPrefetchWorkers, getMS, putMS, retries), workers)
+}
+
 // Query, set slow, set fast: each reply holds the settings in force.
 func TestJMLinkPolicyMessageBothWays(t *testing.T) {
 	v := pinVFS(t) // GetTimeout and PutTimeout 1 min, MaxRetries 1, no demand-first
@@ -126,5 +130,47 @@ func TestJMLinkPolicyReadCompactionBit(t *testing.T) {
 	}
 	if g.JMReadCompaction() {
 		t.Fatal("a refused message turned read compaction on")
+	}
+}
+
+func TestJMLinkPolicyPrefetchWorkers(t *testing.T) {
+	v := pinVFS(t)
+
+	// Set PrefetchWorkers=12 with the new flag bit.
+	fast12 := linkSetWithPrefetch(0, 60000, 60000, 10, 12)
+	if got := linkMsg(v, fast12); !bytes.Equal(got, append([]byte{0}, fast12[1:]...)) {
+		t.Fatalf("set 12: % x, want % x", got, append([]byte{0}, fast12[1:]...))
+	}
+	if got := linkMsg(v, []byte{jmLinkPolicyVersion}); !bytes.Equal(got, append([]byte{0}, fast12[1:]...)) {
+		t.Fatalf("query after 12: % x", got)
+	}
+
+	// Legacy short message without jmLinkFlagPrefetchWorkers leaves workers at 12.
+	legacy := linkSet(jmLinkFlagDemandFirst, 120000, 180000, 3)
+	wantAfterLegacy := linkSetWithPrefetch(jmLinkFlagDemandFirst, 120000, 180000, 3, 12)
+	if got := linkMsg(v, legacy); !bytes.Equal(got, append([]byte{0}, wantAfterLegacy[1:]...)) {
+		t.Fatalf("legacy after 12: % x, want % x", got, append([]byte{0}, wantAfterLegacy[1:]...))
+	}
+
+	// Set PrefetchWorkers=0 (metered).
+	metered0 := linkSetWithPrefetch(jmLinkFlagDemandFirst, 180000, 300000, 2, 0)
+	if got := linkMsg(v, metered0); !bytes.Equal(got, append([]byte{0}, metered0[1:]...)) {
+		t.Fatalf("set 0: % x", got)
+	}
+
+	// Out-of-range (33) and malformed length combinations return EINVAL without mutating state.
+	before := linkMsg(v, []byte{jmLinkPolicyVersion})
+	for name, bad := range map[string][]byte{
+		"workers 33":          linkSetWithPrefetch(0, 60000, 60000, 10, 33),
+		"flag without bytes":  linkSet(jmLinkFlagPrefetchWorkers, 60000, 60000, 10),
+		"bytes without flag":  binary.BigEndian.AppendUint16(linkSet(0, 60000, 60000, 10), 4),
+		"extra trailing byte": append(linkSetWithPrefetch(0, 60000, 60000, 10, 4), 0),
+	} {
+		if got := linkMsg(v, bad); !bytes.Equal(got, []byte{uint8(syscall.EINVAL)}) {
+			t.Fatalf("%s: got % x, want EINVAL", name, got)
+		}
+	}
+	if after := linkMsg(v, []byte{jmLinkPolicyVersion}); !bytes.Equal(after, before) {
+		t.Fatalf("refused message changed policy: % x -> % x", before, after)
 	}
 }

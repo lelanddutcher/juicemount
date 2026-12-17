@@ -2,12 +2,12 @@
   "archive_sha256": "9351a0655185f4a48accae2ae3af70db932de1ee38acfa4f153e3050b817806d",
   "binary": {
     "bundle_path": "Contents/MacOS/juicefs",
-    "ldflags": "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=e0032b2ae5e9-jm23 -X github.com/juicedata/juicefs/pkg/version.revisionDate=2025-12-02",
+    "ldflags": "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=e0032b2ae5e9-jm24 -X github.com/juicedata/juicefs/pkg/version.revisionDate=2025-12-02",
     "package": ".",
     "tags": "nogateway,nowebdav,nocos,nobos,nohdfs,noibmcos,noobs,nooss,noqingstor,nosftp,noswift,noazure,nogs,noufile,nob2,nonfs,nodragonfly,nosqlite,nomysql,nopg,notikv,nobadger,noetcd",
     "upstream_commit": "e0032b2ae5e9603403ca955eed7d05426f6f2f8c",
     "upstream_tag": "v1.3.1",
-    "version_output": "juicefs version 1.3.1+2025-12-02.e0032b2ae5e9-jm23"
+    "version_output": "juicefs version 1.3.1+2025-12-02.e0032b2ae5e9-jm24"
   },
   "files": {
     "LICENSE": {
@@ -267,7 +267,7 @@
       "upstream_sha256": "6ab77a5713c65761e6227fcfe622031258875afb095ef04d873ae00ce8193e31"
     },
     "pkg/chunk/cached_store.go": {
-      "sha256": "23c5d41b729203dfd6bf01a8a4c63e4f074667380828e4465883f7d0e78284ab",
+      "sha256": "f67925d24aeb69b965e62adf3be1ec6a75870ff1bb208b98ab7d40090c7df931",
       "upstream_sha256": "9f7a408ad17392705751c58e4e56767ad4ba8db4b0d60bffbd32844ebf496d1a"
     },
     "pkg/chunk/cached_store_test.go": {
@@ -279,7 +279,7 @@
       "upstream_sha256": "92cf88bba05a163fdfd406a6820cd8776fa04ba773623e5f16944118cc8018e9"
     },
     "pkg/chunk/disk_cache.go": {
-      "sha256": "49d66f84cb5e9ab86df7ada31789d705c4020e6cf7f1f75b043e3b5e5a457666",
+      "sha256": "1d0503d9e6a01233bcafa91f66d96237d73fd8796b8e72a62c05743089b155ab",
       "upstream_sha256": "f99de63a4f5627d8bd7cea75735bea2100bca7a66a28fa7c91769380da94fdb6"
     },
     "pkg/chunk/disk_cache_state.go": {
@@ -311,7 +311,7 @@
       "upstream_sha256": "e9e563160782255e70baaa2450af3cfcdbc475fd3e4f8bd103fb2bf0868623e0"
     },
     "pkg/chunk/prefetch.go": {
-      "sha256": "3ee3ad4d29c5bcc1fae6bf3eaabe47e23fc6f974cde05d3c95d06d6e77a155c9",
+      "sha256": "243391a6b64fc1787dfadabd56b17df164c9e5cde6e98150fde16ee004ee2916",
       "upstream_sha256": "8ec67f39a151c033168a2b43589aac8bdc661a0abc6d1a262a0873f5c335ed07"
     },
     "pkg/chunk/prefetch_test.go": {
@@ -1116,8 +1116,10 @@
     "pkg/chunk/demand_first_test.go": "7ed56d3b9ae0b73535c18b563a7206618c24b39f0ff699ab90e81833b316b0b4",
     "pkg/chunk/demand_spans.go": "a43f011b2b524e3f695a656bfe219e640b5e1bbce09dfe837b1d10f2f4143ece",
     "pkg/chunk/demand_spans_test.go": "38c1f6888822725892476a851e00d486f7cfe239f678e0b3e09e5d3a9b97ec4e",
-    "pkg/chunk/jm_link_policy.go": "03029e4c7a113928d993d76268063390276858ba05f495367eb84c2227cd82b4",
-    "pkg/chunk/jm_link_policy_test.go": "6c19d2915ac40b964380ec7849f6cf0bebfafba842a3d2cb8743337965691a3f",
+    "pkg/chunk/jm_fd_cache.go": "73c39fabd0524052935a44111c46b1907b5bd0f069328cc0336a52920333a200",
+    "pkg/chunk/jm_fd_cache_test.go": "eb5d570039fbe37e32ff7e7f8ac18811cf4478a8e59671c43adea9b249d31f49",
+    "pkg/chunk/jm_link_policy.go": "552312f50ef2079836f00e24033dce052139d84c70f2a703cf0076430f76ce0c",
+    "pkg/chunk/jm_link_policy_test.go": "a7d02bf7d7cf4413ebc409178e2ff8d175eb68d9e895e8ab971513e95c13ab60",
     "pkg/chunk/jm_pin.go": "b531018daf829c205376c950844fa644d06a6db4f5be40dde420fcce2d7f3467",
     "pkg/chunk/jm_pin_test.go": "1cd89b295edb3a4b63c29debc1f8b587024002ef6fc8b64ca5e7e5473c0b0ed6",
     "pkg/chunk/jm_prefetch_range_test.go": "9b965a63c81486c608ee92c03dfc28e241188aa3db531671839933b113986fa4",
@@ -1186,8 +1188,8 @@
     "pkg/vfs/jm_control_lane_test.go": "83d6da7b3bb713cf438e84c65b43b4f16a3d78d8a83019622e46480e450eadd6",
     "pkg/vfs/jm_create_files.go": "574ace818067f4ed273d2d978eb4619d7d574ba9888519fd9bb5bd16982656d2",
     "pkg/vfs/jm_create_files_test.go": "ad0fd6a4a49b514d7edeaa83f6c2076ece903ca763f3c860e014c201e9379ec0",
-    "pkg/vfs/jm_link_policy.go": "2b5e9adfa3586b1dc1104d9bcbf35ea25ec225662067110384edac9ca8db4549",
-    "pkg/vfs/jm_link_policy_test.go": "dc18b72697da92fd713d73b429967c1769f3dfbca39a862485aed95b809f4932",
+    "pkg/vfs/jm_link_policy.go": "7e412f1ee40d8f15030fae165f8482f3c904d38e8b72379c1fe282cc92ce9470",
+    "pkg/vfs/jm_link_policy_test.go": "45975b3f0e6154e1d6aa4a612b26b18f930ce542eb007d930cf68766e8ab9e4e",
     "pkg/vfs/jm_pin.go": "2f229860b5593348913bcbb5903d17d759f9826f5da8517ef6c01a66f783c39c",
     "pkg/vfs/jm_pin_test.go": "cf3bf39834e7b130c755cdeb5aa0712f8eebe947a73e3aacf762904f93277f2b",
     "pkg/vfs/jm_read_recover.go": "abdf2ac8cbb6ee55f65edf4ed59afd5041d7ea55a525cca8bbbefc5f27118af5",
@@ -1236,7 +1238,8 @@
     "patches/0034-opentelemetry-security-update.patch": "8efca1a64e8953a20c4b2d9f20dcd2619fa2c413f7c130adbe5382879ec96d12",
     "patches/0036-no-read-compaction.patch": "be102f543e039f802fc3d87656d756d8da366b7eb57e98c2d345f3d688d03946",
     "patches/0037-engine-helper.patch": "0dd4c0f29d2fd90a55b3474a050290ef844e9433d6e12ed34844774a503670a8",
-    "patches/0038-engine-step2-reads-prefetch.patch": "c4802d88927b9634bfde445fa7b4944f6ea0857ff3a1190e780ff16f540025ce"
+    "patches/0038-engine-step2-reads-prefetch.patch": "c4802d88927b9634bfde445fa7b4944f6ea0857ff3a1190e780ff16f540025ce",
+    "patches/0039-warm-fd-cache-and-prefetch-workers.patch": "7eec820b44f2833ae50584bc1c4ee55a6218e47b9dbf4ae677d509ef8c4f3aa0"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",

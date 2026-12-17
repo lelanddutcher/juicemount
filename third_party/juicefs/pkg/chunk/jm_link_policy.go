@@ -24,30 +24,40 @@ import (
 
 // JMLinkPolicy is the set of link settings the control message changes.
 type JMLinkPolicy struct {
-	DemandFirst bool
-	GetTimeout  time.Duration
-	PutTimeout  time.Duration
-	MaxRetries  int
+	DemandFirst        bool
+	GetTimeout         time.Duration
+	PutTimeout         time.Duration
+	MaxRetries         int
+	HasPrefetchWorkers bool
+	PrefetchWorkers    int
 }
 
 // Bounds of a policy the message may set; outside them it is refused.
 const (
-	JMLinkTimeoutMin = time.Second
-	JMLinkTimeoutMax = 30 * time.Minute
-	JMLinkRetriesMax = 50
+	JMLinkTimeoutMin         = time.Second
+	JMLinkTimeoutMax         = 30 * time.Minute
+	JMLinkRetriesMax         = 50
+	JMLinkPrefetchWorkersMax = 32
 )
 
 // Valid reports whether p is inside the bounds.
 func (p JMLinkPolicy) Valid() bool {
 	ok := func(d time.Duration) bool { return d >= JMLinkTimeoutMin && d <= JMLinkTimeoutMax }
-	return ok(p.GetTimeout) && ok(p.PutTimeout) && p.MaxRetries >= 0 && p.MaxRetries <= JMLinkRetriesMax
+	if !ok(p.GetTimeout) || !ok(p.PutTimeout) || p.MaxRetries < 0 || p.MaxRetries > JMLinkRetriesMax {
+		return false
+	}
+	if p.HasPrefetchWorkers && (p.PrefetchWorkers < 0 || p.PrefetchWorkers > JMLinkPrefetchWorkersMax) {
+		return false
+	}
+	return true
 }
 
 type jmLinkPolicy struct {
-	getNS   atomic.Int64
-	putNS   atomic.Int64
-	retries atomic.Int32
-	set     atomic.Bool // a JMLinkPolicy message has set the values
+	getNS       atomic.Int64
+	putNS       atomic.Int64
+	retries     atomic.Int32
+	hasPrefetch atomic.Bool // a JMLinkPolicy message or caller set PrefetchWorkers
+	set         atomic.Bool // a JMLinkPolicy message has set the values
 }
 
 func (l *jmLinkPolicy) init(c Config) {
@@ -80,14 +90,26 @@ func (store *cachedStore) maxRetries() int {
 	return store.conf.MaxRetries
 }
 
+func (store *cachedStore) prefetchWorkers() int {
+	if store.fetcher == nil {
+		return 0
+	}
+	return int(store.fetcher.workers.Load())
+}
+
 // JMLinkPolicy reports the settings in force now.
 func (store *cachedStore) JMLinkPolicy() JMLinkPolicy {
-	return JMLinkPolicy{
+	p := JMLinkPolicy{
 		DemandFirst: store.demand.enabled(),
 		GetTimeout:  store.getTimeout(),
 		PutTimeout:  store.putTimeout(),
 		MaxRetries:  store.maxRetries(),
 	}
+	if store.link.hasPrefetch.Load() {
+		p.HasPrefetchWorkers = true
+		p.PrefetchWorkers = store.prefetchWorkers()
+	}
+	return p
 }
 
 // JMSetLinkPolicy applies p and returns the settings in force afterwards. A
@@ -104,10 +126,16 @@ func (store *cachedStore) JMSetLinkPolicy(p JMLinkPolicy) (JMLinkPolicy, bool) {
 	if store.demand != nil {
 		store.demand.on.Store(p.DemandFirst)
 	}
+	if p.HasPrefetchWorkers {
+		if store.fetcher != nil && store.conf.CacheEnabled() {
+			store.fetcher.setWorkers(p.PrefetchWorkers)
+		}
+		store.link.hasPrefetch.Store(true)
+	}
 	now := store.JMLinkPolicy()
 	if now != old {
-		logger.Infof("link policy: demand-first %v -> %v, get-timeout %s -> %s, put-timeout %s -> %s, io-retries %d -> %d",
-			old.DemandFirst, now.DemandFirst, old.GetTimeout, now.GetTimeout, old.PutTimeout, now.PutTimeout, old.MaxRetries, now.MaxRetries)
+		logger.Infof("link policy: demand-first %v -> %v, get-timeout %s -> %s, put-timeout %s -> %s, io-retries %d -> %d, prefetch-workers %d -> %d",
+			old.DemandFirst, now.DemandFirst, old.GetTimeout, now.GetTimeout, old.PutTimeout, now.PutTimeout, old.MaxRetries, now.MaxRetries, old.PrefetchWorkers, now.PrefetchWorkers)
 	}
 	return now, true
 }

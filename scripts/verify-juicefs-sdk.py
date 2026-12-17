@@ -64,6 +64,8 @@ PATCH_FILES = {
     "patches/0037-engine-helper.patch": ["cmd/main.go"],
     "patches/0038-engine-step2-reads-prefetch.patch": [
         "cmd/mount.go", "cmd/mount_unix.go", "pkg/chunk/cached_store.go"],
+    "patches/0039-warm-fd-cache-and-prefetch-workers.patch": [
+        "pkg/chunk/cached_store.go", "pkg/chunk/disk_cache.go", "pkg/chunk/prefetch.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

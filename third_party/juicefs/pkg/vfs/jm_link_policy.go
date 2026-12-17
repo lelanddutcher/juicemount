@@ -45,10 +45,12 @@ import (
 )
 
 const (
-	jmLinkPolicyVersion   = 1
-	jmLinkPolicyBodyLen   = 1 + 4 + 4 + 1
-	jmLinkFlagDemandFirst = 1
-	jmLinkFlagNoReadComp  = 2 // patch 0036
+	jmLinkPolicyVersion         = 1
+	jmLinkPolicyBodyLen         = 1 + 4 + 4 + 1
+	jmLinkPolicyPrefetchBodyLen = jmLinkPolicyBodyLen + 2
+	jmLinkFlagDemandFirst       = 1
+	jmLinkFlagNoReadComp        = 2 // patch 0036
+	jmLinkFlagPrefetchWorkers   = 4 // patch 0039
 )
 
 // jmLinkOverrider: a store whose policy a message may have set.
@@ -96,16 +98,25 @@ func (v *VFS) jmLinkPolicyMsg(r *utils.Buffer, out io.Writer) {
 	}
 	var now chunk.JMLinkPolicy
 	var noReadComp bool
-	switch r.Left() {
+	switch bodyLen := r.Left(); bodyLen {
 	case 0:
 		now = store.JMLinkPolicy()
-	case jmLinkPolicyBodyLen:
+	case jmLinkPolicyBodyLen, jmLinkPolicyPrefetchBodyLen:
 		flags := r.Get8()
+		wantPrefetch := flags&jmLinkFlagPrefetchWorkers != 0
+		if wantPrefetch != (bodyLen == jmLinkPolicyPrefetchBodyLen) {
+			fail(syscall.EINVAL)
+			return
+		}
 		p := chunk.JMLinkPolicy{DemandFirst: flags&jmLinkFlagDemandFirst != 0}
 		noReadComp = flags&jmLinkFlagNoReadComp != 0
 		p.GetTimeout = time.Duration(r.Get32()) * time.Millisecond
 		p.PutTimeout = time.Duration(r.Get32()) * time.Millisecond
 		p.MaxRetries = int(r.Get8())
+		if wantPrefetch {
+			p.HasPrefetchWorkers = true
+			p.PrefetchWorkers = int(r.Get16())
+		}
 		if now, ok = store.JMSetLinkPolicy(p); !ok {
 			fail(syscall.EINVAL)
 			return
@@ -119,7 +130,12 @@ func (v *VFS) jmLinkPolicyMsg(r *utils.Buffer, out io.Writer) {
 		fail(syscall.EINVAL)
 		return
 	}
-	w := utils.NewBuffer(1 + jmLinkPolicyBodyLen)
+	includePrefetch := now.HasPrefetchWorkers
+	replyLen := 1 + jmLinkPolicyBodyLen
+	if includePrefetch {
+		replyLen = 1 + jmLinkPolicyPrefetchBodyLen
+	}
+	w := utils.NewBuffer(uint32(replyLen))
 	w.Put8(0)
 	var flags uint8
 	if now.DemandFirst {
@@ -128,9 +144,15 @@ func (v *VFS) jmLinkPolicyMsg(r *utils.Buffer, out io.Writer) {
 	if g, ok := v.Meta.(meta.JMReadCompactionGate); ok && !g.JMReadCompaction() {
 		flags |= jmLinkFlagNoReadComp
 	}
+	if includePrefetch {
+		flags |= jmLinkFlagPrefetchWorkers
+	}
 	w.Put8(flags)
 	w.Put32(uint32(now.GetTimeout / time.Millisecond))
 	w.Put32(uint32(now.PutTimeout / time.Millisecond))
 	w.Put8(uint8(min(now.MaxRetries, 255)))
+	if includePrefetch {
+		w.Put16(uint16(now.PrefetchWorkers))
+	}
 	_, _ = out.Write(w.Bytes())
 }
