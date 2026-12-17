@@ -1261,7 +1261,7 @@ func TestLevelWrites(t *testing.T) {
 	if !(LevelMeta < LevelWrites) {
 		t.Fatalf("unexpected level ordering: %d %d", LevelMeta, LevelWrites)
 	}
-	for _, fn := range []func(string) (Level, error){ParseLevel, ParseLevelWithReads, ParseLevelWithControl, ParseLevelWithMeta} {
+	for _, fn := range []func(string) (Level, error){ParseLevelWithReads, ParseLevelWithControl, ParseLevelWithMeta} {
 		if got, err := fn("writes"); err == nil || got != LevelFUSE {
 			t.Fatalf("unwired parser accepted writes: %v, %v", got, err)
 		}
@@ -1275,6 +1275,9 @@ func TestLevelWrites(t *testing.T) {
 		"meta":     LevelMeta,
 		" WRITES ": LevelWrites,
 	} {
+		if got, err := ParseLevel(in); err != nil || got != want {
+			t.Fatalf("ParseLevel(%q) = %v, %v; want %v", in, got, err, want)
+		}
 		if got, err := ParseLevelWithWrites(in); err != nil || got != want {
 			t.Fatalf("ParseLevelWithWrites(%q) = %v, %v; want %v", in, got, err, want)
 		}

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -184,7 +185,10 @@ type Drainer struct {
 	// direct publishes small new files whole (drain_direct.go); nil when off.
 	direct            *directPublisher
 	onDirMaterialized func(dirPath string, inode uint64)
-	symlinkWake       atomic.Bool
+	// ns routes the drainer's folder and deferred-link creation over the
+	// handler's write engine (engine_writepath.go); nil: the mount.
+	ns          *JuiceMountHandler
+	symlinkWake atomic.Bool
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.
@@ -924,7 +928,14 @@ func (d *Drainer) materializePendingSymlinks() bool {
 	// V2.3 G0: os.Symlink into a plain-dir mountpoint would strand the links
 	// on the local disk exactly like a misdirected file drain. Rows persist,
 	// so skipping here just defers to the next reconnect edge.
-	if ok, reason := pin.FUSEIdentityState(); !ok {
+	rt := d.nsRoute() // once: with the engine no mount is written, so no mount gate
+	identity := func() (bool, string) {
+		if rt.we != nil {
+			return true, ""
+		}
+		return pin.FUSEIdentityState()
+	}
+	if ok, reason := identity(); !ok {
 		log.Printf("drainer: skipping symlink materialization — FUSE identity gate failed (%s)", reason)
 		return true
 	}
@@ -943,7 +954,7 @@ func (d *Drainer) materializePendingSymlinks() bool {
 		// otherwise land the remaining links on the plain dir. Cached (2s
 		// TTL) so the per-link cost is a mutex read. Bail without deleting
 		// rows: they retry next reconnect (os.IsExist path is idempotent).
-		if ok, reason := pin.FUSEIdentityState(); !ok {
+		if ok, reason := identity(); !ok {
 			log.Printf("drainer: symlink materialization aborted — FUSE identity gate failed (%s); %d row(s) retry next reconnect",
 				reason, len(pend)-materialized)
 			return true
@@ -954,12 +965,13 @@ func (d *Drainer) materializePendingSymlinks() bool {
 			remaining = true
 			continue
 		}
-		fusePath := filepath.Join(d.fuseRoot, p.LinkPath)
-		serr := os.Symlink(p.Target, fusePath)
+		serr := d.nsSymlink(rt, p.Target, p.LinkPath)
 		if serr != nil && os.IsNotExist(serr) {
 			// Parent dir not present yet — create it and retry once.
-			if mErr := os.MkdirAll(filepath.Dir(fusePath), 0o755); mErr == nil {
-				serr = os.Symlink(p.Target, fusePath)
+			if dir := path.Dir(p.LinkPath); dir != "." && dir != "" {
+				if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr == nil {
+					serr = d.nsSymlink(rt, p.Target, p.LinkPath)
+				}
 			}
 		}
 		if serr != nil && !os.IsExist(serr) {
@@ -972,12 +984,12 @@ func (d *Drainer) materializePendingSymlinks() bool {
 		// Review fix: close the write-then-delete gap — if the mount vanished
 		// between the Symlink and here, the link landed on the plain dir and
 		// the row must NOT be deleted. Bail; the retry is idempotent.
-		if ok, reason := pin.FUSEIdentityState(); !ok {
+		if ok, reason := identity(); !ok {
 			log.Printf("drainer: symlink materialization aborted post-create — FUSE identity gate failed (%s); row %q retries next reconnect",
 				reason, p.LinkPath)
 			return true
 		}
-		actualTarget, readErr := os.Readlink(fusePath)
+		actualTarget, readErr := d.nsReadlink(rt, p.LinkPath)
 		if readErr != nil || actualTarget != p.Target {
 			log.Printf("drainer: pending symlink %q does not match on-FUSE target (got %q, want %q, read error %v); retaining row",
 				p.LinkPath, actualTarget, p.Target, readErr)

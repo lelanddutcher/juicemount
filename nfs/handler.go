@@ -1507,6 +1507,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// reach the entries store directly, so it calls back here.
 		drainer.SetOnSymlinkMaterialized(h.onSymlinkMaterialized)
 		drainer.SetOnDirMaterialized(h.onDirMaterialized)
+		drainer.ns = h
 		drainer.onPendingDirNameTaken = h.resolvePendingDirNameTaken
 	}
 	if spool != nil {
@@ -5249,7 +5250,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// The rename's ctime change is this client's own, on every branch
 		// below (metadata/mtime_span.go; review N2 of #99).
 		jfs.handler.store.NoteOwnWrite(oldpath)
-		if err := os.Rename(jfs.fullPath(oldpath), jfs.fullPath(newpath)); err != nil {
+		if err := jfs.handler.fsRename(oldpath, newpath); err != nil {
 			if !(migrated > 0 && os.IsNotExist(err)) {
 				return err
 			}
@@ -5488,7 +5489,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	op.checkpoint("remove", filename)
 	var removeErr error
 	if !skipBackendRemove {
-		removeErr = os.Remove(jfs.fullPath(filename))
+		removeErr = jfs.handler.fsRemove(filename)
 	}
 	if removeErr != nil && !os.IsNotExist(removeErr) {
 		jmlog.Warn("FUSE remove failed; preserving mirror entry",
@@ -5558,7 +5559,9 @@ func (jfs *juiceFS) removeKind(filename string, rmdir bool) error {
 		}
 	}
 	if !known && !pin.IsOffline() {
-		if st, err, ok := lstatUnixWithTimeout(jfs.fullPath(filename), drainBaseProbeTimeout); ok && err == nil {
+		if d, ok, routed := jfs.handler.removeProbe(filename); routed {
+			isDir, known = d, ok
+		} else if st, err, ok := lstatUnixWithTimeout(jfs.fullPath(filename), drainBaseProbeTimeout); ok && err == nil {
 			isDir, known = st.Mode&syscall.S_IFMT == syscall.S_IFDIR, true
 		}
 	}
@@ -5607,7 +5610,7 @@ func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOper
 			}
 		}
 		// The namespace runner bounds the RPC, retaining the worker on timeout.
-		err := os.MkdirAll(jfs.fullPath(dirname), perm)
+		err := jfs.handler.fsMkdirAll(dirname, perm)
 		if err != nil {
 			return err
 		}
@@ -5690,8 +5693,6 @@ func (jfs *juiceFS) Symlink(target, link string) error {
 
 func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 
-	fusePath := jfs.fullPath(link)
-
 	// Create on FUSE — but NOT when offline. A FUSE symlink needs JuiceFS→Redis/
 	// backend, which is unreachable offline; the call fails and the onSymlink
 	// wire layer maps the error to NFSStatusAccess → Finder aborts the WHOLE
@@ -5720,7 +5721,7 @@ func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 	}
 	if !offline {
 		// The namespace runner bounds the RPC, retaining the worker on timeout.
-		err := os.Symlink(target, fusePath)
+		err := jfs.handler.fsSymlink(target, link)
 		if err != nil {
 			// os.Symlink wraps the syscall errno in *os.LinkError; the onSymlink
 			// wire layer already pre-checks existence and maps to NFSStatusExist,
@@ -5863,6 +5864,11 @@ func (deletedHandleChange) Chtimes(string, time.Time, time.Time) error { return 
 func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 	h := jc.handler
 	rel := strings.TrimPrefix(name, "/")
+	cleanRel, pathErr := writeRel(rel, false)
+	if pathErr != nil {
+		return pathErr
+	}
+	rel = cleanRel
 	h.clearExclusiveCreate(rel)
 	type chmodResult struct {
 		observed, spoolChecked, spoolPending, backendAttempted, backendApplied bool
@@ -5884,7 +5890,8 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			return chmodResult{}, err
 		}
 		result := chmodResult{observed: true}
-		backendEligible := !pin.IsOffline() && h.fusePath != ""
+		me, we := h.writeRoute() // once: the engine needs no mount path
+		backendEligible := !pin.IsOffline() && (h.fusePath != "" || we != nil)
 		if backendEligible {
 			spool := h.spool.Load()
 			result.spoolChecked = spool != nil
@@ -5903,16 +5910,25 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			// Run the raw syscall in this worker. On RPC timeout the worker
 			// retains the namespace lease until the kernel call really ends.
 			start := time.Now()
-			gateTimer := time.NewTimer(mutationOpTimeout())
-			gateWait, depth, acquired := acquireFUSEGate(nfsLstatGate, gateTimer)
-			gateTimer.Stop()
-			if !acquired {
-				metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
-					0, gateWait, time.Since(start), metrics.FUSEOutcomeGateTimeout)
-				return result, errFUSETimeout
+			gateWait, depth := time.Duration(0), 0
+			if we == nil { // the engine is no FUSE call: no FUSE gate
+				gateTimer := time.NewTimer(mutationOpTimeout())
+				var acquired bool
+				gateWait, depth, acquired = acquireFUSEGate(nfsLstatGate, gateTimer)
+				gateTimer.Stop()
+				if !acquired {
+					metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
+						0, gateWait, time.Since(start), metrics.FUSEOutcomeGateTimeout)
+					return result, errFUSETimeout
+				}
 			}
 			result.backendAttempted = true
-			chmodErr := os.Chmod(fusePath, mode.Perm())
+			var chmodErr error
+			if we != nil {
+				chmodErr = h.engineChmod(me, we, rel, mode)
+			} else {
+				chmodErr = os.Chmod(fusePath, mode.Perm())
+			}
 			result.backendApplied = chmodErr == nil
 			if chmodErr == nil {
 				result.errnoKnown = true
@@ -5925,9 +5941,11 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 					result.backendError = chmodErr.Error()
 				}
 			}
-			<-nfsLstatGate
-			metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
-				depth, gateWait, time.Since(start), metrics.FUSEOutcomeOK)
+			if we == nil {
+				<-nfsLstatGate
+				metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
+					depth, gateWait, time.Since(start), metrics.FUSEOutcomeOK)
+			}
 			if err := chmodErr; err != nil && !os.IsNotExist(err) {
 				jmlog.Debug("Chmod: FUSE chmod failed (metadata mode remains authority)", "path", rel, "err", err)
 			}

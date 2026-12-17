@@ -47,7 +47,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -784,11 +783,11 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 			mode = e.Mode.Perm()
 		}
 	}
-	fusePath := filepath.Join(d.fuseRoot, p.Path)
+	rt := d.nsRoute() // once per folder
 	name := path.Base(p.Path)
 	err := error(syscall.ESRCH)
 	if !syntheticInode(p.Inode) && d.dirInodes != nil {
-		parentIno, perr := d.parentInode(store, path.Dir(p.Path))
+		parentIno, perr := d.parentInode(rt, store, path.Dir(p.Path))
 		if perr != nil {
 			return perr
 		}
@@ -796,7 +795,7 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 		if errors.Is(err, syscall.ENOENT) {
 			// A stale mirror inode, or the parent was removed remotely:
 			// resolve it on the mount, recreating the chain if needed.
-			if parentIno, perr = d.parentInodeFromMount(path.Dir(p.Path)); perr != nil {
+			if parentIno, perr = d.parentInodeFromMount(rt, path.Dir(p.Path)); perr != nil {
 				return perr
 			}
 			err = d.dirInodes.ctl.mkdirInode(parentIno, name, mode, p.Inode)
@@ -808,7 +807,7 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 		}
 	}
 	if errors.Is(err, syscall.ESRCH) && !syntheticInode(p.Inode) && d.dirInodes != nil {
-		if fi, lerr := os.Lstat(fusePath); lerr == nil && fi.IsDir() {
+		if fi, lerr := d.nsLstat(rt, p.Path); lerr == nil && fi.IsDir() {
 			// An earlier attempt that failed ambiguously did commit.
 			err = syscall.EEXIST
 		} else if cause, ok := d.dirAmbiguous.Load(p.ID); ok {
@@ -825,18 +824,20 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 		}
 	}
 	if errors.Is(err, syscall.ESRCH) || errors.Is(err, errControlUnsupported) {
-		err = os.Mkdir(fusePath, mode)
+		err = d.nsMkdir(rt, p.Path, mode)
 		if errors.Is(err, os.ErrNotExist) {
 			if d.spool.pendingAncestor(p.Path) {
 				return errPendingParent
 			}
-			if mErr := os.MkdirAll(filepath.Dir(fusePath), 0o755); mErr != nil {
-				return mErr
+			if dir := path.Dir(p.Path); dir != "." && dir != "" {
+				if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr != nil {
+					return mErr
+				}
 			}
-			err = os.Mkdir(fusePath, mode)
+			err = d.nsMkdir(rt, p.Path, mode)
 		}
 		if err == nil {
-			if fi, lerr := os.Lstat(fusePath); lerr == nil {
+			if fi, lerr := d.nsLstat(rt, p.Path); lerr == nil {
 				if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
 					p.Inode = uint64(st.Ino) // published below; reconcile adopts it
 				}
@@ -845,7 +846,7 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 	}
 	realIno := p.Inode
 	if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
-		fi, lerr := os.Lstat(fusePath)
+		fi, lerr := d.nsLstat(rt, p.Path)
 		if lerr != nil {
 			return lerr
 		}
@@ -886,7 +887,7 @@ func (d *Drainer) materializeDirOwned(p metadata.PendingDir, op *namespaceOperat
 
 // parentInode resolves the volume inode of folder parent without a round
 // trip when the mirror knows it.
-func (d *Drainer) parentInode(store *metadata.Store, parent string) (uint64, error) {
+func (d *Drainer) parentInode(rt drainRoute, store *metadata.Store, parent string) (uint64, error) {
 	if parent == "." || parent == "" {
 		return 1, nil
 	}
@@ -897,23 +898,22 @@ func (d *Drainer) parentInode(store *metadata.Store, parent string) (uint64, err
 			}
 		}
 	}
-	return d.parentInodeFromMount(parent)
+	return d.parentInodeFromMount(rt, parent)
 }
 
 // parentInodeFromMount resolves parent on the mount, recreating it (and its
 // own parents) when it was removed remotely, as a file drain does.
-func (d *Drainer) parentInodeFromMount(parent string) (uint64, error) {
+func (d *Drainer) parentInodeFromMount(rt drainRoute, parent string) (uint64, error) {
 	if parent == "." || parent == "" {
 		return 1, nil
 	}
 	if d.spool.pendingAtOrAbove(parent) {
 		return 0, errPendingParent
 	}
-	p := filepath.Join(d.fuseRoot, parent)
-	fi, err := os.Lstat(p)
+	fi, err := d.nsLstat(rt, parent)
 	if errors.Is(err, os.ErrNotExist) {
-		if err = os.MkdirAll(p, 0o755); err == nil {
-			fi, err = os.Lstat(p)
+		if err = d.nsMkdirAll(rt, parent, 0o755); err == nil {
+			fi, err = d.nsLstat(rt, parent)
 		}
 	}
 	if err != nil {
@@ -1013,7 +1013,7 @@ func (h *JuiceMountHandler) resolvePendingDirNameTaken(p string) (string, error)
 		if h.store.LookupByPath(c) != nil {
 			continue
 		}
-		if _, err := os.Lstat(jfs.fullPath(c)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := h.lstatErr(c); !errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err := jfs.Rename(p, c); err != nil {

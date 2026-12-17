@@ -587,7 +587,9 @@ func (h *fuseWriteHandle) Close() error {
 
 // ---- Hybrid ---------------------------------------------------------------
 
-// writeClient: the door's client when writes over the door are on and it speaks them.
+// writeClient: the door's client when writes over the door are on and it speaks
+// them. A viaFUSE fallback names the volume root with fuseRoot: the mount's own
+// root inode need not be 1 (see engine_meta.go).
 func (e *HybridEngine) writeClient() hybridClient {
 	if e.writesOverDoor && e.door != nil {
 		if cl := e.door.Client(); cl != nil && cl.SupportsWrites() {
@@ -665,23 +667,23 @@ func hybridDone(ctx context.Context, e *HybridEngine, refs []NodeRef, bad bool, 
 func (e *HybridEngine) Mkdir(ctx context.Context, parent NodeRef, name string, mode uint16) (EngineMetaAttr, error) {
 	return hybridAttr(ctx, e, []NodeRef{parent}, false, []string{name}, func(cl hybridClient) (wire.Attr, error) {
 		return cl.Mkdir(ctx, parent.Ino, name, mode&0o7777, 0)
-	}, func() (EngineMetaAttr, error) { return e.fuse.Mkdir(ctx, parent, name, mode) })
+	}, func() (EngineMetaAttr, error) { return e.fuse.Mkdir(ctx, fuseRoot(parent), name, mode) })
 }
 
 func (e *HybridEngine) Unlink(ctx context.Context, parent NodeRef, name string) error {
 	return hybridDone(ctx, e, []NodeRef{parent}, false, []string{name}, func(cl hybridClient) error { return cl.Unlink(ctx, parent.Ino, name) },
-		func() error { return e.fuse.Unlink(ctx, parent, name) })
+		func() error { return e.fuse.Unlink(ctx, fuseRoot(parent), name) })
 }
 
 func (e *HybridEngine) Rmdir(ctx context.Context, parent NodeRef, name string) error {
 	return hybridDone(ctx, e, []NodeRef{parent}, false, []string{name}, func(cl hybridClient) error { return cl.Rmdir(ctx, parent.Ino, name) },
-		func() error { return e.fuse.Rmdir(ctx, parent, name) })
+		func() error { return e.fuse.Rmdir(ctx, fuseRoot(parent), name) })
 }
 
 func (e *HybridEngine) Rename(ctx context.Context, parent NodeRef, name string, newParent NodeRef, newName string, flags uint32) error {
 	return hybridDone(ctx, e, []NodeRef{parent, newParent}, badRenameFlags(flags), []string{name, newName}, func(cl hybridClient) error {
 		return cl.Rename(ctx, parent.Ino, name, newParent.Ino, newName, flags)
-	}, func() error { return e.fuse.Rename(ctx, parent, name, newParent, newName, flags) })
+	}, func() error { return e.fuse.Rename(ctx, fuseRoot(parent), name, fuseRoot(newParent), newName, flags) })
 }
 
 func (e *HybridEngine) SetAttr(ctx context.Context, ref NodeRef, req EngineSetAttr) (EngineMetaAttr, error) {
@@ -704,19 +706,19 @@ func (e *HybridEngine) SetAttr(ctx context.Context, ref NodeRef, req EngineSetAt
 			w.Set &^= wire.SetAttrMtime
 		}
 		return cl.SetAttr(ctx, w)
-	}, func() (EngineMetaAttr, error) { return e.fuse.SetAttr(ctx, ref, req) })
+	}, func() (EngineMetaAttr, error) { return e.fuse.SetAttr(ctx, fuseRoot(ref), req) })
 }
 
 func (e *HybridEngine) Symlink(ctx context.Context, parent NodeRef, name, target string) (EngineMetaAttr, error) {
 	return hybridAttr(ctx, e, []NodeRef{parent}, !validTarget(target), []string{name}, func(cl hybridClient) (wire.Attr, error) {
 		return cl.Symlink(ctx, parent.Ino, name, target)
-	}, func() (EngineMetaAttr, error) { return e.fuse.Symlink(ctx, parent, name, target) })
+	}, func() (EngineMetaAttr, error) { return e.fuse.Symlink(ctx, fuseRoot(parent), name, target) })
 }
 
 func (e *HybridEngine) Link(ctx context.Context, ref NodeRef, newParent NodeRef, newName string) (EngineMetaAttr, error) {
 	return hybridAttr(ctx, e, []NodeRef{ref, newParent}, false, []string{newName}, func(cl hybridClient) (wire.Attr, error) {
 		return cl.Link(ctx, ref.Ino, newParent.Ino, newName)
-	}, func() (EngineMetaAttr, error) { return e.fuse.Link(ctx, ref, newParent, newName) })
+	}, func() (EngineMetaAttr, error) { return e.fuse.Link(ctx, fuseRoot(ref), fuseRoot(newParent), newName) })
 }
 
 // epochWriteHandle stamps the engine epoch on a FUSE handle.
@@ -753,13 +755,15 @@ func (e *HybridEngine) openedVia(ctx context.Context, refs []NodeRef, bad bool, 
 func (e *HybridEngine) Create(ctx context.Context, parent NodeRef, name string, mode uint16, flags uint32) (WriteHandle, EngineMetaAttr, error) {
 	return e.openedVia(ctx, []NodeRef{parent}, badCreateFlags(flags), []string{name}, func(cl hybridClient) (uint64, wire.Attr, error) {
 		return cl.Create(ctx, parent.Ino, name, mode&0o7777, 0, flags)
-	}, func() (WriteHandle, EngineMetaAttr, error) { return e.fuse.Create(ctx, parent, name, mode, flags) })
+	}, func() (WriteHandle, EngineMetaAttr, error) {
+		return e.fuse.Create(ctx, fuseRoot(parent), name, mode, flags)
+	})
 }
 
 func (e *HybridEngine) OpenWrite(ctx context.Context, ref NodeRef, flags uint32) (WriteHandle, EngineMetaAttr, error) {
 	return e.openedVia(ctx, []NodeRef{ref}, badOpenFlags(flags), nil, func(cl hybridClient) (uint64, wire.Attr, error) {
 		return cl.OpenWrite(ctx, ref.Ino, flags)
-	}, func() (WriteHandle, EngineMetaAttr, error) { return e.fuse.OpenWrite(ctx, ref, flags) })
+	}, func() (WriteHandle, EngineMetaAttr, error) { return e.fuse.OpenWrite(ctx, fuseRoot(ref), flags) })
 }
 
 // doorWriteHandle is a helper handle bound to the client (one door epoch).
