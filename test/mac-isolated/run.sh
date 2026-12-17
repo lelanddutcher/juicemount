@@ -92,6 +92,7 @@ kill_orphans() {
     done
 }
 volume_mounted() { mount | grep -F " on $ISO/volume " >/dev/null; }
+health_ready() { curl -fsS --max-time 2 "http://127.0.0.1:$METRICS_PORT/health" >"$ISO/logs/health.json" 2>/dev/null; }
 # Mount points at or under $ISO (volume, fuse-internal, ...), deepest first.
 iso_mounts() {
     mount | sed -n 's/^.* on \(.*\) ([^()]*)$/\1/p' |
@@ -263,7 +264,7 @@ echo "start: $started"
 
 step "mount, health, I/O"
 poll 150 volume_mounted || die "no mount on $ISO/volume within 15 s"
-curl -fsS --max-time 5 "http://127.0.0.1:$METRICS_PORT/health" >"$ISO/logs/health.json" || die "health check failed"
+poll 100 health_ready || die "health check failed within 10 s"
 echo "health: $(head -c 200 "$ISO/logs/health.json")"
 VOL="$ISO/volume"
 vname="$(osascript -l JavaScript -e 'ObjC.import("Foundation"); function run(a){var r=Ref(); $.NSURL.fileURLWithPath(a[0]).getResourceValueForKeyError(r,$.NSURLVolumeNameKey,null); return ObjC.unwrap(r[0]);}' "$VOL" 2>/dev/null || true)"
