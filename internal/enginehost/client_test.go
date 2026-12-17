@@ -1,0 +1,535 @@
+package enginehost
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"math"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/juicedata/juicefs/pkg/jmengine"
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+)
+
+const readFileSize = 3<<20 + 4097
+
+// fileByte is the content of the fake files: it depends on the inode and the
+// offset, so a misplaced or reused buffer shows.
+func fileByte(ino, off uint64) byte { return byte(ino*31 + off*7 + off>>13) }
+
+// readEngine is a fake engine with the step-2 read backend.
+type readEngine struct {
+	fakeEngine
+	mu          sync.Mutex
+	next        uint64
+	handles     map[uint64]uint64 // handle -> inode
+	blockIno    uint64            // reads of it wait for ctx to end
+	eioIno      uint64            // reads past 1 MiB fail with EIO
+	entered     chan struct{}     // a blocking read began
+	cancelled   chan struct{}     // a blocked read saw its ctx end
+	prefetchGo  chan struct{}     // non-nil: prefetch waits for it to close
+	prefetchLog []wire.PrefetchArgs
+}
+
+func newReadEngine() *readEngine {
+	return &readEngine{handles: map[uint64]uint64{}, entered: make(chan struct{}, 16), cancelled: make(chan struct{}, 16)}
+}
+
+func (e *readEngine) Open(ctx context.Context, ino uint64) (uint64, wire.Attr, syscall.Errno) {
+	if ino == 404 {
+		return 0, wire.Attr{}, syscall.ENOENT
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.next++
+	e.handles[e.next] = ino
+	return e.next, wire.Attr{Inode: ino, Size: readFileSize, Mode: 0o444}, 0
+}
+
+func (e *readEngine) Read(ctx context.Context, ino, fh uint64, buf []byte, off uint64) (int, syscall.Errno) {
+	if ino == e.blockIno {
+		e.entered <- struct{}{}
+		<-ctx.Done()
+		e.cancelled <- struct{}{}
+		return 0, syscall.ETIMEDOUT
+	}
+	if ino == e.eioIno && off+uint64(len(buf)) > 1<<20 {
+		return 0, syscall.EIO
+	}
+	if off >= readFileSize {
+		return 0, 0
+	}
+	n := min(uint64(len(buf)), readFileSize-off)
+	for i := uint64(0); i < n; i++ {
+		buf[i] = fileByte(ino, off+i)
+	}
+	return int(n), 0
+}
+
+func (e *readEngine) Release(ino, fh uint64) {
+	e.mu.Lock()
+	delete(e.handles, fh)
+	e.mu.Unlock()
+}
+
+func (e *readEngine) Prefetch(ctx context.Context, ino, off uint64, length uint32) syscall.Errno {
+	e.mu.Lock()
+	e.prefetchLog = append(e.prefetchLog, wire.PrefetchArgs{Inode: ino, Offset: off, Length: length})
+	gate := e.prefetchGo
+	e.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return syscall.ETIMEDOUT
+		}
+	}
+	return 0
+}
+
+// primeClient makes a client of a server at sock the way the supervisor and
+// the door do: a hello first, whose protocol version the client records.
+func primeClient(t *testing.T, sock string, token []byte, limits map[wire.Class]int) *Client {
+	t.Helper()
+	conn, h, err := dialHello(sock, token, wire.ProtoMajor, time.Now().Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	cl := newClientWithLimits(sock, token, limits)
+	cl.noteHello(h)
+	cl.put(wire.ClassCtl, conn)
+	t.Cleanup(cl.Close)
+	return cl
+}
+
+// startReadServer serves eng in this process with a real jmengine.Server.
+// minor < 0 is the build's own protocol version.
+func startReadServer(t *testing.T, eng jmengine.Engine, minor int, limits map[wire.Class]int) (*Client, *jmengine.Server) {
+	t.Helper()
+	sock := filepath.Join(shortTestSocketBase(t), "s")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := make([]byte, 32)
+	_, _ = rand.Read(token)
+	cfg := jmengine.Config{Listener: ln, Token: token, Engine: eng, Version: "test", Epoch: 5,
+		AllowPeer: func(uid, pid int) bool { return uid == os.Getuid() }}
+	if minor >= 0 {
+		cfg.ProtoMajor, cfg.ProtoMinor = wire.ProtoMajor, minor
+	}
+	srv := jmengine.New(cfg)
+	go func() { _ = srv.Serve() }()
+	t.Cleanup(func() { srv.Close(2 * time.Second) })
+	return primeClient(t, sock, token, limits), srv
+}
+
+// spy is a bare server that records every request and answers by handle.
+type spy struct {
+	mu     sync.Mutex
+	reqs   []wire.Request
+	handle func(wire.Request) wire.Reply
+}
+
+func (s *spy) requests() []wire.Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]wire.Request(nil), s.reqs...)
+}
+
+func startSpy(t *testing.T, handle func(wire.Request) wire.Reply) (*Client, *spy) {
+	t.Helper()
+	sock := filepath.Join(shortTestSocketBase(t), "s")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &spy{handle: handle}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				if _, err := wire.ReadRequest(c); err != nil {
+					return
+				}
+				hello, _ := json.Marshal(wire.HelloReply{ProtoMajor: wire.ProtoMajor, ProtoMinor: wire.ProtoMinor, Epoch: 1})
+				if wire.WriteReply(c, wire.Reply{Body: hello}) != nil {
+					return
+				}
+				for {
+					req, err := wire.ReadRequest(c)
+					if err != nil {
+						return
+					}
+					s.mu.Lock()
+					s.reqs = append(s.reqs, req)
+					s.mu.Unlock()
+					if wire.WriteReply(c, s.handle(req)) != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return primeClient(t, sock, []byte("unchecked"), nil), s
+}
+
+func serverRequests(t *testing.T, cl *Client, op wire.Op) uint64 {
+	t.Helper()
+	st, err := cl.Stats(2 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Requests[op.String()]
+}
+
+func TestClientOpenReadReleaseRoundTrip(t *testing.T) {
+	cl, _ := startReadServer(t, newReadEngine(), -1, nil)
+	ctx := context.Background()
+	fh, attr, err := cl.Open(ctx, 7, syscall.O_RDONLY)
+	if err != nil || fh == 0 || attr.Inode != 7 || attr.Size != readFileSize {
+		t.Fatalf("Open = %d, %+v, %v", fh, attr, err)
+	}
+	// Exact bytes at an unaligned offset, straight into dst.
+	dst := make([]byte, 1<<20)
+	n, err := cl.ReadInto(ctx, 7, fh, 12345, dst)
+	if err != nil || n != len(dst) {
+		t.Fatalf("ReadInto = %d, %v", n, err)
+	}
+	for i := range dst {
+		if dst[i] != fileByte(7, 12345+uint64(i)) {
+			t.Fatalf("byte %d = %d, want %d", i, dst[i], fileByte(7, 12345+uint64(i)))
+		}
+	}
+	// A short read is the end of the file, not an error.
+	n, err = cl.ReadInto(ctx, 7, fh, readFileSize-100, make([]byte, 4096))
+	if err != nil || n != 100 {
+		t.Fatalf("short read = %d, %v; want 100, nil", n, err)
+	}
+	if n, err = cl.ReadInto(ctx, 7, fh, readFileSize+10, make([]byte, 64)); err != nil || n != 0 {
+		t.Fatalf("read past the end = %d, %v; want 0, nil", n, err)
+	}
+	if err := cl.Release(ctx, 7, fh); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	// A released handle is refused, exactly as the errno the helper sent.
+	if err := cl.Release(ctx, 7, fh); err != syscall.EBADF {
+		t.Fatalf("second Release = %v, want EBADF", err)
+	}
+	if _, err := cl.ReadInto(ctx, 7, fh, 0, make([]byte, 8)); err != syscall.EBADF {
+		t.Fatalf("read of a released handle = %v, want EBADF", err)
+	}
+	if _, _, err := cl.Open(ctx, 404, syscall.O_RDONLY); err != syscall.ENOENT {
+		t.Fatalf("Open of a missing inode = %v, want ENOENT", err)
+	}
+	if _, _, err := cl.Open(ctx, 7, syscall.O_RDWR); !errors.Is(err, syscall.EROFS) {
+		t.Fatalf("write open = %v, want EROFS", err)
+	}
+}
+
+func TestClientReadIntoBounds(t *testing.T) {
+	cl, _ := startReadServer(t, newReadEngine(), -1, nil)
+	ctx := context.Background()
+	fh, _, err := cl.Open(ctx, 7, syscall.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := serverRequests(t, cl, wire.OpRead)
+	if n, err := cl.ReadInto(ctx, 7, fh, 0, nil); n != 0 || err != nil {
+		t.Fatalf("empty dst = %d, %v; want 0, nil", n, err)
+	}
+	if n, err := cl.ReadInto(ctx, 7, fh, 0, make([]byte, wire.MaxReadLength+1)); n != 0 || err != syscall.EINVAL {
+		t.Fatalf("dst over MaxReadLength = %d, %v; want 0, EINVAL", n, err)
+	}
+	if _, err := cl.ReadInto(ctx, 7, fh, math.MaxUint64-5, make([]byte, 10)); err != syscall.EINVAL {
+		t.Fatalf("offset overflow = %v, want EINVAL", err)
+	}
+	if got := serverRequests(t, cl, wire.OpRead); got != before {
+		t.Fatalf("those calls made %d read requests, want none", got-before)
+	}
+	// Exactly MaxReadLength is allowed.
+	if n, err := cl.ReadInto(ctx, 7, fh, 0, make([]byte, wire.MaxReadLength)); err != nil || n != readFileSize {
+		t.Fatalf("MaxReadLength read = %d, %v; want %d, nil", n, err, readFileSize)
+	}
+}
+
+func TestClientReadIntoMidReadEIO(t *testing.T) {
+	eng := newReadEngine()
+	eng.eioIno = 9
+	cl, _ := startReadServer(t, eng, -1, nil)
+	ctx := context.Background()
+	fh, _, err := cl.Open(ctx, 9, syscall.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := cl.ReadInto(ctx, 9, fh, 0, make([]byte, 512<<10)); err != nil || n != 512<<10 {
+		t.Fatalf("early read = %d, %v", n, err)
+	}
+	// An error is never a short success: the caller would take it for the EOF.
+	if n, err := cl.ReadInto(ctx, 9, fh, 768<<10, make([]byte, 512<<10)); n != 0 || err != syscall.EIO {
+		t.Fatalf("read across the bad range = %d, %v; want 0, EIO", n, err)
+	}
+	if n, err := cl.ReadInto(ctx, 9, fh, 0, make([]byte, 4096)); err != nil || n != 4096 {
+		t.Fatalf("the lane is unusable after an errno: %d, %v", n, err)
+	}
+}
+
+func TestClientReadIntoCancelClosesSocket(t *testing.T) {
+	eng := newReadEngine()
+	eng.blockIno = 11
+	cl, _ := startReadServer(t, eng, -1, nil)
+	bg := context.Background()
+	fh, _, err := cl.Open(bg, 11, syscall.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, _, err := cl.Open(bg, 7, syscall.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	res := make(chan error, 1)
+	go func() {
+		n, err := cl.ReadInto(ctx, 11, fh, 0, make([]byte, 4096))
+		if n != 0 && err != nil {
+			err = errors.New("bytes with an error")
+		}
+		res <- err
+	}()
+	select {
+	case <-eng.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read never reached the engine")
+	}
+	cancel()
+	select {
+	case err := <-res:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled read = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadInto did not return after cancel")
+	}
+	// The socket was closed, so the helper cancelled its blocked call.
+	select {
+	case <-eng.cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the helper's read was not cancelled by the closed socket")
+	}
+	if n, err := cl.ReadInto(bg, 7, good, 0, make([]byte, 4096)); err != nil || n != 4096 {
+		t.Fatalf("read after a cancel = %d, %v", n, err)
+	}
+	// A deadline is the same cancel: the client's own timer or the helper's
+	// answer to the deadline it was sent, whichever comes first.
+	dctx, dcancel := context.WithTimeout(bg, 150*time.Millisecond)
+	defer dcancel()
+	start := time.Now()
+	if _, err := cl.ReadInto(dctx, 11, fh, 0, make([]byte, 4096)); !(errors.Is(err, context.DeadlineExceeded) || err == syscall.ETIMEDOUT) || time.Since(start) > 3*time.Second {
+		t.Fatalf("read past its deadline = %v after %s", err, time.Since(start))
+	}
+	// A ctx already over makes no request at all.
+	before := serverRequests(t, cl, wire.OpRead)
+	if _, err := cl.ReadInto(ctx, 7, good, 0, make([]byte, 8)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("read with a cancelled ctx = %v", err)
+	}
+	if serverRequests(t, cl, wire.OpRead) != before {
+		t.Fatal("a cancelled ctx still sent a request")
+	}
+}
+
+func TestClientReadLaneFullIsEBUSY(t *testing.T) {
+	eng := newReadEngine()
+	eng.blockIno = 11
+	cl, _ := startReadServer(t, eng, -1, map[wire.Class]int{wire.ClassRead: 1})
+	bg := context.Background()
+	fh, _, _ := cl.Open(bg, 11, syscall.O_RDONLY)
+	ctx, cancel := context.WithCancel(bg)
+	done := make(chan struct{})
+	go func() { _, _ = cl.ReadInto(ctx, 11, fh, 0, make([]byte, 64)); close(done) }()
+	<-eng.entered
+	if _, err := cl.ReadInto(bg, 11, fh, 0, make([]byte, 64)); err != syscall.EBUSY {
+		t.Fatalf("second read on a full lane = %v, want EBUSY", err)
+	}
+	cancel()
+	<-done
+}
+
+func TestClientPrefetchWireAndBounds(t *testing.T) {
+	cl, sp := startSpy(t, func(wire.Request) wire.Reply { return wire.Reply{} })
+	ctx := context.Background()
+	if err := cl.Prefetch(ctx, 7, 1<<20, 8<<20); err != nil {
+		t.Fatalf("Prefetch: %v", err)
+	}
+	reqs := sp.requests()
+	if len(reqs) != 1 || reqs[0].Op != wire.OpPrefetch || reqs[0].Class != wire.ClassBulk || len(reqs[0].Body) != wire.PrefetchArgsLen {
+		t.Fatalf("prefetch request = %+v", reqs)
+	}
+	got, err := wire.DecodePrefetchArgs(reqs[0].Body)
+	if err != nil || got != (wire.PrefetchArgs{Inode: 7, Offset: 1 << 20, Length: 8 << 20, Reserved: 0}) {
+		t.Fatalf("prefetch args = %+v, %v", got, err)
+	}
+	// Zero length: nothing to warm, nothing sent. Bad ranges: EINVAL, nothing sent.
+	if err := cl.Prefetch(ctx, 7, 0, 0); err != nil {
+		t.Fatalf("zero length = %v", err)
+	}
+	if err := cl.Prefetch(ctx, 7, 0, wire.MaxPrefetchLength+1); err != syscall.EINVAL {
+		t.Fatalf("over MaxPrefetchLength = %v, want EINVAL", err)
+	}
+	if err := cl.Prefetch(ctx, 7, math.MaxUint64-10, 100); err != syscall.EINVAL {
+		t.Fatalf("offset overflow = %v, want EINVAL", err)
+	}
+	if err := cl.Prefetch(ctx, 7, math.MaxUint64-100, 100); err != nil {
+		t.Fatalf("a range ending exactly at 2^64 is fine: %v", err)
+	}
+	if n := len(sp.requests()); n != 2 {
+		t.Fatalf("%d requests reached the server, want 2", n)
+	}
+}
+
+func TestClientReadWireAndOversizeReply(t *testing.T) {
+	var oversize bool
+	cl, sp := startSpy(t, func(req wire.Request) wire.Reply {
+		if req.Op != wire.OpRead {
+			return wire.Reply{Status: uint32(syscall.ENOSYS)}
+		}
+		a, _ := wire.DecodeReadArgs(req.Body)
+		n := int(a.Length)
+		if oversize {
+			n++
+		}
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(a.Offset) + byte(i)
+		}
+		return wire.Reply{Body: b}
+	})
+	ctx := context.Background()
+	dst := make([]byte, 100)
+	if n, err := cl.ReadInto(ctx, 3, 4, 5, dst); err != nil || n != 100 || dst[0] != 5 || dst[99] != 104 {
+		t.Fatalf("ReadInto = %d, %v, %v", n, err, dst[:2])
+	}
+	r := sp.requests()[0]
+	args, err := wire.DecodeReadArgs(r.Body)
+	if r.Class != wire.ClassRead || len(r.Body) != wire.ReadArgsLen || err != nil || args != (wire.ReadArgs{Inode: 3, Handle: 4, Offset: 5, Length: 100}) {
+		t.Fatalf("read request = %+v (%+v, %v)", r, args, err)
+	}
+	// A body longer than dst is a protocol error that costs the connection.
+	oversize = true
+	if _, err := cl.ReadInto(ctx, 3, 4, 5, dst); !errors.Is(err, wire.ErrTooLarge) {
+		t.Fatalf("oversize reply = %v, want ErrTooLarge", err)
+	}
+	oversize = false
+	if n, err := cl.ReadInto(ctx, 3, 4, 5, dst); err != nil || n != 100 {
+		t.Fatalf("read after an oversize reply = %d, %v", n, err)
+	}
+}
+
+func TestClientPrefetchDoesNotStarveReads(t *testing.T) {
+	eng := newReadEngine()
+	eng.prefetchGo = make(chan struct{})
+	cl, _ := startReadServer(t, eng, -1, nil)
+	bg := context.Background()
+	fh, _, err := cl.Open(bg, 7, syscall.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := DefaultClassLimits()[wire.ClassBulk]
+	var wg sync.WaitGroup
+	errs := make(chan error, lim)
+	for i := 0; i < lim; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); errs <- cl.Prefetch(bg, 7, uint64(i)<<22, 4<<20) }()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		eng.mu.Lock()
+		n := len(eng.prefetchLog)
+		eng.mu.Unlock()
+		if n == lim {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d prefetches reached the engine", n, lim)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The bulk lane is full: one more fails at once, and demand reads are not slowed.
+	if err := cl.Prefetch(bg, 7, 1<<30, 4<<20); err != syscall.EBUSY {
+		t.Fatalf("prefetch on a full bulk lane = %v, want EBUSY", err)
+	}
+	start := time.Now()
+	for i := 0; i < 20; i++ {
+		if n, err := cl.ReadInto(bg, 7, fh, uint64(i)*4096, make([]byte, 4096)); err != nil || n != 4096 {
+			t.Fatalf("read %d beside saturated prefetch = %d, %v", i, n, err)
+		}
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("20 reads took %s beside saturated prefetch", d)
+	}
+	close(eng.prefetchGo)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("prefetch: %v", err)
+		}
+	}
+	if got := serverRequests(t, cl, wire.OpPrefetch); got != uint64(lim) {
+		t.Fatalf("server saw %d prefetches, want %d", got, lim)
+	}
+}
+
+func TestClientProtoMinorZeroHasNoReads(t *testing.T) {
+	cl, _ := startReadServer(t, newReadEngine(), 0, nil)
+	if cl.SupportsReads() {
+		t.Fatal("a 1.0 peer reported as supporting reads")
+	}
+	ctx := context.Background()
+	if _, _, err := cl.Open(ctx, 7, syscall.O_RDONLY); err != syscall.ENOSYS {
+		t.Fatalf("Open on 1.0 = %v, want ENOSYS", err)
+	}
+	if _, err := cl.ReadInto(ctx, 7, 1, 0, make([]byte, 8)); err != syscall.ENOSYS {
+		t.Fatalf("ReadInto on 1.0 = %v, want ENOSYS", err)
+	}
+	if err := cl.Release(ctx, 7, 1); err != syscall.ENOSYS {
+		t.Fatalf("Release on 1.0 = %v, want ENOSYS", err)
+	}
+	if err := cl.Prefetch(ctx, 7, 0, 4096); err != syscall.ENOSYS {
+		t.Fatalf("Prefetch on 1.0 = %v, want ENOSYS", err)
+	}
+	if _, err := cl.Ping(time.Second); err != nil {
+		t.Fatalf("health still works on 1.0: %v", err)
+	}
+	cur, _ := startReadServer(t, newReadEngine(), -1, nil)
+	if !cur.SupportsReads() {
+		t.Fatal("a 1.1 peer reported as not supporting reads")
+	}
+	if (&Client{}).SupportsReads() {
+		t.Fatal("a client that has seen no hello supports reads")
+	}
+}
+
+func TestClientEpochHandleRefusedAfterRestart(t *testing.T) {
+	// A handle names one helper; another helper (a remount) refuses it.
+	a, _ := startReadServer(t, newReadEngine(), -1, nil)
+	b, _ := startReadServer(t, newReadEngine(), -1, nil)
+	fh, _, err := a.Open(context.Background(), 7, syscall.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ReadInto(context.Background(), 7, fh, 0, make([]byte, 8)); err != syscall.EBADF {
+		t.Fatalf("handle of another epoch = %v, want EBADF", err)
+	}
+}
