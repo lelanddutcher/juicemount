@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -237,8 +238,11 @@ func TestClientOpenReadReleaseRoundTrip(t *testing.T) {
 	if _, _, err := cl.Open(ctx, 404, syscall.O_RDONLY); err != syscall.ENOENT {
 		t.Fatalf("Open of a missing inode = %v, want ENOENT", err)
 	}
-	if _, _, err := cl.Open(ctx, 7, syscall.O_RDWR); !errors.Is(err, syscall.EROFS) {
+	if _, _, err := cl.Open(ctx, 7, wire.OpenFlagWrite); !errors.Is(err, syscall.EROFS) {
 		t.Fatalf("write open = %v, want EROFS", err)
+	}
+	if _, _, err := cl.Open(ctx, 7, syscall.O_RDWR); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("OS O_RDWR open = %v, want EINVAL", err)
 	}
 }
 
@@ -937,5 +941,374 @@ func TestLevelMeta(t *testing.T) {
 		if err == nil || got != LevelFUSE || !strings.Contains(err.Error(), "meta") {
 			t.Fatalf("ParseLevelWithMeta(%q) = %v, %v", in, got, err)
 		}
+	}
+}
+
+type writeEngine struct {
+	*metaEngine
+	nextIno     uint64
+	attrs       map[uint64]wire.Attr
+	files       map[uint64][]byte
+	symlinks    map[uint64][]byte
+	blockWrite  bool
+	writeEnter  chan struct{}
+	writeCancel chan struct{}
+}
+
+func newWriteEngine() *writeEngine {
+	return &writeEngine{
+		metaEngine: &metaEngine{
+			controlEngine: &controlEngine{readEngine: newReadEngine()},
+			metaEnter:     make(chan struct{}, 4),
+			metaCancel:    make(chan struct{}, 4),
+		},
+		nextIno:     200,
+		attrs:       map[uint64]wire.Attr{1: {Inode: 1, Type: 2, Mode: 0o755, Nlink: 2}, 7: {Inode: 7, Type: 1, Mode: 0o644, Nlink: 1}},
+		files:       map[uint64][]byte{},
+		symlinks:    map[uint64][]byte{},
+		writeEnter:  make(chan struct{}, 4),
+		writeCancel: make(chan struct{}, 4),
+	}
+}
+
+func (e *writeEngine) Open(ctx context.Context, ino uint64) (uint64, wire.Attr, syscall.Errno) {
+	e.mu.Lock()
+	data, ok := e.files[ino]
+	if ok {
+		e.next++
+		fh := e.next
+		e.handles[fh] = ino
+		a := e.attrs[ino]
+		a.Size = uint64(len(data))
+		e.mu.Unlock()
+		return fh, a, 0
+	}
+	e.mu.Unlock()
+	return e.readEngine.Open(ctx, ino)
+}
+
+func (e *writeEngine) Read(ctx context.Context, ino, fh uint64, buf []byte, off uint64) (int, syscall.Errno) {
+	e.mu.Lock()
+	data, ok := e.files[ino]
+	e.mu.Unlock()
+	if ok {
+		if off >= uint64(len(data)) {
+			return 0, 0
+		}
+		return copy(buf, data[off:]), 0
+	}
+	return e.readEngine.Read(ctx, ino, fh, buf, off)
+}
+
+func (e *writeEngine) ReadOnly() bool { return false }
+
+func (e *writeEngine) waitWrite(ctx context.Context) syscall.Errno {
+	if !e.blockWrite {
+		return 0
+	}
+	select {
+	case e.writeEnter <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case e.writeCancel <- struct{}{}:
+	default:
+	}
+	return syscall.ETIMEDOUT
+}
+
+func (e *writeEngine) Mkdir(ctx context.Context, parent uint64, name []byte, mode, umask uint16) (wire.Attr, syscall.Errno) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.nextIno++
+	a := wire.Attr{Inode: e.nextIno, Type: 2, Mode: mode &^ umask, Nlink: 2}
+	e.attrs[a.Inode] = a
+	return a, 0
+}
+
+func (e *writeEngine) Unlink(ctx context.Context, parent uint64, name []byte) syscall.Errno { return 0 }
+func (e *writeEngine) Rmdir(ctx context.Context, parent uint64, name []byte) syscall.Errno  { return 0 }
+func (e *writeEngine) Rename(ctx context.Context, parent uint64, name []byte, newParent uint64, newName []byte, flags uint32) syscall.Errno {
+	return 0
+}
+func (e *writeEngine) SetAttr(ctx context.Context, req wire.SetAttrRequest) (wire.Attr, syscall.Errno) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a := e.attrs[req.Ino]
+	if req.Set&wire.SetAttrMode != 0 {
+		a.Mode = req.Mode
+	}
+	e.attrs[req.Ino] = a
+	return a, 0
+}
+func (e *writeEngine) Symlink(ctx context.Context, parent uint64, name, target []byte) (wire.Attr, syscall.Errno) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.nextIno++
+	a := wire.Attr{Inode: e.nextIno, Type: 3, Mode: 0o777, Nlink: 1}
+	e.attrs[a.Inode] = a
+	e.symlinks[a.Inode] = append([]byte(nil), target...)
+	return a, 0
+}
+func (e *writeEngine) Link(ctx context.Context, ino, newParent uint64, newName []byte) (wire.Attr, syscall.Errno) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a := e.attrs[ino]
+	a.Nlink++
+	e.attrs[ino] = a
+	return a, 0
+}
+func (e *writeEngine) Create(ctx context.Context, parent uint64, name []byte, mode, umask uint16, flags uint32) (uint64, wire.Attr, syscall.Errno) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.nextIno++
+	ino := e.nextIno
+	e.next++
+	fh := e.next
+	e.files[ino] = nil
+	e.handles[fh] = ino
+	a := wire.Attr{Inode: ino, Type: 1, Mode: mode &^ umask, Nlink: 1}
+	e.attrs[ino] = a
+	return fh, a, 0
+}
+func (e *writeEngine) OpenWrite(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, syscall.Errno) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if flags&wire.OpenFlagTrunc != 0 {
+		e.files[ino] = nil
+	}
+	e.next++
+	fh := e.next
+	e.handles[fh] = ino
+	a := e.attrs[ino]
+	a.Inode = ino
+	a.Size = uint64(len(e.files[ino]))
+	return fh, a, 0
+}
+func (e *writeEngine) Write(ctx context.Context, ino, fh uint64, data []byte, off uint64) (uint32, syscall.Errno) {
+	if st := e.waitWrite(ctx); st != 0 {
+		return 0, st
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cur := e.files[ino]
+	end := int(off) + len(data)
+	if end > len(cur) {
+		g := make([]byte, end)
+		copy(g, cur)
+		cur = g
+	}
+	copy(cur[off:], data)
+	e.files[ino] = cur
+	return uint32(len(data)), 0
+}
+func (e *writeEngine) Fsync(ctx context.Context, ino, fh uint64, flush bool) syscall.Errno { return 0 }
+func (e *writeEngine) Flush(ctx context.Context, ino, fh uint64) syscall.Errno              { return 0 }
+
+func TestClientWritesRoundTripAndCapabilities(t *testing.T) {
+	ctx := context.Background()
+
+	// Against -jm26 (ProtoMinor=3) or without WriteBackend -> SupportsWrites is false, all write calls return ENOSYS.
+	for _, minor := range []int{0, 1, 2, 3, -1} {
+		cl, _ := startReadServer(t, &metaEngine{controlEngine: &controlEngine{readEngine: newReadEngine()}}, minor, nil)
+		if cl.SupportsWrites() {
+			t.Fatalf("minor %d without WriteBackend reported SupportsWrites=true", minor)
+		}
+		if _, err := cl.Mkdir(ctx, 1, "d", 0o755, 0); err != syscall.ENOSYS {
+			t.Fatalf("minor %d Mkdir = %v, want ENOSYS", minor, err)
+		}
+		if _, _, err := cl.Create(ctx, 1, "f", 0o644, 0, 0); err != syscall.ENOSYS {
+			t.Fatalf("minor %d Create = %v, want ENOSYS", minor, err)
+		}
+		if _, _, err := cl.OpenWrite(ctx, 7, wire.OpenFlagWrite); err != syscall.ENOSYS {
+			t.Fatalf("minor %d OpenWrite = %v, want ENOSYS", minor, err)
+		}
+		if _, err := cl.Write(ctx, 1, 0, []byte("x")); err != syscall.ENOSYS {
+			t.Fatalf("minor %d Write = %v, want ENOSYS", minor, err)
+		}
+		if err := cl.Fsync(ctx, 1, 7, false); err != syscall.ENOSYS {
+			t.Fatalf("minor %d Fsync = %v, want ENOSYS", minor, err)
+		}
+		if _, err := cl.ControlBulk(ctx, 1104, []byte{1}); err != syscall.ENOSYS {
+			t.Fatalf("minor %d ControlBulk = %v, want ENOSYS", minor, err)
+		}
+	}
+
+	eng := newWriteEngine()
+	// ProtoMinor=3 even with WriteBackend -> SupportsWrites is false.
+	clOld, _ := startReadServer(t, eng, 3, nil)
+	if clOld.SupportsWrites() {
+		t.Fatal("minor 3 server reported SupportsWrites=true")
+	}
+
+	cl, _ := startReadServer(t, eng, -1, map[wire.Class]int{wire.ClassWrite: 1, wire.ClassBulk: 1})
+	if !cl.SupportsWrites() {
+		t.Fatal("expected SupportsWrites=true for 1.4 WriteBackend")
+	}
+
+	dir, err := cl.Mkdir(ctx, 1, "sub", 0o755, 0)
+	if err != nil || dir.Inode == 0 {
+		t.Fatalf("Mkdir = %+v, %v", dir, err)
+	}
+	fh, f, err := cl.Create(ctx, dir.Inode, "f.bin", 0o644, 0, wire.CreateFlagExcl)
+	if err != nil || fh == 0 || f.Inode == 0 {
+		t.Fatalf("Create = %d, %+v, %v", fh, f, err)
+	}
+	payload := bytes.Repeat([]byte("AB"), 1000)
+	if n, err := cl.Write(ctx, fh, 0, payload); err != nil || n != uint32(len(payload)) {
+		t.Fatalf("Write = %d, %v", n, err)
+	}
+	if err := cl.Fsync(ctx, fh, f.Inode, true); err != nil {
+		t.Fatalf("Fsync = %v", err)
+	}
+	if err := cl.Release(ctx, f.Inode, fh); err != nil {
+		t.Fatalf("Release = %v", err)
+	}
+
+	fh2, _, err := cl.OpenWrite(ctx, f.Inode, wire.OpenFlagTrunc)
+	if err != nil {
+		t.Fatalf("OpenWrite = %v", err)
+	}
+	if n, err := cl.Write(ctx, fh2, 0, []byte("new")); err != nil || n != 3 {
+		t.Fatalf("Write after OpenWrite = %d, %v", n, err)
+	}
+	_ = cl.Release(ctx, f.Inode, fh2)
+
+	rofh, _, err := cl.Open(ctx, f.Inode, syscall.O_RDONLY)
+	if err != nil {
+		t.Fatalf("Open RO = %v", err)
+	}
+	dst := make([]byte, 16)
+	if n, err := cl.ReadInto(ctx, f.Inode, rofh, 0, dst); err != nil || n != 3 || string(dst[:n]) != "new" {
+		t.Fatalf("ReadInto = %d, %q, %v", n, dst[:n], err)
+	}
+	_ = cl.Release(ctx, f.Inode, rofh)
+
+	if sa, err := cl.SetAttr(ctx, wire.SetAttrRequest{Ino: f.Inode, Set: wire.SetAttrMode, Mode: 0o600}); err != nil || sa.Mode != 0o600 {
+		t.Fatalf("SetAttr = %+v, %v", sa, err)
+	}
+	if _, err := cl.Symlink(ctx, dir.Inode, "sym", "/tgt\xff"); err != nil {
+		t.Fatalf("Symlink = %v", err)
+	}
+	if la, err := cl.Link(ctx, f.Inode, dir.Inode, "hard"); err != nil || la.Nlink != 2 {
+		t.Fatalf("Link = %+v, %v", la, err)
+	}
+	if err := cl.Rename(ctx, dir.Inode, "hard", dir.Inode, "hard2", wire.RenameFlagNoReplace); err != nil {
+		t.Fatalf("Rename = %v", err)
+	}
+	if err := cl.Unlink(ctx, dir.Inode, "hard2"); err != nil {
+		t.Fatalf("Unlink = %v", err)
+	}
+	if err := cl.Rmdir(ctx, 1, "sub"); err != nil {
+		t.Fatalf("Rmdir = %v", err)
+	}
+	big1104 := binary.BigEndian.AppendUint16(nil, 1)
+	big1104 = binary.BigEndian.AppendUint64(big1104, 1)
+	big1104 = binary.BigEndian.AppendUint64(big1104, 0)
+	big1104 = binary.BigEndian.AppendUint16(big1104, 0o644)
+	big1104 = binary.BigEndian.AppendUint16(big1104, 0)
+	big1104 = binary.BigEndian.AppendUint64(big1104, 1700000000)
+	big1104 = binary.BigEndian.AppendUint32(big1104, 0)
+	big1104 = append(big1104, 3)
+	big1104 = append(big1104, "b10"...)
+	big1104 = binary.BigEndian.AppendUint32(big1104, 100<<10)
+	big1104 = append(big1104, make([]byte, 100<<10)...)
+	if rep, err := cl.ControlBulk(ctx, 1104, big1104); err != nil || !bytes.Equal(rep, wire.EncodeControl(1104, big1104)) {
+		t.Fatalf("ControlBulk(100KiB) = len=%d, %v", len(rep), err)
+	}
+	if _, err := cl.Control(ctx, 1105, make([]byte, 100<<10)); err != syscall.EINVAL {
+		t.Fatalf("oversized ClassCtl Control = %v, want EINVAL", err)
+	}
+
+	// Context cancellation + full ClassWrite lane EBUSY.
+	fh3, _, err := cl.OpenWrite(ctx, f.Inode, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	eng.blockWrite = true
+	eng.mu.Unlock()
+	cctx, cancel := context.WithCancel(ctx)
+	res := make(chan error, 1)
+	go func() {
+		_, err := cl.Write(cctx, fh3, 0, []byte("slow"))
+		res <- err
+	}()
+	<-eng.writeEnter
+	if _, err := cl.Write(ctx, fh3, 0, []byte("busy")); err != syscall.EBUSY {
+		t.Fatalf("Write on full ClassWrite lane = %v, want EBUSY", err)
+	}
+	cancel()
+	if err := <-res; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Write = %v, want context.Canceled", err)
+	}
+	select {
+	case <-eng.writeCancel:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not see Write cancellation")
+	}
+}
+
+func TestLevelWrites(t *testing.T) {
+	if LevelWrites.String() != "writes" {
+		t.Fatalf("LevelWrites.String() = %q", LevelWrites.String())
+	}
+	if !(LevelMeta < LevelWrites) {
+		t.Fatalf("unexpected level ordering: %d %d", LevelMeta, LevelWrites)
+	}
+	for _, fn := range []func(string) (Level, error){ParseLevel, ParseLevelWithReads, ParseLevelWithControl, ParseLevelWithMeta} {
+		if got, err := fn("writes"); err == nil || got != LevelFUSE {
+			t.Fatalf("unwired parser accepted writes: %v, %v", got, err)
+		}
+	}
+	for in, want := range map[string]Level{
+		"":         LevelFUSE,
+		"fuse":     LevelFUSE,
+		"shadow":   LevelShadow,
+		"reads":    LevelReads,
+		"control":  LevelControl,
+		"meta":     LevelMeta,
+		" WRITES ": LevelWrites,
+	} {
+		if got, err := ParseLevelWithWrites(in); err != nil || got != want {
+			t.Fatalf("ParseLevelWithWrites(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"direct", "bogus"} {
+		got, err := ParseLevelWithWrites(in)
+		if err == nil || got != LevelFUSE || !strings.Contains(err.Error(), "writes") {
+			t.Fatalf("ParseLevelWithWrites(%q) = %v, %v", in, got, err)
+		}
+	}
+}
+
+func TestClientWriteReplyValidation(t *testing.T) {
+	// L-1: Client.Write rejects written > len(data) (EIO) and written == 0 for non-empty write (io.ErrShortWrite).
+	var replyCount uint32
+	cl, _ := startSpy(t, func(req wire.Request) wire.Reply {
+		if req.Op == wire.OpWrite {
+			return wire.Reply{Body: wire.EncodeWriteReply(replyCount)}
+		}
+		return wire.Reply{Status: uint32(syscall.ENOSYS)}
+	})
+	// Prime a ClassWrite idle connection first so getCtx reuses it after noteHello.
+	c, _, err := dialHello(cl.path, cl.token, wire.ProtoMajor, time.Now().Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.put(wire.ClassWrite, c)
+	cl.noteHello(wire.HelloReply{
+		ProtoMajor: wire.ProtoMajor, ProtoMinor: wire.ProtoMinor, ReadOnly: false,
+		Ops: []string{"create", "write", "fsync", "mkdir", "unlink", "rmdir", "rename", "setattr", "symlink", "link"},
+	})
+	ctx := context.Background()
+	replyCount = 100
+	if _, err := cl.Write(ctx, 1, 0, []byte("abc")); err != syscall.EIO {
+		t.Fatalf("Write(written > len) = %v, want EIO", err)
+	}
+	replyCount = 0
+	if _, err := cl.Write(ctx, 1, 0, []byte("abc")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("Write(written == 0) = %v, want io.ErrShortWrite", err)
 	}
 }
