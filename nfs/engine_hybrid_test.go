@@ -78,6 +78,39 @@ func (c *hClient) StatFS(context.Context) (wire.StatFSReply, error) {
 	return wire.StatFSReply{}, syscall.ENOSYS
 }
 
+// Step-5 write ops: this fake has none (engine_write_test.go's wClient has them).
+func (c *hClient) SupportsWrites() bool { return false }
+func (c *hClient) Mkdir(context.Context, uint64, string, uint16, uint16) (wire.Attr, error) {
+	return wire.Attr{}, syscall.ENOSYS
+}
+func (c *hClient) Unlink(context.Context, uint64, string) error { return syscall.ENOSYS }
+func (c *hClient) Rmdir(context.Context, uint64, string) error  { return syscall.ENOSYS }
+func (c *hClient) Rename(context.Context, uint64, string, uint64, string, uint32) error {
+	return syscall.ENOSYS
+}
+func (c *hClient) SetAttr(context.Context, wire.SetAttrRequest) (wire.Attr, error) {
+	return wire.Attr{}, syscall.ENOSYS
+}
+func (c *hClient) Symlink(context.Context, uint64, string, string) (wire.Attr, error) {
+	return wire.Attr{}, syscall.ENOSYS
+}
+func (c *hClient) Link(context.Context, uint64, uint64, string) (wire.Attr, error) {
+	return wire.Attr{}, syscall.ENOSYS
+}
+func (c *hClient) Create(context.Context, uint64, string, uint16, uint16, uint32) (uint64, wire.Attr, error) {
+	return 0, wire.Attr{}, syscall.ENOSYS
+}
+func (c *hClient) OpenWrite(context.Context, uint64, uint32) (uint64, wire.Attr, error) {
+	return 0, wire.Attr{}, syscall.ENOSYS
+}
+func (c *hClient) Write(context.Context, uint64, uint64, []byte) (uint32, error) {
+	return 0, syscall.ENOSYS
+}
+func (c *hClient) Fsync(context.Context, uint64, uint64, bool) error { return syscall.ENOSYS }
+func (c *hClient) ControlBulk(context.Context, uint32, []byte) ([]byte, error) {
+	return nil, syscall.ENOSYS
+}
+
 func (c *hClient) Open(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error) {
 	c.mu.Lock()
 	c.opens++

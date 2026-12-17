@@ -31,6 +31,7 @@ type HybridEngine struct {
 	door            hybridDoor
 	controlOverDoor bool
 	metaOverDoor    bool
+	writesOverDoor  bool
 	cancelDoorWatch func()
 	closed          atomic.Bool
 	// epoch grows by one on every door or FUSE epoch change (the door's own
@@ -63,6 +64,19 @@ type hybridClient interface {
 	ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, error)
 	Readlink(ctx context.Context, ino uint64) (string, error)
 	StatFS(ctx context.Context) (wire.StatFSReply, error)
+	SupportsWrites() bool
+	Mkdir(ctx context.Context, parent uint64, name string, mode, umask uint16) (wire.Attr, error)
+	Unlink(ctx context.Context, parent uint64, name string) error
+	Rmdir(ctx context.Context, parent uint64, name string) error
+	Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error
+	SetAttr(ctx context.Context, req wire.SetAttrRequest) (wire.Attr, error)
+	Symlink(ctx context.Context, parent uint64, name, target string) (wire.Attr, error)
+	Link(ctx context.Context, ino, newParent uint64, newName string) (wire.Attr, error)
+	Create(ctx context.Context, parent uint64, name string, mode, umask uint16, flags uint32) (uint64, wire.Attr, error)
+	OpenWrite(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error)
+	Write(ctx context.Context, fh, off uint64, data []byte) (uint32, error)
+	Fsync(ctx context.Context, fh, ino uint64, flush bool) error
+	ControlBulk(ctx context.Context, cmd uint32, payload []byte) ([]byte, error)
 }
 
 type realDoor struct{ *enginehost.Door }
@@ -86,6 +100,12 @@ func WithControlOverDoor(enabled bool) HybridEngineOption {
 // WithMetaOverDoor routes the MetaEngine ops over the door when the peer speaks 1.3+ meta.
 func WithMetaOverDoor(enabled bool) HybridEngineOption {
 	return func(e *HybridEngine) { e.metaOverDoor = enabled }
+}
+
+// WithWritesOverDoor routes the WriteEngine ops and the mutating control
+// messages 1101-1104 over the door when the peer speaks 1.4+ writes.
+func WithWritesOverDoor(enabled bool) HybridEngineOption {
+	return func(e *HybridEngine) { e.writesOverDoor = enabled }
 }
 
 // NewHybridEngine returns the engine over fuse and door (nil door: reads
@@ -202,16 +222,18 @@ func (e *HybridEngine) Caps() EngineCaps {
 		cl = e.door.Client()
 	}
 	meta := e.metaOverDoor && cl != nil && cl.SupportsMeta()
+	writes := e.writesOverDoor && cl != nil && cl.SupportsWrites()
 	if cl != nil && cl.SupportsReads() {
 		return EngineCaps{
 			SupportsDirectPrefetch: true,
 			SupportsControlRPC:     e.controlOverDoor && cl.SupportsControl(),
 			SupportsMetaRPC:        meta,
+			SupportsWriteRPC:       writes,
 			ReadLaneWidth:          32,
 		}
 	}
 	c := e.fuse.Caps()
-	c.SupportsMetaRPC = meta
+	c.SupportsMetaRPC, c.SupportsWriteRPC = meta, writes
 	return c
 }
 
@@ -250,6 +272,23 @@ func controlAnswered(ctx context.Context, err error) (error, bool) {
 func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []byte, maxReply int, wantLen func([]byte) int) ([]byte, error) {
 	if err := e.live(ctx); err != nil {
 		return nil, err
+	}
+	if e.writesOverDoor && e.door != nil && len(msg) >= 8 {
+		cmd := binary.BigEndian.Uint32(msg[0:4])
+		payload := msg[8:]
+		if cmd >= jfsMsgReserveInodes && cmd <= jfsMsgCreateFiles && int(binary.BigEndian.Uint32(msg[4:8])) == len(payload) &&
+			len(payload) <= wire.MaxBulkControlBody-wire.ControlHeaderLen {
+			if cl := e.door.Client(); cl != nil && cl.SupportsControl() && cl.SupportsWrites() {
+				reply, err := cl.ControlBulk(ctx, cmd, payload)
+				if err == nil {
+					return reply, nil
+				}
+				// 1101-1104 mutate: only ENOSYS (refused unrun) may run again on FUSE.
+				if cerr := ctxEnd(ctx); cerr != nil || !errors.Is(err, syscall.ENOSYS) {
+					return nil, writeErr(ctx, err)
+				}
+			}
+		}
 	}
 	if e.controlOverDoor && e.door != nil && len(msg) >= 8 {
 		cmd := binary.BigEndian.Uint32(msg[0:4])

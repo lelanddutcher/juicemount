@@ -26,6 +26,7 @@ type EngineCaps struct {
 	SupportsControlRPC     bool // Control runs over RPC, not .control
 	ReadLaneWidth          int  // most reads in flight at once
 	SupportsMetaRPC        bool // Stat/Lookup/ReadDir/Readlink/StatFS run over RPC, not FUSE
+	SupportsWriteRPC       bool // writes, namespace mutations, and bulk control run over RPC
 }
 
 // EngineIdentity identifies the mounted volume. MountGen is the epoch.
