@@ -185,6 +185,11 @@ func (e *jmDoorVFS) Prefetch(ctx context.Context, ino, off uint64, length uint32
 	return 0
 }
 
+// Control runs one allowlisted control message (1105/1106/1107) on the mount's VFS.
+func (e *jmDoorVFS) Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
+	return e.v.HandleJMControl(ctx, cmd, payload)
+}
+
 var jmDoorStopper atomic.Pointer[func()] // the mount's door, once started
 
 func jmStopEngineDoor() {

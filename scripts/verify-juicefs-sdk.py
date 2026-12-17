@@ -67,6 +67,7 @@ PATCH_FILES = {
     "patches/0039-warm-fd-cache-and-prefetch-workers.patch": [
         "pkg/chunk/cached_store.go", "pkg/chunk/disk_cache.go", "pkg/chunk/prefetch.go",
         "pkg/chunk/utils_linux.go"],
+    "patches/0040-jmengine-step3-control-and-refresh-none.patch": ["pkg/vfs/internal.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

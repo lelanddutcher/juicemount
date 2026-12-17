@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -61,8 +62,9 @@ type Client struct {
 	idle    map[wire.Class][]net.Conn
 	shut    bool
 
-	// The peer's protocol version from its latest hello (0.0 until one).
+	// The peer's protocol version and capabilities from its latest hello.
 	peerMajor, peerMinor atomic.Int32
+	peerControl          atomic.Bool
 }
 
 func newClient(path string, token []byte) *Client {
@@ -132,16 +134,23 @@ func dialHelloCtx(ctx context.Context, path string, token []byte, major int) (ne
 	return c, h, nil
 }
 
-// noteHello records the peer's protocol version (every hello says it).
+// noteHello records the peer's protocol version and advertised control support.
 func (cl *Client) noteHello(h wire.HelloReply) {
 	cl.peerMajor.Store(int32(h.ProtoMajor))
 	cl.peerMinor.Store(int32(h.ProtoMinor))
+	cl.peerControl.Store(slices.Contains(h.Ops, wire.OpControl.String()))
 }
 
 // SupportsReads reports whether the peer speaks protocol 1.1 or later:
 // OpOpen, OpRead, OpRelease and OpPrefetch (engine-direct step 2).
 func (cl *Client) SupportsReads() bool {
 	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 1
+}
+
+// SupportsControl reports whether the peer speaks protocol 1.2 or later and
+// advertises OpControl in its hello (engine-direct step 3).
+func (cl *Client) SupportsControl() bool {
+	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 2 && cl.peerControl.Load()
 }
 
 func (cl *Client) isClosed() bool {
@@ -307,7 +316,11 @@ func (cl *Client) Close() {
 // (design 2.9); a connection that was cut is never reused. A reply status is
 // returned as the bare syscall.Errno it carries; a full lane is EBUSY.
 func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, body, dst []byte, into bool) ([]byte, int, error) {
-	if !cl.SupportsReads() {
+	supported := cl.SupportsReads()
+	if op == wire.OpControl {
+		supported = cl.SupportsControl()
+	}
+	if !supported {
 		return nil, 0, syscall.ENOSYS
 	}
 	if err := ctx.Err(); err != nil {
@@ -414,4 +427,14 @@ func (cl *Client) Prefetch(ctx context.Context, ino, off uint64, length uint32) 
 	args := wire.PrefetchArgs{Inode: ino, Offset: off, Length: length}
 	_, _, err := cl.exchange(ctx, wire.ClassBulk, wire.OpPrefetch, args.Encode(), nil, false)
 	return err
+}
+
+// Control sends one JuiceFS control message on ClassCtl and returns the raw
+// control reply bytes. A payload exceeding wire.MaxRequestBody-4 returns EINVAL.
+func (cl *Client) Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, error) {
+	if len(payload) > wire.MaxRequestBody-wire.ControlHeaderLen {
+		return nil, syscall.EINVAL
+	}
+	b, _, err := cl.exchange(ctx, wire.ClassCtl, wire.OpControl, wire.EncodeControl(cmd, payload), nil, false)
+	return b, err
 }

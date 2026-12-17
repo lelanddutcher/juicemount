@@ -148,7 +148,7 @@ func TestJMReadOpenReadRelease(t *testing.T) {
 	s, path := serve(t, Config{Engine: fr})
 	c, h := dialHello(t, path, testToken, wire.ProtoMajor)
 	var hello wire.HelloReply
-	if err := json.Unmarshal(h.Body, &hello); err != nil || hello.ProtoMinor != 1 || len(hello.Ops) != len(Ops)+len(ReadOps) {
+	if err := json.Unmarshal(h.Body, &hello); err != nil || hello.ProtoMinor != wire.ProtoMinor || len(hello.Ops) != len(Ops)+len(ReadOps) {
 		t.Fatalf("hello %+v %v", hello, err)
 	}
 	o, st := openFile(t, c, 10, syscall.O_RDONLY)

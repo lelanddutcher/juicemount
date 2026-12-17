@@ -1,14 +1,17 @@
 package enginehost
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"math"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -531,5 +534,143 @@ func TestClientEpochHandleRefusedAfterRestart(t *testing.T) {
 	}
 	if _, err := b.ReadInto(context.Background(), 7, fh, 0, make([]byte, 8)); err != syscall.EBADF {
 		t.Fatalf("handle of another epoch = %v, want EBADF", err)
+	}
+}
+
+type controlEngine struct {
+	*readEngine
+	blockCtl  bool
+	ctlEnter  chan struct{}
+	ctlCancel chan struct{}
+}
+
+func (e *controlEngine) Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
+	if e.blockCtl {
+		select {
+		case e.ctlEnter <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case e.ctlCancel <- struct{}{}:
+		default:
+		}
+		return nil, syscall.ETIMEDOUT
+	}
+	out := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(out, cmd)
+	copy(out[4:], payload)
+	return out, 0
+}
+
+func TestClientControlRoundTripAndCapabilities(t *testing.T) {
+	ctx := context.Background()
+
+	// ProtoMinor 1 or ProtoMinor 2 without ControlBackend -> SupportsControl is false, Control returns ENOSYS.
+	for _, minor := range []int{0, 1, -1} {
+		cl, _ := startReadServer(t, newReadEngine(), minor, nil)
+		if cl.SupportsControl() {
+			t.Fatalf("minor %d without ControlBackend reported SupportsControl=true", minor)
+		}
+		if _, err := cl.Control(ctx, 1106, []byte{1}); err != syscall.ENOSYS {
+			t.Fatalf("minor %d Control = %v, want ENOSYS", minor, err)
+		}
+	}
+
+	eng := &controlEngine{
+		readEngine: newReadEngine(),
+		ctlEnter:   make(chan struct{}, 4),
+		ctlCancel:  make(chan struct{}, 4),
+	}
+	// Even if a server sets ProtoMinor=1 with ControlBackend, SupportsControl requires ProtoMinor>=2.
+	cl1, _ := startReadServer(t, eng, 1, nil)
+	if cl1.SupportsControl() {
+		t.Fatal("minor 1 server reported SupportsControl=true")
+	}
+	if _, err := cl1.Control(ctx, 1106, []byte{1}); err != syscall.ENOSYS {
+		t.Fatalf("minor 1 Control = %v, want ENOSYS", err)
+	}
+
+	cl, _ := startReadServer(t, eng, -1, map[wire.Class]int{wire.ClassCtl: 1})
+	if !cl.SupportsControl() {
+		t.Fatal("expected SupportsControl=true for 1.2 ControlBackend")
+	}
+	for _, tc := range []struct {
+		cmd     uint32
+		payload []byte
+	}{
+		{1105, []byte{3, 0, 0, 0, 0, 0, 0, 0, 7}},
+		{1106, []byte{1}},
+		{1107, binary.BigEndian.AppendUint64([]byte{2}, 7)},
+	} {
+		got, err := cl.Control(ctx, tc.cmd, tc.payload)
+		if err != nil {
+			t.Fatalf("Control(%d): %v", tc.cmd, err)
+		}
+		want := wire.EncodeControl(tc.cmd, tc.payload)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Control(%d) = %x, want %x", tc.cmd, got, want)
+		}
+	}
+	if _, err := cl.Control(ctx, 1104, []byte{1}); err != syscall.EPERM {
+		t.Fatalf("disallowed Control = %v, want EPERM", err)
+	}
+	if _, err := cl.Control(ctx, 1106, make([]byte, wire.MaxRequestBody-3)); err != syscall.EINVAL {
+		t.Fatalf("oversized Control = %v, want EINVAL", err)
+	}
+
+	// Context cancellation closes the socket, cancels the server call, and full lane returns EBUSY.
+	eng.mu.Lock()
+	eng.blockCtl = true
+	eng.mu.Unlock()
+	cctx, cancel := context.WithCancel(ctx)
+	res := make(chan error, 1)
+	go func() {
+		_, err := cl.Control(cctx, 1106, []byte{1})
+		res <- err
+	}()
+	<-eng.ctlEnter
+	if _, err := cl.Control(ctx, 1106, []byte{1}); err != syscall.EBUSY {
+		t.Fatalf("second Control on full ClassCtl lane = %v, want EBUSY", err)
+	}
+	cancel()
+	if err := <-res; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Control = %v, want context.Canceled", err)
+	}
+	select {
+	case <-eng.ctlCancel:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not see Control cancellation")
+	}
+}
+
+func TestLevelControl(t *testing.T) {
+	if LevelControl.String() != "control" {
+		t.Fatalf("LevelControl.String() = %q", LevelControl.String())
+	}
+	if !(LevelFUSE < LevelShadow && LevelShadow < LevelReads && LevelReads < LevelControl) {
+		t.Fatalf("unexpected level ordering: %d %d %d %d", LevelFUSE, LevelShadow, LevelReads, LevelControl)
+	}
+	for _, fn := range []func(string) (Level, error){ParseLevel, ParseLevelWithReads} {
+		if got, err := fn("control"); err == nil || got != LevelFUSE {
+			t.Fatalf("unwired parser accepted control: %v, %v", got, err)
+		}
+	}
+	for in, want := range map[string]Level{
+		"":          LevelFUSE,
+		"fuse":      LevelFUSE,
+		"shadow":    LevelShadow,
+		"reads":     LevelReads,
+		" CONTROL ": LevelControl,
+	} {
+		if got, err := ParseLevelWithControl(in); err != nil || got != want {
+			t.Fatalf("ParseLevelWithControl(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"meta", "writes", "direct", "bogus"} {
+		got, err := ParseLevelWithControl(in)
+		if err == nil || got != LevelFUSE || !strings.Contains(err.Error(), "control") {
+			t.Fatalf("ParseLevelWithControl(%q) = %v, %v", in, got, err)
+		}
 	}
 }
