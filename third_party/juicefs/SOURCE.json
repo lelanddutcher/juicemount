@@ -1108,9 +1108,9 @@
     }
   },
   "local_files": {
-    "cmd/jm_engine.go": "4d6f7cc92ed2ee63d2a3b6cf139202dc664f9a204cdf39224b8ad2a2361f1581",
+    "cmd/jm_engine.go": "e5c3f921dfbbcdf9ef2f97b800843b2742f1e87b3009e259e552d7e147a04ba1",
     "cmd/jm_engine_door.go": "e687659af95d6c15d58dc23eea018d0d25d9994aaaaa522fdc00115d667bf07b",
-    "cmd/jm_engine_door_test.go": "1dbea31b112aacbe05567210d92948b77ea4524c4e5b587c86be6ff19f886e97",
+    "cmd/jm_engine_door_test.go": "7b875d50782cccc0a5e2040d1bd188103ba12b3b758cbaed8b3369c489a44f6e",
     "cmd/jm_fence.go": "11959cce13a1e10985fed61e172cff969bd04c1d8200ab79e723d611b9210b33",
     "pkg/chunk/demand_first.go": "568b12cddfe47830985e8774214b3123316a3b268b385d4c998e1e9c1675d790",
     "pkg/chunk/demand_first_test.go": "7ed56d3b9ae0b73535c18b563a7206618c24b39f0ff699ab90e81833b316b0b4",

@@ -1592,7 +1592,7 @@ func (s *jmSlowPutStorage) Put(key string, in io.Reader, getters ...object.AttrG
 	return s.ObjectStorage.Put(key, in, getters...)
 }
 
-func startJMEngineInTest(t *testing.T, extraArgs ...string) (string, *os.File, <-chan error) {
+func startJMEngineInTest(t *testing.T, includeNoAgent bool, extraArgs ...string) (string, *os.File, <-chan error) {
 	t.Helper()
 	m := meta.NewClient("memkv://", nil)
 	format := &meta.Format{
@@ -1640,6 +1640,7 @@ func startJMEngineInTest(t *testing.T, extraArgs ...string) (string, *os.File, <
 	_ = lf.Close()
 	_ = pr.Close()
 
+	// LIFO order: close pw and wait for jmEngine goroutine BEFORE resetting jmDoorAllowPeer.
 	jmDoorAllowPeer = func(int, int) bool { return true }
 	t.Cleanup(func() { jmDoorAllowPeer = nil })
 
@@ -1648,21 +1649,28 @@ func startJMEngineInTest(t *testing.T, extraArgs ...string) (string, *os.File, <
 		Flags:    globalFlags(),
 		Commands: []*cli.Command{cmdJMEngine()},
 	}
-	args := []string{
-		"juicefs", "jm-engine",
-		"--no-agent",
+	args := []string{"juicefs", "jm-engine"}
+	if includeNoAgent {
+		args = append(args, "--no-agent")
+	}
+	args = append(args,
 		"--no-usage-report",
 		fmt.Sprintf("--jm-start-fd=%d", sfd),
 		fmt.Sprintf("--jm-listen-fd=%d", lfd),
-	}
+	)
 	args = append(args, extraArgs...)
 	args = append(args, "memkv://")
 
 	errCh := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		errCh <- app.Run(reorderOptions(app, args))
 	}()
-	t.Cleanup(func() { _ = pw.Close() })
+	t.Cleanup(func() {
+		_ = pw.Close()
+		<-done
+	})
 	return path, pw, errCh
 }
 
@@ -1712,7 +1720,7 @@ func shutdownJMEngineTest(t *testing.T, c net.Conn, pw *os.File, errCh <-chan er
 func TestJMDoorDirectEndToEnd(t *testing.T) {
 	t.Run("shadow default stays read-only", func(t *testing.T) {
 		token := bytes.Repeat([]byte{0x11}, 32)
-		path, pw, errCh := startJMEngineInTest(t)
+		path, pw, errCh := startJMEngineInTest(t, true)
 		if err := wire.WriteStartMessage(pw, wire.StartMessage{Token: hex.EncodeToString(token)}); err != nil {
 			t.Fatal(err)
 		}
@@ -1746,10 +1754,15 @@ func TestJMDoorDirectEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("jm-direct RW with real cache dir", func(t *testing.T) {
+	t.Run("jm-direct RW with real cache dir and no pprof listener", func(t *testing.T) {
+		probeLn, probeErr := net.Listen("tcp", "127.0.0.1:6060")
+		if probeErr == nil {
+			_ = probeLn.Close()
+		}
 		cacheDir := filepath.Join(t.TempDir(), "jfs-cache")
 		token := bytes.Repeat([]byte{0x22}, 32)
-		path, pw, errCh := startJMEngineInTest(t,
+		// Deliberately omit --no-agent to prove jmEngine forces it off unconditionally (H2).
+		path, pw, errCh := startJMEngineInTest(t, false,
 			"--jm-direct",
 			"--cache-dir="+cacheDir,
 			"--cache-size=64",
@@ -1760,6 +1773,17 @@ func TestJMDoorDirectEndToEnd(t *testing.T) {
 		}
 		c, hello := dialJMEngineHello(t, path, token)
 		defer shutdownJMEngineTest(t, c, pw, errCh)
+
+		if probeErr == nil {
+			if ln, err := net.Listen("tcp", "127.0.0.1:6060"); err != nil {
+				t.Fatalf("jm-engine opened pprof listener on 127.0.0.1:6060: %v", err)
+			} else {
+				_ = ln.Close()
+			}
+		}
+		if hello.Epoch == 0 {
+			t.Fatalf("jm-direct Epoch = 0, want non-zero")
+		}
 
 		if hello.ReadOnly || hello.SessionID == 0 {
 			t.Fatalf("jm-direct hello = %+v, want ReadOnly=false and SessionID>0", hello)
@@ -1847,8 +1871,9 @@ func TestJMDoorDirectEndToEnd(t *testing.T) {
 	})
 
 	t.Run("jm-direct honors read-only flag", func(t *testing.T) {
+		cacheDir := filepath.Join(t.TempDir(), "jfs-ro-cache")
 		token := bytes.Repeat([]byte{0x33}, 32)
-		path, pw, errCh := startJMEngineInTest(t, "--jm-direct", "--read-only")
+		path, pw, errCh := startJMEngineInTest(t, true, "--jm-direct", "--read-only", "--cache-dir="+cacheDir, "--cache-size=16")
 		if err := wire.WriteStartMessage(pw, wire.StartMessage{Token: hex.EncodeToString(token)}); err != nil {
 			t.Fatal(err)
 		}

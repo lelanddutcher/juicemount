@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -225,9 +226,11 @@ func StartDirect(cfg Config) (*Supervisor, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.Env = slices.Clone(cfg.Env)
 	if err := validateEnvNoSecrets(cfg); err != nil {
 		return nil, err
 	}
+	cfg.Env = appendNoAWSCredentialChain(cfg.Env)
 	cfg.Args = args
 	s := newSupervisor(cfg)
 	s.Start()
@@ -236,6 +239,7 @@ func StartDirect(cfg Config) (*Supervisor, error) {
 
 func newSupervisor(cfg Config) *Supervisor {
 	cfg.defaults()
+	cfg.Env = slices.Clone(cfg.Env)
 	return &Supervisor{
 		cfg: cfg, status: Status{State: StateIdle},
 		changed: make(chan struct{}), allowWake: make(chan struct{}, 1),
@@ -243,18 +247,57 @@ func newSupervisor(cfg Config) *Supervisor {
 	}
 }
 
-var directExtraFlags = map[string]bool{
-	"no-usage-report": true, "no-agent": true, "no-bgjob": true, "demand-first": true,
-	"writeback": true, "cache-partial-only": true, "cache-large-write": true,
-	"sort-dir": true, "fast-statfs": true, "quiet": true, "verbose": true, "no-color": true,
-	"max-deletes": false, "prefetch": false, "buffer-size": false, "max-readahead": false,
-	"max-uploads": false, "small-uploads": false, "get-timeout": false, "put-timeout": false,
-	"io-retries": false, "open-cache": false, "open-cache-limit": false, "heartbeat": false,
-	"upload-limit": false, "download-limit": false, "upload-delay": false, "upload-hours": false,
-	"cache-mode": false, "cache-items": false, "verify-cache-checksum": false,
-	"cache-eviction": false, "cache-scan-interval": false, "cache-expire": false,
-	"atime-mode": false, "skip-dir-nlink": false, "skip-dir-mtime": false,
-	"subdir": false, "umask": false, "backup-meta": false,
+type extraFlagKind uint8
+
+const (
+	flagBool extraFlagKind = iota + 1
+	flagUint
+	flagPosDur
+	flagNonNegDur
+	flagCacheMode
+	flagChecksum
+	flagEviction
+	flagAtime
+	flagUmask
+	flagNonNegFloat
+	flagSubdir
+)
+
+var directExtraFlags = map[string]extraFlagKind{
+	"demand-first":          flagBool,
+	"no-bgjob":              flagBool,
+	"cache-partial-only":    flagBool,
+	"cache-large-write":     flagBool,
+	"sort-dir":              flagBool,
+	"fast-statfs":           flagBool,
+	"quiet":                 flagBool,
+	"verbose":               flagBool,
+	"no-color":              flagBool,
+	"max-deletes":           flagUint,
+	"prefetch":              flagUint,
+	"buffer-size":           flagUint,
+	"max-readahead":         flagUint,
+	"max-uploads":           flagUint,
+	"small-uploads":         flagUint,
+	"io-retries":            flagUint,
+	"cache-items":           flagUint,
+	"open-cache-limit":      flagUint,
+	"skip-dir-nlink":        flagUint,
+	"heartbeat":             flagPosDur,
+	"get-timeout":           flagPosDur,
+	"put-timeout":           flagPosDur,
+	"cache-scan-interval":   flagPosDur,
+	"open-cache":            flagNonNegDur,
+	"cache-expire":          flagNonNegDur,
+	"skip-dir-mtime":        flagNonNegDur,
+	"cache-mode":            flagCacheMode,
+	"verify-cache-checksum": flagChecksum,
+	"cache-eviction":        flagEviction,
+	"atime-mode":            flagAtime,
+	"umask":                 flagUmask,
+	"upload-limit":          flagNonNegFloat,
+	"download-limit":        flagNonNegFloat,
+	"subdir":                flagSubdir,
 }
 
 func isDirectFlag(arg string) bool {
@@ -273,7 +316,7 @@ func stripDirectFlags(args []string) []string {
 }
 
 func hasControlOrNUL(s string) bool {
-	return strings.IndexFunc(s, func(r rune) bool { return r == 0 || r == '\r' || r == '\n' }) >= 0
+	return strings.IndexFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0
 }
 
 func hasWhitespaceOrShellMeta(s string) bool {
@@ -282,14 +325,29 @@ func hasWhitespaceOrShellMeta(s string) bool {
 	}) >= 0
 }
 
+func extractURLSubstr(s string) (string, bool) {
+	idx := strings.Index(s, "://")
+	if idx < 0 {
+		return "", false
+	}
+	if eq := strings.LastIndexByte(s[:idx], '='); eq >= 0 {
+		return s[eq+1:], true
+	}
+	return s, true
+}
+
 func containsSecretOrURLPassword(s string, cfg Config) bool {
-	for _, sec := range []string{cfg.MetaPassword, cfg.ObjectKey.SecretKey} {
+	for _, sec := range []string{cfg.MetaPassword, cfg.ObjectKey.SecretKey, cfg.ObjectKey.AccessKey} {
 		if sec != "" && strings.Contains(s, sec) {
 			return true
 		}
 	}
-	if strings.Contains(s, "://") {
-		if u, err := url.Parse(s); err == nil && u.User != nil {
+	if rawURL, ok := extractURLSubstr(s); ok {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return true // fail closed on unparseable URL
+		}
+		if u.User != nil {
 			if _, hasPass := u.User.Password(); hasPass {
 				return true
 			}
@@ -298,40 +356,107 @@ func containsSecretOrURLPassword(s string, cfg Config) bool {
 	return false
 }
 
+func validExtraFlagValue(kind extraFlagKind, val string) bool {
+	switch kind {
+	case flagUint:
+		_, err := strconv.ParseUint(val, 10, 64)
+		return err == nil
+	case flagPosDur, flagNonNegDur:
+		d, err := time.ParseDuration(val)
+		if err != nil {
+			return false
+		}
+		return (kind == flagPosDur && d > 0) || (kind == flagNonNegDur && d >= 0)
+	case flagCacheMode:
+		return val == "0600" || val == "0400"
+	case flagChecksum:
+		return val == "none" || val == "full" || val == "shrink" || val == "extend"
+	case flagEviction:
+		return val == "none" || val == "2-random"
+	case flagAtime:
+		return val == "noatime" || val == "relatime" || val == "strictatime"
+	case flagUmask:
+		v, err := strconv.ParseUint(val, 8, 16)
+		return err == nil && v <= 0o777
+	case flagNonNegFloat:
+		f, err := strconv.ParseFloat(val, 64)
+		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && !strings.ContainsAny(val, "xXpP_")
+	case flagSubdir:
+		return val != "" && !strings.HasPrefix(val, "-")
+	default:
+		return false
+	}
+}
+
 func validateExtraFlag(f string, cfg Config) error {
 	if !strings.HasPrefix(f, "--") || strings.HasPrefix(f, "---") ||
 		hasControlOrNUL(f) || hasWhitespaceOrShellMeta(f) || containsSecretOrURLPassword(f, cfg) {
 		return fmt.Errorf("engine direct: unsafe extra flag %q", f)
 	}
 	name, val, hasEq := strings.Cut(f[2:], "=")
-	isBool, ok := directExtraFlags[name]
+	kind, ok := directExtraFlags[name]
 	if !ok {
 		return fmt.Errorf("engine direct: unsupported extra flag %q", f)
 	}
-	if isBool {
+	if kind == flagBool {
 		if hasEq && val != "true" && val != "false" {
 			return fmt.Errorf("engine direct: invalid boolean extra flag %q", f)
 		}
 		return nil
 	}
-	if !hasEq || val == "" {
-		return fmt.Errorf("engine direct: extra flag %q must use --flag=value", f)
+	if !hasEq || val == "" || !validExtraFlagValue(kind, val) {
+		return fmt.Errorf("engine direct: invalid extra flag %q", f)
 	}
 	return nil
+}
+
+var forbiddenSecretEnvKeys = map[string]bool{
+	"META_PASSWORD": true, "REDIS_PASSWORD": true, "SENTINEL_PASSWORD": true,
+	"MINIO_ACCESS_KEY": true, "MINIO_SECRET_KEY": true,
+	"MINIO_ROOT_USER": true, "MINIO_ROOT_PASSWORD": true,
+	"AWS_ACCESS_KEY_ID": true, "AWS_SECRET_ACCESS_KEY": true, "AWS_SESSION_TOKEN": true,
+	"AWS_PROFILE": true, "AWS_WEB_IDENTITY_TOKEN_FILE": true,
+	"AWS_CONTAINER_CREDENTIALS_FULL_URI": true, "AWS_CONTAINER_AUTHORIZATION_TOKEN": true,
+	"ACCESS_KEY": true, "SECRET_KEY": true, "SESSION_TOKEN": true,
+	"JFS_RSA_PASSPHRASE": true, "PYROSCOPE_AUTH_TOKEN": true,
+}
+
+var awsCredentialChainDefaults = [][2]string{
+	{"AWS_SHARED_CREDENTIALS_FILE", "/dev/null"},
+	{"AWS_CONFIG_FILE", "/dev/null"},
+	{"AWS_EC2_METADATA_DISABLED", "true"},
 }
 
 func validateEnvNoSecrets(cfg Config) error {
 	for _, kv := range cfg.Env {
 		k, v, _ := strings.Cut(kv, "=")
-		switch k {
-		case "META_PASSWORD", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY":
+		if forbiddenSecretEnvKeys[k] {
 			return fmt.Errorf("engine direct: secret env var %s must go via start pipe only", k)
+		}
+		for _, pair := range awsCredentialChainDefaults {
+			if k == pair[0] && v != pair[1] {
+				return fmt.Errorf("engine direct: env var %s must be %s", k, pair[1])
+			}
 		}
 		if containsSecretOrURLPassword(v, cfg) {
 			return fmt.Errorf("engine direct: env var %s leaks secret", k)
 		}
 	}
 	return nil
+}
+
+func appendNoAWSCredentialChain(env []string) []string {
+	have := make(map[string]bool, 3)
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		have[k] = true
+	}
+	for _, pair := range awsCredentialChainDefaults {
+		if !have[pair[0]] {
+			env = append(env, pair[0]+"="+pair[1])
+		}
+	}
+	return env
 }
 
 // buildArgs returns sanitized child argv for cfg. When cfg.Direct is false,
@@ -344,22 +469,26 @@ func buildArgs(cfg Config) ([]string, error) {
 	if len(cfg.Args) < 2 || cfg.Args[0] != "jm-engine" || cfg.Args[1] == "" || strings.HasPrefix(cfg.Args[1], "-") {
 		return nil, errors.New("engine direct: Args must start with \"jm-engine\", <META-URL>")
 	}
-	out := make([]string, 0, len(cfg.Args)+10+len(cfg.ExtraFlags))
-	for _, a := range cfg.Args {
-		if hasControlOrNUL(a) || containsSecretOrURLPassword(a, cfg) {
-			return nil, errors.New("engine direct: unsafe or secret-bearing argument in Args")
-		}
+	if hasControlOrNUL(cfg.Args[1]) || containsSecretOrURLPassword(cfg.Args[1], cfg) {
+		return nil, errors.New("engine direct: unsafe or secret-bearing META-URL in Args")
+	}
+	out := make([]string, 0, len(cfg.Args)+12+len(cfg.ExtraFlags))
+	out = append(out, cfg.Args[0], cfg.Args[1])
+	for _, a := range cfg.Args[2:] {
 		if isDirectFlag(a) {
-			if strings.HasSuffix(a, "=false") {
-				return nil, errors.New("engine direct: Args cannot disable --jm-direct")
+			if _, val, hasEq := strings.Cut(a, "="); hasEq && val != "true" {
+				return nil, fmt.Errorf("engine direct: invalid direct flag %q in Args", a)
 			}
 			continue
 		}
+		if err := validateExtraFlag(a, cfg); err != nil {
+			return nil, err
+		}
 		out = append(out, a)
 	}
-	out = append(out, "--jm-direct")
+	out = append(out, "--jm-direct", "--no-agent", "--no-usage-report")
 	if cfg.CacheDir != "" {
-		if hasControlOrNUL(cfg.CacheDir) || strings.HasPrefix(cfg.CacheDir, "-") {
+		if hasControlOrNUL(cfg.CacheDir) || strings.HasPrefix(cfg.CacheDir, "-") || containsSecretOrURLPassword(cfg.CacheDir, cfg) {
 			return nil, fmt.Errorf("engine direct: invalid CacheDir %q", cfg.CacheDir)
 		}
 		for _, seg := range strings.Split(cfg.CacheDir, string(os.PathListSeparator)) {
@@ -389,6 +518,11 @@ func buildArgs(cfg Config) ([]string, error) {
 		if hasControlOrNUL(cfg.BucketOverride) || hasWhitespaceOrShellMeta(cfg.BucketOverride) ||
 			strings.HasPrefix(cfg.BucketOverride, "-") || containsSecretOrURLPassword(cfg.BucketOverride, cfg) {
 			return nil, fmt.Errorf("engine direct: invalid BucketOverride %q", cfg.BucketOverride)
+		}
+		if rawURL, ok := extractURLSubstr(cfg.BucketOverride); ok {
+			if u, err := url.Parse(rawURL); err != nil || u.User != nil {
+				return nil, fmt.Errorf("engine direct: BucketOverride %q must not embed URL credentials", cfg.BucketOverride)
+			}
 		}
 		out = append(out, "--bucket", cfg.BucketOverride)
 	}
@@ -747,6 +881,26 @@ func killAndDrainChild(c *child, bound time.Duration) {
 	}
 }
 
+func verifyDirectHello(cfg Config, h wire.HelloReply, cl *Client) error {
+	if h.ReadOnly != cfg.ReadOnly {
+		return fmt.Errorf("%w: direct helper read-only=%v, expected %v", ErrRefused, h.ReadOnly, cfg.ReadOnly)
+	}
+	if !cl.SupportsReads() || !cl.SupportsControl() || !cl.SupportsMeta() {
+		return fmt.Errorf("%w: direct helper missing read/control/meta capabilities (proto %d.%d, ops %v)",
+			ErrRefused, h.ProtoMajor, h.ProtoMinor, h.Ops)
+	}
+	for _, op := range []wire.Op{wire.OpOpen, wire.OpRead, wire.OpRelease, wire.OpPrefetch} {
+		if !slices.Contains(h.Ops, op.String()) {
+			return fmt.Errorf("%w: direct helper missing %s", ErrRefused, op)
+		}
+	}
+	if !cfg.ReadOnly && !cl.SupportsWrites() {
+		return fmt.Errorf("%w: writable direct helper missing write capabilities (proto %d.%d, ops %v)",
+			ErrRefused, h.ProtoMajor, h.ProtoMinor, h.Ops)
+	}
+	return nil
+}
+
 func (s *Supervisor) launch() (*child, error) {
 	dir, err := privateDir(s.cfg.SocketBase)
 	if err != nil {
@@ -871,6 +1025,13 @@ func (s *Supervisor) launch() (*child, error) {
 	c.hello = r.hello
 	c.client = newClientWithLimits(c.sock, token, s.cfg.ClassLimits)
 	c.client.noteHello(r.hello)
+	if s.cfg.Direct {
+		if err := verifyDirectHello(s.cfg, r.hello, c.client); err != nil {
+			r.conn.Close()
+			c.client.Close()
+			return fail(err)
+		}
+	}
 	c.client.put(wire.ClassCtl, r.conn)
 	elapsed := time.Since(launched)
 	s.mu.Lock()
@@ -987,11 +1148,18 @@ func (s *Supervisor) shutdownChild(c *child) {
 	answered := c.client.Shutdown(min(5*time.Second, s.cfg.StopBound)) == nil
 	c.client.Close()
 	c.pipeW.Close() // end of file: the helper stops even if it missed the message
+	directRW := s.cfg.Direct && !s.cfg.ReadOnly
 	if !answered {
 		how = "pipe"
 		signalGroup(c.pid, syscall.SIGCONT)
 		_ = c.cmd.Process.Signal(syscall.SIGCONT)
-		if until := time.Until(deadline); until > failedShutdownGrace {
+		if directRW {
+			// Direct RW helpers may be flushing buffered writes; send SIGTERM
+			// and honor the full StopBound before escalating to SIGKILL.
+			how = "term"
+			signalGroup(c.pid, syscall.SIGTERM)
+			_ = c.cmd.Process.Signal(syscall.SIGTERM)
+		} else if until := time.Until(deadline); until > failedShutdownGrace {
 			deadline = time.Now().Add(failedShutdownGrace)
 		}
 	}
