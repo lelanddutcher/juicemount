@@ -46,6 +46,10 @@ func TestEngineDirectStartHasNoFUSE(t *testing.T) {
 	})
 	bin, _ := fakeDirectBin(t)
 	t.Cleanup(juicefsbin.SetForTest(bin))
+	// An earlier FUSE session left its mount identity behind, a plain directory.
+	t.Cleanup(pin.ResetFUSEIdentityForTest)
+	pin.SetFUSEIdentityPath(t.TempDir())
+	staleGateActive := !pin.FUSEIdentityOK()
 	free, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -77,6 +81,12 @@ func TestEngineDirectStartHasNoFUSE(t *testing.T) {
 	if _, ok := srv.Handler().Engine().(*jmnfs.DirectEngine); !ok {
 		t.Fatalf("handler engine = %T, want *nfs.DirectEngine", srv.Handler().Engine())
 	}
+	if staleGateActive {
+		if ok, reason := pin.FUSEIdentityState(); !ok {
+			t.Fatalf("a stale FUSE identity path poisons the direct session: %q", reason)
+		}
+		pin.SetFUSEIdentityPath(t.TempDir()) // and the shutdown clears what is armed again
+	}
 	if _, err := os.Stat(filepath.Join(root, "must-not-touch")); !os.IsNotExist(err) {
 		t.Fatalf("the FUSE path was touched: %v", err)
 	}
@@ -88,5 +98,10 @@ func TestEngineDirectStartHasNoFUSE(t *testing.T) {
 	globalMu.Unlock()
 	if left != nil {
 		t.Fatal("the helper survived a full shutdown")
+	}
+	if staleGateActive {
+		if ok, reason := pin.FUSEIdentityState(); !ok {
+			t.Fatalf("shutdown left a FUSE identity path armed: %q", reason)
+		}
 	}
 }

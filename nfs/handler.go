@@ -6966,7 +6966,7 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 	}
 
 	// Priority 1: Memory buffer (zero-syscall, for small files like .prproj, LUTs)
-	if memBufServeEnabled && f.memBuf != nil {
+	if memBufServeEnabled && f.memBuf != nil && !f.handler.mountless() { // its loads open host paths
 		n, hit := f.memBuf.ReadAt(f.name, p, off, f.fileSize, f.fusePath)
 		if hit {
 			if trace != nil {

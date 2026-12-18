@@ -33,7 +33,7 @@ func TestParseLevelWiredReadsAndControl(t *testing.T) {
 		if err == nil || got != LevelFUSE {
 			t.Fatalf("ParseLevel(%q) = %v, %v; want LevelFUSE and error", bad, got, err)
 		}
-		if !strings.Contains(err.Error(), "writes") {
+		if !strings.Contains(err.Error(), "writes or direct") {
 			t.Fatalf("ParseLevel(%q) error = %q; want hint listing writes", bad, err)
 		}
 	}
@@ -46,6 +46,10 @@ func TestParseLevelWiredReadsAndControl(t *testing.T) {
 		if got, err := parse("direct"); err == nil || got != LevelFUSE {
 			t.Fatalf("ParseLevelWith%s(direct) = %v, %v; want LevelFUSE and error", name, got, err)
 		}
+	}
+	// A capped caller's hint stops at its own ceiling and never offers direct.
+	if _, err := ParseLevelWithWrites("bogus"); err == nil || strings.Contains(err.Error(), "direct") {
+		t.Fatalf("ParseLevelWithWrites hint = %v; must not offer direct", err)
 	}
 	if LevelDirect.String() != "direct" {
 		t.Fatalf("LevelDirect.String() = %q", LevelDirect.String())

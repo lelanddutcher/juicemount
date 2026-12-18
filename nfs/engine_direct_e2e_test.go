@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/metadata"
 
@@ -255,5 +256,61 @@ func runDirectE2E(t *testing.T, root string) {
 	h.StopHandler()
 	if open := cl.openCount(); open != 0 {
 		t.Fatalf("leaked handles: %d", open)
+	}
+}
+
+// With the RAM small-file buffer serving reads, a handler on a DirectEngine
+// still reads from the engine: the buffer loads host paths, and with no FUSE
+// root that path is the working directory.
+func TestDirectE2EMemBufServeNeverReadsWorkingDirectory(t *testing.T) {
+	old := memBufServeEnabled
+	memBufServeEnabled = true
+	t.Cleanup(func() { memBufServeEnabled = old })
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	decoy := []byte("DECOY from host cwd")[:18]
+	if err := os.WriteFile(filepath.Join(cwd, "f"), decoy, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cl := newMutClient() // inode 20 is "f", 18 bytes: "hello direct world"
+	eng := newDirectEngine(newDSource(cl, enginehost.Status{State: enginehost.StateReady}))
+	t.Cleanup(func() { _ = eng.Close() })
+	store := newMetaPathStore(t)
+	h := NewHandler(store, "", WithEngine(eng))
+	t.Cleanup(func() { h.StopHandler() })
+	if err := store.Insert(metadata.MakeEntry("f", false, 18, time.Now(), 20)); err != nil {
+		t.Fatal(err)
+	}
+	f, err := (&juiceFS{handler: h}).Open("f")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer f.Close()
+	// The buffer loads in the background after the first read and serves the
+	// later ones: read until a load would have landed.
+	for i := 0; i < 10; i++ {
+		got := make([]byte, 18)
+		if n, err := f.ReadAt(got, 0); n != 18 || (err != nil && !errors.Is(err, io.EOF)) {
+			t.Fatalf("ReadAt = %d, %v", n, err)
+		}
+		if string(got) != "hello direct world" {
+			t.Fatalf("read %d = %q, want the engine's bytes (a host file in the working directory was served)", i, got)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// A mount-less engine never accepts an offline replacement: its publish is
+// FUSE-only, so the queued row could never be published.
+func TestDirectE2EOfflineReplacementNotAccepted(t *testing.T) {
+	f := newPubDirectFixture(t, "")
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(false) })
+	src := metadata.MakeEntry("w/new.tmp", false, 4, time.Now(), 901)
+	src.LocalOnly = true
+	dst := metadata.MakeEntry("w/doc", false, 4, time.Now(), 902)
+	handled, err := (&juiceFS{handler: f.h}).acceptOfflineReplacement(src, dst, nil)
+	if handled || err != nil {
+		t.Fatalf("acceptOfflineReplacement = %v, %v; want not handled, no error", handled, err)
 	}
 }

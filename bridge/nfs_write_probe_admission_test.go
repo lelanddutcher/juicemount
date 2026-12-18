@@ -28,7 +28,7 @@ func TestNFSWriteProbeDefersWithoutCurrentQualifiedAuthority(t *testing.T) {
 			generation := armedNFSProbeTestGeneration(t)
 			session := &cache.Session{}
 			owner := &bridgeCacheOwner{session: session}
-			source := nfsWriteProbeSource{owner, session, "/fixture/fuse"}
+			source := nfsWriteProbeSource{owner: owner, session: session, fusePath: "/fixture/fuse"}
 			offline, ready, fuseOK := false, true, true
 			switch condition {
 			case "user-offline", "auto-offline":
@@ -71,7 +71,7 @@ func TestNFSWriteProbeResumesOnlyAfterRequalification(t *testing.T) {
 	owner := &bridgeCacheOwner{session: session}
 	offline, ready := true, false
 	deps := nfsWriteProbeAdmissionDeps{
-		current: func() nfsWriteProbeSource { return nfsWriteProbeSource{owner, session, "/fixture/fuse"} },
+		current: func() nfsWriteProbeSource { return nfsWriteProbeSource{owner: owner, session: session, fusePath: "/fixture/fuse"} },
 		offline: func() bool { return offline },
 		remote:  func(*cache.Session) (uint64, bool) { return 10, ready },
 		fuse:    func(string) bool { return true },
@@ -103,7 +103,7 @@ func TestNFSWriteProbeHeldSuccessCannotCrossChangedAuthority(t *testing.T) {
 			generation := armedNFSProbeTestGeneration(t)
 			session := &cache.Session{}
 			owner := &bridgeCacheOwner{session: session}
-			source := nfsWriteProbeSource{owner, session, "/fixture/fuse"}
+			source := nfsWriteProbeSource{owner: owner, session: session, fusePath: "/fixture/fuse"}
 			offline, fuseOK, epoch := false, true, uint64(3)
 			deps := nfsWriteProbeAdmissionDeps{
 				current: func() nfsWriteProbeSource { return source },

@@ -27,6 +27,11 @@ var globalEngine *enginehost.Supervisor
 // globalEngine, and stops on a full shutdown or when the level leaves direct.
 var globalDirectEngine *enginehost.Supervisor
 
+// globalDirectConfig is the start configuration globalDirectEngine was launched
+// for (guarded by globalMu), compared like globalFUSEConfig: a restart with any
+// other configuration, or at another level, is refused until a full shutdown.
+var globalDirectConfig *ServerConfig
+
 // globalEngineDoor is the step-2/3 engine door inside `juicefs mount`
 // (guarded by globalMu), sharing globalFUSE's lifetime across soft stops.
 var globalEngineDoor *enginehost.Door
@@ -133,7 +138,7 @@ func startEngineShadowLocked(cfg ServerConfig, fuseLog string) {
 func startEngineShadowWithLevelLocked(cfg ServerConfig, level enginehost.Level, fuseLog string) {
 	if globalDirectEngine != nil && level != enginehost.LevelDirect {
 		stale := globalDirectEngine
-		globalDirectEngine = nil
+		globalDirectEngine, globalDirectConfig = nil, nil
 		globalMu.Unlock()
 		enginehost.StopShadow(stale)
 		globalMu.Lock()
@@ -193,15 +198,17 @@ func startEngineShadowWithLevelLocked(cfg ServerConfig, level enginehost.Level, 
 }
 
 // startEngineDirectLocked starts the standalone helper (no FUSE mount) unless
-// one already runs from an earlier soft stop. Caller holds globalMu.
-func startEngineDirectLocked(cfg ServerConfig, fuseLog, cacheDir string) error {
+// one already runs from an earlier soft stop (the caller has checked reuse
+// against globalDirectConfig). fresh reports a launch by this call. Caller
+// holds globalMu.
+func startEngineDirectLocked(cfg ServerConfig, fuseLog, cacheDir string, reuse ServerConfig) (fresh bool, err error) {
 	if globalDirectEngine != nil {
 		globalDirectEngine.NotifyAllowed()
-		return nil
+		return false, nil
 	}
 	socketBase, err := engineSocketBase(cfg)
 	if err != nil {
-		return fmt.Errorf("engine direct: socket directory: %w", err)
+		return false, fmt.Errorf("engine direct: socket directory: %w", err)
 	}
 	bin := cfg.JuiceFSBin
 	if bin == "" {
@@ -212,10 +219,10 @@ func startEngineDirectLocked(cfg ServerConfig, fuseLog, cacheDir string) error {
 		serve.DefaultFreeSpaceRatio, cacheMB, enginehost.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
 		socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed))
 	if err != nil {
-		return fmt.Errorf("engine direct: %w", err)
+		return false, fmt.Errorf("engine direct: %w", err)
 	}
-	globalDirectEngine = sup
-	return nil
+	globalDirectEngine, globalDirectConfig = sup, &reuse
+	return true, nil
 }
 
 // attachEngineDirectReach lets the helper pause while offline and wake the
@@ -238,7 +245,7 @@ func attachEngineDirectReach() {
 func stopEngineShadow() {
 	globalMu.Lock()
 	s, d := globalEngine, globalDirectEngine
-	globalEngine, globalDirectEngine = nil, nil
+	globalEngine, globalDirectEngine, globalDirectConfig = nil, nil, nil
 	globalMu.Unlock()
 	engineReach.Store(nil)
 	enginehost.StopShadow(s)

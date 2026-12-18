@@ -926,7 +926,7 @@ func linkTestMountPathsClear(cfg ServerConfig, snapshot mounttable.Snapshot) err
 // stays held through the test so Start cannot acquire FUSE after this proof.
 func linkTestNoMount(cfg ServerConfig) error {
 	globalMu.Lock()
-	retained := globalStopPending || globalServer != nil || globalFUSE != nil || globalOwner != nil ||
+	retained := globalStopPending || globalServer != nil || globalFUSE != nil || globalDirectEngine != nil || globalOwner != nil ||
 		globalFUSEConfig != nil || globalFUSEPath != "" || globalMountPath != "" || globalNFSController != nil || globalMountFlights != nil
 	globalMu.Unlock()
 	if retained || globalNFSWriteProbeProcesses.activeCount() != 0 {
@@ -1132,8 +1132,19 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	var linkNode *jmnfs.LinkNode
 	linkOwned := false
 	linkSucceeded := false
+	freshDirect := false // this Start launched the direct helper
 	defer func() {
-		if !linkSucceeded && linkOwned && globalFUSE == nil && globalMountPath == "" && globalNFSController == nil {
+		if !linkSucceeded && freshDirect && globalDirectEngine != nil {
+			// A failed start keeps no helper: it would hold the Link proxy
+			// ports (and the cache folder) this start is about to release.
+			stale := globalDirectEngine
+			globalDirectEngine, globalDirectConfig = nil, nil
+			globalMu.Unlock()
+			engineReach.Store(nil)
+			enginehost.StopShadow(stale)
+			globalMu.Lock()
+		}
+		if !linkSucceeded && linkOwned && globalFUSE == nil && globalDirectEngine == nil && globalMountPath == "" && globalNFSController == nil {
 			stopLinkNode(linkNode)
 		}
 	}()
@@ -1191,6 +1202,12 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	var selectedOwner *ownerFacade
 	var ownerReceipt volumeOwnerReceipt
 	logicalRedisURL := cfg.RedisURL // immutable selector before debug/Link proxy rewrites
+	// A direct helper kept across a soft stop is reused only by the same
+	// configuration at the same level; anything else waits for a full shutdown
+	// (a FUSE mount beside it would share its cache folder).
+	if globalDirectEngine != nil && (!directLevel || globalDirectConfig == nil || *globalDirectConfig != fuseReuseConfig) {
+		return C.CString("error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted")
+	}
 	if globalFUSE != nil {
 		if globalFUSEConfig == nil || *globalFUSEConfig != fuseReuseConfig || (globalEngineDoor != nil) != doorRequired {
 			return C.CString("error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted")
@@ -1593,8 +1610,18 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	var generationErr error
 	mountFUSE := func() {
 		if directLevel {
-			if err := startEngineDirectLocked(cfg, privatePaths.FUSELog, privatePaths.CacheBase); err != nil {
+			fresh, err := startEngineDirectLocked(cfg, privatePaths.FUSELog, privatePaths.CacheBase, fuseReuseConfig)
+			if err != nil {
 				generationErr = err
+				return
+			}
+			freshDirect = freshDirect || fresh
+			// A FUSE session before this one must not leave its mount identity
+			// (a plain directory now) or metrics endpoint behind.
+			pin.SetFUSEIdentityPath("")
+			pin.SetBlockCacheMetricsAddr("")
+			if mb, perr := strconv.Atoi(cfg.CacheSize); perr == nil && mb > 0 {
+				pin.SetCacheBudgetBytes(int64(mb) << 20) // as a FUSE mount's budget does
 			}
 			return
 		}
@@ -4125,6 +4152,8 @@ func shutdownServer(allowPending bool) C.int {
 	globalFUSEConfig = nil
 	globalFUSEPath = ""
 	globalMu.Unlock()
+	pin.SetFUSEIdentityPath("")
+	pin.SetBlockCacheMetricsAddr("")
 	if door != nil {
 		door.Close()
 	}

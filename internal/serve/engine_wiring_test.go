@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
@@ -258,4 +259,77 @@ func TestStartStopDirectLevelWiring(t *testing.T) {
 		t.Fatal("DirectEngine still answers after Stop")
 	}
 	assertSingletonsClean(t)
+}
+
+// A cache size of zero or less leaves juicefs its default; it never reaches the
+// helper as a negative flag value (which StartDirect would refuse).
+func TestDirectHelperConfigClampsCacheSize(t *testing.T) {
+	bin, argsFile := fakeDirectBin(t)
+	for _, mb := range []int{-100, 0} {
+		cfg := DirectHelperConfig(bin, "redis://127.0.0.1:6379/1", "", "", "0.01", mb, enginehost.ObjectKey{}, t.TempDir(), "", nil)
+		if cfg.CacheSizeMB != 0 {
+			t.Fatalf("CacheSizeMB(%d) = %d, want 0", mb, cfg.CacheSizeMB)
+		}
+		cfg.SocketBase = shortSocketBase(t)
+		sup, err := enginehost.StartDirect(cfg)
+		if err != nil {
+			t.Fatalf("StartDirect with cache %d: %v", mb, err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if b, _ := os.ReadFile(argsFile); len(b) > 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		enginehost.StopShadow(sup)
+		if b, _ := os.ReadFile(argsFile); strings.Contains(string(b), "--cache-size") {
+			t.Fatalf("cache %d reached the helper: %s", mb, b)
+		}
+		_ = os.Remove(argsFile)
+	}
+	if got := DirectHelperConfig(bin, "redis://127.0.0.1:6379/1", "", "", "", 4096, enginehost.ObjectKey{}, "", "", nil).CacheSizeMB; got != 4096 {
+		t.Fatalf("a positive size changed: %d", got)
+	}
+}
+
+func shortSocketBase(t *testing.T) string {
+	t.Helper()
+	base, err := os.MkdirTemp("/tmp", "jmh-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	return base
+}
+
+// A direct start clears whatever FUSE identity an earlier runtime in this
+// process left (a plain directory now), instead of failing the gate on it.
+func TestDirectStartClearsStaleFUSEIdentity(t *testing.T) {
+	t.Setenv("JM_FUSE_IDENTITY_GATE", "")
+	t.Setenv("JM_CACHE_DIR", "")
+	t.Setenv("JM_ENGINE", "")
+	t.Setenv("JM_APP_ISOLATION", "")
+	_ = os.Unsetenv("JM_APP_ISOLATION")
+	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
+	t.Cleanup(pin.ResetFUSEIdentityForTest)
+	pin.SetFUSEIdentityPath(t.TempDir()) // a plain directory, not a mount
+	if pin.FUSEIdentityOK() {
+		t.Skip("the identity gate is off in this environment")
+	}
+	redisURL := startFakeRESP(t)
+	bin, _ := fakeDirectBin(t)
+	dir := t.TempDir()
+	rt, err := Start(context.Background(), Config{
+		RedisURL: redisURL, DataDir: dir, DBPath: filepath.Join(dir, "metadata.db"),
+		MountPoint: filepath.Join(dir, "mnt"), NFSListenAddr: "127.0.0.1:0", JuiceFSBin: bin,
+		SkipNFSMount: true, EngineLevel: "direct", BootSyncTimeout: 2 * time.Second,
+	}, Hooks{})
+	if err != nil {
+		t.Fatalf("Start(direct): %v", err)
+	}
+	defer func() { _ = rt.Stop(context.Background()) }()
+	if ok, reason := pin.FUSEIdentityState(); !ok {
+		t.Fatalf("a stale FUSE identity path poisons the direct runtime: %q", reason)
+	}
 }

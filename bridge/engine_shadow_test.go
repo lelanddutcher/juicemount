@@ -442,13 +442,13 @@ func TestEngineDirectHelperGlobalsLifecycle(t *testing.T) {
 	t.Cleanup(stopEngineShadow)
 
 	globalMu.Lock()
-	err := startEngineDirectLocked(cfg, "", t.TempDir())
+	fresh, err := startEngineDirectLocked(cfg, "", t.TempDir(), cfg)
 	first := globalDirectEngine
-	reused := startEngineDirectLocked(cfg, "", "")
+	freshAgain, reused := startEngineDirectLocked(cfg, "", "", cfg)
 	same := globalDirectEngine == first
 	globalMu.Unlock()
-	if err != nil || reused != nil || first == nil || !same {
-		t.Fatalf("start = %v, reuse = %v, supervisor %v (reused %v)", err, reused, first, same)
+	if err != nil || reused != nil || first == nil || !same || !fresh || freshAgain {
+		t.Fatalf("start = %v, reuse = %v, supervisor %v (reused %v, fresh %v/%v)", err, reused, first, same, fresh, freshAgain)
 	}
 	if globalFUSE != nil || globalEngine != nil || globalEngineDoor != nil {
 		t.Fatal("direct started FUSE-side parts")
@@ -475,7 +475,7 @@ func TestEngineDirectHelperGlobalsLifecycle(t *testing.T) {
 
 	// Shadow start with a direct helper left over: the helper goes, no shadow starts.
 	globalMu.Lock()
-	if err := startEngineDirectLocked(cfg, "", ""); err != nil {
+	if _, err := startEngineDirectLocked(cfg, "", "", cfg); err != nil {
 		globalMu.Unlock()
 		t.Fatal(err)
 	}
@@ -489,7 +489,7 @@ func TestEngineDirectHelperGlobalsLifecycle(t *testing.T) {
 
 	// Full shutdown stops whatever helpers run.
 	globalMu.Lock()
-	if err := startEngineDirectLocked(cfg, "", ""); err != nil {
+	if _, err := startEngineDirectLocked(cfg, "", "", cfg); err != nil {
 		globalMu.Unlock()
 		t.Fatal(err)
 	}

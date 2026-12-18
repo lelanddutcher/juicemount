@@ -377,6 +377,8 @@ func (r *Runtime) assemble(ctx context.Context) error {
 		// Standalone engine-direct: no macFUSE mount, no FUSE manager, no
 		// FUSE identity path. Every operation goes through the helper socket.
 		cfg.FUSEPath = ""
+		pin.SetFUSEIdentityPath("") // nothing left over from an earlier FUSE runtime
+		pin.SetBlockCacheMetricsAddr("")
 		if err := r.startDirect(juiceFSBin); err != nil {
 			return r.cleanup.Fail(err)
 		}
@@ -487,13 +489,14 @@ func cacheSizeArg(mb int64) string {
 // helper (LevelDirect): read-write, with its own block cache, no macFUSE mount.
 // The shadow flags of health.EngineHelperArgs (read-only, no cache) are dropped;
 // only its META-URL words are kept, and the password goes by the start message.
+// A cache size of zero or less leaves juicefs its default, as a mount does.
 func DirectHelperConfig(bin, redisURL, bucket, cacheDir, freeSpaceRatio string, cacheMB int, key enginehost.ObjectKey,
 	socketBase, logPath string, allow func() bool) enginehost.Config {
 	args, metaPassword := health.EngineHelperArgs(redisURL, bucket)
 	return enginehost.Config{
 		Bin: bin, Args: args[:2], Env: health.EngineHelperEnvironment(),
 		MetaPassword: metaPassword, ObjectKey: key, BucketOverride: bucket,
-		CacheDir: cacheDir, CacheSizeMB: cacheMB, FreeSpaceRatio: freeSpaceRatio,
+		CacheDir: cacheDir, CacheSizeMB: max(cacheMB, 0), FreeSpaceRatio: freeSpaceRatio,
 		SocketBase: socketBase, LogPath: logPath, Allow: allow,
 		ExpectVersion: enginehost.ExpectedJuiceFSVersion,
 	}

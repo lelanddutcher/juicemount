@@ -3,6 +3,7 @@ package main
 import (
 	"github.com/lelanddutcher/juicemount/cache"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 )
 
 // A read-only admission for the automatic NFS sentinel. It is not authority
@@ -12,6 +13,9 @@ type nfsWriteProbeSource struct {
 	owner    *bridgeCacheOwner
 	session  *cache.Session
 	fusePath string
+	// direct is the standalone engine helper (LevelDirect): with no FUSE mount,
+	// its readiness stands where the mount's identity proof stands.
+	direct *enginehost.Supervisor
 }
 
 type nfsWriteProbeAdmission struct {
@@ -24,6 +28,7 @@ type nfsWriteProbeAdmissionDeps struct {
 	offline func() bool
 	remote  func(*cache.Session) (uint64, bool)
 	fuse    func(string) bool
+	direct  func(*enginehost.Supervisor) bool
 }
 
 func productionNFSWriteProbeAdmissionDeps() nfsWriteProbeAdmissionDeps {
@@ -36,10 +41,11 @@ func productionNFSWriteProbeAdmissionDeps() nfsWriteProbeAdmissionDeps {
 			if o != nil {
 				s = o.session
 			}
-			return nfsWriteProbeSource{owner: o, session: s, fusePath: globalFUSEPath}
+			return nfsWriteProbeSource{owner: o, session: s, fusePath: globalFUSEPath, direct: globalDirectEngine}
 		},
 		offline: pin.IsOffline,
 		remote:  (*cache.Session).RemoteObservation,
+		direct: func(sup *enginehost.Supervisor) bool { return sup.Status().State == enginehost.StateReady },
 		fuse: func(path string) bool {
 			if path == "" {
 				return false
@@ -57,11 +63,17 @@ func (d nfsWriteProbeAdmissionDeps) capture(generation uint64) (nfsWriteProbeAdm
 		return nfsWriteProbeAdmission{}, false
 	}
 	source := d.current()
-	if source.owner == nil || source.session == nil || source.fusePath == "" || source.owner.session != source.session {
+	if source.owner == nil || source.session == nil || (source.fusePath == "" && source.direct == nil) || source.owner.session != source.session {
 		return nfsWriteProbeAdmission{}, false
 	}
 	epoch, ready := d.remote(source.session)
-	if !ready || !d.fuse(source.fusePath) || !nfsWriteVerifierCurrent(generation) || d.offline() {
+	backed := false
+	if source.direct != nil {
+		backed = d.direct(source.direct)
+	} else {
+		backed = d.fuse(source.fusePath)
+	}
+	if !ready || !backed || !nfsWriteVerifierCurrent(generation) || d.offline() {
 		return nfsWriteProbeAdmission{}, false
 	}
 	current := d.current()
