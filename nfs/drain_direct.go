@@ -260,6 +260,16 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		return true
 	}
 	dev := uint64(pst.Dev) //nolint:unconvert // int32 on Darwin
+	if rt.active() && d.fuseRoot != "" {
+		if fi, statErr := os.Stat(filepath.Join(d.fuseRoot, parentPath)); statErr == nil {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+				dev = uint64(st.Dev)
+			}
+		} else {
+			d.failTransient(row, statErr)
+			return true
+		}
+	}
 	if !rt.active() {
 		if err := pin.FUSEIdentityCheckDev(dev); err != nil {
 			d.failTransient(row, err)
@@ -482,7 +492,14 @@ func (d *Drainer) openPublished(rt drainRoute, rel string) (drainReadFile, error
 func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest string, ino, dev uint64, mtime time.Time, data []byte, ph *drainPhases) {
 	// The completion keeps a descriptor of the published file (its identity,
 	// the effects' chmod).
-	f, err := d.openPublished(rt, dest)
+	// While a FUSE mount exists the completion needs its descriptor, so open
+	// through FUSE (keeping openPublished's negative-cache wait) even when the
+	// namespace route is active. Only a mount-less engine has no such handle.
+	openRt := rt
+	if d.fuseRoot != "" {
+		openRt = drainRoute{}
+	}
+	f, err := d.openPublished(openRt, dest)
 	if err != nil {
 		d.failTransient(row, fmt.Errorf("open published file: %w", err))
 		return
@@ -498,35 +515,16 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		d.failTransient(row, fmt.Errorf("stat published file: %w", err))
 		return
 	}
-	if _, ok := f.(*os.File); !ok {
-		// HybridEngine may read over its door while this slice still needs a
-		// retained FUSE descriptor for acknowledged completion effects.
-		if rt.eng == nil || !rt.eng.Caps().UsesFUSE {
-			_ = f.Close()
-			d.holdCompletion(row, errors.New("direct engine drain completion requires the publisher handle refactor"))
-			return
-		}
-		fd, openErr := os.OpenFile(dest, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-		if openErr != nil {
-			d.failTransient(row, fmt.Errorf("retain hybrid published file: %w", openErr))
-			return
-		}
-		if gateErr := pin.FUSEIdentityCheckFD(fd.Fd()); gateErr != nil {
-			_ = fd.Close()
-			_ = f.Close()
+	osf, isFile := f.(*os.File)
+	if !isFile {
+		d.holdCompletion(row, errors.New("direct engine drain completion requires the publisher handle refactor"))
+		return
+	}
+	if rt.active() {
+		if gateErr := pin.FUSEIdentityCheckFD(osf.Fd()); gateErr != nil {
 			d.failTransient(row, gateErr)
 			return
 		}
-		fuseInfo, statErr := fd.Stat()
-		if statErr != nil || fuseInfo.Size() != ofi.Size() || !fuseInfo.Mode().IsRegular() {
-			_ = fd.Close()
-			_ = f.Close()
-			d.failTransient(row, errors.Join(errors.New("hybrid published file changed before retention"), statErr))
-			return
-		}
-		_ = f.Close()
-		f = fd
-		ofi = fuseInfo
 	}
 	st, ok := ofi.Sys().(*syscall.Stat_t)
 	if !ok || uint64(st.Ino) != ino || uint64(st.Dev) != dev || !ofi.Mode().IsRegular() || ofi.Size() != row.Size { //nolint:unconvert // int32 on Darwin
@@ -592,14 +590,8 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		}
 		sidecarBody = data
 	}
-	osFD, ok := f.(*os.File)
-	if !ok {
-		_ = f.Close()
-		d.holdCompletion(row, errors.New("engine read handle cannot be retained by drain effects"))
-		return
-	}
 	keep = true
-	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: drainedMtime, fd: osFD, sidecarBody: sidecarBody, backingIdentity: destIdentity}
+	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: drainedMtime, fd: osf, sidecarBody: sidecarBody, backingIdentity: destIdentity}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 	} else {

@@ -76,12 +76,16 @@ func readWaveformDoc(p string) (*waveformDoc, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return readWaveformDocFrom(f, p)
+}
+
+func readWaveformDocFrom(f io.Reader, label string) (*waveformDoc, error) {
 	b, err := io.ReadAll(io.LimitReader(f, maxWaveformBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(b) > maxWaveformBytes {
-		return nil, fmt.Errorf("waveform %s exceeds %d bytes", p, maxWaveformBytes)
+		return nil, fmt.Errorf("waveform %s exceeds %d bytes", label, maxWaveformBytes)
 	}
 	var d waveformDoc
 	if err := json.Unmarshal(b, &d); err != nil {
@@ -90,7 +94,7 @@ func readWaveformDoc(p string) (*waveformDoc, error) {
 	// sample_rate is required, not optional: without it the document's duration
 	// is unknowable and two blobs at different rates cannot be compared at all.
 	if d.Version != 2 || d.Length <= 0 || d.SamplesPerPixel <= 0 || d.SampleRate <= 0 {
-		return nil, fmt.Errorf("waveform %s is not a usable v2 document", p)
+		return nil, fmt.Errorf("waveform %s is not a usable v2 document", label)
 	}
 	return &d, nil
 }
@@ -128,6 +132,10 @@ func waveformIsFiner(incomingPath, existingPath string) (finer, ok bool) {
 	if err != nil {
 		return false, false
 	}
+	return waveformDocsFiner(in, ex)
+}
+
+func waveformDocsFiner(in, ex *waveformDoc) (finer, ok bool) {
 	a, b := in.durationSeconds(), ex.durationSeconds()
 	if a <= 0 || b <= 0 {
 		return false, false

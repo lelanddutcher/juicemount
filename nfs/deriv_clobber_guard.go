@@ -1,7 +1,10 @@
 package nfs
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"strings"
@@ -180,12 +183,32 @@ func checkDerivClobber(nfsPath, dest, incomingPath string, incomingSize int64) e
 }
 
 func (d *Drainer) checkDerivClobberRoute(rt drainRoute, nfsPath, dest, incomingPath string, incomingSize int64) error {
-	return checkDerivClobberWith(nfsPath, dest, incomingPath, incomingSize, func(name string) (os.FileInfo, error) {
+	return checkDerivClobberWithReader(nfsPath, dest, incomingPath, incomingSize, func(name string) (os.FileInfo, error) {
 		return d.nsStat(rt, name, false)
+	}, func() ([]byte, error) {
+		f, err := d.nsOpenRead(rt, dest)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		b := make([]byte, st.Size())
+		_, err = f.ReadAt(b, 0)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		return b, nil
 	})
 }
 
 func checkDerivClobberWith(nfsPath, dest, incomingPath string, incomingSize int64, lstat func(string) (os.FileInfo, error)) error {
+	return checkDerivClobberWithReader(nfsPath, dest, incomingPath, incomingSize, lstat, nil)
+}
+
+func checkDerivClobberWithReader(nfsPath, dest, incomingPath string, incomingSize int64, lstat func(string) (os.FileInfo, error), openExisting func() ([]byte, error)) error {
 	if !isDerivativeBlobPath(nfsPath) {
 		return nil
 	}
@@ -211,7 +234,19 @@ func checkDerivClobberWith(nfsPath, dest, incomingPath string, incomingSize int6
 	// CLOSED: unreadable, unparseable, or not-the-same-audio all keep the
 	// existing blob, because losing detail is the unrecoverable direction.
 	if isWaveformBlob(nfsPath) && incomingPath != "" {
-		if finer, ok := waveformIsFiner(incomingPath, dest); ok && finer {
+		var finer, ok bool
+		if openExisting != nil {
+			if doc, err := readWaveformDoc(incomingPath); err == nil {
+				if b, err := openExisting(); err == nil {
+					if ex, err := readWaveformDocFrom(bytes.NewReader(b), dest); err == nil {
+						finer, ok = waveformDocsFiner(doc, ex)
+					}
+				}
+			}
+		} else {
+			finer, ok = waveformIsFiner(incomingPath, dest)
+		}
+		if ok && finer {
 			return nil
 		}
 	}

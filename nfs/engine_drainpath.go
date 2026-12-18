@@ -56,6 +56,9 @@ func (d *Drainer) nsOpenRead(r drainRoute, rel string) (drainReadFile, error) {
 	if a.Mode&fs.ModeSymlink != 0 {
 		return nil, syscall.ELOOP
 	}
+	if ref.Ino == 0 {
+		return nil, syscall.EIO
+	}
 	h, _, err := r.eng.OpenRead(ctx, ref)
 	if err != nil {
 		return nil, err
@@ -109,6 +112,10 @@ func (d *Drainer) nsUnlink(r drainRoute, rel string) error {
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()
+	rel, err := d.engineRel(rel)
+	if err != nil {
+		return syscall.EINVAL
+	}
 	parent, base, err := d.ns.writeParent(ctx, r.me, rel)
 	if err != nil {
 		return err
@@ -116,32 +123,34 @@ func (d *Drainer) nsUnlink(r drainRoute, rel string) error {
 	return r.we.Unlink(ctx, parent, base)
 }
 
+// underRoot reports whether name already starts with the mount root, by a
+// raw prefix test: filepath.Rel/Clean would hide a ".." or a trailing "/".
+func (d *Drainer) underRoot(name string) (string, bool) {
+	return strings.CutPrefix(name, strings.TrimRight(d.fuseRoot, "/")+"/")
+}
+
 func (d *Drainer) backendPath(name string) string {
-	if filepath.IsAbs(name) || d.fuseRoot == "" {
+	if _, under := d.underRoot(name); d.fuseRoot == "" || filepath.IsAbs(name) || under {
 		return name
 	}
 	return filepath.Join(d.fuseRoot, name)
 }
 
+// engineRel is the volume-relative form of name (relative to the mount, or
+// under the mount root). Anything writeRel refuses (".", "..", a trailing "/",
+// NUL) or an absolute name outside the root is EINVAL.
 func (d *Drainer) engineRel(name string) (string, error) {
-	if name == "" || name == "." {
+	if name == "" {
 		return "", nil
 	}
-	if !filepath.IsAbs(name) {
-		return writeRel(name, false)
-	}
 	if d.fuseRoot == "" {
-		name = filepath.Clean(name)
-		if filepath.IsAbs(name) {
-			return "", syscall.EINVAL
-		}
-		return name, nil
-	}
-	rel, err := filepath.Rel(d.fuseRoot, name)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		name = strings.TrimLeft(name, "/")
+	} else if rest, under := d.underRoot(name); under {
+		name = rest
+	} else if filepath.IsAbs(name) {
 		return "", syscall.EINVAL
 	}
-	return rel, nil
+	return writeRel(name, false)
 }
 
 func (d *Drainer) nsRootStat(r drainRoute) (os.FileInfo, error) {

@@ -36,10 +36,9 @@ var errControlUnsupported = errors.New("juicefs control: folder inode messages n
 // per process and control file, so one message per file runs at a time.
 type jfsControl struct {
 	root string
-	// eng routes write control messages through the storage engine when it
-	// supports writes. The nil value preserves the .control implementation.
-	engMu sync.RWMutex
-	eng   Engine
+	// eng is set only on a private control client. Shared FUSE clients never
+	// carry an engine, so HybridEngine fallback cannot recurse into itself.
+	eng Engine
 	// file is the control file in root: ".control", or the lane (below).
 	file string
 	mu   sync.Mutex
@@ -62,24 +61,12 @@ func newJFSControl(root string) *jfsControl {
 	return &jfsControl{root: root, file: ".control", replyTimeout: 60 * time.Second}
 }
 
+func newEngineJFSControl(root string, eng Engine) *jfsControl {
+	return &jfsControl{root: root, eng: eng, file: ".control", replyTimeout: 60 * time.Second}
+}
+
 func (c *jfsControl) engineWrites() bool {
-	e := c.engine()
-	return e != nil && e.Caps().SupportsWriteRPC
-}
-
-func (c *jfsControl) engine() Engine {
-	if c == nil {
-		return nil
-	}
-	c.engMu.RLock()
-	defer c.engMu.RUnlock()
-	return c.eng
-}
-
-func (c *jfsControl) setEngine(e Engine) {
-	c.engMu.Lock()
-	c.eng = e
-	c.engMu.Unlock()
+	return c != nil && c.eng != nil && c.eng.Caps().SupportsWriteRPC
 }
 
 // jfsControlLaneFile is the second control file of the bundled juicefs
@@ -118,13 +105,15 @@ func (c *jfsControl) exchangeUntil(msg []byte, maxLen int, want func([]byte) int
 // message number, so a slow message's effect on the drainer, pins and the
 // link follower shows (review M1 of #97).
 func (c *jfsControl) exchangeUntilTimed(msg []byte, maxLen int, want func([]byte) int, timeout time.Duration) ([]byte, time.Duration, time.Duration, error) {
-	if e := c.engine(); e != nil && e.Caps().SupportsWriteRPC {
-		class := ControlMeta
-		if len(msg) >= 4 && binary.BigEndian.Uint32(msg[:4]) == jfsMsgCreateFiles {
-			// ControlBulk selection is made by Engine.Control from the opcode.
-			class = ControlMeta
+	if c.engineWrites() {
+		reply, wait, hold, err := engineControl{e: c.eng, class: ControlMeta}.exchangeUntilTimed(msg, maxLen, want, timeout)
+		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) {
+			err = errControlUnsupported
 		}
-		return engineControl{e: e, class: class}.exchangeUntilTimed(msg, maxLen, want, timeout)
+		if err == nil && (len(reply) == 0 || len(reply) < want(reply)) {
+			err = io.ErrUnexpectedEOF
+		}
+		return reply, wait, hold, err
 	}
 	if c.fallback != nil && c.laneMissing.Load() {
 		return c.fallback.exchangeUntilTimed(msg, maxLen, want, timeout)
@@ -177,8 +166,8 @@ func (c *jfsControl) exchangeOwn(msg []byte, maxLen int, want func([]byte) int, 
 // controlFileReachable reports whether the control file exists in the
 // mount. Tests that replace the exchange count it as reachable.
 func (c *jfsControl) controlFileReachable() bool {
-	if e := c.engine(); e != nil && e.Caps().SupportsWriteRPC {
-		return e.Caps().SupportsControlRPC
+	if c.engineWrites() {
+		return c.eng.Caps().SupportsControlRPC
 	}
 	if c.testReachable != nil {
 		return c.testReachable()
@@ -281,7 +270,13 @@ func (c *jfsControl) reserveInodes(n uint32) (first uint64, count uint32, err er
 	msg = binary.BigEndian.AppendUint32(msg, n)
 	reply, err := c.exchange(msg, 13)
 	if err != nil {
+		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) {
+			return 0, 0, errControlUnsupported
+		}
 		return 0, 0, err
+	}
+	if len(reply) < 13 {
+		return 0, 0, io.ErrUnexpectedEOF
 	}
 	if err := controlErrno(reply[0]); err != nil {
 		return 0, 0, err
@@ -298,7 +293,13 @@ func (c *jfsControl) releaseInodes(first uint64, n uint32, timeout time.Duration
 	msg = binary.BigEndian.AppendUint32(msg, n)
 	reply, err := c.exchangeWithin(msg, 5, timeout)
 	if err != nil {
+		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) {
+			return 0, errControlUnsupported
+		}
 		return 0, err
+	}
+	if len(reply) < 5 {
+		return 0, io.ErrUnexpectedEOF
 	}
 	if err := controlErrno(reply[0]); err != nil {
 		return 0, err
@@ -323,7 +324,13 @@ func (c *jfsControl) mkdirInode(parent uint64, name string, mode os.FileMode, in
 	msg = append(msg, name...)
 	reply, err := c.exchange(msg, 1)
 	if err != nil {
+		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) {
+			return errControlUnsupported
+		}
 		return err
+	}
+	if len(reply) < 1 {
+		return io.ErrUnexpectedEOF
 	}
 	return controlErrno(reply[0])
 }
@@ -468,6 +475,9 @@ func (c *jfsControl) createFiles(files []jfsNewFile) ([]jfsCreated, error) {
 	reply, err := c.exchangeUntil(msg, replyLen, want, jfsCreateFilesTimeout(total))
 	if err != nil {
 		var ns *errControlNotSent
+		if c.engineWrites() && (errors.Is(err, errControlUnsupported) || errors.Is(err, syscall.EINVAL)) {
+			return nil, &errCreateFilesRefused{err}
+		}
 		if errors.As(err, &ns) {
 			return nil, &errCreateFilesRefused{ns.err}
 		}

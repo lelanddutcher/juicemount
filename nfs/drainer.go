@@ -47,6 +47,7 @@ import (
 type Drainer struct {
 	spool        *SpoolStore
 	fuseRoot     string
+	engine       Engine
 	workers      int
 	maxAttempts  int
 	backoffBase  time.Duration
@@ -244,6 +245,7 @@ type Drainer struct {
 // DrainerConfig controls drainer behavior. Zero values fall back to
 // production-sensible defaults documented per field.
 type DrainerConfig struct {
+	Engine Engine
 	// ReplacementRecovery opts into the reviewed queue path. Default false.
 	ReplacementRecovery bool
 
@@ -312,7 +314,7 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 	if spool == nil {
 		return nil, errors.New("drainer: spool is required")
 	}
-	if cfg.FuseRoot == "" {
+	if cfg.FuseRoot == "" && (cfg.Engine == nil || !cfg.Engine.Caps().SupportsWriteRPC) {
 		return nil, errors.New("drainer: FuseRoot is required")
 	}
 	if cfg.Workers <= 0 {
@@ -384,6 +386,7 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 		spool:               spool,
 		replacementDispatch: &replacementDispatch{enabled: cfg.ReplacementRecovery, notify: make(chan struct{}, 1), localNotify: make(chan struct{}, 1)},
 		fuseRoot:            cfg.FuseRoot,
+		engine:              cfg.Engine,
 		workers:             cfg.Workers,
 		maxAttempts:         cfg.MaxAttempts,
 		backoffBase:         cfg.BackoffBase,
@@ -413,31 +416,33 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 	// One control client per mount (sharedJFSControl): macOS juicefs keeps
 	// one control handle per process, so messages must not interleave. The
 	// direct publisher sends each file with a number from the same pool.
-	engineRoute := d.nsRoute()
-	if (spooledMkdirEnabled() || drainDirectEnabled()) && (cfg.FuseRoot != "" || engineRoute.we != nil) {
-		ctl := sharedJFSControl(cfg.FuseRoot)
-		if d.ns != nil {
-			ctl.setEngine(d.ns.engine)
-		}
-		d.dirInodes = newDirInodePool(ctl)
-	}
-	if drainDirectEnabled() && (cfg.FuseRoot != "" || engineRoute.we != nil) {
-		ctl := sharedJFSControl(cfg.FuseRoot)
-		if d.ns != nil {
-			ctl.setEngine(d.ns.engine)
-		}
-		d.direct = newDirectPublisher(ctl)
-	}
-	// H-8B: every new spool row records the base identity of the file it
-	// replaces. The drainer owns the FUSE root, so it supplies the probe.
+	d.attachEngine(cfg.Engine)
 	probe := spoolBaseProbe(d.probeBase)
 	spool.baseProbe.Store(&probe)
-	// Bind the spool instance to this Mac before boot recovery; a spool
-	// copied from another Mac has its rows held first (drainer_publish.go).
 	if err := d.bindSpoolInstance(); err != nil {
 		return nil, err
 	}
 	return d, nil
+}
+
+func (d *Drainer) attachEngine(eng Engine) {
+	if eng != nil && eng.Caps().SupportsWriteRPC {
+		d.engine = eng
+	}
+	if (spooledMkdirEnabled() || drainDirectEnabled()) && (d.fuseRoot != "" || d.engine != nil) {
+		var ctl *jfsControl
+		if d.engine != nil {
+			ctl = newEngineJFSControl(d.fuseRoot, d.engine)
+		} else {
+			ctl = sharedJFSControl(d.fuseRoot)
+		}
+		if spooledMkdirEnabled() {
+			d.dirInodes = newDirInodePool(ctl)
+		}
+		if drainDirectEnabled() {
+			d.direct = newDirectPublisher(ctl)
+		}
+	}
 }
 
 // Start launches the dispatcher goroutine and registers the wake
@@ -772,6 +777,7 @@ func (d *Drainer) dispatchLoop() {
 		case <-d.notify:
 		case <-time.After(wait):
 		}
+		rt = d.nsRoute()
 
 		// PAUSE while offline. Draining writes into the JuiceFS FUSE mount,
 		// which is backed by the (now-unreachable) object store; attempting it
@@ -817,7 +823,9 @@ func (d *Drainer) dispatchLoop() {
 			log.Printf("drainer: FUSE identity restored — resuming drains")
 			identityParked = false
 		}
-		d.clearIdentityPause()
+		if pin.FUSEIdentityOK() {
+			d.clearIdentityPause()
+		}
 		// RECONNECT edge: any rows that exhausted their retry budget before or
 		// during the offline window are stuck in `failed`. Requeue them now
 		// that the backend is reachable so no spooled photo is left undrained.
@@ -860,7 +868,6 @@ func (d *Drainer) dispatchLoop() {
 			// the outer loop re-evaluates and parks. In-flight workers finish
 			// or fail-transient (treated as an offline pause, not a per-file
 			// failure — see failTransient).
-			rt = d.nsRoute()
 			// File publication still uses the FUSE-backed stage/in-place
 			// publisher in this slice. Keep its identity gate even when the
 			// namespace route is active; PR 0c-2b-2 routes those handles.
@@ -879,7 +886,6 @@ func (d *Drainer) dispatchLoop() {
 			dispatched := 0
 			var laneFull *metadata.SpoolRow
 			for _, row := range rows {
-				rt = d.nsRoute()
 				if pin.IsOffline() || !pin.FUSEIdentityOK() {
 					break
 				}
@@ -1835,7 +1841,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// healthy mount is cheap; on a wedged one it can block — same hazard
 	// class as the at-rest re-read above (drainer worker, not the hot path).
 	if destDevValid {
-		if fi, statErr := d.nsRootStat(rt); statErr == nil {
+		if fi, statErr := os.Stat(d.fuseRoot); statErr == nil {
 			if sys, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(sys.Dev) != destDev {
 				tgt.abandon()
 				d.failTransient(row, fmt.Errorf("dest device %d != current mount device %d (remount raced the copy): %w",

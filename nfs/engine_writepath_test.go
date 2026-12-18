@@ -702,6 +702,9 @@ func TestWritePathSpooledMkdirNoFUSE(t *testing.T) {
 	if drainer.dirInodes == nil {
 		t.Fatal("spooled mkdir is not wired")
 	}
+	// This test plays the mount's control file, so it takes the engine off the
+	// control client (SetSpool gives it the engine).
+	drainer.dirInodes.ctl.eng = nil
 	drainer.dirInodes.ctl.testExchange = fake.exchange
 	if err := f.jfs.MkdirAll("w/restart", 0o755); err != nil {
 		t.Fatal(err)
