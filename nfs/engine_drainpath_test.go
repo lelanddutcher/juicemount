@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -226,13 +225,15 @@ func TestDrainDerivClobberUsesDirectEngine(t *testing.T) {
 }
 
 func TestDrainDispatcherMaterializesQueuedNamesWithoutFUSEIdentity(t *testing.T) {
-	f, spool, drainer := newDrainWritePathFixture(t)
+	f := newPubDirectFixture(t, noFUSERoot)
+	spool, drainer := f.spool, f.drainer
 	if drainer.dirInodes == nil || drainer.dirInodes.ctl.eng != f.h.engine || drainer.direct == nil || drainer.direct.ctl.eng != f.h.engine {
 		t.Fatal("SetSpool did not attach the handler engine to both control channels")
 	}
 	// The folder uses a synthetic inode, so materialization takes Engine.Mkdir
 	// and does not need the mount's reserved-inode control path in this test.
 	drainer.dirInodes = nil
+	drainer.direct = nil // exercise the staged WriteEngine path for the queued file
 	ino := f.h.nextSyntheticInode()
 	if err := spool.addPendingDir("w/queued", ino); err != nil {
 		t.Fatal(err)
@@ -245,16 +246,7 @@ func TestDrainDispatcherMaterializesQueuedNamesWithoutFUSEIdentity(t *testing.T)
 	if err := spool.Meta().PutPendingSymlink("w/queued/link", "target"); err != nil {
 		t.Fatal(err)
 	}
-	file, err := spool.OpenWrite("w/file")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.WriteAt([]byte("spooled"), 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
+	file := f.createSpooledFile(t, "w/file", []byte("spooled"), 0o644)
 	plain := t.TempDir()
 	pin.SetFUSEIdentityPath(plain)
 	t.Cleanup(pin.ResetFUSEIdentityForTest)
@@ -265,10 +257,10 @@ func TestDrainDispatcherMaterializesQueuedNamesWithoutFUSEIdentity(t *testing.T)
 	if !pollUntil(t, 3*time.Second, func() bool {
 		dirs, _ := spool.Meta().ListPendingDirs()
 		links, _ := spool.Meta().ListPendingSymlinks()
-		row, _ := spool.Meta().LookupByPath("w/file")
-		return len(dirs) == 0 && len(links) == 0 && row != nil && row.DrainState == metadata.DrainReady
+		row, _ := spool.Meta().Get(file.ID())
+		return len(dirs) == 0 && len(links) == 0 && row != nil && row.DrainState == metadata.DrainDone
 	}) {
-		t.Fatal("dispatcher did not materialize the queued directory and symlink")
+		t.Fatal("dispatcher did not materialize the queued directory, symlink, and spooled file")
 	}
 	if !f.cl.has(60, "queued") {
 		t.Fatal("queued directory was not created by Engine.Mkdir")
@@ -278,11 +270,10 @@ func TestDrainDispatcherMaterializesQueuedNamesWithoutFUSEIdentity(t *testing.T)
 	if link == 0 || f.cl.links[link] != "target" {
 		t.Fatal("queued symlink was not created by Engine.Symlink")
 	}
-	row, err := spool.Meta().LookupByPath("w/file")
-	if err != nil || row == nil || row.DrainState != metadata.DrainReady {
-		t.Fatalf("unrouted staged file was dispatched without FUSE identity: row=%+v err=%v", row, err)
+	if got, ok := f.cl.fileBytes("w/file"); !ok || string(got) != "spooled" {
+		t.Fatalf("queued file bytes ok=%v got=%q, want spooled", ok, got)
 	}
-	if len(f.cl.opLog()) < 2 {
+	if len(f.cl.opLog()) < 3 {
 		t.Fatalf("engine mutations = %v", f.cl.opLog())
 	}
 	noFUSEOnDisk(t)
@@ -544,13 +535,24 @@ func newHybridDrainer(t *testing.T) (*SpoolStore, *Drainer) {
 
 func TestDrainHybridStagedDrainCompletesWithDoorRootDevZero(t *testing.T) {
 	t.Setenv("JM_DRAIN_DIRECT_CREATE", "0")
-	spool, d := newHybridDrainer(t)
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	if err := os.MkdirAll(filepath.Join(d.fuseRoot, "w"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cl := newPubDoorClient()
+	door := &hDoor{}
+	door.setClient(cl)
+	he := newHybridEngine(NewFUSEEngine(d.fuseRoot), door, WithMetaOverDoor(true), WithWritesOverDoor(true), WithControlOverDoor(true))
+	t.Cleanup(func() { _ = he.Close() })
+	h := NewHandler(newMetaPathStore(t), d.fuseRoot, WithEngine(he))
+	t.Cleanup(func() { h.StopHandler() })
+	d.ns = h
 	payload := patternedPayload(4096, 3)
 	e := writeSpoolEntry(t, spool, "w/staged.bin", payload)
 	drainOnce(t, d)
-	got, err := os.ReadFile(filepath.Join(d.fuseRoot, "w/staged.bin"))
-	if err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("dest: %d bytes, err %v", len(got), err)
+	got, ok := cl.fileBytes("w/staged.bin")
+	if !ok || !bytes.Equal(got, payload) {
+		t.Fatalf("door dest: ok=%v len=%d want=%d", ok, len(got), len(payload))
 	}
 	if row, _ := spool.Meta().Get(e.ID()); row == nil || row.DrainState != metadata.DrainDone {
 		t.Fatalf("row %+v, want done (the door's Dev 0 must not abandon the copy)", row)
@@ -594,29 +596,31 @@ func TestDrainHybridDirectPublishCompletes(t *testing.T) {
 	}
 }
 
-func TestDrainDirectEngineHoldsCompletionWithoutMount(t *testing.T) {
+func TestDrainDirectEngineCompletesWithoutMount(t *testing.T) {
 	spool, d := newTestDrainer(t, DrainerConfig{})
-	cl := newMutClient()
+	cl := newPubDoorClient()
 	e := newDirectEngine(newDSource(cl, enginehost.Status{State: enginehost.StateReady}))
 	t.Cleanup(func() { _ = e.Close() })
 	h := NewHandler(newMetaPathStore(t), "", WithEngine(e))
 	t.Cleanup(func() { h.StopHandler() })
 	d.ns, d.fuseRoot = h, ""
-	row := writeSpoolEntry(t, spool, "file", []byte("hello direct world"))
-	r, err := spool.Meta().Get(row.ID())
+	entry := writeSpoolEntry(t, spool, "f", []byte("hello direct world"))
+	if ok, err := spool.Meta().MarkDraining(entry.ID()); err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	r, err := spool.Meta().Get(entry.ID())
 	if err != nil {
 		t.Fatal(err)
 	}
-	var logs bytes.Buffer
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	r.Size = 18
 	d.finishPublished(d.nsRoute(), r, "f", 20, 0, time.Now(), []byte("hello direct world"), &drainPhases{})
-	if !bytes.Contains(logs.Bytes(), []byte("requires the publisher handle refactor")) {
-		t.Fatalf("completion was not held; log: %s", logs.String())
+	if row, _ := spool.Meta().Get(entry.ID()); row == nil || row.DrainState != metadata.DrainDone {
+		t.Fatalf("row = %+v, want done", row)
 	}
-	if n := d.Metrics().DrainsDirect.Load(); n != 0 {
-		t.Fatalf("a direct drain was counted: %d", n)
+	if n := d.Metrics().DrainsDirect.Load(); n != 1 {
+		t.Fatalf("direct drains = %d, want 1", n)
+	}
+	if open := cl.openCount(); open != 0 {
+		t.Fatalf("leaked handles: %d", open)
 	}
 }
 
@@ -624,7 +628,7 @@ func TestDrainDirectEngineHoldsCompletionWithoutMount(t *testing.T) {
 
 func TestDrainDirectEngineWithFuseRootNeverTouchesDisk(t *testing.T) {
 	spool, d := newTestDrainer(t, DrainerConfig{})
-	cl := newMutClient()
+	cl := newPubDoorClient()
 	payload := []byte("hello held world")
 	a := cl.add(60, "held.bin", wire.Attr{Type: 1, Mode: 0o644, Nlink: 1, Size: uint64(len(payload))})
 	cl.data[a.Inode] = payload
@@ -649,9 +653,6 @@ func TestDrainDirectEngineWithFuseRootNeverTouchesDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer src.Close()
-	var logs bytes.Buffer
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	start := time.Now()
 	if !d.drainDirect(d.nsRoute(), row, src, filepath.Join(root, "w/held.bin"), time.Time{}, false, &drainPhases{}) {
 		t.Fatal("drainDirect fell back to a stage")
@@ -659,8 +660,14 @@ func TestDrainDirectEngineWithFuseRootNeverTouchesDisk(t *testing.T) {
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("drainDirect spun %v", time.Since(start))
 	}
-	if !bytes.Contains(logs.Bytes(), []byte("requires the publisher handle refactor")) {
-		t.Fatalf("completion was not held; log: %s", logs.String())
+	if got, _ := spool.Meta().Get(entry.ID()); got == nil || got.DrainState != metadata.DrainDone {
+		t.Fatalf("row = %+v, want done", got)
+	}
+	if n := d.Metrics().DrainsDirect.Load(); n != 1 {
+		t.Fatalf("direct drains = %d, want 1", n)
+	}
+	if open := cl.openCount(); open != 0 {
+		t.Fatalf("leaked handles: %d", open)
 	}
 	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("FuseRoot was touched: %v", err)

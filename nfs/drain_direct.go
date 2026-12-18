@@ -342,7 +342,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		// The name appeared after the base decision (same rule as
 		// installNewName): our own unfinished older row retries in place;
 		// anything else gets a conflict copy beside it.
-		if d.olderRowInstalledDest(row, dest, tainted) {
+		if d.olderRowInstalledDestRoute(rt, row, dest, tainted) {
 			finish()
 			d.failTransient(row, fmt.Errorf("install drain stage: %q appeared from an older local row; retrying in place", row.NFSPath))
 			return true
@@ -526,17 +526,20 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		return
 	}
 	osf, isFile := f.(*os.File)
-	if !isFile {
-		d.holdCompletion(row, errors.New("direct engine drain completion requires the publisher handle refactor"))
+	if !isFile && !rt.active() {
+		d.holdCompletion(row, errors.New("direct engine drain completion requires an active write route"))
 		return
 	}
-	if rt.active() {
+	if isFile && rt.active() {
 		if gateErr := pin.FUSEIdentityCheckFD(osf.Fd()); gateErr != nil {
 			d.failTransient(row, gateErr)
 			return
 		}
 	}
 	st, ok := ofi.Sys().(*syscall.Stat_t)
+	if isFile && rt.active() && dev == 0 && ok {
+		dev = uint64(st.Dev) //nolint:unconvert // int32 on Darwin
+	}
 	if !ok || uint64(st.Ino) != ino || uint64(st.Dev) != dev || !ofi.Mode().IsRegular() || ofi.Size() != row.Size { //nolint:unconvert // int32 on Darwin
 		// The identities, so a field run tells a stale kernel entry, a
 		// replaced name and a wrong reply apart (R2).
@@ -568,13 +571,15 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 			return
 		}
 	}
-	// osf is a FUSE descriptor here, so the mount's device is the FUSE one (the
-	// door's stat shows Dev 0 and would hide a remount).
-	if fi, statErr := os.Stat(d.fuseRoot); statErr == nil {
-		if sys, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(sys.Dev) != dev { //nolint:unconvert // int32 on Darwin
-			d.failTransient(row, fmt.Errorf("dest device %d != current mount device %d (remount raced the publish): %w",
-				dev, sys.Dev, pin.ErrFUSEIdentityGate))
-			return
+	// Only run the FUSE remount check when osf is a FUSE descriptor (the
+	// door's stat shows Dev 0 and DirectEngine has no FUSE mount).
+	if isFile {
+		if fi, statErr := os.Stat(d.fuseRoot); statErr == nil {
+			if sys, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(sys.Dev) != dev { //nolint:unconvert // int32 on Darwin
+				d.failTransient(row, fmt.Errorf("dest device %d != current mount device %d (remount raced the publish): %w",
+					dev, sys.Dev, pin.ErrFUSEIdentityGate))
+				return
+			}
 		}
 	}
 	ph.mark_(&ph.chtimes)
@@ -588,8 +593,15 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		}
 		sidecarBody = data
 	}
+	var engFD drainEffectFile
+	if !isFile {
+		if engFD, err = d.newEngineEffectFile(rt, dest, ino, f); err != nil {
+			d.failTransient(row, fmt.Errorf("published file rel: %w", err))
+			return
+		}
+	}
 	keep = true
-	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: drainedMtime, fd: osf, sidecarBody: sidecarBody, backingIdentity: destIdentity}
+	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: drainedMtime, fd: osf, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 	} else {
@@ -603,7 +615,7 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 // directAdoptTarget: the name already holds this row's own file, complete
 // (the inode this row recorded, or for a new name exactly these bytes). The
 // base decision then completes the row without writing.
-func (d *Drainer) directAdoptTarget(row *metadata.SpoolRow, dest string, base metadata.SpoolBase, st *unix.Stat_t, tainted bool) bool {
+func (d *Drainer) directAdoptTarget(rt drainRoute, row *metadata.SpoolRow, dest string, base metadata.SpoolBase, st *unix.Stat_t, tainted bool) bool {
 	if d.direct == nil || row.Size < 0 || row.Size > directMaxBytes || len(row.SHA256) == 0 || st.Size != row.Size {
 		return false
 	}
@@ -623,7 +635,6 @@ func (d *Drainer) directAdoptTarget(row *metadata.SpoolRow, dest string, base me
 	default:
 		return false
 	}
-	rt := d.nsRoute()
 	ino, same := d.directAdoptIdenticalRoute(rt, dest, row.Size, row.SHA256)
 	return same && ino == uint64(st.Ino)
 }

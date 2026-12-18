@@ -130,6 +130,9 @@ func (d *Drainer) underRoot(name string) (string, bool) {
 }
 
 func (d *Drainer) backendPath(name string) string {
+	if d == nil {
+		return name
+	}
 	if _, under := d.underRoot(name); d.fuseRoot == "" || filepath.IsAbs(name) || under {
 		return name
 	}

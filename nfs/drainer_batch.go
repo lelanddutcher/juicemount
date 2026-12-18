@@ -74,21 +74,30 @@ const (
 // time so the flusher touches no per-worker state.
 type pendingDrain struct {
 	row             *metadata.SpoolRow
-	dest            string    // observed FUSE destination; never deletion authority
-	n               int64     // bytes copied (== row.Size; verified before enqueue)
-	mtime           time.Time // authoritative post-Chtimes backend timestamp
-	fd              *os.File  // retained original destination description; final close precedes cleanup
-	sidecarBody     []byte    // bounded body read from the exact private source FD
+	dest            string          // observed FUSE destination; never deletion authority
+	n               int64           // bytes copied (== row.Size; verified before enqueue)
+	mtime           time.Time       // authoritative post-Chtimes backend timestamp
+	fd              *os.File        // retained original destination description; final close precedes cleanup
+	engFD           drainEffectFile // retained engine destination capability when fd == nil
+	sidecarBody     []byte          // bounded body read from the exact private source FD
 	backingIdentity string
 }
 
 func (p *pendingDrain) closeFD() error {
-	if p.fd == nil {
-		return nil
+	var err error
+	if p.fd != nil {
+		f := p.fd
+		p.fd = nil
+		err = f.Close()
 	}
-	f := p.fd
-	p.fd = nil
-	return f.Close()
+	if p.engFD != nil {
+		f := p.engFD
+		p.engFD = nil
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}
+	return err
 }
 
 // drainBatcher accumulates pendingDrains and flushes them in one transaction on
@@ -439,18 +448,26 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 		d.holdCompletion(p.row, err)
 		return
 	}
-	if p.fd == nil {
+	if p.fd == nil && p.engFD == nil {
 		d.holdCompletion(p.row, errBatchResultMissing)
 		return
 	}
 	if op != nil {
 		op.mutated = true
 	}
-	if err := d.onDrainEffects(item, result, p.fd, p.sidecarBody); err != nil {
+	var effErr error
+	if p.fd != nil {
+		effErr = d.onDrainEffects(item, result, p.fd, p.sidecarBody)
+	} else if d.ns != nil {
+		effErr = d.ns.applyEngineDrainEffects(item, result, p.engFD, p.sidecarBody)
+	} else {
+		effErr = errDrainEffectsUnwired
+	}
+	if effErr != nil {
 		if op != nil {
 			op.poison = true
 		}
-		d.holdCompletion(p.row, err)
+		d.holdCompletion(p.row, effErr)
 		return
 	}
 	// Even a verified original Close does not qualify an error from the
