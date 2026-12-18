@@ -343,7 +343,8 @@ func (s *drainStage) discard() {
 		return
 	}
 	sys, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || s.ino == 0 || uint64(sys.Dev) != s.dev || uint64(sys.Ino) != s.ino {
+	devMatch := uint64(sys.Dev) == s.dev || (s.rt.active() && (s.dev == 0 || sys.Dev == 0)) //nolint:unconvert // int32 on Darwin
+	if !ok || s.ino == 0 || !devMatch || uint64(sys.Ino) != s.ino {
 		return
 	}
 	_ = s.d.nsUnlink(s.rt, s.path)
@@ -1150,7 +1151,8 @@ func (d *Drainer) olderRowInstalledDestRoute(rt drainRoute, row *metadata.SpoolR
 		default:
 			continue
 		}
-		if v, ok := d.installed[r.ID]; ok && v.dev == uint64(sys.Dev) && v.ino == uint64(sys.Ino) {
+		if v, ok := d.installed[r.ID]; ok && v.ino == uint64(sys.Ino) &&
+			(v.dev == uint64(sys.Dev) || (rt.active() && (v.dev == 0 || sys.Dev == 0))) { //nolint:unconvert // int32 on Darwin
 			return true
 		}
 	}
@@ -1172,7 +1174,8 @@ var drainStageAtName = stageAtName
 // conflict copy; directInode could also reuse the dead inode.
 func (d *Drainer) restoreUnlandedClaim(rt drainRoute, row *metadata.SpoolRow, stage *drainStage, prev metadata.SpoolBase) {
 	st, err := d.nsLstatUnix(rt, stage.path)
-	if err != nil || uint64(st.Ino) != stage.ino || uint64(st.Dev) != stage.dev { //nolint:unconvert // int32 on Darwin
+	devMatch := uint64(st.Dev) == stage.dev || (rt.active() && (stage.dev == 0 || st.Dev == 0)) //nolint:unconvert // int32 on Darwin
+	if err != nil || uint64(st.Ino) != stage.ino || !devMatch {
 		return
 	}
 	if err := d.spool.Meta().RestoreDrainBase(row.ID, stage.ino, prev); err != nil {
@@ -1188,7 +1191,7 @@ func stageAtName(stage *drainStage, dest string) bool {
 	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return false
 	}
-	return uint64(st.Ino) == stage.ino && uint64(st.Dev) == stage.dev //nolint:unconvert // int32 on Darwin
+	return uint64(st.Ino) == stage.ino && (uint64(st.Dev) == stage.dev || (stage.rt.active() && (stage.dev == 0 || st.Dev == 0))) //nolint:unconvert // int32 on Darwin
 }
 
 // openOwnReadOnlyInPlace rewrites a read-only file that this process's user
@@ -1288,6 +1291,9 @@ func (d *Drainer) SweepDrainStages(cutoff time.Time) (removed int, err error) {
 	}
 	rt := d.nsRoute()
 	if !rt.active() && d.fuseRoot == "" {
+		return 0, nil
+	}
+	if ok, _ := rt.canDrain(); !ok {
 		return 0, nil
 	}
 	instance, persisted := d.instanceID()

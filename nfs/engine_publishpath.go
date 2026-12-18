@@ -272,7 +272,7 @@ func (d *Drainer) nsCreateExclusive(rt drainRoute, name string, mode uint16) (dr
 	if err != nil {
 		return nil, EngineMetaAttr{}, err
 	}
-	return finishEngineWrite(rt, rel, h, a)
+	return finishEngineWrite(rt, path.Join(parent.RelPath, base), h, a)
 }
 func (d *Drainer) nsOpenWriteNoFollow(rt drainRoute, name string, flags uint32) (drainWriteFile, EngineMetaAttr, error) {
 	if !rt.active() {
@@ -379,22 +379,33 @@ func (d *Drainer) nsHashFile(rt drainRoute, name string) ([]byte, int64, error) 
 	return h.Sum(nil), n, nil
 }
 
+const streamVerifyReadChunk = 4 << 20
+
 type readerAtVerifier struct{ f drainReadFile }
 
 func (v readerAtVerifier) verifyChunk(off int64, want []byte) error {
 	if v.f == nil {
 		return fmt.Errorf("stream verify: no destination handle")
 	}
-	got := make([]byte, len(want))
-	if _, err := v.f.ReadAt(got, off); err != nil {
-		return fmt.Errorf("stream verify: read back [%d,%d): %w", off, off+int64(len(want)), err)
-	}
-	if !bytes.Equal(got, want) {
-		for i := range want {
-			if got[i] != want[i] {
-				return fmt.Errorf("stream verify: destination differs from source at offset %d (range [%d,%d))", off+int64(i), off, off+int64(len(want)))
+	buf := make([]byte, min(len(want), streamVerifyReadChunk))
+	for pos := 0; pos < len(want); {
+		n := min(len(want)-pos, len(buf))
+		got := buf[:n]
+		readN, err := v.f.ReadAt(got, off+int64(pos))
+		if err != nil && (!errors.Is(err, io.EOF) || readN != n) {
+			return fmt.Errorf("stream verify: read back [%d,%d): %w", off+int64(pos), off+int64(pos+n), err)
+		}
+		if readN != n {
+			return fmt.Errorf("stream verify: short read [%d,%d): got %d", off+int64(pos), off+int64(pos+n), readN)
+		}
+		if !bytes.Equal(got, want[pos:pos+n]) {
+			for i := range got {
+				if got[i] != want[pos+i] {
+					return fmt.Errorf("stream verify: destination differs from source at offset %d (range [%d,%d))", off+int64(pos+i), off, off+int64(len(want)))
+				}
 			}
 		}
+		pos += n
 	}
 	return nil
 }

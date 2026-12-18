@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -20,7 +21,7 @@ type drainReadFile interface {
 type engineDrainReadFile struct{ h ReadHandle }
 
 func (f *engineDrainReadFile) ReadAt(p []byte, off int64) (int, error) {
-	ctx, cancel := writeCtx()
+	ctx, cancel := context.WithTimeout(context.Background(), max(doorWriteCloseTimeout, mutationOpTimeout()))
 	defer cancel()
 	return f.h.ReadAt(ctx, p, off)
 }

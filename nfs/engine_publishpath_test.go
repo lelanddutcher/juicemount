@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1270,4 +1271,340 @@ func fmtInt(v int64, base int) string {
 		u /= uint64(base)
 	}
 	return string(buf[i:])
+}
+
+// ---- Round-1 blind review regressions ---------------------------------------
+
+func TestPublishPathDirectDoorDownNeverTouchesDiskOrCWD(t *testing.T) {
+	t.Setenv("JM_DRAIN_DIRECT_CREATE", "0")
+	t.Setenv("JM_SPOOL_STREAM_DRAIN", "1")
+	origMin, origMargin, origHead := spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve
+	spoolStreamMinSize = 1 << 20
+	spoolSealMargin = 256 << 10
+	spoolSealHeadReserve = 256 << 10
+	t.Cleanup(func() {
+		spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = origMin, origMargin, origHead
+	})
+
+	runCase := func(t *testing.T, fuseRoot string, checkDir string) {
+		t.Helper()
+		useSpoolFixtureMutationBound(t)
+		src := newDSource(nil, enginehost.Status{State: enginehost.StateStarting})
+		eng := newDirectEngine(src)
+		t.Cleanup(func() { _ = eng.Close() })
+		store := newMetaPathStore(t)
+		h := NewHandler(store, fuseRoot, WithEngine(eng))
+		t.Cleanup(func() { h.StopHandler() })
+		if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+			t.Fatal(err)
+		}
+		spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(store.DB()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		spool.capCeiling.Store(int64(1) << 50)
+		spool.diskAvailAt.Store(time.Now().UnixNano())
+		d, err := NewDrainer(spool, DrainerConfig{
+			FuseRoot:     fuseRoot,
+			Engine:       eng,
+			BackoffBase:  5 * time.Millisecond,
+			PollFallback: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.SetSpool(spool, d)
+		d.streamer = &streamer{sessions: map[int64]*streamSession{}}
+		t.Cleanup(func() {
+			d.closeAllStreamSessions()
+			d.Stop(5 * time.Second)
+		})
+
+		rt := d.nsRoute()
+		if !rt.active() || rt.ready() {
+			t.Fatalf("DirectEngine door-down route: active=%v ready=%v, want active=true ready=false", rt.active(), rt.ready())
+		}
+		if err := h.fsMkdirAll("leaked_dir/sub", 0o755); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("fsMkdirAll door-down = %v, want EIO", err)
+		}
+		if err := spool.Meta().PutPendingSymlink("leaked_link", "target"); err != nil {
+			t.Fatal(err)
+		}
+		if !d.materializePendingSymlinks() {
+			t.Fatal("materializePendingSymlinks returned done while DirectEngine door is down")
+		}
+
+		// Direct drainOneRoute while door is down -> requeued, nothing written to disk/CWD.
+		e, err := spool.OpenWrite("sub/leaked.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.WriteAt([]byte("must-never-touch-disk"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := spool.Meta().MarkDraining(e.ID()); err != nil || !ok {
+			t.Fatalf("claim: %v %v", ok, err)
+		}
+		row, err := spool.Meta().Get(e.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.drainOneRoute(rt, row)
+		if after, _ := spool.Meta().Get(e.ID()); after == nil || after.DrainState != metadata.DrainReady || after.DrainAttempts != 0 {
+			t.Fatalf("door-down row = %+v, want ready with 0 attempts", after)
+		}
+
+		// SweepDrainStages while door is down -> skips without touching disk/CWD.
+		if removed, err := d.SweepDrainStages(time.Now().Add(time.Hour)); err != nil || removed != 0 {
+			t.Fatalf("SweepDrainStages door-down = %d, %v", removed, err)
+		}
+
+		// Streamer sessionFor while door is down -> skips without touching disk/CWD.
+		eStream, err := spool.OpenWrite("stream/leaked.mov")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eStream.Close()
+		if _, err := eStream.WriteAt(patternedPayload(2<<20, 19), 0); err != nil {
+			t.Fatal(err)
+		}
+		d.streamEntryOnce(eStream)
+		if eStream.PunchedEnd() != 0 {
+			t.Fatalf("streamer punched %d bytes while DirectEngine door is down", eStream.PunchedEnd())
+		}
+
+		// dispatchLoop parks cleanly without dispatching or clearing identity pause.
+		d.noteIdentityPause("door down")
+		d.Start()
+		time.Sleep(100 * time.Millisecond)
+		if after, _ := spool.Meta().Get(e.ID()); after == nil || after.DrainState != metadata.DrainReady {
+			t.Fatalf("dispatchLoop dispatched row while DirectEngine door is down: %+v", after)
+		}
+		d.Stop(5 * time.Second)
+
+		if checkDir == fuseRoot && fuseRoot != "" {
+			assertFuseRootUntouched(t, fuseRoot)
+		} else {
+			ents, err := os.ReadDir(checkDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ents) != 0 {
+				t.Fatalf("files leaked into CWD %q while DirectEngine door is down: %v", checkDir, ents)
+			}
+		}
+	}
+
+	t.Run("nonexistent_fuseroot", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "must-not-touch")
+		runCase(t, root, root)
+	})
+	t.Run("empty_fuseroot_cwd", func(t *testing.T) {
+		cwd := t.TempDir()
+		t.Chdir(cwd)
+		runCase(t, "", cwd)
+	})
+}
+
+func TestPublishPathSweepDrainStagesRespectsFUSEIdentityGate(t *testing.T) {
+	plain := t.TempDir()
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	d.fuseRoot = plain
+	e := writeSpoolEntry(t, spool, "root.bin", []byte("x"))
+	inst, persisted := d.instanceID()
+	if !persisted {
+		t.Fatal("instance ID not persisted")
+	}
+	cutoff := time.Now()
+	oldTs := cutoff.Add(-time.Minute).UnixNano()
+	stageName := drainStagePrefix + inst + "-" + itoa64(e.ID()) + "-" + hex64(oldTs) + "-1-root.bin"
+	stagePath := filepath.Join(plain, stageName)
+	if err := os.WriteFile(stagePath, []byte("keep-me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pin.SetFUSEIdentityPath(plain)
+	t.Cleanup(pin.ResetFUSEIdentityForTest)
+	if pin.FUSEIdentityOK() {
+		t.Skip("identity gate cannot be armed in this environment")
+	}
+	removed, err := d.SweepDrainStages(cutoff)
+	if err != nil || removed != 0 {
+		t.Fatalf("SweepDrainStages on plain dir = %d, %v, want 0, nil", removed, err)
+	}
+	if _, err := os.Stat(stagePath); err != nil {
+		t.Fatalf("stage file in plain dir was deleted despite failed FUSE identity gate: %v", err)
+	}
+}
+
+func TestPublishPathHybridDirectOlderRowAndUnmountedFUSE(t *testing.T) {
+	t.Run("olderRowInstalledDest_matches_fuse_dev_against_door_dev_zero", func(t *testing.T) {
+		t.Setenv("JM_DRAIN_DIRECT_CREATE", "1")
+		useSpoolFixtureMutationBound(t)
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "w"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cl := newPubDoorClient()
+		door := &hDoor{}
+		door.setClient(cl)
+		he := newHybridEngine(NewFUSEEngine(root), door, WithMetaOverDoor(true), WithWritesOverDoor(true), WithControlOverDoor(true))
+		t.Cleanup(func() { _ = he.Close() })
+		store := newMetaPathStore(t)
+		h := NewHandler(store, root, WithEngine(he))
+		t.Cleanup(func() { h.StopHandler() })
+		if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+			t.Fatal(err)
+		}
+		spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(store.DB()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := NewDrainer(spool, DrainerConfig{FuseRoot: root, Engine: he})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.SetSpool(spool, d)
+		t.Cleanup(func() { d.Stop(5 * time.Second) })
+
+		// Older unfinished row recorded with non-zero FUSE dev; door Lstat shows Dev 0.
+		cl.mu.Lock()
+		a := cl.add(60, "race.xmp", wire.Attr{Type: 1, Mode: 0o644, Nlink: 1, Size: 5})
+		cl.data[a.Inode] = []byte("hello")
+		cl.mu.Unlock()
+		older := writeSpoolEntry(t, spool, "w/race.xmp", []byte("hello"))
+		d.recordInstalledIdentity(older.ID(), 99999, a.Inode)
+		newer := &metadata.SpoolRow{ID: older.ID() + 1, NFSPath: "w/race.xmp"}
+		if !d.olderRowInstalledDestRoute(d.nsRoute(), newer, filepath.Join(root, "w/race.xmp"), false) {
+			t.Fatal("olderRowInstalledDestRoute failed to match FUSE dev against door Dev 0")
+		}
+	})
+
+	t.Run("direct_publish_completes_over_door_when_fuse_unmounted", func(t *testing.T) {
+		t.Setenv("JM_DRAIN_DIRECT_CREATE", "1")
+		useSpoolFixtureMutationBound(t)
+		plain := t.TempDir()
+		pin.SetFUSEIdentityPath(plain)
+		t.Cleanup(pin.ResetFUSEIdentityForTest)
+		if pin.FUSEIdentityOK() {
+			t.Skip("identity gate cannot be armed in this environment")
+		}
+		cl := newPubDoorClient()
+		door := &hDoor{}
+		door.setClient(cl)
+		he := newHybridEngine(NewFUSEEngine(plain), door, WithMetaOverDoor(true), WithWritesOverDoor(true), WithControlOverDoor(true))
+		t.Cleanup(func() { _ = he.Close() })
+		store := newMetaPathStore(t)
+		h := NewHandler(store, plain, WithEngine(he))
+		t.Cleanup(func() { h.StopHandler() })
+		if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+			t.Fatal(err)
+		}
+		spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(store.DB()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		spool.capCeiling.Store(int64(1) << 50)
+		spool.diskAvailAt.Store(time.Now().UnixNano())
+		d, err := NewDrainer(spool, DrainerConfig{FuseRoot: plain, Engine: he, BackoffBase: 5 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.SetSpool(spool, d)
+		t.Cleanup(func() { d.Stop(5 * time.Second) })
+
+		payload := patternedPayload(2048, 21)
+		ent := metadata.MakeEntry("w/unmounted.xmp", false, int64(len(payload)), time.Now().Truncate(time.Second), h.nextSyntheticInode())
+		ent.Mode = 0o644
+		ent.LocalOnly = true
+		if err := store.Insert(ent); err != nil {
+			t.Fatal(err)
+		}
+		e, err := spool.OpenWrite("w/unmounted.xmp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.WriteAt(payload, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Close(); err != nil {
+			t.Fatal(err)
+		}
+		drainOnce(t, d)
+
+		if row, _ := spool.Meta().Get(e.ID()); row == nil || row.DrainState != metadata.DrainDone {
+			t.Fatalf("hybrid direct publish with unmounted FUSE row = %+v, want done", row)
+		}
+		if got, ok := cl.fileBytes("w/unmounted.xmp"); !ok || !bytes.Equal(got, payload) {
+			t.Fatalf("door bytes ok=%v len=%d want=%d", ok, len(got), len(payload))
+		}
+		if ents, err := os.ReadDir(plain); err != nil || len(ents) != 0 {
+			t.Fatalf("unmounted plain dir was touched: ents=%v err=%v", ents, err)
+		}
+		if open := cl.openCount(); open != 0 {
+			t.Fatalf("leaked handles: %d", open)
+		}
+	})
+}
+
+type chunkedEOFReadFile struct {
+	data  []byte
+	calls []int
+}
+
+func (f *chunkedEOFReadFile) ReadAt(p []byte, off int64) (int, error) {
+	f.calls = append(f.calls, len(p))
+	if off >= int64(len(f.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.data[off:])
+	if off+int64(n) >= int64(len(f.data)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+func (f *chunkedEOFReadFile) Stat() (os.FileInfo, error) { return nil, nil }
+func (f *chunkedEOFReadFile) Close() error               { return nil }
+
+func TestPublishPathReaderAtVerifierChunkingAndEOF(t *testing.T) {
+	// > 4 MiB payload exercises chunked ReadAt AND exact-EOF (n == len(p), io.EOF) return.
+	payload := patternedPayload(streamVerifyReadChunk+123456, 23)
+	rf := &chunkedEOFReadFile{data: payload}
+	if err := (readerAtVerifier{f: rf}).verifyChunk(0, payload); err != nil {
+		t.Fatalf("verifyChunk failed on chunked exact-EOF reader: %v", err)
+	}
+	if len(rf.calls) != 2 || rf.calls[0] != streamVerifyReadChunk || rf.calls[1] != 123456 {
+		t.Fatalf("ReadAt chunk sizes = %v, want [%d 123456]", rf.calls, streamVerifyReadChunk)
+	}
+	// Truncated file (short read + EOF) must still fail.
+	short := &chunkedEOFReadFile{data: payload[:len(payload)-1]}
+	if err := (readerAtVerifier{f: short}).verifyChunk(0, payload); err == nil {
+		t.Fatal("verifyChunk accepted truncated read")
+	}
+	// Byte mismatch must fail.
+	bad := append([]byte(nil), payload...)
+	bad[streamVerifyReadChunk+7] ^= 0xff
+	if err := (readerAtVerifier{f: &chunkedEOFReadFile{data: bad}}).verifyChunk(0, payload); err == nil {
+		t.Fatal("verifyChunk accepted corrupted chunk")
+	}
+}
+
+func TestPublishPathCreateExclusiveResolvedRefPath(t *testing.T) {
+	f := newPubDirectFixture(t, "")
+	rt := f.drainer.nsRoute()
+	// "la" is a symlink to "a" in newMutClient().
+	wf, _, err := f.drainer.nsCreateExclusive(rt, "la/created.bin", 0o644)
+	if err != nil {
+		t.Fatalf("nsCreateExclusive via symlink parent: %v", err)
+	}
+	defer wf.Close()
+	ewf, ok := wf.(*engineWriteFile)
+	if !ok {
+		t.Fatalf("got %T, want *engineWriteFile", wf)
+	}
+	if ewf.ref.RelPath != "a/created.bin" {
+		t.Fatalf("ref.RelPath = %q, want resolved symlink-free %q", ewf.ref.RelPath, "a/created.bin")
+	}
 }

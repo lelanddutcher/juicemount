@@ -263,14 +263,11 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		return true
 	}
 	dev := uint64(pst.Dev) //nolint:unconvert // int32 on Darwin
-	if rt.active() && d.hasFUSEMount(rt) {
+	if rt.active() && d.hasFUSEMount(rt) && pin.FUSEIdentityOK() {
 		if fi, statErr := os.Stat(filepath.Join(d.fuseRoot, parentPath)); statErr == nil {
-			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-				dev = uint64(st.Dev)
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && pin.FUSEIdentityCheckDev(uint64(st.Dev)) == nil { //nolint:unconvert // int32 on Darwin
+				dev = uint64(st.Dev) //nolint:unconvert // int32 on Darwin
 			}
-		} else {
-			d.failTransient(row, statErr)
-			return true
 		}
 	}
 	if !rt.active() {
@@ -506,7 +503,7 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 	// through FUSE (keeping openPublished's negative-cache wait) even when the
 	// namespace route is active. Only a mount-less engine has no such handle.
 	openRt := rt
-	if d.hasFUSEMount(rt) {
+	if d.hasFUSEMount(rt) && (!rt.active() || pin.FUSEIdentityOK()) {
 		openRt = drainRoute{}
 	}
 	f, err := d.openPublished(openRt, dest)
@@ -537,7 +534,7 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		}
 	}
 	st, ok := ofi.Sys().(*syscall.Stat_t)
-	if isFile && rt.active() && dev == 0 && ok {
+	if rt.active() && ok && (isFile && dev == 0 || !isFile && st.Dev == 0) {
 		dev = uint64(st.Dev) //nolint:unconvert // int32 on Darwin
 	}
 	if !ok || uint64(st.Ino) != ino || uint64(st.Dev) != dev || !ofi.Mode().IsRegular() || ofi.Size() != row.Size { //nolint:unconvert // int32 on Darwin

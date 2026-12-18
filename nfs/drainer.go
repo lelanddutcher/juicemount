@@ -531,7 +531,7 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 		// at most 2 s; it is skipped when the mount check already fails.
 		d.dirInodes.close()
 		rt := d.nsRoute()
-		if rt.active() || pin.FUSEIdentityOK() {
+		if ok, _ := rt.canDrain(); ok {
 			released := make(chan struct{})
 			go func() {
 				defer close(released)
@@ -773,7 +773,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if pin.IsOffline() || (!rt.active() && !pin.FUSEIdentityOK()) || symlinkCheckNeeded || dirsRemaining {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -809,28 +809,23 @@ func (d *Drainer) dispatchLoop() {
 		// 2026-07-01 174GB stranded-writes incident. Park exactly like
 		// offline: the spool is the durable safe place; drains resume (with
 		// the reconnect requeue below) the moment the mount is real again.
-		if ok, reason := rt.active(), ""; !ok {
-			ok, reason = pin.FUSEIdentityState()
-			if !ok {
-				// Lever 1: flush before parking (see the offline branch).
-				d.flushBatch()
-				if !identityParked {
-					log.Printf("drainer: PARKED — FUSE identity gate failed (%s); writes stay in the spool until the mount is real", reason)
-					identityParked = true
-				}
-				d.noteIdentityPause(reason)
-				wasOffline = true
-				symlinkCheckNeeded = true
-				continue
+		if ok, reason := rt.canDrain(); !ok {
+			// Lever 1: flush before parking (see the offline branch).
+			d.flushBatch()
+			if !identityParked {
+				log.Printf("drainer: PARKED — FUSE identity gate failed (%s); writes stay in the spool until the mount is real", reason)
+				identityParked = true
 			}
+			d.noteIdentityPause(reason)
+			wasOffline = true
+			symlinkCheckNeeded = true
+			continue
 		}
 		if identityParked {
 			log.Printf("drainer: FUSE identity restored — resuming drains")
 			identityParked = false
 		}
-		if rt.active() || pin.FUSEIdentityOK() {
-			d.clearIdentityPause()
-		}
+		d.clearIdentityPause()
 		// RECONNECT edge: any rows that exhausted their retry budget before or
 		// during the offline window are stuck in `failed`. Requeue them now
 		// that the backend is reachable so no spooled photo is left undrained.
@@ -874,7 +869,7 @@ func (d *Drainer) dispatchLoop() {
 			// or fail-transient (treated as an offline pause, not a per-file
 			// failure — see failTransient).
 			rt := d.nsRoute()
-			if pin.IsOffline() || (!rt.active() && !pin.FUSEIdentityOK()) {
+			if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 				break
 			}
 			rows, err := d.listDispatchable(d.workers * 2)
@@ -889,7 +884,7 @@ func (d *Drainer) dispatchLoop() {
 			dispatched := 0
 			var laneFull *metadata.SpoolRow
 			for _, row := range rows {
-				if pin.IsOffline() || (!rt.active() && !pin.FUSEIdentityOK()) {
+				if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 					break
 				}
 				// A file waits for its pending folder (created above, or
@@ -957,12 +952,7 @@ func (d *Drainer) materializePendingSymlinks() bool {
 	// on the local disk exactly like a misdirected file drain. Rows persist,
 	// so skipping here just defers to the next reconnect edge.
 	rt := d.nsRoute() // once: with the engine no mount is written, so no mount gate
-	identity := func() (bool, string) {
-		if rt.we != nil {
-			return true, ""
-		}
-		return pin.FUSEIdentityState()
-	}
+	identity := rt.canDrain
 	if ok, reason := identity(); !ok {
 		log.Printf("drainer: skipping symlink materialization — FUSE identity gate failed (%s)", reason)
 		return true
@@ -1057,7 +1047,7 @@ func (d *Drainer) dispatchRow(row *metadata.SpoolRow) bool {
 }
 
 func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
-	if pin.IsOffline() || (!rt.active() && !pin.FUSEIdentityOK()) {
+	if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 		return true
 	}
 	// The inclusive list is valid only while no lease client is wired. Sample
@@ -1566,11 +1556,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	// into a plain-dir mountpoint "succeeds" onto the local disk and strands
 	// the bytes — refuse and pause instead (ErrFUSEIdentityGate routes to
 	// failTransient's infra-pause branch: requeue, no budget burn).
-	if !rt.active() {
-		if ok, reason := pin.FUSEIdentityState(); !ok {
-			d.failTransient(row, fmt.Errorf("%s: %w", reason, pin.ErrFUSEIdentityGate))
-			return
-		}
+	if ok, reason := rt.canDrain(); !ok {
+		d.failTransient(row, fmt.Errorf("%s: %w", reason, pin.ErrFUSEIdentityGate))
+		return
 	}
 
 	// H-8B: hold the project's lease before any backend write (the parent

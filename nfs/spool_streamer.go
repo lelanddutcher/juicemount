@@ -250,11 +250,9 @@ func (d *Drainer) sessionFor(e *SpoolEntry) *streamSession {
 		return nil
 	}
 	rt := d.nsRoute()
-	if !rt.active() {
-		if ok, reason := pin.FUSEIdentityState(); !ok {
-			jmlog.Warn("stream: skipping session — FUSE identity gate failed", "path", e.NFSPath(), "reason", reason)
-			return nil
-		}
+	if ok, reason := rt.canDrain(); !ok {
+		jmlog.Warn("stream: skipping session — drain route unavailable", "path", e.NFSPath(), "reason", reason)
+		return nil
 	}
 	realPath := filepath.Join(d.fuseRoot, e.NFSPath())
 	tempPath, err := streamTempPath(realPath, id)
