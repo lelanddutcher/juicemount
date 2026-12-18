@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 )
 
@@ -28,19 +29,27 @@ import (
 // streamSession is the per-entry state a streamed copy needs across ticks:
 // handles that must not be reopened per chunk, and the paths to publish to.
 type streamSession struct {
+	rt       drainRoute
 	entry    *SpoolEntry
-	src      *os.File // O_RDWR on the spool file — punching needs write access
-	dest     *os.File // the hidden sibling being written
-	verifyFD *os.File // separate read handle for the at-rest readback
+	src      *os.File       // O_RDWR on the spool file — punching needs write access
+	dest     drainWriteFile // the hidden sibling being written
+	verifyFD drainReadFile  // separate read handle for the at-rest readback
 	tempPath string
 	realPath string
 }
 
 func (ss *streamSession) close() {
-	for _, f := range []*os.File{ss.src, ss.dest, ss.verifyFD} {
-		if f != nil {
-			_ = f.Close()
-		}
+	if ss.src != nil {
+		_ = ss.src.Close()
+		ss.src = nil
+	}
+	if ss.dest != nil {
+		_ = ss.dest.Close()
+		ss.dest = nil
+	}
+	if ss.verifyFD != nil {
+		_ = ss.verifyFD.Close()
+		ss.verifyFD = nil
 	}
 }
 
@@ -151,7 +160,7 @@ func (d *Drainer) streamEntryOnce(e *SpoolEntry) {
 		return
 	}
 	moved, err := streamStep(e, ss.src, ss.dest, d.spool, spoolMetaDurability{meta: d.spool.Meta()},
-		destReadbackVerifier{f: ss.verifyFD})
+		readerAtVerifier{f: ss.verifyFD})
 	if err != nil {
 		// The advance failed with the spool prefix intact — that is the whole
 		// point of verifying before punching. Log and retry on the next tick
@@ -216,7 +225,7 @@ func (d *Drainer) finishStreamSession(e *SpoolEntry, ss *streamSession) {
 			return
 		}
 	}
-	if err := finishStream(e, ss.tempPath, ss.realPath); err != nil {
+	if err := d.finishStreamRoute(ss.rt, e, ss.tempPath, ss.realPath); err != nil {
 		jmlog.Warn("stream: publish failed; the partial remains for the boot sweep",
 			"path", e.NFSPath(), "error", err.Error())
 		return
@@ -240,13 +249,25 @@ func (d *Drainer) sessionFor(e *SpoolEntry) *streamSession {
 	if d.spool.pendingAncestor(e.NFSPath()) {
 		return nil
 	}
+	rt := d.nsRoute()
+	if rt.active() {
+		// Streamed punching redirects below-punch reads (spool_readfile.go)
+		// and below-punch writes (spool.go) via raw os.Open/os.OpenFile on
+		// e.streamDest. Keep streaming FUSE-only until those two paths route
+		// through the engine; the whole-file drainer handles engine routes.
+		return nil
+	}
+	if ok, reason := rt.canDrain(); !ok {
+		jmlog.Warn("stream: skipping session — drain route unavailable", "path", e.NFSPath(), "reason", reason)
+		return nil
+	}
 	realPath := filepath.Join(d.fuseRoot, e.NFSPath())
 	tempPath, err := streamTempPath(realPath, id)
 	if err != nil {
 		jmlog.Warn("stream: cannot derive temp path", "path", e.NFSPath(), "error", err.Error())
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(realPath), 0o755); err != nil {
+	if err := d.nsMkdirAll(rt, dirRelFromNFSPath(e.NFSPath()), 0o755); err != nil {
 		jmlog.Warn("stream: mkdir dest parent", "path", e.NFSPath(), "error", err.Error())
 		return nil
 	}
@@ -257,22 +278,30 @@ func (d *Drainer) sessionFor(e *SpoolEntry) *streamSession {
 		jmlog.Warn("stream: open spool rw", "path", e.NFSPath(), "error", err.Error())
 		return nil
 	}
-	dest, err := os.OpenFile(tempPath, os.O_RDWR|os.O_CREATE, 0o644)
+	dest, _, err := d.nsCreateOrOpenWrite(rt, tempPath, 0o644)
 	if err != nil {
-		src.Close()
+		_ = src.Close()
 		jmlog.Warn("stream: create partial", "path", tempPath, "error", err.Error())
 		return nil
 	}
-	verifyFD, err := os.Open(tempPath)
+	if osf, isOS := dest.(*os.File); isOS {
+		if err := pin.FUSEIdentityCheckFD(osf.Fd()); err != nil {
+			_ = src.Close()
+			_ = dest.Close()
+			jmlog.Warn("stream: partial failed FUSE identity gate", "path", tempPath, "error", err.Error())
+			return nil
+		}
+	}
+	verifyFD, err := d.nsOpenRead(rt, tempPath)
 	if err != nil {
-		src.Close()
-		dest.Close()
+		_ = src.Close()
+		_ = dest.Close()
 		jmlog.Warn("stream: open partial for verify", "path", tempPath, "error", err.Error())
 		return nil
 	}
 
 	ss := &streamSession{
-		entry: e, src: src, dest: dest, verifyFD: verifyFD,
+		rt: rt, entry: e, src: src, dest: dest, verifyFD: verifyFD,
 		tempPath: tempPath, realPath: realPath,
 	}
 	d.streamer.sessions[id] = ss

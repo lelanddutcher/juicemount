@@ -531,7 +531,7 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 		// at most 2 s; it is skipped when the mount check already fails.
 		d.dirInodes.close()
 		rt := d.nsRoute()
-		if rt.active() || pin.FUSEIdentityOK() {
+		if ok, _ := rt.canDrain(); ok {
 			released := make(chan struct{})
 			go func() {
 				defer close(released)
@@ -773,7 +773,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if pin.IsOffline() || (!rt.active() && !pin.FUSEIdentityOK()) || symlinkCheckNeeded || dirsRemaining {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -809,28 +809,23 @@ func (d *Drainer) dispatchLoop() {
 		// 2026-07-01 174GB stranded-writes incident. Park exactly like
 		// offline: the spool is the durable safe place; drains resume (with
 		// the reconnect requeue below) the moment the mount is real again.
-		if ok, reason := rt.active(), ""; !ok {
-			ok, reason = pin.FUSEIdentityState()
-			if !ok {
-				// Lever 1: flush before parking (see the offline branch).
-				d.flushBatch()
-				if !identityParked {
-					log.Printf("drainer: PARKED — FUSE identity gate failed (%s); writes stay in the spool until the mount is real", reason)
-					identityParked = true
-				}
-				d.noteIdentityPause(reason)
-				wasOffline = true
-				symlinkCheckNeeded = true
-				continue
+		if ok, reason := rt.canDrain(); !ok {
+			// Lever 1: flush before parking (see the offline branch).
+			d.flushBatch()
+			if !identityParked {
+				log.Printf("drainer: PARKED — FUSE identity gate failed (%s); writes stay in the spool until the mount is real", reason)
+				identityParked = true
 			}
+			d.noteIdentityPause(reason)
+			wasOffline = true
+			symlinkCheckNeeded = true
+			continue
 		}
 		if identityParked {
 			log.Printf("drainer: FUSE identity restored — resuming drains")
 			identityParked = false
 		}
-		if pin.FUSEIdentityOK() {
-			d.clearIdentityPause()
-		}
+		d.clearIdentityPause()
 		// RECONNECT edge: any rows that exhausted their retry budget before or
 		// during the offline window are stuck in `failed`. Requeue them now
 		// that the backend is reachable so no spooled photo is left undrained.
@@ -873,10 +868,8 @@ func (d *Drainer) dispatchLoop() {
 			// the outer loop re-evaluates and parks. In-flight workers finish
 			// or fail-transient (treated as an offline pause, not a per-file
 			// failure — see failTransient).
-			// File publication still uses the FUSE-backed stage/in-place
-			// publisher in this slice. Keep its identity gate even when the
-			// namespace route is active; PR 0c-2b-2 routes those handles.
-			if pin.IsOffline() || !pin.FUSEIdentityOK() {
+			rt := d.nsRoute()
+			if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 				break
 			}
 			rows, err := d.listDispatchable(d.workers * 2)
@@ -891,7 +884,7 @@ func (d *Drainer) dispatchLoop() {
 			dispatched := 0
 			var laneFull *metadata.SpoolRow
 			for _, row := range rows {
-				if pin.IsOffline() || !pin.FUSEIdentityOK() {
+				if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 					break
 				}
 				// A file waits for its pending folder (created above, or
@@ -907,7 +900,7 @@ func (d *Drainer) dispatchLoop() {
 					}
 					continue
 				}
-				if !d.dispatchRow(row) {
+				if !d.dispatchRowRoute(rt, row) {
 					return // stop signal received
 				}
 				dispatched++
@@ -915,7 +908,7 @@ func (d *Drainer) dispatchLoop() {
 			if dispatched == 0 && laneFull != nil {
 				// Every listed row's lane is full: wait for a slot on the
 				// oldest, as before.
-				if !d.dispatchRow(laneFull) {
+				if !d.dispatchRowRoute(rt, laneFull) {
 					return
 				}
 				dispatched++
@@ -959,12 +952,7 @@ func (d *Drainer) materializePendingSymlinks() bool {
 	// on the local disk exactly like a misdirected file drain. Rows persist,
 	// so skipping here just defers to the next reconnect edge.
 	rt := d.nsRoute() // once: with the engine no mount is written, so no mount gate
-	identity := func() (bool, string) {
-		if rt.we != nil {
-			return true, ""
-		}
-		return pin.FUSEIdentityState()
-	}
+	identity := rt.canDrain
 	if ok, reason := identity(); !ok {
 		log.Printf("drainer: skipping symlink materialization — FUSE identity gate failed (%s)", reason)
 		return true
@@ -1055,9 +1043,11 @@ func (d *Drainer) materializePendingSymlinks() bool {
 // send unblocking and the goroutine actually executing Add. Stop would
 // then return prematurely with workers still mid-drain.
 func (d *Drainer) dispatchRow(row *metadata.SpoolRow) bool {
-	// The staged and in-place file publisher still writes through FUSE. Do not
-	// claim a file on an engine-only mount until PR 0c-2b-2 routes that path.
-	if pin.IsOffline() || !pin.FUSEIdentityOK() {
+	return d.dispatchRowRoute(d.nsRoute(), row)
+}
+
+func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
+	if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 		return true
 	}
 	// The inclusive list is valid only while no lease client is wired. Sample
@@ -1153,7 +1143,7 @@ func (d *Drainer) dispatchRow(row *metadata.SpoolRow) bool {
 		}
 		d.metrics.InFlight.Add(1)
 		defer d.metrics.InFlight.Add(-1)
-		d.drainOneWithWait(r, laneWait)
+		d.drainOneWithWaitRoute(rt, r, laneWait)
 	}(row)
 	return true
 }
@@ -1525,9 +1515,13 @@ func (d *Drainer) acquireDrainFUSESlotFor(small bool) (release func(), ok bool) 
 // rather than changing drainOne's signature because drainOne is called directly
 // from tests and from the recovery path, where there is no lane wait.
 func (d *Drainer) drainOneWithWait(row *metadata.SpoolRow, laneWait time.Duration) {
+	d.drainOneWithWaitRoute(d.nsRoute(), row, laneWait)
+}
+
+func (d *Drainer) drainOneWithWaitRoute(rt drainRoute, row *metadata.SpoolRow, laneWait time.Duration) {
 	pendingLaneWait.Store(row.ID, laneWait)
 	defer pendingLaneWait.Delete(row.ID)
-	d.drainOne(row)
+	d.drainOneRoute(rt, row)
 }
 
 // pendingLaneWait carries the lane wait from dispatchRow to drainOne for the
@@ -1535,7 +1529,10 @@ func (d *Drainer) drainOneWithWait(row *metadata.SpoolRow, laneWait time.Duratio
 var pendingLaneWait sync.Map
 
 func (d *Drainer) drainOne(row *metadata.SpoolRow) {
-	rt := d.nsRoute()
+	d.drainOneRoute(d.nsRoute(), row)
+}
+
+func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if d.onDrainCommit == nil && (d.batch == nil || d.onBatchDrainComplete == nil) {
 		d.holdCompletion(row, errors.New("exact-size completion hook not wired"))
 		return
@@ -1559,7 +1556,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// into a plain-dir mountpoint "succeeds" onto the local disk and strands
 	// the bytes — refuse and pause instead (ErrFUSEIdentityGate routes to
 	// failTransient's infra-pause branch: requeue, no budget burn).
-	if ok, reason := pin.FUSEIdentityState(); !ok {
+	if ok, reason := rt.canDrain(); !ok {
 		d.failTransient(row, fmt.Errorf("%s: %w", reason, pin.ErrFUSEIdentityGate))
 		return
 	}
@@ -1583,7 +1580,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 		return
 	}
 	dest := filepath.Join(d.fuseRoot, row.NFSPath)
-	if err := d.nsMkdirAll(rt, filepath.Dir(row.NFSPath), 0o755); err != nil {
+	if err := d.nsMkdirAll(rt, dirRelFromNFSPath(row.NFSPath), 0o755); err != nil {
 		d.failTransient(row, fmt.Errorf("mkdir parent: %w", err))
 		return
 	}
@@ -1645,7 +1642,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// H-8: an existing destination is rewritten in place (inode kept); a new
 	// name is copied to a private O_EXCL stage. The decision, the claim
 	// recheck and the in-place open run under the namespace lease.
-	tgt, ok := d.openDrainTarget(row, dest, lease, spoolMtime)
+	tgt, ok := d.openDrainTargetRoute(rt, row, dest, lease, spoolMtime)
 	if !ok {
 		return
 	}
@@ -1674,7 +1671,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 			return
 		}
 		instance, _ := d.instanceID()
-		stage, err := createDrainStage(dest, instance, row.ID)
+		stage, err := d.createDrainStageRoute(rt, dest, instance, row.ID)
 		if err != nil {
 			d.failTransient(row, fmt.Errorf("create drain stage: %w", err))
 			return
@@ -1682,6 +1679,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 		tgt = &drainTarget{f: stage.f, path: stage.path, stage: stage}
 	}
 	dst := tgt.f
+	osf, isOS := dst.(*os.File)
 	// Review fix (phase-1 adversarial review, HIGH — the TOCTOU that would
 	// have reopened the 174GB incident): the path-based identity gate above
 	// reads a ≤2s-stale cache, so a mount torn down moments before Create
@@ -1690,21 +1688,24 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// same local bytes and "succeeds". The fd's filesystem binding is
 	// immutable, so checking the OPEN fd is race-free regardless of what
 	// mounts or unmounts afterwards.
-	if err := pin.FUSEIdentityCheckFD(dst.Fd()); err != nil {
-		dst.Close()
-		tgt.abandon()
-		d.failTransient(row, err)
-		return
+	if isOS {
+		if err := pin.FUSEIdentityCheckFD(osf.Fd()); err != nil {
+			_ = dst.Close()
+			tgt.abandon()
+			d.failTransient(row, err)
+			return
+		}
 	}
 	// Capture where dest actually lives for the pre-completion device check.
 	// syscall.Stat_t.Dev is int32 on Darwin and uint64 on Linux. Normalize it
 	// here so the same source builds on both the desktop and server targets.
-	var destDev uint64
+	var destDev, destIno uint64
 	destDevValid := false
 	var destIdentity string
 	if fi, err := dst.Stat(); err == nil {
 		if sys, ok := fi.Sys().(*syscall.Stat_t); ok {
 			destDev = uint64(sys.Dev)
+			destIno = uint64(sys.Ino)
 			destDevValid = true
 			destIdentity = fmt.Sprintf("%d:%d", uint64(sys.Dev), sys.Ino)
 		}
@@ -1722,7 +1723,11 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// actual FUSE fsync boundary. With JuiceFS --writeback disabled, successful
 	// fsync still means the checkpoint reached the backend; the spool copy is
 	// retained until all checkpoints, verification, close, and row commit pass.
-	copyResult, copyErr := copyWithDurableCheckpoints(fuseDurableFile{File: dst}, src, syncInterval, buf)
+	var copyDst durableSyncWriter = dst
+	if isOS {
+		copyDst = fuseDurableFile{File: osf}
+	}
+	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
 	ph.mark_(&ph.copy)
 	// copyWithDurableCheckpoints includes every destination Sync. With JuiceFS
@@ -1743,13 +1748,17 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	}
 	// Keep a capability for the original destination across Close and both
 	// completion modes. The original Close remains a separate qualification.
-	dupFD, dupErr := syscall.Dup(int(dst.Fd()))
-	if dupErr == nil {
-		syscall.CloseOnExec(dupFD)
+	var dupFD int
+	var dupErr error
+	if isOS {
+		dupFD, dupErr = syscall.Dup(int(osf.Fd()))
+		if dupErr == nil {
+			syscall.CloseOnExec(dupFD)
+		}
 	}
 	closeErr := dst.Close()
 	var retainedDst *os.File
-	if dupErr == nil {
+	if isOS && dupErr == nil {
 		retainedDst = os.NewFile(uintptr(dupFD), dest)
 		defer func() {
 			if retainedDst != nil {
@@ -1768,7 +1777,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 		d.failTransient(row, fmt.Errorf("close fuse fd: %w", closeErr))
 		return
 	}
-	if dupErr != nil {
+	if isOS && dupErr != nil {
 		tgt.abandon()
 		d.failTransient(row, fmt.Errorf("retain fuse fd: %w", dupErr))
 		return
@@ -1810,7 +1819,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// file). The len>0 guard remains only as defense for a finalize-time disk
 	// hash that failed to compute.
 	if d.atRestVerify && len(row.SHA256) > 0 {
-		atRestSHA, _, hashErr := hashSpoolFile(tgt.path)
+		atRestSHA, _, hashErr := d.nsHashFile(rt, tgt.path)
 		if hashErr != nil {
 			// Could not re-read what we just wrote. Treat as transient.
 			tgt.abandon()
@@ -1845,7 +1854,7 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// mount does not have them: requeue instead of completing. os.Stat on a
 	// healthy mount is cheap; on a wedged one it can block — same hazard
 	// class as the at-rest re-read above (drainer worker, not the hot path).
-	if destDevValid {
+	if isOS && destDevValid {
 		if fi, statErr := os.Stat(d.fuseRoot); statErr == nil {
 			if sys, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(sys.Dev) != destDev {
 				tgt.abandon()
@@ -1924,32 +1933,33 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	// H-8B: the destination holds a file this save did not expect. Publish
 	// the verified bytes beside it; the original is never touched.
 	if tgt.stage != nil && tgt.conflict != "" {
-		d.publishConflictCopy(row, tgt.stage, dest, tgt.conflict)
+		d.publishConflictCopy(rt, row, tgt.stage, dest, tgt.conflict)
 		return
 	}
 	// H-8: a new name is published by one no-replace rename under the
 	// namespace lease, after rechecking that the row was not canceled.
-	if tgt.stage != nil && !d.installNewName(row, tgt.stage, dest, tainted) {
+	if tgt.stage != nil && !d.installNewName(rt, row, tgt.stage, dest, tainted) {
 		return
 	}
 
-	// Lever 1 (JM_DRAIN_BATCH_INSERT): hand the fully-copied+verified drain to
-	// the write-coalescer instead of committing its (UpdateSize + MarkDone) pair
-	// inline. The coalescer batches many files' metadata writes into one SQLite
-	// transaction, cutting fsync/syscall volume under a write storm. Correctness
-	// is unchanged: BatchDrainComplete commits the size publish BEFORE the
-	// mark-done per file (task #65), and the post-commit eviction cleanup runs
-	// only after that tx commits — so this file's size is durable before its
-	// spool shadow is evicted, exactly as the per-file path guarantees below.
+	var engFD drainEffectFile
+	if !isOS {
+		var err error
+		if engFD, err = d.newEngineEffectFile(rt, dest, destIno, nil); err != nil {
+			d.failTransient(row, fmt.Errorf("dest rel: %w", err))
+			return
+		}
+	}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity}
 	if d.batch != nil {
-		d.batch.enqueue(pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, sidecarBody: sidecarBody, backingIdentity: destIdentity})
+		d.batch.enqueue(pd)
 		retainedDst = nil
 		ph.mark_(&ph.mark)
 		ph.report(row.NFSPath, row.Size)
 		return
 	}
 
-	d.completeInline(pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, sidecarBody: sidecarBody, backingIdentity: destIdentity})
+	d.completeInline(pd)
 	retainedDst = nil
 	ph.mark_(&ph.mark)
 	ph.report(row.NFSPath, row.Size)

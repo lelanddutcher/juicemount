@@ -253,9 +253,13 @@ func TestWritePathRoutesOnCaps(t *testing.T) {
 	f.cl.mu.Lock()
 	f.cl.writes = false
 	f.cl.mu.Unlock()
-	if me, we := f.h.writeRoute(); me != nil || we != nil {
-		t.Fatal("a helper without write RPC must keep the mount")
+	if me, we := f.h.writeRoute(); me == nil || we == nil {
+		t.Fatal("DirectEngine without write RPC must stay routed so it fails closed instead of touching local disk")
 	}
+	if err := f.h.fsMkdirAll("no-disk-leak", 0o755); !errors.Is(err, syscall.ENOSYS) {
+		t.Fatalf("DirectEngine fsMkdirAll without write RPC = %v, want ENOSYS", err)
+	}
+	noFUSEOnDisk(t)
 	var nilH *JuiceMountHandler
 	if me, we := nilH.writeRoute(); me != nil || we != nil {
 		t.Fatal("a nil handler routes nothing")
@@ -272,10 +276,18 @@ func TestWritePathRoutesOnCaps(t *testing.T) {
 		"writes, no meta": {WithWritesOverDoor(true)},
 		"writes and meta": {WithMetaOverDoor(true), WithWritesOverDoor(true)},
 	} {
-		h, _, _ := newHybridWriteFixture(t, opts...)
+		h, cl, _ := newHybridWriteFixture(t, opts...)
 		me, we := h.writeRoute()
 		if want := name == "writes and meta"; (me != nil && we != nil) != want {
 			t.Fatalf("%s: routed = %v, want %v", name, me != nil && we != nil, want)
+		}
+		if name == "writes and meta" {
+			cl.mu.Lock()
+			cl.writes = false
+			cl.mu.Unlock()
+			if me, we := h.writeRoute(); me != nil || we != nil {
+				t.Fatal("HybridEngine without write RPC must keep the mount")
+			}
 		}
 	}
 }

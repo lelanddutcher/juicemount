@@ -3,6 +3,8 @@ package nfs
 import (
 	"fmt"
 	"os"
+
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 )
 
 // PUBLISHING AND ABANDONING A STREAMED COPY.
@@ -30,13 +32,23 @@ import (
 // the same proven recovery the drain-evict race (GAP A) already uses. A
 // retryable blip is an acceptable price; a lock around a slow syscall is not.
 func finishStream(entry *SpoolEntry, tempPath, realPath string) error {
+	return (*Drainer)(nil).finishStreamRoute(drainRoute{}, entry, tempPath, realPath)
+}
+
+func (d *Drainer) finishStreamRoute(rt drainRoute, entry *SpoolEntry, tempPath, realPath string) error {
 	if entry == nil || tempPath == "" || realPath == "" {
 		return fmt.Errorf("stream finish: missing entry or paths")
 	}
 	// Rename publishes. Everything below punchedEnd is already fsynced by
 	// advanceStream, so there is nothing further to force here — a second fsync
 	// would be a slow no-op on a link we are trying not to spend.
-	if err := renameStreamNoReplace(tempPath, realPath); err != nil {
+	var err error
+	if rt.active() && d != nil {
+		err = d.nsRename(rt, tempPath, realPath, wire.RenameFlagNoReplace)
+	} else {
+		err = renameStreamNoReplace(tempPath, realPath)
+	}
+	if err != nil {
 		return fmt.Errorf("stream finish: rename %q -> %q: %w", tempPath, realPath, err)
 	}
 	// Re-point the read shadow at the real file rather than clearing it. Clearing
@@ -63,11 +75,15 @@ func finishStream(entry *SpoolEntry, tempPath, realPath string) error {
 // re-arm the exact "resume from a holey file" hazard the punched_end column
 // exists to prevent.
 func rollbackStream(entry *SpoolEntry, tempPath string) error {
+	return (*Drainer)(nil).rollbackStreamRoute(drainRoute{}, entry, tempPath)
+}
+
+func (d *Drainer) rollbackStreamRoute(rt drainRoute, entry *SpoolEntry, tempPath string) error {
 	if entry == nil {
 		return nil
 	}
 	if tempPath != "" {
-		if err := os.Remove(tempPath); err != nil && !os.IsNotExist(err) {
+		if err := d.nsUnlink(rt, tempPath); err != nil && !os.IsNotExist(err) {
 			// Report it, but still clear the pointer: a partial we could not
 			// delete is the boot sweep's problem, and leaving streamDest set
 			// would route reads at a file we are abandoning.

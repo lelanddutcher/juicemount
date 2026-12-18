@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 )
 
 // Engine-direct step 5 (Issue #120): the handler's namespace and attribute
@@ -34,10 +35,22 @@ import (
 // second look that could land on the mount.
 func (h *JuiceMountHandler) writeRoute() (MetaEngine, WriteEngine) {
 	me := h.metaRoute()
-	if me == nil || !h.engine.Caps().SupportsWriteRPC {
+	if me == nil {
 		return nil, nil
 	}
-	if we, ok := h.engine.(WriteEngine); ok {
+	we, ok := h.engine.(WriteEngine)
+	if !ok {
+		return nil, nil
+	}
+	caps := h.engine.Caps()
+	if caps.SupportsWriteRPC {
+		return me, we
+	}
+	switch h.engine.(type) {
+	case *FUSEEngine, *HybridEngine:
+		return nil, nil
+	}
+	if !caps.UsesFUSE {
 		return me, we
 	}
 	return nil, nil
@@ -255,6 +268,20 @@ type drainRoute struct {
 }
 
 func (r drainRoute) active() bool { return r.me != nil && r.we != nil }
+
+func (r drainRoute) ready() bool {
+	return r.active() && r.eng != nil && r.eng.Caps().SupportsWriteRPC
+}
+
+func (r drainRoute) canDrain() (bool, string) {
+	if r.active() {
+		if r.ready() {
+			return true, ""
+		}
+		return false, "engine helper write RPC unavailable"
+	}
+	return pin.FUSEIdentityState()
+}
 
 func (d *Drainer) nsRoute() drainRoute {
 	me, we := d.ns.writeRoute() // a nil handler routes nothing

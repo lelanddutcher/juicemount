@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -20,7 +21,7 @@ type drainReadFile interface {
 type engineDrainReadFile struct{ h ReadHandle }
 
 func (f *engineDrainReadFile) ReadAt(p []byte, off int64) (int, error) {
-	ctx, cancel := writeCtx()
+	ctx, cancel := context.WithTimeout(context.Background(), max(doorWriteCloseTimeout, mutationOpTimeout()))
 	defer cancel()
 	return f.h.ReadAt(ctx, p, off)
 }
@@ -130,6 +131,9 @@ func (d *Drainer) underRoot(name string) (string, bool) {
 }
 
 func (d *Drainer) backendPath(name string) string {
+	if d == nil {
+		return name
+	}
 	if _, under := d.underRoot(name); d.fuseRoot == "" || filepath.IsAbs(name) || under {
 		return name
 	}
