@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -144,6 +145,25 @@ func (f *engineEffectFile) Close() error {
 	return rf.Close()
 }
 
+func backingIdentityMatches(gotDev, gotIno uint64, want string) bool {
+	if fmt.Sprintf("%d:%d", gotDev, gotIno) == want {
+		return true
+	}
+	if gotIno == 0 {
+		return false
+	}
+	i := strings.IndexByte(want, ':')
+	if i <= 0 || i+1 >= len(want) {
+		return false
+	}
+	wantDev, err1 := strconv.ParseUint(want[:i], 10, 64)
+	wantIno, err2 := strconv.ParseUint(want[i+1:], 10, 64)
+	if err1 != nil || err2 != nil || wantIno == 0 || wantIno != gotIno {
+		return false
+	}
+	return gotDev == 0 || wantDev == 0
+}
+
 func (h *JuiceMountHandler) applyEngineDrainEffects(item metadata.DrainCommitItem, receipt metadata.DrainCommitResult, ef drainEffectFile, body []byte) error {
 	if ef == nil || h == nil || h.store == nil {
 		return metadata.ErrMirrorConflict
@@ -155,7 +175,7 @@ func (h *JuiceMountHandler) applyEngineDrainEffects(item metadata.DrainCommitIte
 	if err != nil || !owned.Mode().IsRegular() || owned.Size() != item.Size {
 		return metadata.ErrMirrorConflict
 	}
-	if st, ok := owned.Sys().(*syscall.Stat_t); !ok || fmt.Sprintf("%d:%d", uint64(st.Dev), st.Ino) != receipt.BackingIdentity { //nolint:unconvert // int32 on Darwin
+	if st, ok := owned.Sys().(*syscall.Stat_t); !ok || !backingIdentityMatches(uint64(st.Dev), st.Ino, receipt.BackingIdentity) { //nolint:unconvert // int32 on Darwin
 		return metadata.ErrMirrorConflict
 	}
 	obsSidecar, obsMemBuf := h.sidecar.captureEntry(item.NFSPath), h.memBuf.captureEntry(item.NFSPath)

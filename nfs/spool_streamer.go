@@ -250,6 +250,13 @@ func (d *Drainer) sessionFor(e *SpoolEntry) *streamSession {
 		return nil
 	}
 	rt := d.nsRoute()
+	if rt.active() {
+		// Streamed punching redirects below-punch reads (spool_readfile.go)
+		// and below-punch writes (spool.go) via raw os.Open/os.OpenFile on
+		// e.streamDest. Keep streaming FUSE-only until those two paths route
+		// through the engine; the whole-file drainer handles engine routes.
+		return nil
+	}
 	if ok, reason := rt.canDrain(); !ok {
 		jmlog.Warn("stream: skipping session — drain route unavailable", "path", e.NFSPath(), "reason", reason)
 		return nil

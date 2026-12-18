@@ -915,7 +915,9 @@ func TestPublishPathDirectStreamerAndStreamFinish(t *testing.T) {
 			f.drainer.streamer = &streamer{sessions: map[int64]*streamSession{}}
 			t.Cleanup(f.drainer.closeAllStreamSessions)
 
-			// 1. Stream a nested file and a root-level file through streamEntryOnce + finishStreamSession.
+			// 1. On an active engine route, sessionFor keeps streaming FUSE-only so
+			// below-punch reads/rewrites never hit raw os.* on FuseRoot or CWD;
+			// the whole-file drainer publishes the file cleanly instead.
 			total := int64(2<<20) + 12345
 			for _, nfsPath := range []string{"stream_root.mov", "sub/stream_nested.mov"} {
 				payload := patternedPayload(int(total), 11)
@@ -926,20 +928,40 @@ func TestPublishPathDirectStreamerAndStreamFinish(t *testing.T) {
 				if _, err := e.WriteAt(payload, 0); err != nil {
 					t.Fatal(err)
 				}
-				// Advance while still writing.
 				f.drainer.streamEntryOnce(e)
-				if e.PunchedEnd() <= 0 {
-					t.Fatalf("%s: expected punched bytes during stream, got %d", nfsPath, e.PunchedEnd())
+				if e.PunchedEnd() != 0 {
+					t.Fatalf("%s: streamer unexpectedly punched %d bytes on engine route", nfsPath, e.PunchedEnd())
 				}
-				// Finalize and finish session.
+				e.mu.RLock()
+				gotDest := e.streamDest
+				e.mu.RUnlock()
+				if gotDest != "" {
+					t.Fatalf("%s: streamer unexpectedly set streamDest=%q on engine route", nfsPath, gotDest)
+				}
+				// Head read and head rewrite must succeed without touching FuseRoot/CWD.
+				rf := &spoolReadFile{name: nfsPath, entry: e}
+				head := make([]byte, 16)
+				if _, err := rf.ReadAt(head, 0); err != nil {
+					rf.Close()
+					t.Fatalf("%s: head read failed: %v", nfsPath, err)
+				}
+				rf.Close()
+				if !bytes.Equal(head, payload[:16]) {
+					t.Fatalf("%s: head read mismatch", nfsPath)
+				}
+				newHead := []byte("REWRITTEN-HEADER")
+				if _, err := e.WriteAt(newHead, 0); err != nil {
+					t.Fatalf("%s: head rewrite failed: %v", nfsPath, err)
+				}
+				copy(payload[:len(newHead)], newHead)
 				if err := e.Close(); err != nil {
 					t.Fatal(err)
 				}
-				f.drainer.streamEntryOnce(e)
+				drainAllOnce(t, f.drainer, 1)
 
 				got, ok := f.cl.fileBytes(nfsPath)
 				if !ok || !bytes.Equal(got, payload) {
-					t.Fatalf("%s: streamed bytes ok=%v len=%d want=%d", nfsPath, ok, len(got), len(payload))
+					t.Fatalf("%s: published bytes ok=%v len=%d want=%d", nfsPath, ok, len(got), len(payload))
 				}
 				if open := f.cl.openCount(); open != 0 {
 					t.Fatalf("%s: leaked handles: %d", nfsPath, open)
@@ -1620,5 +1642,68 @@ func TestPublishPathStageZeroInoRefusesMatch(t *testing.T) {
 	stage.discard()
 	if _, err := f.drainer.nsStat(rt, "f", false); err != nil {
 		t.Fatalf("stage.discard with ino == 0 removed file: %v", err)
+	}
+}
+
+func TestPublishPathHybridDoorFlapBackingIdentityAndOlderRow(t *testing.T) {
+	// backingIdentityMatches reconciles door Dev 0 against FUSE Dev across a door flap.
+	if !backingIdentityMatches(2049, 42, "0:42") {
+		t.Fatal("expected FUSE dev to match door dev 0 on same inode")
+	}
+	if !backingIdentityMatches(0, 42, "2049:42") {
+		t.Fatal("expected door dev 0 to match FUSE dev on same inode")
+	}
+	if backingIdentityMatches(2049, 42, "2050:42") {
+		t.Fatal("different non-zero devs must not match")
+	}
+	if backingIdentityMatches(0, 42, "0:43") {
+		t.Fatal("different inodes must not match")
+	}
+	if backingIdentityMatches(0, 0, "2049:0") || backingIdentityMatches(2049, 0, "0:0") {
+		t.Fatal("zero inode must never match")
+	}
+
+	// olderRowInstalledDestRoute recognizes an older row installed over the door
+	// (dev 0) even after the door drops and the newer row stats via FUSE (!rt.active()).
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "w"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(root, "w/flap.xmp")
+	if err := os.WriteFile(dest, []byte("older"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := fi.Sys().(*syscall.Stat_t)
+
+	door := &hDoor{}
+	he := newHybridEngine(NewFUSEEngine(root), door, WithMetaOverDoor(true), WithWritesOverDoor(true))
+	t.Cleanup(func() { _ = he.Close() })
+	store := newMetaPathStore(t)
+	h := NewHandler(store, root, WithEngine(he))
+	t.Cleanup(func() { h.StopHandler() })
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(store.DB()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDrainer(spool, DrainerConfig{FuseRoot: root, Workers: 1, Engine: he})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetSpool(spool, d)
+	if d.nsRoute().active() {
+		t.Fatal("expected inactive route with door down")
+	}
+	older := writeSpoolEntry(t, spool, "w/flap.xmp", []byte("older"))
+	newerRow := &metadata.SpoolRow{ID: older.ID() + 1, NFSPath: "w/flap.xmp"}
+	d.recordInstalledIdentity(older.ID(), 0, uint64(st.Ino))
+	if !d.olderRowInstalledDestRoute(d.nsRoute(), newerRow, dest, false) {
+		t.Fatal("olderRowInstalledDestRoute failed to match door dev 0 after door drop to FUSE")
 	}
 }

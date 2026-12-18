@@ -346,7 +346,7 @@ func (s *drainStage) discard() {
 	if !ok || s.ino == 0 {
 		return
 	}
-	devMatch := uint64(sys.Dev) == s.dev || (s.rt.active() && (s.dev == 0 || sys.Dev == 0)) //nolint:unconvert // int32 on Darwin
+	devMatch := uint64(sys.Dev) == s.dev || s.dev == 0 || sys.Dev == 0 //nolint:unconvert // int32 on Darwin
 	if !devMatch || uint64(sys.Ino) != s.ino {
 		return
 	}
@@ -1154,8 +1154,8 @@ func (d *Drainer) olderRowInstalledDestRoute(rt drainRoute, row *metadata.SpoolR
 		default:
 			continue
 		}
-		if v, ok := d.installed[r.ID]; ok && v.ino == uint64(sys.Ino) &&
-			(v.dev == uint64(sys.Dev) || (rt.active() && (v.dev == 0 || sys.Dev == 0))) { //nolint:unconvert // int32 on Darwin
+		if v, ok := d.installed[r.ID]; ok && v.ino != 0 && v.ino == uint64(sys.Ino) &&
+			(v.dev == uint64(sys.Dev) || v.dev == 0 || sys.Dev == 0) { //nolint:unconvert // int32 on Darwin
 			return true
 		}
 	}
@@ -1183,7 +1183,7 @@ func (d *Drainer) restoreUnlandedClaim(rt drainRoute, row *metadata.SpoolRow, st
 	if err != nil {
 		return
 	}
-	devMatch := uint64(st.Dev) == stage.dev || (rt.active() && (stage.dev == 0 || st.Dev == 0)) //nolint:unconvert // int32 on Darwin
+	devMatch := uint64(st.Dev) == stage.dev || stage.dev == 0 || st.Dev == 0 //nolint:unconvert // int32 on Darwin
 	if uint64(st.Ino) != stage.ino || !devMatch {
 		return
 	}
@@ -1200,7 +1200,7 @@ func stageAtName(stage *drainStage, dest string) bool {
 	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return false
 	}
-	return uint64(st.Ino) == stage.ino && (uint64(st.Dev) == stage.dev || (stage.rt.active() && (stage.dev == 0 || st.Dev == 0))) //nolint:unconvert // int32 on Darwin
+	return uint64(st.Ino) == stage.ino && (uint64(st.Dev) == stage.dev || stage.dev == 0 || st.Dev == 0) //nolint:unconvert // int32 on Darwin
 }
 
 // openOwnReadOnlyInPlace rewrites a read-only file that this process's user
