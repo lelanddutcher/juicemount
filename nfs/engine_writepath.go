@@ -25,9 +25,10 @@ import (
 // mutation is never replayed here; WriteEngine decides what a door that went
 // away may fall back to.
 //
-// Not routed yet, so a handler on a mount-less engine must not take them:
-// file creation and write opens (the FDPool and cachedFile paths) and the
-// drainer's data publish (drainer_publish.go, spool_streamer.go).
+// File creation and write opens that are not spooled (the FDPool and writeFile
+// paths) are not routed: a handler on a mount-less engine (mountless) fails
+// them closed with EIO, as it does the offline replacement publish. The spool
+// takes the bytes, and the drainer publishes them over the engine.
 
 // writeRoute is the (MetaEngine, WriteEngine) pair the mutations use now; both
 // nil keeps the FUSE path. A caller captures it once per operation and uses
@@ -54,6 +55,17 @@ func (h *JuiceMountHandler) writeRoute() (MetaEngine, WriteEngine) {
 		return me, we
 	}
 	return nil, nil
+}
+
+// mountless reports a handler on the standalone DirectEngine. It has no FUSE
+// mount, so no path may be opened under fusePath (or, with that empty, under
+// the working directory).
+func (h *JuiceMountHandler) mountless() bool {
+	if h == nil {
+		return false
+	}
+	_, ok := h.engine.(*DirectEngine)
+	return ok
 }
 
 // writeCtx bounds a drainer call.

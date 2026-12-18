@@ -36,7 +36,15 @@ func TestResolveEngineLevel(t *testing.T) {
 	if got := resolveEngineLevel(Config{EngineLevel: "writes"}); got != enginehost.LevelWrites {
 		t.Fatalf("Config.EngineLevel=writes = %v, want writes", got)
 	}
-	for _, bad := range []string{"direct", "bogus"} {
+	if got := resolveEngineLevel(Config{EngineLevel: "direct"}); got != enginehost.LevelDirect {
+		t.Fatalf("Config.EngineLevel=direct = %v, want direct", got)
+	}
+	t.Setenv("JM_ENGINE", "direct")
+	if got := resolveEngineLevel(Config{}); got != enginehost.LevelDirect {
+		t.Fatalf("JM_ENGINE=direct = %v, want direct", got)
+	}
+	t.Setenv("JM_ENGINE", "")
+	for _, bad := range []string{"bogus"} {
 		if got := resolveEngineLevel(Config{EngineLevel: bad}); got != enginehost.LevelFUSE {
 			t.Fatalf("%q = %v, want fuse", bad, got)
 		}
@@ -144,4 +152,110 @@ func TestStartShadowHelperAppIsolationFailClosed(t *testing.T) {
 		enginehost.StopShadow(r.engineShadow)
 		t.Fatal("startShadowHelper bypassed AppIsolation check and started shadow supervisor")
 	}
+}
+
+func TestNormalizeFUSEPathOnlyOptionalForDirect(t *testing.T) {
+	t.Setenv("JM_ENGINE", "")
+	base := Config{RedisURL: "redis://127.0.0.1:6379/1", DataDir: t.TempDir()}
+	for _, level := range []string{"", "fuse", "writes"} {
+		c := base
+		c.EngineLevel = level
+		if err := c.Normalize(); err == nil {
+			t.Fatalf("level %q without FUSEPath normalized", level)
+		}
+	}
+	c := base
+	c.EngineLevel = "direct"
+	if err := c.Normalize(); err != nil {
+		t.Fatalf("direct without FUSEPath: %v", err)
+	}
+	t.Setenv("JM_ENGINE", "direct")
+	c = base
+	if err := c.Normalize(); err != nil {
+		t.Fatalf("JM_ENGINE=direct without FUSEPath: %v", err)
+	}
+}
+
+// fakeDirectBin is a stand-in juicefs that records its argv and stays alive.
+func fakeDirectBin(t *testing.T) (bin, argsFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	bin, argsFile = filepath.Join(dir, "juicefs"), filepath.Join(dir, "args")
+	// Only the helper launch (jm-engine) stays alive; other calls (--version) exit.
+	script := "#!/bin/sh\n[ \"$1\" = jm-engine ] || exit 0\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexec sleep 60\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return bin, argsFile
+}
+
+// LevelDirect starts the standalone helper, never a FUSE manager, serves the
+// handler and drainer over a DirectEngine, and tears all of it down on Stop.
+func TestStartStopDirectLevelWiring(t *testing.T) {
+	t.Setenv("JM_FUSE_IDENTITY_GATE", "0")
+	t.Setenv("JM_CACHE_DIR", "")
+	t.Setenv("JM_ENGINE", "")
+	t.Setenv("JM_APP_ISOLATION", "")
+	_ = os.Unsetenv("JM_APP_ISOLATION")
+	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
+	redisURL := startFakeRESP(t)
+	bin, argsFile := fakeDirectBin(t)
+	dir := t.TempDir()
+	rt, err := Start(context.Background(), Config{
+		RedisURL:        redisURL,
+		DataDir:         dir,
+		DBPath:          filepath.Join(dir, "metadata.db"),
+		MountPoint:      filepath.Join(dir, "mnt"),
+		FUSEPath:        filepath.Join(dir, "must-not-touch", "fuse"),
+		NFSListenAddr:   "127.0.0.1:0",
+		JuiceFSBin:      bin,
+		SkipNFSMount:    true,
+		SpoolEnabled:    true,
+		SpoolDir:        filepath.Join(dir, "spool"),
+		EngineLevel:     "direct",
+		BootSyncTimeout: 2 * time.Second,
+	}, Hooks{})
+	if err != nil {
+		t.Fatalf("Start(direct): %v", err)
+	}
+	if rt.FUSEManager() != nil || rt.engineDoor != nil || rt.engineShadow != nil {
+		t.Fatalf("direct level built FUSE-side parts: mgr=%v door=%v shadow=%v", rt.FUSEManager(), rt.engineDoor, rt.engineShadow)
+	}
+	if rt.directSup == nil || rt.directEng == nil {
+		t.Fatal("direct level did not start the helper supervisor and DirectEngine")
+	}
+	if got := rt.Handler().Engine(); got != jmnfs.Engine(rt.directEng) {
+		t.Fatalf("handler engine = %T, want the DirectEngine", got)
+	}
+	if rt.Config().FUSEPath != "" {
+		t.Fatalf("FUSEPath = %q, want it cleared", rt.Config().FUSEPath)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "must-not-touch")); !os.IsNotExist(err) {
+		t.Fatalf("the FUSE path was touched: %v", err)
+	}
+	if rt.Drainer() == nil {
+		t.Fatal("no drainer")
+	}
+	var args string
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(argsFile); err == nil && len(b) > 0 {
+			args = string(b)
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(args, "--jm-direct") || strings.Contains(args, "--read-only") || strings.Contains(args, "--max-deletes") {
+		t.Fatalf("helper argv is not the read-write direct launch:\n%s", args)
+	}
+	if err := rt.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if st := rt.directSup.Status().State; st != enginehost.StateStopped {
+		t.Fatalf("helper state after Stop = %v, want stopped", st)
+	}
+	if _, err := rt.directEng.Identity(context.Background()); err == nil {
+		t.Fatal("DirectEngine still answers after Stop")
+	}
+	assertSingletonsClean(t)
 }

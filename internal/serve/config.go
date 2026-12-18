@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/health"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
@@ -58,7 +59,7 @@ type Config struct {
 	NoFUSE              bool   // serve an externally owned FUSE mount at FUSEPath
 	ExternalBundled     bool   // with NoFUSE: external mount runs bundled juicefs
 	EngineShadow        bool   // run idle read-only engine helper beside FUSE
-	EngineLevel         string // engine-direct switch (JM_ENGINE): ""/"fuse", "shadow", "reads", "control", "meta", "writes"
+	EngineLevel         string // engine-direct switch (JM_ENGINE): ""/"fuse", "shadow", "reads", "control", "meta", "writes", "direct" (no FUSE mount; FUSEPath unused)
 	SkipNFSMount        bool   // server-only: skip client NFS mount & health probe
 	AutoMountNFS        bool   // mount via Hooks.MountNFS on Start
 	DisableNetWatcher   bool   // skip active-interface polling
@@ -146,7 +147,7 @@ func (c *Config) Normalize() error {
 	if c.RedisURL == "" {
 		return errors.New("serve: RedisURL is required")
 	}
-	if c.FUSEPath == "" {
+	if c.FUSEPath == "" && resolveEngineLevel(*c) != enginehost.LevelDirect {
 		return errors.New("serve: FUSEPath is required")
 	}
 	if err := ValidateReplacementRecovery(c.ReplacementRecovery, c.SpoolEnabled); err != nil {

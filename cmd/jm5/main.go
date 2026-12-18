@@ -171,6 +171,10 @@ func main() {
 		AutoMountNFS:        !*noMount,
 	}
 
+	if engineLevel == enginehost.LevelDirect.String() {
+		cfg.FUSEPath = "" // standalone engine: no macFUSE mount to find or require
+	}
+
 	var mgrJobMgr *manager.JobManager
 	jm5InstanceID := cplane.LoadOrMintInstanceID(*dbPath)
 	hooks := serve.Hooks{

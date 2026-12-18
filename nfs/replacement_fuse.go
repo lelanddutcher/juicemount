@@ -4,6 +4,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"syscall"
 
 	"github.com/juicedata/juicefs/pkg/replaceguard"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -22,6 +23,9 @@ type replacementFUSEIO struct {
 }
 
 func openReplacementFUSE(root string, w metadata.SpoolReplacementWitness) (replacementPublishIO, func(), error) {
+	if root == "" {
+		return nil, nil, syscall.EIO // no mount: never open the working directory
+	}
 	b := &replacementFUSEIO{root: root, witness: w}
 	parent, err := b.openParent()
 	if err != nil {

@@ -1179,6 +1179,15 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	if scopeErr != nil {
 		return C.CString("error: " + scopeErr.Error())
 	}
+	// Standalone engine-direct has no macFUSE mount: nothing below may find,
+	// mount or probe a FUSE path (requestedConfig above keeps the saved one).
+	directLevel := level == enginehost.LevelDirect
+	if directLevel {
+		if ownerMode {
+			return C.CString("error: engine level direct is not available with a selected volume owner")
+		}
+		cfg.FUSEPath = ""
+	}
 	var selectedOwner *ownerFacade
 	var ownerReceipt volumeOwnerReceipt
 	logicalRedisURL := cfg.RedisURL // immutable selector before debug/Link proxy rewrites
@@ -1583,6 +1592,12 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	bootFUSEReady := false
 	var generationErr error
 	mountFUSE := func() {
+		if directLevel {
+			if err := startEngineDirectLocked(cfg, privatePaths.FUSELog, privatePaths.CacheBase); err != nil {
+				generationErr = err
+			}
+			return
+		}
 		if cfg.FUSEPath == "" {
 			return
 		}
@@ -2029,6 +2044,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		}
 		globalReach = health.NewReachability(reachAddr, reachOpts...)
 		globalReach.OnChange(cacheOwner.reachChanged)
+		if directLevel {
+			attachEngineDirectReach()
+		}
 		// R-4: if we started offline, seed the monitor "unreachable" so the FIRST
 		// successful probe is a real unreachable→reachable transition that fires
 		// the OnChange(true) branch above → pin.SetAutoOffline(false) + TriggerSync.
@@ -2170,7 +2188,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 
 	// NFS server
 	var srv *jmnfs.Server
-	if !ownerMode && doorRequired && cfg.FUSEPath != "" {
+	if directLevel {
+		srv = jmnfs.NewServerWithOptions(nfsServerConfig(cfg), store, jmnfs.WithEngine(jmnfs.NewDirectEngine(globalDirectEngine)))
+	} else if !ownerMode && doorRequired && cfg.FUSEPath != "" {
 		hybrid := jmnfs.NewHybridEngine(
 			jmnfs.NewFUSEEngine(cfg.FUSEPath),
 			globalEngineDoor,
@@ -2515,10 +2535,14 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			if spool, err := jmnfs.NewSpoolStore(spoolDir, spoolCapacity, meta); err != nil {
 				spoolStartErr = fmt.Errorf("open spool store %q: %w", spoolDir, err)
 			} else {
-				drainer, err := jmnfs.NewDrainer(spool, jmnfs.DrainerConfig{
+				drainerCfg := jmnfs.DrainerConfig{
 					FuseRoot:            startupDrainerFuseRoot(cfg.FUSEPath),
 					ReplacementRecovery: cfg.ReplacementRecovery,
-				})
+				}
+				if directLevel {
+					drainerCfg.Engine = srv.Handler().Engine() // no mount: publish over the helper socket
+				}
+				drainer, err := jmnfs.NewDrainer(spool, drainerCfg)
 				if err != nil {
 					spoolStartErr = fmt.Errorf("construct spool drainer: %w", err)
 					spool.Stop()
@@ -2825,6 +2849,8 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	} else if globalFUSE != nil {
 		manager := globalFUSE
 		globalMonitor.SetOwnedFUSEProbe(manager.SteadyEvidence)
+	} else if directLevel && globalDirectEngine != nil {
+		globalMonitor.SetOwnedFUSEProbe(serve.DirectHelperEvidence(globalDirectEngine))
 	}
 	// L1 (2026-08-06): the network-change grace period had NEVER FIRED in the
 	// shipping app.
@@ -3633,8 +3659,11 @@ func closeServerResourcesSerialized() {
 		// loss on a hard kill to the last interval).
 		jmlog.Info("shutdown step", "component", "SidecarPersistStop")
 		server.Handler().SidecarPersistStop()
-		if eng, ok := server.Handler().Engine().(*jmnfs.HybridEngine); ok {
+		switch eng := server.Handler().Engine().(type) {
+		case *jmnfs.HybridEngine:
 			_ = eng.Close()
+		case *jmnfs.DirectEngine:
+			_ = eng.Close() // the helper itself outlives a soft stop
 		}
 		warmupReset()
 	}

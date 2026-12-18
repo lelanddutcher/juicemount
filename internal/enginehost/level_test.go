@@ -19,6 +19,8 @@ func TestParseLevelWiredReadsAndControl(t *testing.T) {
 		" META ":    LevelMeta,
 		"writes":    LevelWrites,
 		" WRITES ":  LevelWrites,
+		"direct":    LevelDirect,
+		" DIRECT ":  LevelDirect,
 	} {
 		got, err := ParseLevel(in)
 		if err != nil || got != want {
@@ -26,7 +28,7 @@ func TestParseLevelWiredReadsAndControl(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"direct", "unknown"} {
+	for _, bad := range []string{"unknown"} {
 		got, err := ParseLevel(bad)
 		if err == nil || got != LevelFUSE {
 			t.Fatalf("ParseLevel(%q) = %v, %v; want LevelFUSE and error", bad, got, err)
@@ -36,6 +38,18 @@ func TestParseLevelWiredReadsAndControl(t *testing.T) {
 		}
 	}
 
+	// Callers capped below direct keep their exact ceiling.
+	for name, parse := range map[string]func(string) (Level, error){
+		"reads": ParseLevelWithReads, "control": ParseLevelWithControl,
+		"meta": ParseLevelWithMeta, "writes": ParseLevelWithWrites,
+	} {
+		if got, err := parse("direct"); err == nil || got != LevelFUSE {
+			t.Fatalf("ParseLevelWith%s(direct) = %v, %v; want LevelFUSE and error", name, got, err)
+		}
+	}
+	if LevelDirect.String() != "direct" {
+		t.Fatalf("LevelDirect.String() = %q", LevelDirect.String())
+	}
 	if got, err := ParseLevelWithWrites("writes"); err != nil || got != LevelWrites {
 		t.Fatalf("ParseLevelWithWrites(\"writes\") = %v, %v; want LevelWrites", got, err)
 	}

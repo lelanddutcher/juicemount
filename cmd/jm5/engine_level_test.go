@@ -17,7 +17,8 @@ func TestResolveJMEngineConfig(t *testing.T) {
 		{" META ", "meta", false},
 		{"writes", "writes", false},
 		{" WRITES ", "writes", false},
-		{"direct", "fuse", false},
+		{"direct", "direct", false},
+		{" DIRECT ", "direct", false},
 		{"bogus", "fuse", false},
 	}
 	for _, tc := range cases {

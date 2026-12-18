@@ -32,6 +32,9 @@ const (
 	// LevelWrites (step 5) serves write and namespace-mutation RPCs through
 	// the engine socket.
 	LevelWrites
+	// LevelDirect (step 6) runs the standalone helper with no macFUSE mount:
+	// every operation goes through the engine socket (StartDirect).
+	LevelDirect
 )
 
 func (l Level) String() string {
@@ -46,17 +49,22 @@ func (l Level) String() string {
 		return "meta"
 	case LevelWrites:
 		return "writes"
+	case LevelDirect:
+		return "direct"
 	}
 	return "fuse"
 }
 
-// laterLevels are the design's levels this build does not have yet.
-var laterLevels = map[string]bool{"direct": true}
-
 // ParseLevel reads a JM_ENGINE value for the levels the app wires today:
-// fuse, shadow, reads, control, meta and writes. Empty is LevelFUSE. Later
-// levels ("direct"), and unknown words, are errors; the caller then keeps LevelFUSE.
-func ParseLevel(raw string) (Level, error) { return parseLevel(raw, true, true, true, true) }
+// fuse, shadow, reads, control, meta, writes and direct. Empty is LevelFUSE.
+// Unknown words are errors; the caller then keeps LevelFUSE. The WithX
+// variants stop below direct, so a caller capped there keeps its ceiling.
+func ParseLevel(raw string) (Level, error) {
+	if strings.ToLower(strings.TrimSpace(raw)) == "direct" {
+		return LevelDirect, nil
+	}
+	return parseLevel(raw, true, true, true, true)
+}
 
 // ParseLevelWithReads is ParseLevel that also accepts "reads".
 func ParseLevelWithReads(raw string) (Level, error) { return parseLevel(raw, true, false, false, false) }
@@ -116,8 +124,8 @@ func parseLevel(raw string, reads, control, meta, writes bool) (Level, error) {
 		return LevelFUSE, fmt.Errorf("engine level %q is not wired in this build (it has %s)", v, levelHint(reads, control, meta, writes))
 	default:
 		hint := levelHint(reads, control, meta, writes)
-		if laterLevels[v] {
-			return LevelFUSE, fmt.Errorf("engine level %q is not in this build (it has %s)", v, hint)
+		if v == "direct" {
+			return LevelFUSE, fmt.Errorf("engine level %q is not wired in this build (it has %s)", v, hint)
 		}
 		return LevelFUSE, fmt.Errorf("unknown engine level %q (%s)", v, hint)
 	}
