@@ -69,6 +69,9 @@ type Runtime struct {
 	engineDoor   *enginehost.Door
 	engine       jmnfs.Engine
 	engineLevel  enginehost.Level
+	directSup    *enginehost.Supervisor // LevelDirect: the standalone helper; no FUSE mount
+	directEng    *jmnfs.DirectEngine
+	directReach  atomic.Pointer[health.Reachability]
 	candidates   chan metadata.CacheCandidate
 
 	// Test seam for deterministic rollback-incomplete coverage.
@@ -309,8 +312,10 @@ func (r *Runtime) assemble(ctx context.Context) error {
 	if err != nil {
 		return r.cleanup.Fail(fmt.Errorf("open cache path eligibility: %w", err))
 	}
+	r.engineLevel = resolveEngineLevel(*cfg)
+	direct := r.engineLevel == enginehost.LevelDirect
 	juiceFSBin := cfg.JuiceFSBin
-	if juiceFSBin == "" && (!cfg.NoFUSE || cfg.ExternalBundled) {
+	if juiceFSBin == "" && (direct || !cfg.NoFUSE || cfg.ExternalBundled) {
 		juiceFSBin = health.ResolveJuiceFSBinary()
 	}
 	stateDir, err := filepath.Abs(cfg.DataDir)
@@ -355,8 +360,7 @@ func (r *Runtime) assemble(ctx context.Context) error {
 	r.cacheNet.SetSession(r.cacheSession)
 	r.cleanup.Add(r.cacheNet.Stop)
 
-	r.engineLevel = resolveEngineLevel(*cfg)
-	if r.engineLevel >= enginehost.LevelReads && !cfg.NoFUSE {
+	if r.engineLevel >= enginehost.LevelReads && !direct && !cfg.NoFUSE {
 		if socketBase, sockErr := engineSocketBase(*cfg); sockErr != nil {
 			jmlog.Warn("engine socket directory unavailable; reads stay on FUSE", "error", sockErr.Error())
 		} else {
@@ -369,7 +373,16 @@ func (r *Runtime) assemble(ctx context.Context) error {
 	}
 
 	routeAddr, _, _ := metadata.ParseRedisURL(cfg.RedisURL)
-	if !cfg.NoFUSE {
+	if direct {
+		// Standalone engine-direct: no macFUSE mount, no FUSE manager, no
+		// FUSE identity path. Every operation goes through the helper socket.
+		cfg.FUSEPath = ""
+		pin.SetFUSEIdentityPath("") // nothing left over from an earlier FUSE runtime
+		pin.SetBlockCacheMetricsAddr("")
+		if err := r.startDirect(juiceFSBin); err != nil {
+			return r.cleanup.Fail(err)
+		}
+	} else if !cfg.NoFUSE {
 		fuseCfg := buildFUSEConfig(*cfg, juiceFSBin, routeAddr)
 		fuseCfg.EngineDoor = r.engineDoor
 		r.fuseMgr, err = health.NewGenerationFUSEManager(fuseCfg)
@@ -384,10 +397,14 @@ func (r *Runtime) assemble(ctx context.Context) error {
 		r.cleanup.Add(func() { pin.SetBlockCacheMetricsAddr("") })
 	}
 
-	pin.SetFUSEIdentityPath(cfg.FUSEPath)
-	r.cleanup.Add(func() { pin.SetFUSEIdentityPath("") })
+	if !direct {
+		pin.SetFUSEIdentityPath(cfg.FUSEPath)
+		r.cleanup.Add(func() { pin.SetFUSEIdentityPath("") })
+	}
 	srvCfg := jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName}
-	if r.engineLevel >= enginehost.LevelReads {
+	if direct {
+		r.srv = jmnfs.NewServerWithOptions(srvCfg, r.store, jmnfs.WithEngine(r.directEng))
+	} else if r.engineLevel >= enginehost.LevelReads {
 		hybrid := jmnfs.NewHybridEngine(
 			jmnfs.NewFUSEEngine(cfg.FUSEPath),
 			r.engineDoor,
@@ -468,7 +485,70 @@ func cacheSizeArg(mb int64) string {
 	return strconv.FormatInt(mb, 10)
 }
 
+// DirectHelperConfig is the launch config of the standalone engine-direct
+// helper (LevelDirect): read-write, with its own block cache, no macFUSE mount.
+// The shadow flags of health.EngineHelperArgs (read-only, no cache) are dropped;
+// only its META-URL words are kept, and the password goes by the start message.
+// A cache size of zero or less leaves juicefs its default, as a mount does.
+func DirectHelperConfig(bin, redisURL, bucket, cacheDir, freeSpaceRatio string, cacheMB int, key enginehost.ObjectKey,
+	socketBase, logPath string, allow func() bool) enginehost.Config {
+	args, metaPassword := health.EngineHelperArgs(redisURL, bucket)
+	return enginehost.Config{
+		Bin: bin, Args: args[:2], Env: health.EngineHelperEnvironment(),
+		MetaPassword: metaPassword, ObjectKey: key, BucketOverride: bucket,
+		CacheDir: cacheDir, CacheSizeMB: max(cacheMB, 0), FreeSpaceRatio: freeSpaceRatio,
+		SocketBase: socketBase, LogPath: logPath, Allow: allow,
+		ExpectVersion: enginehost.ExpectedJuiceFSVersion,
+	}
+}
+
+// DirectHelperEvidence reports the helper's readiness where a FUSE mount's
+// steady evidence goes: with no mount, the helper is the "fuse" component.
+func DirectHelperEvidence(sup *enginehost.Supervisor) func() health.FUSESteadyEvidence {
+	return func() health.FUSESteadyEvidence {
+		ready := sup.Status().State == enginehost.StateReady
+		return health.FUSESteadyEvidence{Ready: ready, ChildProven: true, ChildAlive: ready}
+	}
+}
+
+// startDirect launches the standalone helper and its DirectEngine. Teardown is
+// registered on the startup cleanup and repeated, idempotently, by Stop.
+func (r *Runtime) startDirect(bin string) error {
+	cfg := &r.cfg
+	socketBase, err := engineSocketBase(*cfg)
+	if err != nil {
+		return fmt.Errorf("engine direct: socket directory: %w", err)
+	}
+	logDir := cfg.LogDir
+	if logDir == "" {
+		logDir = cfg.DataDir
+	}
+	allow := func() bool { // paused, not looping in back-off, while offline or unreachable
+		if pin.IsOffline() {
+			return false
+		}
+		rc := r.directReach.Load()
+		return rc == nil || rc.Reachable()
+	}
+	sup, err := enginehost.StartDirect(DirectHelperConfig(bin, cfg.RedisURL, cfg.BucketOverride, cfg.FUSECacheDir,
+		cfg.FreeSpaceRatio, int(cfg.CacheSizeMB), enginehost.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
+		socketBase, filepath.Join(logDir, "juicefs-engine.log"), allow))
+	if err != nil {
+		return fmt.Errorf("engine direct: %w", err)
+	}
+	r.directSup, r.directEng = sup, jmnfs.NewDirectEngine(sup)
+	r.engine = r.directEng
+	r.cleanup.Add(func() {
+		_ = r.directEng.Close()
+		enginehost.StopShadow(r.directSup)
+	})
+	return nil
+}
+
 func (r *Runtime) prepareFUSE() error {
+	if r.directSup != nil {
+		return nil // no mount; the helper is already starting and fails closed until ready
+	}
 	if r.cfg.NoFUSE {
 		if _, err := os.Stat(r.cfg.FUSEPath); err != nil {
 			return fmt.Errorf("FUSE mount not found at %s (use without --no-fuse to auto-mount): %w", r.cfg.FUSEPath, err)
@@ -511,7 +591,11 @@ func (r *Runtime) prepareSpool(h *jmnfs.JuiceMountHandler) error {
 		return fmt.Errorf("open spool store before serving: %w", err)
 	}
 	r.cleanup.Add(ss.Stop)
-	dr, err := jmnfs.NewDrainer(ss, jmnfs.DrainerConfig{FuseRoot: cfg.FUSEPath, ReplacementRecovery: cfg.ReplacementRecovery})
+	dcfg := jmnfs.DrainerConfig{FuseRoot: cfg.FUSEPath, ReplacementRecovery: cfg.ReplacementRecovery}
+	if r.directEng != nil {
+		dcfg.Engine = r.directEng // no mount: the drainer publishes over the helper socket
+	}
+	dr, err := jmnfs.NewDrainer(ss, dcfg)
 	if err != nil {
 		return fmt.Errorf("construct spool drainer before serving: %w", err)
 	}
@@ -579,6 +663,14 @@ func (r *Runtime) buildNetworkMonitors(routeAddr string) {
 			health.WithLivenessHook(liveness.ReachabilityHook()),
 		)
 		r.cacheNet.reach = r.reach
+		if sup := r.directSup; sup != nil {
+			r.directReach.Store(r.reach)
+			r.reach.OnChange(func(up bool, _ string) {
+				if up {
+					sup.NotifyAllowed()
+				}
+			})
+		}
 	}
 	if !r.cfg.DisableNetWatcher {
 		var opts []health.NetWatcherOption
@@ -663,6 +755,9 @@ func (r *Runtime) finishStart() {
 	r.monitor = health.New(hcfg)
 	if r.fuseMgr != nil {
 		r.monitor.SetOwnedFUSEProbe(r.fuseMgr.SteadyEvidence)
+	} else if sup := r.directSup; sup != nil {
+		// No FUSE mount: the "fuse" component is the engine helper's readiness.
+		r.monitor.SetOwnedFUSEProbe(DirectHelperEvidence(sup))
 	}
 	if r.netWatcher != nil {
 		r.monitor.SetNetWatcher(r.netWatcher)
@@ -849,6 +944,7 @@ var stopStages = []func(*Runtime) error{
 		if r.engine != nil {
 			_ = r.engine.Close()
 		}
+		enginehost.StopShadow(r.directSup) // after the engine: a closed engine issues no more calls
 		return nil
 	},
 	func(r *Runtime) error {

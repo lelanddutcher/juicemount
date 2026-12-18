@@ -18,7 +18,7 @@ func qualifiedNFSProbeTestDeps() nfsWriteProbeAdmissionDeps {
 	session := &cache.Session{}
 	owner := &bridgeCacheOwner{session: session}
 	return nfsWriteProbeAdmissionDeps{
-		current: func() nfsWriteProbeSource { return nfsWriteProbeSource{owner, session, "/fixture/fuse"} },
+		current: func() nfsWriteProbeSource { return nfsWriteProbeSource{owner: owner, session: session, fusePath: "/fixture/fuse"} },
 		offline: func() bool { return false },
 		remote:  func(*cache.Session) (uint64, bool) { return 1, true },
 		fuse:    func(string) bool { return true },

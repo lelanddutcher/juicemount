@@ -926,7 +926,7 @@ func linkTestMountPathsClear(cfg ServerConfig, snapshot mounttable.Snapshot) err
 // stays held through the test so Start cannot acquire FUSE after this proof.
 func linkTestNoMount(cfg ServerConfig) error {
 	globalMu.Lock()
-	retained := globalStopPending || globalServer != nil || globalFUSE != nil || globalOwner != nil ||
+	retained := globalStopPending || globalServer != nil || globalFUSE != nil || globalDirectEngine != nil || globalOwner != nil ||
 		globalFUSEConfig != nil || globalFUSEPath != "" || globalMountPath != "" || globalNFSController != nil || globalMountFlights != nil
 	globalMu.Unlock()
 	if retained || globalNFSWriteProbeProcesses.activeCount() != 0 {
@@ -1132,8 +1132,19 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	var linkNode *jmnfs.LinkNode
 	linkOwned := false
 	linkSucceeded := false
+	freshDirect := false // this Start launched the direct helper
 	defer func() {
-		if !linkSucceeded && linkOwned && globalFUSE == nil && globalMountPath == "" && globalNFSController == nil {
+		if !linkSucceeded && freshDirect && globalDirectEngine != nil {
+			// A failed start keeps no helper: it would hold the Link proxy
+			// ports (and the cache folder) this start is about to release.
+			stale := globalDirectEngine
+			globalDirectEngine, globalDirectConfig = nil, nil
+			globalMu.Unlock()
+			engineReach.Store(nil)
+			enginehost.StopShadow(stale)
+			globalMu.Lock()
+		}
+		if !linkSucceeded && linkOwned && globalFUSE == nil && globalDirectEngine == nil && globalMountPath == "" && globalNFSController == nil {
 			stopLinkNode(linkNode)
 		}
 	}()
@@ -1179,9 +1190,24 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	if scopeErr != nil {
 		return C.CString("error: " + scopeErr.Error())
 	}
+	// Standalone engine-direct has no macFUSE mount: nothing below may find,
+	// mount or probe a FUSE path (requestedConfig above keeps the saved one).
+	directLevel := level == enginehost.LevelDirect
+	if directLevel {
+		if ownerMode {
+			return C.CString("error: engine level direct is not available with a selected volume owner")
+		}
+		cfg.FUSEPath = ""
+	}
 	var selectedOwner *ownerFacade
 	var ownerReceipt volumeOwnerReceipt
 	logicalRedisURL := cfg.RedisURL // immutable selector before debug/Link proxy rewrites
+	// A direct helper kept across a soft stop is reused only by the same
+	// configuration at the same level; anything else waits for a full shutdown
+	// (a FUSE mount beside it would share its cache folder).
+	if globalDirectEngine != nil && (!directLevel || globalDirectConfig == nil || *globalDirectConfig != fuseReuseConfig) {
+		return C.CString("error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted")
+	}
 	if globalFUSE != nil {
 		if globalFUSEConfig == nil || *globalFUSEConfig != fuseReuseConfig || (globalEngineDoor != nil) != doorRequired {
 			return C.CString("error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted")
@@ -1583,6 +1609,22 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	bootFUSEReady := false
 	var generationErr error
 	mountFUSE := func() {
+		if directLevel {
+			fresh, err := startEngineDirectLocked(cfg, privatePaths.FUSELog, privatePaths.CacheBase, fuseReuseConfig)
+			if err != nil {
+				generationErr = err
+				return
+			}
+			freshDirect = freshDirect || fresh
+			// A FUSE session before this one must not leave its mount identity
+			// (a plain directory now) or metrics endpoint behind.
+			pin.SetFUSEIdentityPath("")
+			pin.SetBlockCacheMetricsAddr("")
+			if mb, perr := strconv.Atoi(cfg.CacheSize); perr == nil && mb > 0 {
+				pin.SetCacheBudgetBytes(int64(mb) << 20) // as a FUSE mount's budget does
+			}
+			return
+		}
 		if cfg.FUSEPath == "" {
 			return
 		}
@@ -2029,6 +2071,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		}
 		globalReach = health.NewReachability(reachAddr, reachOpts...)
 		globalReach.OnChange(cacheOwner.reachChanged)
+		if directLevel {
+			attachEngineDirectReach()
+		}
 		// R-4: if we started offline, seed the monitor "unreachable" so the FIRST
 		// successful probe is a real unreachable→reachable transition that fires
 		// the OnChange(true) branch above → pin.SetAutoOffline(false) + TriggerSync.
@@ -2170,7 +2215,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 
 	// NFS server
 	var srv *jmnfs.Server
-	if !ownerMode && doorRequired && cfg.FUSEPath != "" {
+	if directLevel {
+		srv = jmnfs.NewServerWithOptions(nfsServerConfig(cfg), store, jmnfs.WithEngine(jmnfs.NewDirectEngine(globalDirectEngine)))
+	} else if !ownerMode && doorRequired && cfg.FUSEPath != "" {
 		hybrid := jmnfs.NewHybridEngine(
 			jmnfs.NewFUSEEngine(cfg.FUSEPath),
 			globalEngineDoor,
@@ -2515,10 +2562,14 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			if spool, err := jmnfs.NewSpoolStore(spoolDir, spoolCapacity, meta); err != nil {
 				spoolStartErr = fmt.Errorf("open spool store %q: %w", spoolDir, err)
 			} else {
-				drainer, err := jmnfs.NewDrainer(spool, jmnfs.DrainerConfig{
+				drainerCfg := jmnfs.DrainerConfig{
 					FuseRoot:            startupDrainerFuseRoot(cfg.FUSEPath),
 					ReplacementRecovery: cfg.ReplacementRecovery,
-				})
+				}
+				if directLevel {
+					drainerCfg.Engine = srv.Handler().Engine() // no mount: publish over the helper socket
+				}
+				drainer, err := jmnfs.NewDrainer(spool, drainerCfg)
 				if err != nil {
 					spoolStartErr = fmt.Errorf("construct spool drainer: %w", err)
 					spool.Stop()
@@ -2825,6 +2876,8 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	} else if globalFUSE != nil {
 		manager := globalFUSE
 		globalMonitor.SetOwnedFUSEProbe(manager.SteadyEvidence)
+	} else if directLevel && globalDirectEngine != nil {
+		globalMonitor.SetOwnedFUSEProbe(serve.DirectHelperEvidence(globalDirectEngine))
 	}
 	// L1 (2026-08-06): the network-change grace period had NEVER FIRED in the
 	// shipping app.
@@ -3633,8 +3686,11 @@ func closeServerResourcesSerialized() {
 		// loss on a hard kill to the last interval).
 		jmlog.Info("shutdown step", "component", "SidecarPersistStop")
 		server.Handler().SidecarPersistStop()
-		if eng, ok := server.Handler().Engine().(*jmnfs.HybridEngine); ok {
+		switch eng := server.Handler().Engine().(type) {
+		case *jmnfs.HybridEngine:
 			_ = eng.Close()
+		case *jmnfs.DirectEngine:
+			_ = eng.Close() // the helper itself outlives a soft stop
 		}
 		warmupReset()
 	}
@@ -4096,6 +4152,8 @@ func shutdownServer(allowPending bool) C.int {
 	globalFUSEConfig = nil
 	globalFUSEPath = ""
 	globalMu.Unlock()
+	pin.SetFUSEIdentityPath("")
+	pin.SetBlockCacheMetricsAddr("")
 	if door != nil {
 		door.Close()
 	}

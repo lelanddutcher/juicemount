@@ -1037,7 +1037,15 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 	}
 	h.readahead.refuseFUSEContentReads = h.testRefuseFUSEContentReads
 	h.readahead.previewRun = h.runNativePreview
-	h.contentRefresh = newContentRefresher(h.refreshContentNow)
+	refresh := h.refreshContentNow
+	if h.mountless() {
+		// No kernel to reload and no mount to stat: skip the stat of the path
+		// (which, with no FUSE root, would be a path under the working directory),
+		// and never start the FUSE source-read preparation.
+		refresh = func(inode uint64, _ string) error { return h.refreshContentNow(inode, "") }
+		h.metadataPrepareStopped = true
+	}
+	h.contentRefresh = newContentRefresher(refresh)
 	h.contentRefresh.held = h.recentlyOpened
 	h.readahead.mappingCapture = h.captureReadaheadMapping
 	h.memBuf.refuseFUSEContentReads = h.testRefuseFUSEContentReads
@@ -1551,6 +1559,9 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	if drainer != nil && drainer.replacementDispatch != nil {
 		drainer.replacementDispatch.resume = func(ctx context.Context, id int64) error {
 			return h.resumeQueuedReplacement(ctx, drainer, id, func(w metadata.SpoolReplacementWitness) (replacementPublishIO, func(), error) {
+				if h.mountless() {
+					return nil, nil, syscall.EIO // the replacement publish is FUSE-only
+				}
 				return openReplacementFUSE(drainer.fuseRoot, w)
 			})
 		}
@@ -4641,6 +4652,9 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 			return nil, pin.ErrOfflineNotAvailable
 		}
 
+		if jfs.handler.mountless() {
+			return nil, syscall.EIO // no mount to open: only the spool takes a write
+		}
 		if err := jfs.handler.cacheBackendError(); err != nil {
 			return nil, err
 		}
@@ -4905,6 +4919,10 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 		}
 		jfs.handler.incActiveWriterFrom(filename, "create-spool")
 		return &spoolWriteFile{name: filename, entry: sentry, handler: jfs.handler}, nil
+	}
+
+	if jfs.handler.mountless() {
+		return nil, syscall.EIO // no spool, no mount: nothing may take the bytes
 	}
 
 	// An unchecked CREATE can name an existing file. Route its truncate
@@ -6948,7 +6966,7 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 	}
 
 	// Priority 1: Memory buffer (zero-syscall, for small files like .prproj, LUTs)
-	if memBufServeEnabled && f.memBuf != nil {
+	if memBufServeEnabled && f.memBuf != nil && !f.handler.mountless() { // its loads open host paths
 		n, hit := f.memBuf.ReadAt(f.name, p, off, f.fileSize, f.fusePath)
 		if hit {
 			if trace != nil {

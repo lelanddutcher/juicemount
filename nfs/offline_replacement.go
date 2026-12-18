@@ -16,7 +16,9 @@ import (
 func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry, op *namespaceOperation) (bool, error) {
 	h := jfs.handler
 	s := h.spool.Load()
-	if s == nil || !pin.IsOffline() || source == nil || destination == nil || source.Path == destination.Path || !source.LocalOnly || source.IsDir || source.Mode.Type() != 0 || destination.IsDir || destination.Mode.Type() != 0 {
+	// The queued publish is FUSE-only (openReplacementFUSE): a mount-less engine
+	// must not durably accept a row nothing could ever publish.
+	if s == nil || h.mountless() || !pin.IsOffline() || source == nil || destination == nil || source.Path == destination.Path || !source.LocalOnly || source.IsDir || source.Mode.Type() != 0 || destination.IsDir || destination.Mode.Type() != 0 {
 		return false, nil
 	}
 	refuse := func(err error) (bool, error) { return true, fmt.Errorf("offline replacement: %w", err) }

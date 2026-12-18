@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -45,8 +46,18 @@ func TestEngineLevelConfigWinsOverEnvironment(t *testing.T) {
 	if got := engineLevel(ServerConfig{}); got != enginehost.LevelWrites {
 		t.Fatalf("environment writes: %v", got)
 	}
+	t.Setenv("JM_ENGINE", "direct")
+	if got := engineLevel(ServerConfig{}); got != enginehost.LevelDirect {
+		t.Fatalf("environment direct: %v", got)
+	}
+	if got := engineLevel(ServerConfig{EngineLevel: "direct"}); got != enginehost.LevelDirect {
+		t.Fatalf("config direct: %v", got)
+	}
+	if got := engineLevel(ServerConfig{EngineLevel: "fuse"}); got != enginehost.LevelFUSE {
+		t.Fatalf("config fuse over environment direct: %v", got)
+	}
 	t.Setenv("JM_ENGINE", "")
-	for _, bad := range []string{"direct", "nonsense"} {
+	for _, bad := range []string{"nonsense"} {
 		if got := engineLevel(ServerConfig{EngineLevel: bad}); got != enginehost.LevelFUSE {
 			t.Fatalf("%q: %v, want fuse", bad, got)
 		}
@@ -268,6 +279,27 @@ func TestBridgeReuseAndShadowDoorMutualExclusion(t *testing.T) {
 		}
 	}
 
+	// A retained FUSE-backed volume is never taken over by direct: a restart as
+	// direct is refused (no stale mount is stopped), as is any other change.
+	for _, retained := range []string{"", "reads", "writes"} {
+		keep := base
+		keep.EngineLevel = retained
+		globalMu.Lock()
+		globalFUSEConfig = &keep
+		globalEngineDoor = nil
+		if retained != "" {
+			globalEngineDoor = door
+		}
+		globalMu.Unlock()
+		if got := startReq("direct"); got != "error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted" {
+			t.Fatalf("%q -> direct: got %q, want reuse refusal", retained, got)
+		}
+	}
+	globalMu.Lock()
+	globalFUSEConfig = &fuseCfg
+	globalEngineDoor = nil
+	globalMu.Unlock()
+
 	// 3. startEngineShadowLocked refuses to run when Door is active and stops stale shadow off-lock on transition.
 	sup := enginehost.New(enginehost.Config{Bin: "/nonexistent/juicefs", SocketBase: t.TempDir()})
 	sup.Start()
@@ -327,6 +359,7 @@ func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T)
 		{"control", true, "reads"},
 		{"meta", true, "reads"},
 		{"writes", true, "reads"},
+		{"direct", false, "direct"}, // no Door; the reuse key still tells it apart
 	} {
 		cfg := base
 		cfg.EngineLevel = tc.level
@@ -345,7 +378,7 @@ func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T)
 
 	// Verify launchd crash recovery under JM_ENGINE=reads/control does not reject
 	// the saved servingDesiredRecord with "recovery requested configuration changed".
-	for _, envLvl := range []string{"reads", "control", "meta", "writes"} {
+	for _, envLvl := range []string{"reads", "control", "meta", "writes", "direct"} {
 		t.Setenv("JM_ENGINE", envLvl)
 		reqCfg, _, _ := resolveStartEngineConfigs(base, engineLevel(base))
 		rec := servingDesiredRecord{
@@ -373,5 +406,100 @@ func TestEngineHybridOptionsPerLevel(t *testing.T) {
 	defer hybrid.Close()
 	if c := hybrid.Caps(); c.SupportsMetaRPC || !c.UsesFUSE {
 		t.Fatalf("hybrid with no door: caps %+v, want FUSE and no meta RPC", c)
+	}
+}
+
+// fakeDirectBin is a stand-in juicefs: a jm-engine launch records its argv and
+// stays alive; any other call exits.
+func fakeDirectBin(t *testing.T) (bin, argsFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	bin, argsFile = filepath.Join(dir, "juicefs"), filepath.Join(dir, "args")
+	script := "#!/bin/sh\n[ \"$1\" = jm-engine ] || exit 0\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexec sleep 60\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return bin, argsFile
+}
+
+func TestEngineDirectHelperGlobalsLifecycle(t *testing.T) {
+	t.Setenv("JM_APP_ISOLATION", "")
+	t.Setenv("JM_APP_ISOLATION_ROOT", "")
+	_ = os.Unsetenv("JM_APP_ISOLATION")
+	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
+	t.Setenv("JM_ENGINE", "")
+	wasUser, wasAuto := pin.IsUserOffline(), pin.IsAutoOffline()
+	oldReach := engineReach.Swap(nil)
+	t.Cleanup(func() {
+		pin.SetOffline(wasUser)
+		pin.SetAutoOffline(wasAuto, "")
+		engineReach.Store(oldReach)
+	})
+	pin.SetOffline(false)
+	pin.SetAutoOffline(false, "")
+	bin, argsFile := fakeDirectBin(t)
+	cfg := ServerConfig{JuiceFSBin: bin, RedisURL: "redis://127.0.0.1:6379/1", DBPath: filepath.Join(t.TempDir(), "metadata.db"), EngineLevel: "direct"}
+	t.Cleanup(stopEngineShadow)
+
+	globalMu.Lock()
+	fresh, err := startEngineDirectLocked(cfg, "", t.TempDir(), cfg)
+	first := globalDirectEngine
+	freshAgain, reused := startEngineDirectLocked(cfg, "", "", cfg)
+	same := globalDirectEngine == first
+	globalMu.Unlock()
+	if err != nil || reused != nil || first == nil || !same || !fresh || freshAgain {
+		t.Fatalf("start = %v, reuse = %v, supervisor %v (reused %v, fresh %v/%v)", err, reused, first, same, fresh, freshAgain)
+	}
+	if globalFUSE != nil || globalEngine != nil || globalEngineDoor != nil {
+		t.Fatal("direct started FUSE-side parts")
+	}
+	var args string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if b, err := os.ReadFile(argsFile); err == nil && len(b) > 0 {
+			args = string(b)
+			break
+		}
+	}
+	if !strings.Contains(args, "--jm-direct") || strings.Contains(args, "--read-only") || strings.Contains(args, "--max-deletes") {
+		t.Fatalf("helper argv is not the read-write direct launch:\n%s", args)
+	}
+
+	// A start at any other level stops the stale helper and forgets it.
+	globalMu.Lock()
+	startEngineShadowWithLevelLocked(cfg, enginehost.LevelFUSE, "")
+	left := globalDirectEngine
+	globalMu.Unlock()
+	if left != nil || first.Status().State != enginehost.StateStopped {
+		t.Fatalf("stale direct helper kept: global=%v state=%v", left, first.Status().State)
+	}
+
+	// Shadow start with a direct helper left over: the helper goes, no shadow starts.
+	globalMu.Lock()
+	if _, err := startEngineDirectLocked(cfg, "", "", cfg); err != nil {
+		globalMu.Unlock()
+		t.Fatal(err)
+	}
+	second := globalDirectEngine
+	startEngineShadowWithLevelLocked(cfg, enginehost.LevelShadow, "")
+	gotDirect, gotShadow := globalDirectEngine, globalEngine
+	globalMu.Unlock()
+	if gotDirect != nil || second.Status().State != enginehost.StateStopped || gotShadow == nil {
+		t.Fatalf("direct -> shadow: direct=%v (%v) shadow=%v", gotDirect, second.Status().State, gotShadow)
+	}
+
+	// Full shutdown stops whatever helpers run.
+	globalMu.Lock()
+	if _, err := startEngineDirectLocked(cfg, "", "", cfg); err != nil {
+		globalMu.Unlock()
+		t.Fatal(err)
+	}
+	third := globalDirectEngine
+	globalMu.Unlock()
+	stopEngineShadow()
+	globalMu.Lock()
+	gotDirect, gotShadow = globalDirectEngine, globalEngine
+	globalMu.Unlock()
+	if gotDirect != nil || gotShadow != nil || third.Status().State != enginehost.StateStopped {
+		t.Fatalf("after stopEngineShadow: direct=%v shadow=%v state=%v", gotDirect, gotShadow, third.Status().State)
 	}
 }
