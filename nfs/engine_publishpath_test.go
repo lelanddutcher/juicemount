@@ -1608,3 +1608,17 @@ func TestPublishPathCreateExclusiveResolvedRefPath(t *testing.T) {
 		t.Fatalf("ref.RelPath = %q, want resolved symlink-free %q", ewf.ref.RelPath, "a/created.bin")
 	}
 }
+
+func TestPublishPathStageZeroInoRefusesMatch(t *testing.T) {
+	f := newPubDirectFixture(t, "")
+	rt := f.drainer.nsRoute()
+	stage := &drainStage{d: f.drainer, rt: rt, path: "f", dev: 0, ino: 0}
+	if stageAtName(stage, "f") {
+		t.Fatal("stageAtName matched when stage.ino == 0")
+	}
+	// Must not panic or unlink when stage.ino == 0.
+	stage.discard()
+	if _, err := f.drainer.nsStat(rt, "f", false); err != nil {
+		t.Fatalf("stage.discard with ino == 0 removed file: %v", err)
+	}
+}

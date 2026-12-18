@@ -343,8 +343,11 @@ func (s *drainStage) discard() {
 		return
 	}
 	sys, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || s.ino == 0 {
+		return
+	}
 	devMatch := uint64(sys.Dev) == s.dev || (s.rt.active() && (s.dev == 0 || sys.Dev == 0)) //nolint:unconvert // int32 on Darwin
-	if !ok || s.ino == 0 || !devMatch || uint64(sys.Ino) != s.ino {
+	if !devMatch || uint64(sys.Ino) != s.ino {
 		return
 	}
 	_ = s.d.nsUnlink(s.rt, s.path)
@@ -1173,9 +1176,15 @@ var drainStageAtName = stageAtName
 // row as "server copy incomplete", and turn a later atomic save into a
 // conflict copy; directInode could also reuse the dead inode.
 func (d *Drainer) restoreUnlandedClaim(rt drainRoute, row *metadata.SpoolRow, stage *drainStage, prev metadata.SpoolBase) {
+	if stage == nil || stage.ino == 0 {
+		return
+	}
 	st, err := d.nsLstatUnix(rt, stage.path)
+	if err != nil {
+		return
+	}
 	devMatch := uint64(st.Dev) == stage.dev || (rt.active() && (stage.dev == 0 || st.Dev == 0)) //nolint:unconvert // int32 on Darwin
-	if err != nil || uint64(st.Ino) != stage.ino || !devMatch {
+	if uint64(st.Ino) != stage.ino || !devMatch {
 		return
 	}
 	if err := d.spool.Meta().RestoreDrainBase(row.ID, stage.ino, prev); err != nil {
@@ -1184,7 +1193,7 @@ func (d *Drainer) restoreUnlandedClaim(rt drainRoute, row *metadata.SpoolRow, st
 }
 
 func stageAtName(stage *drainStage, dest string) bool {
-	if stage == nil {
+	if stage == nil || stage.ino == 0 {
 		return false
 	}
 	st, err := stage.d.nsLstatUnix(stage.rt, dest)
