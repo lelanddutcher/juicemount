@@ -1508,6 +1508,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		drainer.SetOnSymlinkMaterialized(h.onSymlinkMaterialized)
 		drainer.SetOnDirMaterialized(h.onDirMaterialized)
 		drainer.ns = h
+		drainer.attachEngine(h.engine)
 		drainer.onPendingDirNameTaken = h.resolvePendingDirNameTaken
 	}
 	if spool != nil {

@@ -249,13 +249,20 @@ func (h *JuiceMountHandler) removeProbe(rel string) (isDir, ok bool, routed bool
 
 // drainRoute is writeRoute as the drainer captured it for one operation.
 type drainRoute struct {
-	me MetaEngine
-	we WriteEngine
+	me  MetaEngine
+	we  WriteEngine
+	eng Engine
 }
+
+func (r drainRoute) active() bool { return r.me != nil && r.we != nil }
 
 func (d *Drainer) nsRoute() drainRoute {
 	me, we := d.ns.writeRoute() // a nil handler routes nothing
-	return drainRoute{me, we}
+	var eng Engine
+	if d.ns != nil {
+		eng = d.ns.engine
+	}
+	return drainRoute{me: me, we: we, eng: eng}
 }
 
 func (d *Drainer) nsLstat(r drainRoute, rel string) (os.FileInfo, error) {
@@ -281,6 +288,9 @@ func (d *Drainer) nsMkdir(r drainRoute, rel string, perm os.FileMode) error {
 func (d *Drainer) nsMkdirAll(r drainRoute, rel string, perm os.FileMode) error {
 	if r.we == nil {
 		return os.MkdirAll(filepath.Join(d.fuseRoot, rel), perm)
+	}
+	if rel == "." || rel == "" {
+		return nil
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()

@@ -196,6 +196,9 @@ func (b *replacementFUSEIO) Rename(source, destination string) error {
 	if err := b.Check(); err != nil {
 		return err
 	}
+	// This offline replacement transaction stays FUSE-only until PR 0d-2.
+	// Its open parent descriptor and repeated identity checks bind every
+	// operation to one mount instance; WriteEngine has no equivalent parent FD.
 	return unix.Renameat(int(b.parent.Fd()), source, int(b.parent.Fd()), destination)
 }
 
