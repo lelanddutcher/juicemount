@@ -314,7 +314,7 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 	if spool == nil {
 		return nil, errors.New("drainer: spool is required")
 	}
-	if cfg.FuseRoot == "" && (cfg.Engine == nil || !cfg.Engine.Caps().SupportsWriteRPC) {
+	if _, isFUSE := cfg.Engine.(*FUSEEngine); cfg.FuseRoot == "" && (cfg.Engine == nil || isFUSE) {
 		return nil, errors.New("drainer: FuseRoot is required")
 	}
 	if cfg.Workers <= 0 {
@@ -425,20 +425,25 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 	return d, nil
 }
 
+// attachEngine gives the drain's control clients the handler's engine. Any
+// engine but the plain FUSE one is attached whatever its caps are now: a door
+// that connects later then routes the messages without a re-wire. The shared
+// FUSE control client is never given an engine (HybridEngine falls back to it).
 func (d *Drainer) attachEngine(eng Engine) {
-	if eng != nil && eng.Caps().SupportsWriteRPC {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	if d.started || d.stopping {
+		return
+	}
+	if _, isFUSE := eng.(*FUSEEngine); eng != nil && !isFUSE {
 		d.engine = eng
 	}
 	if (spooledMkdirEnabled() || drainDirectEnabled()) && (d.fuseRoot != "" || d.engine != nil) {
-		var ctl *jfsControl
+		ctl := sharedJFSControl(d.fuseRoot)
 		if d.engine != nil {
 			ctl = newEngineJFSControl(d.fuseRoot, d.engine)
-		} else {
-			ctl = sharedJFSControl(d.fuseRoot)
 		}
-		if spooledMkdirEnabled() {
-			d.dirInodes = newDirInodePool(ctl)
-		}
+		d.dirInodes = newDirInodePool(ctl)
 		if drainDirectEnabled() {
 			d.direct = newDirectPublisher(ctl)
 		}

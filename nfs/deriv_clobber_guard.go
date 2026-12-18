@@ -1,8 +1,6 @@
 package nfs
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -185,22 +183,14 @@ func checkDerivClobber(nfsPath, dest, incomingPath string, incomingSize int64) e
 func (d *Drainer) checkDerivClobberRoute(rt drainRoute, nfsPath, dest, incomingPath string, incomingSize int64) error {
 	return checkDerivClobberWithReader(nfsPath, dest, incomingPath, incomingSize, func(name string) (os.FileInfo, error) {
 		return d.nsStat(rt, name, false)
-	}, func() ([]byte, error) {
+	}, func() (*waveformDoc, error) {
 		f, err := d.nsOpenRead(rt, dest)
 		if err != nil {
 			return nil, err
 		}
 		defer f.Close()
-		st, err := f.Stat()
-		if err != nil {
-			return nil, err
-		}
-		b := make([]byte, st.Size())
-		_, err = f.ReadAt(b, 0)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, err
-		}
-		return b, nil
+		// One byte past the cap, so readWaveformDocFrom can refuse an oversize blob.
+		return readWaveformDocFrom(io.NewSectionReader(f, 0, maxWaveformBytes+1), dest)
 	})
 }
 
@@ -208,7 +198,7 @@ func checkDerivClobberWith(nfsPath, dest, incomingPath string, incomingSize int6
 	return checkDerivClobberWithReader(nfsPath, dest, incomingPath, incomingSize, lstat, nil)
 }
 
-func checkDerivClobberWithReader(nfsPath, dest, incomingPath string, incomingSize int64, lstat func(string) (os.FileInfo, error), openExisting func() ([]byte, error)) error {
+func checkDerivClobberWithReader(nfsPath, dest, incomingPath string, incomingSize int64, lstat func(string) (os.FileInfo, error), openExisting func() (*waveformDoc, error)) error {
 	if !isDerivativeBlobPath(nfsPath) {
 		return nil
 	}
@@ -237,10 +227,8 @@ func checkDerivClobberWithReader(nfsPath, dest, incomingPath string, incomingSiz
 		var finer, ok bool
 		if openExisting != nil {
 			if doc, err := readWaveformDoc(incomingPath); err == nil {
-				if b, err := openExisting(); err == nil {
-					if ex, err := readWaveformDocFrom(bytes.NewReader(b), dest); err == nil {
-						finer, ok = waveformDocsFiner(doc, ex)
-					}
+				if ex, err := openExisting(); err == nil {
+					finer, ok = waveformDocsFiner(doc, ex)
 				}
 			}
 		} else {

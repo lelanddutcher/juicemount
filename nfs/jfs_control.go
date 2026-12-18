@@ -105,7 +105,7 @@ func (c *jfsControl) exchangeUntil(msg []byte, maxLen int, want func([]byte) int
 // message number, so a slow message's effect on the drainer, pins and the
 // link follower shows (review M1 of #97).
 func (c *jfsControl) exchangeUntilTimed(msg []byte, maxLen int, want func([]byte) int, timeout time.Duration) ([]byte, time.Duration, time.Duration, error) {
-	if c.engineWrites() {
+	if c.eng != nil {
 		reply, wait, hold, err := engineControl{e: c.eng, class: ControlMeta}.exchangeUntilTimed(msg, maxLen, want, timeout)
 		if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) {
 			err = errControlUnsupported
@@ -166,8 +166,16 @@ func (c *jfsControl) exchangeOwn(msg []byte, maxLen int, want func([]byte) int, 
 // controlFileReachable reports whether the control file exists in the
 // mount. Tests that replace the exchange count it as reachable.
 func (c *jfsControl) controlFileReachable() bool {
-	if c.engineWrites() {
-		return c.eng.Caps().SupportsControlRPC
+	if c.eng != nil {
+		if c.eng.Caps().SupportsControlRPC {
+			return true
+		}
+		// A HybridEngine whose door is down answers over the mount's control
+		// file; never look for one without a mount (root "" is the CWD).
+		if _, hybrid := c.eng.(*HybridEngine); hybrid && c.root != "" {
+			return sharedJFSControl(c.root).controlFileReachable()
+		}
+		return false
 	}
 	if c.testReachable != nil {
 		return c.testReachable()
@@ -475,7 +483,7 @@ func (c *jfsControl) createFiles(files []jfsNewFile) ([]jfsCreated, error) {
 	reply, err := c.exchangeUntil(msg, replyLen, want, jfsCreateFilesTimeout(total))
 	if err != nil {
 		var ns *errControlNotSent
-		if c.engineWrites() && (errors.Is(err, errControlUnsupported) || errors.Is(err, syscall.EINVAL)) {
+		if c.eng != nil && (errors.Is(err, errControlUnsupported) || errors.Is(err, syscall.EINVAL)) {
 			return nil, &errCreateFilesRefused{err}
 		}
 		if errors.As(err, &ns) {

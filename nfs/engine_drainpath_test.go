@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -557,33 +558,39 @@ func TestDrainHybridStagedDrainCompletesWithDoorRootDevZero(t *testing.T) {
 }
 
 func TestDrainHybridDirectPublishCompletes(t *testing.T) {
-	spool, d := newHybridDrainer(t)
-	fake := withFakeCreateFiles(t, d)
-	var st syscall.Stat_t
-	if err := syscall.Stat(filepath.Join(d.fuseRoot, "w"), &st); err != nil {
-		t.Fatal(err)
-	}
-	// The fake door's folder numbers are its own; the fake juicefs finds the
-	// real folder by the number the FUSE mount shows.
-	send := d.direct.send
-	d.direct.send = func(files []jfsNewFile) ([]jfsCreated, error) {
-		for i := range files {
-			files[i].parent = uint64(st.Ino)
-		}
-		return send(files)
-	}
-	payload := patternedPayload(2048, 5)
-	e := writeSpoolEntry(t, spool, "w/notes.xmp", payload)
-	drainOnce(t, d)
-	if fake.count() != 1 {
-		t.Fatalf("%d direct messages, want 1", fake.count())
-	}
-	row, _ := spool.Meta().Get(e.ID())
-	if row == nil || row.DrainState != metadata.DrainDone {
-		t.Fatalf("row %+v, want done (no hold, no mirror conflict on Dev 0)", row)
-	}
-	if n := d.Metrics().DrainsDirect.Load(); n != 1 {
-		t.Fatalf("direct drains %d, want 1", n)
+	for _, tc := range []struct{ name, nfsPath, dir string }{
+		{"folder", "w/notes.xmp", "w"},
+		{"volume root", "root.xmp", ""}, // its parent is the root: no "stat parent: invalid argument"
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spool, d := newHybridDrainer(t)
+			fake := withFakeCreateFiles(t, d)
+			var st syscall.Stat_t
+			if err := syscall.Stat(filepath.Join(d.fuseRoot, tc.dir), &st); err != nil {
+				t.Fatal(err)
+			}
+			// The fake door's folder numbers are its own; the fake juicefs finds the
+			// real folder by the number the FUSE mount shows.
+			send := d.direct.send
+			d.direct.send = func(files []jfsNewFile) ([]jfsCreated, error) {
+				for i := range files {
+					files[i].parent = uint64(st.Ino)
+				}
+				return send(files)
+			}
+			e := writeSpoolEntry(t, spool, tc.nfsPath, patternedPayload(2048, 5))
+			drainOnce(t, d)
+			if fake.count() != 1 {
+				t.Fatalf("%d direct messages, want 1", fake.count())
+			}
+			row, _ := spool.Meta().Get(e.ID())
+			if row == nil || row.DrainState != metadata.DrainDone {
+				t.Fatalf("row %+v, want done (no hold, no mirror conflict on Dev 0)", row)
+			}
+			if n := d.Metrics().DrainsDirect.Load(); n != 1 {
+				t.Fatalf("direct drains %d, want 1", n)
+			}
+		})
 	}
 }
 
@@ -610,5 +617,169 @@ func TestDrainDirectEngineHoldsCompletionWithoutMount(t *testing.T) {
 	}
 	if n := d.Metrics().DrainsDirect.Load(); n != 0 {
 		t.Fatalf("a direct drain was counted: %d", n)
+	}
+}
+
+// ---- Round-2 review regressions ---------------------------------------------
+
+func TestDrainDirectEngineWithFuseRootNeverTouchesDisk(t *testing.T) {
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	cl := newMutClient()
+	payload := []byte("hello held world")
+	a := cl.add(60, "held.bin", wire.Attr{Type: 1, Mode: 0o644, Nlink: 1, Size: uint64(len(payload))})
+	cl.data[a.Inode] = payload
+	e := newDirectEngine(newDSource(cl, enginehost.Status{State: enginehost.StateReady}))
+	t.Cleanup(func() { _ = e.Close() })
+	root := filepath.Join(t.TempDir(), "nonexistent-must-not-touch")
+	h := NewHandler(newMetaPathStore(t), root, WithEngine(e))
+	t.Cleanup(func() { h.StopHandler() })
+	noFUSELstat(t)
+	d.ns, d.fuseRoot, d.dirInodes = h, root, nil
+	d.direct.send = func(files []jfsNewFile) ([]jfsCreated, error) { return []jfsCreated{{ino: a.Inode}}, nil }
+	entry := writeSpoolEntry(t, spool, "w/held.bin", payload)
+	if ok, err := spool.Meta().MarkDraining(entry.ID()); err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	row, err := spool.Meta().Get(entry.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.Open(entry.SpoolFilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	start := time.Now()
+	if !d.drainDirect(d.nsRoute(), row, src, filepath.Join(root, "w/held.bin"), time.Time{}, false, &drainPhases{}) {
+		t.Fatal("drainDirect fell back to a stage")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("drainDirect spun %v", time.Since(start))
+	}
+	if !bytes.Contains(logs.Bytes(), []byte("requires the publisher handle refactor")) {
+		t.Fatalf("completion was not held; log: %s", logs.String())
+	}
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("FuseRoot was touched: %v", err)
+	}
+}
+
+func TestDrainEngineControlGatesWithoutADoor(t *testing.T) {
+	t.Run("direct engine, door gone, no mount", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		decoy := filepath.Join(dir, ".control")
+		if err := os.WriteFile(decoy, []byte("decoy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		src := newDSource(&ctlMutClient{mutClient: newMutClient()}, enginehost.Status{State: enginehost.StateReady})
+		e := newDirectEngine(src)
+		t.Cleanup(func() { _ = e.Close() })
+		ctl := newEngineJFSControl("", e)
+		if !ctl.controlFileReachable() {
+			t.Fatal("control should be reachable while the door is up")
+		}
+		src.mu.Lock()
+		src.cl = nil
+		src.mu.Unlock()
+		if ctl.controlFileReachable() {
+			t.Fatal("control reachable with the door gone (looked at ./.control?)")
+		}
+		if _, _, err := ctl.reserveInodes(1); err == nil {
+			t.Fatal("reserveInodes succeeded with the door gone")
+		}
+		if b, _ := os.ReadFile(decoy); string(b) != "decoy" {
+			t.Fatalf("decoy control file was written: %q", b)
+		}
+	})
+	t.Run("hybrid wired before its door connects", func(t *testing.T) {
+		root := t.TempDir()
+		door := &hDoor{}
+		he := newHybridEngine(NewFUSEEngine(root), door, WithMetaOverDoor(true), WithWritesOverDoor(true), WithControlOverDoor(true))
+		t.Cleanup(func() { _ = he.Close() })
+		d := newWiredDrainer(t, he, root)
+		if d.dirInodes == nil || d.direct == nil || d.dirInodes.ctl.eng != he || d.direct.ctl.eng != he {
+			t.Fatal("a HybridEngine without a door yet was not attached")
+		}
+		cl := &ctlMutClient{mutClient: newMutClient()}
+		door.setClient(cl)
+		if _, _, err := d.dirInodes.ctl.reserveInodes(1); err != nil {
+			t.Fatalf("reserve after the door connected: %v", err)
+		}
+		if _, err := d.direct.ctl.createFiles([]jfsNewFile{{parent: 1, name: "f", data: []byte("x")}}); err != nil {
+			t.Fatalf("create after the door connected: %v", err)
+		}
+		if got := cl.seen(); len(got) != 2 || got[0] != jfsMsgReserveInodes || got[1] != jfsMsgCreateFiles {
+			t.Fatalf("door saw %v", got)
+		}
+	})
+}
+
+type countReadClient struct {
+	*dClient
+	n atomic.Int64
+}
+
+func (c *countReadClient) ReadInto(ctx context.Context, ino, fh, off uint64, dst []byte) (int, error) {
+	n, err := c.dClient.ReadInto(ctx, ino, fh, off, dst)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+func TestDrainWaveformExistingReadIsBounded(t *testing.T) {
+	big := bytes.Repeat([]byte("x"), 12<<20)
+	cl := &countReadClient{dClient: newDClient()}
+	cl.mu.Lock()
+	cl.children = map[uint64]map[string]uint64{1: {".juicemount": 40}, 40: {"derivatives": 41}, 41: {"1": 42}, 42: {"waveform.json": 20}}
+	for _, ino := range []uint64{40, 41, 42} {
+		cl.attrs[ino] = wire.Attr{Inode: ino, Type: 2, Mode: 0o755}
+	}
+	cl.data[20] = big
+	a := cl.attrs[20]
+	a.Uid, a.Size = 0, uint64(len(big))
+	cl.attrs[20] = a
+	cl.mu.Unlock()
+	engine := newDirectEngine(newDSource(cl, enginehost.Status{State: enginehost.StateReady}))
+	t.Cleanup(func() { _ = engine.Close() })
+	h := NewHandler(newMetaPathStore(t), noFUSERoot, WithEngine(engine))
+	t.Cleanup(func() { h.StopHandler() })
+	noFUSELstat(t)
+	oldUID := derivClobberEUID
+	derivClobberEUID = func() int { return 501 }
+	t.Cleanup(func() { derivClobberEUID = oldUID })
+	in := filepath.Join(t.TempDir(), "in.json")
+	if err := os.WriteFile(in, []byte(`{"version":2,"sample_rate":48000,"samples_per_pixel":1024,"length":10}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &Drainer{ns: h, fuseRoot: noFUSERoot}
+	const rel = ".juicemount/derivatives/1/waveform.json"
+	var clash *errDerivClobber
+	if err := d.checkDerivClobberRoute(d.nsRoute(), rel, rel, in, 70); !errors.As(err, &clash) {
+		t.Fatalf("oversize existing waveform = %v, want a refusal (fail closed)", err)
+	}
+	if n := cl.n.Load(); n > maxWaveformBytes+1 {
+		t.Fatalf("read %d bytes of the existing blob, cap is %d", n, maxWaveformBytes+1)
+	}
+}
+
+func TestDrainAttachEngineKeepsPoolsAndHonoursLifecycle(t *testing.T) {
+	t.Setenv("JM_SPOOL_MKDIR", "0")
+	t.Setenv("JM_DRAIN_DIRECT_CREATE", "1")
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	if d.dirInodes == nil || d.direct == nil {
+		t.Fatalf("JM_SPOOL_MKDIR=0 with direct create on left no number pool: dirInodes=%v direct=%v", d.dirInodes, d.direct)
+	}
+	_ = spool
+	pool, direct := d.dirInodes, d.direct
+	d.Stop(time.Second)
+	cl := &ctlMutClient{mutClient: newMutClient()}
+	e := newDirectEngine(newDSource(cl, enginehost.Status{State: enginehost.StateReady}))
+	t.Cleanup(func() { _ = e.Close() })
+	d.attachEngine(e)
+	if d.dirInodes != pool || d.direct != direct || d.engine != nil {
+		t.Fatal("attachEngine changed the pools of a stopped drainer")
 	}
 }

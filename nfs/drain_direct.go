@@ -242,6 +242,9 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		return true
 	}
 	parentPath := filepath.Dir(row.NFSPath)
+	if parentPath == "." || parentPath == "/" {
+		parentPath = "" // a file in the volume root: its parent is the root
+	}
 	if !rt.active() {
 		parentPath = filepath.Dir(dest)
 	}
@@ -260,7 +263,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		return true
 	}
 	dev := uint64(pst.Dev) //nolint:unconvert // int32 on Darwin
-	if rt.active() && d.fuseRoot != "" {
+	if rt.active() && d.hasFUSEMount(rt) {
 		if fi, statErr := os.Stat(filepath.Join(d.fuseRoot, parentPath)); statErr == nil {
 			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
 				dev = uint64(st.Dev)
@@ -486,6 +489,13 @@ func (d *Drainer) openPublished(rt drainRoute, rel string) (drainReadFile, error
 	}
 }
 
+// hasFUSEMount reports whether this drain may touch the mount: a DirectEngine
+// never does, even when a FuseRoot is configured.
+func (d *Drainer) hasFUSEMount(rt drainRoute) bool {
+	_, direct := rt.eng.(*DirectEngine)
+	return d.fuseRoot != "" && !direct
+}
+
 // finishPublished completes a row whose bytes the name dest holds as inode
 // ino (published by this drain, or recognised as its own): the same checks
 // and completion as the stage path after its rename.
@@ -496,7 +506,7 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 	// through FUSE (keeping openPublished's negative-cache wait) even when the
 	// namespace route is active. Only a mount-less engine has no such handle.
 	openRt := rt
-	if d.fuseRoot != "" {
+	if d.hasFUSEMount(rt) {
 		openRt = drainRoute{}
 	}
 	f, err := d.openPublished(openRt, dest)
@@ -558,22 +568,10 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 			return
 		}
 	}
-	var rootInfo os.FileInfo
-	var rootErr error
-	if rt.active() {
-		ctx, cancel := writeCtx()
-		a, err := rt.me.Stat(ctx, NodeRef{Ino: directRootInode, RelPath: ""})
-		cancel()
-		if err != nil {
-			rootErr = err
-		} else {
-			rootInfo = engineFileInfo{name: "", a: a}
-		}
-	} else {
-		rootInfo, rootErr = os.Stat(d.fuseRoot)
-	}
-	if fi, statErr := rootInfo, rootErr; statErr == nil {
-		if sys, ok := fi.Sys().(*syscall.Stat_t); ok && sys.Dev != 0 && uint64(sys.Dev) != dev { //nolint:unconvert // int32 on Darwin
+	// osf is a FUSE descriptor here, so the mount's device is the FUSE one (the
+	// door's stat shows Dev 0 and would hide a remount).
+	if fi, statErr := os.Stat(d.fuseRoot); statErr == nil {
+		if sys, ok := fi.Sys().(*syscall.Stat_t); ok && uint64(sys.Dev) != dev { //nolint:unconvert // int32 on Darwin
 			d.failTransient(row, fmt.Errorf("dest device %d != current mount device %d (remount raced the publish): %w",
 				dev, sys.Dev, pin.ErrFUSEIdentityGate))
 			return
