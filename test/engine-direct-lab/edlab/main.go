@@ -1,0 +1,190 @@
+//go:build linux
+
+// Command edlab runs the cases of the engine-direct lab. It runs as root inside
+// a client container (run.sh starts it), where it starts the real server, mounts
+// it with the Linux kernel's NFSv3 client, does what applications do, breaks
+// things, and compares every byte with a second JuiceFS client of the volume.
+//
+//	edlab fixture                      write the shared files (once per lab)
+//	edlab case -name rewrite -arm direct -profile lan [-long] [-break]
+//	edlab hold -arm direct [-seconds 60] start and mount the server, then wait
+//	edlab summary RESULTS.jsonl        the table
+//
+// A case prints one JSON line. Exit status 0: the case passed; 1: it failed.
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"time"
+)
+
+// retryWindow is the longest an application may wait for one call: the app
+// gives up an in-flight read after this long (pin.OfflineReadStallWindow).
+const retryWindow = 90 * time.Second
+
+type check struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// result is one case, once, on one arm.
+type result struct {
+	Case    string         `json:"case"`
+	Arm     string         `json:"arm"`
+	Profile string         `json:"profile"`
+	Run     int            `json:"run"`
+	Long    bool           `json:"long,omitempty"`
+	Broken  bool           `json:"broken,omitempty"` // a fault was planted: the case must fail
+	Pass    bool           `json:"pass"`
+	Checks  []check        `json:"checks"`
+	Numbers map[string]any `json:"numbers,omitempty"`
+	Errors  []string       `json:"first_errors,omitempty"`
+	TookS   float64        `json:"took_s"`
+}
+
+func (r *result) check(name string, ok bool, format string, args ...any) {
+	r.Checks = append(r.Checks, check{name, ok, fmt.Sprintf(format, args...)})
+}
+
+func (r *result) set(name string, v any) { r.Numbers[name] = v }
+
+type options struct {
+	arm, profile string
+	run          int
+	long, broken bool
+	seconds      int
+	hangLimit    time.Duration
+	spoolGB      int
+	files        int
+	again        bool
+	settle       time.Duration
+	env          []string // added to the server's environment
+}
+
+type caseFunc func(*lab, *result)
+
+var cases = map[string]caseFunc{
+	"rewrite":  caseRewrite,
+	"kill":     caseKill,
+	"busy":     caseBusy,
+	"flags":    caseFlags,
+	"pins":     casePins,
+	"replace":  caseReplace,
+	"rename":   caseRename,
+	"spool":    caseSpool,
+	"freeze":   caseFreeze,
+	"linkdown": caseLinkDown,
+	"restart":  caseRestart,
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: edlab fixture | case -name NAME -arm fuse|direct -profile lan|abroad | summary FILE...")
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "fixture":
+		if err := fixture(); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab fixture:", err)
+			os.Exit(1)
+		}
+	case "hold":
+		hold(os.Args[2:])
+	case "case":
+		os.Exit(runCase(os.Args[2:]))
+	case "summary":
+		if err := summary(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab summary:", err)
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "edlab: unknown command %q\n", os.Args[1])
+		os.Exit(2)
+	}
+}
+
+// hold starts the server of one arm on a clean state and mounts it at /vol, for
+// work by hand with docker exec.
+func hold(args []string) {
+	fs := flag.NewFlagSet("hold", flag.ExitOnError)
+	o := options{profile: "lan", hangLimit: retryWindow}
+	fs.StringVar(&o.arm, "arm", "direct", "JM_ENGINE: fuse or direct")
+	fs.StringVar(&o.profile, "profile", "lan", "the link profile run.sh applied")
+	seconds := fs.Int("seconds", 60, "how long to serve")
+	_ = fs.Parse(args)
+	l := newLab(o, "hold")
+	l.cleanSlate()
+	l.start(serverOpts{})
+	fmt.Println("serving " + l.dir)
+	time.Sleep(time.Duration(*seconds) * time.Second)
+	l.teardown()
+}
+
+func runCase(args []string) int {
+	var o options
+	fs := flag.NewFlagSet("case", flag.ExitOnError)
+	name := fs.String("name", "", "the case")
+	fs.StringVar(&o.arm, "arm", "direct", "JM_ENGINE: fuse or direct")
+	fs.StringVar(&o.profile, "profile", "lan", "the link profile run.sh applied")
+	fs.IntVar(&o.run, "run", 1, "run number, kept in the result")
+	fs.BoolVar(&o.long, "long", false, "the long version (kill: 10 minutes and 20 GB; rename: 100 per run)")
+	fs.BoolVar(&o.broken, "break", false, "plant a fault this case must catch")
+	fs.IntVar(&o.seconds, "seconds", 0, "length of a timed case (0 = its default)")
+	fs.DurationVar(&o.hangLimit, "hang-limit", retryWindow, "the longest one call may take")
+	fs.IntVar(&o.spoolGB, "spool-gb", 1, "spool: the write buffer; with 3 the file fits, and the case must pass")
+	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10)")
+	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state")
+	fs.DurationVar(&o.settle, "settle", 0, "replace: wait before the first read; with 15s the case must pass")
+	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
+		o.env = append(o.env, v)
+		return nil
+	})
+	_ = fs.Parse(args)
+	fn := cases[*name]
+	if fn == nil || (o.arm != "fuse" && o.arm != "direct") {
+		names := make([]string, 0, len(cases))
+		for n := range cases {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		fmt.Fprintf(os.Stderr, "edlab: -name is one of %s; -arm is fuse or direct\n", strings.Join(names, ", "))
+		return 2
+	}
+	r := &result{Case: *name, Arm: o.arm, Profile: o.profile, Run: o.run, Long: o.long, Broken: o.broken, Numbers: map[string]any{}}
+	start := time.Now()
+	l := newLab(o, *name)
+	l.cleanSlate()
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				f, ok := p.(labFailure)
+				if !ok {
+					panic(p)
+				}
+				r.check("ran", false, "%s", f)
+			}
+		}()
+		fn(l, r)
+	}()
+	l.teardown()
+	r.Errors = l.rec.first
+	r.Pass = len(r.Checks) > 0
+	for _, c := range r.Checks {
+		r.Pass = r.Pass && c.OK
+	}
+	r.TookS = round(time.Since(start).Seconds())
+	b, _ := json.Marshal(r)
+	fmt.Println(string(b))
+	if !r.Pass {
+		return 1
+	}
+	return 0
+}
+
+func round(f float64) float64 { return float64(int64(f*1000+0.5)) / 1000 }

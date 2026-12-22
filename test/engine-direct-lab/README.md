@@ -1,0 +1,153 @@
+# Engine-direct lab
+
+JuiceMount on a Mac needs macFUSE, a kernel extension that each user must
+allow in Recovery mode. `JM_ENGINE=direct` works without it: a helper process
+(`juicefs jm-engine --jm-direct`) reads and writes the volume, and the NFS
+server talks to it over a private Unix socket. It is off by default.
+
+This lab tells when `direct` is good enough to replace the FUSE mount. It runs
+the real server (`cmd/jm5`), the real bundled `juicefs`, Redis behind the
+server's RESP proxy, and the object store. Every case also runs with
+`JM_ENGINE=fuse`, for comparison.
+
+## Run it
+
+You need Docker with Compose v2, Go, jq, gcc with a static libc, and a Linux
+kernel with FUSE, NFSv3 client support and `pidfd_getfd` (5.6 or later).
+
+```sh
+cd test/engine-direct-lab
+export TMPDIR=/some/short/path     # optional; Unix sockets need short paths
+./run.sh up                        # about 2 minutes; the first build takes longer
+./run.sh case rewrite lan          # one case, both arms
+./run.sh case kill lan direct      # one case, one arm
+./run.sh all lan                   # every case, 20 minutes for each arm
+./run.sh all abroad                # 20 minutes for each arm
+./run.sh long lan                  # kill for 10 minutes with a 20 GB read
+./run.sh long abroad               # 100 renames in each of 5 runs
+./run.sh selfcheck                 # plant a fault in each case; see below
+./run.sh summary                   # the table of the last run
+./run.sh down                      # remove every container, network and volume
+```
+
+`run.sh` uses `../remote-lab` for the servers, the link and its profiles, as
+its own Docker project (`ED_PROJECT`, subnets under `ED_NET`). It publishes no
+port. The first kernel mount loads the host's `nfsv3` module, if it is not
+loaded already. That, and the `tc` modules of the remote lab, are the only
+effects on the host.
+
+The arms take turns. If both ran at the same time, they would be two Macs that
+work on one volume, and one would change the results of the other. To run them
+at the same time, start a second lab and give each one arm:
+
+```sh
+export ED_PROJECT=jm-engine-lab-b ED_STATE=.state-engine-b ED_NET=10.238
+./run.sh up && ED_ARMS=direct ./run.sh all lan
+```
+
+Do not run `up`, `build` or `probe` while a case runs: a client executes the
+programs that they replace.
+
+`ED_BIN=DIR ./run.sh up` tests binaries built elsewhere (`jm5`, `juicefs` and
+`jmapp`), for example the ones of another commit.
+
+## The parts
+
+| Part | What it is |
+|---|---|
+| `<project>-fuse`, `<project>-direct` | One client container for each arm, with its own network name space, block cache and write buffer. Each logs in to the proxy as an enrolled Mac, never as admin. |
+| `/vol` in a client | The server's NFS export, mounted by the **Linux kernel's NFSv3 client** with the app's mount options, as far as Linux has them. All application calls go through it. |
+| `/mate` in a client | The teammate: a second JuiceFS client of the volume. It makes the files, replaces them, and checks the bytes on the server. |
+| `edlab/` | The program that runs a case in a client: it starts `jm5`, mounts it, acts as the applications, breaks things and compares. |
+| `mountprobe/` | On a Mac, the app reads the mount table and holds its FUSE mount through a small macOS helper. This stands in for it on Linux, so the fuse arm uses the app's own mount code and arguments. |
+| `app/labmain.go.txt` | `cmd/jm5` has no pins. For the case `pins`, `run.sh` builds the app's library (`./bridge`) as a program (`jmapp`). This file starts it. |
+
+The volume keeps deleted files in the trash for one day, as a real server does.
+
+## The cases
+
+| Case | What happens | Passes when |
+|---|---|---|
+| `rewrite` | On files that are on the volume already: copy over one, append to one, truncate one to 0. Also write a new file with a 60 s pause in the middle. | Every call succeeds. The SHA-256 on the server is equal. |
+| `kill` | `kill -9` the helper every 30 s during a long read, a copy and 100 saves. The first kill comes after 10 s. | 0 application errors, equal checksums. |
+| `busy` | List a folder of 5,000 files in a loop, save 200 times and read a clip at the same time. | 0 errors. The helper's count of open handles returns to its start value. |
+| `flags` | Start the FUSE mount and the helper for each of the four link classes. | The arguments are equal, except those that only a mount or only a helper has. |
+| `pins` | Set the cache to 250 MiB, pin 300 MiB, read 400 MiB of other data. Then kill and start the app, and do it again. | Reading the pinned files downloads nothing. |
+| `replace` | A teammate replaces a file. Open and read it at once. 100 files. | New bytes, 100 of 100. A retry that ends in new bytes is good. |
+| `rename` | Rename files in a folder eight levels deep, 5 runs. | `direct` takes at most 1.5 times the fuse time (the table compares the medians). |
+| `spool` | Copy 1.5 GiB with a write buffer of 1 GiB. | No error, equal SHA-256. |
+| `freeze` | Stop the helper with SIGSTOP while reading, saving and listing. | No call takes longer than 90 s. No accepted save is lost. |
+| `linkdown` | Drop every packet for 60 s during the same work. | The same. |
+| `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
+
+90 s is how long the server lets a read wait for a lost backend
+(`pin.OfflineReadStallWindow`).
+
+An application error is any failed system call: `open`, `read`, `write`,
+`fsync`, `rename`, `close` or a listing. "Try again" answers of the server are
+not errors, because the kernel repeats them, as macOS does. In `freeze` and
+`linkdown` errors are counted in the result (`errors`), but they do not fail
+the case.
+
+On the fuse arm, "the helper" is the `juicefs mount` process. After a kill, the
+app mounts again through its unmount helper, which exists only on macOS. So the
+fuse arm of `kill` always fails here, at the first kill. That result says
+nothing about the product.
+
+Most cases take one to two minutes. `pins` takes up to four: the app makes its
+cache larger for a pinned set on a pass that runs once a minute. A case that
+fails can take longer, because it waits 60 s for uploads and 90 s for a call.
+
+Flags after the arm change a case, for example
+`./run.sh case replace lan direct -settle 15s`:
+
+| Flag | Meaning |
+|---|---|
+| `-seconds N` | The length of `kill`, `busy`, `freeze`, `linkdown`, or of the pause in `rewrite`. |
+| `-files N` | `kill`, `busy`: the saves go to N files in turn. |
+| `-again` | `busy`: at the end, stop the server and start it on the same state. |
+| `-settle D` | `replace`: wait before the first read. With `15s` the case must pass. |
+| `-spool-gb N` | `spool`: the write buffer. With `3` the file fits, and the case must pass. |
+| `-hang-limit D` | The longest that one call may take. |
+| `-env NAME=VALUE` | One more variable for the server. |
+| `-break` | Plant the fault of `selfcheck`. |
+
+To work by hand, `docker exec <project>-direct /lab/bin/edlab hold -arm direct`
+starts the server, mounts it at `/vol` and waits for 60 s.
+
+On `abroad` (200 ms, 1 % loss, 30 Mbit/s) `kill` copies one file of 16 MiB and
+`busy` saves 48 times, because the uplink carries no more in a minute. `flags`,
+`pins` and `spool` do not run there: the link class is set and not measured,
+and 1.5 GiB would take an hour.
+
+## Read a result
+
+Each case prints one JSON line to `results/<time>/results.jsonl` (`ED_OUT`
+chooses another folder): the checks with their details, numbers such as
+`longest_call_s`, and the first errors with their time. The logs of the server,
+the helper and the mount are beside it.
+
+`run.sh selfcheck` proves that a case can fail. On the fuse arm it plants one
+fault in each case: one changed byte on the server, a lost file, a forgotten
+handle, another link class, one pinned file of 30, a slow rename. The check that
+looks for that fault must report it. A case that fails for another reason does
+not count. It takes about 20 minutes.
+
+## What it does not show
+
+The lab has no Mac. These need one:
+
+- The macOS NFS client. Its page cache, its waits between retries (4, 8, 16,
+  30 s; Linux waits 5 s), its caches for names and attributes, `mmap`, and what
+  Finder, Premiere or Resolve do with an error.
+- Finder itself. `copy` here writes 1 MiB at a time and then sets the date. It
+  writes no extended attributes and no `._` files.
+- macFUSE. The fuse arm uses Linux FUSE, whose kernel caches and limits
+  differ. The app cannot recover from a killed mount here (see `kill`).
+- A crash of the app at level `fuse`: the next start clears the lost mount
+  through the same macOS helper. `pins` and `restart` quit the app normally.
+- The shipped app. `jm5` and `jmapp` run the engine in their own process. The
+  installed app runs it in a background service.
+- Sleep and wake, a change of network, and the app's own classification of the
+  link. The lab sets the class: `fast` on lan, `slow` on abroad.
+- Speed on a real network. The lab's servers and clients share one machine.
