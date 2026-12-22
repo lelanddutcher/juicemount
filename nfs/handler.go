@@ -1022,6 +1022,10 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		testRefuseFUSEContentReads: testguard.RefuseFUSEContentReads(),
 		engine:                     ho.engine,
 	}
+	// Entries that wait for their upload keep these numbers across a restart, so
+	// a new run must not count from the same start: the clock is past every
+	// number an earlier run gave out.
+	h.inodeCounter.Store(uint64(time.Now().UnixNano()))
 	if h.engine == nil && fusePath != "" {
 		h.engine, h.ownsEngine = NewFUSEEngine(fusePath), true
 	}

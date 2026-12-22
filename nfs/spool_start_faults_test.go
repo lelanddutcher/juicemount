@@ -301,3 +301,18 @@ func TestHeldFileDoesNotBlockItsFolders(t *testing.T) {
 	_, spool2, _ = relaunch(t, next, spool2, root)
 	kept(held)
 }
+
+// A file made after a restart must not take the file number of a save that
+// still waits: the waiting save would leave the folder listing.
+func TestNewFileAfterRestartKeepsWaitingSaveListed(t *testing.T) {
+	jfs, spool, _, root := newSpoolWiredHandlerNoDrain(t)
+	simulateNFSCreateThenWrite(t, jfs, "waiting.mov", patternedPayload(8<<10, 1), 8<<10)
+	spool.sweepOnce(0)
+	next, _, _ := relaunch(t, jfs, spool, root)
+	for i := range 3 {
+		simulateNFSCreateThenWrite(t, next, fmt.Sprintf("new%d.mov", i), patternedPayload(8<<10, 2), 8<<10)
+	}
+	if next.handler.store.LookupByPath("waiting.mov") == nil {
+		t.Fatal("the waiting save is no longer listed")
+	}
+}
