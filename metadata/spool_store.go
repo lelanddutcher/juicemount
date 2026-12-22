@@ -1846,9 +1846,9 @@ func (s *SpoolStore) RestoreDrainBase(id int64, ino uint64, prev SpoolBase) erro
 	pIno, pMt, pCt, pLen := prev.columns()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?
+	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?
 	 WHERE id=? AND drain_state=? AND base_ino=? AND base_mtime_ns=? AND base_ctime_ns=?`,
-		pIno, pMt, pCt, pLen, id, DrainDraining, wIno, wMt, wCt)
+		pIno, pMt, pCt, pLen, prev.CtimeNs, id, DrainDraining, wIno, wMt, wCt)
 	if err != nil {
 		return fmt.Errorf("spool restore base %d: %w", id, err)
 	}
