@@ -704,6 +704,9 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	requeue := requeueFunc(co.add)
 	rc.keyspaceRequeue.Store(&requeue)
 	defer rc.keyspaceRequeue.Store(nil)
+	urgent := requeueFunc(co.addNow)
+	rc.keyspaceUrgent.Store(&urgent)
+	defer rc.keyspaceUrgent.Store(nil)
 	if attrCo != nil {
 		attrRequeue := requeueFunc(attrCo.add)
 		rc.attrRequeue.Store(&attrRequeue)
@@ -1038,6 +1041,11 @@ type inodeCoalescer struct {
 	batchStart time.Time
 	timer      *time.Timer
 	stopped    bool
+	// A request waits for one of the folders: flush at this time, whatever
+	// else is added. asked keeps a folder from being read again for the next
+	// request at once.
+	due   time.Time
+	asked map[uint64]time.Time
 
 	// tuningFn and apply turn this into another feed's coalescer (the file
 	// attribute push, keyspace_attr.go). Nil means the directory feed:
@@ -1089,11 +1097,51 @@ func (c *inodeCoalescer) add(inode uint64) {
 	if remaining < delay {
 		delay = remaining
 	}
+	if left := time.Until(c.due); !c.due.IsZero() && left < delay {
+		delay = left
+	}
+	c.armLocked(delay)
+}
+
+func (c *inodeCoalescer) armLocked(delay time.Duration) {
 	if c.timer == nil {
 		c.timer = time.AfterFunc(delay, c.flush)
 	} else {
 		c.timer.Reset(delay)
 	}
+}
+
+const (
+	urgentDelay  = 10 * time.Millisecond // collects what one request asks for
+	urgentRepeat = time.Second
+)
+
+// addNow is add for a folder a request waits for: it is read without the
+// debounce, at most once per urgentRepeat.
+func (c *inodeCoalescer) addNow(inode uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.stopped || now.Sub(c.asked[inode]) < urgentRepeat {
+		return
+	}
+	for i, at := range c.asked {
+		if now.Sub(at) >= urgentRepeat {
+			delete(c.asked, i)
+		}
+	}
+	if c.asked == nil {
+		c.asked = make(map[uint64]time.Time)
+	}
+	c.asked[inode] = now
+	if len(c.dirty) == 0 {
+		c.batchStart = now
+	}
+	c.dirty[inode] = struct{}{}
+	if c.due.IsZero() {
+		c.due = now.Add(urgentDelay)
+	}
+	c.armLocked(time.Until(c.due))
 }
 
 // flush swaps out the dirty set and reconciles each unique inode (or promotes
@@ -1112,7 +1160,7 @@ func (c *inodeCoalescer) flush() {
 	}
 	batch := c.dirty
 	c.dirty = make(map[uint64]struct{})
-	c.batchStart = time.Time{}
+	c.batchStart, c.due = time.Time{}, time.Time{}
 	tuning := c.tuning()
 	c.mu.Unlock()
 
@@ -1482,8 +1530,9 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 	}
 
 	var still []func() bool
+	var before map[string]rowState
 	if strict {
-		before := rc.folderState(storeParent)
+		before = rc.folderState(storeParent)
 		still = append(still, func() bool { return maps.Equal(before, rc.folderState(storeParent)) })
 	}
 
@@ -1584,10 +1633,27 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		}
 	}
 
-	// An inode that a save of this client holds goes to that save; the volume's
-	// name gets a temporary one (saved_names.go).
+	// An inode that a save of this client holds goes to that save, and one that
+	// another link of the file holds stays there. This name gets a temporary
+	// one (saved_names.go).
+	named := make(map[uint64]bool)
+	links := make(map[string]uint64) // the names here of files with several
+	for _, c := range children {
+		if !c.isDir && decodeInodeNlink(attrByInode[c.inode]) > 1 {
+			links[c.childPath] = c.inode
+		}
+	}
 	for i, c := range children {
-		if !c.isDir && rc.store.saveHolds(c.inode, c.childPath) {
+		linked := links[c.childPath] != 0
+		second := linked && named[c.inode]
+		if at := rc.store.linkHolder(c.inode, c.childPath); linked && at != nil {
+			// A name that left this folder does not keep it.
+			second = second || path.Dir(c.childPath) != path.Dir(at.Path) || links[at.Path] == c.inode
+		}
+		if linked && !second {
+			named[c.inode] = true
+		}
+		if !c.isDir && (second || rc.store.saveHolds(c.inode, c.childPath)) {
 			children[i].inode = rc.store.temporaryInodeOf(c.childPath)
 			if attr, ok := attrByInode[c.inode]; ok {
 				attrByInode[children[i].inode] = attr
@@ -1604,7 +1670,20 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 	}
 	// Whatever happens below, a folder whose own row this read moves takes the
 	// rows below it along: no later read would find that they stayed behind.
-	defer rc.followMovedFolders(rc.traceFormerNames(toUpsert, attrByInode))
+	folders := rc.traceFormerNames(toUpsert, attrByInode, links)
+	defer rc.followMovedFolders(folders)
+	if len(folders) > 0 && (!strict || still[0]()) {
+		rc.lifecycleMu.Lock()
+		rc.store.replacementObservationMu.Lock()
+		for _, m := range folders {
+			rc.standIn(m.old, m.new, m.inode) // a save below it stays listed
+		}
+		rc.store.replacementObservationMu.Unlock()
+		rc.lifecycleMu.Unlock()
+		if strict {
+			before = rc.folderState(storeParent)
+		}
+	}
 	for _, c := range children {
 		if _, _, ok := decodeInodeAttr(attrByInode[c.inode]); !ok {
 			rc.scheduleAttrRetryWithBackend(dirInode, token.backend)

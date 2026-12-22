@@ -679,6 +679,14 @@ func (s *Store) RecoverShadow(rec evictedShadow, inode uint64) *Entry {
 		s.cachePublicationMu.Unlock()
 		return nil
 	}
+	// The file is live at another path by now: a folder read came first.
+	if now := s.inodeCache[inode]; now != nil && now.Inode == inode && now.Path != e.Path {
+		delete(s.recentlyEvicted, inode)
+		result := now.snapshot()
+		s.mu.Unlock()
+		s.cachePublicationMu.Unlock()
+		return result
+	}
 	if old != nil {
 		s.removeFromChildrenIdx(old)
 	}
@@ -1711,7 +1719,15 @@ func (s *Store) LookupByInode(inode uint64) *Entry {
 func (s *Store) lookupByInodeRAM(inode uint64) *Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.inodeCache[inode].snapshot()
+	e := s.inodeCache[inode]
+	if e != nil && e.Inode != inode && syntheticInode(inode) {
+		// The handle of a file created here, from before the volume gave it an
+		// inode: it follows the file to its present name.
+		if at := s.inodeCache[e.Inode]; at != nil && at.Inode == e.Inode {
+			e = at
+		}
+	}
+	return e.snapshot()
 }
 
 // LookupByPath returns the entry at the given path, or nil.
@@ -1751,7 +1767,8 @@ func (s *Store) LookupCachedFileIdentity(name string) (CachedFileIdentity, bool)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	e := s.pathCache[name]
-	if e == nil || e.IsDir || e.LocalOnly || !e.MtimeNsecKnown || e.cacheIdentity == 0 || e.Version.Incarnation == "" || e.Version.Revision <= 0 {
+	if e == nil || e.IsDir || e.LocalOnly || !e.MtimeNsecKnown || e.cacheIdentity == 0 || e.Version.Incarnation == "" || e.Version.Revision <= 0 ||
+		s.SavedOver(e.Inode, e.Path) {
 		return CachedFileIdentity{}, false
 	}
 	return CachedFileIdentity{e.Path, e.Inode, e.Size, e.Mtime.UnixNano(), e.Version, e.cacheIdentity}, true

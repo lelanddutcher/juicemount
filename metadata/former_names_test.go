@@ -38,8 +38,14 @@ func TestFolderReadDropsTheFormerNameOfAFile(t *testing.T) {
 	r.list(1, "a.mov", 43, false, 7)
 	r.list(1, "b.mov", 43, false, 7) // a second link of a.mov: both names exist
 	r.nlink["i43"] = 2
-	if err := r.rc.reconcileDir(1); err != nil {
-		t.Fatal(err)
+	for range 3 { // both names are listed, now and after the next read
+		if err := r.rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		r.want(t, ".", "a.mov", "b.mov", "new.mov")
+	}
+	if e := s.LookupByPath("b.mov"); e.Size != 7 {
+		t.Errorf("the second link has %d bytes, want 7", e.Size)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -57,9 +63,8 @@ func TestFolderReadDropsTheFormerNameOfAFile(t *testing.T) {
 	if slices.Contains(got, "old.mov") || !slices.Contains(got, "new.mov") {
 		t.Errorf("after a restart the folder lists %v, want new.mov and no old.mov", got)
 	}
-	var links int
-	if err := again.db.QueryRow(`SELECT COUNT(*) FROM entries WHERE inode=43`).Scan(&links); err != nil || links != 2 {
-		t.Errorf("a file with two links has %d rows (%v), want 2", links, err)
+	if !slices.Contains(got, "a.mov") || !slices.Contains(got, "b.mov") {
+		t.Errorf("after a restart the folder lists %v, want both links", got)
 	}
 }
 
@@ -174,5 +179,124 @@ func TestFolderReadDoesNotUndoAFreshRename(t *testing.T) {
 	r.want(t, ".", "b.mov")
 	if reads != 2 {
 		t.Errorf("the folder was read %d times, want 2", reads)
+	}
+}
+
+// A file with links in two folders: each folder lists it, also after a full
+// SCAN, and after one of the names is renamed or removed.
+func TestEveryLinkOfAFileIsListed(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	r.put(t, MakeEntry("in", true, 0, peerMtime, 20))
+	r.put(t, MakeEntry("out", true, 0, peerMtime, 21))
+	r.list(20, "take.mov", 43, false, 7)
+	r.list(21, "best.mov", 43, false, 7)
+	r.nlink["i43"] = 2
+	r.read(t, 20, 21, 20)
+	r.want(t, "in", "take.mov")
+	r.want(t, "out", "best.mov")
+	r.wantHandle(t, 43, "in/take.mov", 7)
+
+	epoch, err := r.s.CaptureStoreEpoch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.ScanUpsertBatch([]*Entry{MakeEntry("out/best.mov", false, 9, peerMtime, 43)}, epoch, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.want(t, "in", "take.mov")
+	r.want(t, "out", "best.mov")
+	if e := r.s.LookupByPath("out/best.mov"); e.Size != 9 {
+		t.Errorf("the SCAN's size did not land: %d", e.Size)
+	}
+
+	// The name that holds the inode is renamed, and then removed.
+	r.mu.Lock()
+	r.dirs[20] = map[string]string{}
+	r.mu.Unlock()
+	r.list(20, "take0.mov", 43, false, 7)
+	r.read(t, 20) // by a client without events: the folder read alone
+	r.want(t, "in", "take0.mov")
+	r.wantHandle(t, 43, "in/take0.mov", 7)
+	r.rename("in/take0.mov", "in/take1.mov", 43, false)
+	r.want(t, "in", "take1.mov")
+	r.want(t, "out", "best.mov")
+	r.mu.Lock()
+	r.dirs[20] = map[string]string{}
+	r.nlink["i43"] = 1
+	r.mu.Unlock()
+	r.read(t, 20, 21)
+	r.want(t, "in")
+	r.want(t, "out", "best.mov")
+	r.wantHandle(t, 43, "out/best.mov", 7)
+}
+
+// JuiceFS does not give an inode twice, but a restore can bring one back, and
+// the mirror must not mix two files up over it.
+func TestAnInodeThatComesBackAsAnotherFile(t *testing.T) {
+	for name, events := range map[string]bool{"by events": true, "by folder reads": false} {
+		r := newPeerRig(t, openTestStore(t))
+		for _, e := range []*Entry{
+			MakeEntry("in", true, 0, peerMtime, 20),
+			MakeEntry("in/old.mov", false, 1000, peerMtime, 50),
+			MakeEntry("in/same.mov", false, 1000, peerMtime, 51),
+		} {
+			r.put(t, e)
+		}
+		r.list(1, "in", 20, true, 0)
+		r.list(20, "new.mov", 50, false, 4)
+		r.list(20, "same.mov", 51, false, 9)
+		if events { // the create overtakes the delete
+			r.rc.applyEvent(MetadataEvent{Op: "create", Path: "in/new.mov", Inode: 50, Size: 4, Mtime: peerMtime.Unix()})
+			r.rc.applyEvent(MetadataEvent{Op: "delete", Path: "in/old.mov"})
+			r.rc.applyEvent(MetadataEvent{Op: "delete", Path: "in/same.mov"})
+			r.rc.applyEvent(MetadataEvent{Op: "create", Path: "in/same.mov", Inode: 51, Size: 9, Mtime: peerMtime.Unix()})
+			if !r.wasRequeued(20) {
+				t.Errorf("%s: the folder is not read again", name)
+			}
+		}
+		r.read(t, 20, 1, 20, 1)
+		r.want(t, ".", "in")
+		r.want(t, "in", "new.mov", "same.mov")
+		r.wantHandle(t, 50, "in/new.mov", 4)
+		r.wantHandle(t, 51, "in/same.mov", 9)
+		if shadow, ok := r.s.LookupRecentlyEvicted(50); ok {
+			if e := r.s.RecoverShadow(shadow, 50); e != nil && e.Path == "in/old.mov" {
+				t.Errorf("%s: the deleted file came back: %+v", name, e)
+			}
+		}
+		r.want(t, "in", "new.mov", "same.mov")
+	}
+}
+
+// A request that waits for a folder has it read at once, and what others add
+// meanwhile does not put that off. It is not read again for each request.
+func TestAFolderARequestWaitsForIsReadAtOnce(t *testing.T) {
+	batches := make(chan []uint64, 10)
+	r := newPeerRig(t, openTestStore(t))
+	c := newInodeCoalescer(r.rc)
+	c.tuningFn = func() coalescerTuning {
+		return coalescerTuning{debounce: time.Hour, maxWait: time.Hour, burstCeiling: 200}
+	}
+	c.apply = func(batch []uint64) { batches <- batch }
+	defer c.stop()
+	c.add(1)
+	for range 5 {
+		c.addNow(2)
+		c.add(3)
+	}
+	select {
+	case got := <-batches:
+		slices.Sort(got)
+		if !slices.Equal(got, []uint64{1, 2, 3}) {
+			t.Errorf("read %v, want all three", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the folder waits for the debounce")
+	}
+	c.addNow(2)
+	select {
+	case got := <-batches:
+		t.Errorf("read again at once: %v", got)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

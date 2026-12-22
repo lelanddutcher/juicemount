@@ -4,8 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"path"
 	"strconv"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 )
@@ -34,13 +38,68 @@ func (s *Store) HeldElsewhere(inode uint64, name string) bool {
 	return (owner != nil && owner.Path != name) || s.InodeLeft(inode, name)
 }
 
+// ErrNoFolder: the mirror has no row for the folder. After a folder rename that
+// is the former name, and only a mount that is behind still shows files there.
+var ErrNoFolder = errors.New("the mirror does not hold the folder")
+
+// juicefsTrash is the first inode of the volume's trash: a file whose parent is
+// past it was deleted.
+const juicefsTrash = 0x7FFFFFFF10000000
+
+// OnVolume asks Redis whether the file or folder with this inode still exists,
+// whatever its name is now, and in which folder: 0 for a file with several
+// links, which has more than one.
+func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool, parent uint64, err error) {
+	raw, err := rc.redisDB().Get(ctx, "i"+strconv.FormatUint(inode, 10)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if len(raw) < 71 {
+		return false, 0, ErrMirrorConflict
+	}
+	parent = be64(raw, 63) // meta.Attr.Marshal
+	return decodeInodeNlink(raw) > 0 && parent < juicefsTrash, parent, nil
+}
+
+// RereadFile has the live push session read the folders that can hold the file:
+// the ones the volume names, and the one this mirror had it in.
+func (rc *RedisClient) RereadFile(ctx context.Context, inode, parent uint64, name string) {
+	if parent != 0 {
+		rc.readDirNow(parent)
+	} else if links, err := rc.redisDB().HKeys(ctx, "p"+strconv.FormatUint(inode, 10)).Result(); err == nil {
+		for _, l := range links {
+			if p, err := strconv.ParseUint(l, 10, 64); err == nil {
+				rc.readDirNow(p)
+			}
+		}
+	}
+	if name != "" {
+		rc.RereadFolder(path.Dir(name))
+	}
+}
+
+// readDirNow is requeueDir for a folder that a request waits for.
+func (rc *RedisClient) readDirNow(inode uint64) {
+	if fn := rc.keyspaceUrgent.Load(); fn != nil && inode != 0 && !syntheticInode(inode) {
+		(*fn)(inode)
+		return
+	}
+	rc.requeueDir(inode)
+}
+
 // ChildInodes asks Redis which inodes the names in folder dir have now; 0 for
 // a name that does not exist.
 func (rc *RedisClient) ChildInodes(ctx context.Context, dir string, names ...string) ([]uint64, error) {
 	parent := uint64(1)
 	if dir != "." && dir != "" {
 		e := rc.store.LookupByPath(dir)
-		if e == nil || !e.IsDir || syntheticInode(e.Inode) {
+		if e == nil {
+			return nil, ErrNoFolder
+		}
+		if !e.IsDir || syntheticInode(e.Inode) {
 			return nil, ErrMirrorConflict
 		}
 		parent = e.Inode
@@ -126,7 +185,7 @@ func (s *Store) dropMovedRows(tx *sql.Tx, e *Entry, held replacementObservation)
 // names and returns the folders among them. Only the volume's word counts: a
 // file with a second link keeps both names, and so does one whose upload is
 // still pending at the old name.
-func (rc *RedisClient) traceFormerNames(entries []*Entry, attrs map[uint64][]byte) []movedAway {
+func (rc *RedisClient) traceFormerNames(entries []*Entry, attrs map[uint64][]byte, links map[string]uint64) []movedAway {
 	fresh := make([]*Entry, 0, len(entries))
 	byInode := make(map[uint64]*Entry, len(entries))
 	for _, e := range entries {
@@ -151,8 +210,10 @@ func (rc *RedisClient) traceFormerNames(entries []*Entry, attrs map[uint64][]byt
 		}
 		if m.isDir {
 			folders = append(folders, m)
-		} else if decodeInodeNlink(attrs[m.inode]) > 1 || (guard != nil && guard(m.old)) {
+		} else if guard != nil && guard(m.old) {
 			continue
+		} else if decodeInodeNlink(attrs[m.inode]) > 1 && (path.Dir(m.old) != path.Dir(e.Path) || links[m.old] == m.inode) {
+			continue // another link of the file, or one in a folder this read did not see
 		}
 		e.span.former = append(e.span.former, m.old)
 	}
@@ -182,11 +243,11 @@ func (rc *RedisClient) followMovedFolders(folders []movedAway) {
 	}
 }
 
-// RereadFolder has the live push session read the folder name from Redis.
+// RereadFolder has the live push session read the folder name from Redis, now.
 func (rc *RedisClient) RereadFolder(name string) {
 	if name == "." || name == "" {
-		rc.requeueDir(1)
+		rc.readDirNow(1)
 	} else if e := rc.store.LookupByPath(name); e != nil && e.IsDir {
-		rc.requeueDir(e.Inode)
+		rc.readDirNow(e.Inode)
 	}
 }

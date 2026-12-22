@@ -221,3 +221,65 @@ func TestAStandInFolderWithALocalFolderStays(t *testing.T) {
 	time.Sleep(10 * attrRetryBase)
 	r.want(t, "Day1", "new")
 }
+
+// The save is listed at every moment of the rename, whether the rename comes as
+// an event or is found by reading the parent folder.
+func TestAWaitingSaveIsNeverUnlisted(t *testing.T) {
+	for how, event := range map[string]bool{"event": true, "folder read": false} {
+		r := newPeerRig(t, openTestStore(t))
+		day1(t, r)
+		mine := MakeEntry("Day1/sub/clip3.mov", false, 4242, time.Now(), 14)
+		mine.LocalOnly = true
+		r.put(t, mine)
+		r.rc.SetSpoolGuard(func(p string) bool { return p == "Day1/sub/clip3.mov" })
+		// A folder read from before the save lands after it.
+		epoch, err := r.s.CaptureStoreEpoch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.ReconcileUpsertBatch([]*Entry{MakeEntry("Day1/sub/clip3.mov", false, 3000, peerMtime, 14)}, epoch); err != nil {
+			t.Fatal(err)
+		}
+		volumeAfterRename(r)
+		stop, polled := make(chan struct{}), make(chan int)
+		go func() {
+			n := 0
+			for ; ; n++ {
+				select {
+				case <-stop:
+					polled <- n
+					return
+				default:
+				}
+				for _, at := range [][2]string{{".", "Day1"}, {"Day1", "sub"}, {"Day1/sub", "clip3.mov"}} {
+					kids, err := r.s.ListChildren(at[0])
+					if err != nil || !slices.ContainsFunc(kids, func(e *Entry) bool { return e.Name == at[1] }) {
+						t.Errorf("%s: %s does not list %s for a moment (%v)", how, at[0], at[1], err)
+						<-stop
+						polled <- n
+						return
+					}
+				}
+			}
+		}()
+		time.Sleep(10 * time.Millisecond)
+		if event {
+			r.rename("Day1", "Day1_selects", 10, true)
+			r.drainMoves(t)
+		} else {
+			r.read(t, 1)
+		}
+		r.read(t, 10, 13, 1)
+		close(stop)
+		if n := <-polled; n == 0 {
+			t.Errorf("%s: fixture: nothing was polled", how)
+		}
+		r.want(t, "Day1", "sub")
+		r.want(t, "Day1/sub", "clip3.mov")
+		r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+		r.want(t, "Day1_selects/sub", "clip3.mov")
+		if e := r.s.LookupByInode(13); e == nil || e.Path != "Day1_selects/sub" {
+			t.Errorf("%s: the subfolder's handle resolves to %+v", how, e)
+		}
+	}
+}

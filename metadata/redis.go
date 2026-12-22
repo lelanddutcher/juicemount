@@ -344,8 +344,9 @@ type RedisClient struct {
 	// through the same debounced, burst-ceilinged machinery until nothing
 	// new is discovered. Same atomic-pointer idiom as spoolPending.
 	keyspaceRequeue atomic.Pointer[requeueFunc]
-	folderMoves     folderMoves   // renames by other clients (peer_move.go)
-	leftovers       leftoverMoves // what they left at the old name (saved_names.go)
+	keyspaceUrgent  atomic.Pointer[requeueFunc] // the same without the debounce
+	folderMoves     folderMoves                 // renames by other clients (peer_move.go)
+	leftovers       leftoverMoves               // what they left at the old name (saved_names.go)
 	// attrRequeue re-enqueues a file inode into the live attr coalescer; nil
 	// while no session runs or the attr push is off. ownedDeferrals waits
 	// out paths a foreground mutation owns (owned_deferral.go).
@@ -2108,6 +2109,8 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		// scan-filtered namespace (delete-to-trash). A rename OUT of .trash
 		// (restore) has a non-filtered destination and is mirrored normally.
 		filtered := scanFilteredPath(evt.Path)
+		// Saves below the folder stay listed under the old name.
+		stood := dropOld && verdict == renameApply && !filtered && rc.standIn(evt.OldPath, evt.Path, evt.Inode)
 		// The new row lands before the old one goes: a handle of the file
 		// resolves at every moment in between.
 		applied, err := false, error(nil)
@@ -2127,9 +2130,11 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		}
 		// The OldPath removal is UNGATED: a rename INTO .trash is JuiceFS's
 		// delete-to-trash, and the source row must still be dropped.
-		if dropOld {
+		if dropOld && !stood {
 			rc.store.DeleteFromCache(evt.OldPath)
 			rc.store.Delete(evt.OldPath)
+		}
+		if dropOld {
 			rc.store.NoteDirectoryChanged(path.Dir(evt.OldPath))
 		}
 		// R1: both ends, same reasoning as juiceFS.Rename's local invalidation —
