@@ -46,7 +46,7 @@ const publicationRaceBudget = 3
 // produces one deferred attr refresh, so this race became the common case
 // (review H1 of #100, second lab round). Bounded by publicationRaceBudget.
 func (rc *RedisClient) requeueAfterPublicationRace(dirInode uint64, parentPath string, token scanBaselineToken, err error) bool {
-	if !errors.Is(err, errScanPublicationInvalidated) {
+	if !errors.Is(err, errScanPublicationInvalidated) && !errors.Is(err, ErrMirrorConflict) {
 		return false
 	}
 	rc.lifecycleMu.Lock()

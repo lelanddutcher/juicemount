@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Reading a file a teammate has just replaced gives the new file. With the
+  default settings such a read ended in "input/output error" until the Mac
+  had heard of the change.
+- A file or folder renamed by a machine that sends no change messages (a
+  Linux mount, a render farm) no longer comes back under its old name after
+  a restart of the app.
+- For about a second after a teammate's rename or delete the volume's mount
+  can still show the old name. The app no longer takes the mount's word for
+  it: it used to put the old name back, lose the new one, or give a new file
+  the size and date of the deleted one.
+- A Mac that saves all the time shows what teammates change. Its reads of a
+  shared folder lost to its own saves, for 45 seconds and more in the lab.
+
 - A folder that a teammate renames or moves keeps its contents on every other
   Mac. The Mac used to take over the folder's new name alone: the files below
   it stayed listed at the old path, so the renamed folder looked empty, or its

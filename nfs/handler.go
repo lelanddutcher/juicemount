@@ -2121,6 +2121,11 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 			if h.store.LookupByPath(filename) == nil {
 				return
 			}
+			// The mount can be a second behind a teammate's rename or create,
+			// and no later event brings the row back.
+			if inode, known := h.inodeInRedis(filename); known && inode != 0 {
+				return
+			}
 			jmlog.Warn("purging phantom file (stale cache, confirmed async)", "path", filename)
 			h.store.DeleteFromCache(filename)
 			go h.store.Delete(filename)
@@ -2461,10 +2466,36 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 		return h.export.handle(e.Inode)
 	}
 
-	// Fallback: entry not in cache yet (just created, or FUSE-only).
-	// Generate a deterministic handle AND insert a cache entry so that
-	// FromHandle can resolve it. Without this, the handle is unresolvable
-	// and the client gets NFSStatusStale on subsequent operations.
+	// Fallback: the mirror has no row (evicted, or only on the volume). Ask the
+	// volume, and mint the row and the handle from its answer. The Lstat is
+	// bounded, so a stalled juicefs cannot block every LOOKUP that lands here.
+	fi, ok := h.lstatRel(metrics.FUSESrcForeground, fullPath, 2*time.Second)
+	var entry *metadata.Entry
+	if ok && fi != nil {
+		entry = h.volumeEntry(fullPath, fi)
+	}
+	if entry != nil {
+		h.noteSingleChildInsert(fullPath)
+		h.store.InsertToCache(entry)
+		go h.store.Insert(entry) // persist async
+		h.store.RecordSyntheticHandle(entry.Inode, fullPath)
+		return h.export.handle(entry.Inode)
+	}
+	pending := false
+	if spool := h.spool.Load(); spool != nil {
+		pending = spool.HasPending(fullPath)
+	}
+	if ok && !pending {
+		// Gone. A row made up here would list, at 0 bytes, a file that a
+		// teammate deleted or moved.
+		return nil
+	}
+
+	// Not on the volume yet, or the volume did not answer: a deterministic
+	// handle that names the path. FromHandle resolves it through
+	// RecordSyntheticHandle, also once the reconcile has swapped in JuiceFS's
+	// real inode: the client keeps using this handle for the file's lifetime.
+	// Without that record its next op is ESTALE (error 100070) mid-copy.
 	hash := fnv.New64a()
 	hash.Write([]byte(fullPath))
 	inode := hash.Sum64() | (1 << 63) // high bit set = synthetic
@@ -2476,42 +2507,13 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 			}
 		}
 	}
-
-	// QA-18 fix (2026-05-17): determine the REAL IsDir from FUSE before
-	// fabricating the cache entry. Previously this hardcoded IsDir=false,
-	// which under cache pressure (BulkInsert evictOldest pushing a parent
-	// directory out of the cache after rapid sibling creates) re-created
-	// the directory's cache entry as a regular file. Subsequent NFS
-	// LOOKUPs for that path saw type=NF3REG, and any child operation
-	// (create/open/mkdir under it) returned ENOTDIR to the client.
-	// Reproducer: scripts/qa-suite/02-finder.sh "1000 × 1 KiB" test at
-	// file-390 ("Not a directory").
-	//
-	// Lstat against FUSE adds one syscall, but this path only fires on
-	// a cache miss — already a slow path. Guard with the same 2-second
-	// FUSE-wedge timeout the phantom-purge uses so a stalled juicefs
-	// daemon can't block every NFS LOOKUP that lands in this fallback.
-	// On Lstat failure / timeout / nil-fi, we fall back to the original
-	// hardcoded false; the entry will be corrected on the next sync or
-	// LOOKUP that succeeds.
-	isDir := false
-	// (parameter `path` shadows the package here; use string concat.)
-	if fi, ok := h.lstatRel(metrics.FUSESrcForeground, fullPath, 2*time.Second); ok && fi != nil {
-		isDir = fi.IsDir()
+	if pending {
+		entry := metadata.MakeEntry(fullPath, false, 0, time.Now(), inode)
+		h.noteSingleChildInsert(fullPath)
+		h.store.InsertToCache(entry)
+		go h.store.Insert(entry)
 	}
-	entry := metadata.MakeEntry(fullPath, isDir, 0, time.Now(), inode)
-	h.noteSingleChildInsert(fullPath)
-	h.store.InsertToCache(entry)
-	go h.store.Insert(entry) // persist async
-
-	// Remember this synthetic handle → path mapping PERMANENTLY (until FIFO
-	// eviction), separate from the inodeCache. The 30s reconcile replaces this
-	// path's synthetic inode with JuiceFS's real inode, dropping the synthetic
-	// key from inodeCache — but the client keeps using this synthetic handle for
-	// the file's lifetime. Without this record, its next op → FromHandle miss →
-	// ESTALE (error 100070, and the retry-storm path to 100060) mid-copy.
 	h.store.RecordSyntheticHandle(inode, fullPath)
-
 	return h.export.handle(inode)
 }
 
@@ -2780,6 +2782,9 @@ func (h *JuiceMountHandler) tryRecoverEvicted(inode uint64) (*metadata.Entry, bo
 	// store path scheme used to build the FUSE path below.
 	if spool := h.spool.Load(); spool != nil && spool.HasPending(strings.TrimLeft(shadow.Path, "/")) {
 		recovered := h.store.RecoverShadow(shadow, inode)
+		if recovered == nil {
+			return nil, true // the pending file is a new one under that name
+		}
 		jmlog.Info("FromHandle recovered spool-pending evicted entry",
 			"inode", fmt.Sprintf("%x", inode),
 			"path", shadow.Path,
@@ -2794,7 +2799,19 @@ func (h *JuiceMountHandler) tryRecoverEvicted(inode uint64) (*metadata.Entry, bo
 		// cache negative (might succeed next time).
 		return nil, false
 	}
-	if fi == nil {
+	var recovered *metadata.Entry
+	if fi != nil {
+		// Only the same file comes back. Another inode at the path is a new
+		// file: the handle's own is gone, whatever the name.
+		// The mount remembers a name for up to a second after a teammate moved
+		// the file away; Redis does not.
+		if now, ok := h.inodeInRedis(strings.TrimLeft(shadow.Path, "/")); ok && now != inode {
+			fi = nil
+		} else if ino := statInode(fi); ino == 0 || ino == inode {
+			recovered = h.store.RecoverShadow(shadow, inode)
+		}
+	}
+	if recovered == nil {
 		// File is genuinely gone. Cache negative so burst retries skip.
 		h.recoveryMu.Lock()
 		h.recoveryNegative[inode] = time.Now().Add(5 * time.Second)
@@ -2802,8 +2819,7 @@ func (h *JuiceMountHandler) tryRecoverEvicted(inode uint64) (*metadata.Entry, bo
 		return nil, true
 	}
 
-	// File exists. Promote the shadow back to live cache.
-	recovered := h.store.RecoverShadow(shadow, inode)
+	// File exists: the shadow is back in the live cache.
 	// S6 (H2 grader): the ms-cost success case — an evicted inode re-confirmed
 	// via the FUSE Lstat above and promoted back to the live cache. (The
 	// spool-pending fast recovery at the top of this function is deliberately
@@ -3256,13 +3272,10 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	}
 
 	// Cache this stat result into SQLite so we don't fall back again
-	var inode uint64
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		inode = st.Ino
-	} else {
-		inode = jfs.handler.nextSyntheticInode()
+	entry := jfs.handler.volumeEntry(filename, info)
+	if entry == nil {
+		return nil, os.ErrNotExist
 	}
-	entry := metadata.MakeEntry(filename, info.IsDir(), info.Size(), info.ModTime(), inode)
 	jfs.handler.noteSingleChildInsert(filename)
 	go jfs.handler.store.Insert(entry)
 
@@ -3410,14 +3423,10 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 		return nil, errFUSETimeout
 	}
 	if fi != nil && fi.Mode()&os.ModeSymlink != 0 {
-		var inode uint64
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
-			inode = st.Ino
-		} else {
-			inode = jfs.handler.nextSyntheticInode()
+		entry := jfs.handler.volumeEntry(filename, fi)
+		if entry == nil {
+			return nil, os.ErrNotExist
 		}
-		entry := metadata.MakeEntry(filename, false, fi.Size(), fi.ModTime(), inode)
-		entry.Mode = (entry.Mode &^ os.ModeType) | os.ModeSymlink
 		// Seed the cache so the next GETATTR is a cache hit (and READLINK
 		// resolves the link the client now knows is a symlink).
 		jfs.handler.noteSingleChildInsert(filename)
@@ -3762,9 +3771,9 @@ func (jfs *juiceFS) coldDirListing(src metrics.FUSESource, dirname string, dirEn
 		dirEntries = hook(dirname, dirEntries)
 	}
 	type result struct {
-		info    os.FileInfo
-		entry   *metadata.Entry // nil when scan-filtered (in listing, not mirrored)
-		present bool            // stat succeeded and entry belongs in the listing
+		info     os.FileInfo
+		entry    *metadata.Entry // nil when the stat failed
+		filtered bool            // in the listing, not mirrored
 	}
 	results := make([]result, len(dirEntries))
 
@@ -3828,26 +3837,15 @@ func (jfs *juiceFS) coldDirListing(src metrics.FUSESource, dirname string, dirEn
 				return
 			}
 
-			// Extract real inode from FUSE stat
-			var inode uint64
-			if st, ok := info.Sys().(*syscall.Stat_t); ok {
-				inode = st.Ino
-			} else {
-				inode = jfs.handler.nextSyntheticInode()
-			}
 			childPath := path.Join(dirname, info.Name())
 			if dirname == "." {
 				childPath = info.Name()
 			}
-			r := result{info: info, present: true}
 			// Batch-3 adversarial review #2/#4: never MIRROR a scan-filtered
 			// namespace from a FUSE-sourced listing (#78 invariant). The entry
 			// stays in the RETURNED listing (foreground behavior unchanged); it
 			// just never lands in the mirror (entry left nil).
-			if !metadata.ScanFilteredPath(childPath) {
-				r.entry = metadata.MakeEntry(childPath, info.IsDir(), info.Size(), info.ModTime(), inode)
-			}
-			results[i] = r
+			results[i] = result{info, entryOf(childPath, info), metadata.ScanFilteredPath(childPath)}
 		}(i, de)
 	}
 	wg.Wait()
@@ -3861,12 +3859,19 @@ func (jfs *juiceFS) coldDirListing(src metrics.FUSESource, dirname string, dirEn
 		complete: !wedged.Load() && !failed.Load(),
 		parked:   parked,
 	}
+	listed := make([]*metadata.Entry, 0, len(results))
 	for _, r := range results {
-		if !r.present {
+		if !r.filtered {
+			listed = append(listed, r.entry)
+		}
+	}
+	former := jfs.handler.formerNames(dirname, listed...)
+	for _, r := range results {
+		if r.entry == nil || former[r.entry] {
 			continue
 		}
 		out.infos = append(out.infos, r.info)
-		if r.entry != nil {
+		if !r.filtered {
 			out.toInsert = append(out.toInsert, r.entry)
 		}
 	}
@@ -4118,6 +4123,16 @@ func (jfs *juiceFS) refreshUnmirroredDir(dirname, fusePath string) []os.FileInfo
 		}
 		jmlog.Debug("async dir refresh: mirrored directory",
 			"dir", dirname, "children", len(toInsert), "complete", listing.complete)
+		if rc := h.redisClient.Load(); rc != nil {
+			for _, e := range toInsert {
+				// Not published: the mirror still has the file at another path,
+				// so it missed a rename. Redis settles which one is right.
+				if h.store.LookupByPath(e.Path) == nil {
+					rc.RereadFolder(dirname)
+					break
+				}
+			}
+		}
 	}
 	if hook := coldListingPublishedHook; hook != nil {
 		hook(dirname)
@@ -4445,6 +4460,9 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 			return nil, err
 		}
 		lease, err := openReadLease(jfs.handler.reads, readRefOf(e.Inode, filename), fusePath)
+		if errors.Is(err, syscall.ESTALE) {
+			e, lease, err = jfs.handler.reopenReplaced(filename, err)
+		}
 		if err != nil {
 			if os.IsNotExist(err) {
 				// QA-32 (2026-05-25): the phantom-purge here used to fire
@@ -6181,6 +6199,9 @@ type cachedFile struct {
 	fdMu                  sync.Mutex // guards lazy lease acquisition, pos and Close
 	closed                bool
 	overlapOpen           atomic.Bool // startOverlappedOpen ran (open_overlap.go)
+	successorMu           sync.Mutex
+	successor             atomic.Pointer[cachedFile] // the file that took this name (replaced_file.go)
+	isSuccessor           bool
 
 	// Decided at OpenFile time: whether this file passed the pin check.
 	// Pinned files are allowed to fall through to FUSE during offline mode
@@ -6614,6 +6635,9 @@ func (f *cachedFile) CachedInfo() os.FileInfo {
 	if f.handler != nil && f.handler.testReadCachedInfo != nil {
 		f.handler.testReadCachedInfo(f.name)
 	}
+	if s := f.successor.Load(); s != nil {
+		return s.CachedInfo()
+	}
 	if f.cachedInfo == nil {
 		return nil
 	}
@@ -6631,6 +6655,13 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 	f.sourceProofMu.Unlock()
 	proof := f.handler.beginStrongSidecarRead(f.name)
 	l, err := f.ensureLease()
+	if errors.Is(err, syscall.ESTALE) {
+		s, err := f.successorFile(err)
+		if err != nil {
+			return 0, err
+		}
+		return s.AuthoritativeSize()
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -6885,6 +6916,23 @@ func (f *cachedFile) readAtUnprotected(p []byte, off int64) (int, error) {
 }
 
 func (f *cachedFile) readAtUnprotectedTraced(p []byte, off int64, trace *cachedReadTrace) (int, error) {
+	if s := f.successor.Load(); s != nil {
+		return s.readAtUnprotectedTraced(p, off, trace)
+	}
+	n, err := f.readAtOwn(p, off, trace)
+	// ENOENT from a file that is open: another client deleted it.
+	if errors.Is(err, syscall.ESTALE) || errors.Is(err, syscall.ENOENT) {
+		s, err := f.successorFile(err)
+		if err != nil {
+			return 0, err
+		}
+		return s.readAtUnprotectedTraced(p, off, trace)
+	}
+	return n, err
+}
+
+// readAtOwn reads the file f was opened for.
+func (f *cachedFile) readAtOwn(p []byte, off int64, trace *cachedReadTrace) (int, error) {
 	if f.cacheIdentityConflict {
 		return 0, syscall.EAGAIN
 	}
@@ -7467,6 +7515,9 @@ func (f *cachedFile) Close() error {
 	f.closed = true
 	f.lease.Release()
 	f.lease = nil
+	if s := f.successor.Load(); s != nil {
+		return s.Close()
+	}
 	return nil
 }
 

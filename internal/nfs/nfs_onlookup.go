@@ -194,6 +194,9 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 	}
 
 	newHandle := userHandle.ToHandle(fs, reqPath)
+	if len(newHandle) == 0 { // gone since the check above
+		return &NFSStatusError{NFSStatusNoEnt, os.ErrNotExist}
+	}
 	resp, err := lookupSuccessResponse(newHandle, reqPath, p, fs)
 	if err != nil {
 		return &NFSStatusError{NFSStatusServerFault, err}

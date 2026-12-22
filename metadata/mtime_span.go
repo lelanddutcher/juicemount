@@ -732,8 +732,9 @@ type attrSpan struct {
 	ctime      time.Time
 	sig        sliceSig
 	lateCommit bool
-	own        bool   // the Mac's own bytes (own_marks.go)
-	echoGen    uint64 // the inode's echo mark when the row was judged (own_marks.go)
+	own        bool     // the Mac's own bytes (own_marks.go)
+	echoGen    uint64   // the inode's echo mark when the row was judged (own_marks.go)
+	former     []string // names the inode no longer has (former_names.go)
 }
 
 // spanPreimage is what bulkInsertBatchWithEpoch knew of a row before it.
