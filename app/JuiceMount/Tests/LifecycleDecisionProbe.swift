@@ -12,17 +12,19 @@ struct LifecycleDecisionProbe {
         }
 
         // Quit: every service state, with and without a mounted volume.
-        let quit: [(QuitState, Bool, QuitStep)] = [
+        let quit: [(QuitState, Bool?, QuitStep)] = [
             (.stopped, false, .disconnect), (.stopped, true, .disconnect),
             (.busy, false, .disconnect), (.busy, true, .disconnect),
-            (.noService, false, .quitNow), (.noService, true, .askAboutUploads),
+            (.noService, false, .quitNow), (.noService, true, .askAboutUploads), (.noService, nil, .askAboutUploads),
             (.otherBuild, false, .quitNow), (.otherBuild, true, .quitNow),
             (.active, false, .askAboutUploads), (.active, true, .askAboutUploads),
             (.unknown, false, .askAboutUploads), (.unknown, true, .askAboutUploads),
         ]
         for (state, mounted, want) in quit {
-            let got = QuitDecision.next(state: state, volumeMounted: mounted)
-            check(got == want, "quit \(state) mounted=\(mounted): got \(got), want \(want)")
+            var reads = 0
+            let got = QuitDecision.next(state: state, volumeMounted: { reads += 1; return mounted })
+            check(got == want, "quit \(state) mounted=\(String(describing: mounted)): got \(got), want \(want)")
+            check(reads == (state == .noService ? 1 : 0), "quit \(state) read the mount table \(reads) times")
         }
         check(QuitState(rawValue: 9) == nil, "a new raw value is not mistaken for a known one")
 
@@ -45,7 +47,16 @@ struct LifecycleDecisionProbe {
             check(next(raw) == .refuse, "unclear answer must not replace anything: \(raw ?? "nil")")
         }
 
+        // A second open copy is not an update.
+        check(HandOverDecision.mayBegin(otherBuildAnswers: true, earlierExits: 0, otherCopies: 0), "an update hands over")
+        check(!HandOverDecision.mayBegin(otherBuildAnswers: true, earlierExits: 0, otherCopies: 1), "another open copy keeps its volume")
+        check(!HandOverDecision.mayBegin(otherBuildAnswers: true, earlierExits: 3, otherCopies: 0), "it ends after three tries")
+        check(!HandOverDecision.mayBegin(otherBuildAnswers: false, earlierExits: 0, otherCopies: 0), "no other build, no hand-over")
+
         // Before the previous version is asked to release its volume.
+        check(HandOverDecision.holdsVolume(runningUploads: 0, openIn: nil, unknownFor: 59)?.contains("open files") == true, "unknown open files hold for a minute")
+        check(HandOverDecision.holdsVolume(runningUploads: 0, openIn: nil, unknownFor: 60) == nil, "then the ordinary unmount decides")
+        check(HandOverDecision.holdsVolume(runningUploads: 1, openIn: nil, unknownFor: 60) != nil, "a running upload still holds")
         check(HandOverDecision.holdsVolume(runningUploads: 0, openIn: []) == nil, "free volume")
         check(HandOverDecision.holdsVolume(runningUploads: nil, openIn: []) != nil, "an unknown queue holds")
         check(HandOverDecision.holdsVolume(runningUploads: 1, openIn: [])?.contains("1 upload.") == true, "a running upload is not cut")

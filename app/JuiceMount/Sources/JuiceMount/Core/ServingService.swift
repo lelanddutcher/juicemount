@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import os
 import ServiceManagement
@@ -156,8 +157,10 @@ enum ServingService {
                 }
                 probe = pollServiceStatus(seconds: 5)
             case .fail(let message):
-                guard probe == .buildMismatchOrBusy, earlierExits < 3,
-                      finishHandOver(earlierExits: earlierExits) else {
+                guard HandOverDecision.mayBegin(
+                    otherBuildAnswers: probe == .buildMismatchOrBusy, earlierExits: earlierExits,
+                    otherCopies: otherCopies()),
+                    finishHandOver(earlierExits: earlierExits) else {
                     throw Failure.unavailable(message)
                 }
                 earlierExits += 1
@@ -177,6 +180,19 @@ enum ServingService {
     }
     nonisolated(unsafe) static var handOverContext: HandOverContext?
 
+    /// Other running copies of this app. The copy that an updater replaced may
+    /// take a few seconds to go away.
+    private static func otherCopies() -> Int {
+        guard let id = Bundle.main.bundleIdentifier else { return 0 }
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while true {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+                .filter { $0.processIdentifier != getpid() && !$0.isTerminated }.count
+            if others == 0 || ProcessInfo.processInfo.systemUptime > deadline { return others }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+    }
+
     /// After an update the previous build's service may still run. Get it to
     /// release its volume and end, and wait as long as an upload or an open
     /// file needs. True when a new service is due; false when nothing is known.
@@ -185,6 +201,7 @@ enum ServingService {
         defer { context?.show(nil) }
         var stopVolume = false
         var unclear = 0
+        var filesUnknownSince: TimeInterval?
         while true {
             let reply = NFSBridge.handOver(stopVolume: stopVolume)
             stopVolume = false
@@ -197,8 +214,11 @@ enum ServingService {
             case .checkVolume:
                 guard let context else { return false }
                 let running = NFSBridge.spoolStatus(metricsAddr: context.metricsAddr).map { Int($0.inProgress) }
+                let apps = openApps(on: context.mountPoint)
+                let now = ProcessInfo.processInfo.systemUptime
+                filesUnknownSince = apps == nil ? filesUnknownSince ?? now : nil
                 if let reason = HandOverDecision.holdsVolume(
-                    runningUploads: running, openIn: openApps(on: context.mountPoint)) {
+                    runningUploads: running, openIn: apps, unknownFor: now - (filesUnknownSince ?? now)) {
                     context.show(reason)
                     Thread.sleep(forTimeInterval: 3)
                 } else {
@@ -216,11 +236,10 @@ enum ServingService {
         }
     }
 
-    /// An unknown census does not block: the release is an ordinary unmount,
-    /// which macOS refuses while a file is open.
-    private static func openApps(on mountPoint: String) -> [String] {
+    /// The apps with a file or folder open on the volume; nil when unknown.
+    private static func openApps(on mountPoint: String) -> [String]? {
         let done = DispatchSemaphore(value: 0)
-        nonisolated(unsafe) var apps: [String] = []
+        nonisolated(unsafe) var apps: [String]?
         Task.detached {
             if let census = await VolumeHolders.census(path: mountPoint) {
                 apps = census.fileApps + census.folderApps

@@ -23,12 +23,14 @@ enum QuitState: Int32 {
 }
 
 enum QuitDecision {
-    static func next(state: QuitState, volumeMounted: Bool) -> QuitStep {
+    /// `volumeMounted` reads the mount table, nil when it gives no answer. It
+    /// is asked only without a service: that read can hang on a half-made mount.
+    static func next(state: QuitState, volumeMounted: () -> Bool?) -> QuitStep {
         switch state {
         case .stopped, .busy:
             return .disconnect
         case .noService:
-            return volumeMounted ? .askAboutUploads : .quitNow
+            return volumeMounted() == false ? .quitNow : .askAboutUploads
         case .otherBuild:
             // The previous version's service keeps its volume and its queue.
             return .quitNow
@@ -66,6 +68,12 @@ enum HandOverStep: Equatable {
 /// How the new version takes over from the previous version's service after an
 /// update. It never replaces a service that may still hold a volume.
 enum HandOverDecision {
+    /// Another build answered instead of this one. With a second copy of the
+    /// app open that is no update: its volume must not be taken from it.
+    static func mayBegin(otherBuildAnswers: Bool, earlierExits: Int, otherCopies: Int) -> Bool {
+        otherBuildAnswers && earlierExits < 3 && otherCopies == 0
+    }
+
     /// `earlierExits`: how often a service already ended in this hand-over and
     /// another build answered again. Then macOS still starts the other copy.
     static func next(_ reply: HandOverReply, earlierExits: Int) -> HandOverStep {
@@ -85,9 +93,12 @@ enum HandOverDecision {
 
     /// nil when the previous version may be asked to release its volume. A
     /// queued upload continues in the new version; a running one is not cut.
-    static func holdsVolume(runningUploads: Int?, openIn apps: [String]) -> String? {
+    /// `apps` nil: the list of open files gives no answer. After a minute the
+    /// ordinary unmount decides, which macOS refuses while a file is open.
+    static func holdsVolume(runningUploads: Int?, openIn apps: [String]?, unknownFor seconds: Double = 0) -> String? {
         guard let runningUploads else { return prefix + "answer. If this does not end, restart the Mac." }
         if runningUploads > 0 { return uploadsMessage(runningUploads) }
+        guard let apps else { return seconds < 60 ? prefix + "check for open files." : nil }
         if !apps.isEmpty { return prefix + "release the volume. Close its files in: \(apps.joined(separator: ", "))." }
         return nil
     }

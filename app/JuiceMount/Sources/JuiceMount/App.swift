@@ -201,7 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mountPoint = server?.preferences.mountPoint ?? ""
         Task { @MainActor in
             let step = await Task.detached {
-                QuitDecision.next(state: NFSBridge.quitState, volumeMounted: MountTable.isMounted(mountPoint))
+                QuitDecision.next(state: NFSBridge.quitState, volumeMounted: { MountTable.isMounted(mountPoint, within: 2) })
             }.value
             switch step {
             case .quitNow:
