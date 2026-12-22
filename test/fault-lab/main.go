@@ -1,7 +1,7 @@
 // fault-lab breaks one file at each step of a save, an upload, a rename and a
 // replace, relaunches the app and reports what the user is left with.
 //
-//	go run ./test/fault-lab                 every fault, then 40 mid-upload kills
+//	go run ./test/fault-lab                 every fault, 4 slow flushes, 40 mid-upload kills
 //	go run ./test/fault-lab -only rename    scenarios whose name contains "rename"
 //	go run ./test/fault-lab -gate           exit 1 when one file stops a launch or bytes are lost
 //
@@ -19,14 +19,21 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/willscott/go-nfs-client/nfs/rpc"
 )
 
 func main() {
 	if raw := os.Getenv("FAULT_LAB_APP"); raw != "" {
 		os.Exit(runApp(raw))
 	}
+	// The client library sends a request again after this time, under the same
+	// number. When both answers then arrive together it never reads another one
+	// (rpc.Client.receive). macOS waits 40 s on this mount.
+	rpc.DefaultReadTimeout = 2 * time.Minute
 	only := flag.String("only", "", "run scenarios whose name contains this text")
 	kills := flag.Int("kills", 20, "mid-upload kills, of new files and again of overwritten files")
+	stalls := flag.Int("stalls", 2, "slow flushes of 5 s, and again of 15 s, during two saves")
 	workers := flag.Int("workers", 4, "scenarios at once")
 	keep := flag.String("keep", "", "keep each scenario's files in this folder")
 	gate := flag.Bool("gate", false, "exit 1 on a refused launch, lost bytes, an unlisted held file or a save that must recover and did not")
@@ -39,10 +46,17 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		defer os.RemoveAll(base)
+	}
+	all := scenarios()
+	if straceMissing() {
+		fmt.Fprintln(os.Stderr, "strace is not installed: no slow flushes")
+		*stalls = 0
+	}
+	for i := 1; i <= *stalls; i++ {
+		all = append(all, slowFlush(i, 5*time.Second), slowFlush(i, 15*time.Second))
 	}
 	var list []scenario
-	for _, s := range scenarios() {
+	for _, s := range all {
 		if strings.Contains(s.name, *only) {
 			list = append(list, s)
 		}
@@ -116,6 +130,9 @@ func main() {
 		fmt.Printf("Mid-upload kills that landed alone with equal bytes: %d of %d (refused launches: %d).\n", resumed, n, killRefused)
 	}
 	fmt.Printf("Time: %.0f s.\n", time.Since(start).Seconds())
+	if *keep == "" {
+		_ = os.RemoveAll(base) // before a failing gate ends the process
+	}
 	if *gate && refused+lost+unlisted+stuck+broken+overwritten+falseConflicts > 0 {
 		os.Exit(1)
 	}

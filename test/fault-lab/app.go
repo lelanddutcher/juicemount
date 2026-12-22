@@ -84,6 +84,7 @@ func labSQL(db string, statements ...string) error {
 }
 
 func runApp(raw string) int {
+	allowTrace()
 	var cfg appConfig
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		fmt.Fprintln(os.Stderr, err)

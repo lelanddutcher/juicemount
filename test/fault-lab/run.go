@@ -117,30 +117,35 @@ func (l *lab) waitDeath(d time.Duration) bool {
 
 // save creates name and writes body. commit sends the fsync an app sends.
 func (l *lab) save(name string, body []byte, commit bool) error {
-	f, err := l.v.OpenFile(name, 0o644)
-	if err != nil {
+	var f *nfsc.File
+	if err := tryLater(func() (err error) { f, err = l.v.OpenFile(name, 0o644); return err }); err != nil {
 		return err
 	}
-	// As the macOS client does, send a WRITE again when the server answers
-	// "try later" (this client reports that answer as os.ErrInvalid).
-	for off, tries := 0, 0; off < len(body); {
+	for off := 0; off < len(body); {
 		if _, err := f.Seek(int64(off), io.SeekStart); err != nil {
 			return err
 		}
 		n := min(1<<20, len(body)-off)
-		if _, err := f.Write(body[off : off+n]); errors.Is(err, os.ErrInvalid) && tries < 50 {
-			tries++
-			time.Sleep(100 * time.Millisecond)
-			continue
-		} else if err != nil {
+		if err := tryLater(func() error { _, err := f.Write(body[off : off+n]); return err }); err != nil {
 			return err
 		}
 		off += n
 	}
 	if commit {
-		return f.Close()
+		return tryLater(f.Close)
 	}
 	return nil
+}
+
+// tryLater repeats call while the server answers "try later", as the macOS
+// client does. This Go client reports that answer as os.ErrInvalid.
+func tryLater(call func() error) error {
+	for start := time.Now(); ; {
+		if err := call(); !errors.Is(err, os.ErrInvalid) || time.Since(start) > 3*time.Minute {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func (l *lab) read(name string) ([]byte, error) {

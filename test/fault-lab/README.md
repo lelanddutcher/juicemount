@@ -4,9 +4,10 @@ This lab breaks one file at each step of a save, an upload, a rename and a
 replace. Then it starts the app again and reports what the user is left with.
 
 ```sh
-go run ./test/fault-lab                          # every fault, then 40 kills during an upload
+go run ./test/fault-lab                          # every fault, 4 slow flushes, then 40 kills during an upload
 go run ./test/fault-lab -only rename             # scenarios whose name contains "rename"
-go run ./test/fault-lab -kills 0                 # the single faults only
+go run ./test/fault-lab -kills 0 -stalls 0       # the single faults only
+go run ./test/fault-lab -only "slow flush" -stalls 25  # 50 slow flushes: 25 of 5 s, 25 of 15 s
 go run ./test/fault-lab -only "mid-upload kill"  # the kills only
 go run ./test/fault-lab -gate                    # exit 1 when a rule below is broken
 ```
@@ -24,6 +25,10 @@ order. The product has no hook for the lab. A SQLite trigger stops the app
 (`SIGKILL`) or makes one statement fail at the chosen step, or the lab edits the
 files on disk while the app is down.
 
+A slow flush is a disk that answers no flush for 5 or 15 s. `strace` holds the
+flushes of the app at a random moment while two files are saved at once. Without
+`strace` (macOS) these cases are left out, and the lab says so.
+
 `-keep <folder>` keeps each scenario's database, spool, NAS folder and `app.log`.
 
 ## The rules
@@ -36,6 +41,8 @@ files on disk while the app is down.
   reason.
 - **No overwrite**: bytes that another client wrote while the app was down stay
   under their name, and this Mac's save lands beside them as a conflict copy.
+- **A save ends**: after a slow flush, both saves end within 30 s without an
+  error and both files land whole.
 - **No false conflict copy**: without another client there is no conflict copy.
 
 ## What the lab does not cover
