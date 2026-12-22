@@ -25,6 +25,18 @@ func requireSetAside(t *testing.T, s *Store, id int64) {
 	}
 }
 
+// requireStaysUploaded runs the start-up check on a done row with an unfinished
+// record: the volume starts and the row stays done.
+func requireStaysUploaded(t *testing.T, s *Store, id int64) {
+	t.Helper()
+	if err := s.CheckSpoolRecovery(); err != nil {
+		t.Fatalf("one row refused the volume: %v", err)
+	}
+	if row, err := NewSpoolStore(s.DB()).Get(id); err != nil || row.DrainState != DrainDone || row.QualificationHold != "" {
+		t.Fatalf("uploaded row = %+v %v", row, err)
+	}
+}
+
 func setAsideStore(t *testing.T) (*Store, *SpoolStore) {
 	t.Helper()
 	s, err := Open(filepath.Join(t.TempDir(), "mirror.db"))

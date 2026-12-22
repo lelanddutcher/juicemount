@@ -290,7 +290,11 @@ func TestBoundCompletionBatchOrderDuplicatesAndUncertainHolds(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			requireSetAside(t, reopened, a.item.SpoolID)
+			if phase == "done" {
+				requireStaysUploaded(t, reopened, a.item.SpoolID)
+			} else {
+				requireSetAside(t, reopened, a.item.SpoolID)
+			}
 			if err := reopened.DB().QueryRow(`SELECT kind FROM spool_completion_holds WHERE spool_id=?`, a.item.SpoolID).Scan(&kind); err != nil || kind != "bound" {
 				t.Fatalf("hold lost: %q %v", kind, err)
 			}

@@ -290,7 +290,7 @@ func TestBoundEffectsLegacyMigrationRejectsAlteredDefinition(t *testing.T) {
 	}
 }
 
-func TestBoundEffectsRecoverySetsEveryUnfinishedPhaseAside(t *testing.T) {
+func TestBoundEffectsRecoveryKeepsUploadedRowInEveryPhase(t *testing.T) {
 	s, sp := newBoundCompletionStore(t)
 	f := bornDrainingFixture(t, s, sp, "._strict.mov", 4, 8)
 	r, err := s.CompleteBoundSpool(f.item)
@@ -311,7 +311,7 @@ func TestBoundEffectsRecoverySetsEveryUnfinishedPhaseAside(t *testing.T) {
 		if _, err := s.DB().Exec(`UPDATE spool_entries SET drain_state='done',qualification_hold='' WHERE id=?`, r.SpoolID); err != nil {
 			t.Fatal(err)
 		}
-		requireSetAside(t, s, r.SpoolID) // "retired" still has its active hold here
+		requireStaysUploaded(t, s, r.SpoolID)
 		if kept, err := os.ReadFile(f.item.SpoolFile); err != nil || string(kept) != string(body) {
 			t.Fatalf("%s: bytes changed: %v", phase, err)
 		}
