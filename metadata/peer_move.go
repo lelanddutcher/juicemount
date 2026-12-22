@@ -64,6 +64,7 @@ type subtreeMove struct {
 	onCaller  int                 // rows handled on the goroutine of the event
 	largest   int                 // the largest chunk
 	kept      map[string]struct{} // source paths that stay
+	saves     map[string]struct{} // those with a save that waited in any pass
 	owned     bool                // a kept row belongs to a running local operation
 	standIns  []string            // folders made for the kept rows
 	dirs      []string            // moved folders, new paths
@@ -221,8 +222,14 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		_, inode := held.inodes[e.Inode]
 		owned := s.ForegroundOwned(e.Path)
 		m.owned = m.owned || owned
+		if pending != nil && pending(e.Path) {
+			m.saves[e.Path] = struct{}{}
+		}
+		// A save stays even if its upload has ended since the last pass: the
+		// volume has it under the old name.
+		_, save := m.saves[e.Path]
 		// A folder with a temporary inode is an MKDIR not on the volume yet.
-		return path || inode || owned || (pending != nil && pending(e.Path)) ||
+		return path || inode || owned || save ||
 			(e.IsDir && e.LocalOnly && syntheticInode(e.Inode))
 	}
 	// Rows already below the new path: a create that overtook the rename, or a
@@ -544,7 +551,7 @@ func (rc *RedisClient) startFolderMoveLocked(old, new string, reread uint64, fro
 	f := &rc.folderMoves
 	now := time.Now()
 	m := &subtreeMove{old: old, new: new, reread: reread, limit: moveChunkStart, passes: 1,
-		kept: make(map[string]struct{}), started: now, done: make(chan struct{})}
+		kept: make(map[string]struct{}), saves: rc.savesLeftAt(old), started: now, done: make(chan struct{})}
 	rc.store.announceMove(m)
 	f.mu.Lock()
 	if len(f.recent) >= recentMoveMax {

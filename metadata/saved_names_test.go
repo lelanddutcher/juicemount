@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -280,6 +281,75 @@ func TestAWaitingSaveIsNeverUnlisted(t *testing.T) {
 		r.want(t, "Day1_selects/sub", "clip3.mov")
 		if e := r.s.LookupByInode(13); e == nil || e.Path != "Day1_selects/sub" {
 			t.Errorf("%s: the subfolder's handle resolves to %+v", how, e)
+		}
+	}
+}
+
+// The upload of the save ends while the cleanup of the old name asks Redis for
+// that name: the answer is an old one, and the save must stay listed.
+func TestAnUploadThatEndsDuringTheCleanupStays(t *testing.T) {
+	fastRetries(t)
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	mine := MakeEntry("Day1/clip1.mov", false, 4242, time.Now(), 11)
+	mine.LocalOnly = true
+	r.put(t, mine)
+	var asked, uploaded atomic.Bool
+	r.rc.SetSpoolGuard(func(p string) bool { return p == "Day1/clip1.mov" && !uploaded.Load() })
+	volumeAfterRename(r)
+	read := r.rc.testReadDirRaw
+	r.rc.testReadDirRaw = func(inode uint64) (map[string]string, error) {
+		listing, err := read(inode)
+		if at := r.s.LookupByPath("Day1"); inode == 1 && at != nil && syntheticInode(at.Inode) && asked.CompareAndSwap(false, true) {
+			r.list(1, "Day1", 20, true, 0)
+			r.list(20, "clip1.mov", 21, false, 4242)
+			if err := r.s.ClearLocalOnly("Day1/clip1.mov"); err != nil {
+				t.Error(err)
+			}
+			uploaded.Store(true) // last, as the uploader does
+		}
+		return listing, err
+	}
+	r.rename("Day1", "Day1_selects", 10, true)
+	for end := time.Now().Add(20 * attrRetryBase); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if !slices.Contains(r.names(t, "."), "Day1") || !slices.Contains(r.names(t, "Day1"), "clip1.mov") {
+			t.Fatalf("the uploaded save is not listed: root %v, Day1 %v", r.names(t, "."), r.names(t, "Day1"))
+		}
+	}
+	if !uploaded.Load() {
+		t.Error("fixture: the cleanup did not ask")
+	}
+	r.read(t, 1, 20)
+	r.want(t, "Day1", "clip1.mov")
+}
+
+// An operation on a file under the old name can end between any two looks of
+// the cleanup. The open file keeps its handle whenever that is.
+func TestAHandleSurvivesTheCleanupOfTheOldName(t *testing.T) {
+	fastRetries(t)
+	for k := int64(1); k <= 4; k++ {
+		r := newPeerRig(t, openTestStore(t))
+		day1(t, r)
+		var left atomic.Int64
+		left.Store(1 << 40)
+		r.s.SetForegroundOwner(func(p string) bool { return p == "Day1/sub/clip3.mov" && left.Add(-1) >= 0 })
+		volumeAfterRename(r)
+		r.rename("Day1", "Day1_selects", 10, true)
+		r.drainMoves(t)
+		left.Store(k) // it ends after k more questions
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Microsecond) {
+			e := r.s.LookupByInode(14)
+			if e == nil {
+				t.Errorf("ended at question %d: the handle of a file that exists resolves to nothing", k)
+				break
+			}
+			if e.Path == "Day1_selects/sub/clip3.mov" && !slices.Contains(r.names(t, "."), "Day1") {
+				break
+			}
+			if time.Now().After(end) {
+				t.Errorf("ended at question %d: the handle resolves to %+v, root %v", k, e, r.names(t, "."))
+				break
+			}
 		}
 	}
 }

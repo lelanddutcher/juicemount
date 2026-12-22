@@ -14,6 +14,7 @@
   not exist, also on the Mac that made the change.
 - After a teammate's rename of a folder, a save this Mac was still making in it
   could be read back as the former version once it was uploaded. It is not now.
+  An upload that ends while the old folder name is cleaned up stays listed.
 - A rename on this Mac no longer fails with "input/output error" because a
   teammate's change of the same file arrived at the same moment.
 - All names of a file with several hard links are listed. Of two names in

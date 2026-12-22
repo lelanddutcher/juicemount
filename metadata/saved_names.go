@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"path"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -141,6 +143,7 @@ type leftoverMove struct {
 	Old      string   `json:"old"`
 	Inode    uint64   `json:"inode"` // the renamed folder
 	StandIns []string `json:"stand_ins"`
+	saves    []string // that waited when the stand-ins were made
 }
 
 // standIn runs before the folder old gets its new name here. It keeps a folder
@@ -154,8 +157,13 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) bool {
 		return false // keepFoldersOf does it once the rows have moved
 	}
 	want := make(map[string]struct{})
+	var saves []string
 	for _, e := range rows {
-		if (e.IsDir && syntheticInode(e.Inode)) || rc.store.savePending(e.Path) || rc.store.ForegroundOwned(e.Path) {
+		save := rc.store.savePending(e.Path)
+		if save {
+			saves = append(saves, e.Path)
+		}
+		if save || (e.IsDir && syntheticInode(e.Inode)) || rc.store.ForegroundOwned(e.Path) {
 			for d := path.Dir(e.Path); pathWithin(d, old); d = path.Dir(d) {
 				want[d] = struct{}{}
 			}
@@ -183,7 +191,7 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) bool {
 	}
 	if len(made) > 0 {
 		rc.publicationGeneration++
-		rc.keepLeftover(leftoverMove{Old: old, Inode: inode, StandIns: made})
+		rc.keepLeftover(leftoverMove{Old: old, Inode: inode, StandIns: made, saves: saves})
 	}
 	return slices.Contains(made, old)
 }
@@ -205,6 +213,7 @@ func (rc *RedisClient) keepLeftover(m leftoverMove) {
 	for i := range l.list {
 		if l.list[i].Old == m.Old {
 			m.StandIns = append(m.StandIns, l.list[i].StandIns...)
+			m.saves = append(m.saves, l.list[i].saves...)
 			l.list = append(l.list[:i], l.list[i+1:]...)
 			break
 		}
@@ -213,6 +222,22 @@ func (rc *RedisClient) keepLeftover(m leftoverMove) {
 	l.list = append(l.list, m)
 	rc.saveLeftoversLocked()
 	rc.armLeftoversLocked()
+}
+
+// savesLeftAt returns the saves below old that waited when its stand-ins were
+// made. The move leaves them there, also if an upload has ended since.
+func (rc *RedisClient) savesLeftAt(old string) map[string]struct{} {
+	saves := make(map[string]struct{})
+	rc.leftovers.mu.Lock()
+	defer rc.leftovers.mu.Unlock()
+	for _, m := range rc.leftovers.list {
+		if m.Old == old {
+			for _, p := range m.saves {
+				saves[p] = struct{}{}
+			}
+		}
+	}
+	return saves
 }
 
 func (rc *RedisClient) loadLeftoversLocked() {
@@ -310,7 +335,34 @@ func (rc *RedisClient) settleLeftover(m leftoverMove) bool {
 	return done
 }
 
+// belowName is what a stand-in folder holds, and this client's work on it, at
+// one moment. The work can end at any time, so it is asked once per row.
+type belowName struct {
+	rows []*Entry
+	work map[string]bool
+	mark string // equal marks: nothing has changed in between
+}
+
+func (rc *RedisClient) lookBelow(dir string) (b belowName, err error) {
+	if b.rows, err = scanEntries(rc.store.db.Query(`SELECT `+serveColumns+` FROM entries
+ WHERE path>? AND path<? ORDER BY path`, dir+"/", dir+"0")); err != nil {
+		return b, err
+	}
+	b.work = map[string]bool{dir: rc.localWork(dir)}
+	marks := []string{fmt.Sprint(b.work[dir])}
+	for _, e := range b.rows {
+		b.work[e.Path] = rc.localWork(e.Path)
+		marks = append(marks, fmt.Sprint(e.Path, e.Version, e.LocalOnly, b.work[e.Path]))
+	}
+	b.mark = strings.Join(marks, "\n")
+	return b, nil
+}
+
 func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
+	asked, err := rc.lookBelow(dir)
+	if err != nil {
+		return false
+	}
 	// The upload made the folder on the volume again: then it stays.
 	inode, err := rc.childInode(path.Dir(dir), path.Base(dir))
 	if err != nil {
@@ -324,33 +376,52 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 	defer rc.lifecycleMu.Unlock()
 	rc.store.replacementObservationMu.Lock()
 	defer rc.store.replacementObservationMu.Unlock()
-	left, err := rc.collectSubtreeEntries(dir)
-	if err != nil {
+	// An upload that ended since the question made the answer an old one.
+	now, err := rc.lookBelow(dir)
+	if err != nil || now.mark != asked.mark {
 		return false
 	}
-	// What the volume has goes where the folder went, and the handles with it.
 	folder := rc.store.ownerOf(m.Inode)
-	gone := []string{dir}
-	for _, e := range left {
-		if !e.LocalOnly && !syntheticInode(e.Inode) && !rc.localWork(e.Path) && folder != nil && folder.IsDir && folder.Path != m.Old {
+	if folder != nil && (!folder.IsDir || folder.Path == m.Old) {
+		return false
+	}
+	at := MakeEntry(dir, true, 0, time.Now(), 0)
+	if at.Version, err = rc.store.CaptureMirror(dir); err != nil {
+		return false
+	}
+	gone, stay := []*Entry{at}, now.work[dir]
+	for _, e := range now.rows {
+		switch {
+		case rc.staysBelow(m, e, now.work[e.Path]):
+			stay = true
+		case !e.LocalOnly && !syntheticInode(e.Inode) && folder != nil:
+			// What the volume has goes where the folder went, and the handle with
+			// it. Not InsertFromFeed: a temporary inode this name has must yield.
 			n := MakeEntry(folder.Path+e.Path[len(m.Old):], e.IsDir, e.Size, e.Mtime, e.Inode)
 			n.Mode = e.Mode
-			// Not InsertFromFeed: a temporary inode this name has must yield.
 			if rc.store.ForegroundOwned(n.Path) || rc.store.Insert(n) != nil {
 				return false
 			}
-			if rc.store.Delete(e.Path) != nil {
-				return false
-			}
-			continue
+			gone = append(gone, e)
+		default:
+			gone = append(gone, e)
 		}
-		gone = append(gone, e.Path)
 	}
-	if rc.localWorkBelow(m, dir) {
+	if stay {
+		// The files that went have their row at the new name; a folder waits for
+		// what stays in it.
+		for _, e := range gone[1:] {
+			if !e.IsDir && !e.LocalOnly {
+				_ = rc.store.DeletePathsConditional([]*Entry{e}) // else the next try
+			}
+		}
 		return false
 	}
-	if err := rc.store.DeletePaths(gone); err != nil {
-		jmlog.Warn("folder rename: rows below the old name not removed", "old", dir, "error", err.Error())
+	// Refused if this client has begun something here since the look above.
+	if err := rc.store.DeletePathsConditional(gone); err != nil {
+		if !errors.Is(err, ErrMirrorConflict) && !IsForegroundOwned(err) {
+			jmlog.Warn("folder rename: rows below the old name not removed", "old", dir, "error", err.Error())
+		}
 		return false
 	}
 	rc.publicationGeneration++
@@ -365,25 +436,13 @@ func (rc *RedisClient) localWork(p string) bool {
 	return rc.store.ForegroundOwned(p) || rc.store.savePending(p)
 }
 
-// localWorkBelow reports that this client still has a save, an operation or a
-// new folder of its own at or below dir.
-func (rc *RedisClient) localWorkBelow(m leftoverMove, dir string) bool {
-	left, err := rc.collectSubtreeEntries(dir)
-	if err != nil {
-		return true
+// staysBelow reports that e is a save, an operation or a new folder of this
+// client.
+func (rc *RedisClient) staysBelow(m leftoverMove, e *Entry, work bool) bool {
+	if rc.store.spoolPending.Load() == nil && e.LocalOnly && !e.IsDir {
+		return true // the start has not reached the saves yet
 	}
-	if rc.localWork(dir) {
-		return true
-	}
-	for _, e := range left {
-		if rc.store.spoolPending.Load() == nil && e.LocalOnly && !e.IsDir {
-			return true // the start has not reached the saves yet
-		}
-		if rc.localWork(e.Path) || (e.IsDir && e.LocalOnly && syntheticInode(e.Inode) && !slices.Contains(m.StandIns, e.Path)) {
-			return true
-		}
-	}
-	return false
+	return work || (e.IsDir && e.LocalOnly && syntheticInode(e.Inode) && !slices.Contains(m.StandIns, e.Path))
 }
 
 // childInode asks Redis which inode folder dir has at name; 0 for none.
