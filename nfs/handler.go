@@ -2552,9 +2552,15 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 
 	// Look up by inode
 	e := h.store.LookupByInode(inode)
-	if e != nil && h.store.AwaitSubtreeMove(e.Path, subtreeMoveWait) {
-		// A teammate's rename of a folder above it was being applied.
-		e = h.store.LookupByInode(inode)
+	if e != nil {
+		// A teammate's rename of a folder above it is being applied.
+		waited, settled := awaitSubtreeMove(h.store, e.Path, subtreeMoveWait)
+		if !settled {
+			return nil, nil, errFolderMoving
+		}
+		if waited {
+			e = h.store.LookupByInode(inode)
+		}
 	}
 	if e == nil {
 		// REMOVE is authoritative even when the entry was born offline with a
@@ -2668,8 +2674,20 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 }
 
 // subtreeMoveWait bounds how long a request waits for a teammate's folder
-// rename to be applied. An ordinary folder takes milliseconds.
-const subtreeMoveWait = 2 * time.Second
+// rename to be applied. An ordinary folder takes milliseconds, 10,000 files
+// about a second. Past it the answer is JUKEBOX, never half a folder: an
+// application or a backup would act on a listing that misses files. macOS
+// sends the request again after 4 s, then 8, 16 and 30 s, so waiting here is
+// what makes a large folder appear soon. The mount's own timeout is 40 s.
+const subtreeMoveWait = 8 * time.Second
+
+var (
+	awaitSubtreeMove = (*metadata.Store).AwaitSubtreeMove // replaced by tests
+	movedSince       = (*metadata.Store).MovedSince
+)
+
+// errFolderMoving is retryable (NFS3ERR_JUKEBOX).
+var errFolderMoving = fmt.Errorf("%w: a folder renamed by another client is not whole yet", errBackendBlip)
 
 func (h *JuiceMountHandler) deletedHandleFromShadow(inode uint64, shadow metadata.EvictedShadow) (billy.Filesystem, []string, error) {
 	entry := &metadata.Entry{
@@ -3432,7 +3450,24 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	return jfs.Stat(filename)
 }
 
+// ReadDir lists dirname, whole or not at all: a listing that a teammate's
+// folder rename overtook is made again, and is JUKEBOX if that was no help.
 func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
+	store, dir := jfs.handler.store, strings.TrimPrefix(dirname, "/")
+	for range 2 {
+		mark := store.MovesEnded()
+		infos, err := jfs.readDir(dirname)
+		if dir == "" || dir == "." || !movedSince(store, mark, dir) {
+			return infos, err
+		}
+		if _, settled := awaitSubtreeMove(store, dir, subtreeMoveWait); !settled {
+			break
+		}
+	}
+	return nil, errFolderMoving
+}
+
+func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 	if err := jfs.handler.namespace.listingError(dirname); err != nil {
 		return nil, err
 	}

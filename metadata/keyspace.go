@@ -1584,6 +1584,16 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		}
 	}
 
+	// An inode that a save of this client holds goes to that save; the volume's
+	// name gets a temporary one (saved_names.go).
+	for i, c := range children {
+		if !c.isDir && rc.store.saveHolds(c.inode, c.childPath) {
+			children[i].inode = rc.store.temporaryInodeOf(c.childPath)
+			if attr, ok := attrByInode[c.inode]; ok {
+				attrByInode[children[i].inode] = attr
+			}
+		}
+	}
 	toUpsert, newDirs = buildReconcileChildEntries(children, attrByInode, rc.store.LookupByPath)
 	for _, e := range toUpsert {
 		// The Mac's own bytes keep their true mtime here too (#100 review b

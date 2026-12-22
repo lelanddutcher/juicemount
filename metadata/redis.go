@@ -344,7 +344,8 @@ type RedisClient struct {
 	// through the same debounced, burst-ceilinged machinery until nothing
 	// new is discovered. Same atomic-pointer idiom as spoolPending.
 	keyspaceRequeue atomic.Pointer[requeueFunc]
-	folderMoves     folderMoves // renames by other clients (peer_move.go)
+	folderMoves     folderMoves   // renames by other clients (peer_move.go)
+	leftovers       leftoverMoves // what they left at the old name (saved_names.go)
 	// attrRequeue re-enqueues a file inode into the live attr coalescer; nil
 	// while no session runs or the attr push is off. ownedDeferrals waits
 	// out paths a foreground mutation owns (owned_deferral.go).
@@ -665,12 +666,15 @@ type spoolGuardFunc func(volRelPath string) bool
 // may already be reading the guard via loadSpoolGuard when this Stores it. The
 // atomic store/load pair makes that race-clean regardless of wiring order.
 func (rc *RedisClient) SetSpoolGuard(fn func(volRelPath string) bool) {
-	if fn == nil {
-		rc.spoolPending.Store(nil)
-		return
+	var guard *spoolGuardFunc
+	if fn != nil {
+		gf := spoolGuardFunc(fn)
+		guard = &gf
 	}
-	gf := spoolGuardFunc(fn)
-	rc.spoolPending.Store(&gf)
+	rc.spoolPending.Store(guard)
+	if rc.store != nil {
+		rc.store.spoolPending.Store(guard) // saved_names.go
+	}
 }
 
 // loadSpoolGuard atomically loads the QA-30 Layer D guard installed by
@@ -1663,6 +1667,7 @@ func (rc *RedisClient) sealStoppedPushSession() {
 // keyspace.go for the engagement state machine (DISABLED/ENABLED/DEGRADED).
 func (rc *RedisClient) Start() {
 	rc.startOnce.Do(func() {
+		rc.resumeLeftovers()
 		rc.background.Add(2)
 		go func() {
 			defer rc.background.Done()
@@ -1854,8 +1859,11 @@ func (rc *RedisClient) applyEvent(evt MetadataEvent) {
 }
 
 func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation uint64) {
+	admitted, leave := rc.folderMoves.enter()
+	defer leave()
 	rc.lifecycleMu.Lock()
 	defer rc.lifecycleMu.Unlock()
+	admitted()
 	if !rc.backendAdmittedLocked(generation) {
 		return
 	}
@@ -2036,6 +2044,12 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 				delIsDir = true
 			}
 		}
+		// A save that waits here makes the name again. The folder is read
+		// instead: that keeps the saves and drops the rest.
+		if rc.saveAtOrBelow(evt.Path, delIsDir) {
+			rc.requeueFolderOf(evt.Path)
+			return
+		}
 		// Must precede mirror eviction: the byte-cache consumer resolves the
 		// old inode from this row in order to drop its slice mapping.
 		rc.store.NotifyContentInvalidated(evt.Path, delIsDir)
@@ -2082,6 +2096,9 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		if dropOld && oldRow != nil && evt.Inode != 0 && oldRow.Inode != evt.Inode && !syntheticInode(evt.Inode) &&
 			(!syntheticInode(oldRow.Inode) || oldRow.LocalOnly) && rc.requeueFolderOf(evt.OldPath) {
 			dropOld = false
+		}
+		if dropOld && !renameIsDir && rc.store.savePending(evt.OldPath) {
+			dropOld = false // the former version moved; the save waits here
 		}
 		// Both ends are invalidated before either mirror row changes: the source
 		// carries the old inode and POSIX rename may replace a cached destination.
@@ -3090,6 +3107,7 @@ func (rc *RedisClient) syncMetadata() (err error) {
 	var toUpsert []*Entry
 	var changedFiles []string
 	for _, e := range redisEntries {
+		rc.store.yieldInode(e) // a save of this client holds it (saved_names.go)
 		existing := rc.store.LookupByPath(e.Path)
 		if existing == nil ||
 			!existing.Mtime.Equal(e.Mtime) || existing.MtimeNsecKnown != e.MtimeNsecKnown ||

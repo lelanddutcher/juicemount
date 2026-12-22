@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"math/rand/v2"
 	"path"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -23,19 +25,23 @@ import (
 //   - While a move runs, a feed event that names a path in either tree waits
 //     behind it, in arrival order (folderMoves). Applied early, a delete would
 //     miss its row and the move would bring the row back.
-//   - FromHandle waits for a move that covers its path (AwaitSubtreeMove), so
-//     a listing never shows half a folder.
+//   - A request below either name waits for the move (AwaitSubtreeMove), and
+//     is told to come back when it takes long. It never sees half a folder.
 //   - Rows of local uploads stay at the old path: the drain writes them
-//     there, and recreates the folder on the volume. Their folders stay too.
+//     there, and recreates the folder on the volume. Their folders stay too,
+//     until the local work is done (saved_names.go).
 
 const (
 	moveChunkMin    = 32
 	moveChunkStart  = 128
 	moveChunkMax    = 500
 	moveChunkTarget = 15 * time.Millisecond
-	// moveSyncBudget is what the first chunks may take on the caller's
-	// goroutine. An ordinary folder moves whole within it.
-	moveSyncBudget = 20 * time.Millisecond
+	// moveSyncRows is how many rows may move on the caller's goroutine. An
+	// ordinary folder moves whole within it.
+	moveSyncRows = 1000
+	// moveWaiterMax bounds the requests that wait for moves at one time, a
+	// quarter of the server's read slots. The next one is told to come back.
+	moveWaiterMax = 32
 	// recentMoveTTL bounds how late an event that still names the old path is
 	// recognized (redirectLateEvent).
 	recentMoveTTL = time.Minute
@@ -53,8 +59,13 @@ type subtreeMove struct {
 	limit     int
 	total     int // rows moved
 	passMoved int
+	seen      int // rows handled
+	passes    int
+	onCaller  int                 // rows handled on the goroutine of the event
+	largest   int                 // the largest chunk
 	kept      map[string]struct{} // source paths that stay
 	owned     bool                // a kept row belongs to a running local operation
+	standIns  []string            // folders made for the kept rows
 	dirs      []string            // moved folders, new paths
 	started   time.Time
 	done      chan struct{}
@@ -70,25 +81,104 @@ func pathWithin(p, dir string) bool {
 
 func pathsOverlap(a, b string) bool { return pathWithin(a, b) || pathWithin(b, a) }
 
-// AwaitSubtreeMove waits, for at most bound, while a folder rename that covers
-// p is being applied. It reports whether it waited: p may name another file
-// now, and the caller resolves it again.
-func (s *Store) AwaitSubtreeMove(p string, bound time.Duration) bool {
-	m := s.subtreeMoving.Load()
-	if m == nil || !m.covers(p) {
-		return false
+// AwaitSubtreeMove waits while folder renames that cover p are being applied or
+// wait their turn. waited: p may name another file now, and the caller resolves
+// it again. settled is false when a rename is still not whole after bound, or
+// too many requests wait already.
+func (s *Store) AwaitSubtreeMove(p string, bound time.Duration) (waited, settled bool) {
+	var t *time.Timer
+	for {
+		var m *subtreeMove
+		if moves := s.subtreeMoves.Load(); moves != nil {
+			if i := slices.IndexFunc(*moves, func(m *subtreeMove) bool { return m.covers(p) }); i >= 0 {
+				m = (*moves)[i]
+			}
+		}
+		if m == nil {
+			return waited, true
+		}
+		if !waited {
+			waited = true
+			defer s.moveWaiters.Add(-1)
+			if s.moveWaiters.Add(1) > moveWaiterMax {
+				return waited, false
+			}
+			t = time.NewTimer(bound)
+			defer t.Stop()
+		}
+		select {
+		case <-m.done:
+		case <-t.C:
+			return waited, false
+		}
 	}
-	t := time.NewTimer(bound)
-	defer t.Stop()
-	select {
-	case <-m.done:
-	case <-t.C:
-	}
-	return true
 }
 
-// SetOnPeerSubtreeMoved registers the hook fired, outside the Store's locks,
-// once a folder rename made by another client has been applied.
+// announceMove adds m to the moves requests wait for; endMove takes it out.
+func (s *Store) announceMove(m *subtreeMove) {
+	s.changeMoves(func(l []*subtreeMove) []*subtreeMove { return append(l, m) })
+}
+
+func (s *Store) endMove(m *subtreeMove) {
+	s.changeMoves(func(l []*subtreeMove) []*subtreeMove {
+		return slices.DeleteFunc(l, func(o *subtreeMove) bool { return o == m })
+	})
+	s.movesMu.Lock()
+	if s.moveCount++; len(s.movesEnded) >= 64 {
+		s.movesEnded = s.movesEnded[1:]
+	}
+	s.movesEnded = append(s.movesEnded, endedMove{m, s.moveCount, time.Now()})
+	s.movesMu.Unlock()
+	close(m.done)
+}
+
+type endedMove struct {
+	*subtreeMove
+	count uint64
+	at    time.Time
+}
+
+// MovesEnded is a mark for MovedSince.
+func (s *Store) MovesEnded() uint64 {
+	s.movesMu.Lock()
+	defer s.movesMu.Unlock()
+	return s.moveCount
+}
+
+// MovedSince reports that what was read below dir since mark can be a part of
+// it: a folder rename that covers dir is being applied or has ended since, or
+// dir is the former name of one that ended a moment before mark.
+func (s *Store) MovedSince(mark uint64, dir string) bool {
+	if moves := s.subtreeMoves.Load(); moves != nil &&
+		slices.ContainsFunc(*moves, func(m *subtreeMove) bool { return m.covers(dir) }) {
+		return true
+	}
+	s.movesMu.Lock()
+	former, since := false, false
+	for _, m := range s.movesEnded {
+		since = since || (m.count > mark && m.covers(dir))
+		former = former || (time.Since(m.at) < 10*time.Second && pathWithin(dir, m.old))
+	}
+	s.movesMu.Unlock()
+	return since || (former && s.LookupByPath(dir) == nil)
+}
+
+// changeMoves runs under lifecycleMu: one writer at a time.
+func (s *Store) changeMoves(change func([]*subtreeMove) []*subtreeMove) {
+	var l []*subtreeMove
+	if old := s.subtreeMoves.Load(); old != nil {
+		l = slices.Clone(*old)
+	}
+	if l = change(l); len(l) == 0 {
+		s.subtreeMoves.Store(nil)
+	} else {
+		s.subtreeMoves.Store(&l)
+	}
+}
+
+// SetOnPeerSubtreeMoved registers the hook fired once a folder rename made by
+// another client has been applied. It runs between two events, outside the
+// Store's own locks, and must not wait for the volume.
 func (s *Store) SetOnPeerSubtreeMoved(fn func(oldDir, newDir string)) {
 	s.onPeerSubtreeMoved.Store(&fn)
 }
@@ -122,6 +212,8 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 	if len(rows) == 0 {
 		return true, nil
 	}
+	m.seen += len(rows)
+	m.largest = max(m.largest, len(rows))
 	to := rows[len(rows)-1].Path
 	dest := func(p string) string { return m.new + p[len(m.old):] }
 	local := func(e *Entry) bool {
@@ -310,6 +402,7 @@ func (s *Store) keepFoldersOf(m *subtreeMove, pending func(string) bool) error {
 		if err := s.Insert(e); err != nil {
 			return err
 		}
+		m.standIns = append(m.standIns, d)
 	}
 	return nil
 }
@@ -341,6 +434,26 @@ type folderMoves struct {
 	blocked []string // trees the queue touches
 	active  bool     // a worker runs
 	recent  []recentMove
+
+	// turn lets an event wait for one chunk at most: the worker passes the
+	// write side between two chunks, and that waits for every event that has
+	// arrived by then. steps and mostBehind count it.
+	turn       sync.RWMutex
+	steps      atomic.Int64
+	mostBehind atomic.Int64
+	last       *subtreeMove // the move that ended last; guarded by lifecycleMu
+}
+
+// enter announces an event before it asks for the locks of the moves. admitted
+// is called once it has them, leave when it is applied.
+func (f *folderMoves) enter() (admitted, leave func()) {
+	f.turn.RLock()
+	sent := f.steps.Load()
+	return func() {
+		if behind := f.steps.Load() - sent; behind > f.mostBehind.Load() {
+			f.mostBehind.Store(behind) // under lifecycleMu
+		}
+	}, f.turn.RUnlock
 }
 
 type queuedMove struct {
@@ -430,14 +543,15 @@ func (rc *RedisClient) startFolderMoveLocked(old, new string, reread uint64, fro
 	}
 	f := &rc.folderMoves
 	now := time.Now()
-	m := &subtreeMove{old: old, new: new, reread: reread, limit: moveChunkStart,
+	m := &subtreeMove{old: old, new: new, reread: reread, limit: moveChunkStart, passes: 1,
 		kept: make(map[string]struct{}), started: now, done: make(chan struct{})}
+	rc.store.announceMove(m)
 	f.mu.Lock()
 	if len(f.recent) >= recentMoveMax {
 		f.recent = f.recent[1:]
 	}
 	f.recent = append(f.recent, recentMove{old, new, now})
-	queued := f.active && !front // the worker owns subtreeMoving
+	queued := f.active && !front
 	if queued {
 		f.queue = append(f.queue, queuedMove{move: m})
 		f.blockLocked(old, new)
@@ -446,8 +560,10 @@ func (rc *RedisClient) startFolderMoveLocked(old, new string, reread uint64, fro
 	if queued {
 		return
 	}
-	for time.Since(now) < moveSyncBudget {
-		if rc.stepFolderMoveLocked(m) {
+	for m.seen+m.limit <= moveSyncRows {
+		end := rc.stepFolderMoveLocked(m)
+		m.onCaller = m.seen
+		if end {
 			return
 		}
 	}
@@ -464,7 +580,7 @@ func (rc *RedisClient) startFolderMoveLocked(old, new string, reread uint64, fro
 
 // stepFolderMoveLocked runs one chunk and reports the end of the move.
 func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
-	rc.store.subtreeMoving.Store(m)
+	defer rc.folderMoves.steps.Add(1)
 	start := time.Now()
 	end, err := rc.store.moveSubtreeChunk(m, rc.loadSpoolGuard())
 	// Folder reads in flight resolved a path this chunk may have moved.
@@ -482,6 +598,7 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		// A row can land behind the cursor (a local create, a folder read
 		// that finished late): pass again until nothing moves.
 		m.after, m.passMoved = "", 0
+		m.passes++
 		return false
 	}
 	if err == nil {
@@ -493,8 +610,15 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		rc.oweFullScan()
 	}
 	rc.store.followSyntheticHandles(m)
-	rc.store.subtreeMoving.Store(nil)
-	close(m.done)
+	rc.store.endMove(m)
+	rc.folderMoves.last = m
+	if len(m.standIns) > 0 {
+		folder := m.reread
+		if e := rc.store.LookupByPath(m.new); e != nil {
+			folder = e.Inode
+		}
+		rc.keepLeftover(leftoverMove{Old: m.old, Inode: folder, StandIns: m.standIns})
+	}
 	if fn := rc.store.onPeerSubtreeMoved.Load(); fn != nil && *fn != nil {
 		(*fn)(m.old, m.new)
 	}
@@ -513,7 +637,8 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		rc.requeueDir(m.reread)
 	}
 	jmlog.Info("folder rename by another client applied", "old", m.old, "new", m.new,
-		"rows", m.total, "kept_local", len(m.kept), "ms", time.Since(m.started).Milliseconds())
+		"rows", m.total, "kept_local", len(m.kept), "ms", time.Since(m.started).Milliseconds(),
+		"passes", m.passes, "largest_chunk", m.largest)
 	return true
 }
 
@@ -535,8 +660,10 @@ func (rc *RedisClient) runFolderMoves() {
 			if stopped && len(f.queue) > 0 {
 				_ = rc.store.SetMeta(metaKeyIncompleteBaseline, "1")
 			}
-			if m := rc.store.subtreeMoving.Swap(nil); m != nil {
-				close(m.done)
+			for _, q := range f.queue {
+				if q.move != nil {
+					rc.store.endMove(q.move)
+				}
 			}
 			f.queue, f.blocked, f.active = nil, nil, false
 			f.mu.Unlock()
@@ -559,7 +686,8 @@ func (rc *RedisClient) runFolderMoves() {
 		rc.store.replacementObservationMu.Unlock()
 		rc.lifecycleMu.Unlock()
 		if head.move != nil {
-			time.Sleep(time.Millisecond) // let a waiting event in
+			f.turn.Lock() // every event that arrived meanwhile goes first
+			f.turn.Unlock()
 		}
 	}
 }

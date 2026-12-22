@@ -2,7 +2,6 @@ package metadata
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -312,8 +311,9 @@ func TestPeerFolderRenameWithEvictedRows(t *testing.T) {
 	}
 }
 
-// A folder of 10,000 files: right within 5 s, no event waits longer than
-// 200 ms, and events about the folder itself keep their order.
+// A folder of 10,000 files moves in bounded steps: an event waits for one of
+// them at most, and events about the folder itself keep their order. The test
+// counts steps, because a time here is the time of the disk's next commit.
 func TestPeerRenameOfALargeFolderDoesNotBlockEvents(t *testing.T) {
 	r := newPeerRig(t, openTestStore(t))
 	const files = 10000
@@ -324,63 +324,115 @@ func TestPeerRenameOfALargeFolderDoesNotBlockEvents(t *testing.T) {
 	if err := r.s.BulkInsert(entries, 500); err != nil {
 		t.Fatal(err)
 	}
-	alone := time.Duration(0) // the slowest event with nothing else going on
-	for i := range 150 {
-		at := time.Now()
-		r.rc.applyEvent(MetadataEvent{Op: "create", Path: fmt.Sprintf("other/g%d", i), Inode: uint64(80000 + i), Size: 1, Mtime: peerMtime.Unix()})
-		alone = max(alone, time.Since(at))
-	}
 	start := time.Now()
 	r.rename("seq", "seq_v2", 5, true)
-	slowest := time.Since(start)
 	// Late in the folder, so the worker has not reached it.
 	r.rc.applyEvent(MetadataEvent{Op: "delete", Path: "seq_v2/frame_09999.exr"})
 	r.rc.applyEvent(MetadataEvent{Op: "create", Path: "seq_v2/frame_10000.exr", Inode: 50000, Size: 1, Mtime: peerMtime.Unix()})
-	waited := make(chan int, 1)
-	go func() { // a listing during the move waits for all of it
-		if !r.s.AwaitSubtreeMove("seq_v2", 30*time.Second) {
-			waited <- -1
+	if waited, settled := r.s.AwaitSubtreeMove("seq_v2", time.Millisecond); !waited || settled {
+		t.Errorf("a request during the rename: waited %v, settled %v, want it told to come back", waited, settled)
+	}
+	if !r.s.MovedSince(r.s.MovesEnded(), "seq_v2") || !r.s.MovedSince(r.s.MovesEnded(), "seq") || r.s.MovedSince(0, "other") {
+		t.Error("a listing during the rename does not know that it can be a part")
+	}
+	listed := make(chan int, 1)
+	go func() { // a request that waits sees all of it
+		if _, settled := r.s.AwaitSubtreeMove("seq_v2", time.Minute); !settled {
+			listed <- -1
 			return
 		}
 		kids, _ := r.s.ListChildren("seq_v2")
-		waited <- len(kids)
+		listed <- len(kids)
 	}()
-	busy := 0
-	for i := 0; ; i++ {
+	busy, slowest := 0, time.Duration(0)
+	for i, active := 0, true; active; i++ {
 		at := time.Now()
 		r.rc.applyEvent(MetadataEvent{Op: "create", Path: fmt.Sprintf("other/f%d", i), Inode: uint64(60000 + i), Size: 1, Mtime: peerMtime.Unix()})
 		slowest = max(slowest, time.Since(at))
 		r.rc.folderMoves.mu.Lock()
-		active := r.rc.folderMoves.active
+		active = r.rc.folderMoves.active
 		r.rc.folderMoves.mu.Unlock()
-		if !active {
-			break
-		}
 		busy++
 	}
-	took := time.Since(start)
-	t.Logf("%d files moved in %v; %d events applied meanwhile, slowest %v (alone %v)", files, took, busy, slowest, alone)
-	limit, within := 200*time.Millisecond, 5*time.Second
-	if raceEnabled || os.Getenv("CI") != "" {
-		limit, within = 4*limit, 6*within // the detector and shared runners are several times slower
+	r.rc.lifecycleMu.Lock()
+	m, behind := r.rc.folderMoves.last, r.rc.folderMoves.mostBehind.Load()
+	r.rc.lifecycleMu.Unlock()
+	t.Logf("%d files moved in %v; %d events applied meanwhile, slowest %v; largest chunk %d rows, %d rows on the event's goroutine, %d passes, at most %d chunks before an event",
+		m.total, time.Since(start), busy, slowest, m.largest, m.onCaller, m.passes, behind)
+	if m.total != files {
+		t.Errorf("%d rows moved, want %d", m.total, files)
 	}
-	if took > within {
-		t.Errorf("the rename took %v, want at most %v", took, within)
+	if m.largest > moveChunkMax {
+		t.Errorf("a chunk had %d rows, want at most %d", m.largest, moveChunkMax)
 	}
-	if slowest > limit+alone { // a loaded machine is slow without the rename too
-		t.Errorf("an event waited %v, want at most %v", slowest, limit)
+	if behind > 1 {
+		t.Errorf("%d chunks ran between the arrival of an event and its turn, want at most 1", behind)
 	}
-	if busy == 0 {
-		t.Error("no event ran while the folder moved")
+	if m.onCaller > moveSyncRows {
+		t.Errorf("the rename event moved %d rows itself, want at most %d", m.onCaller, moveSyncRows)
 	}
-	if n := <-waited; n >= 0 && n < files-1 {
-		t.Errorf("a listing during the rename showed %d of %d files", n, files)
+	if m.passes > 2 {
+		t.Errorf("%d passes over a folder nothing else wrote to, want 2", m.passes)
 	}
+	if n := <-listed; n < files-1 {
+		t.Errorf("a listing after the wait showed %d of %d files", n, files)
+	}
+	r.drainMoves(t)
 	got := r.names(t, "seq_v2")
 	if len(got) != files || got[0] != "frame_00000.exr" || got[files-1] != "frame_10000.exr" || slices.Contains(got, "frame_09999.exr") {
 		t.Errorf("seq_v2 lists %d files, last %v", len(got), got[len(got)-2:])
 	}
 	r.want(t, "seq")
+}
+
+// Folders renamed one after the other: the second waits its turn, and requests
+// below it wait too.
+func TestARequestWaitsForAQueuedFolderRename(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	entries := []*Entry{MakeEntry("A", true, 0, peerMtime, 5), MakeEntry("B", true, 0, peerMtime, 6), MakeEntry("B/b.mov", false, 1, peerMtime, 7)}
+	for i := range 5000 {
+		entries = append(entries, MakeEntry(fmt.Sprintf("A/%05d", i), false, 1, peerMtime, uint64(100+i)))
+	}
+	if err := r.s.BulkInsert(entries, 500); err != nil {
+		t.Fatal(err)
+	}
+	r.rename("A", "A2", 5, true)
+	r.rename("B", "B2", 6, true)
+	if waited, settled := r.s.AwaitSubtreeMove("B2", time.Minute); !waited || !settled {
+		t.Errorf("waited %v, settled %v, want both", waited, settled)
+	}
+	r.want(t, "B2", "b.mov")
+	r.want(t, "B")
+	if waited, settled := r.s.AwaitSubtreeMove("B2", 0); waited || !settled {
+		t.Error("a request waits for a rename that has ended")
+	}
+}
+
+// "Save a version aside, then save anew": both names are listed, whatever the
+// order in which the two reach this client.
+func TestRenameAsideThenANewFileUnderTheOldName(t *testing.T) {
+	for range 20 { // a folder read has no order of its own
+		r := newPeerRig(t, openTestStore(t))
+		r.put(t, MakeEntry("proj", true, 0, peerMtime, 10))
+		r.put(t, MakeEntry("proj/cut.prproj", false, 1000, peerMtime, 100))
+		r.list(1, "proj", 10, true, 0)
+		r.list(10, "cut_v1.prproj", 100, false, 1000)
+		r.list(10, "cut.prproj", 200, false, 5000)
+		if err := r.rc.reconcileDir(10); err != nil {
+			t.Fatal(err)
+		}
+		r.want(t, "proj", "cut.prproj", "cut_v1.prproj")
+		for inode, name := range map[uint64]string{100: "proj/cut_v1.prproj", 200: "proj/cut.prproj"} {
+			if e := r.s.LookupByInode(inode); e == nil || e.Path != name {
+				t.Errorf("handle %d resolves to %+v, want %s", inode, e, name)
+			}
+		}
+	}
+	r := newPeerRig(t, openTestStore(t))
+	r.put(t, MakeEntry("cut.prproj", false, 1000, peerMtime, 100))
+	r.rc.applyEvent(MetadataEvent{Op: "create", Path: "cut.prproj", Inode: 200, Size: 5000, Mtime: peerMtime.Unix()})
+	r.rename("cut.prproj", "cut_v1.prproj", 100, false)
+	r.want(t, ".", "cut.prproj", "cut_v1.prproj")
 }
 
 func TestSyntheticInodesAreUniqueAcrossProcesses(t *testing.T) {

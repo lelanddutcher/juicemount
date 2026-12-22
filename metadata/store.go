@@ -314,10 +314,20 @@ type Store struct {
 	// changes an existing file (not this client's own echo). Guarded by mu.
 	onContentChanged func(path string, oldInode uint64)
 
-	// The folder rename being applied for another client, and the hook fired
-	// after it (peer_move.go).
-	subtreeMoving      atomic.Pointer[subtreeMove]
+	// The folder renames being applied for other clients, the requests that
+	// wait for them, and the hook fired after each (peer_move.go).
+	subtreeMoves       atomic.Pointer[[]*subtreeMove]
+	moveWaiters        atomic.Int32
+	movesMu            sync.Mutex
+	movesEnded         []endedMove
+	moveCount          uint64
 	onPeerSubtreeMoved atomic.Pointer[func(oldDir, newDir string)]
+
+	// The save guard (RedisClient.SetSpoolGuard), and the inodes whose handles
+	// belong to a save of this client, by its path (saved_names.go).
+	spoolPending atomic.Pointer[spoolGuardFunc]
+	savedMu      sync.Mutex
+	savedOver    map[uint64]string
 
 	// foregroundOwner: foreground_owner.go. Background publication skips a
 	// path a foreground NFS mutation owns.
@@ -1126,6 +1136,7 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 		fileLock:           fileLock,
 		pruneLadderOwnerID: hex.EncodeToString(ownerBytes[:]),
 		inodeCache:         make(map[uint64]*Entry),
+		savedOver:          make(map[uint64]string),
 		pathCache:          make(map[string]*Entry),
 		preparedCreates:    make(map[string]PreparedCreate),
 		childrenIdx:        make(map[string]map[string]*Entry),
@@ -1616,6 +1627,12 @@ func (s *Store) deleteFromCache(entryPath string, unlinked bool) {
 func (s *Store) evictInodeOrphanLocked(new *Entry) {
 	prev, ok := s.inodeCache[new.Inode]
 	if !ok || prev == nil || prev.Path == new.Path {
+		return
+	}
+	// The old handle of a displaced file points at the row that took its name
+	// (evictPathOrphanLocked). That row is another file and stays: a teammate
+	// renamed cut.prproj to cut_v1.prproj and saved a new cut.prproj.
+	if prev.Inode != new.Inode {
 		return
 	}
 	s.removeFromChildrenIdx(prev)
@@ -2197,6 +2214,9 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	}
 	selected := make(map[string]struct{}, len(batch))
 	for _, e := range snapshots {
+		if expected != nil {
+			s.yieldInode(e) // a save of this client holds it (saved_names.go)
+		}
 		selected[e.Path] = struct{}{}
 	}
 	// A background (SCAN or keyspace) publication never lands on a path a
