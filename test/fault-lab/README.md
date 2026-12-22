@@ -4,15 +4,16 @@ This lab breaks one file at each step of a save, an upload, a rename and a
 replace. Then it starts the app again and reports what the user is left with.
 
 ```sh
-go run ./test/fault-lab                          # every fault, then 20 kills during an upload
+go run ./test/fault-lab                          # every fault, then 40 kills during an upload
 go run ./test/fault-lab -only rename             # scenarios whose name contains "rename"
 go run ./test/fault-lab -kills 0                 # the single faults only
 go run ./test/fault-lab -only "mid-upload kill"  # the kills only
 go run ./test/fault-lab -gate                    # exit 1 when a rule below is broken
 ```
 
-A run takes about two minutes. Start the last two halves side by side to get
-the result in about one. It needs no other service.
+Half of the kills hit the upload of a new file. The other half hit an upload that
+overwrites a file on the NAS. A run takes three to six minutes; start the last two
+halves side by side to save time. It needs no other service.
 
 ## How it works
 
@@ -33,10 +34,30 @@ files on disk while the app is down.
 - **Recovers alone**: the NAS has the whole file and nothing is left to do.
 - **Listed as held**: a file that cannot recover alone is in `GET /spool` with a
   reason.
+- **No overwrite**: bytes that another client wrote while the app was down stay
+  under their name, and this Mac's save lands beside them as a conflict copy.
+- **No false conflict copy**: without another client there is no conflict copy.
 
 ## What the lab does not cover
 
 macFUSE, the macOS NFS client, Redis, a real network and the direct engine.
+
+The two "power cut" cases put the disk into a state that lost writes can leave.
+They do not cut power: what a drive or APFS keeps after a real power cut is not
+proven here.
+
+## Cases added later
+
+Result before the change that they check, and after it:
+
+| Fault | Before | After |
+|---|---|---|
+| overwrite: killed half way, then another client saves (4 sizes) | **overwritten** | stays; conflict copy |
+| state: NAS copy missing, the local copy cannot move to quarantine/ | **bytes lost** | file held |
+| one start with another database | **every waiting save moved away** | recovers alone |
+| one start with the folder of waiting files empty | **file held for good** | recovers alone |
+| power cut: the database forgets the save | starts; file listed | starts; file listed |
+| power cut: the move to quarantine/ is undone | starts; file listed | starts; file listed |
 
 ## Baseline
 

@@ -19,6 +19,9 @@ type scenario struct {
 	target string
 	want   []byte
 	orOld  []byte
+	// foreign is what another client wrote under the name while the app was
+	// down. It must stay, and want must land beside it.
+	foreign []byte
 
 	stray       bool // only a stray file, no save, is at stake
 	mustList    bool // the status must name it
@@ -389,7 +392,7 @@ func scenarios() []scenario {
 			return os.WriteFile(l.db(), pattern(64<<10, 9), 0o600)
 		})},
 	}
-	return list
+	return append(list, odderScenarios()...)
 }
 
 // midUpload kills the app at a random moment of a large upload.
