@@ -98,6 +98,31 @@ func TestOnlineMutationSyncFailureKeepsFileUsable(t *testing.T) {
 	}
 }
 
+// Another client changed the length of the file: a write that starts from the
+// old length is refused each time, not only once.
+func TestInPlaceWriteRefusesUnexpectedLength(t *testing.T) {
+	jfs, store, root := newIntegrityHarness(t)
+	t.Cleanup(func() { discardFailedNamespaceForTest(jfs.handler) })
+	seedFile(t, jfs, store, root, "reel.mov", patternedPayload(4096, 3))
+	f, err := jfs.OpenFile("reel.mov", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	theirs := patternedPayload(9000, 4)
+	if err := os.WriteFile(filepath.Join(root, "reel.mov"), theirs, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if _, err := f.(io.WriterAt).WriteAt([]byte("late"), 0); err == nil {
+			t.Fatal("a write over a file with an unexpected length was accepted")
+		}
+	}
+	if got := onDisk(t, root, "reel.mov"); !bytes.Equal(got, theirs) {
+		t.Fatal("the other client's bytes changed")
+	}
+}
+
 func requireNoPathIntent(t *testing.T, store *metadata.Store) {
 	t.Helper()
 	if pending, err := store.InspectOnlineMutations(); err != nil || len(pending) != 0 {

@@ -150,7 +150,7 @@ type namespaceOperation struct {
 	blocksReads bool // guarded by owner.mu
 	// settles marks a failed in-place write that the drainer may take over
 	// (reclaim) and settle from the server's file.
-	settles bool
+	settles bool // guarded by owner.mu
 	// shallow owns only its names and their ancestors, not what lies beneath
 	// them. The drainer creates a spooled folder on the volume this way, so
 	// creating, reading or removing entries inside the folder (all local while
@@ -313,6 +313,13 @@ func (c *namespaceCoordinator) beginScoped(names []string, shallow bool) *namesp
 		}
 	}
 	return op
+}
+
+// setSettles lets the drainer reclaim op once it has failed.
+func (op *namespaceOperation) setSettles() {
+	op.owner.mu.Lock()
+	defer op.owner.mu.Unlock()
+	op.settles = true
 }
 
 // reclaim hands the caller the failed in-place write that seals name, or nil.

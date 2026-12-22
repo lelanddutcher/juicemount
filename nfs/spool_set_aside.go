@@ -395,6 +395,7 @@ func (d *Drainer) settleOnlineWrites(rt drainRoute) (left bool) {
 		if d.ns != nil {
 			op = d.ns.namespace.reclaim(name)
 		}
+		reclaimed := op != nil
 		if op == nil {
 			op = d.onDrainAdmission(name)
 		}
@@ -409,7 +410,7 @@ func (d *Drainer) settleOnlineWrites(rt drainRoute) (left bool) {
 		if err == nil && d.ns != nil {
 			d.ns.invalidateReadCaches(name)
 		}
-		op.poison = err != nil && op.settles
+		op.poison = err != nil && reclaimed
 		op.finish(nil)
 		if err != nil {
 			log.Printf("drainer: write to %s stays unsettled: %v", name, err)

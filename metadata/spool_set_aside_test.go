@@ -109,6 +109,45 @@ func TestSettleOnlineMutationTakesTheServerLength(t *testing.T) {
 	}
 }
 
+// Only a journal row lets the server's file change the mirror, and then its
+// time counts too: an interrupted write can leave the length as it was.
+func TestSettleOnlineMutationNeedsARow(t *testing.T) {
+	s, _ := setAsideStore(t)
+	if err := s.Insert(MakeEntry("reel.mov", false, 100, time.Unix(1_700_000_000, 0), 91)); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "reel.mov")
+	look := func(size int, mtime int64) os.FileInfo {
+		t.Helper()
+		if err := os.WriteFile(file, make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(file, time.Unix(mtime, 0), time.Unix(mtime, 0)); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi
+	}
+	if settled, err := s.SettleOnlineMutations("reel.mov", look(150, 1_800_000_000)); err != nil || settled {
+		t.Fatalf("settle without a row = %v %v", settled, err)
+	}
+	if e := s.LookupByPath("reel.mov"); e.Size != 100 || e.Mtime.Unix() != 1_700_000_000 {
+		t.Fatalf("the mirror changed without a row: %d bytes, %v", e.Size, e.Mtime)
+	}
+	if _, err := s.DB().Exec(`INSERT INTO online_mutations VALUES('damaged','write','reel.mov','','',0,'','',100,100,0,50)`); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := s.SettleOnlineMutations("reel.mov", look(100, 1_800_000_000)); err != nil || !settled {
+		t.Fatalf("settle = %v %v", settled, err)
+	}
+	if e := s.LookupByPath("reel.mov"); e.Size != 100 || e.Mtime.Unix() != 1_800_000_000 {
+		t.Fatalf("after an equal length: %d bytes, %v; want the server's time", e.Size, e.Mtime)
+	}
+}
+
 func TestSetAsideFileListKeepsReasonAndPlace(t *testing.T) {
 	_, sp := setAsideStore(t)
 	f := SetAsideFile{Path: "a/clip.mov", File: "/spool/quarantine/x", Size: 7, Reason: "why"}

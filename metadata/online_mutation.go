@@ -175,11 +175,17 @@ func (s *Store) UnsettledOnlineWrites() ([]string, error) {
 // SettleOnlineMutations ends the journal rows of writes to name that failed,
 // or whose process died. No client was told that such a write succeeded, so
 // the server's file is the truth: backing is what the server shows now, nil
-// when the name is gone. The mirror takes its length. The caller owns name in
-// the namespace coordinator, so no row can belong to a write in progress. It
-// reports whether a row was removed.
+// when the name is gone. The mirror takes its length and time. Without a row
+// nothing changes: a mirror that differs for another reason still refuses a
+// write. The caller owns name in the namespace coordinator, so no row can
+// belong to a write in progress. It reports whether a row was removed.
 func (s *Store) SettleOnlineMutations(name string, backing fs.FileInfo) (bool, error) {
-	if e := s.LookupByPath(name); e != nil && !e.IsDir && backing != nil && backing.Mode().IsRegular() && backing.Size() != e.Size {
+	var pending bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM online_mutations WHERE path=?)`, name).Scan(&pending); err != nil || !pending {
+		return false, err
+	}
+	if e := s.LookupByPath(name); e != nil && !e.IsDir && backing != nil && backing.Mode().IsRegular() &&
+		(backing.Size() != e.Size || backing.ModTime().Unix() != e.Mtime.Unix()) {
 		if err := s.SetSizeExact(name, backing.Size(), backing.ModTime()); err != nil {
 			return false, err
 		}

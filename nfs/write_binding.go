@@ -322,7 +322,7 @@ func (f *writeFile) settleFailedMutation(op *namespaceOperation) {
 	}
 	if _, err := f.settleMutations(); err != nil {
 		jmlog.Warn("a failed write is not settled yet; it is checked again when the server answers", "path", f.name, "error", err.Error())
-		op.settles = true
+		op.setSettles()
 		if s := f.handler.spool.Load(); s != nil {
 			s.signalReady() // the drainer looks at the journal
 		}
