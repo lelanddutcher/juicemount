@@ -51,10 +51,11 @@ const (
 )
 
 var (
-	ioErrors atomic.Int64 // hard errors an application would see
-	oldBytes atomic.Int64 // the former file's bytes where the new one was already shown
-	jukebox  atomic.Int64 // retries a server asked for
-	firstBad sync.Map     // kind -> first example
+	ioErrors  atomic.Int64 // hard errors an application would see
+	oldBytes  atomic.Int64 // the former file's bytes where the new one was already shown
+	jukebox   atomic.Int64 // retries a server asked for
+	overtaken atomic.Int64 // listings by a handle whose folder got its new name meanwhile
+	firstBad  sync.Map     // kind -> first example
 
 	mountA string // A's juicefs mount: the volume's own word
 
@@ -610,7 +611,15 @@ func saveDuringRename(w writer, b *client, dir string) (tree, []string, []held, 
 			}
 		}
 		written := next[:i*size+len(part)]
-		if got, err := b.list(dir + "/Day1"); err != nil || got["a.mov"] != uint64(len(written)) {
+		_, before, _ := b.lookup(dir + "/Day1")
+		got, err := b.list(dir + "/Day1")
+		if _, after, lerr := b.lookup(dir + "/Day1"); lerr == nil && !bytes.Equal(before, after) {
+			// The rename came between the client's LOOKUP and its READDIRPLUS:
+			// that handle is the renamed folder, and this was its listing.
+			overtaken.Add(1)
+			got, err = b.list(dir + "/Day1")
+		}
+		if err != nil || got["a.mov"] != uint64(len(written)) {
 			_, listed := got["a.mov"]
 			count("hidden_saves", fmt.Sprintf("listing (listed %v, right size %v, error %v)", listed, got["a.mov"] == uint64(len(written)), err), name, errors.New("after "+strconv.Itoa(i+1)+" parts"))
 		}
@@ -913,7 +922,7 @@ func run(aAddr, aExport, aMount, bAddr, bExport string, n, workers, big int, bou
 		emit(r)
 	}
 	sum := map[string]any{"io_errors": ioErrors.Load(), "old_bytes": oldBytes.Load(), "retries": jukebox.Load(),
-		"machine_stalls": stalls.summary()}
+		"overtaken_listings": overtaken.Load(), "machine_stalls": stalls.summary()}
 	bad := false
 	for _, kind := range []string{"live_file_errors", "hidden_saves", "refused_by_a"} {
 		sum[kind], bad = counts[kind], bad || len(counts[kind]) > 0
@@ -1029,6 +1038,9 @@ func largeFolder(aAddr, aExport, aMount, bAddr, bExport string, n int, bound tim
 		time.Sleep(20 * time.Millisecond)
 	}
 	took := time.Since(start)
+	if !right || took > bound {
+		fmt.Fprintf(os.Stderr, "large folder: %.1f s from %s; the machine stood still: %s\n", took.Seconds(), start.UTC().Format("15:04:05.000"), stalls.during(start, time.Now()))
+	}
 	close(stop)
 	seen := <-beats
 	slowest := time.Duration(0)
