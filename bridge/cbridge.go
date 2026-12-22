@@ -3919,6 +3919,23 @@ func pendingSymlinksClearAfterUnmount(store *metadata.Store) bool {
 	return true
 }
 
+// pendingChangesBlockStop decides, before anything is unmounted, whether an
+// ordinary shutdown must refuse.
+func pendingChangesBlockStop() bool {
+	globalMu.Lock()
+	spool, store, sweepDone := globalSpool, globalStore, globalSpoolSweepDone
+	globalMu.Unlock()
+	if sweepDone != nil {
+		select {
+		case <-sweepDone:
+		default:
+			jmlog.Warn("shutdown cannot verify spool while boot sweep is active")
+			return true
+		}
+	}
+	return !spoolClearAfterUnmount(spool) || !pendingSymlinksClearAfterUnmount(store)
+}
+
 func unmountAndClearNFS(mountPath string, unmount func(string) bool) bool {
 	if !unmount(mountPath) {
 		return false
@@ -3943,6 +3960,7 @@ var stopSelectedOwner = (*ownerFacade).stop
 const (
 	shutdownReasonComplete                 = "complete"
 	shutdownReasonIncomplete               = "incomplete"
+	shutdownReasonUploadsPending           = "uploads_pending" // refused before any change
 	shutdownReasonFUSERetained             = "fuse_or_link_retained"
 	shutdownReasonFUSEAdmissionPending     = "fuse_admission_pending"
 	shutdownReasonNetworkVolumesNotGranted = "network_volumes_permission_denied"
@@ -3995,6 +4013,12 @@ func fuseRetainedOutcome(stopResult, fallback string) shutdownOutcome {
 func shutdownServer(allowPending bool) C.int {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
+	// Decide first, then act: a refusal for unfinished uploads leaves the
+	// volume mounted, the intent unchanged and Mount Now working.
+	if !allowPending && pendingChangesBlockStop() {
+		recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonUploadsPending})
+		return 0
+	}
 	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
 	if _, err := stopServingDesired(); err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
@@ -4068,23 +4092,10 @@ func shutdownServer(allowPending bool) C.int {
 			return 0
 		}
 	}
-	if !allowPending {
-		globalMu.Lock()
-		spool := globalSpool
-		store := globalStore
-		sweepDone := globalSpoolSweepDone
-		globalMu.Unlock()
-		if sweepDone != nil {
-			select {
-			case <-sweepDone:
-			default:
-				jmlog.Warn("shutdown cannot verify spool while boot sweep is active")
-				return 0
-			}
-		}
-		if !spoolClearAfterUnmount(spool) || !pendingSymlinksClearAfterUnmount(store) {
-			return 0
-		}
+	if !allowPending && pendingChangesBlockStop() {
+		// Saved between the check above and the unmount. The volume is already
+		// gone, so finish: the change is on this Mac and uploads after the next Start.
+		jmlog.Warn("changes arrived during shutdown; they stay queued and upload after the next Start")
 	}
 
 	// Settle handler/drainer/callback work, but keep stores, Link and the

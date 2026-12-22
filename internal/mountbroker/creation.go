@@ -138,7 +138,10 @@ func (c Creator) Create(ctx context.Context, spec Spec, mount func() error) Resu
 }
 
 // CreateBound publishes the exact operation before any effect. Only a prior
-// durably retired operation may be superseded, after fresh absence checks.
+// operation that is over may be superseded, after fresh absence checks: one
+// that is durably retired, or one from an earlier boot. Neither a kernel mount
+// nor a mount process survives a reboot, so after a power loss nothing is left
+// that could ever retire such a record.
 func (c Creator) CreateBound(ctx context.Context, spec Spec, mount func(Record) error) Result {
 	result := Result{State: NotStarted}
 	if err := spec.validate(); err != nil {
@@ -168,14 +171,14 @@ func (c Creator) CreateBound(ctx context.Context, spec Spec, mount func(Record) 
 		result.Err = fmt.Errorf("read mount intent: %w", err)
 		return result
 	}
-	if old != nil && old.State != Retired {
+	before, err := c.Observe(ctx)
+	if old != nil && old.State != Retired && (err != nil || !validSnapshot(before) || before.BootID == old.BootID) {
 		result.State = InFlight
 		result.Record = old
 		result.OperationID = old.OperationID
-		result.Err = errors.New("prior mount transaction requires broker reconciliation")
+		result.Err = errors.New("prior mount transaction requires broker reconciliation: the last mount of this volume in this session did not end cleanly and may still be running; if this persists, restart the Mac")
 		return result
 	}
-	before, err := c.Observe(ctx)
 	if err != nil || !validSnapshot(before) {
 		result.State = Unknown
 		result.Err = fmt.Errorf("pre-mount observation unavailable: %w", observationError(err))

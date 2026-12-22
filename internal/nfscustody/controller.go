@@ -596,6 +596,32 @@ func (c *Controller) createOperation(ctx context.Context, mount func(mountbroker
 	return done
 }
 
+// SettleFailedStart ends a Start that failed before it produced a mount, so a
+// later Start is not refused by this controller or its journal row. It never
+// detaches anything: while a mount row or a descriptor custodian exists, the
+// operation stays retained for Stop. Stop holds every other proof.
+func (c *Controller) SettleFailedStart(ctx context.Context, timeout time.Duration) error {
+	if c == nil {
+		return errors.New("missing NFS controller")
+	}
+	c.mu.Lock()
+	started, r, s := c.started, c.record, c.session
+	c.mu.Unlock()
+	if !started || s != nil {
+		return errors.New("NFS operation not started or already in custody; Stop owns it")
+	}
+	if r != nil {
+		fresh, err := c.observe(ctx)
+		if err != nil {
+			return err
+		}
+		if row, err := matchingRow(fresh, c.spec, [2]int32{}); err != nil || row != nil {
+			return errors.Join(errors.New("NFS mount present or ambiguous; Stop owns this operation"), err)
+		}
+	}
+	return c.Stop(ctx, timeout)
+}
+
 // Stop never infers authority from a path or journal row. Every possible
 // mount birth remains attached to this controller until descriptor release,
 // the original child wait, and durable retirement have all completed.

@@ -64,7 +64,9 @@ func startOwnedNFSMount(addr, export, path string, interactive bool) error {
 	globalMu.Lock()
 	existing, metadata := globalNFSController, globalDBPath
 	globalMu.Unlock()
-	if existing != nil {
+	// An earlier attempt may have failed after its Start had stopped waiting,
+	// for example when the user cancelled the prompt after some minutes.
+	if existing != nil && !releaseFailedNFSStart(existing, boundServingNFSRevision()) {
 		return errors.New("previous NFS operation retained; complete Stop Mount before starting again")
 	}
 	creator, err := newNFSMountCreator()
@@ -89,9 +91,39 @@ func startOwnedNFSMount(addr, export, path string, interactive bool) error {
 		return err
 	}
 	if err := controller.Start(context.Background()); err != nil {
+		releaseFailedNFSStart(controller, revision)
 		return err
 	}
 	return markServingNFSBound(revision, controller.Record())
+}
+
+// releaseFailedNFSStart lets Mount Now, Start and Stop work again after a
+// mount attempt that provably mounted nothing (a cancelled administrator
+// prompt, a mount_nfs refusal). Without that proof the controller stays
+// published, and only Stop Mount may finish it.
+func releaseFailedNFSStart(c nfsMountController, revision uint64) bool {
+	settler, ok := c.(interface {
+		SettleFailedStart(context.Context, time.Duration) error
+	})
+	if !ok {
+		return false
+	}
+	if err := settler.SettleFailedStart(context.Background(), 10*time.Second); err != nil {
+		jmlog.Warn("failed NFS mount attempt retained until Stop", "error", err.Error())
+		return false
+	}
+	globalMu.Lock()
+	if globalNFSController == c {
+		globalNFSController, globalMountPath = nil, ""
+	}
+	globalMu.Unlock()
+	if err := updateServingDesired(revision, func(r *servingDesiredRecord) error {
+		r.NFSPhase, r.NFSRecord = "none", nil
+		return nil
+	}); err != nil {
+		jmlog.Warn("could not record the settled NFS mount attempt", "error", err.Error())
+	}
+	return true
 }
 
 // A table row alone cannot adopt a mount. Only the live controller's admitted
