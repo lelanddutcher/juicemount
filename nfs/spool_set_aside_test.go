@@ -122,11 +122,17 @@ func startVolume(t *testing.T, db, spoolRoot, fuseRoot string) (*juiceFS, *Spool
 	h := NewHandler(store, fuseRoot)
 	t.Cleanup(func() { h.StopHandler() })
 	h.SetSpool(next, nil)
+	jfs := &juiceFS{handler: h}
+	wireDrainerForTest(d, jfs)
+	return jfs, next, d
+}
+
+func wireDrainerForTest(d *Drainer, jfs *juiceFS) {
+	h := jfs.handler
 	d.ns = h
-	d.SetOnDrainCommit(store.DrainComplete)
+	d.SetOnDrainCommit(h.store.DrainComplete)
 	d.SetOnDrainAdmission(func(name string) *namespaceOperation { return h.namespace.begin([]string{name}) })
 	d.SetOnDrainEffects(h.applyLegacyDrainEffects)
-	return &juiceFS{handler: h}, next, d
 }
 
 // requireUploaded drains until the server holds body under name and nothing is

@@ -317,6 +317,9 @@ func InitSpoolSchema(db *sql.DB) error {
 		// cache only: cleared when that folder reaches the volume, for the
 		// rows a rename moves, and at start.
 		`ALTER TABLE spool_entries ADD COLUMN waiting_folder INTEGER NOT NULL DEFAULT 0`,
+		// The change time that belongs to a claim (ClaimDrainBaseOver);
+		// base_ctime_ns itself marks the claim.
+		`ALTER TABLE spool_entries ADD COLUMN claim_ctime_ns INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("init spool schema (base identity migration): %w", err)

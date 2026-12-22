@@ -361,12 +361,12 @@ func TestNewJobBehindLargeIneligibleBacklogIsClaimedPromptly(t *testing.T) {
 // 2.5 ms at 100k against a 0.25 ms step). LREM from the claim end walked the
 // whole distance from that end. Bounds are relative to a full walk of the same
 // lane in the same Redis, so they hold on any machine and still catch a walk
-// from the wrong end or of the whole lane.
+// of the whole lane. TestDeepClaimRemovesFromTheNearerEnd checks the end.
 //
 // The measure is Redis-side wall time, and scheduler noise on a loaded runner
 // only ever adds to it (the Redis process is preempted mid-command). So the
-// cost of a step is its minimum over as many trials as it takes to show it
-// within the bound, up to deepClaimMaxTrials. A real regression is above the
+// test takes as many trials as it needs to show a step within the bound, up to
+// deepClaimMaxTrials. A real regression is above the
 // bound in every trial and still fails; a noisy runner needs one quiet trial.
 const deepClaimMaxTrials = 25
 
@@ -377,11 +377,17 @@ func TestDeepClaimCostIsAtMostHalfALaneWalk(t *testing.T) {
 	pushPinnedBacklog(t, q, ctx, backlog)
 	_ = recordClaimScripts(t, q, ctx)
 
-	fullWalk := time.Duration(1<<63 - 1)
-	for trial := 0; trial < 9; trial++ {
-		// LREM of a value that is not in the lane walks all of it.
-		if err := q.rdb.LRem(ctx, lane, 0, "absent").Err(); err != nil {
+	// walkLane returns the cheapest of three walks over the whole lane: LREM of
+	// a value that is not in it.
+	walkLane := func() time.Duration {
+		walk := time.Duration(1<<63 - 1)
+		if err := q.rdb.SlowLogReset(ctx).Err(); err != nil {
 			t.Fatal(err)
+		}
+		for i := 0; i < 3; i++ {
+			if err := q.rdb.LRem(ctx, lane, 0, "absent").Err(); err != nil {
+				t.Fatal(err)
+			}
 		}
 		logs, err := q.rdb.SlowLogGet(ctx, -1).Result()
 		if err != nil {
@@ -389,20 +395,19 @@ func TestDeepClaimCostIsAtMostHalfALaneWalk(t *testing.T) {
 		}
 		for _, entry := range logs {
 			if len(entry.Args) > 0 && strings.EqualFold(entry.Args[0], "lrem") {
-				fullWalk = min(fullWalk, entry.Duration)
+				walk = min(walk, entry.Duration)
 			}
 		}
-		if err := q.rdb.SlowLogReset(ctx).Err(); err != nil {
-			t.Fatal(err)
-		}
+		return walk
 	}
 
 	// claimAt places an eligible job at head index h per trial, claims it with a
 	// fresh worker (no lane sequence yet, so its cursor walks to the job), and
-	// returns the cheapest claim step and the cheapest median scan step seen,
-	// stopping at the first trial whose cheapest claim step is within limit.
-	claimAt := func(name string, h int64, limit func(median time.Duration) time.Duration) (claimStep, median, bound time.Duration, trials int) {
-		claimStep, median = time.Duration(1<<63-1), time.Duration(1<<63-1)
+	// returns the claim step, the median scan step and the lane walk of the trial
+	// that came closest to its limit, stopping at the first one within it. The
+	// walk is measured in the same trial: a runner that changes speed during
+	// the test then changes both sides of the comparison.
+	claimAt := func(name string, h int64, limit func(median, walk time.Duration) time.Duration) (claimStep, median, walk, bound time.Duration, trials int) {
 		for trials < deepClaimMaxTrials {
 			worker := scanTestWorker(t, q, ctx, fmt.Sprintf("%s-%d", name, trials))
 			job := newCPUJob(fmt.Sprintf("/jfs/%s-%d.mov", name, trials))
@@ -411,6 +416,7 @@ func TestDeepClaimCostIsAtMostHalfALaneWalk(t *testing.T) {
 			if err := q.rdb.LSet(ctx, lane, h, raw).Err(); err != nil {
 				t.Fatal(err)
 			}
+			trialWalk := walkLane()
 			_ = claimScriptDurations(t, q, ctx)
 			claim, ok, err := q.ClaimForWorker(ctx, 0, worker)
 			if err != nil || !ok || claim.Job.ID != job.ID {
@@ -419,27 +425,85 @@ func TestDeepClaimCostIsAtMostHalfALaneWalk(t *testing.T) {
 			durations := claimScriptDurations(t, q, ctx)
 			steps := slices.Clone(durations[:len(durations)-1])
 			slices.Sort(steps)
-			claimStep = min(claimStep, durations[len(durations)-1])
-			median = min(median, steps[len(steps)/2])
-			if bound = limit(median); trials >= 3 && claimStep <= bound {
+			step, mid := durations[len(durations)-1], steps[len(steps)/2]
+			trialBound := limit(mid, trialWalk)
+			if trials == 1 || step-trialBound < claimStep-bound {
+				claimStep, median, walk, bound = step, mid, trialWalk, trialBound
+			}
+			if claimStep <= bound {
 				break
 			}
 		}
-		return claimStep, median, bound, trials
+		return claimStep, median, walk, bound, trials
 	}
 
 	// The middle: either end is half a walk away.
-	step, median, limit, trials := claimAt("middle", backlog/2, func(m time.Duration) time.Duration { return 2*m + fullWalk*3/4 })
-	t.Logf("middle: claim step %v; median scan step %v; full lane walk %v; limit %v; trials %d", step, median, fullWalk, limit, trials)
+	step, median, walk, limit, trials := claimAt("middle", backlog/2, func(m, walk time.Duration) time.Duration { return 2*m + walk*3/4 })
+	t.Logf("middle: claim step %v; median scan step %v; full lane walk %v; limit %v; trials %d", step, median, walk, limit, trials)
 	if step > limit {
 		t.Fatalf("mid-lane claim step took %v in each of %d trials; want at most %v (half a lane walk plus scan cost)", step, trials, limit)
 	}
 	// A quarter from the enqueue end: removing from the claim end would walk
 	// three quarters of the lane.
-	step, median, limit, trials = claimAt("quarter", backlog/4, func(m time.Duration) time.Duration { return 2*m + fullWalk/2 })
-	t.Logf("quarter: claim step %v; median scan step %v; limit %v; trials %d", step, median, limit, trials)
+	step, median, walk, limit, trials = claimAt("quarter", backlog/4, func(m, walk time.Duration) time.Duration { return 2*m + walk/2 })
+	t.Logf("quarter: claim step %v; median scan step %v; full lane walk %v; limit %v; trials %d", step, median, walk, limit, trials)
 	if step > limit {
 		t.Fatalf("claim a quarter from the enqueue end took %v in each of %d trials; want at most %v (a quarter walk plus scan cost)", step, trials, limit)
+	}
+}
+
+// A claim removes the job it found from the nearer end of the lane. The clock
+// cannot show that reliably, but a second copy of the same job can: LREM takes
+// the first copy it meets, so the copy that is left tells which end it started
+// from. A walk over the whole lane would take both.
+func TestDeepClaimRemovesFromTheNearerEnd(t *testing.T) {
+	const backlog = 4000 // index 0 is the enqueue end; claims come from the other end
+	for _, tc := range []struct {
+		name               string
+		found, other, left int64
+	}{
+		// The scan comes from the claim end, so it meets found first.
+		{"near the enqueue end", backlog / 4, backlog / 8, backlog / 4},
+		{"near the claim end", backlog * 3 / 4, backlog / 8, backlog / 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, ctx := claimScanTestQueue(t)
+			lane := classQueue(KindProxy, QueueClassCPU)
+			pushPinnedBacklog(t, q, ctx, backlog)
+			job := newCPUJob("/jfs/twice.mov")
+			raw, err := json.Marshal(job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, index := range []int64{tc.found, tc.other} {
+				if err := q.rdb.LSet(ctx, lane, index, raw).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			worker := scanTestWorker(t, q, ctx, "nearer-end")
+			claim, ok, err := q.ClaimForWorker(ctx, 0, worker)
+			if err != nil || !ok || claim.Job.ID != job.ID {
+				t.Fatalf("claim = %q ok=%v err=%v", claim.Job.ID, ok, err)
+			}
+			entries, err := q.rdb.LRange(ctx, lane, 0, -1).Result()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var at []int64
+			for i, entry := range entries {
+				if entry == string(raw) {
+					at = append(at, int64(i))
+				}
+			}
+			// Removing the other copy moves the one behind it by one.
+			want := tc.left
+			if tc.left == tc.found {
+				want--
+			}
+			if len(at) != 1 || at[0] != want {
+				t.Fatalf("copies left at %v; want one at %d: the claim walked from the farther end or over the whole lane", at, want)
+			}
+		})
 	}
 }
 

@@ -38,10 +38,13 @@ type ownBytes struct {
 	landed bool   // an atomic save that already has its name
 	keep   int64  // the server's bytes [0,keep) are this row's
 	why    string // not this row's bytes: the reason for the conflict copy
+	// changing: no comparison ended before the file changed again. Then why
+	// holds for the file as it is at any time.
+	changing bool
 }
 
 func (o *ownBytes) covers(st *unix.Stat_t) bool {
-	return o.valid && o.st.Ino == st.Ino && o.st.Size == st.Size &&
+	return o.changing || o.valid && o.st.Ino == st.Ino && o.st.Size == st.Size &&
 		o.st.Mtim.Nano() == st.Mtim.Nano() && o.st.Ctim.Nano() == st.Ctim.Nano()
 }
 
@@ -62,7 +65,8 @@ func claimedByRow(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat
 // claimedOriginal reports whether st is still the file as it was before this
 // row's first write to it: the app stopped between the claim and the truncate.
 func claimedOriginal(base metadata.SpoolBase, st *unix.Stat_t) bool {
-	return base.MtimeNs != 0 && st.Mtim.Nano() == base.MtimeNs && st.Size == base.Len
+	return base.MtimeNs != 0 && base.CtimeNs != 0 && st.Size == base.Len &&
+		st.Mtim.Nano() == base.MtimeNs && st.Ctim.Nano() == base.CtimeNs
 }
 
 // contentUnchanged reports whether the open file still has the length and time

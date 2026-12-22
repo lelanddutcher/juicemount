@@ -241,11 +241,19 @@ func TestHeldRowsFollowARenamedFolder(t *testing.T) {
 	if _, err := sp.MigrateActivePathsWithBase("ünïcode/day1", "ünïcode/other", nil); err != nil {
 		t.Fatal(err)
 	}
-	for id, want := range map[int64]string{held: "ünïcode/other/a.mov", beside: "ünïcode/day10/b.mov"} {
-		if row, err := sp.Get(id); err != nil || row.NFSPath != want {
-			t.Fatalf("row %d = %+v %v, want %q", id, row, err, want)
+	at := func(when, want string) {
+		t.Helper()
+		for id, want := range map[int64]string{held: want, beside: "ünïcode/day10/b.mov"} {
+			if row, err := sp.Get(id); err != nil || row.NFSPath != want {
+				t.Fatalf("%s: row %d = %+v %v, want %q", when, id, row, err, want)
+			}
 		}
 	}
+	at("before the server renamed the folder", "ünïcode/day1/a.mov")
+	if n, err := sp.MoveHeldRows("ünïcode/day1", "ünïcode/other"); err != nil || n != 1 {
+		t.Fatalf("moved %d held rows, %v", n, err)
+	}
+	at("after it", "ünïcode/other/a.mov")
 	if _, err := sp.MigrateActivePathsWithBase("ünïcode/other/a.mov", "ünïcode/c.mov", nil); err == nil {
 		t.Fatal("the held name itself was renamed")
 	}

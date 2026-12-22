@@ -140,8 +140,8 @@ func (l *lab) save(name string, body []byte, commit bool) error {
 // tryLater repeats call while the server answers "try later", as the macOS
 // client does. This Go client reports that answer as os.ErrInvalid.
 func tryLater(call func() error) error {
-	for tries := 0; ; tries++ {
-		if err := call(); !errors.Is(err, os.ErrInvalid) || tries == 50 {
+	for start := time.Now(); ; {
+		if err := call(); !errors.Is(err, os.ErrInvalid) || time.Since(start) > 3*time.Minute {
 			return err
 		}
 		time.Sleep(100 * time.Millisecond)

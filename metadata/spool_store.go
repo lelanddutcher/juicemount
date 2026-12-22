@@ -613,10 +613,6 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 	if errRows != nil {
 		return nil, errRows
 	}
-	heldMoves, err := moveHeldRowsTx(tx, oldPath, newPath)
-	if err != nil {
-		return nil, err
-	}
 	if len(active) == 0 {
 		// No file rows, but an empty pending folder (or one holding only
 		// pending folders) still moves: its rows are the whole rename.
@@ -624,7 +620,7 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 		if err != nil {
 			return nil, err
 		}
-		if n > 0 || heldMoves > 0 {
+		if n > 0 {
 			if err := tx.Commit(); err != nil {
 				return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
 			}
@@ -782,15 +778,18 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 	return out, nil
 }
 
-// moveHeldRowsTx keeps the path of each held save true when a folder above it
-// is renamed. Only the record changes; nothing uploads a held save.
-func moveHeldRowsTx(tx *sql.Tx, oldPath, newPath string) (int64, error) {
+// MoveHeldRows keeps the path of each held save true after the folder above it
+// was renamed on the server. Only the record changes; nothing uploads a held
+// save, so this can wait until the server has accepted the rename.
+func (s *SpoolStore) MoveHeldRows(oldPath, newPath string) (int64, error) {
 	prefix := oldPath + "/"
-	res, err := tx.Exec(`UPDATE spool_entries SET nfs_path=?||substr(nfs_path,?)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.Exec(`UPDATE spool_entries SET nfs_path=?||substr(nfs_path,?)
 	 WHERE drain_state='failed' AND qualification_hold<>'' AND substr(nfs_path,1,?)=?`,
 		newPath, utf8.RuneCountInString(oldPath)+1, utf8.RuneCountInString(prefix), prefix)
 	if err != nil {
-		return 0, fmt.Errorf("spool migrate-paths held rows: %w", err)
+		return 0, fmt.Errorf("spool move held rows: %w", err)
 	}
 	return res.RowsAffected()
 }
@@ -798,7 +797,7 @@ func moveHeldRowsTx(tx *sql.Tx, oldPath, newPath string) (int64, error) {
 // Called with writeMu. A terminal save owns its pathname until an explicit
 // recovery decision; checking here closes the RAM-check/SQL-mutation race. A
 // held save does not block the folders above it: its bytes are in the spool
-// folder, and its row follows a rename (moveHeldRowsTx) or stays in the list.
+// folder, and its row follows a rename (MoveHeldRows) or stays in the list.
 func (s *SpoolStore) refuseLatestFailedUnder(path string, subtree bool) error {
 	prefix := path + "/"
 	var blocked bool
@@ -1680,7 +1679,8 @@ func (k SpoolBaseKind) String() string {
 //	claimed  base_ino > 0, base_ctime_ns = -1; base_mtime_ns = 1 when the
 //	         inode is a complete, synced stage this row installed (Staged);
 //	         otherwise base_mtime_ns and base_len are the file as it was
-//	         before this row's first write to it, or 0 when that is unknown
+//	         before this row's first write to it, or 0 when that is unknown,
+//	         and claim_ctime_ns is its change time then
 //	moved    base_ino > 0, base_ctime_ns = -2, base_mtime_ns, base_len
 //	replace  base_ino > 0, base_ctime_ns = -3, base_mtime_ns, base_len
 //
@@ -1778,16 +1778,20 @@ func (s *SpoolStore) Owner() *Store { return s.owner.Load() }
 
 // DrainBase returns the row's base identity and accepted lease epoch.
 func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
-	var ino, mt, ct, ln, epoch int64
-	err := s.db.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch
-	 FROM spool_entries WHERE id=?`, id).Scan(&ino, &mt, &ct, &ln, &epoch)
+	var ino, mt, ct, ln, epoch, claimCt int64
+	err := s.db.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns
+	 FROM spool_entries WHERE id=?`, id).Scan(&ino, &mt, &ct, &ln, &epoch, &claimCt)
 	if err != nil {
 		return SpoolBase{}, 0, err
 	}
 	if epoch < 0 {
 		epoch = 0
 	}
-	return spoolBaseFromColumns(ino, mt, ct, ln), uint64(epoch), nil
+	base := spoolBaseFromColumns(ino, mt, ct, ln)
+	if base.Kind == SpoolBaseClaimed && base.MtimeNs != 0 {
+		base.CtimeNs = claimCt
+	}
+	return base, uint64(epoch), nil
 }
 
 // ClaimDrainBase records that a drain of row id is about to write inode ino
@@ -1796,11 +1800,11 @@ func (s *SpoolStore) ClaimDrainBase(id int64, ino uint64) error {
 	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino})
 }
 
-// ClaimDrainBaseOver is ClaimDrainBase for an in-place rewrite. mtimeNs and
-// length are the file as it is now: a crash between this record and the first
+// ClaimDrainBaseOver is ClaimDrainBase for an in-place rewrite. The times and
+// the length are the file as it is now: a crash between this record and the first
 // write leaves that file on the server, and the next run must know it.
-func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, length int64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, Len: length})
+func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length})
 }
 
 // ClaimDrainBaseStaged records that this row is installing (or installed)
@@ -1819,8 +1823,8 @@ func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?
-	 WHERE id=? AND drain_state=?`, cIno, cMt, cCt, cLen, id, DrainDraining)
+	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?
+	 WHERE id=? AND drain_state=?`, cIno, cMt, cCt, cLen, b.CtimeNs, id, DrainDraining)
 	if err != nil {
 		return fmt.Errorf("spool claim base %d: %w", id, err)
 	}
@@ -1842,9 +1846,9 @@ func (s *SpoolStore) RestoreDrainBase(id int64, ino uint64, prev SpoolBase) erro
 	pIno, pMt, pCt, pLen := prev.columns()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?
+	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?
 	 WHERE id=? AND drain_state=? AND base_ino=? AND base_mtime_ns=? AND base_ctime_ns=?`,
-		pIno, pMt, pCt, pLen, id, DrainDraining, wIno, wMt, wCt)
+		pIno, pMt, pCt, pLen, prev.CtimeNs, id, DrainDraining, wIno, wMt, wCt)
 	if err != nil {
 		return fmt.Errorf("spool restore base %d: %w", id, err)
 	}
