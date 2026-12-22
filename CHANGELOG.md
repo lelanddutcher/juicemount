@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### App
+
+- Copying a file with extended attributes (for example a downloaded file) into a
+  folder that had just been listed no longer fails with "Operation not
+  permitted" or leaves an empty file. macOS refused to create the companion
+  `._` file by itself; the volume is now mounted with `nordirplus`, which avoids
+  that path (issue #168).
+
 ## 0.5.2 — 2026-12-17 (build 42)
 
 ### Highlights

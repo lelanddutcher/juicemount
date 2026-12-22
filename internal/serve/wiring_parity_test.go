@@ -264,6 +264,7 @@ func TestNFSMountOptsCanonicalAndOverrides(t *testing.T) {
 		"hard,intr,timeo=400,retrans=2",
 		"mutejukebox",
 		"nonegnamecache",
+		"nordirplus",
 		"nolocks,locallocks",
 		"rsize=1048576,wsize=1048576,dsize=1048576",
 		"readahead=2",
