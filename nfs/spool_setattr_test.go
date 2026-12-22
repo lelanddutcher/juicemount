@@ -322,8 +322,14 @@ func TestOfflineSetattrZeroReplacesExistingViaSpool(t *testing.T) {
 	if err := os.WriteFile(fullPath, original, 0o644); err != nil {
 		t.Fatalf("seed FUSE file: %v", err)
 	}
+	// The mirror carries the file's own date, as it does in the app. time.Now()
+	// can fall in the next second, and the offline check compares whole seconds.
+	seeded, err := os.Stat(fullPath)
+	if err != nil {
+		t.Fatalf("stat seeded file: %v", err)
+	}
 	const inode = uint64(424242)
-	entry := metadata.MakeEntry("existing.bin", false, int64(len(original)), time.Now(), inode)
+	entry := metadata.MakeEntry("existing.bin", false, int64(len(original)), seeded.ModTime(), inode)
 	if err := jfs.handler.store.Insert(entry); err != nil {
 		t.Fatalf("seed metadata: %v", err)
 	}
