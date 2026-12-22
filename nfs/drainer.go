@@ -1734,6 +1734,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if isOS {
 		copyDst = fuseDurableFile{File: osf}
 	}
+	copyDst = &sentWriter{durableSyncWriter: copyDst, sent: &d.spool.sent}
 	if tgt.keep > 0 {
 		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
 	}

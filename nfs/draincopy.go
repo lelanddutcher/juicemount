@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,6 +15,18 @@ import (
 type durableSyncWriter interface {
 	io.Writer
 	Sync() error
+}
+
+// sentWriter adds what it writes to sent.
+type sentWriter struct {
+	durableSyncWriter
+	sent *atomic.Int64
+}
+
+func (w *sentWriter) Write(p []byte) (int, error) {
+	n, err := w.durableSyncWriter.Write(p)
+	w.sent.Add(int64(n))
+	return n, err
 }
 
 type durableCopyResult struct {

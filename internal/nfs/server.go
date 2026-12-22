@@ -74,6 +74,9 @@ type Server struct {
 	// must not prevent REMOVE from cancelling/freeing that path.
 	mutationSem chan struct{}
 
+	// retries ends an endless "try later" for requests that change something.
+	retries retryLimiter
+
 	// [JM5] Active connection tracking for health monitoring.
 	activeConns   atomic.Int64
 	lifecycleMu   sync.Mutex

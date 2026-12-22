@@ -404,8 +404,9 @@ func (d *Drainer) settleOnlineWrites(rt drainRoute) (left bool) {
 			continue
 		}
 		fi, err := d.nsStat(rt, filepath.Join(d.fuseRoot, name), true)
+		settled := false
 		if err == nil || errors.Is(err, os.ErrNotExist) {
-			_, err = owner.SettleOnlineMutations(name, fi)
+			settled, err = owner.SettleOnlineMutations(name, fi)
 		}
 		if err == nil && d.ns != nil {
 			d.ns.invalidateReadCaches(name)
@@ -417,7 +418,9 @@ func (d *Drainer) settleOnlineWrites(rt drainRoute) (left bool) {
 			left = true
 			continue
 		}
-		jmlog.Info("an interrupted write is settled; the server's copy is used", "path", name)
+		if settled { // otherwise the write ended by itself meanwhile
+			jmlog.Info("an interrupted write is settled; the server's copy is used", "path", name)
+		}
 	}
 	return left
 }
