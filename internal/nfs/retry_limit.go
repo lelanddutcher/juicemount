@@ -21,9 +21,11 @@ const (
 	// wait is a short backend outage: writes are held through its first 90 s,
 	// and the client may need another 30 s before it asks again.
 	retryLimit = 2 * time.Minute
-	// uploadRetryLimit is for a write that waits for the upload of its own file
-	// while uploads still send bytes.
-	uploadRetryLimit = 30 * time.Minute
+	// movingRetryLimit is for a write to a file that still moves: other writes to
+	// it succeed (on a slow link they queue for one file), or it waits for the
+	// upload of that file while uploads send bytes. retryLimit then counts from
+	// the last movement.
+	movingRetryLimit = 30 * time.Minute
 	// retryForget is longer than a client's longest pause plus the longest run
 	// of one request, so a request that comes back later is a new one.
 	retryForget = 5 * time.Minute
@@ -43,6 +45,7 @@ type retryLimiter struct {
 }
 
 type retryWait struct {
+	file               uint64 // of a WRITE, COMMIT or SETATTR; 0 for others
 	first, moved, last time.Time
 	progress           int64
 }
@@ -66,14 +69,24 @@ func requestArgs(req *request) []byte {
 	args := make([]byte, min(body.Len(), most))
 	n, _ := body.ReadAt(args, body.Size()-int64(body.Len()))
 	args = args[:n]
-	if NFSProcedure(req.Header.Proc) == NFSProcedureWrite && len(args) >= 4 {
+	if NFSProcedure(req.Header.Proc) == NFSProcedureWrite {
 		// The handle and the offset name a WRITE; the data may have grown.
-		handle := uint64(binary.BigEndian.Uint32(args))
-		if end := 4 + (handle+3)&^3 + 8; end <= uint64(len(args)) {
+		if end := len(leadingHandle(args)) + 8; end > 8 && end <= len(args) {
 			args = args[:end]
 		}
 	}
 	return args
+}
+
+// leadingHandle returns the encoded file handle that args begin with.
+func leadingHandle(args []byte) []byte {
+	if len(args) < 4 {
+		return nil
+	}
+	if end := 4 + (uint64(binary.BigEndian.Uint32(args))+3)&^3; end <= uint64(len(args)) {
+		return args[:end]
+	}
+	return nil
 }
 
 // settle records the answer to a request. It returns the error to send: err
@@ -96,13 +109,24 @@ func (l *retryLimiter) settle(req *request, args []byte, err error) error {
 	if l.clock != nil {
 		now = l.clock()
 	}
+	proc := NFSProcedure(req.Header.Proc)
 	var h maphash.Hash
 	h.SetSeed(l.seed)
-	_ = h.WriteByte(byte(req.Header.Proc))
+	_ = h.WriteByte(byte(proc))
 	_, _ = h.Write(args)
-	key := h.Sum64()
+	key, file := h.Sum64(), uint64(0)
+	if proc == NFSProcedureWrite || proc == NFSProcedureCommit || proc == NFSProcedureSetAttr {
+		file = maphash.Bytes(l.seed, leadingHandle(args))
+	}
 	if !later {
 		delete(l.first, key)
+		if err == nil && proc == NFSProcedureWrite {
+			for _, w := range l.first {
+				if w.file == file {
+					w.moved = now
+				}
+			}
+		}
 		return err
 	}
 	w := l.first[key]
@@ -112,7 +136,7 @@ func (l *retryLimiter) settle(req *request, args []byte, err error) error {
 				delete(l.first, k)
 			}
 		}
-		w = &retryWait{first: now, moved: now}
+		w = &retryWait{file: file, first: now, moved: now}
 		l.first[key] = w
 	}
 	w.last = now
@@ -122,7 +146,7 @@ func (l *retryLimiter) settle(req *request, args []byte, err error) error {
 			w.progress, w.moved = p, now
 		}
 	}
-	if now.Sub(w.moved) < retryLimit && now.Sub(w.first) < uploadRetryLimit {
+	if now.Sub(w.moved) < retryLimit && now.Sub(w.first) < movingRetryLimit {
 		return err
 	}
 	delete(l.first, key)
