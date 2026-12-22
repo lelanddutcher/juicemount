@@ -399,6 +399,9 @@ func (c *Controller) startCommand(rec mountbroker.Record) error {
 	g, err := openOwnedTarget(c.spec.MountPath)
 	if err != nil {
 		if !c.interactive {
+			if directVolumesLeaf(c.spec.MountPath) {
+				return fmt.Errorf("%w: %w", ErrNeedsAdministrator, err)
+			}
 			return err
 		}
 		if err := c.provision(rec); err != nil {
@@ -619,13 +622,21 @@ func (c *Controller) SettleFailedStart(ctx context.Context, timeout time.Duratio
 			return errors.Join(errors.New("NFS mount present or ambiguous; Stop owns this operation"), err)
 		}
 	}
-	return c.Stop(ctx, timeout)
+	return c.stop(ctx, timeout, false)
 }
+
+var errLateNFSMount = errors.New("the NFS volume mounted while its failed start was being settled; Stop owns it")
 
 // Stop never infers authority from a path or journal row. Every possible
 // mount birth remains attached to this controller until descriptor release,
 // the original child wait, and durable retirement have all completed.
 func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
+	return c.stop(ctx, timeout, true)
+}
+
+// stop without mayDetach refuses as soon as it finds a mount or a custodian,
+// also one that appeared while it waited for the creation job.
+func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach bool) error {
 	if c == nil {
 		return nil
 	}
@@ -656,6 +667,9 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	r, done, s, cmd, probe := c.record, c.commandDone, c.session, c.command, c.capability
 	finalized := c.finalized
 	c.mu.Unlock()
+	if s != nil && !mayDetach {
+		return errLateNFSMount
+	}
 	if s != nil && s.ArmPending() {
 		if finalized == nil {
 			return errors.New("pending NFS arm lost finalized operation")
@@ -722,6 +736,9 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	row, err := matchingRow(fresh, c.spec, [2]int32{})
 	if err != nil {
 		return err
+	}
+	if row != nil && !mayDetach {
+		return errLateNFSMount
 	}
 	proof := c.helperProof()
 	if row != nil && proof != nil {

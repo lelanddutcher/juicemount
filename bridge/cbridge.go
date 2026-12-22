@@ -2796,7 +2796,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			globalMountPath = cfg.MountPoint
 		} else {
 			mountAddr, mountExportPath, mountPoint := srv.Addr(), srv.ExportPath(), cfg.MountPoint
-			flights := globalMountFlights
+			flights, unattended := globalMountFlights, servingStartUnattended(recovery)
 			go func() {
 				// Share the same process-wide mount flight as /mount-now and
 				// absent-mount recovery. With immediate recovery enabled, the
@@ -2835,7 +2835,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 				if flights.isRetired() {
 					return
 				}
-				if err := mountNFSWithPrompt(mountAddr, mountExportPath, mountPoint); err != nil {
+				if err := mountAtStart(unattended, mountAddr, mountExportPath, mountPoint); err != nil {
 					jmlog.Error("nfs mount incomplete; original operation retained", "mount_point", mountPoint, "error", err)
 					return
 				}

@@ -323,6 +323,7 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		result.Error = servingErrBadOperation
 		return result
 	}
+	noteAppRequest(req.Method)
 	// Preserve the C ABI's integer range. JSON integers are host-width ints.
 	for _, v := range req.Ints {
 		if int64(v) < -2147483648 || int64(v) > 2147483647 {

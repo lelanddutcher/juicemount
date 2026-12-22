@@ -397,15 +397,16 @@ main {
 
 /* Migrations tab keeps the original three-column inner grid. Tabs
    that don't use the three-pane layout (placeholders, future
-   single-column dashboards) inherit the natural flow. */
+   single-column dashboards) inherit the natural flow. minmax(0, …)
+   lets a column shrink below its longest unbroken path. */
 .three-pane {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1rem;
 }
 
 @media (max-width: 1100px) {
-  .three-pane { grid-template-columns: 1fr; }
+  .three-pane { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Coming-soon placeholder shown by every non-Migrations tab in
@@ -565,7 +566,7 @@ main {
 }
 
 .field input:focus { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-color: var(--focus-ring); }
-.field .readonly { color: var(--text-muted); }
+.field .readonly { color: var(--text-muted); overflow-wrap: anywhere; }
 
 #start-btn {
   background: var(--accent);
@@ -769,6 +770,7 @@ main {
   font-size: 0.75rem;
 }
 .dest-preview-examples li {
+  overflow-wrap: anywhere;
   padding: 0.2rem 0;
   border-bottom: 1px dashed var(--border);
 }

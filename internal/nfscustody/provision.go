@@ -219,6 +219,10 @@ func (c *Controller) provision(rec mountbroker.Record) error {
 	return c.finishProvision(req, raw, readErr, drainErr, waitErr)
 }
 
+// ErrNeedsAdministrator: the folder below /Volumes is missing or belongs to
+// someone else, and this attempt may not show the administrator prompt.
+var ErrNeedsAdministrator = errors.New("the mount folder needs an administrator")
+
 // PromptDeclinedError means the administrator prompt ended without starting
 // the privileged helper: nothing was created or changed.
 type PromptDeclinedError struct{ Path, Mode string }
