@@ -82,9 +82,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSUpdateDynamicServices()
         }
 
-        // Auto-start the server on launch — saves the user a click.
-        // If they want to manually control start/stop, they can quit and
-        // start it from the popover instead. Most-common case is auto-start.
+        // Start the volume on launch, unless the user's own Stop ended it.
+        // Quit, logout, restart, update, a crash and a power loss all bring it
+        // back (bridge/serving_lifecycle.go decides).
         //
         // LB-1 onboarding gate: instead of auto-starting into a dead-end
         // "Disconnected", first-run (hasCompletedOnboarding == false) or a
@@ -581,7 +581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shutdownQuitPanel = panel
 
         Task { @MainActor in
-            let outcome = await Task.detached { NFSBridge.shutdown(allowPending: allowPending) }.value
+            let outcome = await Task.detached { NFSBridge.quit(allowPending: allowPending) }.value
             self.shutdownQuitPanel?.orderOut(nil)
             self.shutdownQuitPanel = nil
             self.quitShutdownInFlight = false

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
 )
 
@@ -80,7 +81,7 @@ func priorServingNFSRetiredInDirectory(ctx context.Context, desired servingDesir
 // not survive a reboot, so the exact original operation journaled in another
 // boot is gone even though nothing could mark it Retired. The current inventory
 // must still show nothing at the path or source. Mount creation applies the same
-// rule (mountbroker creation ignores a prior boot's FSID). Without it, every
+// rule (mountbroker CreateBound). Without it, every
 // reboot or power loss while serving held recovery at the NFS step.
 func priorServingNFSRetiredAcrossBoots(ctx context.Context, desired servingDesiredRecord, directory string, acceptPriorBoot bool) (bool, error) {
 	if desired.NFSPhase == "pending" {
@@ -150,6 +151,12 @@ func priorServingNFSRetiredAcrossBoots(ctx context.Context, desired servingDesir
 // the same lock that orders Start and every intentional Stop.
 func resumeConfirmedServingOnce(ctx context.Context) {
 	setRecoveryStatus("checking")
+	globalLifecycleMu.Lock()
+	_, settleErr := settleUnreadableServing()
+	globalLifecycleMu.Unlock()
+	if settleErr != nil {
+		jmlog.Warn("earlier serving record not settled", "error", settleErr.Error())
+	}
 	desired, err := readServingDesired()
 	if err == nil && desired.Config.MountPoint != "" && desired.NFSPhase != "pending" {
 		// Service-start orphan sweep (H-3 L4): reclaim a dead previous
@@ -162,11 +169,19 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 			setRecoveryStatus("orphan-nfs-retired-by-helper")
 		}
 	}
+	if err == nil && resumesAtServiceStart(desired) {
+		resumeStoppedServing(ctx, desired.Revision)
+		return
+	}
 	if err != nil || desired.Desired != "running" {
 		setRecoveryStatus("held-no-confirmed-intent")
 		return
 	}
 	if desired.NFSPhase == "pending" {
+		if settlePendingAdmission(desired.Revision) {
+			resumeStoppedServing(ctx, desired.Revision+1)
+			return
+		}
 		setRecoveryStatus("held-nfs-admission-uncertain")
 		return
 	}

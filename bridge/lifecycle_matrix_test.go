@@ -1,0 +1,489 @@
+//go:build !serviceclient
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/mountbroker"
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
+	"github.com/lelanddutcher/juicemount/internal/version"
+	"github.com/lelanddutcher/juicemount/metadata"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
+)
+
+// simMac is one Mac around the real intent record, mount journal, owner
+// records, shutdown and start-up recovery. Simulated: the kernel mount table,
+// the boot and login session, the owner process (real socket and lifetime lock,
+// no FUSE) and the storage engine's Start.
+type simMac struct {
+	t             *testing.T
+	base          string
+	cfg           ServerConfig
+	boot, login   int
+	mounts        []mounttable.MountEntry
+	generation    int
+	owner         *simOwner
+	declinePrompt bool
+}
+
+type simOwner struct {
+	intent   volumeOwnerIntent
+	lifetime *ownerLifetime
+	server   *servicecontrol.Server
+}
+
+// simController is the NFS controller without a mount_nfs child.
+type simController struct {
+	mac     *simMac
+	creator mountbroker.Creator
+	spec    mountbroker.Spec
+	record  *mountbroker.Record
+}
+
+func (c *simController) Path() string                { return c.spec.MountPath }
+func (c *simController) Record() *mountbroker.Record { return c.record }
+func (c *simController) Active() bool                { return c.record != nil }
+func (c *simController) Start(ctx context.Context) error {
+	result := c.creator.CreateBound(ctx, c.spec, func(r mountbroker.Record) error {
+		c.record = &r
+		if c.mac.declinePrompt {
+			return errors.New("JuiceMount needs an administrator")
+		}
+		c.mac.generation++
+		c.mac.mounts = append(c.mac.mounts, mounttable.MountEntry{Path: c.spec.MountPath, Source: c.spec.Source, Type: "nfs", FSID: [2]int32{int32(c.mac.generation), 9}})
+		return nil
+	})
+	if err := result.Failure(); err != nil {
+		return err
+	}
+	c.record = result.Record
+	return nil
+}
+func (c *simController) Stop(ctx context.Context, _ time.Duration) error {
+	if c.record == nil {
+		return nil
+	}
+	c.mac.unmount()
+	return c.creator.Retire(ctx, *c.record, func() error { return nil })
+}
+func (c *simController) SettleFailedStart(ctx context.Context, d time.Duration) error {
+	if len(c.mac.mounts) != 0 {
+		return errors.New("mounted")
+	}
+	return c.Stop(ctx, d)
+}
+
+func (m *simMac) unmount() {
+	m.mounts = []mounttable.MountEntry{}
+}
+
+func newSimMac(t *testing.T) *simMac {
+	t.Helper()
+	servingDesiredFixture(t)
+	// A Unix socket path has a small limit, so not t.TempDir.
+	base, err := os.MkdirTemp("", "lc")
+	if err == nil {
+		base, err = filepath.EvalSymlinks(base)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	selectedOwnerServiceSocketPath = func() (string, error) { return filepath.Join(base, "control.sock"), nil }
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	m := &simMac{t: t, base: base, boot: 1, login: 1, mounts: []mounttable.MountEntry{},
+		cfg: ServerConfig{DBPath: filepath.Join(base, "metadata.db"), MountPoint: filepath.Join(base, "volume")}}
+	journal, err := mountbroker.LocalJournalDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(journal, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if !servingEngineIdle() {
+		t.Fatal("test requires an idle engine")
+	}
+	oldBuild, oldSession, oldObserve := version.Commit, loginSession, observeOwnedNFS
+	oldCreator, oldController, oldOrphan := newNFSMountCreator, newNFSController, retireOrphanNFS
+	oldEngine, oldRecovery, oldSocket := startServingEngine, startRecoveryEngine, shutdownOwnerSocketPath
+	oldInspect, oldAbandoned := inspectRecoveryOwner, selectedOwnerAbandoned
+	t.Cleanup(func() {
+		m.dropEngine()
+		m.killOwner()
+		version.Commit, loginSession, observeOwnedNFS = oldBuild, oldSession, oldObserve
+		newNFSMountCreator, newNFSController, retireOrphanNFS = oldCreator, oldController, oldOrphan
+		startServingEngine, startRecoveryEngine, shutdownOwnerSocketPath = oldEngine, oldRecovery, oldSocket
+		inspectRecoveryOwner, selectedOwnerAbandoned = oldInspect, oldAbandoned
+		servingRecoveryDone.Store(nil)
+	})
+	setRecoveryStatus("not-observed")
+	loginSession = func() string { return fmt.Sprintf("boot-%d/%d", m.boot, m.login) }
+	observeOwnedNFS = func(context.Context) (mounttable.Snapshot, error) {
+		return mounttable.Snapshot{Version: 1, BootID: fmt.Sprintf("boot-%d", m.boot), Entries: append([]mounttable.MountEntry{}, m.mounts...)}, nil
+	}
+	newNFSMountCreator = func() (mountbroker.Creator, error) {
+		return mountbroker.Creator{Directory: journal, Observe: observeOwnedNFS}, nil
+	}
+	newNFSController = func(c mountbroker.Creator, s mountbroker.Spec, _ string, _ bool) (nfsMountController, error) {
+		return &simController{mac: m, creator: c, spec: s}, nil
+	}
+	// The root helper ejects a dead service's volume; its proof retires the row.
+	retireOrphanNFS = func(ctx context.Context, path string) (bool, error) {
+		rec, err := mountbroker.ReadRecordReadonly(journal, path)
+		if err != nil || rec == nil || rec.State != mountbroker.Observed || rec.BootID != fmt.Sprintf("boot-%d", m.boot) {
+			return false, nil
+		}
+		m.unmount()
+		c, _ := newNFSMountCreator()
+		return true, c.RetireWithHelperProof(ctx, *rec, mountbroker.HelperRetirement{OpID: mountbroker.HelperOpID(*rec), State: mountbroker.HelperRetiredState}, func() error { return nil })
+	}
+	socket := filepath.Join(base, "o.sock") // the production path is too long under a test folder
+	shutdownOwnerSocketPath = func() (string, error) { return socket, nil }
+	selectedOwnerAbandoned = func(i volumeOwnerIntent) bool {
+		scope, _, err := selectedOwnerScope()
+		return err == nil && ownerAbandonedAt(scope, socket, i)
+	}
+	inspectRecoveryOwner = func(ServerConfig) (volumeOwnerIntent, error) {
+		scope, _, err := selectedOwnerScope()
+		if err != nil {
+			return volumeOwnerIntent{}, err
+		}
+		i, err := readOwnerIntent(scope)
+		if err == nil && !ownerSocketAnswers(socket, i) {
+			err = errors.New("selected original owner unavailable")
+		}
+		return i, err
+	}
+	startServingEngine = func(raw string, _ func() string) string { return m.engine(raw, nil) }
+	startRecoveryEngine = func(r servingDesiredRecord) error {
+		raw, _ := json.Marshal(r.Config)
+		if s := m.engine(string(raw), &r); strings.HasPrefix(s, "error:") {
+			return errors.New(s)
+		}
+		return nil
+	}
+	return m
+}
+
+// engine is nfsServerStartSerialized without storage: the same intent, owner
+// and mount steps in the same order. The caller holds globalLifecycleMu.
+func (m *simMac) engine(raw string, recovery *servingDesiredRecord) string {
+	fail := func(err error) string { return "error: " + err.Error() }
+	var cfg ServerConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return fail(err)
+	}
+	globalMu.Lock()
+	busy := globalServer != nil || globalNFSController != nil
+	globalMu.Unlock()
+	if busy {
+		return "error: server already running"
+	}
+	revision := uint64(0)
+	if recovery != nil {
+		revision = recovery.Revision
+	} else {
+		var err error
+		if revision, err = beginServingDesired(cfg); err != nil {
+			return fail(err)
+		}
+	}
+	intent, err := m.selectOwner(cfg)
+	if err != nil {
+		return fail(err)
+	}
+	if err := updateServingDesired(revision, func(r *servingDesiredRecord) error { r.Owner = intent; return nil }); err != nil {
+		return fail(err)
+	}
+	store, err := metadata.Open(cfg.DBPath)
+	if err != nil {
+		return fail(err)
+	}
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		return fail(err)
+	}
+	srv := jmnfs.NewServer(jmnfs.Config{ListenAddr: "127.0.0.1:0", FUSEPath: filepath.Join(m.base, "unused")}, store)
+	if err := srv.Start(); err != nil {
+		return fail(err)
+	}
+	globalMu.Lock()
+	globalServer, globalStore, globalDBPath = srv, store, cfg.DBPath
+	globalOwner = &ownerFacade{intent: intent, client: &volumeOwnerClient{path: filepath.Join(m.base, "o.sock"), instance: intent.Instance, digest: intent.ConfigDigest, root: intent.Root}}
+	globalMountFlights, globalWantMountPoint = newNFSMountFlights(), cfg.MountPoint
+	globalMu.Unlock()
+	_ = m.mountNow() // like the real Start, a failed mount does not fail it
+	if err := confirmServingDesired(revision); err != nil {
+		return fail(err)
+	}
+	return srv.Addr()
+}
+
+func (m *simMac) mountNow() error {
+	globalMu.Lock()
+	srv, flights := globalServer, globalMountFlights
+	globalMu.Unlock()
+	if srv == nil || !flights.begin() {
+		return errors.New("NFS mount is stopping")
+	}
+	defer flights.end()
+	return startOwnedNFSMount(srv.Addr(), srv.ExportPath(), m.cfg.MountPoint, true)
+}
+
+// selectOwner is selectVolumeOwner without the child process.
+func (m *simMac) selectOwner(cfg ServerConfig) (volumeOwnerIntent, error) {
+	scope, _, err := selectedOwnerScope()
+	if err != nil {
+		return volumeOwnerIntent{}, err
+	}
+	socket := filepath.Join(m.base, "o.sock")
+	intent, created, err := createOwnerIntent(scope, cfg)
+	if old, readErr := readOwnerIntent(scope); readErr == nil && (err != nil || !created) && !ownerSocketAnswers(socket, old) {
+		servingOwnerSelection.Lock()
+		intent, err = replaceAbandonedOwner(scope, cfg, old, socket)
+		servingOwnerSelection.Unlock()
+		created = err == nil
+	}
+	if err != nil || !created {
+		return intent, err
+	}
+	m.killOwner() // the retired predecessor has exited
+	lifetime, err := acquireOwnerLifetime(scope)
+	if err != nil {
+		return intent, err
+	}
+	manager := &shutdownOwnerManager{}
+	process := &volumeOwner{instance: intent.Instance, root: scope.Root, config: intent.ConfigDigest, intentBound: true,
+		intent: intent, manager: manager, status: manager, ops: make(map[string]*volumeOwnerOperation)}
+	server, err := servicecontrol.Listen(socket)
+	if err != nil {
+		return intent, err
+	}
+	m.owner = &simOwner{intent: intent, lifetime: lifetime, server: server}
+	go func() {
+		_ = server.Serve(func(req servicecontrol.Request) servicecontrol.Response {
+			resp := process.dispatch(req)
+			if req.Method == "shutdown" && resp.Error == "" {
+				if err := lifetime.publishRetired(intent, ownerShutdownID(intent)); err != nil {
+					resp.Error = err.Error()
+				}
+				lifetime.close()
+			}
+			return resp
+		})
+	}()
+	return intent, nil
+}
+
+func (m *simMac) killOwner() {
+	if m.owner == nil {
+		return
+	}
+	_ = m.owner.server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = m.owner.server.WaitClosed(ctx)
+	m.owner.lifetime.close()
+	m.owner = nil
+}
+
+// dropEngine ends the service process without any orderly step.
+func (m *simMac) dropEngine() {
+	globalMu.Lock()
+	srv, store := globalServer, globalStore
+	globalServer, globalStore, globalOwner, globalOwnerStopID, globalNFSController = nil, nil, nil, "", nil
+	globalMountPath, globalWantMountPoint, globalMountFlights, globalStopPending, globalDBPath = "", "", nil, false, ""
+	globalMu.Unlock()
+	if srv != nil {
+		srv.Stop()
+		srv.Handler().StopHandler()
+	}
+	if store != nil {
+		_ = store.Close()
+	}
+	servingDesiredMu.Lock()
+	servingDesiredActiveRevision = 0
+	servingDesiredMu.Unlock()
+}
+
+// serviceStart is what launchd's fresh juicemount-service does first.
+func (m *simMac) serviceStart() {
+	done := make(chan struct{})
+	servingRecoveryDone.Store(&done)
+	resumeConfirmedServingOnce(context.Background())
+	close(done)
+}
+
+func (m *simMac) call(method string, ints ...int) servicecontrol.Response {
+	m.t.Helper()
+	req := servicecontrol.Request{Version: 1, Build: version.Commit, Method: method, Ints: ints}
+	if strings.HasPrefix(method, "start") {
+		raw, _ := json.Marshal(m.cfg)
+		req.Strings = []string{string(raw)}
+	}
+	return dispatchServingRequest(req)
+}
+
+func (m *simMac) mounted() bool { return len(m.mounts) == 1 && m.mounts[0].Path == m.cfg.MountPoint }
+
+// launch is the app's own launch sequence (App.swift).
+func (m *simMac) launch() string {
+	if m.call("is-running").Int != 0 || m.call("auto-start-eligible").Int != 1 {
+		return "left alone"
+	}
+	if r := m.call("start-automatic"); strings.HasPrefix(r.Text, "error:") {
+		return r.Text
+	}
+	return "started"
+}
+
+// start is the user's button: Start, or Mount Now while the server runs.
+func (m *simMac) start() string {
+	if m.call("is-running").Int != 0 {
+		if m.mounted() {
+			return "already on"
+		}
+		if err := m.mountNow(); err != nil {
+			return "error: " + err.Error()
+		}
+		return "mounted"
+	}
+	return m.call("start").Text
+}
+
+func (m *simMac) reboot() {
+	m.dropEngine()
+	m.killOwner()
+	m.boot++
+	m.login++
+	m.unmount()
+}
+
+type lifecycleEvent struct {
+	name  string
+	apply func(*simMac)
+	comes bool // the volume must come back at the next launch
+}
+
+var lifecycleEvents = []lifecycleEvent{
+	{"quit", func(m *simMac) { m.quit() }, true},
+	{"logout", func(m *simMac) { m.quit(); m.dropEngine(); m.login++; m.serviceStart() }, true},
+	{"restart", func(m *simMac) { m.quit(); m.reboot(); m.serviceStart() }, true},
+	{"crash", func(m *simMac) { m.dropEngine(); m.serviceStart() }, true},
+	{"power loss while mounting", func(m *simMac) {
+		m.pendingAdmission()
+		m.reboot()
+		m.serviceStart()
+	}, true},
+	{"power loss", func(m *simMac) { m.reboot(); m.serviceStart() }, true},
+	{"power loss, service not back yet", func(m *simMac) { m.reboot() }, true},
+	{"update", func(m *simMac) { m.quit(); m.dropEngine(); version.Commit += "-next"; m.serviceStart() }, true},
+	{"update after a restart", func(m *simMac) { m.quit(); m.reboot(); version.Commit += "-next"; m.serviceStart() }, true},
+	{"power loss, then update", func(m *simMac) { m.reboot(); version.Commit += "-next"; m.serviceStart() }, true},
+	{"user stop", func(m *simMac) { m.stop() }, false},
+	{"user stop, quit, restart, update", func(m *simMac) {
+		m.stop()
+		m.quit()
+		m.reboot()
+		version.Commit += "-next"
+		m.serviceStart()
+	}, false},
+	{"prompt cancelled", func(m *simMac) {
+		m.stop()
+		m.declinePrompt = true
+		m.start()
+		m.declinePrompt = false
+		if m.mounted() {
+			m.t.Fatal("a cancelled prompt mounted the volume")
+		}
+	}, true},
+}
+
+func (m *simMac) quit() {
+	m.t.Helper()
+	if r := m.call("quit", 0); r.Int != 1 {
+		m.t.Fatalf("Quit refused: %+v %+v", r, lastShutdownOutcome())
+	}
+}
+func (m *simMac) stop() {
+	m.t.Helper()
+	if r := m.call("shutdown-forced"); r.Int != 1 {
+		m.t.Fatalf("Stop refused: %+v %+v", r, lastShutdownOutcome())
+	}
+}
+
+// pendingAdmission rewinds the intent to the moment before the mount finished.
+func (m *simMac) pendingAdmission() {
+	servingDesiredMu.Lock()
+	defer servingDesiredMu.Unlock()
+	r, err := readServingDesired()
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	r.NFSPhase, r.NFSRecord = "pending", nil
+	if err := writeServingDesired(r); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+// Every pair of (last event, next action). After each pair the user must still
+// be able to Stop, and then to Start a mounted volume: no dead end.
+func TestLifecycleEveryEventAndAction(t *testing.T) {
+	for _, event := range lifecycleEvents {
+		for _, action := range []string{"launch", "start", "stop", "quit"} {
+			t.Run(event.name+"/"+action, func(t *testing.T) {
+				m := newSimMac(t)
+				if got := m.launch(); got != "started" || !m.mounted() {
+					t.Fatalf("first launch: %s mounted=%v", got, m.mounted())
+				}
+				event.apply(m)
+				t.Logf("after %s: mounted=%v service=%s", event.name, m.mounted(), recoveryStatus())
+				switch action {
+				case "launch":
+					got := m.launch()
+					if event.name == "prompt cancelled" {
+						got = m.start() // the server runs; the menu offers Mount Now
+					}
+					if m.mounted() != event.comes {
+						t.Fatalf("launch: %s mounted=%v want %v (%s)", got, m.mounted(), event.comes, recoveryStatus())
+					}
+				case "start":
+					if got := m.start(); !m.mounted() {
+						t.Fatalf("Start did not mount: %s", got)
+					}
+				case "stop":
+					m.stop()
+					if m.mounted() || m.launch() != "left alone" {
+						t.Fatal("the user's Stop did not last")
+					}
+				case "quit":
+					m.quit()
+					if m.mounted() {
+						t.Fatal("Quit left the volume mounted")
+					}
+					if m.launch(); m.mounted() != event.comes {
+						t.Fatalf("launch after Quit: mounted=%v want %v", m.mounted(), event.comes)
+					}
+				}
+				if len(m.mounts) > 1 {
+					t.Fatalf("two mounts of one volume: %+v", m.mounts)
+				}
+				m.stop()
+				if got := m.start(); !m.mounted() {
+					t.Fatalf("dead end: Start after Stop gave %s", got)
+				}
+				m.stop()
+			})
+		}
+	}
+}

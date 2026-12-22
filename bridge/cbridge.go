@@ -1105,7 +1105,9 @@ func NFSServerStart(configJSON *C.char) *C.char {
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	return nfsServerStartSerialized(configJSON, nil)
+	return C.CString(settleThenStart(C.GoString(configJSON), func() string {
+		return takeCString(nfsServerStartSerialized(configJSON, nil))
+	}))
 }
 
 //export NFSServerStartAutomatic
@@ -1113,15 +1115,9 @@ func NFSServerStartAutomatic(configJSON *C.char) *C.char {
 	if serviceClientBuild {
 		return forwardServiceText("start-automatic", []string{C.GoString(configJSON)}, nil)
 	}
-	globalLifecycleMu.Lock()
-	defer globalLifecycleMu.Unlock()
-	servingDesiredMu.Lock()
-	_, err := readServingDesired()
-	servingDesiredMu.Unlock()
-	if !errors.Is(err, os.ErrNotExist) {
-		return C.CString("automatic_start_superseded")
-	}
-	return nfsServerStartSerialized(configJSON, nil)
+	return C.CString(startServingAutomatically(C.GoString(configJSON), func() string {
+		return takeCString(nfsServerStartSerialized(configJSON, nil))
+	}))
 }
 
 // The listener's recovery worker may call this once after it has rechecked
@@ -3507,7 +3503,7 @@ func NFSServerStop() C.int {
 func stopServerLocked() bool {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	if _, err := stopServingDesired(); err != nil {
+	if _, err := recordServingStop(stopByUser); err != nil {
 		jmlog.Error("soft stop desired state unavailable", "error", err)
 		return false
 	}
@@ -3805,7 +3801,7 @@ func NFSServerStopMount() C.int {
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	if _, err := stopServingDesired(); err != nil {
+	if _, err := recordServingStop(stopByUser); err != nil {
 		jmlog.Error("StopMount desired state unavailable", "error", err)
 		return 0
 	}
@@ -3951,7 +3947,7 @@ func unmountAndClearNFS(mountPath string, unmount func(string) bool) bool {
 // Test seam for lifecycle outcomes; production always uses the manager's
 // complete observation and exact-child settlement, never a pathname unmount.
 var stopManagedFUSE = (*health.FUSEManager).Stop
-var recoverShutdownOwner = recoverServingShutdownOwner
+var recoverShutdownOwner = recoverOrSettleShutdownOwner
 var stopSelectedOwner = (*ownerFacade).stop
 
 // Typed reasons behind shutdown's Boolean C result. The C ABI stays 1 = done,
@@ -4010,7 +4006,9 @@ func fuseRetainedOutcome(stopResult, fallback string) shutdownOutcome {
 	return shutdownOutcome{Reason: reason, Detail: detail}
 }
 
-func shutdownServer(allowPending bool) C.int {
+func shutdownServer(allowPending bool) C.int { return shutdownServerFor(stopByUser, allowPending) }
+
+func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
 	// Decide first, then act: a refusal for unfinished uploads leaves the
@@ -4020,7 +4018,7 @@ func shutdownServer(allowPending bool) C.int {
 		return 0
 	}
 	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
-	if _, err := stopServingDesired(); err != nil {
+	if _, err := recordServingStop(reason); err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
 		return 0
 	}
@@ -8110,7 +8108,7 @@ func handleStopHTTP(w http.ResponseWriter, r *http.Request) {
 	admitted := stopInProgress.CompareAndSwap(false, true)
 	if admitted {
 		var err error
-		stopRevision, err = stopServingDesired()
+		stopRevision, err = recordServingStop(stopByUser)
 		if err != nil {
 			stopInProgress.Store(false)
 			globalLifecycleMu.Unlock()
