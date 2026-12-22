@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -159,3 +161,50 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	return w.durableSyncWriter.Write(p)
 }
 func (w *countingWriter) Sync() error { w.syncs++; return w.durableSyncWriter.Sync() }
+
+// The same rule without a mount: the upload goes to the engine by name.
+func TestResumedUploadWithoutAMount(t *testing.T) {
+	t.Setenv("JM_DRAIN_DIRECT_CREATE", "0")
+	mine, theirs := patternedPayload(96<<10, 2), patternedPayload(40<<10, 9)
+	for _, tc := range []struct {
+		name     string
+		server   []byte
+		conflict bool
+	}{{"part written", mine[:40<<10], false}, {"edited", theirs, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPubDirectFixture(t, filepath.Join(t.TempDir(), "no", "mount"))
+			f.cl.mu.Lock()
+			a := f.cl.add(60, "clip.mov", wire.Attr{Type: 1, Mode: 0o644, Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()),
+				Nlink: 1, Size: uint64(len(tc.server)), Mtime: 1500 * 1e9, Ctime: 1500 * 1e9})
+			f.cl.data[a.Inode] = append([]byte(nil), tc.server...)
+			f.cl.mu.Unlock()
+			if err := f.h.store.Insert(metadata.MakeEntry("w/clip.mov", false, int64(len(tc.server)), time.Unix(1500, 0), a.Inode)); err != nil {
+				t.Fatal(err)
+			}
+			f.createSpooledFile(t, "w/clip.mov", mine, 0o644)
+			if _, err := f.h.store.DB().Exec(`UPDATE spool_entries SET base_ino=?,base_mtime_ns=0,base_ctime_ns=-1,base_len=0`, int64(a.Inode)); err != nil {
+				t.Fatal(err)
+			}
+			drainOnce(t, f.drainer)
+			want := mine
+			if tc.conflict {
+				want = theirs
+			}
+			if got, _ := f.cl.fileBytes("w/clip.mov"); !bytes.Equal(got, want) {
+				t.Fatalf("file on the volume: %d bytes, want %d", len(got), len(want))
+			}
+			copies := 0
+			for _, name := range f.cl.listNames("w") {
+				if strings.Contains(name, "(conflict ") {
+					copies++
+					if got, _ := f.cl.fileBytes("w/" + name); !bytes.Equal(got, mine) {
+						t.Fatalf("conflict copy: %d bytes", len(got))
+					}
+				}
+			}
+			if copies != map[bool]int{true: 1}[tc.conflict] {
+				t.Fatalf("%d conflict copies: %v", copies, f.cl.listNames("w"))
+			}
+		})
+	}
+}
