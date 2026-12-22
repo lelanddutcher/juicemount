@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,6 +54,9 @@ func TestStopKeepsTheRecordOfALiveCacheMount(t *testing.T) {
 	scope, _, _ := selectedOwnerControlScope()
 	if r := m.call("shutdown-forced"); r.Int != 0 {
 		t.Fatalf("Stop reported success with the cache mounted: %+v", lastShutdownOutcome())
+	}
+	if o := lastShutdownOutcome(); o.Reason != "earlier_session_alive" || !strings.Contains(o.Detail, "is still mounted") {
+		t.Errorf("the refusal gives no reason: %+v", o)
 	}
 	if _, err := readOwnerIntentRecord(scope); err != nil {
 		t.Fatalf("the owner's record was given up: %v", err)

@@ -3967,6 +3967,7 @@ const (
 	shutdownReasonComplete                 = "complete"
 	shutdownReasonIncomplete               = "incomplete"
 	shutdownReasonUploadsPending           = "uploads_pending" // refused before any change
+	shutdownReasonEarlierSession           = "earlier_session_alive" // its owner is gone, but something of it is still there
 	shutdownReasonFUSERetained             = "fuse_or_link_retained"
 	shutdownReasonFUSEAdmissionPending     = "fuse_admission_pending"
 	shutdownReasonNetworkVolumesNotGranted = "network_volumes_permission_denied"
@@ -4053,6 +4054,7 @@ func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 		recovered, err := recoverShutdownOwner()
 		if err != nil {
 			jmlog.Error("shutdown original owner custody unavailable", "error", err)
+			recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonEarlierSession, Detail: err.Error()})
 			return 0
 		}
 		if recovered != nil {
