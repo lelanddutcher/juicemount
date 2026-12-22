@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -60,6 +61,9 @@ func handOver(stopVolume bool) handOverReply {
 			return handOverReply{State: handOverWaiting, WaitingFor: "volume"}
 		}
 	}
+	if wait := releaseVolumeForHandOver(); wait != "" {
+		return handOverReply{State: handOverWaiting, WaitingFor: wait}
+	}
 	if shutdownServerFor(stopByQuit, true) == 0 {
 		return handOverReply{State: handOverWaiting, WaitingFor: "files"}
 	}
@@ -72,6 +76,39 @@ func handOver(stopVolume bool) handOverReply {
 	}
 	servingLeaving.Store(true) // and keep the lifecycle lock
 	return handOverReply{State: handOverLeaving}
+}
+
+// releaseVolumeForHandOver unmounts the volume before the service gives up
+// anything else. When macOS refuses, because a file is open, the volume goes on
+// as before: still wanted, still remounted after a fault, Mount Now working and
+// the write check on. It returns what to wait for, or "".
+func releaseVolumeForHandOver() string {
+	if !globalLifecycleMu.TryLock() {
+		return "busy"
+	}
+	defer globalLifecycleMu.Unlock()
+	globalMu.Lock()
+	path, flights := retainedNFSPathLocked(), globalMountFlights
+	globalMu.Unlock()
+	if path == "" {
+		return ""
+	}
+	armed := globalNFSWriteVerifyArmed.Load()
+	// No mount attempt and no write check may run into the unmount. The
+	// monitor's own remounts go through the same flights.
+	idle := flights.retire(30 * time.Second)
+	if idle && disarmNFSWriteVerifier("handing over to the new version", 6*time.Second) && unmountAndClearNFS(path, unmountNFS) {
+		return "" // the flights stay retired: nothing mounts again
+	}
+	flights.readmit()
+	if armed && globalNFSWriteProbeProcesses.enable(true) {
+		globalNFSWriteVerifyArmed.Store(true)
+		recordAndConfirmNFSMount(path)
+	}
+	if !idle {
+		return "busy"
+	}
+	return "files"
 }
 
 func leaveAfterHandOver(req servicecontrol.Request, _ servicecontrol.Response, _ error) {
@@ -102,7 +139,33 @@ func NFSServerHandOver(stopVolume C.int) *C.char {
 	return C.CString(string(data))
 }
 
+// A refused release is not asked for again at once: each try can cost an
+// unmount attempt of up to 30 s on a volume in use, and a service from before
+// this method stops remounting the volume from the first try on.
+const handOverRetry = time.Minute
+
+var handOverRefused struct {
+	sync.Mutex
+	at   time.Time
+	idle bool // refused although no release was asked: only a leftover cache mount
+}
+var handOverNow = time.Now
+
 func requestHandOver(stopVolume bool) handOverReply {
+	files := handOverReply{State: handOverWaiting, WaitingFor: "files"}
+	handOverRefused.Lock()
+	defer handOverRefused.Unlock()
+	if (stopVolume || handOverRefused.idle) && !handOverRefused.at.IsZero() && handOverNow().Sub(handOverRefused.at) < handOverRetry {
+		return files
+	}
+	reply := askHandOverOnce(stopVolume)
+	if reply == files {
+		handOverRefused.at, handOverRefused.idle = handOverNow(), !stopVolume
+	}
+	return reply
+}
+
+func askHandOverOnce(stopVolume bool) handOverReply {
 	stop := 0
 	if stopVolume {
 		stop = 1
@@ -167,7 +230,8 @@ func requestOldHandOver(stopVolume bool) handOverReply {
 		return handOverReply{State: handOverUnknown}
 	}
 	for _, e := range table.Entries {
-		if e.Type == "nfs" && strings.HasPrefix(e.Source, "127.0.0.1:/jm-") {
+		// The host is a preference; the export name is always ours.
+		if _, export, ok := strings.Cut(e.Source, ":/"); ok && e.Type == "nfs" && validNFSExportPath("/"+export) {
 			return handOverReply{State: handOverUnknown}
 		}
 	}

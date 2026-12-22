@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
@@ -99,6 +100,128 @@ func TestHandOverWaitsForABusyServiceOrFile(t *testing.T) {
 	}
 }
 
+// macOS refuses the unmount while a file is open. Nothing else may have
+// changed: the volume is still wanted, and every way to remount it still works.
+func TestRefusedHandOverLeavesTheVolumeAsItWas(t *testing.T) {
+	m := newSimMac(t)
+	exits := allowExit(t)
+	m.launch()
+	scope, _, _ := selectedOwnerControlScope()
+	before, err := readServingDesiredRecord(scope, servingDesiredLeaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalMu.Lock()
+	real, flights := globalNFSController, globalMountFlights
+	globalNFSController = &fakeNFSCustody{path: m.cfg.MountPoint, stop: func() error { return errors.New("resource busy") }}
+	globalMu.Unlock()
+	oldArmed := globalNFSWriteVerifyArmed.Load()
+	t.Cleanup(func() { disarmNFSWriteVerifier("test over", time.Second); globalNFSWriteVerifyArmed.Store(oldArmed) })
+	if !globalNFSWriteProbeProcesses.enable(true) {
+		t.Fatal("write check unavailable")
+	}
+	globalNFSWriteVerifyArmed.Store(true)
+	for range 3 {
+		if got := askHandOver(t, "new-build", 1); got.WaitingFor != "files" {
+			t.Fatalf("busy file: %+v", got)
+		}
+	}
+	after, err := readServingDesiredRecord(scope, servingDesiredLeaf)
+	if err != nil || after.Desired != "running" || after.Revision != before.Revision {
+		t.Errorf("the intent changed: %+v %v", after, err)
+	}
+	admitted := flights.begin()
+	if admitted {
+		flights.end()
+	}
+	if !admitted || !globalNFSWriteVerifyArmed.Load() || !m.mounted() || exits.Load() != 0 {
+		t.Errorf("Mount Now=%v write check=%v mounted=%v exits=%d", admitted, globalNFSWriteVerifyArmed.Load(), m.mounted(), exits.Load())
+	}
+	// The file is closed: the same request now completes.
+	globalMu.Lock()
+	globalNFSController = real
+	globalMu.Unlock()
+	if got := askHandOver(t, "new-build", 1); got.State != handOverLeaving || m.mounted() || exits.Load() != 1 {
+		t.Fatalf("after the file closed: %+v mounted=%v exits=%d", got, m.mounted(), exits.Load())
+	}
+}
+
+// The app repeats its question every few seconds. A busy volume sees at most
+// one release attempt per minute, from a service of any version.
+func TestRefusedHandOverIsNotRepeatedAtOnce(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		servingDesiredFixture(t)
+		if _, err := stopServingDesired(); err != nil {
+			t.Fatal(err)
+		}
+		rewriteDesiredBuild(t, "old-build")
+		attempts := 0
+		fakeService(t, func(req servicecontrol.Request) (servicecontrol.Response, error) {
+			switch {
+			case !old && req.Method == handOverMethod:
+				reply := `{"state":"waiting","waiting_for":"volume"}`
+				if req.Ints[0] != 0 {
+					attempts++
+					reply = `{"state":"waiting","waiting_for":"files"}`
+				}
+				return servicecontrol.Response{Version: 1, Text: reply}, nil
+			case req.Build != "old-build":
+				return servicecontrol.Response{Version: 1, Error: servingErrBuildDiffers}, nil
+			case req.Method == "is-running":
+				return servicecontrol.Response{Version: 1, Int: 1}, nil
+			case req.Method == "shutdown-forced":
+				attempts++
+			}
+			return servicecontrol.Response{Version: 1}, nil
+		})
+		now := time.Unix(1000, 0)
+		handOverNow = func() time.Time { return now }
+		for second := 0; second < 180; second += 3 {
+			if got := requestHandOver(false); got.WaitingFor != "volume" {
+				t.Fatalf("old=%v: the question without a release: %+v", old, got)
+			}
+			if got := requestHandOver(true); got.WaitingFor != "files" {
+				t.Fatalf("old=%v: %+v", old, got)
+			}
+			now = now.Add(3 * time.Second)
+		}
+		if attempts != 3 {
+			t.Errorf("old=%v: %d release attempts in three minutes, want 3", old, attempts)
+		}
+	}
+}
+
+// Without a file server, an older service can still refuse: its cache
+// filesystem is busy. That question is not repeated at once either.
+func TestRefusedIdleHandOverIsNotRepeatedAtOnce(t *testing.T) {
+	servingDesiredFixture(t)
+	if _, err := stopServingDesired(); err != nil {
+		t.Fatal(err)
+	}
+	rewriteDesiredBuild(t, "old-build")
+	attempts := 0
+	fakeService(t, func(req servicecontrol.Request) (servicecontrol.Response, error) {
+		if req.Build != "old-build" {
+			return servicecontrol.Response{Version: 1, Error: servingErrBuildDiffers}, nil
+		}
+		if req.Method == "shutdown-forced" {
+			attempts++
+		}
+		return servicecontrol.Response{Version: 1}, nil
+	})
+	now := time.Unix(1000, 0)
+	handOverNow = func() time.Time { return now }
+	for second := 0; second < 180; second += 3 {
+		if got := requestHandOver(false); got.WaitingFor != "files" {
+			t.Fatalf("%+v", got)
+		}
+		now = now.Add(3 * time.Second)
+	}
+	if attempts != 3 {
+		t.Errorf("%d attempts in three minutes, want 3", attempts)
+	}
+}
+
 // A service from before the hand-over method refuses everything that does not
 // carry its own build name.
 func TestHandOverToServiceWithoutTheMethod(t *testing.T) {
@@ -146,6 +269,9 @@ func TestHandOverToServiceWithoutTheMethod(t *testing.T) {
 func fakeService(t *testing.T, call func(servicecontrol.Request) (servicecontrol.Response, error)) {
 	t.Helper()
 	old := callServingProcess
+	reset := func() { handOverNow, handOverRefused.at, handOverRefused.idle = time.Now, time.Time{}, false }
+	reset()
+	t.Cleanup(reset)
 	callServingProcess = func(_ context.Context, _ string, req servicecontrol.Request) (servicecontrol.Response, error) {
 		return call(req)
 	}
@@ -164,9 +290,13 @@ func TestHandOverUnknownServiceNeedsOutsideProof(t *testing.T) {
 	if got := requestHandOver(true); got.State != handOverReplace {
 		t.Fatalf("a service that never served: %+v", got)
 	}
-	table.Entries = []mounttable.MountEntry{{Path: filepath.Join(base, "v"), Source: "127.0.0.1:/jm-0123456789abcdef0123456789abcdef", Type: "nfs"}}
-	if got := requestHandOver(true); got.State != handOverUnknown {
-		t.Fatalf("a mounted volume was given up: %+v", got)
+	const export = ":/jm-0123456789abcdef0123456789abcdef"
+	for source, ours := range map[string]bool{"127.0.0.1" + export: true, "127.0.0.2" + export: true, "[::1]" + export + "/Media": true,
+		"nas.example:/volume1/jm-photos": false} {
+		table.Entries = []mounttable.MountEntry{{Path: filepath.Join(base, "v"), Source: source, Type: "nfs"}}
+		if got := requestHandOver(true); (got.State == handOverUnknown) != ours {
+			t.Errorf("volume from %s: %+v", source, got)
+		}
 	}
 	table.Entries = []mounttable.MountEntry{}
 	scope, _, err := selectedOwnerScope()

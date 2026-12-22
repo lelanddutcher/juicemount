@@ -259,6 +259,16 @@ func (f *nfsMountFlights) retire(deadline time.Duration) bool {
 	}
 }
 
+// readmit undoes retire after a teardown that changed nothing.
+func (f *nfsMountFlights) readmit() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.retired = false
+	f.mu.Unlock()
+}
+
 func (f *nfsMountFlights) isRetired() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
