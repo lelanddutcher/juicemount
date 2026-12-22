@@ -613,6 +613,10 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 	if errRows != nil {
 		return nil, errRows
 	}
+	heldMoves, err := moveHeldRowsTx(tx, oldPath, newPath)
+	if err != nil {
+		return nil, err
+	}
 	if len(active) == 0 {
 		// No file rows, but an empty pending folder (or one holding only
 		// pending folders) still moves: its rows are the whole rename.
@@ -620,7 +624,7 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 		if err != nil {
 			return nil, err
 		}
-		if n > 0 {
+		if n > 0 || heldMoves > 0 {
 			if err := tx.Commit(); err != nil {
 				return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
 			}
@@ -778,8 +782,23 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 	return out, nil
 }
 
+// moveHeldRowsTx keeps the path of each held save true when a folder above it
+// is renamed. Only the record changes; nothing uploads a held save.
+func moveHeldRowsTx(tx *sql.Tx, oldPath, newPath string) (int64, error) {
+	prefix := oldPath + "/"
+	res, err := tx.Exec(`UPDATE spool_entries SET nfs_path=?||substr(nfs_path,?)
+	 WHERE drain_state='failed' AND qualification_hold<>'' AND substr(nfs_path,1,?)=?`,
+		newPath, utf8.RuneCountInString(oldPath)+1, utf8.RuneCountInString(prefix), prefix)
+	if err != nil {
+		return 0, fmt.Errorf("spool migrate-paths held rows: %w", err)
+	}
+	return res.RowsAffected()
+}
+
 // Called with writeMu. A terminal save owns its pathname until an explicit
-// recovery decision; checking here closes the RAM-check/SQL-mutation race.
+// recovery decision; checking here closes the RAM-check/SQL-mutation race. A
+// held save does not block the folders above it: its bytes are in the spool
+// folder, and its row follows a rename (moveHeldRowsTx) or stays in the list.
 func (s *SpoolStore) refuseLatestFailedUnder(path string, subtree bool) error {
 	prefix := path + "/"
 	var blocked bool
@@ -788,7 +807,7 @@ func (s *SpoolStore) refuseLatestFailedUnder(path string, subtree bool) error {
 	args := []any{path}
 	if subtree {
 		query = `SELECT EXISTS(SELECT 1 FROM spool_entries f WHERE f.drain_state='failed' AND f.retired_by=0
-	 AND (f.nfs_path=? OR substr(f.nfs_path,1,?)=?)
+	 AND (f.nfs_path=? OR (substr(f.nfs_path,1,?)=? AND f.qualification_hold=''))
 	 AND f.id=(SELECT MAX(x.id) FROM spool_entries x WHERE x.nfs_path=f.nfs_path AND x.retired_by=0))`
 		args = []any{path, utf8.RuneCountInString(prefix), prefix}
 	}

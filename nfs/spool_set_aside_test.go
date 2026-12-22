@@ -41,10 +41,10 @@ func spoolStatus(t *testing.T, s *SpoolStore) SpoolStatusResponse {
 	return status
 }
 
-// requireSetAsideFile asserts that a file without a row left the files folder
-// with its bytes, and that the status shows it with its new place. It returns
-// that place.
-func requireSetAsideFile(t *testing.T, s *SpoolStore, old, body string) string {
+// requireSetAsideFile asserts that the status lists the file that holds body
+// with its place, and that the place is right: a file without a row stays at
+// old, and the leftover of an upload moves away from it. It returns the place.
+func requireSetAsideFile(t *testing.T, s *SpoolStore, old, body string, moved bool) string {
 	t.Helper()
 	files, err := s.meta.ListSetAsideFiles(SpoolStatusEntryCap)
 	if err != nil {
@@ -55,8 +55,8 @@ func requireSetAsideFile(t *testing.T, s *SpoolStore, old, body string) string {
 		if err != nil || string(got) != body {
 			continue
 		}
-		if _, err := os.Lstat(old); !os.IsNotExist(err) {
-			t.Fatalf("%s is still in the way: %v", old, err)
+		if _, err := os.Lstat(old); moved != os.IsNotExist(err) || moved == (f.File == old) {
+			t.Fatalf("%s: listed at %s, moved=%v, lstat %v", old, f.File, moved, err)
 		}
 		for _, e := range spoolStatus(t, s).Entries {
 			if e.DrainState == string(metadata.DrainFailed) && strings.Contains(e.LastError, f.File) {
@@ -88,17 +88,26 @@ func relaunch(t *testing.T, jfs *juiceFS, spool *SpoolStore, fuseRoot string) (*
 			t.Fatal(err)
 		}
 	}
-	store, err := metadata.Open(copied)
+	return startVolume(t, copied, spool.Root(), fuseRoot)
+}
+
+// startVolume is one start of the app with this database and spool folder.
+func startVolume(t *testing.T, db, spoolRoot, fuseRoot string) (*juiceFS, *SpoolStore, *Drainer) {
+	t.Helper()
+	store, err := metadata.Open(db)
 	if err != nil {
 		t.Fatalf("relaunch: open: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.CheckSpoolRecovery(); err != nil {
 		t.Fatalf("relaunch: %v", err)
 	}
 	meta := metadata.NewSpoolStore(store.DB())
 	store.SetSpoolStore(meta)
-	next, err := NewSpoolStore(spool.Root(), 0, meta)
+	next, err := NewSpoolStore(spoolRoot, 0, meta)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +261,7 @@ func TestFinishedUploadIsCheckedAfterCrash(t *testing.T) {
 				drainAllForTest(t, d2)
 				time.Sleep(5 * time.Millisecond)
 			}
-			requireSetAsideFile(t, spool2, rows[0].SpoolFile, string(body))
+			requireSetAsideFile(t, spool2, rows[0].SpoolFile, string(body), true)
 			if got, _ := os.ReadFile(dest); server == "changed" && string(got) != "a teammate's file" {
 				t.Fatalf("the teammate's file changed: %q", got)
 			}

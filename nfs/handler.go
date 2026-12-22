@@ -2100,7 +2100,7 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 		if (h.fdPool != nil && h.fdPool.HasOpenRefs(fusePath)) || h.hasOpenReadHandle(filename, 0) {
 			return
 		}
-		if spool := h.spool.Load(); spool != nil && spool.HasPending(filename) {
+		if spool := h.spool.Load(); spool != nil && (spool.HasPending(filename) || spool.heldName(filename)) {
 			return
 		}
 		// V2.3 G0: a plain-dir mountpoint (kext not loaded / mount absent)
@@ -3140,7 +3140,7 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 				// sidecars are transient metadata; a lingering cache entry is
 				// harmless (overwritten on the next create), so keeping it is
 				// strictly safer than risking a STALE on Finder's open handle.
-			} else if spool := jfs.handler.spool.Load(); spool != nil && spool.HasPending(filename) {
+			} else if spool := jfs.handler.spool.Load(); spool != nil && (spool.HasPending(filename) || spool.heldName(filename)) {
 				// QA-30 Layer D, on-Stat purge twin (2026-06-28): NEVER purge a
 				// spool-pending file. A file Finder wrote-and-closed sits in the
 				// spool — no active writer, no open FD, not yet on FUSE — until
@@ -4463,7 +4463,7 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 						"path", filename)
 					return nil, err
 				}
-				if spool := jfs.handler.spool.Load(); spool != nil && spool.HasPending(filename) {
+				if spool := jfs.handler.spool.Load(); spool != nil && (spool.HasPending(filename) || spool.heldName(filename)) {
 					// QA-30 Layer D twin (2026-06-28): spool-pending file —
 					// written+closed but not yet drained, so FUSE ENOENT is
 					// expected, not a phantom. Purging it destroys the cache
@@ -5449,8 +5449,18 @@ func (jfs *juiceFS) removeAs(proc, filename string) error {
 }
 
 func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) error {
-	if spool := jfs.handler.spool.Load(); spool != nil && spool.ReadFaultUnder(filename) {
-		return syscall.EIO
+	// A held save keeps its row and its bytes on this Mac, so the user may delete
+	// its name and the folders above it.
+	held := false
+	if spool := jfs.handler.spool.Load(); spool != nil {
+		if held = spool.heldName(filename); !held && spool.ReadFaultUnder(filename) {
+			return syscall.EIO
+		}
+		for _, name := range spool.heldUnder(filename) {
+			if jfs.handler.store.LookupByPath(name) != nil {
+				return syscall.ENOTEMPTY // only this Mac knows that name
+			}
+		}
 	}
 	// REMOVE takes a non-directory and RMDIR a directory (RFC 1813 sections
 	// 3.3.12-13). os.Remove below takes either, so check first, before the
@@ -5467,7 +5477,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// mid-flight drain can't resurrect the file we're about to delete. A
 	// drain already copying to FUSE undoes its write when it finds the row
 	// gone at MarkDrainComplete.
-	if spool := jfs.handler.spool.Load(); spool != nil {
+	if spool := jfs.handler.spool.Load(); spool != nil && !held {
 		changed, err := spool.cancelForDelete(filename)
 		op.mutated = changed
 		if err != nil {

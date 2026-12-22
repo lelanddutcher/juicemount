@@ -128,7 +128,7 @@ func TestPrivateBirthCustodyChildExitRecovery(t *testing.T) {
 				t.Fatalf("fresh recovery=(%+v,%v)", report, err)
 			}
 			if mode == "prepared" {
-				requireSetAsideFile(t, fresh, intent.Intent.SpoolFile, body)
+				requireSetAsideFile(t, fresh, intent.Intent.SpoolFile, body, false)
 				return
 			}
 			rows, err := index.ListAll()
@@ -295,7 +295,7 @@ func TestPrivateBirthCustodyRefusesReplacementAndMalformedIntent(t *testing.T) {
 	if report, err := spool.RecoverOnBoot(context.Background()); err != nil {
 		t.Fatalf("malformed intent boot=(%+v,%v)", report, err)
 	}
-	requireSetAsideFile(t, spool, filepath.Join(dir, "partial.json"), "{")
+	requireSetAsideFile(t, spool, filepath.Join(dir, "partial.json"), "{", false)
 }
 
 func TestPrivateBirthCustodyFreshBootBeforeSQL(t *testing.T) {
@@ -327,7 +327,7 @@ func TestPrivateBirthCustodyFreshBootBeforeSQL(t *testing.T) {
 	if report, err := fresh.RecoverOnBoot(context.Background()); err != nil {
 		t.Fatalf("fresh boot=(%+v,%v)", report, err)
 	}
-	requireSetAsideFile(t, fresh, c.Intent().SpoolFile, string(body))
+	requireSetAsideFile(t, fresh, c.Intent().SpoolFile, string(body), false)
 	if got := db.LookupByPath("fresh.mov"); got != nil {
 		t.Fatalf("pre-SQL mirror=%+v", got)
 	}
@@ -381,7 +381,7 @@ func TestPrivateBirthImageOnlyBeforeIntentKeepsCapacity(t *testing.T) {
 	if report, err := fresh.RecoverOnBoot(context.Background()); err != nil {
 		t.Fatalf("image-only recovery=(%+v,%v)", report, err)
 	}
-	requireSetAsideFile(t, fresh, path, "partial seed")
+	requireSetAsideFile(t, fresh, path, "partial seed", false)
 	if got := db.LookupByPath("unfinished.mov"); got != nil {
 		t.Fatalf("image-only published mirror=%+v", got)
 	}

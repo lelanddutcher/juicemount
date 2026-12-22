@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -33,14 +34,16 @@ func (s *SpoolStore) setAsideLocked(id int64, reason string) error {
 		return fmt.Errorf("set aside row %d: %w", id, err)
 	}
 	defer tx.Rollback()
+	// A done row is on the server; it never becomes a failed save.
 	res, err := tx.Exec(`UPDATE spool_entries SET drain_state=?,qualification_hold=?,last_error=?,updated_at=?
- WHERE id=? AND qualification_hold=''`, DrainFailed, reason, reason, time.Now().Unix(), id)
+ WHERE id=? AND qualification_hold='' AND drain_state<>'done'`, DrainFailed, reason, reason, time.Now().Unix(), id)
 	if err != nil {
 		return fmt.Errorf("set aside row %d: %w", id, err)
 	}
 	// The row's own hold replaces a completion hold, which would otherwise
 	// refuse every later decision about the row.
-	if _, err := tx.Exec(`DELETE FROM spool_completion_holds WHERE spool_id=? AND kind='legacy' AND birth_id=''`, id); err != nil {
+	if _, err := tx.Exec(`DELETE FROM spool_completion_holds WHERE spool_id=? AND kind='legacy' AND birth_id=''
+ AND EXISTS (SELECT 1 FROM spool_entries r WHERE r.id=spool_id AND r.drain_state<>'done')`, id); err != nil {
 		return fmt.Errorf("set aside row %d: %w", id, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -125,17 +128,47 @@ type SetAsideFile struct {
 	At     time.Time
 }
 
-// RecordSetAsideFile adds f to the list shown in GET /spool.
-func (s *SpoolStore) RecordSetAsideFile(f SetAsideFile) error {
+// RecordSetAsideFiles adds files to the list shown in GET /spool. The records
+// are on the disk when it returns: the caller may move a file next, and a power
+// cut must not keep the move and lose the record. A wrong database can meet
+// thousands of files, so all of them share one flush.
+func (s *SpoolStore) RecordSetAsideFiles(files []SetAsideFile) error {
+	if len(files) == 0 {
+		return nil
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`INSERT INTO set_aside_files(file,path,size,reason,created_at) VALUES(?,?,?,?,?)
- ON CONFLICT(file) DO UPDATE SET reason=excluded.reason`, f.File, f.Path, f.Size, f.Reason, time.Now().Unix())
-	if err != nil {
-		return fmt.Errorf("record set-aside file %s: %w", f.File, err)
+	if err := s.recordSetAsideFilesLocked(files); err != nil {
+		return fmt.Errorf("record %d set-aside file(s): %w", len(files), err)
 	}
-	jmlog.Warn("spool: one file set aside; the volume starts", "file", f.File, "path", f.Path, "reason", f.Reason)
+	jmlog.Warn("spool: files set aside; the volume starts", "count", len(files),
+		"first_file", files[0].File, "first_path", files[0].Path, "first_reason", files[0].Reason)
 	return nil
+}
+
+func (s *SpoolStore) recordSetAsideFilesLocked(files []SetAsideFile) error {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `PRAGMA synchronous=FULL`); err != nil {
+		return err
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, f := range files {
+		if _, err := tx.Exec(`INSERT INTO set_aside_files(file,path,size,reason,created_at) VALUES(?,?,?,?,?)
+ ON CONFLICT(file) DO UPDATE SET path=excluded.path,size=excluded.size,reason=excluded.reason`,
+			f.File, f.Path, f.Size, f.Reason, time.Now().Unix()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ListSetAsideFiles returns the newest recorded files first.

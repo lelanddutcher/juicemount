@@ -342,8 +342,8 @@ func (c *PrivateBirthCustody) Close() error {
 
 // setAsidePrivateBirths runs before any recovery capacity reset or SQL-driven
 // file cleanup. Every marker, including a partial or malformed one, is an
-// unfinished file: the marker moves to quarantine/ and the scan of the files
-// folder does the same with its image. No negative SQL lookup settles it.
+// unfinished file: the marker stays where it is and is listed, and the scan of
+// the files folder lists its image. No negative SQL lookup settles it.
 func (s *SpoolStore) setAsidePrivateBirths() error {
 	s.birthMu.Lock()
 	pending := len(s.pendingBirths)
@@ -358,19 +358,19 @@ func (s *SpoolStore) setAsidePrivateBirths() error {
 		return nil
 	}
 	if err == nil && !fi.IsDir() {
-		return s.setAsideFile(dir, "", reason)
+		return s.recordAside(asideFile(dir, dir, "", reason))
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("birth intent scan: %w", err)
 	}
+	var found []metadata.SetAsideFile
 	for _, e := range entries {
 		if osLitter[e.Name()] {
 			continue
 		}
-		if err := s.setAsideFile(filepath.Join(dir, e.Name()), "", reason); err != nil {
-			return err
-		}
+		full := filepath.Join(dir, e.Name())
+		found = append(found, asideFile(full, full, "", reason))
 	}
-	return nil
+	return s.recordAside(found...)
 }
