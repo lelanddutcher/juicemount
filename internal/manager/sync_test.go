@@ -196,11 +196,11 @@ func TestNormalizeDestURIJFS(t *testing.T) {
 		want          string
 	}{
 		// preserve=true → trailing slash
-		{"/jfs/Film Projects/Leland TikToks", "zpool", true, "jfs://zpool/Film Projects/Leland TikToks/"},
+		{"/jfs/Film Projects/Pickups", "zpool", true, "jfs://zpool/Film Projects/Pickups/"},
 		{"/jfs", "zpool", true, "jfs://zpool/"},
 		{"/foo/bar", "zpool", true, "jfs://zpool/foo/bar/"},
 		// preserve=false → no trailing slash
-		{"/jfs/Film Projects/Leland TikToks", "zpool", false, "jfs://zpool/Film Projects/Leland TikToks"},
+		{"/jfs/Film Projects/Pickups", "zpool", false, "jfs://zpool/Film Projects/Pickups"},
 		{"/jfs/foo/", "zpool", false, "jfs://zpool/foo"},
 	}
 	for _, tc := range cases {
