@@ -17,6 +17,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -152,6 +153,7 @@ func TestReadWaitsForAMountThatIsBehind(t *testing.T) {
 	}
 
 	replacedWait = 5 * time.Second
+	v.h.settling.files = nil // a new dispute, with its own wait
 	moved := make(chan error, 1)
 	go func() {
 		time.Sleep(250 * time.Millisecond)
@@ -218,6 +220,15 @@ func TestHandleOfANameTheMirrorDoesNotHold(t *testing.T) {
 type dirRedis struct {
 	mu   sync.Mutex
 	dirs map[string]map[string]uint64 // "d<inode>" -> name -> inode
+	// The folder of each file that still exists; a former one is absent.
+	files map[uint64]uint64
+	gets  int // GETs so far
+}
+
+func (d *dirRedis) file(inode, folder uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.files[inode] = folder
 }
 
 func (d *dirRedis) set(dir uint64, names map[string]uint64) {
@@ -229,6 +240,20 @@ func (d *dirRedis) set(dir uint64, names map[string]uint64) {
 func (d *dirRedis) reply(args []string) string {
 	switch strings.ToUpper(args[0]) {
 	case "HMGET":
+	case "GET":
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.gets++
+		var inode uint64
+		_, _ = fmt.Sscanf(args[1], "i%d", &inode)
+		folder, ok := d.files[inode]
+		if !ok {
+			return "$-1\r\n"
+		}
+		attr := make([]byte, 71) // meta.Attr: one link, and its folder
+		attr[50] = 1
+		binary.BigEndian.PutUint64(attr[63:], folder)
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(attr), attr)
 	case "HELLO":
 		return "-ERR unknown command\r\n"
 	default:
@@ -256,7 +281,7 @@ func (v *peerVolume) redis() *dirRedis {
 		v.t.Fatal(err)
 	}
 	v.t.Cleanup(func() { _ = ln.Close() })
-	d := &dirRedis{dirs: map[string]map[string]uint64{}}
+	d := &dirRedis{dirs: map[string]map[string]uint64{}, files: map[uint64]uint64{}}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -384,4 +409,313 @@ func TestReadOfAnOpenFileAnotherClientDeleted(t *testing.T) {
 		t.Errorf("deleted: read = %v, want the retryable error", err)
 	}
 	_ = f.Close()
+}
+
+func shortWait(t *testing.T, d time.Duration) {
+	old := replacedWait
+	replacedWait = d
+	t.Cleanup(func() { replacedWait = old })
+}
+
+// A teammate renamed a folder, and this client's mirror has not heard of it. An
+// application reads a file in it through the handle it holds. The file exists,
+// so neither the read nor the handle may fail, and its row stays.
+func TestReadOfAFileInAFolderATeammateJustRenamed(t *testing.T) {
+	for _, heard := range []bool{true, false} {
+		v := newPeerVolume(t)
+		shortWait(t, 5*time.Second)
+		if !heard {
+			shortWait(t, 300*time.Millisecond)
+		}
+		if err := os.MkdirAll(filepath.Join(v.root, "Day1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		v.mirror("Day1")
+		ino := v.write("Day1/a.mov", []byte("clip bytes"))
+		v.mirror("Day1/a.mov")
+		redis := v.redis()
+		redis.file(ino, v.inode("Day1"))
+		handle := v.h.ToHandle(v.fs, []string{"Day1", "a.mov"})
+		if err := os.Rename(filepath.Join(v.root, "Day1"), filepath.Join(v.root, "Day1_selects")); err != nil {
+			t.Fatal(err)
+		}
+		if heard { // the event comes while the read waits
+			event := time.AfterFunc(300*time.Millisecond, func() {
+				for _, name := range []string{"Day1_selects", "Day1_selects/a.mov"} {
+					fi, err := os.Lstat(filepath.Join(v.root, name))
+					if err == nil {
+						_, err = v.h.store.InsertFromFeed(entryOf(name, fi))
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			t.Cleanup(func() { event.Stop() })
+		}
+		f, err := v.fs.Open("Day1/a.mov")
+		if heard {
+			if err != nil {
+				t.Fatalf("open: %v, want the file at its new path", err)
+			}
+			if got, err := readFile(f, 64); err != nil || string(got) != "clip bytes" {
+				t.Errorf("read = %q, %v", got, err)
+			}
+			_ = f.Close()
+		} else if !errors.Is(err, errBackendBlip) {
+			t.Errorf("open = %v, want the retryable error", err)
+		}
+		time.Sleep(50 * time.Millisecond) // a purge runs in the background
+		if _, _, err := v.h.FromHandle(handle); err != nil {
+			t.Errorf("heard of it: %v: the handle of a file that exists answers %v", heard, err)
+		}
+	}
+}
+
+// A folder read dropped the file from its former folder, and the present one is
+// not read yet. The handle waits for that; it is stale only once the volume
+// does not have the file.
+func TestHandleOfAFileBetweenTwoFolders(t *testing.T) {
+	v := newPeerVolume(t)
+	shortWait(t, 300*time.Millisecond)
+	redis := v.redis()
+	redis.file(77, 9)
+	handle := v.h.export.handle(77)
+	if _, _, err := v.h.FromHandle(handle); !errors.Is(err, errBackendBlip) {
+		t.Errorf("nothing brings the row: %v, want the retryable error", err)
+	}
+	shortWait(t, 5*time.Second)
+	redis.file(78, 9)
+	time.AfterFunc(200*time.Millisecond, func() {
+		_ = v.h.store.Insert(metadata.MakeEntry("out/a.mov", false, 4, time.Now(), 78))
+	})
+	if _, parts, err := v.h.FromHandle(v.h.export.handle(78)); err != nil || filepath.Join(parts...) != "out/a.mov" {
+		t.Errorf("the handle resolves to %v, %v", parts, err)
+	}
+	start := time.Now()
+	var status *nfslib.NFSStatusError
+	if _, _, err := v.h.FromHandle(v.h.export.handle(79)); !errors.As(err, &status) || status.NFSStatus != nfslib.NFSStatusStale {
+		t.Errorf("a file that is gone: %v, want stale", err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("a file that is gone was waited for: %v", took)
+	}
+	redis.file(80, 0x7FFFFFFF10000001) // in the volume's trash
+	if _, _, err := v.h.FromHandle(v.h.export.handle(80)); !errors.As(err, &status) || status.NFSStatus != nfslib.NFSStatusStale {
+		t.Errorf("a file in the trash: %v, want stale", err)
+	}
+}
+
+// A player sends several READs of one file at once. While the mount is behind,
+// they share one wait, and later ones do not start another.
+func TestReadsOfOneFileShareOneWait(t *testing.T) {
+	v := newPeerVolume(t)
+	shortWait(t, 600*time.Millisecond)
+	v.write("cut.prproj", []byte("old"))
+	v.mirror("cut.prproj")
+	incoming := v.write(".incoming", []byte("new body"))
+	if _, err := v.h.store.InsertFromFeed(metadata.MakeEntry("cut.prproj", false, 8, time.Now(), incoming)); err != nil {
+		t.Fatal(err)
+	}
+	one := &cachedFile{name: "cut.prproj", handler: v.h, reads: v.h.reads, inode: incoming, fileSize: 8,
+		fusePath: filepath.Join(v.root, "cut.prproj"), cachedInfo: &snapshotFileInfo{name: "cut.prproj", size: 8, inode: incoming}}
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var err error
+			if i%2 == 0 {
+				_, err = one.ReadAt(make([]byte, 16), 0) // READs of one open file
+			} else {
+				_, err = v.fs.Open("cut.prproj") // and new ones
+			}
+			if !errors.Is(err, errBackendBlip) {
+				t.Errorf("read = %v, want the retryable error", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if took := time.Since(start); took > 2*replacedWait {
+		t.Errorf("8 reads took %v, want one wait of %v", took, replacedWait)
+	}
+	start = time.Now()
+	for range 5 {
+		if _, err := v.fs.Open("cut.prproj"); !errors.Is(err, errBackendBlip) {
+			t.Errorf("a retry = %v, want the retryable error", err)
+		}
+	}
+	if took := time.Since(start); took > replacedWait {
+		t.Errorf("5 retries took %v, want an answer at once", took)
+	}
+	// The mount catches up: the next retry reads the new file.
+	if err := os.Rename(filepath.Join(v.root, ".incoming"), filepath.Join(v.root, "cut.prproj")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * replacedPoll)
+	f, err := v.fs.Open("cut.prproj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if got, err := readFile(f, 64); err != nil || string(got) != "new body" {
+		t.Errorf("read = %q, %v", got, err)
+	}
+}
+
+// After a folder rename the mirror has no row for the former folder. What the
+// mount still shows in it is not there any more.
+func TestAFormerFolderHasNoFiles(t *testing.T) {
+	v := newPeerVolume(t)
+	v.redis()
+	if err := os.MkdirAll(filepath.Join(v.root, "Day1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ino := v.write("Day1/a.mov", []byte("clip"))
+	if err := v.h.store.Insert(metadata.MakeEntry("Day1_selects/a.mov", false, 4, time.Now(), ino)); err != nil {
+		t.Fatal(err)
+	}
+	if fh := v.h.ToHandle(v.fs, []string{"Day1", "a.mov"}); fh != nil {
+		t.Error("the former name got a handle")
+	}
+	if v.h.store.LookupByPath("Day1_selects/a.mov") == nil {
+		t.Error("the present name lost its row")
+	}
+}
+
+func TestAnExecutableKeepsItsMode(t *testing.T) {
+	v := newPeerVolume(t)
+	v.write("tool", []byte("#!/bin/sh"))
+	if err := os.Chmod(filepath.Join(v.root, "tool"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, how := range []string{"first stat", "second stat"} {
+		if fi, err := v.fs.Stat("tool"); err != nil || fi.Mode() != 0o755 {
+			t.Errorf("%s: mode %v, %v, want 0755", how, fi.Mode(), err)
+		}
+		time.Sleep(50 * time.Millisecond) // the row is stored in the background
+	}
+}
+
+// A teammate moved the former version of a file this client saves over. A
+// lookup of its new name must not take the handle from the waiting save.
+func TestLookupOfAFormerVersionLeavesTheSaveAlone(t *testing.T) {
+	v := newPeerVolume(t)
+	ino := v.write("clip_v1.mov", []byte("former"))
+	mine := metadata.MakeEntry("clip.mov", false, 4242, time.Now(), ino)
+	mine.LocalOnly = true
+	if err := v.h.store.Insert(mine); err != nil {
+		t.Fatal(err)
+	}
+	if fh := v.h.ToHandle(v.fs, []string{"clip_v1.mov"}); fh == nil {
+		t.Error("the former version has no handle")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if e := v.h.store.LookupByInode(ino); e == nil || e.Path != "clip.mov" || e.Size != 4242 {
+		t.Errorf("the save's handle resolves to %+v", e)
+	}
+	if e := v.h.store.LookupByPath("clip_v1.mov"); e == nil || e.Size != 6 {
+		t.Errorf("the former version is %+v", e)
+	}
+}
+
+// The upload of a save is done, and the volume has the version it replaced
+// under another name. Until the folder is read again, the row still carries the
+// former version's inode, and that must not lead a read to its bytes.
+func TestReadOfASaveAfterItsUploadIsNotTheFormerVersion(t *testing.T) {
+	v := newPeerVolume(t)
+	ino := v.write("clip.mov", []byte("former"))
+	v.h.ToHandle(v.fs, []string{"clip.mov"})
+	before, err := v.fs.Open("clip.mov") // pools a descriptor of it under this name
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer before.Close()
+	if got, err := readFile(before, 64); err != nil || string(got) != "former" {
+		t.Fatalf("the former version reads %q, %v", got, err)
+	}
+	if err := os.Rename(filepath.Join(v.h.fusePath, "clip.mov"), filepath.Join(v.h.fusePath, "clip_v1.mov")); err != nil {
+		t.Fatal(err)
+	}
+	mine := metadata.MakeEntry("clip.mov", false, 10, time.Now(), ino)
+	mine.LocalOnly = true
+	if err := v.h.store.Insert(mine); err != nil {
+		t.Fatal(err)
+	}
+	v.h.ToHandle(v.fs, []string{"clip_v1.mov"}) // lists the former version
+	former, err := v.fs.Open("clip_v1.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer former.Close()
+	if got, err := readFile(former, 64); err != nil || string(got) != "former" {
+		t.Fatalf("the former version reads %q, %v", got, err)
+	}
+	v.write("clip.mov", []byte("saved here"))
+	done := *mine
+	done.LocalOnly = false
+	done.Version = metadata.MirrorToken{}
+	if err := v.h.store.Insert(&done); err != nil {
+		t.Fatal(err)
+	}
+	f, err := v.fs.Open("clip.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if got, err := readFile(f, 64); err != nil || string(got) != "saved here" {
+		t.Errorf("the save reads %q, %v", got, err)
+	}
+}
+
+// The mirror publishes a row while this client's own rename of it starts: the
+// rename looks again instead of failing.
+func TestOwnRenameWhileTheRowIsRefreshed(t *testing.T) {
+	v := newPeerVolume(t)
+	v.write("a.mov", []byte("bytes"))
+	v.mirror("a.mov")
+	looks := 0
+	v.h.testRenameObserved = func() {
+		if looks++; looks <= 2 {
+			v.mirror("a.mov")
+		}
+	}
+	if err := v.fs.Rename("a.mov", "b.mov"); err != nil {
+		t.Fatalf("rename: %v after %d looks", err, looks)
+	}
+	if v.h.store.LookupByPath("a.mov") != nil || v.h.store.LookupByPath("b.mov") == nil || looks != 3 {
+		t.Errorf("after the rename: %v, %v, %d looks", v.h.store.LookupByPath("a.mov"), v.h.store.LookupByPath("b.mov"), looks)
+	}
+}
+
+// An application has a file open that it created here. The upload gives the file
+// its inode, and then it gets another name, by this client or a teammate.
+func TestHandleOfANewFileFollowsItsRenames(t *testing.T) {
+	v := newPeerVolume(t)
+	made := metadata.MakeEntry("a.mov", false, 5, time.Now(), metadata.NewSyntheticInode())
+	if err := v.h.store.Insert(made); err != nil {
+		t.Fatal(err)
+	}
+	handle := v.h.ToHandle(v.fs, []string{"a.mov"})
+	ino := v.write("a.mov", []byte("bytes"))
+	v.mirror("a.mov")
+	want := func(name string) {
+		t.Helper()
+		if _, at, err := v.h.FromHandle(handle); err != nil || len(at) != 1 || at[0] != name {
+			t.Errorf("the handle leads to %v, %v, want %s", at, err, name)
+		}
+	}
+	want("a.mov")
+	if err := v.fs.Rename("a.mov", "b.mov"); err != nil {
+		t.Fatal(err)
+	}
+	want("b.mov")
+	if err := os.Rename(filepath.Join(v.root, "b.mov"), filepath.Join(v.root, "c.mov")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.h.store.InsertFromFeed(metadata.MakeEntry("c.mov", false, 5, time.Now(), ino)); err != nil {
+		t.Fatal(err)
+	}
+	want("c.mov")
 }

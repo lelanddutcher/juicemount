@@ -82,11 +82,30 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 	if err != nil {
 		return &NFSStatusError{NFSStatusInval, err}
 	}
+	for try := 0; ; try++ {
+		var in []string // the folder's path, as this try resolved it
+		err := lookupIn(w, userHandle, obj, &in)
+		var status *NFSStatusError
+		if err == nil || w.responded || try == resolveTries || !errors.As(err, &status) ||
+			(status.NFSStatus != NFSStatusNoEnt && status.NFSStatus != NFSStatusNotDir) {
+			return err
+		}
+		// "No such file" in a folder that another client renamed meanwhile says
+		// nothing about the file.
+		if _, moved, rerr := resolveAgain(userHandle, obj.Handle, in); rerr != nil {
+			return &NFSStatusError{NFSStatusStale, rerr}
+		} else if !moved {
+			return err
+		}
+	}
+}
 
+func lookupIn(w *response, userHandle Handler, obj DirOpArg, in *[]string) error {
 	fs, p, err := userHandle.FromHandle(obj.Handle)
 	if err != nil {
 		return &NFSStatusError{NFSStatusStale, err}
 	}
+	*in = p
 	// A FUSE-stat TIMEOUT verifying the parent dir must NOT fail the lookup.
 	// `p` is a directory by construction (the client holds its handle and is
 	// looking up a child in it); under heavy copy load this sanity Lstat can

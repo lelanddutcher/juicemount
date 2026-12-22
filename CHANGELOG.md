@@ -9,6 +9,15 @@
 - Reading a file a teammate has just replaced gives the new file. With the
   default settings such a read ended in "input/output error" until the Mac
   had heard of the change.
+- A file that an application has open stays readable while a teammate renames or
+  moves it, or a folder above it. For a moment such a file was "stale" or did
+  not exist, also on the Mac that made the change.
+- After a teammate's rename of a folder, a save this Mac was still making in it
+  could be read back as the former version once it was uploaded. It is not now.
+- A rename on this Mac no longer fails with "input/output error" because a
+  teammate's change of the same file arrived at the same moment.
+- All names of a file with several hard links are listed. Of two names in
+  different folders the Mac showed only the last one it had read.
 - A file or folder renamed by a machine that sends no change messages (a
   Linux mount, a render farm) no longer comes back under its old name after
   a restart of the app.

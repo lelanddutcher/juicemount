@@ -1,0 +1,78 @@
+package nfs
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"testing"
+
+	"github.com/go-git/go-billy/v5"
+	"github.com/go-git/go-billy/v5/memfs"
+	"github.com/go-git/go-billy/v5/util"
+	"github.com/willscott/go-nfs-client/nfs/xdr"
+)
+
+// movingHandler resolves the handle to the former name first: another client
+// renames the folder between that and the request's own look at the file.
+type movingHandler struct {
+	mockHandler
+	names [][]string
+}
+
+func (h *movingHandler) FromHandle([]byte) (billy.Filesystem, []string, error) {
+	at := h.names[0]
+	if len(h.names) > 1 {
+		h.names = h.names[1:]
+	}
+	return h.fs, at, nil
+}
+
+func TestARequestFollowsARenameThatOvertookIt(t *testing.T) {
+	fs := memfs.New()
+	if err := util.WriteFile(fs, "Day1_selects/a.mov", []byte("bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := func(v any) []byte {
+		var b bytes.Buffer
+		if err := xdr.Write(&b, v); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	for name, c := range map[string]struct {
+		run   func(context.Context, *response, Handler) error
+		args  []byte
+		names [][]string
+	}{
+		"GETATTR": {onGetAttr, args([]byte{1}), [][]string{{"Day1", "a.mov"}, {"Day1_selects", "a.mov"}}},
+		"READ":    {onRead, args(nfsReadArgs{Handle: []byte{1}, Count: 64}), [][]string{{"Day1", "a.mov"}, {"Day1_selects", "a.mov"}}},
+		"LOOKUP":  {onLookup, args(DirOpArg{Handle: []byte{1}, Filename: []byte("a.mov")}), [][]string{{"Day1"}, {"Day1_selects"}}},
+	} {
+		w := newTestResponse(c.args)
+		if err := c.run(context.Background(), w, &movingHandler{mockHandler{fs: fs}, c.names}); err != nil {
+			t.Errorf("%s: %v, want the file at its new path", name, err)
+			continue
+		}
+		if status := binary.BigEndian.Uint32(replyBodyAfterRPCHeader(t, w.writer.Bytes())); status != 0 {
+			t.Errorf("%s: status %d", name, status)
+		}
+	}
+	gone := &movingHandler{mockHandler{fs: fs}, [][]string{{"Day1", "a.mov"}}}
+	if err := onGetAttr(context.Background(), newTestResponse(args([]byte{1})), gone); err == nil {
+		t.Error("a file that is gone was found")
+	}
+}
+
+// A new name that is gone again when the reply is made has no handle. The
+// protocol says so with a flag, not with a handle of no bytes.
+func TestAnEmptyHandleIsNoHandle(t *testing.T) {
+	for _, c := range []struct{ handle, want []byte }{
+		{nil, []byte{0, 0, 0, 0}},
+		{[]byte{7, 8, 9, 10}, []byte{0, 0, 0, 1, 0, 0, 0, 4, 7, 8, 9, 10}},
+	} {
+		var b bytes.Buffer
+		if err := writeHandleFollows(&b, c.handle); err != nil || !bytes.Equal(b.Bytes(), c.want) {
+			t.Errorf("handle %v is written as %v, %v, want %v", c.handle, b.Bytes(), err, c.want)
+		}
+	}
+}

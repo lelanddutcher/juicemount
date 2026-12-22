@@ -7,7 +7,9 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,6 +29,9 @@ import (
 //     for up to its entry timeout. The open is tried again; taking the mount's
 //     word would put the old file back.
 //
+// When the path names nothing (ENOENT), a teammate deleted the file, or renamed
+// it or a folder above it. The inode tells in Redis, and the read follows it.
+//
 // Redis says which. The application never sees an error: what is still
 // unsettled after replacedWait is answered JUKEBOX, and the client retries.
 
@@ -45,43 +50,234 @@ type replacedNodeError struct{ attr EngineAttr }
 func (e *replacedNodeError) Error() string        { return "the path names another file" }
 func (e *replacedNodeError) Is(target error) bool { return target == syscall.ESTALE }
 
-// reopenReplaced settles a read open of name that answered ESTALE, and returns
-// the file's current row with a lease on it.
-func (h *JuiceMountHandler) reopenReplaced(name string, cause error) (*metadata.Entry, *readHandleLease, error) {
-	for deadline := time.Now().Add(replacedWait); ; {
-		row := h.store.LookupByPath(name)
-		if row == nil {
-			return nil, nil, os.ErrNotExist
-		}
-		if attr, ok := h.replacementOf(row, name, cause); ok {
+// reopenReplaced settles a read open of the file inode at name that failed, and
+// returns the file's current row with a lease on it. The row can be at another
+// path: a teammate renamed the file or a folder above it. The error is
+// os.ErrNotExist when the volume says that the file is gone, and cause when
+// nobody can tell.
+func (h *JuiceMountHandler) reopenReplaced(inode uint64, name string, cause error) (row *metadata.Entry, lease *readHandleLease, err error) {
+	settled := h.settling.settle(settleKey(inode, name), func(wait time.Duration) bool {
+		row, lease, err = h.tryReopen(inode, name, &cause, wait)
+		return !errors.Is(err, errFileReplaced)
+	})
+	if settled != nil {
+		return nil, nil, settled
+	}
+	return row, lease, err
+}
+
+func (h *JuiceMountHandler) tryReopen(inode uint64, name string, cause *error, wait time.Duration) (*metadata.Entry, *readHandleLease, error) {
+	row := h.rowOf(inode, name)
+	gone := row == nil || row.IsDir
+	switch {
+	case !gone && row.Path != name: // the mirror knows the new path by now
+	case !gone && errors.Is(*cause, syscall.ESTALE):
+		if attr, ok := h.replacementOf(row, name, *cause, wait); ok {
 			if err := h.adoptReplacement(row, name, attr); err != nil {
 				return nil, nil, fmt.Errorf("%w: %v", errFileReplaced, err)
 			}
-		} else {
-			time.Sleep(replacedPoll)
+			row = h.rowOf(inode, name)
+			gone = row == nil
 		}
-		if row = h.store.LookupByPath(name); row == nil {
+	default:
+		switch h.volumeHas(inode, name, wait) {
+		case fileGone:
 			return nil, nil, os.ErrNotExist
+		case fileUnknown:
+			if gone {
+				return nil, nil, os.ErrNotExist
+			}
+			return nil, nil, *cause
 		}
-		lease, err := openReadLease(h.reads, readRefOf(row.Inode, name), path.Join(h.fusePath, name))
-		if err == nil || !errors.Is(err, syscall.ESTALE) {
-			return row, lease, err
-		}
-		if time.Now().After(deadline) {
-			return nil, nil, errFileReplaced
-		}
-		cause = err
 	}
+	if gone {
+		return nil, nil, errFileReplaced
+	}
+	lease, err := openReadLease(h.reads, readRefOf(h.contentInode(row), row.Path), path.Join(h.fusePath, row.Path))
+	if errors.Is(err, syscall.ESTALE) || errors.Is(err, syscall.ENOENT) {
+		*cause = err
+		return nil, nil, errFileReplaced
+	}
+	return row, lease, err
+}
+
+// rowOf is the row that holds inode, at whatever path, or else the row at name.
+func (h *JuiceMountHandler) rowOf(inode uint64, name string) *metadata.Entry {
+	if inode != 0 && !syntheticInode(inode) {
+		if e := h.store.LookupByInode(inode); e != nil && e.Inode == inode {
+			return e
+		}
+	}
+	return h.store.LookupByPath(name)
+}
+
+// contentInode names the bytes of e for the engine and the caches: its inode,
+// or a temporary one while that belongs to the version a save replaced.
+func (h *JuiceMountHandler) contentInode(e *metadata.Entry) uint64 {
+	if h.store.SavedOver(e.Inode, e.Path) {
+		h.reads.dropFormer(e.Path, e.Inode)
+		return e.Inode | 1<<63
+	}
+	return e.Inode
+}
+
+type filePresence int
+
+const (
+	fileUnknown filePresence = iota // Redis did not answer, or there is none
+	fileGone
+	fileThere // the volume has it; the folders that can hold it are read again
+)
+
+// volumeHas asks Redis whether the volume still has the file inode, or a file
+// at name. The mount and the mirror can both be behind a teammate's change.
+func (h *JuiceMountHandler) volumeHas(inode uint64, name string, wait time.Duration) filePresence {
+	rc := h.redisClient.Load()
+	if rc == nil {
+		return fileUnknown
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	if inode != 0 && !syntheticInode(inode) {
+		there, parent, err := rc.OnVolume(ctx, inode)
+		if err != nil {
+			return fileThere // do not drop what the volume may have
+		}
+		if there {
+			rc.RereadFile(ctx, inode, parent, name)
+			return fileThere
+		}
+	}
+	if name == "" {
+		return fileGone
+	}
+	inodes, err := rc.ChildInodes(ctx, path.Dir(name), path.Base(name))
+	if errors.Is(err, metadata.ErrNoFolder) || (err == nil && inodes[0] == 0) {
+		return fileGone
+	}
+	rc.RereadFolder(path.Dir(name))
+	return fileThere
+}
+
+// settling bounds how long the requests for one file wait, all together, until
+// the mirror, the mount and Redis agree on it. The first request that meets the
+// disagreement starts replacedWait. The others share it, one of them asks at a
+// time, and after it each is answered JUKEBOX at once unless its one try
+// settles the file.
+type settling struct {
+	mu    sync.Mutex
+	files map[string]*settlingFile
+}
+
+type settlingFile struct {
+	turn     chan struct{} // holds one token
+	started  time.Time
+	deadline time.Time
+	tried    time.Time // guarded by turn
+	used     time.Time // guarded by settling.mu
+}
+
+const (
+	// settleGiveUp ends the retries for a file that Redis has and the mirror
+	// never gets, for example one that was moved to a folder JuiceMount hides.
+	settleGiveUp = time.Minute
+	// settleIdle is past the longest pause between two retries of macOS (30 s):
+	// a request after it starts anew.
+	settleIdle = 45 * time.Second
+)
+
+func settleKey(inode uint64, name string) string {
+	if inode == 0 || syntheticInode(inode) {
+		return name
+	}
+	return "\x00" + strconv.FormatUint(inode, 10)
+}
+
+// settle calls try, which may take wait, until it reports true. It returns
+// errFileReplaced when the time is up first, and os.ErrNotExist past
+// settleGiveUp.
+func (s *settling) settle(key string, try func(wait time.Duration) bool) error {
+	now := time.Now()
+	s.mu.Lock()
+	for k, f := range s.files {
+		if now.Sub(f.used) > settleIdle {
+			delete(s.files, k)
+		}
+	}
+	f := s.files[key]
+	if f == nil {
+		f = &settlingFile{turn: make(chan struct{}, 1), started: now, deadline: now.Add(replacedWait)}
+		if s.files == nil {
+			s.files = make(map[string]*settlingFile)
+		}
+		s.files[key] = f
+	}
+	f.used = now
+	s.mu.Unlock()
+
+	left := time.NewTimer(max(time.Until(f.deadline), 0))
+	defer left.Stop()
+	select {
+	case f.turn <- struct{}{}:
+	default:
+		select {
+		case f.turn <- struct{}{}:
+		case <-left.C:
+			return errFileReplaced
+		}
+	}
+	defer func() { <-f.turn }()
+	for first := true; ; first = false {
+		remain := time.Until(f.deadline)
+		if first && remain <= 0 && time.Since(f.tried) < replacedPoll {
+			return errFileReplaced // another request has just asked
+		}
+		done := try(min(max(remain, replacedPoll), fuseStatTimeout()))
+		f.tried = time.Now()
+		if done || time.Since(f.started) > settleGiveUp {
+			s.mu.Lock()
+			if s.files[key] == f {
+				delete(s.files, key)
+			}
+			s.mu.Unlock()
+			if !done {
+				return os.ErrNotExist
+			}
+			return nil
+		}
+		if time.Until(f.deadline) < replacedPoll {
+			return errFileReplaced
+		}
+		time.Sleep(replacedPoll)
+	}
+}
+
+// awaitFile resolves the handle of a file or folder the mirror has no row for.
+// nil and no error: the volume does not have it either.
+func (h *JuiceMountHandler) awaitFile(inode uint64) (e *metadata.Entry, err error) {
+	if syntheticInode(inode) || h.redisClient.Load() == nil {
+		return nil, nil
+	}
+	err = h.settling.settle(settleKey(inode, ""), func(wait time.Duration) bool {
+		if e = h.store.LookupByInode(inode); e != nil {
+			return true
+		}
+		return h.volumeHas(inode, "", wait) != fileThere
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return e, err
 }
 
 // replacementOf returns the attributes of the file that took name, or false
 // when it is the mount that is behind, or nobody can tell.
-func (h *JuiceMountHandler) replacementOf(row *metadata.Entry, name string, cause error) (EngineAttr, bool) {
+func (h *JuiceMountHandler) replacementOf(row *metadata.Entry, name string, cause error, wait time.Duration) (EngineAttr, bool) {
 	var attr EngineAttr
 	var replaced *replacedNodeError
 	if errors.As(cause, &replaced) {
 		attr = replaced.attr
-	} else if fi, ok := h.lstatRel(metrics.FUSESrcForeground, name, fuseStatTimeout()); ok && fi != nil {
+	} else if fi, ok := h.lstatRel(metrics.FUSESrcForeground, name, wait); ok && fi != nil {
 		attr = EngineAttr{Ino: statInode(fi), Mode: fi.Mode(), Size: fi.Size(), Mtime: fi.ModTime()}
 	}
 	if attr.Ino == 0 || attr.Ino == row.Inode || !attr.Mode.IsRegular() {
@@ -115,27 +311,37 @@ func (h *JuiceMountHandler) inodeInRedis(name string) (uint64, bool) {
 // mirror would take the file's row away from its present name. Redis is asked
 // only about inodes this mirror has seen leave the name.
 func (h *JuiceMountHandler) formerNames(dir string, entries ...*metadata.Entry) map[*metadata.Entry]bool {
-	rc := h.redisClient.Load()
-	if rc == nil {
-		return nil
-	}
 	var asked []*metadata.Entry
-	var names []string
 	for _, e := range entries {
 		if e != nil && h.store.HeldElsewhere(e.Inode, e.Path) {
-			asked, names = append(asked, e), append(names, e.Name)
+			asked = append(asked, e)
 		}
 	}
-	if len(asked) == 0 {
+	return h.formerOf(dir, asked)
+}
+
+func (h *JuiceMountHandler) formerOf(dir string, asked []*metadata.Entry) map[*metadata.Entry]bool {
+	rc := h.redisClient.Load()
+	if rc == nil || len(asked) == 0 {
 		return nil
+	}
+	var names []string
+	for _, e := range asked {
+		names = append(names, e.Name)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
 	defer cancel()
+	former := make(map[*metadata.Entry]bool)
 	inodes, err := rc.ChildInodes(ctx, dir, names...)
+	if errors.Is(err, metadata.ErrNoFolder) {
+		for _, e := range asked { // the folder itself moved away
+			former[e] = true
+		}
+		return former
+	}
 	if err != nil {
 		return nil
 	}
-	former := make(map[*metadata.Entry]bool)
 	for i, e := range asked {
 		if inodes[i] != e.Inode {
 			former[e] = true
@@ -151,9 +357,12 @@ func (h *JuiceMountHandler) formerNames(dir string, entries ...*metadata.Entry) 
 // file is not there any more.
 func (h *JuiceMountHandler) volumeEntry(name string, fi os.FileInfo) *metadata.Entry {
 	e := entryOf(name, fi)
-	if h.formerNames(path.Dir(name), e)[e] {
+	links := linksOf(fi)
+	// Another link can hold a temporary inode: then the inode tells nothing.
+	if (links > 1 && !e.IsDir && h.formerOf(path.Dir(name), []*metadata.Entry{e})[e]) || h.formerNames(path.Dir(name), e)[e] {
 		return nil
 	}
+	h.store.YieldInode(e, links)
 	return e
 }
 
@@ -165,6 +374,7 @@ func (h *JuiceMountHandler) adoptReplacement(row *metadata.Entry, name string, a
 	}
 	e := metadata.MakeEntry(name, false, attr.Size, attr.Mtime, attr.Ino)
 	e.MtimeNsecKnown = true
+	h.store.YieldInode(e, 1)
 	h.store.NotifyContentInvalidated(name, false)
 	var err error
 	if row.Version.IsZero() {
@@ -189,6 +399,13 @@ func statInode(fi os.FileInfo) uint64 {
 	return 0
 }
 
+func linksOf(fi os.FileInfo) uint64 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Nlink)
+	}
+	return 1
+}
+
 // entryOf is the mirror row of a file the volume was asked about. Every stat
 // and listing answers with the row, never with the volume's own FileInfo: that
 // one carries the server's owner and link count, and macOS refuses a "._"
@@ -199,9 +416,7 @@ func entryOf(name string, fi os.FileInfo) *metadata.Entry {
 		inode = metadata.NewSyntheticInode()
 	}
 	e := metadata.MakeEntry(name, fi.IsDir(), fi.Size(), fi.ModTime(), inode)
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		e.Mode = (e.Mode &^ fs.ModeType) | fs.ModeSymlink
-	}
+	e.Mode = fi.Mode() // an executable stays one
 	return e
 }
 
@@ -217,7 +432,7 @@ func (f *cachedFile) successorFile(cause error) (*cachedFile, error) {
 		return nil, errFileReplaced // twice within one READ: the client retries
 	}
 	name := strings.TrimPrefix(f.name, "/")
-	_, lease, err := f.handler.reopenReplaced(name, cause)
+	row, lease, err := f.handler.reopenReplaced(f.inode, name, cause)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			err = errFileReplaced // the retry's lookup reports it gone
@@ -225,7 +440,7 @@ func (f *cachedFile) successorFile(cause error) (*cachedFile, error) {
 		return nil, err
 	}
 	defer lease.Release()
-	opened, err := (&juiceFS{handler: f.handler}).OpenFile(name, os.O_RDONLY, 0)
+	opened, err := (&juiceFS{handler: f.handler}).OpenFile(row.Path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errFileReplaced, err)
 	}
