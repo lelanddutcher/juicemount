@@ -132,7 +132,9 @@ func TestWriteBindingRPCActiveMutationRetriesAndPoisonFails(t *testing.T) {
 		t.Fatalf("first write status=%d err=%v", first.status, first.err)
 	}
 	jfs.handler.testAfterInPlaceMutation = nil
-	if _, err := store.DB().Exec(`CREATE TRIGGER fail_rpc_size BEFORE UPDATE OF size ON entries BEGIN SELECT RAISE(FAIL, 'RPC publication failure'); END`); err != nil {
+	// The second trigger keeps the failed write from being settled.
+	if _, err := store.DB().Exec(`CREATE TRIGGER fail_rpc_size BEFORE UPDATE OF size ON entries BEGIN SELECT RAISE(FAIL, 'RPC publication failure'); END;
+		CREATE TRIGGER fail_rpc_settle BEFORE DELETE ON online_mutations BEGIN SELECT RAISE(FAIL, 'RPC settlement failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

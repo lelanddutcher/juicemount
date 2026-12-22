@@ -1015,17 +1015,12 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 	// A process that died during one CREATE leaves its name reserved. No client
 	// was told that the file exists, and the reservation would refuse every
 	// later row for the name, so it ends here. If the file did reach the
-	// server, the next listing shows it.
+	// server, the next listing shows it. A write that was interrupted in the
+	// same way stays in online_mutations until the server copy can be read
+	// (SettleOnlineMutations). Neither may refuse the volume.
 	if err := retirePreparedCreates(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("retire prepared creates at open: %w", err)
-	}
-	if pending, err := inspectOnlineMutations(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("inspect online mutations at open: %w", err)
-	} else if len(pending) != 0 {
-		db.Close()
-		return nil, &PendingOnlineMutation{Mutations: pending}
 	}
 	if err := initIncarnationSchema(db); err != nil {
 		db.Close()

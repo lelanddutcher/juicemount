@@ -1,8 +1,10 @@
 package metadata
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // requireSetAside runs the start-up check and wants one row held with a
@@ -74,6 +76,36 @@ func TestStartupCheckHoldsOnlyTheRowWithAProblem(t *testing.T) {
 	}
 	if held, err := sp.HeldCompletions(); err != nil || len(held) != 1 || held[0] != ids[3] {
 		t.Fatalf("held completions = %v %v", held, err)
+	}
+}
+
+func TestSettleOnlineMutationTakesTheServerLength(t *testing.T) {
+	s, _ := setAsideStore(t)
+	if err := s.Insert(MakeEntry("reel.mov", false, 100, time.Now(), 91)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(`INSERT INTO online_mutations VALUES('damaged','write','reel.mov','','',0,'','',100,200,0,200)`); err != nil {
+		t.Fatal(err)
+	}
+	if names, err := s.UnsettledOnlineWrites(); err != nil || len(names) != 1 || names[0] != "reel.mov" {
+		t.Fatalf("unsettled = %v %v", names, err)
+	}
+	file := filepath.Join(t.TempDir(), "reel.mov")
+	if err := os.WriteFile(file, make([]byte, 150), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := s.SettleOnlineMutations("reel.mov", fi); err != nil || !settled {
+		t.Fatalf("settle = %v %v", settled, err)
+	}
+	if e := s.LookupByPath("reel.mov"); e.Size != 150 {
+		t.Fatalf("mirror length = %d, want the server's 150", e.Size)
+	}
+	if settled, err := s.SettleOnlineMutations("reel.mov", fi); err != nil || settled {
+		t.Fatalf("second settle = %v %v", settled, err)
 	}
 }
 

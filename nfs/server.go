@@ -87,13 +87,10 @@ func (s *Server) Start() error {
 	if err := s.handler.export.validate(); err != nil {
 		return fmt.Errorf("nfs server: %w", err)
 	}
-	if err := s.store.CheckOnlineMutationRecovery(); err != nil {
-		return fmt.Errorf("nfs server: %w", err)
-	}
 	if s.running.Load() {
 		return nil
 	}
-	// No gate on spool rows here: boot recovery set aside
+	// No gate on spool rows or unfinished writes here: boot recovery set aside
 	// what it could not finish, and a later Start (after a remount) may run
 	// while uploads are active.
 

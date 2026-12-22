@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -274,6 +275,63 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 	return nil
 }
 
+// beginMutation starts the journal row of one write. A row that an earlier
+// write left (a crash, or a failure while the link was down) is settled first:
+// this call owns the name, so that row belongs to no write in progress.
+func (f *writeFile) beginMutation(expected metadata.MirrorToken, m metadata.OnlineMutation) (metadata.OnlineMutation, error) {
+	begun, err := f.handler.store.BeginOnlineMutation(expected, m)
+	if !errors.Is(err, metadata.ErrMirrorConflict) {
+		return begun, err
+	}
+	if settled, settleErr := f.settleMutations(); settleErr != nil || !settled {
+		return begun, err
+	}
+	if expected, err = f.validateBinding(); err != nil {
+		return metadata.OnlineMutation{}, err
+	}
+	return f.handler.store.BeginOnlineMutation(expected, m)
+}
+
+// settleMutations ends the journal rows of this name with what the open file
+// shows, after proving that the descriptor is still the file at that name.
+func (f *writeFile) settleMutations() (bool, error) {
+	if _, _, _, err := f.mutationIdentity(); err != nil {
+		return false, err
+	}
+	info, err := f.File.Stat()
+	if err != nil {
+		return false, err
+	}
+	if current, err := os.Lstat(f.fusePath); err != nil {
+		return false, err
+	} else if !os.SameFile(info, current) {
+		return false, metadata.ErrMirrorConflict
+	}
+	return f.handler.store.SettleOnlineMutations(f.name, info)
+}
+
+// settleFailedMutation runs when a write or truncate returns. After a failure
+// the client has its error and sends the change again, so the name must stay
+// usable: the journal row ends with the length the server shows now. When that
+// is not possible (the server does not answer, another file has the name, the
+// local database refuses), the name stays sealed until the drainer settles it
+// (settleOnlineWrites), not until the next start.
+func (f *writeFile) settleFailedMutation(op *namespaceOperation) {
+	if !op.poison {
+		return
+	}
+	if _, err := f.settleMutations(); err != nil {
+		jmlog.Warn("a failed write is not settled yet; it is checked again when the server answers", "path", f.name, "error", err.Error())
+		op.settles = true
+		if s := f.handler.spool.Load(); s != nil {
+			s.signalReady() // the drainer looks at the journal
+		}
+		return
+	}
+	f.handler.invalidateReadCaches(f.name)
+	op.poison, op.mutated = false, false
+}
+
 func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	if size < 0 {
 		return syscall.EINVAL
@@ -288,7 +346,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	if err != nil {
 		return err
 	}
-	m, err := f.handler.store.BeginOnlineMutation(expected, metadata.OnlineMutation{
+	m, err := f.beginMutation(expected, metadata.OnlineMutation{
 		Kind: "truncate", Path: f.name, BackingIdentity: backing, MountGeneration: mount,
 		OldEOF: oldEOF, TargetEOF: size,
 	})
@@ -297,6 +355,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	}
 	op.blockReads()
 	op.poison = true
+	defer f.settleFailedMutation(op)
 	if hook := f.handler.testBeforeInPlaceMutation; hook != nil {
 		if err := hook(f.name, "truncate"); err != nil {
 			return err
@@ -368,7 +427,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if off > int64(^uint64(0)>>1)-int64(len(p)) {
 		return 0, syscall.EINVAL
 	}
-	m, err := f.handler.store.BeginOnlineMutation(expected, metadata.OnlineMutation{
+	m, err := f.beginMutation(expected, metadata.OnlineMutation{
 		Kind: "write", Path: f.name, BackingIdentity: backing, MountGeneration: mount,
 		OldEOF: oldEOF, TargetEOF: max(oldEOF, off+int64(len(p))),
 		WriteOffset: off, WriteLength: int64(len(p)),
@@ -378,6 +437,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	}
 	op.blockReads()
 	op.poison = true
+	defer f.settleFailedMutation(op)
 	if hook := f.handler.testBeforeInPlaceMutation; hook != nil {
 		if err := hook(f.name, "write"); err != nil {
 			return 0, err
@@ -407,7 +467,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 		return n, err
 	}
 	if err = f.handler.syncOnlineMutation(f.File); err != nil {
-		return n, err
+		return n, f.handler.classifyBlipError(err)
 	}
 	to := time.Now()
 	if err = f.verifyMutation(m); err != nil {

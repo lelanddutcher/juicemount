@@ -770,6 +770,7 @@ func (d *Drainer) dispatchLoop() {
 	identityParked := false
 	symlinkCheckNeeded := true
 	dirsRemaining := false
+	unsettled := false
 	var nextSymlinkAttempt time.Time
 	for {
 		// When offline, poll at a tighter cadence than pollFallback so we
@@ -778,7 +779,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -844,7 +845,7 @@ func (d *Drainer) dispatchLoop() {
 				log.Printf("drainer: reconnect requeued %d failed spool row(s)", n)
 			}
 		}
-		d.finishHeldWork(rt)
+		unsettled = d.finishHeldWork(rt)
 		// The initial online wake must also recover symlinks persisted by a
 		// prior process. Only retry while unresolved; busy file-drain wakes
 		// must not issue an unbounded SQLite query for an empty link queue.

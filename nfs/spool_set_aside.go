@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -63,8 +64,8 @@ func (s *SpoolStore) recordAside(file, kept, nfsPath, reason string) error {
 }
 
 // setAsideViews lists what has no spool row: the files recovery kept, as
-// failed entries. It uses the existing fields, so the app shows them with their
-// reason.
+// failed entries, and in-place writes the server has not confirmed, as stalled
+// ones. Both use the existing fields, so the app shows them with their reason.
 func (s *SpoolStore) setAsideViews(resp *SpoolStatusResponse, ageOf func(time.Time) int64) []SpoolEntryView {
 	var views []SpoolEntryView
 	files, err := s.meta.ListSetAsideFiles(SpoolStatusEntryCap)
@@ -82,6 +83,23 @@ func (s *SpoolStore) setAsideViews(resp *SpoolStatusResponse, ageOf func(time.Ti
 		resp.FailedFiles++
 		views = append(views, SpoolEntryView{Path: name, Size: f.Size, DrainState: string(metadata.DrainFailed),
 			LastError: f.Reason, UpdatedAtUnix: f.At.Unix(), AgeSec: ageOf(f.At)})
+	}
+	owner := s.meta.Owner()
+	if owner == nil {
+		return views
+	}
+	names, err := owner.UnsettledOnlineWrites()
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	for _, name := range names {
+		if h := s.conflictHandler; h != nil && errors.Is(h.namespace.servingError(name), errFUSETimeout) {
+			continue // this write is in progress
+		}
+		now := time.Now()
+		resp.StalledFiles++
+		views = append(views, SpoolEntryView{Path: name, DrainState: string(metadata.DrainReady), Stalled: true, UpdatedAtUnix: now.Unix(),
+			LastError: "A change to this file on the server was interrupted. It is checked when the server answers."})
 	}
 	return views
 }
@@ -131,9 +149,11 @@ func (d *Drainer) retryCompletionLater(id int64, cause error) {
 	d.scheduleDelayedWake(delay)
 }
 
-// finishHeldWork finishes the last step of uploads that an earlier attempt or
-// an earlier run left. The dispatcher calls it only while the server answers.
-func (d *Drainer) finishHeldWork(rt drainRoute) {
+// finishHeldWork finishes what an earlier step or an earlier run left: the
+// last step of an upload, and in-place writes whose result is not known. The
+// dispatcher calls it only while the server answers. It reports whether
+// in-place writes are left, so that the dispatcher comes back soon.
+func (d *Drainer) finishHeldWork(rt drainRoute) (unsettled bool) {
 	d.heldOnce.Do(func() { // rows an earlier process left; no worker runs yet
 		ids, err := d.spool.Meta().HeldCompletions()
 		if err != nil {
@@ -170,6 +190,7 @@ func (d *Drainer) finishHeldWork(rt drainRoute) {
 		delete(d.held, id)
 		d.heldMu.Unlock()
 	}
+	return d.settleOnlineWrites(rt)
 }
 
 // finishHeldCompletion decides by the row's durable state. again asks for a
@@ -264,4 +285,48 @@ func (d *Drainer) repeatDrainEffects(rt drainRoute, item metadata.DrainCommitIte
 		return nil
 	}
 	return d.onDrainEffects(item, result, f, nil)
+}
+
+// settleOnlineWrites ends the journal rows of in-place writes that failed or
+// whose process died (metadata.SettleOnlineMutations). It reports whether any
+// is left.
+func (d *Drainer) settleOnlineWrites(rt drainRoute) (left bool) {
+	owner := d.spool.Meta().Owner()
+	if owner == nil || d.onDrainAdmission == nil {
+		return false
+	}
+	names, err := owner.UnsettledOnlineWrites()
+	if err != nil {
+		log.Printf("drainer: list unsettled writes: %v", err)
+		return true
+	}
+	for _, name := range names {
+		var op *namespaceOperation
+		if d.ns != nil {
+			op = d.ns.namespace.reclaim(name)
+		}
+		if op == nil {
+			op = d.onDrainAdmission(name)
+		}
+		if op == nil {
+			left = true // a write is in progress; the row may be its own
+			continue
+		}
+		fi, err := d.nsStat(rt, filepath.Join(d.fuseRoot, name), true)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			_, err = owner.SettleOnlineMutations(name, fi)
+		}
+		if err == nil && d.ns != nil {
+			d.ns.invalidateReadCaches(name)
+		}
+		op.poison = err != nil && op.settles
+		op.finish(nil)
+		if err != nil {
+			log.Printf("drainer: write to %s stays unsettled: %v", name, err)
+			left = true
+			continue
+		}
+		jmlog.Info("an interrupted write is settled; the server's copy is used", "path", name)
+	}
+	return left
 }

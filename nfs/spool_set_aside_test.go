@@ -282,3 +282,67 @@ func TestLandedReplaceDoesNotConflictWithItself(t *testing.T) {
 	next, spool2, d2 := relaunch(t, jfs, spool, filepath.Dir(dest))
 	requireUploaded(t, next, spool2, d2, filepath.Dir(dest), "edit.prproj", body)
 }
+
+// An in-place write whose result this Mac could not record seals its file
+// only until the drainer has read the server's file.
+func TestDrainerSettlesFailedInPlaceWrite(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	d.ns = jfs.handler
+	store := jfs.handler.store
+	seedFile(t, jfs, store, root, "reel.mov", patternedPayload(4096, 7))
+	seedFile(t, jfs, store, root, "taken.mov", patternedPayload(4096, 8))
+	// reel.mov: the local database refuses the new length.
+	if _, err := store.DB().Exec(`CREATE TRIGGER no_size BEFORE UPDATE OF size ON entries BEGIN SELECT RAISE(ABORT,'database or disk is full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string) error {
+		f, err := jfs.OpenFile(name, os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return f.Truncate(1024)
+	}
+	if err := write("reel.mov"); err == nil {
+		t.Fatal("the failed write was acknowledged")
+	}
+	// taken.mov: a teammate's file takes the name during the write.
+	jfs.handler.testAfterInPlaceMutation = func(string, string) {
+		p := filepath.Join(root, "taken.mov")
+		if err := os.WriteFile(p+".new", patternedPayload(9000, 1), 0o644); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(p+".new", p); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := write("taken.mov"); err == nil {
+		t.Fatal("a write to a replaced file was acknowledged")
+	}
+	jfs.handler.testAfterInPlaceMutation = nil
+	for _, name := range []string{"reel.mov", "taken.mov"} {
+		if _, err := jfs.Stat(name); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("%s before it is settled = %v, want EIO", name, err)
+		}
+	}
+	if status := spoolStatus(t, spool); status.StalledFiles != 2 || len(status.Entries) != 2 || status.Entries[0].LastError == "" {
+		t.Fatalf("status does not show the unsettled writes: %+v", status)
+	}
+	if !d.finishHeldWork(d.nsRoute()) {
+		t.Fatal("the write was settled without the database")
+	}
+	if _, err := store.DB().Exec(`DROP TRIGGER no_size`); err != nil {
+		t.Fatal(err)
+	}
+	if d.finishHeldWork(d.nsRoute()) {
+		t.Fatal("writes stay unsettled")
+	}
+	for name, size := range map[string]int64{"reel.mov": 1024, "taken.mov": 9000} {
+		if fi, err := jfs.Stat(name); err != nil || fi.Size() != size {
+			t.Fatalf("%s = (%v, %v), want the server's %d bytes", name, fi, err, size)
+		}
+	}
+	if err := write("reel.mov"); err != nil {
+		t.Fatalf("the next write was refused: %v", err)
+	}
+}
