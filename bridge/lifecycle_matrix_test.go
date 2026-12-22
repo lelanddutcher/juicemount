@@ -15,6 +15,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"github.com/lelanddutcher/juicemount/internal/nfscustody"
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
 	"github.com/lelanddutcher/juicemount/internal/version"
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -34,6 +35,8 @@ type simMac struct {
 	generation    int
 	owner         *simOwner
 	declinePrompt bool
+	folderGone    bool // the mount folder needs an administrator
+	prompts       int
 }
 
 type simOwner struct {
@@ -48,6 +51,7 @@ type simController struct {
 	creator mountbroker.Creator
 	spec    mountbroker.Spec
 	record  *mountbroker.Record
+	asks    bool
 }
 
 func (c *simController) Path() string                { return c.spec.MountPath }
@@ -56,9 +60,16 @@ func (c *simController) Active() bool                { return c.record != nil }
 func (c *simController) Start(ctx context.Context) error {
 	result := c.creator.CreateBound(ctx, c.spec, func(r mountbroker.Record) error {
 		c.record = &r
+		if c.mac.folderGone && !c.asks {
+			return fmt.Errorf("mount folder: %w", nfscustody.ErrNeedsAdministrator)
+		}
+		if c.mac.folderGone {
+			c.mac.prompts++
+		}
 		if c.mac.declinePrompt {
 			return errors.New("JuiceMount needs an administrator")
 		}
+		c.mac.folderGone = false
 		c.mac.generation++
 		c.mac.mounts = append(c.mac.mounts, mounttable.MountEntry{Path: c.spec.MountPath, Source: c.spec.Source, Type: "nfs", FSID: [2]int32{int32(c.mac.generation), 9}})
 		return nil
@@ -126,8 +137,10 @@ func newSimMac(t *testing.T) *simMac {
 		startServingEngine, startRecoveryEngine, shutdownOwnerSocketPath = oldEngine, oldRecovery, oldSocket
 		inspectRecoveryOwner, selectedOwnerAbandoned = oldInspect, oldAbandoned
 		servingRecoveryDone.Store(nil)
+		m.newProcess()
 	})
 	setRecoveryStatus("not-observed")
+	m.newProcess()
 	loginSession = func() string { return fmt.Sprintf("boot-%d/%d", m.boot, m.login) }
 	observeOwnedNFS = func(context.Context) (mounttable.Snapshot, error) {
 		return mounttable.Snapshot{Version: 1, BootID: fmt.Sprintf("boot-%d", m.boot), Entries: append([]mounttable.MountEntry{}, m.mounts...)}, nil
@@ -135,8 +148,8 @@ func newSimMac(t *testing.T) *simMac {
 	newNFSMountCreator = func() (mountbroker.Creator, error) {
 		return mountbroker.Creator{Directory: journal, Observe: observeOwnedNFS}, nil
 	}
-	newNFSController = func(c mountbroker.Creator, s mountbroker.Spec, _ string, _ bool) (nfsMountController, error) {
-		return &simController{mac: m, creator: c, spec: s}, nil
+	newNFSController = func(c mountbroker.Creator, s mountbroker.Spec, _ string, interactive bool) (nfsMountController, error) {
+		return &simController{mac: m, creator: c, spec: s, asks: interactive}, nil
 	}
 	// The root helper ejects a dead service's volume; its proof retires the row.
 	retireOrphanNFS = func(ctx context.Context, path string) (bool, error) {
@@ -222,7 +235,11 @@ func (m *simMac) engine(raw string, recovery *servingDesiredRecord) string {
 	globalOwner = &ownerFacade{intent: intent, client: &volumeOwnerClient{path: filepath.Join(m.base, "o.sock"), instance: intent.Instance, digest: intent.ConfigDigest, root: intent.Root}}
 	globalMountFlights, globalWantMountPoint = newNFSMountFlights(), cfg.MountPoint
 	globalMu.Unlock()
-	_ = m.mountNow() // like the real Start, a failed mount does not fail it
+	flights := globalMountFlights
+	if flights.begin() { // like the real Start, a failed mount does not fail it
+		_ = mountAtStart(servingStartUnattended(recovery), srv.Addr(), srv.ExportPath(), cfg.MountPoint)
+		flights.end()
+	}
 	if err := confirmServingDesired(revision); err != nil {
 		return fail(err)
 	}
@@ -359,6 +376,18 @@ func (m *simMac) start() string {
 		return "mounted"
 	}
 	return m.call("start").Text
+}
+
+// newProcess: a fresh service process has not seen the app yet.
+func (m *simMac) newProcess() {
+	servingAppOpen.Store(false)
+	mountWaitsForApp.Store(false)
+}
+
+// settled waits for a mount that the app's arrival started.
+func (m *simMac) settled() {
+	m.t.Helper()
+	appMounts.Wait()
 }
 
 func (m *simMac) reboot() {

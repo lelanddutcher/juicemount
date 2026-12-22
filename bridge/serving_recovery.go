@@ -20,6 +20,9 @@ var inspectRecoveryOwner = inspectSelectedOwner
 var startRecoveryEngine = startServingRecoverySerialized
 
 func recoveryStatus() string {
+	if mountWaitsForApp.Load() {
+		return recoveryWaitsForApp
+	}
 	if value := servingRecoveryStatus.Load(); value != nil {
 		return value.(string)
 	}

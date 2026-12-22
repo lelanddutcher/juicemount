@@ -102,6 +102,7 @@ func servingComesBack(r servingDesiredRecord, reason stopReason) bool {
 // whose volume the user had already stopped does not turn that Stop into a
 // Quit. The caller holds globalLifecycleMu.
 func recordServingStop(reason stopReason) (uint64, error) {
+	mountWaitsForApp.Store(false)
 	if !servingProcessMode.Load() {
 		return 0, nil
 	}
@@ -394,6 +395,8 @@ func resumeStoppedServing(ctx context.Context, revision uint64) {
 		return
 	}
 	setRecoveryStatus("resuming")
+	servingResuming = true
+	defer func() { servingResuming = false }()
 	status := startServingEngine(string(data), func() string {
 		input := C.CString(string(data))
 		defer C.free(unsafe.Pointer(input))

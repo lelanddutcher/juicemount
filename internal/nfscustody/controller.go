@@ -399,6 +399,9 @@ func (c *Controller) startCommand(rec mountbroker.Record) error {
 	g, err := openOwnedTarget(c.spec.MountPath)
 	if err != nil {
 		if !c.interactive {
+			if directVolumesLeaf(c.spec.MountPath) {
+				return fmt.Errorf("%w: %w", ErrNeedsAdministrator, err)
+			}
 			return err
 		}
 		if err := c.provision(rec); err != nil {
