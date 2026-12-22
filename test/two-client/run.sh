@@ -4,12 +4,14 @@
 #
 #   run.sh                build, run every operation 10 times per kind of
 #                         client, rename a folder of 10,000 files, restart
-#                         client B and compare again, clean up
+#                         client B and compare again, kill B while it applies
+#                         such a rename and compare again, clean up
 #   TC_N=100 TC_BIG=0     more cases, no large folder
 #   TC_JM5=/path/to/jm5   test another build of the server (a before/after)
 #   TC_ONLY=rename      one operation (see main.go)
 #   TC_WORKERS=16         cases at the same time
 #   TC_ENV="JM_X=1"       extra settings for both servers
+#   TC_KILL=0             no kill
 #   TC_KEEP=1             leave the containers up
 #   TC_OUT=DIR            keep results.jsonl and both servers' logs there
 #
@@ -35,7 +37,7 @@ clients() { docker exec "$NAME" "$@"; }
 
 cleanup() {
   mkdir -p "$OUT"
-  for c in a b; do docker exec "$NAME" sh -c "cat /var/jm/$c/jm5-before.log /var/jm/$c/jm5.log 2>/dev/null" > "$OUT/jm5-$c.log" 2>/dev/null || true; done
+  for c in a b; do docker exec "$NAME" sh -c "cat /var/jm/$c/jm5-before.log /var/jm/$c/jm5-killed.log /var/jm/$c/jm5.log 2>/dev/null" > "$OUT/jm5-$c.log" 2>/dev/null || true; done
   [ "${TC_KEEP:-0}" = 1 ] && { log "left running: $NAME (work folder $WORK)"; return; }
   docker exec "$NAME" sh -c 'pkill jm5; umount -l /mnt/a /mnt/b' >/dev/null 2>&1 || true
   docker rm -f -v "$NAME" "$NAME-redis" "$NAME-silo" >/dev/null 2>&1 || true
@@ -101,5 +103,17 @@ clients sh -c 'p=$(cat /var/jm/b/pid); kill "$p"; for i in $(seq 100); do kill -
   || die "client B did not stop"
 B="$(start b 22049)"
 clients /bin2/two-client check -b 127.0.0.1:22049 -b-export "$B" -state /var/jm/state.json | tee -a "$OUT/results.jsonl" || ok=1
+# A kill, not a stop, while B applies the rename of a large folder.
+if [ "${TC_KILL:-1}" = 1 ] && [ "${TC_BIG:-10000}" != 0 ]; then
+  clients /bin2/two-client kill -a 127.0.0.1:21049 -a-export "$A" -a-mount /mnt/a -b 127.0.0.1:22049 -b-export "$B" \
+    -big "${TC_BIG:-10000}" -pid /var/jm/b/pid -state /var/jm/kill.json || die "the kill during a folder rename was not set up"
+  if clients grep -q 'folder rename by another client applied.*kill/seq_v2' /var/jm/b/jm5.log; then
+    log "the rename had ended before the kill: this run says nothing about it"; ok=1
+  fi
+  clients cp /var/jm/b/jm5.log /var/jm/b/jm5-killed.log
+  B="$(start b 22049)"
+  clients /bin2/two-client check -b 127.0.0.1:22049 -b-export "$B" -state /var/jm/kill.json -within 60s \
+    | sed 's/after-restart/after-kill/' | tee -a "$OUT/results.jsonl" || ok=1
+fi
 log "checked in $(($(date +%s) - began)) s: $([ "$ok" = 0 ] && echo PASS || echo FAIL)"
 exit "$ok"

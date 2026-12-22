@@ -9,10 +9,14 @@
 //
 //	two-client run   -a ADDR -a-export X -a-mount DIR -b ADDR -b-export X ...
 //	two-client check -b ADDR -b-export X -state FILE   (after a restart of B)
+//	two-client kill  ... -pid FILE   (kills B's server while it moves a folder)
 //
 // A case is right once B's listing, lookup, size and bytes all match the
 // volume. The probe holds B's old handles the whole time and uses them on
-// every poll, as an open application does.
+// every poll, as an open application does. It does the same on A, for a file
+// that was not deleted. Every status but OK and "retry later" that such a
+// handle gets is an error, ESTALE and "no such file" included, and so is every
+// change that A's own server refuses.
 package main
 
 import (
@@ -26,9 +30,11 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
@@ -40,16 +46,38 @@ const (
 	statusIO      = 5
 	statusStale   = 70
 	statusJukebox = 10008
+	statusNoEnt   = 2
 	giveUp        = 20 * time.Second // a case later than -bound is late; past this it is wrong
 )
 
 var (
-	ioErrors atomic.Int64 // hard errors an application would see on B
+	ioErrors atomic.Int64 // hard errors an application would see
 	oldBytes atomic.Int64 // the former file's bytes where the new one was already shown
-	jukebox  atomic.Int64 // retries B asked for
-	refused  atomic.Int64 // changes A's own server refused; they were made again
+	jukebox  atomic.Int64 // retries a server asked for
 	firstBad sync.Map     // kind -> first example
+
+	mountA string // A's juicefs mount: the volume's own word
+
+	countMu sync.Mutex
+	counts  = map[string]map[string]int{} // kind -> "A GETATTR status 70" -> how often
 )
+
+// count notes an error of one kind: "live_file_errors" for a request on a file
+// that exists, "refused_by_a" for a change A's own server refused. The changes
+// are made again, so that B still has something to show.
+func count(kind, op, name string, err error) {
+	what := fmt.Sprintf("%s status %d", op, statusOf(err))
+	if statusOf(err) == 0 {
+		what = op
+	}
+	countMu.Lock()
+	if counts[kind] == nil {
+		counts[kind] = map[string]int{}
+	}
+	counts[kind][what]++
+	countMu.Unlock()
+	note(kind, "%s %s: %v at %s", op, name, err, time.Now().UTC().Format("15:04:05.000"))
+}
 
 func note(kind, format string, args ...any) {
 	firstBad.LoadOrStore(kind, fmt.Sprintf(format, args...))
@@ -60,6 +88,10 @@ type client struct {
 	v    *nfsc.Target
 	auth rpc.Auth
 	b    bool // the reading side: its hard errors count
+	side string
+	app  *client // a second connection, for the application that has files open
+	peer *client // on B: A's connection, and the handles A holds in this case
+	held []held
 }
 
 func dial(addr, export string, b bool) (*client, error) {
@@ -75,7 +107,7 @@ func dial(addr, export string, b bool) (*client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mount %s: %w", addr, err)
 	}
-	return &client{v: v, auth: auth, b: b}, nil
+	return &client{v: v, auth: auth, b: b, side: map[bool]string{false: "A", true: "B"}[b]}, nil
 }
 
 type statusError uint32
@@ -90,6 +122,8 @@ func statusOf(err error) uint32 {
 		return uint32(s)
 	case errors.As(err, &e):
 		return e.ErrorNum
+	case errors.Is(err, os.ErrNotExist):
+		return statusNoEnt
 	case errors.Is(err, os.ErrInvalid): // the client library's name for JUKEBOX
 		return statusJukebox
 	}
@@ -203,6 +237,7 @@ type writer interface {
 	rename(from, to string) error
 	remove(name string) error
 	mkdir(name string) error
+	link(from, to string) error
 }
 
 type plain struct{ root string }
@@ -214,7 +249,10 @@ func (p plain) rename(a, b string) error {
 	return os.Rename(filepath.Join(p.root, a), filepath.Join(p.root, b))
 }
 func (p plain) remove(n string) error { return os.Remove(filepath.Join(p.root, n)) }
-func (p plain) mkdir(n string) error  { return os.MkdirAll(filepath.Join(p.root, n), 0o777) }
+func (p plain) link(a, b string) error {
+	return os.Link(filepath.Join(p.root, a), filepath.Join(p.root, b))
+}
+func (p plain) mkdir(n string) error { return os.MkdirAll(filepath.Join(p.root, n), 0o777) }
 
 type viaNFS struct {
 	c    *client
@@ -222,6 +260,19 @@ type viaNFS struct {
 	// setup writes the first state. Every fourth case makes it through A's
 	// server too, so the change meets files A saved itself a moment ago.
 	setup writer
+}
+
+// link has no NFS form here: the volume gets it, as from a Linux machine.
+func (w viaNFS) link(a, b string) error {
+	if err := (plain{w.root}).link(a, b); err != nil {
+		return err
+	}
+	for end := time.Now().Add(giveUp); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if _, _, err := w.c.v.Lookup(b); err == nil {
+			break
+		}
+	}
+	return nil
 }
 
 func retry(op func() error) error {
@@ -248,8 +299,7 @@ func (w viaNFS) write(name string, data []byte) error {
 	}
 	err := save()
 	for try := 0; err != nil && try < 5; try++ {
-		refused.Add(1)
-		note("refused_change", "save %s: %v", name, err)
+		count("refused_by_a", "save", name, err)
 		time.Sleep(200 * time.Millisecond)
 		err = save()
 	}
@@ -269,8 +319,9 @@ func (w viaNFS) write(name string, data []byte) error {
 func (w viaNFS) change(name string, op func() error, done func() bool) error {
 	err := retry(op)
 	for try := 0; err != nil && !done() && try < 40; try++ {
-		refused.Add(1)
-		note("refused_change", "%s: %v", name, err)
+		if kind, file, _ := strings.Cut(name, " "); statusOf(err) != statusJukebox { // that is a wait: see a_took_s
+			count("refused_by_a", kind, file, err)
+		}
 		time.Sleep(50 * time.Millisecond)
 		err = retry(op)
 	}
@@ -311,6 +362,9 @@ type held struct {
 	name string
 	fh   []byte
 	old  []byte // bytes that must not come back once the new state was seen
+	live bool   // the file lives on under this handle: every request must work
+
+	since time.Time // "retry later" since then
 }
 
 // right compares B with want once.
@@ -345,6 +399,10 @@ func right(b *client, want tree, gone []string) string {
 				return fmt.Sprintf("%s has %d bytes, want %d", full, size, len(data))
 			}
 			bytesGot, shown, err := b.read(fh, full)
+			if err != nil && slices.Contains([]uint32{statusStale, statusNoEnt}, statusOf(err)) {
+				// The lookup a moment ago returned this handle.
+				count("live_file_errors", b.side+" READ after LOOKUP", full, err)
+			}
 			if err != nil {
 				return fmt.Sprintf("read %s: %v", full, err)
 			}
@@ -353,7 +411,7 @@ func right(b *client, want tree, gone []string) string {
 					oldBytes.Add(1)
 					note("old_bytes", "%s: the reply carries the new size and the old bytes", full)
 				}
-				return fmt.Sprintf("%s has the wrong bytes", full)
+				return fmt.Sprintf("%s has the wrong bytes: %d of %d, the first are %.60q", full, len(bytesGot), len(data), bytesGot)
 			}
 		}
 	}
@@ -368,14 +426,22 @@ func right(b *client, want tree, gone []string) string {
 }
 
 // useHeld does what an application with the file open does. seen: B already
-// showed the new state, so the former file's bytes are wrong from now on.
-func useHeld(b *client, hs []held, seen bool) {
-	for _, h := range hs {
+// showed the new state, so the former file's bytes are wrong from now on. An
+// answer "retry later" is fine for as long as a case may take.
+func useHeld(b *client, hs []held, seen bool, bound time.Duration) {
+	for i := range hs {
+		h := &hs[i]
 		if _, err := b.v.GetAttr(h.fh); err != nil {
 			_ = b.judge("GETATTR", h.name, err)
+			h.failed(b.side+" GETATTR", err, bound)
 			continue
 		}
-		got, _, err := b.read(h.fh, h.name)
+		got, _, err := b.readOnce(h.fh, h.name)
+		if err != nil {
+			h.failed(b.side+" READ", err, bound)
+			continue
+		}
+		h.since = time.Time{}
 		if err == nil && seen && h.old != nil && bytes.Equal(got, h.old) {
 			oldBytes.Add(1)
 			note("old_bytes", "%s: the old handle still reads the old file", h.name)
@@ -383,11 +449,45 @@ func useHeld(b *client, hs []held, seen bool) {
 	}
 }
 
+func (h *held) failed(op string, err error, bound time.Duration) {
+	switch {
+	case !h.live:
+	case statusOf(err) != statusJukebox:
+		count("live_file_errors", op, h.name, err)
+	case h.since.IsZero():
+		h.since = time.Now()
+	case time.Since(h.since) > bound:
+		count("live_file_errors", op+" still not served after "+bound.String(), h.name, err)
+		h.since = time.Now()
+	}
+}
+
 // await polls B until it is right, and then makes sure it stays right.
-func await(b *client, want tree, gone []string, hs []held) (time.Duration, string) {
+func await(a, b *client, want tree, gone []string, hs, as []held, bound time.Duration) (time.Duration, string) {
 	start := time.Now()
+	var seen atomic.Bool
+	stop := make(chan struct{})
+	var apps sync.WaitGroup
+	for _, app := range []struct {
+		c  *client
+		hs []held
+	}{{b.app, hs}, {a.app, as}} {
+		apps.Add(1)
+		go func() {
+			defer apps.Done()
+			for {
+				useHeld(app.c, app.hs, seen.Load() && app.c.b, bound)
+				select {
+				case <-stop:
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+		}()
+	}
+	defer apps.Wait()
+	defer close(stop)
 	for {
-		useHeld(b, hs, false)
 		why := right(b, want, gone)
 		if why == "" {
 			break
@@ -398,9 +498,9 @@ func await(b *client, want tree, gone []string, hs []held) (time.Duration, strin
 		time.Sleep(20 * time.Millisecond)
 	}
 	took := time.Since(start)
-	for range 3 {
+	seen.Store(true)
+	for range 5 {
 		time.Sleep(150 * time.Millisecond)
-		useHeld(b, hs, true)
 		if why := right(b, want, gone); why != "" {
 			return -1, "right at first, then: " + why
 		}
@@ -414,11 +514,11 @@ func (c *client) hold(name string, old []byte) (held, error) {
 		if err == nil {
 			got, _, err := c.read(fh, name)
 			if old == nil || (err == nil && bytes.Equal(got, old)) {
-				return held{name, fh, old}, nil
+				return held{name: name, fh: fh, old: old}, nil
 			}
 		}
 		if time.Now().After(end) {
-			return held{}, fmt.Errorf("setup: B never showed %s", name)
+			return held{}, fmt.Errorf("setup: %s never showed %s", c.side, name)
 		}
 	}
 }
@@ -463,14 +563,88 @@ func begin(w writer, b *client, dir string, folders []string, files map[string]i
 			return nil, err
 		}
 		hs = append(hs, h)
+		if h, err = b.peer.hold(path.Join(dir, f), body(path.Join(dir, f), 1)); err != nil {
+			return nil, err
+		}
+		b.peer.held = append(b.peer.held, h)
 	}
 	return hs, nil
+}
+
+// saveDuringRename: an application on B saves over Day1/a.mov, and A renames
+// Day1 while the save is not finished. B shows its own save at every moment.
+// The save lands in Day1, which the upload makes again; the renamed folder has
+// the former version.
+func saveDuringRename(w writer, b *client, dir string) (tree, []string, []held, error) {
+	hs, err := begin(w, b, dir, []string{"Day1"}, map[string]int{"Day1/a.mov": 1, "Day1/b.mov": 1})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	name := dir + "/Day1/a.mov"
+	next := body(name, 40)
+	if err := retry(func() error { _, err := b.v.Create(name, 0o644); return err }); err != nil {
+		return nil, nil, nil, fmt.Errorf("save on B: %w", err)
+	}
+	var f *nfsc.File
+	if err := retry(func() (err error) { f, err = b.v.OpenFile(name, 0o644); return err }); err != nil {
+		return nil, nil, nil, fmt.Errorf("save on B: %w", err)
+	}
+	_, fh, err := b.lookup(name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	const parts = 20
+	size := len(next) / parts
+	for i := range parts {
+		part := next[i*size:]
+		if i < parts-1 {
+			part = part[:size]
+		}
+		if err := retry(func() error { _, err := f.Write(part); return err }); err != nil {
+			count("live_file_errors", "B WRITE", name, err)
+			return nil, nil, nil, fmt.Errorf("save on B: %w", err)
+		}
+		if i == 2 {
+			if err := w.rename(dir+"/Day1", dir+"/Day1_selects"); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		written := next[:i*size+len(part)]
+		if got, err := b.list(dir + "/Day1"); err != nil || got["a.mov"] != uint64(len(written)) {
+			_, listed := got["a.mov"]
+			count("hidden_saves", fmt.Sprintf("listing (listed %v, right size %v, error %v)", listed, got["a.mov"] == uint64(len(written)), err), name, errors.New("after "+strconv.Itoa(i+1)+" parts"))
+		}
+		if got, _, err := b.read(fh, name); err != nil || !bytes.Equal(got, written[:min(len(written), 64<<10)]) {
+			count("hidden_saves", "read by the open handle", name, fmt.Errorf("%d bytes (%v)", len(got), err))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := retry(f.Close); err != nil {
+		return nil, nil, nil, fmt.Errorf("save on B: %w", err)
+	}
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if got, err := os.ReadFile(filepath.Join(mountA, name)); err == nil && bytes.Equal(got, next) {
+			break
+		}
+		if time.Now().After(end) {
+			return nil, nil, nil, fmt.Errorf("%s: the upload did not finish", name)
+		}
+	}
+	var others []held
+	for _, h := range hs { // a.mov's handle is the save's now
+		if h.name != name {
+			others = append(others, h)
+		}
+	}
+	b.peer.held = nil // on A, the save replaced nothing: a.mov moved with the folder
+	return tree{dir: {"Day1": nil, "Day1_selects": nil}, dir + "/Day1": {"a.mov": next},
+		dir + "/Day1_selects": {"a.mov": body(name, 1), "b.mov": body(dir+"/Day1/b.mov", 1)}}, nil, keepBytes(others), nil
 }
 
 func keepBytes(hs []held) []held { // the file lives on under its handle
 	out := slices.Clone(hs)
 	for i := range out {
-		out[i].old = nil
+		out[i].old, out[i].live = nil, true
 	}
 	return out
 }
@@ -512,6 +686,33 @@ var operations = []operation{
 		}
 		return tree{dir: {"final.mov": next}}, nil, hs, err
 	}},
+	// "Save a version aside, then save anew": the old file lives on under the
+	// new name, and a new file takes the old one.
+	{"version-aside", func(w writer, b *client, dir string) (tree, []string, []held, error) {
+		hs, err := begin(w, b, dir, nil, map[string]int{"cut.prproj": 1})
+		next := body(dir+"/cut.prproj", 2)
+		if err == nil {
+			err = w.rename(dir+"/cut.prproj", dir+"/cut_v1.prproj")
+		}
+		if err == nil {
+			err = w.write(dir+"/cut.prproj", next)
+		}
+		return tree{dir: {"cut_v1.prproj": body(dir+"/cut.prproj", 1), "cut.prproj": next}}, nil, keepBytes(hs), err
+	}},
+	// B has a save of its own on the way when A renames the folder.
+	{"save-during-rename", saveDuringRename},
+	// A file with two links, of which one is renamed.
+	{"hard-link", func(w writer, b *client, dir string) (tree, []string, []held, error) {
+		hs, err := begin(w, b, dir, []string{"in", "out"}, map[string]int{"in/take.mov": 1})
+		if err == nil {
+			err = w.link(dir+"/in/take.mov", dir+"/out/best.mov")
+		}
+		if err == nil {
+			err = w.rename(dir+"/in/take.mov", dir+"/in/take1.mov")
+		}
+		data := body(dir+"/in/take.mov", 1)
+		return tree{dir + "/in": {"take1.mov": data}, dir + "/out": {"best.mov": data}}, []string{dir + "/in/take.mov"}, keepBytes(hs), err
+	}},
 	{"folder-rename", func(w writer, b *client, dir string) (tree, []string, []held, error) {
 		hs, err := begin(w, b, dir, []string{"Day1", "Day1/sub"}, map[string]int{"Day1/a.mov": 1, "Day1/b.mov": 1, "Day1/sub/c.mov": 1})
 		if err == nil {
@@ -545,7 +746,7 @@ type row struct {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: two-client run|check [flags]")
+		fmt.Fprintln(os.Stderr, "usage: two-client run|check|kill [flags]")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
@@ -560,6 +761,8 @@ func main() {
 	big := fs.Int("big", 10000, "files in the large folder (0: skip it)")
 	bound := fs.Duration("bound", 5*time.Second, "B must be right within this")
 	state := fs.String("state", "/tmp/two-client.json", "where run keeps the final state for check")
+	within := fs.Duration("within", 3*time.Second, "check: B must be right this soon after its start")
+	pidFile := fs.String("pid", "", "kill: the file with the process number of B's server")
 	_ = fs.Parse(os.Args[2:])
 	if *only != "" {
 		operations = slices.DeleteFunc(operations, func(o operation) bool { return o.name != *only })
@@ -570,7 +773,9 @@ func main() {
 	case "run":
 		ok, err = run(*aAddr, *aExport, *aMount, *bAddr, *bExport, *n, *workers, *big, *bound, *state)
 	case "check":
-		ok, err = check(*bAddr, *bExport, *state)
+		ok, err = check(*bAddr, *bExport, *state, *within)
+	case "kill":
+		ok, err = killDuringMove(*aAddr, *aExport, *aMount, *bAddr, *bExport, *pidFile, *big, *state)
 	default:
 		err = fmt.Errorf("unknown step %q", os.Args[1])
 	}
@@ -594,6 +799,8 @@ func run(aAddr, aExport, aMount, bAddr, bExport string, n, workers, big int, bou
 		kind string
 		i    int
 	}
+	mountA = aMount
+	stalls.watch(filepath.Dir(state))
 	var mu sync.Mutex
 	times := map[[2]string][]time.Duration{}
 	why := map[[2]string]string{}
@@ -609,8 +816,17 @@ func run(aAddr, aExport, aMount, bAddr, bExport string, n, workers, big int, bou
 		if err != nil {
 			return false, err
 		}
+		b.peer = a
+		if a.app, err = dial(aAddr, aExport, false); err == nil {
+			b.app, err = dial(bAddr, bExport, true)
+		}
+		if err != nil {
+			return false, err
+		}
 		go func() {
 			for j := range jobs {
+				a.held = nil
+				began := time.Now()
 				var w writer = plain{aMount}
 				if j.kind == "juicemount" {
 					w = viaNFS{a, aMount, []writer{nil, plain{aMount}}[min(j.i%4, 1)]}
@@ -621,7 +837,16 @@ func run(aAddr, aExport, aMount, bAddr, bExport string, n, workers, big int, bou
 				if err != nil {
 					reason = "setup: " + err.Error()
 				} else {
-					took, reason = await(b, want, gone, hs)
+					var as []held
+					if len(hs) > 0 && hs[0].live {
+						as = keepBytes(a.held)
+					}
+					began = time.Now()
+					took, reason = await(a, b, want, gone, hs, as, bound)
+				}
+				if took > bound || took < 0 {
+					fmt.Fprintf(os.Stderr, "%s %s %s %d: %.1f s; the machine stood still: %s\n", time.Now().UTC().Format("15:04:05.000"),
+						j.op.name, j.kind, j.i, time.Since(began).Seconds(), stalls.during(began, time.Now()))
 				}
 				mu.Lock()
 				times[key] = append(times[key], took)
@@ -684,17 +909,22 @@ func run(aAddr, aExport, aMount, bAddr, bExport string, n, workers, big int, bou
 		if err != nil {
 			return false, err
 		}
-		ok = ok && r["right_in_bound"] == true
+		ok = ok && r["right_in_bound"] == true && r["partial_listings"] == 0
 		emit(r)
 	}
-	sum := map[string]any{"io_errors": ioErrors.Load(), "old_bytes": oldBytes.Load(), "retries": jukebox.Load(), "refused_by_a": refused.Load()}
+	sum := map[string]any{"io_errors": ioErrors.Load(), "old_bytes": oldBytes.Load(), "retries": jukebox.Load(),
+		"machine_stalls": stalls.summary()}
+	bad := false
+	for _, kind := range []string{"live_file_errors", "hidden_saves", "refused_by_a"} {
+		sum[kind], bad = counts[kind], bad || len(counts[kind]) > 0
+	}
 	firstBad.Range(func(k, v any) bool { sum["first_"+k.(string)] = v; return true })
 	emit(sum)
 	data, err := json.Marshal(final)
 	if err != nil {
 		return false, err
 	}
-	return ok && ioErrors.Load() == 0 && oldBytes.Load() == 0, os.WriteFile(state, data, 0o644)
+	return ok && !bad && ioErrors.Load() == 0 && oldBytes.Load() == 0, os.WriteFile(state, data, 0o644)
 }
 
 // largeFolder renames a folder of n files as A while A also renames one small
@@ -712,22 +942,8 @@ func largeFolder(aAddr, aExport, aMount, bAddr, bExport string, n int, bound tim
 	if err := p.mkdir("large/seq"); err != nil {
 		return nil, err
 	}
-	var wg sync.WaitGroup
-	var failed atomic.Pointer[error]
-	for w := range 32 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := w; i < n; i += 32 {
-				if err := p.write(fmt.Sprintf("large/seq/frame_%05d.exr", i), []byte("frame")); err != nil {
-					failed.Store(&err)
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	if e := failed.Load(); e != nil {
-		return nil, *e
+	if err := fill(p, "large/seq", n); err != nil {
+		return nil, err
 	}
 	whole := func(dir string) (int, bool) {
 		got, err := b.list(dir)
@@ -761,6 +977,11 @@ func largeFolder(aAddr, aExport, aMount, bAddr, bExport string, n int, bound tim
 	if err := p.mkdir("large/beat"); err != nil {
 		return nil, err
 	}
+	for end := time.Now().Add(bound); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if _, _, err := beatA.lookup("large/beat"); err == nil {
+			break // A shows the other client's folder
+		}
+	}
 	if err := (viaNFS{c: beatA, root: aMount}).write("large/beat/0", []byte("x")); err != nil {
 		return nil, err
 	}
@@ -790,6 +1011,7 @@ func largeFolder(aAddr, aExport, aMount, bAddr, bExport string, n int, bound tim
 		}
 	}()
 	time.Sleep(time.Second)
+	asked := time.Now()
 	if err := (viaNFS{c: a, root: aMount}).rename("large/seq", "large/seq_v2"); err != nil {
 		return nil, err
 	}
@@ -819,12 +1041,12 @@ func largeFolder(aAddr, aExport, aMount, bAddr, bExport string, n int, bound tim
 	}
 	final["large/seq_v2"] = want
 	return map[string]any{"op": "large-folder-rename", "files": n, "right_in_bound": right && took <= bound,
-		"listed": got, "took_s": took.Seconds(), "partial_listings": partial,
+		"listed": got, "a_took_s": start.Sub(asked).Seconds(), "took_s": took.Seconds(), "partial_listings": partial,
 		"other_changes": len(seen), "slowest_other_change_s": slowest.Seconds()}, nil
 }
 
 // check compares B, after its restart, with the state run left.
-func check(addr, export, state string) (bool, error) {
+func check(addr, export, state string, within time.Duration) (bool, error) {
 	data, err := os.ReadFile(state)
 	if err != nil {
 		return false, err
@@ -837,10 +1059,10 @@ func check(addr, export, state string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	wrong, first := 0, ""
+	wrong, first, start := 0, "", time.Now()
 	for dir, files := range final {
 		var why string
-		for end := time.Now().Add(3 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		for end := start.Add(within); ; time.Sleep(50 * time.Millisecond) {
 			why = ""
 			got, err := b.list(dir)
 			if err != nil {
@@ -865,10 +1087,173 @@ func check(addr, export, state string) (bool, error) {
 			}
 		}
 	}
-	r := map[string]any{"op": "after-restart", "folders": len(final), "wrong": wrong, "io_errors": ioErrors.Load()}
+	r := map[string]any{"op": "after-restart", "folders": len(final), "wrong": wrong, "io_errors": ioErrors.Load(),
+		"right_after_s": time.Since(start).Seconds()}
 	if first != "" {
 		r["first_failure"] = first
 	}
 	emit(r)
 	return wrong == 0 && ioErrors.Load() == 0, nil
+}
+
+// stallLog records when this machine stood still: a goroutine that slept too
+// long (no processor), and an fsync that took too long, on the disk that holds
+// the servers' databases. A late case is compared with it.
+type stallLog struct {
+	mu  sync.Mutex
+	all []stall
+}
+
+type stall struct {
+	kind     string
+	from, to time.Time
+}
+
+const stallMin = 200 * time.Millisecond
+
+var stalls stallLog
+
+func (l *stallLog) add(kind string, from time.Time) {
+	if took := time.Since(from); took >= stallMin {
+		l.mu.Lock()
+		l.all = append(l.all, stall{kind, from, time.Now()})
+		l.mu.Unlock()
+	}
+}
+
+func (l *stallLog) watch(dir string) {
+	go func() {
+		for {
+			at := time.Now()
+			time.Sleep(20 * time.Millisecond)
+			l.add("processor", at)
+		}
+	}()
+	f, err := os.CreateTemp(dir, ".fsync-probe")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "two-client: no fsync probe:", err)
+		return
+	}
+	_ = os.Remove(f.Name())
+	go func() {
+		for {
+			at := time.Now()
+			_, _ = f.WriteAt([]byte(at.String()), 0)
+			_ = f.Sync()
+			l.add("fsync", at)
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+}
+
+func (l *stallLog) during(from, to time.Time) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := []string{}
+	for _, s := range l.all {
+		if s.to.After(from) && s.from.Before(to) {
+			out = append(out, fmt.Sprintf("%s %s for %.2f s", s.kind, s.from.UTC().Format("15:04:05.000"), s.to.Sub(s.from).Seconds()))
+		}
+	}
+	if len(out) == 0 {
+		return "at no time"
+	}
+	return strings.Join(out, ", ")
+}
+
+func (l *stallLog) summary() map[string]any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := map[string]any{}
+	for _, kind := range []string{"processor", "fsync"} {
+		n, longest := 0, 0.0
+		for _, s := range l.all {
+			if s.kind == kind {
+				n, longest = n+1, max(longest, s.to.Sub(s.from).Seconds())
+			}
+		}
+		out[kind], out[kind+"_max_s"] = n, longest
+	}
+	return out
+}
+
+// killDuringMove renames a folder of n files as A and kills B's server (pid)
+// while B applies it. check then compares B after its restart.
+func killDuringMove(aAddr, aExport, aMount, bAddr, bExport, pidFile string, n int, state string) (bool, error) {
+	a, err := dial(aAddr, aExport, false)
+	if err != nil {
+		return false, err
+	}
+	b, err := dial(bAddr, bExport, true)
+	if err != nil {
+		return false, err
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		return false, err
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return false, err
+	}
+	p := plain{aMount}
+	if err := p.mkdir("kill/seq"); err != nil {
+		return false, err
+	}
+	if err := fill(p, "kill/seq", n); err != nil {
+		return false, err
+	}
+	for end := time.Now().Add(2 * time.Minute); ; time.Sleep(200 * time.Millisecond) {
+		if got, err := b.list("kill/seq"); err == nil && len(got) == n {
+			break
+		}
+		if time.Now().After(end) {
+			return false, errors.New("setup: B never listed the folder")
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- (viaNFS{c: a, root: aMount}).rename("kill/seq", "kill/seq_v2") }()
+	for end := time.Now().Add(giveUp); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if _, _, err := b.lookup("kill/seq_v2"); err == nil {
+			break // B's row of the folder has moved; its files follow
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		return false, err
+	}
+	if err := <-done; err != nil {
+		return false, err
+	}
+	want := map[string]uint64{}
+	for i := range n {
+		want[fmt.Sprintf("frame_%05d.exr", i)] = 5
+	}
+	data, err := json.Marshal(map[string]map[string]uint64{"kill": {"seq_v2": 0}, "kill/seq_v2": want})
+	if err != nil {
+		return false, err
+	}
+	return true, os.WriteFile(state, data, 0o644)
+}
+
+// fill writes n small files into dir.
+func fill(p plain, dir string, n int) error {
+	var wg sync.WaitGroup
+	var failed atomic.Pointer[error]
+	for w := range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := w; i < n; i += 32 {
+				if err := p.write(fmt.Sprintf("%s/frame_%05d.exr", dir, i), []byte("frame")); err != nil {
+					failed.Store(&err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if e := failed.Load(); e != nil {
+		return *e
+	}
+	return nil
 }
