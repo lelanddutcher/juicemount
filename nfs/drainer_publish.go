@@ -1,7 +1,9 @@
 package nfs
 
 import (
+	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -565,8 +567,9 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 	exactBaseRefusal := false
 	var replace *replaceExpect
 	var f drainWriteFile
+	landed := lerr == nil && !tainted && d.replaceLanded(rt, row, base, &st, dest, mtime)
 	switch {
-	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && base.Kind == metadata.SpoolBaseReplace:
+	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && base.Kind == metadata.SpoolBaseReplace && !landed:
 		// F1: never truncate the file an atomic save replaces. Stage, and
 		// take the name with a replacing rename at install.
 		cur := &replaceExpect{ino: uint64(st.Ino), mtimeNs: st.Mtim.Nano(), size: st.Size}
@@ -582,7 +585,7 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 		default:
 			conflict = "the file this save replaces changed since the save"
 		}
-	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && (d.directAdoptTarget(rt, row, dest, base, &st, tainted) ||
+	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && (landed || d.directAdoptTarget(rt, row, dest, base, &st, tainted) ||
 		stagedClaimAdoptable(row, base, &st, tainted)):
 		// The bytes are this save's; an in-place attempt that wrote them may
 		// not have set the time yet (as the stage path, after the write).
@@ -688,6 +691,19 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 func stagedClaimAdoptable(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat_t, tainted bool) bool {
 	return base.Kind == metadata.SpoolBaseClaimed && base.Staged && !tainted &&
 		uint64(st.Ino) == base.Ino && st.Size == row.Size
+}
+
+// replaceLanded reports whether the replacing rename of an atomic save already
+// landed: the app stopped between that rename and the record of it. The name
+// then holds another inode with this save's length, exact time and checksum.
+// Without this check the save would conflict with itself.
+func (d *Drainer) replaceLanded(rt drainRoute, row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat_t, dest string, mtime time.Time) bool {
+	if base.Kind != metadata.SpoolBaseReplace || st.Mode&unix.S_IFMT != unix.S_IFREG || uint64(st.Ino) == base.Ino ||
+		st.Size != row.Size || mtime.IsZero() || st.Mtim.Nano() != mtime.UnixNano() || len(row.SHA256) != sha256.Size {
+		return false
+	}
+	sum, _, err := d.nsHashFile(rt, dest)
+	return err == nil && bytes.Equal(sum, row.SHA256)
 }
 
 // openExistingInPlace opens the destination for rewrite WITHOUT O_TRUNC,

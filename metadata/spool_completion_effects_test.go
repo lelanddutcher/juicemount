@@ -290,7 +290,7 @@ func TestBoundEffectsLegacyMigrationRejectsAlteredDefinition(t *testing.T) {
 	}
 }
 
-func TestBoundEffectsRecoveryRejectsMismatchedIdentityAndPhase(t *testing.T) {
+func TestBoundEffectsRecoverySetsEveryUnfinishedPhaseAside(t *testing.T) {
 	s, sp := newBoundCompletionStore(t)
 	f := bornDrainingFixture(t, s, sp, "._strict.mov", 4, 8)
 	r, err := s.CompleteBoundSpool(f.item)
@@ -304,30 +304,17 @@ func TestBoundEffectsRecoveryRejectsMismatchedIdentityAndPhase(t *testing.T) {
 	if err := s.SettleBoundEffects(r, sha256.Sum256(body), body, true); err != nil {
 		t.Fatal(err)
 	}
-	var pending *PendingBoundEffectsRecovery
-	if err := sp.CheckBoundEffectsRecovery(); !errors.As(err, &pending) || len(pending.Effects) != 1 || pending.Effects[0].Phase != "ready" {
-		t.Fatalf("ready recovery: %v", err)
-	}
-	if _, err := s.DB().Exec(`UPDATE bound_completion_effects SET phase='awaiting_publication' WHERE spool_id=?`, r.SpoolID); err != nil {
-		t.Fatal(err)
-	}
-	if err := sp.CheckBoundEffectsRecovery(); !errors.As(err, &pending) || len(pending.Effects) != 1 || pending.Effects[0].Phase != "awaiting_publication" {
-		t.Fatalf("awaiting recovery: %v", err)
-	}
-	if _, err := s.DB().Exec(`UPDATE spool_completion_holds SET birth_identity='wrong' WHERE spool_id=?`, r.SpoolID); err != nil {
-		t.Fatal(err)
-	}
-	if err := sp.CheckBoundEffectsRecovery(); !errors.Is(err, ErrMirrorConflict) {
-		t.Fatalf("mismatched identity: %v", err)
-	}
-	if _, err := s.DB().Exec(`UPDATE spool_completion_holds SET birth_identity=? WHERE spool_id=?`, r.FileIdentity, r.SpoolID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.DB().Exec(`UPDATE bound_completion_effects SET phase='retired' WHERE spool_id=?`, r.SpoolID); err != nil {
-		t.Fatal(err)
-	}
-	if err := sp.CheckBoundEffectsRecovery(); !errors.Is(err, ErrMirrorConflict) {
-		t.Fatalf("retired with active hold: %v", err)
+	for _, phase := range []string{"ready", "awaiting_publication", "retired"} {
+		if _, err := s.DB().Exec(`UPDATE bound_completion_effects SET phase=? WHERE spool_id=?`, phase, r.SpoolID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DB().Exec(`UPDATE spool_entries SET drain_state='done',qualification_hold='' WHERE id=?`, r.SpoolID); err != nil {
+			t.Fatal(err)
+		}
+		requireSetAside(t, s, r.SpoolID) // "retired" still has its active hold here
+		if kept, err := os.ReadFile(f.item.SpoolFile); err != nil || string(kept) != string(body) {
+			t.Fatalf("%s: bytes changed: %v", phase, err)
+		}
 	}
 }
 

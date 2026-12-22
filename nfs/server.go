@@ -93,9 +93,9 @@ func (s *Server) Start() error {
 	if s.running.Load() {
 		return nil
 	}
-	if err := s.store.CheckSpoolRecovery(); err != nil {
-		return fmt.Errorf("nfs server: %w", err)
-	}
+	// No gate on spool rows here: boot recovery set aside
+	// what it could not finish, and a later Start (after a remount) may run
+	// while uploads are active.
 
 	// Create a TCP listener with TCP_NODELAY
 	l, err := net.Listen("tcp", s.config.ListenAddr)

@@ -363,7 +363,7 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 			// fine here — cold control-plane path, capped row count.
 			fileExists := false
 			if r.SpoolFile != "" {
-				_, statErr := os.Stat(r.SpoolFile)
+				_, statErr := os.Lstat(r.SpoolFile)
 				fileExists = statErr == nil
 			}
 			if fileExists || now.Sub(r.UpdatedAt) <= SpoolStatusFailedRetention {
@@ -386,6 +386,7 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 			}
 		}
 	}
+	views = append(views, spool.setAsideViews(&resp, ageOf)...)
 	// Newest-first by SQL id (ListAll preserves insert order; reverse),
 	// active rows first, then the recently-done tail.
 	reverseViews := func(s []SpoolEntryView) {

@@ -599,17 +599,17 @@ func (r *Runtime) prepareSpool(h *jmnfs.JuiceMountHandler) error {
 	if err != nil {
 		return fmt.Errorf("construct spool drainer before serving: %w", err)
 	}
-	recCtx, recCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	recCtx, recCancel := context.WithTimeout(context.Background(), ss.RecoveryTimeout())
 	rep, recErr := ss.RecoverOnBoot(recCtx)
 	recCancel()
 	if recErr != nil {
 		return fmt.Errorf("recover local spool before serving: %w", recErr)
 	}
 	if rep.OrphanFilesDeleted > 0 || rep.OrphanRowsFailed > 0 || rep.WritingFailedRows > 0 ||
-		rep.DrainingReset > 0 || rep.ReadyResumed > 0 {
+		rep.DrainingReset > 0 || rep.ReadyResumed > 0 || rep.SetAside > 0 {
 		jmlog.Info("spool boot recovery", "orphan_files_deleted", rep.OrphanFilesDeleted,
 			"orphan_rows_failed", rep.OrphanRowsFailed, "writing_failed", rep.WritingFailedRows,
-			"draining_reset", rep.DrainingReset, "ready_resumed", rep.ReadyResumed)
+			"draining_reset", rep.DrainingReset, "ready_resumed", rep.ReadyResumed, "set_aside", rep.SetAside)
 	}
 	leases, err := NewReplacementLeases(cfg.ReplacementRecovery, cfg.RedisURL, ss, dr)
 	if err != nil {

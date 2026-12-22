@@ -921,6 +921,10 @@ func TestPublishPathDirectStreamerAndStreamFinish(t *testing.T) {
 			total := int64(2<<20) + 12345
 			for _, nfsPath := range []string{"stream_root.mov", "sub/stream_nested.mov"} {
 				payload := patternedPayload(int(total), 11)
+				// A finished upload needs the name in the mirror.
+				if err := f.h.store.Insert(metadata.MakeEntry(nfsPath, false, total, time.Now(), f.h.nextSyntheticInode())); err != nil {
+					t.Fatal(err)
+				}
 				e, err := f.spool.OpenWrite(nfsPath)
 				if err != nil {
 					t.Fatal(err)

@@ -125,6 +125,14 @@ CREATE TABLE IF NOT EXISTS spool_bindings (
     birth_file TEXT NOT NULL DEFAULT '',
     birth_identity TEXT NOT NULL DEFAULT ''
 );
+-- Files kept in the spool folder that no row owns (spool_set_aside.go).
+CREATE TABLE IF NOT EXISTS set_aside_files (
+    file        TEXT PRIMARY KEY,
+    path        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    reason      TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
 -- Additive, opt-in operation custody. A legacy spool row has no custody row
 -- and must never be inferred to own a stage or a public destination.
 CREATE TABLE IF NOT EXISTS spool_custody (

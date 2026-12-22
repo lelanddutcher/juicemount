@@ -240,6 +240,11 @@ type Drainer struct {
 	// which only happens when JM_SPOOL_STREAM_DRAIN=1 — a disabled feature
 	// allocates nothing and starts no goroutine.
 	streamer *streamer
+
+	// Uploads whose last step failed (spool_set_aside.go).
+	heldOnce sync.Once
+	heldMu   sync.Mutex
+	held     map[int64]*heldCompletion
 }
 
 // DrainerConfig controls drainer behavior. Zero values fall back to
@@ -839,6 +844,7 @@ func (d *Drainer) dispatchLoop() {
 				log.Printf("drainer: reconnect requeued %d failed spool row(s)", n)
 			}
 		}
+		d.finishHeldWork(rt)
 		// The initial online wake must also recover symlinks persisted by a
 		// prior process. Only retry while unresolved; busy file-drain wakes
 		// must not issue an unbounded SQLite query for an empty link queue.
@@ -2153,6 +2159,7 @@ func (d *Drainer) quarantine(row *metadata.SpoolRow, reason string) {
 //
 // Returns the number of rows processed (claimed + handed to workers).
 func (d *Drainer) DrainOnceForTest(ctx context.Context) int {
+	d.finishHeldWork(d.nsRoute())
 	rows, _ := d.listDispatchable(d.workers * 2)
 	count := 0
 	for _, row := range rows {

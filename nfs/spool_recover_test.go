@@ -5,12 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"errors"
-	"fmt"
 	"log"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -72,12 +69,12 @@ func TestRecoverOnBootCleanState(t *testing.T) {
 	}
 }
 
-// Unindexed bytes may be the last copy of a write acknowledged before its
-// SQL row was published. Recovery must refuse startup until they are resolved.
+// Bytes without a row may be the last copy of a write acknowledged before its
+// SQL row was published. Recovery keeps them, lists them and goes on.
 func TestRecoverOnBootOrphanFile(t *testing.T) {
 	s, root, _ := newSpoolStoreForRecovery(t)
-	bytes := []byte("no SQL row for me")
-	orphan := dropFile(t, root, "phantom-12345", bytes)
+	const body = "no SQL row for me"
+	orphan := dropFile(t, root, "phantom-12345", []byte(body))
 	ready := dropFile(t, root, "ready-before-orphan", []byte("ready"))
 	id, err := s.Meta().Insert("/ready.bin", ready)
 	if err != nil {
@@ -86,55 +83,45 @@ func TestRecoverOnBootOrphanFile(t *testing.T) {
 	if err := s.Meta().MarkReady(id, 5, nil); err != nil {
 		t.Fatal(err)
 	}
-
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt, wantAside := range []int{1, 0} {
 		report, err := s.RecoverOnBoot(context.Background())
-		want := fmt.Sprintf("recover: unindexed spool entry %s preserved for manual recovery: %s", orphan, ErrSpoolOrphanBytes)
-		if !errors.Is(err, ErrSpoolOrphanBytes) || err.Error() != want {
-			t.Fatalf("attempt %d recovery error = %v, want %q", attempt, err, want)
+		if err != nil || report.ReadyResumed != 1 || report.SetAside != wantAside {
+			t.Fatalf("attempt %d recovery = (%+v, %v)", attempt, report, err)
 		}
-		if report != (RecoveryReport{}) {
-			t.Fatalf("attempt %d returned partial success: %+v", attempt, report)
+		requireSetAsideFile(t, s, orphan, body)
+		if used, _ := s.Capacity(); used != 5 {
+			t.Fatalf("attempt %d used = %d, want the ready row only", attempt, used)
 		}
-		if got, err := os.ReadFile(orphan); err != nil || string(got) != string(bytes) {
-			t.Fatalf("attempt %d changed orphan bytes: (%q, %v)", attempt, got, err)
-		}
-		if used, _ := s.Capacity(); used != 0 {
-			t.Fatalf("attempt %d accounted rows before refusal: used=%d", attempt, used)
-		}
-	}
-	if err := os.Remove(orphan); err != nil {
-		t.Fatalf("resolve orphan: %v", err)
-	}
-	report, err := s.RecoverOnBoot(context.Background())
-	if err != nil || report.ReadyResumed != 1 {
-		t.Fatalf("recovery after explicit resolution = (%+v, %v)", report, err)
-	}
-	if used, _ := s.Capacity(); used != 5 {
-		t.Fatalf("used after retry = %d, want 5", used)
 	}
 }
 
-func TestRecoverOnBootEmptyOrphanFilePreservedAcrossAppend(t *testing.T) {
+func TestRecoverOnBootKeepsTwoFilesWithOneName(t *testing.T) {
 	s, root, _ := newSpoolStoreForRecovery(t)
-	orphan := dropFile(t, root, "empty-orphan", nil)
+	kept := make(map[string]bool)
+	for _, body := range []string{"", "first bytes", "second bytes"} {
+		orphan := dropFile(t, root, "same-name", []byte(body))
+		if _, err := s.RecoverOnBoot(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		kept[requireSetAsideFile(t, s, orphan, body)] = true
+	}
+	if len(kept) != 3 {
+		t.Fatalf("a set-aside file was replaced: %v", kept)
+	}
+}
+
+func TestRecoverOnBootIgnoresSystemFiles(t *testing.T) {
+	s, root, _ := newSpoolStoreForRecovery(t)
+	litter := dropFile(t, root, ".DS_Store", []byte("window layout"))
 	report, err := s.RecoverOnBoot(context.Background())
-	if !errors.Is(err, ErrSpoolOrphanBytes) || report != (RecoveryReport{}) {
-		t.Fatalf("empty orphan recovery = (%+v, %v), want refusal", report, err)
+	if err != nil || report != (RecoveryReport{}) {
+		t.Fatalf("recovery = (%+v, %v)", report, err)
 	}
-	if info, err := os.Lstat(orphan); err != nil || info.Size() != 0 {
-		t.Fatalf("empty orphan changed: (%v, %v)", info, err)
+	if _, err := os.Lstat(litter); err != nil {
+		t.Fatal(err)
 	}
-	bytes := []byte("appended after first recovery refusal")
-	if err := os.WriteFile(orphan, bytes, 0o600); err != nil {
-		t.Fatalf("append bytes: %v", err)
-	}
-	report, err = s.RecoverOnBoot(context.Background())
-	if !errors.Is(err, ErrSpoolOrphanBytes) || report != (RecoveryReport{}) {
-		t.Fatalf("second orphan recovery = (%+v, %v), want refusal", report, err)
-	}
-	if got, err := os.ReadFile(orphan); err != nil || string(got) != string(bytes) {
-		t.Fatalf("appended orphan bytes changed: (%q, %v)", got, err)
+	if n := spoolStatus(t, s).FailedFiles; n != 0 {
+		t.Fatalf("system file listed as %d failed file(s)", n)
 	}
 }
 
@@ -142,8 +129,8 @@ func TestRecoverOnBootNonregularEntriesPreserved(t *testing.T) {
 	for _, kind := range []string{"symlink", "directory"} {
 		t.Run(kind, func(t *testing.T) {
 			s, root, _ := newSpoolStoreForRecovery(t)
-			filesDir := filepath.Join(root, SpoolFilesSubdir)
-			entry := filepath.Join(filesDir, "unexpected")
+			entry := filepath.Join(root, SpoolFilesSubdir, "unexpected")
+			moved := filepath.Join(root, "quarantine", "unexpected")
 			bytes := []byte("do not follow or delete")
 			var payload string
 			if kind == "symlink" {
@@ -159,20 +146,23 @@ func TestRecoverOnBootNonregularEntriesPreserved(t *testing.T) {
 				if err := os.Mkdir(entry, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				payload = filepath.Join(entry, "payload")
-				if err := os.WriteFile(payload, bytes, 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(entry, "payload"), bytes, 0o600); err != nil {
 					t.Fatal(err)
 				}
+				payload = filepath.Join(moved, "payload")
 			}
 			report, err := s.RecoverOnBoot(context.Background())
-			if !errors.Is(err, ErrSpoolOrphanBytes) || !strings.Contains(err.Error(), "unindexed spool entry "+entry) {
-				t.Fatalf("recovery = (%+v, %v), want nonregular entry refusal", report, err)
+			if err != nil || report.SetAside != 1 {
+				t.Fatalf("recovery = (%+v, %v)", report, err)
 			}
 			if got, err := os.ReadFile(payload); err != nil || string(got) != string(bytes) {
 				t.Fatalf("payload changed: (%q, %v)", got, err)
 			}
-			if _, err := os.Lstat(entry); err != nil {
+			if _, err := os.Lstat(moved); err != nil {
 				t.Fatalf("entry removed: %v", err)
+			}
+			if files, err := s.Meta().ListSetAsideFiles(10); err != nil || len(files) != 1 || files[0].File != moved {
+				t.Fatalf("listed files = (%+v, %v)", files, err)
 			}
 		})
 	}
@@ -261,9 +251,9 @@ func TestRecoverOnBootWritingEmptyFileFails(t *testing.T) {
 	}
 }
 
-// A legacy draining row has no proof that an earlier public copy can be replayed.
-// Refuse before changing state, source bytes or recovery accounting.
-func TestRecoverOnBootDrainingRequiresReconciliation(t *testing.T) {
+// A crash during an upload leaves a draining row and a whole local source. The
+// upload starts again; the drainer decides what the server copy is.
+func TestRecoverOnBootDrainingResumes(t *testing.T) {
 	s, root, _ := newSpoolStoreForRecovery(t)
 	body := bytes.Repeat([]byte("x"), 4096)
 	file := dropFile(t, root, "draining-1", body)
@@ -277,20 +267,18 @@ func TestRecoverOnBootDrainingRequiresReconciliation(t *testing.T) {
 	if claimed, err := s.Meta().MarkDraining(id); err != nil || !claimed {
 		t.Fatalf("claim=%v err=%v", claimed, err)
 	}
-	s.used.Store(17)
 	report, err := s.RecoverOnBoot(context.Background())
-	var pending *metadata.PendingDrainCompletion
-	if !errors.As(err, &pending) || report != (RecoveryReport{}) {
+	if err != nil || report.DrainingReset != 1 || report.SetAside != 0 {
 		t.Fatalf("recovery=(%+v,%v)", report, err)
 	}
-	if row, err := s.Meta().Get(id); err != nil || row.DrainState != metadata.DrainDraining {
-		t.Errorf("row changed=%+v err=%v", row, err)
+	if row, err := s.Meta().Get(id); err != nil || row.DrainState != metadata.DrainReady || row.QualificationHold != "" {
+		t.Errorf("row=%+v err=%v", row, err)
 	}
 	if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, body) {
 		t.Errorf("source changed len=%d err=%v", len(got), err)
 	}
-	if used, _ := s.Capacity(); used != 17 {
-		t.Errorf("capacity changed=%d", used)
+	if used, _ := s.Capacity(); used != 4096 {
+		t.Errorf("capacity=%d", used)
 	}
 }
 
@@ -330,9 +318,10 @@ func TestRecoverOnBootFailedSizeZeroNonemptyFilePreserved(t *testing.T) {
 	id, _ := s.Meta().Insert("/stranded.bin", f)
 	_, _ = s.Meta().MarkFailed(id, "test setup")
 
-	if _, err := s.RecoverOnBoot(context.Background()); err == nil {
-		t.Fatal("recovery accepted ambiguous nonempty size-zero failed file")
+	if _, err := s.RecoverOnBoot(context.Background()); err != nil {
+		t.Fatal(err)
 	}
+	requireHeld(t, s.Meta(), id)
 	if got, err := os.ReadFile(f); err != nil || string(got) != string(bytes) {
 		t.Fatalf("ambiguous local bytes changed: (%q, %v)", got, err)
 	}
@@ -512,7 +501,7 @@ func TestRecoverOnBootMixedFixture(t *testing.T) {
 func testRecoverOnBootMixedFixture(t *testing.T, uncertain bool) {
 	s, root, _ := newSpoolStoreForRecovery(t)
 
-	// 2 empty orphan files (no SQL). Resolve them explicitly after refusal.
+	// 2 empty orphan files (no SQL), kept in quarantine/.
 	orphanA := dropFile(t, root, "orphan-a", nil)
 	orphanB := dropFile(t, root, "orphan-b", nil)
 
@@ -537,41 +526,26 @@ func testRecoverOnBootMixedFixture(t *testing.T, uncertain bool) {
 	idRd, _ := s.Meta().Insert("/ready.bin", readyFile)
 	_ = s.Meta().MarkReady(idRd, 1000, nil)
 
-	if uncertain {
-		report, err := s.RecoverOnBoot(context.Background())
-		var pending *metadata.PendingDrainCompletion
-		if !errors.As(err, &pending) || report != (RecoveryReport{}) {
-			t.Fatalf("uncertain recovery=(%+v,%v)", report, err)
-		}
-		for id, want := range map[int64]metadata.DrainState{idOrphan: metadata.DrainReady, idWriting: metadata.DrainWriting, idDr: metadata.DrainDraining, idRd: metadata.DrainReady} {
-			if row, err := s.Meta().Get(id); err != nil || row.DrainState != want {
-				t.Errorf("row changed=%+v err=%v", row, err)
-			}
-		}
-		for file, size := range map[string]int{orphanA: 0, orphanB: 0, writingFile: 50, drainingFile: 200, readyFile: 1000} {
-			if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, make([]byte, size)) {
-				t.Errorf("file changed=%s err=%v", file, err)
-			}
-		}
-		if used, _ := s.Capacity(); used != 0 {
-			t.Errorf("capacity changed=%d", used)
-		}
-		return
-	}
-	if report, err := s.RecoverOnBoot(context.Background()); !errors.Is(err, ErrSpoolOrphanBytes) || report != (RecoveryReport{}) {
-		t.Fatalf("mixed fixture orphan recovery = (%+v, %v), want refusal", report, err)
-	}
-	for _, orphan := range []string{orphanA, orphanB} {
-		if _, err := os.Lstat(orphan); err != nil {
-			t.Fatalf("orphan removed before explicit resolution: %v", err)
-		}
-		if err := os.Remove(orphan); err != nil {
-			t.Fatalf("resolve orphan: %v", err)
-		}
-	}
 	report, err := s.RecoverOnBoot(context.Background())
 	if err != nil {
 		t.Fatalf("recover: %v", err)
+	}
+	if report.SetAside != 2 {
+		t.Errorf("SetAside=%d, want 2 (the files without a row)", report.SetAside)
+	}
+	for _, orphan := range []string{orphanA, orphanB} {
+		if _, err := os.Lstat(filepath.Join(root, "quarantine", filepath.Base(orphan))); err != nil {
+			t.Errorf("file without a row not kept: %v", err)
+		}
+	}
+	wantReset, wantReady := 0, 2
+	if uncertain {
+		wantReset, wantReady = 1, 1
+	}
+	for id, want := range map[int64]metadata.DrainState{idOrphan: metadata.DrainFailed, idWriting: metadata.DrainReady, idDr: metadata.DrainReady, idRd: metadata.DrainReady} {
+		if row, err := s.Meta().Get(id); err != nil || row.DrainState != want {
+			t.Errorf("row=%+v err=%v, want %s", row, err, want)
+		}
 	}
 
 	if report.OrphanFilesDeleted != 0 {
@@ -583,11 +557,11 @@ func testRecoverOnBootMixedFixture(t *testing.T, uncertain bool) {
 	if report.WritingResumed != 1 || report.WritingFailedRows != 0 {
 		t.Errorf("WritingResumed=%d WritingFailedRows=%d, want 1 and 0 (non-empty writing file is preserved)", report.WritingResumed, report.WritingFailedRows)
 	}
-	if report.DrainingReset != 0 {
-		t.Errorf("DrainingReset=%d, want 0", report.DrainingReset)
+	if report.DrainingReset != wantReset {
+		t.Errorf("DrainingReset=%d, want %d", report.DrainingReset, wantReset)
 	}
-	if report.ReadyResumed != 2 {
-		t.Errorf("ReadyResumed=%d, want 2", report.ReadyResumed)
+	if report.ReadyResumed != wantReady {
+		t.Errorf("ReadyResumed=%d, want %d", report.ReadyResumed, wantReady)
 	}
 
 	// Capacity counter = resumed writing 50 + draining 200 + ready 1000 = 1250.
@@ -772,18 +746,10 @@ func TestRecoverOnBootNeverResumesAPunchedSpoolFile(t *testing.T) {
 	}
 
 	report, err := s.RecoverOnBoot(context.Background())
-	var pending *metadata.PendingPunchedSpool
-	if !errors.As(err, &pending) || len(pending.Rows) != 1 || pending.Rows[0].ID != id {
-		t.Fatalf("recover = %v, want typed punched-row refusal", err)
+	if err != nil || report.FailedResumed != 0 {
+		t.Fatalf("recovery = (%+v, %v)", report, err)
 	}
-	if report != (RecoveryReport{}) {
-		t.Errorf("recovery accounted punched file before refusal: %+v", report)
-	}
-	row, _ := s.Meta().Get(id)
-	if row.DrainState != metadata.DrainFailed {
-		t.Errorf("row state=%q, want failed — a streamed row must be preserved for "+
-			"the operator, never re-driven from a holey spool file", row.DrainState)
-	}
+	requireHeld(t, s.Meta(), id)
 	if _, err := os.Stat(f); err != nil {
 		t.Errorf("streamed spool file must be preserved, not deleted: %v", err)
 	}
@@ -891,7 +857,7 @@ func TestRecoverPrunesStaleDerivativeWithoutMirrorInode(t *testing.T) {
 	}
 }
 
-func TestRecoverKeepsUserRowsWithoutMirrorInodeFailClosed(t *testing.T) {
+func TestRecoverHoldsUserRowsWithoutMirrorInode(t *testing.T) {
 	for _, p := range []string{
 		"/Projects/clip.mov",
 		"/.juicemount/other.dat",
@@ -915,12 +881,15 @@ func TestRecoverKeepsUserRowsWithoutMirrorInodeFailClosed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = s.RecoverOnBoot(context.Background())
-			if err == nil || !strings.Contains(err.Error(), "saved bytes have no qualified mirror inode") {
-				t.Fatalf("recovery error = %v, want fail-closed no qualified mirror inode", err)
+			report, err := s.RecoverOnBoot(context.Background())
+			if err != nil || report.SetAside != 1 {
+				t.Fatalf("recovery = (%+v, %v)", report, err)
 			}
-			if row, err := s.Meta().Get(id); err != nil || !reflect.DeepEqual(row, before) {
-				t.Fatalf("user row changed: (%+v, %v)", row, err)
+			if row := requireHeld(t, s.Meta(), id); row.SpoolFile != before.SpoolFile || row.Size != before.Size || !bytes.Equal(row.SHA256, before.SHA256) {
+				t.Fatalf("user row changed: %+v", row)
+			}
+			if used, _ := s.Capacity(); used != 0 {
+				t.Fatalf("a held file uses %d bytes of upload space", used)
 			}
 			if got, err := os.ReadFile(file); err != nil || !bytes.Equal(got, want) {
 				t.Fatalf("user spool bytes changed: (%q, %v)", got, err)
@@ -929,26 +898,18 @@ func TestRecoverKeepsUserRowsWithoutMirrorInodeFailClosed(t *testing.T) {
 	}
 }
 
-func TestRecoverDerivativePruneDoesNotUnblockOrphanFiles(t *testing.T) {
+func TestRecoverDerivativePruneKeepsFilesWithoutRow(t *testing.T) {
 	s, root := newOwnedSpoolForRecovery(t)
-	logs := captureLog(t)
-	_, derivFile := readySpoolRow(t, s, root, "/.juicemount/derivatives/a.jpg", "deriv-1")
+	readySpoolRow(t, s, root, "/.juicemount/derivatives/a.jpg", "deriv-1")
 	orphan := dropFile(t, root, "opaque-orphan", []byte("maybe the last copy"))
-	dropFile(t, root, "opaque-orphan-2", nil)
+	empty := dropFile(t, root, "opaque-orphan-2", nil)
 
 	report, err := s.RecoverOnBoot(context.Background())
-	if !errors.Is(err, ErrSpoolOrphanBytes) || report != (RecoveryReport{}) {
-		t.Fatalf("recovery = (%+v, %v), want ErrSpoolOrphanBytes", report, err)
+	if err != nil || report.SetAside != 2 || report.StaleDerivativesPruned != 1 {
+		t.Fatalf("recovery = (%+v, %v)", report, err)
 	}
-	if got, err := os.ReadFile(orphan); err != nil || string(got) != "maybe the last copy" {
-		t.Fatalf("orphan changed: (%q, %v)", got, err)
-	}
-	if _, err := os.Lstat(derivFile); err != nil {
-		t.Fatalf("indexed file touched before orphan refusal: %v", err)
-	}
-	if want := fmt.Sprintf("WARN 2 unindexed file(s) in %s preserved untouched", filepath.Join(root, SpoolFilesSubdir)); !strings.Contains(logs.String(), want) {
-		t.Fatalf("orphan diagnostics missing %q in: %s", want, logs)
-	}
+	requireSetAsideFile(t, s, orphan, "maybe the last copy")
+	requireSetAsideFile(t, s, empty, "")
 }
 
 func TestIsDerivativeSpoolPathRejectsHostileBytes(t *testing.T) {

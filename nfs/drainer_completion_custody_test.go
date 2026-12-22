@@ -222,8 +222,11 @@ func TestCompletionCrashAfterCommitRetainsSource(t *testing.T) {
 	}
 	defer recovered.Stop()
 	report, recoveryErr := recovered.RecoverOnBoot(context.Background())
-	if recoveryErr == nil {
-		t.Errorf("restart accepted unresolved completion: %+v", report)
+	if recoveryErr != nil || report.SetAside != 0 {
+		t.Errorf("one unfinished completion: %+v, %v", report, recoveryErr)
+	}
+	if ids, err := meta.HeldCompletions(); err != nil || len(ids) != 1 || ids[0] != f.row.ID {
+		t.Errorf("the drainer does not know the unfinished completion: (%v, %v)", ids, err)
 	}
 	if b, err := os.ReadFile(f.row.SpoolFile); err != nil || !bytes.Equal(b, f.body) {
 		t.Errorf("restart destroyed unresolved local source: bytes=%q err=%v", b, err)
@@ -348,32 +351,25 @@ func TestCompletionCleanupFailureRetainsHold(t *testing.T) {
 		t.Fatal("cleanup unexpectedly accepted read-only directory")
 	}
 	f.assertLocalCustody(t)
-	var held *metadata.PendingDrainCompletion
-	if err := f.store.CheckSpoolRecovery(); !errors.As(err, &held) {
-		t.Fatalf("failed cleanup lost hold: %v", err)
+	if ids, err := f.spool.Meta().HeldCompletions(); err != nil || len(ids) != 1 || ids[0] != f.row.ID {
+		t.Fatalf("failed cleanup lost hold: (%v, %v)", ids, err)
 	}
 }
 
-func TestCompletionBootRefusesBeforeAnyRecoveryWork(t *testing.T) {
+// A hold on a row that is not done says only that the commit is unknown. The
+// row is the truth after a restart: the upload runs again.
+func TestCompletionHoldWithoutCommitResumesAtBoot(t *testing.T) {
 	f := newCompletionCustodyFixture(t)
 	item := metadata.DrainCommitItem{SpoolID: f.row.ID, NFSPath: f.row.NFSPath, SpoolFile: f.row.SpoolFile, Size: f.row.Size, Mtime: time.Now()}
 	if err := f.spool.Meta().HoldDrainCompletion(item); err != nil {
 		t.Fatal(err)
 	}
-	f.spool.used.Store(12345)
-	var held *metadata.PendingDrainCompletion
-	if report, err := f.spool.RecoverOnBoot(context.Background()); !errors.As(err, &held) || report != (RecoveryReport{}) {
+	report, err := f.spool.RecoverOnBoot(context.Background())
+	if err != nil || report.SetAside != 0 {
 		t.Fatalf("boot=%+v err=%v", report, err)
 	}
-	if used, _ := f.spool.Capacity(); used != 12345 {
-		t.Fatalf("boot changed capacity before refusal: %d", used)
+	if row, err := f.spool.Meta().Get(f.row.ID); err != nil || row.DrainState != metadata.DrainReady || row.QualificationHold != "" {
+		t.Fatalf("row=%+v err=%v", row, err)
 	}
-	server := NewServer(Config{ListenAddr: "127.0.0.1:0", FUSEPath: f.drainer.fuseRoot}, f.store)
-	t.Cleanup(func() { server.handler.StopHandler() })
-	if err := server.Start(); !errors.As(err, &held) {
-		t.Fatalf("listener admission=%v", err)
-	}
-	if server.IsRunning() || server.listener != nil || server.protocol != nil {
-		t.Fatal("listener published while completion held")
-	}
+	f.assertLocalCustody(t)
 }

@@ -53,11 +53,6 @@ var ErrSpoolFull = fmt.Errorf("spool: capacity full: %w", syscall.ENOSPC)
 // in-package callers/tests.
 var ErrSpoolBusy = fmt.Errorf("spool: path busy (prior entry still draining): %w", pin.ErrSpoolBusy)
 
-// ErrSpoolOrphanBytes means an unindexed entry may hold the last copy of
-// acknowledged writes, even if it appears empty during the scan. The entry
-// remains on disk for manual recovery.
-var ErrSpoolOrphanBytes = errors.New("unindexed spool entry requires manual recovery")
-
 // DefaultStuckEscalationWindow is how long an entry may sit QUIESCENT (no
 // writes) with refcount>0 before the sweeper treats the handles as leaked
 // and force-finalizes the entry. Far above any legitimate gap between two
@@ -1362,6 +1357,10 @@ type RecoveryReport struct {
 	// file lives outside files/ and is not seen here.)
 	FailedResumed int
 
+	// SetAside: files kept with a reason because recovery could not finish
+	// them (spool_set_aside.go). They never stop the volume.
+	SetAside int
+
 	// StaleDerivativesPruned: regenerable `.juicemount/derivatives/**` rows
 	// that failed boot qualification and were retired together with their
 	// private spool file so they cannot brick volume startup. User paths are
@@ -1377,16 +1376,17 @@ type RecoveryReport struct {
 //
 // State transition rules:
 //
-//	file orphan (no SQL row)        → preserve and refuse startup
+//	file orphan (no SQL row)        → move to quarantine/, list it
 //	row.writing  → file with bytes: hash and resume as ready
 //	             → missing/empty: mark failed; remove empty file
 //	row.ready    → file present  : add bytes to capacity counter, leave state
 //	             → file missing  : mark failed
 //	row.draining → file present  : reset to ready (drainer retries)
 //	             → file missing  : mark failed
-//	row.done     → file present  : reclaim stale leftover (already in MinIO)
+//	row.done     → file present  : the drainer checks the server copy, then
+//	                               removes it; without a receipt, quarantine/
 //	row.failed   → intact copy (size==row.Size>0): reset to ready + re-drive
-//	             → nonempty size-zero: preserve and refuse automatic recovery
+//	             → nonempty size-zero: set aside
 //	             → empty size-zero: reclaim
 //	             → size mismatch / missing: preserve (never delete >0 bytes)
 //
@@ -1397,7 +1397,9 @@ type RecoveryReport struct {
 // serving. Retired histories remain on disk for evidence and are never
 // requeued or installed as a read shadow.
 //
-// A directory or SQL reconciliation error leaves recovery incomplete and
+// A row that cannot follow these rules is set aside with a reason
+// (spool_set_aside.go) and recovery goes on with the next one. Only an
+// unreadable spool folder or a SQL error leaves recovery incomplete and
 // must prevent the bridge from publishing an NFS listener.
 func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) {
 	var report RecoveryReport
@@ -1414,19 +1416,10 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	if wakeSet {
 		panic("nfs/spool: RecoverOnBoot called after drainer.Start — must run before SetSpool/Start")
 	}
-	if err := s.meta.CheckBoundEffectsRecovery(); err != nil {
+	if err := s.setAsidePrivateBirths(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
-	if err := s.checkPrivateBirthIntentRecovery(); err != nil {
-		return report, fmt.Errorf("recover: %w", err)
-	}
-	if err := s.meta.CheckSpoolBirthRecovery(); err != nil {
-		return report, fmt.Errorf("recover: %w", err)
-	}
-	if err := s.meta.CheckPunchedSpoolRecovery(); err != nil {
-		return report, fmt.Errorf("recover: %w", err)
-	}
-	if err := s.meta.CheckDrainCompletionRecovery(); err != nil {
+	if err := s.meta.SetAsideFaults(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
 
@@ -1435,8 +1428,40 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		return report, fmt.Errorf("recover: list rows: %w", err)
 	}
 
-	if err := s.checkReplacementRecovery(ctx, rows); err != nil {
-		return report, err
+	held, err := s.meta.HeldCompletions()
+	if err != nil {
+		return report, fmt.Errorf("recover: list held completions: %w", err)
+	}
+	completing := make(map[int64]bool, len(held))
+	for _, id := range held {
+		completing[id] = true
+	}
+
+	// setAside is the one answer to a row this recovery cannot finish. A done
+	// row's file is on the server already: only its local leftover is listed.
+	aside := make(map[int64]bool)
+	setAside := func(r *metadata.SpoolRow, reason string, cause error) error {
+		if ctx.Err() != nil {
+			return ctx.Err() // the time ran out; nothing is wrong with the file
+		}
+		log.Printf("spool recover: row %d (%s) set aside: %v", r.ID, r.NFSPath, cause)
+		aside[r.ID] = true
+		report.SetAside++
+		if r.DrainState == metadata.DrainDone {
+			return s.recordAside(r.SpoolFile, r.SpoolFile, r.NFSPath, reason)
+		}
+		if err := s.meta.SetAside(r.ID, reason); err != nil {
+			return err
+		}
+		r.DrainState, r.QualificationHold = metadata.DrainFailed, reason
+		return nil
+	}
+	for _, r := range rows {
+		if err := s.checkReplacementRecovery(ctx, []*metadata.SpoolRow{r}); err != nil {
+			if err := setAside(r, "This save replaces a file on the server, and its record on this Mac is damaged or not complete.", err); err != nil {
+				return report, fmt.Errorf("recover: %w", err)
+			}
+		}
 	}
 
 	// Only the highest row ID owns a pathname after restart. Include terminal
@@ -1470,19 +1495,31 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			}
 			full := filepath.Join(filesDir, d.Name())
 			if _, ok := expectedFiles[full]; !ok {
-				logUnindexedSpoolEntries(filesDir, dirents, expectedFiles)
-				// An observed zero length proves nothing about a later unlink:
-				// another process may append or replace the entry meanwhile.
-				return report, fmt.Errorf("recover: unindexed spool entry %s preserved for manual recovery: %w", full, ErrSpoolOrphanBytes)
+				if osLitter[d.Name()] {
+					continue
+				}
+				// Spool names are one-way hashes, so the volume path is unknown.
+				if err := s.setAsideFile(full, "", "This file was in the folder for waiting uploads, but no save on this Mac belongs to it."); err != nil {
+					return report, fmt.Errorf("recover: %w", err)
+				}
+				report.SetAside++
+				continue
 			}
 			// DirEntry.Info uses lstat semantics for symlinks. Never follow an
 			// indexed link or descend into an indexed directory.
 			info, infoErr := d.Info()
-			if infoErr != nil {
-				return report, fmt.Errorf("recover: inspect spool entry %s: %w", full, infoErr)
+			if infoErr == nil && !info.Mode().IsRegular() {
+				infoErr = fmt.Errorf("not a regular file (%s)", info.Mode().Type())
 			}
-			if !info.Mode().IsRegular() {
-				return report, fmt.Errorf("recover: nonregular spool entry %s (%s) requires manual recovery", full, info.Mode().Type())
+			if infoErr != nil {
+				for _, r := range rows {
+					if r.SpoolFile == full && !aside[r.ID] {
+						if err := setAside(r, "The saved copy of this file on this Mac cannot be read.", infoErr); err != nil {
+							return report, fmt.Errorf("recover: %w", err)
+						}
+					}
+				}
+				continue
 			}
 			actualFiles[full] = true
 		}
@@ -1505,10 +1542,21 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		if ctx.Err() != nil {
 			return report, ctx.Err()
 		}
-		if r.RetiredBy != 0 {
+		if r.RetiredBy != 0 || aside[r.ID] {
 			continue // evidence has no retry, read or namespace authority
 		}
 		fileExists := actualFiles[r.SpoolFile]
+		// fail marks a row whose bytes are gone or belong to an older save.
+		fail := func(reason string) error {
+			changed, err := s.meta.MarkFailed(r.ID, reason)
+			if err == nil && !changed {
+				err = errors.New("the row disappeared")
+			}
+			if err != nil {
+				return setAside(r, reason, err)
+			}
+			return nil
+		}
 		if witness, err := s.meta.ReplacementWitness(r); err != nil {
 			return report, err
 		} else if witness != nil && r.DrainState == metadata.DrainDone {
@@ -1533,7 +1581,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			// A successor owns this name. Keep the older bytes as operator
 			// evidence, but never queue them to resurrect an earlier save.
 			if r.DrainState != metadata.DrainFailed {
-				if _, err := s.meta.MarkFailed(r.ID, "boot recovery: superseded by a newer save"); err != nil {
+				if err := fail("boot recovery: superseded by a newer save"); err != nil {
 					return report, fmt.Errorf("recover superseded row %d: %w", r.ID, err)
 				}
 			}
@@ -1544,7 +1592,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			if s.meta.Owner() != nil {
 				// The row never finalized a digest or durable written extents.
 				// A size-matching sparse file can still contain fabricated zeros.
-				if _, err := s.meta.HoldUnqualified(r.ID, r.NFSPath, r.SpoolFile, "boot recovery: interrupted write lacks a complete saved-byte proof"); err != nil {
+				if err := setAside(r, savedButUnproved, errors.New("still writing at exit")); err != nil {
 					return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
 				}
 				report.WritingFailedRows++
@@ -1566,13 +1614,14 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				sha, sz, hErr = s.hashFileOnRecovery(r.SpoolFile)
 			}
 			if hErr != nil {
-				return report, fmt.Errorf("recover: hash writing row %d spool file %s: %w", r.ID, r.SpoolFile, hErr)
+				if err := setAside(r, "The saved copy of this file on this Mac cannot be read.", hErr); err != nil {
+					return report, fmt.Errorf("recover: hash writing row %d spool file %s: %w", r.ID, r.SpoolFile, err)
+				}
+				continue
 			}
 			if !fileExists || sz == 0 {
-				if changed, mErr := s.meta.MarkFailed(r.ID, "writing-state row recovered after crash (no recoverable data)"); mErr != nil {
-					return report, fmt.Errorf("recover: mark writing row %d failed: %w", r.ID, mErr)
-				} else if !changed {
-					return report, fmt.Errorf("recover: writing row %d disappeared before failure transition", r.ID)
+				if err := fail("writing-state row recovered after crash (no recoverable data)"); err != nil {
+					return report, fmt.Errorf("recover: mark writing row %d failed: %w", r.ID, err)
 				}
 				if fileExists {
 					if rmErr := os.Remove(r.SpoolFile); rmErr != nil && !os.IsNotExist(rmErr) {
@@ -1594,10 +1643,8 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				} else if pruned {
 					continue
 				}
-				if changed, mErr := s.meta.MarkFailed(r.ID, "ready-state row missing spool file after crash"); mErr != nil {
-					return report, fmt.Errorf("recover: mark ready row %d failed: %w", r.ID, mErr)
-				} else if !changed {
-					return report, fmt.Errorf("recover: ready row %d disappeared before failure transition", r.ID)
+				if err := fail("ready-state row missing spool file after crash"); err != nil {
+					return report, fmt.Errorf("recover: mark ready row %d failed: %w", r.ID, err)
 				}
 				report.OrphanRowsFailed++
 			} else {
@@ -1613,31 +1660,33 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				} else if pruned {
 					continue
 				}
-				if changed, mErr := s.meta.MarkFailed(r.ID, "draining-state row missing spool file after crash"); mErr != nil {
-					return report, fmt.Errorf("recover: mark draining row %d failed: %w", r.ID, mErr)
-				} else if !changed {
-					return report, fmt.Errorf("recover: draining row %d disappeared before failure transition", r.ID)
+				if err := fail("draining-state row missing spool file after crash"); err != nil {
+					return report, fmt.Errorf("recover: mark draining row %d failed: %w", r.ID, err)
 				}
 				report.OrphanRowsFailed++
 			} else {
 				if rErr := s.meta.ResetToReady(r.ID); rErr != nil {
-					return report, fmt.Errorf("recover: reset draining row %d: %w", r.ID, rErr)
+					if err := setAside(r, "The upload of this file could not be started again.", rErr); err != nil {
+						return report, fmt.Errorf("recover: reset draining row %d: %w", r.ID, err)
+					}
+					continue
 				}
 				s.used.Add(r.Size)
 				report.DrainingReset++
 			}
 
 		case metadata.DrainDone:
-			// `done` = data is durably in MinIO; MarkDrainComplete already
-			// removed the spool file on success. A surviving file is a stale
-			// leftover from a crash in the narrow window between the SQL
-			// commit and the post-SQL unlink — safe to reclaim. Without this
-			// it stays in expectedFiles forever and the orphan scan never
-			// touches it. Code-reviewer slice-F HIGH fix.
-			if fileExists {
-				if rmErr := os.Remove(r.SpoolFile); rmErr != nil {
-					log.Printf("spool recover: done-row stale file remove %s: %v", r.SpoolFile, rmErr)
+			// The upload is complete, but the app stopped before it removed
+			// this copy. With the completion receipt the drainer checks the
+			// server copy and then removes this one (finishHeldWork). Without
+			// a receipt nothing proves that removal is safe: keep the bytes.
+			if fileExists && completing[r.ID] {
+				s.used.Add(r.Size)
+			} else if fileExists {
+				if err := s.setAsideFile(r.SpoolFile, r.NFSPath, "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."); err != nil {
+					return report, fmt.Errorf("recover: %w", err)
 				}
+				report.SetAside++
 			}
 
 		case metadata.DrainFailed:
@@ -1668,7 +1717,10 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			}
 			fi, statErr := os.Stat(r.SpoolFile)
 			if statErr != nil {
-				return report, fmt.Errorf("recover: stat failed row %d spool file %s: %w", r.ID, r.SpoolFile, statErr)
+				if err := setAside(r, "The saved copy of this file on this Mac cannot be read.", statErr); err != nil {
+					return report, fmt.Errorf("recover: stat failed row %d spool file %s: %w", r.ID, r.SpoolFile, err)
+				}
+				continue
 			}
 			diskSize := fi.Size()
 			// A SIZE MATCH NO LONGER PROVES THE FILE IS INTACT.
@@ -1715,16 +1767,18 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				if !r.PauseSince.IsZero() {
 					reset = s.meta.ResumeFailedPaused
 				}
-				if ok, rErr := reset(r.ID); rErr != nil {
-					return report, fmt.Errorf("recover: reset failed row %d: %w", r.ID, rErr)
-				} else if ok {
+				if ok, rErr := reset(r.ID); rErr != nil || !ok {
+					if err := setAside(r, "The upload of this file could not be started again.", rErr); err != nil {
+						return report, fmt.Errorf("recover: reset failed row %d: %w", r.ID, err)
+					}
+				} else {
 					s.used.Add(r.Size)
 					report.FailedResumed++
-				} else {
-					return report, fmt.Errorf("recover: failed row %d disappeared before retry transition", r.ID)
 				}
 			case r.Size == 0 && diskSize > 0:
-				return report, fmt.Errorf("recover: failed row %d has %d unclassified local bytes at %s", r.ID, diskSize, r.SpoolFile)
+				if err := setAside(r, savedButUnproved, fmt.Errorf("%d bytes on disk, no recorded size", diskSize)); err != nil {
+					return report, fmt.Errorf("recover: failed row %d: %w", r.ID, err)
+				}
 			case r.Size == 0:
 				if r.ID == latest[r.NFSPath] {
 					break
@@ -1772,6 +1826,19 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 		cloneHeld[r.ID] = true
 	}
 	owner := s.meta.Owner()
+	// hold sets a queued row aside and refuses reads of an older server copy.
+	hold := func(r *metadata.SpoolRow, reason string, cause error) error {
+		log.Printf("spool recover: row %d (%s) set aside: %v", r.ID, r.NFSPath, cause)
+		s.blockRead(r.NFSPath, r.ID)
+		if err := s.meta.SetAside(r.ID, reason); err != nil {
+			return fmt.Errorf("recover row %d: %w", r.ID, err)
+		}
+		if r.DrainState == metadata.DrainReady {
+			s.releaseCapacity(r.Size)
+		}
+		report.SetAside++
+		return nil
+	}
 	for _, r := range rows {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1793,8 +1860,8 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 					qualified = r.PunchedEnd == 0 && err == nil && size == r.Size && bytes.Equal(sha, r.SHA256)
 				}
 				if !qualified {
-					if _, err := s.meta.HoldUnqualified(r.ID, r.NFSPath, r.SpoolFile, "boot recovery: failed source lacks a complete saved-byte proof"); err != nil {
-						return fmt.Errorf("hold failed row %d: %w", r.ID, err)
+					if err := hold(r, savedButUnproved, errors.New("the failed upload's local copy is not verified")); err != nil {
+						return err
 					}
 				}
 			}
@@ -1802,7 +1869,10 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			continue
 		}
 		if r.DrainState != metadata.DrainReady {
-			return fmt.Errorf("recover row %d: unexpected state %s", r.ID, r.DrainState)
+			if err := hold(r, savedButUnproved, fmt.Errorf("unexpected state %s", r.DrainState)); err != nil {
+				return err
+			}
+			continue
 		}
 		if len(r.SHA256) != sha256.Size {
 			if pruned, err := s.pruneStaleDerivative(r, report, true, false); err != nil {
@@ -1810,11 +1880,9 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			} else if pruned {
 				continue
 			}
-			s.blockRead(r.NFSPath, r.ID)
-			if _, err := s.meta.HoldUnqualified(r.ID, r.NFSPath, r.SpoolFile, "boot recovery: missing finalized digest"); err != nil {
-				return fmt.Errorf("hold row %d: %w", r.ID, err)
+			if err := hold(r, savedButUnproved, errors.New("no recorded checksum")); err != nil {
+				return err
 			}
-			s.releaseCapacity(r.Size)
 			continue
 		}
 		sha, size, err := s.hashFileOnRecovery(r.SpoolFile)
@@ -1826,11 +1894,9 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			}
 			// Preserve every byte for the operator; refuse the stale backend
 			// image even if marking failed itself encounters a database error.
-			s.blockRead(r.NFSPath, r.ID)
-			if _, markErr := s.meta.HoldUnqualified(r.ID, r.NFSPath, r.SpoolFile, "boot recovery: local saved bytes failed integrity verification"); markErr != nil {
-				return fmt.Errorf("recover row %d integrity transition: %w", r.ID, markErr)
+			if err := hold(r, "The saved copy of this file on this Mac does not match its checksum, so it was not uploaded.", fmt.Errorf("size %d, want %d: %w", size, r.Size, err)); err != nil {
+				return err
 			}
-			s.releaseCapacity(r.Size)
 			continue
 		}
 		if cloneHeld[r.ID] || r.PunchedEnd != 0 || r.QualificationHold != "" {
@@ -1846,7 +1912,10 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			} else if pruned {
 				continue
 			}
-			return fmt.Errorf("recover row %d continuation custody: %w", r.ID, err)
+			if err := hold(r, savedButUnproved, err); err != nil {
+				return err
+			}
+			continue
 		}
 		mirror := owner.LookupByPath(r.NFSPath)
 		if mirror == nil && strings.HasPrefix(r.NFSPath, "/") {
@@ -1858,11 +1927,17 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			} else if pruned {
 				continue
 			}
-			return fmt.Errorf("recover row %d: saved bytes have no qualified mirror inode", r.ID)
+			if err := hold(r, "This save is complete on this Mac, but its name is no longer in the volume's file list, so it was not uploaded.", errors.New("no mirror entry")); err != nil {
+				return err
+			}
+			continue
 		}
 		witness, err := s.meta.ReplacementWitness(r)
 		if err != nil {
-			return err
+			if err := hold(r, savedButUnproved, err); err != nil {
+				return err
+			}
+			continue
 		}
 		e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile,
 			writtenEnd: r.Size, contiguousEnd: r.Size, closed: true, store: s, replacement: witness}
@@ -1969,21 +2044,6 @@ func (s *SpoolStore) pruneMissingDerivative(r *metadata.SpoolRow, report *Recove
 	return s.pruneStaleDerivative(r, report, false, true)
 }
 
-// logUnindexedSpoolEntries tells operators exactly what recovery is preserving.
-// Spool filenames are one-way hashes of the NFS path, so an unindexed entry can
-// never be attributed to a regenerable derivative; it is left untouched.
-func logUnindexedSpoolEntries(filesDir string, dirents []os.DirEntry, indexed map[string]struct{}) {
-	n := 0
-	for _, d := range dirents {
-		if _, ok := indexed[filepath.Join(filesDir, d.Name())]; !ok {
-			n++
-		}
-	}
-	log.Printf("spool recover: WARN %d unindexed file(s) in %s preserved untouched; names are opaque hashes "+
-		"so they cannot be attributed to a path. Inspect them, then move or remove them manually and restart.",
-		n, filesDir)
-}
-
 // MarkDrainComplete is the success path for the drainer (slice B). It
 // marks the SQL row done; ONLY on SQL success does it remove the spool
 // file from disk, release the capacity reservation, and evict the
@@ -2088,6 +2148,10 @@ func (s *SpoolStore) recordDrainDone(id int64, nfsPath, spoolFile string, size i
 // CompleteAcknowledgedDrain disposes only the source named by an acknowledged
 // completion token. Path-shard -> spool SQL lock matches OpenWrite/rename.
 func (s *SpoolStore) CompleteAcknowledgedDrain(item metadata.DrainCommitItem, result metadata.DrainCommitResult) error {
+	return s.completeAcknowledged(item, result, func() error { return os.Remove(item.SpoolFile) })
+}
+
+func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result metadata.DrainCommitResult, dispose func() error) error {
 	shard := s.pathShard(item.NFSPath)
 	shard.Lock()
 	defer shard.Unlock()
@@ -2097,7 +2161,7 @@ func (s *SpoolStore) CompleteAcknowledgedDrain(item metadata.DrainCommitItem, re
 	return s.meta.CleanupDrainCompletion(item, result, func() error {
 		e, ok := s.index.Lookup(item.NFSPath)
 		evicted := ok && e.ID() == item.SpoolID && s.index.DeleteIfMatches(item.NFSPath, e)
-		if err := os.Remove(item.SpoolFile); err != nil {
+		if err := dispose(); err != nil {
 			// No OpenWrite can replace this slot while its shard is held;
 			// cancellation/rename are excluded by the completion marker.
 			if evicted {
