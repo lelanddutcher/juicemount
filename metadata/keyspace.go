@@ -1438,6 +1438,12 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		noteScanFilteredSkip("reconcileDir", parentPath, 1)
 		return nil
 	}
+	// A folder rename is moving this folder's rows: read it after that, or
+	// every row that has not moved yet is written a second time.
+	if rc.folderMoves.busy(storeParent) {
+		rc.deferOwnedDir(dirInode)
+		return nil
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

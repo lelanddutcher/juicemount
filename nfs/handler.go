@@ -93,9 +93,6 @@ type JuiceMountHandler struct {
 	previewAfterRead func(previewJob, []byte, int64)
 	previewFinished  func(previewJob)
 
-	// Synthetic inode counter for locally-created entries (atomic)
-	inodeCounter atomic.Uint64
-
 	// Write size tracking: path → latest known size (for WCC accuracy).
 	// Sticky — entries persist after writers close (QA-16: concurrent
 	// closes must not lose the high-water mark).
@@ -1060,6 +1057,12 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 			h.invalidatePooledFDTree(oldDir)
 			h.invalidatePooledFDTree(newDir)
 		})
+		// A teammate's folder rename: descriptors opened by the old names while
+		// the rows moved, and the record of a partly listed folder.
+		store.SetOnPeerSubtreeMoved(func(oldDir, newDir string) {
+			h.invalidatePooledReadFDTree(oldDir)
+			h.renameDirListingTree(oldDir, newDir)
+		})
 		// R1: REMOTE mutations (a peer, the farm, OpenLoupe — this is an
 		// explicitly multi-writer product) reached the mirror and stopped there,
 		// so a pooled fd survived a delete/rename it never saw and kept serving
@@ -1682,10 +1685,10 @@ func (h *JuiceMountHandler) SetRedisClient(rc *metadata.RedisClient) {
 	h.redisClient.Store(rc)
 }
 
-// nextSyntheticInode returns a unique inode for locally-created entries.
-// Uses high bit set to distinguish from JuiceFS inodes.
+// nextSyntheticInode returns a unique inode for locally-created entries, also
+// across restarts. The high bit distinguishes it from JuiceFS inodes.
 func (h *JuiceMountHandler) nextSyntheticInode() uint64 {
-	return h.inodeCounter.Add(1) | (1 << 63)
+	return metadata.NewSyntheticInode()
 }
 
 // incActiveWriter records that a new write handle is in flight for this path.
@@ -2547,6 +2550,10 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 
 	// Look up by inode
 	e := h.store.LookupByInode(inode)
+	if e != nil && h.store.AwaitSubtreeMove(e.Path, subtreeMoveWait) {
+		// A teammate's rename of a folder above it was being applied.
+		e = h.store.LookupByInode(inode)
+	}
 	if e == nil {
 		// REMOVE is authoritative even when the entry was born offline with a
 		// synthetic inode. Finder legitimately keeps that old handle and can send
@@ -2657,6 +2664,10 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 	parts := splitPath(e.Path)
 	return h.continuationFS(inode, e), parts, nil
 }
+
+// subtreeMoveWait bounds how long a request waits for a teammate's folder
+// rename to be applied. An ordinary folder takes milliseconds.
+const subtreeMoveWait = 2 * time.Second
 
 func (h *JuiceMountHandler) deletedHandleFromShadow(inode uint64, shadow metadata.EvictedShadow) (billy.Filesystem, []string, error) {
 	entry := &metadata.Entry{

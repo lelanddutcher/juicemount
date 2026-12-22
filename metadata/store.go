@@ -314,6 +314,11 @@ type Store struct {
 	// changes an existing file (not this client's own echo). Guarded by mu.
 	onContentChanged func(path string, oldInode uint64)
 
+	// The folder rename being applied for another client, and the hook fired
+	// after it (peer_move.go).
+	subtreeMoving      atomic.Pointer[subtreeMove]
+	onPeerSubtreeMoved atomic.Pointer[func(oldDir, newDir string)]
+
 	// foregroundOwner: foreground_owner.go. Background publication skips a
 	// path a foreground NFS mutation owns.
 	foregroundOwner atomic.Pointer[foregroundOwnerFunc]

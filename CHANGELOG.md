@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A folder that a teammate renames or moves keeps its contents on every other
+  Mac. The Mac used to take over the folder's new name alone: the files below
+  it stayed listed at the old path, so the renamed folder looked empty, or its
+  files had 0 bytes, until the next full read of the volume. Now all rows
+  below the folder move with it, in small steps, so a folder of 10,000 files
+  does not hold up other changes. Files this Mac is still uploading into the
+  old folder stay reachable there.
+- A file saved after a restart can no longer push an unfinished upload of the
+  last session out of the Mac's listing. The temporary numbers for new files
+  started again at 1 with each start of the app; they are random now.
+
 ## 0.5.2 — 2026-12-17 (build 42)
 
 ### Highlights
