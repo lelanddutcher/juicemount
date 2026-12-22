@@ -1678,7 +1678,9 @@ func (k SpoolBaseKind) String() string {
 //	weak     base_ino = -2, base_mtime_ns, base_len
 //	present  base_ino > 0, base_ctime_ns >= 0, all four fields
 //	claimed  base_ino > 0, base_ctime_ns = -1; base_mtime_ns = 1 when the
-//	         inode is a complete, synced stage this row installed (Staged)
+//	         inode is a complete, synced stage this row installed (Staged);
+//	         otherwise base_mtime_ns and base_len are the file as it was
+//	         before this row's first write to it, or 0 when that is unknown
 //	moved    base_ino > 0, base_ctime_ns = -2, base_mtime_ns, base_len
 //	replace  base_ino > 0, base_ctime_ns = -3, base_mtime_ns, base_len
 //
@@ -1728,7 +1730,10 @@ func (b SpoolBase) columns() (ino, mtimeNs, ctimeNs, length int64) {
 		if b.Staged {
 			return int64(b.Ino), spoolBaseClaimStaged, spoolBaseCtimeClaim, 0
 		}
-		return int64(b.Ino), 0, spoolBaseCtimeClaim, 0
+		if b.MtimeNs == spoolBaseClaimStaged {
+			return int64(b.Ino), 0, spoolBaseCtimeClaim, 0
+		}
+		return int64(b.Ino), b.MtimeNs, spoolBaseCtimeClaim, b.Len
 	case SpoolBaseMoved:
 		if b.Ino == 0 || b.Ino > 1<<62 {
 			return 0, 0, 0, 0
@@ -1752,7 +1757,10 @@ func spoolBaseFromColumns(ino, mtimeNs, ctimeNs, length int64) SpoolBase {
 	case ino == spoolBaseInoWeak:
 		return SpoolBase{Kind: SpoolBaseWeak, MtimeNs: mtimeNs, Len: length}
 	case ino > 0 && ctimeNs == spoolBaseCtimeClaim:
-		return SpoolBase{Kind: SpoolBaseClaimed, Ino: uint64(ino), Staged: mtimeNs == spoolBaseClaimStaged}
+		if mtimeNs == spoolBaseClaimStaged {
+			return SpoolBase{Kind: SpoolBaseClaimed, Ino: uint64(ino), Staged: true}
+		}
+		return SpoolBase{Kind: SpoolBaseClaimed, Ino: uint64(ino), MtimeNs: mtimeNs, Len: length}
 	case ino > 0 && ctimeNs == spoolBaseCtimeMoved:
 		return SpoolBase{Kind: SpoolBaseMoved, Ino: uint64(ino), MtimeNs: mtimeNs, Len: length}
 	case ino > 0 && ctimeNs == spoolBaseCtimeRepl:
@@ -1788,6 +1796,13 @@ func (s *SpoolStore) ClaimDrainBase(id int64, ino uint64) error {
 	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino})
 }
 
+// ClaimDrainBaseOver is ClaimDrainBase for an in-place rewrite. mtimeNs and
+// length are the file as it is now: a crash between this record and the first
+// write leaves that file on the server, and the next run must know it.
+func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, length int64) error {
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, Len: length})
+}
+
 // ClaimDrainBaseStaged records that this row is installing (or installed)
 // the complete, synced stage with inode ino at its name. Called BEFORE the
 // install rename: a rename that lands while its reply is lost (link drop)
@@ -1798,14 +1813,14 @@ func (s *SpoolStore) ClaimDrainBaseStaged(id int64, ino uint64) error {
 }
 
 func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase) error {
-	cIno, cMt, cCt, _ := b.columns()
+	cIno, cMt, cCt, cLen := b.columns()
 	if cIno <= 0 {
 		return fmt.Errorf("spool claim base %d: invalid inode %d", id, b.Ino)
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=0
-	 WHERE id=? AND drain_state=?`, cIno, cMt, cCt, id, DrainDraining)
+	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?
+	 WHERE id=? AND drain_state=?`, cIno, cMt, cCt, cLen, id, DrainDraining)
 	if err != nil {
 		return fmt.Errorf("spool claim base %d: %w", id, err)
 	}

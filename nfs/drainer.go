@@ -1733,6 +1733,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if isOS {
 		copyDst = fuseDurableFile{File: osf}
 	}
+	if tgt.keep > 0 {
+		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
+	}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
 	ph.mark_(&ph.copy)
