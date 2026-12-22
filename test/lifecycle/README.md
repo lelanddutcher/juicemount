@@ -10,44 +10,94 @@ The volume must come back by itself after quit, logout, restart, update and powe
 - `app/JuiceMount/Tests/LifecycleDecisionProbe.swift` covers the app's side of both.
 - `test/lifecycle/test_run.sh` checks the script below with stand-in commands.
 
-**On a real Mac, before a release.** `run.sh` measures the installed app. Target for every row: the volume is mounted and
-writable within 60 seconds, with 0 alerts.
+**On a real Mac, before a merge or a release.** `run.sh` measures the installed app. Target for every row: the volume is
+mounted and writable within 60 seconds, with 0 windows or alerts and 0 password prompts.
+
+## Never on a Mac whose volume holds real work
+
+The run kills the app and the service, replaces the app, and stops the system during uploads. Use a test Mac or a virtual
+machine, a test server and a test volume. `begin` refuses a Mac that already has a JuiceMount volume, app or settings that
+this test did not create. Only a person at a terminal can overrule that, by typing an exact sentence.
+
+The Mac ends on the test build, and the test volume keeps the folder `juicemount-lifecycle-copy`. Erase both afterwards.
 
 ## Before the run
 
-- Use a test Mac or a virtual machine, a test server and a test volume. Power is cut on purpose.
-- Use two signed, notarized builds: the released one and the new one.
-- Give the terminal the Accessibility permission. Without it the script cannot count alerts, and the row fails.
-- Turn "Start at login" **off** for one full run and **on** for another.
-- The script never forces an unmount. It writes one small file on the volume and removes it. Two steps end a process on
-  purpose: `service-kill` ends the background service, `update-mounted` ends the app.
-- Allow administrator prompts only in step 1.
+- Three signed builds. **RELEASED**: the released build. **A** and **B**: two builds of the new code from two different
+  commits. The hand-over between A and B is the new part; the released build only shows the older path.
+- "Start at login" **off**. Then only the background service can bring the volume back.
+- FileVault off and automatic login on. Then an agent can do `restart` and `crash` alone. Without it, a person logs in.
+- `sudo` without a password for the test user. Without it, a person does those two steps (see below).
+- Run `begin` **before** JuiceMount is installed for the first time.
 
-## Run
+## The run
 
-1. Install the released build. Finish the setup, including both switches in Login Items. Click Start and answer the prompts.
-2. `./run.sh begin /Volumes/<name>`, then `./run.sh start`
-3. `./run.sh quit`, then `./run.sh relaunch`
-4. `./run.sh arm restart`, then choose Restart from the Apple menu. Log in and touch nothing for 60 seconds.
-5. `./run.sh arm logout`, log out, log in, wait 60 seconds.
-6. `./run.sh service-kill`. The volume must come back without a click.
-7. Click Stop everything, `./run.sh stopped`, `./run.sh arm stopped-restart`, then Restart. Log in and touch nothing for
-   60 seconds: the volume must stay away the whole time. Click Start.
-8. `./run.sh update <new JuiceMount.app>`. Repeat the whole run once with a real "Check for Updates".
-9. Install the released build again and start it. `./run.sh update-mounted <new JuiceMount.app>`: the app is replaced while
-   the previous service still holds the volume.
-10. `./run.sh arm power-off`, start copying a large file to the volume, then cut the power (virtual machine: stop it
-   without a shutdown). Start the Mac, log in, wait 60 seconds. The copied part must upload.
-11. `./run.sh finish` prints the table and fails if any row failed.
+`./run.sh plan` prints this list. `agent`: also over SSH, nobody at the screen. `person`: at the screen.
 
-## Check by hand
+```plan
+agent  | ./run.sh begin /Volumes/<name>
+person | Install the RELEASED build, finish the setup, click Start, answer the prompts
+person | ./run.sh start
+agent  | ./run.sh quit
+agent  | ./run.sh relaunch
+agent  | ./run.sh update-mounted <A.app>
+agent  | ./run.sh service-kill
+agent  | ./run.sh update <B.app>
+agent  | ./run.sh update-mounted <A.app>
+agent  | ./run.sh update-open <B.app>
+agent  | ./run.sh restart
+agent  | ./run.sh crash
+person | Click Stop everything
+person | ./run.sh arm stopped-restart
+person | Apple menu, Restart. Log in, wait 60 seconds
+person | ./run.sh arm stopped-logout
+person | Log out, log in, wait 60 seconds
+person | Click Start, wait until the volume is there
+person | ./run.sh arm logout
+person | Log out, log in, wait 60 seconds
+person | Click Stop everything, then: sudo rmdir /Volumes/<name>
+person | Click Start and Cancel the password prompt. Click Mount Now and type the password
+person | ./run.sh note cancelled-prompt PASS|FAIL "<what you saw>"
+person | Click Stop everything
+agent  | ./run.sh install <RELEASED.app>
+person | Click Start, wait until the volume is there
+agent  | ./run.sh update <A.app>
+agent  | ./run.sh finish
+```
+
+An agent alone does the first 12 lines, except the setup. A person is needed for one setup and one sitting of about
+15 minutes. Close all JuiceMount windows before `start`, because an open window counts. If macOS asks whether "bash" may
+use a network volume, click Allow.
+
+Each step prints one row and has a time limit. A step that comes over SSH runs in the session at the screen by itself.
+
+- `restart` quits the app as macOS does, then restarts. `crash` copies files, then stops the system without a shutdown.
+- Without `sudo`: `./run.sh arm restart` and restart from the Apple menu. `./run.sh arm crash`, copy files, cut the power.
+  For a virtual machine, the host can stop it in the same way.
+- `update-mounted` ends the app as a crash does, so the previous service still holds the volume.
+- `update-open` also keeps a file open for longer than one release attempt. The volume must stay, then hand over.
+- Updating from the released build after a Quit is also the case "Stop on the old build, then update": that build writes
+  the same record for both. The volume comes back this one time. This is intended.
+
+## Reading the result
+
+| Result | Meaning |
+|---|---|
+| `PASS` | The target is met |
+| `FAIL` | It is not. One such row decides against the merge |
+| `HAND` | The volume is right, but the script could not count windows. Look at the screen, then `./run.sh note <step> PASS\|FAIL "<what you saw>"` |
+| `WAITS` | macOS removed `/Volumes/<name>` at boot. Accepted: no password prompt while the app is closed, exactly one after it opens. Open the app and type the password before the next step |
+
+`finish` prints the table, what is missing, and `VERDICT: MERGE` or `VERDICT: DO NOT MERGE YET`. A step that stops with
+"nothing was done" or "not measured" writes no row: fix the cause and run it again. `folders.tsv` holds the mount folder before
+and after each login.
+
+## By hand before a release, not for the merge
 
 | Step | Do | Expected |
 |---|---|---|
-| Stopped volume | Stop everything, then Cmd-Q. Then Restart from the Apple menu | No question. The restart is not blocked. The volume stays off after login |
-| Power loss, then update | Arm `power-off`, cut the power, replace the app before the first login | Mounted; no file deleted by hand |
-| Cancelled prompt | New user account, Start, click Cancel. Then Mount Now. Then Stop everything, Start | Each button works |
-| Upload running | Save a large file, choose Stop everything and confirm | It stops. The file uploads after the next Start |
-| Restart without the app | Turn "Start at login" off, Quit, restart, log in, wait 60 seconds. Then open the app | No password prompt before the app opens. The volume is mounted, at the latest after the app opens |
+| Real update | Use "Check for Updates" in the released build | As the `update` row |
+| Real power cut | Cut the power of a physical Mac during a copy | As the `crash` rows |
+| Start at login on | Restart with the setting on | Mounted, no window |
 | Two copies | Open a second copy of another build while the first has the volume mounted | The second copy refuses. The first keeps its volume |
-| Update with an open file | Quit anyway with a file open, update, open the app | The menu names the app that holds the file. Playback from the volume does not stutter. After it closes, the volume comes back within about a minute |
+| Open file | During `update-open`, open the menu | It names the app that holds the file |
