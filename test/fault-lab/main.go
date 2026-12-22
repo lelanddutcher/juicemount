@@ -52,6 +52,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "strace is not installed: no slow flushes")
 		*stalls = 0
 	}
+	if *stalls > 0 {
+		all = append(all, stuckUpload())
+	}
 	for i := 1; i <= *stalls; i++ {
 		all = append(all, slowFlush(i, 5*time.Second), slowFlush(i, 15*time.Second))
 	}
