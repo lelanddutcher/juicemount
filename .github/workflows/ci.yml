@@ -180,6 +180,7 @@ jobs:
           JM_NET_SERVER_URL: https://link.example.com:30193
           JM_NET_NAS_ROUTE: 192.0.2.0/24
         run: |
+          bash test/lifecycle/test_run.sh
           find scripts server/scripts test -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
           node --check internal/manager/static/app.js
           docker compose -f server/docker-compose.yml config --quiet
@@ -341,6 +342,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
             app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
           "$scratch/serving-agent-decision-probe"
+          swiftc -parse-as-library -o "$scratch/lifecycle-decision-probe" \
+            app/JuiceMount/Tests/LifecycleDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/LifecycleDecisions.swift
+          "$scratch/lifecycle-decision-probe"
           swiftc -parse-as-library -o "$scratch/shutdown-outcome-probe" \
             app/JuiceMount/Tests/ShutdownOutcomeProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ShutdownOutcome.swift
           "$scratch/shutdown-outcome-probe"

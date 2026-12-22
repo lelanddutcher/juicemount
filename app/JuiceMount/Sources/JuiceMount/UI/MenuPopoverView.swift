@@ -2324,6 +2324,13 @@ struct MenuPopoverView: View {
 
     @ViewBuilder
     private var primaryActionButton: some View {
+        if let waiting = server.handOverStatus {
+            Text(waiting)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+        }
         switch server.state {
         case .idle:
             ActionButton(

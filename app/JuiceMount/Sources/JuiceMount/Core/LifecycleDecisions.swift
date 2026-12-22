@@ -1,0 +1,99 @@
+import Foundation
+
+/// What Quit does before it touches the volume. Pure, so the choice is checked
+/// by Tests/LifecycleDecisionProbe.swift without a running app.
+enum QuitStep: Equatable {
+    /// Nothing of this app is connected. Quit at once, with no question.
+    case quitNow
+    /// No copy can be under way: release what is left, with no upload question.
+    /// The service refuses by itself if it does find an unfinished upload.
+    case disconnect
+    /// The volume is on, or its state is not known: check the upload queue.
+    case askAboutUploads
+}
+
+/// What NFSServerQuitState() reports (same raw values).
+enum QuitState: Int32 {
+    case unknown = 0
+    case stopped = 1
+    case active = 2
+    case busy = 3
+    case noService = 4
+    case otherBuild = 5
+}
+
+enum QuitDecision {
+    static func next(state: QuitState, volumeMounted: Bool) -> QuitStep {
+        switch state {
+        case .stopped, .busy:
+            return .disconnect
+        case .noService:
+            return volumeMounted ? .askAboutUploads : .quitNow
+        case .otherBuild:
+            // The previous version's service keeps its volume and its queue.
+            return .quitNow
+        case .active, .unknown:
+            return .askAboutUploads
+        }
+    }
+}
+
+/// The answer of NFSServerHandOver (bridge/serving_handover.go).
+struct HandOverReply: Decodable, Equatable {
+    var state: String
+    var waitingFor: String?
+    var count: Int?
+
+    enum CodingKeys: String, CodingKey { case state, count, waitingFor = "waiting_for" }
+
+    static func decode(_ raw: String?) -> HandOverReply {
+        raw.flatMap { try? JSONDecoder().decode(HandOverReply.self, from: Data($0.utf8)) }
+            ?? HandOverReply(state: "unknown")
+    }
+}
+
+enum HandOverStep: Equatable {
+    /// The previous service ends by itself; macOS starts the new one.
+    case waitForNewService
+    /// The previous service is idle but cannot end by itself.
+    case registerAgain
+    /// It still serves a volume: check for open files, then ask it to release.
+    case checkVolume
+    case wait(String)
+    case refuse
+}
+
+/// How the new version takes over from the previous version's service after an
+/// update. It never replaces a service that may still hold a volume.
+enum HandOverDecision {
+    /// `earlierExits`: how often a service already ended in this hand-over and
+    /// another build answered again. Then macOS still starts the other copy.
+    static func next(_ reply: HandOverReply, earlierExits: Int) -> HandOverStep {
+        switch reply.state {
+        case "leaving": return earlierExits == 0 ? .waitForNewService : .registerAgain
+        case "replace": return .registerAgain
+        case "waiting":
+            switch reply.waitingFor {
+            case "volume": return .checkVolume
+            case "uploads": return .wait(uploadsMessage(reply.count ?? 0))
+            case "files": return .wait(prefix + "release the volume. Close files and windows that are open on it.")
+            default: return .wait(prefix + "finish a start or a stop.")
+            }
+        default: return .refuse // our own busy service, or no clear answer
+        }
+    }
+
+    /// nil when the previous version may be asked to release its volume. A
+    /// queued upload continues in the new version; a running one is not cut.
+    static func holdsVolume(runningUploads: Int?, openIn apps: [String]) -> String? {
+        guard let runningUploads else { return prefix + "answer. If this does not end, restart the Mac." }
+        if runningUploads > 0 { return uploadsMessage(runningUploads) }
+        if !apps.isEmpty { return prefix + "release the volume. Close its files in: \(apps.joined(separator: ", "))." }
+        return nil
+    }
+
+    private static let prefix = "Update almost done. Waiting for the previous version of JuiceMount to "
+    private static func uploadsMessage(_ n: Int) -> String {
+        prefix + "finish \(n) upload\(n == 1 ? "" : "s")."
+    }
+}

@@ -48,6 +48,13 @@ char* NFSServerLastShutdownOutcome(void);
 // Hard stop for Quit, logout, restart and update: as Shutdown (0) or
 // ShutdownForced (1), but the volume comes back at the next launch.
 int NFSServerQuit(int allowPending);
+// What Quit has to ask about: 0 unknown, 1 stopped, 2 active, 3 a Start or Stop
+// is running, 4 no service, 5 a service of another build.
+int NFSServerQuitState(void);
+// After an update: ask the previous build's service to make room. JSON
+// {"state":...,"waiting_for":...,"count":n}. Never forces an unmount; pass 1
+// only after checking that no file on the volume is open.
+char* NFSServerHandOver(int stopVolume);
 int NFSServerIsRunning(void);
 // Live macOS Network.framework path-cost signal. Expensive or constrained
 // paths force metered policy; clearing both restores passive classification.

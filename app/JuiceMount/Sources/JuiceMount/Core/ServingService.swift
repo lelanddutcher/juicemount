@@ -127,11 +127,13 @@ enum ServingService {
         }
         // SMAppService can report .enabled for an orphaned BTM entry or an
         // unloaded launchd job. If nothing answers control.sock, re-register
-        // exactly once. If anything answers (another build, busy), refuse and
-        // leave the registration alone: a mount may be live behind it.
+        // exactly once. If another build answers, this is the first launch
+        // after an update: finish the hand-over. A busy service of this build
+        // keeps its registration: a mount may be live behind it.
         var probe = pollServiceStatus(seconds: 5)
         // A registration made moments ago by the loop above is not retried.
         var reRegistered = attemptedRegister
+        var earlierExits = 0
         while true {
             switch ServingAgentDecision.recovery(agentStatus: agent.status, probe: probe, alreadyReRegistered: reRegistered) {
             case .ready:
@@ -154,9 +156,95 @@ enum ServingService {
                 }
                 probe = pollServiceStatus(seconds: 5)
             case .fail(let message):
-                throw Failure.unavailable(message)
+                guard probe == .buildMismatchOrBusy, earlierExits < 3,
+                      finishHandOver(earlierExits: earlierExits) else {
+                    throw Failure.unavailable(message)
+                }
+                earlierExits += 1
+                reRegistered = false
+                // launchd waits up to 10 s before it starts a job again.
+                probe = pollServiceStatus(seconds: 20)
             }
         }
+    }
+
+    /// Where the previous version's volume and upload queue are found, and who
+    /// shows what the hand-over waits for. Set once by ServerController.
+    struct HandOverContext: Sendable {
+        let mountPoint: String
+        let metricsAddr: String
+        let show: @Sendable (String?) -> Void
+    }
+    nonisolated(unsafe) static var handOverContext: HandOverContext?
+
+    /// After an update the previous build's service may still run. Get it to
+    /// release its volume and end, and wait as long as an upload or an open
+    /// file needs. True when a new service is due; false when nothing is known.
+    private static func finishHandOver(earlierExits: Int) -> Bool {
+        let context = handOverContext
+        defer { context?.show(nil) }
+        var stopVolume = false
+        var unclear = 0
+        while true {
+            let reply = NFSBridge.handOver(stopVolume: stopVolume)
+            stopVolume = false
+            log.info("hand-over: \(reply.state, privacy: .public) \(reply.waitingFor ?? "", privacy: .public)")
+            switch HandOverDecision.next(reply, earlierExits: earlierExits) {
+            case .waitForNewService:
+                return true
+            case .registerAgain:
+                return registerAgain()
+            case .checkVolume:
+                guard let context else { return false }
+                let running = NFSBridge.spoolStatus(metricsAddr: context.metricsAddr).map { Int($0.inProgress) }
+                if let reason = HandOverDecision.holdsVolume(
+                    runningUploads: running, openIn: openApps(on: context.mountPoint)) {
+                    context.show(reason)
+                    Thread.sleep(forTimeInterval: 3)
+                } else {
+                    stopVolume = true
+                }
+            case .wait(let reason):
+                context?.show(reason)
+                Thread.sleep(forTimeInterval: 3)
+            case .refuse:
+                // One lost answer is not a decision; three are.
+                unclear += 1
+                if reply.state == "same-build" || unclear >= 3 { return false }
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+    }
+
+    /// An unknown census does not block: the release is an ordinary unmount,
+    /// which macOS refuses while a file is open.
+    private static func openApps(on mountPoint: String) -> [String] {
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var apps: [String] = []
+        Task.detached {
+            if let census = await VolumeHolders.census(path: mountPoint) {
+                apps = census.fileApps + census.folderApps
+            }
+            done.signal()
+        }
+        done.wait()
+        return apps
+    }
+
+    /// Unregister ends the idle previous service; register starts this build's.
+    /// macOS can refuse to register for a moment after an unregister.
+    private static func registerAgain() -> Bool {
+        do { try agent.unregister() } catch {
+            log.warning("hand-over unregister failed (continuing to register): \(error.localizedDescription, privacy: .public)")
+        }
+        for _ in 0..<5 {
+            do { try agent.register(); return true } catch {
+                log.warning("hand-over register failed: \(error.localizedDescription, privacy: .public)")
+                if agent.status == .enabled { return true }
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+        return false
     }
 
     /// Polls the read-only status until the service is ready or the budget

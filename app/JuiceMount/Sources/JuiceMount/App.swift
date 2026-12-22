@@ -189,8 +189,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
         quitCheckInFlight = true
-        checkSpoolForQuit(metricsAddr: server?.preferences.metricsAddr ?? "127.0.0.1:11050")
+        decideQuit()
         return .terminateLater
+    }
+
+    /// Ask the service over its private socket whether anything is connected.
+    /// The control port is closed while the volume is stopped, so its silence
+    /// must not raise "Can't verify the upload queue" and block a Mac restart.
+    private func decideQuit() {
+        let metricsAddr = server?.preferences.metricsAddr ?? "127.0.0.1:11050"
+        let mountPoint = server?.preferences.mountPoint ?? ""
+        Task { @MainActor in
+            let step = await Task.detached {
+                QuitDecision.next(state: NFSBridge.quitState, volumeMounted: MountTable.isMounted(mountPoint))
+            }.value
+            switch step {
+            case .quitNow:
+                self.quitCheckInFlight = false
+                NSApp.reply(toApplicationShouldTerminate: true)
+            case .disconnect:
+                self.runShutdownForQuit()
+            case .askAboutUploads:
+                self.checkSpoolForQuit(metricsAddr: metricsAddr)
+            }
+        }
     }
 
     private func checkSpoolForQuit(metricsAddr: String) {

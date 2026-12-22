@@ -22,6 +22,9 @@ public final class ServerController {
     public private(set) var state: ServerState = .idle
     public private(set) var stats: NFSBridge.Stats = .zero
     public private(set) var lastError: String?
+    /// After an update: what the previous version still has to finish before
+    /// this one can start. nil when nothing is waited for.
+    public private(set) var handOverStatus: String?
     public private(set) var offlineChangeInFlight = false
 
     /// Live JuiceMount Link pairing/route verification shown in Preferences.
@@ -218,6 +221,9 @@ public final class ServerController {
         // Start observing path cost before auto-start. The first update is
         // awaited on workQueue in start(), never on MainActor.
         NetworkCostMonitor.shared.begin()
+        ServingService.handOverContext = .init(
+            mountPoint: preferences.mountPoint, metricsAddr: preferences.metricsAddr,
+            show: { [weak self] text in Task { @MainActor in self?.handOverStatus = text } })
         // Reflect the actual Go-side state on launch
         if NFSBridge.isRunning {
             self.state = .running
