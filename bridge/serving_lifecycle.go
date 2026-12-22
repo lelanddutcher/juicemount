@@ -52,6 +52,9 @@ type servingStopNote struct {
 // loginSession names this boot and login; "" when it is not known.
 var loginSession = nativeLoginSession
 
+// readStopNote returns the note for a stopped record. The note is written just
+// before its record, so after a crash between the two it is one revision ahead;
+// it then already says what the user last asked for.
 func readStopNote(scope appisolation.Scope, revision uint64) servingStopNote {
 	dir, err := os.Open(scope.Root)
 	if err != nil {
@@ -65,7 +68,7 @@ func readStopNote(scope appisolation.Scope, revision uint64) servingStopNote {
 	defer f.Close()
 	var n servingStopNote
 	if privateOwnerRecord(f, 4096) != nil || json.NewDecoder(io.LimitReader(f, 4096)).Decode(&n) != nil ||
-		n.Version != 1 || n.Revision != revision {
+		n.Version != 1 || n.Revision != revision && n.Revision != revision+1 {
 		return servingStopNote{}
 	}
 	return n
@@ -113,11 +116,9 @@ func recordServingStop(reason stopReason) (uint64, error) {
 		!servingComesBack(r, readStopNote(scope, r.Revision).Reason) {
 		reason = stopByUser
 	}
-	revision, err := stopServingDesired()
-	if err == nil {
+	return stopServingDesiredAfter(func(revision uint64) {
 		writeStopNote(scope, servingStopNote{Revision: revision, Reason: reason, Session: loginSession()})
-	}
-	return revision, err
+	})
 }
 
 // servingEngineIdle: this process holds no part of a volume.
@@ -202,11 +203,11 @@ func settleServingRecordLocked() error {
 			return err
 		}
 	}
+	writeStopNote(scope, note)
 	if err := publishServingDesired(scope, servingDesiredRecord{Version: 1, Build: version.Commit, Root: scope.Root,
 		Revision: r.Revision + 1, Desired: "stopped", Config: r.Config, NFSPhase: "none"}); err != nil {
 		return err
 	}
-	writeStopNote(scope, note)
 	jmlog.Info("settled an earlier volume record", "was", r.Desired, "nfs_phase", r.NFSPhase, "other_build", r.Build != version.Commit)
 	return nil
 }
@@ -245,7 +246,9 @@ func servingResidueGone(scope appisolation.Scope, isolated bool, r servingDesire
 		if e.Path == "" || e.Source == "" || e.Type == "" {
 			return errors.New("the mount table is incomplete")
 		}
-		if under(e.Path, r.Config.MountPoint) || under(e.Path, r.Config.FUSEPath) ||
+		// The cache filesystem is mounted below FUSEPath+".generations"
+		// (health.reserveFUSEGeneration), not at FUSEPath.
+		if under(e.Path, r.Config.MountPoint) || under(e.Path, r.Config.FUSEPath) || under(e.Path, r.Config.FUSEPath+".generations") ||
 			journal != nil && e.Source == journal.Spec.Source || r.NFSRecord != nil && e.Source == r.NFSRecord.Spec.Source {
 			return fmt.Errorf("%s is still mounted", e.Path)
 		}
@@ -354,8 +357,9 @@ func automaticStartEligible() bool {
 	if err != nil {
 		return errors.Is(err, os.ErrNotExist)
 	}
-	servingDesiredMu.Lock()
-	defer servingDesiredMu.Unlock()
+	// Without servingDesiredMu: settling holds it while it reads the mount
+	// table, and the app allows this question 250 ms. Both files are replaced
+	// atomically, and the Start that follows decides again under the lock.
 	r, err := readServingDesiredRecord(scope, servingDesiredLeaf)
 	if err != nil {
 		return errors.Is(err, os.ErrNotExist) // never started before

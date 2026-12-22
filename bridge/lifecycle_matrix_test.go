@@ -422,6 +422,9 @@ func (m *simMac) stop() {
 	}
 }
 
+func (m *simMac) tryQuit() { m.call("quit", 0) }
+func (m *simMac) tryStop() { m.call("shutdown-forced") }
+
 // pendingAdmission rewinds the intent to the moment before the mount finished.
 func (m *simMac) pendingAdmission() {
 	servingDesiredMu.Lock()

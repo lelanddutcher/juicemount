@@ -205,7 +205,9 @@ func publishServingDesired(scope appisolation.Scope, r servingDesiredRecord) err
 }
 
 // publishServingLeaf replaces one private control file atomically and durably.
-func publishServingLeaf(scope appisolation.Scope, name string, b []byte) error {
+var publishServingLeaf = writeServingLeaf
+
+func writeServingLeaf(scope appisolation.Scope, name string, b []byte) error {
 	if err := scope.RequireChild(filepath.Join(scope.Root, name)); err != nil {
 		return err
 	}
@@ -326,6 +328,11 @@ func admitServingRecovery(expected servingDesiredRecord) (servingDesiredRecord, 
 }
 
 func stopServingDesired() (uint64, error) {
+	return stopServingDesiredAfter(func(uint64) {})
+}
+
+// before runs with the new revision just before the record is written.
+func stopServingDesiredAfter(before func(uint64)) (uint64, error) {
 	if !servingProcessMode.Load() {
 		return 0, nil
 	}
@@ -343,6 +350,7 @@ func stopServingDesired() (uint64, error) {
 		old.NFSPhase = "none"
 	}
 	old.Desired = "stopped"
+	before(old.Revision)
 	if err := writeServingDesired(old); err != nil {
 		return 0, err
 	}
