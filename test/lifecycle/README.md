@@ -23,7 +23,7 @@ The Mac ends on the test build, and the test volume keeps the folder `juicemount
 
 ## Before the run
 
-- Three signed builds. **RELEASED**: the released build. **A** and **B**: two builds of the new code from two different
+- Three signed, notarized builds. **RELEASED**: the released build. **A** and **B**: two builds of the new code from two different
   commits. The hand-over between A and B is the new part; the released build only shows the older path.
 - "Start at login" **off**. Then only the background service can bring the volume back.
 - FileVault off and automatic login on. Then an agent can do `restart` and `crash` alone. Without it, a person logs in.
