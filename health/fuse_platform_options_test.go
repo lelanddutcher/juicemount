@@ -12,7 +12,7 @@ func TestJuiceFSMountPlatformOptions(t *testing.T) {
 		goos string
 		want []string
 	}{
-		{name: "macOS accepts xattrs and hides internal mount", goos: "darwin", want: []string{"--enable-xattr", "-o", "nobrowse,daemon_timeout=900"}},
+		{name: "macOS keeps ._ files, accepts xattrs and hides internal mount", goos: "darwin", want: []string{"--enable-xattr", "-o", "nobrowse,native_xattr,daemon_timeout=900"}},
 		{name: "Linux does not receive macOS FUSE option", goos: "linux"},
 		{name: "other platforms remain option-free", goos: "freebsd"},
 	}
@@ -39,7 +39,7 @@ func TestDesktopMountSelectsNativeXattrsOnlyOnMacOS(t *testing.T) {
 	if xattrCount != 1 || slices.Index(mac, "--enable-xattr") != len(base) {
 		t.Fatalf("macOS direct mount must enable native xattrs once: %v", mac)
 	}
-	if slices.Contains(linux, "--enable-xattr") || slices.Contains(linux, "nobrowse,daemon_timeout=900") {
+	if slices.Contains(linux, "--enable-xattr") || slices.Contains(linux, "nobrowse,native_xattr,daemon_timeout=900") {
 		t.Fatalf("Linux direct mount inherited macOS options: %v", linux)
 	}
 	for _, args := range [][]string{mac, linux} {
