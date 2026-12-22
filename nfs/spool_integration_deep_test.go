@@ -183,7 +183,7 @@ func testSpoolRecoverOnBootDispositions(t *testing.T, uncertain bool) {
 	if err := os.Remove(eMissing.SpoolFilePath()); err != nil {
 		t.Fatalf("remove missing file: %v", err)
 	}
-	// (5) empty orphan file with no SQL row (kept in quarantine/)
+	// (5) empty orphan file with no SQL row (left in place and listed)
 	orphan := filepath.Join(root, SpoolFilesSubdir, "orphan-file")
 	if err := os.WriteFile(orphan, nil, 0o600); err != nil {
 		t.Fatalf("write orphan: %v", err)
@@ -199,7 +199,7 @@ func testSpoolRecoverOnBootDispositions(t *testing.T, uncertain bool) {
 	if err != nil {
 		t.Fatalf("RecoverOnBoot: %v", err)
 	}
-	requireSetAsideFile(t, s2, orphan, "")
+	requireSetAsideFile(t, s2, orphan, "", false)
 	wantReset, wantReady := 0, 2
 	if uncertain {
 		wantReset, wantReady = 1, 1

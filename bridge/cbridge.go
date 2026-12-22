@@ -2578,18 +2578,10 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 					// drainer.Start so it doesn't race with worker
 					// claims on the `draining`-state rows it resets.
 					//
-					// Deadline is generous (5 min, up from 30s): recovery
-					// integrity outranks a slow boot, and the bound grows with
-					// the bytes to verify. At 50k+ rows the per-row
-					// SQL writes + writing-row hashes can exceed 30s; a timeout
-					// left `draining` rows unreset so their bytes never drained
-					// to MinIO (silent loss until the next reboot re-ran
-					// recovery). 5 min completes any realistic count while still
-					// bounding a truly-wedged disk. Recovery is idempotent, so a
-					// rare timeout still recovers on the next boot.
-					recCtx, recCancel := context.WithTimeout(context.Background(), spool.RecoveryTimeout())
-					recReport, recErr := spool.RecoverOnBoot(recCtx)
-					recCancel()
+					// No time limit: the time grows with the waiting bytes, and
+					// a limit would refuse the volume for one slow disk. A file
+					// whose read stops making progress is left for a later start.
+					recReport, recErr := spool.RecoverOnBoot(context.Background())
 					if recErr != nil {
 						spoolStartErr = fmt.Errorf("recover local spool before serving: %w", recErr)
 						spool.Stop()

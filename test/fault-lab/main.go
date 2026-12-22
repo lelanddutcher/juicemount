@@ -1,7 +1,7 @@
 // fault-lab breaks one file at each step of a save, an upload, a rename and a
 // replace, relaunches the app and reports what the user is left with.
 //
-//	go run ./test/fault-lab                 every fault, then 20 mid-upload kills
+//	go run ./test/fault-lab                 every fault, then 40 mid-upload kills
 //	go run ./test/fault-lab -only rename    scenarios whose name contains "rename"
 //	go run ./test/fault-lab -gate           exit 1 when one file stops a launch or bytes are lost
 //
@@ -26,7 +26,7 @@ func main() {
 		os.Exit(runApp(raw))
 	}
 	only := flag.String("only", "", "run scenarios whose name contains this text")
-	kills := flag.Int("kills", 20, "mid-upload kills")
+	kills := flag.Int("kills", 20, "mid-upload kills, of new files and again of overwritten files")
 	workers := flag.Int("workers", 4, "scenarios at once")
 	keep := flag.String("keep", "", "keep each scenario's files in this folder")
 	gate := flag.Bool("gate", false, "exit 1 on a refused launch, lost bytes, an unlisted held file or a save that must recover and did not")
@@ -49,7 +49,7 @@ func main() {
 	}
 	singles := len(list)
 	for i := 1; i <= *kills && strings.Contains("mid-upload kill", *only); i++ {
-		list = append(list, midUpload(i))
+		list = append(list, midUpload(i), midOverwrite(i))
 	}
 	start := time.Now()
 	results := make([]result, len(list))
@@ -68,6 +68,7 @@ func main() {
 	fmt.Println("| Fault | Launch refused | Bytes safe | File reads right | Recovers alone | Listed as held, with reason |")
 	fmt.Println("|---|---|---|---|---|---|")
 	refused, lost, unlisted, stuck, broken, resumed, killRefused := 0, 0, 0, 0, 0, 0, 0
+	overwritten, falseConflicts := 0, 0
 	for i, r := range results {
 		if i < singles || r.Setup != nil {
 			fmt.Println(r.row())
@@ -95,6 +96,12 @@ func main() {
 		if !r.Safe && !r.NothingToKeep {
 			lost++
 		}
+		if r.Overwritten {
+			overwritten++
+		}
+		if r.FalseConflict {
+			falseConflicts++
+		}
 		if r.MustRecover && !r.Alone {
 			stuck++
 		}
@@ -104,11 +111,12 @@ func main() {
 	}
 	fmt.Printf("\nScenarios: %d. Refused launches: %d. Lost bytes: %d. Held but not listed: %d. Should recover alone and did not: %d. Lab errors: %d.\n",
 		singles, refused-killRefused, lost, unlisted, stuck, broken)
+	fmt.Printf("Another client's file overwritten: %d. False conflict copies: %d.\n", overwritten, falseConflicts)
 	if n := len(list) - singles; n > 0 {
 		fmt.Printf("Mid-upload kills that landed alone with equal bytes: %d of %d (refused launches: %d).\n", resumed, n, killRefused)
 	}
 	fmt.Printf("Time: %.0f s.\n", time.Since(start).Seconds())
-	if *gate && refused+lost+unlisted+stuck+broken > 0 {
+	if *gate && refused+lost+unlisted+stuck+broken+overwritten+falseConflicts > 0 {
 		os.Exit(1)
 	}
 }

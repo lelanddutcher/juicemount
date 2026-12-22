@@ -1734,6 +1734,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if isOS {
 		copyDst = fuseDurableFile{File: osf}
 	}
+	if tgt.keep > 0 {
+		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
+	}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
 	ph.mark_(&ph.copy)
@@ -2065,9 +2068,9 @@ func isInfraUnavailable(err error) bool {
 // be reused by both the in-worker path (test compat) and the
 // out-of-worker delayed wake.
 func (d *Drainer) backoffDuration(attempts int) time.Duration {
-	if attempts < 1 {
-		attempts = 1
-	}
+	// The upper bound keeps the shift from overflowing: some work is retried
+	// for as long as the app runs.
+	attempts = min(max(attempts, 1), 16)
 	delay := d.backoffBase << (attempts - 1)
 	if delay > 30*time.Second {
 		delay = 30 * time.Second

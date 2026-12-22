@@ -236,6 +236,9 @@ type result struct {
 	Unlisted           bool
 	MustRecover        bool
 	RefusedAfterSettle bool
+	Overwritten        bool // another client's bytes are gone
+	Conflicts          int
+	FalseConflict      bool // a conflict copy, and no other client wrote the file
 }
 
 func (r result) yes(b bool) string {
@@ -272,6 +275,12 @@ func (r result) row() string {
 	if r.Unlisted {
 		held = "NOT LISTED"
 	}
+	if r.Overwritten {
+		held += " ANOTHER CLIENT'S FILE WAS OVERWRITTEN"
+	}
+	if r.FalseConflict {
+		held += " FALSE CONFLICT COPY"
+	}
 	if r.StatusErr != "" {
 		held += " (status error: " + r.StatusErr + ")"
 	}
@@ -294,7 +303,7 @@ func (l *lab) judge(s scenario) (r result) {
 		return r
 	}
 	accept := func(b []byte) bool {
-		return bytes.Equal(b, body) || (s.orOld != nil && bytes.Equal(b, s.orOld))
+		return bytes.Equal(b, body) || (s.foreign != nil && bytes.Equal(b, s.foreign)) || (s.orOld != nil && bytes.Equal(b, s.orOld))
 	}
 	start, queued := time.Now(), 0
 	for {
@@ -320,6 +329,16 @@ func (l *lab) judge(s scenario) (r result) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	r.Safe = l.copyExists(body) || (s.orOld != nil && l.copyExists(s.orOld)) || (s.stray && l.copyExists(strayBody))
+	if !r.Visible { // the last change can be newer than the last look
+		b, readErr := l.read(name)
+		r.Visible = readErr == nil && accept(b)
+	}
+	r.Conflicts = l.conflictCopies()
+	r.FalseConflict = r.Conflicts > 0 && s.foreign == nil
+	if s.foreign != nil {
+		b, err := os.ReadFile(l.path("nas", name))
+		r.Overwritten = err != nil || !bytes.Equal(b, s.foreign)
+	}
 	r.Unlisted = r.Held == "" && !r.Alone && !s.stray && queued == 0 || s.mustList && r.Held == ""
 	b, readErr := l.read(bystander)
 	r.Bystander = readErr == nil && bytes.Equal(b, bystanderBody)

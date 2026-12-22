@@ -1,12 +1,15 @@
 package nfs
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -26,41 +29,69 @@ const savedButUnproved = "This save was not finished when the app stopped, so th
 // The spool never uses them and they hold no save.
 var osLitter = map[string]bool{".DS_Store": true, ".localized": true, "Icon\r": true, "Thumbs.db": true, "desktop.ini": true}
 
-// setAsideFile keeps a file that no row owns: it moves to quarantine/ under a
-// free name and is listed in GET /spool with its new place. A file that cannot
-// move stays where it is and is listed there. Nothing is deleted or replaced.
-func (s *SpoolStore) setAsideFile(file, nfsPath, reason string) error {
+// setAsideFile moves the local copy of an uploaded row to quarantine/ under a
+// free name and lists it in GET /spool with its new place. The row proves that
+// the file is an upload's leftover; a file without a row never moves, because
+// the row may be in another database.
+//
+// The order makes a power cut safe: the record is on the disk before the move,
+// and both folders are flushed after it. moved=false means that the file is
+// still at its old place and is listed there: the caller must keep everything
+// that belongs to it, and never remove it. An error is a database error.
+func (s *SpoolStore) setAsideFile(file, nfsPath, reason string) (moved bool, err error) {
 	dir := filepath.Join(s.root, "quarantine")
-	err := os.MkdirAll(dir, 0o755)
+	_, statErr := os.Lstat(dir)
+	mvErr := os.MkdirAll(dir, 0o755)
+	if mvErr == nil && os.IsNotExist(statErr) {
+		mvErr = syncSpoolDir(s.root)
+	}
 	dest := filepath.Join(dir, filepath.Base(file))
-	for n := 1; err == nil; n++ {
+	for n := 1; mvErr == nil; n++ {
 		if _, statErr := os.Lstat(dest); os.IsNotExist(statErr) {
 			break
 		} else if statErr != nil {
-			err = statErr
+			mvErr = statErr
 		}
 		dest = filepath.Join(dir, fmt.Sprintf("%s.%d", filepath.Base(file), n))
 	}
-	if err == nil {
-		// Record first: a crash after the move must not hide the file.
-		if recordErr := s.recordAside(file, dest, nfsPath, reason); recordErr != nil {
-			return recordErr
+	if mvErr == nil {
+		if err := s.recordAside(asideFile(file, dest, nfsPath, reason)); err != nil {
+			return false, err
 		}
-		if err = os.Rename(file, dest); err == nil {
-			return nil
+		if mvErr = os.Rename(file, dest); mvErr == nil {
+			// Not flushed means only that a power cut can put the file back at
+			// its old place, where the next start finds it again.
+			if err := errors.Join(syncSpoolDir(dir), syncSpoolDir(filepath.Dir(file))); err != nil {
+				log.Printf("spool: flush the move of %s: %v", dest, err)
+			}
+			return true, nil
 		}
 	}
-	log.Printf("spool: %s could not move to %s and stays in place: %v", file, dir, err)
-	return s.recordAside(file, file, nfsPath, reason)
+	log.Printf("spool: %s could not move to %s and stays in place: %v", file, dir, mvErr)
+	return false, s.recordAside(asideFile(file, file, nfsPath, reason))
 }
 
-func (s *SpoolStore) recordAside(file, kept, nfsPath, reason string) error {
+// asideFile describes file for the list; kept is where its bytes will be.
+func asideFile(file, kept, nfsPath, reason string) metadata.SetAsideFile {
 	var size int64
 	if fi, err := os.Lstat(file); err == nil && fi.Mode().IsRegular() {
 		size = fi.Size()
 	}
-	return s.meta.RecordSetAsideFile(metadata.SetAsideFile{Path: nfsPath, File: kept, Size: size,
-		Reason: reason + " It is kept at " + kept})
+	return metadata.SetAsideFile{Path: nfsPath, File: kept, Size: size, Reason: reason + " It is kept at " + kept}
+}
+
+func (s *SpoolStore) recordAside(files ...metadata.SetAsideFile) error {
+	return s.meta.RecordSetAsideFiles(files)
+}
+
+// syncSpoolDir flushes a folder's list of names.
+func syncSpoolDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 // setAsideViews lists what has no spool row: the files recovery kept, as
@@ -104,30 +135,76 @@ func (s *SpoolStore) setAsideViews(resp *SpoolStatusResponse, ageOf func(time.Ti
 	return views
 }
 
-// RecoveryTimeout bounds RecoverOnBoot by the bytes it must read: five
-// minutes, plus the time to hash every spooled file at 50 MB/s. A fixed bound
-// refused the volume for one very large export.
-func (s *SpoolStore) RecoveryTimeout() time.Duration {
-	var total int64
-	entries, _ := os.ReadDir(filepath.Join(s.root, SpoolFilesSubdir))
-	for _, e := range entries {
-		if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() {
-			total += fi.Size()
+// spoolReadStall is how long start-up waits for the next block of one file.
+// There is no limit for the whole recovery: time grows with the waiting bytes,
+// and a slow disk must not refuse the volume.
+var spoolReadStall = time.Minute
+
+var errSpoolReadStalled = errors.New("the disk stopped answering while this file was read")
+
+// hashSpoolFileWatched is hashSpoolFile that gives up on a file whose read
+// makes no progress. The blocked read ends whenever the disk answers.
+func hashSpoolFileWatched(path string) ([]byte, int64, error) {
+	type result struct {
+		sum []byte
+		n   int64
+		err error
+	}
+	var read atomic.Int64
+	done := make(chan result, 1)
+	go func() {
+		f, err := os.Open(path)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		defer f.Close()
+		h := sha256.New()
+		n, err := io.CopyBuffer(h, progressReader{f, &read}, make([]byte, 1<<20))
+		done <- result{h.Sum(nil), n, err}
+	}()
+	last := int64(-1)
+	for {
+		select {
+		case r := <-done:
+			if r.err != nil {
+				return nil, r.n, fmt.Errorf("read the local copy: %w", r.err)
+			}
+			return r.sum, r.n, nil
+		case <-time.After(spoolReadStall):
+			now := read.Load()
+			if now == last {
+				return nil, now, errSpoolReadStalled
+			}
+			last = now
 		}
 	}
-	return 5*time.Minute + time.Duration(total/50_000_000)*time.Second
 }
 
-// heldCompletionLooks is how often the server copy is looked up before the
-// local copy is set aside: a mount can answer "no such file" for a moment
-// after a publish.
+type progressReader struct {
+	r    io.Reader
+	read *atomic.Int64
+}
+
+func (p progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.read.Add(int64(n))
+	return n, err
+}
+
+// heldCompletionLooks is how often the server must answer "missing" or
+// "different" before the local copy is set aside: a mount can answer "no such
+// file" for a moment after a publish. Other failures do not count.
 const heldCompletionLooks = 3
+
+var errServerCopyNotSeen = errors.New("the server does not show the uploaded file")
 
 // heldCompletion is an upload whose last step failed. The bytes were copied
 // and checked; the retry never sends them again unless the row was not done.
 type heldCompletion struct {
 	cause error
 	tries int
+	looks int // answers that did not show the uploaded file
 	due   time.Time
 }
 
@@ -143,6 +220,9 @@ func (d *Drainer) retryCompletionLater(id int64, cause error) {
 		d.held[id] = h
 	}
 	h.tries++
+	if errors.Is(cause, errServerCopyNotSeen) {
+		h.looks++
+	}
 	h.cause, h.due = cause, time.Now().Add(d.backoffDuration(h.tries))
 	delay := time.Until(h.due)
 	d.heldMu.Unlock()
@@ -229,16 +309,23 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 		return true, err
 	}
 	// Compare the inode only: a new mount has another device number.
-	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size != row.Size ||
-		!backingIdentityMatches(0, uint64(st.Ino), result.BackingIdentity) {
-		if h.tries < heldCompletionLooks {
-			return true, fmt.Errorf("the server does not show the uploaded file %q", row.NFSPath)
+	proven := err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size == row.Size &&
+		backingIdentityMatches(0, uint64(st.Ino), result.BackingIdentity)
+	if !proven {
+		if h.looks < heldCompletionLooks {
+			return true, fmt.Errorf("%w: %q", errServerCopyNotSeen, row.NFSPath)
 		}
 		if _, err := os.Lstat(row.SpoolFile); err == nil {
-			if err := d.spool.setAsideFile(row.SpoolFile, row.NFSPath,
-				"The server's copy of this file changed or was removed before this Mac could confirm its upload, so this Mac's copy was not deleted."); err != nil {
+			moved, err := d.spool.setAsideFile(row.SpoolFile, row.NFSPath,
+				"The server's copy of this file changed or was removed before this Mac could confirm its upload, so this Mac's copy was not deleted.")
+			if err != nil {
 				return true, err
 			}
+			if !moved {
+				return true, fmt.Errorf("%q waits for a folder for its local copy", row.NFSPath)
+			}
+		} else if !os.IsNotExist(err) {
+			return true, err
 		}
 		current = false
 	}
@@ -248,6 +335,9 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 		}
 	}
 	if err := d.spool.completeAcknowledged(item, result, func() error {
+		if !proven {
+			return nil // the local copy is in quarantine/; nothing here may be removed
+		}
 		if err := os.Remove(item.SpoolFile); err != nil && !os.IsNotExist(err) {
 			return err
 		}

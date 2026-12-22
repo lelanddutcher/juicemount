@@ -87,6 +87,9 @@ type SpoolStore struct {
 	// older backend version. Read/namespace paths consult this RAM-only map;
 	// RecoverOnBoot rebuilds it from durable failed rows before serving.
 	readFaults sync.Map // nfs path -> newest failed row ID
+	// heldFaults are the readFaults of set-aside saves. No upload and no retry
+	// can use such a row, so it does not block the folders above it.
+	heldFaults sync.Map // nfs path -> row ID
 	// Qualified conflict saves own a read-only local view, outside HasPending.
 	conflictMu       sync.RWMutex
 	conflictHandler  *JuiceMountHandler // assigned before NFS serving
@@ -348,7 +351,7 @@ func NewSpoolStore(root string, capacity int64, meta *metadata.SpoolStore) (*Spo
 		capacity:           capacity,
 		meta:               meta,
 		index:              NewSpoolIndex(),
-		hashFileOnRecovery: hashSpoolFile,
+		hashFileOnRecovery: hashSpoolFileWatched,
 		escalateAfter:      DefaultStuckEscalationWindow,
 	}
 	// Seed the live ceiling synchronously, before anyone can admit a byte.
@@ -1193,7 +1196,8 @@ func (s *SpoolStore) ReadFault(path string) bool {
 }
 
 // ReadFaultUnder is for namespace mutations only. A directory rename/delete
-// must not strand an unresolved saved child by moving its parent away.
+// must not strand an unresolved saved child by moving its parent away. A held
+// child is not stranded: its bytes and row stay, and its path follows a rename.
 func (s *SpoolStore) ReadFaultUnder(path string) bool {
 	if s.ReadFault(path) {
 		return true
@@ -1202,7 +1206,7 @@ func (s *SpoolStore) ReadFaultUnder(path string) bool {
 	found := false
 	s.readFaults.Range(func(k, _ any) bool {
 		name := k.(string)
-		if strings.HasPrefix(name, prefix) && s.ReadFault(name) {
+		if strings.HasPrefix(name, prefix) && s.ReadFault(name) && !s.heldName(name) {
 			found = true
 			return false
 		}
@@ -1223,6 +1227,43 @@ func (s *SpoolStore) blockRead(path string, id int64) {
 		if v.(int64) >= id || s.readFaults.CompareAndSwap(path, v, id) {
 			return
 		}
+	}
+}
+
+// blockHeld is blockRead for a set-aside save.
+func (s *SpoolStore) blockHeld(path string, id int64) {
+	s.heldFaults.Store(path, id)
+	s.blockRead(path, id)
+}
+
+// heldName reports whether the newest save of path is set aside.
+func (s *SpoolStore) heldName(path string) bool {
+	held, ok := s.heldFaults.Load(path)
+	if !ok {
+		return false
+	}
+	v, ok := s.readFaults.Load(path)
+	return ok && v == held && s.ReadFault(path)
+}
+
+// heldUnder returns the held names in the folder dir and its subfolders.
+func (s *SpoolStore) heldUnder(dir string) []string {
+	var names []string
+	s.heldFaults.Range(func(k, _ any) bool {
+		if name := k.(string); strings.HasPrefix(name, dir+"/") && s.heldName(name) {
+			names = append(names, name)
+		}
+		return true
+	})
+	return names
+}
+
+// moveHeldFaults follows the renamed folder, as moveHeldRowsTx did in SQL.
+func (s *SpoolStore) moveHeldFaults(oldDir, newDir string) {
+	for _, name := range s.heldUnder(oldDir) {
+		id, _ := s.heldFaults.LoadAndDelete(name)
+		s.clearReadFault(name, id.(int64))
+		s.blockHeld(newDir+strings.TrimPrefix(name, oldDir), id.(int64))
 	}
 }
 
@@ -1376,7 +1417,8 @@ type RecoveryReport struct {
 //
 // State transition rules:
 //
-//	file orphan (no SQL row)        → move to quarantine/, list it
+//	file orphan (no SQL row)        → stays in place, listed only: its row
+//	                               may be in another database
 //	row.writing  → file with bytes: hash and resume as ready
 //	             → missing/empty: mark failed; remove empty file
 //	row.ready    → file present  : add bytes to capacity counter, leave state
@@ -1385,6 +1427,7 @@ type RecoveryReport struct {
 //	             → file missing  : mark failed
 //	row.done     → file present  : the drainer checks the server copy, then
 //	                               removes it; without a receipt, quarantine/
+//	                               (if it cannot move there, it stays, listed)
 //	row.failed   → intact copy (size==row.Size>0): reset to ready + re-drive
 //	             → nonempty size-zero: set aside
 //	             → empty size-zero: reclaim
@@ -1448,7 +1491,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		aside[r.ID] = true
 		report.SetAside++
 		if r.DrainState == metadata.DrainDone {
-			return s.recordAside(r.SpoolFile, r.SpoolFile, r.NFSPath, reason)
+			return s.recordAside(asideFile(r.SpoolFile, r.SpoolFile, r.NFSPath, reason))
 		}
 		if err := s.meta.SetAside(r.ID, reason); err != nil {
 			return err
@@ -1488,6 +1531,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	// the files dir is flat.
 	filesDir := filepath.Join(s.root, SpoolFilesSubdir)
 	actualFiles := make(map[string]bool)
+	var unowned []metadata.SetAsideFile
 	if dirents, err := os.ReadDir(filesDir); err == nil {
 		for _, d := range dirents {
 			if err := ctx.Err(); err != nil {
@@ -1499,9 +1543,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 					continue
 				}
 				// Spool names are one-way hashes, so the volume path is unknown.
-				if err := s.setAsideFile(full, "", "This file was in the folder for waiting uploads, but no save on this Mac belongs to it."); err != nil {
-					return report, fmt.Errorf("recover: %w", err)
-				}
+				unowned = append(unowned, asideFile(full, full, "", "This file is in the folder for waiting uploads, but this Mac has no record of its save."))
 				report.SetAside++
 				continue
 			}
@@ -1529,6 +1571,10 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		}
 	} else {
 		return report, fmt.Errorf("recover: read spool files dir %s: %w", filesDir, err)
+	}
+
+	if err := s.recordAside(unowned...); err != nil {
+		return report, fmt.Errorf("recover: %w", err)
 	}
 
 	// Reset only after every unindexed private file has been ruled out.
@@ -1683,7 +1729,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			if fileExists && completing[r.ID] {
 				s.used.Add(r.Size)
 			} else if fileExists {
-				if err := s.setAsideFile(r.SpoolFile, r.NFSPath, "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."); err != nil {
+				if _, err := s.setAsideFile(r.SpoolFile, r.NFSPath, "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."); err != nil {
 					return report, fmt.Errorf("recover: %w", err)
 				}
 				report.SetAside++
@@ -1826,10 +1872,24 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 		cloneHeld[r.ID] = true
 	}
 	owner := s.meta.Owner()
+	// postpone fails a row for this run only: its bytes can come back (a disk
+	// that was away or did not answer), and the next start or a retry takes it.
+	postpone := func(r *metadata.SpoolRow, cause error) error {
+		log.Printf("spool recover: row %d (%s) waits: %v", r.ID, r.NFSPath, cause)
+		s.blockRead(r.NFSPath, r.ID)
+		if r.DrainState != metadata.DrainReady {
+			return nil // failed already, without a hold
+		}
+		if _, err := s.meta.MarkFailed(r.ID, cause.Error()); err != nil {
+			return fmt.Errorf("recover row %d: %w", r.ID, err)
+		}
+		s.releaseCapacity(r.Size)
+		return nil
+	}
 	// hold sets a queued row aside and refuses reads of an older server copy.
 	hold := func(r *metadata.SpoolRow, reason string, cause error) error {
 		log.Printf("spool recover: row %d (%s) set aside: %v", r.ID, r.NFSPath, cause)
-		s.blockRead(r.NFSPath, r.ID)
+		s.blockHeld(r.NFSPath, r.ID)
 		if err := s.meta.SetAside(r.ID, reason); err != nil {
 			return fmt.Errorf("recover row %d: %w", r.ID, err)
 		}
@@ -1852,11 +1912,23 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 		}
 		if r.DrainState == metadata.DrainFailed {
 			qualified := false
+			if _, err := os.Lstat(r.SpoolFile); r.QualificationHold == "" && os.IsNotExist(err) {
+				if err := postpone(r, err); err != nil {
+					return err
+				}
+				continue
+			}
 			if r.QualificationHold == "" {
 				if isConflictCopyFailure(r.LastError) {
 					qualified = s.qualifyConflictRead(r, 0)
 				} else if len(r.SHA256) == sha256.Size {
 					sha, size, err := s.hashFileOnRecovery(r.SpoolFile)
+					if errors.Is(err, errSpoolReadStalled) {
+						if err := postpone(r, err); err != nil {
+							return err
+						}
+						continue
+					}
 					qualified = r.PunchedEnd == 0 && err == nil && size == r.Size && bytes.Equal(sha, r.SHA256)
 				}
 				if !qualified {
@@ -1864,8 +1936,10 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 						return err
 					}
 				}
+				s.blockRead(r.NFSPath, r.ID)
+			} else {
+				s.blockHeld(r.NFSPath, r.ID)
 			}
-			s.blockRead(r.NFSPath, r.ID)
 			continue
 		}
 		if r.DrainState != metadata.DrainReady {
@@ -1886,6 +1960,12 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			continue
 		}
 		sha, size, err := s.hashFileOnRecovery(r.SpoolFile)
+		if errors.Is(err, errSpoolReadStalled) {
+			if err := postpone(r, err); err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil || size != r.Size || !bytes.Equal(sha, r.SHA256) {
 			if pruned, pErr := s.pruneStaleDerivative(r, report, true, false); pErr != nil {
 				return pErr
@@ -2335,6 +2415,7 @@ func (s *SpoolStore) MigrateForRename(oldPath, newPath string) (int, bool, error
 		return 0, false, err
 	}
 	s.movePendingDirsInMemoryLocked(oldPath, newPath)
+	s.moveHeldFaults(oldPath, newPath)
 	requeued := false
 	for _, m := range migs {
 		s.clearReadFault(m.OldPath, m.OldID)

@@ -83,27 +83,27 @@ func TestRecoverOnBootOrphanFile(t *testing.T) {
 	if err := s.Meta().MarkReady(id, 5, nil); err != nil {
 		t.Fatal(err)
 	}
-	for attempt, wantAside := range []int{1, 0} {
+	for attempt := range 2 {
 		report, err := s.RecoverOnBoot(context.Background())
-		if err != nil || report.ReadyResumed != 1 || report.SetAside != wantAside {
+		if err != nil || report.ReadyResumed != 1 || report.SetAside != 1 {
 			t.Fatalf("attempt %d recovery = (%+v, %v)", attempt, report, err)
 		}
-		requireSetAsideFile(t, s, orphan, body)
+		requireSetAsideFile(t, s, orphan, body, false)
 		if used, _ := s.Capacity(); used != 5 {
 			t.Fatalf("attempt %d used = %d, want the ready row only", attempt, used)
 		}
 	}
 }
 
-func TestRecoverOnBootKeepsTwoFilesWithOneName(t *testing.T) {
+func TestSetAsideFileKeepsTwoFilesWithOneName(t *testing.T) {
 	s, root, _ := newSpoolStoreForRecovery(t)
 	kept := make(map[string]bool)
 	for _, body := range []string{"", "first bytes", "second bytes"} {
 		orphan := dropFile(t, root, "same-name", []byte(body))
-		if _, err := s.RecoverOnBoot(context.Background()); err != nil {
-			t.Fatal(err)
+		if moved, err := s.setAsideFile(orphan, "a.mov", "why."); err != nil || !moved {
+			t.Fatalf("set aside = (%v, %v)", moved, err)
 		}
-		kept[requireSetAsideFile(t, s, orphan, body)] = true
+		kept[requireSetAsideFile(t, s, orphan, body, true)] = true
 	}
 	if len(kept) != 3 {
 		t.Fatalf("a set-aside file was replaced: %v", kept)
@@ -130,7 +130,6 @@ func TestRecoverOnBootNonregularEntriesPreserved(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			s, root, _ := newSpoolStoreForRecovery(t)
 			entry := filepath.Join(root, SpoolFilesSubdir, "unexpected")
-			moved := filepath.Join(root, "quarantine", "unexpected")
 			bytes := []byte("do not follow or delete")
 			var payload string
 			if kind == "symlink" {
@@ -149,7 +148,7 @@ func TestRecoverOnBootNonregularEntriesPreserved(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(entry, "payload"), bytes, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				payload = filepath.Join(moved, "payload")
+				payload = filepath.Join(entry, "payload")
 			}
 			report, err := s.RecoverOnBoot(context.Background())
 			if err != nil || report.SetAside != 1 {
@@ -158,10 +157,10 @@ func TestRecoverOnBootNonregularEntriesPreserved(t *testing.T) {
 			if got, err := os.ReadFile(payload); err != nil || string(got) != string(bytes) {
 				t.Fatalf("payload changed: (%q, %v)", got, err)
 			}
-			if _, err := os.Lstat(moved); err != nil {
+			if _, err := os.Lstat(entry); err != nil {
 				t.Fatalf("entry removed: %v", err)
 			}
-			if files, err := s.Meta().ListSetAsideFiles(10); err != nil || len(files) != 1 || files[0].File != moved {
+			if files, err := s.Meta().ListSetAsideFiles(10); err != nil || len(files) != 1 || files[0].File != entry {
 				t.Fatalf("listed files = (%+v, %v)", files, err)
 			}
 		})
@@ -501,7 +500,7 @@ func TestRecoverOnBootMixedFixture(t *testing.T) {
 func testRecoverOnBootMixedFixture(t *testing.T, uncertain bool) {
 	s, root, _ := newSpoolStoreForRecovery(t)
 
-	// 2 empty orphan files (no SQL), kept in quarantine/.
+	// 2 empty orphan files (no SQL), left in place and listed.
 	orphanA := dropFile(t, root, "orphan-a", nil)
 	orphanB := dropFile(t, root, "orphan-b", nil)
 
@@ -534,7 +533,7 @@ func testRecoverOnBootMixedFixture(t *testing.T, uncertain bool) {
 		t.Errorf("SetAside=%d, want 2 (the files without a row)", report.SetAside)
 	}
 	for _, orphan := range []string{orphanA, orphanB} {
-		if _, err := os.Lstat(filepath.Join(root, "quarantine", filepath.Base(orphan))); err != nil {
+		if _, err := os.Lstat(orphan); err != nil {
 			t.Errorf("file without a row not kept: %v", err)
 		}
 	}
@@ -908,8 +907,8 @@ func TestRecoverDerivativePruneKeepsFilesWithoutRow(t *testing.T) {
 	if err != nil || report.SetAside != 2 || report.StaleDerivativesPruned != 1 {
 		t.Fatalf("recovery = (%+v, %v)", report, err)
 	}
-	requireSetAsideFile(t, s, orphan, "maybe the last copy")
-	requireSetAsideFile(t, s, empty, "")
+	requireSetAsideFile(t, s, orphan, "maybe the last copy", false)
+	requireSetAsideFile(t, s, empty, "", false)
 }
 
 func TestIsDerivativeSpoolPathRejectsHostileBytes(t *testing.T) {

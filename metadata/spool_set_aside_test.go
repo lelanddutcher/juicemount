@@ -113,12 +113,95 @@ func TestSetAsideFileListKeepsReasonAndPlace(t *testing.T) {
 	_, sp := setAsideStore(t)
 	f := SetAsideFile{Path: "a/clip.mov", File: "/spool/quarantine/x", Size: 7, Reason: "why"}
 	for range 2 {
-		if err := sp.RecordSetAsideFile(f); err != nil {
+		if err := sp.RecordSetAsideFiles([]SetAsideFile{f}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	got, err := sp.ListSetAsideFiles(10)
 	if err != nil || len(got) != 1 || got[0].Path != f.Path || got[0].File != f.File || got[0].Size != 7 || got[0].Reason != "why" {
 		t.Fatalf("list = %+v %v", got, err)
+	}
+}
+
+// A file that is met again, at another size or under another name, is listed
+// as it is now.
+func TestSetAsideFileListFollowsTheFile(t *testing.T) {
+	_, sp := setAsideStore(t)
+	for _, f := range []SetAsideFile{
+		{Path: "", File: "/spool/files/x", Size: 7, Reason: "first"},
+		{Path: "a/clip.mov", File: "/spool/files/x", Size: 9, Reason: "second"},
+	} {
+		if err := sp.RecordSetAsideFiles([]SetAsideFile{f}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := sp.ListSetAsideFiles(10)
+		if err != nil || len(got) != 1 || got[0].Path != f.Path || got[0].Size != f.Size || got[0].Reason != f.Reason {
+			t.Fatalf("list = %+v %v, want %+v", got, err, f)
+		}
+	}
+}
+
+// An uploaded row never becomes a failed save, and keeps the receipt that the
+// drainer needs to remove the local copy.
+func TestSetAsideLeavesUploadedRowsAlone(t *testing.T) {
+	s, sp := setAsideStore(t)
+	id, err := sp.Insert("done.mov", "/spool/files/done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`UPDATE spool_entries SET drain_state='done'`,
+		`INSERT INTO spool_completion_holds(completion_id,spool_id,nfs_path,spool_file,size)
+ SELECT 'c',id,nfs_path,spool_file,size FROM spool_entries`,
+	} {
+		if _, err := s.DB().Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sp.SetAside(id, "a reason"); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := sp.Get(id); err != nil || row.DrainState != DrainDone || row.QualificationHold != "" {
+		t.Fatalf("uploaded row = %+v %v", row, err)
+	}
+	if held, err := sp.HeldCompletions(); err != nil || len(held) != 1 {
+		t.Fatalf("receipts = %v %v", held, err)
+	}
+}
+
+// A held row follows a renamed folder and does not refuse it. A failed row that
+// a retry can still upload does.
+func TestHeldRowsFollowARenamedFolder(t *testing.T) {
+	_, sp := setAsideStore(t)
+	insert := func(name string) int64 {
+		t.Helper()
+		id, err := sp.Insert(name, "/spool/files/"+filepath.Base(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	held, beside := insert("ünïcode/day1/a.mov"), insert("ünïcode/day10/b.mov")
+	for _, id := range []int64{held, beside} {
+		if err := sp.SetAside(id, "why"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := sp.MigrateActivePathsWithBase("ünïcode/day1", "ünïcode/other", nil); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[int64]string{held: "ünïcode/other/a.mov", beside: "ünïcode/day10/b.mov"} {
+		if row, err := sp.Get(id); err != nil || row.NFSPath != want {
+			t.Fatalf("row %d = %+v %v, want %q", id, row, err, want)
+		}
+	}
+	if _, err := sp.MigrateActivePathsWithBase("ünïcode/other/a.mov", "ünïcode/c.mov", nil); err == nil {
+		t.Fatal("the held name itself was renamed")
+	}
+	if _, err := sp.MarkFailed(insert("p/c.mov"), "link down"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sp.MigrateActivePathsWithBase("p", "q", nil); err == nil {
+		t.Fatal("a folder with a save that can still upload was renamed")
 	}
 }

@@ -752,7 +752,7 @@ func TestPublishPathDirectInPlaceAndRefusals(t *testing.T) {
 	f.cl.data[other.Inode] = []byte("keep-safe")
 	f.cl.onOpenWrite = func(uint64) (uint64, error) { return other.Inode, nil }
 	f.cl.mu.Unlock()
-	if wf, err := f.drainer.openExistingInPlace(rt, filepath.Join(root, "w/inplace.bin"), a.Inode, nil); err == nil {
+	if wf, err := f.drainer.openExistingInPlace(rt, filepath.Join(root, "w/inplace.bin"), a.Inode, nil, 0, nil); err == nil {
 		_ = wf.Close()
 		t.Fatal("openExistingInPlace succeeded despite inode mismatch")
 	}
