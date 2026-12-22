@@ -1612,6 +1612,12 @@ func (s *Store) evictInodeOrphanLocked(new *Entry) {
 	if !ok || prev == nil || prev.Path == new.Path {
 		return
 	}
+	// The old handle of a displaced file points at the row that took its name
+	// (evictPathOrphanLocked). That row is another file and stays: a teammate
+	// renamed cut.prproj to cut_v1.prproj and saved a new cut.prproj.
+	if prev.Inode != new.Inode {
+		return
+	}
 	s.removeFromChildrenIdx(prev)
 	// INSTANT-NAV #2: the delete below removes pathCache[prev.Path] — an
 	// existence removal at a DIFFERENT path than new — so undo the aggregate

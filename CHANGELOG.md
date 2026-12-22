@@ -9,6 +9,8 @@
   below the folder move with it, in small steps, so a folder of 10,000 files
   does not hold up other changes. Files this Mac is still uploading into the
   old folder stay reachable there.
+- "Rename the project aside, then save a new one": other Macs list both files.
+  The new one could be missing until the next change in its folder.
 - A file saved after a restart can no longer push an unfinished upload of the
   last session out of the Mac's listing. The temporary numbers for new files
   started again at 1 with each start of the app; they are random now.

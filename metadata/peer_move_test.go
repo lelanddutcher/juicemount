@@ -383,6 +383,33 @@ func TestPeerRenameOfALargeFolderDoesNotBlockEvents(t *testing.T) {
 	r.want(t, "seq")
 }
 
+// "Save a version aside, then save anew": both names are listed, whatever the
+// order in which the two reach this client.
+func TestRenameAsideThenANewFileUnderTheOldName(t *testing.T) {
+	for range 20 { // a folder read has no order of its own
+		r := newPeerRig(t, openTestStore(t))
+		r.put(t, MakeEntry("proj", true, 0, peerMtime, 10))
+		r.put(t, MakeEntry("proj/cut.prproj", false, 1000, peerMtime, 100))
+		r.list(1, "proj", 10, true, 0)
+		r.list(10, "cut_v1.prproj", 100, false, 1000)
+		r.list(10, "cut.prproj", 200, false, 5000)
+		if err := r.rc.reconcileDir(10); err != nil {
+			t.Fatal(err)
+		}
+		r.want(t, "proj", "cut.prproj", "cut_v1.prproj")
+		for inode, name := range map[uint64]string{100: "proj/cut_v1.prproj", 200: "proj/cut.prproj"} {
+			if e := r.s.LookupByInode(inode); e == nil || e.Path != name {
+				t.Errorf("handle %d resolves to %+v, want %s", inode, e, name)
+			}
+		}
+	}
+	r := newPeerRig(t, openTestStore(t))
+	r.put(t, MakeEntry("cut.prproj", false, 1000, peerMtime, 100))
+	r.rc.applyEvent(MetadataEvent{Op: "create", Path: "cut.prproj", Inode: 200, Size: 5000, Mtime: peerMtime.Unix()})
+	r.rename("cut.prproj", "cut_v1.prproj", 100, false)
+	r.want(t, ".", "cut.prproj", "cut_v1.prproj")
+}
+
 func TestSyntheticInodesAreUniqueAcrossProcesses(t *testing.T) {
 	seen := map[uint64]bool{}
 	for range 100000 {
