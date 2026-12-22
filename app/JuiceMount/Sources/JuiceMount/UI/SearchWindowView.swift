@@ -17,6 +17,7 @@ struct SearchWindowView: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var resultLimit: Int = 100
     @State private var scopePath: String = ""
+    @State private var scopeFolders: [String] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -30,8 +31,13 @@ struct SearchWindowView: View {
         }
         .frame(minWidth: 600, minHeight: 400)
         .background(VisualEffectBackground())
-        .onAppear {
-            // Kick off an initial query if there's a saved one
+        .task {
+            // Reading the volume root can wait on the volume.
+            let mountPoint = server.preferences.mountPoint
+            scopeFolders = await Task.detached {
+                MountTable.isMounted(mountPoint)
+                    ? SearchNavigation.scopeFolders(atMountPoint: mountPoint) : []
+            }.value
         }
         .onDisappear {
             // Cancel any in-flight search so it doesn't keep working after close
@@ -57,6 +63,10 @@ struct SearchWindowView: View {
                 .onSubmit {
                     revealSelectionInFinder()
                 }
+                // The arrows move through the results while the text field
+                // keeps the focus, so you can go on typing.
+                .onKeyPress(.downArrow) { moveSelection(by: 1) }
+                .onKeyPress(.upArrow) { moveSelection(by: -1) }
 
             if !query.isEmpty {
                 Button(action: { query = "" }) {
@@ -85,11 +95,9 @@ struct SearchWindowView: View {
                 .foregroundStyle(.secondary)
             Picker("", selection: $scopePath) {
                 Text("Whole library").tag("")
-                Text("SFX").tag("Video Editing Assets/SFX")
-                Text("LUTs").tag("Video Editing Assets/LUTS")
-                Text("Footage").tag("Footage")
-                Text("Film Projects").tag("Film Projects")
-                Text("Music").tag("Video Editing Assets/MUSIC")
+                ForEach(scopeFolders, id: \.self) { folder in
+                    Text(folder).tag(folder)
+                }
             }
             .pickerStyle(.menu)
             .labelsHidden()
@@ -120,6 +128,15 @@ struct SearchWindowView: View {
     // MARK: - Results
 
     private var resultsList: some View {
+        ScrollViewReader { proxy in
+            resultsTable
+                .onChange(of: selection) { _, ids in
+                    if ids.count == 1, let id = ids.first { proxy.scrollTo(id) }
+                }
+        }
+    }
+
+    private var resultsTable: some View {
         Table(results, selection: $selection) {
             TableColumn("Name") { result in
                 HStack(spacing: 8) {
@@ -238,6 +255,14 @@ struct SearchWindowView: View {
             // (better UX than 10 windows is to just reveal them)
             NSWorkspace.shared.activateFileViewerSelecting(urls)
         }
+    }
+
+    private func moveSelection(by step: Int) -> KeyPress.Result {
+        guard let id = SearchNavigation.next(ids: results.map(\.id), selection: selection, step: step) else {
+            return .ignored
+        }
+        selection = [id]
+        return .handled
     }
 
     private func revealSelectionInFinder() {
