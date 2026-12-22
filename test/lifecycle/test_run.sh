@@ -38,6 +38,33 @@ expect 1 "an update that keeps the old service" update "$work/new.app"
 stub open 'touch "$WORK/on"; echo 43 > "$WORK/pid"'
 expect 0 "update" update "$work/new.app"
 [ -f "$work/JuiceMount.app/build" ]
+# The previous service still holds the volume when the app is replaced.
+stub pkill 'exit 0'
+echo 43 > "$work/pid"
+expect 1 "an update over a mounted volume that keeps the old service" update-mounted "$work/new.app"
+grep -q "^update-mounted	.*FAIL$" "$work/state/results.tsv"
+stub open 'touch "$WORK/on"; echo 44 > "$WORK/pid"'
+expect 0 "update over a mounted volume" update-mounted "$work/new.app"
+rm "$work/on"
+expect 1 "update-mounted needs a mounted volume" update-mounted "$work/new.app"
+# A crashed service: launchd starts another one. kill is a shell builtin, so
+# the stand-in process is a real one.
+crash() { sleep 60 & echo $! > "$work/pid"; }
+crash; touch "$work/on"
+expect 1 "a killed service that nothing replaced" service-kill
+crash
+stub pgrep 'case "$*" in *juicemount-service*) p=$(cat "$WORK/pid"); kill -0 $p 2>/dev/null && echo $p || echo 45 ;; *) exit 1 ;; esac'
+expect 0 "a killed service comes back" service-kill
+expect 1 "arm needs a known step" arm nonsense
+# After the user's own Stop, one mounted moment after the login is a failure.
+expect 0 "arm" arm stopped-restart
+expect 1 "a stopped volume that came back" after-login
+rm "$work/on"
+expect 0 "stopped" stopped
+expect 0 "arm" arm stopped-restart
+expect 0 "a stopped volume stays away" after-login
+grep -q "^stopped-restart	off	.*PASS$" "$work/state/results.tsv"
+touch "$work/on"
 expect 0 "arm" arm power-off
 [ -f "$work/agents/com.juicemount.lifecycle-check.plist" ]
 expect 0 "after login" after-login

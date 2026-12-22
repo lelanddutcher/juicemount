@@ -1,6 +1,7 @@
 #!/bin/bash
 # Measures "the volume comes back by itself" on a real Mac. See README.md.
-# It never forces an unmount and never kills a JuiceMount process.
+# It never forces an unmount. Only two steps end a JuiceMount process:
+# service-kill (the service) and update-mounted (the app).
 set -u
 
 LIMIT="${LIFECYCLE_LIMIT:-60}"
@@ -42,7 +43,8 @@ usable() {
 
 service() { pgrep -f 'juicemount-service --serve' | head -1; }
 
-# measure <step> <mounted|gone>: one row with the time and the alerts seen.
+# measure <step> <mounted|gone|off>: one row with the time and the alerts seen.
+# off: the volume must stay away for the whole limit, also one mounted moment fails.
 measure() {
     local step="$1" want="$2" start now seen=0 a took=- result=FAIL
     start="$(date +%s)"
@@ -50,8 +52,13 @@ measure() {
         a="$(alerts)"
         if [ "$a" = unknown ]; then seen=unknown; elif [ "$seen" != unknown ] && [ "$a" -gt "$seen" ]; then seen="$a"; fi
         now=$(($(date +%s) - start))
-        if [ "$want" = mounted ]; then mounted && usable; else ! mounted; fi && { took="$now"; break; }
-        [ "$now" -lt "$LIMIT" ] || break
+        if [ "$want" = off ]; then
+            mounted && break
+            [ "$now" -lt "$LIMIT" ] || { took="$now"; break; }
+        else
+            if [ "$want" = mounted ]; then mounted && usable; else ! mounted; fi && { took="$now"; break; }
+            [ "$now" -lt "$LIMIT" ] || break
+        fi
         sleep 1
     done
     [ "$took" != - ] && [ "$seen" = 0 ] && result=PASS
@@ -61,6 +68,20 @@ measure() {
 }
 
 quit_app() { osascript -e 'tell application "JuiceMount" to quit' >/dev/null 2>&1; }
+
+replace_app() { # <new app>; keeps the previous copy
+    if ! { ditto "$1" "$APP.new" && mv "$APP" "$STATE/previous-$(date +%s).app" && mv "$APP.new" "$APP"; }; then
+        die "could not replace the app; the previous copy is in $STATE"
+    fi
+}
+
+# new_service <old pid>: another service process runs now, or the step failed.
+new_service() {
+    local pid; pid="$(service)"
+    [ -n "$pid" ] && [ "$pid" != "$1" ] && return
+    sed -i.bak '$s/PASS$/FAIL/' "$STATE/results.tsv" && rm -f "$STATE/results.tsv.bak"
+    die "FAIL: the previous service still runs, or none does"
+}
 
 arm() {
     mkdir -p "$AGENTS"
@@ -97,24 +118,46 @@ update) # <new app>: replace the bundle as an updater does, then open it
     quit_app; measure "update: quit" gone || exit 1
     for _ in $(seq 30); do pgrep -x JuiceMount >/dev/null || break; sleep 1; done
     pgrep -x JuiceMount >/dev/null && die "the app did not quit; nothing was replaced"
-    if ! { ditto "$2" "$APP.new" && mv "$APP" "$STATE/previous-$(date +%s).app" && mv "$APP.new" "$APP"; }; then
-        die "could not replace the app; the previous copy is in $STATE"
-    fi
+    replace_app "$2"
     open "$APP"; measure update mounted || exit 1
-    [ "$(service)" != "$old" ] || die "FAIL: the previous version's service still runs" ;;
-arm) # restart | logout | power-off
+    new_service "$old" ;;
+update-mounted) # <new app>: the app is gone, but the previous service still holds the volume
     load
-    case "${2:-}" in restart|logout|power-off) arm "$2" ;; *) die "usage: $0 arm restart|logout|power-off" ;; esac
+    [ -d "${2:-}" ] || die "usage: $0 update-mounted <new JuiceMount.app>"
+    old="$(service)"
+    pkill -9 -x JuiceMount; sleep 1
+    mounted || die "the volume is not mounted; nothing was replaced"
+    replace_app "$2"
+    open "$APP"
+    # The previous service still serves the volume, so wait for the new one first.
+    for _ in $(seq "$LIMIT"); do pid="$(service)"; [ -n "$pid" ] && [ "$pid" != "$old" ] && break; sleep 1; done
+    measure update-mounted mounted || exit 1
+    new_service "$old" ;;
+service-kill) # the service crashes while the volume is in use
+    load
+    old="$(service)"
+    [ -n "$old" ] || die "no service runs"
+    kill -9 "$old"; sleep 1
+    measure service-kill mounted || exit 1
+    new_service "$old" ;;
+stopped) # the user has clicked Stop
+    load; measure stopped gone ;;
+arm) # restart | logout | power-off | stopped-restart
+    load
+    case "${2:-}" in
+    restart|logout|power-off|stopped-restart) arm "$2" ;;
+    *) die "usage: $0 arm restart|logout|power-off|stopped-restart" ;;
+    esac
     echo "now do it: $2. The check runs by itself at the next login." ;;
 after-login)
     load
     [ -f "$STATE/pending" ] || exit 0
     step="$(cat "$STATE/pending")"; rm -f "$STATE/pending"
-    measure "$step" mounted ;;
+    case "$step" in stopped-*) measure "$step" off ;; *) measure "$step" mounted ;; esac ;;
 finish)
     load
     rm -f "$AGENT" "$STATE/pending"
     cat "$STATE/results.tsv"
     ! grep -q 'FAIL$' "$STATE/results.tsv" ;;
-*) die "usage: $0 begin|start|quit|relaunch|update|arm|finish (see README.md)" ;;
+*) die "usage: $0 begin|start|quit|relaunch|update|update-mounted|service-kill|stopped|arm|finish (see README.md)" ;;
 esac
