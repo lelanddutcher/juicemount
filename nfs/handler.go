@@ -3276,14 +3276,16 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	if entry == nil {
 		return nil, os.ErrNotExist
 	}
+	reply := *entry
 	jfs.handler.noteSingleChildInsert(filename)
 	go jfs.handler.store.Insert(entry)
 
 	// Override with tracked write size if available
-	if hasWriteSize && writeSize > info.Size() {
-		return &writeSizeInfo{FileInfo: info, size: writeSize}, nil
+	if hasWriteSize && writeSize > reply.Size {
+		reply.Size = writeSize
+		reply.ResetGetAttrCache()
 	}
-	return info, nil
+	return jfs.entryToFileInfo(&reply), nil
 }
 
 // fallbackStatError maps the result of the mirror-miss FUSE stat in Stat.
@@ -3310,14 +3312,6 @@ func fallbackStatError(filename string, err error, ok bool) error {
 		return fmt.Errorf("%w: fallback stat %q: %v", errBackendBlip, filename, err)
 	}
 }
-
-// writeSizeInfo wraps FileInfo to override the size with tracked write data.
-type writeSizeInfo struct {
-	os.FileInfo
-	size int64
-}
-
-func (w *writeSizeInfo) Size() int64 { return w.size }
 
 // Lstat is the fast-path for NFS GETATTR. It is called from
 // internal/nfs/nfs_ongetattr.go which then uses Entry's atomic GETATTR cache
@@ -3771,7 +3765,6 @@ func (jfs *juiceFS) coldDirListing(src metrics.FUSESource, dirname string, dirEn
 		dirEntries = hook(dirname, dirEntries)
 	}
 	type result struct {
-		info     os.FileInfo
 		entry    *metadata.Entry // nil when the stat failed
 		filtered bool            // in the listing, not mirrored
 	}
@@ -3845,7 +3838,7 @@ func (jfs *juiceFS) coldDirListing(src metrics.FUSESource, dirname string, dirEn
 			// namespace from a FUSE-sourced listing (#78 invariant). The entry
 			// stays in the RETURNED listing (foreground behavior unchanged); it
 			// just never lands in the mirror (entry left nil).
-			results[i] = result{info, entryOf(childPath, info), metadata.ScanFilteredPath(childPath)}
+			results[i] = result{entryOf(childPath, info), metadata.ScanFilteredPath(childPath)}
 		}(i, de)
 	}
 	wg.Wait()
@@ -3870,7 +3863,7 @@ func (jfs *juiceFS) coldDirListing(src metrics.FUSESource, dirname string, dirEn
 		if r.entry == nil || former[r.entry] {
 			continue
 		}
-		out.infos = append(out.infos, r.info)
+		out.infos = append(out.infos, jfs.entryToFileInfo(r.entry))
 		if !r.filtered {
 			out.toInsert = append(out.toInsert, r.entry)
 		}

@@ -189,7 +189,10 @@ func statInode(fi os.FileInfo) uint64 {
 	return 0
 }
 
-// entryOf is the mirror row of a file the volume was asked about.
+// entryOf is the mirror row of a file the volume was asked about. Every stat
+// and listing answers with the row, never with the volume's own FileInfo: that
+// one carries the server's owner and link count, and macOS refuses a "._"
+// companion whose owner differs from its file's.
 func entryOf(name string, fi os.FileInfo) *metadata.Entry {
 	inode := statInode(fi)
 	if inode == 0 {

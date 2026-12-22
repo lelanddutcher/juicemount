@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Every way to ask for a file's attributes reports the same owner and link
+  count. For a file the Mac had not seen yet, one path reported the server's
+  user. macOS refuses a "._" companion whose owner differs from its file's,
+  so this may be related to #168.
 - Reading a file a teammate has just replaced gives the new file. With the
   default settings such a read ended in "input/output error" until the Mac
   had heard of the change.
