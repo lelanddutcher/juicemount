@@ -49,11 +49,7 @@ func (rc *RedisClient) requeueAfterPublicationRace(dirInode uint64, parentPath s
 	if !errors.Is(err, errScanPublicationInvalidated) && !errors.Is(err, ErrMirrorConflict) {
 		return false
 	}
-	rc.lifecycleMu.Lock()
-	onlyPublication := rc.backendAdmittedLocked(token.backend) && token.debt == rc.debtGeneration &&
-		token.session == rc.sessionGeneration
-	rc.lifecycleMu.Unlock()
-	if !onlyPublication || rc.keyspaceRequeue.Load() == nil {
+	if !rc.onlyPublicationMoved(token) || rc.keyspaceRequeue.Load() == nil {
 		return false
 	}
 	q := &rc.ownedDeferrals
@@ -75,6 +71,15 @@ func (rc *RedisClient) requeueAfterPublicationRace(dirInode uint64, parentPath s
 		"parent", parentPath, "try", n)
 	rc.deferOwnedDir(dirInode)
 	return true
+}
+
+// onlyPublicationMoved reports that the backend, the session and the baseline
+// debt are those of token: no event was lost since.
+func (rc *RedisClient) onlyPublicationMoved(token scanBaselineToken) bool {
+	rc.lifecycleMu.Lock()
+	defer rc.lifecycleMu.Unlock()
+	return rc.backendAdmittedLocked(token.backend) && token.debt == rc.debtGeneration &&
+		token.session == rc.sessionGeneration
 }
 
 func (q *ownedDeferralQueue) clearRace(dirInode uint64) {

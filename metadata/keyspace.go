@@ -1633,7 +1633,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		}
 	}
 	if err != nil {
-		if strict && errors.Is(err, errScanPublicationInvalidated) {
+		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
 			return errFolderChanged
 		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, err) {
@@ -1671,7 +1671,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 	// storeParent (not parentPath) is the children-index key — see above.
 	ownedSpared, err := rc.scopedPruneOwned(storeParent, freshNames, &token)
 	if err != nil {
-		if strict && errors.Is(err, errScanPublicationInvalidated) {
+		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
 			return errFolderChanged
 		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, err) {
@@ -1708,7 +1708,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		rc.publicationGeneration++
 	} else {
 		rc.lifecycleMu.Unlock()
-		if strict {
+		if strict && rc.onlyPublicationMoved(token) {
 			return errFolderChanged
 		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, errScanPublicationInvalidated) {
