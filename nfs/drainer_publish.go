@@ -555,8 +555,10 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 			return nil, false
 		}
 	}
-	d.failTransient(row, errDestinationChanging)
-	return nil, false
+	// Another client keeps writing the file. It is theirs.
+	own = ownBytes{changing: true, why: "the file kept changing while it was compared with this save"}
+	tgt, _, ok := d.openDrainTargetOnce(rt, row, dest, lease, mtime, &own)
+	return tgt, ok
 }
 
 // openDrainTargetOnce decides under one lease. unproved is a destination that
@@ -665,7 +667,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 			if keep > 0 {
 				return d.spool.Meta().ClaimDrainBase(row.ID, uint64(st.Ino))
 			}
-			return d.spool.Meta().ClaimDrainBaseOver(row.ID, uint64(st.Ino), st.Mtim.Nano(), st.Size)
+			return d.spool.Meta().ClaimDrainBaseOver(row.ID, uint64(st.Ino), st.Mtim.Nano(), st.Ctim.Nano(), st.Size)
 		}
 		if drainCheckedHook != nil {
 			drainCheckedHook(dest)

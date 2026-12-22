@@ -1679,7 +1679,8 @@ func (k SpoolBaseKind) String() string {
 //	claimed  base_ino > 0, base_ctime_ns = -1; base_mtime_ns = 1 when the
 //	         inode is a complete, synced stage this row installed (Staged);
 //	         otherwise base_mtime_ns and base_len are the file as it was
-//	         before this row's first write to it, or 0 when that is unknown
+//	         before this row's first write to it, or 0 when that is unknown,
+//	         and claim_ctime_ns is its change time then
 //	moved    base_ino > 0, base_ctime_ns = -2, base_mtime_ns, base_len
 //	replace  base_ino > 0, base_ctime_ns = -3, base_mtime_ns, base_len
 //
@@ -1777,16 +1778,20 @@ func (s *SpoolStore) Owner() *Store { return s.owner.Load() }
 
 // DrainBase returns the row's base identity and accepted lease epoch.
 func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
-	var ino, mt, ct, ln, epoch int64
-	err := s.db.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch
-	 FROM spool_entries WHERE id=?`, id).Scan(&ino, &mt, &ct, &ln, &epoch)
+	var ino, mt, ct, ln, epoch, claimCt int64
+	err := s.db.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns
+	 FROM spool_entries WHERE id=?`, id).Scan(&ino, &mt, &ct, &ln, &epoch, &claimCt)
 	if err != nil {
 		return SpoolBase{}, 0, err
 	}
 	if epoch < 0 {
 		epoch = 0
 	}
-	return spoolBaseFromColumns(ino, mt, ct, ln), uint64(epoch), nil
+	base := spoolBaseFromColumns(ino, mt, ct, ln)
+	if base.Kind == SpoolBaseClaimed && base.MtimeNs != 0 {
+		base.CtimeNs = claimCt
+	}
+	return base, uint64(epoch), nil
 }
 
 // ClaimDrainBase records that a drain of row id is about to write inode ino
@@ -1795,11 +1800,11 @@ func (s *SpoolStore) ClaimDrainBase(id int64, ino uint64) error {
 	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino})
 }
 
-// ClaimDrainBaseOver is ClaimDrainBase for an in-place rewrite. mtimeNs and
-// length are the file as it is now: a crash between this record and the first
+// ClaimDrainBaseOver is ClaimDrainBase for an in-place rewrite. The times and
+// the length are the file as it is now: a crash between this record and the first
 // write leaves that file on the server, and the next run must know it.
-func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, length int64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, Len: length})
+func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length})
 }
 
 // ClaimDrainBaseStaged records that this row is installing (or installed)
@@ -1818,8 +1823,8 @@ func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?
-	 WHERE id=? AND drain_state=?`, cIno, cMt, cCt, cLen, id, DrainDraining)
+	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?
+	 WHERE id=? AND drain_state=?`, cIno, cMt, cCt, cLen, b.CtimeNs, id, DrainDraining)
 	if err != nil {
 		return fmt.Errorf("spool claim base %d: %w", id, err)
 	}

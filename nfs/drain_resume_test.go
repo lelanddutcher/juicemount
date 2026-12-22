@@ -34,6 +34,7 @@ func TestResumedUploadNeverReplacesOtherBytes(t *testing.T) {
 		{"edited, longer", other, true},
 		{"edited, shorter", other[:10<<10], true},
 		{"edited, size of the original", other[:64<<10], true},
+		{"edited, size and date of the original", other[:64<<10], true},
 		{"one byte changed", oneByte, true},
 		{"bytes added after the part", append(append([]byte(nil), mine[:40<<10]...), "teammate"...), true},
 	} {
@@ -55,13 +56,19 @@ func TestResumedUploadNeverReplacesOtherBytes(t *testing.T) {
 			spool.sweepOnce(0)
 			// The state an app leaves that stopped after its claim.
 			if _, err := jfs.handler.store.DB().Exec(`UPDATE spool_entries SET drain_state='draining',
- base_ino=?,base_mtime_ns=?,base_ctime_ns=-1,base_len=?`, int64(st.Ino), st.Mtim.Nano(), st.Size); err != nil { //nolint:unconvert // uint64 on Darwin
+ base_ino=?,base_mtime_ns=?,base_ctime_ns=-1,base_len=?,claim_ctime_ns=?`, int64(st.Ino), st.Mtim.Nano(), st.Size, st.Ctim.Nano()); err != nil { //nolint:unconvert // uint64 on Darwin
 				t.Fatal(err)
 			}
 			if tc.name != "nothing written" {
 				time.Sleep(2 * time.Millisecond)
 				if err := os.WriteFile(dest, tc.server, 0o644); err != nil { // the same inode
 					t.Fatal(err)
+				}
+				if strings.Contains(tc.name, "date") {
+					date := time.Unix(0, st.Mtim.Nano())
+					if err := os.Chtimes(dest, date, date); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			next, spool2, d2 := relaunch(t, jfs, spool, root)
@@ -119,6 +126,48 @@ func TestResumeComparesAgainWhenTheFileChanges(t *testing.T) {
 	}
 	if copies, _ := filepath.Glob(filepath.Join(root, "*onflict*")); len(copies) != 1 {
 		t.Fatalf("conflict copies: %v", copies)
+	}
+}
+
+// Another client that never stops writing keeps its file; this save lands
+// beside it instead of failing.
+func TestResumeEndsAsConflictCopyWhenTheFileKeepsChanging(t *testing.T) {
+	jfs, spool, _, root := newSpoolWiredHandlerNoDrain(t)
+	const name = "clip.mov"
+	dest := filepath.Join(root, name)
+	mine := patternedPayload(96<<10, 2)
+	if err := os.WriteFile(dest, mine[:40<<10], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ino := inodeOfPath(t, dest)
+	if err := jfs.handler.store.Insert(metadata.MakeEntry(name, false, 40<<10, time.Now(), ino)); err != nil {
+		t.Fatal(err)
+	}
+	simulateNFSCreateThenWrite(t, jfs, name, mine, 32<<10)
+	spool.sweepOnce(0)
+	if _, err := jfs.handler.store.DB().Exec(`UPDATE spool_entries SET drain_state='draining',
+ base_ino=?,base_mtime_ns=0,base_ctime_ns=-1,base_len=0`, int64(ino)); err != nil {
+		t.Fatal(err)
+	}
+	_, _, d := relaunch(t, jfs, spool, root)
+	var last []byte
+	drainPreOpenHook = func(*metadata.SpoolRow) {
+		last = patternedPayload(40<<10+len(last)%2+1, 9)
+		if err := os.WriteFile(dest, last, 0o644); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { drainPreOpenHook = nil })
+	drainPasses(t, d, 1)
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, last) {
+		t.Fatalf("the other client's file was replaced: %d bytes, %v", len(got), err)
+	}
+	copies, _ := filepath.Glob(filepath.Join(root, "*onflict*"))
+	if len(copies) != 1 {
+		t.Fatalf("conflict copies: %v", copies)
+	}
+	if got, err := os.ReadFile(copies[0]); err != nil || !bytes.Equal(got, mine) {
+		t.Fatalf("this save's copy: %d bytes, %v", len(got), err)
 	}
 }
 
