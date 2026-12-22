@@ -2578,9 +2578,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 					// drainer.Start so it doesn't race with worker
 					// claims on the `draining`-state rows it resets.
 					//
-					// No time limit: the time grows with the waiting bytes, and
-					// a limit would refuse the volume for one slow disk. A file
-					// whose read stops making progress is left for a later start.
+					// It reads for one minute at most. A save that was not read by
+					// then waits, listed with a reason, and the drainer reads it
+					// when the volume is there (nfs/spool_unread.go).
 					recReport, recErr := spool.RecoverOnBoot(context.Background())
 					if recErr != nil {
 						spoolStartErr = fmt.Errorf("recover local spool before serving: %w", recErr)
@@ -2588,7 +2588,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 					} else {
 						if recReport.OrphanFilesDeleted > 0 || recReport.OrphanRowsFailed > 0 ||
 							recReport.WritingFailedRows > 0 || recReport.WritingResumed > 0 ||
-							recReport.DrainingReset > 0 || recReport.ReadyResumed > 0 || recReport.SetAside > 0 {
+							recReport.DrainingReset > 0 || recReport.ReadyResumed > 0 || recReport.SetAside > 0 || recReport.Unread > 0 {
 							jmlog.Info("spool boot recovery",
 								"orphan_files_deleted", recReport.OrphanFilesDeleted,
 								"orphan_rows_failed", recReport.OrphanRowsFailed,
@@ -2596,7 +2596,8 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 								"writing_resumed", recReport.WritingResumed,
 								"draining_reset", recReport.DrainingReset,
 								"ready_resumed", recReport.ReadyResumed,
-								"set_aside", recReport.SetAside)
+								"set_aside", recReport.SetAside,
+								"unread", recReport.Unread)
 						}
 
 						globalSpool = spool

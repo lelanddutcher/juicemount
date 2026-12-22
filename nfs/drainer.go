@@ -489,6 +489,11 @@ func (d *Drainer) Start() {
 			log.Printf("drainer: removed %d orphan drain stage(s) left by a crash", n)
 		}
 	}()
+	d.inFlight.Add(1)
+	go func() {
+		defer d.inFlight.Done()
+		d.spool.checkUnread(d.stop)
+	}()
 	d.startReplacementDispatch()
 	d.wakeNonBlocking()
 	go d.dispatchLoop()

@@ -262,6 +262,7 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 		}
 	}
 	for _, r := range rows {
+		unread, _ := spool.isUnread(r.ID)
 		v := SpoolEntryView{
 			Path:          r.NFSPath,
 			Size:          r.Size,
@@ -302,6 +303,15 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 					}
 				}
 			}
+		}
+		if unread != "" && r.DrainState == metadata.DrainFailed {
+			// It waits for its check after the start (spool_unread.go).
+			v.DrainState, v.LastError, v.Stalled = string(metadata.DrainReady), unread, true
+			resp.StalledFiles++
+			resp.PendingFiles++
+			resp.PendingBytes += v.Size
+			views = append(views, v)
+			continue
 		}
 		switch r.DrainState {
 		case metadata.DrainWriting, metadata.DrainReady, metadata.DrainDraining:

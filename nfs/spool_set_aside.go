@@ -1,15 +1,12 @@
 package nfs
 
 import (
-	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -23,6 +20,11 @@ import (
 
 // savedButUnproved is the reason shown for a save whose end was not recorded.
 const savedButUnproved = "This save was not finished when the app stopped, so this Mac cannot prove that its copy is complete."
+
+const (
+	savedButDifferent = "The saved copy of this file on this Mac does not match its checksum, so it was not uploaded."
+	savedButNameless  = "This save is complete on this Mac, but its name is no longer in the volume's file list, so it was not uploaded."
+)
 
 // osLitter are names the operating system writes into a folder a person opens.
 // The spool never uses them and they hold no save.
@@ -115,63 +117,6 @@ func (s *SpoolStore) setAsideViews(resp *SpoolStatusResponse, ageOf func(time.Ti
 			LastError: f.Reason, UpdatedAtUnix: f.At.Unix(), AgeSec: ageOf(f.At)})
 	}
 	return views
-}
-
-// spoolReadStall is how long start-up waits for the next block of one file.
-// There is no limit for the whole recovery: time grows with the waiting bytes,
-// and a slow disk must not refuse the volume.
-var spoolReadStall = time.Minute
-
-var errSpoolReadStalled = errors.New("the disk stopped answering while this file was read")
-
-// hashSpoolFileWatched is hashSpoolFile that gives up on a file whose read
-// makes no progress. The blocked read ends whenever the disk answers.
-func hashSpoolFileWatched(path string) ([]byte, int64, error) {
-	type result struct {
-		sum []byte
-		n   int64
-		err error
-	}
-	var read atomic.Int64
-	done := make(chan result, 1)
-	go func() {
-		f, err := os.Open(path)
-		if err != nil {
-			done <- result{err: err}
-			return
-		}
-		defer f.Close()
-		h := sha256.New()
-		n, err := io.CopyBuffer(h, progressReader{f, &read}, make([]byte, 1<<20))
-		done <- result{h.Sum(nil), n, err}
-	}()
-	last := int64(-1)
-	for {
-		select {
-		case r := <-done:
-			if r.err != nil {
-				return nil, r.n, fmt.Errorf("read the local copy: %w", r.err)
-			}
-			return r.sum, r.n, nil
-		case <-time.After(spoolReadStall):
-			now := read.Load()
-			if now == last {
-				return nil, now, errSpoolReadStalled
-			}
-			last = now
-		}
-	}
-}
-
-type progressReader struct {
-	r    io.Reader
-	read *atomic.Int64
-}
-
-func (p progressReader) Read(b []byte) (int, error) {
-	n, err := p.r.Read(b)
-	p.read.Add(int64(n))
-	return n, err
 }
 
 // heldCompletionLooks is how often the server must answer "missing" or

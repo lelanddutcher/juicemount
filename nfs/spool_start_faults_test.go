@@ -197,7 +197,7 @@ func TestStalledReadPostponesOneSave(t *testing.T) {
 	if err := unix.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := hashSpoolFileWatched(fifo); !errors.Is(err, errSpoolReadStalled) {
+	if _, _, err := (&SpoolStore{}).hashSpoolFileWatched(fifo); !errors.Is(err, errSpoolReadStalled) {
 		t.Fatalf("a read without progress = %v", err)
 	}
 	if w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
