@@ -176,7 +176,7 @@ func (c Creator) CreateBound(ctx context.Context, spec Spec, mount func(Record) 
 		result.State = InFlight
 		result.Record = old
 		result.OperationID = old.OperationID
-		result.Err = errors.New("prior mount transaction requires broker reconciliation: the last mount of this volume in this session did not end cleanly and may still be running; if this persists, restart the Mac")
+		result.Err = errors.New("prior mount transaction requires broker reconciliation: the last mount of this volume did not end cleanly, and its mount command may still be running; restart the Mac to use this volume again")
 		return result
 	}
 	if err != nil || !validSnapshot(before) {
@@ -336,7 +336,7 @@ func openJournal(directory, mountPath string) (*journal, error) {
 }
 func (j *journal) close() {
 	if j.lock != nil {
-		_ = j.lock.Close()
+		_ = privatefile.CloseLock(j.lock)
 	}
 	if j.dir != nil {
 		_ = j.dir.Close()

@@ -142,13 +142,13 @@ func runRetainedGenerationRecovery(args []string, stdout io.Writer, root bool, s
 		r.ErrorCode = "service_lifetime_unavailable"
 		return writeRetainedRecoveryReport(stdout, r, 1)
 	}
-	defer serviceFence.Close()
+	defer privatefile.CloseLock(serviceFence)
 	ownerFence, err := openExistingRecoveryFence(scope, ownerLifetimeLeaf)
 	if err != nil {
 		r.ErrorCode = "owner_lifetime_unavailable"
 		return writeRetainedRecoveryReport(stdout, r, 1)
 	}
-	defer ownerFence.Close()
+	defer privatefile.CloseLock(ownerFence)
 	desired, err := readServingDesiredRecord(scope, servingDesiredLeaf)
 	if err != nil {
 		r.ErrorCode = "desired_record_unavailable"

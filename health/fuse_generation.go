@@ -453,7 +453,7 @@ func (r *GenerationReservation) close() {
 		r.ledger = nil
 	}
 	if r.lock != nil {
-		_ = r.lock.Close()
+		_ = privatefile.CloseLock(r.lock)
 		r.lock = nil
 	}
 	if r.root != nil {
