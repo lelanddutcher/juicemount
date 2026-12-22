@@ -35,7 +35,7 @@ const (
 
 type handOverReply struct {
 	State      string `json:"state"`
-	WaitingFor string `json:"waiting_for,omitempty"` // busy, uploads, volume, files
+	WaitingFor string `json:"waiting_for,omitempty"` // busy, uploads, volume, files, cache
 	Count      int    `json:"count,omitempty"`
 }
 
@@ -65,7 +65,8 @@ func handOver(stopVolume bool) handOverReply {
 		return handOverReply{State: handOverWaiting, WaitingFor: wait}
 	}
 	if shutdownServerFor(stopByQuit, true) == 0 {
-		return handOverReply{State: handOverWaiting, WaitingFor: "files"}
+		// The volume is already unmounted, so no file on it can be the cause.
+		return handOverReply{State: handOverWaiting, WaitingFor: "cache"}
 	}
 	if !globalLifecycleMu.TryLock() {
 		return handOverReply{State: handOverWaiting, WaitingFor: "busy"}
@@ -147,20 +148,20 @@ const handOverRetry = time.Minute
 var handOverRefused struct {
 	sync.Mutex
 	at   time.Time
+	last handOverReply
 	idle bool // refused although no release was asked: only a leftover cache mount
 }
 var handOverNow = time.Now
 
 func requestHandOver(stopVolume bool) handOverReply {
-	files := handOverReply{State: handOverWaiting, WaitingFor: "files"}
 	handOverRefused.Lock()
 	defer handOverRefused.Unlock()
 	if (stopVolume || handOverRefused.idle) && !handOverRefused.at.IsZero() && handOverNow().Sub(handOverRefused.at) < handOverRetry {
-		return files
+		return handOverRefused.last
 	}
 	reply := askHandOverOnce(stopVolume)
-	if reply == files {
-		handOverRefused.at, handOverRefused.idle = handOverNow(), !stopVolume
+	if reply.WaitingFor == "files" || reply.WaitingFor == "cache" {
+		handOverRefused.at, handOverRefused.last, handOverRefused.idle = handOverNow(), reply, !stopVolume
 	}
 	return reply
 }
@@ -206,7 +207,7 @@ func requestOldHandOver(stopVolume bool) handOverReply {
 			}
 			// Also when no file server runs: a soft stop keeps the cache mounted.
 			if stopped, err := callServingBuild(r.Build, "shutdown-forced", nil); err != nil || stopped.Int == 0 {
-				return handOverReply{State: handOverWaiting, WaitingFor: "files"}
+				return handOverReply{State: handOverWaiting, WaitingFor: oldRefusal(r.Build)}
 			}
 			return handOverReply{State: handOverReplace}
 		}
@@ -236,6 +237,20 @@ func requestOldHandOver(stopVolume bool) handOverReply {
 		}
 	}
 	return handOverReply{State: handOverReplace}
+}
+
+// oldRefusal: the cache steps come after the unmount, so their reasons say that
+// the volume itself is already gone.
+func oldRefusal(build string) string {
+	resp, err := callServingBuild(build, "shutdown-outcome", nil)
+	var o shutdownOutcome
+	if err == nil && resp.Error == "" && json.Unmarshal([]byte(resp.Text), &o) == nil {
+		switch o.Reason {
+		case shutdownReasonFUSERetained, shutdownReasonFUSEAdmissionPending, shutdownReasonNetworkVolumesNotGranted:
+			return "cache"
+		}
+	}
+	return "files"
 }
 
 // Results of NFSServerQuitState.

@@ -85,6 +85,7 @@ enum HandOverDecision {
             case "volume": return .checkVolume
             case "uploads": return .wait(uploadsMessage(reply.count ?? 0))
             case "files": return .wait(prefix + "release the volume. Close files and windows that are open on it.")
+            case "cache": return .wait(prefix + "close its cache. The volume is already disconnected and comes back afterwards. If this does not end, restart the Mac.")
             default: return .wait(prefix + "finish a start or a stop.")
             }
         default: return .refuse // our own busy service, or no clear answer

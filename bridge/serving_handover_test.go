@@ -146,6 +146,26 @@ func TestRefusedHandOverLeavesTheVolumeAsItWas(t *testing.T) {
 	}
 }
 
+// The volume is unmounted, but its cache filesystem does not close yet. The
+// answer must not send the user to files on a volume that is gone.
+func TestHandOverNamesTheCacheAfterTheUnmount(t *testing.T) {
+	m := newSimMac(t)
+	exits := allowExit(t)
+	m.launch()
+	old := stopSelectedOwner
+	t.Cleanup(func() { stopSelectedOwner = old })
+	stopSelectedOwner = func(*ownerFacade, string) (volumeOwnerReceipt, error) {
+		return volumeOwnerReceipt{OperationState: "error", StopResult: "unmount_incomplete: busy"}, errors.New("cache busy")
+	}
+	if got := askHandOver(t, "new-build", 1); got.WaitingFor != "cache" || m.mounted() || exits.Load() != 0 {
+		t.Fatalf("cache busy: %+v mounted=%v exits=%d", got, m.mounted(), exits.Load())
+	}
+	stopSelectedOwner = old
+	if got := askHandOver(t, "new-build", 1); got.State != handOverLeaving || exits.Load() != 1 {
+		t.Fatalf("cache closed: %+v exits=%d", got, exits.Load())
+	}
+}
+
 // The app repeats its question every few seconds. A busy volume sees at most
 // one release attempt per minute, from a service of any version.
 func TestRefusedHandOverIsNotRepeatedAtOnce(t *testing.T) {
@@ -229,13 +249,16 @@ func TestHandOverToServiceWithoutTheMethod(t *testing.T) {
 		name          string
 		running, stop int
 		stops         bool // the old service completes its shutdown
+		reason        string
 		want          handOverReply
 		asked         int
 	}{
-		{"idle", 0, 0, true, handOverReply{State: handOverReplace}, 1},
-		{"mounted, not cleared yet", 1, 0, true, handOverReply{State: handOverWaiting, WaitingFor: "volume"}, 0},
-		{"mounted, cleared", 1, 1, true, handOverReply{State: handOverReplace}, 1},
-		{"mounted, busy", 1, 1, false, handOverReply{State: handOverWaiting, WaitingFor: "files"}, 1},
+		{"idle", 0, 0, true, "", handOverReply{State: handOverReplace}, 1},
+		{"mounted, not cleared yet", 1, 0, true, "", handOverReply{State: handOverWaiting, WaitingFor: "volume"}, 0},
+		{"mounted, cleared", 1, 1, true, "", handOverReply{State: handOverReplace}, 1},
+		{"mounted, busy", 1, 1, false, "incomplete", handOverReply{State: handOverWaiting, WaitingFor: "files"}, 1},
+		{"unmounted, cache busy", 1, 1, false, "fuse_or_link_retained", handOverReply{State: handOverWaiting, WaitingFor: "cache"}, 1},
+		{"busy, reason unknown", 1, 1, false, "", handOverReply{State: handOverWaiting, WaitingFor: "files"}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			servingDesiredFixture(t)
@@ -256,6 +279,11 @@ func TestHandOverToServiceWithoutTheMethod(t *testing.T) {
 					if tc.stops {
 						return servicecontrol.Response{Version: 1, Int: 1}, nil
 					}
+				case "shutdown-outcome":
+					if tc.reason != "" {
+						return servicecontrol.Response{Version: 1, Text: `{"complete":false,"reason":"` + tc.reason + `"}`}, nil
+					}
+					return servicecontrol.Response{Version: 1, Error: "unknown operation"}, nil
 				}
 				return servicecontrol.Response{Version: 1}, nil
 			})

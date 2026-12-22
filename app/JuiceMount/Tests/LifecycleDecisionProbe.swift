@@ -36,12 +36,15 @@ struct LifecycleDecisionProbe {
         check(next(#"{"state":"leaving"}"#, exits: 1) == .registerAgain, "the other copy came back once")
         check(next(#"{"state":"replace"}"#) == .registerAgain, "idle service without the method")
         check(next(#"{"state":"waiting","waiting_for":"volume"}"#) == .checkVolume, "mounted volume")
-        for (what, word) in [("uploads", "3 uploads"), ("files", "Close files"), ("busy", "start or a stop"), ("later-reason", "finish")] {
+        for (what, word) in [("uploads", "3 uploads"), ("files", "Close files"), ("cache", "restart the Mac"), ("busy", "start or a stop"), ("later-reason", "finish")] {
             if case .wait(let message) = next(#"{"state":"waiting","waiting_for":"\#(what)","count":3}"#) {
                 check(message.contains(word) && message.contains("previous version"), "\(what) names the wait: \(message)")
             } else {
                 check(false, "\(what) must wait")
             }
+        }
+        if case .wait(let message) = next(#"{"state":"waiting","waiting_for":"cache"}"#) {
+            check(!message.contains("Close files"), "a volume that is gone has no open files: \(message)")
         }
         for raw in [nil, "", "error: x", "{", #"{"state":"unknown"}"#, #"{"state":"same-build"}"#, #"{"state":"later"}"#] {
             check(next(raw) == .refuse, "unclear answer must not replace anything: \(raw ?? "nil")")
