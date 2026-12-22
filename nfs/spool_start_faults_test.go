@@ -302,6 +302,39 @@ func TestHeldFileDoesNotBlockItsFolders(t *testing.T) {
 	kept(held)
 }
 
+// The server refuses the rename of a folder: the held file in it keeps its place
+// in the list, and its name stays protected.
+func TestRefusedFolderRenameKeepsHeldFileInPlace(t *testing.T) {
+	jfs, spool, _, root := newSpoolWiredHandlerNoDrain(t)
+	for _, dir := range []string{"proj", "proj/day1"} {
+		if err := jfs.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const held = "proj/day1/edit.prproj"
+	simulateNFSCreateThenWrite(t, jfs, held, patternedPayload(32<<10, 4), 16<<10)
+	next, spool2, d2 := relaunch(t, jfs, spool, root)
+	drainPasses(t, d2, 3)
+	if err := os.Chmod(filepath.Join(root, "proj"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	err := next.Rename("proj/day1", "proj/day2")
+	_ = os.Chmod(filepath.Join(root, "proj"), 0o755)
+	if err == nil {
+		t.Skip("this user may rename in a read-only folder")
+	}
+	if st := spoolStatus(t, spool2); len(st.Entries) != 1 || st.Entries[0].Path != held {
+		t.Errorf("the list after the refused rename: %+v", st.Entries)
+	}
+	if !spool2.heldName(held) || spool2.heldName("proj/day2/edit.prproj") {
+		t.Error("the block left the visible name")
+	}
+	if f, err := next.Create(held); err == nil {
+		_ = f.Close()
+		t.Error("the visible name of the held file was saved over")
+	}
+}
+
 // A file made after a restart must not take the file number of a save that
 // still waits: the waiting save would leave the folder listing.
 func TestNewFileAfterRestartKeepsWaitingSaveListed(t *testing.T) {

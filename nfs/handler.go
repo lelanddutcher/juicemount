@@ -5293,6 +5293,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// A file has no records (POSIX keeps the type at both names).
 	if oldEntry == nil || oldEntry.IsDir {
 		jfs.handler.renameDirListingTree(oldpath, newpath)
+		if spool := jfs.handler.spool.Load(); spool != nil {
+			spool.moveHeld(oldpath, newpath)
+		}
 	}
 
 	// Invalidate both read caches for both ends: the old path is gone, and a

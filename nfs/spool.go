@@ -1258,8 +1258,13 @@ func (s *SpoolStore) heldUnder(dir string) []string {
 	return names
 }
 
-// moveHeldFaults follows the renamed folder, as moveHeldRowsTx did in SQL.
-func (s *SpoolStore) moveHeldFaults(oldDir, newDir string) {
+// moveHeld follows a folder that was renamed on the server: the records of the
+// held saves below it, and the blocks on their names. The names stay blocked
+// also when the record cannot be written.
+func (s *SpoolStore) moveHeld(oldDir, newDir string) {
+	if _, err := s.meta.MoveHeldRows(oldDir, newDir); err != nil {
+		log.Printf("spool: the list still shows held files under %q, now %q: %v", oldDir, newDir, err)
+	}
 	for _, name := range s.heldUnder(oldDir) {
 		id, _ := s.heldFaults.LoadAndDelete(name)
 		s.clearReadFault(name, id.(int64))
@@ -2415,7 +2420,6 @@ func (s *SpoolStore) MigrateForRename(oldPath, newPath string) (int, bool, error
 		return 0, false, err
 	}
 	s.movePendingDirsInMemoryLocked(oldPath, newPath)
-	s.moveHeldFaults(oldPath, newPath)
 	requeued := false
 	for _, m := range migs {
 		s.clearReadFault(m.OldPath, m.OldID)

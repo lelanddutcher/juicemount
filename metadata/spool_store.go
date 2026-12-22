@@ -613,10 +613,6 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 	if errRows != nil {
 		return nil, errRows
 	}
-	heldMoves, err := moveHeldRowsTx(tx, oldPath, newPath)
-	if err != nil {
-		return nil, err
-	}
 	if len(active) == 0 {
 		// No file rows, but an empty pending folder (or one holding only
 		// pending folders) still moves: its rows are the whole rename.
@@ -624,7 +620,7 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 		if err != nil {
 			return nil, err
 		}
-		if n > 0 || heldMoves > 0 {
+		if n > 0 {
 			if err := tx.Commit(); err != nil {
 				return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
 			}
@@ -782,15 +778,18 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 	return out, nil
 }
 
-// moveHeldRowsTx keeps the path of each held save true when a folder above it
-// is renamed. Only the record changes; nothing uploads a held save.
-func moveHeldRowsTx(tx *sql.Tx, oldPath, newPath string) (int64, error) {
+// MoveHeldRows keeps the path of each held save true after the folder above it
+// was renamed on the server. Only the record changes; nothing uploads a held
+// save, so this can wait until the server has accepted the rename.
+func (s *SpoolStore) MoveHeldRows(oldPath, newPath string) (int64, error) {
 	prefix := oldPath + "/"
-	res, err := tx.Exec(`UPDATE spool_entries SET nfs_path=?||substr(nfs_path,?)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.Exec(`UPDATE spool_entries SET nfs_path=?||substr(nfs_path,?)
 	 WHERE drain_state='failed' AND qualification_hold<>'' AND substr(nfs_path,1,?)=?`,
 		newPath, utf8.RuneCountInString(oldPath)+1, utf8.RuneCountInString(prefix), prefix)
 	if err != nil {
-		return 0, fmt.Errorf("spool migrate-paths held rows: %w", err)
+		return 0, fmt.Errorf("spool move held rows: %w", err)
 	}
 	return res.RowsAffected()
 }
@@ -798,7 +797,7 @@ func moveHeldRowsTx(tx *sql.Tx, oldPath, newPath string) (int64, error) {
 // Called with writeMu. A terminal save owns its pathname until an explicit
 // recovery decision; checking here closes the RAM-check/SQL-mutation race. A
 // held save does not block the folders above it: its bytes are in the spool
-// folder, and its row follows a rename (moveHeldRowsTx) or stays in the list.
+// folder, and its row follows a rename (MoveHeldRows) or stays in the list.
 func (s *SpoolStore) refuseLatestFailedUnder(path string, subtree bool) error {
 	prefix := path + "/"
 	var blocked bool
