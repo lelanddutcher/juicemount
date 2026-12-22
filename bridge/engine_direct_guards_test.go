@@ -32,6 +32,7 @@ func idleDirectHelper(t *testing.T, cfg ServerConfig) *enginehost.Supervisor {
 	globalMu.Unlock()
 	t.Cleanup(func() {
 		stopEngineShadow()
+		sup.Stop() // also when the test itself dropped the published helper
 		globalMu.Lock()
 		globalDirectEngine, globalDirectConfig = oldSup, oldCfg
 		globalMu.Unlock()
