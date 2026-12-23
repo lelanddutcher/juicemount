@@ -91,10 +91,10 @@ var backendStats = &backendScraper{minEvery: 2 * time.Second}
 // rule applied at the source rather than in the harness.
 func BackendStatsSnapshot() (BackendStats, bool) {
 	blockCache.mu.Lock()
-	addr := blockCache.addr
+	addr, source := blockCache.addr, blockCache.source
 	client := blockCache.client
 	blockCache.mu.Unlock()
-	if addr == "" {
+	if addr == "" && source == nil {
 		return BackendStats{}, false
 	}
 
@@ -109,7 +109,13 @@ func BackendStatsSnapshot() (BackendStats, bool) {
 	backendStats.lastTry = now
 	backendStats.mu.Unlock()
 
-	body, ok := scrapeBody(client, addr)
+	var body []byte
+	var ok bool
+	if source != nil {
+		body, ok = source()
+	} else {
+		body, ok = scrapeBody(client, addr)
+	}
 	if !ok {
 		// Reuse the last good value across a transient miss, exactly as
 		// BlockCacheBytes does. Never fabricate zeros.

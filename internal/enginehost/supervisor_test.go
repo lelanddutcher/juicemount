@@ -229,6 +229,14 @@ func fakeHelperPingEBUSY(ul *net.UnixListener, start *os.File) int {
 }
 
 func fakeHelper(mode string) int {
+	if path := os.Getenv("JM_ENGINEHOST_ARGV"); path != "" { // one line per launch
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return 8
+		}
+		fmt.Fprintln(f, strings.Join(os.Args[1:], " "))
+		_ = f.Close()
+	}
 	start := os.NewFile(3, "start")
 	msg, err := wire.ReadStartMessage(start)
 	if err != nil {
@@ -282,7 +290,7 @@ func fakeHelper(mode string) int {
 	case "busy-bulk":
 		cfg.Engine = fakeEngine{blockInode: 999}
 		cfg.ClassCaps = map[wire.Class]int{wire.ClassBulk: 260}
-	case "direct-rw", "direct-check-secrets":
+	case "direct-rw", "direct-check-secrets", "direct-linger":
 		cfg.Engine = fakeDirectEngine{ro: false}
 	case "direct-ro":
 		cfg.Engine = fakeDirectEngine{ro: true}
@@ -310,10 +318,15 @@ func fakeHelper(mode string) int {
 	select {
 	case <-srv.ShutdownRequested():
 	case <-appGone:
+		if mode == "direct-linger" { // it still sends the writes it holds
+			time.Sleep(lingerFor)
+		}
 	}
 	srv.Close(time.Second)
 	return 0
 }
+
+const lingerFor = 1500 * time.Millisecond
 
 func dialAsOther(path, token string) int {
 	t, _ := hex.DecodeString(token)
@@ -333,6 +346,13 @@ func fakeApp() int {
 		cfg.SocketBase = base
 	}
 	s := New(cfg)
+	if os.Getenv("JM_ENGINEHOST_APPDIRECT") == "1" {
+		cfg.Env = append(cfg.Env, "JM_ENGINEHOST_FAKE=direct-linger")
+		var err error
+		if s, err = StartDirect(cfg); err != nil {
+			return 3
+		}
+	}
 	s.Start()
 	st, err := s.WaitReady(context.Background())
 	if err != nil {
