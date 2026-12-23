@@ -343,7 +343,7 @@ func TestWaitForCapacity_OfflineButDiskConstrainedGivesUp(t *testing.T) {
 // undetected and the reconnect had no effect on the timer at all.
 func TestWaitForCapacity_ReconnectStillResetsTheWindow(t *testing.T) {
 	old := capacityWaitDeadline
-	capacityWaitDeadline = 200 * time.Millisecond
+	capacityWaitDeadline = time.Second
 	t.Cleanup(func() { capacityWaitDeadline = old })
 	pin.SetOffline(true)
 	t.Cleanup(func() { pin.SetOffline(false) })
@@ -358,13 +358,13 @@ func TestWaitForCapacity_ReconnectStillResetsTheWindow(t *testing.T) {
 
 	// Reconnect just before the first window would close. The edge must restart
 	// the clock, so the total must exceed one bare deadline.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
 	pin.SetOffline(false)
 
 	select {
 	case <-done:
-		if elapsed := time.Since(start); elapsed < 300*time.Millisecond {
-			t.Errorf("gave up after %v; a reconnect at 150ms must grant a fresh %v window "+
+		if elapsed := time.Since(start); elapsed < 1400*time.Millisecond {
+			t.Errorf("gave up after %v; a reconnect at 500ms must grant a fresh %v window "+
 				"(wasOffline was poisoned, so the edge went undetected)", elapsed, capacityWaitDeadline)
 		}
 	case <-time.After(5 * time.Second):

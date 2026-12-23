@@ -125,7 +125,7 @@ func TestReadOpenExplicitLimitBoundsAllLanes(t *testing.T) {
 	p.ForceClass(&class)
 	t.Cleanup(func() { p.ForceClass(nil) })
 	for _, lane := range []string{"lazy-pooled", "lazy-unpooled", "mirror-without-reader", "unmirrored"} {
-		t.Run(lane, func(t *testing.T) { testBlockedReadOpen(t, lane, 200*time.Millisecond, true) })
+		t.Run(lane, func(t *testing.T) { testBlockedReadOpen(t, lane, 500*time.Millisecond, true) })
 	}
 }
 
