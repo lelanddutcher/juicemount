@@ -21,8 +21,18 @@ source = SOURCE.read_text()
 start = source.index("    enum ParseResult {")
 end = source.index("    /// Short TCP dial", start)
 parser = source[start:end]
+report = source[source.index("struct PreflightReport"):source.index("enum OnboardingPreflight {")]
+# The level rule of Preferences, as it is written there.
+PREFERENCES = ROOT / "app/JuiceMount/Sources/JuiceMount/Core/Preferences.swift"
+rule = next(line for line in PREFERENCES.read_text().splitlines() if "var needsMacFUSE: Bool {" in line)
 
 swift = """import Foundation
+
+""" + report + """
+struct LevelRule {
+    var engineLevel: String?
+""" + rule + """
+}
 
 enum OnboardingPreflight {
 """ + parser + """
@@ -86,7 +96,19 @@ struct Probe {
             print("FAIL valid IPv6 private Redis target")
             failures += 1
         }
-        print("RESULT declared=8 executed=8 failures=\\(failures)")
+        // macFUSE is needed at every engine level but direct, and a Mac without
+        // it passes the checks at direct only.
+        for (level, needed) in [(nil, true), ("fuse", true), ("shadow", true), ("bogus", true), ("direct", false), ("DIRECT", false)] as [(String?, Bool)] {
+            let report = PreflightReport(juicefsPath: "/x", macFUSEInstalled: false,
+                                         macFUSENeeded: LevelRule(engineLevel: level).needsMacFUSE, backendReachable: true)
+            if report.macFUSENeeded == needed && report.criticalOK == !needed {
+                print("PASS macFUSE at level \\(level ?? "unset")")
+            } else {
+                print("FAIL macFUSE at level \\(level ?? "unset"): needed=\\(report.macFUSENeeded) ok=\\(report.criticalOK)")
+                failures += 1
+            }
+        }
+        print("RESULT declared=14 executed=14 failures=\\(failures)")
         if failures != 0 { exit(1) }
     }
 }

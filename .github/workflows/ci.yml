@@ -348,6 +348,7 @@ jobs:
           swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
             app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
           "$scratch/serving-agent-decision-probe"
+          JM_PRIVATE_NETWORK_BUILD_CACHE="$scratch/preflight" python3 app/JuiceMount/Tests/private_network_preflight_probe.py
           export P96_PRIVATE_TMPDIR="$scratch"
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py
