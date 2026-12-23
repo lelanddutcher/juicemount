@@ -346,8 +346,9 @@ type RedisClient struct {
 	// through the same debounced, burst-ceilinged machinery until nothing
 	// new is discovered. Same atomic-pointer idiom as spoolPending.
 	keyspaceRequeue atomic.Pointer[requeueFunc]
-	folderMoves     folderMoves   // renames by other clients (peer_move.go)
-	leftovers       leftoverMoves // what they left at the old name (saved_names.go)
+	keyspaceUrgent  atomic.Pointer[requeueFunc] // the same without the debounce
+	folderMoves     folderMoves                 // renames by other clients (peer_move.go)
+	leftovers       leftoverMoves               // what they left at the old name (saved_names.go)
 	// attrRequeue re-enqueues a file inode into the live attr coalescer; nil
 	// while no session runs or the attr push is off. ownedDeferrals waits
 	// out paths a foreground mutation owns (owned_deferral.go).
@@ -1917,6 +1918,7 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		return
 	}
 	if protected {
+		rc.deferDroppedFeedEvent(evt)
 		return
 	}
 	// A foreground NFS mutation owns the name: this is usually the echo of
@@ -2009,6 +2011,11 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		if owner := rc.store.ownerOf(evt.Inode); owner != nil && owner.Path != evt.Path &&
 			rc.requeueFolderOf(evt.Path) {
 			rc.requeueFolderOf(owner.Path)
+			return
+		}
+		// This mirror saw the file leave that name: the event is a late one, for
+		// example of a WRITE that began before a rename. The folder tells.
+		if rc.store.InodeLeft(evt.Inode, evt.Path) && rc.requeueFolderOf(evt.Path) {
 			return
 		}
 		// Byte-cache identity changes even when path + inode do not. Fire before
@@ -2139,13 +2146,16 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		if verdict == renameApply && dropOld {
 			move = rc.announceFolderMoveLocked(evt.OldPath, evt.Path, evt.Inode)
 		}
+		// Saves below the folder stay listed under the old name.
+		stood := false
+		if move != nil && !filtered {
+			former := rc.standIn(evt.OldPath, evt.Path, evt.Inode)
+			stood = len(former) > 0 && former[0].Path == evt.OldPath
+		}
 		// The new row lands before the old one goes: a handle of the file
 		// resolves at every moment in between.
-		applied, err := false, error(nil)
-		if filtered {
-			noteScanFilteredSkip("applyEvent", evt.Path, 1)
-		} else {
-			applied, err = rc.store.InsertFromFeed(&Entry{
+		put := func() (bool, error) {
+			return rc.store.InsertFromFeed(&Entry{
 				Path:       evt.Path,
 				Name:       path.Base(evt.Path),
 				ParentPath: path.Dir(evt.Path),
@@ -2156,11 +2166,24 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 				Mode:       mode,
 			})
 		}
+		applied, err := false, error(nil)
+		if filtered {
+			noteScanFilteredSkip("applyEvent", evt.Path, 1)
+		} else {
+			applied, err = put()
+		}
 		// The OldPath removal is UNGATED: a rename INTO .trash is JuiceFS's
 		// delete-to-trash, and the source row must still be dropped.
-		if dropOld {
+		if dropOld && !stood {
 			rc.store.DeleteFromCache(evt.OldPath)
 			rc.store.Delete(evt.OldPath)
+			// A listing had the new name before this event, with a temporary inode
+			// because the old one held the file's own. It is free now.
+			if e := rc.store.LookupByPath(evt.Path); applied && e != nil && !e.IsDir && syntheticInode(e.Inode) && !syntheticInode(evt.Inode) {
+				applied, err = put()
+			}
+		}
+		if dropOld {
 			rc.store.NoteDirectoryChanged(path.Dir(evt.OldPath))
 		}
 		// R1: both ends, same reasoning as juiceFS.Rename's local invalidation —

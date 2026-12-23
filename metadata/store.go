@@ -656,7 +656,9 @@ type EvictedShadow = evictedShadow
 // RecoverShadow promotes a recently-evicted shadow back into the
 // pathCache + inodeCache. Used by FromHandle once it has confirmed via
 // FUSE Lstat that the file still exists. Builds a new Entry from the
-// shadow's scalar copy.
+// shadow's scalar copy. It returns nil when the path is a live row of another
+// inode: the shadow is then of a file that was deleted and written anew, and
+// publishing it would put the old size and date on the new file.
 func (s *Store) RecoverShadow(rec evictedShadow, inode uint64) *Entry {
 	e := &Entry{
 		Path:       rec.Path,
@@ -672,9 +674,21 @@ func (s *Store) RecoverShadow(rec evictedShadow, inode uint64) *Entry {
 	s.cachePublicationMu.Lock()
 	s.mu.Lock()
 	old := s.pathCache[e.Path]
+	if old != nil && old.Inode != inode {
+		s.mu.Unlock()
+		s.cachePublicationMu.Unlock()
+		return nil
+	}
+	// The file is live at another path by now: a folder read came first.
+	if now := s.inodeCache[inode]; now != nil && now.Inode == inode && now.Path != e.Path {
+		delete(s.recentlyEvicted, inode)
+		result := now.snapshot()
+		s.mu.Unlock()
+		s.cachePublicationMu.Unlock()
+		return result
+	}
 	if old != nil {
 		s.removeFromChildrenIdx(old)
-		s.evictPathOrphanLocked(old, e)
 	}
 	s.evictInodeOrphanLocked(e)
 	s.subtreeUpsertLocked(old, e) // INSTANT-NAV #2
@@ -1705,7 +1719,15 @@ func (s *Store) LookupByInode(inode uint64) *Entry {
 func (s *Store) lookupByInodeRAM(inode uint64) *Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.inodeCache[inode].snapshot()
+	e := s.inodeCache[inode]
+	if e != nil && e.Inode != inode && syntheticInode(inode) {
+		// The handle of a file created here, from before the volume gave it an
+		// inode: it follows the file to its present name.
+		if at := s.inodeCache[e.Inode]; at != nil && at.Inode == e.Inode {
+			e = at
+		}
+	}
+	return e.snapshot()
 }
 
 // LookupByPath returns the entry at the given path, or nil.
@@ -1745,7 +1767,8 @@ func (s *Store) LookupCachedFileIdentity(name string) (CachedFileIdentity, bool)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	e := s.pathCache[name]
-	if e == nil || e.IsDir || e.LocalOnly || !e.MtimeNsecKnown || e.cacheIdentity == 0 || e.Version.Incarnation == "" || e.Version.Revision <= 0 {
+	if e == nil || e.IsDir || e.LocalOnly || !e.MtimeNsecKnown || e.cacheIdentity == 0 || e.Version.Incarnation == "" || e.Version.Revision <= 0 ||
+		s.SavedOver(e.Inode, e.Path) {
 		return CachedFileIdentity{}, false
 	}
 	return CachedFileIdentity{e.Path, e.Inode, e.Size, e.Mtime.UnixNano(), e.Version, e.cacheIdentity}, true
@@ -2107,12 +2130,15 @@ func (s *Store) ReconcileUpsertBatch(batch []*Entry, expected StoreEpoch) (Store
 // ReconcileUpsertBatchOwned is ReconcileUpsertBatch that also returns the
 // paths it skipped because a foreground mutation owned them (see
 // foreground_owner.go). The caller retries those after the owner finishes.
-func (s *Store) ReconcileUpsertBatchOwned(batch []*Entry, expected StoreEpoch) (StoreEpoch, []string, error) {
+//
+// still, asked under the write lock, can vouch for the observation where the
+// Store-wide epoch has moved: any save of any file moves that one.
+func (s *Store) ReconcileUpsertBatchOwned(batch []*Entry, expected StoreEpoch, still ...func() bool) (StoreEpoch, []string, error) {
 	if len(batch) == 0 || len(batch) > 500 {
 		return StoreEpoch{}, nil, ErrMirrorConflict
 	}
 	var owned []string
-	next, err := s.bulkInsertBatchWithEpoch(batch, true, &expected, nil, true, &owned)
+	next, err := s.bulkInsertBatchWithEpoch(batch, true, &expected, nil, true, &owned, still...)
 	if err != nil {
 		return StoreEpoch{}, nil, err
 	}
@@ -2121,7 +2147,7 @@ func (s *Store) ReconcileUpsertBatchOwned(batch []*Entry, expected StoreEpoch) (
 	return next, owned, nil
 }
 
-func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expected *StoreEpoch, invalidatePaths []string, reconcile bool, owned *[]string) (StoreEpoch, error) {
+func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expected *StoreEpoch, invalidatePaths []string, reconcile bool, owned *[]string, still ...func() bool) (StoreEpoch, error) {
 	// Reported mtimes moved off the true one (mtime_span.go), logged once the
 	// write lock is released (review 99d L3: this defer runs after the
 	// unlock below). Set only after the commit.
@@ -2186,7 +2212,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		if err != nil {
 			return StoreEpoch{}, err
 		}
-		if got != *expected {
+		if got != *expected && (len(still) == 0 || !still[0]()) {
 			return StoreEpoch{}, ErrMirrorConflict
 		}
 	}
@@ -2198,15 +2224,19 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		}
 	}
 	// Incoming aliases must be refused before callbacks or cache publication.
-	for _, e := range snapshots {
-		if _, held := protected.inodes[e.Inode]; held {
-			protected.paths[e.Path] = struct{}{}
-		}
-	}
+	// First, a name whose inode a save of this client holds gets another one
+	// (saved_names.go): it is no alias then.
 	selected := make(map[string]struct{}, len(batch))
 	for _, e := range snapshots {
 		if expected != nil {
-			s.yieldInode(e) // a save of this client holds it (saved_names.go)
+			s.yieldInode(e)
+		}
+		if _, held := protected.inodes[e.Inode]; held {
+			protected.paths[e.Path] = struct{}{}
+		}
+		// Nothing else would bring the row once the publication is over.
+		if _, held := protected.paths[e.Path]; held && owned != nil && !StreamPartialName(e.Name) {
+			*owned = append(*owned, e.Path)
 		}
 		selected[e.Path] = struct{}{}
 	}
@@ -2218,7 +2248,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		for _, e := range snapshots {
 			if s.ForegroundOwned(e.Path) {
 				foreground[e.Path] = struct{}{}
-				if owned != nil {
+				if _, held := protected.paths[e.Path]; owned != nil && !held {
 					*owned = append(*owned, e.Path)
 				}
 			}
@@ -2228,13 +2258,25 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	// including those owned by an accepted replacement elsewhere in the tree.
 	// Refuse an admitted directory before any row or callback in this batch can
 	// change; a later reconciliation can retry after the publication is cleaned.
+	// A folder this mirror never held has nothing cached below it: it lands
+	// without the callback, so a Mac that is saving still shows a teammate's new
+	// folder.
+	quiet := make(map[string]struct{})
 	if reconcile && len(protected.paths) != 0 {
 		for _, e := range snapshots {
-			if e.IsDir && !StreamPartialName(e.Name) {
-				if _, held := protected.paths[e.Path]; !held {
-					return StoreEpoch{}, ErrMirrorConflict
-				}
+			if !e.IsDir || StreamPartialName(e.Name) {
+				continue
 			}
+			if _, held := protected.paths[e.Path]; held {
+				continue
+			}
+			var one int
+			if err := tx.QueryRow(`SELECT 1 FROM entries WHERE path=?`, e.Path).Scan(&one); err != nil && err != sql.ErrNoRows {
+				return StoreEpoch{}, err
+			} else if err == nil || cached[e.Path].present {
+				return StoreEpoch{}, ErrMirrorConflict
+			}
+			quiet[e.Path] = struct{}{}
 		}
 	}
 	type oldContent struct {
@@ -2319,7 +2361,9 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		}
 		if reconcile {
 			if e.IsDir {
-				reconcileDirs = append(reconcileDirs, e.Path)
+				if _, ok := quiet[e.Path]; !ok {
+					reconcileDirs = append(reconcileDirs, e.Path)
+				}
 			} else if invalidate != nil && !ownEcho {
 				// The ordinary content hook can query Store and is unsafe
 				// with this transaction open. Use the non-reentrant SCAN
@@ -2371,6 +2415,9 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 			return StoreEpoch{}, err
 		}
 		if err := loadEntryVersion(tx, e); err != nil {
+			return StoreEpoch{}, err
+		}
+		if err := s.dropMovedRows(tx, e, protected); err != nil {
 			return StoreEpoch{}, err
 		}
 		if !e.IsDir && e.Inode != 0 {
@@ -2429,6 +2476,9 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	}
 	s.mu.Lock()
 	for _, e := range committed {
+		if e.span != nil {
+			e.span.former = nil // done
+		}
 		s.publishEntryLocked(e)
 	}
 	s.mu.Unlock()

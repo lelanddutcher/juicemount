@@ -82,10 +82,12 @@ type subtreeMove struct {
 	onCaller  int                 // rows handled on the goroutine of the event
 	largest   int                 // the largest chunk
 	kept      map[string]struct{} // source paths that stay
-	owned     bool                // a kept row belongs to a running local operation
+	saves     map[string]struct{} // those with a save that waited in any pass
+	owned     map[string]struct{} // those that a running local operation owns
 	standIns  []string            // folders made for the kept rows
 	dirs      []string            // moved folders, new paths
 	started   time.Time
+	rowsDone  atomic.Bool // each file has its final path; done waits for more
 	done      chan struct{}
 }
 
@@ -116,7 +118,7 @@ func (s *Store) AwaitSubtreeMove(p string, file uint64, kind WaitKind, bound tim
 		var m *subtreeMove
 		if moves := s.subtreeMoves.Load(); moves != nil {
 			if i := slices.IndexFunc(*moves, func(m *subtreeMove) bool {
-				return m.covers(p) && (file == 0 || !pathWithin(p, m.new))
+				return m.covers(p) && (file == 0 || !(pathWithin(p, m.new) || m.rowsDone.Load()))
 			}); i >= 0 {
 				m = (*moves)[i]
 			}
@@ -182,8 +184,7 @@ func (s *Store) MovesEnded() uint64 {
 // it: a folder rename that covers dir is being applied or has ended since, or
 // dir is the former name of one that ended a moment before mark.
 func (s *Store) MovedSince(mark uint64, dir string) bool {
-	if moves := s.subtreeMoves.Load(); moves != nil &&
-		slices.ContainsFunc(*moves, func(m *subtreeMove) bool { return m.covers(dir) }) {
+	if s.Moving(dir) {
 		return true
 	}
 	s.movesMu.Lock()
@@ -194,6 +195,12 @@ func (s *Store) MovedSince(mark uint64, dir string) bool {
 	}
 	s.movesMu.Unlock()
 	return since || (former && s.LookupByPath(dir) == nil)
+}
+
+// Moving reports that a rename which covers p is announced and has not ended.
+func (s *Store) Moving(p string) bool {
+	moves := s.subtreeMoves.Load()
+	return moves != nil && slices.ContainsFunc(*moves, func(m *subtreeMove) bool { return m.covers(p) })
 }
 
 // changeMoves runs under lifecycleMu: one writer at a time.
@@ -253,9 +260,17 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		_, path := held.paths[e.Path]
 		_, inode := held.inodes[e.Inode]
 		owned := s.ForegroundOwned(e.Path)
-		m.owned = m.owned || owned
+		if owned {
+			m.owned[e.Path] = struct{}{}
+		}
+		if pending != nil && pending(e.Path) {
+			m.saves[e.Path] = struct{}{}
+		}
+		// A save stays even if its upload has ended since the last pass: the
+		// volume has it under the old name.
+		_, save := m.saves[e.Path]
 		// A folder with a temporary inode is an MKDIR not on the volume yet.
-		return path || inode || owned || (pending != nil && pending(e.Path)) ||
+		return path || inode || owned || save ||
 			(e.IsDir && e.LocalOnly && syntheticInode(e.Inode))
 	}
 	// Rows already below the new path: a create that overtook the rename, or a
@@ -579,7 +594,7 @@ func (rc *RedisClient) announceFolderMoveLocked(old, new string, reread uint64) 
 		return nil
 	}
 	m := &subtreeMove{old: old, new: new, reread: reread, passes: 1,
-		kept: make(map[string]struct{}), started: time.Now(), done: make(chan struct{})}
+		kept: make(map[string]struct{}), owned: make(map[string]struct{}), started: time.Now(), done: make(chan struct{})}
 	rc.store.announceMove(m)
 	return m
 }
@@ -594,6 +609,7 @@ func (rc *RedisClient) startFolderMoveLocked(m *subtreeMove, front bool) {
 	}
 	f := &rc.folderMoves
 	old, new, now := m.old, m.new, time.Now()
+	m.saves = rc.savesLeftAt(old)
 	f.mu.Lock()
 	if len(f.recent) >= recentMoveMax {
 		f.recent = f.recent[1:]
@@ -651,7 +667,13 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		rc.oweFullScan()
 	}
 	rc.store.followSyntheticHandles(m)
-	rc.store.endMove(m)
+	if short := rc.shortOf(m); len(short) > 0 {
+		m.rowsDone.Store(true)
+		rc.background.Add(1)
+		go rc.endMoveAfterReading(m, short)
+	} else {
+		rc.store.endMove(m)
+	}
 	rc.folderMoves.last = m
 	if len(m.standIns) > 0 {
 		folder := m.reread
@@ -667,12 +689,12 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 	for _, d := range append(m.dirs, m.new, path.Dir(m.old), path.Dir(m.new)) {
 		rc.store.NoteDirectoryChanged(d)
 	}
-	if m.owned && m.reread == 0 {
+	if len(m.owned) > 0 && m.reread == 0 {
 		if e := rc.store.LookupByPath(m.new); e != nil {
 			m.reread = e.Inode
 		}
 	}
-	if m.owned && !syntheticInode(m.reread) {
+	if len(m.owned) > 0 && !syntheticInode(m.reread) {
 		rc.deferOwnedDir(m.reread) // once the local operation has published
 	} else {
 		rc.requeueDir(m.reread)

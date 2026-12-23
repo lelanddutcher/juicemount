@@ -113,13 +113,17 @@ func onReadDirPlus(ctx context.Context, w *response, userHandle Handler) error {
 
 		filePath := joinPath(p, c.Name())
 		handle := userHandle.ToHandle(fs, filePath)
+		fh := &handle
+		if len(handle) == 0 {
+			fh = nil // gone since the listing was taken: the client looks it up
+		}
 		attrs := ToFileAttribute(c, path.Join(filePath...))
 		entities = append(entities, readDirPlusEntity{
 			FileID:     attrs.Fileid,
 			Name:       []byte(c.Name()),
 			Cookie:     cookie,
 			Attributes: attrs,
-			Handle:     &handle,
+			Handle:     fh,
 			Next:       true,
 		})
 	}

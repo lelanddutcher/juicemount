@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"encoding/binary"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -51,8 +52,15 @@ func newPeerRig(t *testing.T, s *Store) *peerRig {
 		defer r.mu.Unlock()
 		out := make([]interface{}, len(keys))
 		for i, k := range keys {
-			attr := encodeTestAttr(peerMtime.Unix(), r.sizes[k])
+			attr := append(encodeTestAttr(peerMtime.Unix(), r.sizes[k]), make([]byte, 12)...)
 			attr[50] = byte(max(r.nlink[k], 1))
+			for dir, names := range r.dirs {
+				for _, child := range names {
+					if inode, _, _ := decodeDirChild([]byte(child)); k == fmt.Sprintf("i%d", inode) {
+						binary.BigEndian.PutUint64(attr[63:], dir)
+					}
+				}
+			}
 			out[i] = string(attr)
 		}
 		return out, nil
