@@ -94,9 +94,9 @@ func (rc *RedisClient) FileAt(ctx context.Context, folder uint64, name string, e
 	pipe := db.Pipeline()
 	child := pipe.HGet(ctx, "d"+strconv.FormatUint(folder, 10), name)
 	attr := pipe.Get(ctx, "i"+strconv.FormatUint(expect, 10))
-	var reply redis.Error // each command has its own; any other error is no answer
-	if _, err := pipe.Exec(ctx); err != nil && !errors.As(err, &reply) {
-		return FileNow{}, err
+	var reply redis.Error
+	if _, err := pipe.Exec(ctx); err != nil && (!errors.As(err, &reply) || (child.Err() == nil && attr.Err() == nil)) {
+		return FileNow{}, err // no answer, or a refused login: the commands' own errors do not say it
 	}
 	val, err := child.Bytes()
 	if errors.Is(err, redis.Nil) {
@@ -124,6 +124,16 @@ func (rc *RedisClient) FileAt(ctx context.Context, folder uint64, name string, e
 	}
 	const typeFile = 1 // meta.TypeFile, the upper 4 bits of the mode
 	return FileNow{Inode: inode, Regular: raw[1]>>4 == typeFile, Size: size, MtimeNs: mtime.UnixNano(), CtimeNs: ctime.UnixNano()}, nil
+}
+
+// IsRefusal reports whether err is Redis's own error reply, and one that waiting
+// does not end: no permission, for example. While Redis starts or the proxy does
+// not reach it, their error replies mean "not now".
+func IsRefusal(err error) bool {
+	var reply redis.Error
+	return errors.As(err, &reply) && !redis.IsLoadingError(err) && !redis.IsMasterDownError(err) &&
+		!redis.IsClusterDownError(err) && !redis.IsTryAgainError(err) && !redis.IsMaxClientsError(err) &&
+		!redis.HasErrorPrefix(err, "BUSY") && !redis.HasErrorPrefix(err, "proxy: metadata server unavailable")
 }
 
 // FolderInode is the inode that this mirror has for folder dir.

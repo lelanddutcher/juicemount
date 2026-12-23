@@ -190,13 +190,20 @@
 - A small file does not wait for ever when macOS hands a long message to
   JuiceFS in an unexpected way, or when its fast upload gets no clear answer
   three times. It then uploads the slower way.
-- A save no longer replaces a change that a teammate made seconds before it.
+- A save that waits for its upload no longer replaces a change that a teammate
+  made seconds before it.
   JuiceMount compared the server's file with the one you had opened, but the
   Mac answered that question from its memory, which can be 10 seconds old, and
   60 for a name. A teammate's save in that time was replaced without a
   conflict copy. JuiceMount now asks the server itself, directly before it
   writes, and keeps both versions. While the server does not answer, the save
   waits. This also finds a change that kept the file's length and date.
+  It asks in the folder that has the name at that moment, also when a teammate
+  has just renamed a folder and made a new one under its name. An error that the
+  server answers with, such as a missing permission, is shown at the save.
+  As on every file server, two things still replace the other version at once: a
+  program that writes into a file on the server, and a rename of a file that is
+  already on the server over another one.
 - An application that saves by way of a folder of its own (TextEdit and other
   Apple programs) no longer leaves that folder behind for everyone. When the
   upload began in the moment in which the application ended its save, the upload

@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -27,10 +28,13 @@ import (
 // is invisible to lstat, and to fstat of a descriptor that is open.
 //
 // So lookNow asks Redis, which is what JuiceFS itself acts on: which file the
-// name has, and the attributes of that file, in one round trip. The kernel's
-// answer is still used for one thing. The act that follows goes through the
-// kernel, which can have another file at the name than Redis: then the two
-// inodes differ, and the caller sees a file that it did not expect.
+// name has, and the attributes of that file, in one round trip.
+//
+// A name is in a folder, and Redis knows folders by their number. The act that
+// follows goes through the kernel, which finds the folder by its path. When a
+// teammate renamed the folder and made another one under its name, the mirror can
+// still have the former number. So the question always goes to the folder that the
+// kernel has at the path.
 //
 // The rules for the callers:
 //
@@ -40,8 +44,8 @@ import (
 //     record) is read the same way. Two looks from two sources can differ for
 //     this Mac's own change.
 //   - No answer is never "unchanged": the upload waits and is tried again. An
-//     answer that makes no sense costs a try, so the app shows such a save as
-//     paused instead of as waiting for the server.
+//     refusal, or an answer that makes no sense, costs a try, so the app shows
+//     such a save as paused instead of as waiting for the server.
 //
 // The engine without a mount has no kernel in between; its look is the answer of
 // JuiceFS.
@@ -49,6 +53,9 @@ import (
 // errServerSilent: Redis did not answer. It counts as a server that is away
 // (isInfraUnavailable), so it costs the save none of its tries.
 var errServerSilent = fmt.Errorf("the metadata server did not say what the file is now: %w", syscall.ENOTCONN)
+
+// errServerRefuses: Redis answered with an error that waiting does not end.
+var errServerRefuses = errors.New("the metadata server refuses to say what the file is now")
 
 // The calls that the kernel can answer from its cache. Tests put a cache there.
 var (
@@ -91,28 +98,100 @@ func setStat(st *unix.Stat_t, now metadata.FileNow) {
 	st.Mtim, st.Ctim = unix.NsecToTimespec(now.MtimeNs), unix.NsecToTimespec(now.CtimeNs)
 }
 
-// fileInRedis asks for the file at name, which the caller takes for inode.
+// kernelFolder is the number of the folder that the kernel has at name's path.
+func (d *Drainer) kernelFolder(name string) (uint64, error) {
+	st, err, ok := lstatUnixWithTimeout(filepath.Dir(d.backendPath(name)), drainBaseProbeTimeout)
+	if !ok {
+		return 0, errServerSilent
+	}
+	return uint64(st.Ino), err //nolint:unconvert // int types differ on Darwin
+}
+
+// fileInRedis asks for the file at name, which the caller takes for inode, in the
+// folder that the kernel has there: the act will use that one. The mirror's number
+// for it is nearly always the same. It is asked for at once, so that the kernel's,
+// which can take a round trip of its own, costs no time.
 func (d *Drainer) fileInRedis(name string, inode uint64) (metadata.FileNow, error) {
 	rc := d.ns.redisClient.Load()
 	rel, err := d.engineRel(name)
 	if err != nil {
 		return metadata.FileNow{}, err
 	}
-	folder, err := rc.FolderInode(path.Clean(path.Dir(rel)))
-	if err != nil { // the mirror does not list it yet
-		fi, serr := os.Stat(filepath.Dir(d.backendPath(name)))
-		if serr != nil {
-			return metadata.FileNow{}, serr
-		}
-		folder = statInode(fi)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), max(lookNowTimeout, mutationOpTimeout()))
 	defer cancel()
-	now, err := redisFileAt(rc, ctx, folder, path.Base(rel), inode)
-	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, metadata.ErrMirrorConflict) {
-		err = fmt.Errorf("%w (%w)", errServerSilent, err)
+	ask := func(folder uint64) (metadata.FileNow, error) {
+		now, err := redisFileAt(rc, ctx, folder, path.Base(rel), inode)
+		switch {
+		case err == nil, errors.Is(err, os.ErrNotExist), errors.Is(err, metadata.ErrMirrorConflict):
+		case metadata.IsRefusal(err):
+			err = fmt.Errorf("%w: %w", errServerRefuses, err)
+		default:
+			err = fmt.Errorf("%w (%w)", errServerSilent, err)
+		}
+		return now, err
 	}
-	return now, err
+	dir := path.Clean(path.Dir(rel))
+	listed, err := rc.FolderInode(dir)
+	if dir == "." { // the volume's top folder has no other number
+		return ask(listed)
+	}
+	type answer struct {
+		now metadata.FileNow
+		err error
+	}
+	early := make(chan answer, 1)
+	if err == nil {
+		go func() {
+			now, err := ask(listed)
+			early <- answer{now, err}
+		}()
+	}
+	there, ferr := d.kernelFolder(name)
+	if err == nil {
+		if a := <-early; ferr == nil && there == listed {
+			return a.now, a.err
+		}
+	}
+	if ferr != nil {
+		return metadata.FileNow{}, ferr
+	}
+	return ask(there)
+}
+
+// replaceAtName renames stage over the file at dest, if that is still the file
+// that the save expects. matches is false when it is another one, and lookErr is
+// set when the look has no answer; nothing is renamed then.
+//
+// A teammate can swap the folder between the look and the rename. Through the
+// mount the rename then finds no stage in the new folder, and fails. Without a
+// mount the two ends of a rename are resolved one after the other, so the folder
+// is resolved once, for the look and for both ends.
+func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
+	if !rt.active() {
+		st, err := d.lookNow(rt, dest)
+		if err != nil || !stage.replace.matches(&st) {
+			return false, err, nil
+		}
+		return true, nil, d.nsRename(rt, stage.path, dest, 0)
+	}
+	rel, err := d.engineRel(dest)
+	if err != nil {
+		return false, syscall.EINVAL, nil
+	}
+	ctx, cancel := writeCtx()
+	defer cancel()
+	folder, name, err := d.ns.writeParent(ctx, rt.me, rel)
+	if err != nil {
+		return false, err, nil
+	}
+	a, err := rt.me.Lookup(ctx, folder, name)
+	if err != nil {
+		return false, err, nil
+	}
+	if st := engineUnixStat(a); !stage.replace.matches(&st) {
+		return false, nil, nil
+	}
+	return true, nil, rt.we.Rename(ctx, folder, path.Base(stage.path), folder, name, 0)
 }
 
 // sameFile reports whether two looks found one file that did not change in
@@ -140,28 +219,35 @@ func (d *Drainer) lookAgain(name string, st unix.Stat_t, examined *unix.Stat_t) 
 
 // bytesNow makes a read of dest give the server's bytes. JuiceFS and the kernel
 // keep the bytes of a file that changed as long as its date is the same, so
-// JuiceFS is told to drop them first (content_refresh.go). It reports false when
-// dest cannot be compared: the kernel still has another file at the name than
-// the server (ino), or JuiceFS did not drop the bytes in several tries. This
-// Mac's own rename would have shown the kernel the new file.
-func (d *Drainer) bytesNow(rt drainRoute, row *metadata.SpoolRow, dest string, ino uint64) (bool, error) {
+// JuiceFS is told to drop them first (content_refresh.go). why says that dest
+// cannot be compared: the kernel still has another file at the name than the
+// server (ino), or JuiceFS did not drop the bytes in several tries. This Mac's
+// own rename would have shown the kernel the new file.
+func (d *Drainer) bytesNow(rt drainRoute, row *metadata.SpoolRow, dest string, ino uint64) (why string, _ error) {
 	if d.ns == nil || d.ns.redisClient.Load() == nil {
-		return true, nil // a folder that stands for the volume (tests)
+		return "", nil // a folder that stands for the volume (tests)
 	}
 	err := dropCachedBytes(d.ns, ino, d.backendPath(dest))
 	if err != nil && !errors.Is(err, errControlUnsupported) && !errors.Is(err, os.ErrNotExist) {
 		if row.DrainAttempts < directUnknownTries {
-			return false, fmt.Errorf("drop the cached bytes of the destination: %w", err)
+			return "", fmt.Errorf("drop the cached bytes of the destination: %w", err)
 		}
-		return false, nil
+		// Only the count and this line tell how often it happens (on a Mac, the
+		// kernel can refuse the notify each time).
+		jmlog.Warn("drain: the server's file cannot be compared with this save: its cached bytes were not dropped",
+			"path", row.NFSPath, "inode", ino, "tries", row.DrainAttempts+1, "count", d.metrics.Uncompared.Add(1), "error", err.Error())
+		return "the server's file could not be compared with this save (" + err.Error() + ")", nil
 	}
 	f, err := d.nsOpenRead(rt, dest)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
-	return err == nil && statInode(fi) == ino, err
+	if err == nil && statInode(fi) != ino {
+		why = "the server's file is not the one that this drain wrote"
+	}
+	return why, err
 }
 
 // lookFollows reports whether the decision for st, a look that can be old, is
@@ -190,6 +276,9 @@ func lookFollows(base metadata.SpoolBase, st *unix.Stat_t, tainted bool) bool {
 // The base is then the older version, and the upload makes a conflict copy. A
 // difference that this Mac made itself never counts. A change that was made before
 // the save, kept the length and the date, and was not shown stays unseen.
+//
+// Without an answer of Redis the kernel's own is taken. It can be old, and then
+// the upload, which asks Redis again, makes a conflict copy.
 func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, error) {
 	type answer struct {
 		st  unix.Stat_t
@@ -203,6 +292,10 @@ func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, e
 	}()
 	now, err := d.fileInRedis(name, e.Inode)
 	was := <-kernel
+	if err != nil && !errors.Is(err, os.ErrNotExist) && was.ok {
+		now, err = metadata.FileNow{Inode: uint64(was.st.Ino), Regular: was.st.Mode&unix.S_IFMT == unix.S_IFREG, //nolint:unconvert // int types differ on Darwin
+			Size: was.st.Size, MtimeNs: was.st.Mtim.Nano(), CtimeNs: was.st.Ctim.Nano()}, was.err
+	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, nil

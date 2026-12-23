@@ -66,6 +66,7 @@ type drainStage struct {
 	// replace is set when the stage must take the name from an existing
 	// file (base "replace"): the identity that file must still have.
 	replace *replaceExpect
+	waits   int // before another last look (waitToLookAgain)
 	// mtime is the date that the finished stage has, zero when it was not set.
 	mtime time.Time
 }
@@ -923,9 +924,9 @@ func drainBaseAllowsInPlace(base metadata.SpoolBase, st *unix.Stat_t, tainted bo
 //     conflict copy beside that file, never an overwrite or a loss.
 //   - A mirror entry, online: one bounded question to Redis (or a Lstat on the
 //     engine without a mount) gives the exact base (present), or absent if the
-//     file is gone. A timeout or error falls back to the mirror's length and
-//     whole-second mtime (weak). See baseNow for a change that this Mac has
-//     not shown yet.
+//     file is gone. Without an answer the kernel's own is taken, and without
+//     that the mirror's length and whole-second mtime (weak). See baseNow for a
+//     change that this Mac has not shown yet.
 //   - A mirror entry, offline: weak.
 func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	leases := d.ProjectLeases()
@@ -1130,11 +1131,11 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		if drainPreReplaceHook != nil {
 			drainPreReplaceHook(dest)
 		}
-		st, lerr := d.lookNow(rt, dest)
+		matches, lerr, rerr := d.replaceAtName(rt, stage, dest)
 		switch {
-		case lerr == nil && stage.replace.matches(&st):
+		case lerr == nil && matches:
 			over = stage.replace.ino
-			err = d.nsRename(rt, stage.path, dest, 0)
+			err = rerr
 		case lerr == nil:
 			published, cerr := d.installConflictCopy(rt, stage, dest)
 			if cerr == nil && op != nil {
@@ -1155,6 +1156,9 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 			err = d.nsRename(rt, stage.path, dest, wire.RenameFlagNoReplace)
 		default:
 			finish()
+			if errors.Is(lerr, errServerSilent) && d.waitToLookAgain(row, stage) {
+				return d.installNewName(rt, row, stage, dest, tainted)
+			}
 			stage.discard()
 			d.failTransient(row, fmt.Errorf("check replaced destination: %w", lerr))
 			return false
@@ -1233,6 +1237,25 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 	d.failPermanent(row, fmt.Sprintf("name created elsewhere while this new file drained; %s %q", conflictCopyMarker, filepath.Base(published)))
 	return false
 }
+
+// waitToLookAgain waits, without the name's lease, before the last look of a large
+// upload is made again. The stage has every byte on the server, and one lost
+// answer must not send them all again. It reports false when the stage has to go.
+func (d *Drainer) waitToLookAgain(row *metadata.SpoolRow, stage *drainStage) bool {
+	if stage.waits++; row.Size <= directMaxBytes || stage.waits > silentLooksLimit || pin.IsOffline() {
+		return false
+	}
+	select {
+	case <-d.stop:
+		return false
+	case <-time.After(silentLookWait):
+		return true
+	}
+}
+
+const silentLooksLimit = 3
+
+var silentLookWait = 2 * time.Second // tests make it short
 
 // recordInstalled remembers the backend identity a row wrote, so a later row
 // can tell its own predecessor's file from another writer's.

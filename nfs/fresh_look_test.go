@@ -387,6 +387,9 @@ func TestOwnBytesAreNotComparedFromTheCache(t *testing.T) {
 				wantFiles(t, u.dest, theirs, patternedPayload(smallFile, 2))
 			} else {
 				wantFiles(t, u.dest, u.first, patternedPayload(smallFile, 2))
+				if n, why := u.d.metrics.Uncompared.Load(), u.row().LastError; n != 1 || !strings.Contains(why, "could not be compared") {
+					t.Errorf("counted %d times, and the reason of the copy is %q", n, why)
+				}
 			}
 		})
 	}
@@ -395,6 +398,7 @@ func TestOwnBytesAreNotComparedFromTheCache(t *testing.T) {
 // Redis does not answer: that is never "unchanged". The save waits, keeps its
 // tries, and arrives when Redis is back.
 func TestSaveWaitsWhileTheServerDoesNotAnswer(t *testing.T) {
+	shortServerPause(t)
 	const name = "edit.prproj"
 	ours, theirs := patternedPayload(900, 2), patternedPayload(900, 7)
 	for _, inPlace := range []bool{false, true} {
@@ -662,10 +666,14 @@ func TestBytesOfAnotherFileProveNothing(t *testing.T) {
 // What the looks cost: a new file asks the server nothing, and a save over a
 // file asks once at the save and once before the rename.
 func TestLooksOfOneSave(t *testing.T) {
-	for _, over := range []bool{false, true} {
-		t.Run(fmt.Sprintf("over a file %v", over), func(t *testing.T) {
+	for _, name := range []string{"edit.prproj", "new.prproj", "cut/edit.prproj"} {
+		over := name != "new.prproj"
+		t.Run(name, func(t *testing.T) {
 			jfs, spool, d, root, k := startStaleVolume(t)
-			const name = "edit.prproj"
+			if err := os.Mkdir(filepath.Join(root, "cut"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			listFolder(t, jfs, root, "cut")
 			if over {
 				putListed(t, jfs, filepath.Join(root, name), name, patternedPayload(900, 1))
 			}
