@@ -286,6 +286,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 				}
 				prev, have := rc.store.attrObservation(e.Inode)
 				if judgeCtime(prev, have, mtime.UnixNano(), ctime.UnixNano()) == verdictNone {
+					rc.store.attrObs.fillSig(e.Inode, ctime.UnixNano(), sig)
 					continue
 				}
 				obs := attrObs{mtimeNS: mtime.UnixNano(), ctimeNS: ctime.UnixNano(), sig: sig}

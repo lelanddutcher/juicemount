@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -57,4 +58,79 @@ func TestSetOwnMtime(t *testing.T) {
 		}
 	}
 	_ = s.Close()
+}
+
+// A folder reconcile records a file without its slice signature. The attr push
+// that follows completes it, so a teammate's rename is not a late commit; a
+// commit after the reconcile still is one.
+func TestRenameAfterAFolderReconcileKeepsTheDate(t *testing.T) {
+	date, c := time.Unix(1700000000, 500), time.Unix(1700000001, 0)
+	for _, known := range []bool{true, false} {
+		t.Run(fmt.Sprint("row known ", known), func(t *testing.T) {
+			l := newSpanLab(t) // ends with a folder reconcile
+			if !known {        // the row is from a teammate's event
+				e := *l.store.LookupByPath("media.mov")
+				e.MtimeNsecKnown = false
+				if err := l.store.Insert(&e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l.push()
+			l.set(date, c, 4096, 1) // a rename: another ctime, the same slices
+			l.push()
+			if got := l.reported(); !got.Equal(date) {
+				t.Errorf("a rename moved the date by %v", got.Sub(date))
+			}
+			l.set(date, c.Add(time.Second), 4096, 2)
+			l.push()
+			if got := l.reported(); !got.After(date) {
+				t.Error("a late commit did not move the date")
+			}
+		})
+	}
+	t.Run("commit right after the reconcile", func(t *testing.T) {
+		l := newSpanLab(t)
+		l.set(date, c, 4096, 2)
+		l.push()
+		if got := l.reported(); !got.After(date) {
+			t.Error("the date did not move")
+		}
+	})
+}
+
+// The feed brings our own upload back with other slices and change times. It
+// must not take them for a teammate's late commit, which would move the date.
+func TestOwnUploadComesBackWithItsDate(t *testing.T) {
+	l := newSpanLab(t)
+	l.push()
+	if err := InitSpoolSchema(l.store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	sp := NewSpoolStore(l.store.DB())
+	l.store.SetSpoolStore(sp)
+	id := seedReadyRow(t, l.store, sp, "media.mov", 9000)
+	// The save replaces file 77 with the file it uploaded.
+	if err := l.store.Insert(MakeEntry("media.mov", false, 0, time.Now(), 77)); err != nil {
+		t.Fatal(err)
+	}
+	date := time.Unix(1700000300, 123456789)
+	item := DrainCommitItem{SpoolID: id, NFSPath: "media.mov", SpoolFile: "/spool/files/media.mov",
+		Size: 9000, Mtime: date, MtimeExact: true, BackingIdentity: "1:42"}
+	done, err := l.store.BatchDrainCompleteExact([]DrainCommitItem{item})
+	if err != nil || !done[0].Done {
+		t.Fatalf("commit: %+v, %v", done, err)
+	}
+	if err := sp.CleanupDrainCompletion(item, done[0], func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for i := int64(2); i < 4; i++ { // the upload's commits
+		l.set(date, date.Add(time.Duration(i)*time.Second), 9000, i)
+		l.push()
+		if e := l.store.LookupByInode(42); e == nil || e.Size != 9000 {
+			t.Fatalf("the feed does not see the uploaded file: %+v", e)
+		}
+		if got := l.reported(); !got.Equal(date) {
+			t.Fatalf("our own upload came back %v later", got.Sub(date))
+		}
+	}
 }

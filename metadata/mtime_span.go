@@ -667,6 +667,9 @@ func (a *attrObservations) putLocked(inode uint64, o attrObs, keepNewer bool) {
 		a.obs = make(map[uint64]*attrObs)
 	}
 	if prev, ok := a.obs[inode]; ok && keepNewer && prev.mtimeNS == o.mtimeNS {
+		if !o.ctimeUnknown {
+			prev.fill(o.ctimeNS, o.sig)
+		}
 		prev.touched = a.clock()
 		return
 	}
@@ -681,6 +684,23 @@ func (a *attrObservations) putLocked(inode uint64, o attrObs, keepNewer bool) {
 		a.evictLocked()
 	}
 	a.obs[inode] = &o
+}
+
+// fill adds the slice signature that a folder reconcile did not read. The same
+// ctime: no commit came between the two reads. Without it the next rename or
+// chmod of the file would look like a late commit.
+func (o *attrObs) fill(ctimeNS int64, sig sliceSig) {
+	if !o.sig.known() && !o.ctimeUnknown && o.ctimeNS == ctimeNS {
+		o.sig = sig
+	}
+}
+
+func (a *attrObservations) fillSig(inode uint64, ctimeNS int64, sig sliceSig) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if o := a.obs[inode]; o != nil {
+		o.fill(ctimeNS, sig)
+	}
 }
 
 // putIf records o only if inode's observation is still prev (review L4: a
