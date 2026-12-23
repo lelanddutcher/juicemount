@@ -192,7 +192,9 @@ def last(lab):
     copies(lab, lab.want, "after a restore of the metadata into an empty Redis")
     lab.ask("mac1", "replace", "/jfs/data/later", 5, 1)
     r = lab.run_pass()
-    row("the next pass after it", "5 more versions", r["report"]["moved"] == 5 and r["status"] == "on" and not r["warnings"], "%s %s" % (r["report"], r["warnings"]))
+    # The pass takes some of the removed copies too: their names were used again.
+    new = [f["versions"] for f in lab.get("/api/history/list?folder=" + lab.folder("/data/later/d00"))["files"]]
+    row("5 more saves and the next pass", "1 version of each", new == [1] * 5 and r["report"]["moved"] >= 5 and not r["report"].get("failed") and r["status"] == "on" and not r["warnings"], "%s %s %s" % (new, r["report"], r["warnings"]))
 
 
 def timed(lab):
