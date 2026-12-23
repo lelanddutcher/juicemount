@@ -15,6 +15,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
+	"github.com/redis/go-redis/v9"
 )
 
 // ============================================================================
@@ -434,6 +435,8 @@ func (rc *RedisClient) resolveBackstop(reason string) {
 			next = d
 		} else if cfg > 0 {
 			next = cfg
+		} else if e == keyspaceDegraded {
+			next = rc.degradedInterval()
 		} else {
 			next = DefaultReconcileInterval
 		}
@@ -505,15 +508,32 @@ const keyspaceNotifyWant = "KEA"
 // whether the live config is sufficient, along with the raw flags string for
 // logging. On any error it returns (false, "") — fail safe to DISABLED.
 func (rc *RedisClient) probeKeyspaceConfig(ctx context.Context) (sufficient bool, flags string) {
+	sufficient, flags, _ = rc.readKeyspaceConfig(ctx)
+	return sufficient, flags
+}
+
+func (rc *RedisClient) readKeyspaceConfig(ctx context.Context) (sufficient bool, flags string, err error) {
 	if rc.testProbeKeyspaceConfig != nil {
-		return rc.testProbeKeyspaceConfig(ctx)
+		sufficient, flags = rc.testProbeKeyspaceConfig(ctx)
+		return sufficient, flags, nil
 	}
 	vals, err := rc.redisDB().ConfigGet(ctx, "notify-keyspace-events").Result()
 	if err != nil {
-		return false, ""
+		return false, "", err
 	}
 	flags = vals["notify-keyspace-events"]
-	return keyspaceNotifySufficient(flags), flags
+	return keyspaceNotifySufficient(flags), flags, nil
+}
+
+// feedStepTimeout bounds each question that opening a session asks. On a
+// connection that died in silence the client's own limit is 60 s.
+const feedStepTimeout = 10 * time.Second
+
+// isRedisReply reports that the server answered, with an error (for example
+// that this user may not read the setting).
+func isRedisReply(err error) bool {
+	var reply redis.Error
+	return errors.As(err, &reply)
 }
 
 // ----------------------------------------------------------------------------
@@ -532,6 +552,7 @@ func (rc *RedisClient) keyspaceLoop() {
 		default:
 		}
 
+		backend, _, _ := rc.backendAdmission()
 		established := rc.runKeyspaceSubscribe()
 
 		// Reset the backstop to 30s so the periodic SCAN resumes as the fallback
@@ -546,15 +567,20 @@ func (rc *RedisClient) keyspaceLoop() {
 		// PSUBSCRIBE failure — Redis itself is still healthy and reachable, so
 		// flipping connected=false here would wrongly suppress legitimate
 		// prune/purge work and fight the reconcileLoop (which sets
-		// connected=true). See EDGE Bug B.
+		// connected=true). See EDGE Bug B. The same holds when only the feed's
+		// connection was cut and Redis answers other commands.
 		if established {
-			rc.markKeyspaceDisconnected()
+			feedGaps.Add(1)
+			rc.noteFeedGap(time.Now())
+			if !rc.backendAdmitted(backend) || !rc.backendAnswers() {
+				rc.markKeyspaceDisconnected()
+			}
 		}
 
 		select {
 		case <-rc.stopCh:
 			return
-		case <-time.After(2 * time.Second):
+		case <-time.After(feedRetryPause):
 			jmlog.Info("metadata keyspace push: reconnecting")
 		}
 	}
@@ -608,7 +634,15 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	// an app update. Insufficient -> DISABLED: do not subscribe, let the 30s
 	// SCAN run. Returning here exits runKeyspaceSubscribe; keyspaceLoop will
 	// retry in 2s and re-probe (cheap), so a later NAS enablement is picked up.
-	sufficient, flags := rc.probeKeyspaceConfig(ctx)
+	probeCtx, probed := context.WithTimeout(ctx, feedStepTimeout)
+	sufficient, flags, probeErr := rc.readKeyspaceConfig(probeCtx)
+	probed()
+	if probeErr != nil && !isRedisReply(probeErr) {
+		// No answer says nothing about the setting. Try again in 2 s, not in
+		// 60 s: the link may be back by then.
+		jmlog.Info("metadata keyspace push: the server does not answer", "error", probeErr.Error())
+		return false
+	}
 	if !sufficient {
 		// SELF-HEAL (2026-07-10): the perpetual 30s SCAN over a slow/cellular
 		// link — root cause of "index rebuild takes 10 minutes" — is caused by
@@ -666,12 +700,13 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 
 	sub := rc.redisDB().PSubscribe(ctx, patterns...)
 	defer sub.Close()
+	defer rc.noAttrFeed.Store(false)
 
 	// Confirm the subscription is actually active before the gap-fill SCAN.
 	// Receive() blocks for the subscription confirmation; a failure here means
 	// PSUBSCRIBE never took effect, so we must NOT mark ENABLED or report
 	// established.
-	if _, err := sub.Receive(ctx); err != nil {
+	if _, err := sub.ReceiveTimeout(ctx, feedStepTimeout); err != nil {
 		jmlog.Warn("metadata keyspace push: PSUBSCRIBE failed", "error", err.Error(), "pattern", pattern)
 		return false
 	}
@@ -680,6 +715,7 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	}
 
 	rc.markKeyspaceConnected()
+	rc.noAttrFeed.Store(!attrOn)
 	jmlog.Info("metadata keyspace push: subscribed", "pattern", pattern, "attr_push", attrOn, "flags", flags, "class", currentLinkClass().String())
 
 	// Start draining the subscription channel into the coalescer IMMEDIATELY —
@@ -723,6 +759,7 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 		rc.closePushSession(session, false)
 		return true
 	}
+	rc.noteFeedSession(time.Now())
 	bootToken := rc.scanToken()
 	defer func() {
 		stopping := false
@@ -743,38 +780,31 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	pumpDone := make(chan struct{})
 	go func() {
 		defer close(pumpDone)
-		ch := sub.Channel()
-		for {
-			select {
-			case <-rc.stopCh:
-				return
-			case msg, ok := <-ch:
-				if !ok {
-					// Channel closed -> subscription ended.
-					return
+		err := readFeed(ctx, sub, len(patterns)-1, func(msg *redis.Message) bool {
+			inode, isFile := parseFileInodeFromChannel(msg.Channel, prefix)
+			isFile = isFile && attrCo != nil
+			if !isFile {
+				var ok bool
+				if inode, ok = parseDirInodeFromChannel(msg.Channel, prefix); !ok {
+					return true
 				}
-				if attrCo != nil {
-					if inode, ok := parseFileInodeFromChannel(msg.Channel, prefix); ok {
-						if !rc.backendAdmitted(generation) {
-							return
-						}
-						rc.notePushEvent()
-						noteAttrPushDelivered()
-						attrCo.add(inode)
-						continue
-					}
-				}
-				inode, ok := parseDirInodeFromChannel(msg.Channel, prefix)
-				if !ok {
-					continue
-				}
-				if !rc.backendAdmitted(generation) {
-					return
-				}
-				rc.notePushEvent()
+			}
+			if !rc.backendAdmitted(generation) {
+				return false
+			}
+			rc.notePushEvent()
+			if isFile {
+				noteAttrPushDelivered()
+				attrCo.add(inode)
+			} else {
 				noteKeyspacePushDelivered()
 				co.add(inode)
 			}
+			return true
+		})
+		if ctx.Err() == nil {
+			jmlog.Warn("metadata feed: cut; changes by other clients may have been missed, so the list is read again",
+				"cause", describeFeedEnd(err))
 		}
 	}()
 	defer func() {
@@ -851,58 +881,11 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 			return true
 		}
 		rc.setEngagement(keyspaceEnabled)
-	} else if rc.deferBootGapFillToBackground() {
-		// SLOW LINK: recall the last state NOW, rebuild in the background.
-		//
-		// The freshness skip above is a 15-MINUTE window. A laptop that sleeps
-		// overnight blows it every single morning, and then pays a synchronous
-		// full-tree SCAN over whatever link it woke up on — measured live at
-		// 297k entries / 163s on a tunnel, which is the user-visible
-		// "Rebuilding index" and a metered-link burn for a mirror that is, in
-		// practice, almost entirely still correct.
-		//
-		// The window is the wrong instrument on a far link. What makes the SCAN
-		// affordable is RTT, not recency: on a LAN it is seconds and stays
-		// synchronous exactly as before; on a tunnel it is minutes no matter
-		// how fresh the mirror is.
-		//
-		// So: mark ENABLED against the RECALLED mirror and run the same
-		// authoritative SCAN on a background goroutine. Nothing is skipped —
-		// convergence is deferred, not abandoned, and the periodic backstop is
-		// still there behind it.
-		//
-		// SAFE because the mirror is already the serving authority and is
-		// designed to be imperfect: an entry deleted out-of-band is caught by
-		// the phantom-purge confirmation, an unmirrored directory populates via
-		// the async dir refresh (U7), and push carries live deltas the moment
-		// it engages. The exposure is a bounded window where a change made
-		// elsewhere DURING DOWNTIME is not yet visible — the same staleness
-		// class already accepted for throttled links, and strictly better than
-		// today's alternative of showing nothing while the SCAN runs.
-		//
-		// Kill switch JM_BOOT_SCAN_BACKGROUND=0 restores the synchronous SCAN.
-		jmlog.Info("metadata keyspace push: boot gap-fill SCAN DEFERRED to background (slow link)",
-			"note", "serving the recalled mirror now; SCAN converges behind it")
-		rc.setEngagement(keyspaceDegraded)
-		rc.background.Add(1)
-		go func() {
-			defer rc.background.Done()
-			err := rc.SyncOnce()
-			if err != nil {
-				rc.noteGapFillResult(err)
-				jmlog.Warn("metadata keyspace push: background gap-fill SCAN failed — backstop will retry",
-					"error", err.Error())
-				return
-			}
-			jmlog.Info("metadata keyspace push: background gap-fill SCAN complete")
-		}()
 	} else {
-		err := rc.SyncOnce()
-		if err != nil && !rc.noteGapFillResult(err) {
-			jmlog.Warn("metadata keyspace push: gap-fill SCAN failed, staying DEGRADED",
-				"error", err.Error())
-			return true
-		}
+		// The SCAN runs beside the session on every link, not only on a far one
+		// (where it takes minutes): this function has to see the feed's end
+		// while it runs. The mirror as it is serves in the meantime.
+		rc.requestCatchUp("new session")
 	}
 
 	// Block until the pump exits (subscription dropped or stop fired).
@@ -912,17 +895,6 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	case <-pumpDone:
 	}
 	return true
-}
-
-// noteGapFillResult keeps a healthy subscription alive after an incomplete
-// attr pass while retaining the short SCAN cadence until a complete pass.
-func (rc *RedisClient) noteGapFillResult(err error) bool {
-	if err == nil {
-		rc.setEngagement(keyspaceEnabled)
-		return true
-	}
-	rc.setEngagement(keyspaceDegraded)
-	return errors.Is(err, errIncompleteInodeAttrs)
 }
 
 // pushHeartbeatInterval is how often the live subscription persists its
@@ -1127,7 +1099,7 @@ func (c *inodeCoalescer) flush() {
 		noteKeyspaceScanPromotion()
 		jmlog.Info("metadata keyspace push: burst over ceiling, promoting to full SCAN",
 			"dirs", len(batch), "ceiling", tuning.burstCeiling, "class", currentLinkClass())
-		c.rc.keyspaceTriggerSync()
+		c.rc.promoteToScan("a burst of changed folders")
 		return
 	}
 
@@ -1725,9 +1697,9 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	// 'hdel' observation could remove real files mid-copy → STALE → Finder copy
 	// error. fix b.1 makes RecentlyDegraded reachability-aware, so this gate is
 	// actually TRUE during the flap. This DEFERS the authoritative push-delete
-	// one cycle — it is NEVER dropped: the next keyspace event replays it, and
-	// the backstop SCAN heals any missed delete (a removed file lingers at most
-	// one degraded window). Placed AFTER the ListChildren early-out (cheap
+	// one cycle — it is NEVER dropped: the folder is read again after the
+	// window (readFolderLater), so a removed file lingers at most one
+	// degraded window. Placed AFTER the ListChildren early-out (cheap
 	// no-children skip first) and BEFORE any candidate computation; the gate
 	// covers the subtree-delete path too since the whole function returns.
 	// Upserts are UNGATED (handled in reconcileDir before this call), so
@@ -1736,6 +1708,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	if rc.RecentlyDegraded(60 * time.Second) {
 		jmlog.Info("metadata keyspace push: scoped prune deferred (backend degraded)",
 			"parent", parentPath, "candidates_unevaluated", len(children))
+		rc.readFolderLater(rc.folderInode(parentPath))
 		return ownedSpared, nil
 	}
 
@@ -1889,6 +1862,10 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 				verified = append(verified, p)
 			}
 			// else: FUSE says present — keep it (drop from candidates)
+		}
+		if len(verified) < len(candidates) {
+			// The local mount may only remember the name. Ask once more.
+			rc.readFolderLater(rc.folderInode(parentPath))
 		}
 		// Same >25% (floor 4) degraded-FUSE bail as syncMetadata.
 		if lstatTimeouts >= 4 && lstatTimeouts*4 > len(candidates) {
@@ -2062,20 +2039,4 @@ func (rc *RedisClient) collectSubtreeEntries(root string) ([]*Entry, error) {
 		}
 	}
 	return out, nil
-}
-
-// deferBootGapFillToBackground reports whether the boot gap-fill SCAN should
-// run behind the recalled mirror instead of in front of it.
-//
-// Gated on measured LATENCY, not on the freshness window, because the two
-// answer different questions. The window asks "is the mirror probably still
-// correct?"; this asks "can we AFFORD to find out before serving?". On a LAN
-// the SCAN is seconds and stays synchronous. On a far link it is minutes
-// regardless of how fresh the mirror is, and blocking on it buys accuracy the
-// user cannot use while costing the responsiveness they can.
-func (rc *RedisClient) deferBootGapFillToBackground() bool {
-	if os.Getenv("JM_BOOT_SCAN_BACKGROUND") == "0" {
-		return false
-	}
-	return netprofile.Default().HighLatency()
 }

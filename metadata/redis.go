@@ -349,6 +349,9 @@ type RedisClient struct {
 	// out paths a foreground mutation owns (owned_deferral.go).
 	attrRequeue    atomic.Pointer[requeueFunc]
 	ownedDeferrals ownedDeferralQueue
+	catchUp        catchUp     // the SCAN after a cut of the feed (feed_gap.go)
+	lateFolders    lateFolders // deletions that had to wait
+	noAttrFeed     atomic.Bool // a session is up that does not report file changes
 	// peerGate holds another client's later content changes of a file
 	// until its interval ends (finding R1, peer_refresh_gate.go).
 	peerGate peerRefreshGate
@@ -1744,7 +1747,7 @@ func (rc *RedisClient) subscribeLoop() {
 		select {
 		case <-rc.stopCh:
 			return
-		case <-time.After(2 * time.Second):
+		case <-time.After(feedRetryPause):
 			jmlog.Info("redis SUBSCRIBE reconnecting")
 		}
 	}
@@ -1772,34 +1775,31 @@ func (rc *RedisClient) runSubscribe() {
 
 	sub := rc.redisDB().Subscribe(ctx, SubscribeChannel)
 	defer sub.Close()
-	if _, err := sub.Receive(ctx); err != nil {
+	if _, err := sub.ReceiveTimeout(ctx, feedStepTimeout); err != nil {
 		return
 	}
 	if !rc.backendAdmitted(generation) {
 		return
 	}
-	rc.subscribeReadyOnce.Do(func() { close(rc.subscribeReady) })
+	first := false
+	rc.subscribeReadyOnce.Do(func() { first = true; close(rc.subscribeReady) })
+	if !first && rc.noAttrFeed.Load() {
+		// The keyspace feed reports what this one missed, except changes of
+		// existing files when the server does not send those.
+		rc.promoteToScan("the event channel was cut")
+	}
 
-	ch := sub.Channel()
-	for {
-		var msg *redis.Message
-		select {
-		case <-changed:
-			return
-		case <-rc.stopCh:
-			return
-		case m, ok := <-ch:
-			if !ok {
-				return
-			}
-			msg = m
-		}
+	err := readFeed(ctx, sub, 0, func(msg *redis.Message) bool {
 		var evt MetadataEvent
 		if err := json.Unmarshal([]byte(msg.Payload), &evt); err != nil {
 			log.Printf("subscribe: invalid event: %v", err)
-			continue
+			return true
 		}
 		rc.applyEventFromSubscription(evt, generation)
+		return true
+	})
+	if ctx.Err() == nil {
+		jmlog.Warn("metadata feed: the event channel was cut", "cause", describeFeedEnd(err))
 	}
 }
 
@@ -2338,6 +2338,9 @@ func (rc *RedisClient) doReconcile(consecutiveFailures *int, backoff *time.Durat
 		// a short backoff ticker would keep re-burning the link with deferred
 		// attempts. Warn is logged once per streak by noteSyncOutcome.
 		// Kill switch: JM_SYNC_DEFERRAL=0 (see isDeferredSyncErr).
+		if errors.Is(err, errScanOutdated) {
+			return // overtaken, not failed: the link works
+		}
 		if rc.isDeferredSyncErr(err) {
 			*consecutiveFailures = 0
 			*backoff = rc.currentBackstop()
@@ -2924,6 +2927,9 @@ func (rc *RedisClient) syncMetadata() (err error) {
 		if len(res) == 0 {
 			break
 		}
+		if !rc.scanTokenValid(token) && !rc.scanOvertaken(token) {
+			return errScanOutdated // a newer SCAN is needed anyway; do not read on
+		}
 		cursor = res[0]
 		rc.syncScanned.Add(int64(len(res) - 1)) // U6 progress
 		for _, raw := range res[1:] {
@@ -2938,8 +2944,9 @@ func (rc *RedisClient) syncMetadata() (err error) {
 			break
 		}
 	}
-	if !rc.scanTokenValid(token) {
-		return errors.New("SCAN invalidated by newer baseline debt or subscription")
+	overtaken := !rc.scanTokenValid(token)
+	if overtaken && !rc.scanOvertaken(token) {
+		return errScanOutdated
 	}
 	if rc.testAfterScanTokenCheck != nil {
 		rc.testAfterScanTokenCheck()
@@ -3038,7 +3045,11 @@ func (rc *RedisClient) syncMetadata() (err error) {
 		}
 	}
 
-	if len(toUpsert) > 0 {
+	toUpsert = rc.scannedRows(toUpsert)
+	if overtaken && !incompleteAttrs {
+		return rc.settleByFolders(token, toUpsert, redisPaths)
+	}
+	if len(toUpsert) > 0 && !overtaken {
 		// The reconnect path revalidates persisted slice maps against Redis in
 		// one pipelined metadata exchange. This full-tree diff remains the
 		// backstop for missed pub/sub events: invalidate only files whose
@@ -3075,7 +3086,7 @@ func (rc *RedisClient) syncMetadata() (err error) {
 			})
 			if err != nil {
 				if errors.Is(err, errScanPublicationInvalidated) || errors.Is(err, ErrMirrorConflict) {
-					return nil
+					return rc.settleByFolders(token, toUpsert, redisPaths)
 				}
 				return fmt.Errorf("bulk insert: %w", err)
 			}
@@ -3118,7 +3129,7 @@ func (rc *RedisClient) syncMetadata() (err error) {
 				})
 				if err != nil {
 					if errors.Is(err, errScanPublicationInvalidated) || errors.Is(err, ErrMirrorConflict) {
-						return nil
+						return rc.settleByFolders(token, toUpsert, redisPaths)
 					}
 					return fmt.Errorf("bulk clear local_only: %w", err)
 				}
@@ -3390,7 +3401,7 @@ func (rc *RedisClient) syncMetadata() (err error) {
 			})
 			if err != nil {
 				if errors.Is(err, errScanPublicationInvalidated) || errors.Is(err, ErrMirrorConflict) {
-					return nil
+					return rc.settleByFolders(token, toUpsert, redisPaths)
 				}
 				return fmt.Errorf("delete pruned: %w", err)
 			}
@@ -3427,9 +3438,10 @@ func (rc *RedisClient) syncMetadata() (err error) {
 		return fmt.Errorf("finish SCAN baseline: %w", err)
 	}
 	if !finished {
-		return nil
+		return rc.settleByFolders(token, toUpsert, redisPaths)
 	}
 	completed = true
+	rc.readAbsentLater(existingPaths, redisPaths, toDelete)
 	rc.mu.Lock()
 	rc.lastSyncDuration = duration
 	rc.lastSyncTime = syncedAt
