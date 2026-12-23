@@ -36,7 +36,8 @@ struct ServingAgentDecisionProbe {
         expectRecovery(D.recovery(agentStatus: .enabled, probe: .ready, curesUsed: 0), .ready, "enabled + ready")
         // Enabled, but nothing runs: register again, each time with more
         // patience, and end with a text that names what helps.
-        if D.cures.isEmpty { print("FAIL: a clean Mac needs at least one cure"); failures += 1 }
+        // The first cure is quick. The second gives macOS time between the calls.
+        if D.cures.count != 2 || D.cures[0].pause != 0 || D.cures[1].pause <= 0 { print("FAIL: a clean Mac needs two cures, the second with a pause"); failures += 1 }
         for (used, cure) in D.cures.enumerated() {
             expectRecovery(D.recovery(agentStatus: .enabled, probe: .unreachable, curesUsed: used),
                            .registerAgain(pause: cure.pause, wait: cure.wait), "enabled + unreachable, cure \(used)")
