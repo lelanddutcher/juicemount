@@ -103,7 +103,8 @@ type Entry struct {
 // Stamp changes when the entry was restored and deleted again since it was
 // read: a caller that shows an entry sends it back to act on that same one.
 // It is 0, which means "not checked", for a file with several names (hard
-// links): they share one time, and work on one name moves it for the others.
+// links): they share one time, and a restore of one name moves it for the
+// others in the same list. A removal does check them (mark).
 func (e *Entry) Stamp() int64 {
 	if e.linked {
 		return 0
@@ -123,8 +124,11 @@ type Row struct {
 	Entry
 	OriginalPath string // "" when the folder is gone or was not resolved in time
 	FolderState  string
-	// Inside counts what is already back inside a trashed folder: a restore
-	// of it was interrupted. Restoring it again finishes the work.
+	// Inside counts the files and folders that are already back inside a
+	// trashed folder or its trashed subfolders: a restore of it was
+	// interrupted. Restoring it again finishes the work; deleting the folder
+	// deletes them too. It can be too low when the count took too long;
+	// Select always has the full number.
 	Inside int64
 }
 
@@ -162,6 +166,9 @@ type Selection struct {
 	Marks []uint64 // sorted fingerprints
 	Count int
 	Bytes int64
+	// Inside is the part of Count that is no entry of the trash: it sits
+	// inside a trashed folder, because a restore of that was interrupted.
+	Inside int
 }
 
 // Codes of an Error.

@@ -3,13 +3,19 @@
 package voltrash
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"path"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/juicedata/juicefs/pkg/meta"
 )
@@ -129,6 +135,86 @@ func TestRestoreFolderTree(t *testing.T) {
 	}
 	if n := w.count(); n != 1 { // the older top.prproj
 		t.Errorf("%d entries left", n)
+	}
+}
+
+func TestRestoreFolderLeavesOtherFoldersAlone(t *testing.T) {
+	w := newVol(t)
+	w.file("/data/film/clip.mov", 1)
+	w.file("/data/other/clip.mov", 2) // its folder stays
+	w.rm("/data/other/clip.mov")
+	w.file("/data/gone/sub/clip.mov", 3) // its folder goes too
+	w.rmtree("/data/gone")
+	w.rmtree("/data/film")
+	if r := w.restore("film"); r.Items != 2 || r.Left != 0 || r.Lost != 0 {
+		t.Errorf("got %+v", r)
+	}
+	if n := w.count(); n != 4 {
+		t.Errorf("%d entries in the trash, want the 4 of the other folders", n)
+	}
+	if got := w.state("/data"); len(got) != 4 { // data, film, film/clip.mov, other
+		t.Errorf("in the volume: %v", got)
+	}
+}
+
+// A subfolder whose name is in use in the folder that is restored stays in the
+// trash, with everything that was in it.
+func TestRestoreFolderWithATakenSubfolder(t *testing.T) {
+	w := newVol(t)
+	w.file("/data/film/sub/old.mov", 1)
+	w.rmtree("/data/film/sub")
+	w.file("/data/film/sub/new.mov", 2)
+	film, _, _ := w.at("/data/film")
+	now := w.state("/data/film")
+	r, err := w.v.RestoreFrom(bg, uint64(film))
+	if err != nil || r.Items != 0 || r.Left != 1 {
+		t.Errorf("%+v %v", r, err)
+	}
+	same(t, now, w.state("/data/film"))
+	if row := w.entry("sub"); w.count() != 2 || row.Inside != 0 {
+		t.Errorf("%d entries, the old folder: %+v", w.count(), row)
+	}
+}
+
+func TestRestoreWhenAFileHasTheFoldersName(t *testing.T) {
+	w := newVol(t)
+	w.file("/data/film/clip.mov", 5)
+	w.rmtree("/data/film")
+	w.file("/data/film", 9)
+	now := w.state("/data/film")
+	r := w.restore("clip.mov")
+	if !strings.HasPrefix(r.Path, "/data/film (restored ") || !strings.HasSuffix(r.Path, ")/clip.mov") {
+		t.Errorf("got %+v", r)
+	}
+	if _, _, ok := w.at(r.Path); !ok {
+		t.Errorf("nothing at %s", r.Path)
+	}
+	same(t, now, w.state("/data/film"))
+}
+
+// Another person takes a file out of the trash while its folder is restored,
+// and removes one while the trash is emptied: neither is counted.
+func TestWhatSomebodyElseTookIsNotCounted(t *testing.T) {
+	w := newVol(t)
+	w.file("/data/film/a.mov", 5)
+	w.rmtree("/data/film")
+	purge := func(name string) {
+		e := w.entry(name)
+		w.ok(w.m.Unlink(w.ctx, meta.Ino(e.hourIno), e.ID.Leaf, true), "purge")
+	}
+	w.v.step = func() { w.v.step = nil; purge("a.mov") }
+	if r := w.restore("film"); r.Items != 1 || r.Lost != 1 {
+		t.Errorf("restore: %+v", r)
+	}
+	w.file("/data/b.mov", 5)
+	w.rm("/data/b.mov")
+	sel, err := w.v.Select(bg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.v.step = func() { w.v.step = nil; purge("b.mov") }
+	if r, err := w.v.Remove(bg, sel.Marks); err != nil || r.Count != 0 || r.Bytes != 0 || r.Failed != 0 {
+		t.Errorf("remove: %+v %v", r, err)
 	}
 }
 
@@ -446,6 +532,241 @@ func TestRemoveOnlyWhatWasConfirmed(t *testing.T) {
 	}
 }
 
+// stopRestoreAt restores a folder and stops before change number n.
+func (w *vol) stopRestoreAt(name string, n int) {
+	w.t.Helper()
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	k := 0
+	w.v.step = func() {
+		if k++; k == n-1 { // the step runs after the check for a stop
+			cancel()
+		}
+	}
+	defer func() { w.v.step = nil }()
+	if _, err := w.v.Restore(ctx, w.entry(name).ID, 0); err == nil {
+		w.t.Fatalf("the restore ended before change %d", n)
+	}
+}
+
+// missing counts the inodes that have no place any more.
+func missing(before, after map[uint64]int) (n int) {
+	for ino := range before {
+		if after[ino] == 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// An interrupted restore leaves things inside the trashed folder that are no
+// entries of the trash. Wherever it stops, the row and the count include them,
+// and a removal takes what was counted: not one thing more.
+func TestRemoveCountsWhatAnInterruptedRestoreLeftInside(t *testing.T) {
+	const things = 12 + 4*2 + 1 + 1 + 1
+	for _, stop := range []int{2, 8, 13, 18, things} { // one file in, half the files, all, half the folders, all but film
+		for _, all := range []bool{false, true} {
+			w := newVol(t)
+			w.dir("/data")
+			buildTree(w)
+			w.file("/data/live.mov", 5)
+			live := w.state("/data/live.mov")
+			before := w.places()
+			w.rmtree("/data/film")
+			full, err := w.v.Select(bg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.stopRestoreAt("film", stop)
+			row := w.entry("film")
+			if row.Inside != int64(stop-1) {
+				t.Errorf("stopped at %d: the row says %d inside", stop, row.Inside)
+			}
+			ids := []ID{row.ID}
+			if all {
+				ids = nil
+			}
+			sel, err := w.v.Select(bg, ids)
+			if err != nil || sel.Count != things || sel.Inside != stop-1 || sel.Bytes != full.Bytes {
+				t.Fatalf("stopped at %d: %d counted, %d inside, %d bytes of %d, %v", stop, sel.Count, sel.Inside, sel.Bytes, full.Bytes, err)
+			}
+			r, err := w.v.Remove(bg, sel.Marks)
+			if err != nil || r.Count != sel.Count || r.Bytes != sel.Bytes || r.Failed != 0 {
+				t.Errorf("stopped at %d: %+v %v", stop, r, err)
+			}
+			if lost := missing(before, w.places()); lost != sel.Count {
+				t.Errorf("stopped at %d: %d counted, %d gone", stop, sel.Count, lost)
+			}
+			same(t, live, w.state("/data/live.mov"))
+			if n := w.count(); n != 0 {
+				t.Errorf("stopped at %d: %d entries left", stop, n)
+			}
+		}
+	}
+}
+
+// A restore that is interrupted after the count moves counted entries into the
+// folder. An old confirmation takes none of them, and not the folder.
+func TestRemoveKeepsWhatCameIntoTheFolderSince(t *testing.T) {
+	w := newVol(t)
+	for i := range 6 {
+		w.file(fmt.Sprintf("/data/film/f%d", i), 5)
+	}
+	before := w.places()
+	w.rmtree("/data/film")
+	sel, err := w.v.Select(bg, nil)
+	if err != nil || sel.Count != 7 {
+		t.Fatalf("%+v %v", sel, err)
+	}
+	w.stopRestoreAt("film", 4)
+	r, err := w.v.Remove(bg, sel.Marks)
+	if err != nil || r.Count != 3 || missing(before, w.places()) != 3 {
+		t.Errorf("%+v %v, %d gone", r, err, missing(before, w.places()))
+	}
+	// The same when they come in at the moment the folder is removed.
+	w = newVol(t)
+	w.file("/data/film/f", 5)
+	film := w.entryAfter("/data/film")
+	sel, err = w.v.Select(bg, []ID{film.ID})
+	if err != nil || sel.Count != 2 {
+		t.Fatalf("%+v %v", sel, err)
+	}
+	f := w.entry("f")
+	only := slices.DeleteFunc(slices.Clone(sel.Marks), func(m uint64) bool { return m == f.mark() })
+	w.v.step = func() {
+		w.v.step = nil
+		w.ok(w.m.Rename(w.ctx, meta.Ino(f.hourIno), f.ID.Leaf, meta.Ino(film.Ino), "f", meta.RenameNoReplace|meta.RenameRestore, nil, nil), "a restore of somebody else")
+	}
+	r, err = w.v.Remove(bg, only)
+	if err != nil || r.Count != 0 || r.Failed != 1 || !strings.Contains(r.Error, "film holds something") {
+		t.Errorf("%+v %v", r, err)
+	}
+	if w.restore("film"); len(w.state("/data/film")) != 2 {
+		t.Error("the folder did not stay whole")
+	}
+}
+
+// Somebody brings the folder back while the things inside it are removed: what
+// is in the volume again is left alone.
+func TestRemoveStopsWhenTheFolderIsBack(t *testing.T) {
+	w := newVol(t)
+	for i := range 6 {
+		w.file(fmt.Sprintf("/data/film/f%d", i), 5)
+	}
+	w.rmtree("/data/film")
+	w.stopRestoreAt("film", 7) // everything is inside
+	sel, err := w.v.Select(bg, nil)
+	if err != nil || sel.Count != 7 {
+		t.Fatalf("%+v %v", sel, err)
+	}
+	other, err := OpenMover(w.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	film := w.entry("film")
+	k := 0
+	w.v.step = func() {
+		if k++; k == 3 { // the folder itself, then f, then this one
+			if _, err := other.Restore(bg, film.ID, 0); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	r, err := w.v.Remove(bg, sel.Marks)
+	w.v.step = nil
+	if err != nil || r.Count > 2 || len(w.state("/data/film")) != 7-r.Count {
+		t.Errorf("%+v %v, in the volume: %d", r, err, len(w.state("/data/film")))
+	}
+}
+
+// An interrupted removal leaves nothing without the folder that stands for it.
+func TestRemoveTakesFoldersLast(t *testing.T) {
+	w := newVol(t)
+	buildTree(w)
+	w.rmtree("/data/film")
+	sel, err := w.v.Select(bg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	k := 0
+	w.v.step = func() {
+		if k++; k == 8 {
+			cancel()
+		}
+	}
+	r, err := w.v.Remove(ctx, sel.Marks)
+	w.v.step = nil
+	if err == nil || r.Count != 8 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	for _, e := range w.list(Query{Match: "f"}) {
+		if e.OriginalPath == "" || e.FolderState == FolderGone {
+			t.Errorf("%s has no folder any more", e.Name)
+		}
+	}
+	if rows := w.list(Query{}); len(rows) != 1 || rows[0].Name != "film" {
+		t.Errorf("the list: %+v", rows)
+	}
+}
+
+// An old confirmation does not remove a file that was restored and deleted
+// again since, also not when that happens during the removal, and also not one
+// of several names of a file.
+func TestRemoveLeavesWhatWasDeletedAgain(t *testing.T) {
+	again := func(w *vol, name string) {
+		w.restore(name)
+		time.Sleep(2 * time.Millisecond)
+		w.rm("/data/" + name)
+	}
+	for _, linked := range []bool{false, true} {
+		w := newVol(t)
+		ino := w.file("/data/one", 5)
+		if linked {
+			w.ok(w.m.Link(w.ctx, ino, w.dir("/data"), "three", nil), "link")
+			w.ok(w.m.Link(w.ctx, ino, w.dir("/data"), "live", nil), "link")
+		} else {
+			w.file("/data/three", 5)
+		}
+		w.rm("/data/one")
+		w.rm("/data/three")
+		sel, err := w.v.Select(bg, []ID{w.entry("one").ID})
+		if err != nil || sel.Count != 1 {
+			t.Fatalf("%+v %v", sel, err)
+		}
+		again(w, "one")
+		if r, err := w.v.Remove(bg, sel.Marks); err != nil || r.Count != 0 || w.count() != 2 {
+			t.Errorf("linked=%v: %+v %v, %d left", linked, r, err, w.count())
+		}
+	}
+	// During the removal: the second entry was read together with the first.
+	w := newVol(t)
+	for _, n := range []string{"a", "b", "c"} {
+		w.file("/data/"+n, 5)
+		w.rm("/data/" + n)
+	}
+	sel, err := w.v.Select(bg, nil)
+	if err != nil || sel.Count != 3 {
+		t.Fatalf("%+v %v", sel, err)
+	}
+	w.v.step = func() {
+		w.v.step = nil
+		again(w, "c") // a small folder is scanned in the order of its entries
+	}
+	if r, err := w.v.Remove(bg, sel.Marks); err != nil || r.Count != 2 || w.count() != 1 {
+		t.Errorf("%+v %v, %d left", r, err, w.count())
+	}
+	w.entry("c")
+}
+
+func (w *vol) entryAfter(p string) Row {
+	w.t.Helper()
+	w.rmtree(p)
+	return w.entry(path.Base(p))
+}
+
 func TestSeveralNamesOfOneFile(t *testing.T) {
 	w := newVol(t)
 	three := func() {
@@ -539,28 +860,97 @@ func TestRestoreRefusesAnotherOne(t *testing.T) {
 	}
 }
 
+// JuiceFS keeps 255 bytes of a name together with its two numbers, so the
+// longest names lose their end.
 func TestShortenedNames(t *testing.T) {
 	w := newVol(t)
-	base := strings.Repeat("日", 82) // 246 bytes
-	w.file("/data/film/"+base+"1.mov", 1)
-	w.file("/data/film/"+base+"2.mov", 2)
+	base := strings.Repeat("日", 81) + "abcdefgh" // 251 bytes
+	for i, n := range []string{base + ".moA", base + ".moB", strings.Repeat("日", 85)} {
+		if len(n) != meta.MaxName {
+			t.Fatalf("%d bytes", len(n))
+		}
+		w.file("/data/film/"+n, uint32(i+1))
+	}
 	w.rmtree("/data/film")
+	film := w.entry("film")
+	for _, row := range w.list(Query{Folder: film.Ino}) {
+		if !row.Cut || len(row.ID.Leaf) != meta.MaxName || !utf8.ValidString(row.Name) || strings.Contains(row.Name, ".mo") {
+			t.Errorf("not a shortened name, or it is not said: %+v", row)
+		}
+	}
 	r := w.restore("film")
 	got := w.state("/data/film")
 	// Two files, one shortened name: one goes back, the other is not lost.
-	if len(got)+r.Left != 3 {
+	if len(got) != 3 || r.Left != 1 {
 		t.Fatalf("%+v %v", r, got)
 	}
-	for _, row := range w.list(Query{}) {
-		if !row.Cut {
-			t.Errorf("row does not say that the name was shortened: %+v", row)
-		}
-		if x, err := w.v.Restore(bg, row.ID, 0); err != nil || !x.NameCut || !x.Renamed {
-			t.Errorf("%+v %v", x, err)
+	left := w.list(Query{})
+	if len(left) != 1 {
+		t.Fatalf("left: %+v", left)
+	}
+	if x, err := w.v.Restore(bg, left[0].ID, 0); err != nil || !x.NameCut || !x.Renamed {
+		t.Errorf("%+v %v", x, err)
+	}
+	if got := w.state("/data/film"); len(got) != 4 {
+		t.Errorf("%v", got)
+	}
+}
+
+// The numbers in front of a name count only when they are the entry's own.
+func TestEntryNames(t *testing.T) {
+	val := string(append([]byte{meta.TypeFile}, 0, 0, 0, 0, 0, 0, 0, 5))
+	for leaf, want := range map[string]Entry{
+		"3-5-a-b.mov": {Folder: 3, Name: "a-b.mov"},
+		"3-6-a.mov":   {Name: "3-6-a.mov"}, // the entry is number 5
+		"3-5-":        {Name: "3-5-"},
+		"x-5-a.mov":   {Name: "x-5-a.mov"},
+	} {
+		if e, ok := newEntry(hourDir{"2026-12-23-14", 9}, leaf, val); !ok || e.Folder != want.Folder || e.Name != want.Name || e.Ino != 5 || e.Cut {
+			t.Errorf("%s: %+v", leaf, e)
 		}
 	}
-	if got := w.state("/data/film"); len(got) != 3 {
-		t.Errorf("%v", got)
+}
+
+// The helper does one thing and ends: the volume's own client cleans up.
+func TestTheHelperRunsNoBackgroundJobs(t *testing.T) {
+	if c := moverConf(); !c.NoBGJob || c.MaxDeletes != 0 {
+		t.Errorf("%+v", c)
+	}
+}
+
+// The end of its input means that the Manager is gone.
+func TestTheHelperStopsWithTheManager(t *testing.T) {
+	w := newVol(t)
+	for i := range 5 {
+		w.file(fmt.Sprintf("/data/f%d", i), 5)
+		w.rm(fmt.Sprintf("/data/f%d", i))
+	}
+	sel, err := w.v.Select(bg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _ := json.Marshal(Request{MetaURL: w.url, Op: OpRemove, Marks: PackMarks(sel.Marks)})
+	run := func(in io.Reader) *Reply {
+		var out bytes.Buffer
+		if err := Serve(in, &out); err != nil {
+			t.Fatal(err)
+		}
+		var last event
+		for dec := json.NewDecoder(&out); dec.More(); {
+			if err := dec.Decode(&last); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return last.Reply
+	}
+	if r := run(bytes.NewReader(line)); r.Err == nil || r.Err.Code != CodeInterrupt || w.count() != 5 {
+		t.Errorf("the input ended: %+v, %d left", r, w.count())
+	}
+	in, stop := io.Pipe()
+	go func() { _, _ = stop.Write(append(line, '\n')) }()
+	defer stop.Close()
+	if r := run(in); r.Err != nil || r.Removed.Count != 5 || w.count() != 0 {
+		t.Errorf("%+v, %d left", r, w.count())
 	}
 }
 

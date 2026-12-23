@@ -56,6 +56,12 @@ func withPassword(metaURL, password string) string {
 	return u.String()
 }
 
+func moverConf() *meta.Config {
+	conf := meta.DefaultConf()
+	conf.NoBGJob, conf.MaxDeletes, conf.Retries = true, 0, 3
+	return conf
+}
+
 // OpenMover opens a JuiceFS client session at metaURL. The session is not
 // registered (like `juicefs restore`): it holds no files and no locks. It
 // loads the folder quotas, so what comes back is counted, and it never deletes
@@ -66,9 +72,7 @@ func OpenMover(metaURL string) (*Mover, error) {
 	if err != nil {
 		return nil, err
 	}
-	conf := meta.DefaultConf()
-	conf.NoBGJob, conf.MaxDeletes, conf.Retries = true, 0, 3
-	m := meta.NewClient(metaURL, conf)
+	m := meta.NewClient(metaURL, moverConf())
 	if _, err := m.Load(true); err != nil {
 		return nil, fmt.Errorf("load the volume settings: %w", err)
 	}
@@ -446,7 +450,7 @@ func (v *Mover) fill(ctx context.Context, root Entry, r *Restored) ([]Entry, err
 			}
 		}
 	}
-	depth := below(all, []uint64{root.Ino})
+	depth := below(kidsOf(all), []uint64{root.Ino})
 	in := func(ino uint64) bool { return ino == root.Ino || depth[ino] > 0 }
 
 	hs, err := v.hours(ctx)
@@ -526,11 +530,16 @@ func (v *Mover) into(ctx context.Context, e *Entry, r *Restored) error {
 // that changed since, is left alone. Folders go last, so an interrupted
 // removal leaves nothing without the folder that stands for it.
 //
+// Every single thing that goes is a marked one: this never uses JuiceFS's
+// recursive remove. A folder goes only when it is empty, which JuiceFS checks
+// in the same transaction. What an interrupted restore left inside it is
+// removed first, thing by thing, and what came after the count stays.
+//
 // JuiceFS frees the space: this drops the metadata and lowers the use counts
 // at once, and the volume's background client deletes the objects within its
 // next hourly pass.
 func (v *Mover) Remove(ctx context.Context, marks []uint64) (*Removed, error) {
-	r := &Removed{}
+	x := &removal{Mover: v, stop: ctx, marks: marks, done: &Removed{}, links: map[uint64]link{}}
 	hs, err := v.hours(ctx)
 	if err != nil {
 		return nil, err
@@ -544,36 +553,127 @@ func (v *Mover) Remove(ctx context.Context, marks []uint64) (*Removed, error) {
 					return err
 				}
 				for i := range es {
-					e := &es[i]
-					if _, ok := slices.BinarySearch(marks, e.mark()); !ok {
-						continue
-					}
-					if ctx.Err() != nil {
-						return &Error{Code: CodeInterrupt, Msg: "The work was stopped before the end."}
-					}
-					v.before()
-					var n uint64
-					switch st := v.m.Remove(v.ctx, meta.Ino(h.ino), e.ID.Leaf, true, 4, &n); st {
-					case 0:
-						r.Count++
-						if e.Nlink <= 1 {
-							r.Bytes += e.Size
-						}
-						v.did(r.Count)
-					case syscall.ENOENT: // the clean-up or a restore was first
-					default:
-						r.Failed++
-						if r.Error == "" {
-							r.Error = opError(st).Error()
+					if x.confirmed(&es[i]) {
+						if err := x.entry(&es[i]); err != nil {
+							return err
 						}
 					}
 				}
 				return nil
 			})
 			if err != nil {
-				return r, err
+				return x.done, err
 			}
 		}
 	}
-	return r, nil
+	return x.done, nil
+}
+
+type removal struct {
+	*Mover
+	stop  context.Context
+	marks []uint64
+	done  *Removed
+	links map[uint64]link
+}
+
+// link remembers a file with several names after one of them was removed. The
+// names share one time, which that removal moved: seen is the time that was
+// confirmed, now the one after it.
+type link struct{ seen, now time.Time }
+
+// confirmed reports whether e is one of the marked entries, unchanged.
+func (x *removal) confirmed(e *Entry) bool {
+	if l, ok := x.links[e.Ino]; ok && e.Deleted.Equal(l.now) {
+		e.Deleted = l.seen
+	}
+	_, ok := slices.BinarySearch(x.marks, e.mark())
+	return ok
+}
+
+// entry removes a confirmed entry of the trash.
+func (x *removal) entry(e *Entry) error {
+	full, err := x.drop(e, true)
+	if !full || err != nil {
+		return err
+	}
+	// Things that an interrupted restore left inside.
+	err = x.walk(x.stop, e.Ino, func(in *Entry) error {
+		if !x.confirmed(in) {
+			return nil
+		}
+		// A restore can bring the folder back at this moment.
+		if _, now, ok, err := x.child(x.stop, e.hourIno, e.ID.Leaf); err != nil {
+			return err
+		} else if !ok || now != e.Ino {
+			return errTaken
+		}
+		_, err := x.drop(in, in.Kind != KindFolder)
+		return err
+	})
+	if err == errTaken {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if full, err = x.drop(e, false); full {
+		x.fail("The folder " + e.Name + " holds something that came into it after the count. It stays in the trash.")
+	}
+	return err
+}
+
+func (x *removal) fail(why string) {
+	x.done.Failed++
+	if x.done.Error == "" {
+		x.done.Error = why
+	}
+}
+
+// drop removes one name for good and counts it. full: it is a folder with
+// something in it, and nothing was done. check looks at the entry once more
+// before, because the batch it came in can be seconds old; not for a folder
+// whose contents were removed here, which moved its time.
+func (x *removal) drop(e *Entry, check bool) (full bool, err error) {
+	if x.stop.Err() != nil {
+		return false, &Error{Code: CodeInterrupt, Msg: "The work was stopped before the end."}
+	}
+	if check {
+		now, err := x.fillAll(x.stop, []Entry{*e})
+		if err != nil {
+			return false, err
+		}
+		if len(now) == 0 || !x.confirmed(&now[0]) {
+			return false, nil
+		}
+		e = &now[0]
+	}
+	remove := x.m.Unlink
+	if e.Kind == KindFolder {
+		remove = x.m.Rmdir
+	}
+	x.before()
+	switch st := remove(x.ctx, meta.Ino(e.hourIno), e.ID.Leaf, true); st {
+	case 0:
+		x.done.Count++
+		if e.Nlink <= 1 {
+			x.done.Bytes += e.Size
+		}
+		x.did(x.done.Count)
+		if e.linked && e.Nlink > 1 {
+			as, err := x.attrs(x.stop, []uint64{e.Ino})
+			if err != nil {
+				return false, err
+			}
+			if a := as[0]; a != nil && a.Nlink == e.Nlink-1 {
+				x.links[e.Ino] = link{seen: e.Deleted, now: time.Unix(a.Ctime, int64(a.Ctimensec))}
+			}
+		}
+	case syscall.ENOENT: // the clean-up or a restore was first
+	case syscall.ENOTEMPTY:
+		return true, nil
+	default:
+		x.fail(opError(st).Error())
+	}
+	return false, nil
 }

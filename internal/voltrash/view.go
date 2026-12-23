@@ -133,13 +133,14 @@ func (e *Entry) fill(a *meta.Attr) {
 	}
 }
 
-// mark is the fingerprint of an entry as it was seen.
+// mark is the fingerprint of an entry as it was seen. For something inside a
+// trashed folder, hourIno is that folder.
 func (e *Entry) mark() uint64 {
 	h := fnv.New64a()
 	var b [24]byte
 	binary.BigEndian.PutUint64(b[:], e.hourIno)
 	binary.BigEndian.PutUint64(b[8:], e.Ino)
-	binary.BigEndian.PutUint64(b[16:], uint64(e.Stamp()))
+	binary.BigEndian.PutUint64(b[16:], uint64(e.Deleted.UnixNano()))
 	_, _ = h.Write(b[:])
 	_, _ = h.Write([]byte(e.ID.Leaf))
 	return h.Sum64()
@@ -169,6 +170,69 @@ func (v *View) scanHour(ctx context.Context, h hourDir, match string, fn func([]
 			return nil
 		}
 		cursor = next
+	}
+}
+
+// sizes returns how many names each folder has in it.
+func (v *View) sizes(ctx context.Context, dirs []uint64) ([]int64, error) {
+	out := make([]int64, 0, len(dirs))
+	for part := range slices.Chunk(dirs, scanStep) {
+		cmds, err := v.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+			for _, ino := range part {
+				p.HLen(ctx, dirKey(ino))
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cmds {
+			out = append(out, c.(*redis.IntCmd).Val())
+		}
+	}
+	return out, nil
+}
+
+// walk calls fn with everything inside the folder ino, a folder after its own
+// contents. A trashed folder has contents only when a restore of it stopped
+// before the end: these are no entries of the trash any more.
+func (v *View) walk(ctx context.Context, ino uint64, fn func(*Entry) error) error {
+	return v.walkDeep(ctx, ino, 0, fn)
+}
+
+func (v *View) walkDeep(ctx context.Context, ino uint64, depth int, fn func(*Entry) error) error {
+	if depth == maxDepth {
+		return errors.New("folders are nested too deep")
+	}
+	var cur uint64
+	for {
+		kv, next, err := v.rdb.HScan(ctx, dirKey(ino), cur, "*", scanStep).Result()
+		if err != nil {
+			return err
+		}
+		batch := make([]Entry, 0, len(kv)/2)
+		for i := 0; i+1 < len(kv); i += 2 {
+			if typ, child, ok := parseDirent(kv[i+1]); ok {
+				batch = append(batch, Entry{ID: ID{Leaf: kv[i]}, Ino: child, Folder: ino, Name: kv[i], Kind: kindOf(typ), hourIno: ino})
+			}
+		}
+		if batch, err = v.fillAll(ctx, batch); err != nil {
+			return err
+		}
+		for i := range batch {
+			if batch[i].Kind == KindFolder {
+				if err := v.walkDeep(ctx, batch[i].Ino, depth+1, fn); err != nil {
+					return err
+				}
+			}
+			if err := fn(&batch[i]); err != nil {
+				return err
+			}
+		}
+		if next == 0 {
+			return nil
+		}
+		cur = next
 	}
 }
 
@@ -392,23 +456,16 @@ func (v *View) List(ctx context.Context, q Query) (*Page, error) {
 }
 
 func (v *View) count(ctx context.Context, hs []hourDir) (int64, error) {
-	if len(hs) == 0 {
-		return 0, nil
+	inos := make([]uint64, len(hs))
+	for i, h := range hs {
+		inos[i] = h.ino
 	}
-	cmds, err := v.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-		for _, h := range hs {
-			p.HLen(ctx, dirKey(h.ino))
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, err
+	ns, err := v.sizes(ctx, inos)
+	var sum int64
+	for _, n := range ns {
+		sum += n
 	}
-	var n int64
-	for _, c := range cmds {
-		n += c.(*redis.IntCmd).Val()
-	}
-	return n, nil
+	return sum, err
 }
 
 // firstOf sorts, removes what a scan returned twice, and keeps the first n.
@@ -440,29 +497,20 @@ func (v *View) dropInside(ctx context.Context, es []Entry, trashed map[uint64]bo
 	return slices.DeleteFunc(es, func(e Entry) bool { return trashed[e.Folder] }), nil
 }
 
-// pathBudget bounds the time a page spends on finding original paths: a
-// folder name is only stored in its parent, so each one is a search.
-const pathBudget = 1200 * time.Millisecond
+const (
+	// pathBudget bounds the time a page spends on finding original paths: a
+	// folder name is only stored in its parent, so each one is a search.
+	pathBudget = 1200 * time.Millisecond
+	// insideBudget bounds the time for counting what interrupted restores
+	// left inside the folders of a page.
+	insideBudget = 600 * time.Millisecond
+)
 
 func (v *View) rows(ctx context.Context, res *resolver, es []Entry, page *Page) error {
-	inside := map[int]*redis.IntCmd{}
-	if _, err := v.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-		for i := range es {
-			if es[i].Kind == KindFolder {
-				inside[i] = p.HLen(ctx, dirKey(es[i].Ino))
-			}
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
 	pctx, cancel := context.WithTimeout(ctx, pathBudget)
 	defer cancel()
-	for i, e := range es {
+	for _, e := range es {
 		row := Row{Entry: e, FolderState: FolderGone}
-		if c := inside[i]; c != nil {
-			row.Inside = c.Val()
-		}
 		if e.Folder != 0 {
 			dir, state, err := res.path(pctx, e.Folder)
 			row.FolderState = state
@@ -476,6 +524,44 @@ func (v *View) rows(ctx context.Context, res *resolver, es []Entry, page *Page) 
 			}
 		}
 		page.Rows = append(page.Rows, row)
+	}
+	ictx, stop := context.WithTimeout(ctx, insideBudget)
+	defer stop()
+	if err := v.countInside(ictx, res, page.Rows); err != nil && ictx.Err() == nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+// countInside fills Row.Inside. The trashed subfolders are the ones the page's
+// scan met: a tree that is deleted in one go is in one hour or two.
+func (v *View) countInside(ctx context.Context, res *resolver, rows []Row) error {
+	kids := map[uint64][]uint64{}
+	for ino, n := range res.nodes {
+		if n != nil && n.trash != nil {
+			kids[n.parent] = append(kids[n.parent], ino)
+		}
+	}
+	var dirs []uint64
+	var owner []int // the row of each folder
+	for i := range rows {
+		if rows[i].Kind == KindFolder {
+			dirs, owner = append(dirs, rows[i].Ino), append(owner, i)
+			for ino := range below(kids, []uint64{rows[i].Ino}) {
+				dirs, owner = append(dirs, ino), append(owner, i)
+			}
+		}
+	}
+	ns, err := v.sizes(ctx, dirs)
+	if err != nil {
+		return err
+	}
+	for i, n := range ns {
+		if n > 0 {
+			if err := v.walk(ctx, dirs[i], func(*Entry) error { rows[owner[i]].Inside++; return nil }); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -662,7 +748,8 @@ func (v *View) Home(ctx context.Context, folder uint64) (Home, error) {
 }
 
 // Select reads what the user is about to confirm: the given entries, each
-// folder with everything the trash holds from it, or the whole trash.
+// folder with everything the trash holds from it, or the whole trash. What an
+// interrupted restore left inside a folder counts too, each thing by itself.
 func (v *View) Select(ctx context.Context, ids []ID) (*Selection, error) {
 	s := &Selection{Marks: []uint64{}}
 	want := map[ID]bool{}
@@ -686,21 +773,40 @@ func (v *View) Select(ctx context.Context, ids []ID) (*Selection, error) {
 		for ino := range folders {
 			roots = append(roots, ino)
 		}
-		for ino := range below(dirs, roots) {
+		for ino := range below(kidsOf(dirs), roots) {
 			folders[ino] = true
 		}
 	}
 	bytes := map[uint64]int64{}
+	add := func(to *[]uint64, e *Entry) {
+		m := e.mark()
+		*to = append(*to, m)
+		if e.Nlink <= 1 && e.Size > 0 { // other names keep the bytes
+			bytes[m] = e.Size
+		}
+	}
+	var inside []uint64
 	err := v.scanAll(ctx, "*", func(es []Entry) error {
 		if ids != nil {
 			es = slices.DeleteFunc(es, func(e Entry) bool { return !want[e.ID] && !folders[e.Folder] })
 		}
 		es, err := v.fillAll(ctx, es)
+		if err != nil {
+			return err
+		}
+		var dirs []uint64
 		for i := range es {
-			m := es[i].mark()
-			s.Marks = append(s.Marks, m)
-			if es[i].Nlink <= 1 && es[i].Size > 0 { // other names keep the bytes
-				bytes[m] = es[i].Size
+			add(&s.Marks, &es[i])
+			if es[i].Kind == KindFolder {
+				dirs = append(dirs, es[i].Ino)
+			}
+		}
+		ns, err := v.sizes(ctx, dirs)
+		for i, n := range ns {
+			if n > 0 {
+				if err := v.walk(ctx, dirs[i], func(e *Entry) error { add(&inside, e); return nil }); err != nil {
+					return err
+				}
 			}
 		}
 		return err
@@ -708,8 +814,13 @@ func (v *View) Select(ctx context.Context, ids []ID) (*Selection, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A scan may return an entry twice.
+	slices.Sort(inside)
+	inside = slices.Compact(inside)
+	s.Inside = len(inside)
+	s.Marks = append(s.Marks, inside...)
 	slices.Sort(s.Marks)
-	s.Marks = slices.Compact(s.Marks) // a scan may return an entry twice
+	s.Marks = slices.Compact(s.Marks)
 	s.Count = len(s.Marks)
 	for _, n := range bytes {
 		s.Bytes += n
@@ -731,12 +842,17 @@ func (v *View) trashedDirs(ctx context.Context) (map[uint64]Entry, error) {
 	return dirs, err
 }
 
-// below returns the trashed folders under roots, each with its depth.
-func below(dirs map[uint64]Entry, roots []uint64) map[uint64]int {
+// kidsOf maps a folder to the trashed folders that were in it.
+func kidsOf(dirs map[uint64]Entry) map[uint64][]uint64 {
 	kids := map[uint64][]uint64{}
 	for ino, e := range dirs {
 		kids[e.Folder] = append(kids[e.Folder], ino)
 	}
+	return kids
+}
+
+// below returns the trashed folders under roots, each with its depth.
+func below(kids map[uint64][]uint64, roots []uint64) map[uint64]int {
 	out := map[uint64]int{}
 	for depth := 1; len(roots) > 0; depth++ {
 		var next []uint64

@@ -2770,7 +2770,7 @@
     const notes = [];
     if (e.folder_state === 'gone') notes.push('its folder no longer exists: it goes to “Restored from Trash”');
     if (e.name_cut) notes.push('long name: the trash kept only the first part');
-    if (e.inside) notes.push('a restore was interrupted: restore it again to finish');
+    if (e.inside) notes.push(`a restore was interrupted: ${e.inside.toLocaleString()} item(s) are still inside it. Restore it again to finish; Delete removes them too`);
     const el = document.createElement('span');
     el.className = 'hint';
     el.textContent = notes.length ? ' · ' + notes.join(' · ') : '';
@@ -2841,7 +2841,7 @@
     try {
       trashState.confirm = await api('POST', '/api/trash/prepare', what);
       $('#trash-error').hidden = true;
-      openTrashModal(trashState.confirm.count, trashState.confirm.bytes);
+      openTrashModal(trashState.confirm.count, trashState.confirm.bytes, trashState.confirm.inside);
     } catch (e) {
       showTrashError('Nothing was deleted: ' + (e.message || e));
     }
@@ -2940,7 +2940,10 @@
     openTrashModal(trashState.total, totalBytes);
   }
 
-  function openTrashModal(count, bytes) {
+  // inside: the part of count that an interrupted restore left in the folders.
+  function openTrashModal(count, bytes, inside) {
+    $('#trash-modal-inside').hidden = !inside;
+    $('#trash-modal-inside').textContent = inside ? `${inside.toLocaleString()} of them are inside folders whose restore was interrupted. Restore the folder again to keep them.` : '';
     $('#trash-modal-count').textContent = count.toLocaleString();
     $('#trash-modal-bytes').textContent = formatBytes(bytes);
     $('#trash-modal-confirm').value = '';

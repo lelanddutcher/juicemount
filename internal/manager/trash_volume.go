@@ -562,10 +562,13 @@ func (a *API) handleTrashOp(w http.ResponseWriter, r *http.Request) {
 }
 
 type trashPrepareResponse struct {
-	Token     string `json:"token"`
-	Count     int    `json:"count"`
-	Bytes     int64  `json:"bytes"`
-	ExpiresIn int    `json:"expires_in_seconds"`
+	Token string `json:"token"`
+	Count int    `json:"count"`
+	// Inside is the part of Count that an interrupted restore left inside
+	// the folders: no row of the list shows it.
+	Inside    int   `json:"inside,omitempty"`
+	Bytes     int64 `json:"bytes"`
+	ExpiresIn int   `json:"expires_in_seconds"`
 }
 
 // handleTrashPrepare is POST /api/trash/prepare: it counts what a deletion
@@ -626,7 +629,7 @@ func (a *API) handleTrashPrepare(w http.ResponseWriter, r *http.Request) {
 		t.prepared = slices.Delete(t.prepared, 0, n-trashConfirmKept)
 	}
 	t.mu.Unlock()
-	writeJSON(w, http.StatusOK, trashPrepareResponse{Token: c.token, Count: sel.Count, Bytes: sel.Bytes, ExpiresIn: int(trashConfirmTTL / time.Second)})
+	writeJSON(w, http.StatusOK, trashPrepareResponse{Token: c.token, Count: sel.Count, Inside: sel.Inside, Bytes: sel.Bytes, ExpiresIn: int(trashConfirmTTL / time.Second)})
 }
 
 func (t *volumeTrash) take(token string) *voltrash.Selection {
@@ -676,7 +679,9 @@ func (a *API) removeSelection(w http.ResponseWriter, r *http.Request, sel *voltr
 	})
 }
 
-// volumeTrashDelete removes one entry that is not a folder with contents.
+// volumeTrashDelete removes one entry that stands for nothing else. Anything
+// more, also what an interrupted restore left inside a folder, is counted and
+// confirmed first.
 func (a *API) volumeTrashDelete(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		trashItemRequest

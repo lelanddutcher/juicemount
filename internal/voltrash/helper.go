@@ -150,6 +150,9 @@ func asError(err error) *Error {
 	return &Error{Code: CodeIO, Msg: err.Error()}
 }
 
+// helperGrace is how long a helper that was asked to stop may take.
+const helperGrace = 3 * time.Second
+
 // Runner starts helpers.
 type Runner struct {
 	// Command returns the helper's program and arguments. Nil runs this
@@ -192,6 +195,12 @@ func (r Runner) Run(ctx context.Context, req Request, password string, progress 
 	if err != nil {
 		return fail(err.Error())
 	}
+	// The end of stdin asks the helper to stop: it finishes the change in hand
+	// and writes the folder sizes and quota use that it still holds in memory.
+	// Only one that hangs is killed, and then those of its last three seconds
+	// are missing until `juicefs quota check --repair` counts again.
+	cmd.Cancel = stdin.Close
+	cmd.WaitDelay = helperGrace
 	log := &tail{}
 	cmd.Stderr = log
 	if err := cmd.Start(); err != nil {
