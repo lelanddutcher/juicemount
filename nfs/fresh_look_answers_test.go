@@ -57,8 +57,10 @@ func TestUnansweredQuestionsCostNothing(t *testing.T) {
 				for i := range files {
 					dest := filepath.Join(root, name(i))
 					putListed(t, jfs, dest, name(i), patternedPayload(900, 1))
-					if teammate && i%4 == 3 { // before the save; nothing here showed it
+					if teammate && i%8 == 3 { // before the save; nothing here showed it
 						k.change(dest, changes[0])
+					} else if teammate && i%8 == 7 { // the kernel has it, the mirror does not
+						changes[0](dest)
 					}
 					simulateNFSCreateThenWrite(t, jfs, name(i)+".tmp", ours, 1<<20)
 					if err := jfs.Rename(name(i)+".tmp", name(i)); err != nil {
