@@ -267,9 +267,11 @@ func (d *Drainer) sessionFor(e *SpoolEntry) *streamSession {
 		jmlog.Warn("stream: cannot derive temp path", "path", e.NFSPath(), "error", err.Error())
 		return nil
 	}
-	if err := d.nsMkdirAll(rt, dirRelFromNFSPath(e.NFSPath()), 0o755); err != nil {
+	if made, err := d.makeParentOfSave(rt, e); err != nil {
 		jmlog.Warn("stream: mkdir dest parent", "path", e.NFSPath(), "error", err.Error())
 		return nil
+	} else if !made {
+		return nil // the save has another name by now, or its name is in use: next tick
 	}
 	// O_RDWR on the spool file: punchRange needs write access (a read-only fd
 	// fails with EPERM — that mistake cost a debugging round earlier).

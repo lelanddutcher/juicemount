@@ -117,13 +117,12 @@ func (f *spoolReadFile) readAtLocked(p []byte, off int64) (int, error) {
 		// after our LookupActive hit but before this first read opened its fd. The
 		// bytes are already in FUSE at the PUBLISHED size (the drainer publishes
 		// the real size BEFORE it evicts+unlinks), so signal the protocol layer to
-		// make the client REOPEN onto the drained copy (NFS3ERR_NOENT) rather than
-		// fail the read — a terminal NFSStatusIO here would abort the copy (100060).
+		// REOPEN onto the drained copy rather than fail the read — a terminal
+		// NFSStatusIO here would abort the copy (100060).
 		// errors.Is (NOT os.IsNotExist): OpenForRead wraps the open failure with
 		// %w ("spool: open read: %w"), and os.IsNotExist does NOT unwrap — so it
 		// returned false on the drain-evict race, dropping through to a terminal
-		// NFS3ERR_IO that ABORTS the copy instead of NFS3ERR_NOENT (which makes
-		// the client reopen onto the drained FUSE copy). errors.Is unwraps.
+		// NFS3ERR_IO that ABORTS the copy. errors.Is unwraps.
 		if errors.Is(err, os.ErrNotExist) {
 			if f.entry.retired.Load() {
 				return 0, pin.ErrSpoolDrained
@@ -215,7 +214,7 @@ func (f *spoolReadFile) readFromStreamDestLocked(p []byte, off int64, destPath s
 			// across the rename — that would put an unbounded FUSE syscall under a
 			// hot lock (the cachedCeiling mistake, 2026-08-04 HIGH).
 			//
-			// ErrSpoolDrained makes the client REOPEN onto the real file, which is
+			// ErrSpoolDrained makes the READ REOPEN onto the real file, which is
 			// exactly the recovery the drain-evict race (GAP A) already uses. The
 			// bytes are whole and present; only this handle is stale.
 			if os.IsNotExist(err) {

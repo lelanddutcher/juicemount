@@ -402,3 +402,34 @@ func TestParentReadProofDeepAncestry(t *testing.T) {
 		t.Fatalf("corrupt middle ancestor admitted: %v", err)
 	}
 }
+
+// Many paths in one round trip get the same answers as one by one.
+func TestReadParentPathProofsAnswersEachPath(t *testing.T) {
+	rc, rdb := privateParentProofRedis(t)
+	seedProofPath(t, rdb, 20, 21)
+	ctx, cancel := proofContext(t)
+	defer cancel()
+	good, other, none := PathProofRequest{"media/video.mov", []uint64{20, 21}}, PathProofRequest{"media/video.mov", []uint64{20, 22}}, PathProofRequest{"media/none.mov", []uint64{20, 23}}
+	got, err := rc.ReadParentPathProofs(ctx, "proof-volume", []PathProofRequest{{"", nil}, good, other, none, good})
+	if err != nil || len(got) != 5 {
+		t.Fatalf("%d answers: %v", len(got), err)
+	}
+	for i, want := range []bool{false, true, false, false, true} {
+		if (got[i].Err == nil) != want || errors.Is(got[i].Err, ErrReadProofOtherFile) != (i == 2 || i == 3) {
+			t.Fatalf("path %d: %v", i, got[i].Err)
+		}
+	}
+	single, err := rc.ReadParentPathProof(ctx, "proof-volume", good.Path, good.ExpectedInodes)
+	batch := got[4].Proof
+	single.Elapsed, batch.Elapsed = 0, 0
+	if err != nil || !reflect.DeepEqual(single, batch) {
+		t.Fatalf("one by one %+v %v, together %+v", single, err, batch)
+	}
+	wrong, err := rc.ReadParentPathProofs(ctx, "other-volume", []PathProofRequest{good, good})
+	if err != nil || !errors.Is(wrong[0].Err, ErrReadProofVolume) || !errors.Is(wrong[1].Err, ErrReadProofVolume) {
+		t.Fatalf("another volume: %v %v", wrong, err)
+	}
+	if _, err := rc.ReadParentPathProofs(ctx, "proof-volume", make([]PathProofRequest, MaxPathProofs+1)); err == nil {
+		t.Fatal("no bound")
+	}
+}

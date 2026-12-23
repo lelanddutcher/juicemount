@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/cache"
@@ -43,6 +43,7 @@ type pinLiveAuthority struct {
 	writerGeneration uint64
 	reader           *cache.Reader
 	token            cache.ResidentToken
+	blocks           string // digest of the file's block list, "" when unknown
 }
 
 type ownedPinJob struct {
@@ -57,6 +58,7 @@ type ownedPinJob struct {
 	reader           *cache.Reader
 	token            cache.ResidentToken
 	tokenSet         bool
+	blocks           string
 	releaseOnce      sync.Once
 	admission        *readAdmission
 }
@@ -113,6 +115,14 @@ func (p *OwnedPinProvider) noPendingWrites(name string, size int64) bool {
 	return true
 }
 
+// errPinPathGone is what the pin list shows for a file that a teammate moved,
+// renamed (or a folder above it) or deleted. ENOENT ends its retries after a few.
+var errPinPathGone = fmt.Errorf("the file is not at this path any more (moved, renamed or deleted): %w: %w", syscall.ENOENT, pin.ErrAuthorityUnavailable)
+
+// errPinUploadWaits is what the pin list shows for this Mac's own save that the
+// server does not have yet.
+var errPinUploadWaits = fmt.Errorf("the upload of this file is still waiting: %w", pin.ErrAuthorityUnavailable)
+
 func (p *OwnedPinProvider) Capture(ctx context.Context, e pin.Entry) (pin.OwnedAuthorityJob, error) {
 	name, ok := p.inMount(e.Path)
 	if !ok || ctx.Err() != nil {
@@ -122,13 +132,9 @@ func (p *OwnedPinProvider) Capture(ctx context.Context, e pin.Entry) (pin.OwnedA
 	if b == nil || b.paths == nil || b.session == nil || b.workCtx.Err() != nil || p.h.cacheBackendError() != nil {
 		return nil, pin.ErrAuthorityUnavailable
 	}
-	b.workMu.Lock()
-	if b.workClosed {
-		b.workMu.Unlock()
+	if !b.beginWork() {
 		return nil, pin.ErrAuthorityUnavailable
 	}
-	b.workActive++
-	b.workMu.Unlock()
 	j := &ownedPinJob{provider: p, b: b, name: name, entry: e}
 	fail := func(err error) (pin.OwnedAuthorityJob, error) { j.Release(); return nil, err }
 	admission, err := p.h.namespace.admitRead(name)
@@ -137,7 +143,19 @@ func (p *OwnedPinProvider) Capture(ctx context.Context, e pin.Entry) (pin.OwnedA
 	}
 	j.admission = admission
 	identity, found := p.h.store.LookupCachedFileIdentity(name)
-	if !found || identity.Size != e.Size || p.h.namespace.servingError(name) != nil {
+	if spool := p.h.spool.Load(); spool != nil && spool.HasPending(name) {
+		return fail(errPinUploadWaits)
+	}
+	if !found {
+		switch row := p.h.store.LookupByPath(name); {
+		case row == nil:
+			return fail(errPinPathGone)
+		case row.LocalOnly:
+			return fail(errPinUploadWaits)
+		}
+		return fail(pin.ErrAuthorityUnavailable) // for example a row without an exact date
+	}
+	if identity.Size != e.Size || p.h.namespace.servingError(name) != nil {
 		return fail(pin.ErrAuthorityUnavailable)
 	}
 	if !p.noPendingWrites(name, identity.Size) {
@@ -164,12 +182,7 @@ func (j *ownedPinJob) Release() {
 		if j.admission != nil {
 			j.admission.release()
 		}
-		j.b.workMu.Lock()
-		j.b.workActive--
-		if j.b.workClosed && j.b.workActive == 0 {
-			close(j.b.workDone)
-		}
-		j.b.workMu.Unlock()
+		j.b.endWork()
 	})
 }
 
@@ -203,7 +216,7 @@ func (j *ownedPinJob) current() bool {
 	}
 	live := j.identity
 	selected := metadata.CachePathBinding{Digest: j.binding.Backend, FormatUUID: j.binding.UUID}
-	if !j.b.paths.CachePathEligible(selected, live) {
+	if !j.b.paths.CachePathHolds(selected, live) {
 		return false
 	}
 	binding, valid := j.b.session.SnapshotBinding()
@@ -216,6 +229,39 @@ func pinCompleteFailure(stage string, cause error) error {
 	return fmt.Errorf("pin authority %s: %w", stage, cause)
 }
 
+// pinProofWaits are the pauses between the tries of provePath.
+var pinProofWaits = []time.Duration{50 * time.Millisecond, 150 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
+
+// provePath asks the server whether the file that was read still is the file at
+// this path. It returns the stage that refused, or "".
+//
+// A new row of this path between the question and the answer refuses the proof,
+// also when only the date of a folder above the file is new. A refused pin waits
+// at least 30 s for its next turn. So it asks again, but only while the file is
+// the one that was read.
+func (j *ownedPinJob) provePath(ctx context.Context, selected metadata.CachePathBinding) string {
+	for try := 0; ; try++ {
+		epoch, ready := j.b.session.RemoteObservation()
+		if !ready {
+			return "remote_observation"
+		}
+		proofCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		observed, err := j.b.qualifyPathOwned(proofCtx, selected, j.identity, epoch)
+		cancel()
+		if err == nil && metadata.SameCachePath(observed, j.observed) {
+			return ""
+		}
+		if err == nil || try == len(pinProofWaits) || errors.Is(err, cache.ErrVolumeBinding) || !j.SourceCurrent() {
+			return "path_qualification"
+		}
+		select {
+		case <-ctx.Done():
+			return "path_qualification"
+		case <-time.After(pinProofWaits[try]):
+		}
+	}
+}
+
 func (j *ownedPinJob) Complete(ctx context.Context, digest [sha256.Size]byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, pinCompleteFailure("context_entry", err)
@@ -225,15 +271,8 @@ func (j *ownedPinJob) Complete(ctx context.Context, digest [sha256.Size]byte) ([
 	}
 	selected := metadata.CachePathBinding{Digest: j.binding.Backend, FormatUUID: j.binding.UUID}
 	if !j.b.paths.CachePathEligible(selected, j.identity) {
-		epoch, ready := j.b.session.RemoteObservation()
-		if !ready {
-			return nil, pinCompleteFailure("remote_observation", pin.ErrAuthorityUnavailable)
-		}
-		proofCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		observed, err := j.b.qualifyPathOwned(proofCtx, selected, j.identity, epoch)
-		cancel()
-		if err != nil || !reflect.DeepEqual(observed.Chain, j.observed.Chain) {
-			return nil, pinCompleteFailure("path_qualification", pin.ErrAuthorityUnavailable)
+		if stage := j.provePath(ctx, selected); stage != "" {
+			return nil, pinCompleteFailure(stage, pin.ErrAuthorityUnavailable)
 		}
 	}
 	if !j.current() {
@@ -266,12 +305,14 @@ func (j *ownedPinJob) Complete(ctx context.Context, digest [sha256.Size]byte) ([
 	}
 	j.token = token
 	j.tokenSet = true
-	if _, err := r.FlushResidentImage(ctx, j.identity.Inode, expected, digest); err != nil {
+	image, err := r.FlushResidentImage(ctx, j.identity.Inode, expected, digest)
+	if err != nil {
 		if errors.Is(err, cache.ErrResidentDigest) {
 			return nil, pinCompleteFailure("resident_bytes", pinCompleteFailure("bytes_digest", pin.ErrAuthorityUnavailable))
 		}
 		return nil, pinCompleteFailure("resident_flush", errors.Join(pin.ErrAuthorityUnavailable, err))
 	}
+	j.blocks = image.Digest
 	if !j.current() {
 		return nil, pinCompleteFailure("current_after_flush", pin.ErrAuthorityUnavailable)
 	}
@@ -333,7 +374,7 @@ func (j *ownedPinJob) Finalize(ctx context.Context, e pin.Entry) (bool, error) {
 	}
 	p := j.provider
 	p.mu.Lock()
-	p.live[e.Path+"\x00"+e.Generation] = pinLiveAuthority{generation: e.Generation, witness: witness, authorityDigest: sha256.Sum256(e.Authority), identity: j.identity, writerGeneration: j.writerGeneration, reader: j.reader, token: j.token}
+	p.live[e.Path+"\x00"+e.Generation] = pinLiveAuthority{generation: e.Generation, witness: witness, authorityDigest: sha256.Sum256(e.Authority), identity: j.identity, writerGeneration: j.writerGeneration, reader: j.reader, token: j.token, blocks: j.blocks}
 	p.mu.Unlock()
 	admitted, err := p.pins.AdmitReady(e)
 	if err != nil || !admitted || !j.current() {
@@ -347,39 +388,66 @@ func (j *ownedPinJob) Finalize(ctx context.Context, e pin.Entry) (bool, error) {
 }
 
 func (p *OwnedPinProvider) Current(e pin.Entry) bool {
+	live, ok := p.authority(e)
+	return ok && p.holds(e, live)
+}
+
+func (p *OwnedPinProvider) authority(e pin.Entry) (pinLiveAuthority, bool) {
 	p.mu.RLock()
+	defer p.mu.RUnlock()
 	live, ok := p.live[e.Path+"\x00"+e.Generation]
-	p.mu.RUnlock()
-	if !ok || live.generation != e.Generation || sha256.Sum256(e.Authority) != live.authorityDigest || live.reader != p.h.cacheReader.Load() || !live.token.Valid() {
-		return false
-	}
+	return live, ok && live.generation == e.Generation && sha256.Sum256(e.Authority) == live.authorityDigest
+}
+
+// holds reports that the authority still counts. RAM only.
+func (p *OwnedPinProvider) holds(e pin.Entry, live pinLiveAuthority) bool {
+	return p.unchanged(e, live) && p.h.cacheBinding.Load().paths.CachePathHolds(live.pathBinding(), live.identity)
+}
+
+func (l pinLiveAuthority) pathBinding() metadata.CachePathBinding {
+	return metadata.CachePathBinding{Digest: l.witness.Binding.Backend, FormatUUID: l.witness.Binding.UUID}
+}
+
+// unchanged is holds without the record of the path.
+func (p *OwnedPinProvider) unchanged(e pin.Entry, live pinLiveAuthority) bool {
+	return p.settled(e, live) && p.sameFile(live)
+}
+
+// settled reports that nothing of this Mac's own is under way with the file, and
+// that the volume and its cache are the ones of the authority.
+func (p *OwnedPinProvider) settled(e pin.Entry, live pinLiveAuthority) bool {
 	name, good := p.inMount(e.Path)
-	if !good || p.h.cacheBackendError() != nil || p.h.namespace.servingError(name) != nil {
+	if !good || live.reader != p.h.cacheReader.Load() || p.h.cacheBackendError() != nil || p.h.namespace.servingError(name) != nil {
 		return false
 	}
-	if !p.noPendingWrites(name, live.identity.Size) {
-		return false
-	}
-	gen, clear := p.writerSnapshot(name)
-	if !clear || gen != live.writerGeneration {
-		return false
-	}
-	id, found := p.h.store.LookupCachedFileIdentity(name)
-	if !found || id != live.identity {
+	if _, clear := p.writerSnapshot(name); !clear || !p.noPendingWrites(name, live.identity.Size) {
 		return false
 	}
 	b := p.h.cacheBinding.Load()
-	if b == nil || b.workCtx.Err() != nil || !b.paths.CachePathObservationCurrent(live.witness.Observed) {
-		return false
-	}
-	selected := metadata.CachePathBinding{Digest: live.witness.Binding.Backend, FormatUUID: live.witness.Binding.UUID}
-	if !b.paths.CachePathEligible(selected, id) {
+	if b == nil || b.workCtx.Err() != nil {
 		return false
 	}
 	binding, valid := b.session.SnapshotBinding()
 	return valid && binding == live.witness.Binding
 }
 
+// sameFile is sameRow, and nothing has dropped the file's list of blocks.
+func (p *OwnedPinProvider) sameFile(live pinLiveAuthority) bool {
+	return live.token.Valid() && p.sameRow(live)
+}
+
+// sameRow reports that the mirror has the same row of the file in the same
+// folders, and that nobody has written the file here.
+func (p *OwnedPinProvider) sameRow(live pinLiveAuthority) bool {
+	name := live.identity.Path
+	gen, _ := p.writerSnapshot(name)
+	id, found := p.h.store.LookupCachedFileIdentity(name)
+	return found && id == live.identity && gen == live.writerGeneration &&
+		p.h.cacheBinding.Load().paths.CachePathObservationCurrent(live.witness.Observed)
+}
+
+// ValidateReady gives a pin that was ready at the last start its authority back,
+// from this disk alone. It reads the whole file, so everything else comes first.
 func (p *OwnedPinProvider) ValidateReady(ctx context.Context, e pin.Entry) bool {
 	if len(e.Authority) == 0 || ctx.Err() != nil {
 		return false
@@ -400,32 +468,28 @@ func (p *OwnedPinProvider) ValidateReady(ctx context.Context, e pin.Entry) bool 
 	if !found || id.Inode != w.Inode || id.Size != w.Size || id.MtimeNS != w.MtimeNS {
 		return false
 	}
-	observed, err := b.paths.CaptureCachePathContext(ctx, name)
-	if err != nil || observed.Epoch.StoreID != w.Observed.Epoch.StoreID || !reflect.DeepEqual(observed.Chain, w.Observed.Chain) {
-		return false
-	}
-	selected := metadata.CachePathBinding{Digest: w.Binding.Backend, FormatUUID: w.Binding.UUID}
-	if !b.paths.CachePathEligible(selected, id) {
-		return false
-	}
-	binding, valid := b.session.SnapshotBinding()
-	if !valid || binding != w.Binding {
+	// The rows in RAM are the ones on the disk; holds compares them.
+	if _, err := b.paths.CaptureCachePathContext(ctx, name); err != nil {
 		return false
 	}
 	gen, clear := p.writerSnapshot(name)
-	if !clear || !p.noPendingWrites(name, id.Size) {
-		return false
-	}
 	r := b.session.Reader()
-	if r == nil || r != p.h.cacheReader.Load() {
+	if !clear || r == nil {
 		return false
 	}
 	token, err := r.ResidentEOF(id.Inode, cache.ResidentAttr{Size: id.Size, MtimeNS: id.MtimeNS, Valid: true})
-	if err != nil || !token.Valid() || verifyOwnedPinBytes(ctx, r, id, w.Digest, token) != nil {
+	if err != nil {
+		return false
+	}
+	live := pinLiveAuthority{generation: e.Generation, witness: w, authorityDigest: sha256.Sum256(e.Authority), identity: id, writerGeneration: gen, reader: r, token: token}
+	if image, err := r.ExportContentGraph(id.Inode, cache.ResidentAttr{Size: id.Size, MtimeNS: id.MtimeNS, Valid: true}); err == nil {
+		live.blocks = image.Digest
+	}
+	if !p.holds(e, live) || verifyOwnedPinBytes(ctx, r, id, w.Digest, token) != nil {
 		return false
 	}
 	p.mu.Lock()
-	p.live[e.Path+"\x00"+e.Generation] = pinLiveAuthority{generation: e.Generation, witness: w, authorityDigest: sha256.Sum256(e.Authority), identity: id, writerGeneration: gen, reader: r, token: token}
+	p.live[e.Path+"\x00"+e.Generation] = live
 	p.mu.Unlock()
 	if !p.Current(e) {
 		p.DiscardReady(e)
