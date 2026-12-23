@@ -30,7 +30,10 @@ package respproxy
 //
 // The farm, manager, bg and admin logins are not limited by the second rule.
 
-import "strconv"
+import (
+	"strconv"
+	"sync"
+)
 
 const (
 	lastBackupField = "lastBackup"
@@ -103,9 +106,7 @@ func (e *LeaseEngine) derivativeFolders(f *unitFacts) *Denial {
 		if looked {
 			return nil
 		}
-		if system, err = e.dirAt(systemDir); err == nil {
-			tree, err = e.dirAt(derivativesDir)
-		}
+		system, tree, err = e.derivativeTree()
 		looked = err == nil
 		return err
 	}
@@ -261,11 +262,45 @@ func (e *LeaseEngine) levelsBelow(d, tree uint64) (int, error) {
 	return 0, errUnresolved
 }
 
-// dirAt is the inode of the folder at path (0: none), from the grant cache.
-func (e *LeaseEngine) dirAt(path string) (uint64, error) {
-	dirs, err := e.grantedDirs([]string{path})
-	for n := range dirs {
-		return n, err
+// treeCache holds the inodes of .juicemount and derivatives (0: not there).
+type treeCache struct {
+	mu           sync.Mutex
+	key          treeKey
+	valid        bool
+	system, tree uint64
+}
+
+// treeKey changes whenever one of the two folders can have changed: a unit
+// wrote an entry above the project depth (the grant epoch), or a committed one
+// made a folder of that name. Moves of other folders leave it alone.
+type treeKey struct{ epoch, gen, system, tree uint64 }
+
+func (e *LeaseEngine) treeKey() treeKey {
+	k := treeKey{epoch: e.grants.epoch.Load()}
+	e.anc.mu.RLock()
+	k.system, k.tree = e.anc.jmDir, e.anc.derivRoot
+	e.anc.mu.RUnlock()
+	if e.anc.depth < 2 { // .juicemount is then a project, and the epoch skips it
+		k.gen = e.anc.memo.generation()
 	}
-	return 0, err
+	return k
+}
+
+// derivativeTree finds the two folders; it reads Redis only after a change.
+func (e *LeaseEngine) derivativeTree() (system, tree uint64, err error) {
+	c, key := &e.tree, e.treeKey()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.valid && c.key == key {
+		return c.system, c.tree, nil
+	}
+	c.valid = false
+	if system, err = e.lookupPath(systemDir); err != nil {
+		return 0, 0, err
+	}
+	if tree, err = e.lookupPath(derivativesDir); err != nil {
+		return 0, 0, err
+	}
+	c.key, c.valid, c.system, c.tree = key, true, system, tree
+	return system, tree, nil
 }

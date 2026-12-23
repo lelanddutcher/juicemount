@@ -10,6 +10,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/lelanddutcher/juicemount/internal/respproxy"
+	"github.com/redis/go-redis/v9"
 )
 
 var allModes = []respproxy.Mode{respproxy.ModePassthrough, respproxy.ModeObserve, respproxy.ModeEnforce}
@@ -185,6 +186,14 @@ func derivativeFolders(t *testing.T, mode respproxy.Mode) {
 			t.Errorf("%s: %v, want JMDENY FILES_ONLY", what, err)
 		}
 	}
+	folderAttr := e.rdb.Get(ctx, inoKey("i", mine)).Val()
+	if _, err := raw.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.Set(ctx, inoKey("i", mine), folderAttr, 0)
+		p.HSet(ctx, inoKey("d", asset), "raw", "\x01"+be64(mine))
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "FILES_ONLY") {
+		t.Errorf("a folder with an entry that calls it a file: %v, want FILES_ONLY", err)
+	}
 	must(mkdir(mac, A, "copied"))
 	must(mkdir(mac, must(mkdir(mac, A, "copied2")), "inner"))
 	var count, total uint64
@@ -233,6 +242,51 @@ func derivativeFolders(t *testing.T, mode respproxy.Mode) {
 		ok("a Mac deletes a file in it", mac.Unlink(ctx, sub, "f"))
 		refused("a Mac renames that folder", mv(mac, asset, "moved", asset, "made", 0))
 		ok("a Mac deletes it", mac.Rmdir(ctx, asset, "moved"))
+	}
+}
+
+// TestDerivativeRuleFollowsTheTree: the rule holds for a tree that was deleted
+// and made again while the proxy runs, also when other folders move in between.
+func TestDerivativeRuleFollowsTheTree(t *testing.T) {
+	for _, mode := range allModes {
+		t.Run(string(mode), func(t *testing.T) {
+			e := newEnv(t, mode, nil)
+			ctx := meta.Background()
+			mac, admin := e.client("mac-john"), e.client("admin1")
+			A := e.ino["/Clients/A"]
+			var ino, sub meta.Ino
+			var attr meta.Attr
+			do := func(st syscall.Errno) {
+				t.Helper()
+				if st != 0 {
+					t.Fatal(st)
+				}
+			}
+			mkdir := func(m meta.Meta, parent meta.Ino, name string) meta.Ino {
+				t.Helper()
+				do(m.Mkdir(ctx, parent, name, 0o777, 0, 0, &ino, &attr))
+				return ino
+			}
+			mkdir(mac, A, "p")
+			move := func() {
+				t.Helper()
+				do(mac.Rename(ctx, A, "p", A, "q", 0, &ino, &attr))
+				do(mac.Rename(ctx, A, "q", A, "p", 0, &ino, &attr))
+			}
+			for range 3 {
+				move()
+				system := mkdir(mac, meta.RootInode, ".juicemount")
+				tree := mkdir(mac, system, "derivatives")
+				asset := mkdir(mac, tree, "101")
+				move()
+				if st := mac.Mkdir(ctx, asset, "sub", 0o777, 0, 0, &sub, &attr); st != syscall.EROFS {
+					t.Errorf("a folder in the new tree: %v, want EROFS", st)
+				}
+				do(admin.Rmdir(ctx, tree, "101"))
+				do(admin.Rmdir(ctx, system, "derivatives"))
+				do(admin.Rmdir(ctx, meta.RootInode, ".juicemount"))
+			}
+		})
 	}
 }
 

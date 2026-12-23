@@ -65,6 +65,7 @@ type LeaseEngine struct {
 	topo sync.RWMutex
 
 	grants grantCache // person grant paths -> directories (grants.go)
+	tree   treeCache  // where the derivative tree is (server_rules.go)
 
 	mu       sync.Mutex
 	leases   map[uint64]*lease
