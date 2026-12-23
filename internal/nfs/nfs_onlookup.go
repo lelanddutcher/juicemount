@@ -28,6 +28,13 @@ type lookupAliasResolver interface {
 	ResolveLookupAlias(parent, name string) (*LookupAlias, error)
 }
 
+// nameHolder is optionally implemented by a filesystem whose files can be out of
+// reach for a moment. HeldName returns why a file that exists cannot be looked
+// up now, and nil for any other name: "no such file" would be wrong for it.
+type nameHolder interface {
+	HeldName(path string) error
+}
+
 func unicodeLookupName(name string) bool {
 	return utf8.ValidString(name) && strings.IndexFunc(name, func(r rune) bool { return r > 127 }) >= 0 &&
 		!strings.ContainsAny(name, "/\x00") && name != "." && name != ".."
@@ -196,6 +203,11 @@ func lookupIn(w *response, userHandle Handler, obj DirOpArg, in *[]string) error
 						return &NFSStatusError{NFSStatusServerFault, err}
 					}
 					return nil
+				}
+			}
+			if holder, ok := fs.(nameHolder); ok {
+				if err := holder.HeldName(fs.Join(reqPath...)); err != nil {
+					return nfsStatusErrorFrom(err)
 				}
 			}
 			metrics.Default().IncLookupNoent()

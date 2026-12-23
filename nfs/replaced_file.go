@@ -13,8 +13,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -99,6 +101,67 @@ func (h *JuiceMountHandler) tryReopen(inode uint64, name string, cause *error, w
 		return nil, nil, errFileReplaced
 	}
 	return row, lease, err
+}
+
+// SettleHandle implements internal/nfs.HandleSettler: a WRITE, SETATTR or COMMIT
+// for the file of handle failed at name. When a teammate's rename is the reason,
+// it waits until the mirror knows the new name.
+func (h *JuiceMountHandler) SettleHandle(handle []byte, name string, cause error) error {
+	if !errors.Is(cause, os.ErrNotExist) && !errors.Is(cause, metadata.ErrMirrorConflict) && !errors.Is(cause, errFileReplaced) {
+		return cause
+	}
+	inode, err := h.export.inode(handle)
+	if err != nil {
+		return cause
+	}
+	name = strings.TrimPrefix(name, "/")
+	elsewhere := func() bool {
+		e := h.store.LookupByInode(inode)
+		return e == nil || e.Path != name // the next look at the handle tells
+	}
+	rc := h.redisClient.Load()
+	if elsewhere() {
+		return nil
+	}
+	if rc == nil || syntheticInode(inode) || h.store.SavedOver(inode, name) {
+		return cause
+	}
+	answer := error(nil)
+	if err := h.settling.settle(settleKey(inode, name), func(wait time.Duration) bool {
+		if elsewhere() {
+			return true
+		}
+		if fi, ok := h.lstatRel(metrics.FUSESrcForeground, name, wait); ok && fi != nil && statInode(fi) == inode {
+			return true // it is here after all
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		there, parent, err := rc.OnVolume(ctx, inode)
+		if err == nil && !there {
+			answer = cause
+		} else if err == nil {
+			rc.RereadFile(ctx, inode, parent, name)
+		}
+		return answer != nil
+	}); err != nil {
+		return err
+	}
+	return answer
+}
+
+// movedAway reports that the file of row e is not at its path, where found is (0:
+// nothing): a teammate renamed it. A row of this client's
+// own save carries the inode of the version it replaced, and a file that a new
+// version replaced under the same name is followed by its name.
+func (h *JuiceMountHandler) movedAway(e *metadata.Entry, found uint64) bool {
+	rc := h.redisClient.Load()
+	if rc == nil || e == nil || e.LocalOnly || syntheticInode(e.Inode) || found == e.Inode || h.store.SavedOver(e.Inode, e.Path) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
+	defer cancel()
+	there, _, err := rc.OnVolume(ctx, e.Inode)
+	return there || err != nil
 }
 
 // rowOf is the row that holds inode, at whatever path, or else the row at name.
@@ -268,6 +331,68 @@ func (h *JuiceMountHandler) awaitFile(inode uint64) (e *metadata.Entry, err erro
 		return nil, nil
 	}
 	return e, err
+}
+
+// followFile returns the row that the handle of inode means. e is what the mirror
+// has for it, and can be the file that took its name. An application goes on
+// with that one when its own file is gone: editors save this way. But a teammate
+// can have renamed the file and saved a new one under the old name. Then the
+// handle belongs to the renamed file, and a WRITE would damage the other.
+func (h *JuiceMountHandler) followFile(inode uint64, e *metadata.Entry, kind metadata.WaitKind) (*metadata.Entry, error) {
+	rc := h.redisClient.Load()
+	if e.Inode == inode || syntheticInode(inode) || rc == nil || pin.IsOffline() || h.goneInodes.has(inode) {
+		return e, nil
+	}
+	var unknown error
+	err := h.settling.settle(settleKey(inode, ""), func(wait time.Duration) bool {
+		if at := h.store.LookupByInode(inode); at != nil && at.Inode == inode {
+			e = at
+			return true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		there, parent, err := rc.OnVolume(ctx, inode)
+		if unknown = err; err != nil {
+			return true
+		}
+		if !there {
+			h.goneInodes.add(inode) // the volume does not use a number twice
+			return true
+		}
+		rc.RereadFile(ctx, inode, parent, e.Path)
+		return false
+	})
+	if errors.Is(err, os.ErrNotExist) { // the volume has it, and this mirror never gets it
+		return nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale, WrappedErr: err}
+	} else if err != nil {
+		return nil, err
+	}
+	if unknown != nil && (kind == metadata.WaitWrite || kind == metadata.WaitChange) {
+		return nil, fmt.Errorf("%w: %v", errFileReplaced, unknown)
+	}
+	return e, nil
+}
+
+// inodeSet remembers some inodes, not for ever.
+type inodeSet struct {
+	mu sync.Mutex
+	m  map[uint64]struct{}
+}
+
+func (s *inodeSet) has(inode uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[inode]
+	return ok
+}
+
+func (s *inodeSet) add(inode uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil || len(s.m) >= 4096 {
+		s.m = map[uint64]struct{}{}
+	}
+	s.m[inode] = struct{}{}
 }
 
 // replacementOf returns the attributes of the file that took name, or false

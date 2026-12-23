@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	billy "github.com/go-git/go-billy/v5"
+
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
@@ -718,4 +720,145 @@ func TestHandleOfANewFileFollowsItsRenames(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("c.mov")
+}
+
+// An application writes in place through the handle it holds, in the moment
+// between a teammate's rename and its event. The bytes go to the file under its
+// new name, and never to the file the teammate made under the old one.
+func TestWriteToAFileATeammateJustRenamed(t *testing.T) {
+	for _, c := range []struct{ heard, newFile bool }{{true, false}, {true, true}, {false, false}, {false, true}} {
+		v := newPeerVolume(t)
+		shortWait(t, 5*time.Second)
+		if !c.heard {
+			shortWait(t, 300*time.Millisecond)
+		}
+		if err := os.MkdirAll(filepath.Join(v.root, "Day1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		v.mirror("Day1")
+		ino := v.write("Day1/a.mov", []byte("clip bytes"))
+		v.mirror("Day1/a.mov")
+		redis := v.redis()
+		redis.file(ino, v.inode("Day1"))
+		handle := v.h.ToHandle(v.fs, []string{"Day1", "a.mov"})
+		if err := os.Rename(filepath.Join(v.root, "Day1"), filepath.Join(v.root, "Day1_selects")); err != nil {
+			t.Fatal(err)
+		}
+		if c.newFile { // as long as the other, so its size does not give it away
+			if err := os.MkdirAll(filepath.Join(v.root, "Day1"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			redis.file(v.write("Day1/a.mov", []byte("other clip")), v.inode("Day1"))
+		}
+		if c.heard {
+			event := time.AfterFunc(200*time.Millisecond, func() {
+				for _, name := range []string{"Day1_selects", "Day1_selects/a.mov"} {
+					fi, err := os.Lstat(filepath.Join(v.root, name))
+					if err == nil {
+						_, err = v.h.store.InsertFromFeed(entryOf(name, fi))
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			t.Cleanup(func() { event.Stop() })
+		}
+		var err error
+		for range 3 { // as internal/nfs followRename
+			fs, parts, ferr := v.h.FromHandle(handle)
+			if ferr != nil {
+				t.Fatal(ferr)
+			}
+			var f billy.File
+			if f, err = fs.OpenFile(fs.Join(parts...), os.O_RDWR, 0o644); err == nil {
+				if _, err = f.(io.WriterAt).WriteAt([]byte("NEW"), 0); err == nil {
+					err = f.Close()
+				}
+			}
+			if err == nil {
+				break
+			}
+			if err = v.h.SettleHandle(handle, fs.Join(parts...), err); err != nil {
+				break
+			}
+		}
+		want := "NEWp bytes"
+		if !c.heard {
+			want = "clip bytes"
+			if !errors.Is(err, errBackendBlip) {
+				t.Errorf("%+v: write = %v, want the retryable error", c, err)
+			}
+		} else if err != nil {
+			t.Errorf("%+v: write: %v", c, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(v.root, "Day1_selects/a.mov")); err != nil || string(got) != want {
+			t.Errorf("%+v: the file holds %q, %v, want %q", c, got, err, want)
+		}
+		if got, _ := os.ReadFile(filepath.Join(v.root, "Day1/a.mov")); c.newFile && string(got) != "other clip" {
+			t.Errorf("%+v: the WRITE landed in another file: %q", c, got)
+		}
+	}
+}
+
+// While a WRITE changes a file, a LOOKUP of it is answered with "try later". It
+// said "no such file", and the Mac then took the file for deleted.
+func TestAFileIsNotGoneWhileItIsWritten(t *testing.T) {
+	v := newPeerVolume(t)
+	v.write("a.mov", []byte("clip bytes"))
+	v.mirror("a.mov")
+	op := v.h.namespace.begin([]string{"a.mov"})
+	op.blockReads()
+	if _, found := v.fs.StatCacheOnly("a.mov"); found {
+		t.Fatal("the file is served during the WRITE")
+	}
+	if err := v.fs.HeldName("/a.mov"); !errors.Is(err, errFUSETimeout) {
+		t.Errorf("LOOKUP during a WRITE: %v, want the retryable status", err)
+	}
+	op.finish(nil)
+	if err := v.fs.HeldName("/a.mov"); err != nil {
+		t.Errorf("LOOKUP after the WRITE: %v", err)
+	}
+	if err := v.fs.HeldName("new.mov"); err != nil {
+		t.Errorf("LOOKUP of a name that nobody has: %v", err)
+	}
+}
+
+// A teammate renames an open file and saves a new one under the old name. The
+// mirror hears of the new file first. The handle belongs to the renamed file.
+func TestAHandleDoesNotChangeToTheFileThatTookTheName(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		v := newPeerVolume(t)
+		shortWait(t, 150*time.Millisecond)
+		ino := v.write("cut.prproj", []byte("first version"))
+		v.mirror("cut.prproj")
+		redis := v.redis()
+		handle := v.h.ToHandle(v.fs, []string{"cut.prproj"})
+		if err := os.Rename(filepath.Join(v.root, "cut.prproj"), filepath.Join(v.root, "cut_v1.prproj")); err != nil {
+			t.Fatal(err)
+		}
+		if !gone {
+			redis.file(ino, 1)
+		}
+		redis.file(v.write("cut.prproj", []byte("second version")), 1)
+		v.mirror("cut.prproj")
+		for _, kind := range []metadata.WaitKind{metadata.WaitName, metadata.WaitWrite} {
+			_, at, err := v.h.fromHandle(handle, kind)
+			if gone && (err != nil || at[0] != "cut.prproj") {
+				t.Errorf("the handle of a file that is gone = %v, %v, want the file with its name", at, err)
+			} else if !gone && !errors.Is(err, errBackendBlip) {
+				t.Errorf("the handle of a renamed file = %v, %v, want the retryable status", at, err)
+			}
+		}
+		if gone {
+			if redis.gets != 1 {
+				t.Errorf("Redis was asked %d times about a file that is gone", redis.gets)
+			}
+			continue
+		}
+		v.mirror("cut_v1.prproj")
+		if _, at, err := v.h.fromHandle(handle, metadata.WaitWrite); err != nil || at[0] != "cut_v1.prproj" {
+			t.Errorf("the handle leads to %v, %v, want the renamed file", at, err)
+		}
+	}
 }

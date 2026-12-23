@@ -66,6 +66,7 @@ type JuiceMountHandler struct {
 	memBuf             *MemoryBuffer
 	redisClient        atomic.Pointer[metadata.RedisClient] // for publishing events
 	settling           settling                             // files whose name or content is in dispute (replaced_file.go)
+	goneInodes         inodeSet                             // files that left the volume (replaced_file.go)
 	testRenameObserved func()                               // before a rename captures the rows it read
 	pinStore           atomic.Pointer[pin.Store]            // optional; gates reads when offline mode is on
 	presence           atomic.Pointer[PresenceTracker]      // optional; who-has-this-open (Tier-1 #3)
@@ -2711,6 +2712,9 @@ func (h *JuiceMountHandler) fromHandle(handle []byte, kind metadata.WaitKind) (b
 		return nil, nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
 	}
 
+	if e, err = h.followFile(inode, e, kind); err != nil {
+		return nil, nil, err
+	}
 	parts := splitPath(e.Path)
 	return h.continuationFS(inode, e), parts, nil
 }
@@ -2947,6 +2951,7 @@ type juiceFS struct {
 	// retryPrincipal is the RPC credential of the request this value serves
 	// (defense in depth only); see SetMutationPrincipal.
 	retryPrincipal string
+	file           uint64 // the file the request's handle names, 0: a folder, or a request by name
 }
 
 // deletedHandleFS represents a recently-unlinked AppleDouble file or removed
@@ -4228,6 +4233,15 @@ func (jfs *juiceFS) refreshUnmirroredDir(dirname, fusePath string) []os.FileInfo
 	return infos
 }
 
+// HeldName is why a file of the mirror cannot be looked up now: a WRITE of this
+// Mac changes it, or one that failed left it in doubt.
+func (jfs *juiceFS) HeldName(filename string) error {
+	if jfs.handler.store.LookupByPath(strings.TrimPrefix(filename, "/")) == nil {
+		return nil
+	}
+	return jfs.handler.namespace.servingError(filename)
+}
+
 // StatCacheOnly returns the FileInfo for filename if the metadata cache knows
 // it, WITHOUT any FUSE round-trip. found=false means the path is not in our
 // local view. The guarded-CREATE existence checks use this instead of fs.Stat
@@ -4297,6 +4311,9 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			if err != nil {
 				return nil, err
 			}
+			if now := jfs.handler.store.LookupByInode(jfs.file); jfs.file != 0 && flag&os.O_CREATE == 0 && (now == nil || now.Path != filename) {
+				return nil, errFileReplaced // renamed since the handle was resolved
+			}
 			if cohort != nil {
 				if jfs.handler.spool.Load() != cohort.spool || cohort.entry.Inode() != cohort.inode || expected.Path != cohort.path || expected.Incarnation != cohort.incarnation || expected.Incarnation == "" {
 					return nil, metadata.ErrMirrorConflict
@@ -4336,6 +4353,10 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 				if err := wf.bind(expected); err != nil {
 					wf.release()
 					return nil, err
+				}
+				if flag&os.O_CREATE == 0 && jfs.handler.movedAway(jfs.handler.store.LookupByPath(filename), statInode(wf.identity)) {
+					wf.release()
+					return nil, errFileReplaced
 				}
 				if flag&os.O_TRUNC != 0 {
 					if err := wf.truncateOwned(0, op); err != nil {
@@ -6126,6 +6147,9 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 		}
 		return result, nil
 	}, nil)
+	if err == nil && result.backendErrno == int(syscall.ENOENT) && h.movedAway(h.store.LookupByPath(rel), 0) {
+		err = fmt.Errorf("chmod %q: %w", rel, os.ErrNotExist) // it has another name now (SettleHandle)
+	}
 	// A joined result is known only after the namespace worker has finished.
 	// A timed-out worker retains its lease; its later result is not inferred.
 	if result.observed && strings.HasPrefix(path.Base(rel), "._") {
