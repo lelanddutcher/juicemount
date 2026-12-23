@@ -23,13 +23,13 @@ type eventBus struct {
 	subs map[net.Conn]bool
 }
 
-func newEventBus(t *testing.T) (url string) {
+func newEventBus(t *testing.T) (b *eventBus, url string) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	b := &eventBus{subs: map[net.Conn]bool{}}
+	b = &eventBus{subs: map[net.Conn]bool{}}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -39,7 +39,14 @@ func newEventBus(t *testing.T) (url string) {
 			go b.serve(c)
 		}
 	}()
-	return "redis://" + ln.Addr().String() + "/1"
+	return b, "redis://" + ln.Addr().String() + "/1"
+}
+
+// heard reports that somebody listens. A message before that is lost, as in Redis.
+func (b *eventBus) heard() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs) > 0
 }
 
 func (b *eventBus) serve(c net.Conn) {
@@ -84,13 +91,14 @@ func (b *eventBus) serve(c net.Conn) {
 func TestAWriteDoesNotLandInAnotherMacsFile(t *testing.T) {
 	t.Setenv("JM_METADATA_KEYSPACE_PUSH", "0") // the events alone
 	forceLinkClass(t, netprofile.ClassFast)
-	bus, root := newEventBus(t), t.TempDir()
+	bus, url := newEventBus(t)
+	root := t.TempDir()
 	app := func(folder string) (*juiceFS, *metadata.RedisClient) {
 		if err := os.Mkdir(filepath.Join(root, folder), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		jfs, _, _ := newSpoolTestFSOn(t, root)
-		rc, err := metadata.NewRedisClientDeferred(bus, jfs.handler.store)
+		rc, err := metadata.NewRedisClientDeferred(url, jfs.handler.store)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,6 +117,7 @@ func TestAWriteDoesNotLandInAnotherMacsFile(t *testing.T) {
 		}
 	}
 	rcA.Start()
+	untilTrue(t, "A listens", bus.heard)
 
 	const files = 5
 	take := func(i int) string { return fmt.Sprintf("a/take-%d.mov", i) }
