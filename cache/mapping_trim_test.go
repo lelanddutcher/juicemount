@@ -46,7 +46,7 @@ func TestTrimMappingsKeepsPinnedAndRecentFiles(t *testing.T) {
 		t.Fatal("dropped without knowing the pins")
 	}
 	fail := errors.New("pin list")
-	r.SetPinnedInodes(func() (map[uint64]struct{}, error) { return nil, fail })
+	r.SetPinnedInodes(func() (map[uint64]struct{}, error) { return map[uint64]struct{}{100: {}}, fail }) // half a list
 	r.trimMappings(20)
 	if len(r.sliceCache) != 80 {
 		t.Fatal("dropped although the pins could not be read")

@@ -149,9 +149,23 @@ func (r *Reader) renewAround(ctx context.Context, inode uint64, first, last int6
 		}
 		// Only over the very list that was due: one that was published since can
 		// be newer, and a dropped one must not come back.
-		_, there := r.sliceCache[d.key]
+		had, there := r.sliceCache[d.key]
 		if there && r.generationLocked(d.inode) == d.generation && r.sliceFetched[d.key].Equal(d.fetched) {
-			persist = r.publishMappingLocked(d.inode, d.key, list, decodeResidentAttr(rows[0]), at) || persist
+			attr := decodeResidentAttr(rows[0])
+			prior, known := r.inodeAttr[d.inode]
+			if !sliceMappingsEqual(had, list) && (!known || prior == attr) {
+				// The server wrote the blocks of an unchanged file again (a
+				// compaction). The former list still gives the right bytes, from
+				// blocks that can be the only ones on this disk: a ready pin's. So
+				// a neighbour keeps it, and stays due. The file that is read takes
+				// the new list, and a promise that rests on the former one ends.
+				if d.inode != inode {
+					r.sliceMu.Unlock()
+					continue
+				}
+				r.inodeEpoch[d.inode]++
+			}
+			persist = r.publishMappingLocked(d.inode, d.key, list, attr, at) || persist
 		}
 		r.sliceMu.Unlock()
 	}

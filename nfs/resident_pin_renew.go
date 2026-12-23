@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -206,11 +207,25 @@ func (h *JuiceMountHandler) pinnedInodes() (map[uint64]struct{}, error) {
 	out := map[uint64]struct{}{}
 	pins := h.pinStore.Load()
 	if pins == nil {
-		return out, errNoPinStore
+		return nil, errNoPinStore
 	}
 	paths, err := pins.PinInodes()
+	if err != nil {
+		return nil, err
+	}
 	for _, inode := range paths {
 		out[inode] = struct{}{}
 	}
-	return out, err
+	// JM_PIN_WHOLE_BLOCKS=0 records no inode; the pin's own witness has it.
+	ready, err := pins.ReadyWithoutInode()
+	if err != nil {
+		return nil, err
+	}
+	for _, authority := range ready {
+		var w pinWitness
+		if json.Unmarshal(authority, &w) == nil && w.Inode != 0 {
+			out[w.Inode] = struct{}{}
+		}
+	}
+	return out, nil
 }
