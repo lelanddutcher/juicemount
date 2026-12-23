@@ -126,7 +126,9 @@ func TestAuditStatusSaysWhyWritesAreRefused(t *testing.T) {
 	if st := aw.status(false); st.WritesRefused || !strings.Contains(st.Problem, "not recorded") {
 		t.Fatalf("failed log without grants: %+v", st)
 	}
-	// A stale health file (the proxy stopped refreshing it).
+	// A stale health file (the proxy stopped refreshing it). The writer must
+	// be gone: it may refresh the file once more after the failed write.
+	w.Close()
 	h, _ := auditlog.ReadHealth(dir + ".health")
 	h.Healthy, h.Error, h.TS = true, "", time.Now().Add(-time.Hour).UnixMilli()
 	b, _ := json.Marshal(h)
