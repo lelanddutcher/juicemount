@@ -125,6 +125,8 @@ type movedAway struct {
 	inode    uint64
 	old, new string
 	isDir    bool
+	move     *subtreeMove // announced
+	former   []*Entry     // of standIn
 }
 
 // findMoved returns the other rows of the entries' inodes, from SQLite: the
@@ -149,7 +151,7 @@ func (s *Store) findMoved(entries []*Entry) ([]movedAway, error) {
 		}
 		for _, r := range rows {
 			if to := at[r.Inode]; to != r.Path {
-				out = append(out, movedAway{r.Inode, r.Path, to, r.IsDir})
+				out = append(out, movedAway{inode: r.Inode, old: r.Path, new: to, isDir: r.IsDir})
 			}
 		}
 	}
@@ -229,14 +231,39 @@ func decodeInodeNlink(attr []byte) uint64 {
 	return be32(attr, 47)
 }
 
-// followMovedFolders moves the rows below the folders a folder read found at a
-// new path. Only a folder whose own row the read has published moves.
+// announceMovedFolders makes requests wait for the folders a folder read found
+// at a new path, before the read publishes that path. followMovedFolders ends
+// the wait. A save below a folder stays listed. token is the read's; it does not
+// expire by what is done here.
+func (rc *RedisClient) announceMovedFolders(folders []movedAway, token *scanBaselineToken) {
+	rc.lifecycleMu.Lock()
+	defer rc.lifecycleMu.Unlock()
+	rc.store.replacementObservationMu.Lock()
+	defer rc.store.replacementObservationMu.Unlock()
+	if !rc.scanTokenValidLocked(*token) {
+		return // the read fails, and is made again
+	}
+	for i, m := range folders {
+		folders[i].move = rc.announceFolderMoveLocked(m.old, m.new, 0)
+		folders[i].former = rc.standIn(m.old, m.new, m.inode)
+	}
+	token.publication = rc.publicationGeneration
+}
+
+// followMovedFolders moves the rows below the folders. Only a folder whose own
+// row the read has published moves.
 func (rc *RedisClient) followMovedFolders(folders []movedAway) {
 	for _, m := range folders {
 		rc.lifecycleMu.Lock()
 		rc.store.replacementObservationMu.Lock()
 		if at := rc.store.LookupByPath(m.new); at != nil && at.Inode == m.inode {
-			rc.startFolderMoveLocked(m.old, m.new, 0, false)
+			if m.move == nil {
+				m.move = rc.announceFolderMoveLocked(m.old, m.new, 0)
+			}
+			rc.startFolderMoveLocked(m.move, false)
+		} else if m.move != nil {
+			rc.undoStandIn(m.old, m.new, m.former)
+			rc.store.endMove(m.move)
 		}
 		rc.store.replacementObservationMu.Unlock()
 		rc.lifecycleMu.Unlock()

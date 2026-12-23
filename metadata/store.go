@@ -317,7 +317,7 @@ type Store struct {
 	// The folder renames being applied for other clients, the requests that
 	// wait for them, and the hook fired after each (peer_move.go).
 	subtreeMoves       atomic.Pointer[[]*subtreeMove]
-	moveWaiters        atomic.Int32
+	moveWaiters        [waitKinds]atomic.Int32
 	movesMu            sync.Mutex
 	movesEnded         []endedMove
 	moveCount          uint64
@@ -2224,15 +2224,19 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		}
 	}
 	// Incoming aliases must be refused before callbacks or cache publication.
-	for _, e := range snapshots {
-		if _, held := protected.inodes[e.Inode]; held {
-			protected.paths[e.Path] = struct{}{}
-		}
-	}
+	// First, a name whose inode a save of this client holds gets another one
+	// (saved_names.go): it is no alias then.
 	selected := make(map[string]struct{}, len(batch))
 	for _, e := range snapshots {
 		if expected != nil {
-			s.yieldInode(e) // a save of this client holds it (saved_names.go)
+			s.yieldInode(e)
+		}
+		if _, held := protected.inodes[e.Inode]; held {
+			protected.paths[e.Path] = struct{}{}
+		}
+		// Nothing else would bring the row once the publication is over.
+		if _, held := protected.paths[e.Path]; held && owned != nil && !StreamPartialName(e.Name) {
+			*owned = append(*owned, e.Path)
 		}
 		selected[e.Path] = struct{}{}
 	}
@@ -2244,7 +2248,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		for _, e := range snapshots {
 			if s.ForegroundOwned(e.Path) {
 				foreground[e.Path] = struct{}{}
-				if owned != nil {
+				if _, held := protected.paths[e.Path]; owned != nil && !held {
 					*owned = append(*owned, e.Path)
 				}
 			}

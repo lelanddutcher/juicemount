@@ -329,7 +329,7 @@ func TestPeerRenameOfALargeFolderDoesNotBlockEvents(t *testing.T) {
 	// Late in the folder, so the worker has not reached it.
 	r.rc.applyEvent(MetadataEvent{Op: "delete", Path: "seq_v2/frame_09999.exr"})
 	r.rc.applyEvent(MetadataEvent{Op: "create", Path: "seq_v2/frame_10000.exr", Inode: 50000, Size: 1, Mtime: peerMtime.Unix()})
-	if waited, settled := r.s.AwaitSubtreeMove("seq_v2", time.Millisecond); !waited || settled {
+	if waited, settled := r.s.AwaitSubtreeMove("seq_v2", 0, WaitName, time.Millisecond); !waited || settled {
 		t.Errorf("a request during the rename: waited %v, settled %v, want it told to come back", waited, settled)
 	}
 	if !r.s.MovedSince(r.s.MovesEnded(), "seq_v2") || !r.s.MovedSince(r.s.MovesEnded(), "seq") || r.s.MovedSince(0, "other") {
@@ -337,7 +337,7 @@ func TestPeerRenameOfALargeFolderDoesNotBlockEvents(t *testing.T) {
 	}
 	listed := make(chan int, 1)
 	go func() { // a request that waits sees all of it
-		if _, settled := r.s.AwaitSubtreeMove("seq_v2", time.Minute); !settled {
+		if _, settled := r.s.AwaitSubtreeMove("seq_v2", 0, WaitName, time.Minute); !settled {
 			listed <- -1
 			return
 		}
@@ -401,12 +401,12 @@ func TestARequestWaitsForAQueuedFolderRename(t *testing.T) {
 	}
 	r.rename("A", "A2", 5, true)
 	r.rename("B", "B2", 6, true)
-	if waited, settled := r.s.AwaitSubtreeMove("B2", time.Minute); !waited || !settled {
+	if waited, settled := r.s.AwaitSubtreeMove("B2", 0, WaitName, time.Minute); !waited || !settled {
 		t.Errorf("waited %v, settled %v, want both", waited, settled)
 	}
 	r.want(t, "B2", "b.mov")
 	r.want(t, "B")
-	if waited, settled := r.s.AwaitSubtreeMove("B2", 0); waited || !settled {
+	if waited, settled := r.s.AwaitSubtreeMove("B2", 0, WaitName, 0); waited || !settled {
 		t.Error("a request waits for a rename that has ended")
 	}
 }
@@ -457,4 +457,85 @@ func TestSyntheticInodesAreUniqueAcrossProcesses(t *testing.T) {
 	if low > 1 {
 		t.Errorf("%d of 100000 temporary inodes are small numbers: they are counted, not random", low)
 	}
+}
+
+// Between two steps of the rename event the folder has its new name here and
+// its files do not. A listing then must know that it can be a part.
+func TestARenamedFolderIsNeverListedEmpty(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	looks := 0
+	r.s.SetOnPathInvalidated(func(string, bool) {
+		for _, dir := range []string{"Day1", "Day1_selects"} {
+			mark, there := r.s.MovesEnded(), r.s.LookupByPath(dir) != nil
+			looks++
+			if len(r.names(t, dir)) == 0 && there && !r.s.MovedSince(mark, dir) {
+				t.Errorf("%s is listed empty, and nothing says that its files are on their way", dir)
+			}
+		}
+	})
+	r.rename("Day1", "Day1_selects", 10, true)
+	if looks == 0 {
+		t.Fatal("nobody looked during the rename")
+	}
+	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+}
+
+// Requests that wait for a large folder leave slots for the others of their
+// kind, and an open file waits only for its own row.
+func TestWhoWaitsForAMovingFolder(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	r.rc.lifecycleMu.Lock()
+	m := r.rc.announceFolderMoveLocked("Day1", "Day1_selects", 0)
+	r.rc.lifecycleMu.Unlock()
+	for kind, slots := range map[WaitKind]int32{WaitName: 128, WaitRead: 128, WaitWrite: 96, WaitChange: 32} {
+		var wg sync.WaitGroup
+		for range moveWaiterMax[kind] {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				r.s.AwaitSubtreeMove("Day1", 0, kind, time.Minute)
+			}()
+		}
+		for r.s.moveWaiters[kind].Load() < moveWaiterMax[kind] {
+			time.Sleep(time.Millisecond)
+		}
+		if moveWaiterMax[kind] > slots/4 {
+			t.Errorf("kind %d: %d of %d slots can wait", kind, moveWaiterMax[kind], slots)
+		}
+		if _, settled := r.s.AwaitSubtreeMove("Day1", 0, kind, time.Minute); settled {
+			t.Errorf("kind %d: one more request than allowed did not come back", kind)
+		}
+		defer wg.Wait()
+	}
+	for kind := range waitKinds { // the others have their own share
+		r.s.moveWaiters[kind].Add(-1)
+		defer r.s.moveWaiters[kind].Add(1)
+	}
+	moved := make(chan bool, 1)
+	go func() {
+		_, settled := r.s.AwaitSubtreeMove("Day1/clip1.mov", 11, WaitRead, time.Minute)
+		moved <- settled
+	}()
+	select {
+	case <-moved:
+		t.Error("a READ went on before the file had its new name")
+	case <-time.After(3 * movedFilePoll):
+	}
+	if _, err := r.s.moveSubtreeChunk(m, nil); err != nil {
+		t.Fatal(err)
+	}
+	select { // the move has not ended
+	case settled := <-moved:
+		if !settled {
+			t.Error("a READ of a file that has moved was told to come back")
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("a READ of a file that has moved still waits")
+	}
+	if waited, _ := r.s.AwaitSubtreeMove("Day1_selects", 0, WaitName, 0); !waited {
+		t.Error("a listing did not wait for the rest of the folder")
+	}
+	r.s.endMove(m)
 }

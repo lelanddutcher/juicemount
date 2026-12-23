@@ -2521,6 +2521,33 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 
 // FromHandle resolves an NFS file handle back to a filesystem and path.
 func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []string, error) {
+	return h.fromHandle(handle, metadata.WaitName)
+}
+
+// ForRequest implements internal/nfs.RequestHandler: how many requests may wait
+// for a folder rename depends on the slots they hold.
+func (h *JuiceMountHandler) ForRequest(kind nfslib.RequestKind) nfslib.Handler {
+	switch kind {
+	case nfslib.RequestRead:
+		return requestHandler{h, metadata.WaitRead}
+	case nfslib.RequestWrite:
+		return requestHandler{h, metadata.WaitWrite}
+	case nfslib.RequestChange:
+		return requestHandler{h, metadata.WaitChange}
+	}
+	return h
+}
+
+type requestHandler struct {
+	*JuiceMountHandler
+	kind metadata.WaitKind
+}
+
+func (h requestHandler) FromHandle(handle []byte) (billy.Filesystem, []string, error) {
+	return h.fromHandle(handle, h.kind)
+}
+
+func (h *JuiceMountHandler) fromHandle(handle []byte, kind metadata.WaitKind) (billy.Filesystem, []string, error) {
 	inode, err := h.export.inode(handle)
 	if err != nil {
 		return nil, nil, err
@@ -2555,8 +2582,13 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 	// Look up by inode
 	e := h.store.LookupByInode(inode)
 	if e != nil {
-		// A teammate's rename of a folder above it is being applied.
-		waited, settled := awaitSubtreeMove(h.store, e.Path, subtreeMoveWait)
+		// A teammate's rename of a folder above it is being applied. An open
+		// file goes on as soon as its own row has moved.
+		file := inode
+		if e.IsDir {
+			file = 0
+		}
+		waited, settled := awaitSubtreeMove(h.store, e.Path, file, kind, subtreeMoveWait)
 		if !settled {
 			return nil, nil, errFolderMoving
 		}
@@ -3470,7 +3502,7 @@ func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 		if dir == "" || dir == "." || !movedSince(store, mark, dir) {
 			return infos, err
 		}
-		if _, settled := awaitSubtreeMove(store, dir, subtreeMoveWait); !settled {
+		if _, settled := awaitSubtreeMove(store, dir, 0, metadata.WaitName, subtreeMoveWait); !settled {
 			break
 		}
 	}

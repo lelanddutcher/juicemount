@@ -1184,6 +1184,9 @@ func (c *inodeCoalescer) flush() {
 		if err := c.rc.keyspaceReconcileDirWithBackend(inode, c.backendGeneration); err != nil {
 			jmlog.Warn("metadata keyspace push: reconcileDir failed",
 				"inode", inode, "error", err.Error())
+			if errors.Is(err, ErrBackendUnqualified) {
+				c.rc.deferOwnedDir(inode) // nothing else asks for this folder again
+			}
 		}
 	}
 }
@@ -1673,13 +1676,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 	folders := rc.traceFormerNames(toUpsert, attrByInode, links)
 	defer rc.followMovedFolders(folders)
 	if len(folders) > 0 && (!strict || still[0]()) {
-		rc.lifecycleMu.Lock()
-		rc.store.replacementObservationMu.Lock()
-		for _, m := range folders {
-			rc.standIn(m.old, m.new, m.inode) // a save below it stays listed
-		}
-		rc.store.replacementObservationMu.Unlock()
-		rc.lifecycleMu.Unlock()
+		rc.announceMovedFolders(folders, &token)
 		if strict {
 			before = rc.folderState(storeParent)
 		}
@@ -1775,13 +1772,15 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		// refreshed below, and the folder is read again after the owner has
 		// published (owned_deferral.go). The failure path would mark push
 		// DEGRADED and record baseline debt (review H1 of #100).
-		rc.deferOwnedDir(dirInode)
+		rc.deferOwnedDirAgain(dirInode)
 		first := ""
 		if len(owned) > 0 {
 			first = owned[0]
 		}
 		jmlog.Info("metadata keyspace push: reconcileDir deferred children owned by a local mutation",
 			"parent", parentPath, "owned", len(owned), "prune_spared", ownedSpared, "first", first)
+	} else {
+		rc.ownedDeferrals.clearAgain(dirInode)
 	}
 
 	// The directory-key notification itself is authoritative evidence that this

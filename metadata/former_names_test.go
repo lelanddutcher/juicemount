@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -299,4 +301,69 @@ func TestAFolderARequestWaitsForIsReadAtOnce(t *testing.T) {
 		t.Errorf("read again at once: %v", got)
 	case <-time.After(100 * time.Millisecond):
 	}
+}
+
+// A plain client's folder rename arrives as a folder read, which gives the
+// folder its new name before its files. A listing in between must know that.
+func TestARenamedFolderIsNeverListedEmptyAfterAFolderRead(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	volumeAfterRename(r)
+	looks := 0
+	look := requeueFunc(func(uint64) {
+		mark, there := r.s.MovesEnded(), r.s.LookupByPath("Day1_selects") != nil
+		looks++
+		if len(r.names(t, "Day1_selects")) == 0 && there && !r.s.MovedSince(mark, "Day1_selects") {
+			t.Error("the renamed folder is listed empty, and nothing says that its files are on their way")
+		}
+	})
+	r.rc.keyspaceRequeue.Store(&look)
+	r.read(t, 1)
+	if looks == 0 {
+		t.Fatal("nobody looked during the read")
+	}
+	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+	if r.s.subtreeMoves.Load() != nil {
+		t.Error("requests still wait for a folder that has moved")
+	}
+}
+
+// The mirror refuses the renamed folder's new row, as in a moment without a
+// connection. A save that waits below it must not cost the folder its rows.
+func TestAFolderReadThatFailsAfterTheStandIn(t *testing.T) {
+	fastRetries(t)
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	for _, p := range []string{"Day1/clip1.mov", "Day1/sub/clip3.mov"} {
+		mine := MakeEntry(p, false, 4242, time.Now(), r.s.LookupByPath(p).Inode)
+		mine.LocalOnly = true
+		r.put(t, mine)
+	}
+	pending := atomic.Bool{}
+	pending.Store(true)
+	r.rc.SetSpoolGuard(func(p string) bool {
+		return pending.Load() && strings.Contains(p, "/clip") && !strings.Contains(p, "clip2")
+	})
+	volumeAfterRename(r)
+	if _, err := r.s.db.Exec(`CREATE TRIGGER refuse BEFORE INSERT ON entries WHEN NEW.path='Day1_selects' BEGIN SELECT RAISE(ABORT,'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.rc.reconcileDir(1); err == nil {
+		t.Fatal("the read did not fail")
+	}
+	if r.s.subtreeMoves.Load() != nil {
+		t.Error("requests wait for a rename that is not applied")
+	}
+	r.want(t, "Day1", "clip1.mov", "clip2.mov", "sub")
+	r.wantHandle(t, 10, "Day1", 0)
+	r.wantHandle(t, 13, "Day1/sub", 0)
+	time.Sleep(5 * attrRetryBase) // the cleanup looks for leftovers
+	r.want(t, "Day1", "clip1.mov", "clip2.mov", "sub")
+	if _, err := r.s.db.Exec(`DROP TRIGGER refuse`); err != nil {
+		t.Fatal(err)
+	}
+	r.read(t, 1, 10, 13)
+	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+	r.want(t, "Day1", "clip1.mov", "sub")
+	r.want(t, "Day1/sub", "clip3.mov")
 }

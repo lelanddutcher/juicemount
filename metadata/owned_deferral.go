@@ -31,6 +31,7 @@ type ownedDeferralQueue struct {
 	files map[uint64]struct{}
 	armed bool
 	races map[uint64]int // consecutive publication-race requeues per folder
+	again map[uint64]int // consecutive reads per folder that met an owned row
 }
 
 // publicationRaceBudget bounds the consecutive folder re-reads after a
@@ -93,6 +94,34 @@ var ownedDeferralsArmed func() // test hook: called when the timer is armed
 // deferOwnedDir re-reads folder inode after attrRetryBase.
 func (rc *RedisClient) deferOwnedDir(inode uint64) {
 	rc.ownedDeferrals.add(rc, inode, true)
+}
+
+// ownedQuickReads is how often a folder is read again after attrRetryBase. An
+// upload can hold a name for as long as nobody knows how it ended; the pause
+// grows to 16 times that then.
+const ownedQuickReads = 10
+
+// deferOwnedDirAgain is deferOwnedDir for a folder read that met an owned row.
+func (rc *RedisClient) deferOwnedDirAgain(inode uint64) {
+	q := &rc.ownedDeferrals
+	q.mu.Lock()
+	if q.again == nil {
+		q.again = make(map[uint64]int)
+	}
+	q.again[inode]++
+	more := q.again[inode] - ownedQuickReads
+	q.mu.Unlock()
+	if more > 0 {
+		time.AfterFunc(attrRetryBase<<min(more, 4), func() { rc.deferOwnedDir(inode) })
+		return
+	}
+	rc.deferOwnedDir(inode)
+}
+
+func (q *ownedDeferralQueue) clearAgain(dirInode uint64) {
+	q.mu.Lock()
+	delete(q.again, dirInode)
+	q.mu.Unlock()
 }
 
 // deferOwnedFile re-reads file inode's attributes after attrRetryBase. Without

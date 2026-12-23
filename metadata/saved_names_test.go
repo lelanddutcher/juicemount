@@ -40,6 +40,71 @@ func fastRetries(t *testing.T) {
 	t.Cleanup(func() { attrRetryBase = old })
 }
 
+// The upload of a save over a file is in its last step when a teammate's rename
+// of the folder arrives, or when the renamed folder is read. Until the step is
+// over, what the volume says of the held names waits, and is asked for again.
+func TestAFolderRenameDuringAnUploadsLastStep(t *testing.T) {
+	for _, before := range []string{"rename", "folder read"} {
+		t.Run("ends its wait before the "+before, func(t *testing.T) {
+			fastRetries(t)
+			s, sp := openStoreWithSpool(t)
+			r := newPeerRig(t, s)
+			day1(t, r)
+			mine := MakeEntry("Day1/clip1.mov", false, 4242, time.Now(), 11)
+			mine.LocalOnly = before != "rename"
+			r.put(t, mine)
+			id, err := sp.Insert("Day1/clip1.mov", "/spool/files/clip1.mov")
+			if err == nil {
+				err = sp.MarkReady(id, 4242, nil)
+			}
+			if err == nil {
+				_, err = sp.MarkDraining(id)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			pending := before != "rename"
+			r.rc.SetSpoolGuard(func(p string) bool { return pending && p == "Day1/clip1.mov" })
+			hold := func() {
+				pending = false
+				if err := sp.HoldDrainCompletion(DrainCommitItem{SpoolID: id, NFSPath: "Day1/clip1.mov", SpoolFile: "/spool/files/clip1.mov", Size: 4242}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			volumeAfterRename(r)
+			if before == "rename" {
+				hold()
+			}
+			r.rename("Day1", "Day1_selects", 10, true)
+			if before != "rename" {
+				hold()
+			}
+			r.list(1, "Day1", 20, true, 0)
+			r.list(20, "clip1.mov", 21, false, 4242)
+			r.read(t, 10)
+			if before != "rename" {
+				r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+				r.wantHandle(t, 11, "Day1/clip1.mov", 4242)
+			}
+			r.read(t, 1)
+			if _, err := s.DB().Exec(`DELETE FROM spool_completion_holds`); err != nil {
+				t.Fatal(err)
+			}
+			for end := time.Now().Add(5 * time.Second); !r.wasRequeued(1); time.Sleep(time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatal("a folder read that left a held name out is not repeated")
+				}
+			}
+			r.read(t, 1, 20, 10)
+			r.want(t, "Day1", "clip1.mov")
+			r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+			if e := s.LookupByPath("Day1/clip1.mov"); e == nil || e.Inode != 21 {
+				t.Errorf("the uploaded save is %+v, want the volume's file", e)
+			}
+		})
+	}
+}
+
 // This client saved over Day1/clip1.mov and the save waits for its upload. A
 // teammate renames the folder. The save stays listed with its own size, the
 // application's handle reads the save, and the renamed folder is whole.
@@ -54,6 +119,12 @@ func TestAWaitingSaveSurvivesATeammatesFolderRename(t *testing.T) {
 		r.rc.SetSpoolGuard(func(p string) bool { return pending && p == "Day1/clip1.mov" })
 		volumeAfterRename(r)
 		r.rename("Day1", "Day1_selects", 10, true)
+		if localOnly { // a listing that waits for the rename has the former version
+			if _, settled := r.s.AwaitSubtreeMove("Day1_selects", 0, WaitName, time.Minute); !settled {
+				t.Fatal("the rename did not end")
+			}
+			r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+		}
 		for range 3 { // the reads the move asked for, and later ones
 			r.read(t, 10, 13, 1)
 			r.want(t, ".", "Day1", "Day10.mov", "Day1_selects")

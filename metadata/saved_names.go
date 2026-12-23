@@ -156,13 +156,14 @@ type leftoverMove struct {
 
 // standIn runs before the folder old gets its new name here. It keeps a folder
 // at old, and below it, for every save and running operation of this client, so
-// that these are listed at every moment. The real folders go to the new name.
+// that these are listed at every moment. The real folders go to the new name;
+// it returns their former rows, old among them if it needs a stand-in.
 // The caller holds lifecycleMu and replacementObservationMu.
-func (rc *RedisClient) standIn(old, new string, inode uint64) bool {
+func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) {
 	rows, err := scanEntries(rc.store.db.Query(`SELECT `+serveColumns+` FROM entries
  WHERE path>? AND path<? AND local_only=1`, old+"/", old+"0"))
 	if err != nil {
-		return false // keepFoldersOf does it once the rows have moved
+		return nil // keepFoldersOf does it once the rows have moved
 	}
 	want := make(map[string]struct{})
 	var saves []string
@@ -191,7 +192,7 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) bool {
 		if err := rc.store.Insert(e); err != nil {
 			break
 		}
-		made = append(made, d)
+		made, former = append(made, d), append(former, at.snapshot())
 		if d != old { // second: a name that loses its inode is dropped
 			n := MakeEntry(new+d[len(old):], true, at.Size, at.Mtime, at.Inode)
 			n.Mode = at.Mode
@@ -204,7 +205,38 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) bool {
 		rc.publicationGeneration++
 		rc.keepLeftover(leftoverMove{Old: old, Inode: inode, StandIns: made, saves: saves})
 	}
-	return slices.Contains(made, old)
+	return former
+}
+
+// undoStandIn puts the folders back that standIn moved to the new name, whose
+// own row did not get there: the next folder read finds them at old again. The
+// caller holds lifecycleMu and replacementObservationMu.
+func (rc *RedisClient) undoStandIn(old, new string, former []*Entry) {
+	if len(former) == 0 {
+		return
+	}
+	for _, was := range former {
+		if at := rc.store.LookupByPath(was.Path); at == nil || !at.LocalOnly || !syntheticInode(at.Inode) {
+			continue
+		}
+		if was.Path != old {
+			p := new + was.Path[len(old):]
+			rc.store.DeleteFromCache(p)
+			_ = rc.store.Delete(p)
+		}
+		e := MakeEntry(was.Path, true, was.Size, was.Mtime, was.Inode)
+		e.Mode = was.Mode
+		if err := rc.store.Insert(e); err != nil {
+			jmlog.Warn("folder rename: the folder's row is not back", "old", was.Path, "error", err.Error())
+			return // its leftover stays recorded
+		}
+	}
+	rc.publicationGeneration++
+	l := &rc.leftovers
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.list = slices.DeleteFunc(l.list, func(m leftoverMove) bool { return m.Old == old })
+	rc.saveLeftoversLocked()
 }
 
 const metaKeyLeftoverMoves = "peer_move_leftovers"
@@ -214,6 +246,7 @@ type leftoverMoves struct {
 	list   []leftoverMove
 	loaded bool
 	armed  bool
+	asked  sync.Map // stand-in -> what it held when the volume was last asked
 }
 
 func (rc *RedisClient) keepLeftover(m leftoverMove) {
@@ -374,6 +407,11 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 	if err != nil {
 		return false
 	}
+	// A save whose upload failed can stay for days. While nothing changes here
+	// there is no news to ask the volume for.
+	if last, ok := rc.leftovers.asked.Load(dir); ok && last == asked.mark && slices.Contains(slices.Collect(maps.Values(asked.work)), true) {
+		return false
+	}
 	// The upload made the folder on the volume again: then it stays.
 	inode, err := rc.childInode(path.Dir(dir), path.Base(dir))
 	if err != nil {
@@ -426,6 +464,7 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 				_ = rc.store.DeletePathsConditional([]*Entry{e}) // else the next try
 			}
 		}
+		rc.leftovers.asked.Store(dir, now.mark)
 		return false
 	}
 	// Refused if this client has begun something here since the look above.
@@ -435,6 +474,7 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 		}
 		return false
 	}
+	rc.leftovers.asked.Delete(dir)
 	rc.publicationGeneration++
 	rc.store.NotifyPathInvalidated(dir, true)
 	rc.store.NoteDirectoryChanged(path.Dir(dir))
@@ -488,4 +528,38 @@ func (rc *RedisClient) childInode(dir, name string) (uint64, error) {
 		return 0, ErrMirrorConflict
 	}
 	return inode, nil
+}
+
+// foldersOfFormerVersions returns the moved folders that miss a file: a save of
+// this client over it stays at the old path, and only the volume knows what the
+// former version is.
+func (rc *RedisClient) foldersOfFormerVersions(m *subtreeMove) []uint64 {
+	var folders []uint64
+	for p := range m.saves {
+		e := rc.store.LookupByPath(p)
+		if e == nil || !rc.store.SavedOver(e.Inode, p) {
+			continue
+		}
+		at := rc.store.LookupByPath(m.new + path.Dir(p)[len(m.old):])
+		if at != nil && at.IsDir && !syntheticInode(at.Inode) && !slices.Contains(folders, at.Inode) {
+			folders = append(folders, at.Inode)
+		}
+	}
+	return folders
+}
+
+// endMoveAfterReading ends the move once the folders list the former versions.
+// Requests for them wait until then.
+func (rc *RedisClient) endMoveAfterReading(m *subtreeMove, folders []uint64) {
+	defer rc.background.Done()
+	for _, inode := range folders {
+		if err := rc.reconcileDir(inode); err != nil {
+			jmlog.Info("folder rename by another client: a former version is not listed yet",
+				"folder", m.new, "error", err.Error())
+			rc.requeueDir(inode)
+		}
+	}
+	rc.lifecycleMu.Lock()
+	rc.store.endMove(m)
+	rc.lifecycleMu.Unlock()
 }
