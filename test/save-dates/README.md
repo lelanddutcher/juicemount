@@ -18,7 +18,7 @@ Exit 1 means that a date moved.
 | `last_date_is_the_apps` | the last date is the one the program set (`cp -p`, `ditto`) | all |
 | `server_has_it`, `second_client_same` | the server's file and the second client have the same nanoseconds at the end | all |
 | `second_client_one_date` | the second client saw no other date on the way | no limit: an in-place save is several writes, and a renamed save is listed there before its upload |
-| `same_after_rename` | the date after a rename (half of the files) | half |
+| `same_after_rename`, `same_after_rename_on_second` | the date after a rename (half of the files), here and on the second client | half |
 | `peer_save_moves_it` | another client's save, dated 1 ns earlier, moves the date (the other half) | half |
 | `waiting_same`, `uploaded_same` | the dates after a normal quit and a new start | all |
 
