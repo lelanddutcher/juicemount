@@ -163,7 +163,8 @@ services:
 
   # ── MinIO: S3 object store for chunks ────────────────────────────
   # Bucket versioning is OFF here and switched on by JM_OBJ_VERSIONING=on
-  # (minio-keys, below; juicemount-setup sets it for a new install).
+  # (minio-keys, below; juicemount-setup sets it for a new install and with
+  # --upgrade).
   # Versioning cannot be turned off once on (only suspended), and juicefs gc
   # deletes without a version id, so every deleted or compacted object
   # stays on disk as a noncurrent version until the expiry rule minio-keys
@@ -214,7 +215,8 @@ services:
   # by every client. Each juicefs client brings its own key in its
   # environment instead (MINIO_ACCESS_KEY / MINIO_SECRET_KEY, which stock
   # juicefs reads when `setting` has none):
-  #   jm-client  Get/Put/List, no delete   Macs (via enrollment), farm, webdav
+  #   jm-client  reads; writes blocks only  Macs (via enrollment), farm, webdav
+  #              (<volume>/chunks/, not the metadata dumps); no delete
   #   jm-gc      adds DeleteObject          the bg mount and Manager gc/compact
   # Idempotent; runs at every `up`. Secrets reach mc via env and stdin only.
   minio-keys:
@@ -241,9 +243,9 @@ services:
       JM_OBJ_PER_MAC_SERVER: "${JM_OBJ_PER_MAC_SERVER:-0}"
       JM_OBJ_KEYADMIN_ACCESS_KEY: "${JM_OBJ_KEYADMIN_ACCESS_KEY:-jm-keyadmin}"
       JM_OBJ_KEYADMIN_SECRET_KEY: "${JM_OBJ_KEYADMIN_SECRET_KEY:-}"
-      # Bucket versioning with noncurrent-version expiry (on in a new
-      # juicemount-setup install; off here keeps an existing stack as it
-      # is). The zpool bucket exists by now: this script creates it
+      # Bucket versioning with noncurrent-version expiry (on in a
+      # juicemount-setup install, new or upgraded; off here keeps a stack
+      # run by hand as it is). The zpool bucket exists by now: this script creates it
       # (mb --ignore-existing) before any other step. Expiry = juicefs
       # trash-days 7 + 1, integer 1-3650. A failure is logged and does not
       # fail this service. server/COMPOSE-ROLLOUT.md, "Bucket versioning".

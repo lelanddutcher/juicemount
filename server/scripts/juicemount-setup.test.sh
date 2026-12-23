@@ -820,6 +820,39 @@ grep -q -- "$WORK/src-import:/sources/src-import:ro" "$D/compose/docker-compose.
 grep -q -- "-f $D/compose/overlays/docker-compose.link.yml up -d" "$FAKE_LOG" || fail "overlay applied during upgrade"
 ok "happy-path --upgrade updates atomically, preserves secrets, redis.acl, COMPOSE_PROFILES, TZ, and imports"
 
+# 23b. Bucket versions on --upgrade: turned on where .env says nothing and the
+#      disk has room, with the cost in the plan; an explicit choice stays.
+fake_df() { printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "x 1000000000 %s %s 1%% /"\n' "$1" "$2" > "$WORK/dfbin"; chmod +x "$WORK/dfbin"; cp "$WORK/dfbin" "$PLAIN/df"; }
+real_df="$(readlink "$PLAIN/df" 2>/dev/null || true)"; rm -f "$PLAIN/df"
+upgrade_versions() { # .env line or "" -> runs the upgrade
+  setup_v999
+  sed -i '/^JM_OBJ_VERSIONING=/d' "$D/compose/.env"
+  [ -z "$1" ] || printf '%s\n' "$1" >> "$D/compose/.env"
+  write_release e b 9.9.10
+  sed -i "s/sha256:$(hex64 a)/sha256:$(hex64 e)/" "$FAKE_DIR/release-manifest.json"
+  (cd "$FAKE_DIR" && sha256sum release-manifest.json server-images.env > SHA256SUMS)
+  shift
+  FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$NEW_ACL" run_plain --upgrade --yes --dir "$D" --release v9.9.10 "$@"
+  [ "$rc" = 0 ] || fail "upgrade with a versioning choice (rc=$rc)"
+}
+fake_df 500000000 500000000
+upgrade_versions ""
+[ "$(grep -c '^JM_OBJ_VERSIONING=on$' "$D/compose/.env")" = 1 ] && grep -q 'Versions:  turned on now' "$WORK/err" &&
+  grep -q 'as much as is deleted in 8 days' "$WORK/err" && grep -q 'Free now: 476 GB (50 %)' "$WORK/err" || fail "--upgrade turns bucket versions on and says what they cost"
+upgrade_versions "JM_OBJ_VERSIONING="
+[ "$(grep -c '^JM_OBJ_VERSIONING=on$' "$D/compose/.env")" = 1 ] || fail "an empty value counts as no choice"
+upgrade_versions "" --dry-run
+! grep -q '^JM_OBJ_VERSIONING=' "$D/compose/.env" && grep -q 'Versions:  turned on now' "$WORK/err" || fail "--dry-run shows the plan and writes nothing"
+upgrade_versions "JM_OBJ_VERSIONING=off"
+[ "$(envval "$D/compose/.env" JM_OBJ_VERSIONING)" = off ] && grep -q 'Versions:  off (kept as it is)' "$WORK/err" || fail "an explicit off stays off"
+upgrade_versions "JM_OBJ_VERSIONING=on"
+[ "$(envval "$D/compose/.env" JM_OBJ_VERSIONING)" = on ] && grep -q 'Versions:  on (kept as it is)' "$WORK/err" || fail "on stays on"
+fake_df 900000000 100000000
+upgrade_versions ""
+! grep -q '^JM_OBJ_VERSIONING=' "$D/compose/.env" && grep -q 'stay off: only 10 % of the disk is free (95 GB)' "$WORK/err" || fail "a nearly full disk keeps versions off"
+rm -f "$PLAIN/df"; [ -z "$real_df" ] || ln -s "$real_df" "$PLAIN/df"
+ok "--upgrade turns bucket versions on with the cost in the plan; an explicit choice or a nearly full disk keeps them off"
+
 # 24. Auto-rollback on up -d failure and health-check failure when jm-compose EXISTED pre-upgrade.
 setup_v999
 write_release e b 9.9.10

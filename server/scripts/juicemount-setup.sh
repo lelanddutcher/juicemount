@@ -73,8 +73,9 @@ SECRETS=(
 # new install starts with them on, so every approved Mac gets its own object
 # key and a revoke removes it. These lines go only into a new install's .env;
 # an existing install keeps what its .env says (no line = off), and
-# check_env does not require them. JM_OBJ_VERSIONING=on is the same kind of
-# new-install default: zpool bucket versioning with an 8-day noncurrent expiry.
+# check_env does not require them. JM_OBJ_VERSIONING=on is a new-install
+# default too: zpool bucket versioning with an 8-day noncurrent expiry. An
+# --upgrade turns it on where .env says nothing (plan_versioning).
 NEW_SECRETS=(JM_OBJ_KEYADMIN_SECRET_KEY:20)
 NEW_SETTINGS=(JM_OBJ_PER_MAC_SERVER=1 JM_OBJ_PER_MAC=1 COMPOSE_PROFILES=per-mac JM_OBJ_VERSIONING=on)
 DIGESTS=(JM_MANAGER_DIGEST JM_FARM_DIGEST JM_FARM_RENDER_DIGEST JM_RESPPROXY_DIGEST)
@@ -1034,6 +1035,38 @@ semver_lt() { # a b -> 0 if a < b, 1 otherwise (non-semver returns 1)
   return 1
 }
 
+# Bucket versions for an existing install: the way back when a client writes
+# wrong data over a stored block. --upgrade turns them on when .env says
+# nothing about them, and says what they cost. An explicit off stays off, and
+# so does a nearly full disk: deleted data would keep its space for 8 more days.
+VERSIONING_MIN_FREE_PCT=15
+VERSIONING_ADD=0
+plan_versioning() { # env path; sets VERSIONING_ADD, prints the plan line
+  local cur size avail pct
+  cur="$(env_get "$1" JM_OBJ_VERSIONING)"
+  case "$cur" in
+    on) say "  Versions:  on (kept as it is)"; return 0 ;;
+    ?*) say "  Versions:  $cur (kept as it is). An overwritten block cannot be brought back."; return 0 ;;
+  esac
+  read -r size avail < <(df -Pk "$ROOT/bucket" 2>/dev/null | awk 'NR == 2 { printf "%.0f %.0f\n", $3 + $4, $4 }') || true
+  if ! [[ "${size:-}" =~ ^[1-9][0-9]*$ && "${avail:-}" =~ ^[0-9]+$ ]]; then
+    say "  Versions:  stay off: could not read the free space of $ROOT/bucket."
+    return 0
+  fi
+  pct=$((avail * 100 / size))
+  if [ "$pct" -lt "$VERSIONING_MIN_FREE_PCT" ]; then
+    say "  Versions:  stay off: only $pct % of the disk is free ($((avail / 1048576)) GB). Free some space, set JM_OBJ_VERSIONING=on in $CDIR/.env and run $CDIR/jm-compose up -d."
+    return 0
+  fi
+  VERSIONING_ADD=1
+  say "  Versions:  turned on now. The storage keeps the old content of a deleted or"
+  say "             overwritten block for 8 days, so that it can be brought back."
+  say "             This needs more disk: as much as is deleted in 8 days. The space of a"
+  say "             deleted file comes back 8 days later than before (trash first, then these"
+  say "             8 days). Free now: $((avail / 1048576)) GB ($pct %). Not wanted: stop here, add"
+  say "             JM_OBJ_VERSIONING=off to $CDIR/.env and run this command again."
+}
+
 on_upgrade_signal() {
   trap - INT TERM HUP
   if [ "${UPGRADE_MUTATED:-0}" = "1" ]; then
@@ -1123,6 +1156,7 @@ upgrade_install() {
   say "  Release:   ${cur_rel:-unknown} -> $RELEASE_NAME (commit $COMMIT)"
   [ -z "$OVERRIDE" ] || say "  Override:  $OVERRIDE"
   say "  Manager:   http://$HOST:30190"
+  plan_versioning "$CDIR/.env"
   say ""
   [ "$DRY" = 0 ] || { say "Dry run: every check passed; nothing was changed."; exit 0; }
   confirm
@@ -1194,6 +1228,9 @@ upgrade_install() {
   jm_update_env_key_atomic "$CDIR/.env" JM_SETUP_COMMIT "$COMMIT" || { rollback_upgrade || true; return 1; }
   jm_update_env_key_atomic "$CDIR/.env" JM_SETUP_OPTIONS "$sig" || { rollback_upgrade || true; return 1; }
   jm_update_env_key_atomic "$CDIR/.env" JM_SETUP_COMPOSE_VERSION "$(compose_version)" || { rollback_upgrade || true; return 1; }
+  if [ "$VERSIONING_ADD" = 1 ]; then
+    jm_update_env_key_atomic "$CDIR/.env" JM_OBJ_VERSIONING on || { rollback_upgrade || true; return 1; }
+  fi
   local k v
   for k in "${DIGESTS[@]}"; do
     v="DIG_$k"
