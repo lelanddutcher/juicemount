@@ -2138,6 +2138,9 @@ func (d *Drainer) failPermanent(row *metadata.SpoolRow, reason string) {
 	// metadata write lock as the exact draining-row CAS.
 	d.metrics.DrainsFailed.Add(1)
 	if isConflictCopyFailure(reason) {
+		if d.ns != nil {
+			d.ns.clearWriteSize(row.NFSPath) // the name now belongs to the other file
+		}
 		if failed, err := d.spool.Meta().Get(row.ID); err == nil {
 			// Hash and SQL qualification happen after FailClaimedDrain releases
 			// its write lock. A failed proof leaves the normal EIO fault in place.
