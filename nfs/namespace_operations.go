@@ -155,6 +155,7 @@ func (r *readAdmission) finishBytes(p []byte, n *int, err *error) {
 type namespaceOperation struct {
 	owner    *namespaceCoordinator
 	mutated  bool
+	cut      bool // a truncate changed the file; stays set when the change is settled
 	poison   bool
 	failed   bool // guarded by owner.mu
 	settling bool // guarded by owner.mu; a settle loop works on the names

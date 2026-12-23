@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,6 +106,10 @@ type MetadataEvent struct {
 
 	// For rename operations
 	OldPath string `json:"old_path,omitempty"`
+
+	// Origin is the id of the client that made the change (RedisClient.origin).
+	// Clients before it leave it empty: their events count as another client's.
+	Origin string `json:"origin,omitempty"`
 }
 
 // RedisClient manages Redis connections for metadata sync.
@@ -112,6 +117,8 @@ type MetadataEvent struct {
 //  1. SUBSCRIBE: event-driven, <100ms propagation for real-time changes
 //  2. Batch reconciliation: periodic full tree pull, catches anything SUBSCRIBE missed
 type RedisClient struct {
+	origin string // random; in each event this client publishes
+
 	cacheCandidateMu   sync.RWMutex
 	cacheCandidateSink cacheCandidateSink
 	// rdb is an atomic.Pointer because Reconnect() swaps the underlying
@@ -716,8 +723,8 @@ func (rc *RedisClient) keepsRow(p string) bool {
 
 // subscriptionEventIsEcho reports that a create/update event very likely
 // carries this client's own write back: the test the attr push uses
-// (keyspace_attr.go reconcileFileAttrs), because juicemount:metadata has no
-// origin field. A path with a pending local write is ours until the drain
+// (keyspace_attr.go reconcileFileAttrs). applyOwnEcho takes the echoes that
+// name this client; this covers one without a sender. A path with a pending local write is ours until the drain
 // publishes; a drain's echo arrives after the row already holds the size and
 // mtime the drain published. The event's mtime has whole seconds, so a peer's
 // same-size save within the same second as the row also looks like an echo;
@@ -906,6 +913,7 @@ func NewRedisClient(redisURL string, store *Store) (*RedisClient, error) {
 	}
 
 	rc := &RedisClient{
+		origin:            rand.Text(),
 		redisURL:          redisURL,
 		store:             store,
 		reconcileInterval: DefaultReconcileInterval,
@@ -950,6 +958,7 @@ func NewRedisClientDeferred(redisURL string, store *Store) (*RedisClient, error)
 	rdb := redis.NewClient(opts)
 	instrumentRedis(rdb) // count metadata round trips — see redishook.go
 	rc := &RedisClient{
+		origin:            rand.Text(),
 		redisURL:          redisURL,
 		store:             store,
 		reconcileInterval: DefaultReconcileInterval,
@@ -1747,6 +1756,7 @@ func (rc *RedisClient) waitSubscribeReady(ctx context.Context) error {
 
 // PublishEvent sends a metadata event to all subscribed clients.
 func (rc *RedisClient) PublishEvent(ctx context.Context, evt MetadataEvent) error {
+	evt.Origin = rc.origin
 	data, err := json.Marshal(evt)
 	if err != nil {
 		return err
@@ -1755,7 +1765,7 @@ func (rc *RedisClient) PublishEvent(ctx context.Context, evt MetadataEvent) erro
 		return err
 	}
 	// Validity denominator for KeyspaceStatus: our own writes are replayed back
-	// to us (the publisher carries no origin field), so "published N, received
+	// to us (and counted, see applyOwnEcho), so "published N, received
 	// zero" is a genuine push failure rather than an absence of traffic.
 	noteKeyspacePublished()
 	return nil
@@ -1884,6 +1894,53 @@ func (rc *RedisClient) applyEvent(evt MetadataEvent) {
 	rc.applyEventFromSubscription(evt, generation)
 }
 
+// applyOwnEcho takes this client's own change, which Redis sends back to it.
+// The operation changed the mirror before it published, so the event has
+// nothing new, and it can be late: the name may hold a newer save by now. A
+// delete applied then took that save's row away. Its upload could not be
+// recorded, or the next save took the name for a new one and became a conflict
+// copy of its own file.
+//
+// So an own event never writes what it says into a row. But it shows when a
+// row is wrong: another client's older event can arrive between the operation
+// and its echo, and overwrite the row. If the row is not what the event says,
+// the volume is read again, which is right for a newer save as well.
+func (rc *RedisClient) applyOwnEcho(evt MetadataEvent) {
+	made, gone := evt.Path, ""
+	switch evt.Op {
+	case "delete":
+		made, gone = "", evt.Path
+	case "rename":
+		gone = evt.OldPath
+	}
+	if made != "" {
+		rc.store.NoteDirectoryChanged(path.Dir(made))
+		if e := rc.store.LookupByPath(made); rc.keepsRow(made) {
+			// The volume does not have it yet.
+		} else if e == nil || e.Inode != evt.Inode {
+			rc.deferOwnedPath(made)
+		} else if e.Mode.IsRegular() && e.Size != evt.Size {
+			// Often our own next WRITE. Only the file is read, not its folder.
+			rc.deferOwnedFile(e.Inode)
+		}
+	}
+	if gone == "" {
+		return
+	}
+	rc.store.NoteDirectoryChanged(path.Dir(gone))
+	e := rc.store.LookupByPath(gone)
+	if e == nil || rc.keepsRow(gone) {
+		return
+	}
+	// Our deleted file has no business at its name: its row goes at once, also
+	// when no push session is there to read the folder. (A renamed one can be
+	// back: we renamed it back.)
+	if evt.Op == "delete" && e.Inode == evt.Inode && !rc.store.ForegroundOwned(gone) {
+		_, _ = rc.store.DeleteExpected(e.Version) // refused: the row changed, and the read below decides
+	}
+	rc.deferOwnedPath(gone)
+}
+
 func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation uint64) {
 	admitted, leave := rc.folderMoves.enter()
 	defer leave()
@@ -1899,6 +1956,10 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 	// applied one. Counting only post-filter events would report a healthy
 	// pipeline as broken whenever the only traffic was internal-namespace churn.
 	noteKeyspaceEventApplied()
+	if rc.origin != "" && evt.Origin == rc.origin && evt.Op != "reconcile" {
+		rc.applyOwnEcho(evt)
+		return
+	}
 	// An event below a folder that is being renamed waits its turn.
 	if rc.folderMoves.hold(rc, evt, generation) {
 		return
@@ -1991,9 +2052,9 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		// carry no sequence or version, and delivery is not ordered, so a
 		// REORDERED event could lower a cached size below the truth and every
 		// subsequent read would be short. Reachable rather than theoretical:
-		// juicemount:metadata replays this client's OWN writes back to it (the
-		// publisher has no origin field), so ordinary local activity generates
-		// the racing events.
+		// juicemount:metadata replayed this client's OWN writes back to it, so
+		// ordinary local activity generated the racing events (applyOwnEcho now
+		// takes those; another client's can still come out of order).
 		//
 		// WHY NOT MAX(). That is the obvious fix and it is wrong here. It is the
 		// C4 shape: a sticky high-water mark with no way down. UpdateSize CAN use

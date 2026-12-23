@@ -362,7 +362,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	if err := f.File.Truncate(size); err != nil {
 		return err
 	}
-	op.mutated = true
+	op.mutated, op.cut = true, true
 	if hook := f.handler.testAfterInPlaceMutation; hook != nil {
 		hook(f.name, "truncate")
 	}
@@ -379,6 +379,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	if err := f.publishMutation(m, from, to); err != nil {
 		return err
 	}
+	f.handler.refusedWrites.worked(f.file)
 	f.writtenEnd = size
 	f.handler.inPlaceHoles.noteTruncate(f.name, f.baseSize, size)
 	if f.baseSize > size {
@@ -388,7 +389,15 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	return nil
 }
 
+// request is the request that opened f, for refused_write.go.
+func (f *writeFile) request() *juiceFS { return &juiceFS{handler: f.handler, file: f.file} }
+
 func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err error) {
+	req := f.request()
+	if positioned && off >= 0 {
+		req.AnnounceWrite(uint64(off), uint32(len(p)))
+	}
+	defer func() { req.noteWait(err) }()
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
 		return 0, f.handler.namespace.refusal(f.name)
@@ -398,7 +407,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	defer unlock()
 	expected, err := f.validateBinding()
 	if err != nil {
-		return 0, err
+		return 0, req.sendAgain(f.name, err)
 	}
 	releaseData, ok := acquireFUSEData()
 	if !ok {
@@ -424,13 +433,14 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if off > int64(^uint64(0)>>1)-int64(len(p)) {
 		return 0, syscall.EINVAL
 	}
+	op.checkpoint("write", f.name)
 	m, err := f.beginMutation(expected, metadata.OnlineMutation{
 		Kind: "write", Path: f.name, BackingIdentity: backing, MountGeneration: mount,
 		OldEOF: oldEOF, TargetEOF: max(oldEOF, off+int64(len(p))),
 		WriteOffset: off, WriteLength: int64(len(p)),
 	})
 	if err != nil {
-		return 0, err
+		return 0, req.sendAgain(f.name, err) // no byte is written yet
 	}
 	op.blockReads()
 	op.poison = true
@@ -473,6 +483,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if err = f.publishMutation(m, from, to); err != nil {
 		return n, err
 	}
+	f.handler.refusedWrites.worked(f.file)
 	op.poison = false
 	return n, nil
 }

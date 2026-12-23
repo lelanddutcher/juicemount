@@ -121,6 +121,7 @@ type JuiceMountHandler struct {
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
 	continuations          continuationGate
+	refusedWrites          refusedWrites
 	metadataPrepareMu      sync.Mutex
 	metadataPrepareStop    chan struct{}
 	metadataPrepareDone    chan struct{}
@@ -1249,8 +1250,8 @@ func (h *JuiceMountHandler) invalidatePooledFDTree(inMountPath string) {
 //
 // READ SLOTS ONLY — the name is a misnomer inherited from the original patch
 // and the misconception behind it. `juicemount:metadata` is NOT a remote-only
-// channel: it replays this process's own writes, and MetadataEvent carries no
-// origin field, so applyEvent cannot distinguish them. Invalidating the WRITE
+// channel: it replays this process's own writes, and MetadataEvent carried no
+// origin field, so applyEvent could not distinguish them. Invalidating the WRITE
 // slot here therefore tore down our own in-flight write — it silently lost
 // xattrs on every copy, because macOS rewrites the ._ AppleDouble sidecar once
 // per xattr and each drain published an event back at us. See
@@ -2892,6 +2893,13 @@ func (jfs *juiceFS) checkHandle(name string, inode uint64) error {
 	if jfs.file == 0 || jfs.handler.store.SameFile(jfs.file, inode) {
 		return nil
 	}
+	return jfs.refuseOtherFile(name, inode)
+}
+
+// refuseOtherFile answers a write through a handle of another file than inode
+// (0: not known), which has name now. If the handle's file still exists, a
+// teammate renamed it, and the write follows it.
+func (jfs *juiceFS) refuseOtherFile(name string, inode uint64) error {
 	if last, known := jfs.handler.store.FileOnVolume(jfs.file); known && jfs.handler.movedAway(&metadata.Entry{Path: name, Inode: last}, inode) {
 		return errFileReplaced // a teammate renamed the handle's file: SettleHandle finds it
 	}
@@ -3176,8 +3184,11 @@ func splitPath(p string) []string {
 type juiceFS struct {
 	handler *JuiceMountHandler
 	// file is the inode of the handle this value serves, if that is a file's
-	// (FromHandle). Reads follow the name. A write must reach that file only.
+	// (FromHandle); 0 for a request by name through a folder's handle. Reads
+	// follow the name. A write must reach that file only.
 	file uint64
+	// write is what the request writes, nil when it is not a WRITE.
+	write *byteRange
 	// retryPrincipal is the RPC credential of the request this value serves
 	// (defense in depth only); see SetMutationPrincipal.
 	retryPrincipal string
@@ -4528,11 +4539,15 @@ func (jfs *juiceFS) OpenFile(filename string, flag int, perm os.FileMode) (billy
 	return jfs.openFileBound(filename, flag, perm, nil, time.Time{})
 }
 
-func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, cohort *continuationFS, deadline time.Time) (billy.File, error) {
+func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, cohort *continuationFS, deadline time.Time) (file billy.File, err error) {
+	write := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
+	if write {
+		defer func() { jfs.noteWait(err) }()
+	}
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
 		return nil, err
 	}
-	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
+	if write {
 		filename = strings.TrimPrefix(filename, "/")
 		jfs.handler.clearExclusiveCreate(filename)
 		work := func(op *namespaceOperation) (billy.File, error) {
@@ -4557,6 +4572,15 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			if flag&os.O_TRUNC != 0 && openFlags&(os.O_RDWR|os.O_WRONLY) == 0 {
 				openFlags |= os.O_WRONLY
 			}
+			if spool := jfs.handler.spool.Load(); spool != nil {
+				// No descriptor tells what these two open: a save that waits, and
+				// a sidecar whose cached body starts a new save.
+				if _, saved := spool.LookupActive(filename); saved || cacheableMetaName(path.Base(filename)) {
+					if err := jfs.checkResend(filename, 0); err != nil {
+						return nil, err
+					}
+				}
+			}
 			if err := jfs.checkHandleName(filename); err != nil {
 				return nil, err
 			}
@@ -4564,7 +4588,11 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			if err != nil {
 				return nil, err
 			}
+			if save, ok := f.(*spoolWriteFile); ok {
+				save.file = jfs.file
+			}
 			if wf, ok := f.(*writeFile); ok {
+				wf.file = jfs.file
 				if expected.Incarnation == "" {
 					op.mutated = flag&os.O_CREATE != 0
 					info, statErr := wf.File.Stat()
@@ -4597,7 +4625,11 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 						_ = f.Close()
 						return nil, metadata.ErrMirrorConflict
 					}
+					wf.file = jfs.file
 					err = wf.bind(expected)
+				}
+				if err == nil {
+					err = jfs.checkResend(filename, inodeOnVolume(wf.identity))
 				}
 				if err == nil && jfs.file != 0 {
 					// The mirror can be older than the volume; the descriptor
@@ -4630,10 +4662,20 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			}
 			return f, nil
 		}
-		if cohort != nil {
-			return runNamespaceOperationUntil(jfs.handler, []string{filename}, deadline, work, closeNamespaceFile)
+		open := func(op *namespaceOperation) (billy.File, error) {
+			f, err := work(op)
+			if op.mutated || op.poison || op.cut {
+				return f, err // it changed something: sending it again is not safe
+			}
+			if _, saved := f.(*spoolWriteFile); saved {
+				jfs.handler.refusedWrites.worked(jfs.file) // nothing refuses it now
+			}
+			return f, jfs.sendAgain(filename, err)
 		}
-		return runNamespaceOperation(jfs.handler, []string{filename}, work, closeNamespaceFile)
+		if cohort == nil {
+			deadline = time.Now().Add(mutationOpTimeout())
+		}
+		return runNamespaceOperationUntil(jfs.handler, []string{filename}, deadline, open, closeNamespaceFile)
 	}
 	return jfs.openFile(filename, flag, perm)
 }
@@ -5171,6 +5213,9 @@ func (jfs *juiceFS) TruncateFile(filename string, size int64) (bool, error) {
 	entry := jfs.handler.store.LookupByPath(filename)
 	if entry == nil || entry.IsDir {
 		return true, os.ErrNotExist
+	}
+	if err := jfs.checkResend(filename, 0); err != nil {
+		return true, err
 	}
 	if err := jfs.checkHandleName(filename); err != nil {
 		return true, err
@@ -8019,6 +8064,7 @@ type writeFile struct {
 	writtenEnd int64 // highest byte position written
 	fdPool     *FDPool
 	fusePath   string
+	file       uint64 // of the request that opened it: juiceFS.file
 	// baseSize is the file's size when this writer opened it — the prefix of
 	// pre-existing, valid content. A hole can only begin ABOVE it, so seeding
 	// the tracker from anything lower would claim real bytes are a hole.
@@ -8037,12 +8083,16 @@ func (f *writeFile) Unlock() error { return nil }
 
 // Truncate publishes the authoritative size synchronously, including zero.
 // The per-path lock orders its syscall and CAS against writes and closes.
-func (f *writeFile) Truncate(size int64) error {
+func (f *writeFile) Truncate(size int64) (err error) {
+	defer func() { f.request().noteWait(err) }()
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
 		return f.handler.namespace.refusal(f.name)
 	}
-	err := f.truncateOwned(size, op)
+	err = f.truncateOwned(size, op)
+	if !op.poison && !op.cut {
+		err = f.request().sendAgain(f.name, err)
+	}
 	op.finish(err)
 	return err
 }

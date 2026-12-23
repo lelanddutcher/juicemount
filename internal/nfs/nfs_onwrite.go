@@ -30,6 +30,12 @@ type writeArgs struct {
 	Data   []byte
 }
 
+// WriteAnnouncer is a filesystem that wants to know the bytes of a WRITE before
+// the file is opened for it: it can refuse the open, and wait for the resend.
+type WriteAnnouncer interface {
+	AnnounceWrite(offset uint64, count uint32)
+}
+
 func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	w.errorFmt = wccDataErrorFormatter
 	var req writeArgs
@@ -67,6 +73,10 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 func writeOnce(w *response, fs billy.Filesystem, fullPath string, req *writeArgs) (int, writeStability, error) {
 	// Skip pre-op stat for performance — it adds a full stat() per WRITE RPC.
 	// WCC (weak cache consistency) data is optional per RFC 1813 §2.6.
+
+	if a, ok := fs.(WriteAnnouncer); ok {
+		a.AnnounceWrite(req.Offset, min(req.Count, uint32(len(req.Data))))
+	}
 
 	// now the actual op.
 	file, err := fs.OpenFile(fullPath, os.O_RDWR, 0644)

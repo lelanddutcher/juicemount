@@ -3091,6 +3091,10 @@ type SpoolEntry struct {
 	// each writing-extending WriteAt.
 	lastWrite atomic.Int64
 
+	// awaited: refused WRITEs that can still be sent again. The file is not
+	// finished while there are any (refused_write.go).
+	awaited awaitedWrites
+
 	// lastJukeboxLogNs throttles the in-flight-hole JUKEBOX diagnostic log
 	// (spoolReadFile.ReadAt) to ~1 line per entry per 2s, so a genuine hold
 	// with a retrying client can't flood the log (the JM_LOOKUP_TRACE lesson).
@@ -4024,7 +4028,7 @@ func (e *SpoolEntry) MarkCommitted() {
 
 func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	e.mu.Lock()
-	if e.closed || e.refcount != 0 {
+	if e.closed || e.refcount != 0 || e.awaitsWrite() {
 		e.mu.Unlock()
 		return false
 	}

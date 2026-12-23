@@ -546,8 +546,9 @@ func (p *FDPool) Invalidate(path string) (closed, marked int) {
 // WHY THIS EXISTS (xattr-loss regression, 2026-07-28). R1 wired the metadata
 // pub/sub into Invalidate on the belief that those events describe REMOTE
 // mutations. They do not: `juicemount:metadata` replays THIS process's own
-// writes too — MetadataEvent (metadata/redis.go) carries no origin/writer field
-// at all, so applyEvent structurally cannot tell our write from a peer's. The
+// writes too, and MetadataEvent (metadata/redis.go) then carried no writer
+// field, so applyEvent could not tell our write from a peer's (applyOwnEcho now
+// stops the echoes that name us; an older version's event names nobody). The
 // result was that our own write invalidated its own in-flight pooled write fd:
 //
 //	macOS sets xattrs → ._name AppleDouble sidecar rewritten ~6x in ~70ms →
