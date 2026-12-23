@@ -497,10 +497,7 @@ func TestLimitOfRefusedWrites(t *testing.T) {
 				}
 				passed.Add(30)
 			}
-			op := h.namespace.begin([]string{"x"}) // an upload has the name
-			if op == nil {
-				t.Fatal("x is in use")
-			}
+			op := a.own("x") // an upload has the name
 			for range 10 {
 				if st := c.writeOnce(fh, []byte("body")); st != stJukebox {
 					t.Fatalf("a WRITE while the upload has the name: %d", st)
@@ -625,9 +622,17 @@ func TestAwaitedWritesOfASave(t *testing.T) {
 		holds bool
 	}{
 		{"nothing was refused", func(e *SpoolEntry) { e.writeArrived(ours, at(0, 9)) }, false},
-		{"refused twice, arrived once", func(e *SpoolEntry) { e.awaitWrite(ours, at(0, 9), soon); e.writeArrived(ours, at(0, 9)) }, false},
+		{"refused twice, arrived once", func(e *SpoolEntry) {
+			e.awaitWrite(ours, at(0, 9), soon)
+			if n := len(e.awaited.list); n != 1 {
+				t.Errorf("one WRITE is listed %d times", n)
+			}
+			e.writeArrived(ours, at(0, 9))
+		}, false},
 		{"a larger WRITE has all of it", func(e *SpoolEntry) { e.writeArrived(ours, at(0, 20)) }, false},
 		{"the middle arrived", func(e *SpoolEntry) { e.writeArrived(ours, at(3, 6)) }, true},
+		{"the middle and the end", func(e *SpoolEntry) { e.writeArrived(ours, at(3, 6)); e.writeArrived(ours, at(6, 9)) }, true},
+		{"the start and the middle", func(e *SpoolEntry) { e.writeArrived(ours, at(0, 3)); e.writeArrived(ours, at(3, 6)) }, true},
 		{"the middle and both ends", func(e *SpoolEntry) {
 			e.writeArrived(ours, at(3, 6))
 			e.writeArrived(ours, at(6, 9))
@@ -684,6 +689,31 @@ func TestAwaitedWritesOfASave(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A WRITE that was opened on the volume can meet a new save of its file at the
+// name. That save waits for these bytes, not for a truncate.
+func TestWriteOpenedOnTheVolumeHoldsTheNewSave(t *testing.T) {
+	a, c := startQuietApp(t)
+	jfs := a.request(a.onVolume(c, "/x", []byte("body")))
+	f, err := jfs.OpenFile("x", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save, err := a.spool.OpenWrite("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	save.SetInode(jfs.file)
+	a.rowAnew("x")
+	if _, err := f.(*writeFile).WriteAt([]byte("late"), 2); !errors.Is(err, errFUSETimeout) {
+		t.Errorf("WRITE after the row changed: %v, want try later", err)
+	}
+	_ = f.Close()
+	if len(save.awaited.list) != 1 || save.awaited.list[0].bytes == nil || *save.awaited.list[0].bytes != (byteRange{2, 6}) {
+		t.Errorf("the save waits for %+v, want the bytes 2 to 6", save.awaited.list)
+	}
+	a.spool.CancelForDelete("x")
 }
 
 // SETATTR with a size goes through the same record.
@@ -846,6 +876,20 @@ func (a *timeoutApp) onVolume(c *macClient, name string, body []byte) []byte {
 	return fh
 }
 
+// own takes name for an operation. A finished upload can have it for a moment
+// after its save is booked out.
+func (a *timeoutApp) own(name string) *namespaceOperation {
+	a.t.Helper()
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if op := a.srv.Handler().namespace.begin([]string{name}); op != nil {
+			return op
+		}
+		if time.Now().After(end) {
+			a.t.Fatalf("%s is in use", name)
+		}
+	}
+}
+
 func (a *timeoutApp) request(fh []byte) *juiceFS {
 	a.t.Helper()
 	fs, _, err := a.srv.Handler().FromHandle(fh)
@@ -895,10 +939,7 @@ func TestOnlyRefusalsRunTheClock(t *testing.T) {
 		}
 	}
 	busy := func(do func() error) error { // another operation has the name
-		op := h.namespace.begin([]string{"x"})
-		if op == nil {
-			t.Fatal("x is in use")
-		}
+		op := a.own("x")
 		defer op.finish(nil)
 		return do()
 	}
