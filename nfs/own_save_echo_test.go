@@ -153,24 +153,19 @@ func TestOwnSaveConflictFailsOnlyThatFile(t *testing.T) {
 		t.Fatalf("unguarded save = %v, want the mirror conflict the laptop logged", err)
 	}
 	jfs.handler.testBeforeInPlaceMutation = nil
-	if _, err := jfs.Stat(name); !errors.Is(err, syscall.EIO) {
-		t.Fatalf("the failed file = %v, want EIO", err)
-	}
-	for _, other := range []string{".", "w", "w/proj", "w/proj/a0.prproj"} {
+	// The client has its error. The name stays usable, with the server's length.
+	for _, other := range []string{".", "w", "w/proj", "w/proj/a0.prproj", name} {
 		if _, err := jfs.Stat(other); err != nil {
 			t.Fatalf("Stat(%q) after one file's failed save = %v, want success", other, err)
 		}
 	}
-	// Listing the volume root and the folder above it still works. Only the
-	// failed file's own folder refuses its listing, which would carry the
-	// file's attributes (TestWriteBindingPoisonBlocksRetainedReadsAndCommit).
-	for _, dir := range []string{".", "w"} {
+	for _, dir := range []string{".", "w", "w/proj"} {
 		if _, err := jfs.ReadDir(dir); err != nil {
 			t.Fatalf("ReadDir(%q) after one file's failed save = %v, want success", dir, err)
 		}
 	}
-	if _, err := jfs.ReadDir("w/proj"); !errors.Is(err, syscall.EIO) {
-		t.Fatalf("ReadDir of the failed file's folder = %v, want EIO", err)
+	if fi, err := jfs.Stat(name); err != nil || fi.Size() != int64(len(onDisk(t, root, name))) {
+		t.Fatalf("after the failed save = (%v, %v), want the server's length", fi, err)
 	}
 }
 
@@ -281,7 +276,7 @@ func TestOwnSaveRenameSurvivesUnrelatedMirrorWrite(t *testing.T) {
 }
 
 // The relaxed check still refuses a destination that appeared meanwhile.
-func TestOwnSaveRenameRefusesDestinationCreatedMeanwhile(t *testing.T) {
+func TestOwnSaveRenameRecordsTheVolumeWhenTheMirrorChanged(t *testing.T) {
 	jfs, store, root := newIntegrityHarness(t)
 	t.Cleanup(func() { discardFailedNamespaceForTest(jfs.handler) })
 	const from, to = "w/proj/r0.prproj", "w/proj/r0-renamed.prproj"
@@ -295,8 +290,16 @@ func TestOwnSaveRenameRefusesDestinationCreatedMeanwhile(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if err := jfs.Rename(from, to); !errors.Is(err, metadata.ErrMirrorConflict) {
-		t.Fatalf("rename onto a destination created meanwhile = %v, want ErrMirrorConflict", err)
+	// The mirror refuses the publication, but the file has its new name: the
+	// rename worked, and the mirror takes what the volume shows.
+	if err := jfs.Rename(from, to); err != nil {
+		t.Fatalf("rename = %v", err)
+	}
+	if e := store.LookupByPath(to); e == nil || e.Size != 4096 || store.LookupByPath(from) != nil {
+		t.Fatalf("mirror after the rename: %+v at the new name, %+v at the old one", e, store.LookupByPath(from))
+	}
+	if len(onDisk(t, root, to)) != 4096 {
+		t.Fatal("the volume does not have the renamed file")
 	}
 }
 

@@ -110,6 +110,20 @@ func TestSpoolBaseRoundTripAndProjectHold(t *testing.T) {
 	if b, _, _ := s.DrainBase(id); b.Kind != SpoolBaseClaimed || b.Ino != 555 || b.Staged {
 		t.Fatalf("claim not recorded: %+v", b)
 	}
+	// A claim over an existing file keeps that file's times and length. A time
+	// of 1 is the staged mark, so it is not recorded.
+	for _, mtime := range []int64{1700000000123456789, 1} {
+		if err := s.ClaimDrainBaseOver(id, 555, mtime, 77, 42); err != nil {
+			t.Fatal(err)
+		}
+		want := SpoolBase{Kind: SpoolBaseClaimed, Ino: 555}
+		if mtime != 1 {
+			want.MtimeNs, want.CtimeNs, want.Len = mtime, 77, 42
+		}
+		if b, _, _ := s.DrainBase(id); b != want {
+			t.Fatalf("claim over a file = %+v, want %+v", b, want)
+		}
+	}
 	// A staged claim (a complete stage installed at the name) round-trips, and
 	// a plain claim afterwards clears the mark.
 	if err := s.ClaimDrainBaseStaged(id, 556); err != nil {

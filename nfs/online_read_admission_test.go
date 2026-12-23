@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -67,10 +66,7 @@ func TestOnlineReadAdmissionRejectsAlreadyAdmittedBytes(t *testing.T) {
 			close(resume)
 			select {
 			case got := <-done:
-				want := error(errFUSETimeout)
-				if failedSync {
-					want = syscall.EIO
-				}
+				want := error(errFUSETimeout) // the client reads again
 				if got.n != 0 || !errors.Is(got.err, want) {
 					t.Fatalf("already-admitted read = (%d,%v), want (0,%v)", got.n, got.err, want)
 				}
@@ -80,9 +76,7 @@ func TestOnlineReadAdmissionRejectsAlreadyAdmittedBytes(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("read did not leave post-admission barrier")
 			}
-			if failedSync {
-				requirePathIntent(t, store, "write", 4096, 4096)
-			}
+			requireNoPathIntent(t, store)
 		})
 	}
 }

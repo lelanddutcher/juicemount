@@ -204,12 +204,15 @@ func TestH8BRetryAfterPartialRewriteStaysInPlace(t *testing.T) {
 	before := reviewIno(t, dest)
 	ours := patternedPayload(4096, 21)
 	e := writeSpoolEntry(t, spool, name, ours)
-	growSpoolFile(t, e.SpoolFilePath()) // first attempt: size mismatch after writing dest
+	// The first attempt copies only the start and fails on the size.
+	if err := os.Truncate(e.SpoolFilePath(), 1000); err != nil {
+		t.Fatal(err)
+	}
 	drainOnce(t, d)
 	if r := rowOf(t, spool, e); r.DrainState != metadata.DrainReady {
 		t.Fatalf("first attempt should be retryable: %+v", r)
 	}
-	if err := os.Truncate(e.SpoolFilePath(), int64(len(ours))); err != nil {
+	if err := os.WriteFile(e.SpoolFilePath(), ours, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	drainOnce(t, d)

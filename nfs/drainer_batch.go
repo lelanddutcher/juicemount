@@ -81,6 +81,7 @@ type pendingDrain struct {
 	engFD           drainEffectFile // retained engine destination capability when fd == nil
 	sidecarBody     []byte          // bounded body read from the exact private source FD
 	backingIdentity string
+	main            mainFile // of a "._" file (sidecar_restore.go)
 }
 
 func (p *pendingDrain) closeFD() error {
@@ -332,6 +333,7 @@ func (b *drainBatcher) commitAndDisposeLegacy(batch []pendingDrain) {
 		// tail the per-file path runs after MarkDrainComplete.
 		if err := d.spool.CompleteAcknowledgedDrain(metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size}, result); err != nil {
 			log.Printf("drainer: completion cleanup held row %d: %v", p.row.ID, err)
+			d.retryCompletionLater(p.row.ID, err)
 			continue
 		}
 		d.metrics.DrainsSucceeded.Add(1)
@@ -421,6 +423,7 @@ func (d *Drainer) completeInline(p pendingDrain) {
 	}
 	if err := d.spool.CompleteAcknowledgedDrain(metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size}, result); err != nil {
 		log.Printf("drainer: completion cleanup held row %d: %v", p.row.ID, err)
+		d.retryCompletionLater(p.row.ID, err)
 		return
 	}
 	d.metrics.DrainsSucceeded.Add(1)
@@ -464,26 +467,25 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 		effErr = errDrainEffectsUnwired
 	}
 	if effErr != nil {
-		if op != nil {
-			op.poison = true
-		}
+		d.noteHeld(p.row.ID, func(h *heldCompletion) { h.main = p.main })
 		d.holdCompletion(p.row, effErr)
 		return
 	}
 	// Even a verified original Close does not qualify an error from the
-	// retained description. Retire this final FD before private cleanup.
+	// retained description: it can be a write that did not reach the server.
+	// The retry then reads the server's copy before the local one may go.
 	if err := p.closeFD(); err != nil {
-		if op != nil {
-			op.poison = true
+		d.noteHeld(p.row.ID, func(h *heldCompletion) { h.main, h.unproved = p.main, true })
+		if markErr := d.spool.Meta().MarkHeldCopyUnproved(p.row.ID); markErr != nil {
+			err = errors.Join(err, markErr)
 		}
 		d.holdCompletion(p.row, err)
 		return
 	}
 	if err := d.spool.CompleteAcknowledgedDrain(item, result); err != nil {
-		if op != nil {
-			op.poison = true
-		}
+		d.noteHeld(p.row.ID, func(h *heldCompletion) { h.main = p.main })
 		log.Printf("drainer: completion cleanup held row %d: %v", p.row.ID, err)
+		d.retryCompletionLater(p.row.ID, err)
 		return
 	}
 	d.metrics.DrainsSucceeded.Add(1)
@@ -498,10 +500,12 @@ func itemsForPending(p pendingDrain) metadata.DrainCommitItem {
 	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, BackingIdentity: p.backingIdentity}
 }
 
-// Completion errors are not file-copy failures. Never requeue, exhaust the
-// file budget or evict custody on a response whose commit outcome is unknown.
+// Completion errors are not file-copy failures. The local source stays under a
+// durable hold, because the outcome of the commit may be unknown, and
+// finishHeldWork repeats the step from the row's durable state.
 func (d *Drainer) holdCompletion(row *metadata.SpoolRow, cause error) {
 	item := metadata.DrainCommitItem{SpoolID: row.ID, NFSPath: row.NFSPath, SpoolFile: row.SpoolFile, Size: row.Size}
+	defer d.retryCompletionLater(row.ID, cause)
 	if err := d.spool.Meta().HoldDrainCompletion(item); err != nil {
 		log.Printf("drainer: completion hold row %d: %v (original: %v)", row.ID, err, cause)
 		return

@@ -1,14 +1,15 @@
 package nfs
 
 import (
-	"errors"
 	"path/filepath"
 	"testing"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
-func TestOnlineMutationStartRefusesBeforeListenAndFastReturn(t *testing.T) {
+// An in-place write that did not finish concerns one file. The server starts,
+// and the journal keeps the row until the server's copy is known.
+func TestServerStartsWithUnfinishedOnlineMutation(t *testing.T) {
 	store, err := metadata.Open(filepath.Join(t.TempDir(), "mirror.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -19,16 +20,11 @@ func TestOnlineMutationStartRefusesBeforeListenAndFastReturn(t *testing.T) {
 	 ('00112233445566778899aabbccddeeff','truncate','reel.mov','store','inc',1,'backing','mount',8192,0,0,0)`); err != nil {
 		t.Fatal(err)
 	}
-	var pending *metadata.PendingOnlineMutation
-	server.running.Store(true)
-	if err := server.Start(); !errors.As(err, &pending) {
-		t.Fatalf("running fast-return accepted pending intent: %v", err)
+	if err := server.Start(); err != nil {
+		t.Fatalf("one unfinished write stopped the volume: %v", err)
 	}
-	server.running.Store(false)
-	if err := server.Start(); !errors.As(err, &pending) {
-		t.Fatalf("new listener accepted pending intent: %v", err)
-	}
-	if server.listener != nil || server.running.Load() {
-		t.Fatal("Start published a listener while recovery is pending")
+	t.Cleanup(func() { _ = server.Stop() })
+	if names, err := store.UnsettledOnlineWrites(); err != nil || len(names) != 1 || names[0] != "reel.mov" {
+		t.Fatalf("unfinished writes = (%v, %v)", names, err)
 	}
 }

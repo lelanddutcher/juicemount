@@ -25,10 +25,6 @@ func custodyFixture(t *testing.T, size int64) (*Store, *SpoolStore, *SpoolRow, M
 
 func TestSpoolCustodyPublicationAndExactCleanup(t *testing.T) {
 	s, _, row, v, c := custodyFixture(t, 4096)
-	var pending *PendingSpoolCustody
-	if err := s.CheckSpoolRecovery(); !errors.As(err, &pending) || len(pending.Operations) != 1 {
-		t.Fatalf("stage intent not fenced: %v", err)
-	}
 	if c.Phase != "allocating" || c.Epoch != 1 || c.OperationID != custodyOperationID || c.SourceID != custodySourceID {
 		t.Fatalf("bad stage intent: %+v", c)
 	}
@@ -72,6 +68,9 @@ func TestSpoolCustodyPublicationAndExactCleanup(t *testing.T) {
 	}
 	if err := s.CheckSpoolRecovery(); err != nil {
 		t.Fatalf("published custody still blocks: %v", err)
+	}
+	if got, err := s.spoolStore.Get(row.ID); err != nil || got.QualificationHold != "" {
+		t.Fatalf("published custody set the row aside: %+v %v", got, err)
 	}
 	c, err = s.ClaimSpoolCleanup(c, published, c.PublicIdentity, "stage", c.StageIdentity)
 	if err != nil || !c.StageCleanupClaimed || c.SourceCleanupClaimed {
@@ -237,10 +236,9 @@ func TestSpoolCustodyPunchedCrashAndQuarantine(t *testing.T) {
 	}
 	sp = NewSpoolStore(s.DB())
 	s.SetSpoolStore(sp)
-	var pending *PendingSpoolCustody
-	if err := s.CheckSpoolRecovery(); !errors.As(err, &pending) || len(pending.Operations) != 1 ||
-		pending.Operations[0].Phase != "checkpoint_pending" || pending.Operations[0].PunchedEnd != 2048 {
-		t.Fatalf("restart lost possible punch: %v %+v", err, pending)
+	operations, err := s.InspectSpoolCustody()
+	if err != nil || len(operations) != 1 || operations[0].Phase != "checkpoint_pending" || operations[0].PunchedEnd != 2048 {
+		t.Fatalf("restart lost possible punch: %v %+v", err, operations)
 	}
 	if _, err := s.BeginCustodyPublish(c, v, c.SourceIdentity, c.StageIdentity); !errors.Is(err, ErrMirrorConflict) {
 		t.Fatalf("ambiguous punch published: %v", err)

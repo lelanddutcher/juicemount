@@ -75,7 +75,7 @@ func (d *Drainer) SweepStreamPartials() error {
 	}
 	var pending []metadata.PunchedSpoolRow
 	for _, row := range cohort {
-		if row.PunchedEnd > 0 && row.DrainState != metadata.DrainDone {
+		if row.PunchedEnd > 0 && row.DrainState != metadata.DrainDone && row.QualificationHold == "" {
 			pending = append(pending, metadata.PunchedSpoolRow{
 				ID: row.ID, Path: row.NFSPath, SpoolFile: row.SpoolFile, PunchedEnd: row.PunchedEnd,
 			})

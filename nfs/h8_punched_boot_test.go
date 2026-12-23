@@ -50,41 +50,24 @@ func TestH8PunchedBootRefusesBeforeRecoveryMutationAndListener(t *testing.T) {
 	}
 	spool.used.Store(23)
 
-	var pending *metadata.PendingPunchedSpool
-	if err := store.CheckSpoolRecovery(); !errors.As(err, &pending) ||
-		len(pending.Rows) != 1 || pending.Rows[0].ID != punchedID {
-		t.Fatalf("store admission = %v, want punched-row refusal", err)
+	if err := store.CheckSpoolRecovery(); err != nil {
+		t.Fatalf("store admission = %v", err)
 	}
-	if report, err := spool.RecoverOnBoot(context.Background()); !errors.As(err, &pending) ||
-		report != (RecoveryReport{}) {
-		t.Fatalf("recovery = (%+v, %v), want zero-work refusal", report, err)
+	if report, err := spool.RecoverOnBoot(context.Background()); err != nil {
+		t.Fatalf("recovery = (%+v, %v)", report, err)
 	}
-	if used, _ := spool.Capacity(); used != 23 {
-		t.Fatalf("recovery reset capacity before refusal: %d", used)
-	}
-	for _, tc := range []struct {
-		id   int64
-		want metadata.DrainState
-	}{
-		{plainID, metadata.DrainReady},
-		{punchedID, metadata.DrainWriting},
-	} {
-		row, err := spool.Meta().Get(tc.id)
-		if err != nil || row.DrainState != tc.want {
-			t.Fatalf("row %d changed by recovery: (%+v, %v)", tc.id, row, err)
-		}
+	if row := requireHeld(t, spool.Meta(), punchedID); row.PunchedEnd != 4 {
+		t.Fatalf("punched row lost its record: %+v", row)
 	}
 	if got, err := os.ReadFile(punched); err != nil || string(got) != "\x00\x00\x00\x00tail" {
 		t.Fatalf("punched source changed: (%q, %v)", got, err)
 	}
 
 	server := NewServer(Config{ListenAddr: "127.0.0.1:0", FUSEPath: root}, store)
-	if err := server.Start(); !errors.As(err, &pending) {
-		t.Fatalf("direct server start = %v, want punched-row refusal", err)
+	if err := server.Start(); err != nil {
+		t.Fatalf("one held file stopped the volume: %v", err)
 	}
-	if server.IsRunning() || server.listener != nil || server.protocol != nil {
-		t.Fatal("direct server start published a listener after refusal")
-	}
+	_ = server.Stop()
 }
 
 func TestH8AlreadyRunningServerStartDoesNotReclassifyPunchedRowAsCold(t *testing.T) {
