@@ -17,15 +17,20 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
+// shortServerPause makes the pause short that a save makes when the server is away.
+func shortServerPause(t *testing.T) {
+	pause := infraUnavailableBackoff
+	infraUnavailableBackoff = 10 * time.Millisecond
+	t.Cleanup(func() { infraUnavailableBackoff = pause })
+}
+
 // Redis misses some questions. A Mac alone gets no conflict copy, and no change
 // of a teammate is written over: not one that this Mac had not shown, and not one
 // that comes between the save and its upload.
 func TestUnansweredQuestionsCostNothing(t *testing.T) {
 	const files = 100
 	ours, theirs := patternedPayload(900, 2), patternedPayload(900, 7)
-	pause := infraUnavailableBackoff
-	infraUnavailableBackoff = 10 * time.Millisecond
-	defer func() { infraUnavailableBackoff = pause }()
+	shortServerPause(t)
 	for _, tc := range []struct {
 		name  string
 		fails func(question int64, saving bool) bool
@@ -160,6 +165,7 @@ var stayingRefusals = []string{
 // stays uses the save's tries, and its words are shown. The bytes stay here, and
 // the file on the server is as it was.
 func TestErrorReplyIsAnAnswer(t *testing.T) {
+	shortServerPause(t)
 	const name = "edit.prproj"
 	first, ours := patternedPayload(900, 1), patternedPayload(900, 2)
 	soon := []string{
@@ -237,6 +243,7 @@ func TestRenameWhileTheServerRefuses(t *testing.T) {
 // The last look of a large upload has no answer. The finished stage stays for the
 // next look, a few times.
 func TestFinishedStageOutlivesALostAnswer(t *testing.T) {
+	shortServerPause(t)
 	const name = "clip.mov"
 	first, ours, theirs := patternedPayload(900, 1), patternedPayload(largeFile, 2), patternedPayload(900, 7)
 	was := silentLookWait

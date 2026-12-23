@@ -398,6 +398,7 @@ func TestOwnBytesAreNotComparedFromTheCache(t *testing.T) {
 // Redis does not answer: that is never "unchanged". The save waits, keeps its
 // tries, and arrives when Redis is back.
 func TestSaveWaitsWhileTheServerDoesNotAnswer(t *testing.T) {
+	shortServerPause(t)
 	const name = "edit.prproj"
 	ours, theirs := patternedPayload(900, 2), patternedPayload(900, 7)
 	for _, inPlace := range []bool{false, true} {
