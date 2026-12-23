@@ -1,0 +1,52 @@
+name: safe-save-lab
+
+# The safe-save lab (test/safe-save): TextEdit, Preview and Blender's ways to
+# save, through JuiceMount's own server and a real NFS mount, quiet and on a
+# busy computer. It fails when a program sees an error, when the server denies
+# a file that is there, or when a file is wrong or missing at the end.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'test/safe-save/**'
+      - 'nfs/**'
+      - 'internal/nfs/**'
+      - 'metadata/**'
+      - 'third_party/juicefs/SOURCE.json'
+      - '.github/workflows/safe-save-lab.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: safe-save-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        load: ['0', '1']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The kernel's NFS client is available
+        run: |
+          sudo modprobe nfsv3 || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe nfsv3; }
+      - name: Safe saves (busy computer ${{ matrix.load }})
+        run: SS_LIMIT=420 SS_LOAD=${{ matrix.load }} SS_WAYS=textedit:18,quick:4,preview:2,blender:2,late:8 SS_OUT="$RUNNER_TEMP/lab" test/safe-save/run.sh
+      - name: What was wrong
+        if: always()
+        run: '{ echo "\`\`\`"; cat "$RUNNER_TEMP/lab/result.txt"; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: safe-save-lab-${{ matrix.load }}
+          path: ${{ runner.temp }}/lab/
+          if-no-files-found: warn

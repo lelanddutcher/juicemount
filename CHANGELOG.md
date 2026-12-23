@@ -239,6 +239,13 @@
   As on every file server, two things still replace the other version at once: a
   program that writes into a file on the server, and a rename of a file that is
   already on the server over another one.
+- An application that saves by way of a folder of its own (TextEdit and other
+  Apple programs) no longer leaves that folder behind for everyone. When the
+  upload began in the moment in which the application ended its save, the upload
+  made the folder `NAME.sb-...` again, empty, and nothing removed it.
+- Reading a file in the moment in which its upload ends gives the file. The
+  application could get "input/output error" or "no such file" for a file that
+  was there.
 
 ### Server
 

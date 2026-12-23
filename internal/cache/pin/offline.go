@@ -322,9 +322,9 @@ func IsSpoolIncomplete(err error) bool { return errors.Is(err, ErrSpoolIncomplet
 // ErrSpoolDrained signals the spool file was evicted + unlinked (drain
 // completed) between a read's LookupActive hit and its first fd open — the
 // drain-evict race. The bytes are now in FUSE at the published size (the drainer
-// publishes BEFORE it evicts), so the NFS read path maps this to NFS3ERR_NOENT
-// so the client reissues OPEN and lands on the drained backend copy, rather than
-// a terminal NFSStatusIO that would abort the copy ("error 100060").
+// publishes BEFORE it evicts), so the NFS READ opens the file again itself and
+// answers from the drained backend copy. A program sees neither "no such file"
+// nor an I/O error ("error 100060").
 var ErrSpoolDrained = errors.New("spool: file drained+evicted before read (reopen)")
 
 // IsSpoolDrained reports whether err is (or wraps) ErrSpoolDrained.

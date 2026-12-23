@@ -1602,8 +1602,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		return
 	}
 	dest := filepath.Join(d.fuseRoot, row.NFSPath)
-	if err := d.nsMkdirAll(rt, dirRelFromNFSPath(row.NFSPath), 0o755); err != nil {
-		d.failTransient(row, fmt.Errorf("mkdir parent: %w", err))
+	if !d.makeParentOfRow(rt, row) {
 		return
 	}
 
