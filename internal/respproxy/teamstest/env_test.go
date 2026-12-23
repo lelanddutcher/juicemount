@@ -35,6 +35,7 @@ var creds = []cred{
 	{"admin1", "admin", "admin-synthetic-pass"},
 	{"bg1", "bg", "bg-synthetic-pass"},
 	{"mgr1", "manager", "mgr-synthetic-pass"},
+	{"farm1", "farm", "farm-synthetic-pass"},
 }
 
 func passOf(name string) string {
