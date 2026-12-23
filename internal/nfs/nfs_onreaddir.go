@@ -5,15 +5,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
@@ -136,6 +139,18 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 	return nil
 }
 
+// readDirError keeps the reason of a listing that failed. Everything used to be
+// "Not a directory", which hid an I/O error and an unmounted volume.
+func readDirError(err error) error {
+	switch {
+	case errors.Is(err, syscall.ENOTDIR):
+		return &NFSStatusError{NFSStatusNotDir, err}
+	case pin.IsOfflineNotAvailable(err):
+		return &NFSStatusError{NFSStatusNXIO, err}
+	}
+	return nfsStatusErrorFrom(err)
+}
+
 func getDirListingWithVerifier(userHandle Handler, fsHandle []byte, verifier uint64) ([]fs.FileInfo, uint64, error) {
 	// figure out what directory it is.
 	fs, p, err := userHandle.FromHandle(fsHandle)
@@ -162,10 +177,7 @@ func getDirListingWithVerifier(userHandle Handler, fsHandle []byte, verifier uin
 	metrics.Default().IncReaddirFsReaddir()
 	contents, err := fs.ReadDir(path)
 	if err != nil {
-		if os.IsPermission(err) {
-			return nil, 0, &NFSStatusError{NFSStatusAccess, err}
-		}
-		return nil, 0, &NFSStatusError{NFSStatusNotDir, err}
+		return nil, 0, readDirError(err)
 	}
 
 	orderReadDirEntries(contents)

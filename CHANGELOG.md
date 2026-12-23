@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Adding to a file that was already uploaded no longer empties it. macOS can
+  send "create this file" for a file that exists, when it does not know the
+  name yet. The server then emptied the file and kept only the new bytes. Now
+  it answers "exists", macOS looks the name up and opens the file with its
+  contents.
+- One failed operation no longer blocks its files and their folder until the
+  app restarts. The server looks at the volume, repairs its own list and frees
+  the names. It writes a warning with the operation, the names and the error.
+  While it works, a file that exists is no longer reported as missing, and a
+  folder no longer as "not a directory".
+- Uploading a file no longer deletes its `._` file (Finder tags and other
+  extended attributes) from the volume. macOS did that when the upload moved
+  into place, because the temporary name had no `._` file of its own. This was
+  also the usual cause of the blocked names. If the file of a finished upload
+  is not on the volume, the server sends it again from the local copy.
+- A save over a name no longer fails until the next restart when the server's
+  memory and its database disagree about that name.
+
 ## 0.5.2 — 2026-12-17 (build 42)
 
 ### Highlights

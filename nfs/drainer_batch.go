@@ -464,26 +464,18 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 		effErr = errDrainEffectsUnwired
 	}
 	if effErr != nil {
-		if op != nil {
-			op.poison = true
-		}
-		d.holdCompletion(p.row, effErr)
+		d.failCompletion(p, result, op, effErr, false)
 		return
 	}
 	// Even a verified original Close does not qualify an error from the
 	// retained description. Retire this final FD before private cleanup.
 	if err := p.closeFD(); err != nil {
-		if op != nil {
-			op.poison = true
-		}
-		d.holdCompletion(p.row, err)
+		d.failCompletion(p, result, op, err, true)
 		return
 	}
 	if err := d.spool.CompleteAcknowledgedDrain(item, result); err != nil {
-		if op != nil {
-			op.poison = true
-		}
 		log.Printf("drainer: completion cleanup held row %d: %v", p.row.ID, err)
+		d.failCompletion(p, result, op, err, false)
 		return
 	}
 	d.metrics.DrainsSucceeded.Add(1)

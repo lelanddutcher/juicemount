@@ -24,6 +24,13 @@ type LookupAlias struct {
 	Info   os.FileInfo
 }
 
+// NameDoubter is implemented by a filesystem whose cache-only stat can fail to
+// find a name because a change of it is in work or failed. NameInDoubt returns
+// that reason, or nil.
+type NameDoubter interface {
+	NameInDoubt(path string) error
+}
+
 type lookupAliasResolver interface {
 	ResolveLookupAlias(parent, name string) (*LookupAlias, error)
 }
@@ -105,6 +112,9 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 	dirInfo, err := fs.Lstat(fs.Join(p...))
 	if err != nil {
 		if !errors.Is(err, ErrFUSETimeout) && !pin.IsOfflineNotAvailable(err) {
+			if !os.IsNotExist(err) {
+				return nfsStatusErrorFrom(err)
+			}
 			return &NFSStatusError{NFSStatusNotDir, err}
 		}
 	} else if !dirInfo.IsDir() {
@@ -162,6 +172,13 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 	// only for filesystems without the cache-only stat).
 	if cs, ok := fs.(cacheStater); ok {
 		if _, found := cs.StatCacheOnly(fs.Join(reqPath...)); !found {
+			// "Not known" is not "not there" while an operation holds the name.
+			// A client that is told NOENT here creates the file anew.
+			if doubter, ok := fs.(NameDoubter); ok {
+				if err := doubter.NameInDoubt(fs.Join(reqPath...)); err != nil {
+					return nfsStatusErrorFrom(err)
+				}
+			}
 			if resolver, ok := fs.(lookupAliasResolver); ok && unicodeLookupName(string(obj.Filename)) {
 				alias, resolveErr := resolver.ResolveLookupAlias(fs.Join(p...), string(obj.Filename))
 				if resolveErr != nil && !errors.Is(resolveErr, os.ErrNotExist) {

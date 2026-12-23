@@ -21,6 +21,10 @@ type namespaceCoordinator struct {
 	reads    map[string]*readEpoch
 	stopping bool
 	changed  chan struct{}
+	quit     chan struct{} // closed by stop; ends the settle loops
+	// settle makes the mirror agree with the volume at names whose operation
+	// ended failed (namespace_settle.go). nil: such names stay held.
+	settle func(names []string) error
 	// Tests install immutable phase barriers before starting any operations.
 	phase func(string, string)
 }
@@ -52,6 +56,12 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 			continue
 		}
 		for _, held := range names {
+			if op.failed && op.tryLaterLocked() {
+				if namespaceCovers(name, held, op.shallow) {
+					active = true
+				}
+				continue
+			}
 			if op.failed {
 				// A failed operation leaves only its own names (and what lies
 				// beneath them) in doubt. Its ancestors are not: answering EIO
@@ -143,10 +153,17 @@ func (r *readAdmission) finishBytes(p []byte, n *int, err *error) {
 }
 
 type namespaceOperation struct {
-	owner       *namespaceCoordinator
-	mutated     bool
-	poison      bool
-	failed      bool // guarded by owner.mu
+	owner    *namespaceCoordinator
+	mutated  bool
+	poison   bool
+	failed   bool // guarded by owner.mu
+	settling bool // guarded by owner.mu; a settle loop works on the names
+	failedAt time.Time
+	// what names the operation in the log.
+	what string
+	// settle, set by the worker, replaces the coordinator's settle for this
+	// operation.
+	settle      func() error
 	blocksReads bool // guarded by owner.mu
 	// shallow owns only its names and their ancestors, not what lies beneath
 	// them. The drainer creates a spooled folder on the volume this way, so
@@ -218,15 +235,22 @@ func (c *namespaceCoordinator) listingError(dir string) error {
 	if err := c.readErrorLocked(dir, false); err != nil {
 		return err
 	}
+	later := false
 	for op, names := range c.active {
 		if !op.failed {
 			continue
 		}
 		for _, held := range names {
 			if held != "." && path.Dir(held) == dir {
-				return syscall.EIO
+				if !op.tryLaterLocked() {
+					return syscall.EIO
+				}
+				later = true
 			}
 		}
+	}
+	if later {
+		return errFUSETimeout
 	}
 	return nil
 }
@@ -264,7 +288,7 @@ func (c *namespaceCoordinator) beginShallow(names []string) *namespaceOperation 
 func (c *namespaceCoordinator) beginScoped(names []string, shallow bool) *namespaceOperation {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Failed operations stay (H8) but no longer take a slot: after a failed
+	// Failed operations stay until they are settled (namespace_settle.go) but take no slot: after a failed
 	// save the volume keeps working, so failures could pile up to the cap
 	// and refuse every later mutation (review L1 of #100). They still block
 	// their own names below.
@@ -299,6 +323,9 @@ func (c *namespaceCoordinator) beginScoped(names []string, shallow bool) *namesp
 		c.active = make(map[*namespaceOperation][]string)
 		c.changed = make(chan struct{})
 	}
+	if c.quit == nil {
+		c.quit = make(chan struct{})
+	}
 	op := &namespaceOperation{owner: c, shallow: shallow}
 	c.active[op] = clean
 	for name, epoch := range c.reads {
@@ -321,15 +348,35 @@ func (op *namespaceOperation) checkpoint(phase, name string) {
 func (op *namespaceOperation) finish(err error) {
 	c := op.owner
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	// A failed publication after a successful mutation has no safe retry by
-	// name. Keep the scope blocked until recovery is implemented (H8).
-	if op.poison || (op.mutated && err != nil) {
-		op.failed = true
+	names, held := c.active[op]
+	// A failed publication after a mutation has no safe retry by name. The
+	// names stay held until the volume shows what they are (H8).
+	failed := held && (op.poison || (op.mutated && err != nil))
+	var settle func() error
+	if failed {
+		op.failed, op.failedAt = true, time.Now()
+		if settle = op.settle; settle == nil && c.settle != nil {
+			settle = func() error { return c.settle(names) }
+		}
+		if c.stopping {
+			settle = nil
+		}
+		op.settling = settle != nil
 	} else {
 		delete(c.active, op)
 	}
-	close(c.changed)
+	c.signalLocked()
+	c.mu.Unlock()
+	if failed {
+		c.settleFailed(op, names, err, settle)
+	}
+}
+
+// signalLocked wakes everyone who waits for a change of the active set.
+func (c *namespaceCoordinator) signalLocked() {
+	if c.changed != nil {
+		close(c.changed)
+	}
 	c.changed = make(chan struct{})
 }
 
@@ -339,12 +386,20 @@ func (c *namespaceCoordinator) stop(timeout time.Duration) bool {
 	for {
 		c.mu.Lock()
 		c.stopping = true
+		if c.quit == nil {
+			c.quit = make(chan struct{})
+		}
+		select {
+		case <-c.quit:
+		default:
+			close(c.quit)
+		}
 		if len(c.active) == 0 {
 			c.mu.Unlock()
 			return true
 		}
 		for op := range c.active {
-			if op.failed {
+			if op.failed && !op.settling {
 				c.mu.Unlock()
 				return false
 			}
@@ -373,7 +428,7 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 	}
 	op := h.namespace.begin(names)
 	if op == nil {
-		return zero, errFUSETimeout
+		return zero, h.namespace.refusal(names...)
 	}
 	if time.Until(deadline) <= 0 {
 		op.finish(nil)

@@ -281,7 +281,7 @@ func TestOwnSaveRenameSurvivesUnrelatedMirrorWrite(t *testing.T) {
 }
 
 // The relaxed check still refuses a destination that appeared meanwhile.
-func TestOwnSaveRenameRefusesDestinationCreatedMeanwhile(t *testing.T) {
+func TestOwnSaveRenameRecordsTheVolumeWhenTheMirrorChanged(t *testing.T) {
 	jfs, store, root := newIntegrityHarness(t)
 	t.Cleanup(func() { discardFailedNamespaceForTest(jfs.handler) })
 	const from, to = "w/proj/r0.prproj", "w/proj/r0-renamed.prproj"
@@ -295,8 +295,16 @@ func TestOwnSaveRenameRefusesDestinationCreatedMeanwhile(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if err := jfs.Rename(from, to); !errors.Is(err, metadata.ErrMirrorConflict) {
-		t.Fatalf("rename onto a destination created meanwhile = %v, want ErrMirrorConflict", err)
+	// The mirror refuses the publication, but the file has its new name: the
+	// rename worked, and the mirror takes what the volume shows.
+	if err := jfs.Rename(from, to); err != nil {
+		t.Fatalf("rename = %v", err)
+	}
+	if e := store.LookupByPath(to); e == nil || e.Size != 4096 || store.LookupByPath(from) != nil {
+		t.Fatalf("mirror after the rename: %+v at the new name, %+v at the old one", e, store.LookupByPath(from))
+	}
+	if len(onDisk(t, root, to)) != 4096 {
+		t.Fatal("the volume does not have the renamed file")
 	}
 }
 

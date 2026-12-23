@@ -487,11 +487,12 @@ func TestExclusiveCreateReplayNeedsItsVerifier(t *testing.T) {
 var createModes = []struct {
 	name string
 	how  nfslib.CreateHow
-	// exists: the create must fail NFS3ERR_EXIST and change nothing.
-	// Otherwise (UNCHECKED) it opens the existing file as that same file.
+	// exists: the create must fail NFS3ERR_EXIST. No mode changes the file
+	// (create_existing.go; the RPC layer applies a size).
 	exists bool
 }{
-	{"unchecked", nfslib.CreateHow{Mode: nfslib.CreateUnchecked}, false},
+	{"unchecked", nfslib.CreateHow{Mode: nfslib.CreateUnchecked}, true},
+	{"unchecked with a size", nfslib.CreateHow{Mode: nfslib.CreateUnchecked, Size: new(uint64)}, false},
 	{"guarded", nfslib.CreateHow{Mode: nfslib.CreateGuarded}, true},
 	{"exclusive", nfslib.CreateHow{Mode: nfslib.CreateExclusive, Verifier: [8]byte{4, 2}}, true},
 }
@@ -584,9 +585,8 @@ func TestCreateOfSpooledNameKeepsPendingBytes(t *testing.T) {
 	}
 }
 
-// The same against a file the spool already delivered. UNCHECKED replaces
-// it through a fresh entry, as before, but as the same file (an offline
-// SETATTR size 0 does the same); GUARDED and EXCLUSIVE leave it alone.
+// The same against a file the spool already delivered: no mode opens a new,
+// empty upload over it.
 func TestCreateOfDrainedNameKeepsItsInode(t *testing.T) {
 	for _, mode := range createModes {
 		t.Run(mode.name, func(t *testing.T) {
@@ -609,21 +609,11 @@ func TestCreateOfDrainedNameKeepsItsInode(t *testing.T) {
 			if got := jfs.handler.ToHandle(jfs, []string{name}); !bytes.Equal(got, held) {
 				t.Fatalf("the name's handle changed: %x -> %x", held, got)
 			}
-			entry, spooled := spool.LookupActive(name)
-			if mode.exists {
-				if spooled {
-					t.Fatal("a refused create opened a spool entry")
-				}
-				if got, err := os.ReadFile(filepath.Join(fuseRoot, name)); err != nil || !bytes.Equal(got, payload) {
-					t.Fatalf("delivered file after a refused create: %d bytes, %v", len(got), err)
-				}
-				return
+			if _, spooled := spool.LookupActive(name); spooled {
+				t.Fatal("a create of an existing file opened a spool entry")
 			}
-			if !spooled {
-				t.Fatal("unchecked create opened no spool entry")
-			}
-			if e := jfs.handler.store.LookupByPath(name); e == nil || e.Inode != entry.Inode() {
-				t.Fatalf("mirror row %+v disagrees with the spool entry's inode %d", e, entry.Inode())
+			if got, err := os.ReadFile(filepath.Join(fuseRoot, name)); err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("delivered file after the create: %d bytes, %v", len(got), err)
 			}
 		})
 	}
@@ -735,7 +725,7 @@ func TestExclusiveCreateJukeboxResendOnSpool(t *testing.T) {
 }
 
 // A live entry whose mirror row carries another inode (left by the old
-// re-minting create): an UNCHECKED create re-keys the row to the entry, whose
+// re-minting create): a create re-keys the row to the entry, whose
 // inode is fixed, and keeps the bytes.
 func TestCreateRekeysMirrorRowToLiveEntry(t *testing.T) {
 	jfs, spool, drainer, fuseRoot := newSpoolWiredHandlerNoDrain(t)
@@ -751,7 +741,7 @@ func TestCreateRekeysMirrorRowToLiveEntry(t *testing.T) {
 	if err := jfs.handler.store.Insert(stray); err != nil {
 		t.Fatal(err)
 	}
-	createModeOnce(t, jfs, name, nfslib.CreateHow{Mode: nfslib.CreateUnchecked}, false)
+	createModeOnce(t, jfs, name, nfslib.CreateHow{Mode: nfslib.CreateUnchecked}, true)
 	if e := jfs.handler.store.LookupByPath(name); e == nil || e.Inode != entry.Inode() {
 		t.Fatalf("mirror row %+v, want the entry's inode %d", e, entry.Inode())
 	}
@@ -765,9 +755,8 @@ func TestCreateRekeysMirrorRowToLiveEntry(t *testing.T) {
 	}
 }
 
-// An entry the sweeper finalized but the drainer has not claimed (ready):
-// an UNCHECKED create reopens that entry in place as the same file, and the
-// writer carries on; GUARDED and EXCLUSIVE refuse it.
+// An entry the sweeper finalized but the drainer has not claimed (ready): no
+// create touches it, and the writer's next WRITE reopens it in place.
 func TestCreateOfReadyEntryReopensIt(t *testing.T) {
 	for _, mode := range createModes {
 		t.Run(mode.name, func(t *testing.T) {
@@ -793,12 +782,8 @@ func TestCreateOfReadyEntryReopensIt(t *testing.T) {
 			if now, ok := spool.LookupActive(name); !ok || now != entry {
 				t.Fatal("the create replaced the ready entry")
 			}
-			if mode.exists {
-				if entry.writing.Load() {
-					t.Fatal("a refused create reopened the entry")
-				}
-			} else if !entry.writing.Load() {
-				t.Fatal("unchecked create did not reopen the ready entry")
+			if entry.writing.Load() {
+				t.Fatal("the create reopened the entry")
 			}
 			tail := patternedPayload(64<<10, 8)
 			wf, err := jfs.OpenFile(name, os.O_RDWR, 0)

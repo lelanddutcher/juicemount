@@ -330,14 +330,21 @@ func TestDrainFinalRetainedFDCloseFailureKeepsCustody(t *testing.T) {
 		t.Errorf("capacity released: before=%d after=%d", usedBefore, used)
 	}
 	row, err := spool.Meta().Get(id)
-	if err != nil || row.DrainState != metadata.DrainDone {
-		t.Errorf("row=%+v err=%v, want held done", row, err)
+	if err != nil || row.DrainState != metadata.DrainReady {
+		t.Errorf("row=%+v err=%v, want a row that is sent again", row, err)
 	}
 	if _, err := os.Stat(active.SpoolFilePath()); err != nil {
 		t.Errorf("private source lost: %v", err)
 	}
 	var holds int
-	if err := jfs.handler.store.DB().QueryRow(`SELECT count(*) FROM spool_completion_holds WHERE spool_id=?`, id).Scan(&holds); err != nil || holds != 1 {
-		t.Errorf("FULL hold count=%d err=%v", holds, err)
+	if err := jfs.handler.store.DB().QueryRow(`SELECT count(*) FROM spool_completion_holds WHERE spool_id=?`, id).Scan(&holds); err != nil || holds != 0 {
+		t.Errorf("completion holds=%d err=%v, want none on a row that is sent again", holds, err)
+	}
+	drainer.SetOnDrainEffects(realEffects)
+	for n := 0; n < 100 && drainer.Metrics().DrainsSucceeded.Load() == 0; n++ {
+		drainAllForTest(t, drainer)
+	}
+	if used, _ := spool.Capacity(); used != 0 {
+		t.Errorf("%d bytes still wait after the retry", used)
 	}
 }
