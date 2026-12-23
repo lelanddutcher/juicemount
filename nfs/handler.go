@@ -2458,10 +2458,17 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 		return h.export.handle(e.Inode)
 	}
 
-	// Fallback: entry not in cache yet (just created, or FUSE-only).
-	// Generate a deterministic handle AND insert a cache entry so that
-	// FromHandle can resolve it. Without this, the handle is unresolvable
-	// and the client gets NFSStatusStale on subsequent operations.
+	// No row: a save whose CREATE is still being recorded, or a name that was
+	// renamed or removed since the caller saw it. Answer with a handle that
+	// FromHandle resolves by path (RecordSyntheticHandle), and leave the mirror
+	// alone. A row made up here outlived its name: x.tmp stayed listed after it
+	// was renamed to x, and a resent RENAME took it for a real source.
+	if spool := h.spool.Load(); spool != nil {
+		if save, ok := spool.LookupActive(fullPath); ok && save.Inode()&(1<<63) != 0 {
+			h.store.RecordSyntheticHandle(save.Inode(), fullPath)
+			return h.export.handle(save.Inode()) // the one CREATE will answer
+		}
+	}
 	hash := fnv.New64a()
 	hash.Write([]byte(fullPath))
 	inode := hash.Sum64() | (1 << 63) // high bit set = synthetic
@@ -2473,33 +2480,6 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 			}
 		}
 	}
-
-	// QA-18 fix (2026-05-17): determine the REAL IsDir from FUSE before
-	// fabricating the cache entry. Previously this hardcoded IsDir=false,
-	// which under cache pressure (BulkInsert evictOldest pushing a parent
-	// directory out of the cache after rapid sibling creates) re-created
-	// the directory's cache entry as a regular file. Subsequent NFS
-	// LOOKUPs for that path saw type=NF3REG, and any child operation
-	// (create/open/mkdir under it) returned ENOTDIR to the client.
-	// Reproducer: scripts/qa-suite/02-finder.sh "1000 × 1 KiB" test at
-	// file-390 ("Not a directory").
-	//
-	// Lstat against FUSE adds one syscall, but this path only fires on
-	// a cache miss — already a slow path. Guard with the same 2-second
-	// FUSE-wedge timeout the phantom-purge uses so a stalled juicefs
-	// daemon can't block every NFS LOOKUP that lands in this fallback.
-	// On Lstat failure / timeout / nil-fi, we fall back to the original
-	// hardcoded false; the entry will be corrected on the next sync or
-	// LOOKUP that succeeds.
-	isDir := false
-	// (parameter `path` shadows the package here; use string concat.)
-	if fi, ok := h.lstatRel(metrics.FUSESrcForeground, fullPath, 2*time.Second); ok && fi != nil {
-		isDir = fi.IsDir()
-	}
-	entry := metadata.MakeEntry(fullPath, isDir, 0, time.Now(), inode)
-	h.noteSingleChildInsert(fullPath)
-	h.store.InsertToCache(entry)
-	go h.store.Insert(entry) // persist async
 
 	// Remember this synthetic handle → path mapping PERMANENTLY (until FIFO
 	// eviction), separate from the inodeCache. The 30s reconcile replaces this
@@ -2808,6 +2788,9 @@ func (h *JuiceMountHandler) tryRecoverEvicted(inode uint64) (*metadata.Entry, bo
 func (h *JuiceMountHandler) InvalidateHandle(f billy.Filesystem, handle []byte) error {
 	return nil // deterministic handles never go stale
 }
+
+// StableHandles implements nfslib.StableHandler.
+func (h *JuiceMountHandler) StableHandles() {}
 
 func (h *JuiceMountHandler) HandleLimit() int {
 	return 10000 // deterministic handles have no real limit; large value
@@ -5180,13 +5163,16 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// renameOnce answers such a resend; this covers one it cannot match. The
 	// mirror (durable) and the spool vouch for known sources, so only an
 	// unmirrored one costs the backend probe os.Rename would make anyway.
-	if spool := jfs.handler.spool.Load(); spool != nil && oldEntry == nil && oldpath != newpath {
-		if _, ok := spool.LookupActive(oldpath); !ok {
-			if row, err := spool.meta.LookupByPath(oldpath); err != nil || row == nil {
-				if _, err := jfs.handler.lstatErr(oldpath); os.IsNotExist(err) {
-					return err
-				}
-			}
+	//
+	// The mirror alone does not vouch for a source when the destination has an
+	// upload waiting: a stale row (a late echo, or a row made up for a handle)
+	// let a resent RENAME through, and the cancel deleted the only copy of the
+	// file the first one had moved there. Any other answer than "it is there"
+	// stops here too, before something is lost.
+	if spool := jfs.handler.spool.Load(); spool != nil && oldpath != newpath && !pendingSource &&
+		(oldEntry == nil || spool.waitsForUpload(newpath)) && !spool.waitsForUpload(oldpath) {
+		if _, err := jfs.handler.lstatErr(oldpath); err != nil {
+			return err
 		}
 	}
 	migrated := 0

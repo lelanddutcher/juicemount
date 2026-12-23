@@ -58,7 +58,7 @@ func removeEntry(w *response, userHandle Handler, rmdir bool) error {
 	preCacheData := ToFileAttribute(dirInfo, fullPath).AsCache()
 
 	toDelete := fs.Join(append(path, string(obj.Filename))...)
-	toDeleteHandle := userHandle.ToHandle(fs, append(path, string(obj.Filename)))
+	toDeleteHandle := handleToInvalidate(userHandle, fs, append(path, string(obj.Filename)))
 
 	if scoped, ok := fs.(MutationPrincipalSetter); ok {
 		scoped.SetMutationPrincipal(requestPrincipal(w.req))
