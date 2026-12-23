@@ -20,9 +20,15 @@ func (p *peerApp) lateRename(t *testing.T, name string, size int64) metadata.Mir
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.redis.teammate(metadata.MetadataEvent{Op: "rename", Path: name[1:], OldPath: name[1:] + ".tmp",
-		Size: size, Mtime: info.ModTime().Unix(), Inode: inodeOf(info)})
+	// An event for a file that a call of our app still holds is dropped, so it is
+	// sent again until it has worked.
+	var sent time.Time
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+		if time.Since(sent) > time.Second {
+			sent = time.Now()
+			p.redis.teammate(metadata.MetadataEvent{Op: "rename", Path: name[1:], OldPath: name[1:] + ".tmp",
+				Size: size, Mtime: info.ModTime().Unix(), Inode: inodeOf(info)})
+		}
 		if row := p.store.LookupByPath(name[1:]); row != nil && row.Size == size {
 			return row.Version
 		}
