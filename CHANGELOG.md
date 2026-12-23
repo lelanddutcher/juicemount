@@ -4,6 +4,11 @@
 
 ### Server
 
+- Link becomes ready on a NAS that cannot reach GitHub. Headscale asked GitHub
+  for a newer version with nearly every command. Where a firewall drops such
+  traffic, each command took 30 s, the Manager stopped waiting after 10 s, and
+  Macs could not connect from outside. The Manager turns that question off now,
+  also for existing installs.
 - **Backups work with every destination kind.** S3, B2, SFTP and WebDAV
   backups failed at the start: the Manager gave the address and the login to
   juicefs in a form that it does not read. All six kinds (with folder and
