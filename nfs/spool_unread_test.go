@@ -258,6 +258,9 @@ func TestUnreadSaveIsProvenBeforeItGoesOn(t *testing.T) {
 		t.Fatalf("the good save does not go on: %+v", r)
 	}
 	requireHeld(t, next.Meta(), row("damaged.mov").ID)
+	if names := next.namesToShow.list(); len(names) != 1 || names["damaged.mov"] != row("damaged.mov").ID {
+		t.Fatalf("these names wait for the server's file: %v", names)
+	}
 	if used, _ := next.Capacity(); used != 20<<10 {
 		t.Fatalf("%d bytes reserved, want one save", used)
 	}

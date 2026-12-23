@@ -85,6 +85,9 @@ struct FailedSavesProbe {
         expect("not saved: title", failed.title, "The files were not saved")
         has("not saved: reason", failed.text, "no home folder")
         has("not saved: nothing lost", failed.text, "Nothing was deleted")
+        let none = FailedSaves.savedWindow(.init(ok: true, folder: "/x", saved: [], left: [.init(path: "c.mov", error: "disk full")], error: nil))
+        expect("none saved: title", none.title, "The files were not saved")
+        expect("none saved: which and why", none.list, ["c.mov: disk full"])
         expect("nothing to save", FailedSaves.savedWindow(.init(ok: true, folder: "", saved: [], left: [], error: nil)).title, "There is nothing to save")
         has("save without an answer", FailedSaves.savedWindow(nil).text, "Nothing was deleted")
 
