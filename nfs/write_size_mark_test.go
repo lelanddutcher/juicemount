@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,8 +70,14 @@ func TestMarkOutlivesTheRowsLocalInode(t *testing.T) {
 func TestLateAnswerAfterALateEventKeepsTheMark(t *testing.T) {
 	for _, feed := range []string{"attribute push", "folder"} {
 		t.Run(feed, func(t *testing.T) {
+			// The answer must reach the Store, not wait for another reason: it
+			// comes soon after a change that the push has shown.
+			t.Setenv("JM_PEER_REFRESH_INTERVAL", "0")
 			p := startPeerApp(t)
 			defer p.stop()
+			p.redis.mu.Lock()
+			p.redis.noEcho = true // an echo that lands with the answer makes the feed drop it
+			p.redis.mu.Unlock()
 			c := p.dial()
 			const name = "/grow.mov"
 			x := &oldHandleCase{T: t, p: p, c: c, name: name}
@@ -116,6 +123,19 @@ func TestLateAnswerAfterALateEventKeepsTheMark(t *testing.T) {
 			if n := c.sizeOf(name); n != want {
 				t.Fatalf("before the answer: %d, want %d", n, want)
 			}
+			// From here on Redis has our line. What still says the old size is
+			// the held answer, and it must not count as newer than our write.
+			var reports atomic.Int32
+			h := p.srv.Handler()
+			p.store.SetOnFreshSize(func(path string, size int64, proven bool) bool {
+				if path == name[1:] {
+					if proven && size == old {
+						t.Errorf("the held answer counts as newer than our write")
+					}
+					reports.Add(1)
+				}
+				return h.onFreshSize(path, size, proven)
+			})
 			close(release)
 			// The size is right when the answer lands, and all the time until the
 			// row is right too: the file is read again, without a new event.
@@ -126,11 +146,11 @@ func TestLateAnswerAfterALateEventKeepsTheMark(t *testing.T) {
 				if n := c.sizeOf(name); n != want {
 					t.Fatalf("the size stepped back to %d, want %d (the answer has landed: %v)", n, want, landed)
 				}
-				if row.Size == want {
+				if row.Size == want && reports.Load() > 0 {
 					return
 				}
 				if time.Now().After(end) {
-					t.Fatalf("the row still has %d bytes (the answer has landed: %v)", row.Size, landed)
+					t.Fatalf("the row still has %d bytes (the answer has landed: %v, reports: %d)", row.Size, landed, reports.Load())
 				}
 			}
 		})
