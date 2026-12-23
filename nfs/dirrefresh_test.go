@@ -931,21 +931,23 @@ func TestForegroundColdListingIncompletePass(t *testing.T) {
 	wantNames(t, "ReadDir after re-list", infos, "a.txt", "b.txt", "c.txt")
 }
 
-// TestSingleRowInsertRelistsFolder: a Stat or ToHandle cache miss inserts
-// one row. Into a folder with no rows, READDIR would serve that row as the
-// whole folder (Premiere resolving a project's media). The folder is
-// recorded, so on a slow link its next readdir re-lists it.
+// TestSingleRowInsertRelistsFolder: a Stat cache miss inserts one row. Into a
+// folder with no rows, READDIR would serve that row as the whole folder
+// (Premiere resolving a project's media). The folder is recorded, so on a slow
+// link its next readdir re-lists it. A ToHandle cache miss inserts no row, and
+// the next readdir lists the folder as one that was never listed.
 func TestSingleRowInsertRelistsFolder(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
+		rows   int
 		insert func(jfs *juiceFS, p string)
 	}{
-		{"Stat", func(jfs *juiceFS, p string) {
+		{"Stat", 1, func(jfs *juiceFS, p string) {
 			if _, err := jfs.Stat(p); err != nil {
 				t.Fatalf("Stat(%s): %v", p, err)
 			}
 		}},
-		{"ToHandle", func(jfs *juiceFS, p string) {
+		{"ToHandle", 0, func(jfs *juiceFS, p string) {
 			if jfs.handler.ToHandle(jfs, strings.Split(p, "/")) == nil {
 				t.Fatalf("ToHandle(%s) = nil", p)
 			}
@@ -957,8 +959,12 @@ func TestSingleRowInsertRelistsFolder(t *testing.T) {
 			mkFUSEDir(t, fuseRoot, "proj/media", "clip1.mov", "clip2.mov", "clip3.mov")
 
 			tc.insert(jfs, "proj/media/clip1.mov")
-			if !pollUntil(t, 5*time.Second, mirrorHasNChildren(store, "proj/media", 1)) {
-				t.Fatal("the cache miss did not insert its row (test inconclusive)")
+			if tc.rows == 0 {
+				time.Sleep(200 * time.Millisecond) // a row would be written in the background
+			}
+			if !pollUntil(t, 5*time.Second, mirrorHasNChildren(store, "proj/media", tc.rows)) {
+				kids, _ := store.ListChildren("proj/media")
+				t.Fatalf("the cache miss left %d rows, want %d", len(kids), tc.rows)
 			}
 			if _, err := jfs.ReadDir("proj/media"); err != nil {
 				t.Fatal(err)
