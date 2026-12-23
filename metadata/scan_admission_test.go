@@ -117,3 +117,40 @@ func TestScanDeleteBatchRefusesNonemptyDirectory(t *testing.T) {
 		})
 	}
 }
+
+// A scan starts while this Mac writes a file. The scan leaves the row alone, in
+// memory too: the WRITE has to know its own row when it ends.
+func TestScanClearLocalOnlyBatchLeavesAnOwnedRow(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "store.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, p := range []string{"written.mov", "other.mov"} {
+		if err := s.Insert(&Entry{Path: p, Name: p, Inode: uint64(len(p)), LocalOnly: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expected, err := s.CaptureMirror("written.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetForegroundOwner(func(p string) bool { return p == "written.mov" })
+	epoch, err := s.CaptureStoreEpoch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ScanClearLocalOnlyBatch([]string{"written.mov", "other.mov"}, epoch); err != nil {
+		t.Fatal(err)
+	}
+	if e := s.LookupByPath("other.mov"); e.LocalOnly {
+		t.Error("the scan did not clear the row that nobody writes")
+	}
+	if e := s.LookupByPath("written.mov"); !e.LocalOnly || e.Version != expected {
+		t.Errorf("the row of the written file is now %+v, local only %v; the WRITE knows %+v", e.Version, e.LocalOnly, expected)
+	}
+	if _, err := s.BeginOnlineMutation(expected, OnlineMutation{Kind: "write", Path: "written.mov",
+		BackingIdentity: "1:1", MountGeneration: "m", TargetEOF: 4, WriteLength: 4}); err != nil {
+		t.Errorf("the WRITE after the scan: %v", err)
+	}
+}
