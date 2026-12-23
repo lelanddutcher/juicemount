@@ -184,7 +184,7 @@ func (s *Store) MovesEnded() uint64 {
 // it: a folder rename that covers dir is being applied or has ended since, or
 // dir is the former name of one that ended a moment before mark.
 func (s *Store) MovedSince(mark uint64, dir string) bool {
-	if s.moving(dir) {
+	if s.Moving(dir) {
 		return true
 	}
 	s.movesMu.Lock()
@@ -197,8 +197,8 @@ func (s *Store) MovedSince(mark uint64, dir string) bool {
 	return since || (former && s.LookupByPath(dir) == nil)
 }
 
-// moving reports that a rename which covers p is announced and has not ended.
-func (s *Store) moving(p string) bool {
+// Moving reports that a rename which covers p is announced and has not ended.
+func (s *Store) Moving(p string) bool {
 	moves := s.subtreeMoves.Load()
 	return moves != nil && slices.ContainsFunc(*moves, func(m *subtreeMove) bool { return m.covers(p) })
 }

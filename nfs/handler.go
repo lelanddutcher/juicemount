@@ -5236,8 +5236,15 @@ func (jfs *juiceFS) observeRename(oldpath, newpath string) (oldEntry, destEntry 
 		if hook := jfs.handler.testRenameObserved; hook != nil {
 			hook()
 		}
-		tokens, err = jfs.captureRename(oldEntry, destEntry, oldpath, newpath)
-		if !errors.Is(err, metadata.ErrMirrorConflict) || try == 20 {
+		// A teammate's rename of the folder that is being applied changes both
+		// rows. One that is announced from here on sees that this operation
+		// owns the names, and leaves them alone.
+		if s := jfs.handler.store; s.Moving(oldpath) || s.Moving(newpath) {
+			err = errFUSETimeout
+		} else {
+			tokens, err = jfs.captureRename(oldEntry, destEntry, oldpath, newpath)
+		}
+		if !(errors.Is(err, metadata.ErrMirrorConflict) || errors.Is(err, errFUSETimeout)) || try == 20 {
 			return oldEntry, destEntry, tokens, err
 		}
 		time.Sleep(10 * time.Millisecond)

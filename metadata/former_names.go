@@ -154,6 +154,7 @@ type movedAway struct {
 	isDir    bool
 	move     *subtreeMove // announced
 	former   []*Entry     // of standIn
+	own      bool         // this client is renaming it
 }
 
 // findMoved returns the other rows of the entries' inodes, from SQLite: the
@@ -260,7 +261,10 @@ func decodeInodeNlink(attr []byte) uint64 {
 
 // announceMovedFolders makes requests wait for the folders a folder read found
 // at a new path, before the read publishes that path. followMovedFolders ends
-// the wait. A save below a folder stays listed. token is the read's; it does not
+// the wait. A save below a folder stays listed. A folder that this client itself
+// is renaming is not touched: that rename has the version of its row in hand and
+// moves its rows. It looks for an announced move first (nfs observeRename), and
+// this looks for a rename after it announced one. token is the read's; it does not
 // expire by what is done here.
 func (rc *RedisClient) announceMovedFolders(folders []movedAway, token *scanBaselineToken) {
 	rc.lifecycleMu.Lock()
@@ -272,6 +276,12 @@ func (rc *RedisClient) announceMovedFolders(folders []movedAway, token *scanBase
 	}
 	for i, m := range folders {
 		folders[i].move = rc.announceFolderMoveLocked(m.old, m.new, 0)
+		if folders[i].own = rc.store.ForegroundOwned(m.old) || rc.store.ForegroundOwned(m.new); folders[i].own {
+			if folders[i].move != nil {
+				rc.store.endMove(folders[i].move)
+			}
+			continue
+		}
 		folders[i].former = rc.standIn(m.old, m.new, m.inode)
 	}
 	token.publication = rc.publicationGeneration
@@ -281,6 +291,9 @@ func (rc *RedisClient) announceMovedFolders(folders []movedAway, token *scanBase
 // row the read has published moves.
 func (rc *RedisClient) followMovedFolders(folders []movedAway) {
 	for _, m := range folders {
+		if m.own {
+			continue
+		}
 		rc.lifecycleMu.Lock()
 		rc.store.replacementObservationMu.Lock()
 		if at := rc.store.LookupByPath(m.new); at != nil && at.Inode == m.inode {

@@ -364,7 +364,7 @@ func (rc *RedisClient) settleLeftovers() {
 
 // settleLeftover reports that nothing of m is left to do.
 func (rc *RedisClient) settleLeftover(m leftoverMove) bool {
-	if rc.folderMoves.busy(m.Old) || rc.store.moving(m.Old) {
+	if rc.folderMoves.busy(m.Old) || rc.store.Moving(m.Old) {
 		return false
 	}
 	done, above := true, ""
@@ -428,7 +428,7 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 	// An upload that ended since the question made the answer an old one, and a
 	// rename that is announced can still be taken back.
 	now, err := rc.lookBelow(dir)
-	if err != nil || rc.store.moving(dir) || now.mark != asked.mark {
+	if err != nil || rc.store.Moving(dir) || now.mark != asked.mark {
 		return false
 	}
 	folder := rc.store.ownerOf(m.Inode)

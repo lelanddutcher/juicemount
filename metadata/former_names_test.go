@@ -369,6 +369,37 @@ func TestAFolderReadThatFailsAfterTheStandIn(t *testing.T) {
 	r.want(t, "Day1/sub", "clip3.mov")
 }
 
+// This client renames a folder in which one of its saves waits. The folder read
+// that its own rename causes must leave the rows to the rename, or the rename
+// cannot be recorded and both names answer with errors.
+func TestAFolderReadDuringThisClientsOwnRename(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	mine := MakeEntry("Day1/clip1.mov", false, 4242, time.Now(), 11)
+	mine.LocalOnly = true
+	r.put(t, mine)
+	r.rc.SetSpoolGuard(func(p string) bool { return strings.HasSuffix(p, "/clip1.mov") })
+	r.s.SetForegroundOwner(func(p string) bool { return pathWithin(p, "Day1") || pathWithin(p, "Day1_selects") })
+	source, destination, err := r.s.CaptureRename("Day1", "Day1_selects")
+	if err != nil {
+		t.Fatal(err)
+	}
+	volumeAfterRename(r)
+	_ = r.rc.reconcileDir(1) // what the rename holds is read again later
+	if r.s.Moving("Day1") {
+		t.Error("requests wait for a rename that this client makes itself")
+	}
+	if _, err := r.s.RenameExpectedWithParent(source, destination, MirrorToken{}); err != nil {
+		t.Fatalf("the rename is not recorded: %v", err)
+	}
+	r.s.SetForegroundOwner(nil)
+	r.read(t, 1, 10, 13)
+	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+	if e := r.s.LookupByPath("Day1"); e != nil {
+		t.Errorf("the old name is still there: %+v", e)
+	}
+}
+
 // B lists the folder a file was moved to before the event comes, and B's own
 // WRITE to the file is announced under its former name after the event.
 func TestALateEventDoesNotBringAFormerNameBack(t *testing.T) {

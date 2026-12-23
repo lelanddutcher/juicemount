@@ -23,6 +23,8 @@
   upload ends at that moment.
 - A rename on this Mac no longer fails with "input/output error" because a
   teammate's change of the same file arrived at the same moment.
+- A Mac that moves a folder in which one of its own saves still uploads no longer
+  answers with "input/output error" for that folder afterwards.
 - All names of a file with several hard links are listed. Of two names in
   different folders the Mac showed only the last one it had read.
 - A file or folder renamed by a machine that sends no change messages (a
