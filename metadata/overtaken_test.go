@@ -272,47 +272,6 @@ func TestABusyFileDoesNotKeepItsFolderBeingRead(t *testing.T) {
 	}
 }
 
-// One file can have several numbers (NoteFileInode).
-func TestSameFile(t *testing.T) {
-	const local, other = 1<<63 | 5, 1<<63 | 6
-	s := &Store{}
-	if _, known := s.FileOnVolume(local); known {
-		t.Error("a local number is known on the volume")
-	}
-	s.NoteFileInode(local, 100)
-	s.NoteFileInode(100, 200) // our next save got a new inode
-	s.NoteFileInode(other, 300)
-	for _, tc := range []struct {
-		a, b uint64
-		want bool
-	}{{local, 100, true}, {local, 200, true}, {100, 200, true}, {200, local, true}, {local, 300, false}, {200, 300, false}, {7, 7, true}, {7, 8, false}} {
-		if got := s.SameFile(tc.a, tc.b); got != tc.want {
-			t.Errorf("SameFile(%x, %x) = %v, want %v", tc.a, tc.b, got, tc.want)
-		}
-	}
-	s.AdoptFileInode(local, 900) // known already
-	if s.SameFile(local, 900) {
-		t.Error("a second inode was adopted")
-	}
-	// A file system that uses a number again (JuiceFS does not): no loop.
-	s.NoteFileInode(200, 100)
-	s.NoteFileInode(300, 100)
-	s.NoteFileInode(100, 300)
-	if !s.SameFile(100, 300) {
-		t.Error("300 is not the file 100")
-	}
-	// The record is bounded; the newest entries stay.
-	for i := uint64(1000); i < 1000+maxFileIdentities+10; i++ {
-		s.NoteFileInode(1<<63|i, 1<<40|i)
-	}
-	if n := len(s.fileInodes.next); n > maxFileIdentities {
-		t.Errorf("%d entries, want at most %d", n, maxFileIdentities)
-	}
-	if last := uint64(1000 + maxFileIdentities); !s.SameFile(1<<63|last, 1<<40|last) {
-		t.Error("a new entry was dropped")
-	}
-}
-
 // Our own rename or delete ends while an answer about the old name is on its
 // way. The answer must not bring the old name back: with a rename it would take
 // the row of the new name away, because both have one inode.

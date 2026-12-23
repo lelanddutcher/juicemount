@@ -296,7 +296,7 @@ func TestWriteThroughAnOldHandleNeverReachesAnotherFile(t *testing.T) {
 				h := x.p.srv.Handler()
 				number := h.nextSyntheticInode()
 				h.store.RecordSyntheticHandle(number, x.name[1:])
-				h.store.NoteFileInode(number, inodeOf(info))
+				h.store.NoteFileInode(x.name[1:], number, inodeOf(info))
 				fh = h.export.handle(number)
 			}
 			if err := os.Remove(x.p.volume(x.name)); err != nil {

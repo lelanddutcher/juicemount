@@ -226,7 +226,7 @@ func (b *drainBatcher) commitExactCohort(batch []pendingDrain) {
 			continue
 		}
 		ready = append(ready, admitted{p: p, op: op})
-		items = append(items, itemsForPending(p))
+		items = append(items, d.commitItem(p))
 	}
 	if len(ready) == 0 {
 		return
@@ -277,7 +277,7 @@ func (b *drainBatcher) commitAndDisposeLegacy(batch []pendingDrain) {
 
 	items := make([]metadata.DrainCommitItem, len(batch))
 	for i, p := range batch {
-		items[i] = itemsForPending(p)
+		items[i] = d.commitItem(p)
 	}
 
 	results, err := d.onBatchDrainComplete(items)
@@ -384,7 +384,7 @@ func (d *Drainer) completeInline(p pendingDrain) {
 		d.holdCompletion(p.row, errors.New("drainer: exact-size completion hook not wired"))
 		return
 	}
-	result, err := d.onDrainCommit(itemsForPending(p))
+	result, err := d.onDrainCommit(d.commitItem(p))
 	if err != nil {
 		d.holdCompletion(p.row, err)
 		return
@@ -492,6 +492,15 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 	if d.onDrainSucceeded != nil {
 		d.onDrainSucceeded(p.row.NFSPath)
 	}
+}
+
+// commitItem is itemsForPending with the number that the save's handles carry.
+func (d *Drainer) commitItem(p pendingDrain) metadata.DrainCommitItem {
+	item := itemsForPending(p)
+	if e, ok := d.spool.index.Lookup(p.row.NFSPath); ok && e.ID() == p.row.ID {
+		item.Inode = e.Inode()
+	}
+	return item
 }
 
 func itemsForPending(p pendingDrain) metadata.DrainCommitItem {

@@ -414,7 +414,7 @@ type Store struct {
 	syntheticHandles map[uint64]string
 	syntheticOrder   []uint64
 
-	// fileInodes: the numbers one file has had (file_identity.go). Own lock.
+	// fileInodes: the numbers one file has had (file_identity.go).
 	fileInodes fileIdentities
 
 	// serve holds the lazily-prepared SQLite serve statements used by the
@@ -445,7 +445,8 @@ type Store struct {
 // in-flight working set — because a synthetic handle must stay resolvable for
 // the file's lifetime; evicting the oldest can only re-expose ESTALE for a
 // handle the client has almost certainly already refreshed via LOOKUP.
-const maxSyntheticHandles = 1 << 20 // ~1M
+// A variable for tests.
+var maxSyntheticHandles = 1 << 20 // ~1M
 
 // RecordSyntheticHandle remembers that a synthetic inode was handed out for
 // path (called from ToHandle). No-op for non-synthetic inodes. Idempotent.
@@ -455,23 +456,42 @@ func (s *Store) RecordSyntheticHandle(inode uint64, path string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.recordSyntheticHandleLocked(inode, path)
+}
+
+func (s *Store) recordSyntheticHandleLocked(inode uint64, path string) {
 	if _, ok := s.syntheticHandles[inode]; ok {
 		s.syntheticHandles[inode] = path // refresh (e.g. delete + re-create)
 		return
 	}
+	if s.syntheticHandles == nil {
+		s.syntheticHandles = make(map[uint64]string)
+	}
 	s.syntheticHandles[inode] = path
 	s.syntheticOrder = append(s.syntheticOrder, inode)
-	if len(s.syntheticOrder) > maxSyntheticHandles {
-		drop := s.syntheticOrder[:len(s.syntheticOrder)/4]
-		s.syntheticOrder = s.syntheticOrder[len(s.syntheticOrder)/4:]
-		for _, in := range drop {
-			// Only delete if still mapped to a now-dropped slot; a refresh
-			// could have re-appended it (then it's also later in the slice).
-			if _, ok := s.syntheticHandles[in]; ok {
-				delete(s.syntheticHandles, in)
-			}
+	// Over the limit the oldest go, a few with each new one: no long pause. One
+	// that RAM still leads to its file stays, and its file identity with it.
+	for n := 0; n < 4 && len(s.syntheticOrder) > maxSyntheticHandles; n++ {
+		oldest := s.syntheticOrder[0]
+		s.syntheticOrder = s.syntheticOrder[1:]
+		if s.handleInUseLocked(oldest) {
+			s.syntheticOrder = append(s.syntheticOrder, oldest)
+			continue
 		}
+		delete(s.syntheticHandles, oldest)
+		delete(s.fileInodes.local, oldest)
 	}
+}
+
+// handleInUseLocked reports that the cache still leads the synthetic number to
+// a row, or has the number's own file at the handle's name. Both are bounded by
+// the cache's size.
+func (s *Store) handleInUseLocked(inode uint64) bool {
+	if s.inodeCache[inode] != nil {
+		return true
+	}
+	row := s.pathCache[s.syntheticHandles[inode]]
+	return row != nil && s.sameFileLocked(inode, row.Inode)
 }
 
 // SyntheticHandlePath returns the path a synthetic inode was handed out for,
@@ -2462,7 +2482,9 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		}
 		if old := cached[e.Path]; expected != nil && old.present && !old.isDir && !old.local && !e.IsDir {
 			// The row had a local number from another client's event.
-			s.AdoptFileInode(old.inode, e.Inode)
+			if _, known := s.fileInodes.of(old.inode); !known {
+				s.noteFileLocked("", old.inode, e.Inode)
+			}
 		}
 		s.publishEntryLocked(e)
 	}

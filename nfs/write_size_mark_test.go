@@ -147,7 +147,7 @@ func TestMarkOfAnUnknownLocalInode(t *testing.T) {
 	if got := h.markedSize("f.mov", row); got != 1500014 {
 		t.Errorf("the row got its real inode: shows %d, want 1500014", got)
 	}
-	h.store.NoteFileInode(temporary, 42)
+	h.store.NoteFileInode("f.mov", temporary, 42)
 	if got := h.markedSize("f.mov", row); got != 1500014 {
 		t.Errorf("the inode is known: shows %d, want 1500014", got)
 	}

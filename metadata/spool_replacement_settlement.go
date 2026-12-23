@@ -461,11 +461,11 @@ func (g *CachePathEligibility) settleSpoolReplacement(expected SpoolReplacementP
 		return nil, &PendingSpoolReplacement{Cause: err}
 	}
 	s.mu.Lock()
+	s.noteFileLocked(target.Path, snapshots[len(snapshots)-1].Inode, remote.Stage.Inode)
 	for _, e := range publishedEntries {
 		s.publishEntryLocked(e)
 	}
 	s.mu.Unlock()
-	s.NoteFileInode(snapshots[len(snapshots)-1].Inode, remote.Stage.Inode)
 	g.mu.Lock()
 	g.records[target.Path] = cachePathRecord{StoreID: epoch.StoreID, Digest: w.Binding.Digest, FormatUUID: w.Binding.FormatUUID, Path: target.Path, Chain: append([]CachePathNode(nil), target.Chain...)}
 	g.mu.Unlock()

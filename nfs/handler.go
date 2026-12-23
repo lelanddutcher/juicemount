@@ -2514,9 +2514,9 @@ func (h *JuiceMountHandler) Change(fs billy.Filesystem) billy.Change {
 }
 
 // noteFileInode records which file of the volume the mirror row inode is.
-func (h *JuiceMountHandler) noteFileInode(inode uint64, info os.FileInfo) {
+func (h *JuiceMountHandler) noteFileInode(name string, inode uint64, info os.FileInfo) {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		h.store.NoteFileInode(inode, st.Ino)
+		h.store.NoteFileInode(name, inode, st.Ino)
 	}
 }
 
@@ -2640,7 +2640,7 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 	if former, known := h.store.FileOnVolume(inode); known && former != volumeInode {
 		inode = h.nextSyntheticInode()
 	}
-	h.store.NoteFileInode(inode, volumeInode)
+	h.store.NoteFileInode(fullPath, inode, volumeInode)
 	entry := metadata.MakeEntry(fullPath, isDir, 0, time.Now(), inode)
 	h.noteSingleChildInsert(fullPath)
 	h.store.InsertToCache(entry)
@@ -4447,7 +4447,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 						wf.release()
 						return nil, publishErr
 					}
-					jfs.handler.noteFileInode(e.Inode, info)
+					jfs.handler.noteFileInode(filename, e.Inode, info)
 					expected = published.Version
 				}
 				err := wf.bind(expected)
@@ -4469,7 +4469,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 					// The mirror can be older than the volume; the descriptor
 					// is of the file that takes the bytes.
 					if st, ok := wf.identity.Sys().(*syscall.Stat_t); ok {
-						jfs.handler.store.AdoptFileInode(jfs.file, st.Ino)
+						jfs.handler.store.AdoptFileInode(filename, jfs.file, st.Ino)
 						err = jfs.checkHandle(filename, st.Ino)
 					}
 				}
@@ -5286,7 +5286,7 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 		return nil, err
 	}
 	e = committed
-	jfs.handler.noteFileInode(e.Inode, createdInfo)
+	jfs.handler.noteFileInode(filename, e.Inode, createdInfo)
 	op.poison = false
 
 	// QA-19: Create returns a writeFile whose Close calls decActiveWriter.
