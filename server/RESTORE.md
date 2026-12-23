@@ -237,6 +237,112 @@ Open the Manager and check:
 Everything written after the newest dump is lost from the listing. With a
 6-hour interval that is up to 6 hours of work.
 
+## Get files back from a backup
+
+The Manager's **Backups** tab copies folders of the volume to a destination: an
+S3 or B2 bucket, an SFTP or WebDAV server, a folder, or a second JuiceFS
+volume. A backup holds your files as plain files with the same names. You do
+not need JuiceMount, Redis or the object store to read them.
+
+Two folders matter at the destination:
+
+| Path | Holds |
+|---|---|
+| `<your path>/` | The files, as they were at the last backup that finished. |
+| `<your path>/.juicemount-metadata/` | Only with a backup of the whole volume (source `/jfs`): the newest metadata dump at each run, as `dump-….json.gz`. A dump holds the names, sizes and dates of **all** files in the volume, and the address of the object store. It holds no file contents and no password. Use it with "Restore the metadata" above if you lost Redis **and** the dumps in the bucket, but still have `<data>/bucket`. |
+
+A backup of one folder never carries a dump: the destination would otherwise
+learn the names of all your other folders. If you back up folder by folder, make
+one more schedule for `/jfs`, or copy the dumps yourself (step 2 above).
+
+What a backup does not do:
+
+- It never deletes at the destination. A file you deleted or renamed in the
+  volume stays there under its old name. Old dumps stay too.
+- It keeps one version of each file: the newest one it copied. For older
+  versions turn on versioning or snapshots at the destination.
+- It compares size and date (whole seconds). A file whose bytes changed with
+  the same size **and** the same or an older date is found only when
+  **Verify** is on for the schedule.
+
+What a backup leaves out:
+
+- **Empty folders.** A folder without a file in it does not reach the
+  destination.
+- **`._NAME`, `.DS_Store`** and other files that an operating system makes for
+  itself (`.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`,
+  `Thumbs.db`, `desktop.ini`, `.sync.ffs_db`), while **Skip OS metadata files**
+  is on. It is on by default. `._NAME` holds the Finder tags, comments and
+  resource fork of the file NAME: clear the box if you need them.
+- **Links that cannot be followed:** a link to nothing, and a link with an
+  absolute path. The schedule's history says how many. Every other link arrives
+  as a copy of the file or folder that it points to, also when that is outside
+  the source folder. A second JuiceFS volume is different: it gets every link as
+  a link, and you need `--links` in the restore command to get them back.
+
+### Copy a backup into the volume
+
+This takes two steps: from the destination to a folder on the NAS, and from there
+into the volume.
+
+**1. Get the files.** The command runs in the Manager container, which has the
+right `juicefs`. It writes to `/backups`, which is `JM_BACKUP_DIR` on the NAS
+(default `<data>/backups`). There must be room for the files: if not, restore one
+folder at a time. Do not use `/jfs` as the target: this container has no volume
+there, and the files would land in the container itself. Type the password when
+the command waits for it; it then goes through the environment and never onto a
+command line:
+
+```bash
+M=$(docker compose ps -q juicemount-manager)
+read -rs JM_SYNC_PASSWORD; export JM_SYNC_PASSWORD
+docker exec -e JM_SYNC_PASSWORD "$M" juicefs sync --exclude '.juicemount-metadata/' \
+  sftp://<user>@<host>:<port>:<folder>/<path>/ file:///backups/restored/
+unset JM_SYNC_PASSWORD
+```
+
+Keep the `--exclude` for every kind. Without it a metadata dump would reach the
+volume in step 2, where every Mac can read the names of all files.
+
+For the other kinds, change the `-e` names and the source address:
+
+| Kind | Environment | Source address |
+|---|---|---|
+| SFTP with a password | `JM_SYNC_PASSWORD` | `sftp://<user>@<host>:<port>:<folder>/<path>/` |
+| SFTP with a key | `SSH_PRIVATE_KEY_PATH` = a key file inside the container | the same |
+| WebDAV | `JM_SYNC_USER`, `JM_SYNC_PASSWORD` | `webdav://<host>:<port>/<path>/` |
+| S3, B2 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | `s3://<bucket>.<endpoint host>:<port>/<path>/` |
+| Folder | none | `file:///backups/<path>/` |
+| JuiceFS volume | `backup` = its Redis address, with its password | `jfs://backup/<path>/` |
+
+- `<folder>` for SFTP is the path in the destination's settings. With none, it is
+  `juicemount-backup` in the login's home folder.
+- In a folder name write `%23` for `#`, `%3F` for `?` and `%25` for `%`. In an
+  SFTP user name write `%40` for `@`.
+- Add `--no-https` for a server without TLS.
+- For B2 the endpoint host looks like `s3.us-west-002.backblazeb2.com`.
+- To get the metadata dump itself, use the same command without `--exclude`, with
+  the source address `…/<path>/.juicemount-metadata/` and the target
+  `file:///backups/metadata/`.
+
+The command ends with `Found: N, ... copied: N` and exit status 0. Any
+`failed` above 0 means that files are missing: run it again, it copies only
+what is not there yet.
+
+**2. Copy them into the volume.** In the Manager, open **Migrations**, choose the
+source `/backups/restored` and the destination `/jfs/data/restored`, and start. A
+backup to a folder needs only this step: choose `/backups/<path>`. Check the files
+from a Mac, move them where they belong, then delete `restored` in
+`JM_BACKUP_DIR`.
+
+**If the whole server is lost,** install a new server first (a new, empty
+volume), then run the same command there. Your settings and Macs come from
+the files in "What else to back up", not from this copy.
+
+`test/backup-lab` runs this for all six kinds against real servers in
+containers: back up, change the files, back up again, copy into an empty
+folder, and compare the SHA-256 of every file. It runs step 2 for one of them.
+
 ## The drill
 
 The drill proves that a dump brings the files back byte for byte. It runs on a

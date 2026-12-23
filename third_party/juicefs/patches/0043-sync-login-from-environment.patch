@@ -1,0 +1,63 @@
+--- a/cmd/sync.go
++++ b/cmd/sync.go
+@@ -351,6 +351,7 @@
+ 				user = parts[0]
+ 				pass = parts[1]
+ 			}
++			user, pass = jmSyncLogin("sftp", user, pass)
+ 			return object.CreateStorage("sftp", uri, user, pass, "")
+ 		}
+ 	}
+@@ -394,6 +395,7 @@
+ 		endpoint = "http://" + u.Host
+ 	}
+ 
++	accessKey, secretKey = jmSyncLogin(name, accessKey, secretKey)
+ 	isS3PathTypeUrl := isS3PathType(u.Host)
+ 	if name == "minio" || name == "s3" && isS3PathTypeUrl {
+ 		// bucket name is part of path
+--- a/pkg/object/webdav.go
++++ b/pkg/object/webdav.go
+@@ -136,6 +136,9 @@
+ 	if strings.HasSuffix(key, dirSuffix) {
+ 		return w.c.MkdirAll(key, 0)
+ 	}
++	if s, ok := in.(*jmSizedReader); ok {
++		return w.jmPut(key, s)
++	}
+ 	return w.c.WriteStream(key, in, 0)
+ }
+ 
+@@ -242,8 +245,10 @@
+ 	if uri.Path == "" {
+ 		uri.Path = "/"
+ 	}
+-	uri.User = url.UserPassword(user, passwd)
+-	c := gowebdav.NewClient(uri.String(), user, passwd)
++	c := gowebdav.NewAuthClient(uri.String(), jmWebDAVAuth{user, passwd})
++	if user != "" {
++		uri.User = url.UserPassword(user, passwd)
++	}
+ 	c.SetTransport(httpClient.Transport)
+ 	return &webdav{endpoint: uri, c: c}, nil
+ }
+--- a/pkg/sync/sync.go
++++ b/pkg/sync/sync.go
+@@ -509,7 +509,7 @@
+ 		}
+ 		r := &chksumReader{in, 0, calChksum}
+ 		if err == nil {
+-			err = dst.Put(key, r)
++			err = dst.Put(key, object.JMSized(dst, r, size))
+ 		}
+ 		if err != nil {
+ 			if _, e := src.Head(key); os.IsNotExist(e) {
+@@ -551,7 +551,7 @@
+ 	}
+ 	r := &chksumReader{in, 0, calChksum}
+ 	defer in.Close()
+-	err = dst.Put(key, &withProgress{r})
++	err = dst.Put(key, object.JMSized(dst, &withProgress{r}, size))
+ 	return r.chksum, err
+ }
+ 

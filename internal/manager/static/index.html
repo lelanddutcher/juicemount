@@ -727,7 +727,7 @@
         <div class="dest-header">
           <h2>Destinations</h2>
           <p class="hint">
-            Saved remote-endpoint profiles for migrations and (soon)
+            Saved remote-endpoint profiles for migrations and
             scheduled backups. Credentials are encrypted at rest using
             an AES-256-GCM key derived from <code>JM_ADMIN_KEY</code>.
             Rotating that variable invalidates every saved destination
@@ -789,6 +789,12 @@
             Cron-scheduled syncs against your saved destination profiles.
             Each fire creates a normal job you can watch in the Migrations
             tab. Configure destinations first; schedules reference them by name.
+            To back up the volume, pick "Out of JuiceFS" and <code>/jfs</code>
+            (the whole volume) or a folder below it.
+            Nothing is ever deleted at a destination.
+          </p>
+          <p class="hint">
+            Only a backup of the whole volume (<code>/jfs</code>) also copies the newest metadata dump: the names, sizes and dates of all files in the volume.
           </p>
           <p id="backups-warning" class="error" hidden></p>
         </div>
@@ -808,13 +814,13 @@
               </label>
               <label class="field">
                 <span>Source path (absolute)</span>
-                <input id="backups-source" type="text" placeholder="/sources/Films" required>
+                <input id="backups-source" type="text" placeholder="/jfs" required>
               </label>
               <label class="field">
                 <span>Direction</span>
                 <select id="backups-direction">
-                  <option value="in">Into JuiceFS</option>
-                  <option value="out">Out of JuiceFS</option>
+                  <option value="out">Out of JuiceFS (back up /jfs)</option>
+                  <option value="in">From a host folder (/sources)</option>
                 </select>
               </label>
               <label class="field">

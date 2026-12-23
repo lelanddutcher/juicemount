@@ -143,6 +143,7 @@ and are not affected.
 | `<data>/redis` | JuiceFS metadata (Redis AOF/RDB) | |
 | `<data>/cache` | JuiceFS chunk cache | |
 | `<data>/manager-state`, `respproxy`, `objkeys`, `headscale`, `juicefarm-state` | Manager state, proxy principals, per-Mac key exchange, Link state, farm index | |
+| `<data>/backups` | Folder for backups to a "file" destination, at `/backups` in the Manager. It is on the same disks as the data: set `JM_BACKUP_DIR` in `.env` to an existing folder on other disks, or back up to S3, B2, SFTP or WebDAV | |
 | `<data>/import` | Empty, mounted read-only in the Manager at `/sources/import` | |
 
 **Back up `<data>/compose/.env` with the data.** Without it the data cannot
