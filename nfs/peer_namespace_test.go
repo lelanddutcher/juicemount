@@ -223,8 +223,9 @@ type dirRedis struct {
 	mu   sync.Mutex
 	dirs map[string]map[string]uint64 // "d<inode>" -> name -> inode
 	// The folder of each file that still exists; a former one is absent.
-	files map[uint64]uint64
-	gets  int // GETs so far
+	files  map[uint64]uint64
+	gets   int  // GETs so far
+	silent bool // no answer about files
 }
 
 func (d *dirRedis) file(inode, folder uint64) {
@@ -246,6 +247,9 @@ func (d *dirRedis) reply(args []string) string {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.gets++
+		if d.silent {
+			return "-ERR no answer\r\n"
+		}
 		var inode uint64
 		_, _ = fmt.Sscanf(args[1], "i%d", &inode)
 		folder, ok := d.files[inode]
@@ -884,5 +888,106 @@ func TestTheHandleOfASaveStaysWithTheSave(t *testing.T) {
 	v.redis().file(ino, 1)
 	if _, at, err := v.h.fromHandle(handle, metadata.WaitWrite); err != nil || at[0] != "clip.mov" {
 		t.Errorf("the save's handle leads to %v, %v, want clip.mov", at, err)
+	}
+}
+
+// Nobody can tell whether the file of a handle still exists. A WRITE may not go
+// to the file that has its name now; "try later" keeps the bytes in the client.
+func TestAWriteDoesNotFollowTheNameWhenRedisIsSilent(t *testing.T) {
+	v := newPeerVolume(t)
+	shortWait(t, 150*time.Millisecond)
+	v.write("cut.prproj", []byte("first version"))
+	v.mirror("cut.prproj")
+	v.redis().silent = true
+	handle := v.h.ToHandle(v.fs, []string{"cut.prproj"})
+	v.replace("cut.prproj", []byte("second version"))
+	v.mirror("cut.prproj")
+	for _, kind := range []metadata.WaitKind{metadata.WaitWrite, metadata.WaitChange} {
+		if _, at, err := v.h.fromHandle(handle, kind); !errors.Is(err, errBackendBlip) {
+			t.Errorf("kind %v: the handle leads to %v, %v, want the retryable status", kind, at, err)
+		}
+	}
+}
+
+// The teammate's rename, the new file under the old name and both events come
+// after the WRITE has looked at its handle and before it opens the file. The
+// mirror and the mount agree by then.
+func TestAWriteWhoseFileMovesBeforeTheOpen(t *testing.T) {
+	v := newPeerVolume(t)
+	shortWait(t, 300*time.Millisecond)
+	ino := v.write("a.mov", []byte("first version"))
+	v.mirror("a.mov")
+	redis := v.redis()
+	redis.file(ino, 1)
+	fs, at, err := v.h.fromHandle(v.h.ToHandle(v.fs, []string{"a.mov"}), metadata.WaitWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(v.root, "a.mov"), filepath.Join(v.root, "b.mov")); err != nil {
+		t.Fatal(err)
+	}
+	v.mirror("b.mov")
+	redis.file(v.write("a.mov", []byte("second version")), 1)
+	v.mirror("a.mov")
+	f, err := fs.OpenFile(fs.Join(at...), os.O_RDWR, 0o644)
+	if err == nil {
+		if _, err = f.(io.WriterAt).WriteAt([]byte("NEW"), 0); err == nil {
+			err = f.Close()
+		}
+	}
+	if err == nil {
+		t.Error("the WRITE was answered OK")
+	}
+	if got, err := os.ReadFile(filepath.Join(v.root, "a.mov")); err != nil || string(got) != "second version" {
+		t.Errorf("the new file holds %q, %v after the WRITE", got, err)
+	}
+}
+
+// A refused WRITE to a save of this Mac does not go looking for the version
+// that the save replaced: a teammate has renamed that one.
+func TestARefusedWriteToASaveStaysWithTheSave(t *testing.T) {
+	v := newPeerVolume(t)
+	shortWait(t, 150*time.Millisecond)
+	ino := v.write("clip.mov", []byte("former"))
+	handle := v.h.ToHandle(v.fs, []string{"clip.mov"})
+	if err := os.Rename(filepath.Join(v.root, "clip.mov"), filepath.Join(v.root, "clip_v1.mov")); err != nil {
+		t.Fatal(err)
+	}
+	mine := metadata.MakeEntry("clip.mov", false, 10, time.Now(), ino)
+	mine.LocalOnly = true
+	if err := v.h.store.Insert(mine); err != nil {
+		t.Fatal(err)
+	}
+	v.h.ToHandle(v.fs, []string{"clip_v1.mov"}) // lists the former version
+	redis := v.redis()
+	redis.file(ino, 1)
+	if err := v.h.SettleHandle(handle, "/clip.mov", metadata.ErrMirrorConflict); !errors.Is(err, metadata.ErrMirrorConflict) || redis.gets != 0 {
+		t.Errorf("the refused WRITE = %v after %d questions to Redis, want its own error at once", err, redis.gets)
+	}
+}
+
+// The mirror does not get the new name of a file for more than a minute. The
+// answer needs an NFS status; without one the client takes the reply for broken.
+func TestAWriteThatCannotBeSettledIsStale(t *testing.T) {
+	v := newPeerVolume(t)
+	shortWait(t, 100*time.Millisecond)
+	ino := v.write("a.mov", []byte("clip bytes"))
+	v.mirror("a.mov")
+	v.redis().file(ino, 999) // a folder that this mirror does not know
+	handle := v.h.ToHandle(v.fs, []string{"a.mov"})
+	if err := os.Rename(filepath.Join(v.root, "a.mov"), filepath.Join(v.root, "elsewhere.mov")); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.h.SettleHandle(handle, "/a.mov", os.ErrNotExist); !errors.Is(err, errBackendBlip) {
+		t.Fatalf("in the first minute: %v, want the retryable status", err)
+	}
+	v.h.settling.mu.Lock()
+	for _, f := range v.h.settling.files {
+		f.started = time.Now().Add(-2 * settleGiveUp)
+	}
+	v.h.settling.mu.Unlock()
+	var status *nfslib.NFSStatusError
+	if err := v.h.SettleHandle(handle, "/a.mov", os.ErrNotExist); !errors.As(err, &status) || status.NFSStatus != nfslib.NFSStatusStale {
+		t.Errorf("after a minute: %T %v, want STALE", err, err)
 	}
 }

@@ -143,7 +143,9 @@ func (h *JuiceMountHandler) SettleHandle(handle []byte, name string, cause error
 			rc.RereadFile(ctx, inode, parent, name)
 		}
 		return answer != nil
-	}); err != nil {
+	}); errors.Is(err, os.ErrNotExist) { // the volume has it, and this mirror never gets it
+		return &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale, WrappedErr: err}
+	} else if err != nil {
 		return err
 	}
 	return answer

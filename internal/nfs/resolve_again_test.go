@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"slices"
 	"testing"
 
@@ -107,5 +108,35 @@ func TestAnEmptyHandleIsNoHandle(t *testing.T) {
 		if err := writeHandleFollows(&b, c.handle); err != nil || !bytes.Equal(b.Bytes(), c.want) {
 			t.Errorf("handle %v is written as %v, %v, want %v", c.handle, b.Bytes(), err, c.want)
 		}
+	}
+}
+
+// secondLookFails is a handler that cannot tell where the file is once the
+// COMMIT has run.
+type secondLookFails struct {
+	mockHandler
+	looks int
+}
+
+func (h *secondLookFails) FromHandle([]byte) (billy.Filesystem, []string, error) {
+	if h.looks++; h.looks > 1 {
+		return nil, nil, ErrFUSETimeout
+	}
+	return h.fs, []string{"Day1", "a.mov"}, nil
+}
+
+// COMMIT may only say OK when the file is still at the name it committed.
+func TestACommitThatCannotTellIsNotOK(t *testing.T) {
+	fs := memfs.New()
+	if err := util.WriteFile(fs, "Day1/a.mov", []byte("bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	if err := xdr.Write(&b, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	h := &secondLookFails{mockHandler: mockHandler{fs: &commitFS{Filesystem: fs}}}
+	if err := onCommit(context.Background(), newTestResponse(b.Bytes()), h); !errors.Is(err, ErrFUSETimeout) {
+		t.Errorf("COMMIT = %v after %d looks, want the error of the second look", err, h.looks)
 	}
 }

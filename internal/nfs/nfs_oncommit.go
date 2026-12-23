@@ -48,7 +48,9 @@ func onCommit(ctx context.Context, w *response, userHandle Handler) error {
 			}
 			// There is nothing to commit at a name the file has left: this
 			// client's own rename takes the buffered bytes along.
-			if _, now, err := userHandle.FromHandle(handle); err == nil && !slices.Equal(now, path) {
+			if _, now, err := userHandle.FromHandle(handle); err != nil {
+				return &NFSStatusError{NFSStatusStale, err} // as for the first look
+			} else if !slices.Equal(now, path) {
 				return &NFSStatusError{NFSStatusNoEnt, os.ErrNotExist}
 			}
 		}
