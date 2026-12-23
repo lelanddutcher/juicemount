@@ -217,6 +217,30 @@ func TestHandleOfANameTheMirrorDoesNotHold(t *testing.T) {
 	}
 }
 
+// A LOOKUP of a file that the list does not have, while a RENAME of it runs. A
+// row that lands after the RENAME takes the inode from the new name, and the
+// file is "not found" there.
+func TestAHandleMakesNoRowForANameInWork(t *testing.T) {
+	v := newPeerVolume(t)
+	ino := v.write("x.tmp", []byte("the save"))
+	op := v.h.namespace.begin([]string{"x.tmp", "x"})
+	if v.h.ToHandle(v.fs, []string{"x.tmp"}) == nil {
+		t.Error("no handle for a file on the volume")
+	}
+	if err := os.Rename(filepath.Join(v.root, "x.tmp"), filepath.Join(v.root, "x")); err != nil {
+		t.Fatal(err)
+	}
+	v.mirror("x")
+	op.finish(nil)
+	time.Sleep(200 * time.Millisecond)
+	if row := v.h.store.LookupByPath("x.tmp"); row != nil {
+		t.Errorf("the old name is listed: %+v", row)
+	}
+	if row := v.h.store.LookupByPath("x"); row == nil || row.Inode != ino {
+		t.Errorf("row of the new name = %+v, want inode %d", row, ino)
+	}
+}
+
 // dirRedis answers HMGET from the listings a test gives it: what the volume
 // has, whatever the mount still shows.
 type dirRedis struct {

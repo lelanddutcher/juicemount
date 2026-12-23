@@ -934,20 +934,20 @@ func TestForegroundColdListingIncompletePass(t *testing.T) {
 // TestSingleRowInsertRelistsFolder: a Stat cache miss inserts one row. Into a
 // folder with no rows, READDIR would serve that row as the whole folder
 // (Premiere resolving a project's media). The folder is recorded, so on a slow
-// link its next readdir re-lists it. A ToHandle cache miss inserts no row, and
-// the next readdir lists the folder as one that was never listed.
+// link its next readdir re-lists it. A ToHandle cache miss does the same, with
+// the size and inode of the file on the volume: a row made up from the name
+// outlived it (#197).
 func TestSingleRowInsertRelistsFolder(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		rows   int
 		insert func(jfs *juiceFS, p string)
 	}{
-		{"Stat", 1, func(jfs *juiceFS, p string) {
+		{"Stat", func(jfs *juiceFS, p string) {
 			if _, err := jfs.Stat(p); err != nil {
 				t.Fatalf("Stat(%s): %v", p, err)
 			}
 		}},
-		{"ToHandle", 0, func(jfs *juiceFS, p string) {
+		{"ToHandle", func(jfs *juiceFS, p string) {
 			if jfs.handler.ToHandle(jfs, strings.Split(p, "/")) == nil {
 				t.Fatalf("ToHandle(%s) = nil", p)
 			}
@@ -959,12 +959,15 @@ func TestSingleRowInsertRelistsFolder(t *testing.T) {
 			mkFUSEDir(t, fuseRoot, "proj/media", "clip1.mov", "clip2.mov", "clip3.mov")
 
 			tc.insert(jfs, "proj/media/clip1.mov")
-			if tc.rows == 0 {
-				time.Sleep(200 * time.Millisecond) // a row would be written in the background
+			if !pollUntil(t, 5*time.Second, mirrorHasNChildren(store, "proj/media", 1)) {
+				t.Fatal("the cache miss did not insert its row (test inconclusive)")
 			}
-			if !pollUntil(t, 5*time.Second, mirrorHasNChildren(store, "proj/media", tc.rows)) {
-				kids, _ := store.ListChildren("proj/media")
-				t.Fatalf("the cache miss left %d rows, want %d", len(kids), tc.rows)
+			fi, err := os.Stat(filepath.Join(fuseRoot, "proj/media/clip1.mov"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row := store.LookupByPath("proj/media/clip1.mov"); row.Size != fi.Size() || row.Inode != statInode(fi) {
+				t.Fatalf("the cache miss left the row %+v, want the volume's size %d and inode %d", row, fi.Size(), statInode(fi))
 			}
 			if _, err := jfs.ReadDir("proj/media"); err != nil {
 				t.Fatal(err)

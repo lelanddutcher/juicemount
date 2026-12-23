@@ -2510,15 +2510,21 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 		// block every LOOKUP that lands here.
 		fi, ok := h.lstatRel(metrics.FUSESrcForeground, fullPath, 2*time.Second)
 		if ok && fi != nil {
-			if entry := h.volumeEntry(fullPath, fi); entry != nil {
-				h.noteSingleChildInsert(fullPath)
-				h.store.InsertToCache(entry)
-				go h.store.Insert(entry) // persist async
+			entry := h.volumeEntry(fullPath, fi)
+			if entry == nil {
+				return nil // a teammate moved it; only the mount still shows it
+			}
+			h.noteSingleChildInsert(fullPath)
+			// Not in the background: a row that lands after a RENAME of this
+			// name takes the inode, and with it the row, of the new name. While
+			// an operation owns the name there is no row, and a path handle.
+			if applied, err := h.store.InsertFromFeed(entry); err != nil {
+				jmlog.Warn("a file of the volume is not recorded in the list", "path", fullPath, "error", err.Error())
+			} else if applied {
 				h.store.RecordSyntheticHandle(entry.Inode, fullPath)
 				return h.export.handle(entry.Inode)
 			}
-		}
-		if ok {
+		} else if ok {
 			// Gone. A row made up here would list, at 0 bytes, a file that a
 			// teammate deleted or moved.
 			return nil
