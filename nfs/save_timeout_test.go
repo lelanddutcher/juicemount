@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ type timeoutApp struct {
 	srv     *Server
 	spool   *SpoolStore
 	drainer *Drainer
+	atPhase atomic.Value // func(phase, name string): where an operation is
 }
 
 func init() { rpc.DefaultReadTimeout = 5 * time.Minute } // the client must not send a call again by itself
@@ -51,6 +53,8 @@ func startTimeoutApp(t *testing.T, dir string) *timeoutApp {
 	a := &timeoutApp{t: t, dir: dir, store: store}
 	initServerTestSpoolSchema(t, store)
 	a.srv = NewServer(Config{ListenAddr: "127.0.0.1:0", FUSEPath: nas}, store)
+	a.atPhase.Store(func(string, string) {})
+	a.srv.Handler().namespace.phase = func(phase, name string) { a.atPhase.Load().(func(string, string))(phase, name) }
 	meta := metadata.NewSpoolStore(store.DB())
 	store.SetSpoolStore(meta)
 	if a.spool, err = NewSpoolStore(filepath.Join(dir, "spool"), 1<<30, meta); err != nil {

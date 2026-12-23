@@ -323,6 +323,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	if err := f.publishMutation(m, from, to); err != nil {
 		return err
 	}
+	f.handler.refusedWrites.worked(f.file)
 	f.writtenEnd = size
 	f.handler.inPlaceHoles.noteTruncate(f.name, f.baseSize, size)
 	if f.baseSize > size {
@@ -332,21 +333,24 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	return nil
 }
 
+// request is the request that opened f, for refused_write.go.
+func (f *writeFile) request() *juiceFS { return &juiceFS{handler: f.handler, file: f.file} }
+
 func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err error) {
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
-		return 0, errFUSETimeout
+		return 0, f.request().waited(errFUSETimeout)
 	}
 	defer func() { op.finish(err) }()
 	unlock := f.handler.lockInPlaceMutation(f.name, true)
 	defer unlock()
 	expected, err := f.validateBinding()
 	if err != nil {
-		return 0, f.handler.sendAgain(f.name, err)
+		return 0, f.request().sendAgain(f.name, err)
 	}
 	releaseData, ok := acquireFUSEData()
 	if !ok {
-		return 0, errFUSETimeout
+		return 0, f.request().waited(errFUSETimeout)
 	}
 	defer releaseData()
 	if positioned && off < 0 {
@@ -368,13 +372,14 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if off > int64(^uint64(0)>>1)-int64(len(p)) {
 		return 0, syscall.EINVAL
 	}
+	op.checkpoint("write", f.name)
 	m, err := f.handler.store.BeginOnlineMutation(expected, metadata.OnlineMutation{
 		Kind: "write", Path: f.name, BackingIdentity: backing, MountGeneration: mount,
 		OldEOF: oldEOF, TargetEOF: max(oldEOF, off+int64(len(p))),
 		WriteOffset: off, WriteLength: int64(len(p)),
 	})
 	if err != nil {
-		return 0, err
+		return 0, f.request().sendAgain(f.name, err) // no byte is written yet
 	}
 	op.blockReads()
 	op.poison = true
@@ -416,6 +421,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if err = f.publishMutation(m, from, to); err != nil {
 		return n, err
 	}
+	f.handler.refusedWrites.worked(f.file)
 	op.poison = false
 	return n, nil
 }

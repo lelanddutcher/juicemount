@@ -81,6 +81,7 @@ type SpoolStore struct {
 	used     atomic.Int64
 	meta     *metadata.SpoolStore
 	index    *SpoolIndex
+	uploads  uploadedInodes
 	// Per-store accounting only: a historical cleaned receipt never creates a
 	// refund. Boot reconstructs this alongside used, before serving.
 	replacementCleanupCharges sync.Map // row ID -> replacementCleanupCharge
@@ -2096,6 +2097,11 @@ func (s *SpoolStore) CompleteAcknowledgedDrain(item metadata.DrainCommitItem, re
 	}
 	return s.meta.CleanupDrainCompletion(item, result, func() error {
 		e, ok := s.index.Lookup(item.NFSPath)
+		inode := result.Inode // of the row, when recovery left the save out of the index
+		if ok && e.ID() == item.SpoolID {
+			inode = e.Inode()
+		}
+		s.uploads.noteUpload(inode, result.BackingIdentity)
 		evicted := ok && e.ID() == item.SpoolID && s.index.DeleteIfMatches(item.NFSPath, e)
 		if err := os.Remove(item.SpoolFile); err != nil {
 			// No OpenWrite can replace this slot while its shard is held;
@@ -2924,6 +2930,10 @@ type SpoolEntry struct {
 	// returning 1970-epoch. Initialized to OpenWrite time; updated on
 	// each writing-extending WriteAt.
 	lastWrite atomic.Int64
+
+	// awaited: until this time (Unix ns) a WRITE that was refused can still be
+	// sent again, so the file is not finished (awaitWrite).
+	awaited atomic.Int64
 
 	// lastJukeboxLogNs throttles the in-flight-hole JUKEBOX diagnostic log
 	// (spoolReadFile.ReadAt) to ~1 line per entry per 2s, so a genuine hold
@@ -3852,9 +3862,13 @@ func (e *SpoolEntry) MarkCommitted() {
 	e.mu.Unlock()
 }
 
+// awaitWrite keeps the entry open until t. The sweeper would upload a short
+// file while the Mac waits up to 30 s before it sends the refused WRITE again.
+func (e *SpoolEntry) awaitWrite(t time.Time) { e.awaited.Store(t.UnixNano()) }
+
 func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	e.mu.Lock()
-	if e.closed || e.refcount != 0 {
+	if e.closed || e.refcount != 0 || time.Now().UnixNano() < e.awaited.Load() {
 		e.mu.Unlock()
 		return false
 	}
