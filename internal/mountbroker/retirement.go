@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 )
@@ -281,6 +282,34 @@ func (c Creator) Retire(ctx context.Context, expected Record, settle func() erro
 		return fmt.Errorf("persist NFS retirement: %w", err)
 	}
 	return nil
+}
+
+// RetireGone settles an operation whose mount was seen once and is provably gone,
+// without its original owner or the helper: both can be lost in a crash. An
+// Observed row means that its mount command has done its work, so the mount can
+// not appear later. The proof, all under the journal's lock: no mount command of
+// this user runs, and two complete lists of mounts, pause apart, have neither the
+// path, the source nor the fsid. An InFlight row never gets here: its mount may
+// still appear, and only the end of this boot rules that out.
+func (c Creator) RetireGone(ctx context.Context, expected Record, pause time.Duration, noMountCommand func() error) error {
+	if expected.State != Observed || expected.Mount == nil || noMountCommand == nil {
+		return errors.New("only a mount that was seen can be known to be gone")
+	}
+	return c.Retire(ctx, expected, func() error {
+		if err := noMountCommand(); err != nil {
+			return err
+		}
+		snapshot, err := c.Observe(ctx)
+		if err != nil || !exactAbsent(snapshot, expected, recordFSID(expected)) {
+			return errors.Join(errors.New("the mount is still there or cannot be checked"), err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pause):
+			return nil // Retire takes the second list
+		}
+	})
 }
 
 // HelperOpID is the privileged unmount helper's op id for one NFS journal

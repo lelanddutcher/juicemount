@@ -15,6 +15,7 @@ void jm_ud_reply(uintptr_t msg, int64_t version, const void *body, size_t len);
 void jm_ud_drop(uintptr_t msg);
 int  jm_ud_requirement_valid(const char *requirement);
 int  jm_ud_static_satisfies(const char *path, int is_dir, const char *requirement);
+int  jm_ud_self_satisfies(const char *requirement);
 */
 import "C"
 
@@ -74,6 +75,7 @@ func ServeXPC(svc *Service, logger *log.Logger) error {
 	if exe != "" {
 		start, _ = identifyExecutable(exe)
 	}
+	validAtStart := selfValid() == nil
 	tick := time.NewTicker(staleCheckEvery)
 	defer tick.Stop()
 	for {
@@ -81,7 +83,9 @@ func ServeXPC(svc *Service, logger *log.Logger) error {
 		case i := <-listenerFailed:
 			return fmt.Errorf("listener %s invalidated by libxpc (is the daemon running under launchd with this MachServices name?)", t.listeners[i].name)
 		case <-tick.C:
-			if start == nil || !executableReplaced(exe, start) {
+			// After a replacement macOS can refuse the signature of the
+			// process that still runs, so no service can use this helper.
+			if (start == nil || !executableReplaced(exe, start)) && (!validAtStart || selfValid() == nil) {
 				continue
 			}
 			// Refuse new requests and check idleness atomically with
@@ -94,9 +98,20 @@ func ServeXPC(svc *Service, logger *log.Logger) error {
 	}
 }
 
-// exeIdentity is the executable's content identity. The stat fields only
-// gate the (cheap, ~10 MB) re-hash; the SHA-256 decides. A `touch` or an
-// update that ships an identical binary is not a replacement.
+// selfValid asks the Security framework whether this process still satisfies
+// what the service requires of it.
+func selfValid() error {
+	r := C.CString(client.DaemonRequirement())
+	defer C.free(unsafe.Pointer(r))
+	if st := C.jm_ud_self_satisfies(r); st != 0 {
+		return fmt.Errorf("unmountd: own signature not accepted (OSStatus %d)", int(st))
+	}
+	return nil
+}
+
+// exeIdentity is the executable's identity. Another file at the path is a
+// replacement, also with the same content: the running process belongs to the
+// deleted file. The SHA-256 decides only when the same file has new dates.
 type exeIdentity struct {
 	fi  os.FileInfo
 	sum [sha256.Size]byte
@@ -126,7 +141,10 @@ func executableReplaced(path string, start *exeIdentity) bool {
 	if err != nil {
 		return true // the old bundle was moved away
 	}
-	if os.SameFile(start.fi, now) && now.ModTime().Equal(start.fi.ModTime()) && now.Size() == start.fi.Size() {
+	if !os.SameFile(start.fi, now) {
+		return true
+	}
+	if now.ModTime().Equal(start.fi.ModTime()) && now.Size() == start.fi.Size() {
 		return false
 	}
 	cur, err := identifyExecutable(path)

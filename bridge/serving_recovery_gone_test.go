@@ -1,0 +1,246 @@
+//go:build !serviceclient
+
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/mountbroker"
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
+)
+
+func recoveryPacing(t *testing.T, window, slow time.Duration) {
+	t.Helper()
+	w, f, s, g := recoveryWindow, recoveryFast, recoverySlow, goneNFSPause
+	t.Cleanup(func() { recoveryWindow, recoveryFast, recoverySlow, goneNFSPause = w, f, s, g })
+	recoveryWindow, recoveryFast, recoverySlow, goneNFSPause = window, time.Millisecond, slow, time.Millisecond
+}
+
+// lostHelper is the state a killed service left behind on a real Mac: the intent
+// says "running", the journal says "observed" in this boot, and the unmount
+// helper refuses the new service.
+type lostHelper struct {
+	t        *testing.T
+	revision uint64
+	spec     mountbroker.Spec
+	dir      string
+	starts   int
+	helper   int // calls
+	answers  int // the call from which on the helper unmounts and proves it; 0: never
+
+	mu       sync.Mutex
+	snapshot mounttable.Snapshot
+	lists    int
+	unmounts int // the list from which on the mount is gone; 0: never
+}
+
+func (l *lostHelper) observe(context.Context) (mounttable.Snapshot, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lists++
+	if l.unmounts != 0 && l.lists >= l.unmounts {
+		l.snapshot.Entries = []mounttable.MountEntry{}
+	}
+	return l.snapshot, nil
+}
+
+func (l *lostHelper) journal() *mountbroker.Record {
+	l.t.Helper()
+	r, err := mountbroker.ReadRecordReadonly(l.dir, l.spec.MountPath)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return r
+}
+
+func newLostHelper(t *testing.T) *lostHelper {
+	t.Helper()
+	base := servingDesiredFixture(t)
+	l := &lostHelper{t: t, dir: filepath.Join(base, "mount-transactions")}
+	if err := os.MkdirAll(l.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const export = "/jm-4c796d9d9de35139bb17470fc5132fdc/jmtest"
+	l.spec = mountbroker.Spec{MountPath: filepath.Join(base, "volume"), Source: "127.0.0.1:" + export,
+		Endpoint: "127.0.0.1:11049", ExportPath: export, MetadataPath: filepath.Join(base, "metadata.db")}
+	l.snapshot = mounttable.Snapshot{Version: 1, BootID: "EBD5D244-71ED-45FC-897F-9451697E55CA", Entries: []mounttable.MountEntry{}}
+	creator := mountbroker.Creator{Directory: l.dir, Observe: l.observe}
+	result := creator.CreateBound(context.Background(), l.spec, func(mountbroker.Record) error {
+		l.snapshot.Entries = []mounttable.MountEntry{{Path: l.spec.MountPath, Source: l.spec.Source, Type: "nfs", FSID: [2]int32{436207626, 2}}}
+		return nil
+	})
+	if err := result.Failure(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ServerConfig{DBPath: l.spec.MetadataPath, MountPoint: l.spec.MountPath}
+	var err error
+	if l.revision, err = beginServingDesired(cfg); err != nil {
+		t.Fatal(err)
+	}
+	scope, _, err := selectedOwnerScope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := intendedOwner(cfg, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := updateServingDesired(l.revision, func(r *servingDesiredRecord) error {
+		r.Owner, r.NFSPhase, r.NFSRecord = owner, "bound", result.Record
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := confirmServingDesired(l.revision); err != nil {
+		t.Fatal(err)
+	}
+	orphan, gone, prior, inspect, start, table, make_, command := retireOrphanNFS, retireGoneNFS, observePriorServingNFS,
+		inspectRecoveryOwner, startRecoveryEngine, observeOwnedNFS, newNFSMountCreator, noMountCommand
+	t.Cleanup(func() {
+		retireOrphanNFS, retireGoneNFS, observePriorServingNFS, inspectRecoveryOwner, startRecoveryEngine, observeOwnedNFS,
+			newNFSMountCreator, noMountCommand = orphan, gone, prior, inspect, start, table, make_, command
+	})
+	retireOrphanNFS = func(context.Context, string) (bool, error) {
+		l.helper++
+		if l.answers != 0 && l.helper >= l.answers {
+			l.mu.Lock()
+			l.snapshot.Entries = []mounttable.MountEntry{}
+			l.mu.Unlock()
+			r := l.journal()
+			return true, creator.RetireWithHelperProof(context.Background(), *r,
+				mountbroker.HelperRetirement{OpID: mountbroker.HelperOpID(*r), State: mountbroker.HelperRetiredState}, func() error { return nil })
+		}
+		return false, errors.New("unmountd client: daemon failed the client's code-signing requirement")
+	}
+	observePriorServingNFS = func(ctx context.Context, r servingDesiredRecord) (bool, error) {
+		return priorServingNFSRetiredAcrossBoots(ctx, r, l.dir, true)
+	}
+	inspectRecoveryOwner = func(ServerConfig) (volumeOwnerIntent, error) { return owner, nil }
+	startRecoveryEngine = func(r servingDesiredRecord) error { l.starts++; return confirmServingDesired(r.Revision) }
+	observeOwnedNFS = l.observe
+	newNFSMountCreator = func() (mountbroker.Creator, error) { return creator, nil }
+	noMountCommand = func() error { return nil }
+	clearSettleReason()
+	t.Cleanup(clearSettleReason)
+	return l
+}
+
+// The volume comes back without the helper, also when its mount goes away long
+// after the first minute. While the mount is there, nothing starts.
+func TestRecoveryWithoutTheHelper(t *testing.T) {
+	for name, unmounts := range map[string]int{"gone at once": 1, "gone after the first minute": 40} {
+		t.Run(name, func(t *testing.T) {
+			l := newLostHelper(t)
+			recoveryPacing(t, 0, time.Millisecond)
+			l.lists, l.unmounts = 0, unmounts
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			resumeConfirmedServingOnce(ctx)
+			if l.starts != 1 || recoveryStatus() != "resumed" || l.journal().State != mountbroker.Retired || l.lists < unmounts {
+				t.Fatalf("starts=%d status=%s journal=%s lists=%d", l.starts, recoveryStatus(), l.journal().State, l.lists)
+			}
+		})
+	}
+}
+
+// One refusal of the helper does not decide: the next attempt, a second later,
+// asks again. The mount never goes away by itself here.
+func TestRecoveryAsksTheHelperAgain(t *testing.T) {
+	l := newLostHelper(t)
+	recoveryPacing(t, time.Minute, time.Millisecond)
+	l.answers = 3
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resumeConfirmedServingOnce(ctx)
+	if l.starts != 1 || l.helper != 3 || recoveryStatus() != "resumed" {
+		t.Fatalf("starts=%d helper=%d status=%s", l.starts, l.helper, recoveryStatus())
+	}
+}
+
+// What may still be mounted keeps the volume away, and the reason stays readable.
+func TestRecoveryHoldsWhileTheMountMayExist(t *testing.T) {
+	for name, set := range map[string]func(*lostHelper){
+		"mounted": func(*lostHelper) {},
+		"mount command runs": func(l *lostHelper) {
+			l.unmounts = 1
+			noMountCommand = func() error { return errors.New("mount_nfs runs") }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLostHelper(t)
+			recoveryPacing(t, 0, time.Millisecond)
+			l.lists = 0
+			set(l)
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			resumeConfirmedServingOnce(ctx)
+			if l.starts != 0 || !strings.HasPrefix(recoveryStatus(), recoveryHeldByNFS+": ") || l.journal().State != mountbroker.Observed || l.lists < 5 {
+				t.Fatalf("starts=%d status=%s journal=%s lists=%d", l.starts, recoveryStatus(), l.journal().State, l.lists)
+			}
+		})
+	}
+}
+
+// A Start or Stop of the user ends the watch.
+func TestRecoveryEndsWhenTheUserActs(t *testing.T) {
+	l := newLostHelper(t)
+	recoveryPacing(t, 0, time.Millisecond)
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { resumeConfirmedServingOnce(ctx); close(done) }()
+	time.Sleep(20 * time.Millisecond)
+	globalLifecycleMu.Lock()
+	_, err := stopServingDesired()
+	globalLifecycleMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("the watch goes on after a Stop")
+	}
+	if l.starts != 0 {
+		t.Fatal("started after a Stop")
+	}
+}
+
+// Mount Now, Start and Stop settle the same record themselves.
+func TestSettleEarlierNFS(t *testing.T) {
+	l := newLostHelper(t)
+	recoveryPacing(t, time.Minute, time.Millisecond)
+	if settleEarlierNFS(context.Background(), l.spec.MountPath) || l.journal().State != mountbroker.Observed {
+		t.Fatal("settled a mount that is still there")
+	}
+	l.lists, l.unmounts = 0, 1
+	globalMu.Lock()
+	globalNFSController = stubController{path: l.spec.MountPath}
+	globalMu.Unlock()
+	live := settleEarlierNFS(context.Background(), l.spec.MountPath)
+	globalMu.Lock()
+	globalNFSController = nil
+	globalMu.Unlock()
+	if live || l.journal().State != mountbroker.Observed {
+		t.Fatal("settled the record of a live controller")
+	}
+	if !settleEarlierNFS(context.Background(), l.spec.MountPath) || l.journal().State != mountbroker.Retired {
+		t.Fatal("a mount that is gone was not settled")
+	}
+}
+
+type stubController struct {
+	nfsMountController
+	path string
+}
+
+func (c stubController) Path() string { return c.path }

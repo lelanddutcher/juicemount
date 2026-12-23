@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -70,6 +71,7 @@ func startOwnedNFSMount(addr, export, path string, interactive bool) error {
 	if existing != nil && !releaseFailedNFSStart(existing, boundServingNFSRevision()) {
 		return errors.New("previous NFS operation retained; complete Stop Mount before starting again")
 	}
+	settleEarlierNFS(context.Background(), path)
 	creator, err := newNFSMountCreator()
 	if err != nil {
 		return err
@@ -172,13 +174,7 @@ func stopOwnedNFSMount(path string) bool {
 		// No live controller (e.g. after a service restart): a same-boot
 		// Observed journal row is retired through the dead owner's helper
 		// receipt, never by path. Without that proof nothing changes.
-		if path != "" {
-			if retired, err := retireOrphanNFS(context.Background(), path); err != nil {
-				jmlog.Warn("orphan NFS operation not retired by the unmount helper", "mount_point", path, "error", err.Error())
-			} else if retired {
-				jmlog.Info("orphan NFS operation retired by the unmount helper", "mount_point", path)
-			}
-		}
+		settleEarlierNFS(context.Background(), path)
 		return unmountNFSWith(path, inspectConfiguredNFSMount, runProcessBounded)
 	}
 	if path == "" || c.Path() != path {
@@ -213,6 +209,102 @@ func stopOwnedNFSMount(path string) bool {
 	globalNFSController = nil
 	return true
 }
+
+// settleEarlierNFS ends the record of a mount whose service has died: by the
+// helper when the mount is still there, or when the mount is provably gone. It
+// reports whether the record is over now. Without a proof nothing changes.
+func settleEarlierNFS(ctx context.Context, path string) bool {
+	if path == "" {
+		return false
+	}
+	retired, err := retireOrphanNFS(ctx, path)
+	if err != nil {
+		noteSettleError("orphan NFS operation not retired by the unmount helper", path, err)
+	} else if retired {
+		jmlog.Info("orphan NFS operation retired by the unmount helper", "mount_point", path)
+		return true
+	}
+	if retired, err = retireGoneNFS(ctx, path); err != nil {
+		noteSettleError("earlier NFS operation not settled", path, err)
+	}
+	return retired
+}
+
+// lastSettleErrors keeps the last reason of each kind. A repeated one is not
+// logged again.
+var lastSettleErrors struct {
+	sync.Mutex
+	byKind map[string]string
+	last   string
+}
+
+func noteSettleError(kind, path string, err error) {
+	l := &lastSettleErrors
+	l.Lock()
+	defer l.Unlock()
+	if l.byKind[kind] == err.Error() {
+		return
+	}
+	if l.byKind == nil {
+		l.byKind = map[string]string{}
+	}
+	l.byKind[kind], l.last = err.Error(), kind+": "+err.Error()
+	jmlog.Warn(kind, "mount_point", path, "error", err.Error())
+}
+
+func settleReason() string {
+	lastSettleErrors.Lock()
+	defer lastSettleErrors.Unlock()
+	return lastSettleErrors.last
+}
+
+func clearSettleReason() {
+	lastSettleErrors.Lock()
+	defer lastSettleErrors.Unlock()
+	lastSettleErrors.byKind, lastSettleErrors.last = nil, ""
+}
+
+// goneNFSPause lies between the two lists of mounts.
+var goneNFSPause = 3 * time.Second
+var noMountCommand = mountbroker.NoMountCommand
+var retireGoneNFS = retireGoneNFSRecord
+
+// retireGoneNFSRecord writes down that an earlier mount of this boot is gone
+// (mountbroker.RetireGone). Nothing else does that when the helper did not
+// answer the new service.
+func retireGoneNFSRecord(ctx context.Context, mountPoint string) (bool, error) {
+	if mountPoint == "" {
+		return false, nil
+	}
+	globalMu.Lock()
+	live := globalNFSController != nil
+	globalMu.Unlock()
+	if live {
+		return false, errors.New("a live NFS controller owns this path")
+	}
+	creator, err := newNFSMountCreator()
+	if err != nil {
+		return false, err
+	}
+	rec, err := mountbroker.ReadRecordReadonly(creator.Directory, mountPoint)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, mountbroker.ErrJournalBusy) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if rec == nil || rec.State != mountbroker.Observed {
+		return false, nil
+	}
+	if err := creator.RetireGone(ctx, *rec, goneNFSPause, noMountCommand); err != nil {
+		return false, err
+	}
+	jmlog.Info("an earlier mount of the volume is gone; its record is closed", "mount_point", mountPoint, "operation", rec.OperationID)
+	return true, nil
+}
+
+// helperStateRegistered: the helper holds a receipt and does nothing with it.
+const helperStateRegistered = "REGISTERED"
 
 // orphanNFSRetireWait bounds one orphan retirement. It is below the
 // daemon's per-request cap; a busy volume returns pending and is retried.
@@ -295,7 +387,11 @@ func retireOrphanNFSRecord(ctx context.Context, h serviceUnmountHelper, rec *mou
 	switch {
 	case err == nil:
 		defer lease.Close()
-		if !res.Reclaimed {
+		// Without a pending timer the helper may already work on its own
+		// ordinary unmount, which a dead server can block for ever. Only this
+		// service serves the volume (it holds the control socket), so nobody
+		// else can have asked: join that work with the proof below.
+		if state := res.Outcome.State; !res.Reclaimed && (state == "" || state == helperStateRegistered) {
 			return false, errors.New("helper receipt is still held by a live owner")
 		}
 		// The NFS engine lived in the owner process. Reclaimed=true means the
