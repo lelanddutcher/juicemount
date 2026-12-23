@@ -1372,7 +1372,7 @@ struct SpoolDrainWaitView: View {
                     .foregroundStyle(.secondary)
             }
             if !endedWithFailures && !serverUnreachable && (stalledFiles + failedFiles + declinedFiles) > 0 {
-                Label("\(stalledFiles + failedFiles + declinedFiles) entr\(stalledFiles + failedFiles + declinedFiles == 1 ? "y" : "ies") need attention. Use \"Retry failed\" / \"Recover stalled\" in the menu-bar popover.", systemImage: "exclamationmark.triangle")
+                Label("\(stalledFiles + failedFiles + declinedFiles) entr\(stalledFiles + failedFiles + declinedFiles == 1 ? "y" : "ies") need attention. Use the buttons under Pending Uploads in the menu.", systemImage: "exclamationmark.triangle")
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }

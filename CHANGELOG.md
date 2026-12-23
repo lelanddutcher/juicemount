@@ -4,6 +4,24 @@
 
 ### App
 
+- After a crash, a save that could not be proved complete has a way out.
+  **Save to this Mac** in the menu moves every such file, with its name and
+  folders, to `JuiceMount files kept from <volume>/<date time>/` in your home
+  folder. It replaces nothing, and a crash in the middle loses nothing. Before,
+  the only button that did something deleted these files.
+- The menu shows the true size of a failed upload. It said "Zero KB" for files
+  of any size. **Delete failed…** lists every file with its size and says that it
+  is the only copy, and offers to save the files first. It deletes only the list
+  that you saw.
+- **Retry failed** says what it did: how many uploads start again, and how many
+  files cannot be uploaded.
+- The question at Quit says which files are only on this Mac, and can save them.
+- A folder no longer shows a file of 0 bytes for a save that was not finished at
+  a crash. The name shows the version on the server, if there is one, and can be
+  used again. The unfinished save is in the menu.
+- Half-uploaded hidden files (`._.juicemount-streaming-drain-…`) that a crash left
+  on the server are removed at the next start, as soon as the server answers.
+  Before, they stayed for ever.
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole
