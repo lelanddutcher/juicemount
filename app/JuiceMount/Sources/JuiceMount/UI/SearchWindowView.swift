@@ -3,8 +3,8 @@ import AppKit
 import Quartz
 
 /// Asset search window — the killer feature. Type to search across the entire
-/// JuiceMount filesystem (FTS5 trigram index). Spacebar preview via QuickLook.
-/// Drag results into Premiere/Resolve/FCPX timelines. Enter reveals in Finder.
+/// JuiceMount filesystem (FTS5 trigram index). ⌘Y previews via QuickLook, and so
+/// does Space when the list has the focus. Enter reveals in Finder.
 struct SearchWindowView: View {
 
     @Bindable var server: ServerController
@@ -31,18 +31,38 @@ struct SearchWindowView: View {
         }
         .frame(minWidth: 600, minHeight: 400)
         .background(VisualEffectBackground())
-        .task {
+        .task(id: isMounted) {
+            // Results and folders belong to the mounted volume: drop them when
+            // it goes, read them again when it comes back.
+            guard isMounted else {
+                scopeFolders = []
+                scopePath = ""
+                scheduleSearch(query: query)
+                return
+            }
             // Reading the volume root can wait on the volume.
             let mountPoint = server.preferences.mountPoint
-            scopeFolders = await Task.detached {
+            let folders = await Task.detached {
                 MountTable.isMounted(mountPoint)
                     ? SearchNavigation.scopeFolders(atMountPoint: mountPoint) : []
             }.value
+            if Task.isCancelled { return }
+            scopeFolders = folders
+            if !folders.contains(scopePath) { scopePath = "" }
+            scheduleSearch(query: query)
         }
+        .onExitCommand { query = "" }
         .onDisappear {
             // Cancel any in-flight search so it doesn't keep working after close
             searchTask?.cancel()
             searchTask = nil
+        }
+    }
+
+    private var isMounted: Bool {
+        switch server.state {
+        case .running, .syncing, .degraded: return true
+        default: return false
         }
     }
 
@@ -195,13 +215,25 @@ struct SearchWindowView: View {
                 Text("\(results.count) result\(results.count == 1 ? "" : "s") for \"\(lastQuery)\"")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } else if !isMounted {
+                Text("The volume is not mounted")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else {
                 Text("Type to search across \(server.stats.entryCount.formatted()) files")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("Spacebar: preview · ↩: open in Finder · drag to NLE")
+            // Space belongs to the text field while you type, so the preview
+            // has a shortcut that works from both places.
+            Button("⌘Y: preview") { quickLook(ids: selection) }
+                .buttonStyle(.plain)
+                .keyboardShortcut("y", modifiers: .command)
+                .disabled(selection.isEmpty)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            Text("↩: show in Finder")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -214,8 +246,9 @@ struct SearchWindowView: View {
     private func scheduleSearch(query: String) {
         searchTask?.cancel()
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else {
+        guard !q.isEmpty, isMounted else {
             results = []
+            selection = []
             lastQuery = ""
             isSearching = false
             return
@@ -231,7 +264,7 @@ struct SearchWindowView: View {
                 self.results = r
                 self.lastQuery = q
                 self.isSearching = false
-                // Auto-select first result so spacebar preview works immediately
+                // Auto-select first result so the preview works immediately
                 if let first = r.first {
                     self.selection = [first.id]
                 }
