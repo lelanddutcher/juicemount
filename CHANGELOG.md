@@ -17,17 +17,16 @@
   `reads` to `writes` in the installed app: they never worked there, and the
   app ignored them without a word. The message says how to go back. `/health`
   (`engine_level`) and the log name the level in use.
-- At `direct`, after a crash of the background service, the new helper starts
-  only when the old one has sent its last writes and is gone (at most 30 s).
-  Before, both ran at once, and the old one could write older bytes over a save
-  that the new one had confirmed.
-- At `direct` the helper also starts when the cache is on a disk of 10 GiB or
-  less, with a cache of at most 512 MiB.
-- Pinning a folder works while somebody else works in it. When a teammate added,
+- **Pinning a folder works while somebody else works in it.** When a teammate added,
   replaced, renamed or deleted one file, or made a new folder beside it, every
   file of the pin that was not complete yet failed, also the unchanged ones, and
-  the retries failed too. A pin that is ready stays ready when only something
-  beside the file changed, also after a restart of the app.
+  the retries failed too.
+- **A pin that is ready stays ready while others work on the volume.** Any new or
+  changed folder, anywhere, made the app forget where the blocks of every file
+  are. All pins then lost "ready", and each open file asked the server again.
+  Now news of a folder costs no file anything. Also after a restart of the app.
+- When the app has to ask again where the blocks of a ready pin are, the pin is
+  ready again within about a minute, and the file is not read again.
 - Without a connection, a file that is on this Mac's disk opens also when
   something beside it had changed since it was last read.
 - Once a minute the app asks the server again about pinned files whose folder has
@@ -35,13 +34,18 @@
   not stay ready with its old version when the app missed the news, and a save
   over a pinned file works without a connection also after the folder changed.
 - When the server has said that another file is at a path, the old bytes on this
-  Mac's disk are not used for it any more, also without a connection.
-- A ready pin whose file the app has only read again (nothing in it is different)
-  is ready again within about a minute, not after hours.
+  Mac's disk are not used for it any more, also without a connection and after a
+  restart of the app.
 - On a far link, a pin gets ready also while somebody writes many files elsewhere
   on the volume.
 - The pin list tells a file that has left its folder from one whose upload is
   still waiting.
+- At `direct`, after a crash of the background service, the new helper starts
+  only when the old one has sent its last writes and is gone (at most 30 s).
+  Before, both ran at once, and the old one could write older bytes over a save
+  that the new one had confirmed.
+- At `direct` the helper also starts when the cache is on a disk of 10 GiB or
+  less, with a cache of at most 512 MiB.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders
