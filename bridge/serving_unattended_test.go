@@ -8,7 +8,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/version"
 )
 
-// The mount folder is gone after a restart, so mounting needs an administrator.
+// Something removed the mount folder, so mounting needs an administrator.
 // The service alone never asks; the volume waits for the app, which does.
 func TestServiceNeverAsksForAnAdministratorWithoutTheApp(t *testing.T) {
 	for name, end := range map[string]func(*simMac){

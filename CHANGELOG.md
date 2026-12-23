@@ -35,8 +35,25 @@
   nothing to stop.
 - When the background service already has the volume on, the app joins it.
   Before, it could say "Not started" while the volume was mounted.
+- At `direct` the menu no longer says "Disconnected" and "FUSE down" while the
+  volume works, so Search, Open in Finder and Sync Now work there too.
+- After a Cancel in the password window the menu says what is missing and offers
+  "Mount Now". Before, at `direct`, it stayed on "Starting up 5%".
 - Setup says "Not asked yet" for Local Network until the background service has
   reached the server. Before, it showed "Allowed" too early.
+- **The volume comes back without a password.** macOS removes an empty folder in
+  `/Volumes` at every unmount, and only an administrator can make it again. The
+  app now keeps one hidden, empty file in the mount folder and closes the folder
+  to writing while the volume is away. A program that goes on writing then gets
+  an error and does not fill the Mac's own disk.
+- Files that Finder copied into that folder while the volume was away (it asks
+  for a password first) move to `~/JuiceMount files kept from <volume>/` before
+  the next mount, and the app says so once. If a file cannot be moved, the app
+  does not mount over it and names it.
+- **Going back to 0.5.2 or older:** click "Stop everything" first. Without that,
+  the older app refuses the folder; `docs/mount-folder.md` has the two commands
+  that help: `chmod 700 /Volumes/<name>` and
+  `rm /Volumes/<name>/.juicemount-mount-point`.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders
