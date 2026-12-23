@@ -727,3 +727,38 @@ func TestRefetchGraphsInSeveralRoundTrips(t *testing.T) {
 		t.Fatalf("another volume: %v", err)
 	}
 }
+
+// The guard asks for nothing that cannot help: no list for a file whose row was
+// read again (a worker must read it), and no path when the lists got no answer.
+func TestGuardDoesNotAskInVain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*testing.T, *boundCacheFixture)
+		want   pin.PathAnswer
+	}{
+		"the row was read again": {func(t *testing.T, x *boundCacheFixture) {
+			e := metadata.MakeEntry(pinnedClip, false, int64(len(x.want)), time.Unix(1700000000, 123), x.ino)
+			e.MtimeNsecKnown = true
+			if err := x.store.Insert(e); err != nil {
+				t.Fatal(err)
+			}
+		}, pin.PathRefused},
+		"no answer to the lists": {func(_ *testing.T, x *boundCacheFixture) { x.jfs.handler.cacheReader.Load().Stop() }, pin.PathNoAnswer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, pins, _, provider := readyPin(t)
+			x.jfs.handler.invalidateReadCaches(pinnedClip)
+			tc.change(t, x)
+			b := x.jfs.handler.cacheBinding.Load()
+			b.readProofs = func(context.Context, string, []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+				t.Error("asked about the path")
+				return nil, errors.New("no")
+			}
+			if got := guard(t, provider, pins); got != tc.want {
+				t.Fatalf("answer %d, want %d", got, tc.want)
+			}
+			if x.jfs.handler.cacheReader.Load().HasChunkMapping(x.ino, 0) {
+				t.Fatal("asked for the list")
+			}
+		})
+	}
+}
