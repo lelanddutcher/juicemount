@@ -20,6 +20,7 @@ Exit 1 means that a date moved.
 | `second_client_one_date` | the second client saw no other date on the way | no limit: an in-place save is several writes, and a renamed save is listed there before its upload |
 | `same_after_rename`, `same_after_rename_on_second` | the date after a rename (half of the files), here and on the second client | half |
 | `peer_save_moves_it` | another client's save, dated 1 ns earlier, moves the date (the other half) | half |
+| `busy`: `date_moves`, `date_moves_on_second` | moves of the date for 50 WRITEs in place in 5 seconds; macOS drops its pages at each | at most 10 here (one a second, and two at the start) |
 | `waiting_same`, `uploaded_same` | the dates after a normal quit and a new start | all |
 
 The client is not macOS. It shows what the server answers, not what the Mac caches.
