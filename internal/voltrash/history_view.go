@@ -19,6 +19,12 @@ import (
 // historyRows bounds the rows of one list.
 const historyRows = 2000
 
+// HasHistory reports whether the volume has a history folder.
+func (v *View) HasHistory(ctx context.Context) (bool, error) {
+	_, ok, err := v.find(ctx, historypath.Dir)
+	return ok, err
+}
+
 // HistoryTop lists the folders at the top of the volume, without hidden ones.
 func (v *View) HistoryTop(ctx context.Context) ([]HistoryDir, error) {
 	out := []HistoryDir{}

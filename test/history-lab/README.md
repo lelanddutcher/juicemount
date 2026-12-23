@@ -1,0 +1,28 @@
+# History lab
+
+Shows that the version history (`docs/HISTORY.md`) keeps every save that
+replaces a file, gives each one back with the same bytes, and loses none when
+things go wrong. It runs the stack of the trash lab (`test/trash-lab`): the real
+compose file, the proxy, client mounts that play Macs, and JuiceMount's server
+behind the kernel's NFS client.
+
+```sh
+test/history-lab/lab.py                    # everything
+test/history-lab/lab.py --only saves,last  # some parts
+test/history-lab/lab.py --keep             # leave the containers for a look
+```
+
+It needs what the trash lab needs. `JM_LAB_MANAGER_IMAGE`,
+`JM_LAB_RESPPROXY_IMAGE` and `JM_LAB_BIN` work here too.
+
+| Part | What happens | Right when |
+| --- | --- | --- |
+| `saves` | 100 saves by "temporary file, then rename" through JuiceMount's own upload, each waited for on the server; saves in place too. | 100 versions, 100 copies with the SHA-256 of what was saved; 0 live files changed; 0 new objects; a save in place is shown as one. |
+| `last` | Then: the trash runs out, `gc --delete`, `compact`, and the metadata is dumped and loaded into an empty Redis. | The same 100 versions, all with the same SHA-256, after each step. |
+| `many` | 100,000 entries in the trash, 10,000 of them versions; then `rm -rf` of a folder with 10,000 project files. | A pass under 60 s, Redis busy at most half of the time, 0 failed. |
+| `kill` | The Manager is killed 20 times at random moments of a pass; Redis goes away in one. | 0 versions lost or twice, 0 live files changed, the next pass finishes. |
+| `enforce` | A restore with the project leases enforced. | Refused by name while a Mac has the project, and works after. |
+
+What it does not show: how the real programs save (a script plays them), and
+the days that the rules about time need (`internal/voltrash` tests those with
+another clock).

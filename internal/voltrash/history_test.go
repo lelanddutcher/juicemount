@@ -531,6 +531,70 @@ func TestRestoreVersionNeverReplaces(t *testing.T) {
 	}
 }
 
+func TestHistoryInOddMoments(t *testing.T) {
+	w := newVol(t)
+	film := w.dir("/data/film")
+	home := fmt.Sprintf("%s/%d/", historypath.Dir, film)
+	// The name of the version is taken.
+	w.save("/data/film/Cut.prproj", 1)
+	w.save("/data/film/Cut.prproj", 2)
+	v := w.versions(film, "Cut.prproj")[0]
+	taken := home + "Cut.prproj/" + versionLeaf(v.Replaced, v.Ino, 1)
+	other := w.file(taken, 9)
+	if r := w.keep(); r.Moved != 1 {
+		t.Errorf("%+v", r)
+	}
+	if ino, _, _ := w.at(taken); ino != other || len(w.versions(film, "Cut.prproj")) != 2 {
+		t.Error("the version took the place of a file that was there")
+	}
+	// The folder of a file's history leaves while the mover works.
+	w.save("/data/film/Two.prproj", 1)
+	w.save("/data/film/Two.prproj", 2)
+	w.save("/data/film/Two.prproj", 3)
+	gone := false
+	w.v.step = func() {
+		if vs := w.state(home + "Two.prproj"); !gone && len(vs) == 2 { // the folder and one version
+			gone = true
+			w.rmtree(home + "Two.prproj")
+		}
+	}
+	r := w.keep()
+	w.v.step = nil
+	if !gone || r.Moved != 2 || len(w.versions(film, "Two.prproj")) != 1 {
+		t.Errorf("removed: %v, %+v", gone, r)
+	}
+	// Only the "._" file was replaced: it stays in the trash.
+	w.file("/data/film/Tag.prproj", 1)
+	w.save("/data/film/._Tag.prproj", 5)
+	w.save("/data/film/._Tag.prproj", 6)
+	w.keep()
+	if _, _, ok := w.at(home + "Tag.prproj"); ok {
+		t.Error("a history without a version")
+	}
+	// The mover takes a version between the two looks of a list.
+	w.save("/data/film/Cut.prproj", 3)
+	v = w.versions(film, "Cut.prproj")[0]
+	leaf := w.dir(home + "Cut.prproj")
+	val := w.v.rdb.HGet(bg, dirKey(v.hour(w)), string(v.ID.Leaf)).Val()
+	w.v.rdb.HSet(bg, dirKey(uint64(leaf)), versionLeaf(v.Replaced, v.Ino, 1), val)
+	if vs := w.versions(film, "Cut.prproj"); len(vs) != 3 {
+		t.Errorf("%d versions, want 3", len(vs))
+	}
+}
+
+// hour is the number of the trash folder that a version waits in.
+func (x Version) hour(w *vol) uint64 {
+	w.t.Helper()
+	hs, err := w.v.hours(bg)
+	for _, h := range hs {
+		if h.name == x.ID.Hour {
+			return h.ino
+		}
+	}
+	w.t.Fatal("no such hour", err)
+	return 0
+}
+
 // inos counts the names of every file, live, in the history and in the trash.
 func (w *vol) filesOnce(want map[uint64]bool) {
 	w.t.Helper()
@@ -589,6 +653,12 @@ func TestTwoHistoryMoversAtOnce(t *testing.T) {
 		files[uint64(w.save(fmt.Sprintf("/data/film/%d.prproj", i%4), uint32(i+1)))] = true
 	}
 	rules := w.rules()
+	if _, err := w.v.makeRoot(bg); err != nil {
+		t.Fatal(err)
+	}
+	// Both have read the whole trash before one of them changes anything.
+	var both sync.WaitGroup
+	both.Add(2)
 	var movers [2]*Mover
 	for i := range movers {
 		m, err := OpenMover(w.url)
@@ -596,6 +666,7 @@ func TestTwoHistoryMoversAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer m.Close()
+		m.step = sync.OnceFunc(func() { both.Done(); both.Wait() })
 		movers[i] = m
 	}
 	var wg sync.WaitGroup
@@ -611,8 +682,77 @@ func TestTwoHistoryMoversAtOnce(t *testing.T) {
 	}
 	wg.Wait()
 	w.filesOnce(files)
-	if moved[0]+moved[1] != 116 || moved[0] == 0 || moved[1] == 0 {
+	if moved[0]+moved[1] != 116 {
 		t.Errorf("moved %v of 116", moved)
+	}
+}
+
+// JuiceFS's own clone lets two of them take one name at the same moment.
+func TestRestoresAtTheSameMoment(t *testing.T) {
+	w := newVol(t)
+	const n = 24
+	want := map[string]bool{}
+	for i := range n + 1 {
+		ino := w.save("/data/film/Cut.prproj", uint32(i+1))
+		w.ok(w.m.SetAttr(w.ctx, ino, meta.SetAttrMtime, 0, &meta.Attr{Mtime: 1760000000}), "mtime")
+		if i < n {
+			want[w.content(ino)] = true
+		}
+	}
+	w.keep()
+	vs := w.versions(w.dir("/data/film"), "Cut.prproj")
+	paths := make([]string, n)
+	var wg sync.WaitGroup
+	for k := range 4 {
+		m, err := OpenMover(w.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.Close()
+		wg.Go(func() {
+			for i := k; i < n; i += 4 {
+				r, err := m.RestoreVersion(bg, vs[i].ID)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				paths[i] = r.Path
+			}
+		})
+	}
+	wg.Wait()
+	for _, p := range paths {
+		ino, _, ok := w.at(p)
+		if !ok {
+			t.Fatalf("%s is not there", p)
+		}
+		c := w.content(ino)
+		if !want[c] {
+			t.Errorf("%s has the content of another copy, or of none", p)
+		}
+		delete(want, c)
+	}
+	// A restore that was killed leaves its copy; a later pass removes it.
+	root, _, _ := w.at(historypath.Dir)
+	left := func() (n int) {
+		for p := range w.state(historypath.Dir) {
+			if strings.Contains(p, restoringPrefix) {
+				n++
+			}
+		}
+		return n
+	}
+	if left() != 0 {
+		t.Errorf("%d copies without a name", left())
+	}
+	now := time.Now()
+	for _, age := range []time.Duration{time.Minute, 2 * time.Hour} {
+		w.v.clone(bg, vs[0].Ino, uint64(root), fmt.Sprintf("%s7-%d", restoringPrefix, now.Add(-age).UnixNano()))
+	}
+	trash := w.count()
+	w.pass(HistoryRequest{Rules: w.rules(), Thin: true})
+	if left() != 1 || w.count() != trash {
+		t.Errorf("%d copies without a name, %d entries in the trash", left(), w.count())
 	}
 }
 

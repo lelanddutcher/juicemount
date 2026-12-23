@@ -39,8 +39,10 @@ const (
 	// historyLockKey says that a Manager moves versions now. Of the logins that
 	// clients have, only the farm's and the Manager's may write such a key.
 	historyLockKey = "juicefarm:history:mover"
-	historyLockTTL = time.Minute
 )
+
+// historyLockTTL: how long the lock of a Manager that was killed stays.
+var historyLockTTL = time.Minute
 
 // historyState is kept in history.json beside the state file.
 type historyState struct {
@@ -82,9 +84,10 @@ type historyKeeper struct {
 
 	mu       sync.Mutex
 	st       historyState
-	running  bool
+	running  int    // passes that run or wait for their turn
 	unread   string // history.json is there and cannot be read
 	wantThin bool   // the rules changed
+	forgot   bool   // the volume has a history, and there are no settings
 }
 
 func newHistoryKeeper(trash *volumeTrash, managerState string, now func() time.Time) *historyKeeper {
@@ -150,18 +153,29 @@ func (h *historyKeeper) nextLocked() time.Time {
 	return due
 }
 
+// dueLocked: while a pass runs, the next one is not due.
+func (h *historyKeeper) dueLocked() bool {
+	return h.running == 0 && h.neededLocked() && !h.now().Before(h.nextLocked())
+}
+
 // run makes a pass every few minutes until ctx ends.
 func (h *historyKeeper) run(ctx context.Context) {
 	tick := time.NewTicker(min(h.every, 10*time.Second))
 	defer tick.Stop()
+	h.mu.Lock()
+	asked := h.st.Started != 0 || h.st.Good != 0
+	h.mu.Unlock()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 		}
+		if !asked {
+			asked = h.lookForgotten(ctx)
+		}
 		h.mu.Lock()
-		due := h.neededLocked() && !h.now().Before(h.nextLocked())
+		due := h.dueLocked()
 		h.mu.Unlock()
 		if due {
 			_ = h.pass(ctx, voltrash.HistoryRequest{})
@@ -169,11 +183,35 @@ func (h *historyKeeper) run(ctx context.Context) {
 	}
 }
 
-var errHistoryBusy = errors.New("Another Manager is moving versions at this moment.")
+// lookForgotten: settings that were lost look like "never switched on". The
+// volume knows better.
+func (h *historyKeeper) lookForgotten(ctx context.Context) (asked bool) {
+	v, err := h.trash.reader()
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	has, err := v.HasHistory(ctx)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.forgot = has
+	return err == nil
+}
+
+var errHistoryBusy = errors.New("Another Manager is moving versions at this moment, or this one was stopped in the middle less than a minute ago. The next try is in some minutes.")
 
 // pass runs the mover once and keeps what it said. how carries TakeWaiting,
 // TrashDays and Thin; the rest comes from the settings.
 func (h *historyKeeper) pass(ctx context.Context, how voltrash.HistoryRequest) error {
+	h.mu.Lock()
+	h.running++
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.running--
+		h.mu.Unlock()
+	}()
 	select {
 	case h.turn <- struct{}{}:
 	case <-ctx.Done():
@@ -190,7 +228,7 @@ func (h *historyKeeper) pass(ctx context.Context, how voltrash.HistoryRequest) e
 	how.Rules, how.Root = h.st.Rules, h.st.Root
 	how.Rules.Folders, how.Rules.Kinds = slices.Clone(how.Rules.Folders), slices.Clone(how.Rules.Kinds)
 	how.Thin = how.Thin || h.wantThin || start.Sub(time.UnixMilli(h.st.Thinned)) >= historyThinEvery || h.st.Thinned > start.UnixMilli()
-	h.running, h.st.Started, h.st.Ended = true, start.UnixMilli(), 0
+	h.st.Started, h.st.Ended = start.UnixMilli(), 0
 	h.saveLocked()
 	h.mu.Unlock()
 
@@ -198,7 +236,6 @@ func (h *historyKeeper) pass(ctx context.Context, how voltrash.HistoryRequest) e
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.running = false
 	end := h.now()
 	h.st.Ended, h.st.Error, h.st.Code = end.UnixMilli(), "", ""
 	var err error
@@ -231,8 +268,8 @@ func (h *historyKeeper) takeInLocked(r *voltrash.HistoryReport, thinned bool, fa
 		st.Early += r.OverSpace
 		st.EarlyAt = end.UnixMilli()
 	}
-	if r.Moved > 0 || r.Thinned > 0 || r.OverSpace > 0 || r.Failed > 0 {
-		log.Printf("manager: version history: %d kept, %d left by age, %d for space, %d failed %s", r.Moved, r.Thinned, r.OverSpace, r.Failed, r.Error)
+	if took := end.Sub(start); r.Moved > 0 || r.Thinned > 0 || r.OverSpace > 0 || r.Failed > 0 || took > 10*time.Second {
+		log.Printf("manager: version history: %d kept, %d left by age, %d for space, %d failed, %.1f s %s", r.Moved, r.Thinned, r.OverSpace, r.Failed, took.Seconds(), r.Error)
 	}
 	if thinned {
 		st.Thinned = end.UnixMilli()
@@ -429,7 +466,7 @@ func (h *historyKeeper) status() historyStatus {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	st, now := &h.st, h.now()
-	s := historyStatus{Status: "off", FoldersOn: len(st.Rules.Folders), Running: h.running, Usage: st.Usage, Early: st.Early, Report: st.Report, Warnings: []SafetyWarning{}}
+	s := historyStatus{Status: "off", FoldersOn: len(st.Rules.Folders), Running: h.running > 0, Usage: st.Usage, Early: st.Early, Report: st.Report, Warnings: []SafetyWarning{}}
 	if st.Report != nil {
 		s.TrashDays = st.Report.TrashDays
 	}
@@ -445,6 +482,9 @@ func (h *historyKeeper) status() historyStatus {
 		s.NextAt = h.nextLocked().UnixMilli()
 	}
 	if s.FoldersOn == 0 {
+		if h.forgot && st.Good == 0 {
+			warn("history_forgotten", safetyWarn, "This volume has a version history, but the Manager has no settings for it, so no new versions are kept. Was the Manager's state folder lost? Choose the folders again under Version history.")
+		}
 		return s
 	}
 	s.Status, s.LastAt = "on", st.Good

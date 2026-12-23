@@ -15,6 +15,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/lelanddutcher/juicemount/internal/auditlog"
+	"github.com/lelanddutcher/juicemount/internal/historypath"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
 	"github.com/lelanddutcher/juicemount/internal/voltrash"
 	"github.com/redis/go-redis/v9"
@@ -223,6 +224,25 @@ func TestHistoryComesBeforeTheTrash(t *testing.T) {
 	if rdb.Exists(context.Background(), historyLockKey).Val() != 0 {
 		t.Error("the lock is still there")
 	}
+	// A version that cannot be moved: something else is at its place.
+	dir := meta.RootInode
+	for _, name := range append(strings.Split(historypath.Dir[1:], "/"), inoText(uint64(f.film))) {
+		var attr meta.Attr
+		if st := f.m.Lookup(f.ctx, dir, name, &dir, &attr, false); st != 0 {
+			t.Fatal(st)
+		}
+	}
+	f.save("Two.prproj")
+	f.save("Two.prproj")
+	if st := f.m.Create(f.ctx, dir, "Two.prproj", 0o644, 0, 0, new(meta.Ino), nil); st != 0 {
+		t.Fatal(st)
+	}
+	if r := empty(http.StatusConflict); !strings.Contains(fmt.Sprint(r), "1 versions could not be moved") {
+		t.Errorf("%v", r)
+	}
+	if n := len(f.list("")); n != 1 {
+		t.Errorf("%d entries in the trash", n)
+	}
 }
 
 func TestHistoryRunsByItself(t *testing.T) {
@@ -252,6 +272,28 @@ func TestHistoryRunsByItself(t *testing.T) {
 	}
 	stop()
 	<-ended
+	k.mu.Lock()
+	k.st.Started, k.st.Ended = 1, 0 // as in the middle of a pass
+	if !k.dueLocked() {
+		t.Error("a pass that was cut off must be made again")
+	}
+	k.running = 1
+	if k.dueLocked() {
+		t.Error("a second pass is due while one runs")
+	}
+	k.running = 0
+	k.mu.Unlock()
+	// The Manager's state folder is lost: "off" is then not what the user chose.
+	if err := os.Remove(k.stateFile); err != nil {
+		t.Fatal(err)
+	}
+	k = f.keeper(time.Now)
+	if !k.lookForgotten(context.Background()) || codes(k.status()) != "history_forgotten:warn" {
+		t.Errorf("%+v", k.status())
+	}
+	if err := k.change(voltrash.DefaultHistoryRules(), nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestOneHistoryMoverAtATime(t *testing.T) {
@@ -269,6 +311,26 @@ func TestOneHistoryMoverAtATime(t *testing.T) {
 		t.Errorf("a Manager that was killed keeps the lock for %v", ttl)
 	}
 	release()
+	defer func(d time.Duration) { historyLockTTL = d }(historyLockTTL)
+	historyLockTTL = time.Second
+	lost := make(chan struct{})
+	release, err = holdHistoryLock(ctx, f.url, func() { close(lost) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Second)
+	if rdb.Exists(ctx, historyLockKey).Val() != 1 {
+		t.Error("the lock of a pass that runs ended")
+	}
+	rdb.Set(ctx, historyLockKey, "another", time.Minute)
+	select {
+	case <-lost:
+	case <-time.After(5 * time.Second):
+		t.Error("the pass goes on without its lock")
+	}
+	release()
+	rdb.Del(ctx, historyLockKey)
+	historyLockTTL = time.Minute
 	release, err = holdHistoryLock(ctx, f.url, nil)
 	if err != nil {
 		t.Fatal(err)

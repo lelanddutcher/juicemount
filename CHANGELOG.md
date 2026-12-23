@@ -32,6 +32,13 @@
 
 ### Server
 
+- **Version history (off by default).** The server can keep the old versions of project
+  files. In the Manager, **Version history** lists the versions of a file and brings one
+  back as a copy beside it, with no upload or download. Switch it on for each folder at
+  the top of the volume. A program that writes over its file in place leaves no version.
+  `docs/HISTORY.md` says what is kept and for how long.
+- Emptying the trash and shortening its time first take the versions out of it, when the
+  version history is on.
 - **Client keys can no longer write to the backup folder.** The storage keys of
   Macs, the farm and WebDAV can write file blocks and nothing else. Only the server
   writes the metadata dumps. Keys that Macs already have get the new limit with
