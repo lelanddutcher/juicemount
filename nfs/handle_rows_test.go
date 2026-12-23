@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -163,5 +164,43 @@ func TestResendThroughANumberFromAnEvent(t *testing.T) {
 	}
 	if same, known := (&juiceFS{handler: h, file: number}).holdsFile("a.mov", 0); !same || !known {
 		t.Errorf("the row's own handle: same file %v, known %v, want true", same, known)
+	}
+}
+
+// The row is of another file than the handle, and the mount does not say which
+// file has the name now. The write waits; it does not go on.
+func TestWriteWaitsForTheMountsAnswer(t *testing.T) {
+	v := newPeerVolume(t)
+	v.write("a.mov", []byte("a teammate's"))
+	v.mirror("a.mov")
+	old := &juiceFS{handler: v.h, file: v.inode("a.mov") + 1000}
+	t.Setenv("JM_FUSE_OP_TIMEOUT_MS", "20")
+	for range cap(nfsLstatGate) { // every call of the mount is taken
+		nfsLstatGate <- struct{}{}
+	}
+	err := old.checkHandleName("a.mov")
+	for range cap(nfsLstatGate) {
+		<-nfsLstatGate
+	}
+	if !errors.Is(err, errFUSETimeout) {
+		t.Errorf("without an answer: %v, want try later", err)
+	}
+	if err := old.checkHandleName("a.mov"); err == nil {
+		t.Error("the mount says that another file has the name, and the write goes on")
+	}
+}
+
+// Another client's event brought a row with a local number, and no file is known
+// for it. Without a connection that says nothing against the handle.
+func TestOfflineWriteWithARowFromAnEvent(t *testing.T) {
+	v := newPeerVolume(t)
+	ino := v.write("a.mov", []byte("one file"))
+	if err := v.h.store.Insert(metadata.MakeEntry("a.mov", false, 8, time.Now(), metadata.NewSyntheticInode())); err != nil {
+		t.Fatal(err)
+	}
+	pin.SetOffline(true)
+	defer pin.SetOffline(false)
+	if err := (&juiceFS{handler: v.h, file: ino}).checkHandleName("a.mov"); err != nil {
+		t.Errorf("the write is refused: %v", err)
 	}
 }
