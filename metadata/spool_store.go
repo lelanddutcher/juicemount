@@ -695,10 +695,9 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 		bIno, bMt, bCt, bLen := newBase.columns()
 		if newBase.Kind == SpoolBaseReplace {
 			// The change time of the file that this very rename saves over. A
-			// row that is renamed again takes that file with it, which changes it.
-			if claimCt = 0; !(bIno == oIno && oCt == spoolBaseCtimeRepl) {
-				claimCt = newBase.CtimeNs
-			}
+			// row that is renamed again takes that file with it, which changes
+			// it: the base from the columns has none (spoolBaseFromColumns).
+			claimCt = newBase.CtimeNs
 		}
 
 		switch r.DrainState {
