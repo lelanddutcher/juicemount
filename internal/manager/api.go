@@ -232,6 +232,12 @@ func Register(outer *http.ServeMux, prefix string, cfg Config) *JobManager {
 	a.farmServerImage = strings.TrimSpace(os.Getenv("JM_FARM_SERVER_IMAGE"))
 	a.farmRenderImage = strings.TrimSpace(os.Getenv("JM_FARM_RENDER_IMAGE"))
 	a.overview = newOverviewSource(mgr, cfg.JuiceFSBin, overviewMeta, cfg.MinIOURL)
+	looker := newBlockLooker(objectStoreBucketURL(), strings.TrimSpace(os.Getenv("JM_VOL_NAME")),
+		strings.TrimSpace(os.Getenv("JM_OBJ_GC_ACCESS_KEY")), os.Getenv("JM_OBJ_GC_SECRET_KEY"), overviewMeta, cfg.StateFile, time.Now)
+	a.overview.blockLook = looker.section
+	lookCtx, stopLook := context.WithCancel(context.Background())
+	mgr.onStopAll(stopLook)
+	go looker.run(lookCtx)
 	// JM-16: dial the shared juicefarm: job queue on the volume's Redis so
 	// the Farm tab can enqueue server-side generation work + read job
 	// status back. Prefer MetaURL (standalone mode names the redis URL

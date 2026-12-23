@@ -33,6 +33,11 @@
   off if `.env` says `JM_OBJ_VERSIONING=off` or if less than 15 % of the disk is
   free. The upgrade prints how much it expects. Overview warns while it is off.
   What to do on a full disk: `server/COMPOSE-ROLLOUT.md`, "The disk is full".
+- **The Manager looks for overwritten blocks by itself, once a night.** Overview → Data
+  safety says how many blocks were written over, when, until which day the content from
+  before can be brought back, which files use them, and where the steps are. It changes
+  nothing. It also says when it looked last, when a look failed, and when it cannot look.
+  A block that `blocks restore` brought back is not named again.
 - An upgrade or a restart no longer hangs on the server's own mount. If the
   `juicefs` container was stopped while Redis was down, its process could wait for
   itself for good, and Docker could not remove it.

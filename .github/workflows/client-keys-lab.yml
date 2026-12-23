@@ -12,6 +12,8 @@ on:
       - 'internal/manager/overview*.go'
       - 'internal/manager/metadump.go'
       - 'internal/manager/blockversions.go'
+      - 'internal/manager/blocklook.go'
+      - 'internal/voltrash/view.go'
       - 'cmd/juicemount-manager/**'
       - 'server/minio/**'
       - 'server/docker-compose.yml'

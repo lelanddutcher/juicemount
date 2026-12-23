@@ -56,6 +56,7 @@ type OverviewSnapshot struct {
 // renames (used → used_space, etc.) by trying common aliases.
 type VolumeStatusSection struct {
 	uuid      string // the volume's unique ID
+	encrypted bool   // its blocks are encrypted
 	Name      string `json:"name,omitempty"`
 	UsedBytes int64  `json:"used_bytes,omitempty"`
 	// Files is the total inode count reported by juicefs. Reported as
@@ -139,6 +140,8 @@ type overviewSource struct {
 	// probeVersions: does the object store keep old versions of blocks
 	// (blockversions.go)? nil = not configured.
 	probeVersions func(ctx context.Context) string
+	// blockLook: the daily look for overwritten blocks (blocklook.go).
+	blockLook func() BlockLookSection
 	// backupWarnings: failed and overdue backup schedules (schedules_health.go).
 	backupWarnings func(now time.Time) []SafetyWarning
 }
@@ -237,6 +240,9 @@ func (s *overviewSource) collectOverview(ctx context.Context) OverviewSnapshot {
 		stateWarning = s.mgr.StateWarning()
 	}
 	snap.Safety = buildSafety(snap.Volume, mb, versions, mode, modeSource, stateWarning)
+	if s.blockLook != nil {
+		snap.Safety.addBlockLook(s.blockLook(), snap.Volume.encrypted)
+	}
 	if s.backupWarnings != nil {
 		snap.Safety.Warnings = append(snap.Safety.Warnings, s.backupWarnings(time.Now())...)
 	}
@@ -332,9 +338,10 @@ func parseJuicefsStatusJSON(raw []byte) VolumeStatusSection {
 			Name      string `json:"Name"`
 			UUID      string `json:"UUID"`
 			TrashDays *int   `json:"TrashDays"`
+			Encrypt   string `json:"EncryptKey"` // status shows "removed" in place of the key
 		}
 		_ = json.Unmarshal(setting, &s)
-		out.Name, out.uuid = s.Name, s.UUID
+		out.Name, out.uuid, out.encrypted = s.Name, s.UUID, s.Encrypt != ""
 		out.TrashDays = s.TrashDays
 	}
 	if stat, ok := doc["Stat"]; ok {
