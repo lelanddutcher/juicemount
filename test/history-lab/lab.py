@@ -206,6 +206,7 @@ def timed(lab):
 
 def many(lab, n=10000):
     lab.on("data", "shared")
+    lab.run_pass()  # else the Manager's own first one, a minute after its start, takes some of them
     lab.probe("mac1", "many", "/jfs/data/bulk", 9 * n, False)
     lab.probe("mac1", "many", "/jfs/data/bulk", 9 * n, True)
     lab.ask("mac1", "replace", "/jfs/shared/many", n, 1, 50)
