@@ -1,0 +1,267 @@
+package manager
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/lelanddutcher/juicemount/internal/redisurl"
+	"github.com/lelanddutcher/juicemount/internal/voltrash"
+	"github.com/redis/go-redis/v9"
+)
+
+// TestMain lets the test program be the trash helper, as the Manager's own
+// binary is.
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == voltrash.HelperArg {
+		if err := voltrash.Serve(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+type trashFixture struct {
+	t   *testing.T
+	mux *http.ServeMux
+	m   meta.Meta
+	ctx meta.Context
+	mgr *JobManager
+	url string
+}
+
+// newTrashFixture is a Manager without a mount on a throwaway volume in
+// JM_TEST_TRASH_MANAGER_REDIS (a database of its own; it is flushed).
+func newTrashFixture(t *testing.T) *trashFixture {
+	t.Helper()
+	url := os.Getenv("JM_TEST_TRASH_MANAGER_REDIS")
+	if url == "" {
+		t.Skip("set JM_TEST_TRASH_MANAGER_REDIS to a disposable Redis database of its own (it is flushed)")
+	}
+	opts, err := redisurl.Parse(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdb := redis.NewClient(opts)
+	defer rdb.Close()
+	if err := rdb.FlushDB(context.Background()).Err(); err != nil {
+		t.Fatal(err)
+	}
+	conf := meta.DefaultConf()
+	conf.NoBGJob, conf.MaxDeletes = true, 0
+	m := meta.NewClient(url, conf)
+	if err := m.Init(&meta.Format{Name: "trash", UUID: "00000000-0000-4000-8000-000000000002", Storage: "file",
+		Bucket: t.TempDir() + "/", BlockSize: 4096, TrashDays: 7, DirStats: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Load(true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Shutdown() })
+	mux := http.NewServeMux()
+	mgr := Register(mux, "", Config{MetaURL: url, VolName: "trash", DestMount: "/jfs", SourceRoots: []string{t.TempDir()}})
+	t.Cleanup(mgr.StopAll)
+	return &trashFixture{t: t, mux: mux, m: m, ctx: meta.Background(), mgr: mgr, url: url}
+}
+
+// deleted makes /data/film/<name> and deletes it.
+func (f *trashFixture) deleted(names ...string) {
+	f.t.Helper()
+	data, film := meta.Ino(0), meta.Ino(0)
+	f.dir(meta.RootInode, "data", &data)
+	f.dir(data, "film", &film)
+	for _, n := range names {
+		if st := f.m.Create(f.ctx, film, n, 0o644, 0, 0, nil, nil); st != 0 {
+			f.t.Fatal(st)
+		}
+		if st := f.m.Unlink(f.ctx, film, n); st != 0 {
+			f.t.Fatal(st)
+		}
+	}
+}
+
+func (f *trashFixture) dir(parent meta.Ino, name string, ino *meta.Ino) {
+	f.t.Helper()
+	var attr meta.Attr
+	if f.m.Lookup(f.ctx, parent, name, ino, &attr, false) != 0 {
+		if st := f.m.Mkdir(f.ctx, parent, name, 0o755, 0, 0, ino, nil); st != 0 {
+			f.t.Fatal(st)
+		}
+	}
+}
+
+func (f *trashFixture) do(method, path string, body any, want int, header ...string) map[string]any {
+	f.t.Helper()
+	b, _ := json.Marshal(body)
+	r := httptest.NewRequest(method, path, bytes.NewReader(b))
+	for i := 0; i+1 < len(header); i += 2 {
+		r.Header.Set(header[i], header[i+1])
+	}
+	w := httptest.NewRecorder()
+	f.mux.ServeHTTP(w, r)
+	if w.Code != want {
+		f.t.Fatalf("%s %s: %d, want %d: %s", method, path, w.Code, want, w.Body)
+	}
+	out := map[string]any{}
+	if json.Unmarshal(w.Body.Bytes(), &out) != nil {
+		out["text"] = strings.TrimSpace(w.Body.String())
+	}
+	return out
+}
+
+func (f *trashFixture) list(query string) []map[string]any {
+	f.t.Helper()
+	var out []map[string]any
+	for _, e := range f.do("GET", "/api/trash/list"+query, nil, 200)["entries"].([]any) {
+		out = append(out, e.(map[string]any))
+	}
+	return out
+}
+
+func TestTrashWithoutMountOverHTTP(t *testing.T) {
+	f := newTrashFixture(t)
+	f.deleted("a.mov", "b.mov", "c.mov")
+	rows := f.list("")
+	if len(rows) != 3 || rows[0]["original_path"] != "/data/film/c.mov" {
+		t.Fatalf("list: %v", rows)
+	}
+
+	// Restore by id. A second press, by another person, reads where it is.
+	c := map[string]any{"id": rows[0]["id"], "stamp": rows[0]["stamp"]}
+	if r := f.do("POST", "/api/trash/restore", c, 200); r["restored_at"] != "/jfs/data/film/c.mov" {
+		t.Errorf("restore: %v", r)
+	}
+	if r := f.do("POST", "/api/trash/restore", c, 409); !strings.Contains(r["text"].(string), "already back in the volume, at /data/film/c.mov") {
+		t.Errorf("the other person reads: %v", r)
+	}
+	// Restore by path, as the mount mode's API takes it.
+	if r := f.do("POST", "/api/trash/restore", map[string]any{"path": rows[1]["path"]}, 200); r["restored_at"] != "/jfs/data/film/b.mov" {
+		t.Errorf("restore by path: %v", r)
+	}
+	for _, p := range []string{"/jfs/data/film/b.mov", "/jfs/.trash/2026-01-01-00", "/etc/passwd", "/jfs/.trash/2026-01-01-00/../x"} {
+		f.do("POST", "/api/trash/restore", map[string]any{"path": p}, 400)
+		f.do("POST", "/api/trash/delete", map[string]any{"path": p}, 400)
+	}
+
+	// Emptying removes what was counted, not what was deleted since.
+	yes := []string{"X-Confirm-Empty", "yes"}
+	f.do("POST", "/api/trash/empty", map[string]any{}, 428)
+	f.do("POST", "/api/trash/empty", map[string]any{}, 428, yes...)
+	p := f.do("POST", "/api/trash/prepare", map[string]any{"all": true}, 200)
+	if p["count"] != 1.0 {
+		t.Fatalf("prepare: %v", p)
+	}
+	f.deleted("later.mov")
+	if r := f.do("POST", "/api/trash/empty", map[string]any{"token": p["token"]}, 200, yes...); r["count"] != 1.0 {
+		t.Errorf("empty: %v", r)
+	}
+	f.do("POST", "/api/trash/empty", map[string]any{"token": p["token"]}, 409, yes...)
+	rows = f.list("")
+	if len(rows) != 1 || rows[0]["name"] != "later.mov" {
+		t.Fatalf("left: %v", rows)
+	}
+	if r := f.do("POST", "/api/trash/delete", map[string]any{"id": rows[0]["id"], "stamp": rows[0]["stamp"]}, 200); r["count"] != 1.0 {
+		t.Errorf("delete: %v", r)
+	}
+	if rows = f.list(""); len(rows) != 0 {
+		t.Errorf("left: %v", rows)
+	}
+}
+
+func TestTrashFolderDeleteNeedsACount(t *testing.T) {
+	f := newTrashFixture(t)
+	f.deleted("a.mov", "b.mov")
+	var data meta.Ino
+	f.dir(meta.RootInode, "data", &data)
+	if st := f.m.Rmdir(f.ctx, data, "film"); st != 0 {
+		t.Fatal(st)
+	}
+	rows := f.list("")
+	if len(rows) != 1 || rows[0]["kind"] != "folder" {
+		t.Fatalf("%v", rows)
+	}
+	item := map[string]any{"id": rows[0]["id"], "stamp": rows[0]["stamp"]}
+	f.do("POST", "/api/trash/delete", item, 428)
+	if p := f.do("POST", "/api/trash/prepare", map[string]any{"items": []any{item}}, 200); p["count"] != 3.0 {
+		t.Errorf("prepare: %v", p)
+	}
+	if in := f.list("?folder=" + rows[0]["ino"].(string)); len(in) != 2 {
+		t.Errorf("inside: %v", in)
+	}
+	if r := f.do("POST", "/api/trash/restore", item, 200); r["items"] != 3.0 {
+		t.Errorf("restore: %v", r)
+	}
+}
+
+type fakeTrashLeaser struct {
+	asked    [][]string
+	err      error
+	released int
+}
+
+func (l *fakeTrashLeaser) Checkout(_ context.Context, p []string) (func(), <-chan struct{}, error) {
+	l.asked = append(l.asked, p)
+	if l.err != nil {
+		return nil, nil, l.err
+	}
+	return func() { l.released++ }, nil, nil
+}
+
+// The helper's login is not lease-checked by the proxy, so the Manager must.
+func TestTrashRestoreChecksTheProjectOut(t *testing.T) {
+	f := newTrashFixture(t)
+	f.deleted("a.mov")
+	l := &fakeTrashLeaser{err: &ProjectLeasedError{Project: "path:/data/film", Holder: "mac-1@studio"}}
+	f.mgr.SetProjectLeaser(l)
+	row := f.list("")[0]
+	item := map[string]any{"id": row["id"]}
+	if r := f.do("POST", "/api/trash/restore", item, 409); !strings.Contains(r["text"].(string), "being edited by mac-1@studio") {
+		t.Errorf("%v", r)
+	}
+	if len(f.list("")) != 1 {
+		t.Fatal("a refused restore changed the trash")
+	}
+	l.err = nil
+	f.do("POST", "/api/trash/restore", item, 200)
+	if len(l.asked) != 2 || fmt.Sprint(l.asked[1]) != "[path:/data/film]" || l.released != 1 {
+		t.Errorf("%+v", l)
+	}
+}
+
+func TestTrashHelperStops(t *testing.T) {
+	r := voltrash.Runner{Stall: 300 * time.Millisecond, Command: func() (string, []string, error) { return "sleep", []string{"60"}, nil }}
+	at := time.Now()
+	reply := r.Run(context.Background(), voltrash.Request{}, "s3cret", nil)
+	if reply.Err == nil || reply.Err.Code != voltrash.CodeInterrupt || !strings.Contains(reply.Err.Msg, "did not answer in time") || time.Since(at) > 5*time.Second {
+		t.Errorf("a helper that hangs: %+v", reply.Err)
+	}
+	r.Command = func() (string, []string, error) {
+		return "sh", []string{"-c", "echo bad login $META_PASSWORD $JM_ADMIN_KEY >&2; exit 3"}, nil
+	}
+	t.Setenv("JM_ADMIN_KEY", "admin-secret")
+	reply = r.Run(context.Background(), voltrash.Request{}, "s3cret", nil)
+	if reply.Err == nil || !strings.HasSuffix(reply.Err.Msg, "(bad login ***)") {
+		t.Errorf("a helper that dies: %+v", reply.Err)
+	}
+}
+
+func TestTrashServerThatDoesNotAnswer(t *testing.T) {
+	mux := http.NewServeMux()
+	mgr := Register(mux, "", Config{MetaURL: "redis://127.0.0.1:1/1", VolName: "x", DestMount: "/jfs", SourceRoots: []string{t.TempDir()}})
+	defer mgr.StopAll()
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/trash/list", nil))
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "did not answer") {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}

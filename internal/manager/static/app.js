@@ -2456,8 +2456,13 @@
   // so a hijacked client UI can't slip an empty-trash past the
   // server without the explicit operator gesture.
   //
-  // Pagination: ?offset=&limit=, default limit 100, server caps at
-  // 1000. The "Load more" button bumps offset by the page size.
+  // A Manager without a mount (the standard install) reads the trash from the
+  // metadata: its entries have an id, its pages a next_cursor, a deleted
+  // folder is one row, and a deletion is counted first (/api/trash/prepare)
+  // so that it removes what was confirmed and nothing newer.
+  //
+  // Pagination with a mount: ?offset=&limit=, default limit 100, server caps
+  // at 1000. The "Load more" button bumps offset by the page size.
   // We keep the in-memory list cumulative so multi-page restores
   // don't have to re-scan from page 1.
   const TRASH_PAGE_SIZE = 100;
@@ -2467,7 +2472,12 @@
     total: 0,
     offset: 0,
     truncated: false,
-    selected: new Set(),  // entry.path → selected
+    cursor: '',           // next page, without a mount
+    volume: false,        // the entries come from the metadata (no mount)
+    folder: null,         // {ino, path}: only what was deleted from it
+    query: '',            // only names that contain this
+    confirm: null,        // the prepared deletion the dialog is about
+    selected: new Set(),  // trashKey(entry) → selected
     lastSelectedIndex: -1, // for shift-click range select
   };
 
@@ -2481,6 +2491,12 @@
       refreshTrash();
     });
     $('#trash-load-more').addEventListener('click', () => loadMoreTrash());
+    $('#trash-search').addEventListener('change', (e) => {
+      trashState.query = e.target.value.trim();
+      refreshTrash();
+    });
+    $('#trash-folder-back').addEventListener('click', () => openTrashFolder(null));
+    $('#trash-folder-restore').addEventListener('click', () => restoreTrashFolder());
     $('#trash-bulk-restore').addEventListener('click', () => bulkRestoreTrash());
     $('#trash-bulk-delete').addEventListener('click', () => bulkDeleteTrash());
     $('#trash-empty').addEventListener('click', () => showTrashEmptyModal());
@@ -2500,8 +2516,99 @@
     // Reset cumulative state on full refresh.
     trashState.entries = [];
     trashState.offset = 0;
+    trashState.cursor = '';
     trashState.selected.clear();
     await loadTrashPage();
+    followTrashOp();
+  }
+
+  // trashKey is what an entry is selected and acted on by.
+  function trashKey(e) { return e.id || e.path; }
+
+  // openTrashFolder shows only what was deleted from one folder; null goes
+  // back to the whole trash.
+  function openTrashFolder(folder) {
+    trashState.folder = folder;
+    trashState.query = '';
+    $('#trash-search').value = '';
+    refreshTrash();
+  }
+
+  async function restoreTrashFolder() {
+    const f = trashState.folder;
+    if (!f) return;
+    try {
+      showRestored(await trashOp(await api('POST', '/api/trash/restore',
+        f.state === 'there' ? { folder: f.ino } : { id: f.id, stamp: f.stamp })));
+      openTrashFolder(null);
+    } catch (e) {
+      showTrashError('Restore failed: ' + (e.message || e));
+    }
+  }
+
+  // trashOp follows a long restore or deletion to its end and returns its
+  // result. A short one is answered at once and passes through.
+  async function trashOp(r) {
+    if (!r || !r.started_at) return r;
+    for (;;) {
+      await new Promise((ok) => setTimeout(ok, 1000));
+      const op = await api('GET', '/api/trash/op');
+      if (op.id !== r.id) throw new Error('another operation has started; reload the list to see the result');
+      if (!op.running && (op.result || op.error)) {
+        $('#trash-progress').hidden = true;
+        if (op.error) throw new Error(op.error);
+        return op.result;
+      }
+      showTrashProgress(op);
+    }
+  }
+
+  function showTrashProgress(op) {
+    const el = $('#trash-progress');
+    el.textContent = (op.kind === 'remove' ? 'Deleting: ' : 'Restoring: ') + op.done.toLocaleString() +
+      (op.total ? ` of ${op.total.toLocaleString()}` : '') + ' items done. You can leave this page; the work goes on.';
+    el.hidden = false;
+  }
+
+  // followTrashOp shows an operation that somebody started before this page
+  // was opened.
+  let trashFollowing = false;
+  async function followTrashOp() {
+    if (!trashState.volume || trashFollowing) return;
+    trashFollowing = true;
+    try {
+      const op = await api('GET', '/api/trash/op');
+      if (op.running) {
+        showTrashProgress(op);
+        await trashOp(op);
+        await refreshTrash();
+      }
+    } catch (e) {
+      showTrashError(e.message || String(e));
+    } finally {
+      trashFollowing = false;
+    }
+  }
+
+  // showRestored says where things went, and everything that is not as the
+  // user would expect.
+  function showRestored(r) {
+    const all = r.results || [r];
+    const ok = all.filter((x) => !x.error);
+    const lines = [];
+    const items = ok.reduce((n, x) => n + (x.items || 1), 0);
+    if (ok.length === 1) lines.push(`Restored → ${ok[0].restored_at}` + (items > 1 ? ` (${items.toLocaleString()} items)` : ''));
+    else if (ok.length > 1) lines.push(`Restored ${items.toLocaleString()} items.`);
+    for (const x of ok) {
+      if (x.renamed) lines.push(`The old name is in use, so it is now ${x.restored_at}`);
+      if (x.folder_gone) lines.push(`Its folder no longer exists. It is in ${x.restored_at}`);
+      if (x.name_cut) lines.push(`The trash kept only the first part of this long name. Check the name and its ending: ${x.restored_at}`);
+      if (x.left) lines.push(`${x.left.toLocaleString()} item(s) stay in the trash: older versions, or names that are in use in ${x.restored_at}`);
+      if (x.lost) lines.push(`${x.lost.toLocaleString()} item(s) had left the trash already.`);
+    }
+    for (const x of all) if (x.error) lines.push(x.error);
+    const more = lines.length - 8;
+    showTrashFlash(lines.slice(0, 8).concat(more > 0 ? [`and ${more} more notes`] : []).join('\n'), lines.length > 1);
   }
 
   async function loadMoreTrash() {
@@ -2518,8 +2625,16 @@
       list.innerHTML = '<li class="trash-empty-hint">Loading…</li>';
     }
     try {
-      const url = `/api/trash/list?offset=${trashState.offset}&limit=${TRASH_PAGE_SIZE}`;
+      let url = `/api/trash/list?limit=${TRASH_PAGE_SIZE}`;
+      if (trashState.cursor) url += `&cursor=${encodeURIComponent(trashState.cursor)}`;
+      else url += `&offset=${trashState.volume ? 0 : trashState.offset}`;
+      if (trashState.folder) url += `&folder=${trashState.folder.ino}`;
+      if (trashState.query) url += `&q=${encodeURIComponent(trashState.query)}`;
       const data = await api('GET', url);
+      trashState.cursor = data.next_cursor || '';
+      trashState.volume = !('offset' in data);
+      if (trashState.folder) Object.assign(trashState.folder, { path: data.folder, state: data.folder_state });
+      $('#trash-search').hidden = !trashState.volume;
       const page = data.entries || [];
       trashState.entries = trashState.entries.concat(page);
       trashState.total = data.total || 0;
@@ -2529,9 +2644,8 @@
     } catch (e) {
       const msg = (e && e.message) || String(e);
       if (msg.startsWith('501')) {
-        // The Manager has no mount of the volume, so it can neither list
-        // nor restore. Say what still works instead of offering buttons.
-        list.innerHTML = '<li class="trash-empty-hint">This server cannot show or restore deleted files from this page yet. ' +
+        // No mount and no metadata URL: say what still works.
+        list.innerHTML = '<li class="trash-empty-hint">This server is not connected to a volume, so it cannot show deleted files. ' +
           'Deleted files are still kept for the retention time above.</li>';
         return;
       }
@@ -2549,8 +2663,15 @@
   function renderTrashList() {
     const list = $('#trash-list');
     list.innerHTML = '';
+    const f = trashState.folder;
+    $('#trash-folder').hidden = !f;
+    if (f) {
+      $('#trash-folder-path').textContent = 'Deleted from ' + (f.path || f.name || 'a folder that no longer exists') +
+        (f.state === 'in_trash' ? ' (this folder is in the trash too)' : '');
+      $('#trash-folder-restore').hidden = !(f.state === 'there' || (f.state === 'in_trash' && f.id));
+    }
     if (trashState.entries.length === 0) {
-      list.innerHTML = '<li class="trash-empty-hint">Trash is empty.</li>';
+      list.innerHTML = '<li class="trash-empty-hint">' + (f || trashState.query ? 'Nothing here.' : 'Trash is empty.') + '</li>';
       $('#trash-count').textContent = '0';
       $('#trash-bytes').textContent = '0 B';
       $('#trash-truncated').hidden = true;
@@ -2581,26 +2702,28 @@
       for (const e of byDate.get(key)) {
         const li = document.createElement('li');
         li.className = 'trash-row';
-        li.dataset.path = e.path;
+        li.dataset.path = trashKey(e);
         li.dataset.rowIndex = String(rowIndex++);
-        if (trashState.selected.has(e.path)) li.classList.add('selected');
+        if (trashState.selected.has(trashKey(e))) li.classList.add('selected');
 
         const cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.checked = trashState.selected.has(e.path);
+        cb.checked = trashState.selected.has(trashKey(e));
         cb.setAttribute('aria-label', `Select ${e.original_path || e.path}`);
         cb.addEventListener('click', (evt) => onTrashRowSelect(e, li, evt));
         li.appendChild(cb);
 
         const path = document.createElement('span');
         path.className = 'trash-path';
-        path.textContent = e.original_path || e.path;
+        path.textContent = e.original_path || e.name || e.path;
         path.title = e.path;
+        if (e.id) path.append(trashNote(e));
         li.appendChild(path);
 
         const size = document.createElement('span');
         size.className = 'trash-size';
-        size.textContent = formatBytes(e.size || 0);
+        size.textContent = e.kind === 'folder' ? 'Folder' : formatBytes(e.size || 0);
+        if (e.id) size.textContent += ' · ' + new Date(e.deleted_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         li.appendChild(size);
 
         const actions = document.createElement('span');
@@ -2616,6 +2739,16 @@
         del.setAttribute('aria-label', `Permanently delete ${e.original_path || e.path}`);
         del.className = 'danger';
         del.addEventListener('click', () => deleteOne(e));
+        const open = e.kind === 'folder' ? { ino: e.ino, id: e.id, stamp: e.stamp, name: e.original_path || e.name }
+          : (e.id && !f && e.folder_state === 'there' ? { ino: e.folder } : null);
+        if (open) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = e.kind === 'folder' ? 'Open' : 'Same folder';
+          b.title = e.kind === 'folder' ? 'Show what was in this folder' : 'Show everything that was deleted from this folder';
+          b.addEventListener('click', () => openTrashFolder(open));
+          actions.appendChild(b);
+        }
         actions.appendChild(restore);
         actions.appendChild(del);
         li.appendChild(actions);
@@ -2625,10 +2758,23 @@
     }
     const prefix = trashState.truncated ? '≥' : '';
     $('#trash-count').textContent = prefix + trashState.total.toLocaleString();
-    $('#trash-bytes').textContent = prefix + formatBytes(totalBytes);
+    $('#trash-bytes').textContent = trashState.volume ? 'files inside deleted folders included'
+      : prefix + formatBytes(totalBytes);
     $('#trash-truncated').hidden = !trashState.truncated;
-    $('#trash-load-more').hidden = trashState.entries.length >= trashState.total;
+    $('#trash-load-more').hidden = trashState.volume ? !trashState.cursor : trashState.entries.length >= trashState.total;
     updateTrashBulkButtons();
+  }
+
+  // trashNote says what a restore of this row cannot do as usual.
+  function trashNote(e) {
+    const notes = [];
+    if (e.folder_state === 'gone') notes.push('its folder no longer exists: it goes to “Restored from Trash”');
+    if (e.name_cut) notes.push('long name: the trash kept only the first part');
+    if (e.inside) notes.push('a restore was interrupted: restore it again to finish');
+    const el = document.createElement('span');
+    el.className = 'hint';
+    el.textContent = notes.length ? ' · ' + notes.join(' · ') : '';
+    return el;
   }
 
   function onTrashRowSelect(entry, li, evt) {
@@ -2651,10 +2797,10 @@
     } else {
       const cb = li.querySelector('input[type=checkbox]');
       if (cb && cb.checked) {
-        trashState.selected.add(entry.path);
+        trashState.selected.add(trashKey(entry));
         li.classList.add('selected');
       } else {
-        trashState.selected.delete(entry.path);
+        trashState.selected.delete(trashKey(entry));
         li.classList.remove('selected');
       }
       trashState.lastSelectedIndex = idx;
@@ -2670,6 +2816,13 @@
 
   async function restoreOne(entry) {
     try {
+      if (entry.id) {
+        const done = await trashOp(await api('POST', '/api/trash/restore', { id: entry.id, stamp: entry.stamp }));
+        removeEntryLocally(entry.id);
+        renderTrashList();
+        showRestored(done);
+        return;
+      }
       const r = await api('POST', '/api/trash/restore', { path: entry.path });
       removeEntryLocally(entry.path);
       renderTrashList();
@@ -2682,7 +2835,23 @@
     }
   }
 
+  // prepareTrashDelete counts what a deletion removes and opens the dialog.
+  async function prepareTrashDelete(what) {
+    showTrashFlash('Counting…', true);
+    try {
+      trashState.confirm = await api('POST', '/api/trash/prepare', what);
+      $('#trash-error').hidden = true;
+      openTrashModal(trashState.confirm.count, trashState.confirm.bytes);
+    } catch (e) {
+      showTrashError('Nothing was deleted: ' + (e.message || e));
+    }
+  }
+
   async function deleteOne(entry) {
+    if (entry.id) {
+      await prepareTrashDelete({ items: [{ id: entry.id, stamp: entry.stamp }] });
+      return;
+    }
     if (!confirm(`Permanently delete ${entry.original_path || entry.path}?\n\nThis cannot be undone.`)) {
       return;
     }
@@ -2698,6 +2867,16 @@
   async function bulkRestoreTrash() {
     const targets = Array.from(trashState.selected);
     if (targets.length === 0) return;
+    if (trashState.volume) {
+      try {
+        const done = await trashOp(await api('POST', '/api/trash/restore', { items: selectedTrashItems() }));
+        await refreshTrash();
+        showRestored(done);
+      } catch (e) {
+        showTrashError('Restore failed: ' + (e.message || e));
+      }
+      return;
+    }
     let okCount = 0;
     let failCount = 0;
     for (const p of targets) {
@@ -2717,6 +2896,10 @@
   async function bulkDeleteTrash() {
     const targets = Array.from(trashState.selected);
     if (targets.length === 0) return;
+    if (trashState.volume) {
+      await prepareTrashDelete({ items: selectedTrashItems() });
+      return;
+    }
     if (!confirm(`Permanently delete ${targets.length} selected item(s)?\n\nThis cannot be undone.`)) {
       return;
     }
@@ -2736,17 +2919,30 @@
     showTrashFlash(`Deleted ${okCount} item(s)${failCount ? `, ${failCount} failed` : ''}.`);
   }
 
+  function selectedTrashItems() {
+    return trashState.entries.filter((e) => trashState.selected.has(trashKey(e)))
+      .map((e) => ({ id: e.id, stamp: e.stamp }));
+  }
+
   function removeEntryLocally(path) {
-    trashState.entries = trashState.entries.filter((e) => e.path !== path);
+    trashState.entries = trashState.entries.filter((e) => trashKey(e) !== path);
     trashState.selected.delete(path);
     if (trashState.total > 0) trashState.total--;
   }
 
   function showTrashEmptyModal() {
-    $('#trash-modal-count').textContent = trashState.total.toLocaleString();
+    if (trashState.volume) {
+      prepareTrashDelete({ all: true });
+      return;
+    }
     let totalBytes = 0;
     for (const e of trashState.entries) totalBytes += (e.size || 0);
-    $('#trash-modal-bytes').textContent = formatBytes(totalBytes);
+    openTrashModal(trashState.total, totalBytes);
+  }
+
+  function openTrashModal(count, bytes) {
+    $('#trash-modal-count').textContent = count.toLocaleString();
+    $('#trash-modal-bytes').textContent = formatBytes(bytes);
     $('#trash-modal-confirm').value = '';
     $('#trash-modal-go').disabled = true;
     $('#trash-modal-error').hidden = true;
@@ -2761,6 +2957,7 @@
   async function emptyTrashConfirmed() {
     const err = $('#trash-modal-error');
     err.hidden = true;
+    $('#trash-modal-go').disabled = true; // one press, one deletion
     try {
       // The X-Confirm-Empty: yes header is the server-side gate. We
       // attach it here ALONGSIDE the typed-confirm in the modal so
@@ -2768,15 +2965,20 @@
       // liner without the explicit header.
       const headers = authHeaders();
       headers['X-Confirm-Empty'] = 'yes';
-      const r = await fetch(BASE + '/api/trash/empty', { method: 'POST', headers });
+      const opts = { method: 'POST', headers };
+      if (trashState.volume) opts.body = JSON.stringify({ token: trashState.confirm.token });
+      const r = await fetch(BASE + '/api/trash/empty', opts);
       if (!r.ok) {
         const msg = await r.text();
         throw new Error(msg.trim() || `${r.status} ${r.statusText}`);
       }
-      const data = await r.json();
+      const answer = await r.json();
       hideTrashEmptyModal();
-      showTrashFlash(`Emptied trash: ${(data.count || 0).toLocaleString()} item(s), ${formatBytes(data.bytes || 0)} freed.`);
+      const data = await trashOp(answer);
       await refreshTrash();
+      const failed = data.failed ? ` ${data.failed.toLocaleString()} could not be deleted: ${data.error}` : '';
+      showTrashFlash(`Deleted ${(data.count || 0).toLocaleString()} item(s), ${formatBytes(data.bytes || 0)}.` +
+        (trashState.volume ? ' The server frees the disk space within about two hours.' : '') + failed, Boolean(failed));
     } catch (e) {
       err.textContent = e.message || String(e);
       err.hidden = false;
@@ -2827,6 +3029,8 @@
 
   function showTrashError(msg) {
     const el = $('#trash-error');
+    clearTimeout(trashFlashTimer);
+    el.classList.remove('ok');
     el.textContent = msg;
     el.hidden = false;
   }
@@ -2834,12 +3038,16 @@
   // showTrashFlash uses the same #trash-error element for a brief
   // success pill — color set inline via a transient .ok class so
   // we don't have to introduce a second toast element.
-  function showTrashFlash(msg) {
+  // stay keeps it until the next message: it holds something to read.
+  let trashFlashTimer = 0;
+  function showTrashFlash(msg, stay) {
     const el = $('#trash-error');
+    clearTimeout(trashFlashTimer);
     el.textContent = msg;
     el.hidden = false;
     el.classList.add('ok');
-    setTimeout(() => {
+    if (stay) return;
+    trashFlashTimer = setTimeout(() => {
       el.hidden = true;
       el.classList.remove('ok');
     }, 4000);
