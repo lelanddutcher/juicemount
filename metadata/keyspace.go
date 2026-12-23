@@ -1442,8 +1442,17 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// The rows' versions before the read (Entry.overtaken).
+	rows, err := rc.store.ListChildren(storeParent)
+	if err != nil {
+		return err
+	}
+	from := make(map[string]MirrorToken, len(rows))
+	for _, e := range rows {
+		from[e.Path] = e.Version
+	}
+
 	var raw map[string]string
-	var err error
 	if rc.testReadDirRaw != nil {
 		raw, err = rc.testReadDirRaw(dirInode)
 	} else {
@@ -1542,6 +1551,7 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		// M1: a folder read can publish the Mac's own save first).
 		if !e.IsDir && e.span != nil {
 			e.span.own = rc.store.ownBytes(e.Inode, e.Size, e.Mtime)
+			e.span.from, e.span.fenced = from[e.Path], true
 		}
 	}
 	for _, c := range children {

@@ -109,6 +109,10 @@ type JuiceMountHandler struct {
 	// Guarded by writeSizeMu; lazily allocated (some tests build the handler
 	// as a struct literal).
 	writeSizeAt map[string]time.Time
+	// writeSizeIno is the file an in-place write set the mark for. No entry:
+	// the mark is of a save in the spool, which goes when its upload is done.
+	// Guarded by writeSizeMu; lazily allocated.
+	writeSizeIno map[string]uint64
 	// Per-path syscall/publication ordering; never held by readers.
 	inPlaceMutationMu      sync.Mutex
 	inPlaceMutations       map[string]*inPlaceMutationLock
@@ -1076,6 +1080,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		// The store fires it before the content hook drops the descriptor.
 		store.SetOnContentChanged(h.refreshContent)
 		store.SetOnScanContentInvalidated(h.onScanContentInvalidated)
+		store.SetOnFreshSize(h.onFreshSize)
 		store.SetOnContentReset(h.onContentReset)
 		// Background feeds (keyspace push, SCAN, pub/sub echo) skip a path a
 		// foreground mutation owns until it has published (laptop B1:
@@ -1776,8 +1781,47 @@ func (h *JuiceMountHandler) trackWriteSize(path string, size int64) {
 	if cur, ok := h.writeSizes[path]; !ok || size > cur {
 		h.writeSizes[path] = size
 	}
+	delete(h.writeSizeIno, path)
 	h.touchWriteSizeLocked(path)
 	h.writeSizeMu.Unlock()
+}
+
+// setInPlaceSize sets the mark of an in-place write to file ino. The mirror row
+// has this size already. The mark hides an older, smaller row of this file
+// that lands later (a late echo of our own events). It goes when Redis has a
+// smaller size after the write (onFreshSize), and does not count for another
+// file at the name (markedSize).
+func (h *JuiceMountHandler) setInPlaceSize(path string, size int64, ino uint64) {
+	h.writeSizeMu.Lock()
+	defer h.writeSizeMu.Unlock()
+	h.writeSizes[path] = size
+	h.touchWriteSizeLocked(path)
+	if h.writeSizeIno == nil {
+		h.writeSizeIno = make(map[string]uint64)
+	}
+	h.writeSizeIno[path] = ino
+}
+
+// onFreshSize: a row that was read from Redis after our last change of path is
+// about to land. A size below the mark is then another client's version. Called
+// under the Store's publication locks; must not query it.
+func (h *JuiceMountHandler) onFreshSize(path string, size int64) {
+	h.writeSizeMu.Lock()
+	if _, inPlace := h.writeSizeIno[path]; inPlace && size < h.writeSizes[path] {
+		h.dropWriteSizeLocked(path)
+	}
+	h.writeSizeMu.Unlock()
+}
+
+// markedSize is row's size, or name's mark if that is larger and of the same
+// file. Read the row first: a mark goes before the row that ends it lands.
+func (h *JuiceMountHandler) markedSize(name string, row *metadata.Entry) int64 {
+	h.writeSizeMu.Lock()
+	defer h.writeSizeMu.Unlock()
+	if ino, inPlace := h.writeSizeIno[name]; inPlace && ino != row.Inode {
+		return row.Size
+	}
+	return max(row.Size, h.writeSizes[name])
 }
 
 // touchWriteSizeLocked stamps a writeSizes entry as freshly written so the
@@ -1798,23 +1842,43 @@ func (h *JuiceMountHandler) touchWriteSizeLocked(path string) {
 // kernel zero-fill past real EOF (C4 / #104). See the Remove call site.
 func (h *JuiceMountHandler) clearWriteSize(path string) {
 	h.writeSizeMu.Lock()
-	delete(h.writeSizes, path)
-	delete(h.writeSizeAt, path)
+	h.dropWriteSizeLocked(path)
 	h.writeSizeMu.Unlock()
 }
 
-// moveWriteSize gives newpath the mark of oldpath, or none.
-func (h *JuiceMountHandler) moveWriteSize(oldpath, newpath string) {
+func (h *JuiceMountHandler) dropWriteSizeLocked(path string) {
+	delete(h.writeSizes, path)
+	delete(h.writeSizeAt, path)
+	delete(h.writeSizeIno, path)
+}
+
+// moveWriteSize gives newpath the mark of oldpath, or none. For a folder (tree)
+// the marks of the files below move too.
+func (h *JuiceMountHandler) moveWriteSize(oldpath, newpath string, tree bool) {
 	h.writeSizeMu.Lock()
 	defer h.writeSizeMu.Unlock()
-	size, ok := h.writeSizes[oldpath]
-	for _, name := range []string{oldpath, newpath} {
-		delete(h.writeSizes, name)
-		delete(h.writeSizeAt, name)
+	h.dropWriteSizeLocked(newpath)
+	names := []string{oldpath}
+	if tree {
+		for name := range h.writeSizes {
+			if strings.HasPrefix(name, oldpath+"/") {
+				names = append(names, name)
+			}
+		}
 	}
-	if ok {
-		h.writeSizes[newpath] = size
-		h.touchWriteSizeLocked(newpath)
+	for _, name := range names {
+		size, ok := h.writeSizes[name]
+		ino, inPlace := h.writeSizeIno[name]
+		h.dropWriteSizeLocked(name)
+		if !ok {
+			continue
+		}
+		to := newpath + name[len(oldpath):]
+		h.writeSizes[to] = size
+		h.touchWriteSizeLocked(to)
+		if inPlace {
+			h.writeSizeIno[to] = ino
+		}
 	}
 }
 
@@ -2248,8 +2312,7 @@ func (h *JuiceMountHandler) evictStaleWriteSizes(ttl time.Duration) int {
 		}
 		h.writeSizeMu.Lock()
 		if at, ok := h.writeSizeAt[k]; ok && at.Before(cutoff) {
-			delete(h.writeSizes, k)
-			delete(h.writeSizeAt, k)
+			h.dropWriteSizeLocked(k)
 			evicted++
 		}
 		h.writeSizeMu.Unlock()
@@ -3062,11 +3125,6 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	// is now negligible — LookupByPath is a cache-only map read, and absent
 	// names still return ErrNotExist from the lookup below, identically.
 
-	// Check if there's a tracked write size (in-flight write)
-	jfs.handler.writeSizeMu.Lock()
-	writeSize, hasWriteSize := jfs.handler.writeSizes[filename]
-	jfs.handler.writeSizeMu.Unlock()
-
 	e := jfs.handler.store.LookupByPath(filename)
 	if e != nil {
 		// For non-directory entries, verify the file still exists on FUSE.
@@ -3204,9 +3262,9 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 		}
 
 		// If we have a tracked write size that's larger, use it
-		if hasWriteSize && writeSize > e.Size {
+		if size := jfs.handler.markedSize(filename, e); size > e.Size {
 			clone := *e
-			clone.Size = writeSize
+			clone.Size = size
 			clone.ResetGetAttrCache()
 			// #100: KEEP the cached mtime — do NOT re-sample time.Now() here.
 			// This branch fires in the post-drain "sticky writeSizes" window
@@ -3275,8 +3333,8 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	go jfs.handler.store.Insert(entry)
 
 	// Override with tracked write size if available
-	if hasWriteSize && writeSize > info.Size() {
-		return &writeSizeInfo{FileInfo: info, size: writeSize}, nil
+	if size := jfs.handler.markedSize(filename, entry); size > info.Size() {
+		return &writeSizeInfo{FileInfo: info, size: size}, nil
 	}
 	return info, nil
 }
@@ -3364,15 +3422,10 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	// -36, 2026-06-14) — see the Stat comment above. Round-trip them; an
 	// absent name still returns ErrNotExist from the cache lookup below.
 
-	// Tracked write size for in-flight writes (sticky map — see Stat).
-	jfs.handler.writeSizeMu.Lock()
-	writeSize, hasWriteSize := jfs.handler.writeSizes[filename]
-	jfs.handler.writeSizeMu.Unlock()
-
 	if e := jfs.handler.store.LookupByPath(filename); e != nil {
-		if hasWriteSize && writeSize > e.Size {
+		if size := jfs.handler.markedSize(filename, e); size > e.Size {
 			clone := *e
-			clone.Size = writeSize
+			clone.Size = size
 			clone.ResetGetAttrCache()
 			// #100: KEEP the cached mtime — do NOT re-sample time.Now() here.
 			// This branch fires in the post-drain "sticky writeSizes" window
@@ -3509,6 +3562,7 @@ func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 				if active, ok := spool.LookupActive(e.Path); ok {
 					saved := *e
 					saved.Size = active.WrittenEnd()
+					saved.ResetGetAttrCache()
 					e = &saved
 				}
 			}
@@ -5392,7 +5446,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// a mark above the mirror's size, so a kept one gave a 20 KB file the
 	// 1.5 MB of the file it replaced.
 	if oldpath != newpath {
-		jfs.handler.moveWriteSize(oldpath, newpath)
+		jfs.handler.moveWriteSize(oldpath, newpath, tree)
 	}
 
 	// The destination's parent gains newpath; record it if it had no rows.

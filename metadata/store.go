@@ -309,6 +309,7 @@ type Store struct {
 	// Conditional SCAN and scoped prune publish exact pre-mutation inodes under
 	// Store locks; this hook must not call back into Store.
 	onScanContentInvalidated func(path string, oldInode uint64)
+	onFreshSize              func(path string, size int64)
 	onContentReset           func()
 	// onContentChanged fires only for a juicemount:metadata create/update that
 	// changes an existing file (not this client's own echo). Guarded by mu.
@@ -803,6 +804,17 @@ func (s *Store) SetOnContentInvalidated(fn func(path string, isDir bool)) {
 func (s *Store) SetOnScanContentInvalidated(fn func(path string, oldInode uint64)) {
 	s.mu.Lock()
 	s.onScanContentInvalidated = fn
+	s.mu.Unlock()
+}
+
+// SetOnFreshSize registers a hook for each file row that a SCAN, a folder
+// reconcile or the attribute push publishes, called just before the row shows.
+// Such a row was read after this client's last change of the name: the epoch
+// (SCAN) or the row's version (Entry.overtaken) refuses an older one. The hook
+// must not call into Store.
+func (s *Store) SetOnFreshSize(fn func(path string, size int64)) {
+	s.mu.Lock()
+	s.onFreshSize = fn
 	s.mu.Unlock()
 }
 
@@ -2191,7 +2203,8 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	foreground := make(map[string]struct{})
 	if expected != nil {
 		for _, e := range snapshots {
-			if s.ForegroundOwned(e.Path) {
+			old := cached[e.Path]
+			if s.ForegroundOwned(e.Path) || old.present && e.overtaken(old.version, old.inode, old.span.size) {
 				foreground[e.Path] = struct{}{}
 				if owned != nil {
 					*owned = append(*owned, e.Path)
@@ -2404,6 +2417,9 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	}
 	s.mu.Lock()
 	for _, e := range committed {
+		if s.onFreshSize != nil && expected != nil && !e.IsDir {
+			s.onFreshSize(e.Path, e.Size)
+		}
 		s.publishEntryLocked(e)
 	}
 	s.mu.Unlock()

@@ -124,9 +124,6 @@ func (jfs *juiceFS) boundLookupAliasSnapshot(name string, afterSnapshot func()) 
 		}
 		inode, info = view.inode, view.info()
 	} else {
-		jfs.handler.writeSizeMu.Lock()
-		writeSize, hasWriteSize := jfs.handler.writeSizes[name]
-		jfs.handler.writeSizeMu.Unlock()
 		entry = jfs.handler.store.LookupByPath(name)
 		if entry == nil {
 			return nil, nil // no handleable mirror identity; never fabricate one
@@ -139,9 +136,9 @@ func (jfs *juiceFS) boundLookupAliasSnapshot(name string, afterSnapshot func()) 
 			}
 			info = activeInfo
 		} else {
-			if hasWriteSize && writeSize > entry.Size {
+			if size := jfs.handler.markedSize(name, entry); size > entry.Size {
 				clone := *entry
-				clone.Size = writeSize
+				clone.Size = size
 				clone.ResetGetAttrCache()
 				info = jfs.entryToFileInfo(&clone)
 			} else {

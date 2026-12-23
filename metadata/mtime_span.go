@@ -734,6 +734,19 @@ type attrSpan struct {
 	lateCommit bool
 	own        bool   // the Mac's own bytes (own_marks.go)
 	echoGen    uint64 // the inode's echo mark when the row was judged (own_marks.go)
+	// from is the mirror row's version before Redis was read (zero: no row).
+	// fenced: refuse this row if the mirror has moved on (overtaken).
+	from   MirrorToken
+	fenced bool
+}
+
+// overtaken reports that the mirror row changed while e was read from Redis,
+// and that e has another size or file. e can then be older than this client's
+// own write, so it must be read again. Versions decide, not dates: a date
+// comes from another host's clock, or from a tool that keeps an old one.
+func (e *Entry) overtaken(version MirrorToken, inode uint64, size int64) bool {
+	return e.span != nil && e.span.fenced && !e.IsDir && e.span.from != version &&
+		(e.Inode != inode || e.Size != size)
 }
 
 // spanPreimage is what bulkInsertBatchWithEpoch knew of a row before it.
