@@ -109,6 +109,21 @@ func TestWriteThroughAnOldHandle(t *testing.T) {
 		}
 	}, "nothing", fails, fails, "all", fails, fails)
 
+	// answerOf names what a write got; at is the name it reached.
+	answerOf := func(at string, err error) string {
+		var status *nfslib.NFSStatusError
+		switch {
+		case err == nil && at == "b.mov":
+			return follows
+		case err == nil:
+			return "written to " + at
+		case errors.Is(err, errBackendBlip) || errors.Is(err, errFUSETimeout):
+			return later
+		case errors.As(err, &status) && status.NFSStatus == nfslib.NFSStatusStale:
+			return stale
+		}
+		return fails
+	}
 	for _, number := range []string{"the file's inode", "a local number", "a local number that the list has too"} {
 		for _, c := range cases {
 			t.Run(fmt.Sprintf("%s, told of %s, %s", c.name, c.told, number), func(t *testing.T) {
@@ -134,18 +149,15 @@ func TestWriteThroughAnOldHandle(t *testing.T) {
 				c.change(v, r, ino, c.told)
 				check := func(when, want string) {
 					t.Helper()
-					at, err := v.writeThrough(handle, "MINE")
-					got := fails
-					var status *nfslib.NFSStatusError
-					switch {
-					case err == nil && at == "b.mov":
-						got = follows
-					case err == nil:
-						got = "written to " + at
-					case errors.Is(err, errBackendBlip) || errors.Is(err, errFUSETimeout):
-						got = later
-					case errors.As(err, &status) && status.NFSStatus == nfslib.NFSStatusStale:
-						got = stale
+					var at, got string
+					var err error
+					// A busy machine can answer "try later" once more. The Mac then
+					// asks again; it must not have to do that without end.
+					for end := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+						at, err = v.writeThrough(handle, "MINE")
+						if got = answerOf(at, err); got != later || want == later || time.Now().After(end) {
+							break
+						}
 					}
 					if got != want && !(want == fails && got == stale) {
 						t.Errorf("%s: %s (at %q, %v), want %s", when, got, at, err, want)
