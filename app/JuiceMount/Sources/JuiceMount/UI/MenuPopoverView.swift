@@ -2342,24 +2342,29 @@ struct MenuPopoverView: View {
                 action: { server.start() }
             )
         case .error, .disconnected:
-            // QA-11 fix (Loop C.3, 2026-05-17): in .error/.disconnected,
-            // ServerController.start() silently returns (guard case .idle).
-            // Previously the popover offered a Start button anyway → user
-            // clicked, nothing happened, no visible recovery path. Now we
-            // disable Start, surface the reason, and offer Stop everything
-            // as the explicit recovery action below.
+            // Never a dead end: Start works from here too, and the text names
+            // the button that helps (StoppedDecision).
             ActionButton(
-                title: "Start JuiceMount",
+                title: server.lifecycleOperationInFlight ? "Finishing stop…" : "Start JuiceMount",
                 systemImage: "play.fill",
                 tint: .accentColor,
-                disabled: true,
-                action: {}
+                disabled: server.linkTestInFlight || server.lifecycleOperationInFlight,
+                action: { server.start() }
             )
-            Text("Server is \(server.state == .disconnected ? "disconnected" : "in error") — use \"Stop everything\" to fully reset, then Start.")
+            Text(server.stoppedHelp)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 8)
                 .padding(.bottom, 4)
+            if server.offersLoginItems {
+                ActionButton(
+                    title: "Open Login Items…",
+                    systemImage: "switch.2",
+                    tint: .accentColor,
+                    action: { SystemSettingsLinks.openLoginItems() }
+                )
+            }
             ActionButton(
                 title: "Stop everything",
                 systemImage: "stop.fill",

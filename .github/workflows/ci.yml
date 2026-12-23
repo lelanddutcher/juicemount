@@ -358,8 +358,11 @@ jobs:
             app/JuiceMount/Tests/IsolationContractProbe.swift app/JuiceMount/Sources/JuiceMount/Core/IsolationContract.swift
           "$scratch/isolation-contract-probe"
           swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
-            app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
+            app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/{ServingAgentDecision,SlowAnswer}.swift
           "$scratch/serving-agent-decision-probe"
+          swiftc -parse-as-library -o "$scratch/permission-check-probe" \
+            app/JuiceMount/Tests/PermissionCheckProbe.swift app/JuiceMount/Sources/JuiceMount/Core/PermissionChecks.swift
+          "$scratch/permission-check-probe"
           swiftc -parse-as-library -o "$scratch/lifecycle-decision-probe" \
             app/JuiceMount/Tests/LifecycleDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/LifecycleDecisions.swift
           "$scratch/lifecycle-decision-probe"

@@ -110,11 +110,19 @@ public enum RemediationCategory {
             return "The /verify-pins endpoint didn't respond. The " +
                    "NFS server may be shutting down or already stopped."
         case .startFailed:
-            if lower.contains("belongs to another app build") || lower.contains("background service is unavailable") {
+            if lower.contains("belongs to another app build") {
                 return "Another JuiceMount copy or a stale Login Item " +
                        "registration may be holding the background " +
                        "service, so this copy can't use it. Your " +
                        "existing storage was left untouched."
+            }
+            if lower.contains("macos is still checking") {
+                return "macOS checks a new app before its first start " +
+                       "and has not finished."
+            }
+            if lower.contains("shutdown is incomplete") || lower.contains("session is not over") {
+                return "An earlier JuiceMount session on this Mac has " +
+                       "not ended yet. Nothing was changed."
             }
             return "The NFS server couldn't initialize. The most " +
                    "common cause is a configuration error: wrong " +
@@ -167,7 +175,16 @@ public enum RemediationCategory {
                    "If any are red, fix the backend first " +
                    "(usually a network issue)."
         case .startFailed:
-            if lower.contains("belongs to another app build") || lower.contains("background service is unavailable") {
+            if lower.contains("macos is still checking") {
+                return "Wait a minute, then click Start JuiceMount. If " +
+                       "this repeats, restart the Mac."
+            }
+            if lower.contains("shutdown is incomplete") || lower.contains("session is not over") {
+                return "Click Stop everything in the menu, then Start " +
+                       "JuiceMount. If this repeats, restart the Mac. " +
+                       "Files that wait for upload are safe on this Mac."
+            }
+            if lower.contains("belongs to another app build") {
                 return "Quit any other JuiceMount copy, then open System " +
                        "Settings → General → Login Items & Extensions, " +
                        "toggle JuiceMount off and on, and click Start again."
@@ -216,7 +233,13 @@ public func presentRemediation(
     // helper is not approved or not answering. That is not a configuration
     // error, so it gets its own alert with the one fix that works.
     if UnmountHelperDecision.isStartGateRefusal(rawError) {
-        presentHelperApproval(category, message: rawError, extraContext: extraContext)
+        presentLoginItems(category, title: "Turn on JuiceMount's background helper", message: rawError, extraContext: extraContext)
+        return
+    }
+    // macOS did not run the background service: only Login Items or a restart
+    // helps, so the alert has that button.
+    if ServingAgentDecision.offersLoginItems(rawError) {
+        presentLoginItems(category, title: "JuiceMount's background service did not start", message: rawError, extraContext: extraContext)
         return
     }
     let work = {
@@ -256,12 +279,12 @@ public func presentRemediation(
     }
 }
 
-/// Start refused by the helper gate: say why, offer the Login Items pane.
+/// Start refused because of Login Items: say why, offer that pane.
 /// Nothing was mounted or changed. Safe to call from any queue.
-private func presentHelperApproval(_ category: RemediationCategory, message: String, extraContext: String?) {
+private func presentLoginItems(_ category: RemediationCategory, title: String, message: String, extraContext: String?) {
     let work = {
         let alert = NSAlert()
-        alert.messageText = "Turn on JuiceMount's background helper"
+        alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .warning
         let open = alert.addButton(withTitle: "Open Login Items…")

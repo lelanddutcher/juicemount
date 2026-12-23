@@ -23,6 +23,20 @@
   that the new one had confirmed.
 - At `direct` the helper also starts when the cache is on a disk of 10 GiB or
   less, with a cache of at most 512 MiB.
+- **The first start on a new Mac.** macOS could store the app's background
+  service without its app and then refuse it, so a clean install did not start.
+  The app now registers the service again when it does not answer, up to two
+  times. If that does not help, the window says what does (switch JuiceMount off
+  and on in Login Items, or restart the Mac) and opens that page.
+- While macOS checks a new app, the menu says so. Before, the app waited without
+  a word.
+- After an error, Start works at once, and the menu names the button that helps.
+  Before, Start was grey and Stop could fail again and again when there was
+  nothing to stop.
+- When the background service already has the volume on, the app joins it.
+  Before, it could say "Not started" while the volume was mounted.
+- Setup says "Not asked yet" for Local Network until the background service has
+  reached the server. Before, it showed "Allowed" too early.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

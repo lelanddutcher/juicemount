@@ -65,6 +65,26 @@ struct LifecycleDecisionProbe {
         check(HandOverDecision.holdsVolume(runningUploads: 1, openIn: [])?.contains("1 upload.") == true, "a running upload is not cut")
         check(HandOverDecision.holdsVolume(runningUploads: 0, openIn: ["Premiere"])?.contains("Premiere") == true, "an open file is named")
 
+        // A Stop without a service and without a volume is over; anything else
+        // that did not complete is not.
+        for state in [QuitState.unknown, .stopped, .active, .busy, .noService, .otherBuild] {
+            for mounted in [Bool?.none, false, true] {
+                check(StoppedDecision.nothingLeft(state: state, volumeMounted: { mounted }) == (state == .noService && mounted == false),
+                      "nothing left to stop: \(state) mounted=\(String(describing: mounted))")
+            }
+        }
+
+        // Every error names one button, or the restart when no button helps.
+        func help(_ error: String = "", stops: Int = 0, login: Bool = false, disconnected: Bool = false) -> String {
+            StoppedDecision.help(error: error, stopsFailed: stops, loginItems: login, disconnected: disconnected)
+        }
+        check(help("wrong password") == "Click \"Start JuiceMount\" to try again.", "a failed start starts again")
+        check(help(login: true).contains("Open Login Items…") && help(login: true).contains("restart the Mac"), "Login Items is named")
+        check(help(stops: 1).contains("\"Stop everything\" again"), "one failed stop: again")
+        check(help(stops: 2).contains("Restart the Mac") && help(stops: 5, login: true).contains("Restart the Mac"), "no loop between Stop and Start")
+        check(help(disconnected: true).contains("tries again by itself"), "a lost connection comes back")
+        check(help("Failed to start: previous shutdown is incomplete; retry Stop").contains("Stop everything"), "a retained session is stopped first")
+
         if failures > 0 { exit(1) }
         print("PASS: lifecycle decisions")
     }

@@ -92,6 +92,18 @@ public final class ServerController {
     /// Typed reason of the last incomplete Stop, for views that offer a
     /// remedy (e.g. a Network Volumes settings link). Nil after a clean stop.
     private(set) var lastShutdownOutcome: ShutdownOutcome?
+    /// Stops in a row that did not complete.
+    private var stopsFailed = 0
+
+    /// What helps in an error or disconnected state; names the button to click.
+    var stoppedHelp: String {
+        StoppedDecision.help(error: lastError ?? "", stopsFailed: stopsFailed,
+                             loginItems: offersLoginItems, disconnected: state == .disconnected)
+    }
+    var offersLoginItems: Bool {
+        guard case .error(let text) = state else { return false }
+        return ServingAgentDecision.offersLoginItems(text)
+    }
 
     /// SSD cache size (GB) the live JuiceFS daemon is believed to have been
     /// launched with. `--cache-size` is minted when the daemon is spawned,
@@ -261,7 +273,10 @@ public final class ServerController {
     }
 
     private func start(config cfg: NFSBridge.ServerConfig, automatic: Bool = false) {
-        guard case .idle = state else { return }
+        switch state {
+        case .idle, .error, .disconnected: break
+        case .starting, .running, .syncing, .degraded: return
+        }
         guard !lifecycleOperationInFlight, !linkTestInFlight else { return }
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
@@ -280,12 +295,22 @@ public final class ServerController {
         workQueue.async { [weak self] in
             guard let self else { return }
             do {
+                // The service may already have the volume on, for example after
+                // it came back by itself. Then there is nothing to start.
+                if NFSBridge.isRunning {
+                    Task { @MainActor in
+                        guard generation == self.lifecycleGeneration, !self.userStopRequested else { return }
+                        self.joinRunningService()
+                    }
+                    return
+                }
                 NetworkCostMonitor.shared.waitForInitialPathAndApply()
                 let addr = try (automatic ? NFSBridge.autoStart(config: cfg) : NFSBridge.start(config: cfg))
                 if automatic && addr == "automatic_start_superseded" {
+                    let running = NFSBridge.isRunning
                     Task { @MainActor in
                         guard generation == self.lifecycleGeneration else { return }
-                        self.state = .idle
+                        if running { self.joinRunningService() } else { self.state = .idle }
                     }
                     return
                 }
@@ -320,6 +345,7 @@ public final class ServerController {
                     self.state = .starting
                     self.awaitingFirstHealth = true
                     self.lastError = nil
+                    self.stopsFailed = 0
                     self.appliedServerConfig = cfg
                     // Record the daemon's minted cache size only when this
                     // start could have spawned it (nil = no live daemon).
@@ -354,6 +380,23 @@ public final class ServerController {
         }
     }
 
+    /// The service already has the volume on. Show what it reports; its settings
+    /// are not known to this app (restartConfigurationStatus says so).
+    private func joinRunningService() {
+        NFSBridge.appLog("the service already runs the volume; the app joins it")
+        state = .starting
+        awaitingFirstHealth = true
+        lastError = nil
+        stopsFailed = 0
+        startPolling()
+    }
+
+    /// Off the main thread: a Stop that did not complete, but left nothing.
+    private nonisolated static func nothingLeftToStop(mountPoint: String) -> Bool {
+        StoppedDecision.nothingLeft(state: NFSBridge.quitState,
+                                    volumeMounted: { MountTable.isMounted(mountPoint, within: 2) })
+    }
+
     public func stop(completion: (@MainActor () -> Void)? = nil) {
         log.info("Stopping server (full unmount)")
         lifecycleGeneration &+= 1
@@ -364,8 +407,10 @@ public final class ServerController {
         effectiveRecoveryEnabled = nil
         pollTask?.cancel()
         pollTask = nil
+        let mountPoint = preferences.mountPoint
         workQueue.async { [weak self] in
-            let outcome = NFSBridge.stop()
+            var outcome = NFSBridge.stop()
+            if !outcome.complete, Self.nothingLeftToStop(mountPoint: mountPoint) { outcome = .completed }
             Task { @MainActor in
                 guard self?.lifecycleGeneration == generation else { return }
                 self?.lifecycleOperationInFlight = false
@@ -373,11 +418,14 @@ public final class ServerController {
                     let message = ShutdownMessage.statusLine(outcome)
                     NFSBridge.appLog("stop incomplete: reason=\(outcome.reason) detail=\(outcome.detail)")
                     self?.lastShutdownOutcome = outcome
+                    self?.stopsFailed += 1
                     self?.state = .error(message)
                     self?.lastError = message
                     return
                 }
                 self?.lastShutdownOutcome = nil
+                self?.stopsFailed = 0
+                self?.lastError = nil
                 self?.state = .idle
                 self?.stats = .zero
                 self?.awaitingFirstHealth = false
@@ -407,17 +455,21 @@ public final class ServerController {
         effectiveRecoveryEnabled = nil
         pollTask?.cancel()
         pollTask = nil
+        let mountPoint = preferences.mountPoint
         workQueue.async { [weak self] in
-            let stopped = NFSBridge.stopMount()
+            let stopped = NFSBridge.stopMount() || Self.nothingLeftToStop(mountPoint: mountPoint)
             Task { @MainActor in
                 guard self?.lifecycleGeneration == generation else { return }
                 self?.lifecycleOperationInFlight = false
                 guard stopped else {
                     let message = "Shutdown is incomplete. Retry Stop before starting again."
+                    self?.stopsFailed += 1
                     self?.state = .error(message)
                     self?.lastError = message
                     return
                 }
+                self?.stopsFailed = 0
+                self?.lastError = nil
                 self?.state = .idle
                 self?.stats = .zero
                 self?.awaitingFirstHealth = false
@@ -1047,7 +1099,19 @@ public final class ServerController {
             // survives a wedged workQueue — but while it gated on Overall it
             // no-op'd for the entire NFS-recovery lag, so a flap left the menu
             // bar stuck "Disconnected" even though the backend was reachable.
-            guard let probe = NFSBridge.healthProbe(metricsAddr: metricsAddr), probe.coreHealthy else { return }
+            guard let probe = NFSBridge.healthProbe(metricsAddr: metricsAddr), probe.coreHealthy else {
+                // The service came back by itself, but its storage does not
+                // answer yet: join it all the same.
+                guard NFSBridge.isRunning else { return }
+                Task { @MainActor in
+                    guard let self, !self.userStopRequested else { return }
+                    switch self.state {
+                    case .idle, .error: self.joinRunningService()
+                    default: break
+                    }
+                }
+                return
+            }
             Task { @MainActor in
                 guard let self, !self.userStopRequested else { return }
                 if Int(Date().timeIntervalSince(self.lastPollTickAt)) > 15 {

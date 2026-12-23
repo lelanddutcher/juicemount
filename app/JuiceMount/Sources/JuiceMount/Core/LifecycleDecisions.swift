@@ -40,6 +40,36 @@ enum QuitDecision {
     }
 }
 
+/// What a Stop that did not complete means, and what helps after an error. A
+/// person always has one button that helps, and the text names it.
+enum StoppedDecision {
+    /// Without a service and without a mounted volume there is nothing to stop:
+    /// for example after a first Start whose service macOS never ran.
+    static func nothingLeft(state: QuitState, volumeMounted: () -> Bool?) -> Bool {
+        state == .noService && volumeMounted() == false
+    }
+
+    /// `stopsFailed`: Stops in a row that did not complete.
+    static func help(error: String, stopsFailed: Int, loginItems: Bool, disconnected: Bool) -> String {
+        if stopsFailed >= 2 {
+            return "The earlier session does not end. Restart the Mac, then open JuiceMount. Files that wait for upload are safe on this Mac."
+        }
+        if stopsFailed == 1 {
+            return "Click \"Stop everything\" again. It can need a moment to finish."
+        }
+        if loginItems {
+            return "Click \"Open Login Items…\" and switch JuiceMount off and on, or restart the Mac. Then click \"Start JuiceMount\"."
+        }
+        if disconnected {
+            return "JuiceMount tries again by itself. If this lasts, click \"Stop everything\", then \"Start JuiceMount\"."
+        }
+        if error.contains("shutdown is incomplete") || error.contains("cleanup is incomplete") || error.contains("still in use") {
+            return "Click \"Stop everything\", then \"Start JuiceMount\"."
+        }
+        return "Click \"Start JuiceMount\" to try again."
+    }
+}
+
 /// The answer of NFSServerHandOver (bridge/serving_handover.go).
 struct HandOverReply: Decodable, Equatable {
     var state: String

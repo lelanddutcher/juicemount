@@ -1,7 +1,8 @@
+import Foundation
 import ServiceManagement
 
-// Compile with the production Core/ServingAgentDecision.swift:
-//   swiftc -parse-as-library app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift \
+// Compile with the production Core/ServingAgentDecision.swift and Core/SlowAnswer.swift:
+//   swiftc -parse-as-library app/JuiceMount/Sources/JuiceMount/Core/{ServingAgentDecision,SlowAnswer}.swift \
 //     app/JuiceMount/Tests/ServingAgentDecisionProbe.swift -o <scratch>/probe && <scratch>/probe
 @main
 struct ServingAgentDecisionProbe {
@@ -25,31 +26,54 @@ struct ServingAgentDecisionProbe {
             print("FAIL: requiresApproval must surface the Login Items instruction"); failures += 1
         }
 
-        // Stale-registration recovery. Only an enabled agent with an
-        // unreachable socket may be re-registered, once.
+        // Recovery. Only an enabled agent with an unreachable socket may be
+        // registered again, also after this app's own first registration.
         func expectRecovery(_ got: ServingRecoveryStep, _ want: ServingRecoveryStep, _ what: String) {
             if got != want { print("FAIL: \(what): got \(got), want \(want)"); failures += 1 }
         }
         func isFail(_ step: ServingRecoveryStep) -> Bool { if case .fail = step { return true } else { return false } }
-        expectRecovery(ServingAgentDecision.recovery(agentStatus: .enabled, probe: .ready, alreadyReRegistered: false), .ready, "enabled + ready")
-        expectRecovery(ServingAgentDecision.recovery(agentStatus: .enabled, probe: .unreachable, alreadyReRegistered: false), .reRegisterOnce, "enabled + unreachable re-registers once")
+        typealias D = ServingAgentDecision
+        expectRecovery(D.recovery(agentStatus: .enabled, probe: .ready, curesUsed: 0), .ready, "enabled + ready")
+        // Enabled, but nothing runs: register again, each time with more
+        // patience, and end with a text that names what helps.
+        if D.cures.isEmpty { print("FAIL: a clean Mac needs at least one cure"); failures += 1 }
+        for (used, cure) in D.cures.enumerated() {
+            expectRecovery(D.recovery(agentStatus: .enabled, probe: .unreachable, curesUsed: used),
+                           .registerAgain(pause: cure.pause, wait: cure.wait), "enabled + unreachable, cure \(used)")
+        }
+        expectRecovery(D.recovery(agentStatus: .enabled, probe: .unreachable, curesUsed: D.cures.count),
+                       .fail(D.unreachableMessage), "no cure left")
         // A different build or busy service may own live storage: never unregister.
-        for already in [false, true] {
-            let step = ServingAgentDecision.recovery(agentStatus: .enabled, probe: .buildMismatchOrBusy, alreadyReRegistered: already)
-            expectRecovery(step, .fail(ServingAgentDecision.occupiedMessage), "enabled + build mismatch refuses (already=\(already))")
+        for used in 0...D.cures.count {
+            expectRecovery(D.recovery(agentStatus: .enabled, probe: .buildMismatchOrBusy, curesUsed: used),
+                           .fail(D.occupiedMessage), "enabled + build mismatch refuses (used=\(used))")
         }
-        if !isFail(ServingAgentDecision.recovery(agentStatus: .enabled, probe: .unreachable, alreadyReRegistered: true)) {
-            print("FAIL: second unreachable result must fail, not loop"); failures += 1
+        for (text, offers) in [(D.unreachableMessage, true), (D.approvalMessage, true), (D.occupiedMessage, false), (D.noAnswerMessage, false)] {
+            if D.offersLoginItems(text) != offers { print("FAIL: Login Items button for: \(text)"); failures += 1 }
+            if !text.contains("Start") { print("FAIL: no way on is named: \(text)"); failures += 1 }
         }
-        if ServingAgentDecision.unreachableMessage.isEmpty || !ServingAgentDecision.unreachableMessage.contains("Login Items") {
-            print("FAIL: final error must be actionable"); failures += 1
-        }
-        // Non-enabled agents are handled by step(for:); they never self-heal here.
-        for status in [SMAppService.Status.notRegistered, .notFound, .requiresApproval] {
-            if !isFail(ServingAgentDecision.recovery(agentStatus: status, probe: .unreachable, alreadyReRegistered: false)) {
+        if !D.unreachableMessage.contains("restart the Mac") { print("FAIL: the restart is not named"); failures += 1 }
+        // Any other state never registers again here.
+        expectRecovery(D.recovery(agentStatus: nil, probe: .unreachable, curesUsed: 0), .fail(D.noAnswerMessage), "macOS does not answer")
+        expectRecovery(D.recovery(agentStatus: .requiresApproval, probe: .unreachable, curesUsed: 0), .fail(D.approvalMessage), "waiting for approval")
+        for status in [SMAppService.Status.notRegistered, .notFound] {
+            if !isFail(D.recovery(agentStatus: status, probe: .unreachable, curesUsed: 0)) {
                 print("FAIL: \(status) must not re-register through recovery"); failures += 1
             }
         }
+
+        // A slow question: the limit holds, a second caller joins the first
+        // question, and the next question is a new one.
+        let gate = DispatchSemaphore(value: 0)
+        let asked = Counter()
+        let slow = SlowAnswer { () -> Int in let n = asked.next(); gate.wait(); return n }
+        let began = Date()
+        if slow.value(within: 0.1) != nil || Date().timeIntervalSince(began) > 5 { print("FAIL: the time limit does not hold"); failures += 1 }
+        gate.signal()
+        if slow.value(within: 5) != 1 { print("FAIL: a second caller must get the open question's answer"); failures += 1 }
+        gate.signal()
+        if slow.value(within: 5) != 2 { print("FAIL: a later question must be asked anew"); failures += 1 }
+
         if ServingServiceProbe(rawStatus: 0) != .unreachable || ServingServiceProbe(rawStatus: 1) != .ready
             || ServingServiceProbe(rawStatus: 2) != .buildMismatchOrBusy || ServingServiceProbe(rawStatus: -7) != .buildMismatchOrBusy {
             print("FAIL: probe raw-value mapping (unknown must be treated as occupied)"); failures += 1
@@ -57,4 +81,10 @@ struct ServingAgentDecisionProbe {
         if failures > 0 { exit(1) }
         print("PASS: serving agent decision")
     }
+}
+
+final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func next() -> Int { lock.lock(); defer { lock.unlock() }; n += 1; return n }
 }
