@@ -465,6 +465,16 @@ func TestAFolderRenameDuringAWrite(t *testing.T) {
 	r.list(10, "clip1.mov", 11, false, 1000)
 	r.list(10, "clip2.mov", 12, false, 2000)
 	r.list(10, "sub", 13, true, 0)
+	read, met := r.rc.testReadAttrs, 0
+	r.rc.testReadAttrs = func(keys []string) ([]interface{}, error) {
+		if met < 25 { // these reads meet another publication, and bring nothing
+			met++
+			r.rc.lifecycleMu.Lock()
+			r.rc.publicationGeneration++
+			r.rc.lifecycleMu.Unlock()
+		}
+		return read(keys)
+	}
 	var writing atomic.Bool
 	writing.Store(true)
 	r.s.SetForegroundOwner(func(p string) bool { return writing.Load() && p == "Day1/clip1.mov" })

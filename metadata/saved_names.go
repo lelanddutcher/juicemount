@@ -566,24 +566,39 @@ func (rc *RedisClient) endMoveAfterReading(m *subtreeMove, short []string) {
 		}
 	}
 	for _, p := range short {
-		// A read that met another publication says nothing and is owed.
-		for try := 0; try < 10 && time.Now().Before(end) && rc.store.LookupByPath(p) == nil; try++ {
-			at := rc.store.LookupByPath(path.Dir(p))
-			if at == nil || syntheticInode(at.Inode) {
-				break
-			}
-			if try > 0 {
-				time.Sleep(20 * time.Millisecond)
-			}
-			if err := rc.reconcileDir(at.Inode); err != nil {
-				jmlog.Info("folder rename by another client: a file is not listed yet",
-					"file", p, "error", err.Error())
-				rc.requeueDir(at.Inode)
-				break
-			}
-		}
+		rc.readUntilListed(p, end)
 	}
 	rc.lifecycleMu.Lock()
 	rc.store.endMove(m)
 	rc.lifecycleMu.Unlock()
+}
+
+// readUntilListed reads the folder of p until the mirror has the file, or the
+// volume does not. A read that meets another publication brings nothing.
+func (rc *RedisClient) readUntilListed(p string, end time.Time) {
+	for try := 0; time.Now().Before(end) && rc.store.LookupByPath(p) == nil; try++ {
+		at := rc.store.LookupByPath(path.Dir(p))
+		if at == nil || syntheticInode(at.Inode) {
+			return
+		}
+		if try > 0 {
+			ctx, cancel := context.WithDeadline(context.Background(), end)
+			inode, err := rc.childInode(ctx, at.Path, path.Base(p))
+			cancel()
+			if err == nil && inode == 0 {
+				return
+			}
+			select {
+			case <-rc.stopCh:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		err := rc.reconcileDir(at.Inode)
+		if err != nil && !errors.Is(err, errScanPublicationInvalidated) && !errors.Is(err, ErrMirrorConflict) {
+			jmlog.Info("folder rename by another client: a file is not listed yet", "file", p, "error", err.Error())
+			rc.requeueDir(at.Inode)
+			return
+		}
+	}
 }
