@@ -66,6 +66,8 @@ type drainStage struct {
 	// replace is set when the stage must take the name from an existing
 	// file (base "replace"): the identity that file must still have.
 	replace *replaceExpect
+	// mtime is the date that the finished stage has, zero when it was not set.
+	mtime time.Time
 }
 
 // replaceExpect is the destination identity a replacing install requires.
@@ -598,15 +600,10 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 	var replace *replaceExpect
 	var f drainWriteFile
 	claimedFile := lerr == nil && claimedByRow(row, base, &st, tainted)
-	var mtimeNs int64
-	if !mtime.IsZero() {
-		mtimeNs = mtime.UnixNano()
-	}
-	mayHaveLanded := lerr == nil && !tainted && replaceMayHaveLanded(row, base, &st, mtimeNs)
+	mayHaveLanded := lerr == nil && !tainted && replaceMayHaveLanded(row, base, &st)
 	original := claimedOriginal(base, &st)
-	// The recorded file may be rewritten without a look at its bytes. With the
-	// length of this save it can hold all of them already (requeueUnadmitted).
-	compare := claimedFile && st.Size > 0 && st.Size <= row.Size && (!original || st.Size == row.Size)
+	// The recorded file may be rewritten without a look at its bytes.
+	compare := claimedFile && !original && st.Size > 0 && (st.Size <= row.Size || st.Size == base.SentLen)
 	if (compare || mayHaveLanded) && !own.covers(&st) {
 		if op != nil {
 			op.finish(nil)
@@ -638,6 +635,9 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		var terr error
 		if !mtime.IsZero() && st.Mtim.Nano() != mtime.UnixNano() {
 			terr = d.nsChtimes(rt, dest, mtime, mtime)
+			if terr == nil && base.Uploaded && original { // else nothing says whose bytes these are
+				d.recordUploaded(rt, row, dest, base.Ino, mtime)
+			}
 		}
 		if op != nil {
 			op.finish(nil)
@@ -653,11 +653,10 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		inPlace, why := drainBaseAllowsInPlace(base, &st, tainted)
 		switch {
 		case !claimedFile:
-		case st.Size > row.Size && !original:
-			inPlace, why = false, "the file changed after this drain started writing it"
-		case compare && original && own.why != "":
 		case compare:
 			inPlace, why, keep = own.why == "", own.why, own.keep
+		case st.Size > row.Size && !original:
+			inPlace, why = false, "the file changed after this drain started writing it"
 		}
 		if !inPlace && base.Kind == metadata.SpoolBaseAbsent && d.olderRowInstalledDestRoute(rt, row, dest, tainted) {
 			// An unfinished older row of ours created the name: rewrite it in
@@ -752,8 +751,11 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 // file for the whole upload. A tainted row falls through to the claimed rule
 // (a conflict copy); a foreign file has another inode; a rename that never
 // landed leaves the name absent and the row stages again.
+//
+// The same goes for a file that is exactly as this row's finished upload left
+// it, while the row still holds what it sent (recordUploaded).
 func stagedClaimAdoptable(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat_t, tainted bool) bool {
-	return base.Kind == metadata.SpoolBaseClaimed && base.Staged && !tainted &&
+	return base.Kind == metadata.SpoolBaseClaimed && (base.Staged || base.Uploaded && claimedOriginal(base, st)) && !tainted &&
 		uint64(st.Ino) == base.Ino && st.Size == row.Size
 }
 
@@ -761,27 +763,31 @@ func stagedClaimAdoptable(row *metadata.SpoolRow, base metadata.SpoolBase, st *u
 // proves it is still the inode the decision examined, runs beforeTruncate,
 // then cuts the file to keep bytes through the descriptor. A file swapped in
 // after the Lstat is never truncated. A non-nil examined is the file whose bytes
-// were accounted for: the open file must still have that length and time.
+// were accounted for: the open file must still have that length and those times.
 func (d *Drainer) openExistingInPlace(rt drainRoute, dest string, ino uint64, examined *unix.Stat_t, keep int64, beforeTruncate func() error) (drainWriteFile, error) {
 	f, attr, err := d.nsOpenWriteNoFollow(rt, dest, wire.OpenFlagWrite)
 	if err != nil {
 		return nil, err
 	}
-	gotIno := attr.Ino
+	gotIno, changed := attr.Ino, engineUnixTimespec(attr.Ctime)
 	if osf, isOS := f.(*os.File); isOS {
 		var st unix.Stat_t
 		if err := unix.Fstat(int(osf.Fd()), &st); err != nil {
 			_ = f.Close()
 			return nil, err
 		}
-		gotIno = uint64(st.Ino)
+		gotIno, changed = uint64(st.Ino), st.Ctim
 	}
 	if gotIno != ino {
 		_ = f.Close()
 		return nil, fmt.Errorf("destination replaced between check and open (inode %d -> %d)", ino, gotIno)
 	}
 	if examined != nil {
-		if err := contentUnchanged(f, examined); err != nil {
+		err := contentUnchanged(f, examined)
+		if err == nil && changed.Nano() != examined.Ctim.Nano() {
+			err = errDestinationChanging // a client that set the date back
+		}
+		if err != nil {
 			_ = f.Close()
 			return nil, err
 		}
@@ -1117,7 +1123,9 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		// never conflict-copies it. Best-effort: on error the in-memory
 		// identity still covers this process, and a restart errs toward a
 		// conflict copy.
-		if cerr := d.spool.Meta().ClaimDrainBaseStaged(row.ID, stage.ino); cerr != nil {
+		if d.recordUploaded(rt, row, dest, stage.ino, stage.mtime) {
+			// The record says more than this mark.
+		} else if cerr := d.spool.Meta().ClaimDrainBaseStaged(row.ID, stage.ino); cerr != nil {
 			log.Printf("drainer: row %d claim installed inode: %v", row.ID, cerr)
 		}
 		finish()
@@ -1312,6 +1320,11 @@ func (d *Drainer) openOwnReadOnlyInPlace(rt drainRoute, dest string, examined *u
 	orig := uint32(fi.Mode().Perm())
 	if orig&0o200 != 0 {
 		return nil, permErr // already owner-writable: the denial is not the mode
+	}
+	if examined != nil { // now: the chmod below gives the file another change time
+		if now, err := d.nsLstatUnix(rt, dest); err != nil || now.Ctim.Nano() != examined.Ctim.Nano() {
+			return nil, errors.Join(err, errDestinationChanging)
+		}
 	}
 	if err := d.nsChmodNoFollow(rt, dest, uint16(orig|0o200)); err != nil {
 		return nil, permErr

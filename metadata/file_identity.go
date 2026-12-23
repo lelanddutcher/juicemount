@@ -23,6 +23,14 @@ import (
 // (syntheticHandles): no handle that still leads to a file loses its entry. An
 // entry of a volume inode is made only when a save of a file that had one is
 // uploaded as a new inode, and stays.
+//
+// One number can mean two files for a while. This client's save over a file
+// keeps the file's volume inode as its handle, and a teammate has renamed the
+// file, so that the volume still has that inode (saved_names.go). The records
+// above speak for the save. The file under its new name is listed with a local
+// number, and that number is recorded apart from them: it means the volume's
+// inode itself and nothing that the save becomes. The names of a file with
+// several links are kept the same way.
 
 const localInode = 1 << 63 // set in the numbers that are not from the volume
 
@@ -31,6 +39,7 @@ type fileIdentities struct {
 	local  map[uint64]uint64 // local number of a handle -> file id
 	volume map[uint64]uint64 // later volume inode -> file id
 	newest map[uint64]uint64 // file id -> the file's inode now, if it is another
+	apart  map[uint64]uint64 // local number of a file whose inode another row holds -> that inode
 }
 
 // of returns the id of inode's file, or inode itself and false while only a
@@ -60,6 +69,22 @@ func (f *fileIdentities) now(file uint64) uint64 {
 	return file
 }
 
+// onVolume returns the volume's inode of inode's file now, or inode itself and
+// false while only a local number is known.
+func (f *fileIdentities) onVolume(inode uint64) (now uint64, known bool) {
+	if at, ok := f.apart[inode]; ok {
+		return at, true
+	}
+	file, known := f.of(inode)
+	return f.now(file), known
+}
+
+// forget drops what is known for a local number.
+func (f *fileIdentities) forget(inode uint64) {
+	delete(f.local, inode)
+	delete(f.apart, inode)
+}
+
 func set(m *map[uint64]uint64, key, value uint64) {
 	if *m == nil {
 		*m = make(map[uint64]uint64)
@@ -74,8 +99,15 @@ func (s *Store) noteFileLocked(name string, inode, volumeInode uint64) {
 		return
 	}
 	f := &s.fileInodes
-	file, known := f.of(inode)
 	to, _ := f.of(volumeInode)
+	if was, ok := f.apart[inode]; ok {
+		if was != volumeInode { // a save of this file was uploaded as a new one
+			delete(f.apart, inode)
+			set(&f.local, inode, to)
+		}
+		return
+	}
+	file, known := f.of(inode)
 	if file == to {
 		return
 	}
@@ -109,9 +141,34 @@ func (s *Store) AdoptFileInode(name string, inode, volumeInode uint64) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, known := s.fileInodes.of(inode); !known {
-		s.noteFileLocked(name, inode, volumeInode)
+	if _, known := s.fileInodes.onVolume(inode); known {
+		return
 	}
+	if holder := s.inodeCache[volumeInode]; holder != nil && holder.Path != name {
+		s.noteApartLocked(name, inode, volumeInode)
+		return
+	}
+	s.noteFileLocked(name, inode, volumeInode)
+}
+
+// noteApartLocked records that the local number inode lists the volume's file
+// volumeInode, which is the number of another row too.
+func (s *Store) noteApartLocked(name string, inode, volumeInode uint64) {
+	if inode&localInode == 0 || volumeInode <= 1 || volumeInode&localInode != 0 {
+		return
+	}
+	s.recordSyntheticHandleLocked(inode, name)
+	delete(s.fileInodes.local, inode)
+	set(&s.fileInodes.apart, inode, volumeInode)
+}
+
+// volumeOnly is onVolume for a local number. A number of the volume is itself.
+func (f *fileIdentities) volumeOnly(inode uint64) uint64 {
+	if inode&localInode == 0 {
+		return inode
+	}
+	now, _ := f.onVolume(inode)
+	return now
 }
 
 // backingInode is the inode of a DrainCommitItem.BackingIdentity
@@ -128,6 +185,13 @@ func backingInode(identity string) uint64 {
 func (s *Store) sameFileLocked(a, b uint64) bool {
 	if a == b {
 		return true
+	}
+	f := &s.fileInodes
+	if at, ok := f.apart[a]; ok {
+		return at == f.volumeOnly(b)
+	}
+	if at, ok := f.apart[b]; ok {
+		return at == f.volumeOnly(a)
 	}
 	fa, _ := s.fileInodes.of(a)
 	fb, _ := s.fileInodes.of(b)
@@ -146,6 +210,5 @@ func (s *Store) SameFile(a, b uint64) bool {
 func (s *Store) FileOnVolume(inode uint64) (uint64, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	file, known := s.fileInodes.of(inode)
-	return s.fileInodes.now(file), known
+	return s.fileInodes.onVolume(inode)
 }

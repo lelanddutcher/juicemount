@@ -473,6 +473,11 @@ func TestOfflineReplacementReadyAndEmptyImages(t *testing.T) {
 			if err := x.jfs.Rename(temp, "media/clip.mov"); err != nil {
 				t.Fatal(err)
 			}
+			// Redis is out of reach: only this tells a write through a handle of the
+			// original that its file is gone (movedAway).
+			if original := boundIno.Load(); !x.jfs.handler.endedInodes.has(original) || x.jfs.handler.endedInodes.has(original+1) {
+				t.Error("the replaced file is not known to be gone")
+			}
 			assertOfflineReplacementRow(t, spool, body)
 			assertOfflineReplacementRead(t, x.jfs, body)
 			assertOfflineOriginalBacking(t, filepath.Join(x.fuseRoot, "media/clip.mov"))
