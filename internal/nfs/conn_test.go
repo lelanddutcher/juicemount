@@ -46,10 +46,7 @@ func TestConnTracking(t *testing.T) {
 		t.Fatalf("failed to dial: %v", err)
 	}
 
-	// Give the server goroutine a moment to accept and start serving.
-	time.Sleep(100 * time.Millisecond)
-
-	if got := srv.ActiveConnections(); got != 1 {
+	if got := waitActive(srv, 1); got != 1 {
 		t.Fatalf("expected 1 active connection after connect, got %d", got)
 	}
 
@@ -58,25 +55,29 @@ func TestConnTracking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to dial second client: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
-
-	if got := srv.ActiveConnections(); got != 2 {
+	if got := waitActive(srv, 2); got != 2 {
 		t.Fatalf("expected 2 active connections, got %d", got)
 	}
 
 	// Disconnect the first client.
 	conn1.Close()
-	time.Sleep(200 * time.Millisecond)
-
-	if got := srv.ActiveConnections(); got != 1 {
+	if got := waitActive(srv, 1); got != 1 {
 		t.Fatalf("expected 1 active connection after first disconnect, got %d", got)
 	}
 
 	// Disconnect the second client.
 	conn2.Close()
-	time.Sleep(200 * time.Millisecond)
-
-	if got := srv.ActiveConnections(); got != 0 {
+	if got := waitActive(srv, 0); got != 0 {
 		t.Fatalf("expected 0 active connections after all disconnects, got %d", got)
+	}
+}
+
+// waitActive waits until the server counts want connections and returns the
+// last count. The server counts in its own goroutines.
+func waitActive(srv *nfs.Server, want int64) (got int64) {
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if got = int64(srv.ActiveConnections()); got == want || time.Now().After(end) {
+			return got
+		}
 	}
 }

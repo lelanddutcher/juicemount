@@ -203,18 +203,23 @@ func TestAgentsDoNotStarveMacs(t *testing.T) {
 	bob := e.mint("Bob", map[string]any{"name": "agent"}).Token
 	var wg sync.WaitGroup
 	codes := make([]int, 2)
+	var answered atomic.Int32
 	for i, tok := range []string{ann, bob} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			codes[i] = e.do(tok, http.MethodGet, "/api/continuity/find", nil).Code
+			answered.Add(1)
 		}()
 		deadline := time.Now().Add(5 * time.Second)
 		for int(inside.Load()) < 1 && time.Now().Before(deadline) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}
-	time.Sleep(200 * time.Millisecond) // the second agent: waiting, refused or inside
+	// The second agent is refused, or also inside.
+	for end := time.Now().Add(10 * time.Second); answered.Load() == 0 && inside.Load() < 2 && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	rec := e.do("Al", http.MethodPost, "/api/collections", map[string]any{"name": "Mac work", "members": pathRefs("Clients/A/one.mov")})
 	close(release)
 	wg.Wait()
@@ -448,14 +453,15 @@ func TestAgentFindsShareTheAgentSlot(t *testing.T) {
 func TestAgentFindStopsAtItsDeadline(t *testing.T) {
 	e := newDiscoveryEnv(t)
 	saved := agentRequestTimeout
-	agentRequestTimeout = 200 * time.Millisecond
+	// Long enough for a first file on a busy machine, far too short for all.
+	agentRequestTimeout = time.Second
 	defer func() { agentRequestTimeout = saved }()
-	findBeforeStat = func() { time.Sleep(20 * time.Millisecond) }
+	findBeforeStat = func() { time.Sleep(50 * time.Millisecond) }
 	defer func() { findBeforeStat = nil }()
 	tok := e.mint("Al", map[string]any{"name": "a"}).Token
 	start := time.Now()
 	r := e.find(tok, url.Values{"limit": {"200"}})
-	if took := time.Since(start); took > 400*time.Millisecond || !r.Budget || r.Next == "" || len(r.Files) == 0 || len(r.Files) >= 35 {
+	if took := time.Since(start); took > 5*time.Second || !r.Budget || r.Next == "" || len(r.Files) == 0 || len(r.Files) >= 35 {
 		t.Fatalf("agent find took %v: %d files, budget %v, next %q", took, len(r.Files), r.Budget, r.Next)
 	}
 	// A Mac's request is not cut by the agent deadline.

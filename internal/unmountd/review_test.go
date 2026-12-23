@@ -235,6 +235,9 @@ func TestTwoJobsOneFSIDIssueOneCall(t *testing.T) {
 	mustRegister(t, svc, nfsRegister("op1"))
 	mustRegister(t, svc, nfsRegister("op2"))
 	_, _ = retire(t, svc, "op1", RetireRequest{Liveness: LivenessAlive}, 50*time.Millisecond)
+	if !waitFor(t, 10*time.Second, func() bool { return len(k.recorded()) > 0 }) {
+		t.Fatal("op1 issued no call")
+	}
 	_, _ = retire(t, svc, "op2", RetireRequest{Liveness: LivenessDead, EjectNow: true}, 200*time.Millisecond)
 	if got := flagsOf(k.recorded()); got != "N" {
 		t.Fatalf("calls %q while op1's call was in the kernel, want only op1's", got)

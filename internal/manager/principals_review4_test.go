@@ -79,7 +79,7 @@ func TestH8BManagerIDSurvivesPreIDStoreRestore(t *testing.T) {
 func approvedWithLiveProxy(t *testing.T, s *PrincipalStore, dir, a string) (stop func()) {
 	t.Helper()
 	stop = startFakeProxyAck(t, dir)
-	if err := s.Approve(a); err != nil {
+	if err := mustApprove(s, a); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -224,9 +224,11 @@ func TestH8BFirstTickAckBeforeHeartbeatIsNotOutdated(t *testing.T) {
 	a := enrollTestMac(t, s, 0)
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	// Read before the test goes on: a late goroutine would take the next
+	// request for the one it started from, and never answer it.
+	last := readStringOK(filepath.Join(dir, reloadRequestName))
 	go func() { // ack at once, heartbeat 300 ms later (a slow first tick)
 		defer close(done)
-		last := readStringOK(filepath.Join(dir, reloadRequestName))
 		for {
 			select {
 			case <-stop:

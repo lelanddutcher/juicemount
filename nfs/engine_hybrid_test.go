@@ -930,16 +930,27 @@ type hLiveControlEngine struct {
 	ctlBlock chan struct{}
 }
 
+// hSlowControlEnv names the two files of the slow 1105: the mount process
+// creates the first when it holds the call, the test creates the second to
+// end it.
+const hSlowControlEnv = "JM_TEST_SLOW_CONTROL"
+
 func (e *hLiveControlEngine) Control(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
 	if cmd == jfsMsgPinCache && len(payload) > 0 && payload[0] == 0xff {
-		t := time.NewTimer(150 * time.Millisecond)
-		defer t.Stop()
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			return nil, syscall.ETIMEDOUT
+		dir := os.Getenv(hSlowControlEnv)
+		if err := os.WriteFile(filepath.Join(dir, "held"), nil, 0o600); err != nil {
+			return nil, syscall.EIO
 		}
-		return []byte{0}, 0
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "release")); err == nil {
+				return []byte{0}, 0
+			}
+			select {
+			case <-time.After(time.Millisecond):
+			case <-ctx.Done():
+				return nil, syscall.ETIMEDOUT
+			}
+		}
 	}
 	switch cmd {
 	case jfsMsgPinCache:
@@ -1666,7 +1677,8 @@ func TestHybridEngineLiveControlDoorAndFallback(t *testing.T) {
 	e := NewHybridEngine(NewFUSEEngine(root), door, WithControlOverDoor(true))
 	t.Cleanup(func() { _ = e.Close() })
 
-	cmd, exited := hStartLiveMount(t, door, "JM_NFS_HYBRID_CONTROL=1")
+	slow := t.TempDir()
+	cmd, exited := hStartLiveMount(t, door, "JM_NFS_HYBRID_CONTROL=1", hSlowControlEnv+"="+slow)
 	if !e.Caps().SupportsControlRPC {
 		t.Fatal("expected SupportsControlRPC=true on live control door")
 	}
@@ -1702,11 +1714,21 @@ func TestHybridEngineLiveControlDoorAndFallback(t *testing.T) {
 		_, err := e.Control(ctx, ControlMeta, append(controlHeader(jfsMsgPinCache, 1), 0xff), 8, one)
 		slowDone <- err
 	}()
-	// Wait briefly so the slow 1105 holds the sole ClassCtl slot, then send 1106 which hits EBUSY -> FUSE.
-	time.Sleep(25 * time.Millisecond)
+	// Once the slow 1105 holds the sole ClassCtl slot, 1106 hits EBUSY -> FUSE.
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(slow, "held")); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the slow 1105 did not reach the mount")
+		}
+	}
 	got, err := e.Control(ctx, ControlMeta, append(controlHeader(jfsMsgLinkPolicy, 1), jfsLinkPolicyVersion), 16, one)
 	if err != nil || !bytes.Equal(got, []byte{0, 0xee}) || fuseCalls.Load() == 0 {
 		t.Fatalf("EBUSY fallback: got %x, %v, fuseCalls=%d", got, err, fuseCalls.Load())
+	}
+	if err := os.WriteFile(filepath.Join(slow, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	if err := <-slowDone; err != nil {
 		t.Fatalf("slow 1105: %v", err)

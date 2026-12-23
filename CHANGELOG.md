@@ -4,6 +4,11 @@
 
 ### Server
 
+- Link becomes ready on a NAS that cannot reach GitHub. Headscale asked GitHub
+  for a newer version with nearly every command. Where a firewall drops such
+  traffic, each command took 30 s, the Manager stopped waiting after 10 s, and
+  Macs could not connect from outside. The Manager turns that question off now,
+  also for existing installs.
 - **After a metadata restore, a new file never reads back as a lost file.**
   `juicefs load` hands out the numbers of files made after the dump a second
   time, and a cache on the server or a Mac then answered with the old bytes.

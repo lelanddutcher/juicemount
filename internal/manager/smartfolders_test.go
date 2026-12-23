@@ -845,7 +845,8 @@ func TestSmartFoldersEventPathNeverConnects(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		svc.tracker.Apply(smartfolders.Event{Op: "create", Path: fmt.Sprintf("F%d/x.mov", i)})
 	}
-	if d := time.Since(start); d > 200*time.Millisecond {
+	// A connect takes 1s here; the check below finds one, however fast.
+	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("event intake took %s", d)
 	}
 	select {

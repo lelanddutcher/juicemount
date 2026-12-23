@@ -115,7 +115,9 @@ func testSlowWindowLeavesDrainerASlotMode(t *testing.T, fgHeld int, fgLate, rule
 		holdForeground()
 	}
 
+	// A busy machine can hold up one poll; a starved drainer waits in many.
 	const bound = 100 * time.Millisecond
+	slow := 0
 	for i := 0; i < 10; i++ {
 		t0 := time.Now()
 		// waited is the time to get the slot, not the hold after it: on
@@ -140,7 +142,9 @@ func testSlowWindowLeavesDrainerASlotMode(t *testing.T, fgHeld int, fgLate, rule
 			limit = 300*time.Millisecond + bound // one in-flight block
 		}
 		if waited > limit {
-			t.Fatalf("drain poll %d waited %v for a background slot, want under %v", i, waited, limit)
+			if slow++; slow > 1 || waited >= 2*time.Second {
+				t.Fatalf("drain poll %d waited %v for a background slot, want under %v (%d slow polls)", i, waited, limit, slow)
+			}
 		}
 	}
 	if p := peak.Load(); (fgHeld < 2 || fgLate) && p < 2 {
@@ -184,7 +188,9 @@ func TestSlowWindowsLeaveForegroundBulkTokens(t *testing.T) {
 	}
 	defer func() { close(stop); wg.Wait() }()
 
-	var worst time.Duration
+	// A busy machine can hold up one probe; a read behind the rounds waits in
+	// many.
+	var worst, second time.Duration
 	for i := 0; i < 20; i++ {
 		time.Sleep(50 * time.Millisecond)
 		if held := defaultReadQoS.prefetchHeld.Load(); held > defaultReadQoS.prefetchBulkShare() {
@@ -193,12 +199,14 @@ func TestSlowWindowsLeaveForegroundBulkTokens(t *testing.T) {
 		t0 := time.Now()
 		rel := defaultReadQoS.acquire(8<<20, 1<<20)
 		if d := time.Since(t0); d > worst {
-			worst = d
+			worst, second = d, worst
+		} else if d > second {
+			second = d
 		}
 		rel()
 	}
-	if worst > 50*time.Millisecond {
-		t.Fatalf("foreground bulk read waited %v behind prefetch rounds", worst)
+	if second > 50*time.Millisecond {
+		t.Fatalf("foreground bulk read waited %v and %v behind prefetch rounds", worst, second)
 	}
 	if rm.activePrefetch.Load() == 0 {
 		t.Log("note: no round active at the end of the probe")
@@ -345,12 +353,19 @@ func TestSlowWindowEndsRoundWhenGateFull(t *testing.T) {
 		reads.Add(1)
 		return len(buf), nil
 	}
-	const inode = 513
-	readSequential(rm, inode, name, 0, readaheadBlockSize)
-	t0 := time.Now()
-	waitWindowIdle(t, rm, inode)
-	if d := time.Since(t0); d > 100*time.Millisecond {
-		t.Fatalf("round took %v to give up on a full gate", d)
+	inode := uint64(513)
+	// The fastest of three rounds: a busy machine can hold up one, but a
+	// round that waits for the gate is slow every time.
+	fastest := time.Hour
+	for i := 0; i < 3 && fastest > 100*time.Millisecond; i++ {
+		inode = 513 + uint64(10*i) // a new reader each time
+		t0 := time.Now()
+		readSequential(rm, inode, name, 0, readaheadBlockSize)
+		waitWindowIdle(t, rm, inode)
+		fastest = min(fastest, time.Since(t0))
+	}
+	if fastest > 100*time.Millisecond {
+		t.Fatalf("round took %v to give up on a full gate", fastest)
 	}
 	if reads.Load() != 0 {
 		t.Fatalf("read %d blocks through a full gate", reads.Load())

@@ -361,7 +361,6 @@ func TestSlowWindowStopsForAbandonedReader(t *testing.T) {
 	rm := newReadaheadForTest(dir, slowProfile(t))
 	windowMechanicsOnly(rm)
 	defer rm.Stop()
-	rm.windowIdle = 20 * time.Millisecond
 	br := newBlockingReads()
 	rm.prefetchReadAt = br.readAt
 	defer br.unblock()
@@ -372,6 +371,11 @@ func TestSlowWindowStopsForAbandonedReader(t *testing.T) {
 		awaitPrefetchSignal(t, br.started)
 	}
 	// The reader walks away. Let the idle limit pass, then finish the reads.
+	// The short limit starts only now: during the reads above a busy machine
+	// could pass it, and the window would never fill.
+	rm.mu.Lock()
+	rm.windowIdle = 20 * time.Millisecond
+	rm.mu.Unlock()
 	time.Sleep(3 * rm.windowIdle)
 	br.unblock()
 	waitWindowIdle(t, rm, inode)
