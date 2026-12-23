@@ -120,6 +120,7 @@ type JuiceMountHandler struct {
 	inPlaceMutations       map[string]*inPlaceMutationLock
 	inPlaceDates           inPlaceDates // in_place_date.go
 	namespace              namespaceCoordinator
+	laterDates             laterDates // dates that wait for the volume (later_date.go)
 	completedMutations     completedMutations
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
@@ -1674,7 +1675,7 @@ func (h *JuiceMountHandler) applyLegacyDrainEffects(item metadata.DrainCommitIte
 	}
 	if err := h.store.ApplyLegacyDrainEffects(item, receipt, func(metadata.DrainCommitResult) {
 		if len(body) != 0 && cacheableMetaName(path.Base(item.NFSPath)) {
-			h.sidecar.putIfEntry(item.NFSPath, observedSidecar, body, receipt.Mtime.Unix(), receipt.Size)
+			h.sidecar.putIfEntry(item.NFSPath, observedSidecar, body, receipt.Mtime.UnixNano(), receipt.Size)
 		}
 		// The mirror row now has the published size. The mark was only for the
 		// time before, and must not outlive it: another file can take the name.
@@ -2420,6 +2421,11 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 		return false
 	}
 	if !h.continuations.stop(deadline) {
+		return false
+	}
+	select {
+	case <-h.laterDates.ended():
+	case <-time.After(deadline):
 		return false
 	}
 	select {

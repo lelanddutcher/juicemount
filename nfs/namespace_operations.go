@@ -401,6 +401,20 @@ func (op *namespaceOperation) finish(err error) {
 	}
 }
 
+// changes returns the channels that the next change of the active set and the
+// stop of the handler close.
+func (c *namespaceCoordinator) changes() (changed, quit <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.changed == nil {
+		c.changed = make(chan struct{})
+	}
+	if c.quit == nil {
+		c.quit = make(chan struct{})
+	}
+	return c.changed, c.quit
+}
+
 // signalLocked wakes everyone who waits for a change of the active set.
 func (c *namespaceCoordinator) signalLocked() {
 	if c.changed != nil {

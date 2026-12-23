@@ -117,11 +117,11 @@ func TestStrongSidecarProofInvalidation(t *testing.T) {
 				h.incActiveWriter(rel)
 				h.decActiveWriter(rel)
 			case "retag":
-				h.sidecar.retag(rel, entry.Mtime.Unix(), entry.Size)
+				h.sidecar.retag(rel, entry.Mtime.UnixNano(), entry.Size)
 			case "evict":
 				h.sidecar.invalidate(rel)
 			case "legacy-put":
-				h.sidecar.put(rel, body, entry.Mtime.Unix(), entry.Size)
+				h.sidecar.put(rel, body, entry.Mtime.UnixNano(), entry.Size)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -223,7 +223,7 @@ func TestStrongSidecarRestoredBodiesRemainUntrusted(t *testing.T) {
 	if h.strongSidecarRead(rel) != nil {
 		t.Fatal("process-local proof survived restart")
 	}
-	if _, ok := restored.get(rel, store.LookupByPath(rel).Mtime.Unix(), int64(len(body))); !ok {
+	if _, ok := restored.get(rel, store.LookupByPath(rel).Mtime.UnixNano(), int64(len(body))); !ok {
 		t.Fatal("fixture did not restore a legacy body")
 	}
 }

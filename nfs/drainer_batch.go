@@ -78,6 +78,7 @@ type pendingDrain struct {
 	n               int64           // bytes copied (== row.Size; verified before enqueue)
 	mtime           time.Time       // the date of the server's file
 	exact           bool            // the server has mtime to the nanosecond
+	asked           time.Time       // the date that gave mtime, when macFUSE cut it
 	fd              *os.File        // retained original destination description; final close precedes cleanup
 	engFD           drainEffectFile // retained engine destination capability when fd == nil
 	sidecarBody     []byte          // bounded body read from the exact private source FD

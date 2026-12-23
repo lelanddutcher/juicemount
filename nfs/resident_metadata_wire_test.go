@@ -111,7 +111,7 @@ func TestResidentMetadataRefusesMissingAndChangedAuthority(t *testing.T) {
 				}
 				if scenario == "weak-body-only" {
 					id := f.cacheIdentity
-					x.jfs.handler.sidecar.put(localSidecarPath, bytes.Repeat([]byte{'S'}, 4096), id.MtimeNS/1e9, id.Size)
+					x.jfs.handler.sidecar.put(localSidecarPath, bytes.Repeat([]byte{'S'}, 4096), id.MtimeNS, id.Size)
 				}
 				reader.SetRemoteAvailable(false)
 				prepared, err := f.PrepareResidentRead(0, 1<<20)

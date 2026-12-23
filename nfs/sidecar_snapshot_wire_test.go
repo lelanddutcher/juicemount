@@ -184,10 +184,10 @@ func TestP79RestoredSnapshotWideWireRead(t *testing.T) {
 	if _, ok := h.offlineMetadataSeed(rel); ok {
 		t.Fatal("read snapshot became write seed")
 	}
-	if _, ok := h.sidecar.get(rel, store.LookupByPath(rel).Mtime.Unix(), int64(len(body))); ok {
+	if _, ok := h.sidecar.get(rel, store.LookupByPath(rel).Mtime.UnixNano(), int64(len(body))); ok {
 		t.Fatal("read snapshot reached weak serve")
 	}
-	if h.sidecar.retag(rel, store.LookupByPath(rel).Mtime.Unix(), int64(len(body))) {
+	if h.sidecar.retag(rel, store.LookupByPath(rel).Mtime.UnixNano(), int64(len(body))) {
 		t.Fatal("read snapshot downgraded by retag")
 	}
 	if err := os.Remove(filepath.Join(root, rel)); err != nil {

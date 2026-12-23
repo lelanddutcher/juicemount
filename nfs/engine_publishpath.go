@@ -108,7 +108,7 @@ func (f *engineWriteFile) Close() error { return f.h.Close() }
 type drainEffectFile interface {
 	Stat() (os.FileInfo, error)
 	Chmod(os.FileMode) error
-	SetMtime(ns int64) error
+	SetMtime(at time.Time) (time.Time, error)
 	Close() error
 }
 
@@ -192,7 +192,7 @@ func (h *JuiceMountHandler) applyEngineDrainEffects(item metadata.DrainCommitIte
 	}
 	return h.store.ApplyLegacyDrainEffects(item, receipt, func(metadata.DrainCommitResult) {
 		if len(body) != 0 && cacheableMetaName(path.Base(item.NFSPath)) {
-			h.sidecar.putIfEntry(item.NFSPath, obsSidecar, body, receipt.Mtime.Unix(), receipt.Size)
+			h.sidecar.putIfEntry(item.NFSPath, obsSidecar, body, receipt.Mtime.UnixNano(), receipt.Size)
 		}
 		h.clearWriteSize(item.NFSPath) // as applyLegacyDrainEffects
 		if cr := h.cacheReader.Load(); cr != nil && receipt.Inode != 0 {

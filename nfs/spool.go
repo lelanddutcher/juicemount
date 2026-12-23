@@ -79,6 +79,7 @@ type SpoolStore struct {
 	// Per-store accounting only: a historical cleaned receipt never creates a
 	// refund. Boot reconstructs this alongside used, before serving.
 	replacementCleanupCharges sync.Map // row ID -> replacementCleanupCharge
+	settledDates              sync.Map // spool row id -> settledDate, until the clean-up ends
 	// Test-only interruption seam, assigned before use.
 	replacementCleanupFault func(string) error
 	// Test-only boundary after a canonical replacement phase completes.
@@ -3091,9 +3092,9 @@ type SpoolEntry struct {
 	// and is not a date to show: that is date.
 	lastWrite atomic.Int64
 
-	// date is the save's date in Unix-nanoseconds, the one its local copy has
-	// (save_date.go). 0: not read yet.
-	date atomic.Int64
+	// date is the save's date, the one its local copy has (save_date.go). nil:
+	// not read yet. wanted is one that the local copy cannot take.
+	date, wanted atomic.Pointer[time.Time]
 
 	// awaited: refused WRITEs that can still be sent again. The file is not
 	// finished while there are any (refused_write.go).
@@ -3309,7 +3310,7 @@ func (e *SpoolEntry) writeBelowPunchedLocked(p []byte, off int64) (int, error) {
 	// SPOOL file's extent, and these bytes are not going there.
 	e.hashValid = false
 	e.lastWrite.Store(time.Now().UnixNano())
-	e.date.Store(time.Now().UnixNano()) // the bytes do not go to the local copy
+	e.noteDate(time.Now()) // the bytes do not go to the local copy
 	e.keepDateLocked()
 
 	end := off + int64(len(p))

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -40,6 +41,8 @@ type volumeRedis struct {
 	// noEcho: what the server publishes does not come back to it. (A late
 	// echo of a delete or rename can hold up the next upload of the name.)
 	noEcho bool
+	// slices: a change of a file's bytes changes its slices, as in JuiceFS.
+	slices bool
 }
 
 func startVolumeRedis(t *testing.T, root string) *volumeRedis {
@@ -115,6 +118,16 @@ func (m *volumeRedis) serve(c net.Conn) {
 			reply = ":0\r\n"
 		case "LINDEX":
 			reply = "$-1\r\n"
+			m.mu.Lock()
+			slices := m.slices
+			m.mu.Unlock()
+			for _, f := range m.files() {
+				if slices && "c"+strconv.FormatUint(f.ino, 10)+"_0" == args[1] {
+					if b, err := os.ReadFile(f.path); err == nil {
+						reply = bulk(fmt.Sprintf("%x", sha256.Sum256(b)))
+					}
+				}
+			}
 		case "HGETALL":
 			var out []string
 			for _, f := range m.files() {
@@ -194,8 +207,8 @@ func (m *volumeRedis) send(pattern bool, msg string) {
 
 type volumeFile struct {
 	fs.FileInfo
-	name, parent string
-	ino          uint64
+	name, parent, path string
+	ino                uint64
 }
 
 func inodeOf(info os.FileInfo) uint64 { return info.Sys().(*syscall.Stat_t).Ino }
@@ -238,7 +251,7 @@ func (m *volumeRedis) files() (all []volumeFile) {
 		if err != nil {
 			return nil // removed meanwhile
 		}
-		f := volumeFile{info, d.Name(), inodes[filepath.Dir(p)], inodeOf(info)}
+		f := volumeFile{info, d.Name(), inodes[filepath.Dir(p)], p, inodeOf(info)}
 		inodes[p] = strconv.FormatUint(f.ino, 10)
 		all = append(all, f)
 		return nil

@@ -369,7 +369,7 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 	}
 	if waits && save.ID() == id && current && d.ns != nil && op != nil {
 		// The date an application set while the end of the upload was held.
-		if err := d.ns.setDate(op, row.NFSPath, save.ModTime()); err != nil {
+		if err := d.ns.setDate(op, row.NFSPath, save.ModTime(), uint64(st.Ino)); err != nil {
 			jmlog.Warn("the date of a held upload was not set", "path", row.NFSPath, "error", err.Error())
 		}
 	}

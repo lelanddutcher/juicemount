@@ -141,6 +141,10 @@ func TestCommitKeepsATeammatesDate(t *testing.T) {
 	}
 	row := p.store.LookupByPath(name[1:])
 	theirs := time.Now().Add(time.Hour)
+	// On the volume too: the feed can read the file again before the look below.
+	if err := os.Chtimes(p.volume(name), theirs, theirs); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.store.SetOwnMtime(name[1:], row.Inode, theirs); err != nil {
 		t.Fatal(err)
 	}

@@ -479,7 +479,7 @@ func TestOfflineCachedMetadataRewriteSeedsWholeSpoolImage(t *testing.T) {
 	if err := jfs.handler.store.Insert(meta); err != nil {
 		t.Fatalf("seed sidecar metadata: %v", err)
 	}
-	jfs.handler.sidecar.put(name, original, meta.Mtime.Unix(), int64(len(original)))
+	jfs.handler.sidecar.put(name, original, meta.Mtime.UnixNano(), int64(len(original)))
 
 	pin.SetOffline(true)
 	wf, err := jfs.OpenFile(name, os.O_RDWR, 0o644)
@@ -596,7 +596,7 @@ func TestOfflineMetadataContinuationAfterOnlineInPlaceRewrite(t *testing.T) {
 	if err := jfs.handler.store.Insert(meta); err != nil {
 		t.Fatalf("seed metadata row: %v", err)
 	}
-	jfs.handler.sidecar.put(name, original, meta.Mtime.Unix(), int64(len(original)))
+	jfs.handler.sidecar.put(name, original, meta.Mtime.UnixNano(), int64(len(original)))
 
 	onlinePatch := []byte("online-prefix-rewrite")
 	wf, err := jfs.OpenFile(name, os.O_RDWR, 0o644)
@@ -703,7 +703,7 @@ func TestPathOnlyDrainCallbackCannotRetagCachedMetadata(t *testing.T) {
 	if err := jfs.handler.store.Insert(meta); err != nil {
 		t.Fatalf("seed metadata: %v", err)
 	}
-	jfs.handler.sidecar.put(name, body, oldMtime.Unix(), int64(len(body)))
+	jfs.handler.sidecar.put(name, body, oldMtime.UnixNano(), int64(len(body)))
 
 	before := jfs.handler.store.LookupByPath(name)
 	jfs.handler.onSpoolDrained(name, int64(len(body)), time.Now())

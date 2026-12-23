@@ -1018,7 +1018,7 @@ func TestRepeatedSidecarWriteReachesOnlyItsOwnFile(t *testing.T) {
 	a.replaceThere("._x", []byte("theirs"))
 	a.rowAnew("._x")
 	row := a.store.LookupByPath("._x")
-	h.sidecar.put("._x", []byte("theirs"), row.Mtime.Unix(), row.Size)
+	h.sidecar.put("._x", []byte("theirs"), row.Mtime.UnixNano(), row.Size)
 	if _, ok := h.offlineMetadataSeed("._x"); !ok {
 		t.Fatal("the body is not cached")
 	}

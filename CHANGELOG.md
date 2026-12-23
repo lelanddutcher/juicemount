@@ -16,6 +16,17 @@
   set the date of a file, and the app ignored that: every copy got the time of
   the copy. While this Mac is offline, the date of a file that is already
   uploaded still cannot be changed.
+- A date that an app sets reaches only the file that the app means. When a
+  teammate has put another file at the name, that file keeps its date, and the
+  app gets the same answer as for a write. The date of an offline save that
+  replaces a file is set when the save is on the server; quitting the app before
+  that loses the date. `1 January 1970, 00:00:00` is a date like any other.
+- Setting the date of a folder, or of a file whose upload ends just then, no
+  longer makes an app wait. JuiceMount takes the date and sets it when the
+  folder or file is on the server. Folders keep a date that an app sets, until
+  something in them changes.
+- Finder tags that another Mac changes twice in one second show the second
+  change.
 - Adding to a file that was already uploaded no longer empties it. macOS can
   send "create this file" for a file that exists, when it does not know the
   name yet. The server then emptied the file and kept only the new bytes. Now
