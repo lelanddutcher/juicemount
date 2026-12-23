@@ -212,6 +212,13 @@ func TestRepeatLimitEndsOnlyTheEndlessCase(t *testing.T) {
 	if len(spread.seen) != 0 || spread.n.Load() != 0 {
 		t.Fatalf("%d names are still counted", len(spread.seen))
 	}
+	var many existingCreates // names that are never looked up do not stay
+	for i := range 5000 {
+		many.note(fmt.Sprint(i), at(i*100))
+	}
+	if len(many.seen) > 1025 {
+		t.Fatalf("%d names are counted", len(many.seen))
+	}
 	for _, pause := range []int{1, 300, 5000} { // no LOOKUP finds it, fast or slow
 		var endless existingCreates
 		n := 0
@@ -229,6 +236,23 @@ func TestRepeatLimitEndsOnlyTheEndlessCase(t *testing.T) {
 		if !endless.note("a", at(n*pause).Add(createExistingIdle)) {
 			t.Fatal("the count does not end")
 		}
+	}
+}
+
+func TestLookupEndsTheCountOfCreates(t *testing.T) {
+	jfs, spool, d, _ := newSpoolWiredHandlerNoDrain(t)
+	simulateNFSCreateThenWrite(t, jfs, "a.log", []byte("content"), 7)
+	deliverAll(t, jfs, spool, d)
+	c := newWireClient(t, jfs)
+	counted := &jfs.handler.existingCreates.n
+	if st := c.create("a.log"); st != nfslib.NFSStatusExist || counted.Load() != 1 {
+		t.Fatalf("CREATE = %v, %d names counted", st, counted.Load())
+	}
+	if st := c.lookup("b.log"); st != nfslib.NFSStatusNoEnt || counted.Load() != 1 {
+		t.Fatalf("LOOKUP of another name = %v, %d names counted", st, counted.Load())
+	}
+	if st := c.lookup("a.log"); st != nfslib.NFSStatusOk || counted.Load() != 0 {
+		t.Fatalf("LOOKUP = %v, %d names counted", st, counted.Load())
 	}
 }
 
@@ -353,6 +377,32 @@ func TestSettledRename(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The rename of a save that waits here worked, and then the mirror refused the
+// new name. A file at the old name on the volume is another client's.
+func TestRenameWhoseOldNameIsTakenOnTheVolume(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	store := jfs.handler.store
+	simulateNFSCreateThenWrite(t, jfs, "a.mov", []byte("my save"), 7)
+	theirs := []byte("a teammate's file that this Mac does not list yet")
+	if err := os.WriteFile(filepath.Join(root, "a.mov"), theirs, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jfs.handler.namespace.phase = func(phase, name string) {
+		if phase == "publish" && name == "a.mov" {
+			if err := store.Delete(name); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	_ = jfs.Rename("a.mov", "b.mov")
+	jfs.handler.namespace.phase = nil
+	awaitNamespaceIdle(t, &jfs.handler.namespace)
+	requireVolume(t, root, "a.mov", theirs)
+	deliverAll(t, jfs, spool, d)
+	requireVolume(t, root, "a.mov", theirs)
+	requireVolume(t, root, "b.mov", []byte("my save"))
 }
 
 // The volume refuses a rename and then does not say what it holds: the names

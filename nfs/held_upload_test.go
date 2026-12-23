@@ -2,11 +2,13 @@ package nfs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
@@ -499,6 +501,99 @@ func TestMissingOnADeadMountIsNoAnswer(t *testing.T) {
 	})
 }
 
+// The same for the main file of a "._" file: missing on a dead mount is not "no
+// main file".
+func TestMainFileOnADeadMountIsNotKnown(t *testing.T) {
+	_, _, d, _ := newSpoolWiredHandlerNoDrain(t)
+	unmount := deadMount(t)
+	if got := d.lookAtMainFile(d.nsRoute(), "clip.mov"); got != (mainFile{known: true}) {
+		t.Fatalf("precondition: a free name on a mounted volume = %+v", got)
+	}
+	unmount()
+	if got := d.lookAtMainFile(d.nsRoute(), "clip.mov"); got.known {
+		t.Fatalf("a free name on a dead mount = %+v, want not known", got)
+	}
+}
+
+// The other way an upload gets its name: in one message, without a stage.
+func TestSidecarWitnessOfADirectUpload(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	d.ns = jfs.handler
+	fake := withFakeCreateFiles(t, d)
+	seedFile(t, jfs, jfs.handler.store, root, "clip.mov", []byte("the main file"))
+	body := patternedPayload(4096, 3)
+	ran := failLastStepOnce(d, "._clip.mov", func() {
+		swapFile(t, filepath.Join(root, "clip.mov"), []byte("a teammate's save"))
+		removeFile(t, filepath.Join(root, "._clip.mov"))
+	})
+	simulateNFSCreateThenWrite(t, jfs, "._clip.mov", body, 4096)
+	spool.sweepOnce(0)
+	untilNothingHeld(t, spool, d)
+	if !*ran || fake.count() == 0 {
+		t.Fatalf("precondition: ran=%v, %d direct uploads", *ran, fake.count())
+	}
+	requireVolume(t, root, "._clip.mov", body)
+	requirePlaced(t, d, filepath.Join(root, "._clip.mov"), 0)
+}
+
+// requirePlaced asserts that the drainer knows the file at p as its own, and
+// which file had the name before.
+func requirePlaced(t *testing.T, d *Drainer, p string, over uint64) {
+	t.Helper()
+	ino := inodeOfPath(t, p)
+	d.installedMu.Lock()
+	defer d.installedMu.Unlock()
+	for _, id := range d.installed {
+		if id.ino == ino && id.placed && id.over == over {
+			return
+		}
+	}
+	t.Fatalf("no record of %s as inode %d over %d: %+v", p, ino, over, d.installed)
+}
+
+func TestOwnUploadRecordsWhatItReplaced(t *testing.T) {
+	_, spool, d, dest, oldIno, body := atomicSaveFixture(t, 8192)
+	spool.sweepOnce(0)
+	untilNothingHeld(t, spool, d)
+	requireVolume(t, filepath.Dir(dest), filepath.Base(dest), body)
+	requirePlaced(t, d, dest, oldIno)
+}
+
+// Only the exact completion that the caller holds is taken back.
+func TestReopenTakesBackOnlyTheExactCompletion(t *testing.T) {
+	jfs, spool, d, _ := newSpoolWiredHandlerNoDrain(t)
+	failLastStepOnce(d, "a.mov", func() {})
+	simulateNFSCreateThenWrite(t, jfs, "a.mov", patternedPayload(4096, 3), 4096)
+	spool.sweepOnce(0)
+	drainAllForTest(t, d)
+	meta := spool.Meta()
+	row, err := meta.Get(heldRowID(t, d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, result, _, found, err := meta.HeldCompletion(row)
+	if err != nil || !found {
+		t.Fatalf("precondition: found=%v %v", found, err)
+	}
+	other := item
+	other.Size++
+	if err := meta.ReopenDrainCompletion(other, result); err == nil {
+		t.Fatal("another upload was taken back")
+	}
+	if now, err := meta.Get(row.ID); err != nil || now.DrainState != metadata.DrainDone {
+		t.Fatalf("the row changed: %+v %v", now, err)
+	}
+	if err := meta.ReopenDrainCompletion(item, result); err != nil {
+		t.Fatal(err)
+	}
+	if now, err := meta.Get(row.ID); err != nil || now.DrainState != metadata.DrainDraining {
+		t.Fatalf("the row is not taken back: %+v %v", now, err)
+	}
+	if err := meta.ResetToReady(row.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func heldRowID(t *testing.T, d *Drainer) int64 {
 	t.Helper()
 	d.heldMu.Lock()
@@ -535,9 +630,15 @@ func TestSaveOverAHeldUploadWaits(t *testing.T) {
 	for id, at := range u.since {
 		u.since[id] = at.Add(-settleGrace)
 	}
+	for i := range 2000 { // uploads that ended long ago
+		u.since[fmt.Sprint("old ", i)] = time.Now().Add(-2 * time.Hour)
+	}
 	u.mu.Unlock()
 	if err := jfs.Rename("a.tmp", "a.mov"); !errors.Is(err, syscall.EIO) || errors.Is(err, errFUSETimeout) {
 		t.Fatalf("after the grace = %v, want an I/O error", err)
+	}
+	if len(u.since) > 2 {
+		t.Fatalf("%d uploads are remembered", len(u.since))
 	}
 	broken = false
 	untilTrue(t, "the last step", func() bool { drainAllForTest(t, d); return jfs.Rename("a.tmp", "a.mov") == nil })

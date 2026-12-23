@@ -1,7 +1,6 @@
 package nfs
 
 import (
-	"errors"
 	"fmt"
 	"path"
 	"sync"
@@ -126,10 +125,7 @@ func (jfs *juiceFS) nameOnlyInDatabase(filename string) (bool, error) {
 	if err != nil || row == nil {
 		return false, err
 	}
-	if err := h.settleName(filename); err != nil {
-		if errors.Is(err, errHeldByJournal) {
-			return false, fmt.Errorf("create %q: %w: %w", filename, syscall.EIO, err)
-		}
+	if h.settleName(filename) != nil {
 		if err := h.keepRow(row); err != nil {
 			return false, err
 		}
