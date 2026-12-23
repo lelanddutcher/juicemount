@@ -57,6 +57,7 @@ var (
 	overtaken atomic.Int64 // listings by a handle whose folder got its new name meanwhile
 	firstBad  sync.Map     // kind -> first example
 
+	writes bool   // B writes into the files it has open
 	mountA string // A's juicefs mount: the volume's own word
 
 	countMu sync.Mutex
@@ -64,7 +65,8 @@ var (
 )
 
 // count notes an error of one kind: "live_file_errors" for a request on a file
-// that exists, "refused_by_a" for a change A's own server refused. The changes
+// that exists, "partial_listings" for a renamed folder listed without all its
+// files, "refused_by_a" for a change A's own server refused. The changes
 // are made again, so that B still has something to show.
 func count(kind, op, name string, err error) {
 	what := fmt.Sprintf("%s status %d", op, statusOf(err))
@@ -147,15 +149,17 @@ func (c *client) judge(op, name string, err error) error {
 	return err
 }
 
-// read returns the bytes of a file by handle with the size its reply carries.
-// Like macOS, it sends a READ that was answered JUKEBOX again.
-func (c *client) read(fh []byte, name string) (data []byte, size uint64, err error) {
-	for end := time.Now().Add(giveUp / 4); ; time.Sleep(50 * time.Millisecond) {
-		data, size, err = c.readOnce(fh, name)
-		if statusOf(err) != statusJukebox || time.Now().After(end) {
-			return data, size, err
-		}
+// again sends a request that was answered JUKEBOX again, like macOS.
+func again(request func() error) {
+	for end := time.Now().Add(giveUp / 4); statusOf(request()) == statusJukebox && time.Now().Before(end); {
+		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// read returns the bytes of a file by handle with the size its reply carries.
+func (c *client) read(fh []byte, name string) (data []byte, size uint64, err error) {
+	again(func() error { data, size, err = c.readOnce(fh, name); return err })
+	return data, size, err
 }
 
 func (c *client) readOnce(fh []byte, name string) ([]byte, uint64, error) {
@@ -198,18 +202,47 @@ func (c *client) readOnce(fh []byte, name string) ([]byte, uint64, error) {
 	return buf, res.Attr.Attr.Filesize, nil
 }
 
-func (c *client) lookup(name string) (uint64, []byte, error) {
-	fi, fh, err := c.v.Lookup(name)
-	if err != nil {
-		return 0, nil, c.judge("LOOKUP", name, err)
+// writeOnce writes data at the start of the file, as durable as a WRITE can be.
+func (c *client) writeOnce(fh, data []byte, name string) error {
+	type writeArgs struct {
+		rpc.Header
+		FH       []byte
+		Offset   uint64
+		Count    uint32
+		How      uint32
+		Contents []byte
 	}
-	return uint64(fi.Size()), fh, nil
+	r, err := c.v.Call(&writeArgs{
+		Header: rpc.Header{Rpcvers: 2, Prog: nfsc.Nfs3Prog, Vers: nfsc.Nfs3Vers, Proc: nfsc.NFSProc3Write, Cred: c.auth, Verf: rpc.AuthNull},
+		FH:     fh, Count: uint32(len(data)), How: 2, Contents: data,
+	})
+	var status uint32
+	if err == nil {
+		status, err = xdr.ReadUint32(r)
+	}
+	if err == nil && status != 0 {
+		err = statusError(status)
+	}
+	return c.judge("WRITE", name, err)
+}
+
+func (c *client) lookup(name string) (size uint64, fh []byte, err error) {
+	again(func() error {
+		var fi os.FileInfo
+		if fi, fh, err = c.v.Lookup(name); err == nil {
+			size = uint64(fi.Size())
+		}
+		return c.judge("LOOKUP", name, err)
+	})
+	return size, fh, err
 }
 
 func (c *client) list(dir string) (map[string]uint64, error) {
-	entries, err := c.v.ReadDirPlus(dir)
+	var entries []*nfsc.EntryPlus
+	var err error
+	again(func() error { entries, err = c.v.ReadDirPlus(dir); return c.judge("READDIRPLUS", dir, err) })
 	if err != nil {
-		return nil, c.judge("READDIRPLUS", dir, err)
+		return nil, err
 	}
 	out := make(map[string]uint64, len(entries))
 	for _, e := range entries {
@@ -364,7 +397,9 @@ type held struct {
 	fh   []byte
 	old  []byte // bytes that must not come back once the new state was seen
 	live bool   // the file lives on under this handle: every request must work
+	own  []byte // what the application writes there again and again: the file's first bytes, so in any other file it shows
 
+	wrote time.Time // the last WRITE
 	since time.Time // "retry later" since then
 }
 
@@ -377,6 +412,9 @@ func right(b *client, want tree, gone []string) string {
 		}
 		for name, data := range files {
 			if size, ok := got[name]; !ok {
+				if strings.Contains(dir, "Day1_selects") || strings.HasSuffix(dir, "out/Day1") {
+					count("partial_listings", b.side+" READDIRPLUS", dir, fmt.Errorf("%d names, no %s", len(got), name))
+				}
 				return fmt.Sprintf("%s does not list %s", dir, name)
 			} else if size != uint64(len(data)) {
 				return fmt.Sprintf("%s lists %s with %d bytes, want %d", dir, name, size, len(data))
@@ -434,6 +472,14 @@ func right(b *client, want tree, gone []string) string {
 func useHeld(b *client, hs []held, seen bool, bound time.Duration) {
 	for i := range hs {
 		h := &hs[i]
+		// The first WRITE comes before B has heard of the rename.
+		if writes && h.live && b.b && h.own != nil && time.Since(h.wrote) > time.Second {
+			h.wrote = time.Now()
+			if err := b.writeOnce(h.fh, h.own, h.name); err != nil {
+				h.failed(b.side+" WRITE", err, bound)
+				continue
+			}
+		}
 		if _, err := b.v.GetAttr(h.fh); err != nil {
 			_ = b.judge("GETATTR", h.name, err)
 			h.failed(b.side+" GETATTR", err, bound)
@@ -655,6 +701,9 @@ func saveDuringRename(w writer, b *client, dir string) (tree, []string, []held, 
 func keepBytes(hs []held) []held { // the file lives on under its handle
 	out := slices.Clone(hs)
 	for i := range out {
+		if old := out[i].old; old != nil {
+			out[i].own = old[:min(len(old), 100)]
+		}
 		out[i].old, out[i].live = nil, true
 	}
 	return out
@@ -768,6 +817,7 @@ func main() {
 	bExport := fs.String("b-export", "", "client B's export path")
 	n := fs.Int("n", 100, "cases of each operation, for each kind of client")
 	workers := fs.Int("workers", 10, "cases at the same time")
+	fs.BoolVar(&writes, "write", true, "run: client B writes into the files that live on")
 	only := fs.String("only", "", "run this operation alone")
 	big := fs.Int("big", 10000, "files in the large folder (0: skip it)")
 	bound := fs.Duration("bound", 5*time.Second, "B must be right within this")
@@ -775,6 +825,7 @@ func main() {
 	within := fs.Duration("within", 3*time.Second, "check: B must be right this soon after its start")
 	pidFile := fs.String("pid", "", "kill: the file with the process number of B's server")
 	_ = fs.Parse(os.Args[2:])
+	rpc.DefaultReadTimeout = 20 * time.Second // the server may hold a request for 8 s, and macOS waits for 40
 	if *only != "" {
 		operations = slices.DeleteFunc(operations, func(o operation) bool { return o.name != *only })
 	}
@@ -926,7 +977,7 @@ func run(aAddr, aExport, aMount, bAddr, bExport string, n, workers, big int, bou
 	sum := map[string]any{"io_errors": ioErrors.Load(), "old_bytes": oldBytes.Load(), "retries": jukebox.Load(),
 		"overtaken_listings": overtaken.Load(), "machine_stalls": stalls.summary()}
 	bad := false
-	for _, kind := range []string{"live_file_errors", "hidden_saves", "refused_by_a"} {
+	for _, kind := range []string{"live_file_errors", "hidden_saves", "partial_listings", "refused_by_a"} {
 		sum[kind], bad = counts[kind], bad || len(counts[kind]) > 0
 	}
 	firstBad.Range(func(k, v any) bool { sum["first_"+k.(string)] = v; return true })

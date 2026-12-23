@@ -12,6 +12,9 @@
 #   TC_WORKERS=16         cases at the same time
 #   TC_ENV="JM_X=1"       extra settings for both servers
 #   TC_KILL=0             no kill
+#   TC_WRITE=0            B only reads the files it has open. A write that runs
+#                         while its file gets another name can still seal the
+#                         old name until B starts anew, which fails a case
 #   TC_KEEP=1             leave the containers up
 #   TC_OUT=DIR            keep results.jsonl and both servers' logs there
 #
@@ -98,7 +101,7 @@ log "both clients are up; running"
 began=$(date +%s)
 ok=0
 clients /bin2/two-client run -a 127.0.0.1:21049 -a-export "$A" -a-mount /mnt/a -b 127.0.0.1:22049 -b-export "$B" \
-  -n "${TC_N:-10}" -workers "${TC_WORKERS:-16}" -big "${TC_BIG:-10000}" -only "${TC_ONLY:-}" -state /var/jm/state.json | tee "$OUT/results.jsonl" || ok=1
+  -n "${TC_N:-10}" -workers "${TC_WORKERS:-16}" -big "${TC_BIG:-10000}" -only "${TC_ONLY:-}" -write="$([ "${TC_WRITE:-1}" = 0 ] && echo false || echo true)" -state /var/jm/state.json | tee "$OUT/results.jsonl" || ok=1
 clients sh -c 'p=$(cat /var/jm/b/pid); kill "$p"; for i in $(seq 100); do kill -0 "$p" 2>/dev/null || exit 0; sleep 0.1; done; exit 1' \
   || die "client B did not stop"
 clients cp /var/jm/b/jm5.log /var/jm/b/jm5-run.log
