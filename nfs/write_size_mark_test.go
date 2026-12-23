@@ -1,7 +1,6 @@
 package nfs
 
 import (
-	"context"
 	"fmt"
 	"maps"
 	"os"
@@ -13,7 +12,7 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
-// lateRename sends the late echo of an older rename of name, and waits until
+// lateRename sends another client's late, older rename of name, and waits until
 // it has lowered the mirror row to size.
 func (p *peerApp) lateRename(t *testing.T, name string, size int64) metadata.MirrorToken {
 	t.Helper()
@@ -21,10 +20,8 @@ func (p *peerApp) lateRename(t *testing.T, name string, size int64) metadata.Mir
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.rc.PublishEvent(context.Background(), metadata.MetadataEvent{Op: "rename", Path: name[1:], OldPath: name[1:] + ".tmp",
-		Size: size, Mtime: info.ModTime().Unix(), Inode: inodeOf(info)}); err != nil {
-		t.Fatal(err)
-	}
+	p.redis.teammate(metadata.MetadataEvent{Op: "rename", Path: name[1:], OldPath: name[1:] + ".tmp",
+		Size: size, Mtime: info.ModTime().Unix(), Inode: inodeOf(info)})
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
 		if row := p.store.LookupByPath(name[1:]); row != nil && row.Size == size {
 			return row.Version

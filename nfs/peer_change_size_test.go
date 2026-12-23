@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -155,6 +156,16 @@ func (m *volumeRedis) serve(c net.Conn) {
 		_, _ = io.WriteString(c, reply)
 		m.mu.Unlock()
 	}
+}
+
+// teammate sends an event of another client. (One that the app publishes itself
+// is its own, and changes no row.)
+func (m *volumeRedis) teammate(evt metadata.MetadataEvent) {
+	b, err := json.Marshal(evt)
+	if err != nil {
+		m.t.Error(err)
+	}
+	m.send(false, bulks("message", metadata.SubscribeChannel, string(b)))
 }
 
 func (m *volumeRedis) subscribed(c net.Conn) bool {
@@ -420,9 +431,7 @@ func TestPeerShorterVersionAfterInPlaceWrite(t *testing.T) {
 						}
 						if peer == "juicemount" {
 							evt.Inode = inodeOf(after)
-							if err := p.rc.PublishEvent(context.Background(), evt); err != nil {
-								t.Fatal(err)
-							}
+							p.redis.teammate(evt)
 						}
 						if how == "new file" {
 							p.redis.changed("d", "/")
@@ -474,10 +483,8 @@ func TestPeerFileAtTheOldNameOfARenamedFolder(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if err := p.rc.PublishEvent(context.Background(), metadata.MetadataEvent{Op: "rename", OldPath: d[1:], Path: e[1:],
-							IsDir: true, Inode: inodeOf(info), Mtime: info.ModTime().Unix()}); err != nil {
-							t.Fatal(err)
-						}
+						p.redis.teammate(metadata.MetadataEvent{Op: "rename", OldPath: d[1:], Path: e[1:],
+							IsDir: true, Inode: inodeOf(info), Mtime: info.ModTime().Unix()})
 					}
 					p.redis.changed("d", "/")
 					p.redis.changed("d", e)
