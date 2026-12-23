@@ -83,6 +83,7 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `freeze` | Stop the helper with SIGSTOP while reading, saving and listing. | No call takes longer than 90 s. No accepted save is lost. |
 | `linkdown` | Drop every packet for 60 s during the same work. | The same. |
 | `pinchange` | Pin a folder of 20 files, 10 times. During each pin the teammate changes something beside them (`-change`). | All 20 get ready in every round, and every read gives the right bytes, at the end also with the link cut. |
+| `folders` | Read a 4 GiB file that stays open and 100 small files once a second, all from the local disk, while the teammate makes a folder every second elsewhere. | Every read gives the right bytes. The numbers are what counts: the times of the reads, and `from_unix` and `to_unix` to count the questions in the log of Redis (`MONITOR`). |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
 
 90 s is how long the server lets a read wait for a lost backend
@@ -103,7 +104,8 @@ Most cases take one to two minutes. `pins` takes up to four: the app makes its
 cache larger for a pinned set on a pass that runs once a minute. A case that
 fails can take longer, because it waits 60 s for uploads and 90 s for a call.
 
-`pinchange` is not part of `all` and `selfcheck`; run it with `case`. It asks for one
+`pinchange` and `folders` are not part of `all` and `selfcheck`; run them with `case`.
+`pinchange` asks for one
 change at a time: `./run.sh case pinchange lan fuse -change add`. With `folder`
 it passes when no file is ready under the old name. On `abroad` its files are 1 MiB
 instead of 8 MiB, and `storm` has 16 writers for a minute instead of one for 10 s: one

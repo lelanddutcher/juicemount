@@ -86,6 +86,7 @@ var cases = map[string]caseFunc{
 	"restart":  caseRestart,
 
 	"pinchange": casePinChange,
+	"folders":   caseFolders,
 }
 
 func main() {
