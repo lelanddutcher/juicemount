@@ -13,11 +13,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lelanddutcher/juicemount/internal/derivatives"
 	"github.com/lelanddutcher/juicemount/internal/testguard"
 )
 
-// Prefetcher reads pinned files through the FUSE mount, which causes JuiceFS
+// Prefetcher reads pinned files through its PinSource (the FUSE mount, or the
+// engine helper when there is no mount), which causes JuiceFS
 // to populate its own LRU cache. It does NOT manage a separate cache directory
 // — JuiceFS owns that — we just trigger the right reads.
 //
@@ -59,6 +59,7 @@ type Prefetcher struct {
 	// retries counts backoff retries of failed pins.
 	pinMu            sync.Mutex
 	pinner           BlockPinner
+	source           PinSource // nil: the FUSE mount (source.go)
 	fillWorkers      func() int
 	capacityDir      string       // the cache base dir CapacityLoop walks
 	bytesFetched     atomic.Int64 // downloaded by fills: the rate's input
@@ -736,12 +737,11 @@ func (p *Prefetcher) prefetch(e Entry) (retErr error) {
 	p.currentFile.Store(&currentName)
 	defer p.currentFile.Store(nil)
 
-	f, err := derivatives.OpenRegularUnder(p.fusePath, rel)
+	f, err := p.openPin(rel)
 	if err != nil {
 		return err
 	}
-	before, err := f.Stat()
-	if err != nil || !pinFileMatches(before, want) {
+	if !f.Matches(want) {
 		_ = f.Close()
 		return ErrAuthorityUnavailable
 	}
@@ -831,11 +831,10 @@ func (p *Prefetcher) prefetch(e Entry) (retErr error) {
 	}
 	var final [1]byte
 	n, eofErr := f.Read(final[:])
-	after, statErr := f.Stat()
-	pathname, pathErr := os.Lstat(full)
+	matches, nameCurrent := f.Matches(want), f.NameCurrent()
 	sourceCurrent := job.SourceCurrent()
 	closeErr := f.Close()
-	if n != 0 || eofErr != io.EOF || statErr != nil || pathErr != nil || !pinFileMatches(after, want) || !os.SameFile(before, after) || !os.SameFile(after, pathname) || !sourceCurrent || closeErr != nil {
+	if n != 0 || eofErr != io.EOF || !matches || !nameCurrent || !sourceCurrent || closeErr != nil {
 		return fmt.Errorf("pin source changed or did not end at expected EOF: %w", ErrAuthorityUnavailable)
 	}
 	var digest [sha256.Size]byte

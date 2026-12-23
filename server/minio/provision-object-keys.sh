@@ -3,13 +3,16 @@
 # one policy. Safe to re-run: policies are rewritten, users get their
 # current secret, and the end state is verified, not assumed.
 #
-#   jm-client  jm-client-policy.json  GetObject, PutObject, ListBucket.
-#              No DeleteObject, no bucket or admin actions, and an explicit
+#   jm-client  jm-client-policy.json  GetObject, ListBucket, and PutObject
+#              for blocks only (<volume>/chunks/). The metadata dumps in
+#              <volume>/meta/ are written by the server's bg mount with
+#              jm-gc; a client key cannot touch them. No DeleteObject, no bucket or admin actions, and an explicit
 #              deny of creating service accounts and of changing its own
 #              secret (MinIO allows both for oneself unless denied). Macs
 #              and the farm get this key; per-Mac keys inherit the policy.
-#   jm-gc      jm-gc-policy.json      adds DeleteObject and multipart
-#              cleanup. Server bg mount and Manager only.
+#   jm-gc      jm-gc-policy.json      writes everywhere, adds DeleteObject,
+#              multipart cleanup and reading old versions (never deleting
+#              them). Server bg mount and Manager only.
 #
 # Per-Mac object keys (rollout step M1, only when JM_OBJ_PER_MAC_SERVER=1;
 # nothing below changes otherwise):

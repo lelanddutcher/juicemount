@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"regexp"
 	"strings"
 	"time"
@@ -297,18 +298,19 @@ func redactSyncSecrets(text string, env []string) string {
 // destination.
 const metadataBackupFolder = ".juicemount-metadata"
 
-// newestMetaDump picks the newest dump of a listing. A name dated more than
-// an hour ahead is not a dump the server made; it is skipped.
-func newestMetaDump(keys []string, now time.Time) string {
-	newest, at := "", time.Time{}
-	for _, k := range keys {
-		name := path.Base(k)
-		ts, ok := metaDumpTime(name)
-		if ok && ts.After(at) && !ts.After(now.Add(time.Hour)) {
-			newest, at = name, ts
+// newestMetaDumps returns the dumps of a listing, newest first. A name dated
+// more than an hour ahead is not a dump the server made; it is skipped.
+func newestMetaDumps(objs []bucketObject, now time.Time) []datedDump {
+	var dumps []datedDump
+	for _, o := range objs {
+		d := datedDump{bucketObject: o}
+		var ok bool
+		if d.at, ok = metaDumpTime(d.name()); ok && !d.at.After(now.Add(futureDumpSlack)) {
+			dumps = append(dumps, d)
 		}
 	}
-	return newest
+	slices.SortFunc(dumps, func(a, b datedDump) int { return b.at.Compare(a.at) })
+	return dumps
 }
 
 // runJob is the default SyncFunc: RunSync, and for a backup of the whole
@@ -339,9 +341,10 @@ func runJob(ctx context.Context, juicefsBin string, spec RunSyncSpec, source, de
 	return nil
 }
 
-// copyMetadataDump copies the newest metadata dump from the volume's bucket
-// to <destination>/.juicemount-metadata/ and returns its name, or why there
-// is none to copy. Older dumps at the destination stay.
+// copyMetadataDump copies the newest metadata dump that can be used from the
+// volume's bucket to <destination>/.juicemount-metadata/ and returns its name,
+// or why there is none to copy. It reads the dump first: a damaged one would
+// be found only at the restore. Older dumps at the destination stay.
 func copyMetadataDump(ctx context.Context, juicefsBin string, spec RunSyncSpec, destination string, opts SyncOptions, extraEnv []string) (string, error) {
 	bucket, vol, keys := objectStoreBucketURL(), strings.TrimSpace(os.Getenv("JM_VOL_NAME")), objectStoreEnv()
 	if bucket == "" || vol == "" || len(keys) == 0 {
@@ -354,13 +357,30 @@ func copyMetadataDump(ctx context.Context, juicefsBin string, spec RunSyncSpec, 
 	defer cancel()
 	ak, sk := strings.TrimPrefix(keys[0], "MINIO_ACCESS_KEY="), strings.TrimPrefix(keys[1], "MINIO_SECRET_KEY=")
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	list, err := listBucketKeys(lctx, client, bucket, vol+"/meta/dump-", ak, sk)
+	list, err := listBucketObjects(lctx, client, bucket, vol+"/meta/dump-", ak, sk)
 	if err != nil {
 		return "", fmt.Errorf("list the metadata dumps: %w", err)
 	}
-	name := newestMetaDump(list, time.Now())
-	if name == "" {
+	dumps := newestMetaDumps(list, time.Now())
+	if len(dumps) == 0 {
 		return "none yet (the first one is made within the first hours after an install)", nil
+	}
+	name, bad := "", ""
+	for _, d := range dumps[:min(len(dumps), 1+dumpFallbacks)] {
+		facts, err := checkDumpObject(ctx, client, bucket, d.bucketObject, strings.Trim(vol, "/"), ak, sk)
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", d.name(), err)
+		}
+		if facts.Problem == "" {
+			name = d.name()
+			break
+		}
+		if bad == "" {
+			bad = fmt.Sprintf("the newest one, %s, cannot be used: %s", d.name(), facts.Problem)
+		}
+	}
+	if name == "" {
+		return "not copied: none of the newest metadata dumps can be used (" + bad + ")", nil
 	}
 	source := "minio://" + strings.TrimPrefix(bucket, "http://") + "/" + escapeURIPath(vol) + "/meta/"
 	target := strings.TrimSuffix(destination, "/") + "/" + metadataBackupFolder + "/"
@@ -379,5 +399,8 @@ func copyMetadataDump(ctx context.Context, juicefsBin string, spec RunSyncSpec, 
 		return "", err
 	}
 	log.Printf("manager: backup: metadata dump %s copied beside the files", name)
+	if bad != "" {
+		return name + " (" + bad + ")", nil
+	}
 	return name, nil
 }

@@ -124,7 +124,11 @@ func main() {
 		}
 	}
 
-	engineLevel, engineShadow := resolveJMEngineConfig(os.Getenv("JM_ENGINE"))
+	engineLevel, engineShadow, levelErr := resolveJMEngineConfig(os.Getenv("JM_ENGINE"), *noFuse)
+	if levelErr != nil {
+		jmlog.Error("refusing to start", "error", levelErr.Error())
+		os.Exit(1)
+	}
 
 	effectiveSourceRoots := *managerSourceRoots
 	if effectiveSourceRoots == "" {
@@ -435,17 +439,22 @@ func jm5WhoAmI(instanceID, mountPoint, addr, dbPath string, served []string) cpl
 	}
 }
 
-func resolveJMEngineConfig(raw string) (engineLevel string, engineShadow bool) {
+// resolveJMEngineConfig reads JM_ENGINE. A level this command cannot run is an
+// error: the engine socket of reads to writes lives in the mount that jm5
+// starts itself, so --no-fuse has none.
+func resolveJMEngineConfig(raw string, noFUSE bool) (engineLevel string, engineShadow bool, err error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", false
+		return "", false, nil
 	}
 	level, err := enginehost.ParseLevel(raw)
 	if err != nil {
-		jmlog.Warn("JM_ENGINE ignored; no engine helper", "error", err.Error())
-		return "fuse", false
+		return "", false, fmt.Errorf("JM_ENGINE: %w", err)
 	}
-	return level.String(), level == enginehost.LevelShadow
+	if noFUSE && level.NeedsDoor() {
+		return "", false, fmt.Errorf("JM_ENGINE: engine level %q needs a mount that jm5 starts itself; it does not work with --no-fuse", level)
+	}
+	return level.String(), level == enginehost.LevelShadow, nil
 }
 
 func syncJuicefsBin() string {

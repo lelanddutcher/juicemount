@@ -2,18 +2,30 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/internal/metrics"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
 func TestResolveEngineLevel(t *testing.T) {
+	resolveEngineLevel := func(c Config) enginehost.Level {
+		level, err := resolveEngineLevel(c)
+		if err != nil {
+			t.Fatalf("resolveEngineLevel(%q): %v", c.EngineLevel, err)
+		}
+		return level
+	}
 	t.Setenv("JM_ENGINE", "")
 	if got := resolveEngineLevel(Config{}); got != enginehost.LevelFUSE {
 		t.Fatalf("default = %v, want fuse", got)
@@ -45,9 +57,20 @@ func TestResolveEngineLevel(t *testing.T) {
 		t.Fatalf("JM_ENGINE=direct = %v, want direct", got)
 	}
 	t.Setenv("JM_ENGINE", "")
-	for _, bad := range []string{"bogus"} {
-		if got := resolveEngineLevel(Config{EngineLevel: bad}); got != enginehost.LevelFUSE {
-			t.Fatalf("%q = %v, want fuse", bad, got)
+}
+
+// An unknown level stops the start with a reason. It never becomes fuse.
+func TestUnknownEngineLevelRefusesStart(t *testing.T) {
+	for _, env := range []bool{false, true} {
+		t.Setenv("JM_ENGINE", "")
+		cfg := Config{RedisURL: "redis://127.0.0.1:6379/1", DataDir: t.TempDir(), FUSEPath: "/x", EngineLevel: "bogus"}
+		if env {
+			t.Setenv("JM_ENGINE", "bogus")
+			cfg.EngineLevel = ""
+		}
+		rt, err := Start(context.Background(), cfg, Hooks{})
+		if err == nil || rt != nil || !strings.Contains(err.Error(), `unknown engine level "bogus"`) {
+			t.Fatalf("env %v: Start = %v, %v; want a refusal that names the level", env, rt, err)
 		}
 	}
 }
@@ -76,6 +99,35 @@ func TestEngineSocketBaseBounds(t *testing.T) {
 	}
 	if IsInTempDir(compact) || len(compact)+enginehost.SocketLeafMaxLen > enginehost.MaxSocketPath {
 		t.Fatalf("invalid compact socket base %q", compact)
+	}
+}
+
+// /health names the level beside the components, never as one of them: scripts
+// accept a server only when every component says "ok".
+func checkHealthNamesLevel(t *testing.T, level string) {
+	t.Helper()
+	srv := metrics.NewServer("127.0.0.1:0", metrics.Default())
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	res, err := http.Get("http://" + srv.Addr() + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var h struct {
+		EngineLevel string            `json:"engine_level"`
+		Components  map[string]string `json:"components"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&h); err != nil {
+		t.Fatal(err)
+	}
+	if level == "" {
+		level = "fuse"
+	}
+	if _, bad := h.Components["engine_level"]; bad || h.EngineLevel != level || len(h.Components) == 0 {
+		t.Fatalf("level %q: /health says level %q, components %v", level, h.EngineLevel, h.Components)
 	}
 }
 
@@ -117,6 +169,7 @@ func TestStartStopEngineWiringLevels(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Start(%q): %v", tc.level, err)
 			}
+			checkHealthNamesLevel(t, tc.level)
 			eng := rt.Handler().Engine()
 			_, isHybrid := eng.(*jmnfs.HybridEngine)
 			_, isFUSE := eng.(*jmnfs.FUSEEngine)
@@ -246,8 +299,8 @@ func TestStartStopDirectLevelWiring(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !strings.Contains(args, "--jm-direct") || strings.Contains(args, "--read-only") || strings.Contains(args, "--max-deletes") {
-		t.Fatalf("helper argv is not the read-write direct launch:\n%s", args)
+	if !strings.Contains(args, "--jm-direct") || strings.Contains(args, "--read-only") || !strings.Contains(args, "--no-bgjob") {
+		t.Fatalf("helper argv is not the read-write direct launch with the mount's settings:\n%s", args)
 	}
 	if err := rt.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -261,35 +314,27 @@ func TestStartStopDirectLevelWiring(t *testing.T) {
 	assertSingletonsClean(t)
 }
 
-// A cache size of zero or less leaves juicefs its default; it never reaches the
-// helper as a negative flag value (which StartDirect would refuse).
-func TestDirectHelperConfigClampsCacheSize(t *testing.T) {
-	bin, argsFile := fakeDirectBin(t)
-	for _, mb := range []int{-100, 0} {
-		cfg := DirectHelperConfig(bin, "redis://127.0.0.1:6379/1", "", "", "0.01", mb, enginehost.ObjectKey{}, t.TempDir(), "", nil)
-		if cfg.CacheSizeMB != 0 {
-			t.Fatalf("CacheSizeMB(%d) = %d, want 0", mb, cfg.CacheSizeMB)
+// A cache size of zero or less leaves juicefs its default, as a mount does; it
+// never reaches the helper as a negative flag value.
+func TestDirectHelperConfigCacheSize(t *testing.T) {
+	for size, want := range map[string]string{"-100": "", "": "", "4096": "4096"} {
+		v := health.FUSEConfig{JuiceFSBin: "/x/juicefs", RedisURL: "redis://mac:pw@127.0.0.1:6379/1",
+			CacheDir: "/does-not-exist-" + strings.Repeat("x", 300), CacheSize: size, FreeSpaceRatio: "0.01"} // an unmeasurable disk: the size is used as it is
+		cfg := DirectHelperConfig(func() health.FUSEConfig { return v }, t.TempDir(), "", nil)
+		if cfg.MetaPassword != "pw" || strings.Contains(strings.Join(cfg.Args, " "), "pw") {
+			t.Fatalf("the password is not in the start message only: %v", cfg.Args)
 		}
-		cfg.SocketBase = shortSocketBase(t)
-		sup, err := enginehost.StartDirect(cfg)
+		args, err := enginehost.DirectArgs(cfg)
 		if err != nil {
-			t.Fatalf("StartDirect with cache %d: %v", mb, err)
+			t.Fatalf("cache %q: %v", size, err)
 		}
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if b, _ := os.ReadFile(argsFile); len(b) > 0 {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
+		got := ""
+		if i := slices.Index(args, "--cache-size"); i >= 0 {
+			got = args[i+1]
 		}
-		enginehost.StopShadow(sup)
-		if b, _ := os.ReadFile(argsFile); strings.Contains(string(b), "--cache-size") {
-			t.Fatalf("cache %d reached the helper: %s", mb, b)
+		if got != want {
+			t.Fatalf("cache %q reached the helper as %q, want %q", size, got, want)
 		}
-		_ = os.Remove(argsFile)
-	}
-	if got := DirectHelperConfig(bin, "redis://127.0.0.1:6379/1", "", "", "", 4096, enginehost.ObjectKey{}, "", "", nil).CacheSizeMB; got != 4096 {
-		t.Fatalf("a positive size changed: %d", got)
 	}
 }
 

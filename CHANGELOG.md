@@ -157,6 +157,25 @@
 - An application that still writes to a file which this Mac has replaced or
   deleted gets an error at once, also without a connection. It could wait for a
   minute, or without an end when the server did not answer.
+- The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
+  run `defaults write com.juicemount.app engineLevel -string direct` and open
+  it again. A helper process then reads and writes the volume, with no mount,
+  no check for macFUSE and no prompt about it. Set `fuse` in the same way to go
+  back; saves that wait for upload are kept. This level still has known faults
+  with files that change on the server, so do not use it for real work yet.
+- At `direct` the helper gets the same settings as a mount. Before, a Mac at
+  this level could do clean-up and metadata backup work that belongs to the
+  server, and pinned files never downloaded.
+- An unknown `engineLevel` stops the start with a message. So do the levels
+  `reads` to `writes` in the installed app: they never worked there, and the
+  app ignored them without a word. The message says how to go back. `/health`
+  (`engine_level`) and the log name the level in use.
+- At `direct`, after a crash of the background service, the new helper starts
+  only when the old one has sent its last writes and is gone (at most 30 s).
+  Before, both ran at once, and the old one could write older bytes over a save
+  that the new one had confirmed.
+- At `direct` the helper also starts when the cache is on a disk of 10 GiB or
+  less, with a cache of at most 512 MiB.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders
@@ -165,6 +184,50 @@
   in the results.
 
 ### Server
+
+- **Client keys can no longer write to the backup folder.** The storage keys of
+  Macs, the farm and WebDAV can write file blocks and nothing else. Only the server
+  writes the metadata dumps. Keys that Macs already have get the new limit with
+  `juicemount-setup.sh --upgrade`; no Mac needs a new key. **Before you update the server,
+  update every Mac to 0.5.0 or newer, and mount by hand only with `--no-bgjob --backup-meta 0`:**
+  an older app takes the server's turn for the metadata backup, and then there is none.
+- **Data safety reads the newest metadata backup** and says whether you can use it:
+  empty, cut off, damaged, no dump, from another volume, much smaller than the ones
+  before it, or dated in the future. Before, it looked only at the date in the
+  file's name.
+- **An overwritten block can be brought back.** `juicemount-manager blocks check`
+  lists the stored blocks whose content was replaced and until when it can be brought
+  back, and `blocks restore --before TIME` puts back the content of that time
+  (`server/RESTORE.md`, "Bring back overwritten blocks"). This needs old versions of
+  blocks, which a new install keeps for 8 days. **`juicemount-setup.sh --upgrade` now
+  turns this on for existing installs.** It needs more disk: as much as you
+  delete in 8 days, and the space of deleted files comes back 8 days later. It stays
+  off if `.env` says `JM_OBJ_VERSIONING=off` or if less than 15 % of the disk is
+  free. The upgrade prints how much it expects. Overview warns while it is off.
+  What to do on a full disk: `server/COMPOSE-ROLLOUT.md`, "The disk is full".
+- An upgrade or a restart no longer hangs on the server's own mount. If the
+  `juicefs` container was stopped while Redis was down, its process could wait for
+  itself for good, and Docker could not remove it.
+- A backup of the whole volume copies the newest metadata backup that can be used. Before,
+  it copied the newest one also if that was damaged.
+- The Trash tab works in the standard install, where the Manager has no mount
+  of the volume. It lists deleted files, newest first, with a deleted folder as
+  one row, and finds them by name. A restore brings back the contents, times,
+  mode and attributes, and a folder with everything the trash still holds from
+  it; other people see the folder appear complete. It never replaces a file:
+  if the name is in use, the restored one gets a new name. If the original
+  folder is gone for good, the file goes to "Restored from Trash" at the top of
+  the volume, and the page says so. "Empty trash" first counts, and then
+  deletes exactly what it counted. If a folder restore was interrupted, the
+  count includes the items that are inside the folder already, and the page
+  says how many. Every change is made by JuiceFS's own code
+  in a short helper process, with the `bg` login that gc uses.
+- The farm no longer fills the trash with its own files. It replaced each
+  clip's manifest several times, and every old copy stayed for the retention
+  time. Files that users delete still go to the trash. Unfinished files of a
+  farm that was killed are removed after a day.
+- With a mount, the Trash tab shows a deleted file's name without the numbers
+  that JuiceFS puts in front of it, and restores it under that name.
 
 - Link becomes ready on a NAS that cannot reach GitHub. Headscale asked GitHub
   for a newer version with nearly every command. Where a firewall drops such

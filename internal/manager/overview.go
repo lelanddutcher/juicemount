@@ -55,6 +55,7 @@ type OverviewSnapshot struct {
 // `juicefs status <metaURL>`; parser is tolerant of upstream field
 // renames (used → used_space, etc.) by trying common aliases.
 type VolumeStatusSection struct {
+	uuid      string // the volume's unique ID
 	Name      string `json:"name,omitempty"`
 	UsedBytes int64  `json:"used_bytes,omitempty"`
 	// Files is the total inode count reported by juicefs. Reported as
@@ -135,6 +136,9 @@ type overviewSource struct {
 	// proxy's lease mode ("" = unset in jmlease:v1:cfg).
 	probeMetaBackup func(ctx context.Context) MetaBackupSection
 	probeMode       func(ctx context.Context) (string, error)
+	// probeVersions: does the object store keep old versions of blocks
+	// (blockversions.go)? nil = not configured.
+	probeVersions func(ctx context.Context) string
 	// backupWarnings: failed and overdue backup schedules (schedules_health.go).
 	backupWarnings func(now time.Time) []SafetyWarning
 }
@@ -154,6 +158,8 @@ func newOverviewSource(mgr *JobManager, juicefsBin, metaURL, minioURL string) *o
 	s.probeMinIO = s.realProbeMinIO
 	s.probeJobs = s.realProbeJobs
 	s.probeMetaBackup = metaBackupProbe(objectStoreBucketURL(), strings.TrimSpace(os.Getenv("JM_VOL_NAME")),
+		strings.TrimSpace(os.Getenv("JM_OBJ_GC_ACCESS_KEY")), os.Getenv("JM_OBJ_GC_SECRET_KEY"), time.Now)
+	s.probeVersions = blockVersionsProbe(objectStoreBucketURL(),
 		strings.TrimSpace(os.Getenv("JM_OBJ_GC_ACCESS_KEY")), os.Getenv("JM_OBJ_GC_SECRET_KEY"), time.Now)
 	return s
 }
@@ -204,6 +210,12 @@ func (s *overviewSource) collectOverview(ctx context.Context) OverviewSnapshot {
 		}
 		mb = s.probeMetaBackup(pctx)
 	})
+	var versions string
+	run(func(pctx context.Context) {
+		if s.probeVersions != nil {
+			versions = s.probeVersions(pctx)
+		}
+	})
 	var mode, modeSource string
 	run(func(pctx context.Context) {
 		if s.probeMode == nil {
@@ -224,7 +236,7 @@ func (s *overviewSource) collectOverview(ctx context.Context) OverviewSnapshot {
 	if s.mgr != nil {
 		stateWarning = s.mgr.StateWarning()
 	}
-	snap.Safety = buildSafety(snap.Volume, mb, mode, modeSource, stateWarning)
+	snap.Safety = buildSafety(snap.Volume, mb, versions, mode, modeSource, stateWarning)
 	if s.backupWarnings != nil {
 		snap.Safety.Warnings = append(snap.Safety.Warnings, s.backupWarnings(time.Now())...)
 	}
@@ -314,14 +326,15 @@ func parseJuicefsStatusJSON(raw []byte) VolumeStatusSection {
 		return VolumeStatusSection{Error: "parse juicefs status JSON: " + err.Error()}
 	}
 	out := VolumeStatusSection{}
-	// Setting block has the volume name.
+	// Setting block has the volume name and its unique ID.
 	if setting, ok := doc["Setting"]; ok {
 		var s struct {
 			Name      string `json:"Name"`
+			UUID      string `json:"UUID"`
 			TrashDays *int   `json:"TrashDays"`
 		}
 		_ = json.Unmarshal(setting, &s)
-		out.Name = s.Name
+		out.Name, out.uuid = s.Name, s.UUID
 		out.TrashDays = s.TrashDays
 	}
 	if stat, ok := doc["Stat"]; ok {

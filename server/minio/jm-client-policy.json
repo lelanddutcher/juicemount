@@ -2,14 +2,23 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "JuiceMountClientObjects",
+      "Sid": "JuiceMountClientRead",
       "Effect": "Allow",
       "Action": [
-        "s3:GetObject",
-        "s3:PutObject"
+        "s3:GetObject"
       ],
       "Resource": [
         "arn:aws:s3:::zpool/*"
+      ]
+    },
+    {
+      "Sid": "JuiceMountClientWriteBlocks",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::zpool/*/chunks/*"
       ]
     },
     {
@@ -28,6 +37,16 @@
       "Action": [
         "admin:CreateServiceAccount",
         "admin:CreateUser"
+      ]
+    },
+    {
+      "Sid": "JuiceMountClientNoBackupWrites",
+      "Effect": "Deny",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::zpool/*/meta/*"
       ]
     }
   ]
