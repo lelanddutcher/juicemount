@@ -3,6 +3,7 @@ package nfs
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -185,8 +186,56 @@ func TestPinnedInodesBeforeThePinStoreIsOpen(t *testing.T) {
 	if _, err := x.jfs.handler.pinnedInodes(); err == nil {
 		t.Fatal("said that there are no pins")
 	}
-	x, _, _, _ = readyPin(t)
-	if pinned, err := x.jfs.handler.pinnedInodes(); err != nil {
-		t.Fatalf("%v %v", pinned, err)
+	x, _, _, _ = readyPin(t) // without juicefs's own pins, which record the number
+	pinned, err := x.jfs.handler.pinnedInodes()
+	if _, there := pinned[x.ino]; err != nil || !there {
+		t.Fatalf("the ready pin %d is not in %v (%v)", x.ino, pinned, err)
+	}
+}
+
+// The server compacts the blocks of a ready pin: another list, the same size and
+// date, and blocks that are not on this disk. The question of another file takes
+// the pin's list along. "Ready" must go on to mean that the file opens.
+func TestReadyPinOpensAfterACompactionAndANeighboursQuestion(t *testing.T) {
+	const neighbour = 900001
+	x, pins, _, _ := readyPin(t)
+	r := x.jfs.handler.cacheReader.Load()
+	setRedisAttr(t, x, neighbour, meta.TypeFile, 2, 4096, 1700000000)
+	setRedisList(t, x, fmt.Sprintf("c%d_0", neighbour), 500, 4096)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := r.PrepareChunkMapping(ctx, neighbour, 0); err != nil {
+		t.Fatal(err)
+	}
+	setRedisList(t, x, boundChunkKey(0), 79, len(x.want))
+	r.SetMappingMaxAge(200 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
+	if err := r.RenewMappings(neighbour, 0, 0, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	for _, online := range []bool{true, false} {
+		x.session.SetOnline(online)
+		buf := make([]byte, 4096)
+		id, _ := x.store.LookupCachedFileIdentity(pinnedClip)
+		token, err := r.ReadResidentRange(x.ino, 0, buf, cache.ResidentAttr{Size: id.Size, MtimeNS: id.MtimeNS, Valid: true})
+		if ready := pins.IsPinnedReady(pinnedClipPath); !ready || err != nil || !token.Valid() || buf[0] != 'B' {
+			t.Fatalf("online %v: ready %v, but the read gives %q (%v)", online, ready, buf[:1], err)
+		}
+	}
+}
+
+func TestChunksToEnd(t *testing.T) {
+	const c = cache.ChunkSize
+	for _, tc := range []struct {
+		offset      uint64
+		size        int64
+		first, last int64
+	}{
+		{0, 0, 0, 0}, {0, 4096, 0, 0}, {4096, 4096, 0, 0}, {0, c, 0, 0}, {c - 1, c + 1, 0, 1}, {c, c + 1, 1, 1},
+		{0, 3 * c, 0, 2}, {1 << 63, 3 * c, 2, 2},
+	} {
+		if first, last := chunksToEnd(tc.offset, tc.size); first != tc.first || last != tc.last {
+			t.Errorf("read at %d of %d bytes: chunks %d to %d, want %d to %d", tc.offset, tc.size, first, last, tc.first, tc.last)
+		}
 	}
 }

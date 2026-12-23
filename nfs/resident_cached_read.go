@@ -127,9 +127,9 @@ func (f *cachedFile) prepareResidentRoute(offset uint64, count uint32) (*nfslib.
 	if err := check(nil); err != nil {
 		return nil, err
 	}
-	last := max(identity.Size-1, 0) / cache.ChunkSize
 	if !pin.IsOffline() {
-		err := f.cacheReader.RenewMappings(f.inode, min(int64(offset)/cache.ChunkSize, last), last, mappingTimeout())
+		first, last := chunksToEnd(offset, identity.Size)
+		err := f.cacheReader.RenewMappings(f.inode, first, last, mappingTimeout())
 		if errors.Is(err, cache.ErrVolumeBinding) {
 			b.refuseIdentity(err)
 			return nil, f.handler.cacheBackendError()
@@ -187,4 +187,10 @@ func mappingTimeout() time.Duration {
 		return 4 * time.Second
 	}
 	return 500 * time.Millisecond
+}
+
+// chunksToEnd are the chunks that a read from offset to the end of a file uses.
+func chunksToEnd(offset uint64, size int64) (first, last int64) {
+	last = max(size-1, 0) / cache.ChunkSize
+	return int64(min(offset/cache.ChunkSize, uint64(last))), last
 }
