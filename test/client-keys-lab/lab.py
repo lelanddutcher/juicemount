@@ -416,7 +416,16 @@ def dumps_part(s):
 
 
 def turn_part(s):
-    """A volume mounted by hand, whose own backup job wants a turn all the time."""
+    """A volume mounted by hand, whose own backup job wants a turn all the time.
+    The record of the last backup is dated a year ahead when the server starts."""
+    s.compose("stop", "juicefs")
+    s.compose("stop", "respproxy")
+    ahead = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    s.ex("redis", 'export REDISCLI_AUTH="$(cat /run/jm-redis/admin.pass)"; redis-cli --user jm-admin -n 1 HSET x1 lastBackup ' + ahead)
+    s.compose("up", "-d")
+    s.ready()
+    planted = "removed, so that" in s.compose("logs", "--no-log-prefix", "respproxy").stdout.decode()
+    row("%s: record of the last backup, a year ahead" % s.title, "removed by the proxy", "removed by the proxy" if planted else "no line in the proxy's log")
     s.client("job", "--backup-meta", "2", env={"SKIP_BACKUP_META_CHECK": "true"})
     t, end, saved = utcnow(), time.time() + DUMPS * DUMP_EVERY * 1.25 + 5, 0
     state = "saves and reads"

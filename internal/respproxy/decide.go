@@ -44,6 +44,7 @@ type LeaseConfig struct {
 	Logf        func(format string, args ...any)
 	SweepEvery  time.Duration // expiry sweep and jmlease:v1:cfg re-read; default 5 s
 	FlushEvery  time.Duration // persist touch/heartbeat fields; default 3 s
+	RecordEvery time.Duration // look at the record of the last backup (backup_record.go); default 1 h
 	ScanWorkers int           // background d* scan concurrency; default 4
 	// FenceHoldMax bounds how long one unit may hold its project fences and
 	// the topology lock waiting for its reply (default 15 s). See Decide.
@@ -120,6 +121,9 @@ func NewLeaseEngine(cfg LeaseConfig) *LeaseEngine {
 	}
 	if cfg.FlushEvery <= 0 {
 		cfg.FlushEvery = 3 * time.Second
+	}
+	if cfg.RecordEvery <= 0 {
+		cfg.RecordEvery = time.Hour
 	}
 	if cfg.FenceHoldMax <= 0 {
 		cfg.FenceHoldMax = 15 * time.Second
@@ -240,8 +244,12 @@ func (e *LeaseEngine) loop() {
 	defer e.wg.Done()
 	sw := time.NewTicker(e.cfg.SweepEvery)
 	fl := time.NewTicker(e.cfg.FlushEvery)
+	rec := time.NewTicker(e.cfg.RecordEvery)
 	defer sw.Stop()
 	defer fl.Stop()
+	defer rec.Stop()
+	var dropped time.Time
+	e.dropFutureRecord(&dropped)
 	for {
 		select {
 		case <-e.stop:
@@ -252,6 +260,8 @@ func (e *LeaseEngine) loop() {
 			e.sweep()
 		case <-fl.C:
 			e.flushDirty()
+		case <-rec.C:
+			e.dropFutureRecord(&dropped)
 		}
 	}
 }

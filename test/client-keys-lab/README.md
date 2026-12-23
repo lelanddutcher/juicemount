@@ -20,7 +20,7 @@ test/client-keys-lab/lab.py --parts client,blocks   # some parts ("blocks" needs
 | `client` | A client mount writes, reads, renames 1,000 files and deletes 250 of them. The connection breaks every 5 seconds, and every 6th upload loses its answer. A second client reads all. | No error. A block that was sent again has the same content. |
 | `upgrade` | Looks at both upgraded installs. | Versions are on for 8 days, the plan shows the size of the trash, old files are right, a Mac approved before the upgrade works on. |
 | `dumps` | The server's own backup job, every 15 seconds in place of 6 hours. | Five whole dumps on each install. |
-| `turn` | A client mounts the volume by hand, with its own backup job, which wants a turn every 2 seconds. | The server still writes five dumps on time. The client's mount saves and reads. |
+| `turn` | A client mounts the volume by hand, with its own backup job, which wants a turn every 2 seconds. The record of the last backup is dated a year ahead when the server starts. | The proxy removes that record. The server still writes five dumps on time. The client's mount saves and reads. |
 | `card` | Plants a false, cut, empty, future-dated and zero-filled dump. | Data safety shows none of them as ok. |
 | `blocks` | Writes other data over 100 blocks with the Mac's key (and over 20 blocks on the install that had no versions before), then follows `server/RESTORE.md`. | All found, all back, every file byte-exact. No restore without a time; a second one changes nothing. |
 | `expiry` | Writes versions with dates in the past and lets the store's own 8-day rule work. | The oldest version leaves first. Once the first content has left, a restore refuses and changes nothing. |
