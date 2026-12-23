@@ -541,7 +541,7 @@ def blocks_part(s):
     row(s.title + ": restore without --apply shows, and changes nothing", "%d of %d" % (count, count), count_put(p, "  would put back the content of ") if there() == before else "changed")
     p = tool("restore", "--before", first, "--apply")
     row("%s: blocks brought back" % s.title, "%d of %d" % (count, count), count_put(p, "  put back the content of "), p.stderr.decode()[-200:])
-    until(lambda: looked().get("overwritten") == 0, 60, every=1)
+    until(lambda: looked().get("status") == "done" and not looked().get("overwritten"), 60, every=1)
     row(s.title + ": the card after that", "0", str(looked().get("overwritten", 0)), warning().get("message", ""))
     row(s.title + ": files byte-exact afterwards", "%d of %d" % (len(files), len(files)), "%d of %d" % (fresh(), len(files)))
     before = there()

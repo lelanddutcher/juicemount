@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -16,6 +17,9 @@ import (
 // order: the worker, then the FUSE connection, then juicefs. The commands here
 // only write down what happens to them; test/trash-lab stops the real ones.
 func TestEntrypointEndsTheMountBeforeItself(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("entrypoint.sh runs in a Linux container and reads /proc")
+	}
 	const ended = "jmfarm TERM\numount -f /jfs\njuicefs TERM\n"
 	for _, c := range []struct {
 		name   string
