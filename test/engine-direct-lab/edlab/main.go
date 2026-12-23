@@ -65,6 +65,8 @@ type options struct {
 	again        bool
 	settle       time.Duration
 	then         string
+	change       string
+	rounds       int
 	env          []string // added to the server's environment
 }
 
@@ -82,6 +84,8 @@ var cases = map[string]caseFunc{
 	"freeze":   caseFreeze,
 	"linkdown": caseLinkDown,
 	"restart":  caseRestart,
+
+	"pinchange": casePinChange,
 }
 
 func main() {
@@ -143,6 +147,8 @@ func runCase(args []string) int {
 	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read")
 	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait")
+	fs.StringVar(&o.change, "change", "replace", "pinchange: what the teammate does: "+strings.Join(pinChanges, ", "))
+	fs.IntVar(&o.rounds, "rounds", 10, "pinchange: how many folders are pinned")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
 		o.env = append(o.env, v)
 		return nil

@@ -13,8 +13,9 @@
 #   run.sh down                   remove every container, network and volume
 #
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
-# restart (README.md says what each one checks). Results: ED_OUT (default
-# results/<time>, git-ignored): results.jsonl and each run's logs.
+# restart, and by itself pinchange (README.md says what each one checks).
+# Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
+# run's logs.
 #
 # ED_ARMS=direct (or fuse) runs one arm; ED_CASES="kill busy" some cases.
 # ED_BIN=DIR tests binaries built elsewhere (jm5, juicefs, jmapp). The servers,
@@ -216,5 +217,5 @@ case "$cmd" in
       docker rm -f -v "$P-$arm" >/dev/null 2>&1 || true
     done
     "$LAB" down ;;
-  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

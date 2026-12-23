@@ -82,6 +82,7 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `spool` | Copy 1.5 GiB with a write buffer of 1 GiB. | No error, equal SHA-256. |
 | `freeze` | Stop the helper with SIGSTOP while reading, saving and listing. | No call takes longer than 90 s. No accepted save is lost. |
 | `linkdown` | Drop every packet for 60 s during the same work. | The same. |
+| `pinchange` | Pin a folder of 20 files, 10 times. During each pin the teammate changes something beside them (`-change`). | All 20 get ready in every round, and every read gives the right bytes, at the end also with the link cut. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
 
 90 s is how long the server lets a read wait for a lost backend
@@ -102,6 +103,10 @@ Most cases take one to two minutes. `pins` takes up to four: the app makes its
 cache larger for a pinned set on a pass that runs once a minute. A case that
 fails can take longer, because it waits 60 s for uploads and 90 s for a call.
 
+`pinchange` is not part of `all` and `selfcheck`; run it with `case`. It asks for one
+change at a time: `./run.sh case pinchange lan fuse -change add`. With `folder`
+it passes when no file is ready under the old name.
+
 Flags after the arm change a case, for example
 `./run.sh case replace lan direct -settle 15s`:
 
@@ -114,6 +119,8 @@ Flags after the arm change a case, for example
 | `-settle D` | `replace`: wait before the first read, to see if the new bytes come at all. |
 | `-spool-gb N` | `spool`: the write buffer. With `3` the file fits, and the case must pass. |
 | `-hang-limit D` | The longest that one call may take. |
+| `-change WHAT` | `pinchange`: `replace` (the default), `add`, `rename` or `delete` one file, `storm` (small new files for 10 s), `folder` (rename the pinned folder), `none`, or `fresh` (no change, but the folder was filled a moment ago). |
+| `-rounds N` | `pinchange`: how many folders. |
 | `-env NAME=VALUE` | One more variable for the server. |
 | `-break` | Plant the fault of `selfcheck`. |
 
