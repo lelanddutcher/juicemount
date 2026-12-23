@@ -595,7 +595,7 @@ func (rc *RedisClient) readUntilListed(p string, end time.Time) {
 			}
 		}
 		err := rc.reconcileDir(at.Inode)
-		if err != nil && !errors.Is(err, errScanPublicationInvalidated) && !errors.Is(err, ErrMirrorConflict) {
+		if err != nil && !errors.Is(err, errScanPublicationInvalidated) && !errors.Is(err, ErrMirrorConflict) && !errors.Is(err, ErrBackendUnqualified) {
 			jmlog.Info("folder rename by another client: a file is not listed yet", "file", p, "error", err.Error())
 			rc.requeueDir(at.Inode)
 			return

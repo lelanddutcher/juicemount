@@ -472,6 +472,10 @@ func TestAFolderRenameDuringAWrite(t *testing.T) {
 			r.rc.lifecycleMu.Lock()
 			r.rc.publicationGeneration++
 			r.rc.lifecycleMu.Unlock()
+			if met == 5 { // and the connection is checked again
+				r.rc.SetBackendQualified(false)
+				time.AfterFunc(50*time.Millisecond, func() { r.rc.SetBackendQualified(true) })
+			}
 		}
 		return read(keys)
 	}
