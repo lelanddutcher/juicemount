@@ -197,6 +197,13 @@
   conflict copy. JuiceMount now asks the server itself, directly before it
   writes, and keeps both versions. While the server does not answer, the save
   waits. This also finds a change that kept the file's length and date.
+- An application that saves by way of a folder of its own (TextEdit and other
+  Apple programs) no longer leaves that folder behind for everyone. When the
+  upload began in the moment in which the application ended its save, the upload
+  made the folder `NAME.sb-...` again, empty, and nothing removed it.
+- Reading a file in the moment in which its upload ends gives the file. The
+  application could get "input/output error" or "no such file" for a file that
+  was there.
 
 ### Server
 
