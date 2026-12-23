@@ -137,10 +137,14 @@ func TestStaleQuery(t *testing.T) {
 	s.Pin("/new", 1, "/")
 	// Mark both as ready, but old's last_prefetched is now-stale
 	markTestPinReady(t, s, "/old")
-	time.Sleep(50 * time.Millisecond)
 	markTestPinReady(t, s, "/new")
+	// /old was prefetched two hours ago, so no pause decides the result.
+	if _, err := s.db.Exec(`UPDATE pinned_files SET last_prefetched=? WHERE path=?`,
+		time.Now().Add(-2*time.Hour).UnixMilli(), "/old"); err != nil {
+		t.Fatal(err)
+	}
 
-	stale, err := s.Stale(25*time.Millisecond, 10)
+	stale, err := s.Stale(time.Hour, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

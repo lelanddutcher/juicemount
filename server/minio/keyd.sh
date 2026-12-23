@@ -3,7 +3,7 @@
 #
 # Each approved Mac gets its own MinIO service account, named
 # mac-<12 hex>-<gen>, whose parent is the user jm-macs (canned policy
-# jm-client: Get/Put/List, no Delete). Revoking a Mac removes its service
+# jm-client: reads, writes blocks, no Delete). Revoking a Mac removes its service
 # account, so a revoked Mac's stored key stops working at MinIO.
 #
 # The Manager never holds a MinIO admin credential. It writes the keys it

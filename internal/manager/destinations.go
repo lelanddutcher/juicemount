@@ -30,7 +30,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,6 +37,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/ssh"
@@ -75,12 +76,13 @@ const maxDestinationNameLen = 64
 //   - file:   {"path": "/external/backups"} (must resolve inside a source
 //     root; the API stores the checked location under fileCheckedPathKey)
 //   - s3/b2:  {"endpoint", "bucket", "access_key", "secret_key", "region" (optional)}
+//     (b2: the S3 endpoint Backblaze shows for the bucket)
 //   - sftp:   {"host", "port", "user", "password" OR "private_key", "path" (optional),
 //     "host_key" (pinned server key in authorized_keys form; stored when
 //     the operator confirms the fingerprint Test Connection reports, see
 //     handleDestinationHostKey)}
 //   - webdav: {"endpoint", "user" (optional), "password" (optional)}
-//   - jfs:    {"meta_url", "volume" (optional, defaults to "jfs")}
+//   - jfs:    {"meta_url"} ("volume", from older builds, is not used)
 //
 // Validation of required keys per kind happens in validateConfig
 // before encryption; missing keys yield a 400 with the missing list.
@@ -572,6 +574,20 @@ func validateConfig(kind string, cfg map[string]string) error {
 	if kind == "file" && !filepath.IsAbs(strings.TrimSpace(cfg["path"])) {
 		return errors.New("file path must be absolute")
 	}
+	switch kind {
+	case "s3", "b2":
+		if _, _, err := s3SyncURI(cfg); err != nil {
+			return err
+		}
+	case "webdav":
+		if _, _, err := webdavSyncURI(cfg); err != nil {
+			return err
+		}
+	case "sftp":
+		if _, err := sftpFolder(cfg["path"]); err != nil {
+			return err
+		}
+	}
 	// sftp must have either password or private_key
 	if kind == "sftp" {
 		if cfg["password"] == "" && cfg["private_key"] == "" {
@@ -834,10 +850,8 @@ func (a *API) handleDestinationTest(w http.ResponseWriter, r *http.Request, name
 // credentials work without copying or mutating data:
 //
 //   - file:   os.Stat the checked path; verify directory + writable.
-//   - s3/b2:  HEAD <endpoint>/<bucket>. We use raw HTTP rather than an
-//     SDK to keep the dependency surface small; the response
-//     code distinguishes 200 (ok), 403 (auth), 404 (bucket not
-//     found), 0 (network).
+//   - s3/b2:  signed HEAD <endpoint>/<bucket>: 200 (ok), 403 (key or its
+//     permissions), 404 (bucket not found).
 //   - sftp:   SSH dial + handshake + close against the pinned host key.
 //     Does not open a session; the auth handshake is enough.
 //     Refuses when no key is pinned yet.
@@ -1053,6 +1067,11 @@ func testConnectionFile(cfg map[string]string) error {
 		return err
 	}
 	info, err := os.Stat(p)
+	// The first backup creates the folder: test the nearest one that exists.
+	for errors.Is(err, os.ErrNotExist) && filepath.Dir(p) != p {
+		p = filepath.Dir(p)
+		info, err = os.Stat(p)
+	}
 	if err != nil {
 		return fmt.Errorf("stat: %w", err)
 	}
@@ -1073,29 +1092,27 @@ func testConnectionFile(cfg map[string]string) error {
 	return nil
 }
 
+// testConnectionS3 asks for the bucket with a request signed by the
+// destination's key, so a pass means the server accepted the key.
 func testConnectionS3(ctx context.Context, cfg map[string]string) error {
-	endpoint := strings.TrimSpace(cfg["endpoint"])
-	bucket := strings.TrimSpace(cfg["bucket"])
-	if endpoint == "" || bucket == "" {
-		return errors.New("endpoint and bucket are required")
-	}
-	// Bare hosts (no scheme) default to https — the cautious choice for
-	// internet-facing S3-compatible providers. Operators who genuinely
-	// need plaintext HTTP pass the http:// scheme explicitly.
-	if !strings.Contains(endpoint, "://") {
-		endpoint = "https://" + endpoint
-	}
-	u, err := url.Parse(endpoint)
+	u, bucket, region, err := s3Endpoint(cfg)
 	if err != nil {
-		return fmt.Errorf("endpoint parse: %w", err)
+		return err
 	}
-	// HEAD https://<endpoint>/<bucket> — virtual-hosted vs path-style
-	// is moot for the liveness check; both surface ok/403/404. The
-	// 403 case is the common "credentials wrong" tell.
-	u.Path = strings.TrimRight(u.Path, "/") + "/" + bucket + "/"
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u.String(), nil)
+	if region == "" {
+		region = "us-east-1"
+		if p := strings.Split(strings.ToLower(u.Hostname()), "."); len(p) > 3 && p[0] == "s3" && strings.HasSuffix(u.Host, ".amazonaws.com") {
+			region = p[1]
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u.Scheme+"://"+u.Host+"/"+bucket, nil)
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return errors.New("endpoint is not a valid URL")
+	}
+	req.Header.Set("X-Amz-Content-Sha256", emptyPayloadSHA256)
+	creds := aws.Credentials{AccessKeyID: strings.TrimSpace(cfg["access_key"]), SecretAccessKey: strings.TrimSpace(cfg["secret_key"])}
+	if err := v4.NewSigner().SignHTTP(ctx, creds, req, emptyPayloadSHA256, "s3", region, time.Now()); err != nil {
+		return fmt.Errorf("sign request: %w", err)
 	}
 	// Custom client with a short timeout (we don't want a half-open
 	// TCP session to swallow the whole 10s handler budget).
@@ -1107,6 +1124,8 @@ func testConnectionS3(ctx context.Context, cfg map[string]string) error {
 			// system trust store, not toggle InsecureSkipVerify.
 			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 		},
+		// A signed request must not follow a redirect to another host.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1123,10 +1142,7 @@ func testConnectionS3(ctx context.Context, cfg map[string]string) error {
 	case http.StatusMovedPermanently, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 		return errors.New("redirect (check endpoint URL / region)")
 	default:
-		// HEAD against an unauthenticated S3 endpoint typically returns
-		// 401/403; we return the status verbatim so the operator can
-		// look it up if needed.
-		return fmt.Errorf("unexpected HTTP %d", resp.StatusCode)
+		return fmt.Errorf("unexpected HTTP %d (a wrong region gives 400)", resp.StatusCode)
 	}
 }
 
@@ -1359,18 +1375,20 @@ func testConnectionSFTP(ctx context.Context, cfg map[string]string) error {
 }
 
 func testConnectionWebDAV(ctx context.Context, cfg map[string]string) error {
-	endpoint := strings.TrimSpace(cfg["endpoint"])
-	if endpoint == "" {
-		return errors.New("endpoint is required")
+	u, err := parseEndpoint(cfg["endpoint"])
+	if err != nil {
+		return err
 	}
-	if !strings.Contains(endpoint, "://") {
-		endpoint = "https://" + endpoint
+	// With the trailing slash of a folder: without it a server answers with
+	// a redirect, which net/http follows as a GET.
+	if !strings.HasSuffix(u.Path, "/") {
+		u.Path += "/"
 	}
 	// PROPFIND with Depth:0 is the cheapest WebDAV liveness probe —
 	// asks for properties of the URI itself, no children.
-	req, err := http.NewRequestWithContext(ctx, "PROPFIND", endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, "PROPFIND", u.String(), nil)
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return errors.New("endpoint is not a valid URL")
 	}
 	req.Header.Set("Depth", "0")
 	if u := cfg["user"]; u != "" {
@@ -1445,9 +1463,8 @@ func testConnectionJFS(ctx context.Context, cfg map[string]string) error {
 //
 // CRITICAL: credentials go in env vars NEVER in the returned URI.
 // `ps aux` shows process command lines; secrets in argv would leak to
-// any local user. The migrator's RunSync already passes cmd.Env
-// (inheriting os.Environ) so the additional env vars here merge
-// cleanly with the existing environment.
+// any local user. destinations_uri.go lists the variables; RunSync takes
+// the environment apart and hands juicefs its part.
 //
 // preserveStructure passes through to matchSlash so src/dst agree on
 // the rsync trailing-slash convention (see sync.go).
@@ -1465,86 +1482,29 @@ func (d Destination) ToSyncURI(preserveStructure bool) (string, []string, error)
 		}
 		uri = "file://" + p
 	case "s3", "b2":
-		// juicefs sync accepts <scheme>://<access_key>:<secret_key>@<endpoint>/<bucket>
-		// but THAT puts creds on the command line — exactly what we
-		// must avoid. Instead we use the env-var form supported by
-		// most juicefs sync providers: ACCESS_KEY / SECRET_KEY for
-		// the source and DST_ACCESS_KEY / DST_SECRET_KEY for the
-		// destination. Callers pass the right env-var prefix via the
-		// envPrefix arg.
-		ep := strings.TrimRight(d.Config["endpoint"], "/")
-		bucket := d.Config["bucket"]
-		if ep == "" || bucket == "" {
-			return "", nil, errors.New("s3/b2: endpoint and bucket required")
-		}
-		// Strip the scheme — juicefs sync's "s3://" prefix carries
-		// the bucket+key path itself; the endpoint is configured via
-		// env vars (S3_ENDPOINT / B2_ENDPOINT) so we don't double-
-		// encode it in the URI.
-		scheme := d.Kind
-		uri = scheme + "://" + bucket
-		envPrefix := strings.ToUpper(scheme) + "_"
-		env = append(env,
-			"ACCESS_KEY="+d.Config["access_key"],
-			"SECRET_KEY="+d.Config["secret_key"],
-			envPrefix+"ENDPOINT="+ep,
-		)
-		if r := d.Config["region"]; r != "" {
-			env = append(env, envPrefix+"REGION="+r)
-		}
-	case "sftp":
-		// juicefs sync sftp form: sftp://<user>@<host>:<port>/<path>
-		// Password / key go via env vars (SFTP_PASSWORD / SFTP_KEY)
-		// to keep them off the command line.
-		user := d.Config["user"]
-		host := d.Config["host"]
-		port := d.Config["port"]
-		if port == "" {
-			port = "22"
-		}
-		path := d.Config["path"]
-		if user == "" || host == "" {
-			return "", nil, errors.New("sftp: user and host required")
-		}
-		uri = fmt.Sprintf("sftp://%s@%s:%s%s", user, host, port, path)
-		// juicefs sync accepts any host key unless SSH_KNOWN_HOSTS
-		// names a file, so hand it the pinned key.
-		knownHosts, err := sftpKnownHostsFile(d.Config)
-		if err != nil {
+		// Both speak the S3 protocol: a b2 destination holds the bucket's
+		// S3 endpoint. The rest of this switch is in destinations_uri.go.
+		var err error
+		if uri, env, err = s3SyncURI(d.Config); err != nil {
 			return "", nil, err
 		}
-		env = append(env, "SSH_KNOWN_HOSTS="+knownHosts)
-		if pw := d.Config["password"]; pw != "" {
-			env = append(env, "SFTP_PASSWORD="+pw)
-		}
-		if key := d.Config["private_key"]; key != "" {
-			env = append(env, "SFTP_PRIVATE_KEY="+key)
+	case "sftp":
+		var err error
+		if uri, env, err = sftpSyncURI(d.Config); err != nil {
+			return "", nil, err
 		}
 	case "webdav":
-		ep := strings.TrimRight(d.Config["endpoint"], "/")
-		if ep == "" {
-			return "", nil, errors.New("webdav: endpoint required")
-		}
-		uri = "webdav://" + strings.TrimPrefix(strings.TrimPrefix(ep, "https://"), "http://")
-		if u := d.Config["user"]; u != "" {
-			env = append(env, "WEBDAV_USER="+u)
-		}
-		if pw := d.Config["password"]; pw != "" {
-			env = append(env, "WEBDAV_PASSWORD="+pw)
+		var err error
+		if uri, env, err = webdavSyncURI(d.Config); err != nil {
+			return "", nil, err
 		}
 	case "jfs":
-		meta := d.Config["meta_url"]
-		vol := d.Config["volume"]
+		meta := strings.TrimSpace(d.Config["meta_url"])
 		if meta == "" {
 			return "", nil, errors.New("jfs: meta_url required")
 		}
-		if vol == "" {
-			vol = "jfs"
-		}
-		uri = "jfs://" + vol + "/"
-		// juicefs sync's URL-alias convention: env var named after the
-		// volume holds the metaURL.
-		env = append(env, vol+"="+meta)
+		uri = "jfs://" + destVolumeAlias
+		env = append(env, destVolumeAlias+"="+meta)
 	default:
 		return "", nil, fmt.Errorf("unknown kind %q", d.Kind)
 	}
@@ -1566,6 +1526,11 @@ func (d Destination) ToSyncURIWithSub(sub string, preserveStructure bool) (strin
 		uri, env, err := d.ToSyncURI(preserveStructure)
 		if err != nil {
 			return "", nil, err
+		}
+		if d.Kind != "sftp" {
+			sub = escapeURIPath(sub)
+		} else if strings.ContainsAny(sub, ":@") {
+			return "", nil, errors.New("sftp: a destination sub-path must not hold : or @")
 		}
 		return appendDestPath(uri, sub, preserveStructure), env, nil
 	}

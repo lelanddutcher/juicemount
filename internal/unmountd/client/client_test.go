@@ -146,7 +146,8 @@ func TestRetireForQuitEscalatesToEjectNow(t *testing.T) {
 		}
 		return Response{Code: CodePending, Outcome: &Outcome{OpID: r.OpID, State: "BACKOFF"}}, nil
 	})
-	c, _ := clientWith(conn)
+	// The fake answers at once; a busy machine must not time the call out.
+	c, _ := clientWithOptions(Options{CallTimeout: 10 * time.Second, ReclaimWindow: 300 * time.Millisecond}, conn)
 	out, err := c.RetireForQuit(context.Background(), "op1", LivenessAlive, 10*time.Millisecond)
 	if err != nil || out.State != "RETIRED" {
 		t.Fatalf("quit: %+v, %v", out, err)

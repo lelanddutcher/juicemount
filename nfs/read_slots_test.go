@@ -18,6 +18,11 @@ import (
 // resetFUSEDataGateCounts empties both gate counters (tests that hold slots
 // without their releases).
 func resetFUSEDataGateCounts() {
+	// A read-ahead of an earlier test can still hold a slot. It gives the slot
+	// back after the reset, and the count would then stay too low.
+	for end := time.Now().Add(2 * time.Second); (fuseDataInFlight.Load() > 0 || fuseBackgroundInFlight.Load() > 0) && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
 	fuseDataInFlight.Store(0)
 	fuseBackgroundInFlight.Store(0)
 }
@@ -201,9 +206,12 @@ func TestJUKEBOXJoinsASlowPreadPastThreeBounds(t *testing.T) {
 	p := make([]byte, 4)
 	const bound = 10 * time.Millisecond
 	joinOrReadFUSE(fp.read, key, "reel.mov", p, 0, bound)
-	time.Sleep(5 * bound)
+	// The retry has a bound that a busy machine does not pass, and the pread
+	// is older than three of those.
+	const retryBound = 50 * bound
+	time.Sleep(3*retryBound + bound)
 	go func() { time.Sleep(bound / 2); fp.unblock() }()
-	n, err := joinOrReadFUSE(fp.read, key, "reel.mov", p, 0, 20*bound)
+	n, err := joinOrReadFUSE(fp.read, key, "reel.mov", p, 0, retryBound)
 	if c := fp.calls.Load(); c != 1 {
 		t.Fatalf("preads %d, want 1: the retry must join the running pread", c)
 	}

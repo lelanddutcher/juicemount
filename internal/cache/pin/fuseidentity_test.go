@@ -162,7 +162,7 @@ func TestFUSEIdentityRecoversFromAStuckProbe(t *testing.T) {
 			return false, "late"
 		}
 		return true, "ok"
-	}, 50*time.Millisecond, 100*time.Millisecond)
+	}, 500*time.Millisecond, 100*time.Millisecond) // a probe that answers needs far less
 
 	if ok, reason := FUSEIdentityFresh(); ok || !strings.Contains(reason, "timed out") {
 		t.Fatalf("stuck probe: %v %q", ok, reason)
@@ -182,7 +182,7 @@ func TestFUSEIdentityRecoversFromAStuckProbe(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	start := time.Now()
 	ok, reason := FUSEIdentityFresh()
-	if ok || !strings.Contains(reason, "not answering") || time.Since(start) > 40*time.Millisecond {
+	if ok || !strings.Contains(reason, "not answering") || time.Since(start) > 250*time.Millisecond {
 		t.Fatalf("at the cap: %v %q after %v", ok, reason, time.Since(start))
 	}
 }

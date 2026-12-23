@@ -143,6 +143,7 @@ and are not affected.
 | `<data>/redis` | JuiceFS metadata (Redis AOF/RDB) | |
 | `<data>/cache` | JuiceFS chunk cache | |
 | `<data>/manager-state`, `respproxy`, `objkeys`, `headscale`, `juicefarm-state` | Manager state, proxy principals, per-Mac key exchange, Link state, farm index | |
+| `<data>/backups` | Folder for backups to a "file" destination, at `/backups` in the Manager. It is on the same disks as the data: set `JM_BACKUP_DIR` in `.env` to an existing folder on other disks, or back up to S3, B2, SFTP or WebDAV | |
 | `<data>/import` | Empty, mounted read-only in the Manager at `/sources/import` | |
 
 **Back up `<data>/compose/.env` with the data.** Without it the data cannot
@@ -246,6 +247,13 @@ sudo bash server/scripts/juicemount-setup.sh --upgrade [--release vX.Y.Z]
   `COMPOSE_PROFILES`, `redis.acl`, and `redis.conf` untouched, and automatically
   rolls back compose configuration and image digests (not volume data or Redis
   metadata) if startup or the Manager health check fails.
+- **Versions of stored blocks:** If `.env` has no `JM_OBJ_VERSIONING` line, the upgrade
+  turns bucket versions on and shows the cost in the plan before it asks. Deleted data then
+  keeps its space for 8 more days. To keep them off, add `JM_OBJ_VERSIONING=off` to `.env`
+  first ([COMPOSE-ROLLOUT.md](COMPOSE-ROLLOUT.md#bucket-versioning)). If the upgrade fails and
+  rolls back by itself, versions can be on in the bucket already while `.env` has no line for
+  them. They stay on; the 8-day rule works. The next upgrade asks again. To stop them, run
+  `mc version suspend` (same page, "Rollback").
 - **Recovery & re-runs:** After a successful upgrade or clean rollback,
   re-running `--upgrade` is safe. If rollback itself fails, restore manually
   from the printed `<data>/compose/.upgrade-snap.*` directory before re-running

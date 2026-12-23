@@ -24,6 +24,7 @@ func startBirthRig(t *testing.T) *replacementRig {
 	r.tp.stageBirth.Store(true)
 	format := meta.Format{Name: "birth-fixture", UUID: "12345678-1234-1234-1234-123456789abc", BlockSize: 4096}
 	raw, _ := json.Marshal(format)
+	knownVolume(t, r.db)
 	for key, value := range map[string]interface{}{"setting": raw, "nextinode": 1000} {
 		if err := r.db.Set(context.Background(), key, value, 0).Err(); err != nil {
 			t.Fatal(err)

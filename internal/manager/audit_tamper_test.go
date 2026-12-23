@@ -17,6 +17,28 @@ import (
 
 func quietLog(string, ...any) {}
 
+// auditLogHasGap reports whether the log at dir holds a gap record.
+func auditLogHasGap(t *testing.T, dir string) bool {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			var r auditlog.Record
+			if json.Unmarshal([]byte(line), &r) == nil && r.Type == auditlog.TypeGap && r.Dropped > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // TestAuditWatchReportsARemovedDirectory: the audit directory is removed
 // while the proxy runs. Once the Manager has anchored the log, a missing
 // directory is a removed log (it read as "logging off" and the status
@@ -37,7 +59,7 @@ func TestAuditWatchReportsARemovedDirectory(t *testing.T) {
 	if err := w.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
+	waitAuditHealth(t, dir, 10)
 	aw := newAuditWatch(dir, filepath.Join(base, "audit-anchors.json"))
 	aw.tick()
 	if len(aw.st.Anchors) == 0 {
@@ -53,8 +75,10 @@ func TestAuditWatchReportsARemovedDirectory(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	aw.tick()
 	st := aw.status(true)
-	if syncErr == nil {
-		t.Errorf("the writer kept writing into the removed directory: sync %v, healthy %v", syncErr, w.Healthy())
+	// The writer either refuses the records, or it has already started a new
+	// log before Sync asked. The new log must then say that records were lost.
+	if syncErr == nil && !auditLogHasGap(t, dir) {
+		t.Errorf("the writer kept writing into the removed directory: healthy %v, and no gap record at the path", w.Healthy())
 	}
 	if st.ChainOK || st.Problem == "" {
 		t.Errorf("status after the directory was removed: chain_ok=%v healthy=%v problem=%q", st.ChainOK, st.Healthy, st.Problem)
@@ -97,7 +121,7 @@ func TestAuditWatchJudgesRetention(t *testing.T) {
 			w.Append(&auditlog.Record{Type: auditlog.TypeIntent, Principal: "mac-x", Action: "remove", Detail: "evidence"})
 			if i%40 == 39 {
 				w.Sync()
-				time.Sleep(30 * time.Millisecond) // the health file's durable seq
+				waitAuditHealth(t, dir, uint64(i+1))
 				aw.tick()
 			}
 		}
@@ -150,7 +174,7 @@ func TestAuditWatchJudgesRetention(t *testing.T) {
 			w.Append(&auditlog.Record{Type: auditlog.TypeIntent, Principal: "mac-x", Action: "remove", Detail: "evidence"})
 			w.Sync()
 			if i%40 == 39 {
-				time.Sleep(30 * time.Millisecond)
+				waitAuditHealth(t, dir, uint64(i+1))
 				aw.tick()
 			}
 		}
@@ -185,5 +209,20 @@ func TestAuditStatusExplainsAStuckLog(t *testing.T) {
 	st := newAuditWatch(dir, filepath.Join(base, "a.json")).status(true)
 	if !st.WritesRefused || !strings.Contains(st.Problem, "nothing more to remove") {
 		t.Fatalf("status of a stuck log: %+v", st)
+	}
+}
+
+// waitAuditHealth waits until the health file states that record seq is on
+// disk: the writer refreshes it in its own goroutine.
+func waitAuditHealth(t *testing.T, dir string, seq uint64) {
+	t.Helper()
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+		h, err := auditlog.ReadHealth(dir + ".health")
+		if err == nil && h.Durable >= seq {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("health file at %d, %v; want %d", h.Durable, err, seq)
+		}
 	}
 }

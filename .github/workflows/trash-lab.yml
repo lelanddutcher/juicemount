@@ -1,0 +1,61 @@
+name: trash-lab
+
+# The trash lab (test/trash-lab): list, restore and empty the trash on the
+# real compose stack, where the Manager has no mount; kill the Manager in the
+# middle; 100,000 entries; 1,000 farm jobs. It fails when any check is wrong.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'test/trash-lab/**'
+      - 'internal/voltrash/**'
+      - 'internal/manager/trash*.go'
+      - 'internal/derivatives/writeat.go'
+      - 'internal/derivatives/notrash*.go'
+      - 'internal/respproxy/decide.go'
+      - 'internal/respproxy/guard.go'
+      - 'internal/respproxy/server_rules.go'
+      - 'internal/respproxy/sidepool.go'
+      - 'internal/respproxy/txnunit.go'
+      - 'cmd/juicemount-manager/main.go'
+      - 'server/docker-compose.yml'
+      - 'server/redis.*'
+      - 'server/juicefarm/entrypoint.sh'
+      - 'server/juicemount-manager/Dockerfile'
+      - 'third_party/juicefs/pkg/meta/base.go'
+      - 'third_party/juicefs/pkg/meta/redis.go'
+      - '.github/workflows/trash-lab.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trash-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        parts: ['kinds,both,kill,enforce', 'see', 'farm', 'many']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The kernel's NFS client is available
+        # The app's server is mounted with it, as the Mac mounts it.
+        if: contains(matrix.parts, 'see')
+        run: |
+          sudo modprobe nfsv3 || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe nfsv3; }
+      - name: Trash without a mount (${{ matrix.parts }})
+        run: |
+          set -o pipefail
+          test/trash-lab/lab.py --only '${{ matrix.parts }}' | tee trash-lab.txt
+      - name: Table
+        if: always()
+        run: '{ echo "\`\`\`"; cat trash-lab.txt; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"'

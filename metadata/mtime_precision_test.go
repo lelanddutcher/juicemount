@@ -131,7 +131,7 @@ func TestMirrorNanosecondAllInsertAndReadPaths(t *testing.T) {
 	for _, method := range []string{"insert", "bulk-incremental", "bulk-rebuild", "absent-incremental", "absent-rebuild"} {
 		t.Run(method, func(t *testing.T) {
 			s := newTestStore(t)
-			e := MakeEntry("._precise", false, 4, time.Unix(1779992968, 504304000), 42)
+			e := MakeEntry("precise.mov", false, 4, time.Unix(1779992968, 504304000), 42)
 			e.MtimeNsecKnown = true
 			old := FTSFullRebuildThreshold
 			if strings.HasSuffix(method, "rebuild") {

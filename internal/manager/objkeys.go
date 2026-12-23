@@ -4,7 +4,7 @@ package manager
 //
 // With JM_OBJ_PER_MAC=1 every approved Mac gets its own MinIO service
 // account, mac-<12 hex>-<gen>, under the parent user jm-macs (canned policy
-// jm-client: Get/Put/List, no Delete). Revoking the Mac removes it, so a
+// jm-client: reads, writes blocks, no Delete). Revoking the Mac removes it, so a
 // revoked Mac's stored key stops working at MinIO, not only at Redis.
 //
 // The Manager holds no MinIO admin credential. It talks to the minio-keyd

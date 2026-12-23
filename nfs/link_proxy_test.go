@@ -396,11 +396,12 @@ func TestObjectProxyRefreshesDeadlineOnProgress(t *testing.T) {
 		defer conn.Close()
 		for _, b := range []byte("alive") {
 			_, _ = conn.Write([]byte{b})
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(300 * time.Millisecond)
 		}
 	}()
 
-	p, err := newTCPProxyWithIdleTimeout(backend.Addr().String(), (&net.Dialer{}).DialContext, 50*time.Millisecond)
+	// 1.5s of replies in all, past the timeout; 700ms of slack between two.
+	p, err := newTCPProxyWithIdleTimeout(backend.Addr().String(), (&net.Dialer{}).DialContext, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +522,8 @@ func TestRedisResponseWatchdogDisarmsAfterReply(t *testing.T) {
 		_, _ = io.Copy(conn, conn)
 	}()
 
-	p, err := newTCPProxyWithTimeouts(backend.Addr().String(), (&net.Dialer{}).DialContext, 0, 75*time.Millisecond)
+	const stall = 300 * time.Millisecond // far longer than one echo
+	p, err := newTCPProxyWithTimeouts(backend.Addr().String(), (&net.Dialer{}).DialContext, 0, stall)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,12 +538,12 @@ func TestRedisResponseWatchdogDisarmsAfterReply(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := make([]byte, len("+PONG\r\n"))
-		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		if _, err := io.ReadFull(conn, got); err != nil || string(got) != "+PONG\r\n" {
 			t.Fatalf("reply %d = %q, %v", i, got, err)
 		}
 		// A completed response disarms the watchdog until the next request.
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(2 * stall)
 	}
 }
 

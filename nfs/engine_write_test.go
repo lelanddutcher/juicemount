@@ -999,6 +999,10 @@ func TestFUSEEngineSetAttrNeverFollowsASwappedPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	other := writeEngineFile(t, f.root, "impostor", []byte("impostor")) // another regular file, made before f is removed: no inode reuse
+	if other == pre.Ino {
+		t.Fatal("same inode")
+	}
 	if err := os.Remove(full); err != nil {
 		t.Fatal(err)
 	}
@@ -1009,10 +1013,6 @@ func TestFUSEEngineSetAttrNeverFollowsASwappedPath(t *testing.T) {
 		if err := applySetAttr(full, pre, r); err == nil {
 			t.Fatalf("%+v through a swapped-in symlink succeeded", r)
 		}
-	}
-	other := writeEngineFile(t, f.root, "impostor", []byte("impostor")) // another regular file, made first: no inode reuse
-	if other == pre.Ino {
-		t.Fatal("same inode")
 	}
 	if err := os.Rename(filepath.Join(f.root, "impostor"), full); err != nil {
 		t.Fatal(err)

@@ -833,6 +833,62 @@ func newPollToken() (token, sha string, err error) {
 	return token, sha256Hex(token), nil
 }
 
+// checkStoreNotLost tells a new install from one whose state folder is empty
+// or not mounted. Only this Manager puts Macs and people in the proxy's list,
+// and only after it saved them in its store: a list that has some, beside a
+// missing store, means that the store was lost. Going on would write a list
+// without them, and lock out every Mac.
+func checkStoreNotLost(statePath, proxyDir string) error {
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) || proxyDir == "" {
+		return nil // present, or NewPrincipalStore reports why it cannot be read
+	}
+	path := filepath.Join(proxyDir, proxyPrincipalsName)
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var f proxyPrincipalsFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return fmt.Errorf("existing %s is not valid JSON: %w", path, err)
+	}
+	macs := 0
+	for _, e := range f.Principals {
+		if e.Kind == "mac" {
+			macs++
+		}
+	}
+	if macs == 0 && len(f.People) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s is missing, but the proxy's list %s holds %d Mac(s) and %d person(s): the Manager's state folder %s is empty or not mounted. "+
+		"With the default docker-compose.yml these are, on the NAS, <data>/manager-state and <data>/respproxy/%s, where <data> is your JuiceMount data folder. "+
+		"Nothing was changed, and the Macs keep working. Mount the folder or put it back from your backup, then start the Manager again. "+
+		"To start over without these Macs, move the proxy's list away and restart the proxy and the Manager",
+		statePath, path, macs, len(f.People), filepath.Dir(statePath), proxyPrincipalsName)
+}
+
+// principalsStatePath is where the enrollment store lives ("" = nowhere).
+func principalsStatePath(stateFile string) string {
+	if p := strings.TrimSpace(os.Getenv("JM_PRINCIPALS_STATE")); p != "" || stateFile == "" {
+		return p
+	}
+	return filepath.Join(filepath.Dir(stateFile), "principals-store.json")
+}
+
+// CheckStateFolder returns an error when the Manager must not start because
+// its state folder was lost. Call it before Register: a Manager that runs on
+// without its state would also run without its schedules and destinations.
+func CheckStateFolder(cfg Config) error {
+	path := principalsStatePath(cfg.StateFile)
+	if path == "" {
+		return nil
+	}
+	return checkStoreNotLost(path, strings.TrimSpace(os.Getenv("JM_RESPPROXY_DIR")))
+}
+
 // NewPrincipalStore loads the store and reconciles the proxy file with it.
 func NewPrincipalStore(opts PrincipalStoreOptions) (*PrincipalStore, error) {
 	if opts.StatePath == "" {
@@ -886,6 +942,9 @@ func NewPrincipalStore(opts PrincipalStoreOptions) (*PrincipalStore, error) {
 		s.sharedHolders, s.sharedTracking = f.SharedKeyHolders, f.SharedKeyTracking
 		s.loadAgentTokens(f.AgentTokens)
 	case errors.Is(err, os.ErrNotExist):
+		if err := checkStoreNotLost(opts.StatePath, opts.ProxyDir); err != nil {
+			return nil, err
+		}
 	default:
 		return nil, err
 	}
@@ -2615,10 +2674,7 @@ func (p *principalsAPI) handleAutoApprove(w http.ResponseWriter, r *http.Request
 //	JM_META_BG_PASSWORD      `bg` principal: gc, compact, fsck
 //	JM_META_ADMIN_PASSWORD   `admin` principal: lease break, mode switch, juicefs config writes
 func (a *API) registerH8B(mux routeMux, prefix string, cfg Config) {
-	statePath := strings.TrimSpace(os.Getenv("JM_PRINCIPALS_STATE"))
-	if statePath == "" && cfg.StateFile != "" {
-		statePath = filepath.Join(filepath.Dir(cfg.StateFile), "principals-store.json")
-	}
+	statePath := principalsStatePath(cfg.StateFile)
 	pa := &principalsAPI{}
 	if statePath != "" {
 		perMac := parsePerMacFlag(os.Getenv("JM_OBJ_PER_MAC"))

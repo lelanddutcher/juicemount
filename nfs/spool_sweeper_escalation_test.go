@@ -34,7 +34,8 @@ func spoolRefcountForTest(e *SpoolEntry) int {
 // silently forever.
 func TestSweeperEscalatesQuiescentLeakedHandle(t *testing.T) {
 	s := newTestSpoolStore(t, 0)
-	s.SetStuckEscalationWindow(40 * time.Millisecond)
+	const window = time.Second // far longer than the write and the first sweep
+	s.SetStuckEscalationWindow(window)
 
 	e, err := s.OpenWrite("/leak.bin")
 	if err != nil {
@@ -76,7 +77,9 @@ func TestSweeperEscalatesQuiescentLeakedHandle(t *testing.T) {
 // advancing. The escalation must NEVER fire on such an entry.
 func TestSweeperEscalationSparesActiveSlowWriter(t *testing.T) {
 	s := newTestSpoolStore(t, 0)
-	s.SetStuckEscalationWindow(60 * time.Millisecond)
+	// Far longer than the 20ms between writes: a slow write must not look quiet.
+	const window = time.Second
+	s.SetStuckEscalationWindow(window)
 
 	e, err := s.OpenWrite("/slow.bin")
 	if err != nil {
@@ -84,10 +87,10 @@ func TestSweeperEscalationSparesActiveSlowWriter(t *testing.T) {
 	}
 
 	// Simulate a slow-but-alive writer: a write every 20ms, sweeping after
-	// each. Total elapsed exceeds the 60ms window several times over, but
-	// the entry is never QUIESCENT for the full window.
+	// each. Total elapsed exceeds the window, but the entry is never
+	// QUIESCENT for the full window.
 	buf := []byte("chunk")
-	for i := 0; i < 10; i++ {
+	for i, start := 0, time.Now(); time.Since(start) < window+window/2; i++ {
 		if _, err := e.WriteAt(buf, int64(i*len(buf))); err != nil {
 			t.Fatalf("write %d: %v", i, err)
 		}

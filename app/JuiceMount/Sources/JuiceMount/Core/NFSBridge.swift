@@ -74,9 +74,9 @@ public enum NFSBridge {
         public var objectAccessKey: String = ""
         public var objectSecretKey: String = ""
         /// Engine-direct switch (`JM_ENGINE`). nil = today's behaviour; the
-        /// key is then absent from the JSON. "shadow" runs an idle,
-        /// read-only engine helper beside the FUSE path (step 1). Hidden:
-        /// `defaults write com.juicemount.app engineLevel -string shadow`.
+        /// key is then absent from the JSON. "direct" serves without a macFUSE
+        /// mount; "shadow" runs an idle helper beside it. Hidden:
+        /// `defaults write com.juicemount.app engineLevel -string direct`.
         public var engineLevel: String? = nil
 
         enum CodingKeys: String, CodingKey {

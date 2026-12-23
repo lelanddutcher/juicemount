@@ -10,6 +10,10 @@
 
 **[juicemount.com](https://juicemount.com)** · [Install](#quick-start) · [Set up with an AI agent](#let-an-ai-agent-set-it-up-for-you) · [0.5 release notes](docs/release-0.5.md) · [Docs map](#documentation-map) · [FAQ](#faq)
 
+[![Demo: JuiceMount starts from the menu bar, its volume appears in Finder, a clip opens and plays, and the menu shows uploads finishing](assets/readme/demo.webp)](https://juicemount.com)
+
+<sub>Real JuiceMount 0.5.2 windows with sample files and numbers. Starting and uploading are shown faster than they run.</sub>
+
 **Browse and edit media from a self-hosted JuiceFS volume in Finder.** JuiceMount presents a local NFS volume backed by a local metadata database, SSD cache, write spool, and a bundled JuiceFS client. Reads fetch missing file ranges from your server. Performance depends on the project, cache state, and network.
 
 > An open-source, self-hosted macOS client for media stored in JuiceFS.
@@ -208,7 +212,7 @@ Stating this up front saves everyone time:
 - **Not a review platform.** No browser viewer, comments, or approvals. Frame.io and friends own that lane and pair fine with this.
 - **Not AI media search.** Filename search uses the local index; content-aware search is on the roadmap.
 - **Not multi-OS.** macOS only today. The server side runs anywhere Docker does.
-- **Not a backup.** It's primary storage with a cache. Run real backups of the MinIO bucket and Redis. The Manager has backup-scheduling tooling, but the 3-2-1 discipline is yours.
+- **Not a backup.** It's primary storage with a cache. The Manager can copy your files to S3, B2, SFTP, WebDAV, a folder or a second JuiceFS volume on a schedule, and [server/RESTORE.md](server/RESTORE.md) tells you how to get them back, but the 3-2-1 discipline is yours.
 - **Not zero-ops.** A failed disk on your NAS is your failed disk. That's the deal that makes it free.
 
 ---
