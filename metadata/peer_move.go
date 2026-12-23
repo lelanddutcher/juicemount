@@ -20,13 +20,16 @@ import (
 // loop and foreground operations run between two chunks, so a folder of any
 // size never holds them for longer than one chunk.
 //
-//   - The folder's own row moves first. A folder read (reconcileDir) must not
+//   - The move is announced first, before the folder has its new name here, so
+//     that no request finds the folder without its files.
+//   - The folder's own row moves next. A folder read (reconcileDir) must not
 //     find the old name still listed and prune the rows that have not moved.
 //   - While a move runs, a feed event that names a path in either tree waits
 //     behind it, in arrival order (folderMoves). Applied early, a delete would
 //     miss its row and the move would bring the row back.
 //   - A request below either name waits for the move (AwaitSubtreeMove), and
-//     is told to come back when it takes long. It never sees half a folder.
+//     is told to come back when it takes long. It never sees half a folder. A
+//     request for one file waits only until that file's own row has moved.
 //   - Rows of local uploads stay at the old path: the drain writes them
 //     there, and recreates the folder on the volume. Their folders stay too,
 //     until the local work is done (saved_names.go).
@@ -39,9 +42,6 @@ const (
 	// moveSyncRows is how many rows may move on the caller's goroutine. An
 	// ordinary folder moves whole within it.
 	moveSyncRows = 1000
-	// moveWaiterMax bounds the requests that wait for moves at one time, a
-	// quarter of the server's read slots. The next one is told to come back.
-	moveWaiterMax = 32
 	// recentMoveTTL bounds how late an event that still names the old path is
 	// recognized (redirectLateEvent).
 	recentMoveTTL = time.Minute
@@ -50,6 +50,25 @@ const (
 	// remaining ones are dropped and a full SCAN is owed instead.
 	deferredEventMax = 50000
 )
+
+// WaitKind says which of the server's slots a request holds while it waits.
+type WaitKind int
+
+const (
+	WaitName   WaitKind = iota // looks at names and attributes
+	WaitRead                   // READ
+	WaitWrite                  // WRITE
+	WaitChange                 // any other change
+	waitKinds
+)
+
+// moveWaiterMax bounds the requests of a kind that wait for moves at one time:
+// a quarter of the slots the server has for the kind (internal/nfs/server.go).
+// The next one is told to come back, so that the others get through.
+var moveWaiterMax = [waitKinds]int32{32, 32, 24, 8}
+
+// movedFilePoll is how often a request for one file looks for its row.
+const movedFilePoll = 50 * time.Millisecond
 
 // subtreeMove is one folder rename being applied to the mirror.
 type subtreeMove struct {
@@ -81,15 +100,24 @@ func pathWithin(p, dir string) bool {
 func pathsOverlap(a, b string) bool { return pathWithin(a, b) || pathWithin(b, a) }
 
 // AwaitSubtreeMove waits while folder renames that cover p are being applied or
-// wait their turn. waited: p may name another file now, and the caller resolves
-// it again. settled is false when a rename is still not whole after bound, or
-// too many requests wait already.
-func (s *Store) AwaitSubtreeMove(p string, bound time.Duration) (waited, settled bool) {
+// wait their turn. file is the inode of the one file the request is for, which
+// can go on once its row is under the new name, or 0. waited: p may name another
+// file now, and the caller resolves it again. settled is false when a rename is
+// still not whole after bound, or too many requests of the kind wait already.
+func (s *Store) AwaitSubtreeMove(p string, file uint64, kind WaitKind, bound time.Duration) (waited, settled bool) {
 	var t *time.Timer
+	var poll <-chan time.Time
 	for {
+		if waited && file != 0 {
+			if e := s.LookupByInode(file); e != nil {
+				p = e.Path
+			}
+		}
 		var m *subtreeMove
 		if moves := s.subtreeMoves.Load(); moves != nil {
-			if i := slices.IndexFunc(*moves, func(m *subtreeMove) bool { return m.covers(p) }); i >= 0 {
+			if i := slices.IndexFunc(*moves, func(m *subtreeMove) bool {
+				return m.covers(p) && (file == 0 || !pathWithin(p, m.new))
+			}); i >= 0 {
 				m = (*moves)[i]
 			}
 		}
@@ -98,15 +126,21 @@ func (s *Store) AwaitSubtreeMove(p string, bound time.Duration) (waited, settled
 		}
 		if !waited {
 			waited = true
-			defer s.moveWaiters.Add(-1)
-			if s.moveWaiters.Add(1) > moveWaiterMax {
+			defer s.moveWaiters[kind].Add(-1)
+			if s.moveWaiters[kind].Add(1) > moveWaiterMax[kind] {
 				return waited, false
 			}
 			t = time.NewTimer(bound)
 			defer t.Stop()
+			if file != 0 {
+				tick := time.NewTicker(movedFilePoll)
+				defer tick.Stop()
+				poll = tick.C
+			}
 		}
 		select {
 		case <-m.done:
+		case <-poll:
 		case <-t.C:
 			return waited, false
 		}
@@ -532,19 +566,29 @@ func (rc *RedisClient) oweFullScan() {
 	rc.TriggerSync()
 }
 
-// startFolderMoveLocked applies the rename old -> new to the rows below it.
-// The folder's own row is at new already. The caller holds lifecycleMu and
+// announceFolderMoveLocked makes requests wait for the rename old -> new. It
+// comes before the folder's own row is put at new. The caller holds lifecycleMu
+// and replacementObservationMu, and starts or ends the move. nil: no such move.
+func (rc *RedisClient) announceFolderMoveLocked(old, new string, reread uint64) *subtreeMove {
+	if old == new || pathsOverlap(old, new) {
+		return nil
+	}
+	m := &subtreeMove{old: old, new: new, reread: reread, passes: 1,
+		kept: make(map[string]struct{}), started: time.Now(), done: make(chan struct{})}
+	rc.store.announceMove(m)
+	return m
+}
+
+// startFolderMoveLocked applies an announced move to the rows below the folder,
+// whose own row is at the new path already. The caller holds lifecycleMu and
 // replacementObservationMu. What the sync budget does not finish continues on
 // a worker; front puts it before the events already waiting.
-func (rc *RedisClient) startFolderMoveLocked(old, new string, reread uint64, front bool) {
-	if old == new || pathsOverlap(old, new) {
+func (rc *RedisClient) startFolderMoveLocked(m *subtreeMove, front bool) {
+	if m == nil {
 		return
 	}
 	f := &rc.folderMoves
-	now := time.Now()
-	m := &subtreeMove{old: old, new: new, reread: reread, passes: 1,
-		kept: make(map[string]struct{}), started: now, done: make(chan struct{})}
-	rc.store.announceMove(m)
+	old, new, now := m.old, m.new, time.Now()
 	f.mu.Lock()
 	if len(f.recent) >= recentMoveMax {
 		f.recent = f.recent[1:]

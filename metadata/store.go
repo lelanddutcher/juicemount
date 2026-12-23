@@ -317,7 +317,7 @@ type Store struct {
 	// The folder renames being applied for other clients, the requests that
 	// wait for them, and the hook fired after each (peer_move.go).
 	subtreeMoves       atomic.Pointer[[]*subtreeMove]
-	moveWaiters        atomic.Int32
+	moveWaiters        [waitKinds]atomic.Int32
 	movesMu            sync.Mutex
 	movesEnded         []endedMove
 	moveCount          uint64

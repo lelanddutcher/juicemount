@@ -2108,6 +2108,12 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		// scan-filtered namespace (delete-to-trash). A rename OUT of .trash
 		// (restore) has a non-filtered destination and is mirrored normally.
 		filtered := scanFilteredPath(evt.Path)
+		// Requests wait from here on: the folder gets its new name before its
+		// files do.
+		var move *subtreeMove
+		if verdict == renameApply && dropOld {
+			move = rc.announceFolderMoveLocked(evt.OldPath, evt.Path, evt.Inode)
+		}
 		// The new row lands before the old one goes: a handle of the file
 		// resolves at every moment in between.
 		applied, err := false, error(nil)
@@ -2152,7 +2158,7 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 			}
 		}
 		if verdict == renameApply && dropOld {
-			rc.startFolderMoveLocked(evt.OldPath, evt.Path, evt.Inode, held)
+			rc.startFolderMoveLocked(move, held)
 		} else if unknown {
 			rc.requeueDir(evt.Inode) // its contents were never listed here
 		}

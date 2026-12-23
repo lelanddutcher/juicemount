@@ -8,11 +8,14 @@
   files had 0 bytes, until the next full read of the volume. Now all rows
   below the folder move with it, in small steps, so a folder of 10,000 files
   does not hold up other changes. Files this Mac is still uploading into the
-  old folder stay reachable there. A save that waits for its upload keeps its
-  own name, size and open file, and the version it replaces is listed under the
-  new name. No empty folder stays under the old name.
-- A Mac that lists a very large folder while a teammate's rename of it is still
-  being applied waits for it. It used to get a part of the files.
+  old folder stay reachable there. A save that waits for its upload, or whose
+  upload failed, keeps its own name, size and open file, and the version it
+  replaces is listed under the new name. No empty folder stays under the old
+  name.
+- A Mac that lists a folder while a teammate's rename of it is still being
+  applied waits for it. It used to get no files, or a part of them. A clip that
+  is open in the folder plays on as soon as that clip has its new name. Saves
+  elsewhere do not wait for the folder.
 - "Rename the project aside, then save a new one": other Macs list both files.
   The new one could be missing until the next change in its folder.
 - A file saved after a restart can no longer push an unfinished upload of the
