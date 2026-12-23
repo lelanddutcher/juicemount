@@ -339,23 +339,6 @@ jobs:
             echo 'stale-identity negative test unexpectedly passed' >&2
             exit 1
           fi
-      - name: Agent access probe and packaging verifier tests
-        run: |
-          scratch="$RUNNER_TEMP/p96"
-          mkdir -p "$scratch"
-          swiftc -parse-as-library -o "$scratch/agent-access-probe" \
-            app/JuiceMount/Tests/AgentAccessProbe.swift app/JuiceMount/Sources/JuiceMount/Core/AgentAccess.swift
-          "$scratch/agent-access-probe"
-          swiftc -parse-as-library -o "$scratch/isolation-contract-probe" \
-            app/JuiceMount/Tests/IsolationContractProbe.swift app/JuiceMount/Sources/JuiceMount/Core/IsolationContract.swift
-          "$scratch/isolation-contract-probe"
-          swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
-            app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
-          "$scratch/serving-agent-decision-probe"
-          JM_PRIVATE_NETWORK_BUILD_CACHE="$scratch/preflight" python3 app/JuiceMount/Tests/private_network_preflight_probe.py
-          swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
-            app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift
-          "$scratch/search-navigation-probe"
       - name: The app and the sandboxed extension reach the control port
         run: |
           scratch="$RUNNER_TEMP/control-port"
@@ -374,6 +357,23 @@ jobs:
             app/JuiceMount/Sources/JuiceMount/Core/EjectNowRunner.swift \
             app/JuiceMount/Sources/ControlPortClient/ControlPort.swift \
             app/JuiceMount/Tests/EjectNowContractProbe.swift
+      - name: Agent access probe and packaging verifier tests
+        run: |
+          scratch="$RUNNER_TEMP/p96"
+          mkdir -p "$scratch"
+          swiftc -parse-as-library -o "$scratch/agent-access-probe" \
+            app/JuiceMount/Tests/AgentAccessProbe.swift app/JuiceMount/Sources/JuiceMount/Core/AgentAccess.swift
+          "$scratch/agent-access-probe"
+          swiftc -parse-as-library -o "$scratch/isolation-contract-probe" \
+            app/JuiceMount/Tests/IsolationContractProbe.swift app/JuiceMount/Sources/JuiceMount/Core/IsolationContract.swift
+          "$scratch/isolation-contract-probe"
+          swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
+            app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
+          "$scratch/serving-agent-decision-probe"
+          JM_PRIVATE_NETWORK_BUILD_CACHE="$scratch/preflight" python3 app/JuiceMount/Tests/private_network_preflight_probe.py
+          swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
+            app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift
+          "$scratch/search-navigation-probe"
           export P96_PRIVATE_TMPDIR="$scratch"
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py
