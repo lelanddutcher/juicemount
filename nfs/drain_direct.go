@@ -607,7 +607,7 @@ func (d *Drainer) awaitPublishedName(rt drainRoute, rel string) {
 func (d *Drainer) directSetTime(rt drainRoute, rel string, mtime time.Time) {
 	fi, err := d.nsStat(rt, rel, false)
 	if err == nil && !fi.ModTime().Equal(mtime) {
-		err = d.nsChtimes(rt, rel, mtime, mtime)
+		err = d.nsChtimes(rt, rel, statInode(fi), mtime)
 	}
 	if err != nil {
 		jmlog.Warn("drain: could not set the time of an adopted file", "path", rel, "error", err.Error())
