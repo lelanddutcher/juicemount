@@ -494,7 +494,7 @@ func (s *Store) recordSyntheticHandleLocked(inode uint64, path string) {
 			continue
 		}
 		delete(s.syntheticHandles, oldest)
-		delete(s.fileInodes.local, oldest)
+		s.fileInodes.forget(oldest)
 	}
 }
 
@@ -1761,10 +1761,12 @@ func (s *Store) lookupByInodeRAM(inode uint64) *Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	e := s.inodeCache[inode]
-	if e != nil && e.Inode != inode && syntheticInode(inode) {
-		// The handle of a file created here, from before the volume gave it an
-		// inode: it follows the file to its present name.
-		if at := s.inodeCache[e.Inode]; at != nil && at.Inode == e.Inode {
+	if e != nil && e.Inode != inode {
+		// The handle of an earlier number of the file: from before the volume
+		// gave it an inode, or from before our save made a new one. It leads where
+		// the file's present number leads: to the present name, or to the row of
+		// another file that took the name.
+		if at := s.inodeCache[e.Inode]; at != nil && (at.Inode == e.Inode || at.Path == e.Path) {
 			e = at
 		}
 	}
@@ -1779,19 +1781,30 @@ func (s *Store) lookupByInodeRAM(inode uint64) *Entry {
 // volumeRowLocked returns the row that has the volume's inode of the file with
 // the local number inode, or nil. e is what the number leads to. Its row can
 // still be at the name that a teammate renamed the file away from, or hold the
-// file that took this name. A save that waits here keeps its own row.
+// file that took this name. A save that waits here keeps its own row, and the
+// row of a save is never the one of the file that it replaces.
 func (s *Store) volumeRowLocked(inode uint64, e *Entry) *Entry {
-	file, known := s.fileInodes.of(inode)
+	now, known := s.fileInodes.onVolume(inode)
 	if !known {
 		return nil
 	}
-	now := s.fileInodes.now(file)
 	at := s.inodeCache[now]
 	if at == nil || at.Inode != now || s.pathCache[at.Path] != at {
 		return nil
 	}
-	if e != nil && e.Inode == inode && s.pathCache[e.Path] == e && (e.LocalOnly || s.savePending(e.Path)) {
+	waits := func(row *Entry) bool { return row.LocalOnly || s.savePending(row.Path) }
+	own := e != nil && e.Inode == inode && s.pathCache[e.Path] == e
+	if own && waits(e) {
 		return nil
+	}
+	if _, apart := s.fileInodes.apart[inode]; apart || own {
+		// The volume's inode can be the handle of a save, or the first name of a
+		// file with several: this number has its own row while that is listed, and
+		// never becomes the save's.
+		uploaded, _ := s.fileInodes.onVolume(at.Inode)
+		if (apart && own) || waits(at) || uploaded != at.Inode || s.SavedOver(at.Inode, at.Path) {
+			return nil
+		}
 	}
 	return at
 }
@@ -2569,7 +2582,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		}
 		if old := cached[e.Path]; expected != nil && old.present && !old.isDir && !old.local && !e.IsDir {
 			// The row had a local number from another client's event.
-			if _, known := s.fileInodes.of(old.inode); !known {
+			if _, known := s.fileInodes.onVolume(old.inode); !known {
 				s.noteFileLocked("", old.inode, e.Inode)
 			}
 		}

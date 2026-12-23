@@ -302,13 +302,17 @@ func TestTeammatesChangeOfAnUploadedFileStays(t *testing.T) {
 						if again {
 							u.save(patternedPayload(size, 2))
 						}
+						copies := 1
 						if when == "after a kill" && size == smallFile && !again && !strings.HasPrefix(what, "another") {
-							// The mark of a complete stage: the save was on the
-							// server, and the teammate changed it afterwards.
-							u.ends(theirs, 0)
-							return
+							// The mark of a complete stage, for a volume without direct
+							// publishing: our save was on the server, and the teammate
+							// changed it afterwards. No copy is needed then.
+							u.drain(3)
+							if u.row().DrainState == metadata.DrainDone {
+								copies = 0
+							}
 						}
-						u.ends(theirs, 1)
+						u.ends(theirs, copies)
 					})
 				}
 			}
@@ -565,8 +569,11 @@ func TestRefusedLastStepIsLogged(t *testing.T) {
 		t.Fatal("precondition: the last step was refused twice")
 	}
 	count := func() int { return bytes.Count(logs.Bytes(), []byte("the last step of an upload was refused")) }
-	if n := count(); n != 1 {
-		t.Errorf("%d lines for two refusals in one minute, want 1", n)
+	for range 2 { // the second time after one more refusal
+		if n := count(); n != 1 {
+			t.Errorf("%d lines for the refusals of one minute, want 1", n)
+		}
+		u.d.noteRefusedEnd(u.name)
 	}
 	u.d.refusedEnds.last[u.name] = time.Now().Add(-61 * time.Second)
 	u.d.noteRefusedEnd(u.name)
