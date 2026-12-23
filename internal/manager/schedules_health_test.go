@@ -70,7 +70,7 @@ func TestScheduleHistoryGetsTheRealEndState(t *testing.T) {
 			select {
 			case err := <-result:
 				if err == nil {
-					p <- ProgressEvent{MetadataDump: "dump-x"}
+					p <- ProgressEvent{MetadataDump: "dump-x", SkippedLinks: 2}
 				}
 				return err
 			case <-ctx.Done():
@@ -86,7 +86,7 @@ func TestScheduleHistoryGetsTheRealEndState(t *testing.T) {
 	}
 	result <- nil
 	waitUntil(t, "done", ended)
-	if h := row(); h.State != "done" || h.FinishedAt == 0 || h.MetadataDump != "dump-x" || s.list()[0].LastSuccess != h.FinishedAt {
+	if h := row(); h.State != "done" || h.FinishedAt == 0 || h.MetadataDump != "dump-x" || h.SkippedLinks != 2 || s.list()[0].LastSuccess != h.FinishedAt {
 		t.Fatalf("row = %+v, last success %d", h, s.list()[0].LastSuccess)
 	}
 	good := s.list()[0].LastSuccess
@@ -96,17 +96,104 @@ func TestScheduleHistoryGetsTheRealEndState(t *testing.T) {
 	}
 	result <- errors.New("juicefs sync exited: exit status 1 — last stderr:\n2026/01/01 juicefs[7] <INFO>: x\n2026/01/01 juicefs[7] <FATAL>: list s3: 403 Forbidden")
 	waitUntil(t, "failed", ended)
-	if h := row(); h.State != "error" || h.Error != "juicefs sync exited: exit status 1: list s3: 403 Forbidden" {
+	if h := row(); h.State != "error" || h.Error != "login or access refused: juicefs sync exited: exit status 1: list s3: 403 Forbidden" {
 		t.Fatalf("row = %+v", h)
 	}
 	if s.list()[0].LastSuccess != good {
 		t.Fatal("a failed run moved the last success")
 	}
 
+	// A dry run copies nothing: it is no good backup.
+	s.mu.Lock()
+	s.rows[0].Options.DryRun = true
+	s.mu.Unlock()
+	time.Sleep(2 * time.Millisecond) // a later finish time than the good run
+	if _, err := s.runNow("nightly"); err != nil {
+		t.Fatal(err)
+	}
+	result <- nil
+	waitUntil(t, "dry run done", ended)
+	if s.list()[0].LastSuccess != good {
+		t.Fatal("a dry run moved the last success")
+	}
+
 	id, _ := s.runNow("nightly")
 	m.Cancel(id)
 	if h := row(); h.State != "canceled" || h.Error != "" {
 		t.Fatalf("stopped by the user: %+v", h)
+	}
+}
+
+// An hourly schedule whose copy takes a day: one run copies, one waits.
+func TestScheduleQueuesOneRun(t *testing.T) {
+	m, s := backupStore(t, filepath.Join(t.TempDir(), "state.json"),
+		func(ctx context.Context, _ string, _ RunSyncSpec, _, _ string, _ SyncOptions, _ []string, _ chan<- ProgressEvent) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	s.fire("nightly")
+	waitUntil(t, "the first run copies", func() bool { return m.List()[0].GetState() == JobRunning })
+	for i := 0; i < 5; i++ {
+		s.fire("nightly")
+	}
+	if n, h := len(m.List()), len(s.list()[0].History); n != 2 || h != 2 {
+		t.Fatalf("%d jobs, %d history rows, want 2 and 2", n, h)
+	}
+	m.Cancel(m.List()[1].ID) // the waiting one
+	s.fire("nightly")
+	if n := len(m.List()); n != 3 {
+		t.Fatalf("%d jobs after the waiting one was stopped, want 3", n)
+	}
+}
+
+// A backup that finished while the clock ran a year ahead must not silence
+// the overdue warning for a year.
+func TestLastSuccessInTheFuture(t *testing.T) {
+	m, s := backupStore(t, filepath.Join(t.TempDir(), "state.json"),
+		func(context.Context, string, RunSyncSpec, string, string, SyncOptions, []string, chan<- ProgressEvent) error {
+			return nil
+		})
+	now := time.Now()
+	ahead := now.AddDate(1, 0, 0).UnixMilli()
+	s.mu.Lock()
+	s.rows[0].LastSuccess = ahead
+	s.rows[0].History = []scheduleHistoryRow{{JobID: "old", State: "done", FinishedAt: ahead}}
+	s.mu.Unlock()
+	if w := s.warnings(now); len(w) != 1 || w[0].Code != "backup_clock" {
+		t.Fatalf("warnings = %+v", w)
+	}
+	// The next good run sets the date, also after a restart, when the old
+	// row is still in the history.
+	s.fire("nightly")
+	waitUntil(t, "done", func() bool { return s.list()[0].History[0].State == "done" })
+	if got := s.list()[0].LastSuccess; got < now.UnixMilli() || got >= ahead {
+		t.Fatalf("last success = %v", time.UnixMilli(got))
+	}
+	s2 := newScheduleStore(m, nil, "")
+	s2.load(s.snapshot())
+	if w := s2.warnings(time.Now()); len(w) != 0 {
+		t.Fatalf("after a restart: %+v", w)
+	}
+}
+
+// The history names the cause, not "failed to handle N objects", and holds
+// no login.
+func TestShortJobErrorNamesTheCause(t *testing.T) {
+	const head, foot = "juicefs sync exited: exit status 1 — last stderr:\n2026/12/23 07:05:24.0 juicefs[2] <INFO>: Syncing\n",
+		"\n2026/12/23 07:05:24.1 juicefs[2] <INFO>: Found: 30, copied: 27, failed: 3 [Sync@sync.go:1680]\n2026/12/23 07:05:24.2 juicefs[2] <FATAL>: failed to handle 3 objects [main@main.go:31]"
+	for _, c := range []struct{ line, want string }{
+		{"<ERROR>: Failed to copy object big/9.bin: PUT big/9.bin: HTTP 507 [worker@sync.go:912]", "disk full or quota reached: juicefs sync exited: exit status 1: Failed to copy object big/9.bin: PUT big/9.bin: HTTP 507"},
+		{"<ERROR>: Failed to copy object a: dial tcp: lookup dav.lab on 1.1.1.1:53: no such host [worker@sync.go:912]", "no connection: juicefs sync exited: exit status 1: Failed to copy object a: dial tcp: lookup dav.lab on 1.1.1.1:53: no such host"},
+		{`<ERROR>: Failed to copy object a: Get "https://me:pw@dav.lab/a": HTTP 403 [worker@sync.go:912]`, `login or access refused: juicefs sync exited: exit status 1: Failed to copy object a: Get "https://dav.lab/a": HTTP 403`},
+		{`<ERROR>: Failed to copy object a: sftp: "Failure" (SSH_FX_FAILURE) [worker@sync.go:912]`, `the SFTP server gave no reason, often its disk is full: juicefs sync exited: exit status 1: Failed to copy object a: sftp: "Failure" (SSH_FX_FAILURE)`},
+		{"<ERROR>: Failed to copy object take 403 x.mov: a.mov changed during sync [worker@sync.go:912]", "juicefs sync exited: exit status 1: Failed to copy object take 403 x.mov: a.mov changed during sync"},
+	} {
+		if got := shortJobError(head + "2026/12/23 07:05:24.0 juicefs[2] " + c.line + foot); got != c.want {
+			t.Errorf("got  %s\nwant %s", got, c.want)
+		}
+	}
+	if got := shortJobError(head + strings.TrimSpace(foot)); got != "juicefs sync exited: exit status 1: failed to handle 3 objects" {
+		t.Errorf("no error line: %s", got)
 	}
 }
 

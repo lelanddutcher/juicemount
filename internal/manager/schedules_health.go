@@ -2,6 +2,7 @@ package manager
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -30,6 +31,7 @@ func (s *scheduleStoreImpl) jobsChanged() {
 		}
 	}
 	s.mu.RUnlock()
+	now := time.Now().UnixMilli()
 	ended := map[string]*Job{}
 	for _, id := range open {
 		j := s.mgr.Get(id)
@@ -58,7 +60,9 @@ func (s *scheduleStoreImpl) jobsChanged() {
 			hist[k].FinishedAt = j.FinishedAt
 			hist[k].Error = shortJobError(j.Error)
 			hist[k].MetadataDump = j.Last.MetadataDump
-			if j.State == JobDone && !j.Options.DryRun && j.FinishedAt > s.rows[i].LastSuccess {
+			hist[k].SkippedLinks = j.Last.SkippedLinks
+			// A last success in the future comes from a clock that ran ahead.
+			if last := s.rows[i].LastSuccess; j.State == JobDone && !j.Options.DryRun && (j.FinishedAt > last || last > now) {
 				s.rows[i].LastSuccess = j.FinishedAt
 			}
 		}
@@ -66,18 +70,51 @@ func (s *scheduleStoreImpl) jobsChanged() {
 	}
 }
 
-// shortJobError is a job's error in one line: what failed, and the last line
-// juicefs printed, which names the cause. The job keeps the full text.
+// syncCauses names the usual causes in the words of the history. The patterns
+// match what juicefs and its libraries print for each destination kind.
+var syncCauses = []struct {
+	text string
+	re   *regexp.Regexp
+}{
+	{"disk full or quota reached", regexp.MustCompile(`(?i)no space left|HTTP 507|insufficient storage|quota exceeded|XMinioStorageFull`)},
+	{"the SFTP server gave no reason, often its disk is full", regexp.MustCompile(`SSH_FX_FAILURE`)},
+	{"login or access refused", regexp.MustCompile(`(?i)HTTP 40[13]\b|: 40[13]( |$)|StatusCode: 40[13]|AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|unable to authenticate|WRONGPASS|NOAUTH|permission denied`)},
+	{"no connection", regexp.MustCompile(`(?i)connection refused|connection reset|connection lost|connection timed out|broken pipe|no route to host|network is unreachable|no such host|i/o timeout|no progress for|deadline exceeded`)},
+}
+
+var (
+	urlLogin = regexp.MustCompile(`://[^/\s"]*@`)
+	// logPlace is the source line that juicefs adds: " [worker@sync.go:912]".
+	logPlace = regexp.MustCompile(` \[[^\[\]]*@[^\[\]]*\.go:\d+\]$`)
+)
+
+// shortJobError is a job's error in one line: the usual cause in plain words,
+// if it is one, what failed, and the last error juicefs printed. juicefs ends
+// with "failed to handle N objects", which names no cause: the lines marked
+// <ERROR> do. The job keeps the full text.
 func shortJobError(text string) string {
 	text = strings.TrimSpace(text)
 	first, rest, multi := strings.Cut(text, "\n")
 	if multi {
 		lines := strings.Split(strings.TrimSpace(rest), "\n")
 		last := lines[len(lines)-1]
+		for i := len(lines) - 1; i >= 0; i-- {
+			if strings.Contains(lines[i], "<ERROR>: ") {
+				last = lines[i]
+				break
+			}
+		}
 		if i := strings.Index(last, ">: "); i >= 0 { // "<date> juicefs[1] <FATAL>: "
 			last = last[i+3:]
 		}
+		last = urlLogin.ReplaceAllString(logPlace.ReplaceAllString(last, ""), "://")
 		first = strings.TrimSuffix(first, " — last stderr:") + ": " + last
+		for _, c := range syncCauses {
+			if c.re.MatchString(last) {
+				first = c.text + ": " + first
+				break
+			}
+		}
 	}
 	if r := []rune(first); len(r) > 400 {
 		first = string(r[:400]) + "…"
@@ -118,7 +155,12 @@ func (s *scheduleStoreImpl) warnings(now time.Time) []SafetyWarning {
 			continue
 		}
 		success := "It has never finished."
-		if r.LastSuccess > 0 {
+		if r.LastSuccess > now.UnixMilli() {
+			// Overdue cannot be told from this date; the next good run sets it.
+			out = append(out, SafetyWarning{Code: "backup_clock", Level: safetyWarn,
+				Message: fmt.Sprintf("Backup %q: its last good run has a date in the future, so the server's clock was wrong then or is wrong now. Check the clock. The next good run ends this warning.", r.Name)})
+			success = "The date of the last good run is wrong."
+		} else if r.LastSuccess > 0 {
 			success = "The last good run finished " + ago(r.LastSuccess) + "."
 		}
 		if r.Options.DryRun {

@@ -228,7 +228,7 @@ func (s *scheduleStoreImpl) load(rows []scheduleState) {
 		// Rows from builds without these two fields: take the last good run
 		// from the history, and count from now when there is none.
 		for _, h := range s.rows[i].History {
-			if h.State == string(JobDone) && h.FinishedAt > s.rows[i].LastSuccess {
+			if h.State == string(JobDone) && h.FinishedAt > s.rows[i].LastSuccess && h.FinishedAt <= time.Now().UnixMilli() {
 				s.rows[i].LastSuccess = h.FinishedAt
 			}
 		}
@@ -353,6 +353,9 @@ func (s *scheduleStoreImpl) findRowLocked(name string) int {
 // jobsChanged (schedules_health.go).
 func (s *scheduleStoreImpl) fire(name string) {
 	now := time.Now().UnixMilli()
+	// One waiting run is enough: it copies what is there when it starts. An
+	// hourly schedule whose first copy takes a day would queue 24.
+	waiting := s.mgr != nil && s.mgr.scheduleWaits(name)
 	s.mu.Lock()
 	idx := s.findRowLocked(name)
 	if idx < 0 {
@@ -361,7 +364,9 @@ func (s *scheduleStoreImpl) fire(name string) {
 		return
 	}
 	r := s.rows[idx]
-	s.rows[idx].LastRun = now
+	if !waiting {
+		s.rows[idx].LastRun = now
+	}
 	// Recompute NextRun for the API/UI. Best-effort — if the cron
 	// expression somehow stopped parsing (shouldn't, we validated on
 	// upsert), leave the old value.
@@ -375,6 +380,10 @@ func (s *scheduleStoreImpl) fire(name string) {
 	gate := s.sourceGate
 	s.mu.Unlock()
 
+	if waiting {
+		log.Printf("manager: schedule %q: no new run, its last one still waits for its turn", name)
+		return
+	}
 	if r.Paused {
 		// Cron entries for paused schedules are removed by Update; a
 		// fire here means a tight race between Update and the engine's

@@ -108,6 +108,9 @@ type scheduleHistoryRow struct {
 	// MetadataDump: the volume metadata dump copied beside the files, or why
 	// there was none.
 	MetadataDump string `json:"metadata_dump,omitempty"`
+	// SkippedLinks: symlinks that are not at the destination, because they
+	// lead to nothing or outside the source folder.
+	SkippedLinks int64 `json:"skipped_links,omitempty"`
 }
 
 // settingsState is the persisted form of the SLICE-8 Settings struct.

@@ -20,8 +20,10 @@ test/backup-lab/lab.py          # about 2 minutes after the image builds
 For each kind: Test Connection (right and wrong password), a backup, changes
 (new file, longer file, a file replaced by an older-dated one, ...), a second
 backup, a restore into an empty folder as `server/RESTORE.md` describes it, and
-the SHA-256 of every file. Then: a wrong password at run time, a run stopped
-by the user, the Manager killed during a run, and a search for the logins in
+the SHA-256 of every file. The metadata dump must go with a backup of the whole
+volume and not with a backup of a folder. Then: a wrong password at run time, a
+full disk and a server that is gone (the history must name the cause), a run
+stopped by the user, the Manager killed during a run, and a search for the logins in
 command lines, logs, state files and API answers. The last check plants a
 password to prove that this search can find one.
 

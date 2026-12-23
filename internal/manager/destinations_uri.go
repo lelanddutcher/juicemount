@@ -311,15 +311,18 @@ func newestMetaDump(keys []string, now time.Time) string {
 	return newest
 }
 
-// runJob is the default SyncFunc: RunSync, and for a backup of the volume to
-// a saved destination the newest metadata dump as well. The files are useful
-// without it; with it the volume itself (names, folders, versions in the
-// trash) can be restored when the NAS lost Redis but kept the object store.
+// runJob is the default SyncFunc: RunSync, and for a backup of the whole
+// volume to a saved destination the newest metadata dump as well. The files
+// are useful without it; with it the volume itself (names, folders, versions
+// in the trash) can be restored when the NAS lost Redis but kept the object
+// store. A dump lists every file of the volume, so a backup of one folder
+// never carries it: its destination may belong to somebody who must not see
+// the names of the other folders.
 func runJob(ctx context.Context, juicefsBin string, spec RunSyncSpec, source, destination string, opts SyncOptions, extraEnv []string, progress chan<- ProgressEvent) error {
 	if err := RunSync(ctx, juicefsBin, spec, source, destination, opts, extraEnv, progress); err != nil {
 		return err
 	}
-	if !opts.backup || opts.DryRun || !isVolumeUserPath(strings.TrimSpace(source)) {
+	if !opts.backup || opts.DryRun || path.Clean(strings.TrimSpace(source)) != volumeUserPrefix {
 		return nil
 	}
 	outcome, err := copyMetadataDump(ctx, juicefsBin, spec, destination, opts, extraEnv)

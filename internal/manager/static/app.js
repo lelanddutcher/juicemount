@@ -3606,6 +3606,7 @@
           let txt = `${when} — ${states[h.state] || h.state}`;
           if (h.job_id) txt += ` (job ${h.job_id})`;
           if (h.metadata_dump) txt += ` — metadata: ${h.metadata_dump}`;
+          if (h.skipped_links) txt += ` — ${h.skipped_links} link(s) left out: they lead to nothing or outside the source folder`;
           if (h.error) txt += ` — ${h.error}`;
           hl.textContent = txt;
           hul.appendChild(hl);

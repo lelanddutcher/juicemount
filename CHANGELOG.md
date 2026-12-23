@@ -27,9 +27,17 @@
   stopped, with the reason, also when the Manager restarted during a run.
   Overview warns about a schedule whose last run failed, that has not
   finished for twice its period, or that only does dry runs.
-- **Each backup also takes the newest metadata dump along**, to
-  `.juicemount-metadata/` at the destination (not for dry runs).
-  `server/RESTORE.md` has a new section, "Get files back from a backup".
+  The reason names the usual causes (full disk, login refused, no connection),
+  and a row says how many links were left out.
+- **A backup of the whole volume (`/jfs`) also takes the newest metadata dump
+  along**, to `.juicemount-metadata/` at the destination (not for dry runs). A
+  dump lists the names of all files, so a backup of one folder never carries it.
+  `server/RESTORE.md` has a new section, "Get files back from a backup", which
+  also lists what a backup leaves out.
+- **A WebDAV upload has no limit on its total time.** It ends when the server
+  takes no data, or gives no answer, for 30 minutes.
+- **A schedule queues one waiting run at most.** An hourly schedule whose first
+  copy took a day queued a run for every hour.
 - **The default compose has a writable `/backups` folder** for file
   destinations. Set `JM_BACKUP_DIR` in `.env` to a folder on another disk.
 - Test Connection for S3 and B2 now signs its request, so a private bucket no

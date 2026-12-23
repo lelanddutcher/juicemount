@@ -199,7 +199,11 @@ Two folders matter at the destination:
 | Path | Holds |
 |---|---|
 | `<your path>/` | The files, as they were at the last backup that finished. |
-| `.juicemount-metadata/<volume name>/` | A copy of the newest metadata dump at each backup. Use it with "Restore the metadata" above if you lost Redis **and** the dumps in the bucket, but still have `<data>/bucket`. A dump lists the names of all files in the volume, not only of the folders you back up. |
+| `<your path>/.juicemount-metadata/` | Only with a backup of the whole volume (source `/jfs`): the newest metadata dump at each run, as `dump-….json.gz`. A dump holds the names, sizes and dates of **all** files in the volume, and the address of the object store. It holds no file contents and no password. Use it with "Restore the metadata" above if you lost Redis **and** the dumps in the bucket, but still have `<data>/bucket`. |
+
+A backup of one folder never carries a dump: the destination would otherwise
+learn the names of all your other folders. If you back up folder by folder, make
+one more schedule for `/jfs`, or copy the dumps yourself (step 2 above).
 
 What a backup does not do:
 
@@ -211,6 +215,21 @@ What a backup does not do:
   the same size **and** the same or an older date is found only when
   **Verify** is on for the schedule.
 
+What a backup leaves out:
+
+- **Empty folders.** A folder without a file in it does not reach the
+  destination.
+- **`._NAME`, `.DS_Store`** and other files that an operating system makes for
+  itself (`.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`,
+  `Thumbs.db`, `desktop.ini`, `.sync.ffs_db`), while **Skip OS metadata files**
+  is on. It is on by default. `._NAME` holds the Finder tags, comments and
+  resource fork of the file NAME: clear the box if you need them.
+- **Links that cannot be followed:** a link to nothing, and a link with an
+  absolute path. The schedule's history says how many. Every other link arrives
+  as a copy of the file or folder that it points to, also when that is outside
+  the source folder. A second JuiceFS volume is different: it gets every link as
+  a link, and you need `--links` in the restore command to get them back.
+
 ### Copy a backup into the volume
 
 Copy into a new folder, check it, then move the files where they belong. The
@@ -221,10 +240,13 @@ environment and never onto a command line:
 ```bash
 M=$(docker compose ps -q juicemount-manager)
 read -rs JM_SYNC_PASSWORD; export JM_SYNC_PASSWORD
-docker exec -e JM_SYNC_PASSWORD "$M" juicefs sync \
+docker exec -e JM_SYNC_PASSWORD "$M" juicefs sync --exclude '.juicemount-metadata/' \
   sftp://<user>@<host>:<port>:<folder>/<path>/ file:///jfs/restored/
 unset JM_SYNC_PASSWORD
 ```
+
+Keep the `--exclude` for every kind. Without it a metadata dump would land in the
+volume, where every Mac can read the names of all files.
 
 For the other kinds, change the `-e` names and the source address:
 
@@ -243,7 +265,10 @@ For the other kinds, change the `-e` names and the source address:
   SFTP user name write `%40` for `@`.
 - Add `--no-https` for a server without TLS.
 - For B2 the endpoint host looks like `s3.us-west-002.backblazeb2.com`.
-- If `<path>` is empty, add `--exclude '.juicemount-metadata/'`.
+- To get the metadata dump itself, use the same command without `--exclude`, with
+  the source address `…/<path>/.juicemount-metadata/` and the target
+  `file:///backups/metadata/`. That is `JM_BACKUP_DIR` on the NAS, outside the
+  volume.
 
 The command ends with `Found: N, ... copied: N` and exit status 0. Any
 `failed` above 0 means that files are missing: run it again, it copies only

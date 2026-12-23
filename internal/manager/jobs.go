@@ -721,6 +721,18 @@ func (m *JobManager) Get(id string) *Job {
 	return m.jobs[id]
 }
 
+// scheduleWaits reports whether a run of the schedule is still in the queue.
+func (m *JobManager) scheduleWaits(name string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, j := range m.jobs {
+		if j.ScheduleName == name && j.GetState() == JobPending {
+			return true
+		}
+	}
+	return false
+}
+
 // GetState returns the current state of a job, acquired under the
 // job's own lock. Safe to call from any goroutine.
 func (j *Job) GetState() JobState {

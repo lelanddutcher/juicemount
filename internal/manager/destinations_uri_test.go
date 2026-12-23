@@ -113,9 +113,13 @@ func loggingJuicefs(t *testing.T, version string) (bin, log string) {
 	t.Helper()
 	dir := t.TempDir()
 	bin, log = filepath.Join(dir, "juicefs"), filepath.Join(dir, "log")
+	if os.Getenv("FAIL_ON") == "" {
+		t.Setenv("FAIL_ON", "no command line holds this")
+	}
 	script := "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'juicefs version " + version + "'; exit 0; }\n" +
 		"echo \"$*\" >> " + log + "\n[ -z \"$SSH_PRIVATE_KEY_PATH\" ] || echo \"key: $(cat \"$SSH_PRIVATE_KEY_PATH\")\" >> " + log + "\n" +
-		"[ -z \"$JM_SYNC_PRIVATE_KEY$JM_SYNC_NO_HTTPS\" ] || echo LEAK >> " + log + "\n"
+		"[ -z \"$JM_SYNC_PRIVATE_KEY$JM_SYNC_NO_HTTPS$AWS_SESSION_TOKEN\" ] || echo LEAK >> " + log + "\n" +
+		"case \"$*\" in *\"$FAIL_ON\"*) echo '2026/01/01 juicefs[7] <ERROR>: no' >&2; exit 1;; esac\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +156,76 @@ func TestBackupRunsSizePassThenUpdatePass(t *testing.T) {
 	err := RunSync(context.Background(), old, spec, "/jfs/a", "sftp://u@h:22:/b/", SyncOptions{}, []string{envSyncPassword + "=pw-value"}, make(chan ProgressEvent, 64))
 	if err == nil || !strings.Contains(err.Error(), "-jm29") || strings.Contains(err.Error(), "pw-value") {
 		t.Errorf("an older juicefs: err = %v", err)
+	}
+}
+
+// The Manager's own session token must not reach an S3 server together with
+// the login of the destination: the server would refuse it.
+func TestS3BackupDoesNotUseTheManagersToken(t *testing.T) {
+	t.Setenv("AWS_SESSION_TOKEN", "the Manager's own")
+	bin, log := loggingJuicefs(t, "1.3.1+2025-12-02.e0032b2ae5e9-jm29")
+	uri, env, err := Destination{Name: "d", Kind: "s3", Config: map[string]string{
+		"endpoint": "https://s3.example.com", "bucket": "films", "access_key": "ak", "secret_key": "sk-value"}}.ToSyncURIWithSub("", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := RunSyncSpec{Mode: ModeStandalone, MetaURL: "redis://m@p:6379/1", VolName: "zpool"}
+	if err := RunSync(context.Background(), bin, spec, "/jfs/a", uri, SyncOptions{}, env, make(chan ProgressEvent, 64)); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(log); strings.Contains(string(b), "LEAK") {
+		t.Fatalf("log = %s", b)
+	}
+}
+
+// The metadata dump lists every file of the volume. It goes with a backup of
+// the whole volume, and never with a dry run or a backup of one folder.
+func TestMetadataDumpOnlyWithTheWholeVolume(t *testing.T) {
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>zpool/meta/dump-2026-05-01-060000.json.gz</Key></Contents></ListBucketResult>`))
+	}))
+	defer store.Close()
+	t.Setenv("JM_OBJ_BUCKET_URL", store.URL+"/zpool")
+	t.Setenv("JM_VOL_NAME", "zpool")
+	t.Setenv("JM_OBJ_GC_ACCESS_KEY", "gc")
+	t.Setenv("JM_OBJ_GC_SECRET_KEY", "gc-secret")
+	spec := RunSyncSpec{Mode: ModeStandalone, MetaURL: "redis://m@p:6379/1", VolName: "zpool"}
+	run := func(source string, opts SyncOptions) (copied bool, outcome string, err error) {
+		bin, log := loggingJuicefs(t, "1.3.1+2025-12-02.e0032b2ae5e9-jm29")
+		progress := make(chan ProgressEvent, 64)
+		err = runJob(context.Background(), bin, spec, source, "webdav://dav.example/b/", opts, nil, progress)
+		close(progress)
+		for ev := range progress {
+			outcome += ev.MetadataDump
+		}
+		b, _ := os.ReadFile(log)
+		if !strings.Contains(string(b), " jfs://zpool/") {
+			t.Fatalf("the files were not copied: %s", b)
+		}
+		return strings.Contains(string(b), "/zpool/meta/ webdav://dav.example/b/.juicemount-metadata/"), outcome, err
+	}
+	const dump = "dump-2026-05-01-060000.json.gz"
+	for _, c := range []struct {
+		source string
+		opts   SyncOptions
+		want   bool
+	}{
+		{"/jfs", backupOptions(SyncOptions{}), true},
+		{"/jfs/", backupOptions(SyncOptions{}), true},
+		{"/jfs/data", backupOptions(SyncOptions{}), false},
+		{"/jfs/data/ClientA", backupOptions(SyncOptions{}), false},
+		{"/jfs", backupOptions(SyncOptions{DryRun: true}), false},
+		{"/jfs", SyncOptions{}, false}, // a copy that is not a backup
+	} {
+		copied, outcome, err := run(c.source, c.opts)
+		if err != nil || copied != c.want || (outcome == dump) != c.want {
+			t.Errorf("%s %+v: copied %v, outcome %q, err %v; want %v", c.source, c.opts, copied, outcome, err, c.want)
+		}
+	}
+	// The files arrive, the dump does not: the run is not "done".
+	t.Setenv("FAIL_ON", "/zpool/meta/")
+	if _, outcome, err := run("/jfs", backupOptions(SyncOptions{})); err == nil || !strings.Contains(err.Error(), "the metadata backup was not") || outcome != "" {
+		t.Errorf("a failed dump copy: outcome %q, err %v", outcome, err)
 	}
 }
 

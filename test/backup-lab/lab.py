@@ -124,8 +124,9 @@ class Lab:
     command: %s
     environment: {LAB_USER: %s, LAB_PASSWORD: %s%s}
     volumes: [%s]
+    tmpfs: ["%s:size=4m,mode=1777"]
     networks: {default: {aliases: [%s]}}""" % (kind, self.name, kind, q(self.login[kind][0]), esc(self.login[kind][1]), extra,
-                                               q(str(w / "certs") + ":/certs:ro"), "dav.lab.test" if kind == "webdav" else "sftp.lab.test")
+                                               q(str(w / "certs") + ":/certs:ro"), "/dav/files/full" if kind == "webdav" else "/full", "dav.lab.test" if kind == "webdav" else "sftp.lab.test")
         (w / "lab.yml").write_text("""
 networks: {default: {ipam: {config: [{subnet: %s}]}}}
 services:
@@ -297,12 +298,16 @@ META_PASSWORD="$JM_PROXY_BG_PASSWORD" juicefs dump "$JM_META_BG" /root/d/%s
 juicefs sync /root/d/ minio://minio:9000/zpool/zpool/meta/""" % name)
         return name
 
-    def restore(self, kind, path="nightly", dest=None):
+    def dumps_at(self, kind, path):
+        """server/RESTORE.md: the metadata dumps that a backup left at the destination."""
+        return sorted(self.restore(kind, path + "/.juicemount-metadata", flags=()))
+
+    def restore(self, kind, path="nightly", dest=None, flags=("--exclude", ".juicemount-metadata/")):
         """server/RESTORE.md, "Get files back from a backup": juicefs sync into an empty folder."""
         user, pw = self.login.get(kind, ("", ""))
         out = "/restore/%s-%s" % (dest or kind, secrets.token_hex(3))
         q = urllib.parse.quote_plus
-        uri, flags, env = {
+        uri, more, env = {
             "s3": ("s3://backup.s3.lab.test:9000/", [], {"AWS_ACCESS_KEY_ID": user, "AWS_SECRET_ACCESS_KEY": pw}),
             "b2": ("s3://backup.s3.us-west-002.b2.lab.test:9000/", ["--no-https"], {"AWS_ACCESS_KEY_ID": user, "AWS_SECRET_ACCESS_KEY": pw}),
             "sftp": ("sftp://%s@sftp.lab.test:2222:/home/labsftp/vault/" % q(user), [], {"JM_SYNC_PASSWORD": pw}),
@@ -310,7 +315,7 @@ juicefs sync /root/d/ minio://minio:9000/zpool/zpool/meta/""" % name)
             "file": ("file:///backups/lab/", [], {}),
             "jfs": ("jfs://second/", [], {"second": self.jfs2}),
         }[kind]
-        p = self.manager_exec("juicefs", "sync", *flags, uri + (path + "/" if path else ""), "file://" + out + "/", env=env, check=False)
+        p = self.manager_exec("juicefs", "sync", *flags, *more, uri + (path + "/" if path else ""), "file://" + out + "/", env=env, check=False)
         host = self.work / "restore" / out.split("/")[-1]
         got = {}
         if p.returncode == 0 and host.exists():
@@ -357,6 +362,12 @@ juicefs sync /root/d/ minio://minio:9000/zpool/zpool/meta/""" % name)
         return sorted(set(hits))
 
 
+def no_login(lab, kind, text):
+    """The text of a failed run names neither the user nor the password."""
+    user, pw = lab.login[kind]
+    return not any(v in text for v in (user, urllib.parse.quote(user), urllib.parse.quote_plus(user), pw, pw[:-6]))
+
+
 def corpus():
     now = time.time()
     f = {"clips/clip%02d.mov" % i: (os.urandom(20000 + i * 977), now - 86400 * i - 60) for i in range(20)}
@@ -385,9 +396,18 @@ def warnings(lab, prefix):
     return [w for w in (r or {}).get("safety", {}).get("warnings", []) if w["code"].startswith("backup_") and prefix in w["message"]]
 
 
+def cause(lab, kind, what, schedule, job, want):
+    """The history names the cause of a failed run, without the login."""
+    text = lab.history(schedule, job.get("id")).get("error", "")
+    row("%s: %s, cause in the history" % (kind, what), "named, no login",
+        ("named" if want in text else "not named") + (", no login" if no_login(lab, kind, text) else ", WITH A LOGIN"), text[:230])
+
+
 def checks(lab):
     files = corpus()
     lab.write_volume(SRC, files)
+    # Two links that cannot be followed: the history says how many.
+    sh("docker", "exec", lab.cid("juicefs"), "sh", "-ec", 'cd "$1/clips"; ln -s nothing-here lost; ln -s /etc/hostname outside', "sh", SRC)
     odd = "/jfs/data/Job #7 50% cut"
     lab.write_volume(odd, {"a.txt": (b"odd source", None)})
     threading.Thread(target=lab.sample_argv, daemon=True).start()
@@ -404,6 +424,9 @@ def checks(lab):
 
     # First backup, before any metadata dump exists.
     first = {k: lab.backup("to-" + k) for k in KINDS}
+    # A second JuiceFS volume keeps links as links: none is left out there.
+    row("links left out, in the history", " ".join("%s:%d" % (k, 0 if k == "jfs" else 2) for k in KINDS), " ".join(
+        "%s:%d" % (k, lab.history("to-" + k, first[k][1].get("id")).get("skipped_links", 0)) for k in KINDS))
     for k in KINDS:
         row("%s: first backup" % k, "done", first[k][0], (first[k][1].get("error") or "%.1f s" % ((first[k][1].get("finished_at", 0) - first[k][1].get("started_at", 0)) / 1000)).strip().split("\n")[-1][-150:])
     state, end = lab.backup("to-sftp-key")
@@ -428,7 +451,20 @@ def checks(lab):
     for k in KINDS:
         row("%s: backup after a change" % k, "done", second[k][0])
         row("%s: restored into an empty folder" % k, "%d of %d equal" % (len(want), len(want)), compare(want, got[k]))
-        row("%s: metadata dump beside the files" % k, "yes", "yes" if any(dump in n for n in got[k]) else "no")
+
+    # The dump lists the whole volume: it goes with a backup of /jfs only.
+    for k in KINDS:
+        lab.schedule("whole-" + k, k, source="/jfs", path="whole")
+    whole = {k: lab.backup("whole-" + k) for k in KINDS}
+    with ThreadPoolExecutor(3) as ex:
+        with_dump = dict(zip(KINDS, ex.map(lambda k: lab.dumps_at(k, "whole"), KINDS)))
+        without = dict(zip(KINDS, ex.map(lambda k: lab.dumps_at(k, "nightly"), KINDS)))
+        got = dict(zip(KINDS, ex.map(lambda k: lab.restore(k, "whole"), KINDS)))
+    for k in KINDS:
+        row("%s: dump with a backup of a folder" % k, "none", " ".join(without[k]) or "none")
+        row("%s: dump with a backup of the whole volume" % k, "done, the newest dump", "%s, %s" % (whole[k][0], "the newest dump" if with_dump[k] == [dump] else with_dump[k]))
+        row("%s: whole volume restored, no dump in it" % k, "%d of %d equal, 0 dumps" % (len(want), len(want)), "%s, %d dumps" % (
+            compare({SRC[len("/jfs/"):] + "/" + n: d for n, d in want.items()}, got[k]), sum("dump-" in n for n in got[k])))
 
     lab.schedule("odd", "file", source=odd, path="odd")
     lab.backup("odd")
@@ -442,7 +478,17 @@ def checks(lab):
         state, end = lab.backup("bad-" + k)
         row("%s: backup, wrong password" % k, "error", state)
         row("%s: Overview warns" % k, "warn", (warnings(lab, "bad-" + k) or [{"level": "no warning"}])[0]["level"])
+        cause(lab, k, "wrong password", "bad-" + k, end, "login or access refused")
         lab.api("DELETE", "/api/schedules/bad-" + k)
+
+    # A destination with a 4 MiB disk.
+    lab.schedule("full-webdav", "webdav", path="full/x")
+    if lab.destination("sftp-full", "sftp", {**lab.config("sftp"), "path": "/full"}) == "ok":
+        lab.schedule("full-sftp", "sftp-full")
+    for k, want in (("webdav", "disk full or quota reached"), ("sftp", "often its disk is full")):  # OpenSSH only says "Failure"
+        state, end = lab.backup("full-" + k)
+        row("%s: backup to a full disk" % k, "error", state)
+        cause(lab, k, "full disk", "full-" + k, end, want)
 
     # Stop a running backup, and lose the Manager in the middle of another.
     lab.schedule("slow", "s3", path="slow", bw_limit=8)
@@ -459,6 +505,12 @@ def checks(lab):
     until(lambda: lab.api("GET", "/api/sources")[0] == 200, 60)
     row("Manager killed during a backup: history", "error", lab.history("slow", job)["state"])
     row("Manager killed during a backup: Overview warns", "warn", (warnings(lab, "slow") or [{"level": "no warning"}])[0]["level"])
+    # The servers are gone.
+    lab.compose("stop", "--timeout", "0", *["offsite-" + k for k in WITH_LOGIN])
+    for k in WITH_LOGIN:
+        state, end = lab.backup("to-" + k, 120)
+        row("%s: backup, server is gone" % k, "error", state, "%.1f s" % ((end.get("finished_at", 0) - end.get("started_at", 0)) / 1000))
+        cause(lab, k, "server is gone", "to-" + k, end, "no connection")
     lab.api("GET", "/api/destinations")
     leaks = lab.leaks()
     row("places where a destination login can be read", "0", str(len(leaks)), ", ".join(leaks))

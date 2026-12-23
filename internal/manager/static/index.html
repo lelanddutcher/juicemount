@@ -789,9 +789,12 @@
             Cron-scheduled syncs against your saved destination profiles.
             Each fire creates a normal job you can watch in the Migrations
             tab. Configure destinations first; schedules reference them by name.
-            To back up the volume, pick "Out of JuiceFS" and a folder below
-            <code>/jfs</code>. The newest metadata dump goes with the files.
+            To back up the volume, pick "Out of JuiceFS" and <code>/jfs</code>
+            (the whole volume) or a folder below it.
             Nothing is ever deleted at a destination.
+          </p>
+          <p class="hint">
+            Only a backup of the whole volume (<code>/jfs</code>) also copies the newest metadata dump: the names, sizes and dates of all files in the volume.
           </p>
           <p id="backups-warning" class="error" hidden></p>
         </div>
@@ -811,7 +814,7 @@
               </label>
               <label class="field">
                 <span>Source path (absolute)</span>
-                <input id="backups-source" type="text" placeholder="/jfs/data" required>
+                <input id="backups-source" type="text" placeholder="/jfs" required>
               </label>
               <label class="field">
                 <span>Direction</span>
