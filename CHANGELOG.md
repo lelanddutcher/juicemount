@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### App
+
+- **Search window:** the arrow keys move through the results while you type.
+  Command-Y previews the selected result (Space only does it when the list has
+  the focus). The folder menu lists the real folders of the volume. When the
+  volume is unmounted, the old results and the folder choice go away. The "._"
+  files that macOS writes next to a file are no longer in the results.
+
 ### Server
 
 - Link becomes ready on a NAS that cannot reach GitHub. Headscale asked GitHub
