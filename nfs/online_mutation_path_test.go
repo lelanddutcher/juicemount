@@ -202,13 +202,13 @@ func TestOnlineMutationReplacementBeforeCompletionRetainsIntent(t *testing.T) {
 	}
 }
 
-func TestOnlineMutationLegacyCreateUsesIntentForExistingName(t *testing.T) {
+func TestOnlineMutationTruncateAfterCreateOfExistingNameUsesIntent(t *testing.T) {
 	jfs, store, root := newIntegrityHarness(t)
 	seedFile(t, jfs, store, root, "reel.mov", patternedPayload(4096, 197))
 	seen := false
 	jfs.handler.testBeforeInPlaceMutation = func(_, operation string) error {
 		if operation != "truncate" {
-			t.Fatalf("legacy CREATE operation = %q, want truncate", operation)
+			t.Fatalf("operation = %q, want truncate", operation)
 		}
 		requirePathIntent(t, store, "truncate", 4096, 0)
 		if got := len(onDisk(t, root, "reel.mov")); got != 4096 {
@@ -217,7 +217,15 @@ func TestOnlineMutationLegacyCreateUsesIntentForExistingName(t *testing.T) {
 		seen = true
 		return nil
 	}
-	f, err := jfs.Create("reel.mov")
+	if f, err := jfs.Create("reel.mov"); !errors.Is(err, os.ErrExist) {
+		_ = closeNamespaceFile(f)
+		t.Fatalf("CREATE of an existing file = %v, want EEXIST", err)
+	}
+	if got := len(onDisk(t, root, "reel.mov")); got != 4096 || seen {
+		t.Fatalf("CREATE changed the existing file: %d bytes", got)
+	}
+	// What macOS does next for O_TRUNC.
+	f, err := jfs.OpenFile("reel.mov", os.O_RDWR|os.O_TRUNC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +233,7 @@ func TestOnlineMutationLegacyCreateUsesIntentForExistingName(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !seen || store.LookupByPath("reel.mov").Size != 0 || len(onDisk(t, root, "reel.mov")) != 0 {
-		t.Fatal("existing legacy CREATE did not publish journaled zero EOF")
+		t.Fatal("the truncate did not publish a journaled zero EOF")
 	}
 	if err := os.WriteFile(filepath.Join(root, "unmirrored.mov"), []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)

@@ -23,14 +23,22 @@ const (
 type CreateHow struct {
 	Mode     uint32
 	Verifier [8]byte
+	// Size is the size an UNCHECKED or GUARDED request sets, or nil.
+	Size *uint64
 }
+
+// ExistingFile is implemented by what CreateMode returns for an UNCHECKED
+// create of a file that was already there. The file keeps its bytes, and of the
+// request's attributes only the size applies to it.
+type ExistingFile interface{ Existing() bool }
 
 // ModeCreator is implemented by a filesystem that serves the CREATE mode
 // itself (RFC 1813 section 3.3.8). GUARDED must refuse a name that already
 // exists with os.ErrExist, which is answered NFS3ERR_EXIST. EXCLUSIVE must too,
 // unless the file there is the one an EXCLUSIVE create with the same verifier
-// made: that request is its resend and succeeds. UNCHECKED must not replace an
-// existing file with a new object: the reply's handle is the existing file's.
+// made: that request is its resend and succeeds. UNCHECKED must not replace or
+// empty an existing file. With a size it returns an ExistingFile; without one it
+// may refuse with os.ErrExist too (nfs.createOfExisting says why).
 // A filesystem without it gets Create for every mode.
 type ModeCreator interface {
 	CreateMode(path string, how CreateHow) (billy.File, error)
@@ -64,6 +72,7 @@ func onCreate(ctx context.Context, w *response, userHandle Handler) error {
 			return &NFSStatusError{NFSStatusInval, err}
 		}
 		attrs = sattr
+		createHow.Size = sattr.SetSize
 	} else if how == CreateExclusive {
 		// [JM5] macOS uses exclusive mode for atomic file creation (O_EXCL).
 		// It is served here rather than refused NOTSUPP, which made macOS
@@ -139,27 +148,37 @@ func onCreate(ctx context.Context, w *response, userHandle Handler) error {
 		file, err = fs.Create(newFilePath)
 	}
 	if err != nil {
-		Log.Errorf("Error Creating: %v", err)
+		if errors.Is(err, os.ErrExist) {
+			Log.Debugf("CREATE %q: %v", newFilePath, err)
+		} else {
+			Log.Errorf("Error Creating %q: %v", newFilePath, err)
+		}
 		// A CREATE against a full write spool (nfs.ErrSpoolFull wraps
 		// syscall.ENOSPC) must surface as NFS3ERR_NOSPC ("disk full"),
 		// not EACCES. Everything else keeps the legacy Access mapping.
 		if errors.Is(err, syscall.ENOSPC) {
 			return &NFSStatusError{NFSStatusNoSPC, err}
 		}
-		// GUARDED or EXCLUSIVE found the name taken.
-		if how != CreateUnchecked && errors.Is(err, os.ErrExist) {
+		// The name is taken.
+		if errors.Is(err, os.ErrExist) {
 			return &NFSStatusError{NFSStatusExist, err}
 		}
 		return writeRefusalStatus(err, NFSStatusAccess)
 	}
 	if err := file.Close(); err != nil {
-		Log.Errorf("Error Creating: %v", err)
+		Log.Errorf("Error Creating %q: %v", newFilePath, err)
 		return writeRefusalStatus(err, NFSStatusAccess)
 	}
 
 	fp := userHandle.ToHandle(fs, newFile)
 	changer := userHandle.Change(fs)
-	if attrs != nil {
+	if ex, ok := file.(ExistingFile); ok && ex.Existing() && attrs != nil {
+		// RFC 1813 section 3.3.8: the size is applied, or the call fails.
+		size := &SetFileAttributes{SetSize: attrs.SetSize}
+		if err := size.Apply(changer, fs, newFilePath); err != nil {
+			return nfsStatusErrorFrom(err)
+		}
+	} else if attrs != nil {
 		if err := attrs.Apply(changer, fs, newFilePath); err != nil {
 			// [JM5] Non-fatal: attribute application can fail for ._resource
 			// fork files that don't persist on JuiceFS. Log but don't fail

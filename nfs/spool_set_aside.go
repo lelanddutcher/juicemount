@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -151,24 +152,61 @@ type heldCompletion struct {
 	tries int
 	looks int // answers that did not show the uploaded file
 	due   time.Time
+
+	// main is the file that an uploaded "._" file belongs to, as it was when
+	// the "._" file was last known to be on the server (sidecar_restore.go).
+	main mainFile
+
+	// unproved: the content of the server's copy is not known to be right. It
+	// is compared with the local copy (heldCopyIsWhole).
+	unproved  bool
+	own       ownBytes // the result, for one state of the server's copy
+	compares  int
+	comparing bool
 }
 
-// retryCompletionLater puts row on the list finishHeldWork works through.
-func (d *Drainer) retryCompletionLater(id int64, cause error) {
-	d.heldMu.Lock()
+// heldLocked returns the entry of a row, a new one if there is none. The caller
+// that found the failure sets when it is due (retryCompletionLater); the minute
+// only covers a caller that does not.
+func (d *Drainer) heldLocked(id int64) *heldCompletion {
 	h := d.held[id]
 	if h == nil {
-		h = &heldCompletion{}
+		h = &heldCompletion{cause: errors.New("the last upload step did not finish"), due: time.Now().Add(time.Minute)}
 		if d.held == nil {
 			d.held = make(map[int64]*heldCompletion)
 		}
 		d.held[id] = h
 	}
-	h.tries++
-	if errors.Is(cause, errServerCopyNotSeen) {
+	return h
+}
+
+// noteHeld records something about a held row for the next look at it.
+func (d *Drainer) noteHeld(id int64, note func(*heldCompletion)) {
+	d.heldMu.Lock()
+	defer d.heldMu.Unlock()
+	note(d.heldLocked(id))
+}
+
+// retryCompletionLater puts row on the list finishHeldWork works through. Only
+// failures of the same kind make the wait longer: a save that waits for this
+// row must hear of its end within settleGrace. No cause means that nothing
+// failed: another operation had the name, or the copy is being compared. A save
+// that asks again and again must not push the row back.
+func (d *Drainer) retryCompletionLater(id int64, cause error) {
+	d.heldMu.Lock()
+	h := d.heldLocked(id)
+	attempts := 1
+	switch {
+	case cause == nil:
+		cause = h.cause
+	case errors.Is(cause, errServerCopyNotSeen):
 		h.looks++
+		attempts = h.looks
+	default:
+		h.tries++
+		attempts = h.tries
 	}
-	h.cause, h.due = cause, time.Now().Add(d.backoffDuration(h.tries))
+	h.cause, h.due = cause, time.Now().Add(d.backoffDuration(attempts))
 	delay := time.Until(h.due)
 	d.heldMu.Unlock()
 	d.scheduleDelayedWake(delay)
@@ -196,7 +234,7 @@ func (d *Drainer) finishHeldWork(rt drainRoute) (unsettled bool) {
 	due := make(map[int64]heldCompletion)
 	d.heldMu.Lock()
 	for id, h := range d.held {
-		if !time.Now().Before(h.due) {
+		if !h.comparing && !time.Now().Before(h.due) {
 			due[id] = *h
 		}
 	}
@@ -204,10 +242,9 @@ func (d *Drainer) finishHeldWork(rt drainRoute) (unsettled bool) {
 	for id, h := range due {
 		again, err := d.finishHeldCompletion(rt, id, h)
 		if again || err != nil {
-			if err == nil {
-				err = h.cause
+			if err != nil {
+				log.Printf("drainer: the last upload step of row %d will be tried again: %v", id, err)
 			}
-			log.Printf("drainer: the last upload step of row %d will be tried again: %v", id, err)
 			d.retryCompletionLater(id, err)
 			continue
 		}
@@ -219,7 +256,7 @@ func (d *Drainer) finishHeldWork(rt drainRoute) (unsettled bool) {
 }
 
 // finishHeldCompletion decides by the row's durable state. again asks for a
-// later try.
+// later try; without an error nothing failed (retryCompletionLater).
 func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion) (again bool, err error) {
 	meta := d.spool.Meta()
 	row, err := meta.Get(id)
@@ -250,17 +287,51 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 	}
 	dest := filepath.Join(d.fuseRoot, row.NFSPath)
 	st, err := d.nsLstatUnix(rt, dest)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
 		return true, err
+	}
+	if missing && !rt.active() {
+		// Without the mount, every path below it reads as "no such file".
+		if ok, why := pin.FUSEIdentityFresh(); !ok {
+			return true, fmt.Errorf("%s: %w", why, pin.ErrFUSEIdentityGate)
+		}
 	}
 	// Compare the inode only: a new mount has another device number.
 	proven := err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size == row.Size &&
 		backingIdentityMatches(0, uint64(st.Ino), result.BackingIdentity)
+	different := false // read, and not this save's bytes
+	if h.unproved && row.LastError != metadata.HeldCopyUnproved {
+		if err := meta.MarkHeldCopyUnproved(id); err != nil { // the next start must know it too
+			return true, err
+		}
+	}
+	if proven && (h.unproved || row.LastError == metadata.HeldCopyUnproved) {
+		var decided bool
+		if proven, decided, err = d.heldCopyIsWhole(rt, row, h, dest, &st); err != nil || !decided {
+			return true, err
+		}
+		different = !proven
+	}
+	main, isSidecar := mainFileOf(row.NFSPath)
+	if isSidecar && proven {
+		seen := d.lookAtMainFile(rt, main)
+		d.noteHeld(id, func(h *heldCompletion) { h.main = seen })
+	}
 	if !proven {
-		if h.looks < heldCompletionLooks {
+		if h.looks < heldCompletionLooks && !different {
 			return true, fmt.Errorf("%w: %q", errServerCopyNotSeen, row.NFSPath)
 		}
 		if _, err := os.Lstat(row.SpoolFile); err == nil {
+			if isSidecar && missing {
+				took, err := d.macOSTookSidecar(rt, main, h.main)
+				if took && err == nil {
+					err = d.sendSidecarAgain(row, item, result)
+				}
+				if took || err != nil {
+					return err != nil, err
+				}
+			}
 			moved, err := d.spool.setAsideFile(row.SpoolFile, row.NFSPath,
 				"The server's copy of this file changed or was removed before this Mac could confirm its upload, so this Mac's copy was not deleted.")
 			if err != nil {
@@ -290,12 +361,68 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 	}); err != nil {
 		return true, err
 	}
+	if !proven && d.ns != nil {
+		// This Mac listed the file it uploaded. Show what the server has.
+		if err := d.ns.settleName(row.NFSPath); err != nil {
+			jmlog.Info("the listing of a set-aside file is not corrected yet", "path", row.NFSPath, "error", err.Error())
+		}
+	}
 	d.metrics.DrainsSucceeded.Add(1)
 	d.lastDrainSuccessNanos.Store(time.Now().UnixNano())
 	if d.onDrainSucceeded != nil {
 		d.onDrainSucceeded(row.NFSPath)
 	}
 	return false, nil
+}
+
+var errHeldCopyUnread = errors.New("the server's copy could not be compared with this Mac's copy")
+
+// heldCopyIsWhole reports whether the server's copy has the bytes of the local
+// one. Reading it can take long, so that happens beside the dispatcher and
+// without the name's lease: decided=false asks the caller to come back. A result
+// counts only for the state of the file that it was made for. A file that never
+// stays the same is another client's.
+func (d *Drainer) heldCopyIsWhole(rt drainRoute, row *metadata.SpoolRow, h heldCompletion, dest string, st *unix.Stat_t) (whole, decided bool, err error) {
+	if _, err := os.Lstat(row.SpoolFile); os.IsNotExist(err) {
+		return true, true, nil // an earlier look proved it and removed the local copy
+	} else if err != nil {
+		return false, false, err
+	}
+	switch {
+	case h.own.covers(st):
+		return h.own.why == "", true, nil
+	case h.compares >= ownBytesProofLimit:
+		return false, true, nil
+	}
+	d.noteHeld(row.ID, func(h *heldCompletion) { h.comparing = true })
+	examined := *st
+	d.inFlight.Add(1)
+	go func() {
+		defer d.inFlight.Done()
+		var own ownBytes
+		var err error
+		release, admitted := d.acquireDrainFUSESlotFor(false)
+		if admitted {
+			own, err = d.proveOwnBytes(rt, row, metadata.SpoolBase{Kind: metadata.SpoolBaseClaimed}, dest, examined)
+			release()
+		}
+		if err != nil {
+			log.Printf("drainer: compare the server's copy of row %d: %v", row.ID, err)
+		}
+		d.noteHeld(row.ID, func(h *heldCompletion) {
+			h.comparing = false
+			if admitted && err == nil {
+				h.own, h.due = own, time.Time{}
+				h.compares++
+			}
+		})
+		if admitted && err == nil {
+			d.wakeNonBlocking()
+		} else {
+			d.retryCompletionLater(row.ID, errors.Join(errHeldCopyUnread, err))
+		}
+	}()
+	return false, false, nil
 }
 
 // repeatDrainEffects applies the mode and drops stale read caches again. After

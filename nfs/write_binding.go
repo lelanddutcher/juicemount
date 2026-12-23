@@ -394,7 +394,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err error) {
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
-		return 0, errFUSETimeout
+		return 0, f.handler.namespace.refusal(f.name)
 	}
 	defer func() { op.finish(err) }()
 	unlock := f.handler.lockInPlaceMutation(f.name, true)

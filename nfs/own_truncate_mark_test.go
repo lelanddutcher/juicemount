@@ -15,7 +15,7 @@ import (
 // UNCHECKED over an existing file, a SETATTR of the size, and a truncate on
 // a handle that WROTE before (whose WRITE interval must not be reused).
 func TestOwnTruncateMarksItsOwnBytes(t *testing.T) {
-	for _, entry := range []string{"open_trunc", "create_unchecked", "setattr_size", "after_write"} {
+	for _, entry := range []string{"open_trunc", "setattr_size", "after_write"} {
 		t.Run(entry, func(t *testing.T) {
 			jfs, store, fuseRoot := newIntegrityHarness(t)
 			const path = "reel.mov"
@@ -40,8 +40,6 @@ func TestOwnTruncateMarksItsOwnBytes(t *testing.T) {
 				if err := f.Close(); err != nil {
 					t.Fatal(err)
 				}
-			case "create_unchecked":
-				createModeOnce(t, jfs, path, nfslib.CreateHow{Mode: nfslib.CreateUnchecked}, false)
 			case "setattr_size":
 				size := uint64(4096)
 				want = 4096

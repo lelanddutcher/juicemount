@@ -85,14 +85,20 @@ var drainStageSeq struct {
 	n uint64
 }
 
-// drainStagePrefix is the drainer's stage name prefix. It extends the stream
-// partial prefix so the mirror, farm and readdir filters already hide it.
-const drainStagePrefix = streamTempPrefix + "drain-"
+// drainStagePrefix is the drainer's stage name prefix: the stream partial
+// prefix, which the mirror, farm and readdir filters hide, behind "._".
+//
+// The "._" is for macOS. Its vn_rename (xnu bsd/vfs/kpi_vfs.c) treats "._name"
+// as a part of "name" on a mount without native extended attributes: renaming a
+// stage over clip.mov deleted ._clip.mov on the volume, because the stage has
+// no "._" file of its own. That lost the Finder data of the file just uploaded.
+// The kernel leaves a rename alone when the source name starts with "._".
+const drainStagePrefix = metadata.StreamPartialSidecar + streamTempPrefix + "drain-"
 
 // drainStageName matches exactly the names drainStagePath produces:
 // prefix + spool instance ID (16 hex) + "-" + rowID + "-" + creation UnixNano
-// (hex) + "-" + sequence + "-" + base.
-var drainStageName = regexp.MustCompile(`^` + regexp.QuoteMeta(drainStagePrefix) + `([0-9a-f]{16})-([0-9]+)-([0-9a-f]+)-([0-9]+)-`)
+// (hex) + "-" + sequence + "-" + base. Older versions wrote no "._".
+var drainStageName = regexp.MustCompile(`^(?:\._)?` + regexp.QuoteMeta(streamTempPrefix+"drain-") + `([0-9a-f]{16})-([0-9]+)-([0-9a-f]+)-([0-9]+)-`)
 
 // The spool instance ID makes stage names unique across Macs that share a
 // volume: row IDs are per-spool AUTOINCREMENT and collide between machines.
@@ -1028,6 +1034,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 	}
 	var preClaim metadata.SpoolBase
 	staged := false
+	var over uint64 // the file this install takes the name from
 	if stage.replace == nil {
 		// A new name: claim the complete, synced stage BEFORE the rename,
 		// persisted. The rename can land on the server and still report an
@@ -1058,6 +1065,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		st, lerr := d.nsLstatUnix(rt, dest)
 		switch {
 		case lerr == nil && stage.replace.matches(&st):
+			over = stage.replace.ino
 			err = d.nsRename(rt, stage.path, dest, 0)
 		case lerr == nil:
 			published, cerr := d.installConflictCopy(rt, stage, dest)
@@ -1099,7 +1107,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		if op != nil {
 			op.mutated = true
 		}
-		d.recordInstalledIdentity(row.ID, stage.dev, stage.ino)
+		d.recordPlacedIdentity(row.ID, stage.dev, stage.ino, over)
 		// H-8B: the name now holds THIS row's complete inode. A retry (a
 		// completion that failed after the install) adopts it untainted, and
 		// never conflict-copies it. Best-effort: on error the in-memory
@@ -1158,10 +1166,22 @@ func (d *Drainer) recordInstalled(row *metadata.SpoolRow, f drainWriteFile) {
 type installedIdentity struct {
 	dev, ino uint64
 	at       time.Time
+	// placed: the row gave the name a new file, and over is the inode that the
+	// name had before (0: none). Otherwise it wrote into the file that is there.
+	placed bool
+	over   uint64
 }
 
 func (d *Drainer) recordInstalledIdentity(rowID int64, dev, ino uint64) {
-	if ino == 0 {
+	d.recordIdentity(rowID, installedIdentity{dev: dev, ino: ino})
+}
+
+func (d *Drainer) recordPlacedIdentity(rowID int64, dev, ino, over uint64) {
+	d.recordIdentity(rowID, installedIdentity{dev: dev, ino: ino, placed: true, over: over})
+}
+
+func (d *Drainer) recordIdentity(rowID int64, id installedIdentity) {
+	if id.ino == 0 {
 		return
 	}
 	d.installedMu.Lock()
@@ -1178,7 +1198,8 @@ func (d *Drainer) recordInstalledIdentity(rowID int64, dev, ino uint64) {
 			}
 		}
 	}
-	d.installed[rowID] = installedIdentity{dev: dev, ino: ino, at: time.Now()}
+	id.at = time.Now()
+	d.installed[rowID] = id
 }
 
 // olderRowInstalledDest reports whether dest is the inode an UNFINISHED older

@@ -49,9 +49,7 @@ func TestResumedUploadNeverReplacesOtherBytes(t *testing.T) {
 			if err := unix.Lstat(dest, &st); err != nil {
 				t.Fatal(err)
 			}
-			if err := jfs.handler.store.Insert(metadata.MakeEntry(name, false, st.Size, time.Unix(st.Mtim.Unix()), uint64(st.Ino))); err != nil {
-				t.Fatal(err)
-			}
+			// This Mac does not list the file yet: a CREATE of a listed one is refused.
 			simulateNFSCreateThenWrite(t, jfs, name, mine, 32<<10)
 			spool.sweepOnce(0)
 			// The state an app leaves that stopped after its claim.
@@ -101,9 +99,7 @@ func TestResumeComparesAgainWhenTheFileChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	ino := inodeOfPath(t, dest)
-	if err := jfs.handler.store.Insert(metadata.MakeEntry(name, false, 40<<10, time.Now(), ino)); err != nil {
-		t.Fatal(err)
-	}
+	// This Mac does not list the file yet: a CREATE of a listed one is refused.
 	simulateNFSCreateThenWrite(t, jfs, name, mine, 32<<10)
 	spool.sweepOnce(0)
 	if _, err := jfs.handler.store.DB().Exec(`UPDATE spool_entries SET drain_state='draining',
@@ -140,9 +136,7 @@ func TestResumeEndsAsConflictCopyWhenTheFileKeepsChanging(t *testing.T) {
 		t.Fatal(err)
 	}
 	ino := inodeOfPath(t, dest)
-	if err := jfs.handler.store.Insert(metadata.MakeEntry(name, false, 40<<10, time.Now(), ino)); err != nil {
-		t.Fatal(err)
-	}
+	// This Mac does not list the file yet: a CREATE of a listed one is refused.
 	simulateNFSCreateThenWrite(t, jfs, name, mine, 32<<10)
 	spool.sweepOnce(0)
 	if _, err := jfs.handler.store.DB().Exec(`UPDATE spool_entries SET drain_state='draining',
