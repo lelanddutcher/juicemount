@@ -213,3 +213,30 @@ func TestSecondNameKeepsItsNumber(t *testing.T) {
 		t.Errorf("after REMOVE of a.mov the handle of b.mov leads to %v, %v", at, err)
 	}
 }
+
+// A teammate renames the former version once more and saves a new file under its
+// name. This Mac has heard of the new file only. The handle of the former version
+// waits for its file. It does not go to our save, which holds the same inode.
+func TestFormerVersionRenamedOnceMore(t *testing.T) {
+	v := newPeerVolume(t)
+	shortWait(t, 150*time.Millisecond)
+	ino := v.write("clip_v1.mov", []byte("former"))
+	mine := metadata.MakeEntry("clip.mov", false, 4242, time.Now(), ino)
+	mine.LocalOnly = true
+	if err := v.h.store.Insert(mine); err != nil {
+		t.Fatal(err)
+	}
+	fh := v.h.ToHandle(v.fs, []string{"clip_v1.mov"})
+	r := v.redis()
+	r.file(ino, 1)
+	if err := os.Rename(filepath.Join(v.root, "clip_v1.mov"), filepath.Join(v.root, "clip_v2.mov")); err != nil {
+		t.Fatal(err)
+	}
+	r.file(v.write("clip_v1.mov", []byte("a new file")), 1)
+	v.mirror("clip_v1.mov")
+	for _, kind := range []metadata.WaitKind{metadata.WaitRead, metadata.WaitWrite} {
+		if _, at, err := v.h.fromHandle(fh, kind); writeAnswer(err) != "try later" {
+			t.Errorf("kind %v: the handle leads to %v, %v; want try later", kind, at, err)
+		}
+	}
+}

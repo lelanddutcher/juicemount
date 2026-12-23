@@ -118,3 +118,67 @@ func TestWriteOfAnUnknownFileEnds(t *testing.T) {
 		t.Errorf("the teammate's file holds %q", body)
 	}
 }
+
+// What says that a file is gone is remembered while Redis does not answer. And
+// it is remembered only of a file that is gone.
+func TestWhichFilesAreKnownToBeGone(t *testing.T) {
+	setup := func(t *testing.T) (v *peerVolume, r *dirRedis, inode uint64, handle []byte) {
+		v = newPeerVolume(t)
+		shortWait(t, 100*time.Millisecond)
+		inode = v.write("a.mov", []byte("first version"))
+		v.mirror("a.mov")
+		return v, v.redis(), inode, v.h.ToHandle(v.fs, []string{"a.mov"})
+	}
+	t.Run("Redis said it", func(t *testing.T) {
+		v, r, _, handle := setup(t)
+		v.replace("a.mov", []byte("TEAMMATE DATA"))
+		v.mirror("a.mov")
+		for _, silent := range []bool{false, true} {
+			r.mu.Lock()
+			r.silent = silent
+			r.mu.Unlock()
+			if _, err := v.writeThrough(handle, "OLD!"); writeAnswer(err) != "stale" {
+				t.Errorf("Redis silent %v: the write got %q, want stale", silent, writeAnswer(err))
+			}
+		}
+	})
+	t.Run("another name of the file", func(t *testing.T) {
+		v, r, inode, _ := setup(t)
+		r.set(1, map[string]uint64{"a.mov": inode, "b.mov": inode})
+		if err := os.Link(filepath.Join(v.root, "a.mov"), filepath.Join(v.root, "b.mov")); err != nil {
+			t.Fatal(err)
+		}
+		if v.h.ToHandle(v.fs, []string{"b.mov"}) == nil {
+			t.Fatal("precondition: the second name is listed")
+		}
+		if err := v.fs.Rename("b.mov", "a.mov"); err != nil {
+			t.Fatal(err)
+		}
+		if v.h.endedInodes.has(inode) {
+			t.Error("a rename over another name of the same file ended the file")
+		}
+	})
+	t.Run("the former version has another name", func(t *testing.T) {
+		v, r, inode, _ := setup(t)
+		r.set(1, map[string]uint64{"a_v1.mov": inode})
+		mine := metadata.MakeEntry("a.mov", false, 10, time.Now(), inode)
+		mine.LocalOnly = true
+		if err := v.h.store.Insert(mine); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(v.root, "a.mov"), filepath.Join(v.root, "a_v1.mov")); err != nil {
+			t.Fatal(err)
+		}
+		if v.h.ToHandle(v.fs, []string{"a_v1.mov"}) == nil {
+			t.Fatal("precondition: the former version is listed")
+		}
+		v.write("b.mov", []byte("our next save"))
+		v.mirror("b.mov")
+		if err := v.fs.Rename("b.mov", "a.mov"); err != nil {
+			t.Fatal(err)
+		}
+		if v.h.endedInodes.has(inode) {
+			t.Error("our rename over our own save ended the version that a teammate renamed")
+		}
+	})
+}

@@ -235,3 +235,40 @@ func TestRenameOfASaveWithAFormerVersion(t *testing.T) {
 	v.leads("with the former version listed", formerInode, "final.mov")
 	v.leads("with the former version listed", v.number, "clip_v1.mov")
 }
+
+// A file has two names. This Mac saves over the first, and a teammate deletes
+// the second. The handle of the second never becomes the save's, at no step.
+func TestHandleOfADeletedSecondName(t *testing.T) {
+	s, _ := openStoreWithSpool(t)
+	v := &formerVersion{T: t, s: s}
+	first := MakeEntry("a.mov", false, 6, time.Unix(1690000000, 0), formerInode)
+	if err := s.Insert(first); err != nil {
+		t.Fatal(err)
+	}
+	second := MakeEntry("b.mov", false, 6, time.Unix(1690000000, 0), formerInode)
+	s.YieldInode(second, 2)
+	if second.Inode == formerInode {
+		t.Fatal("precondition: the second name has a number of its own")
+	}
+	if _, err := s.InsertFromFeed(second); err != nil {
+		t.Fatal(err)
+	}
+	v.leads("both names listed", second.Inode, "b.mov")
+	s.DeleteFromCache("b.mov")
+	if err := s.Delete("b.mov"); err != nil {
+		t.Fatal(err)
+	}
+	v.leads("the first name has the file", second.Inode, "a.mov")
+	save := first.snapshot()
+	save.LocalOnly = true
+	if err := s.Insert(save); err != nil {
+		t.Fatal(err)
+	}
+	v.leads("our save waits at the first name", second.Inode, "")
+	s.NoteFileInode("a.mov", formerInode, uploadedInode)
+	save = first.snapshot() // the row still has the former number
+	if err := s.Insert(save); err != nil {
+		t.Fatal(err)
+	}
+	v.leads("our save is uploaded", second.Inode, "")
+}

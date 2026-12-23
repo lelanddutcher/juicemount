@@ -1801,7 +1801,8 @@ func (s *Store) volumeRowLocked(inode uint64, e *Entry) *Entry {
 		// The volume's inode can be the handle of a save, or the first name of a
 		// file with several: this number has its own row while that is listed, and
 		// never becomes the save's.
-		if (apart && own) || waits(at) || s.SavedOver(at.Inode, at.Path) {
+		uploaded, _ := s.fileInodes.onVolume(at.Inode)
+		if (apart && own) || waits(at) || uploaded != at.Inode || s.SavedOver(at.Inode, at.Path) {
 			return nil
 		}
 	}
