@@ -1,0 +1,176 @@
+package nfs
+
+// A SAVE THAT WAS OPEN WHEN THE SERVICE STOPPED.
+//
+// Start-up used to set every "writing" row aside. Now it reads the record of
+// the local copy (spool_record.go) and decides:
+//
+//	no record, no bytes             the program had only created the file: open it
+//	                                again, empty
+//	no record, but bytes            nothing proves them: set aside, as before (a
+//	                                save gets its first record before its first
+//	                                byte, so this is a copy of an older build or
+//	                                a disk without attributes)
+//	record, nothing after it        the save is what its last COMMIT left. Open it
+//	                                again; after the usual idle time it is closed
+//	                                and uploaded like any other
+//	record, bytes after it          the program had not ended. If its mount is
+//	                                still there (the service died, the machine did
+//	                                not, and the export is the same), open the save
+//	                                and wait: the client sends those bytes again,
+//	                                and only its COMMIT closes the save. Otherwise
+//	                                nobody can send them: set aside as not finished
+//
+// After a stop of the whole machine the new ranges of the record must still
+// have their checksums, and a save that replaced a file in place is not
+// uploaded on the word of a record alone: a half file must not replace a whole
+// one on the server.
+//
+// The local copy is cut to the size of the record. What lies beyond it was
+// never covered by a COMMIT, and the client sends it again.
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/metadata"
+)
+
+const savedNotFinished = "This save was not finished when the app stopped: the program had sent bytes that it had not yet asked to keep, and it can no longer send them again."
+
+// reopenSave returns the entry of a writing row that can go on, or the reason
+// to set the row aside. The entry is not in the index yet.
+func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason string, cause error) {
+	owner := s.meta.Owner()
+	if r.PunchedEnd != 0 {
+		return nil, savedButUnproved, errors.New("part of the save is on the server already")
+	}
+	if _, err := s.meta.InspectSpoolContinuation(r.ID, r.NFSPath, r.SpoolFile); err != nil {
+		return nil, savedButUnproved, err
+	}
+	if witness, err := s.meta.ReplacementWitness(r); err != nil || witness != nil {
+		return nil, savedButUnproved, errors.Join(err, errors.New("a replacement in progress"))
+	}
+	mirror := owner.LookupByPath(r.NFSPath)
+	fi, err := os.Lstat(r.SpoolFile)
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, "The saved copy of this file on this Mac cannot be read.", errors.Join(err, errors.New("not a regular file"))
+	}
+	f, err := os.OpenFile(r.SpoolFile, os.O_RDWR, 0)
+	if err != nil {
+		return nil, "The saved copy of this file on this Mac cannot be read.", err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = f.Close()
+		}
+	}()
+	kept := owner.ClientsKept() // the mount of before the stop is still there
+	rec, openSeq, open, recErr := readSpoolRecord(f)
+	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile, file: f, store: s, rec: recordState{size: -1}}
+	var covered []spoolExtent
+	changed := false // the copy was written here; its date must not move
+	switch {
+	case recErr != nil && fi.Size() == 0:
+		// The program had created the file and written nothing: it is empty.
+	case recErr != nil:
+		// A build before the record, or a disk without attributes.
+		return nil, savedButUnproved, fmt.Errorf("still writing at exit, no record: %w", recErr)
+	default:
+		sameBoot := rec.Boot == bootID()
+		after := open && openSeq == rec.Seq
+		if after && !(sameBoot && kept) {
+			return nil, savedNotFinished, errors.New("bytes after the last record")
+		}
+		covered = rec.covered()
+		if n := len(covered); n > 0 && covered[n-1].end > fi.Size() {
+			return nil, savedButUnproved, fmt.Errorf("the record names %d bytes, the copy has %d", covered[n-1].end, fi.Size())
+		}
+		e.rec.has, e.rec.seq, e.rec.size = true, rec.Seq, rec.PrevSize
+		e.rec.open, e.rec.openEnded = after, after
+		e.rec.durable, e.rec.fresh = rec.Durable, rec.Fresh
+		if !sameBoot {
+			// The machine stopped. Only bytes that reached the disk are there.
+			if err := verifyFresh(f, rec); err != nil {
+				return nil, savedNotFinished, err
+			}
+			if base, _, err := s.meta.DrainBase(r.ID); err != nil ||
+				base.Kind == metadata.SpoolBasePresent || base.Kind == metadata.SpoolBaseWeak {
+				return nil, savedButUnproved, errors.Join(err, errors.New("it replaces a file in place, and nothing proves that its program had ended"))
+			}
+			changed = true
+			if err := zeroOutside(f, covered, rec.Size); err != nil {
+				return nil, "The saved copy of this file on this Mac cannot be read.", err
+			}
+			// Each range is on disk now, whatever the next record says.
+			e.rec.durable, e.rec.fresh, e.rec.size = covered, nil, rec.Size
+		}
+		e.writtenEnd = rec.Size
+		if len(covered) == 1 && covered[0].start == 0 && covered[0].end == rec.Size {
+			if h := restoreHasher(rec.Hash); h != nil {
+				e.hasher, e.hashValid = h, true
+			}
+		}
+	}
+	if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
+		return nil, savedButNameless, errors.New("no mirror entry")
+	}
+	// Cut what no record covers. The date of the save is the copy's: keep it.
+	if fi.Size() != e.writtenEnd {
+		changed = true
+		if err := f.Truncate(e.writtenEnd); err != nil {
+			return nil, "The saved copy of this file on this Mac cannot be read.", err
+		}
+	}
+	if changed {
+		if err := replacementFDSetMtime(int(f.Fd()), fi.ModTime().UnixNano()); err != nil {
+			jmlog.Warn("spool: the local copy did not keep its date", "path", r.NFSPath, "error", err.Error())
+		}
+	}
+	for _, x := range covered {
+		e.contiguousEnd, e.writtenExtents = advanceContig(e.contiguousEnd, e.writtenExtents, x.start, x.end)
+	}
+	e.cohortID.Store(r.ID)
+	e.SetInode(mirror.Inode)
+	e.writing.Store(true)
+	e.committed = e.rec.has && !e.rec.openEnded
+	e.lastWrite.Store(time.Now().UnixNano())
+	e.noteDate(fi.ModTime())
+	keep = true
+	jmlog.Info("spool: a save that was open when the app stopped is open again",
+		"path", r.NFSPath, "entry_id", r.ID, "size", e.writtenEnd, "has_record", e.rec.has,
+		"waits_for_its_program", e.rec.openEnded, "ranges", len(covered))
+	return e, "", nil
+}
+
+// zeroOutside writes zeros over every byte below size that no range covers:
+// after a stop of the machine such bytes can be from a WRITE that no record
+// lists.
+func zeroOutside(f *os.File, covered []spoolExtent, size int64) error {
+	zeros := make([]byte, 0)
+	fill := func(from, to int64) error {
+		for from < to {
+			if len(zeros) == 0 {
+				zeros = make([]byte, 1<<20)
+			}
+			n := min(to-from, int64(len(zeros)))
+			if _, err := f.WriteAt(zeros[:n], from); err != nil {
+				return err
+			}
+			from += n
+		}
+		return nil
+	}
+	at := int64(0)
+	for _, x := range covered {
+		if err := fill(at, min(x.start, size)); err != nil {
+			return err
+		}
+		at = max(at, x.end)
+	}
+	return fill(at, size)
+}

@@ -1,0 +1,616 @@
+package nfs
+
+// THE RECORD OF A SAVE THAT IS STILL OPEN.
+//
+// A save stays "writing" until no WRITE has come for some seconds. If the
+// service dies in that time, the next start finds a local copy of the right
+// length and nothing that says which of its bytes were written: a WRITE that
+// never arrived leaves zeros that look like data. So such a save used to be set
+// aside, also when the program had ended long before and had been told by a
+// COMMIT that its file was safe.
+//
+// The record is that proof. It is an extended attribute of the local copy and
+// lists the size of the save and its written ranges. It is written just before
+// the flush of a COMMIT, so the one flush makes the bytes and the record
+// durable together; a second flush would halve the speed of small copies.
+//
+// A file system may put the attribute on disk before all the bytes. After a
+// power cut the record could then name bytes that never reached the disk. So
+// the ranges written since the flush before carry a CRC-32C, and after a start
+// in another boot of the machine a range counts only if its bytes still have
+// that sum. Ranges that an earlier flush covered need none: the record that
+// lists them was made after that flush had returned. A start in the same boot
+// trusts the record as it is: the operating system still has every byte that
+// was written.
+//
+// A second attribute, "open", is set before the first WRITE after a record. It
+// says that bytes came which no record lists: the program had not ended. Such a
+// save is opened again and waits for the program to send them again, which an
+// NFS client does when the write verifier of the server has changed
+// (RFC 1813, 3.3.7 and 3.3.21). Only a COMMIT closes it.
+//
+// Nothing here changes a table. A build that does not know the attributes
+// ignores them.
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash"
+	"hash/crc32"
+	"io"
+	"os"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
+)
+
+const (
+	spoolRecordAttr = "user.jm.record"
+	spoolOpenAttr   = "user.jm.open"
+	recordMagic     = "JMR1"
+	// recordMaxBytes keeps a record inside what the smallest of the usual file
+	// systems takes for one attribute (ext4: one block). A larger one goes the
+	// way of two flushes.
+	recordMaxBytes = 3500
+	recordFlushing = 1 // written just before the flush that makes its new ranges durable
+)
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// freshRange is a range written since the last flush, with the checksum of its
+// bytes. stale: a later WRITE changed part of it, so the sum is read back from
+// the local copy when a record is made.
+type freshRange struct {
+	start, end int64
+	crc        uint32
+	stale      bool
+}
+
+// recordState is what an entry keeps for its record. Guarded by SpoolEntry.mu.
+type recordState struct {
+	off       bool          // the local copy takes no attribute: no record
+	noSoft    bool          // too many ranges for a record without a flush; the next COMMIT writes one
+	adopt     bool          // opened again after it was closed: the whole copy counts, see beforeChangeLocked
+	has       bool          // the local copy has a record
+	seq       uint64        // the counter of that record
+	open      bool          // the "open" attribute names seq
+	openEnded bool          // opened again with bytes after its record: only a COMMIT closes it
+	durable   []spoolExtent // ranges that a flush which returned covers
+	size      int64         // the size at that flush; -1: there was none
+	fresh     []freshRange  // ranges written since
+}
+
+// spoolRecord is the attribute's content.
+type spoolRecord struct {
+	RowID    int64
+	Seq      uint64
+	Flags    uint64
+	Size     int64
+	PrevSize int64 // the size at the flush before; -1: there was none
+	Inode    uint64
+	Boot     [16]byte
+	Path     string
+	Durable  []spoolExtent
+	Fresh    []freshRange
+	Hash     []byte // SHA-256 state of [0,Size), when the save was written in order
+}
+
+func (r *spoolRecord) encode() []byte {
+	b := make([]byte, 0, 256)
+	b = append(b, recordMagic...)
+	b = binary.AppendUvarint(b, uint64(r.RowID))
+	b = binary.AppendUvarint(b, r.Seq)
+	b = binary.AppendUvarint(b, r.Flags)
+	b = binary.AppendUvarint(b, uint64(r.Size))
+	b = binary.AppendVarint(b, r.PrevSize)
+	b = binary.AppendUvarint(b, r.Inode)
+	b = append(b, r.Boot[:]...)
+	b = binary.AppendUvarint(b, uint64(len(r.Path)))
+	b = append(b, r.Path...)
+	b = binary.AppendUvarint(b, uint64(len(r.Durable)))
+	for _, x := range r.Durable {
+		b = binary.AppendUvarint(b, uint64(x.start))
+		b = binary.AppendUvarint(b, uint64(x.end-x.start))
+	}
+	b = binary.AppendUvarint(b, uint64(len(r.Fresh)))
+	for _, x := range r.Fresh {
+		b = binary.AppendUvarint(b, uint64(x.start))
+		b = binary.AppendUvarint(b, uint64(x.end-x.start))
+		b = binary.LittleEndian.AppendUint32(b, x.crc)
+	}
+	b = binary.AppendUvarint(b, uint64(len(r.Hash)))
+	b = append(b, r.Hash...)
+	return binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, castagnoli))
+}
+
+var errBadRecord = errors.New("spool: the record of the local copy is damaged")
+
+func decodeSpoolRecord(b []byte) (*spoolRecord, error) {
+	if len(b) < len(recordMagic)+4 || string(b[:len(recordMagic)]) != recordMagic ||
+		crc32.Checksum(b[:len(b)-4], castagnoli) != binary.LittleEndian.Uint32(b[len(b)-4:]) {
+		return nil, errBadRecord
+	}
+	in := bytes.NewReader(b[len(recordMagic) : len(b)-4])
+	var failed bool
+	u := func() uint64 {
+		v, err := binary.ReadUvarint(in)
+		failed = failed || err != nil
+		return v
+	}
+	take := func(n uint64) []byte {
+		if n > uint64(in.Len()) {
+			failed = true
+			return nil
+		}
+		out := make([]byte, n)
+		_, _ = io.ReadFull(in, out)
+		return out
+	}
+	r := &spoolRecord{}
+	r.RowID, r.Seq, r.Flags, r.Size = int64(u()), u(), u(), int64(u())
+	prev, err := binary.ReadVarint(in)
+	failed = failed || err != nil
+	r.PrevSize, r.Inode = prev, u()
+	copy(r.Boot[:], take(16))
+	r.Path = string(take(u()))
+	for n := u(); n > 0 && !failed; n-- {
+		start, length := int64(u()), int64(u())
+		r.Durable = append(r.Durable, spoolExtent{start, start + length})
+	}
+	for n := u(); n > 0 && !failed; n-- {
+		start, length := int64(u()), int64(u())
+		sum := take(4)
+		if failed {
+			break
+		}
+		r.Fresh = append(r.Fresh, freshRange{start: start, end: start + length, crc: binary.LittleEndian.Uint32(sum)})
+	}
+	r.Hash = take(u())
+	if failed || in.Len() != 0 || r.Size < 0 || r.PrevSize < -1 {
+		return nil, errBadRecord
+	}
+	for _, x := range r.Durable {
+		if x.start < 0 || x.end <= x.start || x.end > r.Size {
+			return nil, errBadRecord
+		}
+	}
+	for _, x := range r.Fresh {
+		if x.start < 0 || x.end <= x.start || x.end > r.Size {
+			return nil, errBadRecord
+		}
+	}
+	return r, nil
+}
+
+// covered is every range that the record says was written, joined.
+func (r *spoolRecord) covered() []spoolExtent {
+	out := append([]spoolExtent(nil), r.Durable...)
+	for _, x := range r.Fresh {
+		out = insertExtent(out, x.start, x.end)
+	}
+	return joinExtents(out)
+}
+
+// joinExtents sorts and joins ranges that touch.
+func joinExtents(exts []spoolExtent) []spoolExtent {
+	if len(exts) < 2 {
+		return exts
+	}
+	sort.Slice(exts, func(i, j int) bool { return exts[i].start < exts[j].start })
+	out := exts[:1]
+	for _, x := range exts[1:] {
+		if last := &out[len(out)-1]; x.start <= last.end {
+			last.end = max(last.end, x.end)
+			continue
+		}
+		out = append(out, x)
+	}
+	return out
+}
+
+// clipFresh cuts the ranges at size. The sum of a range that lost bytes is
+// read back later.
+func clipFresh(fresh []freshRange, size int64) []freshRange {
+	out := fresh[:0]
+	for _, x := range fresh {
+		if x.start >= size {
+			continue
+		}
+		if x.end > size {
+			x.end, x.stale = size, true
+		}
+		out = append(out, x)
+	}
+	return out
+}
+
+// noteFreshLocked records that p was written at off. The caller holds e.mu.
+func (e *SpoolEntry) noteFreshLocked(off int64, p []byte) {
+	if e.rec.off || len(p) == 0 {
+		return
+	}
+	end := off + int64(len(p))
+	fresh := e.rec.fresh
+	// The usual case: the bytes follow the last range.
+	if n := len(fresh); n > 0 && fresh[n-1].end == off {
+		last := &fresh[n-1]
+		if !last.stale {
+			last.crc = crc32.Update(last.crc, castagnoli, p)
+		}
+		last.end = end
+		return
+	}
+	merged := freshRange{start: off, end: end, crc: crc32.Checksum(p, castagnoli)}
+	out := make([]freshRange, 0, len(fresh)+1)
+	placed := false
+	for _, x := range fresh {
+		switch {
+		case x.end < merged.start:
+			out = append(out, x)
+		case x.start > merged.end:
+			if !placed {
+				out, placed = append(out, merged), true
+			}
+			out = append(out, x)
+		case x.end == merged.start && !x.stale && !merged.stale:
+			merged.crc = crc32Combine(x.crc, merged.crc, merged.end-merged.start)
+			merged.start = x.start
+		case x.start == merged.end && !x.stale && !merged.stale:
+			merged.crc = crc32Combine(merged.crc, x.crc, x.end-x.start)
+			merged.end = x.end
+		default: // they share bytes, or one of them has no sum
+			merged.start, merged.end, merged.stale = min(merged.start, x.start), max(merged.end, x.end), true
+		}
+	}
+	if !placed {
+		out = append(out, merged)
+	}
+	e.rec.fresh = out
+}
+
+// beforeChangeLocked runs before a WRITE or a change of the size reaches the
+// local copy. The caller holds e.mu.
+func (e *SpoolEntry) beforeChangeLocked() {
+	if e.rec.adopt {
+		// A closed save that is written again. All of it was flushed when it
+		// closed, and its record of that time, if it has one, is still exact.
+		e.rec = recordState{size: e.writtenEnd}
+		if e.writtenEnd > 0 {
+			e.rec.durable = []spoolExtent{{0, e.writtenEnd}}
+		}
+		if e.file != nil {
+			if rec, _, _, err := readSpoolRecord(e.file); err == nil {
+				e.rec.has, e.rec.seq = true, rec.Seq
+			}
+		}
+	}
+	if !e.rec.has && !e.rec.off && !e.rec.noSoft {
+		// The first bytes of a save: a record of what it is before them, so that
+		// a copy without a record always means "nothing is proven".
+		e.softRecordLocked()
+	}
+	e.markOpenLocked()
+}
+
+// markOpenLocked says on the local copy that bytes follow which its record does
+// not list. It runs before the bytes are written. The caller holds e.mu.
+func (e *SpoolEntry) markOpenLocked() {
+	if e.rec.off || e.rec.open || e.file == nil {
+		return
+	}
+	if !e.rec.has {
+		return // without a record the copy proves nothing anyway
+	}
+	if err := setFileAttr(e.file, spoolOpenAttr, []byte(strconv.FormatUint(e.rec.seq, 10))); err != nil {
+		e.rec.off = true
+		_ = e.dropRecordLocked(err)
+		return
+	}
+	e.rec.open = true
+}
+
+var recordUnavailableOnce sync.Once
+
+// dropRecordLocked takes the record off the local copy: it would be older than
+// the bytes, and an old record is a false proof. An error means that it is
+// still there; then the caller must not answer that its bytes are safe.
+func (e *SpoolEntry) dropRecordLocked(cause error) error {
+	if e.file != nil && e.rec.has {
+		if err := removeFileAttr(e.file, spoolRecordAttr); err != nil && !attrMissing(err) {
+			return fmt.Errorf("spool: the record of the local copy cannot be renewed (%v) or removed: %w", cause, err)
+		}
+	}
+	e.rec.has, e.rec.open = false, false
+	if e.rec.off {
+		recordUnavailableOnce.Do(func() {
+			jmlog.Warn("spool: the folder for waiting uploads takes no extended attribute; a save that is open when the app stops is set aside",
+				"path", e.nfsPath, "error", cause.Error())
+		})
+	}
+	return nil
+}
+
+// recordLocked builds the record of the entry as it is now.
+func (e *SpoolEntry) recordLocked(flags uint64) (*spoolRecord, error) {
+	r := &spoolRecord{RowID: e.id, Seq: e.rec.seq + 1, Flags: flags, Size: e.writtenEnd, PrevSize: e.rec.size,
+		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
+	for i := range e.rec.fresh {
+		x := &e.rec.fresh[i]
+		if x.stale {
+			sum, err := crcOfRange(e.file, x.start, x.end)
+			if err != nil {
+				return nil, err
+			}
+			x.crc, x.stale = sum, false
+		}
+		r.Fresh = append(r.Fresh, *x)
+	}
+	if e.hashValid && e.hasher != nil {
+		if m, ok := e.hasher.(encoding.BinaryMarshaler); ok {
+			if state, err := m.MarshalBinary(); err == nil {
+				r.Hash = state
+			}
+		}
+	}
+	return r, nil
+}
+
+func crcOfRange(f io.ReaderAt, start, end int64) (uint32, error) {
+	buf := make([]byte, min(end-start, 1<<20))
+	var sum uint32
+	for off := start; off < end; {
+		n, err := f.ReadAt(buf[:min(int64(len(buf)), end-off)], off)
+		sum = crc32.Update(sum, castagnoli, buf[:n])
+		off += int64(n)
+		if off < end && err != nil {
+			return 0, err
+		}
+	}
+	return sum, nil
+}
+
+// commitLocked is the COMMIT of a save that is open: the record, then the one
+// flush. The caller holds e.mu and has checked that the entry is open.
+func (e *SpoolEntry) commitLocked() error {
+	if e.rec.off || e.punchedEnd != 0 {
+		// A save whose first part is on the server already has no whole local
+		// copy that a record could describe.
+		if err := e.dropRecordLocked(errors.New("part of the save is on the server already")); err != nil {
+			return err
+		}
+		return e.file.Sync()
+	}
+	rec, err := e.recordLocked(recordFlushing)
+	var encoded []byte
+	if err == nil {
+		encoded = rec.encode()
+	}
+	if err != nil || len(encoded) > recordMaxBytes {
+		return e.commitTwoFlushesLocked()
+	}
+	if err := setFileAttr(e.file, spoolRecordAttr, encoded); err != nil {
+		if attrTooLarge(err) {
+			return e.commitTwoFlushesLocked()
+		}
+		e.rec.off = true
+		if err := e.dropRecordLocked(err); err != nil {
+			return err
+		}
+		return e.file.Sync()
+	}
+	e.rec.has = true
+	if hook := testRecordBeforeFlush; hook != nil {
+		hook(e)
+	}
+	if err := e.file.Sync(); err != nil {
+		return err // the record stays: its sums decide what it is worth
+	}
+	e.flushedLocked(rec.Seq)
+	return nil
+}
+
+// testRecordBeforeFlush runs between the record and its flush.
+var testRecordBeforeFlush func(*SpoolEntry)
+
+// commitTwoFlushesLocked: the record does not fit with its sums. Flush first,
+// then write the record of what that flush covers, and flush again.
+func (e *SpoolEntry) commitTwoFlushesLocked() error {
+	if err := e.file.Sync(); err != nil {
+		return err
+	}
+	seq := e.rec.seq + 1
+	for _, x := range e.rec.fresh {
+		e.rec.durable = insertExtent(e.rec.durable, x.start, x.end)
+	}
+	e.rec.durable, e.rec.fresh, e.rec.size = joinExtents(e.rec.durable), nil, e.writtenEnd
+	rec, err := e.recordLocked(0)
+	if err == nil {
+		encoded := rec.encode()
+		if len(encoded) > 60<<10 {
+			err = errors.New("too many separate ranges")
+		} else {
+			err = setFileAttr(e.file, spoolRecordAttr, encoded)
+		}
+	}
+	if err != nil {
+		// The bytes are safe; only the proof for a crash is missing.
+		e.rec.noSoft = true
+		return e.dropRecordLocked(err)
+	}
+	e.rec.has = true
+	if err := e.file.Sync(); err != nil {
+		return err
+	}
+	e.flushedLocked(seq)
+	return nil
+}
+
+// flushedLocked: the flush of record seq returned.
+func (e *SpoolEntry) flushedLocked(seq uint64) {
+	for _, x := range e.rec.fresh {
+		e.rec.durable = insertExtent(e.rec.durable, x.start, x.end)
+	}
+	e.rec.durable, e.rec.fresh = joinExtents(e.rec.durable), nil
+	e.rec.seq, e.rec.size, e.rec.open, e.rec.openEnded, e.rec.noSoft = seq, e.writtenEnd, false, false, false
+}
+
+// softRecordLocked writes a record without a flush: before the first bytes of
+// a save, and for a change of the size, which the client does not send again.
+// After a start in the same boot it is exact. After a power cut its sums decide.
+func (e *SpoolEntry) softRecordLocked() {
+	if e.rec.off || e.file == nil || e.punchedEnd != 0 {
+		return
+	}
+	rec, err := e.recordLocked(0)
+	if err == nil {
+		encoded := rec.encode()
+		if len(encoded) > recordMaxBytes {
+			err = errors.New("too many separate ranges")
+		} else {
+			err = setFileAttr(e.file, spoolRecordAttr, encoded)
+		}
+	}
+	if err != nil {
+		if !attrTooLarge(err) && len(e.rec.fresh)+len(e.rec.durable) < 8 {
+			e.rec.off = true
+		}
+		e.rec.noSoft = true
+		_ = e.dropRecordLocked(err)
+		return
+	}
+	e.rec.has, e.rec.seq = true, rec.Seq
+	// Bytes that no flush covers keep the save open.
+	e.rec.open = false
+	if len(e.rec.fresh) > 0 {
+		e.markOpenLocked()
+	}
+}
+
+// readSpoolRecord returns the record of a local copy and the counter that its
+// "open" attribute names (found: it has one).
+func readSpoolRecord(f *os.File) (rec *spoolRecord, openSeq uint64, open bool, err error) {
+	raw, err := getFileAttr(f, spoolRecordAttr)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if rec, err = decodeSpoolRecord(raw); err != nil {
+		return nil, 0, false, err
+	}
+	if mark, merr := getFileAttr(f, spoolOpenAttr); merr == nil {
+		if n, perr := strconv.ParseUint(string(mark), 10, 64); perr == nil {
+			openSeq, open = n, true
+		}
+	}
+	return rec, openSeq, open, nil
+}
+
+// verifyFresh reads the new ranges of rec from f and compares their sums.
+func verifyFresh(f *os.File, rec *spoolRecord) error {
+	for _, x := range rec.Fresh {
+		sum, err := crcOfRange(f, x.start, x.end)
+		if err != nil {
+			return err
+		}
+		if sum != x.crc {
+			return fmt.Errorf("bytes %d to %d of the local copy are not the ones that were written", x.start, x.end)
+		}
+	}
+	return nil
+}
+
+// restoreHasher returns the SHA-256 state of a record, or nil.
+func restoreHasher(state []byte) hash.Hash {
+	if len(state) == 0 {
+		return nil
+	}
+	fresh := sha256.New()
+	u, ok := fresh.(encoding.BinaryUnmarshaler)
+	if !ok || u.UnmarshalBinary(state) != nil {
+		return nil
+	}
+	return fresh
+}
+
+// ---- boot id ---------------------------------------------------------------
+
+var (
+	bootOnce  sync.Once
+	bootValue [16]byte
+	// testBootID replaces the id of this boot.
+	testBootID atomic.Pointer[[16]byte]
+)
+
+// bootID names this boot of the machine. Two starts of the service have the
+// same one unless the machine stopped in between; then what the operating
+// system had not yet written is gone.
+func bootID() [16]byte {
+	if id := testBootID.Load(); id != nil {
+		return *id
+	}
+	bootOnce.Do(func() {
+		sum := sha256.Sum256([]byte(readBootID()))
+		copy(bootValue[:], sum[:])
+	})
+	return bootValue
+}
+
+// ---- CRC-32C of two joined ranges -----------------------------------------
+
+// crc32Combine returns the CRC-32C of A followed by B from the sums of A and
+// of B and the length of B (zlib's crc32_combine, for the Castagnoli
+// polynomial).
+func crc32Combine(crcA, crcB uint32, lenB int64) uint32 {
+	if lenB <= 0 {
+		return crcA
+	}
+	var even, odd [32]uint32
+	odd[0] = 0x82f63b78 // the polynomial, reflected
+	row := uint32(1)
+	for n := 1; n < 32; n++ {
+		odd[n] = row
+		row <<= 1
+	}
+	gf2Square(&even, &odd)
+	gf2Square(&odd, &even)
+	for {
+		gf2Square(&even, &odd)
+		if lenB&1 != 0 {
+			crcA = gf2Times(&even, crcA)
+		}
+		lenB >>= 1
+		if lenB == 0 {
+			break
+		}
+		gf2Square(&odd, &even)
+		if lenB&1 != 0 {
+			crcA = gf2Times(&odd, crcA)
+		}
+		lenB >>= 1
+		if lenB == 0 {
+			break
+		}
+	}
+	return crcA ^ crcB
+}
+
+func gf2Times(mat *[32]uint32, vec uint32) (sum uint32) {
+	for i := 0; vec != 0; i, vec = i+1, vec>>1 {
+		if vec&1 != 0 {
+			sum ^= mat[i]
+		}
+	}
+	return sum
+}
+
+func gf2Square(square, mat *[32]uint32) {
+	for n := range square {
+		square[n] = gf2Times(mat, mat[n])
+	}
+}

@@ -899,6 +899,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			hashValid: true,
 			store:     s,
 			refcount:  1,
+			rec:       recordState{size: -1},
 		}
 		entry.initialIdentity, _ = liveSpoolIdentity(f)
 		entry.cohortID.Store(id)
@@ -1061,7 +1062,10 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 			hashValid:     true,
 			store:         s,
 			refcount:      1,
+			rec:           recordState{size: -1},
 		}
+		entry.markOpenLocked() // not published yet
+		entry.noteFreshLocked(0, seed)
 		entry.initialIdentity, _ = liveSpoolIdentity(f)
 		entry.cohortID.Store(id)
 		entry.writing.Store(true)
@@ -1529,7 +1533,8 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		r.DrainState, r.QualificationHold = metadata.DrainFailed, reason
 		return nil
 	}
-	proven := make(map[int64]bool) // rows whose checksum this run compared
+	proven := make(map[int64]bool)          // rows whose checksum this run compared
+	reopened := make(map[int64]*SpoolEntry) // saves that were open, and are again
 	for _, r := range rows {
 		compared, err := s.checkReplacementRecovery(ctx, r)
 		proven[r.ID] = compared
@@ -1669,12 +1674,32 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		switch r.DrainState {
 		case metadata.DrainWriting:
 			if s.meta.Owner() != nil {
-				// The row never finalized a digest or durable written extents.
-				// A size-matching sparse file can still contain fabricated zeros.
-				if err := setAside(r, savedButUnproved, errors.New("still writing at exit")); err != nil {
-					return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+				// The row has no digest. Only the record of its local copy says
+				// which bytes were written: a sparse file of the right size can
+				// still hold zeros that nobody wrote (spool_resume.go).
+				if !fileExists {
+					// The service stopped inside CREATE, between the row and its
+					// local copy: a WRITE needs the copy, so no byte was ever
+					// accepted, and CREATE was not answered. The client sends it
+					// again; a row that is set aside would refuse it.
+					log.Printf("spool recover: row %d (%s) had no local copy yet; removed", r.ID, r.NFSPath)
+					if err := s.meta.Delete(r.ID); err != nil {
+						return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+					}
+					report.WritingFailedRows++
+					continue
 				}
-				report.WritingFailedRows++
+				entry, reason, cause := s.reopenSave(r)
+				if entry == nil {
+					if err := setAside(r, reason, cause); err != nil {
+						return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+					}
+					report.WritingFailedRows++
+					continue
+				}
+				reopened[r.ID] = entry
+				s.used.Add(entry.writtenEnd)
+				report.WritingResumed++
 				continue
 			}
 			// RESUME the written data instead of discarding it. A crash / power
@@ -1875,7 +1900,10 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			}
 		}
 	}
-	if err := s.restoreReadAuthority(ctx, latest, proven, &report); err != nil {
+	if err := s.restoreReadAuthority(ctx, latest, proven, reopened, &report); err != nil {
+		for _, e := range reopened {
+			_ = e.file.Close()
+		}
 		return report, err
 	}
 	if report.StaleDerivativesPruned > 0 {
@@ -1892,7 +1920,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 // restoreReadAuthority runs before SetSpool publishes this store to NFS. It
 // validates the latest durable source once, then installs an O(1) RAM shadow;
 // no read request ever needs SQLite or a backend probe to find saved bytes.
-func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string]int64, proven map[int64]bool, report *RecoveryReport) error {
+func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string]int64, proven map[int64]bool, reopened map[int64]*SpoolEntry, report *RecoveryReport) error {
 	if s.meta.Owner() == nil {
 		return nil
 	} // standalone scrubber has no NFS listener
@@ -1948,6 +1976,10 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 		if cloneHeld[r.ID] {
 			s.blockRead(r.NFSPath, r.ID)
 			continue // a copied save has no local read authority on this Mac
+		}
+		if e := reopened[r.ID]; e != nil && r.DrainState == metadata.DrainWriting {
+			s.index.Insert(r.NFSPath, e)
+			continue
 		}
 		if r.DrainState == metadata.DrainFailed {
 			qualified := false
@@ -3189,6 +3221,10 @@ type SpoolEntry struct {
 	// FDPool.evictLoop handles the same per-RPC open/close churn for fds.
 	refcount int
 	store    *SpoolStore
+
+	// rec is what the entry keeps for the record of an open save
+	// (spool_record.go). Guarded by mu.
+	rec recordState
 }
 
 // ID returns the SQLite spool_entries.id this entry is bound to. Locked:
@@ -3524,7 +3560,7 @@ func (e *SpoolEntry) Sync() error {
 	if e.closed || e.file == nil {
 		return nil
 	}
-	return e.file.Sync()
+	return e.commitLocked()
 }
 
 // cancelClose marks the entry closed and closes its fd. Used by CancelForDelete
@@ -3826,8 +3862,10 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	// good save ("sha mismatch (spool)") and refuse every later write to it.
 	outOfOrder := off != e.writtenEnd
 
+	e.beforeChangeLocked()
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
+		e.noteFreshLocked(off, p[:n])
 		e.readDateLocked()
 		end := off + int64(n)
 		if end > e.writtenEnd {
@@ -3897,6 +3935,15 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	if size == e.writtenEnd {
 		return nil
 	}
+	e.beforeChangeLocked()
+	// The client does not send a change of the size again: the record takes it now.
+	defer func() {
+		if retErr == nil {
+			e.rec.durable = clipExtents(e.rec.durable, size)
+			e.rec.fresh = clipFresh(e.rec.fresh, size)
+			e.softRecordLocked()
+		}
+	}()
 	if size > e.writtenEnd {
 		delta := size - e.writtenEnd
 		if !e.store.tryReserveCapacity(delta) {
@@ -4037,7 +4084,7 @@ func (e *SpoolEntry) MarkCommitted() {
 
 func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	e.mu.Lock()
-	if e.closed || e.refcount != 0 || e.awaitsWrite() {
+	if e.closed || e.refcount != 0 || e.awaitsWrite() || e.rec.openEnded {
 		e.mu.Unlock()
 		return false
 	}
@@ -4118,7 +4165,9 @@ func (e *SpoolEntry) finalizeLocked() error {
 	var firstErr error
 	if e.file != nil {
 		e.keepDateLocked()
-		if err := e.file.Sync(); err != nil {
+		// With its record: the save can be opened again later, and a crash
+		// after that must find what it holds now.
+		if err := e.commitLocked(); err != nil {
 			firstErr = fmt.Errorf("spool: fsync: %w", err)
 		}
 		if err := e.file.Close(); err != nil && firstErr == nil {

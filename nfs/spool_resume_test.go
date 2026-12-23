@@ -1,0 +1,439 @@
+package nfs
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"hash/crc32"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/metadata"
+)
+
+// crashRig is one Mac's state folder. start opens it as a start of the service
+// does; a crash is a start without a stop of the run before.
+type crashRig struct {
+	t     *testing.T
+	dir   string
+	store *metadata.Store
+	spool *SpoolStore
+}
+
+func newCrashRig(t *testing.T) *crashRig {
+	t.Helper()
+	probe, err := os.CreateTemp(t.TempDir(), "attr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if err := setFileAttr(probe, spoolOpenAttr, []byte("0")); err != nil {
+		t.Skipf("this file system takes no extended attributes: %v", err)
+	}
+	r := &crashRig{t: t, dir: t.TempDir()}
+	t.Cleanup(func() { testBootID.Store(nil) })
+	r.start(false)
+	return r
+}
+
+// start opens the state. kept: the mount of the run before is still there.
+func (r *crashRig) start(kept bool) RecoveryReport {
+	r.t.Helper()
+	if r.store != nil {
+		_ = r.store.Close() // the process is gone; nothing was finalized
+	}
+	store, err := metadata.Open(filepath.Join(r.dir, "meta.db"))
+	if err != nil {
+		r.t.Fatalf("metadata.Open: %v", err)
+	}
+	r.t.Cleanup(func() { _ = store.Close() })
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		r.t.Fatalf("schema: %v", err)
+	}
+	meta := metadata.NewSpoolStore(store.DB())
+	store.SetSpoolStore(meta)
+	store.SetClientsKept(kept)
+	spool, err := NewSpoolStore(filepath.Join(r.dir, "spool"), 0, meta)
+	if err != nil {
+		r.t.Fatalf("new spool: %v", err)
+	}
+	report, err := spool.RecoverOnBoot(context.Background())
+	if err != nil {
+		r.t.Fatalf("recover: %v", err)
+	}
+	r.store, r.spool = store, spool
+	return report
+}
+
+// create is CREATE: the row of the folder list and the save.
+func (r *crashRig) create(name string) *SpoolEntry {
+	r.t.Helper()
+	e, err := r.spool.OpenWrite(name)
+	if err != nil {
+		r.t.Fatalf("open: %v", err)
+	}
+	inode := metadata.NewSyntheticInode()
+	e.SetInode(inode)
+	row := metadata.MakeEntry(name, false, 0, time.Now(), inode)
+	row.LocalOnly = true
+	if err := r.store.Insert(row); err != nil {
+		r.t.Fatalf("mirror row: %v", err)
+	}
+	e.ReleaseHandle()
+	return e
+}
+
+func (r *crashRig) write(e *SpoolEntry, off int64, p []byte) {
+	r.t.Helper()
+	if n, err := e.WriteAt(p, off); err != nil || n != len(p) {
+		r.t.Fatalf("write at %d: %d, %v", off, n, err)
+	}
+}
+
+func (r *crashRig) commit(e *SpoolEntry) {
+	r.t.Helper()
+	if err := e.Sync(); err != nil {
+		r.t.Fatalf("commit: %v", err)
+	}
+	e.MarkCommitted()
+}
+
+func (r *crashRig) row(name string) *metadata.SpoolRow {
+	r.t.Helper()
+	rows, err := r.spool.Meta().ListAll()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var found *metadata.SpoolRow
+	for _, row := range rows {
+		if row.NFSPath == name && (found == nil || row.ID > found.ID) {
+			found = row
+		}
+	}
+	if found == nil {
+		r.t.Fatalf("no row for %s", name)
+	}
+	return found
+}
+
+// closed ends the save as the idle rule does and returns its row.
+func (r *crashRig) closed(name string) *metadata.SpoolRow {
+	r.t.Helper()
+	e, ok := r.spool.LookupActive(name)
+	if !ok {
+		r.t.Fatalf("%s is not open after the start", name)
+	}
+	e.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	if !e.finalizeIfIdle(time.Second) {
+		r.t.Fatalf("%s did not close", name)
+	}
+	return r.row(name)
+}
+
+func randomBytes(seed int64, n int) []byte {
+	b := make([]byte, n)
+	rand.New(rand.NewSource(seed)).Read(b)
+	return b
+}
+
+func wantRow(t *testing.T, row *metadata.SpoolRow, state metadata.DrainState, body []byte) {
+	t.Helper()
+	if row.DrainState != state {
+		t.Fatalf("row is %s (%q), want %s", row.DrainState, row.QualificationHold, state)
+	}
+	if body == nil {
+		return
+	}
+	sum := sha256.Sum256(body)
+	if row.Size != int64(len(body)) || !bytes.Equal(row.SHA256, sum[:]) {
+		t.Fatalf("row has %d bytes and another checksum, want %d bytes", row.Size, len(body))
+	}
+	got, err := os.ReadFile(row.SpoolFile)
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("the local copy has other bytes (%d, %v)", len(got), err)
+	}
+}
+
+// The fault of 2026-12-23: a copy had ended, its COMMIT was answered, and the
+// service died before the idle rule closed the save. The file was set aside.
+func TestCommittedSaveSurvivesACrash(t *testing.T) {
+	for _, kept := range []bool{true, false} {
+		r := newCrashRig(t)
+		body := randomBytes(1, 3<<20+17)
+		e := r.create("clips/a.mov")
+		r.write(e, 0, body[:1<<20])
+		r.write(e, 1<<20, body[1<<20:])
+		r.commit(e)
+
+		report := r.start(kept)
+		if report.WritingResumed != 1 || report.SetAside != 0 {
+			t.Fatalf("kept=%v: report %+v", kept, report)
+		}
+		again, ok := r.spool.LookupActive("clips/a.mov")
+		if !ok || again.WrittenEnd() != int64(len(body)) || again.ContiguousEnd() != int64(len(body)) || !again.StreamingHashValid() {
+			t.Fatalf("kept=%v: the save is not open again as it was", kept)
+		}
+		wantRow(t, r.closed("clips/a.mov"), metadata.DrainReady, body)
+	}
+}
+
+// Bytes after the last COMMIT are in no record. With the mount still there the
+// client sends them again; until its COMMIT the save does not close.
+func TestBytesAfterTheRecordWaitForTheirProgram(t *testing.T) {
+	r := newCrashRig(t)
+	body := randomBytes(2, 2<<20)
+	e := r.create("render.mov")
+	r.write(e, 0, body[:1<<20])
+	r.commit(e)
+	r.write(e, 1<<20, body[1<<20:]) // never committed
+
+	r.start(true)
+	again, ok := r.spool.LookupActive("render.mov")
+	if !ok || again.WrittenEnd() != 1<<20 {
+		t.Fatalf("the save must be open again with what the record covers")
+	}
+	if fi, err := os.Stat(again.SpoolFilePath()); err != nil || fi.Size() != 1<<20 {
+		t.Fatalf("the local copy keeps bytes that no record covers: %v", fi)
+	}
+	again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	if again.finalizeIfIdle(time.Second) {
+		t.Fatal("a save whose program had not ended closed by the idle rule")
+	}
+	// The client: the write verifier changed, so the WRITE again, then COMMIT.
+	r.write(again, 1<<20, body[1<<20:])
+	r.commit(again)
+	wantRow(t, r.closed("render.mov"), metadata.DrainReady, body)
+}
+
+func TestBytesAfterTheRecordAreSetAsideWithoutAMount(t *testing.T) {
+	r := newCrashRig(t)
+	e := r.create("render.mov")
+	r.write(e, 0, randomBytes(3, 1<<20))
+	r.commit(e)
+	r.write(e, 1<<20, randomBytes(4, 1<<20))
+
+	report := r.start(false)
+	row := r.row("render.mov")
+	if report.SetAside != 1 || row.DrainState != metadata.DrainFailed || row.QualificationHold != savedNotFinished {
+		t.Fatalf("report %+v, row %s %q", report, row.DrainState, row.QualificationHold)
+	}
+	if fi, err := os.Stat(row.SpoolFile); err != nil || fi.Size() != 2<<20 {
+		t.Fatalf("a save that is set aside keeps every byte: %v", fi)
+	}
+}
+
+// No COMMIT at all: with the mount the client still has every byte.
+func TestSaveWithoutCommit(t *testing.T) {
+	r := newCrashRig(t)
+	body := randomBytes(5, 300_000)
+	e := r.create("new.txt")
+	r.write(e, 0, body)
+
+	r.start(true)
+	again, ok := r.spool.LookupActive("new.txt")
+	if !ok || again.WrittenEnd() != 0 {
+		t.Fatal("the save must be open again, empty")
+	}
+	r.write(again, 0, body)
+	r.commit(again)
+	wantRow(t, r.closed("new.txt"), metadata.DrainReady, body)
+
+	// Without the mount nothing proves the bytes.
+	r2 := newCrashRig(t)
+	e = r2.create("new.txt")
+	r2.write(e, 0, body)
+	if report := r2.start(false); report.SetAside != 1 {
+		t.Fatalf("report %+v", report)
+	}
+	wantRow(t, r2.row("new.txt"), metadata.DrainFailed, nil)
+}
+
+// A file that was only created is an empty file.
+func TestCreatedFileSurvivesACrash(t *testing.T) {
+	r := newCrashRig(t)
+	r.create("empty.txt")
+	r.start(true)
+	again, ok := r.spool.LookupActive("empty.txt")
+	if !ok {
+		t.Fatal("the created file is gone")
+	}
+	body := randomBytes(6, 4096)
+	r.write(again, 0, body)
+	r.commit(again)
+	wantRow(t, r.closed("empty.txt"), metadata.DrainReady, body)
+}
+
+// A local copy from a build without records proves nothing, as before.
+func TestSaveWithoutARecordIsSetAside(t *testing.T) {
+	r := newCrashRig(t)
+	e := r.create("old.mov")
+	r.write(e, 0, randomBytes(7, 1<<20))
+	r.commit(e)
+	e.mu.Lock()
+	_ = removeFileAttr(e.file, spoolRecordAttr)
+	_ = removeFileAttr(e.file, spoolOpenAttr)
+	e.mu.Unlock()
+	if report := r.start(true); report.SetAside != 1 {
+		t.Fatalf("report %+v", report)
+	}
+	if row := r.row("old.mov"); row.DrainState != metadata.DrainFailed || row.QualificationHold != savedButUnproved {
+		t.Fatalf("row %s %q", row.DrainState, row.QualificationHold)
+	}
+}
+
+// After a stop of the machine a record counts only if its bytes are on disk.
+func TestOtherBootChecksTheBytes(t *testing.T) {
+	other := [16]byte{1, 2, 3}
+	body := randomBytes(8, 2<<20)
+
+	r := newCrashRig(t)
+	e := r.create("a.mov")
+	r.write(e, 0, body)
+	r.commit(e)
+	testBootID.Store(&other)
+	if report := r.start(false); report.WritingResumed != 1 {
+		t.Fatalf("good bytes: report %+v", report)
+	}
+	wantRow(t, r.closed("a.mov"), metadata.DrainReady, body)
+	testBootID.Store(nil)
+
+	// The attribute reached the disk and one block of the bytes did not.
+	r = newCrashRig(t)
+	e = r.create("b.mov")
+	r.write(e, 0, body)
+	r.commit(e)
+	if err := os.WriteFile(e.SpoolFilePath()+".zero", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(e.SpoolFilePath(), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(make([]byte, 4096), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	_ = os.Remove(e.SpoolFilePath() + ".zero")
+	testBootID.Store(&other)
+	report := r.start(false)
+	row := r.row("b.mov")
+	if report.WritingResumed != 0 || row.DrainState != metadata.DrainFailed || row.QualificationHold != savedNotFinished {
+		t.Fatalf("zeros where a WRITE was: report %+v, row %s %q", report, row.DrainState, row.QualificationHold)
+	}
+}
+
+// Ranges of an earlier flush need no checksum; a later COMMIT adds its own.
+func TestSecondCommitKeepsTheFirstRanges(t *testing.T) {
+	other := [16]byte{9}
+	r := newCrashRig(t)
+	body := randomBytes(9, 3<<20)
+	e := r.create("a.mov")
+	r.write(e, 0, body[:1<<20])
+	r.commit(e)
+	r.write(e, 2<<20, body[2<<20:]) // out of order
+	r.write(e, 1<<20, body[1<<20:2<<20])
+	r.write(e, 100, body[100:200]) // a rewrite of bytes that the first flush covered
+	r.commit(e)
+	testBootID.Store(&other)
+	if report := r.start(false); report.WritingResumed != 1 {
+		t.Fatalf("report %+v", report)
+	}
+	wantRow(t, r.closed("a.mov"), metadata.DrainReady, body)
+}
+
+// The client does not send a change of the size again.
+func TestTruncateIsInTheRecord(t *testing.T) {
+	r := newCrashRig(t)
+	body := randomBytes(10, 2<<20)
+	e := r.create("a.bin")
+	r.write(e, 0, body)
+	r.commit(e)
+	if err := e.Truncate(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	r.start(true)
+	again, ok := r.spool.LookupActive("a.bin")
+	if !ok || again.WrittenEnd() != 1<<20 {
+		t.Fatalf("the cut is forgotten")
+	}
+	wantRow(t, r.closed("a.bin"), metadata.DrainReady, body[:1<<20])
+}
+
+// A save that closed and was written again has a record of what it holds.
+func TestReopenedSaveKeepsItsFirstBytes(t *testing.T) {
+	r := newCrashRig(t)
+	body := randomBytes(11, 200_000)
+	e := r.create("._a.mov")
+	r.write(e, 0, body[:100_000])
+	r.commit(e)
+	wantRow(t, r.closed("._a.mov"), metadata.DrainReady, body[:100_000])
+	e2, err := r.spool.OpenWrite("._a.mov") // Finder comes back to it
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.write(e2, 100_000, body[100_000:])
+	r.commit(e2)
+	e2.ReleaseHandle()
+	r.start(false)
+	wantRow(t, r.closed("._a.mov"), metadata.DrainReady, body)
+}
+
+func TestSpoolRecordRoundTrip(t *testing.T) {
+	rec := &spoolRecord{RowID: 77, Seq: 3, Flags: recordFlushing, Size: 5 << 20, PrevSize: -1, Inode: 1<<63 | 5, Boot: [16]byte{4},
+		Path: "folder/ä b.mov", Durable: []spoolExtent{{0, 1 << 20}}, Fresh: []freshRange{{start: 1 << 20, end: 5 << 20, crc: 0xdeadbeef}}, Hash: []byte("state")}
+	raw := rec.encode()
+	got, err := decodeSpoolRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RowID != 77 || got.Seq != 3 || got.Size != 5<<20 || got.PrevSize != -1 || got.Path != rec.Path || got.Boot != rec.Boot ||
+		len(got.Durable) != 1 || got.Durable[0] != rec.Durable[0] || len(got.Fresh) != 1 || got.Fresh[0] != rec.Fresh[0] || string(got.Hash) != "state" {
+		t.Fatalf("got %+v", got)
+	}
+	for cut := 0; cut < len(raw); cut++ {
+		if _, err := decodeSpoolRecord(raw[:cut]); err == nil {
+			t.Fatalf("a record cut at %d of %d bytes was read", cut, len(raw))
+		}
+	}
+	raw[len(raw)/2] ^= 1
+	if _, err := decodeSpoolRecord(raw); err == nil {
+		t.Fatal("a record with a changed bit was read")
+	}
+}
+
+func TestCRC32CombineIsTheSumOfTheJoinedBytes(t *testing.T) {
+	rng := rand.New(rand.NewSource(12))
+	for i := 0; i < 200; i++ {
+		a, b := make([]byte, rng.Intn(70_000)), make([]byte, rng.Intn(70_000))
+		rng.Read(a)
+		rng.Read(b)
+		want := crc32.Checksum(append(append([]byte(nil), a...), b...), castagnoli)
+		if got := crc32Combine(crc32.Checksum(a, castagnoli), crc32.Checksum(b, castagnoli), int64(len(b))); got != want {
+			t.Fatalf("%d + %d bytes: %08x, want %08x", len(a), len(b), got, want)
+		}
+	}
+}
+
+// Many separate ranges do not fit an attribute: two flushes, and still a record.
+func TestManyRangesTakeTwoFlushes(t *testing.T) {
+	r := newCrashRig(t)
+	e := r.create("sparse.bin")
+	body := make([]byte, 2000*8192)
+	for i := 0; i < 2000; i += 2 {
+		piece := randomBytes(int64(i), 4096)
+		copy(body[i*8192:], piece)
+		r.write(e, int64(i)*8192, piece)
+	}
+	r.commit(e)
+	if err := e.Truncate(int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	r.commit(e)
+	if report := r.start(false); report.WritingResumed != 1 {
+		t.Fatalf("report %+v", report)
+	}
+	wantRow(t, r.closed("sparse.bin"), metadata.DrainReady, body)
+}
