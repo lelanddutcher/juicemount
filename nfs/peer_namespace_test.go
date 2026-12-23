@@ -217,6 +217,23 @@ func TestHandleOfANameTheMirrorDoesNotHold(t *testing.T) {
 	}
 }
 
+// The row of a file of the volume is there when its handle is. A row that
+// lands later can land after a RENAME of the name.
+func TestAHandleComesWithItsRow(t *testing.T) {
+	v := newPeerVolume(t)
+	for i := range 50 {
+		name := fmt.Sprintf("clip%d.mov", i)
+		ino := v.write(name, []byte("bytes"))
+		handle := v.h.ToHandle(v.fs, []string{name})
+		if row := v.h.store.LookupByPath(name); row == nil || row.Inode != ino {
+			t.Fatalf("%s: row = %+v right after its handle, want inode %d", name, row, ino)
+		}
+		if got, err := v.h.export.inode(handle); err != nil || got != ino {
+			t.Fatalf("%s: the handle is of %d, %v, want %d", name, got, err, ino)
+		}
+	}
+}
+
 // A LOOKUP of a file that the list does not have, while a RENAME of it runs. A
 // row that lands after the RENAME takes the inode from the new name, and the
 // file is "not found" there.

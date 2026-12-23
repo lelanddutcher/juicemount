@@ -128,3 +128,24 @@ func TestSizeMarkFollowsATeammatesFolder(t *testing.T) {
 		}
 	}
 }
+
+// Our app adds a line to a file and renames it. A late event then brings the
+// size from before the line under the new name: the mark went with the file.
+func TestSizeMarkFollowsOurOwnRename(t *testing.T) {
+	p := startPeerApp(t)
+	defer p.stop()
+	c := p.dial()
+	x := &oldHandleCase{T: t, p: p, c: c, name: "/draft.mov"}
+	body := x.uploadedFile()
+	if err := c.append(x.name, int64(len(body)), oneLine); err != nil {
+		t.Fatal(err)
+	}
+	x.fed(x.name)
+	if err := c.v.Rename("/draft.mov", "/final.mov"); err != nil {
+		t.Fatal(err)
+	}
+	p.lateRename(t, "/final.mov", int64(len(body)))
+	if n, want := c.sizeOf("/final.mov"), int64(len(body)+len(oneLine)); n != want {
+		t.Errorf("the size stepped back to %d, want %d", n, want)
+	}
+}
