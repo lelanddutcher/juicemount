@@ -3,8 +3,8 @@ import AppKit
 import Quartz
 
 /// Asset search window — the killer feature. Type to search across the entire
-/// JuiceMount filesystem (FTS5 trigram index). Spacebar preview via QuickLook.
-/// Drag results into Premiere/Resolve/FCPX timelines. Enter reveals in Finder.
+/// JuiceMount filesystem (FTS5 trigram index). ⌘Y previews via QuickLook, and so
+/// does Space when the list has the focus. Enter reveals in Finder.
 struct SearchWindowView: View {
 
     @Bindable var server: ServerController
@@ -17,6 +17,7 @@ struct SearchWindowView: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var resultLimit: Int = 100
     @State private var scopePath: String = ""
+    @State private var scopeFolders: [String] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -30,13 +31,53 @@ struct SearchWindowView: View {
         }
         .frame(minWidth: 600, minHeight: 400)
         .background(VisualEffectBackground())
-        .onAppear {
-            // Kick off an initial query if there's a saved one
+        .task(id: isMounted) {
+            // Results and folders belong to the mounted volume: drop them when
+            // it goes, read them again when it comes back.
+            guard isMounted else {
+                scopeFolders = []
+                scopePath = ""
+                QuickLookCoordinator.shared.hide()
+                scheduleSearch(query: query)
+                return
+            }
+            scheduleSearch(query: query)
+            // The server runs a moment before the volume is mounted. Reading
+            // the volume root can wait on the volume, so not on this thread.
+            let mountPoint = server.preferences.mountPoint
+            while !Task.isCancelled {
+                let folders = await Task.detached {
+                    MountTable.isMounted(mountPoint)
+                        ? SearchNavigation.scopeFolders(atMountPoint: mountPoint) : nil
+                }.value
+                if Task.isCancelled { return }
+                if let folders {
+                    scopeFolders = folders
+                    if !folders.contains(scopePath) { scopePath = "" }
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+        .onExitCommand {
+            if QuickLookCoordinator.shared.isVisible {
+                QuickLookCoordinator.shared.hide()
+            } else {
+                query = ""
+            }
         }
         .onDisappear {
             // Cancel any in-flight search so it doesn't keep working after close
             searchTask?.cancel()
             searchTask = nil
+            QuickLookCoordinator.shared.hide()
+        }
+    }
+
+    private var isMounted: Bool {
+        switch server.state {
+        case .running, .syncing, .degraded: return true
+        default: return false
         }
     }
 
@@ -57,6 +98,10 @@ struct SearchWindowView: View {
                 .onSubmit {
                     revealSelectionInFinder()
                 }
+                // The arrows move through the results while the text field
+                // keeps the focus, so you can go on typing.
+                .onKeyPress(.downArrow) { moveSelection(by: 1) }
+                .onKeyPress(.upArrow) { moveSelection(by: -1) }
 
             if !query.isEmpty {
                 Button(action: { query = "" }) {
@@ -85,11 +130,9 @@ struct SearchWindowView: View {
                 .foregroundStyle(.secondary)
             Picker("", selection: $scopePath) {
                 Text("Whole library").tag("")
-                Text("SFX").tag("Video Editing Assets/SFX")
-                Text("LUTs").tag("Video Editing Assets/LUTS")
-                Text("Footage").tag("Footage")
-                Text("Film Projects").tag("Film Projects")
-                Text("Music").tag("Video Editing Assets/MUSIC")
+                ForEach(scopeFolders, id: \.self) { folder in
+                    Text(folder).tag(folder)
+                }
             }
             .pickerStyle(.menu)
             .labelsHidden()
@@ -120,6 +163,19 @@ struct SearchWindowView: View {
     // MARK: - Results
 
     private var resultsList: some View {
+        ScrollViewReader { proxy in
+            resultsTable
+                .onChange(of: selection) { _, ids in
+                    if ids.count == 1, let id = ids.first { proxy.scrollTo(id) }
+                    // An open preview follows the selection.
+                    if QuickLookCoordinator.shared.isVisible, !ids.isEmpty {
+                        QuickLookCoordinator.shared.show(urls: selectedURLs(ids))
+                    }
+                }
+        }
+    }
+
+    private var resultsTable: some View {
         Table(results, selection: $selection) {
             TableColumn("Name") { result in
                 HStack(spacing: 8) {
@@ -161,7 +217,7 @@ struct SearchWindowView: View {
             revealInFinder(ids: ids)
         }
         .onKeyPress(.space) {
-            quickLook(ids: selection)
+            togglePreview()
             return .handled
         }
     }
@@ -178,13 +234,25 @@ struct SearchWindowView: View {
                 Text("\(results.count) result\(results.count == 1 ? "" : "s") for \"\(lastQuery)\"")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } else if !isMounted {
+                Text("The volume is not mounted")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else {
                 Text("Type to search across \(server.stats.entryCount.formatted()) files")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("Spacebar: preview · ↩: open in Finder · drag to NLE")
+            // Space belongs to the text field while you type, so the preview
+            // has a shortcut that works from both places.
+            Button("⌘Y: preview") { togglePreview() }
+                .buttonStyle(.plain)
+                .keyboardShortcut("y", modifiers: .command)
+                .disabled(selection.isEmpty)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            Text("↩: show in Finder")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -197,8 +265,9 @@ struct SearchWindowView: View {
     private func scheduleSearch(query: String) {
         searchTask?.cancel()
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else {
+        guard !q.isEmpty, isMounted else {
             results = []
+            selection = []
             lastQuery = ""
             isSearching = false
             return
@@ -214,7 +283,7 @@ struct SearchWindowView: View {
                 self.results = r
                 self.lastQuery = q
                 self.isSearching = false
-                // Auto-select first result so spacebar preview works immediately
+                // Auto-select first result so the preview works immediately
                 if let first = r.first {
                     self.selection = [first.id]
                 }
@@ -240,13 +309,32 @@ struct SearchWindowView: View {
         }
     }
 
+    private func moveSelection(by step: Int) -> KeyPress.Result {
+        guard let id = SearchNavigation.next(ids: results.map(\.id), selection: selection, step: step) else {
+            return .ignored
+        }
+        selection = [id]
+        return .handled
+    }
+
     private func revealSelectionInFinder() {
         revealInFinder(ids: selection)
     }
 
+    private func selectedURLs(_ ids: Set<NFSBridge.SearchResult.ID>) -> [URL] {
+        selectedResults(ids).compactMap { fileURL(for: $0) }
+    }
+
     private func quickLook(ids: Set<NFSBridge.SearchResult.ID>) {
-        let urls = selectedResults(ids).compactMap { fileURL(for: $0) }
-        QuickLookCoordinator.shared.show(urls: urls)
+        QuickLookCoordinator.shared.show(urls: selectedURLs(ids))
+    }
+
+    private func togglePreview() {
+        if QuickLookCoordinator.shared.isVisible {
+            QuickLookCoordinator.shared.hide()
+        } else {
+            quickLook(ids: selection)
+        }
     }
 
     private func copyPath(ids: Set<NFSBridge.SearchResult.ID>) {

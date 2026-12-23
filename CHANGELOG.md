@@ -128,6 +128,22 @@
   leave deleted names behind when the news of its own earlier change comes back
   late. A write that could not be taken at that moment is sent again by macOS
   instead of failing.
+- A teammate's change of a file is never taken for this Mac's own upload. When
+  an upload could not end because an application used the file, and a teammate
+  changed the file at that moment and kept its length and date, the next upload
+  replaced the change.
+- A file saved again after the app stopped at the end of its upload gets its
+  name. The save became a conflict copy, and the name kept the older version.
+- A large file whose upload could not end is not read back from the server. A
+  rename at that moment no longer leaves the old name on the server.
+- A change of a file's permissions is done on the server too when the app says
+  so. When the volume was busy, the change could stay on this Mac alone.
+- **Search window:** the arrow keys move through the results while you type.
+  Command-Y opens and closes a preview that follows the selection (Space only
+  does it when the list has the focus). The folder menu lists the real folders
+  of the volume. When the volume is unmounted, the old results and the folder
+  choice go away. The "._" files that macOS writes next to a file are no longer
+  in the results.
 
 ### Server
 
