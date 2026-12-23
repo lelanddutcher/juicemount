@@ -2,7 +2,7 @@
 # run.sh — does each exchange with juicefs get its own answer? See README.md.
 #
 #   run.sh                     all parts (about 3 minutes)
-#   CA_PARTS="probe threads files"   some of them ("none": only build and mount)
+#   CA_PARTS="probe threads files large"   some of them ("none": only build and mount)
 #   CA_STANDIN=0               juicefs as it is on Linux, without the macOS stand-in
 #   CA_TREE=/path              another tree of this repository (a before/after)
 #   CA_PROBE="--plain -n 50"   arguments for probe.py
@@ -64,7 +64,7 @@ client sh -c "mkdir -p /mnt/jfs && /bin2/juicefs mount -d '$META' /mnt/jfs --cac
   || { cat "$WORK/format.log" "$WORK/mount.log" >&2; exit 2; }
 
 ok=0
-for part in ${CA_PARTS:-probe threads files}; do
+for part in ${CA_PARTS:-probe threads files large}; do
   log "$part"
   # shellcheck disable=SC2086 # CA_PROBE is a list of arguments
   case "$part" in
@@ -75,6 +75,9 @@ for part in ${CA_PARTS:-probe threads files}; do
     files) client env JM_TEST_CONTROL_MOUNT=/mnt/jfs JM_TEST_CONTROL_FILES="${CA_FILES:-12000}" JM_TEST_CONTROL_HOLD="${CA_HOLD:-50ms}" \
       /bin2/nfs.test -test.v -test.run '^TestControlLiveSmall' > "$OUT/files.txt" 2>&1 || ok=1
       grep -a 'FILES\|^---' "$OUT/files.txt" || true ;;
+    large) client env JM_TEST_CONTROL_MOUNT=/mnt/jfs JM_TEST_CONTROL_HOLD="${CA_HOLD:-50ms}" \
+      /bin2/nfs.test -test.v -test.run '^TestControlLive(Large|Parts)' > "$OUT/large.txt" 2>&1 || ok=1
+      grep -a 'LARGE\|PARTS\|^ *---' "$OUT/large.txt" || true ;;
     none) ;;
     *) log "no part $part"; exit 2 ;;
   esac

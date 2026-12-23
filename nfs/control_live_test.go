@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -179,6 +181,113 @@ func TestControlLiveSmallFiles(t *testing.T) {
 		files, done, failed, conflicts, missing, wrong, direct, on, children.Load(), took.Seconds(), float64(files)/took.Seconds())
 	if done != files || failed+conflicts+missing+wrong > 0 || direct != int64(files) || !on || (hold > 0 && children.Load() == 0) {
 		t.Fail()
+	}
+}
+
+// Messages of 70 KB, 300 KB and 1.9 MB, which the kernel hands on in parts.
+// Every file is there with its bytes.
+func TestControlLiveLargeMessages(t *testing.T) {
+	mount := controlMount(t)
+	ctl := sharedJFSControl(mount)
+	if hold := os.Getenv("JM_TEST_CONTROL_HOLD"); hold != "" && hold != "none" {
+		childShares(t, 20*time.Millisecond, 5*time.Millisecond)
+	}
+	dir := filepath.Join(mount, fmt.Sprintf("large-%d-%d", os.Getpid(), time.Now().UnixNano()))
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := fi.Sys().(*syscall.Stat_t).Ino
+	bad, messages := 0, 0
+	start := time.Now()
+	for round := 0; round < liveCount("JM_TEST_CONTROL_LARGE", 20); round++ {
+		for _, sizes := range [][]int{{70_000}, {300_000}, {1 << 20, 850_000}} {
+			var files []jfsNewFile
+			for i, n := range sizes {
+				files = append(files, jfsNewFile{parent: parent, name: fmt.Sprintf("%d-%d-%d", round, n, i), mode: 0o644, mtime: time.Now(), data: patternedPayload(n, byte(round+i))})
+			}
+			messages++
+			res, err := ctl.createFiles(files)
+			for i, f := range files {
+				if err == nil {
+					err = res[i].err
+				}
+				got, rerr := os.ReadFile(filepath.Join(dir, f.name))
+				if err != nil || rerr != nil || !bytes.Equal(got, f.data) {
+					if bad++; bad < 4 {
+						t.Errorf("%d bytes: %v, %v, bytes equal %v", len(f.data), err, rerr, bytes.Equal(got, f.data))
+					}
+				}
+			}
+		}
+	}
+	t.Logf("LARGE messages=%d bad=%d short_only=%v ms_each=%.1f", messages, bad, ctl.onlyShort(), float64(time.Since(start).Milliseconds())/float64(messages))
+	if ctl.onlyShort() {
+		t.Error("this mount does not take long messages")
+	}
+}
+
+// partedFile hands a write on in parts of 64 KiB, each at the place that at
+// says, as a kernel might that numbers them in another way.
+type partedFile struct {
+	*os.File
+	pos int64
+	at  func(i int, off int64) int64
+}
+
+func (f *partedFile) Write(p []byte) (int, error) {
+	for i, n := 0, 0; n < len(p); i, n = i+1, n+64<<10 {
+		if _, err := f.WriteAt(p[n:min(len(p), n+64<<10)], f.at(i, f.pos+int64(n))); err != nil {
+			return n, err
+		}
+	}
+	f.pos += int64(len(p))
+	return len(p), nil
+}
+
+func (f *partedFile) Read(p []byte) (int, error) {
+	n, err := f.ReadAt(p, f.pos)
+	f.pos += int64(n)
+	return n, err
+}
+
+// The parts of a long message come in another way than juicefs expects. The
+// uploads go in short messages and by the stage path, and all end.
+func TestControlLivePartsNumberedOtherwise(t *testing.T) {
+	mount := controlMount(t)
+	for name, at := range notOnePart {
+		t.Run(name, func(t *testing.T) {
+			spool, d := newTestDrainer(t, DrainerConfig{})
+			ctl := newJFSControl(mount)
+			ctl.testOpen = func() (controlFile, uint64, error) {
+				f, err := os.OpenFile(filepath.Join(mount, ".control"), os.O_RDWR, 0)
+				if err != nil {
+					return nil, 0, err
+				}
+				return &partedFile{File: f, at: at}, 1, nil
+			}
+			d.fuseRoot, d.direct, d.dirInodes = mount, newDirectPublisher(ctl), newDirInodePool(ctl)
+			run := fmt.Sprintf("parts-%d-%d", os.Getpid(), time.Now().UnixNano())
+			sizes := []int{100, 5_000, 70_000, 300_000, 1 << 20, 900_000}
+			for i, n := range sizes {
+				writeSpoolEntry(t, spool, fmt.Sprintf("/%s/f-%d", run, i), patternedPayload(n, byte(i+3)))
+			}
+			start := time.Now()
+			drainAll(t, spool, d, len(sizes))
+			for i, n := range sizes {
+				if got, err := os.ReadFile(filepath.Join(mount, run, fmt.Sprintf("f-%d", i))); err != nil || !bytes.Equal(got, patternedPayload(n, byte(i+3))) {
+					t.Errorf("%d bytes: %v", n, err)
+				}
+			}
+			entries, _ := os.ReadDir(filepath.Join(mount, run))
+			t.Logf("PARTS %q files=%d names=%d direct=%d short_only=%v seconds=%.1f", name, len(sizes), len(entries), d.metrics.DrainsDirect.Load(), ctl.onlyShort(), time.Since(start).Seconds())
+			if len(entries) != len(sizes) || !ctl.onlyShort() {
+				t.Fail()
+			}
+		})
 	}
 }
 

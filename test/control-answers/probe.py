@@ -43,7 +43,10 @@ class Client:
             body, cmd = struct.pack(">Q", number) + body, cmd | TAGGED
         fd = os.open(f"{self.mount}/{file}", os.O_RDWR)
         try:
-            os.write(fd, struct.pack(">II", cmd, len(body)) + body)
+            message = struct.pack(">II", cmd, len(body)) + body
+            went = os.write(fd, message)
+            if went != len(message):  # the kernel hands on a long message in parts, and one was refused
+                raise Unknown(f"only {went} of {len(message)} bytes were taken")
             if hold == "mid":
                 self.children.append(self.child(fd, 0))
             answer, end, pause = b"", time.monotonic() + self.patience, 0.0002
@@ -170,6 +173,21 @@ class Kinds:
         r = self.c.exchange(1104, struct.pack(">H", 1) + f, 13, hold, file)
         return r == b"\xa5\0\0\1\0" + struct.pack(">Q", ino) and os.stat(f"{self.where}/{name.decode()}").st_ino == ino, r.hex()
 
+    def ask_large(self, i, hold, file):
+        """New files in a message that the kernel hands on in parts: 70 KB, 300 KB, 1.9 MB."""
+        body, made = b"", []
+        for n, size in enumerate(((70_000,), (300_000,), (1 << 20, 850_000))[i % 3]):
+            name, ino, data = f"l-{self.run}-{i}-{n}-{file[1]}-{hold}".encode(), self.number(), os.urandom(1024) * (size // 1024) + b"x" * (size % 1024)
+            body += struct.pack(">QQHHQIB", self.parent, ino, 0o644, 0, int(time.time()), 0, len(name)) + name + struct.pack(">I", len(data)) + data
+            made.append((f"{self.where}/{name.decode()}", ino, data))
+        r = self.c.exchange(1104, struct.pack(">H", len(made)) + body, 4 + 9 * len(made), hold, file)
+        right = r == struct.pack(">BBH", 0xA5, 0, len(made)) + b"".join(struct.pack(">BQ", 0, ino) for _, ino, _ in made)
+        for path, _, data in made:
+            with open(path, "rb") as f:
+                right = f.read() == data and right
+            os.unlink(path)
+        return right, r.hex()
+
     def ask_pin(self, i, hold, file):
         op = (2, 3)[i % 2]
         r = self.c.exchange(1105, struct.pack(">BQ", op, self.files[0]), len(self.first_other[i % 2]), hold, file)
@@ -222,7 +240,7 @@ def main():
         kinds = {n: kinds[n] for n in a.only.split(",")}
     bad = 0
     holds = [None if h == "none" else h if h == "mid" else float(h) / 1000 for h in a.child_ms.split(",")]
-    print(f"messages {'without' if a.plain else 'with'} ids, {a.n} exchanges per cell (rmr: 25): wrong answers + unknown outcomes")
+    print(f"messages {'without' if a.plain else 'with'} ids, {a.n} exchanges per cell (rmr, large: 25): wrong answers + unknown outcomes")
     print(f"{'message':<10}{'file':<13}" + "".join(f"{'no child' if h is None else 'during' if h == 'mid' else f'child {h * 1000:g} ms':>16}" for h in holds))
     for name, ask in kinds.items():
         for file in (".control", ".jmcontrol"):
@@ -231,7 +249,7 @@ def main():
                 k.start_clean()
                 wrong = unknown = 0
                 example = ""
-                for i in range(min(a.n, 25) if name == "rmr" else a.n):
+                for i in range(min(a.n, 25) if name in ("rmr", "large") else a.n):
                     try:
                         ok, got = ask(i, h, file)
                     except Unknown as e:

@@ -184,6 +184,12 @@
 - Small files go the fast way again a minute after JuiceFS refused it, for
   example while the volume was away for a moment. Before, only a restart of
   the app helped.
+- A small file that is saved again while its first upload has no answer counts
+  as uploaded only when the volume holds the newest save. Before, an older save
+  could stay on the volume, and the app showed the file as uploaded.
+- A small file does not wait for ever when macOS hands a long message to
+  JuiceFS in an unexpected way, or when its fast upload gets no clear answer
+  three times. It then uploads the slower way.
 
 ### Server
 

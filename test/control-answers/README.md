@@ -9,7 +9,7 @@ the process that closes. When the app starts a helper program, the child holds a
 the last one, our buffer stays, and the next exchange reads the old answer. See
 `third_party/juicefs/pkg/vfs/jm_control_exchange.go` and `nfs/jfs_control_wire.go`.
 
-    test/control-answers/run.sh                                  # all three parts, about 5 minutes
+    test/control-answers/run.sh                                  # all parts, about 5 minutes
     CA_PARTS=probe CA_PROBE="-n 40" test/control-answers/run.sh  # a short look
     CA_TREE=/path/to/other/tree CA_PROBE=--plain test/control-answers/run.sh   # the same against another build
 
@@ -18,9 +18,10 @@ is published. Exit 1 means that a check failed. The other settings are at the to
 
 | Part | What it does | Must be |
 |---|---|---|
-| `probe` | `probe.py`: each kind of message on both files, while a child shares the descriptor for 0, 5, 50 or 500 ms after the answer, or closes it while the message runs; then 8 threads at once | 0 wrong, 0 unknown |
+| `probe` | `probe.py`: each kind of message on both files, while a child shares the descriptor for 0, 5, 50 or 500 ms after the answer, or closes it while the message runs; then 8 threads at once. The kind `large` sends new files of 70 KB, 300 KB and 1.9 MB in one message, which the kernel hands on in parts | 0 wrong, 0 unknown |
 | `threads` | the app's own client, 8 threads at once, a child about every 5 ms (`TestControlLiveThreadsAtOnce`) | 0 wrong, 0 unknown |
 | `files` | the app's uploader sends 12,000 small new files, a child every 100 ms (`TestControlLiveSmallFiles`) | 0 conflict copies, 0 failed, all sent the direct way |
+| `large` | the app's own client with the same large messages (`TestControlLiveLargeMessages`); then with parts that come at other places than juicefs expects (`TestControlLivePartsNumberedOtherwise`) | all bytes right; every file uploads |
 
 ## The macOS stand-in
 
