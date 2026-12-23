@@ -18,7 +18,6 @@ import (
 // the next upload replaces it. It is not another client's change, and it is not
 // the new version either, also when both have one length.
 func TestSaveIntoARowWhoseUploadCouldNotEnd(t *testing.T) {
-	first := patternedPayload(4096, 1)
 	for _, onServer := range []string{"a new file", "over a file"} {
 		for _, tc := range []struct {
 			what      string
@@ -36,6 +35,11 @@ func TestSaveIntoARowWhoseUploadCouldNotEnd(t *testing.T) {
 			t.Run(onServer+", "+tc.what, func(t *testing.T) {
 				jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
 				const name = "._clip.mov"
+				first := patternedPayload(4096, 1)
+				again := tc.second != nil || tc.teammate != nil
+				if !again {
+					first = patternedPayload(directMaxBytes+4096, 1) // a smaller one is adopted by its checksum
+				}
 				dest := filepath.Join(root, name)
 				if onServer == "over a file" {
 					if err := os.WriteFile(dest, patternedPayload(900, 9), 0o644); err != nil {
@@ -43,7 +47,7 @@ func TestSaveIntoARowWhoseUploadCouldNotEnd(t *testing.T) {
 					}
 				}
 				save := func(body []byte) {
-					simulateNFSCreateThenWrite(t, jfs, name, body, 32<<10)
+					simulateNFSCreateThenWrite(t, jfs, name, body, 1<<20)
 					spool.sweepOnce(0)
 				}
 				save(first)
@@ -58,16 +62,23 @@ func TestSaveIntoARowWhoseUploadCouldNotEnd(t *testing.T) {
 					}
 				}
 				admit, refused := d.onDrainAdmission, false
+				var id int64
+				var last metadata.SpoolBase // the row's claim when the retry ends
 				d.onDrainAdmission = func(name string) *namespaceOperation {
 					if at, err := os.ReadFile(dest); err == nil && bytes.Equal(at, first) && !refused {
 						refused = true
 						return nil
+					}
+					if refused && id != 0 {
+						last, _, _ = spool.Meta().DrainBase(id)
 					}
 					return admit(name)
 				}
 				drainAllForTest(t, d)
 				if rows, err := spool.Meta().ListAll(); err != nil || !refused || len(rows) != 1 || rows[0].DrainState != metadata.DrainReady {
 					t.Fatalf("precondition: refused %v, rows %+v, %v", refused, *rows[0], err)
+				} else {
+					id = rows[0].ID
 				}
 				want := first
 				if tc.second != nil {
@@ -94,6 +105,10 @@ func TestSaveIntoARowWhoseUploadCouldNotEnd(t *testing.T) {
 				}
 				if copies, _ := filepath.Glob(filepath.Join(root, "*conflict*")); len(copies) != tc.conflicts {
 					t.Errorf("conflict copies: %q, want %d", copies, tc.conflicts)
+				}
+				// A claim with the file's times is of an upload from the start.
+				if !again && (last.Kind != metadata.SpoolBaseClaimed || last.MtimeNs != 0) {
+					t.Errorf("the finished file was sent again: claim %+v", last)
 				}
 			})
 		}
