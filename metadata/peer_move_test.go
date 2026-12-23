@@ -362,8 +362,11 @@ func TestPeerRenameOfALargeFolderDoesNotBlockEvents(t *testing.T) {
 	if m.total != files {
 		t.Errorf("%d rows moved, want %d", m.total, files)
 	}
-	if m.largest > moveChunkMax {
-		t.Errorf("a chunk had %d rows, want at most %d", m.largest, moveChunkMax)
+	if m.largest > moveChunk {
+		t.Errorf("a chunk had %d rows, want at most %d", m.largest, moveChunk)
+	}
+	if chunks := r.rc.folderMoves.steps.Load(); chunks > files/moveChunk+3 { // each is a commit, and two end the passes
+		t.Errorf("%d chunks for %d files, want at most %d", chunks, files, files/moveChunk+3)
 	}
 	if behind > 1 {
 		t.Errorf("%d chunks ran between the arrival of an event and its turn, want at most 1", behind)
