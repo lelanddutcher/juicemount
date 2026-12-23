@@ -306,11 +306,14 @@ func (l *lab) judge(s scenario) (r result) {
 		return bytes.Equal(b, body) || (s.foreign != nil && bytes.Equal(b, s.foreign)) || (s.orOld != nil && bytes.Equal(b, s.orOld))
 	}
 	start, queued := time.Now(), 0
+	idle := start // when the queue became empty: the file is looked at once more after it
 	for {
 		b, readErr := l.read(name)
 		r.Visible = readErr == nil && accept(b)
 		nas, nasErr := os.ReadFile(l.path("nas", name))
-		queued = l.queued() // before the list: a file must not slip between the two
+		if queued = l.queued(); queued != 0 { // before the list: a file must not slip between the two
+			idle = time.Now()
+		}
 		held, statusErr := l.held()
 		r.StatusErr, r.Held = "", ""
 		if statusErr != nil {
@@ -323,7 +326,7 @@ func (l *lab) judge(s scenario) (r result) {
 		r.Held = strings.Join(reasons, "; ")
 		r.Alone = r.Visible && nasErr == nil && accept(nas) && r.Held == "" && queued == 0
 		final := r.Held != "" && queued == 0 // held and listed: nothing more will happen
-		if r.Alone || final || time.Since(start) > uploadTime || queued == 0 && time.Since(start) > settleTime {
+		if r.Alone || final || time.Since(start) > uploadTime || queued == 0 && time.Since(idle) > settleTime {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)

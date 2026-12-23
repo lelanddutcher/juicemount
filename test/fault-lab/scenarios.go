@@ -71,7 +71,10 @@ const (
 	atJournalX = "DELETE ON online_mutations"
 )
 
-var errSurvived = errors.New("the fault did not fire")
+var (
+	errSurvived = errors.New("the fault did not fire")
+	errTooLate  = errors.New("the upload was over before the kill")
+)
 
 // start launches the first run of the app; the NAS already holds seed files.
 func (l *lab) start(cfg appConfig) error {
@@ -412,7 +415,7 @@ func midUpload(round int) scenario {
 				if fi, err := f.Info(); err == nil && f.Name() != bystander && fi.Size() > stopAt {
 					l.kill()
 					if n, _ := countRows(l.db(), "draining"); n != 1 {
-						return errors.New("the upload was over before the kill")
+						return errTooLate
 					}
 					return nil
 				}

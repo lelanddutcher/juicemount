@@ -28,7 +28,7 @@ func overwriteThenDie(stopAt int64) func(*lab) error {
 		if err := l.start(appConfig{Seed: []string{"clip.mov"}}); err != nil {
 			return err
 		}
-		if _, err := l.v.Create("clip.mov", 0o644); err != nil {
+		if err := tryLater(func() error { _, err := l.v.Create("clip.mov", 0o644); return err }); err != nil {
 			return err
 		}
 		if err := l.save("clip.mov", big, true); err != nil {
@@ -47,7 +47,7 @@ func overwriteThenDie(stopAt int64) func(*lab) error {
 			}
 			l.kill()
 			if n, _ := countRows(l.db(), "draining"); n != 1 {
-				return errors.New("the upload was over before the kill")
+				return errTooLate
 			}
 			return nil
 		}
