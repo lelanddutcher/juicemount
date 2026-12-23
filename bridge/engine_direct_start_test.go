@@ -81,6 +81,13 @@ func TestEngineDirectStartHasNoFUSE(t *testing.T) {
 	if _, ok := srv.Handler().Engine().(*jmnfs.DirectEngine); !ok {
 		t.Fatalf("handler engine = %T, want *nfs.DirectEngine", srv.Handler().Engine())
 	}
+	// There is no mount to read through: the pin worker reads through the helper.
+	globalMu.Lock()
+	pins := globalPrefetcher
+	globalMu.Unlock()
+	if pins == nil || pins.SourceForTest() == nil {
+		t.Fatalf("the pin worker %p has no source beside the mount", pins)
+	}
 	if staleGateActive {
 		if ok, reason := pin.FUSEIdentityState(); !ok {
 			t.Fatalf("a stale FUSE identity path poisons the direct session: %q", reason)

@@ -1,11 +1,13 @@
 package derivatives
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sync/atomic"
+	"regexp"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,8 +25,39 @@ import (
 // the validated directory. openat/renameat against that descriptor cannot be
 // redirected by anything that happens to the path afterwards.
 
-// tmpSeq makes temp/stage names unique within a process.
-var tmpSeq uint64
+// Names of files that are not finished: ".tmp-<random>-<name>" and
+// ".stage-<random>-<name>". The random part cannot be guessed. Releases before
+// it used "<process>-<count>".
+func unfinished(kind, name string) string { return "." + kind + "-" + rand.Text() + "-" + name }
+
+var unfinishedName = regexp.MustCompile(`^\.(tmp|stage)-([0-9]+-[0-9]+|[A-Z2-7]{26})-.`)
+
+// unfinishedAge: an unfinished file is written in one go, in minutes. One that
+// nobody touched for this long belongs to a process that was killed.
+const unfinishedAge = 24 * time.Hour
+
+// SweepUnfinished removes what a killed process left in dir. It takes only
+// files with a name of this package that are older than unfinishedAge.
+func SweepUnfinished(dir *os.File) { sweepUnfinished(int(dir.Fd()), time.Now()) }
+
+func sweepUnfinished(dfd int, now time.Time) {
+	fd, err := unix.Openat(dfd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	d := os.NewFile(uintptr(fd), ".")
+	defer d.Close()
+	names, _ := d.Readdirnames(-1)
+	for _, n := range names {
+		var st unix.Stat_t
+		if !unfinishedName.MatchString(n) || unix.Fstatat(dfd, n, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			continue
+		}
+		if touched := max(int64(st.Mtim.Sec), int64(st.Ctim.Sec)); now.Unix()-touched > int64(unfinishedAge/time.Second) {
+			removeName(dfd, n)
+		}
+	}
+}
 
 // OpenDirUnder walks root/rel with O_NOFOLLOW at every component and returns the
 // directory's descriptor. The caller owns it and must Close it.
@@ -64,7 +97,7 @@ func WriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode) error
 	// so one writer's update vanishes with only a returned error to show for it.
 	// The farm's three passes are sequential today, but WriteManifestSidecar is
 	// called from all three and correctness here should not rest on that.
-	tmp := fmt.Sprintf(".tmp-%d-%d-%s", os.Getpid(), atomic.AddUint64(&tmpSeq, 1), name)
+	tmp := unfinished("tmp", name)
 	fd, err := unix.Openat(dfd, tmp,
 		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm))
 	if err != nil {
@@ -73,20 +106,20 @@ func WriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode) error
 	f := os.NewFile(uintptr(fd), tmp)
 	if _, err := f.Write(data); err != nil {
 		f.Close()
-		_ = unix.Unlinkat(dfd, tmp, 0)
+		removeName(dfd, tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		_ = unix.Unlinkat(dfd, tmp, 0)
+		removeName(dfd, tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = unix.Unlinkat(dfd, tmp, 0)
+		removeName(dfd, tmp)
 		return err
 	}
-	if err := unix.Renameat(dfd, tmp, dfd, name); err != nil {
-		_ = unix.Unlinkat(dfd, tmp, 0)
+	if err := commitName(dfd, tmp, name); err != nil {
+		removeName(dfd, tmp)
 		return fmt.Errorf("derivatives: commit %q: %w", name, err)
 	}
 	return nil
@@ -110,8 +143,8 @@ func StageNameAt(dir *os.File, name string) (stagedName, absPath string, err err
 	}
 	dfd := int(dir.Fd())
 	// The staged name keeps the ORIGINAL EXTENSION last, because ffmpeg selects
-	// its muxer from it — ".stage-1234-7-proxy.mp4" still ends in ".mp4".
-	staged := fmt.Sprintf(".stage-%d-%d-%s", os.Getpid(), atomic.AddUint64(&tmpSeq, 1), name)
+	// its muxer from it — ".stage-<random>-proxy.mp4" still ends in ".mp4".
+	staged := unfinished("stage", name)
 	if err := unix.Unlinkat(dfd, staged, 0); err != nil && err != unix.ENOENT {
 		return "", "", fmt.Errorf("derivatives: clear stage %q: %w", staged, err)
 	}
@@ -144,7 +177,7 @@ func StageReaderAt(dir *os.File, name string, src io.Reader, perm os.FileMode) (
 		return "", err
 	}
 	dfd := int(dir.Fd())
-	staged := fmt.Sprintf(".stage-%d-%d-%s", os.Getpid(), atomic.AddUint64(&tmpSeq, 1), name)
+	staged := unfinished("stage", name)
 	fd, err := unix.Openat(dfd, staged,
 		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm))
 	if err != nil {
@@ -155,7 +188,7 @@ func StageReaderAt(dir *os.File, name string, src io.Reader, perm os.FileMode) (
 	defer func() {
 		if !ok {
 			_ = f.Close()
-			_ = unix.Unlinkat(dfd, staged, 0)
+			removeName(dfd, staged)
 		}
 	}()
 	// A multi-megabyte buffer keeps the FUSE boundary coarse and predictable;
@@ -202,11 +235,11 @@ func CommitStagedAt(dir *os.File, stagedName, finalName string) error {
 		return fmt.Errorf("derivatives: staged %q vanished before commit: %w", stagedName, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: staged %q is not a regular file", stagedName)
 	}
 	if st.Size == 0 {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: refusing to publish an empty %q — the generator wrote nothing", finalName)
 	}
 	// fsync the bytes before they become visible under the real name. The
@@ -222,21 +255,21 @@ func CommitStagedAt(dir *os.File, stagedName, finalName string) error {
 	// NOT on disk. Publishing then is publishing a blob we know may be short.
 	sfd, oerr := unix.Openat(dfd, stagedName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if oerr != nil {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: reopen %q to fsync: %w", stagedName, oerr)
 	}
 	sf := os.NewFile(uintptr(sfd), stagedName)
 	if serr := sf.Sync(); serr != nil {
 		_ = sf.Close()
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: fsync %q before publish: %w", stagedName, serr)
 	}
 	if cerr := sf.Close(); cerr != nil {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: close %q before publish: %w", stagedName, cerr)
 	}
-	if err := unix.Renameat(dfd, stagedName, dfd, finalName); err != nil {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+	if err := commitName(dfd, stagedName, finalName); err != nil {
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: commit %q: %w", finalName, err)
 	}
 	return nil
@@ -244,7 +277,7 @@ func CommitStagedAt(dir *os.File, stagedName, finalName string) error {
 
 // DiscardStagedAt removes a staged file after a failed generation.
 func DiscardStagedAt(dir *os.File, stagedName string) {
-	_ = unix.Unlinkat(int(dir.Fd()), stagedName, 0)
+	removeName(int(dir.Fd()), stagedName)
 }
 
 // validLeaf refuses anything that is not a single flat filename — the derivative
