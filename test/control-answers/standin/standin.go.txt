@@ -1,0 +1,127 @@
+// Package fuse, for the control-answers lab only: run.sh adds this file to a
+// build of juicefs (go build -overlay) and calls it from fuse.go. It makes a
+// control file behave on Linux as it does on macOS:
+//
+//   - the caller is the process, not the thread;
+//   - juicefs gets one FLUSH, at the last close of a descriptor, with the
+//     number of the process that closes. Linux sends one at every close.
+//
+// Linux tells juicefs about the last close by RELEASE, a moment after the
+// close returned; macOS does it before. A new exchange therefore waits for the
+// RELEASE of a descriptor that was closed, unless a child still has one.
+package fuse
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
+)
+
+var labControl = struct {
+	sync.Mutex
+	closing map[uint64]uint32 // handle -> process of its latest close
+}{closing: map[uint64]uint32{}}
+
+// labIsControl: .control and .jmcontrol.
+func labIsControl(ino uint64) bool {
+	return ino == 0x7FFFFFFF00000002 || ino == 0x7FFFFFFF00000100
+}
+
+func labProcess(thread uint32) uint32 {
+	f, err := os.Open(fmt.Sprintf("/proc/%d/status", thread))
+	if err != nil {
+		return thread
+	}
+	defer f.Close()
+	for s := bufio.NewScanner(f); s.Scan(); {
+		if v, ok := strings.CutPrefix(s.Text(), "Tgid:"); ok {
+			_, _ = fmt.Sscan(v, &thread)
+			break
+		}
+	}
+	return thread
+}
+
+func labRead(in *fuse.ReadIn) {
+	if labIsControl(in.NodeId) {
+		in.Pid = labProcess(in.Pid)
+	}
+}
+
+func labWrite(in *fuse.WriteIn) {
+	if labIsControl(in.NodeId) {
+		in.Pid = labProcess(in.Pid)
+	}
+}
+
+// labOpen waits here, not in the first write: Linux holds the file's lock
+// during a write, and the child's close needs it.
+func labOpen(in *fuse.OpenIn) {
+	if !labIsControl(in.NodeId) {
+		return
+	}
+	in.Pid = labProcess(in.Pid)
+	for start := time.Now(); ; time.Sleep(50 * time.Microsecond) {
+		labControl.Lock()
+		n := len(labControl.closing)
+		labControl.Unlock()
+		waited := time.Since(start)
+		if n == 0 || waited > 5*time.Second || waited > 2*time.Millisecond && labChildHas(in.Pid) {
+			return
+		}
+	}
+}
+
+// labChildHas reports whether a child of the process has a control file open.
+func labChildHas(process uint32) bool {
+	lists, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/children", process))
+	for _, l := range lists {
+		b, _ := os.ReadFile(l)
+		for _, child := range strings.Fields(string(b)) {
+			fds, _ := filepath.Glob("/proc/" + child + "/fd/*")
+			for _, fd := range fds {
+				if name, err := os.Readlink(fd); err == nil && (strings.HasSuffix(name, "/.control") || strings.HasSuffix(name, "/.jmcontrol")) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// labFlush reports that the FLUSH ends here.
+func labFlush(in *fuse.FlushIn) bool {
+	if !labIsControl(in.NodeId) {
+		return false
+	}
+	p := labProcess(in.Pid)
+	labControl.Lock()
+	labControl.closing[in.Fh] = p
+	labControl.Unlock()
+	return true
+}
+
+func (fs *fileSystem) labRelease(cancel <-chan struct{}, in *fuse.ReleaseIn) {
+	if !labIsControl(in.NodeId) {
+		return
+	}
+	labControl.Lock()
+	p, ok := labControl.closing[in.Fh]
+	labControl.Unlock()
+	if ok {
+		h := in.InHeader
+		h.Pid = p
+		ctx := fs.newContext(cancel, &h)
+		_ = fs.v.Flush(ctx, Ino(in.NodeId), in.Fh, 0)
+		releaseContext(ctx)
+	}
+	labControl.Lock()
+	delete(labControl.closing, in.Fh)
+	labControl.Unlock()
+}

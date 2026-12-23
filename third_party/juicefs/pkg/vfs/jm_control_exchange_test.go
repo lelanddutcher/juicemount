@@ -268,6 +268,10 @@ func TestJMControlExchangeThreadsAtOnce(t *testing.T) {
 		if mac {
 			jmLikeMac(t)
 		}
+		patience := 20 * time.Second
+		if mac {
+			patience = 5 * time.Millisecond // another thread may have taken the answer away
+		}
 		v := pinVFS(t)
 		ctx := NewLogContext(meta.NewContext(4242, 0, []uint32{0}))
 		var g, u, w atomic.Int64
@@ -288,7 +292,7 @@ func TestJMControlExchangeThreadsAtOnce(t *testing.T) {
 					}
 					buf := make([]byte, 64)
 					var r []byte
-					for tries := 0; len(r) == 0 && tries < 200; tries++ {
+					for end := time.Now().Add(patience); len(r) == 0 && time.Now().Before(end); {
 						m, _ := v.Read(ctx, ino, buf, uint64(len(msg)), fh)
 						if r = buf[:m]; m == 0 {
 							time.Sleep(20 * time.Microsecond)
