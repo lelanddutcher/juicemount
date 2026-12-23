@@ -177,6 +177,16 @@ func TestRepeatedWriteReachesOnlyItsOwnFile(t *testing.T) {
 		}
 	}
 	nothing := func(*testing.T, *timeoutApp, *macClient) {}
+	noRow := func(t *testing.T, a *timeoutApp, _ *macClient) { // only the name is known for the handle then
+		save, _ := a.spool.LookupActive("x")
+		a.feedRow("x", save.Inode())
+		if err := a.store.Delete("x"); err != nil {
+			t.Fatal(err)
+		}
+		if a.store.LookupByInode(save.Inode()) != nil {
+			t.Fatal("the handle still leads to a row")
+		}
+	}
 	for _, tc := range []struct {
 		name          string
 		before, after step   // before the refused WRITE, and between it and its resend
@@ -200,6 +210,7 @@ func TestRepeatedWriteReachesOnlyItsOwnFile(t *testing.T) {
 			}
 			a.srv.Handler().invalidateWriteFDs("x", false) // as after some idle time
 		}, ""},
+		{"the row went, and replaced", nothing, func(t *testing.T, a *timeoutApp, c *macClient) { noRow(t, a, c); replace(t, a, c) }, ""},
 		{"nothing happened", nothing, nothing, "x"},
 		{"uploaded meanwhile", nothing, upload, "x"},
 		{"on the volume", upload, nothing, "x"},
