@@ -3151,7 +3151,7 @@
   // Keep keys aligned with destinations.go's validateConfig.
   const DEST_KIND_FIELDS = {
     file: [
-      { key: 'path', label: 'Absolute path on the host', type: 'text', placeholder: '/external/backups' },
+      { key: 'path', label: 'Absolute path on the host', type: 'text', placeholder: '/backups/nightly' },
     ],
     s3: [
       { key: 'endpoint',   label: 'Endpoint (https://...)', type: 'text', placeholder: 'https://s3.amazonaws.com' },
@@ -3161,7 +3161,7 @@
       { key: 'region',     label: 'Region (optional)',      type: 'text', optional: true, placeholder: 'us-east-1' },
     ],
     b2: [
-      { key: 'endpoint',   label: 'Endpoint (https://...)', type: 'text', placeholder: 'https://s3.us-west-002.backblazeb2.com' },
+      { key: 'endpoint',   label: 'S3 endpoint of the bucket', type: 'text', placeholder: 'https://s3.us-west-002.backblazeb2.com' },
       { key: 'bucket',     label: 'Bucket',                 type: 'text' },
       { key: 'access_key', label: 'Key ID',                 type: 'text' },
       { key: 'secret_key', label: 'Application key',        type: 'password' },
@@ -3172,7 +3172,7 @@
       { key: 'user',        label: 'User',                          type: 'text' },
       { key: 'password',    label: 'Password (or use key)',         type: 'password', optional: true },
       { key: 'private_key', label: 'Private key PEM (or password)', type: 'textarea', optional: true },
-      { key: 'path',        label: 'Path (optional)',               type: 'text', optional: true, placeholder: '/backups' },
+      { key: 'path',        label: 'Folder (default: juicemount-backup in the login folder)', type: 'text', optional: true, placeholder: '/volume1/backups' },
     ],
     webdav: [
       { key: 'endpoint', label: 'Endpoint URL',          type: 'text', placeholder: 'https://dav.example.com/remote.php/webdav' },
@@ -3181,7 +3181,6 @@
     ],
     jfs: [
       { key: 'meta_url', label: 'Meta URL (redis://...)', type: 'text', placeholder: 'redis://10.0.0.5:6379/1' },
-      { key: 'volume',   label: 'Volume name (default "jfs")', type: 'text', optional: true, placeholder: 'jfs' },
     ],
   };
 
@@ -3507,6 +3506,12 @@
       const data = await api('GET', '/api/schedules');
       backupsState.list = data.schedules || [];
       renderBackupsList();
+      // Follow a running backup to its end, so a failure shows by itself.
+      clearTimeout(backupsState.timer);
+      const running = backupsState.list.some((s) => (s.history || []).some((h) => h.state === 'running'));
+      if (running && !$('section[data-tab="backups"]').hidden) {
+        backupsState.timer = setTimeout(refreshBackups, 3000);
+      }
     } catch (e) {
       const w = $('#backups-warning');
       w.textContent = e.message || String(e);
@@ -3574,10 +3579,19 @@
 
       const times = document.createElement('div');
       times.className = 'backups-row-times';
-      const last = s.last_run ? new Date(s.last_run).toLocaleString() : '—';
+      const states = { done: 'done', error: 'FAILED', canceled: 'stopped', running: 'running' };
+      const newest = (s.history || [])[0];
+      const last = (s.last_run ? new Date(s.last_run).toLocaleString() : '—') +
+        (newest ? ` (${states[newest.state] || newest.state})` : '');
       const next = s.next_run && !s.paused ? new Date(s.next_run).toLocaleString() : '—';
       times.textContent = `last: ${last} · next: ${next}`;
       li.appendChild(times);
+      if (newest && newest.error) {
+        const err = document.createElement('p');
+        err.className = 'error';
+        err.textContent = newest.error;
+        li.appendChild(err);
+      }
 
       if (s.history && s.history.length) {
         const hist = document.createElement('details');
@@ -3589,8 +3603,10 @@
         for (const h of s.history) {
           const hl = document.createElement('li');
           const when = h.started_at ? new Date(h.started_at).toLocaleString() : '—';
-          let txt = `${when} — ${h.state}`;
+          let txt = `${when} — ${states[h.state] || h.state}`;
           if (h.job_id) txt += ` (job ${h.job_id})`;
+          if (h.metadata_dump) txt += ` — metadata: ${h.metadata_dump}`;
+          if (h.skipped_links) txt += ` — ${h.skipped_links} link(s) left out: they lead to nothing or outside the source folder`;
           if (h.error) txt += ` — ${h.error}`;
           hl.textContent = txt;
           hul.appendChild(hl);
@@ -3659,7 +3675,7 @@
     $('#backups-name').value = '';
     $('#backups-name').readOnly = false;
     $('#backups-source').value = '';
-    $('#backups-direction').value = 'in';
+    $('#backups-direction').value = 'out';
     $('#backups-destination').value = '';
     $('#backups-dest-path').value = '';
     $('#backups-cron').value = '';

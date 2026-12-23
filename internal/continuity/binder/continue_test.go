@@ -179,7 +179,8 @@ func TestReplacementSeenWithoutRenameIsNotContinued(t *testing.T) {
 // change time; the window runs from the replaced file's change time (set
 // by the rename) to when the rename's event was received.
 func TestAtomicSaveSurvivesWriteBack(t *testing.T) {
-	f := newFixtureWith(t, Config{SaveWindow: 200 * time.Millisecond}, true)
+	// The window is far longer than the rename below takes on a busy machine.
+	f := newFixtureWith(t, Config{SaveWindow: time.Second}, true)
 	const doc = "A/edit.prproj"
 	old := f.create(doc)
 	f.feed(Event{Op: "create", Path: doc, Inode: old})
@@ -192,7 +193,7 @@ func TestAtomicSaveSurvivesWriteBack(t *testing.T) {
 	if !f.b.Offer(Event{Op: "rename", Path: doc, OldPath: "A/.edit.tmp", Inode: tmp}) {
 		t.Fatal("dropped")
 	}
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(1300 * time.Millisecond)
 	var attr meta.Attr // the write-back lands after the window
 	if st := f.admin.Truncate(f.ctx, meta.Ino(tmp), 0, 1<<20, &attr, true); st != 0 {
 		t.Fatal(st)

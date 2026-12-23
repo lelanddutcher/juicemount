@@ -116,6 +116,13 @@ type SyncOptions struct {
 	Excludes          []string `json:"excludes"`           // user-provided --exclude patterns [tier-2]
 	Includes          []string `json:"includes"`           // user-provided --include patterns [tier-2]
 	Verify            bool     `json:"verify"`             // --check-all (byte-level post-sync verify, slow) [tier-3]
+
+	// backup marks a copy to a saved destination (SubmitWithEnv callers set
+	// it): RunSync then also copies a file whose size differs from the one at
+	// the destination although it is older, and runJob adds the metadata dump.
+	backup bool
+	// only names the one file to copy, for the metadata dump.
+	only string
 }
 
 // DefaultSyncOptions returns the safe defaults applied when the user
@@ -235,7 +242,6 @@ func RunSync(ctx context.Context, juicefsBin string, spec RunSyncSpec, source, d
 		return err
 	}
 	defer releaseLeases()
-	metricsAddr := freeMetricsAddr()
 	// SLICE 1: route the source through normalizeAnyURI so /jfs/...
 	// sources (Out direction) get rewritten to file:///<FUSEMount>/...
 	// — same kernel-mount path the destination side uses for In. For
@@ -248,7 +254,8 @@ func RunSync(ctx context.Context, juicefsBin string, spec RunSyncSpec, source, d
 	// Start from a copy of the caller-supplied env so we don't mutate
 	// the slice owned by the JobManager. The spec-derived env (the
 	// ModeStandalone URL alias) appends to this.
-	modeEnv := append([]string(nil), extraEnv...)
+	login := splitSyncEnv(extraEnv)
+	modeEnv := append([]string(nil), login.child...)
 	switch spec.Mode {
 	case ModeStandalone:
 		// SLICE 1: an Out-direction destination is a host path (e.g.
@@ -311,6 +318,14 @@ func RunSync(ctx context.Context, juicefsBin string, spec RunSyncSpec, source, d
 	if !confined && isVolumeUserPath(strings.TrimSpace(destination)) {
 		return fmt.Errorf("sync into the volume refused: %q is not the juicefs built from third_party/juicefs (version suffix -jm%d or later, on Linux), which keeps writes inside their project; point the Manager's juicefs setting (--juicefs, or JM_SYNC_JUICEFS for jm5) at that build", juicefsBin, confiningJuicefsMin)
 	}
+	if login.needsLogin {
+		// An older build would log in without the password.
+		if level, err := juicefsLevel(juicefsBin); err != nil {
+			return err
+		} else if level < loginJuicefsMin {
+			return fmt.Errorf("sync refused: %q cannot take an SFTP or WebDAV password safely; use the juicefs built from third_party/juicefs (version suffix -jm%d or later)", juicefsBin, loginJuicefsMin)
+		}
+	}
 	var extraFiles []*os.File
 	fdLabels := map[string]string{}
 	var sr, dr syncRoot
@@ -370,15 +385,7 @@ func RunSync(ctx context.Context, juicefsBin string, spec RunSyncSpec, source, d
 		"sync",
 		"--list-threads", strconv.Itoa(threads),
 		"--threads", strconv.Itoa(threads),
-		"--update",
 		"--check-change",
-		// Metrics port, chosen free at spawn time — a FIXED port collided
-		// with the container's own juicefs mount and silently produced a
-		// permanently-zero progress bar. See freeMetricsAddr.
-		// Pin metrics port so the parent can poll for accurate progress
-		// counters (juicefs's stderr progress bar is TTY-only; non-TTY
-		// stderr emits sparse logs that the regex parser barely catches).
-		"--metrics", metricsAddr,
 	}
 	// Copy symlinks as links only when both ends keep them confined: a
 	// file:// root opened by the Manager (the patched backend resolves
@@ -409,73 +416,29 @@ func RunSync(ctx context.Context, juicefsBin string, spec RunSyncSpec, source, d
 			args = append(args, "--exclude", p)
 		}
 	}
+	if login.noHTTPS {
+		args = append(args, "--no-https")
+	}
+	if opts.only != "" {
+		args = append(args, "--include", opts.only, "--exclude", "*") // the first match wins
+	}
 	for _, p := range opts.Excludes {
 		args = append(args, "--exclude", p)
 	}
 	for _, p := range opts.Includes {
 		args = append(args, "--include", p)
 	}
-	if opts.Verify {
-		// --check-all re-reads every file in source AND destination and
-		// compares byte-by-byte. Doubles the read I/O of the sync but
-		// gives true byte-level confidence the copy succeeded. The
-		// older --check-new only verified newly-copied files (~free)
-		// which barely caught anything useful — bumped to --check-all
-		// since "Verify after sync" implies real verification.
-		args = append(args, "--check-all")
+	run := syncRun{
+		bin: juicefsBin, args: args, src: src, dst: dst, env: modeEnv, files: extraFiles, privateKey: login.privateKey,
+		redact: func(text string) string {
+			return redactSyncSecrets(text, append(append([]string(nil), extraEnv...), modeEnv...))
+		},
 	}
-	args = append(args, src, dst)
-
-	cmd := exec.CommandContext(ctx, juicefsBin, args...)
-	// Inherit parent env (PATH, HOME, TMPDIR) then add the merged env:
-	// the mode-derived vars (URL alias for ModeStandalone) PLUS any
-	// caller-supplied env (SLICE-4/5 destination-profile credentials
-	// like ACCESS_KEY, SECRET_KEY, SFTP_PASSWORD). Replacing Env
-	// outright would leave juicefs without PATH for its child processes
-	// (e.g. the temp-dir resolution it does on macOS).
-	cmd.Env = append(os.Environ(), modeEnv...)
-	// Confined roots: ExtraFiles[i] is fd 3+i in juicefs, matching the
-	// file:///proc/self/fd/N/ URIs built above.
-	cmd.ExtraFiles = extraFiles
-
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("pipe stderr: %w", err)
+	for fdPath, label := range fdLabels {
+		run.labels = append(run.labels, fdPath, label)
 	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start juicefs sync: %w", err)
-	}
-
-	// Tee stderr into both the progress parser (extracts numeric
-	// counters) and a tail-buffer that captures the most recent log
-	// lines verbatim. On non-zero exit we surface those tail lines in
-	// the returned error so the operator can see WHY juicefs failed
-	// — exit-1-with-no-stderr-context was the original UX of this
-	// path, and it was useless. The tail buffer keeps the last 32 KB
-	// to bound memory; juicefs FATAL lines are usually one-shot near
-	// the end of the run anyway.
-	//
-	// Two progress sources run concurrently:
-	//   1. parseSyncProgress reads stderr line-by-line. juicefs's
-	//      non-TTY logs are sparse (≈ one summary line at the end), so
-	//      this mostly catches the final-flush counts and the
-	//      "Copying <path>" current-file markers when present.
-	//   2. pollJuicefsMetrics scrapes the juicefs Prometheus endpoint
-	//      every 2s for the live `juicefs_sync_copied` /
-	//      `..._copied_bytes` / `..._failed` counters. This is what
-	//      drives the UI's live progress bar — without it the UI shows
-	//      "0 files" for the duration of any non-trivial copy.
-	stderrTail := newRingBuffer(32 * 1024)
-	teed := io.TeeReader(stderr, stderrTail)
-
-	metricsCtx, stopMetrics := context.WithCancel(ctx)
-	metricsDone := make(chan struct{})
-	go func() {
-		defer close(metricsDone)
-		pollJuicefsMetrics(metricsCtx, metricsAddr, progress)
-	}()
 	volURI := spec.Mode == ModeStandalone && (strings.HasPrefix(src, "jfs://"+spec.VolName+"/") || strings.HasPrefix(dst, "jfs://"+spec.VolName+"/"))
-	report := parseSyncProgressReport(teed, progress, func(p string) string {
+	run.rename = func(p string) string {
 		for fdPath, label := range fdLabels {
 			if p == fdPath || strings.HasPrefix(p, fdPath+"/") {
 				return label + p[len(fdPath):]
@@ -485,23 +448,35 @@ func RunSync(ctx context.Context, juicefsBin string, spec RunSyncSpec, source, d
 			return volumeUserPrefix + p // a path inside the volume (jfs://)
 		}
 		return p
-	})
-	stopMetrics()
-	<-metricsDone
-
-	if err := cmd.Wait(); err != nil {
-		if ctx.Err() == context.Canceled {
-			return context.Canceled
+	}
+	// --update copies a file that is missing at the destination or newer than
+	// the copy there. It skips every older one, also when its size differs: a
+	// clip replaced by another one with the camera's old date would never
+	// reach the backup, and --check-all would not look at it. So a backup
+	// first runs without --update, which copies what is missing or differs in
+	// size, and then with it.
+	passes := [][]string{{"--update"}}
+	if opts.backup {
+		passes = [][]string{nil, {"--update"}}
+	}
+	if opts.Verify {
+		// --check-all re-reads every file in source AND destination and
+		// compares byte-by-byte. Doubles the read I/O of the sync but
+		// gives true byte-level confidence the copy succeeded. The
+		// older --check-new only verified newly-copied files (~free)
+		// which barely caught anything useful — bumped to --check-all
+		// since "Verify after sync" implies real verification.
+		passes[0] = append(passes[0], "--check-all")
+	}
+	var report ProgressEvent
+	for _, flags := range passes {
+		r, err := run.start(ctx, flags, progress)
+		if err != nil {
+			return err
 		}
-		tail := stderrTail.String()
-		// Name the user's paths instead of the fd paths juicefs saw.
-		for fdPath, label := range fdLabels {
-			tail = strings.ReplaceAll(tail, fdPath, label)
+		if r.SkippedLinks > report.SkippedLinks {
+			report = r
 		}
-		if tail == "" {
-			return fmt.Errorf("juicefs sync exited: %w (no stderr output)", err)
-		}
-		return fmt.Errorf("juicefs sync exited: %w — last stderr:\n%s", err, tail)
 	}
 	if report.SkippedLinks > 0 {
 		// The job's progress carries the count and the first names
@@ -537,6 +512,103 @@ func RunSync(ctx context.Context, juicefsBin string, spec RunSyncSpec, source, d
 		applyPostSyncPermissions(ctx, destination, spec.FUSEMount, spec.OwnerUID, spec.OwnerGID)
 	}
 	return nil
+}
+
+// syncRun is one prepared `juicefs sync` command.
+type syncRun struct {
+	bin        string
+	args       []string // everything but the pass's own flags and the two ends
+	src, dst   string
+	env        []string
+	files      []*os.File // open roots: fd 3 and up in juicefs
+	privateKey string     // SSH key text, "" = none
+	labels     []string   // fd path, user path, ... (strings.NewReplacer)
+	rename     func(string) string
+	redact     func(string) string
+}
+
+// start runs the command once and waits for it.
+func (r syncRun) start(ctx context.Context, flags []string, progress chan<- ProgressEvent) (ProgressEvent, error) {
+	// Metrics port, chosen free at spawn time — a FIXED port collided
+	// with the container's own juicefs mount and silently produced a
+	// permanently-zero progress bar. See freeMetricsAddr.
+	// Pin metrics port so the parent can poll for accurate progress
+	// counters (juicefs's stderr progress bar is TTY-only; non-TTY
+	// stderr emits sparse logs that the regex parser barely catches).
+	metricsAddr := freeMetricsAddr()
+	args := append(append([]string(nil), r.args...), "--metrics", metricsAddr)
+	args = append(append(args, flags...), r.src, r.dst)
+	cmd := exec.CommandContext(ctx, r.bin, args...)
+	// Inherit parent env (PATH, HOME, TMPDIR) then add ours. Replacing Env
+	// outright would leave juicefs without PATH for its child processes
+	// (e.g. the temp-dir resolution it does on macOS).
+	cmd.Env = append(os.Environ(), r.env...)
+	// Confined roots: ExtraFiles[i] is fd 3+i in juicefs, matching the
+	// file:///proc/self/fd/N/ URIs RunSync built.
+	cmd.ExtraFiles = append([]*os.File(nil), r.files...)
+	if r.privateKey != "" {
+		key, err := privateKeyPipe(r.privateKey)
+		if err != nil {
+			return ProgressEvent{}, err
+		}
+		defer key.Close()
+		cmd.ExtraFiles = append(cmd.ExtraFiles, key)
+		cmd.Env = append(cmd.Env, "SSH_PRIVATE_KEY_PATH=/dev/fd/"+strconv.Itoa(2+len(cmd.ExtraFiles)))
+	}
+
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return ProgressEvent{}, fmt.Errorf("pipe stderr: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return ProgressEvent{}, fmt.Errorf("start juicefs sync: %w", err)
+	}
+
+	// Tee stderr into both the progress parser (extracts numeric
+	// counters) and a tail-buffer that captures the most recent log
+	// lines verbatim. On non-zero exit we surface those tail lines in
+	// the returned error so the operator can see WHY juicefs failed
+	// — exit-1-with-no-stderr-context was the original UX of this
+	// path, and it was useless. The tail buffer keeps the last 32 KB
+	// to bound memory; juicefs FATAL lines are usually one-shot near
+	// the end of the run anyway.
+	//
+	// Two progress sources run concurrently:
+	//   1. parseSyncProgress reads stderr line-by-line. juicefs's
+	//      non-TTY logs are sparse (≈ one summary line at the end), so
+	//      this mostly catches the final-flush counts and the
+	//      "Copying <path>" current-file markers when present.
+	//   2. pollJuicefsMetrics scrapes the juicefs Prometheus endpoint
+	//      every 2s for the live `juicefs_sync_copied` /
+	//      `..._copied_bytes` / `..._failed` counters. This is what
+	//      drives the UI's live progress bar — without it the UI shows
+	//      "0 files" for the duration of any non-trivial copy.
+	stderrTail := newRingBuffer(32 * 1024)
+	teed := io.TeeReader(stderr, stderrTail)
+
+	metricsCtx, stopMetrics := context.WithCancel(ctx)
+	metricsDone := make(chan struct{})
+	go func() {
+		defer close(metricsDone)
+		pollJuicefsMetrics(metricsCtx, metricsAddr, progress)
+	}()
+	report := parseSyncProgressReport(teed, progress, r.rename)
+	stopMetrics()
+	<-metricsDone
+
+	if err := cmd.Wait(); err != nil {
+		if ctx.Err() == context.Canceled {
+			return report, context.Canceled
+		}
+		// Name the user's paths instead of the fd paths juicefs saw, and
+		// never a login.
+		tail := r.redact(strings.NewReplacer(r.labels...).Replace(stderrTail.String()))
+		if tail == "" {
+			return report, fmt.Errorf("juicefs sync exited: %w (no stderr output)", err)
+		}
+		return report, fmt.Errorf("juicefs sync exited: %w — last stderr:\n%s", err, tail)
+	}
+	return report, nil
 }
 
 // applyPostSyncPermissions makes a freshly-migrated destination tree
@@ -1170,7 +1242,7 @@ func normalizeDestURIJFS(dest, volName string, preserveStructure bool) string {
 	if !strings.HasPrefix(rel, "/") && rel != "" {
 		rel = "/" + rel
 	}
-	return matchSlash("jfs://"+volName+rel, preserveStructure)
+	return matchSlash("jfs://"+volName+escapeURIPath(rel), preserveStructure)
 }
 
 // matchSlash applies the rsync trailing-slash convention based on the

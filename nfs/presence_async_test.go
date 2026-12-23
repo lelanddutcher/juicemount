@@ -46,12 +46,20 @@ func TestPresenceUpdatesNeverBlockWritePath(t *testing.T) {
 	t.Cleanup(p.Stop)
 
 	start := time.Now()
-	p.Open("project.prproj")
-	p.Close("project.prproj")
-	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Fatalf("presence Open+Close blocked write path for %s", elapsed)
+	// The store blocks until the test ends, so a write path that waits for it
+	// never returns.
+	returned := make(chan struct{})
+	go func() {
+		p.Open("project.prproj")
+		p.Close("project.prproj")
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("presence Open+Close blocked write path for %s", time.Since(start))
 	}
-	deadline := time.Now().Add(250 * time.Millisecond)
+	deadline := time.Now().Add(10 * time.Second)
 	for store.calls.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}

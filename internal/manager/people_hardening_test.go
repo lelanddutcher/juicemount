@@ -114,8 +114,12 @@ func TestAuditStatusSaysWhyWritesAreRefused(t *testing.T) {
 	for w.Healthy() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	time.Sleep(20 * time.Millisecond) // the health file follows the state
+	// The health file follows the state.
 	st := aw.status(true)
+	for !st.WritesRefused && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		st = aw.status(true)
+	}
 	if st.Healthy || !st.WritesRefused || !strings.Contains(st.Problem, "Mac writes are refused") || !strings.Contains(st.Problem, "no space") {
 		t.Fatalf("failed log with grants in force: %+v", st)
 	}

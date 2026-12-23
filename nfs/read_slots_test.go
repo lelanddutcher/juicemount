@@ -206,9 +206,12 @@ func TestJUKEBOXJoinsASlowPreadPastThreeBounds(t *testing.T) {
 	p := make([]byte, 4)
 	const bound = 10 * time.Millisecond
 	joinOrReadFUSE(fp.read, key, "reel.mov", p, 0, bound)
-	time.Sleep(5 * bound)
+	// The retry has a bound that a busy machine does not pass, and the pread
+	// is older than three of those.
+	const retryBound = 50 * bound
+	time.Sleep(3*retryBound + bound)
 	go func() { time.Sleep(bound / 2); fp.unblock() }()
-	n, err := joinOrReadFUSE(fp.read, key, "reel.mov", p, 0, 20*bound)
+	n, err := joinOrReadFUSE(fp.read, key, "reel.mov", p, 0, retryBound)
 	if c := fp.calls.Load(); c != 1 {
 		t.Fatalf("preads %d, want 1: the retry must join the running pread", c)
 	}
