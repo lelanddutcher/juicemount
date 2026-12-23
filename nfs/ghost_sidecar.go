@@ -3,8 +3,10 @@ package nfs
 import (
 	"path"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -49,4 +51,64 @@ func (h *JuiceMountHandler) sidecarNeeded(row *metadata.Entry) bool {
 		return row.LocalOnly || h.hasActiveWriter(row.Path)
 	}
 	return h.hasActiveWriter(row.Path) || spool.KeepsName(row.Path)
+}
+
+// lookedForGhosts are the folders that were read again for their "._" files
+// since the start of the app.
+type lookedForGhosts struct {
+	mu      sync.Mutex
+	folders map[string]struct{}
+	since   time.Time
+	n       int // folders since then
+}
+
+// A program that walks a whole volume must not fill the push queue, which starts
+// a full SCAN at 200 folders. A folder past the limit asks at a later LOOKUP.
+const (
+	ghostLooks     = 32
+	ghostLooksTime = 10 * time.Second
+)
+
+// first reports whether folder dir comes for the first time and may be read now,
+// and notes it.
+func (l *lookedForGhosts) first(dir string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, seen := l.folders[dir]; seen {
+		return false
+	}
+	if now := time.Now(); now.Sub(l.since) > ghostLooksTime {
+		l.since, l.n = now, 0
+	}
+	if l.n++; l.n > ghostLooks {
+		return false
+	}
+	if l.folders == nil || len(l.folders) >= 1<<16 {
+		l.folders = make(map[string]struct{})
+	}
+	l.folders[dir] = struct{}{}
+	return true
+}
+
+func (l *lookedForGhosts) forget(dir string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.folders, dir)
+}
+
+// lookForGhosts is for the first LOOKUP of a listed "._" file in a folder since
+// the start of the app. macOS sends it before it reads the tags, and the first
+// READ of a ghost fails the save that asked. So the folder is read again beside
+// the LOOKUP, which does not wait: one HGETALL for a folder.
+func (h *JuiceMountHandler) lookForGhosts(name string) {
+	rc, name := h.redisClient.Load(), strings.TrimPrefix(name, "/")
+	if rc == nil || !metadata.AppleDouble(name) || pin.IsOffline() {
+		return
+	}
+	if dir := path.Dir(name); h.ghostFolders.first(dir) {
+		// A folder read drops nothing in the minute after a trouble with Redis.
+		if rc.RecentlyDegraded(60*time.Second) || !rc.RereadFolder(dir) {
+			h.ghostFolders.forget(dir)
+		}
+	}
 }

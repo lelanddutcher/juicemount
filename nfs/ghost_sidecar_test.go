@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -67,6 +68,7 @@ func (p *peerApp) sidecarOnVolume(t *testing.T, c *saveClient, name string) (sid
 	if !pollUntil(t, 20*time.Second, func() bool { return p.store.LookupByPath(side[1:]) != nil }) {
 		t.Fatalf("setup: %s is not listed", side)
 	}
+	p.srv.Handler().ghostFolders.first(path.Dir(side[1:])) // the tests choose what heals
 	return side, c.handleOf(t, side)
 }
 
@@ -88,7 +90,8 @@ func (p *peerApp) lose(t *testing.T, name string) {
 	}
 }
 
-// refresh makes the feed read folder dir again and waits for the result.
+// refresh makes the feed read folder dir again and waits for the result: the new
+// rows, and then that the "._" rows went that may go.
 func (p *peerApp) refresh(t *testing.T, dir string) {
 	t.Helper()
 	mark := path.Join(dir, fmt.Sprintf("mark%d", time.Now().UnixNano()))
@@ -99,7 +102,18 @@ func (p *peerApp) refresh(t *testing.T, dir string) {
 	if !pollUntil(t, 20*time.Second, func() bool { return p.store.LookupByPath(mark[1:]) != nil }) {
 		t.Fatal("the folder was not read again")
 	}
-	time.Sleep(100 * time.Millisecond) // the rows that went are dropped after the new ones came
+	pollUntil(t, 20*time.Second, func() bool {
+		kids, err := p.store.ListChildren(path.Join(".", dir[1:]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range kids {
+			if _, err := os.Lstat(p.volume(e.Path)); os.IsNotExist(err) && metadata.AppleDouble(e.Path) && !p.spool.KeepsName(e.Path) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 // The server lost the "._" file. One folder refresh, one full scan or one read
@@ -145,6 +159,7 @@ func TestGhostSidecarGoes(t *testing.T) {
 					lost(t, p, side)
 				} else {
 					p = startPeerAppIn(t, dir)
+					p.srv.Handler().ghostFolders.first(".")
 					c = p.dial()
 					if p.store.LookupByPath(side[1:]) != nil {
 						fh = c.handleOf(t, side)
@@ -385,6 +400,218 @@ func TestGhostSidecarOnTheDirectEngine(t *testing.T) {
 	}
 	if f.h.store.LookupByPath("._ghost") != nil {
 		t.Error("the ghost is still listed")
+	}
+}
+
+// The read-ahead over that engine finds a ghost too.
+func TestReadAheadOverTheDirectEngineDropsAGhost(t *testing.T) {
+	forceLinkClass(t, netprofile.ClassMetered)
+	f := newMetaPathFixture(t)
+	redis := startVolumeRedis(t, t.TempDir()) // an empty volume
+	rc, err := metadata.NewRedisClient("redis://"+redis.ln.Addr().String()+"/1", f.h.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.h.SetRedisClient(rc)
+	if err := f.h.store.Insert(metadata.MakeEntry("._ghost", false, 18, time.Now(), 777)); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		err  error
+		gone bool
+	}{{syscall.EIO, false}, {syscall.ENOENT, true}} {
+		f.cl.mu.Lock()
+		f.cl.openErr = step.err
+		f.cl.mu.Unlock()
+		if f.h.warmSidecar("._ghost", "") {
+			t.Error("a body was read")
+		}
+		if gone := f.h.store.LookupByPath("._ghost") == nil; gone != step.gone {
+			t.Errorf("the engine says %v: the row went = %v, want %v", step.err, gone, step.gone)
+		}
+	}
+}
+
+// A read judges files only, and never a row whose version nobody knows.
+func TestAReadJudgesNoFolder(t *testing.T) {
+	p := startPeerApp(t)
+	defer p.stop()
+	h := p.srv.Handler()
+	if err := p.store.Insert(metadata.MakeEntry("._folder", true, 0, time.Now(), 777)); err != nil {
+		t.Fatal(err)
+	}
+	p.store.InsertToCache(metadata.MakeEntry("._noversion", false, 18, time.Now(), 778))
+	for _, name := range []string{"._folder", "._noversion"} {
+		if h.dropGhostSidecar(name) || p.store.LookupByPath(name) == nil {
+			t.Errorf("%s was judged as a \"._\" file", name)
+		}
+	}
+}
+
+// askedFor counts the commands that come to Redis with key.
+func (m *volumeRedis) askedFor(cmd, key string) *atomic.Int32 {
+	n := new(atomic.Int32)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.late = func(c, k string) {
+		if c == cmd && (key == "" || k == key+" ") {
+			n.Add(1)
+		}
+	}
+	return n
+}
+
+// The full SCAN cannot look at the mount: the direct engine has none, and a
+// tunnel looks at a few names. It has the folder read again, and one SCAN is
+// enough. Without ghosts it asks for nothing.
+func TestAScanWithoutAMountHealsAGhost(t *testing.T) {
+	forceLinkClass(t, netprofile.ClassMetered)
+	p := startPeerApp(t)
+	defer p.stop()
+	c := p.dial()
+	if err := os.Mkdir(p.volume("/d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p.refresh(t, "/")
+	side, _ := p.sidecarOnVolume(t, c, "/d/shot.png")
+	p.rc.SetPathConfig(p.volume("/"), "") // as internal/serve/runtime.go for the direct engine
+	time.Sleep(300 * time.Millisecond)    // what the setup asked for is over
+	reads := p.redis.askedFor("HGETALL", "")
+	if err := p.rc.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	if n := reads.Load(); n != 0 {
+		t.Errorf("a SCAN without a ghost read %d folders", n)
+	}
+	p.lose(t, side)
+	if err := p.rc.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if !pollUntil(t, 20*time.Second, func() bool { return p.store.LookupByPath(side[1:]) == nil }) {
+		t.Error("the ghost is still listed after a full SCAN")
+	}
+	if n := reads.Load(); n != 1 {
+		t.Errorf("%d folders were read for one ghost, want 1", n)
+	}
+}
+
+// The first LOOKUP of a "._" file in a folder has the folder read again, beside
+// the LOOKUP. The ghost is gone before macOS reads the tags: the first save
+// after an update works.
+func TestFirstLookupHealsTheFolder(t *testing.T) {
+	forceLinkClass(t, netprofile.ClassMetered)
+	p := startPeerApp(t)
+	defer p.stop()
+	c := p.dial()
+	side, _ := p.sidecarOnVolume(t, c, "/shot.png")
+	other, _ := p.sidecarOnVolume(t, c, "/other.png")
+	p.lose(t, side)
+	h := p.srv.Handler()
+	reads := p.redis.askedFor("HGETALL", "d1")
+	h.ghostFolders.forget(".") // as after a start of the app
+	c.handleOf(t, "/shot.png") // no "._" name: nothing is asked
+	// In the minute after a trouble with Redis a folder read drops nothing: the
+	// next LOOKUP asks.
+	metadata.SetClassSignals(nil, func() bool { return false })
+	defer metadata.SetClassSignals(nil, nil)
+	c.handleOf(t, other)
+	metadata.SetClassSignals(nil, nil)
+	time.Sleep(300 * time.Millisecond)
+	if n := reads.Load(); n != 0 {
+		t.Errorf("the folder was read %d times before a LOOKUP that needs it", n)
+	}
+
+	// The answer of Redis hangs, and the LOOKUP does not.
+	release := make(chan struct{})
+	p.redis.mu.Lock()
+	count := p.redis.late
+	p.redis.late = func(cmd, key string) {
+		count(cmd, key)
+		if cmd == "HGETALL" {
+			<-release
+		}
+	}
+	p.redis.mu.Unlock()
+	start := time.Now()
+	c.handleOf(t, other)
+	took := time.Since(start)
+	if !pollUntil(t, 20*time.Second, func() bool { return reads.Load() == 1 }) {
+		t.Fatal("the folder was not read again")
+	}
+	if p.store.LookupByPath(side[1:]) == nil {
+		t.Error("setup: the ghost went before the answer")
+	}
+	close(release)
+	if took > time.Second {
+		t.Errorf("the LOOKUP took %v", took)
+	}
+	if !pollUntil(t, 20*time.Second, func() bool { return p.store.LookupByPath(side[1:]) == nil }) {
+		t.Error("the ghost is still listed")
+	}
+	if p.store.LookupByPath(other[1:]) == nil {
+		t.Error("the row of a file that is there went")
+	}
+	for range 5 {
+		c.handleOf(t, other)
+	}
+	time.Sleep(time.Second)
+	if n := reads.Load(); n != 1 {
+		t.Errorf("the folder was read %d times, want once", n)
+	}
+}
+
+// A walk over many folders asks for some of them, and for the others later.
+func TestAWalkReadsSomeFolders(t *testing.T) {
+	var l lookedForGhosts
+	walk := func() (n int) {
+		for i := range 5 * ghostLooks {
+			if l.first(fmt.Sprintf("d%d", i)) {
+				n++
+			}
+		}
+		return n
+	}
+	if n := walk(); n != ghostLooks {
+		t.Errorf("%d folders at once, want %d", n, ghostLooks)
+	}
+	l.since = l.since.Add(-2 * ghostLooksTime)
+	if n := walk(); n != ghostLooks || len(l.folders) != 2*ghostLooks {
+		t.Errorf("later %d folders, %d in all", n, len(l.folders))
+	}
+}
+
+// The upload of a "._" file failed for good: the folder on the server refuses it.
+// The save has the only copy of the tags, and its row stays.
+func TestSidecarOfAFailedUploadStays(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only folder")
+	}
+	forceLinkClass(t, netprofile.ClassMetered)
+	t.Setenv("JM_DRAIN_MAX_ATTEMPTS", "2")
+	p := startPeerApp(t)
+	defer func() { _ = os.Chmod(p.volume("/d"), 0o755); p.stop() }()
+	c := p.dial()
+	if err := os.Mkdir(p.volume("/d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p.refresh(t, "/")
+	if err := os.Chmod(p.volume("/d"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	c.create(t, "/d/._a.mov", []byte("tags whose upload fails"))
+	if !pollUntil(t, 25*time.Second, func() bool { return !p.spool.HasPending("d/._a.mov") }) || !p.spool.KeepsName("d/._a.mov") {
+		t.Fatal("setup: the upload did not fail for good")
+	}
+	if err := os.Chmod(p.volume("/d"), 0o755); err != nil { // refresh makes a file there
+		t.Fatal(err)
+	}
+	p.refresh(t, "/d")
+	if err := p.rc.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if p.srv.Handler().dropGhostSidecar("d/._a.mov") || p.store.LookupByPath("d/._a.mov") == nil {
+		t.Error("the row of a save that could not upload went")
 	}
 }
 

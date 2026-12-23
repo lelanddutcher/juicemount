@@ -304,7 +304,7 @@ func startPeerAppIn(t *testing.T, dir string) *peerApp {
 	}
 	p.rc = rc
 	rc.SetPathConfig(nas, nas)
-	rc.SetSpoolGuard(a.spool.HasPending)
+	rc.SetSpoolGuard(a.spool.KeepsName) // as internal/serve/runtime.go
 	a.srv.Handler().SetRedisClient(rc)
 	rc.Start()
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {

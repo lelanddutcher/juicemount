@@ -4,6 +4,10 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 )
 
 // GHOSTS: "._" ROWS WHOSE FILE IS GONE.
@@ -73,4 +77,87 @@ func (s *Store) markLostLocked(e *Entry) {
 		rec.Lost = true
 		s.recentlyEvicted[e.Inode] = rec
 	}
+}
+
+// The full SCAN proves a ghost with a look at the mount, or by its absence in
+// PruneThreshold SCANs. An engine without a mount cannot look, a tunnel looks at
+// a few names, and the next SCAN can be a day away. A folder read needs neither.
+// So the SCAN has each folder read in which such a row is left, some at a time.
+
+const (
+	// ghostFoldersPerScan bounds what one SCAN asks for.
+	ghostFoldersPerScan = 4096
+	// ghostFoldersAtOnce is well under the push's burst ceiling (200 folders),
+	// past which it would start another full SCAN.
+	ghostFoldersAtOnce = 64
+)
+
+// ghostFolderPause is longer than the push waits to join events.
+var ghostFolderPause = 10 * time.Second
+
+type ghostFolders struct {
+	mu   sync.Mutex
+	dirs map[string]struct{}
+	wake chan struct{} // nil before Start
+}
+
+// readFoldersOfGhosts notes the folders of the "._" rows that the SCAN did not
+// find and could not drop. Without such a row it asks the server nothing.
+func (rc *RedisClient) readFoldersOfGhosts() {
+	dirs := make(map[string]struct{})
+	for p := range rc.pruneAbsent {
+		dir := path.Dir(p)
+		if _, gone := rc.pruneAbsent[dir]; gone || !AppleDouble(p) || len(dirs) >= ghostFoldersPerScan {
+			continue
+		}
+		if e := rc.store.LookupByPath(p); e != nil && !e.IsDir && rc.sidecarMayGo(e) {
+			dirs[dir] = struct{}{}
+		}
+	}
+	rc.ghosts.mu.Lock()
+	defer rc.ghosts.mu.Unlock()
+	rc.ghosts.dirs = dirs
+	if len(dirs) == 0 {
+		return
+	}
+	jmlog.Info("metadata sync: folders with \"._\" files that the server does not list are read again", "folders", len(dirs))
+	select {
+	case rc.ghosts.wake <- struct{}{}:
+	default: // awake, or not started: ghostLoop looks first
+	}
+}
+
+func (rc *RedisClient) ghostLoop() {
+	for {
+		more := rc.readSomeGhostFolders()
+		var next <-chan time.Time
+		if more {
+			next = time.After(ghostFolderPause)
+		}
+		select {
+		case <-rc.stopCh:
+			return
+		case <-next:
+		case <-rc.ghosts.wake:
+		}
+	}
+}
+
+// readSomeGhostFolders reports whether folders are left. They wait for a push
+// session, which reads them.
+func (rc *RedisClient) readSomeGhostFolders() (more bool) {
+	rc.ghosts.mu.Lock()
+	defer rc.ghosts.mu.Unlock()
+	if rc.keyspaceRequeue.Load() == nil {
+		return len(rc.ghosts.dirs) > 0
+	}
+	n := 0
+	for dir := range rc.ghosts.dirs {
+		if n++; n > ghostFoldersAtOnce {
+			return true
+		}
+		delete(rc.ghosts.dirs, dir)
+		rc.requeueFolderOf(path.Join(dir, "._"))
+	}
+	return false
 }

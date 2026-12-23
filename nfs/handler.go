@@ -69,6 +69,7 @@ type JuiceMountHandler struct {
 	settling           settling                             // files whose name or content is in dispute (replaced_file.go)
 	goneInodes         inodeSet                             // files that left the volume (replaced_file.go)
 	endedInodes        inodeSet                             // files whose name this client took away (noteEnded)
+	ghostFolders       lookedForGhosts                      // folders read again for their "._" files (ghost_sidecar.go)
 	testRenameObserved func()                               // before a rename captures the rows it read
 	pinStore           atomic.Pointer[pin.Store]            // optional; gates reads when offline mode is on
 	presence           atomic.Pointer[PresenceTracker]      // optional; who-has-this-open (Tier-1 #3)

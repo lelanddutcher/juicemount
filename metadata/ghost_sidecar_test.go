@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -204,5 +205,158 @@ func TestUploadsThatEndUnderAnOldListingKeepTheirRows(t *testing.T) {
 	t.Logf("JUDGED rows=%d dropped=0, uploads that ended under an old listing=%d", judged, underAnOldListing)
 	if underAnOldListing == 0 {
 		t.Error("no upload ended while a listing was on its way")
+	}
+}
+
+// Files first: a pass that is full of ghosts would leave deleted folders listed.
+func TestAScanLooksAtSidecarsLast(t *testing.T) {
+	pin.ResetFUSEIdentityForTest()
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const pass = 2048 // names that one pass looks at
+	absent := map[string]int{}
+	var entries []*Entry
+	for i := range pass + 100 {
+		name := fmt.Sprintf("d/f%d", i)
+		if i >= pass {
+			name = fmt.Sprintf("d/._f%d", i)
+		}
+		entries = append(entries, MakeEntry(name, false, 4096, time.Now(), uint64(100+i)))
+		absent[name] = 1
+	}
+	if err := store.BulkInsert(entries, 500); err != nil {
+		t.Fatal(err)
+	}
+	rc := &RedisClient{store: store, fuseRoot: t.TempDir(), connected: true, pruneAbsent: absent}
+	gone, _ := rc.collectFastPathPrunes(false)
+	for p := range gone {
+		if AppleDouble(p) {
+			t.Fatalf("%s took the place of a file", p)
+		}
+	}
+	if len(gone) != pass {
+		t.Errorf("%d files went, want %d", len(gone), pass)
+	}
+}
+
+// A folder whose name starts with "._" is a folder: the mark "local only" keeps
+// its row, for a listing can come before the folder is on the server.
+func TestAFolderNamedLikeASidecarIsNone(t *testing.T) {
+	pin.ResetFUSEIdentityForTest()
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rc := &RedisClient{store: store, fuseRoot: root, connected: true}
+	rc.SetSpoolGuard(func(string) bool { return false })
+	from := map[string]MirrorToken{}
+	for i, dir := range []bool{true, false} {
+		e := MakeEntry(fmt.Sprintf("d/._%v", dir), dir, 0, time.Now(), uint64(10+i))
+		e.LocalOnly = true
+		if err := store.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+		from[e.Path] = store.LookupByPath(e.Path).Version
+	}
+	token := rc.scanToken()
+	if _, err := rc.scopedPruneOwned("d", map[string]struct{}{}, &token, from); err != nil {
+		t.Fatal(err)
+	}
+	if store.LookupByPath("d/._true") == nil {
+		t.Error("the folder went")
+	}
+	if store.LookupByPath("d/._false") != nil {
+		t.Error("the file stayed")
+	}
+}
+
+// Only the handle of a "._" file is stale at once. A folder and a main file keep
+// the answer that they had (evictedShadow).
+func TestOnlySidecarsAreMarkedLost(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var rows []*Entry
+	for i, name := range []string{"clip.mov", "._folder", "._clip.mov"} {
+		if err := store.Insert(MakeEntry(name, name == "._folder", 1, time.Now(), uint64(10+i))); err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, store.LookupByPath(name))
+	}
+	if err := store.DeleteLost(rows); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range rows {
+		shadow, ok := store.LookupRecentlyEvicted(e.Inode)
+		if want := e.Path == "._clip.mov"; !ok || shadow.Lost != want {
+			t.Errorf("%s: known %v, lost %v, want %v", e.Path, ok, shadow.Lost, want)
+		}
+	}
+}
+
+// Many folders with ghosts: they are read some at a time, all of them, and only
+// while a push session is there.
+func TestFoldersOfGhostsAreReadInParts(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const folders = ghostFoldersAtOnce + 10
+	absent := map[string]int{}
+	add := func(name string, dir bool, inode uint64) {
+		if err := store.Insert(MakeEntry(name, dir, 1, time.Now(), inode)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range folders {
+		add(fmt.Sprintf("d%d", i), true, uint64(1000+i))
+		for j := range 2 {
+			name := fmt.Sprintf("d%d/._f%d", i, j)
+			add(name, false, uint64(2000+10*i+j))
+			absent[name] = 1
+		}
+	}
+	add("plain", true, 10) // nothing to heal: no "._" file, a folder that is gone, a save that waits
+	add("plain/a.mov", false, 11)
+	add("gone", true, 12)
+	add("gone/._b", false, 13)
+	add("saves", true, 14)
+	add("saves/._c", false, 15)
+	absent["plain/a.mov"], absent["gone"], absent["gone/._b"], absent["saves/._c"] = 1, 1, 1, 1
+	rc := &RedisClient{store: store, connected: true, pruneAbsent: absent}
+	rc.SetSpoolGuard(func(p string) bool { return p == "saves/._c" })
+	rc.readFoldersOfGhosts()
+	if !rc.readSomeGhostFolders() {
+		t.Fatal("without a push session the folders must wait")
+	}
+	asked := map[uint64]int{}
+	ask := requeueFunc(func(inode uint64) { asked[inode]++ })
+	rc.keyspaceRequeue.Store(&ask)
+	if more := rc.readSomeGhostFolders(); !more || len(asked) != ghostFoldersAtOnce {
+		t.Errorf("the first part: %d folders, more %v", len(asked), more)
+	}
+	if more := rc.readSomeGhostFolders(); more || len(asked) != folders {
+		t.Errorf("both parts: %d folders of %d, more %v", len(asked), folders, more)
+	}
+	for inode, n := range asked {
+		if inode < 1000 || n != 1 {
+			t.Errorf("folder %d was asked for %d times", inode, n)
+		}
+	}
+	clear(rc.pruneAbsent)
+	rc.readFoldersOfGhosts()
+	if rc.readSomeGhostFolders() || len(asked) != folders {
+		t.Error("a SCAN without ghosts asks for a folder")
 	}
 }

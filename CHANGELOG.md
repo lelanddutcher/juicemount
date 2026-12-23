@@ -107,6 +107,11 @@
   with the next change in the folder, the next full read of the volume, or the
   first program that reads it. Tags that were lost do not come back; the next one
   you set stays. `JM_PRUNE_APPLEDOUBLE=0` turns this off.
+- The first save after an update works in such a folder too. JuiceMount reads a
+  folder again, beside the app, when macOS looks for a `._` file in it for the
+  first time since the start. A full read of the volume does the same for every
+  folder with such a name, some folders at a time. So the names also go over a
+  tunnel, and without the internal mount.
 - One damaged or half-finished save no longer stops the whole volume at the next
   start. JuiceMount keeps the file and lists it with the reason, and everything
   else starts. An upload that a crash interrupted goes on by itself. It

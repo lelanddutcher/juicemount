@@ -356,6 +356,7 @@ type RedisClient struct {
 	keyspaceUrgent  atomic.Pointer[requeueFunc] // the same without the debounce
 	folderMoves     folderMoves                 // renames by other clients (peer_move.go)
 	leftovers       leftoverMoves               // what they left at the old name (saved_names.go)
+	ghosts          ghostFolders                // folders to read again (ghost_sidecar.go)
 	// attrRequeue re-enqueues a file inode into the live attr coalescer; nil
 	// while no session runs or the attr push is off. ownedDeferrals waits
 	// out paths a foreground mutation owns (owned_deferral.go).
@@ -1689,7 +1690,14 @@ func (rc *RedisClient) sealStoppedPushSession() {
 func (rc *RedisClient) Start() {
 	rc.startOnce.Do(func() {
 		rc.resumeLeftovers()
-		rc.background.Add(2)
+		rc.ghosts.mu.Lock()
+		rc.ghosts.wake = make(chan struct{}, 1)
+		rc.ghosts.mu.Unlock()
+		rc.background.Add(3)
+		go func() {
+			defer rc.background.Done()
+			rc.ghostLoop()
+		}()
 		go func() {
 			defer rc.background.Done()
 			rc.subscribeLoop()
@@ -3590,6 +3598,10 @@ func (rc *RedisClient) syncMetadata() (err error) {
 			rc.pruneFollowUp.Store(true)
 			rc.TriggerSync()
 		}
+	}
+
+	if !skipIncrement {
+		rc.readFoldersOfGhosts()
 	}
 
 	duration := time.Since(start)
