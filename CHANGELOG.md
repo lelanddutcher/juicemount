@@ -12,9 +12,15 @@
 - A file that an application has open stays readable while a teammate renames or
   moves it, or a folder above it. For a moment such a file was "stale" or did
   not exist, also on the Mac that made the change.
+- An application that writes into an open file goes on when a teammate renames
+  the file or a folder above it. Such a write failed for a moment. It never goes
+  into a new file that the teammate saved under the old name, which could happen.
+- A file is no longer "not found" for the moment in which this Mac writes to it.
 - After a teammate's rename of a folder, a save this Mac was still making in it
   could be read back as the former version once it was uploaded. It is not now.
   An upload that ends while the old folder name is cleaned up stays listed.
+  The former version is listed in the renamed folder at once, also when the
+  upload ends at that moment.
 - A rename on this Mac no longer fails with "input/output error" because a
   teammate's change of the same file arrived at the same moment.
 - All names of a file with several hard links are listed. Of two names in
