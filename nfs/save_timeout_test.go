@@ -92,6 +92,7 @@ func (a *timeoutApp) stop() {
 const (
 	stOK      = 0
 	stNoEnt   = 2
+	stExist   = 17
 	stJukebox = 10008
 )
 
@@ -201,14 +202,17 @@ func (c *macClient) save(name string, body []byte) bool {
 		How, SetMode, Mode, UID, GID, Size, At uint32
 		Mt                                     uint32
 	}{hdr(nfsc.NFSProc3Create), c.dir(name), path.Base(name), 0, 1, 0o644, 0, 0, 0, 0, 0})
-	if st != stOK {
+	var fh []byte
+	var err error
+	if st == stExist { // as macOS does: look the name up and cut the file
+		if st, fh = c.lookup(name); st != stOK || !c.cut(fh) {
+			return false
+		}
+	} else if st != stOK {
 		return false
-	}
-	if has, _ := xdr.ReadUint32(r); has != 1 {
+	} else if has, _ := xdr.ReadUint32(r); has != 1 {
 		c.t.Fatal("CREATE without a handle")
-	}
-	fh, err := xdr.ReadOpaque(r)
-	if err != nil {
+	} else if fh, err = xdr.ReadOpaque(r); err != nil {
 		c.t.Fatal(err)
 	}
 	for off := 0; off < len(body); off += 256 << 10 {
@@ -230,6 +234,12 @@ func (c *macClient) save(name string, body []byte) bool {
 		Count  uint32
 	}{hdr(nfsc.NFSProc3Commit), fh, 0, 0})
 	return st == stOK
+}
+
+// cut sets the size to 0.
+func (c *macClient) cut(fh []byte) bool {
+	_, err := c.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}})
+	return err == nil
 }
 
 // rename reports whether the app is told that the rename is done.
