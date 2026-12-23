@@ -61,7 +61,9 @@ func TestTheKindOfARequestReachesTheWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	handle := h.ToHandle(&juiceFS{handler: h}, []string{"a.mov"})
-	defer func(old func(*metadata.Store, string, uint64, metadata.WaitKind, time.Duration) (bool, bool)) { awaitSubtreeMove = old }(awaitSubtreeMove)
+	defer func(old func(*metadata.Store, string, uint64, metadata.WaitKind, time.Duration) (bool, bool)) {
+		awaitSubtreeMove = old
+	}(awaitSubtreeMove)
 	var file uint64
 	var got metadata.WaitKind
 	awaitSubtreeMove = func(_ *metadata.Store, _ string, f uint64, kind metadata.WaitKind, _ time.Duration) (bool, bool) {
