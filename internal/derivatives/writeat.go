@@ -1,11 +1,13 @@
 package derivatives
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sync/atomic"
+	"regexp"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,8 +25,39 @@ import (
 // the validated directory. openat/renameat against that descriptor cannot be
 // redirected by anything that happens to the path afterwards.
 
-// tmpSeq makes temp/stage names unique within a process.
-var tmpSeq uint64
+// Names of files that are not finished: ".tmp-<random>-<name>" and
+// ".stage-<random>-<name>". The random part cannot be guessed. Releases before
+// it used "<process>-<count>".
+func unfinished(kind, name string) string { return "." + kind + "-" + rand.Text() + "-" + name }
+
+var unfinishedName = regexp.MustCompile(`^\.(tmp|stage)-([0-9]+-[0-9]+|[A-Z2-7]{26})-.`)
+
+// unfinishedAge: an unfinished file is written in one go, in minutes. One that
+// nobody touched for this long belongs to a process that was killed.
+const unfinishedAge = 24 * time.Hour
+
+// SweepUnfinished removes what a killed process left in dir. It takes only
+// files with a name of this package that are older than unfinishedAge.
+func SweepUnfinished(dir *os.File) { sweepUnfinished(int(dir.Fd()), time.Now()) }
+
+func sweepUnfinished(dfd int, now time.Time) {
+	fd, err := unix.Openat(dfd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	d := os.NewFile(uintptr(fd), ".")
+	defer d.Close()
+	names, _ := d.Readdirnames(-1)
+	for _, n := range names {
+		var st unix.Stat_t
+		if !unfinishedName.MatchString(n) || unix.Fstatat(dfd, n, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			continue
+		}
+		if touched := max(int64(st.Mtim.Sec), int64(st.Ctim.Sec)); now.Unix()-touched > int64(unfinishedAge/time.Second) {
+			removeName(dfd, n)
+		}
+	}
+}
 
 // OpenDirUnder walks root/rel with O_NOFOLLOW at every component and returns the
 // directory's descriptor. The caller owns it and must Close it.
@@ -64,7 +97,7 @@ func WriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode) error
 	// so one writer's update vanishes with only a returned error to show for it.
 	// The farm's three passes are sequential today, but WriteManifestSidecar is
 	// called from all three and correctness here should not rest on that.
-	tmp := fmt.Sprintf(".tmp-%d-%d-%s", os.Getpid(), atomic.AddUint64(&tmpSeq, 1), name)
+	tmp := unfinished("tmp", name)
 	fd, err := unix.Openat(dfd, tmp,
 		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm))
 	if err != nil {
@@ -110,8 +143,8 @@ func StageNameAt(dir *os.File, name string) (stagedName, absPath string, err err
 	}
 	dfd := int(dir.Fd())
 	// The staged name keeps the ORIGINAL EXTENSION last, because ffmpeg selects
-	// its muxer from it — ".stage-1234-7-proxy.mp4" still ends in ".mp4".
-	staged := fmt.Sprintf(".stage-%d-%d-%s", os.Getpid(), atomic.AddUint64(&tmpSeq, 1), name)
+	// its muxer from it — ".stage-<random>-proxy.mp4" still ends in ".mp4".
+	staged := unfinished("stage", name)
 	if err := unix.Unlinkat(dfd, staged, 0); err != nil && err != unix.ENOENT {
 		return "", "", fmt.Errorf("derivatives: clear stage %q: %w", staged, err)
 	}
@@ -144,7 +177,7 @@ func StageReaderAt(dir *os.File, name string, src io.Reader, perm os.FileMode) (
 		return "", err
 	}
 	dfd := int(dir.Fd())
-	staged := fmt.Sprintf(".stage-%d-%d-%s", os.Getpid(), atomic.AddUint64(&tmpSeq, 1), name)
+	staged := unfinished("stage", name)
 	fd, err := unix.Openat(dfd, staged,
 		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm))
 	if err != nil {
