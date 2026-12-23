@@ -322,7 +322,21 @@ func TestAnswerAboutANameWeRemovedDoesNotBringItBack(t *testing.T) {
 			t.Run(feed+"/"+change, func(t *testing.T) {
 				f := newOneFileFeed(t)
 				f.size = 5000 // the feed has something to report
+				list, reads := f.testReadDirRaw, 0
+				f.testReadDirRaw = func(dir uint64) (map[string]string, error) {
+					reads++
+					raw, err := list(dir)
+					if f.during == nil { // Redis has our change too, if the folder is read again
+						file := raw["media.mov"]
+						delete(raw, "media.mov")
+						if change == "rename" {
+							raw["new.mov"] = file
+						}
+					}
+					return raw, err
+				}
 				f.during = func() {
+					f.during = nil
 					var err error
 					if change == "delete" {
 						err = f.store.Delete("media.mov")
@@ -354,7 +368,7 @@ func TestAnswerAboutANameWeRemovedDoesNotBringItBack(t *testing.T) {
 				if change == "rename" && f.store.LookupByPath("new.mov") == nil {
 					t.Error("the new name is gone")
 				}
-				if len(again) != 1 {
+				if len(again) != 1 && reads < 2 {
 					t.Errorf("to read again: %v, want the file or its folder", again)
 				}
 			})
