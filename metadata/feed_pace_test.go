@@ -349,6 +349,7 @@ func TestScanThatACutEndsIsInVain(t *testing.T) {
 // A gap that comes right after the end of a SCAN does not make that one a SCAN
 // in vain.
 func TestGapRightAfterAScanDoesNotCountAgainstIt(t *testing.T) {
+	t.Setenv("JM_RECONCILE_BACKSTOP_SEC", "3600") // no look at rc.mu for the rhythm
 	l := newFeedLab(t)
 	l.start()
 	l.wait("the first catch-up is over", func() bool { return !l.rc.catchUpPending() })
@@ -358,10 +359,13 @@ func TestGapRightAfterAScanDoesNotCountAgainstIt(t *testing.T) {
 	l.rc.testBeforePruneLadderPersist = func() {
 		done := l.rc.scansDone.Load()
 		once.Do(func() {
+			l.rc.mu.Lock() // the SCAN is counted, and cannot return before the gap
 			go func() {
-				for l.rc.scansDone.Load() == done { // counted, and not returned yet
+				for l.rc.scansDone.Load() == done {
+					time.Sleep(time.Millisecond)
 				}
 				l.rc.promoteToScan("test")
+				l.rc.mu.Unlock()
 			}()
 		})
 	}
@@ -530,8 +534,8 @@ func TestListedFolderDoesNotWaitForTheScan(t *testing.T) {
 
 // ---- readFeed ----
 
-// A process that stood still finds the server's messages in the socket. That
-// is no cut. A child process reads the feed here, and is stopped for longer
+// A process that stood still did not hear the server for longer than the
+// silence limit. That is no cut. A child process reads the feed here, and is stopped for longer
 // than the silence limit.
 func TestProcessThatStoodStillKeepsItsFeed(t *testing.T) {
 	const limit = 2 * time.Second
@@ -569,15 +573,19 @@ func TestProcessThatStoodStillKeepsItsFeed(t *testing.T) {
 		}
 	}
 	wait("CHILD open")
+	// Nothing waits in the socket either: only the time says that the process
+	// stood still.
+	s.set(func(s *feedServer) { s.mute = true })
 	if err := cmd.Process.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond)
-	s.event("d1")
 	time.Sleep(limit + time.Second)
 	if err := cmd.Process.Signal(syscall.SIGCONT); err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(200 * time.Millisecond) // the read has ended by now
+	s.set(func(s *feedServer) { s.mute = false })
+	s.event("d1")
 	wait("CHILD event")
 	s.event("d2")
 	wait("CHILD end")
