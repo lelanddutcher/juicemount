@@ -224,7 +224,9 @@ func TestCachePathEligibilityHotCheckDoesNotWaitForSQLite(t *testing.T) {
 }
 
 func TestCachePathCaptureReleasesRAMLockBeforeSQLWait(t *testing.T) {
-	s, gate, obs, id := qualifiedCachePathFixture(t, ":memory:")
+	// A file, as in the app. With one connection allowed, the pool may close the
+	// last one, and an in-memory database is then empty.
+	s, gate, obs, id := qualifiedCachePathFixture(t, filepath.Join(t.TempDir(), "metadata.db"))
 	if err := gate.ConfirmCachePath(testCachePathBinding, obs, cachePathTestProof(obs, testCachePathBinding.FormatUUID)); err != nil {
 		t.Fatal(err)
 	}
