@@ -337,10 +337,11 @@ func (h *JuiceMountHandler) awaitFile(inode uint64) (e *metadata.Entry, err erro
 // has for it, and can be the file that took its name. An application goes on
 // with that one when its own file is gone: editors save this way. But a teammate
 // can have renamed the file and saved a new one under the old name. Then the
-// handle belongs to the renamed file, and a WRITE would damage the other.
+// handle belongs to the renamed file, and a WRITE would damage the other. The
+// handle of a save of this Mac stays with the save (saved_names.go).
 func (h *JuiceMountHandler) followFile(inode uint64, e *metadata.Entry, kind metadata.WaitKind) (*metadata.Entry, error) {
 	rc := h.redisClient.Load()
-	if e.Inode == inode || syntheticInode(inode) || rc == nil || pin.IsOffline() || h.goneInodes.has(inode) {
+	if e.Inode == inode || syntheticInode(inode) || rc == nil || pin.IsOffline() || h.goneInodes.has(inode) || h.store.SavedOver(inode, e.Path) {
 		return e, nil
 	}
 	var unknown error

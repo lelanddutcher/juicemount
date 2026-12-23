@@ -862,3 +862,27 @@ func TestAHandleDoesNotChangeToTheFileThatTookTheName(t *testing.T) {
 		}
 	}
 }
+
+// This Mac saved over a file that a teammate then renamed. The application still
+// has its save open by the former file's handle, also after the upload.
+func TestTheHandleOfASaveStaysWithTheSave(t *testing.T) {
+	v := newPeerVolume(t)
+	shortWait(t, 150*time.Millisecond)
+	ino := v.write("clip.mov", []byte("former"))
+	handle := v.h.ToHandle(v.fs, []string{"clip.mov"})
+	if err := os.Rename(filepath.Join(v.root, "clip.mov"), filepath.Join(v.root, "clip_v1.mov")); err != nil {
+		t.Fatal(err)
+	}
+	mine := metadata.MakeEntry("clip.mov", false, 10, time.Now(), ino)
+	mine.LocalOnly = true
+	if err := v.h.store.Insert(mine); err != nil {
+		t.Fatal(err)
+	}
+	v.h.ToHandle(v.fs, []string{"clip_v1.mov"}) // lists the former version
+	v.write("clip.mov", []byte("saved here"))
+	v.mirror("clip.mov")
+	v.redis().file(ino, 1)
+	if _, at, err := v.h.fromHandle(handle, metadata.WaitWrite); err != nil || at[0] != "clip.mov" {
+		t.Errorf("the save's handle leads to %v, %v, want clip.mov", at, err)
+	}
+}
