@@ -21,6 +21,15 @@
   only when the old one has sent its last writes and is gone (at most 30 s).
   Before, both ran at once, and the old one could write older bytes over a save
   that the new one had confirmed.
+- **After a crash of the background service the volume comes back without a
+  restart of the Mac.** When the eject helper did not answer the new service, the
+  service waited for one minute and then never looked again, also when the old
+  mount was long gone. It now closes the record of a mount that is gone and goes
+  on looking for as long as it runs. A crash in the middle of mounting still
+  needs a restart of the Mac.
+- The eject helper starts again by itself after the app was replaced on the disk,
+  also by a copy of the same build. Before, macOS could refuse the helper that
+  still ran from the deleted copy.
 - At `direct` the helper also starts when the cache is on a disk of 10 GiB or
   less, with a cache of at most 512 MiB.
 - **Search window:** the arrow keys move through the results while you type.

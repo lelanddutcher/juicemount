@@ -170,45 +170,81 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 		setRecoveryStatus("held-nfs-admission-uncertain")
 		return
 	}
+	resumeWhenPriorEnds(ctx, desired)
+}
+
+// The service looks every second for a minute, then every 15 seconds for as long
+// as it runs. Nobody else would look again.
+var recoveryWindow, recoveryFast, recoverySlow = time.Minute, time.Second, 15 * time.Second
+
+func resumeWhenPriorEnds(ctx context.Context, desired servingDesiredRecord) {
 	setRecoveryStatus("waiting-nfs-retirement")
-	window, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	started := time.Now()
 	for {
-		if ctx.Err() != nil {
+		held := resumeServingNow(ctx, desired)
+		if held == "" || ctx.Err() != nil {
 			return
 		}
-		ready, err := observePriorServingNFS(window, desired)
-		if err != nil {
-			setRecoveryStatus("held-nfs-observation-unknown")
-			return
-		} // unknown observation is HOLD, not permission
-		if ready {
-			break
+		pause := recoveryFast
+		if time.Since(started) >= recoveryWindow {
+			pause = recoverySlow
+			setRecoveryStatus(held)
+			// The helper may answer by now, for example after macOS has started
+			// it again from the replaced app.
+			if held == recoveryHeldByNFS {
+				if retired, _ := retireOrphanNFS(ctx, desired.Config.MountPoint); retired {
+					pause = 0
+				}
+			}
 		}
 		select {
-		case <-window.Done():
-			setRecoveryStatus("held-nfs-retirement-timeout")
+		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(pause):
 		}
+		// The user's own Start or Stop takes over.
+		if latest, err := readServingDesired(); err == nil && latest.Revision != desired.Revision {
+			setRecoveryStatus("superseded")
+			return
+		}
+	}
+}
+
+const (
+	recoveryHeldByNFS     = "held-nfs-retirement-timeout"
+	recoveryHeldByUnknown = "held-nfs-observation-unknown"
+	recoveryHeldByOwner   = "held-original-owner-unavailable"
+)
+
+// resumeServingNow makes one attempt. It returns what holds the volume when a
+// later attempt can succeed, and "" when the matter is over.
+func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string {
+	ready, err := observePriorServingNFS(ctx, desired)
+	if err == nil && !ready {
+		if retired, _ := retireGoneNFS(ctx, desired.Config.MountPoint); retired {
+			ready, err = observePriorServingNFS(ctx, desired)
+		}
+	}
+	if err != nil {
+		return recoveryHeldByUnknown // unknown observation is HOLD, not permission
+	}
+	if !ready {
+		return recoveryHeldByNFS
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
 	if ctx.Err() != nil {
-		return
+		return ""
 	}
 	current, err := readServingDesired()
 	if err != nil || current.Revision != desired.Revision || current.Desired != "running" ||
 		current.Config != desired.Config || current.Owner != desired.Owner || current.NFSPhase != desired.NFSPhase ||
 		!reflect.DeepEqual(current.NFSRecord, desired.NFSRecord) {
-		return
+		return ""
 	}
 	selected, err := inspectRecoveryOwner(current.Config)
 	if err == nil && selected != current.Owner || err != nil && !selectedOwnerAbandoned(current.Owner) {
-		setRecoveryStatus("held-original-owner-unavailable")
-		return
+		return recoveryHeldByOwner
 	}
 	// err != nil here means the original ended without retirement (crash,
 	// kill, power loss, reboot). The recovery Start selects a successor.
@@ -217,20 +253,24 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 	}
 	// The inventory may change while owner inspection crosses a socket. The
 	// second observation fences admission against a newly occupied NFS path.
-	ready, err := observePriorServingNFS(window, current)
-	if err != nil || !ready {
-		return
+	ready, err = observePriorServingNFS(ctx, current)
+	if err != nil {
+		return recoveryHeldByUnknown
+	}
+	if !ready {
+		return recoveryHeldByNFS
 	}
 	admitted, err := admitServingRecovery(current)
 	if err != nil {
 		setRecoveryStatus("held-recovery-admission")
-		return
+		return ""
 	}
 	setRecoveryStatus("resuming")
 	if err := startRecoveryEngine(admitted); err != nil {
 		// The durable recovering state intentionally prevents another replay.
 		setRecoveryStatus("held-replacement-start")
-		return
+		return ""
 	}
 	setRecoveryStatus("resumed")
+	return ""
 }
