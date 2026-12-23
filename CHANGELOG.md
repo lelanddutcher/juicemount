@@ -41,7 +41,8 @@
   backups go on, and the job only writes a refusal to its own log, at most ten times in each
   of its intervals. To stop that, update the Mac, and mount by hand with
   `--no-bgjob --backup-meta 0`. **If you run the server without the proxy (the rollback
-  setup), do both before you update the server:** there such a job still takes the server's turn, and then there is no backup.
+  setup), do both before you update the server:** there such a job still takes the
+  server's turn, and then there is no backup.
 - **A client login can no longer take the server's backup turn.** All backup jobs of
   a volume share one record of the last backup. A volume mounted by hand with plain
   `juicefs mount` wrote that record too, and the server then skipped its own backup.
