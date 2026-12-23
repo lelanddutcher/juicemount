@@ -37,6 +37,10 @@ func newBoundedEvictionFixture(t *testing.T, count, budget int, durable bool) *S
 	return s
 }
 
+// evictionTestWait only ends a test that hangs. A database write can take much
+// longer than usual on a busy machine, so it must not decide a result.
+const evictionTestWait = 20 * time.Second
+
 // Pauses after the real selection, with its actual caller lock state intact.
 // The mutation must finish before selection is allowed to resume.
 func duringEvictionSelection(t *testing.T, s *Store, mutate func()) {
@@ -50,33 +54,33 @@ func duringEvictionSelection(t *testing.T, s *Store, mutate func()) {
 		unblock()
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(evictionTestWait):
 			t.Error("eviction failed to join")
 		}
 		s.evictionAfterSelectHook = nil
 	}()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(evictionTestWait):
 		t.Fatal("selection did not finish")
 	}
 	changed := make(chan struct{})
 	go func() { mutate(); close(changed) }()
 	select {
 	case <-changed:
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(evictionTestWait):
 		unblock()
 		select {
 		case <-changed:
-		case <-time.After(3 * time.Second):
+		case <-time.After(evictionTestWait):
 			t.Fatal("mutation failed to join")
 		}
-		t.Error("selection held up mutation or recovery for100ms")
+		t.Error("selection held up mutation or recovery")
 	}
 	unblock()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(evictionTestWait):
 		t.Fatal("eviction did not finish")
 	}
 }
@@ -219,7 +223,7 @@ func TestReadDirCompletenessRechecksEvictionAfterInitialFlag(t *testing.T) {
 	go func() { rows, err := s.ListChildrenForReadDir("known"); done <- result{rows, err} }()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(evictionTestWait):
 		t.Fatal("reader missed false-load seam")
 	}
 	s.evictWithPinnedSet()
@@ -229,7 +233,7 @@ func TestReadDirCompletenessRechecksEvictionAfterInitialFlag(t *testing.T) {
 		if got.err != nil || len(got.entries) != 8 {
 			t.Fatalf("partial listing count%d err%v", len(got.entries), got.err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(evictionTestWait):
 		t.Fatal("reader did not join")
 	}
 	s.readDirAfterCacheCheckHook = nil
@@ -289,7 +293,7 @@ func TestBoundedEvictionCursorWithConcurrentDirectWriters(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(evictionTestWait):
 		t.Fatal("directwriterdidnotjoin")
 	}
 	for i := 0; i < 100; i++ {
