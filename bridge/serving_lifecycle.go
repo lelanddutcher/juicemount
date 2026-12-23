@@ -180,7 +180,18 @@ func settleServingRecordLocked() error {
 		return errors.New("desired revision exhausted")
 	}
 	if err := servingResidueGone(scope, isolated, r); err != nil {
-		return err
+		if !errors.Is(err, errEarlierMount) {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		retired, _ := retireGoneNFS(ctx, r.Config.MountPoint)
+		cancel()
+		if !retired {
+			return err
+		}
+		if err := servingResidueGone(scope, isolated, r); err != nil {
+			return err
+		}
 	}
 	note := servingStopNote{Revision: r.Revision + 1, Reason: stopByFault}
 	if r.Desired == "stopped" {
@@ -213,6 +224,8 @@ func settleServingRecordLocked() error {
 	return nil
 }
 
+var errEarlierMount = errors.New("a mount of this session did not end cleanly; if this persists, restart the Mac")
+
 func servingResidueGone(scope appisolation.Scope, isolated bool, r servingDesiredRecord) error {
 	var journal *mountbroker.Record
 	if r.Config.MountPoint != "" {
@@ -237,7 +250,7 @@ func servingResidueGone(scope appisolation.Scope, isolated bool, r servingDesire
 	// A pending intent without a journal row never reached the mount command:
 	// the journal row is written first.
 	if journal != nil && journal.State != mountbroker.Retired && journal.BootID == table.BootID {
-		return errors.New("a mount of this session did not end cleanly; if this persists, restart the Mac")
+		return errEarlierMount
 	}
 	under := func(path, root string) bool {
 		path, root = strings.ToLower(path), strings.ToLower(root)

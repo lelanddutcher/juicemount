@@ -244,3 +244,68 @@ type stubController struct {
 }
 
 func (c stubController) Path() string { return c.path }
+
+// "Running, mount admission pending": the service died while it was mounting. A
+// journal row that is still open keeps everything as it is, because its mount
+// command may still come through.
+func TestAdmissionStaysHeldWhileAMountMayCome(t *testing.T) {
+	pending := func(l *lostHelper) servingDesiredRecord {
+		if err := updateServingDesired(l.revision, func(r *servingDesiredRecord) error {
+			r.NFSPhase, r.NFSRecord = "pending", nil
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r, err := readServingDesired()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	for name, tc := range map[string]struct {
+		set  func(*lostHelper)
+		over bool
+	}{
+		"seen and gone":     {func(l *lostHelper) { l.unmounts = 1 }, true},
+		"seen, still there": {func(*lostHelper) {}, false},
+		"mount command runs": {func(l *lostHelper) {
+			l.unmounts = 1
+			noMountCommand = func() error { return errors.New("mount_nfs runs") }
+		}, false},
+		"never seen": {func(l *lostHelper) {
+			l.unmounts = 1
+			creator, _ := newNFSMountCreator()
+			if err := creator.Retire(context.Background(), *l.journal(), func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			l.unmounts = 0
+			if r := creator.CreateBound(context.Background(), l.spec, func(mountbroker.Record) error { return nil }); l.journal().State != mountbroker.InFlight {
+				t.Fatalf("fixture: %+v", r)
+			}
+		}, false},
+		"a live controller, its row not written yet": {func(l *lostHelper) {
+			l.unmounts = 1
+			creator, _ := newNFSMountCreator()
+			if err := creator.Retire(context.Background(), *l.journal(), func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			globalMu.Lock()
+			globalNFSController = stubController{path: l.spec.MountPath}
+			globalMu.Unlock()
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLostHelper(t)
+			recoveryPacing(t, 0, time.Millisecond)
+			t.Cleanup(func() { globalMu.Lock(); globalNFSController = nil; globalMu.Unlock() })
+			r := pending(l)
+			l.lists = 0
+			tc.set(l)
+			after, over := settleAdmission(context.Background(), r)
+			saved, err := readServingDesired()
+			if err != nil || over != tc.over || (after.NFSPhase == "none") != tc.over || (saved.NFSPhase == "none") != tc.over {
+				t.Fatalf("over=%v phase=%s saved=%s err=%v, want over=%v", over, after.NFSPhase, saved.NFSPhase, err, tc.over)
+			}
+		})
+	}
+}
