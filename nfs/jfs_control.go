@@ -43,6 +43,9 @@ type jfsControl struct {
 	wire jfsControlWire // guarded by mu
 	// noIDs: the juicefs of the last exchange does not repeat message ids.
 	noIDs atomic.Bool
+	// shortUntil (unix nanoseconds): until then no message of more than one part
+	// is sent, because one did not arrive whole (tryLong).
+	shortUntil atomic.Int64
 	// replyTimeout bounds one exchange; a metadata transaction on a slow
 	// link may need several round trips.
 	replyTimeout time.Duration
@@ -62,6 +65,10 @@ type jfsControl struct {
 
 func newJFSControl(root string) *jfsControl {
 	return &jfsControl{root: root, file: ".control", replyTimeout: 60 * time.Second}
+}
+
+func (c *jfsControl) onlyShort() bool {
+	return c != nil && time.Now().UnixNano() < c.shortUntil.Load()
 }
 
 func newEngineJFSControl(root string, eng Engine) *jfsControl {
@@ -344,6 +351,7 @@ const (
 	jfsCreateFilesTimeoutBase = 2 * time.Minute
 	jfsCreateFilesTimeoutRate = 16 << 10
 	jfsCreateFilesBodyBase    = 2
+	jfsNewFileHead            = 8 + 8 + 2 + 2 + 8 + 4 + 1 + 4 // of each file, without its name and bytes
 )
 
 // jfsCreateFilesTimeout bounds one exchange carrying total bytes. The
@@ -420,7 +428,7 @@ func (c *jfsControl) createFiles(files []jfsNewFile) ([]jfsCreated, error) {
 		if len(f.data) > jfsCreateFileMaxBytes {
 			return nil, &errCreateFilesRefused{syscall.EFBIG}
 		}
-		body += 8 + 8 + 2 + 2 + 8 + 4 + 1 + len(f.name) + 4 + len(f.data)
+		body += jfsNewFileHead + len(f.name) + len(f.data)
 		total += len(f.data)
 	}
 	msg := controlHeader(jfsMsgCreateFiles, body)

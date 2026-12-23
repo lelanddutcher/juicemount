@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -23,7 +24,8 @@ type numberJuiceFS struct {
 	t            *testing.T
 	ino          uint64
 	file, dest   string
-	made, shown  bool
+	made         bool
+	shown        sync.Once
 	answers      []string
 	sends, other int
 }
@@ -32,16 +34,16 @@ func newNumberJuiceFS(t *testing.T, d *Drainer, dest string, answers ...string) 
 	j := &numberJuiceFS{t: t, dest: dest, answers: answers}
 	j.file, j.ino = reservedInodeFile(t, d, filepath.Dir(dest), nil)
 	d.direct.send = j.send
+	t.Cleanup(func() { j.shown.Do(func() {}) }) // no late rename after the test
 	return j
 }
 
 func (j *numberJuiceFS) show() {
-	if !j.shown {
-		j.shown = true
+	j.shown.Do(func() {
 		if err := os.Rename(j.file, j.dest); err != nil {
 			j.t.Error(err)
 		}
-	}
+	})
 }
 
 // send answers the n-th message as answers says: "" the truth; "exists" for a
@@ -159,6 +161,14 @@ func TestDrainDirectEndsWithTheNewestSave(t *testing.T) {
 					const path = "/proj/settings.xml"
 					dest := filepath.Join(d.fuseRoot, path)
 					j := newNumberJuiceFS(t, d, dest, tc.answers...)
+					// After three tries a stage goes to the name. It meets the
+					// file on the server, also when the kernel hides it.
+					drainPreInstallHook = func(row *metadata.SpoolRow) {
+						if j.made && row.DrainAttempts >= directUnknownTries {
+							j.show()
+						}
+					}
+					defer func() { drainPreInstallHook = nil }()
 					var id int64
 					for i, save := range tc.saves {
 						e := saveOver(t, spool, path, save)

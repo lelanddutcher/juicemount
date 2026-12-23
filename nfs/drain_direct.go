@@ -42,6 +42,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -65,7 +66,16 @@ const (
 	// 2 MiB: the control lock is held for the whole exchange, and folder
 	// reservations wait behind it on a thin link.
 	directBatchBytes = 2 << 20
+	// directShortBytes: as much, heads and names included, when only messages
+	// of one part arrive (jfsControl.onlyShort).
+	directShortBytes = jfsControlPart - 64
+	// directUnknownTries: a row whose last message had no clear outcome goes the
+	// stage way after so many tries. Whatever is wrong with the direct way,
+	// no save waits for it for good.
+	directUnknownTries = 3
 )
+
+const directUnknownText = "direct publish (outcome unknown)"
 
 type directResult struct {
 	ino uint64
@@ -116,12 +126,19 @@ func (p *directPublisher) available() bool {
 
 // takeLocked removes the next batch from the head of the queue.
 func (p *directPublisher) takeLocked() []*directReq {
-	n, size := 0, 0
+	n, size, most := 0, 0, directBatchBytes
+	if p.ctl.onlyShort() {
+		most = directShortBytes
+	}
 	for n < len(p.queue) && n < directBatchFiles {
-		if n > 0 && size+len(p.queue[n].file.data) > directBatchBytes {
+		one := len(p.queue[n].file.data)
+		if most == directShortBytes {
+			one += jfsNewFileHead + len(p.queue[n].file.name)
+		}
+		if n > 0 && size+one > most {
 			break
 		}
-		size += len(p.queue[n].file.data)
+		size += one
 		n++
 	}
 	batch := append([]*directReq(nil), p.queue[:n]...)
@@ -200,6 +217,12 @@ func (d *Drainer) directEligible(row *metadata.SpoolRow) bool {
 	// A name juicefs would refuse goes the stage way, alone, instead of
 	// refusing the whole message it would share (L-4).
 	if n := len(filepath.Base(row.NFSPath)); n == 0 || n > 255 {
+		return false
+	}
+	if d.direct.ctl.onlyShort() && row.Size > directShortBytes-jfsNewFileHead-255 {
+		return false
+	}
+	if row.DrainAttempts >= directUnknownTries && strings.Contains(row.LastError, directUnknownText) {
 		return false
 	}
 	return d.directMode(row)&0o400 != 0
@@ -448,7 +471,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 			}
 		}
 		finish()
-		d.failTransient(row, fmt.Errorf("direct publish (outcome unknown): %w", res.err))
+		d.failTransient(row, fmt.Errorf(directUnknownText+": %w", res.err))
 		return true
 	default:
 		finish()

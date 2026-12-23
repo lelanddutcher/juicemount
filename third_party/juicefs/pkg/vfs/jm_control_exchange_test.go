@@ -420,6 +420,26 @@ func TestJMControlExchangeParts(t *testing.T) {
 	}
 }
 
+// A message owns its bytes while it runs: the parts of the next one, sent
+// before the answer, do not change them.
+func TestJMControlExchangeOwnsItsMessage(t *testing.T) {
+	v := pinVFS(t)
+	h := &handle{}
+	ctx := NewLogContext(meta.NewContext(10, 0, []uint32{0}))
+	msg := jmCtlMsg(meta.JMReserveInodes, []byte{0, 0, 0, 2})
+	if eno := v.jmControlWrite(ctx, h, msg[:9], 0); eno != 0 {
+		t.Fatal(eno)
+	}
+	if eno := v.jmControlWrite(ctx, h, msg[9:], 9); eno != 0 {
+		t.Fatal(eno)
+	}
+	h.Lock()
+	defer h.Unlock()
+	if n := cap(h.pending); n > 0 {
+		t.Fatalf("the next message is built in the %d bytes of the one that runs", n)
+	}
+}
+
 // A child that the client starts while its message runs has a copy of the
 // descriptor and closes it at its exec. Linux sends a FLUSH for that close,
 // macOS sends none before the last one. The message must go on: only the last
