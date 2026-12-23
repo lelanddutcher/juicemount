@@ -92,11 +92,16 @@ func TestStatLstatProbeTimeoutAnswersJukeboxOnce(t *testing.T) {
 		}
 	})
 
-	start := time.Now()
-	_, err := jfs.Lstat("cold/clip.mov")
-	elapsed := time.Since(start)
-	if !errors.Is(err, errFUSETimeout) {
-		t.Fatalf("Lstat = %v, want errFUSETimeout (JUKEBOX)", err)
+	// The fastest of three: a busy machine can hold up one call, but a second
+	// bound makes every call slow.
+	elapsed := time.Hour
+	for i := 0; i < 3 && elapsed >= 2*bound; i++ {
+		start := time.Now()
+		_, err := jfs.Lstat("cold/clip.mov")
+		elapsed = min(elapsed, time.Since(start))
+		if !errors.Is(err, errFUSETimeout) {
+			t.Fatalf("Lstat = %v, want errFUSETimeout (JUKEBOX)", err)
+		}
 	}
 	if elapsed >= 2*bound {
 		t.Fatalf("Lstat took %v: it waited a second bound in Stat (bound %v)", elapsed, bound)

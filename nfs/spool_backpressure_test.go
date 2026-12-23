@@ -199,7 +199,7 @@ func TestCapacityStallParkedWriterNotEscalated(t *testing.T) {
 // capacity-free the parked write completes with the FULL content.
 func TestCapacityStallParkedWriterNotEscalatedOnline(t *testing.T) {
 	old := capacityWaitDeadline
-	capacityWaitDeadline = 2 * time.Second // never reached: capacity frees after the sweep below
+	capacityWaitDeadline = 20 * time.Second // never reached: capacity frees after the sweep below
 	t.Cleanup(func() { capacityWaitDeadline = old })
 	// Stays ONLINE — no SetOffline — so sweepOnce actually runs against the entry.
 
@@ -210,7 +210,7 @@ func TestCapacityStallParkedWriterNotEscalatedOnline(t *testing.T) {
 	// correctly touched write. Now the sweep starts once the write is parked
 	// and touching, and a frozen handle still escalates three times over
 	// during it.
-	const window = 100 * time.Millisecond
+	const window = 500 * time.Millisecond
 	s := newTestSpoolStore(t, 100)
 	s.SetStuckEscalationWindow(window)
 

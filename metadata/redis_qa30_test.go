@@ -148,8 +148,11 @@ func TestLstatNotExistWithTimeout_GateBounded(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		go func() { _, _ = lstatNotExistWithTimeout("/blocked", 5*time.Second) }()
 	}
-	// Give the goroutines a moment to acquire their slots.
-	time.Sleep(50 * time.Millisecond)
+	for end := time.Now().Add(10 * time.Second); len(lstatGate) < 8; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("gate holds %d slots, want 8", len(lstatGate))
+		}
+	}
 
 	// 9th caller: should bail on gate acquisition within 100ms.
 	start := time.Now()
@@ -158,7 +161,8 @@ func TestLstatNotExistWithTimeout_GateBounded(t *testing.T) {
 	if ok {
 		t.Error("9th caller should return ok=false when gate is saturated")
 	}
-	if elapsed > 250*time.Millisecond {
+	// A caller that waits for a slot waits the holders' 5s.
+	if elapsed > 3*time.Second {
 		t.Errorf("9th caller should bail near its timeout (100ms), not wait for a slot to free; took %v", elapsed)
 	}
 }

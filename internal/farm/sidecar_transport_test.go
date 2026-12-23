@@ -52,8 +52,8 @@ func TestReadSidecarBoundedTimesOutBehindWedgedFuse(t *testing.T) {
 		t.Fatalf("wedged FUSE read blocked caller for %v", elapsed)
 	}
 	select {
-	case <-started:
-	default:
+	case <-started: // its goroutine may run after the bound ended
+	case <-time.After(10 * time.Second):
 		t.Fatal("test opener never started")
 	}
 
