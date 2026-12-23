@@ -197,6 +197,19 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 		}()
 	}
 	apps.Wait()
+	// The other Mac needs a "._" file whose upload ends while nothing of its main
+	// file waits here. A quick run can end without such a moment: make one.
+	taken := func() bool { failMu.Lock(); defer failMu.Unlock(); return sidecarsTaken > 0 }
+	for try := 0; try < 20 && !taken(); try++ {
+		for _, name := range []string{"d/f00.mov", "d/._f00.mov"} {
+			if err := save(name, patternedPayload(3000+try, byte(try))); err != nil {
+				gaveUp.Store(name, err)
+			}
+			for end := time.Now().Add(giveUp); !taken() && jfs.handler.waitsHere(name) && time.Now().Before(end); {
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}
 	feed.Wait()
 
 	pending := func() int { n, _, _ := spool.Meta().PendingStats(); return n }
