@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
 	"path"
 	"strconv"
 	"time"
@@ -73,6 +74,79 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 	return decodeInodeNlink(raw) > 0 && parent < juicefsTrash, parent, nil
 }
 
+// FileNow is a file as Redis has it at this moment. No cache is in between.
+type FileNow struct {
+	Inode            uint64
+	Regular          bool
+	Size             int64
+	MtimeNs, CtimeNs int64
+}
+
+// FileAt asks Redis which file folder has at name, and for its attributes.
+// expect is the inode that the caller takes it for: when that is right, the
+// answer takes one round trip, and two when not. os.ErrNotExist: no such name.
+// ErrMirrorConflict: an answer that says nothing about a file.
+func (rc *RedisClient) FileAt(ctx context.Context, folder uint64, name string, expect uint64) (FileNow, error) {
+	db := rc.redisDB()
+	if db == nil {
+		return FileNow{}, errors.New("no connection to the metadata server")
+	}
+	pipe := db.Pipeline()
+	child := pipe.HGet(ctx, "d"+strconv.FormatUint(folder, 10), name)
+	attr := pipe.Get(ctx, "i"+strconv.FormatUint(expect, 10))
+	var reply redis.Error // each command has its own; any other error is no answer
+	if _, err := pipe.Exec(ctx); err != nil && !errors.As(err, &reply) {
+		return FileNow{}, err
+	}
+	val, err := child.Bytes()
+	if errors.Is(err, redis.Nil) {
+		return FileNow{}, os.ErrNotExist
+	} else if err != nil {
+		return FileNow{}, err
+	}
+	if len(val) != 9 {
+		return FileNow{}, ErrMirrorConflict
+	}
+	inode := be64(val, 1) // decodeDirChild has the low 32 bits only
+	raw, err := attr.Bytes()
+	if inode != expect {
+		raw, err = db.Get(ctx, "i"+strconv.FormatUint(inode, 10)).Bytes()
+	}
+	if errors.Is(err, redis.Nil) {
+		return FileNow{}, ErrMirrorConflict // a name without a file, or deleted since
+	} else if err != nil {
+		return FileNow{}, err
+	}
+	mtime, size, ok := decodeInodeAttrTime(raw)
+	ctime, okC := decodeInodeAttrCtime(raw)
+	if !ok || !okC {
+		return FileNow{}, ErrMirrorConflict
+	}
+	const typeFile = 1 // meta.TypeFile, the upper 4 bits of the mode
+	return FileNow{Inode: inode, Regular: raw[1]>>4 == typeFile, Size: size, MtimeNs: mtime.UnixNano(), CtimeNs: ctime.UnixNano()}, nil
+}
+
+// FolderInode is the inode that this mirror has for folder dir.
+func (rc *RedisClient) FolderInode(dir string) (uint64, error) {
+	if dir == "." || dir == "" {
+		return 1, nil
+	}
+	e := rc.store.LookupByPath(dir)
+	if e == nil {
+		return 0, ErrNoFolder
+	}
+	if !e.IsDir || syntheticInode(e.Inode) {
+		return 0, ErrMirrorConflict
+	}
+	return e.Inode, nil
+}
+
+// OwnContent reports whether a file with this inode, length and date is what
+// this process itself wrote lately (own_marks.go).
+func (s *Store) OwnContent(inode uint64, size int64, mtime time.Time) bool {
+	return s.ownBytes(inode, size, mtime)
+}
+
 // RereadFile has the live push session read the folders that can hold the file:
 // the ones the volume names, and the one this mirror had it in. When these are
 // one folder, it is a folder above that has another name.
@@ -129,16 +203,9 @@ func (rc *RedisClient) readDirNow(inode uint64) {
 // ChildInodes asks Redis which inodes the names in folder dir have now; 0 for
 // a name that does not exist.
 func (rc *RedisClient) ChildInodes(ctx context.Context, dir string, names ...string) ([]uint64, error) {
-	parent := uint64(1)
-	if dir != "." && dir != "" {
-		e := rc.store.LookupByPath(dir)
-		if e == nil {
-			return nil, ErrNoFolder
-		}
-		if !e.IsDir || syntheticInode(e.Inode) {
-			return nil, ErrMirrorConflict
-		}
-		parent = e.Inode
+	parent, err := rc.FolderInode(dir)
+	if err != nil {
+		return nil, err
 	}
 	vals, err := rc.redisDB().HMGet(ctx, "d"+strconv.FormatUint(parent, 10), names...).Result()
 	if err != nil {

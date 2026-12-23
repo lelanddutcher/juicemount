@@ -74,20 +74,16 @@ func claimedOriginal(base metadata.SpoolBase, st *unix.Stat_t) bool {
 		st.Mtim.Nano() == base.MtimeNs && st.Ctim.Nano() == base.CtimeNs
 }
 
-// contentUnchanged reports whether the open file still has the length and time
-// that the decision examined.
-func contentUnchanged(f drainWriteFile, examined *unix.Stat_t) error {
-	fi, err := f.Stat()
-	if err == nil && (fi.Size() != examined.Size || fi.ModTime().UnixNano() != examined.Mtim.Nano()) {
-		err = errDestinationChanging
-	}
-	return err
-}
-
 // proveOwnBytes reads dest, so the caller must not hold the name's lease: a
 // long read would block every operation on the name.
 func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base metadata.SpoolBase, dest string, st unix.Stat_t) (ownBytes, error) {
 	own := ownBytes{st: st, valid: true}
+	if ours, err := d.bytesNow(rt, row, dest, uint64(st.Ino)); err != nil { //nolint:unconvert // int types differ on Darwin
+		return ownBytes{}, err
+	} else if !ours {
+		own.why = "the server's file is not the one that this drain wrote"
+		return own, nil
+	}
 	if base.Kind == metadata.SpoolBaseReplace {
 		sum, _, err := d.nsHashFile(rt, dest)
 		if err != nil {

@@ -692,6 +692,13 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 			newBase, newEpoch = resolve(newRowPath, newBase, newEpoch)
 		}
 		bIno, bMt, bCt, bLen := newBase.columns()
+		if newBase.Kind == SpoolBaseReplace {
+			// The change time of the file that this very rename saves over. A
+			// row that is renamed again takes that file with it, which changes it.
+			if claimCt = 0; !(bIno == oIno && oCt == spoolBaseCtimeRepl) {
+				claimCt = newBase.CtimeNs
+			}
+		}
 
 		switch r.DrainState {
 		case DrainDraining:
@@ -759,8 +766,8 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 		default: // writing, ready
 			res, err := tx.Exec(
 				`UPDATE spool_entries SET nfs_path=?, updated_at=?, base_ino=?, base_mtime_ns=?, base_ctime_ns=?,
-				 base_len=?, accepted_epoch=?, wait_project='' WHERE id=?`,
-				newRowPath, now, bIno, bMt, bCt, bLen, int64(newEpoch), r.ID,
+				 base_len=?, accepted_epoch=?, claim_ctime_ns=?, wait_project='' WHERE id=?`,
+				newRowPath, now, bIno, bMt, bCt, bLen, int64(newEpoch), claimCt, r.ID,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("spool migrate-paths update %d: %w", r.ID, err)
@@ -1672,8 +1679,10 @@ const (
 	// The drain does not truncate that file: it stages the new bytes and
 	// installs them with one replacing rename, only while the destination is
 	// still that file, so other Macs see old -> new and never a missing name.
-	// ctime is not compared (as for moved): a metadata-only change to the
-	// old file (xattr, chmod) must not turn every such save into a conflict.
+	// CtimeNs is its change time, 0 when not known: a teammate can change the
+	// bytes and keep the length and the date. A chmod of the old file in the few
+	// seconds until the upload makes a conflict copy too (an xattr does not
+	// change the time on JuiceFS).
 	SpoolBaseReplace
 	// SpoolBaseAtomicConflict marks a temp-file rename whose destination
 	// identity could not be proved. It must stage and keep any old destination;
@@ -1719,7 +1728,8 @@ func (k SpoolBaseKind) String() string {
 //	         claim_size are of the bytes that the upload sends, claim_earlier
 //	         of other ones that a send with the same number carried before
 //	moved    base_ino > 0, base_ctime_ns = -2, base_mtime_ns, base_len
-//	replace  base_ino > 0, base_ctime_ns = -3, base_mtime_ns, base_len
+//	replace  base_ino > 0, base_ctime_ns = -3, base_mtime_ns, base_len, and
+//	         claim_ctime_ns, 0 when not known
 //
 // A build that predates "replace" reads it as present with ctime -3, which
 // never matches a real file: it publishes a conflict copy (the safe side).
@@ -1869,6 +1879,9 @@ func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
 		epoch = 0
 	}
 	base := spoolBaseFromColumns(ino, mt, ct, ln)
+	if base.Kind == SpoolBaseReplace {
+		base.CtimeNs = claimCt
+	}
 	if base.Kind == SpoolBaseClaimed {
 		if len(sent) == sha256.Size {
 			base.SentSHA, base.SentLen = string(sent), sentLen

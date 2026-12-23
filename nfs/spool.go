@@ -2512,7 +2512,7 @@ func renamedSpoolBase(exact bool, old, dest metadata.SpoolBase) metadata.SpoolBa
 	case metadata.SpoolBaseAbsent:
 		if exact {
 			if dest.Kind == metadata.SpoolBasePresent {
-				return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: dest.Ino, MtimeNs: dest.MtimeNs, Len: dest.Len}
+				return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: dest.Ino, MtimeNs: dest.MtimeNs, CtimeNs: dest.CtimeNs, Len: dest.Len}
 			}
 			return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}
 		}

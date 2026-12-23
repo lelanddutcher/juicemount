@@ -40,6 +40,8 @@ type volumeRedis struct {
 	// noEcho: what the server publishes does not come back to it. (A late
 	// echo of a delete or rename can hold up the next upload of the name.)
 	noEcho bool
+	// broken: names whose file has no attributes, as in a damaged volume.
+	broken string
 }
 
 func startVolumeRedis(t *testing.T, root string) *volumeRedis {
@@ -126,10 +128,17 @@ func (m *volumeRedis) serve(c net.Conn) {
 				}
 			}
 			reply = bulks(out...)
+		case "HGET":
+			reply = "$-1\r\n"
+			for _, f := range m.files() {
+				if "d"+f.parent == args[1] && f.name == args[2] {
+					reply = bulk(string(binary.BigEndian.AppendUint64([]byte{f.kind()}, f.ino)))
+				}
+			}
 		case "GET":
 			reply = "$-1\r\n"
 			for _, f := range m.files() {
-				if "i"+strconv.FormatUint(f.ino, 10) == args[1] {
+				if "i"+strconv.FormatUint(f.ino, 10) == args[1] && f.name != m.broken {
 					reply = bulk(f.attr())
 				}
 			}
@@ -220,6 +229,7 @@ func (f volumeFile) kind() byte {
 // attr is JuiceFS's Attr.Marshal, as far as the feeds read it.
 func (f volumeFile) attr() string {
 	b, ctime := make([]byte, 71), ctimeOf(f.FileInfo)
+	b[1] = f.kind() << 4 // the file type is in the upper bits of the mode
 	binary.BigEndian.PutUint64(b[23:], uint64(f.ModTime().Unix()))
 	binary.BigEndian.PutUint32(b[31:], uint32(f.ModTime().Nanosecond()))
 	binary.BigEndian.PutUint64(b[35:], uint64(ctime.Sec))
