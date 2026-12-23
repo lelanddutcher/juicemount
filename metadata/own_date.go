@@ -86,3 +86,20 @@ func (evt *MetadataEvent) date(rows ...*Entry) time.Time {
 	}
 	return time.Unix(evt.Mtime, 0)
 }
+
+// eventDate is the date for the row of a created or changed file. A teammate who
+// writes in place sends an event for each WRITE, and macOS drops its pages when
+// the date moves. So a date within a second of the row's is left to the attr
+// push, which brings the last one at its own pace (peer_refresh_gate.go).
+func (rc *RedisClient) eventDate(evt *MetadataEvent, existing *Entry) time.Time {
+	at := evt.date(existing)
+	if existing == nil || existing.IsDir || existing.Inode != evt.Inode || evt.MtimeNsec == 0 {
+		return at
+	}
+	ask := rc.attrRequeue.Load()
+	if off := at.Sub(existing.Mtime).Abs(); ask == nil || off == 0 || off >= time.Second {
+		return at
+	}
+	(*ask)(evt.Inode)
+	return existing.Mtime
+}

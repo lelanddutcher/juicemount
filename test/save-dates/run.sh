@@ -97,6 +97,7 @@ A="$(start a 21049 5)"
 B="$(start b 22049 5)"
 log "both clients are up; running"
 clients /bin2/save-dates run -a-export "$A" -b-export "$B" -n "${SD_N:-200}" -watch "${SD_WATCH:-90s}" | tee "$OUT/results.jsonl"
+clients /bin2/save-dates busy -a-export "$A" -b-export "$B" | tee -a "$OUT/results.jsonl"
 clients /bin2/save-dates late -a-export "$A" -n 50
 # A normal quit: after a kill, a save that was still open is set aside instead.
 clients sh -c 'p=$(cat /var/jm/a/pid); kill "$p"; for i in $(seq 200); do kill -0 "$p" 2>/dev/null || exit 0; sleep 0.1; done; exit 1' \
@@ -112,6 +113,8 @@ for r in map(json.loads, open(sys.argv[1])):
         bad += r["failed"] > 0 or any(r[k] != n for k in ("one_date", "server_has_it", "second_client_same"))
         bad += any(r[k] != (n + 1) // 2 for k in ("same_after_rename", "same_after_rename_on_second"))
         bad += r["peer_save_moves_it"] != n // 2
+    elif "busy" in r:
+        bad += r["date_moves"] > 10 or not r["same_at_the_end"]
     else:
         bad += r["waiting"] != r["waiting_same"] or r["uploaded"] != r["uploaded_same"]
 print("FAIL" if bad else "PASS", file=sys.stderr)

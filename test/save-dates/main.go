@@ -275,7 +275,7 @@ func main() {
 	log.SetFlags(0)
 	rpc.DefaultReadTimeout = 10 * time.Minute // it sends a call again by itself otherwise
 	if len(os.Args) < 2 {
-		log.Fatal("save-dates run|late|check|time")
+		log.Fatal("save-dates run|busy|late|check|time")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	a, ax := fs.String("a", "127.0.0.1:21049", ""), fs.String("a-export", "", "")
@@ -292,6 +292,8 @@ func main() {
 		late(*a, *ax, *state, *n)
 	case "check":
 		check(*a, *ax, *mount, *state)
+	case "busy":
+		busy(dial(*a, *ax), dial(*b, *bx))
 	case "time":
 		timing([]*client{dial(*a, *ax), dial(*b, *bx)}, *mount, *n)
 	}
@@ -633,8 +635,8 @@ func timing(cs []*client, mount string, n int) {
 	measure("write_in_place_us", m, func(i, k int) error { return cs[i].writeSoon(fhs[i], at(k), data) })
 	measure("write_in_place_stable_us", m, func(i, k int) error { return cs[i].write(fhs[i], at(k), data) })
 	for i, c := range cs {
-		out[i]["date_moves_of_50_writes"] = c.moves(fhs[i], c.writeSoon)
-		out[i]["date_moves_of_50_stable_writes"] = c.moves(fhs[i], c.write)
+		out[i]["date_moves_of_50_writes"], _ = c.moves(fhs[i], c.writeSoon, nil, "")
+		out[i]["date_moves_of_50_stable_writes"], _ = c.moves(fhs[i], c.write, nil, "")
 	}
 	// The uploads of small files, timed by the server's own log.
 	measure("save_small_us", 200, func(i, k int) error {
@@ -653,10 +655,15 @@ func timing(cs []*client, mount string, n int) {
 }
 
 // moves counts how often the date moves for a program that makes ten WRITEs a
-// second in place, for five seconds, and looks.
-func (c *client) moves(fh []byte, write func(fh []byte, off uint64, data []byte) error) (count int) {
+// second in place, for five seconds, and looks; there is what the second client
+// sees meanwhile.
+func (c *client) moves(fh []byte, write func(fh []byte, off uint64, data []byte) error, second *client, name string) (here, there int) {
 	time.Sleep(3 * time.Second)
 	last, _, _ := c.attr(fh)
+	var lastThere int64
+	if second != nil {
+		lastThere, _, _ = second.date(name)
+	}
 	stop := time.Now().Add(5 * time.Second)
 	for next := time.Now(); time.Now().Before(stop); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(next) {
@@ -667,8 +674,46 @@ func (c *client) moves(fh []byte, write func(fh []byte, off uint64, data []byte)
 		}
 		if at, _, err := c.attr(fh); err == nil && at != last {
 			last = at
-			count++
+			here++
+		}
+		if second != nil {
+			if at, _, err := second.date(name); err == nil && at != lastThere {
+				lastThere = at
+				there++
+			}
 		}
 	}
-	return count
+	return here, there
+}
+
+// busy is a program that writes in place all the time, seen by both clients.
+func busy(c, second *client) {
+	c.mkdir("/busy")
+	for _, w := range []struct {
+		name  string
+		write func([]byte, uint64, []byte) error
+	}{{"writes", c.writeSoon}, {"stable writes", c.write}} {
+		name := "/busy/" + w.name
+		fh, err := c.put(name, body(size, 1))
+		for end := time.Now().Add(30 * time.Second); err == nil; time.Sleep(200 * time.Millisecond) {
+			if _, got, e := second.date(name); e == nil && got == size {
+				break
+			} else if time.Now().After(end) {
+				err = fmt.Errorf("the second client does not have %s", name)
+			}
+		}
+		if err == nil {
+			time.Sleep(3 * time.Second)
+			fh, err = c.handle(name)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		here, there := c.moves(fh, w.write, second, name)
+		time.Sleep(4 * time.Second)
+		a, _, _ := c.attr(fh)
+		b, _, _ := second.date(name)
+		out, _ := json.Marshal(map[string]any{"busy": w.name, "date_moves": here, "date_moves_on_second": there, "same_at_the_end": a == b})
+		fmt.Println(string(out))
+	}
 }

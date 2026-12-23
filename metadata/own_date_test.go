@@ -172,3 +172,29 @@ func TestFolderReadAsksForTheSlices(t *testing.T) {
 		t.Fatalf("asked for %d", len(asked))
 	}
 }
+
+func TestEventsOfAFileWrittenInPlace(t *testing.T) {
+	l := newSpanLab(t)
+	start := time.Unix(1700000300, 5)
+	event := func(at time.Time) time.Time {
+		l.rc.applyEvent(MetadataEvent{Op: "create", Path: "media.mov", Inode: 42, Size: 9000,
+			Mtime: at.Unix(), MtimeNsec: uint32(at.Nanosecond())})
+		return l.trueMtime()
+	}
+	l.set(start, start, 9000, 1)
+	l.push()
+	soon, later := start.Add(300*time.Millisecond), start.Add(time.Second)
+	if got := event(soon); !got.Equal(soon) {
+		t.Errorf("no push can bring the date, and the event gives %v", got)
+	}
+	event(start)
+	var asked []uint64
+	ask := requeueFunc(func(inode uint64) { asked = append(asked, inode) })
+	l.rc.attrRequeue.Store(&ask)
+	if got := event(soon); !got.Equal(start) || !slices.Equal(asked, []uint64{42}) {
+		t.Errorf("a WRITE moves the date by %v, asked for %v", got.Sub(start), asked)
+	}
+	if got := event(later); !got.Equal(later) {
+		t.Errorf("a second later the date is %v", got)
+	}
+}

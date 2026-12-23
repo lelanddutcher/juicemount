@@ -2106,7 +2106,7 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 			ParentPath: path.Dir(evt.Path),
 			IsDir:      evt.IsDir,
 			Size:       evt.Size,
-			Mtime:      evt.date(existing),
+			Mtime:      rc.eventDate(&evt, existing),
 			Inode:      evt.Inode,
 			Mode:       mode,
 			// juicemount:metadata is an unversioned visibility feed and echoes
