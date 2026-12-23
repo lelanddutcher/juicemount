@@ -302,6 +302,9 @@ type DrainerMetrics struct {
 	// DrainsDirect counts files published whole through JMCreateFiles
 	// (drain_direct.go) instead of a stage.
 	DrainsDirect atomic.Int64
+	// Uncompared counts conflict copies that were made because JuiceFS did not
+	// drop the cached bytes of the server's file, so nothing could be compared.
+	Uncompared atomic.Int64
 	// DirectOpenWaits counts published files whose first open answered a
 	// stale ENOENT (the kernel's negative entry) and was waited out.
 	DirectOpenWaits atomic.Int64
@@ -2061,7 +2064,7 @@ func (d *Drainer) failTransient(row *metadata.SpoolRow, err error) {
 // failed because the destination FUSE mount was unavailable. Kept short so
 // recovery is prompt once the mount returns, but long enough that a sustained
 // outage doesn't tight-spin the dispatcher. Under the soft-mount timeout.
-const infraUnavailableBackoff = 5 * time.Second
+var infraUnavailableBackoff = 5 * time.Second // tests make it short
 
 // drainOfflineRecheck is how often the parked dispatcher re-checks pin state
 // while offline, so it resumes draining within a few seconds of reconnect

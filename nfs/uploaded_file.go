@@ -86,6 +86,9 @@ func (h *JuiceMountHandler) uploadedAt(name string) (*uploadedAtName, error) {
 	}
 	u := &uploadedAtName{d: d, rt: d.nsRoute(), ino: base.Ino, base: base}
 	u.st, err = u.look(name)
+	if errors.Is(err, errServerRefuses) || errors.Is(err, metadata.ErrMirrorConflict) {
+		err = nil // trying again does not help; u.st is the kernel's answer, and the record stays behind (beforeMove)
+	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return nil, nil

@@ -67,7 +67,10 @@ func startStaleKernel(t *testing.T, root string) *staleKernel {
 			return err
 		}
 	}
-	drainRenameReplace, drainRenameNoReplace = own(replace), own(noReplace)
+	drainRenameNoReplace = own(noReplace)
+	drainRenameReplace = func(folder *os.File, from, to string) error {
+		return own(func(from, to string) error { return replace(folder, from, to) })(from, to)
+	}
 	t.Cleanup(func() {
 		kernelLstat, kernelFstat = unix.Lstat, unix.Fstat
 		dropCachedBytes = (*JuiceMountHandler).refreshContentNow
@@ -387,6 +390,9 @@ func TestOwnBytesAreNotComparedFromTheCache(t *testing.T) {
 				wantFiles(t, u.dest, theirs, patternedPayload(smallFile, 2))
 			} else {
 				wantFiles(t, u.dest, u.first, patternedPayload(smallFile, 2))
+				if n, why := u.d.metrics.Uncompared.Load(), u.row().LastError; n != 1 || !strings.Contains(why, "could not be compared") {
+					t.Errorf("counted %d times, and the reason of the copy is %q", n, why)
+				}
 			}
 		})
 	}
@@ -662,10 +668,14 @@ func TestBytesOfAnotherFileProveNothing(t *testing.T) {
 // What the looks cost: a new file asks the server nothing, and a save over a
 // file asks once at the save and once before the rename.
 func TestLooksOfOneSave(t *testing.T) {
-	for _, over := range []bool{false, true} {
-		t.Run(fmt.Sprintf("over a file %v", over), func(t *testing.T) {
+	for _, name := range []string{"edit.prproj", "new.prproj", "cut/edit.prproj"} {
+		over := name != "new.prproj"
+		t.Run(name, func(t *testing.T) {
 			jfs, spool, d, root, k := startStaleVolume(t)
-			const name = "edit.prproj"
+			if err := os.Mkdir(filepath.Join(root, "cut"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			listFolder(t, jfs, root, "cut")
 			if over {
 				putListed(t, jfs, filepath.Join(root, name), name, patternedPayload(900, 1))
 			}

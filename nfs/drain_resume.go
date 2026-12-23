@@ -78,10 +78,12 @@ func claimedOriginal(base metadata.SpoolBase, st *unix.Stat_t) bool {
 // long read would block every operation on the name.
 func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base metadata.SpoolBase, dest string, st unix.Stat_t) (ownBytes, error) {
 	own := ownBytes{st: st, valid: true}
-	if ours, err := d.bytesNow(rt, row, dest, uint64(st.Ino)); err != nil { //nolint:unconvert // int types differ on Darwin
+	why, err := d.bytesNow(rt, row, dest, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
+	if err != nil {
 		return ownBytes{}, err
-	} else if !ours {
-		own.why = "the server's file is not the one that this drain wrote"
+	}
+	if why != "" {
+		own.why = why
 		return own, nil
 	}
 	if base.Kind == metadata.SpoolBaseReplace {

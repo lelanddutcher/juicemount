@@ -38,7 +38,10 @@ func macRenames(t *testing.T) {
 			return err
 		}
 	}
-	drainRenameNoReplace, drainRenameReplace = wrap(noReplace), wrap(replace)
+	drainRenameNoReplace = wrap(noReplace)
+	drainRenameReplace = func(folder *os.File, a, b string) error {
+		return wrap(func(a, b string) error { return replace(folder, a, b) })(a, b)
+	}
 	t.Cleanup(func() { drainRenameNoReplace, drainRenameReplace = noReplace, replace })
 }
 
