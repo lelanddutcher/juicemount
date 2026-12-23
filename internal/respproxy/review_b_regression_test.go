@@ -267,6 +267,13 @@ func TestReviewBConnectionCaps(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("queued connection never served")
 	}
+	// The proxy counts idle and full until it has seen them close, and the
+	// loop below needs every place but one.
+	for end := time.Now().Add(10 * time.Second); tp.Stats.conns.Load() != 1; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d connections counted, want 1", tp.Stats.conns.Load())
+		}
+	}
 	var others []*rawConn
 	for _, who := range []string{"mac2", "farm1", "mgr1", "bg1"} {
 		r := tp.raw(t)
