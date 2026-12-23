@@ -468,7 +468,9 @@ services:
       # Shared with respproxy: Mac enrollment writes principals.json here.
       JM_RESPPROXY_DIR: "/var/lib/jm-respproxy"
       JM_VOL_NAME: "zpool"
-      JM_SOURCE_ROOTS: "/sources"
+      # /sources: folders to import from (read-only below). /backups: where a
+      # "file" destination may write, and read back from.
+      JM_SOURCE_ROOTS: "/sources,/backups"
       JM_ADMIN_KEY: "${JM_ADMIN_KEY:?set JM_ADMIN_KEY to a 32+ character value before deploying Manager}"
       JM_STATE_FILE: "/var/lib/manager/state.json"   # persists job history + future control-plane state across container restart
       # The Manager's clock for Backups and Maintenance schedules (the weekly
@@ -530,6 +532,12 @@ services:
       # browsed as /sources/<name> in the UI. Add as many lines as you
       # want — one per existing dataset to migrate from.
       - /mnt/storage0/zpool:/sources/oldzpool:ro    # EDIT — your source dataset(s)
+      # Writable folder for backups to a "file" destination (path /backups/...
+      # in the Manager). The default is on the same storage as the data, so it
+      # helps after a mistake but not after a lost pool: set JM_BACKUP_DIR in
+      # server/.env to an existing folder on another disk, or back up to s3,
+      # b2, sftp or webdav.
+      - ${JM_BACKUP_DIR:-/mnt/zSSD/juicemount/backups}:/backups
       # Tiny writable mount for the JSON state file. Lets canceled
       # or interrupted jobs show up with a Resume button after a redeploy.
       # SLICE 0 also reads the legacy /var/lib/migrator/jobs.json path

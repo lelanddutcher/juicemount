@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Server
+
+- **Backups work with every destination kind.** S3, B2, SFTP and WebDAV
+  backups failed at the start: the Manager gave the address and the login to
+  juicefs in a form that it does not read. All six kinds (with folder and
+  JuiceFS volume) now copy, copy again after a change, and restore byte for
+  byte in `test/backup-lab`, which runs in CI against real servers. Logins go
+  through the environment of the copy process (an SFTP key through a pipe),
+  never onto a command line or into a log, a job record or an error text.
+  Bundled JuiceFS patch 0043, `-jm29`.
+- **A backup to a second JuiceFS volume goes to that volume.** When both
+  volumes had the same name (the default name is the same for every install),
+  the copy went into the source volume. **Look for a stray copy in your volume**,
+  a folder with the path of the backup. Delete it only after you have checked
+  that it is a copy.
+- **A file that you replace with an older-dated one is backed up again.**
+  Before, a backup skipped every file whose date was older than the copy at the
+  destination, also when the size was different. Verify now checks those
+  files too.
+- **A folder with `#`, `?` or `%` in its name is backed up.** Before, the
+  copy read another folder, or nothing.
+- **The history of a schedule shows how each run ended:** done, FAILED or
+  stopped, with the reason, also when the Manager restarted during a run.
+  Overview warns about a schedule whose last run failed, that has not
+  finished for twice its period, or that only does dry runs.
+- **Each backup also takes the newest metadata dump along**, to
+  `.juicemount-metadata/` at the destination (not for dry runs).
+  `server/RESTORE.md` has a new section, "Get files back from a backup".
+- **The default compose has a writable `/backups` folder** for file
+  destinations. Set `JM_BACKUP_DIR` in `.env` to a folder on another disk.
+- Test Connection for S3 and B2 now signs its request, so a private bucket no
+  longer reports "403 forbidden".
+
+**After the update:** the new `docker-compose.yml` is needed for file
+destinations (`juicemount-setup.sh --upgrade` installs it). Open each saved
+destination and press Test Connection. A destination without a usable address
+now shows an error when you save it or run it. An SFTP destination without a
+path now writes to `juicemount-backup` in the login's home folder.
+
 ## 0.5.2 — 2026-12-17 (build 42)
 
 ### Highlights

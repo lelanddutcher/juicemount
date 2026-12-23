@@ -135,6 +135,8 @@ type overviewSource struct {
 	// proxy's lease mode ("" = unset in jmlease:v1:cfg).
 	probeMetaBackup func(ctx context.Context) MetaBackupSection
 	probeMode       func(ctx context.Context) (string, error)
+	// backupWarnings: failed and overdue backup schedules (schedules_health.go).
+	backupWarnings func(now time.Time) []SafetyWarning
 }
 
 // newOverviewSource constructs an overviewSource wired up to the real
@@ -223,6 +225,9 @@ func (s *overviewSource) collectOverview(ctx context.Context) OverviewSnapshot {
 		stateWarning = s.mgr.StateWarning()
 	}
 	snap.Safety = buildSafety(snap.Volume, mb, mode, modeSource, stateWarning)
+	if s.backupWarnings != nil {
+		snap.Safety.Warnings = append(snap.Safety.Warnings, s.backupWarnings(time.Now())...)
+	}
 	return snap
 }
 

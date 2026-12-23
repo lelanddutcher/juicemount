@@ -78,16 +78,21 @@ type destinationsState struct {
 // and stored as a small list of HistoryEntry rows so the Backups tab
 // can render "last N runs" without scanning the entire job list.
 type scheduleState struct {
-	Name          string               `json:"name"`
-	Source        SourceSpec           `json:"source"`
-	Destination   DestinationRef       `json:"destination"`
-	Options       SyncOptions          `json:"options"`
-	Cron          string               `json:"cron"`
-	Paused        bool                 `json:"paused,omitempty"`
-	RetainHistory int                  `json:"retain_history,omitempty"`
-	LastRun       int64                `json:"last_run,omitempty"`
-	NextRun       int64                `json:"next_run,omitempty"`
-	History       []scheduleHistoryRow `json:"history,omitempty"`
+	Name          string         `json:"name"`
+	Source        SourceSpec     `json:"source"`
+	Destination   DestinationRef `json:"destination"`
+	Options       SyncOptions    `json:"options"`
+	Cron          string         `json:"cron"`
+	Paused        bool           `json:"paused,omitempty"`
+	RetainHistory int            `json:"retain_history,omitempty"`
+	LastRun       int64          `json:"last_run,omitempty"`
+	NextRun       int64          `json:"next_run,omitempty"`
+	// LastSuccess: when the last run that copied everything finished.
+	// ActiveSince: when the schedule was saved, changed its times or was
+	// resumed; an overdue backup is counted from the later of the two.
+	LastSuccess int64                `json:"last_success,omitempty"`
+	ActiveSince int64                `json:"active_since,omitempty"`
+	History     []scheduleHistoryRow `json:"history,omitempty"`
 }
 
 // scheduleHistoryRow is one persisted entry in a schedule's run log.
@@ -100,6 +105,9 @@ type scheduleHistoryRow struct {
 	StartedAt  int64  `json:"started_at"`
 	FinishedAt int64  `json:"finished_at,omitempty"`
 	Error      string `json:"error,omitempty"`
+	// MetadataDump: the volume metadata dump copied beside the files, or why
+	// there was none.
+	MetadataDump string `json:"metadata_dump,omitempty"`
 }
 
 // settingsState is the persisted form of the SLICE-8 Settings struct.

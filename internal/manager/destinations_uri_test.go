@@ -1,0 +1,168 @@
+package manager
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDestinationSyncURIs(t *testing.T) {
+	hostKey := testHostKeyLine(t)
+	s3 := func(endpoint, bucket string, more ...string) map[string]string {
+		m := map[string]string{"endpoint": endpoint, "bucket": bucket, "access_key": "ak", "secret_key": "sk-value"}
+		for i := 0; i+1 < len(more); i += 2 {
+			m[more[i]] = more[i+1]
+		}
+		return m
+	}
+	sftp := func(path string) map[string]string {
+		return map[string]string{"host": "nas.example", "port": "2222", "user": "back up@x", "password": "pw/%41", "path": path, "host_key": hostKey}
+	}
+	for _, c := range []struct {
+		name, kind string
+		cfg        map[string]string
+		sub, want  string
+		env        []string // must be present
+	}{
+		{"https is the default", "s3", s3("s3.example.com", "films"), "", "s3://films.s3.example.com/", []string{"AWS_ACCESS_KEY_ID=ak", "AWS_SECRET_ACCESS_KEY=sk-value"}},
+		{"plain http and a port", "s3", s3("http://minio:9000", "films"), "a/b", "s3://films.minio:9000/a/b/", []string{"JM_SYNC_NO_HTTPS=1"}},
+		{"an address keeps the bucket in the path", "s3", s3("http://10.0.0.5:9000", "my.films"), "x", "s3://10.0.0.5:9000/my.films/x/", nil},
+		{"aws region", "s3", s3("https://s3.amazonaws.com", "films", "region", "eu-west-1"), "", "s3://films.s3.eu-west-1.amazonaws.com/", []string{"AWS_REGION=eu-west-1"}},
+		{"b2 region from the host", "b2", s3("https://s3.eu-central-003.backblazeb2.com", "films"), "", "s3://films.s3.eu-central-003.backblazeb2.com/", []string{"AWS_REGION=eu-central-003"}},
+		{"folder names are escaped", "s3", s3("https://s3.example.com", "films"), "Job #7 50%?/a:b@c", "s3://films.s3.example.com/Job%20%237%2050%25%3F/a%3Ab%40c/", nil},
+		{"webdav", "webdav", map[string]string{"endpoint": "https://dav.example/remote.php/my files/", "user": "u", "password": "p@ss"}, "n", "webdav://dav.example/remote.php/my%20files/n/", []string{"JM_SYNC_USER=u", "JM_SYNC_PASSWORD=p@ss"}},
+		{"sftp absolute", "sftp", sftp("/volume1/b/"), "n", "sftp://back+up%40x@nas.example:2222:/volume1/b/n/", []string{"JM_SYNC_PASSWORD=pw/%41"}},
+		{"sftp default folder", "sftp", sftp(""), "", "sftp://back+up%40x@nas.example:2222:juicemount-backup/", nil},
+		{"sftp home folder", "sftp", sftp("~/b"), "", "sftp://back+up%40x@nas.example:2222:b/", nil},
+		{"a second volume never uses the first one's name", "jfs", map[string]string{"meta_url": "redis://:pw@nas2:6379/1", "volume": "zpool"}, "n", "jfs://jm-backup-volume/n/", []string{"jm-backup-volume=redis://:pw@nas2:6379/1"}},
+	} {
+		d := Destination{Name: "d", Kind: c.kind, Config: c.cfg}
+		if err := validateConfig(c.kind, c.cfg); err != nil {
+			t.Errorf("%s: not saved: %v", c.name, err)
+		}
+		uri, env, err := d.ToSyncURIWithSub(c.sub, true)
+		if err != nil || uri != c.want {
+			t.Errorf("%s: uri %q err %v, want %q", c.name, uri, err, c.want)
+		}
+		for _, e := range c.env {
+			if !hasEnv(env, e) {
+				t.Errorf("%s: env lacks %q: %v", c.name, e, env)
+			}
+		}
+		for _, secret := range []string{"sk-value", "pw", "p@ss"} {
+			if strings.Contains(uri, secret) {
+				t.Errorf("%s: the URI holds a secret: %q", c.name, uri)
+			}
+		}
+	}
+
+	// Refused when saved, without repeating the text.
+	for _, c := range []struct {
+		kind string
+		cfg  map[string]string
+	}{
+		{"s3", s3("https://user:topsecret@s3.example.com", "films")},
+		{"s3", s3("https://s3.example.com/films", "films")},
+		{"s3", s3("https://s3.example.com", "my.films")},
+		{"s3", s3("https://s3.example.com", "films/topsecret")},
+		{"webdav", map[string]string{"endpoint": "https://u:topsecret@dav.example/"}},
+		{"webdav", map[string]string{"endpoint": "https://u:topsecret@dav example/"}},
+		{"sftp", sftp("/a:b")},
+	} {
+		if err := validateConfig(c.kind, c.cfg); err == nil || strings.Contains(err.Error(), "topsecret") {
+			t.Errorf("%s %v: err = %v", c.kind, c.cfg["endpoint"]+c.cfg["path"], err)
+		}
+	}
+}
+
+// Test Connection for s3 passes only when the server accepts the key.
+func TestS3ProbeIsSigned(t *testing.T) {
+	var auth, path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth, path = r.Header.Get("Authorization"), r.URL.Path
+		if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=ak/") {
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer srv.Close()
+	cfg := map[string]string{"endpoint": srv.URL, "bucket": "films", "access_key": "ak", "secret_key": "sk-value"}
+	if err := testConnectionS3(context.Background(), cfg); err != nil || path != "/films" {
+		t.Fatalf("err %v, path %q, auth %q", err, path, auth)
+	}
+}
+
+func TestRedactSyncSecrets(t *testing.T) {
+	env := []string{"JM_SYNC_USER=me", "JM_SYNC_PASSWORD=p@ss word", "AWS_SECRET_ACCESS_KEY=abc/def", "vol=redis://:r3dis-pw@h:1/1",
+		"JM_SYNC_PRIVATE_KEY=-----BEGIN X-----\nc29tZS1rZXktbWF0ZXJpYWwtaGVyZQ\n-----END X-----\n"}
+	in := "a p@ss word b p%40ss+word c p%40ss%20word d abc/def e abc%2Fdef f r3dis-pw g bWU6cEBzcyB3b3Jk h c29tZS1rZXktbWF0ZXJpYWwtaGVyZQ i"
+	want := "a " + strings.Join(strings.Split("b c d e f g h i", " "), " ")
+	got := strings.Join(strings.Fields(strings.ReplaceAll(redactSyncSecrets(in, env), hiddenSecret, " ")), " ")
+	if got != want {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// loggingJuicefs is a stand-in that records each command line and the names
+// (never the values) of the login variables, and reads its private key.
+func loggingJuicefs(t *testing.T, version string) (bin, log string) {
+	t.Helper()
+	dir := t.TempDir()
+	bin, log = filepath.Join(dir, "juicefs"), filepath.Join(dir, "log")
+	script := "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'juicefs version " + version + "'; exit 0; }\n" +
+		"echo \"$*\" >> " + log + "\n[ -z \"$SSH_PRIVATE_KEY_PATH\" ] || echo \"key: $(cat \"$SSH_PRIVATE_KEY_PATH\")\" >> " + log + "\n" +
+		"[ -z \"$JM_SYNC_PRIVATE_KEY$JM_SYNC_NO_HTTPS\" ] || echo LEAK >> " + log + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, log
+}
+
+func TestBackupRunsSizePassThenUpdatePass(t *testing.T) {
+	bin, log := loggingJuicefs(t, "1.3.1+2025-12-02.e0032b2ae5e9-jm29")
+	spec := RunSyncSpec{Mode: ModeStandalone, MetaURL: "redis://m@p:6379/1", VolName: "zpool"}
+	run := func(opts SyncOptions, env ...string) []string {
+		os.Remove(log)
+		if err := RunSync(context.Background(), bin, spec, "/jfs/Job #7", "sftp://u@h:22:/b/", opts, env, make(chan ProgressEvent, 64)); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(log)
+		return strings.Split(strings.TrimSpace(string(b)), "\n")
+	}
+	got := run(backupOptions(SyncOptions{Verify: true}), envPrivateKey+"=KEY TEXT\n", envNoHTTPS+"=1")
+	if len(got) != 4 || got[1] != "key: KEY TEXT" || got[3] != "key: KEY TEXT" {
+		t.Fatalf("log = %q", got)
+	}
+	if strings.Contains(got[0], "--update") || !strings.Contains(got[0], "--check-all") || !strings.Contains(got[0], "--no-https") {
+		t.Errorf("first pass = %q", got[0])
+	}
+	if !strings.Contains(got[2], "--update") || strings.Contains(got[2], "--check-all") || !strings.HasSuffix(got[2], " jfs://zpool/Job%20%237/ sftp://u@h:22:/b/") {
+		t.Errorf("second pass = %q", got[2])
+	}
+	// An import keeps what is newer in the volume: one pass, --update.
+	if got := run(SyncOptions{}); len(got) != 1 || !strings.Contains(got[0], "--update") {
+		t.Errorf("plain sync = %q", got)
+	}
+
+	old, _ := loggingJuicefs(t, "1.3.1+2025-12-02.e0032b2ae5e9-jm28")
+	err := RunSync(context.Background(), old, spec, "/jfs/a", "sftp://u@h:22:/b/", SyncOptions{}, []string{envSyncPassword + "=pw-value"}, make(chan ProgressEvent, 64))
+	if err == nil || !strings.Contains(err.Error(), "-jm29") || strings.Contains(err.Error(), "pw-value") {
+		t.Errorf("an older juicefs: err = %v", err)
+	}
+}
+
+func TestNewestMetaDump(t *testing.T) {
+	now := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
+	got := newestMetaDump([]string{"z/meta/dump-2026-05-02-060000.json.gz", "z/meta/dump-2026-05-01-060000.json.gz",
+		"z/meta/dump-2099-01-01-000000.json.gz", "z/meta/dump-x.json.gz"}, now)
+	if got != "dump-2026-05-02-060000.json.gz" {
+		t.Fatalf("got %q", got)
+	}
+	if got := newestMetaDump(nil, now); got != "" {
+		t.Fatalf("got %q", got)
+	}
+}

@@ -46,6 +46,9 @@ type ProgressEvent struct {
 	// tree); SkippedLinkSample names the first few.
 	SkippedLinks      int64    `json:"skipped_links,omitempty"`
 	SkippedLinkSample []string `json:"skipped_link_sample,omitempty"`
+	// MetadataDump: for a backup of the volume, the metadata dump copied
+	// beside the files, or why there was none (runJob).
+	MetadataDump string `json:"metadata_dump,omitempty"`
 }
 
 // Job tracks the lifecycle of one sync invocation.
@@ -205,6 +208,8 @@ type destinationStore interface {
 type scheduleStore interface {
 	snapshot() []scheduleState
 	load(rows []scheduleState)
+	// jobsChanged settles history rows of ended jobs. Called without m.mu.
+	jobsChanged()
 	Stop()
 }
 
@@ -279,7 +284,7 @@ func NewJobManager(juicefsBin string, spec RunSyncSpec) *JobManager {
 	return &JobManager{
 		juicefsBin: juicefsBin,
 		spec:       spec,
-		runner:     RunSync,
+		runner:     runJob,
 		jobs:       make(map[string]*Job),
 	}
 }
@@ -459,6 +464,20 @@ func (m *JobManager) SetSchedules(s scheduleStore) {
 	m.mu.Unlock()
 	if s != nil && pending != nil {
 		s.load(pending)
+		// Runs the last process did not finish have ended (SetStateFile).
+		s.jobsChanged()
+		m.SaveState()
+	}
+}
+
+// settleSchedules tells the schedule store that a job ended. Caller must not
+// hold m.mu or a job's lock.
+func (m *JobManager) settleSchedules() {
+	m.mu.RLock()
+	s := m.schedules
+	m.mu.RUnlock()
+	if s != nil {
+		s.jobsChanged()
 	}
 }
 
@@ -751,7 +770,10 @@ func (m *JobManager) List() []*Job {
 
 // Cancel stops a running or pending job by ID. Returns true if the
 // job existed and was cancellable.
-func (m *JobManager) Cancel(id string) bool {
+func (m *JobManager) Cancel(id string) bool { return m.cancelJob(id, "") }
+
+// cancelJob is Cancel with the reason when it was not the user.
+func (m *JobManager) cancelJob(id, reason string) bool {
 	m.mu.Lock()
 	j, ok := m.jobs[id]
 	m.mu.Unlock()
@@ -766,6 +788,7 @@ func (m *JobManager) Cancel(id string) bool {
 			j.cancel()
 		}
 		j.State = JobCanceled
+		j.Error = reason
 		j.FinishedAt = time.Now().UnixMilli()
 		j.Last = mergeProgress(j.Last, ProgressEvent{
 			Files:     j.Last.Files,
@@ -785,6 +808,7 @@ func (m *JobManager) Cancel(id string) bool {
 		// running cancellations should be durable immediately rather than only
 		// after the subprocess notices its context. Do not hold j.mu here because
 		// saveStateLocked snapshots every job under that same lock.
+		m.settleSchedules()
 		m.mu.Lock()
 		m.saveStateLocked()
 		m.mu.Unlock()
@@ -865,7 +889,7 @@ func (m *JobManager) StopAll() {
 		maintSched.Stop()
 	}
 	for _, id := range ids {
-		m.Cancel(id)
+		m.cancelJob(id, "stopped because the Manager shut down")
 	}
 	// After the jobs: smart folders write into the volume too, and their
 	// Stop is bounded, so it never holds up cancelling a sync.
@@ -966,6 +990,7 @@ func (m *JobManager) run(j *Job) {
 	j.closeListenersLocked()
 	j.mu.Unlock()
 
+	m.settleSchedules()
 	m.advanceQueue(j)
 }
 
@@ -1027,6 +1052,9 @@ func mergeProgress(prev, next ProgressEvent) ProgressEvent {
 	}
 	if len(next.SkippedLinkSample) > len(out.SkippedLinkSample) {
 		out.SkippedLinkSample = append([]string(nil), next.SkippedLinkSample...)
+	}
+	if next.MetadataDump != "" {
+		out.MetadataDump = next.MetadataDump
 	}
 	return out
 }
