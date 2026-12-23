@@ -341,7 +341,11 @@ func derivDirFor(mount string, inode uint64) (*os.File, error) {
 	if err := derivatives.EnsureDirUnder(mount, rel); err != nil {
 		return nil, err
 	}
-	return derivatives.OpenDirUnder(mount, rel)
+	dir, err := derivatives.OpenDirUnder(mount, rel)
+	if err == nil {
+		derivatives.SweepUnfinished(dir)
+	}
+	return dir, err
 }
 
 // stampSource records the source file's size + mtime on a derivative row so a

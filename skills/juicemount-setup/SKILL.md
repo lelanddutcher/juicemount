@@ -329,7 +329,9 @@ Procedure for an upgrade request:
    `<data>/objkeys`, and a metadata dump copied off the NAS. Rollback does not cover data.
 2. Read the target version's section in `CHANGELOG.md` and its release notes. Each of the farm, the Redis
    proxy and Manager, and Link has its own steps.
-3. **Versioning warning.** An install made by `juicemount-setup.sh` has `JM_OBJ_VERSIONING=on` in `.env`
+3. **Versioning warning.** Releases after 0.5.2: `--upgrade` turns bucket versions on when `.env` has no
+   `JM_OBJ_VERSIONING` line, unless less than 15 % of the disk is free; the plan (`--dry-run`) says so. To keep them
+   off, add `JM_OBJ_VERSIONING=off` to `.env` first. Older releases: an install made by `juicemount-setup.sh` has `JM_OBJ_VERSIONING=on` in `.env`
    (check by name only: `sudo grep -c '^JM_OBJ_VERSIONING=on' <data>/compose/.env`). A 0.5.1 compose ignores it.
    A newer compose reads it, so the upgrade turns bucket versioning on. It cannot be switched off later, only
    suspended, and deleted chunks then stay for 8 days. Ask the human about free space before upgrading.

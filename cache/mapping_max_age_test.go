@@ -88,8 +88,7 @@ func TestResidentMappingDefaultMaxAge(t *testing.T) {
 func TestResidentSliceMapExpiresAfterDroppedHook(t *testing.T) {
 	r := NewReader(t.TempDir(), DefaultBlockSize, nil)
 	defer r.Stop()
-	const maxAge = 40 * time.Millisecond
-	r.SetMappingMaxAge(maxAge)
+	r.SetMappingMaxAge(time.Hour)
 	remote := newFakeMappingRemote(r)
 	const inode = 501
 	key := fmt.Sprintf("c%d_0", inode)
@@ -108,7 +107,11 @@ func TestResidentSliceMapExpiresAfterDroppedHook(t *testing.T) {
 	if n := remote.count(key); n != 1 {
 		t.Fatalf("%d fetches inside the max age, want 1 (the hot path must not ask Redis)", n)
 	}
-	time.Sleep(maxAge + 20*time.Millisecond)
+	// Two hours pass. A real wait needs a short max age, and a slow machine
+	// then passes that age again in the ten reads below.
+	r.sliceMu.Lock()
+	r.sliceFetched[fmt.Sprintf("%d_0", inode)] = time.Now().Add(-2 * time.Hour)
+	r.sliceMu.Unlock()
 	if b, err := readByte(t, r, inode, 100); err != nil || b != 'N' {
 		t.Fatalf("read after the max age = %q, %v; want the new 'N' (stale bytes served after a dropped hook)", b, err)
 	}

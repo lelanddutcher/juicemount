@@ -289,6 +289,7 @@ func TestDecodeTrashOriginalPath(t *testing.T) {
 		{in: "12345-Film Projects|Edit 1|clip.mp4", want: "/Film Projects/Edit 1/clip.mp4"},
 		{in: "%12345%-folder|file.txt", want: "/folder/file.txt"},
 		{in: "unparseable-thing", want: "/unparseable-thing"},
+		{in: "17-4711-clip 2-3.mp4", want: "/clip 2-3.mp4"}, // what JuiceFS 1.3 writes
 	}
 	for _, tc := range cases {
 		t.Run(tc.in, func(t *testing.T) {

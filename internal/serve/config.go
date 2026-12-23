@@ -147,7 +147,11 @@ func (c *Config) Normalize() error {
 	if c.RedisURL == "" {
 		return errors.New("serve: RedisURL is required")
 	}
-	if c.FUSEPath == "" && resolveEngineLevel(*c) != enginehost.LevelDirect {
+	level, err := resolveEngineLevel(*c)
+	if err != nil {
+		return fmt.Errorf("serve: %w", err)
+	}
+	if c.FUSEPath == "" && level != enginehost.LevelDirect {
 		return errors.New("serve: FUSEPath is required")
 	}
 	if err := ValidateReplacementRecovery(c.ReplacementRecovery, c.SpoolEnabled); err != nil {

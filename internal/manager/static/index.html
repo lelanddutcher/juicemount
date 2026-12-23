@@ -76,6 +76,7 @@
             <header><h3>Data safety</h3><span class="overview-card-state"></span></header>
             <dl>
               <dt>Metadata backup</dt><dd data-field="meta_backup">—</dd>
+              <dt>Old versions of blocks</dt><dd data-field="block_versions">—</dd>
               <dt>Trash</dt><dd data-field="trash">—</dd>
               <dt>Redis proxy mode</dt><dd data-field="proxy_mode">—</dd>
             </dl>
@@ -683,6 +684,13 @@
           </p>
         </div>
 
+        <input id="trash-search" type="search" placeholder="Search deleted files by name" aria-label="Search deleted files by name" hidden>
+        <p id="trash-folder" hidden>
+          <span id="trash-folder-path"></span>
+          <button id="trash-folder-restore" type="button">Restore all of it</button>
+          <button id="trash-folder-back" type="button">Back to all</button>
+        </p>
+        <p id="trash-progress" class="hint" role="status" hidden></p>
         <div class="trash-list-wrap">
           <ul id="trash-list" class="trash-list">
             <li class="trash-empty-hint">Loading…</li>
@@ -700,17 +708,18 @@
              safety net — this modal is the operator-facing prompt. -->
         <div id="trash-empty-modal" class="trash-modal" hidden>
           <div class="trash-modal-inner" role="dialog" aria-labelledby="trash-modal-title">
-            <h3 id="trash-modal-title">Empty Trash</h3>
+            <h3 id="trash-modal-title">Delete for good</h3>
             <p>
               This permanently deletes <strong id="trash-modal-count">—</strong>
               items (<strong id="trash-modal-bytes">—</strong>) from JuiceFS.
               <strong>This cannot be undone.</strong>
             </p>
+            <p id="trash-modal-inside" class="hint" hidden></p>
             <p>To confirm, type <code>DELETE</code> below:</p>
             <input id="trash-modal-confirm" type="text" autocomplete="off" spellcheck="false">
             <div class="trash-modal-actions">
               <button id="trash-modal-cancel" type="button">Cancel</button>
-              <button id="trash-modal-go" type="button" class="danger" disabled>Empty Trash</button>
+              <button id="trash-modal-go" type="button" class="danger" disabled>Delete for good</button>
             </div>
             <p id="trash-modal-error" class="error" hidden></p>
           </div>
