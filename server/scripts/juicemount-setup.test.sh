@@ -824,7 +824,8 @@ FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$NEW_ACL" run_plain --upgrade --yes -
 [ "$(sha256sum < "$D/compose/redis.acl")" = "$acl_sum_before" ] || fail "redis.acl never overwritten"
 grep -q -- "$WORK/src-import:/sources/src-import:ro" "$D/compose/docker-compose.yml" || fail "existing --import mount preserved"
 grep -q -- "-f $D/compose/overlays/docker-compose.link.yml up -d" "$FAKE_LOG" || fail "overlay applied during upgrade"
-[ "$(grep -oE ' (stop juicefs juicefarm|up -d)$' "$FAKE_LOG" | tr -d '\n')" = " stop juicefs juicefarm up -d" ] || fail "the mounts stop before the upgrade replaces Redis"
+order() { grep -oE ' (stop [a-z -]*|up -d)$' "$FAKE_LOG" | tr -d '\n'; }
+[ "$(order)" = " stop juicefs juicefarm juicemount-manager stop respproxy up -d" ] || fail "the mounts, then the proxy stop before the upgrade replaces Redis: $(order)"
 ok "happy-path --upgrade updates atomically, preserves secrets, redis.acl, COMPOSE_PROFILES, TZ, and imports"
 
 # 23b. Bucket versions on --upgrade: turned on where .env says nothing and the
@@ -882,6 +883,8 @@ pre_sum="$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis
 FAKE_FAIL=up-once run_plain --upgrade --yes --dir "$D" --release v9.9.10
 [ "$rc" = 1 ] && [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)" = "$pre_sum" ] &&
   [ "$(grep -c -- ' up -d$' "$FAKE_LOG")" = 2 ] && grep -q 'rolled back to pre-upgrade configuration' "$WORK/err" || fail "auto-rollback on up -d failure"
+stops=" stop juicefs juicefarm juicemount-manager stop respproxy up -d"
+[ "$(order)" = "$stops$stops" ] || fail "the rollback stops them before Redis too: $(order)"
 : > "$FAKE_LOG"
 FAKE_HTTP=503 JM_SETUP_WAIT_SECONDS=0 run_plain --upgrade --yes --dir "$D" --release v9.9.10
 [ "$rc" = 1 ] && [ "$(cd "$D/compose" && sha256sum .env docker-compose.yml jm-compose redis.acl)" = "$pre_sum" ] &&

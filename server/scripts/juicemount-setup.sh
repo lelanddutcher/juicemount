@@ -1124,6 +1124,18 @@ on_upgrade_signal() {
   exit 1
 }
 
+# stop_before_redis: `up` replaces Redis before the services that use it. Two
+# of them must stop earlier, while Redis still answers:
+#   - the mounts: a juicefs of 0.5.x that is killed while it waits for Redis
+#     can hang for good, and docker cannot remove it (docker-compose.yml);
+#   - then the proxy: it gives back its ownership key. A new proxy refuses to
+#     start until that key is gone (10 s), and `up` takes that for a failure.
+stop_before_redis() {
+  run_compose_direct "$CDIR" stop juicefs juicefarm juicemount-manager >&2 &&
+    run_compose_direct "$CDIR" stop respproxy >&2 ||
+    say "juicemount-setup: could not stop every service before Redis; going on."
+}
+
 rollback_upgrade() {
   local rb_ok=1 i name path has_absent_wrapper=0
   trap - INT TERM HUP
@@ -1143,6 +1155,7 @@ rollback_upgrade() {
     fi
   done
   if [ "$rb_ok" = "1" ] && [ "${UPGRADE_CONTAINERS_TOUCHED:-0}" = "1" ]; then
+    stop_before_redis
     run_compose_direct "$CDIR" up -d >&2 || rb_ok=0
   fi
   if [ "$has_absent_wrapper" = "1" ]; then
@@ -1287,10 +1300,7 @@ upgrade_install() {
 
   say "Upgrading JuiceMount..."
   UPGRADE_CONTAINERS_TOUCHED=1
-  # The mounts stop first, while Redis still answers. `up` replaces Redis
-  # before them; a mount of 0.5.x that is killed while it waits for Redis can
-  # hang for good, and then the upgrade fails (docker-compose.yml, juicefs).
-  run_compose_direct "$CDIR" stop juicefs juicefarm >&2 || say "juicemount-setup: could not stop the mounts first; going on."
+  stop_before_redis
   if ! run_compose_direct "$CDIR" up -d >&2; then
     explain_failure
     say "juicemount-setup: upgrade failed during startup; rolling back."

@@ -72,16 +72,20 @@ class Stack:
         server, images = self.lab.src[ref]
         o = self.lab.work / ("override-%s-%s.yml" % (self.short, ref))
         image = lambda which: json.dumps(self.lab.pinned[ref, which])
+        # An old setup lets Compose replace Redis under the running proxy, and
+        # the new proxy must wait 10 s for the old one's key. The product's
+        # check of Redis, every 10 s, gives it that time.
+        redis = "10s" if "--allow-downgrade" in args else "1s"
         o.write_text("""
 networks: {default: {ipam: {config: [{subnet: %s}]}}}
 services:
-  redis: {healthcheck: {interval: 1s}}
+  redis: {healthcheck: {interval: %s}}
   respproxy: {image: %s, ports: !reset [], healthcheck: {interval: 1s}}
   minio: {ports: !override ["127.0.0.1::9000"], healthcheck: {interval: 1s, start_period: 1s}}
   juicefs: {ports: !reset [], environment: {SKIP_BACKUP_META_CHECK: "true"}}
   juicemount-manager: {image: %s, ports: !override ["127.0.0.1::8080"]}
   juicefarm: {profiles: [lab-off]}
-""" % (self.subnet, image("respproxy"), image("manager")))
+""" % (self.subnet, redis, image("respproxy"), image("manager")))
         p = sh("bash", str(server / "scripts/juicemount-setup.sh"), "--yes", "--dir", str(self.root), "--project", self.name, "--source", str(server),
                "--images-env", str(images), "--override", str(o), "--host", "127.0.0.1", *args, check=False)
         text = p.stderr.decode()
