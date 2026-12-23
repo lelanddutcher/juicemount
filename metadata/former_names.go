@@ -196,12 +196,12 @@ func (rc *RedisClient) rereadAbove(ctx context.Context, d *Entry) {
 }
 
 // readDirNow is requeueDir for a folder that a request waits for.
-func (rc *RedisClient) readDirNow(inode uint64) {
+func (rc *RedisClient) readDirNow(inode uint64) bool {
 	if fn := rc.keyspaceUrgent.Load(); fn != nil && inode != 0 && !syntheticInode(inode) {
 		(*fn)(inode)
-		return
+		return true
 	}
-	rc.requeueDir(inode)
+	return rc.requeueDir(inode)
 }
 
 // ChildInodes asks Redis which inodes the names in folder dir have now; 0 for
@@ -390,13 +390,14 @@ func (rc *RedisClient) followMovedFolders(folders []movedAway) {
 	}
 }
 
-// RereadFolder has the live push session read the folder name from Redis, now.
-func (rc *RedisClient) RereadFolder(name string) {
+// RereadFolder has the live push session read the folder name from Redis, now. It
+// does not wait, and reports false when there is no session or no such folder.
+func (rc *RedisClient) RereadFolder(name string) bool {
 	if name == "." || name == "" {
-		rc.readDirNow(1)
-	} else if e := rc.store.LookupByPath(name); e != nil && e.IsDir {
-		rc.readDirNow(e.Inode)
+		return rc.readDirNow(1)
 	}
+	e := rc.store.LookupByPath(name)
+	return e != nil && e.IsDir && rc.readDirNow(e.Inode)
 }
 
 // movedElsewhere takes the folders out of candidates that left the folder dir

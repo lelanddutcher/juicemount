@@ -715,6 +715,9 @@ func (h *JuiceMountHandler) warmSidecar(name, fusePath string) bool {
 		// warming must not (above): open the mount file under the warm gate.
 		f, err, opened := openFileWithTimeout(metrics.FUSESrcSidecarWarm, fusePath, os.O_RDONLY, 0, warmOpTimeout())
 		if !opened || err != nil {
+			if opened && os.IsNotExist(err) {
+				h.dropGhostSidecar(name)
+			}
 			return false
 		}
 		fl = ownedFileLease(f)
@@ -725,6 +728,9 @@ func (h *JuiceMountHandler) warmSidecar(name, fusePath string) bool {
 		}
 		l, err, ok := readHandleOpenWithTimeout(h.reads, readRefOf(h.sidecarInode(name), name), warmOpTimeout())
 		if !ok || err != nil {
+			if ok && errors.Is(err, os.ErrNotExist) {
+				h.dropGhostSidecar(name)
+			}
 			return false
 		}
 		fl = l
