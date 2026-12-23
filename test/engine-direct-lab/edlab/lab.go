@@ -334,6 +334,15 @@ func (l *lab) cleanSlate() {
 	must(os.MkdirAll(filepath.Join(mate, l.dir), 0o755), "run folder")
 }
 
+// keptSlate is cleanSlate without the wipe: the server's state stays.
+func (l *lab) keptSlate() {
+	l.link(true)
+	unmountVol()
+	cleanProcesses()
+	_ = os.RemoveAll("/var/jfsCache")
+	mountMate()
+}
+
 func mountMate() {
 	if _, err := os.Stat(mate + "/.config"); err == nil {
 		return

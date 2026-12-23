@@ -285,6 +285,10 @@ func caseCrash(l *lab, r *result) {
 		for ; time.Now().Before(end.Add(-5*time.Second)) && err == nil; n++ {
 			fill(buf, 777, n)
 			err = l.rec.do("render: write", func() error { _, err := f.WriteAt(buf, int64(n)*mib); return err })
+			// Apple's client sends a full block at once; the Linux client keeps
+			// it up to 30 s. Start the block's way to the server now, without
+			// waiting for it and without a COMMIT.
+			_ = unix.SyncFileRange(int(f.Fd()), int64(n)*mib, mib, unix.SYNC_FILE_RANGE_WRITE)
 			rendered.Add(mib)
 			time.Sleep(200 * time.Millisecond)
 		}

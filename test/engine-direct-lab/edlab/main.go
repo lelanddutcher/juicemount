@@ -66,25 +66,29 @@ type options struct {
 	settle       time.Duration
 	then         string
 	env          []string // added to the server's environment
+	journal      string   // powerwrite, powercheck: the journal of calls
+	cutNS        int64    // powercheck: the moment of the mark (UnixNano)
 }
 
 type caseFunc func(*lab, *result)
 
 var cases = map[string]caseFunc{
-	"rewrite":   caseRewrite,
-	"kill":      caseKill,
-	"busy":      caseBusy,
-	"flags":     caseFlags,
-	"pins":      casePins,
-	"replace":   caseReplace,
-	"rename":    caseRename,
-	"spool":     caseSpool,
-	"freeze":    caseFreeze,
-	"linkdown":  caseLinkDown,
-	"restart":   caseRestart,
-	"crash":     caseCrash,
-	"crashdone": caseCrashDone,
-	"speed":     caseSpeed,
+	"rewrite":    caseRewrite,
+	"kill":       caseKill,
+	"busy":       caseBusy,
+	"flags":      caseFlags,
+	"pins":       casePins,
+	"replace":    caseReplace,
+	"rename":     caseRename,
+	"spool":      caseSpool,
+	"freeze":     caseFreeze,
+	"linkdown":   caseLinkDown,
+	"restart":    caseRestart,
+	"crash":      caseCrash,
+	"crashdone":  caseCrashDone,
+	"speed":      caseSpeed,
+	"powerwrite": casePowerWrite,
+	"powercheck": casePowerCheck,
 }
 
 func main() {
@@ -146,6 +150,8 @@ func runCase(args []string) int {
 	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read")
 	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait")
+	fs.StringVar(&o.journal, "journal", "", "powerwrite, powercheck: the journal of calls, outside the server's state")
+	fs.Int64Var(&o.cutNS, "cut", 0, "powercheck: the moment of the cut, in ns since 1970")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
 		o.env = append(o.env, v)
 		return nil
@@ -164,7 +170,11 @@ func runCase(args []string) int {
 	r := &result{Case: *name, Arm: o.arm, Profile: o.profile, Run: o.run, Long: o.long, Broken: o.broken, Numbers: map[string]any{}}
 	start := time.Now()
 	l := newLab(o, *name)
-	l.cleanSlate()
+	if *name == "powercheck" {
+		l.keptSlate() // the state is what the cut left
+	} else {
+		l.cleanSlate()
+	}
 	func() {
 		defer func() {
 			if p := recover(); p != nil {

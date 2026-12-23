@@ -83,6 +83,24 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `freeze` | Stop the helper with SIGSTOP while reading, saving and listing. | No call takes longer than 90 s. No accepted save is lost. |
 | `linkdown` | Drop every packet for 60 s during the same work. | The same. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
+| `crash` | `kill -9` the server itself (`jm5`) every 30 s, and start it again 2 s later, during a copy of 40 files, 40 project saves in four ways of real programs, and a render that writes one file the whole time. The kernel's mount stays. `-long`: 10 minutes, 200 files up to 1 GiB, 100 saves. `-again`: the same work without a kill, to compare. | 0 application errors, every file with the right bytes in its folder and on the server, no conflict copy, nothing set aside, the volume back within 10 s each time. |
+| `crashdone` | Four copies of 100 MiB, a new folder and a rename end. Two seconds later the server is killed. `-again`: the mount goes too, as after a start of the machine. | All four are in their folders with the right bytes, and on the server. Nothing is set aside. |
+| `speed` | Five rounds: 300 small files, 50 saves, one file of 1 GiB. | It measures; compare two builds with `ED_BIN`. |
+
+`crash`, `crashdone` and `speed` are not part of `run.sh all`.
+
+`run.sh power [ROUNDS]` is the power cut. The server's state is on a disk
+that logs every write (the kernel's `dm-log-writes`). Three writers copy,
+save, rename, delete and set dates and modes, and note in a journal outside
+that disk when each call began and returned. At a moment of chance the log
+gets a mark. `powercut` then builds the disk as a cut at the mark leaves it:
+with every write up to the last flush before the mark and none after it. The
+server starts on that disk with another boot id, and `powercheck` looks for
+every call that had returned before the mark. A round passes when nothing
+that a program was told is missing or different, no file holds bytes that no
+program wrote under its name, and the files reach the server. It needs
+`sudo` without a password for `losetup`, `dmsetup`, `mkfs.ext4` and `mount`,
+and 10 GB of disk for a round. The disk is ext4; a Mac has APFS.
 
 90 s is how long the server lets a read wait for a lost backend
 (`pin.OfflineReadStallWindow`).
@@ -109,7 +127,7 @@ Flags after the arm change a case, for example
 |---|---|
 | `-seconds N` | The length of `kill`, `busy`, `freeze`, `linkdown`, or of the pause in `rewrite`. |
 | `-files N` | `kill`, `busy`: the saves go to N files in turn. |
-| `-again` | `busy`: at the end, stop the server and start it on the same state. |
+| `-again` | `busy`: at the end, stop the server and start it on the same state. `crash`: no kill. `crashdone`: take the mount away too. |
 | `-then LEVEL` | `restart`: start again at this level. With `-then fuse` on the direct arm, the saves that wait must survive the change of level. |
 | `-settle D` | `replace`: wait before the first read, to see if the new bytes come at all. |
 | `-spool-gb N` | `spool`: the write buffer. With `3` the file fits, and the case must pass. |
