@@ -410,31 +410,55 @@ func TestCompareCountsForOneStateOfTheFile(t *testing.T) {
 	}
 }
 
-// One comparison of a file runs at a time.
+// While a comparison runs, nothing else looks at the upload.
 func TestOneCompareAtATime(t *testing.T) {
 	_, spool, d, id := failedCloseFixture(t, "clip.mov", 8192)
+	admit, looks := d.onDrainAdmission, 0
+	d.SetOnDrainAdmission(func(p string) *namespaceOperation { looks++; return admit(p) })
+	d.noteHeld(id, func(h *heldCompletion) { h.comparing, h.due = true, time.Time{} })
+	d.finishHeldWork(d.nsRoute())
+	if looks != 0 {
+		t.Fatal("the upload was looked at")
+	}
+	d.noteHeld(id, func(h *heldCompletion) { h.comparing = false })
+	untilNothingHeld(t, spool, d)
+	if looks == 0 {
+		t.Fatal("precondition: a look asks for the name")
+	}
+}
+
+// A comparison that cannot read the server's copy is a failure: it is tried
+// again, later each time.
+func TestUnreadableServerCopyIsTriedAgain(t *testing.T) {
+	_, spool, d, id := failedCloseFixture(t, "clip.mov", 8192)
+	dest, away := filepath.Join(d.fuseRoot, "clip.mov"), filepath.Join(t.TempDir(), "away")
 	row, err := spool.Meta().Get(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dest := filepath.Join(d.fuseRoot, "clip.mov")
 	st, err := d.nsLstatUnix(d.nsRoute(), dest)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Rename(dest, away); err != nil {
+		t.Fatal(err)
+	}
 	d.heldMu.Lock()
-	h := *d.held[id]
+	before := *d.held[id]
 	d.heldMu.Unlock()
-	h.comparing = true
-	if _, decided, err := d.heldCopyIsWhole(d.nsRoute(), row, h, dest, &st); decided || err != nil {
+	if _, decided, err := d.heldCopyIsWhole(d.nsRoute(), row, before, dest, &st); decided || err != nil {
 		t.Fatalf("decided=%v %v, want come back", decided, err)
 	}
-	d.inFlight.Wait()
-	d.heldMu.Lock()
-	defer d.heldMu.Unlock()
-	if n := d.held[id].compares; n != 0 {
-		t.Fatalf("%d more comparisons ran", n)
+	untilTrue(t, "the failed comparison", func() bool {
+		d.heldMu.Lock()
+		defer d.heldMu.Unlock()
+		h := d.held[id]
+		return !h.comparing && h.tries == before.tries+1 && h.compares == 0
+	})
+	if err := os.Rename(away, dest); err != nil {
+		t.Fatal(err)
 	}
+	untilNothingHeld(t, spool, d)
 }
 
 // failedCloseFixture uploads name and lets the last close of it fail.
@@ -743,6 +767,37 @@ func TestSaveOverAHeldUploadWaits(t *testing.T) {
 	deliverAll(t, jfs, spool, d)
 	untilNothingHeld(t, spool, d)
 	requireVolume(t, root, "a.mov", body)
+}
+
+// A save that keeps asking for the name of a held upload does not push the last
+// step of that upload back.
+func TestBusyNameDoesNotDelayAHeldUpload(t *testing.T) {
+	_, spool, d, id := failedCloseFixture(t, "clip.mov", 8192)
+	short := d.backoffBase
+	d.backoffBase = time.Second
+	held := func() heldCompletion {
+		d.heldMu.Lock()
+		defer d.heldMu.Unlock()
+		return *d.held[id]
+	}
+	before, admit := held(), d.onDrainAdmission
+	d.SetOnDrainAdmission(func(string) *namespaceOperation { return nil })
+	for range 12 {
+		d.noteHeld(id, func(h *heldCompletion) { h.due = time.Time{} })
+		d.finishHeldWork(d.nsRoute())
+	}
+	if h := held(); h.tries != before.tries || h.cause != before.cause || time.Until(h.due) > time.Second {
+		t.Fatalf("after 12 busy answers: %d tries (before %d), due in %v, cause %v", h.tries, before.tries, time.Until(h.due), h.cause)
+	}
+	// Looks that do not show the file wait as long as their own number says.
+	d.noteHeld(id, func(h *heldCompletion) { h.tries = 12 })
+	d.retryCompletionLater(id, errServerCopyNotSeen)
+	if h := held(); h.looks != 1 || time.Until(h.due) > time.Second {
+		t.Fatalf("look %d, due in %v", h.looks, time.Until(h.due))
+	}
+	d.backoffBase = short
+	d.SetOnDrainAdmission(admit)
+	untilNothingHeld(t, spool, d)
 }
 
 // The drainer takes a failed write over only when no settle loop works on it.

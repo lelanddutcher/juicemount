@@ -187,15 +187,26 @@ func (d *Drainer) noteHeld(id int64, note func(*heldCompletion)) {
 	note(d.heldLocked(id))
 }
 
-// retryCompletionLater puts row on the list finishHeldWork works through.
+// retryCompletionLater puts row on the list finishHeldWork works through. Only
+// failures of the same kind make the wait longer: a save that waits for this
+// row must hear of its end within settleGrace. No cause means that nothing
+// failed: another operation had the name, or the copy is being compared. A save
+// that asks again and again must not push the row back.
 func (d *Drainer) retryCompletionLater(id int64, cause error) {
 	d.heldMu.Lock()
 	h := d.heldLocked(id)
-	h.tries++
-	if errors.Is(cause, errServerCopyNotSeen) {
+	attempts := 1
+	switch {
+	case cause == nil:
+		cause = h.cause
+	case errors.Is(cause, errServerCopyNotSeen):
 		h.looks++
+		attempts = h.looks
+	default:
+		h.tries++
+		attempts = h.tries
 	}
-	h.cause, h.due = cause, time.Now().Add(d.backoffDuration(h.tries))
+	h.cause, h.due = cause, time.Now().Add(d.backoffDuration(attempts))
 	delay := time.Until(h.due)
 	d.heldMu.Unlock()
 	d.scheduleDelayedWake(delay)
@@ -223,7 +234,7 @@ func (d *Drainer) finishHeldWork(rt drainRoute) (unsettled bool) {
 	due := make(map[int64]heldCompletion)
 	d.heldMu.Lock()
 	for id, h := range d.held {
-		if !time.Now().Before(h.due) {
+		if !h.comparing && !time.Now().Before(h.due) {
 			due[id] = *h
 		}
 	}
@@ -231,10 +242,9 @@ func (d *Drainer) finishHeldWork(rt drainRoute) (unsettled bool) {
 	for id, h := range due {
 		again, err := d.finishHeldCompletion(rt, id, h)
 		if again || err != nil {
-			if err == nil {
-				err = h.cause
+			if err != nil {
+				log.Printf("drainer: the last upload step of row %d will be tried again: %v", id, err)
 			}
-			log.Printf("drainer: the last upload step of row %d will be tried again: %v", id, err)
 			d.retryCompletionLater(id, err)
 			continue
 		}
@@ -246,7 +256,7 @@ func (d *Drainer) finishHeldWork(rt drainRoute) (unsettled bool) {
 }
 
 // finishHeldCompletion decides by the row's durable state. again asks for a
-// later try.
+// later try; without an error nothing failed (retryCompletionLater).
 func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion) (again bool, err error) {
 	meta := d.spool.Meta()
 	row, err := meta.Get(id)
@@ -299,7 +309,7 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 	if proven && (h.unproved || row.LastError == metadata.HeldCopyUnproved) {
 		var decided bool
 		if proven, decided, err = d.heldCopyIsWhole(rt, row, h, dest, &st); err != nil || !decided {
-			return true, errors.Join(errHeldCopyUnread, err)
+			return true, err
 		}
 		different = !proven
 	}
@@ -365,7 +375,7 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 	return false, nil
 }
 
-var errHeldCopyUnread = errors.New("the server's copy is compared with this Mac's copy")
+var errHeldCopyUnread = errors.New("the server's copy could not be compared with this Mac's copy")
 
 // heldCopyIsWhole reports whether the server's copy has the bytes of the local
 // one. Reading it can take long, so that happens beside the dispatcher and
@@ -379,8 +389,6 @@ func (d *Drainer) heldCopyIsWhole(rt drainRoute, row *metadata.SpoolRow, h heldC
 		return false, false, err
 	}
 	switch {
-	case h.comparing:
-		return false, false, nil
 	case h.own.covers(st):
 		return h.own.why == "", true, nil
 	case h.compares >= ownBytesProofLimit:
@@ -410,6 +418,8 @@ func (d *Drainer) heldCopyIsWhole(rt drainRoute, row *metadata.SpoolRow, h heldC
 		})
 		if admitted && err == nil {
 			d.wakeNonBlocking()
+		} else {
+			d.retryCompletionLater(row.ID, errors.Join(errHeldCopyUnread, err))
 		}
 	}()
 	return false, false, nil
