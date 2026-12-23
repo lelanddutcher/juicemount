@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 )
 
 // ---------------------------------------------------------------------------
@@ -71,7 +73,7 @@ func waitForSpoolIdle(t *testing.T, timeout time.Duration) {
 	if endpoint == "" {
 		endpoint = "http://127.0.0.1:11050/spool"
 	}
-	client := &http.Client{Timeout: time.Second}
+	client := controlport.Client(time.Second)
 	deadline := time.Now().Add(timeout)
 	seen := false
 	var lastErr error
