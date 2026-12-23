@@ -31,9 +31,14 @@ func (v *View) HistoryGone(context.Context) ([]HistoryDir, error) { return nil, 
 func (v *View) HistoryFolder(context.Context, uint64, *HistoryRules) (*HistoryListing, error) {
 	return nil, errors.ErrUnsupported
 }
-func (v *View) HistoryVersions(context.Context, uint64, string, *HistoryRules) ([]Version, error) {
+func (v *View) HistoryVersions(context.Context, uint64, string, *HistoryRules) (*FileHistory, error) {
 	return nil, errors.ErrUnsupported
 }
+
+func (v *View) LostVersions(context.Context, HistoryRules, int, bool, func(*Entry) bool) (int, error) {
+	return 0, errors.ErrUnsupported
+}
+func (s *Selection) In(*Entry) bool { return false }
 
 func perform(context.Context, *Request, func(int)) *Reply {
 	return &Reply{Err: asError(errors.ErrUnsupported)}

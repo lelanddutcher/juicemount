@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,6 +40,13 @@ const (
 	// historyLockKey says that a Manager moves versions now. Of the logins that
 	// clients have, only the farm's and the Manager's may write such a key.
 	historyLockKey = "juicefarm:history:mover"
+	// historyMany versions are a reason to warn. Each one needs about 300 bytes
+	// in the metadata server, which holds the whole volume in memory: that is
+	// 150 MB, as much as half a million more files. It is about what 250 files
+	// make that are replaced 300 times on every day of the first week.
+	historyMany = 500000
+	// historyNoteDays: how long a page says that versions were lost.
+	historyNoteDays = 30
 )
 
 // historyLockTTL: how long the lock of a Manager that was killed stays.
@@ -63,14 +71,55 @@ type historyState struct {
 	Early    int                     `json:"early,omitempty"`    // versions the space limit removed
 	EarlyAt  int64                   `json:"early_at,omitempty"` // the last time it did
 	TrashOff int64                   `json:"trash_off,omitempty"`
-	// Missed is the last time without versions, because nobody took them out
-	// of the trash in time.
-	Missed *historyGap `json:"missed,omitempty"`
+	// What the last pass that came to its end left in the trash: the last
+	// contents of deleted files by their hour, and the oldest hour with
+	// something that it could not take.
+	TrashDays int            `json:"trash_days,omitempty"`
+	Waits     map[string]int `json:"waits,omitempty"`
+	LeftHour  string         `json:"left_hour,omitempty"`
+	// Off says when folders were switched off (unix ms).
+	Off map[uint64]int64 `json:"off,omitempty"`
+	// Away is where the history folder is now, when somebody moved it.
+	Away  string        `json:"away,omitempty"`
+	Notes []historyNote `json:"notes,omitempty"`
 }
 
-type historyGap struct {
-	From int64 `json:"from"`
-	To   int64 `json:"to"`
+// historyNote is a time from which versions are missing. Times are unix ms.
+type historyNote struct {
+	Kind string `json:"kind"`
+	At   int64  `json:"at"` // when it was noted
+	From int64  `json:"from,omitempty"`
+	To   int64  `json:"to,omitempty"`
+	N    int    `json:"n,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+const (
+	noteMissed  = "missed"  // nobody took the versions of From to To out of the trash in time
+	noteWaiting = "waiting" // up to N last contents of deleted files left with the trash
+	noteEmptied = "emptied" // N versions went because the trash was emptied without the history
+	noteOff     = "off"     // the folder Name was switched off
+)
+
+func (st *historyState) noteLocked(n historyNote) {
+	st.Notes = append(st.Notes, n)
+	if len(st.Notes) > 10 {
+		st.Notes = st.Notes[len(st.Notes)-10:]
+	}
+}
+
+// safeUntil: when the trash lets go of the first version that no pass has
+// taken, if none comes from now on.
+func (st *historyState) safeUntil() time.Time {
+	hour := voltrash.TrashHour(time.UnixMilli(st.Good))
+	if st.LeftHour != "" {
+		hour = min(hour, st.LeftHour)
+	}
+	for h := range st.Waits {
+		hour = min(hour, h)
+	}
+	at, _ := voltrash.TrashLeaves(hour, st.TrashDays)
+	return at
 }
 
 type historyKeeper struct {
@@ -237,10 +286,10 @@ func (h *historyKeeper) pass(ctx context.Context, how voltrash.HistoryRequest) e
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	end := h.now()
-	h.st.Ended, h.st.Error, h.st.Code = end.UnixMilli(), "", ""
+	h.st.Ended, h.st.Error, h.st.Code, h.st.Away = end.UnixMilli(), "", "", ""
 	var err error
 	if reply.Err != nil {
-		h.st.Error, h.st.Code = trashMessage(reply.Err), reply.Err.Code
+		h.st.Error, h.st.Code, h.st.Away = trashMessage(reply.Err), reply.Err.Code, reply.Err.Where
 		err = reply.Err
 		log.Printf("manager: the version history: %s", h.st.Error)
 	}
@@ -268,15 +317,32 @@ func (h *historyKeeper) takeInLocked(r *voltrash.HistoryReport, thinned bool, fa
 		st.Early += r.OverSpace
 		st.EarlyAt = end.UnixMilli()
 	}
-	if took := end.Sub(start); r.Moved > 0 || r.Thinned > 0 || r.OverSpace > 0 || r.Failed > 0 || took > 10*time.Second {
-		log.Printf("manager: version history: %d kept, %d left by age, %d for space, %d failed, %.1f s %s", r.Moved, r.Thinned, r.OverSpace, r.Failed, took.Seconds(), r.Error)
+	if took := end.Sub(start); r.Moved > 0 || r.Thinned > 0 || r.Gone > 0 || r.OverSpace > 0 || r.Failed > 0 || took > 10*time.Second {
+		log.Printf("manager: version history: %d kept, %d left by age, %d because their file is gone, %d for space, %d failed, %.1f s %s", r.Moved, r.Thinned, r.Gone, r.OverSpace, r.Failed, took.Seconds(), r.Error)
 	}
 	if thinned {
 		st.Thinned = end.UnixMilli()
 		h.wantThin = false
 	}
 	if len(st.Rules.Folders) > 0 {
-		good := time.UnixMilli(st.Good)
+		// The trash lets go of whole hours, those that started before this.
+		left := start.Add(-time.Duration(r.TrashDays) * 24 * time.Hour)
+		expired := func(hour string) bool { at, ok := voltrash.TrashLeaves(hour, r.TrashDays); return ok && at.Before(start) }
+		if failed == nil {
+			lost, from := -r.Late, ""
+			for hour, n := range st.Waits {
+				if expired(hour) {
+					lost += n
+					if from == "" || hour < from {
+						from = hour
+					}
+				}
+			}
+			if lost > 0 {
+				at, _ := voltrash.TrashLeaves(from, 0)
+				st.noteLocked(historyNote{Kind: noteWaiting, At: start.UnixMilli(), From: at.UnixMilli(), To: left.UnixMilli(), N: lost})
+			}
+		}
 		switch {
 		case failed != nil && failed.Code == voltrash.CodeTrashOff:
 			if st.TrashOff == 0 {
@@ -284,15 +350,27 @@ func (h *historyKeeper) takeInLocked(r *voltrash.HistoryReport, thinned bool, fa
 			}
 		case failed != nil || r.Failed > 0:
 		default:
+			from := voltrash.TrashHour(time.UnixMilli(st.Good))
+			if st.LeftHour != "" {
+				from = min(from, st.LeftHour)
+			}
 			if st.TrashOff != 0 {
-				st.Missed = &historyGap{From: st.TrashOff, To: start.UnixMilli()}
-			} else if left := start.Add(-time.Duration(r.TrashDays) * 24 * time.Hour); st.Good != 0 && good.Before(left) {
-				st.Missed = &historyGap{From: st.Good, To: left.UnixMilli()}
+				st.noteLocked(historyNote{Kind: noteMissed, At: start.UnixMilli(), From: st.TrashOff, To: start.UnixMilli()})
+			} else if st.Good != 0 && expired(from) {
+				at, _ := voltrash.TrashLeaves(from, 0)
+				if from == voltrash.TrashHour(time.UnixMilli(st.Good)) {
+					at = time.UnixMilli(st.Good)
+				}
+				st.noteLocked(historyNote{Kind: noteMissed, At: start.UnixMilli(), From: at.UnixMilli(), To: max(left.UnixMilli(), at.UnixMilli())})
 			}
 			st.TrashOff = 0
 			st.Good = start.UnixMilli()
 		}
+		if failed == nil {
+			st.TrashDays, st.Waits, st.LeftHour = r.TrashDays, r.WaitHours, r.LeftHour
+		}
 	}
+	r.WaitHours = nil
 	r.Usage = nil
 	st.Report = r
 }
@@ -387,8 +465,10 @@ func holdHistoryLock(ctx context.Context, metaURL string, lost func()) (release 
 }
 
 // beforeTrashChange takes the versions out of the trash before the user
-// empties it or shortens its time. An error means: do not go on.
-func (h *historyKeeper) beforeTrashChange(ctx context.Context, how voltrash.HistoryRequest) error {
+// empties it or shortens its time. An error means: do not go on. It is a
+// *historyRefusal, which the page offers to overrule. going reports what
+// leaves the trash.
+func (h *historyKeeper) beforeTrashChange(ctx context.Context, how voltrash.HistoryRequest, going func(*voltrash.Entry) bool) error {
 	if h == nil {
 		return nil
 	}
@@ -416,12 +496,106 @@ func (h *historyKeeper) beforeTrashChange(ctx context.Context, how voltrash.Hist
 			err = fmt.Errorf("%d versions could not be moved: %s", failed, why)
 		}
 		if err != nil {
-			return fmt.Errorf("Nothing was changed, because the version history could not take its versions out of the trash first: %w", err)
+			return &historyRefusal{err: err, versions: h.wouldLose(ctx, going)}
 		}
 		if !more {
 			return nil
 		}
 	}
+}
+
+// wouldLose counts what a change of the trash would lose now; -1 when that is
+// not known.
+func (h *historyKeeper) wouldLose(ctx context.Context, going func(*voltrash.Entry) bool) int {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	n, err := h.lost(ctx, false, going)
+	if err != nil {
+		log.Printf("manager: version history: the versions in the trash could not be counted: %v", err)
+		return -1
+	}
+	return n
+}
+
+// historyRefusal: the trash was not changed, because the history could not take
+// its versions first. versions is how many would be lost, -1 when nobody knows.
+type historyRefusal struct {
+	err      error
+	versions int
+}
+
+func (e *historyRefusal) Unwrap() error { return e.err }
+
+func (e *historyRefusal) Error() string {
+	return fmt.Sprintf("Nothing was changed, because the version history could not take its versions out of the trash first: %s "+
+		"You can go on without the history. Then %s.", strings.TrimSuffix(e.err.Error(), ".")+".", e.lost())
+}
+
+func (e *historyRefusal) lost() string {
+	switch e.versions {
+	case -1:
+		return "the versions that are still in the trash are lost; their number could not be read"
+	case 0:
+		return "no version is lost"
+	case 1:
+		return "1 version is lost"
+	}
+	return fmt.Sprintf("%d versions are lost", e.versions)
+}
+
+// lost counts the versions among the entries of the trash that go reports.
+// With taken they are those that a pass leaves there.
+func (h *historyKeeper) lost(ctx context.Context, taken bool, going func(*voltrash.Entry) bool) (int, error) {
+	v, err := h.trash.reader()
+	if err != nil {
+		return 0, err
+	}
+	rules, _ := h.rules()
+	h.mu.Lock()
+	unread, days := h.unread != "", h.st.TrashDays
+	h.mu.Unlock()
+	if days == 0 {
+		days = 7 // no pass has told it yet
+	}
+	if unread { // it can be any folder
+		top, err := v.HistoryTop(ctx)
+		if err != nil {
+			return 0, err
+		}
+		for _, d := range top {
+			rules.Folders = append(rules.Folders, d.Ino)
+		}
+	}
+	if len(rules.Folders) == 0 {
+		return 0, nil
+	}
+	return v.LostVersions(ctx, rules, days, taken, going)
+}
+
+// emptied notes that the user went on without the history: n versions leave
+// with those hours of the trash that gone reports.
+func (h *historyKeeper) emptied(n int, gone func(hour string) bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if n != 0 {
+		h.st.noteLocked(historyNote{Kind: noteEmptied, At: h.now().UnixMilli(), N: n})
+	}
+	h.st.Waits = maps.Clone(h.st.Waits)
+	maps.DeleteFunc(h.st.Waits, func(hour string, _ int) bool { return gone(hour) })
+	if gone(h.st.LeftHour) {
+		h.st.LeftHour = ""
+	}
+	h.saveLocked()
+}
+
+// removed: the user let n versions of a file go.
+func (h *historyKeeper) removed(n int, bytes int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	u := &h.st.Usage
+	u.Versions, u.Bytes = max(0, u.Versions-int64(n)), max(0, u.Bytes-bytes)
+	h.wantThin = true // that counts again
+	h.saveLocked()
 }
 
 // change replaces the settings.
@@ -436,7 +610,27 @@ func (h *historyKeeper) change(rules voltrash.HistoryRules, names map[uint64]str
 	}
 	old := h.st
 	if len(old.Rules.Folders) == 0 && len(rules.Folders) > 0 {
-		h.st.Good, h.st.TrashOff, h.st.Missed = h.now().UnixMilli(), 0, nil
+		h.st.Good, h.st.TrashOff, h.st.Waits, h.st.LeftHour = h.now().UnixMilli(), 0, nil, ""
+	}
+	h.st.Notes, h.st.Off = slices.Clone(old.Notes), maps.Clone(old.Off)
+	if h.st.Off == nil {
+		h.st.Off = map[uint64]int64{}
+	}
+	now := h.now()
+	for _, n := range old.Rules.Folders {
+		if !slices.Contains(rules.Folders, n) {
+			h.st.Off[n] = now.UnixMilli()
+		}
+	}
+	// What is still in the trash comes to the history now. The rest is missing.
+	left := now.Add(-time.Duration(old.TrashDays) * 24 * time.Hour).UnixMilli()
+	for _, n := range rules.Folders {
+		if at, ok := h.st.Off[n]; ok {
+			delete(h.st.Off, n)
+			if at < left {
+				h.st.noteLocked(historyNote{Kind: noteOff, At: now.UnixMilli(), From: at, To: left, Name: names[n]})
+			}
+		}
 	}
 	h.st.Rules, h.st.Names = rules, names
 	if err := h.saveLocked(); err != nil {
@@ -458,6 +652,8 @@ type historyStatus struct {
 	Usage     voltrash.HistoryUsage   `json:"usage"`
 	Early     int                     `json:"early,omitempty"`
 	TrashDays int                     `json:"trash_days,omitempty"`
+	// Away is where the history folder is, when a click can put it back.
+	Away   string                  `json:"away,omitempty"`
 	Report    *voltrash.HistoryReport `json:"report,omitempty"`
 	Warnings  []SafetyWarning         `json:"warnings"`
 }
@@ -466,7 +662,7 @@ func (h *historyKeeper) status() historyStatus {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	st, now := &h.st, h.now()
-	s := historyStatus{Status: "off", FoldersOn: len(st.Rules.Folders), Running: h.running > 0, Usage: st.Usage, Early: st.Early, Report: st.Report, Warnings: []SafetyWarning{}}
+	s := historyStatus{Status: "off", FoldersOn: len(st.Rules.Folders), Running: h.running > 0, Usage: st.Usage, Early: st.Early, Away: st.Away, Report: st.Report, Warnings: []SafetyWarning{}}
 	if st.Report != nil {
 		s.TrashDays = st.Report.TrashDays
 	}
@@ -502,22 +698,45 @@ func (h *historyKeeper) status() historyStatus {
 		} else if r := st.Report; r != nil && r.Failed > 0 {
 			msg += fmt.Sprintf(" %d versions could not be moved: %s", r.Failed, r.Error)
 		}
-		if days := s.TrashDays; days > 0 {
-			ends := time.UnixMilli(st.Good).Add(time.Duration(days) * 24 * time.Hour)
-			msg += " Until " + ends.Local().Format("2006-01-02 15:04") + " nothing is lost: the old versions wait in the trash."
+		if days := st.TrashDays; days > 0 {
+			ends := st.safeUntil()
+			if ends.After(now) {
+				msg += " Until " + day(ends.UnixMilli()) + " nothing is lost: the old versions wait in the trash."
+			} else {
+				msg += " Since " + day(ends.UnixMilli()) + " versions can be lost: the trash lets go of them."
+			}
 			if ends.Sub(now) < time.Duration(days)*6*time.Hour {
 				level = safetyCritical
 			}
 		}
 		warn("history_late", level, msg)
 	}
-	if m := st.Missed; m != nil {
-		warn("history_missed", safetyWarn, "The versions of files that were replaced between "+day(m.From)+" and "+day(m.To)+" are not in the history: nobody took them out of the trash in time.")
+	for _, m := range st.Notes {
+		if now.Sub(time.UnixMilli(m.At)) > historyNoteDays*24*time.Hour {
+			continue
+		}
+		switch m.Kind {
+		case noteMissed:
+			warn("history_missed", safetyWarn, "The versions of files that were replaced between "+day(m.From)+" and "+day(m.To)+" are not in the history: nobody took them out of the trash in time.")
+		case noteWaiting:
+			warn("history_missed", safetyWarn, fmt.Sprintf("The last content of up to %d files that were deleted between %s and %s is lost, if nobody restored them: it waited in the trash, and the trash let go of it while no pass worked. Their older versions are still here.", m.N, day(m.From), day(m.To)))
+		case noteEmptied:
+			n := strconv.Itoa(m.N) + " versions"
+			if m.N < 0 {
+				n = "Versions (nobody could count them)"
+			}
+			warn("history_emptied", safetyInfo, n+" left with the trash on "+day(m.At)+", because it was changed without waiting for the history.")
+		case noteOff:
+			warn("history_was_off", safetyInfo, "The folder "+m.Name+" was switched off from "+day(m.From)+". Versions of files that were replaced or deleted from then until "+day(m.To)+" are not in the history.")
+		}
 	}
 	if st.Over {
-		warn("history_over", safetyWarn, "The version history is larger than its space limit, although each file has only its last version left. Raise the limit or switch a folder off.")
+		warn("history_over", safetyWarn, "The version history is larger than its space limit, although each file has only its last version left. Raise the limit, or open files that you do not need and remove their versions.")
 	} else if st.EarlyAt != 0 && now.Sub(time.UnixMilli(st.EarlyAt)) < 7*24*time.Hour {
 		warn("history_early", safetyInfo, fmt.Sprintf("The space limit of the version history removed versions before their time, the last ones on %s (%d since the start). They are in the trash for now.", day(st.EarlyAt), st.Early))
+	}
+	if n := st.Usage.Versions; n >= historyMany {
+		warn("history_many", safetyWarn, fmt.Sprintf("The version history holds %d versions. They need about %d MB of the metadata server's memory, and the server slows down when that runs out. Keep fewer kinds of files, or keep versions for a shorter time.", n, n*300/1000000))
 	}
 	if r := st.Report; r != nil && quiet <= historyLate && r.Failed > 0 {
 		warn("history_failed", safetyInfo, fmt.Sprintf("%d versions could not be moved in the last pass (%s). They are in the trash, and the next pass tries again.", r.Failed, r.Error))

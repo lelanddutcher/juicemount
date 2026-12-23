@@ -3,9 +3,10 @@
 package voltrash
 
 import (
-	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"strconv"
@@ -19,8 +20,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// historyBatch bounds how many versions one pass holds in memory and moves.
-// The oldest go first, because they leave the trash first.
+// historyBatch bounds how many versions one pass moves, and how many it holds
+// in memory. The oldest go first, because they leave the trash first.
 var historyBatch = 100000
 
 // historyFiles is how many files with history the clean-up reads at once.
@@ -30,12 +31,19 @@ const historyFiles = 100
 // the folder it belongs to, for the day that one is gone.
 const folderPathAttr = "user.jm.folder"
 
+// goneAttr is an attribute of the folder of one file's history: since when
+// nothing of the file is there (unix ms, the server's clock).
+const goneAttr = "user.jm.gone"
+
 // waiting is a file in the trash that can be a version. main is the name of
 // the file it belongs to: another one than its own for a "._" file.
 type waiting struct {
 	Entry
 	main string
+	live bool // that file is there now
 }
+
+func (w *waiting) side() bool { return w.main != w.Name }
 
 type historian struct {
 	*Mover
@@ -62,9 +70,7 @@ type place struct {
 // transaction and nothing else keeps a record, so a pass can end anywhere, and
 // two at the same time share the work.
 func (v *Mover) History(ctx context.Context, req *HistoryRequest) (*HistoryReport, error) {
-	h := &historian{Mover: v, stop: ctx, req: req, parent: map[uint64]uint64{}, names: map[uint64]string{},
-		listed: map[uint64]bool{}, places: map[uint64]place{}, dirs: map[string]uint64{},
-		rep: &HistoryReport{Skipped: map[string]int{}, Kinds: map[string]int{}, TrashDays: v.m.GetFormat().TrashDays}}
+	h := v.historian(ctx, req, v.m.GetFormat().TrashDays)
 	if err := h.root(); err != nil {
 		return h.rep, err
 	}
@@ -82,6 +88,12 @@ func (v *Mover) History(ctx context.Context, req *HistoryRequest) (*HistoryRepor
 		return h.rep, h.thin()
 	}
 	return h.rep, nil
+}
+
+func (v *Mover) historian(ctx context.Context, req *HistoryRequest, trashDays int) *historian {
+	return &historian{Mover: v, stop: ctx, req: req, parent: map[uint64]uint64{}, names: map[uint64]string{},
+		listed: map[uint64]bool{}, places: map[uint64]place{}, dirs: map[string]uint64{},
+		rep: &HistoryReport{Skipped: map[string]int{}, Kinds: map[string]int{}, TrashDays: trashDays}}
 }
 
 // worked tells the Manager that the pass goes on.
@@ -117,13 +129,13 @@ func (h *historian) root() error {
 			if err != nil {
 				return err
 			}
-			where := "It is at " + p + " now. Move it back."
+			where, live := "It is at "+p+" now. Move it back.", p
 			if state == FolderTrashed {
-				where = "It was deleted. Restore it in the Trash tab before the trash lets it go."
+				live, where = "", "It was deleted. Restore it in the Trash tab before the trash lets it go."
 			} else if state == FolderGone {
-				where = "Its folder is gone."
+				live, where = "", "Its folder is gone."
 			}
-			return &Error{Code: CodeMovedAway, Msg: "The folder of the version history is not at " + historypath.Dir + " any more. " + where, Where: p}
+			return &Error{Code: CodeMovedAway, Msg: "The folder of the version history is not at " + historypath.Dir + " any more. " + where, Where: live}
 		}
 	}
 	if !ok {
@@ -211,18 +223,113 @@ func (v *Mover) folder(ctx context.Context, dir uint64, name string, mode uint16
 	return 0, &Error{Code: CodeIO, Msg: "A folder of the version history could not be made."}
 }
 
+// errEnough ends the search of a pass that moved as much as it may.
+var errEnough = errors.New("enough")
+
 // take moves what is a version from the trash into the history.
 func (h *historian) take() error {
+	life := h.rep.TrashDays
+	if h.req.TrashDays > 0 {
+		life = h.req.TrashDays
+	}
+	now := h.Now()
+	// The last content of a deleted file stays, so that the Trash tab can
+	// bring the file or its folder back. last has the newest one of each name.
+	type key struct {
+		folder uint64
+		name   string
+	}
+	last := map[key]waiting{}
+	stay := func(w *waiting) {
+		if !w.side() {
+			h.rep.Waiting++
+			h.rep.WaitHours[w.ID.Hour]++
+		}
+	}
+	h.rep.WaitHours = map[string]int{}
+	var sides []waiting
+	err := h.candidates(func(part []waiting) error {
+		for _, w := range part {
+			if !w.live && !h.req.TakeWaiting && !leavesSoon(w.ID.Hour, life, now) {
+				k := key{w.Folder, w.Name}
+				old, ok := last[k]
+				switch {
+				case ok && old.ID == w.ID:
+					continue // a scan may return an entry twice
+				case !ok && len(last) >= historyBatch:
+					stay(&w)
+					continue
+				case !ok:
+					last[k] = w
+					continue
+				case !w.Deleted.Before(old.Deleted):
+					last[k], w = w, old
+				}
+			}
+			switch {
+			case !w.side() && h.rep.Moved >= historyBatch:
+				h.rep.More = true
+				h.left(w.ID.Hour)
+				return errEnough
+			case !w.side():
+				if err := h.keep(&w); err != nil {
+					return err
+				}
+			case len(sides) < historyBatch:
+				sides = append(sides, w)
+			default:
+				h.rep.More = true
+			}
+		}
+		return nil
+	})
+	if err != nil && err != errEnough {
+		return err
+	}
+	for _, w := range last {
+		stay(&w)
+	}
+	// The "._" files at the end: they only go where a version is.
+	for i := range sides {
+		if err := h.keep(&sides[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// left notes a version that this pass did not take although it wanted to.
+func (h *historian) left(hour string) {
+	if h.rep.LeftHour == "" || hour < h.rep.LeftHour {
+		h.rep.LeftHour = hour
+	}
+}
+
+// candidates calls fn for the files in the trash that are versions, in steps
+// and the oldest hours first, and counts what is not kept. fn may move them.
+func (h *historian) candidates(fn func([]waiting) error) error {
 	hs, err := h.hours(h.stop)
 	if err != nil {
 		return err
 	}
+	scan := func(hour hourDir, fn func([]Entry) error) error {
+		since := time.Now()
+		return h.scanHour(h.stop, hour, "*", func(es []Entry) error {
+			if err := h.realNames(h.stop, es); err != nil {
+				return err
+			}
+			if err := fn(es); err != nil {
+				return err
+			}
+			err := h.rest(since)
+			since = time.Now()
+			return err
+		})
+	}
 	// The folders in the trash first: a file's place is looked up through them.
-	var found []waiting
 	other := map[uint64]map[string]int{} // folder -> kind -> files of a kind that is not kept
 	for _, hour := range hs {
-		since := time.Now()
-		err := h.scanHour(h.stop, hour, "*", func(es []Entry) error {
+		err := scan(hour, func(es []Entry) error {
 			for i := range es {
 				e := &es[i]
 				switch {
@@ -230,102 +337,108 @@ func (h *historian) take() error {
 				case e.Kind == KindFolder:
 					h.parent[e.Ino], h.names[e.Ino] = e.Folder, e.Name
 				case e.Kind == KindFile:
-					h.sort(e, &found, other)
+					if main, kind, ok := h.sort(e); ok && main == "" {
+						if other[e.Folder] == nil {
+							other[e.Folder] = map[string]int{}
+						}
+						other[e.Folder][kind]++
+					}
 				}
 			}
-			err := h.rest(since)
-			since = time.Now()
-			return err
+			return nil
 		})
 		if err != nil {
 			return err
 		}
 	}
-	// The oldest first. A scan may return an entry twice.
-	slices.SortFunc(found, func(a, b waiting) int {
-		return cmp.Or(cmp.Compare(a.ID.Hour, b.ID.Hour), cmp.Compare(a.ID.Leaf, b.ID.Leaf))
-	})
-	found = slices.CompactFunc(found, func(a, b waiting) bool { return a.ID == b.ID })
-
-	var folders []uint64
-	for f := range other {
-		folders = append(folders, f)
-	}
-	for i := range found {
-		folders = append(folders, found[i].Folder)
-	}
-	if err := h.locate(folders); err != nil {
+	if err := h.locate(slices.Collect(maps.Keys(other))); err != nil {
 		return err
 	}
 	for f, kinds := range other {
 		if h.places[f].skip == "" {
 			for k, n := range kinds {
+				if k == SkipHidden {
+					h.rep.Skipped[SkipHidden] += n
+					continue
+				}
 				h.rep.Kinds[k] += n
 				h.rep.Skipped[SkipKind] += n
 			}
 		}
 	}
-	found = slices.DeleteFunc(found, func(w waiting) bool {
+	for _, hour := range slices.Backward(hs) {
+		err := scan(hour, func(es []Entry) error {
+			var part []waiting
+			var folders []uint64
+			for i := range es {
+				if es[i].Folder == 0 || es[i].Kind != KindFile {
+					continue
+				}
+				if main, _, ok := h.sort(&es[i]); ok && main != "" {
+					part, folders = append(part, waiting{Entry: es[i], main: main}), append(folders, es[i].Folder)
+				}
+			}
+			part, err := h.choose(part, folders)
+			if err != nil {
+				return err
+			}
+			return fn(part)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// choose drops the files that are no versions because of their place, name,
+// size or links, and looks whether the others are there now.
+func (h *historian) choose(part []waiting, folders []uint64) ([]waiting, error) {
+	if len(part) == 0 {
+		return nil, nil
+	}
+	if err := h.locate(folders); err != nil {
+		return nil, err
+	}
+	part = slices.DeleteFunc(part, func(w waiting) bool {
 		skip := h.places[w.Folder].skip
 		if skip == "" && w.Cut {
 			skip = SkipName
 		}
-		if skip != "" && skip != SkipOff && w.main == w.Name {
+		if skip != "" && skip != SkipOff && !w.side() {
 			h.rep.Skipped[skip]++
 		}
 		return skip != ""
 	})
-	if len(found) > historyBatch {
-		found, h.rep.More = found[:historyBatch], true
-	}
-	if found, err = h.measure(found); err != nil {
-		return err
-	}
-	now := h.Now()
-	life := h.rep.TrashDays
-	if h.req.TrashDays > 0 {
-		life = h.req.TrashDays
-	}
-	// The last content of a deleted file stays, so that the Trash tab can
-	// bring the file or its folder back.
-	live, err := h.alive(found)
+	part, err := h.measure(part)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	type key struct {
-		folder uint64
-		name   string
-	}
-	last := map[key]int{}
-	for i := range found {
-		k := key{found[i].Folder, found[i].Name}
-		if j, ok := last[k]; !ok || !found[i].Deleted.Before(found[j].Deleted) {
-			last[k] = i
-		}
-	}
-	hold := func(i int) bool {
-		w := &found[i]
-		return !live[i] && last[key{w.Folder, w.Name}] == i && !h.req.TakeWaiting && !leavesSoon(w.ID.Hour, life, now)
-	}
-	// The files before the "._" files: those only go where a version is.
-	for _, side := range []bool{false, true} {
-		for i := range found {
-			w := &found[i]
-			if side != (w.main != w.Name) {
-				continue
-			}
-			if hold(i) {
-				if !side {
-					h.rep.Waiting++
-				}
-				continue
-			}
-			if err := h.keep(w); err != nil {
-				return err
+	return part, h.alive(part)
+}
+
+// LostVersions counts the versions that go when the entries of the trash that
+// go reports are removed. With taken they are only those that the mover leaves
+// in the trash: the last contents of deleted files.
+func (v *View) LostVersions(ctx context.Context, rules HistoryRules, trashDays int, taken bool, going func(*Entry) bool) (n int, err error) {
+	h := (&Mover{View: v, Now: time.Now}).historian(ctx, &HistoryRequest{Rules: rules}, trashDays)
+	now := time.Now()
+	err = h.candidates(func(part []waiting) error {
+		for i := range part {
+			w := &part[i]
+			if !w.side() && going(&w.Entry) && !(taken && (w.live || leavesSoon(w.ID.Hour, trashDays, now))) {
+				n++
 			}
 		}
-	}
-	return nil
+		return nil
+	})
+	return n, err
+}
+
+// In reports whether an entry is one of the set.
+func (s *Selection) In(e *Entry) bool {
+	_, ok := slices.BinarySearch(s.Marks, e.mark())
+	return ok
 }
 
 // leavesSoon: a quarter of the time in the trash is left, or less. JuiceFS
@@ -336,36 +449,37 @@ func leavesSoon(hour string, days int, now time.Time) bool {
 	return err != nil || t.Add(life).Sub(now) <= life/4
 }
 
-// sort looks at the name of a file in the trash.
-func (h *historian) sort(e *Entry, found *[]waiting, other map[uint64]map[string]int) {
+// sort looks at the name of a file in the trash. main is the name of the file
+// it belongs to, "" when its kind is not kept. ok is false for what is never a
+// version.
+func (h *historian) sort(e *Entry) (main, kind string, ok bool) {
 	name := e.Name
 	if isSidecar(name) {
 		name = name[2:]
 	}
-	kind, ok := kindOfName(name)
+	if e.nameless {
+		return "", SkipHidden, true
+	}
+	kind, ok = kindOfName(name)
 	if !ok {
-		return
+		return "", "", false
 	}
 	if e.Cut || h.req.Rules.keepsKind(kind) {
-		*found = append(*found, waiting{Entry: *e, main: name})
-		return
+		return name, kind, true
 	}
 	if name != e.Name {
-		return
+		return "", "", false
 	}
-	if kind == "" || len(kind) > 12 || !utf8.ValidString(kind) {
+	if kind == "" || len(kind) > 12 || kind == SkipHidden || !utf8.ValidString(kind) {
 		kind = "?"
 	}
-	if other[e.Folder] == nil {
-		other[e.Folder] = map[string]int{}
-	}
-	other[e.Folder][kind]++
+	return "", kind, true
 }
 
 // locate fills places for the given folders.
 func (h *historian) locate(folders []uint64) error {
 	slices.Sort(folders)
-	folders = slices.Compact(folders)
+	folders = slices.DeleteFunc(slices.Compact(folders), func(f uint64) bool { _, ok := h.places[f]; return ok })
 	// First by number only, which needs no search: is the top-level folder
 	// switched on?
 	for {
@@ -403,9 +517,6 @@ func (h *historian) locate(folders []uint64) error {
 		}
 	}
 	for _, f := range folders {
-		if _, ok := h.places[f]; ok {
-			continue
-		}
 		pl, err := h.locateOne(f)
 		if err != nil {
 			return err
@@ -499,7 +610,7 @@ func (h *historian) measure(found []waiting) ([]waiting, error) {
 			}
 			if skip == "" {
 				out = append(out, w)
-			} else if w.main == w.Name {
+			} else if !w.side() {
 				h.rep.Skipped[skip]++
 			}
 		}
@@ -510,40 +621,35 @@ func (h *historian) measure(found []waiting) ([]waiting, error) {
 	return out, nil
 }
 
-// alive reports for each entry whether the file it belongs to is there now.
-func (h *historian) alive(found []waiting) ([]bool, error) {
-	out := make([]bool, 0, len(found))
-	for part := range slices.Chunk(found, scanStep) {
-		since := time.Now()
-		cmds, err := h.rdb.Pipelined(h.stop, func(p redis.Pipeliner) error {
-			for i := range part {
-				p.HExists(h.stop, dirKey(part[i].Folder), part[i].main)
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
+// alive fills waiting.live.
+func (h *historian) alive(found []waiting) error {
+	since := time.Now()
+	cmds, err := h.rdb.Pipelined(h.stop, func(p redis.Pipeliner) error {
+		for i := range found {
+			p.HExists(h.stop, dirKey(found[i].Folder), found[i].main)
 		}
-		for _, c := range cmds {
-			// JuiceFS deletes only empty folders, so a file in a deleted
-			// folder is not there.
-			out = append(out, c.(*redis.BoolCmd).Val())
-		}
-		if err := h.rest(since); err != nil {
-			return nil, err
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	return out, nil
+	for i, c := range cmds {
+		// JuiceFS deletes only empty folders, so a file in a deleted folder
+		// is not there.
+		found[i].live = c.(*redis.BoolCmd).Val()
+	}
+	return h.rest(since)
 }
 
 // keep moves one file into the history.
 func (h *historian) keep(w *waiting) error {
-	side := w.main != w.Name
+	side := w.side()
 	fail := func(err error) error {
 		if h.stop.Err() != nil {
 			return &Error{Code: CodeInterrupt, Msg: "The work was stopped before the end."}
 		}
 		e := asError(err)
+		h.left(w.ID.Hour)
 		if h.rep.Failed++; h.rep.Error == "" {
 			h.rep.Error = e.Msg
 		}
@@ -579,6 +685,9 @@ func (h *historian) keep(w *waiting) error {
 			default:
 				if !side {
 					h.rep.Moved++
+					if at, ok := TrashLeaves(w.ID.Hour, h.rep.TrashDays); ok && !w.live && at.Before(h.Now()) {
+						h.rep.Late++
+					}
 				}
 				h.rep.MovedBytes += w.Size
 				h.worked(1)
@@ -640,16 +749,6 @@ func (v *View) folderPath(ctx context.Context, at uint64) (string, error) {
 	return p, err
 }
 
-// kept reads the versions of one file from its folder in the history, newest
-// first, and its "._" files.
-func (v *View) kept(ctx context.Context, folder uint64, name string, dir uint64) ([]Version, []sidecar, error) {
-	all, err := v.keptAll(ctx, folder, []historyDir{{name, dir}})
-	if err != nil {
-		return nil, nil, err
-	}
-	return all[0].versions, all[0].sides, nil
-}
-
 // historyDir is the folder of one file's history, and what is in it.
 type historyDir struct {
 	name string // the file's name
@@ -661,7 +760,8 @@ type keptFile struct {
 	sides    []sidecar
 }
 
-// keptAll is kept for many files of one folder, with two questions to Redis.
+// keptAll reads the versions of files of one folder from their folders in the
+// history, and their "._" files, with two questions to Redis.
 func (v *View) keptAll(ctx context.Context, folder uint64, dirs []historyDir) ([]keptFile, error) {
 	lists, err := v.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
 		for _, d := range dirs {
@@ -701,22 +801,13 @@ func (v *View) keptAll(ctx context.Context, folder uint64, dirs []historyDir) ([
 		until, _ := parseVersionLeaf(bare)
 		saved, taken := time.Unix(a.Mtime, int64(a.Mtimensec)), time.Unix(a.Ctime, int64(a.Ctimensec))
 		if side {
-			f.sides = append(f.sides, sidecar{ino: inos[i], leaf: leaf, written: saved, until: until, taken: taken})
+			f.sides = append(f.sides, sidecar{ino: inos[i], home: dirs[items[i].file].ino, leaf: leaf, written: saved, until: until, taken: taken})
 			continue
 		}
 		f.versions = append(f.versions, Version{ID: VersionID{Folder: folder, Name: []byte(dirs[items[i].file].name), Leaf: []byte(leaf)}, Ino: inos[i],
-			Size: int64(a.Length), Saved: saved, Replaced: until, Taken: taken})
-	}
-	for i := range out {
-		sortVersions(out[i].versions)
+			Size: int64(a.Length), Saved: saved, Replaced: until, Taken: taken, home: dirs[items[i].file].ino})
 	}
 	return out, nil
-}
-
-func sortVersions(vs []Version) {
-	slices.SortFunc(vs, func(a, b Version) int {
-		return cmp.Or(b.Replaced.Compare(a.Replaced), cmp.Compare(b.Ino, a.Ino))
-	})
 }
 
 // each calls fn for the subfolders of dir.
@@ -745,10 +836,156 @@ type extra struct {
 	leaf  string
 	size  int64
 	taken time.Time
+	gone  bool // its file is gone
+	left  *int // the versions of its file
 }
 
-// thin lets go of the versions that the rules do not keep. They go to the
-// trash, like everything that is deleted.
+// family is a file with its former saves in the history.
+type family struct {
+	name string
+	dirs []historyDir
+}
+
+// drop lets one version or "._" file go to the trash, like everything that is
+// deleted.
+func (h *historian) drop(dir uint64, leaf string) error {
+	if h.stop.Err() != nil {
+		return &Error{Code: CodeInterrupt, Msg: "The work was stopped before the end."}
+	}
+	h.before()
+	if st := h.m.Unlink(h.ctx, meta.Ino(dir), leaf); st != 0 && st != syscall.ENOENT {
+		return opError(st)
+	}
+	h.worked(1)
+	return nil
+}
+
+// there returns which of the names are in a folder and no folders themselves.
+func (v *View) there(ctx context.Context, folder uint64, names []string) (map[string]uint64, error) {
+	out := map[string]uint64{}
+	for part := range slices.Chunk(names, scanStep) {
+		vals, err := v.rdb.HMGet(ctx, dirKey(folder), part...).Result()
+		if err != nil {
+			return nil, err
+		}
+		for i, val := range vals {
+			s, _ := val.(string)
+			if typ, ino, ok := parseDirent(s); ok && typ != meta.TypeDirectory {
+				out[part[i]] = ino
+			}
+		}
+	}
+	return out, nil
+}
+
+// families sorts the folders of files into files with their former saves.
+func (v *View) families(ctx context.Context, folder uint64, dirs []historyDir) ([]family, error) {
+	known := map[string]bool{}
+	var ask []string
+	for _, d := range dirs {
+		known[d.name] = true
+		for b, _ := backupOf(d.name); b != ""; b, _ = backupOf(b) {
+			ask = append(ask, b)
+		}
+	}
+	live, err := v.there(ctx, folder, ask)
+	if err != nil {
+		return nil, err
+	}
+	at := map[string]int{}
+	var out []family
+	for _, d := range dirs {
+		name := fileOf(d.name, func(n string) bool { return known[n] || live[n] != 0 })
+		i, ok := at[name]
+		if !ok {
+			i = len(out)
+			at[name], out = i, append(out, family{name: name})
+		}
+		out[i].dirs = append(out[i].dirs, d)
+	}
+	return out, nil
+}
+
+// savesOf are the names that a file and its former saves can have.
+func savesOf(name string) []string {
+	out := []string{name, name + "~", name + ".bak"}
+	if blendRe.MatchString(name + "1") {
+		for i := 1; i <= 32; i++ {
+			out = append(out, name+strconv.Itoa(i))
+		}
+	}
+	return out
+}
+
+// gone says since when nothing of a file is there; zero while something is.
+// The time is kept as an attribute, because no clock but the server's can be
+// trusted. A version that came after it is newer than that time: the file was
+// there again in between.
+func (h *historian) gone(f *family, live bool, vs []Version, now time.Time) (since time.Time, err error) {
+	marks, err := h.goneMarks(h.stop, f.dirs)
+	if err != nil {
+		return since, err
+	}
+	for i, t := range marks {
+		switch {
+		case t.IsZero():
+		case live || t.After(now):
+			h.before()
+			if st := h.m.RemoveXattr(h.ctx, meta.Ino(f.dirs[i].ino), goneAttr); st != 0 && st != meta.ENOATTR {
+				return since, opError(st)
+			}
+		case since.IsZero() || t.Before(since):
+			since = t
+		}
+	}
+	if live {
+		return time.Time{}, nil
+	}
+	if since.IsZero() {
+		since = now
+		h.before()
+		if st := h.m.SetXattr(h.ctx, meta.Ino(f.dirs[0].ino), goneAttr, []byte(strconv.FormatInt(now.UnixMilli(), 10)), 0); st != 0 && st != syscall.ENOENT {
+			return since, opError(st)
+		}
+		h.worked(1)
+	}
+	return newest(since, vs), nil
+}
+
+func newest(t time.Time, vs []Version) time.Time {
+	for i := range vs {
+		if vs[i].Taken.After(t) {
+			t = vs[i].Taken
+		}
+	}
+	return t
+}
+
+// goneMarks reads goneAttr; zero for a folder without it.
+func (v *View) goneMarks(ctx context.Context, dirs []historyDir) ([]time.Time, error) {
+	cmds, err := v.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for _, d := range dirs {
+			p.HGet(ctx, "x"+strconv.FormatUint(d.ino, 10), goneAttr)
+		}
+		return nil
+	})
+	if err != nil && err != redis.Nil {
+		return nil, err
+	}
+	out := make([]time.Time, len(dirs))
+	for i, c := range cmds {
+		val, err := c.(*redis.StringCmd).Result()
+		if err != nil && err != redis.Nil {
+			return nil, err
+		}
+		if ms, err := strconv.ParseInt(val, 10, 64); err == nil && ms > 0 {
+			out[i] = time.UnixMilli(ms)
+		}
+	}
+	return out, nil
+}
+
+// thin lets go of the versions that the rules do not keep.
 func (h *historian) thin() error {
 	use := &HistoryUsage{}
 	h.rep.Usage = use
@@ -757,49 +994,63 @@ func (h *historian) thin() error {
 	}
 	rules, now := &h.req.Rules, h.Now()
 	var extras []extra
-	drop := func(dir uint64, leaf string) error {
-		if h.stop.Err() != nil {
-			return &Error{Code: CodeInterrupt, Msg: "The work was stopped before the end."}
-		}
-		h.before()
-		if st := h.m.Unlink(h.ctx, meta.Ino(dir), leaf); st != 0 && st != syscall.ENOENT {
-			return opError(st)
-		}
-		h.worked(1)
-		return nil
-	}
 	// one is a file with its versions.
-	one := func(folder uint64, d historyDir, vs []Version, sides []sidecar) error {
-		used := map[int]bool{}
-		left := 0
-		for i, gone := range rules.thin(vs, now) {
-			if gone {
-				if err := drop(d.ino, string(vs[i].ID.Leaf)); err != nil {
+	one := func(folder uint64, f *family, live bool, kept []keptFile) error {
+		var vs []Version
+		for i := range kept {
+			vs = append(vs, kept[i].versions...)
+		}
+		sortVersions(vs)
+		since, err := h.gone(f, live, vs, now)
+		if err != nil {
+			return err
+		}
+		drops := rules.thin(vs, now)
+		expired := !live && rules.expired(since, now)
+		left := new(int)
+		need := map[uint64][]time.Time{} // folder -> when its versions were replaced
+		for i := range vs {
+			if expired || drops[i] {
+				if err := h.drop(vs[i].home, string(vs[i].ID.Leaf)); err != nil {
 					return err
 				}
-				h.rep.Thinned++
+				if expired {
+					h.rep.Gone++
+				} else {
+					h.rep.Thinned++
+				}
 				continue
 			}
-			used[sidecarOf(vs[i].Replaced, sides)] = true
+			need[vs[i].home] = append(need[vs[i].home], vs[i].Replaced)
 			use.Versions++
 			use.Bytes += vs[i].Size
-			if left++; left > 1 && rules.SpaceLimit > 0 {
-				extras = append(extras, extra{d.ino, string(vs[i].ID.Leaf), vs[i].Size, vs[i].Taken})
+			if *left++; rules.SpaceLimit > 0 && (*left > 1 || !live) {
+				extras = append(extras, extra{vs[i].home, string(vs[i].ID.Leaf), vs[i].Size, vs[i].Taken, !live, left})
 			}
 		}
-		for i, s := range sides {
-			// A new one can be here before its version.
-			if !used[i] && now.Sub(s.taken) > 24*time.Hour {
-				if err := drop(d.ino, s.leaf); err != nil {
+		if *left > 0 {
+			use.Files++
+		}
+		for k, d := range f.dirs {
+			used := map[int]bool{}
+			for _, t := range need[d.ino] {
+				used[sidecarOf(t, kept[k].sides)] = true
+			}
+			for i, s := range kept[k].sides {
+				// A new one can be here before its version.
+				if !used[i] && (expired || now.Sub(s.taken) > 24*time.Hour) {
+					if err := h.drop(d.ino, s.leaf); err != nil {
+						return err
+					}
+				}
+			}
+			if len(need[d.ino]) == 0 {
+				if err := h.tidy(folder, d.name); err != nil {
 					return err
 				}
 			}
 		}
-		if left > 0 {
-			use.Files++
-			return nil
-		}
-		return h.tidy(folder, d.name)
+		return nil
 	}
 	if err := h.dropStages(now); err != nil {
 		return err
@@ -811,33 +1062,56 @@ func (h *historian) thin() error {
 			return nil
 		}
 		seen[folder] = true
-		var files []historyDir
+		var dirs []historyDir
 		err = h.each(h.stop, folder, func(name string, dir uint64) error {
 			if !seen[dir] {
 				seen[dir] = true
-				files = append(files, historyDir{name, dir})
+				dirs = append(dirs, historyDir{name, dir})
 			}
 			return nil
 		})
 		if err != nil {
 			return err
 		}
+		if len(dirs) == 0 {
+			return h.forget(num, folder, now)
+		}
+		since := time.Now()
+		files, err := h.families(h.stop, number, dirs)
+		if err != nil {
+			return err
+		}
+		if err := h.rest(since); err != nil {
+			return err
+		}
 		for part := range slices.Chunk(files, historyFiles) {
 			since := time.Now()
-			all, err := h.keptAll(h.stop, number, part)
+			var dirs []historyDir
+			var names []string
+			for _, f := range part {
+				dirs, names = append(dirs, f.dirs...), append(names, savesOf(f.name)...)
+			}
+			live, err := h.there(h.stop, number, names)
+			if err != nil {
+				return err
+			}
+			all, err := h.keptAll(h.stop, number, dirs)
 			if err != nil {
 				return err
 			}
 			if err := h.rest(since); err != nil {
 				return err
 			}
-			for i, f := range all {
-				if err := one(folder, part[i], f.versions, f.sides); err != nil {
+			for i := range part {
+				n := len(part[i].dirs)
+				here := slices.ContainsFunc(savesOf(part[i].name), func(n string) bool { return live[n] != 0 })
+				if err := one(folder, &part[i], here, all[:n]); err != nil {
 					return err
 				}
+				all = all[n:]
 			}
 		}
-		return h.tidy(h.rep.Root, num)
+		return nil
 	})
 	if err != nil {
 		return err
@@ -845,17 +1119,28 @@ func (h *historian) thin() error {
 	if rules.SpaceLimit <= 0 || use.Bytes <= rules.SpaceLimit {
 		return nil
 	}
-	slices.SortFunc(extras, func(a, b extra) int { return a.taken.Compare(b.taken) })
+	slices.SortFunc(extras, func(a, b extra) int {
+		if a.gone != b.gone {
+			if a.gone {
+				return -1
+			}
+			return 1
+		}
+		return a.taken.Compare(b.taken)
+	})
 	for _, x := range extras {
 		if use.Bytes <= rules.SpaceLimit {
 			return nil
 		}
-		if err := drop(x.dir, x.leaf); err != nil {
+		if err := h.drop(x.dir, x.leaf); err != nil {
 			return err
 		}
 		h.rep.OverSpace++
 		use.Versions--
 		use.Bytes -= x.size
+		if *x.left--; *x.left == 0 {
+			use.Files--
+		}
 	}
 	h.rep.StillOver = use.Bytes > rules.SpaceLimit
 	return nil
@@ -877,10 +1162,12 @@ func (h *historian) dropStages(now time.Time) error {
 	return err
 }
 
-// tidy removes a folder of the history when it is empty, without the trash.
+// tidy moves the folder of one file's history to the trash when it is empty.
+// There it stands for the versions that went before it: a restore in the Trash
+// tab brings all of them back to the history.
 func (h *historian) tidy(dir uint64, name string) error {
 	h.before()
-	switch st := h.m.Rmdir(h.ctx, meta.Ino(dir), name, true); st {
+	switch st := h.m.Rmdir(h.ctx, meta.Ino(dir), name); st {
 	case 0, syscall.ENOENT, syscall.ENOTEMPTY:
 		return nil
 	default:
@@ -888,19 +1175,161 @@ func (h *historian) tidy(dir uint64, name string) error {
 	}
 }
 
+// forget removes the empty folder that stands for a folder of the volume. It
+// stays as long as the trash can hold something of it.
+func (h *historian) forget(num string, dir uint64, now time.Time) error {
+	as, err := h.attrs(h.stop, []uint64{dir})
+	if err != nil || as[0] == nil || now.Sub(time.Unix(as[0].Mtime, 0)) <= time.Duration(h.rep.TrashDays+1)*24*time.Hour {
+		return err
+	}
+	h.before()
+	switch st := h.m.Rmdir(h.ctx, meta.Ino(h.rep.Root), num, true); st {
+	case 0, syscall.ENOENT, syscall.ENOTEMPTY:
+		return nil
+	default:
+		return opError(st)
+	}
+}
+
+// RemoveVersions lets all versions of a file and of its former saves go to the
+// trash. What still waits there goes through the history first: the mover does
+// not take back what it once had. count is what the user saw.
+func (v *Mover) RemoveVersions(ctx context.Context, folder uint64, name string, count int, rules *HistoryRules) (*Removed, error) {
+	h := v.historian(ctx, &HistoryRequest{Rules: *rules}, 0)
+	done := &Removed{}
+	fam, err := v.family(ctx, folder, name, rules)
+	if err != nil {
+		return done, err
+	}
+	if len(fam.versions) != count {
+		return done, &Error{Code: CodeChanged, Msg: fmt.Sprintf("The file has %d versions now, not %d. Look at the list again.", len(fam.versions), count)}
+	}
+	if h.rep.Root, err = v.makeRoot(ctx); err != nil {
+		return done, err
+	}
+	p, _, err := v.Where(ctx, folder)
+	if err != nil {
+		return done, err
+	}
+	h.places[folder] = place{path: p}
+	for _, x := range fam.versions {
+		if x.ID.Hour == "" {
+			continue
+		}
+		e, err := v.Get(ctx, ID{x.ID.Hour, string(x.ID.Leaf)})
+		var gone *Error
+		if errors.As(err, &gone) {
+			continue // the mover took it meanwhile, or somebody restored it
+		} else if err != nil {
+			return done, err
+		}
+		e.Folder, e.Name = folder, string(x.ID.Name)
+		if err := h.keep(&waiting{Entry: e, main: e.Name}); err != nil {
+			return done, err
+		}
+		if h.rep.Failed > 0 {
+			return done, &Error{Code: CodeIO, Msg: h.rep.Error}
+		}
+	}
+	if fam, err = v.family(ctx, folder, name, rules); err != nil {
+		return done, err
+	}
+	home, ok, err := v.find(ctx, historypath.Dir+"/"+strconv.FormatUint(folder, 10))
+	if err != nil || !ok {
+		return done, err
+	}
+	for _, x := range fam.versions {
+		if x.home == 0 {
+			continue
+		}
+		if err := h.drop(x.home, string(x.ID.Leaf)); err != nil {
+			return done, err
+		}
+		done.Count++
+		done.Bytes += x.Size
+	}
+	for _, d := range fam.dirs {
+		for _, s := range fam.sides[d.name] {
+			if s.home != 0 {
+				if err := h.drop(s.home, s.leaf); err != nil {
+					return done, err
+				}
+			}
+		}
+		if err := h.tidy(home, d.name); err != nil {
+			return done, err
+		}
+	}
+	return done, nil
+}
+
+// HistoryBack puts the history folder back that somebody moved.
+func (v *Mover) HistoryBack(ctx context.Context, was uint64) error {
+	as, err := v.attrs(ctx, []uint64{was})
+	if err != nil {
+		return err
+	}
+	p, state, err := v.Where(ctx, was)
+	if err != nil {
+		return err
+	}
+	if state == FolderLive && p == historypath.Dir {
+		return nil
+	}
+	if was == 0 || as[0] == nil || state != FolderLive {
+		return &Error{Code: CodeGone, Msg: "The folder is not in the volume, so it cannot be moved back."}
+	}
+	up, _ := path.Split(historypath.Dir)
+	to, err := v.folder(ctx, rootIno, strings.Trim(up, "/"), 0)
+	if err != nil {
+		return err
+	}
+	exists, err := v.rename(ctx, uint64(as[0].Parent), path.Base(p), was, to, path.Base(historypath.Dir), 0)
+	if err == nil && exists {
+		err = &Error{Code: CodeChanged, Msg: "There is another folder at " + historypath.Dir + " now. Move or rename that one first."}
+	}
+	return err
+}
+
+// onlyInHistory counts the files that have versions, belong to one of the
+// folders and are not in it.
+func (v *View) onlyInHistory(ctx context.Context, folders []Entry) (n int) {
+	root, ok, err := v.find(ctx, historypath.Dir)
+	if err != nil || !ok {
+		return 0
+	}
+	for i := range folders {
+		_, home, ok, err := v.look(ctx, root, strconv.FormatUint(folders[i].Ino, 10))
+		if err != nil || !ok {
+			continue
+		}
+		names := map[string]bool{}
+		_ = v.each(ctx, home, func(name string, _ uint64) error { names[stemOf(name)] = true; return nil })
+		live, err := v.there(ctx, folders[i].Ino, slices.Collect(maps.Keys(names)))
+		if err == nil {
+			n += len(names) - len(live)
+		}
+	}
+	return n
+}
+
 // RestoreVersion puts a copy of a version beside its file, or in
 // RestoredVersionsDir when its folder is not in the volume. The copy shares
 // the data, so it costs no space until one of the two changes.
-func (v *Mover) RestoreVersion(ctx context.Context, id VersionID) (*Restored, error) {
+// The time in its name is that of zone.
+func (v *Mover) RestoreVersion(ctx context.Context, id VersionID, zone *time.Location) (*Restored, error) {
 	gone := &Error{Code: CodeGone, Msg: "This version is no longer there: the rules of the history or the trash let it go. Reload the list."}
-	name := string(id.Name)
-	ver, sides, err := v.version(ctx, id)
+	fam, err := v.family(ctx, id.Folder, string(id.Name), nil)
 	if err != nil {
 		return nil, err
 	}
+	ver := fam.version(id)
 	if ver == nil {
 		return nil, gone
 	}
+	// A former save comes back under the name of its file, so that its program
+	// opens it.
+	name, sides := fam.name, fam.sides[string(id.Name)]
 	r := &Restored{ID: id.String(), Renamed: true}
 	dir := id.Folder
 	p, state, err := v.Where(ctx, dir)
@@ -936,6 +1365,13 @@ func (v *Mover) RestoreVersion(ctx context.Context, id VersionID) (*Restored, er
 		if err == nil && !ok {
 			err = gone
 		}
+		if err == nil {
+			// The copy has a name of its own.
+			v.before()
+			if st := v.m.RemoveXattr(v.ctx, meta.Ino(made), historypath.FormerNameAttr); st != 0 && st != meta.ENOATTR {
+				err = opError(st)
+			}
+		}
 		for n := 1; err == nil && n < 100; n++ {
 			name := names(n)
 			if name == "" {
@@ -949,7 +1385,7 @@ func (v *Mover) RestoreVersion(ctx context.Context, id VersionID) (*Restored, er
 		v.m.Unlink(v.ctx, meta.Ino(stage), tmp, true)
 		return "", err
 	}
-	final, err := place(ver.Ino, func(n int) string { return versionName(name, ver.Saved, n) })
+	final, err := place(ver.Ino, func(n int) string { return versionName(name, ver.Saved.In(zone), n) })
 	if err != nil {
 		return nil, err
 	}
@@ -983,36 +1419,31 @@ func (v *Mover) clone(ctx context.Context, ino, dir uint64, name string) syscall
 	return v.m.Clone(v.ctx, meta.Ino(dir), meta.Ino(ino), meta.Ino(dir), name, meta.CLONE_MODE_PRESERVE_ATTR, 0, &count, &total)
 }
 
-// version finds one version and the "._" files that can belong to it. It is
-// nil when the version is not there.
-func (v *View) version(ctx context.Context, id VersionID) (*Version, []sidecar, error) {
-	name := string(id.Name)
-	vs, sides, err := v.versions(ctx, id.Folder, name)
-	if err != nil {
-		return nil, nil, err
-	}
-	for i := range vs {
-		if vs[i].ID.String() == id.String() {
-			return &vs[i], sides, nil
+// version finds one version, or nil.
+func (f *familyView) version(id VersionID) *Version {
+	for i := range f.versions {
+		x := &f.versions[i]
+		if x.ID.String() == id.String() {
+			return x
 		}
 		// The mover may have taken it since the list was read.
-		if id.Hour != "" && vs[i].ID.Hour == "" {
-			if p := strings.SplitN(string(id.Leaf), "-", 3); len(p) == 3 && p[1] == strconv.FormatUint(vs[i].Ino, 10) {
-				return &vs[i], sides, nil
+		if id.Hour != "" && x.ID.Hour == "" {
+			if p := strings.SplitN(string(id.Leaf), "-", 3); len(p) == 3 && p[1] == strconv.FormatUint(x.Ino, 10) {
+				return x
 			}
 		}
 	}
-	return nil, nil, nil
+	return nil
 }
 
 // versionName is "Cut (version 2026-12-23 14.05).prproj", with the time the
-// version was saved.
+// version was saved, in its own zone.
 func versionName(name string, saved time.Time, n int) string {
 	ext := path.Ext(name)
 	if ext == name || len(ext) > 32 {
 		ext = ""
 	}
-	add := " (version " + saved.Local().Format("2006-01-02 15.04")
+	add := " (version " + saved.Format("2006-01-02 15.04")
 	if n > 1 {
 		add += " " + strconv.Itoa(n)
 	}

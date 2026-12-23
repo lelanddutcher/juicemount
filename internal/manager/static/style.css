@@ -1077,7 +1077,9 @@ main {
 .history-pane button[type=button] { background: var(--bg-elev); color: var(--text); border: 1px solid var(--control-border); border-radius: 4px; padding: 0.3rem 0.8rem; font-weight: 600; cursor: pointer; }
 .history-pane button[type=button]:hover { border-color: var(--accent-strong); }
 .history-pane button[type=button]:disabled { opacity: 0.5; cursor: default; }
-#history-run { align-self: flex-start; }
+#history-run, #history-back { align-self: flex-start; }
+#history-back { margin-bottom: 0.5rem; }
+.history-remove { display: flex; justify-content: flex-end; padding: 0.75rem 0 0.25rem; }
 .history-browse .trash-row { grid-template-columns: minmax(0, 1fr) max-content; }
 .history-row-text { min-width: 0; overflow-wrap: anywhere; }
 .history-row-text small { display: block; color: var(--text-muted); }

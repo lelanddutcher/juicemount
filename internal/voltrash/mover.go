@@ -108,8 +108,10 @@ func opError(st syscall.Errno) error {
 	switch st {
 	case syscall.EROFS, syscall.EPERM, syscall.EACCES:
 		return &Error{Code: CodeDenied, Msg: "The server did not allow this change (" + st.Error() + ")."}
-	case syscall.EDQUOT, syscall.ENOSPC:
+	case syscall.EDQUOT:
 		return &Error{Code: CodeDenied, Msg: "The folder has a size limit and this does not fit in it."}
+	case syscall.ENOSPC:
+		return &Error{Code: CodeFull, Msg: "The volume has reached its own limit for space or for the number of files. Raise that limit, or make room: delete files and empty the trash."}
 	}
 	return &Error{Code: CodeIO, Msg: "The metadata server returned an error: " + st.Error()}
 }
@@ -321,6 +323,9 @@ func (v *Mover) Restore(ctx context.Context, id ID, stamp int64) (*Restored, err
 	if e.Kind != KindFolder {
 		v.sidecar(ctx, &e, dir, final)
 	}
+	if e.Kind == KindFolder {
+		r.InHistory = v.onlyInHistory(ctx, tree)
+	}
 	v.did(r.Items)
 	return r, nil
 }
@@ -387,6 +392,7 @@ func (v *Mover) RestoreFrom(ctx context.Context, folder uint64) (*Restored, erro
 			v.times(&tree[i])
 		}
 	}
+	r.InHistory = v.onlyInHistory(ctx, tree)
 	return r, nil
 }
 

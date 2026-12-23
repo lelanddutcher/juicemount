@@ -6,7 +6,9 @@ package manager
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -26,6 +28,8 @@ func (a *API) registerHistory(mux routeMux, prefix string) {
 	mux.HandleFunc(prefix+"/api/history/versions", a.auth(a.historyGet(a.handleHistoryVersions)))
 	mux.HandleFunc(prefix+"/api/history/run", a.auth(a.handleHistoryRun))
 	mux.HandleFunc(prefix+"/api/history/restore", a.auth(a.handleHistoryRestore))
+	mux.HandleFunc(prefix+"/api/history/remove", a.auth(a.handleHistoryRemove))
+	mux.HandleFunc(prefix+"/api/history/back", a.auth(a.handleHistoryBack))
 }
 
 type historyFolderJSON struct {
@@ -43,6 +47,8 @@ type historySettingsJSON struct {
 	AllDays    int   `json:"all_days"`
 	HourlyDays int   `json:"hourly_days"`
 	SpaceLimit int64 `json:"space_limit"`
+	// GoneDays -1 keeps the versions of files that are gone.
+	GoneDays int `json:"gone_days"`
 }
 
 type historyJSON struct {
@@ -50,11 +56,13 @@ type historyJSON struct {
 	Folders   []historyFolderJSON `json:"folders"`
 	Settings  historySettingsJSON `json:"settings"`
 	Defaults  historySettingsJSON `json:"defaults"`
+	// Zone is the server's time zone: the rules about hours and days use it.
+	Zone string `json:"zone"`
 	historyStatus
 }
 
 func settingsJSON(r voltrash.HistoryRules) historySettingsJSON {
-	s := historySettingsJSON{Folders: []string{}, Kinds: r.Kinds, MaxSize: r.MaxSize, AllDays: r.AllDays, HourlyDays: r.HourlyDays, SpaceLimit: r.SpaceLimit}
+	s := historySettingsJSON{Folders: []string{}, Kinds: r.Kinds, MaxSize: r.MaxSize, AllDays: r.AllDays, HourlyDays: r.HourlyDays, SpaceLimit: r.SpaceLimit, GoneDays: r.GoneDays}
 	for _, n := range r.Folders {
 		s.Folders = append(s.Folders, inoText(n))
 	}
@@ -139,11 +147,11 @@ func (a *API) handleHistory(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
-		log.Printf("manager: version history: on for %d folders, %d kinds up to %d bytes, all for %d days, hourly for %d, limit %d bytes",
-			len(next.Folders), len(next.Kinds), next.MaxSize, next.AllDays, next.HourlyDays, next.SpaceLimit)
+		log.Printf("manager: version history: on for %d folders, %d kinds up to %d bytes, all for %d days, hourly for %d, those of gone files for %d, limit %d bytes",
+			len(next.Folders), len(next.Kinds), next.MaxSize, next.AllDays, next.HourlyDays, next.GoneDays, next.SpaceLimit)
 		rules, names = next, nextNames
 	}
-	out := historyJSON{Available: true, Folders: []historyFolderJSON{}, Settings: settingsJSON(rules), Defaults: settingsJSON(voltrash.DefaultHistoryRules()), historyStatus: a.history.status()}
+	out := historyJSON{Available: true, Zone: time.Now().Format("MST, -07:00"), Folders: []historyFolderJSON{}, Settings: settingsJSON(rules), Defaults: settingsJSON(voltrash.DefaultHistoryRules()), historyStatus: a.history.status()}
 	for _, d := range top {
 		out.Folders = append(out.Folders, historyFolderJSON{Ino: inoText(d.Ino), Name: d.Name, On: slices.Contains(rules.Folders, d.Ino)})
 	}
@@ -160,7 +168,7 @@ func (a *API) handleHistory(w http.ResponseWriter, r *http.Request) {
 var kindRe = regexp.MustCompile(`^[a-z0-9_+-]{1,32}$`)
 
 func (in *historySettingsJSON) rules(old voltrash.HistoryRules, oldNames map[uint64]string, top []voltrash.HistoryDir) (voltrash.HistoryRules, map[uint64]string, error) {
-	out, names := voltrash.HistoryRules{Folders: []uint64{}, Kinds: []string{}, MaxSize: in.MaxSize, AllDays: in.AllDays, HourlyDays: in.HourlyDays, SpaceLimit: in.SpaceLimit}, map[uint64]string{}
+	out, names := voltrash.HistoryRules{Folders: []uint64{}, Kinds: []string{}, MaxSize: in.MaxSize, AllDays: in.AllDays, HourlyDays: in.HourlyDays, SpaceLimit: in.SpaceLimit, GoneDays: in.GoneDays}, map[uint64]string{}
 	bad := func(format string, args ...any) (voltrash.HistoryRules, map[uint64]string, error) {
 		return old, oldNames, fmt.Errorf(format, args...)
 	}
@@ -200,6 +208,8 @@ func (in *historySettingsJSON) rules(old voltrash.HistoryRules, oldNames map[uin
 		return bad("every version stays for 1 to 3650 days, or -1 for ever")
 	case out.HourlyDays < 0 || out.HourlyDays > 3650:
 		return bad("one version an hour stays for 0 to 3650 days")
+	case out.GoneDays != -1 && (out.GoneDays < 1 || out.GoneDays > 3650):
+		return bad("the versions of a file that is gone stay for 1 to 3650 days, or -1 for ever")
 	case out.SpaceLimit < 0:
 		return bad("the space limit is a number of bytes, 0 for none")
 	}
@@ -235,7 +245,9 @@ func (a *API) handleHistoryRun(w http.ResponseWriter, r *http.Request) {
 }
 
 type historyFileJSON struct {
-	Name     string `json:"name"`
+	Name string `json:"name"`
+	// Key is the name in its own bytes, which need not be text: base64url.
+	Key      string `json:"key"`
 	Live     bool   `json:"live"`
 	Size     int64  `json:"size,omitempty"`
 	SavedAt  int64  `json:"saved_at,omitempty"`
@@ -243,6 +255,18 @@ type historyFileJSON struct {
 	LastAt   int64  `json:"last_at,omitempty"`
 	Skip     string `json:"skip,omitempty"`
 	InPlace  bool   `json:"in_place,omitempty"`
+	// Beside are the former saves that are ordinary files beside it.
+	Beside []string `json:"beside,omitempty"`
+}
+
+func nameKey(name string) string { return base64.RawURLEncoding.EncodeToString([]byte(name)) }
+
+func parseNameKey(key string) (string, error) {
+	b, err := base64.RawURLEncoding.DecodeString(key)
+	if err != nil || len(b) == 0 || strings.ContainsAny(string(b), "/\x00") {
+		return "", fmt.Errorf("key must be the key of a file of the list")
+	}
+	return string(b), nil
 }
 
 type historyListJSON struct {
@@ -301,12 +325,15 @@ func (a *API) handleHistoryList(w http.ResponseWriter, r *http.Request, v *voltr
 	}
 	out.Path, out.State, out.Skip, out.Folders, out.Kinds, out.More = l.Path, l.State, l.Skip, dirs(l.Folders), l.Kinds, l.More
 	for _, f := range l.Files {
-		j := historyFileJSON{Name: f.Name, Live: f.Live, Size: f.Size, Versions: f.Versions, Skip: f.Skip, InPlace: f.InPlace}
+		j := historyFileJSON{Name: f.Name, Key: nameKey(f.Name), Live: f.Live, Size: f.Size, Versions: f.Versions, Skip: f.Skip, InPlace: f.InPlace}
 		if f.Live && !f.Saved.IsZero() {
 			j.SavedAt = f.Saved.UnixMilli()
 		}
 		if f.Versions > 0 {
 			j.LastAt = f.Last.UnixMilli()
+		}
+		for _, b := range f.Beside {
+			j.Beside = append(j.Beside, b.Name)
 		}
 		out.Files = append(out.Files, j)
 	}
@@ -325,11 +352,33 @@ type historyVersionJSON struct {
 	Waiting bool `json:"waiting,omitempty"`
 }
 
-// handleHistoryVersions is GET /api/history/versions?folder=<number>&name=<name>.
+type besideJSON struct {
+	Name    string `json:"name"`
+	Size    int64  `json:"size"`
+	SavedAt int64  `json:"saved_at"`
+}
+
+type historyVersionsJSON struct {
+	Name     string               `json:"name"`
+	Key      string               `json:"key"`
+	Live     bool                 `json:"live"`
+	Versions []historyVersionJSON `json:"versions"`
+	Beside   []besideJSON         `json:"beside,omitempty"`
+	// GoneAt is when the server first saw that the file is gone, LeavesAt when
+	// all of its versions leave.
+	GoneAt   int64 `json:"gone_at,omitempty"`
+	LeavesAt int64 `json:"leaves_at,omitempty"`
+}
+
+// handleHistoryVersions is GET /api/history/versions?folder=<number>&key=<key>
+// (or &name=<name>).
 func (a *API) handleHistoryVersions(w http.ResponseWriter, r *http.Request, v *voltrash.View) error {
 	folder, err := folderNumber(r)
-	name := r.URL.Query().Get("name")
-	if err == nil && (name == "" || strings.Contains(name, "/")) {
+	q := r.URL.Query()
+	name := q.Get("name")
+	if err == nil && q.Has("key") {
+		name, err = parseNameKey(q.Get("key"))
+	} else if err == nil && (name == "" || strings.Contains(name, "/")) {
 		err = fmt.Errorf("name must be the name of a file")
 	}
 	if err != nil {
@@ -337,19 +386,28 @@ func (a *API) handleHistoryVersions(w http.ResponseWriter, r *http.Request, v *v
 		return nil
 	}
 	rules, _ := a.history.rules()
-	vs, err := v.HistoryVersions(r.Context(), folder, name, &rules)
+	f, err := v.HistoryVersions(r.Context(), folder, name, &rules)
 	if err != nil {
 		return err
 	}
 	who := map[uint64]string{}
-	if p, state, err := v.Where(r.Context(), folder); err == nil && state == voltrash.FolderLive && len(vs) > 0 {
-		who = a.history.savedBy(r.Context(), projectOfVolumePath(p+"/x"), folder, name, vs)
+	if p, state, err := v.Where(r.Context(), folder); err == nil && state == voltrash.FolderLive && len(f.Versions) > 0 {
+		who = a.history.savedBy(r.Context(), projectOfVolumePath(p+"/x"), folder, f.Name, f.Versions)
 	}
-	out := make([]historyVersionJSON, 0, len(vs))
-	for _, x := range vs {
-		out = append(out, historyVersionJSON{ID: x.ID.String(), SavedAt: x.Saved.UnixMilli(), ReplacedAt: x.Replaced.UnixMilli(), Size: x.Size, Who: who[x.Ino], Waiting: x.ID.Hour != ""})
+	out := historyVersionsJSON{Name: f.Name, Key: nameKey(f.Name), Live: f.Live, Versions: make([]historyVersionJSON, 0, len(f.Versions))}
+	for _, x := range f.Versions {
+		out.Versions = append(out.Versions, historyVersionJSON{ID: x.ID.String(), SavedAt: x.Saved.UnixMilli(), ReplacedAt: x.Replaced.UnixMilli(), Size: x.Size, Who: who[x.Ino], Waiting: x.ID.Hour != ""})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"versions": out})
+	for _, b := range f.Beside {
+		out.Beside = append(out.Beside, besideJSON{b.Name, b.Size, b.Saved.UnixMilli()})
+	}
+	if !f.GoneSince.IsZero() && len(f.Versions) > 0 {
+		out.GoneAt = f.GoneSince.UnixMilli()
+		if rules.GoneDays >= 0 {
+			out.LeavesAt = f.GoneSince.Add(time.Duration(rules.GoneDays) * 24 * time.Hour).UnixMilli()
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 
@@ -410,6 +468,9 @@ func (a *API) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		ID string `json:"id"`
+		// Zone is the person's time zone at the time of the version, in minutes
+		// east of UTC: the copy's name has that time.
+		Zone *int `json:"zone"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
 		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
@@ -418,6 +479,10 @@ func (a *API) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 	id, err := voltrash.ParseVersionID(body.ID)
 	if err != nil {
 		http.Error(w, "id is not a version of the list", http.StatusBadRequest)
+		return
+	}
+	if z := body.Zone; z != nil && (*z < -24*60 || *z > 24*60) {
+		http.Error(w, "zone is a number of minutes east of UTC", http.StatusBadRequest)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
@@ -435,7 +500,7 @@ func (a *API) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 	if state != voltrash.FolderLive {
 		dir = "/" + voltrash.RestoredVersionsDir
 	}
-	req := voltrash.Request{Op: voltrash.OpHistoryRestore, Items: []voltrash.Item{{ID: body.ID}}}
+	req := voltrash.Request{Op: voltrash.OpHistoryRestore, Zone: body.Zone, Items: []voltrash.Item{{ID: body.ID}}}
 	release, stop, err := t.checkout(ctx, &req, []string{strings.TrimSuffix(dir, "/") + "/" + string(id.Name)})
 	if err != nil {
 		trashFail(w, err)
@@ -452,4 +517,106 @@ func (a *API) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 		}
 		return a.restoredJSON(&reply.Restored[0]), nil
 	})
+}
+
+// handleHistoryRemove is POST /api/history/remove
+// {"folder":"3","key":"…","count":12}: all versions of a file go to the trash.
+// count is the number that the user saw.
+func (a *API) handleHistoryRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !a.haveHistory(w) {
+		return
+	}
+	var body struct {
+		Folder string `json:"folder"`
+		Key    string `json:"key"`
+		Count  int    `json:"count"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	folder, err := strconv.ParseUint(body.Folder, 10, 64)
+	name, kerr := parseNameKey(body.Key)
+	if err != nil || folder <= 1 || kerr != nil || body.Count < 1 {
+		http.Error(w, "send the folder, the key and the number of versions of a file of the list", http.StatusBadRequest)
+		return
+	}
+	rules, _ := a.history.rules()
+	op, err := a.volTrash.start("versions", 0, false, voltrash.Request{Op: voltrash.OpHistoryRemove, Folder: folder, File: []byte(name), Count: body.Count,
+		History: &voltrash.HistoryRequest{Rules: rules}}, nil, func() {})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	a.trashAnswer(w, r, op, func(reply *voltrash.Reply) (any, error) {
+		if reply.Removed != nil {
+			a.history.removed(reply.Removed.Count, reply.Removed.Bytes)
+		}
+		if reply.Err != nil {
+			return nil, reply.Err
+		}
+		return reply.Removed, nil
+	})
+}
+
+// handleHistoryBack is POST /api/history/back: the history folder, which
+// somebody moved, goes back to its place.
+func (a *API) handleHistoryBack(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !a.haveHistory(w) {
+		return
+	}
+	a.history.mu.Lock()
+	root, away := a.history.st.Root, a.history.st.Away
+	a.history.mu.Unlock()
+	if away == "" || root == 0 {
+		http.Error(w, "The history folder is at its place.", http.StatusConflict)
+		return
+	}
+	op, err := a.volTrash.start("history back", 0, false, voltrash.Request{Op: voltrash.OpHistoryBack, Folder: root}, nil, func() {})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	a.trashAnswer(w, r, op, func(reply *voltrash.Reply) (any, error) {
+		if reply.Err != nil {
+			return nil, reply.Err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), historyCallWait)
+		defer cancel()
+		_ = a.history.pass(ctx, voltrash.HistoryRequest{}) // the status says how it went
+		return a.history.status(), nil
+	})
+}
+
+// historyBefore takes the versions out of the trash before a change of it. It
+// answers a refusal itself and returns false. With anyway the change goes on
+// without the history: a person must always be able to free a full disk.
+func (a *API) historyBefore(w http.ResponseWriter, r *http.Request, how voltrash.HistoryRequest, going func(*voltrash.Entry) bool, anyway bool) bool {
+	if a.history != nil && anyway {
+		n := a.history.wouldLose(r.Context(), going)
+		log.Printf("manager: the trash is changed without the version history; versions that are lost: %d", n)
+		a.history.emptied(n, func(hour string) bool {
+			return how.TakeWaiting || going(&voltrash.Entry{ID: voltrash.ID{Hour: hour}})
+		})
+		return true
+	}
+	err := a.history.beforeTrashChange(r.Context(), how, going)
+	if err == nil {
+		return true
+	}
+	var ref *historyRefusal
+	if !errors.As(err, &ref) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "versions": ref.versions, "can_go_on": true})
+	return false
 }

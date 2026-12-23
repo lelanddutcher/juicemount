@@ -60,11 +60,11 @@ func (w *vol) keep() *HistoryReport { w.t.Helper(); return w.pass(HistoryRequest
 func (w *vol) versions(folder meta.Ino, name string) []Version {
 	w.t.Helper()
 	r := w.rules()
-	vs, err := w.v.HistoryVersions(bg, uint64(folder), name, &r)
+	f, err := w.v.HistoryVersions(bg, uint64(folder), name, &r)
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	return vs
+	return f.Versions
 }
 
 func (w *vol) listing(folder meta.Ino) *HistoryListing {
@@ -127,11 +127,11 @@ func TestHistoryKeepsEachSave(t *testing.T) {
 		if got := w.content(meta.Ino(x.Ino)); got != want[fmt.Sprint(x.Ino)] {
 			t.Errorf("version %d: %s, saved as %s", i, got, want[fmt.Sprint(x.Ino)])
 		}
-		r, err := w.v.RestoreVersion(bg, x.ID)
+		r, err := w.v.RestoreVersion(bg, x.ID, time.Local)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if name := versionName("Cut.prproj", x.Saved, 1); r.Path != "/data/film/"+name {
+		if name := versionName("Cut.prproj", x.Saved.Local(), 1); r.Path != "/data/film/"+name {
 			t.Errorf("came back as %s, want %s", r.Path, name)
 		}
 		ino, _, ok := w.at(r.Path)
@@ -167,6 +167,7 @@ func TestHistoryNeverTouchesALiveFile(t *testing.T) {
 func TestWhatIsAVersion(t *testing.T) {
 	for name, want := range map[string]string{
 		"Cut.prproj": "prproj", "CUT.PRPROJ": "prproj", "Cut.prproj.bak": "prproj", "notes.txt~": "txt", "a.b.psd": "psd", "README": "",
+		"proj.blend1": "blend", "proj.BLEND32": "blend", "proj.blend33": "blend33", "proj.blend0": "blend0", "a.psd.bak~": "psd", "note.txt.sb-1a2b3c4d-xY9zQ1": "txt", "drawing.bak": "bak",
 		"clip.mov": "mov", "._Cut.prproj": "-", ".Cut.prproj": "-", "~$plan.docx": "-", "~WRL0001.docx": "-", ".~lock.a.odt#": "-",
 	} {
 		kind, ok := kindOfName(name)
@@ -177,7 +178,7 @@ func TestWhatIsAVersion(t *testing.T) {
 			t.Errorf("%s: %q, want %q", name, kind, want)
 		}
 	}
-	for name, want := range map[string]bool{"Adobe Premiere Pro Auto-Save": true, "Auto Saves": true, "autosave": true, "Avid Attic": true,
+	for name, want := range map[string]bool{"Adobe Premiere Pro Auto-Save": true, "Auto Saves": true, "autosave": true, "Avid Attic": true, "note.txt.sb-1a2b3c4d-xY9zQ1": true,
 		".cache": true, "Footage": false, "Author saves": false, "Save the date": false} {
 		if skipFolder(name) != want {
 			t.Errorf("%s: %v", name, !want)
@@ -268,7 +269,7 @@ func TestHistoryBelongsToFolderAndName(t *testing.T) {
 	if n("Cut.prproj") != 4 || n("Final.prproj") != 1 {
 		t.Errorf("%d and %d versions of a deleted folder", n("Cut.prproj"), n("Final.prproj"))
 	}
-	r, err := w.v.RestoreVersion(bg, w.versions(film, "Cut.prproj")[0].ID)
+	r, err := w.v.RestoreVersion(bg, w.versions(film, "Cut.prproj")[0].ID, time.Local)
 	if err != nil || !r.FolderGone || path.Dir(r.Path) != "/"+RestoredVersionsDir {
 		t.Fatalf("%+v, %v", r, err)
 	}
@@ -414,9 +415,32 @@ func TestEmptyHistoryFoldersGo(t *testing.T) {
 	w.rm(dir + "/Cut.prproj/" + string(w.versions(w.dir("/data/film"), "Cut.prproj")[0].ID.Leaf))
 	n := w.count()
 	w.pass(HistoryRequest{Rules: w.rules(), Thin: true})
-	if _, _, ok := w.at(dir); ok || w.count() != n {
+	// It goes to the trash, where it stands for the version: a restore brings
+	// both back to the history.
+	if _, _, ok := w.at(dir + "/Cut.prproj"); ok || w.count() != n+1 {
 		t.Errorf("the empty folder is there: %v, in the trash: %d, before %d", ok, w.count(), n)
 	}
+	if gone, err := w.v.HistoryGone(bg); err != nil || len(gone) != 0 {
+		t.Errorf("%v %v", gone, err)
+	}
+	w.restore("Cut.prproj")
+	if len(w.versions(w.dir("/data/film"), "Cut.prproj")) != 1 {
+		t.Error("the restore did not bring the version back")
+	}
+	w.rmtree(dir + "/Cut.prproj")
+	// The folder above it leaves when nothing in the trash can need it.
+	w.v.Now = func() time.Time { return time.Now().Add(7 * 24 * time.Hour) }
+	w.pass(HistoryRequest{Rules: w.rules(), Thin: true})
+	if _, _, ok := w.at(dir); !ok {
+		t.Error("the folder left too early")
+	}
+	w.v.Now = func() time.Time { return time.Now().Add(9 * 24 * time.Hour) }
+	n = w.count()
+	w.pass(HistoryRequest{Rules: w.rules(), Thin: true})
+	if _, _, ok := w.at(dir); ok || w.count() != n {
+		t.Error("the empty folder is still there, or in the trash")
+	}
+	w.v.Now = time.Now
 	w.save("/data/film/Cut.prproj", 3)
 	if r := w.keep(); r.Moved != 1 {
 		t.Errorf("%+v", r)
@@ -452,7 +476,7 @@ func TestSidecarsGoWithTheirVersion(t *testing.T) {
 		t.Fatalf("%d versions", len(vs))
 	}
 	for i, x := range vs {
-		r, err := w.v.RestoreVersion(bg, x.ID)
+		r, err := w.v.RestoreVersion(bg, x.ID, time.Local)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -502,22 +526,22 @@ func TestRestoreVersionNeverReplaces(t *testing.T) {
 		if i == 1 {
 			w.keep() // the mover takes it, and the id of the old list still works
 		}
-		r, err := w.v.RestoreVersion(bg, id)
+		r, err := w.v.RestoreVersion(bg, id, time.Local)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := "/data/film/" + versionName("Cut.prproj", fromTrash.Saved, i+1); r.Path != want {
+		if want := "/data/film/" + versionName("Cut.prproj", fromTrash.Saved.Local(), i+1); r.Path != want {
 			t.Errorf("%s, want %s", r.Path, want)
 		}
 	}
 	id.Leaf = []byte(versionLeaf(time.Now(), 99, 1))
 	id.Hour = ""
 	var e *Error
-	if _, err := w.v.RestoreVersion(bg, id); !errors.As(err, &e) || e.Code != CodeGone {
+	if _, err := w.v.RestoreVersion(bg, id, time.Local); !errors.As(err, &e) || e.Code != CodeGone {
 		t.Errorf("a version that is not there: %v", err)
 	}
 	w.v.Allowed = func(string) bool { return false }
-	if _, err := w.v.RestoreVersion(bg, w.versions(film, "Cut.prproj")[0].ID); !errors.As(err, &e) || e.Code != CodeProject {
+	if _, err := w.v.RestoreVersion(bg, w.versions(film, "Cut.prproj")[0].ID, time.Local); !errors.As(err, &e) || e.Code != CodeProject {
 		t.Errorf("a project that is not checked out: %v", err)
 	}
 	if got := versionName(strings.Repeat("é", 120)+".prproj", time.Now(), 12); len(got) > 255 || !strings.HasSuffix(got, " 12).prproj") {
@@ -711,7 +735,7 @@ func TestRestoresAtTheSameMoment(t *testing.T) {
 		defer m.Close()
 		wg.Go(func() {
 			for i := k; i < n; i += 4 {
-				r, err := m.RestoreVersion(bg, vs[i].ID)
+				r, err := m.RestoreVersion(bg, vs[i].ID, time.Local)
 				if err != nil {
 					t.Error(err)
 					return
@@ -917,5 +941,715 @@ func TestFolderList(t *testing.T) {
 	top, err := w.v.HistoryTop(bg)
 	if err != nil || len(top) != 2 || top[0].Name != "data" || top[1].Name != "other" {
 		t.Errorf("%+v, %v", top, err)
+	}
+}
+
+// blender saves the way Blender does (measured on a Mac): the new file under
+// another name, the old one to .blend1, the new one to its place.
+func (w *vol) blender(p string, n uint32) meta.Ino {
+	w.t.Helper()
+	ino := w.file(p+"@", n)
+	if _, _, ok := w.at(p); ok {
+		w.mv(p, p+"1")
+	}
+	w.mv(p+"@", p)
+	return ino
+}
+
+func (w *vol) history(folder meta.Ino, name string) *FileHistory {
+	w.t.Helper()
+	r := w.rules()
+	f, err := w.v.HistoryVersions(bg, uint64(folder), name, &r)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return f
+}
+
+func (w *vol) rows(folder meta.Ino) string {
+	w.t.Helper()
+	var out []string
+	for _, f := range w.listing(folder).Files {
+		s := fmt.Sprintf("%s %v %d", f.Name, f.Live, f.Versions)
+		for _, b := range f.Beside {
+			s += " +" + b.Name
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, ", ")
+}
+
+func TestFormerSavesBelongToTheirFile(t *testing.T) {
+	w := newVol(t)
+	film := w.dir("/data/film")
+	const n = 20
+	want := map[string]bool{}
+	for i := range n {
+		ino := w.blender("/data/film/proj.blend", uint32(100+i))
+		w.dress(ino, i)
+		if i < n-2 {
+			want[w.content(ino)] = true
+		}
+	}
+	before := w.state("/data")
+	for _, moved := range []bool{false, true} { // in the trash, and in the history
+		if moved {
+			if r := w.keep(); r.Moved != n-2 || len(r.Skipped) != 0 {
+				t.Fatalf("%+v", r)
+			}
+		}
+		if got := w.rows(film); got != "proj.blend true 18 +proj.blend1" {
+			t.Errorf("moved %v: %s", moved, got)
+		}
+		for _, name := range []string{"proj.blend", "proj.blend1"} {
+			f := w.history(film, name)
+			if f.Name != "proj.blend" || !f.Live || len(f.Versions) != n-2 || len(f.Beside) != 1 || f.Beside[0].Name != "proj.blend1" || f.Beside[0].Size != 100+n-2 {
+				t.Fatalf("moved %v: %+v", moved, f)
+			}
+		}
+	}
+	same(t, before, w.state("/data"))
+	last := time.Now()
+	for _, x := range w.versions(film, "proj.blend") {
+		if !x.Saved.Before(last) {
+			t.Error("the list is not in the order of time")
+		}
+		last = x.Saved
+		r, err := w.v.RestoreVersion(bg, x.ID, time.UTC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "/data/film/" + versionName("proj.blend", x.Saved.UTC(), 1); r.Path != want || path.Ext(r.Path) != ".blend" {
+			t.Errorf("%s, want %s", r.Path, want)
+		}
+		ino, _, _ := w.at(r.Path)
+		if c := w.content(ino); !want[c] {
+			t.Errorf("%s has another content", r.Path)
+		} else {
+			delete(want, c)
+		}
+	}
+	// Both are deleted at the same moment: the file is newer than its former
+	// save, and in the end it is the one that stays of that hour.
+	w.rm("/data/film/proj.blend1")
+	w.rm("/data/film/proj.blend")
+	w.pass(HistoryRequest{Rules: w.rules(), TakeWaiting: true})
+	f := w.history(film, "proj.blend")
+	if f.Live || len(f.Beside) != 0 || len(f.Versions) != n || string(f.Versions[0].ID.Name) != "proj.blend" || string(f.Versions[1].ID.Name) != "proj.blend1" {
+		t.Fatalf("%+v", f)
+	}
+	w.v.Now = func() time.Time { return time.Now().Add(20 * 24 * time.Hour) }
+	w.pass(HistoryRequest{Rules: w.rules(), Thin: true})
+	if vs := w.versions(film, "proj.blend"); len(vs) > 2 || string(vs[0].ID.Name) != "proj.blend" { // 2 when the hour changed
+		t.Errorf("%+v", vs)
+	}
+}
+
+func TestWhoseFormerSave(t *testing.T) {
+	has := func(names ...string) func(string) bool {
+		return func(n string) bool { return slices.Contains(names, n) }
+	}
+	for _, c := range []struct {
+		name, want string
+		has        func(string) bool
+	}{
+		{"x.blend1", "x.blend", has()}, {"x.blend32", "x.blend", has()}, {"x.blend33", "x.blend33", has("x.blend", "x.blend3")},
+		{"x.prproj.bak", "x.prproj", has("x.prproj")}, {"x.prproj.bak", "x.prproj.bak", has()}, {"X.BAK", "X", has("X")},
+		{"x.txt~", "x.txt", has("x.txt")}, {"x.txt~", "x.txt~", has()}, {"x.psd.bak~", "x.psd", has("x.psd")}, {"x.psd.bak~", "x.psd.bak", has("x.psd.bak")},
+		{"note.txt.sb-1a2b3c4d-xY9zQ1", "note.txt", has()}, {"note.txt.sb-1a2b", "note.txt.sb-1a2b", has("note.txt")}, {".sb-1a2b3c4d-xY9zQ1", ".sb-1a2b3c4d-xY9zQ1", has("")},
+		{"~", "~", has("")}, {".bak", ".bak", has("")}, {"x.psd", "x.psd", has("x")},
+	} {
+		if got := fileOf(c.name, c.has); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+
+	w := newVol(t)
+	film := w.dir("/data/film")
+	twice := func(p string) { w.save(p, 1); w.save(p, 2) }
+	twice("/data/film/real.prproj.bak") // a file that a person named so
+	twice("/data/film/Cut.prproj.bak")
+	w.file("/data/film/Cut.prproj", 3)
+	twice("/data/film/notes.txt")
+	w.file("/data/film/notes.txt~", 3)
+	w.file("/data/film/alone.blend1", 3)
+	for range 2 {
+		if got := w.rows(film); got != "alone.blend1 true 0, Cut.prproj true 1 +Cut.prproj.bak, notes.txt true 1 +notes.txt~, real.prproj.bak true 1" {
+			t.Error(got)
+		}
+		w.keep()
+	}
+	f := w.history(film, "real.prproj.bak")
+	if f.Name != "real.prproj.bak" || !f.Live || len(f.Versions) != 1 {
+		t.Fatalf("%+v", f)
+	}
+	r, err := w.v.RestoreVersion(bg, f.Versions[0].ID, time.Local)
+	if err != nil || path.Ext(r.Path) != ".bak" {
+		t.Errorf("%+v %v", r, err)
+	}
+	// A former save that is its file's only version keeps the last version of
+	// the file, not one of its own.
+	rules := w.rules()
+	rules.SpaceLimit = 1
+	w.pass(HistoryRequest{Rules: rules, Thin: true})
+	if got := w.rows(film); !strings.Contains(got, "Cut.prproj true 1 +Cut.prproj.bak") {
+		t.Error(got)
+	}
+}
+
+func TestVersionsOfAGoneFileLeave(t *testing.T) {
+	w := newVol(t)
+	film := w.dir("/data/film")
+	names := []string{"Deleted.prproj", "Renamed.prproj", "Back.prproj", "There.prproj", "Again.prproj", "gone.blend"}
+	for _, name := range names[:5] {
+		w.save("/data/film/"+name, 10)
+		w.save("/data/film/"+name, 11)
+	}
+	w.file("/data/film/._Deleted.prproj", 4)
+	for range 4 {
+		w.blender("/data/film/gone.blend", 10)
+	}
+	other := w.dir("/data/old")
+	w.save("/data/old/a.psd", 1)
+	w.save("/data/old/a.psd", 1)
+	w.pass(HistoryRequest{Rules: w.rules(), Thin: true})
+	left := func() string {
+		var out []string
+		for _, name := range names {
+			out = append(out, fmt.Sprint(len(w.versions(film, name))))
+		}
+		return strings.Join(append(out, fmt.Sprint(len(w.versions(other, "a.psd")))), " ")
+	}
+	if got := left(); got != "1 1 1 1 1 2 1" {
+		t.Fatal(got)
+	}
+	start, days := time.Now(), 0
+	thin := func(day int, more ...func(*HistoryRules)) *HistoryReport {
+		t.Helper()
+		days = day
+		w.v.Now = func() time.Time { return time.Now().Add(time.Duration(days) * 24 * time.Hour) }
+		rules := w.rules()
+		rules.AllDays = -1 // else the versions of one hour leave by age
+		for _, f := range more {
+			f(&rules)
+		}
+		return w.pass(HistoryRequest{Rules: rules, Thin: true, TakeWaiting: true})
+	}
+	w.rm("/data/film/Deleted.prproj")
+	w.rm("/data/film/._Deleted.prproj")
+	w.mv("/data/film/Renamed.prproj", "/data/film/New name.prproj")
+	w.mv("/data/film/Back.prproj", "/data/film/Back2.prproj")
+	w.mv("/data/film/Again.prproj", "/data/film/Again2.prproj")
+	w.rm("/data/film/gone.blend")
+	w.rmtree("/data/old")
+	if r := thin(0); r.Gone != 0 {
+		t.Errorf("%+v", r)
+	}
+	if f := w.history(film, "Renamed.prproj"); f.Live || f.GoneSince.Sub(start).Abs() > time.Minute {
+		t.Errorf("%+v", f)
+	}
+	if f := w.history(film, "There.prproj"); !f.GoneSince.IsZero() {
+		t.Errorf("%+v", f)
+	}
+	// Two come back after 50 days. One of them goes again after 80.
+	w.mv("/data/film/Back2.prproj", "/data/film/Back.prproj")
+	w.mv("/data/film/Again2.prproj", "/data/film/Again.prproj")
+	thin(50)
+	w.mv("/data/film/Again.prproj", "/data/film/Again2.prproj")
+	thin(80)
+	w.v.rdb.HSet(bg, "x"+fmt.Sprint(w.dir(fmt.Sprintf("%s/%d/There.prproj", historypath.Dir, film))), goneAttr, "1") // left from a pass that was cut off
+	if r := thin(89); r.Gone != 0 || left() != "2 1 1 1 1 3 2" {
+		t.Errorf("after 89 days: %s, %+v", left(), r)
+	}
+	if r := thin(91, func(r *HistoryRules) { r.GoneDays = -1 }); r.Gone != 0 {
+		t.Errorf("for ever: %+v", r)
+	}
+	// The former save of gone.blend is still there, so it is not gone.
+	live, trash := w.state("/data"), w.count()
+	if r := thin(91); r.Gone != 5 || left() != "0 0 1 1 1 3 0" {
+		t.Errorf("after 91 days: %s, %+v", left(), r)
+	}
+	same(t, live, w.state("/data"))
+	if n := w.count() - trash; n < 5 {
+		t.Errorf("%d went to the trash", n)
+	}
+	if r := thin(92); r.Moved != 0 || r.Gone != 0 {
+		t.Errorf("the mover took them back: %+v", r)
+	}
+	w.rm("/data/film/gone.blend1")
+	thin(100)
+	if r := thin(171); r.Gone != 1 || left() != "0 0 1 1 0 4 0" {
+		t.Errorf("after 171 days: %s, %+v", left(), r)
+	}
+	if r := thin(191); r.Gone != 4 || r.Usage.Files != 2 {
+		t.Errorf("after 191 days: %s, %+v %+v", left(), r, r.Usage)
+	}
+}
+
+// taken sets when a version came into the history.
+func (w *vol) taken(x Version, at time.Time) {
+	w.t.Helper()
+	as, err := w.v.attrs(bg, []uint64{x.Ino})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	as[0].Ctime, as[0].Ctimensec = at.Unix(), 0
+	w.v.rdb.Set(bg, attrKey(x.Ino), as[0].Marshal(), 0)
+}
+
+// The Manager was away while a file came back and went again: the time that it
+// noted before is not the one that counts.
+func TestAFileThatCameBackInBetween(t *testing.T) {
+	w := newVol(t)
+	film := w.dir("/data/film")
+	ago := func(days int) time.Time { return time.Now().Add(-time.Duration(days) * 24 * time.Hour) }
+	thin := func() *HistoryReport {
+		t.Helper()
+		rules := w.rules()
+		rules.AllDays = -1
+		return w.pass(HistoryRequest{Rules: rules, Thin: true, TakeWaiting: true})
+	}
+	w.file("/data/film/Cut.prproj", 1)
+	w.rm("/data/film/Cut.prproj")
+	w.v.Now = func() time.Time { return ago(100) }
+	thin()
+	w.taken(w.versions(film, "Cut.prproj")[0], ago(101))
+	w.v.Now = time.Now
+	w.file("/data/film/Cut.prproj", 2)
+	w.rm("/data/film/Cut.prproj")
+	if r := thin(); r.Gone != 0 || len(w.versions(film, "Cut.prproj")) != 2 {
+		t.Fatalf("%+v", r)
+	}
+	if f := w.history(film, "Cut.prproj"); time.Since(f.GoneSince) > time.Hour {
+		t.Errorf("gone since %v", f.GoneSince)
+	}
+	w.taken(w.versions(film, "Cut.prproj")[0], ago(91))
+	if r := thin(); r.Gone != 2 {
+		t.Errorf("%+v", r)
+	}
+}
+
+func TestSpaceLimitTakesGoneFilesFirst(t *testing.T) {
+	w := newVol(t)
+	film := w.dir("/data/film")
+	for i := range 4 {
+		w.save("/data/film/There.prproj", 100)
+		w.keep()
+		if i > 1 {
+			w.save("/data/film/Gone.prproj", 100)
+			w.keep()
+		}
+	}
+	w.rm("/data/film/Gone.prproj")
+	w.pass(HistoryRequest{Rules: w.rules(), TakeWaiting: true}) // 3 of There, and 2 newer ones of Gone
+	n := func() string {
+		return fmt.Sprint(len(w.versions(film, "There.prproj")), len(w.versions(film, "Gone.prproj")))
+	}
+	rules := w.rules()
+	for _, c := range []struct {
+		limit int64
+		want  string
+		over  bool
+		files int64
+	}{{400, "3 1", false, 2}, {300, "3 0", false, 1}, {200, "2 0", false, 1}, {1, "1 0", true, 1}} {
+		rules.SpaceLimit = c.limit
+		r := w.pass(HistoryRequest{Rules: rules, Thin: true})
+		if n() != c.want || r.StillOver != c.over || r.Usage.Files != c.files {
+			t.Errorf("limit %d: %s, %+v %+v", c.limit, n(), r, r.Usage)
+		}
+	}
+}
+
+func TestRemoveTheVersionsOfAFile(t *testing.T) {
+	w := newVol(t)
+	film := w.dir("/data/film")
+	for i := range 6 {
+		w.blender("/data/film/proj.blend", uint32(100+i))
+		w.save("/data/film/other.psd", 7)
+	}
+	w.save("/data/film/._proj.blend1", 3)
+	w.save("/data/film/._proj.blend1", 3)
+	w.keep()
+	w.blender("/data/film/proj.blend", 200) // one more waits for the next pass
+	live, before := w.state("/data"), len(w.versions(film, "other.psd"))
+	rules := w.rules()
+	var e *Error
+	if _, err := w.v.RemoveVersions(bg, uint64(film), "proj.blend", 4, &rules); !errors.As(err, &e) || e.Code != CodeChanged || len(w.versions(film, "proj.blend")) != 5 {
+		t.Fatalf("another number than the user saw: %v", err)
+	}
+	r, err := w.v.RemoveVersions(bg, uint64(film), "proj.blend", 5, &rules)
+	if err != nil || r.Count != 5 || r.Bytes != 100+101+102+103+104 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	same(t, live, w.state("/data"))
+	for range 2 {
+		if f := w.history(film, "proj.blend"); len(f.Versions) != 0 || !f.Live || len(w.versions(film, "other.psd")) != before {
+			t.Errorf("%+v", f)
+		}
+		if r := w.pass(HistoryRequest{Rules: rules, Thin: true, TakeWaiting: true}); r.Moved != 0 {
+			t.Errorf("the mover took %d back", r.Moved)
+		}
+	}
+	// Like any deleted file: the Trash tab brings them back, to the history.
+	w.restore("proj.blend1")
+	if n := len(w.versions(film, "proj.blend")); n != 5 {
+		t.Errorf("%d versions after the restore from the trash", n)
+	}
+	// A deleted file whose last content waits in the trash.
+	w.file("/data/film/Gone.prproj", 5)
+	w.rm("/data/film/Gone.prproj")
+	if r, err := w.v.RemoveVersions(bg, uint64(film), "Gone.prproj", 1, &rules); err != nil || r.Count != 1 {
+		t.Errorf("%+v %v", r, err)
+	}
+	if r := w.pass(HistoryRequest{Rules: rules, TakeWaiting: true}); r.Moved != 0 || len(w.versions(film, "Gone.prproj")) != 0 {
+		t.Errorf("%+v", r)
+	}
+}
+
+func TestPutTheHistoryFolderBack(t *testing.T) {
+	w := newVol(t)
+	w.save("/data/film/Cut.prproj", 1)
+	w.save("/data/film/Cut.prproj", 2)
+	root := w.keep().Root
+	if err := w.v.HistoryBack(bg, root); err != nil {
+		t.Error("at its place:", err)
+	}
+	w.mv(historypath.Dir, "/data/mine")
+	w.dir(historypath.Dir)
+	var e *Error
+	if err := w.v.HistoryBack(bg, root); !errors.As(err, &e) || e.Code != CodeChanged {
+		t.Errorf("something else is there: %v", err)
+	}
+	w.rmtree(historypath.Dir)
+	if err := w.v.HistoryBack(bg, root); err != nil {
+		t.Fatal(err)
+	}
+	if ino, _, _ := w.at(historypath.Dir); uint64(ino) != root || len(w.versions(w.dir("/data/film"), "Cut.prproj")) != 1 {
+		t.Error("it is not back")
+	}
+	w.rmtree(historypath.Dir)
+	if err := w.v.HistoryBack(bg, root); !errors.As(err, &e) || e.Code != CodeGone {
+		t.Errorf("deleted: %v", err)
+	}
+}
+
+// Deleted files that wait must not keep the mover from the others.
+func TestWaitingFilesDoNotFillAPass(t *testing.T) {
+	defer func(n int) { historyBatch = n }(historyBatch)
+	historyBatch = 3
+	w := newVol(t)
+	for i := range 8 {
+		p := fmt.Sprintf("/data/film/%d.prproj", i)
+		w.file(p, 1)
+		w.rm(p)
+	}
+	for range 5 {
+		w.save("/data/film/Cut.prproj", 1)
+	}
+	hour := TrashHour(time.Now())
+	r := w.keep()
+	if r.Moved != 3 || !r.More || r.LeftHour != hour {
+		t.Errorf("%+v", r)
+	}
+	r = w.keep()
+	if r.Moved != 1 || r.More || r.LeftHour != "" || r.Waiting != 8 || r.WaitHours[hour] != 8 {
+		t.Errorf("%+v", r)
+	}
+	if len(w.versions(w.dir("/data/film"), "Cut.prproj")) != 4 {
+		t.Error("versions are missing")
+	}
+}
+
+func TestABusyFile(t *testing.T) {
+	now := time.Date(2026, 12, 23, 23, 0, 0, 0, time.Local)
+	r := DefaultHistoryRules()
+	run := func(n int, step time.Duration) (left, lastHour int) {
+		var vs []Version
+		for i := range n {
+			at := now.Add(-time.Duration(i) * step)
+			vs = append(vs, Version{Replaced: at, Taken: at})
+		}
+		for i, d := range r.thin(vs, now) {
+			if !d {
+				left++
+				if now.Sub(vs[i].Taken) <= time.Hour {
+					lastHour++
+				}
+			}
+		}
+		return left, lastHour
+	}
+	if left, _ := run(busyDay, 4*time.Minute); left != busyDay {
+		t.Errorf("%d of %d saves of one day stay", left, busyDay)
+	}
+	// Every 5 seconds for 20 hours.
+	if left, lastHour := run(14400, 5*time.Second); lastHour != 721 || left < lastHour+19*6 || left > lastHour+19*6+1 {
+		t.Errorf("%d stay, %d of the last hour", left, lastHour)
+	}
+	r.AllDays = -1
+	if left, _ := run(1000, time.Minute); left != 1000 {
+		t.Error("keep all does not keep all")
+	}
+}
+
+func TestLostVersions(t *testing.T) {
+	w := newVol(t)
+	w.save("/data/film/Cut.prproj", 1)
+	w.save("/data/film/Cut.prproj", 2)
+	w.save("/data/film/clip.mov", 2)
+	w.save("/data/film/clip.mov", 2)
+	w.file("/data/film/Gone.prproj", 1)
+	w.file("/data/film/._Gone.prproj", 1)
+	w.rm("/data/film/Gone.prproj")
+	w.rm("/data/film/._Gone.prproj")
+	count := func(waiting bool, ids ...ID) int {
+		t.Helper()
+		sel, err := w.v.Select(bg, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := w.v.LostVersions(bg, w.rules(), 7, waiting, sel.In)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := count(false); n != 2 {
+		t.Errorf("all of the trash: %d", n)
+	}
+	if n := count(true); n != 1 {
+		t.Errorf("what a pass leaves: %d", n)
+	}
+	if n := count(true, w.entry("Cut.prproj").ID, w.entry("clip.mov").ID); n != 0 {
+		t.Errorf("chosen: %d", n)
+	}
+	if n := count(true, w.entry("Gone.prproj").ID); n != 1 {
+		t.Errorf("chosen: %d", n)
+	}
+}
+
+// The Trash tab knows what the history took.
+func TestTheTrashTabNamesTheHistory(t *testing.T) {
+	w := newVol(t)
+	w.save("/data/film/Cut.prproj", 1)
+	w.save("/data/film/Cut.prproj", 2)
+	e := w.entry("Cut.prproj")
+	w.save("/data/film/clip.mov", 2)
+	w.keep()
+	w.mv("/data/film/Cut.prproj", "/data/film/Cut2.prproj")
+	_, err := w.v.Restore(bg, e.ID, e.Stamp())
+	if err == nil || !strings.Contains(err.Error(), "a version of /data/film/Cut.prproj in the version history") {
+		t.Error(err)
+	}
+	w.file("/data/film/Last.prproj", 1)
+	w.rmtree("/data/film")
+	if r := w.restore("film"); r.InHistory != 1 { // Cut.prproj has a version and is not there
+		t.Errorf("%+v", r)
+	}
+	w.rmtree("/data/film")
+	w.pass(HistoryRequest{Rules: w.rules(), TakeWaiting: true})
+	if r := w.restore("film"); r.InHistory != 3 { // and Cut2, Last
+		t.Errorf("%+v", r)
+	}
+	if r, err := w.v.RestoreFrom(bg, uint64(w.dir("/data/film"))); err != nil || r.InHistory != 3 {
+		t.Errorf("%+v %v", r, err)
+	}
+}
+
+// Rules that a review took out without any test failing.
+func TestHistoryLeavesForeignFilesAlone(t *testing.T) {
+	w := newVol(t)
+	film := w.dir("/data/film")
+	w.save("/data/film/Cut.prproj", 1)
+	w.save("/data/film/Cut.prproj", 2)
+	w.keep()
+	foreign := fmt.Sprintf("%s/%d/Cut.prproj/read me.txt", historypath.Dir, film)
+	w.file(foreign, 1)
+	w.file(fmt.Sprintf("%s/%d/loose.txt", historypath.Dir, film), 1)
+	w.v.Now = func() time.Time { return time.Now().Add(400 * 24 * time.Hour) }
+	w.mv("/data/film/Cut.prproj", "/data/film/x.prproj")
+	w.pass(HistoryRequest{Rules: w.rules(), Thin: true})
+	w.v.Now = func() time.Time { return time.Now().Add(800 * 24 * time.Hour) }
+	w.pass(HistoryRequest{Rules: w.rules(), Thin: true})
+	if _, _, ok := w.at(foreign); !ok || len(w.versions(film, "Cut.prproj")) != 0 {
+		t.Error("a file that is no version is gone, or counts as one")
+	}
+
+	// A "._" file waits when its file is deleted, not when it is.
+	w = newVol(t)
+	w.file("/data/film/A.prproj", 1)
+	w.save("/data/film/A.prproj", 1)
+	w.keep()
+	w.file("/data/film/._A.prproj", 5)
+	w.rm("/data/film/._A.prproj")
+	w.rm("/data/film/A.prproj")
+	w.file("/data/film/._A.prproj", 5) // Finder made a new one meanwhile
+	n := w.count()
+	if w.keep(); w.count() != n {
+		t.Error("the \"._\" file of a deleted file did not wait with it")
+	}
+
+	// What waits in the trash and is of another kind, or too large, is none.
+	w.file("/data/film/clip.mov", 5)
+	w.rm("/data/film/clip.mov")
+	w.file("/data/film/big.psd", 500)
+	w.rm("/data/film/big.psd")
+	rules := w.rules()
+	rules.MaxSize = 499
+	for _, name := range []string{"clip.mov", "big.psd"} {
+		if f, err := w.v.HistoryVersions(bg, uint64(w.dir("/data/film")), name, &rules); err != nil || len(f.Versions) != 0 {
+			t.Errorf("%s: %+v %v", name, f, err)
+		}
+	}
+}
+
+func TestTheVolumesOwnLimit(t *testing.T) {
+	if e := asError(opError(syscall.ENOSPC)); e.Code != CodeFull || !strings.Contains(e.Msg, "volume") {
+		t.Error(e)
+	}
+	if e := asError(opError(syscall.EDQUOT)); e.Code != CodeDenied || !strings.Contains(e.Msg, "folder has a size limit") {
+		t.Error(e)
+	}
+}
+
+// textEdit and preview save the way these programs do (measured on a Mac): the
+// old file goes away first, and is deleted under another name.
+func (w *vol) textEdit(p string, n uint32, i int) meta.Ino {
+	w.t.Helper()
+	sb := fmt.Sprintf("%s.sb-%08x-xY9z%02d", p, i, i)
+	ino := w.file(sb+"/"+path.Base(p), n)
+	if _, _, ok := w.at(p); !ok {
+		w.mv(sb+"/"+path.Base(p), p)
+	} else {
+		old := fmt.Sprintf("%s.sb-%08x-aB1c%02d", p, i, i)
+		w.mv(p, old)
+		w.mv(sb+"/"+path.Base(p), p)
+		w.rm(old)
+	}
+	w.rmtree(sb)
+	return ino
+}
+
+func (w *vol) preview(p string, n uint32, i int, attr bool) meta.Ino {
+	w.t.Helper()
+	ino := w.file(path.Dir(p)+"/new.tmp", n)
+	if old, _, ok := w.at(p); ok {
+		was, hidden := path.Base(p), fmt.Sprintf("%s/.nfs.%08X", path.Dir(p), 0x2003AF00+i)
+		if i == 1 { // the first save goes over two names
+			was += ".sb-1a2b3c4d-xY9zQ1"
+			w.mv(p, path.Dir(p)+"/"+was)
+		}
+		if attr {
+			w.ok(w.m.SetXattr(w.ctx, old, historypath.FormerNameAttr, historypath.FormerName(uint64(w.dir(path.Dir(p))), was), 0), "xattr")
+		}
+		w.mv(path.Dir(p)+"/"+was, hidden)
+		defer w.rm(hidden)
+	}
+	w.mv(path.Dir(p)+"/new.tmp", p)
+	return ino
+}
+
+func TestProgramsThatMoveTheOldFileAway(t *testing.T) {
+	const n = 20
+	for name, save := range map[string]func(w *vol, i int) meta.Ino{
+		"note.txt": func(w *vol, i int) meta.Ino { return w.textEdit("/data/film/note.txt", uint32(100+i), i) },
+		"shot.psd": func(w *vol, i int) meta.Ino { return w.preview("/data/film/shot.psd", uint32(100+i), i, true) },
+	} {
+		w := newVol(t)
+		film := w.dir("/data/film")
+		want := map[string]bool{}
+		for i := range n + 1 {
+			ino := save(w, i)
+			w.dress(ino, i)
+			if i < n {
+				want[w.content(ino)] = true
+			}
+		}
+		live := w.state("/data")
+		for _, moved := range []bool{false, true} {
+			if moved {
+				if r := w.keep(); r.Moved != n || r.Waiting != 0 || len(r.Skipped) != 0 {
+					t.Fatalf("%s: %+v", name, r)
+				}
+			}
+			if got := w.rows(film); got != name+" true 20" {
+				t.Errorf("moved %v: %s", moved, got)
+			}
+			if f := w.history(film, name); len(f.Versions) != n || len(f.Beside) != 0 {
+				t.Fatalf("%s, moved %v: %+v", name, moved, f)
+			}
+		}
+		// All of them in one folder of the history.
+		if home := w.state(fmt.Sprintf("%s/%d", historypath.Dir, film)); len(home) != n+2 {
+			t.Errorf("%s: %d names in the history", name, len(home))
+		}
+		same(t, live, w.state("/data"))
+		for _, x := range w.versions(film, name) {
+			r, err := w.v.RestoreVersion(bg, x.ID, time.Local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ino, _, _ := w.at(r.Path)
+			if c := w.content(ino); !want[c] || path.Ext(r.Path) != path.Ext(name) {
+				t.Errorf("%s has another content", r.Path)
+			} else {
+				delete(want, c)
+			}
+			if st := w.m.GetXattr(w.ctx, ino, historypath.FormerNameAttr, new([]byte)); st != meta.ENOATTR {
+				t.Errorf("%s has the attribute of its version: %v", r.Path, st)
+			}
+		}
+		// Deleted, the last content waits, and all of them can be removed.
+		w.rm("/data/film/" + name)
+		if r := w.keep(); r.Moved != 0 || r.Waiting != 1 {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
+
+func TestAHiddenNameIsNotTrusted(t *testing.T) {
+	w := newVol(t)
+	film, off := w.dir("/data/film"), w.dir("/other")
+	hide := func(i int, val []byte) {
+		p := fmt.Sprintf("/data/film/.nfs.%08X", i)
+		ino := w.file(p, uint32(i))
+		if val != nil {
+			w.ok(w.m.SetXattr(w.ctx, ino, historypath.FormerNameAttr, val, 0), "xattr")
+		}
+		w.rm(p)
+	}
+	w.file("/data/film/Cut.prproj", 1)
+	w.file("/data/film/cache.dat", 1)
+	hide(1, nil)
+	hide(2, []byte("somewhere/../Cut.prproj"))
+	hide(3, historypath.FormerName(uint64(off), "Cut.prproj"))        // switched off
+	hide(4, historypath.FormerName(uint64(film), "cache.dat"))        // no kind of the list
+	hide(5, historypath.FormerName(uint64(film), ".nfs.00000009"))    // hidden itself
+	hide(6, historypath.FormerName(999999, "Cut.prproj"))             // no such folder
+	hide(7, historypath.FormerName(uint64(film), "Cut.prproj"))       // a real one
+	w.file("/data/film/Cut.prproj.sb-1a2b3c4d-xY9zQ1/left.prproj", 1) // left in the folder of a save
+	w.rm("/data/film/Cut.prproj.sb-1a2b3c4d-xY9zQ1/left.prproj")
+	r := w.keep()
+	if want := map[string]int{SkipHidden: 2, SkipKind: 1, SkipFolder: 1, SkipGone: 1}; r.Moved != 1 || !maps.Equal(r.Skipped, want) || r.Kinds["dat"] != 1 {
+		t.Errorf("%+v", r)
+	}
+	if vs := w.versions(film, "Cut.prproj"); len(vs) != 1 || vs[0].Size != 7 {
+		t.Errorf("%+v", vs)
+	}
+	// A file that has such an attribute and a name of its own keeps that.
+	ino := w.file("/data/film/B.prproj", 1)
+	w.ok(w.m.SetXattr(w.ctx, ino, historypath.FormerNameAttr, historypath.FormerName(uint64(film), "Cut.prproj"), 0), "xattr")
+	w.save("/data/film/B.prproj", 2)
+	if w.keep(); len(w.versions(film, "Cut.prproj")) != 1 || len(w.versions(film, "B.prproj")) != 1 {
+		t.Error("the attribute counted although the file had its name")
+	}
+	// Removed before the mover came: also those with a hidden name.
+	hide(8, historypath.FormerName(uint64(film), "Cut.prproj"))
+	rules := w.rules()
+	if r, err := w.v.RemoveVersions(bg, uint64(film), "Cut.prproj", 2, &rules); err != nil || r.Count != 2 {
+		t.Errorf("%+v %v", r, err)
+	}
+	if r := w.keep(); r.Moved != 0 || len(w.versions(film, "Cut.prproj")) != 0 {
+		t.Errorf("%+v", r)
 	}
 }

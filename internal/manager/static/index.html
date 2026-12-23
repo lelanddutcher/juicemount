@@ -723,6 +723,7 @@
             <div class="trash-modal-actions">
               <button id="trash-modal-cancel" type="button">Cancel</button>
               <button id="trash-modal-go" type="button" class="danger" disabled>Delete for good</button>
+              <button id="trash-modal-anyway" type="button" class="danger" hidden></button>
             </div>
             <p id="trash-modal-error" class="error" hidden></p>
           </div>
@@ -744,7 +745,8 @@
           <header><h3>State</h3><span id="history-pill" class="overview-card-state"></span></header>
           <p id="history-summary">Loading…</p>
           <ul id="history-warnings" class="overview-jobs"></ul>
-          <button id="history-run" type="button" hidden>Look for new versions now</button>
+          <button id="history-back" type="button" hidden>Move the folder back</button>
+          <button id="history-run" type="button" hidden>Check for new versions now</button>
         </article>
         <p id="history-error" class="error" role="status" hidden></p>
 
@@ -767,13 +769,18 @@
               <input id="history-all-days" type="number" min="1" max="3650" required></label>
             <label class="field"><span>After that, the last version of each hour stays for (days)</span>
               <input id="history-hourly-days" type="number" min="0" max="3650" required></label>
-            <p class="hint">After that, the last version of each day stays.</p>
+            <p class="hint">After that, the last version of each day stays. Hours and days are those of the server's clock (<span id="history-zone"></span>).
+              Of a file that is replaced more than 300 times in a day, only the last version of each ten minutes stays.</p>
             <label class="opt"><input id="history-keep-all" type="checkbox">
               <span><strong>Keep every version for ever</strong></span></label>
-            <label class="field"><span>Space limit (GB; 0 = none). Above it, the oldest versions go first, but never the last one of a file.</span>
+            <label class="field"><span>When a file is deleted, moved or renamed, all versions under its old name leave after (days)</span>
+              <input id="history-gone-days" type="number" min="1" max="3650" required></label>
+            <label class="opt"><input id="history-keep-gone" type="checkbox">
+              <span><strong>Keep the versions of files that are gone for ever</strong></span></label>
+            <label class="field"><span>Space limit (GB; 0 = none). Above it, versions of files that are gone leave first, then the oldest ones. The last version of a file that is there always stays.</span>
               <input id="history-limit" type="number" min="0" step="any" required></label>
             <label class="field"><span>Largest file that is kept (GB)</span>
-              <input id="history-max-size" type="number" min="0.001" step="any" required></label>
+              <input id="history-max-size" type="number" min="0.000001" step="any" required></label>
             <label class="field"><span>Kinds of files (the endings of their names)</span>
               <textarea id="history-kinds" rows="6" spellcheck="false"></textarea></label>
             <p id="history-unkept" class="hint" hidden></p>

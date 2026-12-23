@@ -4,6 +4,7 @@ package voltrash
 
 import (
 	"context"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/utils"
 )
@@ -64,11 +65,24 @@ func perform(ctx context.Context, req *Request, progress func(int)) *Reply {
 			return &Reply{Err: asError(err)}
 		}
 		m.Progress = progress
-		r, err := m.RestoreVersion(ctx, id)
+		zone := time.Local
+		if req.Zone != nil {
+			zone = time.FixedZone("", *req.Zone*60)
+		}
+		r, err := m.RestoreVersion(ctx, id, zone)
 		if err != nil {
 			return &Reply{Err: asError(err)}
 		}
 		return &Reply{Restored: []Restored{*r}}
+	case OpHistoryRemove:
+		if req.History == nil {
+			break
+		}
+		m.Progress = progress
+		r, err := m.RemoveVersions(ctx, req.Folder, string(req.File), req.Count, &req.History.Rules)
+		return &Reply{Removed: r, Err: asError(err)}
+	case OpHistoryBack:
+		return &Reply{Err: asError(m.HistoryBack(ctx, req.Folder))}
 	}
 	return &Reply{Err: &Error{Code: CodeIO, Msg: "unknown operation " + req.Op}}
 }

@@ -2566,6 +2566,7 @@
       $('#trash-modal-go').disabled = e.target.value !== 'DELETE';
     });
     $('#trash-modal-go').addEventListener('click', () => emptyTrashConfirmed());
+    $('#trash-modal-anyway').addEventListener('click', () => emptyTrashConfirmed(true));
     $('#trash-retention-select').addEventListener('change', (e) => {
       setTrashRetention(parseInt(e.target.value, 10));
     });
@@ -2666,6 +2667,7 @@
       if (x.name_cut) lines.push(`The trash kept only the first part of this long name. Check the name and its ending: ${x.restored_at}`);
       if (x.left) lines.push(`${x.left.toLocaleString()} item(s) stay in the trash: older versions, or names that are in use in ${x.restored_at}`);
       if (x.lost) lines.push(`${x.lost.toLocaleString()} item(s) had left the trash already.`);
+      if (x.in_history) lines.push(`${countOf(x.in_history, 'project file')} of ${ok.length > 1 ? x.restored_at : 'this folder'} ${x.in_history === 1 ? 'is' : 'are'} not in it now and ${x.in_history === 1 ? 'has' : 'have'} versions. Look in Version history: a copy can come back from there.`);
     }
     for (const x of all) if (x.error) lines.push(x.error);
     const more = lines.length - 8;
@@ -2900,9 +2902,10 @@
   async function prepareTrashDelete(what) {
     showTrashFlash('Counting…', true);
     try {
-      trashState.confirm = await api('POST', '/api/trash/prepare', what);
+      trashState.confirm = { ...await api('POST', '/api/trash/prepare', what), all: !!what.all };
       $('#trash-error').hidden = true;
-      openTrashModal(trashState.confirm.count, trashState.confirm.bytes, trashState.confirm.inside);
+      const c = trashState.confirm;
+      openTrashModal(c.count, c.bytes, c.inside, c.versions);
     } catch (e) {
       showTrashError('Nothing was deleted: ' + (e.message || e));
     }
@@ -3002,9 +3005,15 @@
   }
 
   // inside: the part of count that an interrupted restore left in the folders.
-  function openTrashModal(count, bytes, inside) {
-    $('#trash-modal-inside').hidden = !inside;
-    $('#trash-modal-inside').textContent = inside ? `${inside.toLocaleString()} of them are inside folders whose restore was interrupted. Restore the folder again to keep them.` : '';
+  // versions: the part of count that the version history lists too.
+  function openTrashModal(count, bytes, inside, versions) {
+    const more = [];
+    if (inside) more.push(`${inside.toLocaleString()} of them are inside folders whose restore was interrupted. Restore the folder again to keep them.`);
+    if (versions) more.push(`${versions.toLocaleString()} of them ${versions === 1 ? 'is the last version of a deleted project file' : 'are the last versions of deleted project files'}. The version history shows ${versions === 1 ? 'it' : 'them'} too, and loses ${versions === 1 ? 'it' : 'them'} with this.`);
+    $('#trash-modal-inside').hidden = !more.length;
+    $('#trash-modal-inside').textContent = more.join(' ');
+    $('#trash-modal-anyway').hidden = true;
+    $('#trash-modal-go').hidden = false;
     $('#trash-modal-count').textContent = count.toLocaleString();
     $('#trash-modal-bytes').textContent = formatBytes(bytes);
     $('#trash-modal-confirm').value = '';
@@ -3018,10 +3027,20 @@
     $('#trash-empty-modal').hidden = true;
   }
 
-  async function emptyTrashConfirmed() {
+  // versionsLost says what a change of the trash costs when the version
+  // history cannot take its versions first; n is -1 when nobody could count.
+  function versionsLost(n) {
+    return n < 0 ? 'versions are lost' : n === 1 ? '1 version is lost' : `${n.toLocaleString()} versions are lost`;
+  }
+
+  // countOf is "1 file" or "3 files".
+  function countOf(n, what) { return n.toLocaleString() + ' ' + what + (n === 1 ? '' : 's'); }
+
+  async function emptyTrashConfirmed(anyway) {
     const err = $('#trash-modal-error');
     err.hidden = true;
     $('#trash-modal-go').disabled = true; // one press, one deletion
+    $('#trash-modal-anyway').disabled = true;
     try {
       // The X-Confirm-Empty: yes header is the server-side gate. We
       // attach it here ALONGSIDE the typed-confirm in the modal so
@@ -3030,10 +3049,20 @@
       const headers = authHeaders();
       headers['X-Confirm-Empty'] = 'yes';
       const opts = { method: 'POST', headers };
-      if (trashState.volume) opts.body = JSON.stringify({ token: trashState.confirm.token });
+      if (trashState.volume) opts.body = JSON.stringify({ token: trashState.confirm.token, anyway: !!anyway });
       const r = await fetch(BASE + '/api/trash/empty', opts);
       if (!r.ok) {
-        const msg = await r.text();
+        let msg = await r.text();
+        if ((r.headers.get('content-type') || '').includes('json')) {
+          const no = JSON.parse(msg);
+          msg = no.error;
+          if (no.can_go_on) {
+            const b = $('#trash-modal-anyway');
+            b.textContent = (trashState.confirm.all ? 'Empty the trash anyway: ' : 'Delete anyway: ') + versionsLost(no.versions);
+            b.hidden = b.disabled = false;
+            $('#trash-modal-go').hidden = true;
+          }
+        }
         throw new Error(msg.trim() || `${r.status} ${r.statusText}`);
       }
       const answer = await r.json();
@@ -3041,8 +3070,10 @@
       const data = await trashOp(answer);
       await refreshTrash();
       const failed = data.failed ? ` ${data.failed.toLocaleString()} could not be deleted: ${data.error}` : '';
+      const asked = trashState.volume ? trashState.confirm.count : 0;
+      const kept = asked > (data.count || 0) + (data.failed || 0) ? ` ${(asked - (data.count || 0) - (data.failed || 0)).toLocaleString()} had left the trash before: the version history took them, or somebody restored them.` : '';
       showTrashFlash(`Deleted ${(data.count || 0).toLocaleString()} item(s), ${formatBytes(data.bytes || 0)}.` +
-        (trashState.volume ? ' The server frees the disk space within about two hours.' : '') + failed, Boolean(failed));
+        (trashState.volume ? ' The server frees the disk space within about two hours.' : '') + kept + failed, Boolean(failed || kept));
     } catch (e) {
       err.textContent = e.message || String(e);
       err.hidden = false;
@@ -3078,11 +3109,24 @@
     }
   }
 
-  async function setTrashRetention(days) {
+  async function setTrashRetention(days, anyway) {
     const err = $('#trash-retention-error');
     err.hidden = true;
     try {
-      await api('PUT', '/api/trash/config', { days: days });
+      // Not api(): the answer 409 has more to say than a message.
+      const r = await fetch(BASE + '/api/trash/config', { method: 'PUT', headers: authHeaders(), body: JSON.stringify({ days: days, anyway: !!anyway }) });
+      if (!r.ok) {
+        const json = (r.headers.get('content-type') || '').includes('json');
+        const no = json ? await r.json() : { error: (await r.text()).trim() };
+        if (no.can_go_on && !anyway) {
+          if (confirm(`${no.error}\n\nChange the time anyway? When the trash is next emptied, ${versionsLost(no.versions)}.`)) {
+            await setTrashRetention(days, true);
+            return;
+          }
+          await loadTrashConfig(); // the menu shows the old time again
+        }
+        throw new Error(no.error || `${r.status} ${r.statusText}`);
+      }
       await loadTrashConfig();
       showTrashFlash(`Retention set to ${days} day(s).`);
     } catch (e) {
@@ -3127,7 +3171,7 @@
     inited: false,
     data: null,       // the last GET /api/history
     trail: [],        // folders from the top to the open one: {ino, name}
-    file: null,       // the open file's name
+    file: null,       // the open file: {name, key}
     seq: 0,           // the newest list request; older answers are dropped
   };
   const GB = 1024 ** 3;
@@ -3145,10 +3189,13 @@
     $('#history-form').addEventListener('submit', (e) => { e.preventDefault(); saveHistory(); });
     $('#history-defaults').addEventListener('click', () => fillHistoryRules(historyState.data.defaults));
     $('#history-keep-all').addEventListener('change', historyDaysState);
+    $('#history-keep-gone').addEventListener('change', historyDaysState);
+    $('#history-back').addEventListener('click', putHistoryBack);
   }
 
   function historyDaysState() {
     for (const id of ['#history-all-days', '#history-hourly-days']) $(id).disabled = $('#history-keep-all').checked;
+    $('#history-gone-days').disabled = $('#history-keep-gone').checked;
   }
 
   function historySay(msg, ok) {
@@ -3183,12 +3230,16 @@
     txt = txt.charAt(0).toUpperCase() + txt.slice(1) + (h.available === false ? '' : '.');
     if (h.status !== 'off') {
       if (h.running) txt += ' Looking for new versions now.';
-      else if (h.last_at) txt += ' Last look: ' + new Date(h.last_at).toLocaleString() + '.';
+      else if (h.last_at) txt += ' Last check for new versions: ' + new Date(h.last_at).toLocaleString() + '.';
       const wait = (h.report || {}).waiting;
-      if (wait) txt += ` ${wait.toLocaleString()} deleted file(s) wait in the trash, where you can still restore them; the history takes them before the trash lets them go.`;
-      const skip = Object.entries((h.report || {}).skipped || {}).filter(([k]) => ['size', 'name', 'linked'].includes(k));
-      for (const [k, n] of skip) {
-        txt += ` ${n.toLocaleString()} replaced file(s) in the trash are not kept: ` + { size: 'too large', name: 'the name is too long', linked: 'they have more than one name' }[k] + '.';
+      if (wait) txt += ` ${countOf(wait, 'deleted file')} still ${wait === 1 ? 'waits' : 'wait'} in the trash, where you can restore ${wait === 1 ? 'it' : 'them'} as always. The history takes the last content before the trash lets it go.`;
+      const skipped = (h.report || {}).skipped || {};
+      const why = { size: 'too large', name: 'the name is too long', linked: 'the file has more than one name' };
+      for (const [k, n] of Object.entries(skipped)) {
+        if (why[k]) txt += ` ${countOf(n, 'replaced file')} in the trash ${n === 1 ? 'is' : 'are'} not kept: ${why[k]}.`;
+      }
+      if (skipped.hidden) {
+        txt += ` ${countOf(skipped.hidden, 'file')} in the trash ${skipped.hidden === 1 ? 'has' : 'have'} lost ${skipped.hidden === 1 ? 'its' : 'their'} name and cannot be kept: a program saved while it still had the old file open. A newer JuiceMount on that Mac writes the name down.`;
       }
     }
     $('#history-summary').textContent = txt;
@@ -3200,6 +3251,7 @@
       list.append(li);
     }
     $('#history-run').hidden = h.status === 'off';
+    $('#history-back').hidden = !h.away;
     renderHistoryUnkept((h.report || {}).kinds || {});
   }
 
@@ -3228,8 +3280,12 @@
     $('#history-keep-all').checked = all;
     $('#history-all-days').value = all ? def.all_days : r.all_days;
     $('#history-hourly-days').value = r.hourly_days;
-    $('#history-limit').value = +(r.space_limit / GB).toFixed(3);
-    $('#history-max-size').value = +(r.max_size / GB).toFixed(3);
+    const gone = r.gone_days < 0;
+    $('#history-keep-gone').checked = gone;
+    $('#history-gone-days').value = gone ? def.gone_days : r.gone_days;
+    $('#history-limit').value = +(r.space_limit / GB).toPrecision(6);
+    $('#history-max-size').value = +(r.max_size / GB).toPrecision(6);
+    $('#history-zone').textContent = historyState.data.zone || 'the server';
     $('#history-kinds').value = r.kinds.join(' ');
     historyDaysState();
   }
@@ -3270,6 +3326,7 @@
         max_size: Math.round($('#history-max-size').value * GB),
         all_days: $('#history-keep-all').checked ? -1 : +$('#history-all-days').value,
         hourly_days: +$('#history-hourly-days').value,
+        gone_days: $('#history-keep-gone').checked ? -1 : +$('#history-gone-days').value,
         space_limit: Math.round($('#history-limit').value * GB),
       });
       historyState.data = d;
@@ -3300,6 +3357,37 @@
     }
   }
 
+  async function putHistoryBack() {
+    const btn = $('#history-back');
+    btn.disabled = true;
+    try {
+      await api('POST', '/api/history/back');
+      await refreshHistory();
+      historySay('The folder of the version history is at its place again.', true);
+    } catch (e) {
+      historySay('Not moved: ' + (e.message || e));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function removeHistory(folder, h, btn) {
+    const n = h.versions.length;
+    const off = historyState.data.trash_days === 0;
+    if (!confirm(`Remove ${n === 1 ? 'the 1 version' : `all ${n.toLocaleString()} versions`} of ${h.name}?\n\n` +
+      (h.live ? 'The file itself does not change. ' : 'The file is not there any more, so its last content goes too. ') +
+      (off ? 'The trash is off: they are gone at once. This cannot be undone.' : 'They go to the trash, like a deleted file, and leave the server when the trash lets go of them.'))) return;
+    btn.disabled = true;
+    try {
+      const r = await api('POST', '/api/history/remove', { folder: folder.ino, key: h.key, count: n });
+      await loadHistoryList();
+      historySay(`${countOf(r.count, 'version')} removed.`, true);
+    } catch (e) {
+      historySay('Not removed: ' + (e.message || e));
+      btn.disabled = false;
+    }
+  }
+
   function historyOpen(trail, file) {
     historyState.trail = trail;
     historyState.file = file || null;
@@ -3313,7 +3401,7 @@
     const { trail, file } = historyState;
     const steps = [{ name: 'Volume', go: () => historyOpen([]) }]
       .concat(trail.map((d, i) => ({ name: d.name, go: () => historyOpen(trail.slice(0, i + 1)) })));
-    if (file) steps.push({ name: file });
+    if (file) steps.push({ name: file.name });
     steps.forEach((s, i) => {
       if (i) nav.append(' / ');
       if (i === steps.length - 1) {
@@ -3367,15 +3455,17 @@
       const rows = [];
       let say = '';
       if (file) {
-        const r = await api('GET', `/api/history/versions?folder=${here.ino}&name=${encodeURIComponent(file)}`);
+        const r = await api('GET', `/api/history/versions?folder=${here.ino}&key=${file.key}`);
+        for (const b of r.beside || []) rows.push(historyBesideRow(b));
         for (const v of r.versions) rows.push(historyVersionRow(v));
-        if (!rows.length) say = 'No version of this file is kept.';
+        say = historyVersionsNote(r);
+        if (r.versions.length) rows.push(historyRemoveRow(here, r));
       } else {
         const l = await api('GET', '/api/history/list' + (here ? '?folder=' + here.ino : ''));
         const dir = (d, notes) => historyRow(d.name + (here ? '/' : ''), () => historyOpen(trail.concat({ ino: d.ino, name: d.name })), notes);
         for (const d of l.folders) rows.push(dir(d, here ? [] : [d.on ? 'Keeps versions' : 'No history: switched off']));
         for (const d of l.gone || []) rows.push(dir(d, ['This folder is gone. Its versions are still here.']));
-        for (const f of l.files) rows.push(historyFileRow(f, l.skip, () => historyOpen(trail, f.name)));
+        for (const f of l.files) rows.push(historyFileRow(f, l.skip, () => historyOpen(trail, { name: f.name, key: f.key })));
         say = historyListNote(l);
       }
       if (seq !== historyState.seq) return;
@@ -3398,11 +3488,11 @@
     const kinds = Object.entries(l.kinds || {}).sort((a, b) => b[1] - a[1]);
     if (kinds.length && !l.skip) {
       const total = kinds.reduce((n, [, c]) => n + c, 0);
-      notes.push(`${total.toLocaleString()} other file(s) here have no history, because of their kind: ` +
+      notes.push(`${countOf(total, 'other file')} here ${total === 1 ? 'has' : 'have'} no history, because of the kind: ` +
         kinds.slice(0, 6).map(([k, n]) => `${n.toLocaleString()} ${k === '?' ? 'without an ending' : '.' + k}`).join(', ') + (kinds.length > 6 ? ', …' : '') + '.');
     }
     if (l.files.some((f) => f.live && !f.versions && !f.skip) && !l.skip) {
-      notes.push('If you saved a file more than once and it still has no history, its program writes over the file in place. Such saves leave no version.');
+      notes.push('If you saved a file more than once and it still has no history, its program writes over the file in place, or hides the old file from an older JuiceMount. Such saves leave no version.');
     }
     if (l.more) notes.push('The list is too long to show all of it.');
     if (l.path && l.path !== '/' && !l.files.length && !l.folders.length && !notes.length) notes.push('Nothing here.');
@@ -3414,6 +3504,7 @@
     const notes = [];
     if (f.versions) notes.push(`${f.versions.toLocaleString()} version${f.versions === 1 ? '' : 's'}, the last one replaced ${at(f.last_at)}`);
     if (!f.live) notes.push('The file is not there any more');
+    if (f.beside) notes.push('Former saves beside it: ' + f.beside.join(', '));
     if (f.skip) notes.push({ text: historyWhy[f.skip] || 'No history', warn: true });
     else if (f.live && !f.versions && !folderSkip) notes.push('No history: no save has replaced it yet');
     else if (f.live && !f.versions) notes.push('No history');
@@ -3424,6 +3515,36 @@
     return historyRow(f.name, f.versions ? open : null, notes, size);
   }
 
+  function historyVersionsNote(h) {
+    const at = (ms) => new Date(ms).toLocaleDateString();
+    const notes = [];
+    if (!h.versions.length) notes.push('No version of this file is kept.');
+    if (!h.live && h.versions.length) {
+      notes.push('The file is not there any more.');
+      if (h.leaves_at) notes.push(`All of its versions leave on ${at(h.leaves_at)}, if it does not come back before.`);
+      else if (historyState.data.settings.gone_days > 0) notes.push(`All of its versions leave ${historyState.data.settings.gone_days} days after it went, if it does not come back before.`);
+    }
+    return notes.join(' ');
+  }
+
+  // historyBesideRow is a former save that the program keeps beside the file.
+  function historyBesideRow(b) {
+    return historyRow('Saved ' + new Date(b.saved_at).toLocaleString(), null, [
+      `${formatBytesHuman(b.size)}. This is ${b.name}, an ordinary file beside it: the program keeps its former save there. Open it as it is.`,
+    ]);
+  }
+
+  function historyRemoveRow(folder, h) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Remove the versions of this file';
+    btn.addEventListener('click', () => removeHistory(folder, h, btn));
+    const li = document.createElement('li');
+    li.className = 'history-remove';
+    li.append(btn);
+    return li;
+  }
+
   function historyVersionRow(v) {
     const at = (ms) => new Date(ms).toLocaleString();
     const btn = document.createElement('button');
@@ -3432,8 +3553,10 @@
     btn.addEventListener('click', async () => {
       btn.disabled = true;
       try {
-        const r = await api('POST', '/api/history/restore', { id: v.id });
-        historySay('The copy is ' + r.restored_at + (r.folder_gone ? '\nIts own folder is not in the volume any more.' : ''), true);
+        const r = await api('POST', '/api/history/restore', { id: v.id, zone: -Math.round(new Date(v.saved_at).getTimezoneOffset()) });
+        const mount = (state.destMount || '/jfs').replace(/\/+$/, '') + '/';
+        const at = r.restored_at.startsWith(mount) ? r.restored_at.slice(mount.length) : r.restored_at;
+        historySay('The copy is on the volume at ' + at + (r.folder_gone ? '\nIts own folder is not in the volume any more.' : ''), true);
       } catch (e) {
         historySay('Restore failed: ' + (e.message || e));
       } finally {

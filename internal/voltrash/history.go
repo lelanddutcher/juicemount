@@ -1,10 +1,12 @@
 package voltrash
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +28,8 @@ import (
 const (
 	OpHistory        = "history"         // one pass of the mover
 	OpHistoryRestore = "history_restore" // a version comes back as a copy
+	OpHistoryRemove  = "history_remove"  // all versions of a file go to the trash
+	OpHistoryBack    = "history_back"    // the history folder was moved: back to its place
 )
 
 // RestoredVersionsDir is the folder at the top of the volume for a version
@@ -44,14 +48,18 @@ type HistoryRules struct {
 	// HourlyDays, then the last one of each day. AllDays < 0 keeps all.
 	AllDays    int `json:"all_days"`
 	HourlyDays int `json:"hourly_days"`
-	// SpaceLimit removes the oldest versions above this many bytes, but never
-	// the last one of a file. 0 is no limit.
+	// SpaceLimit removes versions above this many bytes: first those of files
+	// that are gone, then the oldest, but never the last one of a file that is
+	// there. 0 is no limit.
 	SpaceLimit int64 `json:"space_limit"`
+	// GoneDays: all versions of a file leave this many days after the file was
+	// deleted, moved or renamed. < 0 keeps them.
+	GoneDays int `json:"gone_days"`
 }
 
 // DefaultHistoryRules has no folder switched on.
 func DefaultHistoryRules() HistoryRules {
-	return HistoryRules{Folders: []uint64{}, Kinds: slices.Clone(defaultKinds), MaxSize: 1 << 30, AllDays: 7, HourlyDays: 30, SpaceLimit: 200 << 30}
+	return HistoryRules{Folders: []uint64{}, Kinds: slices.Clone(defaultKinds), MaxSize: 1 << 30, AllDays: 7, HourlyDays: 30, SpaceLimit: 200 << 30, GoneDays: 90}
 }
 
 // defaultKinds are files that people make by hand and save again and again.
@@ -81,17 +89,73 @@ const (
 	SkipFolder = "autosave" // in an autosave or hidden folder
 	SkipOff    = "off"      // its top-level folder is not switched on
 	SkipGone   = "gone"     // its folder is not known any more
+	SkipHidden = "hidden"   // macOS hid its name (hiddenRe), and nobody wrote it down
 )
 
-// kindOfName returns the ending that decides about name. ok is false for a
-// name that is never a version: hidden files, lock files and temporary ones.
+// blendRe: Blender keeps up to 32 former saves as NAME.blend1, .blend2, ...
+var blendRe = regexp.MustCompile(`(?i)^(.+\.blend)([1-9]|[12][0-9]|3[0-2])$`)
+
+// besideRe: programs that use Apple's document classes (TextEdit, Preview) move
+// the old file to such a name before they put the new one in its place, and
+// delete it then. Folders with such a name hold the new file until then.
+var besideRe = regexp.MustCompile(`^(.+)\.sb-[0-9A-Za-z]+-[0-9A-Za-z]+$`)
+
+// hiddenRe: the name that a file gets when it is deleted or replaced while a
+// program has it open (historypath.FormerNameAttr).
+var hiddenRe = regexp.MustCompile(`^\.nfs[0-9A-Fa-f.]+$`)
+
+// backupOf returns the file that name is the former save of, or "". sure is
+// false when only a look at the folder can tell: a person can name a file
+// x.bak too.
+func backupOf(name string) (file string, sure bool) {
+	for _, re := range []*regexp.Regexp{blendRe, besideRe} {
+		if m := re.FindStringSubmatch(name); m != nil {
+			return m[1], true
+		}
+	}
+	file = strings.TrimSuffix(name, "~")
+	if n := len(file) - 4; file == name && n > 0 && strings.EqualFold(file[n:], ".bak") {
+		file = file[:n]
+	}
+	if file == name {
+		return "", false
+	}
+	return file, false
+}
+
+// stemOf takes every backup ending off a name.
+func stemOf(name string) string {
+	for b, _ := backupOf(name); b != ""; b, _ = backupOf(b) {
+		name = b
+	}
+	return name
+}
+
+// fileOf returns the file whose history name belongs to: itself, or the file
+// that it is the former save of. has reports what the folder and its history
+// know.
+func fileOf(name string, has func(string) bool) string {
+	file := name
+	for b, sure := backupOf(name); b != ""; b, sure = backupOf(b) {
+		if sure || has(b) {
+			file = b
+		}
+	}
+	return file
+}
+
+// kindOfName returns the ending that decides about name. A former save counts
+// as its file. ok is false for a name that is never a version: hidden files,
+// lock files and temporary ones.
 func kindOfName(name string) (kind string, ok bool) {
 	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "~$") || strings.HasPrefix(name, "~WR") {
 		return "", false
 	}
-	// Some programs keep the last save as NAME.bak or NAME~.
-	low := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(name), "~"), ".bak")
-	return strings.TrimPrefix(path.Ext(low), "."), true
+	ext := path.Ext(stemOf(name))
+	if ext == "" {
+		ext = path.Ext(name) // "drawing.bak"
+	}
+	return strings.TrimPrefix(strings.ToLower(ext), "."), true
 }
 
 func (r *HistoryRules) keepsKind(kind string) bool {
@@ -99,10 +163,10 @@ func (r *HistoryRules) keepsKind(kind string) bool {
 }
 
 // skipFolder reports a folder whose files are no versions: a hidden one, or
-// one where a program puts its own copies.
+// one where a program puts its own copies or a file that it still writes.
 func skipFolder(name string) bool {
 	low := strings.ToLower(name)
-	if strings.HasPrefix(low, ".") || low == "avid attic" {
+	if strings.HasPrefix(low, ".") || low == "avid attic" || besideRe.MatchString(name) {
 		return true
 	}
 	flat := strings.NewReplacer("-", "", "_", "", " ", "").Replace(low)
@@ -170,36 +234,71 @@ type Version struct {
 	Saved    time.Time // the date the program gave the file
 	Replaced time.Time // when another file took its place, or it was deleted
 	Taken    time.Time // when it came into the history; zero in the trash
+	home     uint64    // its folder in the history; 0 in the trash
 }
 
+// sortVersions puts the newest first. Two names (a file and its former saves)
+// are ordered by the date of the content: the former save is older than the
+// file, also when both were deleted together.
+func sortVersions(vs []Version) {
+	mixed := slices.ContainsFunc(vs, func(v Version) bool { return string(v.ID.Name) != string(vs[0].ID.Name) })
+	slices.SortFunc(vs, func(a, b Version) int {
+		c := 0
+		if mixed {
+			c = b.Saved.Compare(a.Saved)
+		}
+		return cmp.Or(c, b.Replaced.Compare(a.Replaced), cmp.Compare(b.Ino, a.Ino))
+	})
+}
+
+// A file that some program replaces every few seconds would fill the metadata
+// server with versions that nobody can tell apart. When a file has more than
+// busyDay versions of one day, only the last one of each ten minutes stays
+// after an hour.
+const busyDay = 300
+
 // thin returns which of the versions of one file the rules let go. vs is in
-// the order of Replaced, newest first.
+// the order of sortVersions. Hours and days are those of the server's zone.
 func (r *HistoryRules) thin(vs []Version, now time.Time) []bool {
 	drop := make([]bool, len(vs))
 	if r.AllDays < 0 {
 		return drop
 	}
 	day := 24 * time.Hour
+	date := func(v *Version) string { return v.Replaced.Local().Format("2006-01-02") }
+	count := map[string]int{}
+	for i := range vs {
+		count[date(&vs[i])]++
+	}
 	seen := map[string]bool{}
 	for i := range vs {
 		// The age counts from the server's own clock.
 		age := now.Sub(vs[i].Taken)
-		hour, date := vs[i].Replaced.Local().Format("2006-01-02 15 MST"), vs[i].Replaced.Local().Format("2006-01-02")
+		at := vs[i].Replaced.Local()
+		date, hour := date(&vs[i]), at.Format("2006-01-02 15 MST")
+		ten := hour + strconv.Itoa(at.Minute()/10)
 		switch {
 		case age <= time.Duration(r.AllDays)*day:
+			drop[i] = seen[ten] && count[date] > busyDay && age > time.Hour
 		case age <= time.Duration(r.AllDays+r.HourlyDays)*day:
 			drop[i] = seen[hour]
 		default:
 			drop[i] = seen[date]
 		}
-		seen[hour], seen[date] = true, true
+		seen[ten], seen[hour], seen[date] = true, true, true
 	}
 	return drop
+}
+
+// expired: the file is gone since that time, and that is too long ago.
+func (r *HistoryRules) expired(since, now time.Time) bool {
+	return r.GoneDays >= 0 && now.Sub(since) > time.Duration(r.GoneDays)*24*time.Hour
 }
 
 // sidecar is a "._NAME" file that was NAME's for some time.
 type sidecar struct {
 	ino     uint64
+	home    uint64 // its folder in the history
 	leaf    string
 	written time.Time
 	until   time.Time // when it was replaced or deleted; zero for the one that is there now
@@ -257,8 +356,16 @@ type HistoryReport struct {
 	Moved      int    `json:"moved"`
 	MovedBytes int64  `json:"moved_bytes"`
 	// Waiting counts the last contents of deleted files: they stay in the
-	// trash until a quarter of its time is left.
-	Waiting int `json:"waiting"`
+	// trash until a quarter of its time is left. WaitHours has them by the
+	// hour of the trash they are in: a whole hour leaves at once.
+	Waiting   int            `json:"waiting"`
+	WaitHours map[string]int `json:"wait_hours,omitempty"`
+	// LeftHour is the oldest hour with a version that this pass wanted to take
+	// and did not.
+	LeftHour string `json:"left_hour,omitempty"`
+	// Late counts last contents that this pass took although the trash should
+	// have let them go already.
+	Late int `json:"late,omitempty"`
 	// More: the pass stopped at its limit; the next one goes on.
 	More bool `json:"more,omitempty"`
 	// Skipped counts, by reason, replaced and deleted files that are in the
@@ -273,6 +380,7 @@ type HistoryReport struct {
 	// Only with Thin.
 	Usage     *HistoryUsage `json:"usage,omitempty"`
 	Thinned   int           `json:"thinned,omitempty"`
+	Gone      int           `json:"gone,omitempty"`       // removed because their file is gone for GoneDays
 	OverSpace int           `json:"over_space,omitempty"` // removed for the space limit
 	StillOver bool          `json:"still_over,omitempty"` // only last versions are left
 }
@@ -289,7 +397,18 @@ type HistoryDir struct {
 	Name string // for a folder that is gone, its last path
 }
 
-// HistoryFile is a file of a list.
+// TrashLeaves is when the trash lets go of what it got in an hour (the name
+// of the hour's folder): JuiceFS counts from the start of the hour.
+func TrashLeaves(hour string, days int) (time.Time, bool) {
+	t, err := time.Parse(hourLayout, hour)
+	return t.Add(time.Duration(days) * 24 * time.Hour), err == nil
+}
+
+// TrashHour is the name of the hour's folder for a time.
+func TrashHour(t time.Time) string { return t.UTC().Format(hourLayout) }
+
+// HistoryFile is a file of a list, together with its former saves
+// (NAME.blend1, NAME.bak, NAME~).
 type HistoryFile struct {
 	Name     string
 	Live     bool // it is there now
@@ -302,7 +421,27 @@ type HistoryFile struct {
 	// InPlace: the file was written over after it took its place. What it had
 	// before that is not kept.
 	InPlace bool
-	ino     uint64
+	// Beside are the former saves that are ordinary files beside it now.
+	Beside []BesideFile
+	ino    uint64
+}
+
+// BesideFile is a former save that a program keeps beside its file.
+type BesideFile struct {
+	Name  string
+	Size  int64
+	Saved time.Time
+}
+
+// FileHistory is everything about one file and its former saves.
+type FileHistory struct {
+	Name     string
+	Live     bool
+	Versions []Version // newest first
+	Beside   []BesideFile
+	// GoneSince is when the clean-up first saw that nothing of it is there any
+	// more; zero while something is, or before that.
+	GoneSince time.Time
 }
 
 // inPlaceSlack: the clocks of two computers differ.
