@@ -30,13 +30,21 @@ final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, QLPreviewP
         panel.delegate = self
         panel.reloadData()
 
+        // macOS gives the panel the keyboard a moment later. When the panel
+        // closes, the keyboard is back where it was.
         if !panel.isVisible {
-            panel.makeKeyAndOrderFront(nil)
+            panel.orderFront(nil)
         }
     }
 
     @MainActor
+    var isVisible: Bool {
+        QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible
+    }
+
+    @MainActor
     func hide() {
+        guard isVisible else { return }
         QLPreviewPanel.shared().orderOut(nil)
     }
 
@@ -54,8 +62,13 @@ final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, QLPreviewP
     // MARK: - QLPreviewPanelDelegate
 
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        // Pass arrow key navigation through to the panel's default behavior
-        return false
+        // The panel has the keyboard: Command-Y closes it as it opened it.
+        // Everything else is the panel's own behavior.
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+              event.charactersIgnoringModifiers == "y" else { return false }
+        MainActor.assumeIsolated { hide() }
+        return true
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: QLPreviewItem!) -> NSRect {

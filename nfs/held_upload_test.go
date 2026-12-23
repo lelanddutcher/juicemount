@@ -823,3 +823,73 @@ func TestReclaimWaitsForTheSettleLoop(t *testing.T) {
 		t.Fatalf("the name stays held: %v", err)
 	}
 }
+
+// Another file under the name does not prove our upload, also with its length
+// and date: the local copy stays.
+func TestAnotherFileDoesNotProveAHeldUpload(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	const name = "clip.mov"
+	dest := filepath.Join(root, name)
+	body, theirs := patternedPayload(8192, 3), patternedPayload(8192, 9)
+	ran := failLastStepOnce(d, name, func() {
+		was, err := os.Stat(dest)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		swapFile(t, dest, theirs)
+		if err := os.Chtimes(dest, was.ModTime(), was.ModTime()); err != nil {
+			t.Error(err)
+		}
+	})
+	simulateNFSCreateThenWrite(t, jfs, name, body, 8192)
+	spool.sweepOnce(0)
+	active, ok := spool.LookupActive(name)
+	if !ok {
+		t.Fatal("precondition: no spool entry")
+	}
+	local := active.SpoolFilePath()
+	untilTrue(t, "the held upload", func() bool {
+		drainAllForTest(t, d)
+		return *ran && !anyHeld(d)
+	})
+	untilNothingHeld(t, spool, d)
+	requireVolume(t, root, name, theirs)
+	requireSetAsideFile(t, spool, local, string(body), true)
+}
+
+// The mount can answer "no such file" for a moment, for a file that is there.
+// One such answer does not set the local copy aside.
+func TestOneMissingLookIsNoProof(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	const name = "clip.mov"
+	dest := filepath.Join(root, name)
+	body := patternedPayload(8192, 3)
+	ran := failLastStepOnce(d, name, func() {
+		if err := os.Rename(dest, dest+".gone"); err != nil {
+			t.Error(err)
+		}
+	})
+	admit, looks := d.onDrainAdmission, 0
+	d.SetOnDrainAdmission(func(p string) *namespaceOperation {
+		if *ran {
+			if looks++; looks == heldCompletionLooks {
+				if err := os.Rename(dest+".gone", dest); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		return admit(p)
+	})
+	simulateNFSCreateThenWrite(t, jfs, name, body, 8192)
+	spool.sweepOnce(0)
+	untilTrue(t, "the held upload", func() bool {
+		drainAllForTest(t, d)
+		return *ran && !anyHeld(d)
+	})
+	untilNothingHeld(t, spool, d)
+	requireVolume(t, root, name, body)
+	if n := setAsideCount(t, spool); looks < heldCompletionLooks || n != 0 {
+		t.Errorf("after %d looks %d files are set aside, want none", looks, n)
+	}
+}

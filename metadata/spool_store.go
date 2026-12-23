@@ -1,6 +1,8 @@
 package metadata
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -673,10 +675,12 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 			return nil, err
 		}
 		m := SpoolPathMigration{OldID: r.ID, NewID: r.ID, OldPath: r.NFSPath, NewPath: newRowPath}
-		var oIno, oMt, oCt, oLen, oEpoch int64
+		var oIno, oMt, oCt, oLen, oEpoch, claimCt, claimSize, claimDone int64
 		var oHold string
-		if err := tx.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, clone_hold
-		 FROM spool_entries WHERE id=?`, r.ID).Scan(&oIno, &oMt, &oCt, &oLen, &oEpoch, &oHold); err != nil {
+		var claimSHA []byte
+		if err := tx.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, clone_hold,
+		 claim_ctime_ns, claim_sha256, claim_size, claim_done FROM spool_entries WHERE id=?`, r.ID).
+			Scan(&oIno, &oMt, &oCt, &oLen, &oEpoch, &oHold, &claimCt, &claimSHA, &claimSize, &claimDone); err != nil {
 			return nil, fmt.Errorf("spool migrate-paths base %d: %w", r.ID, err)
 		}
 		if oEpoch < 0 {
@@ -712,10 +716,12 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 			// holes look like a complete local copy after requeue.
 			res, err := tx.Exec(
 				`INSERT INTO spool_entries (nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at,
-				 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, clone_hold, pause_since_ns, retry_after_ns, qualification_hold, retired_by)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, clone_hold, pause_since_ns, retry_after_ns, qualification_hold, retired_by,
+				 claim_ctime_ns, claim_sha256, claim_size, claim_done)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				newRowPath, r.SpoolFile, r.Size, r.SHA256, DrainReady, r.DrainAttempts, r.LastError, r.SuspectZeroTail, r.PunchedEnd, r.CreatedAt.Unix(), now,
 				bIno, bMt, bCt, bLen, int64(newEpoch), oHold, pauseNS, retryNS, r.QualificationHold, r.RetiredBy,
+				claimCt, claimSHA, claimSize, claimDone,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("spool migrate-paths requeue %d: %w", r.ID, err)
@@ -1049,7 +1055,8 @@ func (s *SpoolStore) DeferReady(id int64, due time.Time) error {
 func (s *SpoolStore) RequeueUnadmittedDrain(item DrainCommitItem) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	res, err := s.db.Exec(`UPDATE spool_entries SET drain_state='ready',updated_at=?
+	// Its bytes are on the server, also when an earlier send made the claim.
+	res, err := s.db.Exec(`UPDATE spool_entries SET drain_state='ready',updated_at=?,claim_sha256=sha256,claim_size=size
  WHERE id=? AND nfs_path=? AND spool_file=? AND size=? AND drain_state='draining' AND punched_end=0
  AND NOT EXISTS (SELECT 1 FROM spool_completion_holds h WHERE h.spool_id=spool_entries.id)
  AND NOT EXISTS (SELECT 1 FROM spool_bindings b WHERE b.spool_id=spool_entries.id)`,
@@ -1705,8 +1712,10 @@ func (k SpoolBaseKind) String() string {
 //	claimed  base_ino > 0, base_ctime_ns = -1; base_mtime_ns = 1 when the
 //	         inode is a complete, synced stage this row installed (Staged);
 //	         otherwise base_mtime_ns and base_len are the file as it was
-//	         before this row's first write to it, or 0 when that is unknown,
-//	         and claim_ctime_ns is its change time then
+//	         before this row's first write to it, or with claim_done as the
+//	         finished upload left it, or 0 when that is unknown, and
+//	         claim_ctime_ns is its change time then. claim_sha256 and
+//	         claim_size are of the bytes that the upload sends
 //	moved    base_ino > 0, base_ctime_ns = -2, base_mtime_ns, base_len
 //	replace  base_ino > 0, base_ctime_ns = -3, base_mtime_ns, base_len
 //
@@ -1724,6 +1733,15 @@ type SpoolBase struct {
 	// synced before installing it at the name, not an in-place rewrite that
 	// may have stopped part way. A retry may adopt it without writing.
 	Staged bool
+	// SentSHA and SentLen (claimed only) are the checksum and the length of what
+	// the upload with this claim sends. The application can save into the row
+	// again afterwards; a server file with this checksum is still the row's own.
+	SentSHA string
+	SentLen int64
+	// Uploaded (claimed only): the times and the length are the file as the
+	// finished upload left it, and the row still holds the bytes that it sent.
+	// It is bound to the checksum, so any other bytes in the row end it.
+	Uploaded bool
 }
 
 const (
@@ -1804,9 +1822,11 @@ func (s *SpoolStore) Owner() *Store { return s.owner.Load() }
 
 // DrainBase returns the row's base identity and accepted lease epoch.
 func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
-	var ino, mt, ct, ln, epoch, claimCt int64
-	err := s.db.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns
-	 FROM spool_entries WHERE id=?`, id).Scan(&ino, &mt, &ct, &ln, &epoch, &claimCt)
+	var ino, mt, ct, ln, epoch, claimCt, sentLen, done int64
+	var saved, sent []byte
+	err := s.db.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns,
+	 sha256, claim_sha256, claim_size, claim_done FROM spool_entries WHERE id=?`, id).
+		Scan(&ino, &mt, &ct, &ln, &epoch, &claimCt, &saved, &sent, &sentLen, &done)
 	if err != nil {
 		return SpoolBase{}, 0, err
 	}
@@ -1814,8 +1834,14 @@ func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
 		epoch = 0
 	}
 	base := spoolBaseFromColumns(ino, mt, ct, ln)
-	if base.Kind == SpoolBaseClaimed && base.MtimeNs != 0 {
-		base.CtimeNs = claimCt
+	if base.Kind == SpoolBaseClaimed {
+		if len(sent) == sha256.Size {
+			base.SentSHA, base.SentLen = string(sent), sentLen
+		}
+		if base.MtimeNs != 0 {
+			base.CtimeNs = claimCt
+			base.Uploaded = done != 0 && base.SentSHA != "" && bytes.Equal(sent, saved)
+		}
 	}
 	return base, uint64(epoch), nil
 }
@@ -1842,6 +1868,39 @@ func (s *SpoolStore) ClaimDrainBaseStaged(id int64, ino uint64) error {
 	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, Staged: true})
 }
 
+// ClaimUploaded records the server's file as the finished upload left it. The
+// caller read these values directly after the upload's own last change.
+func (s *SpoolStore) ClaimUploaded(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length, Uploaded: true})
+}
+
+// MoveUploaded follows this Mac's own rename of the uploaded file, which changes
+// nothing but the change time. It reports whether the row had that record.
+func (s *SpoolStore) MoveUploaded(id int64, ino uint64, fromCtimeNs, toCtimeNs int64) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.Exec(`UPDATE spool_entries SET claim_ctime_ns=?
+	 WHERE id=? AND base_ino=? AND base_ctime_ns=? AND claim_done=1 AND claim_ctime_ns=?`,
+		toCtimeNs, id, int64(ino), spoolBaseCtimeClaim, fromCtimeNs)
+	if err != nil {
+		return false, fmt.Errorf("spool move uploaded %d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// DoubtUploaded keeps the claim and drops what says that the file is complete:
+// the retry then reads the server's copy.
+func (s *SpoolStore) DoubtUploaded(id int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if _, err := s.db.Exec(`UPDATE spool_entries SET base_mtime_ns=0, base_len=0, claim_ctime_ns=0, claim_done=0
+	 WHERE id=? AND base_ctime_ns=?`, id, spoolBaseCtimeClaim); err != nil {
+		return fmt.Errorf("spool doubt uploaded %d: %w", id, err)
+	}
+	return nil
+}
+
 func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase) error {
 	cIno, cMt, cCt, cLen := b.columns()
 	if cIno <= 0 {
@@ -1849,8 +1908,9 @@ func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?
-	 WHERE id=? AND drain_state=?`, cIno, cMt, cCt, cLen, b.CtimeNs, id, DrainDraining)
+	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?,
+	 claim_sha256=sha256, claim_size=size, claim_done=? WHERE id=? AND drain_state=?`,
+		cIno, cMt, cCt, cLen, b.CtimeNs, b.Uploaded, id, DrainDraining)
 	if err != nil {
 		return fmt.Errorf("spool claim base %d: %w", id, err)
 	}
@@ -1872,9 +1932,10 @@ func (s *SpoolStore) RestoreDrainBase(id int64, ino uint64, prev SpoolBase) erro
 	pIno, pMt, pCt, pLen := prev.columns()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?
+	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?,
+	 claim_sha256=?, claim_size=?, claim_done=?
 	 WHERE id=? AND drain_state=? AND base_ino=? AND base_mtime_ns=? AND base_ctime_ns=?`,
-		pIno, pMt, pCt, pLen, prev.CtimeNs, id, DrainDraining, wIno, wMt, wCt)
+		pIno, pMt, pCt, pLen, prev.CtimeNs, []byte(prev.SentSHA), prev.SentLen, prev.Uploaded, id, DrainDraining, wIno, wMt, wCt)
 	if err != nil {
 		return fmt.Errorf("spool restore base %d: %w", id, err)
 	}

@@ -23,12 +23,16 @@ import (
 //
 //	the file as it was before the first write  rewrite from the start
 //	an empty file                               rewrite from the start
+//	the file as this row's finished upload left it
+//	                                            nothing, or a rewrite when the
+//	                                            application saved again since
 //	a start of this Mac's copy                  continue after it
+//	the version that an upload of this row sent rewrite from the start
 //	anything else                               conflict copy; not one byte changes
 //
-// Only the third case reads from the server: at most the bytes the earlier
-// attempt sent. The comparison stops at the first difference, and what it
-// proves is not sent again.
+// Only the last three cases read from the server: at most what an earlier
+// attempt sent, and once more for its checksum. The comparison stops at the first
+// difference, and what it proves is not sent again.
 
 // ownBytes is the result of reading the destination. It speaks for the file
 // identity it was made for (st) and for no other.
@@ -62,8 +66,9 @@ func claimedByRow(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat
 		st.Mode&unix.S_IFMT == unix.S_IFREG && uint64(st.Ino) == base.Ino && !stagedClaimAdoptable(row, base, st, tainted)
 }
 
-// claimedOriginal reports whether st is still the file as it was before this
-// row's first write to it: the app stopped between the claim and the truncate.
+// claimedOriginal reports whether st is still the file that the claim describes:
+// as it was before this row's first write to it (the app stopped between the
+// claim and the truncate), or as this row's finished upload left it.
 func claimedOriginal(base metadata.SpoolBase, st *unix.Stat_t) bool {
 	return base.MtimeNs != 0 && base.CtimeNs != 0 && st.Size == base.Len &&
 		st.Mtim.Nano() == base.MtimeNs && st.Ctim.Nano() == base.CtimeNs
@@ -89,17 +94,30 @@ func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base meta
 			return ownBytes{}, err
 		}
 		own.landed = bytes.Equal(sum, row.SHA256)
-	} else {
+		return own, nil
+	}
+	if st.Size <= row.Size {
 		same, err := d.serverStartsLocalCopy(rt, dest, row.SpoolFile, st.Size)
 		if err != nil {
 			return ownBytes{}, err
 		}
 		if same {
 			own.keep = st.Size
-		} else {
-			own.why = "the file changed after this drain started writing it"
+			return own, nil
 		}
 	}
+	// The application saved into the row after an upload of it: the server's file
+	// is then the version that this upload sent, and it may be rewritten.
+	if base.SentSHA != "" && base.SentSHA != string(row.SHA256) && st.Size == base.SentLen {
+		sum, _, err := d.nsHashFile(rt, dest)
+		if err != nil {
+			return ownBytes{}, err
+		}
+		if string(sum) == base.SentSHA {
+			return own, nil
+		}
+	}
+	own.why = "the file changed after this drain started writing it"
 	return own, nil
 }
 
@@ -138,12 +156,13 @@ func (d *Drainer) serverStartsLocalCopy(rt drainRoute, dest, local string, size 
 
 // replaceMayHaveLanded reports whether the replacing rename of an atomic save
 // can already have landed: the app stopped between that rename and the record
-// of it. The name then holds another inode with this save's length and exact
-// time; proveOwnBytes compares the checksum. Without this check the save would
-// conflict with itself.
-func replaceMayHaveLanded(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat_t, mtimeNs int64) bool {
+// of it. The name then holds another inode with this save's length;
+// proveOwnBytes compares the checksum. Without this check the save would
+// conflict with itself. The date does not decide: an application can have set
+// another one since.
+func replaceMayHaveLanded(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat_t) bool {
 	return base.Kind == metadata.SpoolBaseReplace && st.Mode&unix.S_IFMT == unix.S_IFREG && uint64(st.Ino) != base.Ino &&
-		st.Size == row.Size && mtimeNs != 0 && st.Mtim.Nano() == mtimeNs && len(row.SHA256) == sha256.Size
+		st.Size == row.Size && len(row.SHA256) == sha256.Size
 }
 
 // startDrainWriteAt cuts f to keep bytes and puts the next Write there.
