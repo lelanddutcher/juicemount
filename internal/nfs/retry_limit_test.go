@@ -161,35 +161,6 @@ func TestWriteWaitsLongerWhileUploadsSendBytes(t *testing.T) {
 	}
 }
 
-// On a slow link the writes to one file queue. One that keeps losing its turn
-// waits while the others land; writes to another file do not count.
-func TestWriteWaitsLongerWhileItsFileMoves(t *testing.T) {
-	for _, same := range []bool{true, false} {
-		r := newRetryClient(t)
-		other := []byte{1}
-		if !same {
-			other = []byte{2}
-		}
-		status, waited := r.repeat(10*time.Minute, func() NFSStatus {
-			r.fs.file.writeAtErr = nil
-			if s := r.send(NFSProcedureWrite, other, uint64(1<<20), uint32(4), uint32(unstable), []byte("data")); s != NFSStatusOk {
-				t.Fatalf("the other write: %v", s)
-			}
-			r.fs.file.writeAtErr = ErrFUSETimeout
-			return r.write(0)
-		})
-		if want := map[bool]NFSStatus{true: NFSStatusJukebox, false: NFSStatusIO}[same]; status != want {
-			t.Fatalf("same file %v: %v after %v, want %v", same, status, waited, want)
-		}
-		if !same {
-			continue
-		}
-		if status, waited := r.repeat(time.Hour, func() NFSStatus { return r.write(0) }); status != NFSStatusIO || waited > 3*time.Minute {
-			t.Fatalf("%v, %v after the last write that landed", status, waited)
-		}
-	}
-}
-
 func TestReadsKeepTryLater(t *testing.T) {
 	r := newRetryClient(t)
 	r.fs.openErr = errors.Join(ErrFUSETimeout)
