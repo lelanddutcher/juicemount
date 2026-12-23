@@ -419,9 +419,11 @@ def turn_part(s):
     """A volume mounted by hand, whose own backup job wants a turn all the time."""
     s.client("job", "--backup-meta", "2", env={"SKIP_BACKUP_META_CHECK": "true"})
     t, end, saved = utcnow(), time.time() + DUMPS * DUMP_EVERY * 1.25 + 5, 0
+    state = "saves and reads"
     while time.time() < end and len(s.dumps_since(t)) < DUMPS:
         text = "take %d" % saved
         if s.run("job", "echo %s > /jfs/data/turn && cat /jfs/data/turn" % text, check=False).stdout.decode().strip() != text:
+            state = "an error after %d saves" % saved
             break
         saved += 1
         time.sleep(0.5)
@@ -429,7 +431,7 @@ def turn_part(s):
     s.drop("job")
     row("%s: dumps on time beside a client's own backup job" % s.title, "%d of %d" % (DUMPS, DUMPS), "%d of %d" % (min(len(s.dumps_since(t)), DUMPS), DUMPS),
         "%.0f s; the client's job asked %d times" % (time.time() - end + DUMPS * DUMP_EVERY * 1.25 + 5, log.count("key lastBackup")))
-    row("%s: that client's mount" % s.title, "saves and reads", "saves and reads" if saved > DUMPS and "backup metadata" not in log else "%d saves, then an error" % saved)
+    row("%s: that client's mount" % s.title, "saves and reads", state if "backup metadata" not in log else state + ", but its job took a turn")
 
 
 # ---- the Data safety card ----------------------------------------------------
