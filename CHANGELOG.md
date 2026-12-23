@@ -19,6 +19,18 @@
   `juicemount-setup.sh --upgrade`; no Mac needs a new key. **Before you update the server,
   update every Mac to 0.5.0 or newer, and mount by hand only with `--no-bgjob --backup-meta 0`:**
   an older app takes the server's turn for the metadata backup, and then there is none.
+- **A client login can no longer take the server's backup turn.** All backup jobs of
+  a volume share one record of the last backup. A volume mounted by hand with plain
+  `juicefs mount` wrote that record too, and the server then skipped its own backup.
+  The proxy now lets only the server's logins write it. Such a mount works as
+  before; its log says that the backup turn was refused.
+- **The farm's folders for posters, proxies and waveforms hold files only.** A Mac can
+  still make and delete `.juicemount/derivatives/<file number>/` and all files in it.
+  It can no longer put a folder inside, or move folders into or out of
+  `.juicemount/derivatives`.
+- **Many deletes at once are no longer refused.** The proxy opened and closed so many
+  connections to Redis that a long mass delete used up its network ports, and a program
+  then saw "Read-only file system". It keeps 64 connections open now (before: 8).
 - **Data safety reads the newest metadata backup** and says whether you can use it:
   empty, cut off, damaged, no dump, from another volume, much smaller than the ones
   before it, or dated in the future. Before, it looked only at the date in the
