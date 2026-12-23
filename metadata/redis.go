@@ -353,7 +353,7 @@ type RedisClient struct {
 	lateFolders    lateFolders // deletions that had to wait
 	unsentRows     unsentRows  // files a list from the server left alone
 	settled        settledFolders
-	scansDone      atomic.Int64 // SCANs that ended without an error
+	scansDone      atomic.Int64 // SCANs that made the feed trusted
 	noAttrFeed     atomic.Bool  // a session is up that does not report file changes
 	// peerGate holds another client's later content changes of a file
 	// until its interval ends (finding R1, peer_refresh_gate.go).
@@ -1571,6 +1571,7 @@ func (rc *RedisClient) finishScanBaseline(token scanBaselineToken) error {
 	rc.attrRetryMu.Unlock()
 	if rc.sessionActive {
 		rc.sessionClean = token.events == rc.eventGeneration
+		rc.scansDone.Add(1)
 		rc.setEngagement(keyspaceEnabled)
 	}
 	return nil
@@ -1635,6 +1636,7 @@ func (rc *RedisClient) completeScanPublication(token scanBaselineToken, syncedAt
 	rc.attrRetryMu.Unlock()
 	if rc.sessionActive {
 		rc.sessionClean = token.events == rc.eventGeneration
+		rc.scansDone.Add(1)
 		rc.setEngagement(keyspaceEnabled)
 	}
 	published = true
@@ -2831,7 +2833,6 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 			// a pending replay would only repeat the same SCAN.
 			rc.unqualifiedSyncSkipped.Store(false)
 			rc.qualifiedFollowUp.Store(false)
-			rc.scansDone.Add(1)
 		}
 	}()
 	var pruneSnapshot map[string]int

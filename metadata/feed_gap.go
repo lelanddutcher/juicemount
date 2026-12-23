@@ -331,9 +331,11 @@ func (rc *RedisClient) runCatchUp() {
 			continue
 		}
 		feedCatchUps.Add(1)
-		start := time.Now()
+		start, done := time.Now(), rc.scansDone.Load()
 		err := rc.syncUnlessDone()
-		trusted := keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled
+		// Not the state now: a gap that came right after the SCAN's end does
+		// not make it one in vain.
+		trusted := rc.scansDone.Load() != done
 		c.mu.Lock()
 		if !c.lastGap.IsZero() { // the SCAN at the start of the app does not count
 			c.lastStart = start
@@ -347,7 +349,7 @@ func (rc *RedisClient) runCatchUp() {
 		default: // also when a new cut or a new burst ended it
 			c.wasted++
 		}
-		if !trusted && rc.feedNeedsScan() {
+		if rc.feedNeedsScan() {
 			c.wanted = true
 		}
 		wait = c.waitLocked(time.Now(), onFarLink())
@@ -627,6 +629,7 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 	if blocked || !rc.sessionActive || !rc.scanCoversGapLocked(token) {
 		return errScanOutdated
 	}
+	rc.scansDone.Add(1)
 	rc.setEngagement(keyspaceEnabled)
 	rc.mu.Lock()
 	start := rc.lastSyncStartedAt

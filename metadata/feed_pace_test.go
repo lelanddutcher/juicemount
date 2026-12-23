@@ -314,6 +314,33 @@ func TestScanThatACutEndsIsInVain(t *testing.T) {
 	}
 }
 
+// A gap that comes right after the end of a SCAN does not make that one a SCAN
+// in vain.
+func TestGapRightAfterAScanDoesNotCountAgainstIt(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	l.wait("the first catch-up is over", func() bool { return !l.rc.catchUpPending() })
+	l.rc.noteFeedSession(time.Now().Add(-time.Minute)) // no wait for the link to hold
+	first := l.scans.Load() + 1
+	var once sync.Once
+	l.rc.testBeforePruneLadderPersist = func() {
+		done := l.rc.scansDone.Load()
+		once.Do(func() {
+			go func() {
+				for l.rc.scansDone.Load() == done { // counted, and not returned yet
+				}
+				l.rc.promoteToScan("test")
+			}()
+		})
+	}
+	start := time.Now()
+	l.rc.promoteToScan("test")
+	l.wait("two SCANs", func() bool { return l.scans.Load() == first+1 && l.state() == keyspaceEnabled })
+	if took := time.Since(start); took > catchUpSettle*3/4 {
+		t.Errorf("the second one waited %s", took)
+	}
+}
+
 func (rc *RedisClient) sessionOpenForTest() bool {
 	rc.lifecycleMu.Lock()
 	defer rc.lifecycleMu.Unlock()
