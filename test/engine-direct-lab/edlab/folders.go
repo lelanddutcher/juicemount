@@ -170,7 +170,7 @@ func caseReopen(l *lab, r *result) {
 		begin := time.Now()
 		for i := range small {
 			one := time.Now()
-			got, err := readUncached(vol + "/" + name(i))
+			got, err := readWhole(vol+"/"+name(i), piece)
 			if err != nil || sum(got) != sum(content(uint64(8000+i), piece)) {
 				wrong++
 				logf("a read failed or gave other bytes: %v", err)
@@ -195,6 +195,20 @@ func caseReopen(l *lab, r *result) {
 	r.set("seconds_without_a_pause", round(young))
 	r.check("every read gave the right bytes", wrong == 0, "%d wrong", wrong)
 	l.rec.report(r)
+}
+
+// readWhole reads a small file with one request that goes past its end, as
+// applications on a Mac do. io.ReadAll starts with 512 bytes, and the server
+// answers such a read by another route.
+func readWhole(path string, size int) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECT, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, 2*size)
+	n, err := f.Read(buf)
+	return buf[:n], err
 }
 
 // pinGenerations names each pin's incarnation: a pin that is made again gets
