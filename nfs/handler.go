@@ -1802,26 +1802,42 @@ func (h *JuiceMountHandler) setInPlaceSize(path string, size int64, ino uint64) 
 	h.writeSizeIno[path] = ino
 }
 
-// onFreshSize: a row that was read from Redis after our last change of path is
-// about to land. A size below the mark is then another client's version. Called
-// under the Store's publication locks; must not query it.
-func (h *JuiceMountHandler) onFreshSize(path string, size int64) {
+// onFreshSize: a row that was read from Redis is about to land. proven: the
+// read began after our last change of path. A size below the mark is then
+// another client's version, and the mark goes. If that is not proven, the mark
+// stays and the file is read again. Called under the Store's publication
+// locks; must not query it.
+func (h *JuiceMountHandler) onFreshSize(path string, size int64, proven bool) (again bool) {
 	h.writeSizeMu.Lock()
-	if _, inPlace := h.writeSizeIno[path]; inPlace && size < h.writeSizes[path] {
+	defer h.writeSizeMu.Unlock()
+	if _, inPlace := h.writeSizeIno[path]; !inPlace || size >= h.writeSizes[path] {
+		return false
+	}
+	if proven {
 		h.dropWriteSizeLocked(path)
 	}
-	h.writeSizeMu.Unlock()
+	return !proven
 }
 
 // markedSize is row's size, or name's mark if that is larger and of the same
 // file. Read the row first: a mark goes before the row that ends it lands.
 func (h *JuiceMountHandler) markedSize(name string, row *metadata.Entry) int64 {
 	h.writeSizeMu.Lock()
-	defer h.writeSizeMu.Unlock()
-	if ino, inPlace := h.writeSizeIno[name]; inPlace && ino != row.Inode {
+	size := h.writeSizes[name]
+	ino, inPlace := h.writeSizeIno[name]
+	h.writeSizeMu.Unlock()
+	if size <= row.Size {
 		return row.Size
 	}
-	return max(row.Size, h.writeSizes[name])
+	// The row of the marked file can have got another inode since: the real one
+	// for a local one. A local one that no file of the volume is known for
+	// yet counts for any (the size is then not known to be of another file).
+	if inPlace && !h.store.SameFile(ino, row.Inode) {
+		if _, known := h.store.FileOnVolume(ino); known {
+			return row.Size
+		}
+	}
+	return size
 }
 
 // touchWriteSizeLocked stamps a writeSizes entry as freshly written so the
@@ -1863,6 +1879,8 @@ func (h *JuiceMountHandler) moveWriteSize(oldpath, newpath string, tree bool) {
 		for name := range h.writeSizes {
 			if strings.HasPrefix(name, oldpath+"/") {
 				names = append(names, name)
+			} else if strings.HasPrefix(name, newpath+"/") {
+				h.dropWriteSizeLocked(name) // of a file the folder replaced
 			}
 		}
 	}

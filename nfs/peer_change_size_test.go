@@ -583,7 +583,7 @@ func TestLateRowOfOurOwnWriteDoesNotShrinkTheFile(t *testing.T) {
 // The row of another client's new file can land before Redis has been read
 // (a teammate's rename event). Our mark is of the old file: it must not count.
 func TestInPlaceMarkIsOfOneFile(t *testing.T) {
-	h := &JuiceMountHandler{writeSizes: map[string]int64{}}
+	h := &JuiceMountHandler{store: &metadata.Store{}, writeSizes: map[string]int64{}}
 	h.setInPlaceSize("f.mov", 1500014, 42)
 	for _, tc := range []struct {
 		ino        uint64
@@ -593,16 +593,16 @@ func TestInPlaceMarkIsOfOneFile(t *testing.T) {
 			t.Errorf("inode %d with %d bytes shows %d, want %d", tc.ino, tc.size, got, tc.want)
 		}
 	}
-	h.onFreshSize("f.mov", 1500014) // our own bytes, read back: a late event can still follow
+	h.onFreshSize("f.mov", 1500014, true) // our own bytes, read back: a late event can still follow
 	if _, ok := h.writeSizes["f.mov"]; !ok {
 		t.Error("our own size, read back, ended the mark")
 	}
-	h.onFreshSize("f.mov", 700)
+	h.onFreshSize("f.mov", 700, true)
 	if _, ok := h.writeSizes["f.mov"]; ok {
 		t.Error("another client's shorter version left the mark")
 	}
 	h.trackWriteSize("f.mov", 100) // a save in the spool
-	h.onFreshSize("f.mov", 0)
+	h.onFreshSize("f.mov", 0, true)
 	if h.writeSizes["f.mov"] != 100 {
 		t.Error("a feed ended the mark of a save that waits for its upload")
 	}

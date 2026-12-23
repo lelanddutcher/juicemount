@@ -1577,7 +1577,7 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
 		return err
 	}
-	deferred := len(owned) > 0
+	deferred, folderAgain := rc.readAgain(dirInode, toUpsert, owned)
 
 	// B4' burst-ordering fix: requeue newly-discovered child dirs into the
 	// LIVE push coalescer (wired only while a subscription is up), so a
@@ -1648,6 +1648,9 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 	}
 	rc.lifecycleMu.Unlock()
 	rc.ownedDeferrals.clearRace(dirInode)
+	if !folderAgain {
+		rc.ownedDeferrals.clearOvertaken(dirInode)
+	}
 	rc.offerCacheCandidates(toUpsert, token)
 
 	jmlog.Info("metadata keyspace push: reconcileDir",

@@ -738,6 +738,9 @@ type attrSpan struct {
 	// fenced: refuse this row if the mirror has moved on (overtaken).
 	from   MirrorToken
 	fenced bool
+	// again is the Store's answer: read this one file again. The row was
+	// overtaken, or it landed and does not settle the size (onFreshSize).
+	again bool
 }
 
 // overtaken reports that the mirror row changed while e was read from Redis,
@@ -747,6 +750,14 @@ type attrSpan struct {
 func (e *Entry) overtaken(version MirrorToken, inode uint64, size int64) bool {
 	return e.span != nil && e.span.fenced && !e.IsDir && e.span.from != version &&
 		(e.Inode != inode || e.Size != size)
+}
+
+// proven reports that e is known to be newer than this client's last change
+// of the name: the mirror row did not change during the read (a SCAN has its
+// epoch for that). A row that changed and has e's size and file lands too, but
+// proves nothing: a late event of our own can have set that size.
+func (e *Entry) proven(version MirrorToken) bool {
+	return e.span == nil || !e.span.fenced || e.span.from == version
 }
 
 // spanPreimage is what bulkInsertBatchWithEpoch knew of a row before it.

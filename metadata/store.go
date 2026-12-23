@@ -309,7 +309,7 @@ type Store struct {
 	// Conditional SCAN and scoped prune publish exact pre-mutation inodes under
 	// Store locks; this hook must not call back into Store.
 	onScanContentInvalidated func(path string, oldInode uint64)
-	onFreshSize              func(path string, size int64)
+	onFreshSize              func(path string, size int64, proven bool) (again bool)
 	onContentReset           func()
 	// onContentChanged fires only for a juicemount:metadata create/update that
 	// changes an existing file (not this client's own echo). Guarded by mu.
@@ -812,13 +812,23 @@ func (s *Store) SetOnScanContentInvalidated(fn func(path string, oldInode uint64
 
 // SetOnFreshSize registers a hook for each file row that a SCAN, a folder
 // reconcile or the attribute push publishes, called just before the row shows.
-// Such a row was read after this client's last change of the name: the epoch
-// (SCAN) or the row's version (Entry.overtaken) refuses an older one. The hook
-// must not call into Store.
-func (s *Store) SetOnFreshSize(fn func(path string, size int64)) {
+// proven: the row was read after this client's last change of the name (the
+// SCAN's epoch, or the row's version: Entry.proven). For another row the hook
+// can ask to read the file again. It must not call into Store.
+func (s *Store) SetOnFreshSize(fn func(path string, size int64, proven bool) (again bool)) {
 	s.mu.Lock()
 	s.onFreshSize = fn
 	s.mu.Unlock()
+}
+
+// confirmSize tells the hook that Redis has e's size, for a read that changes
+// nothing. e is the row as it was before the read.
+func (s *Store) confirmSize(e *Entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if at := s.pathCache[e.Path]; s.onFreshSize != nil && at != nil && at.Version == e.Version && at.Size == e.Size {
+		s.onFreshSize(e.Path, e.Size, true)
+	}
 }
 
 // NotifyContentInvalidated invokes the byte-cache hook outside s.mu. Callers
@@ -2205,14 +2215,31 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	// foreground mutation owns: its CAS would fail after the backing change
 	// (foreground_owner.go). Checked under writeMu, like every capture.
 	foreground := make(map[string]struct{})
+	unproven := make(map[string]*attrSpan) // rows that land, see Entry.proven
 	if expected != nil {
 		for _, e := range snapshots {
 			old := cached[e.Path]
-			if s.ForegroundOwned(e.Path) || old.present && e.overtaken(old.version, old.inode, old.span.size) {
+			held := s.ForegroundOwned(e.Path)
+			gone := false
+			if !held && !old.present && e.span != nil && e.span.fenced && !e.span.from.IsZero() {
+				// The row left RAM during the read: evicted, or renamed or
+				// deleted by this client. Then the answer must not bring it back.
+				var one int
+				err := tx.QueryRow(`SELECT 1 FROM entries WHERE path=?`, e.Path).Scan(&one)
+				if gone = err == sql.ErrNoRows; err != nil && !gone {
+					return StoreEpoch{}, err
+				}
+			}
+			if !held && (gone || old.present && e.overtaken(old.version, old.inode, old.span.size)) {
+				held, e.span.again = true, true // the caller has the same span
+			}
+			if held {
 				foreground[e.Path] = struct{}{}
 				if owned != nil {
 					*owned = append(*owned, e.Path)
 				}
+			} else if !e.proven(old.version) {
+				unproven[e.Path] = e.span
 			}
 		}
 	}
@@ -2422,7 +2449,10 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	s.mu.Lock()
 	for _, e := range committed {
 		if s.onFreshSize != nil && expected != nil && !e.IsDir {
-			s.onFreshSize(e.Path, e.Size)
+			span := unproven[e.Path]
+			if again := s.onFreshSize(e.Path, e.Size, span == nil); again && span != nil {
+				span.again = true
+			}
 		}
 		if old := cached[e.Path]; expected != nil && old.present && !old.isDir && !old.local && !e.IsDir {
 			// The row had a local number from another client's event.

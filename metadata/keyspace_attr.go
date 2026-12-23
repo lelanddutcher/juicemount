@@ -280,6 +280,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 			}
 			ctime, ctimeOK := decodeInodeAttrCtime([]byte(str))
 			if e.Mtime.Equal(mtime) && e.MtimeNsecKnown && e.Size == size {
+				rc.store.confirmSize(e)
 				if !ctimeOK {
 					continue
 				}
@@ -379,6 +380,9 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 			continue
 		}
 		refreshed++
+		if e.span != nil && e.span.again {
+			deferred = append(deferred, e.Inode)
+		}
 		if e.span != nil && e.span.lateCommit {
 			late++
 		}
