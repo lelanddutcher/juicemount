@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -173,6 +174,16 @@ type volumeFile struct {
 
 func inodeOf(info os.FileInfo) uint64 { return info.Sys().(*syscall.Stat_t).Ino }
 
+// ctimeOf reads the change time; Linux and macOS name the field differently.
+func ctimeOf(info os.FileInfo) syscall.Timespec {
+	st := reflect.ValueOf(info.Sys()).Elem()
+	f := st.FieldByName("Ctim")
+	if !f.IsValid() {
+		f = st.FieldByName("Ctimespec")
+	}
+	return f.Interface().(syscall.Timespec)
+}
+
 func (f volumeFile) kind() byte {
 	if f.IsDir() {
 		return 2
@@ -182,11 +193,11 @@ func (f volumeFile) kind() byte {
 
 // attr is JuiceFS's Attr.Marshal, as far as the feeds read it.
 func (f volumeFile) attr() string {
-	b, st := make([]byte, 71), f.Sys().(*syscall.Stat_t)
+	b, ctime := make([]byte, 71), ctimeOf(f.FileInfo)
 	binary.BigEndian.PutUint64(b[23:], uint64(f.ModTime().Unix()))
 	binary.BigEndian.PutUint32(b[31:], uint32(f.ModTime().Nanosecond()))
-	binary.BigEndian.PutUint64(b[35:], uint64(st.Ctim.Sec))
-	binary.BigEndian.PutUint32(b[43:], uint32(st.Ctim.Nsec))
+	binary.BigEndian.PutUint64(b[35:], uint64(ctime.Sec))
+	binary.BigEndian.PutUint32(b[43:], uint32(ctime.Nsec))
 	binary.BigEndian.PutUint64(b[51:], uint64(f.Size()))
 	return string(b)
 }
