@@ -174,7 +174,8 @@ const MaxPathProofs = 64
 // ReadParentPathProofs asks ReadParentPathProof's question for up to
 // MaxPathProofs paths in one round trip. Each answer is atomic by itself; the
 // answers together are not. The first command carries the script, the others
-// name it: about 200 bytes for each path instead of 2.5 KB.
+// name it: about 200 bytes for each path instead of 2.5 KB. When no command got
+// an answer, it returns an error.
 func (rc *RedisClient) ReadParentPathProofs(ctx context.Context, formatUUID string, paths []PathProofRequest) ([]PathProofResult, error) {
 	if _, ok := ctx.Deadline(); !ok || rc == nil || rc.redisDB() == nil || len(paths) > MaxPathProofs {
 		return nil, ErrReadPathProof
@@ -197,13 +198,19 @@ func (rc *RedisClient) ReadParentPathProofs(ctx context.Context, formatUUID stri
 		return out, nil
 	}
 	started := time.Now()
-	_, _ = pipe.Exec(ctx) // each command keeps its own error
+	_, execErr := pipe.Exec(ctx) // each command keeps its own error
 	elapsed := time.Since(started)
+	answered := false
 	for i, cmd := range cmds {
 		if cmd != nil {
 			rows, err := cmd.Slice()
+			var reply redis.Error
+			answered = answered || err == nil || errors.As(err, &reply)
 			out[i].Proof, out[i].Err = parseReadProof(formatUUID, paths[i].Path, parts[i], paths[i].ExpectedInodes, rows, err, sizes[i], elapsed)
 		}
+	}
+	if !answered {
+		return nil, fmt.Errorf("%w: no answer: %v", ErrReadPathProof, execErr)
 	}
 	return out, nil
 }

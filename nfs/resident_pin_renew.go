@@ -26,8 +26,9 @@ func (p *OwnedPinProvider) PathOutdated(e pin.Entry) bool {
 
 // ProvePaths asks the server about the entries, many in one round trip. Only the
 // server's own answer that another file or version is at a path is a refusal. A
-// file whose row or blocks were read again is one too, without a question: only
-// a worker can check its bytes, and they are on this disk.
+// file whose row was read again is one too, without a question: only a worker can
+// check its bytes, and they are on this disk. A pin that only lost its list of
+// blocks gets it back from the server (relist).
 func (p *OwnedPinProvider) ProvePaths(ctx context.Context, entries []pin.Entry) []pin.PathAnswer {
 	out := make([]pin.PathAnswer, len(entries))
 	b := p.h.cacheBinding.Load()
@@ -38,6 +39,9 @@ func (p *OwnedPinProvider) ProvePaths(ctx context.Context, entries []pin.Entry) 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(b.workCtx, cancel)()
+	if !p.relist(ctx, b, entries, out) {
+		return out
+	}
 	for start := 0; start < len(entries); start += metadata.MaxPathProofs {
 		end := min(start+metadata.MaxPathProofs, len(entries))
 		if !p.provePathBatch(ctx, b, entries[start:end], out[start:end]) {
@@ -45,6 +49,60 @@ func (p *OwnedPinProvider) ProvePaths(ctx context.Context, entries []pin.Entry) 
 		}
 	}
 	return out
+}
+
+// relist gives the pins back their lists of blocks where only the list was
+// dropped: the same row, the same folders, no writer. A block of juicefs never
+// changes its bytes, so the same list with all its blocks on this disk is the
+// file that the pin has checked, and nothing is read. With another list, or a
+// block that is gone, the pin goes back to the workers. False: no answer.
+func (p *OwnedPinProvider) relist(ctx context.Context, b *cacheBinding, entries []pin.Entry, out []pin.PathAnswer) bool {
+	var asked []int // index in entries
+	var files []cache.GraphRequest
+	r := p.h.cacheReader.Load()
+	for i, e := range entries {
+		live, ok := p.authority(e)
+		if !ok || live.token.Valid() || live.reader != r || !p.sameRow(live) {
+			continue
+		}
+		asked = append(asked, i)
+		files = append(files, cache.GraphRequest{Inode: live.identity.Inode, Attr: cache.ResidentAttr{Size: live.identity.Size, MtimeNS: live.identity.MtimeNS, Valid: true}})
+	}
+	if len(files) == 0 {
+		return true
+	}
+	images, err := r.RefetchGraphs(ctx, files)
+	b.refuseIdentity(err)
+	for n, image := range images {
+		if image.Digest == "" { // no answer, or another version: the path's proof tells
+			continue
+		}
+		e := entries[asked[n]]
+		live, ok := p.authority(e)
+		if !ok {
+			continue
+		}
+		if image.Digest != live.blocks || !r.BlocksOnDisk(ctx, image) {
+			if ctx.Err() == nil {
+				out[asked[n]] = pin.PathRefused
+			}
+			continue
+		}
+		if token, err := r.ResidentEOF(live.identity.Inode, files[n].Attr); err == nil && image.Token.Valid() {
+			p.renewToken(e, token)
+		}
+	}
+	return err == nil
+}
+
+func (p *OwnedPinProvider) renewToken(e pin.Entry, token cache.ResidentToken) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := e.Path + "\x00" + e.Generation
+	if live, ok := p.live[key]; ok {
+		live.token = token
+		p.live[key] = live
+	}
 }
 
 // pathProofTimeout bounds one round trip of provePathBatch.
@@ -68,8 +126,10 @@ func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, 
 		if !ok {
 			continue
 		}
-		if !p.sameFile(live) {
+		if !p.sameRow(live) {
 			out[i] = pin.PathRefused
+		}
+		if out[i] == pin.PathRefused { // also by relist
 			continue
 		}
 		name := live.identity.Path
@@ -87,6 +147,8 @@ func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, 
 	if err != nil || len(answers) != len(questions) || !b.session.MatchesRemoteObservation(epoch) {
 		return false
 	}
+	var refused []metadata.CachePathObservation
+	defer func() { b.forgetPaths(refused...) }()
 	for n, answer := range answers {
 		switch {
 		case errors.Is(answer.Err, metadata.ErrReadProofVolume):
@@ -94,11 +156,13 @@ func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, 
 			return false
 		case errors.Is(answer.Err, metadata.ErrReadProofOtherFile),
 			answer.Err == nil && !metadata.CachePathProofMatches(selected, observed[n], answer.Proof):
-			b.forgetPath(ctx, observed[n])
+			refused = append(refused, observed[n])
 			out[asked[n]] = pin.PathRefused
 		case answer.Err != nil:
 		case b.paths.ConfirmCachePathContext(ctx, selected, observed[n], answer.Proof) == nil:
-			out[asked[n]] = pin.PathProven
+			if live, ok := p.authority(entries[asked[n]]); ok && live.token.Valid() {
+				out[asked[n]] = pin.PathProven
+			}
 		}
 	}
 	return true
@@ -122,4 +186,18 @@ func (b *cacheBinding) endWork() {
 	if b.workClosed && b.workActive == 0 {
 		close(b.workDone)
 	}
+}
+
+// pinnedInodes are the files whose block lists the cache reader must keep.
+func (h *JuiceMountHandler) pinnedInodes() (map[uint64]struct{}, error) {
+	out := map[uint64]struct{}{}
+	pins := h.pinStore.Load()
+	if pins == nil {
+		return out, nil
+	}
+	paths, err := pins.PinInodes()
+	for _, inode := range paths {
+		out[inode] = struct{}{}
+	}
+	return out, err
 }

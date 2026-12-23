@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -134,8 +136,7 @@ func TestGuardGivesBackARecordThatAReadEnded(t *testing.T) {
 	}
 }
 
-// The app read the file's row or its list of blocks again and found the same
-// file. That ends "ready". The guard sends the pin to the workers, who find all
+// The app read the file's row again and found the same file. That ends "ready". The guard sends the pin to the workers, who find all
 // bytes on this disk; without it the pin waited for hours.
 func TestGuardMakesAPinAgainAfterItsRowWasReadAgain(t *testing.T) {
 	for name, change := range map[string]func(*testing.T, *boundCacheFixture){
@@ -150,7 +151,6 @@ func TestGuardMakesAPinAgainAfterItsRowWasReadAgain(t *testing.T) {
 			x.jfs.handler.incActiveWriter(pinnedClip)
 			x.jfs.handler.decActiveWriter(pinnedClip)
 		},
-		"list of blocks": func(_ *testing.T, x *boundCacheFixture) { x.jfs.handler.invalidateReadCaches(pinnedClip) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			x, pins, pf, provider := readyPin(t)
@@ -493,5 +493,236 @@ func TestReadyPinIsRestoredOnlyWithItsRecord(t *testing.T) {
 				t.Fatalf("restored %d: %v", n, err)
 			}
 		})
+	}
+}
+
+// restartRecords reads the records of proven paths from SQLite again, as the
+// next start of the app does.
+func restartRecords(t *testing.T, x *boundCacheFixture) {
+	t.Helper()
+	paths, err := metadata.OpenCachePathEligibility(x.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.jfs.handler.cacheBinding.Load().paths = paths
+}
+
+func waitForWork(t *testing.T, b *cacheBinding) {
+	t.Helper()
+	waitForPin(t, "the end of the question", func() bool {
+		b.workMu.Lock()
+		defer b.workMu.Unlock()
+		return b.workActive == 0
+	})
+}
+
+// The server's refusal comes later than the read waits, or the store is busy
+// until the read has given up. Without a network the old bytes are refused then
+// and after a restart.
+func TestLateRefusalIsRememberedOverARestart(t *testing.T) {
+	for _, storeBusy := range []bool{false, true} {
+		t.Run(map[bool]string{false: "a late answer", true: "a busy store"}[storeBusy], func(t *testing.T) {
+			x := newBoundCacheFixture(t)
+			if got, _, err := readClip(x); err != nil || got[0] != 'B' {
+				t.Fatalf("first read: %v", err)
+			}
+			h := x.jfs.handler
+			b := h.cacheBinding.Load()
+			id, _ := x.store.LookupCachedFileIdentity(pinnedClip)
+			folderRead(t, x, metadata.MakeEntry("other.bin", false, 10, time.Unix(1700000001, 7), 5555))
+			setRedisEdge(t, x, 2, "clip.mov", meta.TypeFile, 4243)
+			setRedisAttr(t, x, 4243, meta.TypeFile, 2, uint64(len(x.want)), 1700000500)
+			folderRead(t, x, folderRow("media", 2, 1700000090))
+			held, release, written := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			x.store.SetOnScanContentInvalidated(func(string, uint64) { close(held); <-release })
+			actual := b.readProof
+			var refusals atomic.Int64
+			b.readProof = func(ctx context.Context, uuid, name string, ids []uint64) (metadata.RedisPathProof, error) {
+				proof, err := actual(ctx, uuid, name, ids)
+				if errors.Is(err, metadata.ErrReadProofOtherFile) && refusals.Add(1) == 1 {
+					if storeBusy {
+						go func() {
+							defer close(written)
+							folderRead(t, x, metadata.MakeEntry("other.bin", false, 10, time.Unix(1700000800, 7), 5555))
+						}()
+						<-held
+					} else {
+						time.Sleep(250 * time.Millisecond)
+					}
+				}
+				return proof, err
+			}
+			got := make([]byte, 4096)
+			n, err := h.readCacheBlock(context.Background(), h.cacheReader.Load(), id, id.Inode, 0, got, 150*time.Millisecond)
+			if n != 0 || err == nil {
+				t.Fatalf("%d old bytes: %v", n, err)
+			}
+			if storeBusy {
+				close(release)
+				<-written
+			}
+			waitForWork(t, b)
+			if refusals.Load() != 1 {
+				t.Fatalf("%d refusals", refusals.Load())
+			}
+			x.session.SetOnline(false)
+			for _, restarted := range []bool{false, true} {
+				if restarted {
+					restartRecords(t, x)
+				}
+				if n, err := h.readCacheBlock(context.Background(), h.cacheReader.Load(), id, id.Inode, 0, got, time.Second); n != 0 || !errors.Is(err, cache.ErrCacheMiss) {
+					t.Fatalf("restarted %v: %d old bytes, %v", restarted, n, err)
+				}
+			}
+		})
+	}
+}
+
+// The app dropped a ready pin's list of blocks and nothing else. The guard gets
+// the list again: the same list and all blocks on this disk give "ready" back
+// without a byte read. Anything else goes to the workers, or stays as it is.
+func TestGuardFetchesADroppedListAgain(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*testing.T, *boundCacheFixture)
+		want   pin.PathAnswer
+	}{
+		"the same list": {func(*testing.T, *boundCacheFixture) {}, pin.PathProven},
+		"the same list, a new date of the folder": {func(t *testing.T, x *boundCacheFixture) {
+			setRedisAttr(t, x, 2, meta.TypeDirectory, 1, 0, 1700000500)
+			folderRead(t, x, folderRow("media", 2, 1700000500))
+		}, pin.PathProven},
+		"another list": {func(t *testing.T, x *boundCacheFixture) {
+			writeBlock(t, x, 78, x.want)
+			setRedisList(t, x, boundChunkKey(0), 78, len(x.want))
+		}, pin.PathRefused},
+		"a block is gone": {func(t *testing.T, x *boundCacheFixture) {
+			if err := os.Remove(writeBlock(t, x, 77, x.want)); err != nil {
+				t.Fatal(err)
+			}
+		}, pin.PathRefused},
+		"a block is cut short": {func(t *testing.T, x *boundCacheFixture) {
+			if err := os.Truncate(writeBlock(t, x, 77, x.want), 100); err != nil {
+				t.Fatal(err)
+			}
+		}, pin.PathRefused},
+		"another version": {func(t *testing.T, x *boundCacheFixture) {
+			setRedisAttr(t, x, x.ino, meta.TypeFile, 2, uint64(len(x.want)), 1700000001)
+		}, pin.PathRefused},
+		"another file at the path": {func(t *testing.T, x *boundCacheFixture) {
+			setRedisEdge(t, x, 2, "clip.mov", meta.TypeFile, 4243)
+		}, pin.PathRefused},
+		"a list that makes no sense": {func(t *testing.T, x *boundCacheFixture) {
+			if err := x.rdb.RPush(context.Background(), boundChunkKey(0), "short").Err(); err != nil {
+				t.Fatal(err)
+			}
+		}, pin.PathNoAnswer},
+		"no server": {func(_ *testing.T, x *boundCacheFixture) { x.session.SetOnline(false) }, pin.PathNoAnswer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, pins, _, provider := readyPin(t)
+			before, _ := pins.Get(pinnedClipPath)
+			x.jfs.handler.invalidateReadCaches(pinnedClip)
+			if pins.IsPinnedReady(pinnedClipPath) {
+				t.Fatal("ready without a list of blocks")
+			}
+			tc.change(t, x)
+			if got := guard(t, provider, pins); got != tc.want {
+				t.Fatalf("answer %d, want %d", got, tc.want)
+			}
+			if pins.IsPinnedReady(pinnedClipPath) != (tc.want == pin.PathProven) {
+				t.Fatalf("ready %v", pins.IsPinnedReady(pinnedClipPath))
+			}
+			if tc.want != pin.PathProven {
+				return
+			}
+			if after, _ := pins.Get(pinnedClipPath); after.Generation != before.Generation || !saveMayReplace(t, x) {
+				t.Fatal("made again, or not strict")
+			}
+			x.session.SetOnline(false)
+			if got, n, err := readClip(x); err != nil || !bytes.Equal(got, x.want[:n]) {
+				t.Fatalf("without a server: %d, %v", n, err)
+			}
+		})
+	}
+}
+
+// A pin that came back at a restart gets its list again too.
+func TestGuardFetchesTheListOfARestoredPin(t *testing.T) {
+	x, pins, pf, provider := readyPin(t)
+	pins.RevokeReady(pinnedClipPath)
+	if n, err := pf.RestoreReady(context.Background()); err != nil || n != 1 {
+		t.Fatalf("restored %d: %v", n, err)
+	}
+	x.jfs.handler.invalidateReadCaches(pinnedClip)
+	if got := guard(t, provider, pins); got != pin.PathProven || !pins.IsPinnedReady(pinnedClipPath) {
+		t.Fatalf("answer %d", got)
+	}
+}
+
+// Many lists in several round trips, a file with several lists among them. A
+// server that is gone in the middle leaves the files before it with theirs.
+func TestRefetchGraphsInSeveralRoundTrips(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	r := x.jfs.handler.cacheReader.Load()
+	const small = 1500
+	pipe := x.rdb.Pipeline()
+	attr := func(size uint64) string {
+		return string((&meta.Attr{Typ: meta.TypeFile, Parent: 2, Length: size, Mtime: 1700000000, Mtimensec: 123}).Marshal())
+	}
+	record := func(slice uint64, size uint32) string {
+		var b [24]byte
+		binary.BigEndian.PutUint64(b[4:12], slice)
+		binary.BigEndian.PutUint32(b[12:16], size)
+		binary.BigEndian.PutUint32(b[20:24], size)
+		return string(b[:])
+	}
+	ctx := context.Background()
+	const long = 3*cache.ChunkSize + 5
+	var files []cache.GraphRequest
+	add := func(inode uint64, size int64) {
+		pipe.Set(ctx, "i"+strconv.FormatUint(inode, 10), attr(uint64(size)), 0)
+		for c := int64(0); c*cache.ChunkSize < size; c++ {
+			n := min(size-c*cache.ChunkSize, cache.ChunkSize)
+			pipe.RPush(ctx, "c"+strconv.FormatUint(inode, 10)+"_"+strconv.FormatInt(c, 10), record(inode*100+uint64(c), uint32(n)))
+		}
+		files = append(files, cache.GraphRequest{Inode: inode, Attr: cache.ResidentAttr{Size: size, MtimeNS: 1700000000*1e9 + 123, Valid: true}})
+	}
+	add(1<<40, long)
+	for i := range small {
+		add(1<<41+uint64(i), 100)
+	}
+	add(1<<42, long)
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	files[7].Attr.Size++ // another version than the server has
+	got, err := r.RefetchGraphs(ctx, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, image := range got {
+		if (image.Digest == "") != (i == 7) || i != 7 && !image.Token.Valid() {
+			t.Fatalf("file %d: %q", i, image.Digest)
+		}
+	}
+	last := got[len(got)-1].Graph()
+	if len(last.Chunks) != 4 || last.Chunks[3].Extents[0].SliceID != 1<<42*100+3 || last.Chunks[3].Extents[0].Len != 5 {
+		t.Fatalf("the long file: %+v", last.Chunks)
+	}
+	// A reconnect compares the same lists, in several round trips too.
+	if kept, dropped, err := r.RevalidateMappings(ctx); err != nil || kept != 4+small-1+4 || dropped != 0 {
+		t.Fatalf("kept %d, dropped %d: %v", kept, dropped, err)
+	}
+	// A list that changed on the server ends the promise of its file.
+	token := got[0].Token
+	x.rdb.Del(ctx, "c"+strconv.FormatUint(1<<40, 10)+"_3")
+	if kept, dropped, err := r.RevalidateMappings(ctx); err != nil || dropped != 1 || token.Valid() {
+		t.Fatalf("kept %d, dropped %d, promise kept %v: %v", kept, dropped, token.Valid(), err)
+	}
+	if err := x.rdb.Set(ctx, "setting", `{"UUID":"other-volume","BlockSize":4096}`, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.RefetchGraphs(ctx, files[:2]); !errors.Is(err, cache.ErrVolumeBinding) || got[0].Digest != "" {
+		t.Fatalf("another volume: %v", err)
 	}
 }

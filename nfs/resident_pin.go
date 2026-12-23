@@ -43,6 +43,7 @@ type pinLiveAuthority struct {
 	writerGeneration uint64
 	reader           *cache.Reader
 	token            cache.ResidentToken
+	blocks           string // digest of the file's block list, "" when unknown
 }
 
 type ownedPinJob struct {
@@ -57,6 +58,7 @@ type ownedPinJob struct {
 	reader           *cache.Reader
 	token            cache.ResidentToken
 	tokenSet         bool
+	blocks           string
 	releaseOnce      sync.Once
 	admission        *readAdmission
 }
@@ -303,12 +305,14 @@ func (j *ownedPinJob) Complete(ctx context.Context, digest [sha256.Size]byte) ([
 	}
 	j.token = token
 	j.tokenSet = true
-	if _, err := r.FlushResidentImage(ctx, j.identity.Inode, expected, digest); err != nil {
+	image, err := r.FlushResidentImage(ctx, j.identity.Inode, expected, digest)
+	if err != nil {
 		if errors.Is(err, cache.ErrResidentDigest) {
 			return nil, pinCompleteFailure("resident_bytes", pinCompleteFailure("bytes_digest", pin.ErrAuthorityUnavailable))
 		}
 		return nil, pinCompleteFailure("resident_flush", errors.Join(pin.ErrAuthorityUnavailable, err))
 	}
+	j.blocks = image.Digest
 	if !j.current() {
 		return nil, pinCompleteFailure("current_after_flush", pin.ErrAuthorityUnavailable)
 	}
@@ -370,7 +374,7 @@ func (j *ownedPinJob) Finalize(ctx context.Context, e pin.Entry) (bool, error) {
 	}
 	p := j.provider
 	p.mu.Lock()
-	p.live[e.Path+"\x00"+e.Generation] = pinLiveAuthority{generation: e.Generation, witness: witness, authorityDigest: sha256.Sum256(e.Authority), identity: j.identity, writerGeneration: j.writerGeneration, reader: j.reader, token: j.token}
+	p.live[e.Path+"\x00"+e.Generation] = pinLiveAuthority{generation: e.Generation, witness: witness, authorityDigest: sha256.Sum256(e.Authority), identity: j.identity, writerGeneration: j.writerGeneration, reader: j.reader, token: j.token, blocks: j.blocks}
 	p.mu.Unlock()
 	admitted, err := p.pins.AdmitReady(e)
 	if err != nil || !admitted || !j.current() {
@@ -427,13 +431,18 @@ func (p *OwnedPinProvider) settled(e pin.Entry, live pinLiveAuthority) bool {
 	return valid && binding == live.witness.Binding
 }
 
-// sameFile reports that the mirror has the same row of the file in the same
-// folders, and that nothing has dropped its list of blocks.
+// sameFile is sameRow, and nothing has dropped the file's list of blocks.
 func (p *OwnedPinProvider) sameFile(live pinLiveAuthority) bool {
+	return live.token.Valid() && p.sameRow(live)
+}
+
+// sameRow reports that the mirror has the same row of the file in the same
+// folders, and that nobody has written the file here.
+func (p *OwnedPinProvider) sameRow(live pinLiveAuthority) bool {
 	name := live.identity.Path
 	gen, _ := p.writerSnapshot(name)
 	id, found := p.h.store.LookupCachedFileIdentity(name)
-	return found && id == live.identity && gen == live.writerGeneration && live.token.Valid() &&
+	return found && id == live.identity && gen == live.writerGeneration &&
 		p.h.cacheBinding.Load().paths.CachePathObservationCurrent(live.witness.Observed)
 }
 
@@ -473,6 +482,9 @@ func (p *OwnedPinProvider) ValidateReady(ctx context.Context, e pin.Entry) bool 
 		return false
 	}
 	live := pinLiveAuthority{generation: e.Generation, witness: w, authorityDigest: sha256.Sum256(e.Authority), identity: id, writerGeneration: gen, reader: r, token: token}
+	if image, err := r.ExportContentGraph(id.Inode, cache.ResidentAttr{Size: id.Size, MtimeNS: id.MtimeNS, Valid: true}); err == nil {
+		live.blocks = image.Digest
+	}
 	if !p.holds(e, live) || verifyOwnedPinBytes(ctx, r, id, w.Digest, token) != nil {
 		return false
 	}

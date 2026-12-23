@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/cache"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -146,6 +147,7 @@ func (h *JuiceMountHandler) readCacheBlockTraced(ctx context.Context, r *cache.R
 			if err != nil {
 				return 0, err
 			}
+			r.DropOtherVersion(inode, cache.ResidentAttr{Size: current.Size, MtimeNS: current.MtimeNS, Valid: true})
 		case !b.paths.CachePathHolds(selected, current):
 			// No server to ask. Only a folder above the file may have a new
 			// date since the path was proven, nothing else.
@@ -247,11 +249,25 @@ func (b *cacheBinding) qualifyPath(ctx context.Context, selected metadata.CacheP
 	}
 }
 
-// forgetPath ends the promise for a path that the server refused. The RAM record
-// goes in any case. A row that stays in SQLite (the store was busy until ctx
-// ended) can come back only with a restart, and the next question ends it again.
-func (b *cacheBinding) forgetPath(ctx context.Context, observed metadata.CachePathObservation) {
-	_ = b.paths.ForgetCachePath(ctx, observed)
+// forgetPathTimeout bounds how long forgetPaths waits for the store.
+var forgetPathTimeout = 5 * time.Second
+
+// forgetPaths ends the promise for paths that the server refused, in RAM and in
+// SQLite: a row that stays would bring the old bytes back at a restart. It takes
+// its own time, because the answer can come after the read that asked has given
+// up. It also runs on while the app stops: every caller is work that StopHandler
+// waits for.
+func (b *cacheBinding) forgetPaths(refused ...metadata.CachePathObservation) {
+	if len(refused) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), forgetPathTimeout)
+	defer cancel()
+	for _, observed := range refused {
+		if err := b.paths.ForgetCachePath(ctx, observed); err != nil {
+			jmlog.Warn("cache path: a refused record stays on disk until the next question", "path", observed.Path, "err", err)
+		}
+	}
 }
 
 func (b *cacheBinding) qualifyPathOwned(ctx context.Context, selected metadata.CachePathBinding, current metadata.CachedFileIdentity, epoch uint64) (observed metadata.CachePathObservation, err error) {
@@ -290,7 +306,7 @@ func (b *cacheBinding) qualifyPathWithProof(ctx context.Context, selected metada
 			return observed, err
 		}
 		if errors.Is(err, metadata.ErrReadProofOtherFile) {
-			b.forgetPath(ctx, observed)
+			b.forgetPaths(observed)
 		}
 		// A shared flight can expire while this caller still has time left.
 		// That is a retryable refusal, not permission to read the backing FUSE.
@@ -306,7 +322,7 @@ func (b *cacheBinding) qualifyPathWithProof(ctx context.Context, selected metada
 		return observed, syscall.EAGAIN
 	}
 	if !metadata.CachePathProofMatches(selected, observed, proof) {
-		b.forgetPath(ctx, observed)
+		b.forgetPaths(observed)
 		return observed, cache.ErrCacheMiss
 	}
 	if err = b.paths.ConfirmCachePathContext(ctx, selected, observed, proof); err != nil {

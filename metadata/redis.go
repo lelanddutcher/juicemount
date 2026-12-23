@@ -1968,6 +1968,13 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 			rc.reconcileShrunkEntry(evt, existing.Size)
 			return
 		}
+		if evt.IsDir && existing != nil && existing.IsDir && existing.Inode == evt.Inode && !existing.LocalOnly && existing.MtimeNsecKnown {
+			// The folder is known already, with an exact date. The event has
+			// whole seconds by the sender's clock; a row without an exact date
+			// would end every path proof below it (cachePathNodeFromEntry).
+			rc.store.NoteDirectoryChanged(evt.Path)
+			return
+		}
 		e := &Entry{
 			Path:       evt.Path,
 			Name:       path.Base(evt.Path),

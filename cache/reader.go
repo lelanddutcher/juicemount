@@ -106,6 +106,7 @@ type Reader struct {
 	mappingWriteMu sync.Mutex
 	mappingPersist chan struct{}
 	mappingStop    chan struct{}
+	pinnedInodes   atomic.Pointer[func() (map[uint64]struct{}, error)] // see trimMappings
 	mappingWG      sync.WaitGroup
 	// Test-only rendezvous after atomic remote observations, before publication.
 	testBeforeRevalidatePublish func()
@@ -225,8 +226,8 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 
 	// Each JuiceFS slice record is only 24 bytes, but a heavily-overwritten
 	// chunk can have many records. Keep both command count and response memory
-	// bounded while collapsing the dominant WAN cost (RTT) by up to 256x.
-	const batchSize = 256
+	// bounded while collapsing the dominant WAN cost (RTT) by up to 1024x.
+	const batchSize = mappingPipeline
 	changed := make(map[string]struct{})
 	observedAttrs := make(map[string]ResidentAttr, len(entries))
 	revalidatedAt := time.Now()
@@ -238,8 +239,7 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 			if r.binding == (VolumeBinding{}) {
 				cmds = append(cmds, pipe.LRange(ctx, "c"+key, 0, -1).Result)
 			} else {
-				inodeText, _, _ := strings.Cut(key, "_")
-				cmds = append(cmds, pipe.Eval(ctx, boundMappingAttrLua, []string{"setting", "c" + key, "i" + inodeText}, r.binding.UUID, r.binding.BlockSize/1024).StringSlice)
+				cmds = append(cmds, r.queueMapping(ctx, pipe, key, len(cmds) == 0).StringSlice)
 			}
 		}
 		if _, execErr := pipe.Exec(ctx); execErr != nil {
@@ -583,6 +583,7 @@ func (r *Reader) mappingPersistLoop() {
 			}
 			timerC = timer.C
 		case <-timerC:
+			r.trimMappings(mappingMaxLists)
 			if err := r.persistMappingSnapshot(); err != nil {
 				log.Printf("cache: persist mapping snapshot: %v", err)
 			}
@@ -1196,31 +1197,7 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 			flight.err = errors.New("slice mapping invalidated during fetch")
 			return nil, flight.err
 		}
-		// Both modes publish through the same map+attr authority transaction.
-		attrChanged := false
-		if prior, known := r.inodeAttr[inode]; known && prior != attr {
-			r.clearInodeWitnessLocked(inode)
-			// The file changed: its other chunks' mappings may be old too.
-			r.expireInodeMappingsLocked(inode)
-			r.inodeEpoch[inode]++
-			attrChanged = true
-		}
-		oldSlices, hadOld := r.sliceCache[key]
-		oldWitness, hadWitness := r.attrWitness[key]
-		r.sliceCache[key] = slices
-		r.sliceFetched[key] = fetchedAt
-		if attr.Valid {
-			r.attrWitness[key] = attr
-			r.inodeAttr[inode] = attr
-		} else {
-			delete(r.attrWitness, key)
-			delete(r.inodeAttr, inode)
-		}
-		// A max-age re-read usually confirms what is cached. The snapshot
-		// holds slices and witnesses, not fetch times, so rewrite it (encode,
-		// fsync) only when one of those changed.
-		persist := attrChanged || !hadOld || !sliceMappingsEqual(oldSlices, slices) ||
-			hadWitness != attr.Valid || (attr.Valid && oldWitness != attr)
+		persist := r.publishMappingLocked(inode, key, slices, attr, fetchedAt)
 		r.sliceMu.Unlock()
 		if persist {
 			r.scheduleMappingPersist()
@@ -1228,6 +1205,36 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 		flight.slices = slices
 		return slices, nil
 	}
+}
+
+// publishMappingLocked is the one map+attr authority transaction of every
+// fetch. It reports whether the snapshot must be written again. Caller holds
+// sliceMu for writing and has compared the generation of its fetch.
+func (r *Reader) publishMappingLocked(inode uint64, key string, slices []SliceInfo, attr ResidentAttr, fetchedAt time.Time) bool {
+	attrChanged := false
+	if prior, known := r.inodeAttr[inode]; known && prior != attr {
+		r.clearInodeWitnessLocked(inode)
+		// The file changed: its other chunks' mappings may be old too.
+		r.expireInodeMappingsLocked(inode)
+		r.inodeEpoch[inode]++
+		attrChanged = true
+	}
+	oldSlices, hadOld := r.sliceCache[key]
+	oldWitness, hadWitness := r.attrWitness[key]
+	r.sliceCache[key] = slices
+	r.sliceFetched[key] = fetchedAt
+	if attr.Valid {
+		r.attrWitness[key] = attr
+		r.inodeAttr[inode] = attr
+	} else {
+		delete(r.attrWitness, key)
+		delete(r.inodeAttr, inode)
+	}
+	// A max-age re-read usually confirms what is cached. The snapshot
+	// holds slices and witnesses, not fetch times, so rewrite it (encode,
+	// fsync) only when one of those changed.
+	return attrChanged || !hadOld || !sliceMappingsEqual(oldSlices, slices) ||
+		hadWitness != attr.Valid || (attr.Valid && oldWitness != attr)
 }
 
 // resolveSlices reproduces JuiceFS meta.buildSlice's append-order overlay:
@@ -1277,9 +1284,10 @@ func (r *Reader) clearInodeWitnessLocked(inode uint64) {
 	}
 }
 
-// InvalidateAll drops every locally remembered chunk mapping. Full metadata
-// reconciliation and directory-subtree replacement use this conservative path
-// because they may repair changes whose pub/sub event was missed while offline.
+// InvalidateAll drops every locally remembered chunk mapping. Only a content
+// reset and a list the server cannot decode use it. An event of a folder must
+// not (nfs/handler.go onContentInvalidated): it would end every ready pin and
+// cost each open file another request.
 func (r *Reader) InvalidateAll() {
 	r.sliceMu.Lock()
 	r.resetEpoch++
