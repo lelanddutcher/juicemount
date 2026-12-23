@@ -624,7 +624,8 @@ def stop_part(s):
 def upgrade_part(s):
     row(s.title + ": JM_OBJ_VERSIONING in .env", "on", s.env.get("JM_OBJ_VERSIONING", "none"),
         next((x.strip() for x in s.text.splitlines() if "Versions:" in x), "the plan does not say"))
-    row(s.title + ": the plan says how much is in the trash", "yes", "yes" if re.search(r"In the trash now: \d+ GB, deleted in the last 7 days", s.text) else "no")
+    if "turned on now" in s.text:  # 0.5.2 has them on already
+        row(s.title + ": the plan says how much is in the trash", "yes", "yes" if re.search(r"In the trash now: \d+ GB, deleted in the last 7 days", s.text) else "no")
     row(s.title + ": a second upgrade sees that versions are on", "yes", "yes" if "Versions:  on (kept as it is)" in s.setup("new", "--upgrade", "--dry-run") else "no")
     rules = s.s3("root", "GET", "", query="lifecycle")[1].decode()
     row(s.title + ": old versions expire after", "8 days", "%s days" % (re.findall(r"<NoncurrentDays>(\d+)<", rules) or ["no rule:"])[0])
