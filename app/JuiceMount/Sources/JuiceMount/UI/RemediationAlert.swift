@@ -282,7 +282,7 @@ public func presentRemediation(
     }
 }
 
-/// Start refused because of Login Items: say why, offer that pane.
+/// Start refused by the helper gate: say why, offer the Login Items pane.
 /// Nothing was mounted or changed. Safe to call from any queue.
 private func presentLoginItems(_ category: RemediationCategory, title: String, message: String, extraContext: String?) {
     let work = {
