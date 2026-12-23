@@ -82,6 +82,9 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `spool` | Copy 1.5 GiB with a write buffer of 1 GiB. | No error, equal SHA-256. |
 | `freeze` | Stop the helper with SIGSTOP while reading, saving and listing. | No call takes longer than 90 s. No accepted save is lost. |
 | `linkdown` | Drop every packet for 60 s during the same work. | The same. |
+| `pinchange` | Pin a folder of 20 files, 10 times. During each pin the teammate changes something beside them (`-change`). | All 20 get ready in every round, and every read gives the right bytes, at the end also with the link cut. |
+| `folders` | Read a 4 GiB file that stays open and 100 small files once a second, all from the local disk, while the teammate makes a folder every second elsewhere. | Every read gives the right bytes. The numbers are what counts: the times of the reads, and `from_unix` and `to_unix` to count the questions in the log of Redis (`MONITOR`). |
+| `reopen` | Read 100 small files from the local disk, one after the other, again after a pause (`-settle`, 31 s) in which the server's lists of their blocks got too old to trust. `-rounds` times. | Every read gives the right bytes. The numbers are what counts: the seconds for the 100 files. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
 
 90 s is how long the server lets a read wait for a lost backend
@@ -102,18 +105,28 @@ Most cases take one to two minutes. `pins` takes up to four: the app makes its
 cache larger for a pinned set on a pass that runs once a minute. A case that
 fails can take longer, because it waits 60 s for uploads and 90 s for a call.
 
+`pinchange`, `folders` and `reopen` are not part of `all` and `selfcheck`; run them with `case`.
+`pinchange` asks for one
+change at a time: `./run.sh case pinchange lan fuse -change add`. With `folder`
+it passes when no file is ready under the old name. On `abroad` its files are 1 MiB
+instead of 8 MiB, and `storm` has 16 writers for a minute instead of one for 10 s: one
+stream carries about 5 Mbit/s there. The teammate is on the same far link, so
+`storm` makes only about one file a second (`storm_files_per_round`).
+
 Flags after the arm change a case, for example
 `./run.sh case replace lan direct -settle 15s`:
 
 | Flag | Meaning |
 |---|---|
 | `-seconds N` | The length of `kill`, `busy`, `freeze`, `linkdown`, or of the pause in `rewrite`. |
-| `-files N` | `kill`, `busy`: the saves go to N files in turn. |
+| `-files N` | `kill`, `busy`: the saves go to N files in turn. `folders`: pin N more files; they must stay ready. |
 | `-again` | `busy`: at the end, stop the server and start it on the same state. |
 | `-then LEVEL` | `restart`: start again at this level. With `-then fuse` on the direct arm, the saves that wait must survive the change of level. |
-| `-settle D` | `replace`: wait before the first read, to see if the new bytes come at all. |
+| `-settle D` | `replace`: wait before the first read, to see if the new bytes come at all. `reopen`: the pause. |
 | `-spool-gb N` | `spool`: the write buffer. With `3` the file fits, and the case must pass. |
 | `-hang-limit D` | The longest that one call may take. |
+| `-change WHAT` | `pinchange`: `replace` (the default), `add`, `rename` or `delete` one file, `storm` (small new files for 10 s), `folder` (rename the pinned folder), `none`, or `fresh` (no change, but the folder was filled a moment ago). |
+| `-rounds N` | `pinchange`: how many folders. `reopen`: how many pauses. |
 | `-env NAME=VALUE` | One more variable for the server. |
 | `-break` | Plant the fault of `selfcheck`. |
 

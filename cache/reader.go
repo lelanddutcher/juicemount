@@ -73,8 +73,11 @@ type Reader struct {
 	// SSD and pass their checksums, so one dropped hook served a teammate's
 	// file with old bytes for as long as the process ran. Expiry re-reads only
 	// the small slice list; the SSD chunk bytes stay hot. Resident reads
-	// (ReadResidentRange, ResidentEOF) do not expire: they need the mirror's
-	// attributes to match the mapping's witness, and they must work offline.
+	// (ReadResidentRange, ResidentEOF) do not look at the age: they need the
+	// mirror's attributes to match the mapping's witness, and they must work
+	// offline. When this Mac missed a file's news, both are old together. So a
+	// read of a file that is not pinned calls RenewMappings first, and the pin
+	// guard asks about each pin in turn.
 	mappingMaxAge atomic.Int64
 	// Each witness was observed in the same Redis EVAL as its chunk mapping.
 	// Legacy snapshots have no witness and can serve bytes, never terminal EOF.
@@ -84,6 +87,11 @@ type Reader struct {
 	remoteSuspended bool
 	remoteEpoch     uint64
 	inodeEpoch      map[uint64]uint64
+	usedMu          sync.Mutex           // taken after sliceMu, never before it
+	used            map[uint64]time.Time // last read or publication of a file's lists; see trimMappings
+	renewSlot       chan struct{}        // one question of RenewMappings at a time
+	compareEpoch    uint64               // with compareFrom: see revalidateMappingsForSession
+	compareFrom     time.Time            // zero: compare every mapping
 
 	// Only one Redis fetch per chunk may be in flight. Without this, the first
 	// concurrent NFS reads after an invalidation stampede the remote metadata
@@ -106,6 +114,7 @@ type Reader struct {
 	mappingWriteMu sync.Mutex
 	mappingPersist chan struct{}
 	mappingStop    chan struct{}
+	pinnedInodes   atomic.Pointer[func() (map[uint64]struct{}, error)] // see trimMappings
 	mappingWG      sync.WaitGroup
 	// Test-only rendezvous after atomic remote observations, before publication.
 	testBeforeRevalidatePublish func()
@@ -173,22 +182,47 @@ func decodeResidentAttr(raw string) ResidentAttr {
 // trip per inode/chunk. Unchanged mappings remain hot; changed or removed
 // mappings are discarded and will be fetched normally on their next read.
 //
-// The caller must keep remote fallthrough fail-closed until this returns. On a
-// transport or decode error no local mapping is changed, allowing the caller to
-// choose the conservative fallback (InvalidateAll) without leaving a partially
-// validated set behind.
+// The caller must keep remote fallthrough fail-closed until this returns nil. On
+// an error the groups that were compared before it are settled, and the others
+// are as they were.
 func (r *Reader) RevalidateMappings(ctx context.Context) (kept, discarded int, err error) {
-	return r.revalidateMappingsWithVolumeCheck(ctx, r.ValidateVolume)
+	return r.revalidateMappingsWithVolumeCheck(ctx, r.ValidateVolume, time.Now())
 }
 
 // Session uses its single finite qualification deadline for both this
 // identity check and the subsequent mapping batches. The public method keeps
 // its independent two-second initial volume check.
-func (r *Reader) revalidateMappingsForSession(ctx context.Context) (kept, discarded int, err error) {
-	return r.revalidateMappingsWithVolumeCheck(ctx, r.validateVolumeWithDeadline)
+//
+// Thousands of mappings can take longer than one deadline on a far link. So the
+// next try with the same session epoch, which ends with the link, goes on with
+// the ones that were not compared yet. Session holds its qualification slot.
+func (r *Reader) revalidateMappingsForSession(ctx context.Context, epoch uint64) (kept, discarded int, err error) {
+	return r.revalidateMappingsInEpoch(ctx, r.validateVolumeWithDeadline, epoch)
 }
 
-func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate func(context.Context) error) (kept, discarded int, err error) {
+func (r *Reader) revalidateMappingsInEpoch(ctx context.Context, validate func(context.Context) error, epoch uint64) (kept, discarded int, err error) {
+	if r.compareFrom.IsZero() || r.compareEpoch != epoch {
+		r.compareEpoch, r.compareFrom = epoch, time.Now()
+	}
+	kept, discarded, err = r.revalidateMappingsWithVolumeCheck(ctx, validate, r.compareFrom)
+	if err == nil {
+		r.compareFrom = time.Time{}
+	}
+	return kept, discarded, err
+}
+
+// comparedMapping is a mapping as it was before the question, and the answer.
+type comparedMapping struct {
+	key      string
+	inode    uint64
+	slices   []SliceInfo
+	attr     ResidentAttr
+	start    cacheGeneration
+	observed ResidentAttr
+	differs  bool
+}
+
+func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate func(context.Context) error, since time.Time) (kept, discarded int, err error) {
 	if r == nil {
 		return 0, 0, nil
 	}
@@ -196,126 +230,144 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 		return 0, 0, err
 	}
 	r.sliceMu.RLock()
-	entries := make(map[string][]SliceInfo, len(r.sliceCache))
-	attrs := make(map[string]ResidentAttr, len(r.attrWitness))
-	starts := make(map[uint64]cacheGeneration)
-	for key, slices := range r.sliceCache {
-		entries[key] = append([]SliceInfo(nil), slices...)
-		attrs[key] = r.attrWitness[key]
-		if separator := strings.IndexByte(key, '_'); separator > 0 {
-			if inode, parseErr := strconv.ParseUint(key[:separator], 10, 64); parseErr == nil {
-				starts[inode] = r.generationLocked(inode)
-			}
+	keys := make([]string, 0, len(r.sliceCache))
+	for key := range r.sliceCache {
+		if at, ok := r.sliceFetched[key]; !ok || at.Before(since) { // else the last try compared it
+			keys = append(keys, key)
 		}
 	}
 	r.sliceMu.RUnlock()
-	if len(entries) == 0 {
+	if len(keys) == 0 {
 		return 0, 0, nil
 	}
 	rdb := r.rdb.Load()
 	if rdb == nil {
 		return 0, 0, errors.New("no Redis client")
 	}
-
-	keys := make([]string, 0, len(entries))
-	for key := range entries {
-		keys = append(keys, key)
-	}
 	sort.Strings(keys)
 
 	// Each JuiceFS slice record is only 24 bytes, but a heavily-overwritten
 	// chunk can have many records. Keep both command count and response memory
-	// bounded while collapsing the dominant WAN cost (RTT) by up to 256x.
-	const batchSize = 256
-	changed := make(map[string]struct{})
-	observedAttrs := make(map[string]ResidentAttr, len(entries))
-	revalidatedAt := time.Now()
-	for start := 0; start < len(keys); start += batchSize {
-		end := min(start+batchSize, len(keys))
-		pipe := rdb.Pipeline()
-		cmds := make([]func() ([]string, error), 0, end-start)
-		for _, key := range keys[start:end] {
-			if r.binding == (VolumeBinding{}) {
-				cmds = append(cmds, pipe.LRange(ctx, "c"+key, 0, -1).Result)
-			} else {
-				inodeText, _, _ := strings.Cut(key, "_")
-				cmds = append(cmds, pipe.Eval(ctx, boundMappingAttrLua, []string{"setting", "c" + key, "i" + inodeText}, r.binding.UUID, r.binding.BlockSize/1024).StringSlice)
-			}
+	// bounded while collapsing the dominant WAN cost (RTT).
+	for start := 0; start < len(keys); start += mappingPipeline {
+		// Taken now, not before the first group: a change that one group finds
+		// moves the file's generation, and its other chunks may be in the next.
+		batch := r.snapshotMappings(keys[start:min(start+mappingPipeline, len(keys))])
+		at := time.Now()
+		if err := r.compareMappings(ctx, rdb, batch); err != nil {
+			return kept, discarded, err
 		}
-		if _, execErr := pipe.Exec(ctx); execErr != nil {
-			return 0, 0, fmt.Errorf("revalidate slice mappings: %w", classifyMappingError(execErr))
+		if r.testBeforeRevalidatePublish != nil {
+			r.testBeforeRevalidatePublish()
 		}
-		for i, cmd := range cmds {
-			items, cmdErr := cmd()
-			if cmdErr != nil {
-				return 0, 0, fmt.Errorf("revalidate slice mapping %q: %w", keys[start+i], classifyMappingError(cmdErr))
-			}
-			key := keys[start+i]
-			if r.binding != (VolumeBinding{}) {
-				if len(items) == 0 {
-					return 0, 0, ErrSliceMapping
-				}
-				observedAttrs[key] = decodeResidentAttr(items[0])
-				items = items[1:]
-			}
-			remote, decodeErr := decodeSliceRecords(items)
-			if decodeErr != nil {
-				return 0, 0, fmt.Errorf("%w: revalidate slice mapping %q: %v", ErrSliceMapping, keys[start+i], decodeErr)
-			}
-			if !sliceMappingsEqual(entries[key], remote) ||
-				(attrs[key].Valid && attrs[key] != observedAttrs[key]) {
-				changed[key] = struct{}{}
-			}
-		}
+		k, d := r.settleCompared(batch, at)
+		kept, discarded = kept+k, discarded+d
 	}
+	return kept, discarded, nil
+}
 
-	if r.testBeforeRevalidatePublish != nil {
-		r.testBeforeRevalidatePublish()
+func (r *Reader) snapshotMappings(keys []string) []comparedMapping {
+	r.sliceMu.RLock()
+	defer r.sliceMu.RUnlock()
+	batch := make([]comparedMapping, 0, len(keys))
+	for _, key := range keys {
+		slices, ok := r.sliceCache[key]
+		if !ok {
+			continue
+		}
+		text, _, _ := strings.Cut(key, "_")
+		inode, _ := strconv.ParseUint(text, 10, 64)
+		batch = append(batch, comparedMapping{key: key, inode: inode, slices: append([]SliceInfo(nil), slices...),
+			attr: r.attrWitness[key], start: r.generationLocked(inode)})
 	}
+	return batch
+}
+
+// compareMappings asks for one group in one round trip.
+func (r *Reader) compareMappings(ctx context.Context, rdb *redis.Client, batch []comparedMapping) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	bound := r.binding != (VolumeBinding{})
+	pipe := rdb.Pipeline()
+	cmds := make([]func() ([]string, error), 0, len(batch))
+	for _, m := range batch {
+		if !bound {
+			cmds = append(cmds, pipe.LRange(ctx, "c"+m.key, 0, -1).Result)
+		} else {
+			cmds = append(cmds, r.queueMapping(ctx, pipe, m.key, len(cmds) == 0).StringSlice)
+		}
+	}
+	if _, execErr := pipe.Exec(ctx); execErr != nil {
+		return fmt.Errorf("revalidate slice mappings: %w", classifyMappingError(execErr))
+	}
+	for i, cmd := range cmds {
+		m := &batch[i]
+		items, cmdErr := cmd()
+		if cmdErr != nil {
+			return fmt.Errorf("revalidate slice mapping %q: %w", m.key, classifyMappingError(cmdErr))
+		}
+		if bound {
+			if len(items) == 0 {
+				return ErrSliceMapping
+			}
+			m.observed = decodeResidentAttr(items[0])
+			items = items[1:]
+		}
+		remote, decodeErr := decodeSliceRecords(items)
+		if decodeErr != nil {
+			return fmt.Errorf("%w: revalidate slice mapping %q: %v", ErrSliceMapping, m.key, decodeErr)
+		}
+		m.differs = !sliceMappingsEqual(m.slices, remote) || m.attr.Valid && m.attr != m.observed
+	}
+	return nil
+}
+
+// settleCompared applies one group's answer, which was asked for at the time at.
+func (r *Reader) settleCompared(batch []comparedMapping, at time.Time) (kept, discarded int) {
+	bound := r.binding != (VolumeBinding{})
 	r.sliceMu.Lock()
 	changedInodes := make(map[uint64]struct{})
 	conflictInodes := make(map[uint64]struct{})
 	observedByInode := make(map[uint64]ResidentAttr)
-	for _, key := range keys {
-		inodeText, _, _ := strings.Cut(key, "_")
-		inode, _ := strconv.ParseUint(inodeText, 10, 64)
-		current, ok := r.sliceCache[key]
+	for _, m := range batch {
+		current, ok := r.sliceCache[m.key]
 		// A mutation or a fresh fetch raced validation. Never delete a mapping
 		// that is no longer the exact snapshot we compared.
-		if !ok || r.generationLocked(inode) != starts[inode] ||
-			!sliceMappingsEqual(current, entries[key]) || r.attrWitness[key] != attrs[key] {
+		if !ok || r.generationLocked(m.inode) != m.start ||
+			!sliceMappingsEqual(current, m.slices) || r.attrWitness[m.key] != m.attr {
 			continue
 		}
-		if r.binding != (VolumeBinding{}) {
-			observed := observedAttrs[key]
-			if prior, seen := observedByInode[inode]; seen && prior != observed {
-				conflictInodes[inode] = struct{}{}
+		if bound {
+			// inodeAttr also has what an earlier group observed of this file.
+			if prior, seen := observedByInode[m.inode]; seen && prior != m.observed {
+				conflictInodes[m.inode] = struct{}{}
 			} else {
-				observedByInode[inode] = observed
+				observedByInode[m.inode] = m.observed
 			}
-			if attrs[key].Valid && attrs[key] != observed ||
-				r.inodeAttr[inode].Valid && r.inodeAttr[inode] != observed {
-				conflictInodes[inode] = struct{}{}
+			if m.attr.Valid && m.attr != m.observed ||
+				r.inodeAttr[m.inode].Valid && r.inodeAttr[m.inode] != m.observed {
+				conflictInodes[m.inode] = struct{}{}
 			}
 		}
-		if _, differs := changed[key]; differs {
-			delete(r.sliceCache, key)
-			delete(r.sliceFetched, key)
-			delete(r.attrWitness, key)
+		if m.differs {
+			delete(r.sliceCache, m.key)
+			delete(r.sliceFetched, m.key)
+			delete(r.attrWitness, m.key)
 			// A prepared resident range may already have copied bytes from
 			// this mapping. Revoke its token when revalidation learns that
 			// the remote slice changed, even if the mirror row is unchanged.
-			changedInodes[inode] = struct{}{}
+			changedInodes[m.inode] = struct{}{}
 			discarded++
 		} else {
-			if r.attrWitness[key] != observedAttrs[key] {
-				r.attrWitness[key] = observedAttrs[key]
+			if bound && r.attrWitness[m.key] != m.observed {
+				r.attrWitness[m.key] = m.observed
 				// An old snapshot gains an associated witness only after a
 				// fresh atomic observation. Revoke any concurrent token.
-				changedInodes[inode] = struct{}{}
+				changedInodes[m.inode] = struct{}{}
 			}
-			// The pipeline above just confirmed it against Redis.
-			r.sliceFetched[key] = revalidatedAt
+			// The pipeline just confirmed it against Redis.
+			r.sliceFetched[m.key] = at
 			kept++
 		}
 	}
@@ -336,10 +388,10 @@ func (r *Reader) revalidateMappingsWithVolumeCheck(ctx context.Context, validate
 		}
 	}
 	r.sliceMu.Unlock()
-	if discarded > 0 || len(observedAttrs) > 0 {
+	if discarded > 0 || bound {
 		r.scheduleMappingPersist()
 	}
-	return kept, discarded, nil
+	return kept, discarded
 }
 
 func decodeSliceRecords(items []string) ([]SliceInfo, error) {
@@ -388,6 +440,7 @@ func NewReader(cacheDir string, blockSize int64, rdb *redis.Client) *Reader {
 		inodeAttr:    make(map[uint64]ResidentAttr),
 		inodeEpoch:   make(map[uint64]uint64),
 		flights:      make(map[string]*sliceFlight),
+		renewSlot:    make(chan struct{}, 1),
 	}
 	r.mappingMaxAge.Store(int64(DefaultMappingMaxAge))
 	r.rdb.Store(rdb)
@@ -567,9 +620,11 @@ func (r *Reader) mappingPersistLoop() {
 	defer r.mappingWG.Done()
 	var timer *time.Timer
 	var timerC <-chan time.Time
+	bound := mappingBound{limit: mappingMaxLists}
 	for {
 		select {
 		case <-r.mappingPersist:
+			bound.apply(r, false)
 			if timer == nil {
 				timer = time.NewTimer(time.Second)
 			} else {
@@ -583,6 +638,7 @@ func (r *Reader) mappingPersistLoop() {
 			}
 			timerC = timer.C
 		case <-timerC:
+			bound.apply(r, true)
 			if err := r.persistMappingSnapshot(); err != nil {
 				log.Printf("cache: persist mapping snapshot: %v", err)
 			}
@@ -881,6 +937,7 @@ func (r *Reader) ResidentEOF(inode uint64, expected ResidentAttr) (ResidentToken
 	if !mapped || witness != expected {
 		return ResidentToken{}, ErrCacheMiss
 	}
+	r.touch(inode)
 	return ResidentToken{reader: r, inode: inode, generation: gen}, nil
 }
 
@@ -939,6 +996,9 @@ func (r *Reader) readBlock(ctx context.Context, inode uint64, fileOffset int64, 
 				return 0, err
 			}
 			return 0, ErrCacheMiss
+		}
+		if read == 0 {
+			r.touch(inode)
 		}
 		s, ok := sliceAt(slices, offsetInChunk)
 		if !ok || s.SliceID == 0 {
@@ -1196,31 +1256,7 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 			flight.err = errors.New("slice mapping invalidated during fetch")
 			return nil, flight.err
 		}
-		// Both modes publish through the same map+attr authority transaction.
-		attrChanged := false
-		if prior, known := r.inodeAttr[inode]; known && prior != attr {
-			r.clearInodeWitnessLocked(inode)
-			// The file changed: its other chunks' mappings may be old too.
-			r.expireInodeMappingsLocked(inode)
-			r.inodeEpoch[inode]++
-			attrChanged = true
-		}
-		oldSlices, hadOld := r.sliceCache[key]
-		oldWitness, hadWitness := r.attrWitness[key]
-		r.sliceCache[key] = slices
-		r.sliceFetched[key] = fetchedAt
-		if attr.Valid {
-			r.attrWitness[key] = attr
-			r.inodeAttr[inode] = attr
-		} else {
-			delete(r.attrWitness, key)
-			delete(r.inodeAttr, inode)
-		}
-		// A max-age re-read usually confirms what is cached. The snapshot
-		// holds slices and witnesses, not fetch times, so rewrite it (encode,
-		// fsync) only when one of those changed.
-		persist := attrChanged || !hadOld || !sliceMappingsEqual(oldSlices, slices) ||
-			hadWitness != attr.Valid || (attr.Valid && oldWitness != attr)
+		persist := r.publishMappingLocked(inode, key, slices, attr, fetchedAt)
 		r.sliceMu.Unlock()
 		if persist {
 			r.scheduleMappingPersist()
@@ -1228,6 +1264,37 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 		flight.slices = slices
 		return slices, nil
 	}
+}
+
+// publishMappingLocked is the one map+attr authority transaction of every
+// fetch. It reports whether the snapshot must be written again. Caller holds
+// sliceMu for writing and has compared the generation of its fetch.
+func (r *Reader) publishMappingLocked(inode uint64, key string, slices []SliceInfo, attr ResidentAttr, fetchedAt time.Time) bool {
+	attrChanged := false
+	if prior, known := r.inodeAttr[inode]; known && prior != attr {
+		r.clearInodeWitnessLocked(inode)
+		// The file changed: its other chunks' mappings may be old too.
+		r.expireInodeMappingsLocked(inode)
+		r.inodeEpoch[inode]++
+		attrChanged = true
+	}
+	oldSlices, hadOld := r.sliceCache[key]
+	oldWitness, hadWitness := r.attrWitness[key]
+	r.sliceCache[key] = slices
+	r.sliceFetched[key] = fetchedAt
+	r.touch(inode)
+	if attr.Valid {
+		r.attrWitness[key] = attr
+		r.inodeAttr[inode] = attr
+	} else {
+		delete(r.attrWitness, key)
+		delete(r.inodeAttr, inode)
+	}
+	// A max-age re-read usually confirms what is cached. The snapshot
+	// holds slices and witnesses, not fetch times, so rewrite it (encode,
+	// fsync) only when one of those changed.
+	return attrChanged || !hadOld || !sliceMappingsEqual(oldSlices, slices) ||
+		hadWitness != attr.Valid || (attr.Valid && oldWitness != attr)
 }
 
 // resolveSlices reproduces JuiceFS meta.buildSlice's append-order overlay:
@@ -1254,6 +1321,9 @@ func (r *Reader) InvalidateSliceCache(inode uint64) {
 	r.sliceMu.Lock()
 	r.inodeEpoch[inode]++
 	delete(r.inodeAttr, inode)
+	r.usedMu.Lock()
+	delete(r.used, inode)
+	r.usedMu.Unlock()
 	// Remove all chunk entries for this inode
 	for key := range r.sliceCache {
 		if strings.HasPrefix(key, fmt.Sprintf("%d_", inode)) {
@@ -1277,13 +1347,17 @@ func (r *Reader) clearInodeWitnessLocked(inode uint64) {
 	}
 }
 
-// InvalidateAll drops every locally remembered chunk mapping. Full metadata
-// reconciliation and directory-subtree replacement use this conservative path
-// because they may repair changes whose pub/sub event was missed while offline.
+// InvalidateAll drops every locally remembered chunk mapping. Only a content
+// reset and a list the server cannot decode use it. An event of a folder must
+// not (nfs/handler.go onContentInvalidated): it would end every ready pin and
+// cost each open file another request.
 func (r *Reader) InvalidateAll() {
 	r.sliceMu.Lock()
 	r.resetEpoch++
 	clear(r.inodeEpoch)
+	r.usedMu.Lock()
+	clear(r.used)
+	r.usedMu.Unlock()
 	clear(r.sliceCache)
 	clear(r.sliceFetched)
 	clear(r.attrWitness)
