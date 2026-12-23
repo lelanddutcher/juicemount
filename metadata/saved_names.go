@@ -531,26 +531,19 @@ func (rc *RedisClient) childInode(ctx context.Context, dir, name string) (uint64
 	return inode, nil
 }
 
-// foldersShortOfAFile returns the moved folders that miss a file whose row stays
-// at the old path: a save of this client is over it, and only the volume knows
-// the former version, or a WRITE of this client is changing it now.
-func (rc *RedisClient) foldersShortOfAFile(m *subtreeMove) []uint64 {
-	var folders []uint64
-	add := func(p string) {
-		at := rc.store.LookupByPath(m.new + path.Dir(p)[len(m.old):])
-		if at != nil && at.IsDir && !syntheticInode(at.Inode) && !slices.Contains(folders, at.Inode) {
-			folders = append(folders, at.Inode)
-		}
-	}
+// shortOf returns the names below the moved folder that miss their file: the row
+// stays at the old path, because a save of this client is over it, and only the
+// volume knows the former version, or a WRITE of this client is changing it now.
+func (rc *RedisClient) shortOf(m *subtreeMove) (names []string) {
 	for p := range m.saves {
 		if e := rc.store.LookupByPath(p); e != nil && rc.store.SavedOver(e.Inode, p) {
-			add(p)
+			names = append(names, m.new+p[len(m.old):])
 		}
 	}
 	for p := range m.owned {
-		add(p)
+		names = append(names, m.new+p[len(m.old):])
 	}
-	return folders
+	return names
 }
 
 // ownedMoveWait bounds how long the end of a move waits for a local operation:
@@ -559,48 +552,38 @@ const ownedMoveWait = 8 * time.Second
 
 // endMoveAfterReading ends the move once the folders list all their files.
 // Requests for them wait until then.
-func (rc *RedisClient) endMoveAfterReading(m *subtreeMove, folders []uint64) {
+func (rc *RedisClient) endMoveAfterReading(m *subtreeMove, short []string) {
 	defer rc.background.Done()
-	for end := time.Now().Add(ownedMoveWait); time.Now().Before(end); {
-		busy := false
-		for p := range m.owned {
-			busy = busy || rc.store.ForegroundOwned(p)
-		}
-		if !busy {
-			break
-		}
+	end := time.Now().Add(ownedMoveWait)
+	busy := func() bool {
+		return slices.ContainsFunc(slices.Collect(maps.Keys(m.owned)), rc.store.ForegroundOwned)
+	}
+	for busy() && time.Now().Before(end) {
 		select {
 		case <-rc.stopCh:
-			end = time.Time{}
+			end = time.Now()
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	for _, inode := range folders {
-		err := rc.reconcileDir(inode)
+	for _, p := range short {
 		// A read that met another publication says nothing and is owed.
-		for try := 0; err == nil && try < 10 && rc.misses(m, inode); try++ {
-			time.Sleep(20 * time.Millisecond)
-			err = rc.reconcileDir(inode)
-		}
-		if err != nil {
-			jmlog.Info("folder rename by another client: a file is not listed yet",
-				"folder", m.new, "error", err.Error())
-			rc.requeueDir(inode)
+		for try := 0; try < 10 && time.Now().Before(end) && rc.store.LookupByPath(p) == nil; try++ {
+			at := rc.store.LookupByPath(path.Dir(p))
+			if at == nil || syntheticInode(at.Inode) {
+				break
+			}
+			if try > 0 {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if err := rc.reconcileDir(at.Inode); err != nil {
+				jmlog.Info("folder rename by another client: a file is not listed yet",
+					"file", p, "error", err.Error())
+				rc.requeueDir(at.Inode)
+				break
+			}
 		}
 	}
 	rc.lifecycleMu.Lock()
 	rc.store.endMove(m)
 	rc.lifecycleMu.Unlock()
-}
-
-// misses reports that the moved folder with this inode has no row yet for a file
-// that a local operation held during the move.
-func (rc *RedisClient) misses(m *subtreeMove, folder uint64) bool {
-	for p := range m.owned {
-		p = m.new + p[len(m.old):]
-		if at := rc.store.LookupByPath(path.Dir(p)); at != nil && at.Inode == folder && rc.store.LookupByPath(p) == nil {
-			return true
-		}
-	}
-	return false
 }

@@ -667,10 +667,10 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		rc.oweFullScan()
 	}
 	rc.store.followSyntheticHandles(m)
-	if folders := rc.foldersShortOfAFile(m); len(folders) > 0 {
+	if short := rc.shortOf(m); len(short) > 0 {
 		m.rowsDone.Store(true)
 		rc.background.Add(1)
-		go rc.endMoveAfterReading(m, folders)
+		go rc.endMoveAfterReading(m, short)
 	} else {
 		rc.store.endMove(m)
 	}
