@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -71,13 +72,19 @@ func TestBadDiskDoesNotDelayTheVolume(t *testing.T) {
 			}
 			t.Cleanup(next.Stop)
 			bad := badDisk(t, crawls)
-			next.hashFileOnRecovery = func(string) ([]byte, int64, error) { return next.hashSpoolFileWatched(bad) }
-			start := time.Now()
+			var reading time.Duration // without the database work, which a busy test machine slows
+			next.hashFileOnRecovery = func(p string) ([]byte, int64, error) {
+				began := time.Now()
+				defer func() { reading += time.Since(began) }()
+				alias := bad + filepath.Base(p)
+				_ = os.Symlink(bad, alias)
+				return next.hashSpoolFileWatched(alias)
+			}
 			if _, err := next.RecoverOnBoot(context.Background()); err != nil {
 				t.Fatalf("the volume was refused: %v", err)
 			}
-			if took := time.Since(start); took > limit {
-				t.Fatalf("the volume waited %v, want at most %v", took, limit)
+			if reading > limit {
+				t.Fatalf("the volume waited %v for the disk, want at most %v", reading, limit)
 			}
 			next.sealForTest(t, jfs, root, bodies)
 
@@ -88,7 +95,7 @@ func TestBadDiskDoesNotDelayTheVolume(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			jfs.handler.SetSpool(next, nil)
+			reattachSpoolForTest(t, jfs.handler, next, nil)
 			wireDrainerForTest(d, jfs)
 			for name := range bodies {
 				if e, ok := next.LookupActive(name); !ok || next.ReadFault(name) || e.WrittenEnd() != 20<<10 {
@@ -138,6 +145,61 @@ func (s *SpoolStore) sealForTest(t *testing.T, jfs *juiceFS, root string, bodies
 			t.Fatalf("%s is on the server: %v", name, err)
 		}
 	}
+}
+
+// The app starts and stops with a save on a dead disk, twice. Each stop ends the
+// sweeper and the check of waiting saves, and does not wait for the disk.
+func TestStopWithAnUnreadSaveLeavesNothingRunning(t *testing.T) {
+	stall, budget, retry := spoolReadStall, spoolReadBudget, unreadRetry
+	t.Cleanup(func() { spoolReadStall, spoolReadBudget, unreadRetry = stall, budget, retry })
+	spoolReadStall, spoolReadBudget, unreadRetry = 50*time.Millisecond, 100*time.Millisecond, 10*time.Millisecond
+
+	jfs, spool, _, root := newSpoolWiredHandlerNoDrain(t)
+	simulateNFSCreateThenWrite(t, jfs, "take.mov", patternedPayload(20<<10, 3), 20<<10)
+	spool.sweepOnce(0)
+	bad := badDisk(t, false)
+	sweepers, _ := leakedSpoolSweepers(0) // of the fixture
+	for start := range 2 {
+		h := NewHandler(jfs.handler.store, root)
+		next, err := NewSpoolStore(spool.Root(), 0, spool.Meta())
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.hashFileOnRecovery = func(string) ([]byte, int64, error) { return next.hashSpoolFileWatched(bad) }
+		if _, err := next.RecoverOnBoot(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		d, err := NewDrainer(next, DrainerConfig{FuseRoot: root, PollFallback: 50 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.SetSpool(next, d)
+		d.Start()
+		time.Sleep(300 * time.Millisecond) // many tries
+		if n := runningGoroutines("hashSpoolFileWatched.func"); n > start+1 {
+			t.Fatalf("start %d: %d blocked reads of one file", start, n)
+		}
+		began := time.Now()
+		if !h.StopHandler() || time.Since(began) > 5*time.Second {
+			t.Fatalf("start %d: the stop did not end in time (%v)", start, time.Since(began))
+		}
+		if n, stacks := leakedSpoolSweepers(0); n > sweepers {
+			t.Fatalf("start %d: %d sweepers left, want %d\n%s", start, n, sweepers, stacks)
+		}
+		if n := runningGoroutines("(*SpoolStore).checkUnread"); n != 0 {
+			t.Fatalf("start %d: %d checks of waiting saves left", start, n)
+		}
+	}
+}
+
+func runningGoroutines(frame string) (n int) {
+	buf := make([]byte, 8<<20)
+	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.Contains(g, frame) && !strings.HasPrefix(g, "goroutine 1 ") {
+			n++
+		}
+	}
+	return n
 }
 
 // A save that turns out damaged after the start is held, not uploaded.

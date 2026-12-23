@@ -105,10 +105,16 @@ func (s *SpoolStore) hashSpoolFileWatched(path string) ([]byte, int64, error) {
 		n   int64
 		err error
 	}
+	// A read that the disk still blocks cannot be ended. Do not add another one
+	// for the same file at each try.
+	if _, blocked := s.blockedReads.LoadOrStore(path, true); blocked {
+		return nil, 0, errSpoolReadStalled
+	}
 	src := &watchedReader{}
 	defer src.quit.Store(true)
 	done := make(chan result, 1)
 	go func() {
+		defer s.blockedReads.Delete(path)
 		f, err := os.Open(path)
 		if err != nil {
 			done <- result{err: err}

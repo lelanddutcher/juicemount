@@ -11,6 +11,7 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -87,7 +88,7 @@ func main() {
 	refused, lost, unlisted, stuck, broken, resumed, killRefused := 0, 0, 0, 0, 0, 0, 0
 	overwritten, falseConflicts := 0, 0
 	for i, r := range results {
-		if i < singles || r.Setup != nil {
+		if i < singles || r.Setup != nil || !r.Alone {
 			fmt.Println(r.row())
 		}
 		switch {
@@ -142,6 +143,15 @@ func main() {
 }
 
 func runScenario(dir string, s scenario) result {
+	for again := 1; ; again++ {
+		// A busy machine can finish an upload before the lab kills it.
+		if r := runOnce(fmt.Sprintf("%s-%d", dir, again), s); !errors.Is(r.Setup, errTooLate) || again == 5 {
+			return r
+		}
+	}
+}
+
+func runOnce(dir string, s scenario) result {
 	l := &lab{dir: dir}
 	defer l.kill()
 	if err := os.MkdirAll(l.path("nas"), 0o755); err != nil {
