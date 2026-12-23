@@ -9,6 +9,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -26,6 +27,10 @@ type vol struct {
 	v   *Mover
 }
 
+// closeVol ends the clients of the volume that newVol made last. No test here
+// runs in parallel: they share one database.
+var closeVol = func() {}
+
 // newVol needs JM_TEST_TRASH_REDIS, a disposable Redis database of its own:
 // every test FLUSHes it.
 func newVol(t *testing.T) *vol {
@@ -34,6 +39,9 @@ func newVol(t *testing.T) *vol {
 	if url == "" {
 		t.Skip("set JM_TEST_TRASH_REDIS to a disposable Redis database of its own (it is flushed)")
 	}
+	// A JuiceFS client that finds its volume gone ends the process, so the
+	// clients of the test's last volume must not see the flush.
+	closeVol()
 	view, err := OpenView(url)
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +67,8 @@ func newVol(t *testing.T) *vol {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { v.Close(); m.CloseSession(); m.Shutdown() })
+	closeVol = sync.OnceFunc(func() { v.Close(); m.CloseSession(); m.Shutdown() })
+	t.Cleanup(closeVol)
 	return &vol{t: t, url: url, m: m, ctx: meta.Background(), v: v}
 }
 
