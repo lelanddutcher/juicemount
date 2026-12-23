@@ -188,7 +188,8 @@ func lookFollows(base metadata.SpoolBase, st *unix.Stat_t, tainted bool) bool {
 //     new file.
 //
 // The base is then the older version, and the upload makes a conflict copy. A
-// difference that this Mac made itself never counts.
+// difference that this Mac made itself never counts. A change that was made before
+// the save, kept the length and the date, and was not shown stays unseen.
 func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, error) {
 	type answer struct {
 		st  unix.Stat_t
@@ -217,12 +218,12 @@ func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, e
 	if !e.LocalOnly && !syntheticInode(e.Inode) && (e.Inode != now.Inode || e.Size != now.Size || !sameDate(e, now.MtimeNs)) {
 		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: e.Inode, MtimeNs: e.Mtime.UnixNano(), Len: e.Size}, nil
 	}
-	// The change time counts here too: only it shows a change that kept the length
-	// and the date. This Mac's own chmod of the file is in the kernel's answer.
+	// Without the change time: the kernel can keep the old one after a rename or a
+	// chmod of this Mac's own, and that must not cost a conflict copy.
 	if ino := uint64(was.st.Ino); was.ok && was.err == nil && was.st.Mode&unix.S_IFMT == unix.S_IFREG && //nolint:unconvert // int types differ on Darwin
-		(ino != now.Inode || was.st.Size != now.Size || was.st.Mtim.Nano() != now.MtimeNs || was.st.Ctim.Nano() < now.CtimeNs) &&
+		(ino != now.Inode || was.st.Size != now.Size || was.st.Mtim.Nano() != now.MtimeNs) &&
 		(ino == now.Inode || !d.ns.reads.RecentlyOpened(now.Inode, 0)) {
-		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: ino, MtimeNs: was.st.Mtim.Nano(), CtimeNs: was.st.Ctim.Nano(), Len: was.st.Size}, nil
+		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: ino, MtimeNs: was.st.Mtim.Nano(), Len: was.st.Size}, nil
 	}
 	return base, nil
 }

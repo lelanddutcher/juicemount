@@ -491,9 +491,9 @@ func TestBaseOfASaveIsWhatThisMacShowed(t *testing.T) {
 			k.change(dest, func(dest string) { overwrite(t, dest, theirs, false) })
 			listAsFeed(t, jfs, dest, name)
 		}, false},
-		"the kernel has the version before, of the same length and date": {func(t *testing.T, jfs *juiceFS, d *Drainer, k *staleKernel, dest string) {
-			k.change(dest, func(dest string) { overwrite(t, dest, theirs[:900], true) })
-		}, false},
+		"the kernel has the change time before, as after a rename of ours": {func(t *testing.T, jfs *juiceFS, d *Drainer, k *staleKernel, dest string) {
+			k.change(dest, func(dest string) { overwrite(t, dest, first, true) })
+		}, true},
 		"the kernel has the file before": {func(t *testing.T, jfs *juiceFS, d *Drainer, k *staleKernel, dest string) {
 			k.change(dest, func(dest string) { swapFile(t, dest, theirs) })
 			listAsFeed(t, jfs, dest, name)
@@ -546,9 +546,7 @@ func TestBaseOfASaveIsWhatThisMacShowed(t *testing.T) {
 			if tc.theirs && got != now {
 				t.Errorf("the base is %+v, want the file as it is: %+v", got, now)
 			}
-			if got.CtimeNs == 0 { // the mirror does not know it
-				was.CtimeNs = 0
-			}
+			was.CtimeNs = 0 // not known, so no file matches
 			if e := jfs.handler.store.LookupByPath(name); e != nil && !e.MtimeNsecKnown {
 				was.MtimeNs = e.Mtime.UnixNano()
 			}
