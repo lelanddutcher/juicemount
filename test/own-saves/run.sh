@@ -56,7 +56,9 @@ docker run -d --name "$NAME-redis" --network "$NAME" --tmpfs /data "$REDIS_IMAGE
   redis-server --save '' --appendonly no --notify-keyspace-events KEA >/dev/null
 docker run -d --name "$NAME-silo" --network "$NAME" -e MINIO_ROOT_USER=ownsaves -e MINIO_ROOT_PASSWORD=ownsaves-lab \
   -e MINIO_BROWSER=off "$SILO_IMAGE" server /data >/dev/null
-docker run -d --name "$NAME" --network "$NAME" --init --cap-add SYS_ADMIN --device /dev/fuse \
+# The server's data is in memory: a save waits for the disk several times, and
+# on a busy disk a call gets "try later" for longer than this client waits.
+docker run -d --name "$NAME" --network "$NAME" --init --cap-add SYS_ADMIN --device /dev/fuse --tmpfs /var/jm:exec \
   --security-opt apparmor:unconfined -v "$WORK/bin:/bin2:ro" --entrypoint sleep "$IMAGE" infinity >/dev/null
 
 for _ in $(seq 60); do
