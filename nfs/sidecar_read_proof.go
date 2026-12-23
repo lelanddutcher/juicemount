@@ -88,7 +88,7 @@ func (h *JuiceMountHandler) publishStrongSidecarRead(proof *sidecarReadProof, bo
 	if !h.validStrongSidecarLocked(proof) {
 		return
 	}
-	h.sidecar.putWithProof(proof.identity.Path, body, proof.identity.MtimeNS/1e9, proof.identity.Size, proof, h.newSidecarSnapshot(proof, body))
+	h.sidecar.putWithProof(proof.identity.Path, body, proof.identity.MtimeNS, proof.identity.Size, proof, h.newSidecarSnapshot(proof, body))
 }
 
 func (h *JuiceMountHandler) strongSidecarRead(name string) *sidecarReadProof {
@@ -131,7 +131,7 @@ func (f *cachedFile) upgradeLegacySidecar(off int64, count int) *sidecarReadProo
 	f.handler.sidecar.mu.Lock()
 	entry := f.handler.sidecar.m[f.name]
 	weak := entry != nil && entry.snapshot == nil && entry.proof == nil &&
-		entry.size == proof.identity.Size && entry.mtime == proof.identity.MtimeNS/1e9
+		entry.size == proof.identity.Size && entry.at(proof.identity.MtimeNS)
 	f.handler.sidecar.mu.Unlock()
 	if !weak {
 		return nil

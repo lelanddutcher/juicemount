@@ -667,6 +667,9 @@ func (a *attrObservations) putLocked(inode uint64, o attrObs, keepNewer bool) {
 		a.obs = make(map[uint64]*attrObs)
 	}
 	if prev, ok := a.obs[inode]; ok && keepNewer && prev.mtimeNS == o.mtimeNS {
+		if !o.ctimeUnknown {
+			prev.fill(o.ctimeNS, o.sig)
+		}
 		prev.touched = a.clock()
 		return
 	}
@@ -681,6 +684,47 @@ func (a *attrObservations) putLocked(inode uint64, o attrObs, keepNewer bool) {
 		a.evictLocked()
 	}
 	a.obs[inode] = &o
+}
+
+// fill adds the slice signature that a folder reconcile did not read. The same
+// ctime: no commit came between the two reads. Without it the next rename or
+// chmod of the file would look like a late commit.
+func (o *attrObs) fill(ctimeNS int64, sig sliceSig) {
+	if !o.sig.known() && !o.ctimeUnknown && o.ctimeNS == ctimeNS {
+		o.sig = sig
+	}
+}
+
+func (a *attrObservations) fillSig(inode uint64, ctimeNS int64, sig sliceSig) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if o := a.obs[inode]; o != nil {
+		o.fill(ctimeNS, sig)
+	}
+}
+
+// sliceAskMax bounds the files of one folder read whose signatures are asked for:
+// a teammate's saves, not the first look at a large folder.
+const sliceAskMax = 256
+
+// readSlicesOf asks the attr push for the signatures of the files that a folder
+// read has published, for no other event may come before a teammate's rename.
+func (rc *RedisClient) readSlicesOf(rows []*Entry) {
+	ask := rc.attrRequeue.Load()
+	if ask == nil {
+		return
+	}
+	var files []uint64
+	for _, e := range rows {
+		if o, ok := rc.store.attrObservation(e.Inode); ok && !e.IsDir && !o.sig.known() {
+			files = append(files, e.Inode)
+		}
+	}
+	if len(files) <= sliceAskMax {
+		for _, inode := range files {
+			(*ask)(inode)
+		}
+	}
 }
 
 // putIf records o only if inode's observation is still prev (review L4: a

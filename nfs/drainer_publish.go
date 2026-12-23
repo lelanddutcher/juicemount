@@ -666,7 +666,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		// not have set the time yet (as the stage path, after the write).
 		var terr error
 		if !mtime.IsZero() && st.Mtim.Nano() != mtime.UnixNano() {
-			terr = d.nsChtimes(rt, dest, mtime, mtime)
+			terr = d.nsChtimes(rt, dest, uint64(st.Ino), mtime)
 			if terr == nil && base.Uploaded && original { // else nothing says whose bytes these are
 				d.recordUploaded(rt, row, dest, base.Ino, mtime)
 			}

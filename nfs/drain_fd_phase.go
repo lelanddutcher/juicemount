@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/metadata"
-	"golang.org/x/sys/unix"
 )
 
 var ErrBoundFDPhase = errors.New("bound predecessor FD phase conflict")
@@ -163,8 +162,7 @@ func boundFDOperationWithChmod(f *os.File, mode fs.FileMode, mtime time.Time, wi
 		}
 	}
 	if withTime {
-		tv := unix.NsecToTimeval(mtime.UnixNano())
-		if err := unix.Futimes(int(f.Fd()), []unix.Timeval{tv, tv}); err != nil {
+		if err := replacementFDSetMtime(int(f.Fd()), mtime.UnixNano()); err != nil {
 			return err
 		}
 	}
@@ -193,9 +191,7 @@ func (l *boundFDPhase) launch(kind string, mode fs.FileMode, mtime time.Time, wi
 			if err == nil && fi.Mode().Perm() != mode.Perm() {
 				err = ErrBoundFDPhase
 			}
-			// Local Unix-microsecond equality is this helper's precision policy,
-			// not a promise that every FUSE backend stores finer timestamps.
-			if err == nil && withTime && fi.ModTime().UnixMicro() != mtime.UnixMicro() {
+			if err == nil && withTime && !fi.ModTime().Equal(mtime) {
 				err = ErrBoundFDPhase
 			}
 		}

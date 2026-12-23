@@ -286,10 +286,11 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 				}
 				prev, have := rc.store.attrObservation(e.Inode)
 				if judgeCtime(prev, have, mtime.UnixNano(), ctime.UnixNano()) == verdictNone {
+					rc.store.attrObs.fillSig(e.Inode, ctime.UnixNano(), sig)
 					continue
 				}
 				obs := attrObs{mtimeNS: mtime.UnixNano(), ctimeNS: ctime.UnixNano(), sig: sig}
-				if rc.store.ownBytes(e.Inode, size, mtime) {
+				if rc.store.ownBytes(e.Inode, size, mtime, sig) {
 					// A later part of the Mac's own bytes: exactly the size
 					// and mtime its own change produced (own_marks.go).
 					rc.store.attrObs.putIf(e.Inode, obs, prev, have)
@@ -338,7 +339,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 				// The Mac's own bytes (an exact content mark) are reported
 				// with their true mtime (review N6). Nothing is used up
 				// before the write (settleOwnMarks).
-				span: &attrSpan{sig: sig, own: rc.store.ownBytes(e.Inode, size, mtime), echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
+				span: &attrSpan{sig: sig, own: rc.store.ownBytes(e.Inode, size, mtime, sig), echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
 			}
 			if ctimeOK {
 				up.span.ctime = ctime

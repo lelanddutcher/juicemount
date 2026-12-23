@@ -925,7 +925,7 @@ func TestOwnMarksStayBounded(t *testing.T) {
 	if o.len() > ownMarksMax || o.size > ownRingSize {
 		t.Fatalf("map %d ring %d past the caps", o.len(), o.size)
 	}
-	if !o.exact(n, 100, clock) || o.exact(1, 100, time.Unix(1700000000, 0).Add(time.Millisecond)) {
+	if !o.exact(n, 100, clock, unknownSig) || o.exact(1, 100, time.Unix(1700000000, 0).Add(time.Millisecond), unknownSig) {
 		t.Fatal("the newest mark must stay and the oldest go")
 	}
 	// Expiry: past the content window every mark goes.
@@ -995,7 +995,7 @@ func TestOwnWriteMarkedAfterThePushJudgedKeepsItsMtime(t *testing.T) {
 	mown := time.Unix(1700000299, 700000000) // JuiceFS's stamp of the Mac's WRITE
 	l.set(mown, mown.Add(time.Second), 9000, 3)
 	e := l.store.LookupByInode(42)
-	own := l.store.ownBytes(42, 9000, mown) // the push's judgment: no mark yet
+	own := l.store.ownBytes(42, 9000, mown, unknownSig) // the push's judgment: no mark yet
 	if own {
 		t.Fatal("setup: marked before the judgment")
 	}
