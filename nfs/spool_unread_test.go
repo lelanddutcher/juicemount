@@ -159,6 +159,8 @@ func TestStopWithAnUnreadSaveLeavesNothingRunning(t *testing.T) {
 	spool.sweepOnce(0)
 	bad := badDisk(t, false)
 	sweepers, _ := leakedSpoolSweepers(0) // of the fixture
+	// Reads of earlier tests: on macOS a read of a pipe can outlive the pipe's other end.
+	blocked := runningGoroutines("hashSpoolFileWatched.func")
 	for start := range 2 {
 		h := NewHandler(jfs.handler.store, root)
 		next, err := NewSpoolStore(spool.Root(), 0, spool.Meta())
@@ -176,8 +178,8 @@ func TestStopWithAnUnreadSaveLeavesNothingRunning(t *testing.T) {
 		h.SetSpool(next, d)
 		d.Start()
 		time.Sleep(300 * time.Millisecond) // many tries
-		if n := runningGoroutines("hashSpoolFileWatched.func"); n > start+1 {
-			t.Fatalf("start %d: %d blocked reads of one file", start, n)
+		if n := runningGoroutines("hashSpoolFileWatched.func"); n > blocked+start+1 {
+			t.Fatalf("start %d: %d blocked reads of one file, %d before the test", start, n, blocked)
 		}
 		began := time.Now()
 		if !h.StopHandler() || time.Since(began) > 5*time.Second {
