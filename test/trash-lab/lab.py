@@ -261,7 +261,8 @@ def kinds(lab):
     now = lab.probe("mac1", "state", "/jfs/data/kinds/single/f001.mov")
     e = next(e for e in lab.entries("&q=f001.mov"))
     code, r = lab.restore(e)
-    same = lab.probe("mac2", "state", "/jfs/data/kinds/single/f001.mov") == now
+    # The other client may keep what it saw of the old file for a second.
+    same = until(lambda: lab.probe("mac2", "state", "/jfs/data/kinds/single/f001.mov") == now, 5)
     back = lab.probe("mac2", "state", "/jfs" + r["restored_at"][4:]) if code == 200 else {}
     row("restore over a name that is in use", "new name, 0 replaced", code == 200 and r.get("renamed") and same and list(back.values())[0]["sha256"] == want["/jfs/data/kinds/single/f001.mov"]["sha256"], r)
 
@@ -478,7 +479,9 @@ def main():
             if p in parts:
                 globals()[p](lab)
     except BaseException:
-        sh("docker", "logs", "--tail", "40", lab.cid("juicemount-manager"), check=False)
+        for service in ("respproxy", "juicemount-manager"):
+            p = sh("docker", "logs", "--tail", "30", lab.cid(service), check=False)
+            print("== the end of the log of %s\n%s" % (service, (p.stdout + p.stderr).decode(errors="replace")), flush=True)
         raise
     finally:
         if args.keep:
