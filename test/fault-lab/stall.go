@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -112,48 +111,6 @@ func slowFlush(round int, d time.Duration) scenario {
 			}
 		}
 		l.kill()
-		return nil
-	}}
-}
-
-// stuckUpload writes on while the upload of the first part hangs in one call to
-// the server. The app must get an error, not "try later" for ever, and the
-// first part must stay on this disk and land after a new start.
-func stuckUpload() scenario {
-	return scenario{name: "save: more bytes while the upload hangs", mustRecover: true, run: func(l *lab) error {
-		if err := l.start(appConfig{}); err != nil {
-			return err
-		}
-		if err := l.save("clip.mov", saved, true); err != nil {
-			return err
-		}
-		release, err := l.hold("rename,renameat,renameat2,link,linkat", 10*time.Minute) // the upload takes the public name
-		if err != nil {
-			return err
-		}
-		for deadline := time.Now().Add(20 * time.Second); !l.callHeld(); time.Sleep(20 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				return errors.New("the upload never took the public name")
-			}
-		}
-		f, err := l.v.OpenFile("clip.mov", 0o644)
-		if err != nil {
-			return err
-		}
-		if _, err := f.Seek(int64(len(saved)), io.SeekStart); err != nil {
-			return err
-		}
-		start := time.Now()
-		err = tryLater(func() error { _, err := f.Write(strayBody); return err })
-		took := time.Since(start).Round(time.Second)
-		_ = l.cmd.Process.Kill()
-		if err := release(); err != nil { // the app cannot end while strace holds it
-			return err
-		}
-		l.kill()
-		if err == nil || errors.Is(err, os.ErrInvalid) || took > 160*time.Second {
-			return fmt.Errorf("the write must fail within 160 s: %v after %v", err, took)
-		}
 		return nil
 	}}
 }

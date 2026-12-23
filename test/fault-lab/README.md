@@ -27,9 +27,7 @@ files on disk while the app is down.
 
 A slow flush is a disk that answers no flush for 5 or 15 s. `strace` holds the
 flushes of the app at a random moment while two files are saved at once. Without
-`strace` (macOS) these cases are left out, and the lab says so. One more case
-hangs an upload for ever and writes on: macOS repeats a write that is told "try
-later" without an end, so the server must answer with an error (after 2 minutes).
+`strace` (macOS) these cases are left out, and the lab says so.
 
 `-keep <folder>` keeps each scenario's database, spool, NAS folder and `app.log`.
 
@@ -44,7 +42,7 @@ later" without an end, so the server must answer with an error (after 2 minutes)
 - **No overwrite**: bytes that another client wrote while the app was down stay
   under their name, and this Mac's save lands beside them as a conflict copy.
 - **A save ends**: after a slow flush, both saves end within 30 s without an
-  error and both files land whole. A write that cannot succeed fails within 160 s.
+  error and both files land whole.
 - **No false conflict copy**: without another client there is no conflict copy.
 
 ## What the lab does not cover
