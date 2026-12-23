@@ -35,13 +35,13 @@ type volumeRedis struct {
 	ln   net.Listener
 	mu   sync.Mutex
 	subs map[net.Conn]bool
+	// broken: names whose file has no attributes, as in a damaged volume.
+	broken string
 	// late, when set, sees each reply that is ready to go; it can wait.
 	late func(cmd, key string)
 	// noEcho: what the server publishes does not come back to it. (A late
 	// echo of a delete or rename can hold up the next upload of the name.)
 	noEcho bool
-	// broken: names whose file has no attributes, as in a damaged volume.
-	broken string
 }
 
 func startVolumeRedis(t *testing.T, root string) *volumeRedis {
