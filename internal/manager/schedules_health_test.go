@@ -26,6 +26,16 @@ func backupStore(t *testing.T, state string, run SyncFunc) (*JobManager, *schedu
 	m := NewJobManager("juicefs", RunSyncSpec{Mode: ModeStandalone, MetaURL: "redis://x:1/1", VolName: "zpool"})
 	m.SetRunner(run)
 	m.SetStateFile(state)
+	// The last job writes the state file once more after it ended: let it
+	// finish before the test's folder goes away.
+	t.Cleanup(func() {
+		m.StopAll()
+		waitUntil(t, "no job runs", func() bool {
+			m.mu.RLock()
+			defer m.mu.RUnlock()
+			return m.active == nil
+		})
+	})
 	dests, err := newDestinationStore("test-admin-key-please-do-not-use-prod")
 	if err != nil {
 		t.Fatal(err)
