@@ -344,8 +344,10 @@ func TestWriteToTheVolumeOutlivesAChangedRow(t *testing.T) {
 		t.Errorf("truncate after the row changed: %v", err)
 	}
 	_ = f.Close()
-	// The row changes after the check of the row and before the first byte.
-	if st := a.refuseAt("x", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.rowAnew("x") }); st != stJukebox {
+	// The row changes after the check of the row and before the first byte. The
+	// server looks at the handle again by itself, and then writes, or says "try
+	// later" (SettleHandle).
+	if st := a.refuseAt("x", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.rowAnew("x") }); st != stJukebox && st != stOK {
 		t.Errorf("WRITE whose row changed just before its first byte: %d", st)
 	}
 	if _, fh := c.lookup("/x"); c.write(fh, []byte("body")) != stOK {

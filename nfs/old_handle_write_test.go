@@ -81,6 +81,25 @@ func (c *saveClient) create(t *testing.T, name string, body []byte) (fh []byte) 
 	return fh
 }
 
+// saveOver writes body through fh into a waiting save over the file at name, as
+// an offline save does (TruncateFile). A CREATE of the name does not make one.
+func (x *oldHandleCase) saveOver(fh, body []byte) {
+	x.Helper()
+	h, name := x.p.srv.Handler(), x.name[1:]
+	save, err := h.spool.Load().OpenWrite(name)
+	if err != nil {
+		x.Fatal(err)
+	}
+	save.SetInode(h.store.LookupByPath(name).Inode)
+	if err := h.store.SetSizeExact(name, 0, time.Now()); err != nil {
+		x.Fatal(err)
+	}
+	save.ReleaseHandle()
+	if status, err := x.c.writeAt(fh, 0, body); err != nil || status != 0 {
+		x.Fatalf("WRITE into the waiting save: status %d, %v", status, err)
+	}
+}
+
 // oldHandleCase is one file of one test, with its own name.
 type oldHandleCase struct {
 	*testing.T
@@ -466,7 +485,7 @@ func TestWriteThroughAHandleOfTheSameFileWorks(t *testing.T) {
 			x.uploadedFile()
 			first := x.c.handleOf(x.T, x.name)
 			for round := range 3 {
-				x.c.create(x.T, x.name, patternedPayload(150000, byte(7+round)))
+				x.saveOver(first, patternedPayload(150000, byte(7+round)))
 				if err := os.Remove(x.p.volume(x.name)); err != nil { // the old version goes on the server
 					x.Fatal(err)
 				}

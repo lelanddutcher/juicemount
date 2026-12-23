@@ -3056,9 +3056,9 @@ func (h *JuiceMountHandler) tryRecoverEvicted(inode uint64) (*metadata.Entry, bo
 		h.recoveryMu.Unlock()
 		return nil, false
 	}
-	// The name has another file now (deleted and saved again). Its row stays:
-	// the handle reads by name, and a write is refused (checkHandle).
-	if at := h.store.LookupByPath(strings.TrimLeft(shadow.Path, "/")); at != nil && at.Inode != inode {
+	// The name has this Mac's own next version of the file. Another file there
+	// (deleted and saved again) keeps its row too, and the handle is stale.
+	if at := h.store.LookupByPath(strings.TrimLeft(shadow.Path, "/")); at != nil && at.Inode != inode && h.store.SameFile(at.Inode, inode) {
 		return at, false
 	}
 
