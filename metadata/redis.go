@@ -1883,8 +1883,8 @@ func (rc *RedisClient) applyOwnEcho(evt MetadataEvent) {
 	}
 	if made != "" {
 		rc.store.NoteDirectoryChanged(path.Dir(made))
-		if e := rc.store.LookupByPath(made); scanFilteredPath(made) || rc.saveWaits(made) {
-			// Not mirrored, or the volume does not have our save yet.
+		if e := rc.store.LookupByPath(made); rc.saveWaits(made) {
+			// The volume does not have it yet.
 		} else if e == nil || e.Inode != evt.Inode {
 			rc.deferOwnedPath(made)
 		} else if e.Mode.IsRegular() && e.Size != evt.Size {

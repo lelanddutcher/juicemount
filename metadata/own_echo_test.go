@@ -211,6 +211,7 @@ func TestOwnEchoMovesTheFoldersChangeTime(t *testing.T) {
 // After an upload this client tells everyone, itself too, to read the folder.
 func TestOwnReconcileEventReadsTheFolder(t *testing.T) {
 	rc, read := echoClient(t)
+	rc.SetSpoolGuard(func(string) bool { return true }) // the upload is not booked out yet
 	rc.applyEvent(MetadataEvent{Op: "reconcile", Path: "dir/x", Origin: "me"})
 	select {
 	case dir := <-read:
