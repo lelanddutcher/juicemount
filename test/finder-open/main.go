@@ -177,6 +177,7 @@ type folder struct {
 	fh      []byte
 	handles map[string][]byte
 	access  map[string]time.Time // when ACCESS was last answered; kept 60 s
+	read    map[string]bool      // files whose first bytes macOS holds
 	date    [2]uint64            // the folder's mtime and ctime as last seen
 	seen    bool
 }
@@ -186,7 +187,7 @@ type folder struct {
 // an NFS mount: list the folder, then for each name in turn look it up and
 // read its attributes, of which the Finder information and the resource fork
 // size each cost one lookup of "._NAME" (default_getxattr, vfs_xattr.c).
-func (n *conn) opening(f *folder, plus bool, dsize uint32, res *result) error {
+func (n *conn) opening(f *folder, plus bool, dsize uint32, readHeads bool, res *result) error {
 	checkDate := func(at attr) {
 		if !at.present {
 			return
@@ -248,6 +249,14 @@ func (n *conn) opening(f *folder, plus bool, dsize uint32, res *result) error {
 			}
 			f.access[e.name] = time.Now()
 		}
+		if readHeads && !f.read[e.name] {
+			// A GUESS, to be settled by a record from a Mac: Finder reads the
+			// start of each file once. macOS keeps the bytes afterwards.
+			if _, err := n.read(fh, 32<<10); err != nil {
+				return err
+			}
+			f.read[e.name] = true
+		}
 		if strings.HasPrefix(e.name, "._") {
 			continue // the kernel refuses extended attributes of a "._" file
 		}
@@ -284,13 +293,14 @@ func open(args []string) error {
 	label := fs.String("label", "", "name of this run")
 	gap := fs.Duration("gap", 5*time.Second, "pause before the second opening")
 	dsize := fs.Uint("dsize", 1<<20, "READDIR reply size asked for")
+	heads := fs.Bool("read-heads", false, "also read the first bytes of each file once (a guess about Finder)")
 	_ = fs.Parse(args)
 
 	n, err := dial(*addr, *export)
 	if err != nil {
 		return err
 	}
-	f := &folder{handles: map[string][]byte{}, access: map[string]time.Time{}}
+	f := &folder{handles: map[string][]byte{}, access: map[string]time.Time{}, read: map[string]bool{}}
 	if f.fh, err = n.walk(strings.Split(strings.Trim(*dir, "/"), "/")); err != nil {
 		return err
 	}
@@ -305,7 +315,7 @@ func open(args []string) error {
 			return err
 		}
 		start := time.Now()
-		if err := n.opening(f, *listing == "readdirplus", uint32(*dsize), res); err != nil {
+		if err := n.opening(f, *listing == "readdirplus", uint32(*dsize), *heads, res); err != nil {
 			return fmt.Errorf("%s opening: %w", pass, err)
 		}
 		res.WallMs = ms(time.Since(start))

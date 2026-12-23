@@ -48,6 +48,7 @@ type JuiceMountHandler struct {
 	demandDone     chan struct{}
 	fdPool         *FDPool                    // write handles (and the legacy path-keyed pool)
 	reads          *readHandlePool            // read handles by inode, over engine (nil: no engine)
+	ahead          *openAhead                 // opens the next files of a folder a client walks (nil: no engine)
 	engine         Engine                     // engine.go: WithEngine's, or a FUSEEngine on fusePath
 	fsStat         atomic.Pointer[fsStatSnap] // engine_metapath.go: StatFS of the engine, a few seconds old
 	// staleClosed/staleMarked total what flushStaleReads dropped, so
@@ -1045,6 +1046,8 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		// The pool must not register its own epoch listener: the handler's
 		// listener below also tallies what it flushes for FlushStaleFDs.
 		h.reads = newReadHandlePool(noEpochEngine{h.engine}, 0, 0)
+		h.ahead = newOpenAhead(h)
+		h.reads.used = h.ahead.note
 		h.engine.OnEpochChange(func(newEpoch uint64) {
 			h.fsStat.Store(nil) // the helper may be another volume state
 			h.flushStaleReads(newEpoch)
@@ -2496,7 +2499,10 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	if h.memBuf != nil {
 		h.memBuf.Stop()
 	}
-	h.reads.Stop() // after readahead: its workers lease from the pool
+	if !h.ahead.end(deadline) {
+		return false
+	}
+	h.reads.Stop() // after readahead and open-ahead: their workers lease from the pool
 	if h.fdPool != nil {
 		h.fdPool.Stop()
 	}

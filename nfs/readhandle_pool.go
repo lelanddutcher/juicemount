@@ -126,6 +126,7 @@ type rhEntry struct {
 // path index (byRel) for Ino==0 lookups, single-flight opens, and off-lock Close.
 type readHandlePool struct {
 	eng                              Engine
+	used                             func(rel string) // set before the first lease; see open_ahead.go
 	maxEntries                       int
 	idleTTL, joinMax                 time.Duration
 	nowFn                            func() time.Time
@@ -176,7 +177,17 @@ func (p *readHandlePool) acquire(ref NodeRef) (*readHandleLease, error) {
 	return p.acquireCtx(context.Background(), ref)
 }
 
+// acquireCtx is the lease of ref's read handle, from the pool or newly opened.
+// used hears of every lease but those of the open-ahead itself.
 func (p *readHandlePool) acquireCtx(ctx context.Context, ref NodeRef) (*readHandleLease, error) {
+	l, err := p.acquireLease(ctx, ref)
+	if err == nil && p != nil && p.used != nil && ref.RelPath != "" && ctx.Value(aheadOpenKey{}) == nil {
+		p.used(ref.RelPath)
+	}
+	return l, err
+}
+
+func (p *readHandlePool) acquireLease(ctx context.Context, ref NodeRef) (*readHandleLease, error) {
 	if p == nil || p.eng == nil {
 		return nil, os.ErrInvalid
 	}
@@ -504,6 +515,32 @@ func (p *readHandlePool) HasOpenInode(ino uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.hasEntryInoLocked(ino, true)
+}
+
+// pooled reports whether the pool holds a handle of ino, in use or not.
+func (p *readHandlePool) pooled(ino uint64) bool {
+	if p == nil || ino == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hasEntryInoLocked(ino, false)
+}
+
+// dropUnused closes the pooled handle of ino if no lease of it was taken or
+// given back after t. It reports whether it closed one.
+func (p *readHandlePool) dropUnused(ino uint64, t time.Time) bool {
+	if p == nil || ino == 0 {
+		return false
+	}
+	var toClose []ReadHandle
+	p.mu.Lock()
+	if e := p.entries[ino]; e != nil && e.refs <= 0 && !e.lastUsed.After(t) {
+		p.unmapLocked(e, &toClose)
+	}
+	p.mu.Unlock()
+	closeHandles(toClose)
+	return len(toClose) > 0
 }
 
 func (p *readHandlePool) RecentlyOpened(ino uint64, within time.Duration) bool {
