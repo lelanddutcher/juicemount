@@ -6383,10 +6383,10 @@ func (deletedHandleChange) Chtimes(string, time.Time, time.Time) error { return 
 // Two-part apply, both bounded (this is the write/SETATTR path, NOT the hot
 // read path — no per-read FUSE here):
 //
-//  1. Best-effort os.Chmod on the FUSE file. Succeeds for a file already on
+//  1. os.Chmod on the FUSE file. Succeeds for a file already on
 //     FUSE (in-place modify). For a spool-pending file (written+closed, not yet
 //     drained to FUSE) the path doesn't exist yet, so this ENOENTs — tolerated,
-//     not fatal: the cached/persisted Mode below is the authority NFS GETATTR
+//     not fatal, as is a file that this user may not change: the cached/persisted Mode below is the authority NFS GETATTR
 //     serves, and that's what the client reads back.
 //  2. Persist the perm bits to the metadata store (cache + SQLite) via
 //     UpdateMode. Type bits are preserved there, so a stray mode on a directory
@@ -6415,17 +6415,24 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 		if err := (&juiceFS{handler: h, file: jc.file}).checkHandleName(rel); err != nil {
 			return chmodResult{}, err
 		}
-		// Admission precedes this metadata write. During a legacy FULL hold,
-		// UpdateMode refuses before any backend chmod can touch the path.
-		if err := h.store.UpdateMode(rel, mode); err != nil {
-			if errors.Is(err, metadata.ErrMirrorConflict) {
-				return chmodResult{}, errFUSETimeout
-			}
+		setMode := func(mode os.FileMode) error {
+			err := h.store.UpdateMode(rel, mode)
 			var pending *metadata.PendingDrainCompletion
-			if errors.As(err, &pending) {
-				return chmodResult{}, errFUSETimeout
+			if errors.Is(err, metadata.ErrMirrorConflict) || errors.As(err, &pending) {
+				return errFUSETimeout
 			}
-			return chmodResult{}, err
+			return err
+		}
+		// The mirror gets the new mode last. A SETATTR of the mode that the
+		// mirror shows is answered "done" without a call here, and the client
+		// sends this one again after "try later": with the new mode in the
+		// mirror already, that answer came before the volume had it, and it
+		// never got it when this call failed. The write of the old mode finds
+		// a row that refuses the change (a FULL hold) before the volume does.
+		if row := h.store.LookupByPath(rel); row != nil {
+			if err := setMode(row.Mode); err != nil {
+				return chmodResult{}, err
+			}
 		}
 		result := chmodResult{observed: true}
 		me, we := h.writeRoute() // once: the engine needs no mount path
@@ -6484,11 +6491,17 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 				metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
 					depth, gateWait, time.Since(start), metrics.FUSEOutcomeOK)
 			}
-			if err := chmodErr; err != nil && !os.IsNotExist(err) {
+			switch err := chmodErr; {
+			case err == nil, os.IsNotExist(err):
+			case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EROFS), errors.Is(err, syscall.ENOTSUP):
 				jmlog.Debug("Chmod: FUSE chmod failed (metadata mode remains authority)", "path", rel, "err", err)
+			case isInfraUnavailable(err):
+				return result, errFUSETimeout
+			default:
+				return result, err // not done
 			}
 		}
-		return result, nil
+		return result, setMode(mode)
 	}, nil)
 	if err == nil && result.backendErrno == int(syscall.ENOENT) && h.movedAway(h.store.LookupByPath(rel), 0) {
 		err = fmt.Errorf("chmod %q: %w", rel, os.ErrNotExist) // it has another name now (SettleHandle)
