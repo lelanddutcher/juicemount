@@ -100,6 +100,37 @@
   when their `._` file uploads before the file they belong to. macOS deleted
   such a `._` file on JuiceMount's internal mount without a message. Attributes
   lost earlier do not come back; copy the file again if you need them.
+- One damaged or half-finished save no longer stops the whole volume at the next
+  start. JuiceMount keeps the file and lists it with the reason, and everything
+  else starts. An upload that a crash interrupted goes on by itself. It
+  never writes over a file that another client changed in the meantime; the save
+  then arrives as a conflict copy.
+- A failed write into a file on the server no longer seals that file until a
+  restart, and the next start is no longer refused because of it.
+- Looking at a save that waits for its upload no longer removes its name. The
+  save was then held back instead of uploaded.
+- A file that replaced a larger one no longer shows the old size. An application
+  that then added a line wrote it far behind the end of the file, with zeros in
+  between, also on the server.
+- The size of a teammate's shorter version shows after about a second. Before,
+  JuiceMount could show its own older, larger size for ten minutes, and a line
+  added in that time damaged the file on the server.
+- A write through a file that is still open no longer lands in another file that
+  took its name. The application gets "stale file handle" and nothing is written.
+- When macOS sends a rename again because the answer was late, the save is no
+  longer deleted or hidden, and its temporary name does not stay in the list.
+- Saves of one Mac no longer get stuck, turn into conflict copies, end empty or
+  leave deleted names behind when the news of its own earlier change comes back
+  late. A write that could not be taken at that moment is sent again by macOS
+  instead of failing.
+
+### Server
+
+- Link becomes ready on a NAS that cannot reach GitHub. Headscale asked GitHub
+  for a newer version with nearly every command. Where a firewall drops such
+  traffic, each command took 30 s, the Manager stopped waiting after 10 s, and
+  Macs could not connect from outside. The Manager turns that question off now,
+  also for existing installs.
 
 ## 0.5.2 — 2026-12-17 (build 42)
 
