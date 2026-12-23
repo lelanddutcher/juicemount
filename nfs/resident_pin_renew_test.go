@@ -676,7 +676,8 @@ func TestRefetchGraphsInSeveralRoundTrips(t *testing.T) {
 		binary.BigEndian.PutUint32(b[20:24], size)
 		return string(b[:])
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	const long = 3*cache.ChunkSize + 5
 	var files []cache.GraphRequest
 	add := func(inode uint64, size int64) {
