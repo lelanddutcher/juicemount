@@ -136,7 +136,7 @@ func TestInstalledServiceRunsAtDirect(t *testing.T) {
 		}
 	}
 	argsFile := filepath.Join(root, "argv")
-	script := "#!/bin/sh\n[ \"$1\" = jm-engine ] || { echo \"$1\" >> '" + root + "/other-calls'; exit 1; }\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexec sleep 120\n"
+	script := "#!/bin/sh\n[ \"$1\" = jm-engine ] || { echo \"$1\" >> '" + root + "/other-calls'; exit 1; }\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexec cat <&3 >/dev/null\n" // as the real helper: it ends when the app is gone
 	if err := os.WriteFile(filepath.Join(bin, "juicefs"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -233,6 +233,8 @@ case "$1" in "") echo '{"version":1,"boot_id":"test-boot","entries":[]}' ;; *) e
 		}
 		return r.Text
 	}
+	// As test/perf/deploy_verify.sh and the two acceptance scripts read it: each
+	// component must be able to say "ok", so the level stands beside them.
 	healthLevel := func() string {
 		res, err := http.Get("http://" + cfg.MetricsAddr + "/health")
 		if err != nil {
@@ -240,17 +242,23 @@ case "$1" in "") echo '{"version":1,"boot_id":"test-boot","entries":[]}' ;; *) e
 		}
 		defer res.Body.Close()
 		var h struct {
-			Components map[string]string `json:"components"`
+			EngineLevel string            `json:"engine_level"`
+			Components  map[string]string `json:"components"`
 		}
 		_ = json.NewDecoder(res.Body).Decode(&h)
-		return h.Components["engine_level"]
+		if _, ok := h.Components["engine_level"]; ok {
+			return "a component"
+		}
+		return h.EngineLevel
 	}
 	helperArgs := func() string { b, _ := os.ReadFile(argsFile); return string(b) }
 
 	// What this app cannot run is refused by name, and nothing else starts.
-	for level, reason := range map[string]string{"bogus": `unknown engine level "bogus"`, "reads": `engine level "reads" does not work in the installed app`, "writes": "installed app"} {
-		if got := start(level); !strings.HasPrefix(got, "error: ") || !strings.Contains(got, reason) {
-			fail("start at %q = %q, want a refusal with %q", level, got, reason)
+	// The message offers only what this app runs, and says how to go back.
+	for level, reason := range map[string]string{"bogus": `unknown engine level "bogus"`, "reads": `engine level "reads" does not work in the installed app`, "writes": `engine level "writes" does not work in the installed app`} {
+		want := "error: " + reason + " (use fuse, shadow or direct); to go back: defaults delete com.juicemount.app engineLevel"
+		if got := start(level); got != want {
+			fail("start at %q = %q, want %q", level, got, want)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(control, servingDesiredLeaf)); !os.IsNotExist(err) {
@@ -279,6 +287,22 @@ case "$1" in "") echo '{"version":1,"boot_id":"test-boot","entries":[]}' ;; *) e
 		intent, err := readOwnerIntent(appisolation.Scope{Root: control})
 		if err != nil {
 			fail("%s: owner intent: %v", when, err)
+		}
+		// The owner took the start as it does at every level: once, and done.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res, err := servicecontrol.Call(ctx, filepath.Join(control, "o.sock"), servicecontrol.Request{Version: servicecontrol.ProtocolVersion,
+			Build: version.Commit, Method: "inspect", Strings: []string{intent.Instance, intent.ConfigDigest}})
+		var owner volumeOwnerReceipt
+		if err != nil || res.Error != "" || json.Unmarshal([]byte(res.Text), &owner) != nil {
+			fail("%s: the owner does not answer: %+v %v", when, res, err)
+		}
+		activated := false
+		for _, op := range owner.Operations {
+			activated = activated || op.ID == intent.MountID && op.State == "complete"
+		}
+		if !activated || owner.MountPath != "" {
+			fail("%s: the owner was not activated, or has a mount: %+v", when, owner)
 		}
 		return intent
 	}

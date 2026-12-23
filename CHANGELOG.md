@@ -15,7 +15,14 @@
   server, and pinned files never downloaded.
 - An unknown `engineLevel` stops the start with a message. So do the levels
   `reads` to `writes` in the installed app: they never worked there, and the
-  app ignored them without a word. `/health` and the log name the level in use.
+  app ignored them without a word. The message says how to go back. `/health`
+  (`engine_level`) and the log name the level in use.
+- At `direct`, after a crash of the background service, the new helper starts
+  only when the old one has sent its last writes and is gone (at most 30 s).
+  Before, both ran at once, and the old one could write older bytes over a save
+  that the new one had confirmed.
+- At `direct` the helper also starts when the cache is on a disk of 10 GiB or
+  less, with a cache of at most 512 MiB.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

@@ -88,12 +88,19 @@ func engineLevel(cfg ServerConfig) (enginehost.Level, error) {
 // itself. In the installed app another process, the volume owner, holds the
 // mount, so there is no such socket.
 func admitEngineLevel(cfg ServerConfig, ownerMode bool) (enginehost.Level, error) {
-	level, err := engineLevel(cfg)
-	if err != nil {
-		return level, err
+	// The user reads these messages in the menu, so they say how to go back.
+	word, goBack := cfg.EngineLevel, "defaults delete com.juicemount.app engineLevel"
+	if cfg.EngineLevel == "" {
+		word, goBack = os.Getenv("JM_ENGINE"), "unset JM_ENGINE"
 	}
-	if ownerMode && level.NeedsDoor() {
-		return level, fmt.Errorf("engine level %q does not work in the installed app; use \"fuse\" or \"direct\" (defaults write com.juicemount.app engineLevel -string fuse)", level)
+	level, err := engineLevel(cfg)
+	switch {
+	case err != nil && ownerMode:
+		return level, fmt.Errorf("unknown engine level %q (use fuse, shadow or direct); to go back: %s", word, goBack)
+	case err != nil:
+		return level, fmt.Errorf("%w; to go back: %s", err, goBack)
+	case ownerMode && level.NeedsDoor():
+		return level, fmt.Errorf("engine level %q does not work in the installed app (use fuse, shadow or direct); to go back: %s", level, goBack)
 	}
 	return level, nil
 }

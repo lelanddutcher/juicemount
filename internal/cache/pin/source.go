@@ -36,6 +36,13 @@ func (p *Prefetcher) SetSource(s PinSource) {
 	p.pinMu.Unlock()
 }
 
+// SourceForTest is what SetSource set, or nil for the FUSE mount.
+func (p *Prefetcher) SourceForTest() PinSource {
+	p.pinMu.Lock()
+	defer p.pinMu.Unlock()
+	return p.source
+}
+
 func (p *Prefetcher) openPin(rel string) (PinFile, error) {
 	p.pinMu.Lock()
 	s := p.source

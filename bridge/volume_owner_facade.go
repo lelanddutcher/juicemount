@@ -191,12 +191,8 @@ func claimServingOwner(cfg ServerConfig, intent volumeOwnerIntent) (*ownerFacade
 	if err != nil {
 		return f, fmt.Errorf("selected owner claim retained; original ID %s: %w", intent.ClaimID, err)
 	}
-	if cfg.EngineLevel == enginehost.LevelDirect.String() {
-		if r.MountPath != "" || r.RedisURL == "" || r.JuiceFSBin == "" {
-			return f, errors.New("selected owner claim at engine level direct names a mount or lacks the proxy configuration")
-		}
-	} else if r.MountPath == "" || r.RedisURL == "" || r.JuiceFSBin == "" || r.MetricsAddr == "" {
-		return f, errors.New("selected owner claim lacks effective FUSE or proxy configuration")
+	if err := checkOwnerClaim(cfg.EngineLevel, r); err != nil {
+		return f, err
 	}
 	f.client.redis, f.client.bucket = r.RedisURL, r.BucketURL
 	f.claimed = r
@@ -214,6 +210,19 @@ func claimServingOwner(cfg ServerConfig, intent volumeOwnerIntent) (*ownerFacade
 	f.costKnown, f.costExpensive, f.costConstrained = attached.CostSequence != 0, attached.CostExpensive, attached.CostConstrained
 	f.offlineKnown, f.userOffline, f.autoOffline = attached.OfflineSequence != 0, attached.UserOffline, attached.AutoOffline
 	return f, nil
+}
+
+// checkOwnerClaim refuses an owner whose claim does not fit the level: at
+// direct it has no mount, at every other level it has one.
+func checkOwnerClaim(level string, r volumeOwnerReceipt) error {
+	if level == enginehost.LevelDirect.String() {
+		if r.MountPath != "" || r.RedisURL == "" || r.JuiceFSBin == "" {
+			return errors.New("selected owner claim at engine level direct names a mount or lacks the proxy configuration")
+		}
+	} else if r.MountPath == "" || r.RedisURL == "" || r.JuiceFSBin == "" || r.MetricsAddr == "" {
+		return errors.New("selected owner claim lacks effective FUSE or proxy configuration")
+	}
+	return nil
 }
 
 func (f *ownerFacade) attach() (volumeOwnerReceipt, error) {
