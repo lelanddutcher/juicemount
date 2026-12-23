@@ -154,9 +154,7 @@ class Lab:
 networks: {default: {ipam: {config: [{subnet: %s}]}}}
 services:
   redis: {healthcheck: {interval: 1s}}
-  # tw_reuse: 32 workers that delete 100,000 files in a minute use up the proxy's
-  # local ports, and it then refuses writes. That is no part of what is tested.
-  respproxy: {image: %s, pull_policy: never, ports: !reset [], healthcheck: {interval: 1s}, sysctls: {net.ipv4.tcp_tw_reuse: 1}}
+  respproxy: {image: %s, pull_policy: never, ports: !reset [], healthcheck: {interval: 1s}}
   minio: {ports: !reset [], healthcheck: {interval: 1s, start_period: 1s}}
   juicefs: {ports: !reset [], volumes: ["%s:/lab:ro"]}
   juicemount-manager: {image: %s, pull_policy: never, ports: !override ["127.0.0.1::8080"]}

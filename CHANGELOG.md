@@ -44,9 +44,30 @@
 - **Client keys can no longer write to the backup folder.** The storage keys of
   Macs, the farm and WebDAV can write file blocks and nothing else. Only the server
   writes the metadata dumps. Keys that Macs already have get the new limit with
-  `juicemount-setup.sh --upgrade`; no Mac needs a new key. **Before you update the server,
-  update every Mac to 0.5.0 or newer, and mount by hand only with `--no-bgjob --backup-meta 0`:**
-  an older app takes the server's turn for the metadata backup, and then there is none.
+  `juicemount-setup.sh --upgrade`; no Mac needs a new key. An app older than 0.5.0, and a
+  volume mounted by hand with plain `juicefs mount`, run a backup job of their own. Behind
+  the proxy that job can no longer take the server's turn (see the next point): the server's
+  backups go on, and the job only writes a refusal to its own log, at most ten times in each
+  of its intervals. To stop that, update the Mac, and mount by hand with
+  `--no-bgjob --backup-meta 0`. **If you run the server without the proxy (the rollback
+  setup), do both before you update the server:** there such a job still takes the
+  server's turn, and then there is no backup.
+- **A client login can no longer take the server's backup turn.** All backup jobs of
+  a volume share one record of the last backup. A volume mounted by hand with plain
+  `juicefs mount` wrote that record too, and the server then skipped its own backup.
+  The proxy now lets only the server's logins write it. Such a mount works as
+  before; its log shows a failed `setxattr ... lastBackup` each time.
+- **A backup record dated in the future no longer stops the backups.** A clock that was
+  wrong once could leave one, and the server then wrote no backup until that date,
+  without a message. The proxy looks at its start and once an hour. It removes a record
+  that is more than 10 minutes ahead of its own clock, and says so in its log.
+- **The farm's folders for posters, proxies and waveforms hold files only.** A Mac can
+  still make and delete `.juicemount/derivatives/<file number>/` and all files in it.
+  The proxy refuses a Mac that puts a folder inside, or moves folders into or out of
+  `.juicemount/derivatives`.
+- **Many deletes at once are no longer refused.** The proxy opened and closed so many
+  connections to Redis that a long mass delete used up its network ports, and a program
+  then saw "Read-only file system". It keeps 64 connections open now (before: 8).
 - **Data safety reads the newest metadata backup** and says whether you can use it:
   empty, cut off, damaged, no dump, from another volume, much smaller than the ones
   before it, or dated in the future. Before, it looked only at the date in the
