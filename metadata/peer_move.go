@@ -277,7 +277,8 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 	for _, e := range present {
 		occupied[e.Path] = e
 	}
-	var moved, gone []*Entry
+	var moved []*Entry
+	gone := map[*Entry]*Entry{} // a dropped row -> the row that stays at its new path
 	stay := []string{}
 	for _, e := range rows {
 		if local(e) {
@@ -289,7 +290,7 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 			drop := at
 			if at.Inode == e.Inode || syntheticInode(e.Inode) || local(at) {
 				drop = e
-				gone = append(gone, e)
+				gone[e] = at
 			} else {
 				delete(occupied, at.Path)
 			}
@@ -340,8 +341,12 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 	}
 
 	s.mu.Lock()
-	for _, e := range gone {
-		s.dropCachedLocked(e.Path)
+	for e, at := range gone {
+		// A folder read commits its rows before it shows them in RAM. Without
+		// this the file would be under neither name until then.
+		if s.dropCachedLocked(e.Path) != nil && s.pathCache[at.Path] == nil {
+			s.publishEntryLocked(at)
+		}
 	}
 	for _, e := range moved {
 		to := dest(e.Path)
