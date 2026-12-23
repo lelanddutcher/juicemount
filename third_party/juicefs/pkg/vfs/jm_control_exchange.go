@@ -13,7 +13,7 @@
  * handle, and read the old answer as its own. One result was a "conflict"
  * copy of a file that nobody else had written.
  *
- * Two rules here:
+ * Three rules here:
  *
  *  1. A write at offset 0 starts an exchange. A descriptor starts there, and
  *     no other write of a client is there: further messages, and the later
@@ -27,6 +27,8 @@
  *     case the handle cannot tell apart: two descriptors of one process, both
  *     used at the same moment on macOS. A client that reads an answer with
  *     another id, or none, knows that it does not know the outcome.
+ *
+ *  3. Only the last close ends a message that still runs (jmControlEnd).
  *
  * A message with an id: the message number with the bit JMControlTagged, the
  * length, the id (8 bytes, chosen by the client), then the body as without
@@ -80,6 +82,19 @@ func (s *jmControlSink) Write(buf []byte) (int, error) {
 		s.h.data = append(s.h.data, buf...)
 	}
 	return len(buf), nil
+}
+
+// jmControlEnd cancels the message that runs for the handle: its client closed
+// the last descriptor. That is the FLUSH on macOS and the RELEASE elsewhere:
+// Linux also sends a FLUSH when a child closes its copy, and the message of
+// the parent goes on then. (An rmr of a process that starts children ended in
+// the middle, with "interrupted".)
+func (h *handle) jmControlEnd() {
+	h.Lock()
+	defer h.Unlock()
+	if h.bctx != nil {
+		h.bctx.Cancel()
+	}
 }
 
 // jmControlWrite takes one write on a control file, and starts the message

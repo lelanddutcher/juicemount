@@ -13,7 +13,19 @@
  func (h *handle) Write(buf []byte) (int, error) {
 --- a/pkg/vfs/vfs.go
 +++ b/pkg/vfs/vfs.go
-@@ -685,8 +685,8 @@
+@@ -643,6 +643,11 @@
+ 		if ino == logInode {
+ 			closeAccessLog(fh)
+ 		}
++		if jmIsControl(ino) { // JuiceMount patch 0044
++			if h := v.findHandle(ino, fh); h != nil {
++				h.jmControlEnd()
++			}
++		}
+ 		v.releaseHandle(ino, fh)
+ 		return
+ 	}
+@@ -685,8 +690,8 @@
  func (v *VFS) Read(ctx Context, ino Ino, buf []byte, off uint64, fh uint64) (n int, err syscall.Errno) {
  	size := uint32(len(buf))
  	if IsSpecialNode(ino) {
@@ -24,7 +36,7 @@
  		}
  		h := v.findHandle(ino, fh)
  		if h == nil {
-@@ -796,8 +796,8 @@
+@@ -796,8 +801,8 @@
  
  func (v *VFS) Write(ctx Context, ino Ino, buf []byte, off, fh uint64) (err syscall.Errno) {
  	size := uint64(len(buf))
@@ -35,7 +47,7 @@
  	}
  	defer func() { logit(ctx, "write", err, "(%d,%d,%d,%d)", ino, size, off, fh) }()
  	h := v.findHandle(ino, fh)
-@@ -810,26 +810,8 @@
+@@ -810,26 +815,8 @@
  		return
  	}
  
@@ -64,7 +76,7 @@
  		return
  	}
  
-@@ -985,8 +967,8 @@
+@@ -985,8 +972,8 @@
  }
  
  func (v *VFS) Flush(ctx Context, ino Ino, fh uint64, lockOwner uint64) (err syscall.Errno) {
@@ -75,18 +87,14 @@
  		defer v.releaseControlHandle(ino, ctx.Pid())
  	}
  	defer func() { logit(ctx, "flush", err, "(%d,%d,%016X)", ino, fh, lockOwner) }()
-@@ -996,8 +978,12 @@
+@@ -996,8 +983,8 @@
  		return
  	}
  	if IsSpecialNode(ino) {
 -		if jmIsControl(ino) && h.bctx != nil { // JuiceMount patch 0033
 -			h.bctx.Cancel()
-+		if jmIsControl(ino) { // JuiceMount patches 0033 and 0044
-+			h.Lock()
-+			if h.bctx != nil {
-+				h.bctx.Cancel()
-+			}
-+			h.Unlock()
++		if jmIsControl(ino) && jmControlPerProcess { // JuiceMount patches 0033 and 0044
++			h.jmControlEnd()
  		}
  		return
  	}

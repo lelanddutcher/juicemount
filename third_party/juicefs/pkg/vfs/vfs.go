@@ -643,6 +643,11 @@ func (v *VFS) Release(ctx Context, ino Ino, fh uint64) {
 		if ino == logInode {
 			closeAccessLog(fh)
 		}
+		if jmIsControl(ino) { // JuiceMount patch 0044
+			if h := v.findHandle(ino, fh); h != nil {
+				h.jmControlEnd()
+			}
+		}
 		v.releaseHandle(ino, fh)
 		return
 	}
@@ -978,12 +983,8 @@ func (v *VFS) Flush(ctx Context, ino Ino, fh uint64, lockOwner uint64) (err sysc
 		return
 	}
 	if IsSpecialNode(ino) {
-		if jmIsControl(ino) { // JuiceMount patches 0033 and 0044
-			h.Lock()
-			if h.bctx != nil {
-				h.bctx.Cancel()
-			}
-			h.Unlock()
+		if jmIsControl(ino) && jmControlPerProcess { // JuiceMount patches 0033 and 0044
+			h.jmControlEnd()
 		}
 		return
 	}

@@ -18,7 +18,7 @@ is published. Exit 1 means that a check failed. The other settings are at the to
 
 | Part | What it does | Must be |
 |---|---|---|
-| `probe` | `probe.py`: each kind of message on both files, while a child shares the descriptor for 0, 5, 50 or 500 ms; then 8 threads at once | 0 wrong, 0 unknown |
+| `probe` | `probe.py`: each kind of message on both files, while a child shares the descriptor for 0, 5, 50 or 500 ms after the answer, or closes it while the message runs; then 8 threads at once | 0 wrong, 0 unknown |
 | `threads` | the app's own client, 8 threads at once, a child about every 5 ms (`TestControlLiveThreadsAtOnce`) | 0 wrong, 0 unknown |
 | `files` | the app's uploader sends 12,000 small new files, a child every 100 ms (`TestControlLiveSmallFiles`) | 0 conflict copies, 0 failed, all sent the direct way |
 

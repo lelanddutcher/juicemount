@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 
-TAGGED, MARK, HEAD = 1 << 31, 0xA6, 13
+TAGGED, MARK, HEAD, RMR = 1 << 31, 0xA6, 13, 1002
 
 
 class Unknown(Exception):
@@ -35,33 +35,39 @@ class Client:
         self.children = []
 
     def exchange(self, cmd, body, want, hold=None, file=".control"):
-        """The answer to one message. hold: a child has a copy of the descriptor for so many seconds."""
+        """The answer to one message, want bytes. hold: a child has a copy of the descriptor for so many
+        seconds after the answer; "mid": while the message runs, and closes it then."""
         number = next(self.number) & 0xFFFFFFFFFFFFFFFF
-        if self.ids:
+        ids = self.ids and cmd != RMR
+        if ids:
             body, cmd = struct.pack(">Q", number) + body, cmd | TAGGED
         fd = os.open(f"{self.mount}/{file}", os.O_RDWR)
         try:
             os.write(fd, struct.pack(">II", cmd, len(body)) + body)
+            if hold == "mid":
+                self.children.append(self.child(fd, 0))
             answer, end, pause = b"", time.monotonic() + self.patience, 0.0002
-            head = HEAD if self.ids else 0
+            head = HEAD if ids else 0
             while len(answer) < head + want:
+                if cmd == RMR and len(answer) % 17 == 1:  # parts of 17 bytes on the way, then one byte
+                    break
                 part = os.read(fd, head + want - len(answer))
                 answer += part
-                if self.ids and len(answer) >= HEAD:
+                if ids and len(answer) >= HEAD:
                     if answer[0] != MARK or struct.unpack(">Q", answer[1:9])[0] != number:
                         raise Unknown(answer[:HEAD].hex())
                     if len(answer) >= HEAD + struct.unpack(">I", answer[9:13])[0]:
                         break
-                elif self.ids and answer and answer[0] != MARK:
+                elif ids and answer and answer[0] != MARK:
                     raise Unknown(answer.hex())
                 if not part:
-                    if time.monotonic() > end or (answer and not self.ids and time.monotonic() > end - self.patience + 0.2):
+                    if time.monotonic() > end or (answer and not ids and cmd != RMR and time.monotonic() > end - self.patience + 0.2):
                         break  # a shorter answer than the usual one
                     time.sleep(pause)
                     pause = min(pause * 2, 0.02)
             if not answer:
                 raise Unknown("no answer")
-            if hold is not None:
+            if hold is not None and hold != "mid":
                 self.children.append(self.child(fd, hold))
         finally:
             os.close(fd)
@@ -177,13 +183,22 @@ class Kinds:
         r = self.c.exchange(1107, struct.pack(">BQ", 2, self.files[i % 2]), 18, hold, file)
         return len(r) == 18 and r[0] == 0 and struct.unpack(">Q", r[2:10])[0] == 100 + i % 2, r.hex()
 
+    def ask_rmr(self, i, hold, file):
+        """Not a message of the app: "juicefs rmr", which a cancelled request stops in the middle."""
+        name = f"r-{self.run}-{i}-{file[1]}-{hold}"
+        os.mkdir(f"{self.where}/{name}")
+        for n in range(60):
+            open(f"{self.where}/{name}/{n}", "w").close()
+        r = self.c.exchange(RMR, struct.pack(">QB", self.parent, len(name)) + name.encode(), 1 << 16, hold, file)
+        return r[-1:] == b"\0" and name not in os.listdir(self.where), r[-18:].hex()
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("mount")
     p.add_argument("folder")
     p.add_argument("-n", type=int, default=400, help="exchanges for each row (400)")
-    p.add_argument("--child-ms", default="none,0,5,50,500", help="how long the child has the descriptor")
+    p.add_argument("--child-ms", default="none,mid,0,5,50,500", help="how long a child has the descriptor; mid: it closes it while the message runs")
     p.add_argument("--only", default="", help="kinds, with commas")
     p.add_argument("--plain", action="store_true", help="messages without ids, as an app from before them sends")
     p.add_argument("--threads", type=int, default=8, help="threads of the last part; one lock per control file, as in the app")
@@ -206,9 +221,9 @@ def main():
     if a.only:
         kinds = {n: kinds[n] for n in a.only.split(",")}
     bad = 0
-    holds = [None if h == "none" else float(h) / 1000 for h in a.child_ms.split(",")]
-    print(f"messages {'without' if a.plain else 'with'} ids, {a.n} exchanges per cell: wrong answers + unknown outcomes")
-    print(f"{'message':<10}{'file':<13}" + "".join(f"{'no child' if h is None else f'child {h * 1000:g} ms':>16}" for h in holds))
+    holds = [None if h == "none" else h if h == "mid" else float(h) / 1000 for h in a.child_ms.split(",")]
+    print(f"messages {'without' if a.plain else 'with'} ids, {a.n} exchanges per cell (rmr: 25): wrong answers + unknown outcomes")
+    print(f"{'message':<10}{'file':<13}" + "".join(f"{'no child' if h is None else 'during' if h == 'mid' else f'child {h * 1000:g} ms':>16}" for h in holds))
     for name, ask in kinds.items():
         for file in (".control", ".jmcontrol"):
             row = []
@@ -216,7 +231,7 @@ def main():
                 k.start_clean()
                 wrong = unknown = 0
                 example = ""
-                for i in range(a.n):
+                for i in range(min(a.n, 25) if name == "rmr" else a.n):
                     try:
                         ok, got = ask(i, h, file)
                     except Unknown as e:

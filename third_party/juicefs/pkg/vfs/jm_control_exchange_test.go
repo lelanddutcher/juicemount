@@ -419,3 +419,63 @@ func TestJMControlExchangeParts(t *testing.T) {
 		t.Fatalf("a part after the handle went: %v, want EIO", eno)
 	}
 }
+
+// A child that the client starts while its message runs has a copy of the
+// descriptor and closes it at its exec. Linux sends a FLUSH for that close,
+// macOS sends none before the last one. The message must go on: only the last
+// close ends it.
+func TestJMControlExchangeSurvivesAChildsClose(t *testing.T) {
+	for _, mac := range []bool{false, true} {
+		t.Run(map[bool]string{true: "one handle per process", false: "one handle per open"}[mac], func(t *testing.T) {
+			if mac {
+				jmLikeMac(t)
+			}
+			v := pinVFS(t)
+			ctx := NewLogContext(meta.NewContext(10, 0, []uint32{0}))
+			child := NewLogContext(meta.NewContext(77, 0, []uint32{0}))
+			const files = 2000
+			d, st := v.Mkdir(ctx, 1, "tree", 0755, 0)
+			for i := 0; i < files && st == 0; i++ {
+				_, st = v.Mknod(ctx, d.Inode, fmt.Sprintf("f%d", i), syscall.S_IFREG|0644, 0, 0)
+			}
+			if st != 0 {
+				t.Fatal(st)
+			}
+			_, fh, _ := v.Open(ctx, controlInode, syscall.O_RDWR)
+			msg := jmCtlMsg(meta.Rmr, append(binary.BigEndian.AppendUint64(nil, 1), "\x04tree\x01"...)) // not into the trash
+			if eno := v.Write(ctx, controlInode, msg, 0, fh); eno != 0 {
+				t.Fatal(eno)
+			}
+			run := v.findHandle(controlInode, v.jmControlFH(ctx, controlInode, fh)).bctx
+			if eno := v.Flush(child, controlInode, fh, 0); eno != 0 {
+				t.Fatal(eno)
+			}
+			if run.Canceled() {
+				t.Error("a child's close cancelled the message")
+			}
+			var got []byte
+			buf := make([]byte, 4096)
+			for end := time.Now().Add(20 * time.Second); len(got)%17 != 1 && time.Now().Before(end); {
+				n, eno := v.Read(ctx, controlInode, buf, uint64(len(msg)+len(got)), fh)
+				if eno != 0 {
+					t.Fatal(eno)
+				}
+				if got = append(got, buf[:n]...); n == 0 {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			if len(got) == 0 || got[len(got)-1] != 0 {
+				t.Errorf("rmr answered %x, want an end with 0", got)
+			}
+			if _, st := v.Lookup(ctx, 1, "tree"); st != syscall.ENOENT {
+				t.Errorf("the folder is still there: %v", st)
+			}
+			if _ = v.Flush(ctx, controlInode, fh, 0); mac != run.Canceled() {
+				t.Errorf("cancelled after our FLUSH: %v", run.Canceled())
+			}
+			if v.Release(ctx, controlInode, fh); !run.Canceled() {
+				t.Error("the last close does not end the message")
+			}
+		})
+	}
+}
