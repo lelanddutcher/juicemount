@@ -34,11 +34,11 @@ write at offset 0.
 
 ## On a Mac
 
-Mount a private volume with the juicefs of the app, for example at `/tmp/lab`. Then:
+Mount a private volume with the juicefs of the app, for example at `~/jm-control-lab`. Then:
 
-    python3 test/control-answers/probe.py /tmp/lab probe           # as this app sends: exit 0
-    python3 test/control-answers/probe.py --plain /tmp/lab probe   # as an app from before the ids sends: exit 0
-    JM_TEST_CONTROL_MOUNT=/tmp/lab JM_TEST_CONTROL_HOLD=50ms go test ./nfs -count=1 -v -run '^TestControlLive'
+    python3 test/control-answers/probe.py ~/jm-control-lab probe           # as this app sends: exit 0
+    python3 test/control-answers/probe.py --plain ~/jm-control-lab probe   # as an app from before the ids sends: exit 0
+    JM_TEST_CONTROL_MOUNT=~/jm-control-lab JM_TEST_CONTROL_HOLD=50ms go test ./nfs -count=1 -v -run '^TestControlLive'
 
 `probe.py` prints one table and ends with 0 (every answer was right), 1 (one was not) or 2 (it could not run; a juicefs without ids needs
 `--plain`). It makes files and folders on the volume. Never run it on a volume that somebody uses.

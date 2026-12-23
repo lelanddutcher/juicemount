@@ -1085,3 +1085,44 @@ func TestSpooledMkdirNotSentLeavesNoDoubt(t *testing.T) {
 	}
 	t.Error("a message without an answer leaves no doubt")
 }
+
+// What one long message showed holds until a later one shows otherwise, or
+// another mount answers.
+func TestControlLongMessagesAreTriedAgain(t *testing.T) {
+	fake := &macControl{ids: true, answer: func(uint32, []byte) []byte {
+		return append([]byte{jfsCreateFilesReplyMarker, 0, 0, 1, 0}, u64(9)...)
+	}}
+	fake.part = func(_ int, off int64) int64 { return off }
+	dev := uint64(1)
+	ctl := fake.client(t)
+	ctl.testOpen = func() (controlFile, uint64, error) { return &macControlFD{c: fake}, dev, nil }
+	send := func(size int) error {
+		_, err := ctl.createFiles([]jfsNewFile{{parent: 1, name: "f", data: make([]byte, size)}})
+		return err
+	}
+	if err := send(200_000); err != nil || ctl.onlyShort() {
+		t.Fatalf("parts in order: %v", err)
+	}
+	fake.part = notOnePart["a gap"]
+	var unknown *errControlUnknown
+	if err := send(200_000); !errors.As(err, &unknown) {
+		t.Fatalf("a part was refused: %v, want unknown", err)
+	}
+	seen := len(fake.seen)
+	var refused *errCreateFilesRefused
+	for i := 0; i < 2; i++ { // the trial fails, and the message is not sent
+		if err := send(200_000); !errors.As(err, &refused) || !ctl.onlyShort() || len(fake.seen) != seen {
+			t.Fatalf("after a refused part: %v, short only %v", err, ctl.onlyShort())
+		}
+	}
+	if err := send(1000); err != nil || !ctl.onlyShort() {
+		t.Fatalf("a short message: %v, short only %v", err, ctl.onlyShort())
+	}
+	dev, fake.part = 2, nil
+	if err := send(1000); err != nil || ctl.onlyShort() {
+		t.Errorf("another mount: %v, short only %v", err, ctl.onlyShort())
+	}
+	if err := send(200_000); err != nil {
+		t.Errorf("a long message there: %v", err)
+	}
+}

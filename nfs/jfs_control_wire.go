@@ -162,14 +162,9 @@ func (c *jfsControl) tryLong(deadline time.Time) {
 	if d := time.Now().Add(jfsControlHelloTimeout); d.Before(deadline) {
 		deadline = d
 	}
-	f, dev, err := c.openControl()
+	f, _, err := c.openControl()
 	if err != nil {
 		return // the message itself meets this next
-	}
-	if dev != c.wire.dev {
-		_ = f.Close()
-		c.wire.known = false // another mount: ask from the start
-		return
 	}
 	_, err = exchangeTagged(f, nil, append(controlHeader(0, jfsControlLongest), make([]byte, jfsControlLongest)...), 0, deadline)
 	_ = f.Close()
