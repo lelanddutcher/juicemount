@@ -1,15 +1,12 @@
 package cache
 
-// graph_refetch.go: block lists of whole files, many in one round trip, and the
-// bound on how many lists stay in RAM.
+// graph_refetch.go: block lists of whole files, many in one round trip.
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,14 +15,12 @@ import (
 )
 
 const (
-	// mappingPipeline is how many block lists one round trip asks for.
-	mappingPipeline = 1024
+	// mappingPipeline is how many block lists one round trip asks for: about
+	// 44 KB up. The clients give a round trip 2 s, and a far link with some loss
+	// can carry less than 1 Mbit/s up.
+	mappingPipeline = 256
 	// mappingTripTimeout bounds one round trip of RefetchGraphs.
 	mappingTripTimeout = 10 * time.Second
-	// mappingMaxLists bounds the lists of files that are not pinned. A reconnect
-	// compares every list with the server inside one deadline of 20 s, and the
-	// snapshot has a size limit; both would end at some number.
-	mappingMaxLists = 16384
 )
 
 var boundMappingAttrSHA = redis.NewScript(boundMappingAttrLua).Hash()
@@ -50,6 +45,7 @@ type GraphRequest struct {
 type graphFetch struct {
 	keys       []string
 	slices     [][]SliceInfo
+	before     []time.Time // sliceFetched of each key when the question began
 	generation cacheGeneration
 	at         time.Time // before the first request
 	bad        bool      // another version, or a list that cannot be decoded
@@ -72,22 +68,22 @@ func (r *Reader) RefetchGraphs(ctx context.Context, files []GraphRequest) ([]Con
 	remoteEpoch, suspended := r.remoteEpoch, r.remoteSuspended
 	for i, f := range files {
 		work[i].generation = r.generationLocked(f.Inode)
-	}
-	r.sliceMu.RUnlock()
-	rdb := r.rdb.Load()
-	if rdb == nil || suspended {
-		return out, ErrCacheMiss
-	}
-	for i, f := range files {
 		if !f.Attr.Valid || f.Attr.Size < 0 || f.Inode == 0 {
 			continue
 		}
 		n := int(max(f.Attr.Size-1, 0)/ChunkSize) + 1
 		work[i].slices = make([][]SliceInfo, n)
 		for c := range n {
-			work[i].keys = append(work[i].keys, strconv.FormatUint(f.Inode, 10)+"_"+strconv.Itoa(c))
+			key := strconv.FormatUint(f.Inode, 10) + "_" + strconv.Itoa(c)
+			work[i].keys = append(work[i].keys, key)
+			work[i].before = append(work[i].before, r.sliceFetched[key])
 			items = append(items, item{i, c})
 		}
+	}
+	r.sliceMu.RUnlock()
+	rdb := r.rdb.Load()
+	if rdb == nil || suspended {
+		return out, ErrCacheMiss
 	}
 	for start := 0; start < len(items); start += mappingPipeline {
 		trip := items[start:min(start+mappingPipeline, len(items))]
@@ -125,11 +121,20 @@ func (r *Reader) RefetchGraphs(ctx context.Context, files []GraphRequest) ([]Con
 	return out, nil
 }
 
+// publishGraph reports whether the lists in RAM may be used for the answer. It
+// publishes nothing over a list that another read published after the question
+// began: that one can be newer. The file's generation does not tell, because it
+// stays when a list is published for a file whose lists were dropped before.
 func (r *Reader) publishGraph(f GraphRequest, w *graphFetch, remoteEpoch uint64) bool {
 	r.sliceMu.Lock()
 	defer r.sliceMu.Unlock()
 	if r.generationLocked(f.Inode) != w.generation || r.remoteEpoch != remoteEpoch || r.stopped.Load() {
 		return false
+	}
+	for i, key := range w.keys {
+		if !r.sliceFetched[key].Equal(w.before[i]) {
+			return true // ExportContentGraph judges the lists that are there
+		}
 	}
 	persist := false
 	for i, key := range w.keys {
@@ -186,80 +191,4 @@ func (r *Reader) DropOtherVersion(inode uint64, confirmed ResidentAttr) {
 	if ok && known.Valid && confirmed.Valid && known != confirmed {
 		r.InvalidateSliceCache(inode)
 	}
-}
-
-// SetPinnedInodes names the files whose block lists trimMappings never drops.
-func (r *Reader) SetPinnedInodes(f func() (map[uint64]struct{}, error)) {
-	if r != nil && f != nil {
-		r.pinnedInodes.Store(&f)
-	}
-}
-
-// trimMappings keeps at most limit lists of files that are not pinned. It drops
-// whole files, the ones that were read longest ago first, down to three quarters.
-// A dropped list costs its file one request at the next read. Without knowing the
-// pinned files it drops nothing.
-func (r *Reader) trimMappings(limit int) {
-	r.sliceMu.RLock()
-	total := len(r.sliceCache)
-	r.sliceMu.RUnlock()
-	f := r.pinnedInodes.Load()
-	if total <= limit || f == nil {
-		return
-	}
-	pinned, err := (*f)()
-	if err != nil {
-		return
-	}
-	type use struct {
-		inode uint64
-		lists int
-		last  time.Time
-	}
-	r.sliceMu.Lock()
-	defer r.sliceMu.Unlock()
-	files, loose := map[uint64]*use{}, 0
-	for key := range r.sliceCache {
-		text, _, _ := strings.Cut(key, "_")
-		inode, err := strconv.ParseUint(text, 10, 64)
-		if _, keep := pinned[inode]; keep || err != nil {
-			continue
-		}
-		u := files[inode]
-		if u == nil {
-			u = &use{inode: inode}
-			files[inode] = u
-		}
-		if at := r.sliceFetched[key]; at.After(u.last) {
-			u.last = at
-		}
-		u.lists++
-		loose++
-	}
-	if loose <= limit {
-		return
-	}
-	order := make([]*use, 0, len(files))
-	for _, u := range files {
-		order = append(order, u)
-	}
-	sort.Slice(order, func(i, j int) bool { return order[i].last.Before(order[j].last) })
-	drop := map[uint64]struct{}{}
-	for left := loose; left > limit*3/4; order = order[1:] {
-		left -= order[0].lists
-		drop[order[0].inode] = struct{}{}
-		r.inodeEpoch[order[0].inode]++ // ends every promise that rests on the lists
-		delete(r.inodeAttr, order[0].inode)
-	}
-	for key := range r.sliceCache {
-		text, _, _ := strings.Cut(key, "_")
-		if inode, err := strconv.ParseUint(text, 10, 64); err == nil {
-			if _, gone := drop[inode]; gone {
-				delete(r.sliceCache, key)
-				delete(r.sliceFetched, key)
-				delete(r.attrWitness, key)
-			}
-		}
-	}
-	log.Printf("cache: dropped the block lists of %d files that were read longest ago", len(drop))
 }
