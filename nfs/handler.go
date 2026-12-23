@@ -2536,6 +2536,25 @@ func (h *JuiceMountHandler) FSStat(ctx context.Context, f billy.Filesystem, stat
 	return nil
 }
 
+// handleInode returns the number for a handle of name: the row's, or the one of
+// a save that waits there, which its writer holds. The row can be of the file
+// the save replaces: a folder read brings that back. A CREATE that is still
+// being recorded has no row yet, but its save has the number it will answer.
+// 0: neither.
+func (h *JuiceMountHandler) handleInode(name string) uint64 {
+	e := h.store.LookupByPath(name)
+	if spool := h.spool.Load(); spool != nil {
+		if save, ok := spool.LookupActive(name); ok && save.Inode() != 0 &&
+			(syntheticInode(save.Inode()) || (e != nil && h.store.LookupByInode(save.Inode()) != nil)) {
+			return save.Inode()
+		}
+	}
+	if e == nil {
+		return 0
+	}
+	return e.Inode
+}
+
 // ToHandle converts a path to an NFS file handle.
 // Binds the inode to this server lifetime, including synthetic and root handles.
 func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
@@ -2557,25 +2576,14 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 		}
 	}
 
-	// Look up inode from metadata store
-	e := h.store.LookupByPath(fullPath)
-	if e != nil {
+	if inode := h.handleInode(fullPath); inode != 0 {
 		// Record the synthetic→path mapping for handles handed out via THIS
-		// branch too. The create/readdir path assigns COUNTER-based synthetic
-		// inodes (nextSyntheticInode = counter|high-bit) that land in the cache,
+		// branch too. The create/readdir path assigns synthetic inodes
+		// (nextSyntheticInode) that land in the cache,
 		// so ToHandle returns them here — not only via the fnv64a fallback
 		// below. Both kinds can lose their inodeCache entry when the reconcile
 		// swaps in JuiceFS's real inode, stranding the client's handle → ESTALE.
 		// RecordSyntheticHandle no-ops for real inodes.
-		inode := e.Inode
-		// A save that waits here has the handle that its writer holds. The row
-		// can be of the file it replaces: a folder read brings that back.
-		if spool := h.spool.Load(); spool != nil {
-			if save, ok := spool.LookupActive(fullPath); ok && save.Inode() != 0 && save.Inode() != inode &&
-				(syntheticInode(save.Inode()) || h.store.LookupByInode(save.Inode()) != nil) {
-				inode = save.Inode()
-			}
-		}
 		h.store.RecordSyntheticHandle(inode, fullPath)
 		return h.export.handle(inode)
 	}
@@ -2621,6 +2629,11 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && fi.Mode().IsRegular() {
 			volumeInode = st.Ino
 		}
+	}
+	// The mount can answer late, and a CREATE can have come and gone meanwhile.
+	if now := h.handleInode(fullPath); now != 0 {
+		h.store.RecordSyntheticHandle(now, fullPath)
+		return h.export.handle(now)
 	}
 	// The number comes from the name, so a former file at this name can have
 	// it. Its handle must not lead to this file.

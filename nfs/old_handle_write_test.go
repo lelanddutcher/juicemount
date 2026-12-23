@@ -311,7 +311,7 @@ func TestWriteThroughAnOldHandleNeverReachesAnotherFile(t *testing.T) {
 			if err := os.WriteFile(x.p.volume(x.name), theirs, 0o644); err != nil {
 				x.Fatal(err)
 			}
-			refused(x, "write", fh, theirs, true)
+			refused(x, "write", fh, theirs, false) // the row can arrive during the open
 		}
 	}
 	cases["teammate/looked up before the mirror had the file"] = func(x *oldHandleCase) {
@@ -418,6 +418,21 @@ func TestWriteThroughAHandleOfTheSameFileWorks(t *testing.T) {
 			works(x, "right after the upload", x.name, fh)
 			x.fed(x.name)
 			works(x, "after the feed", x.name, fh)
+		},
+		"looked up while CREATE is being recorded": func(x *oldHandleCase) {
+			h := x.p.srv.Handler()
+			entry, err := h.spool.Load().OpenWrite(x.name[1:])
+			if err != nil {
+				x.Fatal(err)
+			}
+			entry.SetInode(h.nextSyntheticInode()) // CREATE is here; the row comes next
+			looked := h.ToHandle(&juiceFS{handler: h}, []string{x.name[1:]})
+			fh := x.c.create(x.T, x.name, body)
+			entry.ReleaseHandle()
+			works(x, "looked up", x.name, looked)
+			works(x, "from CREATE", x.name, fh)
+			x.fed(x.name)
+			works(x, "after the feed, looked up", x.name, looked)
 		},
 		"AppleDouble file": func(x *oldHandleCase) {
 			name := path.Dir(x.name) + "/._" + path.Base(x.name)
