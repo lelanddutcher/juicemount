@@ -2738,7 +2738,12 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 		// (no Redis shadow); this is their recovery path.
 		if inode&(1<<63) != 0 {
 			if p, ok := h.store.SyntheticHandlePath(inode); ok {
-				return h.fileFS(inode, h.store.LookupByPath(p)), splitPath(p), nil
+				row := h.store.LookupByPath(p)
+				fs := h.fileFS(inode, row)
+				if row == nil {
+					fs.file = inode // no row to compare with: the descriptor decides
+				}
+				return fs, splitPath(p), nil
 			}
 		}
 

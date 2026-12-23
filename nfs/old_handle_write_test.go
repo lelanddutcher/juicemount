@@ -282,6 +282,43 @@ func TestWriteThroughAnOldHandleNeverReachesAnotherFile(t *testing.T) {
 			refused(x, "write", fh, theirs, true)
 		}
 	}
+	for _, dropped := range []bool{true, false} {
+		cases[fmt.Sprintf("teammate/deleted and made again/mirror has no row/caches dropped it %v", dropped)] = func(x *oldHandleCase) {
+			fh := x.c.create(x.T, x.name, patternedPayload(150000, 5)) // a local number
+			x.p.uploaded(x.name)
+			x.fed(x.name)
+			x.keep()
+			if dropped { // only the record of local handles still knows the number
+				info, err := os.Stat(x.p.volume(x.name))
+				if err != nil {
+					x.Fatal(err)
+				}
+				h := x.p.srv.Handler()
+				number := h.nextSyntheticInode()
+				h.store.RecordSyntheticHandle(number, x.name[1:])
+				h.store.NoteFileInode(number, inodeOf(info))
+				fh = h.export.handle(number)
+			}
+			if err := os.Remove(x.p.volume(x.name)); err != nil {
+				x.Fatal(err)
+			}
+			var asked time.Time
+			for end := time.Now().Add(30 * time.Second); x.p.store.LookupByPath(x.name[1:]) != nil; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					x.Fatal("the mirror still has the deleted file")
+				}
+				if time.Since(asked) > 3*time.Second {
+					asked = time.Now()
+					x.p.redis.changed("d", path.Dir(x.name))
+				}
+			}
+			theirs := patternedPayload(150000, 9)
+			if err := os.WriteFile(x.p.volume(x.name), theirs, 0o644); err != nil {
+				x.Fatal(err)
+			}
+			refused(x, "write", fh, theirs, true)
+		}
+	}
 	cases["teammate/looked up before the mirror had the file"] = func(x *oldHandleCase) {
 		if err := os.WriteFile(x.p.volume(x.name), patternedPayload(150000, 5), 0o644); err != nil {
 			x.Fatal(err)
