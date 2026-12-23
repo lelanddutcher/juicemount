@@ -63,6 +63,10 @@ func TestReplacementSettlementAtomicReceiptAndHistoricalCleanup(t *testing.T) {
 	if err != nil || got.DrainState != DrainDone || got.RetiredBy != 0 {
 		t.Fatalf("settled row=%+v err=%v", got, err)
 	}
+	was, now := captured.Chain[len(captured.Chain)-1].Inode, proof.Nodes[len(proof.Nodes)-1].Inode
+	if was == now || !f.store.SameFile(was, now) {
+		t.Fatalf("the application's handle has number %d, the published file %d: not known to be one file", was, now)
+	}
 	if body, err := os.ReadFile(f.file); err != nil || !bytes.Equal(body, f.body) {
 		t.Fatalf("private source changed: %v", err)
 	}

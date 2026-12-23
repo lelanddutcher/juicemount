@@ -3,6 +3,7 @@ package metadata
 import (
 	"errors"
 	"path"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,7 +32,10 @@ type ownedDeferralQueue struct {
 	files map[uint64]struct{}
 	armed bool
 	races map[uint64]int // consecutive publication-race requeues per folder
-	again map[uint64]int // consecutive reads per folder that met an owned row
+	// overtaken: consecutive reads of a folder for a row that our own change
+	// overtook (deferOvertakenDir).
+	overtaken map[uint64]int
+	again     map[uint64]int // consecutive reads per folder that met an owned row
 }
 
 // publicationRaceBudget bounds the consecutive folder re-reads after a
@@ -86,6 +90,66 @@ func (rc *RedisClient) onlyPublicationMoved(token scanBaselineToken) bool {
 func (q *ownedDeferralQueue) clearRace(dirInode uint64) {
 	q.mu.Lock()
 	delete(q.races, dirInode)
+	q.mu.Unlock()
+}
+
+// overtakenDirPause is the wait after publicationRaceBudget reads of a folder
+// for overtaken rows. A variable for tests.
+var overtakenDirPause = 30 * time.Second
+
+// readAgain queues the rows of a folder read that must be read once more
+// (attrSpan.again). Our own change overtook them, so an application writes that
+// file now, and the next read can meet the next change. Only the file is read,
+// not its folder: that can have 50,000 others. A row whose inode is not in the
+// mirror yet (our upload has just landed) can only be read with its folder.
+// waiting: a running operation owns one of the other paths in owned.
+func (rc *RedisClient) readAgain(dirInode uint64, rows []*Entry, owned []string) (waiting, folder bool) {
+	left := len(owned)
+	for _, e := range rows {
+		if e.span == nil || !e.span.again {
+			continue
+		}
+		if slices.Contains(owned, e.Path) {
+			left--
+		}
+		at := rc.store.LookupByPath(e.Path)
+		if rc.attrRequeue.Load() != nil && at != nil && at.Inode == e.Inode && !at.LocalOnly {
+			rc.deferOwnedFile(e.Inode)
+		} else {
+			folder = true
+		}
+	}
+	if folder {
+		rc.deferOvertakenDir(dirInode)
+	}
+	return left > 0, folder
+}
+
+// deferOvertakenDir reads the folder again after attrRetryBase, at most
+// publicationRaceBudget times in a row, then once per overtakenDirPause.
+func (rc *RedisClient) deferOvertakenDir(inode uint64) {
+	q := &rc.ownedDeferrals
+	q.mu.Lock()
+	if q.overtaken == nil {
+		q.overtaken = make(map[uint64]int)
+	}
+	q.overtaken[inode]++
+	n := q.overtaken[inode]
+	q.mu.Unlock()
+	switch {
+	case n <= publicationRaceBudget:
+		rc.deferOwnedDir(inode)
+	case n == publicationRaceBudget+1: // one timer; later calls wait for it
+		time.AfterFunc(overtakenDirPause, func() {
+			q.clearOvertaken(inode)
+			rc.deferOwnedDir(inode)
+		})
+	}
+}
+
+func (q *ownedDeferralQueue) clearOvertaken(dirInode uint64) {
+	q.mu.Lock()
+	delete(q.overtaken, dirInode)
 	q.mu.Unlock()
 }
 

@@ -309,6 +309,7 @@ type Store struct {
 	// Conditional SCAN and scoped prune publish exact pre-mutation inodes under
 	// Store locks; this hook must not call back into Store.
 	onScanContentInvalidated func(path string, oldInode uint64)
+	onFreshSize              func(path string, size int64, proven bool) (again bool)
 	onContentReset           func()
 	// onContentChanged fires only for a juicemount:metadata create/update that
 	// changes an existing file (not this client's own echo). Guarded by mu.
@@ -428,6 +429,9 @@ type Store struct {
 	syntheticHandles map[uint64]string
 	syntheticOrder   []uint64
 
+	// fileInodes: the numbers one file has had (file_identity.go).
+	fileInodes fileIdentities
+
 	// serve holds the lazily-prepared SQLite serve statements used by the
 	// SQLite-direct serve path (JM_SERVE_FROM_SQLITE / JM_READDIR_PAGINATED,
 	// serving-layer-decision.md §Item 1/2). Prepared against the *sql.DB pool
@@ -456,7 +460,8 @@ type Store struct {
 // in-flight working set — because a synthetic handle must stay resolvable for
 // the file's lifetime; evicting the oldest can only re-expose ESTALE for a
 // handle the client has almost certainly already refreshed via LOOKUP.
-const maxSyntheticHandles = 1 << 20 // ~1M
+// A variable for tests.
+var maxSyntheticHandles = 1 << 20 // ~1M
 
 // RecordSyntheticHandle remembers that a synthetic inode was handed out for
 // path (called from ToHandle). No-op for non-synthetic inodes. Idempotent.
@@ -466,23 +471,42 @@ func (s *Store) RecordSyntheticHandle(inode uint64, path string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.recordSyntheticHandleLocked(inode, path)
+}
+
+func (s *Store) recordSyntheticHandleLocked(inode uint64, path string) {
 	if _, ok := s.syntheticHandles[inode]; ok {
 		s.syntheticHandles[inode] = path // refresh (e.g. delete + re-create)
 		return
 	}
+	if s.syntheticHandles == nil {
+		s.syntheticHandles = make(map[uint64]string)
+	}
 	s.syntheticHandles[inode] = path
 	s.syntheticOrder = append(s.syntheticOrder, inode)
-	if len(s.syntheticOrder) > maxSyntheticHandles {
-		drop := s.syntheticOrder[:len(s.syntheticOrder)/4]
-		s.syntheticOrder = s.syntheticOrder[len(s.syntheticOrder)/4:]
-		for _, in := range drop {
-			// Only delete if still mapped to a now-dropped slot; a refresh
-			// could have re-appended it (then it's also later in the slice).
-			if _, ok := s.syntheticHandles[in]; ok {
-				delete(s.syntheticHandles, in)
-			}
+	// Over the limit the oldest go, a few with each new one: no long pause. One
+	// that RAM still leads to its file stays, and its file identity with it.
+	for n := 0; n < 4 && len(s.syntheticOrder) > maxSyntheticHandles; n++ {
+		oldest := s.syntheticOrder[0]
+		s.syntheticOrder = s.syntheticOrder[1:]
+		if s.handleInUseLocked(oldest) {
+			s.syntheticOrder = append(s.syntheticOrder, oldest)
+			continue
 		}
+		delete(s.syntheticHandles, oldest)
+		delete(s.fileInodes.local, oldest)
 	}
+}
+
+// handleInUseLocked reports that the cache still leads the synthetic number to
+// a row, or has the number's own file at the handle's name. Both are bounded by
+// the cache's size.
+func (s *Store) handleInUseLocked(inode uint64) bool {
+	if s.inodeCache[inode] != nil {
+		return true
+	}
+	row := s.pathCache[s.syntheticHandles[inode]]
+	return row != nil && s.sameFileLocked(inode, row.Inode)
 }
 
 // SyntheticHandlePath returns the path a synthetic inode was handed out for,
@@ -833,6 +857,27 @@ func (s *Store) SetOnScanContentInvalidated(fn func(path string, oldInode uint64
 	s.mu.Lock()
 	s.onScanContentInvalidated = fn
 	s.mu.Unlock()
+}
+
+// SetOnFreshSize registers a hook for each file row that a SCAN, a folder
+// reconcile or the attribute push publishes, called just before the row shows.
+// proven: the row was read after this client's last change of the name (the
+// SCAN's epoch, or the row's version: Entry.proven). For another row the hook
+// can ask to read the file again. It must not call into Store.
+func (s *Store) SetOnFreshSize(fn func(path string, size int64, proven bool) (again bool)) {
+	s.mu.Lock()
+	s.onFreshSize = fn
+	s.mu.Unlock()
+}
+
+// confirmSize tells the hook that Redis has e's size, for a read that changes
+// nothing. e is the row as it was before the read.
+func (s *Store) confirmSize(e *Entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if at := s.pathCache[e.Path]; s.onFreshSize != nil && at != nil && at.Version == e.Version && at.Size == e.Size {
+		s.onFreshSize(e.Path, e.Size, true)
+	}
 }
 
 // NotifyContentInvalidated invokes the byte-cache hook outside s.mu. Callers
@@ -2179,6 +2224,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		inode   uint64
 		version MirrorToken
 		isDir   bool
+		local   bool
 		span    spanPreimage
 	}
 	snapshots := make([]*Entry, len(batch))
@@ -2191,7 +2237,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		snapshots[i] = e
 		if old := s.pathCache[e.Path]; old != nil {
 			cached[e.Path] = cachePreimage{present: true, inode: old.Inode, version: old.Version,
-				isDir: old.IsDir, span: spanPreimage{mtimeNS: old.Mtime.UnixNano(),
+				isDir: old.IsDir, local: old.LocalOnly, span: spanPreimage{mtimeNS: old.Mtime.UnixNano(),
 					reportedNS: old.NFSMtime().UnixNano(), size: old.Size}}
 		}
 	}
@@ -2240,13 +2286,31 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	// foreground mutation owns: its CAS would fail after the backing change
 	// (foreground_owner.go). Checked under writeMu, like every capture.
 	foreground := make(map[string]struct{})
+	unproven := make(map[string]*attrSpan) // rows that land, see Entry.proven
 	if expected != nil {
 		for _, e := range snapshots {
-			if s.ForegroundOwned(e.Path) {
+			old := cached[e.Path]
+			held := s.ForegroundOwned(e.Path)
+			gone := false
+			if !held && !old.present && e.span != nil && e.span.fenced && !e.span.from.IsZero() {
+				// The row left RAM during the read: evicted, or renamed or
+				// deleted by this client. Then the answer must not bring it back.
+				var one int
+				err := tx.QueryRow(`SELECT 1 FROM entries WHERE path=?`, e.Path).Scan(&one)
+				if gone = err == sql.ErrNoRows; err != nil && !gone {
+					return StoreEpoch{}, err
+				}
+			}
+			if !held && (gone || old.present && e.overtaken(old.version, old.inode, old.span.size)) {
+				held, e.span.again = true, true // the caller has the same span
+			}
+			if held {
 				foreground[e.Path] = struct{}{}
 				if _, held := protected.paths[e.Path]; owned != nil && !held {
 					*owned = append(*owned, e.Path)
 				}
+			} else if !e.proven(old.version) {
+				unproven[e.Path] = e.span
 			}
 		}
 	}
@@ -2472,6 +2536,18 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	}
 	s.mu.Lock()
 	for _, e := range committed {
+		if s.onFreshSize != nil && expected != nil && !e.IsDir {
+			span := unproven[e.Path]
+			if again := s.onFreshSize(e.Path, e.Size, span == nil); again && span != nil {
+				span.again = true
+			}
+		}
+		if old := cached[e.Path]; expected != nil && old.present && !old.isDir && !old.local && !e.IsDir {
+			// The row had a local number from another client's event.
+			if _, known := s.fileInodes.of(old.inode); !known {
+				s.noteFileLocked("", old.inode, e.Inode)
+			}
+		}
 		if e.span != nil {
 			e.span.former = nil // done
 		}

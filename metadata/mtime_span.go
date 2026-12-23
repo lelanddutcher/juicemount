@@ -732,9 +732,33 @@ type attrSpan struct {
 	ctime      time.Time
 	sig        sliceSig
 	lateCommit bool
-	own        bool     // the Mac's own bytes (own_marks.go)
-	echoGen    uint64   // the inode's echo mark when the row was judged (own_marks.go)
-	former     []string // names the inode no longer has (former_names.go)
+	own        bool   // the Mac's own bytes (own_marks.go)
+	echoGen    uint64 // the inode's echo mark when the row was judged (own_marks.go)
+	// from is the mirror row's version before Redis was read (zero: no row).
+	// fenced: refuse this row if the mirror has moved on (overtaken).
+	from   MirrorToken
+	fenced bool
+	// again is the Store's answer: read this one file again. The row was
+	// overtaken, or it landed and does not settle the size (onFreshSize).
+	again  bool
+	former []string // names the inode no longer has (former_names.go)
+}
+
+// overtaken reports that the mirror row changed while e was read from Redis,
+// and that e has another size or file. e can then be older than this client's
+// own write, so it must be read again. Versions decide, not dates: a date
+// comes from another host's clock, or from a tool that keeps an old one.
+func (e *Entry) overtaken(version MirrorToken, inode uint64, size int64) bool {
+	return e.span != nil && e.span.fenced && !e.IsDir && e.span.from != version &&
+		(e.Inode != inode || e.Size != size)
+}
+
+// proven reports that e is known to be newer than this client's last change
+// of the name: the mirror row did not change during the read (a SCAN has its
+// epoch for that). A row that changed and has e's size and file lands too, but
+// proves nothing: a late event of our own can have set that size.
+func (e *Entry) proven(version MirrorToken) bool {
+	return e.span == nil || !e.span.fenced || e.span.from == version
 }
 
 // spanPreimage is what bulkInsertBatchWithEpoch knew of a row before it.

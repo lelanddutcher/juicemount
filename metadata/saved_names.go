@@ -71,7 +71,7 @@ func (s *Store) yieldInode(e *Entry) {
 		e.LocalOnly = true
 	}
 	if !e.IsDir && (s.saveHolds(e.Inode, e.Path) || (s.hasTemporaryInode(e.Path) && s.linkHolds(e.Inode, e.Path))) {
-		e.Inode = s.temporaryInodeOf(e.Path)
+		e.Inode = s.temporaryInodeOf(e)
 	}
 }
 
@@ -115,15 +115,22 @@ func (s *Store) noteSavedOver(e *Entry) {
 // YieldInode is yieldInode for a row the mount brought, with its link count.
 func (s *Store) YieldInode(e *Entry, links uint64) {
 	if s.yieldInode(e); links > 1 && !e.IsDir && s.linkHolds(e.Inode, e.Path) {
-		e.Inode = s.temporaryInodeOf(e.Path)
+		e.Inode = s.temporaryInodeOf(e)
 	}
 }
 
-func (s *Store) temporaryInodeOf(name string) uint64 {
-	if at := s.lookupByPathRAM(name); at != nil && syntheticInode(at.Inode) {
-		return at.Inode
+// temporaryInodeOf returns the temporary inode for e, a file of the volume, and
+// records which file it is (file_identity.go). The name keeps the one it has
+// unless that is of a former file at the name.
+func (s *Store) temporaryInodeOf(e *Entry) uint64 {
+	inode := NewSyntheticInode()
+	if at := s.lookupByPathRAM(e.Path); at != nil && syntheticInode(at.Inode) {
+		if file, known := s.FileOnVolume(at.Inode); !known || syntheticInode(e.Inode) || s.SameFile(file, e.Inode) {
+			inode = at.Inode
+		}
 	}
-	return NewSyntheticInode()
+	s.AdoptFileInode(e.Path, inode, e.Inode)
+	return inode
 }
 
 func (s *Store) savePending(name string) bool {

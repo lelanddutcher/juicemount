@@ -266,10 +266,7 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 	if err != nil {
 		return err
 	}
-	f.handler.writeSizeMu.Lock()
-	f.handler.writeSizes[f.name] = e.Size
-	f.handler.touchWriteSizeLocked(f.name)
-	f.handler.writeSizeMu.Unlock()
+	f.handler.setInPlaceSize(f.name, e.Size, e.Inode)
 	f.handler.invalidateReadCaches(f.name)
 	f.handler.publishEvent(metadata.MetadataEvent{Op: "create", Path: f.name, Size: e.Size, Mtime: e.Mtime.Unix(), Inode: e.Inode})
 	return nil

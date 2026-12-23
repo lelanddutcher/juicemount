@@ -438,7 +438,7 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 			}
 		}
 		if *source != renameDone { // else rename moved it before the mirror refused
-			h.moveWriteSize(oldpath, newpath)
+			h.moveWriteSize(oldpath, newpath, row != nil && row.IsDir)
 		}
 		h.dropNameCaches(oldpath)
 		h.dropNameCaches(newpath)

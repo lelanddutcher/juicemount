@@ -1542,8 +1542,17 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// The rows' versions before the read (Entry.overtaken).
+	rows, err := rc.store.ListChildren(storeParent)
+	if err != nil {
+		return err
+	}
+	from := make(map[string]MirrorToken, len(rows))
+	for _, e := range rows {
+		from[e.Path] = e.Version
+	}
+
 	var raw map[string]string
-	var err error
 	if rc.testReadDirRaw != nil {
 		raw, err = rc.testReadDirRaw(dirInode)
 	} else {
@@ -1657,7 +1666,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 			named[c.inode] = true
 		}
 		if !c.isDir && (second || rc.store.saveHolds(c.inode, c.childPath)) {
-			children[i].inode = rc.store.temporaryInodeOf(c.childPath)
+			children[i].inode = rc.store.temporaryInodeOf(&Entry{Path: c.childPath, Inode: c.inode})
 			if attr, ok := attrByInode[c.inode]; ok {
 				attrByInode[children[i].inode] = attr
 			}
@@ -1669,6 +1678,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		// M1: a folder read can publish the Mac's own save first).
 		if !e.IsDir && e.span != nil {
 			e.span.own = rc.store.ownBytes(e.Inode, e.Size, e.Mtime)
+			e.span.from, e.span.fenced = from[e.Path], true
 		}
 	}
 	// Whatever happens below, a folder whose own row this read moves takes the
@@ -1728,7 +1738,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
 		return err
 	}
-	deferred := len(owned) > 0
+	deferred, folderAgain := rc.readAgain(dirInode, toUpsert, owned)
 
 	// B4' burst-ordering fix: requeue newly-discovered child dirs into the
 	// LIVE push coalescer (wired only while a subscription is up), so a
@@ -1807,6 +1817,9 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 	}
 	rc.lifecycleMu.Unlock()
 	rc.ownedDeferrals.clearRace(dirInode)
+	if !folderAgain {
+		rc.ownedDeferrals.clearOvertaken(dirInode)
+	}
 	rc.offerCacheCandidates(toUpsert, token)
 
 	jmlog.Info("metadata keyspace push: reconcileDir",
