@@ -709,6 +709,104 @@ func (r *resolver) path(ctx context.Context, ino uint64) (string, string, error)
 	return p, state, nil
 }
 
+// FilesOf names the files that use any of the given slices (a slice is what one
+// upload wrote; its number is the first part of a block's name). It returns at
+// most limit names, and how many files there are. JuiceFS keeps no way from a
+// slice to its file, so this reads the slice list of every file once, and
+// leaves the metadata server at least half of the time for others.
+func (v *View) FilesOf(ctx context.Context, ids map[uint64]bool, limit int) (names []string, total int, err error) {
+	const record = 24 // position 4, slice 8, size 4, offset 4, length 4
+	inos := map[uint64]bool{}
+	for cur := uint64(0); ; {
+		start := time.Now()
+		keys, next, err := v.rdb.Scan(ctx, cur, "c[0-9]*_*", scanStep).Result()
+		if err != nil {
+			return nil, 0, err
+		}
+		lists := make([]*redis.StringSliceCmd, len(keys))
+		if len(keys) > 0 {
+			// A file can be deleted meanwhile; its list is then empty.
+			if _, err := v.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+				for i, k := range keys {
+					lists[i] = p.LRange(ctx, k, 0, -1)
+				}
+				return nil
+			}); err != nil {
+				return nil, 0, err
+			}
+		}
+		for i, l := range lists {
+			if !slices.ContainsFunc(l.Val(), func(r string) bool {
+				return len(r) == record && ids[binary.BigEndian.Uint64([]byte(r[4:12]))]
+			}) {
+				continue
+			}
+			num, _, _ := strings.Cut(keys[i][1:], "_")
+			if ino, err := strconv.ParseUint(num, 10, 64); err == nil {
+				inos[ino] = true
+			}
+		}
+		if cur = next; cur == 0 {
+			break
+		}
+		select {
+		case <-time.After(time.Since(start)):
+		case <-ctx.Done():
+			return nil, 0, ctx.Err()
+		}
+	}
+	sorted := make([]uint64, 0, len(inos))
+	for ino := range inos {
+		sorted = append(sorted, ino)
+	}
+	slices.Sort(sorted)
+	r := v.newResolver()
+	for _, ino := range sorted[:min(limit, len(sorted))] {
+		name, err := r.file(ctx, ino)
+		if err != nil {
+			return nil, 0, err
+		}
+		names = append(names, name)
+	}
+	return names, len(inos), nil
+}
+
+// file returns one path of the file ino, for people to read.
+func (r *resolver) file(ctx context.Context, ino uint64) (string, error) {
+	n, err := r.get(ctx, ino)
+	if err != nil {
+		return "", err
+	}
+	if n == nil { // it has several names, or its last one was just removed
+		dirs, err := r.v.rdb.HKeys(ctx, "p"+strconv.FormatUint(ino, 10)).Result()
+		if err != nil {
+			return "", err
+		}
+		slices.Sort(dirs)
+		for _, d := range dirs {
+			dir, _ := strconv.ParseUint(d, 10, 64)
+			if n, err = r.find(ctx, ino, dir); err != nil {
+				return "", err
+			} else if n != nil {
+				break
+			}
+		}
+	}
+	if n == nil {
+		return fmt.Sprintf("a file without a name (inode %d)", ino), nil
+	}
+	dir, state, err := r.path(ctx, n.parent)
+	switch {
+	case err != nil:
+		return "", err
+	case state == FolderGone:
+		return n.name + " (its folder is gone)", nil
+	case n.trash != nil || state == FolderTrashed:
+		return join(dir, n.name) + " (in the trash)", nil
+	}
+	return join(dir, n.name), nil
+}
+
 // Home finds where something deleted from folder goes back to. A folder that
 // is in the trash is put back too, unless a folder with its path exists again:
 // then that one is used.

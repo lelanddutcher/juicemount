@@ -83,7 +83,7 @@ services:
   respproxy: {image: %s, ports: !reset [], healthcheck: {interval: 1s}}
   minio: {ports: !override ["127.0.0.1::9000"], healthcheck: {interval: 1s, start_period: 1s}}
   juicefs: {ports: !reset [], environment: {SKIP_BACKUP_META_CHECK: "true"}}
-  juicemount-manager: {image: %s, ports: !override ["127.0.0.1::8080"]}
+  juicemount-manager: {image: %s, ports: !override ["127.0.0.1::8080"], environment: {JM_BLOCK_LOOK_WAIT: 3s}}
   juicefarm: {profiles: [lab-off]}
 """ % (self.subnet, redis, image("respproxy"), image("manager")))
         p = sh("bash", str(server / "scripts/juicemount-setup.sh"), "--yes", "--dir", str(self.root), "--project", self.name, "--source", str(server),
@@ -548,6 +548,16 @@ def blocks_part(s):
     found = set(re.findall(r"^(zpool/chunks/\S+)  written over \S+  the content from before that can be brought back until \d", text, re.M))
     row("%s: overwritten blocks found" % s.title, "%d of %d" % (count, count), "%d of %d" % (len(found & set(victims)), count),
         "%d others named; %d files damaged" % (len(found - set(victims)), damaged))
+    looked = lambda: s.safety().get("block_look", {})
+    warning = lambda: next((w for w in s.safety()["warnings"] if w["code"] == "blocks_overwritten"), {})
+    # The look runs once a night. Without the note of the last one it runs now.
+    s.ex("juicemount-manager", "rm -f /var/lib/manager/block-look.json")
+    s.compose("restart", "--timeout", "3", "juicemount-manager")
+    s.ready()
+    until(lambda: looked().get("status") == "done", 60, every=1)
+    named = set(warning().get("items", []))
+    row(s.title + ": the Data safety card shows them, and names files", "%d, %d files" % (count, min(count, 20)), "%d, %d files" % (looked().get("overwritten", -1), len(named & {"/" + f for f in files})),
+        warning().get("message", "no warning"))
     first = min(re.findall(r"written over (?:\d+ times, first )?(\d\S+Z)", text) or [""])
     row(s.title + ": the first time that check shows is right for restore", "yes", "yes" if first >= good_until else "no: " + first)
     p = tool("restore", "--apply")
@@ -559,6 +569,8 @@ def blocks_part(s):
     row(s.title + ": restore without --apply shows, and changes nothing", "%d of %d" % (count, count), count_put(p, "  would put back the content of ") if there() == before else "changed")
     p = tool("restore", "--before", first, "--apply")
     row("%s: blocks brought back" % s.title, "%d of %d" % (count, count), count_put(p, "  put back the content of "), p.stderr.decode()[-200:])
+    until(lambda: looked().get("status") == "done" and not looked().get("overwritten"), 60, every=1)
+    row(s.title + ": the card after that", "0", str(looked().get("overwritten", 0)), warning().get("message", ""))
     row(s.title + ": files byte-exact afterwards", "%d of %d" % (len(files), len(files)), "%d of %d" % (fresh(), len(files)))
     before = there()
     p = tool("restore", "--before", first, "--apply")

@@ -300,6 +300,14 @@ the right data is still there **for 8 days after it was written over**. Then the
 storage removes it, oldest first, and it cannot be brought back. After that the
 block looks like any other one: no check can find it.
 
+**How you learn of it.** The Manager looks at the names of all stored blocks once a night
+(01:00 in the zone of `TZ`, or later that day if it was off) and shows the result in
+Overview → Data safety → **Overwritten blocks**: how many, when, until which day they can
+be brought back, and up to 20 files that use them. It changes nothing. The first look
+comes 10 minutes after the first start. If a look fails, the card says so and the
+Manager tries again every hour. The steps below do not need the card: `blocks check`
+looks now.
+
 **1. Stop what can make it worse.** Revoke the computer in the Manager
 (**Principals**). In **Maintenance**, set **Compact** to Off until you are done:
 it copies the content of blocks, also a wrong one, into new blocks, and those
@@ -320,10 +328,11 @@ These cases are normal, or need another choice:
 
 - **Sent twice with the same content.** A computer that lost the connection sends the
   block again. The command counts these and does not list them.
-- **A block that you brought back more than 8 days after it was first written over.** Its
-  first content has left. The list then shows the time of your restore as "written
-  over", until the wrong content has left too (at most 8 more days). The block is
-  right. Do not restore it to an earlier time.
+- **A block that you brought back.** The command writes down what it brought back
+  (`blocks-restored.txt` in the Manager's state folder), and neither the list nor the card
+  names it again. Without that file, a block whose first content has left shows the time
+  of your restore as "written over" for at most 8 more days. It is right. Do not restore
+  it to an earlier time.
 - **An encrypted volume** (`juicefs format --encrypt-rsa-key`). The same block sent again
   looks different each time. The list then has honest repeats too. Both contents are
   right, so step 3 does no harm.
@@ -371,7 +380,8 @@ docker compose up -d
 On each farm node on another host: stop its container, empty its cache folder, start it.
 On **each Mac**: quit JuiceMount, open it again, and click **Clear Cache** in the menu.
 
-**5. Check, on the same day.** `blocks check` must end with `0 overwritten`. Open the files
+**5. Check, on the same day.** `blocks check` must end with `0 overwritten`. The card
+follows within a few minutes. Open the files
 that were wrong. Then set **Compact** back to what it was.
 
 `test/client-keys-lab` runs these steps on 100 blocks and compares the SHA-256 of

@@ -2326,6 +2326,7 @@
     setField(card, 'meta_backup', mbTxt);
     setField(card, 'block_versions', sf.block_versions === 'on' ? 'kept'
       : (sf.block_versions === 'off' ? 'NOT KEPT' : 'unknown'));
+    setField(card, 'block_look', blockLookText(sf.block_look));
     setField(card, 'trash', sf.trash_days == null ? 'unknown'
       : (sf.trash_days === 0 ? 'OFF (deleted files cannot be recovered)' : sf.trash_days + ' days'));
     setField(card, 'proxy_mode', sf.proxy_mode
@@ -2337,6 +2338,23 @@
     for (const w of warns) {
       const li = document.createElement('li');
       li.textContent = (w.level === 'critical' ? 'CRITICAL: ' : w.level === 'warn' ? 'Warning: ' : '') + w.message;
+      if ((w.items || []).length) {
+        const names = document.createElement('ul');
+        for (const item of w.items) {
+          const name = document.createElement('li');
+          name.textContent = item;
+          names.appendChild(name);
+        }
+        li.appendChild(names);
+      }
+      if (w.link) {
+        const a = document.createElement('a');
+        a.href = w.link;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = w.link_text || w.link;
+        li.appendChild(a);
+      }
       list.appendChild(li);
     }
     setOverviewCardError(card, '');
@@ -2354,6 +2372,26 @@
       stateEl.textContent = 'ok';
       stateEl.className = 'overview-card-state ok';
     }
+  }
+
+  // blockLookText says what the daily look for overwritten blocks found and
+  // when it was; the warnings below it say what to do.
+  function blockLookText(b) {
+    if (!b) return 'unknown';
+    const at = ms => new Date(ms).toLocaleString();
+    if (b.status === 'off') return 'cannot look: old versions of blocks are not kept';
+    if (b.status === 'unavailable') return 'cannot look: the Manager has no key for the object store';
+    let txt = 'not looked yet';
+    if (b.last_look_at) {
+      const age = Math.round((Date.now() - b.last_look_at) / 60000);
+      const ago = age < 1 ? 'just now' : age < 120 ? age + ' min ago' : age < 2880 ? Math.round(age / 60) + ' h ago' : Math.round(age / 1440) + ' days ago';
+      txt = (b.overwritten ? b.overwritten.toLocaleString() + ' FOUND' : 'none') + ' in ' + (b.blocks || 0).toLocaleString() +
+        ' blocks, looked ' + ago + ' (' + at(b.last_look_at) + ')';
+    }
+    if (b.running) return txt + '; looking now';
+    if (b.status === 'failed') txt += '; THE LAST LOOK FAILED';
+    // When all is well, the time of the next one is noise.
+    return b.next_at && b.status !== 'done' ? txt + '; next ' + at(b.next_at) : txt;
   }
 
   // renderOverviewCard updates one stat-card. Each card has a section

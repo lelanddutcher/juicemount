@@ -22,7 +22,7 @@ test/client-keys-lab/lab.py --parts client,blocks   # some parts ("blocks" needs
 | `dumps` | The server's own backup job, every 15 seconds in place of 6 hours. | Five whole dumps on each install. |
 | `turn` | A client mounts the volume by hand, with its own backup job, which wants a turn every 2 seconds. The record of the last backup is dated a year ahead when the server starts. | The proxy removes that record. The server still writes five dumps on time. The client's mount saves and reads. |
 | `card` | Plants a false, cut, empty, future-dated and zero-filled dump. | Data safety shows none of them as ok. |
-| `blocks` | Writes other data over 100 blocks with the Mac's key (and over 20 blocks on the install that had no versions before), then follows `server/RESTORE.md`. | All found, all back, every file byte-exact. No restore without a time; a second one changes nothing. |
+| `blocks` | Writes other data over 100 blocks with the Mac's key (and over 20 blocks on the install that had no versions before), then follows `server/RESTORE.md`. The Manager's look for such blocks runs at once here, not once a night. | All found, also on the Data safety card, with the names of files; all back, every file byte-exact. No restore without a time; a second one changes nothing. |
 | `expiry` | Writes versions with dates in the past and lets the store's own 8-day rule work. | The oldest version leaves first. Once the first content has left, a restore refuses and changes nothing. |
 | `full` | Runs the commands of "The disk is full" in `server/COMPOSE-ROLLOUT.md`. | No old version is left, every block in use is there. |
 | `stop` | Stops the `juicefs` container while its Redis does not answer. | It ends by itself (exit status 0, not killed). |

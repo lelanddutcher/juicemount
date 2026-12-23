@@ -12,6 +12,8 @@ on:
       - 'internal/manager/overview*.go'
       - 'internal/manager/metadump.go'
       - 'internal/manager/blockversions.go'
+      - 'internal/manager/blocklook.go'
+      - 'internal/voltrash/view.go'
       - 'cmd/juicemount-manager/**'
       - 'internal/respproxy/backup_record.go'
       - 'internal/respproxy/server_rules.go'
