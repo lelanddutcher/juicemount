@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,10 +49,15 @@ func feedSilenceLimit() time.Duration {
 	if testFeedSilence > 0 {
 		return testFeedSilence
 	}
-	if currentLinkClass() == classTunnel || netprofile.Default().HighLatency() {
+	if onFarLink() {
 		return 30 * time.Second
 	}
 	return 8 * time.Second
+}
+
+// onFarLink: a slow or metered link, on which a SCAN is dear.
+func onFarLink() bool {
+	return currentLinkClass() == classTunnel || netprofile.Default().HighLatency()
 }
 
 var (
@@ -60,6 +67,10 @@ var (
 	// feedRetryPause is the pause before a cut feed subscribes again. A
 	// variable for tests.
 	feedRetryPause = 2 * time.Second
+
+	// feedStoodStill: a read that ends this long after its limit was not
+	// ended by the server's silence.
+	feedStoodStill = 100 * time.Millisecond
 
 	errFeedSilent       = errors.New("no answer from the server")
 	errFeedResubscribed = errors.New("subscribed again")
@@ -105,18 +116,28 @@ func readFeed(ctx context.Context, sub *redis.PubSub, confirmations int, handle 
 	}()
 	defer func() { close(done); <-pinger }()
 
+	stood := false
 	for {
-		got, err := sub.ReceiveTimeout(once, feedSilenceLimit())
+		limit, began := feedSilenceLimit(), time.Now()
+		got, err := sub.ReceiveTimeout(once, limit)
 		heard.Store(time.Now().UnixNano())
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
 			if os.IsTimeout(err) {
+				// The process itself stood still past the limit (a debugger, a
+				// starved machine): what the server sent meanwhile waits in the
+				// socket, but Go reports the timeout first. Read once more.
+				if !stood && time.Since(began) > limit+feedStoodStill {
+					stood = true
+					continue
+				}
 				return errFeedSilent
 			}
 			return err
 		}
+		stood = false
 		switch m := got.(type) {
 		case *redis.Subscription:
 			if confirmations--; confirmations < 0 {
@@ -149,7 +170,21 @@ const (
 	catchUpRepeat = time.Minute
 	// catchUpMaxWait bounds the wait after an expensive SCAN.
 	catchUpMaxWait = 5 * time.Minute
+	// catchUpFarEvery: on a far or metered link one catch-up SCAN starts in
+	// this time at most, whatever happens. (300,000 files are 25 MB.)
+	catchUpFarEvery = 10 * time.Minute
 )
+
+// catchUpSpread is the random wait before a catch-up SCAN. A cut or a burst
+// often reaches every Mac of a team in the same second, and SCANs that start
+// together keep the server busy together. A variable for tests.
+var catchUpSpread = func(far bool) time.Duration {
+	limit := 10 * time.Second
+	if far {
+		limit = time.Minute
+	}
+	return rand.N(limit)
+}
 
 // catchUp runs the SCAN that a session needs before the feed is trusted. One
 // goroutine at most: while a SCAN runs, further requests become one more.
@@ -160,12 +195,16 @@ type catchUp struct {
 	wake    chan struct{}
 
 	sessionAt time.Time     // when the present session began
-	lastGap   time.Time     // when the last session ended
-	series    bool          // the last two cuts came within catchUpRepeat
-	lastEnd   time.Time     // the last SCAN's end
+	lastGap   time.Time     // when the last session ended or a batch was dropped
+	series    bool          // the last two of those came within catchUpRepeat
+	notBefore time.Time     // the random wait (catchUpSpread)
+	lastStart time.Time     // the last SCAN's start
+	lastEnd   time.Time     // its end
 	lastCost  time.Duration // and how long it took
 	again     bool          // it did not settle the matter
-	wasted    int           // SCANs in a row that certified nothing, unasked
+	resumes   bool          // the link failed under it: the next one reads on from there
+	wasted    int           // SCANs in a row that brought nothing
+	lastLook  time.Time     // when readListedFolders ran
 }
 
 // noteFeedSession records that a new session was opened.
@@ -176,23 +215,31 @@ func (rc *RedisClient) noteFeedSession(now time.Time) {
 	c.mu.Unlock()
 }
 
-// noteFeedGap records that a session ended.
+// noteFeedGap records that events were lost: a session ended, or a batch was
+// dropped.
 func (rc *RedisClient) noteFeedGap(now time.Time) {
 	c := &rc.catchUp
 	c.mu.Lock()
 	c.series = !c.lastGap.IsZero() && now.Sub(c.lastGap) < catchUpRepeat
 	c.lastGap = now
+	c.resumes = false // what a SCAN has read is older than the gap
 	c.mu.Unlock()
 }
 
-// waitLocked is how long the next SCAN still has to wait. A single cut waits
-// for nothing. In a series the feed must hold for catchUpSettle, and a SCAN
-// rests for twice its own time (doubled for each one in a row that was in
-// vain), so a link that breaks all the time is not filled with SCANs.
-func (c *catchUp) waitLocked(now time.Time) time.Duration {
-	var until time.Time
-	if c.series {
-		until = c.sessionAt.Add(catchUpSettle)
+// waitLocked is how long the next SCAN still has to wait. After a single gap
+// that is the random wait. In a series the feed must hold for catchUpSettle,
+// and a SCAN rests for twice its own time (doubled for each one in a row that
+// was in vain), so a link that breaks all the time is not filled with SCANs.
+// On a far link catchUpFarEvery comes on top.
+func (c *catchUp) waitLocked(now time.Time, far bool) time.Duration {
+	until := c.notBefore
+	if t := c.sessionAt.Add(catchUpSettle); c.series && t.After(until) {
+		until = t
+	}
+	if far && !c.lastStart.IsZero() && !c.resumes {
+		if t := c.lastStart.Add(catchUpFarEvery); t.After(until) {
+			until = t
+		}
 	}
 	if !c.lastEnd.IsZero() && (c.series || c.again) {
 		rest := c.lastCost * 2 << min(c.wasted, 6)
@@ -216,6 +263,10 @@ func (rc *RedisClient) requestCatchUp(reason string) {
 	c := &rc.catchUp
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// The first session of a process follows no gap: nothing to spread.
+	if !c.wanted && !c.lastGap.IsZero() {
+		c.notBefore = time.Now().Add(catchUpSpread(onFarLink()))
+	}
 	c.wanted = true
 	if c.wake == nil {
 		c.wake = make(chan struct{}, 1)
@@ -228,7 +279,8 @@ func (rc *RedisClient) requestCatchUp(reason string) {
 		return
 	}
 	c.running = true
-	jmlog.Info("metadata feed: catch-up SCAN wanted", "reason", reason)
+	jmlog.Info("metadata feed: catch-up SCAN wanted", "reason", reason,
+		"wait_ms", c.waitLocked(time.Now(), onFarLink()).Milliseconds())
 	rc.background.Add(1)
 	go func() {
 		defer rc.background.Done()
@@ -245,7 +297,7 @@ func (rc *RedisClient) runCatchUp() {
 			c.mu.Unlock()
 			return
 		}
-		wait := c.waitLocked(time.Now())
+		wait := c.waitLocked(time.Now(), onFarLink())
 		wake := c.wake
 		c.mu.Unlock()
 		if wait > 0 {
@@ -259,7 +311,7 @@ func (rc *RedisClient) runCatchUp() {
 			}
 			t.Stop()
 			c.mu.Lock()
-			wait = c.waitLocked(time.Now())
+			wait = c.waitLocked(time.Now(), onFarLink())
 			c.mu.Unlock()
 			if wait > 0 {
 				continue
@@ -274,40 +326,82 @@ func (rc *RedisClient) runCatchUp() {
 		c.wanted = false
 		c.mu.Unlock()
 		// Without a session the next one asks again. An ENABLED feed was
-		// certified by the periodic SCAN in the meantime.
+		// certified by another SCAN in the meantime.
 		if !rc.feedNeedsScan() {
 			continue
 		}
 		feedCatchUps.Add(1)
 		start := time.Now()
-		err := rc.SyncOnce()
-		needed := rc.feedNeedsScan()
+		err := rc.syncUnlessDone()
+		trusted := keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled
 		c.mu.Lock()
-		c.lastEnd, c.lastCost = time.Now(), time.Since(start)
-		c.again = needed
+		c.lastStart, c.lastEnd, c.lastCost = start, time.Now(), time.Since(start)
+		c.again = !trusted
+		c.resumes = err != nil && !errors.Is(err, errScanOutdated)
 		switch {
-		case !needed:
+		case trusted || errors.Is(err, errMoreFolders):
 			c.wasted = 0
-		case !c.wanted: // nobody asked again meanwhile: it was in vain
+		default: // also when a new cut or a new burst ended it
 			c.wasted++
+		}
+		if !trusted && rc.feedNeedsScan() {
 			c.wanted = true
 		}
-		wait = c.waitLocked(time.Now())
+		wait = c.waitLocked(time.Now(), onFarLink())
 		c.mu.Unlock()
 		switch {
-		case !needed:
+		case trusted:
 			jmlog.Info("metadata feed: catch-up SCAN done", "ms", time.Since(start).Milliseconds())
-		case err != nil:
+		case errors.Is(err, errMoreFolders):
+			jmlog.Info("metadata feed: catch-up SCAN goes on with the other folders", "wait_ms", wait.Milliseconds())
+		case err != nil && !errors.Is(err, errScanOutdated):
 			jmlog.Warn("metadata feed: catch-up SCAN failed, trying again", "wait_ms", wait.Milliseconds(), "error", err.Error())
 		default:
-			jmlog.Info("metadata feed: the volume changed during the catch-up SCAN, trying again", "wait_ms", wait.Milliseconds())
+			jmlog.Info("metadata feed: something overtook the catch-up SCAN, trying again", "wait_ms", wait.Milliseconds())
 		}
 	}
 }
 
+// catchUpPending reports that a catch-up SCAN runs or waits. It is the only
+// one then: a periodic SCAN beside it would break its pace.
+func (rc *RedisClient) catchUpPending() bool {
+	c := &rc.catchUp
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.running
+}
+
+// feedWillAsk reports that a feed that worked was cut and is not trusted yet:
+// its next session asks for the SCAN, so a network change needs none of its
+// own. Every Mac sees the server come back in the same second, and only the
+// catch-up spreads its SCANs. If no session opens, the periodic SCAN takes over.
+// A Mac that never had a session (started offline) scans at once.
+func (rc *RedisClient) feedWillAsk() bool {
+	c := &rc.catchUp
+	c.mu.Lock()
+	cut := !c.lastGap.IsZero()
+	c.mu.Unlock()
+	return cut && keyspaceEngagement(rc.engaged.Load()) == keyspaceDegraded
+}
+
+// syncUnlessDone is a SCAN for a caller that only needs the list to be whole.
+// SCANs run one at a time. When one ended while this caller waited for its
+// turn, and the feed is trusted since, there is nothing left to do.
+func (rc *RedisClient) syncUnlessDone() error {
+	before := rc.scansDone.Load()
+	rc.syncMu.Lock()
+	defer rc.syncMu.Unlock()
+	if rc.scansDone.Load() != before && keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled {
+		jmlog.Info("metadata feed: no second SCAN, the list was just read")
+		return nil
+	}
+	return rc.syncMetadataLocked()
+}
+
 // promoteToScan is for a batch of events that is too large to follow one by
 // one. Dropping it is a gap like any other: a SCAN that already runs does not
-// count, and the feed is not trusted until a later one is through.
+// count, the feed is not trusted until a later one is through, and bursts are
+// paced as cuts are.
 func (rc *RedisClient) promoteToScan(reason string) {
 	if rc.testTriggerSync != nil {
 		rc.testTriggerSync()
@@ -316,7 +410,87 @@ func (rc *RedisClient) promoteToScan(reason string) {
 	if err := rc.recordBaselineDebt(); err != nil {
 		jmlog.Warn("metadata feed: cannot persist the pending SCAN", "error", err.Error())
 	}
+	rc.noteFeedGap(time.Now())
 	rc.requestCatchUp(reason)
+	rc.readListedFolders()
+}
+
+// readListedFolders reads the folders again that somebody on this Mac listed
+// lately. After a gap that is what a person looks at, and it is two requests
+// for each of a few folders, so it does not wait for the SCAN's turn. At most
+// once a minute, and it certifies nothing: the SCAN reads everything all the
+// same.
+func (rc *RedisClient) readListedFolders() {
+	read := rc.keyspaceRequeue.Load()
+	if read == nil || rc.store == nil {
+		return
+	}
+	now := time.Now()
+	dirs := rc.store.listed.since(now.Add(-listedFor))
+	if len(dirs) == 0 {
+		return
+	}
+	c := &rc.catchUp
+	c.mu.Lock()
+	soon := !c.lastLook.IsZero() && now.Sub(c.lastLook) < catchUpRepeat
+	if !soon {
+		c.lastLook = now
+	}
+	c.mu.Unlock()
+	if soon {
+		return
+	}
+	for _, dir := range dirs {
+		if inode := rc.folderInode(dir); inode != 0 {
+			(*read)(inode)
+		}
+	}
+}
+
+const (
+	listedMax = 20
+	listedFor = 30 * time.Minute
+)
+
+// listedFolders are the folders that were listed last, the latest first.
+type listedFolders struct {
+	mu   sync.Mutex
+	last []listedFolder
+}
+
+type listedFolder struct {
+	path string
+	at   time.Time
+}
+
+func (l *listedFolders) note(dir string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	i := 0
+	for i < len(l.last) && l.last[i].path != dir {
+		i++
+	}
+	if i == len(l.last) {
+		if i < listedMax {
+			l.last = append(l.last, listedFolder{})
+		} else {
+			i--
+		}
+	}
+	copy(l.last[1:i+1], l.last[:i])
+	l.last[0] = listedFolder{dir, now}
+}
+
+func (l *listedFolders) since(t time.Time) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, f := range l.last {
+		if f.at.After(t) {
+			out = append(out, f.path)
+		}
+	}
+	return out
 }
 
 // feedNeedsScan: a session is open and no complete SCAN certified it yet.
@@ -342,6 +516,26 @@ func (rc *RedisClient) degradedInterval() time.Duration {
 // errScanOutdated is how a SCAN ends that something overtook: the feed's session
 // changed, or a batch of events was dropped. It is no failure of the link.
 var errScanOutdated = errors.New("SCAN invalidated by newer baseline debt or subscription")
+
+// errMoreFolders is how an overtaken SCAN ends that read its share of the
+// folders that differ. The next one goes on with the others.
+var errMoreFolders = fmt.Errorf("%w: more folders differ than one SCAN reads", errScanOutdated)
+
+// settledFolders are the folders that overtaken SCANs have read for one gap.
+// Their next change is the feed's business, so a later SCAN of the same gap
+// leaves them out, even if they still look different to it. Under syncMu.
+type settledFolders struct {
+	gap    scanBaselineToken // only session, debt and backend are set
+	inodes map[uint64]struct{}
+}
+
+func (s *settledFolders) of(token scanBaselineToken) map[uint64]struct{} {
+	gap := scanBaselineToken{session: token.session, debt: token.debt, backend: token.backend}
+	if s.inodes == nil || s.gap != gap {
+		s.gap, s.inodes = gap, make(map[uint64]struct{})
+	}
+	return s.inodes
+}
 
 // scanOvertaken reports that the mirror changed while a SCAN with this token
 // read the server, but that the SCAN still covers the whole gap: the feed's
@@ -386,21 +580,34 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 		}
 		keys[e.ParentPath] = struct{}{}
 	}
-	folders := make([]uint64, 0, len(keys))
+	settled := rc.settled.of(token)
+	order := make([]string, 0, len(keys))
 	for key := range keys {
+		order = append(order, key)
+	}
+	sort.Strings(order) // a folder before those in it
+	folders := make([]uint64, 0, len(order))
+	for _, key := range order {
 		// A folder the mirror does not have is reached from the one above.
-		if inode := rc.folderInode(key); inode != 0 {
+		inode := rc.folderInode(key)
+		if _, done := settled[inode]; inode != 0 && !done {
 			folders = append(folders, inode)
 		}
 	}
-	if len(folders) > lateFolderMax {
-		jmlog.Info("metadata feed: too many folders differ to read them one by one", "folders", len(folders))
-		return errScanOutdated
+	more := len(folders) - lateFolderMax
+	if more > 0 {
+		folders = folders[:lateFolderMax]
 	}
 	for _, inode := range folders {
 		if err := rc.reconcileDirWithBackend(inode, token.backend); err != nil {
 			return err
 		}
+		settled[inode] = struct{}{}
+	}
+	if more > 0 {
+		jmlog.Info("metadata feed: the volume is in use and many folders differ; read some, the next SCAN goes on",
+			"folders", len(folders), "left", more)
+		return errMoreFolders
 	}
 	rc.lifecycleMu.Lock()
 	defer rc.lifecycleMu.Unlock()
@@ -439,8 +646,14 @@ const (
 	// name that is gone (health/fuse.go metaCacheTTLs).
 	lateFolderDelay = 65 * time.Second
 	// lateFolderTries bounds the reads of a folder whose deletion stays
-	// undecided; the backstop SCAN has the last word.
-	lateFolderTries = 2
+	// undecided; the backstop SCAN has the last word. The last try waits
+	// lateFolderRounds delays (about 11 minutes): a link that is full for a
+	// while leaves a deletion undecided twice in a row.
+	lateFolderTries  = 3
+	lateFolderRounds = 10
+	// lateFolderForget: a folder that nobody asked for in this time has all
+	// its tries again.
+	lateFolderForget = 30 * time.Minute
 	// lateFolderMax folders are read one by one; more get one SCAN.
 	lateFolderMax = 200
 )
@@ -450,7 +663,7 @@ const (
 // guards again.
 type lateFolders struct {
 	mu    sync.Mutex
-	due   map[uint64]struct{}
+	due   map[uint64]int // how many delays a folder still waits
 	tries map[uint64]lateTries
 	armed bool
 	// after is time.AfterFunc, or a test's.
@@ -462,7 +675,8 @@ type lateTries struct {
 	at time.Time
 }
 
-// readFolderLater has the folder read again after lateFolderDelay.
+// readFolderLater has the folder read again after lateFolderDelay, or later
+// for the last try.
 func (rc *RedisClient) readFolderLater(inode uint64) {
 	if inode == 0 {
 		return
@@ -471,14 +685,14 @@ func (rc *RedisClient) readFolderLater(inode uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.due == nil {
-		l.due, l.tries = make(map[uint64]struct{}), make(map[uint64]lateTries)
+		l.due, l.tries = make(map[uint64]int), make(map[uint64]lateTries)
 	}
 	if _, waits := l.due[inode]; waits {
 		return
 	}
 	now := time.Now()
 	t := l.tries[inode]
-	if now.Sub(t.at) > 10*lateFolderDelay {
+	if now.Sub(t.at) > lateFolderForget {
 		t.n = 0
 	}
 	if t.n >= lateFolderTries {
@@ -486,7 +700,10 @@ func (rc *RedisClient) readFolderLater(inode uint64) {
 	}
 	t.n, t.at = t.n+1, now
 	l.tries[inode] = t
-	l.due[inode] = struct{}{}
+	l.due[inode] = 1
+	if t.n == lateFolderTries {
+		l.due[inode] = lateFolderRounds
+	}
 	rc.armLateFoldersLocked()
 }
 
@@ -513,7 +730,7 @@ func (rc *RedisClient) readLateFolders() {
 	l.mu.Lock()
 	l.armed = false
 	for inode, t := range l.tries { // forget old counts
-		if _, waits := l.due[inode]; !waits && time.Since(t.at) > 10*lateFolderDelay {
+		if _, waits := l.due[inode]; !waits && time.Since(t.at) > lateFolderForget {
 			delete(l.tries, inode)
 		}
 	}
@@ -523,8 +740,16 @@ func (rc *RedisClient) readLateFolders() {
 		l.mu.Unlock()
 		return
 	}
-	due := l.due
-	l.due = make(map[uint64]struct{})
+	due := make([]uint64, 0, len(l.due))
+	for inode := range l.due {
+		if l.due[inode]--; l.due[inode] <= 0 {
+			due = append(due, inode)
+			delete(l.due, inode)
+		}
+	}
+	if len(l.due) > 0 {
+		rc.armLateFoldersLocked()
+	}
 	l.mu.Unlock()
 	if len(due) == 0 {
 		return
@@ -534,7 +759,7 @@ func (rc *RedisClient) readLateFolders() {
 		rc.requestCatchUp("deletions in many folders had to wait")
 		return
 	}
-	for inode := range due {
+	for _, inode := range due {
 		(*fnp)(inode)
 	}
 }
@@ -600,21 +825,92 @@ func describeFeedEnd(err error) string {
 
 // scannedRows prepares the rows a SCAN wants to write, so that what this Mac
 // did itself survives it, as it survives the push. A file with a save that is
-// not sent yet stays as it is: until then the server's older version is no
-// news. The other files are marked for the Store to judge whether their date
-// is this Mac's own (own_marks.go); without the mark an own save would look
-// like another client's and get a new date.
+// not sent yet stays as it is (leaveUnsentSaves). The other files are marked
+// for the Store to judge whether their date is this Mac's own (own_marks.go);
+// without the mark an own save would look like another client's and get a new
+// date.
 func (rc *RedisClient) scannedRows(entries []*Entry) []*Entry {
-	guard := rc.loadSpoolGuard()
-	kept := entries[:0]
+	entries = rc.leaveUnsentSaves(entries)
 	for _, e := range entries {
 		if !e.IsDir {
-			if guard != nil && rc.store.LookupByPath(e.Path) != nil && guard(e.Path) {
-				continue
-			}
 			e.span = &attrSpan{sig: unknownSig}
+		}
+	}
+	return entries
+}
+
+// ---- files with an unsent save ----
+
+// leaveUnsentSaves takes the files out of a list from the server that have a
+// save of this Mac which is not sent yet. Their rows show that save, and until
+// it is sent the server's older version is no news. It is the one rule for
+// everything that writes such a list: the SCAN and the read of a folder.
+//
+// Their folders are read again when the save is over (readAfterSave). Most
+// saves change the server's file, and the feed reports that as well. But the
+// server keeps a teammate's version when the upload is given up, or when it
+// goes to a file of another name.
+func (rc *RedisClient) leaveUnsentSaves(entries []*Entry) []*Entry {
+	guard := rc.loadSpoolGuard()
+	if guard == nil {
+		return entries
+	}
+	kept := entries[:0]
+	for _, e := range entries {
+		if !e.IsDir && rc.store.LookupByPath(e.Path) != nil && guard(e.Path) {
+			rc.readAfterSave(e.Path)
+			continue
 		}
 		kept = append(kept, e)
 	}
 	return kept
+}
+
+// unsentSaveLook is how often the files that were left alone are looked at. It
+// asks this Mac's own list of saves, not the server. A variable for tests.
+var unsentSaveLook = time.Second
+
+// unsentRows are the files that leaveUnsentSaves left alone.
+type unsentRows struct {
+	mu    sync.Mutex
+	paths map[string]struct{}
+	armed bool
+}
+
+func (rc *RedisClient) readAfterSave(p string) {
+	u := &rc.unsentRows
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.paths == nil {
+		u.paths = make(map[string]struct{})
+	}
+	u.paths[p] = struct{}{}
+	rc.armUnsentRowsLocked()
+}
+
+func (rc *RedisClient) armUnsentRowsLocked() {
+	if u := &rc.unsentRows; !u.armed && len(u.paths) > 0 {
+		u.armed = true
+		time.AfterFunc(unsentSaveLook, rc.lookAtUnsentRows)
+	}
+}
+
+func (rc *RedisClient) lookAtUnsentRows() {
+	select {
+	case <-rc.stopCh:
+		return
+	default:
+	}
+	guard := rc.loadSpoolGuard()
+	u := &rc.unsentRows
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.armed = false
+	for p := range u.paths {
+		if guard == nil || !guard(p) {
+			delete(u.paths, p)
+			rc.deferOwnedPath(p)
+		}
+	}
+	rc.armUnsentRowsLocked()
 }

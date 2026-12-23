@@ -351,7 +351,10 @@ type RedisClient struct {
 	ownedDeferrals ownedDeferralQueue
 	catchUp        catchUp     // the SCAN after a cut of the feed (feed_gap.go)
 	lateFolders    lateFolders // deletions that had to wait
-	noAttrFeed     atomic.Bool // a session is up that does not report file changes
+	unsentRows     unsentRows  // files a list from the server left alone
+	settled        settledFolders
+	scansDone      atomic.Int64 // SCANs that ended without an error
+	noAttrFeed     atomic.Bool  // a session is up that does not report file changes
 	// peerGate holds another client's later content changes of a file
 	// until its interval ends (finding R1, peer_refresh_gate.go).
 	peerGate peerRefreshGate
@@ -2135,6 +2138,9 @@ func (rc *RedisClient) reconcileLoop() {
 			if rc.rebaselineReconcileTicker(&lastBase, &consecutiveFailures, &backoff, ticker) {
 				continue
 			}
+			if rc.catchUpPending() {
+				continue // it scans when its turn comes (feed_gap.go)
+			}
 			rc.doReconcile(&consecutiveFailures, &backoff, maxBackoff, ticker)
 		case <-rc.backstopChangedCh:
 			// Wake an already-blocked loop immediately. A successful keyspace
@@ -2153,6 +2159,10 @@ func (rc *RedisClient) reconcileLoop() {
 			if rc.pruneFollowUp.Swap(false) {
 				jmlog.Info("fast-path prune continuation — running immediate reconcile")
 				rc.doReconcile(&consecutiveFailures, &backoff, maxBackoff, ticker)
+				continue
+			}
+			if rc.catchUpPending() || rc.feedWillAsk() {
+				jmlog.Info("reconcile left to the feed's catch-up")
 				continue
 			}
 			// Catch-up after the backend became qualified (see
@@ -2320,7 +2330,7 @@ func (rc *RedisClient) doReconcile(consecutiveFailures *int, backoff *time.Durat
 	// the loop FASTER to detect recovery, never slower. The backstop only
 	// applies once we're connected+ENABLED and reset cleanly (below).
 	baseInterval := DefaultReconcileInterval
-	if err := rc.syncMetadata(); err != nil {
+	if err := rc.syncUnlessDone(); err != nil {
 		// G7 (task #80): DEFERRED, not failed. A SCAN that exceeded its
 		// class-gated budget WHILE keyspace push is explicitly ENABLED and
 		// reachable (the same pushCarriesDeltas test used by reconcileLoop) is
@@ -2804,9 +2814,13 @@ func parseScanRawEntry(raw string) (scanRawEntry, error) {
 // gap-fill can both reach here, but never concurrently — preserving the
 // pruneAbsent single-writer invariant and preventing two overlapping full
 // SCANs from racing each other's diff.
-func (rc *RedisClient) syncMetadata() (err error) {
+func (rc *RedisClient) syncMetadata() error {
 	rc.syncMu.Lock()
 	defer rc.syncMu.Unlock()
+	return rc.syncMetadataLocked()
+}
+
+func (rc *RedisClient) syncMetadataLocked() (err error) {
 	if token := rc.scanToken(); !rc.scanTokenValid(token) {
 		rc.noteUnqualifiedRefusal(token.backend)
 		return ErrBackendUnqualified
@@ -2817,6 +2831,7 @@ func (rc *RedisClient) syncMetadata() (err error) {
 			// a pending replay would only repeat the same SCAN.
 			rc.unqualifiedSyncSkipped.Store(false)
 			rc.qualifiedFollowUp.Store(false)
+			rc.scansDone.Add(1)
 		}
 	}()
 	var pruneSnapshot map[string]int

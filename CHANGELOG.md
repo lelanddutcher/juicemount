@@ -27,10 +27,20 @@
   about other people's changes through a feed from the server. When that connection broke
   for a moment (a change of network, a sleeping Mac, a restarted router or server), the app
   did not notice, and what a teammate changed meanwhile could stay unseen for up to 24
-  hours. Now it notices within 8 seconds (30 on a slow link) and reads the list again. A
-  link that breaks all the time does not cause one full read after the other.
-- The same holds when more than 200 folders change at once, and for a file that a teammate
-  deletes in the first minute after an outage: both could stay wrong for a day.
+  hours. Now it notices within 8 seconds (30 on a slow link) and reads the list again.
+  Folders that you looked at in the last half hour come first, within seconds. The full
+  read starts at a random moment in the next 10 seconds (60 on a slow link), so that the
+  Macs of a team do not all ask the server at once.
+- A link that breaks all the time does not cause one full read after the other. On a slow
+  or metered link the app starts at most one in 10 minutes, so there a change made during
+  a second short break can take that long to show.
+- Two more cases are fixed that could stay wrong for a day: more than 200 folders that
+  change at once, and a file that a teammate deletes in the first minute after an outage.
+  While people work on the volume, the app brings 200 changed folders up to date in one go
+  and the others in the next ones.
+- A file you saved that is still waiting for its upload keeps its size and date in the
+  list when a teammate changes another file in the same folder. Before, the list could
+  show the server's older values until the upload was through.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

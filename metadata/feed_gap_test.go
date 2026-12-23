@@ -250,6 +250,9 @@ func newFeedLab(t *testing.T) *feedLab {
 	t.Helper()
 	settleNetprofileLAN(t)
 	oldSilence, oldPing, oldPause, oldStep := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout
+	oldSpread, oldLook := catchUpSpread, unsentSaveLook
+	catchUpSpread = func(bool) time.Duration { return 0 }
+	unsentSaveLook = 20 * time.Millisecond
 	feedStepTimeout = time.Second
 	testFeedSilence, testFeedPing, feedRetryPause = 400*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond
 	l := &feedLab{t: t, srv: newFeedServer(t), tree: &feedTree{dirs: map[uint64]map[string]feedChild{}}}
@@ -275,6 +278,7 @@ func newFeedLab(t *testing.T) *feedLab {
 	t.Cleanup(func() {
 		rc.Stop()
 		testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout = oldSilence, oldPing, oldPause, oldStep
+		catchUpSpread, unsentSaveLook = oldSpread, oldLook
 		bootGapFillEvaluated.Store(false)
 	})
 	return l
@@ -483,21 +487,28 @@ func TestCatchUpWait(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		c    *catchUp
+		far  bool
 		want time.Duration
 	}{
-		{"first session", &catchUp{sessionAt: now}, 0},
-		{"one cut", &catchUp{sessionAt: now, lastEnd: now.Add(-time.Hour), lastCost: 160 * time.Second}, 0},
-		{"one cut soon after a SCAN", &catchUp{sessionAt: now, lastEnd: now.Add(-time.Second), lastCost: 160 * time.Second}, 0},
-		{"series", &catchUp{series: true, sessionAt: now.Add(-2 * time.Second)}, 3 * time.Second},
-		{"series, link holds", &catchUp{series: true, sessionAt: now.Add(-6 * time.Second)}, 0},
-		{"series, dear SCAN", &catchUp{series: true, sessionAt: now, lastEnd: now, lastCost: 20 * time.Second}, 40 * time.Second},
-		{"series, very dear SCAN", &catchUp{series: true, sessionAt: now, lastEnd: now, lastCost: 160 * time.Second}, 5 * time.Minute},
-		{"once in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Millisecond, again: true, wasted: 1}, 5 * time.Second},
-		{"three times in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Millisecond, again: true, wasted: 3}, 20 * time.Second},
-		{"always in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Minute, again: true, wasted: 50}, 5 * time.Minute},
-		{"asked again during a dear SCAN", &catchUp{sessionAt: now, lastEnd: now, lastCost: 20 * time.Second, again: true}, 40 * time.Second},
+		{"first session", &catchUp{sessionAt: now}, false, 0},
+		{"one cut", &catchUp{sessionAt: now, lastEnd: now.Add(-time.Hour), lastCost: 160 * time.Second}, false, 0},
+		{"one cut soon after a SCAN", &catchUp{sessionAt: now, lastEnd: now.Add(-time.Second), lastCost: 160 * time.Second}, false, 0},
+		{"series", &catchUp{series: true, sessionAt: now.Add(-2 * time.Second)}, false, 3 * time.Second},
+		{"series, link holds", &catchUp{series: true, sessionAt: now.Add(-6 * time.Second)}, false, 0},
+		{"series, dear SCAN", &catchUp{series: true, sessionAt: now, lastEnd: now, lastCost: 20 * time.Second}, false, 40 * time.Second},
+		{"series, very dear SCAN", &catchUp{series: true, sessionAt: now, lastEnd: now, lastCost: 160 * time.Second}, false, 5 * time.Minute},
+		{"once in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Millisecond, again: true, wasted: 1}, false, 5 * time.Second},
+		{"three times in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Millisecond, again: true, wasted: 3}, false, 20 * time.Second},
+		{"always in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Minute, again: true, wasted: 50}, false, 5 * time.Minute},
+		{"asked again during a dear SCAN", &catchUp{sessionAt: now, lastEnd: now, lastCost: 20 * time.Second, again: true}, false, 40 * time.Second},
+		{"random wait", &catchUp{sessionAt: now, notBefore: now.Add(7 * time.Second)}, false, 7 * time.Second},
+		{"random wait in a series", &catchUp{series: true, sessionAt: now, notBefore: now.Add(time.Second)}, false, 5 * time.Second},
+		{"far, first SCAN", &catchUp{sessionAt: now}, true, 0},
+		{"far, one cut soon after a SCAN", &catchUp{sessionAt: now, lastStart: now.Add(-4 * time.Minute), lastEnd: now.Add(-time.Minute), lastCost: 3 * time.Minute}, true, 6 * time.Minute},
+		{"far, one cut long after a SCAN", &catchUp{sessionAt: now, lastStart: now.Add(-time.Hour), lastEnd: now.Add(-time.Hour)}, true, 0},
+		{"far, the link failed under the SCAN", &catchUp{sessionAt: now, lastStart: now, lastEnd: now, lastCost: time.Second, again: true, wasted: 1, resumes: true}, true, 5 * time.Second},
 	} {
-		if got := c.c.waitLocked(now); got != c.want {
+		if got := c.c.waitLocked(now, c.far); got != c.want {
 			t.Errorf("%s: %s, want %s", c.name, got, c.want)
 		}
 	}
@@ -767,7 +778,7 @@ func TestLateFolderIsReadABoundedNumberOfTimes(t *testing.T) {
 	rc.keyspaceRequeue.Store(&again)
 	rc.readFolderLater(10)
 	rc.readFolderLater(10)
-	for i := 0; i < len(armed) && i < 10; i++ {
+	for i := 0; i < len(armed) && i < 40; i++ {
 		armed[i]()
 	}
 	if read != lateFolderTries {

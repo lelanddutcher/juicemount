@@ -1,0 +1,751 @@
+package metadata
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// ---- a save that is not sent yet ----
+
+// The server's version of a file does not reach its row while a save of this
+// Mac waits for its upload, whoever reads the list: a SCAN, the folder reads of
+// a SCAN that was overtaken, or a plain folder event. When the save is over
+// without a change on the server, the row takes the server's version.
+func TestUnsentEditSurvivesEveryRead(t *testing.T) {
+	for _, by := range []string{"scan", "overtaken scan", "folder event"} {
+		t.Run(by, func(t *testing.T) {
+			l := newFeedLab(t)
+			l.tree.put(1, "other", feedChild{inode: 20, dir: true})
+			l.tree.put(10, "edited.mov", feedChild{inode: 16, size: 50})
+			var pending atomic.Bool
+			l.rc.SetSpoolGuard(func(p string) bool { return pending.Load() && p == "media/edited.mov" })
+			l.start()
+			l.sees("media/edited.mov", 50)
+			st := l.rc.store
+			pending.Store(true)
+			if err := st.SetSizeExact("media/edited.mov", 5555, time.Unix(1700000101, 0)); err != nil {
+				t.Fatal(err)
+			}
+			l.tree.put(10, "a.mov", feedChild{inode: 11, size: 300, mtime: 1700000060})
+			l.tree.put(10, "edited.mov", feedChild{inode: 16, size: 70, mtime: 1700000061})
+			if by == "overtaken scan" {
+				i := int64(0)
+				l.onScan(func(int32) {
+					i++
+					l.tree.put(20, "busy.mov", feedChild{inode: 22, size: i})
+					if err := l.rc.reconcileDir(20); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			before := l.scans.Load()
+			if by == "folder event" {
+				l.srv.event("d10")
+			} else {
+				l.srv.cut()
+				l.wait("the catch-up", func() bool { return l.scans.Load() > before && l.state() == keyspaceEnabled })
+			}
+			l.sees("media/a.mov", 300)
+			time.Sleep(10 * unsentSaveLook)
+			if e := st.LookupByPath("media/edited.mov"); e == nil || e.Size != 5555 || e.Mtime.Unix() != 1700000101 {
+				t.Fatalf("the edit that is not sent yet: %+v", e)
+			}
+			pending.Store(false) // given up, or sent to a file of another name: no event
+			l.sees("media/edited.mov", 70)
+		})
+	}
+}
+
+// ---- many folders on a volume in use ----
+
+// More folders differ than one SCAN reads, and somebody publishes a row during
+// every SCAN. The list converges, and no folder is read twice.
+func TestManyFoldersOnABusyVolumeConverge(t *testing.T) {
+	for _, stubborn := range []bool{false, true} { // folders that differ for every SCAN
+		t.Run(fmt.Sprintf("stubborn=%v", stubborn), func(t *testing.T) {
+			const folders = lateFolderMax + 50
+			l := newFeedLab(t)
+			l.tree.put(1, "other", feedChild{inode: 20, dir: true})
+			for i := range folders {
+				l.tree.put(1, fmt.Sprintf("p%03d", i), feedChild{inode: uint64(1000 + i), dir: true})
+				l.tree.put(uint64(1000+i), "clip.mov", feedChild{inode: uint64(5000 + i), size: 1})
+			}
+			var reads [folders]atomic.Int32
+			l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) {
+				if d >= 1000 && d < 1000+folders {
+					reads[d-1000].Add(1)
+				}
+				return l.tree.readDir(d)
+			}
+			l.start()
+			l.sees(fmt.Sprintf("p%03d/clip.mov", folders-1), 1)
+			i := int64(0)
+			l.onScan(func(int32) {
+				i++
+				l.tree.put(20, "busy.mov", feedChild{inode: 22, size: i})
+				if err := l.rc.reconcileDir(20); err != nil {
+					t.Error(err)
+				}
+			})
+			for i := range folders {
+				if stubborn { // a row in the SCAN that no folder read brings
+					l.tree.put(uint64(1000+i), "odd.mov", feedChild{inode: uint64(7000 + i), size: 2})
+				}
+				l.tree.put(uint64(1000+i), "clip.mov", feedChild{inode: uint64(5000 + i), size: 2, mtime: 1700000500})
+			}
+			if stubborn {
+				l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) {
+					if d >= 1000 && d < 1000+folders {
+						reads[d-1000].Add(1)
+					}
+					m, err := l.tree.readDir(d)
+					delete(m, "odd.mov")
+					return m, err
+				}
+			}
+			for i := range reads {
+				reads[i].Store(0)
+			}
+			before := l.scans.Load()
+			l.srv.cut()
+			l.wait("trusted again", func() bool { return l.scans.Load() > before && l.state() == keyspaceEnabled })
+			if n := l.scans.Load() - before; n != 2 {
+				t.Errorf("%d SCANs, want 2", n)
+			}
+			for i := range folders {
+				if e := l.rc.store.LookupByPath(fmt.Sprintf("p%03d/clip.mov", i)); e == nil || e.Size != 2 {
+					t.Fatalf("p%03d is not right: %+v", i, e)
+				}
+				if n := reads[i].Load(); n != 1 {
+					t.Fatalf("p%03d was read %d times", i, n)
+				}
+			}
+		})
+	}
+}
+
+// ---- one pace for all SCANs ----
+
+// A SCAN that waited for its turn is dropped when the one before it made the
+// list whole; not when the feed is still untrusted.
+func TestNoSecondScanAfterTheListIsWhole(t *testing.T) {
+	for _, trusted := range []bool{true, false} {
+		l := newFeedLab(t)
+		l.start()
+		first := l.scans.Load() + 1
+		release, entered := make(chan struct{}), make(chan struct{})
+		l.onScan(func(n int32) {
+			if n == first {
+				close(entered)
+				<-release
+			}
+		})
+		one, two := make(chan error, 1), make(chan error, 1)
+		go func() { one <- l.rc.SyncOnce() }()
+		<-entered
+		if !trusted {
+			if err := l.rc.recordBaselineDebt(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		go func() { two <- l.rc.syncUnlessDone() }()
+		time.Sleep(100 * time.Millisecond) // it queues
+		close(release)
+		<-one
+		if err := <-two; err != nil {
+			t.Fatal(err)
+		}
+		want := first
+		if !trusted {
+			want++
+		}
+		if n := l.scans.Load(); n != want {
+			t.Errorf("trusted=%v: SCAN number %d ran, want %d", trusted, n, want)
+		}
+	}
+}
+
+// While a catch-up waits, neither the periodic SCAN nor a network change scans
+// beside it.
+func TestOnlyTheCatchUpScansWhileItWaits(t *testing.T) {
+	t.Setenv("JM_RECONCILE_BACKSTOP_SEC", "1")
+	l := newFeedLab(t)
+	l.start()
+	catchUpSpread = func(bool) time.Duration { return 3 * time.Second }
+	l.srv.cut()
+	l.wait("the catch-up waits", l.rc.catchUpPending)
+	before := l.scans.Load()
+	for range 5 {
+		l.rc.qualifiedFollowUp.Store(true)
+		l.rc.TriggerSync()
+		time.Sleep(400 * time.Millisecond)
+	}
+	if n := l.scans.Load() - before; n != 0 || !l.rc.catchUpPending() {
+		t.Errorf("%d SCANs beside the one that waits", n)
+	}
+	l.wait("the catch-up", func() bool { return l.state() == keyspaceEnabled })
+}
+
+// The server is back before the feed is: the next session asks for the SCAN,
+// so the network change starts none.
+func TestNetworkChangeLeavesTheScanToTheNextSession(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	l.srv.set(func(s *feedServer) { s.mute = true })
+	l.wait("the feed is given up", func() bool { return l.state() == keyspaceDegraded })
+	before := l.scans.Load()
+	l.rc.TriggerSync()
+	time.Sleep(300 * time.Millisecond)
+	if n := l.scans.Load() - before; n != 0 {
+		t.Errorf("%d SCANs before the feed is back", n)
+	}
+	l.srv.set(func(s *feedServer) { s.mute = false })
+	l.wait("trusted again", func() bool { return l.state() == keyspaceEnabled })
+	if n := l.scans.Load() - before; n != 1 {
+		t.Errorf("%d SCANs, want 1", n)
+	}
+}
+
+// Every gap but no first session has the random wait, and it stays in its
+// limits.
+func TestCatchUpsOfATeamAreSpread(t *testing.T) {
+	settleNetprofileLAN(t)
+	for far, limit := range map[bool]time.Duration{false: 10 * time.Second, true: time.Minute} {
+		var all []time.Duration
+		for range 2001 {
+			all = append(all, catchUpSpread(far))
+		}
+		slices.Sort(all)
+		if all[0] < 0 || all[0] > limit/10 || all[2000] > limit || all[2000] < limit*9/10 ||
+			all[1000] < limit*4/10 || all[1000] > limit*6/10 {
+			t.Errorf("far=%v: from %s, median %s, to %s", far, all[0], all[1000], all[2000])
+		}
+	}
+	old := catchUpSpread
+	defer func() { catchUpSpread = old }()
+	catchUpSpread = func(bool) time.Duration { return time.Hour }
+	rc := &RedisClient{stopCh: make(chan struct{})}
+	rc.catchUp.running = true // nothing scans here
+	rc.requestCatchUp("test")
+	if !rc.catchUp.notBefore.IsZero() {
+		t.Error("the first session waits")
+	}
+	rc.catchUp.wanted = false
+	rc.promoteToScan("test")
+	at := rc.catchUp.notBefore
+	if wait := time.Until(at); wait < 59*time.Minute {
+		t.Errorf("a burst waits %s", wait)
+	}
+	rc.requestCatchUp("test")
+	if !rc.catchUp.notBefore.Equal(at) {
+		t.Error("a second request moves the SCAN that waits")
+	}
+	if rc.catchUp.series {
+		t.Error("one burst is a series")
+	}
+	rc.catchUp.resumes = true
+	rc.promoteToScan("test")
+	if !rc.catchUp.series {
+		t.Error("two bursts in a row are no series")
+	}
+	if rc.catchUp.resumes {
+		t.Error("a SCAN from before a gap goes on after it")
+	}
+}
+
+// A SCAN that a new cut ends was in vain, also when no session is open at that
+// moment; one that made the list whole was not.
+func TestScanThatACutEndsIsInVain(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	wasted := func() int {
+		l.rc.catchUp.mu.Lock()
+		defer l.rc.catchUp.mu.Unlock()
+		return l.rc.catchUp.wasted
+	}
+	first := l.scans.Load() + 1
+	l.onScan(func(n int32) {
+		if n == first {
+			l.srv.cut()
+			for l.rc.sessionOpenForTest() {
+				time.Sleep(time.Millisecond)
+			}
+		}
+	})
+	l.srv.cut()
+	l.wait("the SCAN that the second cut ends", func() bool { return wasted() == 1 })
+	l.wait("trusted again", func() bool { return l.state() == keyspaceEnabled })
+	l.wait("the count starts again", func() bool { return wasted() == 0 })
+	if n := l.scans.Load(); n != first+1 {
+		t.Errorf("%d SCANs, want 2", n-first+1)
+	}
+}
+
+func (rc *RedisClient) sessionOpenForTest() bool {
+	rc.lifecycleMu.Lock()
+	defer rc.lifecycleMu.Unlock()
+	return rc.sessionActive
+}
+
+// What an hour of trouble costs. The catch-up, the periodic SCAN and the
+// session bookkeeping are the real ones; time is simulated. One SCAN is that of
+// 300,000 files: 1,212 requests, 4.8 s near and 194 s on a far link.
+func TestAnHourOfTroubleHasABoundedCost(t *testing.T) {
+	const batches = 1212
+	for _, c := range []struct {
+		name    string
+		far     bool
+		every   time.Duration // 0: once
+		burst   bool
+		maxRead float64 // whole SCANs' worth of requests
+		trusted bool    // at the end of the hour
+	}{
+		{"one cut, near", false, 0, false, 1, true},
+		{"one cut, far", true, 0, false, 1, true},
+		{"a cut a minute, near", false, time.Minute, false, 60, true},
+		{"a cut a minute, far", true, time.Minute, false, 2.5, false},
+		{"a cut every 10 s, near", false, 10 * time.Second, false, 60, false},
+		{"a cut every 10 s, far", true, 10 * time.Second, false, 1, false},
+		{"a burst a minute, near", false, time.Minute, true, 60, true},
+		{"a burst a minute, far", true, time.Minute, true, 2.5, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			settleNetprofileLAN(t)
+			batch := 4 * time.Millisecond
+			if c.far {
+				t.Setenv("JM_WAN_MODE", "1")
+				batch = 160 * time.Millisecond
+			}
+			synctest.Test(t, func(t *testing.T) {
+				store := openTestStore(t)
+				rc := &RedisClient{store: store, stopCh: make(chan struct{}), syncNowCh: make(chan struct{}, 1), backstopChangedCh: make(chan struct{}, 1)}
+				var read, whole atomic.Int64
+				rc.testScanBatch = func(_ context.Context, cursor, _ string) ([]string, error) {
+					time.Sleep(batch)
+					read.Add(1)
+					n, _ := strconv.Atoi(cursor)
+					if n++; n == batches {
+						whole.Add(1)
+						return []string{"0"}, nil
+					}
+					return []string{strconv.Itoa(n)}, nil
+				}
+				rc.lastSyncDuration = batches * batch
+				rc.setEngagement(keyspaceEnabled)
+				open := func() uint64 {
+					s, err := rc.openPushSession()
+					if err != nil {
+						t.Fatal(err)
+					}
+					rc.noteFeedSession(time.Now())
+					return s
+				}
+				session := open()
+				rc.background.Add(1)
+				go func() { defer rc.background.Done(); rc.reconcileLoop() }()
+				trouble := func() {
+					if c.burst {
+						rc.promoteToScan("a burst")
+						return
+					}
+					rc.closePushSession(session, false)
+					rc.setEngagement(keyspaceDegraded)
+					rc.noteFeedGap(time.Now())
+					time.Sleep(feedRetryPause)
+					session = open()
+					rc.requestCatchUp("new session")
+				}
+				start := time.Now()
+				for trouble(); c.every > 0 && time.Since(start) < time.Hour-c.every; trouble() {
+					time.Sleep(c.every - time.Since(start)%c.every)
+				}
+				time.Sleep(time.Hour - time.Since(start))
+				scans := float64(read.Load()) / batches
+				trusted := keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled
+				t.Logf("COST %-24s %5.1f SCANs of requests, %2d whole, %3.0f %% of the time, trusted %v",
+					c.name, scans, whole.Load(), 100*float64(read.Load())*batch.Seconds()/3600, trusted)
+				if scans > c.maxRead {
+					t.Errorf("%.1f SCANs in the hour, want at most %.1f", scans, c.maxRead)
+				}
+				if c.trusted && whole.Load() == 0 {
+					t.Error("no SCAN ended")
+				}
+				time.Sleep(20 * time.Minute) // and then the trouble is over
+				if keyspaceEngagement(rc.engaged.Load()) != keyspaceEnabled {
+					t.Error("not trusted 20 minutes after the last one")
+				}
+				close(rc.stopCh)
+				rc.background.Wait()
+				if err := store.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+}
+
+// ---- what a person looks at ----
+
+func TestListedFoldersKeepsTheLatest(t *testing.T) {
+	var l listedFolders
+	now := time.Unix(1700000000, 0)
+	for i := range listedMax + 5 {
+		l.note(fmt.Sprintf("f%02d", i), now.Add(time.Duration(i)*time.Second))
+	}
+	l.note("f10", now.Add(time.Minute))
+	got := l.since(now)
+	if len(got) != listedMax || got[0] != "f10" || got[1] != "f24" || slices.Contains(got, "f04") || !slices.Contains(got, "f05") {
+		t.Errorf("%v", got)
+	}
+	if got := l.since(now.Add(30 * time.Second)); len(got) != 1 {
+		t.Errorf("lately: %v", got)
+	}
+}
+
+// The folder that somebody listed lately is right long before the SCAN runs,
+// after a cut and after a dropped burst; and not more than once a minute.
+func TestListedFolderDoesNotWaitForTheScan(t *testing.T) {
+	for _, by := range []string{"cut", "burst"} {
+		t.Run(by, func(t *testing.T) {
+			l := newFeedLab(t)
+			l.tree.put(1, "other", feedChild{inode: 20, dir: true})
+			l.start()
+			if _, err := l.rc.store.ListChildrenForReadDir("media"); err != nil {
+				t.Fatal(err)
+			}
+			catchUpSpread = func(bool) time.Duration { return time.Hour }
+			before := l.scans.Load()
+			l.tree.put(10, "new.mov", feedChild{inode: 12, size: 7})
+			l.tree.put(20, "unseen.mov", feedChild{inode: 23, size: 7})
+			if by == "cut" {
+				l.srv.cut()
+			} else {
+				l.rc.promoteToScan("test")
+			}
+			l.sees("media/new.mov", 7)
+			if l.scans.Load() != before || l.state() != keyspaceDegraded || l.rc.store.LookupByPath("other/unseen.mov") != nil {
+				t.Errorf("scans %d, state %s", l.scans.Load()-before, l.state())
+			}
+			l.tree.put(10, "newer.mov", feedChild{inode: 14, size: 7})
+			l.rc.readListedFolders()
+			time.Sleep(time.Second)
+			if l.rc.store.LookupByPath("media/newer.mov") != nil {
+				t.Error("read twice in a minute")
+			}
+		})
+	}
+}
+
+// ---- readFeed ----
+
+// A process that stood still finds the server's messages in the socket. That
+// is no cut. A child process reads the feed here, and is stopped for longer
+// than the silence limit.
+func TestProcessThatStoodStillKeepsItsFeed(t *testing.T) {
+	const limit = 2 * time.Second
+	if addr := os.Getenv("JM_TEST_FEED_CHILD"); addr != "" {
+		testFeedSilence, testFeedPing = limit, 300*time.Millisecond
+		ctx := context.Background()
+		rdb := redis.NewClient(&redis.Options{Addr: addr})
+		sub := rdb.PSubscribe(ctx, "__keyspace@0__:d*")
+		if _, err := sub.ReceiveTimeout(ctx, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Println("CHILD open")
+		err := readFeed(ctx, sub, 0, func(m *redis.Message) bool {
+			fmt.Println("CHILD event")
+			return !strings.HasSuffix(m.Channel, "d2")
+		})
+		fmt.Println("CHILD end", err)
+		return
+	}
+	s := newFeedServer(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "JM_TEST_FEED_CHILD="+s.ln.Addr().String())
+	var out lockedBuffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	wait := func(what string) {
+		t.Helper()
+		for end := time.Now().Add(20 * time.Second); !strings.Contains(out.String(), what); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("no %q from the child: %s", what, out.String())
+			}
+		}
+	}
+	wait("CHILD open")
+	if err := cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	s.event("d1")
+	time.Sleep(limit + time.Second)
+	if err := cmd.Process.Signal(syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	wait("CHILD event")
+	s.event("d2")
+	wait("CHILD end")
+	if !strings.Contains(out.String(), "CHILD end <nil>") {
+		t.Errorf("the feed ended: %s", out.String())
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// Stopping ends a read that waits, long before the silence limit.
+func TestStopEndsAFeedReadThatWaits(t *testing.T) {
+	s := newFeedServer(t)
+	old := testFeedSilence
+	testFeedSilence = time.Minute
+	defer func() { testFeedSilence = old }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rdb := redis.NewClient(&redis.Options{Addr: s.ln.Addr().String()})
+	defer rdb.Close()
+	sub := rdb.PSubscribe(ctx, "__keyspace@0__:d*")
+	if _, err := sub.ReceiveTimeout(ctx, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- readFeed(ctx, sub, 0, func(*redis.Message) bool { return true }) }()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the read goes on")
+	}
+}
+
+func TestFarLinkHasTheLongerSilenceLimit(t *testing.T) {
+	settleNetprofileLAN(t)
+	old := testFeedSilence
+	testFeedSilence = 0
+	defer func() { testFeedSilence = old }()
+	if got := feedSilenceLimit(); got != 8*time.Second {
+		t.Errorf("near: %s", got)
+	}
+	t.Setenv("JM_WAN_MODE", "1")
+	if got := feedSilenceLimit(); got != 30*time.Second {
+		t.Errorf("far: %s", got)
+	}
+}
+
+// ---- when the feed may be trusted ----
+
+// A folder with attributes that could not be read yet waits for a retry. The
+// feed is not trusted until then.
+func TestNoTrustWhileAttributesWaitForARetry(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	l.rc.setEngagement(keyspaceDegraded)
+	l.rc.attrRetryMu.Lock()
+	l.rc.attrRetries = map[uint64]*attrRetryState{10: {}}
+	l.rc.attrRetryMu.Unlock()
+	inRedis := map[string]struct{}{"media": {}, "media/a.mov": {}}
+	if err := l.rc.settleByFolders(l.rc.scanToken(), nil, inRedis); !errors.Is(err, errScanOutdated) || l.state() == keyspaceEnabled {
+		t.Errorf("with a retry open: %v, %s", err, l.state())
+	}
+	l.rc.attrRetryMu.Lock()
+	l.rc.attrRetries = nil
+	l.rc.attrRetryMu.Unlock()
+	if err := l.rc.settleByFolders(l.rc.scanToken(), nil, inRedis); err != nil || l.state() != keyspaceEnabled {
+		t.Errorf("without: %v, %s", err, l.state())
+	}
+}
+
+// An overtaken SCAN that could not read every file's attributes does not know
+// which folders differ, so it certifies nothing.
+func TestOvertakenScanWithUnreadAttributesCertifiesNothing(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	l.rc.setEngagement(keyspaceDegraded)
+	l.rc.testScanBatch = func(context.Context, string, string) ([]string, error) {
+		rows := append(l.tree.rows(), "v2:1:0:0:0:0:99:10:unread.mov")
+		return rows, l.rc.store.Insert(MakeEntry("own.mov", false, 1, time.Unix(1700000000, 0), 21))
+	}
+	if err := l.rc.SyncOnce(); !errors.Is(err, errIncompleteInodeAttrs) {
+		t.Errorf("%v, want errIncompleteInodeAttrs", err)
+	}
+	if l.state() == keyspaceEnabled {
+		t.Error("trusted")
+	}
+}
+
+// ---- which folders an overtaken SCAN reads ----
+
+func TestFoldersThatDoNotDiffer(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	st := l.rc.store
+	for _, e := range []*Entry{
+		MakeEntry("lost", true, 0, time.Unix(1700000000, 0), 40),
+		MakeEntry("lost/sub", true, 0, time.Unix(1700000000, 0), 41),
+		MakeEntry("lost/sub/f.mov", false, 1, time.Unix(1700000000, 0), 42),
+		MakeEntry("media/._a.mov", false, 1, time.Unix(1700000000, 0), 43),
+	} {
+		if err := st.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := st.AllPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inRedis := map[string]struct{}{"media": {}, "media/a.mov": {}}
+	got := l.rc.foldersOfAbsentRows(rows, inRedis, nil)
+	if _, top := got["."]; !top || len(got) != 1 {
+		t.Errorf("a lost tree and a \"._\" file: folders %v, want only the one above the tree", got)
+	}
+	// A folder whose own date moved.
+	var reads atomic.Int32
+	l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) { reads.Add(1); return l.tree.readDir(d) }
+	for p := range rows {
+		inRedis[p] = struct{}{}
+	}
+	before := l.rc.LastSyncTime()
+	moved := MakeEntry("media", true, 0, time.Unix(1700009999, 0), 10)
+	if err := l.rc.settleByFolders(l.rc.scanToken(), []*Entry{moved}, inRedis); err != nil || reads.Load() != 0 {
+		t.Errorf("a folder's own date: %d folder reads, %v", reads.Load(), err)
+	}
+	if !l.rc.LastSyncTime().After(before) {
+		t.Error("the time of the last SCAN did not move")
+	}
+}
+
+// ---- deletions that had to wait ----
+
+// The last try waits longer; a folder that nobody asked for in half an hour
+// has all its tries again.
+func TestLateFolderTries(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
+	var fire func()
+	rc.lateFolders.after = func(_ time.Duration, f func()) { fire = f }
+	read := 0
+	again := requeueFunc(func(uint64) { read++ })
+	rc.keyspaceRequeue.Store(&again)
+	for try, rounds := range []int{1, 1, lateFolderRounds} {
+		rc.readFolderLater(10)
+		for i := range rounds {
+			if read != try {
+				t.Fatalf("try %d: read after %d delays", try+1, i)
+			}
+			f := fire
+			fire = nil
+			f()
+		}
+		if read != try+1 {
+			t.Fatalf("try %d: not read after %d delays", try+1, rounds)
+		}
+	}
+	rc.readFolderLater(10)
+	if fire != nil {
+		t.Error("a fourth try")
+	}
+	old := rc.lateFolders.tries[10]
+	old.at = time.Now().Add(-lateFolderForget - time.Second)
+	rc.lateFolders.tries[10] = old
+	rc.readFolderLater(10)
+	if fire == nil {
+		t.Fatal("the tries never start again")
+	}
+	fire()
+	if read != len([]int{1, 1, 1})+1 {
+		t.Errorf("read %d times", read)
+	}
+}
+
+func TestManyLateFoldersGetOneScan(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
+	rc.lateFolders.after = func(time.Duration, func()) {}
+	rc.catchUp.running = true // nothing scans here
+	read := 0
+	again := requeueFunc(func(uint64) { read++ })
+	rc.keyspaceRequeue.Store(&again)
+	for i := range lateFolderMax + 1 {
+		rc.readFolderLater(uint64(100 + i))
+	}
+	rc.readLateFolders()
+	if read != 0 || !rc.catchUp.wanted {
+		t.Errorf("%d single reads, a SCAN wanted: %v", read, rc.catchUp.wanted)
+	}
+}
+
+// ---- sessions ----
+
+// Without a session a SCAN can certify nothing, so none runs.
+func TestNoCatchUpWithoutASession(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{})}
+	scans := 0
+	rc.testScanBatch = func(context.Context, string, string) ([]string, error) { scans++; return []string{"0"}, nil }
+	rc.requestCatchUp("test")
+	rc.background.Wait()
+	if scans != 0 || rc.catchUpPending() {
+		t.Errorf("%d SCANs, pending %v", scans, rc.catchUpPending())
+	}
+}
+
+// The first subscription of the event channel missed nothing.
+func TestFirstEventChannelAsksForNoScan(t *testing.T) {
+	l := newFeedLab(t)
+	l.rc.noAttrFeed.Store(true)
+	before := l.rc.scanToken().debt
+	done := make(chan struct{})
+	go func() { defer close(done); l.rc.runSubscribe() }()
+	<-l.rc.subscribeReady
+	time.Sleep(100 * time.Millisecond)
+	if l.rc.scanToken().debt != before || l.rc.catchUpPending() {
+		t.Error("the first subscription counts as a gap")
+	}
+	l.srv.cut()
+	<-done
+}
+
+// A server that is not the right one any more counts as an outage, although it
+// answers.
+func TestUnqualifiedServerCountsAsAnOutage(t *testing.T) {
+	l := newFeedLab(t)
+	l.rc.SetBackendQualified(true)
+	l.start()
+	if !l.rc.Connected() {
+		t.Fatal("not connected")
+	}
+	l.rc.SetBackendQualified(false)
+	l.wait("the outage is noted", func() bool { return !l.rc.Connected() })
+}

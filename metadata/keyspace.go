@@ -887,6 +887,7 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 		// (where it takes minutes): this function has to see the feed's end
 		// while it runs. The mirror as it is serves in the meantime.
 		rc.requestCatchUp("new session")
+		rc.readListedFolders()
 	}
 
 	// Block until the pump exits (subscription dropped or stop fired).
@@ -1510,6 +1511,7 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 	}
 
 	toUpsert, newDirs = buildReconcileChildEntries(children, attrByInode, rc.store.LookupByPath)
+	toUpsert = rc.leaveUnsentSaves(toUpsert)
 	for _, e := range toUpsert {
 		// The Mac's own bytes keep their true mtime here too (#100 review b
 		// M1: a folder read can publish the Mac's own save first).

@@ -266,6 +266,7 @@ type Store struct {
 	// overlays this timestamp on FileInfo without changing canonical SQLite
 	// metadata or adding a write to the cellular hot path. Guarded by mu.
 	dirVisibilityMtime map[string]time.Time
+	listed             listedFolders // the folders listed last (feed_gap.go)
 	maxCacheSize       int
 	pinChecker         PinChecker // optional (QA-30); see PinChecker docstring
 
