@@ -815,20 +815,16 @@ func (s *SpoolStore) MoveHeldRows(oldPath, newPath string) (int64, error) {
 
 // Called with writeMu. A terminal save owns its pathname until an explicit
 // recovery decision; checking here closes the RAM-check/SQL-mutation race. A
-// held save does not block the folders above it: its bytes are in the spool
-// folder, and its row follows a rename (MoveHeldRows) or stays in the list.
+// held save blocks nothing: no upload can use it, its bytes are in the spool
+// folder, and the name shows the server's file (nfs/held_names.go). Its row
+// follows a renamed folder (MoveHeldRows) and otherwise stays in the list.
 func (s *SpoolStore) refuseLatestFailedUnder(path string, subtree bool) error {
 	prefix := path + "/"
 	var blocked bool
 	query := `SELECT EXISTS(SELECT 1 FROM spool_entries f WHERE f.drain_state='failed' AND f.retired_by=0
-	 AND f.nfs_path=? AND f.id=(SELECT MAX(x.id) FROM spool_entries x WHERE x.nfs_path=f.nfs_path AND x.retired_by=0))`
-	args := []any{path}
-	if subtree {
-		query = `SELECT EXISTS(SELECT 1 FROM spool_entries f WHERE f.drain_state='failed' AND f.retired_by=0
-	 AND (f.nfs_path=? OR (substr(f.nfs_path,1,?)=? AND f.qualification_hold=''))
+	 AND f.qualification_hold='' AND (f.nfs_path=? OR (? AND substr(f.nfs_path,1,?)=?))
 	 AND f.id=(SELECT MAX(x.id) FROM spool_entries x WHERE x.nfs_path=f.nfs_path AND x.retired_by=0))`
-		args = []any{path, utf8.RuneCountInString(prefix), prefix}
-	}
+	args := []any{path, subtree, utf8.RuneCountInString(prefix), prefix}
 	if err := s.db.QueryRow(query, args...).Scan(&blocked); err != nil {
 		return err
 	}

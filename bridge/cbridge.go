@@ -7776,6 +7776,12 @@ func handleActivityHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
+func spoolRecoverError(w http.ResponseWriter, code int, err error) {
+	w.WriteHeader(code)
+	data, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+	w.Write(data)
+}
+
 // handleSpoolRecoverHTTP is the operator-facing recovery action behind the
 // LB-5 stuck-spool UI affordance. Mutations require POST with X-JM-Control.
 //
@@ -7783,6 +7789,17 @@ func handleActivityHTTP(w http.ResponseWriter, r *http.Request) {
 //	    ResetForRetry every `failed` row whose spool file still exists on
 //	    disk (state→ready, fresh attempt budget) and wake the drainer.
 //	    Rows with no surviving data are skipped — never deletes user bytes.
+//
+//	POST /spool-recover?action=save-kept
+//	    Move every save that cannot be uploaded to a folder in the user's home
+//	    (SpoolStore.TakeOutKept) and end its entry. It never deletes a save.
+//
+//	GET /spool-recover?action=clear-failed
+//	    List the failed saves with their true sizes. Changes nothing.
+//
+//	POST /spool-recover?action=clear-failed&confirm=true&list_id=ID
+//	    DELETE the listed saves. ID is the list_id of the GET; with any other
+//	    list nothing is deleted and the answer is 409.
 //
 //	POST /spool-recover?action=clear-stalled
 //	    Force-finalize stalled `writing` entries NOW via the Phase-1
@@ -7793,7 +7810,8 @@ func handleActivityHTTP(w http.ResponseWriter, r *http.Request) {
 //
 //	200 {"ok":true,"action":"retry-failed","recovered":N}
 //	400 {"ok":false,"error":"…"}   — missing/unknown action
-//	500 {"ok":false,"error":"…"}   — SQL failure during retry
+//	409 {"ok":false,"error":"…"}   — the list changed, or save-kept runs already
+//	500 {"ok":false,"error":"…"}   — SQL or file failure
 //	503 {"ok":false,"error":"…"}   — spool not enabled / not wired
 func handleSpoolRecoverHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("action") == "clear-failed" && r.URL.Query().Get("confirm") != "true" {
@@ -7822,50 +7840,82 @@ func handleSpoolRecoverHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `{"ok":false,"error":%q}`, err.Error())
 			return
 		}
-		jmlog.Info("spool-recover: retry-failed", "requeued", n)
-		fmt.Fprintf(w, `{"ok":true,"action":"retry-failed","recovered":%d}`, n)
+		saves, err := spool.FailedSaves()
+		if err != nil {
+			spoolRecoverError(w, http.StatusInternalServerError, err)
+			return
+		}
+		kept := 0
+		for _, f := range saves {
+			if f.Kind == jmnfs.FailedKept {
+				kept++
+			}
+		}
+		jmlog.Info("spool-recover: retry-failed", "requeued", n, "cannot_upload", kept)
+		fmt.Fprintf(w, `{"ok":true,"action":"retry-failed","recovered":%d,"cannot_upload":%d}`, n, kept)
+	case "save-kept":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			spoolRecoverError(w, http.StatusInternalServerError, err)
+			return
+		}
+		globalMu.Lock()
+		volume := globalVolumeName
+		if globalWantMountPoint != "" { // the name of the folder in /Volumes
+			volume = filepath.Base(globalWantMountPoint)
+		}
+		globalMu.Unlock()
+		// On another disk this copies, which can take long. It goes on when the
+		// caller stops waiting.
+		res, err := spool.TakeOutKept(home, volume, time.Now())
+		if err != nil {
+			code := http.StatusInternalServerError
+			if errors.Is(err, jmnfs.ErrTakeoutRuns) {
+				code = http.StatusConflict
+			}
+			spoolRecoverError(w, code, err)
+			return
+		}
+		jmlog.Info("spool-recover: save-kept", "saved", len(res.Saved), "left", len(res.Left), "folder", res.Folder)
+		data, _ := json.Marshal(struct {
+			OK     bool   `json:"ok"`
+			Action string `json:"action"`
+			jmnfs.KeptResult
+		}{true, "save-kept", res})
+		w.Write(data)
 	case "clear-stalled":
 		n := spool.RecoverStalled()
 		jmlog.Info("spool-recover: clear-stalled", "finalized", n)
 		fmt.Fprintf(w, `{"ok":true,"action":"clear-stalled","recovered":%d}`, n)
 	case "clear-failed":
-		// DESTRUCTIVE: discards the un-drained local bytes of permanently-failed
-		// rows. Two-phase for safety: without &confirm=true it returns a PREVIEW
-		// (no mutation) so the UI can warn before the user commits; with
-		// &confirm=true it deletes the spool files + rows. See ClearFailed.
-		confirm := r.URL.Query().Get("confirm") == "true"
-		items, cleared, bytes, err := spool.ClearFailed(confirm)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprintf(w, `{"ok":false,"error":%q}`, err.Error())
+		// DESTRUCTIVE with confirm=true. Without it, only the list (FailedSaves).
+		if r.URL.Query().Get("confirm") == "true" {
+			deleted, bytes, err := spool.DiscardFailed(r.URL.Query().Get("list_id"))
+			if errors.Is(err, jmnfs.ErrFailedListChanged) {
+				spoolRecoverError(w, http.StatusConflict, err)
+				return
+			} else if err != nil {
+				spoolRecoverError(w, http.StatusInternalServerError, err)
+				return
+			}
+			jmlog.Warn("spool-recover: clear-failed confirmed", "cleared", deleted, "bytes", bytes)
+			fmt.Fprintf(w, `{"ok":true,"action":"clear-failed","preview":false,"cleared":%d,"freed_bytes":%d}`, deleted, bytes)
 			return
 		}
-		var totalBytes int64
-		for _, it := range items {
-			totalBytes += it.Size
+		saves, err := spool.FailedSaves()
+		if err != nil {
+			spoolRecoverError(w, http.StatusInternalServerError, err)
+			return
 		}
-		resp := map[string]any{
-			"ok":     true,
-			"action": "clear-failed",
-		}
-		if !confirm {
-			resp["preview"] = true
-			resp["would_clear"] = len(items)
-			resp["would_free_bytes"] = totalBytes
-			resp["items"] = items
-			resp["note"] = "no changes made — these files never reached the backend; re-call with &confirm=true to discard them"
-			jmlog.Info("spool-recover: clear-failed PREVIEW", "would_clear", len(items), "bytes", totalBytes)
-		} else {
-			resp["preview"] = false
-			resp["cleared"] = cleared
-			resp["freed_bytes"] = bytes
-			jmlog.Warn("spool-recover: clear-failed CONFIRMED — discarded un-drained files", "cleared", cleared, "bytes", bytes)
-		}
-		data, _ := json.Marshal(resp)
+		data, _ := json.Marshal(map[string]any{
+			"ok": true, "action": "clear-failed", "preview": true,
+			"list_id": jmnfs.FailedListID(saves), "items": saves,
+			"note": "nothing was changed; items of the kinds retry and kept are the only copy of a save",
+		})
 		w.Write(data)
 	default:
 		w.WriteHeader(http.StatusBadRequest)
-		msg := fmt.Sprintf("unknown action %q (want retry-failed | clear-stalled | clear-failed)", action)
+		msg := fmt.Sprintf("unknown action %q (want retry-failed | save-kept | clear-stalled | clear-failed)", action)
 		fmt.Fprintf(w, `{"ok":false,"error":%q}`, msg)
 	}
 }

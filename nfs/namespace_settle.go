@@ -248,7 +248,7 @@ func (h *JuiceMountHandler) waitsHere(name string) bool {
 	if _, ok := spool.pendingDir(name); ok || spool.HasPending(name) {
 		return true
 	}
-	if row, err := spool.Meta().LookupUndrainedByPath(name); err == nil && row != nil && row.RetiredBy == 0 {
+	if row, err := spool.Meta().LookupUndrainedByPath(name); err == nil && row != nil && row.RetiredBy == 0 && row.QualificationHold == "" {
 		return true // a save without an open entry, also one whose upload failed
 	}
 	target, err := spool.Meta().GetPendingSymlink(name)

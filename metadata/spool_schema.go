@@ -133,6 +133,18 @@ CREATE TABLE IF NOT EXISTS set_aside_files (
     reason      TEXT NOT NULL,
     created_at  INTEGER NOT NULL
 );
+-- Moves of local copies to a folder of the user (spool_takeout.go).
+CREATE TABLE IF NOT EXISTS spool_takeouts (
+    source      TEXT PRIMARY KEY,
+    dest        TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    spool_id    INTEGER NOT NULL
+);
+-- Folders of the volume in which uploads made stages (drain_stage_dirs.go).
+CREATE TABLE IF NOT EXISTS drain_stage_dirs (
+    dir         TEXT PRIMARY KEY,
+    noted_ns    INTEGER NOT NULL
+);
 -- Additive, opt-in operation custody. A legacy spool row has no custody row
 -- and must never be inferred to own a stage or a public destination.
 CREATE TABLE IF NOT EXISTS spool_custody (

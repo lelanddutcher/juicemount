@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -373,10 +372,12 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 			// recently (error feedback). Ancient failures with no data
 			// are history, not UI rows. The os.Stat per failed row is
 			// fine here — cold control-plane path, capped row count.
-			fileExists := false
-			if r.SpoolFile != "" {
-				_, statErr := os.Lstat(r.SpoolFile)
-				fileExists = statErr == nil
+			// A row that was set aside has no size of its own, so the
+			// size shown is that of the local copy.
+			_, copyInfo := spool.localCopy(r)
+			fileExists := copyInfo != nil
+			if fileExists {
+				v.Size = copyInfo.Size()
 			}
 			if fileExists || now.Sub(r.UpdatedAt) <= SpoolStatusFailedRetention {
 				if isDeclinedReason(r.LastError) {

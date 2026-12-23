@@ -132,8 +132,8 @@ func (s *SpoolStore) sealForTest(t *testing.T, jfs *juiceFS, root string, bodies
 	if n, err := s.RetryFailed(); err != nil || n != 0 {
 		t.Fatalf("a retry took %d unread saves, %v", n, err)
 	}
-	if items, n, _, err := s.ClearFailed(true); err != nil || n != 0 || len(items) != 0 {
-		t.Fatalf("discard took %d unread saves (%v), %v", n, items, err)
+	if n, err := discardAll(s); err != nil || n != 0 {
+		t.Fatalf("discard took %d unread saves, %v", n, err)
 	}
 	if ready, err := s.meta.ListReady(100); err != nil || len(ready) != 0 {
 		t.Fatalf("%d unread saves are in the upload queue, %v", len(ready), err)

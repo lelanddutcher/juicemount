@@ -101,7 +101,7 @@ func TestConflictSaveLocalViewSurvivesRemoteReconcile(t *testing.T) {
 	if info, err := jfs.Stat("edit.prproj"); err != nil || info.Size() != int64(len(saved)) {
 		t.Fatalf("post-reconcile stat: %v %v", info, err)
 	}
-	if _, cleared, _, err := spool.ClearFailed(true); err != nil || cleared != 1 {
+	if cleared, err := discardAll(spool); err != nil || cleared != 1 {
 		t.Fatalf("clear: %d %v", cleared, err)
 	}
 	if n, err := held.ReadAt(make([]byte, 16), 0); n != 0 || err != syscall.EIO {

@@ -526,7 +526,7 @@ func TestConflictCopyLeavesNoSizeUnderTheName(t *testing.T) {
 	if err := jfs.handler.store.Insert(metadata.MakeEntry("edit.prproj", false, int64(len(theirs)), time.Now(), 987654)); err != nil {
 		t.Fatal(err)
 	}
-	if _, cleared, _, err := spool.ClearFailed(true); err != nil || cleared != 1 {
+	if cleared, err := discardAll(spool); err != nil || cleared != 1 {
 		t.Fatalf("clear: %d %v", cleared, err)
 	}
 	info, err := jfs.Stat("edit.prproj")
