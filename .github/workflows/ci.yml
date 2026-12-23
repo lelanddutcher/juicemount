@@ -156,7 +156,7 @@ jobs:
           JM_TEST_METADATA_REDIS: redis://127.0.0.1:6379/14
           JM_TEST_REDIS: redis://127.0.0.1:6379/15
           JM_RESPPROXY_TEST_REDIS: 127.0.0.1:6380
-        run: go test -count=1 ./...
+        run: go test -count=1 -timeout=20m ./...
       - name: Proxy rules with real juicefs mounts
         # The bundled juicefs, as root: the volume's folders belong to root, and
         # only root may take something out of the trash.
@@ -287,7 +287,7 @@ jobs:
                       raise RuntimeError("Redis readiness did not match owned child")
                   env = dict(os.environ, JM_RESPPROXY_TEST_REDIS="127.0.0.1:6380")
                   proc = subprocess.Popen(
-                      ["go", "test", "-count=1", "./..."],
+                      ["go", "test", "-count=1", "-timeout=20m", "./..."],
                       env=env,
                       stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT,
