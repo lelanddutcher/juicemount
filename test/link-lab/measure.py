@@ -319,6 +319,8 @@ def main():
             t = time.monotonic()
             r = lab("up", timeout=1800, check=False)
             if r.returncode != 0:
+                with open(os.path.join(outdir, "up.log"), "w") as f:
+                    f.write(r.stderr)
                 sys.stderr.write(r.stderr[-3000:])
                 raise RuntimeError("lab.sh up failed")
             run["up_s"] = round(time.monotonic() - t, 1)

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Server
+
+- Link becomes ready on a NAS that cannot reach GitHub. Headscale asked GitHub
+  for a newer version with nearly every command. Where a firewall drops such
+  traffic, each command took 30 s, the Manager stopped waiting after 10 s, and
+  Macs could not connect from outside. The Manager turns that question off now,
+  also for existing installs.
+
 ## 0.5.2 — 2026-12-17 (build 42)
 
 ### Highlights
