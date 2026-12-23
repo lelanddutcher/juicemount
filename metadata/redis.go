@@ -1869,26 +1869,50 @@ func (rc *RedisClient) applyEvent(evt MetadataEvent) {
 // recorded, or the next save took the name for a new one and became a conflict
 // copy of its own file.
 //
-// A row that is not ours can be back at a name we deleted, when another
-// client's older create came in between. The folder is read again for that.
+// So an own event never writes what it says into a row. But it shows when a
+// row is wrong: another client's older event can arrive between the operation
+// and its echo, and overwrite the row. If the row is not what the event says,
+// the volume is read again, which is right for a newer save as well.
 func (rc *RedisClient) applyOwnEcho(evt MetadataEvent) {
-	gone := ""
+	made, gone := evt.Path, ""
 	switch evt.Op {
 	case "delete":
-		gone = evt.Path
+		made, gone = "", evt.Path
 	case "rename":
 		gone = evt.OldPath
-		rc.store.NoteDirectoryChanged(path.Dir(evt.Path))
-	case "create":
-		rc.store.NoteDirectoryChanged(path.Dir(evt.Path))
+	}
+	if made != "" {
+		rc.store.NoteDirectoryChanged(path.Dir(made))
+		if e := rc.store.LookupByPath(made); scanFilteredPath(made) || rc.saveWaits(made) {
+			// Not mirrored, or the volume does not have our save yet.
+		} else if e == nil || e.Inode != evt.Inode {
+			rc.deferOwnedPath(made)
+		} else if e.Mode.IsRegular() && e.Size != evt.Size {
+			// Often our own next WRITE. Only the file is read, not its folder.
+			rc.deferOwnedFile(e.Inode)
+		}
 	}
 	if gone == "" {
 		return
 	}
 	rc.store.NoteDirectoryChanged(path.Dir(gone))
-	if e := rc.store.LookupByPath(gone); e != nil && !e.LocalOnly {
-		rc.deferOwnedPath(gone)
+	e := rc.store.LookupByPath(gone)
+	if e == nil || rc.saveWaits(gone) {
+		return
 	}
+	// Our deleted file has no business at its name: its row goes at once, also
+	// when no push session is there to read the folder. (A renamed one can be
+	// back: we renamed it back.)
+	if evt.Op == "delete" && e.Inode == evt.Inode && !rc.store.ForegroundOwned(gone) {
+		_, _ = rc.store.DeleteExpected(e.Version) // refused: the row changed, and the read below decides
+	}
+	rc.deferOwnedPath(gone)
+}
+
+// saveWaits reports that this client has a save at p that is not uploaded yet.
+func (rc *RedisClient) saveWaits(p string) bool {
+	waits := rc.loadSpoolGuard()
+	return waits != nil && waits(p)
 }
 
 func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation uint64) {

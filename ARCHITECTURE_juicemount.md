@@ -756,7 +756,8 @@ Event format (JSON):
 
 A client also receives its own events. It does not apply them: the operation
 changed the mirror before it published, and a late echo would undo a newer
-save (`applyOwnEcho`). An event without `origin` comes from an older version
+save (`applyOwnEcho`). If a row is not what the own event says, another client's
+older event may have overwritten it, and the volume is read again. An event without `origin` comes from an older version
 and counts as another client's.
 
 The `subscribeLoop` runs continuously, reconnecting with 2-second delay on

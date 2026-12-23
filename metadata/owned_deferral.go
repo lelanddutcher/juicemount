@@ -90,6 +90,10 @@ func (rc *RedisClient) deferOwnedDir(inode uint64) {
 	rc.ownedDeferrals.add(rc, inode, true)
 }
 
+// ReadFolderAgain has the push read folder inode. Its members may have changed
+// while this client knew the folder by another inode.
+func (rc *RedisClient) ReadFolderAgain(inode uint64) { rc.deferOwnedDir(inode) }
+
 // deferOwnedFile re-reads file inode's attributes after attrRetryBase. Without
 // a live attr push it falls back to the parent folder (see fire).
 func (rc *RedisClient) deferOwnedFile(inode uint64) {

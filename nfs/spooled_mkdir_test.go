@@ -313,6 +313,7 @@ func TestSpooledMkdirAdoptsFolderCreatedElsewhere(t *testing.T) {
 	if err := jfs.MkdirAll("w/shared", 0o755); err != nil {
 		t.Fatal(err)
 	}
+	reserved := jfs.handler.store.LookupByPath("w/shared").Inode
 	// Another Mac creates the same folder before the drain.
 	if err := os.Mkdir(filepath.Join(fuseRoot, "w/shared"), 0o755); err != nil {
 		t.Fatal(err)
@@ -325,6 +326,20 @@ func TestSpooledMkdirAdoptsFolderCreatedElsewhere(t *testing.T) {
 	}
 	if e := jfs.handler.store.LookupByPath("w/shared"); e == nil || e.LocalOnly {
 		t.Fatalf("adopted folder entry %+v", e)
+	}
+	// The other Mac's files arrive under the volume's inode of the folder, not
+	// under the one reserved here. Nothing else puts it in the mirror: our own
+	// event changes no row.
+	info, err := os.Stat(filepath.Join(fuseRoot, "w/shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := inodeOnVolume(info)
+	if e := jfs.handler.store.LookupByPath("w/shared"); e.Inode != want {
+		t.Errorf("the folder has inode %d here, %d on the volume", e.Inode, want)
+	}
+	if e := jfs.handler.store.LookupByInode(reserved); e == nil || e.Path != "w/shared" {
+		t.Errorf("the handle given out before leads to %+v", e)
 	}
 }
 
