@@ -37,7 +37,6 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -48,6 +47,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/health"
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 )
 
 type roamLog struct {
@@ -347,7 +347,7 @@ func roamFUSE(ctx context.Context, lg *roamLog, c *opClock, fuse string) {
 }
 
 func roamSpool(ctx context.Context, lg *roamLog, base string) {
-	hc := &http.Client{Timeout: 2 * time.Second}
+	hc := controlport.Client(2 * time.Second)
 	get := func(path string) any {
 		r, err := hc.Get(base + path)
 		if err != nil {

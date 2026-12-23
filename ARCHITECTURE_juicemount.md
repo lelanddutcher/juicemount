@@ -1005,7 +1005,9 @@ Real-world test: freed 210 GB on the user's machine in one shot by thinning a si
 
 ### 11.7 HTTP control plane (`bridge/cbridge.go`)
 
-Routes registered on the metrics server (port 11050):
+Routes registered on the metrics server (port 11050). Every route except
+`/health`, `/metrics` and `/` needs the user's token
+(`internal/controlport`, `docs/control-port.md`):
 
 | Route | Method | Purpose |
 |-------|--------|---------|

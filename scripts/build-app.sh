@@ -845,7 +845,8 @@ fi
 # Nested code signs BEFORE the app (inside-out), same rule as Sparkle above.
 # Unlike Sparkle's helpers, the appex signs WITH its own entitlements file:
 # app extensions MUST carry com.apple.security.app-sandbox (macOS refuses to
-# host unsandboxed appexes) plus network.client for the loopback poster
+# host unsandboxed appexes) plus network.client and one readable file (the
+# control token) for the loopback poster
 # fetch. The app's entitlements.plist would be wrong here — do not reuse it.
 APPEX_ENT="$SWIFT_PKG/Resources/JuiceMountThumbnails.entitlements"
 if [ -d "$APPEX_DIR" ]; then

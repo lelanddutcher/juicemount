@@ -15,7 +15,7 @@ SNAP_TMP="$QA_STAGE/index-ipc-$$"
 trap index_exit EXIT
 trap snap_signal INT TERM
 index_evidence() { /usr/bin/python3 -I -B "$INDEX_HERE/index_stability_evidence.py" "$@"; }
-index_get() { qa_timeout 5 curl -fsS "$CP_BASE/$1" > "$2"; }
+index_get() { qa_timeout 5 "$JM_CURL" -fsS "$CP_BASE/$1" > "$2"; }
 index_exit() {
     [ "$INDEX_SYNC_PENDING" = 0 ] || return 0
     snap_on_exit

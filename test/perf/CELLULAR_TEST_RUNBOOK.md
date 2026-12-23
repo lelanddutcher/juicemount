@@ -166,13 +166,13 @@ cold-start pass.
 ## 3. Before you start
 
 **Everything below reads `http://127.0.0.1:11050`.** That is the app's own
-status endpoint on the Mac. It is not on the network and needs no password.
-Its replies are JSON.
+status endpoint on the Mac. It is not on the network. Some answers need a
+token that `scripts/control-curl` reads for you. Its replies are JSON.
 
 Run these three and read the answers before doing anything else.
 
 ```bash
-curl -s http://127.0.0.1:11050/whoami
+scripts/control-curl -s http://127.0.0.1:11050/whoami
 ```
 
 Confirms the app is running and lists what it can do.

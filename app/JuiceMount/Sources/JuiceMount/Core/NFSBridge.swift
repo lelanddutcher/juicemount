@@ -1,3 +1,4 @@
+import ControlPortClient
 import Foundation
 import JuiceMountCore
 
@@ -604,7 +605,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: HealthProbe?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             // Log decode failures rather than swallowing them with `try?` —
@@ -640,7 +641,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: OfflineState?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             result = try? JSONDecoder().decode(OfflineState.self, from: data)
@@ -676,7 +677,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: SpoolStatus?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, response, _ in
+        session.controlTask(with: req) { data, response, _ in
             defer { sem.signal() }
             guard let data else { return }
             // Log decode failures rather than swallowing them with `try?` (see
@@ -740,7 +741,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: SpoolRecoverResult?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -811,7 +812,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: ClearFailedResult?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -871,7 +872,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: Activity?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             result = try? JSONDecoder().decode(Activity.self, from: data)
@@ -950,7 +951,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: WarmupStatus?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -1027,7 +1028,7 @@ public enum NFSBridge {
         let session = URLSession(configuration: cfg)
         let sem = DispatchSemaphore(value: 0)
         var result: DiagnoseReport?
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -1091,7 +1092,7 @@ public enum NFSBridge {
         let session = URLSession(configuration: cfg)
         let sem = DispatchSemaphore(value: 0)
         var result: MountNowResult?
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -1188,7 +1189,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: SelfTestResult?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             result = try? JSONDecoder().decode(SelfTestResult.self, from: data)

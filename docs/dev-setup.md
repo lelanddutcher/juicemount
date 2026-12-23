@@ -217,7 +217,9 @@ End users configure everything through the app's Preferences window
 - **Volume name:** `zpool` → mount point `/Volumes/zpool`
 - **NFS listen:** `127.0.0.1:11049`
 - **Metrics / control plane:** `127.0.0.1:11050` (`/metrics`, `/health`,
-  `/pin`, `/offline`, `/spool`, `/spool-recover`, `/reclaim`, `/mount-now`)
+  `/pin`, `/offline`, `/spool`, `/spool-recover`, `/reclaim`, `/mount-now`).
+  Most routes need the user's token: call them with `scripts/control-curl`
+  ([control-port.md](control-port.md))
 - **SSD cache:** the configured size is respected; it grows only as far
   as needed to keep the pinned set fully cached, and is clamped so the
   boot disk always keeps ≥10 GiB free. Normally `--free-space-ratio` keeps
@@ -238,7 +240,8 @@ End users configure everything through the app's Preferences window
   Spool knobs (CLI: env; app: Preferences/config): `JM_SPOOL_DIR`
   (default `~/Library/Application Support/JuiceMount/spool/`),
   `JM_SPOOL_SIZE_GB` (app default `0`, meaning automatic capacity with the
-  safety floors above). Live status: `127.0.0.1:11050/spool`.
+  safety floors above). Live status:
+  `scripts/control-curl -s http://127.0.0.1:11050/spool`.
 - **WAN tuning (env, read by the JuiceFS mount layer at start):**
   `JM_WAN_MODE=1` raises JuiceFS `--max-uploads` 20 → 64;
   `JM_MAX_UPLOADS=<n>` overrides directly.

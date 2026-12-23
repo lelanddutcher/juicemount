@@ -47,6 +47,7 @@ set -euo pipefail
 TARGET="${TARGET:-127.0.0.1:6379}"
 MOUNT="${MOUNT:-/Volumes/zpool-dev}"
 METRICS="${METRICS:-http://127.0.0.1:11050}"
+JM_CURL="$(cd "$(dirname "$0")" && pwd)/control-curl"
 PINNED_FILE=""
 UNPINNED_FILE=""
 ENGAGE_BUDGET=5
@@ -91,7 +92,7 @@ FAIL_COUNT=0
 
 # Read the auto_offline boolean from /offline. Returns "true" / "false" / "" (error).
 auto_offline() {
-    curl -fsS --max-time 1 "$METRICS/offline" 2>/dev/null \
+    "$JM_CURL" -fsS --max-time 1 "$METRICS/offline" 2>/dev/null \
         | python3 -c 'import sys,json;
 try:
     print(str(json.load(sys.stdin)["auto_offline"]).lower())
@@ -170,7 +171,7 @@ if ! mount | grep -q " $MOUNT "; then
 fi
 log "  ✓ mount is active"
 
-if ! curl -fsS --max-time 2 "$METRICS/offline" >/dev/null 2>&1; then
+if ! "$JM_CURL" -fsS --max-time 2 "$METRICS/offline" >/dev/null 2>&1; then
     fail "metrics endpoint $METRICS/offline not responding"
     exit 2
 fi
@@ -239,7 +240,7 @@ log "  ✓ pf block confirmed effective. Polling /offline for auto_offline=true.
 engage_elapsed=$(wait_for "$ENGAGE_BUDGET" '[ "$(auto_offline)" = "true" ]') || true
 if [[ "$engage_elapsed" == "-1" ]]; then
     fail "1.8: auto_offline did not flip to true within ${ENGAGE_BUDGET}s"
-    fail "    Current /offline state: $(curl -fsS --max-time 1 $METRICS/offline 2>/dev/null || echo unreachable)"
+    fail "    Current /offline state: $("$JM_CURL" -fsS --max-time 1 "$METRICS/offline" 2>/dev/null || echo unreachable)"
 else
     pass "1.8: auto_offline=true within ${engage_elapsed}s (budget ${ENGAGE_BUDGET}s)"
 fi

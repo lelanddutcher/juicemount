@@ -46,6 +46,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 )
 
 func main() {
@@ -605,7 +607,7 @@ func fieldDelta(before, after map[string]any, key string) int64 {
 // ---------------------------------------------------------------------
 
 func fetchMetrics(url string) map[string]any {
-	client := http.Client{Timeout: 2 * time.Second}
+	client := controlport.Client(2 * time.Second)
 	resp, err := client.Get(url)
 	if err != nil {
 		return nil
@@ -669,7 +671,7 @@ func reportMetricsDeltaTo(out *os.File, before, after map[string]any) {
 type goroutineWatchdog struct {
 	pprofURL   string
 	multiplier float64
-	client     http.Client
+	client     *http.Client
 
 	armed    atomic.Bool   // true once probe() succeeds; ticker only runs when armed
 	baseline atomic.Int64  // 0 until first successful tick() captures it
@@ -700,7 +702,7 @@ func newGoroutineWatchdog(metricsURL string, multiplier float64) *goroutineWatch
 	return &goroutineWatchdog{
 		pprofURL:   pprofURL,
 		multiplier: multiplier,
-		client:     http.Client{Timeout: 2 * time.Second},
+		client:     controlport.Client(2 * time.Second),
 	}
 }
 

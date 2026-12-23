@@ -147,7 +147,7 @@ qa_wait_drain() {
     started="$(date +%s)"
     while :; do
         sample=$((sample+1))
-        curl --fail --silent --show-error --max-time 5 --max-filesize 2097152 \
+        "$JM_CURL" --fail --silent --show-error --max-time 5 --max-filesize 2097152 \
             "$CP_BASE/spool" > "$dir/$sample.json" 2> "$dir/$sample.stderr"
         rc=$?
         printf '%s\n' "$rc" > "$dir/$sample.curl-rc" || qa_release_hold 'cannot retain drain transport result'

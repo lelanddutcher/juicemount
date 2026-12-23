@@ -56,6 +56,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 )
 
 func main() {
@@ -124,7 +126,7 @@ func main() {
 type watcher struct {
 	metricsURL string
 	alertPath  string
-	client     http.Client
+	client     *http.Client
 
 	// Previous-tick state for delta computation.
 	prev            *snapshot
@@ -136,7 +138,7 @@ func newWatcher(metricsURL, alertPath string) *watcher {
 	return &watcher{
 		metricsURL: metricsURL,
 		alertPath:  alertPath,
-		client:     http.Client{Timeout: 3 * time.Second},
+		client:     controlport.Client(3 * time.Second),
 	}
 }
 

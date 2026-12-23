@@ -1,0 +1,42 @@
+#!/bin/bash
+# control-curl — curl for JuiceMount's local control port. Same arguments as
+# curl. It adds the user's token from the file the service wrote, so the token
+# is on no command line. See docs/control-port.md.
+#
+#   scripts/control-curl -s http://127.0.0.1:11050/spool
+#
+# An older service writes no such file and needs none: the call goes out as it
+# is. JM_CONTROL_TOKEN_FILE names another file. Works with macOS's bash 3.2.
+set -u
+
+token_file() {
+    [ -z "${JM_CONTROL_TOKEN_FILE:-}" ] || { printf '%s' "$JM_CONTROL_TOKEN_FILE"; return; }
+    local arg port="" dir
+    for arg in "$@"; do
+        case "$arg" in
+            http://127.0.0.1:*|http://\[::1\]:*) port="${arg#http://}"; port="${port#*\]}"; port="${port#*:}"; port="${port%%[!0-9]*}"; break ;;
+            http://localhost:*) echo "control-curl: use 127.0.0.1; no token is sent to \"localhost\"" >&2; return ;;
+        esac
+    done
+    [ -n "$port" ] || return 0
+    if [ -n "${JM_APP_ISOLATION_ROOT:-}" ]; then
+        dir="$JM_APP_ISOLATION_ROOT"
+    elif [ "$(uname -s)" = Darwin ]; then
+        dir="$HOME/Library/Application Support/JuiceMount/service"
+    else
+        dir="${XDG_CONFIG_HOME:-$HOME/.config}/JuiceMount/service"
+    fi
+    printf '%s' "$dir/control-$port.token"
+}
+
+FILE="$(token_file "$@")"
+if [ -n "$FILE" ] && [ -f "$FILE" ] && [ ! -L "$FILE" ] && [ -O "$FILE" ]; then
+    exec curl -H "@$FILE" "$@"
+fi
+curl "$@"
+rc=$?
+if [ "$rc" = 22 ] && [ -n "$FILE" ]; then
+    echo "control-curl: the service refused the call and there is no token at $FILE" >&2
+    echo "control-curl: run this as the user who runs JuiceMount" >&2
+fi
+exit "$rc"

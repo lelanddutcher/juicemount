@@ -40,9 +40,9 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import control_port  # noqa: E402
 import harness  # noqa: E402
 
 CONTROL = os.environ.get("JM_CONTROL", "http://127.0.0.1:11050")
@@ -50,7 +50,7 @@ CONTROL = os.environ.get("JM_CONTROL", "http://127.0.0.1:11050")
 
 def _spool():
     try:
-        with urllib.request.urlopen(CONTROL + "/spool", timeout=5) as r:
+        with control_port.urlopen(CONTROL + "/spool", timeout=5) as r:
             return json.load(r)
     except Exception:
         return {}

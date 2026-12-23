@@ -183,7 +183,7 @@ run_case() {
   dir="roam/runs/$RUN-$(date +%s)"
   : > "$OUT/$RUN.events"
   mark start
-  "$LAB" exec sh -c "rm -f /var/jm/roam.jsonl*; nohup $BIN/drainprobe roam -export $XPATH -dir $dir -read $file -read-mibs ${ROAM_READ_MIBS:-2} \
+  "$LAB" exec sh -c "rm -f /var/jm/roam.jsonl*; HOME=/var/jm nohup $BIN/drainprobe roam -export $XPATH -dir $dir -read $file -read-mibs ${ROAM_READ_MIBS:-2} \
     -reach $PROXY -out /var/jm/roam.jsonl -duration 30m >/var/jm/roam.err 2>&1 & echo \$! > /var/jm/roam.pid"
   lease_poll >> "$OUT/$RUN.leases.jsonl" &
   local poller=$!
@@ -198,7 +198,7 @@ run_case() {
   local t0 pending="?"
   t0=$(date +%s)
   while [ $(( $(date +%s) - t0 )) -lt "$DRAIN_CAP" ]; do
-    pending="$("$LAB" exec sh -c 'wget -q -O - http://127.0.0.1:21050/spool' 2>/dev/null \
+    pending="$("$LAB" exec sh -c 'wget -q -O - --header "$(cat /var/jm/.config/JuiceMount/service/control-21050.token 2>/dev/null || echo "X-JM-Control: 1")" http://127.0.0.1:21050/spool' 2>/dev/null \
       | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["pending_files"]+d["pending_folders"])' 2>/dev/null || echo "?")"
     [ "$pending" != 0 ] || break
     sleep 2
@@ -207,7 +207,7 @@ run_case() {
   "$LAB" exec cat /var/jm/roam.jsonl > "$OUT/$RUN.jsonl"
   "$LAB" exec cat /var/jm/roam.jsonl.manifest > "$OUT/$RUN.manifest"
   "$LAB" exec "$BIN/drainprobe" verify -manifest /var/jm/roam.jsonl.manifest -dir "/jfs/$dir" > "$OUT/$RUN.verify.json" || true
-  "$LAB" exec sh -c 'wget -q -O - http://127.0.0.1:21050/spool' > "$OUT/$RUN.spool.json" 2>/dev/null || true
+  "$LAB" exec sh -c 'wget -q -O - --header "$(cat /var/jm/.config/JuiceMount/service/control-21050.token 2>/dev/null || echo "X-JM-Control: 1")" http://127.0.0.1:21050/spool' > "$OUT/$RUN.spool.json" 2>/dev/null || true
   "$LAB" exec cat /var/jm/jm5.log > "$OUT/$RUN.jm5.log" 2>/dev/null || true
   "$LAB" exec cat /var/jm/roam.err > "$OUT/$RUN.probe.err" 2>/dev/null || true
   "$LAB" exec tail -n 400 /var/log/juicefs.log > "$OUT/$RUN.juicefs.log" 2>/dev/null || true

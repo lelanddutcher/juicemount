@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 )
 
 func TestControlRequestGuardOnRealListenerAndLateRoutes(t *testing.T) {
@@ -63,6 +65,7 @@ func TestControlRequestGuardOnRealListenerAndLateRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			req.Host = tc.host
+			req.Header.Set(controlport.Header, s.Token()) // the page rules hold even with it
 			if tc.origin != "" {
 				req.Header.Set("Origin", tc.origin)
 			}

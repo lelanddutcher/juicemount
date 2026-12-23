@@ -33,6 +33,7 @@ export MOUNT
 # artifacts without hardcoding any developer-specific absolute path.
 export JM_REPO_ROOT="${JM_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 export JM_METRICS_ADDR="${JM_METRICS_ADDR:-127.0.0.1:11050}"
+export JM_CURL="$JM_REPO_ROOT/scripts/control-curl"  # curl with the user's control token
 export FUSE_INTERNAL="${FUSE_INTERNAL:-$HOME/.juicemount/fuse-internal}"
 export ARTIFACTS_ROOT="${ARTIFACTS_ROOT:-/tmp/jm-qa-artifacts}"
 export RUN_ID="${RUN_ID:-$(date +%Y%m%d-%H%M%S)}"
@@ -115,7 +116,7 @@ jm_is_healthy() {
 }
 
 jm_offline_state() {
-    curl -s --max-time 3 "http://${JM_METRICS_ADDR}/offline" 2>/dev/null
+    "$JM_CURL" -s --max-time 3 "http://${JM_METRICS_ADDR}/offline" 2>/dev/null
 }
 
 jm_auto_offline_engaged() {

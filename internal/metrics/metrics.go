@@ -22,6 +22,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/controlport"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 )
 
 // RPCType is the canonical name of an NFS procedure that we time.
@@ -1204,6 +1207,13 @@ type Server struct {
 	// handlers to a LIVE listener safely (Go 1.22+ ServeMux is concurrency-safe).
 	mux *http.ServeMux
 	ru  sync.Mutex
+
+	// SelfAuth names ExtraRoutes that check their callers themselves; every
+	// other route follows controlport.Routes. Set BEFORE calling Start().
+	SelfAuth  map[string]bool
+	guard     *controlport.Guard
+	publish   bool   // clients in other processes find the token in a file
+	tokenFile string // set once the file is written
 }
 
 // NewServer creates a metrics HTTP server bound to addr (e.g. 127.0.0.1:11050).
@@ -1213,6 +1223,39 @@ func NewServer(addr string, reg *Registry) *Server {
 		reg = Default()
 	}
 	return &Server{addr: addr, registry: reg}
+}
+
+// NewControlServer is NewServer for a listener that other processes call:
+// Start also writes the token to the file where they look for it.
+func NewControlServer(addr string, reg *Registry) *Server {
+	s := NewServer(addr, reg)
+	s.publish = true
+	return s
+}
+
+// Token is what callers of this listener send. It is new at each Start.
+func (s *Server) Token() string { return s.guard.Token }
+
+// publishToken runs while the port is ours and before the first answer. If the
+// file cannot be written, the routes that need the token stay closed: the
+// volume and /health work, and the log says why the rest does not.
+func (s *Server) publishToken(port string) {
+	if !s.publish {
+		return
+	}
+	path, err := controlport.TokenFile(port)
+	if err == nil {
+		err = controlport.Publish(path, s.guard.Token)
+	}
+	if err != nil {
+		jmlog.Error("control token not written; local controls stay closed", "error", err.Error())
+		return
+	}
+	s.tokenFile = path
+}
+
+func logRefusedControlCall(route, why string, notLogged int) {
+	jmlog.Warn("control call refused", "route", route, "reason", why, "refusals_not_logged", notLogged)
 }
 
 // Addr returns the actual listening address (after Start).
@@ -1237,16 +1280,19 @@ func (s *Server) Start() error {
 	s.ru.Lock()
 	s.mux = http.NewServeMux()
 	mux := s.mux
-	mux.HandleFunc("/metrics", s.handleMetrics)
-	mux.HandleFunc("/health", s.handleHealth)
+	for path, h := range s.builtinRoutes() {
+		mux.HandleFunc(path, h)
+	}
 	for path, h := range s.ExtraRoutes {
 		mux.HandleFunc(path, h)
 	}
-	mux.HandleFunc("/", s.handleIndex) // catch-all last
 	s.ru.Unlock()
 
+	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+	s.guard = &controlport.Guard{Mux: mux, Token: controlport.NewToken(), SelfAuth: s.SelfAuth, Log: logRefusedControlCall}
+	s.publishToken(port)
 	s.httpSrv = &http.Server{
-		Handler:           controlRequestGuard(strconv.Itoa(l.Addr().(*net.TCPAddr).Port), mux),
+		Handler:           controlRequestGuard(port, s.guard),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -1264,8 +1310,7 @@ func (s *Server) Start() error {
 	// control plane that answers fine from a shell.
 	//
 	// Loopback ONLY, deliberately: this is a second loopback family, NOT a
-	// widening of exposure. The control plane is unauthenticated and must never
-	// be reachable off-box.
+	// widening of exposure. The control plane must never be reachable off-box.
 	//
 	// Best-effort: a machine with IPv6 disabled must still start. The IPv4
 	// listener above remains the one whose failure is fatal.
@@ -1286,7 +1331,7 @@ func (s *Server) Start() error {
 }
 
 // validateLoopbackListenAddr rejects remote or ambiguous binds before net.Listen.
-// The same unauthenticated listener carries both metrics and control routes.
+// The same listener carries both metrics and control routes.
 func validateLoopbackListenAddr(addr string) error {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || !isLoopbackHost(host) {
@@ -1347,8 +1392,35 @@ func sameControlOrigin(raw, host, port string) bool {
 	return strings.EqualFold(u.Hostname(), host) && u.Port() == port
 }
 
+func (s *Server) builtinRoutes() map[string]http.HandlerFunc {
+	return map[string]http.HandlerFunc{
+		"/metrics": s.handleMetrics,
+		"/health":  s.handleHealth,
+		"/":        s.handleIndex, // everything no other route claims
+	}
+}
+
+// Patterns lists every route of this server, for the test that compares them
+// with controlport.Routes.
+func (s *Server) Patterns() []string {
+	s.ru.Lock()
+	defer s.ru.Unlock()
+	var out []string
+	for path := range s.builtinRoutes() {
+		out = append(out, path)
+	}
+	for path := range s.ExtraRoutes {
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Stop closes the HTTP server and listener.
 func (s *Server) Stop() {
+	if s.tokenFile != "" {
+		controlport.Withdraw(s.tokenFile, s.guard.Token)
+	}
 	if s.httpSrv != nil {
 		_ = s.httpSrv.Close() // closes every listener it is serving, incl. ::1
 	}
@@ -1387,6 +1459,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		snap.Components = map[string]string{}
 	}
 
+	if !s.guard.Authorized(r) {
+		snap = publicHealth(snap)
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	if !snap.Healthy {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1394,6 +1470,27 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(snap)
+}
+
+// publicHealth is what a caller without the token sees: the same fields and
+// the same status, but only the plain part of each reason. "ping failed: dial
+// tcp <address>" becomes "ping failed".
+func publicHealth(snap HealthSnapshot) HealthSnapshot {
+	comps := make(map[string]string, len(snap.Components))
+	for name, text := range snap.Components {
+		comps[name] = publicReason(text)
+	}
+	snap.Components = comps
+	snap.Reason = publicReason(snap.Reason)
+	return snap
+}
+
+func publicReason(text string) string {
+	plain, _, _ := strings.Cut(text, ":")
+	if text != "" && (plain == "" || strings.ContainsAny(plain, `/\@`)) {
+		return "unhealthy"
+	}
+	return plain
 }
 
 // handleIndex serves the human-readable route banner at the exact root path

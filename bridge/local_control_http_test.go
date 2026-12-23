@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -47,6 +48,7 @@ func TestLocalOperatorActionsRejectHeaderlessRequestsOnRealListener(t *testing.T
 				if err != nil {
 					t.Fatal(err)
 				}
+				req.Header.Set(controlport.Header, s.Token())
 				resp, err := client.Do(req)
 				if err != nil {
 					t.Fatal(err)
@@ -63,6 +65,7 @@ func TestLocalOperatorActionsRejectHeaderlessRequestsOnRealListener(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
+		req.Header.Set(controlport.Header, s.Token())
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -83,6 +86,7 @@ func TestLocalOperatorActionsRejectHeaderlessRequestsOnRealListener(t *testing.T
 		t.Fatal(err)
 	}
 	req.Header.Set(localControlHeader, "1")
+	req.Header.Set(controlport.Header, s.Token())
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -98,6 +102,7 @@ func TestLocalOperatorActionsRejectHeaderlessRequestsOnRealListener(t *testing.T
 		t.Fatal(err)
 	}
 	req.Header.Set(localControlHeader, "1")
+	req.Header.Set(controlport.Header, s.Token())
 	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)

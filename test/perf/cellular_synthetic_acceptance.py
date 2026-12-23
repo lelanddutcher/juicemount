@@ -38,6 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from lib import control_port
 from lib import harness as perf_harness
 
 
@@ -115,7 +116,7 @@ def _safe_get_json(control, path, timeout=4.0):
     try:
         req = urllib.request.Request(control.rstrip("/") + path,
                                      headers={"Cache-Control": "no-cache"})
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with control_port.urlopen(req, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         try:

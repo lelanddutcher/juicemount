@@ -33,6 +33,7 @@
 set -u
 SUBTREE="${1:-/Volumes/zpool/Film Projects/College Sports Co}"
 CP="${2:-http://127.0.0.1:11050}"
+JM_CURL="$(cd "$(dirname "$0")/../.." && pwd)/scripts/control-curl"
 BACKEND_HOST="${JM_BACKEND_HOST:-192.168.0.197}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUTDIR="${JM_BENCH_OUTDIR:-${TMPDIR:-/tmp}/jm_cellular_nav_bench}"
@@ -58,7 +59,7 @@ echo "  $RTTLINE"
 RTT_MS=$(echo "$RTTLINE" | sed -n 's#.*= [0-9.]*/\([0-9.]*\)/.*#\1#p'); [ -z "$RTT_MS" ] && RTT_MS=44
 
 echo; echo "--- /activity BEFORE (watch for reconcile 'Rebuilding index') ---"
-curl -s --max-time 5 "$CP/activity" 2>/dev/null; echo
+"$JM_CURL" -s --max-time 5 "$CP/activity" 2>/dev/null; echo
 
 # server metrics BEFORE
 curl -s --max-time 5 "$CP/metrics" > "$OUTDIR/metrics_before_$STAMP.json" 2>/dev/null
@@ -70,7 +71,7 @@ python3 "$HERE/nav_latency.py" "$SUBTREE" "$RTT_MS"
 curl -s --max-time 5 "$CP/metrics" > "$OUTDIR/metrics_after_$STAMP.json" 2>/dev/null
 
 echo; echo "--- /activity AFTER ---"
-curl -s --max-time 5 "$CP/activity" 2>/dev/null; echo
+"$JM_CURL" -s --max-time 5 "$CP/activity" 2>/dev/null; echo
 
 echo; echo "--- 3. SERVER-SIDE per-RPC DELTA (cross-check vs client timing) ---"
 python3 - "$OUTDIR/metrics_before_$STAMP.json" "$OUTDIR/metrics_after_$STAMP.json" <<'PY'

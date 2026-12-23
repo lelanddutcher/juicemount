@@ -75,7 +75,7 @@ sleep 1  # Let it get into the write
 # Trigger user-offline. The /offline contract is ?on=true|false as a query
 # param (verified against cbridge.go:handleOfflineHTTP) — POST with JSON
 # body is not supported; POST with the local control marker is required.
-if ! OFFLINE_RESP=$(curl -fsS --max-time 3 -X POST -H 'X-JM-Control: 1' "http://${JM_METRICS_ADDR}/offline?on=true") ||
+if ! OFFLINE_RESP=$("$JM_CURL" -fsS --max-time 3 -X POST -H 'X-JM-Control: 1' "http://${JM_METRICS_ADDR}/offline?on=true") ||
     ! printf '%s' "$OFFLINE_RESP" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(not (d.get("ok") is True and d.get("offline_mode") is True))'; then
     fail "offline-on was not acknowledged; scenario cannot prove offline behavior"
     wait "$WP" 2>/dev/null || true
@@ -88,7 +88,7 @@ W_EXIT=$?
 B_SZ=$(sz "$TROOT/B-write.bin")
 log "write-during-offline-toggle: exit=$W_EXIT, dst size=$B_SZ"
 # Toggle back online
-if ! OFFLINE_RESP=$(curl -fsS --max-time 3 -X POST -H 'X-JM-Control: 1' "http://${JM_METRICS_ADDR}/offline?on=false") ||
+if ! OFFLINE_RESP=$("$JM_CURL" -fsS --max-time 3 -X POST -H 'X-JM-Control: 1' "http://${JM_METRICS_ADDR}/offline?on=false") ||
     ! printf '%s' "$OFFLINE_RESP" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(not (d.get("ok") is True and d.get("offline_mode") is False))'; then
     fail "offline-off was not acknowledged; server state needs inspection"
     exit 1
@@ -137,7 +137,7 @@ pool_slice "$PIN_TARGET" 20
 PIN_PATH=$(python3 -c "import os; print(os.path.basename('$PIN_TARGET'))")
 # Pin via HTTP endpoint
 set +e
-PIN_RESP=$(curl -fsS --max-time 10 -X POST -H 'X-JM-Control: 1' --get \
+PIN_RESP=$("$JM_CURL" -fsS --max-time 10 -X POST -H 'X-JM-Control: 1' --get \
     --data-urlencode "path=$PIN_TARGET" "http://${JM_METRICS_ADDR}/pin" 2>/dev/null)
 pin_rc=$?
 set -e
@@ -149,7 +149,7 @@ else
 fi
 # Unpin
 set +e
-UNPIN_RESP=$(curl -fsS --max-time 10 -X POST -H 'X-JM-Control: 1' --get \
+UNPIN_RESP=$("$JM_CURL" -fsS --max-time 10 -X POST -H 'X-JM-Control: 1' --get \
     --data-urlencode "path=$PIN_TARGET" "http://${JM_METRICS_ADDR}/unpin" 2>/dev/null)
 unpin_rc=$?
 set -e
@@ -163,7 +163,7 @@ fi
 section "scenario E: trigger /sync — is the reconcile request accepted?"
 START=$(date +%s)
 set +e
-SYNC_RESP=$(curl -fsS --max-time 60 -X POST -H 'X-JM-Control: 1' "http://${JM_METRICS_ADDR}/sync" 2>/dev/null)
+SYNC_RESP=$("$JM_CURL" -fsS --max-time 60 -X POST -H 'X-JM-Control: 1' "http://${JM_METRICS_ADDR}/sync" 2>/dev/null)
 sync_rc=$?
 set -e
 ELAPSED=$(( $(date +%s) - START ))

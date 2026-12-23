@@ -224,7 +224,8 @@ app inside an existing bundle:
 [ ! -e /Applications/JuiceMount.app ] && mv JuiceMount.app /Applications/ || echo "JuiceMount.app already exists: use the upgrade path below"
 ```
 
-**Replacing an existing install:** do not `mv`. Check pending uploads first (`curl -s http://127.0.0.1:11050/spool`),
+**Replacing an existing install:** do not `mv`. Check pending uploads first (the `/spool` command in 2.5; an app without that token file
+answers it without `-H`),
 Stop and Quit through the app, then from a repository checkout run
 `scripts/install.sh --source "$HOME/jm-download/JuiceMount.app"`. It verifies a staged copy, keeps the previous
 bundle, refuses while any JuiceMount process runs, and never quits or kills anything. Details:
@@ -282,8 +283,10 @@ saved preferences. "Start at login" is a separate setting and is not this approv
 mount | grep ' /Volumes/zpool '        # an NFS mount from 127.0.0.1
 ls /Volumes/zpool | head
 curl -s -w '\n%{http_code}\n' http://127.0.0.1:11050/health   # JSON {healthy, reason, components}; HTTP 503 when unhealthy
-curl -s http://127.0.0.1:11050/spool   # pending / in-flight / stalled / failed uploads
+curl -s -H "@$HOME/Library/Application Support/JuiceMount/service/control-11050.token" http://127.0.0.1:11050/spool   # pending / in-flight / stalled / failed uploads
 ```
+
+`/spool` needs the user's token, which the service keeps in that private file (`docs/control-port.md`).
 
 Replace `zpool` with the volume name. `127.0.0.1:11050` is the default control-plane address (changeable
 under **Preferences > Connection > advanced**). The menu-bar icon shows healthy, uploading, degraded or
@@ -399,7 +402,7 @@ human chooses **Check for Updates...**.
 | Approved but the Mac still cannot connect | The app runs an `enroll-verify` login check after approval. Look for `enrollment login check` and `enrollment step` lines: `grep -E 'enrollment (login check\|step)' ~/Library/Logs/JuiceMount/juicemount.log`. A refused login usually means a wrong Redis URL port (use `30179`), or the Mac cannot reach the server. |
 | Volume missing in Finder | Popover > **Mount Now**; check `mount \| grep <name>` for another owner of the path. |
 | Icon amber or Finder hangs | A backend is unhealthy. `/health` names which. **Force Eject** in the popover is the last resort. |
-| Uploads look stuck | `curl http://127.0.0.1:11050/spool`. The popover's **Retry failed** and **Recover stalled** act on them. Never delete the spool. |
+| Uploads look stuck | Run the `/spool` command in 2.5. The popover's **Retry failed** and **Recover stalled** act on them. Never delete the spool. |
 | Disk filling up | Cache size is set in **Preferences > Cache & Storage**. The app keeps at least 10 GiB free on the boot disk. The JuiceFS chunk cache `~/.juicefs/cache` can reach hundreds of GB. Use **Reclaim** for APFS purgeable space. |
 | Setup "could not download an image" | Network or registry. Rerun the same command: it keeps its settings. |
 | Setup says a started install differs from its files | Do not force it. See `server/INSTALL-TrueNAS.md`, "Running it again". |

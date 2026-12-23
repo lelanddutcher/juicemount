@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 	"golang.org/x/sys/unix"
 )
 
@@ -621,7 +621,7 @@ func (l *lab) list(dir string) (int, error) {
 // ---- what the server says --------------------------------------------------
 
 func httpGet(url string) ([]byte, error) {
-	c := http.Client{Timeout: 10 * time.Second}
+	c := controlport.Client(10 * time.Second)
 	res, err := c.Get(url)
 	if err != nil {
 		return nil, err

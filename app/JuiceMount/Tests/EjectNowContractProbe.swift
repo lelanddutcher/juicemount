@@ -7,6 +7,7 @@ import Foundation
 //
 //   swiftc -parse-as-library app/JuiceMount/Sources/JuiceMount/Core/UnmountHelperService.swift \
 //     app/JuiceMount/Sources/JuiceMount/Core/EjectNowRunner.swift \
+//     app/JuiceMount/Sources/ControlPortClient/ControlPort.swift \
 //     app/JuiceMount/Tests/EjectNowContractProbe.swift -o <scratch>/ejcontract
 //   JM_GUI_EJECT_PROBE=<scratch>/ejcontract go test ./bridge/ -run TestEjectNowGUIContract
 //

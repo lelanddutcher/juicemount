@@ -356,6 +356,24 @@ jobs:
           swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
             app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift
           "$scratch/search-navigation-probe"
+      - name: The app and the sandboxed extension reach the control port
+        run: |
+          scratch="$RUNNER_TEMP/control-port"
+          mkdir -p "$scratch"
+          printf '%s' '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.juicemount.control-port-probe</string></dict></plist>' > "$scratch/Info.plist"
+          swiftc -parse-as-library -o "$scratch/probe" \
+            app/JuiceMount/Tests/ControlPortProbe.swift app/JuiceMount/Sources/ControlPortClient/ControlPort.swift \
+            -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$scratch/Info.plist"
+          JM_CONTROL_PORT_PROBE="$scratch/probe" go test -count=1 -v ./internal/controlport
+          cp "$scratch/probe" "$scratch/sandboxed-probe"
+          codesign --force --sign - --entitlements app/JuiceMount/Resources/JuiceMountThumbnails.entitlements "$scratch/sandboxed-probe"
+          JM_CONTROL_PORT_PROBE="$scratch/sandboxed-probe" JM_CONTROL_PORT_SANDBOXED=1 \
+            go test -count=1 -v -run '^TestSwiftClient$' ./internal/controlport
+          swiftc -parse-as-library -o "$scratch/eject-probe" \
+            app/JuiceMount/Sources/JuiceMount/Core/UnmountHelperService.swift \
+            app/JuiceMount/Sources/JuiceMount/Core/EjectNowRunner.swift \
+            app/JuiceMount/Sources/ControlPortClient/ControlPort.swift \
+            app/JuiceMount/Tests/EjectNowContractProbe.swift
           export P96_PRIVATE_TMPDIR="$scratch"
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py

@@ -1296,7 +1296,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// Routes are attached later via RegisterRoutes as subsystems wire up.
 	var ms *metrics.Server
 	if cfg.MetricsAddr != "" {
-		ms = metrics.NewServer(cfg.MetricsAddr, metrics.Default())
+		ms = metrics.NewControlServer(cfg.MetricsAddr, metrics.Default())
 		if err := ms.Start(); err != nil {
 			jmlog.Warn("metrics server failed to start",
 				"addr", cfg.MetricsAddr, "error", err.Error())
@@ -5573,7 +5573,8 @@ func controlPlaneRoutes() map[string]http.HandlerFunc {
 }
 
 // A non-formable header keeps browser forms and headerless loopback requests
-// from invoking local operator controls. It is an intent marker, not a secret.
+// from invoking local operator controls. It is an intent marker, not a secret:
+// internal/controlport checks who calls.
 const localControlHeader = "X-JM-Control"
 
 // projectLeaseCredentials supplies the metadata password for the lease

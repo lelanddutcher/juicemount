@@ -4,6 +4,15 @@
 
 ### App
 
+- **The control port asks for the user's token.** The service on
+  `127.0.0.1:11050` now answers only the user who runs JuiceMount. It writes a
+  new token to a private file at each start; the app, the Finder thumbnails and
+  the command-line tools read it. **If you have scripts:** the header
+  `X-JM-Control: 1` alone gets 403 now. Add
+  `-H "@$HOME/Library/Application Support/JuiceMount/service/control-11050.token"`
+  to curl, or use `scripts/control-curl`. `/health` and `/metrics` stay open, but
+  `/health` leaves out addresses and paths without the token. Other apps that read
+  JuiceMount's status need an update too. See `docs/control-port.md`.
 - The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
   run `defaults write com.juicemount.app engineLevel -string direct` and open
   it again. A helper process then reads and writes the volume, with no mount,

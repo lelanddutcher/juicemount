@@ -604,7 +604,7 @@ public final class ServerController {
                     // appear frozen during sync. Self-test runs once at
                     // launch (Go-side background goroutine) and rerunnable
                     // only via explicit user action (planned future button)
-                    // or `curl -X POST -H 'X-JM-Control: 1' http://127.0.0.1:11050/self-test`.
+                    // or `scripts/control-curl -X POST -H 'X-JM-Control: 1' http://127.0.0.1:11050/self-test`.
                 }
             } catch {
                 Task { @MainActor in

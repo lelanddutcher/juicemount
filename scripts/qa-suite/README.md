@@ -58,7 +58,7 @@ Phase 08 (netshape) needs **passwordless sudo** for `pfctl` and `dnctl` — if s
 | Var | Default | Purpose |
 |-----|---------|---------|
 | `MOUNT` | `/Volumes/zpool-dev` | NFS mount path to test against |
-| `JM_METRICS_ADDR` | `127.0.0.1:11050` | JuiceMount HTTP metrics endpoint |
+| `JM_METRICS_ADDR` | `127.0.0.1:11050` | JuiceMount HTTP metrics endpoint; the suite reads the control token by itself |
 | `JM_QA_NAS_IP` | *(required for 08-netshape)* | NAS/backend IP used as the default shaping + Redis-block target |
 | `BACKEND_HOST` | `$JM_QA_NAS_IP` | Backend MinIO IP (for shaping target), if distinct from the NAS IP |
 | `BACKEND_PORT` | `9000` | Backend MinIO port |

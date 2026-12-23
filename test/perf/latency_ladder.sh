@@ -28,6 +28,7 @@ set -u
 TARGET="${1:?usage: latency_ladder.sh <target_dir> [label]}"
 LABEL="${2:-target}"
 CP="${CP:-http://127.0.0.1:11050}"
+JM_CURL="$(cd "$(dirname "$0")/../.." && pwd)/scripts/control-curl"
 BACKEND_HOST="${JM_BACKEND_HOST:-192.168.0.197}"
 REDIS_PORT="${JM_REDIS_PORT:-30179}"
 REDIS_DB="${JM_REDIS_DB:-1}"
@@ -49,7 +50,7 @@ echo "#   backend    : $BACKEND_HOST:$REDIS_PORT db$REDIS_DB"
 echo "################################################################"
 
 # ---- guard: is a reconcile running? (pollutes everything) ----
-ACT=$(bcmd 6 curl -s "$CP/activity" 2>/dev/null)
+ACT=$(bcmd 6 "$JM_CURL" -s "$CP/activity" 2>/dev/null)
 echo "[guard] activity: $(echo "$ACT" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("summary"),"|",[o["detail"] for o in d.get("operations",[]) if o.get("active")])' 2>/dev/null)"
 echo "[guard] route to backend: $(route get "$BACKEND_HOST" 2>/dev/null | sed -n 's/.*interface: //p')"
 

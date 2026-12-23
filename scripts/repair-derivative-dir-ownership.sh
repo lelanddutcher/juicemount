@@ -30,7 +30,7 @@
 # while an unguarded client is running hands it exactly the overwrite this
 # whole change exists to prevent. Verify first:
 #
-#     curl -s http://127.0.0.1:11050/whoami
+#     scripts/control-curl -s http://127.0.0.1:11050/whoami
 #
 # and confirm the running build postdates the guard.
 # ────────────────────────────────────────────────────────────────────────────

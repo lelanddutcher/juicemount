@@ -1,0 +1,78 @@
+package controlport
+
+import (
+	"crypto/subtle"
+	"net/http"
+	"sync"
+	"time"
+)
+
+const (
+	logWindow   = time.Minute
+	logsPerTime = 6
+)
+
+const refusal = "this route needs the control token of the user who runs JuiceMount (docs/control-port.md)\n"
+
+// Guard lets a request through to mux when its route is open or when it
+// carries the token. SelfAuth names patterns that check callers themselves
+// (jm5's Manager pages, which have their own sign-in key).
+type Guard struct {
+	Mux      *http.ServeMux
+	Token    string
+	SelfAuth map[string]bool
+	// Log gets one line per refusal, at most six in a minute. It never gets
+	// the token, and the route is the registered pattern, not the caller's
+	// text.
+	Log func(route, why string, notLogged int)
+
+	mu          sync.Mutex
+	windowStart time.Time
+	logged      int
+	notLogged   int
+}
+
+func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The route that is checked is the route that runs: asking the mux a
+	// second time could find a route registered in between.
+	h, pattern := g.Mux.Handler(r)
+	if !openPatterns[pattern] && !g.SelfAuth[pattern] && !g.Authorized(r) {
+		why := "wrong token"
+		if len(r.Header.Values(Header)) == 0 {
+			why = "no token"
+		}
+		g.log(pattern, why)
+		w.Header().Set(RefusedHeader, "1")
+		http.Error(w, refusal, http.StatusForbidden)
+		return
+	}
+	h.ServeHTTP(w, r)
+}
+
+// Authorized reports whether r carries the token, compared in constant time.
+func (g *Guard) Authorized(r *http.Request) bool {
+	sent := r.Header.Values(Header)
+	return g != nil && g.Token != "" && len(sent) == 1 &&
+		subtle.ConstantTimeCompare([]byte(sent[0]), []byte(g.Token)) == 1
+}
+
+func (g *Guard) log(route, why string) {
+	if g.Log == nil {
+		return
+	}
+	g.mu.Lock()
+	now := time.Now()
+	if now.Sub(g.windowStart) >= logWindow {
+		g.windowStart, g.logged = now, 0
+	}
+	if g.logged >= logsPerTime {
+		g.notLogged++
+		g.mu.Unlock()
+		return
+	}
+	g.logged++
+	skipped := g.notLogged
+	g.notLogged = 0
+	g.mu.Unlock()
+	g.Log(route, why, skipped)
+}

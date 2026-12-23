@@ -83,6 +83,9 @@ Examples:
 """
 import argparse, json, os, sys, threading, time, urllib.request
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import control_port  # noqa: E402
+
 CP = "http://127.0.0.1:11050"
 RPCS = ["LOOKUP", "GETATTR", "ACCESS", "READDIR", "READDIRPLUS", "READ",
         "FSSTAT", "OPEN", "CREATE", "WRITE"]
@@ -430,7 +433,7 @@ def main():
     # reconcile-idle guard (best-effort)
     guard = None
     try:
-        with urllib.request.urlopen(CP + "/activity", timeout=4) as r:
+        with control_port.urlopen(CP + "/activity", timeout=4) as r:
             guard = json.load(r).get("summary")
     except Exception:
         pass

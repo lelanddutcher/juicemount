@@ -28,7 +28,7 @@ trap snap_on_exit EXIT
 trap snap_signal INT TERM
 
 drain_evidence() { /usr/bin/python3 -I -B "$DRAIN_HERE/drain_latency_evidence.py" "$@"; }
-drain_get() { qa_timeout 5 curl -fsS "$CP_BASE/$1" > "$2"; }
+drain_get() { qa_timeout 5 "$JM_CURL" -fsS "$CP_BASE/$1" > "$2"; }
 
 drain_spool() {
     local path="$1"

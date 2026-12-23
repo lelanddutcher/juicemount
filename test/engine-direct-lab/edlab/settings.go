@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
 )
@@ -238,7 +239,7 @@ func post(u string) error {
 		return err
 	}
 	req.Header.Set("X-JM-Control", "1")
-	c := http.Client{Timeout: 30 * time.Second}
+	c := controlport.Client(30 * time.Second)
 	res, err := c.Do(req)
 	if err != nil {
 		return err

@@ -211,7 +211,7 @@ First-time setup: macOS hides Services items by default. Enable them once in Sys
 
 ## HTTP Control Plane
 
-The popover talks to the running app via in-process C calls, but the same operations are exposed as HTTP routes on the metrics port (`127.0.0.1:11050`) so external scripts and the `cmd/juicemount` CLI can drive them too:
+The popover talks to the running app via in-process C calls, but the same operations are exposed as HTTP routes on the metrics port (`127.0.0.1:11050`) so external scripts and the `cmd/juicemount` CLI can drive them too. Every route except `/health` and `/metrics` needs the user's token; `scripts/control-curl` sends it (see `docs/control-port.md`):
 
 | Route | Method | Purpose |
 |-------|--------|---------|

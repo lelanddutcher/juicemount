@@ -10,6 +10,13 @@ Passing its provider tests does not establish full compatibility with every
 consumer. The final consumer workflow, including pin and unpin, remains under
 qualification; see [checkpoint limits](../docs/release-0.5.md).
 
+## Known difference
+
+`spec/control-plane.md` says that the control plane has no authentication. The
+provider now asks for the user's token on every route except `/health`,
+`/metrics` and `/` ([docs/control-port.md](../docs/control-port.md)). Bodies and
+schemas are unchanged. The specification and its consumers must follow.
+
 ## Updating the bundle
 
 Review schema and fixture changes together with the provider and consumer. Import

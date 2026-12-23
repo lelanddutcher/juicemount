@@ -23,7 +23,7 @@ echo "INSTRUMENTED FINDER OPEN  [$LABEL]  target=$TARGET"
 echo "==================================================================="
 
 # reconcile guard
-GUARD=$(perl -e 'alarm 6; exec @ARGV' curl -s http://127.0.0.1:11050/activity 2>/dev/null | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("summary"),"|", [o["detail"] for o in d.get("operations",[]) if o.get("active")])' 2>/dev/null)
+GUARD=$(perl -e 'alarm 6; exec @ARGV' "$(dirname "$0")/../../scripts/control-curl" -s http://127.0.0.1:11050/activity 2>/dev/null | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("summary"),"|", [o["detail"] for o in d.get("operations",[]) if o.get("active")])' 2>/dev/null)
 echo "[guard] $GUARD"
 
 python3 "$HERE/metrics_delta.py" snap > "$BEF" 2>/dev/null

@@ -1,3 +1,4 @@
+import ControlPortClient
 import Foundation
 import AppKit
 import os.log
@@ -196,7 +197,7 @@ public final class DiagnosticsExporter {
         req.timeoutInterval = 5
         let capture = RequestCapture()
         let sem = DispatchSemaphore(value: 0)
-        let task = URLSession.shared.dataTask(with: req) { d, _, e in
+        let task = URLSession.shared.controlTask(with: req) { d, _, e in
             capture.set(data: d, error: e)
             sem.signal()
         }

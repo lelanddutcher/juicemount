@@ -25,7 +25,9 @@ import re
 import subprocess
 import sys
 import time
-import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import control_port  # noqa: E402
 
 CONTROL = os.environ.get("JM_CONTROL", "http://127.0.0.1:11050")
 LOG = os.environ.get("JM_LOG") or os.path.expanduser("~/Library/Logs/JuiceMount/juicemount.log")
@@ -36,7 +38,7 @@ PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
 
 def _get(path, timeout=6):
     try:
-        with urllib.request.urlopen(CONTROL + path, timeout=timeout) as r:
+        with control_port.urlopen(CONTROL + path, timeout=timeout) as r:
             return json.load(r)
     except Exception:
         return None

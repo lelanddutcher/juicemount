@@ -61,6 +61,7 @@ set -euo pipefail
 # --- defaults ---
 MOUNT="${MOUNT:-/Volumes/zpool-dev}"
 METRICS="${METRICS:-http://127.0.0.1:11050}"
+JM_CURL="$(cd "$(dirname "$0")/.." && pwd)/control-curl"
 PROBE_FILE=""
 READ_BUDGET_S=10
 STOP_RESPOND_BUDGET_S=5
@@ -128,7 +129,7 @@ log "  ✓ mount is active"
 # stale binary the catch-all handler returns 200 with text/plain. One
 # curl call captures both status and headers so we don't open a TOCTOU
 # window between two requests.
-stop_probe=$(curl -s -D - -o /dev/null -X GET "$METRICS/stop" --max-time 2 2>/dev/null || echo "")
+stop_probe=$("$JM_CURL" -s -D - -o /dev/null -X GET "$METRICS/stop" --max-time 2 2>/dev/null || echo "")
 stop_probe_status=$(printf '%s\n' "$stop_probe" | head -1 | awk '{print $2}')
 stop_probe_ctype=$(printf '%s\n' "$stop_probe" | { grep -i '^content-type:' || true; } | head -1 | tr -d '\r' | awk '{print tolower($2)}')
 if [[ "$stop_probe_status" != "405" ]]; then
@@ -210,7 +211,7 @@ log "  ✓ cat streaming (PID $CAT_PID)"
 # tears down. So the response should be fast, then the server
 # starts dying about 100ms later.
 log "  POSTing /stop..."
-stop_response=$(curl -fsS -X POST -H 'X-JM-Control: 1' "$METRICS/stop" --max-time 3 2>&1 || echo "ERROR: curl failed")
+stop_response=$("$JM_CURL" -fsS -X POST -H 'X-JM-Control: 1' "$METRICS/stop" --max-time 3 2>&1 || echo "ERROR: curl failed")
 stop_engaged_ms=$(ts_ms)
 log "  ✓ /stop response: $stop_response"
 if [[ "$stop_response" != *'"stopping":true'* ]]; then
@@ -289,7 +290,7 @@ if [[ "$SKIP_FORCE_EJECT" == "false" ]]; then
     # tore down the metrics server. We expect this to fail with
     # connection refused. That's actually correct behavior — soft-stop
     # tears down everything including the listener.
-    fe_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-JM-Control: 1' "$METRICS/force-eject" --max-time 3 2>/dev/null || echo "000")
+    fe_code=$("$JM_CURL" -s -o /dev/null -w '%{http_code}' -X POST -H 'X-JM-Control: 1' "$METRICS/force-eject" --max-time 3 2>/dev/null || echo "000")
     log "  /force-eject HTTP status: $fe_code"
     if [[ "$fe_code" == "000" ]]; then
         log "  metrics listener is down (expected after /stop)."

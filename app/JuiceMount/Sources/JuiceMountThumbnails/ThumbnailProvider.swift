@@ -15,6 +15,8 @@
 //                            placeholder for this provider request
 //        404              -> not cached on a LAN-class link, or not a
 //                            JuiceMount path; let Apple's generator handle it
+//        403              -> no token of this user (ControlPort.swift), as
+//                            when another user's service has the port
 //        connection error -> app not running
 //
 //  The daemon answers 204 for a constrained-link cache miss. This provider
@@ -25,6 +27,7 @@
 //
 
 import AppKit
+import ControlPortClient
 import Foundation
 import ImageIO
 import QuickLookThumbnailing
@@ -171,7 +174,7 @@ final class ThumbnailProvider: QLThumbnailProvider {
         var status = 0
         var fetchError: Error?
         let sem = DispatchSemaphore(value: 0)
-        let task = Self.session.dataTask(with: req) { data, resp, err in
+        let task = Self.session.controlTask(with: req) { data, resp, err in
             body = data
             status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             fetchError = err

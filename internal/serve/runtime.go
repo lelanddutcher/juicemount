@@ -837,12 +837,13 @@ func (r *Runtime) startHTTP() {
 	if r.cfg.MetricsAddr == "" {
 		return
 	}
-	r.metricsSrv = metrics.NewServer(r.cfg.MetricsAddr, metrics.Default())
+	r.metricsSrv = metrics.NewControlServer(r.cfg.MetricsAddr, metrics.Default())
 	r.metricsSrv.ExtraRoutes = map[string]http.HandlerFunc{
 		"/spool": func(w http.ResponseWriter, _ *http.Request) {
 			jmnfs.WriteSpoolStatusJSON(w, r.spool, r.drainer.Load())
 		},
 	}
+	r.metricsSrv.SelfAuth = r.hooks.SelfAuthRoutes
 	if r.hooks.RegisterHTTP != nil {
 		r.hooks.RegisterHTTP(r.metricsSrv.ExtraRoutes, r)
 	}

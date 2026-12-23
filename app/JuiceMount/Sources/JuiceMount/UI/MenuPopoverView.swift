@@ -1,3 +1,4 @@
+import ControlPortClient
 import SwiftUI
 
 /// The popover shown when the user clicks the menu bar icon.
@@ -233,7 +234,7 @@ struct MenuPopoverView: View {
         DispatchQueue.global(qos: .utility).async {
             var items: [ProjectLeaseItem] = []
             if let url = URL(string: "http://\(metricsAddr)/project-leases"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlPort.body(of: url),
                let body = try? JSONDecoder().decode(ProjectLeaseStatusBody.self, from: data),
                body.enabled, body.supported {
                 items = (body.projects ?? []).filter { $0.state != "idle" }
@@ -263,7 +264,7 @@ struct MenuPopoverView: View {
                 req.setValue("1", forHTTPHeaderField: "X-JM-Control")
                 req.timeoutInterval = 10
                 let sem = DispatchSemaphore(value: 0)
-                URLSession.shared.dataTask(with: req) { _, _, error in
+                URLSession.shared.controlTask(with: req) { _, _, error in
                     if let error {
                         NFSBridge.appLog("project-leases release \(project) failed: \(error)")
                     }
@@ -394,7 +395,7 @@ struct MenuPopoverView: View {
         DispatchQueue.global(qos: .utility).async {
             // /health — 4 components
             if let url = URL(string: "http://\(metricsAddr)/health"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlPort.body(of: url),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let comps = obj["components"] as? [String: String] {
                 let r = comps["redis"] ?? ""
@@ -642,7 +643,7 @@ struct MenuPopoverView: View {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("1", forHTTPHeaderField: "X-JM-Control")
-            URLSession.shared.dataTask(with: req) { data, _, err in
+            URLSession.shared.controlTask(with: req) { data, _, err in
                 if let err = err {
                     NSLog("[JuiceMount] verify-pins failed: %@",
                           err.localizedDescription)
@@ -705,7 +706,7 @@ struct MenuPopoverView: View {
             var snapshots: Int = 0
             var source: String = "Time Machine local snapshots"
             var errMsg: String?
-            URLSession.shared.dataTask(with: req) { data, _, err in
+            URLSession.shared.controlTask(with: req) { data, _, err in
                 defer { sem.signal() }
                 if let err = err { errMsg = err.localizedDescription; return }
                 guard let data = data,
@@ -763,7 +764,7 @@ struct MenuPopoverView: View {
             var freedGB: Double = 0
             var filesRemoved: Int = 0
             var errMsg: String?
-            URLSession.shared.dataTask(with: req) { data, _, err in
+            URLSession.shared.controlTask(with: req) { data, _, err in
                 defer { sem.signal() }
                 if let err = err { errMsg = err.localizedDescription; return }
                 guard let data = data,

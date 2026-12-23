@@ -11,7 +11,9 @@ import json
 from pathlib import Path
 import sys
 import time
-from urllib.request import urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "perf" / "lib"))
+from control_port import urlopen  # noqa: E402
 
 
 MAX_SAMPLES = 3000
