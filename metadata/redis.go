@@ -1999,6 +1999,9 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		// re-read the authoritative value and let the backend decide. Costs one
 		// round trip, and only on the rare shrink — an append-only write stream
 		// (the common case) never takes this path at all.
+		if rc.takenNumber(&evt) {
+			return
+		}
 		existing := rc.store.LookupByPath(evt.Path)
 		// The mirror has this inode at another name, so either the event or the
 		// mirror missed a rename. Taking the event's word would hide the other
@@ -2096,6 +2099,9 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 			// The sender has only a temporary inode yet; the handles this mirror
 			// gave out carry the one it knows.
 			evt.Inode = oldRow.Inode
+		}
+		if rc.takenNumber(&evt) {
+			return
 		}
 		verdict := renameRow
 		unknown := evt.IsDir && rc.store.ownerOf(evt.Inode) == nil

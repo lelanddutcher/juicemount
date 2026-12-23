@@ -804,6 +804,31 @@ func (s *Store) ownerOf(inode uint64) *Entry {
 	return nil
 }
 
+// takenNumber keeps an event from taking over a temporary inode that this client
+// uses for another name: a handle of that file would lead to the sender's, and a
+// write through it into the wrong file. Versions that count these numbers from 1
+// still send them. true: the event is done with, the folders are read instead.
+func (rc *RedisClient) takenNumber(evt *MetadataEvent) bool {
+	if !syntheticInode(evt.Inode) {
+		return false
+	}
+	at, _ := rc.store.SyntheticHandlePath(evt.Inode)
+	if e := rc.store.LookupByInode(evt.Inode); e != nil {
+		at = e.Path
+	}
+	if at == "" || at == evt.Path || at == evt.OldPath {
+		return false
+	}
+	if rc.requeueFolderOf(evt.Path) {
+		if evt.OldPath != "" {
+			rc.requeueFolderOf(evt.OldPath)
+		}
+		return true
+	}
+	evt.Inode = NewSyntheticInode()
+	return false
+}
+
 // folderRename decides what a rename event of a folder does to the mirror.
 type folderRename int
 
