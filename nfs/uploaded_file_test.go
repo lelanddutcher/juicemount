@@ -563,14 +563,17 @@ func TestRefusedLastStepIsLogged(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = jmlog.Init(jmlog.Config{Stderr: os.Stderr}) })
 	u := startEndless(t, "refused", smallFile, false, nil)
-	u.refuseEnds(2)
-	u.drain(4)
+	u.refuseEnds(1)
+	u.drain(2)
 	if u.refuse != 0 {
-		t.Fatal("precondition: the last step was refused two times more")
+		t.Fatal("precondition: the last step was refused twice")
 	}
 	count := func() int { return bytes.Count(logs.Bytes(), []byte("the last step of an upload was refused")) }
-	if n := count(); n != 1 {
-		t.Errorf("%d lines for two refusals in one minute, want 1", n)
+	for range 2 { // the second time after one more refusal
+		if n := count(); n != 1 {
+			t.Errorf("%d lines for the refusals of one minute, want 1", n)
+		}
+		u.d.noteRefusedEnd(u.name)
 	}
 	u.d.refusedEnds.last[u.name] = time.Now().Add(-61 * time.Second)
 	u.d.noteRefusedEnd(u.name)
