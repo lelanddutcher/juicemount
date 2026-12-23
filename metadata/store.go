@@ -414,6 +414,9 @@ type Store struct {
 	syntheticHandles map[uint64]string
 	syntheticOrder   []uint64
 
+	// fileInodes: the numbers one file has had (file_identity.go). Own lock.
+	fileInodes fileIdentities
+
 	// serve holds the lazily-prepared SQLite serve statements used by the
 	// SQLite-direct serve path (JM_SERVE_FROM_SQLITE / JM_READDIR_PAGINATED,
 	// serving-layer-decision.md §Item 1/2). Prepared against the *sql.DB pool
@@ -2147,6 +2150,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		inode   uint64
 		version MirrorToken
 		isDir   bool
+		local   bool
 		span    spanPreimage
 	}
 	snapshots := make([]*Entry, len(batch))
@@ -2159,7 +2163,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		snapshots[i] = e
 		if old := s.pathCache[e.Path]; old != nil {
 			cached[e.Path] = cachePreimage{present: true, inode: old.Inode, version: old.Version,
-				isDir: old.IsDir, span: spanPreimage{mtimeNS: old.Mtime.UnixNano(),
+				isDir: old.IsDir, local: old.LocalOnly, span: spanPreimage{mtimeNS: old.Mtime.UnixNano(),
 					reportedNS: old.NFSMtime().UnixNano(), size: old.Size}}
 		}
 	}
@@ -2419,6 +2423,10 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	for _, e := range committed {
 		if s.onFreshSize != nil && expected != nil && !e.IsDir {
 			s.onFreshSize(e.Path, e.Size)
+		}
+		if old := cached[e.Path]; expected != nil && old.present && !old.isDir && !old.local && !e.IsDir {
+			// The row had a local number from another client's event.
+			s.AdoptFileInode(old.inode, e.Inode)
 		}
 		s.publishEntryLocked(e)
 	}

@@ -36,6 +36,9 @@ type volumeRedis struct {
 	subs map[net.Conn]bool
 	// late, when set, sees each reply that is ready to go; it can wait.
 	late func(cmd, key string)
+	// noEcho: what the server publishes does not come back to it. (A late
+	// echo of a delete or rename can hold up the next upload of the name.)
+	noEcho bool
 }
 
 func startVolumeRedis(t *testing.T, root string) *volumeRedis {
@@ -100,7 +103,12 @@ func (m *volumeRedis) serve(c net.Conn) {
 			m.subs[c] = cmd == "PSUBSCRIBE"
 			m.mu.Unlock()
 		case "PUBLISH":
-			m.send(false, bulks("message", args[1], args[2]))
+			m.mu.Lock()
+			drop := m.noEcho
+			m.mu.Unlock()
+			if !drop {
+				m.send(false, bulks("message", args[1], args[2]))
+			}
 			reply = ":1\r\n"
 		case "LLEN":
 			reply = ":0\r\n"

@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"io"
 	"io/fs"
+	mathrand "math/rand/v2"
 	"net"
 	"os"
 	"path"
@@ -92,9 +93,6 @@ type JuiceMountHandler struct {
 	previewReadAt    func(*os.File, []byte, int64) (int, error)
 	previewAfterRead func(previewJob, []byte, int64)
 	previewFinished  func(previewJob)
-
-	// Synthetic inode counter for locally-created entries (atomic)
-	inodeCounter atomic.Uint64
 
 	// Write size tracking: path → latest known size (for WCC accuracy).
 	// Sticky — entries persist after writers close (QA-16: concurrent
@@ -1692,9 +1690,11 @@ func (h *JuiceMountHandler) SetRedisClient(rc *metadata.RedisClient) {
 }
 
 // nextSyntheticInode returns a unique inode for locally-created entries.
-// Uses high bit set to distinguish from JuiceFS inodes.
+// Uses high bit set to distinguish from JuiceFS inodes. The number is random,
+// not counted: rows keep theirs across a restart, and those of other clients
+// arrive with their events. One number is one file (metadata.NoteFileInode).
 func (h *JuiceMountHandler) nextSyntheticInode() uint64 {
-	return h.inodeCounter.Add(1) | (1 << 63)
+	return mathrand.Uint64() | 1<<63
 }
 
 // incActiveWriter records that a new write handle is in flight for this path.
@@ -2486,7 +2486,20 @@ func (h *JuiceMountHandler) Change(fs billy.Filesystem) billy.Change {
 	if _, ok := fs.(*deletedHandleFS); ok {
 		return deletedHandleChange{}
 	}
+	switch f := fs.(type) {
+	case *juiceFS:
+		return &juiceChange{handler: h, file: f.file}
+	case *continuationFS:
+		return &juiceChange{handler: h, file: f.file}
+	}
 	return &juiceChange{handler: h}
+}
+
+// noteFileInode records which file of the volume the mirror row inode is.
+func (h *JuiceMountHandler) noteFileInode(inode uint64, info os.FileInfo) {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		h.store.NoteFileInode(inode, st.Ino)
+	}
 }
 
 // FSStat fills in filesystem statistics.
@@ -2536,8 +2549,17 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 		// below. Both kinds can lose their inodeCache entry when the reconcile
 		// swaps in JuiceFS's real inode, stranding the client's handle → ESTALE.
 		// RecordSyntheticHandle no-ops for real inodes.
-		h.store.RecordSyntheticHandle(e.Inode, fullPath)
-		return h.export.handle(e.Inode)
+		inode := e.Inode
+		// A save that waits here has the handle that its writer holds. The row
+		// can be of the file it replaces: a folder read brings that back.
+		if spool := h.spool.Load(); spool != nil {
+			if save, ok := spool.LookupActive(fullPath); ok && save.Inode() != 0 && save.Inode() != inode &&
+				(syntheticInode(save.Inode()) || h.store.LookupByInode(save.Inode()) != nil) {
+				inode = save.Inode()
+			}
+		}
+		h.store.RecordSyntheticHandle(inode, fullPath)
+		return h.export.handle(inode)
 	}
 
 	// Fallback: entry not in cache yet (just created, or FUSE-only).
@@ -2575,9 +2597,19 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 	// LOOKUP that succeeds.
 	isDir := false
 	// (parameter `path` shadows the package here; use string concat.)
+	var volumeInode uint64
 	if fi, ok := h.lstatRel(metrics.FUSESrcForeground, fullPath, 2*time.Second); ok && fi != nil {
 		isDir = fi.IsDir()
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && fi.Mode().IsRegular() {
+			volumeInode = st.Ino
+		}
 	}
+	// The number comes from the name, so a former file at this name can have
+	// it. Its handle must not lead to this file.
+	if former, known := h.store.FileOnVolume(inode); known && former != volumeInode {
+		inode = h.nextSyntheticInode()
+	}
+	h.store.NoteFileInode(inode, volumeInode)
 	entry := metadata.MakeEntry(fullPath, isDir, 0, time.Now(), inode)
 	h.noteSingleChildInsert(fullPath)
 	h.store.InsertToCache(entry)
@@ -2688,7 +2720,7 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 		// (no Redis shadow); this is their recovery path.
 		if inode&(1<<63) != 0 {
 			if p, ok := h.store.SyntheticHandlePath(inode); ok {
-				return &juiceFS{handler: h}, splitPath(p), nil
+				return h.fileFS(inode, h.store.LookupByPath(p)), splitPath(p), nil
 			}
 		}
 
@@ -2738,6 +2770,65 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 
 	parts := splitPath(e.Path)
 	return h.continuationFS(inode, e), parts, nil
+}
+
+// fileFS serves the handle inode, which leads to the row e.
+func (h *JuiceMountHandler) fileFS(inode uint64, e *metadata.Entry) *juiceFS {
+	if e == nil || !e.Mode.IsRegular() {
+		return &juiceFS{handler: h}
+	}
+	return &juiceFS{handler: h, file: inode}
+}
+
+// checkHandle refuses a write whose handle is of another file than inode, the
+// one that has the name now: another client replaced the file, or this client
+// renamed one over it. STALE makes the client look the name up again. The
+// caller owns the name.
+func (jfs *juiceFS) checkHandle(name string, inode uint64) error {
+	if jfs.file == 0 || jfs.handler.store.SameFile(jfs.file, inode) {
+		return nil
+	}
+	jmlog.Warn("refusing a write through the handle of a file that was replaced",
+		"path", name, "handle_inode", fmt.Sprintf("%x", jfs.file), "inode", fmt.Sprintf("%x", inode))
+	return &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
+}
+
+// checkHandleName is checkHandle against what this client knows of name: its
+// save that waits there, or the mirror row. A row can have a local number that
+// another client's event brought; that says nothing about the file.
+func (jfs *juiceFS) checkHandleName(name string) error {
+	if jfs.file == 0 {
+		return nil
+	}
+	name = strings.TrimPrefix(name, "/")
+	if spool := jfs.handler.spool.Load(); spool != nil {
+		if save, ok := spool.LookupActive(name); ok && save.Inode() != 0 {
+			return jfs.checkHandle(name, save.Inode())
+		}
+	}
+	e := jfs.handler.store.LookupByPath(name)
+	if e == nil || jfs.handler.store.SameFile(jfs.file, e.Inode) {
+		return nil
+	}
+	inode, known := jfs.handler.store.FileOnVolume(e.Inode)
+	if !known {
+		return nil
+	}
+	// The row can also be older than the handle's file: a folder read brings
+	// back the version that our save replaces. The volume decides.
+	if !pin.IsOffline() {
+		info, ok := jfs.handler.lstatRel(metrics.FUSESrcForeground, name, fuseStatTimeout())
+		if !ok {
+			return errFUSETimeout
+		}
+		if info == nil {
+			return nil
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			inode = st.Ino
+		}
+	}
+	return jfs.checkHandle(name, inode)
 }
 
 func (h *JuiceMountHandler) deletedHandleFromShadow(inode uint64, shadow metadata.EvictedShadow) (billy.Filesystem, []string, error) {
@@ -2833,6 +2924,11 @@ func (h *JuiceMountHandler) tryRecoverEvicted(inode uint64) (*metadata.Entry, bo
 		h.recoveryNegative[inode] = time.Now().Add(5 * time.Second)
 		h.recoveryMu.Unlock()
 		return nil, false
+	}
+	// The name has another file now (deleted and saved again). Its row stays:
+	// the handle reads by name, and a write is refused (checkHandle).
+	if at := h.store.LookupByPath(strings.TrimLeft(shadow.Path, "/")); at != nil && at.Inode != inode {
+		return at, false
 	}
 
 	// Task #92: a spool-resident (not-yet-drained) write logically EXISTS even
@@ -2939,6 +3035,9 @@ func splitPath(p string) []string {
 // and proxying file I/O to the JuiceFS FUSE mount.
 type juiceFS struct {
 	handler *JuiceMountHandler
+	// file is the inode of the handle this value serves, if that is a file's
+	// (FromHandle). Reads follow the name. A write must reach that file only.
+	file uint64
 	// retryPrincipal is the RPC credential of the request this value serves
 	// (defense in depth only); see SetMutationPrincipal.
 	retryPrincipal string
@@ -4288,6 +4387,9 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			if flag&os.O_TRUNC != 0 && openFlags&(os.O_RDWR|os.O_WRONLY) == 0 {
 				openFlags |= os.O_WRONLY
 			}
+			if err := jfs.checkHandleName(filename); err != nil {
+				return nil, err
+			}
 			f, err := jfs.openFileExpected(filename, openFlags, perm, cohort)
 			if err != nil {
 				return nil, err
@@ -4309,6 +4411,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 						wf.release()
 						return nil, publishErr
 					}
+					jfs.handler.noteFileInode(e.Inode, info)
 					expected = published.Version
 				}
 				err := wf.bind(expected)
@@ -4325,6 +4428,14 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 						return nil, metadata.ErrMirrorConflict
 					}
 					err = wf.bind(expected)
+				}
+				if err == nil && jfs.file != 0 {
+					// The mirror can be older than the volume; the descriptor
+					// is of the file that takes the bytes.
+					if st, ok := wf.identity.Sys().(*syscall.Stat_t); ok {
+						jfs.handler.store.AdoptFileInode(jfs.file, st.Ino)
+						err = jfs.checkHandle(filename, st.Ino)
+					}
 				}
 				if err != nil {
 					wf.release()
@@ -4866,6 +4977,9 @@ func (jfs *juiceFS) TruncateFile(filename string, size int64) (bool, error) {
 	if entry == nil || entry.IsDir {
 		return true, os.ErrNotExist
 	}
+	if err := jfs.checkHandleName(filename); err != nil {
+		return true, err
+	}
 	sentry, err := spool.OpenWrite(filename)
 	if err != nil {
 		return true, err
@@ -5136,6 +5250,7 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 		return nil, err
 	}
 	e = committed
+	jfs.handler.noteFileInode(e.Inode, createdInfo)
 	op.poison = false
 
 	// QA-19: Create returns a writeFile whose Close calls decActiveWriter.
@@ -5939,6 +6054,7 @@ func (jfs *juiceFS) Root() string { return "/" }
 // juiceChange implements billy.Change for write operations.
 type juiceChange struct {
 	handler *JuiceMountHandler
+	file    uint64 // see juiceFS.file
 }
 
 // deletedHandleChange accepts late metadata updates on an already-unlinked
@@ -5987,6 +6103,9 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 		backendError                                                           string
 	}
 	result, err := runNamespaceOperation(h, []string{rel}, func(op *namespaceOperation) (chmodResult, error) {
+		if err := (&juiceFS{handler: h, file: jc.file}).checkHandleName(rel); err != nil {
+			return chmodResult{}, err
+		}
 		// Admission precedes this metadata write. During a legacy FULL hold,
 		// UpdateMode refuses before any backend chmod can touch the path.
 		if err := h.store.UpdateMode(rel, mode); err != nil {
