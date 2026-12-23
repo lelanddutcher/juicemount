@@ -18,6 +18,11 @@ import (
 // resetFUSEDataGateCounts empties both gate counters (tests that hold slots
 // without their releases).
 func resetFUSEDataGateCounts() {
+	// A read-ahead of an earlier test can still hold a slot. It gives the slot
+	// back after the reset, and the count would then stay too low.
+	for end := time.Now().Add(2 * time.Second); (fuseDataInFlight.Load() > 0 || fuseBackgroundInFlight.Load() > 0) && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
 	fuseDataInFlight.Store(0)
 	fuseBackgroundInFlight.Store(0)
 }
