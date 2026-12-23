@@ -115,6 +115,7 @@ type JuiceMountHandler struct {
 	namespace              namespaceCoordinator
 	completedMutations     completedMutations
 	continuations          continuationGate
+	refusedWrites          sync.Map // name -> time of the first refusal; sendAgain
 	metadataPrepareMu      sync.Mutex
 	metadataPrepareStop    chan struct{}
 	metadataPrepareDone    chan struct{}
@@ -1227,8 +1228,8 @@ func (h *JuiceMountHandler) invalidatePooledFDTree(inMountPath string) {
 //
 // READ SLOTS ONLY — the name is a misnomer inherited from the original patch
 // and the misconception behind it. `juicemount:metadata` is NOT a remote-only
-// channel: it replays this process's own writes, and MetadataEvent carries no
-// origin field, so applyEvent cannot distinguish them. Invalidating the WRITE
+// channel: it replays this process's own writes, and MetadataEvent carried no
+// origin field, so applyEvent could not distinguish them. Invalidating the WRITE
 // slot here therefore tore down our own in-flight write — it silently lost
 // xattrs on every copy, because macOS rewrites the ._ AppleDouble sidecar once
 // per xattr and each drain published an event back at us. See
@@ -4229,10 +4230,17 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			}
 			return f, nil
 		}
-		if cohort != nil {
-			return runNamespaceOperationUntil(jfs.handler, []string{filename}, deadline, work, closeNamespaceFile)
+		open := func(op *namespaceOperation) (billy.File, error) {
+			f, err := work(op)
+			if op.mutated || op.poison {
+				return f, err
+			}
+			return f, jfs.handler.sendAgain(filename, err)
 		}
-		return runNamespaceOperation(jfs.handler, []string{filename}, work, closeNamespaceFile)
+		if cohort != nil {
+			return runNamespaceOperationUntil(jfs.handler, []string{filename}, deadline, open, closeNamespaceFile)
+		}
+		return runNamespaceOperation(jfs.handler, []string{filename}, open, closeNamespaceFile)
 	}
 	return jfs.openFile(filename, flag, perm)
 }

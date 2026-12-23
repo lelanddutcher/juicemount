@@ -342,7 +342,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	defer unlock()
 	expected, err := f.validateBinding()
 	if err != nil {
-		return 0, err
+		return 0, f.handler.sendAgain(f.name, err)
 	}
 	releaseData, ok := acquireFUSEData()
 	if !ok {
