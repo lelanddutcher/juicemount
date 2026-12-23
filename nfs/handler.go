@@ -4506,11 +4506,6 @@ func (jfs *juiceFS) StatCacheOnly(filename string) (os.FileInfo, bool) {
 		}
 	}
 	if e := jfs.handler.store.LookupByPath(filename); e != nil {
-		if spool := jfs.handler.spool.Load(); spool != nil && !e.IsDir {
-			if save, ok := spool.LookupActive(filename); ok {
-				return spoolFileInfoForEntry(path.Base(filename), save), true // as Lstat
-			}
-		}
 		return jfs.entryToFileInfo(e), true
 	}
 	// Flicker fix: a name being actively written/downloaded lives only in the

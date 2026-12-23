@@ -470,7 +470,12 @@ func oneWay(w int, a, ax, b, bx, mount string, n int, watch time.Duration, keep 
 			})
 			use(second, func(c *client) {
 				at, _, err := c.date(moved)
-				sum(err == nil && at == f.last, &res.RenamedTwo)
+				for end := time.Now().Add(20 * time.Second); err != nil && time.Now().Before(end); at, _, err = c.date(moved) {
+					time.Sleep(100 * time.Millisecond) // the new name is not here yet
+				}
+				if sum(err == nil && at == f.last, &res.RenamedTwo); err != nil || at != f.last {
+					log.Printf("%s on the second client: %d ns off, %v", moved, at-f.last, err)
+				}
 			})
 			keep(moved, f.last)
 			return
@@ -583,6 +588,25 @@ func timing(a, ax, mount string, n int) {
 	}
 	n = min(n, 400)
 	inPlace := measure(fh)
+	// How often the date moves for a program that writes in place and looks.
+	moves := func(fh []byte) (count int) {
+		last, _, _ := c.attr(fh)
+		stop := time.Now().Add(5 * time.Second)
+		for next := time.Now(); time.Now().Before(stop); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(next) { // ten WRITEs a second
+				next = next.Add(100 * time.Millisecond)
+				if err := c.write(fh, 0, data[:4096]); err != nil {
+					log.Fatal(err)
+				}
+			}
+			if at, _, err := c.attr(fh); err == nil && at != last {
+				last = at
+				count++
+			}
+		}
+		return count
+	}
+	inPlaceMoves := moves(fh)
 	// The uploads of many small files, timed by the server's own log.
 	parallel(200, 1, func(i int) {
 		if _, err := c.put(fmt.Sprintf("%s/u%d", dir, i), body(size, 1)); err != nil {
@@ -594,6 +618,7 @@ func timing(a, ax, mount string, n int) {
 			log.Fatal("no upload")
 		}
 	}
-	out, _ := json.Marshal(map[string]any{"dir": dir, "write_waiting_us": waiting, "write_in_place_us": inPlace})
+	out, _ := json.Marshal(map[string]any{"dir": dir, "write_waiting_us": waiting, "write_in_place_us": inPlace,
+		"date_moves_of_50_writes_in_place": inPlaceMoves})
 	fmt.Println(string(out))
 }

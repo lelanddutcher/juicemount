@@ -332,3 +332,84 @@ func TestListingVerifierDuringAWrite(t *testing.T) {
 		t.Error("the listing starts over when a WRITE moves the date")
 	}
 }
+
+// The app stopped after an atomic save had taken its name on the server, and an
+// application had set a date since. The save must not conflict with itself.
+func TestLandedReplacementWithANewDateIsOurs(t *testing.T) {
+	spool, d := newTestDrainer(t, DrainerConfig{MaxAttempts: 5, BackoffBase: time.Millisecond})
+	const name = "proj/edit.prproj"
+	dest := writeBackendFile(t, d, name, []byte("version 1 on the server"))
+	mirrorSeesBackend(t, spool, name, dest)
+	payload := patternedPayload(2<<20, 2)
+	e := writeSpoolEntry(t, spool, name+".tmp", payload)
+	if _, _, err := spool.MigrateForRename(name+".tmp", name); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dest+".stage", payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dest+".stage", dest); err != nil {
+		t.Fatal(err)
+	}
+	want := time.Unix(1500000000, 123456789)
+	if _, err := e.setDate(want, false); err != nil {
+		t.Fatal(err)
+	}
+	probeDrainLoop(d)
+	assertOnlyOwnFile(t, spool, e, dest, payload)
+	if fi, err := os.Stat(dest); err != nil || !fi.ModTime().Equal(want) {
+		t.Errorf("the server's date is %v, %v; want %v", fi.ModTime(), err, want)
+	}
+}
+
+// An application sets the date while the end of an upload is held.
+func TestDateSetWhileTheEndIsHeld(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	d.ns = jfs.handler
+	const name = "clip.mov"
+	failLastStepOnce(d, name, func() {})
+	simulateNFSCreateThenWrite(t, jfs, name, patternedPayload(9000, 1), 9000)
+	spool.sweepOnce(0)
+	drainAllForTest(t, d)
+	want := time.Unix(1500000000, 123456789)
+	if err := jfs.handler.Change(jfs).Chtimes(name, want, want); err != nil {
+		t.Fatal(err)
+	}
+	untilNothingHeld(t, spool, d)
+	if fi, err := os.Stat(filepath.Join(root, name)); err != nil || !fi.ModTime().Equal(want) {
+		t.Errorf("the server's date is %v, %v; want %v", fi.ModTime(), err, want)
+	}
+	if fi, err := jfs.Lstat(name); err != nil || !fi.ModTime().Equal(want) {
+		t.Errorf("the date shown is %v, %v; want %v", fi.ModTime(), err, want)
+	}
+}
+
+// Our file had an old date, then our own write moved it. A teammate's save with
+// that old date again must not look like the version we had.
+func TestTeammateBringsBackOurOldDate(t *testing.T) {
+	p := startPeerApp(t)
+	defer p.stop()
+	stampAsJuiceFS(t, p)
+	c := p.dial()
+	const name = "/f.mov"
+	body := (&oldHandleCase{T: t, p: p, c: c, name: name}).uploadedFile()
+	old := time.Now().Add(-48 * time.Hour)
+	if err := c.setAttr(c.handleOf(t, name), dateAttr(old.UnixNano())); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.append(name, int64(len(body)), oneLine); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.WriteFile(p.volume(name), patternedPayload(700, 9), 0o644), os.Chtimes(p.volume(name), old, old)); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(20 * time.Second); c.sizeOf(name) != 700; time.Sleep(20 * time.Millisecond) {
+		p.redis.changed("i", name)
+		if time.Now().After(end) {
+			t.Fatal("the change did not arrive")
+		}
+	}
+	if at, err := c.date(name); err != nil || at == old.UnixNano() {
+		t.Errorf("the date is again the one of our own version, %v", err)
+	}
+}
