@@ -395,6 +395,8 @@ func (h *JuiceMountHandler) renameLanded(row *metadata.Entry, oldpath, newpath s
 	oldInfo, err := h.volumeLstat(oldpath)
 	if err == nil && oldInfo != nil {
 		*source = fileInode(oldInfo)
+	} else if err != nil && row != nil && !syntheticInode(row.Inode) {
+		*source = row.Inode // the volume did not say, but the mirror knows the file
 	}
 	if err != nil || oldInfo != nil {
 		return false, err
@@ -409,9 +411,9 @@ func (h *JuiceMountHandler) renameLanded(row *metadata.Entry, oldpath, newpath s
 // settleRename ends a rename that failed half way, forward when a part of it
 // happened: a save that already moved in the spool takes the file on the
 // volume with it. moved reports that newpath now is what oldpath was. source is
-// the file that had oldpath on the volume when the rename failed; it is set at
-// the first look. Another client can put its own file there while this is
-// repeated, and that file stays where it is.
+// the file that had oldpath on the volume when the rename failed (renameLanded),
+// or 0 when nobody knew it. Another client can put its own file there while this
+// is repeated, so only that one file moves, and an unknown one never does.
 func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath string, localMoved bool, source *uint64) (moved bool, err error) {
 	for _, name := range []string{oldpath, newpath} {
 		if err := h.journalHolds(name); err != nil {
@@ -422,10 +424,7 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 	if err != nil {
 		return false, err
 	}
-	if oldInfo != nil && *source == 0 {
-		*source = fileInode(oldInfo)
-	}
-	if oldInfo != nil && localMoved && !h.waitsHere(oldpath) && fileInode(oldInfo) == *source {
+	if oldInfo != nil && localMoved && !h.waitsHere(oldpath) && *source != 0 && fileInode(oldInfo) == *source {
 		if err := h.fsRename(oldpath, newpath); err != nil && !os.IsNotExist(err) {
 			return false, err
 		}

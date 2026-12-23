@@ -343,16 +343,33 @@ func TestSettledRename(t *testing.T) {
 		}
 		requireVolume(t, root, "a.mov", []byte("content"))
 	})
-	for _, teammate := range []bool{false, true} {
-		t.Run(fmt.Sprintf("the file on the volume follows its save, teammate=%v", teammate), func(t *testing.T) {
+	for _, tc := range []struct {
+		teammate, noFirstLook, unknown bool
+	}{
+		{}, {teammate: true},
+		{noFirstLook: true}, {noFirstLook: true, teammate: true},
+		{noFirstLook: true, unknown: true},
+	} {
+		teammate := tc.teammate
+		t.Run(fmt.Sprintf("the file on the volume follows its save, %+v", tc), func(t *testing.T) {
 			jfs, _, _, root := newSpoolWiredHandlerNoDrain(t)
 			store := jfs.handler.store
 			seedFile(t, jfs, store, root, "a.mov", []byte("on the volume"))
 			row := store.LookupByPath("a.mov")
 			simulateNFSCreateThenWrite(t, jfs, "b.mov", []byte("waits here"), 10) // what the spool's move left
 			var source uint64
+			want := inodeOfPath(t, filepath.Join(root, "a.mov"))
+			if tc.unknown { // the mirror has only a local number for the file
+				copied := *row
+				copied.Inode, want = jfs.handler.nextSyntheticInode(), 0
+				row = &copied
+			}
+			wasOffline := pin.IsOffline()
+			t.Cleanup(func() { pin.SetOffline(wasOffline) })
+			pin.SetOffline(tc.noFirstLook) // the volume does not say what it holds
 			landed, err := jfs.handler.renameLanded(row, "a.mov", "b.mov", true, &source)
-			if err != nil || landed || source != inodeOfPath(t, filepath.Join(root, "a.mov")) {
+			pin.SetOffline(wasOffline)
+			if (err != nil) != tc.noFirstLook || landed || source != want {
 				t.Fatalf("precondition: landed=%v source=%d %v", landed, source, err)
 			}
 			if teammate { // puts a file of their own at the old name meanwhile
@@ -368,6 +385,13 @@ func TestSettledRename(t *testing.T) {
 				}
 				if store.LookupByPath("a.mov") == nil {
 					t.Fatal("the teammate's file is not listed")
+				}
+				return
+			}
+			if tc.unknown { // whose file it is nobody can tell: it stays, and both names are listed
+				requireVolume(t, root, "a.mov", []byte("on the volume"))
+				if store.LookupByPath("a.mov") == nil || store.LookupByPath("b.mov") == nil {
+					t.Fatal("a name is missing in the list")
 				}
 				return
 			}
