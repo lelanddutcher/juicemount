@@ -190,7 +190,7 @@ final class ThumbnailProvider: QLThumbnailProvider {
             return
         }
 
-        if let err = fetchError {
+        if let err = fetchError, !(err is ControlPortError) { // a refusal is the 403 below
             switch (err as NSError).code {
             case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost:
                 fail("error(daemon-down)", code: 503) // app not running

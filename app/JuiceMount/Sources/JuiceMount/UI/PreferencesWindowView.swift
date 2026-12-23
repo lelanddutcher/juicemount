@@ -263,6 +263,9 @@ struct PreferencesWindowView: View {
                                 if clean != newValue { preferences.metricsAddr = clean }
                             }
                     }
+                    if !preferences.metricsAddr.hasPrefix("127.0.0.1:") {
+                        footnote("Use 127.0.0.1 and a port. At another address the app can't control the volume.")
+                    }
                 }
             } footer: {
                 footnote("Local loopback endpoints for the built-in NFS server and its control plane. Changed addresses are saved while the mounted server keeps its current configuration. They remain pending until the volume can be safely restarted.")
@@ -826,7 +829,7 @@ struct PreferencesWindowView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(spoolDisableStatusUnknown
-                 ? "JuiceMount couldn't confirm whether copied files remain on this Mac. If the server is stopped, start it with the spool enabled before checking again. Otherwise, keep the setting on or explicitly save it off for a later full restart."
+                 ? spoolDisableRefusal ?? "JuiceMount couldn't confirm whether copied files remain on this Mac. If the server is stopped, start it with the spool enabled before checking again. Otherwise, keep the setting on or explicitly save it off for a later full restart."
                  : spoolDisableVerifiedEmpty
                  ? "The latest check found no unfinished changes, but another write can arrive before the setting is applied. Save the spool off only when copying to this volume has stopped. The current mount keeps its live setting."
                  : "\(spoolDisablePendingFiles) files pending (\(formatBytesPrefs(spoolDisablePendingBytes))); \(spoolDisablePendingSymlinks) links pending; \(spoolDisableFailedFiles) failed or declined. Saving the write spool off leaves the current mount unchanged, but applying that setting at a later full restart may strand copied changes on this Mac.")
@@ -1205,6 +1208,7 @@ struct PreferencesWindowView: View {
     @State private var spoolDisableFailedFiles = 0
     @State private var spoolDisableStatusUnknown = false
     @State private var spoolDisableVerifiedEmpty = false
+    @State private var spoolDisableRefusal: String?
     @State private var spoolDrainWaitActive = false
     @State private var spoolDisableCheckInFlight = false
 
@@ -1221,6 +1225,7 @@ struct PreferencesWindowView: View {
             let sp = await Task.detached { NFSBridge.spoolStatus(metricsAddr: metricsAddr) }.value
             await MainActor.run {
                 spoolDisableCheckInFlight = false
+                spoolDisableRefusal = sp?.refusal
                 switch sp?.safetyState ?? .unknown {
                 case .pending:
                     guard let sp else { return }
@@ -1336,6 +1341,7 @@ struct SpoolDrainWaitView: View {
     /// prevent). The user decides explicitly.
     @State private var endedWithFailures = false
     @State private var serverUnreachable = false
+    @State private var refusal: String?
     @State private var nilStreak = 0
     @State private var retryToken = 0
 
@@ -1359,7 +1365,7 @@ struct SpoolDrainWaitView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             } else if serverUnreachable {
-                Text("The queue state is unknown. The service may be unreachable or returned an incomplete status; continuing may leave files un-uploaded.")
+                Text(refusal ?? "The queue state is unknown. The service may be unreachable or returned an incomplete status; continuing may leave files un-uploaded.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if hasFetched {
@@ -1422,7 +1428,8 @@ struct SpoolDrainWaitView: View {
                     return
                 case .unknown:
                     nilStreak += 1
-                    if nilStreak >= 5 {
+                    refusal = sp?.refusal
+                    if nilStreak >= 5 || refusal != nil {
                         serverUnreachable = true
                         return
                     }

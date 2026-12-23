@@ -87,6 +87,12 @@ struct MenuPopoverView: View {
         VStack(alignment: .leading, spacing: 0) {
             warmupCard
             header
+            // The service answers, but not to this app: say it once, in place of
+            // the upload numbers.
+            if let refusal = server.spoolStatus?.refusal, isRunningLike {
+                pressureBanner(color: .red, text: refusal)
+                    .padding(.horizontal, 12)
+            }
             Divider()
             volumeSection
             activitySection
@@ -267,6 +273,7 @@ struct MenuPopoverView: View {
                 URLSession.shared.controlTask(with: req) { _, _, error in
                     if let error {
                         NFSBridge.appLog("project-leases release \(project) failed: \(error)")
+                        presentIfRefused("Done editing", error.localizedDescription)
                     }
                     sem.signal()
                 }.resume()
@@ -640,23 +647,16 @@ struct MenuPopoverView: View {
         let metricsAddr = server.preferences.metricsAddr
         DispatchQueue.global(qos: .userInitiated).async {
             guard let url = URL(string: "http://\(metricsAddr)/verify-pins") else { return }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("1", forHTTPHeaderField: "X-JM-Control")
-            URLSession.shared.controlTask(with: req) { data, _, err in
-                if let err = err {
-                    NSLog("[JuiceMount] verify-pins failed: %@",
-                          err.localizedDescription)
-                    return
-                }
-                guard let data = data,
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                else { return }
+            switch ControlPort.command(url) {
+            case .failure(let error):
+                NSLog("[JuiceMount] verify-pins failed: %@", error.localizedDescription)
+                presentIfRefused("Sync Now", error.localizedDescription)
+            case .success(let obj):
                 let n = obj["reenqueued"] as? Int ?? 0
                 let total = obj["total_pinned"] as? Int ?? 0
                 NSLog("[JuiceMount] verify-pins: re-enqueued %d / %d files", n, total)
                 DispatchQueue.main.async { refreshCacheStatus() }
-            }.resume()
+            }
         }
     }
 
@@ -674,7 +674,9 @@ struct MenuPopoverView: View {
             let report = NFSBridge.diagnose(metricsAddr: metricsAddr)
             DispatchQueue.main.async {
                 diagnoseBusy = false
-                if let report {
+                if let error = report?.error {
+                    presentRemediation(.generic(action: "Diagnose"), rawError: error)
+                } else if let report {
                     presentDiagnosis(report)
                 } else {
                     // The control plane itself didn't answer — that IS a
@@ -698,26 +700,18 @@ struct MenuPopoverView: View {
                 DispatchQueue.main.async { reclaimBusy = false }
                 return
             }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("1", forHTTPHeaderField: "X-JM-Control")
-            let sem = DispatchSemaphore(value: 0)
             var freedGB: Double = 0
             var snapshots: Int = 0
             var source: String = "Time Machine local snapshots"
             var errMsg: String?
-            URLSession.shared.controlTask(with: req) { data, _, err in
-                defer { sem.signal() }
-                if let err = err { errMsg = err.localizedDescription; return }
-                guard let data = data,
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                else { return }
+            switch ControlPort.command(url) {
+            case .failure(let error):
+                errMsg = error.localizedDescription
+            case .success(let obj):
                 if let f = obj["freed_gb"] as? Double { freedGB = f }
                 if let n = obj["snapshots_thinned"] as? Int { snapshots = n }
                 if let s = obj["source"] as? String, !s.isEmpty { source = s }
-                if let e = obj["error"] as? String { errMsg = e }
-            }.resume()
-            sem.wait()
+            }
             DispatchQueue.main.async {
                 reclaimBusy = false
                 refreshDiskSpace()
@@ -757,24 +751,16 @@ struct MenuPopoverView: View {
                 DispatchQueue.main.async { cacheClearBusy = false }
                 return
             }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("1", forHTTPHeaderField: "X-JM-Control")
-            let sem = DispatchSemaphore(value: 0)
             var freedGB: Double = 0
             var filesRemoved: Int = 0
             var errMsg: String?
-            URLSession.shared.controlTask(with: req) { data, _, err in
-                defer { sem.signal() }
-                if let err = err { errMsg = err.localizedDescription; return }
-                guard let data = data,
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                else { return }
+            switch ControlPort.command(url) {
+            case .failure(let error):
+                errMsg = error.localizedDescription
+            case .success(let obj):
                 if let f = obj["bytes_freed_gb"] as? Double { freedGB = f }
                 if let n = obj["files_removed"] as? Int { filesRemoved = n }
-                if let e = obj["error"] as? String { errMsg = e }
-            }.resume()
-            sem.wait()
+            }
             DispatchQueue.main.async {
                 cacheClearBusy = false
                 refreshDiskSpace()
@@ -1220,6 +1206,7 @@ struct MenuPopoverView: View {
                 spoolRecoverInFlight = false
                 if let result, !result.ok, let err = result.error {
                     NFSBridge.appLog("spool-recover \(action) failed: \(err)")
+                    presentIfRefused("Retry uploads", err)
                 }
                 server.refreshCacheStatus()
             }
@@ -1265,7 +1252,9 @@ struct MenuPopoverView: View {
                     clearFailedPreview = preview
                     showClearFailedConfirm = true
                 } else {
-                    // Nothing left to clear (e.g. a concurrent retry drained them).
+                    // Nothing left to clear (e.g. a concurrent retry drained them),
+                    // or the service refused to say.
+                    presentIfRefused("Clear failed uploads", preview?.error)
                     server.refreshCacheStatus()
                 }
             }
@@ -1285,6 +1274,7 @@ struct MenuPopoverView: View {
                     NFSBridge.appLog("clear-failed: discarded \(result.cleared) file(s), freed \(result.freedBytes) bytes")
                 } else if let err = result?.error {
                     NFSBridge.appLog("clear-failed confirm failed: \(err)")
+                    presentIfRefused("Clear failed uploads", err)
                 }
                 clearFailedPreview = nil
                 server.refreshCacheStatus()
@@ -2421,6 +2411,9 @@ struct MenuPopoverView: View {
     /// the spool stays enabled and boot recovery requeues them on the next
     /// Start — but the user should know uploads are pausing.)
     private var stopEverythingSpoolWarning: String {
+        if server.spoolStatus?.refusal != nil {
+            return "\n\nJuiceMount can't tell whether files still wait for upload. Files that wait stay on this Mac and upload after the next Start (keep the write spool enabled)."
+        }
         guard let s = server.spoolStatus, s.enabled, s.hasActivity else { return "" }
         return "\n\n\(s.pendingFiles) file\(s.pendingFiles == 1 ? "" : "s") (\(formatBytes(s.pendingBytes))) and \(s.pendingSymlinks) link\(s.pendingSymlinks == 1 ? "" : "s") are still pending — they stay queued on this Mac and resume on the next Start (keep the write spool enabled)."
     }

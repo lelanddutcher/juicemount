@@ -1001,13 +1001,15 @@ public enum NFSBridge {
     public struct DiagnoseReport: Codable, Equatable {
         public var overall: String = ""
         public var checks: [DiagnoseCheck] = []
+        public var error: String? // the checks did not run
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.overall = try c.decodeIfPresent(String.self, forKey: .overall) ?? ""
             self.checks = try c.decodeIfPresent([DiagnoseCheck].self, forKey: .checks) ?? []
+            self.error = try c.decodeIfPresent(String.self, forKey: .error)
         }
-        enum CodingKeys: String, CodingKey { case overall, checks }
+        enum CodingKeys: String, CodingKey { case overall, checks, error }
     }
 
     /// Run the on-demand "Why is it slow?" self-diagnosis. Blocking — call

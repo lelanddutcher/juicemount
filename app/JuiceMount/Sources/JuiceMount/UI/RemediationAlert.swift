@@ -1,4 +1,5 @@
 import AppKit
+import ControlPortClient
 
 /// RemediationAlert (B.3, 2026-05-17) replaces raw
 /// `showAlert(error.localizedDescription)` patterns with a structured
@@ -222,7 +223,9 @@ public func presentRemediation(
     let work = {
         let alert = NSAlert()
         alert.messageText = category.title
-        alert.informativeText = """
+        // The service refused the app itself. The category's causes and advice are
+        // about something else then.
+        alert.informativeText = rawError == ControlPort.refusedText ? rawError : """
             \(category.cause(for: rawError))
 
             Try this:
@@ -254,6 +257,13 @@ public func presentRemediation(
     } else {
         DispatchQueue.main.async(execute: work)
     }
+}
+
+/// Tells the user that the service refused the app. Every other result stays
+/// with the caller.
+func presentIfRefused(_ action: String, _ error: String?) {
+    guard let error, error == ControlPort.refusedText else { return }
+    presentRemediation(.generic(action: action), rawError: error)
 }
 
 /// Start refused by the helper gate: say why, offer the Login Items pane.

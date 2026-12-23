@@ -364,6 +364,16 @@ jobs:
             app/JuiceMount/Sources/JuiceMount/Core/EjectNowRunner.swift \
             app/JuiceMount/Sources/ControlPortClient/ControlPort.swift \
             app/JuiceMount/Tests/EjectNowContractProbe.swift
+          swiftc -parse-as-library -o "$scratch/refusal-probe" \
+            app/JuiceMount/Sources/JuiceMount/Core/UnmountHelperService.swift \
+            app/JuiceMount/Sources/JuiceMount/Core/EjectNowRunner.swift \
+            app/JuiceMount/Sources/JuiceMount/Core/SpoolStatus.swift \
+            app/JuiceMount/Sources/ControlPortClient/ControlPort.swift \
+            app/JuiceMount/Tests/ControlRefusalProbe.swift
+          JM_CONTROL_REFUSAL_PROBE="$scratch/refusal-probe" go test -count=1 -v -run '^TestSwiftShowsARefusal$' ./internal/controlport
+          swiftc -parse-as-library -o "$scratch/spool-status-probe" \
+            app/JuiceMount/Sources/JuiceMount/Core/SpoolStatus.swift app/JuiceMount/Tests/SpoolStatusDecisionProbe.swift
+          "$scratch/spool-status-probe"
       - name: Agent access probe and packaging verifier tests
         run: |
           scratch="$RUNNER_TEMP/p96"

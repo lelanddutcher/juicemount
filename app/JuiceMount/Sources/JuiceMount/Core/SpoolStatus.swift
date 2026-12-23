@@ -105,6 +105,10 @@ public extension NFSBridge {
             return hasActivity ? .pending : .verifiedEmpty
         }
 
+        /// Why the service refused to say what waits, as a sentence for the
+        /// user; nil for every other answer. The counts are then unknown, not 0.
+        public var refusal: String? { httpStatusCode == 403 ? error : nil }
+
         /// Only a complete response from the expected /spool status branch
         /// establishes the live switch state. The disabled branch carries an
         /// intentional error string, so its error is not a decode failure.

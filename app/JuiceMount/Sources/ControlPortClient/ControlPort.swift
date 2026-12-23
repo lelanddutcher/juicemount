@@ -13,6 +13,13 @@ public enum ControlPort {
     static let header = "X-JM-Control-Token"
     static let refusedHeader = "X-JM-Control-Refused"
 
+    /// What the user reads when the service refuses the app.
+    public static let refusedText = "JuiceMount's background service did not accept this app's request, so it did nothing. Click Stop, then Start. If this comes back, make sure that this Mac's disk has free space and that no other user of this Mac runs JuiceMount."
+
+    /// The refusal as an answer, in the shape of the service's own errors. A
+    /// caller that decodes the answer finds "ok" false and this text.
+    static let refusedAnswer = (try? JSONSerialization.data(withJSONObject: ["ok": false, "error": refusedText])) ?? Data()
+
     /// Used in place of URLSession.shared, which may write a request with its
     /// headers to the cache on disk.
     static let session: URLSession = {
@@ -35,10 +42,35 @@ public enum ControlPort {
         return reply.get()
     }
 
+    /// A command (POST) and its JSON answer. A refusal, an "error" from the
+    /// service and an answer that is not JSON are all failures, so no caller can
+    /// show them as done. Blocking: call off the main thread.
+    public static func command(_ url: URL) -> Result<[String: Any], Error> {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("1", forHTTPHeaderField: "X-JM-Control")
+        let done = DispatchSemaphore(value: 0)
+        let reply = Reply()
+        session.controlTask(with: request) { data, response, error in
+            reply.set(data, status: (response as? HTTPURLResponse)?.statusCode ?? 0, error: error)
+            done.signal()
+        }.resume()
+        done.wait()
+        if let error = reply.error { return .failure(error) }
+        guard let data = reply.get(),
+              let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(ControlPortError(text: "JuiceMount's background service sent an answer that this app can't read (HTTP \(reply.status))."))
+        }
+        if let text = answer["error"] as? String, !text.isEmpty {
+            return .failure(ControlPortError(text: text))
+        }
+        return .success(answer)
+    }
+
     static func token(for url: URL?) -> String? {
-        // "localhost" can lead to ::1, where another user may hold the port.
-        guard let url, url.scheme == "http", let port = url.port,
-              url.host == "127.0.0.1" || url.host == "::1" || url.host == "[::1]",
+        // Only to 127.0.0.1: another user can hold the same port at ::1 or at
+        // another 127.x address, and the name "localhost" can lead there.
+        guard let url, url.scheme == "http", let port = url.port, url.host == "127.0.0.1",
               let path = tokenFile(port: port) else { return nil }
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return nil }
@@ -71,9 +103,24 @@ public enum ControlPort {
     private final class Reply: @unchecked Sendable {
         private let lock = NSLock()
         private var data: Data?
-        func set(_ value: Data?) { lock.lock(); data = value; lock.unlock() }
+        // Written before the semaphore is signalled and read after it.
+        private(set) var status = 0
+        private(set) var error: Error?
+        func set(_ value: Data?, status: Int = 0, error: Error? = nil) {
+            lock.lock()
+            data = value
+            self.status = status
+            self.error = error
+            lock.unlock()
+        }
         func get() -> Data? { lock.lock(); defer { lock.unlock() }; return data }
     }
+}
+
+/// A call that the service answered, and that failed.
+public struct ControlPortError: LocalizedError {
+    public let text: String
+    public var errorDescription: String? { text }
 }
 
 extension URLSession {
@@ -81,6 +128,9 @@ extension URLSession {
     /// file and the call, it refused before it did anything; the call is then
     /// repeated once with the new token. A call on URLSession.shared runs on
     /// ControlPort.session.
+    ///
+    /// A call that stays refused ends with an Error whose text the user can
+    /// read. The response is the 403, and the data says the same text as JSON.
     public func controlTask(
         with request: URLRequest,
         completionHandler: @escaping (Data?, URLResponse?, Error?) -> Void
@@ -89,22 +139,35 @@ extension URLSession {
         let sent = ControlPort.token(for: request.url)
         let session = self === URLSession.shared ? ControlPort.session : self
         return session.dataTask(with: request.withControlToken(sent)) { data, response, error in
-            guard let http = response as? HTTPURLResponse,
-                  http.value(forHTTPHeaderField: ControlPort.refusedHeader) != nil,
-                  let now = ControlPort.token(for: request.url), now != sent else {
+            guard refused(response) else {
                 finish.call(data, response, error)
+                return
+            }
+            guard let now = ControlPort.token(for: request.url), now != sent else {
+                finish.refused(response)
                 return
             }
             // Not on the caller's session: its owner may have closed it by now.
             ControlPort.session.dataTask(with: request.withControlToken(now)) { data, response, error in
-                finish.call(data, response, error)
+                if refused(response) {
+                    finish.refused(response)
+                } else {
+                    finish.call(data, response, error)
+                }
             }.resume()
         }
     }
 }
 
+private func refused(_ response: URLResponse?) -> Bool {
+    (response as? HTTPURLResponse)?.value(forHTTPHeaderField: ControlPort.refusedHeader) != nil
+}
+
 private struct Completion: @unchecked Sendable {
     let call: (Data?, URLResponse?, Error?) -> Void
+    func refused(_ response: URLResponse?) {
+        call(ControlPort.refusedAnswer, response, ControlPortError(text: ControlPort.refusedText))
+    }
 }
 
 private extension URLRequest {
