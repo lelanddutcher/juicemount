@@ -33,6 +33,7 @@ func TestFileVersionMovesWithEveryChangeOfContent(t *testing.T) {
 	}
 	for name, attr := range map[string][]byte{
 		"written in place":                     attrBlob(100, 201, 201, 1, 9),
+		"only the date of the content moved":   attrBlob(100, 201, 200, 1, 9),
 		"other length":                         attrBlob(100, 200, 200, 1, 10),
 		"changed, date set back (ctime moves)": attrBlob(100, 200, 205, 1, 9),
 		"a second link":                        attrBlob(100, 200, 200, 2, 9),

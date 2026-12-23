@@ -627,6 +627,18 @@ func TestOpenAheadNeedsTheSecondLook(t *testing.T) {
 	if q := queued(a); len(q) != 0 {
 		t.Fatalf("%d opens queued although nobody can be asked about a file", len(q))
 	}
+
+	// Somebody can be asked, and gives no answer for this file, or says that
+	// the name leads to another file: the list is behind the volume, and an
+	// open by the name would open something else than the list has.
+	for _, look := range []error{os.ErrDeadlineExceeded, metadata.ErrOtherFile} {
+		jfs.handler.testFileVersion = func(string, uint64) (string, error) { return "", look }
+		before := openAheadOpens.Load()
+		a.open(aheadClip(1))
+		if openAheadOpens.Load() != before || jfs.handler.reads.pooled(aheadInode(t, jfs, aheadClip(1))) {
+			t.Fatalf("the look before the open said %v, and the file was opened", look)
+		}
+	}
 }
 
 // /metrics must show what the open-ahead did: without the three counts, a run
