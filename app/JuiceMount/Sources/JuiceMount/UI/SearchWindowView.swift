@@ -37,25 +37,40 @@ struct SearchWindowView: View {
             guard isMounted else {
                 scopeFolders = []
                 scopePath = ""
+                QuickLookCoordinator.shared.hide()
                 scheduleSearch(query: query)
                 return
             }
-            // Reading the volume root can wait on the volume.
-            let mountPoint = server.preferences.mountPoint
-            let folders = await Task.detached {
-                MountTable.isMounted(mountPoint)
-                    ? SearchNavigation.scopeFolders(atMountPoint: mountPoint) : []
-            }.value
-            if Task.isCancelled { return }
-            scopeFolders = folders
-            if !folders.contains(scopePath) { scopePath = "" }
             scheduleSearch(query: query)
+            // The server runs a moment before the volume is mounted. Reading
+            // the volume root can wait on the volume, so not on this thread.
+            let mountPoint = server.preferences.mountPoint
+            while !Task.isCancelled {
+                let folders = await Task.detached {
+                    MountTable.isMounted(mountPoint)
+                        ? SearchNavigation.scopeFolders(atMountPoint: mountPoint) : nil
+                }.value
+                if Task.isCancelled { return }
+                if let folders {
+                    scopeFolders = folders
+                    if !folders.contains(scopePath) { scopePath = "" }
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
         }
-        .onExitCommand { query = "" }
+        .onExitCommand {
+            if QuickLookCoordinator.shared.isVisible {
+                QuickLookCoordinator.shared.hide()
+            } else {
+                query = ""
+            }
+        }
         .onDisappear {
             // Cancel any in-flight search so it doesn't keep working after close
             searchTask?.cancel()
             searchTask = nil
+            QuickLookCoordinator.shared.hide()
         }
     }
 
@@ -152,6 +167,10 @@ struct SearchWindowView: View {
             resultsTable
                 .onChange(of: selection) { _, ids in
                     if ids.count == 1, let id = ids.first { proxy.scrollTo(id) }
+                    // An open preview follows the selection.
+                    if QuickLookCoordinator.shared.isVisible, !ids.isEmpty {
+                        QuickLookCoordinator.shared.show(urls: selectedURLs(ids))
+                    }
                 }
         }
     }
@@ -198,7 +217,7 @@ struct SearchWindowView: View {
             revealInFinder(ids: ids)
         }
         .onKeyPress(.space) {
-            quickLook(ids: selection)
+            togglePreview()
             return .handled
         }
     }
@@ -227,7 +246,7 @@ struct SearchWindowView: View {
             Spacer()
             // Space belongs to the text field while you type, so the preview
             // has a shortcut that works from both places.
-            Button("⌘Y: preview") { quickLook(ids: selection) }
+            Button("⌘Y: preview") { togglePreview() }
                 .buttonStyle(.plain)
                 .keyboardShortcut("y", modifiers: .command)
                 .disabled(selection.isEmpty)
@@ -302,9 +321,20 @@ struct SearchWindowView: View {
         revealInFinder(ids: selection)
     }
 
+    private func selectedURLs(_ ids: Set<NFSBridge.SearchResult.ID>) -> [URL] {
+        selectedResults(ids).compactMap { fileURL(for: $0) }
+    }
+
     private func quickLook(ids: Set<NFSBridge.SearchResult.ID>) {
-        let urls = selectedResults(ids).compactMap { fileURL(for: $0) }
-        QuickLookCoordinator.shared.show(urls: urls)
+        QuickLookCoordinator.shared.show(urls: selectedURLs(ids))
+    }
+
+    private func togglePreview() {
+        if QuickLookCoordinator.shared.isVisible {
+            QuickLookCoordinator.shared.hide()
+        } else {
+            quickLook(ids: selection)
+        }
     }
 
     private func copyPath(ids: Set<NFSBridge.SearchResult.ID>) {

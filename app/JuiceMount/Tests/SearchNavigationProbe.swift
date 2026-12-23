@@ -24,7 +24,7 @@ struct SearchNavigationProbe {
         expect("scopes", SearchNavigation.scopeFolders([
             ("Reel 10", true), ("Reel 2", true), (".hidden", true), ("notes.txt", false),
         ]), ["Reel 2", "Reel 10"])
-        expect("a missing volume", SearchNavigation.scopeFolders(atMountPoint: "/nonexistent-juicemount"), [])
+        expect("a missing volume", SearchNavigation.scopeFolders(atMountPoint: "/nonexistent-juicemount"), nil)
         print("SearchNavigationProbe: all passed")
     }
 }

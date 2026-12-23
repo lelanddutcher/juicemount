@@ -30,13 +30,21 @@ final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, QLPreviewP
         panel.delegate = self
         panel.reloadData()
 
+        // Not the key window: the Search window keeps the keyboard, so typing,
+        // the arrows and Command-Y go on working.
         if !panel.isVisible {
-            panel.makeKeyAndOrderFront(nil)
+            panel.orderFront(nil)
         }
     }
 
     @MainActor
+    var isVisible: Bool {
+        QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible
+    }
+
+    @MainActor
     func hide() {
+        guard isVisible else { return }
         QLPreviewPanel.shared().orderOut(nil)
     }
 
@@ -54,8 +62,13 @@ final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, QLPreviewP
     // MARK: - QLPreviewPanelDelegate
 
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        // Pass arrow key navigation through to the panel's default behavior
-        return false
+        // After a click on the preview it has the keyboard: Command-Y closes it
+        // there too. Everything else is the panel's own behavior.
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+              event.charactersIgnoringModifiers == "y" else { return false }
+        MainActor.assumeIsolated { hide() }
+        return true
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: QLPreviewItem!) -> NSRect {

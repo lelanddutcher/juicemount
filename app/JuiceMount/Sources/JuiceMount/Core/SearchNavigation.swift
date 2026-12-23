@@ -23,12 +23,12 @@ enum SearchNavigation {
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
-    /// Reads the volume root. It can wait on the volume: never call it on the
-    /// main thread.
-    static func scopeFolders(atMountPoint path: String) -> [String] {
+    /// Reads the volume root, nil when that fails. It can wait on the volume:
+    /// never call it on the main thread.
+    static func scopeFolders(atMountPoint path: String) -> [String]? {
         let root = URL(fileURLWithPath: path, isDirectory: true)
-        let items = (try? FileManager.default.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return nil }
         return scopeFolders(items.map { item in
             (item.lastPathComponent,
              (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false)
