@@ -229,10 +229,17 @@ func (c *client) writeOnce(fh, data []byte, name string) error {
 func (c *client) lookup(name string) (size uint64, fh []byte, err error) {
 	again(func() error {
 		var fi os.FileInfo
-		if fi, fh, err = c.v.Lookup(name); err == nil {
-			size = uint64(fi.Size())
+		if fi, fh, err = c.v.Lookup(name); err != nil {
+			return c.judge("LOOKUP", name, err)
 		}
-		return c.judge("LOOKUP", name, err)
+		at, _ := fi.(*nfsc.Fattr)
+		if at != nil && at.Type == 0 { // a reply may come without attributes: ask for them, as macOS does
+			at, err = c.v.GetAttr(fh)
+		}
+		if err == nil && at != nil {
+			size = at.Filesize
+		}
+		return c.judge("GETATTR after LOOKUP", name, err)
 	})
 	return size, fh, err
 }
