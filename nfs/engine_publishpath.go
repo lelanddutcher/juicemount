@@ -333,7 +333,7 @@ func (d *Drainer) nsRename(rt drainRoute, oldPath, newPath string, flags uint32)
 		if flags&wire.RenameFlagNoReplace != 0 {
 			return drainRenameNoReplace(oldP, newP)
 		}
-		return os.Rename(oldP, newP)
+		return drainRenameReplace(oldP, newP)
 	}
 	oldRel, err := d.engineRel(oldPath)
 	if err != nil {

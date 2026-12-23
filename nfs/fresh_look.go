@@ -34,7 +34,7 @@ import (
 // follows goes through the kernel, which finds the folder by its path. When a
 // teammate renamed the folder and made another one under its name, the mirror can
 // still have the former number. So the question always goes to the folder that the
-// kernel has at the path, and the replacing rename holds that folder open.
+// kernel has at the path.
 //
 // The rules for the callers:
 //
@@ -82,15 +82,10 @@ func (d *Drainer) lookNow(rt drainRoute, name string) (unix.Stat_t, error) {
 
 // askServer puts what Redis has at name into st, the kernel's answer.
 func (d *Drainer) askServer(name string, st unix.Stat_t) (unix.Stat_t, error) {
-	return d.askServerIn(name, st, func() (uint64, error) { return d.kernelFolder(name) })
-}
-
-// askServerIn is askServer for the folder with the number that folder returns.
-func (d *Drainer) askServerIn(name string, st unix.Stat_t, folder func() (uint64, error)) (unix.Stat_t, error) {
 	if d.ns == nil || d.ns.redisClient.Load() == nil {
 		return st, nil // a folder that stands for the volume (tests)
 	}
-	now, err := d.fileInRedis(name, uint64(st.Ino), folder) //nolint:unconvert // int types differ on Darwin
+	now, err := d.fileInRedis(name, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
 	if err != nil {
 		return st, err
 	}
@@ -113,10 +108,10 @@ func (d *Drainer) kernelFolder(name string) (uint64, error) {
 }
 
 // fileInRedis asks for the file at name, which the caller takes for inode, in the
-// folder with the number that folder returns: the one that the act will use. The
-// mirror's number is nearly always the same. It is asked for at once, so that
-// folder, which can take a round trip of its own, costs no time.
-func (d *Drainer) fileInRedis(name string, inode uint64, folder func() (uint64, error)) (metadata.FileNow, error) {
+// folder that the kernel has there: the act will use that one. The mirror's number
+// for it is nearly always the same. It is asked for at once, so that the kernel's,
+// which can take a round trip of its own, costs no time.
+func (d *Drainer) fileInRedis(name string, inode uint64) (metadata.FileNow, error) {
 	rc := d.ns.redisClient.Load()
 	rel, err := d.engineRel(name)
 	if err != nil {
@@ -151,7 +146,7 @@ func (d *Drainer) fileInRedis(name string, inode uint64, folder func() (uint64, 
 			early <- answer{now, err}
 		}()
 	}
-	there, ferr := folder()
+	there, ferr := d.kernelFolder(name)
 	if err == nil {
 		if a := <-early; ferr == nil && there == listed {
 			return a.now, a.err
@@ -167,63 +162,36 @@ func (d *Drainer) fileInRedis(name string, inode uint64, folder func() (uint64, 
 // that the save expects. matches is false when it is another one, and lookErr is
 // set when the look has no answer; nothing is renamed then.
 //
-// The look and the rename use one folder, the one that was opened (or, without a
-// mount, resolved) here. A teammate who swaps the folder in between makes the
-// rename act in the folder that was looked at, and never on a file that was not.
+// A teammate can swap the folder between the look and the rename. Through the
+// mount the rename then finds no stage in the new folder, and fails. Without a
+// mount the two ends of a rename are resolved one after the other, so the folder
+// is resolved once, for the look and for both ends.
 func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
-	if rt.active() {
-		rel, err := d.engineRel(dest)
-		if err != nil {
-			return false, syscall.EINVAL, nil
-		}
-		ctx, cancel := writeCtx()
-		defer cancel()
-		folder, name, err := d.ns.writeParent(ctx, rt.me, rel)
-		if err != nil {
+	if !rt.active() {
+		st, err := d.lookNow(rt, dest)
+		if err != nil || !stage.replace.matches(&st) {
 			return false, err, nil
 		}
-		a, err := rt.me.Lookup(ctx, folder, name)
-		if err != nil {
-			return false, err, nil
-		}
-		if st := engineUnixStat(a); !stage.replace.matches(&st) {
-			return false, nil, nil
-		}
-		return true, nil, rt.we.Rename(ctx, folder, path.Base(stage.path), folder, name, 0)
+		return true, nil, d.nsRename(rt, stage.path, dest, 0)
 	}
-	folder, err := os.Open(filepath.Dir(d.backendPath(dest)))
+	rel, err := d.engineRel(dest)
+	if err != nil {
+		return false, syscall.EINVAL, nil
+	}
+	ctx, cancel := writeCtx()
+	defer cancel()
+	folder, name, err := d.ns.writeParent(ctx, rt.me, rel)
 	if err != nil {
 		return false, err, nil
 	}
-	defer folder.Close()
-	st, err := d.nsLstatUnix(rt, dest)
-	if err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
-		st, err = d.askServerIn(dest, st, func() (uint64, error) {
-			fi, err := folder.Stat()
-			if err != nil {
-				return 0, err
-			}
-			return statInode(fi), nil
-		})
-	}
-	if err != nil || !stage.replace.matches(&st) {
+	a, err := rt.me.Lookup(ctx, folder, name)
+	if err != nil {
 		return false, err, nil
 	}
-	return true, nil, drainRenameReplace(folder, d.backendPath(stage.path), d.backendPath(dest))
-}
-
-// renameInFolder renames from over to. Both are in folder, whatever its name is
-// by now.
-func renameInFolder(folder *os.File, from, to string) error {
-	for {
-		err := unix.Renameat(int(folder.Fd()), filepath.Base(from), int(folder.Fd()), filepath.Base(to))
-		if err == nil {
-			return nil
-		}
-		if err != unix.EINTR { //nolint:errorlint // a bare errno
-			return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
-		}
+	if st := engineUnixStat(a); !stage.replace.matches(&st) {
+		return false, nil, nil
 	}
+	return true, nil, rt.we.Rename(ctx, folder, path.Base(stage.path), folder, name, 0)
 }
 
 // sameFile reports whether two looks found one file that did not change in
@@ -322,7 +290,7 @@ func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, e
 		st, err, ok := drainBaseLstat(filepath.Join(d.fuseRoot, name), drainBaseProbeTimeout)
 		kernel <- answer{st, err, ok}
 	}()
-	now, err := d.fileInRedis(name, e.Inode, func() (uint64, error) { return d.kernelFolder(name) })
+	now, err := d.fileInRedis(name, e.Inode)
 	was := <-kernel
 	if err != nil && !errors.Is(err, os.ErrNotExist) && was.ok {
 		now, err = metadata.FileNow{Inode: uint64(was.st.Ino), Regular: was.st.Mode&unix.S_IFMT == unix.S_IFREG, //nolint:unconvert // int types differ on Darwin

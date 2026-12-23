@@ -91,7 +91,7 @@ func TestSwappedFolderKeepsTheTeammatesFile(t *testing.T) {
 							swap()
 						case way == "by rename":
 							replace := drainRenameReplace
-							drainRenameReplace = func(folder *os.File, from, to string) error { swap(); return replace(folder, from, to) }
+							drainRenameReplace = func(from, to string) error { swap(); return replace(from, to) }
 							defer func() { drainRenameReplace = replace }()
 						default:
 							drainCheckedHook = func(string) { swap() }
@@ -139,7 +139,7 @@ func TestSwappedFolderKeepsTheTeammatesFile(t *testing.T) {
 // resolved once.
 func TestSwappedFolderKeepsTheTeammatesFileDirect(t *testing.T) {
 	t.Setenv("JM_DRAIN_DIRECT_CREATE", "0")
-	for _, when := range []string{"before the upload", "after the look"} {
+	for _, when := range []string{"before the upload", "after the look", "between the two ends of a rename"} {
 		t.Run(when, func(t *testing.T) {
 			f := newPubDirectFixture(t, "")
 			body := func(n byte) []byte { return patternedPayload(900, n) }
@@ -181,9 +181,11 @@ func TestSwappedFolderKeepsTheTeammatesFileDirect(t *testing.T) {
 				}
 				a := f.cl.attrs[ino]
 				if name == "edit.prproj" && !swapped {
-					if looks++; looks == 2 { // the first one is the decision
+					if looks++; looks == 2 && when == "after the look" { // the first one is the decision
 						swapLocked()
 					}
+				} else if name == "w" && looks == 2 && !swapped {
+					swapLocked()
 				}
 				return a, nil
 			}
@@ -191,6 +193,11 @@ func TestSwappedFolderKeepsTheTeammatesFileDirect(t *testing.T) {
 			for range 3 {
 				drainAllForTest(t, f.drainer)
 			}
+			f.cl.mu.Lock()
+			if !swapped && looks >= 2 && when == "between the two ends of a rename" {
+				swapLocked() // nothing asked for the folder again: there is no such moment
+			}
+			f.cl.mu.Unlock()
 			if !swapped {
 				t.Fatalf("precondition: the folder was not swapped, %d looks", looks)
 			}

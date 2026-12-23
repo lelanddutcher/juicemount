@@ -67,10 +67,7 @@ func startStaleKernel(t *testing.T, root string) *staleKernel {
 			return err
 		}
 	}
-	drainRenameNoReplace = own(noReplace)
-	drainRenameReplace = func(folder *os.File, from, to string) error {
-		return own(func(from, to string) error { return replace(folder, from, to) })(from, to)
-	}
+	drainRenameReplace, drainRenameNoReplace = own(replace), own(noReplace)
 	t.Cleanup(func() {
 		kernelLstat, kernelFstat = unix.Lstat, unix.Fstat
 		dropCachedBytes = (*JuiceMountHandler).refreshContentNow

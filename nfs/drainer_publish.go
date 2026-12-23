@@ -400,7 +400,7 @@ func (t *drainTarget) abandon() {
 var (
 	drainRenameNoReplace = renameStreamNoReplace
 	// drainRenameReplace is the replacing install of a "replace" row.
-	drainRenameReplace = renameInFolder
+	drainRenameReplace = os.Rename
 	// drainPreReplaceHook runs inside the install lease, after the claim
 	// recheck and before the destination identity check. Test-only.
 	drainPreReplaceHook func(dest string)
