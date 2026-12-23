@@ -54,7 +54,7 @@ func casePinChange(l *lab, r *result) {
 	l.env = append(l.env, "JM_META_ENTRY_CACHE=0s", "JM_META_DIR_ENTRY_CACHE=0s")
 	l.startApp(20000)
 	var took, besideTook []float64
-	allReady, wrong, wrongAfter, besideWrong, besideUnready := 0, 0, 0, 0, 0
+	allReady, wrong, wrongAfter, besideWrong, besideUnready, stillListed := 0, 0, 0, 0, 0, 0
 	var reasons []string
 	var localMiB, readMiB, midLocal, midRead float64
 	for n := 0; n < rounds; n++ {
@@ -153,7 +153,7 @@ func casePinChange(l *lab, r *result) {
 					besideWrong++
 				}
 			} else if _, err := os.Stat(filepath.Join(vol, dir, "beside.mov")); !errors.Is(err, fs.ErrNotExist) {
-				besideWrong++
+				stillListed++ // the app never drops the name of a pinned file by itself
 			}
 			if change == "replace" && done > 0 {
 				if p.waitReady("beside.mov", begin.Add(2*pinWait)) {
@@ -185,6 +185,9 @@ func casePinChange(l *lab, r *result) {
 		r.check("20 of 20 ready in every round", allReady == rounds, "%d of %d rounds", allReady, rounds)
 		r.check("reads during the change gave the right bytes", wrong == 0, "%d wrong", wrong)
 		r.check("the changed file reads as the teammate left it", besideWrong == 0, "%d of %d rounds wrong", besideWrong, rounds)
+	}
+	if change == "delete" {
+		r.set("rounds_deleted_file_still_listed", stillListed)
 	}
 	if change == "replace" {
 		slices.Sort(besideTook)

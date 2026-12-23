@@ -112,6 +112,10 @@ func (p *OwnedPinProvider) noPendingWrites(name string, size int64) bool {
 	return true
 }
 
+// errPinPathGone is what the pin list shows for a file that a teammate moved,
+// renamed (or a folder above it) or deleted.
+var errPinPathGone = fmt.Errorf("the file is not at this path any more (moved, renamed or deleted): %w", pin.ErrAuthorityUnavailable)
+
 func (p *OwnedPinProvider) Capture(ctx context.Context, e pin.Entry) (pin.OwnedAuthorityJob, error) {
 	name, ok := p.inMount(e.Path)
 	if !ok || ctx.Err() != nil {
@@ -136,7 +140,10 @@ func (p *OwnedPinProvider) Capture(ctx context.Context, e pin.Entry) (pin.OwnedA
 	}
 	j.admission = admission
 	identity, found := p.h.store.LookupCachedFileIdentity(name)
-	if !found || identity.Size != e.Size || p.h.namespace.servingError(name) != nil {
+	if !found {
+		return fail(errPinPathGone)
+	}
+	if identity.Size != e.Size || p.h.namespace.servingError(name) != nil {
 		return fail(pin.ErrAuthorityUnavailable)
 	}
 	if !p.noPendingWrites(name, identity.Size) {

@@ -146,6 +146,21 @@ func TestPinIsRefusedWhenThePathLeadsElsewhere(t *testing.T) {
 	}
 }
 
+// The pin list says so when a file has left its path.
+func TestPinSaysThatItsFileIsGone(t *testing.T) {
+	x, pins, _, provider, _, _, _, _ := ownedPinThreeChunkFixture(t)
+	if err := x.store.Delete(pinnedClip); err != nil {
+		t.Fatal(err)
+	}
+	if err := pinWith(t, x, pins, provider, func() {}); !errors.Is(err, pin.ErrAuthorityUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+	e, _ := pins.Get(pinnedClipPath)
+	if e.Status != pin.StatusFailed || !strings.Contains(e.LastError, "not at this path any more") {
+		t.Fatalf("status %v: %q", e.Status, e.LastError)
+	}
+}
+
 // A row of any other file that lands between question and answer refuses the
 // proof. The pin asks again at once, instead of 30 s later.
 func TestPinAsksAgainWhenAnotherRowCameBetween(t *testing.T) {
