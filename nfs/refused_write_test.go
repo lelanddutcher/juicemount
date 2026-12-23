@@ -71,6 +71,19 @@ func (a *timeoutApp) feedRow(name string, inode uint64) {
 	}
 }
 
+// rowAnew is feedRow with the inode of name's file on the volume. The row is a
+// new one, also if it had this inode before.
+func (a *timeoutApp) rowAnew(name string) {
+	a.t.Helper()
+	info, err := os.Stat(filepath.Join(a.dir, "nas", name))
+	if err != nil {
+		a.t.Error(err)
+		return
+	}
+	a.feedRow(name, 4711)
+	a.feedRow(name, inodeOnVolume(info))
+}
+
 func (a *timeoutApp) volume(name string) []byte {
 	b, _ := os.ReadFile(filepath.Join(a.dir, "nas", name))
 	return b
@@ -228,7 +241,7 @@ func (a *timeoutApp) refuseOnce(c *macClient, fh, body []byte, saved bool) uint3
 	if saved {
 		return a.heldWrite("x", func() uint32 { return c.writeOnce(fh, body) }, func() { a.feedRow("x", 4711) })
 	}
-	return a.refuseAt("write", func() uint32 { return c.writeOnce(fh, body) }, func() { a.feedRow("x", 4711) })
+	return a.refuseAt("write", func() uint32 { return c.writeOnce(fh, body) }, func() { a.rowAnew("x") })
 }
 
 // refuseAt runs change when the operation on x that send starts reaches phase.
@@ -294,7 +307,7 @@ func TestWriteToTheVolumeOutlivesAChangedRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.feedRow("x", 4711)
+	a.rowAnew("x")
 	if _, err := f.(*writeFile).WriteAt([]byte("x"), 0); !errors.Is(err, errFUSETimeout) {
 		t.Errorf("WRITE after the row changed: %v", err)
 	}
@@ -303,7 +316,7 @@ func TestWriteToTheVolumeOutlivesAChangedRow(t *testing.T) {
 	}
 	_ = f.Close()
 	// The row changes after the check of the row and before the first byte.
-	if st := a.refuseAt("write", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.feedRow("x", 4712) }); st != stJukebox {
+	if st := a.refuseAt("write", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.rowAnew("x") }); st != stJukebox {
 		t.Errorf("WRITE whose row changed just before its first byte: %d", st)
 	}
 	if _, fh := c.lookup("/x"); c.write(fh, []byte("body")) != stOK {
@@ -420,19 +433,16 @@ func TestLimitOfRefusedWrites(t *testing.T) {
 				}
 				return fh
 			}
-			inode := uint64(5000)
 			refuse := func(fh []byte) uint32 {
-				inode++
-				change := func() { a.feedRow("x", inode) }
 				if where == "on the volume" {
-					return a.refuseAt("write", func() uint32 { return c.writeOnce(fh, []byte("body")) }, change)
+					return a.refuseAt("write", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.rowAnew("x") })
 				}
 				own, err := h.export.inode(fh)
 				if err != nil {
 					t.Fatal(err)
 				}
 				a.feedRow("x", own) // the handle leads to its save again
-				return a.heldWrite("x", func() uint32 { return c.writeOnce(fh, []byte("body")) }, change)
+				return a.heldWrite("x", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.feedRow("x", 4711) })
 			}
 			fh := file()
 			for n := range 3 {
