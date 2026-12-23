@@ -197,6 +197,10 @@ func ClearBlockPins(ctx context.Context, b BlockPinner, every time.Duration, tri
 // cancels the fill in juicefs.
 func (p *Prefetcher) fillBlocks(ctx context.Context, b BlockPinner, inode uint64, progress func(BlockFillStatus), alive func() bool) (st BlockFillStatus, err error) {
 	if err := b.Start(inode, p.workersForFill()); err != nil {
+		var refused syscall.Errno
+		if !errors.As(err, &refused) && !errors.Is(err, ErrBlockPinUnsupported) && !errors.Is(err, ErrPinnedShareFull) {
+			_ = b.Cancel(inode) // no answer: the fill may run
+		}
 		return BlockFillStatus{}, err
 	}
 	defer func() {

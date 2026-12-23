@@ -58,6 +58,10 @@ type handle struct {
 	data    []byte
 	pending []byte
 	bctx    meta.Context
+
+	// control files (JuiceMount patch 0044, jm_control_exchange.go)
+	jmSink      *jmControlSink // nil before the first write at offset 0
+	jmPendingAt uint64         // where the message in pending starts
 }
 
 func (h *handle) Write(buf []byte) (int, error) {

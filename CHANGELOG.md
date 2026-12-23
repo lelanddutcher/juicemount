@@ -170,6 +170,26 @@
   of the volume. When the volume is unmounted, the old results and the folder
   choice go away. The "._" files that macOS writes next to a file are no longer
   in the results.
+- A save no longer turns into a "conflict" copy of itself on a Mac that is the
+  only writer. When the app started one of its helper programs at the wrong
+  moment, it read JuiceFS's answer to an earlier question. It then took a small
+  file that was saved for one that was not, sent it again, and met its own
+  file. After that all small files uploaded the slower way until a restart, and
+  a new folder could be taken for made when it was not. Every question now has
+  a number that its answer repeats. An answer that does not fit means "unknown":
+  the app looks at the volume before it does anything else.
+  Bundled JuiceFS patch 0044, `-jm30`.
+- A small file whose first upload got no answer is recognised when it appears
+  at its name during the second one. It became a conflict copy of itself.
+- Small files go the fast way again a minute after JuiceFS refused it, for
+  example while the volume was away for a moment. Before, only a restart of
+  the app helped.
+- A small file that is saved again while its first upload has no answer counts
+  as uploaded only when the volume holds the newest save. Before, an older save
+  could stay on the volume, and the app showed the file as uploaded.
+- A small file does not wait for ever when macOS hands a long message to
+  JuiceFS in an unexpected way, or when its fast upload gets no clear answer
+  three times. It then uploads the slower way.
 
 ### Server
 
