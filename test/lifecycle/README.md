@@ -26,6 +26,11 @@ The Mac ends on the test build, and the test volume keeps the folder `juicemount
 - Three signed, notarized builds. **RELEASED**: the released build. **A** and **B**: two builds of the new code from two different
   commits. The hand-over between A and B is the new part; the released build only shows the older path.
 - "Start at login" **off**. Then only the background service can bring the volume back.
+- **A virtual Mac on Apple silicon cannot load macFUSE**, also when recovery mode allows kernel extensions (macOS 26.6.2,
+  macFUSE 5.4.0: "Error creating linked manifest"). There, run A and B without it: after `begin` and before the app opens for
+  the first time, `defaults write com.juicemount.app engineLevel -string direct`. Leave out the RELEASED steps, because that build
+  needs macFUSE. This covers the service, the hand-over and the user's volume. It does not cover the macFUSE mount: that needs
+  a physical test Mac.
 - FileVault off and automatic login on. Then an agent can do `restart` and `crash` alone. Without it, a person logs in.
 - `sudo` without a password for the test user. Without it, a person does those two steps (see below).
 - Run `begin` **before** JuiceMount is installed for the first time.
