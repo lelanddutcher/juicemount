@@ -383,10 +383,17 @@ HEVC, or AV1; codec migration requires explicit regeneration. JuiceMount treats
 derivative idempotency and physical headroom as its own responsibilities. Do not put
 the MinIO object dataset under a high-retention recursive ZFS snapshot policy: those
 snapshots retain blocks after JuiceFS GC deletes the objects and make logical cleanup
-appear ineffective. Selective `chattr +s` trash bypass is
-not used by this RC: it was added upstream in JuiceFS v1.4.0, while the deployed stack
-is pinned to v1.3.1. A coordinated all-client JuiceFS upgrade can add that optional
-defense later; it is not required for the receipt and storage-permit fixes above.
+appear ineffective.
+
+The farm's own files do not go to the trash. Each asset's manifest is replaced several
+times, so a sweep would otherwise bury the files that users deleted. On its JuiceFS
+mount the farm publishes a new file with a no-replace rename. To replace one it
+exchanges the two names and removes the old file with JuiceFS's own "remove, skip
+trash" request (`internal/derivatives/notrash_linux.go`), which needs root, as the farm
+images have it. If a step is refused, the farm uses a plain rename and the old file goes
+to the trash. Slices that JuiceFS replaces inside a file still follow the retention.
+`chattr +s`, which does the same for a folder, exists only from JuiceFS v1.4.0; the
+deployed stack is pinned to v1.3.1.
 
 ---
 

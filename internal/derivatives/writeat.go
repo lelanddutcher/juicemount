@@ -73,20 +73,20 @@ func WriteFileAt(dir *os.File, name string, data []byte, perm os.FileMode) error
 	f := os.NewFile(uintptr(fd), tmp)
 	if _, err := f.Write(data); err != nil {
 		f.Close()
-		_ = unix.Unlinkat(dfd, tmp, 0)
+		removeName(dfd, tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
-		_ = unix.Unlinkat(dfd, tmp, 0)
+		removeName(dfd, tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = unix.Unlinkat(dfd, tmp, 0)
+		removeName(dfd, tmp)
 		return err
 	}
-	if err := unix.Renameat(dfd, tmp, dfd, name); err != nil {
-		_ = unix.Unlinkat(dfd, tmp, 0)
+	if err := commitName(dfd, tmp, name); err != nil {
+		removeName(dfd, tmp)
 		return fmt.Errorf("derivatives: commit %q: %w", name, err)
 	}
 	return nil
@@ -155,7 +155,7 @@ func StageReaderAt(dir *os.File, name string, src io.Reader, perm os.FileMode) (
 	defer func() {
 		if !ok {
 			_ = f.Close()
-			_ = unix.Unlinkat(dfd, staged, 0)
+			removeName(dfd, staged)
 		}
 	}()
 	// A multi-megabyte buffer keeps the FUSE boundary coarse and predictable;
@@ -202,11 +202,11 @@ func CommitStagedAt(dir *os.File, stagedName, finalName string) error {
 		return fmt.Errorf("derivatives: staged %q vanished before commit: %w", stagedName, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: staged %q is not a regular file", stagedName)
 	}
 	if st.Size == 0 {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: refusing to publish an empty %q — the generator wrote nothing", finalName)
 	}
 	// fsync the bytes before they become visible under the real name. The
@@ -222,21 +222,21 @@ func CommitStagedAt(dir *os.File, stagedName, finalName string) error {
 	// NOT on disk. Publishing then is publishing a blob we know may be short.
 	sfd, oerr := unix.Openat(dfd, stagedName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if oerr != nil {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: reopen %q to fsync: %w", stagedName, oerr)
 	}
 	sf := os.NewFile(uintptr(sfd), stagedName)
 	if serr := sf.Sync(); serr != nil {
 		_ = sf.Close()
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: fsync %q before publish: %w", stagedName, serr)
 	}
 	if cerr := sf.Close(); cerr != nil {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: close %q before publish: %w", stagedName, cerr)
 	}
-	if err := unix.Renameat(dfd, stagedName, dfd, finalName); err != nil {
-		_ = unix.Unlinkat(dfd, stagedName, 0)
+	if err := commitName(dfd, stagedName, finalName); err != nil {
+		removeName(dfd, stagedName)
 		return fmt.Errorf("derivatives: commit %q: %w", finalName, err)
 	}
 	return nil
@@ -244,7 +244,7 @@ func CommitStagedAt(dir *os.File, stagedName, finalName string) error {
 
 // DiscardStagedAt removes a staged file after a failed generation.
 func DiscardStagedAt(dir *os.File, stagedName string) {
-	_ = unix.Unlinkat(int(dir.Fd()), stagedName, 0)
+	removeName(int(dir.Fd()), stagedName)
 }
 
 // validLeaf refuses anything that is not a single flat filename — the derivative
