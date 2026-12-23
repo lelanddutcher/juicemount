@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -203,7 +202,7 @@ func (j *ownedPinJob) current() bool {
 	}
 	live := j.identity
 	selected := metadata.CachePathBinding{Digest: j.binding.Backend, FormatUUID: j.binding.UUID}
-	if !j.b.paths.CachePathEligible(selected, live) {
+	if !j.b.paths.CachePathHolds(selected, live) {
 		return false
 	}
 	binding, valid := j.b.session.SnapshotBinding()
@@ -216,6 +215,39 @@ func pinCompleteFailure(stage string, cause error) error {
 	return fmt.Errorf("pin authority %s: %w", stage, cause)
 }
 
+// pinProofWaits are the pauses between the tries of provePath.
+var pinProofWaits = []time.Duration{50 * time.Millisecond, 150 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
+
+// provePath asks the server whether the file that was read still is the file at
+// this path. It returns the stage that refused, or "".
+//
+// Any new row in the mirror between the question and the answer refuses the
+// proof, also a row of a file far away. Folders in which a teammate works get
+// such rows all the time, and a refused pin waits at least 30 s for its next
+// turn. So it asks again, but only while the file is the one that was read.
+func (j *ownedPinJob) provePath(ctx context.Context, selected metadata.CachePathBinding) string {
+	for try := 0; ; try++ {
+		epoch, ready := j.b.session.RemoteObservation()
+		if !ready {
+			return "remote_observation"
+		}
+		proofCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		observed, err := j.b.qualifyPathOwned(proofCtx, selected, j.identity, epoch)
+		cancel()
+		if err == nil && metadata.SameCachePath(observed, j.observed) {
+			return ""
+		}
+		if err == nil || try == len(pinProofWaits) || errors.Is(err, cache.ErrVolumeBinding) || !j.SourceCurrent() {
+			return "path_qualification"
+		}
+		select {
+		case <-ctx.Done():
+			return "path_qualification"
+		case <-time.After(pinProofWaits[try]):
+		}
+	}
+}
+
 func (j *ownedPinJob) Complete(ctx context.Context, digest [sha256.Size]byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, pinCompleteFailure("context_entry", err)
@@ -225,15 +257,8 @@ func (j *ownedPinJob) Complete(ctx context.Context, digest [sha256.Size]byte) ([
 	}
 	selected := metadata.CachePathBinding{Digest: j.binding.Backend, FormatUUID: j.binding.UUID}
 	if !j.b.paths.CachePathEligible(selected, j.identity) {
-		epoch, ready := j.b.session.RemoteObservation()
-		if !ready {
-			return nil, pinCompleteFailure("remote_observation", pin.ErrAuthorityUnavailable)
-		}
-		proofCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		observed, err := j.b.qualifyPathOwned(proofCtx, selected, j.identity, epoch)
-		cancel()
-		if err != nil || !reflect.DeepEqual(observed.Chain, j.observed.Chain) {
-			return nil, pinCompleteFailure("path_qualification", pin.ErrAuthorityUnavailable)
+		if stage := j.provePath(ctx, selected); stage != "" {
+			return nil, pinCompleteFailure(stage, pin.ErrAuthorityUnavailable)
 		}
 	}
 	if !j.current() {
@@ -373,7 +398,7 @@ func (p *OwnedPinProvider) Current(e pin.Entry) bool {
 		return false
 	}
 	selected := metadata.CachePathBinding{Digest: live.witness.Binding.Backend, FormatUUID: live.witness.Binding.UUID}
-	if !b.paths.CachePathEligible(selected, id) {
+	if !b.paths.CachePathHolds(selected, id) {
 		return false
 	}
 	binding, valid := b.session.SnapshotBinding()
@@ -401,11 +426,11 @@ func (p *OwnedPinProvider) ValidateReady(ctx context.Context, e pin.Entry) bool 
 		return false
 	}
 	observed, err := b.paths.CaptureCachePathContext(ctx, name)
-	if err != nil || observed.Epoch.StoreID != w.Observed.Epoch.StoreID || !reflect.DeepEqual(observed.Chain, w.Observed.Chain) {
+	if err != nil || !metadata.SameCachePath(observed, w.Observed) {
 		return false
 	}
 	selected := metadata.CachePathBinding{Digest: w.Binding.Backend, FormatUUID: w.Binding.UUID}
-	if !b.paths.CachePathEligible(selected, id) {
+	if !b.paths.CachePathHolds(selected, id) {
 		return false
 	}
 	binding, valid := b.session.SnapshotBinding()

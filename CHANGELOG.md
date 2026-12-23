@@ -23,6 +23,13 @@
   that the new one had confirmed.
 - At `direct` the helper also starts when the cache is on a disk of 10 GiB or
   less, with a cache of at most 512 MiB.
+- Pinning a folder works while somebody else works in it. When a teammate added,
+  replaced, renamed or deleted one file, or made a new folder beside it, every
+  file of the pin that was not complete yet failed, also the unchanged ones, and
+  the retries failed too. A pin that is ready stays ready when only something
+  beside the file changed, also after a restart of the app.
+- Without a connection, a file that is on this Mac's disk opens also when
+  something beside it had changed since it was last read.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

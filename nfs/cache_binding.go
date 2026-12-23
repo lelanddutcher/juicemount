@@ -110,7 +110,7 @@ func (h *JuiceMountHandler) readCacheBlockTraced(ctx context.Context, r *cache.R
 	// cannot turn a retained handle into permission to read its successor.
 	defer func() {
 		live, ok := h.store.LookupCachedFileIdentity(current.Path)
-		if !ok || live != current || (len(observed.Chain) != 0 && !b.paths.CachePathObservationCurrent(observed)) || (initiallyEligible && !b.paths.CachePathEligible(selected, current)) {
+		if !ok || live != current || (len(observed.Chain) != 0 && !b.paths.CachePathObservationCurrent(observed)) || (initiallyEligible && !b.paths.CachePathHolds(selected, current)) {
 			clear(dst)
 			n = 0
 			if !errors.Is(err, cache.ErrVolumeBinding) {
@@ -123,27 +123,30 @@ func (h *JuiceMountHandler) readCacheBlockTraced(ctx context.Context, r *cache.R
 	}
 	if !initiallyEligible {
 		epoch, ready := b.session.RemoteObservation()
-		if !ready || b.readProof == nil {
+		switch {
+		case ready && b.readProof != nil:
+			if timeout <= 0 {
+				timeout = 2 * time.Second
+			}
+			proofCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			b.prepareMappingBesideProof(r, inode, off, timeout)
+			qualificationStart := time.Time{}
+			if trace != nil {
+				qualificationStart = time.Now()
+			}
+			observed, err = b.qualifyPath(proofCtx, selected, current, epoch)
+			if trace != nil {
+				trace.QualificationNS += time.Since(qualificationStart).Nanoseconds()
+			}
+			if err != nil {
+				return 0, err
+			}
+		case !b.paths.CachePathHolds(selected, current):
+			// No server to ask. Only a folder above the file may have a new
+			// date since the path was proven, nothing else.
 			return 0, cache.ErrCacheMiss
 		}
-		if timeout <= 0 {
-			timeout = 2 * time.Second
-		}
-		proofCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		b.prepareMappingBesideProof(r, inode, off, timeout)
-		qualificationStart := time.Time{}
-		if trace != nil {
-			qualificationStart = time.Now()
-		}
-		observed, err = b.qualifyPath(proofCtx, selected, current, epoch)
-		if trace != nil {
-			trace.QualificationNS += time.Since(qualificationStart).Nanoseconds()
-		}
-		if err != nil {
-			return 0, err
-		}
-
 	}
 	// Do not compare the remote epoch for a qualified local hit. Suspension
 	// preserves local maps and bytes; only changed local ancestry invalidates it.
@@ -169,7 +172,7 @@ func (h *JuiceMountHandler) readCacheBlockTraced(ctx context.Context, r *cache.R
 	if err != nil {
 		return 0, err
 	}
-	if !b.paths.CachePathEligible(selected, current) {
+	if !b.paths.CachePathHolds(selected, current) {
 		return 0, syscall.EAGAIN
 	}
 	copy(dst, buf[:n])
