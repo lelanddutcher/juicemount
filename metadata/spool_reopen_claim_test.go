@@ -236,4 +236,47 @@ func TestResendKeepsWhatEarlierOnesCarried(t *testing.T) {
 	if len(b.Earlier) != sentRecordsMax*sentRecord || b.CarriedOnly(sum(string(make([]byte, 199)))) {
 		t.Errorf("%d bytes of records", len(b.Earlier))
 	}
+	// The oldest go, not the newest.
+	if !b.Carried(198, nil) || !b.Carried(199-sentRecordsMax, nil) || b.Carried(198-sentRecordsMax, nil) {
+		t.Error("the list does not hold the newest sends")
+	}
+}
+
+// A rewrite in place keeps the record: until its first byte, the file still holds
+// what an earlier send carried. Another file starts a new record.
+func TestClaimOfARewriteKeepsTheRecord(t *testing.T) {
+	s, spool := openStoreWithSpool(t)
+	sum := func(body string) []byte { h := sha256.Sum256([]byte(body)); return h[:] }
+	id := seedReadyRow(t, s, spool, "clip.mov", 3)
+	holds := func(body string) {
+		t.Helper()
+		if _, err := s.DB().Exec(`UPDATE spool_entries SET drain_state='draining',sha256=?,size=? WHERE id=?`, sum(body), len(body), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	over := func(ino uint64) SpoolBase {
+		t.Helper()
+		if err := spool.ClaimDrainBaseOver(id, ino, 11, 12, 3); err != nil {
+			t.Fatal(err)
+		}
+		b, _, err := spool.DrainBase(id)
+		if err != nil || b.MtimeNs != 11 || b.CtimeNs != 12 || b.Len != 3 {
+			t.Fatalf("%+v, %v", b, err)
+		}
+		return b
+	}
+	holds("one")
+	if b := over(77); !b.CarriedOnly(sum("one")) { // a file that no send of this row made
+		t.Errorf("the first claim: %+v", b)
+	}
+	holds("two")
+	for range 2 { // the second try carries the same
+		if b := over(77); b.CarriedOnly(sum("two")) || !b.Carried(3, sum("one")) || !b.Carried(3, sum("two")) || len(b.Earlier) != sentRecord {
+			t.Errorf("the rewrite: %+v", b)
+		}
+	}
+	holds("six")
+	if b := over(78); !b.CarriedOnly(sum("six")) {
+		t.Errorf("another file: %+v", b)
+	}
 }

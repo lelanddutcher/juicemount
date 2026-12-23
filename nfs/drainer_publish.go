@@ -705,7 +705,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		// The claim also records the file as it is before the first write.
 		claim := func() error {
 			if keep > 0 {
-				return d.spool.Meta().ClaimDrainBase(row.ID, uint64(st.Ino))
+				return d.spool.Meta().ClaimDrainBaseOver(row.ID, uint64(st.Ino), 0, 0, 0)
 			}
 			return d.spool.Meta().ClaimDrainBaseOver(row.ID, uint64(st.Ino), st.Mtim.Nano(), st.Ctim.Nano(), st.Size)
 		}

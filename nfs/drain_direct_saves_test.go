@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -22,6 +23,7 @@ import (
 // tries, or a moment after the next message.
 type numberJuiceFS struct {
 	t            *testing.T
+	meta         *metadata.SpoolStore
 	ino          uint64
 	file, dest   string
 	made         bool
@@ -31,7 +33,7 @@ type numberJuiceFS struct {
 }
 
 func newNumberJuiceFS(t *testing.T, d *Drainer, dest string, answers ...string) *numberJuiceFS {
-	j := &numberJuiceFS{t: t, dest: dest, answers: answers}
+	j := &numberJuiceFS{t: t, meta: d.spool.Meta(), dest: dest, answers: answers}
 	j.file, j.ino = reservedInodeFile(t, d, filepath.Dir(dest), nil)
 	d.direct.send = j.send
 	t.Cleanup(func() { j.shown.Do(func() {}) }) // no late rename after the test
@@ -62,6 +64,7 @@ func (j *numberJuiceFS) send(files []jfsNewFile) ([]jfsCreated, error) {
 	if f.preIno != j.ino {
 		return nil, fmt.Errorf("sent with number %d, want %d", f.preIno, j.ino)
 	}
+	j.onRecord(f.data)
 	if j.sends < len(j.answers) {
 		how = j.answers[j.sends]
 	}
@@ -94,6 +97,22 @@ func (j *numberJuiceFS) send(files []jfsNewFile) ([]jfsCreated, error) {
 		j.show() // made and answered now: juicefs tells the kernel
 	}
 	return []jfsCreated{{ino: j.ino}}, nil
+}
+
+// onRecord: the app can stop while a message runs. What the message carries is
+// in the database before it leaves.
+func (j *numberJuiceFS) onRecord(data []byte) {
+	rows, err := j.meta.ListAll()
+	if err != nil {
+		j.t.Error(err)
+	}
+	sum := sha256.Sum256(data)
+	for _, row := range rows {
+		if base, _, err := j.meta.DrainBase(row.ID); err == nil && base.Ino == j.ino && base.Carried(int64(len(data)), sum[:]) {
+			return
+		}
+	}
+	j.t.Error("a message left before its bytes were on record")
 }
 
 // saveOver saves payload as an application does that writes a file anew.
@@ -223,8 +242,9 @@ func TestDrainDirectEndsWithTheNewestSave(t *testing.T) {
 // and the kernel hides the name, so the stage path runs. It meets the file of
 // the first send: that is no conflict.
 func TestDrainStageMeetsTheFileOfAnEarlierDirectSend(t *testing.T) {
-	for _, foreign := range []bool{false, true} {
-		t.Run(fmt.Sprintf("foreign=%v", foreign), func(t *testing.T) {
+	for _, name := range []string{"ours", "ours, the kernel shows it a moment later", "foreign"} {
+		foreign := name == "foreign"
+		t.Run(name, func(t *testing.T) {
 			fixConflictClock(t)
 			spool, d := newTestDrainer(t, DrainerConfig{})
 			const path = "/proj/grows.bin"
@@ -237,10 +257,18 @@ func TestDrainStageMeetsTheFileOfAnEarlierDirectSend(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			drainPreInstallHook = func(*metadata.SpoolRow) {
 				drainPreInstallHook = nil
-				if foreign {
+				switch name {
+				case "foreign":
 					_ = os.WriteFile(dest, []byte("theirs"), 0o644)
-				} else {
+				case "ours":
 					j.show()
+				default: // the server has the name, and only its rename says so
+					rename := drainRenameNoReplace
+					drainRenameNoReplace = func(string, string) error {
+						drainRenameNoReplace = rename
+						time.AfterFunc(150*time.Millisecond, j.show)
+						return syscall.EEXIST
+					}
 				}
 			}
 			defer func() { drainPreInstallHook = nil }()
@@ -255,6 +283,48 @@ func TestDrainStageMeetsTheFileOfAnEarlierDirectSend(t *testing.T) {
 			entries, _ := os.ReadDir(filepath.Dir(dest))
 			if row.DrainState != metadata.DrainDone || !bytes.Equal(got, big) || len(entries) != 1 {
 				t.Fatalf("row %s (%s), %d names, newest bytes %v", row.DrainState, row.LastError, len(entries), bytes.Equal(got, big))
+			}
+		})
+	}
+}
+
+// A rewrite in place records its claim and stops before the first byte: the file
+// still holds the save before. The number alone then says nothing, also when the
+// kernel hides the name at the next try.
+func TestDrainDirectAfterARewriteThatDidNotBegin(t *testing.T) {
+	for _, hidden := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hidden=%v", hidden), func(t *testing.T) {
+			fixConflictClock(t)
+			spool, d := newTestDrainer(t, DrainerConfig{})
+			const path = "/proj/settings.xml"
+			dest := filepath.Join(d.fuseRoot, path)
+			v1, v2 := patternedPayload(5000, 17), patternedPayload(5000, 23)
+			j := newNumberJuiceFS(t, d, dest, "lost")
+			id := saveOver(t, spool, path, v1).ID()
+			drainOnce(t, d)
+			j.show()
+			if e := saveOver(t, spool, path, v2); e.ID() != id {
+				t.Fatalf("the second save made row %d", e.ID())
+			}
+			time.Sleep(50 * time.Millisecond)
+			if ok, err := spool.Meta().MarkDraining(id); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			at := backendIdentity(t, dest)
+			if err := errors.Join(spool.Meta().ClaimDrainBaseOver(id, at.Ino, at.MtimeNs, at.CtimeNs, at.Len), spool.Meta().ResetToReady(id)); err != nil {
+				t.Fatal(err)
+			}
+			if hidden {
+				if err := os.Rename(dest, j.file); err != nil {
+					t.Fatal(err)
+				}
+				j.shown = sync.Once{}
+			}
+			d = restartTestDrainer(t, spool, d)
+			d.direct.send = j.send
+			row := drainRowUntilSettled(t, spool, d, id)
+			if got, err := os.ReadFile(dest); row.DrainState != metadata.DrainDone || !bytes.Equal(got, v2) {
+				t.Errorf("row %s (%s), the server has the save before: %v, %v", row.DrainState, row.LastError, bytes.Equal(got, v1), err)
 			}
 		})
 	}

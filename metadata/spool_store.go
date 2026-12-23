@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -1898,7 +1899,7 @@ func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
 // ClaimDrainBase records that a drain of row id is about to write inode ino
 // at the row's name. It only touches a row that is still draining.
 func (s *SpoolStore) ClaimDrainBase(id int64, ino uint64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino})
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino}, false)
 }
 
 // NoteResend records, before a send with the number ino that the row claimed
@@ -1918,24 +1919,32 @@ func (s *SpoolStore) NoteResend(id int64, ino uint64) error {
 	if len(sent) == sha256.Size && bytes.Equal(sent, now) {
 		return nil
 	}
-	record := make([]byte, sentRecord)
-	if len(sent) == sha256.Size {
-		binary.BigEndian.PutUint64(record, uint64(sentLen))
-		copy(record[8:], sent)
-	}
-	earlier = append(earlier, record...)
-	earlier = earlier[max(0, len(earlier)-sentRecordsMax*sentRecord):]
+	earlier = addSentRecord(earlier, sent, sentLen)
 	if _, err := s.db.Exec(`UPDATE spool_entries SET claim_sha256=sha256, claim_size=size, claim_earlier=? WHERE id=?`, earlier, id); err != nil {
 		return fmt.Errorf("spool note resend %d: %w", id, err)
 	}
 	return nil
 }
 
+// addSentRecord puts a send that carried other bytes than the newest one at the
+// end of the list of earlier ones.
+func addSentRecord(earlier, sent []byte, sentLen int64) []byte {
+	record := make([]byte, sentRecord)
+	if len(sent) == sha256.Size {
+		binary.BigEndian.PutUint64(record, uint64(sentLen))
+		copy(record[8:], sent)
+	}
+	earlier = append(earlier, record...)
+	return earlier[max(0, len(earlier)-sentRecordsMax*sentRecord):]
+}
+
 // ClaimDrainBaseOver is ClaimDrainBase for an in-place rewrite. The times and
-// the length are the file as it is now: a crash between this record and the first
-// write leaves that file on the server, and the next run must know it.
+// the length are the file as it is now, or 0: a crash between this record and the
+// first write leaves that file on the server, and the next run must know it. The
+// file can also still hold what an earlier send with its number carried, so these
+// stay on record.
 func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length})
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length}, true)
 }
 
 // ClaimDrainBaseStaged records that this row is installing (or installed)
@@ -1944,13 +1953,13 @@ func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, ctimeNs, 
 // leaves the name holding ino, and a retry, even after an app restart,
 // adopts it instead of publishing a conflict copy of its own file.
 func (s *SpoolStore) ClaimDrainBaseStaged(id int64, ino uint64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, Staged: true})
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, Staged: true}, false)
 }
 
 // ClaimUploaded records the server's file as the finished upload left it. The
 // caller read these values directly after the upload's own last change.
 func (s *SpoolStore) ClaimUploaded(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length, Uploaded: true})
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length, Uploaded: true}, false)
 }
 
 // MoveUploaded follows this Mac's own rename of the uploaded file, which changes
@@ -1980,16 +1989,30 @@ func (s *SpoolStore) DoubtUploaded(id int64) error {
 	return nil
 }
 
-func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase) error {
+// claimDrainBase starts a new record of what was sent, or, with over, adds to
+// the one that the row has for this inode.
+func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase, over bool) error {
 	cIno, cMt, cCt, cLen := b.columns()
 	if cIno <= 0 {
 		return fmt.Errorf("spool claim base %d: invalid inode %d", id, b.Ino)
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	var now, sent, earlier []byte
+	if over {
+		var sentLen int64
+		err := s.db.QueryRow(`SELECT sha256, claim_sha256, claim_size, claim_earlier FROM spool_entries
+		 WHERE id=? AND drain_state=? AND base_ino=? AND base_ctime_ns=?`, id, DrainDraining, cIno, spoolBaseCtimeClaim).
+			Scan(&now, &sent, &sentLen, &earlier)
+		if err == nil && !(len(sent) == sha256.Size && bytes.Equal(sent, now)) {
+			earlier = addSentRecord(earlier, sent, sentLen)
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) { // no rows: the file was not claimed yet
+			return fmt.Errorf("spool claim base %d: %w", id, err)
+		}
+	}
 	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?,
-	 claim_sha256=sha256, claim_size=size, claim_done=?, claim_earlier=NULL WHERE id=? AND drain_state=?`,
-		cIno, cMt, cCt, cLen, b.CtimeNs, b.Uploaded, id, DrainDraining)
+	 claim_sha256=sha256, claim_size=size, claim_done=?, claim_earlier=? WHERE id=? AND drain_state=?`,
+		cIno, cMt, cCt, cLen, b.CtimeNs, b.Uploaded, earlier, id, DrainDraining)
 	if err != nil {
 		return fmt.Errorf("spool claim base %d: %w", id, err)
 	}
