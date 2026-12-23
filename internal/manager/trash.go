@@ -17,7 +17,9 @@ import (
 	"time"
 )
 
-// SLICE 3 — Trash tab.
+// SLICE 3 — Trash tab. This file is the Manager with a mount of the volume
+// (embedded mode) and the retention setting; the standard install has no
+// mount and uses trash_volume.go.
 //
 // JuiceFS ships a built-in retention feature: deleted files are
 // moved into a hidden subtree at <fuseMount>/.trash/ instead of
@@ -224,7 +226,17 @@ func parseTrashBucketTime(name string) (int64, bool) {
 // Older versions (1.0.x) prefixed with the inode followed by '-'
 // only; newer versions wrap with '%' around the inode. We tolerate
 // both. Unrecoverable encodings fall back to the raw filename.
+//
+// What JuiceFS 1.3 writes is "<folder inode>-<inode>-<name>", with no path in
+// it: that name goes back to the top of the volume.
 func decodeTrashOriginalPath(leaf string) string {
+	if p := strings.SplitN(leaf, "-", 3); len(p) == 3 && p[2] != "" {
+		_, err1 := strconv.ParseUint(p[0], 10, 64)
+		_, err2 := strconv.ParseUint(p[1], 10, 64)
+		if err1 == nil && err2 == nil {
+			return "/" + p[2]
+		}
+	}
 	s := leaf
 	// Strip inode prefix forms: "<digits>-" and "%<digits>%-".
 	if i := strings.IndexByte(s, '-'); i > 0 {
@@ -559,13 +571,16 @@ type trashEmptyResponse struct {
 }
 
 // handleTrashList is GET /api/trash/list?offset=&limit=. Always 200
-// with a JSON body (an unconfigured FUSE mount returns an empty list
-// plus an explanatory note in entries[0].original_path? — no, we
-// return 501 in that case; the UI surfaces a clearer "standalone
-// mode" message).
+// with a JSON body. Without a mount the list comes from the volume's
+// metadata (trash_volume.go) and pages with next_cursor; 501 only when the
+// Manager has neither a mount nor a metadata URL.
 func (a *API) handleTrashList(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	if a.volTrash != nil {
+		a.volumeTrashList(w, r)
 		return
 	}
 	if a.fuseMount == "" {
@@ -692,6 +707,10 @@ func (a *API) handleTrashRestore(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
+	if a.volTrash != nil {
+		a.volumeTrashRestore(w, r)
+		return
+	}
 	if a.fuseMount == "" {
 		http.Error(w, "trash requires embedded mode (FUSE mount)", http.StatusNotImplemented)
 		return
@@ -802,6 +821,10 @@ func (a *API) handleTrashDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
+	if a.volTrash != nil {
+		a.volumeTrashDelete(w, r)
+		return
+	}
 	if a.fuseMount == "" {
 		http.Error(w, "trash requires embedded mode (FUSE mount)", http.StatusNotImplemented)
 		return
@@ -836,12 +859,16 @@ func (a *API) handleTrashEmpty(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
-	if a.fuseMount == "" {
+	if a.fuseMount == "" && a.volTrash == nil {
 		http.Error(w, "trash requires embedded mode (FUSE mount)", http.StatusNotImplemented)
 		return
 	}
 	if strings.ToLower(r.Header.Get("X-Confirm-Empty")) != "yes" {
 		http.Error(w, "missing X-Confirm-Empty: yes header (typed confirmation required)", http.StatusPreconditionRequired)
+		return
+	}
+	if a.volTrash != nil {
+		a.volumeTrashEmpty(w, r)
 		return
 	}
 	count, bytes, err := emptyTrash(r.Context(), a.fuseMount)
