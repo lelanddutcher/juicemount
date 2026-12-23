@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/redis/go-redis/v9"
 )
 
 var bg = context.Background()
@@ -385,6 +386,47 @@ func TestTwoRestoresAtOnce(t *testing.T) {
 		if _, _, ok := w.at("/data/" + n); won != 1 || !ok {
 			t.Errorf("%s: %d won, there: %v", n, won, ok)
 		}
+	}
+}
+
+// beforeMGet runs do once, before the next read of attributes.
+type beforeMGet struct{ do func() }
+
+func (h *beforeMGet) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *beforeMGet) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *beforeMGet) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if do := h.do; do != nil && cmd.Name() == "mget" {
+			h.do = nil
+			do()
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// Another restore moves the entry between the read of its name and the read of
+// its time: the person reads where the file is, not that it was deleted again.
+func TestRestoreMeetsAnotherWhileItReads(t *testing.T) {
+	w := newVol(t)
+	other, err := OpenMover(w.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	w.file("/data/clip.mov", 5)
+	w.rm("/data/clip.mov")
+	row := w.entry("clip.mov")
+	w.v.rdb.AddHook(&beforeMGet{do: func() {
+		if _, err := other.Restore(bg, row.ID, row.Stamp()); err != nil {
+			t.Error(err)
+		}
+	}})
+	_, err = w.v.Restore(bg, row.ID, row.Stamp())
+	var e *Error
+	if !errors.As(err, &e) || e.Code != CodeGone || e.Where != "/data/clip.mov" {
+		t.Errorf("got %v", err)
 	}
 }
 

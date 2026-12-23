@@ -315,7 +315,15 @@ func (v *View) Get(ctx context.Context, id ID) (Entry, error) {
 				return Entry{}, err
 			}
 			if len(es) == 1 {
-				return es[0], nil
+				// Its time was read after its name. If a restore moved it in
+				// between, the time is that of the file in the volume.
+				still, err := v.rdb.HGet(ctx, dirKey(hour), id.Leaf).Result()
+				if err != nil && err != redis.Nil {
+					return Entry{}, err
+				}
+				if still == val {
+					return es[0], nil
+				}
 			}
 		}
 	}
