@@ -172,14 +172,14 @@ docker exec "$REDIS" cat /run/jm-redis/admin.pass | docker run --rm -i \
   'META_PASSWORD="$(cat)" exec juicefs load redis://jm-admin@127.0.0.1:6379/1 /dump/dump-<newest>.json.gz'
 ```
 
+If Redis answers that the database is not empty, step 3 did not start from
+empty data, or the proxy runs (it writes a key of its own): go back to step 1.
+
 Then note the time. Step 6 needs it:
 
 ```bash
 LOADED=$(date -u +%FT%TZ)
 ```
-
-If Redis answers that the database is not empty, step 3 did not start from
-empty data.
 
 ### 5. Empty the server's cache
 
