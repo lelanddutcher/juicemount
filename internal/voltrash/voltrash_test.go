@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -626,22 +624,20 @@ func TestRemoveKeepsWhatCameIntoTheFolderSince(t *testing.T) {
 	// The same when they come in at the moment the folder is removed.
 	w = newVol(t)
 	w.file("/data/film/f", 5)
-	film := w.entryAfter("/data/film")
-	sel, err = w.v.Select(bg, []ID{film.ID})
-	if err != nil || sel.Count != 2 {
-		t.Fatalf("%+v %v", sel, err)
-	}
-	f := w.entry("f")
-	only := slices.DeleteFunc(slices.Clone(sel.Marks), func(m uint64) bool { return m == f.mark() })
+	w.dir("/data/film/sub")
+	w.rmtree("/data/film")
+	film, f, sub := w.entry("film"), w.entry("f"), w.entry("sub")
 	w.v.step = func() {
 		w.v.step = nil
-		w.ok(w.m.Rename(w.ctx, meta.Ino(f.hourIno), f.ID.Leaf, meta.Ino(film.Ino), "f", meta.RenameNoReplace|meta.RenameRestore, nil, nil), "a restore of somebody else")
+		for _, e := range []Row{f, sub} {
+			w.ok(w.m.Rename(w.ctx, meta.Ino(e.hourIno), e.ID.Leaf, meta.Ino(film.Ino), e.Name, meta.RenameNoReplace|meta.RenameRestore, nil, nil), "a restore of somebody else")
+		}
 	}
-	r, err = w.v.Remove(bg, only)
+	r, err = w.v.Remove(bg, []uint64{film.mark()})
 	if err != nil || r.Count != 0 || r.Failed != 1 || !strings.Contains(r.Error, "film holds something") {
 		t.Errorf("%+v %v", r, err)
 	}
-	if w.restore("film"); len(w.state("/data/film")) != 2 {
+	if w.restore("film"); len(w.state("/data/film")) != 3 {
 		t.Error("the folder did not stay whole")
 	}
 }
@@ -759,12 +755,6 @@ func TestRemoveLeavesWhatWasDeletedAgain(t *testing.T) {
 		t.Errorf("%+v %v, %d left", r, err, w.count())
 	}
 	w.entry("c")
-}
-
-func (w *vol) entryAfter(p string) Row {
-	w.t.Helper()
-	w.rmtree(p)
-	return w.entry(path.Base(p))
 }
 
 func TestSeveralNamesOfOneFile(t *testing.T) {
