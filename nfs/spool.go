@@ -1517,8 +1517,11 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		r.DrainState, r.QualificationHold = metadata.DrainFailed, reason
 		return nil
 	}
+	proven := make(map[int64]bool) // rows whose checksum this run compared
 	for _, r := range rows {
-		if err := s.checkReplacementRecovery(ctx, []*metadata.SpoolRow{r}); err != nil {
+		compared, err := s.checkReplacementRecovery(ctx, r)
+		proven[r.ID] = compared
+		if err != nil {
 			if err := setAside(r, "This save replaces a file on the server, and its record on this Mac is damaged or not complete.", err); err != nil {
 				return report, fmt.Errorf("recover: %w", err)
 			}
@@ -1595,8 +1598,6 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		return report, fmt.Errorf("recover: %w", err)
 	}
 
-	proven := make(map[int64]bool) // rows whose checksum this run compared
-
 	// Reset only after every unindexed private file has been ruled out.
 	// A failed preparation may have created a file before its intent, and
 	// orphan refusal must preserve the in-memory reservation too.
@@ -1632,8 +1633,8 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			}
 			switch journal.Phase {
 			case metadata.ReplacementPublicationSettled:
-				// checkReplacementRecovery verified exact private custody/hash
-				// before reset. Retain capacity; normal cache reads own serving.
+				// checkReplacementRecovery verified exact private custody before
+				// reset, and the cleanup compares the checksum again. Retain capacity; normal cache reads own serving.
 				s.used.Add(r.Size)
 				s.replacementCleanupCharges.Store(r.ID, replacementCleanupCharge{size: r.Size})
 			case metadata.ReplacementPublicationCleaned:
@@ -1897,18 +1898,20 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 	}
 	// postpone leaves a row unread: its bytes can come back (a disk that was
 	// away or did not answer), or there was no time. The drainer reads it later.
-	postpone := func(r *metadata.SpoolRow, cause error) error {
+	// It never refuses the volume: the name is blocked and no upload takes the row
+	// (isUnread), whatever the database says about its state.
+	postpone := func(r *metadata.SpoolRow, cause error) {
 		log.Printf("spool recover: row %d (%s) waits: %v", r.ID, r.NFSPath, cause)
 		s.markUnread(r, cause)
 		report.Unread++
 		if r.DrainState != metadata.DrainReady {
-			return nil // failed already, without a hold
-		}
-		if _, err := s.meta.MarkFailed(r.ID, cause.Error()); err != nil {
-			return fmt.Errorf("recover row %d: %w", r.ID, err)
+			return // failed already, without a hold
 		}
 		s.releaseCapacity(r.Size)
-		return nil
+		// The database keeps a save that replaces a server file queued.
+		if _, err := s.meta.MarkFailed(r.ID, cause.Error()); err != nil {
+			log.Printf("spool recover: row %d stays queued until it is read: %v", r.ID, err)
+		}
 	}
 	// hold sets a queued row aside and refuses reads of an older server copy.
 	hold := func(r *metadata.SpoolRow, reason string, cause error) error {
@@ -1937,18 +1940,14 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 		if r.DrainState == metadata.DrainFailed {
 			qualified := false
 			if _, err := os.Lstat(r.SpoolFile); r.QualificationHold == "" && os.IsNotExist(err) {
-				if err := postpone(r, err); err != nil {
-					return err
-				}
+				postpone(r, err)
 				continue
 			}
 			if r.QualificationHold == "" {
 				if len(r.SHA256) == sha256.Size {
 					sha, size, err := s.hashWaiting(r.SpoolFile)
 					if readPostponed(err) {
-						if err := postpone(r, err); err != nil {
-							return err
-						}
+						postpone(r, err)
 						continue
 					}
 					qualified = r.PunchedEnd == 0 && err == nil && size == r.Size && bytes.Equal(sha, r.SHA256)
@@ -1995,9 +1994,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			sha, size, err = s.hashWaiting(r.SpoolFile)
 		}
 		if readPostponed(err) {
-			if err := postpone(r, err); err != nil {
-				return err
-			}
+			postpone(r, err)
 			continue
 		}
 		if err != nil || size != r.Size || !bytes.Equal(sha, r.SHA256) {

@@ -304,12 +304,14 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 				}
 			}
 		}
-		if unread != "" && r.DrainState == metadata.DrainFailed {
+		if unread != "" {
 			// It waits for its check after the start (spool_unread.go).
 			v.DrainState, v.LastError, v.Stalled = string(metadata.DrainReady), unread, true
 			resp.StalledFiles++
-			resp.PendingFiles++
-			resp.PendingBytes += v.Size
+			if r.DrainState == metadata.DrainFailed { // else it is counted above
+				resp.PendingFiles++
+				resp.PendingBytes += v.Size
+			}
 			views = append(views, v)
 			continue
 		}

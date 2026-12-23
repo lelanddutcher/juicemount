@@ -144,15 +144,17 @@ func TestOfflineReplacementJournalFailurePreservesBootCustody(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, recovered := reopenReplacementPublicationFixture(t, x, root)
-			recovered.used.Store(123)
-			if _, err := recovered.RecoverOnBoot(context.Background()); err == nil {
-				t.Fatal("boot accepted damaged required journal")
+			// The volume starts. The save is held with its bytes, and its record
+			// authorizes nothing.
+			if _, err := recovered.RecoverOnBoot(context.Background()); err != nil {
+				t.Fatalf("one damaged journal refused the volume: %v", err)
 			}
-			if recovered.used.Load() != 123 {
-				t.Fatal("failed boot reset capacity before journal validation")
+			requireHeld(t, recovered.Meta(), row.ID)
+			if used, _ := recovered.Capacity(); used != 0 || !recovered.ReadFault(row.NFSPath) {
+				t.Fatalf("a held save reserves %d bytes, blocked=%v", used, recovered.ReadFault(row.NFSPath))
 			}
 			if got, err := os.ReadFile(row.SpoolFile); err != nil || !bytes.Equal(got, body) {
-				t.Fatalf("failed boot lost accepted bytes: %v", err)
+				t.Fatalf("boot lost accepted bytes: %v", err)
 			}
 			assertOfflineOriginalBacking(t, filepath.Join(x.fuseRoot, "media/clip.mov"))
 		})
