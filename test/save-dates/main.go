@@ -81,16 +81,43 @@ func (c *client) date(name string) (at int64, size uint64, err error) {
 	return c.attr(fh)
 }
 
+// write is a stable WRITE, a whole small save of a Mac.
 func (c *client) write(fh []byte, off uint64, data []byte) error {
+	return c.writeAs(2, fh, off, data)
+}
+
+// writeSoon is one WRITE of a larger save, which ends with a commit.
+func (c *client) writeSoon(fh []byte, off uint64, data []byte) error {
+	return c.writeAs(0, fh, off, data)
+}
+
+func (c *client) commit(fh []byte) error {
+	return c.call(&struct {
+		rpc.Header
+		FH     []byte
+		Offset uint64
+		Count  uint32
+	}{header(nfsc.NFSProc3Commit), fh, 0, 0})
+}
+
+func header(proc uint32) rpc.Header {
+	return rpc.Header{Rpcvers: 2, Prog: nfsc.Nfs3Prog, Vers: nfsc.Nfs3Vers, Proc: proc,
+		Cred: rpc.NewAuthUnix("dates", 0, 0).Auth(), Verf: rpc.AuthNull}
+}
+
+func (c *client) writeAs(how uint32, fh []byte, off uint64, data []byte) error {
+	return c.call(&struct {
+		rpc.Header
+		FH         []byte
+		Offset     uint64
+		Count, How uint32
+		Contents   []byte
+	}{header(nfsc.NFSProc3Write), fh, off, uint32(len(data)), how, data})
+}
+
+func (c *client) call(args any) error {
 	return again(func() error {
-		r, err := c.v.Call(&struct {
-			rpc.Header
-			FH         []byte
-			Offset     uint64
-			Count, How uint32
-			Contents   []byte
-		}{rpc.Header{Rpcvers: 2, Prog: nfsc.Nfs3Prog, Vers: nfsc.Nfs3Vers, Proc: nfsc.NFSProc3Write,
-			Cred: rpc.NewAuthUnix("dates", 0, 0).Auth(), Verf: rpc.AuthNull}, fh, off, uint32(len(data)), 2, data})
+		r, err := c.v.Call(args)
 		if err != nil {
 			return err
 		}
@@ -101,7 +128,7 @@ func (c *client) write(fh []byte, off uint64, data []byte) error {
 		case status == tryLater:
 			return os.ErrInvalid
 		case status != 0:
-			return fmt.Errorf("WRITE: NFS status %d", status)
+			return fmt.Errorf("NFS status %d", status)
 		}
 		return nil
 	})
@@ -163,7 +190,7 @@ var ways = []struct {
 		if err != nil {
 			return err
 		}
-		return errors.Join(c.write(fh, 0, body(size/2, 3)), c.write(fh, size/2, body(size/2, 4)))
+		return errors.Join(c.writeSoon(fh, 0, body(size/2, 3)), c.writeSoon(fh, size/2, body(size/2, 4)), c.commit(fh))
 	}},
 	{"append", true, 0, func(c *client, name string, _ int64) error {
 		fh, err := c.handle(name)
@@ -266,7 +293,7 @@ func main() {
 	case "check":
 		check(*a, *ax, *mount, *state)
 	case "time":
-		timing(*a, *ax, *mount, *n)
+		timing([]*client{dial(*a, *ax), dial(*b, *bx)}, *mount, *n)
 	}
 }
 
@@ -555,70 +582,93 @@ func check(a, ax, mount, state string) {
 	count("after the uploads")
 }
 
-// timing prints the median time of one WRITE into a new save and in place.
-func timing(a, ax, mount string, n int) {
-	c := dial(a, ax)
-	c.mkdir("/time")
-	dir := fmt.Sprintf("/time/%d", time.Now().UnixNano())
-	c.mkdir(dir)
+// timing compares servers on one volume: each step goes to one after the other,
+// so the load of the machine is the same for all of them.
+func timing(cs []*client, mount string, n int) {
+	dir := fmt.Sprintf("/time-%d", time.Now().UnixNano())
+	cs[0].mkdir(dir)
 	data := body(64<<10, 1)
-	measure := func(fh []byte) float64 {
-		var all []time.Duration
-		for i := range n {
-			start := time.Now()
-			if err := c.write(fh, uint64(i)*uint64(len(data)), data); err != nil {
+	out := make([]map[string]any, len(cs))
+	name := func(i int, f string) string { return fmt.Sprintf("%s/%c-%s", dir, 'a'+i, f) }
+	measure := func(what string, n int, step func(i, k int) error) {
+		all := make([][]time.Duration, len(cs))
+		for k := range n {
+			for j := range cs {
+				i := (j + k) % len(cs) // who is first changes
+				start := time.Now()
+				if err := step(i, k); err != nil {
+					log.Fatal(what, ": ", err)
+				}
+				all[i] = append(all[i], time.Since(start))
+			}
+		}
+		for i := range cs {
+			slices.Sort(all[i])
+			out[i][what] = float64(all[i][n/2].Nanoseconds()) / 1000
+		}
+	}
+	fhs := make([][]byte, len(cs))
+	for i, c := range cs {
+		out[i] = map[string]any{"client": string(rune('a' + i))}
+		for end := time.Now().Add(20 * time.Second); fhs[i] == nil; time.Sleep(100 * time.Millisecond) {
+			var err error // the folder is new to the others
+			if fhs[i], err = c.put(name(i, "f"), nil); err != nil && time.Now().After(end) {
 				log.Fatal(err)
 			}
-			all = append(all, time.Since(start))
 		}
-		slices.Sort(all)
-		return float64(all[len(all)/2].Nanoseconds()) / 1000
 	}
-	fh, err := c.put(dir+"/f", nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-	waiting := measure(fh)
-	if !onVolume(mount+dir+"/f", int64(n*len(data))) {
-		log.Fatal("no upload")
-	}
-	time.Sleep(2 * time.Second)
-	if fh, err = c.handle(dir + "/f"); err != nil {
-		log.Fatal(err)
-	}
-	n = min(n, 400)
-	inPlace := measure(fh)
-	// How often the date moves for a program that writes in place and looks.
-	moves := func(fh []byte) (count int) {
-		last, _, _ := c.attr(fh)
-		stop := time.Now().Add(5 * time.Second)
-		for next := time.Now(); time.Now().Before(stop); time.Sleep(10 * time.Millisecond) {
-			if time.Now().After(next) { // ten WRITEs a second
-				next = next.Add(100 * time.Millisecond)
-				if err := c.write(fh, 0, data[:4096]); err != nil {
-					log.Fatal(err)
-				}
-			}
-			if at, _, err := c.attr(fh); err == nil && at != last {
-				last = at
-				count++
-			}
-		}
-		return count
-	}
-	inPlaceMoves := moves(fh)
-	// The uploads of many small files, timed by the server's own log.
-	parallel(200, 1, func(i int) {
-		if _, err := c.put(fmt.Sprintf("%s/u%d", dir, i), body(size, 1)); err != nil {
-			log.Fatal(err)
-		}
-	})
-	for i := range 200 {
-		if !onVolume(fmt.Sprintf("%s%s/u%d", mount, dir, i), size) {
+	at := func(k int) uint64 { return uint64(k) * uint64(len(data)) }
+	measure("write_waiting_us", n, func(i, k int) error { return cs[i].write(fhs[i], at(k), data) })
+	for i, c := range cs {
+		if !onVolume(mount+name(i, "f"), int64(n*len(data))) {
 			log.Fatal("no upload")
 		}
+		time.Sleep(2 * time.Second)
+		var err error
+		if fhs[i], err = c.handle(name(i, "f")); err != nil {
+			log.Fatal(err)
+		}
 	}
-	out, _ := json.Marshal(map[string]any{"dir": dir, "write_waiting_us": waiting, "write_in_place_us": inPlace,
-		"date_moves_of_50_writes_in_place": inPlaceMoves})
-	fmt.Println(string(out))
+	m := min(n, 400)
+	measure("write_in_place_us", m, func(i, k int) error { return cs[i].writeSoon(fhs[i], at(k), data) })
+	measure("write_in_place_stable_us", m, func(i, k int) error { return cs[i].write(fhs[i], at(k), data) })
+	for i, c := range cs {
+		out[i]["date_moves_of_50_writes"] = c.moves(fhs[i], c.writeSoon)
+		out[i]["date_moves_of_50_stable_writes"] = c.moves(fhs[i], c.write)
+	}
+	// The uploads of small files, timed by the server's own log.
+	measure("save_small_us", 200, func(i, k int) error {
+		_, err := cs[i].put(name(i, fmt.Sprint("u", k)), body(size, 1))
+		return err
+	})
+	for i := range cs {
+		for k := range 200 {
+			if !onVolume(mount+name(i, fmt.Sprint("u", k)), size) {
+				log.Fatal("no upload")
+			}
+		}
+		line, _ := json.Marshal(out[i])
+		fmt.Println(string(line))
+	}
+}
+
+// moves counts how often the date moves for a program that makes ten WRITEs a
+// second in place, for five seconds, and looks.
+func (c *client) moves(fh []byte, write func(fh []byte, off uint64, data []byte) error) (count int) {
+	time.Sleep(3 * time.Second)
+	last, _, _ := c.attr(fh)
+	stop := time.Now().Add(5 * time.Second)
+	for next := time.Now(); time.Now().Before(stop); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(next) {
+			next = next.Add(100 * time.Millisecond)
+			if err := write(fh, 0, make([]byte, 4096)); err != nil {
+				log.Fatal(err)
+			}
+		}
+		if at, _, err := c.attr(fh); err == nil && at != last {
+			last = at
+			count++
+		}
+	}
+	return count
 }

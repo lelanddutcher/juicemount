@@ -30,8 +30,27 @@ func (s *Store) noteOwnDate(old *Entry, inode uint64, size int64, date time.Time
 // SetOwnMtime records the date that an application of this client set on the
 // server's file. It does nothing when the name has another file by now.
 func (s *Store) SetOwnMtime(entryPath string, inode uint64, mtime time.Time) error {
+	return s.setOwnMtime(entryPath, inode, mtime, nil)
+}
+
+// ShowOwnMtime is SetOwnMtime for the date of this client's last write of row. It
+// does nothing when the row has changed since: the feed has shown a later date.
+func (s *Store) ShowOwnMtime(row *Entry, mtime time.Time) error {
+	return s.setOwnMtime(row.Path, row.Inode, mtime, &row.Version)
+}
+
+func (s *Store) setOwnMtime(entryPath string, inode uint64, mtime time.Time, from *MirrorToken) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if from != nil {
+		s.mu.RLock()
+		e := s.pathCache[entryPath]
+		same := e != nil && e.Version == *from
+		s.mu.RUnlock()
+		if !same {
+			return nil
+		}
+	}
 	res, err := s.db.Exec(`UPDATE entries SET mtime=?, mtime_nsec=? WHERE path=? AND inode=? AND is_dir=0`,
 		mtime.Unix(), mtime.Nanosecond(), entryPath, int64(inode))
 	if err != nil {

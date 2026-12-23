@@ -325,11 +325,12 @@ func (s *Store) BeginOnlineMutation(expected MirrorToken, m OnlineMutation) (Onl
 // been verified on the open descriptor and the backing mutation has been
 // durably synced. Any uncertainty leaves the intent pending for inspection.
 func (s *Store) CompleteOnlineMutation(m OnlineMutation, mtime time.Time) (*Entry, error) {
-	return s.CompleteOnlineMutationDated(m, mtime, false)
+	return s.CompleteOnlineMutationDated(m, time.Unix(mtime.Unix(), 0), false)
 }
 
 // CompleteOnlineMutationDated is CompleteOnlineMutation; exact says that the
-// server has mtime to the nanosecond.
+// server has mtime to the nanosecond. Otherwise mtime is only shown, until the
+// date of the server follows (ShowOwnMtime, the feed).
 func (s *Store) CompleteOnlineMutationDated(m OnlineMutation, mtime time.Time, exact bool) (*Entry, error) {
 	if err := validOnlineMutation(m, true); err != nil {
 		return nil, err
@@ -388,6 +389,7 @@ func (s *Store) CompleteOnlineMutationDated(m OnlineMutation, mtime time.Time, e
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	e.Mtime = mtime
 	s.mu.Lock()
 	if old := s.pathCache[m.Path]; old != nil && exact {
 		s.attrObs.noteAsIs(old.Inode, old.NFSMtime().UnixNano())

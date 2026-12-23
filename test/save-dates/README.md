@@ -7,7 +7,7 @@ date 20 times a second for 90 seconds, and compares it with the server's file an
     test/save-dates/run.sh                          # 200 saves in each of 6 ways, about 8 minutes
     SD_N=20 SD_WATCH=15s test/save-dates/run.sh     # about 2 minutes
     SD_JM5=/path/to/other/jm5 test/save-dates/run.sh   # the same against another build
-    SD_TIME=1 SD_ROUNDS=5 test/save-dates/run.sh    # the time per WRITE; the uploads are in jm5-a.log ("drain-phase")
+    SD_TIME=1 SD_ROUNDS=5 SD_JM5=OLD SD_JM5_B=NEW test/save-dates/run.sh    # two builds in turn: the time per WRITE and how often the date moves; the uploads are in jm5-a.log and jm5-b.log ("drain-phase")
 
 It needs Docker with `/dev/fuse`. It makes one private network and three containers named `jm-save-dates-*`, and removes them.
 Exit 1 means that a date moved.

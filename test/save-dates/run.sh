@@ -4,7 +4,8 @@
 #   run.sh                      200 saves in each of 6 ways, watched for 90 s
 #   SD_N=40 SD_WATCH=10s        a short run
 #   SD_JM5=/path/to/jm5         another build of the server (a before/after)
-#   SD_TIME=1 SD_ROUNDS=5       only the time per WRITE and per upload
+#   SD_JM5_B=/path/to/jm5       another build for the second client only
+#   SD_TIME=1 SD_ROUNDS=5       only the time per WRITE and per upload, the two clients in turn
 #   SD_KEEP=1                   leave the containers up
 #   SD_OUT=DIR                  keep results.jsonl and the server logs there
 #
@@ -29,7 +30,7 @@ cleanup() {
   mkdir -p "$OUT"
   for c in a b; do docker exec "$NAME" sh -c "cat /var/jm/$c/jm5.log.* /var/jm/$c/jm5.log 2>/dev/null" > "$OUT/jm5-$c.log" 2>/dev/null || true; done
   [ "${SD_KEEP:-0}" = 1 ] && { log "left running: $NAME (work folder $WORK)"; return; }
-  docker exec "$NAME" sh -c 'pkill jm5; umount -l /mnt/a /mnt/b' >/dev/null 2>&1 || true
+  docker exec "$NAME" sh -c 'pkill jm5-; umount -l /mnt/a /mnt/b' >/dev/null 2>&1 || true
   docker rm -f -v "$NAME" "$NAME-redis" "$NAME-silo" >/dev/null 2>&1 || true
   docker network rm "$NAME" >/dev/null 2>&1 || true
   rm -rf "$WORK"
@@ -39,11 +40,13 @@ trap cleanup EXIT
 mkdir -p "$WORK/bin" "$OUT"
 chmod 755 "$WORK" "$WORK/bin"
 if [ -n "${SD_JM5:-}" ]; then
-  cp "$SD_JM5" "$WORK/bin/jm5"
+  cp "$SD_JM5" "$WORK/bin/jm5-a"
 else
-  (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -tags nosqlite,nomysql,nopg,notikv,nobadger,noetcd -o "$WORK/bin/jm5" ./cmd/jm5)
+  (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -tags nosqlite,nomysql,nopg,notikv,nobadger,noetcd -o "$WORK/bin/jm5-a" ./cmd/jm5)
 fi
+cp "${SD_JM5_B:-$WORK/bin/jm5-a}" "$WORK/bin/jm5-b"
 (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -o "$WORK/bin/save-dates" ./test/save-dates)
+TIME="${SD_TIME:-0}"
 IMAGE="${SD_IMAGE:-jm-save-dates:local}"
 [ -n "${SD_IMAGE:-}" ] || docker build -q -t "$IMAGE" -f "$ROOT/test/remote-lab/image/Dockerfile" "$ROOT" >/dev/null
 
@@ -64,14 +67,14 @@ done
 clients juicefs status "$META" >/dev/null 2>&1 || { cat "$WORK/format.log" >&2; die "the volume was not formatted"; }
 for c in a b; do
   # The attribute cache of the app's own mount (health/fuse.go).
-  clients sh -c "mkdir -p /mnt/$c /var/jm/$c && juicefs mount -d '$META' /mnt/$c --attr-cache $([ $c = a ] && echo 10 || echo 0) --cache-dir /var/jm/$c/cache --no-usage-report >/dev/null" \
+  clients sh -c "mkdir -p /mnt/$c /var/jm/$c && juicefs mount -d '$META' /mnt/$c --attr-cache $([ $c$TIME = b0 ] && echo 0 || echo 10) --cache-dir /var/jm/$c/cache --no-usage-report >/dev/null" \
     || die "mount $c failed"
 done
 
 start() { # start CLIENT PORT IDLE: jm5 over the client's mount; prints its export path
   clients sh -c "cd /var/jm/$1 && { [ ! -f jm5.log ] || mv jm5.log jm5.log.1; } && : > jm5.log && HOME=/var/jm/$1 JM_SPOOL_SWEEP_IDLE_SEC=$3 \
-    JM_NET_FORCE_CLASS=medium JM_SPOOL_ENABLE=1 JM_DRAIN_PHASE_LOG=${SD_TIME:-0} JM_SPOOL_DIR=/var/jm/$1/spool JM_SPOOL_SIZE_GB=2 ${SD_ENV:-} \
-    nohup /bin2/jm5 --redis '$META' --fuse-path /mnt/$1 --no-fuse --no-mount --listen 127.0.0.1:$2 \
+    JM_NET_FORCE_CLASS=medium JM_SPOOL_ENABLE=1 JM_DRAIN_PHASE_LOG=$TIME JM_SPOOL_DIR=/var/jm/$1/spool JM_SPOOL_SIZE_GB=2 ${SD_ENV:-} \
+    nohup /bin2/jm5-$1 --redis '$META' --fuse-path /mnt/$1 --no-fuse --no-mount --listen 127.0.0.1:$2 \
     --metrics-addr 127.0.0.1:$(($2 + 1)) --db /var/jm/$1/metadata.db >> jm5.log 2>&1 & echo \$! > /var/jm/$1/pid"
   local x
   for _ in $(seq 240); do
@@ -84,9 +87,10 @@ start() { # start CLIENT PORT IDLE: jm5 over the client's mount; prints its expo
   die "client $1 did not start"
 }
 
-if [ "${SD_TIME:-0}" = 1 ]; then
+if [ "$TIME" = 1 ]; then
   A="$(start a 21049 1)"
-  for _ in $(seq "${SD_ROUNDS:-1}"); do clients /bin2/save-dates time -a-export "$A" -n "${SD_N:-2000}"; done | tee "$OUT/results.jsonl"
+  B="$(start b 22049 1)"
+  for _ in $(seq "${SD_ROUNDS:-1}"); do clients /bin2/save-dates time -a-export "$A" -b-export "$B" -n "${SD_N:-2000}"; done | tee "$OUT/results.jsonl"
   exit 0
 fi
 A="$(start a 21049 5)"

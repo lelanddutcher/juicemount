@@ -116,6 +116,7 @@ type JuiceMountHandler struct {
 	// Per-path syscall/publication ordering; never held by readers.
 	inPlaceMutationMu      sync.Mutex
 	inPlaceMutations       map[string]*inPlaceMutationLock
+	inPlaceDates           inPlaceDates // in_place_date.go
 	namespace              namespaceCoordinator
 	completedMutations     completedMutations
 	existingCreates        existingCreates // create_existing.go
@@ -5252,16 +5253,16 @@ func (jfs *juiceFS) TruncateFile(filename string, size int64) (bool, error) {
 // durability barrier) WITHOUT finalizing the entry, so a power loss after the
 // client's fsync/commit can't lose acknowledged bytes. No-op when the path is
 // not currently spooled (already drained, or spool disabled — those bytes are
-// durable via their own path).
+// durable via their own path), but for the date of an in-place save.
 func (jfs *juiceFS) CommitFile(path string) error {
 	if err := jfs.handler.namespace.servingError(path); err != nil {
 		return err
 	}
+	path = strings.TrimPrefix(path, "/")
 	spool := jfs.handler.spool.Load()
 	if spool == nil {
-		return nil
+		return jfs.handler.showInPlaceDate(path)
 	}
-	path = strings.TrimPrefix(path, "/")
 	if e, ok := spool.Index().Lookup(path); ok {
 		start := time.Now()
 		err := e.Sync()
@@ -5283,7 +5284,7 @@ func (jfs *juiceFS) CommitFile(path string) error {
 			"sync_ms", time.Since(start).Milliseconds())
 		return err
 	}
-	return nil
+	return jfs.handler.showInPlaceDate(path)
 }
 
 func (jfs *juiceFS) Create(filename string) (billy.File, error) {

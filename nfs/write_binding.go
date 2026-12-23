@@ -249,23 +249,30 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 		jmlog.Debug("own write marked", "path", f.name, "kind", m.Kind, "size", m.TargetEOF,
 			"from_ns", from.UnixNano(), "to_ns", to.UnixNano())
 	}
-	// The row gets the date JuiceFS gave this operation. When that cannot be
-	// read, it gets the operation's start in whole seconds, not its end: the
-	// true date is just after the start, and arrives later. A finish time abroad
-	// (1-16 s later) showed the Mac a later date that then stepped back.
-	stamp, exact := f.operationDate(from, to)
+	// The row gets the date JuiceFS gave this operation (inPlaceDates: or keeps
+	// the date it has for a moment). When that cannot be read, it gets the
+	// operation's start in whole seconds, not its end: the true date is just
+	// after the start, and arrives later. A finish time abroad (1-16 s later)
+	// showed the Mac a later date that then stepped back.
+	at, exact := f.operationDate(from, to)
 	if !exact {
-		if stamp = time.Now(); !from.IsZero() && from.Before(stamp) {
-			stamp = from
+		if at = time.Now(); !from.IsZero() && from.Before(at) {
+			at = from
 		}
+		at = time.Unix(at.Unix(), 0)
 	}
-	e, err := f.handler.store.CompleteOnlineMutationDated(m, stamp, exact)
+	shown := at
+	if exact {
+		shown = f.handler.inPlaceDates.shown(f.handler.store.LookupByPath(f.name), at, m.Kind == "truncate")
+	}
+	e, err := f.handler.store.CompleteOnlineMutationDated(m, shown, exact && shown.Equal(at))
 	if err != nil {
 		return err
 	}
+	f.handler.inPlaceDates.wrote(e, at)
 	f.handler.setInPlaceSize(f.name, e.Size, e.Inode)
 	f.handler.invalidateReadCaches(f.name)
-	f.handler.publishEvent(metadata.MetadataEvent{Op: "create", Path: f.name, Size: e.Size, Mtime: e.Mtime.Unix(), MtimeNsec: uint32(e.Mtime.Nanosecond()), Inode: e.Inode})
+	f.handler.publishEvent(metadata.MetadataEvent{Op: "create", Path: f.name, Size: e.Size, Mtime: at.Unix(), MtimeNsec: uint32(at.Nanosecond()), Inode: e.Inode})
 	return nil
 }
 
