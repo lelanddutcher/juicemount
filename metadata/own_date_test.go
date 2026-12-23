@@ -3,6 +3,7 @@ package metadata
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -132,5 +133,42 @@ func TestOwnUploadComesBackWithItsDate(t *testing.T) {
 		if got := l.reported(); !got.Equal(date) {
 			t.Fatalf("our own upload came back %v later", got.Sub(date))
 		}
+	}
+}
+
+// Nothing else may read a teammate's new file before a rename of it, so the
+// folder read asks for its slice signature, once.
+func TestFolderReadAsksForTheSlices(t *testing.T) {
+	l := newSpanLab(t)
+	var asked []uint64
+	ask := requeueFunc(func(inode uint64) { asked = append(asked, inode) })
+	l.rc.attrRequeue.Store(&ask)
+	date := time.Unix(1700000300, 5)
+	l.set(date, date, 9000, 1)
+	l.reconcile()
+	if !slices.Equal(asked, []uint64{42}) {
+		t.Fatalf("asked for %v", asked)
+	}
+	l.push()
+	l.set(date.Add(time.Second), date.Add(time.Second), 9000, 2)
+	l.push() // knows the slices
+	l.reconcile()
+	l.set(date.Add(time.Second), date.Add(2*time.Second), 9000, 2)
+	l.push()
+	if got := l.reported(); len(asked) != 1 || !got.Equal(date.Add(time.Second)) {
+		t.Fatalf("asked for %v, date %v", asked, got)
+	}
+
+	many := make([]*Entry, sliceAskMax+1)
+	for i := range many {
+		many[i] = MakeEntry(fmt.Sprint("f", i), false, 1, date, uint64(100+i))
+		l.store.attrObs.put(many[i].Inode, attrObs{mtimeNS: 1, ctimeNS: 1, sig: unknownSig}, false)
+	}
+	asked = nil
+	if l.rc.readSlicesOf(many); len(asked) != 0 {
+		t.Fatalf("a large folder: asked for %d", len(asked))
+	}
+	if l.rc.readSlicesOf(many[1:]); len(asked) != sliceAskMax {
+		t.Fatalf("asked for %d", len(asked))
 	}
 }

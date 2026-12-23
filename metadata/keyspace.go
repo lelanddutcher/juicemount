@@ -1739,6 +1739,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		return err
 	}
 	deferred, folderAgain := rc.readAgain(dirInode, toUpsert, owned)
+	rc.readSlicesOf(toUpsert)
 
 	// B4' burst-ordering fix: requeue newly-discovered child dirs into the
 	// LIVE push coalescer (wired only while a subscription is up), so a

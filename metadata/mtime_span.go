@@ -703,6 +703,30 @@ func (a *attrObservations) fillSig(inode uint64, ctimeNS int64, sig sliceSig) {
 	}
 }
 
+// sliceAskMax bounds the files of one folder read whose signatures are asked for:
+// a teammate's saves, not the first look at a large folder.
+const sliceAskMax = 256
+
+// readSlicesOf asks the attr push for the signatures of the files that a folder
+// read has published, for no other event may come before a teammate's rename.
+func (rc *RedisClient) readSlicesOf(rows []*Entry) {
+	ask := rc.attrRequeue.Load()
+	if ask == nil {
+		return
+	}
+	var files []uint64
+	for _, e := range rows {
+		if o, ok := rc.store.attrObservation(e.Inode); ok && !e.IsDir && !o.sig.known() {
+			files = append(files, e.Inode)
+		}
+	}
+	if len(files) <= sliceAskMax {
+		for _, inode := range files {
+			(*ask)(inode)
+		}
+	}
+}
+
 // putIf records o only if inode's observation is still prev (review L4: a
 // publication may have recorded a newer one since the push read it).
 func (a *attrObservations) putIf(inode uint64, o, prev attrObs, havePrev bool) {

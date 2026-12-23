@@ -106,7 +106,8 @@ for r in map(json.loads, open(sys.argv[1])):
     if "way" in r:
         n = r["saves"]
         bad += r["failed"] > 0 or any(r[k] != n for k in ("one_date", "server_has_it", "second_client_same"))
-        bad += r["same_after_rename"] != (n + 1) // 2 or r["peer_save_moves_it"] != n // 2
+        bad += any(r[k] != (n + 1) // 2 for k in ("same_after_rename", "same_after_rename_on_second"))
+        bad += r["peer_save_moves_it"] != n // 2
     else:
         bad += r["waiting"] != r["waiting_same"] or r["uploaded"] != r["uploaded_same"]
 print("FAIL" if bad else "PASS", file=sys.stderr)

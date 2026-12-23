@@ -547,7 +547,7 @@ func check(a, ax, mount, state string) {
 	}
 	count("just after")
 	for name := range load(state) {
-		if !onVolume(mount+name, size) && filepath.Dir(name) == "/late" {
+		if filepath.Dir(name) == "/late" && !onVolume(mount+name, size) {
 			log.Fatalf("%s was not uploaded", name)
 		}
 	}
