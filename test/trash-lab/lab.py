@@ -359,9 +359,6 @@ def see(lab):
         row(what, "within 1 s of new", ok, "%s s; the same from a teammate: %s s%s" % (times[kind], times[like], "" if kind == "file" else "; read: %s of 5" % inside))
 
 
-FARM_NAMES = r"^[0-9]+-[0-9]+-(\.tmp-|\.stage-|manifest\.json|poster\.jpg|strip\.jpg|waveform\.json|\.manifest\.lock)"
-
-
 def farm(lab, jobs=1000):
     """Farm jobs in two rounds: new clips, then the same clips with other bytes, so each file is replaced."""
     env = {"JM_META": "redis://farm@respproxy:6379/1", "JM_META_PASSWORD": lab.env["JM_PROXY_FARM_PASSWORD"], "MINIO_ACCESS_KEY": "jm-client",
@@ -382,8 +379,10 @@ def farm(lab, jobs=1000):
     ok = good == [str(4 * (jobs // 2)), "0"]
     lab.ex("mac2", "rm /jfs/data/farm/c0000.mp4")
     names = lab.ex("juicefs", "ls /jfs/.trash/*/").stdout.decode().splitlines()
-    n = sum(bool(re.match(FARM_NAMES, x)) for x in names)
-    row("%d farm jobs" % jobs, "0 entries in the trash", ok and n == 0, "%d entries; files made / left over: %s%s" % (n, good, "" if ok else " " + log[-600:]))
+    ours = [x for x in names if x and not x.startswith("/") and not x.endswith("-c0000.mp4")]
+    n = len(ours)
+    (lab.work / "farm.log").write_text(log)
+    row("%d farm jobs" % jobs, "0 entries in the trash", ok and n == 0, "%d entries%s; files made / left over: %s%s" % (n, " " + str(ours[:5]) if n else "", good, "" if ok else " " + log[-600:]))
     row("a user's deleted file after them", "in the trash", any(x.endswith("-c0000.mp4") for x in names))
 
 
@@ -474,16 +473,8 @@ def main():
     try:
         lab.up(parts)
         print("%4ds the stack is up" % (time.time() - T0), flush=True)
-        # The farm works beside the others: it takes the longest, and its
-        # files are told by their names. `many` and `enforce` need quiet.
-        with ThreadPoolExecutor(1) as pool:
-            f = pool.submit(farm, lab) if "farm" in parts else None
-            for p in ("kinds", "both", "see", "kill"):
-                if p in parts:
-                    globals()[p](lab)
-            if f:
-                f.result()
-        for p in ("many", "enforce"):
+        # The farm goes first, and alone: every entry in the trash is then its own.
+        for p in ("farm", "kinds", "both", "see", "kill", "many", "enforce"):
             if p in parts:
                 globals()[p](lab)
     except BaseException:
