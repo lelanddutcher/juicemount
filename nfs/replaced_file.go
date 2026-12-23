@@ -168,10 +168,36 @@ func (h *JuiceMountHandler) movedAway(e *metadata.Entry, found uint64) bool {
 	if rc == nil || e == nil || e.LocalOnly || syntheticInode(e.Inode) || found == e.Inode || h.store.SavedOver(e.Inode, e.Path) {
 		return false
 	}
+	if h.goneInodes.has(e.Inode) {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
 	defer cancel()
 	there, _, err := rc.OnVolume(ctx, e.Inode)
-	return there || err != nil
+	return there || (err != nil && !h.endedInodes.has(e.Inode))
+}
+
+// noteEnded records that this client took the name of e's file away: it renamed
+// another file over it or removed it. While Redis does not answer, that says
+// that the file is gone. When Redis answers, Redis decides: a teammate can have
+// renamed the file just before.
+func (h *JuiceMountHandler) noteEnded(e *metadata.Entry) {
+	if e == nil || !e.Mode.IsRegular() || h.store.SavedOver(e.Inode, e.Path) {
+		return // of a save's row, only the name is known
+	}
+	if inode := h.fileOf(e.Inode); !syntheticInode(inode) {
+		h.endedInodes.add(inode)
+	}
+}
+
+// rowOfHandle is the mirror's row of the file that handle means and that has the
+// volume's inode file. That inode can be the handle of a save too, whose row is
+// another file's; a local number knows the difference (metadata/file_identity.go).
+func (h *JuiceMountHandler) rowOfHandle(handle, file uint64) *metadata.Entry {
+	if syntheticInode(handle) {
+		return h.store.LookupByInode(handle)
+	}
+	return h.store.LookupByInode(file)
 }
 
 // rowOf is the row that holds inode, at whatever path, or else the row at name.
@@ -213,7 +239,7 @@ func (h *JuiceMountHandler) volumeHas(inode uint64, name string, wait time.Durat
 	defer cancel()
 	if inode != 0 && !syntheticInode(inode) {
 		there, parent, err := rc.OnVolume(ctx, inode)
-		if err != nil {
+		if err != nil && !h.endedInodes.has(inode) {
 			return fileThere // do not drop what the volume may have
 		}
 		if there {
@@ -327,13 +353,13 @@ func (s *settling) settle(key string, try func(wait time.Duration) bool) error {
 
 // awaitFile resolves the handle of a file or folder the mirror has no row for.
 // nil and no error: the volume does not have it either.
-func (h *JuiceMountHandler) awaitFile(inode uint64) (e *metadata.Entry, err error) {
-	inode = h.fileOf(inode)
+func (h *JuiceMountHandler) awaitFile(handle uint64) (e *metadata.Entry, err error) {
+	inode := h.fileOf(handle)
 	if syntheticInode(inode) || h.redisClient.Load() == nil {
 		return nil, nil
 	}
 	err = h.settling.settle(settleKey(inode, ""), func(wait time.Duration) bool {
-		if e = h.store.LookupByInode(inode); e != nil {
+		if e = h.rowOfHandle(handle, inode); e != nil {
 			return true
 		}
 		return h.volumeHas(inode, "", wait) != fileThere
@@ -351,26 +377,32 @@ func (h *JuiceMountHandler) awaitFile(inode uint64) (e *metadata.Entry, err erro
 // handle belongs to the renamed file, and a WRITE would damage the other. The
 // handle of a save of this Mac stays with the save (saved_names.go), and this
 // Mac's own next version of the file is the file (metadata/file_identity.go).
-func (h *JuiceMountHandler) followFile(inode uint64, e *metadata.Entry, kind metadata.WaitKind) (*metadata.Entry, error) {
+func (h *JuiceMountHandler) followFile(handle uint64, e *metadata.Entry, kind metadata.WaitKind) (*metadata.Entry, error) {
 	rc := h.redisClient.Load()
-	if h.store.SameFile(e.Inode, inode) || h.store.SavedOver(inode, e.Path) {
+	if h.store.SameFile(e.Inode, handle) || h.store.SavedOver(handle, e.Path) {
 		return e, nil
 	}
-	inode = h.fileOf(inode)
+	inode := h.fileOf(handle)
 	if syntheticInode(inode) || rc == nil || pin.IsOffline() || h.goneInodes.has(inode) {
 		return e, nil
 	}
-	var unknown error
-	err := h.settling.settle(settleKey(inode, ""), func(wait time.Duration) bool {
-		if at := h.store.LookupByInode(inode); at != nil && at.Inode == inode {
+	// A read goes on with e when Redis does not answer. A change does not: it is
+	// sent again, and the tries count, so that they end (settleGiveUp). A read in
+	// between must not start the count anew.
+	changes, key := kind == metadata.WaitWrite || kind == metadata.WaitChange, settleKey(inode, "")
+	if changes {
+		key = "\x00" + key
+	}
+	err := h.settling.settle(key, func(wait time.Duration) bool {
+		if at := h.rowOfHandle(handle, inode); at != nil && at.Inode == inode {
 			e = at
 			return true
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		defer cancel()
 		there, parent, err := rc.OnVolume(ctx, inode)
-		if unknown = err; err != nil {
-			return true
+		if err != nil {
+			return !changes || h.endedInodes.has(inode)
 		}
 		if !there {
 			h.goneInodes.add(inode) // the volume does not use a number twice
@@ -383,9 +415,6 @@ func (h *JuiceMountHandler) followFile(inode uint64, e *metadata.Entry, kind met
 		return nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale, WrappedErr: err}
 	} else if err != nil {
 		return nil, err
-	}
-	if unknown != nil && (kind == metadata.WaitWrite || kind == metadata.WaitChange) {
-		return nil, fmt.Errorf("%w: %v", errFileReplaced, unknown)
 	}
 	return e, nil
 }

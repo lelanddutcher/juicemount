@@ -40,6 +40,13 @@ func (s *Store) saveHolds(inode uint64, name string) bool {
 	defer s.mu.RUnlock()
 	s.savedMu.Lock()
 	defer s.savedMu.Unlock()
+	// Our save over the file is uploaded, as the file now. The volume has the
+	// former one all the same: a teammate had renamed it before the upload.
+	now, _ := s.fileInodes.onVolume(inode)
+	if row := s.inodeCache[now]; now != inode && row != nil && row.Inode == now && s.pathCache[row.Path] == row && row.Path != name {
+		s.savedOver[inode] = row.Path
+		return true
+	}
 	e := s.inodeCache[inode]
 	if e == nil || e.Path == name {
 		return false
@@ -55,7 +62,7 @@ func (s *Store) saveHolds(inode uint64, name string) bool {
 	if at.Inode != inode {
 		return false // the name has another file now, and it is not our save
 	}
-	if at.LocalOnly || s.savePending(at.Path) {
+	if now != inode || at.LocalOnly || s.savePending(at.Path) {
 		s.savedOver[inode] = at.Path
 		return true
 	}
@@ -129,7 +136,9 @@ func (s *Store) temporaryInodeOf(e *Entry) uint64 {
 			inode = at.Inode
 		}
 	}
-	s.AdoptFileInode(e.Path, inode, e.Inode)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noteApartLocked(e.Path, inode, e.Inode)
 	return inode
 }
 

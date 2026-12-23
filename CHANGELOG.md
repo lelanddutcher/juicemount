@@ -150,6 +150,13 @@
   rename at that moment no longer leaves the old name on the server.
 - A change of a file's permissions is done on the server too when the app says
   so. When the volume was busy, the change could stay on this Mac alone.
+- The older version of a file is its own file in every case. When you saved over
+  a file, for example without a connection, and a teammate renamed the older
+  version, that one could show your new content, and a change of it went into
+  your new file.
+- An application that still writes to a file which this Mac has replaced or
+  deleted gets an error at once, also without a connection. It could wait for a
+  minute, or without an end when the server did not answer.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

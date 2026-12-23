@@ -68,6 +68,7 @@ type JuiceMountHandler struct {
 	redisClient        atomic.Pointer[metadata.RedisClient] // for publishing events
 	settling           settling                             // files whose name or content is in dispute (replaced_file.go)
 	goneInodes         inodeSet                             // files that left the volume (replaced_file.go)
+	endedInodes        inodeSet                             // files whose name this client took away (noteEnded)
 	testRenameObserved func()                               // before a rename captures the rows it read
 	pinStore           atomic.Pointer[pin.Store]            // optional; gates reads when offline mode is on
 	presence           atomic.Pointer[PresenceTracker]      // optional; who-has-this-open (Tier-1 #3)
@@ -5617,6 +5618,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	sourceToken, destinationToken, destinationParentToken := tokens.source, tokens.destination, tokens.destinationParent
 
 	if handled, err := jfs.acceptOfflineReplacement(oldEntry, destEntry, op); handled {
+		if err == nil {
+			jfs.handler.noteEnded(destEntry)
+		}
 		return err
 	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
@@ -5814,6 +5818,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 	}
 	op.mutated = true
+	if oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
+		jfs.handler.noteEnded(destEntry)
+	}
 	// Pending folder rows moved with the spool rows (MigrateForRename, one
 	// SQLite transaction).
 	op.checkpoint("publish", oldpath)
@@ -6059,6 +6066,9 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		return removeErr
 	}
 	op.mutated = true
+	if removeErr == nil && !skipBackendRemove {
+		jfs.handler.noteEnded(e)
+	}
 	op.checkpoint("publish", filename)
 
 	// Evict the live namespace immediately AFTER the dentry is gone. The
@@ -6445,25 +6455,11 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 		if err := (&juiceFS{handler: h, file: jc.file}).checkHandleName(rel); err != nil {
 			return chmodResult{}, err
 		}
-		setMode := func(mode os.FileMode) error {
-			err := h.store.UpdateMode(rel, mode)
-			var pending *metadata.PendingDrainCompletion
-			if errors.Is(err, metadata.ErrMirrorConflict) || errors.As(err, &pending) {
-				return errFUSETimeout
-			}
-			return err
-		}
 		// The mirror gets the new mode last. A SETATTR of the mode that the
 		// mirror shows is answered "done" without a call here, and the client
 		// sends this one again after "try later": with the new mode in the
 		// mirror already, that answer came before the volume had it, and it
-		// never got it when this call failed. The write of the old mode finds
-		// a row that refuses the change (a FULL hold) before the volume does.
-		if row := h.store.LookupByPath(rel); row != nil {
-			if err := setMode(row.Mode); err != nil {
-				return chmodResult{}, err
-			}
-		}
+		// never got it when this call failed.
 		result := chmodResult{observed: true}
 		me, we := h.writeRoute() // once: the engine needs no mount path
 		backendEligible := !pin.IsOffline() && (h.fusePath != "" || we != nil)
@@ -6531,7 +6527,12 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 				return result, err // not done
 			}
 		}
-		return result, setMode(mode)
+		err := h.store.UpdateMode(rel, mode)
+		var pending *metadata.PendingDrainCompletion
+		if errors.Is(err, metadata.ErrMirrorConflict) || errors.As(err, &pending) {
+			err = errFUSETimeout
+		}
+		return result, err
 	}, nil)
 	if err == nil && result.backendErrno == int(syscall.ENOENT) && h.movedAway(h.store.LookupByPath(rel), 0) {
 		err = fmt.Errorf("chmod %q: %w", rel, os.ErrNotExist) // it has another name now (SettleHandle)
