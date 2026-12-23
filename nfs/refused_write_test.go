@@ -406,6 +406,7 @@ func TestRefusedWriteEnds(t *testing.T) {
 		{"refused for longer", run("refused", 30*sec, 6), true},
 		{"many WRITEs of one file at once", run("refused", 0, 500), false},
 		{"an hour between two refusals", run("refused", time.Hour, 5), false},
+		{"an hour after a long run", join(run("refused", 30*sec, 5), run("refused", time.Hour, 1), run("refused", 30*sec, 2)), false},
 		{"the upload of the file had its name in between", join(run("refused", 0, 1), run("waited", 30*sec, 20), run("refused", 30*sec, 1)), false},
 		{"refused, waited, and so on", join(run("refused", 30*sec, 3), run("waited", 30*sec, 1), run("refused", 30*sec, 3)), false},
 		{"waits do not start it again", join(run("refused", 30*sec, 4), run("waited", 30*sec, 1), run("refused", 30*sec, 3)), true},
@@ -548,7 +549,7 @@ func TestUploadedInodesFollowTheFile(t *testing.T) {
 	for _, tc := range []struct {
 		inode, node uint64
 		want        bool
-	}{{local, 200, true}, {100, 200, true}, {local, 300, false}, {other, 300, true}, {other, 200, false}, {200, 200, true}} {
+	}{{local, 200, true}, {local, 300, false}, {other, 300, true}, {other, 200, false}, {200, 200, true}} {
 		if got := u.same(tc.inode, tc.node); got != tc.want {
 			t.Errorf("%x is %d: %v, want %v", tc.inode, tc.node, got, tc.want)
 		}
@@ -730,8 +731,14 @@ func TestRepeatedTruncateOfflineReachesOnlyItsOwnFile(t *testing.T) {
 	wasOffline := pin.IsOffline()
 	t.Cleanup(func() { pin.SetOffline(wasOffline) })
 	pin.SetOffline(true)
+	for range cap(nfsLstatGate) { // the volume does not answer
+		nfsLstatGate <- struct{}{}
+	}
 	if same, known := jfs.holdsFile("x", 0); !same || !known {
 		t.Errorf("offline, before the replace: same %v, known %v", same, known)
+	}
+	for range cap(nfsLstatGate) {
+		<-nfsLstatGate
 	}
 	pin.SetOffline(false)
 	a.replaceThere("x", []byte("theirs"))

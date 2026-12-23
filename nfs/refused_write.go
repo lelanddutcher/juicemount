@@ -212,7 +212,8 @@ func inodeOnVolume(info os.FileInfo) uint64 {
 }
 
 // uploadedInodes leads from the inode a save had here, which is the one in its
-// NFS handle, to the one its upload got on the volume.
+// NFS handle, to the one its upload got on the volume. JuiceFS gives a number to
+// one file only.
 type uploadedInodes struct {
 	mu    sync.Mutex
 	next  map[uint64]uint64
@@ -242,8 +243,6 @@ func (u *uploadedInodes) note(inode, node uint64) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	// The volume gives a number to one file only, so node has no successor yet.
-	delete(u.next, node)
 	from := u.last(inode)
 	if from == node {
 		return

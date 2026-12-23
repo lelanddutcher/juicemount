@@ -2097,11 +2097,9 @@ func (s *SpoolStore) CompleteAcknowledgedDrain(item metadata.DrainCommitItem, re
 	}
 	return s.meta.CleanupDrainCompletion(item, result, func() error {
 		e, ok := s.index.Lookup(item.NFSPath)
-		inode := result.Inode // of the row, when recovery left the save out of the index
 		if ok && e.ID() == item.SpoolID {
-			inode = e.Inode()
+			s.uploads.noteUpload(e.Inode(), result.BackingIdentity)
 		}
-		s.uploads.noteUpload(inode, result.BackingIdentity)
 		evicted := ok && e.ID() == item.SpoolID && s.index.DeleteIfMatches(item.NFSPath, e)
 		if err := os.Remove(item.SpoolFile); err != nil {
 			// No OpenWrite can replace this slot while its shard is held;
