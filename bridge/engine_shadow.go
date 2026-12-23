@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -73,19 +73,29 @@ func engineSocketBase(cfg ServerConfig) (string, error) {
 }
 
 // engineLevel resolves the switch: the config (the app's hidden
-// preference) wins over the JM_ENGINE environment. Anything it cannot use
-// is today's behaviour.
-func engineLevel(cfg ServerConfig) enginehost.Level {
+// preference) wins over the JM_ENGINE environment. An unknown word is an
+// error: the app refuses it and never picks another level by itself.
+func engineLevel(cfg ServerConfig) (enginehost.Level, error) {
 	raw := cfg.EngineLevel
 	if raw == "" {
 		raw = os.Getenv("JM_ENGINE")
 	}
-	level, err := enginehost.ParseLevel(raw)
+	return enginehost.ParseLevel(raw)
+}
+
+// admitEngineLevel is engineLevel plus what this process can run. The engine
+// socket of reads to writes lives in a mount that the serving process starts
+// itself. In the installed app another process, the volume owner, holds the
+// mount, so there is no such socket.
+func admitEngineLevel(cfg ServerConfig, ownerMode bool) (enginehost.Level, error) {
+	level, err := engineLevel(cfg)
 	if err != nil {
-		jmlog.Warn("engine level ignored; no engine helper", "error", err.Error())
-		return enginehost.LevelFUSE
+		return level, err
 	}
-	return level
+	if ownerMode && level.NeedsDoor() {
+		return level, fmt.Errorf("engine level %q does not work in the installed app; use \"fuse\" or \"direct\" (defaults write com.juicemount.app engineLevel -string fuse)", level)
+	}
+	return level, nil
 }
 
 // engineHelperLogPath puts the helper's log beside the FUSE log.
@@ -119,7 +129,11 @@ func resolveStartEngineConfigs(cfg ServerConfig, level enginehost.Level) (reques
 	doorRequired = level >= enginehost.LevelReads && level != enginehost.LevelDirect
 	switch {
 	case level == enginehost.LevelDirect:
-		// Never reused by a FUSE-backed session, and the other way round.
+		// Never reused by a FUSE-backed session, and the other way round. The
+		// saved request names the level too: recovery after a crash comes back
+		// without a mount, and the volume owner mounts nothing. Every other
+		// level stays out of it, so saved states from before this read the same.
+		requestedConfig.EngineLevel = "direct"
 		fuseReuseConfig.EngineLevel = "direct"
 	case doorRequired:
 		fuseReuseConfig.EngineLevel = "reads"
@@ -132,7 +146,11 @@ func resolveStartEngineConfigs(cfg ServerConfig, level enginehost.Level) (reques
 // running while the level is no longer shadow or a Door is active, it stops it
 // cleanly off-lock. Caller holds globalMu.
 func startEngineShadowLocked(cfg ServerConfig, fuseLog string) {
-	startEngineShadowWithLevelLocked(cfg, engineLevel(cfg), fuseLog)
+	level, err := engineLevel(cfg)
+	if err != nil {
+		level = enginehost.LevelFUSE // Start refused it already
+	}
+	startEngineShadowWithLevelLocked(cfg, level, fuseLog)
 }
 
 func startEngineShadowWithLevelLocked(cfg ServerConfig, level enginehost.Level, fuseLog string) {
@@ -201,8 +219,9 @@ func startEngineShadowWithLevelLocked(cfg ServerConfig, level enginehost.Level, 
 // one already runs from an earlier soft stop (the caller has checked reuse
 // against globalDirectConfig). fresh reports a launch by this call. Caller
 // holds globalMu.
-func startEngineDirectLocked(cfg ServerConfig, fuseLog, cacheDir string, reuse ServerConfig) (fresh bool, err error) {
+func startEngineDirectLocked(cfg ServerConfig, fuseLog string, volume func() health.FUSEConfig, reuse ServerConfig) (fresh bool, err error) {
 	if globalDirectEngine != nil {
+		pin.SetBlockCacheMetricsSource(serve.DirectHelperMetrics(globalDirectEngine))
 		globalDirectEngine.NotifyAllowed()
 		return false, nil
 	}
@@ -210,19 +229,52 @@ func startEngineDirectLocked(cfg ServerConfig, fuseLog, cacheDir string, reuse S
 	if err != nil {
 		return false, fmt.Errorf("engine direct: socket directory: %w", err)
 	}
-	bin := cfg.JuiceFSBin
-	if bin == "" {
-		bin = health.ResolveJuiceFSBinary()
-	}
-	cacheMB, _ := strconv.Atoi(cfg.CacheSize)
-	sup, err := enginehost.StartDirect(serve.DirectHelperConfig(bin, cfg.RedisURL, cfg.BucketOverride, cacheDir,
-		serve.DefaultFreeSpaceRatio, cacheMB, enginehost.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
-		socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed))
+	sup, err := enginehost.StartDirect(serve.DirectHelperConfig(volume, socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed))
 	if err != nil {
 		return false, fmt.Errorf("engine direct: %w", err)
 	}
+	pin.SetBlockCacheMetricsSource(serve.DirectHelperMetrics(sup))
 	globalDirectEngine, globalDirectConfig = sup, &reuse
 	return true, nil
+}
+
+// volumeFUSEConfig is the one description of this volume's JuiceFS process: a
+// mount started here, the mount of the volume owner, or the direct helper. cfg
+// holds the endpoints in use (after Link); pinnedBytes is the pinned set now.
+func volumeFUSEConfig(cfg ServerConfig, cacheBase, routePolicyURL string, pinnedBytes int64,
+	linkRTT func(time.Duration) (time.Duration, error)) health.FUSEConfig {
+	metricsAddr := cfg.FUSEMetricsAddr
+	if metricsAddr == "" {
+		metricsAddr = health.DefaultFUSEMetricsAddr
+	}
+	return health.FUSEConfig{
+		JuiceFSBin:      cfg.JuiceFSBin,
+		RedisURL:        cfg.RedisURL,
+		MountPoint:      cfg.FUSEPath,
+		CacheSize:       cfg.CacheSize,
+		CacheDir:        cacheBase,
+		FreeSpaceRatio:  serve.DefaultFreeSpaceRatio,
+		BucketOverride:  cfg.BucketOverride,
+		PinnedBytes:     pinnedBytes,
+		FUSEMetricsAddr: metricsAddr,
+		OpenCacheTTL:    cfg.OpenCacheTTL,
+		ObjectKey:       health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
+		RouteTarget:     backendRouteTarget(routePolicyURL),
+		LinkRTT:         linkRTT,
+	}
+}
+
+// savedPinnedBytes reads the size of the pinned set from the pin store, which
+// opens after the mount. 0 on any error just means "respect the configured
+// cache size".
+func savedPinnedBytes(dbPath string) (pinned int64) {
+	if ps, err := pin.Open(pinStorePath(dbPath)); err == nil {
+		if agg, err := ps.AggregateStats(); err == nil {
+			pinned = agg.TotalBytes
+		}
+		_ = ps.Close()
+	}
+	return pinned
 }
 
 // attachEngineDirectReach lets the helper pause while offline and wake the

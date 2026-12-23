@@ -312,7 +312,10 @@ func (r *Runtime) assemble(ctx context.Context) error {
 	if err != nil {
 		return r.cleanup.Fail(fmt.Errorf("open cache path eligibility: %w", err))
 	}
-	r.engineLevel = resolveEngineLevel(*cfg)
+	if r.engineLevel, err = resolveEngineLevel(*cfg); err != nil {
+		return r.cleanup.Fail(err)
+	}
+	jmlog.Info("engine level", "level", r.engineLevel.String())
 	direct := r.engineLevel == enginehost.LevelDirect
 	juiceFSBin := cfg.JuiceFSBin
 	if juiceFSBin == "" && (direct || !cfg.NoFUSE || cfg.ExternalBundled) {
@@ -362,7 +365,7 @@ func (r *Runtime) assemble(ctx context.Context) error {
 
 	if r.engineLevel >= enginehost.LevelReads && !direct && !cfg.NoFUSE {
 		if socketBase, sockErr := engineSocketBase(*cfg); sockErr != nil {
-			jmlog.Warn("engine socket directory unavailable; reads stay on FUSE", "error", sockErr.Error())
+			return r.cleanup.Fail(fmt.Errorf("engine level %s: socket directory: %w", r.engineLevel, sockErr))
 		} else {
 			r.engineDoor = enginehost.NewDoor(enginehost.DoorConfig{
 				SocketBase:    socketBase,
@@ -379,7 +382,7 @@ func (r *Runtime) assemble(ctx context.Context) error {
 		cfg.FUSEPath = ""
 		pin.SetFUSEIdentityPath("") // nothing left over from an earlier FUSE runtime
 		pin.SetBlockCacheMetricsAddr("")
-		if err := r.startDirect(juiceFSBin); err != nil {
+		if err := r.startDirect(juiceFSBin, routeAddr); err != nil {
 			return r.cleanup.Fail(err)
 		}
 	} else if !cfg.NoFUSE {
@@ -487,18 +490,23 @@ func cacheSizeArg(mb int64) string {
 
 // DirectHelperConfig is the launch config of the standalone engine-direct
 // helper (LevelDirect): read-write, with its own block cache, no macFUSE mount.
-// The shadow flags of health.EngineHelperArgs (read-only, no cache) are dropped;
-// only its META-URL words are kept, and the password goes by the start message.
-// A cache size of zero or less leaves juicefs its default, as a mount does.
-func DirectHelperConfig(bin, redisURL, bucket, cacheDir, freeSpaceRatio string, cacheMB int, key enginehost.ObjectKey,
-	socketBase, logPath string, allow func() bool) enginehost.Config {
-	args, metaPassword := health.EngineHelperArgs(redisURL, bucket)
+// volume gives the FUSEConfig a mount of this volume would get; it is read now
+// for the binary and the credentials, and again before each start for the
+// settings (health.DirectHelperLaunch). The password goes by the start message.
+func DirectHelperConfig(volume func() health.FUSEConfig, socketBase, logPath string, allow func() bool) enginehost.Config {
+	v := volume()
+	metaURL, metaPassword := health.SplitMetaPassword(v.RedisURL)
 	return enginehost.Config{
-		Bin: bin, Args: args[:2], Env: health.EngineHelperEnvironment(),
-		MetaPassword: metaPassword, ObjectKey: key, BucketOverride: bucket,
-		CacheDir: cacheDir, CacheSizeMB: max(cacheMB, 0), FreeSpaceRatio: freeSpaceRatio,
-		SocketBase: socketBase, LogPath: logPath, Allow: allow,
+		Bin: v.JuiceFSBin, Args: []string{"jm-engine", metaURL}, Env: health.EngineHelperEnvironment(),
+		MetaPassword: metaPassword,
+		ObjectKey:    enginehost.ObjectKey{AccessKey: v.ObjectKey.AccessKey, SecretKey: v.ObjectKey.SecretKey},
+		SocketBase:   socketBase, LogPath: logPath, Allow: allow,
 		ExpectVersion: enginehost.ExpectedJuiceFSVersion,
+		Prepare:       health.DirectHelperLaunch(volume),
+		// The app is offline for the first moments of each start, and ends it in
+		// several places. Without a mount every file waits for the helper, so
+		// look often; allow reads two flags.
+		AllowPollInterval: 200 * time.Millisecond,
 	}
 }
 
@@ -511,9 +519,22 @@ func DirectHelperEvidence(sup *enginehost.Supervisor) func() health.FUSESteadyEv
 	}
 }
 
+// DirectHelperMetrics reads the helper's counters over its socket, where a
+// mount has a metrics port.
+func DirectHelperMetrics(sup *enginehost.Supervisor) func() ([]byte, bool) {
+	return func() ([]byte, bool) {
+		cl := sup.Client()
+		if cl == nil {
+			return nil, false
+		}
+		st, err := cl.Stats(3 * time.Second)
+		return []byte(st.Metrics), err == nil && st.Metrics != ""
+	}
+}
+
 // startDirect launches the standalone helper and its DirectEngine. Teardown is
 // registered on the startup cleanup and repeated, idempotently, by Stop.
-func (r *Runtime) startDirect(bin string) error {
+func (r *Runtime) startDirect(bin, routeAddr string) error {
 	cfg := &r.cfg
 	socketBase, err := engineSocketBase(*cfg)
 	if err != nil {
@@ -530,15 +551,17 @@ func (r *Runtime) startDirect(bin string) error {
 		rc := r.directReach.Load()
 		return rc == nil || rc.Reachable()
 	}
-	sup, err := enginehost.StartDirect(DirectHelperConfig(bin, cfg.RedisURL, cfg.BucketOverride, cfg.FUSECacheDir,
-		cfg.FreeSpaceRatio, int(cfg.CacheSizeMB), enginehost.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
+	volume := buildFUSEConfig(*cfg, bin, routeAddr)
+	sup, err := enginehost.StartDirect(DirectHelperConfig(func() health.FUSEConfig { return volume },
 		socketBase, filepath.Join(logDir, "juicefs-engine.log"), allow))
 	if err != nil {
 		return fmt.Errorf("engine direct: %w", err)
 	}
+	pin.SetBlockCacheMetricsSource(DirectHelperMetrics(sup))
 	r.directSup, r.directEng = sup, jmnfs.NewDirectEngine(sup)
 	r.engine = r.directEng
 	r.cleanup.Add(func() {
+		pin.SetBlockCacheMetricsAddr("")
 		_ = r.directEng.Close()
 		enginehost.StopShadow(r.directSup)
 	})
@@ -836,7 +859,14 @@ func (r *Runtime) registerMetricsProviders() {
 	if snapshot == nil {
 		snapshot = genericHealthSnapshot
 	}
-	metrics.Default().SetHealthProvider(func() metrics.HealthSnapshot { return snapshot(mon.Status(), srv.IsRunning()) })
+	level := r.engineLevel.String()
+	metrics.Default().SetHealthProvider(func() metrics.HealthSnapshot {
+		snap := snapshot(mon.Status(), srv.IsRunning())
+		if snap.Components != nil {
+			snap.Components["engine_level"] = level // informational; not part of overall health
+		}
+		return snap
+	})
 	metrics.Default().SetBackendProvider(func() *metrics.BackendSnapshot {
 		bs, ok := pin.BackendStatsSnapshot()
 		if !ok {
@@ -984,23 +1014,17 @@ var stopStages = []func(*Runtime) error{
 	},
 }
 
-func resolveEngineLevel(cfg Config) enginehost.Level {
+// resolveEngineLevel reads the engine level: Config.EngineLevel, else JM_ENGINE.
+// A level this runtime cannot run is an error, never another level.
+func resolveEngineLevel(cfg Config) (enginehost.Level, error) {
 	raw := cfg.EngineLevel
 	if raw == "" {
 		raw = os.Getenv("JM_ENGINE")
 	}
-	if raw != "" {
-		level, err := enginehost.ParseLevel(raw)
-		if err != nil {
-			jmlog.Warn("engine level ignored; using default FUSE engine", "error", err.Error())
-			return enginehost.LevelFUSE
-		}
-		return level
+	if raw == "" && cfg.EngineShadow {
+		return enginehost.LevelShadow, nil
 	}
-	if cfg.EngineShadow {
-		return enginehost.LevelShadow
-	}
-	return enginehost.LevelFUSE
+	return enginehost.ParseLevel(raw)
 }
 
 func isWithinDir(path, dir string) bool {

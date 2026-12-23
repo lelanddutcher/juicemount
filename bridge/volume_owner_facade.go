@@ -11,6 +11,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
@@ -178,13 +179,7 @@ func claimServingOwner(cfg ServerConfig, intent volumeOwnerIntent) (*ownerFacade
 	}
 	f := &ownerFacade{intent: intent, client: &volumeOwnerClient{
 		path: path, instance: intent.Instance, digest: intent.ConfigDigest, root: intent.Root}}
-	var pinned int64
-	if ps, err := pin.Open(pinStorePath(cfg.DBPath)); err == nil {
-		if stats, err := ps.AggregateStats(); err == nil {
-			pinned = stats.TotalBytes
-		}
-		_ = ps.Close()
-	}
+	pinned := savedPinnedBytes(cfg.DBPath)
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return f, err
@@ -196,7 +191,11 @@ func claimServingOwner(cfg ServerConfig, intent volumeOwnerIntent) (*ownerFacade
 	if err != nil {
 		return f, fmt.Errorf("selected owner claim retained; original ID %s: %w", intent.ClaimID, err)
 	}
-	if r.MountPath == "" || r.RedisURL == "" || r.JuiceFSBin == "" || r.MetricsAddr == "" {
+	if cfg.EngineLevel == enginehost.LevelDirect.String() {
+		if r.MountPath != "" || r.RedisURL == "" || r.JuiceFSBin == "" {
+			return f, errors.New("selected owner claim at engine level direct names a mount or lacks the proxy configuration")
+		}
+	} else if r.MountPath == "" || r.RedisURL == "" || r.JuiceFSBin == "" || r.MetricsAddr == "" {
 		return f, errors.New("selected owner claim lacks effective FUSE or proxy configuration")
 	}
 	f.client.redis, f.client.bucket = r.RedisURL, r.BucketURL
@@ -469,6 +468,15 @@ func (f *ownerFacade) startupProbe() (volumeOwnerReceipt, error) {
 	defer cancel()
 	r, err := selectedOwnerOperation(ctx, f.client.path, f.intent, "probe-startup", f.intent.StartupProbeID, nil, nil)
 	return r, err
+}
+
+// linkRTT is one round trip to the backend through the owner's Link: what a
+// mount of the owner measures before it chooses its settings (mountLinkRTT).
+func (f *ownerFacade) linkRTT(timeout time.Duration) (time.Duration, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	r, err := f.client.probe(ctx)
+	return time.Duration(r.ProbeRTTNanos), err
 }
 
 func (f *ownerFacade) readReceipt() (volumeOwnerReceipt, error) {
