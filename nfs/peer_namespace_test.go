@@ -325,6 +325,11 @@ func TestAMountThatIsBehindDoesNotUndoARename(t *testing.T) {
 		"stat":   func(v *peerVolume, _ []byte) { _, _ = v.fs.Stat("a.mov") },
 		"lstat":  func(v *peerVolume, _ []byte) { _, _ = v.fs.Lstat("a.mov") },
 		"handle": func(v *peerVolume, _ []byte) { v.h.ToHandle(v.fs, []string{"a.mov"}) },
+		"settle": func(v *peerVolume, _ []byte) { // after a failed change of a.mov
+			if err := v.h.settleName("a.mov"); err != nil {
+				v.t.Error(err)
+			}
+		},
 		"old handle": func(v *peerVolume, handle []byte) {
 			_, _, _ = v.h.FromHandle(handle)
 		},

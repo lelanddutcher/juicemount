@@ -307,7 +307,12 @@ func (h *JuiceMountHandler) settleName(name string) error {
 	if err != nil {
 		return err
 	}
-	if fi == nil {
+	var shown *metadata.Entry
+	if fi != nil {
+		// nil: only a mount that is behind another client's rename shows it.
+		shown = h.volumeEntry(name, fi)
+	}
+	if shown == nil {
 		// Also without a row in memory: a remove that failed half way took it
 		// from there only, and the database would bring it back.
 		if err := h.store.Delete(name); err != nil {
@@ -323,22 +328,14 @@ func (h *JuiceMountHandler) settleName(name string) error {
 		h.clearWriteSize(name)
 		return nil
 	}
-	var inode uint64
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		inode = uint64(st.Ino) //nolint:unconvert // platform-dependent
-	}
+	inode := statInode(fi)
 	if row != nil && row.IsDir == fi.IsDir() && row.Mode&os.ModeSymlink == fi.Mode()&os.ModeSymlink &&
 		(syntheticInode(row.Inode) || row.Inode == inode) &&
 		(row.IsDir || row.Size == fi.Size() && row.Mtime.Unix() == fi.ModTime().Unix()) {
 		return h.keepRow(row)
 	}
-	if inode == 0 {
-		inode = h.nextSyntheticInode()
-	}
-	e := metadata.MakeEntry(name, fi.IsDir(), fi.Size(), fi.ModTime(), inode)
-	e.Mode = fi.Mode()
 	h.clampWriteSize(name, fi.Size())
-	return h.settledRow(e)
+	return h.settledRow(shown)
 }
 
 // keepRow writes a right row again, so that memory and database agree on it.
@@ -369,13 +366,6 @@ func (h *JuiceMountHandler) dropNameCaches(name string) {
 // renameDone stands for "the source left its old name" in settleRename.
 const renameDone = ^uint64(0)
 
-func fileInode(fi os.FileInfo) uint64 {
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		return uint64(st.Ino) //nolint:unconvert // platform-dependent
-	}
-	return 0
-}
-
 // isSource reports whether fi is the file that the mirror had at the old name.
 func isSource(row *metadata.Entry, fi os.FileInfo) bool {
 	if row == nil || fi == nil || row.IsDir != fi.IsDir() {
@@ -394,7 +384,7 @@ func isSource(row *metadata.Entry, fi os.FileInfo) bool {
 func (h *JuiceMountHandler) renameLanded(row *metadata.Entry, oldpath, newpath string, localMoved bool, source *uint64) (bool, error) {
 	oldInfo, err := h.volumeLstat(oldpath)
 	if err == nil && oldInfo != nil {
-		*source = fileInode(oldInfo)
+		*source = statInode(oldInfo)
 	} else if err != nil && row != nil && !syntheticInode(row.Inode) {
 		*source = row.Inode // the volume did not say, but the mirror knows the file
 	}
@@ -424,7 +414,7 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 	if err != nil {
 		return false, err
 	}
-	if oldInfo != nil && localMoved && !h.waitsHere(oldpath) && *source != 0 && fileInode(oldInfo) == *source {
+	if oldInfo != nil && localMoved && !h.waitsHere(oldpath) && *source != 0 && statInode(oldInfo) == *source {
 		if err := h.fsRename(oldpath, newpath); err != nil && !os.IsNotExist(err) {
 			return false, err
 		}
