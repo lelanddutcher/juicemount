@@ -28,14 +28,23 @@ import (
 // that every READ uses, and are released at once: the READ that follows finds
 // the handle there, as it does for a file that was read a moment ago.
 //
-// Nothing here answers a client. A file opened ahead is in the state of a
-// file the client itself read a moment ago, and every rule about such a file
-// (a teammate's change drops the handle, a save takes the read away from the
-// volume) applies to it unchanged. A handle that the client does not use
-// within openAheadKeep is closed again, so a file nobody read is opened anew,
-// by its name, when it is read at last. The work is bounded: at most
-// openAheadMost files ahead of the client, openAheadWorkers at a time, never
-// offline and never on a slow or metered link. JM_OPEN_AHEAD=0 turns it off.
+// Nothing here answers a client, and a READ is never older for it. A READ
+// that opens its file itself sees the file as it is at that moment. A handle
+// opened ahead is some milliseconds old, and a teammate can have replaced or
+// changed the file since, without this Mac's list knowing yet. So the
+// metadata server is asked twice, directly and not through the mount (whose
+// kernel caches can be a second old): before the file is opened ahead, and
+// when the first client READ takes the handle (metadata.FileVersion: the
+// name's file, its dates of change, its length). Only when both answers are
+// equal is the handle used; else it is closed and the READ opens the file
+// itself, as before. That look is one round trip where the open is several
+// through the mount. After it the handle is an ordinary pooled read handle,
+// with every rule that holds for those.
+//
+// A handle that no client takes within openAheadKeep is closed. The work is
+// bounded: at most openAheadMost files ahead of the client, openAheadWorkers
+// at a time, never offline and never on a slow or metered link.
+// JM_OPEN_AHEAD=0 turns it off.
 var openAheadOff = os.Getenv("JM_OPEN_AHEAD") == "0"
 
 const (
@@ -50,12 +59,24 @@ const (
 	openAheadKeep    = 10 * time.Second       // an unused handle opened ahead lives this long
 )
 
+// aheadOpenKey marks the context of an open ahead; its value is the *aheadMark
+// for the handle that the open makes.
 type aheadOpenKey struct{}
 
+// aheadMark is on a pooled handle that was opened ahead until the first
+// client lease has checked it.
+type aheadMark struct {
+	rel     string
+	ino     uint64
+	version string        // metadata.FileVersion before the open
+	check   chan struct{} // guarded by the pool's lock: a client lease is asking
+}
+
 // openAheadOpens counts files opened ahead, openAheadReads those whose first
-// bytes were read too, openAheadDrops the handles that nobody used (tests and
+// bytes were read too, openAheadDrops the handles that nobody used,
+// openAheadRefused those whose file had changed when a client came (tests and
 // diagnostics).
-var openAheadOpens, openAheadReads, openAheadDrops atomic.Int64
+var openAheadOpens, openAheadReads, openAheadDrops, openAheadRefused atomic.Int64
 
 type aheadHandle struct {
 	ino uint64
@@ -181,7 +202,8 @@ func (a *openAhead) sweep(now time.Time) {
 // medium link, and online.
 func (a *openAhead) allowed() bool {
 	return !pin.IsOffline() && allowSpeculativeDirectoryWarm(netprofile.Default().Class()) &&
-		!a.h.testRefuseFUSEContentReads && a.h.reads != nil
+		!a.h.testRefuseFUSEContentReads && a.h.reads != nil &&
+		(a.h.testFileVersion != nil || a.h.redisClient.Load() != nil) // no second look, no open ahead
 }
 
 // follow notes that the client took the read handle of rel, and queues the
@@ -279,12 +301,19 @@ func (a *openAhead) open(rel string) {
 		}
 	}
 	ref := readRefOf(h.contentInode(e), rel)
-	if h.reads.pooled(ref.Ino) {
+	if ref.Ino == 0 || h.reads.pooled(ref.Ino) {
 		return // the client, or an earlier pass, opened it
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), aheadOpenKey{}, true), readOpenTimeout())
+	ctx, cancel := context.WithTimeout(context.Background(), readOpenTimeout())
 	defer cancel()
-	lease, err := h.reads.acquireCtx(ctx, ref)
+	// Before the open: whatever the open and the read below see is then no
+	// older than this answer.
+	version, err := h.fileVersion(ctx, rel, ref.Ino)
+	if err != nil {
+		return // the list is behind the volume, or nobody answered
+	}
+	mark := &aheadMark{rel: rel, ino: ref.Ino, version: version}
+	lease, err := h.reads.acquireCtx(context.WithValue(ctx, aheadOpenKey{}, mark), ref)
 	if err != nil {
 		return // the READ itself will open it, and report what is wrong
 	}
@@ -306,4 +335,29 @@ func (a *openAhead) open(rel string) {
 	a.keptMu.Lock()
 	a.kept = append(a.kept, aheadHandle{ino, time.Now()})
 	a.keptMu.Unlock()
+}
+
+// fileVersion is metadata.FileVersion for the file that the list has as ino
+// at rel.
+func (h *JuiceMountHandler) fileVersion(ctx context.Context, rel string, ino uint64) (string, error) {
+	if look := h.testFileVersion; look != nil {
+		return look(rel, ino)
+	}
+	rc := h.redisClient.Load()
+	if rc == nil {
+		return "", os.ErrInvalid
+	}
+	return rc.FileVersion(ctx, path.Dir(rel), path.Base(rel), ino)
+}
+
+// aheadUnchanged reports whether the file of a handle opened ahead is still
+// the file, in the version, that the metadata server named before the open.
+// No answer counts as changed.
+func (h *JuiceMountHandler) aheadUnchanged(ctx context.Context, m *aheadMark) bool {
+	version, err := h.fileVersion(ctx, m.rel, m.ino)
+	if err != nil || version != m.version {
+		openAheadRefused.Add(1)
+		return false
+	}
+	return true
 }

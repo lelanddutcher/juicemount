@@ -20,6 +20,14 @@ func aheadBin(t *testing.T, n int) (*juiceFS, string) {
 	t.Helper()
 	jfs, _, _, root := newSpoolWiredHandlerNoDrain(t)
 	overlapClass(t, netprofile.ClassFast)
+	// The metadata server's word on a file is the stand-in volume's own.
+	jfs.handler.testFileVersion = func(rel string, ino uint64) (string, error) {
+		info, err := os.Lstat(filepath.Join(root, rel))
+		if err != nil || inodeOf(info) != ino {
+			return "", metadata.ErrOtherFile
+		}
+		return fmt.Sprint(info.ModTime().UnixNano(), info.Size()), nil
+	}
 	if err := os.Mkdir(filepath.Join(root, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -215,8 +223,12 @@ func TestOpenAheadIgnoresFinderFiles(t *testing.T) {
 	for i := range openAheadStart {
 		now = now.Add(time.Millisecond)
 		a.follow(fmt.Sprintf("bin/!%d.mov", i), now)
-		a.follow(fmt.Sprintf("bin/._c%04d.mov", i), now)
-		a.follow("bin/.DS_Store", now)
+		listed := a.listed
+		a.follow(fmt.Sprintf("bin/._c%04d.mov", i), now.Add(time.Microsecond))
+		a.follow("bin/.DS_Store", now.Add(time.Microsecond))
+		if a.listed != listed {
+			t.Fatal("a Finder file made the server read the folder's order again: that is the whole list of the folder, for every file of it")
+		}
 	}
 	q := queued(a)
 	if len(q) != openAheadFirst || q[0] != aheadClip(0) {
@@ -331,6 +343,31 @@ func TestOpenAheadLeavesSavesAlone(t *testing.T) {
 	f.Close()
 	if opened("bin/new.mov") {
 		t.Fatal("a save that waits for its upload was opened on the volume")
+	}
+
+	// A save over a clip of the volume, made without the link: it waits in
+	// the spool when the link is back. Its READ comes from the spool, and the
+	// volume has the former version.
+	wasOffline := pin.IsOffline()
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(wasOffline) })
+	if cut, err := jfs.TruncateFile(aheadClip(3), 0); err != nil || !cut {
+		t.Fatalf("the save over a clip did not start in the spool: %v, %v", cut, err)
+	}
+	over, err := jfs.OpenFile(aheadClip(3), os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := over.Write([]byte("a new version")); err != nil {
+		t.Fatal(err)
+	}
+	over.Close()
+	pin.SetOffline(wasOffline)
+	if row := h.store.LookupByPath(aheadClip(3)); row == nil || row.LocalOnly || syntheticInode(row.Inode) {
+		t.Fatalf("the saved-over clip has the row %+v: this case would prove nothing about the spool", row)
+	}
+	if opened(aheadClip(3)) {
+		t.Fatal("a clip with a waiting save over it was opened on the volume")
 	}
 
 	row := *h.store.LookupByPath(aheadClip(2))
@@ -454,5 +491,139 @@ func TestOpenAheadCanBeTurnedOff(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n := openAheadOpens.Load() - before; n != 0 {
 		t.Fatalf("%d clips opened ahead although it is turned off", n)
+	}
+}
+
+// poolHandle is the pooled read handle of ino, or nil.
+func poolHandle(p *readHandlePool, ino uint64) ReadHandle {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.entries[ino]; e != nil {
+		return e.h
+	}
+	return nil
+}
+
+// A READ is not older for a handle opened ahead. The teammate changes or
+// replaces the file after it was opened ahead, and this Mac's list has not
+// heard of it: the first READ still gets the teammate's bytes, as a READ that
+// opens the file itself does.
+func TestOpenAheadReadIsAsFreshAsItsOwnOpen(t *testing.T) {
+	jfs, root := aheadBin(t, 10)
+	h := jfs.handler
+	a := newOpenAhead(h)
+	refused := openAheadRefused.Load()
+
+	// Unchanged: the READ uses the handle that was opened ahead.
+	a.open(aheadClip(0))
+	ino := aheadInode(t, jfs, aheadClip(0))
+	ahead := poolHandle(h.reads, ino)
+	if ahead == nil {
+		t.Fatal("the clip was not opened ahead")
+	}
+	if got := aheadRead(t, jfs, aheadClip(0)); got != aheadClip(0) {
+		t.Fatalf("read %q", got)
+	}
+	if poolHandle(h.reads, ino) != ahead || openAheadRefused.Load() != refused {
+		t.Fatal("the READ of an unchanged file did not use the handle opened ahead")
+	}
+
+	// Changed in place, with other dates.
+	rel := aheadClip(1)
+	a.open(rel)
+	if poolHandle(h.reads, aheadInode(t, jfs, rel)) == nil {
+		t.Fatal("the clip was not opened ahead")
+	}
+	p := filepath.Join(root, rel)
+	if err := os.WriteFile(p, []byte("bin/EDIT.mov"), 0o644); err != nil { // the same length
+		t.Fatal(err)
+	}
+	later := time.Now().Add(time.Second)
+	if err := os.Chtimes(p, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if got := aheadRead(t, jfs, rel); got != "bin/EDIT.mov" {
+		t.Fatalf("a READ after a teammate's edit gives %q", got)
+	}
+	if openAheadRefused.Load() != refused+1 {
+		t.Fatal("the handle opened ahead was used although the file's dates had changed")
+	}
+
+	// Replaced by another file of the same name.
+	rel = aheadClip(2)
+	a.open(rel)
+	former := aheadInode(t, jfs, rel)
+	if poolHandle(h.reads, former) == nil {
+		t.Fatal("the clip was not opened ahead")
+	}
+	tmp := filepath.Join(root, "bin", "tmp")
+	if err := os.WriteFile(tmp, []byte("a teammate's save"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(root, rel)); err != nil {
+		t.Fatal(err)
+	}
+	f, err := jfs.OpenFile(rel, os.O_RDONLY, 0)
+	if err == nil {
+		f.Close()
+	}
+	if openAheadRefused.Load() != refused+2 || poolHandle(h.reads, former) != nil {
+		t.Fatal("the handle of the former file was used after a teammate replaced the file")
+	}
+}
+
+// Two READs come at once for a file opened ahead: the second one waits for
+// the first one's look, and does not use the handle before it is checked.
+func TestOpenAheadSecondReadWaitsForTheLook(t *testing.T) {
+	jfs, _ := aheadBin(t, 4)
+	h := jfs.handler
+	a := newOpenAhead(h)
+	a.open(aheadClip(0))
+	ino := aheadInode(t, jfs, aheadClip(0))
+	if poolHandle(h.reads, ino) == nil {
+		t.Fatal("the clip was not opened ahead")
+	}
+	looking, answer := make(chan struct{}), make(chan struct{})
+	h.testFileVersion = func(string, uint64) (string, error) {
+		close(looking)
+		<-answer
+		return "", metadata.ErrOtherFile // changed
+	}
+	ref := readRefOf(ino, aheadClip(0))
+	first := make(chan *readHandleLease, 1)
+	go func() { l, _ := h.reads.acquire(ref); first <- l }()
+	<-looking
+	second := make(chan *readHandleLease, 1)
+	go func() { l, _ := h.reads.acquire(ref); second <- l }()
+	select {
+	case l := <-second:
+		l.Release()
+		t.Fatal("a second READ got the handle while the first one's look was still out")
+	case <-time.After(100 * time.Millisecond):
+	}
+	h.testFileVersion = func(string, uint64) (string, error) { return "", metadata.ErrOtherFile }
+	close(answer)
+	for _, c := range []chan *readHandleLease{first, second} {
+		if l := <-c; l != nil {
+			l.Release()
+		}
+	}
+	if openAheadRefused.Load() == 0 {
+		t.Fatal("the look was not counted")
+	}
+}
+
+// Without a metadata server to ask, nothing is opened ahead.
+func TestOpenAheadNeedsTheSecondLook(t *testing.T) {
+	jfs, _ := aheadBin(t, 20)
+	jfs.handler.testFileVersion = nil
+	a := newOpenAhead(jfs.handler)
+	now := time.Now()
+	for i := range openAheadStart + 2 {
+		now = now.Add(time.Millisecond)
+		a.follow(aheadClip(i), now)
+	}
+	if q := queued(a); len(q) != 0 {
+		t.Fatalf("%d opens queued although nobody can be asked about a file", len(q))
 	}
 }

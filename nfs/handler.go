@@ -84,6 +84,7 @@ type JuiceMountHandler struct {
 	testAfterInPlaceMutation   func(path, operation string)
 	testReadAfterAdmission     func(path string)
 	testCacheBeforeIdentity    func(path string)
+	testFileVersion            func(rel string, ino uint64) (string, error) // the metadata server's word (open_ahead.go)
 	testReadAfterServingCheck  func(path string)
 	// testAfterInPlaceReadBound runs between the pre-read in-place hole check
 	// and the content read (B-9 mid-read hole race).
@@ -1047,7 +1048,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		// listener below also tallies what it flushes for FlushStaleFDs.
 		h.reads = newReadHandlePool(noEpochEngine{h.engine}, 0, 0)
 		h.ahead = newOpenAhead(h)
-		h.reads.used = h.ahead.note
+		h.reads.used, h.reads.unchanged = h.ahead.note, h.aheadUnchanged
 		h.engine.OnEpochChange(func(newEpoch uint64) {
 			h.fsStat.Store(nil) // the helper may be another volume state
 			h.flushStaleReads(newEpoch)

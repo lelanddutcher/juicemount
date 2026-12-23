@@ -120,6 +120,7 @@ type rhEntry struct {
 	refs     int
 	lastUsed time.Time
 	unmapped bool
+	ahead    *aheadMark // opened before a client asked, and not checked yet (open_ahead.go)
 }
 
 // readHandlePool caches Engine ReadHandles by inode with a strict 1:1 secondary
@@ -127,6 +128,7 @@ type rhEntry struct {
 type readHandlePool struct {
 	eng                              Engine
 	used                             func(rel string) // set before the first lease; see open_ahead.go
+	unchanged                        func(context.Context, *aheadMark) bool
 	maxEntries                       int
 	idleTTL, joinMax                 time.Duration
 	nowFn                            func() time.Time
@@ -210,6 +212,40 @@ func (p *readHandlePool) acquireLease(ctx context.Context, ref NodeRef) (*readHa
 		e := p.entries[ref.Ino] // Invariant B: ref.Ino!=0 hits entries ONLY; never writes byRel
 		if ref.Ino == 0 && rel != "" {
 			e = p.byRel[rel]
+		}
+		if m := aheadMarkOf(e); m != nil && ctx.Value(aheadOpenKey{}) == nil {
+			// Opened before any client asked. The first client lease asks the
+			// metadata server whether the file is still the one that was
+			// opened; a second one waits for that answer.
+			if m.check != nil {
+				checked := m.check
+				p.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-checked:
+				}
+				continue
+			}
+			m.check = make(chan struct{})
+			lease := p.useEntryLocked(e, p.nowFn()) // the handle stays open during the look
+			p.mu.Unlock()
+			same := p.unchanged != nil && p.unchanged(ctx, m)
+			var toClose []ReadHandle
+			p.mu.Lock()
+			if same {
+				e.ahead = nil
+			} else {
+				p.unmapLocked(e, &toClose)
+			}
+			close(m.check)
+			p.mu.Unlock()
+			closeHandles(toClose)
+			if same {
+				return lease, nil
+			}
+			lease.Release()
+			continue // open it now, by its name, as if nothing had been opened ahead
 		}
 		if e != nil {
 			lease := p.useEntryLocked(e, p.nowFn())
@@ -297,6 +333,7 @@ func (p *readHandlePool) openLocked(ctx context.Context, ref NodeRef, rel string
 		p.unmapLocked(existing, &toClose)
 		p.lruSeq++
 		e := &rhEntry{ino: ino, seq: p.lruSeq, h: h, refs: 1, lastUsed: now}
+		e.ahead, _ = ctx.Value(aheadOpenKey{}).(*aheadMark)
 		p.entries[ino], p.touched[ino] = e, now
 		lease = &readHandleLease{pool: p, entry: e, h: h}
 	}
@@ -515,6 +552,13 @@ func (p *readHandlePool) HasOpenInode(ino uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.hasEntryInoLocked(ino, true)
+}
+
+func aheadMarkOf(e *rhEntry) *aheadMark {
+	if e == nil {
+		return nil
+	}
+	return e.ahead
 }
 
 // pooled reports whether the pool holds a handle of ino, in use or not.
