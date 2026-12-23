@@ -140,8 +140,11 @@ func TestCopyWithTagsUnderFolderRefreshes(t *testing.T) {
 	}
 	close(stop)
 	feed.Wait()
-	if err := p.rc.SyncOnce(); err != nil { // the full scan judges them all once more
-		t.Error(err)
+	// The full scan judges them all once more. One that a last folder read
+	// overtakes does not count.
+	mark := time.Now()
+	if !pollUntil(t, time.Minute, func() bool { _ = p.rc.SyncOnce(); return p.rc.LastSyncTime().After(mark) }) {
+		t.Error("no full scan ended")
 	}
 	c, gone := p.dial(), 0
 	for i, name := range names {
