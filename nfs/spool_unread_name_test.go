@@ -103,3 +103,61 @@ func TestWaitingSaveStartsWhenItsRowCannotChange(t *testing.T) {
 	wireDrainerForTest(d2, jfs)
 	requireUploaded(t, jfs, next, d2, root, "take.mov", body)
 }
+
+// Finder looks at a folder, or an app opens a file, while the save waits for its
+// check. The server does not have the file. It stays listed, and its save goes on.
+func TestLookingAtAWaitingSaveKeepsItsName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		look func(*juiceFS)
+	}{
+		{"attributes", func(jfs *juiceFS) { _, _ = jfs.Stat("take.mov") }},
+		{"open", func(jfs *juiceFS) { _, _ = jfs.Open("take.mov") }},
+		{"handle", func(jfs *juiceFS) {
+			// A save over a server file has that file's handle; a teammate then
+			// deleted the server file.
+			if err := jfs.handler.store.Insert(metadata.MakeEntry("take.mov", false, 20<<10, time.Now(), 4242)); err != nil {
+				t.Fatal(err)
+			}
+			handle := jfs.handler.ToHandle(jfs, []string{"take.mov"})
+			jfs.handler.store.DeleteFromCache("take.mov") // memory pressure
+			_, _, _ = jfs.handler.FromHandle(handle)
+			if jfs.handler.store.LookupByPath("take.mov") == nil {
+				t.Error("the open handle of a waiting save is stale")
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jfs, spool, _, _ := newSpoolWiredHandlerNoDrain(t)
+			simulateNFSCreateThenWrite(t, jfs, "take.mov", patternedPayload(20<<10, 3), 20<<10)
+			spool.sweepOnce(0)
+			next, _ := startUnread(t, jfs, spool, errSpoolNotRead, "take.mov")
+			for range 3 {
+				tc.look(jfs)
+				waitPurgesForTest(t, jfs.handler)
+			}
+			if jfs.handler.store.LookupByPath("take.mov") == nil {
+				t.Fatal("the save left the file list")
+			}
+			next.checkUnread(make(chan struct{}))
+			if r := spoolRow(t, next, "take.mov"); r.DrainState != metadata.DrainReady || next.ReadFault("take.mov") {
+				t.Fatalf("the checked save does not go on: %+v", r)
+			}
+		})
+	}
+}
+
+// waitPurgesForTest waits for the background look at the server that decides
+// whether a name leaves the file list.
+func waitPurgesForTest(t *testing.T, h *JuiceMountHandler) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		h.phantomPurgeMu.Lock()
+		n := len(h.phantomPurgeInFlight)
+		h.phantomPurgeMu.Unlock()
+		if n == 0 {
+			return
+		}
+	}
+	t.Fatal("the look at the server did not end")
+}
