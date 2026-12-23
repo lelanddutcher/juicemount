@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
@@ -79,8 +80,8 @@ class Lab:
     def ex(self, service, script, check=True):
         return sh("docker", "exec", self.cid(service), "sh", "-c", script, check=check)
 
-    def probe(self, service, fn, *args):
-        return json.loads(sh("docker", "exec", self.cid(service), "python3", "/lab/probe.py", fn, *map(json.dumps, args)).stdout)
+    def probe(self, service, fn, *args, env=()):
+        return json.loads(sh("docker", "exec", *env, self.cid(service), "python3", "/lab/probe.py", fn, *map(json.dumps, args)).stdout)
 
     def build(self, parts):
         commit = sh("git", "-C", str(REPO), "rev-parse", "HEAD").stdout.decode().strip()
@@ -106,6 +107,10 @@ class Lab:
                 program("jm5", "nosqlite,nomysql,nopg,notikv,nobadger,noetcd", "-s -w", "0")
             if "farm" in parts:
                 program("jmfarm", "sqlite_omit_load_extension", "-s -w -linkmode external -extldflags '-static'", "1")
+                if os.environ.get("JM_LAB_BIN"):
+                    shutil.copy(pathlib.Path(os.environ["JM_LAB_BIN"]) / "derivtest", b)
+                else:
+                    sh("go", "test", "-c", "-o", str(b / "derivtest"), "./internal/derivatives", cwd=REPO, env={"CGO_ENABLED": "0"})
                 if not os.environ.get("JM_LAB_FARM_IMAGE"):
                     sh("docker", "build", "-q", "-t", self.name + "-farm", "-f", str(HERE / "farm.Dockerfile"), str(b))
         with ThreadPoolExecutor(2) as pool:
@@ -197,6 +202,11 @@ services:
             sh("docker", "image", "rm", "-f", "%s-%s" % (self.name, i), check=False)
         shutil.rmtree(self.work, ignore_errors=True)
 
+    def logs(self):
+        for service in ("respproxy", "juicemount-manager"):
+            p = sh("docker", "logs", "--tail", "30", self.cid(service), check=False)
+            print("== the end of the log of %s\n%s" % (service, (p.stdout + p.stderr).decode(errors="replace")), flush=True)
+
     # ---- the Manager's API ----
     def api(self, method, path, body=None, timeout=120):
         headers = {"X-JuiceMount-Admin-Key": self.admin, "X-Confirm-Empty": "yes"}
@@ -238,6 +248,11 @@ services:
         code, p = self.api("POST", "/api/trash/prepare", {"all": True})
         need(code == 200, "prepare: %s" % p)
         return p, self.done(self.api("POST", "/api/trash/empty", {"token": p["token"]}))
+
+
+def find(lab, name, path):
+    """The entry of a deleted path, None when there is none."""
+    return next((e for e in lab.entries("&q=" + name) if e["original_path"] == path), None)
 
 
 def differ(want, got):
@@ -282,6 +297,20 @@ def both(lab):
             said += [t for c, t in a if c != 200]
     there = int(lab.ex("mac2", "ls /jfs/data/both | wc -l").stdout)
     row("two people restore the same file, 20 times", "one wins, 20 there", won == len(es) == there == 20, "%d with one winner, %d there; the other reads: %s" % (won, there, said[0] if said else ""))
+    # The Manager refuses the second request before it starts anything. Two
+    # helpers without that, as two Managers would run them, meet in the metadata.
+    lab.ex("mac1", "mkdir -p /jfs/data/meet; cd /jfs/data/meet; for i in $(seq 40); do echo $i > m$i; done; rm m*")
+    es = [e for e in lab.entries("&q=m") if e["original_path"].startswith("/data/meet/")]
+    won, odd = 0, []
+    for e in es:
+        ask = {"meta_url": "redis://bg@respproxy:6379/1", "op": "restore", "items": [{"id": e["id"], "stamp": int(e["stamp"])}]}
+        a = [r["restored"][0] for r in lab.probe("mac1", "together", ask, 2, env=("-e", "META_PASSWORD=" + lab.env["JM_PROXY_BG_PASSWORD"]))]
+        lost = [r["error"] for r in a if r.get("error")]
+        good = [r["path"] for r in a if not r.get("error")] == [e["original_path"]] and [(x["code"], x.get("where")) for x in lost] == [("gone", e["original_path"])]
+        won += good
+        odd += [] if good else [a]
+    there = int(lab.ex("mac2", "cat /jfs/data/meet/* | sort -u | wc -l").stdout)
+    row("two helpers restore the same file, 40 times", "one wins, 40 there", won == len(es) == there == 40, "%d with one winner, %d there %s" % (won, there, odd[:1] or ""))
 
 
 def kill(lab):
@@ -289,10 +318,12 @@ def kill(lab):
     lab.probe("mac1", "small", "/jfs/data/kill/k", 700)
     want = lab.probe("mac1", "state", "/jfs/data/kill/k")
     inos = {str(v["ino"]) for v in want.values()}
-    stopped, twice, visible = 0, 0, 0
+    stopped, twice, visible, counts = 0, 0, 0, []
+    lab.probe("mac1", "small", "/jfs/data/stay", 50)
+    stay = lab.probe("mac1", "state", "/jfs/data/stay")
     for delay in (0.15, 0.3, 0.45, 0.6, 0.8):
         lab.ex("mac1", "rm -rf /jfs/data/kill/k")
-        e = next(e for e in lab.entries("&q=k") if e["original_path"] == "/data/kill/k")
+        e = find(lab, "k", "/data/kill/k")
         with ThreadPoolExecutor(1) as pool:
             f = pool.submit(lab.restore, e)
             time.sleep(delay)
@@ -305,10 +336,19 @@ def kill(lab):
         sh("docker", "start", lab.cid("juicemount-manager"))
         lab.ready()
         if part == 0:
-            lab.restore(next(e for e in lab.entries("&q=k") if e["original_path"] == "/data/kill/k"))
+            e = find(lab, "k", "/data/kill/k")
+            if not e:
+                twice += len(want)
+                break
+            # What the restore had put back already must be in the count of a deletion.
+            p = lab.api("POST", "/api/trash/prepare", {"items": [{"id": e["id"], "stamp": e["stamp"]}]})[1]
+            counts.append((p["count"], p.get("inside", 0)))
+            lab.restore(e)
         lost, wrong, new = differ(want, lab.probe("mac2", "state", "/jfs/data/kill/k"))
         twice += len(lost + wrong + new)
     row("kill the Manager in 5 folder restores (1,402 things)", "0 lost, 0 twice", stopped >= 3 and twice == 0, "%d stopped in the middle, %d things without one place" % (stopped, twice))
+    row("the count of a deletion after such a restore", "%d each time" % len(want), counts and all(c == len(want) for c, _ in counts) and any(i for _, i in counts),
+        "%s; inside the folder already: %s" % ([c for c, _ in counts], [i for _, i in counts]))
     row("what the others see of a restore that was killed", "all or nothing", visible == 0, "%d half folders" % visible)
     lab.ex("mac1", "rm -rf /jfs/data/kill/k")
     p = lab.api("POST", "/api/trash/prepare", {"all": True})[1]
@@ -322,6 +362,8 @@ def kill(lab):
     left = lab.api("GET", "/api/trash/list?limit=1")[1]["total"]
     q, (code, r) = lab.empty()
     row("kill the Manager in an empty, then empty again", "the rest goes", 0 < left < p["count"] and code == 200 and r["count"] == q["count"] == left, "%d confirmed, %d left after the kill, then %s" % (p["count"], left, r))
+    now = lab.probe("mac2", "state", "/jfs/data/stay")
+    row("the files that nobody deleted, after both", "all the same", now == stay, "%d of %d" % (sum(now.get(p) == v for p, v in stay.items()), len(stay)))
 
 
 def see(lab):
@@ -338,6 +380,7 @@ def see(lab):
     lab.ex("mac1", "mkdir -p /jfs/data/see/dir; echo x > /jfs/data/see/dir/first")
     need(lab.probe("app", "wait", "/vol/data/see/dir/first", 30) >= 0, "the app does not see the volume")
     times = {"new": [], "file": [], "new tree": [], "folder": []}
+    read = []  # is the restored file the deleted one, at once and later
 
     def timed(path, act):
         with ThreadPoolExecutor(2) as pool:
@@ -351,11 +394,17 @@ def see(lab):
         times["new"].append(timed("/vol%s/new%d" % (d, i), lambda: lab.ex("mac1", "echo x > /jfs%s/new%d" % (d, i))))
         lab.ex("mac1", "mkdir -p /jfs/data/see/out%d/in; echo y > /jfs/data/see/out%d/in/f" % (i, i))
         times["new tree"].append(timed("/vol%s/tree%d/in/f" % (d, i), lambda: lab.ex("mac1", "mv /jfs/data/see/out%d /jfs%s/tree%d" % (i, d, i))))
-        lab.ex("mac1", "echo %d > /jfs%s/old%d; mkdir -p /jfs%s/fold%d/in; echo y > /jfs%s/fold%d/in/f; sleep 2; rm -r /jfs%s/old%d /jfs%s/fold%d" % ((i,) + (d, i) * 5))
+        lab.ex("mac1", "head -c 700%d1 /dev/urandom > /jfs%s/old%d; mkdir -p /jfs%s/fold%d/in; echo y > /jfs%s/fold%d/in/f; sleep 2" % ((i,) + (d, i) * 3))
+        old = lab.probe("mac1", "sha", "/jfs%s/old%d" % (d, i))
+        lab.ex("mac1", "rm -r /jfs%s/old%d /jfs%s/fold%d" % ((d, i) * 2))
         until(lambda: not lab.ex("app", "ls /vol%s | grep -E 'old%d|fold%d'" % (d, i, i), check=False).stdout, 30)
         for kind, n, last in (("file", "old%d" % i, ""), ("folder", "fold%d" % i, "/in/f")):
-            e = next(e for e in lab.entries("&q=" + n) if e["original_path"] == d + "/" + n)
+            e = find(lab, n, d + "/" + n)
             times[kind].append(timed("/vol%s/%s%s" % (d, n, last), lambda: lab.restore(e)))
+            if kind == "file":
+                read.append(lab.probe("app", "sha", "/vol%s/%s" % (d, n)) == old)
+        read.append(lab.probe("app", "sha", "/vol%s/old%d" % (d, i)) == old)
+    row("and reads the bytes of the deleted file", "10 of 10", len(read) == 10 and all(read), "%d of %d, at once and later" % (sum(read), len(read)))
     inside = lab.ex("app", "timeout 20 cat /vol/data/see/dir/fold*/in/f | wc -l", check=False).stdout.decode().strip()
     for kind, like, what in (("file", "new", "a connected JuiceMount sees a restored file"), ("folder", "new tree", "and the contents of a restored folder")):
         ok = min(times[kind]) >= 0 and max(times[kind]) <= max(times[like]) + 1 and (kind == "file" or inside == "5")
@@ -363,21 +412,22 @@ def see(lab):
 
 
 def farm(lab, jobs=1000):
-    """Farm jobs in two rounds: new clips, then the same clips with other bytes, so each file is replaced."""
+    """Farm jobs in two rounds: new clips, then other pictures and sound in the same clips, so each file is replaced."""
     env = {"JM_META": "redis://farm@respproxy:6379/1", "JM_META_PASSWORD": lab.env["JM_PROXY_FARM_PASSWORD"], "MINIO_ACCESS_KEY": "jm-client",
            "MINIO_SECRET_KEY": lab.env["JM_OBJ_CLIENT_SECRET_KEY"], "JM_FARM_TARGET": "/jfs/data/farm", "JM_FARM_MODE": "derivatives", "JM_FARM_ONCE": "1",
            "JM_FARM_MIN_SIZE_MB": "0", "JM_FARM_WORKERS": "6", "JM_FARM_FFMPEG_THREADS": "1", "JM_FARM_NICE": "0", "JM_FARM_IONICE": ""}
     run = lab.name + "-farm-run"
     image = os.environ.get("JM_LAB_FARM_IMAGE", lab.name + "-farm")
-    (lab.work / "base.mp4").write_bytes(sh("docker", "run", "--rm", "--entrypoint", "cat", image, "/base.mp4").stdout)
-    sh("docker", "cp", str(lab.work / "base.mp4"), lab.cid("mac2") + ":/base.mp4")
-    log = ""
-    for _ in range(2):
-        lab.probe("mac2", "farmsources", "/jfs/data/farm", jobs // 2, "/base.mp4")
+    log, made = "", []
+    for clip in ("/base.mp4", "/other.mp4"):
+        (lab.work / "clip.mp4").write_bytes(sh("docker", "run", "--rm", "--entrypoint", "cat", image, clip).stdout)
+        sh("docker", "cp", str(lab.work / "clip.mp4"), lab.cid("mac2") + ":" + clip)
+        lab.probe("mac2", "farmsources", "/jfs/data/farm", jobs // 2, clip)
         p = sh("docker", "run", "--rm", "--name", run, "--network", lab.name + "_default", "--cap-add", "SYS_ADMIN", "--device", "/dev/fuse", "--security-opt", "apparmor:unconfined",
                *[x for k, v in env.items() for x in ("-e", k + "=" + v)],
                "-v", str(lab.work / "bin/jmfarm") + ":/usr/local/bin/jmfarm:ro", image, check=False)
         log += (p.stdout + p.stderr).decode(errors="replace")
+        made.append(lab.probe("juicefs", "farmfiles", "/jfs/.juicemount/derivatives"))
     good = lab.ex("juicefs", "cd /jfs/.juicemount/derivatives; ls */poster.jpg */strip.jpg */waveform.json */manifest.json | wc -l; ls -A */ | grep -cE '^\\.(tmp|stage)-' || true").stdout.decode().split()
     ok = good == [str(4 * (jobs // 2)), "0"]
     lab.ex("mac2", "rm /jfs/data/farm/c0000.mp4")
@@ -386,7 +436,21 @@ def farm(lab, jobs=1000):
     n = len(ours)
     (lab.work / "farm.log").write_text(log)
     row("%d farm jobs" % jobs, "0 entries in the trash", ok and n == 0, "%d entries%s; files made / left over: %s%s" % (n, " " + str(ours[:5]) if n else "", good, "" if ok else " " + log[-600:]))
+    first, second = made
+    new = sum(bool(v) and first.get(p) not in (None, "", v) for p, v in second.items())
+    row("the bytes of the farm's files after the second round", "all whole and new", new == len(first) == len(second) == 4 * (jobs // 2),
+        "%d of %d are whole and not the ones of the first round" % (new, len(second)))
     row("a user's deleted file after them", "in the trash", any(x.endswith("-c0000.mp4") for x in names))
+
+
+    # The code that replaces and removes, on a JuiceFS mount of its own.
+    p = sh("docker", "run", "--rm", "--name", run, "--cap-add", "SYS_ADMIN", "--device", "/dev/fuse", "--security-opt", "apparmor:unconfined", "--entrypoint", "sh",
+           "-v", str(lab.work / "bin/derivtest") + ":/derivtest:ro", image, "-ec",
+           "juicefs format --storage file --bucket /objects/ --trash-days 1 sqlite3:///meta.db derivtest && juicefs mount -d --no-usage-report sqlite3:///meta.db /jfs && "
+           "JM_TEST_DERIV_JFS=/jfs /derivtest -test.v -test.timeout 120s -test.run 'JuiceFS|Quiet|Planted'", check=False)
+    out = (p.stdout + p.stderr).decode(errors="replace")
+    passed, bad = re.findall(r"^--- PASS: (\S+)", out, re.M), re.findall(r"^--- (?:FAIL|SKIP): (\S+)", out, re.M)
+    row("the farm's replace and remove on a JuiceFS mount", "9 tests pass", p.returncode == 0 and len(passed) == 9 and not bad, "%d pass, not: %s %s" % (len(passed), bad, "" if passed else out[-600:]))
 
 
 def memory(lab, stop, peak):
@@ -479,11 +543,14 @@ def main():
         # The farm goes first, and alone: every entry in the trash is then its own.
         for p in ("farm", "kinds", "both", "see", "kill", "many", "enforce"):
             if p in parts:
-                globals()[p](lab)
+                try:
+                    globals()[p](lab)
+                except Exception:  # an answer that no check expects is a wrong one
+                    traceback.print_exc()
+                    lab.logs()
+                    row("part " + p, "runs to its end", False)
     except BaseException:
-        for service in ("respproxy", "juicemount-manager"):
-            p = sh("docker", "logs", "--tail", "30", lab.cid(service), check=False)
-            print("== the end of the log of %s\n%s" % (service, (p.stdout + p.stderr).decode(errors="replace")), flush=True)
+        lab.logs()
         raise
     finally:
         if args.keep:

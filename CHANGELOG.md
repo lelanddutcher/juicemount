@@ -12,11 +12,14 @@
   if the name is in use, the restored one gets a new name. If the original
   folder is gone for good, the file goes to "Restored from Trash" at the top of
   the volume, and the page says so. "Empty trash" first counts, and then
-  deletes exactly what it counted. Every change is made by JuiceFS's own code
+  deletes exactly what it counted. If a folder restore was interrupted, the
+  count includes the items that are inside the folder already, and the page
+  says how many. Every change is made by JuiceFS's own code
   in a short helper process, with the `bg` login that gc uses.
 - The farm no longer fills the trash with its own files. It replaced each
   clip's manifest several times, and every old copy stayed for the retention
-  time. Files that users delete still go to the trash.
+  time. Files that users delete still go to the trash. Unfinished files of a
+  farm that was killed are removed after a day.
 - With a mount, the Trash tab shows a deleted file's name without the numbers
   that JuiceFS puts in front of it, and restores it under that name.
 

@@ -4,6 +4,7 @@ import json
 import os
 import random
 import stat
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -80,6 +81,45 @@ def places(top):
                     i = os.lstat(os.path.join(r, name)).st_ino
                     n[i] = n.get(i, 0) + 1
     return n
+
+
+def sha(p):
+    """SHA-256 of a file, "" when it cannot be read."""
+    try:
+        with open(p, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def farmfiles(top):
+    """path -> SHA-256 of each file the farm made; "" when it is no whole JPEG or JSON file."""
+    def one(p):
+        with open(p, "rb") as f:
+            b = f.read()
+        try:
+            whole = json.loads(b) is not None if p.endswith(".json") else b[:2] == b"\xff\xd8" and b[-2:] == b"\xff\xd9"
+        except ValueError:
+            whole = False
+        return p, hashlib.sha256(b).hexdigest() if whole else ""
+    paths = [os.path.join(r, n) for r, _, f in os.walk(top) for n in f if n in ("poster.jpg", "strip.jpg", "waveform.json", "manifest.json")]
+    with ThreadPoolExecutor(8) as pool:
+        return dict(pool.map(one, paths))
+
+
+def together(request, n):
+    """Start n trash helpers, give all of them the same request at once, return their replies."""
+    ps = [subprocess.Popen(["juicemount-manager", "trash-helper"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(n)]
+    time.sleep(0.1)  # the programs have started and wait for their request
+    for p in ps:
+        p.stdin.write(json.dumps(request) + "\n")
+        p.stdin.flush()
+    out = []
+    for p in ps:
+        out.append(next(e["reply"] for e in map(json.loads, p.stdout) if "reply" in e))
+        p.stdin.close()
+        p.wait()
+    return out
 
 
 def farmsources(top, n, base):

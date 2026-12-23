@@ -390,7 +390,9 @@ times, so a sweep would otherwise bury the files that users deleted. On its Juic
 mount the farm publishes a new file with a no-replace rename. To replace one it
 exchanges the two names and removes the old file with JuiceFS's own "remove, skip
 trash" request (`internal/derivatives/notrash_linux.go`), which needs root, as the farm
-images have it. If a step is refused, the farm uses a plain rename and the old file goes
+images have it. A folder that has the name of a derivative is left as it is, and the
+write fails. Unfinished files (`.tmp-*`, `.stage-*`) that a killed farm left are removed
+after a day. If a step is refused, the farm uses a plain rename and the old file goes
 to the trash. Slices that JuiceFS replaces inside a file still follow the retention.
 `chattr +s`, which does the same for a folder, exists only from JuiceFS v1.4.0; the
 deployed stack is pinned to v1.3.1.
