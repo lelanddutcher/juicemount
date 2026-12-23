@@ -44,6 +44,10 @@ func TestEmptyStateFolderKeepsTheMacs(t *testing.T) {
 			if !tc.stops {
 				return
 			}
+			// The operator sees folders on the NAS, not in the container.
+			if tc.name != "not readable as a list" && (!strings.Contains(check.Error(), "<data>/manager-state") || !strings.Contains(check.Error(), "<data>/respproxy/principals.json")) {
+				t.Errorf("the message does not name the folders on the NAS: %v", check)
+			}
 			if got, _ := os.ReadFile(list); string(got) != tc.list {
 				t.Fatalf("the proxy's list was changed to %s", got)
 			}

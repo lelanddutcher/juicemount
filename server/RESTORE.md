@@ -85,7 +85,11 @@ Stop every service except `redis` and `minio`:
 
 ```bash
 docker compose stop juicemount-manager juicefarm juicefs respproxy
+docker compose ps respproxy          # must list no container
 ```
+
+The proxy (`respproxy`) must stay stopped until step 6. A proxy that runs while
+you load the dump lets connected Macs write into the half-loaded volume.
 
 (Use your `jm-compose` wrapper, or the same `-f`/`--env-file` flags as the
 install, if you have overlays.)
@@ -121,6 +125,10 @@ used the SILO root key; the `jm-client` policy allows List and Get, as
 `server/minio/jm-client-policy.json` shows.)
 
 ### 3. Start from an empty Redis
+
+**Do not empty Redis with `FLUSHALL` or `FLUSHDB`.** That deletes the old data,
+which you may still need, and a proxy from before this page does not notice it:
+new files can then read back as old ones.
 
 `juicefs load` refuses a database that is not empty. Move the old data aside,
 do not delete it. `<data>/redis` is usually a ZFS dataset on TrueNAS, and a
@@ -164,6 +172,12 @@ docker exec "$REDIS" cat /run/jm-redis/admin.pass | docker run --rm -i \
   'META_PASSWORD="$(cat)" exec juicefs load redis://jm-admin@127.0.0.1:6379/1 /dump/dump-<newest>.json.gz'
 ```
 
+Then note the time. Step 6 needs it:
+
+```bash
+LOADED=$(date -u +%FT%TZ)
+```
+
 If Redis answers that the database is not empty, step 3 did not start from
 empty data.
 
@@ -184,13 +198,16 @@ find "$DATA/cache" -mindepth 1 -delete     # the juicefs service is stopped (ste
 
 ```bash
 docker compose up -d
-docker compose logs respproxy | grep 'crash fence'
+docker compose logs --since "$LOADED" respproxy | grep 'crash fence'
 ```
 
 The proxy's log must say `bumped 3 existing counter(s)` with a number above
-1,000,000,000,000. It adds that much to the counters when it first meets a
+1,000,000,000,000. The line must be newer than your load: a line from an earlier
+restore or from a restart of Redis does not count. `--since "$LOADED"` shows only
+new ones. The proxy adds that much to the counters when it first meets a
 volume that was loaded from a dump, so that new files never get the number of
-a lost file. If the line is missing (a proxy older than this page), do it
+a lost file. If the line is missing (a proxy older than this page, or one that
+ran during the load), do it
 yourself **before a Mac connects**, then go on:
 
 ```bash
@@ -198,6 +215,10 @@ docker exec "$REDIS" sh -c 'export REDISCLI_AUTH="$(cat /run/jm-redis/admin.pass
   for k in nextchunk nextinode nextsession; do
     redis-cli --user jm-admin -n 1 INCRBY $k 1000000000000; done'
 ```
+
+If the proxy ran during the load, also restart it now
+(`docker compose restart respproxy`): it still remembers which Mac made which
+file before the load, and refuses some writes because of that.
 
 On **each Mac**: quit JuiceMount, open it again, and click **Clear Cache** in the
 menu. It deletes downloaded data only. Files that still wait to upload stay.

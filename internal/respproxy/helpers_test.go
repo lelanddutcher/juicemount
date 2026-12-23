@@ -92,7 +92,9 @@ func redisAddr(t testing.TB, required bool) string {
 }
 
 // direct is a client straight to Redis (not through the proxy) for setup
-// and for checking what really happened.
+// and for checking what really happened. The test DB holds a volume that the
+// proxy knows: without one, or with one that was just loaded from a dump, the
+// crash fence hands out no numbers, or moves the counters first.
 func direct(t testing.TB, addr string) *redis.Client {
 	rdb := redis.NewClient(&redis.Options{Addr: addr, DB: testDB, Protocol: 3})
 	t.Cleanup(func() { rdb.Close() })
@@ -104,6 +106,10 @@ func direct(t testing.TB, addr string) *redis.Client {
 	if err := rdb.Del(ctx, SingletonKey, ConfigKey).Err(); err != nil {
 		t.Fatal(err)
 	}
+	if err := rdb.Set(ctx, volumeFormatKey, `{"Name":"zpool"}`, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	knownVolume(t, rdb)
 	return rdb
 }
 

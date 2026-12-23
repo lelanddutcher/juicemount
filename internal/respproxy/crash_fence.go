@@ -30,12 +30,14 @@ const CrashFenceIDMargin int64 = 1_000_000
 // again, and a cache that still holds a lost file's blocks would answer reads
 // of a new file with them. The proxy cannot know how many numbers were lost,
 // so the step is far above any real count, and restoreFenceMargin adds the
-// time in milliseconds: a second restore of the same dump then lands above
-// the numbers used after the first one.
+// time, 16 for each millisecond: a second restore of the same dump then lands
+// above the numbers used after the first one. (Each client takes 4096 slice
+// numbers at once; 15 Macs that reconnect take 61,000 within seconds.) One
+// restore adds about 3e13, so more than 300 of them fit below 2^53.
 const restoreFenceBase int64 = 1_000_000_000
 
 func restoreFenceMargin(now time.Time) int64 {
-	return restoreFenceBase + max(now.UnixMilli(), 0)
+	return restoreFenceBase + 16*max(now.UnixMilli(), 0)
 }
 
 // volumeFormatKey is JuiceFS's volume format record. It exists from `juicefs
@@ -48,12 +50,12 @@ const volumeFormatKey = "setting"
 // Invariants:
 //  1. prev == curr ("match"): proxy-only restart against the same Redis
 //     instance; no counters are bumped.
-//  2. prev absent, no format record and no counter ("unformatted"): DB is
-//     unformatted; neither LastRunIDKey nor any counter key is created.
-//  3. prev absent and only one of format record and counters exists ("init"):
-//     a volume that was just formatted has no counters yet, so no number was
-//     handed out; records curr in LastRunIDKey without bumping, and every
-//     subsequent Redis restart observes prev ~= curr.
+//  2. prev absent and no format record ("unformatted"): there is no volume, or
+//     a load is still running (it writes the format record and the counters
+//     last). Nothing is written, and no number is handed out.
+//  3. prev absent, a format record and no counter ("init"): a volume that was
+//     just formatted, no number was handed out; records curr in LastRunIDKey
+//     without bumping, and every subsequent Redis restart observes prev ~= curr.
 //  4. prev absent, but the volume has a format record and counters
 //     ("restored"): `juicefs load` writes both in one transaction and never
 //     writes LastRunIDKey, so the counters may lie below numbers that were
@@ -96,11 +98,10 @@ for i = 2, 4 do
   end
 end
 if not prev then
-  local formatted = redis.call('EXISTS', KEYS[5]) == 1
-  if #existing == 0 and not formatted then
+  if redis.call('EXISTS', KEYS[5]) == 0 then
     return {'unformatted', 0}
   end
-  if #existing == 0 or not formatted then
+  if #existing == 0 then
     redis.call('SET', KEYS[1], curr)
     return {'init', 0}
   end
@@ -178,15 +179,16 @@ func (p *Proxy) checkCrashFenceOnDial() {
 }
 
 // ensureCrashFenceForAlloc gates INCR/INCRBY allocations on nextchunk,
-// nextinode, and nextsession: steady-state calls pay only two atomic loads,
-// while any dirty or previously failed fence retries synchronously and fails
-// closed if Redis still cannot complete the fence.
+// nextinode, and nextsession. It asks Redis each time: the volume may have
+// been emptied and loaded from a dump while the proxy ran, without a Redis
+// restart. Clients take numbers in batches (4096 slices, 1024 inodes), so the
+// two extra round trips are rare. It fails closed if Redis cannot complete the
+// fence, and while there is no volume.
 func (p *Proxy) ensureCrashFenceForAlloc() error {
-	if !p.fenceDirty.Load() && !p.fenceBlocked.Load() {
-		return nil
-	}
 	return p.checkCrashFenceCoalesced(time.Now())
 }
+
+var errNoVolume = errors.New("Redis holds no volume, or one is being loaded")
 
 func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 	if p.side == nil {
@@ -228,12 +230,6 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 		return nil
 	}
 
-	if p.fencedRunID == runID && !p.fenceBlocked.Load() {
-		p.fenceDirty.Store(false)
-		p.fenceCheckedAt = checkedAt
-		return nil
-	}
-
 	args := []string{"EVAL", crashFenceLua, "6",
 		LastRunIDKey, "nextchunk", "nextinode", "nextsession", volumeFormatKey, InodeMarkKey, runID}
 	restoreMargin := restoreFenceMargin(checkedAt)
@@ -271,12 +267,10 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 	bumped := res.Elems[1].Int
 	switch status {
 	case "unformatted":
-		// Do not cache fencedRunID, and check again before the next number is
-		// handed out: the volume may be formatted or loaded at any moment.
 		p.fenceDirty.Store(true)
 		p.fenceBlocked.Store(false)
 		p.fenceCheckedAt = checkedAt
-		return nil
+		return errNoVolume
 	case "init":
 		p.fencedRunID = runID
 		p.fenceDirty.Store(false)
@@ -299,6 +293,9 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 			runID, bumped, CrashFenceIDMargin)
 		return nil
 	case "restored":
+		if p.fencedRunID != "" {
+			p.Logf("respproxy: crash fence: the volume was loaded while this proxy ran; restart the proxy, it still remembers which Mac made which file before the load")
+		}
 		p.fencedRunID = runID
 		p.fenceDirty.Store(false)
 		p.fenceBlocked.Store(false)

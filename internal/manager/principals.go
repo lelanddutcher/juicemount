@@ -864,9 +864,10 @@ func checkStoreNotLost(statePath, proxyDir string) error {
 		return nil
 	}
 	return fmt.Errorf("%s is missing, but the proxy's list %s holds %d Mac(s) and %d person(s): the Manager's state folder %s is empty or not mounted. "+
+		"With the default docker-compose.yml these are, on the NAS, <data>/manager-state and <data>/respproxy/%s, where <data> is your JuiceMount data folder. "+
 		"Nothing was changed, and the Macs keep working. Mount the folder or put it back from your backup, then start the Manager again. "+
-		"To start over without these Macs, move %s away and restart the proxy and the Manager",
-		statePath, path, macs, len(f.People), filepath.Dir(statePath), path)
+		"To start over without these Macs, move the proxy's list away and restart the proxy and the Manager",
+		statePath, path, macs, len(f.People), filepath.Dir(statePath), proxyPrincipalsName)
 }
 
 // principalsStatePath is where the enrollment store lives ("" = nowhere).

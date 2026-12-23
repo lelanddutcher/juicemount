@@ -2,8 +2,9 @@
 """Restore lab: lose the metadata, load a dump, and check that every file is right.
 
 Runs the stack of server/docker-compose.yml with two enrolled client mounts
-("Macs") in private containers. Four parts: the restore of server/RESTORE.md
-with old caches left in place (twice), garbage collection beside a stalled
+("Macs") in private containers. Five parts: the restore of server/RESTORE.md
+with old caches left in place (twice), the same with the proxy left running and
+Redis emptied by FLUSHDB, garbage collection beside a stalled
 upload, a Manager that starts with an empty state folder, and the Redis
 commands of that page. Prints one line
 per check; exit status 1 if any check is wrong. See README.md.
@@ -45,7 +46,7 @@ def sh(*args, input=None, check=True, env=None):
 def row(what, want, got, detail=""):
     ok = want == got
     rows.append(ok)
-    print("%4ds %-5s| %-58s| want %-16s| got %s%s" % (time.time() - T0, "ok" if ok else "WRONG", what, want, got, "  " + detail if detail else ""), flush=True)
+    print("%4ds %-5s| %-88s| want %-16s| got %s%s" % (time.time() - T0, "ok" if ok else "WRONG", what, want, got, "  " + detail if detail else ""), flush=True)
 
 
 def until(fn, timeout, every=0.2):
@@ -219,6 +220,18 @@ services:
         p = self.ex(service, "cd /jfs; sha256sum %s" % " ".join(paths), check=False)
         return {line[66:]: line[:64] for line in p.stdout.decode().splitlines()}
 
+    def cached(self, service, files):
+        """How many of the files (1 MiB each, one block) are not in the service's cache folder on disk."""
+        folder = {"juicefs": "/jfs-cache", "mac2": "/cache"}[service]
+        have = {n.split("_")[0] for n in self.out(service, "find %s -path '*/raw/*' -name '*_*_*' -type f -exec basename {} ';'" % folder).split()}
+        return sum(not f["slices"] <= have for f in files.values())
+
+    def need_cached(self, files, when):
+        """Without the old blocks in both caches the read rows could not show a wrong number."""
+        for s in ("juicefs", "mac2"):
+            need(until(lambda: self.cached(s, files) == 0, 20), "%s: %d of %d lost files are not in the cache of %s, so the read rows prove nothing (is the disk more than 90 %% full?)" % (
+                when, self.cached(s, files), len(files), s))
+
     def right(self, service, files):
         got = self.read(service, list(files))
         return "%d of %d right" % (sum(got.get(p) == f["sha"] for p, f in files.items()), len(files))
@@ -227,11 +240,14 @@ services:
     def dump(self):
         self.ex("juicefs", 'META_PASSWORD="$JM_PROXY_BG_PASSWORD" juicefs dump "$JM_META_BG" /dump/dump.json.gz')
 
-    def restore(self):
-        self.compose("stop", "--timeout", "2", "mac1", "mac2", "juicemount-manager", "juicefs", "respproxy")
-        self.compose("stop", "redis")
-        self.root("L=/w/data/redis/lost-$(date +%s); mkdir $L; find /w/data/redis -mindepth 1 -maxdepth 1 ! -name 'lost-*' -exec mv -t $L {} +")
-        self.compose("up", "-d", "--wait", "redis")
+    def restore(self, wrong_order=False):
+        self.compose("stop", "--timeout", "2", "mac1", "mac2", "juicemount-manager", "juicefs", *([] if wrong_order else ["respproxy"]))
+        if wrong_order:
+            self.out("redis", 'REDISCLI_AUTH="$(cat /run/jm-redis/admin.pass)" redis-cli --user jm-admin -n 1 FLUSHDB')
+        else:
+            self.compose("stop", "redis")
+            self.root("L=/w/data/redis/lost-$(date +%s); mkdir $L; find /w/data/redis -mindepth 1 -maxdepth 1 ! -name 'lost-*' -exec mv -t $L {} +")
+            self.compose("up", "-d", "--wait", "redis")
         password = self.ex("redis", "cat /run/jm-redis/admin.pass").stdout
         sh("docker", "run", "--rm", "-i", "--network", "container:" + self.cid("redis"), "--entrypoint", "sh", "-v", str(self.work / "dump") + ":/dump:ro",
            os.environ.get("JM_LAB_MANAGER_IMAGE", self.name + "-manager"), "-c",
@@ -270,28 +286,31 @@ services:
         return sum(p["kind"] == "mac" for p in json.loads(self.out("respproxy", "cat /etc/jm-respproxy/principals.json"))["principals"])
 
 
-def restore_part(lab):
+def restore_part(lab, rounds=(1, 2), wrong_order=False):
     base = lab.make("old", {**{"a%d.bin" % i: MIB for i in range(6)}, "big.bin": 9 * MIB, "small.txt": 100})
     lab.dump()
     lost = {}
     want = dict(base)
-    for n in (1, 2):
+    for n in rounds:
+        title = "FLUSHDB and load under a running proxy" if wrong_order else "restore %d" % n
         # Work after the dump: a new client session takes a new batch of
         # numbers. The server and both Macs hold the blocks in their caches.
         lab.mounts("mac1")
         lost.update(lab.make("lost%d" % n, {"l%02d.bin" % i: MIB for i in range(30)}))
         for s in ("juicefs", "mac2"):
             need(lab.right(s, {p: f for p, f in lost.items() if "lost%d/" % n in p}).startswith("30 of 30"), "the lost files were not read back")
-        lab.restore()
+        lab.need_cached(lost, "before the restore")
+        lab.restore(wrong_order)
+        lab.need_cached(lost, "after the restore")
         first = lab.make("new%d" % n, {"first.bin": MIB})
         lab.mounts("mac1")
         new = {**first, **lab.make("new%d" % n, {"n%02d.bin" % i: MIB for i in range(40)})}
-        row("restore %d: slice numbers used a second time" % n, "0",
+        row(title + ": slice numbers used twice", "0",
             str(len(set().union(*(f["slices"] for f in lost.values())) & set().union(*(f["slices"] for f in new.values())))))
-        row("restore %d: inode numbers used a second time" % n, "0", str(len({f["ino"] for f in lost.values()} & {f["ino"] for f in new.values()})))
+        row(title + ": inode numbers used twice", "0", str(len({f["ino"] for f in lost.values()} & {f["ino"] for f in new.values()})))
         want = {**base, **new}
         for s, who in (("juicefs", "server mount"), ("mac2", "second Mac")):
-            row("restore %d: files read by the %s, old cache kept" % (n, who), "%d of %d right" % (len(want), len(want)), lab.right(s, want))
+            row("%s: files read by the %s, old cache kept" % (title, who), "%d of %d right" % (len(want), len(want)), lab.right(s, want))
         # Everything after the dump is lost again in the second round.
         lost.update(new)
     print("      next slice number in Redis: %s" % lab.out("redis", 'REDISCLI_AUTH="$(cat /run/jm-redis/admin.pass)" redis-cli --user jm-admin -n 1 GET nextchunk').strip())
@@ -322,6 +341,13 @@ def gc_part(lab):
     have = lab.objects()
     row("GC: old block without an owner", "deleted", "kept" if "9999999999_0_4" in have else "deleted", (r or {}).get("error", ""))
     row("GC: blocks of the stalled upload, 2 hours old", "2 kept", "%d kept" % len(set(stalled) & set(have)))
+    # The same by hand, in the two containers that have a juicefs.
+    for s, script in (("juicefs", 'META_PASSWORD="$JM_PROXY_BG_PASSWORD" MINIO_ACCESS_KEY="$JM_OBJ_GC_ACCESS_KEY" MINIO_SECRET_KEY="$JM_OBJ_GC_SECRET_KEY" juicefs gc --delete "$JM_META_BG"'),
+                      ("juicemount-manager", 'META_PASSWORD="$JM_META_BG_PASSWORD" MINIO_ACCESS_KEY="$JM_OBJ_GC_ACCESS_KEY" MINIO_SECRET_KEY="$JM_OBJ_GC_SECRET_KEY" juicefs gc --delete redis://bg@respproxy:6379/1')):
+        lab.object("PUT", orphan, b"junk", age=8 * 86400)
+        lab.ex(s, script)
+        have = lab.objects()
+        row("gc --delete by hand in %s: old, 2 hours old" % s, "deleted, 2 kept", "%s, %d kept" % ("kept" if "9999999999_0_4" in have else "deleted", len(set(stalled) & set(have))))
     # The laptop wakes up and finishes the file.
     sh("docker", "unpause", lab.cid("mac1"))
     lab.ex("mac1", "touch /root/go")
@@ -350,6 +376,8 @@ def state_part(lab):
     row("Macs in the proxy's list", "2", str(lab.table_macs()))
     row("files written to the empty folder", "0", str(len(os.listdir(lab.work / "data/manager-state")) if os.access(lab.work / "data/manager-state", os.R_OK) else "?"))
     log = sh("docker", "logs", "--tail", "1", name)
+    text = (log.stdout + log.stderr).decode()
+    row("the log names the two folders on the NAS", "yes", "yes" if "<data>/manager-state" in text and "<data>/respproxy/principals.json" in text else "no")
     print("      last log line: " + (log.stdout + log.stderr).decode().strip())
     lab.compose("restart", "--timeout", "5", "respproxy")
     lab.compose("up", "-d", "--wait", "--no-deps", "respproxy")
@@ -387,14 +415,18 @@ def rollback_part(lab):
     row("a file written after that, read by the second Mac", "1 of 1 right", lab.right("mac2", files))
 
 
-PARTS = {"restore": restore_part, "gc": gc_part, "state": state_part, "rollback": rollback_part}
+def wrong_order_part(lab):
+    restore_part(lab, rounds=(1,), wrong_order=True)
+
+
+PARTS = {"restore": restore_part, "wrong-order": wrong_order_part, "gc": gc_part, "state": state_part, "rollback": rollback_part}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--keep", action="store_true", help="leave the containers and the work folder")
     ap.add_argument("--subnet", default=os.environ.get("JM_LAB_SUBNET", "10.213.9.0/24"))
-    ap.add_argument("--parts", default="restore,gc,state,rollback", help="comma list of " + ", ".join(PARTS))
+    ap.add_argument("--parts", default="restore,gc,state,rollback,wrong-order", help="comma list of " + ", ".join(PARTS))
     a = ap.parse_args()
     name = os.environ.get("JM_LAB_PROJECT", "jm-restore-lab-%d" % os.getpid())
     lab = Lab(pathlib.Path(tempfile.mkdtemp(prefix="jm-restore-lab.")).resolve(), name, a.subnet)

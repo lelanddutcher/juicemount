@@ -7,17 +7,22 @@
 - **After a metadata restore, a new file never reads back as a lost file.**
   `juicefs load` hands out the numbers of files made after the dump a second
   time, and a cache on the server or a Mac then answered with the old bytes.
-  The proxy now moves the counters far ahead when it first meets a volume that
-  was loaded from a dump. `server/RESTORE.md` also empties the caches.
+  The proxy now moves the counters far ahead when it meets a volume that was
+  loaded from a dump, also when the load happened while the proxy ran. While
+  Redis holds no volume, or a load is not finished, the proxy hands out no
+  numbers. `server/RESTORE.md` also empties the caches.
 - **Garbage collection keeps blocks of the last 7 days that no file refers to**
   (before: one hour). A laptop that slept in the middle of an upload lost the
-  part it had sent, and its file gave read errors.
+  part it had sent, and its file gave read errors. With the new
+  `docker-compose.yml` this also holds for a `juicefs gc --delete` that you run
+  by hand in the `juicefs` or `juicemount-manager` container.
 - **`POST /api/maintenance/gc` only reports** unless it gets `dry_run=false`.
   Before, a request without a parameter deleted. **Change scripts that call
   it.** The Maintenance tab and the GC schedule work as before.
 - **The Manager does not start with an empty or unmounted state folder** while
   the proxy still lists Macs. Before, it took it for a new install and removed
-  every Mac from the proxy's list. The log says what to do.
+  every Mac from the proxy's list. The log says what to do and names the folders
+  on the NAS.
 - `test/restore-lab` checks all of this on the real compose stack, also in CI.
 
 **After the update:** if the server last ran with a proxy from before 0.5.2,

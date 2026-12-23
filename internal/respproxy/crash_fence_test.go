@@ -322,6 +322,10 @@ func TestCrashFenceLive(t *testing.T) {
 		t.Fatalf("live Redis INFO server missing run_id: %q", info)
 	}
 
+	if err := rdb.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+
 	// (c) Unformatted DB: keys absent -> proxy does NOT create bogus counter keys or last_run_id.
 	tpUnfmt := startProxy(t, addr, ModeEnforce)
 	if n := rdb.Exists(ctx, "nextchunk", "nextinode", "nextsession", LastRunIDKey).Val(); n != 0 {
@@ -347,10 +351,13 @@ func TestCrashFenceLive(t *testing.T) {
 	}
 
 	// (a) Formatted DB first boot + proxy restart against same Redis run_id does NOT bump.
-	if err := rdb.MSet(ctx, "nextchunk", 4096, "nextinode", 2048, "nextsession", 9).Err(); err != nil {
+	if err := rdb.Set(ctx, "setting", `{"Name":"zpool"}`, 0).Err(); err != nil { // `juicefs format`: no counters yet
 		t.Fatal(err)
 	}
 	tp1 := startProxy(t, addr, ModeEnforce)
+	if err := rdb.MSet(ctx, "nextchunk", 4096, "nextinode", 2048, "nextsession", 9).Err(); err != nil {
+		t.Fatal(err)
+	}
 	if got := rdb.Get(ctx, LastRunIDKey).Val(); got != liveRunID {
 		t.Fatalf("first boot LastRunIDKey = %q, want %q", got, liveRunID)
 	}
@@ -619,6 +626,102 @@ func TestCrashFenceMidRunRestartImmediateAllocFenced(t *testing.T) {
 	want2 := want + CrashFenceIDMargin + 4096
 	if v2.Type != ':' || v2.Int != want2 {
 		t.Fatalf("post-recovery INCRBY nextchunk 4096 = %+v, want :%d", v2, want2)
+	}
+}
+
+// A volume emptied and loaded from a dump under a running proxy, without a
+// Redis restart: the wrong way to do the steps of server/RESTORE.md. No number
+// that was handed out before the loss is handed out again.
+func TestCrashFenceLoadUnderRunningProxy(t *testing.T) {
+	addr := redisAddr(t, false)
+	rdb := direct(t, addr)
+	ctx := ctx5(t)
+	volume := func(next int) {
+		t.Helper()
+		if err := rdb.MSet(ctx, "setting", `{"Name":"zpool"}`, "nextchunk", next, "nextinode", next, "nextsession", 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	volume(900000)
+	knownVolume(t, rdb)
+	tp := startProxy(t, addr, ModeEnforce, func(c *Config) { c.ModePoll = time.Hour }) // no poll helps
+	mac := tp.raw(t)
+	mac.login("mac1")
+	if v := mac.do("INCRBY", "nextchunk", "4096"); v.Type != ':' || v.Int != 904096 {
+		t.Fatalf("before the loss: %+v", v)
+	}
+
+	// FLUSHDB, then the load at once: the next number is above every lost one.
+	if err := rdb.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	volume(10)
+	last := int64(904096)
+	alloc := func(what string) {
+		t.Helper()
+		v := mac.do("INCRBY", "nextchunk", "4096")
+		if v.Type != ':' || v.Int < last+4096 || v.Int < restoreFenceBase {
+			t.Fatalf("%s: %+v, want a number above %d and %d", what, v, last, restoreFenceBase)
+		}
+		last = v.Int
+	}
+	alloc("after FLUSHDB and a load")
+	if got := last; got > restoreFenceMargin(time.Now())+4096+10 {
+		t.Fatalf("the counters moved more than once: %d", got)
+	}
+	before := last
+	alloc("the next one")
+	if last != before+4096 {
+		t.Fatalf("the counters moved again: %d after %d", last, before)
+	}
+
+	// A connected Mac asks while the load still writes the entries: it gets no
+	// number, and the proxy does not take the volume for a known one.
+	if err := rdb.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.Set(ctx, "i1", "x", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	mustDeny(t, mac.do("INCRBY", "nextchunk", "4096"), ReasonProxyFenced, "INCRBY nextchunk during a load")
+	mustDeny(t, mac.do("INCRBY", "nextinode", "1024"), ReasonProxyFenced, "INCRBY nextinode during a load")
+	if n := rdb.Exists(ctx, LastRunIDKey, "nextchunk", "nextinode").Val(); n != 0 {
+		t.Fatalf("%d keys were written during the load", n)
+	}
+	volume(500000)
+	alloc("after the load ended")
+	_ = tp.Close()
+
+	// The poll sees it too, so the log says so before a Mac writes.
+	if err := rdb.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	volume(500000)
+	knownVolume(t, rdb)
+	tp = startProxy(t, addr, ModeEnforce, func(c *Config) { c.ModePoll = 50 * time.Millisecond })
+	if err := rdb.Del(ctx, LastRunIDKey).Err(); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if n, _ := rdb.Get(ctx, "nextchunk").Int64(); n >= restoreFenceBase {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("no poll saw the loaded volume")
+		}
+	}
+	_ = tp.Close()
+}
+
+// 15 Macs that reconnect after a restore take 61,440 slice numbers within
+// seconds. A second restore of the same dump 30 s later must land above them.
+func TestRestoreFenceMarginOutrunsManyMacs(t *testing.T) {
+	now := time.Now()
+	if d := restoreFenceMargin(now.Add(30*time.Second)) - restoreFenceMargin(now); d < 15*4096 {
+		t.Fatalf("30 s add %d numbers, want at least %d", d, 15*4096)
+	}
+	if restores := (int64(1) << 53) / restoreFenceMargin(now); restores < 300 {
+		t.Fatalf("only %d restores fit below 2^53", restores)
 	}
 }
 
