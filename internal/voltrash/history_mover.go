@@ -318,10 +318,12 @@ func (h *historian) candidates(fn func([]waiting) error) error {
 			if err := h.realNames(h.stop, es); err != nil {
 				return err
 			}
-			if err := fn(es); err != nil {
-				return err
-			}
+			// fn rests for its own questions. Moves need no rest: they go one
+			// by one, and most of their time is not Redis's.
 			err := h.rest(since)
+			if err == nil {
+				err = fn(es)
+			}
 			since = time.Now()
 			return err
 		})

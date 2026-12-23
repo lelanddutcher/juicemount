@@ -103,16 +103,22 @@ def programs(vol, back, n):
                     raise SystemExit("%s to %s: %s" % (a, b, e))
                 time.sleep(0.5)
 
+    def drop(fn, p):
+        try:
+            fn(vol + "/" + p)
+        except FileNotFoundError:
+            pass  # done, and the answer came late
+
     def textedit(p, k, body):
         d, old = "%s.sb-%08x-aB1c%02d" % (p, k, k), "%s.sb-%08x-xY9z%02d" % (p, k, k)
-        os.mkdir(vol + "/" + d)
+        os.makedirs(vol + "/" + d, exist_ok=True)
         write(d + "/" + p, body)
         if k:
             move(p, old)
         move(d + "/" + p, p)
         if k:
-            os.remove(vol + "/" + old)
-        os.rmdir(vol + "/" + d)
+            drop(os.remove, old)
+        drop(os.rmdir, d)
 
     def preview(p, k, body, says=True):
         write(p + ".new", body)
@@ -128,7 +134,7 @@ def programs(vol, back, n):
         move(p + ".new", p)
         if k:
             time.sleep(0.5)  # some seconds on a Mac
-            os.remove(vol + "/" + hidden)
+            drop(os.remove, hidden)
 
     def blender(p, k, body):
         write(p + "@", body)
