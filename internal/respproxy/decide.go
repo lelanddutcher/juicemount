@@ -424,6 +424,10 @@ func (e *LeaseEngine) Decide(p Principal, u *Unit) Verdict {
 		}
 	}
 
+	if d := e.serverRules(p, u, f); d != nil { // server_rules.go; every mode
+		return deny(d)
+	}
+
 	if len(f.unresolvable) > 0 {
 		return deny(&Denial{Reason: ReasonUnknownKey, Detail: "unanchored project write: " + f.unresolvable[0]})
 	}

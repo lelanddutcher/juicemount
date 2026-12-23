@@ -1,0 +1,271 @@
+package respproxy
+
+// server_rules.go: two rules that keep a client login out of the work of the
+// server. The lease engine asks serverRules once for each project write unit,
+// before the lease rules. Like person grants, both hold in every proxy mode:
+// passthrough and observe relax only the project leases.
+//
+// 1. The backup turn (SERVER_ONLY). Every juicefs mount can run a backup job.
+// All jobs of a volume share one record, "when did the last backup start":
+// the extended attribute lastBackup of the volume's root, in Redis the field
+// lastBackup of the hash x1 (pkg/vfs/backup.go asks for inode 0, which
+// checkRoot turns into 1; the same in juicefs 1.0 to 1.4). A job writes the
+// time first and the dump after it. So a mount that may not write the dump
+// made the server skip its turn, and no dump was written at all. Only the bg
+// and admin logins may write the record. A refused job logs a warning and
+// asks again later (after a tenth of its interval); its mount goes on.
+//
+// 2. The derivative folders (FILES_ONLY). The farm keeps its files flat, in
+// /.juicemount/derivatives/<asset>/, and replaces and removes them by name.
+// juicefs has no removal that takes files only, so these folders must hold
+// nothing else. For a Mac login (a person writes through one):
+//
+//   - a new, empty <asset> folder may be created (clients do that when they
+//     are the first to write for an asset), renamed inside derivatives, and
+//     deleted, as well as every file;
+//   - no folder is created inside an <asset> folder, or moved, exchanged,
+//     cloned or restored into the tree;
+//   - an <asset> folder leaves the tree only into the trash, and derivatives
+//     and .juicemount stay where they are: the rule holds only inside.
+//
+// The farm, manager, bg and admin logins are not limited by the second rule.
+
+import "strconv"
+
+const (
+	lastBackupField = "lastBackup"
+	systemDir       = "/.juicemount"
+	derivativesDir  = systemDir + "/derivatives"
+)
+
+// serverRules refuses a unit that breaks one of the two rules. The topology
+// lock is held.
+func (e *LeaseEngine) serverRules(p Principal, u *Unit, f *unitFacts) *Denial {
+	if p.Kind == KindAdmin || p.Kind == KindBG {
+		return nil
+	}
+	if d := backupTurn(u); d != nil {
+		return d
+	}
+	if p.Kind == KindMac {
+		return e.derivativeFolders(f)
+	}
+	return nil
+}
+
+// backupTurn refuses a write to the record of the last backup.
+func backupTurn(u *Unit) *Denial {
+	for _, w := range u.Project {
+		if w.Key.Shape != ShapeXattr || w.Key.Ino != rootIno {
+			continue
+		}
+		c := u.Cmds[w.Cmd]
+		if writesField(c.Info.Name, c.Args, lastBackupField) {
+			return &Denial{Reason: ReasonServerOnly,
+				Detail: c.Info.Name + " " + w.Raw + " " + lastBackupField + ": only the server's own logins (bg, admin) take the backup turn"}
+		}
+	}
+	return nil
+}
+
+// writesField reports whether a write to a hash can change field: the
+// commands juicefs uses name their fields, any other one is taken to.
+func writesField(name string, args [][]byte, field string) bool {
+	first, step := 2, 1
+	last := len(args)
+	switch name {
+	case "HSET", "HMSET":
+		step = 2
+	case "HSETNX", "HINCRBY", "HINCRBYFLOAT":
+		last = min(last, 3)
+	case "HDEL":
+	default:
+		return true
+	}
+	for i := first; i < last; i += step {
+		if string(args[i]) == field {
+			return true
+		}
+	}
+	return false
+}
+
+// derivativeFolders refuses a unit that puts a folder into the derivative tree
+// or takes one out of it. It adds no Redis read to a unit that writes only files.
+func (e *LeaseEngine) derivativeFolders(f *unitFacts) *Denial {
+	deny := func(detail string) *Denial { return &Denial{Reason: ReasonFilesOnly, Detail: detail} }
+	unread := func(n uint64, err error) *Denial {
+		return deny("cannot place folder " + inoStr(n) + ": " + err.Error())
+	}
+	var system, tree uint64 // the inodes of the two folders; 0 = not there
+	looked := false
+	look := func() (err error) {
+		if looked {
+			return nil
+		}
+		if system, err = e.dirAt(systemDir); err == nil {
+			tree, err = e.dirAt(derivativesDir)
+		}
+		looked = err == nil
+		return err
+	}
+
+	placed := map[uint64]bool{}
+	for _, op := range f.dentries {
+		if op.del || op.trash {
+			continue
+		}
+		folder, err := e.becomesDir(op, f)
+		if err != nil {
+			return unread(op.ino, err)
+		}
+		if !folder {
+			continue
+		}
+		placed[op.ino] = true
+		if err := look(); err != nil {
+			return unread(op.ino, err)
+		}
+		if op.dir == rootIno && op.name == systemDir[1:] || op.dir == system && op.name == "derivatives" {
+			isNew, _, err := e.newDir(op, f)
+			if err != nil {
+				return unread(op.ino, err)
+			}
+			if !isNew {
+				return deny("folder " + inoStr(op.ino) + " moved to " + strconv.Quote(op.name) + " of the derivative tree")
+			}
+			continue
+		}
+		if tree == 0 {
+			continue
+		}
+		below, err := e.levelsBelow(op.dir, tree)
+		if err != nil {
+			return unread(op.dir, err)
+		}
+		if below > 0 {
+			return deny("folder " + strconv.Quote(op.name) + " inside a derivative folder, which holds files only")
+		}
+		isNew, from, err := e.newDir(op, f)
+		if err != nil {
+			return unread(op.ino, err)
+		}
+		switch {
+		case isNew:
+		case below == 0 && from != tree:
+			return deny("folder " + strconv.Quote(op.name) + " moved into the derivative tree")
+		case below < 0 && (from == tree || op.ino == tree || op.ino == system):
+			return deny("folder " + strconv.Quote(op.name) + " moved out of the derivative tree")
+		}
+	}
+
+	// A folder that no entry names yet (juicefs clone writes the copy first and
+	// its entry last), or a file that turns into a folder.
+	for n, at := range f.setAttr {
+		if at.typ != typeDir || placed[n] {
+			continue
+		}
+		pl, err := e.placement(f, n)
+		if err != nil {
+			return unread(n, err)
+		}
+		if pl.exists && pl.isDir {
+			continue
+		}
+		if err := look(); err != nil {
+			return unread(n, err)
+		}
+		if tree == 0 {
+			continue
+		}
+		below, err := e.levelsBelow(at.parent, tree)
+		if err != nil {
+			return unread(n, err)
+		}
+		if below >= 0 {
+			return deny("new folder " + inoStr(n) + " in the derivative tree without its entry")
+		}
+	}
+	return nil
+}
+
+// becomesDir reports whether the inode an entry names is a folder after the
+// unit. A client can write a type into the entry that differs from the inode's.
+func (e *LeaseEngine) becomesDir(op dentryOp, f *unitFacts) (bool, error) {
+	if op.isDir {
+		return true, nil
+	}
+	if at, ok := f.setAttr[op.ino]; ok {
+		return at.typ == typeDir, nil
+	}
+	pl, err := e.placement(f, op.ino)
+	return pl.isDir, err
+}
+
+// newDir reports whether the unit creates the folder it places, or else the
+// folder it is in now (for a trashed one, the folder it was deleted from).
+func (e *LeaseEngine) newDir(op dentryOp, f *unitFacts) (isNew bool, from uint64, err error) {
+	pl, err := e.placement(f, op.ino)
+	if err != nil {
+		return false, 0, err
+	}
+	if !pl.exists {
+		at, ok := f.setAttr[op.ino]
+		return ok && at.parent == op.dir, 0, nil
+	}
+	if len(pl.parents) > 0 {
+		from = pl.parents[0]
+	}
+	if isTrashIno(from) {
+		for _, d := range f.dentries {
+			if dir, ino, ok := trashEntryOrigin(d.name); d.trash && d.del && ok && ino == op.ino {
+				from = dir
+			}
+		}
+	}
+	return false, from, nil
+}
+
+// placement is placementOf for the checks of one unit: a new inode is not in any
+// cache, and they all ask for it.
+func (e *LeaseEngine) placement(f *unitFacts, n uint64) (placement, error) {
+	if f.absent[n] {
+		return placement{}, nil
+	}
+	pl, err := e.anc.placementOf(n)
+	if err == nil && !pl.exists {
+		if f.absent == nil {
+			f.absent = map[uint64]bool{}
+		}
+		f.absent[n] = true
+	}
+	return pl, err
+}
+
+// levelsBelow counts the folders from tree down to d: 0 is tree itself, -1
+// means that d is not in it.
+func (e *LeaseEngine) levelsBelow(d, tree uint64) (int, error) {
+	for i := 0; i < 4096; i++ {
+		if d == tree {
+			return i, nil
+		}
+		if d == rootIno || isTrashIno(d) {
+			return -1, nil
+		}
+		p, err := e.anc.parentOfDir(d)
+		if err != nil {
+			return 0, err
+		}
+		d = p
+	}
+	return 0, errUnresolved
+}
+
+// dirAt is the inode of the folder at path (0: none), from the grant cache.
+func (e *LeaseEngine) dirAt(path string) (uint64, error) {
+	dirs, err := e.grantedDirs([]string{path})
+	for n := range dirs {
+		return n, err
+	}
+	return 0, err
+}

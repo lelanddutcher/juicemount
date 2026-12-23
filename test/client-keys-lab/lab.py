@@ -188,11 +188,11 @@ services:
     # ---- client mounts, as a Mac runs them ----
     MAC = ("--no-bgjob", "--max-deletes", "0")
 
-    def client(self, name, *flags):
+    def client(self, name, *flags, env={}):
         c = "%s-%s" % (self.name, name)
         sh("docker", "rm", "-f", c, check=False)
         ak, sk = self.keys["Mac"]
-        e = {"META_PASSWORD": self.mac["secret"], "MINIO_ACCESS_KEY": ak, "MINIO_SECRET_KEY": sk}
+        e = {"META_PASSWORD": self.mac["secret"], "MINIO_ACCESS_KEY": ak, "MINIO_SECRET_KEY": sk, **env}
         sh("docker", "run", "-d", "--name", c, "--init", "--network", self.name + "_default", "--cap-add", "SYS_ADMIN", "--device", "/dev/fuse",
            "--security-opt", "apparmor:unconfined", *[x for k in e for x in ("-e", k)], "--entrypoint", "juicefs", self.lab.images["manager"],
            "mount", "--no-usage-report", "--cache-dir", "/cache", *flags, "redis://%s@respproxy:6379/1" % self.mac["name"], "/jfs", env=e)
@@ -413,6 +413,23 @@ def dumps_part(s):
     got = s.dumps_since(s.since)
     good = sum(whole(s.s3("root", "GET", v[0])[1]) for v in got[:DUMPS])
     row("%s: scheduled dumps written, whole" % s.title, "%d of %d" % (DUMPS, DUMPS), "%d of %d" % (good, DUMPS))
+
+
+def turn_part(s):
+    """A volume mounted by hand, whose own backup job wants a turn all the time."""
+    s.client("job", "--backup-meta", "2", env={"SKIP_BACKUP_META_CHECK": "true"})
+    t, end, saved = utcnow(), time.time() + DUMPS * DUMP_EVERY * 1.25 + 5, 0
+    while time.time() < end and len(s.dumps_since(t)) < DUMPS:
+        text = "take %d" % saved
+        if s.run("job", "echo %s > /jfs/data/turn && cat /jfs/data/turn" % text, check=False).stdout.decode().strip() != text:
+            break
+        saved += 1
+        time.sleep(0.5)
+    log = sh("docker", "logs", s.name + "-job").stderr.decode()
+    s.drop("job")
+    row("%s: dumps on time beside a client's own backup job" % s.title, "%d of %d" % (DUMPS, DUMPS), "%d of %d" % (min(len(s.dumps_since(t)), DUMPS), DUMPS),
+        "%.0f s; the client's job asked %d times" % (time.time() - end + DUMPS * DUMP_EVERY * 1.25 + 5, log.count("key lastBackup")))
+    row("%s: that client's mount" % s.title, "saves and reads", "saves and reads" if saved > DUMPS and "backup metadata" not in log else "%d saves, then an error" % saved)
 
 
 # ---- the Data safety card ----------------------------------------------------
@@ -652,9 +669,9 @@ def rollback_part(s):
 
 # The parts of each install, in order. The installs run side by side.
 PARTS = {
-    "new": (policy_part, client_part, dumps_part, card_part, blocks_part, expiry_part, full_part, stop_part),
-    "v0.5.1": (policy_part, upgrade_part, dumps_part, blocks_part),
-    "v0.5.2": (policy_part, upgrade_part, dumps_part, rollback_part),
+    "new": (policy_part, client_part, dumps_part, turn_part, card_part, blocks_part, expiry_part, full_part, stop_part),
+    "v0.5.1": (policy_part, upgrade_part, dumps_part, turn_part, blocks_part),
+    "v0.5.2": (policy_part, upgrade_part, dumps_part, turn_part, rollback_part),
 }
 
 
@@ -664,7 +681,7 @@ def main():
     ap.add_argument("--net", default="10.213", help="first two numbers of the lab's three Docker subnets")
     ap.add_argument("--first", type=int, default=21, help="third number of the first of them")
     ap.add_argument("--server", default=str(REPO / "server"), help="server folder to test (default: this checkout's)")
-    ap.add_argument("--parts", default="policy,client,upgrade,dumps,card,blocks,expiry,full,stop,rollback", help="comma list; blocks needs client (default: %(default)s)")
+    ap.add_argument("--parts", default="policy,client,upgrade,dumps,turn,card,blocks,expiry,full,stop,rollback", help="comma list; blocks needs client (default: %(default)s)")
     a = ap.parse_args()
     name = os.environ.get("JM_LAB_PROJECT", "jm-keys-lab-%d" % os.getpid())
     lab = Lab(pathlib.Path(tempfile.mkdtemp(prefix="jm-keys-lab.")).resolve(), name, a.net, a.first, pathlib.Path(a.server).resolve())

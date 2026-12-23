@@ -13,6 +13,7 @@ on:
       - 'internal/manager/metadump.go'
       - 'internal/manager/blockversions.go'
       - 'cmd/juicemount-manager/**'
+      - 'internal/respproxy/server_rules.go'
       - 'server/minio/**'
       - 'server/docker-compose.yml'
       - 'server/COMPOSE-ROLLOUT.md'
