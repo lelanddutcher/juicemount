@@ -196,7 +196,11 @@ find "$DATA/cache" -mindepth 1 -delete     # the juicefs service is stopped (ste
 
 ### 6. Start the stack and check
 
+The proxy must start new here. One that ran during the load still remembers which
+Mac made which file before the load, and refuses some writes because of that:
+
 ```bash
+docker compose stop respproxy        # does nothing if it is stopped since step 1
 docker compose up -d
 docker compose logs --since "$LOADED" respproxy | grep 'crash fence'
 ```
@@ -215,10 +219,6 @@ docker exec "$REDIS" sh -c 'export REDISCLI_AUTH="$(cat /run/jm-redis/admin.pass
   for k in nextchunk nextinode nextsession; do
     redis-cli --user jm-admin -n 1 INCRBY $k 1000000000000; done'
 ```
-
-If the proxy ran during the load, also restart it now
-(`docker compose restart respproxy`): it still remembers which Mac made which
-file before the load, and refuses some writes because of that.
 
 On **each Mac**: quit JuiceMount, open it again, and click **Clear Cache** in the
 menu. It deletes downloaded data only. Files that still wait to upload stay.
