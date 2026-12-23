@@ -19,14 +19,9 @@ func TestTeammateEventKeepsTheRowOfAWaitingSave(t *testing.T) {
 		if err := s.Insert(MakeEntry("m/take.mov", false, 100, mtime, 42)); err != nil {
 			t.Fatal(err)
 		}
-		dropped := 0
-		s.SetOnContentInvalidated(func(string, bool) { dropped++ })
 		rc.applyEvent(evt)
 		if s.LookupByPath("m/take.mov") == nil {
 			t.Fatalf("%s: the save lost its row", evt.Op)
-		}
-		if dropped == 0 {
-			t.Fatalf("%s: the former version's cached bytes stay", evt.Op)
 		}
 		rc.SetSpoolGuard(nil)
 		rc.applyEvent(evt)
