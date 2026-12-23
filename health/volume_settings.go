@@ -41,9 +41,17 @@ func (pol volumeCachePolicy) publish(cacheSize string) bool {
 	return known
 }
 
+// Variables for tests.
+var diskTotalBytes, diskFreeBytes = volumeTotalBytes, volumeFreeBytes
+
 // resolveVolumeCachePolicy sets cfg.CacheSize and cfg.FreeSpaceRatio for one
 // start and withdraws the policy of the process before it.
-func resolveVolumeCachePolicy(cfg *FUSEConfig) (pol volumeCachePolicy) {
+//
+// forHelper is false for a mount. It matters on a cache disk of about 10 GiB
+// or less, where the ratio that keeps 10 GiB free is 1 or more: a mount runs
+// there without a cache, but the helper takes no such ratio and gets
+// smallDiskCache.
+func resolveVolumeCachePolicy(cfg *FUSEConfig, forHelper bool) (pol volumeCachePolicy) {
 	// Cache-size policy (2026-06-08). Replaces the prior "max(configured, 85%
 	// of disk)" auto-expansion, which IGNORED the user's configured size — it
 	// treated the app setting as a FLOOR and grew the cache to fill the disk
@@ -64,8 +72,8 @@ func resolveVolumeCachePolicy(cfg *FUSEConfig) (pol volumeCachePolicy) {
 	cacheProbePath := ""
 	pol.path, cacheProbePath, pol.device = cacheVolumeLocation(cfg.CacheDir)
 	pin.SetCachePolicy(0, 0, pol.path, pol.device, false)
-	if total, err := volumeTotalBytes(cacheProbePath); err == nil && total > 0 && pol.device != 0 {
-		free, freeErr := volumeFreeBytes(cacheProbePath)
+	if total, err := diskTotalBytes(cacheProbePath); err == nil && total > 0 && pol.device != 0 {
+		free, freeErr := diskFreeBytes(cacheProbePath)
 		if freeErr != nil {
 			free = 0
 		}
@@ -112,6 +120,11 @@ func resolveVolumeCachePolicy(cfg *FUSEConfig) (pol volumeCachePolicy) {
 		derivedRatio := resolveFreeSpaceRatio(total, free)
 		if ratioArg, replace := resolveFreeSpaceRatioArg(cfg.FreeSpaceRatio, total, free); replace {
 			cfg.FreeSpaceRatio = ratioArg
+		}
+		if size, ratio, small := smallDiskCache(cfg.CacheSize, total); forHelper && small {
+			jmlog.Warn("the cache disk is too small to keep 10 GiB free; the helper gets a small cache",
+				"disk_total_mb", total>>20, "cache_size_mb", size, "free_space_ratio", ratio)
+			cfg.CacheSize, cfg.FreeSpaceRatio = size, ratio
 		}
 		// PUBLISH the floor we are actually mounting with, including a stricter
 		// configured value. The UI and pin-capacity guard must agree with the
@@ -469,7 +482,7 @@ func parseJuiceFSSettings(args []string) (out []juiceFSSetting) {
 func DirectHelperLaunch(volume func() FUSEConfig) func(*enginehost.Config) (func(), error) {
 	return func(c *enginehost.Config) (func(), error) {
 		cfg := volume()
-		pol := resolveVolumeCachePolicy(&cfg)
+		pol := resolveVolumeCachePolicy(&cfg, true)
 		p := netprofile.Default()
 		ObserveMountLinkSample(p, cfg.RedisURL, cfg.LinkRTT)
 		jfp, linkArgs := MountLinkPolicy(p, DefaultRouteCeiling(), cfg.RouteTarget, ResolveRouteInterface)

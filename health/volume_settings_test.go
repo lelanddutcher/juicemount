@@ -128,7 +128,7 @@ func TestDirectHelperLaunchSizesCacheForPins(t *testing.T) {
 	for _, tc := range []struct{ pinnedMiB int64 }{{0}, {1200}} { // the second: 20 % more than the cache
 		pinned = tc.pinnedMiB << 20
 		mount := FUSEConfig{CacheDir: dir, CacheSize: "1000", FreeSpaceRatio: "0.01", PinnedBytes: pinned}
-		resolveVolumeCachePolicy(&mount)
+		resolveVolumeCachePolicy(&mount, false)
 		var c enginehost.Config
 		admitted, err := prepare(&c)
 		if err != nil {
@@ -146,6 +146,57 @@ func TestDirectHelperLaunchSizesCacheForPins(t *testing.T) {
 		admitted()
 		if v := pin.ComputeCapacity(nil, ""); !v.PolicyKnown || v.CacheBudgetBytes != int64(c.CacheSizeMB)<<20 {
 			t.Fatalf("after the start: policy known %v, budget %d MiB (free %d GiB)", v.PolicyKnown, v.CacheBudgetBytes>>20, free>>30)
+		}
+	}
+}
+
+// On a cache disk that cannot keep 10 GiB free the helper still starts, with a
+// small cache, and the pins know its size.
+func TestDirectHelperStartsOnSmallCacheDisk(t *testing.T) {
+	t.Cleanup(func() {
+		diskTotalBytes, diskFreeBytes = volumeTotalBytes, volumeFreeBytes
+		pin.SetCachePolicy(0, 0, "", 0, false)
+	})
+	for _, tc := range []struct {
+		total  int64
+		size   string // configured
+		wantMB int
+		ratio  string
+	}{
+		{6 * gib, "102400", 512, "0.916667"},
+		{6 * gib, "", 512, "0.916667"},
+		{6 * gib, "0", 512, "0.916667"},
+		{6 * gib, "100", 100, "0.916667"},
+		{10 * gib, "102400", 512, "0.950000"},
+		{10*gib + 4096, "102400", 512, "0.950000"}, // the ratio of a mount rounds to 1.000000 here
+		{800 << 20, "102400", 400, "0.500000"},
+		{5 << 20, "102400", 2, "0.500000"},
+		{11 * gib, "102400", 1024, "0.909091"}, // large enough: as a mount
+	} {
+		diskTotalBytes = func(string) (int64, error) { return tc.total, nil }
+		diskFreeBytes = func(string) (int64, error) { return tc.total, nil }
+		c := enginehost.Config{Bin: "/x/juicefs", Args: []string{"jm-engine", "redis://127.0.0.1:1/1"}}
+		prepare := DirectHelperLaunch(func() FUSEConfig {
+			return FUSEConfig{RedisURL: "redis://127.0.0.1:1/1", CacheDir: t.TempDir(), CacheSize: tc.size, FreeSpaceRatio: "0.01"}
+		})
+		var admitted func()
+		c.Prepare = func(c *enginehost.Config) (func(), error) {
+			var err error
+			admitted, err = prepare(c)
+			return admitted, err
+		}
+		args, err := enginehost.DirectArgs(c)
+		if err != nil {
+			t.Errorf("disk of %d MiB, cache %q: the helper refuses: %v", tc.total>>20, tc.size, err)
+			continue
+		}
+		got := settingMap(args)
+		if got["--cache-size"] != fmt.Sprint(tc.wantMB) || got["--free-space-ratio"] != tc.ratio {
+			t.Errorf("disk of %d MiB, cache %q: size %s ratio %s, want %d %s", tc.total>>20, tc.size, got["--cache-size"], got["--free-space-ratio"], tc.wantMB, tc.ratio)
+		}
+		admitted()
+		if v := pin.ComputeCapacity(nil, ""); !v.PolicyKnown || v.CacheBudgetBytes != int64(tc.wantMB)<<20 {
+			t.Errorf("disk of %d MiB: policy known %v, budget %d MiB", tc.total>>20, v.PolicyKnown, v.CacheBudgetBytes>>20)
 		}
 	}
 }

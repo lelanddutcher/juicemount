@@ -1175,7 +1175,7 @@ func (fm *FUSEManager) MountWithReceipt() (*MountReceipt, error) {
 	// the explicit Reclaim action if they want to trade snapshots for cache.
 
 	fm.cachePolicyKnown = false
-	pol := resolveVolumeCachePolicy(&fm.cfg)
+	pol := resolveVolumeCachePolicy(&fm.cfg, false)
 	fm.cacheVolumePath, fm.cacheVolumeDev = pol.path, pol.device
 	fm.cachePolicyMeasured, fm.cacheFloorBytes = pol.measured, pol.floorBytes
 	jfp, linkArgs := fm.linkAwareJuiceFSPolicy()
