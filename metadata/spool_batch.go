@@ -22,8 +22,10 @@ type DrainCommitItem struct {
 	// Size is the authoritative drained size (row.Size, already n==row.Size
 	// verified by the drainer). Published MAX-only into entries.size.
 	Size int64
-	// Mtime is the publish timestamp for the entries row.
+	// Mtime is the date of the uploaded file. MtimeExact: the server has it to
+	// the nanosecond, so the row may call it known.
 	Mtime           time.Time
+	MtimeExact      bool
 	BackingIdentity string
 	// Inode is the save's own number, which its handles carry (0: not known).
 	// The mirror row can have another: a folder read during the wait brings
@@ -208,10 +210,10 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		if !results[i].Done || (!exactSize && it.Size == 0) {
 			continue
 		}
-		query := `UPDATE entries SET size = MAX(size, ?), mtime = ?, mtime_nsec = NULL WHERE path = ?`
-		args := []any{it.Size, it.Mtime.Unix(), it.NFSPath}
+		query := `UPDATE entries SET size = MAX(size, ?), mtime = ?, mtime_nsec = ? WHERE path = ?`
+		args := []any{it.Size, it.Mtime.Unix(), nsecSQL(it.Mtime, it.MtimeExact), it.NFSPath}
 		if exactSize {
-			query = `UPDATE entries SET inode = ?, size = ?, mtime = ?, mtime_nsec = NULL WHERE path = ? AND incarnation=? AND revision=? AND inode=?`
+			query = `UPDATE entries SET inode = ?, size = ?, mtime = ?, mtime_nsec = ? WHERE path = ? AND incarnation=? AND revision=? AND inode=?`
 			pre := preimages[it.NFSPath]
 			args = append([]any{int64(inodes[it.NFSPath])}, args...)
 			args = append(args, pre.Version.Incarnation, pre.Version.Revision, int64(pre.Inode))
@@ -295,13 +297,16 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 			save = it.saveInode(e.Inode)
 		}
 		s.noteFileLocked(it.NFSPath, save, backingInode(it.BackingIdentity))
+		if ok && exactSize && it.MtimeExact {
+			s.noteOwnDate(e, inodes[it.NFSPath], it.Size, it.Mtime)
+		}
 		if !exactSize && it.Size == 0 {
 			continue
 		}
 		if ok && exactSize && e.Inode != inodes[it.NFSPath] {
 			// Another inode is another row: the old number leads to the new one.
 			at := e.snapshot()
-			at.Inode, at.Size, at.Mtime, at.MtimeNsecKnown = inodes[it.NFSPath], it.Size, results[i].Mtime, false
+			at.Inode, at.Size, at.Mtime, at.MtimeNsecKnown = inodes[it.NFSPath], it.Size, results[i].Mtime, it.MtimeExact
 			at.Version = results[i].Published
 			at.ResetGetAttrCache()
 			s.publishEntryLocked(at)
@@ -318,7 +323,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 			} else {
 				e.Mtime = it.Mtime
 			}
-			e.MtimeNsecKnown = false
+			e.MtimeNsecKnown = it.MtimeExact
 			e.ResetGetAttrCache()
 			if !e.Version.IsZero() {
 				e.Version.Revision++

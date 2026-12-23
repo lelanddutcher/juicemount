@@ -598,11 +598,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 	var replace *replaceExpect
 	var f drainWriteFile
 	claimedFile := lerr == nil && claimedByRow(row, base, &st, tainted)
-	var mtimeNs int64
-	if !mtime.IsZero() {
-		mtimeNs = mtime.UnixNano()
-	}
-	mayHaveLanded := lerr == nil && !tainted && replaceMayHaveLanded(row, base, &st, mtimeNs)
+	mayHaveLanded := lerr == nil && !tainted && replaceMayHaveLanded(row, base, &st)
 	original := claimedOriginal(base, &st)
 	// The recorded file may be rewritten without a look at its bytes. With the
 	// length of this save it can hold all of them already (requeueUnadmitted).

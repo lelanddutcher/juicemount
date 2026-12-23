@@ -108,6 +108,7 @@ func (f *engineWriteFile) Close() error { return f.h.Close() }
 type drainEffectFile interface {
 	Stat() (os.FileInfo, error)
 	Chmod(os.FileMode) error
+	SetMtime(ns int64) error
 	Close() error
 }
 

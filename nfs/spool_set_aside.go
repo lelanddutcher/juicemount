@@ -350,6 +350,7 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 			return true, err
 		}
 	}
+	save, waits := d.spool.index.Lookup(row.NFSPath)
 	if err := d.spool.completeAcknowledged(item, result, func() error {
 		if !proven {
 			return nil // the local copy is in quarantine/; nothing here may be removed
@@ -365,6 +366,12 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 		// As applyLegacyDrainEffects, which did not run when it is this row's
 		// first end: the mark was only for the time before the upload.
 		d.ns.clearWriteSize(row.NFSPath)
+	}
+	if waits && save.ID() == id && current && d.ns != nil && op != nil {
+		// The date an application set while the end of the upload was held.
+		if err := d.ns.setDate(op, row.NFSPath, save.ModTime()); err != nil {
+			jmlog.Warn("the date of a held upload was not set", "path", row.NFSPath, "error", err.Error())
+		}
 	}
 	if !proven && d.ns != nil {
 		// This Mac listed the file it uploaded. Show what the server has.

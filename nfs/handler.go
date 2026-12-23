@@ -3147,7 +3147,11 @@ func (h *JuiceMountHandler) VerifierFor(path string, contents []os.FileInfo) uin
 	var b [8]byte
 	for _, fi := range contents {
 		hash.Write([]byte(fi.Name()))
-		binary.BigEndian.PutUint64(b[:], uint64(fi.ModTime().Unix()))
+		at := fi.ModTime()
+		if w, ok := fi.(waitingFileInfo); ok {
+			at = w.row
+		}
+		binary.BigEndian.PutUint64(b[:], uint64(at.Unix()))
 		hash.Write(b[:])
 	}
 	v := hash.Sum64()
@@ -3810,14 +3814,14 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 			}
 			if spool := jfs.handler.spool.Load(); spool != nil && !e.IsDir {
 				// A save that waits for its upload has the spool's size, not
-				// the 0 bytes of its create. Its date stays the row's: the
-				// listing's cookie verifier hashes dates, and one that moves
-				// with each WRITE would break a listing of several pages.
+				// the 0 bytes of its create, and the date that a GETATTR of
+				// it gives.
 				if active, ok := spool.LookupActive(e.Path); ok {
 					saved := *e
-					saved.Size = active.WrittenEnd()
+					saved.Size, saved.Mtime = active.WrittenEnd(), active.ModTime()
 					saved.ResetGetAttrCache()
-					e = &saved
+					infos = append(infos, waitingFileInfo{jfs.entryToFileInfo(&saved), e.Mtime})
+					continue
 				}
 			}
 			infos = append(infos, jfs.entryToFileInfo(e))
@@ -4502,6 +4506,11 @@ func (jfs *juiceFS) StatCacheOnly(filename string) (os.FileInfo, bool) {
 		}
 	}
 	if e := jfs.handler.store.LookupByPath(filename); e != nil {
+		if spool := jfs.handler.spool.Load(); spool != nil && !e.IsDir {
+			if save, ok := spool.LookupActive(filename); ok {
+				return spoolFileInfoForEntry(path.Base(filename), save), true // as Lstat
+			}
+		}
 		return jfs.entryToFileInfo(e), true
 	}
 	// Flicker fix: a name being actively written/downloaded lives only in the
@@ -5909,7 +5918,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// 0644 regular file — re-clobbering the type the clone above preserved.
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "rename", Path: newpath, OldPath: oldpath,
-			Size: oldEntry.Size, Mtime: oldEntry.Mtime.Unix(),
+			Size: oldEntry.Size, Mtime: oldEntry.Mtime.Unix(), MtimeNsec: uint32(oldEntry.Mtime.Nanosecond()),
 			Inode: oldEntry.Inode, IsDir: oldEntry.IsDir,
 			IsSymlink: oldEntry.Mode&os.ModeSymlink != 0,
 		})
@@ -6511,7 +6520,7 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 	return err
 }
 
-// Ownership and times are not stored, but a SETATTR of them is the client's
+// Ownership is not stored, but a SETATTR of it is the client's
 // first change after an EXCLUSIVE CREATE (RFC 1813 section 3.3.8), so it ends
 // that create's resend window.
 func (jc *juiceChange) Chown(name string, uid, gid int) error {
@@ -6519,10 +6528,6 @@ func (jc *juiceChange) Chown(name string, uid, gid int) error {
 	return nil
 }
 func (jc *juiceChange) Lchown(name string, uid, gid int) error {
-	jc.handler.clearExclusiveCreate(name)
-	return nil
-}
-func (jc *juiceChange) Chtimes(name string, atime, mtime time.Time) error {
 	jc.handler.clearExclusiveCreate(name)
 	return nil
 }

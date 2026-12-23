@@ -78,7 +78,8 @@ type pendingDrain struct {
 	row             *metadata.SpoolRow
 	dest            string          // observed FUSE destination; never deletion authority
 	n               int64           // bytes copied (== row.Size; verified before enqueue)
-	mtime           time.Time       // authoritative post-Chtimes backend timestamp
+	mtime           time.Time       // the date of the server's file
+	exact           bool            // the server has mtime to the nanosecond
 	fd              *os.File        // retained original destination description; final close precedes cleanup
 	engFD           drainEffectFile // retained engine destination capability when fd == nil
 	sidecarBody     []byte          // bounded body read from the exact private source FD
@@ -223,6 +224,7 @@ func (b *drainBatcher) commitExactCohort(batch []pendingDrain) {
 			d.requeueUnadmitted(&p)
 			continue
 		}
+		d.settleDate(&p)
 		ready = append(ready, admitted{p: p, op: op})
 		items = append(items, d.commitItem(p))
 	}
@@ -376,6 +378,7 @@ func (d *Drainer) completeInline(p pendingDrain) {
 			return
 		}
 		defer op.finish(nil)
+		d.settleDate(&p)
 	}
 	if d.onDrainCommit == nil {
 		d.holdCompletion(p.row, errors.New("drainer: exact-size completion hook not wired"))
@@ -509,16 +512,15 @@ func (d *Drainer) requeueUnadmitted(p *pendingDrain) {
 // claimUploaded records nothing if the name's file is not what this upload left
 // there: the retry then compares its bytes.
 func (d *Drainer) claimUploaded(p *pendingDrain) error {
-	local, err := os.Stat(p.row.SpoolFile)
-	if err != nil {
-		return err
+	if !p.exact {
+		return nil
 	}
 	st, err := d.nsLstatUnix(d.nsRoute(), p.dest)
 	if err != nil {
 		return err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || !backingIdentityMatches(0, uint64(st.Ino), p.backingIdentity) ||
-		st.Size != p.n || st.Mtim.Nano() != local.ModTime().UnixNano() {
+		st.Size != p.n || st.Mtim.Nano() != p.mtime.UnixNano() {
 		return nil
 	}
 	return d.spool.Meta().ClaimDrainBaseOver(p.row.ID, uint64(st.Ino), st.Mtim.Nano(), st.Ctim.Nano(), st.Size)
@@ -534,7 +536,7 @@ func (d *Drainer) commitItem(p pendingDrain) metadata.DrainCommitItem {
 }
 
 func itemsForPending(p pendingDrain) metadata.DrainCommitItem {
-	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, BackingIdentity: p.backingIdentity}
+	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, MtimeExact: p.exact, BackingIdentity: p.backingIdentity}
 }
 
 // Completion errors are not file-copy failures. The local source stays under a

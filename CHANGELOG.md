@@ -4,6 +4,18 @@
 
 ### App
 
+- One save has one date. TextEdit and other Mac apps said "The file has been
+  changed by another application" at every second save, although nobody else
+  wrote. The app gave one save three dates: the time of the write, whole
+  seconds when the upload ended, and some hundred nanoseconds less after the
+  next look at the server. Now the date stays the same to the nanosecond while
+  the save waits, after the upload, after a restart, after a rename and on
+  other Macs. Files that an earlier version uploaded can move by a part of a
+  second once.
+- A date that an app sets is kept. `cp -p`, `ditto`, Finder copies and `touch`
+  set the date of a file, and the app ignored that: every copy got the time of
+  the copy. While this Mac is offline, the date of a file that is already
+  uploaded still cannot be changed.
 - Adding to a file that was already uploaded no longer empties it. macOS can
   send "create this file" for a file that exists, when it does not know the
   name yet. The server then emptied the file and kept only the new bytes. Now

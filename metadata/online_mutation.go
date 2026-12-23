@@ -325,6 +325,12 @@ func (s *Store) BeginOnlineMutation(expected MirrorToken, m OnlineMutation) (Onl
 // been verified on the open descriptor and the backing mutation has been
 // durably synced. Any uncertainty leaves the intent pending for inspection.
 func (s *Store) CompleteOnlineMutation(m OnlineMutation, mtime time.Time) (*Entry, error) {
+	return s.CompleteOnlineMutationDated(m, mtime, false)
+}
+
+// CompleteOnlineMutationDated is CompleteOnlineMutation; exact says that the
+// server has mtime to the nanosecond.
+func (s *Store) CompleteOnlineMutationDated(m OnlineMutation, mtime time.Time, exact bool) (*Entry, error) {
 	if err := validOnlineMutation(m, true); err != nil {
 		return nil, err
 	}
@@ -352,9 +358,9 @@ func (s *Store) CompleteOnlineMutation(m OnlineMutation, mtime time.Time) (*Entr
 	if storeID != m.StoreID {
 		return nil, ErrMirrorConflict
 	}
-	res, err := tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=NULL,revision=revision+1
+	res, err := tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=?,revision=revision+1
  WHERE path=? AND incarnation=? AND revision=? AND size=? AND is_dir=0`,
-		m.TargetEOF, mtime.Unix(), m.Path, m.Incarnation, m.Revision, m.OldEOF)
+		m.TargetEOF, mtime.Unix(), nsecSQL(mtime, exact), m.Path, m.Incarnation, m.Revision, m.OldEOF)
 	if err != nil {
 		return nil, err
 	}
@@ -383,6 +389,9 @@ func (s *Store) CompleteOnlineMutation(m OnlineMutation, mtime time.Time) (*Entr
 		return nil, err
 	}
 	s.mu.Lock()
+	if old := s.pathCache[m.Path]; old != nil && exact {
+		s.attrObs.noteAsIs(old.Inode, old.NFSMtime().UnixNano())
+	}
 	s.publishEntryLocked(e)
 	s.mu.Unlock()
 	return e.snapshot(), nil

@@ -93,6 +93,8 @@ type MetadataEvent struct {
 	Mtime int64  `json:"mtime,omitempty"`
 	Inode uint64 `json:"inode,omitempty"`
 	IsDir bool   `json:"is_dir,omitempty"`
+	// MtimeNsec completes Mtime (0: not known, as from older clients).
+	MtimeNsec uint32 `json:"mtime_nsec,omitempty"`
 
 	// IsSymlink is the per-event symlink discriminator. The live event path
 	// only carried IsDir, so a create/update event for a SYMLINK was re-derived
@@ -726,9 +728,9 @@ func (rc *RedisClient) keepsRow(p string) bool {
 // (keyspace_attr.go reconcileFileAttrs). applyOwnEcho takes the echoes that
 // name this client; this covers one without a sender. A path with a pending local write is ours until the drain
 // publishes; a drain's echo arrives after the row already holds the size and
-// mtime the drain published. The event's mtime has whole seconds, so a peer's
-// same-size save within the same second as the row also looks like an echo;
-// the attr push compares nanoseconds and still reports that one.
+// mtime the drain published. Whole seconds are compared (an older client sends no
+// more), so a peer's same-size save within the same second as the row also looks
+// like an echo; the attr push compares nanoseconds and still reports that one.
 func subscriptionEventIsEcho(evt MetadataEvent, existing *Entry, guard spoolGuardFunc) bool {
 	if guard != nil && guard(evt.Path) {
 		return true
@@ -2104,7 +2106,7 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 			ParentPath: path.Dir(evt.Path),
 			IsDir:      evt.IsDir,
 			Size:       evt.Size,
-			Mtime:      time.Unix(evt.Mtime, 0),
+			Mtime:      evt.date(existing),
 			Inode:      evt.Inode,
 			Mode:       mode,
 			// juicemount:metadata is an unversioned visibility feed and echoes
@@ -2230,7 +2232,7 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 				ParentPath: path.Dir(evt.Path),
 				IsDir:      evt.IsDir,
 				Size:       evt.Size,
-				Mtime:      time.Unix(evt.Mtime, 0),
+				Mtime:      evt.date(oldRow, rc.store.LookupByPath(evt.Path)),
 				Inode:      evt.Inode,
 				Mode:       mode,
 			})

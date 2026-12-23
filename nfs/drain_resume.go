@@ -138,12 +138,13 @@ func (d *Drainer) serverStartsLocalCopy(rt drainRoute, dest, local string, size 
 
 // replaceMayHaveLanded reports whether the replacing rename of an atomic save
 // can already have landed: the app stopped between that rename and the record
-// of it. The name then holds another inode with this save's length and exact
-// time; proveOwnBytes compares the checksum. Without this check the save would
-// conflict with itself.
-func replaceMayHaveLanded(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat_t, mtimeNs int64) bool {
+// of it. The name then holds another inode with this save's length;
+// proveOwnBytes compares the checksum. Without this check the save would
+// conflict with itself. The date does not decide: an application can have set
+// another one since.
+func replaceMayHaveLanded(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat_t) bool {
 	return base.Kind == metadata.SpoolBaseReplace && st.Mode&unix.S_IFMT == unix.S_IFREG && uint64(st.Ino) != base.Ino &&
-		st.Size == row.Size && mtimeNs != 0 && st.Mtim.Nano() == mtimeNs && len(row.SHA256) == sha256.Size
+		st.Size == row.Size && len(row.SHA256) == sha256.Size
 }
 
 // startDrainWriteAt cuts f to keep bytes and puts the next Write there.

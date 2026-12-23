@@ -942,7 +942,7 @@ func testOfflineMetadataContinuationSurvivesBackendMtimeReconcile(t *testing.T, 
 		t.Fatal("metadata spool generation disappeared before drain")
 	}
 	clientMtime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
-	if err := os.Chtimes(entry.SpoolFilePath(), clientMtime, clientMtime); err != nil {
+	if _, err := entry.setDate(clientMtime, true); err != nil {
 		t.Fatalf("set deterministic spool mtime: %v", err)
 	}
 	if n := spool.sweepOnce(0); n != 1 {
