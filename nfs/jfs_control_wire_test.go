@@ -954,16 +954,16 @@ func TestControlAsksAgainWhoAnswers(t *testing.T) {
 	}
 }
 
-// The first question on a buffer that a child kept: the odd byte in it is not
-// "I know no ids".
+// The first question meets a buffer that a child kept. That says nothing about
+// ids; the exchange starts again and gets its answer.
 func TestControlFirstQuestionOnAnOldBuffer(t *testing.T) {
-	fake := &macControl{answer: func(uint32, []byte) []byte { return []byte{0} }}
-	hello := controlTag(controlHeader(0, 0), 1)
-	old := bytes.Repeat([]byte{byte(syscall.EINVAL)}, len(hello)+1)
-	fake.buf = append([]byte(nil), old...) // the byte behind a hello reads as the answer of an older juicefs
-	f := &macControlFD{c: fake}
-	if tagged, _, err := controlHello(f, time.Now().Add(time.Second)); err == nil {
-		t.Fatalf("tagged=%v from an old buffer, want an error", tagged)
+	for _, ids := range []bool{false, true} {
+		fake := &macControl{ids: ids, answer: func(uint32, []byte) []byte { return []byte{0} }}
+		fake.buf = append(controlHeader(jfsMsgPinCache, 9), make([]byte, 9+34)...)
+		ctl := fake.client(t)
+		if err := ctl.mkdirInode(1, "d", 0o755, 7); err != nil || ctl.answersWithoutID() == ids {
+			t.Errorf("ids=%v: %v, without ids %v", ids, err, ctl.answersWithoutID())
+		}
 	}
 }
 

@@ -48,7 +48,7 @@ func (j *numberJuiceFS) show() {
 
 // send answers the n-th message as answers says: "" the truth; "exists" for a
 // file that is there; "lost": carried out, no answer; "dropped": not carried
-// out, no answer; "not sent".
+// out, no answer; "lost, seen": lost, and the kernel shows the name; "not sent".
 func (j *numberJuiceFS) send(files []jfsNewFile) ([]jfsCreated, error) {
 	f, how := files[0], ""
 	if f.name != filepath.Base(j.dest) {
@@ -78,6 +78,9 @@ func (j *numberJuiceFS) send(files []jfsNewFile) ([]jfsCreated, error) {
 		time.AfterFunc(150*time.Millisecond, j.show)
 	}
 	switch how {
+	case "lost, seen":
+		j.show()
+		fallthrough
 	case "lost", "dropped":
 		return nil, &errControlUnknown{errors.New("no answer in time")}
 	case "not sent":
@@ -139,6 +142,8 @@ func TestDrainDirectEndsWithTheNewestSave(t *testing.T) {
 		"same length, exists":                  {[][]byte{v1, v2}, []string{"lost", "exists"}},
 		"same length, the second is not sent":  {[][]byte{v1, v2}, []string{"lost", "not sent"}},
 		"same length, both lost":               {[][]byte{v1, v2}, []string{"lost", "lost"}},
+		"same length, both lost, then seen":    {[][]byte{v1, v2}, []string{"lost", "lost, seen"}},
+		"shorter, both lost, then seen":        {[][]byte{v1, shorter}, []string{"lost", "lost, seen"}},
 		"same length, the first never arrives": {[][]byte{v1, v2}, []string{"dropped"}},
 		"longer":                               {[][]byte{v1, longer}, []string{"lost"}},
 		"longer, the same start":               {[][]byte{v1, grown}, []string{"lost"}},

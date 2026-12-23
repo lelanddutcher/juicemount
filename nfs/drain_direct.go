@@ -542,8 +542,8 @@ func (d *Drainer) directHoldsSave(rt drainRoute, row *metadata.SpoolRow, dest st
 		return true
 	}
 	d.awaitPublishedName(rt, dest)
-	at, same := d.directAdoptIdenticalRoute(rt, dest, row.Size, sum)
-	return same && at == ino
+	_, same := d.directAdoptIdenticalRoute(rt, dest, row.Size, sum)
+	return same // finishPublished compares the number once more
 }
 
 // directNegativeCache is how long the kernel may answer ENOENT for a name the
