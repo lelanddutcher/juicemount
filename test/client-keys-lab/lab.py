@@ -83,7 +83,7 @@ services:
   respproxy: {image: %s, ports: !reset [], healthcheck: {interval: 1s}}
   minio: {ports: !override ["127.0.0.1::9000"], healthcheck: {interval: 1s, start_period: 1s}}
   juicefs: {ports: !reset [], environment: {SKIP_BACKUP_META_CHECK: "true"}}
-  juicemount-manager: {image: %s, ports: !override ["127.0.0.1::8080"]}
+  juicemount-manager: {image: %s, ports: !override ["127.0.0.1::8080"], environment: {JM_BLOCK_LOOK_WAIT: 3s}}
   juicefarm: {profiles: [lab-off]}
 """ % (self.subnet, redis, image("respproxy"), image("manager")))
         p = sh("bash", str(server / "scripts/juicemount-setup.sh"), "--yes", "--dir", str(self.root), "--project", self.name, "--source", str(server),
@@ -188,11 +188,11 @@ services:
     # ---- client mounts, as a Mac runs them ----
     MAC = ("--no-bgjob", "--max-deletes", "0")
 
-    def client(self, name, *flags):
+    def client(self, name, *flags, env={}):
         c = "%s-%s" % (self.name, name)
         sh("docker", "rm", "-f", c, check=False)
         ak, sk = self.keys["Mac"]
-        e = {"META_PASSWORD": self.mac["secret"], "MINIO_ACCESS_KEY": ak, "MINIO_SECRET_KEY": sk}
+        e = {"META_PASSWORD": self.mac["secret"], "MINIO_ACCESS_KEY": ak, "MINIO_SECRET_KEY": sk, **env}
         sh("docker", "run", "-d", "--name", c, "--init", "--network", self.name + "_default", "--cap-add", "SYS_ADMIN", "--device", "/dev/fuse",
            "--security-opt", "apparmor:unconfined", *[x for k in e for x in ("-e", k)], "--entrypoint", "juicefs", self.lab.images["manager"],
            "mount", "--no-usage-report", "--cache-dir", "/cache", *flags, "redis://%s@respproxy:6379/1" % self.mac["name"], "/jfs", env=e)
@@ -415,6 +415,34 @@ def dumps_part(s):
     row("%s: scheduled dumps written, whole" % s.title, "%d of %d" % (DUMPS, DUMPS), "%d of %d" % (good, DUMPS))
 
 
+def turn_part(s):
+    """A volume mounted by hand, whose own backup job wants a turn all the time.
+    The record of the last backup is dated a year ahead when the server starts."""
+    s.compose("stop", "juicefs")
+    s.compose("stop", "respproxy")
+    ahead = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    s.ex("redis", 'export REDISCLI_AUTH="$(cat /run/jm-redis/admin.pass)"; redis-cli --user jm-admin -n 1 HSET x1 lastBackup ' + ahead)
+    s.compose("up", "-d")
+    s.ready()
+    planted = "removed, so that" in s.compose("logs", "--no-log-prefix", "respproxy").stdout.decode()
+    row("%s: record of the last backup, a year ahead" % s.title, "removed by the proxy", "removed by the proxy" if planted else "no line in the proxy's log")
+    s.client("job", "--backup-meta", "2", env={"SKIP_BACKUP_META_CHECK": "true"})
+    t, end, saved = utcnow(), time.time() + DUMPS * DUMP_EVERY * 1.25 + 5, 0
+    state = "saves and reads"
+    while time.time() < end and len(s.dumps_since(t)) < DUMPS:
+        text = "take %d" % saved
+        if s.run("job", "echo %s > /jfs/data/turn && cat /jfs/data/turn" % text, check=False).stdout.decode().strip() != text:
+            state = "an error after %d saves" % saved
+            break
+        saved += 1
+        time.sleep(0.5)
+    log = sh("docker", "logs", s.name + "-job").stderr.decode()
+    s.drop("job")
+    row("%s: dumps on time beside a client's own backup job" % s.title, "%d of %d" % (DUMPS, DUMPS), "%d of %d" % (min(len(s.dumps_since(t)), DUMPS), DUMPS),
+        "%.0f s; the client's job asked %d times" % (time.time() - end + DUMPS * DUMP_EVERY * 1.25 + 5, log.count("key lastBackup")))
+    row("%s: that client's mount" % s.title, "saves and reads", state if "backup metadata" not in log else state + ", but its job took a turn")
+
+
 # ---- the Data safety card ----------------------------------------------------
 
 def card_part(s):
@@ -520,6 +548,16 @@ def blocks_part(s):
     found = set(re.findall(r"^(zpool/chunks/\S+)  written over \S+  the content from before that can be brought back until \d", text, re.M))
     row("%s: overwritten blocks found" % s.title, "%d of %d" % (count, count), "%d of %d" % (len(found & set(victims)), count),
         "%d others named; %d files damaged" % (len(found - set(victims)), damaged))
+    looked = lambda: s.safety().get("block_look", {})
+    warning = lambda: next((w for w in s.safety()["warnings"] if w["code"] == "blocks_overwritten"), {})
+    # The look runs once a night. Without the note of the last one it runs now.
+    s.ex("juicemount-manager", "rm -f /var/lib/manager/block-look.json")
+    s.compose("restart", "--timeout", "3", "juicemount-manager")
+    s.ready()
+    until(lambda: looked().get("status") == "done", 60, every=1)
+    named = set(warning().get("items", []))
+    row(s.title + ": the Data safety card shows them, and names files", "%d, %d files" % (count, min(count, 20)), "%d, %d files" % (looked().get("overwritten", -1), len(named & {"/" + f for f in files})),
+        warning().get("message", "no warning"))
     first = min(re.findall(r"written over (?:\d+ times, first )?(\d\S+Z)", text) or [""])
     row(s.title + ": the first time that check shows is right for restore", "yes", "yes" if first >= good_until else "no: " + first)
     p = tool("restore", "--apply")
@@ -531,6 +569,8 @@ def blocks_part(s):
     row(s.title + ": restore without --apply shows, and changes nothing", "%d of %d" % (count, count), count_put(p, "  would put back the content of ") if there() == before else "changed")
     p = tool("restore", "--before", first, "--apply")
     row("%s: blocks brought back" % s.title, "%d of %d" % (count, count), count_put(p, "  put back the content of "), p.stderr.decode()[-200:])
+    until(lambda: looked().get("status") == "done" and not looked().get("overwritten"), 60, every=1)
+    row(s.title + ": the card after that", "0", str(looked().get("overwritten", 0)), warning().get("message", ""))
     row(s.title + ": files byte-exact afterwards", "%d of %d" % (len(files), len(files)), "%d of %d" % (fresh(), len(files)))
     before = there()
     p = tool("restore", "--before", first, "--apply")
@@ -652,9 +692,9 @@ def rollback_part(s):
 
 # The parts of each install, in order. The installs run side by side.
 PARTS = {
-    "new": (policy_part, client_part, dumps_part, card_part, blocks_part, expiry_part, full_part, stop_part),
-    "v0.5.1": (policy_part, upgrade_part, dumps_part, blocks_part),
-    "v0.5.2": (policy_part, upgrade_part, dumps_part, rollback_part),
+    "new": (policy_part, client_part, dumps_part, turn_part, card_part, blocks_part, expiry_part, full_part, stop_part),
+    "v0.5.1": (policy_part, upgrade_part, dumps_part, turn_part, blocks_part),
+    "v0.5.2": (policy_part, upgrade_part, dumps_part, turn_part, rollback_part),
 }
 
 
@@ -664,7 +704,7 @@ def main():
     ap.add_argument("--net", default="10.213", help="first two numbers of the lab's three Docker subnets")
     ap.add_argument("--first", type=int, default=21, help="third number of the first of them")
     ap.add_argument("--server", default=str(REPO / "server"), help="server folder to test (default: this checkout's)")
-    ap.add_argument("--parts", default="policy,client,upgrade,dumps,card,blocks,expiry,full,stop,rollback", help="comma list; blocks needs client (default: %(default)s)")
+    ap.add_argument("--parts", default="policy,client,upgrade,dumps,turn,card,blocks,expiry,full,stop,rollback", help="comma list; blocks needs client (default: %(default)s)")
     a = ap.parse_args()
     name = os.environ.get("JM_LAB_PROJECT", "jm-keys-lab-%d" % os.getpid())
     lab = Lab(pathlib.Path(tempfile.mkdtemp(prefix="jm-keys-lab.")).resolve(), name, a.net, a.first, pathlib.Path(a.server).resolve())

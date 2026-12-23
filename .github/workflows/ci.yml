@@ -157,6 +157,13 @@ jobs:
           JM_TEST_REDIS: redis://127.0.0.1:6379/15
           JM_RESPPROXY_TEST_REDIS: 127.0.0.1:6380
         run: go test -count=1 ./...
+      - name: Proxy rules with real juicefs mounts
+        # The bundled juicefs, as root: the volume's folders belong to root, and
+        # only root may take something out of the trash.
+        run: |
+          go test -c -o "$RUNNER_TEMP/teamstest" ./internal/respproxy/teamstest
+          sudo JM_RESPPROXY_TEST_REDIS=127.0.0.1:6380 JM_RESPPROXY_JUICEFS="$RUNNER_TEMP/juicefs" \
+            "$RUNNER_TEMP/teamstest" -test.v -test.count=1 -test.timeout=5m -test.run '^TestLive'
       - name: Redis-backed farm durability tests
         env:
           JM_FARM_TEST_REDIS_URL: redis://127.0.0.1:6379/15
