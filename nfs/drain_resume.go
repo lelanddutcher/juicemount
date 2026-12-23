@@ -27,7 +27,7 @@ import (
 //	                                            nothing, or a rewrite when the
 //	                                            application saved again since
 //	a start of this Mac's copy                  continue after it
-//	the version that an upload of this row sent rewrite from the start
+//	a version that an upload of this row sent   rewrite from the start
 //	anything else                               conflict copy; not one byte changes
 //
 // Only the last three cases read from the server: at most what an earlier
@@ -108,12 +108,12 @@ func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base meta
 	}
 	// The application saved into the row after an upload of it: the server's file
 	// is then the version that this upload sent, and it may be rewritten.
-	if base.SentSHA != "" && base.SentSHA != string(row.SHA256) && st.Size == base.SentLen {
+	if !base.CarriedOnly(row.SHA256) && base.Carried(st.Size, nil) {
 		sum, _, err := d.nsHashFile(rt, dest)
 		if err != nil {
 			return ownBytes{}, err
 		}
-		if string(sum) == base.SentSHA {
+		if base.Carried(st.Size, sum) {
 			return own, nil
 		}
 	}

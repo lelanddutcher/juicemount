@@ -324,6 +324,15 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 	}
 	// resend: an earlier attempt may have sent the file.
 	ino, resend := d.directInode(row, false)
+	if resend {
+		// The application can have saved since: from now on the file with this
+		// number can hold the bytes of any of these sends.
+		if err := d.spool.Meta().NoteResend(row.ID, ino); err != nil {
+			finish()
+			d.failTransient(row, fmt.Errorf("direct publish: %w", err))
+			return true
+		}
+	}
 	file := jfsNewFile{parent: pst.Ino, preIno: ino, name: filepath.Base(dest), mode: mode, mtime: mtime, data: data}
 	res := d.direct.publish(file)
 	if file.preIno != 0 && res.refused && errors.Is(res.err, syscall.ESRCH) {
@@ -346,8 +355,24 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 			res = directResult{ino: ino}
 		}
 	}
+	// olderSave ends the attempt: the file is ours, and its bytes are not (or
+	// not surely) this save's. The next attempt finds it at the name, compares
+	// (proveOwnBytes) and rewrites it in place.
+	olderSave := func() bool {
+		if op != nil {
+			op.mutated = true
+		}
+		finish()
+		d.failTransient(row, fmt.Errorf("direct publish: %q does not show this save yet; an earlier save of it was sent with the same number", row.NFSPath))
+		return true
+	}
 	switch {
 	case res.err == nil:
+		// Also juicefs's answer when an earlier send with this number made the
+		// file: it then wrote nothing now (JMNewFile.PreIno).
+		if resend && !d.directHoldsSave(rt, row, dest, res.ino, sum[:]) {
+			return olderSave()
+		}
 	case res.whole || (res.refused && (errors.Is(res.err, errControlUnsupported) || errors.Is(res.err, syscall.EINVAL) ||
 		errors.Is(res.err, syscall.ENAMETOOLONG) || errors.Is(res.err, syscall.EFBIG) || errors.Is(res.err, syscall.ESRCH))):
 		finish()
@@ -361,6 +386,9 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 	case res.refused && errors.Is(res.err, syscall.EEXIST):
 		d.awaitPublishedName(rt, dest)
 		if ino, own := d.directOwnAtName(rt, dest, file.preIno); own {
+			if !d.directHoldsSave(rt, row, dest, ino, sum[:]) {
+				return olderSave()
+			}
 			res.ino = ino // our own earlier send committed
 			break
 		}
@@ -405,6 +433,9 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 			op.mutated = true
 		}
 		if ino, own := d.directOwnAtName(rt, dest, file.preIno); own {
+			if !d.directHoldsSave(rt, row, dest, ino, sum[:]) {
+				return olderSave()
+			}
 			res.ino = ino
 			break
 		}
@@ -476,6 +507,20 @@ func (d *Drainer) directOwnAtName(rt drainRoute, rel string, ino uint64) (uint64
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	return ino, ok && uint64(st.Ino) == ino
+}
+
+// directHoldsSave reports whether the row's own file ino at dest holds the
+// bytes with checksum sum. The number says whose file it is, not what is in
+// it: the application can save into the row between two sends. So it is enough
+// only when every send with the number carried these bytes; else they are read.
+func (d *Drainer) directHoldsSave(rt drainRoute, row *metadata.SpoolRow, dest string, ino uint64, sum []byte) bool {
+	base, _ := d.rowDrainBase(row)
+	if base.Kind == metadata.SpoolBaseClaimed && base.Ino == ino && base.CarriedOnly(sum) {
+		return true
+	}
+	d.awaitPublishedName(rt, dest)
+	at, same := d.directAdoptIdenticalRoute(rt, dest, row.Size, sum)
+	return same && at == ino
 }
 
 // directNegativeCache is how long the kernel may answer ENOENT for a name the
