@@ -315,34 +315,43 @@ func TestReadChecksTheFoldersAgainAfterTheBytes(t *testing.T) {
 	}
 }
 
-// Once the server has said that another file is at the path, a later read
-// without a server does not hand out the old bytes, also not after a restart.
+// Once the server has said that another file or version is at the path, a later
+// read without a server does not hand out the old bytes, also not after a restart.
 func TestOfflineReadAfterTheServerRefusedThePath(t *testing.T) {
-	x := newBoundCacheFixture(t)
-	cf := openBoundCacheFile(t, x)
-	got := make([]byte, 4096)
-	if _, err := cf.ReadAt(got, 0); err != nil || got[0] != 'B' {
-		t.Fatalf("first read: %q %v", got[0], err)
-	}
-	setRedisEdge(t, x, 2, "clip.mov", meta.TypeFile, 4243)
-	mirrorFolder(t, x, 2, 1700000090)
-	if _, err := cf.ReadAt(got, 0); err != nil || got[0] != 'F' {
-		t.Fatalf("read of the replaced file: %q %v", got[0], err)
-	}
-	x.session.SetOnline(false)
-	h := x.jfs.handler
-	id, _ := x.store.LookupCachedFileIdentity(pinnedClip)
-	for _, restarted := range []bool{false, true} {
-		if restarted {
-			paths, err := metadata.OpenCachePathEligibility(x.store)
-			if err != nil {
-				t.Fatal(err)
+	for name, replace := range map[string]func(*testing.T, *boundCacheFixture){
+		"another file": func(t *testing.T, x *boundCacheFixture) { setRedisEdge(t, x, 2, "clip.mov", meta.TypeFile, 4243) },
+		"another version": func(t *testing.T, x *boundCacheFixture) {
+			setRedisAttr(t, x, x.ino, meta.TypeFile, 2, uint64(len(x.want)), 1700000001)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newBoundCacheFixture(t)
+			cf := openBoundCacheFile(t, x)
+			got := make([]byte, 4096)
+			if _, err := cf.ReadAt(got, 0); err != nil || got[0] != 'B' {
+				t.Fatalf("first read: %q %v", got[0], err)
 			}
-			h.cacheBinding.Load().paths = paths
-		}
-		if n, err := h.readCacheBlock(context.Background(), h.cacheReader.Load(), id, id.Inode, 0, got, time.Second); n != 0 || !errors.Is(err, cache.ErrCacheMiss) {
-			t.Fatalf("restarted %v: %d old bytes, %v", restarted, n, err)
-		}
+			replace(t, x)
+			mirrorFolder(t, x, 2, 1700000090)
+			if _, err := cf.ReadAt(got, 0); err != nil || got[0] != 'F' {
+				t.Fatalf("read of the replaced file: %q %v", got[0], err)
+			}
+			x.session.SetOnline(false)
+			h := x.jfs.handler
+			id, _ := x.store.LookupCachedFileIdentity(pinnedClip)
+			for _, restarted := range []bool{false, true} {
+				if restarted {
+					paths, err := metadata.OpenCachePathEligibility(x.store)
+					if err != nil {
+						t.Fatal(err)
+					}
+					h.cacheBinding.Load().paths = paths
+				}
+				if n, err := h.readCacheBlock(context.Background(), h.cacheReader.Load(), id, id.Inode, 0, got, time.Second); n != 0 || !errors.Is(err, cache.ErrCacheMiss) {
+					t.Fatalf("restarted %v: %d old bytes, %v", restarted, n, err)
+				}
+			}
+		})
 	}
 }
 
