@@ -109,6 +109,40 @@ resolve_model() {
 }
 MODEL=$(resolve_model)
 
+# finish CODE: end the worker, then the FUSE connection, then juicefs. The
+# watchdog of `juicefs mount` looks at the mount from a process that also holds
+# the connection. Killed while it waits for an answer (likely while Redis is
+# down), that process can never exit, and docker cannot remove the container:
+# so this shell stays process 1, and no exit may leave the mount to the kernel's
+# SIGKILL. `umount -f` answers every waiting call. The waits add up to 6 s, under
+# docker's 10 s.
+worker=
+juicefs=
+alive() { [ -n "$1" ] && [ -n "$(tr -d '\0' 2>/dev/null < "/proc/$1/cmdline")" ]; }
+end() { # end PID SECONDS: ask it to stop and give it that long
+  [ -n "$1" ] || return 0
+  kill -TERM "$1" 2>/dev/null || true
+  n=$(( $2 * 5 ))
+  while alive "$1" && [ "$n" -gt 0 ]; do n=$((n-1)); sleep 0.2; done
+}
+finish() {
+  trap '' TERM INT
+  end "$worker" 3
+  umount -f "$MNT" 2>/dev/null || true
+  end "$juicefs" 3
+  exit "$1"
+}
+trap 'finish 0' TERM INT
+# work COMMAND...: run it so that a stop does not wait for its end.
+work() {
+  "$@" &
+  worker=$!
+  rc=0
+  wait "$worker" || rc=$?
+  worker=
+  return "$rc"
+}
+
 # Own FUSE mount of the same volume — JuiceFS supports many concurrent mounts,
 # so this does NOT disturb the Mac client or the server's juicefs container.
 echo "[juicefarm] mounting $META_LOG → $MNT"
@@ -121,7 +155,8 @@ if [ -n "$META_PW" ]; then
 else
   juicefs mount --no-bgjob --cache-dir "$CACHE_DIR" --cache-size "$CACHE_SIZE" --free-space-ratio "$CACHE_FREE_RATIO" --backup-meta 0 "$JM_META" "$MNT" &
 fi
-i=0; until mountpoint -q "$MNT"; do i=$((i+1)); [ "$i" -gt 60 ] && { echo "[juicefarm] mount timeout" >&2; exit 1; }; sleep 1; done
+juicefs=$!
+i=0; until mountpoint -q "$MNT"; do i=$((i+1)); [ "$i" -gt 60 ] && { echo "[juicefarm] mount timeout" >&2; finish 1; }; sleep 1; done
 echo "[juicefarm] mounted; target=$TARGET mode=$MODE producer=$PRODUCER"
 
 # do_pass runs jmfarm once with an explicit mode's flags. proxy + transcript are
@@ -138,7 +173,7 @@ do_pass() {
   # record 0. These are recorded for display; the wrap above actually applies them.
   ion="${IONICE:-0}"
   # shellcheck disable=SC2086
-  $wrap jmfarm -mount "$MNT" -db "$DB" -producer "$PRODUCER" -concurrency "$WORKERS" -ffmpeg-threads "$FFMPEG_THREADS" -status "$STATUS" \
+  work $wrap jmfarm -mount "$MNT" -db "$DB" -producer "$PRODUCER" -concurrency "$WORKERS" -ffmpeg-threads "$FFMPEG_THREADS" -status "$STATUS" \
     -nice "$NICE" -ionice "$ion" -interval "$INTERVAL" -encode-scratch "$ENCODE_SCRATCH" "$@" -root "$TARGET" || true
 }
 
@@ -155,11 +190,11 @@ run_sweep() {
 }
 
 # Standing queue-drain worker: JM_FARM_QUEUE=1 (or JM_FARM_MODE=queue). Instead of
-# one-shot/interval -root sweeps, exec the worker — it heartbeats + drains the
+# one-shot/interval -root sweeps, run the worker — it heartbeats + drains the
 # shared juicefarm: queue on $JM_META and runs each job's passes scoped to the
 # job's path (reusing the same generators do_pass uses). Wrapped in the SAME
 # nice/ionice as do_pass so a queued sweep never starves the live mount. This is a
-# standing container: exec replaces the shell so SIGTERM reaches jmfarm directly.
+# standing container: finish passes SIGTERM on to jmfarm.
 if [ "${JM_FARM_QUEUE:-0}" = "1" ] || [ "$MODE" = "queue" ]; then
   ion="${IONICE:-0}"
   wrap=""
@@ -173,22 +208,23 @@ if [ "${JM_FARM_QUEUE:-0}" = "1" ] || [ "$MODE" = "queue" ]; then
   # shellcheck disable=SC2086
   # The secret reaches jmfarm as META_PASSWORD (cmd/jmfarm), not in -meta.
   [ -n "$META_PW" ] && export META_PASSWORD="$META_PW"
-  exec $wrap jmfarm -queue -meta "$META_NOPW" -mount "$MNT" -db "$DB" -producer "$PRODUCER" \
+  rc=0
+  work $wrap jmfarm -queue -meta "$META_NOPW" -mount "$MNT" -db "$DB" -producer "$PRODUCER" \
     -status "$STATUS" -nice "$NICE" -ionice "$ion" \
     -name "${JM_WORKER_NAME:-}" -kinds "${JM_FARM_KINDS:-}" -transcript-device "${JM_FARM_TRANSCRIPT_DEVICE:-cpu}" \
     -concurrency "$WORKERS" -ffmpeg-threads "$FFMPEG_THREADS" -proxy-concurrency "$PROXY_WORKERS" \
-    -vcodec "$VCODEC" -crf "$CRF" -preset "$PRESET" -encode-scratch "$ENCODE_SCRATCH" -whisper-model "$MODEL"
+    -vcodec "$VCODEC" -crf "$CRF" -preset "$PRESET" -encode-scratch "$ENCODE_SCRATCH" -whisper-model "$MODEL" || rc=$?
+  finish "$rc"
 fi
 
 if [ "${JM_FARM_ONCE:-0}" = "1" ]; then
   run_sweep
   echo "[juicefarm] once-mode done; unmounting"
-  juicefs umount "$MNT" || true
-  exit 0
+  finish 0
 fi
 
 while true; do
   run_sweep
   echo "[juicefarm] sleeping ${INTERVAL}s"
-  sleep "$INTERVAL"
+  work sleep "$INTERVAL"
 done

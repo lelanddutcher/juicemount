@@ -36,6 +36,9 @@
 - An upgrade or a restart no longer hangs on the server's own mount. If the
   `juicefs` container was stopped while Redis was down, its process could wait for
   itself for good, and Docker could not remove it.
+- The farm's container stops cleanly too. It has its own mount, and a stop while Redis
+  was down could leave a process that never ends. It now ends the work, the mount and
+  then itself, in under 10 seconds.
 - A backup of the whole volume copies the newest metadata backup that can be used. Before,
   it copied the newest one also if that was damaged.
 - The Trash tab works in the standard install, where the Manager has no mount

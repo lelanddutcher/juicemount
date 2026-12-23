@@ -656,7 +656,7 @@ services:
       # JM-16: run the STANDING queue-drain worker (heartbeat + BRPOP the shared
       # juicefarm: queue on JM_META) so Manager `POST /api/farm/sweep` enqueues are
       # picked up in near-real-time — what OpenLoupe expects. With this set the
-      # entrypoint exec's `jmfarm -queue` and JM_FARM_INTERVAL below is NOT used.
+      # entrypoint runs `jmfarm -queue` and JM_FARM_INTERVAL below is NOT used.
       JM_FARM_QUEUE: "1"
       # The stock CPU node is the generic fallback: it drains each dedicated
       # queue as well as the legacy catch-all so Manager's default job cannot
