@@ -351,6 +351,36 @@ func TestControlFileErrorsAreNotAnswers(t *testing.T) {
 	}
 }
 
+// lateControlFD answers the read that comes after the first few.
+type lateControlFD struct {
+	brokenControlFD
+	early int
+}
+
+func (f *lateControlFD) Read(p []byte) (int, error) {
+	if f.early--; f.early >= 0 {
+		return 0, io.EOF
+	}
+	return copy(p, "a"), nil
+}
+
+// An answer that is a moment late is read soon: the pauses start short. The
+// best of many tries, so that a busy machine does not count.
+func TestControlLateAnswerIsReadSoon(t *testing.T) {
+	best := time.Hour
+	for i := 0; i < 50; i++ {
+		start := time.Now()
+		r, err := readControl(&lateControlFD{early: 4}, 1, func([]byte) int { return 1 }, start.Add(time.Minute))
+		if err != nil || string(r) != "a" {
+			t.Fatalf("read %q, %v", r, err)
+		}
+		best = min(best, time.Since(start))
+	}
+	if best > 8*time.Millisecond { // 1.5 ms of pauses; 15 ms when they start at 1 ms
+		t.Fatalf("four early reads cost %v", best)
+	}
+}
+
 // A range that juicefs gave before is not used again.
 func TestDirInodePoolRefusesARangeItHad(t *testing.T) {
 	var first, released atomic.Uint64 // the pool refills in the background

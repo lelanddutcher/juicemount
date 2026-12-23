@@ -53,6 +53,10 @@ const (
 	// jfsControlHelloTimeout bounds the answer to a message that needs no
 	// server.
 	jfsControlHelloTimeout = 10 * time.Second
+	// jfsControlFirstWait is the pause after a read that came before the
+	// answer; it doubles up to 20 ms. On a near server the answer is some 0.1 ms
+	// late, and a first pause of 1 ms was most of the time of an exchange.
+	jfsControlFirstWait = 100 * time.Microsecond
 )
 
 // jfsControlWire is what is known about the juicefs behind a control file.
@@ -211,7 +215,7 @@ func (c *jfsControl) exchangeOnce(msg []byte, maxLen int, want func([]byte) int,
 func readControl(f controlFile, maxLen int, want func([]byte) int, deadline time.Time) ([]byte, error) {
 	reply := make([]byte, 0, maxLen)
 	buf := make([]byte, maxLen)
-	wait := time.Millisecond
+	wait := jfsControlFirstWait
 	for len(reply) < want(reply) {
 		n, err := f.Read(buf[:maxLen-len(reply)])
 		reply = append(reply, buf[:n]...)
