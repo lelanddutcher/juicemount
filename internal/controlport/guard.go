@@ -36,7 +36,13 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The route that is checked is the route that runs: asking the mux a
 	// second time could find a route registered in between.
 	h, pattern := g.Mux.Handler(r)
-	if !openPatterns[pattern] && !g.SelfAuth[pattern] && !g.Authorized(r) {
+	private := !openPatterns[pattern] && !g.SelfAuth[pattern]
+	if private {
+		// A client's cache on disk would keep the answer, and the request with
+		// its token.
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if private && !g.Authorized(r) {
 		why := "wrong token"
 		if len(r.Header.Values(Header)) == 0 {
 			why = "no token"

@@ -13,13 +13,21 @@ public enum ControlPort {
     static let header = "X-JM-Control-Token"
     static let refusedHeader = "X-JM-Control-Refused"
 
+    /// Used in place of URLSession.shared, which may write a request with its
+    /// headers to the cache on disk.
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+
     /// The body of a GET, whatever its status; nil when nothing answered.
     /// Blocking: call off the main thread.
     public static func body(of url: URL) -> Data? {
         let done = DispatchSemaphore(value: 0)
         let reply = Reply()
-        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
-        URLSession.shared.controlTask(with: request) { data, _, _ in
+        session.controlTask(with: URLRequest(url: url, timeoutInterval: 5)) { data, _, _ in
             reply.set(data)
             done.signal()
         }.resume()
@@ -71,22 +79,24 @@ public enum ControlPort {
 extension URLSession {
     /// dataTask with the token. If the service restarted between reading the
     /// file and the call, it refused before it did anything; the call is then
-    /// repeated once with the new token.
+    /// repeated once with the new token. A call on URLSession.shared runs on
+    /// ControlPort.session.
     public func controlTask(
         with request: URLRequest,
         completionHandler: @escaping (Data?, URLResponse?, Error?) -> Void
     ) -> URLSessionDataTask {
         let finish = Completion(call: completionHandler)
         let sent = ControlPort.token(for: request.url)
-        return dataTask(with: request.withControlToken(sent)) { data, response, error in
+        let session = self === URLSession.shared ? ControlPort.session : self
+        return session.dataTask(with: request.withControlToken(sent)) { data, response, error in
             guard let http = response as? HTTPURLResponse,
                   http.value(forHTTPHeaderField: ControlPort.refusedHeader) != nil,
                   let now = ControlPort.token(for: request.url), now != sent else {
                 finish.call(data, response, error)
                 return
             }
-            // Not on this session: its owner may have closed it by now.
-            URLSession.shared.dataTask(with: request.withControlToken(now)) { data, response, error in
+            // Not on the caller's session: its owner may have closed it by now.
+            ControlPort.session.dataTask(with: request.withControlToken(now)) { data, response, error in
                 finish.call(data, response, error)
             }.resume()
         }

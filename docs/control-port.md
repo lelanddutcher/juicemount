@@ -79,7 +79,9 @@ Rules for a client of your own:
 - Send the token only to `127.0.0.1` or `::1`, never to the name `localhost`,
   and only to the port in the file's name.
 - Accept only a plain file that belongs to you and that others cannot read.
-- Keep the token out of logs, URLs and command lines.
+- Keep the token out of logs, URLs, command lines and caches on disk. (In Swift,
+  `URLSession.shared` may write a request with its headers to disk; use an
+  ephemeral session.)
 
 ## What it does not do
 

@@ -16,8 +16,7 @@ struct ControlPortProbe {
         while readLine() != nil {
             let answer = Answer()
             let done = DispatchSemaphore(value: 0)
-            let session = URLSession(configuration: .ephemeral)
-            session.controlTask(with: URLRequest(url: url, timeoutInterval: 5)) { data, response, error in
+            URLSession.shared.controlTask(with: URLRequest(url: url, timeoutInterval: 5)) { data, response, error in
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 answer.text = error.map { "error \($0.localizedDescription)" }
                     ?? "\(status) \(String(decoding: data ?? Data(), as: UTF8.self).prefix(20))"

@@ -2,11 +2,13 @@ package controlport
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -56,6 +58,20 @@ func TestSwiftClient(t *testing.T) {
 	}
 	if got := call(); got != "200 ran" || refusals != 1 {
 		t.Fatalf("restart during a call: %q after %d refusals", got, refusals)
+	}
+
+	home, _ := os.UserHomeDir()
+	for _, dir := range []string{"com.juicemount.control-port-probe", filepath.Base(probe)} {
+		_ = filepath.WalkDir(filepath.Join(home, "Library", "Caches", dir), func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			t.Log("cache file:", p)
+			if data, _ := os.ReadFile(p); bytes.Contains(data, []byte(g.Token)) {
+				t.Errorf("%s holds the token", p)
+			}
+			return nil
+		})
 	}
 
 	g.Log = nil

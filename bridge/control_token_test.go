@@ -82,6 +82,9 @@ func TestControlRoutesNeedTheToken(t *testing.T) {
 					t.Fatal(err)
 				}
 				resp.Body.Close()
+				if route.Access == controlport.NeedsToken && resp.Header.Get("Cache-Control") != "no-store" {
+					t.Errorf("%s %s: a client may store the answer and the token", method, route.Pattern)
+				}
 				refused := resp.StatusCode == http.StatusForbidden && resp.Header.Get(controlport.RefusedHeader) == "1"
 				if want := !tc.let && route.Access == controlport.NeedsToken; refused != want {
 					t.Errorf("%s %s with %s: status %d, refused %v, want %v", method, route.Pattern, tc.name, resp.StatusCode, refused, want)
