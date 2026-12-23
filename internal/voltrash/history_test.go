@@ -1032,16 +1032,20 @@ func TestFormerSavesBelongToTheirFile(t *testing.T) {
 	}
 	// Both are deleted at the same moment: the file is newer than its former
 	// save, and in the end it is the one that stays of that hour.
-	w.rm("/data/film/proj.blend1")
 	w.rm("/data/film/proj.blend")
+	w.rm("/data/film/proj.blend1")
 	w.pass(HistoryRequest{Rules: w.rules(), TakeWaiting: true})
 	f := w.history(film, "proj.blend")
 	if f.Live || len(f.Beside) != 0 || len(f.Versions) != n || string(f.Versions[0].ID.Name) != "proj.blend" || string(f.Versions[1].ID.Name) != "proj.blend1" {
 		t.Fatalf("%+v", f)
 	}
+	hours := map[string]bool{} // two when the hour changed meanwhile
+	for _, x := range f.Versions {
+		hours[x.Replaced.Local().Format("15")] = true
+	}
 	w.v.Now = func() time.Time { return time.Now().Add(20 * 24 * time.Hour) }
 	w.pass(HistoryRequest{Rules: w.rules(), Thin: true})
-	if vs := w.versions(film, "proj.blend"); len(vs) > 2 || string(vs[0].ID.Name) != "proj.blend" { // 2 when the hour changed
+	if vs := w.versions(film, "proj.blend"); len(vs) != len(hours) || string(vs[0].ID.Name) != "proj.blend" {
 		t.Errorf("%+v", vs)
 	}
 }
@@ -1304,6 +1308,20 @@ func TestRemoveTheVersionsOfAFile(t *testing.T) {
 	}
 	if r := w.pass(HistoryRequest{Rules: rules, TakeWaiting: true}); r.Moved != 0 || len(w.versions(film, "Gone.prproj")) != 0 {
 		t.Errorf("%+v", r)
+	}
+	// Nothing is left of a folder that is gone: the page does not list it.
+	old := w.dir("/data/old")
+	w.file("/data/old/a.psd", 1)
+	w.rmtree("/data/old")
+	w.pass(HistoryRequest{Rules: rules, TakeWaiting: true})
+	if gone, err := w.v.HistoryGone(bg); err != nil || len(gone) != 1 {
+		t.Errorf("%v %v", gone, err)
+	}
+	if _, err := w.v.RemoveVersions(bg, uint64(old), "a.psd", 1, &HistoryRequest{Rules: rules}); err != nil {
+		t.Error(err)
+	}
+	if gone, err := w.v.HistoryGone(bg); err != nil || len(gone) != 0 {
+		t.Errorf("%v %v", gone, err)
 	}
 }
 
@@ -1659,6 +1677,29 @@ func TestAHiddenNameIsNotTrusted(t *testing.T) {
 		t.Errorf("%+v %v", r, err)
 	}
 	if r := w.keep(); r.Moved != 0 || len(w.versions(film, "Cut.prproj")) != 0 {
+		t.Errorf("%+v", r)
+	}
+}
+
+// Last contents that the trash should have let go already and that this pass
+// still got are counted: the Manager must not call them lost.
+func TestSavedAtTheLastMoment(t *testing.T) {
+	w := newVol(t)
+	w.save("/data/film/Cut.prproj", 1)
+	w.save("/data/film/Cut.prproj", 2) // replaced, so it never waited
+	w.file("/data/film/Gone.prproj", 1)
+	w.rm("/data/film/Gone.prproj")
+	hs, err := w.v.hours(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hs {
+		val := w.v.rdb.HGet(bg, dirKey(trashIno), h.name).Val()
+		at, _ := TrashLeaves(h.name, 0)
+		w.v.rdb.HDel(bg, dirKey(trashIno), h.name)
+		w.v.rdb.HSet(bg, dirKey(trashIno), TrashHour(at.Add(-8*24*time.Hour)), val)
+	}
+	if r := w.keep(); r.Moved != 2 || r.Late != 1 {
 		t.Errorf("%+v", r)
 	}
 }

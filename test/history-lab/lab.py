@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """History lab: the version history on the real compose stack. README.md says what each part does.
 
-  test/history-lab/lab.py [--only saves,last,programs,many,kill,enforce] [--keep]
+  test/history-lab/lab.py [--only saves,last,programs,many,kill,enforce] [--upload] [--keep]
 """
 import argparse
 import importlib.util
@@ -29,6 +29,7 @@ PARTS = ("saves", "last", "programs", "many", "kill", "enforce")
 
 class Lab(trash.Lab):
     app = False  # JuiceMount's server runs
+    upload = False  # the part `programs` saves through it
 
     def write(self):
         super().write()
@@ -203,12 +204,15 @@ def last(lab):
 
 def programs(lab, n=20):
     """Real programs move the old file away first. The steps are those measured on a Mac."""
-    if not lab.app:
-        app(lab)
-        lab.app = True
     lab.on("data")
     top = "/data/programs"
-    done = lab.ask("app", "programs", "/vol" + top, "/jfs" + top, n)
+    if lab.upload:
+        if not lab.app:
+            app(lab)
+            lab.app = True
+        done = lab.ask("app", "programs", "/vol" + top, "/jfs" + top, n)
+    else:
+        done = lab.ask("mac1", "programs", "/jfs" + top, "/jfs" + top, n)
     before = lab.ask("mac1", "state", "/jfs" + top)
     r = lab.run_pass()
     ino = lab.folder(top)
@@ -260,11 +264,11 @@ def timed(lab):
 def many(lab, n=10000):
     lab.on("data", "shared")
     lab.run_pass()  # else the Manager's own first one, a minute after its start, takes some of them
+    before = lab.get("/api/history")["usage"]["versions"]
     lab.probe("mac1", "many", "/jfs/data/bulk", 9 * n, False)
     lab.probe("mac1", "many", "/jfs/data/bulk", 9 * n, True)
     lab.ask("mac1", "replace", "/jfs/shared/many", n, 1, 50)
     total = lab.api("GET", "/api/trash/list?limit=1")[1]["total"]
-    before = lab.get("/api/history")["usage"]["versions"]
     r, took, busy = timed(lab)
     row("a pass that moves %d of %d entries" % (n, total), "under 60 s", took < 60 and r["report"]["moved"] == n and not r["report"].get("failed") and total >= 10 * n, "%.1f s, %s" % (took, {k: v for k, v in r["report"].items() if k != "root"}))
     row("Redis during that pass", "busy at most 50 %", busy <= 0.5, "%.0f %%" % (100 * busy))
@@ -343,6 +347,7 @@ def main():
     ap.add_argument("--only", default=",".join(PARTS), help="parts to run: " + ",".join(PARTS))
     ap.add_argument("--subnet", default="10.241.79.0/24")
     ap.add_argument("--work", default=None, help="folder for the lab's data (a temporary one is made in it)")
+    ap.add_argument("--upload", action="store_true", help="`programs` saves through JuiceMount's own server, not on a client mount")
     ap.add_argument("--keep", action="store_true", help="leave the stack running")
     args = ap.parse_args()
     parts = args.only.split(",")
@@ -350,6 +355,7 @@ def main():
         ap.error("last needs saves before it")
     lab = Lab(pathlib.Path(tempfile.mkdtemp(prefix="jm-history-lab-", dir=args.work)), "jmhistory" + secrets.token_hex(3), args.subnet)
     lab.work.chmod(0o755)
+    lab.upload = args.upload
     try:
         lab.up(["see"])  # builds the app's server too
         print("%4ds the stack is up" % (time.time() - trash.T0), flush=True)
