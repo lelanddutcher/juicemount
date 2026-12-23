@@ -21,6 +21,9 @@ func (v *View) Select(context.Context, []ID) (*Selection, error) { return nil, e
 func (v *View) Where(context.Context, uint64) (string, string, error) {
 	return "", "", errors.ErrUnsupported
 }
+func (v *View) FilesOf(context.Context, map[uint64]bool, int) ([]string, int, error) {
+	return nil, 0, errors.ErrUnsupported
+}
 
 func perform(context.Context, *Request, func(int)) *Reply {
 	return &Reply{Err: asError(errors.ErrUnsupported)}

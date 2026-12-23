@@ -154,9 +154,7 @@ class Lab:
 networks: {default: {ipam: {config: [{subnet: %s}]}}}
 services:
   redis: {healthcheck: {interval: 1s}}
-  # tw_reuse: 32 workers that delete 100,000 files in a minute use up the proxy's
-  # local ports, and it then refuses writes. That is no part of what is tested.
-  respproxy: {image: %s, pull_policy: never, ports: !reset [], healthcheck: {interval: 1s}, sysctls: {net.ipv4.tcp_tw_reuse: 1}}
+  respproxy: {image: %s, pull_policy: never, ports: !reset [], healthcheck: {interval: 1s}}
   minio: {ports: !reset [], healthcheck: {interval: 1s, start_period: 1s}}
   juicefs: {ports: !reset [], volumes: ["%s:/lab:ro"]}
   juicemount-manager: {image: %s, pull_policy: never, ports: !override ["127.0.0.1::8080"]}
@@ -444,6 +442,23 @@ def farm(lab, jobs=1000):
         "%d of %d are whole and not the ones of the first round" % (new, len(second)))
     row("a user's deleted file after them", "in the trash", any(x.endswith("-c0000.mp4") for x in names))
 
+    # A stop while Redis does not answer. Docker kills after 10 s; a juicefs
+    # that was killed then can stay for good, also when docker says "exited".
+    del env["JM_FARM_ONCE"]
+    env.update(JM_FARM_QUEUE="1", JM_FARM_STORAGE_CAPACITY_BYTES="1000000000000")
+    sh("docker", "run", "-d", "--name", run, "--network", lab.name + "_default", "--cap-add", "SYS_ADMIN", "--device", "/dev/fuse", "--security-opt", "apparmor:unconfined",
+       *[x for k, v in env.items() for x in ("-e", k + "=" + v)], "-v", str(lab.work / "bin/jmfarm") + ":/usr/local/bin/jmfarm:ro", image)
+    need(until(lambda: b"queue mode" in sh("docker", "logs", run).stdout, 60), "the farm did not start")
+    time.sleep(2)
+    sh("docker", "pause", lab.cid("respproxy"))
+    time.sleep(6)  # its watchdog has asked at least once
+    t = time.time()
+    p = sh("docker", "stop", run, check=False)
+    took = time.time() - t
+    code = sh("docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", run).stdout.decode().strip()
+    sh("docker", "unpause", lab.cid("respproxy"))
+    row("the farm stops by itself while Redis is away", "exited 0, under 10 s", code == "exited 0" and took < 10, "%s, %.1f s %s" % (code, took, p.stderr.decode().strip()[-200:]))
+    sh("docker", "rm", "-f", run, check=False)
 
     # The code that replaces and removes, on a JuiceFS mount of its own.
     p = sh("docker", "run", "--rm", "--name", run, "--cap-add", "SYS_ADMIN", "--device", "/dev/fuse", "--security-opt", "apparmor:unconfined", "--entrypoint", "sh",
