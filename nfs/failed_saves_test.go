@@ -328,7 +328,15 @@ func TestSetAsideNameWhileTheServerIsAway(t *testing.T) {
 		t.Fatal(err)
 	}
 	simulateNFSCreateThenWrite(t, jfs, "new.mov", []byte("only here"), 64<<10)
+	// A teammate made the same new name before this Mac could upload.
+	simulateNFSCreateThenWrite(t, jfs, "mates.mov", []byte("mine"), 64<<10)
+	if err := jfs.handler.store.Insert(metadata.MakeEntry("mates.mov", false, 8, time.Now(), 4711)); err != nil {
+		t.Fatal(err)
+	}
 	next, spool2, d2 := relaunch(t, jfs, spool, root)
+	if next.handler.store.LookupByPath("mates.mov") == nil {
+		t.Fatal("a teammate's file left the folder")
+	}
 	if next.handler.store.LookupByPath("new.mov") != nil {
 		t.Fatal("the folder shows a file that is not on the server")
 	}
@@ -346,7 +354,7 @@ func TestSetAsideNameWhileTheServerIsAway(t *testing.T) {
 	} else {
 		_ = f.Close()
 	}
-	if saves, err := spool2.FailedSaves(); err != nil || len(saves) != 2 {
+	if saves, err := spool2.FailedSaves(); err != nil || len(saves) != 3 {
 		t.Fatalf("%+v %v", saves, err)
 	}
 	if e, ok := spool2.LookupActive("new.mov"); !ok || e.WrittenEnd() != 5 {

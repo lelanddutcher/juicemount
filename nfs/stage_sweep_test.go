@@ -50,6 +50,10 @@ func TestSweepWaitsForTheVolume(t *testing.T) {
 	if !exists(stage) || d.sweep.done.Load() {
 		t.Fatal("swept a folder that is not the volume")
 	}
+	// The volume can go away between the dispatcher's look and the sweep.
+	if n, done, err := d.sweepDrainStages(time.Now()); n != 0 || done || err != nil {
+		t.Fatalf("a sweep without the volume: removed %d, done %v, %v", n, done, err)
+	}
 	pin.ResetFUSEIdentityForTest() // the volume is there
 	if !pollUntil(t, 10*time.Second, func() bool { return !exists(stage) && d.sweep.done.Load() }) {
 		t.Fatal("the stage stays on the server")
