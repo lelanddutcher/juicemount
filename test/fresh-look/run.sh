@@ -85,6 +85,7 @@ TO="$NAME-redis:6379" URL_A=redis://127.0.0.1:6380/1 URL_B="$META" MOUNT_A="$MET
 if [ -n "${FL_LEASES:-}" ]; then
   DIR=lab/project JM5=(--replacement-recovery) TO=127.0.0.1:6390
   (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -o "$WORK/bin/jm-respproxy" ./cmd/jm-respproxy)
+  # shellcheck disable=SC2016
   client sh -c 'umask 077; mkdir -p /var/jm/p; cd /var/jm/p
     h() { echo "$1" | /bin2/jm-respproxy hash; }
     printf "{\"principals\":[{\"name\":\"admin\",\"kind\":\"admin\",\"argon2id\":\"%s\"},{\"name\":\"mac-a\",\"kind\":\"mac\",\"host\":\"a\",\"argon2id\":\"%s\"},{\"name\":\"mac-b\",\"kind\":\"mac\",\"host\":\"b\",\"argon2id\":\"%s\"}]}" \
@@ -100,6 +101,7 @@ fi
 
 mount() { # mount NAME REDIS FLAG...
   local m="$1" meta="$2"; shift 2
+  # shellcheck disable=SC2016
   client sh -c 'm=$1; shift; mkdir -p /mnt/$m /var/jm/$m; exec juicefs mount -d "$@" >/dev/null' sh "$m" "$meta" "/mnt/$m" \
     --cache-dir "/var/jm/$m/cache" --cache-size 1024 --free-space-ratio 0.01 --no-usage-report "$@" || die "mount $m failed"
 }
