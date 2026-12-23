@@ -1677,7 +1677,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		// The Mac's own bytes keep their true mtime here too (#100 review b
 		// M1: a folder read can publish the Mac's own save first).
 		if !e.IsDir && e.span != nil {
-			e.span.own = rc.store.ownBytes(e.Inode, e.Size, e.Mtime)
+			e.span.own = rc.store.ownBytes(e.Inode, e.Size, e.Mtime, e.span.sig)
 			e.span.from, e.span.fenced = from[e.Path], true
 		}
 	}

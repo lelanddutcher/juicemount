@@ -21,7 +21,7 @@ func nsecSQL(t time.Time, exact bool) any {
 // another client's late commit (own_marks.go), and a teammate's change never
 // shows the date that the row had before (mtime_span.go).
 func (s *Store) noteOwnDate(old *Entry, inode uint64, size int64, date time.Time) {
-	s.own.noteContent(inode, size, date, date)
+	s.own.noteDone(inode, size, date)
 	if old.Inode == inode {
 		s.attrObs.noteAsIs(inode, old.NFSMtime().UnixNano())
 	}

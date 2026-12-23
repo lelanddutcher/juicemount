@@ -99,8 +99,9 @@ func TestRenameAfterAFolderReconcileKeepsTheDate(t *testing.T) {
 	})
 }
 
-// The feed brings our own upload back with other slices and change times. It
-// must not take them for a teammate's late commit, which would move the date.
+// The feed brings our own upload back with slices and change times that it does
+// not know. It must not take them for a teammate's late commit, which would move
+// the date. Other slices under that date are a teammate's.
 func TestOwnUploadComesBackWithItsDate(t *testing.T) {
 	l := newSpanLab(t)
 	l.push()
@@ -124,8 +125,8 @@ func TestOwnUploadComesBackWithItsDate(t *testing.T) {
 	if err := sp.CleanupDrainCompletion(item, done[0], func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	for i := int64(2); i < 4; i++ { // the upload's commits
-		l.set(date, date.Add(time.Duration(i)*time.Second), 9000, i)
+	for i := int64(2); i < 4; i++ { // the upload, a chmod after it
+		l.set(date, date.Add(time.Duration(i)*time.Second), 9000, 2)
 		l.push()
 		if e := l.store.LookupByInode(42); e == nil || e.Size != 9000 {
 			t.Fatalf("the feed does not see the uploaded file: %+v", e)
@@ -134,6 +135,34 @@ func TestOwnUploadComesBackWithItsDate(t *testing.T) {
 			t.Fatalf("our own upload came back %v later", got.Sub(date))
 		}
 	}
+	l.set(date, date.Add(4*time.Second), 9000, 3)
+	l.push()
+	if got := l.reported(); !got.After(date) {
+		t.Error("a teammate's change under our date did not move it")
+	}
+}
+
+// The mark of a chosen date takes the slices of the first event under it.
+func TestOwnMarkOfAChosenDate(t *testing.T) {
+	var o ownMarks
+	date, ours, theirs := time.Unix(1700000000, 5), sliceSig{1, 1}, sliceSig{2, 2}
+	see := func(step string, sig sliceSig, want bool) {
+		t.Helper()
+		if got := o.exact(7, 100, date, sig); got != want {
+			t.Errorf("%s: our own change = %v, want %v", step, got, want)
+		}
+	}
+	o.noteContent(7, 100, date, date)
+	see("slices not read", unknownSig, true)
+	see("our change", ours, true)
+	see("a teammate's", theirs, false)
+	o.noteDone(7, 100, date) // the call that set the date returns after its event
+	see("a teammate's, after our call returned", theirs, false)
+	see("ours again", ours, true)
+	o.noteContent(7, 100, date, date) // our next change gives other bytes the same date
+	see("our next change", theirs, true)
+	o.noteContent(7, 100, date.Add(-time.Second), date.Add(time.Second)) // our WRITE's interval
+	see("a part of our WRITE", ours, true)
 }
 
 // Nothing else may read a teammate's new file before a rename of it, so the
