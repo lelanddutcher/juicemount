@@ -124,6 +124,7 @@ func newEntry(h hourDir, leaf, val string) (Entry, bool) {
 
 func (e *Entry) fill(a *meta.Attr) {
 	e.Nlink = a.Nlink
+	e.linked = a.Parent == 0 // JuiceFS keeps the parents of such a file elsewhere
 	e.Deleted = time.Unix(a.Ctime, int64(a.Ctimensec))
 	e.mtime = time.Unix(a.Mtime, int64(a.Mtimensec))
 	e.atime = time.Unix(a.Atime, int64(a.Atimensec))
@@ -383,7 +384,7 @@ func (v *View) List(ctx context.Context, q Query) (*Page, error) {
 		if len(got) > q.Limit {
 			got = got[:q.Limit]
 			last := got[q.Limit-1]
-			page.Next = cursor{last.ID.Hour, last.Stamp(), []byte(last.ID.Leaf)}.String()
+			page.Next = cursor{last.ID.Hour, last.Deleted.UnixNano(), []byte(last.ID.Leaf)}.String()
 			break
 		}
 	}

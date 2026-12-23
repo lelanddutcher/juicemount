@@ -446,6 +446,38 @@ func TestRemoveOnlyWhatWasConfirmed(t *testing.T) {
 	}
 }
 
+func TestSeveralNamesOfOneFile(t *testing.T) {
+	w := newVol(t)
+	three := func() {
+		dir := w.dir("/data")
+		ino := w.file("/data/one", 5)
+		w.ok(w.m.Link(w.ctx, ino, dir, "two", nil), "link")
+		w.ok(w.m.Link(w.ctx, ino, dir, "three", nil), "link")
+		w.rm("/data/one")
+		w.rm("/data/two")
+		w.rm("/data/three")
+	}
+	three()
+	for _, r := range w.list(Query{}) { // one list, then one restore after the other
+		if _, err := w.v.Restore(bg, r.ID, r.Stamp()); err != nil {
+			t.Errorf("%s: %v", r.Name, err)
+		}
+	}
+	if _, a, _ := w.at("/data/two"); a.Nlink != 3 {
+		t.Errorf("%d names", a.Nlink)
+	}
+	w.rm("/data/one")
+	w.rm("/data/two")
+	w.rm("/data/three")
+	sel, err := w.v.Select(bg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := w.v.Remove(bg, sel.Marks); err != nil || r.Count != 3 || w.count() != 0 {
+		t.Errorf("%+v %v, %d left", r, err, w.count())
+	}
+}
+
 func (w *vol) used() int64 {
 	n, err := w.v.rdb.Get(bg, "usedSpace").Int64()
 	if err != nil {

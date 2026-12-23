@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -36,11 +38,30 @@ type Mover struct {
 	step func()
 }
 
+// withPassword puts the password in a URL that names a user without one.
+// JuiceFS does this itself; the reading half of the Mover needs it too.
+func withPassword(metaURL, password string) string {
+	u, err := url.Parse(metaURL)
+	if err != nil || password == "" {
+		return metaURL
+	}
+	name := ""
+	if u.User != nil {
+		if _, has := u.User.Password(); has {
+			return metaURL
+		}
+		name = u.User.Username()
+	}
+	u.User = url.UserPassword(name, password)
+	return u.String()
+}
+
 // OpenMover opens a JuiceFS client session at metaURL. The session is not
 // registered (like `juicefs restore`): it holds no files and no locks. It
 // loads the folder quotas, so what comes back is counted, and it never deletes
 // file data: that stays with the volume's own background client.
 func OpenMover(metaURL string) (*Mover, error) {
+	metaURL = withPassword(metaURL, os.Getenv("META_PASSWORD"))
 	v, err := OpenView(metaURL) // also checks the URL: NewClient exits on a bad one
 	if err != nil {
 		return nil, err

@@ -95,13 +95,21 @@ type Entry struct {
 	Nlink   uint32
 	Deleted time.Time
 	hourIno uint64
+	linked  bool // has or had several names
 	mtime   time.Time
 	atime   time.Time
 }
 
 // Stamp changes when the entry was restored and deleted again since it was
 // read: a caller that shows an entry sends it back to act on that same one.
-func (e *Entry) Stamp() int64 { return e.Deleted.UnixNano() }
+// It is 0, which means "not checked", for a file with several names (hard
+// links): they share one time, and work on one name moves it for the others.
+func (e *Entry) Stamp() int64 {
+	if e.linked {
+		return 0
+	}
+	return e.Deleted.UnixNano()
+}
 
 // States of the folder an entry was deleted from.
 const (

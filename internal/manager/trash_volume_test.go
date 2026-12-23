@@ -238,6 +238,35 @@ func TestTrashRestoreChecksTheProjectOut(t *testing.T) {
 	}
 }
 
+// The proxy asks for a login, and the Manager's own may not change the trash:
+// the helper must use the bg name and password.
+func TestTrashHelperLogsInAsBG(t *testing.T) {
+	f := newTrashFixture(t)
+	opts, _ := redisurl.Parse(f.url)
+	rdb := redis.NewClient(opts)
+	defer rdb.Close()
+	ctx := context.Background()
+	for _, u := range [][]any{{"jmt-manager", "on", ">m-secret", "~*", "&*", "+@read", "+@connection", "+info", "+config|get"}, {"jmt-bg", "on", ">b-secret", "~*", "&*", "+@all"}} {
+		if err := rdb.Do(ctx, append([]any{"ACL", "SETUSER"}, u...)...).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer rdb.Do(ctx, "ACL", "DELUSER", "jmt-manager", "jmt-bg")
+	t.Setenv("JM_META_PASSWORD", "m-secret")
+	t.Setenv("JM_META_BG_USER", "jmt-bg")
+	t.Setenv("JM_META_BG_PASSWORD", "b-secret")
+	f.mux = http.NewServeMux()
+	mgr := Register(f.mux, "", Config{MetaURL: strings.Replace(f.url, "redis://", "redis://jmt-manager@", 1), VolName: "trash", DestMount: "/jfs", SourceRoots: []string{t.TempDir()}})
+	defer mgr.StopAll()
+	f.deleted("a.mov")
+	f.do("POST", "/api/trash/restore", map[string]any{"id": f.list("")[0]["id"]}, 200)
+	t.Setenv("JM_META_BG_PASSWORD", "wrong")
+	f.deleted("b.mov")
+	if r := f.do("POST", "/api/trash/restore", map[string]any{"id": f.list("")[0]["id"]}, 502); strings.Contains(fmt.Sprint(r), "wrong") {
+		t.Errorf("the answer holds the password: %v", r)
+	}
+}
+
 func TestTrashHelperStops(t *testing.T) {
 	r := voltrash.Runner{Stall: 300 * time.Millisecond, Command: func() (string, []string, error) { return "sleep", []string{"60"}, nil }}
 	at := time.Now()
