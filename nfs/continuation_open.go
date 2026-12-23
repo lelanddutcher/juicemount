@@ -22,6 +22,9 @@ type continuationFS struct {
 
 func (h *JuiceMountHandler) continuationFS(inode uint64, e *metadata.Entry) billy.Filesystem {
 	base := &juiceFS{handler: h, file: inode}
+	if e != nil && e.IsDir {
+		base.file = 0 // the request names a file in the folder
+	}
 	if e == nil || e.IsDir || e.Inode != inode || e.Version.Revision <= 0 || e.Version.Incarnation == "" || e.Version.Path != e.Path {
 		return base
 	}

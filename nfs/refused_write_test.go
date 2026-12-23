@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,14 +19,16 @@ import (
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 )
 
-func writeCall(fh, body []byte) any {
+func writeCall(fh, body []byte) any { return writeCallAt(fh, 0, body) }
+
+func writeCallAt(fh []byte, off uint64, body []byte) any {
 	return &struct {
 		rpc.Header
 		FH            []byte
 		Offset        uint64
 		Count, Stable uint32
 		Data          []byte
-	}{hdr(nfsc.NFSProc3Write), fh, 0, uint32(len(body)), 0, body}
+	}{hdr(nfsc.NFSProc3Write), fh, off, uint32(len(body)), 0, body}
 }
 
 func (c *macClient) write(fh, body []byte) uint32 {
@@ -97,8 +100,10 @@ func (a *timeoutApp) volume(name string) []byte {
 }
 
 // writeOnce is write without a resend.
-func (c *macClient) writeOnce(fh, body []byte) uint32 {
-	r, err := c.v.Call(writeCall(fh, body))
+func (c *macClient) writeOnce(fh, body []byte) uint32 { return c.writeOnceAt(fh, 0, body) }
+
+func (c *macClient) writeOnceAt(fh []byte, off uint64, body []byte) uint32 {
+	r, err := c.v.Call(writeCallAt(fh, off, body))
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -155,7 +160,9 @@ func TestWriteOutlivesAChangedRow(t *testing.T) {
 func (a *timeoutApp) finish() int {
 	a.t.Helper()
 	for _, e := range a.spool.index.Snapshot() {
-		e.awaitWrite(time.Time{})
+		e.awaited.mu.Lock()
+		e.awaited.list, e.awaited.more = nil, time.Time{}
+		e.awaited.mu.Unlock()
 		e.finalizeIfIdle(0)
 	}
 	return a.uploaded(40 * time.Second)
@@ -396,6 +403,12 @@ func TestRefusedWriteEnds(t *testing.T) {
 		}
 		return all
 	}
+	turns := func(n int) (all []tries) {
+		for range n {
+			all = append(all, tries{30 * sec, "refused"}, tries{30 * sec, "waited"})
+		}
+		return append(all, tries{0, "refused"})
+	}
 	for _, tc := range []struct {
 		name  string
 		tries []tries
@@ -407,8 +420,13 @@ func TestRefusedWriteEnds(t *testing.T) {
 		{"many WRITEs of one file at once", run("refused", 0, 500), false},
 		{"an hour between two refusals", run("refused", time.Hour, 5), false},
 		{"an hour after a long run", join(run("refused", 30*sec, 5), run("refused", time.Hour, 1), run("refused", 30*sec, 2)), false},
-		{"the upload of the file had its name in between", join(run("refused", 0, 1), run("waited", 30*sec, 20), run("refused", 30*sec, 1)), false},
+		{"the upload of the file had its name in between", join(run("refused", 0, 1), run("waited", 30*sec, 18), run("refused", 30*sec, 1)), false},
+		{"the upload had it until more than 10 minutes after the first refusal", join(run("refused", 0, 1), run("waited", 30*sec, 20), run("refused", 30*sec, 1)), true},
 		{"refused, waited, and so on", join(run("refused", 30*sec, 3), run("waited", 30*sec, 1), run("refused", 30*sec, 3)), false},
+		{"refused, waited, and so on for 10 minutes", turns(10), false},
+		{"refused, waited, and so on for longer", turns(11), true},
+		{"a first refusal an hour after a wait", join(run("refused", 0, 1), run("waited", 30*sec, 1), run("refused", time.Hour, 1)), false},
+		{"a wait an hour after a refusal", join(run("refused", 0, 1), run("waited", time.Hour, 1), run("refused", 30*sec, 1)), false},
 		{"waits do not start it again", join(run("refused", 30*sec, 4), run("waited", 30*sec, 1), run("refused", 30*sec, 3)), true},
 		{"a WRITE worked in between", join(run("refused", 30*sec, 4), run("worked", 0, 1), run("refused", 30*sec, 4)), false},
 	} {
@@ -515,7 +533,8 @@ func TestLimitOfRefusedWrites(t *testing.T) {
 }
 
 // The Mac waits up to 30 s before it sends the WRITE again. The empty file is
-// not finished then, and must not be uploaded.
+// not finished then, and must not be uploaded. A WRITE that never comes must not
+// keep the file here.
 func TestFileIsNotUploadedWhileItsWriteIsAwaited(t *testing.T) {
 	a, c := startQuietApp(t)
 	if !c.save("/x", nil) {
@@ -525,31 +544,283 @@ func TestFileIsNotUploadedWhileItsWriteIsAwaited(t *testing.T) {
 	if st := a.refuseOnce(c, fh, []byte("body"), true); st != stJukebox {
 		t.Fatal(st)
 	}
-	save, ok := a.spool.LookupActive("x")
-	if !ok {
-		t.Fatal("the save is gone")
-	}
-	save.lastWrite.Store(time.Now().Add(-40 * time.Second).UnixNano())
+	save := a.idleSave("x")
 	if save.finalizeIfIdle(30 * time.Second) {
 		t.Error("the file was finished while its WRITE was awaited")
 	}
-	save.awaitWrite(time.Now())
+	if len(save.awaited.list) != 1 {
+		t.Fatalf("%d WRITEs are awaited, want 1", len(save.awaited.list))
+	}
+	if held := time.Until(save.awaited.list[0].until); held < 35*time.Second || held > 45*time.Second {
+		t.Errorf("the file is held for %v, want more than the 30 s of macOS and at most 45 s", held)
+	}
+	save.awaited.list[0].until = time.Now()
 	if !save.finalizeIfIdle(30 * time.Second) {
 		t.Error("the file is never finished")
 	}
 }
 
+// idleSave returns the save at name, as if its last WRITE was 40 s ago.
+func (a *timeoutApp) idleSave(name string) *SpoolEntry {
+	a.t.Helper()
+	save, ok := a.spool.LookupActive(name)
+	if !ok {
+		a.t.Fatal("the save is gone")
+	}
+	save.lastWrite.Store(time.Now().Add(-40 * time.Second).UnixNano())
+	return save
+}
+
+// When each refused WRITE has arrived, the save has no reason to wait any more.
+// A COMMIT says nothing: the Mac can send it while another WRITE still waits.
+func TestFileIsUploadedWhenItsRefusedWritesArrived(t *testing.T) {
+	a, c := startQuietApp(t)
+	if !c.save("/x", nil) {
+		t.Fatal(c.log)
+	}
+	body := patternedPayload(30<<10, 4)
+	_, fh := c.lookup("/x")
+	own := a.request(fh).file
+	const part = 10 << 10
+	for n := range uint64(3) {
+		at := body[n*part : (n+1)*part]
+		if st := a.heldWrite("x", func() uint32 { return c.writeOnceAt(fh, n*part, at) }, func() { a.feedRow("x", 4711) }); st != stJukebox {
+			t.Fatalf("WRITE %d: %d, want try later", n, st)
+		}
+		a.feedRow("x", own) // the handle leads to its save again
+	}
+	arrives := func(what string, from, to int, done bool) {
+		t.Helper()
+		if st := c.writeOnceAt(fh, uint64(from), body[from:to]); st != stOK {
+			t.Fatalf("%s: %d", what, st)
+		}
+		if st, _ := c.call("COMMIT", &struct {
+			rpc.Header
+			FH     []byte
+			Offset uint64
+			Count  uint32
+		}{hdr(nfsc.NFSProc3Commit), fh, 0, 0}); st != stOK {
+			t.Fatalf("COMMIT after %s: %d", what, st)
+		}
+		if got := a.idleSave("x").finalizeIfIdle(30 * time.Second); got != done {
+			t.Errorf("after %s the file is finished: %v, want %v", what, got, done)
+		}
+	}
+	arrives("the third WRITE", 2*part, 3*part, false)
+	arrives("half of the first WRITE", 0, part/2, false)
+	arrives("the rest of the first and half of the second", part/2, part+part/2, false)
+	arrives("the rest", part+part/2, 2*part, true)
+	if n := a.uploaded(40 * time.Second); n != 0 || !bytes.Equal(a.volume("x"), body) {
+		t.Errorf("%d uploads are stuck, or the volume does not hold the save", n)
+	}
+}
+
+func TestAwaitedWritesOfASave(t *testing.T) {
+	const ours, other = 7, 8
+	soon := time.Now().Add(time.Hour)
+	at := func(off, end int64) *byteRange { return &byteRange{off, end} }
+	for _, tc := range []struct {
+		name  string
+		do    func(e *SpoolEntry)
+		holds bool
+	}{
+		{"nothing was refused", func(e *SpoolEntry) { e.writeArrived(ours, at(0, 9)) }, false},
+		{"refused twice, arrived once", func(e *SpoolEntry) { e.awaitWrite(ours, at(0, 9), soon); e.writeArrived(ours, at(0, 9)) }, false},
+		{"a larger WRITE has all of it", func(e *SpoolEntry) { e.writeArrived(ours, at(0, 20)) }, false},
+		{"the middle arrived", func(e *SpoolEntry) { e.writeArrived(ours, at(3, 6)) }, true},
+		{"the middle and both ends", func(e *SpoolEntry) {
+			e.writeArrived(ours, at(3, 6))
+			e.writeArrived(ours, at(6, 9))
+			e.writeArrived(ours, at(0, 3))
+		}, false},
+		{"other bytes", func(e *SpoolEntry) { e.writeArrived(ours, at(9, 20)) }, true},
+		{"the same bytes through another handle", func(e *SpoolEntry) { e.writeArrived(other, at(0, 9)) }, true},
+		{"a truncate", func(e *SpoolEntry) { e.writeArrived(ours, nil) }, true},
+		{"a refused truncate", func(e *SpoolEntry) { e.awaitWrite(ours, nil, soon); e.writeArrived(ours, at(0, 9)) }, true},
+		{"a refused truncate that arrived", func(e *SpoolEntry) {
+			e.awaitWrite(ours, nil, soon)
+			e.writeArrived(ours, at(0, 9))
+			e.writeArrived(ours, nil)
+		}, false},
+		{"one that never came, long ago", func(e *SpoolEntry) {
+			e.awaited.list[0].until = time.Now().Add(-time.Second)
+			e.awaitWrite(ours, at(20, 30), soon)
+			e.writeArrived(ours, at(20, 30))
+		}, false},
+		{"more than the list holds", func(e *SpoolEntry) {
+			for n := range int64(2 * maxAwaitedWrites) {
+				e.awaitWrite(ours, at(10*n, 10*n+9), soon)
+			}
+			if len(e.awaited.list) > maxAwaitedWrites {
+				t.Errorf("%d WRITEs are listed, want %d", len(e.awaited.list), maxAwaitedWrites)
+			}
+			e.writeArrived(ours, at(0, 20*maxAwaitedWrites))
+		}, true},
+		{"a full list, and a WRITE that would split one", func(e *SpoolEntry) {
+			for n := range int64(maxAwaitedWrites) {
+				e.awaitWrite(ours, at(10*n, 10*n+9), soon)
+			}
+			e.awaited.more = time.Time{}
+			e.writeArrived(ours, at(3, 6))
+			if len(e.awaited.list) > maxAwaitedWrites {
+				t.Errorf("%d WRITEs are listed, want %d", len(e.awaited.list), maxAwaitedWrites)
+			}
+			e.writeArrived(ours, at(0, 20*maxAwaitedWrites))
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &SpoolEntry{}
+			e.awaitWrite(ours, at(0, 9), soon)
+			if !e.awaitsWrite() {
+				t.Fatal("a refused WRITE does not hold the save")
+			}
+			tc.do(e)
+			if tc.name == "nothing was refused" {
+				e = &SpoolEntry{}
+				tc.do(e)
+			}
+			if got := e.awaitsWrite(); got != tc.holds {
+				t.Errorf("the save is held: %v, want %v", got, tc.holds)
+			}
+		})
+	}
+}
+
+// SETATTR with a size goes through the same record.
+func TestTruncateThatArrivedReleasesTheSave(t *testing.T) {
+	a, c := startQuietApp(t)
+	if !c.save("/x", []byte("body")) {
+		t.Fatal(c.log)
+	}
+	_, fh := c.lookup("/x")
+	jfs := a.request(fh)
+	save := a.idleSave("x")
+	save.awaitWrite(jfs.file, jfs.write, time.Now().Add(time.Hour))
+	f, err := jfs.OpenFile("x", os.O_WRONLY|os.O_EXCL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !save.awaitsWrite() {
+		t.Error("the open alone released the save")
+	}
+	if err := errors.Join(f.Truncate(2), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if save.awaitsWrite() {
+		t.Error("the truncate worked, and the save is still held")
+	}
+}
+
+// A request by name comes through the handle of the folder, and that is not the
+// file. In the record of refused WRITEs, the folder's number made each later
+// request by name in the folder an error.
+func TestFolderIsNotTheFileOfARequest(t *testing.T) {
+	a, c := startQuietApp(t)
+	h := a.srv.Handler()
+	if _, err := c.v.Mkdir("/d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := c.lookup("/d"); st != stOK {
+		t.Fatal(st)
+	}
+	a.onVolume(c, "/d/x", []byte("ours"))
+	folder := a.request(c.dir("/d/x"))
+	// The number that a new folder had before the volume gave it one: only the
+	// name is known for it.
+	const local = 1<<63 | 99
+	h.store.RecordSyntheticHandle(local, "d")
+	if by := a.request(h.export.handle(local)); by.file != 0 {
+		t.Errorf("the folder's first handle carries %x as the file", by.file)
+	}
+	for range cap(nfsLstatGate) { // the volume does not answer
+		nfsLstatGate <- struct{}{}
+	}
+	err := folder.sendAgain("d/x", metadata.ErrMirrorConflict)
+	for range cap(nfsLstatGate) {
+		<-nfsLstatGate
+	}
+	if folder.file != 0 || errors.Is(err, errFUSETimeout) || !errors.Is(err, metadata.ErrMirrorConflict) {
+		t.Errorf("a refused open by name in a folder (its number: %x): %v, want the error as before", folder.file, err)
+	}
+	if n := len(h.refusedWrites.files); n != 0 {
+		t.Errorf("%d handles are in the record, want none", n)
+	}
+	f, err := a.request(c.dir("/d/x")).OpenFile("d/x", os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatalf("the next open by name: %v", err)
+	}
+	_ = f.Close()
+}
+
+// "Try later" is for a changed row only, and only while the name holds the file.
+func TestOnlyAChangedRowIsSentAgain(t *testing.T) {
+	a, c := startQuietApp(t)
+	h := a.srv.Handler()
+	fh := a.onVolume(c, "/x", []byte("ours"))
+	jfs := a.request(fh)
+	for _, other := range []error{os.ErrPermission, syscall.EIO, ErrSpoolFull} {
+		if err := jfs.sendAgain("x", other); err != other {
+			t.Errorf("%v became %v", other, err)
+		}
+	}
+	if h.refusedWrites.known(jfs.file) {
+		t.Error("another error is in the record of refused WRITEs")
+	}
+	if err := jfs.sendAgain("x", metadata.ErrMirrorConflict); !errors.Is(err, errFUSETimeout) {
+		t.Errorf("a changed row: %v, want try later", err)
+	}
+	if err := os.Remove(filepath.Join(a.dir, "nas/x")); err != nil { // another client deletes it
+		t.Fatal(err)
+	}
+	if same, known := jfs.holdsFile("x", 0); same || !known {
+		t.Errorf("the volume has no such file: same %v, known %v", same, known)
+	}
+	if err := jfs.sendAgain("x", metadata.ErrMirrorConflict); err != metadata.ErrMirrorConflict {
+		t.Errorf("a changed row of a deleted file: %v, want the error", err)
+	}
+}
+
+// The upload of an older save must not give its file to the save that took its
+// place at the name.
+func TestUploadIsNotedForItsOwnSaveOnly(t *testing.T) {
+	const older, newer = 1<<63 | 1, 1<<63 | 2
+	for _, replaced := range []bool{false, true} {
+		f := newCompletionCustodyFixture(t)
+		item := metadata.DrainCommitItem{SpoolID: f.row.ID, NFSPath: f.row.NFSPath, SpoolFile: f.row.SpoolFile, Size: f.row.Size, Mtime: time.Now()}
+		result, err := f.store.DrainComplete(item)
+		if err != nil || !result.Done {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		save := &SpoolEntry{id: f.row.ID, nfsPath: f.row.NFSPath}
+		save.SetInode(older)
+		if replaced {
+			save = &SpoolEntry{id: f.row.ID + 1, nfsPath: f.row.NFSPath}
+			save.SetInode(newer)
+		}
+		f.spool.index.Insert(f.row.NFSPath, save)
+		result.BackingIdentity = "51:100"
+		if err := f.spool.CompleteAcknowledgedDrain(item, result); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.spool.uploads.same(save.Inode(), 100); got == replaced {
+			t.Errorf("replaced %v: the save at the name is known as the uploaded file: %v", replaced, got)
+		}
+	}
+}
+
 func TestUploadedInodesFollowTheFile(t *testing.T) {
-	const local, other = 1<<63 | 1, 1<<63 | 2
+	const local, other, third = 1<<63 | 1, 1<<63 | 2, 1<<63 | 3
 	u := &uploadedInodes{}
 	u.noteUpload(local, "51:100")
 	u.noteUpload(100, "51:200") // the next save through the same handle
 	u.adopt(local, 300)         // known already
 	u.adopt(other, 300)
+	u.note(third, 400)
+	u.note(third, 500) // through the first handle; a LOOKUP in between gave 400
 	for _, tc := range []struct {
 		inode, node uint64
 		want        bool
-	}{{local, 200, true}, {local, 300, false}, {other, 300, true}, {other, 200, false}, {200, 200, true}} {
+	}{{local, 200, true}, {local, 300, false}, {other, 300, true}, {other, 200, false}, {200, 200, true}, {third, 500, true}, {400, 500, true}} {
 		if got := u.same(tc.inode, tc.node); got != tc.want {
 			t.Errorf("%x is %d: %v, want %v", tc.inode, tc.node, got, tc.want)
 		}
@@ -619,8 +890,8 @@ func TestOnlyRefusalsRunTheClock(t *testing.T) {
 		}
 		h.refusedWrites.mu.Lock()
 		defer h.refusedWrites.mu.Unlock()
-		if f := h.refusedWrites.files[jfs.file]; !f.last.IsZero() || f.spent != wantSpent {
-			t.Errorf("%s: the clock runs since %v and shows %v, want it stopped at %v", what, f.last, f.spent, wantSpent)
+		if f := h.refusedWrites.files[jfs.file]; !f.first.IsZero() && !f.wait || f.spent != wantSpent {
+			t.Errorf("%s: the clock runs since %v and shows %v, want it stopped at %v", what, f.seen, f.spent, wantSpent)
 		}
 	}
 	busy := func(do func() error) error { // another operation has the name
@@ -685,6 +956,19 @@ func TestOnlyRefusalsRunTheClock(t *testing.T) {
 	clock(fh, "a turn that does not come", throughGate, errFUSETimeout, 30*time.Second)
 	free()
 	clock(fh, "a write to a save that waits", throughGate, nil, 0)
+
+	a.drainer.Stop(10 * time.Second) // the upload of y takes long
+	clock(fh, "a save that was finished meanwhile", func(*juiceFS) error {
+		fs, _, err := h.FromHandle(fh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !a.idleSave("y").finalizeIfIdle(0) {
+			t.Fatal("y was not finished")
+		}
+		_, err = fs.OpenFile("y", os.O_RDWR, 0)
+		return err
+	}, ErrSpoolBusy, 30*time.Second)
 }
 
 // A sidecar's WRITE can start a new save from the cached body, without a look at
@@ -736,6 +1020,17 @@ func TestRepeatedTruncateOfflineReachesOnlyItsOwnFile(t *testing.T) {
 	}
 	if same, known := jfs.holdsFile("x", 0); !same || !known {
 		t.Errorf("offline, before the replace: same %v, known %v", same, known)
+	}
+	row := *a.store.LookupByPath("x")
+	if err := a.store.Delete("x"); err != nil {
+		t.Error(err)
+	}
+	if same, known := jfs.holdsFile("x", 0); same || !known {
+		t.Errorf("offline, and nothing is known at the name: same %v, known %v", same, known)
+	}
+	row.Version = metadata.MirrorToken{}
+	if err := a.store.Insert(&row); err != nil {
+		t.Error(err)
 	}
 	for range cap(nfsLstatGate) {
 		<-nfsLstatGate

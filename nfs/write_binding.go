@@ -337,7 +337,11 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 func (f *writeFile) request() *juiceFS { return &juiceFS{handler: f.handler, file: f.file} }
 
 func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err error) {
-	defer func() { f.request().noteWait(err) }()
+	req := f.request()
+	if positioned && off >= 0 {
+		req.AnnounceWrite(uint64(off), uint32(len(p)))
+	}
+	defer func() { req.noteWait(err) }()
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
 		return 0, errFUSETimeout
@@ -347,7 +351,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	defer unlock()
 	expected, err := f.validateBinding()
 	if err != nil {
-		return 0, f.request().sendAgain(f.name, err)
+		return 0, req.sendAgain(f.name, err)
 	}
 	releaseData, ok := acquireFUSEData()
 	if !ok {
@@ -380,7 +384,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 		WriteOffset: off, WriteLength: int64(len(p)),
 	})
 	if err != nil {
-		return 0, f.request().sendAgain(f.name, err) // no byte is written yet
+		return 0, req.sendAgain(f.name, err) // no byte is written yet
 	}
 	op.blockReads()
 	op.poison = true

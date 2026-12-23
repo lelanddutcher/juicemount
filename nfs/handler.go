@@ -2587,6 +2587,9 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 		// (no Redis shadow); this is their recovery path.
 		if inode&(1<<63) != 0 {
 			if p, ok := h.store.SyntheticHandlePath(inode); ok {
+				if e := h.store.LookupByPath(p); e != nil && e.IsDir {
+					inode = 0
+				}
 				return &juiceFS{handler: h, file: inode}, splitPath(p), nil
 			}
 		}
@@ -2842,8 +2845,11 @@ func splitPath(p string) []string {
 type juiceFS struct {
 	handler *JuiceMountHandler
 	// file is the inode of the handle this value serves, 0 for a request by
-	// name. A write that is sent again must reach that file (refused_write.go).
+	// name through a folder's handle. A write that is sent again must reach
+	// that file (refused_write.go).
 	file uint64
+	// write is what the request writes, nil when it is not a WRITE.
+	write *byteRange
 	// retryPrincipal is the RPC credential of the request this value serves
 	// (defense in depth only); see SetMutationPrincipal.
 	retryPrincipal string
@@ -4207,6 +4213,9 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			f, err := jfs.openFileExpected(filename, openFlags, perm, cohort)
 			if err != nil {
 				return nil, err
+			}
+			if save, ok := f.(*spoolWriteFile); ok {
+				save.file = jfs.file
 			}
 			if wf, ok := f.(*writeFile); ok {
 				wf.file = jfs.file

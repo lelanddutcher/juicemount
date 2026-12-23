@@ -3,7 +3,9 @@ package nfs
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,11 +37,17 @@ import (
 const (
 	// refusedWriteLimit ends the refusals of one file, so that no save hangs.
 	refusedWriteLimit = 2 * time.Minute
+	// refusedRunLimit ends a run of refusals after its first one, whatever lay
+	// between: a wait for another reason does not run refusedWriteLimit.
+	refusedRunLimit = 10 * time.Minute
 	// refusedWriteGap is past the longest wait of macOS before it sends a call
 	// again (30 s). A refusal after it is of another WRITE.
 	refusedWriteGap = 45 * time.Second
 	// maxRefusedFiles bounds the memory; the oldest goes first.
 	maxRefusedFiles = 4096
+	// maxAwaitedWrites bounds the list of one save. A refused WRITE that is not
+	// in it holds the save for refusedWriteGap.
+	maxAwaitedWrites = 1024
 )
 
 // refusedWrites remembers the handles whose WRITE was refused, by inode. A new
@@ -52,8 +60,10 @@ type refusedWrites struct {
 }
 
 type refusals struct {
-	last  time.Time     // of a run of refusals; zero: no run
+	first time.Time     // of a run of refusals; zero: no run
+	seen  time.Time     // the last answer of this run, a refusal or another wait
 	spent time.Duration // in this run, without waits that had another reason
+	wait  bool          // the last answer had another reason
 }
 
 func (r *refusedWrites) clock() time.Time {
@@ -80,15 +90,13 @@ func (r *refusedWrites) again(file uint64) bool {
 		r.files[file] = f
 		r.order = append(r.order, file)
 	}
-	if gap := now.Sub(f.last); f.last.IsZero() {
-		// The time since the refusal before is not known to be a refusal's.
-	} else if gap > refusedWriteGap {
-		f.spent = 0
-	} else {
+	if gap := now.Sub(f.seen); f.first.IsZero() || gap > refusedWriteGap {
+		*f = refusals{first: now}
+	} else if !f.wait { // else the time since is not known to be a refusal's
 		f.spent += gap
 	}
-	f.last = now
-	return f.spent <= refusedWriteLimit
+	f.seen, f.wait = now, false
+	return f.spent <= refusedWriteLimit && now.Sub(f.first) <= refusedRunLimit
 }
 
 // waited notes that a WRITE of file was sent away for another reason, for
@@ -96,8 +104,12 @@ func (r *refusedWrites) again(file uint64) bool {
 func (r *refusedWrites) waited(file uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if f := r.files[file]; f != nil {
-		f.last = time.Time{}
+	if f := r.files[file]; f != nil && !f.first.IsZero() {
+		if now := r.clock(); now.Sub(f.seen) > refusedWriteGap {
+			*f = refusals{} // the refused WRITE is long gone
+		} else {
+			f.seen, f.wait = now, true
+		}
 	}
 }
 
@@ -137,15 +149,97 @@ func (jfs *juiceFS) sendAgain(name string, err error) error {
 	}
 	if !h.refusedWrites.again(jfs.file) {
 		jmlog.Warn("a write was refused for too long; the application gets an error, and the file keeps what it has",
-			"path", name, "limit", refusedWriteLimit.String(), "error", err.Error())
+			"path", name, "limit", refusedWriteLimit.String(), "limit_with_waits", refusedRunLimit.String(), "error", err.Error())
 		return err
 	}
 	if spool := h.spool.Load(); spool != nil {
 		if save, ok := spool.LookupActive(name); ok {
-			save.awaitWrite(time.Now().Add(refusedWriteGap))
+			save.awaitWrite(jfs.file, jfs.write, time.Now().Add(refusedWriteGap))
 		}
 	}
 	return fmt.Errorf("%w: %w", errFUSETimeout, err)
+}
+
+// AnnounceWrite implements internal/nfs.WriteAnnouncer: the request is a WRITE
+// of these bytes.
+func (jfs *juiceFS) AnnounceWrite(offset uint64, count uint32) {
+	if offset <= math.MaxInt64-uint64(count) {
+		jfs.write = &byteRange{int64(offset), int64(offset) + int64(count)}
+	}
+}
+
+type byteRange struct{ off, end int64 }
+
+// awaitedWrite is a refused WRITE of a save that can still come: what is not
+// here yet of the bytes that it had. A truncate has no bytes (nil).
+type awaitedWrite struct {
+	file  uint64 // of its handle: another handle's WRITE is another one
+	bytes *byteRange
+	until time.Time // then the Mac does not send it again
+}
+
+// awaitedWrites keeps a save from its upload while the Mac waits up to 30 s
+// before it sends a refused WRITE again: the sweeper would upload a short file.
+type awaitedWrites struct {
+	mu   sync.Mutex
+	list []awaitedWrite
+	more time.Time // the end for those that had no room
+}
+
+func (e *SpoolEntry) awaitWrite(file uint64, bytes *byteRange, until time.Time) {
+	a := &e.awaited
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	a.list = slices.DeleteFunc(a.list, func(w awaitedWrite) bool {
+		same := w.file == file && (w.bytes == nil) == (bytes == nil) && (bytes == nil || *w.bytes == *bytes)
+		return same || now.After(w.until)
+	})
+	if len(a.list) >= maxAwaitedWrites {
+		a.more = until
+		return
+	}
+	a.list = append(a.list, awaitedWrite{file, bytes, until})
+}
+
+// writeArrived takes bytes off the refused WRITEs of the handle, also when the
+// Mac sends them in other pieces. bytes is nil for a truncate that worked.
+func (e *SpoolEntry) writeArrived(file uint64, bytes *byteRange) {
+	a := &e.awaited
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.list) == 0 {
+		return // nearly always
+	}
+	left := make([]awaitedWrite, 0, len(a.list))
+	for _, w := range a.list {
+		switch {
+		case w.file != file || (w.bytes == nil) != (bytes == nil):
+			left = append(left, w)
+		case bytes == nil:
+		case bytes.end <= w.bytes.off || bytes.off >= w.bytes.end:
+			left = append(left, w)
+		default:
+			if bytes.off > w.bytes.off {
+				left = append(left, awaitedWrite{file, &byteRange{w.bytes.off, bytes.off}, w.until})
+			}
+			if bytes.end < w.bytes.end {
+				left = append(left, awaitedWrite{file, &byteRange{bytes.end, w.bytes.end}, w.until})
+			}
+		}
+	}
+	if len(left) <= maxAwaitedWrites { // else the old list holds the save longer, not shorter
+		a.list = left
+	}
+}
+
+// awaitsWrite reports that a refused WRITE of the save can still come.
+func (e *SpoolEntry) awaitsWrite() bool {
+	a := &e.awaited
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	return now.Before(a.more) || slices.ContainsFunc(a.list, func(w awaitedWrite) bool { return now.Before(w.until) })
 }
 
 // checkResend refuses a WRITE through a handle that got "try later", if the name

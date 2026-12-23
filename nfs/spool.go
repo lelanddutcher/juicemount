@@ -2929,9 +2929,9 @@ type SpoolEntry struct {
 	// each writing-extending WriteAt.
 	lastWrite atomic.Int64
 
-	// awaited: until this time (Unix ns) a WRITE that was refused can still be
-	// sent again, so the file is not finished (awaitWrite).
-	awaited atomic.Int64
+	// awaited: refused WRITEs that can still be sent again. The file is not
+	// finished while there are any (refused_write.go).
+	awaited awaitedWrites
 
 	// lastJukeboxLogNs throttles the in-flight-hole JUKEBOX diagnostic log
 	// (spoolReadFile.ReadAt) to ~1 line per entry per 2s, so a genuine hold
@@ -3860,13 +3860,9 @@ func (e *SpoolEntry) MarkCommitted() {
 	e.mu.Unlock()
 }
 
-// awaitWrite keeps the entry open until t. The sweeper would upload a short
-// file while the Mac waits up to 30 s before it sends the refused WRITE again.
-func (e *SpoolEntry) awaitWrite(t time.Time) { e.awaited.Store(t.UnixNano()) }
-
 func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	e.mu.Lock()
-	if e.closed || e.refcount != 0 || time.Now().UnixNano() < e.awaited.Load() {
+	if e.closed || e.refcount != 0 || e.awaitsWrite() {
 		e.mu.Unlock()
 		return false
 	}
