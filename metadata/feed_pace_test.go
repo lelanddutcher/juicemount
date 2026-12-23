@@ -60,7 +60,13 @@ func TestUnsentEditSurvivesEveryRead(t *testing.T) {
 				l.wait("the catch-up", func() bool { return l.scans.Load() > before && l.state() == keyspaceEnabled })
 			}
 			l.sees("media/a.mov", 300)
-			time.Sleep(10 * unsentSaveLook)
+			time.Sleep(100 * time.Millisecond)
+			var reads atomic.Int32
+			l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) { reads.Add(1); return l.tree.readDir(d) }
+			time.Sleep(attrRetryBase + 500*time.Millisecond) // many looks, and time for a read
+			if n := reads.Load(); n != 0 {
+				t.Errorf("%d folder reads while the save waits", n)
+			}
 			if e := st.LookupByPath("media/edited.mov"); e == nil || e.Size != 5555 || e.Mtime.Unix() != 1700000101 {
 				t.Fatalf("the edit that is not sent yet: %+v", e)
 			}
@@ -100,6 +106,11 @@ func TestManyFoldersOnABusyVolumeConverge(t *testing.T) {
 				if err := l.rc.reconcileDir(20); err != nil {
 					t.Error(err)
 				}
+				l.rc.catchUp.mu.Lock()
+				defer l.rc.catchUp.mu.Unlock()
+				if l.rc.catchUp.wasted != 0 {
+					t.Error("a SCAN that brought 200 folders up to date was in vain")
+				}
 			})
 			for i := range folders {
 				if stubborn { // a row in the SCAN that no folder read brings
@@ -135,6 +146,25 @@ func TestManyFoldersOnABusyVolumeConverge(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// What was read for one gap says nothing about the next one.
+func TestSettledFoldersAreOfOneGap(t *testing.T) {
+	var s settledFolders
+	gap := scanBaselineToken{session: 1, debt: 1, backend: 1, publication: 1}
+	s.of(gap)[10] = struct{}{}
+	gap.publication, gap.events = 2, 2 // rows were written, events came: the same gap
+	if len(s.of(gap)) != 1 {
+		t.Error("forgotten within one gap")
+	}
+	for _, next := range []scanBaselineToken{
+		{session: 2, debt: 1, backend: 1}, {session: 1, debt: 2, backend: 1}, {session: 1, debt: 1, backend: 2},
+	} {
+		s.of(gap)[10] = struct{}{}
+		if len(s.of(next)) != 0 {
+			t.Errorf("kept over a gap: %+v", next)
+		}
 	}
 }
 

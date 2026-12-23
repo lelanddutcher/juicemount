@@ -653,6 +653,12 @@ func TestSettleByFoldersRefuses(t *testing.T) {
 	if err := l.rc.settleByFolders(token, many, map[string]struct{}{}); !errors.Is(err, errScanOutdated) {
 		t.Errorf("too many folders: %v", err)
 	}
+	// The read of the top folder removed them all: no server has them.
+	l.rc.unknownAncestorMu.Lock()
+	if n := len(l.rc.unknownAncestorSeen); n != 0 {
+		t.Errorf("%d folders read that were gone", n)
+	}
+	l.rc.unknownAncestorMu.Unlock()
 	// A batch of events is dropped right after the last folder was read (the
 	// cache's offer runs there).
 	l.tree.put(10, ".DS_Store", feedChild{inode: 77, size: 1})

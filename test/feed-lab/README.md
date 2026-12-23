@@ -22,13 +22,17 @@ folder and deletes a file. `OUT/table.md` has the seconds from "the link is
 whole again" until the list is right; "not seen" means not within `-limit`
 (180 s). `OUT/run/CAUSE` has the raw numbers and the client's log.
 
+After a cut the full read starts at a random moment, 0 to 10 s later on a near
+link and 0 to 60 s later on a far one, so that the Macs of a team do not start
+together. "One scan" below includes that wait.
+
 | Cause | Right when |
 | --- | --- |
 | `none`, `silent-5` | Nothing is lost: seen in seconds, no scan. |
 | `kill`, `reset-*`, `silent-*`, `forgotten`, `restart*` | Every change within one scan plus 10 s. |
 | `all-*` | The same, but a deletion only after the safety minute that follows an outage (about 70 s). |
 | `busy` | As `reset-5`, although a teammate saves files all the time. |
-| `flap`, `flap-far` | Never more than one scan at a time and one waiting; right after the last cut. |
+| `flap`, `flap-far` | No scan while the link breaks every 3 s; right one scan after the last cut. |
 | `looked*` | A deletion is seen although this Mac's mount still remembers the name. |
 | `burst` | More folders change at once than the feed follows one by one: all are seen. |
 | `quiet` | No scan and no more traffic than before. |
