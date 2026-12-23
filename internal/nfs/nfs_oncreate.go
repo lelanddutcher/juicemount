@@ -163,9 +163,6 @@ func onCreate(ctx context.Context, w *response, userHandle Handler) error {
 		if errors.Is(err, os.ErrExist) {
 			return &NFSStatusError{NFSStatusExist, err}
 		}
-		if errors.Is(err, syscall.EIO) {
-			return &NFSStatusError{NFSStatusIO, err} // not "permission denied"
-		}
 		return writeRefusalStatus(err, NFSStatusAccess)
 	}
 	if err := file.Close(); err != nil {
