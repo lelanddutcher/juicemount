@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -160,4 +161,68 @@ func waitPurgesForTest(t *testing.T, h *JuiceMountHandler) {
 		}
 	}
 	t.Fatal("the look at the server did not end")
+}
+
+// A discard takes what it listed. A save whose check ends meanwhile goes on, and
+// one that is held meanwhile for damage has a reason that the user did not see.
+func TestDiscardLeavesASaveThatChangedMeanwhile(t *testing.T) {
+	for _, damaged := range []bool{false, true} {
+		jfs, spool, _, _ := newSpoolWiredHandlerNoDrain(t)
+		body := patternedPayload(20<<10, 9)
+		for _, name := range []string{"earlier.mov", "take.mov"} {
+			simulateNFSCreateThenWrite(t, jfs, name, body, len(body))
+		}
+		if spool.pathShard("earlier.mov") == spool.pathShard("take.mov") {
+			t.Fatal("the test needs names of two shards")
+		}
+		spool.sweepOnce(0)
+		next, _ := startUnread(t, jfs, spool, errSpoolNotRead, "take.mov")
+		if _, err := jfs.handler.store.DB().Exec(`UPDATE spool_entries SET drain_state='failed', last_error='link down' WHERE nfs_path='earlier.mov'`); err != nil {
+			t.Fatal(err)
+		}
+		take, old := spoolRow(t, next, "take.mov"), spoolRow(t, next, "earlier.mov")
+		if damaged {
+			body = append([]byte("bit rot"), body[7:]...)
+			if err := os.WriteFile(take.SpoolFile, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// The discard has listed both rows and works on the first.
+		shard := next.pathShard("earlier.mov")
+		shard.Lock()
+		type result struct {
+			items []ClearFailedItem
+			n     int
+			err   error
+		}
+		done := make(chan result, 1)
+		go func() {
+			items, n, _, err := next.ClearFailed(true)
+			done <- result{items, n, err}
+		}()
+		time.Sleep(200 * time.Millisecond)
+		if runningGoroutines("(*SpoolStore).ClearFailed") != 1 {
+			t.Fatal("the discard does not wait at the first row")
+		}
+		if err := next.settleUnread(take.ID); err != nil {
+			t.Fatal(err)
+		}
+		shard.Unlock()
+		got := <-done
+		if got.err != nil || got.n != 1 || len(got.items) != 1 || got.items[0].Path != "earlier.mov" {
+			t.Fatalf("damaged=%v: discarded %+v", damaged, got)
+		}
+		if kept, err := os.ReadFile(take.SpoolFile); err != nil || !bytes.Equal(kept, body) {
+			t.Fatalf("damaged=%v: the discard removed a save that it did not list: %v", damaged, err)
+		}
+		if damaged {
+			requireHeld(t, next.Meta(), take.ID)
+		} else if r := spoolRow(t, next, "take.mov"); r.DrainState != metadata.DrainReady {
+			t.Fatalf("the checked save does not go on: %+v", r)
+		}
+		if _, err := os.Stat(old.SpoolFile); !os.IsNotExist(err) {
+			t.Fatalf("damaged=%v: the discarded file stays: %v", damaged, err)
+		}
+	}
 }

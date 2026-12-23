@@ -2964,30 +2964,35 @@ func (s *SpoolStore) ClearFailed(confirm bool) (items []ClearFailedItem, cleared
 		if why, _ := s.isUnread(r.ID); why != "" {
 			continue // it did not fail; it waits
 		}
-		items = append(items, ClearFailedItem{
+		item := ClearFailedItem{
 			Path:      r.NFSPath,
 			Size:      r.Size,
 			Attempts:  r.DrainAttempts,
 			LastError: r.LastError,
-		})
+		}
 		if !confirm {
+			items = append(items, item)
 			continue
 		}
 		shard := s.pathShard(r.NFSPath)
 		shard.Lock()
-		// Delete the un-drained local spool file first. A leaked file is a
-		// far better failure mode than a dangling DB row, so we proceed to
-		// delete the row even if the unlink fails (ENOENT is expected for
-		// quarantined/boot-scrubbed rows whose file already moved).
+		// The row goes first, and only as it was listed: a save that was checked
+		// or retried meanwhile is no longer discarded, and its file may be the
+		// only copy. A file that then stays is listed at the next start.
+		took, delErr := s.meta.DeleteFailed(r)
+		if delErr != nil || !took {
+			shard.Unlock()
+			if delErr != nil {
+				log.Printf("spool: clear-failed delete row %d (%s): %v", r.ID, r.NFSPath, delErr)
+				items = append(items, item)
+			}
+			continue
+		}
+		items = append(items, item)
 		if r.SpoolFile != "" {
 			if rmErr := os.Remove(r.SpoolFile); rmErr != nil && !os.IsNotExist(rmErr) {
 				log.Printf("spool: clear-failed remove file %d (%s): %v", r.ID, r.SpoolFile, rmErr)
 			}
-		}
-		if delErr := s.meta.Delete(r.ID); delErr != nil {
-			log.Printf("spool: clear-failed delete row %d (%s): %v", r.ID, r.NFSPath, delErr)
-			shard.Unlock()
-			continue
 		}
 		s.revokeConflictReadIf(r.NFSPath, r.ID)
 		s.clearReadFault(r.NFSPath, r.ID)
