@@ -147,6 +147,11 @@ func TestHandleOfADeletedFormerVersion(t *testing.T) {
 	}
 	gone()
 	v.leads("deleted while the save waits", v.number, "")
+	row := MakeEntry("clip.mov", false, 4096, time.Unix(1700000000, 0), formerInode)
+	if err := v.s.Insert(row); err != nil { // uploaded, and nobody said as which file
+		t.Fatal(err)
+	}
+	v.leads("deleted, after an upload without a number", v.number, "")
 	v.uploaded()
 	v.leads("deleted, after the upload", v.number, "")
 	v.row("clip.mov", uploadedInode)
