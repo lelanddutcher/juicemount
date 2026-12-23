@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
@@ -5675,6 +5676,14 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			return err
 		}
 	}
+	// An upload that could not end has left the file of the waiting save on the
+	// volume. It moves too, or its old name stays there for everyone.
+	var uploaded *uploadedAtName
+	if oldpath != newpath && !pendingSource && (oldEntry == nil || !oldEntry.IsDir) {
+		if uploaded, err = jfs.handler.uploadedAt(oldpath); err != nil {
+			return err // nothing has changed yet
+		}
+	}
 	migrated := 0
 	var source uint64 // see settleRename
 	if spool := jfs.handler.spool.Load(); spool != nil {
@@ -5745,8 +5754,21 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// known-nonexistent remote probe with another remote Lstat would preserve the
 	// very head-of-line delay this fast path removes.
 	skipFUSERename := false
+	move := jfs.handler.fsRename
 	if migrated > 0 && oldEntry != nil && !oldEntry.IsDir && oldEntry.LocalOnly && destEntry == nil {
-		skipFUSERename = true
+		skipFUSERename = uploaded == nil
+		if uploaded != nil {
+			// A file that the mirror does not list is another client's: it
+			// stays, and the save becomes a conflict copy beside it.
+			move = func(from, to string) error {
+				err := uploaded.d.nsRename(uploaded.rt, from, to, wire.RenameFlagNoReplace)
+				if errors.Is(err, os.ErrExist) {
+					jmlog.Warn("rename: another client's file has the new name; the uploaded file keeps its old one on the volume", "old", from, "new", to)
+					return nil
+				}
+				return err
+			}
+		}
 	}
 	// A pending folder is not on the volume: its rows are the rename.
 	if pendingSource && destEntry == nil {
@@ -5756,7 +5778,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// The rename's ctime change is this client's own, on every branch
 		// below (metadata/mtime_span.go; review N2 of #99).
 		jfs.handler.store.NoteOwnWrite(oldpath)
-		if err := jfs.handler.fsRename(oldpath, newpath); err != nil && !(migrated > 0 && os.IsNotExist(err)) {
+		if err := move(oldpath, newpath); err != nil && !(migrated > 0 && os.IsNotExist(err)) {
 			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0, &source)
 			if !landed {
 				if lookErr != nil && !os.IsNotExist(err) {
@@ -5781,6 +5803,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			// until the drainer installs a verified replacement atomically or
 			// publishes a conflict copy. Local reads remain owned by the spool
 			// shadow; recovery restores that authority before serving.
+		}
+		if uploaded != nil && migrated > 0 {
+			uploaded.moved(newpath)
 		}
 	}
 	op.mutated = true

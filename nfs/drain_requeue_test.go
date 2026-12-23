@@ -106,8 +106,8 @@ func TestSaveIntoARowWhoseUploadCouldNotEnd(t *testing.T) {
 				if copies, _ := filepath.Glob(filepath.Join(root, "*conflict*")); len(copies) != tc.conflicts {
 					t.Errorf("conflict copies: %q, want %d", copies, tc.conflicts)
 				}
-				// A claim with the file's times is of an upload from the start.
-				if !again && (last.Kind != metadata.SpoolBaseClaimed || last.MtimeNs != 0) {
+				// A claim of an upload from the start is of an unfinished one.
+				if !again && !last.Uploaded {
 					t.Errorf("the finished file was sent again: claim %+v", last)
 				}
 			})
