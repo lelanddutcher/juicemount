@@ -52,11 +52,19 @@ work="$(mktemp -d "${RUNNER_TEMP}/jm-ci-bash-5.3.XXXXXXXX")"
 chmod 700 "$work"
 archive="$work/bash-${version}.tar.gz"
 
-curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-  --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
-  --max-time 180 "https://ftp.gnu.org/gnu/bash/bash-${version}.tar.gz" \
-  --output "$archive"
-printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum --check --status
+# Two sources: one that is down must not make a run red. The checksum decides.
+fetched=''
+for source in https://ftp.gnu.org/gnu/bash https://mirrors.kernel.org/gnu/bash; do
+  if curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    --retry 2 --retry-all-errors --retry-delay 3 --connect-timeout 15 \
+    --max-time 120 "$source/bash-${version}.tar.gz" --output "$archive" &&
+    printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum --check --status; then
+    fetched="$source"
+    break
+  fi
+  printf 'no usable Bash %s from %s\n' "$version" "$source" >&2
+done
+[ -n "$fetched" ] || exit 1
 tar -xzf "$archive" -C "$work"
 rm -f "$archive"
 
