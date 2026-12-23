@@ -228,12 +228,17 @@ def kill(lab, kills=20):
     top, want = "/jfs/shared/kill", []
     live, cut = {}, 0
     rnd = random.Random(23)
+    # How long a pass takes here: the kills must come before its end.
+    want += lab.ask("mac1", "replace", top + "/first", 40, 5, 4)
+    t = time.time()
+    lab.run_pass()
+    took = time.time() - t
     for i in range(kills + 1):
         want += lab.ask("mac1", "replace", "%s/r%02d" % (top, i), 40, 5, 4)
         live = lab.ask("mac1", "state", top) if i == 0 else live
         with ThreadPoolExecutor(1) as pool:
             f = pool.submit(lab.api, "POST", "/api/history/run", None, 60)
-            time.sleep(rnd.uniform(0.02, 1.2))
+            time.sleep(rnd.uniform(0.02, 0.7 * took))
             if i < kills:
                 sh("docker", "kill", manager)
             else:  # Redis goes away in the last one
@@ -250,7 +255,7 @@ def kill(lab, kills=20):
     done = until(lambda: next((r for r in [lab.run_pass()] if r["report"] and not r["report"].get("failed") and r["report"]["moved"] + r["report"]["waiting"] == 0 and r["next_at"] and not r["warnings"] and "Another" not in str(r)), None), 180, 3)
     have = lab.ask("mac1", "everywhere", top)
     lost, twice = [h for h in want if not have.get(h)], [h for h in want if have.get(h, 0) > 1]
-    row("kill the Manager %d times, stop Redis once" % kills, "0 lost, 0 twice", cut >= kills * 0.7 and not (lost or twice), "%d answers cut off; %d versions, %d lost, %d twice" % (cut, len(want), len(lost), len(twice)))
+    row("kill the Manager %d times, stop Redis once" % kills, "0 lost, 0 twice", cut >= kills * 0.7 and not (lost or twice), "%d answers cut off (a pass takes %.1f s); %d versions, %d lost, %d twice" % (cut, took, len(want), len(lost), len(twice)))
     kept = sum(len(lab.versions(lab.folder("/shared/kill/r%02d/d%02d" % (i, i % 4)), "f%05d.prproj" % (i % 4))) for i in range(kills + 1))
     row("the versions of one file of each round", "%d" % (5 * (kills + 1)), done and kept == 5 * (kills + 1), kept)
     now = lab.ask("mac1", "state", top)
