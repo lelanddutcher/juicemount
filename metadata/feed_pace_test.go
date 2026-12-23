@@ -313,7 +313,9 @@ func TestFirstGapOnAFarLinkDoesNotWait(t *testing.T) {
 	}
 	before := l.scans.Load()
 	l.srv.cut()
-	l.wait("the catch-up", func() bool { return l.scans.Load() == before+1 && l.state() == keyspaceEnabled })
+	l.wait("the catch-up", func() bool {
+		return l.scans.Load() == before+1 && l.state() == keyspaceEnabled && !l.rc.catchUpPending()
+	})
 	if d := wait(); d < 9*time.Minute || d > catchUpFarEvery {
 		t.Errorf("the next one waits %s", d)
 	}

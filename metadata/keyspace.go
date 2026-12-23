@@ -555,6 +555,12 @@ func (rc *RedisClient) keyspaceLoop() {
 
 		backend, _, _ := rc.backendAdmission()
 		established := rc.runKeyspaceSubscribe()
+		if established {
+			// Before the state says so: whoever sees DEGRADED also sees the
+			// gap (feedWillAsk).
+			feedGaps.Add(1)
+			rc.noteFeedGap(time.Now())
+		}
 
 		// Reset the backstop to 30s so the periodic SCAN resumes as the fallback
 		// BEFORE the retry sleep (regardless of how this iteration ended).
@@ -570,12 +576,8 @@ func (rc *RedisClient) keyspaceLoop() {
 		// prune/purge work and fight the reconcileLoop (which sets
 		// connected=true). See EDGE Bug B. The same holds when only the feed's
 		// connection was cut and Redis answers other commands.
-		if established {
-			feedGaps.Add(1)
-			rc.noteFeedGap(time.Now())
-			if !rc.backendAdmitted(backend) || !rc.backendAnswers() {
-				rc.markKeyspaceDisconnected()
-			}
+		if established && (!rc.backendAdmitted(backend) || !rc.backendAnswers()) {
+			rc.markKeyspaceDisconnected()
 		}
 
 		select {
