@@ -82,6 +82,7 @@ var cases = map[string]caseFunc{
 	"freeze":   caseFreeze,
 	"linkdown": caseLinkDown,
 	"restart":  caseRestart,
+	"stages":   caseStages,
 }
 
 func main() {

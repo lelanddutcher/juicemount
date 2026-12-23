@@ -256,7 +256,7 @@ enum FailedSaves {
         let kept = list?.kept ?? []
         if !kept.isEmpty {
             let one = kept.count == 1
-            parts.append("\(files(kept.count)) (\(total(kept))) \(one ? "is" : "are") only on this Mac and cannot be uploaded. Quitting does not delete \(one ? "it" : "them"). Save \(one ? "it" : "them") to a folder in your home folder, and JuiceMount stops asking.")
+            parts.append("\(files(kept.count)) (\(total(kept))) \(one ? "is" : "are") only on this Mac and cannot be uploaded. Quitting does not delete \(one ? "it" : "them"). Save \(one ? "it" : "them") to a folder in your home folder, and JuiceMount stops asking about \(one ? "it" : "them").")
         }
         let others = max(0, failed - kept.count)
         if others > 0 {
