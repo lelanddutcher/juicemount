@@ -2252,10 +2252,14 @@ func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result 
 	return s.meta.CleanupDrainCompletion(item, result, func() error {
 		e, ok := s.index.Lookup(item.NFSPath)
 		evicted := ok && e.ID() == item.SpoolID && s.index.DeleteIfMatches(item.NFSPath, e)
+		if evicted {
+			e.retired.Store(true) // a reader that holds e finds no local file from here on
+		}
 		if err := dispose(); err != nil {
 			// No OpenWrite can replace this slot while its shard is held;
 			// cancellation/rename are excluded by the completion marker.
 			if evicted {
+				e.retired.Store(false)
 				s.index.Insert(item.NFSPath, e)
 			}
 			return fmt.Errorf("retain completion after source cleanup failure: %w", err)
