@@ -1438,6 +1438,12 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		noteScanFilteredSkip("reconcileDir", parentPath, 1)
 		return nil
 	}
+	// A folder rename is moving this folder's rows: read it after that, or
+	// every row that has not moved yet is written a second time.
+	if rc.folderMoves.busy(storeParent) {
+		rc.deferOwnedDir(dirInode)
+		return nil
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1536,6 +1542,16 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		}
 	}
 
+	// An inode that a save of this client holds goes to that save; the volume's
+	// name gets a temporary one (saved_names.go).
+	for i, c := range children {
+		if !c.isDir && rc.store.saveHolds(c.inode, c.childPath) {
+			children[i].inode = rc.store.temporaryInodeOf(c.childPath)
+			if attr, ok := attrByInode[c.inode]; ok {
+				attrByInode[children[i].inode] = attr
+			}
+		}
+	}
 	toUpsert, newDirs = buildReconcileChildEntries(children, attrByInode, rc.store.LookupByPath)
 	for _, e := range toUpsert {
 		// The Mac's own bytes keep their true mtime here too (#100 review b

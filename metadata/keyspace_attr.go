@@ -205,7 +205,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 	if token.backend != generation || !rc.scanTokenValid(token) {
 		return nil, nil, ErrBackendUnqualified
 	}
-	guard := rc.loadSpoolGuard()
+	guard := rc.loadUploadProbe()
 	known := make([]*Entry, 0, len(inodes))
 	for _, inode := range inodes {
 		e := rc.store.LookupByInode(inode)

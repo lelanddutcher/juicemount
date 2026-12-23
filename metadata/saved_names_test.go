@@ -1,0 +1,223 @@
+package metadata
+
+import (
+	"slices"
+	"testing"
+	"time"
+)
+
+// volumeAfterRename is day1's volume once a teammate renamed Day1.
+func volumeAfterRename(r *peerRig) {
+	r.list(1, "Day1_selects", 10, true, 0)
+	r.list(1, "Day10.mov", 15, false, 1)
+	r.list(10, "clip1.mov", 11, false, 1000)
+	r.list(10, "clip2.mov", 12, false, 2000)
+	r.list(10, "sub", 13, true, 0)
+	r.list(13, "clip3.mov", 14, false, 3000)
+}
+
+func (r *peerRig) read(t *testing.T, inodes ...uint64) {
+	t.Helper()
+	for _, inode := range inodes {
+		if err := r.rc.reconcileDir(inode); err != nil {
+			t.Fatal(err)
+		}
+		r.drainMoves(t)
+	}
+}
+
+func (r *peerRig) wantHandle(t *testing.T, inode uint64, path string, size int64) {
+	t.Helper()
+	if e := r.s.LookupByInode(inode); e == nil || e.Path != path || e.Size != size {
+		t.Errorf("handle %d resolves to %+v, want %s with %d bytes", inode, e, path, size)
+	}
+}
+
+func fastRetries(t *testing.T) {
+	old := attrRetryBase
+	attrRetryBase = 20 * time.Millisecond
+	t.Cleanup(func() { attrRetryBase = old })
+}
+
+// This client saved over Day1/clip1.mov and the save waits for its upload. A
+// teammate renames the folder. The save stays listed with its own size, the
+// application's handle reads the save, and the renamed folder is whole.
+func TestAWaitingSaveSurvivesATeammatesFolderRename(t *testing.T) {
+	for _, localOnly := range []bool{true, false} {
+		r := newPeerRig(t, openTestStore(t))
+		day1(t, r)
+		mine := MakeEntry("Day1/clip1.mov", false, 4242, time.Now(), 11)
+		mine.LocalOnly = localOnly
+		r.put(t, mine)
+		pending := true
+		r.rc.SetSpoolGuard(func(p string) bool { return pending && p == "Day1/clip1.mov" })
+		volumeAfterRename(r)
+		r.rename("Day1", "Day1_selects", 10, true)
+		for range 3 { // the reads the move asked for, and later ones
+			r.read(t, 10, 13, 1)
+			r.want(t, ".", "Day1", "Day10.mov", "Day1_selects")
+			r.want(t, "Day1", "clip1.mov")
+			r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+			r.wantHandle(t, 11, "Day1/clip1.mov", 4242)
+			if e := r.s.LookupByPath("Day1_selects/clip1.mov"); e.Size != 1000 {
+				t.Errorf("the former version has %d bytes, want 1000", e.Size)
+			}
+		}
+		former := r.s.LookupByPath("Day1_selects/clip1.mov").Inode
+		r.read(t, 10)
+		if again := r.s.LookupByPath("Day1_selects/clip1.mov").Inode; again != former {
+			t.Errorf("the former version's handle changed from %#x to %#x", former, again)
+		}
+
+		// The upload made Day1 again on the volume, with a new file in it.
+		pending = false
+		r.list(1, "Day1", 20, true, 0)
+		r.list(20, "clip1.mov", 21, false, 4242)
+		r.read(t, 1, 20, 10, 1)
+		r.want(t, "Day1", "clip1.mov")
+		r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+		if e := r.s.LookupByPath("Day1/clip1.mov"); e.Inode != 21 || e.Size != 4242 {
+			t.Errorf("the uploaded save is %+v", e)
+		}
+		if e := r.s.LookupByInode(11); e == nil || e.Path != "Day1/clip1.mov" {
+			t.Errorf("the application's handle resolves to %+v, want the save", e)
+		}
+	}
+}
+
+// The same for the file itself: renamed, or deleted with its folder.
+func TestAWaitingSaveSurvivesATeammatesRenameAndDelete(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	mine := MakeEntry("Day1/clip1.mov", false, 4242, time.Now(), 11)
+	mine.LocalOnly = true
+	r.put(t, mine)
+	r.rc.SetSpoolGuard(func(p string) bool { return p == "Day1/clip1.mov" })
+	r.rename("Day1/clip1.mov", "Day1/clip1_v1.mov", 11, false)
+	r.want(t, "Day1", "clip1.mov", "clip1_v1.mov", "clip2.mov", "sub")
+	r.wantHandle(t, 11, "Day1/clip1.mov", 4242)
+
+	r.rc.applyEvent(MetadataEvent{Op: "delete", Path: "Day1/clip1.mov"})
+	r.rc.applyEvent(MetadataEvent{Op: "delete", Path: "Day1", IsDir: true})
+	r.wantHandle(t, 11, "Day1/clip1.mov", 4242)
+	if !slices.Contains(r.names(t, "Day1"), "clip1.mov") || !slices.Contains(r.names(t, "."), "Day1") {
+		t.Errorf("the save is not listed: root %v, Day1 %v", r.names(t, "."), r.names(t, "Day1"))
+	}
+	if !r.wasRequeued(1) {
+		t.Error("the volume is not asked what is left")
+	}
+}
+
+// A full SCAN sees the same volume and must leave the save alone too.
+func TestAWaitingSaveSurvivesAFullScan(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	mine := MakeEntry("Day1/clip1.mov", false, 4242, time.Now(), 11)
+	mine.LocalOnly = true
+	r.put(t, mine)
+	epoch, err := r.s.CaptureStoreEpoch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.ScanUpsertBatch([]*Entry{MakeEntry("Final/clip1.mov", false, 1000, peerMtime, 11)}, epoch, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.wantHandle(t, 11, "Day1/clip1.mov", 4242)
+	if e := r.s.LookupByPath("Final/clip1.mov"); e == nil || e.Size != 1000 {
+		t.Errorf("the volume's name is %+v", e)
+	}
+}
+
+// waitGone polls until dir does not list name.
+func (r *peerRig) waitGone(t *testing.T, dir, name string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); slices.Contains(r.names(t, dir), name); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s still lists %s: %+v", dir, name, r.s.LookupByPath(name))
+		}
+	}
+}
+
+// A teammate renames Day1 while this client has a file in it in hand. When
+// that ends, the old name goes, and the file's handle follows the folder.
+func TestNoEmptyFolderStaysUnderTheOldName(t *testing.T) {
+	fastRetries(t)
+	for _, reread := range []bool{true, false} {
+		r := newPeerRig(t, openTestStore(t))
+		day1(t, r)
+		owned := make(chan struct{})
+		r.s.SetForegroundOwner(func(p string) bool {
+			select {
+			case <-owned:
+				return false
+			default:
+				return p == "Day1/sub/clip3.mov"
+			}
+		})
+		volumeAfterRename(r)
+		r.rename("Day1", "Day1_selects", 10, true)
+		r.want(t, "Day1/sub", "clip3.mov")
+		if reread {
+			r.read(t, 10, 13, 1)
+			r.wantHandle(t, 14, "Day1/sub/clip3.mov", 3000)
+		}
+		close(owned)
+		r.waitGone(t, ".", "Day1")
+		r.want(t, ".", "Day10.mov", "Day1_selects")
+		r.want(t, "Day1")
+		r.want(t, "Day1/sub")
+		r.wantHandle(t, 14, "Day1_selects/sub/clip3.mov", 3000)
+		r.read(t, 10, 13, 1)
+		r.want(t, "Day1_selects/sub", "clip3.mov")
+	}
+}
+
+// The user deletes the save before its upload: nothing makes the folder again.
+// The client that made the stand-in folder can be gone by then.
+func TestNoEmptyFolderStaysAfterACancelledSave(t *testing.T) {
+	fastRetries(t)
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	upload := MakeEntry("Day1/mine.mov", false, 77, peerMtime, NewSyntheticInode())
+	upload.LocalOnly = true
+	r.put(t, upload)
+	r.rc.SetSpoolGuard(func(p string) bool { return p == "Day1/mine.mov" })
+	volumeAfterRename(r)
+	r.rename("Day1", "Day1_selects", 10, true)
+	r.want(t, "Day1", "mine.mov")
+
+	next := newPeerRig(t, r.s) // the process after a restart
+	volumeAfterRename(next)
+	next.rc.SetSpoolGuard(nil)
+	next.rc.resumeLeftovers()
+	time.Sleep(5 * attrRetryBase) // the saves are not known yet: nothing goes
+	next.want(t, "Day1", "mine.mov")
+	r.s.DeleteFromCache("Day1/mine.mov")
+	if err := r.s.Delete("Day1/mine.mov"); err != nil {
+		t.Fatal(err)
+	}
+	next.rc.SetSpoolGuard(func(string) bool { return false })
+	next.waitGone(t, ".", "Day1")
+	next.want(t, ".", "Day10.mov", "Day1_selects")
+	if raw, _, _ := r.s.GetMeta(metaKeyLeftoverMoves); raw != "[]" && raw != "null" {
+		// The first client may still write its own list; both settle.
+		time.Sleep(10 * attrRetryBase)
+		if raw, _, _ = r.s.GetMeta(metaKeyLeftoverMoves); raw != "[]" && raw != "null" {
+			t.Errorf("still recorded: %s", raw)
+		}
+	}
+}
+
+// A folder this client made in the stand-in is its own and stays.
+func TestAStandInFolderWithALocalFolderStays(t *testing.T) {
+	fastRetries(t)
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	mine := MakeEntry("Day1/new", true, 0, peerMtime, NewSyntheticInode())
+	mine.LocalOnly = true
+	r.put(t, mine)
+	volumeAfterRename(r)
+	r.rename("Day1", "Day1_selects", 10, true)
+	time.Sleep(10 * attrRetryBase)
+	r.want(t, "Day1", "new")
+}

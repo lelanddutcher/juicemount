@@ -93,9 +93,6 @@ type JuiceMountHandler struct {
 	previewAfterRead func(previewJob, []byte, int64)
 	previewFinished  func(previewJob)
 
-	// Synthetic inode counter for locally-created entries (atomic)
-	inodeCounter atomic.Uint64
-
 	// Write size tracking: path → latest known size (for WCC accuracy).
 	// Sticky — entries persist after writers close (QA-16: concurrent
 	// closes must not lose the high-water mark).
@@ -1060,6 +1057,12 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 			h.invalidatePooledFDTree(oldDir)
 			h.invalidatePooledFDTree(newDir)
 		})
+		// A teammate's folder rename: descriptors opened by the old names while
+		// the rows moved, and the record of a partly listed folder.
+		store.SetOnPeerSubtreeMoved(func(oldDir, newDir string) {
+			h.invalidatePooledReadFDTree(oldDir)
+			h.renameDirListingTree(oldDir, newDir)
+		})
 		// R1: REMOTE mutations (a peer, the farm, OpenLoupe — this is an
 		// explicitly multi-writer product) reached the mirror and stopped there,
 		// so a pooled fd survived a delete/rename it never saw and kept serving
@@ -1682,10 +1685,10 @@ func (h *JuiceMountHandler) SetRedisClient(rc *metadata.RedisClient) {
 	h.redisClient.Store(rc)
 }
 
-// nextSyntheticInode returns a unique inode for locally-created entries.
-// Uses high bit set to distinguish from JuiceFS inodes.
+// nextSyntheticInode returns a unique inode for locally-created entries, also
+// across restarts. The high bit distinguishes it from JuiceFS inodes.
 func (h *JuiceMountHandler) nextSyntheticInode() uint64 {
-	return h.inodeCounter.Add(1) | (1 << 63)
+	return metadata.NewSyntheticInode()
 }
 
 // incActiveWriter records that a new write handle is in flight for this path.
@@ -2514,6 +2517,33 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 
 // FromHandle resolves an NFS file handle back to a filesystem and path.
 func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []string, error) {
+	return h.fromHandle(handle, metadata.WaitName)
+}
+
+// ForRequest implements internal/nfs.RequestHandler: how many requests may wait
+// for a folder rename depends on the slots they hold.
+func (h *JuiceMountHandler) ForRequest(kind nfslib.RequestKind) nfslib.Handler {
+	switch kind {
+	case nfslib.RequestRead:
+		return requestHandler{h, metadata.WaitRead}
+	case nfslib.RequestWrite:
+		return requestHandler{h, metadata.WaitWrite}
+	case nfslib.RequestChange:
+		return requestHandler{h, metadata.WaitChange}
+	}
+	return h
+}
+
+type requestHandler struct {
+	*JuiceMountHandler
+	kind metadata.WaitKind
+}
+
+func (h requestHandler) FromHandle(handle []byte) (billy.Filesystem, []string, error) {
+	return h.fromHandle(handle, h.kind)
+}
+
+func (h *JuiceMountHandler) fromHandle(handle []byte, kind metadata.WaitKind) (billy.Filesystem, []string, error) {
 	inode, err := h.export.inode(handle)
 	if err != nil {
 		return nil, nil, err
@@ -2547,6 +2577,21 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 
 	// Look up by inode
 	e := h.store.LookupByInode(inode)
+	if e != nil {
+		// A teammate's rename of a folder above it is being applied. An open
+		// file goes on as soon as its own row has moved.
+		file := inode
+		if e.IsDir {
+			file = 0
+		}
+		waited, settled := awaitSubtreeMove(h.store, e.Path, file, kind, subtreeMoveWait)
+		if !settled {
+			return nil, nil, errFolderMoving
+		}
+		if waited {
+			e = h.store.LookupByInode(inode)
+		}
+	}
 	if e == nil {
 		// REMOVE is authoritative even when the entry was born offline with a
 		// synthetic inode. Finder legitimately keeps that old handle and can send
@@ -2657,6 +2702,22 @@ func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []strin
 	parts := splitPath(e.Path)
 	return h.continuationFS(inode, e), parts, nil
 }
+
+// subtreeMoveWait bounds how long a request waits for a teammate's folder
+// rename to be applied. An ordinary folder takes milliseconds, 10,000 files
+// about a second. Past it the answer is JUKEBOX, never half a folder: an
+// application or a backup would act on a listing that misses files. macOS
+// sends the request again after 4 s, then 8, 16 and 30 s, so waiting here is
+// what makes a large folder appear soon. The mount's own timeout is 40 s.
+const subtreeMoveWait = 8 * time.Second
+
+var (
+	awaitSubtreeMove = (*metadata.Store).AwaitSubtreeMove // replaced by tests
+	movedSince       = (*metadata.Store).MovedSince
+)
+
+// errFolderMoving is retryable (NFS3ERR_JUKEBOX).
+var errFolderMoving = fmt.Errorf("%w: a folder renamed by another client is not whole yet", errBackendBlip)
 
 func (h *JuiceMountHandler) deletedHandleFromShadow(inode uint64, shadow metadata.EvictedShadow) (billy.Filesystem, []string, error) {
 	entry := &metadata.Entry{
@@ -3418,7 +3479,24 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	return jfs.Stat(filename)
 }
 
+// ReadDir lists dirname, whole or not at all: a listing that a teammate's
+// folder rename overtook is made again, and is JUKEBOX if that was no help.
 func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
+	store, dir := jfs.handler.store, strings.TrimPrefix(dirname, "/")
+	for range 2 {
+		mark := store.MovesEnded()
+		infos, err := jfs.readDir(dirname)
+		if dir == "" || dir == "." || !movedSince(store, mark, dir) {
+			return infos, err
+		}
+		if _, settled := awaitSubtreeMove(store, dir, 0, metadata.WaitName, subtreeMoveWait); !settled {
+			break
+		}
+	}
+	return nil, errFolderMoving
+}
+
+func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 	if err := jfs.handler.namespace.listingError(dirname); err != nil {
 		return nil, err
 	}

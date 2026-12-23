@@ -320,7 +320,7 @@ type RedisClient struct {
 	// error 100070).
 	//
 	// Injected (not imported) to avoid a metadata→nfs import cycle: the bridge
-	// wires it via SetSpoolGuard to nfs.SpoolStore.HasPending after both the
+	// wires it via SetSpoolGuard to nfs.SpoolStore.KeepsName after both the
 	// SpoolStore and this RedisClient exist.
 	//
 	// CONCURRENCY (review FIX 1): production wiring order is rc.Start() (which
@@ -333,6 +333,8 @@ type RedisClient struct {
 	// loadSpoolGuard. nil pointer = no spool configured = the pre-spool no-op
 	// (default).
 	spoolPending atomic.Pointer[spoolGuardFunc]
+	// uploadPending: SetUploadProbe.
+	uploadPending atomic.Pointer[spoolGuardFunc]
 
 	// keyspaceRequeue re-enqueues a directory inode into the live push
 	// coalescer. Wired to inodeCoalescer.add while a subscription is up,
@@ -344,6 +346,8 @@ type RedisClient struct {
 	// through the same debounced, burst-ceilinged machinery until nothing
 	// new is discovered. Same atomic-pointer idiom as spoolPending.
 	keyspaceRequeue atomic.Pointer[requeueFunc]
+	folderMoves     folderMoves   // renames by other clients (peer_move.go)
+	leftovers       leftoverMoves // what they left at the old name (saved_names.go)
 	// attrRequeue re-enqueues a file inode into the live attr coalescer; nil
 	// while no session runs or the attr push is off. ownedDeferrals waits
 	// out paths a foreground mutation owns (owned_deferral.go).
@@ -649,8 +653,9 @@ type spoolGuardFunc func(volRelPath string) bool
 
 // SetSpoolGuard wires the write-spool membership probe used by QA-30 Layer D
 // in scopedPrune AND syncMetadata's full-SCAN prune (see the spoolPending
-// field). fn(volRelPath) must return true while volRelPath has a live,
-// not-yet-drained spool entry — production passes nfs.SpoolStore.HasPending.
+// field). fn(volRelPath) must return true while volRelPath has a save on this
+// Mac only: one that uploads, one that waits for its check after a start, or
+// one that is set aside. Production passes nfs.SpoolStore.KeepsName.
 // Keyed in the store/JuiceFS-internal path scheme (no leading slash, no mount
 // prefix), which is exactly a prune candidate's Entry.Path, so no conversion is
 // needed at the call site.
@@ -664,12 +669,15 @@ type spoolGuardFunc func(volRelPath string) bool
 // may already be reading the guard via loadSpoolGuard when this Stores it. The
 // atomic store/load pair makes that race-clean regardless of wiring order.
 func (rc *RedisClient) SetSpoolGuard(fn func(volRelPath string) bool) {
-	if fn == nil {
-		rc.spoolPending.Store(nil)
-		return
+	var guard *spoolGuardFunc
+	if fn != nil {
+		gf := spoolGuardFunc(fn)
+		guard = &gf
 	}
-	gf := spoolGuardFunc(fn)
-	rc.spoolPending.Store(&gf)
+	rc.spoolPending.Store(guard)
+	if rc.store != nil {
+		rc.store.spoolPending.Store(guard) // saved_names.go
+	}
 }
 
 // loadSpoolGuard atomically loads the QA-30 Layer D guard installed by
@@ -681,6 +689,22 @@ func (rc *RedisClient) loadSpoolGuard() spoolGuardFunc {
 		return *p
 	}
 	return nil
+}
+
+// SetUploadProbe wires the narrower question of the attr push and the event
+// feed: does this Mac upload the name, so that news about it is its own? A save
+// that is blocked uploads nothing, and a teammate's change of its name is news.
+// Without a probe the spool guard answers.
+func (rc *RedisClient) SetUploadProbe(fn func(volRelPath string) bool) {
+	gf := spoolGuardFunc(fn)
+	rc.uploadPending.Store(&gf)
+}
+
+func (rc *RedisClient) loadUploadProbe() spoolGuardFunc {
+	if p := rc.uploadPending.Load(); p != nil {
+		return *p
+	}
+	return rc.loadSpoolGuard()
 }
 
 // subscriptionEventIsEcho reports that a create/update event very likely
@@ -1662,6 +1686,7 @@ func (rc *RedisClient) sealStoppedPushSession() {
 // keyspace.go for the engagement state machine (DISABLED/ENABLED/DEGRADED).
 func (rc *RedisClient) Start() {
 	rc.startOnce.Do(func() {
+		rc.resumeLeftovers()
 		rc.background.Add(2)
 		go func() {
 			defer rc.background.Done()
@@ -1853,8 +1878,11 @@ func (rc *RedisClient) applyEvent(evt MetadataEvent) {
 }
 
 func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation uint64) {
+	admitted, leave := rc.folderMoves.enter()
+	defer leave()
 	rc.lifecycleMu.Lock()
 	defer rc.lifecycleMu.Unlock()
+	admitted()
 	if !rc.backendAdmittedLocked(generation) {
 		return
 	}
@@ -1864,11 +1892,25 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 	// applied one. Counting only post-filter events would report a healthy
 	// pipeline as broken whenever the only traffic was internal-namespace churn.
 	noteKeyspaceEventApplied()
+	// An event below a folder that is being renamed waits its turn.
+	if rc.folderMoves.hold(rc, evt, generation) {
+		return
+	}
 	// Acceptance and settlement take this gate before Store's writer lock and
 	// hold it through RAM publication. Read ownership in a closed SQLite
 	// snapshot before any invalidation callback or cache mutation below.
 	rc.store.replacementObservationMu.Lock()
 	defer rc.store.replacementObservationMu.Unlock()
+	rc.applyFeedEventLocked(evt, generation, false)
+}
+
+// applyFeedEventLocked applies one event of the feed. The caller holds
+// lifecycleMu and the store's replacementObservationMu. held marks an event
+// that waited behind a folder rename (peer_move.go).
+func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64, held bool) {
+	if !rc.backendAdmittedLocked(generation) {
+		return
+	}
 	protected, activeReplacement, err := rc.store.subscriptionEventProtected(evt)
 	if err != nil {
 		log.Printf("subscribe replacement observation refused: %v", err)
@@ -1885,6 +1927,9 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 	// keyspace push, which retries owned paths.
 	if evt.Op != "reconcile" && (rc.store.ForegroundOwned(evt.Path) || rc.store.ForegroundOwned(evt.OldPath)) {
 		rc.deferDroppedFeedEvent(evt)
+		return
+	}
+	if evt.Op != "reconcile" && rc.redirectLateEvent(evt) {
 		return
 	}
 	// Classify mode from the event's type discriminators. IsSymlink takes
@@ -1954,13 +1999,24 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 		// re-read the authoritative value and let the backend decide. Costs one
 		// round trip, and only on the rare shrink — an append-only write stream
 		// (the common case) never takes this path at all.
+		if rc.takenNumber(&evt) {
+			return
+		}
 		existing := rc.store.LookupByPath(evt.Path)
+		// The mirror has this inode at another name, so either the event or the
+		// mirror missed a rename. Taking the event's word would hide the other
+		// name; both folders are read again instead.
+		if owner := rc.store.ownerOf(evt.Inode); owner != nil && owner.Path != evt.Path &&
+			rc.requeueFolderOf(evt.Path) {
+			rc.requeueFolderOf(owner.Path)
+			return
+		}
 		// Byte-cache identity changes even when path + inode do not. Fire before
 		// replacing the mirror row so the consumer can resolve the old inode's
 		// cached JuiceFS slice mapping. Spurious self-echo invalidation is safe.
 		// A teammate's change (not our echo) first, while the consumer still
 		// holds the file's pooled descriptor.
-		if existing != nil && !existing.IsDir && !evt.IsDir && !subscriptionEventIsEcho(evt, existing, rc.loadSpoolGuard()) {
+		if existing != nil && !existing.IsDir && !evt.IsDir && !subscriptionEventIsEcho(evt, existing, rc.loadUploadProbe()) {
 			rc.store.NotifyContentChanged(evt.Path, existing.Inode)
 		}
 		rc.store.NotifyContentInvalidated(evt.Path, evt.IsDir)
@@ -2010,6 +2066,12 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 				delIsDir = true
 			}
 		}
+		// A save that waits here makes the name again. The folder is read
+		// instead: that keeps the saves and drops the rest.
+		if rc.saveAtOrBelow(evt.Path, delIsDir) {
+			rc.requeueFolderOf(evt.Path)
+			return
+		}
 		// Must precede mirror eviction: the byte-cache consumer resolves the
 		// old inode from this row in order to drop its slice mapping.
 		rc.store.NotifyContentInvalidated(evt.Path, delIsDir)
@@ -2032,13 +2094,71 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 				renameIsDir = true
 			}
 		}
+		oldRow := rc.store.LookupByPath(evt.OldPath)
+		if oldRow != nil && !evt.IsDir && !oldRow.IsDir && syntheticInode(evt.Inode) && !oldRow.LocalOnly {
+			// The sender has only a temporary inode yet; the handles this mirror
+			// gave out carry the one it knows.
+			evt.Inode = oldRow.Inode
+		}
+		if rc.takenNumber(&evt) {
+			return
+		}
+		verdict := renameRow
+		unknown := evt.IsDir && rc.store.ownerOf(evt.Inode) == nil
+		if evt.IsDir && !scanFilteredPath(evt.Path) {
+			verdict = rc.judgeFolderRename(evt)
+			if verdict == renameReread && !rc.requeueFolderOf(evt.Path) {
+				verdict = renameRow
+			}
+		}
+		if verdict == renameReread {
+			rc.requeueFolderOf(evt.OldPath)
+			return
+		}
+		// The old name can be a new file or folder by now (this client's own
+		// save after its own rename, whose echo this is). That row stays.
+		dropOld := evt.OldPath != ""
+		if dropOld && oldRow != nil && evt.Inode != 0 && oldRow.Inode != evt.Inode && !syntheticInode(evt.Inode) &&
+			(!syntheticInode(oldRow.Inode) || oldRow.LocalOnly) && rc.requeueFolderOf(evt.OldPath) {
+			dropOld = false
+		}
+		if dropOld && !renameIsDir && rc.store.savePending(evt.OldPath) {
+			dropOld = false // the former version moved; the save waits here
+		}
 		// Both ends are invalidated before either mirror row changes: the source
 		// carries the old inode and POSIX rename may replace a cached destination.
 		rc.store.NotifyContentInvalidated(evt.OldPath, renameIsDir)
 		rc.store.NotifyContentInvalidated(evt.Path, renameIsDir)
+		// Task #78: skip mirroring the DESTINATION when it lands in a
+		// scan-filtered namespace (delete-to-trash). A rename OUT of .trash
+		// (restore) has a non-filtered destination and is mirrored normally.
+		filtered := scanFilteredPath(evt.Path)
+		// Requests wait from here on: the folder gets its new name before its
+		// files do.
+		var move *subtreeMove
+		if verdict == renameApply && dropOld {
+			move = rc.announceFolderMoveLocked(evt.OldPath, evt.Path, evt.Inode)
+		}
+		// The new row lands before the old one goes: a handle of the file
+		// resolves at every moment in between.
+		applied, err := false, error(nil)
+		if filtered {
+			noteScanFilteredSkip("applyEvent", evt.Path, 1)
+		} else {
+			applied, err = rc.store.InsertFromFeed(&Entry{
+				Path:       evt.Path,
+				Name:       path.Base(evt.Path),
+				ParentPath: path.Dir(evt.Path),
+				IsDir:      evt.IsDir,
+				Size:       evt.Size,
+				Mtime:      time.Unix(evt.Mtime, 0),
+				Inode:      evt.Inode,
+				Mode:       mode,
+			})
+		}
 		// The OldPath removal is UNGATED: a rename INTO .trash is JuiceFS's
 		// delete-to-trash, and the source row must still be dropped.
-		if evt.OldPath != "" {
+		if dropOld {
 			rc.store.DeleteFromCache(evt.OldPath)
 			rc.store.Delete(evt.OldPath)
 			rc.store.NoteDirectoryChanged(path.Dir(evt.OldPath))
@@ -2049,24 +2169,10 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 		// publisher (it rides along for the symlink/type discriminators).
 		rc.store.NotifyPathInvalidated(evt.OldPath, renameIsDir)
 		rc.store.NotifyPathInvalidated(evt.Path, renameIsDir)
-		// Task #78: skip mirroring the DESTINATION when it lands in a
-		// scan-filtered namespace (delete-to-trash). A rename OUT of .trash
-		// (restore) has a non-filtered destination and is mirrored normally.
-		if scanFilteredPath(evt.Path) {
-			noteScanFilteredSkip("applyEvent", evt.Path, 1)
+		if filtered {
 			return
 		}
-		e := &Entry{
-			Path:       evt.Path,
-			Name:       path.Base(evt.Path),
-			ParentPath: path.Dir(evt.Path),
-			IsDir:      evt.IsDir,
-			Size:       evt.Size,
-			Mtime:      time.Unix(evt.Mtime, 0),
-			Inode:      evt.Inode,
-			Mode:       mode,
-		}
-		if applied, err := rc.store.InsertFromFeed(e); err != nil {
+		if err != nil {
 			log.Printf("subscribe apply rename: %v", err)
 		} else if !applied {
 			// The source row is already gone: always read the destination
@@ -2075,9 +2181,15 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 			if rc.attrRequeue.Load() != nil {
 				rc.deferOwnedPath(evt.Path)
 			}
-			return
 		}
-		rc.store.NoteDirectoryChanged(path.Dir(evt.Path))
+		if verdict == renameApply && dropOld {
+			rc.startFolderMoveLocked(move, held)
+		} else if unknown {
+			rc.requeueDir(evt.Inode) // its contents were never listed here
+		}
+		if applied {
+			rc.store.NoteDirectoryChanged(path.Dir(evt.Path))
+		}
 	}
 }
 
@@ -3026,6 +3138,7 @@ func (rc *RedisClient) syncMetadata() (err error) {
 	var toUpsert []*Entry
 	var changedFiles []string
 	for _, e := range redisEntries {
+		rc.store.yieldInode(e) // a save of this client holds it (saved_names.go)
 		existing := rc.store.LookupByPath(e.Path)
 		if existing == nil ||
 			!existing.Mtime.Equal(e.Mtime) || existing.MtimeNsecKnown != e.MtimeNsecKnown ||

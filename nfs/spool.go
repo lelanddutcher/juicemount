@@ -1237,6 +1237,15 @@ func (s *SpoolStore) clearReadFault(path string, id int64) {
 	}
 }
 
+// KeepsName is the one question before a name leaves the file list because the
+// server does not have it: does a save on this Mac need the name? That is a save
+// that uploads (HasPending), and every save whose name is blocked: it waits for
+// its check after a start, its upload failed, or it is set aside. Without its
+// name a checked save could not upload any more.
+func (s *SpoolStore) KeepsName(volRelPath string) bool {
+	return s.HasPending(volRelPath) || s.ReadFault(volRelPath)
+}
+
 // HasPending reports whether volRelPath has a live spool entry that has not
 // yet drain-succeeded — i.e. the file was just created/written here and is
 // still on local SSD, NOT yet in MinIO/Redis/FUSE. True from juiceFS.Create's

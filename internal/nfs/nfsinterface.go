@@ -12,6 +12,29 @@ const (
 	rpcAdmissionDataRead
 )
 
+// RequestKind is the pool of slots a request holds while it runs.
+type RequestKind = rpcAdmissionClass
+
+const (
+	RequestName   = rpcAdmissionRead // names and attributes
+	RequestWrite  = rpcAdmissionWrite
+	RequestChange = rpcAdmissionMutation
+	RequestRead   = rpcAdmissionDataRead
+)
+
+// RequestHandler is optionally implemented by a Handler that limits how many
+// requests of one kind wait. ForRequest returns the handler for one request.
+type RequestHandler interface {
+	ForRequest(RequestKind) Handler
+}
+
+func handlerForRequest(h Handler, prog, proc uint32) Handler {
+	if r, ok := h.(RequestHandler); ok {
+		return r.ForRequest(classifyRPCAdmission(prog, proc))
+	}
+	return h
+}
+
 // NfsProcedure Codes
 const (
 	NFSProcedureNull NFSProcedure = iota
