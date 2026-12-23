@@ -67,6 +67,10 @@ func TestControlLiveThreadsAtOnce(t *testing.T) {
 	mount := controlMount(t)
 	each := liveCount("JM_TEST_CONTROL_EXCHANGES", 10000) / 8
 	shared, lane := sharedJFSControl(mount), refreshJFSControl(mount)
+	// The first range of a brand-new volume is shorter: juicefs keeps 0 and 1.
+	if _, _, err := shared.reserveInodes(3); err != nil {
+		t.Fatal(err)
+	}
 	children, share := new(atomic.Int64), os.Getenv("JM_TEST_CONTROL_HOLD") != "none"
 	if share {
 		children = childShares(t, 5*time.Millisecond, 5*time.Millisecond)
@@ -94,7 +98,9 @@ func TestControlLiveThreadsAtOnce(t *testing.T) {
 				}
 				mu.Lock()
 				if count != n || given[first] {
-					wrong.Add(1)
+					if wrong.Add(1) < 4 {
+						t.Logf("asked for %d numbers, got %d from %d (given before: %v)", n, count, first, given[first])
+					}
 				}
 				given[first] = true
 				mu.Unlock()

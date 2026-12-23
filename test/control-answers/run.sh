@@ -71,7 +71,7 @@ for part in ${CA_PARTS:-probe threads files}; do
     probe) client python3 -I /bin2/probe.py ${CA_PROBE:-} /mnt/jfs probe 2>&1 | tee "$OUT/probe.txt" || ok=1 ;;
     threads) client env JM_TEST_CONTROL_MOUNT=/mnt/jfs JM_TEST_CONTROL_EXCHANGES="${CA_EXCHANGES:-10000}" JM_TEST_CONTROL_HOLD="${CA_HOLD:-50ms}" \
       /bin2/nfs.test -test.v -test.run '^TestControlLiveThreads' > "$OUT/threads.txt" 2>&1 || ok=1
-      grep -a 'THREADS\|^---\|no answer' "$OUT/threads.txt" || true ;;
+      grep -a 'THREADS\|^---\|no answer\|asked for' "$OUT/threads.txt" || true ;;
     files) client env JM_TEST_CONTROL_MOUNT=/mnt/jfs JM_TEST_CONTROL_FILES="${CA_FILES:-12000}" JM_TEST_CONTROL_HOLD="${CA_HOLD:-50ms}" \
       /bin2/nfs.test -test.v -test.run '^TestControlLiveSmall' > "$OUT/files.txt" 2>&1 || ok=1
       grep -a 'FILES\|^---' "$OUT/files.txt" || true ;;

@@ -8,7 +8,10 @@
 //
 // Linux tells juicefs about the last close by RELEASE, a moment after the
 // close returned; macOS does it before. A new exchange therefore waits for the
-// RELEASE of a descriptor that was closed, unless a child still has one.
+// RELEASE of a descriptor that was closed, unless a child still has one. When
+// a child has another one, the wait can end too early. The RELEASE then finds
+// that the process that closed last has opened the file again, and does
+// nothing: on macOS the FLUSH came before that open.
 package fuse
 
 import (
@@ -23,10 +26,22 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
+type labFile struct {
+	process uint32
+	ino     uint64
+}
+
+type labClose struct {
+	by labFile
+	at int // of labControl.now
+}
+
 var labControl = struct {
 	sync.Mutex
-	closing map[uint64]uint32 // handle -> process of its latest close
-}{closing: map[uint64]uint32{}}
+	now     int                 // counts the opens and closes
+	closing map[uint64]labClose // handle -> its latest close
+	opened  map[labFile]int     // the latest open
+}{closing: map[uint64]labClose{}, opened: map[labFile]int{}}
 
 // labIsControl: .control and .jmcontrol.
 func labIsControl(ino uint64) bool {
@@ -73,6 +88,10 @@ func labOpen(in *fuse.OpenIn) {
 		labControl.Unlock()
 		waited := time.Since(start)
 		if n == 0 || waited > 5*time.Second || waited > 2*time.Millisecond && labChildHas(in.Pid) {
+			labControl.Lock()
+			labControl.now++
+			labControl.opened[labFile{in.Pid, in.NodeId}] = labControl.now
+			labControl.Unlock()
 			return
 		}
 	}
@@ -102,7 +121,8 @@ func labFlush(in *fuse.FlushIn) bool {
 	}
 	p := labProcess(in.Pid)
 	labControl.Lock()
-	labControl.closing[in.Fh] = p
+	labControl.now++
+	labControl.closing[in.Fh] = labClose{labFile{p, in.NodeId}, labControl.now}
 	labControl.Unlock()
 	return true
 }
@@ -112,11 +132,12 @@ func (fs *fileSystem) labRelease(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 		return
 	}
 	labControl.Lock()
-	p, ok := labControl.closing[in.Fh]
+	c, ok := labControl.closing[in.Fh]
+	late := ok && labControl.opened[c.by] > c.at
 	labControl.Unlock()
-	if ok {
+	if ok && !late {
 		h := in.InHeader
-		h.Pid = p
+		h.Pid = c.by.process
 		ctx := fs.newContext(cancel, &h)
 		_ = fs.v.Flush(ctx, Ino(in.NodeId), in.Fh, 0)
 		releaseContext(ctx)
