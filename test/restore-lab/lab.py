@@ -2,9 +2,10 @@
 """Restore lab: lose the metadata, load a dump, and check that every file is right.
 
 Runs the stack of server/docker-compose.yml with two enrolled client mounts
-("Macs") in private containers. Three parts: the restore of server/RESTORE.md
+("Macs") in private containers. Four parts: the restore of server/RESTORE.md
 with old caches left in place (twice), garbage collection beside a stalled
-upload, and a Manager that starts with an empty state folder. Prints one line
+upload, a Manager that starts with an empty state folder, and the Redis
+commands of that page. Prints one line
 per check; exit status 1 if any check is wrong. See README.md.
 
   JM_LAB_MANAGER_IMAGE=... JM_LAB_RESPPROXY_IMAGE=... test/restore-lab/lab.py
@@ -363,14 +364,37 @@ def state_part(lab):
     row("folder put back: Macs in the proxy's list", "2", str(lab.table_macs()))
 
 
-PARTS = {"restore": restore_part, "gc": gc_part, "state": state_part}
+def rollback_part(lab):
+    """The commands that server/RESTORE.md gives for Redis, on the real login rules."""
+    login = 'export REDISCLI_AUTH="$(cat /run/jm-redis/admin.pass)"\n'
+    counters = lambda: [int(n) for n in lab.out("redis", login + "redis-cli --user jm-admin -n 1 MGET nextchunk nextinode nextsession").split()]
+    lab.make("some", {"a.bin": MIB})
+    before = counters()
+    # "<data>/redis put back from a snapshot or a copy"
+    lab.compose("stop", "--timeout", "2", "respproxy")
+    lab.out("redis", login + "redis-cli --user jm-admin -n 1 DEL jmproxy:v1:last_run_id")
+    lab.compose("up", "-d", "--wait", "--no-deps", "respproxy")
+    moved = until(lambda: min(a - b for a, b in zip(counters(), before)) > 10**12, 20)
+    row("Redis folder rolled back, marker deleted: counters moved", "yes", "yes" if moved else "no", str(counters()))
+    log = lab.compose("logs", "respproxy").stdout.decode()
+    row("RESTORE.md's log line is there", "yes", "yes" if any("crash fence" in line and "bumped 3 existing counter(s)" in line for line in log.splitlines()) else "no")
+    # Step 6, for a proxy that does not do it.
+    before = counters()
+    lab.out("redis", login + "for k in nextchunk nextinode nextsession; do\n  redis-cli --user jm-admin -n 1 INCRBY $k 1000000000000; done")
+    row("counters moved by hand", "yes", "yes" if min(a - b for a, b in zip(counters(), before)) >= 10**12 else "no")
+    lab.mounts()
+    files = lab.make("after", {"b.bin": MIB})
+    row("a file written after that, read by the second Mac", "1 of 1 right", lab.right("mac2", files))
+
+
+PARTS = {"restore": restore_part, "gc": gc_part, "state": state_part, "rollback": rollback_part}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--keep", action="store_true", help="leave the containers and the work folder")
     ap.add_argument("--subnet", default=os.environ.get("JM_LAB_SUBNET", "10.213.9.0/24"))
-    ap.add_argument("--parts", default="restore,gc,state", help="comma list of " + ", ".join(PARTS))
+    ap.add_argument("--parts", default="restore,gc,state,rollback", help="comma list of " + ", ".join(PARTS))
     a = ap.parse_args()
     name = os.environ.get("JM_LAB_PROJECT", "jm-restore-lab-%d" % os.getpid())
     lab = Lab(pathlib.Path(tempfile.mkdtemp(prefix="jm-restore-lab.")).resolve(), name, a.subnet)
