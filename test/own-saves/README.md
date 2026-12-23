@@ -1,0 +1,26 @@
+# Own-saves lab
+
+One client saves files in the ways macOS programs do. Its Redis feed arrives up to 3 seconds late, and out of order between
+connections. No other client writes. Afterwards every save must be uploaded, with the right bytes, under one name.
+
+    test/own-saves/run.sh                          # 200 names x 5 saves
+    OS_NAMES=60 OS_SAVES=3 test/own-saves/run.sh   # about 2 minutes
+    OS_JM5=/path/to/other/jm5 test/own-saves/run.sh   # the same against another build
+
+It needs Docker with `/dev/fuse`. It makes one private network and three containers named `jm-own-saves-*`, and removes them.
+Exit 1 means that a check failed. The other settings are at the top of `run.sh`.
+
+The client is not macOS. It sends single NFS calls, sees the status of each answer, and follows macOS in two points: it sends a
+call again only after "try later" (NFS3ERR_JUKEBOX), and takes "not found" on a RENAME for success.
+
+| Field of the report | Meaning | Must be |
+|---|---|---|
+| `failed_saves` | the client was told an error | 0 |
+| `stuck` | uploads that did not finish | 0 |
+| `conflict_copies` | copies made although nobody else wrote | 0 |
+| `empty_or_missing`, `wrong_bytes` | the file on the volume is not the save | 0 |
+| `wrong_through_nfs` | the server shows another size or other bytes | 0 |
+| `ghost_names` | names that are listed but were renamed or deleted | 0 |
+| `try_later` | how often the client had to send a call again | no limit |
+
+`-seed` picks the order of the saves. Two runs with one seed differ, because the timing does.
