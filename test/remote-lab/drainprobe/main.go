@@ -38,7 +38,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: drainprobe write|wait|read|firstbyte|roam|verify [flags]")
+		fmt.Fprintln(os.Stderr, "usage: drainprobe write|wait|read|firstbyte|roam|spool|verify [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -53,6 +53,8 @@ func main() {
 		err = firstbyte(os.Args[2:])
 	case "roam":
 		err = roam(os.Args[2:])
+	case "spool":
+		err = spool(os.Args[2:])
 	case "verify":
 		err = verify(os.Args[2:])
 	default:
