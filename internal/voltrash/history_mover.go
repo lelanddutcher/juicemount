@@ -129,7 +129,7 @@ func (h *historian) root() error {
 			if err != nil {
 				return err
 			}
-			where, live := "It is at "+p+" now. Move it back.", p
+			where, live := "It is at "+p+" now. The page Version history can move it back.", p
 			if state == FolderTrashed {
 				live, where = "", "It was deleted. Restore it in the Trash tab before the trash lets it go."
 			} else if state == FolderGone {

@@ -619,7 +619,7 @@ func TestTheTrashCanAlwaysBeEmptied(t *testing.T) {
 	// Settings that cannot be read do not block it for ever either.
 	f.save("Cut.prproj")
 	k := f.keeper(time.Now)
-	k.unread = "history.json cannot be read"
+	k.unread, k.st.Rules = "history.json cannot be read", voltrash.DefaultHistoryRules()
 	all := func(*voltrash.Entry) bool { return true }
 	var ref *historyRefusal
 	if err := k.beforeTrashChange(context.Background(), voltrash.HistoryRequest{TakeWaiting: true}, all); !errors.As(err, &ref) || ref.versions != 1 {

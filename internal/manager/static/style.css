@@ -1077,6 +1077,7 @@ main {
 .history-pane button[type=button] { background: var(--bg-elev); color: var(--text); border: 1px solid var(--control-border); border-radius: 4px; padding: 0.3rem 0.8rem; font-weight: 600; cursor: pointer; }
 .history-pane button[type=button]:hover { border-color: var(--accent-strong); }
 .history-pane button[type=button]:disabled { opacity: 0.5; cursor: default; }
+#history-warnings li { display: block; white-space: normal; overflow-wrap: anywhere; }
 #history-run, #history-back { align-self: flex-start; }
 #history-back { margin-bottom: 0.5rem; }
 .history-remove { display: flex; justify-content: flex-end; padding: 0.75rem; }

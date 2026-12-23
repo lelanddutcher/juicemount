@@ -111,7 +111,7 @@ The page and **Overview**, **Data safety** say it:
 | No versions were kept for ... | Read the reason. Until the time in the message nothing is lost: the versions wait in the trash. |
 | The versions of files that were replaced between ... and ... are not in the history | The Manager was away for longer than the trash keeps. Nothing to do; the history goes on. The message ends after 30 days. |
 | The last content of up to ... files that were deleted between ... is lost | The Manager was away in the last quarter of their time in the trash. Their older versions are still here. |
-| The folder of the version history is not at /.juicemount/history any more | Somebody moved or deleted it. Press **Move the folder back**, or restore it in the Trash tab. |
+| The folder of the version history is not at /.juicemount/history any more | Somebody moved or deleted it. Press **Move the folder back** on the page, or restore it in the Trash tab. |
 | The volume has reached its own limit | The history cannot make folders. Raise the limit of the volume, or empty the trash. |
 | The version history holds ... versions | From 500,000 on. Each needs about 300 bytes in the metadata server's memory, so that is 150 MB. Keep fewer kinds of files, or a shorter time. |
 | This volume has a version history, but the Manager has no settings for it | The Manager's state folder was lost. Choose the folders again. |
