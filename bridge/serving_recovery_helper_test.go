@@ -6,6 +6,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // Service start reclaims the dead owner's helper receipt for the desired
@@ -41,7 +42,10 @@ func TestRecoveryWorkerReclaimsOrphanNFSAtServiceStart(t *testing.T) {
 	if err := markServingNFSPending(revision); err != nil {
 		t.Fatal(err)
 	}
-	resumeConfirmedServingOnce(context.Background())
+	recoveryPacing(t, 0, time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	resumeConfirmedServingOnce(ctx)
 	if len(swept) != 1 {
 		t.Fatalf("pending admission was swept: %v", swept)
 	}

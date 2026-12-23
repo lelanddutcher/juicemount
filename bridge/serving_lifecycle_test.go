@@ -59,10 +59,10 @@ func TestShutdownDecidesAboutUploadsBeforeItUnmounts(t *testing.T) {
 	}
 }
 
-// Fail closed: while an owner process, a mount or a same-boot mount operation
+// Fail closed: while an owner process, a mount or a mount command of this boot
 // may be alive, an unclean record of another build blocks and stays unchanged.
 func TestSettleRefusesAnythingAlive(t *testing.T) {
-	for _, alive := range []string{"owner", "mount", "same boot", "unknown table"} {
+	for _, alive := range []string{"owner", "mount", "mount command", "unknown table"} {
 		t.Run(alive, func(t *testing.T) {
 			m := newSimMac(t)
 			m.launch()
@@ -75,10 +75,11 @@ func TestSettleRefusesAnythingAlive(t *testing.T) {
 			case "mount":
 				m.reboot()
 				m.mounts = left
-			case "same boot":
+			case "mount command": // of this boot: its mount can still come
 				m.dropEngine()
 				m.killOwner()
 				m.unmount()
+				m.mountRuns = true
 			case "unknown table":
 				m.reboot()
 				m.mounts = nil

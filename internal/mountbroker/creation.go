@@ -176,6 +176,10 @@ func (c Creator) CreateBound(ctx context.Context, spec Spec, mount func(Record) 
 		result.State = InFlight
 		result.Record = old
 		result.OperationID = old.OperationID
+		if old.State == Observed && err == nil && validSnapshot(before) {
+			result.Err = errors.New("the last mount of this volume has not ended yet; JuiceMount tries again by itself; if this lasts, restart the Mac")
+			return result
+		}
 		result.Err = errors.New("prior mount transaction requires broker reconciliation: the last mount of this volume did not end cleanly, and its mount command may still be running; restart the Mac to use this volume again")
 		return result
 	}

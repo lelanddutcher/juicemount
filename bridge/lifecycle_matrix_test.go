@@ -38,6 +38,10 @@ type simMac struct {
 	folderGone    bool // the mount folder needs an administrator
 	marked        bool // the folder holds the marker (nfscustody/target.go)
 	prompts       int
+	helperRefuses bool // the eject helper does not answer the service
+	mountRuns     bool // a mount command of a killed service still runs
+	tries         int  // recovery attempts of the present service
+	afterTry      func()
 }
 
 type simOwner struct {
@@ -136,6 +140,8 @@ func newSimMac(t *testing.T) *simMac {
 	oldCreator, oldController, oldOrphan := newNFSMountCreator, newNFSController, retireOrphanNFS
 	oldEngine, oldRecovery, oldSocket := startServingEngine, startRecoveryEngine, shutdownOwnerSocketPath
 	oldInspect, oldAbandoned, oldRelease := inspectRecoveryOwner, selectedOwnerAbandoned, releaseMountFolder
+	oldCommand, oldWait := noMountCommand, waitForRecovery
+	clearSettleReason()
 	t.Cleanup(func() {
 		m.dropEngine()
 		m.killOwner()
@@ -143,6 +149,7 @@ func newSimMac(t *testing.T) *simMac {
 		newNFSMountCreator, newNFSController, retireOrphanNFS = oldCreator, oldController, oldOrphan
 		startServingEngine, startRecoveryEngine, shutdownOwnerSocketPath = oldEngine, oldRecovery, oldSocket
 		inspectRecoveryOwner, selectedOwnerAbandoned, releaseMountFolder = oldInspect, oldAbandoned, oldRelease
+		noMountCommand, waitForRecovery = oldCommand, oldWait
 		servingRecoveryDone.Store(nil)
 		m.newProcess()
 	})
@@ -167,6 +174,9 @@ func newSimMac(t *testing.T) *simMac {
 	}
 	// The root helper ejects a dead service's volume; its proof retires the row.
 	retireOrphanNFS = func(ctx context.Context, path string) (bool, error) {
+		if m.helperRefuses {
+			return false, errors.New("the helper refused")
+		}
 		rec, err := mountbroker.ReadRecordReadonly(journal, path)
 		if err != nil || rec == nil || rec.State != mountbroker.Observed || rec.BootID != fmt.Sprintf("boot-%d", m.boot) {
 			return false, nil
@@ -174,6 +184,21 @@ func newSimMac(t *testing.T) *simMac {
 		m.unmount()
 		c, _ := newNFSMountCreator()
 		return true, c.RetireWithHelperProof(ctx, *rec, mountbroker.HelperRetirement{OpID: mountbroker.HelperOpID(*rec), State: mountbroker.HelperRetiredState}, func() error { return nil })
+	}
+	noMountCommand = func() error {
+		if m.mountRuns {
+			return errors.New("a mount command runs")
+		}
+		return nil
+	}
+	recoveryPacing(t, 0, 0)
+	// The simulated service gives up after some tries; a real one goes on.
+	waitForRecovery = func(context.Context, time.Duration) bool {
+		if m.afterTry != nil {
+			m.afterTry()
+		}
+		m.tries++
+		return m.tries%5 != 0
 	}
 	socket := filepath.Join(base, "o.sock") // the production path is too long under a test folder
 	shutdownOwnerSocketPath = func() (string, error) { return socket, nil }
@@ -430,6 +455,48 @@ var lifecycleEvents = []lifecycleEvent{
 	{"logout", func(m *simMac) { m.quit(); m.dropEngine(); m.login++; m.serviceStart() }, true, false},
 	{"restart", func(m *simMac) { m.quit(); m.reboot(); m.serviceStart() }, true, false},
 	{"crash", func(m *simMac) { m.dropEngine(); m.serviceStart() }, true, false},
+	// The helper never answers the new service. The old mount goes away after
+	// some tries, or before the user's next step.
+	{"crash without the helper", func(m *simMac) {
+		m.dropEngine()
+		m.helperRefuses = true
+		m.afterTry = func() {
+			if m.tries == 2 {
+				m.unmount()
+			}
+		}
+		m.serviceStart()
+	}, true, false},
+	{"crash without the helper, mount gone late", func(m *simMac) {
+		m.dropEngine()
+		m.helperRefuses = true
+		m.serviceStart()
+		if m.mounted() && globalServer != nil {
+			m.t.Fatal("started over a mount that is still there")
+		}
+		m.unmount()
+	}, true, false},
+	{"crash with the owner, mount gone late", func(m *simMac) {
+		m.dropEngine()
+		m.killOwner()
+		m.helperRefuses = true
+		m.serviceStart()
+		m.unmount()
+	}, true, false},
+	{"crash between mount and record, mount gone late", func(m *simMac) {
+		m.pendingAdmission()
+		m.dropEngine()
+		m.helperRefuses = true
+		m.serviceStart()
+		m.unmount()
+	}, true, false},
+	{"crash between mount and record", func(m *simMac) {
+		m.pendingAdmission()
+		m.dropEngine()
+		m.helperRefuses = true
+		m.afterTry = func() { m.unmount() }
+		m.serviceStart()
+	}, true, false},
 	{"power loss while mounting", func(m *simMac) {
 		m.pendingAdmission()
 		m.reboot()
