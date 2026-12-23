@@ -14,6 +14,7 @@
 #   SS_STRICT=1                 fail also on what README.md calls known
 #   SS_ENV="JM_X=1"             extra settings for the server
 #   SS_OUT=DIR                  keep the report and the servers' logs there
+#   SS_LIMIT=600                seconds after which a lab that hangs says where, and ends
 #   SS_KEEP=1                   leave the containers up
 #
 # One Redis, one object store and one container with the clients, in a private
@@ -121,5 +122,5 @@ fi
 log "running"
 ok=0
 client python3 /bin2/probe.py --saves "${SS_SAVES:-10}" --ways "${SS_WAYS:-textedit:36,quick:4,preview:4,blender:4,late:8}" \
-  --mounts "${SS_MOUNTS:-noac,product}" --export "$A" ${SS_STRICT:+--strict} | tee "$OUT/result.txt" || ok=1
+  --mounts "${SS_MOUNTS:-noac,product}" --export "$A" --limit "${SS_LIMIT:-600}" ${SS_STRICT:+--strict} | tee "$OUT/result.txt" || ok=1
 exit "$ok"

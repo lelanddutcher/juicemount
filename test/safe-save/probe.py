@@ -2,6 +2,7 @@
 import argparse
 import collections
 import errno
+import faulthandler
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ ap.add_argument("--saves", type=int, default=10)
 ap.add_argument("--ways", default="textedit:36,quick:4,preview:4,blender:4,late:8")
 ap.add_argument("--mounts", default="noac,product")
 ap.add_argument("--wait", type=float, default=60, help="seconds that a save has to reach the server")
+ap.add_argument("--limit", type=float, default=600, help="seconds after which the lab says where it hangs, and ends")
 ap.add_argument("--strict", action="store_true", help="a deleted name that the second client keeps fails the lab too")
 ap.add_argument("--export", required=True, help="the path that the server exports")
 args = ap.parse_args()
@@ -56,6 +58,24 @@ def sha(p):
             if e.errno != errno.ESTALE or not again:
                 return name(e)
             count["stale once"] += 1
+
+
+def watchdog():
+    """Say how far it is; a lab that hangs says where, and ends."""
+    while time.time() - T0 < args.limit:
+        time.sleep(30)
+        print("%4.0f s: %d saves, %d reads, %d things wrong" % (time.time() - T0, count["saves"], count["reads"], len(events)), file=sys.stderr, flush=True)
+    print("no end after %d s. Each thread, and what the kernel does for it:" % args.limit, file=sys.stderr)
+    faulthandler.dump_traceback()
+    for t in os.listdir("/proc/self/task"):
+        with open("/proc/self/task/%s/wchan" % t) as f:
+            print(t, f.read(), file=sys.stderr)
+    sys.stderr.flush()
+    os.system("pkill -QUIT jm5")  # both servers write their goroutines to their logs
+    os._exit(3)
+
+
+threading.Thread(target=watchdog, daemon=True).start()
 
 
 class Wire(threading.local):
