@@ -27,12 +27,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
+	"golang.org/x/sys/unix"
 )
 
 func main() {
@@ -460,8 +460,8 @@ func (l *lab) done(at string) {
 	log.Printf("done editing at %s: %s", at, bytes.TrimSpace(b))
 }
 
-func (l *lab) stat(name string) (st syscall.Stat_t, err error) {
-	return st, syscall.Lstat(filepath.Join(l.truth, l.dir, name), &st)
+func (l *lab) stat(name string) (st unix.Stat_t, err error) {
+	return st, unix.Lstat(filepath.Join(l.truth, l.dir, name), &st)
 }
 
 func (l *lab) changeNow(f *file, old time.Time) error {

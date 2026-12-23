@@ -2004,7 +2004,7 @@ func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase, over bool) error {
 		err := s.db.QueryRow(`SELECT sha256, claim_sha256, claim_size, claim_earlier FROM spool_entries
 		 WHERE id=? AND drain_state=? AND base_ino=? AND base_ctime_ns=?`, id, DrainDraining, cIno, spoolBaseCtimeClaim).
 			Scan(&now, &sent, &sentLen, &earlier)
-		if err == nil && !(len(sent) == sha256.Size && bytes.Equal(sent, now)) {
+		if err == nil && !bytes.Equal(sent, now) {
 			earlier = addSentRecord(earlier, sent, sentLen)
 		} else if err != nil && !errors.Is(err, sql.ErrNoRows) { // no rows: the file was not claimed yet
 			return fmt.Errorf("spool claim base %d: %w", id, err)
