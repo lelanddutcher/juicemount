@@ -481,6 +481,23 @@ func TestARenamedFolderIsNeverListedEmpty(t *testing.T) {
 	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
 }
 
+// The rename overtakes a folder read that has written a file's new row but does
+// not show it yet.
+func TestAFolderReadHalfWayDuringARename(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	clip := *r.s.LookupByPath("Day1/clip1.mov")
+	clip.Path, clip.ParentPath, clip.Version = "Day1_selects/clip1.mov", "Day1_selects", MirrorToken{}
+	if err := r.s.bulkInsertAbsentBatch([]*Entry{&clip}, true); err != nil {
+		t.Fatal(err)
+	}
+	r.rename("Day1", "Day1_selects", 10, true)
+	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+	if e := r.s.LookupByInode(clip.Inode); e == nil || e.Path != clip.Path {
+		t.Errorf("the file's handle leads to %v, want %s", e, clip.Path)
+	}
+}
+
 // Requests that wait for a large folder leave slots for the others of their
 // kind, and an open file waits only for its own row.
 func TestWhoWaitsForAMovingFolder(t *testing.T) {
