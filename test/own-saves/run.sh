@@ -5,6 +5,7 @@
 #   run.sh                      build, 1,000 saves, check, restart, clean up
 #   OS_NAMES=50 OS_SAVES=2      fewer files, fewer saves of each
 #   OS_FEED=0s OS_REFRESH=0     without the late feed / the repeated refreshes
+#   OS_REFUSE=5                 the server refuses about each 5th WRITE (see README.md)
 #   OS_WAY=finder               one way to save (see main.go)
 #   OS_JM5=/path/to/jm5         another build of the server (a before/after)
 #   OS_ENV="JM_X=1"             extra settings for the server
@@ -42,10 +43,19 @@ trap cleanup EXIT
 mkdir -p "$WORK/bin" "$OUT"
 chmod 755 "$WORK" "$WORK/bin"
 TAGS=nosqlite,nomysql,nopg,notikv,nobadger,noetcd
+OVERLAY=()
+if [ "${OS_REFUSE:-0}" != 0 ]; then
+  # Two files of the nfs package differ in this build: one call more, and what it does.
+  sed 's/^func (jfs \*juiceFS) AnnounceWrite(.*{$/&\n\tlabRefuse(jfs)/' "$ROOT/nfs/refused_write.go" > "$WORK/refused_write.go"
+  grep -q labRefuse "$WORK/refused_write.go" || die "nfs/refused_write.go has no AnnounceWrite"
+  printf '{"Replace":{"%s":"%s","%s":"%s"}}' "$ROOT/nfs/refused_write.go" "$WORK/refused_write.go" \
+    "$ROOT/nfs/zz_lab_refuse.go" "$HERE/refuse/refuse.go" > "$WORK/overlay.json"
+  TAGS="$TAGS,ownsaveslab" OVERLAY=(-overlay "$WORK/overlay.json")
+fi
 if [ -n "${OS_JM5:-}" ]; then
   cp "$OS_JM5" "$WORK/bin/jm5"
 else
-  (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -tags "$TAGS" -o "$WORK/bin/jm5" ./cmd/jm5)
+  (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath "${OVERLAY[@]}" -tags "$TAGS" -o "$WORK/bin/jm5" ./cmd/jm5)
 fi
 (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -o "$WORK/bin/own-saves" ./test/own-saves)
 IMAGE="${OS_IMAGE:-jm-own-saves:local}"
@@ -74,7 +84,7 @@ done
 docker exec -d "$NAME" /bin2/own-saves feed -listen 127.0.0.1:6380 -to "$NAME-redis:6379" -max "${OS_FEED:-3s}"
 
 start() { # jm5 over mount a, reading Redis through the slow feed; prints its export path
-  client sh -c "cd /var/jm/a && { [ ! -f jm5.log ] || mv jm5.log jm5.log.1; } && : > jm5.log && HOME=/var/jm/a JM_SPOOL_SWEEP_IDLE_SEC=1 ${OS_ENV:-} \
+  client sh -c "cd /var/jm/a && { [ ! -f jm5.log ] || mv jm5.log jm5.log.1; } && : > jm5.log && HOME=/var/jm/a JM_SPOOL_SWEEP_IDLE_SEC=1 JM_LAB_REFUSE=${OS_REFUSE:-0} ${OS_ENV:-} \
     JM_NET_FORCE_CLASS=${OS_CLASS:-medium} JM_SPOOL_ENABLE=1 JM_SPOOL_DIR=/var/jm/a/spool JM_SPOOL_SIZE_GB=4 \
     nohup /bin2/jm5 --redis redis://127.0.0.1:6380/1 --fuse-path /mnt/a --no-fuse --no-mount --log-level ${OS_LOG:-info} \
     --listen 127.0.0.1:21049 --metrics-addr 127.0.0.1:21050 --db /var/jm/a/metadata.db >> jm5.log 2>&1 & echo \$! > /var/jm/a/pid"
@@ -95,6 +105,7 @@ REFRESH=()
 log "running"
 ok=0
 client /bin2/own-saves run -export "$X" -mount /mnt/b -idle 1s -names "${OS_NAMES:-200}" -saves "${OS_SAVES:-5}" \
-  -workers "${OS_WORKERS:-16}" -seed "${OS_SEED:-1}" -only "${OS_WAY:-}" "${REFRESH[@]}" | tee "$OUT/report.json" || ok=1
+  -workers "${OS_WORKERS:-16}" -seed "${OS_SEED:-1}" -only "${OS_WAY:-}" \
+  -log /var/jm/a/jm5.log -refuses="$([ "${OS_REFUSE:-0}" = 0 ] && echo false || echo true)" "${REFRESH[@]}" | tee "$OUT/report.json" || ok=1
 log "$([ "$ok" = 0 ] && echo PASS || echo FAIL)"
 exit "$ok"

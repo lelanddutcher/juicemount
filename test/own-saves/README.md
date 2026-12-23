@@ -5,6 +5,7 @@ connections. No other client writes. Afterwards every save must be uploaded, wit
 
     test/own-saves/run.sh                          # 200 names x 5 saves
     OS_NAMES=60 OS_SAVES=3 test/own-saves/run.sh   # under a minute
+    OS_REFUSE=5 test/own-saves/run.sh              # with refused WRITEs
     OS_JM5=/path/to/other/jm5 test/own-saves/run.sh   # the same against another build
 
 It needs Docker with `/dev/fuse`. It makes one private network and three containers named `jm-own-saves-*`, and removes them.
@@ -25,5 +26,11 @@ behind other calls. That measures the disk, and it takes ten times as long.
 | `wrong_through_nfs` | the server shows another size or other bytes | 0 |
 | `ghost_names` | names that are listed but were renamed or deleted | 0 |
 | `try_later` | how often the client had to send a call again | no limit |
+| `refused_writes` | how many WRITEs the server refused because their row changed | more than 0 with `OS_REFUSE` |
+| `settle_seconds` | from the last save to the end of the last upload | no limit; more than 45 means that a save was held for nothing |
+
+Without `OS_REFUSE` hardly any WRITE is refused, and the run says nothing about `nfs/refused_write.go`. With `OS_REFUSE=5` the
+script builds a server with one more call (`refuse/refuse.go`): it makes a new row for the file of about each 5th WRITE, after the
+lookup of its handle and before its turn. A WRITE to a save that waits and a WRITE to a file on the volume are refused then.
 
 `-seed` picks the order of the saves. Two runs with one seed differ, because the timing does.

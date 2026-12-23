@@ -539,6 +539,10 @@ func content(r *rand.Rand, name string, gen, size int) []byte {
 	return b
 }
 
+// refusedWrite is in the server's log for each WRITE that it refused because its
+// row changed, and that the client must send again.
+const refusedWrite = "(mount wedged): mirror observation no longer current"
+
 type report struct {
 	Saves       int               `json:"saves"`
 	Seconds     float64           `json:"seconds"`
@@ -550,6 +554,8 @@ type report struct {
 	WrongHere   int               `json:"wrong_through_nfs"`
 	Ghosts      int               `json:"ghost_names"`
 	Jukebox     int               `json:"try_later"`
+	Refused     int               `json:"refused_writes"`
+	Settle      float64           `json:"settle_seconds"`
 	Failures    []string          `json:"failures,omitempty"`
 	Examples    map[string]string `json:"examples,omitempty"`
 }
@@ -578,6 +584,8 @@ func run(args []string) error {
 	seed := fs.Uint64("seed", 1, "")
 	only := fs.String("only", "", "one way to save")
 	meta := fs.String("meta", "", "Redis address: repeat refreshes that carry nothing new")
+	logFile := fs.String("log", "", "the server's log: count the refused WRITEs")
+	refuses := fs.Bool("refuses", false, "the server is built to refuse WRITEs: 0 refused ones is a failure")
 	every := fs.Duration("refresh", 100*time.Millisecond, "")
 	_ = fs.Parse(args)
 
@@ -657,13 +665,22 @@ func run(args []string) error {
 	wg.Wait()
 	rep := report{Saves: *names * *gens, Seconds: time.Since(start).Seconds(), Jukebox: int(jbox.Load())}
 	rep.Failed, rep.Failures = len(l.fails), l.fails
+	settling := time.Now()
 	l.settle(&rep)
+	rep.Settle = time.Since(settling).Seconds()
 	stop()
 	time.Sleep(4 * time.Second) // the last late echoes
 	l.judge(first, *dir, &rep)
+	if *logFile != "" {
+		b, err := os.ReadFile(*logFile)
+		if err != nil {
+			return err
+		}
+		rep.Refused = bytes.Count(b, []byte(refusedWrite))
+	}
 	out, _ := json.MarshalIndent(rep, "", "  ")
 	fmt.Println(string(out))
-	if rep.Failed+rep.Stuck+rep.Conflicts+rep.EmptyOrGone+rep.Wrong+rep.WrongHere+rep.Ghosts > 0 {
+	if rep.Failed+rep.Stuck+rep.Conflicts+rep.EmptyOrGone+rep.Wrong+rep.WrongHere+rep.Ghosts > 0 || *refuses && rep.Refused == 0 {
 		os.Exit(1)
 	}
 	return nil
