@@ -456,3 +456,29 @@ func TestAnUploadBeforeTheRenamedFolderIsReadIsNotTheFormerVersion(t *testing.T)
 		r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
 	}
 }
+
+// A WRITE of this client runs while a teammate's rename of the folder arrives.
+// Its row waits at the old path, and nobody may see the new folder without it.
+func TestAFolderRenameDuringAWrite(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	r.list(10, "clip1.mov", 11, false, 1000)
+	r.list(10, "clip2.mov", 12, false, 2000)
+	r.list(10, "sub", 13, true, 0)
+	var writing atomic.Bool
+	writing.Store(true)
+	r.s.SetForegroundOwner(func(p string) bool { return writing.Load() && p == "Day1/clip1.mov" })
+	r.rename("Day1", "Day1_selects", 10, true)
+	r.drainMoves(t)
+	if _, whole := r.s.AwaitSubtreeMove("Day1_selects", 0, WaitName, 50*time.Millisecond); whole {
+		t.Errorf("the folder is served as %v while a WRITE holds clip1.mov", r.names(t, "Day1_selects"))
+	}
+	if _, free := r.s.AwaitSubtreeMove("Day1_selects/clip2.mov", 12, WaitRead, 0); !free {
+		t.Error("a READ of another file waits for the WRITE")
+	}
+	writing.Store(false)
+	if _, whole := r.s.AwaitSubtreeMove("Day1_selects", 0, WaitName, 5*time.Second); !whole {
+		t.Fatal("the rename did not end")
+	}
+	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+}

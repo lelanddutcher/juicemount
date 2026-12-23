@@ -83,7 +83,7 @@ type subtreeMove struct {
 	largest   int                 // the largest chunk
 	kept      map[string]struct{} // source paths that stay
 	saves     map[string]struct{} // those with a save that waited in any pass
-	owned     bool                // a kept row belongs to a running local operation
+	owned     map[string]struct{} // those that a running local operation owns
 	standIns  []string            // folders made for the kept rows
 	dirs      []string            // moved folders, new paths
 	started   time.Time
@@ -255,7 +255,9 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		_, path := held.paths[e.Path]
 		_, inode := held.inodes[e.Inode]
 		owned := s.ForegroundOwned(e.Path)
-		m.owned = m.owned || owned
+		if owned {
+			m.owned[e.Path] = struct{}{}
+		}
 		if pending != nil && pending(e.Path) {
 			m.saves[e.Path] = struct{}{}
 		}
@@ -587,7 +589,7 @@ func (rc *RedisClient) announceFolderMoveLocked(old, new string, reread uint64) 
 		return nil
 	}
 	m := &subtreeMove{old: old, new: new, reread: reread, passes: 1,
-		kept: make(map[string]struct{}), started: time.Now(), done: make(chan struct{})}
+		kept: make(map[string]struct{}), owned: make(map[string]struct{}), started: time.Now(), done: make(chan struct{})}
 	rc.store.announceMove(m)
 	return m
 }
@@ -660,7 +662,7 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		rc.oweFullScan()
 	}
 	rc.store.followSyntheticHandles(m)
-	if folders := rc.foldersOfFormerVersions(m); len(folders) > 0 {
+	if folders := rc.foldersShortOfAFile(m); len(folders) > 0 {
 		m.rowsDone.Store(true)
 		rc.background.Add(1)
 		go rc.endMoveAfterReading(m, folders)
@@ -682,12 +684,12 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 	for _, d := range append(m.dirs, m.new, path.Dir(m.old), path.Dir(m.new)) {
 		rc.store.NoteDirectoryChanged(d)
 	}
-	if m.owned && m.reread == 0 {
+	if len(m.owned) > 0 && m.reread == 0 {
 		if e := rc.store.LookupByPath(m.new); e != nil {
 			m.reread = e.Inode
 		}
 	}
-	if m.owned && !syntheticInode(m.reread) {
+	if len(m.owned) > 0 && !syntheticInode(m.reread) {
 		rc.deferOwnedDir(m.reread) // once the local operation has published
 	} else {
 		rc.requeueDir(m.reread)

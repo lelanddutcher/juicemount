@@ -530,31 +530,53 @@ func (rc *RedisClient) childInode(dir, name string) (uint64, error) {
 	return inode, nil
 }
 
-// foldersOfFormerVersions returns the moved folders that miss a file: a save of
-// this client over it stays at the old path, and only the volume knows what the
-// former version is.
-func (rc *RedisClient) foldersOfFormerVersions(m *subtreeMove) []uint64 {
+// foldersShortOfAFile returns the moved folders that miss a file whose row stays
+// at the old path: a save of this client is over it, and only the volume knows
+// the former version, or a WRITE of this client is changing it now.
+func (rc *RedisClient) foldersShortOfAFile(m *subtreeMove) []uint64 {
 	var folders []uint64
-	for p := range m.saves {
-		e := rc.store.LookupByPath(p)
-		if e == nil || !rc.store.SavedOver(e.Inode, p) {
-			continue
-		}
+	add := func(p string) {
 		at := rc.store.LookupByPath(m.new + path.Dir(p)[len(m.old):])
 		if at != nil && at.IsDir && !syntheticInode(at.Inode) && !slices.Contains(folders, at.Inode) {
 			folders = append(folders, at.Inode)
 		}
 	}
+	for p := range m.saves {
+		if e := rc.store.LookupByPath(p); e != nil && rc.store.SavedOver(e.Inode, p) {
+			add(p)
+		}
+	}
+	for p := range m.owned {
+		add(p)
+	}
 	return folders
 }
 
-// endMoveAfterReading ends the move once the folders list the former versions.
+// ownedMoveWait bounds how long the end of a move waits for a local operation:
+// a WRITE over a slow link takes up to 6 s.
+const ownedMoveWait = 8 * time.Second
+
+// endMoveAfterReading ends the move once the folders list all their files.
 // Requests for them wait until then.
 func (rc *RedisClient) endMoveAfterReading(m *subtreeMove, folders []uint64) {
 	defer rc.background.Done()
+	for end := time.Now().Add(ownedMoveWait); time.Now().Before(end); {
+		busy := false
+		for p := range m.owned {
+			busy = busy || rc.store.ForegroundOwned(p)
+		}
+		if !busy {
+			break
+		}
+		select {
+		case <-rc.stopCh:
+			end = time.Time{}
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	for _, inode := range folders {
 		if err := rc.reconcileDir(inode); err != nil {
-			jmlog.Info("folder rename by another client: a former version is not listed yet",
+			jmlog.Info("folder rename by another client: a file is not listed yet",
 				"folder", m.new, "error", err.Error())
 			rc.requeueDir(inode)
 		}
