@@ -232,21 +232,27 @@ What a backup leaves out:
 
 ### Copy a backup into the volume
 
-Copy into a new folder, check it, then move the files where they belong. The
-command runs in the Manager container, which has the right `juicefs` and the
-volume at `/jfs`. Type the password when it asks; it then goes through the
-environment and never onto a command line:
+This takes two steps: from the destination to a folder on the NAS, and from there
+into the volume.
+
+**1. Get the files.** The command runs in the Manager container, which has the
+right `juicefs`. It writes to `/backups`, which is `JM_BACKUP_DIR` on the NAS
+(default `<data>/backups`). There must be room for the files: if not, restore one
+folder at a time. Do not use `/jfs` as the target: this container has no volume
+there, and the files would land in the container itself. Type the password when
+the command waits for it; it then goes through the environment and never onto a
+command line:
 
 ```bash
 M=$(docker compose ps -q juicemount-manager)
 read -rs JM_SYNC_PASSWORD; export JM_SYNC_PASSWORD
 docker exec -e JM_SYNC_PASSWORD "$M" juicefs sync --exclude '.juicemount-metadata/' \
-  sftp://<user>@<host>:<port>:<folder>/<path>/ file:///jfs/restored/
+  sftp://<user>@<host>:<port>:<folder>/<path>/ file:///backups/restored/
 unset JM_SYNC_PASSWORD
 ```
 
-Keep the `--exclude` for every kind. Without it a metadata dump would land in the
-volume, where every Mac can read the names of all files.
+Keep the `--exclude` for every kind. Without it a metadata dump would reach the
+volume in step 2, where every Mac can read the names of all files.
 
 For the other kinds, change the `-e` names and the source address:
 
@@ -267,12 +273,17 @@ For the other kinds, change the `-e` names and the source address:
 - For B2 the endpoint host looks like `s3.us-west-002.backblazeb2.com`.
 - To get the metadata dump itself, use the same command without `--exclude`, with
   the source address `…/<path>/.juicemount-metadata/` and the target
-  `file:///backups/metadata/`. That is `JM_BACKUP_DIR` on the NAS, outside the
-  volume.
+  `file:///backups/metadata/`.
 
 The command ends with `Found: N, ... copied: N` and exit status 0. Any
 `failed` above 0 means that files are missing: run it again, it copies only
 what is not there yet.
+
+**2. Copy them into the volume.** In the Manager, open **Migrations**, choose the
+source `/backups/restored` and the destination `/jfs/data/restored`, and start. A
+backup to a folder needs only this step: choose `/backups/<path>`. Check the files
+from a Mac, move them where they belong, then delete `restored` in
+`JM_BACKUP_DIR`.
 
 **If the whole server is lost,** install a new server first (a new, empty
 volume), then run the same command there. Your settings and Macs come from
@@ -280,7 +291,7 @@ the files in "What else to back up", not from this copy.
 
 `test/backup-lab` runs this for all six kinds against real servers in
 containers: back up, change the files, back up again, copy into an empty
-folder, and compare the SHA-256 of every file.
+folder, and compare the SHA-256 of every file. It runs step 2 for one of them.
 
 ## The drill
 

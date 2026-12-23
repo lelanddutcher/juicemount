@@ -48,7 +48,7 @@ def sh(*args, input=None, check=True, env=None):
 def row(what, want, got, detail=""):
     ok = want == got
     rows.append(ok)
-    print("%4ds %-5s| %-52s| want %-22s| got %s%s" % (time.time() - T0, "ok" if ok else "WRONG", what, want, got, "  " + detail if detail else ""), flush=True)
+    print("%4ds %-5s| %-56s| want %-27s| got %s%s" % (time.time() - T0, "ok" if ok else "WRONG", what, want, got, "  " + detail if detail else ""), flush=True)
     return ok
 
 
@@ -94,7 +94,7 @@ class Lab:
         for f in ("redis.conf", "redis.acl"):
             shutil.copy(REPO / "server" / f, w / f)
         shutil.copytree(REPO / "server/minio", w / "minio")
-        for d in ("data", "import", "certs", "restore", "s3certs"):
+        for d in ("data", "import", "certs", "s3certs"):
             (w / d).mkdir()
         hexkey = lambda: secrets.token_hex(20)
         env = {k: hexkey() for k in (
@@ -139,12 +139,12 @@ services:
     pull_policy: never
     ports: !override ["127.0.0.1::8080"]
     environment: {SSL_CERT_FILE: /lab-certs/ca.crt}
-    volumes: [%s, %s]
+    volumes: [%s]
 %s%s%s%s
   offsite-redis: {image: %s, command: "redis-server --save '' --requirepass %s"}
 """ % (self.subnet, os.environ.get("JM_LAB_RESPPROXY_IMAGE", self.name + "-respproxy"),
        os.environ.get("JM_LAB_MANAGER_IMAGE", self.name + "-manager"),
-       q(str(w / "certs") + ":/lab-certs:ro"), q(str(w / "restore") + ":/restore"), s3("s3", True), s3("b2", False),
+       q(str(w / "certs") + ":/lab-certs:ro"), s3("s3", True), s3("b2", False),
        server("sftp", ", LAB_PUBKEY: " + q((w / "sshkey.pub").read_text().strip())), server("webdav", ""), redis, self.redis2))
 
     def up(self):
@@ -305,7 +305,7 @@ juicefs sync /root/d/ minio://minio:9000/zpool/zpool/meta/""" % name)
     def restore(self, kind, path="nightly", dest=None, flags=("--exclude", ".juicemount-metadata/")):
         """server/RESTORE.md, "Get files back from a backup": juicefs sync into an empty folder."""
         user, pw = self.login.get(kind, ("", ""))
-        out = "/restore/%s-%s" % (dest or kind, secrets.token_hex(3))
+        out = "/backups/restored/%s-%s" % (dest or kind, secrets.token_hex(3))
         q = urllib.parse.quote_plus
         uri, more, env = {
             "s3": ("s3://backup.s3.lab.test:9000/", [], {"AWS_ACCESS_KEY_ID": user, "AWS_SECRET_ACCESS_KEY": pw}),
@@ -316,7 +316,8 @@ juicefs sync /root/d/ minio://minio:9000/zpool/zpool/meta/""" % name)
             "jfs": ("jfs://second/", [], {"second": self.jfs2}),
         }[kind]
         p = self.manager_exec("juicefs", "sync", *flags, *more, uri + (path + "/" if path else ""), "file://" + out + "/", env=env, check=False)
-        host = self.work / "restore" / out.split("/")[-1]
+        host = self.work / "data" / out.lstrip("/")
+        self.restored = out
         got = {}
         if p.returncode == 0 and host.exists():
             sh("docker", "exec", self.cid("juicemount-manager"), "chmod", "-R", "a+rX", out)
@@ -451,6 +452,14 @@ def checks(lab):
     for k in KINDS:
         row("%s: backup after a change" % k, "done", second[k][0])
         row("%s: restored into an empty folder" % k, "%d of %d equal" % (len(want), len(want)), compare(want, got[k]))
+
+    # Step 2 of the page: from the folder on the NAS into the volume, as the Migrations tab does it.
+    sftp = lab.restore("sftp")
+    code, r = lab.api("POST", "/api/migrate", {"source": lab.restored, "destination": "/jfs/data/restored", "direction": "in", "options": {"preserve_structure": True, "threads": 4}})
+    state = lab.job_end(r["id"]).get("state") if code < 300 else "refused: %s" % r
+    seen = sh("docker", "exec", lab.cid("juicefs"), "sh", "-c", "cd /jfs/data/restored && find . -type f -exec sha256sum {} +", check=False).stdout.decode().splitlines()
+    in_volume = {line[66:].removeprefix("./"): line[:64] for line in seen}
+    row("restored files copied into the volume, seen by the mount", "done, %d of %d equal" % (len(want), len(want)), "%s, %s" % (state, compare(want, in_volume)), "%d files fetched" % len(sftp))
 
     # The dump lists the whole volume: it goes with a backup of /jfs only.
     for k in KINDS:
