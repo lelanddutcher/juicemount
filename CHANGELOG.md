@@ -29,6 +29,15 @@
   ready again within about a minute, and the file is not read again.
 - Without a connection, a file that is on this Mac's disk opens also when
   something beside it had changed since it was last read.
+- **A file that a teammate changed does not stay old when the app missed the
+  news.** Small files on this Mac's disk opened in their old version until the
+  next full scan. Now the app asks the server when what it knows about a file is
+  older than 30 s, for up to 64 files in one question. Ready pins are asked about
+  in turn: 256 a minute, or 64 on a slow or metered link.
+- On a far link the app gets its connection back also when it knows the blocks of
+  many files. The check at the start of a connection used to begin again and
+  again. Now it goes on where it stopped, and the app remembers fewer files that
+  are not pinned.
 - Once a minute the app asks the server again about pinned files whose folder has
   changed since they were checked. So a pinned file that somebody replaced does
   not stay ready with its old version when the app missed the news, and a save

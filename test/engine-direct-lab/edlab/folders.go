@@ -147,6 +147,56 @@ func caseFolders(l *lab, r *result) {
 	l.rec.report(r)
 }
 
+// caseReopen: 100 small files that are on this machine's disk are opened again
+// after a pause, one after the other, as an application opens a folder. The
+// server's list of a file's blocks counts for 30 s, so what this costs is the
+// questions about them. -settle is the pause (31 s), -rounds how often.
+func caseReopen(l *lab, r *result) {
+	const small, piece = 100, 64 << 10
+	pause := l.settle
+	if pause == 0 {
+		pause = 31 * time.Second
+	}
+	name := func(i int) string { return fmt.Sprintf("%s/small-%03d", l.dir, i) }
+	parallel(16, small, func(i int) {
+		must(os.MkdirAll(mate+"/"+l.dir, 0o755), "folder")
+		must(os.WriteFile(mate+"/"+name(i), content(uint64(8000+i), piece), 0o644), "small file")
+	})
+	l.launch(serverOpts{})
+	l.mount("actimeo=600") // the kernel asks nothing on its own
+	parallel(16, small, func(i int) { l.visible(name(i), piece) })
+	wrong := 0
+	pass := func() (all, longest float64) {
+		begin := time.Now()
+		for i := range small {
+			one := time.Now()
+			got, err := readUncached(vol + "/" + name(i))
+			if err != nil || sum(got) != sum(content(uint64(8000+i), piece)) {
+				wrong++
+				logf("a read failed or gave other bytes: %v", err)
+			}
+			longest = max(longest, time.Since(one).Seconds())
+		}
+		return time.Since(begin).Seconds(), longest
+	}
+	for range 3 { // the first passes fill the cache
+		pass()
+		time.Sleep(time.Second)
+	}
+	young, _ := pass()
+	var took, slowest []float64
+	for range l.rounds {
+		time.Sleep(pause)
+		all, longest := pass()
+		took, slowest = append(took, round(all)), append(slowest, round(longest))
+	}
+	r.set("seconds_for_100_files", took)
+	r.set("longest_file_s", slowest)
+	r.set("seconds_without_a_pause", round(young))
+	r.check("every read gave the right bytes", wrong == 0, "%d wrong", wrong)
+	l.rec.report(r)
+}
+
 // pinGenerations names each pin's incarnation: a pin that is made again gets
 // another one.
 func (l *lab) pinGenerations() map[string]string {
