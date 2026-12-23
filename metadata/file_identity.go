@@ -84,13 +84,12 @@ func (s *Store) noteFileLocked(name string, inode, volumeInode uint64) {
 			if name == "" {
 				return
 			}
-			s.recordSyntheticHandleLocked(inode, strings.TrimPrefix(name, "/"))
+			s.recordSyntheticHandleLocked(inode, name)
 		}
 		set(&f.local, inode, to)
 		return
 	}
 	set(&f.newest, file, f.now(to))
-	delete(f.newest, to)
 	set(&f.volume, to, file)
 }
 

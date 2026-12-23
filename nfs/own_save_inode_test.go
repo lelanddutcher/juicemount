@@ -157,19 +157,40 @@ func TestHandleFromACreateWithoutASpoolWorksAfterTheFeed(t *testing.T) {
 	h := p.srv.Handler()
 	h.SetSpool(nil, nil)
 	x := &oldHandleCase{T: t, p: p, c: p.dial(), name: "/direct.mov"}
-	fh := x.c.create(t, x.name, patternedPayload(150000, 5))
+	fh := x.c.create(t, x.name, nil) // the first WRITE comes after the feed
 	if row := p.store.LookupByPath(x.name[1:]); row == nil || !syntheticInode(row.Inode) {
 		t.Fatalf("the row is %+v before a feed ran, want a local number", row)
 	}
 	h.invalidateWriteFDs(x.name[1:], false)
 	x.fed(x.name)
 	line := []byte("written after the feed")
-	if status, err := x.c.writeAt(fh, 300, line); status != 0 || err != nil {
+	if status, err := x.c.writeAt(fh, 0, line); status != 0 || err != nil {
 		t.Errorf("status %d, %v", status, err)
 	}
 	if got := x.onVolume(x.name); !bytes.Contains(got, line) {
 		t.Error("the write is not in the file")
 	}
+}
+
+// A write through an old handle makes a row for a file that the mirror does not
+// have. Another application gets the row's number with LOOKUP, and writes only
+// after the feed has brought the file's inode.
+func TestHandleOfARowThatAWriteMadeWorksAfterTheFeed(t *testing.T) {
+	runOldHandleCases(t, map[string]func(x *oldHandleCase){"": func(x *oldHandleCase) {
+		if err := os.WriteFile(x.p.volume(x.name), patternedPayload(150000, 5), 0o644); err != nil {
+			x.Fatal(err)
+		}
+		h := x.p.srv.Handler()
+		first := h.nextSyntheticInode()
+		h.store.RecordSyntheticHandle(first, x.name[1:])
+		x.writeWorks("no row", x.name, h.export.handle(first), 300)
+		looked := x.c.handleOf(x.T, x.name)
+		if number, err := h.export.inode(looked); err != nil || number == first || !syntheticInode(number) {
+			x.Fatalf("the handle has %x, %v, want the new row's local number", number, err)
+		}
+		x.fed(x.name)
+		x.writeWorks("after the feed", x.name, looked, 400)
+	}})
 }
 
 // LOOKUP of a name that the mirror does not have asks the mount, which can take

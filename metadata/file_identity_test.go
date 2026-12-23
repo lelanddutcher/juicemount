@@ -166,6 +166,9 @@ func TestEndOfAnUploadMovesTheRowToTheUploadedFile(t *testing.T) {
 			if row.Inode != tc.want || uint64(durable) != tc.want || row.Size != 4096 || !row.Mtime.Equal(mtime) {
 				t.Errorf("the row has inode %x (SQLite %x), %d bytes, %v; want inode %x, 4096 bytes, %v", row.Inode, uint64(durable), row.Size, row.Mtime, tc.want, mtime)
 			}
+			if row.MtimeNsecKnown {
+				t.Error("the row claims to know the fraction of the second; the upload reports whole seconds")
+			}
 			if result.Inode != row.Inode || result.Published != row.Version || row.Version.Revision != before.Version.Revision+1 || row.Version.Incarnation != before.Version.Incarnation {
 				t.Errorf("the result has inode %x and %+v, the row %x and %+v, before %+v", result.Inode, result.Published, row.Inode, row.Version, before.Version)
 			}
@@ -194,6 +197,30 @@ func TestEndOfAnUploadMovesTheRowToTheUploadedFile(t *testing.T) {
 			}
 			if err := s.ApplyLegacyDrainEffects(DrainCommitItem{SpoolID: id, NFSPath: name, SpoolFile: "/spool/files/" + name, Size: 4096, Mtime: mtime, BackingIdentity: "1:77"}, result, func(DrainCommitResult) {}); err != nil {
 				t.Errorf("the rest of the completion refuses the row: %v", err)
+			}
+		})
+	}
+}
+
+// The end of an upload leaves the row's number alone if the upload did not say
+// which file it made, and in a row that is not of a file.
+func TestEndOfAnUploadKeepsARowItCannotMove(t *testing.T) {
+	for _, tc := range []struct {
+		what    string
+		folder  bool
+		backing string
+	}{{"no inode reported", false, ""}, {"the row is a folder", true, "1:77"}} {
+		t.Run(tc.what, func(t *testing.T) {
+			s, spool := openStoreWithSpool(t)
+			id := seedReadyRow(t, s, spool, "cut.mov", 4096)
+			if err := s.Insert(MakeEntry("cut.mov", tc.folder, 100, time.Unix(1700000000, 0), 42)); err != nil {
+				t.Fatal(err)
+			}
+			if result, err := s.DrainComplete(DrainCommitItem{SpoolID: id, NFSPath: "cut.mov", SpoolFile: "/spool/files/cut.mov", Size: 4096, Mtime: time.Unix(1700000500, 0), BackingIdentity: tc.backing, Inode: 1<<63 | 9}); err != nil || !result.Done {
+				t.Fatalf("%+v, %v", result, err)
+			}
+			if row := s.LookupByPath("cut.mov"); row.Inode != 42 || row.IsDir != tc.folder {
+				t.Errorf("the row is %+v, want inode 42", row)
 			}
 		})
 	}
