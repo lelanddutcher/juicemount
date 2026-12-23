@@ -2792,8 +2792,11 @@ func (h *JuiceMountHandler) fromHandle(handle []byte, kind metadata.WaitKind) (b
 		// entry is NOT promoted back into pathCache/childrenIdx, so READDIR and
 		// LOOKUP continue to see the name as deleted. Deleted principal files
 		// retain normal ESTALE behavior.
+		// So does a "._" file that the server lost, without this Mac's doing: a
+		// tombstone would show it to macOS for as long as the handle lives, and
+		// take the next tag and drop it.
 		if confirmedGone {
-			if shadow, ok := h.store.LookupRecentlyEvicted(inode); ok &&
+			if shadow, ok := h.store.LookupRecentlyEvicted(inode); ok && !shadow.Lost &&
 				(shadow.IsDir || isSidecarName(path.Base(shadow.Path))) {
 				return h.deletedHandleFromShadow(inode, shadow)
 			}
@@ -3455,18 +3458,13 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 			} else if rc := jfs.handler.redisClient.Load(); rc != nil && rc.RecentlyDegraded(60*time.Second) {
 				// Treat the cache entry as authoritative. Skip purge.
 			} else if strings.HasPrefix(path.Base(filename), "._") {
-				// QA-31 (2026-06-28): NEVER phantom-purge a ._AppleDouble sidecar.
-				// macOS writes one ._X per copied item; the handler deliberately
-				// scan-filters ._* out of the backend SCAN (see ReadDir), so the
-				// SCAN never re-confirms them and "FUSE says ENOENT" is an
-				// unreliable phantom signal for them — a ._ file already drained
-				// out of the spool index (HasPending==false) but still transiently
-				// ENOENT on FUSE would be wrongly purged, destroying the inode→
-				// handle mapping → FromHandle STALE → intermittent copy stall
-				// (the residual 1-per-960 that slipped the spool guard). ._
-				// sidecars are transient metadata; a lingering cache entry is
-				// harmless (overwritten on the next create), so keeping it is
-				// strictly safer than risking a STALE on Finder's open handle.
+				// Do not look at the volume here: macOS stats a "._" file for
+				// every file it copies or lists, and the mount alone can say
+				// "not there" of one that was just uploaded (QA-31: STALE in 1 of
+				// 960 copies). The row of one that is gone does harm: no Mac app
+				// can save the main file then. The read that follows the stat
+				// finds it out and drops it (dropGhostSidecar), as do the folder
+				// refresh and the full scan (metadata/ghost_sidecar.go).
 			} else if spool := jfs.handler.spool.Load(); spool != nil && spool.KeepsName(filename) {
 				// QA-30 Layer D, on-Stat purge twin (2026-06-28): NEVER purge a
 				// spool-pending file. A file Finder wrote-and-closed sits in the
@@ -4911,14 +4909,9 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 					return nil, err
 				}
 				if strings.HasPrefix(path.Base(filename), "._") {
-					// QA-31 (2026-06-28): NEVER phantom-purge a ._AppleDouble sidecar
-					// on open. They are scan-filtered from the backend SCAN, so FUSE
-					// ENOENT is an unreliable phantom signal; a drained-and-evicted ._
-					// file (HasPending==false) that is transiently ENOENT would be
-					// wrongly purged -> FromHandle STALE -> intermittent stall. Sidecars
-					// are transient; keep the entry, just return ENOENT. See the Stat gate.
-					jmlog.Debug("open ENOENT on ._ sidecar - NOT purging (scan-filtered, transient)",
-						"path", filename)
+					// The mount's word is not enough: a row that went while the
+					// mount was behind gave STALE in the middle of a copy (QA-31).
+					jfs.handler.dropGhostSidecar(filename)
 					return nil, err
 				}
 				// The mirror can be behind a teammate's rename of the file or

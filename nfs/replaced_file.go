@@ -577,6 +577,9 @@ func (f *cachedFile) successorFile(cause error) (*cachedFile, error) {
 	row, lease, err := f.handler.reopenReplaced(f.inode, name, cause)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			if f.handler.dropGhostSidecar(name) {
+				return nil, fmt.Errorf("%q: %w", name, fs.ErrNotExist) // macOS does without tags
+			}
 			err = errFileReplaced // the retry's lookup reports it gone
 		}
 		return nil, err

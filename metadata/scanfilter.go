@@ -33,10 +33,9 @@ import (
 //     while its rows cycled in pruneAbsent.
 //   - `._` AppleDouble sidecars are NOT name-filtered by the SCAN: a drained
 //     `._` file exists in Redis under a root-resolvable dentry and IS
-//     returned. Only un-drained (spool-only) sidecars are absent from Redis,
-//     and the pre-existing `._` guards (pruneAbsent ladder, scopedPrune,
-//     collectFastPathPrunes) already handle that. `._` therefore does NOT
-//     belong in this filter — its push handling is deliberately unchanged.
+//     returned, and so does HGETALL. Only un-drained (spool-only) sidecars
+//     are absent from Redis; ghost_sidecar.go keeps their rows. `._` therefore
+//     does NOT belong in this filter.
 //
 // SINGLE SOURCE OF TRUTH: scanFilteredPath MUST stay in lockstep with the
 // SCAN's effective exclusions above. If luaScanBatch / syncMetadata's path

@@ -1765,7 +1765,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 	// guards syncMetadata uses (Layer C pin guard, Layer A FUSE-present guard).
 	// Reusing these guards is mandatory to not re-open the QA-30 ESTALE bug.
 	// storeParent (not parentPath) is the children-index key — see above.
-	ownedSpared, err := rc.scopedPruneOwned(storeParent, freshNames, &token)
+	ownedSpared, err := rc.scopedPruneOwned(storeParent, freshNames, &token, from)
 	if err != nil {
 		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
 			return errFolderChanged
@@ -1890,15 +1890,16 @@ func (rc *RedisClient) scopedPrune(parentPath string, freshNames map[string]stru
 }
 
 func (rc *RedisClient) scopedPruneWithToken(parentPath string, freshNames map[string]struct{}, token *scanBaselineToken) error {
-	_, err := rc.scopedPruneOwned(parentPath, freshNames, token)
+	_, err := rc.scopedPruneOwned(parentPath, freshNames, token, nil)
 	return err
 }
 
 // scopedPruneOwned is scopedPruneWithToken that spares (with their ancestors)
 // rows a foreground mutation owns and reports whether it spared any, so the
 // caller requeues the folder instead of treating it as a failure
-// (foreground_owner.go; review H1 of #100).
-func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string]struct{}, token *scanBaselineToken) (ownedSpared bool, err error) {
+// (foreground_owner.go; review H1 of #100). from has the rows' versions from
+// before the listing was asked for: a "._" row that is not among them stays.
+func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string]struct{}, token *scanBaselineToken, from map[string]MirrorToken) (ownedSpared bool, err error) {
 	children, err := rc.store.ListChildren(parentPath)
 	if err != nil || len(children) == 0 {
 		return ownedSpared, nil
@@ -1927,6 +1928,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	}
 
 	var candidates []string // internal paths to delete
+	lostSidecars := make(map[string]bool)
 	candidateEntries := make(map[string]*Entry)
 	for _, ch := range children {
 		if _, present := freshNames[ch.Name]; present {
@@ -1940,22 +1942,19 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		// later entries made valid files disappear between close and reopen in
 		// the live multi-track FUSE workflow. LocalOnly is the authoritative
 		// publication-gap guard; explicit local Remove already deletes the row.
-		if ch.LocalOnly {
+		sidecar := AppleDouble(ch.Name) && !ch.IsDir
+		if ch.LocalOnly && !sidecar {
 			continue
 		}
-		// === `._` AppleDouble guard (release-battery ._dirN had_shadow STALE) ===
-		// `._` sidecars are scan-filtered from the backend SCAN, so they are
-		// ALWAYS absent from freshNames even when they legitimately exist (Mac-
-		// written + drained) — making "absent from Redis" a FALSE delete signal
-		// for them specifically. They're managed Mac-side via the explicit Remove
-		// path, never the reconcile. Pruning a `._` entry whose path-stable
-		// Track-B handle the kernel still holds Forgets it → FromHandle STALE
-		// (the `._dir8` had_shadow:true / path_sidecar:true STALE the release
-		// battery's 06/08 caught — data stayed intact, but it tripped the strict
-		// zero-Finder-error bar). The Stat/Open phantom-purge already skips `._`
-		// for exactly this reason; the reconcile prune must too.
-		if strings.HasPrefix(ch.Name, "._") {
-			continue
+		// A "._" row goes like any other, on stronger proof (ghost_sidecar.go).
+		// This also keeps the row of a save that is on its way: dropped, it left
+		// macOS with a STALE handle in the middle of a copy ("._dir8" in the
+		// release battery).
+		if sidecar {
+			if before, had := from[ch.Path]; !had || before != ch.Version || !rc.sidecarMayGo(ch) {
+				continue
+			}
+			lostSidecars[ch.Path] = true
 		}
 		// Task #78: internal-namespace DESCENDANT rows (.trash/…,
 		// .juicemount/…) are managed by the one-time open-GC + push-insert
@@ -2127,7 +2126,8 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 			if isOwned {
 				ownedSpared = true
 			}
-			if !e.LocalOnly && !isPinned && !isSpoolPending && !isOwned {
+			localOnly := e.LocalOnly && !lostSidecars[e.Path]
+			if !localOnly && !isPinned && !isSpoolPending && !isOwned {
 				continue
 			}
 			spared++
@@ -2164,7 +2164,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		return ownedSpared, nil
 	}
 	err = rc.fencedScanMutation(token, func() error {
-		return rc.store.DeletePathsConditional(toDelete)
+		return rc.store.DeleteLost(toDelete)
 	})
 	if IsForegroundOwned(err) {
 		// An owner began after the spare above: nothing deleted, try again.

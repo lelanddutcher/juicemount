@@ -100,6 +100,13 @@
   when their `._` file uploads before the file they belong to. macOS deleted
   such a `._` file on JuiceMount's internal mount without a message. Attributes
   lost earlier do not come back; copy the file again if you need them.
+- Preview, TextEdit and other Mac apps can save a file again whose `._` file is
+  gone from the server ("The file doesn't exist"). The Mac kept listing such a
+  `._` file for as long as its main file existed, also after a restart. macOS
+  then found the name, could not read it, and gave up the save. Now the name goes
+  with the next change in the folder, the next full read of the volume, or the
+  first program that reads it. Tags that were lost do not come back; the next one
+  you set stays. `JM_PRUNE_APPLEDOUBLE=0` turns this off.
 - One damaged or half-finished save no longer stops the whole volume at the next
   start. JuiceMount keeps the file and lists it with the reason, and everything
   else starts. An upload that a crash interrupted goes on by itself. It

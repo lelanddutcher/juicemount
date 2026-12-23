@@ -1105,9 +1105,9 @@ func (rc *RedisClient) Reconnect() error {
 // #73). It walks rc.pruneAbsent (single-writer: only syncMetadata's
 // goroutine), finds subtree ROOTS (absent paths whose parent is not absent),
 // FUSE-Lstat-confirms each root, and returns every absent path under a
-// confirmed-deleted root — removing them from pruneAbsent. `._` AppleDouble
-// sidecars are never included (scan-filtered from Redis; absence there is not
-// a delete signal — symmetric with the ladder's and scopedPrune's guard).
+// confirmed-deleted root — removing them from pruneAbsent. A "._" file goes
+// under the conditions of ghost_sidecar.go; an unchanged Store since the SCAN
+// began (ScanDeletePathsBatch) shows that its row did not change.
 //
 // Bounded three ways (root count, wall time, rows per cycle); `capped=true`
 // means work remains and the caller should schedule an immediate follow-up
@@ -1139,24 +1139,34 @@ func (rc *RedisClient) collectFastPathPrunes(skipIncrement bool) (fastConfirmed 
 	// the guard (still pending) or the probe (already on FUSE). The
 	// downstream filterSpoolPending stays as a backstop.
 	guard := rc.loadSpoolGuard()
-	var roots []string
+	mayGo := func(p string) bool {
+		if AppleDouble(p) {
+			return rc.sidecarMayGo(rc.store.LookupByPath(p))
+		}
+		return guard == nil || !guard(p)
+	}
+	var roots, sidecars []string
 	for p := range absent {
-		if strings.HasPrefix(path.Base(p), "._") {
+		if _, parentAbsent := absent[path.Dir(p)]; parentAbsent || !mayGo(p) {
 			continue
 		}
-		if guard != nil && guard(p) {
-			continue
-		}
-		if _, parentAbsent := absent[path.Dir(p)]; !parentAbsent {
+		if AppleDouble(p) {
+			sidecars = append(sidecars, p)
+		} else {
 			roots = append(roots, p)
 		}
 	}
+	// "._" files last. Each is a root of its own, and a mirror of an older
+	// version can hold thousands of ghosts: over a tunnel, where 3 s are a few
+	// probes, they must not start one full SCAN after the other.
+	files := len(roots)
+	roots = append(roots, sidecars...)
 	probeStart := time.Now()
 	probed, confirmedRoots := 0, 0
-	for _, root := range roots {
+	for i, root := range roots {
 		if probed >= fastPathRootCap || time.Since(probeStart) > fastPathBudget ||
 			len(fastConfirmed) >= fastPathDeleteCap {
-			capped = true
+			capped = i < files || currentLinkClass() != classTunnel
 			break
 		}
 		probed++
@@ -1172,8 +1182,7 @@ func (rc *RedisClient) collectFastPathPrunes(skipIncrement bool) (fastConfirmed 
 				capped = true
 				break
 			}
-			if strings.HasPrefix(p, prefix) && !strings.HasPrefix(path.Base(p), "._") &&
-				(guard == nil || !guard(p)) {
+			if strings.HasPrefix(p, prefix) && mayGo(p) {
 				fastConfirmed[p] = struct{}{}
 			}
 		}
@@ -1204,29 +1213,6 @@ func (rc *RedisClient) collectFastPathPrunes(skipIncrement bool) (fastConfirmed 
 		)
 	}
 	return fastConfirmed, capped
-}
-
-// appleDoublePrincipal maps `dir/._name` to its principal `dir/name` —
-// the data file a macOS AppleDouble sidecar belongs to.
-func appleDoublePrincipal(p string) string {
-	dir, base := path.Split(p)
-	return dir + strings.TrimPrefix(base, "._")
-}
-
-// appleDoublePruneEnabled: JM_PRUNE_APPLEDOUBLE=0 restores the pre-2026-07-10
-// blanket refusal to prune `._` mirror rows (the ._-pair rule's kill switch).
-func appleDoublePruneEnabled() bool { return os.Getenv("JM_PRUNE_APPLEDOUBLE") != "0" }
-
-// appleDoubleQualifies is the ._-PAIR RULE's decision: a `._` ladder
-// candidate may proceed to qualification only when the rule is enabled AND
-// its principal has no live mirror row (the data file is gone — the sidecar
-// row is residue). Split out for direct testing; the caller's downstream
-// gates (Layer-A FUSE Lstat, spool, pin, G0) all still apply.
-func appleDoubleQualifies(p string, lookup func(string) *Entry) bool {
-	if !appleDoublePruneEnabled() {
-		return false
-	}
-	return lookup(appleDoublePrincipal(p)) == nil
 }
 
 // TriggerSync signals the reconcile loop to run an immediate sync cycle.
@@ -2150,7 +2136,7 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		// old inode from this row in order to drop its slice mapping.
 		rc.store.NotifyContentInvalidated(evt.Path, delIsDir)
 		if !rc.keepsRow(evt.Path) { // else the save here makes the name again
-			rc.store.DeleteFromCache(evt.Path)
+			rc.store.deleteFromCache(evt.Path, shadowLost)
 			if err := rc.store.Delete(evt.Path); err != nil {
 				log.Printf("subscribe apply delete: %v", err)
 			}
@@ -3338,6 +3324,13 @@ func (rc *RedisClient) syncMetadata() (err error) {
 	if err != nil {
 		return fmt.Errorf("all paths: %w", err)
 	}
+	// AllPaths leaves out what is marked local only. A "._" file that the server
+	// lost before a listing showed it still has that mark (ghost_sidecar.go).
+	for _, e := range localOnly {
+		if AppleDouble(e.Path) && !e.IsDir && rc.sidecarMayGo(e) {
+			existingPaths[e.Path] = struct{}{}
+		}
+	}
 
 	// pruneAbsent is single-writer (only syncMetadata mutates it, and
 	// syncMetadata is single-flighted via syncNowCh + the periodic loop).
@@ -3392,40 +3385,13 @@ func (rc *RedisClient) syncMetadata() (err error) {
 	if !skipIncrement {
 		for p, count := range rc.pruneAbsent {
 			if count >= PruneThreshold {
-				// `._` AppleDouble ._-PAIR RULE (2026-07-10, task #73 completion —
-				// found live: 28,400/28,400 pending_prune rows were `._` sidecars
-				// of long-deleted files, parked FOREVER because every prune layer
-				// blanket-refused `._`, so Finder/rsync saw phantom sidecars and
-				// pending_prune was pinned permanently).
-				//
-				// History of the blanket guard: `._` names are SCAN-filtered
-				// (#78), so a LIVE sidecar is permanently SCAN-absent and the old
-				// unconditional prune STALE'd kernel-held handles mid-copy (#92
-				// class). The refusal was right for LIVE pairs, wrong for DEAD
-				// ones.
-				//
-				// A `._name` candidate may now qualify IFF its PRINCIPAL
-				// (`name` in the same dir) has no live mirror row — the data
-				// file is gone, so the sidecar row is residue. Every remaining
-				// gate still applies downstream, and each closes a specific
-				// hazard:
-				//   - Layer-A per-path FUSE Lstat (verifyPruneCandidates): a
-				//     REAL on-disk `._foo` (user file, or an orphaned sidecar
-				//     that genuinely exists) Lstats present → kept (#97 safe);
-				//   - spool-pending guard: a mid-copy sidecar is in-flight →
-				//     excluded (the #92 fix);
-				//   - pin guard, G0 identity, !RecentlyDegraded as usual.
-				// A LIVE pair (principal present) stays blocked here and keeps
-				// its ladder position wiped, exactly as before.
-				// Kill switch: JM_PRUNE_APPLEDOUBLE=0 restores the blanket
-				// refusal.
-				if strings.HasPrefix(path.Base(p), "._") &&
-					!appleDoubleQualifies(p, rc.store.LookupByPath) {
+				// A "._" file goes under the conditions of ghost_sidecar.go; an
+				// unchanged Store since the SCAN began shows that its row did
+				// not change (ScanDeletePathsBatch).
+				if AppleDouble(p) && !rc.sidecarMayGo(rc.store.LookupByPath(p)) {
 					delete(rc.pruneAbsent, p)
 					continue
 				}
-				// A qualified `._` falls through like any candidate
-				// (Layer A / spool / pin / G0 still gate).
 				toDelete = append(toDelete, p)
 				ladderCounts[p] = count
 				delete(rc.pruneAbsent, p)
@@ -3599,6 +3565,7 @@ func (rc *RedisClient) syncMetadata() (err error) {
 				}
 				return fmt.Errorf("delete pruned: %w", err)
 			}
+			rc.noteSidecarsGone(chunk)
 		}
 	}
 
@@ -3673,9 +3640,8 @@ func (rc *RedisClient) syncMetadata() (err error) {
 // scanFilteredPath. While the namespace exists on FUSE, the Layer-A Lstat
 // probe spares them every cycle (2 bounded probes, negligible); if the
 // backend namespace is ever genuinely removed, this is the ONLY path that
-// can prune the ghost dir row. The `._` AppleDouble guard stays where it
-// was: at qualification time in syncMetadata (sidecars ARE tracked but
-// never pruned).
+// can prune the ghost dir row. `._` files are tracked too: the SCAN lists them,
+// and ghost_sidecar.go says when one of their rows goes.
 func (rc *RedisClient) trackAbsentPaths(existingPaths, redisPaths map[string]struct{}, skipIncrement bool) {
 	for p := range existingPaths {
 		if _, inRedis := redisPaths[p]; !inRedis {

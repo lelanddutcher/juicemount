@@ -126,6 +126,24 @@ func (m *volumeRedis) serve(c net.Conn) {
 				}
 			}
 			reply = bulks(out...)
+		case "HMGET":
+			byName := map[string]string{}
+			for _, f := range m.files() {
+				if "d"+f.parent == args[1] {
+					val := make([]byte, 9)
+					val[0] = f.kind()
+					binary.BigEndian.PutUint64(val[1:], f.ino)
+					byName[f.name] = string(val)
+				}
+			}
+			reply = fmt.Sprintf("*%d\r\n", len(args)-2)
+			for _, name := range args[2:] {
+				if val, ok := byName[name]; ok {
+					reply += bulk(val)
+				} else {
+					reply += "$-1\r\n"
+				}
+			}
 		case "GET":
 			reply = "$-1\r\n"
 			for _, f := range m.files() {
@@ -270,7 +288,13 @@ type peerApp struct {
 
 func startPeerApp(t *testing.T) *peerApp {
 	t.Helper()
-	dir := t.TempDir()
+	return startPeerAppIn(t, t.TempDir())
+}
+
+// startPeerAppIn starts the app over the state in dir: a second run in the same
+// dir is a restart.
+func startPeerAppIn(t *testing.T, dir string) *peerApp {
+	t.Helper()
 	a := startSaveApp(t, dir)
 	nas := filepath.Join(dir, "nas")
 	p := &peerApp{saveApp: a, redis: startVolumeRedis(t, nas)}
