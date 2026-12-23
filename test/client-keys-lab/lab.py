@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("restore_lab", REPO / "test/restore-lab/lab.py")
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
