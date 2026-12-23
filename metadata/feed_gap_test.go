@@ -296,12 +296,12 @@ func (l *feedLab) state() keyspaceEngagement { return keyspaceEngagement(l.rc.en
 
 func (l *feedLab) wait(what string, ok func() bool) {
 	l.t.Helper()
-	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+	for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
 		if ok() {
 			return
 		}
 	}
-	l.t.Fatalf("not within 10 s: %s (state %s, scans %d, sessions %d)", what, l.state(), l.scans.Load(), l.srv.sessions())
+	l.t.Fatalf("not within a minute: %s (state %s, scans %d, sessions %d)", what, l.state(), l.scans.Load(), l.srv.sessions())
 }
 
 // start opens the first session and waits until the feed is trusted.

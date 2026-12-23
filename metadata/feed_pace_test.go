@@ -183,30 +183,32 @@ func TestNoSecondScanAfterTheListIsWhole(t *testing.T) {
 		{"read, then a new gap", true, false, 1},
 		{"trusted, nothing read", false, true, 1},
 	} {
-		l := newFeedLab(t)
-		l.start()
-		before := l.scans.Load()
-		l.rc.syncMu.Lock() // a SCAN runs
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			failures, backoff := 0, 30*time.Second
-			ticker := time.NewTicker(time.Hour)
-			defer ticker.Stop()
-			l.rc.doReconcile(&failures, &backoff, time.Minute, ticker)
-		}()
-		time.Sleep(100 * time.Millisecond) // the next one queues
-		if c.read {
-			l.rc.scansDone.Add(1)
-		}
-		if !c.trusted {
-			l.rc.setEngagement(keyspaceDegraded)
-		}
-		l.rc.syncMu.Unlock()
-		<-done
-		if n := l.scans.Load() - before; n != c.want {
-			t.Errorf("%s: %d SCANs, want %d", c.name, n, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			l := newFeedLab(t)
+			l.start()
+			before := l.scans.Load()
+			l.rc.syncMu.Lock() // a SCAN runs
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				failures, backoff := 0, 30*time.Second
+				ticker := time.NewTicker(time.Hour)
+				defer ticker.Stop()
+				l.rc.doReconcile(&failures, &backoff, time.Minute, ticker)
+			}()
+			time.Sleep(100 * time.Millisecond) // the next one queues
+			if c.read {
+				l.rc.scansDone.Add(1)
+			}
+			if !c.trusted {
+				l.rc.setEngagement(keyspaceDegraded)
+			}
+			l.rc.syncMu.Unlock()
+			<-done
+			if n := l.scans.Load() - before; n != c.want {
+				t.Errorf("%d SCANs, want %d", n, c.want)
+			}
+		})
 	}
 }
 
@@ -215,8 +217,8 @@ func TestNoSecondScanAfterTheListIsWhole(t *testing.T) {
 func TestOnlyTheCatchUpScansWhileItWaits(t *testing.T) {
 	t.Setenv("JM_RECONCILE_BACKSTOP_SEC", "1")
 	l := newFeedLab(t)
+	catchUpSpread = func(bool) time.Duration { return 3 * time.Second } // not for the first session
 	l.start()
-	catchUpSpread = func(bool) time.Duration { return 3 * time.Second }
 	l.srv.cut()
 	l.wait("the catch-up waits", l.rc.catchUpPending)
 	before := l.scans.Load()
@@ -503,11 +505,11 @@ func TestListedFolderDoesNotWaitForTheScan(t *testing.T) {
 		t.Run(by, func(t *testing.T) {
 			l := newFeedLab(t)
 			l.tree.put(1, "other", feedChild{inode: 20, dir: true})
+			catchUpSpread = func(bool) time.Duration { return time.Hour } // not for the first session
 			l.start()
 			if _, err := l.rc.store.ListChildrenForReadDir("media"); err != nil {
 				t.Fatal(err)
 			}
-			catchUpSpread = func(bool) time.Duration { return time.Hour }
 			before := l.scans.Load()
 			l.tree.put(10, "new.mov", feedChild{inode: 12, size: 7})
 			l.tree.put(20, "unseen.mov", feedChild{inode: 23, size: 7})
@@ -680,32 +682,34 @@ func TestNoTrustWhileAttributesWaitForARetry(t *testing.T) {
 // reads, and right before it writes its own.
 func TestOvertakenScanWithUnreadAttributesCertifiesNothing(t *testing.T) {
 	for _, when := range []string{"while it reads", "before it writes"} {
-		l := newFeedLab(t)
-		l.tree.put(1, "other", feedChild{inode: 20, dir: true})
-		l.start()
-		l.rc.setEngagement(keyspaceDegraded)
-		overtake := func() {
-			l.tree.put(20, "busy.mov", feedChild{inode: 22, size: 1})
-			if err := l.rc.reconcileDir(20); err != nil {
-				t.Error(err)
+		t.Run(when, func(t *testing.T) {
+			l := newFeedLab(t)
+			l.tree.put(1, "other", feedChild{inode: 20, dir: true})
+			l.start()
+			l.rc.setEngagement(keyspaceDegraded)
+			overtake := func() {
+				l.tree.put(20, "busy.mov", feedChild{inode: 22, size: 1})
+				if err := l.rc.reconcileDir(20); err != nil {
+					t.Error(err)
+				}
 			}
-		}
-		l.rc.testScanBatch = func(context.Context, string, string) ([]string, error) {
-			if when == "while it reads" {
-				overtake()
+			l.rc.testScanBatch = func(context.Context, string, string) ([]string, error) {
+				if when == "while it reads" {
+					overtake()
+				}
+				return append(l.tree.rows(), "v2:1:0:0:0:0:99:10:unread.mov"), nil
 			}
-			return append(l.tree.rows(), "v2:1:0:0:0:0:99:10:unread.mov"), nil
-		}
-		if when != "while it reads" {
-			l.rc.testAfterScanTokenCheck = overtake
-		}
-		l.tree.put(10, "a.mov", feedChild{inode: 11, size: 300, mtime: 1700000060}) // there is something to write
-		if err := l.rc.SyncOnce(); !errors.Is(err, errIncompleteInodeAttrs) {
-			t.Errorf("%s: %v, want errIncompleteInodeAttrs", when, err)
-		}
-		if l.state() == keyspaceEnabled {
-			t.Errorf("%s: trusted", when)
-		}
+			if when != "while it reads" {
+				l.rc.testAfterScanTokenCheck = overtake
+			}
+			l.tree.put(10, "a.mov", feedChild{inode: 11, size: 300, mtime: 1700000060}) // there is something to write
+			if err := l.rc.SyncOnce(); !errors.Is(err, errIncompleteInodeAttrs) {
+				t.Errorf("%v, want errIncompleteInodeAttrs", err)
+			}
+			if l.state() == keyspaceEnabled {
+				t.Error("trusted")
+			}
+		})
 	}
 }
 
