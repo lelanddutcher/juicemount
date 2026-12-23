@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -248,7 +249,8 @@ type feedLab struct {
 func newFeedLab(t *testing.T) *feedLab {
 	t.Helper()
 	settleNetprofileLAN(t)
-	oldSilence, oldPing, oldPause := testFeedSilence, testFeedPing, feedRetryPause
+	oldSilence, oldPing, oldPause, oldStep := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout
+	feedStepTimeout = time.Second
 	testFeedSilence, testFeedPing, feedRetryPause = 400*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond
 	l := &feedLab{t: t, srv: newFeedServer(t), tree: &feedTree{dirs: map[uint64]map[string]feedChild{}}}
 	l.tree.put(1, "media", feedChild{inode: 10, dir: true})
@@ -272,7 +274,7 @@ func newFeedLab(t *testing.T) *feedLab {
 	bootGapFillEvaluated.Store(true) // not the first session of the process
 	t.Cleanup(func() {
 		rc.Stop()
-		testFeedSilence, testFeedPing, feedRetryPause = oldSilence, oldPing, oldPause
+		testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout = oldSilence, oldPing, oldPause, oldStep
 		bootGapFillEvaluated.Store(false)
 	})
 	return l
@@ -373,9 +375,8 @@ func TestMuteFeedIsCutQuietFeedIsNot(t *testing.T) {
 	l.srv.set(func(s *feedServer) { s.mute = true })
 	l.tree.put(10, "new.mov", feedChild{inode: 12, size: 7})
 	l.wait("the mute feed is given up", func() bool { return l.state() == keyspaceDegraded })
+	time.Sleep(200 * time.Millisecond) // the next subscription is sent, and gets no answer
 	l.srv.set(func(s *feedServer) { s.mute = false })
-	// The subscription that opened while the server was mute has its own limit.
-	l.srv.cut()
 	l.sees("media/new.mov", 7)
 }
 
@@ -491,25 +492,27 @@ func TestCatchUpWait(t *testing.T) {
 		{"series, link holds", &catchUp{series: true, sessionAt: now.Add(-6 * time.Second)}, 0},
 		{"series, dear SCAN", &catchUp{series: true, sessionAt: now, lastEnd: now, lastCost: 20 * time.Second}, 40 * time.Second},
 		{"series, very dear SCAN", &catchUp{series: true, sessionAt: now, lastEnd: now, lastCost: 160 * time.Second}, 5 * time.Minute},
-		{"once in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Millisecond, wasted: 1}, 5 * time.Second},
-		{"three times in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Millisecond, wasted: 3}, 20 * time.Second},
-		{"always in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Minute, wasted: 50}, 5 * time.Minute},
+		{"once in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Millisecond, again: true, wasted: 1}, 5 * time.Second},
+		{"three times in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Millisecond, again: true, wasted: 3}, 20 * time.Second},
+		{"always in vain", &catchUp{sessionAt: now, lastEnd: now, lastCost: time.Minute, again: true, wasted: 50}, 5 * time.Minute},
+		{"asked again during a dear SCAN", &catchUp{sessionAt: now, lastEnd: now, lastCost: 20 * time.Second, again: true}, 40 * time.Second},
 	} {
 		if got := c.c.waitLocked(now); got != c.want {
 			t.Errorf("%s: %s, want %s", c.name, got, c.want)
 		}
 	}
 	rc := &RedisClient{}
-	rc.noteFeedSession(now)
-	rc.noteFeedGap(now.Add(time.Hour))
-	rc.noteFeedSession(now.Add(time.Hour + 2*time.Second))
+	rc.noteFeedGap(now)
 	if rc.catchUp.series {
-		t.Error("a cut after an hour counts as a series")
+		t.Error("the first cut counts as a series")
 	}
-	rc.noteFeedGap(now.Add(time.Hour + 10*time.Second))
-	rc.noteFeedSession(now.Add(time.Hour + 12*time.Second))
+	rc.noteFeedGap(now.Add(10 * time.Second))
 	if !rc.catchUp.series {
 		t.Error("two cuts within 10 s do not count as a series")
+	}
+	rc.noteFeedGap(now.Add(time.Hour))
+	if rc.catchUp.series {
+		t.Error("a cut after an hour counts as a series")
 	}
 }
 
@@ -832,5 +835,86 @@ func TestEventChannelCut(t *testing.T) {
 				t.Errorf("%d SCANs although the keyspace feed reports files", n)
 			}
 		})
+	}
+}
+
+// The same for a burst of changed files.
+func TestDroppedBurstOfFilesIsCaughtUp(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	var files []*Entry
+	var inodes []uint64
+	for i := 0; i <= attrBurstCeiling; i++ {
+		inode := uint64(100000 + i)
+		name := fmt.Sprintf("f%05d", i)
+		e := MakeEntry("media/"+name, false, 1, time.Unix(1700000000, 0), inode)
+		e.MtimeNsecKnown = true
+		files, inodes = append(files, e), append(inodes, inode)
+		l.tree.put(10, name, feedChild{inode: inode, size: 1})
+	}
+	if err := l.rc.store.BulkInsert(files, 500); err != nil {
+		t.Fatal(err)
+	}
+	l.tree.put(10, "f00000", feedChild{inode: 100000, size: 2, mtime: 1700000080})
+	generation, _, _ := l.rc.backendAdmission()
+	if _, _, err := l.rc.reconcileFileAttrsOwned(inodes, generation); err != nil {
+		t.Fatal(err)
+	}
+	l.sees("media/f00000", 2)
+	l.wait("trusted again", func() bool { return l.state() == keyspaceEnabled })
+}
+
+// The local mount may still know a name that is gone from Redis. The row stays
+// then, and the folder is read again.
+func TestDeletionTheLocalMountDoesNotConfirmIsAskedAgain(t *testing.T) {
+	l := newFeedLab(t)
+	l.rc.SetPathConfig("/Volumes/x", t.TempDir())
+	var known atomic.Bool
+	known.Store(true)
+	here, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := setLstatFn(func(string) (os.FileInfo, error) {
+		if known.Load() {
+			return here, nil
+		}
+		return nil, os.ErrNotExist
+	})
+	defer setLstatFn(prev)
+	timer := make(chan func(), 8)
+	l.rc.lateFolders.after = func(_ time.Duration, f func()) { timer <- f }
+	l.start()
+	l.tree.del(10, "a.mov")
+	l.srv.event("d10")
+	var again func()
+	select {
+	case again = <-timer:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the folder is not read again")
+	}
+	if l.rc.store.LookupByPath("media/a.mov") == nil {
+		t.Fatal("removed although the mount shows it")
+	}
+	known.Store(false)
+	again()
+	l.wait("the deleted file is gone", func() bool { return l.rc.store.LookupByPath("media/a.mov") == nil })
+}
+
+// A SCAN that something overtook says nothing about the link.
+func TestOutdatedScanIsNoOutage(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	l.onScan(func(int32) {
+		if err := l.rc.recordBaselineDebt(); err != nil {
+			t.Error(err)
+		}
+	})
+	failures, backoff := 0, 30*time.Second
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	l.rc.doReconcile(&failures, &backoff, time.Minute, ticker)
+	if failures != 0 || !l.rc.Connected() {
+		t.Errorf("failures %d, connected %v", failures, l.rc.Connected())
 	}
 }

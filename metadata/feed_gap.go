@@ -161,26 +161,28 @@ type catchUp struct {
 
 	sessionAt time.Time     // when the present session began
 	lastGap   time.Time     // when the last session ended
-	series    bool          // the present session follows a recent cut
+	series    bool          // the last two cuts came within catchUpRepeat
 	lastEnd   time.Time     // the last SCAN's end
 	lastCost  time.Duration // and how long it took
-	wasted    int           // SCANs in a row that certified nothing
+	again     bool          // it did not settle the matter
+	wasted    int           // SCANs in a row that certified nothing, unasked
 }
 
 // noteFeedSession records that a new session was opened.
 func (rc *RedisClient) noteFeedSession(now time.Time) {
 	c := &rc.catchUp
 	c.mu.Lock()
-	c.series = !c.lastGap.IsZero() && c.lastGap.Sub(c.sessionAt) < catchUpRepeat
 	c.sessionAt = now
 	c.mu.Unlock()
 }
 
 // noteFeedGap records that a session ended.
 func (rc *RedisClient) noteFeedGap(now time.Time) {
-	rc.catchUp.mu.Lock()
-	rc.catchUp.lastGap = now
-	rc.catchUp.mu.Unlock()
+	c := &rc.catchUp
+	c.mu.Lock()
+	c.series = !c.lastGap.IsZero() && now.Sub(c.lastGap) < catchUpRepeat
+	c.lastGap = now
+	c.mu.Unlock()
 }
 
 // waitLocked is how long the next SCAN still has to wait. A single cut waits
@@ -192,7 +194,7 @@ func (c *catchUp) waitLocked(now time.Time) time.Duration {
 	if c.series {
 		until = c.sessionAt.Add(catchUpSettle)
 	}
-	if !c.lastEnd.IsZero() && (c.series || c.wasted > 0) {
+	if !c.lastEnd.IsZero() && (c.series || c.again) {
 		rest := c.lastCost * 2 << min(c.wasted, 6)
 		if c.wasted > 0 {
 			rest = max(rest, catchUpSettle<<min(c.wasted-1, 6))
@@ -282,11 +284,13 @@ func (rc *RedisClient) runCatchUp() {
 		needed := rc.feedNeedsScan()
 		c.mu.Lock()
 		c.lastEnd, c.lastCost = time.Now(), time.Since(start)
-		if needed {
+		c.again = needed
+		switch {
+		case !needed:
+			c.wasted = 0
+		case !c.wanted: // nobody asked again meanwhile: it was in vain
 			c.wasted++
 			c.wanted = true
-		} else {
-			c.wasted = 0
 		}
 		wait = c.waitLocked(time.Now())
 		c.mu.Unlock()

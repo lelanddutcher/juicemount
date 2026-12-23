@@ -23,6 +23,14 @@
   that the new one had confirmed.
 - At `direct` the helper also starts when the cache is on a disk of 10 GiB or
   less, with a cache of at most 512 MiB.
+- **A teammate's change is no longer missed when the network blinks.** The app hears
+  about other people's changes through a feed from the server. When that connection broke
+  for a moment (a change of network, a sleeping Mac, a restarted router or server), the app
+  did not notice, and what a teammate changed meanwhile could stay unseen for up to 24
+  hours. Now it notices within 8 seconds (30 on a slow link) and reads the list again. A
+  link that breaks all the time does not cause one full read after the other.
+- The same holds when more than 200 folders change at once, and for a file that a teammate
+  deletes in the first minute after an outage: both could stay wrong for a day.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

@@ -526,8 +526,9 @@ func (rc *RedisClient) readKeyspaceConfig(ctx context.Context) (sufficient bool,
 }
 
 // feedStepTimeout bounds each question that opening a session asks. On a
-// connection that died in silence the client's own limit is 60 s.
-const feedStepTimeout = 10 * time.Second
+// connection that died in silence the client's own limit is 60 s. A variable
+// for tests.
+var feedStepTimeout = 10 * time.Second
 
 // isRedisReply reports that the server answered, with an error (for example
 // that this user may not read the setting).

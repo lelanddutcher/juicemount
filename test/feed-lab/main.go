@@ -42,6 +42,9 @@ var (
 	limit   = flag.Duration("limit", 180*time.Second, "give up on a change after this long")
 	entries = flag.Int("entries", 0, "extra files in the volume (a longer scan)")
 	delay   = flag.Duration("delay", 0, "one-way delay of every client's link, on top of the cause's own")
+	server  = flag.String("server", "127.0.0.1:"+redisPort, "what the clients connect to (internal: the server's proxy)")
+	user    = flag.String("user", "", "name:password of the clients there (internal)")
+	resp    = flag.String("respproxy", "", "put this jm-respproxy binary between the clients and Redis")
 	jobs    = flag.Int("jobs", 30, "causes at once")
 )
 
@@ -287,6 +290,9 @@ func setup() {
 		run("juicefs", "mount", "-d", "--no-usage-report", "--attr-cache", "1", "--entry-cache", ttl, "--dir-entry-cache", ttl, "--cache-dir", filepath.Join(*work, "cache", filepath.Base(m)),
 			"--log", filepath.Join(*work, filepath.Base(m)+".log"), url, m)
 	}
+	if *resp != "" {
+		startRespproxy()
+	}
 	for i := 0; i < *entries; i++ {
 		d := filepath.Join(mate, "bulk", fmt.Sprintf("d%04d", i/500))
 		if i%500 == 0 {
@@ -294,6 +300,42 @@ func setup() {
 		}
 		must(os.WriteFile(filepath.Join(d, fmt.Sprintf("f%06d", i)), nil, 0o644))
 	}
+}
+
+// startRespproxy runs the server's real proxy, with one enrolled Mac.
+func startRespproxy() {
+	const pw = "feed-lab-password-of-one-mac"
+	hash := exec.Command(*resp, "hash")
+	hash.Stdin = strings.NewReader(pw + "\n")
+	phc, err := hash.Output()
+	must(err)
+	dir := filepath.Join(*work, "respproxy")
+	must(os.MkdirAll(dir, 0o700))
+	write := func(name string, v any) string {
+		b, err := json.Marshal(v)
+		must(err)
+		p := filepath.Join(dir, name)
+		must(os.WriteFile(p, b, 0o600))
+		return p
+	}
+	principals := write("principals.json", map[string]any{"principals": []map[string]string{
+		{"name": "mac1", "kind": "mac", "host": "mac1", "argon2id": strings.TrimSpace(string(phc))}}})
+	*server, *user = "127.0.0.1:7002", "mac1:"+pw
+	cmd := exec.Command(*resp, "-config", write("config.json", map[string]any{
+		"listen": *server, "upstream": "127.0.0.1:" + redisPort, "principals": principals,
+		"mode": "enforce", "volume_db": 1, "singleton": false}))
+	lf, err := os.Create(filepath.Join(*work, "respproxy.log"))
+	must(err)
+	cmd.Stdout, cmd.Stderr = lf, lf
+	must(cmd.Start())
+	for i := 0; i < 250; i++ {
+		if c, err := net.Dial("tcp", *server); err == nil {
+			_ = c.Close()
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	log.Fatal("the proxy does not listen; see respproxy.log")
 }
 
 func run(name string, args ...string) {
@@ -338,7 +380,7 @@ func client(spec causeSpec) {
 		must(os.WriteFile(filepath.Join(folder, f), []byte(body), 0o644))
 	}
 
-	p, err := newProxy("127.0.0.1:"+redisPort, spec.delay+*delay)
+	p, err := newProxy(*server, spec.delay+*delay)
 	must(err)
 	store, err := metadata.Open(filepath.Join(base, "mirror.db"))
 	must(err)
@@ -346,7 +388,11 @@ func client(spec causeSpec) {
 		netprofile.Default().ObserveRTT(2 * (spec.delay + *delay))
 	}
 	pin.SetFUSEIdentityPath(mac)
-	rc, err := metadata.NewRedisClient("redis://"+p.addr()+"/1", store)
+	login := ""
+	if *user != "" {
+		login = *user + "@"
+	}
+	rc, err := metadata.NewRedisClient("redis://"+login+p.addr()+"/1", store)
 	must(err)
 	rc.SetPathConfig("/Volumes/lab", mac)
 	e := &env{p: p, rc: rc, store: store, dir: spec.name}
@@ -479,6 +525,7 @@ func main() {
 	for _, c := range causes {
 		switch {
 		case len(want) > 0 && !want[c.name]:
+		case *resp != "" && strings.HasPrefix(c.name, "kill"): // Redis does not see the clients' addresses
 		case c.alone:
 			alone = append(alone, c)
 		default:
@@ -505,7 +552,7 @@ func main() {
 
 func spawn(c causeSpec) {
 	log.Printf("start %s", c.name)
-	args := []string{"-cause", c.name, "-work", *work, "-limit", limit.String(), "-delay", delay.String()}
+	args := []string{"-cause", c.name, "-work", *work, "-limit", limit.String(), "-delay", delay.String(), "-server", *server, "-user", *user}
 	cmd := exec.Command("/proc/self/exe", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if out, err := cmd.CombinedOutput(); err != nil {
