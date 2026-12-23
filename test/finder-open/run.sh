@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # run.sh — where does the time go when Finder opens a large folder?
 #
-#   run.sh                    build, make 5,000 clips, replay 5 first and second
-#                             openings quiet and 5 loaded, check a teammate's
-#                             changes, clean up
+#   run.sh                    build, then for each case 5 new folders of 5,000
+#                             clips: open, open again, open after a new mount.
+#                             Cases: names only and "each file read once",
+#                             quiet and loaded. Then a teammate's changes.
+#                             About 40 minutes on a busy machine.
 #   FO_FILES=50000            a larger folder
-#   FO_RUNS=5                 openings per case
+#   FO_RUNS=5                 folders per case
+#   FO_HEADS="1"              only the case in which each file is read once
+#   FO_LOADED=0               no loaded cases
 #   FO_JM5=/path/to/jm5       another build of the server (a before/after)
 #   FO_ENV="JM_X=1"           extra settings for both servers
 #   FO_LISTING=readdirplus    list as a mount without nordirplus does
@@ -17,7 +21,8 @@
 # Docker network; no port is published. The clients container holds two juicefs
 # mounts of one volume (each its own session and caches) and one jm5 over each:
 # A is the editor's Mac, B a teammate. Every opening uses a folder that A's
-# server was never asked about. Exit 1: a check failed.
+# server was never asked about. results.jsonl has one line per opening,
+# summary.md the medians. Exit 1: a check failed.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -101,38 +106,40 @@ echo "$A" > "$WORK/export-a"; echo "$B" > "$WORK/export-b"
 log "both servers are up"
 
 ok=0
-openings() { # openings CASE: RUNS first and second openings, each of a new folder
-  local i dir
+openings() { # openings CASE HEADS: RUNS openings, each of a new folder
+  local i dir heads=""
+  [ "$2" = 1 ] && heads="-read-heads"
   for i in $(seq "$RUNS"); do
-    dir="clips-$1-$i"
-    clients /bin2/finder-open fill -root /mnt/b -dir "$dir" -n "$FILES"
+    dir="clips-$1-$2-$i"
+    clients /bin2/finder-open fill -root /mnt/b -dir "$dir" -n "$FILES" -sidecars "${FO_SIDECARS:-100}" -size "${FO_SIZE:-4096}"
     # A hears of the files through the volume's change feed, as a Mac does
     # that was running while a teammate copied them in.
     clients /bin2/finder-open settle -metrics http://127.0.0.1:21050/metrics || die "A's change feed did not come to rest"
-    clients /bin2/finder-open open -addr 127.0.0.1:21049 -export "$A" -dir "$dir" -listing "${FO_LISTING:-readdir}" \
-      -metrics http://127.0.0.1:21050/metrics -label "$1" | tee -a "$OUT/results.jsonl" || ok=1
+    clients /bin2/finder-open open -addr 127.0.0.1:21049 -export "$A" -dir "$dir" -listing "${FO_LISTING:-readdir}" $heads -remount \
+      -metrics http://127.0.0.1:21050/metrics -label "${FO_LABEL:+$FO_LABEL, }$1, $([ "$2" = 1 ] && echo 'each file read once' || echo 'names only')" \
+      2>>"$OUT/tables.txt" | tee -a "$OUT/results.jsonl" >/dev/null || ok=1
   done
 }
 
 case "${FO_ONLY:-all}" in all|open)
-  openings quiet
+  for heads in ${FO_HEADS:-0 1}; do openings quiet "$heads"; done
   if [ "${FO_LOADED:-1}" = 1 ]; then
     # Loaded: a second program reads one large file over and over through A,
     # and the teammate keeps making and deleting files in another folder.
-    clients /bin2/finder-open load -addr 127.0.0.1:21049 -export "$A" -root /mnt/b &
-    LOAD=$!
-    sleep 2
-    openings loaded
-    kill "$LOAD" 2>/dev/null || true
-    clients pkill -f 'finder-open load' 2>/dev/null || true
+    docker exec -d "$NAME" /bin2/finder-open load -addr 127.0.0.1:21049 -export "$A" -root /mnt/b
+    sleep 5
+    for heads in ${FO_HEADS:-0 1}; do openings loaded "$heads"; done
+    clients sh -c 'kill $(pgrep -f "finder-open loa[d]")' 2>/dev/null || true
+    sleep 1
   fi
 esac
 case "${FO_ONLY:-all}" in all|peer)
-  clients /bin2/finder-open fill -root /mnt/b -dir peer -n "${FO_PEER_FILES:-500}"
+  rounds="${FO_PEER_ROUNDS:-20}"
+  clients /bin2/finder-open fill -root /mnt/b -dir peer -n $((rounds * 125 + 25)) -pattern 'file%05d.txt' -size 9 -sidecars 0
   clients /bin2/finder-open settle -metrics http://127.0.0.1:21050/metrics || die "A's change feed did not come to rest"
-  clients /bin2/finder-open peer -addr 127.0.0.1:21049 -export "$A" -dir peer -root /mnt/b -rounds "${FO_PEER_ROUNDS:-20}" \
-    | tee -a "$OUT/results.jsonl" || ok=1
+  clients /bin2/finder-open peer -addr 127.0.0.1:21049 -export "$A" -dir peer -root /mnt/b -rounds "$rounds" -label "${FO_LABEL:-}" \
+    2>>"$OUT/tables.txt" | tee -a "$OUT/results.jsonl" >/dev/null || ok=1
 esac
-clients /bin2/finder-open summary < "$OUT/results.jsonl" || true
+docker exec -i "$NAME" /bin2/finder-open summary < "$OUT/results.jsonl" | tee "$OUT/summary.md"
 log "$([ "$ok" = 0 ] && echo PASS || echo FAIL)"
 exit "$ok"

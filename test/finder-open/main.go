@@ -48,6 +48,10 @@ func main() {
 		err = null(os.Args[2:])
 	case "replay":
 		err = replay(os.Args[2:])
+	case "load":
+		err = load(os.Args[2:])
+	case "summary":
+		err = summary(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -62,6 +66,7 @@ func main() {
 // "._" file, as a clip with a Finder tag has.
 func fill(args []string) error {
 	fs := flag.NewFlagSet("fill", flag.ExitOnError)
+	writers := fs.Int("writers", 8, "files written at the same time")
 	root := fs.String("root", "", "a mount of the volume")
 	dir := fs.String("dir", "clips", "folder to make")
 	n := fs.Int("n", 5000, "files")
@@ -77,18 +82,33 @@ func fill(args []string) error {
 	for i := range body {
 		body[i] = byte(i)
 	}
-	for i := 0; i < *n; i++ {
-		name := clipName(i)
-		if *pattern != "" {
-			name = fmt.Sprintf(*pattern, i)
-		}
-		if err := os.WriteFile(filepath.Join(base, name), body, 0o666); err != nil {
-			return err
-		}
-		if *sidecars > 0 && i%*sidecars == 0 {
-			if err := os.WriteFile(filepath.Join(base, "._"+name), appleDouble(), 0o666); err != nil {
-				return err
+	work := make(chan int)
+	errs := make(chan error, *writers)
+	for range *writers {
+		go func() {
+			var err error
+			for i := range work {
+				if err != nil {
+					continue
+				}
+				name := clipName(i)
+				if *pattern != "" {
+					name = fmt.Sprintf(*pattern, i)
+				}
+				if err = os.WriteFile(filepath.Join(base, name), body, 0o666); err == nil && *sidecars > 0 && i%*sidecars == 0 {
+					err = os.WriteFile(filepath.Join(base, "._"+name), appleDouble(), 0o666)
+				}
 			}
+			errs <- err
+		}()
+	}
+	for i := 0; i < *n; i++ {
+		work <- i
+	}
+	close(work)
+	for range *writers {
+		if err := <-errs; err != nil {
+			return err
 		}
 	}
 	return nil
@@ -293,6 +313,7 @@ func open(args []string) error {
 	label := fs.String("label", "", "name of this run")
 	gap := fs.Duration("gap", 5*time.Second, "pause before the second opening")
 	dsize := fs.Uint("dsize", 1<<20, "READDIR reply size asked for")
+	remount := fs.Bool("remount", false, "a third opening over a new connection, with nothing remembered")
 	heads := fs.Bool("read-heads", false, "also read the first bytes of each file once (a guess about Finder)")
 	_ = fs.Parse(args)
 
@@ -304,9 +325,23 @@ func open(args []string) error {
 	if f.fh, err = n.walk(strings.Split(strings.Trim(*dir, "/"), "/")); err != nil {
 		return err
 	}
-	for _, pass := range []string{"first", "second"} {
-		if pass == "second" {
+	passes := []string{"first", "second"}
+	if *remount {
+		passes = append(passes, "first after a new mount")
+	}
+	for _, pass := range passes {
+		switch pass {
+		case "second":
 			time.Sleep(*gap)
+		case "first after a new mount":
+			// macOS has forgotten everything, the server and the volume's
+			// cache have not: the Mac baseline of 2026-12-22 was taken so.
+			time.Sleep(*gap)
+			if n, err = dial(*addr, *export); err != nil {
+				return err
+			}
+			fh := f.fh
+			f = &folder{fh: fh, handles: map[string][]byte{}, access: map[string]time.Time{}, read: map[string]bool{}}
 		}
 		n.reset()
 		res := &result{Label: *label, Pass: pass, Listing: *listing, Calls: map[string]row{}}
@@ -397,8 +432,6 @@ func sortedKeys(m map[string]serverRow) []string {
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 func us(d time.Duration) float64 { return float64(d.Nanoseconds()) / 1000 }
-
-func peer(args []string) error { return errors.New("not built yet") }
 
 // settle waits until the server has applied the volume's change feed: its
 // count of applied events stands still for three seconds. It does not ask the
