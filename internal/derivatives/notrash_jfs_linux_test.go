@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -163,9 +164,23 @@ func TestJuiceFSRemoveIsForFilesOnly(t *testing.T) {
 	noTrash(t, before)
 }
 
+// Several workers replace files while other programs start and end, as ffmpeg
+// does in the farm.
 func TestJuiceFSManyWritersOfOneFile(t *testing.T) {
 	d, p := onJuiceFS(t)
 	before := inTrash(t)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = exec.Command("true").Run()
+			}
+		}
+	}()
 	var wg sync.WaitGroup
 	for w := range 4 {
 		wg.Go(func() {

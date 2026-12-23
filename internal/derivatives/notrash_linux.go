@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -127,6 +128,10 @@ func jfsRemove(ctl string, dfd int, name string) error {
 	if err := unix.Fstat(dfd, &dir); err != nil {
 		return err
 	}
+	// JuiceFS cancels the request when any copy of this descriptor is closed. A
+	// program that starts now (ffmpeg) gets a copy and closes it, so none may.
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	f, err := os.OpenFile(ctl, os.O_RDWR|unix.O_NOFOLLOW, 0)
 	if err == nil {
 		defer f.Close()
