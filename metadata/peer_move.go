@@ -32,10 +32,10 @@ import (
 //     until the local work is done (saved_names.go).
 
 const (
-	moveChunkMin    = 32
-	moveChunkStart  = 128
-	moveChunkMax    = 500
-	moveChunkTarget = 15 * time.Millisecond
+	// moveChunk is how many rows move in one transaction, with the event lock
+	// held. It does not follow the time a chunk takes: on a slow disk that is
+	// the commit, and smaller chunks would only mean more commits.
+	moveChunk = 500
 	// moveSyncRows is how many rows may move on the caller's goroutine. An
 	// ordinary folder moves whole within it.
 	moveSyncRows = 1000
@@ -56,8 +56,7 @@ type subtreeMove struct {
 	old, new  string
 	reread    uint64 // folder inode to read again at the end, 0 for none
 	after     string // the last source path handled in this pass
-	limit     int
-	total     int // rows moved
+	total     int    // rows moved
 	passMoved int
 	seen      int // rows handled
 	passes    int
@@ -184,7 +183,7 @@ func (s *Store) SetOnPeerSubtreeMoved(fn func(oldDir, newDir string)) {
 	s.onPeerSubtreeMoved.Store(&fn)
 }
 
-// moveSubtreeChunk moves up to m.limit rows below m.old. pending names the
+// moveSubtreeChunk moves up to moveChunk rows below m.old. pending names the
 // files with an unfinished local upload. It reports the end of the pass.
 func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end bool, err error) {
 	s.writeMu.Lock()
@@ -206,7 +205,7 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		from = m.after
 	}
 	rows, err := scanEntries(tx.Query(`SELECT `+serveColumns+` FROM entries
- WHERE path>? AND path<? ORDER BY path LIMIT ?`, from, m.old+"0", m.limit))
+ WHERE path>? AND path<? ORDER BY path LIMIT ?`, from, m.old+"0", moveChunk))
 	if err != nil {
 		return false, err
 	}
@@ -550,7 +549,7 @@ func (rc *RedisClient) startFolderMoveLocked(old, new string, reread uint64, fro
 	}
 	f := &rc.folderMoves
 	now := time.Now()
-	m := &subtreeMove{old: old, new: new, reread: reread, limit: moveChunkStart, passes: 1,
+	m := &subtreeMove{old: old, new: new, reread: reread, passes: 1,
 		kept: make(map[string]struct{}), saves: rc.savesLeftAt(old), started: now, done: make(chan struct{})}
 	rc.store.announceMove(m)
 	f.mu.Lock()
@@ -567,7 +566,7 @@ func (rc *RedisClient) startFolderMoveLocked(old, new string, reread uint64, fro
 	if queued {
 		return
 	}
-	for m.seen+m.limit <= moveSyncRows {
+	for m.seen+moveChunk <= moveSyncRows {
 		end := rc.stepFolderMoveLocked(m)
 		m.onCaller = m.seen
 		if end {
@@ -588,16 +587,9 @@ func (rc *RedisClient) startFolderMoveLocked(old, new string, reread uint64, fro
 // stepFolderMoveLocked runs one chunk and reports the end of the move.
 func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 	defer rc.folderMoves.steps.Add(1)
-	start := time.Now()
 	end, err := rc.store.moveSubtreeChunk(m, rc.loadSpoolGuard())
 	// Folder reads in flight resolved a path this chunk may have moved.
 	rc.publicationGeneration++
-	switch took := time.Since(start); {
-	case took < moveChunkTarget/2:
-		m.limit = min(m.limit*2, moveChunkMax)
-	case took > moveChunkTarget:
-		m.limit = max(m.limit/2, moveChunkMin)
-	}
 	if err == nil && !end {
 		return false
 	}
