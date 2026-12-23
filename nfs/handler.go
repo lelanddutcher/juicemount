@@ -1650,6 +1650,10 @@ func (h *JuiceMountHandler) applyLegacyDrainEffects(item metadata.DrainCommitIte
 		if len(body) != 0 && cacheableMetaName(path.Base(item.NFSPath)) {
 			h.sidecar.putIfEntry(item.NFSPath, observedSidecar, body, receipt.Mtime.Unix(), receipt.Size)
 		}
+		// The mirror row now has the published size. The mark was only for the
+		// time before, and must not outlive it: another file can take the name.
+		// The spool entry still answers Stat until its cleanup.
+		h.clearWriteSize(item.NFSPath)
 		if cr := h.cacheReader.Load(); cr != nil && receipt.Inode != 0 {
 			cr.InvalidateSliceCache(receipt.Inode)
 		}
@@ -1797,6 +1801,21 @@ func (h *JuiceMountHandler) clearWriteSize(path string) {
 	delete(h.writeSizes, path)
 	delete(h.writeSizeAt, path)
 	h.writeSizeMu.Unlock()
+}
+
+// moveWriteSize gives newpath the mark of oldpath, or none.
+func (h *JuiceMountHandler) moveWriteSize(oldpath, newpath string) {
+	h.writeSizeMu.Lock()
+	defer h.writeSizeMu.Unlock()
+	size, ok := h.writeSizes[oldpath]
+	for _, name := range []string{oldpath, newpath} {
+		delete(h.writeSizes, name)
+		delete(h.writeSizeAt, name)
+	}
+	if ok {
+		h.writeSizes[newpath] = size
+		h.touchWriteSizeLocked(newpath)
+	}
 }
 
 // clampWriteSize forces the tracked size DOWN to size if the current
@@ -3481,6 +3500,17 @@ func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 				base == ".fseventsd" ||
 				base == ".TemporaryItems" {
 				continue
+			}
+			if spool := jfs.handler.spool.Load(); spool != nil && !e.IsDir {
+				// A save that waits for its upload has the spool's size, not
+				// the 0 bytes of its create. Its date stays the row's: the
+				// listing's cookie verifier hashes dates, and one that moves
+				// with each WRITE would break a listing of several pages.
+				if active, ok := spool.LookupActive(e.Path); ok {
+					saved := *e
+					saved.Size = active.WrittenEnd()
+					e = &saved
+				}
 			}
 			infos = append(infos, jfs.entryToFileInfo(e))
 		}
@@ -5342,21 +5372,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	jfs.handler.invalidateWriteFDs(oldpath, tree)
 	jfs.handler.invalidateWriteFDs(newpath, tree)
 
-	// Carry the in-flight write-size high-water mark across the rename so
-	// (a) Stat at the new path stays accurate for a file still being
-	// written, and (b) a FUTURE file created at the old path doesn't
-	// inherit a stale inflated size from the sticky map (QA-16 MAX
-	// semantics never shrink).
-	jfs.handler.writeSizeMu.Lock()
-	if sz, ok := jfs.handler.writeSizes[oldpath]; ok {
-		delete(jfs.handler.writeSizes, oldpath)
-		delete(jfs.handler.writeSizeAt, oldpath)
-		if cur, ok := jfs.handler.writeSizes[newpath]; !ok || sz > cur {
-			jfs.handler.writeSizes[newpath] = sz
-			jfs.handler.touchWriteSizeLocked(newpath)
-		}
+	// The write-size mark belongs to the file: it moves with it, and the mark
+	// of the file that was replaced goes, also when it is larger. Stat reports
+	// a mark above the mirror's size, so a kept one gave a 20 KB file the
+	// 1.5 MB of the file it replaced.
+	if oldpath != newpath {
+		jfs.handler.moveWriteSize(oldpath, newpath)
 	}
-	jfs.handler.writeSizeMu.Unlock()
 
 	// The destination's parent gains newpath; record it if it had no rows.
 	jfs.handler.noteSingleChildInsert(newpath)
