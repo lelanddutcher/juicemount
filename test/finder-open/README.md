@@ -28,8 +28,9 @@ One binary: `go build -o fo ./test/finder-open` (on Linux add
 
 `run.sh` builds a private lab in Docker (Redis, an object store, two JuiceFS
 mounts of one volume with one server over each) and runs the openings and the
-teammate's changes. `FO_JM5=/path/to/jm5` runs another build of the server: a
-before and an after. See the head of the script for the settings.
+teammate's changes. With `FO_BEFORE=/path/to/jm5` a second build serves a third
+mount, and the openings of the two builds alternate: a before and an after
+that meet the same machine. See the head of the script for the settings.
 
 ## What the model of an opening rests on
 

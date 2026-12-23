@@ -155,8 +155,28 @@ func peer(args []string) error {
 	}
 	const perRound = 25
 	next := 0
+	report := func(s sample) {
+		out, _ := json.Marshal(s)
+		fmt.Println(string(out))
+		sort.Float64s(s.Ms)
+		if len(s.Ms) > 0 {
+			fmt.Fprintf(os.Stderr, "%-48s n=%d  median %.0f ms  max %.0f ms  never right: %d\n", s.Kind, len(s.Ms), s.Ms[len(s.Ms)/2], s.Ms[len(s.Ms)-1], s.Never)
+		} else {
+			fmt.Fprintf(os.Stderr, "%-48s never right: %d\n", s.Kind, s.Never)
+		}
+	}
+	add := func(s *sample, w float64) {
+		if w < 0 {
+			s.Never++
+		} else {
+			s.Ms = append(s.Ms, w)
+		}
+	}
+	failed := false
 	for _, k := range kinds {
 		s := sample{Label: *label, Kind: k.name}
+		// The three steps of a "._" file, each with its own line.
+		steps := []sample{{Label: *label, Kind: `a "._" file is made`}, {Label: *label, Kind: `a "._" file is changed`}, {Label: *label, Kind: `a "._" file is removed`}}
 		for r := 0; r < *rounds; r++ {
 			base := next
 			next += perRound
@@ -171,13 +191,12 @@ func peer(args []string) error {
 			}
 			time.Sleep(40 * time.Millisecond) // the server may open the next files now
 			target := name(base + 9)
-			var waits []float64
 			if k.change != nil {
 				right, err := k.change(target)
 				if err != nil {
 					return err
 				}
-				waits = append(waits, until(right))
+				add(&s, until(right))
 			} else {
 				side := "._" + target
 				see := func(want string) func() bool {
@@ -189,7 +208,7 @@ func peer(args []string) error {
 						return err == nil && fh != nil && readAll(fh) == want
 					}
 				}
-				for _, body := range []string{"tag one", "tag two, longer", ""} {
+				for i, body := range []string{"tag one", "tag two, longer", ""} {
 					var err error
 					if body == "" {
 						err = os.Remove(theirs(side))
@@ -199,27 +218,21 @@ func peer(args []string) error {
 					if err != nil {
 						return err
 					}
-					waits = append(waits, until(see(body)))
-				}
-			}
-			for _, w := range waits {
-				if w < 0 {
-					s.Never++
-				} else {
-					s.Ms = append(s.Ms, w)
+					add(&steps[i], until(see(body)))
 				}
 			}
 			time.Sleep(600 * time.Millisecond) // the walk ends
 		}
-		out, _ := json.Marshal(s)
-		fmt.Println(string(out))
-		sort.Float64s(s.Ms)
-		if len(s.Ms) > 0 {
-			fmt.Fprintf(os.Stderr, "%-48s n=%d  median %.0f ms  max %.0f ms  never right: %d\n", k.name, len(s.Ms), s.Ms[len(s.Ms)/2], s.Ms[len(s.Ms)-1], s.Never)
+		if k.change != nil {
+			steps = []sample{s}
 		}
-		if s.Never > 0 {
-			defer os.Exit(1)
+		for _, s := range steps {
+			report(s)
+			failed = failed || s.Never > 0
 		}
+	}
+	if failed {
+		return fmt.Errorf("a change was never seen within 20 s")
 	}
 	return nil
 }
