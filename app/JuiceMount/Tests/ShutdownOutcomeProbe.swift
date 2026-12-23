@@ -29,7 +29,7 @@ struct ShutdownOutcomeProbe {
         check(ShutdownMessage.forOutcome(outcome("uploads_pending")).body.contains("The volume stays on"), "uploads pending says nothing was changed")
         check(outcome("earlier_session_alive").reason == .earlierSessionAlive, "decode earlier session")
         for text in [ShutdownMessage.forOutcome(outcome("earlier_session_alive")).body, ShutdownMessage.statusLine(outcome("earlier_session_alive"))] {
-            check(text.contains("Restart the Mac") && !text.contains("etry"), "an earlier session names the restart, not a retry: \(text)")
+            check(text.contains("Wait a minute, then try again") && text.contains("restart the Mac"), "an earlier session names the next step, then the restart: \(text)")
         }
         check(outcome("brand_new").reason == .unknown("brand_new"), "unknown reason kept as unknown")
         check(outcome("network_volumes_permission_denied").detail == "d", "detail carried")

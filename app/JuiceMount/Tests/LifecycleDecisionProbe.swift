@@ -98,6 +98,10 @@ struct LifecycleDecisionProbe {
         check(MountRowDecision.nextStep(cancelled.problem)?.contains("Mount Now") == true, "password: the next step")
         check(MountRowDecision.nextStep(.init(kind: "files", text: "x"))?.contains("Finder") == true, "files: the next step")
         check(MountRowDecision.nextStep(.init(kind: "other", text: "x")) == nil && MountRowDecision.nextStep(nil) == nil, "else the usual advice")
+        for (kind, button) in [("password", true), ("files", true), ("other", true), ("earlier", false), ("restart", false)] {
+            check(MountRowDecision.offersMountNow(.init(kind: kind, text: "x")) == button, "Mount Now for \(kind)")
+        }
+        check(MountRowDecision.offersMountNow(nil), "Mount Now for a volume that went away")
         for raw in [nil, "", "{}", "error: x"] { check(MountStatus.decode(raw) == MountStatus(), "no answer is no problem: \(raw ?? "nil")") }
 
         // Files that moved out of the volume's folder: said once per folder.

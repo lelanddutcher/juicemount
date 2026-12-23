@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"strings"
 	"sync/atomic"
 
 	"github.com/lelanddutcher/juicemount/internal/nfscustody"
@@ -18,6 +19,8 @@ const (
 	mountProblemPassword = "password" // the folder needs an administrator
 	mountProblemFiles    = "files"    // files in the folder could not be moved
 	mountProblemOther    = "other"
+	mountProblemEarlier  = "earlier" // the last connection has not ended; the service goes on trying
+	mountProblemRestart  = "restart" // only a restart of the Mac ends it
 )
 
 var lastMountProblem atomic.Pointer[mountProblem]
@@ -43,17 +46,33 @@ func mountProblemOf(err error) *mountProblem {
 	return &mountProblem{Kind: mountProblemOther, Text: "The volume is not mounted. " + err.Error()}
 }
 
-// currentMountProblem: nil while nothing runs, while an attempt is under way (it
-// may show the password window), and while the volume is there.
-func currentMountProblem() *mountProblem {
-	p := lastMountProblem.Load()
-	if p == nil {
-		return nil
+// heldRecoveryProblem: why the service cannot bring its volume back. The first
+// minute is an ordinary start and has no problem yet.
+func heldRecoveryProblem(status string) *mountProblem {
+	held, _, _ := strings.Cut(status, ":")
+	switch held {
+	case recoveryHeldByNFS, recoveryHeldByUnknown, recoveryHeldByOwner:
+		return &mountProblem{Kind: mountProblemEarlier,
+			Text: "The volume's last connection has not ended yet. JuiceMount goes on trying by itself. To try now, click Start JuiceMount."}
+	case recoveryHeldByAdmission:
+		return &mountProblem{Kind: mountProblemRestart,
+			Text: "JuiceMount stopped in the middle of mounting the volume, and macOS may still finish that. Restart the Mac, then open JuiceMount. Files that wait for upload are safe on this Mac."}
 	}
+	return nil
+}
+
+// currentMountProblem: nil while an attempt is under way (it may show the
+// password window), and while the volume is there. Without a running volume the
+// service's own recovery has the word.
+func currentMountProblem() *mountProblem {
 	globalMu.Lock()
 	flights, running, custody := globalMountFlights, globalServer != nil, globalNFSController
 	globalMu.Unlock()
-	if !running || flights.busy() || mountNowInFlight.Load() || custody != nil && custody.Active() {
+	if !running {
+		return heldRecoveryProblem(recoveryStatus())
+	}
+	p := lastMountProblem.Load()
+	if p == nil || flights.busy() || mountNowInFlight.Load() || custody != nil && custody.Active() {
 		return nil
 	}
 	return p

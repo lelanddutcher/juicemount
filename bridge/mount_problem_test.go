@@ -142,3 +142,38 @@ func TestStartJoinsTheVolumeThatCameBack(t *testing.T) {
 		}
 	}
 }
+
+// A volume that waits for its last connection after a crash says so, and is
+// back without a click once that connection has ended.
+func TestHeldRecoveryIsAProblemWithAWayOut(t *testing.T) {
+	m := newSimMac(t)
+	m.launch()
+	m.dropEngine()
+	m.helperRefuses = true
+	m.serviceStart()
+	p := askMountStatus(t).Problem
+	if p == nil || p.Kind != mountProblemEarlier || !strings.Contains(p.Text, "goes on trying") || !strings.Contains(p.Text, "Start JuiceMount") {
+		t.Fatalf("status=%s problem=%+v", recoveryStatus(), p)
+	}
+	m.unmount()
+	m.serviceStart()
+	if p := askMountStatus(t).Problem; p != nil || !m.mounted() {
+		t.Fatalf("mounted=%v problem=%+v", m.mounted(), p)
+	}
+	m.stop()
+	if p := askMountStatus(t).Problem; p != nil {
+		t.Fatalf("a problem after the user's Stop: %+v", p)
+	}
+	for status, kind := range map[string]string{
+		recoveryHeldByUnknown: mountProblemEarlier, recoveryHeldByOwner + ": x": mountProblemEarlier,
+		recoveryHeldByAdmission: mountProblemRestart, "waiting-nfs-retirement": "", "resumed": "", "held-no-confirmed-intent": "",
+	} {
+		got := ""
+		if p := heldRecoveryProblem(status); p != nil {
+			got = p.Kind
+		}
+		if got != kind {
+			t.Errorf("%s: %q, want %q", status, got, kind)
+		}
+	}
+}

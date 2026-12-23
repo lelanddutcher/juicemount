@@ -90,12 +90,18 @@ public struct MountStatus: Decodable, Equatable, Sendable {
     }
 }
 
-/// What the menu says about a volume that is not mounted. "Mount Now" stands
-/// beside this text in every state in which a service runs.
+/// What the menu says about a volume that is not mounted. The text always comes
+/// with a button that helps, or names it.
 enum MountRowDecision {
     static func text(problem: MountStatus.Problem?, volumeMounted: Bool, serving: Bool) -> String? {
         if let problem { return problem.text }
         return !volumeMounted && serving ? "Volume not mounted. Finder can't see your files." : nil
+    }
+
+    /// Mount Now needs a service that serves the volume. While that waits for
+    /// the volume's last connection, the text names Start or a restart.
+    static func offersMountNow(_ problem: MountStatus.Problem?) -> Bool {
+        problem?.kind != "earlier" && problem?.kind != "restart"
     }
 
     /// The next step after a Mount Now that failed; nil: the usual advice.

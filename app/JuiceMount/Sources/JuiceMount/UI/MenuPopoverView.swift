@@ -1847,17 +1847,19 @@ struct MenuPopoverView: View {
                     .foregroundStyle(Self.glanceAmber)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button {
-                    server.mountNow()
-                } label: {
-                    if server.mountNowInFlight {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Mount Now").font(.caption)
+                if MountRowDecision.offersMountNow(server.mountProblem) {
+                    Button {
+                        server.mountNow()
+                    } label: {
+                        if server.mountNowInFlight {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Mount Now").font(.caption)
+                        }
                     }
+                    .disabled(server.mountNowInFlight)
+                    .help("Re-mounts the volume. macOS may ask for your administrator password to create the mount folder.")
                 }
-                .disabled(server.mountNowInFlight)
-                .help("Re-mounts the volume. macOS may ask for your administrator password to create the mount folder.")
             }
         }
     }

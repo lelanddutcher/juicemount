@@ -47,6 +47,8 @@
   Before, it could say "Not started" while the volume was mounted.
 - At `direct` the menu no longer says "Disconnected" and "FUSE down" while the
   volume works, so Search, Open in Finder and Sync Now work there too.
+- While the volume waits for its last connection to end after a crash, the menu
+  says so and names the button that tries at once.
 - After a Cancel in the password window the menu says what is missing and offers
   "Mount Now". Before, at `direct`, it stayed on "Starting up 5%".
 - Setup says "Not asked yet" for Local Network until the background service has
