@@ -250,7 +250,10 @@ sudo bash server/scripts/juicemount-setup.sh --upgrade [--release vX.Y.Z]
 - **Versions of stored blocks:** If `.env` has no `JM_OBJ_VERSIONING` line, the upgrade
   turns bucket versions on and shows the cost in the plan before it asks. Deleted data then
   keeps its space for 8 more days. To keep them off, add `JM_OBJ_VERSIONING=off` to `.env`
-  first ([COMPOSE-ROLLOUT.md](COMPOSE-ROLLOUT.md#bucket-versioning)).
+  first ([COMPOSE-ROLLOUT.md](COMPOSE-ROLLOUT.md#bucket-versioning)). If the upgrade fails and
+  rolls back by itself, versions can be on in the bucket already while `.env` has no line for
+  them. They stay on; the 8-day rule works. The next upgrade asks again. To stop them, run
+  `mc version suspend` (same page, "Rollback").
 - **Recovery & re-runs:** After a successful upgrade or clean rollback,
   re-running `--upgrade` is safe. If rollback itself fails, restore manually
   from the printed `<data>/compose/.upgrade-snap.*` directory before re-running

@@ -232,11 +232,11 @@ const (
 )
 
 // checkDumpObject reads the object o from the bucket and judges it.
-func checkDumpObject(client *http.Client, bucketURL string, o bucketObject, volName, ak, sk string) (dumpFacts, error) {
+func checkDumpObject(ctx context.Context, client *http.Client, bucketURL string, o bucketObject, volName, ak, sk string) (dumpFacts, error) {
 	if o.Size == 0 {
 		return dumpFacts{Problem: dumpEmpty}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dumpReadMax)
+	ctx, cancel := context.WithTimeout(ctx, dumpReadMax)
 	defer cancel()
 	stall := time.AfterFunc(dumpReadStall, cancel)
 	defer stall.Stop()

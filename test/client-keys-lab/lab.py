@@ -86,7 +86,9 @@ services:
                "--images-env", str(images), "--override", str(o), "--host", "127.0.0.1", *args, check=False)
         text = p.stderr.decode()
         if p.returncode:
-            raise SystemExit("lab: juicemount-setup (%s) failed:\n%s" % (self.title, text[-3000:]))
+            # All of it: the first error is far above the rollback's last lines.
+            raise SystemExit("lab: juicemount-setup (%s) failed (%d):\n%s\n--- containers ---\n%s" % (
+                self.title, p.returncode, text, sh("docker", "ps", "-a", "--filter", "name=" + self.name, check=False).stdout.decode()))
         self.env = dict(line.split("=", 1) for line in (self.root / "compose/.env").read_text().splitlines() if "=" in line and line[0] != "#")
         self.ready()
         return text
@@ -296,7 +298,16 @@ class Lab:
         for s in self.stacks.values():
             s.drop("mac1", "mac2", "cut")
             if (s.root / "compose/jm-compose").exists():
+                # The mount first and with time to end: killed while Redis is
+                # gone, it can hang, and its container stays.
+                s.compose("stop", "--timeout", "15", "juicefs", check=False)
                 s.compose("--profile", "*", "down", "-v", "--timeout", "1", check=False)
+            left = sh("docker", "ps", "-aq", "--filter", "name=" + s.name + "-", check=False).stdout.decode().split()
+            if left:
+                sh("docker", "rm", "-f", *left, check=False)
+                left = sh("docker", "ps", "-a", "--filter", "name=" + s.name + "-", "--format", "{{.Names}} {{.Status}}", check=False).stdout.decode()
+                if left:
+                    print("lab: containers left behind (a hung mount? see server/docker-compose.yml, juicefs):\n" + left)
         # The containers wrote as root: hand the files back, then remove them.
         sh("docker", "run", "--rm", "-v", str(self.work) + ":/w", PYTHON, "chown", "-R", str(os.getuid()), "/w", check=False)
         for i in ("manager", "respproxy"):
@@ -485,6 +496,9 @@ def blocks_part(s):
     tool = lambda *a: sh("docker", "exec", s.cid("juicemount-manager"), "juicemount-manager", "blocks", *a, check=False)
     victims = sorted(set(blocks_of(s, files)))[:count]
     need(len(victims) == count, "only %d blocks" % len(victims))
+    time.sleep(1)
+    good_until = utcnow()[:19] + "Z"  # the time an operator would choose
+    time.sleep(1)
     for b in victims:
         need(s.s3("Mac", "PUT", b, secrets.token_bytes(int(b.rsplit("_", 1)[1])))[0] == 200, "the client could not write a block")
 
@@ -498,17 +512,107 @@ def blocks_part(s):
         return mac_right(s, "mac2", files)
 
     damaged = len(files) - fresh()
-    found = set(re.findall(r"^(zpool/chunks/\S+)  first", tool("check").stdout.decode(), re.M))
+    text = tool("check").stdout.decode()
+    found = set(re.findall(r"^(zpool/chunks/\S+)  written over \S+  the content from before that can be brought back until \d", text, re.M))
     row("%s: overwritten blocks found" % s.title, "%d of %d" % (count, count), "%d of %d" % (len(found & set(victims)), count),
         "%d others named; %d files damaged" % (len(found - set(victims)), damaged))
-    p = tool("restore")
-    row(s.title + ": restore without --apply", "changes nothing", "changes nothing" if p.returncode == 1 and "Nothing was changed" in p.stdout.decode() else "exit %d" % p.returncode)
+    first = min(re.findall(r"written over (?:\d+ times, first )?(\d\S+Z)", text) or [""])
+    row(s.title + ": the first time that check shows is right for restore", "yes", "yes" if first >= good_until else "no: " + first)
     p = tool("restore", "--apply")
-    row("%s: blocks brought back" % s.title, "%d of %d" % (count, count), "%d of %d" % (p.stdout.decode().count("  restored the content of "), count), p.stderr.decode()[-200:])
+    row(s.title + ": restore without a time", "refused", "refused" if p.returncode == 2 and b"needs --before" in p.stderr else "exit %d" % p.returncode)
+    there = lambda: len(s.versions("zpool/chunks/"))
+    count_put = lambda p, words: "%d of %d" % (p.stdout.decode().count(words), count)
+    before = there()
+    p = tool("restore", "--before", first)
+    row(s.title + ": restore without --apply shows, and changes nothing", "%d of %d" % (count, count), count_put(p, "  would put back the content of ") if there() == before else "changed")
+    p = tool("restore", "--before", first, "--apply")
+    row("%s: blocks brought back" % s.title, "%d of %d" % (count, count), count_put(p, "  put back the content of "), p.stderr.decode()[-200:])
     row(s.title + ": files byte-exact afterwards", "%d of %d" % (len(files), len(files)), "%d of %d" % (fresh(), len(files)))
+    before = there()
+    p = tool("restore", "--before", first, "--apply")
+    row(s.title + ": a second restore changes", "nothing", "nothing" if there() == before and p.returncode == 0 else "exit %d, %d versions more" % (p.returncode, there() - before))
     p = tool("check")
     row(s.title + ": overwritten blocks left", "0", (re.findall(r"(\d+) overwritten", p.stdout.decode()) or ["exit %d" % p.returncode])[0])
     s.drop("mac2")
+
+
+# ---- old versions leave ------------------------------------------------------
+
+def expiry_part(s):
+    """The store's own 8-day rule on versions with dates in the past: which one
+    leaves first, and what restore does then."""
+    day = 86400
+    now = time.time()
+    at = lambda days: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - days * day))
+    block = lambda n: "zpool/chunks/9999/9999999/%d_0_4" % (9999999000 + n)
+
+    def put(n, days, content):
+        h = {"x-minio-source-replication-request": "true", "x-minio-source-mtime": at(days)[:-1] + ".000000000Z"}
+        method = ("DELETE", b"") if content is None else ("PUT", content)
+        need(s.s3("root", method[0], block(n), method[1], h)[0] in (200, 204), "could not write a version with an old date")
+
+    history = {
+        1: ((20, b"good"), (10, b"bad1"), (5, b"good")),   # brought back; the first content is due
+        2: ((20, b"good"), (10, b"bad1"), (5, b"bad2")),   # written over twice; the first content is due
+        3: ((20, b"good"), (7, b"bad1")),                  # nothing is due
+        4: ((20, b"good"), (10, None)),                    # deleted; all of it is due
+        5: ((20, b"good"),),                               # old, but live
+    }
+    for n, versions in history.items():
+        for days, content in versions:
+            put(n, days, content)
+    ids = {n: [] for n in history}
+
+    def left():
+        for n in history:
+            ids[n] = [v[3][:10] for v in s.versions(block(n))]
+        return ids
+
+    until(lambda: len(left()[1]) == 2 and len(ids[2]) == 2 and not ids[4], 90, every=2)
+    d = lambda *days: [at(x)[:10] for x in days]
+    row("old versions leave 8 days after they were replaced, oldest first", "yes", "yes" if ids == {1: d(5, 10), 2: d(5, 10), 3: d(7, 20), 4: [], 5: d(20)} else str(ids))
+    tool = lambda *a: sh("docker", "exec", s.cid("juicemount-manager"), "juicemount-manager", "blocks", *a, check=False)
+    text = tool("check").stdout.decode()
+    row("check: the last day for a block written over 7 days ago", at(-1)[:10], (re.findall(re.escape(block(3)) + r"  written over \S+  .* until (\S+)", text) or ["not listed"])[0])
+    content = lambda n: s.s3("root", "GET", block(n))[1].decode()
+    for n, title, want in ((1, "brought back before", "good"), (2, "written over twice", "bad2")):
+        p = tool("restore", "--before", at(15), "--apply", block(n))
+        row("the first content has left, block %s: restore" % title, "refuses, keeps " + want,
+            "%s, keeps %s" % ("refuses" if p.returncode == 1 and b"NOT RESTORED: no content from before that time" in p.stdout else "exit %d" % p.returncode, content(n)))
+    p = tool("restore", "--before", at(15), "--apply", block(3))
+    row("the first content is still there: restore", "brings back good", "%s %s" % ("brings back" if p.returncode == 0 else "exit %d" % p.returncode, content(3)))
+    for n in (1, 2, 3, 5):
+        for v in s.versions(block(n)):
+            s.s3("root", "DELETE", v[0], query="versionId=" + v[1])
+
+
+# ---- a full disk -------------------------------------------------------------
+
+def full_part(s):
+    """The commands of "The disk is full" in server/COMPOSE-ROLLOUT.md, as they are there."""
+    doc = (REPO / "server/COMPOSE-ROLLOUT.md").read_text()
+    doc = doc[doc.index("**The disk is full.**"):]
+    script = "\n".join(line[3:] for line in doc[doc.index("```bash\n") + 8:].split("```")[0].split("\n"))
+    live = {v[:3] for v in s.versions("zpool/") if v[4] and v[2]}
+    old = sum(not v[4] or not v[2] for v in s.versions("zpool/chunks/"))
+    p = sh("bash", "-c", script.replace("docker compose ", str(s.root / "compose/jm-compose") + " "), check=False)
+    now = s.versions("zpool/")
+    row("full disk: old versions of blocks left", "0", str(sum(not v[4] or not v[2] for v in now if v[0].startswith("zpool/chunks/"))), "%d before; %s" % (old, (p.stderr.decode().strip() or "no error")[-200:]))
+    gone = [v[0] for v in live - {v[:3] for v in now} if v[0].startswith("zpool/chunks/")]
+    row("full disk: blocks in use that are gone", "0", str(len(gone)))
+
+
+# ---- the server's mount stops ------------------------------------------------
+
+def stop_part(s):
+    """As in an upgrade: the mount stops while Redis does not answer."""
+    sh("docker", "pause", s.cid("respproxy"))
+    time.sleep(6)  # its watchdog has asked at least once
+    t = time.time()
+    p = sh("docker", "stop", "--time", "10", s.cid("juicefs"), check=False)
+    code = sh("docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", s.cid("juicefs")).stdout.decode().strip()
+    row("the server's mount stops by itself while Redis is away", "exited 0", code, "%.0f s %s" % (time.time() - t, p.stderr.decode().strip()[-200:]))
+    sh("docker", "unpause", s.cid("respproxy"))
 
 
 # ---- upgrade and rollback ----------------------------------------------------
@@ -516,6 +620,8 @@ def blocks_part(s):
 def upgrade_part(s):
     row(s.title + ": JM_OBJ_VERSIONING in .env", "on", s.env.get("JM_OBJ_VERSIONING", "none"),
         next((x.strip() for x in s.text.splitlines() if "Versions:" in x), "the plan does not say"))
+    row(s.title + ": the plan says how much is in the trash", "yes", "yes" if re.search(r"In the trash now: \d+ GB, deleted in the last 7 days", s.text) else "no")
+    row(s.title + ": a second upgrade sees that versions are on", "yes", "yes" if "Versions:  on (kept as it is)" in s.setup("new", "--upgrade", "--dry-run") else "no")
     rules = s.s3("root", "GET", "", query="lifecycle")[1].decode()
     row(s.title + ": old versions expire after", "8 days", "%s days" % (re.findall(r"<NoncurrentDays>(\d+)<", rules) or ["no rule:"])[0])
     versions_line(s)
@@ -541,7 +647,7 @@ def rollback_part(s):
 
 # The parts of each install, in order. The installs run side by side.
 PARTS = {
-    "new": (policy_part, client_part, dumps_part, card_part, blocks_part),
+    "new": (policy_part, client_part, dumps_part, card_part, blocks_part, expiry_part, full_part, stop_part),
     "v0.5.1": (policy_part, upgrade_part, dumps_part, blocks_part),
     "v0.5.2": (policy_part, upgrade_part, dumps_part, rollback_part),
 }
@@ -553,7 +659,7 @@ def main():
     ap.add_argument("--net", default="10.213", help="first two numbers of the lab's three Docker subnets")
     ap.add_argument("--first", type=int, default=21, help="third number of the first of them")
     ap.add_argument("--server", default=str(REPO / "server"), help="server folder to test (default: this checkout's)")
-    ap.add_argument("--parts", default="policy,client,upgrade,dumps,card,blocks,rollback", help="comma list; blocks needs client (default: %(default)s)")
+    ap.add_argument("--parts", default="policy,client,upgrade,dumps,card,blocks,expiry,full,stop,rollback", help="comma list; blocks needs client (default: %(default)s)")
     a = ap.parse_args()
     name = os.environ.get("JM_LAB_PROJECT", "jm-keys-lab-%d" % os.getpid())
     lab = Lab(pathlib.Path(tempfile.mkdtemp(prefix="jm-keys-lab.")).resolve(), name, a.net, a.first, pathlib.Path(a.server).resolve())

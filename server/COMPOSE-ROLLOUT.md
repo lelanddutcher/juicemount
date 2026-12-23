@@ -1035,7 +1035,38 @@ cleanup frees its space after 15 days (7 in the trash, then 8), not after 7. And
 first weekly Compact repacks everything that is stored in pieces: the old pieces stay
 for 15 days beside the new blocks. `GET /api/maintenance/compact-meta/estimate`
 (`server/README.md`) tells how much that is. Existing data takes no extra space when you
-turn versions on. Check free space before.
+turn versions on. Check free space before. `juicemount-setup.sh --upgrade` does that: it
+prints the size of the trash and the space it expects the old versions to take, and leaves
+versions off if that would leave less than 15 % of the disk free.
+
+**The disk is full.** Saves fail on every Mac and no metadata dump is written. Deleting
+files alone does not help at once: their space goes to the trash, and from there to the
+old versions. Do this, in this order:
+
+1. Remove the old versions. This works on a full disk, needs no Redis, and frees the
+   space at once. It takes no block that a file uses. **It ends the way back for
+   overwritten blocks**, so first run `blocks check` ([RESTORE.md](RESTORE.md), "Bring back
+   overwritten blocks") and bring back what it lists.
+
+   ```bash
+   mcroot() {      # runs mc as the store's administrator; the password goes in on stdin
+     docker compose exec -T minio bash -c 'd="$(mktemp -d)" && export MC_CONFIG_DIR="$d" && trap "rm -rf $d" EXIT &&
+       printf "%s\n" "$MINIO_ROOT_PASSWORD" | mc alias set r http://127.0.0.1:9000 "$MINIO_ROOT_USER" >/dev/null &&
+       mc "$@"' mcroot "$@" </dev/null
+   }
+   mcroot du --versions r/zpool      # all versions
+   mcroot du r/zpool                 # what files, the trash and the dumps use; the difference comes free
+   mcroot rm --recursive --force --versions --non-current r/zpool/zpool/chunks/ | tail -n 1
+   ```
+
+2. Still too full? Delete files that you do not need, then empty the trash (Manager →
+   **Trash** → **Empty trash**). Their blocks are now old versions: do step 1 again.
+3. Keep less from now on: set `JM_OBJ_VERSIONING_EXPIRE_DAYS=2` in `.env` and run
+   `jm-compose up -d`. Deleted data then keeps its space for 2 days, not 8, and an
+   overwritten block can be brought back for 2 days.
+
+If the bucket's dataset has ZFS snapshots, nothing comes free while they hold the
+old data (INSTALL-TrueNAS.md says to exclude that dataset from snapshot tasks).
 
 **Rollback.** Versioning cannot be turned off, only suspended
 (`mc version suspend <alias>/zpool`). Set `JM_OBJ_VERSIONING=off`, which only

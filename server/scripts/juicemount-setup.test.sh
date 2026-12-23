@@ -156,6 +156,12 @@ case "$cmd $*" in
     printf '      - mode: ingress\n        target: 80\n        published: "%s"\n        protocol: %s\n' "${FAKE_PORT:-1}" "${FAKE_PORT_PROTO:-tcp}"
     # What Compose renders from sysctls/environment in the files (test 4b).
     [ -z "${FAKE_CONFIG_EXTRA:-}" ] || printf '%b\n' "$FAKE_CONFIG_EXTRA" ;;
+  "exec -T minio "*)
+    [ -n "${FAKE_BUCKET:-}" ] || exit 1
+    printf '{\n "Op": "info",\n "status": "success",\n "url": "r/zpool",\n "versioning": {\n  "status": "%s"\n }\n}\n' "$FAKE_BUCKET" ;;
+  "exec -T juicefs "*)
+    [ -n "${FAKE_TRASH:-}" ] || exit 1
+    printf '{\n  "Setting": {\n    "TrashDays": %s,\n    "Storage": "minio"\n  },\n  "Stat": {\n    "UsedSpace": 5,\n    "TrashFileCount": 3,\n    "TrashFileSize": %s,\n    "TrashSliceSize": 0\n  }\n}\n' "${FAKE_TRASH#* }" "${FAKE_TRASH% *}" ;;
   "pull --quiet") [ "${FAKE_FAIL:-}" = pull ] && { echo 'pull denied' >&2; exit 1; }; exit 0 ;;
   "up -d")
     if [ "${FAKE_FAIL:-}" = up ]; then echo 'juicefs-init did not complete successfully' >&2; exit 1; fi
@@ -818,6 +824,7 @@ FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$NEW_ACL" run_plain --upgrade --yes -
 [ "$(sha256sum < "$D/compose/redis.acl")" = "$acl_sum_before" ] || fail "redis.acl never overwritten"
 grep -q -- "$WORK/src-import:/sources/src-import:ro" "$D/compose/docker-compose.yml" || fail "existing --import mount preserved"
 grep -q -- "-f $D/compose/overlays/docker-compose.link.yml up -d" "$FAKE_LOG" || fail "overlay applied during upgrade"
+[ "$(grep -oE ' (stop juicefs juicefarm|up -d)$' "$FAKE_LOG" | tr -d '\n')" = " stop juicefs juicefarm up -d" ] || fail "the mounts stop before the upgrade replaces Redis"
 ok "happy-path --upgrade updates atomically, preserves secrets, redis.acl, COMPOSE_PROFILES, TZ, and imports"
 
 # 23b. Bucket versions on --upgrade: turned on where .env says nothing and the
@@ -845,8 +852,18 @@ upgrade_versions "" --dry-run
 ! grep -q '^JM_OBJ_VERSIONING=' "$D/compose/.env" && grep -q 'Versions:  turned on now' "$WORK/err" || fail "--dry-run shows the plan and writes nothing"
 upgrade_versions "JM_OBJ_VERSIONING=off"
 [ "$(envval "$D/compose/.env" JM_OBJ_VERSIONING)" = off ] && grep -q 'Versions:  off (kept as it is)' "$WORK/err" || fail "an explicit off stays off"
-upgrade_versions "JM_OBJ_VERSIONING=on"
+FAKE_BUCKET=Enabled upgrade_versions "JM_OBJ_VERSIONING=on"
 [ "$(envval "$D/compose/.env" JM_OBJ_VERSIONING)" = on ] && grep -q 'Versions:  on (kept as it is)' "$WORK/err" || fail "on stays on"
+upgrade_versions "JM_OBJ_VERSIONING=on"
+grep -q 'Versions:  on in .env (kept as it is; the storage did not answer' "$WORK/err" || fail "on in .env and no answer from the storage is said"
+FAKE_BUCKET=Suspended FAKE_TRASH="$((70 << 30)) 7" upgrade_versions "JM_OBJ_VERSIONING=on"
+grep -q '.env says on, but the storage does not keep versions yet' "$WORK/err" && grep -q 'the old versions take about 80 GB' "$WORK/err" &&
+  grep -q 'set JM_OBJ_VERSIONING=off in' "$WORK/err" || fail "on in .env with a bucket that keeps none shows the cost"
+FAKE_TRASH="$((70 << 30)) 7" upgrade_versions ""
+grep -q 'In the trash now: 70 GB, deleted in the last 7 days' "$WORK/err" && grep -q 'the old versions take about 80 GB' "$WORK/err" &&
+  grep -q 'add JM_OBJ_VERSIONING=off to' "$WORK/err" && grep -q '^JM_OBJ_VERSIONING=on$' "$D/compose/.env" || fail "the plan says how much space the old versions will take"
+FAKE_TRASH="$((350 << 30)) 7" upgrade_versions ""
+! grep -q '^JM_OBJ_VERSIONING=' "$D/compose/.env" && grep -q 'stay off: only 50 % of the disk is free (476 GB), and the old versions would take about 400 GB of it' "$WORK/err" || fail "versions stay off where the usual deletions would fill the disk"
 fake_df 900000000 100000000
 upgrade_versions ""
 ! grep -q '^JM_OBJ_VERSIONING=' "$D/compose/.env" && grep -q 'stay off: only 10 % of the disk is free (95 GB)' "$WORK/err" || fail "a nearly full disk keeps versions off"

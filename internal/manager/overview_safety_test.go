@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -124,6 +125,12 @@ func TestBuildSafetyWarnings(t *testing.T) {
 	if !strings.Contains(s.Warnings[0].Message, "30 h") {
 		t.Errorf("stale message should say the age: %q", s.Warnings[0].Message)
 	}
+	// An old dump that is also bad or suspect: both are said.
+	for _, status := range []string{metaBackupBad, metaBackupSuspect} {
+		if s := buildSafety(VolumeStatusSection{}, MetaBackupSection{Status: status, AgeSeconds: 30 * 3600}, blockVersionsOn, "enforce", "cfg", ""); !hasCode(s, "meta_backup_stale") {
+			t.Errorf("an old dump that is %s: %v", status, warnCodes(s))
+		}
+	}
 
 	// A whole dump of another volume with the same name.
 	mine := ok
@@ -155,6 +162,19 @@ func TestParseJuicefsStatusTrashDays(t *testing.T) {
 	if absent.TrashDays != nil {
 		t.Fatalf("absent TrashDays must stay nil (unknown), got %d", *absent.TrashDays)
 	}
+}
+
+// listBucketKeys is listBucketObjects without the sizes.
+func listBucketKeys(ctx context.Context, client *http.Client, bucketURL, prefix, ak, sk string) ([]string, error) {
+	objs, err := listBucketObjects(ctx, client, bucketURL, prefix, ak, sk)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(objs))
+	for _, o := range objs {
+		keys = append(keys, o.Key)
+	}
+	return keys, nil
 }
 
 func TestListBucketKeysSignedAndPaged(t *testing.T) {
@@ -463,7 +483,8 @@ func TestSafetyCardShowsEveryState(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, status := range []string{metaBackupStale, metaBackupChecking, metaBackupSuspect, metaBackupBad} {
-		if !strings.Contains(string(js), status+": '") {
+		words := regexp.MustCompile(status + `: '([^']+)'`).FindSubmatch(js)
+		if words == nil || (status == metaBackupBad && string(words[1]) != "CANNOT BE USED") {
 			t.Errorf("app.js has no words for the state %q", status)
 		}
 	}

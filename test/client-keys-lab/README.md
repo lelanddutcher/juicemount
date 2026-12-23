@@ -18,10 +18,13 @@ test/client-keys-lab/lab.py --parts client,blocks   # some parts ("blocks" needs
 |---|---|---|
 | `policy` | Twenty ways to change something outside the blocks (write, replace, copy, unpack an archive, delete, ...) with each kind of key. | No change. |
 | `client` | A client mount writes, reads, renames 1,000 files and deletes 250 of them. The connection breaks every 5 seconds, and every 6th upload loses its answer. A second client reads all. | No error. A block that was sent again has the same content. |
-| `upgrade` | Looks at both upgraded installs. | Versions are on for 8 days, old files are right, a Mac approved before the upgrade works on. |
+| `upgrade` | Looks at both upgraded installs. | Versions are on for 8 days, the plan shows the size of the trash, old files are right, a Mac approved before the upgrade works on. |
 | `dumps` | The server's own backup job, every 15 seconds in place of 6 hours. | Five whole dumps on each install. |
 | `card` | Plants a false, cut, empty, future-dated and zero-filled dump. | Data safety shows none of them as ok. |
-| `blocks` | Writes other data over 100 blocks with the Mac's key (and over 20 blocks on the install that had no versions before), then follows `server/RESTORE.md`. | All found, all back, every file byte-exact. |
+| `blocks` | Writes other data over 100 blocks with the Mac's key (and over 20 blocks on the install that had no versions before), then follows `server/RESTORE.md`. | All found, all back, every file byte-exact. No restore without a time; a second one changes nothing. |
+| `expiry` | Writes versions with dates in the past and lets the store's own 8-day rule work. | The oldest version leaves first. Once the first content has left, a restore refuses and changes nothing. |
+| `full` | Runs the commands of "The disk is full" in `server/COMPOSE-ROLLOUT.md`. | No old version is left, every block in use is there. |
+| `stop` | Stops the `juicefs` container while its Redis does not answer. | It ends by itself (exit status 0, not killed). |
 | `rollback` | Goes back to 0.5.2 with `--allow-downgrade`. | It starts, the files are right, the server writes dumps. |
 
 It prints one line per check and exits with 1 if any is wrong.

@@ -15,6 +15,7 @@ on:
       - 'cmd/juicemount-manager/**'
       - 'server/minio/**'
       - 'server/docker-compose.yml'
+      - 'server/COMPOSE-ROLLOUT.md'
       - 'server/juicemount-manager/Dockerfile'
       - 'server/scripts/juicemount-setup.sh'
       - 'server/scripts/lib/**'

@@ -170,7 +170,7 @@ func TestClientPolicyCannotDelete(t *testing.T) {
 func TestGCPolicyDeletesButNoBucketAdmin(t *testing.T) {
 	acts := allowedActions(t, loadPolicy(t, "jm-gc-policy.json"))
 	// The Manager looks for overwritten blocks and brings them back.
-	for _, a := range []string{"s3:GetBucketVersioning", "s3:ListBucketVersions", "s3:GetObjectVersion"} {
+	for _, a := range []string{"s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:ListBucketVersions", "s3:GetObjectVersion"} {
 		if _, ok := acts[a]; !ok {
 			t.Errorf("jm-gc policy lacks %s: the Manager cannot see old versions of blocks", a)
 		}
@@ -184,7 +184,7 @@ func TestGCPolicyDeletesButNoBucketAdmin(t *testing.T) {
 	for a, res := range acts {
 		lower := strings.ToLower(a)
 		if strings.Contains(a, "*") || strings.HasPrefix(lower, "admin:") || strings.Contains(lower, "deletebucket") ||
-			strings.Contains(lower, "putbucket") || strings.Contains(lower, "bucketpolicy") || strings.Contains(lower, "lifecycle") {
+			strings.Contains(lower, "putbucket") || strings.Contains(lower, "bucketpolicy") || strings.Contains(lower, "putlifecycle") {
 			t.Errorf("jm-gc policy grants bucket/admin action %s", a)
 		}
 		for _, r := range res {

@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/xml"
 	"errors"
 	"flag"
@@ -11,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -130,58 +133,141 @@ func listVersions(ctx context.Context, client *http.Client, bucketURL, prefix, a
 	return nil
 }
 
-// overwrittenBlock is a block whose current content is not its first one.
-type overwrittenBlock struct {
-	Key            string
-	First, Current blockVersion
-	Versions       []blockVersion // since the last delete, newest first
+// blockHistory is what the object store still has of one block: its versions
+// since the last delete, newest first. Versions before a delete belong to a
+// block that is gone.
+//
+// Old versions leave in the order in which they were replaced, so the oldest
+// one left need not be the first content the block ever had. Nothing here may
+// take it for that.
+type blockHistory struct {
+	Key      string
+	Versions []blockVersion
+	changes  []blockVersion // versions with other content than the one before, oldest first
+	back     bool           // changed, and now the content of the oldest version again
 }
 
-// judgeBlock sorts out the versions of one key (newest first). A block counts
-// as overwritten when it is there now and its content differs from the first
-// one kept. The same content twice is a client that sent a block again after a
-// lost answer. Versions before a delete belong to a block that is gone.
-func judgeBlock(versions []blockVersion) (b overwrittenBlock, overwritten, resent bool) {
-	for i, v := range versions {
-		if v.deleted() {
-			versions = versions[:i]
-			break
+// newBlockHistory reads the versions of one key, newest first. same compares
+// the content of two versions.
+func newBlockHistory(versions []blockVersion, same func(a, b blockVersion) (bool, error)) (blockHistory, error) {
+	h := blockHistory{Key: versions[0].Key, Versions: versions}
+	if i := slices.IndexFunc(versions, blockVersion.deleted); i >= 0 {
+		h.Versions = versions[:i]
+	}
+	for i := len(h.Versions) - 2; i >= 0; i-- {
+		eq, err := same(h.Versions[i], h.Versions[i+1])
+		if err != nil {
+			return h, fmt.Errorf("%s: %w", h.Key, err)
+		}
+		if !eq {
+			h.changes = append(h.changes, h.Versions[i])
 		}
 	}
-	if len(versions) < 2 {
-		return b, false, false
-	}
-	b = overwrittenBlock{Key: versions[0].Key, First: versions[len(versions)-1], Current: versions[0], Versions: versions}
-	if b.First.ETag != b.Current.ETag {
-		return b, true, false
-	}
-	for _, v := range versions {
-		if v.ETag != b.First.ETag {
-			return b, false, false // repaired: the first content is back
+	if len(h.changes) > 1 {
+		var err error
+		if h.back, err = same(h.Versions[0], h.Versions[len(h.Versions)-1]); err != nil {
+			return h, fmt.Errorf("%s: %w", h.Key, err)
 		}
 	}
-	return b, false, true
+	return h, nil
 }
 
-// before returns the version that was current at t.
-func (b overwrittenBlock) before(t time.Time) (blockVersion, bool) {
-	for _, v := range b.Versions {
-		if v.Modified.Before(t) {
-			return v, true
-		}
+// at returns the version that was current just before t, if it is still kept.
+func (h blockHistory) at(t time.Time) (blockVersion, bool) {
+	i := slices.IndexFunc(h.Versions, func(v blockVersion) bool { return v.Modified.Before(t) })
+	if i < 0 {
+		return blockVersion{}, false
 	}
-	return blockVersion{}, false
+	return h.Versions[i], true
 }
 
-// restoreBlock makes version v the current one again: the object store copies
-// it onto the same key. Nothing is lost, the version it replaces stays.
-func restoreBlock(ctx context.Context, client *http.Client, bucketURL string, v blockVersion, ak, sk string) error {
-	u, err := url.Parse(bucketURL)
+// blockStore reads and copies versions of blocks.
+type blockStore struct {
+	client            *http.Client
+	bucketURL, ak, sk string
+}
+
+var plainETag = regexp.MustCompile(`^"?[0-9a-f]{32}"?$`)
+
+// same tells whether two versions of a block hold the same bytes. An ETag is
+// the MD5 of the content for a block written with one PUT, as juicefs does.
+// Any other one (written in parts) says nothing: then the bytes are read.
+func (s blockStore) same(ctx context.Context, a, b blockVersion) (bool, error) {
+	if a.Size != b.Size || a.ETag == b.ETag {
+		return a.Size == b.Size, nil
+	}
+	if plainETag.MatchString(a.ETag) && plainETag.MatchString(b.ETag) {
+		return false, nil
+	}
+	return s.sameBytes(ctx, a, b)
+}
+
+func (s blockStore) sameBytes(ctx context.Context, a, b blockVersion) (bool, error) {
+	var sums [2][sha256.Size]byte
+	for i, v := range []blockVersion{a, b} {
+		resp, err := bucketRequest(ctx, s.client, http.MethodGet, s.bucketURL, v.Key, url.Values{"versionId": {v.VersionID}}, nil, s.ak, s.sk)
+		if err != nil {
+			return false, err
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return false, err
+		}
+		if n != v.Size {
+			return false, fmt.Errorf("read %d of %d bytes", n, v.Size)
+		}
+		h.Sum(sums[i][:0])
+	}
+	return sums[0] == sums[1], nil
+}
+
+// keepDays is how many days the bucket's own rule keeps a replaced block, 0
+// if it has no such rule.
+func (s blockStore) keepDays(ctx context.Context, prefix string) (int, error) {
+	var doc struct {
+		XMLName xml.Name `xml:"LifecycleConfiguration"`
+		Rules   []struct {
+			Status    string `xml:"Status"`
+			OldPrefix string `xml:"Prefix"`
+			Prefix    string `xml:"Filter>Prefix"`
+			AndPrefix string `xml:"Filter>And>Prefix"`
+			Days      int    `xml:"NoncurrentVersionExpiration>NoncurrentDays"`
+		} `xml:"Rule"`
+	}
+	if err := getBucketXML(ctx, s.client, s.bucketURL, url.Values{"lifecycle": {""}}, s.ak, s.sk, &doc); err != nil {
+		var be *bucketError
+		if errors.As(err, &be) && be.Code == "NoSuchLifecycleConfiguration" {
+			return 0, nil
+		}
+		return 0, err
+	}
+	days := 0
+	for _, r := range doc.Rules {
+		if r.Status == "Enabled" && r.Days > 0 && strings.HasPrefix(prefix, r.OldPrefix+r.Prefix+r.AndPrefix) && (days == 0 || r.Days < days) {
+			days = r.Days
+		}
+	}
+	return days, nil
+}
+
+// keptUntil is the last day (UTC) on which a version that was replaced at t is
+// certain to be there: the store removes it at the first midnight that is at
+// least that many days later (measured, test/client-keys-lab).
+func keptUntil(replaced time.Time, days int) string {
+	return replaced.UTC().AddDate(0, 0, days).Format("2006-01-02")
+}
+
+// restore makes version v the current one again: the object store copies it
+// onto the same key. Nothing is lost, the version it replaces stays.
+func (s blockStore) restore(ctx context.Context, v blockVersion) error {
+	u, err := url.Parse(s.bucketURL)
 	if err != nil {
 		return err
 	}
 	h := http.Header{"X-Amz-Copy-Source": {strings.TrimRight(u.EscapedPath(), "/") + "/" + escapeURIPath(v.Key) + "?versionId=" + url.QueryEscape(v.VersionID)}}
-	resp, err := bucketRequest(ctx, client, http.MethodPut, bucketURL, v.Key, nil, h, ak, sk)
+	resp, err := bucketRequest(ctx, s.client, http.MethodPut, s.bucketURL, v.Key, nil, h, s.ak, s.sk)
 	if err != nil {
 		return err
 	}
@@ -194,25 +280,41 @@ func restoreBlock(ctx context.Context, client *http.Client, bucketURL string, v 
 	if err := xml.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&done); err != nil {
 		return fmt.Errorf("the answer of the object store is not readable: %w", err)
 	}
-	if done.XMLName.Local != "CopyObjectResult" || done.ETag != v.ETag {
+	if done.XMLName.Local != "CopyObjectResult" {
 		return fmt.Errorf("the object store did not confirm the copy (%s)", done.XMLName.Local)
+	}
+	if done.ETag == v.ETag {
+		return nil
+	}
+	// A copy of a block that was written in parts gets another ETag.
+	made := blockVersion{Key: v.Key, VersionID: resp.Header.Get("X-Amz-Version-Id"), Size: v.Size}
+	if made.VersionID == "" {
+		return errors.New("the object store made a copy with another ETag and does not name it")
+	}
+	if eq, err := s.sameBytes(ctx, v, made); err != nil {
+		return fmt.Errorf("the copy was made but could not be read back: %w", err)
+	} else if !eq {
+		return errors.New("the copy does not have the content of the old version")
 	}
 	return nil
 }
 
 const blocksUsage = `usage: juicemount-manager blocks check
-       juicemount-manager blocks restore [--before TIME] [--apply] [BLOCK...]
+       juicemount-manager blocks restore --before TIME [--apply] [BLOCK...]
 
-check    lists the stored blocks that were written over with other content.
-restore  brings their first content back. It only shows what it would do
-         until you add --apply. Without BLOCK it takes every block that check
-         lists.
-         --before TIME takes the content that was there at TIME instead, for
-         example 2026-12-23T14:00:00Z.
+check    lists the stored blocks whose content was changed after it was first
+         written: when that was, and until which day the content from before can
+         be brought back.
+restore  puts back the content that each block had just before TIME, for
+         example --before 2026-12-23T14:00:00Z. Without BLOCK it looks at every
+         block that has more than one content. It only shows what it would do
+         until you add --apply. If the content of that time is not kept any
+         more, it says so and leaves the block as it is.
 
 Read "Bring back overwritten blocks" in server/RESTORE.md first.
-Exit status: 0 = nothing is overwritten, or all of it was brought back;
-1 = overwritten blocks remain; 2 = the command did not finish.
+Exit status of check: 0 = nothing is overwritten, 1 = the listed blocks are.
+Exit status of restore: 0 = every block has the content of TIME, 1 = some do
+not (see the lines). 2 = the command did not finish.
 `
 
 // BlocksCommand is `juicemount-manager blocks ...`. It works on the volume of
@@ -242,10 +344,16 @@ func BlocksCommand(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var before time.Time
-	if beforeText != "" {
+	if args[0] == "restore" {
+		if beforeText == "" {
+			return fail("restore needs --before TIME: the time just before the blocks were written over. `blocks check` shows when that was")
+		}
 		var err error
 		if before, err = time.Parse(time.RFC3339, beforeText); err != nil {
 			return fail("--before %q is not a time like 2026-12-23T14:00:00Z", beforeText)
+		}
+		if before.After(time.Now()) {
+			return fail("--before %s is in the future; nothing was changed", beforeText)
 		}
 	}
 	bucketURL, vol := objectStoreBucketURL(), strings.Trim(strings.TrimSpace(os.Getenv("JM_VOL_NAME")), "/")
@@ -264,24 +372,38 @@ func BlocksCommand(args []string, stdout, stderr io.Writer) int {
 		return fail("the bucket keeps no old versions, so an overwritten block cannot be found or brought back (JM_OBJ_VERSIONING, server/README.md)")
 	}
 
+	store := blockStore{client: client, bucketURL: bucketURL, ak: ak, sk: sk}
+	same := func(a, b blockVersion) (bool, error) { return store.same(ctx, a, b) }
 	all, wanted := fs.NArg() == 0, map[string]bool{} // key -> found
 	for _, k := range fs.Args() {
 		wanted[k] = false
 	}
-	var found []overwrittenBlock
-	blocks, resent := 0, 0
+	var found []blockHistory
+	blocks, resent, back := 0, 0, 0
 	err := listVersions(ctx, client, bucketURL, vol+"/chunks/", ak, sk, func(v []blockVersion) error {
-		b, over, again := judgeBlock(v)
 		blocks++
 		if blocks%1000000 == 0 {
 			fmt.Fprintf(stderr, "%d blocks looked at\n", blocks)
 		}
-		if again {
+		h, err := newBlockHistory(v, same)
+		if err != nil {
+			return err
+		}
+		if len(h.changes) == 0 && len(h.Versions) > 1 {
 			resent++
 		}
-		if _, asked := wanted[v[0].Key]; over && (asked || all) {
-			wanted[v[0].Key] = true
-			found = append(found, b)
+		if h.back {
+			back++
+			if args[0] == "check" {
+				return nil
+			}
+		}
+		_, asked := wanted[h.Key]
+		if asked = asked && len(h.Versions) > 0; asked {
+			wanted[h.Key] = true
+		}
+		if asked || (all && len(h.changes) > 0) {
+			found = append(found, h)
 		}
 		return nil
 	})
@@ -290,44 +412,91 @@ func BlocksCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, k := range fs.Args() {
 		if !wanted[k] {
-			return fail("%s is not an overwritten block; nothing was changed", k)
+			return fail("%s is not a block of this volume; nothing was changed", k)
 		}
+	}
+	if args[0] == "check" {
+		return listOverwritten(ctx, store, vol, found, blocks, resent, back, stdout, stderr)
 	}
 
-	stamp := func(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05Z") }
-	left := 0
-	for _, b := range found {
-		pick, ok := b.First, true
-		if !before.IsZero() {
-			pick, ok = b.before(before)
+	put, right, failed, started := 0, 0, 0, time.Now()
+	for _, h := range found {
+		now := h.Versions[0]
+		line := func(format string, a ...any) { fmt.Fprintf(stdout, h.Key+"  "+format+"\n", a...) }
+		pick, kept := h.at(before)
+		if !kept {
+			failed++
+			line("NOT RESTORED: no content from before that time is kept (the oldest one is from %s)", stamp(h.Versions[len(h.Versions)-1].Modified))
+			continue
 		}
-		line := fmt.Sprintf("%s  first %s (%d bytes)  now %s (%d bytes)", b.Key, stamp(b.First.Modified), b.First.Size, stamp(b.Current.Modified), b.Current.Size)
+		eq, err := same(pick, now)
+		what := fmt.Sprintf("the content of %s (%d bytes) in place of that of %s (%d bytes)", stamp(pick.Modified), pick.Size, stamp(now.Modified), now.Size)
 		switch {
-		case args[0] == "check":
-			left++
-		case !ok:
-			line, left = line+"  NOT RESTORED: no version from before that time", left+1
-		case pick.VersionID == b.Current.VersionID:
-			line += "  unchanged: the content of that time is the current one"
+		case err != nil:
+			failed++
+			line("NOT RESTORED: %v", err)
+		case eq:
+			right++
+			line("unchanged: it has the content of that time")
 		case !apply:
-			line, left = line+"  would restore the content of "+stamp(pick.Modified), left+1
+			put++
+			line("would put back %s", what)
 		default:
-			if err := restoreBlock(ctx, client, bucketURL, pick, ak, sk); err != nil {
-				line, left = line+"  NOT RESTORED: "+err.Error(), left+1
-			} else {
-				line += "  restored the content of " + stamp(pick.Modified)
+			if err := store.restore(ctx, pick); err != nil {
+				failed++
+				line("NOT RESTORED: %v", err)
+				continue
 			}
+			put++
+			line("put back %s", what)
 		}
-		fmt.Fprintln(stdout, line)
 	}
-	fmt.Fprintf(stdout, "%d blocks, %d overwritten, %d sent twice with the same content (normal after a lost connection)\n", blocks, len(found), resent)
+	did := "put back"
+	if !apply {
+		did = "to put back"
+	}
+	fmt.Fprintf(stdout, "%d blocks looked at. Of %d with other content or named: %d %s, %d already right, %d NOT RESTORED\n", blocks, len(found), put, did, right, failed)
 	switch {
-	case args[0] == "restore" && !apply && len(found) > 0:
+	case !apply && put > 0:
 		fmt.Fprintln(stdout, "Nothing was changed. Add --apply to do it.")
-	case args[0] == "restore" && apply && len(found) > 0:
-		fmt.Fprintf(stdout, "%d brought back, %d not. Now empty the caches (server/RESTORE.md).\n", len(found)-left, left)
+	case put > 0:
+		fmt.Fprintf(stdout, "Now empty the caches (server/RESTORE.md). To undo this, run it again with --before %s.\n", stamp(started))
 	}
-	if left > 0 {
+	if failed > 0 || (!apply && put > 0) {
+		return 1
+	}
+	return 0
+}
+
+func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05Z") }
+
+// listOverwritten is the output of `blocks check`.
+func listOverwritten(ctx context.Context, store blockStore, vol string, found []blockHistory, blocks, resent, back int, stdout, stderr io.Writer) int {
+	days := 0
+	if len(found) > 0 {
+		var err error
+		if days, err = store.keepDays(ctx, vol+"/chunks/"); err != nil {
+			fmt.Fprintf(stderr, "blocks: cannot read how long the bucket keeps old versions: %v\n", err)
+			days = -1
+		}
+	}
+	for _, h := range found {
+		first, last := h.changes[0], h.changes[len(h.changes)-1]
+		when := "written over " + stamp(first.Modified)
+		if n := len(h.changes); n > 1 {
+			when = fmt.Sprintf("written over %d times, first %s, last %s", n, when[len("written over "):], stamp(last.Modified))
+		}
+		until := "until " + keptUntil(first.Modified, days)
+		switch days {
+		case 0:
+			until = "at any time (the bucket has no rule that removes it)"
+		case -1:
+			until = "until a day that could not be read"
+		}
+		fmt.Fprintf(stdout, "%s  %s  the content from before that can be brought back %s\n", h.Key, when, until)
+	}
+	fmt.Fprintf(stdout, "%d blocks, %d overwritten, %d brought back, %d sent twice with the same content (normal after a lost connection)\n", blocks, len(found), back, resent)
+	if len(found) > 0 {
 		return 1
 	}
 	return 0

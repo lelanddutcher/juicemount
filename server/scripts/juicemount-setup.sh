@@ -1038,33 +1038,81 @@ semver_lt() { # a b -> 0 if a < b, 1 otherwise (non-semver returns 1)
 # Bucket versions for an existing install: the way back when a client writes
 # wrong data over a stored block. --upgrade turns them on when .env says
 # nothing about them, and says what they cost. An explicit off stays off, and
-# so does a nearly full disk: deleted data would keep its space for 8 more days.
+# so does a disk that would be nearly full: deleted data would keep its space
+# for 8 more days.
 VERSIONING_MIN_FREE_PCT=15
 VERSIONING_ADD=0
+
+# bucket_versions: what the bucket does now, whatever .env says: on, off, or
+# nothing when the running object store gives no answer.
+bucket_versions() {
+  # The password goes to mc on stdin, never on a command line.
+  # shellcheck disable=SC2016 # for the container's shell
+  run_compose_direct "$CDIR" exec -T minio bash -c 'd="$(mktemp -d)" && export MC_CONFIG_DIR="$d" && trap "rm -rf \"$d\"" EXIT &&
+    printf "%s\n" "$MINIO_ROOT_PASSWORD" | mc alias set r http://127.0.0.1:9000 "$MINIO_ROOT_USER" >/dev/null && mc --json version info r/zpool' </dev/null 2>/dev/null |
+    awk '/"status": *"success"|"url"/ { ok = 1 } /"status": *"Enabled"/ { on = 1 } END { if (on) print "on"; else if (ok) print "off" }' || true
+}
+
+# trash_state: "<bytes in the trash> <days it keeps them>", or nothing when the
+# running volume gives no answer within a minute.
+trash_state() {
+  # shellcheck disable=SC2016 # for the container's shell
+  run_compose_direct "$CDIR" exec -T juicefs sh -c 'META_PASSWORD="$JM_PROXY_BG_PASSWORD" timeout 60 juicefs status --more "$JM_META_BG"' </dev/null 2>/dev/null |
+    awk -F'[:,]' '/"TrashDays"/ { d = $2 + 0; seen = 1 } /"Trash(File|Slice)Size"/ { b += $2 } END { if (seen) printf "%.0f %d\n", b, d }' || true
+}
+
 plan_versioning() { # env path; sets VERSIONING_ADD, prints the plan line
-  local cur size avail pct
+  local cur size avail pct trash='' days='' extra=0 left_pct why
   cur="$(env_get "$1" JM_OBJ_VERSIONING)"
   case "$cur" in
-    on) say "  Versions:  on (kept as it is)"; return 0 ;;
+    on) case "$(bucket_versions)" in
+        on) say "  Versions:  on (kept as it is)"; return 0 ;;
+        off) ;; # an earlier run could not turn them on: this one does, with the same cost
+        *) say "  Versions:  on in .env (kept as it is; the storage did not answer whether it keeps versions now)"; return 0 ;;
+      esac ;;
     ?*) say "  Versions:  $cur (kept as it is). An overwritten block cannot be brought back."; return 0 ;;
   esac
   read -r size avail < <(df -Pk "$ROOT/bucket" 2>/dev/null | awk 'NR == 2 { printf "%.0f %.0f\n", $3 + $4, $4 }') || true
   if ! [[ "${size:-}" =~ ^[1-9][0-9]*$ && "${avail:-}" =~ ^[0-9]+$ ]]; then
-    say "  Versions:  stay off: could not read the free space of $ROOT/bucket."
-    return 0
+    [ "$cur" = on ] || { say "  Versions:  stay off: could not read the free space of $ROOT/bucket."; return 0; }
+    size=1 avail=0
   fi
   pct=$((avail * 100 / size))
-  if [ "$pct" -lt "$VERSIONING_MIN_FREE_PCT" ]; then
-    say "  Versions:  stay off: only $pct % of the disk is free ($((avail / 1048576)) GB). Free some space, set JM_OBJ_VERSIONING=on in $CDIR/.env and run $CDIR/jm-compose up -d."
+  read -r trash days < <(trash_state) || true
+  if [[ "$trash" =~ ^[0-9]+$ && "$days" =~ ^[1-9][0-9]*$ ]]; then extra=$((trash / days * 8 / 1024)); else trash=''; fi # KiB
+  left_pct=$(((avail - extra) * 100 / size))
+  if [ "$cur" != on ] && [ "$left_pct" -lt "$VERSIONING_MIN_FREE_PCT" ]; then
+    why="only $pct % of the disk is free ($((avail / 1048576)) GB)"
+    [ "$pct" -lt "$VERSIONING_MIN_FREE_PCT" ] || why="$why, and the old versions would take about $((extra / 1048576)) GB of it"
+    say "  Versions:  stay off: $why. Free some space, set JM_OBJ_VERSIONING=on in $CDIR/.env and run $CDIR/jm-compose up -d."
     return 0
   fi
-  VERSIONING_ADD=1
-  say "  Versions:  turned on now. The storage keeps the old content of a deleted or"
+  if [ "$cur" = on ]; then
+    say "  Versions:  turned on now: .env says on, but the storage does not keep versions yet. It"
+    say "             will keep the old content of a deleted or"
+  else
+    VERSIONING_ADD=1
+    say "  Versions:  turned on now. The storage keeps the old content of a deleted or"
+  fi
   say "             overwritten block for 8 days, so that it can be brought back."
   say "             This needs more disk: as much as is deleted in 8 days. The space of a"
   say "             deleted file comes back 8 days later than before (trash first, then these"
-  say "             8 days). Free now: $((avail / 1048576)) GB ($pct %). Not wanted: stop here, add"
-  say "             JM_OBJ_VERSIONING=off to $CDIR/.env and run this command again."
+  say "             8 days). Free now: $((avail / 1048576)) GB ($pct %)."
+  if [ -n "$trash" ]; then
+    say "             In the trash now: $((trash / 1073741824)) GB, deleted in the last $days days. If you go on"
+    say "             deleting at that rate, the old versions take about $((extra / 1048576)) GB."
+  else
+    say "             How much you delete could not be read from the trash."
+  fi
+  [ "$left_pct" -ge "$VERSIONING_MIN_FREE_PCT" ] ||
+    say "             WARNING: that leaves less than $VERSIONING_MIN_FREE_PCT % of the disk free."
+  if [ "$cur" = on ]; then
+    say "             Not wanted: stop here, set JM_OBJ_VERSIONING=off in $CDIR/.env and run this"
+    say "             command again."
+  else
+    say "             Not wanted: stop here, add JM_OBJ_VERSIONING=off to $CDIR/.env and run this"
+    say "             command again."
+  fi
 }
 
 on_upgrade_signal() {
@@ -1239,6 +1287,10 @@ upgrade_install() {
 
   say "Upgrading JuiceMount..."
   UPGRADE_CONTAINERS_TOUCHED=1
+  # The mounts stop first, while Redis still answers. `up` replaces Redis
+  # before them; a mount of 0.5.x that is killed while it waits for Redis can
+  # hang for good, and then the upgrade fails (docker-compose.yml, juicefs).
+  run_compose_direct "$CDIR" stop juicefs juicefarm >&2 || say "juicemount-setup: could not stop the mounts first; going on."
   if ! run_compose_direct "$CDIR" up -d >&2; then
     explain_failure
     say "juicemount-setup: upgrade failed during startup; rolling back."

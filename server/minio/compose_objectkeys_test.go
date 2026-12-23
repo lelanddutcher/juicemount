@@ -399,3 +399,18 @@ func TestComposeVersioningDefaultsOffAndOnlyMinioKeysReadsIt(t *testing.T) {
 		}
 	}
 }
+
+// The mount must end its FUSE connection before anything kills it: a juicefs
+// process that is killed while it waits for its own mount never exits, and
+// docker cannot remove the container (test/client-keys-lab, part "stop").
+func TestComposeJuicefsEndsItsMountOnStop(t *testing.T) {
+	s := service(t, "juicefs")
+	last := -1
+	for _, want := range []string{"umount -f /jfs", "kill -TERM $$pids", "trap stop TERM INT", "juicefs mount"} {
+		i := strings.Index(s, want)
+		if i <= last {
+			t.Fatalf("the juicefs service lacks %q, or has it in the wrong order", want)
+		}
+		last = i
+	}
+}

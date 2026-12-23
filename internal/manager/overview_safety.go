@@ -322,19 +322,6 @@ type bucketObject struct {
 	ETag string
 }
 
-// listBucketKeys is listBucketObjects without the sizes.
-func listBucketKeys(ctx context.Context, client *http.Client, bucketURL, prefix, ak, sk string) ([]string, error) {
-	objs, err := listBucketObjects(ctx, client, bucketURL, prefix, ak, sk)
-	if err != nil {
-		return nil, err
-	}
-	keys := make([]string, 0, len(objs))
-	for _, o := range objs {
-		keys = append(keys, o.Key)
-	}
-	return keys, nil
-}
-
 // listBucketObjects lists every object under prefix, sorted by key. It returns
 // an error rather than a partial list when it cannot see the whole listing.
 func listBucketObjects(ctx context.Context, client *http.Client, bucketURL, prefix, ak, sk string) ([]bucketObject, error) {
@@ -534,7 +521,7 @@ func (c *metaBackupChecker) judge() (MetaBackupSection, chan struct{}, time.Dura
 	done := make(chan struct{})
 	c.reading, c.started = done, time.Now()
 	go func(o bucketObject) {
-		f, err := checkDumpObject(c.read, c.bucketURL, o, c.volName, c.ak, c.sk)
+		f, err := checkDumpObject(context.Background(), c.read, c.bucketURL, o, c.volName, c.ak, c.sk)
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.reading, c.readErr, c.retryAt = nil, err, c.now().Add(dumpRetryAfter)

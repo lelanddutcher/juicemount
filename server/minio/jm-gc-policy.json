@@ -23,6 +23,7 @@
         "s3:ListBucket",
         "s3:ListBucketVersions",
         "s3:GetBucketVersioning",
+        "s3:GetLifecycleConfiguration",
         "s3:ListBucketMultipartUploads"
       ],
       "Resource": [

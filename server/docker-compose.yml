@@ -396,11 +396,31 @@ services:
     command:
       - |
         set -e
+        # Stop: end the FUSE connection first, then juicefs. Its watchdog looks
+        # at the mount from a process that also holds the connection. Killed
+        # while it waits for an answer (likely while Redis is down, as in an
+        # upgrade), that process can never exit, and docker cannot remove the
+        # container. `umount -f` answers every waiting call. Without this trap
+        # the shell ignores SIGTERM, and each stop is a SIGKILL after 10 s.
+        stop() {
+          trap '' TERM INT
+          timeout -k 1 3 sync -f /jfs 2>/dev/null || true
+          umount -f /jfs 2>/dev/null || true
+          kill -TERM $$pids 2>/dev/null || true
+          for i in 1 2 3 4; do
+            [ -n "$$(for p in $$pids; do cat /proc/$$p/cmdline 2>/dev/null; done | tr -d '\0')" ] || break
+            sleep 1
+          done
+          exit 0
+        }
+        pids=
+        trap stop TERM INT
         META_PASSWORD="$$JM_PROXY_BG_PASSWORD" \
         MINIO_ACCESS_KEY="$$JM_OBJ_GC_ACCESS_KEY" MINIO_SECRET_KEY="$$JM_OBJ_GC_SECRET_KEY" juicefs mount \
           --cache-dir /jfs-cache --cache-size 100000 --buffer-size 4096 --prefetch 3 \
           --backup-meta 6h \
           "$$JM_META_BG" /jfs &
+        pids=$$!
         # --backup-meta 6h, not 1h: JuiceFS skips (and only logs) the hourly
         # dump when the volume has more than 1,000,000 inodes, so a big
         # volume would silently have NO metadata backup. An interval above
@@ -424,6 +444,7 @@ services:
         META_PASSWORD="$$JM_PROXY_WEBDAV_PASSWORD" \
         MINIO_ACCESS_KEY="$$JM_OBJ_CLIENT_ACCESS_KEY" MINIO_SECRET_KEY="$$JM_OBJ_CLIENT_SECRET_KEY" juicefs webdav --no-bgjob --cache-dir /jfs-cache --cache-size 100000 \
           "$$JM_META_WEBDAV" 0.0.0.0:80 &
+        pids="$$pids $$!"
         wait
 
   # ── juicemount-manager: control-plane web UI for the JuiceFS volume ─
