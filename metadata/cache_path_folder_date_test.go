@@ -233,6 +233,124 @@ func TestCachePathHoldsEndsWithTheFileOrItsFolder(t *testing.T) {
 	}
 }
 
+// Between the question and the answer, rows of other files may land. A change of
+// this very path must refuse the answer, also one that was undone.
+func TestConfirmCachePathLooksOnlyAtItsOwnPath(t *testing.T) {
+	put := func(name string, dir bool, inode uint64, sec int64) func(*testing.T, *Store) {
+		return func(t *testing.T, s *Store) {
+			t.Helper()
+			if err := s.Insert(cachePathTestEntry(name, dir, inode, sec)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	gone := func(name string) func(*testing.T, *Store) {
+		return func(t *testing.T, s *Store) {
+			t.Helper()
+			if err := s.Delete(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	moved := func(from, to string) func(*testing.T, *Store) {
+		return func(t *testing.T, s *Store) {
+			t.Helper()
+			if _, err := s.RenameSubtreeSync(from, to); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const clip = "a/b/clip.mov"
+	same := put(clip, false, 22, 1700000001) // as in the fixture
+	for name, tc := range map[string]struct {
+		accept bool
+		change []func(*testing.T, *Store)
+	}{
+		"nothing":                             {true, nil},
+		"a new file far away":                 {true, []func(*testing.T, *Store){put("z.mov", false, 91, 1700000009)}},
+		"a new file beside it":                {true, []func(*testing.T, *Store){put("a/b/z.mov", false, 91, 1700000009)}},
+		"a file beside it was removed":        {true, []func(*testing.T, *Store){put("a/b/z.mov", false, 91, 1700000009), gone("a/b/z.mov")}},
+		"a row in RAM only":                   {true, []func(*testing.T, *Store){func(_ *testing.T, s *Store) { s.InsertToCache(cachePathTestEntry("y.mov", false, 92, 1700000009)) }}},
+		"another file":                        {false, []func(*testing.T, *Store){put(clip, false, 23, 1700000001)}},
+		"another date":                        {false, []func(*testing.T, *Store){put(clip, false, 22, 1700000002)}},
+		"another date, and back":              {false, []func(*testing.T, *Store){put(clip, false, 22, 1700000002), same}},
+		"another file, and back":              {false, []func(*testing.T, *Store){put(clip, false, 23, 1700000001), same}},
+		"written, same size and date":         {false, []func(*testing.T, *Store){same}},
+		"removed":                             {false, []func(*testing.T, *Store){gone(clip)}},
+		"removed and made again":              {false, []func(*testing.T, *Store){gone(clip), same}},
+		"another file, in RAM only":           {false, []func(*testing.T, *Store){func(_ *testing.T, s *Store) { s.InsertToCache(cachePathTestEntry(clip, false, 23, 1700000001)) }}},
+		"the folder has a new date":           {false, []func(*testing.T, *Store){put("a/b", true, 12, 1700000050)}},
+		"the folder above has a new date":     {false, []func(*testing.T, *Store){put("a", true, 11, 1700000050)}},
+		"the folder was replaced":             {false, []func(*testing.T, *Store){put("a/b", true, 99, 1700000000)}},
+		"the folder was removed and is back":  {false, []func(*testing.T, *Store){gone("a/b"), put("a/b", true, 12, 1700000000)}},
+		"the folder was renamed and is back":  {false, []func(*testing.T, *Store){moved("a/b", "a/c"), moved("a/c", "a/b")}},
+		"the folder above went away and back": {false, []func(*testing.T, *Store){moved("a", "z"), moved("z", "a")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, gate, obs, _ := deepCachePathFixture(t)
+			for _, change := range tc.change {
+				change(t, s)
+			}
+			err := gate.ConfirmCachePath(testCachePathBinding, obs, cachePathTestProof(obs, testCachePathBinding.FormatUUID))
+			if (err == nil) != tc.accept || err != nil && !errors.Is(err, ErrCachePathIneligible) {
+				t.Fatalf("got %v", err)
+			}
+			if id, ok := s.LookupCachedFileIdentity(clip); ok && gate.CachePathHolds(testCachePathBinding, id) != tc.accept {
+				t.Fatalf("holds %v", !tc.accept)
+			}
+		})
+	}
+	t.Run("another store", func(t *testing.T) {
+		_, gate, obs, _ := deepCachePathFixture(t)
+		obs.Epoch.StoreID += "x"
+		if err := gate.ConfirmCachePath(testCachePathBinding, obs, cachePathTestProof(obs, testCachePathBinding.FormatUUID)); !errors.Is(err, ErrCachePathIneligible) {
+			t.Fatalf("got %v", err)
+		}
+	})
+}
+
+// The server's refusal ends the record, unless a newer proof has replaced it.
+func TestForgetCachePath(t *testing.T) {
+	s, gate, obs, id := deepCachePathFixture(t)
+	confirm := func(o CachePathObservation) {
+		t.Helper()
+		if err := gate.ConfirmCachePath(testCachePathBinding, o, cachePathTestProof(o, testCachePathBinding.FormatUUID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forget := func(o CachePathObservation) {
+		t.Helper()
+		if err := gate.ForgetCachePath(t.Context(), o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := func() (n int) {
+		t.Helper()
+		if err := s.db.QueryRow(`SELECT count(*) FROM cache_path_eligibility`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	confirm(obs)
+	forget(obs)
+	if gate.CachePathHolds(testCachePathBinding, id) || rows() != 0 {
+		t.Fatalf("the refused path still holds; %d rows", rows())
+	}
+	if err := s.Insert(cachePathTestEntry("a/b/clip.mov", false, 22, 1700000002)); err != nil {
+		t.Fatal(err)
+	}
+	now, err := gate.CaptureCachePath("a/b/clip.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirm(now)
+	forget(obs) // the late answer about the version before
+	id, _ = s.LookupCachedFileIdentity("a/b/clip.mov")
+	if !gate.CachePathHolds(testCachePathBinding, id) || rows() != 1 {
+		t.Fatalf("a late refusal ended a newer proof; %d rows", rows())
+	}
+}
+
 // BenchmarkCachePathProof is one proof without the network: capture, compare
 // with the server's answer, record, and check in RAM.
 func BenchmarkCachePathProof(b *testing.B) {

@@ -1,5 +1,3 @@
-//go:build redisoptionsacceptance && latency_acceptance
-
 package nfs
 
 import (
@@ -20,8 +18,8 @@ import (
 )
 
 // These tests are about a teammate who works in a folder while this Mac pins
-// it, or after it did. The teammate's change is made in the real Redis; the
-// app's mirror hears of the file at once, and of the folder's own new date late
+// it, or after it did. The teammate's change is made in Redis
+// (startBoundRedis); the app's mirror hears of the file at once, and of the folder's own new date late
 // or never, as in the product.
 
 const pinnedClip, pinnedClipPath = "media/clip.mov", "/volume/media/clip.mov"
@@ -88,7 +86,7 @@ func TestPinGetsReadyWhileATeammateWorksInTheFolder(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			x, pins, _, provider, _, _, _, _ := ownedPinThreeChunkFixture(t)
+			x, pins, _, provider := ownedPinFixture(t)
 			if err := pinWith(t, x, pins, provider, func() { tc.between(t, x) }); err != nil {
 				t.Fatalf("the unchanged file did not get ready: %v", err)
 			}
@@ -134,7 +132,8 @@ func TestPinIsRefusedWhenThePathLeadsElsewhere(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			x, pins, _, provider, inode, size, _, _ := ownedPinThreeChunkFixture(t)
+			x, pins, _, provider := ownedPinFixture(t)
+			inode, size := x.ino, int64(len(x.want))
 			err := pinWith(t, x, pins, provider, func() { between(t, x, inode, uint64(size)) })
 			if !errors.Is(err, pin.ErrAuthorityUnavailable) {
 				t.Fatalf("got %v", err)
@@ -148,7 +147,7 @@ func TestPinIsRefusedWhenThePathLeadsElsewhere(t *testing.T) {
 
 // The pin list says so when a file has left its path.
 func TestPinSaysThatItsFileIsGone(t *testing.T) {
-	x, pins, _, provider, _, _, _, _ := ownedPinThreeChunkFixture(t)
+	x, pins, _, provider := ownedPinFixture(t)
 	if err := x.store.Delete(pinnedClip); err != nil {
 		t.Fatal(err)
 	}
@@ -161,10 +160,34 @@ func TestPinSaysThatItsFileIsGone(t *testing.T) {
 	}
 }
 
-// A row of any other file that lands between question and answer refuses the
+// Rows of other files land between every question and its answer, as they do on
+// a far link while a teammate renders. They refuse nothing.
+func TestPinDoesNotMindRowsOfOtherFiles(t *testing.T) {
+	x, pins, _, provider := ownedPinFixture(t)
+	b := x.jfs.handler.cacheBinding.Load()
+	actual := b.readProof
+	var asked atomic.Int64
+	b.readProof = func(ctx context.Context, uuid, name string, ids []uint64) (metadata.RedisPathProof, error) {
+		n := asked.Add(1)
+		proof, err := actual(ctx, uuid, name, ids)
+		e := metadata.MakeEntry("media/other-"+strconv.FormatInt(n, 10)+".mov", false, 5, time.Unix(1700000005, 0), uint64(7000+n))
+		if err := x.store.Insert(e); err != nil {
+			t.Error(err)
+		}
+		return proof, err
+	}
+	if err := pinWith(t, x, pins, provider, func() {}); err != nil {
+		t.Fatalf("after %d questions: %v", asked.Load(), err)
+	}
+	if asked.Load() != 1 || !pins.IsPinnedReady(pinnedClipPath) {
+		t.Fatalf("asked %d times, ready %v", asked.Load(), pins.IsPinnedReady(pinnedClipPath))
+	}
+}
+
+// A new date of the folder that lands between question and answer refuses the
 // proof. The pin asks again at once, instead of 30 s later.
-func TestPinAsksAgainWhenAnotherRowCameBetween(t *testing.T) {
-	x, pins, _, provider, _, _, _, _ := ownedPinThreeChunkFixture(t)
+func TestPinAsksAgainWhenTheFolderDateCameBetween(t *testing.T) {
+	x, pins, _, provider := ownedPinFixture(t)
 	b := x.jfs.handler.cacheBinding.Load()
 	actual := b.readProof
 	var asked atomic.Int64
@@ -172,10 +195,7 @@ func TestPinAsksAgainWhenAnotherRowCameBetween(t *testing.T) {
 		n := asked.Add(1)
 		proof, err := actual(ctx, uuid, name, ids)
 		if n <= 3 {
-			e := metadata.MakeEntry("other-"+strconv.FormatInt(n, 10)+".mov", false, 5, time.Unix(1700000005, 0), uint64(7000+n))
-			if err := x.store.Insert(e); err != nil {
-				t.Error(err)
-			}
+			mirrorFolder(t, x, 2, 1700000005+n)
 		}
 		return proof, err
 	}
@@ -194,7 +214,7 @@ func TestPinGetsReadyWhenTheFolderDateComesAfterTheProof(t *testing.T) {
 		folder uint64
 		ready  bool
 	}{{2, true}, {99, false}} {
-		x, pins, _, provider, _, _, _, _ := ownedPinThreeChunkFixture(t)
+		x, pins, _, provider := ownedPinFixture(t)
 		late := &pinLateProvider{provider, func() { mirrorFolder(t, x, tc.folder, 1700000090) }}
 		worker := pin.NewPrefetcher(pins, x.fuseRoot, "/volume", 1, late)
 		e, _ := pins.Get(pinnedClipPath)
@@ -237,7 +257,8 @@ func (j *pinLateJob) Complete(ctx context.Context, digest [sha256.Size]byte) ([]
 
 // It does not ask again once this Mac knows that the file is another one.
 func TestPinDoesNotAskAgainForAChangedFile(t *testing.T) {
-	x, pins, _, provider, inode, size, _, _ := ownedPinThreeChunkFixture(t)
+	x, pins, _, provider := ownedPinFixture(t)
+	inode, size := x.ino, int64(len(x.want))
 	b := x.jfs.handler.cacheBinding.Load()
 	actual := b.readProof
 	var asked atomic.Int64
@@ -262,7 +283,8 @@ func TestPinDoesNotAskAgainForAChangedFile(t *testing.T) {
 // over a restart, and with no question to the server. It ends with the file or
 // its folder.
 func TestReadyPinOutlivesANewFolderDate(t *testing.T) {
-	x, pins, pf, provider, inode, size, _, _ := ownedPinThreeChunkFixture(t)
+	x, pins, pf, provider := ownedPinFixture(t)
+	inode, size := x.ino, int64(len(x.want))
 	if err := pinWith(t, x, pins, provider, func() {}); err != nil {
 		t.Fatal(err)
 	}

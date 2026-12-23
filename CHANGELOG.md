@@ -30,6 +30,16 @@
   beside the file changed, also after a restart of the app.
 - Without a connection, a file that is on this Mac's disk opens also when
   something beside it had changed since it was last read.
+- Once a minute the app asks the server again about pinned files whose folder has
+  changed since they were checked. So a pinned file that somebody replaced does
+  not stay ready with its old version when the app missed the news, and a save
+  over a pinned file works without a connection also after the folder changed.
+- When the server has said that another file is at a path, the old bytes on this
+  Mac's disk are not used for it any more, also without a connection.
+- On a far link, a pin gets ready also while somebody writes many files elsewhere
+  on the volume.
+- The pin list tells a file that has left its folder from one whose upload is
+  still waiting.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

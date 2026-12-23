@@ -22,6 +22,7 @@ type cacheBinding struct {
 	paths               *metadata.CachePathEligibility
 	identityRefused     atomic.Bool
 	readProof           func(context.Context, string, string, []uint64) (metadata.RedisPathProof, error)
+	readProofs          func(context.Context, string, []metadata.PathProofRequest) ([]metadata.PathProofResult, error)
 	beforeCacheRead     func()
 	workMu              sync.Mutex
 	workCtx             context.Context
@@ -42,7 +43,7 @@ func (h *JuiceMountHandler) SetBoundCacheSession(s *cache.Session, rc *metadata.
 	b := &cacheBinding{session: s, rc: rc, paths: paths, workDone: make(chan struct{})}
 	b.workCtx, b.workCancel = context.WithCancel(context.Background())
 	if rc != nil {
-		b.readProof = rc.ReadParentPathProof
+		b.readProof, b.readProofs = rc.ReadParentPathProof, rc.ReadParentPathProofs
 	}
 	h.cacheBinding.Store(b)
 }
@@ -106,11 +107,14 @@ func (h *JuiceMountHandler) readCacheBlockTraced(ctx context.Context, r *cache.R
 		trace.CachePathInitiallyEligible = initiallyEligible
 	}
 	var observed metadata.CachePathObservation
+	proven := false
 	// Every refusal after external work must preserve a local conflict; a miss
-	// cannot turn a retained handle into permission to read its successor.
+	// cannot turn a retained handle into permission to read its successor. This
+	// is also the check after the bytes were read: what happened to the file or
+	// to a folder above it meanwhile ends the read.
 	defer func() {
 		live, ok := h.store.LookupCachedFileIdentity(current.Path)
-		if !ok || live != current || (len(observed.Chain) != 0 && !b.paths.CachePathObservationCurrent(observed)) || (initiallyEligible && !b.paths.CachePathHolds(selected, current)) {
+		if !ok || live != current || (len(observed.Chain) != 0 && !b.paths.CachePathObservationCurrent(observed)) || (proven && !b.paths.CachePathHolds(selected, current)) {
 			clear(dst)
 			n = 0
 			if !errors.Is(err, cache.ErrVolumeBinding) {
@@ -148,6 +152,7 @@ func (h *JuiceMountHandler) readCacheBlockTraced(ctx context.Context, r *cache.R
 			return 0, cache.ErrCacheMiss
 		}
 	}
+	proven = true
 	// Do not compare the remote epoch for a qualified local hit. Suspension
 	// preserves local maps and bytes; only changed local ancestry invalidates it.
 	buf := offlineReadBuf(len(dst))
@@ -171,9 +176,6 @@ func (h *JuiceMountHandler) readCacheBlockTraced(ctx context.Context, r *cache.R
 	}
 	if err != nil {
 		return 0, err
-	}
-	if !b.paths.CachePathHolds(selected, current) {
-		return 0, syscall.EAGAIN
 	}
 	copy(dst, buf[:n])
 	return n, nil
@@ -245,6 +247,13 @@ func (b *cacheBinding) qualifyPath(ctx context.Context, selected metadata.CacheP
 	}
 }
 
+// forgetPath ends the promise for a path that the server refused. The RAM record
+// goes in any case. A row that stays in SQLite (the store was busy until ctx
+// ended) can come back only with a restart, and the next question ends it again.
+func (b *cacheBinding) forgetPath(ctx context.Context, observed metadata.CachePathObservation) {
+	_ = b.paths.ForgetCachePath(ctx, observed)
+}
+
 func (b *cacheBinding) qualifyPathOwned(ctx context.Context, selected metadata.CachePathBinding, current metadata.CachedFileIdentity, epoch uint64) (observed metadata.CachePathObservation, err error) {
 	return b.qualifyPathWithProof(ctx, selected, current, epoch, false)
 }
@@ -280,6 +289,9 @@ func (b *cacheBinding) qualifyPathWithProof(ctx context.Context, selected metada
 			b.refuseIdentity(err)
 			return observed, err
 		}
+		if errors.Is(err, metadata.ErrReadProofOtherFile) {
+			b.forgetPath(ctx, observed)
+		}
 		// A shared flight can expire while this caller still has time left.
 		// That is a retryable refusal, not permission to read the backing FUSE.
 		if share && (errors.Is(err, syscall.EAGAIN) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
@@ -292,6 +304,10 @@ func (b *cacheBinding) qualifyPathWithProof(ctx context.Context, selected metada
 	}
 	if !b.session.MatchesRemoteObservation(epoch) {
 		return observed, syscall.EAGAIN
+	}
+	if !metadata.CachePathProofMatches(selected, observed, proof) {
+		b.forgetPath(ctx, observed)
+		return observed, cache.ErrCacheMiss
 	}
 	if err = b.paths.ConfirmCachePathContext(ctx, selected, observed, proof); err != nil {
 		if ctx.Err() != nil {

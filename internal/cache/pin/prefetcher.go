@@ -65,7 +65,8 @@ type Prefetcher struct {
 	bytesFetched     atomic.Int64 // downloaded by fills: the rate's input
 	inodes           map[string]inodeRec
 	retries          map[string]int
-	sliceCursor      int // next Ready pin the guard checks against its slices
+	sliceCursor      int    // next Ready pin the guard checks against its slices
+	pathCursor       string // last path the guard asked the server about (pathproof.go)
 	pinnedBlockBytes atomic.Int64
 	pinLimitBytes    atomic.Int64
 	// Test-only rendezvous after EOF and before the generation-fenced Ready write.

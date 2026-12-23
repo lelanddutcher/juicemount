@@ -20,6 +20,9 @@ import (
 //go:embed parent_read_proof.lua
 var parentReadProofLua string
 
+// parentReadProofSHA is the name under which Redis keeps the script.
+var parentReadProofSHA = redis.NewScript(parentReadProofLua).Hash()
+
 const (
 	maxReadProofDepth      = 32
 	maxReadProofPathBytes  = 4096
@@ -28,6 +31,11 @@ const (
 )
 
 var ErrReadPathProof = errors.New("authoritative Redis path proof refused")
+
+// ErrReadProofOtherFile is the server's own answer that the path does not lead
+// to the expected inodes now. Every other refusal (no answer, a busy server, a
+// reply that does not parse) says nothing about the file.
+var ErrReadProofOtherFile = errors.New("the path leads to another file on the server")
 
 // ErrReadProofVolume preserves a positive format refusal from the atomic
 // proof even if the connection or setting changes before the caller returns.
@@ -84,7 +92,7 @@ func decodeReadProofAttr(raw string, wantType uint8, wantParent uint64) (RedisPa
 	}
 	typ := uint8(binary.BigEndian.Uint16(b[1:3]) >> 12)
 	if typ != wantType {
-		return RedisPathNode{}, ErrReadPathProof
+		return RedisPathNode{}, fmt.Errorf("%w: %w", ErrReadPathProof, ErrReadProofOtherFile)
 	}
 	sec := binary.BigEndian.Uint64(b[23:31])
 	ns := binary.BigEndian.Uint32(b[31:35])
@@ -94,30 +102,26 @@ func decodeReadProofAttr(raw string, wantType uint8, wantParent uint64) (RedisPa
 	parent := binary.BigEndian.Uint64(b[63:71])
 	// JuiceFS hardlinked regular files may carry Parent=0. Deliberately
 	// refuse them here until a separate multi-parent read contract exists.
-	if parent != wantParent {
+	// That is no proof, but it does not say that the file is another one.
+	if parent == 0 {
 		return RedisPathNode{}, ErrReadPathProof
+	}
+	if parent != wantParent {
+		return RedisPathNode{}, fmt.Errorf("%w: %w", ErrReadPathProof, ErrReadProofOtherFile)
 	}
 	return RedisPathNode{ParentInode: parent, Size: binary.BigEndian.Uint64(b[51:59]), Type: typ,
 		MtimeSec: int64(sec), MtimeNsec: ns, RawAttr: b}, nil
 }
 
-// ReadParentPathProof validates every expected root-to-leaf edge in ONE Redis
-// EVAL. The caller must supply full uint64 inode IDs captured independently;
-// it refuses a replaced parent even if the new leaf has equal size/mtime.
-// A deadline is mandatory. The proof has no TTL and never consults SQLite.
-func (rc *RedisClient) ReadParentPathProof(ctx context.Context, formatUUID, name string, expectedInodes []uint64) (RedisPathProof, error) {
-	parts, err := readProofParts(name, expectedInodes)
+// readProofArgs is the script's argument list for one path, and its size.
+func readProofArgs(formatUUID, name string, expectedInodes []uint64) (parts []string, args []any, size int, err error) {
+	parts, err = readProofParts(name, expectedInodes)
 	if err != nil || len(formatUUID) == 0 || len(formatUUID) > 128 || strings.ContainsRune(formatUUID, 0) {
-		return RedisPathProof{}, ErrReadPathProof
+		return nil, nil, 0, ErrReadPathProof
 	}
-	if _, ok := ctx.Deadline(); !ok || rc == nil || rc.redisDB() == nil {
-		return RedisPathProof{}, ErrReadPathProof
-	}
-	ctx, cancel := context.WithTimeout(ctx, maxReadProofDuration)
-	defer cancel()
-	args := make([]interface{}, 0, 2+3*len(parts))
+	args = make([]any, 0, 2+3*len(parts))
 	args = append(args, formatUUID, strconv.Itoa(len(parts)))
-	requestBytes := len(formatUUID) + len(strconv.Itoa(len(parts)))
+	size = len(formatUUID) + len(strconv.Itoa(len(parts)))
 	for i, part := range parts {
 		typ := byte(jfsTypeDir)
 		if i == len(parts)-1 {
@@ -128,16 +132,91 @@ func (rc *RedisClient) ReadParentPathProof(ctx context.Context, formatUUID, name
 		binary.BigEndian.PutUint64(packed[1:], expectedInodes[i])
 		decimal := strconv.FormatUint(expectedInodes[i], 10)
 		args = append(args, part, decimal, string(packed[:]))
-		requestBytes += len(part) + len(decimal) + len(packed)
+		size += len(part) + len(decimal) + len(packed)
 	}
+	return parts, args, size, nil
+}
+
+// ReadParentPathProof validates every expected root-to-leaf edge in ONE Redis
+// EVAL. The caller must supply full uint64 inode IDs captured independently;
+// it refuses a replaced parent even if the new leaf has equal size/mtime.
+// A deadline is mandatory. The proof has no TTL and never consults SQLite.
+func (rc *RedisClient) ReadParentPathProof(ctx context.Context, formatUUID, name string, expectedInodes []uint64) (RedisPathProof, error) {
+	parts, args, requestBytes, err := readProofArgs(formatUUID, name, expectedInodes)
+	if err != nil {
+		return RedisPathProof{}, err
+	}
+	if _, ok := ctx.Deadline(); !ok || rc == nil || rc.redisDB() == nil {
+		return RedisPathProof{}, ErrReadPathProof
+	}
+	ctx, cancel := context.WithTimeout(ctx, maxReadProofDuration)
+	defer cancel()
 	started := time.Now()
 	rows, err := rc.redisDB().Eval(ctx, parentReadProofLua, nil, args...).Slice()
+	return parseReadProof(formatUUID, name, parts, expectedInodes, rows, err, requestBytes, time.Since(started))
+}
+
+// PathProofRequest is one path of ReadParentPathProofs.
+type PathProofRequest struct {
+	Path           string
+	ExpectedInodes []uint64
+}
+
+// PathProofResult is the answer for one PathProofRequest.
+type PathProofResult struct {
+	Proof RedisPathProof
+	Err   error
+}
+
+// MaxPathProofs bounds one ReadParentPathProofs call.
+const MaxPathProofs = 64
+
+// ReadParentPathProofs asks ReadParentPathProof's question for up to
+// MaxPathProofs paths in one round trip. Each answer is atomic by itself; the
+// answers together are not. The first command carries the script, the others
+// name it: about 200 bytes for each path instead of 2.5 KB.
+func (rc *RedisClient) ReadParentPathProofs(ctx context.Context, formatUUID string, paths []PathProofRequest) ([]PathProofResult, error) {
+	if _, ok := ctx.Deadline(); !ok || rc == nil || rc.redisDB() == nil || len(paths) > MaxPathProofs {
+		return nil, ErrReadPathProof
+	}
+	out := make([]PathProofResult, len(paths))
+	parts, sizes, cmds := make([][]string, len(paths)), make([]int, len(paths)), make([]*redis.Cmd, len(paths))
+	pipe, loaded := rc.redisDB().Pipeline(), false
+	for i, p := range paths {
+		var args []any
+		if parts[i], args, sizes[i], out[i].Err = readProofArgs(formatUUID, p.Path, p.ExpectedInodes); out[i].Err != nil {
+			continue
+		}
+		if loaded {
+			cmds[i] = pipe.EvalSha(ctx, parentReadProofSHA, nil, args...)
+		} else {
+			cmds[i], loaded = pipe.Eval(ctx, parentReadProofLua, nil, args...), true
+		}
+	}
+	if !loaded {
+		return out, nil
+	}
+	started := time.Now()
+	_, _ = pipe.Exec(ctx) // each command keeps its own error
+	elapsed := time.Since(started)
+	for i, cmd := range cmds {
+		if cmd != nil {
+			rows, err := cmd.Slice()
+			out[i].Proof, out[i].Err = parseReadProof(formatUUID, paths[i].Path, parts[i], paths[i].ExpectedInodes, rows, err, sizes[i], elapsed)
+		}
+	}
+	return out, nil
+}
+
+func parseReadProof(formatUUID, name string, parts []string, expectedInodes []uint64, rows []any, err error, requestBytes int, elapsed time.Duration) (RedisPathProof, error) {
 	if err != nil {
 		var serverErr redis.Error
 		if errors.As(err, &serverErr) {
-			reason := strings.TrimPrefix(serverErr.Error(), "ERR ")
-			if reason == "read proof: format UUID mismatch" || reason == "read proof: missing or oversized format" || reason == "read proof: invalid format type" {
+			switch strings.TrimPrefix(serverErr.Error(), "ERR ") {
+			case "read proof: format UUID mismatch", "read proof: missing or oversized format", "read proof: invalid format type":
 				return RedisPathProof{}, fmt.Errorf("%w: %w: %v", ErrReadPathProof, ErrReadProofVolume, err)
+			case "read proof: edge mismatch", "read proof: missing or oversized edge", "read proof: missing child attr":
+				return RedisPathProof{}, fmt.Errorf("%w: %w: %v", ErrReadPathProof, ErrReadProofOtherFile, err)
 			}
 		}
 		return RedisPathProof{}, fmt.Errorf("%w: %v", ErrReadPathProof, err)
@@ -176,7 +255,7 @@ func (rc *RedisClient) ReadParentPathProof(ctx context.Context, formatUUID, name
 	root.Path, root.Inode = ".", 1
 	proof := RedisPathProof{FormatUUID: formatUUID, FormatSHA1: sha, Path: name, Root: root,
 		Nodes: make([]RedisPathNode, 0, len(parts)), RequestBytes: requestBytes,
-		ResponseBytes: responseBytes, RedisOps: 5 + 4*len(parts), Elapsed: time.Since(started)}
+		ResponseBytes: responseBytes, RedisOps: 5 + 4*len(parts), Elapsed: elapsed}
 	parent, prefix := uint64(1), ""
 	for i, part := range parts {
 		typ := byte(jfsTypeDir)

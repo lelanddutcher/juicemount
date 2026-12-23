@@ -437,13 +437,15 @@ type GuardReport struct {
 }
 
 // PinGuardLoop keeps juicefs's pins equal to the pin store and Ready honest.
-// It runs one pass at once, then one every interval. Call via Prefetcher.Go,
-// after RestoreReady.
+// It runs one pass at once, then one every interval, and after each pass it
+// proves the paths that need it (pathproof.go). Call via Prefetcher.Go, after
+// RestoreReady.
 func (p *Prefetcher) PinGuardLoop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
 	p.GuardPins(ctx)
+	p.provePaths(ctx)
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
@@ -454,6 +456,7 @@ func (p *Prefetcher) PinGuardLoop(ctx context.Context, interval time.Duration) {
 			return
 		case <-tick.C:
 			p.GuardPins(ctx)
+			p.provePaths(ctx)
 		}
 	}
 }

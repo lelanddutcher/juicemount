@@ -368,9 +368,20 @@ func proofMatchesCachePath(b CachePathBinding, o CachePathObservation, proof Red
 	return true
 }
 
+// CachePathProofMatches reports whether the server's answer proves the observed
+// path: the same file in the same version.
+func CachePathProofMatches(b CachePathBinding, o CachePathObservation, proof RedisPathProof) bool {
+	return proofMatchesCachePath(b, o, proof)
+}
+
 // ConfirmCachePath persists one path's eligibility only after the caller has
 // obtained ReadParentPathProof outside Store locks. Publication rechecks both
-// RAM and durable chain, plus the captured StoreEpoch, in one SQLite tx.
+// RAM and durable chain, and the store's identity, in one SQLite tx.
+//
+// Rows of other paths may have landed since the capture: on a far link they do
+// so during every question. They say nothing about this path. Every write of a
+// row of this path gives it another revision, and a row that was removed and
+// made again gets another incarnation, so a change that was undone shows too.
 func (g *CachePathEligibility) ConfirmCachePath(b CachePathBinding, o CachePathObservation, proof RedisPathProof) error {
 	return g.ConfirmCachePathContext(context.Background(), b, o, proof)
 }
@@ -423,7 +434,7 @@ func (g *CachePathEligibility) ConfirmCachePathContext(ctx context.Context, b Ca
 	if err != nil {
 		return err
 	}
-	if current != o.Epoch {
+	if current.StoreID != o.Epoch.StoreID {
 		return ErrCachePathIneligible
 	}
 	for _, want := range o.Chain {
@@ -456,6 +467,36 @@ func (g *CachePathEligibility) ConfirmCachePathContext(ctx context.Context, b Ca
 	g.records[o.Path] = rec
 	g.mu.Unlock()
 	return nil
+}
+
+// ForgetCachePath drops the record of a path after the server said that another
+// file or version is there. Otherwise CachePathHolds would go on to vouch for
+// the old one, and a read without a server would hand out its bytes. A record
+// of another version than the observed one (a newer proof) stays.
+func (g *CachePathEligibility) ForgetCachePath(ctx context.Context, o CachePathObservation) error {
+	if g == nil || g.store == nil {
+		return ErrCachePathIneligible
+	}
+	g.mu.Lock()
+	if rec, ok := g.records[o.Path]; ok && !slices.EqualFunc(rec.Chain, o.Chain, sameCachePathNode) {
+		g.mu.Unlock()
+		return nil
+	}
+	delete(g.records, o.Path)
+	g.mu.Unlock()
+	s := g.store
+	if err := cachePathLockContext(ctx, s.writeMu.TryLock, s.writeMu.Unlock); err != nil {
+		return err
+	}
+	defer s.writeMu.Unlock()
+	g.mu.RLock()
+	_, proven := g.records[o.Path] // a new proof came between
+	g.mu.RUnlock()
+	if proven {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM cache_path_eligibility WHERE path=?`, o.Path)
+	return err
 }
 
 // CachePathEligible is RAM only. current must be the caller's retained file
