@@ -30,8 +30,8 @@ final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, QLPreviewP
         panel.delegate = self
         panel.reloadData()
 
-        // Not the key window: the Search window keeps the keyboard, so typing,
-        // the arrows and Command-Y go on working.
+        // macOS gives the panel the keyboard a moment later. When the panel
+        // closes, the keyboard is back where it was.
         if !panel.isVisible {
             panel.orderFront(nil)
         }
@@ -62,8 +62,8 @@ final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, QLPreviewP
     // MARK: - QLPreviewPanelDelegate
 
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        // After a click on the preview it has the keyboard: Command-Y closes it
-        // there too. Everything else is the panel's own behavior.
+        // The panel has the keyboard: Command-Y closes it as it opened it.
+        // Everything else is the panel's own behavior.
         guard event.type == .keyDown,
               event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
               event.charactersIgnoringModifiers == "y" else { return false }
