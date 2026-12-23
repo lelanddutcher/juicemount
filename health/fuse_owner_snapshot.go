@@ -20,6 +20,8 @@ type FUSESteadyEvidence struct {
 	Ready       bool
 	ChildAlive  bool
 	ChildProven bool
+	// Problem replaces the monitor's text when this is not ready.
+	Problem string `json:"-"`
 }
 
 // SteadyEvidence never opens the FUSE root or a remote backend. The manager's

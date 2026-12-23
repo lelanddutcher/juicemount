@@ -70,6 +70,63 @@ enum StoppedDecision {
     }
 }
 
+/// The answer of NFSServerMountStatus (bridge/kept_files.go): why the volume is
+/// not mounted while the service runs, and which files moved out of its folder.
+public struct MountStatus: Decodable, Equatable, Sendable {
+    public struct Problem: Decodable, Equatable, Sendable {
+        public var kind: String
+        public var text: String
+    }
+    struct Kept: Decodable, Equatable, Sendable {
+        var folder: String
+        var count: Int
+        var names: [String]?
+    }
+    var problem: Problem?
+    var kept: [Kept]?
+
+    static func decode(_ raw: String?) -> MountStatus {
+        raw.flatMap { try? JSONDecoder().decode(MountStatus.self, from: Data($0.utf8)) } ?? MountStatus()
+    }
+}
+
+/// What the menu says about a volume that is not mounted. "Mount Now" stands
+/// beside this text in every state in which a service runs.
+enum MountRowDecision {
+    static func text(problem: MountStatus.Problem?, volumeMounted: Bool, serving: Bool) -> String? {
+        if let problem { return problem.text }
+        return !volumeMounted && serving ? "Volume not mounted. Finder can't see your files." : nil
+    }
+
+    /// The next step after a Mount Now that failed; nil: the usual advice.
+    static func nextStep(_ problem: MountStatus.Problem?) -> String? {
+        switch problem?.kind {
+        case "password": return "Click Mount Now again and type the password of an administrator of this Mac."
+        case "files": return "Move the files to another folder in Finder, then click Mount Now."
+        default: return nil
+        }
+    }
+}
+
+/// Files that were in the volume's folder while the volume was away. The user
+/// reads of each folder once.
+enum KeptFilesNotice {
+    static func next(_ kept: [MountStatus.Kept]?, shown: Set<String>) -> MountStatus.Kept? {
+        kept?.first { !shown.contains($0.folder) }
+    }
+
+    static func title(_ kept: MountStatus.Kept) -> String {
+        kept.count == 1 ? "1 file was saved to this Mac while the volume was away"
+            : "\(kept.count) files were saved to this Mac while the volume was away"
+    }
+
+    static func text(_ kept: MountStatus.Kept) -> String {
+        let names = kept.names ?? []
+        let more = kept.count > names.count ? " and \(kept.count - names.count) more" : ""
+        return "\(names.joined(separator: ", "))\(more)\n\nThey are not on the volume. JuiceMount moved them to this folder:\n\(kept.folder)\n\nCopy what you need to the volume."
+    }
+}
+
 /// The answer of NFSServerHandOver (bridge/serving_handover.go).
 struct HandOverReply: Decodable, Equatable {
     var state: String

@@ -37,6 +37,9 @@ person | Log out, log in, wait 60 seconds
 person | Click Start, wait until the volume is there
 person | ./run.sh arm logout
 person | Log out, log in, wait 60 seconds
+person | Click Stop everything, then: sudo cp /etc/hosts /Volumes/<name>/juicemount-lifecycle-kept
+person | Click Start. Expected: no password prompt, the volume, and a message that names 1 file and opens its folder
+person | ./run.sh note kept-files PASS|FAIL "<what you saw>"
 person | Click Stop everything, then: sudo rmdir /Volumes/<name>
 person | Click Start and Cancel the password prompt. Click Mount Now and type the password
 person | ./run.sh note cancelled-prompt PASS|FAIL "<what you saw>"
@@ -61,6 +64,7 @@ crash: uploads
 stopped-restart
 stopped-logout
 logout
+kept-files
 cancelled-prompt
 update from a released build"
 
@@ -165,26 +169,6 @@ measure() {
     fi
     [ "$WROTE" = service ] && note="$note${note:+; }write check by the service"
     row "$step" "$want" "$took" "$seen" "$asked" "$result" "$note"
-    [ "$result" != FAIL ]
-}
-
-# After a boot that removed the mount folder, only an administrator can make it
-# again. Accepted: no password prompt while the app is closed.
-measure_without_folder() {
-    local step="$1" start asked=0 p result=WAITS note
-    note="macOS removed the folder at boot; the volume waits for the app. Open the app and type the password once"
-    start="$(date +%s)"
-    while [ $(($(date +%s) - start)) -lt "$LIMIT" ]; do
-        mounted && { measure "$step" mounted; return; }
-        p="$(prompts)"; [ "$p" -gt "$asked" ] && asked="$p"
-        sleep 1
-    done
-    if app_runs; then
-        [ "$asked" = 1 ] || { result=FAIL; note="folder removed at boot, app open: exactly one prompt expected"; }
-    elif [ "$asked" != 0 ]; then
-        result=FAIL; note="password prompt without the app"
-    fi
-    row "$step" "mounted or waiting" "$LIMIT" - "$asked" "$result" "$note"
     [ "$result" != FAIL ]
 }
 
@@ -340,7 +324,6 @@ finish() {
         last="$(awk -F'\t' -v s="$step" '$1 == s { r = $6 } END { print r }' "$STATE/results.tsv")"
         case "$last" in
         PASS) ;;
-        WAITS) echo "NOTE    $step: after a restart the user must open the app and type the password once" ;;
         HAND) echo "LOOK    $step: check the screen, then: ./run.sh note '$step' PASS|FAIL \"<what you saw>\""; bad=1 ;;
         "") echo "MISSING $step"; bad=1 ;;
         esac
@@ -452,7 +435,7 @@ after-login)
     printf '%s\tbefore: %s\tafter: %s\n' "$event" "$(cat "$STATE/folder")" "$now" >> "$STATE/folders.tsv"
     case "$event" in
     stopped-*) measure "$event" off ;;
-    *) if [ "$now" = missing ] && ! mounted; then measure_without_folder "$event"; else measure "$event" mounted; fi ;;
+    *) measure "$event" mounted ;;
     esac
     result=$?
     if [ "$event" = crash ]; then # what was copied must upload

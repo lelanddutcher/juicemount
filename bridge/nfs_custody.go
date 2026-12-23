@@ -57,7 +57,8 @@ func retainedNFSPathLocked() string {
 	return globalMountPath
 }
 
-func startOwnedNFSMount(addr, export, path string, interactive bool) error {
+func startOwnedNFSMount(addr, export, path string, interactive bool) (result error) {
+	defer func() { noteMountResult(result) }()
 	source, opts, err := nfsMountArgs(addr, export)
 	if err != nil {
 		return err

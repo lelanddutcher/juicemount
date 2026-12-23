@@ -60,6 +60,9 @@ person | Log out, log in, wait 60 seconds
 person | Click Start, wait until the volume is there
 person | ./run.sh arm logout
 person | Log out, log in, wait 60 seconds
+person | Click Stop everything, then: sudo cp /etc/hosts /Volumes/<name>/juicemount-lifecycle-kept
+person | Click Start. Expected: no password prompt, the volume, and a message that names 1 file and opens its folder
+person | ./run.sh note kept-files PASS|FAIL "<what you saw>"
 person | Click Stop everything, then: sudo rmdir /Volumes/<name>
 person | Click Start and Cancel the password prompt. Click Mount Now and type the password
 person | ./run.sh note cancelled-prompt PASS|FAIL "<what you saw>"
@@ -91,11 +94,13 @@ Each step prints one row and has a time limit. A step that comes over SSH runs i
 | `PASS` | The target is met |
 | `FAIL` | It is not. One such row decides against the merge |
 | `HAND` | The volume is right, but the script could not count windows. Look at the screen, then `./run.sh note <step> PASS\|FAIL "<what you saw>"` |
-| `WAITS` | macOS removed `/Volumes/<name>` at boot. Accepted: no password prompt while the app is closed, exactly one after it opens. Open the app and type the password before the next step |
 
 `finish` prints the table, what is missing, and `VERDICT: MERGE` or `VERDICT: DO NOT MERGE YET`. A step that stops with
-"nothing was done" or "not measured" writes no row: fix the cause and run it again. `folders.tsv` holds the mount folder before
-and after each login.
+"nothing was done" or "not measured" writes no row: fix the cause and run it again.
+
+`restart`, `crash` and `logout` need no password. JuiceMount closes the folder `/Volumes/<name>` and puts a marker file into it,
+so that macOS keeps the folder ([docs/mount-folder.md](../../docs/mount-folder.md)). `folders.tsv` holds the folder before and
+after each login. `after: missing` there means that macOS removed the folder all the same: that is a `FAIL`, not a wait.
 
 ## By hand before a release, not for the merge
 

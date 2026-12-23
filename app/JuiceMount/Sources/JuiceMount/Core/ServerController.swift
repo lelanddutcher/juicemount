@@ -76,6 +76,18 @@ public final class ServerController {
     /// metrics fetch can't flash a false "not mounted".
     public private(set) var volumeMounted: Bool = true
 
+    /// Why the last mount did not work, while the service runs without the
+    /// volume. Nil while an attempt is under way.
+    public private(set) var mountProblem: MountStatus.Problem?
+
+    /// Folders of moved files that this app has already named.
+    private var keptFoldersShown: Set<String> = []
+
+    /// The text beside "Mount Now", nil when there is nothing to mount.
+    var mountRowText: String? {
+        MountRowDecision.text(problem: mountProblem, volumeMounted: volumeMounted, serving: isRunningLike)
+    }
+
     /// True while a /mount-now round-trip is in flight (it can sit on the
     /// macOS admin-password prompt). Drives the Mount Now button spinner
     /// and double-click guard.
@@ -710,6 +722,7 @@ public final class ServerController {
             // one loopback GET, no new polling loop and nothing on an NFS
             // hot path.
             let hp: NFSBridge.HealthProbe? = NFSBridge.healthProbe(metricsAddr: metricsAddr)
+            let mount = NFSBridge.mountStatus()
             Task { @MainActor in
                 guard let self else { return }
                 self.cacheRefreshInFlight = false
@@ -752,10 +765,14 @@ public final class ServerController {
                 // unresponsive" are a different condition (wedged mount,
                 // remedied by Force Eject, not Mount Now). Keep last-known
                 // when the probe is unreachable.
+                // The service's own word on a failed mount comes first: it is
+                // there before the monitor has looked.
+                self.mountProblem = self.userStopRequested ? nil : mount.problem
+                self.showKeptFiles(mount.kept)
                 if let hp {
                     let prevMounted = self.volumeMounted
                     let nfsLabel = hp.components["nfs"] ?? ""
-                    self.volumeMounted = !nfsLabel.contains("not mounted")
+                    self.volumeMounted = mount.problem == nil && !nfsLabel.contains("not mounted")
                     if prevMounted != self.volumeMounted {
                         NFSBridge.appLog("volumeMounted \(prevMounted) -> \(self.volumeMounted) (nfs=\(nfsLabel))")
                     }
@@ -849,6 +866,7 @@ public final class ServerController {
         let addr = preferences.metricsAddr
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = NFSBridge.mountNow(metricsAddr: addr)
+            let problem = result?.ok == true ? nil : NFSBridge.mountStatus().problem
             Task { @MainActor in
                 guard let self else { return }
                 self.mountNowInFlight = false
@@ -861,10 +879,19 @@ public final class ServerController {
                 } else {
                     let raw = result?.error ?? "control plane unreachable — is the server running?"
                     NFSBridge.appLog("mount-now failed: \(raw)")
-                    presentRemediation(.mountFailed, rawError: raw)
+                    self.mountProblem = problem
+                    presentRemediation(.mountFailed(problem), rawError: raw)
                 }
             }
         }
+    }
+
+    /// Say once which files moved out of the volume's folder, and open their
+    /// folder on request. The files stay where they are.
+    private func showKeptFiles(_ kept: [MountStatus.Kept]?) {
+        guard let notice = KeptFilesNotice.next(kept, shown: keptFoldersShown) else { return }
+        keptFoldersShown.insert(notice.folder)
+        presentKeptFiles(notice) { NFSBridge.keptFilesSeen(notice.folder) }
     }
 
     /// Posts a user notification when auto-offline mode transitions.

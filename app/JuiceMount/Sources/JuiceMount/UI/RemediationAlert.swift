@@ -33,7 +33,7 @@ public enum RemediationCategory {
     case stopFailed
     /// LB-2 "Mount Now" (POST-start re-mount of the user-visible NFS
     /// volume) failed.
-    case mountFailed
+    case mountFailed(MountStatus.Problem?)
     /// Generic fallback when the call site doesn't have a specific
     /// remediation script. Better than nothing; consider adding a
     /// dedicated case if a specific category becomes common.
@@ -73,6 +73,7 @@ public enum RemediationCategory {
                    "accepting connections. The server-side container " +
                    "may be stopped or restarting."
         }
+        if case .mountFailed(let problem?) = self, problem.kind == "files" { return problem.text }
         if lower.contains("permission denied") || lower.contains("eacces") {
             return "Permission denied. Creating the mount folder needs " +
                    "your administrator approval, and macOS separately " +
@@ -137,6 +138,7 @@ public enum RemediationCategory {
                        "prompt for one, is already waiting. The password " +
                        "dialog may be hidden behind other windows."
             }
+            if case .mountFailed(let problem?) = self { return problem.text }
             return "macOS couldn't mount the NFS volume. Common " +
                    "causes: the admin-password prompt was cancelled, " +
                    "or something else is occupying the mount point."
@@ -206,6 +208,7 @@ public enum RemediationCategory {
                        "already closed, wait a moment while the mount " +
                        "finishes, then check the menu bar before trying again."
             }
+            if case .mountFailed(let problem) = self, let step = MountRowDecision.nextStep(problem) { return step }
             return "Click Mount Now again and approve the password " +
                    "prompt. If a stuck volume still occupies the mount " +
                    "point, quit JuiceMount and restart the Mac. " +
@@ -307,6 +310,23 @@ private func presentLoginItems(_ category: RemediationCategory, title: String, m
         work()
     } else {
         DispatchQueue.main.async(execute: work)
+    }
+}
+
+/// Files that were in the volume's folder moved to a folder in the user's home.
+/// `seen` runs off the main thread after the user has read it.
+func presentKeptFiles(_ kept: MountStatus.Kept, seen: @escaping @Sendable () -> Void) {
+    DispatchQueue.main.async {
+        let alert = NSAlert()
+        alert.messageText = KeptFilesNotice.title(kept)
+        alert.informativeText = KeptFilesNotice.text(kept)
+        alert.addButton(withTitle: "Open Folder")
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(fileURLWithPath: kept.folder, isDirectory: true))
+        }
+        DispatchQueue.global(qos: .utility).async(execute: seen)
     }
 }
 

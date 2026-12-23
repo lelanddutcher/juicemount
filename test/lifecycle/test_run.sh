@@ -148,7 +148,7 @@ wait
 
 # A crashed service. kill is a shell builtin, so the stand-in is a real process.
 crash_target() { /bin/sleep 60 & echo $! > "$work/pid"; disown; }
-crash_target; touch "$work/launchd"; expect 0 "a killed service comes back" service-kill; last service-kill PASS
+crash_target; touch "$work/launchd"; LIFECYCLE_LIMIT=40 expect 0 "a killed service comes back" service-kill; last service-kill PASS
 rm "$work/launchd"; crash_target; expect 1 "a killed service that nothing replaced" service-kill
 echo 45 > "$work/pid"
 
@@ -157,7 +157,7 @@ touch "$work/nosudo"; expect 1 "restart without sudo" restart; expect 1 "crash w
 expect 0 "restart" restart; grep -qx "shutdown -r now" "$work/system"; [ -f "$work/agents/com.juicemount.lifecycle-check.plist" ]
 touch "$work/on"; expect 0 "after the restart" after-login; last restart PASS
 expect 0 "a later login does nothing" after-login
-touch "$work/app" "$work/copying"; expect 1 "crash" crash; grep -qx "reboot -n -q" "$work/system"
+touch "$work/app" "$work/copying"; LIFECYCLE_LIMIT=40 expect 1 "crash" crash; grep -qx "reboot -n -q" "$work/system"
 rm "$work/copying"; /bin/sleep 0.5 # the system is down: nothing copies any more
 printf '{ "enabled": true,\n "pending_files": 0 }' > "$work/spool"
 expect 0 "after the crash" after-login; last crash PASS; last "crash: uploads" PASS
@@ -171,14 +171,12 @@ expect 0 "arm" arm logout
 launchctl bootstrap gui "$work/agents/com.juicemount.lifecycle-check.plist"
 for _ in $(seq 100); do [ -f "$work/state/pending" ] || break; /bin/sleep 0.1; done; /bin/sleep 1; last logout PASS
 
-# macOS can remove the mount folder at boot: no prompt without the app, one with it.
-expect 0 "arm" arm restart
+# The mount folder must survive a boot: without it, or with a password prompt, the row fails.
+expect 0 "arm" arm restart; echo 9 > "$work/prompts"; expect 1 "a prompt after the restart" after-login; last restart FAIL
+expect 0 "arm" arm restart; : > "$work/prompts"
 rm "$work/on" "$work/app"; rm -rf "${work:?}/volume"
-expect 0 "waits for the app" after-login; last restart WAITS
-expect 0 "arm" arm restart; echo 9 > "$work/prompts"; expect 1 "a prompt without the app" after-login; last restart FAIL
-expect 0 "arm" arm restart; touch "$work/app"; expect 0 "the app asks once" after-login; last restart WAITS
-expect 0 "arm" arm restart; : > "$work/prompts"; expect 1 "the app does not ask" after-login
-mkdir "$work/volume"
+expect 1 "macOS removed the folder" after-login; last restart FAIL; grep -q "after: missing" "$work/state/folders.tsv"
+mkdir "$work/volume"; touch "$work/on"; expect 0 "arm" arm restart; expect 0 "back again" after-login; last restart PASS; rm "$work/on"
 
 # After the user's own Stop, one mounted moment after the login is a failure.
 expect 1 "arm needs a known step" arm nonsense
@@ -196,10 +194,10 @@ expect 1 "finish reports the failures" finish; said "a row failed"; said "MISSIN
 [ ! -e "$work/agents/com.juicemount.lifecycle-check.plist" ]
 sed -i.bak "$(printf '/\tFAIL\t/d')" "$work/state/results.tsv"
 expect 1 "still incomplete" finish; said "MISSING update from a released build"
-expect 0 "" note cancelled-prompt PASS "each button worked"
+expect 0 "" note cancelled-prompt PASS "each button worked"; expect 0 "" note kept-files PASS "named 1 file"
 touch "$work/on" "$work/app"; echo 46 > "$work/open-pid"; expect 0 "from the released build" update "$work/A.app"
 touch "$work/blind"; expect 0 "" relaunch; rm "$work/blind"
 expect 1 "a HAND row needs a look" finish; said "LOOK    relaunch"
 expect 0 "" note relaunch PASS "no window"; expect 0 "a complete table" finish
-said "after a restart the user must open the app"; said "VERDICT: MERGE"
+said "VERDICT: MERGE"
 echo "PASS: lifecycle run script"

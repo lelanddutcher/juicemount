@@ -1453,7 +1453,7 @@ struct MenuPopoverView: View {
             HStack(spacing: 8) {
                 healthDot(label: "R", reason: healthRedis, full: "Redis")
                 healthDot(label: "M", reason: healthMinIO, full: "MinIO")
-                healthDot(label: "F", reason: healthFUSE, full: "FUSE")
+                healthDot(label: server.preferences.needsMacFUSE ? "F" : "E", reason: healthFUSE, full: server.preferences.engineName)
                 healthDot(label: "N", reason: healthNFS, full: "NFS")
                 Spacer()
                 if readRateMBps >= 0.1 {
@@ -1833,18 +1833,19 @@ struct MenuPopoverView: View {
     }
 
     /// LB-2 remedy row (review P1-A: the plumbing existed with no UI). Shown
-    /// only when the server runs but /Volumes/<name> is gone — the exact
-    /// state where every other indicator used to read "Connected".
+    /// while the service runs without /Volumes/<name>, in every state: after a
+    /// cancelled password window this is the only way on.
     @ViewBuilder
     private var mountRemedyRow: some View {
-        if !server.volumeMounted, isRunningLikeForMountRemedy {
-            HStack(spacing: 6) {
+        if let text = server.mountRowText {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(Self.glanceAmber)
-                Text("Volume not mounted — Finder can't see your files")
+                Text(text)
                     .font(.caption)
                     .foregroundStyle(Self.glanceAmber)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button {
                     server.mountNow()
@@ -2158,7 +2159,7 @@ struct MenuPopoverView: View {
             VStack(alignment: .leading, spacing: 4) {
                 healthRow(label: "Redis", healthy: server.stats.healthRedis)
                 healthRow(label: "MinIO", healthy: server.stats.healthMinIO)
-                healthRow(label: "FUSE",  healthy: server.stats.healthFUSE)
+                healthRow(label: server.preferences.engineName, healthy: server.stats.healthFUSE)
                 if let row = helperReadiness.map(UnmountHelperDecision.row(for:)), row.visible {
                     healthRow(label: row.title, healthy: row.tone == .ok)
                 }
@@ -2381,7 +2382,7 @@ struct MenuPopoverView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Tears down FUSE and any partial state so the next Start can begin from a clean slate." + stopEverythingSpoolWarning)
+                Text("Disconnects the volume and ends its engine, so the next Start begins from a clean slate." + stopEverythingSpoolWarning)
             }
         case .starting:
             ActionButton(

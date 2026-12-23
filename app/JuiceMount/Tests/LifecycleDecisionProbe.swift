@@ -85,6 +85,33 @@ struct LifecycleDecisionProbe {
         check(help(disconnected: true).contains("tries again by itself"), "a lost connection comes back")
         check(help("Failed to start: previous shutdown is incomplete; retry Stop").contains("Stop everything"), "a retained session is stopped first")
 
+        // A volume that is not mounted always has a text and Mount Now, at every
+        // engine level and also while the menu says "Disconnected".
+        let cancelled = MountStatus.decode(#"{"problem":{"kind":"password","text":"The volume is not mounted. macOS needs your password once to make its folder."}}"#)
+        for (mounted, serving) in [(true, true), (true, false), (false, true), (false, false)] {
+            check(MountRowDecision.text(problem: cancelled.problem, volumeMounted: mounted, serving: serving)?.contains("needs your password once") == true,
+                  "a cancelled password window has a way on: mounted=\(mounted) serving=\(serving)")
+        }
+        check(MountRowDecision.text(problem: nil, volumeMounted: false, serving: true) != nil, "a volume that went away can be mounted")
+        check(MountRowDecision.text(problem: nil, volumeMounted: true, serving: true) == nil, "a mounted volume has no row")
+        check(MountRowDecision.text(problem: nil, volumeMounted: false, serving: false) == nil, "without a service Start is the button")
+        check(MountRowDecision.nextStep(cancelled.problem)?.contains("Mount Now") == true, "password: the next step")
+        check(MountRowDecision.nextStep(.init(kind: "files", text: "x"))?.contains("Finder") == true, "files: the next step")
+        check(MountRowDecision.nextStep(.init(kind: "other", text: "x")) == nil && MountRowDecision.nextStep(nil) == nil, "else the usual advice")
+        for raw in [nil, "", "{}", "error: x"] { check(MountStatus.decode(raw) == MountStatus(), "no answer is no problem: \(raw ?? "nil")") }
+
+        // Files that moved out of the volume's folder: said once per folder.
+        let kept = MountStatus.decode(#"{"kept":[{"folder":"/Users/a/K/1","count":2,"names":["a.mov","b"]},{"folder":"/Users/a/K/2","count":7,"names":["c"]}]}"#).kept
+        let first = KeptFilesNotice.next(kept, shown: []), second = KeptFilesNotice.next(kept, shown: ["/Users/a/K/1"])
+        check(first?.count == 2 && second?.count == 7, "one folder after the other")
+        check(KeptFilesNotice.next(kept, shown: ["/Users/a/K/1", "/Users/a/K/2"]) == nil && KeptFilesNotice.next(nil, shown: []) == nil, "each folder once")
+        if let first, let second {
+            check(KeptFilesNotice.title(first) == "2 files were saved to this Mac while the volume was away", "title: \(KeptFilesNotice.title(first))")
+            check(KeptFilesNotice.text(first).hasPrefix("a.mov, b\n") && KeptFilesNotice.text(first).contains("/Users/a/K/1"), "names and folder")
+            check(KeptFilesNotice.text(second).hasPrefix("c and 6 more\n"), "the rest is counted")
+            check(KeptFilesNotice.title(.init(folder: "/x", count: 1, names: ["a"])).hasPrefix("1 file was"), "one file")
+        }
+
         if failures > 0 { exit(1) }
         print("PASS: lifecycle decisions")
     }

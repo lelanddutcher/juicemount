@@ -890,7 +890,7 @@ struct PreferencesWindowView: View {
                     HStack(spacing: 14) {
                         healthDot("Redis", healthy: server.stats.healthRedis)
                         healthDot("MinIO", healthy: server.stats.healthMinIO)
-                        healthDot("FUSE",  healthy: server.stats.healthFUSE)
+                        healthDot(server.preferences.engineName, healthy: server.stats.healthFUSE)
                     }
                 }
             } header: {
