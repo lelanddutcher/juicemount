@@ -105,7 +105,10 @@ fails can take longer, because it waits 60 s for uploads and 90 s for a call.
 
 `pinchange` is not part of `all` and `selfcheck`; run it with `case`. It asks for one
 change at a time: `./run.sh case pinchange lan fuse -change add`. With `folder`
-it passes when no file is ready under the old name.
+it passes when no file is ready under the old name. On `abroad` its files are 1 MiB
+instead of 8 MiB, and `storm` has 16 writers for a minute instead of one for 10 s: one
+stream carries about 5 Mbit/s there. The teammate is on the same far link, so
+`storm` makes only about one file a second (`storm_files_per_round`).
 
 Flags after the arm change a case, for example
 `./run.sh case replace lan direct -settle 15s`:

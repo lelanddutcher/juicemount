@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -25,10 +26,18 @@ var pinChanges = []string{"none", "fresh", "replace", "add", "rename", "delete",
 
 const (
 	pinFiles    = 20
-	pinEach     = 8 * mib
 	pinWait     = 100 * time.Second // as in the run on a Mac that found the fault
-	pinStorm    = 10 * time.Second
-	pinReadySQL = 3 // pin.StatusReady
+	pinReadySQL = 3                 // pin.StatusReady
+)
+
+// On abroad one stream carries about 5 Mbit/s and a new file takes a second:
+// smaller files, so that the pins end in time, and a storm by many writers that
+// lasts for the whole pin.
+var (
+	pinEach    = 8 * mib
+	pinStorm   = 10 * time.Second
+	pinWriters = 1
+	stormFiles atomic.Int64
 )
 
 type pinRound struct {
@@ -49,6 +58,9 @@ func casePinChange(l *lab, r *result) {
 	if !slices.Contains(pinChanges, change) {
 		fail("-change is one of %s", strings.Join(pinChanges, ", "))
 	}
+	if l.profile != "lan" {
+		pinEach, pinStorm, pinWriters = mib, time.Minute, 16
+	}
 	// On a Mac juicefs mounts with novncache: the kernel keeps no file names.
 	// Linux would keep the old file under a replaced name for a minute.
 	l.env = append(l.env, "JM_META_ENTRY_CACHE=0s", "JM_META_DIR_ENTRY_CACHE=0s")
@@ -68,8 +80,8 @@ func casePinChange(l *lab, r *result) {
 			}
 			must(os.WriteFile(filepath.Join(mate, p.dir, name), content(seed, pinEach), 0o644), "file to pin")
 		})
-		l.visible(p.dir+"/"+p.beside, pinEach)
-		l.visible(p.dir+"/"+p.file(pinFiles-1), pinEach)
+		l.visible(p.dir+"/"+p.beside, int64(pinEach))
+		l.visible(p.dir+"/"+p.file(pinFiles-1), int64(pinEach))
 		time.Sleep(2 * time.Second)
 		if change != "fresh" {
 			// The app reads a folder's own date again only when something changes
@@ -133,7 +145,7 @@ func casePinChange(l *lab, r *result) {
 		dir := p.dir
 		if change == "folder" {
 			dir += "-moved"
-			l.visible(dir+"/"+p.file(0), pinEach)
+			l.visible(dir+"/"+p.file(0), int64(pinEach))
 		}
 		before, _ := l.localBytes()
 		for i := 0; i < pinFiles; i++ {
@@ -172,6 +184,9 @@ func casePinChange(l *lab, r *result) {
 	r.set("change", change)
 	r.set("rounds", rounds)
 	r.set("rounds_all_ready", allReady)
+	if change == "storm" {
+		r.set("storm_files_per_round", stormFiles.Load()/int64(rounds))
+	}
 	if len(took) > 0 {
 		r.set("ready_median_s", round(took[len(took)/2]))
 		r.set("ready_max_s", round(took[len(took)-1]))
@@ -237,12 +252,16 @@ func (p *pinRound) change(kind string) {
 		must(os.Remove(dir+"/beside.mov"), "teammate's delete")
 		p.beside = ""
 	case "storm": // small new files all the time, as a render writes them
-		go func() {
-			for n, end := 0, time.Now().Add(pinStorm); time.Now().Before(end); n++ {
-				_ = os.WriteFile(fmt.Sprintf("%s/frame-%04d.exr", dir, n), []byte("frame"), 0o644)
-				time.Sleep(20 * time.Millisecond)
-			}
-		}()
+		for w := range pinWriters {
+			go func() {
+				for n, end := 0, time.Now().Add(pinStorm); time.Now().Before(end); n++ {
+					if os.WriteFile(fmt.Sprintf("%s/frame-%02d-%04d.exr", dir, w, n), []byte("frame"), 0o644) == nil {
+						stormFiles.Add(1)
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}()
+		}
 	case "folder":
 		must(os.Rename(dir, dir+"-moved"), "teammate's rename of the folder")
 	}
