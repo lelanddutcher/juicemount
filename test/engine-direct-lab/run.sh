@@ -164,7 +164,7 @@ selfcheck() {
     busy) seen='any(.checks[]; .name == "no leaked handles" and (.ok | not))' ;;
     flags) seen='any(.checks[]; .name == "same arguments on a fast link" and (.ok | not))' ;;
     pins) seen='any(.checks[]; .name == "the pinned set stayed cached in one session" and (.ok | not))' ;;
-    replace) flags=(-settle 15s); seen='.numbers.new == 99' ;;
+    replace) flags=(-settle 15s) ;;
     rename) seen='.numbers.s_per_rename >= 3' ;; # the table compares the arms
     spool) flags=(-spool-gb 3) ;;
   esac
@@ -190,7 +190,7 @@ case "$cmd" in
     remember; shape "$profile"
     case "$arm" in
       fuse|direct) one "$name" "$profile" "$arm" "$@" ;;
-      "") both "$name" "$profile" ;;
+      "") both "$name" "$profile" "$@" ;;
       *) both "$name" "$profile" "$arm" "$@" ;;
     esac
     summary ;;

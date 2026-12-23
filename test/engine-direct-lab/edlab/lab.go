@@ -62,9 +62,10 @@ type lab struct {
 	dir     string // this run's folder, relative to the volume root
 	server  *exec.Cmd
 	exited  chan struct{}
-	cut     bool   // the link is cut
-	early   int    // reads that failed at the last start before one was good
-	planted string // the file a planted fault changed or removed on the server
+	cut     bool          // the link is cut
+	early   int           // reads that failed at the last start before one was good
+	uploads time.Duration // how long uploads may take after the case (0 = drainLimit decides)
+	planted string        // the file a planted fault changed or removed on the server
 }
 
 func newLab(o options, name string) *lab {
@@ -158,6 +159,7 @@ func (l *lab) mount(extra ...string) {
 		}
 		select {
 		case <-l.exited:
+			log, _ = os.ReadFile(state + "/server.log") // with its last words
 			fail("the server stopped at start: %s", lastLine(log))
 		case <-time.After(50 * time.Millisecond):
 		}
@@ -698,6 +700,19 @@ func (l *lab) compare(res *result, name string, want expected) {
 	if len(bad) > 0 {
 		detail += ": " + strings.Join(bad[:min(3, len(bad))], "; ")
 	}
+	// A save that the server puts beside the file, under another name, is not
+	// lost. But the file itself keeps its old bytes, and nobody else changed it.
+	entries, _ := os.ReadDir(filepath.Join(mate, l.dir))
+	copies := 0
+	for _, e := range entries {
+		if strings.Contains(e.Name(), " (conflict ") {
+			copies++
+		}
+	}
+	if copies > 0 {
+		res.set("conflict_copies", copies)
+		detail += fmt.Sprintf("; %d saves became conflict copies", copies)
+	}
 	if drainErr != nil {
 		detail += "; " + drainErr.Error()
 	}
@@ -708,6 +723,9 @@ func (l *lab) compare(res *result, name string, want expected) {
 }
 
 func (l *lab) drainLimit() time.Duration {
+	if l.uploads > 0 {
+		return l.uploads
+	}
 	if l.profile == "lan" {
 		return 60 * time.Second
 	}

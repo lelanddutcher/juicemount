@@ -441,13 +441,15 @@ func caseReplace(l *lab, r *result) {
 	for i := 0; i < n; i += 2 { // half of the files are open in the server already
 		_ = l.rec.do("first read", func() error { _, err := readUncached(filepath.Join(vol, name(i))); return err })
 	}
+	const planted = 1 // a file that was not open before
 	var fresh, old, bad atomic.Int64
+	var caught atomic.Bool
 	var mu sync.Mutex
 	var late []float64
 	never := 0
 	parallel(12, n, func(i int) {
 		v2 := content(uint64(500+i), 32<<10)
-		if l.broken && i == 0 {
+		if l.broken && i == planted {
 			v2 = content(uint64(i), 32<<10) // the planted fault: nothing new to see
 		}
 		tmp := filepath.Join(mate, name(i)+".tmp")
@@ -465,6 +467,9 @@ func caseReplace(l *lab, r *result) {
 			return
 		default:
 			old.Add(1)
+			if l.broken && i == planted {
+				caught.Store(true)
+			}
 		}
 		for time.Since(saved) < 15*time.Second {
 			if got, err = readUncached(filepath.Join(vol, name(i))); err == nil && bytes.Equal(got, v2) {
@@ -486,6 +491,9 @@ func caseReplace(l *lab, r *result) {
 	r.set("old", old.Load())
 	r.set("read_errors", bad.Load())
 	r.set("not_new_after_15s", never)
+	if l.broken {
+		r.set("planted_fault_caught", caught.Load())
+	}
 	if len(late) > 0 {
 		r.set("late_median_s", round(late[len(late)/2]))
 		r.set("late_max_s", round(late[len(late)-1]))
@@ -572,6 +580,7 @@ func caseRename(l *lab, r *result) {
 // caseSpool: copy one file that is larger than the local write buffer.
 func caseSpool(l *lab, r *result) {
 	const size = 1536 * mib
+	l.uploads = 5 * time.Minute
 	l.start(serverOpts{spoolGB: l.spoolGB})
 	rel := l.dir + "/large.mov"
 	begin := time.Now()

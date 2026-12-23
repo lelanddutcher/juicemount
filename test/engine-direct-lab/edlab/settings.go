@@ -190,13 +190,13 @@ func casePins(l *lab, r *result) {
 		want = 1
 	}
 	l.pinsReady(want)
-	lost := func(when string) {
+	lost := func(when string, fresh bool) {
 		for n := 0; n < 400; n++ { // other work: more than the cache holds
 			buf := make([]byte, mib)
 			_ = l.rec.do("read the clip", func() error { return readAt(vol+"/fixture/clip.bin", buf, int64(n)*mib) })
 		}
 		time.Sleep(2 * time.Second)
-		before := l.objectBytes()
+		before := l.objectBytes(fresh)
 		for i := 0; i < files; i++ {
 			var got []byte
 			err := l.rec.do("read a pinned file", func() (err error) {
@@ -207,17 +207,17 @@ func casePins(l *lab, r *result) {
 				r.check("pinned files read right "+when, false, "shot-%02d.mov", i)
 			}
 		}
-		down := (l.objectBytes() - before) / mib
+		down := (l.objectBytes(fresh) - before) / mib
 		r.set("downloaded_mib_"+strings.ReplaceAll(when, " ", "_"), round(down))
 		r.check("the pinned set stayed cached "+when, down < 1, "%.0f of %d MiB downloaded again", down, files*each)
 	}
-	lost("in one session")
+	lost("in one session", false)
 	unmountVol()
 	clean := l.stop() // not a crash: the app can clear a lost FUSE mount only on macOS
 	r.check("the app stopped by itself", clean, "within 60 s: %v", clean)
 	cleanProcesses()
 	launch()
-	lost("after a restart")
+	lost("after a restart", true)
 	l.rec.noErrors(r)
 	l.rec.report(r)
 }

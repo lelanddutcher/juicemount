@@ -172,6 +172,8 @@ func metric(text, name, label string) (total float64, found bool) {
 	return total, found
 }
 
+var errNoMetric = errors.New("the engine has no metric")
+
 func (l *lab) engineMetric(name, label string) (float64, error) {
 	var err error
 	for i := 0; i < 5; i++ {
@@ -180,7 +182,7 @@ func (l *lab) engineMetric(name, label string) (float64, error) {
 			if v, ok := metric(text, name, label); ok {
 				return v, nil
 			}
-			err = fmt.Errorf("the engine has no metric %s", name)
+			err = fmt.Errorf("%w %s", errNoMetric, name)
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
@@ -208,8 +210,14 @@ func (l *lab) openHandles() (engine, pooled int, err error) {
 }
 
 // objectBytes is how much the engine has downloaded from the object store.
-func (l *lab) objectBytes() float64 {
+//
+// The counter does not exist before the first transfer. So it may be missing
+// only in an engine that has just started (fresh).
+func (l *lab) objectBytes(fresh bool) float64 {
 	v, err := l.engineMetric("object_request_data_bytes", `"GET"`)
+	if fresh && errors.Is(err, errNoMetric) {
+		return 0
+	}
 	must(err, "download counter")
 	return v
 }

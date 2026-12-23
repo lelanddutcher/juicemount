@@ -140,7 +140,7 @@ func runCase(args []string) int {
 	fs.IntVar(&o.spoolGB, "spool-gb", 1, "spool: the write buffer; with 3 the file fits, and the case must pass")
 	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10)")
 	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state")
-	fs.DurationVar(&o.settle, "settle", 0, "replace: wait before the first read; with 15s the case must pass")
+	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
 		o.env = append(o.env, v)
 		return nil

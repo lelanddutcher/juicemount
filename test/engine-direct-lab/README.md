@@ -22,9 +22,9 @@ export TMPDIR=/some/short/path     # optional; Unix sockets need short paths
 ./run.sh case rewrite lan          # one case, both arms
 ./run.sh case kill lan direct      # one case, one arm
 ./run.sh all lan                   # every case, 20 minutes for each arm
-./run.sh all abroad                # 20 minutes for each arm
+./run.sh all abroad                # 30 to 60 minutes for each arm
 ./run.sh long lan                  # kill for 10 minutes with a 20 GB read
-./run.sh long abroad               # 100 renames in each of 5 runs
+./run.sh long abroad               # 100 renames in each of 5 runs; 1 to 2 hours
 ./run.sh selfcheck                 # plant a fault in each case; see below
 ./run.sh summary                   # the table of the last run
 ./run.sh down                      # remove every container, network and volume
@@ -44,6 +44,10 @@ at the same time, start a second lab and give each one arm:
 export ED_PROJECT=jm-engine-lab-b ED_STATE=.state-engine-b ED_NET=10.238
 ./run.sh up && ED_ARMS=direct ./run.sh all lan
 ```
+
+One round of all cases adds about 4 GB to Docker's disk, and `down` frees it. Keep
+that disk under 88 % full: JuiceFS stops caching on a disk that is almost full,
+and then `pins` and the read cases give false results.
 
 Do not run `up`, `build` or `probe` while a case runs: a client executes the
 programs that they replace.
@@ -106,7 +110,7 @@ Flags after the arm change a case, for example
 | `-seconds N` | The length of `kill`, `busy`, `freeze`, `linkdown`, or of the pause in `rewrite`. |
 | `-files N` | `kill`, `busy`: the saves go to N files in turn. |
 | `-again` | `busy`: at the end, stop the server and start it on the same state. |
-| `-settle D` | `replace`: wait before the first read. With `15s` the case must pass. |
+| `-settle D` | `replace`: wait before the first read, to see if the new bytes come at all. |
 | `-spool-gb N` | `spool`: the write buffer. With `3` the file fits, and the case must pass. |
 | `-hang-limit D` | The longest that one call may take. |
 | `-env NAME=VALUE` | One more variable for the server. |
@@ -126,6 +130,12 @@ Each case prints one JSON line to `results/<time>/results.jsonl` (`ED_OUT`
 chooses another folder): the checks with their details, numbers such as
 `longest_call_s`, and the first errors with their time. The logs of the server,
 the helper and the mount are beside it.
+
+"Holds other bytes" does not always mean that a save is lost. When the server
+is not sure that the file is still the one the application opened, it uploads
+the save under another name (`conflict_copies` counts these). The file itself
+then keeps its old bytes. In this lab nobody else edits these files, so each
+one is a wrong decision.
 
 `run.sh selfcheck` proves that a case can fail. On the fuse arm it plants one
 fault in each case: one changed byte on the server, a lost file, a forgotten
