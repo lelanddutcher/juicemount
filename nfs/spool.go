@@ -53,17 +53,6 @@ var ErrSpoolFull = fmt.Errorf("spool: capacity full: %w", syscall.ENOSPC)
 // in-package callers/tests.
 var ErrSpoolBusy = fmt.Errorf("spool: path busy (prior entry still draining): %w", pin.ErrSpoolBusy)
 
-// uploadBusy is ErrSpoolBusy for a write that waits for the upload of its own
-// file. The NFS server lets such a write wait longer while bytes move.
-type uploadBusy struct{ sent int64 }
-
-func (uploadBusy) Error() string           { return ErrSpoolBusy.Error() }
-func (uploadBusy) Unwrap() error           { return ErrSpoolBusy }
-func (b uploadBusy) UploadProgress() int64 { return b.sent }
-
-// reopenMaxWait is how long one WRITE waits for the upload of its own file.
-var reopenMaxWait = 30 * time.Second
-
 // DefaultStuckEscalationWindow is how long an entry may sit QUIESCENT (no
 // writes) with refcount>0 before the sweeper treats the handles as leaked
 // and force-finalizes the entry. Far above any legitimate gap between two
@@ -85,7 +74,6 @@ type SpoolStore struct {
 	root     string
 	capacity int64 // 0 means unlimited — the CONFIGURED cap; see effectiveCapacity
 	used     atomic.Int64
-	sent     atomic.Int64 // bytes that uploads have written, whole or not
 	meta     *metadata.SpoolStore
 	index    *SpoolIndex
 	// Per-store accounting only: a historical cleaned receipt never creates a
@@ -664,6 +652,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 	// it, then create fresh. The common path — no entry, or an active
 	// `writing` entry to reuse — never waits.
 	const reopenPoll = 10 * time.Millisecond
+	const reopenMaxWait = 30 * time.Second
 	var waited time.Duration
 	// sawClosed records that we encountered a FINALIZED (closed) entry for this
 	// path — i.e. this is a reopen of a file that is draining, not a brand-new
@@ -826,7 +815,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				jmlog.Warn("spool: OpenWrite gave up waiting for drain-evict — returning ErrSpoolBusy (client retries via JUKEBOX)",
 					"path", nfsPath, "entry_id", busyID,
 					"waited_ms", waited.Milliseconds(), "reopen_max_ms", reopenMaxWait.Milliseconds())
-				return nil, uploadBusy{sent: s.sent.Load()}
+				return nil, ErrSpoolBusy
 			}
 			time.Sleep(reopenPoll)
 			waited += reopenPoll

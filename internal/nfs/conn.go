@@ -491,7 +491,6 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 		}
 		return c.err(ctx, w, &ResponseCodeProcUnavailableError{})
 	}
-	args := requestArgs(w.req)
 	appError := handler(ctx, w, c.Server.Handler)
 	if nfsTrace {
 		if appError != nil {
@@ -507,14 +506,14 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 	// from exhausting the slot budget and staling the whole mount.
 	// Same treatment for a backend blip (#9): the op failed only because the
 	// metadata backend was mid-restart; a client retry after the reconnect
-	// succeeds. For requests that change something, retryLimiter ends the retries.
+	// succeeds. Both sentinels are BOUNDED at their source (wedge probe /
+	// blipParkWindow), so neither can tarpit forever.
 	if appError != nil && (errors.Is(appError, ErrFUSETimeout) || errors.Is(appError, ErrBackendBlip)) {
 		appError = &NFSStatusError{NFSStatusJukebox, appError}
 		// Count it: a JUKEBOX reply is a "success" to the latency metrics, so a
 		// retry storm (the "error 100060" mechanism) is otherwise invisible.
 		recordJukebox(inflightOpName(w.req))
 	}
-	appError = c.Server.retries.settle(w.req, args, appError)
 	if drainErr := w.drain(ctx); drainErr != nil {
 		return drainErr
 	}
