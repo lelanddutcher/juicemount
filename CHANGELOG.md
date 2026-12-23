@@ -11,7 +11,10 @@
   `X-JM-Control: 1` alone gets 403 now. Add
   `-H "@$HOME/Library/Application Support/JuiceMount/service/control-11050.token"`
   to curl, or use `scripts/control-curl`. `/health` and `/metrics` stay open, but
-  `/health` leaves out addresses and paths without the token. Other apps that read
+  `/health` leaves out addresses and paths without the token. The port listens on
+  `127.0.0.1` only, no longer on `::1`: a program that asks for `localhost` and
+  does not try both addresses must use `127.0.0.1`. When the service refuses the
+  app, the app says so and does not show old upload numbers. Other apps that read
   JuiceMount's status need an update too. See `docs/control-port.md`.
 - The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
   run `defaults write com.juicemount.app engineLevel -string direct` and open
