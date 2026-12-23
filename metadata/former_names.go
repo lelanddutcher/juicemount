@@ -50,7 +50,16 @@ const juicefsTrash = 0x7FFFFFFF10000000
 // whatever its name is now, and in which folder: 0 for a file with several
 // links, which has more than one.
 func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool, parent uint64, err error) {
-	raw, err := rc.redisDB().Get(ctx, "i"+strconv.FormatUint(inode, 10)).Bytes()
+	key := "i" + strconv.FormatUint(inode, 10)
+	var raw []byte
+	if fn := rc.testReadAttrs; fn != nil {
+		vals, ferr := fn([]string{key})
+		if err = ferr; err == nil {
+			raw = []byte(vals[0].(string))
+		}
+	} else {
+		raw, err = rc.redisDB().Get(ctx, key).Bytes()
+	}
 	if errors.Is(err, redis.Nil) {
 		return false, 0, nil
 	}
@@ -317,4 +326,32 @@ func (rc *RedisClient) RereadFolder(name string) {
 	} else if e := rc.store.LookupByPath(name); e != nil && e.IsDir {
 		rc.readDirNow(e.Inode)
 	}
+}
+
+// movedElsewhere takes the folders out of candidates that left the folder dir
+// for another one of the mirror, and has that one read. It finds the rows below
+// them in their place and moves them; deleted here, they would be missing from
+// the folder's new name until all of them were read again.
+func (rc *RedisClient) movedElsewhere(dir string, candidates []string, entries map[string]*Entry, below map[string][]*Entry) (gone []string, moved bool) {
+	if rc.redisDB() == nil && rc.testReadAttrs == nil {
+		return candidates, false
+	}
+	from := uint64(1)
+	if e := rc.store.LookupByPath(dir); e != nil {
+		from = e.Inode
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, p := range candidates {
+		if e := entries[p]; e.IsDir && !syntheticInode(e.Inode) && len(below[p]) > 0 {
+			there, parent, err := rc.OnVolume(ctx, e.Inode)
+			if err == nil && there && parent != from && (parent == 1 || rc.store.LookupByInode(parent) != nil) {
+				rc.readDirNow(parent)
+				moved = true
+				continue
+			}
+		}
+		gone = append(gone, p)
+	}
+	return gone, moved
 }

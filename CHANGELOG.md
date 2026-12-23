@@ -30,6 +30,7 @@
 - A file or folder renamed by a machine that sends no change messages (a
   Linux mount, a render farm) no longer comes back under its old name after
   a restart of the app.
+  When it moves a folder to another one, the files in it stay listed.
 - For about a second after a teammate's rename or delete the volume's mount
   can still show the old name. The app no longer takes the mount's word for
   it: it used to put the old name back, lose the new one, or give a new file

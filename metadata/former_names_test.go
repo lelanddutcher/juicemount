@@ -369,6 +369,33 @@ func TestAFolderReadThatFailsAfterTheStandIn(t *testing.T) {
 	r.want(t, "Day1/sub", "clip3.mov")
 }
 
+// A plain client moves a folder to another one, and the folder it left is read
+// first. The files stay listed until the other folder is read, and move then.
+func TestAMovedFolderIsReadAtItsNewPlaceBeforeItGoes(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	r.put(t, MakeEntry("out", true, 0, peerMtime, 20))
+	r.list(1, "out", 20, true, 0)
+	r.list(20, "Day1", 10, true, 0)
+	r.list(1, "Day10.mov", 15, false, 1)
+	r.read(t, 1)
+	r.want(t, "Day1", "clip1.mov", "clip2.mov", "sub")
+	if r.mu.Lock(); !slices.Contains(r.requeued, 20) {
+		t.Errorf("folders %v are read next, want 20, which has the folder now", r.requeued)
+	}
+	r.mu.Unlock()
+	r.read(t, 20)
+	r.want(t, "out/Day1", "clip1.mov", "clip2.mov", "sub")
+	r.want(t, "out/Day1/sub", "clip3.mov")
+	r.read(t, 1)
+	r.want(t, ".", "Day10.mov", "out")
+	r.mu.Lock()
+	delete(r.dirs[20], "Day1") // and then it is deleted
+	r.mu.Unlock()
+	r.read(t, 20)
+	r.want(t, "out")
+}
+
 // This client renames a folder in which one of its saves waits. The folder read
 // that its own rename causes must leave the rows to the rename, or the rename
 // cannot be recorded and both names answer with errors.

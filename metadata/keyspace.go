@@ -2073,6 +2073,12 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		candidates = verified
 	}
 
+	candidates, elsewhere := rc.movedElsewhere(parentPath, candidates, candidateEntries, subtrees)
+	ownedSpared = ownedSpared || elsewhere // this folder is read again after the other one
+	if len(candidates) == 0 {
+		return ownedSpared, nil
+	}
+
 	// Expand directory candidates to their full subtrees. Neither Delete nor
 	// DeletePaths prefix-prunes, so an rmdir/subtree-delete (HDEL d{parent}
 	// <dirname>) would otherwise leave the directory's descendants orphaned in
