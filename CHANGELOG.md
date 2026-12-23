@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### App
+
 - Adding to a file that was already uploaded no longer empties it. macOS can
   send "create this file" for a file that exists, when it does not know the
   name yet. The server then emptied the file and kept only the new bytes. Now
@@ -22,6 +24,13 @@
   closed, the server reads the file back before it deletes the local copy.
 - A save over a name no longer fails until the next restart when the server's
   memory and its database disagree about that name.
+- A copy that pauses with a gap in the file is uploaded now. When an app wrote
+  past the end of a new file and then paused for about 5 s, or left the gap
+  for good, JuiceMount recorded a wrong checksum. The upload then took the
+  good save for a damaged one ("sha mismatch (spool)"), moved it to the
+  `quarantine` folder and answered every later write with an I/O error. The
+  file never reached the server. Files that an earlier version set aside this
+  way are complete in `quarantine`, up to the last write that was accepted.
 
 ## 0.5.2 — 2026-12-17 (build 42)
 

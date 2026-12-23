@@ -3140,7 +3140,7 @@ type SpoolEntry struct {
 	hasher         hash.Hash
 	sha256         []byte // populated on Close iff streaming hash is trustworthy
 	// hashValid tracks whether the streaming hasher reflects the on-disk
-	// contents. False once we observe any out-of-order WriteAt (off <
+	// contents. False once we observe any out-of-order WriteAt (off !=
 	// current writtenEnd) — sparse / out-of-order writes make the streaming
 	// hash diverge from the file's at-rest hash. The drainer (slice B)
 	// re-hashes from disk regardless; this flag tells it whether the
@@ -3576,9 +3576,9 @@ func (e *SpoolEntry) StreamingHashValid() bool {
 // over-fill. Any reserved-but-unused bytes (short write) are released
 // after the underlying WriteAt returns.
 //
-// Out-of-order detection: if off < the current writtenEnd, the streaming
-// hash diverges from the file's at-rest hash. We mark hashValid=false so
-// the drainer knows to re-hash from disk rather than trust SHA256().
+// Out-of-order detection: if off is not the current writtenEnd (a rewrite, or
+// a gap), the streaming hash diverges from the file's at-rest hash. We mark
+// hashValid=false so finalize re-hashes from disk rather than trust SHA256().
 // spoolExtent is a half-open written byte range [start,end) recorded above
 // contiguousEnd while an out-of-order writer leaves a gap below it.
 type spoolExtent struct{ start, end int64 }
@@ -3799,7 +3799,11 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 			}
 		}
 	}
-	outOfOrder := off < e.writtenEnd
+	// The streaming hash is the file's hash only while each write starts exactly
+	// at the end. A write PAST the end leaves a gap that the file reads as zeros
+	// and the hasher never saw: keeping that hash made the upload quarantine a
+	// good save ("sha mismatch (spool)") and refuse every later write to it.
+	outOfOrder := off != e.writtenEnd
 
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
