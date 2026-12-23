@@ -642,17 +642,26 @@ func TestSettleByFoldersRefuses(t *testing.T) {
 	if err := l.rc.settleByFolders(token, many, map[string]struct{}{}); !errors.Is(err, errScanOutdated) {
 		t.Errorf("too many folders: %v", err)
 	}
-	one := []*Entry{MakeEntry("media/x", false, 1, time.Unix(1700000000, 0), 77)}
-	inRedis := map[string]struct{}{"media": {}, "media/a.mov": {}}
-	l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) {
-		if err := l.rc.recordBaselineDebt(); err != nil { // a batch was dropped meanwhile
+	// A batch of events is dropped right after the last folder was read (the
+	// cache's offer runs there).
+	l.tree.put(10, ".DS_Store", feedChild{inode: 77, size: 1})
+	one := []*Entry{MakeEntry("media/.DS_Store", false, 1, time.Unix(1700000000, 0), 77)}
+	dropped := false
+	l.rc.cacheCandidateMu.Lock()
+	l.rc.cacheCandidateSink = cacheCandidateSink{offer: func(CacheCandidate) {
+		dropped = true
+		if err := l.rc.recordBaselineDebt(); err != nil {
 			t.Error(err)
 		}
-		return l.tree.readDir(d)
+	}}
+	l.rc.cacheCandidateMu.Unlock()
+	inRedis := map[string]struct{}{"media": {}, "media/a.mov": {}}
+	for i := 0; i <= lateFolderMax; i++ {
+		inRedis[fmt.Sprintf("m%d", i)] = struct{}{}
 	}
-	_ = l.rc.settleByFolders(l.rc.scanToken(), one, inRedis)
-	if l.state() == keyspaceEnabled {
-		t.Error("trusted although a batch was dropped during the folder reads")
+	err := l.rc.settleByFolders(l.rc.scanToken(), one, inRedis)
+	if !dropped || !errors.Is(err, errScanOutdated) || l.state() == keyspaceEnabled {
+		t.Errorf("a batch dropped (%v) during the folder reads: %v, %s", dropped, err, l.state())
 	}
 }
 
@@ -725,10 +734,16 @@ func TestDeletionsAfterAnOutageAreReadAgain(t *testing.T) {
 			if l.rc.store.LookupByPath("media/a.mov") == nil {
 				t.Fatal("deleted inside the minute")
 			}
-			fire() // still inside: it waits again
-			fire = <-timer
-			if l.rc.store.LookupByPath("media/a.mov") == nil {
-				t.Fatal("deleted inside the minute")
+			for i := 0; i < 2*lateFolderTries; i++ { // still inside: it waits, and no try is used up
+				fire()
+				select {
+				case fire = <-timer:
+				case <-time.After(5 * time.Second):
+					t.Fatal("given up inside the minute")
+				}
+				if l.rc.store.LookupByPath("media/a.mov") == nil {
+					t.Fatal("deleted inside the minute")
+				}
 			}
 			l.rc.mu.Lock()
 			l.rc.lastReconnect = time.Now().Add(-2 * time.Minute)
@@ -916,5 +931,64 @@ func TestOutdatedScanIsNoOutage(t *testing.T) {
 	l.rc.doReconcile(&failures, &backoff, time.Minute, ticker)
 	if failures != 0 || !l.rc.Connected() {
 		t.Errorf("failures %d, connected %v", failures, l.rc.Connected())
+	}
+}
+
+// A SCAN that is outdated half-way does not read the rest of the volume.
+func TestOutdatedScanDoesNotReadOn(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{})}
+	batches := 0
+	rc.testScanBatch = func(context.Context, string, string) ([]string, error) {
+		batches++
+		if batches == 1 {
+			return []string{"7", "v2:1:1:1700000000:0:1:42:1:a.mov"}, rc.recordBaselineDebt()
+		}
+		return []string{"0"}, nil
+	}
+	if err := rc.SyncOnce(); !errors.Is(err, errScanOutdated) || batches != 1 {
+		t.Fatalf("%v after %d batches, want errScanOutdated after 1", err, batches)
+	}
+}
+
+// This Mac saves a file while a SCAN finds nothing new: one SCAN is enough.
+func TestOwnSaveDuringAScanWithNoNewsNeedsNoSecondScan(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	before := l.scans.Load()
+	l.onScan(func(int32) {
+		own := MakeEntry("own.mov", false, 1, time.Unix(1700000000, 0), 21)
+		own.LocalOnly = true // not sent yet, so the SCAN has nothing to write at all
+		if err := l.rc.store.Insert(own); err != nil {
+			t.Error(err)
+		}
+	})
+	l.srv.cut()
+	l.wait("trusted again", func() bool { return l.scans.Load() > before && l.state() == keyspaceEnabled })
+	if n := l.scans.Load() - before; n != 1 {
+		t.Errorf("%d SCANs, want 1", n)
+	}
+}
+
+// On a busy volume a deletion is the only news of its folder.
+func TestScanOnABusyVolumeFindsALoneDeletion(t *testing.T) {
+	l := newFeedLab(t)
+	l.tree.put(1, "other", feedChild{inode: 20, dir: true})
+	l.start()
+	l.wait("the other folder", func() bool { return l.rc.store.LookupByPath("other") != nil })
+	i := int64(0)
+	l.onScan(func(int32) {
+		i++
+		l.tree.put(20, "busy.mov", feedChild{inode: 22, size: i})
+		if err := l.rc.reconcileDir(20); err != nil {
+			t.Error(err)
+		}
+	})
+	l.tree.del(10, "a.mov")
+	l.srv.cut()
+	l.wait("trusted again without the file", func() bool {
+		return l.state() == keyspaceEnabled && l.rc.store.LookupByPath("media/a.mov") == nil
+	})
+	if n := l.scans.Load(); n != 2 {
+		t.Errorf("%d SCANs with the first one, want 2", n)
 	}
 }
