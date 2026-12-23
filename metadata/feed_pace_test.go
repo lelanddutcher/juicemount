@@ -170,41 +170,43 @@ func TestSettledFoldersAreOfOneGap(t *testing.T) {
 
 // ---- one pace for all SCANs ----
 
-// A SCAN that waited for its turn is dropped when the one before it made the
-// list whole; not when the feed is still untrusted.
+// A periodic SCAN that waited for its turn is dropped when the one before it
+// made the list whole; not when a new gap came since, and not when nothing was
+// read meanwhile.
 func TestNoSecondScanAfterTheListIsWhole(t *testing.T) {
-	for _, trusted := range []bool{true, false} {
+	for _, c := range []struct {
+		name          string
+		read, trusted bool
+		want          int32
+	}{
+		{"read and trusted", true, true, 0},
+		{"read, then a new gap", true, false, 1},
+		{"trusted, nothing read", false, true, 1},
+	} {
 		l := newFeedLab(t)
 		l.start()
-		first := l.scans.Load() + 1
-		release, entered := make(chan struct{}), make(chan struct{})
-		l.onScan(func(n int32) {
-			if n == first {
-				close(entered)
-				<-release
-			}
-		})
-		one, two := make(chan error, 1), make(chan error, 1)
-		go func() { one <- l.rc.SyncOnce() }()
-		<-entered
-		if !trusted {
-			if err := l.rc.recordBaselineDebt(); err != nil {
-				t.Fatal(err)
-			}
+		l.wait("the first catch-up is over", func() bool { return !l.rc.catchUpPending() })
+		before := l.scans.Load()
+		l.rc.syncMu.Lock() // a SCAN runs
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			failures, backoff := 0, 30*time.Second
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			l.rc.doReconcile(&failures, &backoff, time.Minute, ticker)
+		}()
+		time.Sleep(100 * time.Millisecond) // the next one queues
+		if c.read {
+			l.rc.scansDone.Add(1)
 		}
-		go func() { two <- l.rc.syncUnlessDone() }()
-		time.Sleep(100 * time.Millisecond) // it queues
-		close(release)
-		<-one
-		if err := <-two; err != nil {
-			t.Fatal(err)
+		if !c.trusted {
+			l.rc.setEngagement(keyspaceDegraded)
 		}
-		want := first
-		if !trusted {
-			want++
-		}
-		if n := l.scans.Load(); n != want {
-			t.Errorf("trusted=%v: SCAN number %d ran, want %d", trusted, n, want)
+		l.rc.syncMu.Unlock()
+		<-done
+		if n := l.scans.Load() - before; n != c.want {
+			t.Errorf("%s: %d SCANs, want %d", c.name, n, c.want)
 		}
 	}
 }
