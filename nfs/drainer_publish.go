@@ -603,7 +603,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 	mayHaveLanded := lerr == nil && !tainted && replaceMayHaveLanded(row, base, &st)
 	original := claimedOriginal(base, &st)
 	// The recorded file may be rewritten without a look at its bytes.
-	compare := claimedFile && !original && st.Size > 0 && (st.Size <= row.Size || st.Size == base.SentLen)
+	compare := claimedFile && !original && st.Size > 0 && (st.Size <= row.Size || base.Carried(st.Size, nil))
 	if (compare || mayHaveLanded) && !own.covers(&st) {
 		if op != nil {
 			op.finish(nil)
@@ -754,8 +754,11 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 //
 // The same goes for a file that is exactly as this row's finished upload left
 // it, while the row still holds what it sent (recordUploaded).
+//
+// The mark is worth something only for the bytes that the row had then; other
+// ones, or a mark from before their checksum was recorded, are compared.
 func stagedClaimAdoptable(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat_t, tainted bool) bool {
-	return base.Kind == metadata.SpoolBaseClaimed && (base.Staged || base.Uploaded && claimedOriginal(base, st)) && !tainted &&
+	return base.Kind == metadata.SpoolBaseClaimed && (base.Staged && base.CarriedOnly(row.SHA256) || base.Uploaded && claimedOriginal(base, st)) && !tainted &&
 		uint64(st.Ino) == base.Ino && st.Size == row.Size
 }
 
@@ -1151,6 +1154,17 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		stage.discard()
 		d.failTransient(row, fmt.Errorf("install drain stage: %q appeared from an older local row; retrying in place", row.NFSPath))
 		return false
+	}
+	// A direct send of this row whose outcome was unknown has made the file. The
+	// claim of its number is back (restoreUnlandedClaim), and the retry compares.
+	if staged && preClaim.Kind == metadata.SpoolBaseClaimed && preClaim.Ino != 0 {
+		d.awaitPublishedName(rt, dest)
+		if _, own := d.directOwnAtName(rt, dest, preClaim.Ino); own {
+			finish()
+			stage.discard()
+			d.failTransient(row, fmt.Errorf("install drain stage: %q appeared from an earlier send of this save; retrying in place", row.NFSPath))
+			return false
+		}
 	}
 	published, cerr := d.installConflictCopy(rt, stage, dest)
 	finish()
