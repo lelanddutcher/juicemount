@@ -2305,7 +2305,8 @@
   }
 
   // renderOverviewSafety fills the Data safety card from snap.safety: the
-  // newest metadata backup's age, trash retention, proxy mode, and one line
+  // newest metadata backup's age and state, whether old versions of blocks are
+  // kept, trash retention, proxy mode, and one line
   // per warning. The pill is "ok" with no warnings, "check" with warn/info
   // lines, and "error" when any line is critical.
   function renderOverviewSafety(sf) {
@@ -2315,12 +2316,16 @@
     let mbTxt = 'unknown';
     if (mb.status === 'none') {
       mbTxt = 'none found';
-    } else if (mb.status === 'ok' || mb.status === 'stale') {
+    } else if (mb.last_backup_at) {
+      // checking: a new dump is being read; suspect and bad: see the warnings.
+      const note = { stale: 'STALE', checking: 'being checked', suspect: 'LOOK AT THE WARNING', bad: 'CANNOT BE USED' }[mb.status];
       mbTxt = ((mb.age_seconds || 0) < 1 ? 'just now' : formatDuration(mb.age_seconds * 1000) + ' ago') +
-        (mb.last_backup_at ? ' (' + new Date(mb.last_backup_at).toLocaleString() + ')' : '') +
-        (mb.status === 'stale' ? ' — STALE' : '');
+        ' (' + new Date(mb.last_backup_at).toLocaleString() + ')' +
+        (note ? ' — ' + note : '');
     }
     setField(card, 'meta_backup', mbTxt);
+    setField(card, 'block_versions', sf.block_versions === 'on' ? 'kept'
+      : (sf.block_versions === 'off' ? 'NOT KEPT' : 'unknown'));
     setField(card, 'trash', sf.trash_days == null ? 'unknown'
       : (sf.trash_days === 0 ? 'OFF (deleted files cannot be recovered)' : sf.trash_days + ' days'));
     setField(card, 'proxy_mode', sf.proxy_mode
@@ -2342,6 +2347,9 @@
     } else if (warns.length) {
       stateEl.textContent = warns.length + (warns.length === 1 ? ' warning' : ' warnings');
       stateEl.className = 'overview-card-state warn';
+    } else if (mb.status === 'checking') {
+      stateEl.textContent = 'checking';
+      stateEl.className = 'overview-card-state';
     } else {
       stateEl.textContent = 'ok';
       stateEl.className = 'overview-card-state ok';

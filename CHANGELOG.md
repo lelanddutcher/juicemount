@@ -13,6 +13,31 @@
 
 ### Server
 
+- **Client keys can no longer write to the backup folder.** The storage keys of
+  Macs, the farm and WebDAV can write file blocks and nothing else. Only the server
+  writes the metadata dumps. Keys that Macs already have get the new limit with
+  `juicemount-setup.sh --upgrade`; no Mac needs a new key. **Before you update the server,
+  update every Mac to 0.5.0 or newer, and mount by hand only with `--no-bgjob --backup-meta 0`:**
+  an older app takes the server's turn for the metadata backup, and then there is none.
+- **Data safety reads the newest metadata backup** and says whether you can use it:
+  empty, cut off, damaged, no dump, from another volume, much smaller than the ones
+  before it, or dated in the future. Before, it looked only at the date in the
+  file's name.
+- **An overwritten block can be brought back.** `juicemount-manager blocks check`
+  lists the stored blocks whose content was replaced and until when it can be brought
+  back, and `blocks restore --before TIME` puts back the content of that time
+  (`server/RESTORE.md`, "Bring back overwritten blocks"). This needs old versions of
+  blocks, which a new install keeps for 8 days. **`juicemount-setup.sh --upgrade` now
+  turns this on for existing installs.** It needs more disk: as much as you
+  delete in 8 days, and the space of deleted files comes back 8 days later. It stays
+  off if `.env` says `JM_OBJ_VERSIONING=off` or if less than 15 % of the disk is
+  free. The upgrade prints how much it expects. Overview warns while it is off.
+  What to do on a full disk: `server/COMPOSE-ROLLOUT.md`, "The disk is full".
+- An upgrade or a restart no longer hangs on the server's own mount. If the
+  `juicefs` container was stopped while Redis was down, its process could wait for
+  itself for good, and Docker could not remove it.
+- A backup of the whole volume copies the newest metadata backup that can be used. Before,
+  it copied the newest one also if that was damaged.
 - The Trash tab works in the standard install, where the Manager has no mount
   of the volume. It lists deleted files, newest first, with a deleted folder as
   one row, and finds them by name. A restore brings back the contents, times,

@@ -408,7 +408,7 @@ reads `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` from each client's environment
 
 | User | Policy file | May | Holder |
 |---|---|---|---|
-| `jm-client` | `server/minio/jm-client-policy.json` | GetObject (and HEAD), PutObject, ListBucket; explicitly denied: creating service accounts, changing its own secret | Macs (from enrollment), farm, WebDAV, enrolled farm nodes |
+| `jm-client` | `server/minio/jm-client-policy.json` | GetObject (and HEAD) and ListBucket on the whole bucket, PutObject only for blocks (`<volume>/chunks/`); explicitly denied: writing the metadata dumps (`<volume>/meta/`), creating service accounts, changing its own secret | Macs (from enrollment), farm, WebDAV, enrolled farm nodes |
 | `jm-gc` | `server/minio/jm-gc-policy.json` | the above plus DeleteObject and multipart cleanup | server `bg` mount, Manager (gc, compact, fsck, sync) |
 
 Neither policy has bucket or admin actions. A client delete with `jm-client`
@@ -1015,8 +1015,12 @@ of 7 plus 1; integer 1 to 3650), and delete markers left with no version
 behind them are removed. A chunk that was overwritten, or deleted by `juicefs
 gc`, can then be restored from its noncurrent version for that long.
 
-`juicemount-setup` turns it on for a new install. An existing stack stays off
-(unset or `off` = no change) until you set it in `.env` and run `up` again.
+`juicemount-setup` turns it on for a new install, and `juicemount-setup.sh
+--upgrade` for an existing one whose `.env` has no `JM_OBJ_VERSIONING` line. The
+upgrade shows this in its plan before it asks you. It leaves versions off when
+`.env` says `off`, or when less than 15 % of the disk is free. A stack that you run by
+hand stays off (unset or `off` = no change) until you set it in `.env` and run
+`up` again. The Manager's Overview shows a warning while versions are off.
 `minio-keys` creates the bucket itself (`mb --ignore-existing`) before any
 other step, so the order against `juicefs-init` does not matter. A repeat
 `up` adds no second rule; a changed day count edits the same rule; a rule an
@@ -1025,10 +1029,48 @@ operator made for another purpose is never touched. A failure is logged as
 
 **Cost.** `gc` deletes without a version id, so every deleted or compacted
 chunk stays on disk for the expiry period. Space that `gc` frees comes back
-that many days later. Check free space before turning it on.
+that many days later. The extra space is what is deleted in 8 days: if 100 GB
+leave the trash each day, that is 800 GB. Two events need more for a time. A large
+cleanup frees its space after 15 days (7 in the trash, then 8), not after 7. And the
+first weekly Compact repacks everything that is stored in pieces: the old pieces stay
+for 15 days beside the new blocks. `GET /api/maintenance/compact-meta/estimate`
+(`server/README.md`) tells how much that is. Existing data takes no extra space when you
+turn versions on. Check free space before. `juicemount-setup.sh --upgrade` does that: it
+prints the size of the trash and the space it expects the old versions to take, and leaves
+versions off if that would leave less than 15 % of the disk free.
+
+**The disk is full.** Saves fail on every Mac and no metadata dump is written. Deleting
+files alone does not help at once: their space goes to the trash, and from there to the
+old versions. Do this, in this order:
+
+1. Remove the old versions. This works on a full disk, needs no Redis, and frees the
+   space at once. It takes no block that a file uses. **It ends the way back for
+   overwritten blocks**, so first run `blocks check` ([RESTORE.md](RESTORE.md), "Bring back
+   overwritten blocks") and bring back what it lists.
+
+   ```bash
+   mcroot() {      # runs mc as the store's administrator; the password goes in on stdin
+     docker compose exec -T minio bash -c 'd="$(mktemp -d)" && export MC_CONFIG_DIR="$d" && trap "rm -rf $d" EXIT &&
+       printf "%s\n" "$MINIO_ROOT_PASSWORD" | mc alias set r http://127.0.0.1:9000 "$MINIO_ROOT_USER" >/dev/null &&
+       mc "$@"' mcroot "$@" </dev/null
+   }
+   mcroot du --versions r/zpool      # all versions
+   mcroot du r/zpool                 # what files, the trash and the dumps use; the difference comes free
+   mcroot rm --recursive --force --versions --non-current r/zpool/zpool/chunks/ | tail -n 1
+   ```
+
+2. Still too full? Delete files that you do not need, then empty the trash (Manager →
+   **Trash** → **Empty trash**). Their blocks are now old versions: do step 1 again.
+3. Keep less from now on: set `JM_OBJ_VERSIONING_EXPIRE_DAYS=2` in `.env` and run
+   `jm-compose up -d`. Deleted data then keeps its space for 2 days, not 8, and an
+   overwritten block can be brought back for 2 days.
+
+If the bucket's dataset has ZFS snapshots, nothing comes free while they hold the
+old data (INSTALL-TrueNAS.md says to exclude that dataset from snapshot tasks).
 
 **Rollback.** Versioning cannot be turned off, only suspended
 (`mc version suspend <alias>/zpool`). Set `JM_OBJ_VERSIONING=off`, which only
 stops `minio-keys` from managing it. Existing noncurrent versions still
-expire under the rule. Restore an object with `mc cp --vid <version id>
+expire under the rule. `juicemount-manager blocks` finds and brings back overwritten
+blocks (`server/RESTORE.md`, "Bring back overwritten blocks"). Restore one object by hand with `mc cp --vid <version id>
 <alias>/zpool/<key> <alias>/zpool/<key>`, or `mc ls --versions` to list.

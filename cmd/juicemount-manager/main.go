@@ -23,6 +23,9 @@
 // For users running juicemount-server on the host, the manager is
 // automatically embedded — set --manager-source-roots when launching
 // jm5 and the UI mounts at /manager/ on the existing metrics port.
+//
+// `juicemount-manager blocks check|restore`, run in the Manager's container,
+// finds and brings back overwritten blocks (server/RESTORE.md).
 package main
 
 import (
@@ -45,6 +48,9 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "blocks" {
+		os.Exit(manager.BlocksCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	// The Manager starts itself again to change the trash (internal/voltrash).
 	if len(os.Args) == 2 && os.Args[1] == voltrash.HelperArg {
 		if err := voltrash.Serve(os.Stdin, os.Stdout); err != nil {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -87,6 +88,49 @@ func TestClientPolicyDeniesSelfCredentials(t *testing.T) {
 	}
 }
 
+// The backup folder <volume>/meta/ and every other name outside
+// <volume>/chunks/ is closed to client keys: a client writes blocks only. The
+// metadata dumps there are written by the server's bg mount with jm-gc.
+func TestClientPolicyWritesBlocksOnly(t *testing.T) {
+	// The object store's own matching: "*" is any text, "/" included.
+	match := func(pattern, name string) bool {
+		re := regexp.MustCompile("^" + strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, ".*") + "$")
+		return re.MatchString("arn:aws:s3:::zpool/" + name)
+	}
+	may := func(p policyDoc, action, name string) bool {
+		allowed := false
+		for _, s := range p.Statement {
+			if !slices.Contains(s.Action, action) || !slices.ContainsFunc(s.Resource, func(r string) bool { return match(r, name) }) {
+				continue
+			}
+			if s.Effect == "Deny" {
+				return false
+			}
+			allowed = true
+		}
+		return allowed
+	}
+	client, gc := loadPolicy(t, "jm-client-policy.json"), loadPolicy(t, "jm-gc-policy.json")
+	dump := "zpool/meta/dump-2026-12-23-060000.json.gz"
+	for _, name := range []string{dump, "zpool/meta/x", "zpool/meta/chunks/x", "zpool/META/x", "zpool/meta", "zpool/meta/",
+		"other/meta/x", "zpool/juicefs_uuid", "testing/x", "zpool/chunks", "x"} {
+		if may(client, "s3:PutObject", name) {
+			t.Errorf("a client key may write %s", name)
+		}
+	}
+	for _, name := range []string{"zpool/chunks/0/4/4097_0_4194304", "zpool/chunks/1F/4/4097_0_4194304", "other/chunks/0/0/1_0_4"} {
+		if !may(client, "s3:PutObject", name) {
+			t.Errorf("a client key may not write the block %s", name)
+		}
+	}
+	if !may(client, "s3:GetObject", dump) {
+		t.Error("a client key cannot read the dumps; server/RESTORE.md fetches them with it")
+	}
+	if !may(gc, "s3:PutObject", dump) || !may(gc, "s3:DeleteObject", dump) {
+		t.Error("jm-gc cannot write or rotate the metadata dumps")
+	}
+}
+
 // The S3 calls juicefs 1.3.1 made against a recording S3 endpoint
 // (measured 2026-10-06): format/config storage test = Put, Get, Delete;
 // writes = PutObject (If-None-Match, patch 0002); reads = ranged
@@ -96,7 +140,7 @@ func TestClientPolicyCannotDelete(t *testing.T) {
 	acts := allowedActions(t, loadPolicy(t, "jm-client-policy.json"))
 	want := map[string][]string{
 		"s3:GetObject":  {"arn:aws:s3:::zpool/*"},
-		"s3:PutObject":  {"arn:aws:s3:::zpool/*"},
+		"s3:PutObject":  {"arn:aws:s3:::zpool/*/chunks/*"},
 		"s3:ListBucket": {"arn:aws:s3:::zpool"},
 	}
 	for a, res := range acts {
@@ -125,13 +169,22 @@ func TestClientPolicyCannotDelete(t *testing.T) {
 
 func TestGCPolicyDeletesButNoBucketAdmin(t *testing.T) {
 	acts := allowedActions(t, loadPolicy(t, "jm-gc-policy.json"))
+	// The Manager looks for overwritten blocks and brings them back.
+	for _, a := range []string{"s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:ListBucketVersions", "s3:GetObjectVersion"} {
+		if _, ok := acts[a]; !ok {
+			t.Errorf("jm-gc policy lacks %s: the Manager cannot see old versions of blocks", a)
+		}
+	}
+	if _, ok := acts["s3:DeleteObjectVersion"]; ok {
+		t.Error("jm-gc policy may delete old versions: they are the way back for overwritten blocks")
+	}
 	if _, ok := acts["s3:DeleteObject"]; !ok {
 		t.Fatal("jm-gc policy lacks s3:DeleteObject: gc and trash cleanup could never free space")
 	}
 	for a, res := range acts {
 		lower := strings.ToLower(a)
 		if strings.Contains(a, "*") || strings.HasPrefix(lower, "admin:") || strings.Contains(lower, "deletebucket") ||
-			strings.Contains(lower, "putbucket") || strings.Contains(lower, "bucketpolicy") || strings.Contains(lower, "lifecycle") {
+			strings.Contains(lower, "putbucket") || strings.Contains(lower, "bucketpolicy") || strings.Contains(lower, "putlifecycle") {
 			t.Errorf("jm-gc policy grants bucket/admin action %s", a)
 		}
 		for _, r := range res {
