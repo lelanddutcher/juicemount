@@ -219,8 +219,9 @@ func TestBoundFDTimeoutReplacementAndStopCustody(t *testing.T) {
 			if err = f.store.DB().QueryRow("SELECT count(*) FROM spool_completion_holds").Scan(&holds); err != nil || holds != 0 {
 				t.Fatalf("premature P40 hold %d %v", holds, err)
 			}
-			if err = f.store.CheckSpoolRecovery(); err == nil {
-				t.Fatal("birth fence lost")
+			var births int
+			if err = f.store.DB().QueryRow("SELECT count(*) FROM spool_bindings WHERE birth_id<>''").Scan(&births); err != nil || births == 0 {
+				t.Fatalf("birth fence lost: %d %v", births, err)
 			}
 			if f.drainer.Stop(10 * time.Millisecond) {
 				t.Fatal("Stop released pending source")

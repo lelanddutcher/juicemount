@@ -193,6 +193,7 @@ func (h *JuiceMountHandler) applyEngineDrainEffects(item metadata.DrainCommitIte
 		if len(body) != 0 && cacheableMetaName(path.Base(item.NFSPath)) {
 			h.sidecar.putIfEntry(item.NFSPath, obsSidecar, body, receipt.Mtime.Unix(), receipt.Size)
 		}
+		h.clearWriteSize(item.NFSPath) // as applyLegacyDrainEffects
 		if cr := h.cacheReader.Load(); cr != nil && receipt.Inode != 0 {
 			cr.InvalidateSliceCache(receipt.Inode)
 		}
@@ -243,7 +244,7 @@ func (d *Drainer) nsLstatUnix(rt drainRoute, name string) (unix.Stat_t, error) {
 func (d *Drainer) nsLstatUnixBounded(rt drainRoute, name string, timeout time.Duration) (unix.Stat_t, error) {
 	if !rt.active() {
 		var st unix.Stat_t
-		return st, unix.Lstat(d.backendPath(name), &st)
+		return st, kernelLstat(d.backendPath(name), &st)
 	}
 	rel, err := d.engineRel(name)
 	if err != nil {

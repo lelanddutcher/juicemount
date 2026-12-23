@@ -8,7 +8,6 @@ package nfs
 // the tag while the durable mutation protocol remains unimplemented.
 
 import (
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -63,18 +62,16 @@ func TestH8AcceptanceRestartAfterPublicationFailure(t *testing.T) {
 	if reopened != nil {
 		defer reopened.Close()
 	}
-	var refused *metadata.PendingOnlineMutation
-	if !errors.As(err, &refused) {
-		t.Fatalf("reopen = (%v, %v), want typed pending-online-mutation refusal", reopened, err)
+	if err != nil {
+		t.Fatalf("one unfinished write stopped the volume: %v", err)
 	}
 	pending, err := metadata.InspectOnlineMutationsAt(dbPath)
 	if err != nil {
 		t.Fatalf("offline inspect: %v", err)
 	}
-	if len(pending) != 1 || len(refused.Mutations) != 1 || pending[0] != refused.Mutations[0] ||
-		pending[0].Path != path || pending[0].Kind != "truncate" ||
+	if len(pending) != 1 || pending[0].Path != path || pending[0].Kind != "truncate" ||
 		pending[0].OldEOF != 8192 || pending[0].TargetEOF != 0 || pending[0].OpID == "" {
-		t.Fatalf("restart recovery evidence = %+v, refusal = %+v", pending, refused.Mutations)
+		t.Fatalf("restart recovery evidence = %+v", pending)
 	}
 	backing, err := os.Stat(filepath.Join(fuseRoot, path))
 	if err != nil {

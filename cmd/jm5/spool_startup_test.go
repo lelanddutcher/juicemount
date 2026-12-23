@@ -9,7 +9,7 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
-func TestOpenCheckedStoreRefusesPersistedPublication(t *testing.T) {
+func TestOpenCheckedStoreHoldsPersistedPublication(t *testing.T) {
 	for _, survivingRow := range []bool{false, true} {
 		name := "without spool row"
 		if survivingRow {
@@ -36,21 +36,19 @@ func TestOpenCheckedStoreRefusesPersistedPublication(t *testing.T) {
 				t.Fatal(err)
 			}
 			checked, err := openCheckedStore(path)
-			if checked != nil {
-				checked.Close()
-				t.Fatal("published a store with unresolved spool publication")
-			}
-			var pending *metadata.PendingSpoolPublication
-			if !errors.As(err, &pending) || len(pending.Paths) != 1 || pending.Paths[0] != "reel.mov" {
-				t.Fatalf("lost typed recovery refusal: %v", err)
-			}
-			store, err = metadata.Open(path)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("one unfinished save stopped the volume: %v", err)
 			}
-			defer store.Close()
-			if err := store.CheckSpoolRecovery(); !errors.As(err, &pending) {
-				t.Fatalf("publication marker changed after refusal: %v", err)
+			defer checked.Close()
+			var records int
+			if err := checked.DB().QueryRow(`SELECT count(*) FROM spool_bindings WHERE publish_path='reel.mov'`).Scan(&records); err != nil || records != 1 {
+				t.Fatalf("publication record = (%d, %v)", records, err)
+			}
+			if !survivingRow {
+				return
+			}
+			if row, err := metadata.NewSpoolStore(checked.DB()).Get(id); err != nil || row.DrainState != metadata.DrainFailed || row.QualificationHold == "" {
+				t.Fatalf("row is not held: (%+v, %v)", row, err)
 			}
 		})
 	}
@@ -209,10 +207,6 @@ func TestOpenCheckedStoreQueryFailureCanRetry(t *testing.T) {
 			checked.Close()
 		}
 		t.Fatalf("query failure accepted: %v", err)
-	}
-	var pending *metadata.PendingSpoolPublication
-	if errors.As(err, &pending) {
-		t.Fatalf("ordinary query failure became permanent marker: %v", err)
 	}
 	store, err = metadata.Open(path)
 	if err != nil {

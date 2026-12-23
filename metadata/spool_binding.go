@@ -181,26 +181,6 @@ func (s *Store) CompleteSpool(row *SpoolRow, expected MirrorToken, mtime time.Ti
 	return nil
 }
 
-func (s *Store) UnresolvedSpoolPublications() ([]string, error) {
-	rows, err := s.db.Query(`SELECT publish_path FROM spool_bindings WHERE phase='publishing'`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		if name == "" {
-			return nil, fmt.Errorf("spool publication has no path")
-		}
-		names = append(names, name)
-	}
-	return names, rows.Err()
-}
-
 // SpoolBound distinguishes a persisted operation from a legacy row, including
 // after cancellation has removed its spool_entries row.
 func (s *SpoolStore) SpoolBound(id int64) (bool, error) {
@@ -245,63 +225,10 @@ func (s *Store) beginSpoolDurableTxWithDiscard() (*sql.Tx, func(bool), error) {
 	return tx, closeConn, nil
 }
 
-// PendingSpoolPublication is a known ambiguous backing mutation. The caller
-// must stop startup before recovery, drain/sweep workers or an NFS listener.
-// Ordinary database errors are deliberately not converted to this type: a
-// later startup may retry the query without installing a permanent fence.
-type PendingSpoolPublication struct{ Paths []string }
-
-func (e *PendingSpoolPublication) Error() string {
-	return fmt.Sprintf("spool publication requires reconciliation for %d path(s)", len(e.Paths))
-}
-
 // PendingPunchedSpool identifies private bytes that a hole-punched source
 // cannot reconstruct. Neither boot recovery nor path-derived stage cleanup may
 // proceed until publication has been reconciled.
 type PendingPunchedSpool struct{ Rows []PunchedSpoolRow }
-
-// PendingSpoolBirthRecovery fences every unretired durable birth binding,
-// including a missing spool row or a later phase. A boot scrub cannot infer
-// that a child received the COMMIT result or that source cleanup is safe.
-type PendingSpoolBirthRecovery struct{ Births []SpoolBirthRecoveryRow }
-
-type SpoolBirthRecoveryRow struct {
-	BirthID, Path, SpoolFile, FileIdentity, Phase string
-	SpoolID                                       int64
-	DrainState                                    sql.NullString
-}
-
-func (e *PendingSpoolBirthRecovery) Error() string {
-	return fmt.Sprintf("spool birth requires reconciliation for %d binding(s)", len(e.Births))
-}
-
-// CheckSpoolBirthRecovery is read-only and also called by direct boot scrub,
-// not just the bridge preflight. Refuse every nonempty birth marker until a
-// future cohesive recovery flow has explicitly reconciled it. Legacy bindings
-// have an empty birth_id and retain their previous recovery behavior.
-func (s *SpoolStore) CheckSpoolBirthRecovery() error {
-	rows, err := s.db.Query(`SELECT b.birth_id,b.birth_path,b.birth_file,b.birth_identity,b.phase,b.spool_id,r.drain_state
- FROM spool_bindings b LEFT JOIN spool_entries r ON r.id=b.spool_id WHERE b.birth_id<>'' ORDER BY b.spool_id`)
-	if err != nil {
-		return fmt.Errorf("inspect spool births: %w", err)
-	}
-	defer rows.Close()
-	var births []SpoolBirthRecoveryRow
-	for rows.Next() {
-		var b SpoolBirthRecoveryRow
-		if err := rows.Scan(&b.BirthID, &b.Path, &b.SpoolFile, &b.FileIdentity, &b.Phase, &b.SpoolID, &b.DrainState); err != nil {
-			return fmt.Errorf("inspect spool births: %w", err)
-		}
-		births = append(births, b)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("inspect spool births: %w", err)
-	}
-	if len(births) != 0 {
-		return &PendingSpoolBirthRecovery{Births: births}
-	}
-	return nil
-}
 
 type PunchedSpoolRow struct {
 	ID         int64
@@ -312,57 +239,6 @@ type PunchedSpoolRow struct {
 
 func (e *PendingPunchedSpool) Error() string {
 	return fmt.Sprintf("punched spool requires reconciliation for %d row(s)", len(e.Rows))
-}
-
-// CheckPunchedSpoolRecovery includes legacy rows with no custody ledger. A
-// published custody phase alone does not retire the row or prove cleanup, so
-// every non-done punched source remains a boot refusal.
-func (s *SpoolStore) CheckPunchedSpoolRecovery() error {
-	rows, err := s.db.Query(`SELECT r.id,r.nfs_path,r.spool_file,r.punched_end
- FROM spool_entries r WHERE r.punched_end>0 AND r.drain_state<>'done'
- ORDER BY r.id`)
-	if err != nil {
-		return fmt.Errorf("inspect punched spool: %w", err)
-	}
-	defer rows.Close()
-	var pending []PunchedSpoolRow
-	for rows.Next() {
-		var row PunchedSpoolRow
-		if err := rows.Scan(&row.ID, &row.Path, &row.SpoolFile, &row.PunchedEnd); err != nil {
-			return fmt.Errorf("inspect punched spool: %w", err)
-		}
-		pending = append(pending, row)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("inspect punched spool: %w", err)
-	}
-	if len(pending) > 0 {
-		return &PendingPunchedSpool{Rows: pending}
-	}
-	return nil
-}
-
-func (s *Store) CheckSpoolRecovery() error {
-	if err := NewSpoolStore(s.db).CheckBoundEffectsRecovery(); err != nil {
-		return err
-	}
-	if err := NewSpoolStore(s.db).CheckSpoolBirthRecovery(); err != nil {
-		return err
-	}
-	names, err := s.UnresolvedSpoolPublications()
-	if err != nil {
-		return fmt.Errorf("check spool recovery: %w", err)
-	}
-	if len(names) != 0 {
-		return &PendingSpoolPublication{Paths: names}
-	}
-	if err := s.CheckSpoolCustodyRecovery(); err != nil {
-		return err
-	}
-	if err := NewSpoolStore(s.db).CheckPunchedSpoolRecovery(); err != nil {
-		return err
-	}
-	return NewSpoolStore(s.db).CheckDrainCompletionRecovery()
 }
 
 // No legacy completion interface may retire an operation whose filesystem

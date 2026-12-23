@@ -16,52 +16,33 @@ func onSetAttr(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusInval, err}
 	}
 
-	fs, path, err := userHandle.FromHandle(handle)
-	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
-	}
 	attrs, err := ReadSetFileAttributes(w.req.Body)
 	if err != nil {
 		return &NFSStatusError{NFSStatusInval, err}
 	}
-
-	fullPath := fs.Join(path...)
-	info, err := fs.Lstat(fullPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return &NFSStatusError{NFSStatusNoEnt, err}
-		}
-		return &NFSStatusError{NFSStatusAccess, err}
-	}
-
 	// see if there's a "guard"
-	if guard, err := xdr.ReadUint32(w.req.Body); err != nil {
+	var guard *FileTime
+	if guarded, err := xdr.ReadUint32(w.req.Body); err != nil {
 		return &NFSStatusError{NFSStatusInval, err}
-	} else if guard != 0 {
+	} else if guarded != 0 {
 		// read the ctime.
-		t := FileTime{}
-		if err := xdr.Read(w.req.Body, &t); err != nil {
+		guard = new(FileTime)
+		if err := xdr.Read(w.req.Body, guard); err != nil {
 			return &NFSStatusError{NFSStatusInval, err}
 		}
-		attr := ToFileAttribute(info, fullPath)
-		if t != attr.Ctime {
-			return &NFSStatusError{NFSStatusNotSync, nil}
-		}
 	}
 
-	if !billy.CapabilityCheck(fs, billy.WriteCapability) {
-		return &NFSStatusError{NFSStatusROFS, os.ErrPermission}
+	var fs billy.Filesystem
+	var path []string
+	var info os.FileInfo
+	if err := followRename(userHandle, handle, func(at billy.Filesystem, name []string) (err error) {
+		fs, path = at, name
+		info, err = setAttrOnce(userHandle, fs, fs.Join(path...), attrs, guard)
+		return err
+	}); err != nil {
+		return err
 	}
-
-	changer := userHandle.Change(fs)
-	if err := attrs.Apply(changer, fs, fs.Join(path...)); err != nil {
-		// Apply wraps its own failures, but belt-and-braces here: a raw
-		// error would fall through wccDataErrorFormatter to an RPC-level
-		// SYSTEM_ERR reply with no SETATTR3resfail body — macOS reports
-		// that as EBADRPC "RPC struct is bad" (Phase-1 BUG 4). Wrapping
-		// guarantees the reply carries status + wcc_data per RFC 1813.
-		return nfsStatusErrorFrom(err)
-	}
+	fullPath := fs.Join(path...)
 
 	preAttr := ToFileAttribute(info, fullPath).AsCache()
 
@@ -77,4 +58,29 @@ func onSetAttr(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}
 	return nil
+}
+
+func setAttrOnce(userHandle Handler, fs billy.Filesystem, fullPath string, attrs *SetFileAttributes, guard *FileTime) (os.FileInfo, error) {
+	info, err := fs.Lstat(fullPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, &NFSStatusError{NFSStatusNoEnt, err}
+		}
+		return nil, &NFSStatusError{NFSStatusAccess, err}
+	}
+	if guard != nil && *guard != ToFileAttribute(info, fullPath).Ctime {
+		return nil, &NFSStatusError{NFSStatusNotSync, nil}
+	}
+	if !billy.CapabilityCheck(fs, billy.WriteCapability) {
+		return nil, &NFSStatusError{NFSStatusROFS, os.ErrPermission}
+	}
+	if err := attrs.Apply(userHandle.Change(fs), fs, fullPath); err != nil {
+		// Apply wraps its own failures, but belt-and-braces here: a raw
+		// error would fall through wccDataErrorFormatter to an RPC-level
+		// SYSTEM_ERR reply with no SETATTR3resfail body — macOS reports
+		// that as EBADRPC "RPC struct is bad" (Phase-1 BUG 4). Wrapping
+		// guarantees the reply carries status + wcc_data per RFC 1813.
+		return nil, nfsStatusErrorFrom(err)
+	}
+	return info, nil
 }

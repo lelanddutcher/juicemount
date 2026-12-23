@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"crypto/sha256"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -93,7 +94,11 @@ func simulateNFSCreateThenWrite(t *testing.T, jfs *juiceFS, name string, payload
 	t.Helper()
 
 	// CREATE RPC: create then immediately close the 0-byte handle.
+	// "Exists" makes macOS look the name up and truncate the file it finds.
 	cf, err := jfs.Create(name)
+	if errors.Is(err, os.ErrExist) {
+		cf, err = jfs.OpenFile(name, os.O_RDWR|os.O_TRUNC, 0)
+	}
 	if err != nil {
 		t.Fatalf("Create(%s): %v", name, err)
 	}

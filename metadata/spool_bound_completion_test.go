@@ -219,9 +219,6 @@ func TestBoundCompletionBatchOrderDuplicatesAndUncertainHolds(t *testing.T) {
 		if err := s.DB().QueryRow(`SELECT kind FROM spool_completion_holds WHERE spool_id=?`, f.item.SpoolID).Scan(&kind); err != nil || kind != "bound" {
 			t.Fatalf("FULL hold=(%q,%v)", kind, err)
 		}
-		if err := sp.CheckDrainCompletionRecovery(); err == nil {
-			t.Fatal("startup crossed held SQL error")
-		}
 		if err := s.BeginSpoolPublish(row, f.item.Expected, filepath.Join(t.TempDir(), "stage")); err == nil {
 			t.Fatal("old publication protocol crossed bound FULL hold")
 		}
@@ -280,9 +277,6 @@ func TestBoundCompletionBatchOrderDuplicatesAndUncertainHolds(t *testing.T) {
 			if phase == "done" && (row.DrainState != DrainDone || published != a.item.Expected.Revision+1) {
 				t.Fatalf("done uncertainty row=%+v revision=%d", row, published)
 			}
-			if err := sp.CheckDrainCompletionRecovery(); err == nil {
-				t.Fatal("startup did not fence retained hold")
-			}
 			var seq int
 			var label, dbPath string
 			if err := s.DB().QueryRow(`PRAGMA database_list`).Scan(&seq, &label, &dbPath); err != nil {
@@ -296,8 +290,13 @@ func TestBoundCompletionBatchOrderDuplicatesAndUncertainHolds(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			if err := NewSpoolStore(reopened.DB()).CheckDrainCompletionRecovery(); err == nil {
-				t.Fatal("fresh database reopen crossed retained FULL hold")
+			if phase == "done" {
+				requireStaysUploaded(t, reopened, a.item.SpoolID)
+			} else {
+				requireSetAside(t, reopened, a.item.SpoolID)
+			}
+			if err := reopened.DB().QueryRow(`SELECT kind FROM spool_completion_holds WHERE spool_id=?`, a.item.SpoolID).Scan(&kind); err != nil || kind != "bound" {
+				t.Fatalf("hold lost: %q %v", kind, err)
 			}
 			if _, err := os.Stat(a.item.SpoolFile); err != nil {
 				t.Fatalf("uncertain source lost: %v", err)

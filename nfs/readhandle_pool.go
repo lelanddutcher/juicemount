@@ -388,6 +388,21 @@ func (p *readHandlePool) invalidatePath(rel string, includeSubtree bool) (closed
 	return closed, marked
 }
 
+// dropFormer makes the next read by the path rel open it again if the path still
+// leads to the open file ino, which is not at rel any more.
+func (p *readHandlePool) dropFormer(rel string, ino uint64) {
+	if p == nil {
+		return
+	}
+	rel = normRel(rel)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.byRel[rel]; e != nil && e.ino == ino {
+		delete(e.rels, rel)
+		delete(p.byRel, rel)
+	}
+}
+
 func (p *readHandlePool) invalidateInode(ino uint64) (closed, marked int) {
 	if p == nil || ino == 0 {
 		return 0, 0

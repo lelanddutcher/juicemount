@@ -24,8 +24,28 @@ type LookupAlias struct {
 	Info   os.FileInfo
 }
 
+// NameDoubter is implemented by a filesystem whose cache-only stat can fail to
+// find a name because a change of it is in work or failed. NameInDoubt returns
+// that reason, or nil.
+type NameDoubter interface {
+	NameInDoubt(path string) error
+}
+
+// LookupObserver is implemented by a filesystem that wants to know which names
+// a client was told exist.
+type LookupObserver interface {
+	LookupFound(path string)
+}
+
 type lookupAliasResolver interface {
 	ResolveLookupAlias(parent, name string) (*LookupAlias, error)
+}
+
+// nameHolder is optionally implemented by a filesystem whose files can be out of
+// reach for a moment. HeldName returns why a file that exists cannot be looked
+// up now, and nil for any other name: "no such file" would be wrong for it.
+type nameHolder interface {
+	HeldName(path string) error
 }
 
 func unicodeLookupName(name string) bool {
@@ -82,11 +102,30 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 	if err != nil {
 		return &NFSStatusError{NFSStatusInval, err}
 	}
+	for try := 0; ; try++ {
+		var in []string // the folder's path, as this try resolved it
+		err := lookupIn(w, userHandle, obj, &in)
+		var status *NFSStatusError
+		if err == nil || w.responded || try == resolveTries || !errors.As(err, &status) ||
+			(status.NFSStatus != NFSStatusNoEnt && status.NFSStatus != NFSStatusNotDir) {
+			return err
+		}
+		// "No such file" in a folder that another client renamed meanwhile says
+		// nothing about the file.
+		if _, moved, rerr := resolveAgain(userHandle, obj.Handle, in); rerr != nil {
+			return &NFSStatusError{NFSStatusStale, rerr}
+		} else if !moved {
+			return err
+		}
+	}
+}
 
+func lookupIn(w *response, userHandle Handler, obj DirOpArg, in *[]string) error {
 	fs, p, err := userHandle.FromHandle(obj.Handle)
 	if err != nil {
 		return &NFSStatusError{NFSStatusStale, err}
 	}
+	*in = p
 	// A FUSE-stat TIMEOUT verifying the parent dir must NOT fail the lookup.
 	// `p` is a directory by construction (the client holds its handle and is
 	// looking up a child in it); under heavy copy load this sanity Lstat can
@@ -105,6 +144,9 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 	dirInfo, err := fs.Lstat(fs.Join(p...))
 	if err != nil {
 		if !errors.Is(err, ErrFUSETimeout) && !pin.IsOfflineNotAvailable(err) {
+			if !os.IsNotExist(err) {
+				return nfsStatusErrorFrom(err)
+			}
 			return &NFSStatusError{NFSStatusNotDir, err}
 		}
 	} else if !dirInfo.IsDir() {
@@ -162,6 +204,13 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 	// only for filesystems without the cache-only stat).
 	if cs, ok := fs.(cacheStater); ok {
 		if _, found := cs.StatCacheOnly(fs.Join(reqPath...)); !found {
+			// "Not known" is not "not there" while an operation holds the name.
+			// A client that is told NOENT here creates the file anew.
+			if doubter, ok := fs.(NameDoubter); ok {
+				if err := doubter.NameInDoubt(fs.Join(reqPath...)); err != nil {
+					return nfsStatusErrorFrom(err)
+				}
+			}
 			if resolver, ok := fs.(lookupAliasResolver); ok && unicodeLookupName(string(obj.Filename)) {
 				alias, resolveErr := resolver.ResolveLookupAlias(fs.Join(p...), string(obj.Filename))
 				if resolveErr != nil && !errors.Is(resolveErr, os.ErrNotExist) {
@@ -179,8 +228,16 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 					return nil
 				}
 			}
+			if holder, ok := fs.(nameHolder); ok {
+				if err := holder.HeldName(fs.Join(reqPath...)); err != nil {
+					return nfsStatusErrorFrom(err)
+				}
+			}
 			metrics.Default().IncLookupNoent()
 			return &NFSStatusError{NFSStatusNoEnt, os.ErrNotExist}
+		}
+		if observer, ok := fs.(LookupObserver); ok {
+			observer.LookupFound(fs.Join(reqPath...))
 		}
 		metrics.Default().IncLookupHit()
 	} else if _, err = fs.Lstat(fs.Join(reqPath...)); err != nil {
@@ -194,6 +251,9 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 	}
 
 	newHandle := userHandle.ToHandle(fs, reqPath)
+	if len(newHandle) == 0 { // gone since the check above
+		return &NFSStatusError{NFSStatusNoEnt, os.ErrNotExist}
+	}
 	resp, err := lookupSuccessResponse(newHandle, reqPath, p, fs)
 	if err != nil {
 		return &NFSStatusError{NFSStatusServerFault, err}

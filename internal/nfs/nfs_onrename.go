@@ -148,7 +148,7 @@ func onRename(ctx context.Context, w *response, userHandle Handler) error {
 	}
 	preDestData := toAttr.AsCache()
 
-	oldHandle := userHandle.ToHandle(fs, append(fromPath, string(from.Filename)))
+	oldHandle := handleToInvalidate(userHandle, fs, append(fromPath, string(from.Filename)))
 
 	fromLoc := fs.Join(append(fromPath, string(from.Filename))...)
 	toLoc := fs.Join(append(toPath, string(to.Filename))...)

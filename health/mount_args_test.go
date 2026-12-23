@@ -120,7 +120,7 @@ func TestMountCommandLine(t *testing.T) {
 			}
 		})
 	}
-	if got := strings.Join(juiceFSMountPlatformOptions("darwin"), " "); got != "--enable-xattr -o nobrowse,daemon_timeout=900" {
+	if got := strings.Join(juiceFSMountPlatformOptions("darwin"), " "); got != "--enable-xattr -o nobrowse,native_xattr,daemon_timeout=900" {
 		t.Errorf("options of the Mac mount: %s", got)
 	}
 }

@@ -1,9 +1,9 @@
 package metadata
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -48,16 +48,11 @@ func prepareAbsentTestPath(t *testing.T, store *Store, name string) PreparedCrea
 	return prepared
 }
 
-func TestPreparedCreatePendingIntentRefusesReopen(t *testing.T) {
+func TestPreparedCreatePendingIntentFreesNameAtReopen(t *testing.T) {
 	store, dbPath, closeStore := openPreparedCreateTestStore(t)
 	prepared := prepareAbsentTestPath(t, store, "new.mov")
 	closeStore()
-	if reopened, err := Open(dbPath); reopened != nil || err == nil || !strings.Contains(err.Error(), prepared.Path) {
-		if reopened != nil {
-			_ = reopened.Close()
-		}
-		t.Fatalf("reopen with prepared intent = (%v, %v), want path-specific refusal", reopened, err)
-	}
+	requireNameFreeAfterReopen(t, dbPath, prepared.Path)
 }
 
 func TestPreparedCreateReservationRejectsOrdinaryWriters(t *testing.T) {
@@ -103,7 +98,7 @@ BEGIN SELECT RAISE(IGNORE); END`); err != nil {
 	}
 }
 
-func TestPreparedCreateFailedCompleteRetainsIntentAndRefusesReopen(t *testing.T) {
+func TestPreparedCreateFailedCompleteFreesNameAtReopen(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "prepared-create.db")
 	store, err := Open(dbPath)
 	if err != nil {
@@ -134,12 +129,18 @@ BEGIN SELECT RAISE(FAIL, 'injected prepared-create completion failure'); END`); 
 		t.Fatal(err)
 	}
 	closed = true
-	if reopened, err := Open(dbPath); reopened != nil || err == nil || !strings.Contains(err.Error(), prepared.Path) {
-		if reopened != nil {
-			_ = reopened.Close()
-		}
-		t.Fatalf("reopen after failed completion = (%v, %v), want path-specific refusal", reopened, err)
+	// The injected fault must not outlive the process that failed.
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if _, err := db.Exec(`DROP TRIGGER fail_prepared_create_complete`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireNameFreeAfterReopen(t, dbPath, prepared.Path)
 }
 
 func TestPreparedCreateAbortRequiresMatchingOperation(t *testing.T) {
@@ -232,5 +233,22 @@ func TestPreparedCreateDisjointCompletionsCanRace(t *testing.T) {
 		if store.LookupByPath(name) == nil {
 			t.Errorf("successful disjoint completion missing %q", name)
 		}
+	}
+}
+
+// A CREATE that never got its answer must not stop the store, and its name
+// must accept the row the next listing brings.
+func requireNameFreeAfterReopen(t *testing.T, dbPath, name string) {
+	t.Helper()
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("one unfinished create refused the store: %v", err)
+	}
+	defer reopened.Close()
+	if pending, err := reopened.InspectPreparedCreates(); err != nil || len(pending) != 0 {
+		t.Fatalf("reservation left: %+v %v", pending, err)
+	}
+	if err := reopened.Insert(MakeEntry(name, false, 1, time.Now(), 77)); err != nil {
+		t.Fatalf("name still reserved: %v", err)
 	}
 }

@@ -171,6 +171,18 @@ func onReadWithOpenTrace(ctx context.Context, w *response, userHandle Handler, t
 		openStart = time.Now()
 	}
 	fh, err := fs.Open(name)
+	for try := 0; err != nil && os.IsNotExist(err) && try < resolveTries; try++ {
+		// Another client renamed it since the handle was resolved.
+		now, moved, rerr := resolveAgain(userHandle, obj.Handle, path)
+		if rerr != nil {
+			return &NFSStatusError{NFSStatusStale, rerr}
+		}
+		if !moved {
+			break
+		}
+		path, name = now, fs.Join(now...)
+		fh, err = fs.Open(name)
+	}
 	if traceOpen {
 		result := "ok"
 		if err != nil {

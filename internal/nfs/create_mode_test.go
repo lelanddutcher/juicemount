@@ -57,7 +57,7 @@ func wireStatus(t *testing.T, w *response, err error) NFSStatus {
 }
 
 // CREATE hands the filesystem its mode and verifier, and a name the
-// filesystem finds taken is NFS3ERR_EXIST under GUARDED and EXCLUSIVE
+// filesystem refuses as taken is NFS3ERR_EXIST in every mode
 // (RFC 1813 section 3.3.8).
 func TestCreatePassesModeAndVerifier(t *testing.T) {
 	dirop := DirOpArg{Handle: []byte{1}, Filename: []byte("new.mov")}
@@ -70,7 +70,7 @@ func TestCreatePassesModeAndVerifier(t *testing.T) {
 	}{
 		{"unchecked", func(t *testing.T) *bytes.Buffer {
 			return xdrBody(t, dirop, uint32(CreateUnchecked), emptySattr)
-		}, CreateHow{Mode: CreateUnchecked}, NFSStatusAccess},
+		}, CreateHow{Mode: CreateUnchecked}, NFSStatusExist},
 		{"guarded", func(t *testing.T) *bytes.Buffer {
 			return xdrBody(t, dirop, uint32(CreateGuarded), emptySattr)
 		}, CreateHow{Mode: CreateGuarded}, NFSStatusExist},

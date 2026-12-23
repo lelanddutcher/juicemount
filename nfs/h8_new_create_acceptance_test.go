@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 
@@ -252,12 +251,15 @@ func TestH8AcceptanceNewCreateParentReplacementAfterIntentRefusesAndRetainsCusto
 		t.Fatal(err)
 	}
 	reopened, err := metadata.Open(dbPath)
-	if reopened != nil {
-		_ = reopened.Close()
+	if err != nil {
+		t.Fatalf("one unfinished create stopped the volume: %v", err)
 	}
-	var pendingErr *metadata.PendingPreparedCreate
-	if !errors.As(err, &pendingErr) || len(pendingErr.Creates) != 1 || pendingErr.Creates[0].Path != "dir/new.mov" {
-		t.Fatalf("restart after parent replacement = (%v, %v), want exact path-specific refusal", reopened, err)
+	defer reopened.Close()
+	if pending, err := reopened.InspectPreparedCreates(); err != nil || len(pending) != 0 {
+		t.Fatalf("restart kept the reservation: (%+v, %v)", pending, err)
+	}
+	if child := reopened.LookupByPath("dir/new.mov"); child != nil {
+		t.Fatalf("restart invented the child: %+v", child)
 	}
 }
 
@@ -411,7 +413,7 @@ func TestH8AcceptanceNewCreateDefinitiveEEXISTLeavesNoPendingIntent(t *testing.T
 	}
 }
 
-func TestH8AcceptanceNewCreateMirrorFailureRefusesRestart(t *testing.T) {
+func TestH8AcceptanceNewCreateMirrorFailureFreesNameAtRestart(t *testing.T) {
 	root := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "meta.db")
 	store, err := metadata.Open(dbPath)
@@ -448,7 +450,10 @@ BEGIN SELECT RAISE(FAIL, 'injected new-create mirror failure'); END`); err != ni
 	}
 
 	// Simulate a crash: in-memory poison is lost, while the backing namespace
-	// and SQLite journal are retained for startup recovery inspection.
+	// and SQLite journal are retained. The fault ends with the process.
+	if _, err := store.DB().Exec(`DROP TRIGGER fail_new_create_mirror`); err != nil {
+		t.Fatal(err)
+	}
 	discardFailedNamespaceForTest(h)
 	if !h.StopHandler() {
 		t.Fatal("handler did not stop after crash simulation")
@@ -461,7 +466,10 @@ BEGIN SELECT RAISE(FAIL, 'injected new-create mirror failure'); END`); err != ni
 	if reopened != nil {
 		defer reopened.Close()
 	}
-	if err == nil || !strings.Contains(err.Error(), "new.mov") {
-		t.Fatalf("restart after unresolved new CREATE: reopened=%t err=%v, want path-specific refusal", reopened != nil, err)
+	if err != nil {
+		t.Fatalf("one unfinished create stopped the volume: %v", err)
+	}
+	if pending, err := reopened.InspectPreparedCreates(); err != nil || len(pending) != 0 {
+		t.Fatalf("restart kept the reservation: (%+v, %v)", pending, err)
 	}
 }

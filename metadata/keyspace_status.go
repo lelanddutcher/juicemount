@@ -29,8 +29,8 @@ import (
 // the harness this project has been burned by: a plausible number produced from
 // no measurement. So the discriminator is our OWN writes.
 //
-// juicemount:metadata replays events for writes THIS client made — the publisher
-// carries no origin field, so we receive our own mutations back. That is
+// juicemount:metadata replays events for writes THIS client made, so we receive
+// our own mutations back (counted, but not applied: applyOwnEcho). That is
 // normally a trap (assuming remote-only cost an xattr-loss regression), but here
 // it is the signal: if we published N mutations and received ZERO events, push
 // is broken. If we published none, the answer is UNKNOWN and this refuses to

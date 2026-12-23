@@ -264,6 +264,7 @@ func TestNFSMountOptsCanonicalAndOverrides(t *testing.T) {
 		"hard,intr,timeo=400,retrans=2",
 		"mutejukebox",
 		"nonegnamecache",
+		"nordirplus",
 		"nolocks,locallocks",
 		"rsize=1048576,wsize=1048576,dsize=1048576",
 		"readahead=2",
@@ -512,6 +513,19 @@ func TestStartAutoEnablesSpoolOnUnfinishedRows(t *testing.T) {
 				_ = rt.Stop(context.Background())
 				t.Fatalf("expected auto-enabled spool, got enabled=%v spool=%v drainer=%v",
 					rt.Config().SpoolEnabled, rt.Spool() != nil, rt.Drainer() != nil)
+			}
+			if tc.name == "unfinished_spool_entries" {
+				// The save has no checksum, so it does not upload. Its bytes are
+				// only here, and a teammate's rename of the file on the volume
+				// must leave it its name.
+				for _, name := range []string{"clip.mov", "renamed.mov"} {
+					if _, err := rt.Store().InsertFromFeed(metadata.MakeEntry(name, false, 7, time.Now(), 11)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if e := rt.Store().LookupByInode(11); e == nil || e.Path != "clip.mov" {
+					t.Errorf("a save that did not upload lost its name: %+v", e)
+				}
 			}
 			if err := rt.Stop(context.Background()); err != nil {
 				t.Fatalf("Stop failed: %v", err)

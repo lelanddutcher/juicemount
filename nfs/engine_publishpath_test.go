@@ -752,7 +752,7 @@ func TestPublishPathDirectInPlaceAndRefusals(t *testing.T) {
 	f.cl.data[other.Inode] = []byte("keep-safe")
 	f.cl.onOpenWrite = func(uint64) (uint64, error) { return other.Inode, nil }
 	f.cl.mu.Unlock()
-	if wf, err := f.drainer.openExistingInPlace(rt, filepath.Join(root, "w/inplace.bin"), a.Inode, nil); err == nil {
+	if wf, err := f.drainer.openExistingInPlace(rt, filepath.Join(root, "w/inplace.bin"), a.Inode, nil, 0, nil); err == nil {
 		_ = wf.Close()
 		t.Fatal("openExistingInPlace succeeded despite inode mismatch")
 	}
@@ -921,6 +921,10 @@ func TestPublishPathDirectStreamerAndStreamFinish(t *testing.T) {
 			total := int64(2<<20) + 12345
 			for _, nfsPath := range []string{"stream_root.mov", "sub/stream_nested.mov"} {
 				payload := patternedPayload(int(total), 11)
+				// A finished upload needs the name in the mirror.
+				if err := f.h.store.Insert(metadata.MakeEntry(nfsPath, false, total, time.Now(), f.h.nextSyntheticInode())); err != nil {
+					t.Fatal(err)
+				}
 				e, err := f.spool.OpenWrite(nfsPath)
 				if err != nil {
 					t.Fatal(err)

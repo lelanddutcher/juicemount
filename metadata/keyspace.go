@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"strconv"
@@ -703,6 +704,9 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	requeue := requeueFunc(co.add)
 	rc.keyspaceRequeue.Store(&requeue)
 	defer rc.keyspaceRequeue.Store(nil)
+	urgent := requeueFunc(co.addNow)
+	rc.keyspaceUrgent.Store(&urgent)
+	defer rc.keyspaceUrgent.Store(nil)
 	if attrCo != nil {
 		attrRequeue := requeueFunc(attrCo.add)
 		rc.attrRequeue.Store(&attrRequeue)
@@ -1037,6 +1041,11 @@ type inodeCoalescer struct {
 	batchStart time.Time
 	timer      *time.Timer
 	stopped    bool
+	// A request waits for one of the folders: flush at this time, whatever
+	// else is added. asked keeps a folder from being read again for the next
+	// request at once.
+	due   time.Time
+	asked map[uint64]time.Time
 
 	// tuningFn and apply turn this into another feed's coalescer (the file
 	// attribute push, keyspace_attr.go). Nil means the directory feed:
@@ -1088,11 +1097,51 @@ func (c *inodeCoalescer) add(inode uint64) {
 	if remaining < delay {
 		delay = remaining
 	}
+	if left := time.Until(c.due); !c.due.IsZero() && left < delay {
+		delay = left
+	}
+	c.armLocked(delay)
+}
+
+func (c *inodeCoalescer) armLocked(delay time.Duration) {
 	if c.timer == nil {
 		c.timer = time.AfterFunc(delay, c.flush)
 	} else {
 		c.timer.Reset(delay)
 	}
+}
+
+const (
+	urgentDelay  = 10 * time.Millisecond // collects what one request asks for
+	urgentRepeat = time.Second
+)
+
+// addNow is add for a folder a request waits for: it is read without the
+// debounce, at most once per urgentRepeat.
+func (c *inodeCoalescer) addNow(inode uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	if c.stopped || now.Sub(c.asked[inode]) < urgentRepeat {
+		return
+	}
+	for i, at := range c.asked {
+		if now.Sub(at) >= urgentRepeat {
+			delete(c.asked, i)
+		}
+	}
+	if c.asked == nil {
+		c.asked = make(map[uint64]time.Time)
+	}
+	c.asked[inode] = now
+	if len(c.dirty) == 0 {
+		c.batchStart = now
+	}
+	c.dirty[inode] = struct{}{}
+	if c.due.IsZero() {
+		c.due = now.Add(urgentDelay)
+	}
+	c.armLocked(time.Until(c.due))
 }
 
 // flush swaps out the dirty set and reconciles each unique inode (or promotes
@@ -1111,7 +1160,7 @@ func (c *inodeCoalescer) flush() {
 	}
 	batch := c.dirty
 	c.dirty = make(map[uint64]struct{})
-	c.batchStart = time.Time{}
+	c.batchStart, c.due = time.Time{}, time.Time{}
 	tuning := c.tuning()
 	c.mu.Unlock()
 
@@ -1135,6 +1184,9 @@ func (c *inodeCoalescer) flush() {
 		if err := c.rc.keyspaceReconcileDirWithBackend(inode, c.backendGeneration); err != nil {
 			jmlog.Warn("metadata keyspace push: reconcileDir failed",
 				"inode", inode, "error", err.Error())
+			if errors.Is(err, ErrBackendUnqualified) {
+				c.rc.deferOwnedDir(inode) // nothing else asks for this folder again
+			}
 		}
 	}
 }
@@ -1374,6 +1426,41 @@ func (rc *RedisClient) reconcileDir(dirInode uint64) error {
 }
 
 func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) error {
+	for try := 0; try < folderReadTries; try++ {
+		if err := rc.reconcileDirOnce(dirInode, generation, true); !errors.Is(err, errFolderChanged) {
+			return err
+		}
+	}
+	return rc.reconcileDirOnce(dirInode, generation, false)
+}
+
+// errFolderChanged: an event or a local operation changed the folder's rows
+// while its listing was on the way from Redis. The listing can be the older of
+// the two; publishing it would undo a rename that has just been shown. Another
+// folder's publication in between is reported the same way.
+var errFolderChanged = errors.New("the folder changed while it was read")
+
+const folderReadTries = 3
+
+type rowState struct {
+	inode       uint64
+	incarnation string
+	revision    int64
+}
+
+// folderState identifies the rows of folder dir.
+func (rc *RedisClient) folderState(dir string) map[string]rowState {
+	kids, _ := rc.store.listChildrenRAM(dir) // asked inside a transaction too
+	out := make(map[string]rowState, len(kids))
+	for _, e := range kids {
+		out[e.Name] = rowState{e.Inode, e.Version.Incarnation, e.Version.Revision}
+	}
+	return out
+}
+
+// reconcileDirOnce reads the folder once. With strict it returns
+// errFolderChanged instead of publishing a listing the mirror has outrun.
+func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool) error {
 	// The parent lookup below is part of the Redis observation's authority: a
 	// SCAN that replaces that row must invalidate this whole reconcile too.
 	token := rc.scanToken()
@@ -1438,12 +1525,34 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		noteScanFilteredSkip("reconcileDir", parentPath, 1)
 		return nil
 	}
+	// A folder rename is moving this folder's rows: read it after that, or
+	// every row that has not moved yet is written a second time.
+	if rc.folderMoves.busy(storeParent) {
+		rc.deferOwnedDir(dirInode)
+		return nil
+	}
+
+	var still []func() bool
+	var before map[string]rowState
+	if strict {
+		before = rc.folderState(storeParent)
+		still = append(still, func() bool { return maps.Equal(before, rc.folderState(storeParent)) })
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// The rows' versions before the read (Entry.overtaken).
+	rows, err := rc.store.ListChildren(storeParent)
+	if err != nil {
+		return err
+	}
+	from := make(map[string]MirrorToken, len(rows))
+	for _, e := range rows {
+		from[e.Path] = e.Version
+	}
+
 	var raw map[string]string
-	var err error
 	if rc.testReadDirRaw != nil {
 		raw, err = rc.testReadDirRaw(dirInode)
 	} else {
@@ -1536,12 +1645,50 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		}
 	}
 
+	// An inode that a save of this client holds goes to that save, and one that
+	// another link of the file holds stays there. This name gets a temporary
+	// one (saved_names.go).
+	named := make(map[uint64]bool)
+	links := make(map[string]uint64) // the names here of files with several
+	for _, c := range children {
+		if !c.isDir && decodeInodeNlink(attrByInode[c.inode]) > 1 {
+			links[c.childPath] = c.inode
+		}
+	}
+	for i, c := range children {
+		linked := links[c.childPath] != 0
+		second := linked && named[c.inode]
+		if at := rc.store.linkHolder(c.inode, c.childPath); linked && at != nil {
+			// A name that left this folder does not keep it.
+			second = second || path.Dir(c.childPath) != path.Dir(at.Path) || links[at.Path] == c.inode
+		}
+		if linked && !second {
+			named[c.inode] = true
+		}
+		if !c.isDir && (second || rc.store.saveHolds(c.inode, c.childPath)) {
+			children[i].inode = rc.store.temporaryInodeOf(&Entry{Path: c.childPath, Inode: c.inode})
+			if attr, ok := attrByInode[c.inode]; ok {
+				attrByInode[children[i].inode] = attr
+			}
+		}
+	}
 	toUpsert, newDirs = buildReconcileChildEntries(children, attrByInode, rc.store.LookupByPath)
 	for _, e := range toUpsert {
 		// The Mac's own bytes keep their true mtime here too (#100 review b
 		// M1: a folder read can publish the Mac's own save first).
 		if !e.IsDir && e.span != nil {
 			e.span.own = rc.store.ownBytes(e.Inode, e.Size, e.Mtime)
+			e.span.from, e.span.fenced = from[e.Path], true
+		}
+	}
+	// Whatever happens below, a folder whose own row this read moves takes the
+	// rows below it along: no later read would find that they stayed behind.
+	folders := rc.traceFormerNames(toUpsert, attrByInode, links)
+	defer rc.followMovedFolders(folders)
+	if len(folders) > 0 && (!strict || still[0]()) {
+		rc.announceMovedFolders(folders, &token)
+		if strict {
+			before = rc.folderState(storeParent)
 		}
 	}
 	for _, c := range children {
@@ -1559,15 +1706,39 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		noteScanFilteredSkip("reconcileDir children", parentPath, skippedFiltered)
 	}
 
-	owned, err := rc.applyReconcileUpsertsOwned(toUpsert, &token)
+	owned, err := rc.applyReconcileUpsertsOwned(toUpsert, &token, still...)
+	if errors.Is(err, ErrMirrorConflict) && len(still) > 0 && !still[0]() {
+		return errFolderChanged
+	}
+	if errors.Is(err, ErrMirrorConflict) {
+		// While a save of this Mac is being accepted, the Store takes no change
+		// of a folder it has. The rest of the listing does not wait for that:
+		// it is what a teammate added, renamed or replaced.
+		rest := make([]*Entry, 0, len(toUpsert))
+		var later []string
+		for _, e := range toUpsert {
+			if at := rc.store.LookupByPath(e.Path); e.IsDir && at != nil && at.Inode == e.Inode {
+				later = append(later, e.Path)
+			} else {
+				rest = append(rest, e)
+			}
+		}
+		if len(later) > 0 {
+			owned, err = rc.applyReconcileUpsertsOwned(rest, &token, still...)
+			owned = append(owned, later...)
+		}
+	}
 	if err != nil {
+		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
+			return errFolderChanged
+		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, err) {
 			return nil
 		}
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
 		return err
 	}
-	deferred := len(owned) > 0
+	deferred, folderAgain := rc.readAgain(dirInode, toUpsert, owned)
 
 	// B4' burst-ordering fix: requeue newly-discovered child dirs into the
 	// LIVE push coalescer (wired only while a subscription is up), so a
@@ -1596,6 +1767,9 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 	// storeParent (not parentPath) is the children-index key — see above.
 	ownedSpared, err := rc.scopedPruneOwned(storeParent, freshNames, &token)
 	if err != nil {
+		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
+			return errFolderChanged
+		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, err) {
 			return nil
 		}
@@ -1608,13 +1782,15 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		// refreshed below, and the folder is read again after the owner has
 		// published (owned_deferral.go). The failure path would mark push
 		// DEGRADED and record baseline debt (review H1 of #100).
-		rc.deferOwnedDir(dirInode)
+		rc.deferOwnedDirAgain(dirInode)
 		first := ""
 		if len(owned) > 0 {
 			first = owned[0]
 		}
 		jmlog.Info("metadata keyspace push: reconcileDir deferred children owned by a local mutation",
 			"parent", parentPath, "owned", len(owned), "prune_spared", ownedSpared, "first", first)
+	} else {
+		rc.ownedDeferrals.clearAgain(dirInode)
 	}
 
 	// The directory-key notification itself is authoritative evidence that this
@@ -1630,6 +1806,9 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		rc.publicationGeneration++
 	} else {
 		rc.lifecycleMu.Unlock()
+		if strict && rc.onlyPublicationMoved(token) {
+			return errFolderChanged
+		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, errScanPublicationInvalidated) {
 			return nil
 		}
@@ -1638,6 +1817,9 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 	}
 	rc.lifecycleMu.Unlock()
 	rc.ownedDeferrals.clearRace(dirInode)
+	if !folderAgain {
+		rc.ownedDeferrals.clearOvertaken(dirInode)
+	}
 	rc.offerCacheCandidates(toUpsert, token)
 
 	jmlog.Info("metadata keyspace push: reconcileDir",
@@ -1658,12 +1840,17 @@ func (rc *RedisClient) applyReconcileUpsertsWithToken(entries []*Entry, token *s
 // applyReconcileUpsertsOwned also returns the paths the Store skipped because
 // a foreground mutation owned them (metadata/foreground_owner.go); the caller
 // schedules a retry for them.
-func (rc *RedisClient) applyReconcileUpsertsOwned(entries []*Entry, token *scanBaselineToken) (owned []string, err error) {
+// still reports that the folder the entries describe has not changed since it
+// was read.
+func (rc *RedisClient) applyReconcileUpsertsOwned(entries []*Entry, token *scanBaselineToken, still ...func() bool) (owned []string, err error) {
 	epoch, err := rc.store.CaptureStoreEpoch()
 	if err != nil {
 		return nil, err
 	}
 	token.store = epoch
+	if len(still) > 0 && !still[0]() {
+		return nil, ErrMirrorConflict
+	}
 	for start := 0; start < len(entries); start += 500 {
 		end := start + 500
 		if end > len(entries) {
@@ -1674,9 +1861,9 @@ func (rc *RedisClient) applyReconcileUpsertsOwned(entries []*Entry, token *scanB
 			// Use the same transaction-level accepted-publication guard as a
 			// full SCAN. Preserve the keyspace byte-cache callback, but admit
 			// it only for entries this guarded transaction will publish.
-			next, skipped, err := rc.store.ReconcileUpsertBatchOwned(chunk, token.store)
+			next, skipped, err := rc.store.ReconcileUpsertBatchOwned(chunk, token.store, still...)
 			if err == nil {
-				token.store = next
+				token.store, still = next, nil // the folder has changed: by this chunk
 				owned = append(owned, skipped...)
 			}
 			return err
@@ -1897,6 +2084,12 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 			return ownedSpared, nil
 		}
 		candidates = verified
+	}
+
+	candidates, elsewhere := rc.movedElsewhere(parentPath, candidates, candidateEntries, subtrees)
+	ownedSpared = ownedSpared || elsewhere // this folder is read again after the other one
+	if len(candidates) == 0 {
+		return ownedSpared, nil
 	}
 
 	// Expand directory candidates to their full subtrees. Neither Delete nor

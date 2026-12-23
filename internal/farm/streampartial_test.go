@@ -20,6 +20,7 @@ func TestExcludeReasonSkipsStreamedPartials(t *testing.T) {
 	cases := []string{
 		"/vol/DCIM/A001/.juicemount-streaming-42-clip.mov",
 		"/vol/.juicemount-streaming-1-a.mov",
+		"/vol/DCIM/A001/._.juicemount-streaming-drain-0123456789abcdef-7-1-1-clip.mov",
 		filepath.Join("relative", "dir", ".juicemount-streaming-7-BIG.MOV"),
 	}
 	for _, p := range cases {
