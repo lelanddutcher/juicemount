@@ -13,7 +13,8 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
-func TestH4RecoveryRefusesLegacyDrainingBeforeReset(t *testing.T) {
+// One row that SQLite refuses to change to ready is held; the volume starts.
+func TestH4RecoveryHoldsDrainingRowWhoseResetFails(t *testing.T) {
 	spool, root, db := newSpoolStoreForRecovery(t)
 	t.Cleanup(spool.Stop)
 	bytes := []byte("filmmaker footage still on this Mac")
@@ -28,41 +29,22 @@ func TestH4RecoveryRefusesLegacyDrainingBeforeReset(t *testing.T) {
 	if claimed, err := spool.Meta().MarkDraining(id); err != nil || !claimed {
 		t.Fatalf("mark draining = (%v, %v)", claimed, err)
 	}
-	before, err := spool.Meta().Get(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spool.used.Store(17)
-	// This trigger distinguishes an attempted reset from the required early
-	// custody refusal. The trigger must remain unreachable in this test.
 	if _, err := db.Exec(`CREATE TRIGGER h4_recovery_reset_fault BEFORE UPDATE ON spool_entries
 		WHEN OLD.drain_state = 'draining' AND NEW.drain_state = 'ready'
 		BEGIN SELECT RAISE(ABORT, 'h4 injected reset failure'); END`); err != nil {
 		t.Fatal(err)
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		report, err := spool.RecoverOnBoot(context.Background())
-		var pending *metadata.PendingDrainCompletion
-		if !errors.As(err, &pending) || pending == nil {
-			t.Fatalf("attempt %d recovery error = %v, want PendingDrainCompletion", attempt, err)
+		if report, err := spool.RecoverOnBoot(context.Background()); err != nil {
+			t.Fatalf("attempt %d recovery = (%+v, %v)", attempt, report, err)
 		}
-		want := metadata.DrainCompletionHold{SpoolID: id, NFSPath: "/clip.mov", SpoolFile: file, Size: int64(len(bytes))}
-		if len(pending.Rows) != 1 || pending.Rows[0] != want {
-			t.Fatalf("attempt %d pending rows = %+v, want exactly %+v", attempt, pending.Rows, want)
-		}
-		if report != (RecoveryReport{}) {
-			t.Fatalf("attempt %d partial recovery report = %+v", attempt, report)
-		}
-		row, err := spool.Meta().Get(id)
-		if err != nil || !reflect.DeepEqual(row, before) {
-			t.Fatalf("attempt %d changed draining row = (%+v, %v), want %+v", attempt, row, err, before)
-		}
+		requireHeld(t, spool.Meta(), id)
 		got, err := os.ReadFile(file)
 		if err != nil || !slices.Equal(got, bytes) {
 			t.Fatalf("attempt %d changed spool bytes = (%q, %v)", attempt, got, err)
 		}
-		if used, _ := spool.Capacity(); used != 17 {
-			t.Fatalf("attempt %d changed capacity = %d, want 17", attempt, used)
+		if used, _ := spool.Capacity(); used != 0 {
+			t.Fatalf("attempt %d capacity = %d, want 0", attempt, used)
 		}
 	}
 }
@@ -87,8 +69,6 @@ func TestH4DrainingResetSQLFailurePreservesSource(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'h4 injected reset failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	// Boot recovery refuses legacy draining rows before attempting a reset.
-	// Exercise the SQL transition directly to retain its failure coverage.
 	if err := spool.Meta().ResetToReady(id); err == nil || !strings.Contains(err.Error(), "h4 injected reset failure") {
 		t.Fatalf("reset error = %v, want injected reset failure", err)
 	}
@@ -180,13 +160,10 @@ func TestH4RecoveryPreservesWritingFileOnHashReadError(t *testing.T) {
 	spool.hashFileOnRecovery = func(string) ([]byte, int64, error) {
 		return nil, 0, errors.New("injected spool read failure")
 	}
-	if _, err := spool.RecoverOnBoot(context.Background()); err == nil || !strings.Contains(err.Error(), "injected spool read failure") {
-		t.Fatalf("recovery error = %v, want read failure", err)
+	if _, err := spool.RecoverOnBoot(context.Background()); err != nil {
+		t.Fatalf("one unreadable save stopped the volume: %v", err)
 	}
-	row, err := spool.Meta().Get(id)
-	if err != nil || row.DrainState != metadata.DrainWriting {
-		t.Fatalf("row after hash error = (%+v, %v), want writing", row, err)
-	}
+	requireHeld(t, spool.Meta(), id)
 	got, err := os.ReadFile(file)
 	if err != nil || string(got) != string(bytes) {
 		t.Fatalf("spool bytes after hash error = (%q, %v)", got, err)

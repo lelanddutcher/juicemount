@@ -86,9 +86,12 @@ func TestSpoolBindingCanceledReplacementPreserved(t *testing.T) {
 	if got := s.LookupByPath(row.NFSPath); got.Size != 64 {
 		t.Fatalf("replacement clobbered: %+v", got)
 	}
-	var pending *PendingSpoolPublication
-	if err := s.CheckSpoolRecovery(); !errors.As(err, &pending) || len(pending.Paths) != 1 || pending.Paths[0] != row.NFSPath {
-		t.Fatalf("lost marker: %v", err)
+	var marker string
+	if err := s.CheckSpoolRecovery(); err != nil {
+		t.Fatalf("a record without a row refused the volume: %v", err)
+	}
+	if err := s.DB().QueryRow(`SELECT publish_path FROM spool_bindings WHERE phase='publishing'`).Scan(&marker); err != nil || marker != row.NFSPath {
+		t.Fatalf("lost marker: %q %v", marker, err)
 	}
 }
 
@@ -209,19 +212,16 @@ func TestSpoolBindingRestartRefusalAndTransientRetry(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// A closed database error must not be classified as proven ambiguity.
-	var pending *PendingSpoolPublication
-	if err := s.CheckSpoolRecovery(); err == nil || errors.As(err, &pending) {
-		t.Fatalf("query error misclassified: %v", err)
+	// An unreadable database is a fault of the whole volume.
+	if err := s.CheckSpoolRecovery(); err == nil {
+		t.Fatal("a closed database passed the recovery check")
 	}
 	s, err = Open(filename)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err := s.CheckSpoolRecovery(); !errors.As(err, &pending) || len(pending.Paths) != 1 {
-		t.Fatalf("restart accepted pending publication: %v", err)
-	}
+	requireSetAside(t, s, row.ID)
 	if _, err := s.CaptureSpool(row); err == nil {
 		t.Fatal("pending publication may auto-retry")
 	}

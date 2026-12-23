@@ -4,11 +4,10 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
-	"fmt"
-	"net/url"
 	"path"
-	"path/filepath"
 	"strings"
+
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 )
 
 const preparedCreateSchema = `
@@ -41,14 +40,25 @@ type PreparedCreate struct {
 	MountGeneration string
 }
 
-type PendingPreparedCreate struct{ Creates []PreparedCreate }
-
-func (e *PendingPreparedCreate) Error() string {
-	if len(e.Creates) == 0 {
-		return "prepared create requires reconciliation"
+func retirePreparedCreates(db *sql.DB) error {
+	rows, err := db.Query(`SELECT op_id,path FROM prepared_creates`)
+	if err != nil {
+		return err
 	}
-	return fmt.Sprintf("prepared create requires reconciliation for %d operation(s), first %s at %q",
-		len(e.Creates), e.Creates[0].OpID, e.Creates[0].Path)
+	defer rows.Close()
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return err
+		}
+		jmlog.Warn("a file was being created when the app stopped; its name is free again", "path", name, "operation", id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_ = rows.Close()
+	_, err = db.Exec(`DELETE FROM prepared_creates`)
+	return err
 }
 
 func validPreparedCreate(c PreparedCreate) bool {
@@ -85,25 +95,6 @@ func inspectPreparedCreates(db *sql.DB) ([]PreparedCreate, error) {
 
 func (s *Store) InspectPreparedCreates() ([]PreparedCreate, error) {
 	return inspectPreparedCreates(s.db)
-}
-
-// InspectPreparedCreatesAt reads pending names without starting a Store. It
-// remains available when Open correctly refuses unresolved CREATE custody.
-func InspectPreparedCreatesAt(dbPath string) ([]PreparedCreate, error) {
-	if dbPath == "" || dbPath == ":memory:" {
-		return nil, ErrMirrorConflict
-	}
-	absPath, err := filepath.Abs(dbPath)
-	if err != nil {
-		return nil, err
-	}
-	dsn := (&url.URL{Scheme: "file", Path: absPath, RawQuery: "mode=ro"}).String()
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	return inspectPreparedCreates(db)
 }
 
 // PrepareCreate commits custody before the caller may issue O_EXCL. The

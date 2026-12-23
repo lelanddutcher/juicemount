@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"unicode/utf8"
 )
 
@@ -247,87 +246,5 @@ func (s *Store) ApplyLegacyDrainEffects(item DrainCommitItem, result DrainCommit
 		return ErrMirrorConflict
 	}
 	fn(result)
-	return nil
-}
-
-// CheckDrainCompletionRecovery runs before any scrub, counter reset or writer
-// admission. Legacy in-flight rows and surviving done sources have no receipt
-// proving that replay/deletion is safe; they also require reconciliation.
-func (s *SpoolStore) CheckDrainCompletionRecovery() error {
-	rows, err := s.db.Query(`SELECT completion_id,spool_id,nfs_path,spool_file,size FROM spool_completion_holds ORDER BY spool_id`)
-	if err != nil {
-		return err
-	}
-	var pending []DrainCompletionHold
-	for rows.Next() {
-		var h DrainCompletionHold
-		if err := rows.Scan(&h.CompletionID, &h.SpoolID, &h.NFSPath, &h.SpoolFile, &h.Size); err != nil {
-			rows.Close()
-			return err
-		}
-		pending = append(pending, h)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	if len(pending) > 0 {
-		return &PendingDrainCompletion{Rows: pending}
-	}
-	rows, err = s.db.Query(`SELECT id,nfs_path,spool_file,size,drain_state FROM spool_entries WHERE drain_state IN ('draining','done')`)
-	if err != nil {
-		return err
-	}
-	type legacy struct {
-		h     DrainCompletionHold
-		state string
-	}
-	var old []legacy
-	for rows.Next() {
-		var x legacy
-		if err := rows.Scan(&x.h.SpoolID, &x.h.NFSPath, &x.h.SpoolFile, &x.h.Size, &x.state); err != nil {
-			rows.Close()
-			return err
-		}
-		old = append(old, x)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, x := range old {
-		if x.state == string(DrainDraining) {
-			pending = append(pending, x.h)
-			continue
-		}
-		// Replacement completion has its own canonical journal and recovery
-		// phases. It deliberately retains a DONE source until exact cleanup;
-		// the legacy missing-receipt rule must not reinterpret that custody.
-		row, err := s.Get(x.h.SpoolID)
-		if err != nil {
-			return err
-		}
-		publication, err := s.ReplacementPublication(row)
-		if err != nil {
-			return err
-		}
-		if publication != nil {
-			switch publication.Phase {
-			case ReplacementPublicationSettled, ReplacementPublicationCleaning, ReplacementPublicationCleaned:
-				continue
-			}
-		}
-		_, err = os.Lstat(x.h.SpoolFile)
-		if err == nil {
-			pending = append(pending, x.h)
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("inspect retained completion source: %w", err)
-		}
-	}
-	if len(pending) > 0 {
-		return &PendingDrainCompletion{Rows: pending}
-	}
 	return nil
 }

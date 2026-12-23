@@ -100,60 +100,28 @@ func TestUploadKeepsTheSidecarOfItsName(t *testing.T) {
 	}
 }
 
-// The file goes from the volume while the last step of its upload runs. JuiceFS
-// answers a chmod of a deleted file with EPERM.
-func TestUploadIsSentAgainWhenItsFileIsGone(t *testing.T) {
-	jfs, spool, drainer, root := newSpoolWiredHandlerNoDrain(t)
-	if err := jfs.MkdirAll("d", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	const name = "d/._clip.mov"
-	body := patternedPayload(4096, 3)
-	effects, failed := drainer.onDrainEffects, false
-	drainer.SetOnDrainEffects(func(i metadata.DrainCommitItem, r metadata.DrainCommitResult, f *os.File, b []byte) error {
-		if !failed {
-			failed = true
-			if err := os.Remove(filepath.Join(root, name)); err != nil {
-				t.Error(err)
-			}
-			return &os.PathError{Op: "chmod", Path: f.Name(), Err: syscall.EPERM}
-		}
-		return effects(i, r, f, b)
-	})
-	simulateNFSCreateThenWrite(t, jfs, name, body, 4096)
-	spool.sweepOnce(0)
-	drainAllForTest(t, drainer)
-	if !failed {
-		t.Fatal("precondition: the last step did not run")
-	}
-	if held := heldNames(jfs.handler); len(held) != 0 {
-		t.Fatalf("names still held: %q", held)
-	}
-	if _, ok := jfs.StatCacheOnly(name); !ok {
-		t.Fatal("LOOKUP does not find the file")
-	}
-	if infos, err := jfs.ReadDir("d"); err != nil || len(infos) != 1 {
-		t.Fatalf("listing: %v, %v", infos, err)
-	}
-	deliverAll(t, jfs, spool, drainer)
-	requireVolume(t, root, name, body)
-	if used, _ := spool.Capacity(); used != 0 {
-		t.Fatalf("%d bytes still counted", used)
-	}
-}
-
 // The last step fails, but the volume has the file: the upload is complete.
 func TestUploadIsCompleteWhenTheVolumeHasTheFile(t *testing.T) {
 	jfs, spool, drainer, root := newSpoolWiredHandlerNoDrain(t)
 	body := patternedPayload(4096, 4)
-	drainer.SetOnDrainEffects(func(_ metadata.DrainCommitItem, _ metadata.DrainCommitResult, f *os.File, _ []byte) error {
-		return &os.PathError{Op: "chmod", Path: f.Name(), Err: syscall.EPERM}
+	effects, failed := drainer.onDrainEffects, false
+	drainer.SetOnDrainEffects(func(i metadata.DrainCommitItem, r metadata.DrainCommitResult, f *os.File, b []byte) error {
+		if !failed {
+			failed = true
+			return &os.PathError{Op: "chmod", Path: f.Name(), Err: syscall.EPERM}
+		}
+		return effects(i, r, f, b)
 	})
 	simulateNFSCreateThenWrite(t, jfs, "a.mov", body, 4096)
 	deliverAll(t, jfs, spool, drainer)
+	untilTrue(t, "the last step again", func() bool {
+		drainAllForTest(t, drainer)
+		used, _ := spool.Capacity()
+		return used == 0
+	})
 	requireVolume(t, root, "a.mov", body)
-	if used, _ := spool.Capacity(); used != 0 || len(heldNames(jfs.handler)) != 0 {
-		t.Fatalf("%d bytes counted, held %q", used, heldNames(jfs.handler))
+	if held := heldNames(jfs.handler); !failed || len(held) != 0 {
+		t.Fatalf("failed=%v, held %q", failed, held)
 	}
 }
 

@@ -320,21 +320,30 @@ func TestOnlineMutationCrashReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cmd.Wait()
-	_, err = Open(file)
-	var pending *PendingOnlineMutation
-	if !errors.As(err, &pending) || len(pending.Mutations) != 1 {
-		t.Fatalf("post-SIGKILL Open=%v, pending=%+v", err, pending)
+	reopened, err := Open(file)
+	if err != nil {
+		t.Fatalf("one interrupted write refused the store: %v", err)
 	}
-	if got := pending.Mutations[0].OpID + ":" + pending.Mutations[0].Path; got != committed {
+	defer reopened.Close()
+	inspected, err := reopened.InspectOnlineMutations()
+	if err != nil || len(inspected) != 1 {
+		t.Fatalf("journal after SIGKILL=%+v, err=%v", inspected, err)
+	}
+	if got := inspected[0].OpID + ":" + inspected[0].Path; got != committed {
 		t.Fatalf("reopened intent %q, child committed %q", got, committed)
 	}
-	inspected, err := InspectOnlineMutationsAt(file)
-	if err != nil || len(inspected) != 1 || inspected[0] != pending.Mutations[0] {
-		t.Fatalf("offline inspection=%+v, err=%v", inspected, err)
+	if offline, err := InspectOnlineMutationsAt(file); err != nil || len(offline) != 1 || offline[0] != inspected[0] {
+		t.Fatalf("offline inspection=%+v, err=%v", offline, err)
+	}
+	if settled, err := reopened.SettleOnlineMutations(inspected[0].Path, nil); err != nil || !settled {
+		t.Fatalf("settle: %v %v", settled, err)
+	}
+	if err := reopened.CheckOnlineMutationRecovery(); err != nil {
+		t.Fatalf("settled journal still pending: %v", err)
 	}
 }
 
-func TestOnlineMutationMalformedAndQueryErrorRefuse(t *testing.T) {
+func TestOnlineMutationMalformedRowStaysWithItsFile(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "mirror.db")
 	s, err := Open(file)
 	if err != nil {
@@ -348,10 +357,20 @@ func TestOnlineMutationMalformedAndQueryErrorRefuse(t *testing.T) {
 		t.Fatal("malformed row accepted")
 	}
 	_ = s.Close()
-	if reopened, err := Open(file); err == nil {
-		_ = reopened.Close()
-		t.Fatal("Open accepted malformed row")
+	reopened, err := Open(file)
+	if err != nil {
+		t.Fatalf("one malformed row refused the volume: %v", err)
 	}
+	if names, err := reopened.UnsettledOnlineWrites(); err != nil || len(names) != 1 || names[0] != "reel.mov" {
+		t.Fatalf("unsettled = (%v, %v)", names, err)
+	}
+	if settled, err := reopened.SettleOnlineMutations("reel.mov", nil); err != nil || !settled {
+		t.Fatalf("settle malformed row = (%v, %v)", settled, err)
+	}
+	if err := reopened.CheckOnlineMutationRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	_ = reopened.Close()
 	s, err = Open(filepath.Join(t.TempDir(), "other.db"))
 	if err != nil {
 		t.Fatal(err)

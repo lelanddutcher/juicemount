@@ -280,33 +280,22 @@ func TestReplacementSettlementCaptureAllowsExactSyntheticLeaf(t *testing.T) {
 	}
 }
 
-func TestReplacementSettlementRecoveryGuardRequiresCanonicalJournal(t *testing.T) {
+func TestReplacementSettlementReceiptIsNotAHeldCompletion(t *testing.T) {
 	f, row, committed, gate, captured, proof, graph := committedSettlementFixture(t)
-	settled, err := gate.SettleSpoolReplacement(committed, captured, proof, proof, graph, func() error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.spool.CheckDrainCompletionRecovery(); err != nil {
-		t.Fatalf("settled receipt held as legacy: %v", err)
-	}
-	if _, err := f.store.DB().Exec(`UPDATE spool_replacement_publications SET payload='{}' WHERE spool_id=?`, row.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.spool.CheckDrainCompletionRecovery(); err == nil {
-		t.Fatal("corrupt journal bypassed recovery guard")
-	}
-	raw, err := encodeReplacementPublication(*settled)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`UPDATE spool_replacement_publications SET payload=? WHERE spool_id=?`, raw, row.ID); err != nil {
+	if _, err := gate.SettleSpoolReplacement(committed, captured, proof, proof, graph, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.store.DB().Exec(`INSERT INTO spool_completion_holds(completion_id,spool_id,nfs_path,spool_file,size) VALUES('retained-hold',?,?,?,?)`, row.ID, row.NFSPath, row.SpoolFile, row.Size); err != nil {
 		t.Fatal(err)
 	}
-	var pending *PendingDrainCompletion
-	if err := f.spool.CheckDrainCompletionRecovery(); !errors.As(err, &pending) {
-		t.Fatalf("replacement bypassed explicit hold: %v", err)
+	if err := f.spool.SetAsideFaults(); err != nil {
+		t.Fatal(err)
+	}
+	// The replacement journal owns this file's clean-up, not the drainer.
+	if held, err := f.spool.HeldCompletions(); err != nil || len(held) != 0 {
+		t.Fatalf("replacement receipt entered the ordinary completion retry: %v %v", held, err)
+	}
+	if got, err := f.spool.Get(row.ID); err != nil || got.DrainState != DrainDone {
+		t.Fatalf("settled row changed: %+v %v", got, err)
 	}
 }

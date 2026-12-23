@@ -183,7 +183,7 @@ func testSpoolRecoverOnBootDispositions(t *testing.T, uncertain bool) {
 	if err := os.Remove(eMissing.SpoolFilePath()); err != nil {
 		t.Fatalf("remove missing file: %v", err)
 	}
-	// (5) empty orphan file with no SQL row (requires explicit resolution)
+	// (5) empty orphan file with no SQL row (left in place and listed)
 	orphan := filepath.Join(root, SpoolFilesSubdir, "orphan-file")
 	if err := os.WriteFile(orphan, nil, 0o600); err != nil {
 		t.Fatalf("write orphan: %v", err)
@@ -195,58 +195,21 @@ func testSpoolRecoverOnBootDispositions(t *testing.T, uncertain bool) {
 	if err != nil {
 		t.Fatalf("s2: %v", err)
 	}
-	if uncertain {
-		rep, err := s2.RecoverOnBoot(context.Background())
-		var pending *metadata.PendingDrainCompletion
-		if !errors.As(err, &pending) || rep != (RecoveryReport{}) {
-			t.Fatalf("uncertain recovery=(%+v,%v)", rep, err)
-		}
-		for _, item := range []struct {
-			entry *SpoolEntry
-			state metadata.DrainState
-			body  string
-		}{
-			{eReady, metadata.DrainReady, "ready-data!!"}, {eDrain, metadata.DrainDraining, "draining-data"}, {eWriting, metadata.DrainWriting, "partial"},
-		} {
-			row, err := meta.Get(item.entry.ID())
-			if err != nil || row.DrainState != item.state {
-				t.Errorf("row changed: %+v err=%v", row, err)
-			}
-			got, err := os.ReadFile(item.entry.SpoolFilePath())
-			if err != nil || string(got) != item.body {
-				t.Errorf("source changed: %q err=%v", got, err)
-			}
-		}
-		if row, err := meta.Get(eMissing.ID()); err != nil || row.DrainState != metadata.DrainReady {
-			t.Errorf("missing row mutated: %+v err=%v", row, err)
-		}
-		if _, err := os.Lstat(orphan); err != nil {
-			t.Errorf("orphan changed: %v", err)
-		}
-		if used, _ := s2.Capacity(); used != 0 {
-			t.Errorf("capacity changed=%d", used)
-		}
-		return
-	}
-	if rep, err := s2.RecoverOnBoot(context.Background()); !errors.Is(err, ErrSpoolOrphanBytes) || rep != (RecoveryReport{}) {
-		t.Fatalf("RecoverOnBoot with empty orphan = (%+v, %v), want refusal", rep, err)
-	}
-	if _, err := os.Lstat(orphan); err != nil {
-		t.Fatalf("empty orphan removed before disposition: %v", err)
-	}
-	if err := os.Remove(orphan); err != nil {
-		t.Fatalf("resolve orphan: %v", err)
-	}
 	rep, err := s2.RecoverOnBoot(context.Background())
 	if err != nil {
 		t.Fatalf("RecoverOnBoot: %v", err)
 	}
-
-	if rep.ReadyResumed != 2 {
-		t.Errorf("ReadyResumed=%d, want 2", rep.ReadyResumed)
+	requireSetAsideFile(t, s2, orphan, "", false)
+	wantReset, wantReady := 0, 2
+	if uncertain {
+		wantReset, wantReady = 1, 1
 	}
-	if rep.DrainingReset != 0 {
-		t.Errorf("DrainingReset=%d, want 0", rep.DrainingReset)
+
+	if rep.ReadyResumed != wantReady {
+		t.Errorf("ReadyResumed=%d, want %d", rep.ReadyResumed, wantReady)
+	}
+	if rep.DrainingReset != wantReset {
+		t.Errorf("DrainingReset=%d, want %d", rep.DrainingReset, wantReset)
 	}
 	if rep.WritingResumed != 1 || rep.WritingFailedRows != 0 {
 		t.Errorf("WritingResumed=%d WritingFailedRows=%d, want 1 and 0 (non-empty writing partial is preserved)", rep.WritingResumed, rep.WritingFailedRows)

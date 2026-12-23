@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -74,7 +73,7 @@ func TestOnlineMutationIntentPrecedesBackingSyscall(t *testing.T) {
 	}
 }
 
-func TestOnlineMutationSyncFailureRetainsIntent(t *testing.T) {
+func TestOnlineMutationSyncFailureKeepsFileUsable(t *testing.T) {
 	jfs, store, root := newIntegrityHarness(t)
 	t.Cleanup(func() { discardFailedNamespaceForTest(jfs.handler) })
 	seedFile(t, jfs, store, root, "reel.mov", patternedPayload(4096, 187))
@@ -88,13 +87,50 @@ func TestOnlineMutationSyncFailureRetainsIntent(t *testing.T) {
 	if err := f.Truncate(0); !errors.Is(err, failed) {
 		t.Fatalf("truncate = %v, want sync error", err)
 	}
-	requirePathIntent(t, store, "truncate", 4096, 0)
-	if _, err := jfs.Stat("reel.mov"); !errors.Is(err, syscall.EIO) {
-		t.Fatalf("serving after failed sync = %v, want EIO", err)
+	// The client has its error. The file shows what the server has now.
+	if fi, err := jfs.Stat("reel.mov"); err != nil || fi.Size() != int64(len(onDisk(t, root, "reel.mov"))) {
+		t.Fatalf("serving after failed sync = (%v, %v)", fi, err)
+	}
+	requireNoPathIntent(t, store)
+	jfs.handler.testSyncOnlineMutation = nil
+	if err := f.Truncate(2048); err != nil {
+		t.Fatalf("the retry was refused: %v", err)
 	}
 }
 
-func TestOnlineMutationPreSyscallErrorRetainsIntent(t *testing.T) {
+// Another client changed the length of the file: a write that starts from the
+// old length is refused each time, not only once.
+func TestInPlaceWriteRefusesUnexpectedLength(t *testing.T) {
+	jfs, store, root := newIntegrityHarness(t)
+	t.Cleanup(func() { discardFailedNamespaceForTest(jfs.handler) })
+	seedFile(t, jfs, store, root, "reel.mov", patternedPayload(4096, 3))
+	f, err := jfs.OpenFile("reel.mov", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	theirs := patternedPayload(9000, 4)
+	if err := os.WriteFile(filepath.Join(root, "reel.mov"), theirs, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if _, err := f.(io.WriterAt).WriteAt([]byte("late"), 0); err == nil {
+			t.Fatal("a write over a file with an unexpected length was accepted")
+		}
+	}
+	if got := onDisk(t, root, "reel.mov"); !bytes.Equal(got, theirs) {
+		t.Fatal("the other client's bytes changed")
+	}
+}
+
+func requireNoPathIntent(t *testing.T, store *metadata.Store) {
+	t.Helper()
+	if pending, err := store.InspectOnlineMutations(); err != nil || len(pending) != 0 {
+		t.Fatalf("settled mutation left a journal row: %+v, %v", pending, err)
+	}
+}
+
+func TestOnlineMutationPreSyscallErrorSettles(t *testing.T) {
 	jfs, store, root := newIntegrityHarness(t)
 	t.Cleanup(func() { discardFailedNamespaceForTest(jfs.handler) })
 	original := patternedPayload(4096, 189)
@@ -109,7 +145,7 @@ func TestOnlineMutationPreSyscallErrorRetainsIntent(t *testing.T) {
 	if _, err := f.(io.WriterAt).WriteAt([]byte("growth"), 4096); !errors.Is(err, failed) {
 		t.Fatalf("write = %v, want pre-syscall error", err)
 	}
-	requirePathIntent(t, store, "write", 4096, 4102)
+	requireNoPathIntent(t, store)
 	if got := onDisk(t, root, "reel.mov"); !bytes.Equal(got, original) {
 		t.Fatal("backing bytes changed despite pre-syscall error")
 	}
