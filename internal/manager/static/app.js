@@ -3506,7 +3506,7 @@
     if (!f.live) notes.push('The file is not there any more');
     if (f.beside) notes.push('Former saves beside it: ' + f.beside.join(', '));
     if (f.skip) notes.push({ text: historyWhy[f.skip] || 'No history', warn: true });
-    else if (f.live && !f.versions && !folderSkip) notes.push('No history: no save has replaced it yet');
+    else if (f.live && !f.versions && !folderSkip) notes.push('No version yet');
     else if (f.live && !f.versions) notes.push('No history');
     if (f.in_place && !f.skip) notes.push({ text: `Written over in place at ${at(f.saved_at)}: what it had just before that is not kept.`, warn: true });
     const size = document.createElement('span');

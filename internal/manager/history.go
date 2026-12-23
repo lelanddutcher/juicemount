@@ -687,7 +687,7 @@ func (h *historyKeeper) status() historyStatus {
 		return s
 	}
 	s.Status, s.LastAt = "on", st.Good
-	day := func(ms int64) string { return time.UnixMilli(ms).Local().Format("2006-01-02 15:04") }
+	day := func(ms int64) string { return time.UnixMilli(ms).Local().Format("2006-01-02 15:04 MST") }
 	quiet := now.Sub(time.UnixMilli(st.Good))
 	switch {
 	case st.Code == voltrash.CodeTrashOff || st.Code == voltrash.CodeMovedAway:

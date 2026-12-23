@@ -467,6 +467,7 @@ func TestWhatWaitsIsNotForgotten(t *testing.T) {
 	}
 	k.st.Rules.Folders = []uint64{2}
 	k.st.Good = now.UnixMilli()
+	zone := now.Format("MST")
 	good(voltrash.HistoryReport{Waiting: 5, WaitHours: map[string]int{hour(17 * time.Hour): 3, hour(2 * time.Hour): 2}})
 	msg := func() string {
 		var out []string
@@ -477,16 +478,16 @@ func TestWhatWaitsIsNotForgotten(t *testing.T) {
 	}
 	now = now.Add(2 * time.Hour)
 	// Deleted 17 h and 10 min before 18:10 the day before, so at 01:00 the trash lets go.
-	if m := msg(); !strings.Contains(m, "history_late:critical") || !strings.Contains(m, "Until 2026-12-24 01:00 nothing is lost") {
+	if m := msg(); !strings.Contains(m, "history_late:critical") || !strings.Contains(m, "Until 2026-12-24 01:00 "+zone+" nothing is lost") {
 		t.Error(m)
 	}
 	now = now.Add(5 * time.Hour)
-	if m := msg(); !strings.Contains(m, "Since 2026-12-24 01:00 versions can be lost") {
+	if m := msg(); !strings.Contains(m, "Since 2026-12-24 01:00 "+zone+" versions can be lost") {
 		t.Error(m)
 	}
 	// The pass comes 7 hours late. It still finds one of the three.
 	good(voltrash.HistoryReport{Late: 1, WaitHours: map[string]int{hour(9 * time.Hour): 2}})
-	if m := msg(); !strings.Contains(m, "history_missed:warn: The last content of up to 2 files that were deleted between 2026-12-23 01:00 and ") {
+	if m := msg(); !strings.Contains(m, "history_missed:warn: The last content of up to 2 files that were deleted between 2026-12-23 01:00 "+zone+" and ") {
 		t.Error(m)
 	}
 	if n := len(k.st.Notes); n != 1 {
