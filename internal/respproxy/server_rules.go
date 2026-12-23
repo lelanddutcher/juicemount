@@ -14,6 +14,7 @@ package respproxy
 // made the server skip its turn, and no dump was written at all. Only the bg
 // and admin logins may write the record. A refused job logs a warning and
 // asks again later (after a tenth of its interval); its mount goes on.
+// backup_record.go removes a record that is dated in the future.
 //
 // 2. The derivative folders (FILES_ONLY). The farm keeps its files flat, in
 // /.juicemount/derivatives/<asset>/, and replaces and removes them by name.
@@ -26,7 +27,9 @@ package respproxy
 //   - no folder is created inside an <asset> folder, or moved, exchanged,
 //     cloned or restored into the tree;
 //   - an <asset> folder leaves the tree only into the trash, and derivatives
-//     and .juicemount stay where they are: the rule holds only inside.
+//     and .juicemount stay where they are: the rule holds only inside;
+//   - an inode that exists stays a folder, or stays none, on the whole volume:
+//     the checks above ask which inodes are folders.
 //
 // The farm, manager, bg and admin logins are not limited by the second rule.
 
@@ -51,6 +54,9 @@ func (e *LeaseEngine) serverRules(p Principal, u *Unit, f *unitFacts) *Denial {
 		return d
 	}
 	if p.Kind == KindMac {
+		if d := e.keepsKind(u, f); d != nil {
+			return d
+		}
 		return e.derivativeFolders(f)
 	}
 	return nil
@@ -93,10 +99,78 @@ func writesField(name string, args [][]byte, field string) bool {
 	return false
 }
 
+func filesOnly(detail string) *Denial { return &Denial{Reason: ReasonFilesOnly, Detail: detail} }
+
+// keepsKind refuses a unit that turns a folder into something else or something
+// else into a folder: no juicefs operation does. An entry that calls its inode a
+// folder must be right as well, because the proxy learns from it where folders
+// are (learnCommitted). It adds no Redis read: placeUnit needs the same inodes.
+func (e *LeaseEngine) keepsKind(u *Unit, f *unitFacts) *Denial {
+	made := map[uint64]bool{} // the unit writes the inode as a folder
+	for _, w := range u.Project {
+		if w.Key.Shape != ShapeInode || w.Key.Trash {
+			continue
+		}
+		c, n := u.Cmds[w.Cmd], w.Key.Ino
+		folder := false
+		switch c.Info.Name {
+		case "DEL", "UNLINK":
+			continue
+		case "SET", "SETNX":
+			// The type alone, not parseAttr: juicefs 1.4 can write a longer record.
+			folder = len(c.Args) > 2 && len(c.Args[2]) > 1 && c.Args[2][1]>>4 == typeDir
+		default:
+			return filesOnly(c.Info.Name + " " + w.Raw + ": an inode is only written whole")
+		}
+		made[n] = made[n] || folder
+		if _, d := e.sameKind(f, n, folder); d != nil {
+			return d
+		}
+	}
+	for _, op := range f.dentries {
+		if op.del || !op.isDir {
+			continue
+		}
+		exists, d := e.sameKind(f, op.ino, true)
+		if d == nil && !exists && !made[op.ino] {
+			d = filesOnly("entry " + strconv.Quote(op.name) + " calls inode " + inoStr(op.ino) + " a folder, and it is none")
+		}
+		if d != nil {
+			return d
+		}
+	}
+	return nil
+}
+
+// sameKind refuses to call inode n a folder, or none, when it is the other.
+func (e *LeaseEngine) sameKind(f *unitFacts, n uint64, folder bool) (exists bool, d *Denial) {
+	pl, err := e.placement(f, n)
+	if err != nil {
+		if !folder {
+			return false, nil // placeUnit judges it: no folder comes from this
+		}
+		return false, filesOnly("cannot read inode " + inoStr(n) + ": " + err.Error())
+	}
+	if !pl.exists || pl.isDir == folder {
+		return pl.exists, nil
+	}
+	// The proxy can remember a number from before the volume was loaded anew
+	// from a backup. A refusal needs what Redis holds now.
+	at, found, err := e.anc.getAttr(n)
+	if err == nil && !found {
+		f.placements[n] = placement{}
+		return false, nil
+	}
+	if err == nil && (at.typ == typeDir) == folder {
+		return true, nil
+	}
+	return true, filesOnly("inode " + inoStr(n) + " would change between a folder and a file")
+}
+
 // derivativeFolders refuses a unit that puts a folder into the derivative tree
 // or takes one out of it. It adds no Redis read to a unit that writes only files.
 func (e *LeaseEngine) derivativeFolders(f *unitFacts) *Denial {
-	deny := func(detail string) *Denial { return &Denial{Reason: ReasonFilesOnly, Detail: detail} }
+	deny := filesOnly
 	unread := func(n uint64, err error) *Denial {
 		return deny("cannot place folder " + inoStr(n) + ": " + err.Error())
 	}
@@ -160,8 +234,8 @@ func (e *LeaseEngine) derivativeFolders(f *unitFacts) *Denial {
 		}
 	}
 
-	// A folder that no entry names yet (juicefs clone writes the copy first and
-	// its entry last), or a file that turns into a folder.
+	// A new folder that no entry names yet: juicefs clone writes the copy first
+	// and its entry last.
 	for n, at := range f.setAttr {
 		if at.typ != typeDir || placed[n] {
 			continue
@@ -170,7 +244,7 @@ func (e *LeaseEngine) derivativeFolders(f *unitFacts) *Denial {
 		if err != nil {
 			return unread(n, err)
 		}
-		if pl.exists && pl.isDir {
+		if pl.exists { // a folder already (keepsKind)
 			continue
 		}
 		if err := look(); err != nil {
@@ -227,18 +301,18 @@ func (e *LeaseEngine) newDir(op dentryOp, f *unitFacts) (isNew bool, from uint64
 	return false, from, nil
 }
 
-// placement is placementOf for the checks of one unit: a new inode is not in any
-// cache, and they all ask for it.
+// placement is placementOf for the checks of one unit, which all ask for the
+// same inodes: a new inode and a hard-linked file are not in any cache.
 func (e *LeaseEngine) placement(f *unitFacts, n uint64) (placement, error) {
-	if f.absent[n] {
-		return placement{}, nil
+	if pl, ok := f.placements[n]; ok {
+		return pl, nil
 	}
 	pl, err := e.anc.placementOf(n)
-	if err == nil && !pl.exists {
-		if f.absent == nil {
-			f.absent = map[uint64]bool{}
+	if err == nil {
+		if f.placements == nil {
+			f.placements = map[uint64]placement{}
 		}
-		f.absent[n] = true
+		f.placements[n] = pl
 	}
 	return pl, err
 }

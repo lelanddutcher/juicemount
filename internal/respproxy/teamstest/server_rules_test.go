@@ -86,6 +86,15 @@ func TestOnlyTheServerTakesTheBackupTurn(t *testing.T) {
 					t.Errorf("%v: %v, want JMDENY SERVER_ONLY", c, err)
 				}
 			}
+			// Beside a write that the proxy cannot place, which passthrough and
+			// observe only log.
+			if _, err := raw.TxPipelined(ctx, func(p redis.Pipeliner) error {
+				p.HSet(ctx, "x1", "lastBackup", now)
+				p.Do(ctx, "RENAME", "d999999", "d999998")
+				return nil
+			}); err == nil || !strings.Contains(err.Error(), "SERVER_ONLY") {
+				t.Errorf("beside a write that has no place: %v, want SERVER_ONLY", err)
+			}
 			if record() != old {
 				t.Errorf("the record is %q, want %q", record(), old)
 			}
@@ -234,7 +243,7 @@ func derivativeFolders(t *testing.T, mode respproxy.Mode) {
 	must(mkdir(mac, system, "other"))
 
 	// The farm and the server are not limited; what they made, a Mac deletes.
-	for _, m := range []meta.Meta{farm, e.client("bg1"), e.client("admin1")} {
+	for _, m := range []meta.Meta{farm, e.client("mgr1"), e.client("bg1"), e.client("admin1")} {
 		sub, st := mkdir(m, asset, "made")
 		ok("the server's login makes a folder", st)
 		ok("the server's login moves a folder", mv(m, asset, "made", asset, "moved", 0))
@@ -285,6 +294,172 @@ func TestDerivativeRuleFollowsTheTree(t *testing.T) {
 				do(admin.Rmdir(ctx, tree, "101"))
 				do(admin.Rmdir(ctx, system, "derivatives"))
 				do(admin.Rmdir(ctx, meta.RootInode, ".juicemount"))
+			}
+		})
+	}
+}
+
+// TestDerivativeRuleAtDepthOne: in a volume whose projects are the folders of
+// the root, the rule holds as well, and it ends when the tree moves away.
+func TestDerivativeRuleAtDepthOne(t *testing.T) {
+	for _, mode := range allModes {
+		t.Run(string(mode), func(t *testing.T) {
+			e := &env{volume: newVolume(t), mode: mode}
+			e.rdb.HSet(context.Background(), respproxy.ConfigKey, "depth", 1)
+			e.startProxy(nil)
+			ctx := meta.Background()
+			mac, admin := e.client("mac-john"), e.client("admin1")
+			var ino meta.Ino
+			var attr meta.Attr
+			mkdir := func(m meta.Meta, parent meta.Ino, name string, want syscall.Errno) meta.Ino {
+				t.Helper()
+				if st := m.Mkdir(ctx, parent, name, 0o777, 0, 0, &ino, &attr); st != want {
+					t.Errorf("mkdir %s: %v, want %v (%+v)", name, st, want, e.lastRefusal())
+				}
+				return ino
+			}
+			system := mkdir(mac, meta.RootInode, ".juicemount", 0)
+			mkdir(mac, system, "before", 0) // the proxy looks for the tree: none yet
+			tree := mkdir(mac, system, "derivatives", 0)
+			asset := mkdir(mac, tree, "101", 0)
+			mkdir(mac, asset, "sub", syscall.EROFS)
+			if st := admin.Rename(ctx, system, "derivatives", e.lookup(system, "before"), "old", 0, &ino, &attr); st != 0 {
+				t.Fatal(st)
+			}
+			mkdir(mac, asset, "sub", 0) // no derivative folder any more
+			asset = mkdir(mac, mkdir(mac, system, "derivatives", 0), "101", 0)
+			mkdir(mac, asset, "sub", syscall.EROFS)
+		})
+	}
+}
+
+// asKind is a stored inode record with another type and parent.
+func asKind(record string, typ byte, parent meta.Ino) string {
+	b := []byte(record)
+	b[1] = typ<<4 | b[1]&0x0f
+	binary.BigEndian.PutUint64(b[63:71], uint64(parent))
+	return string(b)
+}
+
+// TestAnInodeKeepsItsKind: in every mode a folder stays a folder and a file
+// stays a file, whatever a client writes. The derivative rule builds on it.
+func TestAnInodeKeepsItsKind(t *testing.T) {
+	const file, folder = 1, 2
+	for _, mode := range allModes {
+		t.Run(string(mode), func(t *testing.T) {
+			e := newEnv(t, mode, nil)
+			ctx := meta.Background()
+			mac, farm, raw := e.client("mac-john"), e.client("farm1"), e.rawClient("mac-john")
+			A := e.ino["/Clients/A"]
+			var attr meta.Attr
+			mkdir := func(m meta.Meta, parent meta.Ino, name string) (n meta.Ino) {
+				t.Helper()
+				if st := m.Mkdir(ctx, parent, name, 0o777, 0, 0, &n, &attr); st != 0 {
+					t.Fatalf("mkdir %s: %v (%+v)", name, st, e.lastRefusal())
+				}
+				return n
+			}
+			asset := mkdir(farm, mkdir(farm, mkdir(farm, meta.RootInode, ".juicemount"), "derivatives"), "101")
+			dir, clip := mkdir(mac, A, "dir"), e.ino["/Clients/A/g.txt"]
+			if st := mac.Link(ctx, clip, asset, "poster.jpg", &attr); st != 0 {
+				t.Fatal(st)
+			}
+			get := func(n meta.Ino) string { return e.rdb.Get(ctx, inoKey("i", n)).Val() }
+			dirRec, clipRec := get(dir), get(clip)
+			dirAsFile, clipAsDir := asKind(dirRec, file, asset), asKind(clipRec, folder, A)
+			ent := func(typ byte, n meta.Ino) string { return string([]byte{typ}) + be64(n) }
+			set := func(n meta.Ino, rec string) []any { return []any{"SET", inoKey("i", n), rec} }
+			for _, c := range []struct {
+				what string
+				cmds [][]any
+			}{
+				{"a folder comes in as a file", [][]any{{"HDEL", inoKey("d", A), "dir"}, {"HSET", inoKey("d", asset), "x", ent(file, dir)}, set(dir, dirAsFile)}},
+				{"a folder's record says file", [][]any{set(dir, dirAsFile)}},
+				{"a file with two names gets a third as a folder", [][]any{{"HSET", inoKey("d", A), "third", ent(folder, clip)}, set(clip, clipAsDir)}},
+				{"a file's record says folder", [][]any{set(clip, clipAsDir)}},
+				{"a longer record, as juicefs 1.4 writes it", [][]any{set(clip, clipAsDir+"\x01")}},
+				{"a file's record says folder, then file", [][]any{set(clip, clipAsDir), {"SETNX", inoKey("i", clip), clipRec}}},
+				{"an entry calls a file a folder", [][]any{{"HSET", inoKey("d", A), "third", ent(folder, clip)}}},
+				{"an entry calls a new file a folder", [][]any{{"HSET", inoKey("d", A), "new", ent(folder, 900001)}, set(900001, asKind(clipRec, file, A))}},
+				{"a part of a record", [][]any{{"SETRANGE", inoKey("i", clip), 1, "\x21"}}},
+				{"two records at once", [][]any{{"MSET", inoKey("i", clip), clipAsDir, inoKey("i", dir), dirAsFile}}},
+			} {
+				_, err := raw.TxPipelined(ctx, func(p redis.Pipeliner) error {
+					for _, a := range c.cmds {
+						p.Do(ctx, a...)
+					}
+					return nil
+				})
+				if err == nil || !strings.Contains(err.Error(), "FILES_ONLY") {
+					t.Errorf("%s: %v, want FILES_ONLY", c.what, err)
+				}
+			}
+			if get(dir) != dirRec || get(clip) != clipRec {
+				t.Error("a refused change is in the volume")
+			}
+			// Both as before; the records keep their kind.
+			for n, rec := range map[meta.Ino]string{dir: dirRec, clip: clipRec} {
+				if err := raw.Set(ctx, inoKey("i", n), rec, 0).Err(); err != nil {
+					t.Errorf("a record of the same kind: %v", err)
+				}
+			}
+			if st := mac.Unlink(ctx, asset, "poster.jpg"); st != 0 {
+				t.Errorf("delete the second name: %v (%+v)", st, e.lastRefusal())
+			}
+			// A delete without the trash takes the record away.
+			var tmp meta.Ino
+			if st := mac.Create(ctx, A, "tmp", 0o666, 0, 0, &tmp, &attr); st != 0 {
+				t.Fatal(st)
+			}
+			mac.Close(ctx, tmp)
+			if st := mac.Unlink(ctx, A, "tmp", true); st != 0 || get(tmp) != "" {
+				t.Errorf("delete a file without the trash: %v (%+v)", st, e.lastRefusal())
+			}
+		})
+	}
+}
+
+// TestNumbersOfAReloadedVolume: after a load from a backup, a number can mean
+// something else than the proxy remembers. That is no change of kind.
+func TestNumbersOfAReloadedVolume(t *testing.T) {
+	for _, mode := range allModes {
+		t.Run(string(mode), func(t *testing.T) {
+			e := newEnv(t, mode, nil)
+			ctx := meta.Background()
+			mac, raw := e.client("mac-john"), e.rawClient("mac-john")
+			A := e.ino["/Clients/A"]
+			var dir, file meta.Ino
+			var attr meta.Attr
+			if st := mac.Mkdir(ctx, A, "dir", 0o777, 0, 0, &dir, &attr); st != 0 {
+				t.Fatal(st)
+			}
+			if st := mac.Create(ctx, A, "file", 0o666, 0, 0, &file, &attr); st != 0 {
+				t.Fatal(st)
+			}
+			mac.Close(ctx, file)
+			dirRec, fileRec := e.rdb.Get(ctx, inoKey("i", dir)).Val(), e.rdb.Get(ctx, inoKey("i", file)).Val()
+			// The older volume has neither; both numbers are given out again.
+			e.rdb.Del(ctx, inoKey("i", dir), inoKey("i", file))
+			e.rdb.HDel(ctx, inoKey("d", A), "dir", "file")
+			for _, c := range []struct {
+				name string
+				n    meta.Ino
+				typ  byte
+				rec  string
+			}{{"new file", dir, 1, fileRec}, {"new folder", file, 2, dirRec}} {
+				if _, err := raw.TxPipelined(ctx, func(p redis.Pipeliner) error {
+					p.HSet(ctx, inoKey("d", A), c.name, string([]byte{c.typ})+be64(c.n))
+					p.Set(ctx, inoKey("i", c.n), c.rec, 0)
+					return nil
+				}); err != nil && !strings.Contains(err.Error(), "UNKNOWN_KEY") || !e.exists(A, c.name) && mode != respproxy.ModeEnforce {
+					t.Errorf("%s: %v (%+v)", c.name, err, e.lastRefusal())
+				}
+				if r := e.lastRefusal(); r.Reason == respproxy.ReasonFilesOnly {
+					t.Errorf("%s: %+v", c.name, r)
+				}
+			}
+			if st := mac.SetAttr(ctx, dir, meta.SetAttrMode, 0, &attr); st == syscall.EROFS {
+				t.Errorf("a later write to the new file: %v (%+v)", st, e.lastRefusal())
 			}
 		})
 	}

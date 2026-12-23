@@ -20,7 +20,8 @@ import (
 // The tests in this file run real juicefs mounts through the proxy. Set
 // JM_RESPPROXY_JUICEFS to one or more juicefs programs (comma separated: the
 // bundled version, a stock one). They need /dev/fuse and the right to mount,
-// and touch only folders below the test's own temporary folder.
+// and touch only folders below the test's own temporary folder. CI runs them
+// with the bundled version (the linux job).
 
 func juicefsPrograms(t *testing.T) []string {
 	if os.Getenv("JM_RESPPROXY_JUICEFS") == "" {
@@ -86,15 +87,66 @@ func TestLiveNormalWorkIsNotRefused(t *testing.T) {
 					if err := normalWork(mnt, project, who); err != nil {
 						t.Errorf("%s: %v", who, err)
 					}
-				}
-				for _, d := range e.proxy.Stats.Snapshot().Decisions {
-					if d.Outcome == respproxy.DecDeny {
-						t.Errorf("refused: %+v (last: %+v)", d, e.lastRefusal())
+					if err := copyAndRestore(jfs, mnt, project); err != nil {
+						t.Errorf("%s: %v", who, err)
 					}
 				}
+				e.noRefusals()
 			})
 		}
 	}
+}
+
+func (e *env) noRefusals() {
+	e.t.Helper()
+	for _, d := range e.proxy.Stats.Snapshot().Decisions {
+		if d.Outcome == respproxy.DecDeny {
+			e.t.Errorf("refused: %+v (last: %+v)", d, e.lastRefusal())
+		}
+	}
+}
+
+// copyAndRestore clones a file, replaces a file by a link and back,
+// and (as root, who alone may) takes both kinds out of the trash.
+func copyAndRestore(jfs, mnt, project string) error {
+	p := func(name string) string { return filepath.Join(project, name) }
+	run := func(args ...string) error {
+		if out, err := exec.Command(jfs, args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("juicefs %s: %w: %s", args[0], err, out)
+		}
+		return nil
+	}
+	steps := []func() error{
+		func() error { return os.MkdirAll(p("tree/a/b"), 0o755) },
+		func() error { return os.WriteFile(p("tree/a/b/f"), []byte("f"), 0o644) },
+		func() error { return run("clone", p("tree/a/b/f"), p("f2")) },
+		func() error { return os.Symlink("f2", p("link")) },
+		func() error { return os.Rename(p("link"), p("f2")) },
+		func() error { return os.Remove(p("f2")) },
+		func() error { return os.Mkdir(p("f2"), 0o755) },
+		func() error { return os.Remove(p("tree/a/b/f")) },
+		func() error { return os.Remove(p("tree/a/b")) },
+	}
+	if os.Getuid() == 0 {
+		back := func(suffix, to string) func() error {
+			return func() error {
+				got, err := filepath.Glob(filepath.Join(mnt, ".trash", "*", "*-*-"+suffix))
+				if err != nil || len(got) == 0 {
+					return fmt.Errorf("%s is not in the trash: %v", suffix, err)
+				}
+				return os.Rename(got[len(got)-1], p(to))
+			}
+		}
+		steps = append(steps, back("b", "tree/a/back"), back("f", "tree/a/back/f"),
+			func() error { return os.WriteFile(p("tree/a/back/f"), []byte("again"), 0o644) },
+			func() error { return os.Mkdir(p("tree/a/back/more"), 0o755) })
+	}
+	for i, step := range steps {
+		if err := step(); err != nil {
+			return fmt.Errorf("copy and restore, step %d: %w", i, err)
+		}
+	}
+	return nil
 }
 
 func normalWork(mnt, project, who string) error {
@@ -144,12 +196,16 @@ func normalWork(mnt, project, who string) error {
 
 // TestLiveServerBackupBesideClientJob: the server's mount writes a dump each
 // time although a client's mount runs a backup job too. That job is refused
-// again and again, and the client's mount saves and reads all the time.
+// again and again, and the client's mount saves and reads all the time. The
+// record of the last backup starts with a date a year ahead.
 func TestLiveServerBackupBesideClientJob(t *testing.T) {
 	const dumps, every = 5, 3 * time.Second
 	for _, jfs := range juicefsPrograms(t) {
 		t.Run(filepath.Base(jfs), func(t *testing.T) {
-			e := newEnv(t, respproxy.ModePassthrough, nil)
+			e := &env{volume: newVolume(t), mode: respproxy.ModePassthrough}
+			// A record dated in the future, from before the proxy starts.
+			e.rdb.HSet(t.Context(), "x1", "lastBackup", time.Now().AddDate(1, 0, 0).Format(time.RFC3339))
+			e.startProxy(nil)
 			client, clientLog := e.mount(jfs, "mac-john", "--backup-meta", "1")
 			_, serverLog := e.mount(jfs, "bg1", "--backup-meta", "3")
 			count := func(file, text string) int {
