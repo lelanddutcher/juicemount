@@ -9,8 +9,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -61,7 +59,7 @@ func mainFileOf(name string) (string, bool) {
 func (d *Drainer) lookAtMainFile(rt drainRoute, main string) mainFile {
 	st, err := d.nsLstatUnix(rt, path.Join(d.fuseRoot, main))
 	switch {
-	case err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG:
+	case err == nil:
 		return mainFile{known: true, ino: uint64(st.Ino)} //nolint:unconvert // platform-dependent
 	case errors.Is(err, os.ErrNotExist):
 		if !rt.active() {
@@ -75,17 +73,21 @@ func (d *Drainer) lookAtMainFile(rt drainRoute, main string) mainFile {
 }
 
 // macOSTookSidecar reports whether the "._" file of main went with a change of
-// main. before is what had the name while the "._" file was there.
-func (d *Drainer) macOSTookSidecar(rt drainRoute, main string, before mainFile) bool {
+// main. before is what had the name while the "._" file was there. An error asks
+// for a later try.
+func (d *Drainer) macOSTookSidecar(rt drainRoute, main string, before mainFile) (bool, error) {
 	if !before.known {
-		return false
+		return false, nil
 	}
 	now := d.lookAtMainFile(rt, main)
-	if !now.known || now.ino == before.ino {
-		return false
+	if !now.known {
+		return false, fmt.Errorf("the server does not say which file is at %q", main)
+	}
+	if now.ino == before.ino {
+		return false, nil
 	}
 	if now.ino == 0 { // removed; a save that waits here puts it back
-		return d.ns != nil && d.ns.waitsHere(main)
+		return d.ns != nil && d.ns.waitsHere(main), nil
 	}
 	// Take away what this Mac's own uploads did to the name since: what is left
 	// is another file than before, or not.
@@ -101,12 +103,12 @@ func (d *Drainer) macOSTookSidecar(rt drainRoute, main string, before mainFile) 
 	for at != 0 && at != before.ino {
 		over, own := placed[at]
 		if !own {
-			return true
+			return true, nil
 		}
 		delete(placed, at)
 		at = over
 	}
-	return at != before.ino // the name was free before this Mac's upload
+	return at != before.ino, nil // the name was free before this Mac's upload
 }
 
 // sendSidecarAgain takes the finished upload of a "._" file back, so that an

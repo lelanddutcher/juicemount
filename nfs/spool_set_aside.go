@@ -154,10 +154,8 @@ type heldCompletion struct {
 	due   time.Time
 
 	// main is the file that an uploaded "._" file belongs to, as it was when
-	// the "._" file was last known to be on the server; tookSidecar: macOS
-	// deleted the "._" file (sidecar_restore.go).
-	main        mainFile
-	tookSidecar bool
+	// the "._" file was last known to be on the server (sidecar_restore.go).
+	main mainFile
 
 	// unproved: the content of the server's copy is not known to be right. It
 	// is compared with the local copy (heldCopyIsWhole).
@@ -305,23 +303,24 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 		}
 		different = !proven
 	}
-	switch main, isSidecar := mainFileOf(row.NFSPath); {
-	case !isSidecar:
-	case proven:
+	main, isSidecar := mainFileOf(row.NFSPath)
+	if isSidecar && proven {
 		seen := d.lookAtMainFile(rt, main)
 		d.noteHeld(id, func(h *heldCompletion) { h.main = seen })
-	case missing && !h.tookSidecar:
-		h.tookSidecar = d.macOSTookSidecar(rt, main, h.main)
-		d.noteHeld(id, func(kept *heldCompletion) { kept.tookSidecar = h.tookSidecar })
 	}
 	if !proven {
 		if h.looks < heldCompletionLooks && !different {
 			return true, fmt.Errorf("%w: %q", errServerCopyNotSeen, row.NFSPath)
 		}
 		if _, err := os.Lstat(row.SpoolFile); err == nil {
-			if missing && h.tookSidecar {
-				err := d.sendSidecarAgain(row, item, result)
-				return err != nil, err
+			if isSidecar && missing {
+				took, err := d.macOSTookSidecar(rt, main, h.main)
+				if took && err == nil {
+					err = d.sendSidecarAgain(row, item, result)
+				}
+				if took || err != nil {
+					return err != nil, err
+				}
 			}
 			moved, err := d.spool.setAsideFile(row.SpoolFile, row.NFSPath,
 				"The server's copy of this file changed or was removed before this Mac could confirm its upload, so this Mac's copy was not deleted.")

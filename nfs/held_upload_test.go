@@ -103,6 +103,9 @@ func TestDeletedUploadDoesNotComeBack(t *testing.T) {
 		{"a file", "take7.mov", "", nil},
 		{"a ._ file, its main file is the same", "._clip.mov", "here", nil},
 		{"a ._ file without a main file", "._clip.mov", "", nil},
+		{"a ._ file without a main file; a save of that waits here", "._clip.mov", "", func(t *testing.T, jfs *juiceFS, _ *Drainer, _ string) {
+			simulateNFSCreateThenWrite(t, jfs, "clip.mov", []byte("my save"), 7) // not closed: it does not upload yet
+		}},
 		{"a ._ file, the main file was deleted too", "._clip.mov", "here", func(t *testing.T, _ *juiceFS, _ *Drainer, root string) {
 			removeFile(t, filepath.Join(root, "clip.mov"))
 		}},
@@ -134,10 +137,12 @@ func TestDeletedUploadDoesNotComeBack(t *testing.T) {
 				t.Fatal("precondition: no spool entry")
 			}
 			local := active.SpoolFilePath()
+			untilTrue(t, "the held upload", func() bool {
+				drainAllForTest(t, d)
+				return *ran && !anyHeld(d)
+			})
+			spool.sweepOnce(0)
 			untilNothingHeld(t, spool, d)
-			if !*ran {
-				t.Fatal("precondition: the last step did not run")
-			}
 			if _, err := os.Lstat(filepath.Join(root, tc.file)); !os.IsNotExist(err) {
 				t.Fatalf("the deleted file is on the server again: %v", err)
 			}
@@ -208,14 +213,15 @@ func TestSidecarThatMacOSDeletedComesBack(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			spool.sweepOnce(0)
 			if tc.after != nil {
 				tc.after(t, d, filepath.Join(root, "d/clip.mov"))
 			}
+			untilTrue(t, "the held upload", func() bool { // a save of the main file still waits
+				drainAllForTest(t, d)
+				return *ran && !anyHeld(d)
+			})
+			spool.sweepOnce(0)
 			untilNothingHeld(t, spool, d)
-			if !*ran {
-				t.Fatal("precondition: the last step did not run")
-			}
 			requireVolume(t, root, name, body)
 			if n := setAsideCount(t, spool); n != 0 {
 				t.Errorf("%d files set aside, want none", n)
@@ -361,6 +367,89 @@ func TestServerCopyIsReadAfterAFailedClose(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The note that the server's copy is not proven is written again when the
+// database refused it, so that the next start knows it too.
+func TestUnprovenNoteIsRepeated(t *testing.T) {
+	jfs, spool, d, id := failedCloseFixture(t, "clip.mov", 8192)
+	if err := jfs.handler.store.DB().QueryRow(`UPDATE spool_entries SET last_error='' WHERE id=? RETURNING id`, id).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	untilTrue(t, "the note", func() bool {
+		d.finishHeldWork(d.nsRoute())
+		row, err := spool.Meta().Get(id)
+		return err == nil && (row.LastError == metadata.HeldCopyUnproved || !anyHeld(d))
+	})
+	if row, err := spool.Meta().Get(id); err != nil || row.LastError != metadata.HeldCopyUnproved {
+		t.Fatalf("the note is missing: %+v %v", row, err)
+	}
+	untilNothingHeld(t, spool, d)
+}
+
+// A result of the comparison counts only for the file as it was compared.
+func TestCompareCountsForOneStateOfTheFile(t *testing.T) {
+	_, spool, d, id := failedCloseFixture(t, "clip.mov", 8192)
+	admit, changed := d.onDrainAdmission, false
+	d.SetOnDrainAdmission(func(p string) *namespaceOperation {
+		d.heldMu.Lock()
+		h := d.held[id]
+		compared := h != nil && h.own.valid
+		d.heldMu.Unlock()
+		if compared && !changed {
+			changed = true
+			if err := os.WriteFile(filepath.Join(d.fuseRoot, p), make([]byte, 8192), 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+		return admit(p)
+	})
+	untilNothingHeld(t, spool, d)
+	if n := setAsideCount(t, spool); !changed || n != 1 {
+		t.Fatalf("changed=%v, %d files set aside; want the local copy kept", changed, n)
+	}
+}
+
+// One comparison of a file runs at a time.
+func TestOneCompareAtATime(t *testing.T) {
+	_, spool, d, id := failedCloseFixture(t, "clip.mov", 8192)
+	row, err := spool.Meta().Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(d.fuseRoot, "clip.mov")
+	st, err := d.nsLstatUnix(d.nsRoute(), dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.heldMu.Lock()
+	h := *d.held[id]
+	d.heldMu.Unlock()
+	h.comparing = true
+	if _, decided, err := d.heldCopyIsWhole(d.nsRoute(), row, h, dest, &st); decided || err != nil {
+		t.Fatalf("decided=%v %v, want come back", decided, err)
+	}
+	d.inFlight.Wait()
+	d.heldMu.Lock()
+	defer d.heldMu.Unlock()
+	if n := d.held[id].compares; n != 0 {
+		t.Fatalf("%d more comparisons ran", n)
+	}
+}
+
+// failedCloseFixture uploads name and lets the last close of it fail.
+func failedCloseFixture(t *testing.T, name string, size int) (*juiceFS, *SpoolStore, *Drainer, int64) {
+	t.Helper()
+	jfs, spool, d, _ := newSpoolWiredHandlerNoDrain(t)
+	effects := d.onDrainEffects
+	d.SetOnDrainEffects(func(i metadata.DrainCommitItem, r metadata.DrainCommitResult, f *os.File, b []byte) error {
+		return errors.Join(effects(i, r, f, b), f.Close())
+	})
+	simulateNFSCreateThenWrite(t, jfs, name, patternedPayload(size, 4), size)
+	spool.sweepOnce(0)
+	drainAllForTest(t, d)
+	d.SetOnDrainEffects(effects)
+	return jfs, spool, d, heldRowID(t, d)
 }
 
 // Another client that never stops writing keeps its file, and the comparison
@@ -513,6 +602,9 @@ func TestMainFileOnADeadMountIsNotKnown(t *testing.T) {
 	if got := d.lookAtMainFile(d.nsRoute(), "clip.mov"); got.known {
 		t.Fatalf("a free name on a dead mount = %+v, want not known", got)
 	}
+	if took, err := d.macOSTookSidecar(d.nsRoute(), "clip.mov", mainFile{known: true, ino: 7}); took || err == nil {
+		t.Fatalf("evidence from a dead mount = %v, %v; want a later try", took, err)
+	}
 }
 
 // The other way an upload gets its name: in one message, without a stage.
@@ -592,6 +684,12 @@ func TestReopenTakesBackOnlyTheExactCompletion(t *testing.T) {
 	if err := meta.ResetToReady(row.ID); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func anyHeld(d *Drainer) bool {
+	d.heldMu.Lock()
+	defer d.heldMu.Unlock()
+	return len(d.held) != 0
 }
 
 func heldRowID(t *testing.T, d *Drainer) int64 {
