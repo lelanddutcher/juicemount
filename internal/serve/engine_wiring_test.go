@@ -2,6 +2,8 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +14,7 @@ import (
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/internal/metrics"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
@@ -99,6 +102,35 @@ func TestEngineSocketBaseBounds(t *testing.T) {
 	}
 }
 
+// /health names the level beside the components, never as one of them: scripts
+// accept a server only when every component says "ok".
+func checkHealthNamesLevel(t *testing.T, level string) {
+	t.Helper()
+	srv := metrics.NewServer("127.0.0.1:0", metrics.Default())
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	res, err := http.Get("http://" + srv.Addr() + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var h struct {
+		EngineLevel string            `json:"engine_level"`
+		Components  map[string]string `json:"components"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&h); err != nil {
+		t.Fatal(err)
+	}
+	if level == "" {
+		level = "fuse"
+	}
+	if _, bad := h.Components["engine_level"]; bad || h.EngineLevel != level || len(h.Components) == 0 {
+		t.Fatalf("level %q: /health says level %q, components %v", level, h.EngineLevel, h.Components)
+	}
+}
+
 func TestStartStopEngineWiringLevels(t *testing.T) {
 	t.Setenv("JM_FUSE_IDENTITY_GATE", "0")
 	t.Setenv("JM_CACHE_DIR", "")
@@ -137,6 +169,7 @@ func TestStartStopEngineWiringLevels(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Start(%q): %v", tc.level, err)
 			}
+			checkHealthNamesLevel(t, tc.level)
 			eng := rt.Handler().Engine()
 			_, isHybrid := eng.(*jmnfs.HybridEngine)
 			_, isFUSE := eng.(*jmnfs.FUSEEngine)

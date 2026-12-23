@@ -3033,7 +3033,6 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			"nfs":   labelFor(nfsHealthy, nfsMessage),
 			// Informational; not part of overall health.
 			"unmount_helper": unmountHelperHealthLabel(),
-			"engine_level":   level.String(),
 		}
 		reason := ""
 		overall := st.Overall && writeReady.Ready
@@ -3041,9 +3040,10 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			reason = "degraded"
 		}
 		return metrics.HealthSnapshot{
-			Healthy:    overall,
-			Components: comps,
-			Reason:     reason,
+			Healthy:     overall,
+			Components:  comps,
+			Reason:      reason,
+			EngineLevel: level.String(),
 		}
 	})
 

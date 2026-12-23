@@ -862,9 +862,7 @@ func (r *Runtime) registerMetricsProviders() {
 	level := r.engineLevel.String()
 	metrics.Default().SetHealthProvider(func() metrics.HealthSnapshot {
 		snap := snapshot(mon.Status(), srv.IsRunning())
-		if snap.Components != nil {
-			snap.Components["engine_level"] = level // informational; not part of overall health
-		}
+		snap.EngineLevel = level
 		return snap
 	})
 	metrics.Default().SetBackendProvider(func() *metrics.BackendSnapshot {
