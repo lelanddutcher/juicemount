@@ -2282,6 +2282,16 @@ func (s *SpoolStore) CancelForDelete(nfsPath string) {
 	_, _ = s.cancelForDelete(nfsPath)
 }
 
+// waitsForUpload reports whether nfsPath has a save that is not on the volume
+// yet, also one that recovery left out of the index.
+func (s *SpoolStore) waitsForUpload(nfsPath string) bool {
+	if _, ok := s.LookupActive(nfsPath); ok {
+		return true
+	}
+	row, err := s.meta.LookupByPath(nfsPath)
+	return err == nil && row != nil
+}
+
 // cancelForDelete reports actual or uncertain mutation to the namespace
 // coordinator. Merely having a spool attached does not make a failed backing
 // syscall an unresolved mutation.
