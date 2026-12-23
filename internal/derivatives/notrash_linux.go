@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -21,8 +22,8 @@ import (
 // functions replace and remove without leaving anything in the trash. They use
 // what stock JuiceFS 1.3 has: a rename that exchanges two names, and the
 // control file's remove with "skip trash" (`juicefs rmr --skip-trash`), which
-// only root can ask for. Anywhere else, and when any step is refused, they do
-// the plain rename or unlink: a file in the trash is better than a lost one.
+// only root can ask for. Anywhere else, and when the mount cannot do one of the
+// two, they do the plain rename or unlink.
 
 const (
 	jfsControlIno = 0x7FFFFFFF00000002
@@ -30,42 +31,69 @@ const (
 	jfsProgress   = 0xFE // meta.CPROGRESS, then 16 bytes
 )
 
-// commitName renames staged onto final inside the directory dfd.
+// quiet runs f on a thread that no signal reaches. A signal that arrives during
+// a call into a FUSE mount cancels the call: JuiceFS answers EINTR or EIO, and
+// its change may be done or not. The Go scheduler sends signals all the time,
+// and so does every ffmpeg that ends.
+func quiet[T any](f func() T) T {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var all, old unix.Sigset_t
+	for i := range all.Val {
+		all.Val[i] = ^all.Val[i]
+	}
+	if unix.PthreadSigmask(unix.SIG_BLOCK, &all, &old) == nil {
+		defer func() { _ = unix.PthreadSigmask(unix.SIG_SETMASK, &old, nil) }()
+	}
+	return f()
+}
+
+// commitName renames staged onto final inside the directory dfd. After an
+// error the caller removes staged, whichever of the two files has that name.
 func commitName(dfd int, staged, final string) error {
-	ctl := jfsControl(dfd)
-	if ctl == "" {
+	return quiet(func() error { return commitQuiet(dfd, staged, final) })
+}
+
+func commitQuiet(dfd int, staged, final string) error {
+	if jfsControl(dfd) == "" {
 		return unix.Renameat(dfd, staged, dfd, final)
 	}
-	for range 10 {
-		err := unix.Renameat2(dfd, staged, dfd, final, unix.RENAME_NOREPLACE)
-		if err == nil {
-			return nil // first publication: nothing was replaced
-		}
-		if !errors.Is(err, unix.EEXIST) {
-			break
-		}
-		// A reader sees the old file or the new one, as with a plain rename.
-		err = unix.Renameat2(dfd, staged, dfd, final, unix.RENAME_EXCHANGE)
-		if err == nil {
-			removeName(dfd, staged) // now the old file
-			return nil
-		}
-		if !errors.Is(err, unix.ENOENT) { // else the old one vanished: again
-			break
+	err := error(unix.ENOENT)
+	for try := 0; try < 10 && errors.Is(err, unix.ENOENT); try++ {
+		err = unix.Renameat2(dfd, staged, dfd, final, unix.RENAME_NOREPLACE)
+		if errors.Is(err, unix.EEXIST) {
+			// A reader sees the old file or the new one, as with a plain rename.
+			// ENOENT: the old one vanished, so look again.
+			if err = unix.Renameat2(dfd, staged, dfd, final, unix.RENAME_EXCHANGE); err == nil {
+				removeQuiet(dfd, staged) // now the old file
+			}
 		}
 	}
-	return unix.Renameat(dfd, staged, dfd, final)
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) {
+		return unix.Renameat(dfd, staged, dfd, final)
+	}
+	// Any other error can come from an exchange that was made. A plain rename
+	// would then put the old file back.
+	return err
 }
 
 // removeName deletes one of the farm's own files in the directory dfd.
 func removeName(dfd int, name string) {
+	quiet(func() error { removeQuiet(dfd, name); return nil })
+}
+
+func removeQuiet(dfd int, name string) {
 	if ctl := jfsControl(dfd); ctl != "" {
 		var st unix.Stat_t
 		if unix.Fstatat(dfd, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 			return // gone, or not a file this package made
 		}
-		if unix.Fstat(dfd, &st) == nil && jfsRemove(ctl, st.Ino, name) == nil {
-			return
+		if unix.Fstat(dfd, &st) == nil {
+			for range 3 {
+				if err := jfsRemove(ctl, st.Ino, name); err == nil || errors.Is(err, unix.ENOENT) {
+					return
+				}
+			}
 		}
 	}
 	_ = unix.Unlinkat(dfd, name, 0)
