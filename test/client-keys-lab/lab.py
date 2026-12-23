@@ -257,9 +257,6 @@ class Lab:
             shutil.copytree(self.server, out)
             images = "".join("%s=sha256:%s\n" % (k, "0" * 64) for k in ("JM_MANAGER_DIGEST", "JM_FARM_DIGEST", "JM_FARM_RENDER_DIGEST", "JM_RESPPROXY_DIGEST")).encode()
         else:
-            tag = "refs/tags/" + ref
-            if sh("git", "-C", str(REPO), "rev-parse", "-q", "--verify", tag, check=False).returncode:
-                sh("git", "-C", str(REPO), "fetch", "-q", "--depth", "1", "origin", "%s:%s" % (tag, tag))
             with tarfile.open(fileobj=io.BytesIO(sh("git", "-C", str(REPO), "archive", ref, "server").stdout)) as t:
                 t.extractall(self.work / ("tag-" + ref), filter="data")
             shutil.move(self.work / ("tag-" + ref) / "server", out)
@@ -273,6 +270,11 @@ class Lab:
         return out, env
 
     def up(self):
+        # A CI checkout has no tags. One fetch: git takes a lock for each.
+        tags = ["refs/tags/" + ref for ref in self.stacks if ref != "new"]
+        missing = [t for t in tags if sh("git", "-C", str(REPO), "rev-parse", "-q", "--verify", t, check=False).returncode]
+        if missing:
+            sh("git", "-C", str(REPO), "fetch", "-q", "--depth", "1", "origin", *["%s:%s" % (t, t) for t in missing])
         with ThreadPoolExecutor(3) as pool:
             self.src = dict(zip(self.stacks, pool.map(self.source, self.stacks)))
         self.build()
