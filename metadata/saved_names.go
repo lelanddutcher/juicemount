@@ -104,6 +104,14 @@ func (s *Store) SavedOver(inode uint64, name string) bool {
 	return s.savedOver[inode] == name && name != ""
 }
 
+func (s *Store) noteSavedOver(e *Entry) {
+	if !e.IsDir && e.Inode > 1 && !syntheticInode(e.Inode) {
+		s.savedMu.Lock()
+		s.savedOver[e.Inode] = e.Path
+		s.savedMu.Unlock()
+	}
+}
+
 // YieldInode is yieldInode for a row the mount brought, with its link count.
 func (s *Store) YieldInode(e *Entry, links uint64) {
 	if s.yieldInode(e); links > 1 && !e.IsDir && s.linkHolds(e.Inode, e.Path) {
@@ -162,6 +170,9 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) bool {
 		save := rc.store.savePending(e.Path)
 		if save {
 			saves = append(saves, e.Path)
+			// The version it replaces goes with the folder. The upload can end
+			// before the folder is read again under its new name.
+			rc.store.noteSavedOver(e)
 		}
 		if save || (e.IsDir && syntheticInode(e.Inode)) || rc.store.ForegroundOwned(e.Path) {
 			for d := path.Dir(e.Path); pathWithin(d, old); d = path.Dir(d) {

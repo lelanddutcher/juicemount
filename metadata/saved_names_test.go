@@ -353,3 +353,35 @@ func TestAHandleSurvivesTheCleanupOfTheOldName(t *testing.T) {
 		}
 	}
 }
+
+// The upload of the save ends before the renamed folder is read again. The
+// save's row still has the inode of the version it replaced: that inode must not
+// lead a read of the save to the former bytes.
+func TestAnUploadBeforeTheRenamedFolderIsReadIsNotTheFormerVersion(t *testing.T) {
+	for how, event := range map[string]bool{"event": true, "folder read": false} {
+		r := newPeerRig(t, openTestStore(t))
+		day1(t, r)
+		mine := MakeEntry("Day1/clip1.mov", false, 4242, time.Now(), 11)
+		mine.LocalOnly = true
+		r.put(t, mine)
+		pending := true
+		r.rc.SetSpoolGuard(func(p string) bool { return pending && p == "Day1/clip1.mov" })
+		volumeAfterRename(r)
+		if event {
+			r.rename("Day1", "Day1_selects", 10, true)
+		} else {
+			r.read(t, 1)
+		}
+		r.drainMoves(t)
+		if err := r.s.ClearLocalOnly("Day1/clip1.mov"); err != nil {
+			t.Fatal(err)
+		}
+		pending = false
+		if e := r.s.LookupByPath("Day1/clip1.mov"); e == nil || e.Inode != 11 || !r.s.SavedOver(e.Inode, e.Path) {
+			t.Errorf("%s: a read of the uploaded save goes to the former version: %+v", how, e)
+		}
+		r.read(t, 10) // the former version is listed under the new name
+		r.want(t, "Day1", "clip1.mov")
+		r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+	}
+}
