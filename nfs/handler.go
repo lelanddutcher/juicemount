@@ -4257,7 +4257,22 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 					}
 					expected = published.Version
 				}
-				if err := wf.bind(expected); err != nil {
+				err := wf.bind(expected)
+				if errors.Is(err, metadata.ErrMirrorConflict) {
+					// The pooled descriptor can be of a file that another client
+					// has replaced. Nothing is written yet: open the name again.
+					wf.release()
+					jfs.handler.invalidateWriteFDs(filename, false)
+					if f, err = jfs.openFileExpected(filename, openFlags, perm, cohort); err != nil {
+						return nil, err
+					}
+					if wf, ok = f.(*writeFile); !ok {
+						_ = f.Close()
+						return nil, metadata.ErrMirrorConflict
+					}
+					err = wf.bind(expected)
+				}
+				if err != nil {
 					wf.release()
 					return nil, err
 				}
