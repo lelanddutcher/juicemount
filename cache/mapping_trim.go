@@ -94,14 +94,10 @@ func (r *Reader) trimMappings(limit int) (loose int, known bool) {
 	}
 	keys := make([]string, 0, r.mappingCount()+64)
 	r.sliceMu.RLock()
-	suspended := r.remoteSuspended
 	for key := range r.sliceCache {
 		keys = append(keys, key)
 	}
 	r.sliceMu.RUnlock()
-	if suspended {
-		return 0, false
-	}
 	type use struct {
 		inode uint64
 		keys  []string
@@ -140,8 +136,8 @@ func (r *Reader) trimMappings(limit int) (loose int, known bool) {
 		for held := 0; held < mappingTrimBatch && len(order) > 0 && loose > limit*3/4; order = order[1:] {
 			u := order[0]
 			held++
-			// Read or published since the keys were copied, or a moment ago.
-			if last := r.lastUse(u.inode); !last.Equal(u.last) || time.Since(last) < mappingTrimKeep {
+			// Read or published a moment ago, also since the keys were copied.
+			if time.Since(r.lastUse(u.inode)) < mappingTrimKeep {
 				continue
 			}
 			r.dropMappingsLocked(u.inode, u.keys)

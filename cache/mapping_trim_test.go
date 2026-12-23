@@ -83,6 +83,15 @@ func TestTrimMappingsKeepsOpenFiles(t *testing.T) {
 	if !hasFile(r, 0) || hasFile(r, 1) || !hasFile(r, 39) {
 		t.Fatalf("read just now %v, read long ago %v, read last %v", hasFile(r, 0), hasFile(r, 1), hasFile(r, 39))
 	}
+	// All of them are being read: the bound waits, the reads do not.
+	r = readerWithLists(t, 40)
+	for i := range 40 {
+		r.touch(uint64(100 + i))
+	}
+	r.SetPinnedInodes(noPins)
+	if r.trimMappings(20); r.mappingCount() != 80 {
+		t.Fatalf("%d of 80 lists left while all files are being read", r.mappingCount())
+	}
 	// Reads mark their file, by both routes that use a list.
 	r = readerWithLists(t, 40)
 	r.binding = VolumeBinding{Version: 1}
