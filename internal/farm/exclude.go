@@ -120,7 +120,7 @@ func ExcludeReason(path string, size, minBytes int64, skipSubs []string) string 
 	// Checked on the BASE NAME, since the partial is a sibling and can appear at
 	// any depth. Kept in lockstep with nfs.streamTempPrefix and
 	// metadata.StreamPartialName by TestStreamPartialPrefixIsConsistent.
-	if strings.HasPrefix(filepath.Base(path), streamPartialPrefix) {
+	if strings.HasPrefix(strings.TrimPrefix(filepath.Base(path), "._"), streamPartialPrefix) {
 		return "streaming-partial"
 	}
 	if pathIsProxy(l) {

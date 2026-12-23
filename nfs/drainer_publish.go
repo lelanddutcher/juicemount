@@ -85,14 +85,20 @@ var drainStageSeq struct {
 	n uint64
 }
 
-// drainStagePrefix is the drainer's stage name prefix. It extends the stream
-// partial prefix so the mirror, farm and readdir filters already hide it.
-const drainStagePrefix = streamTempPrefix + "drain-"
+// drainStagePrefix is the drainer's stage name prefix: the stream partial
+// prefix, which the mirror, farm and readdir filters hide, behind "._".
+//
+// The "._" is for macOS. Its vn_rename (xnu bsd/vfs/kpi_vfs.c) treats "._name"
+// as a part of "name" on a mount without native extended attributes: renaming a
+// stage over clip.mov deleted ._clip.mov on the volume, because the stage has
+// no "._" file of its own. That lost the Finder data of the file just uploaded.
+// The kernel leaves a rename alone when the source name starts with "._".
+const drainStagePrefix = metadata.StreamPartialSidecar + streamTempPrefix + "drain-"
 
 // drainStageName matches exactly the names drainStagePath produces:
 // prefix + spool instance ID (16 hex) + "-" + rowID + "-" + creation UnixNano
-// (hex) + "-" + sequence + "-" + base.
-var drainStageName = regexp.MustCompile(`^` + regexp.QuoteMeta(drainStagePrefix) + `([0-9a-f]{16})-([0-9]+)-([0-9a-f]+)-([0-9]+)-`)
+// (hex) + "-" + sequence + "-" + base. Older versions wrote no "._".
+var drainStageName = regexp.MustCompile(`^(?:\._)?` + regexp.QuoteMeta(streamTempPrefix+"drain-") + `([0-9a-f]{16})-([0-9]+)-([0-9a-f]+)-([0-9]+)-`)
 
 // The spool instance ID makes stage names unique across Macs that share a
 // volume: row IDs are per-spool AUTOINCREMENT and collide between machines.
