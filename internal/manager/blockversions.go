@@ -78,6 +78,9 @@ func bucketVersioned(ctx context.Context, client *http.Client, bucketURL, ak, sk
 	return doc.Status == "Enabled", err
 }
 
+// blockListRetry: the wait after a page of the listing that did not arrive.
+var blockListRetry = 2 * time.Second
+
 // blockVersion is one stored version of a block, or a delete marker.
 type blockVersion struct {
 	XMLName   xml.Name
@@ -91,8 +94,8 @@ type blockVersion struct {
 func (v blockVersion) deleted() bool { return v.XMLName.Local == "DeleteMarker" }
 
 // listVersions calls each for every key under prefix with its versions, newest
-// first.
-func listVersions(ctx context.Context, client *http.Client, bucketURL, prefix, ak, sk string, each func([]blockVersion) error) error {
+// first. rest, if set, runs between two pages with the time the last one took.
+func listVersions(ctx context.Context, client *http.Client, bucketURL, prefix, ak, sk string, rest func(took time.Duration), each func([]blockVersion) error) error {
 	var group []blockVersion // the versions of one key; they may span pages
 	q := url.Values{"versions": {""}, "prefix": {prefix}}
 	for {
@@ -103,9 +106,21 @@ func listVersions(ctx context.Context, client *http.Client, bucketURL, prefix, a
 			NextID    string         `xml:"NextVersionIdMarker"`
 			Entries   []blockVersion `xml:",any"` // Version and DeleteMarker, in the order of the listing
 		}
-		if err := getBucketXML(ctx, client, bucketURL, q, ak, sk, &page); err != nil {
-			return err
+		asked := time.Now()
+		for try := 1; ; try++ {
+			page.Truncated, page.NextKey, page.NextID, page.Entries = false, "", "", nil
+			err := getBucketXML(ctx, client, bucketURL, q, ak, sk, &page)
+			if err == nil {
+				break
+			}
+			// A listing of many pages does not end for one lost connection.
+			var refused *bucketError
+			if try == 3 || ctx.Err() != nil || (errors.As(err, &refused) && refused.Status < 500) {
+				return err
+			}
+			time.Sleep(time.Duration(try) * blockListRetry)
 		}
+		took := time.Since(asked)
 		for _, v := range page.Entries {
 			if v.XMLName.Local != "Version" && !v.deleted() {
 				continue
@@ -120,6 +135,9 @@ func listVersions(ctx context.Context, client *http.Client, bucketURL, prefix, a
 		}
 		if !page.Truncated {
 			break
+		}
+		if rest != nil {
+			rest(took)
 		}
 		if page.NextKey == "" || (page.NextKey == q.Get("key-marker") && page.NextID == q.Get("version-id-marker")) {
 			return errors.New("the object store says the listing continues but does not say where")
@@ -170,6 +188,41 @@ func newBlockHistory(versions []blockVersion, same func(a, b blockVersion) (bool
 		}
 	}
 	return h, nil
+}
+
+// blockCounts is what a scan saw.
+type blockCounts struct {
+	Blocks int `json:"blocks"`
+	Resent int `json:"resent"` // sent twice with equal content
+	Back   int `json:"back"`   // written over, and brought back
+}
+
+// scan calls each for every block under prefix. restored holds the versions
+// that `blocks restore` made (block name -> version): what a block went
+// through before such a version is settled, and is left out.
+func (s blockStore) scan(ctx context.Context, prefix string, restored map[string]string, rest func(took time.Duration), each func(blockHistory) error) (blockCounts, error) {
+	var n blockCounts
+	same := func(a, b blockVersion) (bool, error) { return s.same(ctx, a, b) }
+	err := listVersions(ctx, s.client, s.bucketURL, prefix, s.ak, s.sk, rest, func(v []blockVersion) error {
+		n.Blocks++
+		settled := false
+		if id := restored[v[0].Key]; id != "" {
+			if i := slices.IndexFunc(v, func(v blockVersion) bool { return v.VersionID == id }); i >= 0 {
+				v, settled = v[:i+1], true
+			}
+		}
+		h, err := newBlockHistory(v, same)
+		if err != nil {
+			return err
+		}
+		if h.back || (settled && len(h.changes) == 0 && len(h.Versions) > 0) {
+			n.Back++
+		} else if len(h.changes) == 0 && len(h.Versions) > 1 {
+			n.Resent++
+		}
+		return each(h)
+	})
+	return n, err
 }
 
 // at returns the version that was current just before t, if it is still kept.
@@ -260,43 +313,45 @@ func keptUntil(replaced time.Time, days int) string {
 }
 
 // restore makes version v the current one again: the object store copies it
-// onto the same key. Nothing is lost, the version it replaces stays.
-func (s blockStore) restore(ctx context.Context, v blockVersion) error {
+// onto the same key. Nothing is lost, the version it replaces stays. It returns
+// the name of the new version ("" if the object store gave none).
+func (s blockStore) restore(ctx context.Context, v blockVersion) (string, error) {
 	u, err := url.Parse(s.bucketURL)
 	if err != nil {
-		return err
+		return "", err
 	}
 	h := http.Header{"X-Amz-Copy-Source": {strings.TrimRight(u.EscapedPath(), "/") + "/" + escapeURIPath(v.Key) + "?versionId=" + url.QueryEscape(v.VersionID)}}
 	resp, err := bucketRequest(ctx, s.client, http.MethodPut, s.bucketURL, v.Key, nil, h, s.ak, s.sk)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
+	id := resp.Header.Get("X-Amz-Version-Id")
 	var done struct {
 		XMLName xml.Name
 		ETag    string `xml:"ETag"`
 	}
 	// A copy can fail after the 200: then the body is an <Error>.
 	if err := xml.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&done); err != nil {
-		return fmt.Errorf("the answer of the object store is not readable: %w", err)
+		return "", fmt.Errorf("the answer of the object store is not readable: %w", err)
 	}
 	if done.XMLName.Local != "CopyObjectResult" {
-		return fmt.Errorf("the object store did not confirm the copy (%s)", done.XMLName.Local)
+		return "", fmt.Errorf("the object store did not confirm the copy (%s)", done.XMLName.Local)
 	}
 	if done.ETag == v.ETag {
-		return nil
+		return id, nil
 	}
 	// A copy of a block that was written in parts gets another ETag.
-	made := blockVersion{Key: v.Key, VersionID: resp.Header.Get("X-Amz-Version-Id"), Size: v.Size}
-	if made.VersionID == "" {
-		return errors.New("the object store made a copy with another ETag and does not name it")
+	made := blockVersion{Key: v.Key, VersionID: id, Size: v.Size}
+	if id == "" {
+		return "", errors.New("the object store made a copy with another ETag and does not name it")
 	}
 	if eq, err := s.sameBytes(ctx, v, made); err != nil {
-		return fmt.Errorf("the copy was made but could not be read back: %w", err)
+		return "", fmt.Errorf("the copy was made but could not be read back: %w", err)
 	} else if !eq {
-		return errors.New("the copy does not have the content of the old version")
+		return "", errors.New("the copy does not have the content of the old version")
 	}
-	return nil
+	return id, nil
 }
 
 const blocksUsage = `usage: juicemount-manager blocks check
@@ -379,24 +434,17 @@ func BlocksCommand(args []string, stdout, stderr io.Writer) int {
 		wanted[k] = false
 	}
 	var found []blockHistory
-	blocks, resent, back := 0, 0, 0
-	err := listVersions(ctx, client, bucketURL, vol+"/chunks/", ak, sk, func(v []blockVersion) error {
+	blocks, restored, restoredFile := 0, map[string]string(nil), restoredBlocksFile(os.Getenv("JM_STATE_FILE"))
+	if args[0] == "check" { // a restore can also undo one, so it looks at everything
+		restored = readRestoredBlocks(restoredFile)
+	}
+	n, err := store.scan(ctx, vol+"/chunks/", restored, nil, func(h blockHistory) error {
 		blocks++
 		if blocks%1000000 == 0 {
 			fmt.Fprintf(stderr, "%d blocks looked at\n", blocks)
 		}
-		h, err := newBlockHistory(v, same)
-		if err != nil {
-			return err
-		}
-		if len(h.changes) == 0 && len(h.Versions) > 1 {
-			resent++
-		}
-		if h.back {
-			back++
-			if args[0] == "check" {
-				return nil
-			}
+		if h.back && args[0] == "check" {
+			return nil
 		}
 		_, asked := wanted[h.Key]
 		if asked = asked && len(h.Versions) > 0; asked {
@@ -416,10 +464,11 @@ func BlocksCommand(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if args[0] == "check" {
-		return listOverwritten(ctx, store, vol, found, blocks, resent, back, stdout, stderr)
+		return listOverwritten(ctx, store, vol, found, n, stdout, stderr)
 	}
 
 	put, right, failed, started := 0, 0, 0, time.Now()
+	var unsaved error
 	for _, h := range found {
 		now := h.Versions[0]
 		line := func(format string, a ...any) { fmt.Fprintf(stdout, h.Key+"  "+format+"\n", a...) }
@@ -442,10 +491,14 @@ func BlocksCommand(args []string, stdout, stderr io.Writer) int {
 			put++
 			line("would put back %s", what)
 		default:
-			if err := store.restore(ctx, pick); err != nil {
+			id, err := store.restore(ctx, pick)
+			if err != nil {
 				failed++
 				line("NOT RESTORED: %v", err)
 				continue
+			}
+			if err := addRestoredBlock(restoredFile, h.Key, id); err != nil && unsaved == nil {
+				unsaved = err
 			}
 			put++
 			line("put back %s", what)
@@ -462,6 +515,9 @@ func BlocksCommand(args []string, stdout, stderr io.Writer) int {
 	case put > 0:
 		fmt.Fprintf(stdout, "Now empty the caches (server/RESTORE.md). To undo this, run it again with --before %s.\n", stamp(started))
 	}
+	if unsaved != nil {
+		fmt.Fprintf(stderr, "blocks: could not save which blocks were put back, so the daily look can still name them for some days: %v\n", unsaved)
+	}
 	if failed > 0 || (!apply && put > 0) {
 		return 1
 	}
@@ -471,7 +527,7 @@ func BlocksCommand(args []string, stdout, stderr io.Writer) int {
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05Z") }
 
 // listOverwritten is the output of `blocks check`.
-func listOverwritten(ctx context.Context, store blockStore, vol string, found []blockHistory, blocks, resent, back int, stdout, stderr io.Writer) int {
+func listOverwritten(ctx context.Context, store blockStore, vol string, found []blockHistory, n blockCounts, stdout, stderr io.Writer) int {
 	days := 0
 	if len(found) > 0 {
 		var err error
@@ -495,7 +551,7 @@ func listOverwritten(ctx context.Context, store blockStore, vol string, found []
 		}
 		fmt.Fprintf(stdout, "%s  %s  the content from before that can be brought back %s\n", h.Key, when, until)
 	}
-	fmt.Fprintf(stdout, "%d blocks, %d overwritten, %d brought back, %d sent twice with the same content (normal after a lost connection)\n", blocks, len(found), back, resent)
+	fmt.Fprintf(stdout, "%d blocks, %d overwritten, %d brought back, %d sent twice with the same content (normal after a lost connection)\n", n.Blocks, len(found), n.Back, n.Resent)
 	if len(found) > 0 {
 		return 1
 	}

@@ -7,7 +7,7 @@ enqueues are picked up in near-real-time — the behavior OpenLoupe expects.
 The code change is one env var (`JM_FARM_QUEUE=1`) on the `juicefarm` service in
 `server/docker-compose.yml`. `JM_FARM_INTERVAL: "900"` is kept as the periodic
 fallback for when queue mode is unset/0. With `JM_FARM_QUEUE=1` the entrypoint
-exec's `jmfarm -queue` and `JM_FARM_INTERVAL` is NOT used.
+runs `jmfarm -queue` and `JM_FARM_INTERVAL` is NOT used.
 
 ## What changed in-repo
 

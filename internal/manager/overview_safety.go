@@ -75,6 +75,10 @@ type SafetyWarning struct {
 	Code    string `json:"code"`
 	Level   string `json:"level"`
 	Message string `json:"message"`
+	// Items are listed below the message; Link is a page that says what to do.
+	Items    []string `json:"items,omitempty"`
+	Link     string   `json:"link,omitempty"`
+	LinkText string   `json:"link_text,omitempty"`
 }
 
 // SafetySection is OverviewSnapshot.Safety.
@@ -83,6 +87,8 @@ type SafetySection struct {
 	// BlockVersions: does the object store keep the old version of a block
 	// that is overwritten or deleted? on | off | unknown (blockversions.go).
 	BlockVersions string `json:"block_versions,omitempty"`
+	// BlockLook: the daily look for overwritten blocks (blocklook.go).
+	BlockLook *BlockLookSection `json:"block_look,omitempty"`
 	// TrashDays: the volume's trash retention; nil when unknown.
 	TrashDays *int `json:"trash_days,omitempty"`
 	// ProxyMode: passthrough | observe | enforce, "" when the Manager cannot
