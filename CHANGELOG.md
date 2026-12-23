@@ -51,9 +51,14 @@
   elsewhere do not wait for the folder.
 - "Rename the project aside, then save a new one": other Macs list both files.
   The new one could be missing until the next change in its folder.
-- A file saved after a restart can no longer push an unfinished upload of the
-  last session out of the Mac's listing. The temporary numbers for new files
-  started again at 1 with each start of the app; they are random now.
+- What one Mac writes can no longer end up in another Mac's file. Every Mac
+  numbered its new files 1, 2, 3 until they were uploaded, and sent that number
+  along when it renamed one. Another Mac with an open new file of the same
+  number then wrote on into the renamed file, without an error, and its own
+  file stayed empty. The numbers are random now, and a Mac does not take over
+  a number that one of its own files has. This also keeps an unfinished upload
+  of the last session in the Mac's listing: a file saved after a restart could
+  push it out.
 
 ## 0.5.2 — 2026-12-17 (build 42)
 

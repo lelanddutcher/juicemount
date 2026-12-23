@@ -1,0 +1,36 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+// The lab builds the app's own Go library (./bridge) as a program: run.sh adds
+// this file with `go build -overlay` and the tag h4startupacceptance, which
+// brings h4StartFromJSON (the exported start call, for callers without cgo).
+// With JM_LAB_APP_CONFIG set, it starts the server from that JSON file, as the
+// menu-bar app does, and quits as the app does on SIGTERM. No other build has it.
+func init() {
+	path := os.Getenv("JM_LAB_APP_CONFIG")
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "lab app:", err)
+		os.Exit(1)
+	}
+	fmt.Fprintln(os.Stderr, "lab app: start answered:", h4StartFromJSON(string(raw)))
+	globalMu.Lock()
+	if globalServer != nil {
+		fmt.Fprintln(os.Stderr, "lab app: export", globalServer.ExportPath())
+	}
+	globalMu.Unlock()
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGTERM)
+	<-quit
+	fmt.Fprintln(os.Stderr, "lab app: shutdown answered:", int(shutdownServer(false)))
+	os.Exit(0)
+}
