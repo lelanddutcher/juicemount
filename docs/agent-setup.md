@@ -31,6 +31,8 @@ The skill tells the agent to stop and ask for these. Expect to do them yourself:
   never approves a request and never uses your Manager key to do it.
 - **Click the macOS prompts**: approve the macFUSE system extension, switch on JuiceMount in
   **System Settings → General → Login Items & Extensions**, and enter your admin password if macOS asks.
+  If the first Start then fails with "Another JuiceMount copy or a stale Login Item registration", switch
+  JuiceMount off and on again there and click Start. If that does not help, restart the Mac.
 - **Say yes to `sudo`** and to anything that touches an existing JuiceMount install.
 - **Keep the secrets.** The server writes every secret to `<data>/compose/.env`. The agent is told not to
   print or read it. Copy that file off the NAS with your backups.
