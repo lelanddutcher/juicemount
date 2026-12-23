@@ -1910,14 +1910,8 @@ func (s *SpoolStore) NoteResend(id int64, ino uint64) error {
 		binary.BigEndian.PutUint64(record, uint64(sentLen))
 		copy(record[8:], sent)
 	}
-	known := false
-	for at := 0; at+sentRecord <= len(earlier); at += sentRecord {
-		known = known || bytes.Equal(earlier[at:at+sentRecord], record)
-	}
-	if !known {
-		earlier = append(earlier, record...)
-		earlier = earlier[max(0, len(earlier)-sentRecordsMax*sentRecord):]
-	}
+	earlier = append(earlier, record...)
+	earlier = earlier[max(0, len(earlier)-sentRecordsMax*sentRecord):]
 	if _, err := s.db.Exec(`UPDATE spool_entries SET claim_sha256=sha256, claim_size=size, claim_earlier=? WHERE id=?`, earlier, id); err != nil {
 		return fmt.Errorf("spool note resend %d: %w", id, err)
 	}

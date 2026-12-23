@@ -219,9 +219,6 @@ func (d *Drainer) directEligible(row *metadata.SpoolRow) bool {
 	if n := len(filepath.Base(row.NFSPath)); n == 0 || n > 255 {
 		return false
 	}
-	if d.direct.ctl.onlyShort() && row.Size > directShortBytes-jfsNewFileHead-255 {
-		return false
-	}
 	if row.DrainAttempts >= directUnknownTries && strings.Contains(row.LastError, directUnknownText) {
 		return false
 	}

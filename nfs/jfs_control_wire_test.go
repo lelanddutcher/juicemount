@@ -47,6 +47,8 @@ type macControl struct {
 	pending []byte
 	// late, when set, gets the answers to messages of the app instead of the buffer.
 	late func(reply []byte)
+	// noStart: juicefs dropped the start of a very long message; a read of it fails.
+	noStart bool
 }
 
 type macControlFD struct {
@@ -129,6 +131,9 @@ func (f *macControlFD) write(p []byte) (int, error) {
 func (f *macControlFD) ReadAt(p []byte, off int64) (int, error) {
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
+	if off == 0 && f.c.noStart {
+		return 0, syscall.EIO
+	}
 	if off >= int64(len(f.c.buf)) {
 		return 0, io.EOF
 	}
@@ -892,6 +897,7 @@ func TestControlDroppedBufferEndsTheExchange(t *testing.T) {
 				after, buf := 100*time.Millisecond, []byte(nil)
 				if !dropped {
 					after, buf = 1500*time.Millisecond, append(append([]byte(nil), fake.buf...), reply...)
+					fake.noStart = ids // that is no proof that the buffer went
 				}
 				time.AfterFunc(after, func() {
 					fake.mu.Lock()
