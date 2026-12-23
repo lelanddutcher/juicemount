@@ -23,8 +23,14 @@ package nfs
 // record and ClaimDrainBase, the FUSE identity of the published file, the
 // optional at-rest re-read, the mount-device check, and the same completion.
 //
-// JM_DRAIN_DIRECT_CREATE=0 turns it off (the stage path for every file). A
-// juicefs without the message answers ENOTSUP once, and the path stays off.
+// JM_DRAIN_DIRECT_CREATE=0 turns it off (the stage path for every file). When
+// juicefs says that it does not have the message, the path is off for a minute
+// (directOffFor) and then asks again.
+//
+// Only juicefs's own answer says that a file was not created. Without one the
+// outcome is unknown: the drain looks for its own file at the name (the number
+// it recorded before it sent, or else exactly its bytes) before it decides
+// anything, and never sends the file another way in the same attempt.
 
 import (
 	"bytes"
@@ -83,11 +89,12 @@ type directReq struct {
 // The first worker to arrive sends; files queued while a message is in
 // flight go in the next one, which the oldest of them sends.
 type directPublisher struct {
-	ctl         *jfsControl
-	mu          sync.Mutex
-	queue       []*directReq
-	sending     bool
-	unsupported atomic.Bool
+	ctl       *jfsControl
+	mu        sync.Mutex
+	queue     []*directReq
+	sending   bool
+	offUntil  atomic.Int64 // unix nanoseconds; juicefs said it has no such message
+	offLogged atomic.Bool
 	// send replaces the exchange in tests.
 	send func([]jfsNewFile) ([]jfsCreated, error)
 }
@@ -98,7 +105,14 @@ func newDirectPublisher(ctl *jfsControl) *directPublisher {
 	return p
 }
 
-func (p *directPublisher) available() bool { return p != nil && !p.unsupported.Load() }
+// directOffFor is how long a juicefs without JMCreateFiles, or a mount without
+// a control file, is not asked again. Not for good: the mount may only have
+// been gone for a moment.
+const directOffFor = time.Minute
+
+func (p *directPublisher) available() bool {
+	return p != nil && time.Now().UnixNano() >= p.offUntil.Load()
+}
 
 // takeLocked removes the next batch from the head of the queue.
 func (p *directPublisher) takeLocked() []*directReq {
@@ -155,9 +169,12 @@ func (p *directPublisher) sendBatch(batch []*directReq) {
 	whole := errors.As(err, &refused)
 	// No .control (not a juicefs mount) counts as no support.
 	if whole && (errors.Is(err, errControlUnsupported) || errors.Is(err, os.ErrNotExist)) {
-		if !p.unsupported.Swap(true) {
-			log.Printf("drainer: juicefs has no JMCreateFiles (patch 0025); small saves use the stage path")
+		p.offUntil.Store(time.Now().Add(directOffFor).UnixNano())
+		if !p.offLogged.Swap(true) {
+			log.Printf("drainer: juicefs has no JMCreateFiles (patch 0025); small saves use the stage path (%v)", err)
 		}
+	} else if err == nil && p.offLogged.Swap(false) {
+		log.Printf("drainer: juicefs takes JMCreateFiles again; small saves go to it directly")
 	}
 	for i, r := range batch {
 		switch {
@@ -207,25 +224,25 @@ func (d *Drainer) directMode(row *metadata.SpoolRow) os.FileMode {
 // the reply. A row that already claimed a number keeps it: an earlier send may
 // have committed, or may still be running in juicefs. 0: no number (no
 // reservation pool, or the record failed); the identical-bytes rule then
-// guards the retry.
-func (d *Drainer) directInode(row *metadata.SpoolRow, fresh bool) uint64 {
+// guards the retry. claimed: the number is one that an earlier attempt recorded.
+func (d *Drainer) directInode(row *metadata.SpoolRow, fresh bool) (ino uint64, claimed bool) {
 	if !fresh {
 		if base, _ := d.rowDrainBase(row); base.Kind == metadata.SpoolBaseClaimed && base.Ino != 0 {
-			return base.Ino
+			return base.Ino, true
 		}
 	}
 	if d.dirInodes == nil {
-		return 0
+		return 0, false
 	}
 	ino, ok := d.dirInodes.take(directInodeWait)
 	if !ok {
-		return 0
+		return 0, false
 	}
 	if err := d.spool.Meta().ClaimDrainBase(row.ID, ino); err != nil {
 		log.Printf("drainer: row %d record reserved inode: %v", row.ID, err)
-		return 0
+		return 0, false
 	}
-	return ino
+	return ino, false
 }
 
 // directInodeWait bounds the wait for a reserved number (the pool refills in
@@ -305,7 +322,9 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		}
 		return true
 	}
-	file := jfsNewFile{parent: pst.Ino, preIno: d.directInode(row, false), name: filepath.Base(dest), mode: mode, mtime: mtime, data: data}
+	// resend: an earlier attempt may have sent the file.
+	ino, resend := d.directInode(row, false)
+	file := jfsNewFile{parent: pst.Ino, preIno: ino, name: filepath.Base(dest), mode: mode, mtime: mtime, data: data}
 	res := d.direct.publish(file)
 	if file.preIno != 0 && res.refused && errors.Is(res.err, syscall.ESRCH) {
 		// juicefs does not hold the number (used up by a send that failed,
@@ -315,10 +334,18 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		if !d.dirInodes.stillHeld() {
 			d.dirInodes.invalidate()
 		}
-		file.preIno = d.directInode(row, true)
+		file.preIno, resend = d.directInode(row, true)
 		res = d.direct.publish(file)
 	}
 	ph.mark_(&ph.sync_)
+	// This message changed nothing, but an earlier one of this file may have.
+	// The stage path would take its file for another client's.
+	if res.whole && resend {
+		d.awaitPublishedName(rt, dest)
+		if ino, own := d.directOwnAtName(rt, dest, file.preIno); own {
+			res = directResult{ino: ino}
+		}
+	}
 	switch {
 	case res.err == nil:
 	case res.whole || (res.refused && (errors.Is(res.err, errControlUnsupported) || errors.Is(res.err, syscall.EINVAL) ||
@@ -332,6 +359,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		d.failTransient(row, fmt.Errorf("direct publish: an earlier send of %q is still running: %w", row.NFSPath, res.err))
 		return true
 	case res.refused && errors.Is(res.err, syscall.EEXIST):
+		d.awaitPublishedName(rt, dest)
 		if ino, own := d.directOwnAtName(rt, dest, file.preIno); own {
 			res.ino = ino // our own earlier send committed
 			break
@@ -344,9 +372,20 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 			d.failTransient(row, fmt.Errorf("install drain stage: %q appeared from an older local row; retrying in place", row.NFSPath))
 			return true
 		}
+		// Exactly these bytes: an earlier send of this file that had no
+		// number and got no answer, or a file that needs no copy beside it.
+		// Not for an empty file, as in directAdoptTarget.
+		if row.Size > 0 && !tainted {
+			if ino, same := d.directAdoptIdenticalRoute(rt, dest, row.Size, sum[:]); same {
+				d.directSetTime(rt, dest, mtime)
+				jmlog.Info("drain: the name appeared with exactly this save's bytes; adopting it", "path", row.NFSPath, "inode", ino)
+				res.ino = ino
+				break
+			}
+		}
 		cfile := file
 		cfile.preIno = 0
-		published, cerr := d.directConflictCopy(cfile, dest)
+		published, cerr := d.directConflictCopy(rt, cfile, dest, sum[:])
 		if cerr == nil && op != nil {
 			op.mutated = true
 		}
@@ -483,6 +522,30 @@ func (d *Drainer) openPublished(rt drainRoute, rel string) (drainReadFile, error
 		if wait < time.Second {
 			wait *= 2
 		}
+	}
+}
+
+// awaitPublishedName waits, as openPublished, until the kernel shows a name
+// that juicefs may have made. Any other answer ends the wait at once.
+func (d *Drainer) awaitPublishedName(rt drainRoute, rel string) {
+	deadline := time.Now().Add(directNegativeCache())
+	for wait := 100 * time.Millisecond; time.Now().Before(deadline); wait = min(2*wait, time.Second) {
+		if _, err := d.nsStat(rt, rel, false); !errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		time.Sleep(wait)
+	}
+}
+
+// directSetTime gives an adopted file the time of the save. A file that keeps
+// another time is still the right file.
+func (d *Drainer) directSetTime(rt drainRoute, rel string, mtime time.Time) {
+	fi, err := d.nsStat(rt, rel, false)
+	if err == nil && !fi.ModTime().Equal(mtime) {
+		err = d.nsChtimes(rt, rel, mtime, mtime)
+	}
+	if err != nil {
+		jmlog.Warn("drain: could not set the time of an adopted file", "path", rel, "error", err.Error())
 	}
 }
 
@@ -637,7 +700,9 @@ func (d *Drainer) directAdoptTarget(rt drainRoute, row *metadata.SpoolRow, dest 
 }
 
 // directConflictCopy publishes the bytes beside dest under a conflict name.
-func (d *Drainer) directConflictCopy(file jfsNewFile, dest string) (string, error) {
+// Only this Mac uses that name, so a file there with exactly these bytes is
+// the copy, whatever became of the answer.
+func (d *Drainer) directConflictCopy(rt drainRoute, file jfsNewFile, dest string, sum []byte) (string, error) {
 	host, now := drainConflictHost(), drainConflictNow()
 	var last error
 	for n := 1; n <= 9; n++ {
@@ -647,7 +712,13 @@ func (d *Drainer) directConflictCopy(file jfsNewFile, dest string) (string, erro
 		if res.err == nil {
 			return target, nil
 		}
-		if !res.refused || !errors.Is(res.err, syscall.EEXIST) {
+		exists := res.refused && errors.Is(res.err, syscall.EEXIST)
+		if (exists || !res.refused) && len(file.data) > 0 {
+			if _, same := d.directAdoptIdenticalRoute(rt, target, int64(len(file.data)), sum); same {
+				return target, nil
+			}
+		}
+		if !exists {
 			return "", res.err
 		}
 		last = res.err
