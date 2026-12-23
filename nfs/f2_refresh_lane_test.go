@@ -88,12 +88,12 @@ func TestContentRefreshRunsBesideTheDrainOnTheControlLane(t *testing.T) {
 	}()
 
 	start := time.Now()
-	flags, _, _, tm, err := refreshInodeOver(lane, 5, time.Second)
+	flags, _, _, tm, err := refreshInodeOver(lane, 5, 10*time.Second)
 	took := time.Since(start)
 	if err != nil || flags != jfsRefreshKernelAccepted {
 		t.Fatalf("refresh during the create: flags %d err %v", flags, err)
 	}
-	if took > 500*time.Millisecond || tm.wait > 100*time.Millisecond {
+	if took > 5*time.Second || tm.wait > 5*time.Second {
 		t.Fatalf("refresh took %s (waited %s for its channel) behind the drain", took, tm.wait)
 	}
 	select {

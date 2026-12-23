@@ -332,7 +332,7 @@ func TestParentReadProofInflightDeadline(t *testing.T) {
 	rc, rdb := privateParentProofRedis(t)
 	parent, leaf := uint64(1<<54+200), uint64(1<<54+201)
 	seedProofPath(t, rdb, parent, leaf)
-	if err := rdb.Do(context.Background(), "CLIENT", "PAUSE", "300", "ALL").Err(); err != nil {
+	if err := rdb.Do(context.Background(), "CLIENT", "PAUSE", "2000", "ALL").Err(); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Millisecond)
@@ -343,15 +343,19 @@ func TestParentReadProofInflightDeadline(t *testing.T) {
 	if !errors.Is(err, ErrReadPathProof) {
 		t.Fatalf("paused in-flight EVAL was not refused: %v", err)
 	}
-	if elapsed > 250*time.Millisecond {
+	// Without the deadline the call waits for the client's 1s read timeout.
+	if elapsed > 900*time.Millisecond {
 		t.Fatalf("paused in-flight EVAL exceeded deadline budget: %v", elapsed)
 	}
 	// The only owned process is this fixture Redis. After pause expires, a
 	// terminal PING proves the client remains usable; cleanup reaps the server.
-	terminal, done := context.WithTimeout(context.Background(), time.Second)
+	terminal, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
-	if err := rdb.Ping(terminal).Err(); err != nil {
-		t.Fatalf("owned Redis did not recover after pause: %v", err)
+	for err = rdb.Ping(terminal).Err(); err != nil; err = rdb.Ping(terminal).Err() {
+		if terminal.Err() != nil {
+			t.Fatalf("owned Redis did not recover after pause: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

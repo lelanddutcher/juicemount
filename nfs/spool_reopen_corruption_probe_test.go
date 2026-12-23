@@ -64,7 +64,7 @@ func TestReopenDuringDrainDefersToFuse(t *testing.T) {
 	// Let the goroutine enter the reopen-wait loop, then simulate the already-
 	// claimed drain landing and completing (which evicts). DrainOnceForTest only
 	// scans ready rows, so it intentionally cannot pick this pre-claimed row.
-	time.Sleep(80 * time.Millisecond)
+	waitForParked(t, "sleep", "(*SpoolStore).OpenWrite(")
 	dest := filepath.Join(fuseRoot, "cont.bin")
 	if err := os.WriteFile(dest, part1, 0o644); err != nil {
 		t.Fatalf("simulate claimed drain write: %v", err)

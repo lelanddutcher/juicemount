@@ -118,7 +118,7 @@ func TestRefreshSpentEntrySweptFailedCountReturnsToZero(t *testing.T) {
 	c := newContentRefresher(func(uint64, string) error { return errors.New("boom") })
 	c.maxGap = 0
 	c.sweepEvery = 0
-	c.spentTTL = 50 * time.Millisecond
+	c.spentTTL = time.Hour
 
 	c.begin("clip.mov", 9, "/fuse/clip.mov")
 	spendBudget(t, c, 9)
@@ -131,7 +131,10 @@ func TestRefreshSpentEntrySweptFailedCountReturnsToZero(t *testing.T) {
 	if got := c.failedCount.Load(); got != 1 {
 		t.Fatalf("swept before the TTL: failedCount = %d", got)
 	}
-	time.Sleep(c.spentTTL + 20*time.Millisecond)
+	// The TTL passes: the last run is made older, so the test does not wait.
+	c.mu.Lock()
+	c.byInode[9].lastEnd = c.byInode[9].lastEnd.Add(-c.spentTTL)
+	c.mu.Unlock()
 	if err := c.wait(10, time.Second); err != nil {
 		t.Fatal(err)
 	}

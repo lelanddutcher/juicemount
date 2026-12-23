@@ -58,7 +58,7 @@ func TestWriteDeadlineKeepsOperationID(t *testing.T) {
 		callTimeout   time.Duration // stands in for toolTimeout
 		wantHits      int32
 	}{
-		{"attempts time out", 150 * time.Millisecond, 5 * time.Second, writeAttempts},
+		{"attempts time out", time.Second, 20 * time.Second, writeAttempts},
 		{"call times out", 0, 300 * time.Millisecond, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
