@@ -625,6 +625,7 @@ func TestStopEndsAFeedReadThatWaits(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- readFeed(ctx, sub, 0, func(*redis.Message) bool { return true }) }()
+	s.set(func(s *feedServer) { s.mute = true }) // no answer to a ping ends it either
 	time.Sleep(50 * time.Millisecond)
 	cancel()
 	select {
@@ -675,20 +676,36 @@ func TestNoTrustWhileAttributesWaitForARetry(t *testing.T) {
 }
 
 // An overtaken SCAN that could not read every file's attributes does not know
-// which folders differ, so it certifies nothing.
+// which folders differ, so it certifies nothing. A row can overtake it while it
+// reads, and right before it writes its own.
 func TestOvertakenScanWithUnreadAttributesCertifiesNothing(t *testing.T) {
-	l := newFeedLab(t)
-	l.start()
-	l.rc.setEngagement(keyspaceDegraded)
-	l.rc.testScanBatch = func(context.Context, string, string) ([]string, error) {
-		rows := append(l.tree.rows(), "v2:1:0:0:0:0:99:10:unread.mov")
-		return rows, l.rc.store.Insert(MakeEntry("own.mov", false, 1, time.Unix(1700000000, 0), 21))
-	}
-	if err := l.rc.SyncOnce(); !errors.Is(err, errIncompleteInodeAttrs) {
-		t.Errorf("%v, want errIncompleteInodeAttrs", err)
-	}
-	if l.state() == keyspaceEnabled {
-		t.Error("trusted")
+	for _, when := range []string{"while it reads", "before it writes"} {
+		l := newFeedLab(t)
+		l.tree.put(1, "other", feedChild{inode: 20, dir: true})
+		l.start()
+		l.rc.setEngagement(keyspaceDegraded)
+		overtake := func() {
+			l.tree.put(20, "busy.mov", feedChild{inode: 22, size: 1})
+			if err := l.rc.reconcileDir(20); err != nil {
+				t.Error(err)
+			}
+		}
+		l.rc.testScanBatch = func(context.Context, string, string) ([]string, error) {
+			if when == "while it reads" {
+				overtake()
+			}
+			return append(l.tree.rows(), "v2:1:0:0:0:0:99:10:unread.mov"), nil
+		}
+		if when != "while it reads" {
+			l.rc.testAfterScanTokenCheck = overtake
+		}
+		l.tree.put(10, "a.mov", feedChild{inode: 11, size: 300, mtime: 1700000060}) // there is something to write
+		if err := l.rc.SyncOnce(); !errors.Is(err, errIncompleteInodeAttrs) {
+			t.Errorf("%s: %v, want errIncompleteInodeAttrs", when, err)
+		}
+		if l.state() == keyspaceEnabled {
+			t.Errorf("%s: trusted", when)
+		}
 	}
 }
 

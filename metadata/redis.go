@@ -3062,6 +3062,14 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 	}
 
 	toUpsert = rc.scannedRows(toUpsert)
+	// Files whose attributes could not be read are not among those that differ,
+	// so such a SCAN never goes on to settleByFolders.
+	unread := func() error {
+		for parent := range retryParents {
+			rc.scheduleAttrRetryWithBackend(parent, token.backend)
+		}
+		return errIncompleteInodeAttrs
+	}
 	if overtaken && !incompleteAttrs {
 		return rc.settleByFolders(token, toUpsert, redisPaths)
 	}
@@ -3102,6 +3110,9 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 			})
 			if err != nil {
 				if errors.Is(err, errScanPublicationInvalidated) || errors.Is(err, ErrMirrorConflict) {
+					if incompleteAttrs {
+						return unread()
+					}
 					return rc.settleByFolders(token, toUpsert, redisPaths)
 				}
 				return fmt.Errorf("bulk insert: %w", err)
@@ -3113,10 +3124,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		}
 	}
 	if incompleteAttrs {
-		for parent := range retryParents {
-			rc.scheduleAttrRetryWithBackend(parent, token.backend)
-		}
-		return errIncompleteInodeAttrs
+		return unread()
 	}
 
 	// Clear local_only flag only for entries that are actually local_only.
