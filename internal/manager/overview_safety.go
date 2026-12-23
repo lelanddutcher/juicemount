@@ -127,6 +127,15 @@ func humanAge(d time.Duration) string {
 	return fmt.Sprintf("%d min", int(d.Minutes()))
 }
 
+// metaDumpTime reads the UTC start time out of a dump's file name.
+func metaDumpTime(name string) (time.Time, bool) {
+	if !strings.HasPrefix(name, "dump-") || !strings.HasSuffix(name, ".json.gz") {
+		return time.Time{}, false
+	}
+	ts, err := time.Parse("2006-01-02-150405", strings.TrimSuffix(strings.TrimPrefix(name, "dump-"), ".json.gz"))
+	return ts, err == nil
+}
+
 // metaBackupFromKeys judges a listing of the volume's meta/ prefix. Keys not
 // named dump-YYYY-MM-DD-HHMMSS.json.gz are ignored; the name carries the UTC
 // start time of the dump (vfs/backup.go).
@@ -134,12 +143,8 @@ func metaBackupFromKeys(keys []string, now time.Time) MetaBackupSection {
 	var newest time.Time
 	n := 0
 	for _, k := range keys {
-		name := k[strings.LastIndex(k, "/")+1:]
-		if !strings.HasPrefix(name, "dump-") || !strings.HasSuffix(name, ".json.gz") {
-			continue
-		}
-		ts, err := time.Parse("2006-01-02-150405", strings.TrimSuffix(strings.TrimPrefix(name, "dump-"), ".json.gz"))
-		if err != nil {
+		ts, ok := metaDumpTime(k[strings.LastIndex(k, "/")+1:])
+		if !ok {
 			continue
 		}
 		n++

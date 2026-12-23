@@ -124,6 +124,9 @@ func main() {
 		MountOwnerGID:            ownerGID,
 		OverviewMetaURL:          *overviewMeta,
 	}
+	if err := manager.CheckStateFolder(cfg); err != nil {
+		log.Fatalf("juicemount-manager does not start: %v", err)
+	}
 	mgr := manager.Register(mux, "", cfg)
 
 	// Teams/seats is intentionally withheld from the RC. Its old account

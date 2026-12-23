@@ -381,6 +381,7 @@ func Register(outer *http.ServeMux, prefix string, cfg Config) *JobManager {
 		return err
 	})
 	sched.Start(context.Background())
+	a.overview.backupWarnings = sched.warnings
 	mux.HandleFunc(prefix+"/api/schedules", a.auth(a.handleSchedules))
 	mux.HandleFunc(prefix+"/api/schedules/", a.auth(a.handleScheduleItem))
 
@@ -900,7 +901,7 @@ func (a *API) submitSavedDestination(w http.ResponseWriter, source, name string,
 		http.Error(w, "destination resolve: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	job, err := a.jobs.SubmitWithEnv(cleaned, destURI, opts, req.TotalBytes, dir, "", env)
+	job, err := a.jobs.SubmitWithEnv(cleaned, destURI, backupOptions(opts), req.TotalBytes, dir, "", env)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

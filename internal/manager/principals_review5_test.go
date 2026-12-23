@@ -55,7 +55,7 @@ func TestH8BStoreCopiedOntoStartedManagerKeepsItsID(t *testing.T) {
 // the reads keep alternating.
 func TestH8BEmptyAckReadKeepsSeenTime(t *testing.T) {
 	oldGrace := proxyOutdatedGrace
-	proxyOutdatedGrace = 200 * time.Millisecond
+	proxyOutdatedGrace = time.Hour // no pause between two reads can pass it
 	t.Cleanup(func() { proxyOutdatedGrace = oldGrace })
 	dir := t.TempDir()
 	s, err := NewPrincipalStore(PrincipalStoreOptions{StatePath: filepath.Join(dir, "store.json"), ProxyDir: dir})
@@ -79,7 +79,9 @@ func TestH8BEmptyAckReadKeepsSeenTime(t *testing.T) {
 	if got := state(); got == proxyOutdated {
 		t.Fatal("setup: outdated before the grace ran")
 	}
-	time.Sleep(proxyOutdatedGrace + 100*time.Millisecond)
+	s.mu.Lock()
+	s.ackSeenAt = s.ackSeenAt.Add(-2 * proxyOutdatedGrace) // the grace passes
+	s.mu.Unlock()
 	if got := state(); got != proxyOutdated {
 		t.Fatalf("setup: state after the grace = %v, want outdated", got)
 	}

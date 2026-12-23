@@ -72,6 +72,7 @@ type Schedule struct {
 	RetainHistory int            `json:"retain_history"`
 	LastRun       int64          `json:"last_run,omitempty"`
 	NextRun       int64          `json:"next_run,omitempty"`
+	LastSuccess   int64          `json:"last_success,omitempty"`
 }
 
 // cronPresets maps friendly names to standard 5-field cron expressions.
@@ -223,6 +224,18 @@ func (s *scheduleStoreImpl) load(rows []scheduleState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rows = append([]scheduleState(nil), rows...)
+	for i := range s.rows {
+		// Rows from builds without these two fields: take the last good run
+		// from the history, and count from now when there is none.
+		for _, h := range s.rows[i].History {
+			if h.State == string(JobDone) && h.FinishedAt > s.rows[i].LastSuccess && h.FinishedAt <= time.Now().UnixMilli() {
+				s.rows[i].LastSuccess = h.FinishedAt
+			}
+		}
+		if s.rows[i].ActiveSince == 0 {
+			s.rows[i].ActiveSince = time.Now().UnixMilli()
+		}
+	}
 }
 
 // Start spins up the cron engine and registers every loaded schedule.
@@ -336,10 +349,13 @@ func (s *scheduleStoreImpl) findRowLocked(name string) int {
 //   - JobManager.Submit error (currently always returns nil)
 //
 // Successful submissions hand off the live job id to the history; the
-// terminal state (done/error/canceled) is reconciled into the row by
-// the JobManager when SaveState fires.
+// terminal state (done/error/canceled) reaches the row through
+// jobsChanged (schedules_health.go).
 func (s *scheduleStoreImpl) fire(name string) {
 	now := time.Now().UnixMilli()
+	// One waiting run is enough: it copies what is there when it starts. An
+	// hourly schedule whose first copy takes a day would queue 24.
+	waiting := s.mgr != nil && s.mgr.scheduleWaits(name)
 	s.mu.Lock()
 	idx := s.findRowLocked(name)
 	if idx < 0 {
@@ -348,7 +364,9 @@ func (s *scheduleStoreImpl) fire(name string) {
 		return
 	}
 	r := s.rows[idx]
-	s.rows[idx].LastRun = now
+	if !waiting {
+		s.rows[idx].LastRun = now
+	}
 	// Recompute NextRun for the API/UI. Best-effort — if the cron
 	// expression somehow stopped parsing (shouldn't, we validated on
 	// upsert), leave the old value.
@@ -362,6 +380,10 @@ func (s *scheduleStoreImpl) fire(name string) {
 	gate := s.sourceGate
 	s.mu.Unlock()
 
+	if waiting {
+		log.Printf("manager: schedule %q: no new run, its last one still waits for its turn", name)
+		return
+	}
 	if r.Paused {
 		// Cron entries for paused schedules are removed by Update; a
 		// fire here means a tight race between Update and the engine's
@@ -408,7 +430,7 @@ func (s *scheduleStoreImpl) fire(name string) {
 	if mgr == nil {
 		return
 	}
-	job, err := mgr.SubmitWithEnv(source, destURI, r.Options, 0, r.Source.Direction, name, env)
+	job, err := mgr.SubmitWithEnv(source, destURI, backupOptions(r.Options), 0, r.Source.Direction, name, env)
 	if err != nil {
 		s.recordHistory(name, scheduleHistoryRow{
 			State:      "error",
@@ -424,12 +446,19 @@ func (s *scheduleStoreImpl) fire(name string) {
 	}
 	s.recordHistory(name, scheduleHistoryRow{
 		JobID:     job.ID,
-		State:     "running",
+		State:     string(JobRunning),
 		StartedAt: now,
 	})
+	s.jobsChanged() // the job may have ended before its row was there
 	if onChange != nil {
 		onChange()
 	}
+}
+
+// backupOptions marks a job as a copy to a saved destination.
+func backupOptions(o SyncOptions) SyncOptions {
+	o.backup = true
+	return o
 }
 
 // recordHistory appends a row to the schedule's history, trimming to
@@ -600,12 +629,17 @@ func (s *scheduleStoreImpl) upsert(sched Schedule, allowReplace bool) error {
 		Cron:          expr,
 		Paused:        sched.Paused,
 		RetainHistory: retain,
+		ActiveSince:   time.Now().UnixMilli(),
 	}
 	if idx >= 0 {
 		// Preserve LastRun + History across updates so a re-save doesn't
 		// blow away the run log.
 		row.LastRun = s.rows[idx].LastRun
 		row.History = s.rows[idx].History
+		row.LastSuccess = s.rows[idx].LastSuccess
+		if old := s.rows[idx]; old.Cron == row.Cron && old.Paused == row.Paused {
+			row.ActiveSince = old.ActiveSince
+		}
 		s.rows[idx] = row
 	} else {
 		s.rows = append(s.rows, row)
@@ -672,6 +706,7 @@ func (s *scheduleStoreImpl) list() []scheduleListItem {
 				RetainHistory: r.RetainHistory,
 				LastRun:       r.LastRun,
 				NextRun:       r.NextRun,
+				LastSuccess:   r.LastSuccess,
 			},
 			History: append([]scheduleHistoryRow(nil), r.History...),
 		})
@@ -723,7 +758,7 @@ func (s *scheduleStoreImpl) runNow(name string) (string, error) {
 	if mgr == nil {
 		return "", errors.New("job manager unavailable")
 	}
-	job, err := mgr.SubmitWithEnv(source, destURI, r.Options, 0, r.Source.Direction, name, env)
+	job, err := mgr.SubmitWithEnv(source, destURI, backupOptions(r.Options), 0, r.Source.Direction, name, env)
 	if err != nil {
 		return "", err
 	}
@@ -736,9 +771,10 @@ func (s *scheduleStoreImpl) runNow(name string) (string, error) {
 	s.mu.Unlock()
 	s.recordHistory(name, scheduleHistoryRow{
 		JobID:     job.ID,
-		State:     "running",
+		State:     string(JobRunning),
 		StartedAt: time.Now().UnixMilli(),
 	})
+	s.jobsChanged() // the job may have ended before its row was there
 	if cb != nil {
 		cb()
 	}
