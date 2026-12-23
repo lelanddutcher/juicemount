@@ -113,11 +113,7 @@ func TestInstalledServiceRunsAtDirect(t *testing.T) {
 	if root, err = filepath.EvalSymlinks(root); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if os.Getenv("JMS_KEEP") == "" {
-			_ = os.RemoveAll(root)
-		}
-	})
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	bin := filepath.Join(root, "b")
 	for _, dir := range []string{bin, filepath.Join(root, "t"), filepath.Join(root, "c"), filepath.Join(root, "s")} {
 		if err := os.Mkdir(dir, 0o700); err != nil {
