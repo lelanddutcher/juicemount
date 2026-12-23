@@ -281,3 +281,18 @@ func newRW(c net.Conn) (*bufio.Reader, *bufio.Writer) { return bufio.NewReader(c
 func direct2(addr string) *redis.Client {
 	return redis.NewClient(&redis.Options{Addr: addr, DB: testDB, Protocol: 3})
 }
+
+// knownVolume records the running Redis as seen, as the proxy does on a
+// volume's first start. A test that writes a format record and counters by
+// hand calls it first: without the record the crash fence takes the volume
+// for one that was just loaded from a dump, and moves the counters.
+func knownVolume(t testing.TB, db *redis.Client) {
+	t.Helper()
+	info, err := db.Info(context.Background(), "server").Result()
+	if err == nil {
+		err = db.Set(context.Background(), LastRunIDKey, parseInfoRunID(info), 0).Err()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}

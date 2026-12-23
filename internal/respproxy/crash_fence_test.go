@@ -152,8 +152,8 @@ func (f *fakeCrashFenceRedis) serve(c net.Conn) {
 				reply = f.failEval
 			} else if f.readOnly {
 				reply = "-READONLY You can't write against a read only replica.\r\n"
-			} else if len(args) >= 9 && string(args[1]) == crashFenceLua {
-				curr := string(args[7])
+			} else if len(args) >= 16 && string(args[1]) == crashFenceLua {
+				curr := string(args[9])
 				if f.lastKey == curr {
 					reply = "*2\r\n$5\r\nmatch\r\n:0\r\n"
 				} else if f.lastKey == "" && len(f.counters) == 0 {
@@ -619,5 +619,111 @@ func TestCrashFenceMidRunRestartImmediateAllocFenced(t *testing.T) {
 	want2 := want + CrashFenceIDMargin + 4096
 	if v2.Type != ':' || v2.Int != want2 {
 		t.Fatalf("post-recovery INCRBY nextchunk 4096 = %+v, want :%d", v2, want2)
+	}
+}
+
+// `juicefs load` sets the counters just above the highest number in the dump
+// and never writes LastRunIDKey: a number that was handed out after the dump
+// must not be handed out again, whenever the proxy meets the loaded volume.
+func TestCrashFenceAfterMetadataRestore(t *testing.T) {
+	addr := redisAddr(t, false)
+	rdb := direct(t, addr)
+	ctx := ctx5(t)
+	get := func(key string) int64 {
+		t.Helper()
+		n, err := rdb.Get(ctx, key).Int64()
+		if err != nil {
+			t.Fatalf("GET %s: %v", key, err)
+		}
+		return n
+	}
+	load := func() { // what `juicefs load` leaves behind
+		t.Helper()
+		if err := rdb.FlushDB(ctx).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rdb.MSet(ctx, "setting", `{"Name":"zpool"}`, "nextchunk", 10, "nextinode", 12, "nextsession", 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noPoll := func(c *Config) { c.ModePoll = time.Hour }
+
+	// Loaded while the proxy was stopped.
+	load()
+	tp := startProxy(t, addr, ModeEnforce, noPoll)
+	for _, k := range []string{"nextchunk", "nextinode", "nextsession"} {
+		if n := get(k); n < restoreFenceBase {
+			t.Fatalf("%s = %d after a restore, want at least %d", k, n, restoreFenceBase)
+		}
+	}
+	if rdb.Exists(ctx, LastRunIDKey).Val() != 1 {
+		t.Fatal("the restore fence did not record the run")
+	}
+	if n := get(InodeMarkKey); n != 12 {
+		t.Fatalf("the inode mark is %d, want 12: no skipped number was handed out", n)
+	}
+	_ = tp.Close()
+	before := get("nextchunk")
+	tp = startProxy(t, addr, ModeEnforce, noPoll)
+	if n := get("nextchunk"); n != before {
+		t.Fatalf("a proxy restart after the restore moved nextchunk from %d to %d", before, n)
+	}
+	_ = tp.Close()
+
+	// The same dump again, a second later: above what the first restore used.
+	used := before + 500
+	time.Sleep(time.Second)
+	load()
+	tp = startProxy(t, addr, ModeEnforce, noPoll)
+	if n := get("nextchunk"); n <= used {
+		t.Fatalf("second restore: nextchunk = %d, not above %d, which the first restore handed out", n, used)
+	}
+	_ = tp.Close()
+
+	// Loaded while the proxy runs, seen by no poll: the first allocation waits for the fence.
+	if err := rdb.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	tp = startProxy(t, addr, ModeEnforce, noPoll)
+	mac := tp.raw(t)
+	mac.login("mac1")
+	load()
+	if v := mac.do("INCRBY", "nextchunk", "4096"); v.Type != ':' || v.Int < restoreFenceBase {
+		t.Fatalf("first allocation after a load under a running proxy = %+v, want at least %d", v, restoreFenceBase)
+	}
+	_ = tp.Close()
+
+	// A counter near its limit: nothing moves, and nothing is handed out.
+	load()
+	if err := rdb.Set(ctx, "nextinode", strconv.FormatUint(TrashInode-uint64(restoreFenceBase), 10), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	tp = startProxy(t, addr, ModeEnforce, noPoll)
+	if n := get("nextchunk"); n != 10 {
+		t.Fatalf("nextinode at its limit: nextchunk = %d, want 10", n)
+	}
+	mac = tp.raw(t)
+	mac.login("mac1")
+	mustDeny(t, mac.do("INCRBY", "nextchunk", "4096"), ReasonProxyFenced, "allocation while the restore fence is blocked")
+}
+
+// A volume that was just formatted has handed out no number: it starts low.
+func TestCrashFenceFreshFormatStartsLow(t *testing.T) {
+	addr := redisAddr(t, false)
+	rdb := direct(t, addr)
+	ctx := ctx5(t)
+	tp := startProxy(t, addr, ModeEnforce, func(c *Config) { c.ModePoll = time.Hour })
+	if err := rdb.Set(ctx, "setting", `{"Name":"zpool"}`, 0).Err(); err != nil { // juicefs format
+		t.Fatal(err)
+	}
+	mac := tp.raw(t)
+	mac.login("mac1")
+	if v := mac.do("INCRBY", "nextchunk", "4096"); v.Type != ':' || v.Int != 4096 {
+		t.Fatalf("first allocation on a new volume = %+v, want 4096", v)
+	}
+	_ = tp.Close()
+	startProxy(t, addr, ModeEnforce)
+	if n, err := rdb.Get(ctx, "nextchunk").Int64(); err != nil || n != 4096 {
+		t.Fatalf("nextchunk after a proxy restart = %d (%v), want 4096", n, err)
 	}
 }

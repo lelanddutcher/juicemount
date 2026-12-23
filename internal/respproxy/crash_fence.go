@@ -23,52 +23,88 @@ const LastRunIDKey = "jmproxy:v1:last_run_id"
 // to TrashInode (~9.22e18) and int64 limits.
 const CrashFenceIDMargin int64 = 1_000_000
 
+// restoreFenceBase is the least that the counters rise by when the volume
+// was loaded from a metadata dump. `juicefs load` does not keep the counters
+// of the dump: it sets them just above the highest number that a file in the
+// dump uses. Every number handed out after the dump would then be handed out
+// again, and a cache that still holds a lost file's blocks would answer reads
+// of a new file with them. The proxy cannot know how many numbers were lost,
+// so the step is far above any real count, and restoreFenceMargin adds the
+// time in milliseconds: a second restore of the same dump then lands above
+// the numbers used after the first one.
+const restoreFenceBase int64 = 1_000_000_000
+
+func restoreFenceMargin(now time.Time) int64 {
+	return restoreFenceBase + max(now.UnixMilli(), 0)
+}
+
+// volumeFormatKey is JuiceFS's volume format record. It exists from `juicefs
+// format` or `juicefs load` on.
+const volumeFormatKey = "setting"
+
 // crashFenceLua atomically checks and updates LastRunIDKey and bumps existing
 // JuiceFS allocator counters when Redis restarted with a different run_id.
 //
 // Invariants:
 //  1. prev == curr ("match"): proxy-only restart against the same Redis
 //     instance; no counters are bumped.
-//  2. prev absent and no counter exists ("unformatted"): DB is unformatted;
-//     neither LastRunIDKey nor any counter key is created.
-//  3. prev absent and at least one counter exists ("init"): first startup on a
-//     formatted DB; records curr in LastRunIDKey without bumping existing
-//     values so initial boot / tests with seeded counters keep exact IDs, and
-//     every subsequent Redis restart observes prev ~= curr.
-//  4. prev present and prev ~= curr ("fenced"): genuine Redis restart after a
-//     recorded run. Every existing counter among nextchunk, nextinode, and
-//     nextsession is validated (string type, canonical Redis integer, and
-//     post-bump value within int64 and strictly below TrashInode for nextinode)
-//     in a read-only pass BEFORE any INCRBY executes, so a corrupt or
-//     near-overflow counter never causes partial mutations or repeated bumps.
-//     Decimal string comparisons avoid Lua 5.1's 53-bit double precision limit.
+//  2. prev absent, no format record and no counter ("unformatted"): DB is
+//     unformatted; neither LastRunIDKey nor any counter key is created.
+//  3. prev absent and only one of format record and counters exists ("init"):
+//     a volume that was just formatted has no counters yet, so no number was
+//     handed out; records curr in LastRunIDKey without bumping, and every
+//     subsequent Redis restart observes prev ~= curr.
+//  4. prev absent, but the volume has a format record and counters
+//     ("restored"): `juicefs load` writes both in one transaction and never
+//     writes LastRunIDKey, so the counters may lie below numbers that were
+//     already handed out. They are bumped by the restore margin. A volume that
+//     ran until now with a proxy from before the fence looks the same; one
+//     extra bump does it no harm. InodeMarkKey, if absent, is set to nextinode
+//     as it was before the bump: the numbers that the bump skips were not
+//     handed out.
+//  5. prev present and prev ~= curr ("fenced"): genuine Redis restart after a
+//     recorded run; the counters are bumped by CrashFenceIDMargin.
+//
+// For 4 and 5, every existing counter among nextchunk, nextinode, and
+// nextsession is validated (string type, canonical Redis integer, and
+// post-bump value within int64 and strictly below TrashInode for nextinode)
+// in a read-only pass BEFORE any INCRBY executes, so a corrupt or
+// near-overflow counter never causes partial mutations or repeated bumps.
+// Decimal string comparisons avoid Lua 5.1's 53-bit double precision limit.
 //
 // KEYS[1] = LastRunIDKey
 // KEYS[2] = nextchunk
 // KEYS[3] = nextinode
 // KEYS[4] = nextsession
+// KEYS[5] = volumeFormatKey
+// KEYS[6] = InodeMarkKey
 // ARGV[1] = current Redis run_id
 // ARGV[2] = margin (CrashFenceIDMargin)
 // ARGV[3] = max safe pre-bump value for nextchunk/nextsession (MaxInt64 - margin)
 // ARGV[4] = max safe pre-bump value for nextinode (TrashInode - margin - 1)
+// ARGV[5..7] = the same three values for the restore margin
 const crashFenceLua = `local prev = redis.call('GET', KEYS[1])
 local curr = ARGV[1]
-local margin = tonumber(ARGV[2])
+local margin, maxCount, maxInode, status = ARGV[2], ARGV[3], ARGV[4], 'fenced'
 if prev == curr then
   return {'match', 0}
 end
 local existing = {}
-for i = 2, #KEYS do
+for i = 2, 4 do
   if redis.call('EXISTS', KEYS[i]) == 1 then
     existing[#existing + 1] = i
   end
 end
 if not prev then
-  if #existing == 0 then
+  local formatted = redis.call('EXISTS', KEYS[5]) == 1
+  if #existing == 0 and not formatted then
     return {'unformatted', 0}
   end
-  redis.call('SET', KEYS[1], curr)
-  return {'init', 0}
+  if #existing == 0 or not formatted then
+    redis.call('SET', KEYS[1], curr)
+    return {'init', 0}
+  end
+  margin, maxCount, maxInode, status = ARGV[5], ARGV[6], ARGV[7], 'restored'
 end
 local function validInt(raw, maxPos)
   if type(raw) ~= 'string' or #raw == 0 then return false end
@@ -89,17 +125,20 @@ for _, idx in ipairs(existing) do
     return redis.error_reply('crash fence: counter ' .. KEYS[idx] .. ' has non-string type')
   end
   local raw = redis.call('GET', KEYS[idx])
-  local maxPos = ARGV[3]
-  if idx == 3 then maxPos = ARGV[4] end
+  local maxPos = maxCount
+  if idx == 3 then maxPos = maxInode end
   if not validInt(raw, maxPos) then
     return redis.error_reply('crash fence: counter ' .. KEYS[idx] .. ' invalid or would overflow')
   end
+end
+if status == 'restored' then
+  redis.call('SETNX', KEYS[6], redis.call('GET', KEYS[3]) or '0')
 end
 for _, idx in ipairs(existing) do
   redis.call('INCRBY', KEYS[idx], margin)
 end
 redis.call('SET', KEYS[1], curr)
-return {'fenced', #existing}`
+return {status, #existing}`
 
 // parseInfoRunID extracts the run_id field from a Redis `INFO server` reply.
 func parseInfoRunID(info string) string {
@@ -195,13 +234,15 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 		return nil
 	}
 
-	maxSafeInt64 := strconv.FormatInt(math.MaxInt64-CrashFenceIDMargin, 10)
-	maxSafeInode := strconv.FormatUint(TrashInode-uint64(CrashFenceIDMargin)-1, 10)
-	res, err := p.side.Do(p.cfg.VolumeDB, strArgs(
-		"EVAL", crashFenceLua, "4",
-		LastRunIDKey, "nextchunk", "nextinode", "nextsession",
-		runID, strconv.FormatInt(CrashFenceIDMargin, 10), maxSafeInt64, maxSafeInode,
-	)...)
+	args := []string{"EVAL", crashFenceLua, "6",
+		LastRunIDKey, "nextchunk", "nextinode", "nextsession", volumeFormatKey, InodeMarkKey, runID}
+	restoreMargin := restoreFenceMargin(checkedAt)
+	for _, margin := range []int64{CrashFenceIDMargin, restoreMargin} {
+		args = append(args, strconv.FormatInt(margin, 10),
+			strconv.FormatInt(math.MaxInt64-margin, 10),
+			strconv.FormatUint(TrashInode-uint64(margin)-1, 10))
+	}
+	res, err := p.side.Do(p.cfg.VolumeDB, strArgs(args...)...)
 	if err != nil {
 		p.fenceDirty.Store(true)
 		p.fenceBlocked.Store(true)
@@ -230,8 +271,9 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 	bumped := res.Elems[1].Int
 	switch status {
 	case "unformatted":
-		// Do not cache fencedRunID so the fence arms as soon as the DB is formatted.
-		p.fenceDirty.Store(false)
+		// Do not cache fencedRunID, and check again before the next number is
+		// handed out: the volume may be formatted or loaded at any moment.
+		p.fenceDirty.Store(true)
 		p.fenceBlocked.Store(false)
 		p.fenceCheckedAt = checkedAt
 		return nil
@@ -255,6 +297,14 @@ func (p *Proxy) checkCrashFenceCoalesced(reqStart time.Time) error {
 		p.fenceCheckedAt = checkedAt
 		p.Logf("respproxy: crash fence: Redis run_id changed to %s; bumped %d existing counter(s) by +%d",
 			runID, bumped, CrashFenceIDMargin)
+		return nil
+	case "restored":
+		p.fencedRunID = runID
+		p.fenceDirty.Store(false)
+		p.fenceBlocked.Store(false)
+		p.fenceCheckedAt = checkedAt
+		p.Logf("respproxy: crash fence: this volume has no %s: it was loaded from a dump, or last ran with an older proxy; bumped %d existing counter(s) by +%d so that no lost number is used again",
+			LastRunIDKey, bumped, restoreMargin)
 		return nil
 	default:
 		p.fenceDirty.Store(true)
