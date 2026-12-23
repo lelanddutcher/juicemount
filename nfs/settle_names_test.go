@@ -565,3 +565,28 @@ func TestStatusOfNamesInWork(t *testing.T) {
 	}
 	discardFailedNamespaceForTest(jfs.handler)
 }
+
+// A save can wait here without a row. CREATE says "exists" for it, so it has to
+// make the row, or the save is never recorded as uploaded.
+func TestCreateOfASaveWithoutARowMakesTheRow(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	entry, err := spool.OpenWrite("a.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.ReleaseHandle()
+	if row := jfs.handler.store.LookupByPath("a.mov"); row != nil || entry.Inode() != 0 {
+		t.Fatalf("precondition: row %+v, inode %d", row, entry.Inode())
+	}
+	if st := newWireClient(t, jfs).create("a.mov"); st != nfslib.NFSStatusExist {
+		t.Fatalf("CREATE = %v, want exists", st)
+	}
+	body := patternedPayload(4096, 3)
+	simulateNFSCreateThenWrite(t, jfs, "a.mov", body, 4096)
+	spool.sweepOnce(0)
+	untilNothingHeld(t, spool, d)
+	requireVolume(t, root, "a.mov", body)
+	if fi, ok := jfs.StatCacheOnly("a.mov"); !ok || fi.Size() != 4096 {
+		t.Fatalf("LOOKUP does not find the file: %v %+v", ok, fi)
+	}
+}

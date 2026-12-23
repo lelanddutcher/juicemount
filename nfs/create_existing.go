@@ -136,9 +136,10 @@ func (jfs *juiceFS) nameOnlyInDatabase(filename string) (bool, error) {
 // createOfExisting answers an UNCHECKED create of a name that is taken.
 func (jfs *juiceFS) createOfExisting(filename string, how nfslib.CreateHow) (billy.File, error) {
 	if spool := jfs.handler.spool.Load(); spool != nil {
-		// The file is found under the inode of its waiting save.
-		if save, ok := spool.LookupActive(filename); ok && save.Inode() != 0 {
-			if row := jfs.handler.store.LookupByPath(filename); row == nil || row.Inode != save.Inode() {
+		// The file is found under the inode of its waiting save. Without a row the
+		// upload of that save could never be recorded.
+		if save, ok := spool.LookupActive(filename); ok {
+			if row := jfs.handler.store.LookupByPath(filename); row == nil || (save.Inode() != 0 && row.Inode != save.Inode()) {
 				if err := jfs.handler.settleName(filename); err != nil {
 					return nil, err
 				}
