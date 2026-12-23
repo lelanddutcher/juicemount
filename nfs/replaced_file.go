@@ -115,6 +115,7 @@ func (h *JuiceMountHandler) SettleHandle(handle []byte, name string, cause error
 		return cause
 	}
 	name = strings.TrimPrefix(name, "/")
+	file := h.fileOf(inode)
 	elsewhere := func() bool {
 		e := h.store.LookupByInode(inode)
 		return e == nil || e.Path != name // the next look at the handle tells
@@ -123,24 +124,24 @@ func (h *JuiceMountHandler) SettleHandle(handle []byte, name string, cause error
 	if elsewhere() {
 		return nil
 	}
-	if rc == nil || syntheticInode(inode) || h.store.SavedOver(inode, name) {
+	if rc == nil || syntheticInode(file) || h.store.SavedOver(inode, name) {
 		return cause
 	}
 	answer := error(nil)
-	if err := h.settling.settle(settleKey(inode, name), func(wait time.Duration) bool {
+	if err := h.settling.settle(settleKey(file, name), func(wait time.Duration) bool {
 		if elsewhere() {
 			return true
 		}
-		if fi, ok := h.lstatRel(metrics.FUSESrcForeground, name, wait); ok && fi != nil && statInode(fi) == inode {
+		if fi, ok := h.lstatRel(metrics.FUSESrcForeground, name, wait); ok && fi != nil && statInode(fi) == file {
 			return true // it is here after all
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		defer cancel()
-		there, parent, err := rc.OnVolume(ctx, inode)
+		there, parent, err := rc.OnVolume(ctx, file)
 		if err == nil && !there {
 			answer = cause
 		} else if err == nil {
-			rc.RereadFile(ctx, inode, parent, name)
+			rc.RereadFile(ctx, file, parent, name)
 		}
 		return answer != nil
 	}); errors.Is(err, os.ErrNotExist) { // the volume has it, and this mirror never gets it
@@ -149,6 +150,13 @@ func (h *JuiceMountHandler) SettleHandle(handle []byte, name string, cause error
 		return err
 	}
 	return answer
+}
+
+// fileOf is the inode on the volume of the file that a handle with inode means,
+// or inode while none is known (metadata/file_identity.go).
+func (h *JuiceMountHandler) fileOf(inode uint64) uint64 {
+	file, _ := h.store.FileOnVolume(inode)
+	return file
 }
 
 // movedAway reports that the file of row e is not at its path, where found is (0:
@@ -320,6 +328,7 @@ func (s *settling) settle(key string, try func(wait time.Duration) bool) error {
 // awaitFile resolves the handle of a file or folder the mirror has no row for.
 // nil and no error: the volume does not have it either.
 func (h *JuiceMountHandler) awaitFile(inode uint64) (e *metadata.Entry, err error) {
+	inode = h.fileOf(inode)
 	if syntheticInode(inode) || h.redisClient.Load() == nil {
 		return nil, nil
 	}
@@ -340,10 +349,15 @@ func (h *JuiceMountHandler) awaitFile(inode uint64) (e *metadata.Entry, err erro
 // with that one when its own file is gone: editors save this way. But a teammate
 // can have renamed the file and saved a new one under the old name. Then the
 // handle belongs to the renamed file, and a WRITE would damage the other. The
-// handle of a save of this Mac stays with the save (saved_names.go).
+// handle of a save of this Mac stays with the save (saved_names.go), and this
+// Mac's own next version of the file is the file (metadata/file_identity.go).
 func (h *JuiceMountHandler) followFile(inode uint64, e *metadata.Entry, kind metadata.WaitKind) (*metadata.Entry, error) {
 	rc := h.redisClient.Load()
-	if e.Inode == inode || syntheticInode(inode) || rc == nil || pin.IsOffline() || h.goneInodes.has(inode) || h.store.SavedOver(inode, e.Path) {
+	if h.store.SameFile(e.Inode, inode) || h.store.SavedOver(inode, e.Path) {
+		return e, nil
+	}
+	inode = h.fileOf(inode)
+	if syntheticInode(inode) || rc == nil || pin.IsOffline() || h.goneInodes.has(inode) {
 		return e, nil
 	}
 	var unknown error

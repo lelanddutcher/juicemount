@@ -1768,7 +1768,32 @@ func (s *Store) lookupByInodeRAM(inode uint64) *Entry {
 			e = at
 		}
 	}
+	if syntheticInode(inode) {
+		if at := s.volumeRowLocked(inode, e); at != nil {
+			e = at
+		}
+	}
 	return e.snapshot()
+}
+
+// volumeRowLocked returns the row that has the volume's inode of the file with
+// the local number inode, or nil. e is what the number leads to. Its row can
+// still be at the name that a teammate renamed the file away from, or hold the
+// file that took this name. A save that waits here keeps its own row.
+func (s *Store) volumeRowLocked(inode uint64, e *Entry) *Entry {
+	file, known := s.fileInodes.of(inode)
+	if !known {
+		return nil
+	}
+	now := s.fileInodes.now(file)
+	at := s.inodeCache[now]
+	if at == nil || at.Inode != now || s.pathCache[at.Path] != at {
+		return nil
+	}
+	if e != nil && e.Inode == inode && s.pathCache[e.Path] == e && (e.LocalOnly || s.savePending(e.Path)) {
+		return nil
+	}
+	return at
 }
 
 // LookupByPath returns the entry at the given path, or nil.
