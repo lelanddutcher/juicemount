@@ -267,6 +267,25 @@ func TestCatchUpsOfATeamAreSpread(t *testing.T) {
 	}
 }
 
+// On a far link the first gap after the start of the app is caught up at once:
+// the SCAN at the start does not count for the pace.
+func TestFirstGapOnAFarLinkDoesNotWait(t *testing.T) {
+	t.Setenv("JM_WAN_MODE", "1")
+	l := newFeedLab(t)
+	l.start()
+	wait := func() time.Duration {
+		l.rc.catchUp.mu.Lock()
+		defer l.rc.catchUp.mu.Unlock()
+		return l.rc.catchUp.waitLocked(time.Now(), onFarLink())
+	}
+	before := l.scans.Load()
+	l.srv.cut()
+	l.wait("the catch-up", func() bool { return l.scans.Load() == before+1 && l.state() == keyspaceEnabled })
+	if d := wait(); d < 9*time.Minute || d > catchUpFarEvery {
+		t.Errorf("the next one waits %s", d)
+	}
+}
+
 // A SCAN that a new cut ends was in vain, also when no session is open at that
 // moment; one that made the list whole was not.
 func TestScanThatACutEndsIsInVain(t *testing.T) {

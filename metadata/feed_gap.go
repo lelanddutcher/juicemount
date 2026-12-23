@@ -198,8 +198,8 @@ type catchUp struct {
 	lastGap   time.Time     // when the last session ended or a batch was dropped
 	series    bool          // the last two of those came within catchUpRepeat
 	notBefore time.Time     // the random wait (catchUpSpread)
-	lastStart time.Time     // the last SCAN's start
-	lastEnd   time.Time     // its end
+	lastStart time.Time     // when the last SCAN after a gap began
+	lastEnd   time.Time     // the last SCAN's end
 	lastCost  time.Duration // and how long it took
 	again     bool          // it did not settle the matter
 	resumes   bool          // the link failed under it: the next one reads on from there
@@ -335,7 +335,10 @@ func (rc *RedisClient) runCatchUp() {
 		err := rc.syncUnlessDone()
 		trusted := keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled
 		c.mu.Lock()
-		c.lastStart, c.lastEnd, c.lastCost = start, time.Now(), time.Since(start)
+		if !c.lastGap.IsZero() { // the SCAN at the start of the app does not count
+			c.lastStart = start
+		}
+		c.lastEnd, c.lastCost = time.Now(), time.Since(start)
 		c.again = !trusted
 		c.resumes = err != nil && !errors.Is(err, errScanOutdated)
 		switch {
@@ -586,23 +589,30 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 		order = append(order, key)
 	}
 	sort.Strings(order) // a folder before those in it
-	folders := make([]uint64, 0, len(order))
+	type folder struct {
+		key   string
+		inode uint64
+	}
+	folders := make([]folder, 0, len(order))
 	for _, key := range order {
 		// A folder the mirror does not have is reached from the one above.
 		inode := rc.folderInode(key)
 		if _, done := settled[inode]; inode != 0 && !done {
-			folders = append(folders, inode)
+			folders = append(folders, folder{key, inode})
 		}
 	}
 	more := len(folders) - lateFolderMax
 	if more > 0 {
 		folders = folders[:lateFolderMax]
 	}
-	for _, inode := range folders {
-		if err := rc.reconcileDirWithBackend(inode, token.backend); err != nil {
+	for _, f := range folders {
+		if rc.folderInode(f.key) != f.inode {
+			continue // the read of the folder above moved or removed it
+		}
+		if err := rc.reconcileDirWithBackend(f.inode, token.backend); err != nil {
 			return err
 		}
-		settled[inode] = struct{}{}
+		settled[f.inode] = struct{}{}
 	}
 	if more > 0 {
 		jmlog.Info("metadata feed: the volume is in use and many folders differ; read some, the next SCAN goes on",
