@@ -119,6 +119,11 @@
   took its name. The application gets "stale file handle" and nothing is written.
 - When macOS sends a rename again because the answer was late, the save is no
   longer deleted or hidden, and its temporary name does not stay in the list.
+- A second save into a file whose upload was just ending no longer gets lost. If
+  the application used the file at that moment, the upload started again later,
+  and when both versions had the same length it took the first one for finished
+  and dropped the second. With another length the second save could arrive as
+  a conflict copy.
 - Saves of one Mac no longer get stuck, turn into conflict copies, end empty or
   leave deleted names behind when the news of its own earlier change comes back
   late. A write that could not be taken at that moment is sent again by macOS

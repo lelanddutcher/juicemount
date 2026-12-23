@@ -233,6 +233,10 @@ func (s *SpoolStore) MarkReady(id int64, size int64, sha []byte) error {
 // with holes. Such rows keep the normal ready->draining path and return false.
 // A concurrent drainer wins by changing ready->draining first, in which case
 // this CAS also returns false and the caller waits/defers to the backend path.
+//
+// A stage that an earlier upload installed holds the bytes from before this
+// write. The mark that says "complete" goes, or the next upload would take that
+// file for this save when both have one length (stagedClaimAdoptable).
 func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
@@ -244,10 +248,11 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 		return false, err
 	}
 	res, err := s.db.Exec(
-		`UPDATE spool_entries SET drain_state=?, updated_at=?
+		`UPDATE spool_entries SET drain_state=?, updated_at=?,
+		 base_mtime_ns=CASE WHEN base_ctime_ns=? AND base_mtime_ns=? THEN 0 ELSE base_mtime_ns END
 		 WHERE id=? AND drain_state=? AND punched_end=0
 		 AND retired_by=0 AND NOT EXISTS (SELECT 1 FROM spool_bindings WHERE spool_id=?)`,
-		DrainWriting, now, id, DrainReady, id,
+		DrainWriting, now, spoolBaseCtimeClaim, spoolBaseClaimStaged, id, DrainReady, id,
 	)
 	if err != nil {
 		return false, fmt.Errorf("spool reopen ready %d: %w", id, err)

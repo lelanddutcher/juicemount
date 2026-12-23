@@ -603,7 +603,10 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		mtimeNs = mtime.UnixNano()
 	}
 	mayHaveLanded := lerr == nil && !tainted && replaceMayHaveLanded(row, base, &st, mtimeNs)
-	compare := claimedFile && st.Size > 0 && st.Size <= row.Size && !claimedOriginal(base, &st)
+	original := claimedOriginal(base, &st)
+	// The recorded file may be rewritten without a look at its bytes. With the
+	// length of this save it can hold all of them already (requeueUnadmitted).
+	compare := claimedFile && st.Size > 0 && st.Size <= row.Size && (!original || st.Size == row.Size)
 	if (compare || mayHaveLanded) && !own.covers(&st) {
 		if op != nil {
 			op.finish(nil)
@@ -650,8 +653,9 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		inPlace, why := drainBaseAllowsInPlace(base, &st, tainted)
 		switch {
 		case !claimedFile:
-		case st.Size > row.Size && !claimedOriginal(base, &st):
+		case st.Size > row.Size && !original:
 			inPlace, why = false, "the file changed after this drain started writing it"
+		case compare && original && own.why != "":
 		case compare:
 			inPlace, why, keep = own.why == "", own.why, own.keep
 		}

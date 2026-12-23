@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -218,12 +220,7 @@ func (b *drainBatcher) commitExactCohort(batch []pendingDrain) {
 	for _, p := range batch {
 		op := d.onDrainAdmission(p.row.NFSPath)
 		if op == nil {
-			if ok, err := d.spool.Meta().RequeueUnadmittedDrain(itemsForPending(p)); err != nil || !ok {
-				log.Printf("drainer: lease refusal could not requeue row %d: %v", p.row.ID, err)
-			}
-			if err := p.closeFD(); err != nil {
-				log.Printf("drainer: close refused row %d: %v", p.row.ID, err)
-			}
+			d.requeueUnadmitted(&p)
 			continue
 		}
 		ready = append(ready, admitted{p: p, op: op})
@@ -375,9 +372,7 @@ func (d *Drainer) completeInline(p pendingDrain) {
 	if d.onDrainAdmission != nil {
 		op = d.onDrainAdmission(p.row.NFSPath)
 		if op == nil {
-			if ok, err := d.spool.Meta().RequeueUnadmittedDrain(itemsForPending(p)); err != nil || !ok {
-				log.Printf("drainer: inline lease refusal could not requeue row %d: %v", p.row.ID, err)
-			}
+			d.requeueUnadmitted(&p)
 			return
 		}
 		defer op.finish(nil)
@@ -494,6 +489,39 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 	if d.onDrainSucceeded != nil {
 		d.onDrainSucceeded(p.row.NFSPath)
 	}
+}
+
+// requeueUnadmitted makes a row wait again whose bytes are all on the server:
+// something else uses the name, so the upload could not end. Until the retry
+// the application can save into the same row. So the row records the server's
+// file as it is now: it is this row's, whatever the local copy holds then.
+func (d *Drainer) requeueUnadmitted(p *pendingDrain) {
+	if err := p.closeFD(); err != nil {
+		log.Printf("drainer: close refused row %d: %v", p.row.ID, err)
+	} else if err := d.claimUploaded(p); err != nil {
+		log.Printf("drainer: record the uploaded file of refused row %d: %v", p.row.ID, err)
+	}
+	if ok, err := d.spool.Meta().RequeueUnadmittedDrain(itemsForPending(*p)); err != nil || !ok {
+		log.Printf("drainer: lease refusal could not requeue row %d: %v", p.row.ID, err)
+	}
+}
+
+// claimUploaded records nothing if the name's file is not what this upload left
+// there: the retry then compares its bytes.
+func (d *Drainer) claimUploaded(p *pendingDrain) error {
+	local, err := os.Stat(p.row.SpoolFile)
+	if err != nil {
+		return err
+	}
+	st, err := d.nsLstatUnix(d.nsRoute(), p.dest)
+	if err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || !backingIdentityMatches(0, uint64(st.Ino), p.backingIdentity) ||
+		st.Size != p.n || st.Mtim.Nano() != local.ModTime().UnixNano() {
+		return nil
+	}
+	return d.spool.Meta().ClaimDrainBaseOver(p.row.ID, uint64(st.Ino), st.Mtim.Nano(), st.Ctim.Nano(), st.Size)
 }
 
 // commitItem is itemsForPending with the number that the save's handles carry.
