@@ -3,6 +3,7 @@ package nfs
 import (
 	"context"
 	"fmt"
+	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"os"
 	"path"
 	"path/filepath"
@@ -625,5 +626,31 @@ func TestOpenAheadNeedsTheSecondLook(t *testing.T) {
 	}
 	if q := queued(a); len(q) != 0 {
 		t.Fatalf("%d opens queued although nobody can be asked about a file", len(q))
+	}
+}
+
+// /metrics must show what the open-ahead did: without the three counts, a run
+// on a Mac cannot tell "it did not run" from "it ran and did not help".
+func TestOpenAheadIsReportedInMetrics(t *testing.T) {
+	jfs, _ := aheadBin(t, 10)
+	h := jfs.handler
+	saved := currentFDStats.Load()
+	t.Cleanup(func() { currentFDStats.Store(saved) })
+	publishFDStatsSource(NewFDPool(), nil, nil)
+	before := metrics.Default().Snapshot().FDPool
+	if before == nil {
+		t.Fatal("the metrics have no fd_pool section")
+	}
+	a := newOpenAhead(h)
+	a.open(aheadClip(1))
+	a.open(aheadClip(2))
+	h.testFileVersion = func(string, uint64) (string, error) { return "another version", nil }
+	aheadRead(t, jfs, aheadClip(1)) // the file "changed": the handle is refused
+	ino := aheadInode(t, jfs, aheadClip(2))
+	a.kept = []aheadHandle{{ino, time.Now()}}
+	a.sweep(time.Now().Add(openAheadKeep)) // nobody read clip 2
+	after := metrics.Default().Snapshot().FDPool
+	if got := [3]int64{after.AheadOpens - before.AheadOpens, after.AheadChanged - before.AheadChanged, after.AheadUnused - before.AheadUnused}; got != [3]int64{2, 1, 1} {
+		t.Fatalf("opened, changed, unused = %v, want [2 1 1]", got)
 	}
 }

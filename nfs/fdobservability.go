@@ -87,7 +87,8 @@ func init() {
 		if !ok {
 			return nil // absent, not zero — see the note above
 		}
-		snap := &metrics.FDPoolSnapshot{Open: open, Active: active}
+		snap := &metrics.FDPoolSnapshot{Open: open, Active: active, AheadOpens: openAheadOpens.Load(),
+			AheadUnused: openAheadDrops.Load(), AheadChanged: openAheadRefused.Load()}
 		if src.memBuf != nil {
 			buffered, totalMB, hits, misses, evicts := src.memBuf.Stats()
 			snap.MemBufEntries = buffered

@@ -453,6 +453,13 @@ type FDPoolSnapshot struct {
 	MemBufHits    int64   `json:"membuf_hits"`
 	MemBufMisses  int64   `json:"membuf_misses"`
 	MemBufEvicts  int64   `json:"membuf_evicts"`
+
+	// Read handles that were opened before a client asked for the file
+	// (nfs/open_ahead.go): all of them, those that nobody used in their keep
+	// time, and those whose file had changed when a client came.
+	AheadOpens   int64 `json:"ahead_opens"`
+	AheadUnused  int64 `json:"ahead_unused"`
+	AheadChanged int64 `json:"ahead_changed"`
 }
 
 // NetworkSnapshot mirrors the netprofile link estimate for /metrics.
