@@ -1,0 +1,48 @@
+name: backup-lab
+
+# The backup lab (test/backup-lab): back up a volume through the Manager to
+# each destination kind (S3, B2, SFTP, WebDAV, folder, JuiceFS) on a real
+# server in a container, restore into an empty folder, compare every SHA-256.
+# It fails when any check is wrong.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'test/backup-lab/**'
+      - 'internal/manager/destinations*.go'
+      - 'internal/manager/schedules*.go'
+      - 'internal/manager/sync*.go'
+      - 'internal/manager/jobs.go'
+      - 'internal/manager/state.go'
+      - 'cmd/juicemount-manager/**'
+      - 'server/docker-compose.yml'
+      - 'server/juicemount-manager/Dockerfile'
+      - 'third_party/juicefs/cmd/sync.go'
+      - 'third_party/juicefs/cmd/jm_sync_login.go'
+      - 'third_party/juicefs/pkg/sync/**'
+      - 'third_party/juicefs/pkg/object/**'
+      - '.github/workflows/backup-lab.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Back up to every kind and restore
+        run: |
+          set -o pipefail
+          test/backup-lab/lab.py | tee backup-lab.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: backup-lab-results
+          path: backup-lab.txt
+          if-no-files-found: warn

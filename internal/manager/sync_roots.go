@@ -57,16 +57,16 @@ var jmSuffix = regexp.MustCompile(`-jm([0-9]+)\s*$`)
 var (
 	// juicefsCapsMu guards the two maps only; no probe runs under it.
 	juicefsCapsMu         sync.Mutex
-	juicefsCaps           = map[string]bool{}          // parsed answers, per binary path
+	juicefsCaps           = map[string]int{}           // parsed answers, per binary path
 	juicefsInflight       = map[string]*juicefsProbe{} // probes running now
 	juicefsVersionTimeout = 10 * time.Second           // tests shorten it
 )
 
 // juicefsProbe is one `juicefs --version` run that concurrent syncs share.
 type juicefsProbe struct {
-	done     chan struct{} // closed when the probe has finished
-	confined bool
-	err      error
+	done  chan struct{} // closed when the probe has finished
+	level int
+	err   error
 }
 
 // juicefsConfinesFileRoots reports whether bin is a confining juicefs on
@@ -84,6 +84,13 @@ func juicefsConfinesFileRoots(bin string) (bool, error) {
 	if runtime.GOOS != "linux" {
 		return false, nil // the patch confines file roots on Linux only
 	}
+	level, err := juicefsLevel(bin)
+	return level >= confiningJuicefsMin, err
+}
+
+// juicefsLevel is N of the binary's version suffix -jmN, 0 for a stock
+// juicefs.
+func juicefsLevel(bin string) (int, error) {
 	juicefsCapsMu.Lock()
 	if v, ok := juicefsCaps[bin]; ok {
 		juicefsCapsMu.Unlock()
@@ -92,7 +99,7 @@ func juicefsConfinesFileRoots(bin string) (bool, error) {
 	if p, ok := juicefsInflight[bin]; ok {
 		juicefsCapsMu.Unlock()
 		<-p.done
-		return p.confined, p.err
+		return p.level, p.err
 	}
 	p := &juicefsProbe{done: make(chan struct{})}
 	juicefsInflight[bin] = p
@@ -102,19 +109,19 @@ func juicefsConfinesFileRoots(bin string) (bool, error) {
 	if err != nil {
 		p.err = fmt.Errorf("sync not started: %w", err)
 	} else {
-		p.confined = versionConfines(version)
+		p.level = versionLevel(version)
 	}
 	juicefsCapsMu.Lock()
 	delete(juicefsInflight, bin)
 	if p.err == nil {
-		juicefsCaps[bin] = p.confined
+		juicefsCaps[bin] = p.level
 	}
 	juicefsCapsMu.Unlock()
 	close(p.done)
-	if p.err == nil && !p.confined {
+	if p.err == nil && p.level < confiningJuicefsMin && runtime.GOOS == "linux" {
 		log.Printf("manager: WARNING: %q (version %q) does not confine file:// sync roots or keep writes inside a project; syncs into the volume are refused, other syncs run without --links and pass roots by path. Install the juicefs built from third_party/juicefs (version suffix -jm%d or later).", bin, version, confiningJuicefsMin)
 	}
-	return p.confined, p.err
+	return p.level, p.err
 }
 
 // probeJuicefsVersion runs `bin --version` and returns its version line.
@@ -147,13 +154,18 @@ func probeJuicefsVersion(bin string) (string, error) {
 
 // versionConfines reports whether a version line names a build with the
 // confined file backend: suffix -jmN with N >= confiningJuicefsMin.
-func versionConfines(version string) bool {
+func versionConfines(version string) bool { return versionLevel(version) >= confiningJuicefsMin }
+
+func versionLevel(version string) int {
 	m := jmSuffix.FindStringSubmatch(version)
 	if m == nil {
-		return false
+		return 0
 	}
 	n, err := strconv.Atoi(m[1])
-	return err == nil && n >= confiningJuicefsMin
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // syncRoot is one end of a sync: either a local folder opened beneath its
