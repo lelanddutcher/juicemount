@@ -14,16 +14,20 @@ import (
 // A ready pin whose folder has a new date gets a new proof here (the pin guard
 // asks, internal/cache/pin/pathproof.go).
 
-// PathOutdated reports that nothing about the pinned file has changed here, and
-// that its path is not proven as it is now: a folder above it has another date,
-// or a read was refused by the server and ended the record. RAM only.
+// PathOutdated reports that the pin was ready and needs the server now: its path
+// is not proven as it is (a folder above it has another date, or a read was
+// refused and ended the record), or its row or its list of blocks was read
+// again, which ends "ready" also when nothing is different. RAM only.
 func (p *OwnedPinProvider) PathOutdated(e pin.Entry) bool {
 	live, ok := p.authority(e)
-	return ok && p.unchanged(e, live) && !p.h.cacheBinding.Load().paths.CachePathEligible(live.pathBinding(), live.identity)
+	return ok && p.settled(e, live) &&
+		!(p.sameFile(live) && p.h.cacheBinding.Load().paths.CachePathEligible(live.pathBinding(), live.identity))
 }
 
 // ProvePaths asks the server about the entries, many in one round trip. Only the
-// server's own answer that another file or version is at a path is a refusal.
+// server's own answer that another file or version is at a path is a refusal. A
+// file whose row or blocks were read again is one too, without a question: only
+// a worker can check its bytes, and they are on this disk.
 func (p *OwnedPinProvider) ProvePaths(ctx context.Context, entries []pin.Entry) []pin.PathAnswer {
 	out := make([]pin.PathAnswer, len(entries))
 	b := p.h.cacheBinding.Load()
@@ -60,16 +64,24 @@ func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, 
 	var observed []metadata.CachePathObservation
 	var questions []metadata.PathProofRequest
 	for i, e := range entries {
-		name, ok := p.inMount(e.Path)
+		live, ok := p.authority(e)
 		if !ok {
 			continue
 		}
+		if !p.sameFile(live) {
+			out[i] = pin.PathRefused
+			continue
+		}
+		name := live.identity.Path
 		o, err := b.paths.CaptureCachePathContext(ctx, name)
 		if err != nil {
 			continue
 		}
 		asked, observed = append(asked, i), append(observed, o)
 		questions = append(questions, metadata.PathProofRequest{Path: name, ExpectedInodes: o.ExpectedInodes()})
+	}
+	if len(questions) == 0 {
+		return true
 	}
 	answers, err := b.readProofs(ctx, selected.FormatUUID, questions)
 	if err != nil || len(answers) != len(questions) || !b.session.MatchesRemoteObservation(epoch) {

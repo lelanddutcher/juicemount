@@ -21,13 +21,13 @@ type PathAnswer uint8
 const (
 	PathNoAnswer PathAnswer = iota // no server, a busy one, or a change under way: nothing is known
 	PathProven                     // the same file in the same version; the proof is up to date
-	PathRefused                    // another file or version is at the path
+	PathRefused                    // another file or version is at the path, or it must be read to know
 )
 
 // pathProver is an optional method pair of an OwnedAuthorityProvider.
 type pathProver interface {
-	// PathOutdated reports that a Ready pin's file is the same as far as this
-	// Mac knows, and that its path is not proven as it is now. RAM only.
+	// PathOutdated reports that a pin was Ready, and that its path is not proven
+	// as it is now, or that its row was read again since. RAM only.
 	PathOutdated(Entry) bool
 	// ProvePaths asks the server about each entry and answers in their order.
 	ProvePaths(context.Context, []Entry) []PathAnswer

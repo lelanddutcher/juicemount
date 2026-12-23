@@ -404,33 +404,37 @@ func (l pinLiveAuthority) pathBinding() metadata.CachePathBinding {
 	return metadata.CachePathBinding{Digest: l.witness.Binding.Backend, FormatUUID: l.witness.Binding.UUID}
 }
 
-// unchanged is holds without the record of the path: the mirror has the same
-// file in the same folders, the bytes are on this disk, the volume is the same.
+// unchanged is holds without the record of the path.
 func (p *OwnedPinProvider) unchanged(e pin.Entry, live pinLiveAuthority) bool {
-	if live.reader != p.h.cacheReader.Load() || !live.token.Valid() {
-		return false
-	}
+	return p.settled(e, live) && p.sameFile(live)
+}
+
+// settled reports that nothing of this Mac's own is under way with the file, and
+// that the volume and its cache are the ones of the authority.
+func (p *OwnedPinProvider) settled(e pin.Entry, live pinLiveAuthority) bool {
 	name, good := p.inMount(e.Path)
-	if !good || p.h.cacheBackendError() != nil || p.h.namespace.servingError(name) != nil {
+	if !good || live.reader != p.h.cacheReader.Load() || p.h.cacheBackendError() != nil || p.h.namespace.servingError(name) != nil {
 		return false
 	}
-	if !p.noPendingWrites(name, live.identity.Size) {
-		return false
-	}
-	gen, clear := p.writerSnapshot(name)
-	if !clear || gen != live.writerGeneration {
-		return false
-	}
-	id, found := p.h.store.LookupCachedFileIdentity(name)
-	if !found || id != live.identity {
+	if _, clear := p.writerSnapshot(name); !clear || !p.noPendingWrites(name, live.identity.Size) {
 		return false
 	}
 	b := p.h.cacheBinding.Load()
-	if b == nil || b.workCtx.Err() != nil || !b.paths.CachePathObservationCurrent(live.witness.Observed) {
+	if b == nil || b.workCtx.Err() != nil {
 		return false
 	}
 	binding, valid := b.session.SnapshotBinding()
 	return valid && binding == live.witness.Binding
+}
+
+// sameFile reports that the mirror has the same row of the file in the same
+// folders, and that nothing has dropped its list of blocks.
+func (p *OwnedPinProvider) sameFile(live pinLiveAuthority) bool {
+	name := live.identity.Path
+	gen, _ := p.writerSnapshot(name)
+	id, found := p.h.store.LookupCachedFileIdentity(name)
+	return found && id == live.identity && gen == live.writerGeneration && live.token.Valid() &&
+		p.h.cacheBinding.Load().paths.CachePathObservationCurrent(live.witness.Observed)
 }
 
 // ValidateReady gives a pin that was ready at the last start its authority back,

@@ -36,6 +36,8 @@
   over a pinned file works without a connection also after the folder changed.
 - When the server has said that another file is at a path, the old bytes on this
   Mac's disk are not used for it any more, also without a connection.
+- A ready pin whose file the app has only read again (nothing in it is different)
+  is ready again within about a minute, not after hours.
 - On a far link, a pin gets ready also while somebody writes many files elsewhere
   on the volume.
 - The pin list tells a file that has left its folder from one whose upload is

@@ -134,6 +134,51 @@ func TestGuardGivesBackARecordThatAReadEnded(t *testing.T) {
 	}
 }
 
+// The app read the file's row or its list of blocks again and found the same
+// file. That ends "ready". The guard sends the pin to the workers, who find all
+// bytes on this disk; without it the pin waited for hours.
+func TestGuardMakesAPinAgainAfterItsRowWasReadAgain(t *testing.T) {
+	for name, change := range map[string]func(*testing.T, *boundCacheFixture){
+		"row": func(t *testing.T, x *boundCacheFixture) {
+			e := metadata.MakeEntry(pinnedClip, false, int64(len(x.want)), time.Unix(1700000000, 123), x.ino)
+			e.MtimeNsecKnown = true
+			if err := x.store.Insert(e); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a writer that changed nothing": func(_ *testing.T, x *boundCacheFixture) {
+			x.jfs.handler.incActiveWriter(pinnedClip)
+			x.jfs.handler.decActiveWriter(pinnedClip)
+		},
+		"list of blocks": func(_ *testing.T, x *boundCacheFixture) { x.jfs.handler.invalidateReadCaches(pinnedClip) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, pins, pf, provider := readyPin(t)
+			change(t, x)
+			if pins.IsPinnedReady(pinnedClipPath) {
+				t.Fatal("still ready")
+			}
+			// Nothing is done while the file is being written here, or offline.
+			x.jfs.handler.incActiveWriter(pinnedClip)
+			if e, _ := pins.Get(pinnedClipPath); provider.PathOutdated(*e) {
+				t.Fatal("asked about a file that is being written")
+			}
+			x.jfs.handler.decActiveWriter(pinnedClip)
+			x.session.SetOnline(false)
+			if got := guard(t, provider, pins); got != pin.PathNoAnswer {
+				t.Fatalf("answer %d without a server", got)
+			}
+			x.session.SetOnline(true)
+			if err := x.session.Qualify(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			pf.Go(func() { pf.PinGuardLoop(pf.Context(), time.Hour) })
+			pf.Go(func() { pf.PullPending(pf.Context(), 100) })
+			waitForPin(t, "ready again", func() bool { return pins.IsPinnedReady(pinnedClipPath) })
+		})
+	}
+}
+
 // What each answer of the server means for a ready pin.
 func TestProvePathsAnswers(t *testing.T) {
 	replace := func(f func(*boundCacheFixture, []metadata.PathProofRequest) ([]metadata.PathProofResult, error)) func(*testing.T, *boundCacheFixture) {
