@@ -2324,6 +2324,11 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			jmlog.Error("pin authority revoker unavailable", "error", err.Error())
 		} else {
 			globalPrefetcher = pin.NewPrefetcher(ps, cfg.FUSEPath, cfg.MountPoint, 4, provider)
+			if directLevel {
+				if src := jmnfs.NewEnginePinSource(srv.Handler().Engine()); src != nil {
+					globalPrefetcher.SetSource(src) // no mount to read through
+				}
+			}
 			// Pin through whole blocks that juicefs keeps out of eviction
 			// (bundled juicefs patch 0026). JM_PIN_WHOLE_BLOCKS=0 is the
 			// field rollback to the read-through pin.
