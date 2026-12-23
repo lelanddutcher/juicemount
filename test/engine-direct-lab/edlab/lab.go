@@ -65,6 +65,8 @@ type lab struct {
 	cut     bool          // the link is cut
 	early   int           // reads that failed at the last start before one was good
 	uploads time.Duration // how long uploads may take after the case (0 = drainLimit decides)
+	starter *starter      // starts the server for the cases that kill it (cases_crash.go)
+	pid     int           // the server that the starter started
 	planted string        // the file a planted fault changed or removed on the server
 }
 
@@ -131,6 +133,7 @@ func (l *lab) run(bin string, args, env []string) {
 	if err := os.Symlink(state+"/.juicefs/cache", "/var/jfsCache"); err != nil && !errors.Is(err, os.ErrExist) {
 		must(err, "cache folder")
 	}
+	_ = os.Rename(state+"/server-1.log", fmt.Sprintf("%s/server-old-%d.log", state, time.Now().UnixMilli()))
 	_ = os.Rename(state+"/server.log", state+"/server-1.log") // an earlier start
 	log, err := os.OpenFile(state+"/server.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	must(err, "server log")
@@ -138,6 +141,18 @@ func (l *lab) run(bin string, args, env []string) {
 	cmd := exec.Command(bin, args...)
 	cmd.Env = append(append([]string{"HOME=" + state, "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}, env...), l.env...)
 	cmd.Stdout, cmd.Stderr, cmd.Dir = log, log, state
+	if l.starter != nil {
+		l.pid = l.starter.start(cmd, state+"/server.log")
+		done := make(chan struct{})
+		l.server, l.exited = nil, done
+		go func(pid int) {
+			for alive(pid) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			close(done)
+		}(l.pid)
+		return
+	}
 	must(cmd.Start(), "start "+filepath.Base(bin))
 	done := make(chan struct{})
 	l.server, l.exited = cmd, done
@@ -205,20 +220,29 @@ func lastLine(log []byte) string {
 
 // stop ends the server as a quit does. It reports whether it stopped by itself.
 func (l *lab) stop() bool {
-	if l.server == nil {
+	pid := l.serverPid()
+	if pid == 0 {
 		return true
 	}
-	_ = l.server.Process.Signal(syscall.SIGTERM)
+	_ = syscall.Kill(pid, syscall.SIGTERM)
 	select {
 	case <-l.exited:
-		l.server = nil
+		l.server, l.pid = nil, 0
 		return true
 	case <-time.After(60 * time.Second):
-		_ = l.server.Process.Kill()
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 		<-l.exited
-		l.server = nil
+		l.server, l.pid = nil, 0
 		return false
 	}
+}
+
+// serverPid is the process of the server, or 0.
+func (l *lab) serverPid() int {
+	if l.server != nil && l.server.Process != nil {
+		return l.server.Process.Pid
+	}
+	return l.pid
 }
 
 func unmountVol() {
@@ -240,10 +264,11 @@ func (l *lab) teardown() {
 	}
 	unmountVol()
 	l.saveLogs()
-	if l.server != nil {
-		_ = l.server.Process.Kill()
+	if pid := l.serverPid(); pid != 0 {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 		<-l.exited
 	}
+	l.starter.close()
 	cleanProcesses()
 }
 
@@ -252,7 +277,13 @@ func (l *lab) teardown() {
 func (l *lab) saveLogs() {
 	_ = os.RemoveAll("/var/ed-logs")
 	_ = os.MkdirAll("/var/ed-logs", 0o755)
-	for src, dst := range map[string]string{"server-1.log": "server-1.log", "server.log": "server.log", "juicefs-engine.log": "engine.log", ".juicefs/juicefs-engine.log": "engine.log", ".juicefs/juicefs.log": "mount.log"} {
+	names := map[string]string{"server-1.log": "server-1.log", "server.log": "server.log", "juicefs-engine.log": "engine.log", ".juicefs/juicefs-engine.log": "engine.log", ".juicefs/juicefs.log": "mount.log"}
+	if old, _ := filepath.Glob(state + "/server-old-*.log"); len(old) > 0 {
+		for _, f := range old {
+			names[filepath.Base(f)] = filepath.Base(f)
+		}
+	}
+	for src, dst := range names {
 		if b, err := os.ReadFile(filepath.Join(state, src)); err == nil {
 			_ = os.WriteFile(filepath.Join("/var/ed-logs", dst), b, 0o644)
 		}
@@ -320,7 +351,7 @@ func mountMate() {
 // link cuts (false) or restores (true) this client's way to the NAS. Packets
 // vanish, as on a dead Wi-Fi: no reset, no unreachable.
 func (l *lab) link(up bool) {
-	if up == !l.cut && l.server != nil {
+	if up == !l.cut && l.serverPid() != 0 {
 		return
 	}
 	op := "-I"
@@ -362,11 +393,12 @@ func eachProcess(f func(pid, ppid int, name, exe string)) {
 // engine is the process that does the JuiceFS work of this arm: the helper
 // (direct) or the FUSE mount (fuse). 0: there is none now.
 func (l *lab) engine() (found int) {
-	if l.server == nil || l.server.Process == nil {
+	server := l.serverPid()
+	if server == 0 {
 		return 0
 	}
 	eachProcess(func(pid, ppid int, name, _ string) {
-		if ppid == l.server.Process.Pid && name == "juicefs" {
+		if ppid == server && name == "juicefs" {
 			found = pid
 		}
 	})

@@ -71,17 +71,20 @@ type options struct {
 type caseFunc func(*lab, *result)
 
 var cases = map[string]caseFunc{
-	"rewrite":  caseRewrite,
-	"kill":     caseKill,
-	"busy":     caseBusy,
-	"flags":    caseFlags,
-	"pins":     casePins,
-	"replace":  caseReplace,
-	"rename":   caseRename,
-	"spool":    caseSpool,
-	"freeze":   caseFreeze,
-	"linkdown": caseLinkDown,
-	"restart":  caseRestart,
+	"rewrite":   caseRewrite,
+	"kill":      caseKill,
+	"busy":      caseBusy,
+	"flags":     caseFlags,
+	"pins":      casePins,
+	"replace":   caseReplace,
+	"rename":    caseRename,
+	"spool":     caseSpool,
+	"freeze":    caseFreeze,
+	"linkdown":  caseLinkDown,
+	"restart":   caseRestart,
+	"crash":     caseCrash,
+	"crashdone": caseCrashDone,
+	"speed":     caseSpeed,
 }
 
 func main() {
