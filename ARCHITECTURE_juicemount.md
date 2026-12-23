@@ -1375,7 +1375,7 @@ This closes slice C's "just-written file is briefly invisible until drained"
 limitation: between `Close` and the drainer's copy-into-FUSE, the bytes live
 only in the spool, so reads are served from there. `Stat` and `Lstat` apply the
 same shadow — when a path is in the spool index they report the entry's live
-`writtenEnd` and `lastWrite` mtime (same shadowing rule §5.9's `writeSizes`
+`writtenEnd` and the date of its local copy (same shadowing rule §5.9's `writeSizes`
 established), so a file being written reports a growing size in real time rather
 than 0 / 1970-epoch. The miss case is the unchanged hot path — the index lookup
 is the ~8 ns QA-35-gated cost noted above.

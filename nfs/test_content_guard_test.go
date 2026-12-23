@@ -37,7 +37,7 @@ func TestCellularContentGuardKeepsLocalServingAndWritesButRefusesFUSEMiss(t *tes
 	if entry == nil {
 		t.Fatal("sidecar missing from mirror")
 	}
-	h.sidecar.put(sidecarName, sidecarBody, entry.Mtime.Unix(), entry.Size)
+	h.sidecar.put(sidecarName, sidecarBody, entry.Mtime.UnixNano(), entry.Size)
 	localFile, err := jfs.OpenFile(sidecarName, os.O_RDONLY, 0)
 	if err != nil {
 		t.Fatal(err)

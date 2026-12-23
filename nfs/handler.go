@@ -119,7 +119,9 @@ type JuiceMountHandler struct {
 	// Per-path syscall/publication ordering; never held by readers.
 	inPlaceMutationMu      sync.Mutex
 	inPlaceMutations       map[string]*inPlaceMutationLock
+	inPlaceDates           inPlaceDates // in_place_date.go
 	namespace              namespaceCoordinator
+	laterDates             laterDates // dates that wait for the volume (later_date.go)
 	completedMutations     completedMutations
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
@@ -1674,7 +1676,7 @@ func (h *JuiceMountHandler) applyLegacyDrainEffects(item metadata.DrainCommitIte
 	}
 	if err := h.store.ApplyLegacyDrainEffects(item, receipt, func(metadata.DrainCommitResult) {
 		if len(body) != 0 && cacheableMetaName(path.Base(item.NFSPath)) {
-			h.sidecar.putIfEntry(item.NFSPath, observedSidecar, body, receipt.Mtime.Unix(), receipt.Size)
+			h.sidecar.putIfEntry(item.NFSPath, observedSidecar, body, receipt.Mtime.UnixNano(), receipt.Size)
 		}
 		// The mirror row now has the published size. The mark was only for the
 		// time before, and must not outlive it: another file can take the name.
@@ -2423,6 +2425,11 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 		return false
 	}
 	select {
+	case <-h.laterDates.ended():
+	case <-time.After(deadline):
+		return false
+	}
+	select {
 	case <-previewDone:
 	case <-time.After(deadline):
 		// Retain spool, FD pool, session, and store while source/proof owns them.
@@ -3153,7 +3160,11 @@ func (h *JuiceMountHandler) VerifierFor(path string, contents []os.FileInfo) uin
 	var b [8]byte
 	for _, fi := range contents {
 		hash.Write([]byte(fi.Name()))
-		binary.BigEndian.PutUint64(b[:], uint64(fi.ModTime().Unix()))
+		at := fi.ModTime()
+		if w, ok := fi.(waitingFileInfo); ok {
+			at = w.row
+		}
+		binary.BigEndian.PutUint64(b[:], uint64(at.Unix()))
 		hash.Write(b[:])
 	}
 	v := hash.Sum64()
@@ -3811,14 +3822,14 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 			}
 			if spool := jfs.handler.spool.Load(); spool != nil && !e.IsDir {
 				// A save that waits for its upload has the spool's size, not
-				// the 0 bytes of its create. Its date stays the row's: the
-				// listing's cookie verifier hashes dates, and one that moves
-				// with each WRITE would break a listing of several pages.
+				// the 0 bytes of its create, and the date that a GETATTR of
+				// it gives.
 				if active, ok := spool.LookupActive(e.Path); ok {
 					saved := *e
-					saved.Size = active.WrittenEnd()
+					saved.Size, saved.Mtime = active.WrittenEnd(), active.ModTime()
 					saved.ResetGetAttrCache()
-					e = &saved
+					infos = append(infos, waitingFileInfo{jfs.entryToFileInfo(&saved), e.Mtime})
+					continue
 				}
 			}
 			infos = append(infos, jfs.entryToFileInfo(e))
@@ -5244,16 +5255,16 @@ func (jfs *juiceFS) TruncateFile(filename string, size int64) (bool, error) {
 // durability barrier) WITHOUT finalizing the entry, so a power loss after the
 // client's fsync/commit can't lose acknowledged bytes. No-op when the path is
 // not currently spooled (already drained, or spool disabled — those bytes are
-// durable via their own path).
+// durable via their own path), but for the date of an in-place save.
 func (jfs *juiceFS) CommitFile(path string) error {
 	if err := jfs.handler.namespace.servingError(path); err != nil {
 		return err
 	}
+	path = strings.TrimPrefix(path, "/")
 	spool := jfs.handler.spool.Load()
 	if spool == nil {
-		return nil
+		return jfs.handler.showInPlaceDate(path)
 	}
-	path = strings.TrimPrefix(path, "/")
 	if e, ok := spool.Index().Lookup(path); ok {
 		start := time.Now()
 		err := e.Sync()
@@ -5275,7 +5286,7 @@ func (jfs *juiceFS) CommitFile(path string) error {
 			"sync_ms", time.Since(start).Milliseconds())
 		return err
 	}
-	return nil
+	return jfs.handler.showInPlaceDate(path)
 }
 
 func (jfs *juiceFS) Create(filename string) (billy.File, error) {
@@ -5938,7 +5949,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// 0644 regular file — re-clobbering the type the clone above preserved.
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "rename", Path: newpath, OldPath: oldpath,
-			Size: oldEntry.Size, Mtime: oldEntry.Mtime.Unix(),
+			Size: oldEntry.Size, Mtime: oldEntry.Mtime.Unix(), MtimeNsec: uint32(oldEntry.Mtime.Nanosecond()),
 			Inode: oldEntry.Inode, IsDir: oldEntry.IsDir,
 			IsSymlink: oldEntry.Mode&os.ModeSymlink != 0,
 		})
@@ -6547,7 +6558,7 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 	return err
 }
 
-// Ownership and times are not stored, but a SETATTR of them is the client's
+// Ownership is not stored, but a SETATTR of it is the client's
 // first change after an EXCLUSIVE CREATE (RFC 1813 section 3.3.8), so it ends
 // that create's resend window.
 func (jc *juiceChange) Chown(name string, uid, gid int) error {
@@ -6555,10 +6566,6 @@ func (jc *juiceChange) Chown(name string, uid, gid int) error {
 	return nil
 }
 func (jc *juiceChange) Lchown(name string, uid, gid int) error {
-	jc.handler.clearExclusiveCreate(name)
-	return nil
-}
-func (jc *juiceChange) Chtimes(name string, atime, mtime time.Time) error {
 	jc.handler.clearExclusiveCreate(name)
 	return nil
 }

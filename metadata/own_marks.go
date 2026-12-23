@@ -33,7 +33,9 @@ import (
 //     this leaves: a teammate's save of the same size whose write time, on
 //     the teammate's own clock, falls inside the interval of one of the
 //     Mac's own operations on the file (its commit can come later, within
-//     the 2 min the mark lasts). Any other save counts.
+//     the 2 min the mark lasts). Any other save counts. Under one exact date
+//     (a drain, a date that an application set) also the slices count, so there
+//     the span is only what the attr push joins into one event.
 //
 // The push judges marks before the Store write; the Store write judges
 // them again under its lock (review 99e M1), so a WRITE that marks and
@@ -55,6 +57,11 @@ const (
 type ownWrite struct {
 	size         int64
 	fromNS, toNS int64 // the interval JuiceFS stamped the mtime in
+	// sig is the file's slices under one exact date (from == to). An
+	// application chose that date, and a teammate's tool can choose the same
+	// one: the first event under it brings the slices, and later only they are
+	// this change.
+	sig sliceSig
 }
 
 type ownMark struct {
@@ -151,12 +158,31 @@ func (o *ownMarks) noteEcho(inode uint64) {
 }
 
 func (o *ownMarks) noteContent(inode uint64, size int64, from, to time.Time) {
+	o.note(inode, size, from, to, false)
+}
+
+// noteDone is noteContent after the change: an event can have used the mark
+// that was set before it, and what it brought stays.
+func (o *ownMarks) noteDone(inode uint64, size int64, date time.Time) {
+	o.note(inode, size, date, date, true)
+}
+
+func (o *ownMarks) note(inode uint64, size int64, from, to time.Time, done bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := o.clock()
 	mk := o.touchLocked(inode, now)
 	mk.contentAt = now
-	mk.writes[mk.next] = ownWrite{size, from.UnixNano(), to.UnixNano()}
+	w := ownWrite{size, from.UnixNano(), to.UnixNano(), unknownSig}
+	for i := 0; i < mk.n; i++ {
+		if old := &mk.writes[i]; old.size == w.size && old.fromNS == w.fromNS && old.toNS == w.toNS {
+			if !done {
+				old.sig = unknownSig // other bytes under the same date
+			}
+			return
+		}
+	}
+	mk.writes[mk.next] = w
 	mk.next = (mk.next + 1) % ownContentKeep
 	if mk.n < ownContentKeep {
 		mk.n++
@@ -218,8 +244,9 @@ func (o *ownMarks) renewEcho(inode uint64) {
 }
 
 // exact reports whether (size, mtime) is what the Mac's own change left: the
-// same size, and the mtime inside the interval JuiceFS stamped it in.
-func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time) bool {
+// same size, the mtime inside the interval JuiceFS stamped it in, and under one
+// exact date the same slices, as far as they are known.
+func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time, sig sliceSig) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	mk := o.m[inode]
@@ -228,9 +255,19 @@ func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time) bool {
 	}
 	ns := mtime.UnixNano()
 	for i := 0; i < mk.n; i++ {
-		if w := mk.writes[i]; w.size == size && w.fromNS <= ns && ns <= w.toNS {
-			return true
+		w := &mk.writes[i]
+		if w.size != size || ns < w.fromNS || w.toNS < ns {
+			continue
 		}
+		if w.fromNS == w.toNS && sig.known() {
+			if !w.sig.known() {
+				w.sig = sig
+			}
+			if w.sig != sig {
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -298,9 +335,9 @@ func (s *Store) ownEchoGen(inode uint64) uint64 { return s.own.echoGen(inode) }
 
 func (s *Store) renewOwnEcho(inode uint64) { s.own.renewEcho(inode) }
 
-// ownBytes: Redis's size and mtime of inode are exactly the Mac's own.
-func (s *Store) ownBytes(inode uint64, size int64, mtime time.Time) bool {
-	return s.own.exact(inode, size, mtime)
+// ownBytes: Redis's size, mtime and slices of inode are exactly the Mac's own.
+func (s *Store) ownBytes(inode uint64, size int64, mtime time.Time, sig sliceSig) bool {
+	return s.own.exact(inode, size, mtime, sig)
 }
 
 // settleOwnMarks runs once a push row e is published (not skipped as
@@ -318,5 +355,5 @@ func (s *Store) OwnBytesMarked(path string, size int64, mtime time.Time) bool {
 		return false
 	}
 	e := s.ownFile(path)
-	return e != nil && s.ownBytes(e.Inode, size, mtime)
+	return e != nil && s.ownBytes(e.Inode, size, mtime, unknownSig)
 }

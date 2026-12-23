@@ -79,6 +79,7 @@ type SpoolStore struct {
 	// Per-store accounting only: a historical cleaned receipt never creates a
 	// refund. Boot reconstructs this alongside used, before serving.
 	replacementCleanupCharges sync.Map // row ID -> replacementCleanupCharge
+	settledDates              sync.Map // spool row id -> settledDate, until the clean-up ends
 	// Test-only interruption seam, assigned before use.
 	replacementCleanupFault func(string) error
 	// Test-only boundary after a canonical replacement phase completes.
@@ -903,6 +904,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		entry.cohortID.Store(id)
 		entry.writing.Store(true)
 		entry.lastWrite.Store(time.Now().UnixNano())
+		entry.readDateLocked()
 		s.index.Insert(nfsPath, entry)
 		s.revokeConflictRead(nfsPath)
 		shard.Unlock()
@@ -1064,6 +1066,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		entry.cohortID.Store(id)
 		entry.writing.Store(true)
 		entry.lastWrite.Store(time.Now().UnixNano())
+		entry.readDateLocked()
 		s.index.Insert(nfsPath, entry)
 		s.revokeConflictRead(nfsPath)
 		shard.Unlock()
@@ -3084,12 +3087,14 @@ type SpoolEntry struct {
 	// preserves the once-set semantics atomically.
 	inode atomic.Uint64
 
-	// lastWrite is atomic Unix-nanoseconds of the most recent WriteAt
-	// that extended writtenEnd. Used by the slice D Stat/Lstat shadow
-	// so an in-flight file's mtime reflects writer activity instead of
-	// returning 1970-epoch. Initialized to OpenWrite time; updated on
-	// each writing-extending WriteAt.
+	// lastWrite is atomic Unix-nanoseconds of the last writer activity (an
+	// open, a write, a wait for space). It decides when the save is finished
+	// and is not a date to show: that is date.
 	lastWrite atomic.Int64
+
+	// date is the save's date, the one its local copy has (save_date.go). nil:
+	// not read yet. wanted is one that the local copy cannot take.
+	date, wanted atomic.Pointer[time.Time]
 
 	// awaited: refused WRITEs that can still be sent again. The file is not
 	// finished while there are any (refused_write.go).
@@ -3305,6 +3310,8 @@ func (e *SpoolEntry) writeBelowPunchedLocked(p []byte, off int64) (int, error) {
 	// SPOOL file's extent, and these bytes are not going there.
 	e.hashValid = false
 	e.lastWrite.Store(time.Now().UnixNano())
+	e.noteDate(time.Now()) // the bytes do not go to the local copy
+	e.keepDateLocked()
 
 	end := off + int64(len(p))
 	belowLen := e.punchedEnd - off
@@ -3552,8 +3559,8 @@ func (e *SpoolEntry) SetInode(inode uint64) {
 // 0 here; callers must guard).
 func (e *SpoolEntry) Inode() uint64 { return e.inode.Load() }
 
-// LastWrite returns the time of the most recent extending WriteAt as a
-// time.Time. Used by the slice D Stat/Lstat shadow path for mtime.
+// LastWrite returns the time of the last writer activity. ModTime is the date
+// to show.
 func (e *SpoolEntry) LastWrite() time.Time {
 	return time.Unix(0, e.lastWrite.Load())
 }
@@ -3821,6 +3828,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
+		e.readDateLocked()
 		end := off + int64(n)
 		if end > e.writtenEnd {
 			actualDelta := end - e.writtenEnd
@@ -3921,6 +3929,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	// Truncate is writer activity: bump quiescence so the sweeper doesn't
 	// finalize between a client's ftruncate and its first WRITE.
 	e.lastWrite.Store(time.Now().UnixNano())
+	e.readDateLocked()
 	return nil
 }
 
@@ -4108,6 +4117,7 @@ func (e *SpoolEntry) finalizeLocked() error {
 
 	var firstErr error
 	if e.file != nil {
+		e.keepDateLocked()
 		if err := e.file.Sync(); err != nil {
 			firstErr = fmt.Errorf("spool: fsync: %w", err)
 		}

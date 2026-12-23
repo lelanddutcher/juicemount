@@ -1,0 +1,105 @@
+package metadata
+
+import (
+	"fmt"
+	"time"
+)
+
+// The dates of this client's own saves, to the nanosecond (nfs/save_date.go).
+
+// nsecSQL is the value of entries.mtime_nsec: NULL unless the server has t to
+// the nanosecond.
+func nsecSQL(t time.Time, exact bool) any {
+	if !exact {
+		return nil
+	}
+	return t.Nanosecond()
+}
+
+// noteOwnDate records that this client's own change of old's name left file
+// inode with this size and date. The feed then does not take the echo for
+// another client's late commit (own_marks.go), and a teammate's change never
+// shows the date that the row had before (mtime_span.go).
+func (s *Store) noteOwnDate(old *Entry, inode uint64, size int64, date time.Time) {
+	s.own.noteDone(inode, size, date)
+	if old.Inode == inode {
+		s.attrObs.noteAsIs(inode, old.NFSMtime().UnixNano())
+	}
+}
+
+// SetOwnMtime records the date that an application of this client set on the
+// server's file. It does nothing when the name has another file by now.
+func (s *Store) SetOwnMtime(entryPath string, inode uint64, mtime time.Time) error {
+	return s.setOwnMtime(entryPath, inode, mtime, nil)
+}
+
+// ShowOwnMtime is SetOwnMtime for the date of this client's last write of row. It
+// does nothing when the row has changed since: the feed has shown a later date.
+func (s *Store) ShowOwnMtime(row *Entry, mtime time.Time) error {
+	return s.setOwnMtime(row.Path, row.Inode, mtime, &row.Version)
+}
+
+func (s *Store) setOwnMtime(entryPath string, inode uint64, mtime time.Time, from *MirrorToken) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if from != nil {
+		s.mu.RLock()
+		e := s.pathCache[entryPath]
+		same := e != nil && e.Version == *from
+		s.mu.RUnlock()
+		if !same {
+			return nil
+		}
+	}
+	res, err := s.db.Exec(`UPDATE entries SET mtime=?, mtime_nsec=? WHERE path=? AND inode=? AND is_dir=0`,
+		mtime.Unix(), mtime.Nanosecond(), entryPath, int64(inode))
+	if err != nil {
+		return fmt.Errorf("set the date of %q: %w", entryPath, err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.pathCache[entryPath]; e != nil && e.Inode == inode {
+		s.noteOwnDate(e, inode, e.Size, mtime)
+		e.Mtime, e.MtimeNsecKnown = mtime, true
+		e.ResetGetAttrCache()
+		if !e.Version.IsZero() {
+			e.Version.Revision++
+		}
+	}
+	return nil
+}
+
+// date is the date of the event's file. An older client sends whole seconds;
+// a row of the same file then knows the rest. The caller does not call it known:
+// only the server's own attributes prove it, and the feed brings them.
+func (evt *MetadataEvent) date(rows ...*Entry) time.Time {
+	if evt.MtimeNsec > 0 && evt.MtimeNsec < 1e9 {
+		return time.Unix(evt.Mtime, int64(evt.MtimeNsec))
+	}
+	for _, e := range rows {
+		if e != nil && !e.IsDir && e.Inode == evt.Inode && e.Size == evt.Size && e.Mtime.Unix() == evt.Mtime {
+			return e.Mtime
+		}
+	}
+	return time.Unix(evt.Mtime, 0)
+}
+
+// eventDate is the date for the row of a created or changed file. A teammate who
+// writes in place sends an event for each WRITE, and macOS drops its pages when
+// the date moves. So a date within a second of the row's is left to the attr
+// push, which brings the last one at its own pace (peer_refresh_gate.go).
+func (rc *RedisClient) eventDate(evt *MetadataEvent, existing *Entry) time.Time {
+	at := evt.date(existing)
+	if existing == nil || existing.IsDir || existing.Inode != evt.Inode || evt.MtimeNsec == 0 {
+		return at
+	}
+	ask := rc.attrRequeue.Load()
+	if off := at.Sub(existing.Mtime).Abs(); ask == nil || off == 0 || off >= time.Second {
+		return at
+	}
+	(*ask)(evt.Inode)
+	return existing.Mtime
+}

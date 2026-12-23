@@ -309,5 +309,6 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 	e.cohortID.Store(r.ID)
 	e.SetInode(mirror.Inode)
 	e.lastWrite.Store(r.UpdatedAt.UnixNano())
+	e.restoreDate()
 	return e, "", nil
 }

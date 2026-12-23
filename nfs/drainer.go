@@ -1903,7 +1903,8 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	// time.Now instead, a complete cached AppleDouble body would immediately fail
 	// validation and Finder's next offline range write would surface ACCES.
 	drainedMtime := time.Now()
-	mtimeApplied := false
+	var asked time.Time
+	mtimeApplied := false // the server has drainedMtime to the nanosecond
 	// An in-place drain keeps the file's inode: its echo is this client's own
 	// bytes (metadata/own_marks.go). The value is known before the Chtimes,
 	// so it is marked first: the attr push can see the change as soon as it
@@ -1917,13 +1918,14 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	}
 	if !spoolMtime.IsZero() {
 		markOwn(spoolMtime)
-		if err := d.nsChtimes(rt, tgt.path, spoolMtime, spoolMtime); err != nil {
+		if got, err := d.dateUploaded(rt, retainedDst, tgt.path, destIno, spoolMtime); err != nil {
 			log.Printf("drain: preserve client mtime failed (non-fatal) path=%s: %v", row.NFSPath, err)
 		} else {
-			// Metadata and Redis events store whole Unix seconds, so this is the
-			// exact validation value reconcile will later read from JuiceFS.
-			drainedMtime = time.Unix(spoolMtime.Unix(), 0)
+			drainedMtime, asked = got, spoolMtime
 			mtimeApplied = true
+			if !got.Equal(spoolMtime) {
+				markOwn(got)
+			}
 		}
 	}
 	if !mtimeApplied {
@@ -1936,9 +1938,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		}
 	}
 	if mtimeApplied && tgt.stage == nil {
-		d.recordUploaded(rt, row, dest, destIno, spoolMtime)
+		d.recordUploaded(rt, row, dest, destIno, drainedMtime)
 	} else if mtimeApplied {
-		tgt.stage.mtime = spoolMtime // recorded once it has its name
+		tgt.stage.mtime = drainedMtime // recorded once it has its name
 	}
 	ph.mark_(&ph.chtimes)
 	// Read a bounded complete metadata body from the exact source FD while it
@@ -1980,7 +1982,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 			return
 		}
 	}
-	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 		retainedDst = nil

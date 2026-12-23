@@ -4,6 +4,29 @@
 
 ### App
 
+- One save has one date. TextEdit and other Mac apps said "The file has been
+  changed by another application" at every second save, although nobody else
+  wrote. The app gave one save three dates: the time of the write, whole
+  seconds when the upload ended, and some hundred nanoseconds less after the
+  next look at the server. Now the date stays the same to the nanosecond while
+  the save waits, after the upload, after a restart, after a rename and on
+  other Macs. Files that an earlier version uploaded can move by a part of a
+  second once.
+- A date that an app sets is kept. `cp -p`, `ditto`, Finder copies and `touch`
+  set the date of a file, and the app ignored that: every copy got the time of
+  the copy. While this Mac is offline, the date of a file that is already
+  uploaded still cannot be changed.
+- A date that an app sets reaches only the file that the app means. When a
+  teammate has put another file at the name, that file keeps its date, and the
+  app gets the same answer as for a write. The date of an offline save that
+  replaces a file is set when the save is on the server; quitting the app before
+  that loses the date. `1 January 1970, 00:00:00` is a date like any other.
+- Setting the date of a folder, or of a file whose upload ends just then, no
+  longer makes an app wait. JuiceMount takes the date and sets it when the
+  folder or file is on the server. Folders keep a date that an app sets, until
+  something in them changes.
+- Finder tags that another Mac changes twice in one second show the second
+  change.
 - Adding to a file that was already uploaded no longer empties it. macOS can
   send "create this file" for a file that exists, when it does not know the
   name yet. The server then emptied the file and kept only the new bytes. Now

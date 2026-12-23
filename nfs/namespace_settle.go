@@ -287,7 +287,7 @@ func (h *JuiceMountHandler) settleName(name string) error {
 			if save.Inode() == 0 {
 				save.SetInode(h.nextSyntheticInode())
 			}
-			e := metadata.MakeEntry(name, false, save.WrittenEnd(), time.Now(), save.Inode())
+			e := metadata.MakeEntry(name, false, save.WrittenEnd(), save.ModTime(), save.Inode())
 			e.LocalOnly = true
 			return h.settledRow(e)
 		}

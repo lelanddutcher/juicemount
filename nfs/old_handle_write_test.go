@@ -244,13 +244,15 @@ func TestWriteThroughAnOldHandleNeverReachesAnotherFile(t *testing.T) {
 			status, err = x.c.writeAt(fh, 100, oldHandleBytes)
 		case "cut":
 			err = x.c.setAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true, Size: 10}})
+		case "date":
+			err = x.c.setAttr(fh, dateAttr(chosenDate.UnixNano()))
 		case "chmod":
 			err = x.c.setAttr(fh, nfsc.Sattr3{Mode: nfsc.SetMode{SetIt: true, Mode: 0o400}})
 		}
 		x.p.uploaded(x.name)
 		got := x.onVolume(x.name)
 		info, _ := os.Stat(x.p.volume(x.name))
-		same := bytes.Equal(got, body) && info.Mode() == mode
+		same := bytes.Equal(got, body) && info.Mode() == mode && !info.ModTime().Equal(chosenDate)
 		x.Logf("RESULT wrong file | %s | status %d, %v | other file unchanged: %v", x.Name(), status, err, same)
 		if !same {
 			x.Errorf("%s reached the file that has the name now", how)
@@ -274,7 +276,7 @@ func TestWriteThroughAnOldHandleNeverReachesAnotherFile(t *testing.T) {
 	for _, pooled := range []bool{true, false} {
 		for _, known := range []bool{true, false} {
 			for _, size := range []int{150014, 700} {
-				for _, how := range []string{"write", "cut", "chmod"} {
+				for _, how := range []string{"write", "cut", "date", "chmod"} {
 					if how == "chmod" && (!known || pooled || size == 700) {
 						continue // it goes by the mirror row, and needs no descriptor
 					}

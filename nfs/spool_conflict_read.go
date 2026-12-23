@@ -84,7 +84,7 @@ func (s *SpoolStore) qualifyConflictRead(row *metadata.SpoolRow, liveInode uint6
 		return false
 	}
 	v := &conflictReadView{id: row.ID, name: row.NFSPath, file: row.SpoolFile,
-		size: row.Size, inode: liveInode, mtime: row.UpdatedAt, source: after, store: s}
+		size: row.Size, inode: liveInode, mtime: time.Unix(after.Mtim.Unix()), source: after, store: s}
 	s.conflictMu.Lock()
 	defer s.conflictMu.Unlock()
 	if s.conflictByPath == nil {
