@@ -203,19 +203,22 @@ func namespaceCovers(name, held string, shallow bool) bool {
 	return !shallow && strings.HasPrefix(name, held+"/")
 }
 
-// ownsForBackground reports whether a live (not failed) foreground operation
-// owns path: path is a name it holds, or lies beneath one (unless shallow).
+// ownsForBackground reports whether a foreground operation that is live or
+// being settled owns path: path is a name it holds, or lies beneath one (unless shallow).
 // The metadata Store calls it under its writer lock before a background feed
 // publishes path (metadata/foreground_owner.go). It takes only c.mu, which is
 // never held while calling into the Store, so the lock order is Store → c.mu.
-// A failed operation does not own: its names already answer EIO, and the
-// background feeds then converge the mirror to the backend.
+// While a failed operation is settled, the settle loop looks at the volume and
+// writes what it saw; a teammate's newer event must not land between the two
+// (metadata/owned_deferral.go keeps it for later). A failed operation that is
+// not settled does not own: its names already answer EIO, and the background
+// feeds then converge the mirror to the backend.
 func (c *namespaceCoordinator) ownsForBackground(p string) bool {
 	p = cleanNamespaceName(p)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for op, names := range c.active {
-		if op.failed {
+		if op.failed && !op.settling {
 			continue
 		}
 		for _, held := range names {
@@ -386,9 +389,6 @@ func (op *namespaceOperation) finish(err error) {
 		if settle = op.settle; settle == nil && c.settle != nil {
 			settle = func() error { return c.settle(names) }
 		}
-		if c.stopping {
-			settle = nil
-		}
 		op.settling = settle != nil
 	} else {
 		delete(c.active, op)
@@ -492,7 +492,7 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 	select {
 	case result := <-results:
 		<-done
-		return result.value, result.err
+		return result.value, h.heldUploads.refusal(result.err)
 	case <-timer.C:
 		close(abandoned)
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)

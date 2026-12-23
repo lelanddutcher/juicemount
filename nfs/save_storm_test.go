@@ -21,9 +21,10 @@ import (
 
 // Apps save by writing "x.tmp" and "._x.tmp" and renaming both over "x" and
 // "._x", again and again under the same names. Here the change feed reports
-// each rename late, the last step of some uploads finds its file deleted, some
-// renames find that the mirror changed under them, and the drainer renames as
-// macOS does. Every save that was answered "done" must be on the volume whole,
+// each rename late, the last step of some uploads fails, some renames find that
+// the mirror changed under them, and the drainer renames as macOS does. Another
+// Mac saves some of the main files again, and its macOS then deletes the "._"
+// file that was just uploaded here. Every save that was answered "done" must be on the volume whole,
 // no name may stay held, and no call may be told to try later without end.
 //
 // JM_SAVE_STORM makes the run longer. JM_SAVE_STORM_REDIS (a redis:// URL) sends the events through a real server;
@@ -42,7 +43,7 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 
 	var failMu sync.Mutex
 	failures := rand.New(rand.NewSource(int64(seed)))
-	uploadsHit, renamesHit := 0, 0
+	uploadsHit, sidecarsTaken, renamesHit := 0, 0, 0
 	hit := func(percent int, n *int) bool {
 		failMu.Lock()
 		defer failMu.Unlock()
@@ -54,8 +55,16 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 	}
 	effects := drainer.onDrainEffects
 	drainer.onDrainEffects = func(i metadata.DrainCommitItem, r metadata.DrainCommitResult, f *os.File, b []byte) error {
+		failMu.Lock()
+		take := sidecarsTaken == 0 || failures.Intn(100) < 10
+		failMu.Unlock()
+		if take && anotherMacSavesTheMainFile(t, jfs.handler, root, i.NFSPath) {
+			failMu.Lock()
+			sidecarsTaken++
+			failMu.Unlock()
+			return &os.PathError{Op: "chmod", Path: f.Name(), Err: syscall.EPERM}
+		}
 		if hit(10, &uploadsHit) {
-			_ = os.Remove(filepath.Join(root, i.NFSPath))
 			return &os.PathError{Op: "chmod", Path: f.Name(), Err: syscall.EPERM}
 		}
 		return effects(i, r, f, b)
@@ -238,14 +247,46 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 	if clear >= 0 {
 		free = clear.Round(time.Millisecond).String()
 	}
-	t.Logf("STORM saves=%d uploads_failed=%d renames_failed=%d | lost=%d wrong=%d not_found=%d gave_up=%d held=%d hung_calls=%d errors_to_app=%d conflict_copies=%d listing=%v pending=%d capacity_used=%d longest_call=%v held_names_free_after=%v",
-		2*files*rounds, uploadsHit, renamesHit, lost, wrong, hidden, refused, len(held), hung, errs, conflicts, listErr, pending(), used, longest.Round(time.Millisecond), free)
-	if lost+wrong+hidden+refused+len(held)+hung+conflicts+pending() != 0 || listErr != nil || used != 0 {
+	aside := setAsideCount(t, spool)
+	t.Logf("STORM saves=%d uploads_failed=%d sidecars_taken=%d renames_failed=%d | set_aside=%d lost=%d wrong=%d not_found=%d gave_up=%d held=%d hung_calls=%d errors_to_app=%d conflict_copies=%d listing=%v pending=%d capacity_used=%d longest_call=%v held_names_free_after=%v",
+		2*files*rounds, uploadsHit, sidecarsTaken, renamesHit, aside, lost, wrong, hidden, refused, len(held), hung, errs, conflicts, listErr, pending(), used, longest.Round(time.Millisecond), free)
+	if aside+lost+wrong+hidden+refused+len(held)+hung+conflicts+pending() != 0 || listErr != nil || used != 0 {
 		t.Error("see the STORM line")
 	}
-	if uploadsHit == 0 || renamesHit == 0 {
+	if uploadsHit == 0 || sidecarsTaken == 0 || renamesHit == 0 {
 		t.Error("the run forced no failure")
 	}
+}
+
+// anotherMacSavesTheMainFile renames a new file over the main file of the "._"
+// file name, as a Mac on an older version does, and deletes the "._" file, as
+// its macOS then does. It reports false when name has no main file on the volume
+// that is free: a save of it on this Mac would then rightly become a conflict.
+func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name string) bool {
+	main, ok := mainFileOf(name)
+	if !ok {
+		return false
+	}
+	op := h.namespace.begin([]string{main})
+	if op == nil {
+		return false
+	}
+	defer op.finish(nil)
+	var held int
+	if err := h.store.DB().QueryRow(`SELECT count(*) FROM spool_completion_holds WHERE nfs_path=?`, main).Scan(&held); err != nil || held != 0 || h.waitsHere(main) {
+		return false
+	}
+	p := filepath.Join(root, main)
+	keepInode(t, p)
+	fi, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	body, err := os.ReadFile(p)
+	if err != nil || os.WriteFile(p+".swap", body, 0o644) != nil || os.Chtimes(p+".swap", fi.ModTime(), fi.ModTime()) != nil {
+		return false
+	}
+	return os.Rename(p+".swap", p) == nil && os.Remove(filepath.Join(root, name)) == nil
 }
 
 // lateRedisEvents wires the handler to a real change feed. The product

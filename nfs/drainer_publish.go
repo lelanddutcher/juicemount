@@ -1034,6 +1034,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 	}
 	var preClaim metadata.SpoolBase
 	staged := false
+	var over uint64 // the file this install takes the name from
 	if stage.replace == nil {
 		// A new name: claim the complete, synced stage BEFORE the rename,
 		// persisted. The rename can land on the server and still report an
@@ -1064,6 +1065,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		st, lerr := d.nsLstatUnix(rt, dest)
 		switch {
 		case lerr == nil && stage.replace.matches(&st):
+			over = stage.replace.ino
 			err = d.nsRename(rt, stage.path, dest, 0)
 		case lerr == nil:
 			published, cerr := d.installConflictCopy(rt, stage, dest)
@@ -1105,7 +1107,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		if op != nil {
 			op.mutated = true
 		}
-		d.recordInstalledIdentity(row.ID, stage.dev, stage.ino)
+		d.recordPlacedIdentity(row.ID, stage.dev, stage.ino, over)
 		// H-8B: the name now holds THIS row's complete inode. A retry (a
 		// completion that failed after the install) adopts it untainted, and
 		// never conflict-copies it. Best-effort: on error the in-memory
@@ -1164,10 +1166,22 @@ func (d *Drainer) recordInstalled(row *metadata.SpoolRow, f drainWriteFile) {
 type installedIdentity struct {
 	dev, ino uint64
 	at       time.Time
+	// placed: the row gave the name a new file, and over is the inode that the
+	// name had before (0: none). Otherwise it wrote into the file that is there.
+	placed bool
+	over   uint64
 }
 
 func (d *Drainer) recordInstalledIdentity(rowID int64, dev, ino uint64) {
-	if ino == 0 {
+	d.recordIdentity(rowID, installedIdentity{dev: dev, ino: ino})
+}
+
+func (d *Drainer) recordPlacedIdentity(rowID int64, dev, ino, over uint64) {
+	d.recordIdentity(rowID, installedIdentity{dev: dev, ino: ino, placed: true, over: over})
+}
+
+func (d *Drainer) recordIdentity(rowID int64, id installedIdentity) {
+	if id.ino == 0 {
 		return
 	}
 	d.installedMu.Lock()
@@ -1184,7 +1198,8 @@ func (d *Drainer) recordInstalledIdentity(rowID int64, dev, ino uint64) {
 			}
 		}
 	}
-	d.installed[rowID] = installedIdentity{dev: dev, ino: ino, at: time.Now()}
+	id.at = time.Now()
+	d.installed[rowID] = id
 }
 
 // olderRowInstalledDest reports whether dest is the inode an UNFINISHED older

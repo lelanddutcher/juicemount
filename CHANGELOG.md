@@ -15,8 +15,11 @@
 - Uploading a file no longer deletes its `._` file (Finder tags and other
   extended attributes) from the volume. macOS did that when the upload moved
   into place, because the temporary name had no `._` file of its own. This was
-  also the usual cause of the blocked names. If the file of a finished upload
-  is not on the volume, the server sends it again from the local copy.
+  also the usual cause of the blocked names. If macOS on another Mac deletes a
+  `._` file while its upload ends, the server sends it again. A file that
+  somebody deleted does not come back; its local copy is kept and listed.
+- When the last step of an upload fails because the uploaded file could not be
+  closed, the server reads the file back before it deletes the local copy.
 - A save over a name no longer fails until the next restart when the server's
   memory and its database disagree about that name.
 

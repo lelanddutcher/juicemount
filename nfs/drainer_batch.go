@@ -81,6 +81,7 @@ type pendingDrain struct {
 	engFD           drainEffectFile // retained engine destination capability when fd == nil
 	sidecarBody     []byte          // bounded body read from the exact private source FD
 	backingIdentity string
+	main            mainFile // of a "._" file (sidecar_restore.go)
 }
 
 func (p *pendingDrain) closeFD() error {
@@ -466,16 +467,23 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 		effErr = errDrainEffectsUnwired
 	}
 	if effErr != nil {
+		d.noteHeld(p.row.ID, func(h *heldCompletion) { h.main = p.main })
 		d.holdCompletion(p.row, effErr)
 		return
 	}
 	// Even a verified original Close does not qualify an error from the
-	// retained description. Retire this final FD before private cleanup.
+	// retained description: it can be a write that did not reach the server.
+	// The retry then reads the server's copy before the local one may go.
 	if err := p.closeFD(); err != nil {
+		d.noteHeld(p.row.ID, func(h *heldCompletion) { h.main, h.unproved = p.main, true })
+		if markErr := d.spool.Meta().MarkHeldCopyUnproved(p.row.ID); markErr != nil {
+			err = errors.Join(err, markErr)
+		}
 		d.holdCompletion(p.row, err)
 		return
 	}
 	if err := d.spool.CompleteAcknowledgedDrain(item, result); err != nil {
+		d.noteHeld(p.row.ID, func(h *heldCompletion) { h.main = p.main })
 		log.Printf("drainer: completion cleanup held row %d: %v", p.row.ID, err)
 		d.retryCompletionLater(p.row.ID, err)
 		return

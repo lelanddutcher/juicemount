@@ -1,9 +1,11 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,33 +31,38 @@ import (
 //
 // Two things make that second look end. macOS answers it from its own "not
 // found" cache until the folder's time moves, so the time is moved first. And a
-// client that still repeats the request gets an I/O error after
-// createExistingMax answers; the file is untouched in every case.
+// client that repeats the request while no LOOKUP finds the name gets an I/O
+// error in the end; the file is untouched in every case.
+//
+// Many programs that open one file at once are healthy: each gets one EXIST, and
+// the first LOOKUP that finds the name ends the count. So the end needs both,
+// more than createExistingMax answers and createExistingLeast of time.
 
 const (
-	createExistingMax    = 16
-	createExistingWindow = 10 * time.Second
+	createExistingMax   = 16
+	createExistingLeast = 2 * time.Second
+	createExistingIdle  = 10 * time.Second // a count that nothing adds to ends
 )
 
 // existingCreates counts the EXIST answers to UNCHECKED creates per name.
 type existingCreates struct {
 	mu   sync.Mutex
 	seen map[string]existingCreate
+	n    atomic.Int64 // len(seen), so that a LOOKUP normally takes no lock
 }
 
 type existingCreate struct {
-	since time.Time
-	n     int
+	since, last time.Time
+	n           int
 }
 
 // note counts one answer for name and reports whether it may be given.
-func (c *existingCreates) note(name string) bool {
+func (c *existingCreates) note(name string, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := time.Now()
 	if len(c.seen) >= 1024 {
 		for k, v := range c.seen {
-			if now.Sub(v.since) >= createExistingWindow {
+			if now.Sub(v.last) >= createExistingIdle {
 				delete(c.seen, k)
 			}
 		}
@@ -64,34 +71,70 @@ func (c *existingCreates) note(name string) bool {
 		c.seen = make(map[string]existingCreate)
 	}
 	v := c.seen[name]
-	if now.Sub(v.since) >= createExistingWindow {
+	if now.Sub(v.last) >= createExistingIdle {
 		v = existingCreate{since: now}
 	}
 	v.n++
+	v.last = now
 	c.seen[name] = v
-	return v.n <= createExistingMax
+	c.n.Store(int64(len(c.seen)))
+	return v.n <= createExistingMax || now.Sub(v.since) < createExistingLeast
 }
+
+// found forgets the count of name: a client was just told that it is there.
+func (c *existingCreates) found(name string) {
+	if c.n.Load() == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.seen, name)
+	c.n.Store(int64(len(c.seen)))
+}
+
+// LookupFound implements internal/nfs.LookupObserver.
+func (jfs *juiceFS) LookupFound(filename string) { jfs.handler.existingCreates.found(filename) }
 
 // nameTaken reports whether this Mac knows a file, folder or link at filename.
 // ask: a mirror row alone is not enough when the volume surely has no such file
 // (another client deleted it, and the news is not here yet). A create is then
 // right, and "exists" would send the client in a circle.
-func (jfs *juiceFS) nameTaken(filename string, ask bool) bool {
+func (jfs *juiceFS) nameTaken(filename string, ask bool) (bool, error) {
 	h := jfs.handler
 	if spool := h.spool.Load(); spool != nil {
 		if _, ok := spool.LookupActive(filename); ok {
-			return true
+			return true, nil
 		}
 	}
 	row := h.store.LookupByPath(filename)
 	if row == nil {
-		return false
+		return jfs.nameOnlyInDatabase(filename)
 	}
 	if !ask || h.waitsHere(filename) {
-		return true
+		return true, nil
 	}
 	fi, err := h.volumeLstat(filename)
-	return err != nil || fi != nil
+	return err != nil || fi != nil, nil
+}
+
+// nameOnlyInDatabase reports whether a name that memory does not have is taken
+// all the same. LOOKUP answers from memory and said "not found", so the row goes
+// back there: corrected when the volume answers, else as the database has it.
+func (jfs *juiceFS) nameOnlyInDatabase(filename string) (bool, error) {
+	h := jfs.handler
+	row, err := h.store.LookupDurable(filename)
+	if err != nil || row == nil {
+		return false, err
+	}
+	if err := h.settleName(filename); err != nil {
+		if errors.Is(err, errHeldByJournal) {
+			return false, fmt.Errorf("create %q: %w: %w", filename, syscall.EIO, err)
+		}
+		if err := h.keepRow(row); err != nil {
+			return false, err
+		}
+	}
+	return h.store.LookupByPath(filename) != nil, nil
 }
 
 // createOfExisting answers an UNCHECKED create of a name that is taken.
@@ -112,7 +155,7 @@ func (jfs *juiceFS) createOfExisting(filename string, how nfslib.CreateHow) (bil
 		}
 		return existingFile{replayedCreate{name: filename}}, nil // onCreate applies the size
 	}
-	if !jfs.handler.existingCreates.note(filename) {
+	if !jfs.handler.existingCreates.note(filename, time.Now()) {
 		jmlog.Warn("a client repeats the create of an existing file; answering with an error", "path", filename)
 		return nil, fmt.Errorf("create of existing %q is repeated: %w", filename, syscall.EIO)
 	}

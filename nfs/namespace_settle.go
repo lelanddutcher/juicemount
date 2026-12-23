@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -71,6 +72,43 @@ func (c *namespaceCoordinator) refusal(names ...string) error {
 		}
 	}
 	return errFUSETimeout
+}
+
+// heldUploads answers a change of a name whose last upload step is still
+// repeated (spool_set_aside.go): try later at first, because that normally ends
+// within seconds, and an I/O error once the same upload refused for longer than
+// the grace.
+type heldUploads struct {
+	mu    sync.Mutex
+	since map[string]time.Time // completion ID -> first refusal
+}
+
+func (u *heldUploads) refusal(err error) error {
+	var held *metadata.PendingDrainCompletion
+	if !errors.As(err, &held) || len(held.Rows) == 0 {
+		return err
+	}
+	id, now := held.Rows[0].CompletionID, time.Now()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.since) >= 1024 {
+		for k, at := range u.since {
+			if now.Sub(at) > time.Hour {
+				delete(u.since, k)
+			}
+		}
+	}
+	first, ok := u.since[id]
+	if !ok {
+		if u.since == nil {
+			u.since = make(map[string]time.Time)
+		}
+		first, u.since[id] = now, now
+	}
+	if now.Sub(first) < settleGrace {
+		return fmt.Errorf("%w: %w", errFUSETimeout, err)
+	}
+	return fmt.Errorf("%w: %w", syscall.EIO, err)
 }
 
 // settleFailed logs the failure and runs settle until it succeeds. It returns
@@ -168,6 +206,14 @@ func (h *JuiceMountHandler) volumeLstat(rel string) (os.FileInfo, error) {
 		return nil, errFUSETimeout
 	}
 	if missing {
+		// The check above is up to 2 s old, and a mount that died since is a
+		// plain folder where every path is missing. So check after the look
+		// (as metadata/redis.go does before a prune).
+		if h.metaRoute() == nil {
+			if ok, why := pin.FUSEIdentityFresh(); !ok {
+				return nil, fmt.Errorf("the volume is not mounted: %s", why)
+			}
+		}
 		return nil, nil
 	}
 	fi, ok := h.lstatRel(metrics.FUSESrcForeground, rel, settleLookBound)
@@ -320,6 +366,16 @@ func (h *JuiceMountHandler) dropNameCaches(name string) {
 	h.store.NoteDirectoryChanged(path.Dir(name))
 }
 
+// renameDone stands for "the source left its old name" in settleRename.
+const renameDone = ^uint64(0)
+
+func fileInode(fi os.FileInfo) uint64 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Ino) //nolint:unconvert // platform-dependent
+	}
+	return 0
+}
+
 // isSource reports whether fi is the file that the mirror had at the old name.
 func isSource(row *metadata.Entry, fi os.FileInfo) bool {
 	if row == nil || fi == nil || row.IsDir != fi.IsDir() {
@@ -335,8 +391,11 @@ func isSource(row *metadata.Entry, fi os.FileInfo) bool {
 // happened all the same. The reply can be lost, and macOS moves or deletes the
 // "._" file of a name together with the name. localMoved: the source's waiting
 // save already moved to newpath in the spool. An error means not known.
-func (h *JuiceMountHandler) renameLanded(row *metadata.Entry, oldpath, newpath string, localMoved bool) (bool, error) {
+func (h *JuiceMountHandler) renameLanded(row *metadata.Entry, oldpath, newpath string, localMoved bool, source *uint64) (bool, error) {
 	oldInfo, err := h.volumeLstat(oldpath)
+	if err == nil && oldInfo != nil {
+		*source = fileInode(oldInfo)
+	}
 	if err != nil || oldInfo != nil {
 		return false, err
 	}
@@ -349,8 +408,11 @@ func (h *JuiceMountHandler) renameLanded(row *metadata.Entry, oldpath, newpath s
 
 // settleRename ends a rename that failed half way, forward when a part of it
 // happened: a save that already moved in the spool takes the file on the
-// volume with it. moved reports that newpath now is what oldpath was.
-func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath string, localMoved bool) (moved bool, err error) {
+// volume with it. moved reports that newpath now is what oldpath was. source is
+// the file that had oldpath on the volume when the rename failed; it is set at
+// the first look. Another client can put its own file there while this is
+// repeated, and that file stays where it is.
+func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath string, localMoved bool, source *uint64) (moved bool, err error) {
 	for _, name := range []string{oldpath, newpath} {
 		if err := h.journalHolds(name); err != nil {
 			return false, err
@@ -360,7 +422,10 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 	if err != nil {
 		return false, err
 	}
-	if oldInfo != nil && localMoved && !h.waitsHere(oldpath) {
+	if oldInfo != nil && *source == 0 {
+		*source = fileInode(oldInfo)
+	}
+	if oldInfo != nil && localMoved && !h.waitsHere(oldpath) && fileInode(oldInfo) == *source {
 		if err := h.fsRename(oldpath, newpath); err != nil && !os.IsNotExist(err) {
 			return false, err
 		}

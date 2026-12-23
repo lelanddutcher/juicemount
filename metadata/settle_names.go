@@ -2,6 +2,8 @@ package metadata
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -13,6 +15,30 @@ func (s *Store) HasUnfinishedChange(name string) (bool, error) {
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM online_mutations WHERE path=?)
  OR EXISTS(SELECT 1 FROM prepared_creates WHERE path=?)`, name, name).Scan(&held)
 	return held, err
+}
+
+// LookupDurable returns the row of name in the database, or nil when there is
+// none. Memory can lack a row that the database has: a row is taken from memory
+// alone when its inode turns up under another name.
+func (s *Store) LookupDurable(name string) (*Entry, error) {
+	e, err := scanEntry(s.db.QueryRow(`SELECT `+serveColumns+` FROM entries WHERE path=?`, name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return e, err
+}
+
+// HeldCopyUnproved is the last_error of an uploaded row whose copy on the
+// server must be read before the local copy may go: the last close of the
+// uploaded file reported an error.
+const HeldCopyUnproved = "the server's copy is not proven: closing it after the upload failed"
+
+// MarkHeldCopyUnproved records that, also for the next start.
+func (s *SpoolStore) MarkHeldCopyUnproved(id int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.Exec(`UPDATE spool_entries SET last_error=? WHERE id=? AND drain_state=? AND retired_by=0`, HeldCopyUnproved, id, DrainDone)
+	return err
 }
 
 // ReopenDrainCompletion takes back a completed upload whose file the volume

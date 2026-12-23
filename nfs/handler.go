@@ -115,6 +115,7 @@ type JuiceMountHandler struct {
 	namespace              namespaceCoordinator
 	completedMutations     completedMutations
 	existingCreates        existingCreates // create_existing.go
+	heldUploads            heldUploads     // namespace_settle.go
 	continuations          continuationGate
 	metadataPrepareMu      sync.Mutex
 	metadataPrepareStop    chan struct{}
@@ -4873,7 +4874,9 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 	//
 	// UNCHECKED never empties an existing file either; see createOfExisting.
 	op.what = "create"
-	if jfs.nameTaken(filename, how.Mode == nfslib.CreateUnchecked) {
+	if taken, err := jfs.nameTaken(filename, how.Mode == nfslib.CreateUnchecked); err != nil {
+		return nil, err
+	} else if taken {
 		if how.Mode != nfslib.CreateUnchecked {
 			return nil, syscall.EEXIST
 		}
@@ -5208,6 +5211,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 	}
 	migrated := 0
+	var source uint64 // see settleRename
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		// Cancel any active destination entry UNCONDITIONALLY (adversarial-
 		// review BUG C) — gating on LookupActive missed rows recovered at
@@ -5288,13 +5292,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// below (metadata/mtime_span.go; review N2 of #99).
 		jfs.handler.store.NoteOwnWrite(oldpath)
 		if err := jfs.handler.fsRename(oldpath, newpath); err != nil && !(migrated > 0 && os.IsNotExist(err)) {
-			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0)
+			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0, &source)
 			if !landed {
 				if lookErr != nil && !os.IsNotExist(err) {
 					op.mutated = true // the volume did not say; it may have happened
 				}
 				op.settle = func() error {
-					_, err := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0)
+					_, err := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0, &source)
 					return err
 				}
 				if !op.mutated && lookErr == nil && oldEntry != nil && os.IsNotExist(err) {
@@ -5408,12 +5412,14 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if !sourceToken.IsZero() {
 			if _, err := jfs.handler.store.RenameExpectedWithParent(sourceToken, destinationToken, destinationParentToken); err != nil {
 				// The file has its new name; only the mirror refused. Look at
-				// the volume and record what it shows.
-				moved, settleErr := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0)
+				// the volume and record what it shows. A file that has the old
+				// name now is another client's.
+				source = renameDone
+				moved, settleErr := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0, &source)
 				if settleErr != nil || !moved {
 					op.mutated = settleErr != nil
 					op.settle = func() error {
-						_, err := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0)
+						_, err := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0, &source)
 						return err
 					}
 					return err

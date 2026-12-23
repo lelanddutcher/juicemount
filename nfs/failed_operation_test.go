@@ -447,12 +447,7 @@ func TestRepeatedCreateOfAnExistingFileEnds(t *testing.T) {
 	simulateNFSCreateThenWrite(t, jfs, "a.mov", body, 4096)
 	deliverAll(t, jfs, spool, drainer)
 	c := newWireClient(t, jfs)
-	n := 0
-	for c.create("a.mov") == nfslib.NFSStatusExist {
-		if n++; n > 1000 {
-			t.Fatal("the answer never changes")
-		}
-	}
+	untilTrue(t, "the end of the repeat", func() bool { return c.create("a.mov") != nfslib.NFSStatusExist })
 	if st := c.create("a.mov"); st != nfslib.NFSStatusIO {
 		t.Fatalf("the repeat ends with %v", st)
 	}

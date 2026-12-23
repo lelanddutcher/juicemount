@@ -1238,6 +1238,9 @@ type drainPhases struct {
 	// at all, but it is part of the row's wall clock, and leaving it untimed
 	// is what left ~495 ms/row unattributed on 2026-08-18.
 	dispatchWait time.Duration
+	// main belongs to the attempt, not to its timing: the main file of a "._"
+	// file, as it was before this attempt (sidecar_restore.go).
+	main mainFile
 }
 
 func (p *drainPhases) mark_(d *time.Duration) {
@@ -1657,6 +1660,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	// H-8: an existing destination is rewritten in place (inode kept); a new
 	// name is copied to a private O_EXCL stage. The decision, the claim
 	// recheck and the in-place open run under the namespace lease.
+	if main, ok := mainFileOf(row.NFSPath); ok {
+		ph.main = d.lookAtMainFile(rt, main)
+	}
 	tgt, ok := d.openDrainTargetRoute(rt, row, dest, lease, spoolMtime)
 	if !ok {
 		return
@@ -1968,7 +1974,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 			return
 		}
 	}
-	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 		retainedDst = nil

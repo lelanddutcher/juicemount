@@ -31,6 +31,12 @@ type NameDoubter interface {
 	NameInDoubt(path string) error
 }
 
+// LookupObserver is implemented by a filesystem that wants to know which names
+// a client was told exist.
+type LookupObserver interface {
+	LookupFound(path string)
+}
+
 type lookupAliasResolver interface {
 	ResolveLookupAlias(parent, name string) (*LookupAlias, error)
 }
@@ -198,6 +204,9 @@ func onLookup(ctx context.Context, w *response, userHandle Handler) error {
 			}
 			metrics.Default().IncLookupNoent()
 			return &NFSStatusError{NFSStatusNoEnt, os.ErrNotExist}
+		}
+		if observer, ok := fs.(LookupObserver); ok {
+			observer.LookupFound(fs.Join(reqPath...))
 		}
 		metrics.Default().IncLookupHit()
 	} else if _, err = fs.Lstat(fs.Join(reqPath...)); err != nil {

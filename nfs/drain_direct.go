@@ -388,7 +388,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 	if op != nil {
 		op.mutated = true
 	}
-	d.recordInstalledIdentity(row.ID, dev, res.ino)
+	d.recordPlacedIdentity(row.ID, dev, res.ino, 0)
 	// H-8B: the name now holds THIS row's inode; a retry recognises it.
 	if res.ino != file.preIno {
 		if cerr := d.spool.Meta().ClaimDrainBase(row.ID, res.ino); cerr != nil {
@@ -598,7 +598,7 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		}
 	}
 	keep = true
-	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: drainedMtime, fd: osf, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity}
+	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: drainedMtime, fd: osf, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 	} else {
