@@ -19,7 +19,7 @@ func TestSpoolRetryDueSurvivesHoldAndCompetingClaim(t *testing.T) {
 		t.Fatalf("initial claim: %v %v", ok, err)
 	}
 	since := time.Now().Add(-time.Minute)
-	due := time.Now().Add(80 * time.Millisecond)
+	due := time.Now().Add(time.Hour)
 	if err := s.RequeueAfter(id, "saved bytes awaiting publication", since, due); err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,12 @@ func TestSpoolRetryDueSurvivesHoldAndCompetingClaim(t *testing.T) {
 	if ok, err := s.MarkDraining(id); err != nil || ok {
 		t.Fatalf("early competing claim: %v %v", ok, err)
 	}
-	time.Sleep(time.Until(due) + time.Millisecond)
+	// The hour is over. A short wait instead would end before the two checks
+	// above on a busy machine.
+	due = time.Now().Add(-time.Second)
+	if _, err := s.db.Exec(`UPDATE spool_entries SET retry_after_ns=? WHERE id=?`, due.UnixNano(), id); err != nil {
+		t.Fatal(err)
+	}
 	if rows, err := s.ListReady(1); err != nil || len(rows) != 1 {
 		t.Fatalf("due list: %d %v", len(rows), err)
 	}
