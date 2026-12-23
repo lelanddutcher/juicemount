@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """History lab: the version history on the real compose stack. README.md says what each part does.
 
-  test/history-lab/lab.py [--only saves,last,many,kill,enforce] [--keep]
+  test/history-lab/lab.py [--only saves,last,programs,many,kill,enforce] [--keep]
 """
 import argparse
 import importlib.util
@@ -24,10 +24,12 @@ spec = importlib.util.spec_from_file_location("trashlab", HERE.parent / "trash-l
 trash = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trash)
 row, sh, until, need = trash.row, trash.sh, trash.until, trash.need
-PARTS = ("saves", "last", "many", "kill", "enforce")
+PARTS = ("saves", "last", "programs", "many", "kill", "enforce")
 
 
 class Lab(trash.Lab):
+    app = False  # JuiceMount's server runs
+
     def write(self):
         super().write()
         # The lab decides when a pass runs. The probe goes where the containers see it.
@@ -114,9 +116,9 @@ FILES, SAVES = 10, 10
 FILM = "/data/film"
 
 
-def copies(lab, want, what):
+def copies(lab, want, what, folder=FILM):
     """Restore every version, compare the copies with what was saved, and remove them again."""
-    ino = lab.folder(FILM)
+    ino = lab.folder(folder)
     vs = {name: lab.versions(ino, name) for name in want}
     listed = sum(map(len, vs.values()))
     with ThreadPoolExecutor(4) as pool:
@@ -132,7 +134,9 @@ def copies(lab, want, what):
 
 
 def saves(lab):
-    app(lab)
+    if not lab.app:
+        app(lab)
+        lab.app = True
     lab.on("data")
     done = lab.ask("app", "saves", "/vol" + FILM, "/jfs" + FILM, FILES, SAVES)
     sent = done["saved"]
@@ -195,6 +199,55 @@ def last(lab):
     # The pass takes some of the removed copies too: their names were used again.
     new = [f["versions"] for f in lab.get("/api/history/list?folder=" + lab.folder("/data/later/d00"))["files"]]
     row("5 more saves and the next pass", "1 version of each", new == [1] * 5 and r["report"]["moved"] >= 5 and not r["report"].get("failed") and r["status"] == "on" and not r["warnings"], "%s %s %s" % (new, r["report"], r["warnings"]))
+
+
+def programs(lab, n=20):
+    """Real programs move the old file away first. The steps are those measured on a Mac."""
+    if not lab.app:
+        app(lab)
+        lab.app = True
+    lab.on("data")
+    top = "/data/programs"
+    done = lab.ask("app", "programs", "/vol" + top, "/jfs" + top, n)
+    before = lab.ask("mac1", "state", "/jfs" + top)
+    r = lab.run_pass()
+    ino = lab.folder(top)
+    for p, who, k in (("note.txt", "TextEdit", n), ("shot.psd", "Preview", n), ("proj.blend", "Blender", n - 1)):
+        copies(lab, {p: done[p][:k]}, "%d saves like %s, all in the list of %s" % (n, who, p), top)
+    # The copies that were removed are deleted files too.
+    files = {f["name"]: f for f in lab.get("/api/history/list?folder=" + ino)["files"] if " (version " not in f["name"]}
+    row("the list of that folder", "one row for each file", sorted(files) == ["note.txt", "older app.psd", "proj.blend", "shot.psd"] and files["proj.blend"].get("beside") == ["proj.blend1"], files)
+    hidden = r["report"]["skipped"].get("hidden")
+    row("files that an older JuiceMount let macOS hide", "%d counted" % n, hidden == n and files["older app.psd"]["versions"] == 0, "%s, %s" % (hidden, files["older app.psd"]))
+    ask = {"folder": ino, "key": files["shot.psd"]["key"], "count": n}
+    code, r = lab.api("POST", "/api/history/remove", ask)
+    r = lab.run_pass()
+    row("remove the versions of one file, then a pass", "0 left, 0 moved", code == 200 and not lab.versions(ino, "shot.psd") and r["report"]["moved"] == 0, "%s %s" % (code, r["report"]))
+    lost, wrong, new = trash.differ(before, lab.ask("mac1", "state", "/jfs" + top))
+    row("the live files", "0 changed", not (lost or wrong or new), "%d of %d" % (len(lost + wrong + new), len(before)))
+    lab.ex("mac1", "mv '/jfs%s/note.txt' '/jfs%s/other name.txt'" % (top, top))
+    lab.run_pass()
+    f = lab.get("/api/history/versions?folder=%s&key=%s" % (ino, files["note.txt"]["key"]))
+    row("a file gets another name", "its versions leave in 90 days", not f["live"] and f.get("leaves_at", 0) - f.get("gone_at", 0) == 90 * 86400000 and len(f["versions"]) == n, {k: v for k, v in f.items() if k != "versions"})
+    # The administrator moves the history folder, and empties the trash. This
+    # mount may still know the folder of an earlier look.
+    away = lambda: until(lambda: lab.ex("juicefs", "mv /jfs/.juicemount/history /jfs/data/moved", check=False).returncode == 0, 20, 1)
+    waiting = lab.run_pass()["report"]["waiting"]
+    need(away(), "the history folder did not move")
+    lab.ask("mac1", "replace", "/jfs/data/late", 3, 1)
+    token = lab.api("POST", "/api/trash/prepare", {"all": True})[1]["token"]
+    code, r = lab.api("POST", "/api/trash/empty", {"token": token})
+    row("empty the trash while the history cannot work", "refused, %d versions" % (waiting + 3), code == 409 and r["versions"] == waiting + 3 and r["can_go_on"], "%s %s" % (code, r))
+    code, r = lab.api("POST", "/api/history/back")
+    row("put the folder back", "on, and the 3 are kept", code == 200 and r["status"] == "on" and r["report"]["moved"] == 3, "%s %s" % (code, r))
+    need(away(), "the history folder did not move")
+    lab.ask("mac1", "replace", "/jfs/data/later still", 3, 1)
+    token = lab.api("POST", "/api/trash/prepare", {"all": True})[1]["token"]
+    first = lab.api("POST", "/api/trash/empty", {"token": token})
+    code, r = lab.done(lab.api("POST", "/api/trash/empty", {"token": token, "anyway": True}))
+    total = lab.api("GET", "/api/trash/list?limit=1")[1]["total"]
+    row("empty it anyway", "0 entries", first[0] == 409 and code == 200 and total == 0, "%s %s" % (code, r))
+    lab.api("POST", "/api/history/back")
 
 
 def timed(lab):

@@ -1194,8 +1194,8 @@ func (h *historian) forget(num string, dir uint64, now time.Time) error {
 // RemoveVersions lets all versions of a file and of its former saves go to the
 // trash. What still waits there goes through the history first: the mover does
 // not take back what it once had. count is what the user saw.
-func (v *Mover) RemoveVersions(ctx context.Context, folder uint64, name string, count int, rules *HistoryRules) (*Removed, error) {
-	h := v.historian(ctx, &HistoryRequest{Rules: *rules}, 0)
+func (v *Mover) RemoveVersions(ctx context.Context, folder uint64, name string, count int, req *HistoryRequest) (*Removed, error) {
+	h, rules := v.historian(ctx, req, 0), &req.Rules
 	done := &Removed{}
 	fam, err := v.family(ctx, folder, name, rules)
 	if err != nil {
@@ -1204,8 +1204,13 @@ func (v *Mover) RemoveVersions(ctx context.Context, folder uint64, name string, 
 	if len(fam.versions) != count {
 		return done, &Error{Code: CodeChanged, Msg: fmt.Sprintf("The file has %d versions now, not %d. Look at the list again.", len(fam.versions), count)}
 	}
-	if h.rep.Root, err = v.makeRoot(ctx); err != nil {
+	if err := h.root(); err != nil {
 		return done, err
+	}
+	if h.rep.Root == 0 {
+		if h.rep.Root, err = v.makeRoot(ctx); err != nil {
+			return done, err
+		}
 	}
 	p, _, err := v.Where(ctx, folder)
 	if err != nil {
@@ -1284,7 +1289,16 @@ func (v *Mover) HistoryBack(ctx context.Context, was uint64) error {
 	if err != nil {
 		return err
 	}
-	exists, err := v.rename(ctx, uint64(as[0].Parent), path.Base(p), was, to, path.Base(historypath.Dir), 0)
+	name := path.Base(historypath.Dir)
+	exists, err := v.rename(ctx, uint64(as[0].Parent), path.Base(p), was, to, name, 0)
+	if err == nil && exists {
+		// A restore makes the folder when it needs it. Nothing is in it then,
+		// and JuiceFS checks that.
+		v.before()
+		if st := v.m.Rmdir(v.ctx, meta.Ino(to), name, true); st == 0 {
+			exists, err = v.rename(ctx, uint64(as[0].Parent), path.Base(p), was, to, name, 0)
+		}
+	}
 	if err == nil && exists {
 		err = &Error{Code: CodeChanged, Msg: "There is another folder at " + historypath.Dir + " now. Move or rename that one first."}
 	}

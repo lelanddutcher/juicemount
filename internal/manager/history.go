@@ -327,7 +327,10 @@ func (h *historyKeeper) takeInLocked(r *voltrash.HistoryReport, thinned bool, fa
 	if len(st.Rules.Folders) > 0 {
 		// The trash lets go of whole hours, those that started before this.
 		left := start.Add(-time.Duration(r.TrashDays) * 24 * time.Hour)
-		expired := func(hour string) bool { at, ok := voltrash.TrashLeaves(hour, r.TrashDays); return ok && at.Before(start) }
+		expired := func(hour string) bool {
+			at, ok := voltrash.TrashLeaves(hour, r.TrashDays)
+			return ok && at.Before(start)
+		}
 		if failed == nil {
 			lost, from := -r.Late, ""
 			for hour, n := range st.Waits {
@@ -644,18 +647,18 @@ func (h *historyKeeper) change(rules voltrash.HistoryRules, names map[uint64]str
 // historyStatus is what the pages show. Times are unix ms.
 type historyStatus struct {
 	// Status: off, on, or problem when nothing is kept now.
-	Status    string                  `json:"status"`
-	FoldersOn int                     `json:"folders_on"`
-	Running   bool                    `json:"running,omitempty"`
-	LastAt    int64                   `json:"last_at,omitempty"` // the last pass that worked
-	NextAt    int64                   `json:"next_at,omitempty"`
-	Usage     voltrash.HistoryUsage   `json:"usage"`
-	Early     int                     `json:"early,omitempty"`
-	TrashDays int                     `json:"trash_days,omitempty"`
+	Status    string                `json:"status"`
+	FoldersOn int                   `json:"folders_on"`
+	Running   bool                  `json:"running,omitempty"`
+	LastAt    int64                 `json:"last_at,omitempty"` // the last pass that worked
+	NextAt    int64                 `json:"next_at,omitempty"`
+	Usage     voltrash.HistoryUsage `json:"usage"`
+	Early     int                   `json:"early,omitempty"`
+	TrashDays int                   `json:"trash_days,omitempty"`
 	// Away is where the history folder is, when a click can put it back.
-	Away   string                  `json:"away,omitempty"`
-	Report    *voltrash.HistoryReport `json:"report,omitempty"`
-	Warnings  []SafetyWarning         `json:"warnings"`
+	Away     string                  `json:"away,omitempty"`
+	Report   *voltrash.HistoryReport `json:"report,omitempty"`
+	Warnings []SafetyWarning         `json:"warnings"`
 }
 
 func (h *historyKeeper) status() historyStatus {

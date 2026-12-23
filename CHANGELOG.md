@@ -39,6 +39,9 @@
   `docs/HISTORY.md` says what is kept and for how long.
 - Emptying the trash and shortening its time first take the versions out of it, when the
   version history is on.
+- The version history finds the former saves of Blender, TextEdit and other programs that
+  move the old file away before they save, and lists them under the file itself. The
+  versions of a deleted file leave after 90 days. You can remove the versions of one file.
 - **Client keys can no longer write to the backup folder.** The storage keys of
   Macs, the farm and WebDAV can write file blocks and nothing else. Only the server
   writes the metadata dumps. Keys that Macs already have get the new limit with

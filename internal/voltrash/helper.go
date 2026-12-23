@@ -46,7 +46,7 @@ type Request struct {
 	ProjectDepth int      `json:"project_depth,omitempty"`
 	Projects     []string `json:"projects,omitempty"`
 	// History is for OpHistory. OpHistoryRestore takes the version from Items;
-	// OpHistoryRemove takes Folder, File, Count and the rules; OpHistoryBack takes Folder.
+	// OpHistoryRemove takes Folder, File, Count, the rules and Root; OpHistoryBack takes Folder.
 	History *HistoryRequest `json:"history,omitempty"`
 	File    []byte          `json:"file,omitempty"`
 	Count   int             `json:"count,omitempty"` // the versions that the user saw

@@ -134,7 +134,7 @@ func (v *View) HistoryFolder(ctx context.Context, folder uint64, rules *HistoryR
 				if !ok || strings.HasPrefix(kv[i], ".") {
 					continue
 				}
-				if typ == meta.TypeDirectory {
+				if typ == meta.TypeDirectory && !besideRe.MatchString(kv[i]) {
 					l.Folders = append(l.Folders, HistoryDir{Ino: ino, Name: kv[i]})
 				}
 				if typ != meta.TypeFile {

@@ -898,6 +898,7 @@ func TestFolderList(t *testing.T) {
 	w := newVol(t)
 	film := w.dir("/data/film")
 	w.dir("/data/film/sub")
+	w.dir("/data/film/a.txt.sb-1a2b3c4d-xY9zQ1")
 	w.dir("/data/film/.hidden")
 	w.save("/data/film/Cut.prproj", 1)
 	w.save("/data/film/Cut.prproj", 2)
@@ -1274,10 +1275,10 @@ func TestRemoveTheVersionsOfAFile(t *testing.T) {
 	live, before := w.state("/data"), len(w.versions(film, "other.psd"))
 	rules := w.rules()
 	var e *Error
-	if _, err := w.v.RemoveVersions(bg, uint64(film), "proj.blend", 4, &rules); !errors.As(err, &e) || e.Code != CodeChanged || len(w.versions(film, "proj.blend")) != 5 {
+	if _, err := w.v.RemoveVersions(bg, uint64(film), "proj.blend", 4, &HistoryRequest{Rules: rules}); !errors.As(err, &e) || e.Code != CodeChanged || len(w.versions(film, "proj.blend")) != 5 {
 		t.Fatalf("another number than the user saw: %v", err)
 	}
-	r, err := w.v.RemoveVersions(bg, uint64(film), "proj.blend", 5, &rules)
+	r, err := w.v.RemoveVersions(bg, uint64(film), "proj.blend", 5, &HistoryRequest{Rules: rules})
 	if err != nil || r.Count != 5 || r.Bytes != 100+101+102+103+104 {
 		t.Fatalf("%+v %v", r, err)
 	}
@@ -1298,7 +1299,7 @@ func TestRemoveTheVersionsOfAFile(t *testing.T) {
 	// A deleted file whose last content waits in the trash.
 	w.file("/data/film/Gone.prproj", 5)
 	w.rm("/data/film/Gone.prproj")
-	if r, err := w.v.RemoveVersions(bg, uint64(film), "Gone.prproj", 1, &rules); err != nil || r.Count != 1 {
+	if r, err := w.v.RemoveVersions(bg, uint64(film), "Gone.prproj", 1, &HistoryRequest{Rules: rules}); err != nil || r.Count != 1 {
 		t.Errorf("%+v %v", r, err)
 	}
 	if r := w.pass(HistoryRequest{Rules: rules, TakeWaiting: true}); r.Moved != 0 || len(w.versions(film, "Gone.prproj")) != 0 {
@@ -1315,16 +1316,24 @@ func TestPutTheHistoryFolderBack(t *testing.T) {
 		t.Error("at its place:", err)
 	}
 	w.mv(historypath.Dir, "/data/mine")
-	w.dir(historypath.Dir)
+	w.save("/data/film/Cut.prproj", 3)
+	rules := w.rules()
 	var e *Error
+	if _, err := w.v.RemoveVersions(bg, uint64(w.dir("/data/film")), "Cut.prproj", 1, &HistoryRequest{Rules: rules, Root: root}); !errors.As(err, &e) || e.Code != CodeMovedAway {
+		t.Errorf("remove while the folder is away: %v", err)
+	}
+	if _, _, ok := w.at(historypath.Dir); ok {
+		t.Error("a new folder was made")
+	}
+	w.dir(historypath.Dir + "/5")
 	if err := w.v.HistoryBack(bg, root); !errors.As(err, &e) || e.Code != CodeChanged {
 		t.Errorf("something else is there: %v", err)
 	}
-	w.rmtree(historypath.Dir)
+	w.rmtree(historypath.Dir + "/5") // an empty one is no reason
 	if err := w.v.HistoryBack(bg, root); err != nil {
 		t.Fatal(err)
 	}
-	if ino, _, _ := w.at(historypath.Dir); uint64(ino) != root || len(w.versions(w.dir("/data/film"), "Cut.prproj")) != 1 {
+	if ino, _, _ := w.at(historypath.Dir); uint64(ino) != root || len(w.versions(w.dir("/data/film"), "Cut.prproj")) != 2 {
 		t.Error("it is not back")
 	}
 	w.rmtree(historypath.Dir)
@@ -1646,7 +1655,7 @@ func TestAHiddenNameIsNotTrusted(t *testing.T) {
 	// Removed before the mover came: also those with a hidden name.
 	hide(8, historypath.FormerName(uint64(film), "Cut.prproj"))
 	rules := w.rules()
-	if r, err := w.v.RemoveVersions(bg, uint64(film), "Cut.prproj", 2, &rules); err != nil || r.Count != 2 {
+	if r, err := w.v.RemoveVersions(bg, uint64(film), "Cut.prproj", 2, &HistoryRequest{Rules: rules}); err != nil || r.Count != 2 {
 		t.Errorf("%+v %v", r, err)
 	}
 	if r := w.keep(); r.Moved != 0 || len(w.versions(film, "Cut.prproj")) != 0 {

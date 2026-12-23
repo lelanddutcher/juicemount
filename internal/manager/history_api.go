@@ -546,8 +546,11 @@ func (a *API) handleHistoryRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rules, _ := a.history.rules()
+	a.history.mu.Lock()
+	root := a.history.st.Root
+	a.history.mu.Unlock()
 	op, err := a.volTrash.start("versions", 0, false, voltrash.Request{Op: voltrash.OpHistoryRemove, Folder: folder, File: []byte(name), Count: body.Count,
-		History: &voltrash.HistoryRequest{Rules: rules}}, nil, func() {})
+		History: &voltrash.HistoryRequest{Rules: rules, Root: root}}, nil, func() {})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return

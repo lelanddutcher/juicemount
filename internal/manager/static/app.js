@@ -3239,7 +3239,7 @@
         if (why[k]) txt += ` ${countOf(n, 'replaced file')} in the trash ${n === 1 ? 'is' : 'are'} not kept: ${why[k]}.`;
       }
       if (skipped.hidden) {
-        txt += ` ${countOf(skipped.hidden, 'file')} in the trash ${skipped.hidden === 1 ? 'has' : 'have'} lost ${skipped.hidden === 1 ? 'its' : 'their'} name and cannot be kept: a program saved while it still had the old file open. A newer JuiceMount on that Mac writes the name down.`;
+        txt += ` ${countOf(skipped.hidden, 'file')} in the trash ${skipped.hidden === 1 ? 'has' : 'have'} lost ${skipped.hidden === 1 ? 'its' : 'their'} name and cannot be kept: a program still had ${skipped.hidden === 1 ? 'it' : 'them'} open when ${skipped.hidden === 1 ? 'it was' : 'they were'} replaced or deleted. A newer JuiceMount on that Mac writes the name down.`;
       }
     }
     $('#history-summary').textContent = txt;

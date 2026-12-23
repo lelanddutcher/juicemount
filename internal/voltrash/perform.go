@@ -79,7 +79,7 @@ func perform(ctx context.Context, req *Request, progress func(int)) *Reply {
 			break
 		}
 		m.Progress = progress
-		r, err := m.RemoveVersions(ctx, req.Folder, string(req.File), req.Count, &req.History.Rules)
+		r, err := m.RemoveVersions(ctx, req.Folder, string(req.File), req.Count, req.History)
 		return &Reply{Removed: r, Err: asError(err)}
 	case OpHistoryBack:
 		return &Reply{Err: asError(m.HistoryBack(ctx, req.Folder))}

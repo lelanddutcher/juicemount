@@ -68,6 +68,91 @@ def inplace(vol, back, name, n):
     return n
 
 
+def tell(p):
+    """What a Mac's JuiceMount does before macOS hides a file: it writes the name down (internal/historypath)."""
+    d, n = os.path.split(p)
+    os.setxattr(p, "user.juicemount.former-name", b"%d/%s" % (os.stat(d).st_ino, n.encode()))
+
+
+def programs(vol, back, n):
+    """Save n+1 times in the way of each program, as measured on a Mac (docs/HISTORY.md). -> name -> SHA-256 of each content"""
+    os.makedirs(vol, exist_ok=True)
+
+    def on_server(p, want):
+        end = time.time() + 60
+        while sha(back + "/" + p) != want:
+            if time.time() > end:
+                raise SystemExit("a save of %s did not arrive" % p)
+            time.sleep(0.05)
+
+    def write(p, body):
+        with open(vol + "/" + p, "wb") as f:
+            f.write(body)
+            f.flush()
+            os.fsync(f.fileno())
+
+    def move(a, b):
+        end = time.time() + 60
+        while True:
+            try:
+                return os.rename(vol + "/" + a, vol + "/" + b)
+            except OSError as e:  # a busy computer: an answer that came late
+                if not os.path.lexists(vol + "/" + a) and os.path.lexists(vol + "/" + b):
+                    return None
+                if time.time() > end:
+                    raise SystemExit("%s to %s: %s" % (a, b, e))
+                time.sleep(0.5)
+
+    def textedit(p, k, body):
+        d, old = "%s.sb-%08x-aB1c%02d" % (p, k, k), "%s.sb-%08x-xY9z%02d" % (p, k, k)
+        os.mkdir(vol + "/" + d)
+        write(d + "/" + p, body)
+        if k:
+            move(p, old)
+        move(d + "/" + p, p)
+        if k:
+            os.remove(vol + "/" + old)
+        os.rmdir(vol + "/" + d)
+
+    def preview(p, k, body, says=True):
+        write(p + ".new", body)
+        was, hidden = p, ".nfs.%08X" % (0x20030000 + k + 1000 * len(p))
+        if k == 1:
+            was = p + ".sb-0a1b2c3d-xY9zQ1"
+            move(p, was)
+            on_server(was, out[p][-1])
+        if k:
+            if says:
+                tell(back + "/" + was)
+            move(was, hidden)
+        move(p + ".new", p)
+        if k:
+            time.sleep(0.5)  # some seconds on a Mac
+            os.remove(vol + "/" + hidden)
+
+    def blender(p, k, body):
+        write(p + "@", body)
+        if k:
+            move(p, p + "1")
+        move(p + "@", p)
+
+    out = {}
+
+    def one(job):
+        p, save = job
+        out[p] = []
+        for k in range(n + 1):
+            body = os.urandom(3000 + k) * 9
+            save(p, k, body)
+            want = hashlib.sha256(body).hexdigest()
+            on_server(p, want)
+            out[p].append(want)
+    jobs = [("note.txt", textedit), ("shot.psd", preview), ("proj.blend", blender), ("older app.psd", lambda p, k, b: preview(p, k, b, False))]
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        list(pool.map(one, jobs))
+    return out
+
+
 def replace(top, names, n, dirs=1):
     """Give each of the names n+1 contents by rename, directly on the volume. -> SHA-256 -> how often it was replaced"""
     def one(i):
