@@ -78,7 +78,12 @@ func TestOwnEchoRepairsAWrongRow(t *testing.T) {
 		{"rename away", nil,
 			&MetadataEvent{Op: "create", Path: "dir/x", Inode: 7, Size: 20},
 			MetadataEvent{Op: "rename", OldPath: "dir/x", Path: "dir/x2", Inode: 7}, 2},
+		{"rename to another folder, and the old name is back", MakeEntry("to/x", false, 20, now, 7),
+			&MetadataEvent{Op: "create", Path: "dir/x", Inode: 5, Size: 20},
+			MetadataEvent{Op: "rename", OldPath: "dir/x", Path: "to/x", Inode: 7, Size: 20}, 2},
 
+		{"a deleted file that is gone", nil, nil,
+			MetadataEvent{Op: "delete", Path: "dir/x", Inode: 7}, 0},
 		{"a right row", MakeEntry("dir/x", false, 10, now, 7), nil,
 			MetadataEvent{Op: "rename", OldPath: "a", Path: "dir/x", Inode: 7, Size: 10}, 0},
 		{"a right folder", MakeEntry("dir/x", true, 4096, now, 7), nil,

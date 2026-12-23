@@ -181,6 +181,63 @@ func TestLateEchoBringsNoNameBack(t *testing.T) {
 	}
 }
 
+// Each client knows its own events only: also two of the same kind, in one
+// process, with the same start. With one id for all, no client would take what
+// another one did.
+func TestEventsOfAnotherClientApply(t *testing.T) {
+	s := startEchoServer(t)
+	url := "redis://" + s.l.Addr().String()
+	var stores []*metadata.Store
+	var clients []*metadata.RedisClient
+	for _, connect := range []func(string, *metadata.Store) (*metadata.RedisClient, error){
+		metadata.NewRedisClient, metadata.NewRedisClient, metadata.NewRedisClientDeferred, metadata.NewRedisClientDeferred,
+	} {
+		store, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		rc, err := connect(url, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc.Start()
+		defer rc.Stop()
+		stores, clients = append(stores, store), append(clients, rc)
+	}
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		s.mu.Lock()
+		n := len(s.subs)
+		s.mu.Unlock()
+		if n == len(clients) {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%d of %d clients listen", n, len(clients))
+		}
+	}
+	for from, rc := range clients {
+		for _, store := range stores {
+			if err := store.Insert(metadata.MakeEntry("x", false, 5, time.Now(), 9)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The sender publishes after its own row changed. Here its row stays, to show that it takes nothing.
+		if err := rc.PublishEvent(t.Context(), metadata.MetadataEvent{Op: "delete", Path: "x"}); err != nil {
+			t.Fatal(err)
+		}
+		s.deliver(t, "delete")
+		for to, store := range stores {
+			for end := time.Now().Add(5 * time.Second); to != from && store.LookupByPath("x") != nil && time.Now().Before(end); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if stays := store.LookupByPath("x") != nil; stays != (to == from) {
+				t.Errorf("client %d deleted x: it stays at client %d: %v", from, to, stays)
+			}
+		}
+	}
+}
+
 // startEchoApp starts the app over a stand-in for Redis. An unwritten save is
 // uploaded after idle seconds.
 func startEchoApp(t *testing.T, idle string) (*timeoutApp, *macClient, *echoServer) {
