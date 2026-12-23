@@ -106,3 +106,28 @@ func TestProductionComposeRequiresMinIOCredentialAtRenderTime(t *testing.T) {
 		t.Fatal("production compose embeds a deployable placeholder MinIO password")
 	}
 }
+
+// `juicefs gc --delete` run by hand must keep the blocks of an unfinished
+// upload, as the Manager's own runs do: both containers with a juicefs and
+// the login for gc carry the 7-day limit.
+func TestProductionComposeKeepsBlocksOfUnfinishedUploads(t *testing.T) {
+	src, err := os.ReadFile("../docker-compose.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, service := range []string{"juicefs", "juicemount-manager"} {
+		_, body, ok := strings.Cut(string(src), "\n  "+service+":\n")
+		if !ok {
+			t.Fatalf("no service %s", service)
+		}
+		for i, line := range strings.Split(body, "\n") {
+			if len(line) > 2 && line[:2] == "  " && line[2] != ' ' && line[2] != '#' {
+				body = strings.Join(strings.Split(body, "\n")[:i], "\n") // the next service
+				break
+			}
+		}
+		if !strings.Contains(body, "\n      JFS_GC_SKIPPEDTIME: \"604800\"\n") {
+			t.Errorf("service %s: gc by hand has no 7-day limit", service)
+		}
+	}
+}

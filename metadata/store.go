@@ -3025,6 +3025,8 @@ type SearchResult struct {
 // substrings (e.g. "explo" matches "Big_Explosion_4K.mov").
 // Pass an empty parentPath to search the entire tree, or a path to scope results
 // to a subtree (e.g. "SFX/Impacts").
+// The "._NAME" files that macOS writes next to a file are left out: they repeat
+// the file's name and would take the place of real results under the limit.
 func (s *Store) Search(query string, limit int, parentPath string) ([]SearchResult, error) {
 	if query == "" {
 		return nil, nil
@@ -3047,6 +3049,7 @@ func (s *Store) Search(query string, limit int, parentPath string) ([]SearchResu
 			 FROM entries_fts fts
 			 JOIN entries e ON e.rowid = fts.rowid
 			 WHERE entries_fts MATCH ?
+			   AND substr(e.name, 1, 2) <> '._'
 			   AND e.path LIKE ?
 			 ORDER BY rank
 			 LIMIT ?`,
@@ -3058,6 +3061,7 @@ func (s *Store) Search(query string, limit int, parentPath string) ([]SearchResu
 			 FROM entries_fts fts
 			 JOIN entries e ON e.rowid = fts.rowid
 			 WHERE entries_fts MATCH ?
+			   AND substr(e.name, 1, 2) <> '._'
 			 ORDER BY rank
 			 LIMIT ?`,
 			ftsQuery, limit,

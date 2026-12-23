@@ -72,10 +72,10 @@ Commands:
   prefetch-project <file>    Pre-cache all media referenced by a Premiere/Resolve/FCPX project
 
 Examples:
-  juicemount pin "/Volumes/zpool/Film Projects/Scott Adams"
+  juicemount pin "/Volumes/zpool/Film Projects/Spring Campaign"
   juicemount status
   juicemount offline on
-  juicemount prefetch-project "/Volumes/zpool/Film Projects/Scott Adams/proj.prproj"
+  juicemount prefetch-project "/Volumes/zpool/Film Projects/Spring Campaign/edit.prproj"
 
 The CLI talks to the running JuiceMount.app via http://127.0.0.1:11050/.
 Override with --addr if you've configured a non-default metrics address.`)

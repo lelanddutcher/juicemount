@@ -41,6 +41,7 @@ func cleanupScopeRig(t *testing.T, trashDays int) (*leaseRig, *redis.Client) {
 		pipe.Set(ctx, "i"+inoStr(TrashInode), (&meta.Attr{Typ: meta.TypeDirectory, Mode: 0555, Nlink: 2, Parent: 1, Length: 4096}).Marshal(), 0)
 	}
 	pipe.Set(ctx, "nextinode", "1000", 0)
+	knownVolume(t, db)
 	pipe.Set(ctx, "usedSpace", "1048576", 0)
 	pipe.Set(ctx, "totalInodes", "100", 0)
 	if _, err := pipe.Exec(ctx); err != nil {

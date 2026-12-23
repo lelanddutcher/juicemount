@@ -634,6 +634,9 @@ type HealthSnapshot struct {
 	Healthy    bool              `json:"healthy"`
 	Components map[string]string `json:"components"`
 	Reason     string            `json:"reason,omitempty"`
+	// EngineLevel is the engine level in use. It stands outside Components:
+	// scripts accept a Mac only when every component says "ok".
+	EngineLevel string `json:"engine_level,omitempty"`
 }
 
 // NewRegistry creates an empty registry.

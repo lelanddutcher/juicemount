@@ -52,6 +52,12 @@ type Config struct {
 	NoReadCompaction bool     // pass --no-read-compaction when Direct is true
 	ExtraFlags       []string // validated "--flag" or "--flag=value" options for Direct mode
 
+	// Prepare, for StartDirect, decides the volume settings (the fields above)
+	// before each launch, restarts included: the link and the pinned set may
+	// have changed since the last one, as before each juicefs mount. admitted
+	// (may be nil) runs once the helper has answered, before it serves.
+	Prepare func(*Config) (admitted func(), err error)
+
 	SocketBase string // parent of the private socket folder; "" = DefaultSocketBase()
 	LogPath    string // helper stdout and stderr, appended; "" = discarded
 
@@ -78,6 +84,9 @@ type Config struct {
 	Backoff      []time.Duration // restart delays (0.5, 1, 2, 4, 8, 16, 30 s)
 	ResetAfter   time.Duration   // ready this long resets the back-off (60 s)
 	StopBound    time.Duration   // shutdown → exit before SIGTERM (30 s)
+	// PredecessorWait is how long a direct launch waits for the helper of an
+	// app that died (35 s: that helper ends itself after 30 s).
+	PredecessorWait time.Duration
 	// FailureReport is the start-failure count in a row that is reported
 	// once as persistent (5).
 	FailureReport int
@@ -112,6 +121,9 @@ func (c *Config) defaults() {
 	if c.StopBound <= 0 {
 		c.StopBound = 30 * time.Second
 	}
+	if c.PredecessorWait <= 0 {
+		c.PredecessorWait = 35 * time.Second
+	}
 	if c.FailureReport <= 0 {
 		c.FailureReport = 5
 	}
@@ -131,6 +143,7 @@ const (
 	EventUnresponsive = "unresponsive" // MissLimit misses: dump, kill, restart
 	EventBackoff      = "backoff"      // waiting Elapsed before the next launch
 	EventPaused       = "paused"       // Allow() returned false: waiting for NotifyAllowed
+	EventPredecessor  = "predecessor"  // a direct launch waits for the helper of an app that died
 	EventPersistent   = "persistent"   // FailureReport start failures in a row
 	EventStopped      = "stopped"      // Stop finished (Err = how, if not clean)
 )
@@ -203,7 +216,8 @@ type Supervisor struct {
 	stopCh    chan struct{}
 	done      chan struct{}
 	stopOne   sync.Once
-	how       string // how the last child was stopped
+	how       string          // how the last child was stopped
+	prepared  *preparedLaunch // from StartDirect, for the first launch
 
 	nextWatcherID uint64
 	watchers      []doorWatcher
@@ -237,8 +251,22 @@ func StartDirect(cfg Config) (*Supervisor, error) {
 		return nil, err
 	}
 	cfg.Env = appendNoAWSCredentialChain(cfg.Env)
-	cfg.Args = args
+	if cfg.Prepare == nil {
+		cfg.Args = args
+	}
+	if cfg.OnEvent == nil {
+		cfg.OnEvent = LogEvents
+	}
 	s := newSupervisor(cfg)
+	if cfg.Prepare != nil {
+		// Once here, so that a start with settings that no helper accepts ends
+		// with the reason, and not in a loop that only the log knows about.
+		args, admitted, err := s.launchArgs()
+		if err != nil {
+			return nil, fmt.Errorf("engine direct: %w", err)
+		}
+		s.prepared = &preparedLaunch{args: args, admitted: admitted, at: time.Now()}
+	}
 	s.Start()
 	return s, nil
 }
@@ -258,6 +286,7 @@ type extraFlagKind uint8
 const (
 	flagBool extraFlagKind = iota + 1
 	flagUint
+	flagSize // MiB, or with a unit: "1M"
 	flagPosDur
 	flagNonNegDur
 	flagCacheMode
@@ -272,6 +301,7 @@ const (
 var directExtraFlags = map[string]extraFlagKind{
 	"demand-first":          flagBool,
 	"no-bgjob":              flagBool,
+	"no-read-compaction":    flagBool,
 	"cache-partial-only":    flagBool,
 	"cache-large-write":     flagBool,
 	"sort-dir":              flagBool,
@@ -282,7 +312,7 @@ var directExtraFlags = map[string]extraFlagKind{
 	"max-deletes":           flagUint,
 	"prefetch":              flagUint,
 	"buffer-size":           flagUint,
-	"max-readahead":         flagUint,
+	"max-readahead":         flagSize,
 	"max-uploads":           flagUint,
 	"small-uploads":         flagUint,
 	"io-retries":            flagUint,
@@ -371,6 +401,9 @@ func validExtraFlagValue(kind extraFlagKind, val string) bool {
 	case flagUint:
 		_, err := strconv.ParseUint(val, 10, 64)
 		return err == nil
+	case flagSize:
+		_, err := strconv.ParseUint(strings.TrimRight(val, "KMGT"), 10, 64)
+		return err == nil && len(val)-len(strings.TrimRight(val, "KMGT")) <= 1
 	case flagPosDur, flagNonNegDur:
 		d, err := time.ParseDuration(val)
 		if err != nil {
@@ -467,6 +500,16 @@ func appendNoAWSCredentialChain(env []string) []string {
 		}
 	}
 	return env
+}
+
+// DirectArgs is the argument list StartDirect would launch cfg with now.
+func DirectArgs(cfg Config) ([]string, error) {
+	cfg.Direct = true
+	args, _, err := (&Supervisor{cfg: cfg}).launchArgs()
+	if err != nil || cfg.Prepare != nil {
+		return args, err
+	}
+	return buildArgs(cfg)
 }
 
 // buildArgs returns sanitized child argv for cfg. When cfg.Direct is false,
@@ -852,16 +895,19 @@ func DefaultSocketBase() (string, error) {
 	return "", fmt.Errorf("engine socket path under %s exceeds %d bytes", home, MaxSocketPath)
 }
 
+// socketBase returns the folder that holds the socket folders, and makes it.
+func socketBase(base string) (string, error) {
+	if base == "" {
+		return DefaultSocketBase()
+	}
+	return base, os.MkdirAll(base, 0o700)
+}
+
 // privateDir makes the socket folder: mode 0700, owned by this user, with a
 // compact name ("e-XXXXXXXX") so total socket paths stay within MaxSocketPath.
 func privateDir(base string) (string, error) {
-	if base == "" {
-		var err error
-		base, err = DefaultSocketBase()
-		if err != nil {
-			return "", err
-		}
-	} else if err := os.MkdirAll(base, 0o700); err != nil {
+	base, err := socketBase(base)
+	if err != nil {
 		return "", err
 	}
 	var dir string
@@ -979,7 +1025,51 @@ func verifyDirectHello(cfg Config, h wire.HelloReply, cl *Client) error {
 	return nil
 }
 
+// preparedLaunch is one result of Config.Prepare. A first launch that comes
+// within preparedFor uses it; a later one asks again.
+type preparedLaunch struct {
+	args     []string
+	admitted func()
+	at       time.Time
+}
+
+const preparedFor = 10 * time.Second
+
+// launchArgs is the helper's argument list for one launch.
+func (s *Supervisor) launchArgs() (args []string, admitted func(), err error) {
+	if !s.cfg.Direct || s.cfg.Prepare == nil {
+		return s.cfg.Args, func() {}, nil
+	}
+	if p := s.prepared; p != nil {
+		s.prepared = nil
+		if time.Since(p.at) < preparedFor {
+			return p.args, p.admitted, nil
+		}
+	}
+	cfg := s.cfg
+	if admitted, err = cfg.Prepare(&cfg); err != nil {
+		return nil, nil, fmt.Errorf("helper settings: %w", err)
+	}
+	if admitted == nil {
+		admitted = func() {}
+	}
+	args, err = buildArgs(cfg)
+	return args, admitted, err
+}
+
 func (s *Supervisor) launch() (*child, error) {
+	var lock *os.File
+	if s.cfg.Direct {
+		var err error
+		if lock, err = s.lockHelper(); err != nil {
+			return nil, err
+		}
+		defer lock.Close() // the helper holds the lock from its launch on
+	}
+	args, admitted, err := s.launchArgs()
+	if err != nil {
+		return nil, err
+	}
 	dir, err := privateDir(s.cfg.SocketBase)
 	if err != nil {
 		return nil, err
@@ -1024,12 +1114,15 @@ func (s *Supervisor) launch() (*child, error) {
 		lf.Close()
 		return fail(err)
 	}
-	cmd := exec.Command(s.cfg.Bin, s.cfg.Args...)
+	cmd := exec.Command(s.cfg.Bin, args...)
 	cmd.Env = s.cfg.Env
 	if cmd.Env == nil {
 		cmd.Env = []string{}
 	}
 	cmd.ExtraFiles = []*os.File{pr, lf} // fd 3: start pipe, fd 4: socket
+	if lock != nil {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, lock) // fd 5: held open, never used
+	}
 	// Its own process group: a terminal's Ctrl-C reaches the app, which then
 	// stops the helper in order.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -1111,6 +1204,7 @@ func (s *Supervisor) launch() (*child, error) {
 		}
 	}
 	c.client.put(wire.ClassCtl, r.conn)
+	admitted()
 	elapsed := time.Since(launched)
 	s.mu.Lock()
 	s.cur = c

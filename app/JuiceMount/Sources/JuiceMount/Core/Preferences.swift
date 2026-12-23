@@ -292,18 +292,24 @@ public final class Preferences {
 
     /// Engine-direct level (`JM_ENGINE`), read straight from UserDefaults at
     /// server-start time, like `openCacheTTL` and for the same reasons. nil
-    /// (unset or empty) = today's behaviour. To arm step 1 for a measured
-    /// run:
+    /// (unset or empty) = `fuse`, today's behaviour. To serve without macFUSE:
     ///
-    ///     defaults write com.juicemount.app engineLevel -string shadow
+    ///     defaults write com.juicemount.app engineLevel -string direct
     ///
-    /// then quit and reopen the app. To disarm:
-    /// `defaults delete com.juicemount.app engineLevel`.
+    /// then quit and reopen the app. To go back:
+    /// `defaults delete com.juicemount.app engineLevel`, quit and reopen.
+    /// `shadow` runs an idle helper beside the mount. Any other word is
+    /// refused at start with a message that names it.
     public var engineLevel: String? {
         let raw = (Self.defaults.string(forKey: Key.engineLevel.rawValue) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return raw.isEmpty ? nil : raw
     }
+
+    /// False only at engine level `direct`, which has no macFUSE mount: then
+    /// the app neither looks for macFUSE nor asks for it. Case is ignored, as
+    /// the service does.
+    public var needsMacFUSE: Bool { engineLevel?.lowercased() != "direct" }
 
     // JuiceMount Link (Tier-2): remote access pairing.
     // Stored in UserDefaults directly (not save()) — these are set once

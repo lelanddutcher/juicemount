@@ -231,8 +231,10 @@ func TestSmartViewRemovalAllowedUnderEachRoot(t *testing.T) {
 	for _, root := range []uint64{r.recents, r.colls} {
 		n := r.view(t, root, "Shoot")
 		if r.logged(t, "smart_view_create", n) != 1 {
-			// queued with the record; give the log writer a moment
-			time.Sleep(200 * time.Millisecond)
+			// queued with the record; give the log writer time
+			for end := time.Now().Add(10 * time.Second); r.logged(t, "smart_view_create", n) == 0 && time.Now().Before(end); {
+				time.Sleep(10 * time.Millisecond)
+			}
 			if r.logged(t, "smart_view_create", n) != 1 {
 				t.Fatalf("root %d: no smart_view_create event", root)
 			}

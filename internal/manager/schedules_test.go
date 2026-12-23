@@ -258,9 +258,9 @@ func TestScheduleResolvesDestination(t *testing.T) {
 		t.Errorf("source = %q, want /sources/foo", got.source)
 	}
 	// Destination should be the s3:// argv form WITHOUT credentials —
-	// just the bucket. Endpoint goes via env (S3_ENDPOINT).
-	if !strings.HasPrefix(got.destination, "s3://my-bucket") {
-		t.Errorf("destination = %q, want s3://my-bucket/ prefix", got.destination)
+	// bucket and endpoint only.
+	if !strings.HasPrefix(got.destination, "s3://my-bucket.s3.example.com/") {
+		t.Errorf("destination = %q, want s3://my-bucket.s3.example.com/ prefix", got.destination)
 	}
 	if strings.Contains(got.destination, "SECRET-FOR-TEST") || strings.Contains(got.destination, "AKIA-FOR-TEST") {
 		t.Errorf("destination URI leaks credentials: %q", got.destination)
@@ -269,9 +269,8 @@ func TestScheduleResolvesDestination(t *testing.T) {
 	// assertion. ps aux would show argv, not env, so credentials there
 	// is safe; credentials in argv would not be.
 	wantEnv := map[string]string{
-		"ACCESS_KEY":  "AKIA-FOR-TEST",
-		"SECRET_KEY":  "SECRET-FOR-TEST",
-		"S3_ENDPOINT": "https://s3.example.com",
+		"AWS_ACCESS_KEY_ID":     "AKIA-FOR-TEST",
+		"AWS_SECRET_ACCESS_KEY": "SECRET-FOR-TEST",
 	}
 	for k, v := range wantEnv {
 		want := k + "=" + v

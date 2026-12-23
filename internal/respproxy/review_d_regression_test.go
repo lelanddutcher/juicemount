@@ -261,9 +261,20 @@ func TestReviewDGlobalPreAuthCap(t *testing.T) {
 	for _, c := range idle {
 		c.Close()
 	}
-	time.Sleep(200 * time.Millisecond)
+	// The proxy frees each slot when it sees the close, so try until it did.
 	ok := tp.raw(t)
-	ok.login("mac1") // capacity freed
+	for end := time.Now().Add(20 * time.Second); ; ok = tp.raw(t) {
+		ok.send("AUTH", "mac1", passOf("mac1"))
+		ok.flush()
+		if v, err := ReadValue(ok.r); err == nil && string(v.Str) == "OK" {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("no login: the capacity of the closed connections was not freed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ok.do("SELECT", fmt.Sprint(testDB))
 	if v := ok.do("PING"); string(v.Str) != "PONG" {
 		t.Fatalf("after the idle ones left: %s", show(v))
 	}

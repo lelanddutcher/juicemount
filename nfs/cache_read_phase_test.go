@@ -207,7 +207,8 @@ func TestBoundCacheReadPhaseHeldMappingFallsBackWithResidentBytes(t *testing.T) 
 	cancelMiss = cancel
 	go func() {
 		defer close(missJoined)
-		_, err := x.jfs.handler.readCacheBlock(missCtx, reader, id, id.Inode, 0, make([]byte, 4096), 50*time.Millisecond)
+		// The bound must be long enough for the lookup to reach the held EVAL.
+		_, err := x.jfs.handler.readCacheBlock(missCtx, reader, id, id.Inode, 0, make([]byte, 4096), 500*time.Millisecond)
 		miss <- err
 	}()
 	select {

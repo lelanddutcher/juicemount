@@ -105,7 +105,7 @@ func TestContentRefreshReadWaitsOnlyForEarlierHooks(t *testing.T) {
 	c.begin("f", 3, "/x/f") // hook 2, during run 1
 	res := make(chan error, 1)
 	go func() { res <- c.wait(3, 5*time.Second) }() // needs hook 2: run 2
-	time.Sleep(20 * time.Millisecond)
+	waitForParked(t, "select", "(*contentRefresher).wait(")
 	gate <- struct{}{} // run 1 ends; run 2 starts
 	<-started
 	select {

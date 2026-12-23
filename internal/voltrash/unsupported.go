@@ -1,0 +1,30 @@
+//go:build !linux && !darwin && !windows
+
+package voltrash
+
+import (
+	"context"
+	"errors"
+)
+
+// The vendored JuiceFS metadata client does not build on this system.
+
+type View struct{}
+
+func OpenView(string) (*View, error) { return nil, errors.ErrUnsupported }
+
+func (v *View) Close() error                                     { return nil }
+func (v *View) List(context.Context, Query) (*Page, error)       { return nil, errors.ErrUnsupported }
+func (v *View) Get(context.Context, ID) (Entry, error)           { return Entry{}, errors.ErrUnsupported }
+func (v *View) Home(context.Context, uint64) (Home, error)       { return Home{}, errors.ErrUnsupported }
+func (v *View) Select(context.Context, []ID) (*Selection, error) { return nil, errors.ErrUnsupported }
+func (v *View) Where(context.Context, uint64) (string, string, error) {
+	return "", "", errors.ErrUnsupported
+}
+func (v *View) FilesOf(context.Context, map[uint64]bool, int) ([]string, int, error) {
+	return nil, 0, errors.ErrUnsupported
+}
+
+func perform(context.Context, *Request, func(int)) *Reply {
+	return &Reply{Err: asError(errors.ErrUnsupported)}
+}

@@ -62,6 +62,10 @@ const (
 	MaintenanceCompactMeta MaintenanceKind = "compact-meta"
 )
 
+// gcKeepUnknown is juicefs's age limit, in seconds, below which gc leaves a
+// block alone that no file refers to.
+const gcKeepUnknown = "JFS_GC_SKIPPEDTIME=604800"
+
 // allMaintenanceKinds is the iteration-friendly list. Kept in slice
 // form (not just the const block above) so handler registration and
 // the per-kind mutex map can walk it deterministically.
@@ -157,6 +161,10 @@ func newMaintenanceManager(juicefsBin, fuseMount, metaURL, destMount string) *Ma
 	if metaURL != "" {
 		metaURL, metaEnv = metaArgvEnv(metaURL, metaRoleBG)
 	}
+	// gc deletes blocks that no file refers to. A block is uploaded before
+	// the file that needs it is committed, and a laptop can sleep between the
+	// two: keep every such block for a week (juicefs itself: one hour).
+	metaEnv = append(metaEnv, gcKeepUnknown)
 	mm := &MaintenanceManager{
 		juicefsBin: juicefsBin,
 		fuseMount:  fuseMount,
@@ -497,14 +505,15 @@ func (a *API) handleMaintenanceGC(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gc requires metaURL (configure OverviewMetaURL or run in standalone mode)", http.StatusNotImplemented)
 		return
 	}
-	dryRun := r.URL.Query().Get("dry_run") == "true"
+	// Deleting is the caller's explicit choice: anything but dry_run=false
+	// only reports.
+	dryRun := r.URL.Query().Get("dry_run") != "false"
 	argv := []string{a.maintenance.binOrDefault(), "gc", a.maintenance.metaURL}
 	if !dryRun {
 		// juicefs 1.3.x convention: `gc` without flags = scan-only
 		// dry-run (reports leaked objects without touching storage);
 		// `gc --delete` = actually reclaim. There is NO --dry-run flag
-		// (passing it FATALs). Inverted: dryRun is the default, we
-		// only add --delete when the user explicitly opts in.
+		// (passing it FATALs).
 		argv = append(argv, "--delete")
 	}
 	op, err := a.maintenance.tryStart(MaintenanceGC, argv)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os/exec"
 	"testing"
 	"time"
 )
@@ -30,5 +31,17 @@ func TestHeadscaleUserAlreadyExists(t *testing.T) {
 				t.Fatalf("headscaleUserAlreadyExists(%q) = %v, want %v", tc.out, got, tc.want)
 			}
 		})
+	}
+}
+
+// Every headscale command inherits the setting, and an operator's own value stays.
+func TestHeadscaleDoesNotAskForUpdates(t *testing.T) {
+	for own, want := range map[string]string{"": "true", "false": "false"} {
+		t.Setenv("HEADSCALE_DISABLE_CHECK_UPDATES", own)
+		newHeadscaleSupervisor()
+		out, err := exec.Command("sh", "-c", "printf %s \"$HEADSCALE_DISABLE_CHECK_UPDATES\"").Output()
+		if err != nil || string(out) != want {
+			t.Errorf("own value %q: a command sees %q (%v), want %q", own, out, err, want)
+		}
 	}
 }

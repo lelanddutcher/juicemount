@@ -171,6 +171,7 @@ func TestMemBufLoadIsGatedAndPublishesNothing(t *testing.T) {
 // in-flight counter and, over time, either wedge the gate shut or open it wide —
 // the second being the failure mode that ends in another kernel panic.
 func TestBackgroundRefusalDoesNotMoveOccupancy(t *testing.T) {
+	waitFUSEDataGateIdle(t) // an earlier test can still hold a slot
 	drain := fillFUSEDataGate(t)
 	before, _ := fuseDataGateDepth()
 

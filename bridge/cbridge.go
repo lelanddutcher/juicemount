@@ -381,7 +381,8 @@ type ServerConfig struct {
 	ObjectSecretKey string `json:"object_secret_key,omitempty"`
 
 	// EngineLevel is the engine-direct switch (JM_ENGINE): "" or "fuse" is
-	// today's behaviour; "shadow" also runs an idle, read-only engine
+	// today's behaviour; "direct" serves through the engine helper with no
+	// macFUSE mount; "shadow" also runs an idle, read-only engine
 	// helper beside the FUSE path (step 1; bridge/engine_shadow.go). A
 	// hidden preference: defaults write com.juicemount.app engineLevel
 	// -string shadow. Empty falls back to the JM_ENGINE environment.
@@ -1190,19 +1191,21 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// launchd crash recovery, and ownerMode servingConfigDigest stay invariant.
 	// fuseReuseConfig preserves whether a Door (>= LevelReads) is required for
 	// in-process FUSE manager reuse checks.
-	level := engineLevel(cfg)
-	requestedConfig, fuseReuseConfig, doorRequired := resolveStartEngineConfigs(cfg, level)
+	// The exception is direct, which has no mount to come back to.
 	ownerMode, scopeErr := selectedOwnerMode()
 	if scopeErr != nil {
 		return C.CString("error: " + scopeErr.Error())
 	}
+	level, levelErr := admitEngineLevel(cfg, ownerMode)
+	if levelErr != nil {
+		jmlog.Error("start refused", "error", levelErr.Error())
+		return C.CString("error: " + levelErr.Error())
+	}
+	requestedConfig, fuseReuseConfig, doorRequired := resolveStartEngineConfigs(cfg, level)
 	// Standalone engine-direct has no macFUSE mount: nothing below may find,
 	// mount or probe a FUSE path (requestedConfig above keeps the saved one).
 	directLevel := level == enginehost.LevelDirect
 	if directLevel {
-		if ownerMode {
-			return C.CString("error: engine level direct is not available with a selected volume owner")
-		}
 		cfg.FUSEPath = ""
 	}
 	var selectedOwner *ownerFacade
@@ -1291,6 +1294,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		return C.CString(fmt.Sprintf("error: init logger: %v", err))
 	}
 	jmlog.Info("JuiceMount build", "version", version.Version, "commit", version.Commit)
+	jmlog.Info("engine level", "level", level.String())
 
 	// F1 (cellular): the control plane starts FIRST — before FUSE, Redis,
 	// sync, pin store, spool, or mount. The menu bar's truth and the pprof
@@ -1616,19 +1620,32 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	var generationErr error
 	mountFUSE := func() {
 		if directLevel {
-			fresh, err := startEngineDirectLocked(cfg, privatePaths.FUSELog, privatePaths.CacheBase, fuseReuseConfig)
+			// A FUSE session before this one must not leave its mount identity
+			// (a plain directory now) or metrics endpoint behind.
+			pin.SetFUSEIdentityPath("")
+			if ownerMode {
+				// The owner mounts nothing at this level; this only arms its stop.
+				if _, err := selectedOwner.activate(backendUp); err != nil {
+					generationErr = fmt.Errorf("selected volume owner activation: %w", err)
+					return
+				}
+			}
+			linkRTT := linkMountRTT(linkNode, linkProbeURL)
+			if ownerMode && ownerReceipt.LinkEnabled {
+				linkRTT = selectedOwner.linkRTT
+			}
+			if mb, perr := strconv.Atoi(cfg.CacheSize); globalDirectEngine == nil && perr == nil && mb > 0 {
+				pin.SetCacheBudgetBytes(int64(mb) << 20) // until the helper's own policy is known, as before a mount
+			}
+			volumeCfg := cfg
+			fresh, err := startEngineDirectLocked(cfg, privatePaths.FUSELog, func() health.FUSEConfig {
+				return volumeFUSEConfig(volumeCfg, privatePaths.CacheBase, routePolicyURL, savedPinnedBytes(volumeCfg.DBPath), linkRTT)
+			}, fuseReuseConfig)
 			if err != nil {
 				generationErr = err
 				return
 			}
 			freshDirect = freshDirect || fresh
-			// A FUSE session before this one must not leave its mount identity
-			// (a plain directory now) or metrics endpoint behind.
-			pin.SetFUSEIdentityPath("")
-			pin.SetBlockCacheMetricsAddr("")
-			if mb, perr := strconv.Atoi(cfg.CacheSize); perr == nil && mb > 0 {
-				pin.SetCacheBudgetBytes(int64(mb) << 20) // as a FUSE mount's budget does
-			}
 			return
 		}
 		if cfg.FUSEPath == "" {
@@ -1654,43 +1671,16 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			bootFUSEReady = fuseLooksHealthy(globalFUSEPath)
 			return
 		}
-		// Pre-read total pinned bytes so the cache-size policy can grow the
-		// cache just enough to keep the pinned set resident. The pin store
-		// proper is opened post-mount (~L413); this brief read-only open is
-		// best-effort — 0 on any error just means "respect the configured
-		// cache size."
-		var pinnedBytes int64
-		if ps, perr := pin.Open(pinStorePath(cfg.DBPath)); perr == nil {
-			if agg, aerr := ps.AggregateStats(); aerr == nil {
-				pinnedBytes = agg.TotalBytes
-			}
-			ps.Close()
-		}
 		var door *enginehost.Door
 		if doorRequired {
-			door = prepareEngineDoor(cfg)
+			if door = prepareEngineDoor(cfg); door == nil {
+				generationErr = fmt.Errorf("engine level %s: no private folder for its socket", level)
+				return
+			}
 		}
-		fm, err := health.NewGenerationFUSEManager(health.FUSEConfig{
-			JuiceFSBin:     cfg.JuiceFSBin,
-			RedisURL:       cfg.RedisURL,
-			MountPoint:     cfg.FUSEPath,
-			CacheSize:      cfg.CacheSize,
-			CacheDir:       privatePaths.CacheBase,
-			FreeSpaceRatio: serve.DefaultFreeSpaceRatio,
-			BucketOverride: cfg.BucketOverride,
-			PinnedBytes:    pinnedBytes,
-			FUSEMetricsAddr: func() string {
-				if cfg.FUSEMetricsAddr != "" {
-					return cfg.FUSEMetricsAddr
-				}
-				return health.DefaultFUSEMetricsAddr
-			}(),
-			OpenCacheTTL: cfg.OpenCacheTTL,
-			ObjectKey:    health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
-			EngineDoor:   door,
-			RouteTarget:  backendRouteTarget(routePolicyURL),
-			LinkRTT:      linkMountRTT(linkNode, linkProbeURL),
-		})
+		fuseCfg := volumeFUSEConfig(cfg, privatePaths.CacheBase, routePolicyURL, savedPinnedBytes(cfg.DBPath), linkMountRTT(linkNode, linkProbeURL))
+		fuseCfg.EngineDoor = door
+		fm, err := health.NewGenerationFUSEManager(fuseCfg)
 		if err != nil {
 			if door != nil {
 				door.Close()
@@ -2340,6 +2330,11 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			jmlog.Error("pin authority revoker unavailable", "error", err.Error())
 		} else {
 			globalPrefetcher = pin.NewPrefetcher(ps, cfg.FUSEPath, cfg.MountPoint, 4, provider)
+			if directLevel {
+				if src := jmnfs.NewEnginePinSource(srv.Handler().Engine()); src != nil {
+					globalPrefetcher.SetSource(src) // no mount to read through
+				}
+			}
 			// Pin through whole blocks that juicefs keeps out of eviction
 			// (bundled juicefs patch 0026). JM_PIN_WHOLE_BLOCKS=0 is the
 			// field rollback to the read-through pin.
@@ -3051,9 +3046,10 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			reason = "degraded"
 		}
 		return metrics.HealthSnapshot{
-			Healthy:    overall,
-			Components: comps,
-			Reason:     reason,
+			Healthy:     overall,
+			Components:  comps,
+			Reason:      reason,
+			EngineLevel: level.String(),
 		}
 	})
 

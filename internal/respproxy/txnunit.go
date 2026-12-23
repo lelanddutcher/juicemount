@@ -85,6 +85,8 @@ type unitFacts struct {
 	// unlinked (placeUnit): inodes whose entry the unit removes or
 	// replaces (smartview.go forgets them as views once it committed).
 	unlinked []uint64
+	// placements: the inodes the checks of this unit have read (placement).
+	placements map[uint64]placement
 }
 
 // statRow is one field of a volume-wide accounting hash: a dir-stat or
@@ -496,7 +498,7 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 		if isTrashIno(n) {
 			continue
 		}
-		pl, err := a.placementOf(n)
+		pl, err := e.placement(f, n)
 		if err != nil {
 			if d := unknown("cannot read inode " + inoStr(n) + ": " + err.Error()); d != nil {
 				return nil, d

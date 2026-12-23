@@ -351,6 +351,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 				user = parts[0]
 				pass = parts[1]
 			}
+			user, pass = jmSyncLogin("sftp", user, pass)
 			return object.CreateStorage("sftp", uri, user, pass, "")
 		}
 	}
@@ -394,6 +395,7 @@ func createSyncStorage(uri string, conf *sync.Config) (object.ObjectStorage, err
 		endpoint = "http://" + u.Host
 	}
 
+	accessKey, secretKey = jmSyncLogin(name, accessKey, secretKey)
 	isS3PathTypeUrl := isS3PathType(u.Host)
 	if name == "minio" || name == "s3" && isS3PathTypeUrl {
 		// bucket name is part of path
