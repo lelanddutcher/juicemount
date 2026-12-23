@@ -136,6 +136,26 @@
   traffic, each command took 30 s, the Manager stopped waiting after 10 s, and
   Macs could not connect from outside. The Manager turns that question off now,
   also for existing installs.
+- **After a metadata restore, a new file never reads back as a lost file.**
+  `juicefs load` hands out the numbers of files made after the dump a second
+  time, and a cache on the server or a Mac then answered with the old bytes.
+  The proxy now moves the counters far ahead when it meets a volume that was
+  loaded from a dump, also when the load happened while the proxy ran. While
+  Redis holds no volume, or a load is not finished, the proxy hands out no
+  numbers. `server/RESTORE.md` also empties the caches.
+- **Garbage collection keeps blocks of the last 7 days that no file refers to**
+  (before: one hour). A laptop that slept in the middle of an upload lost the
+  part it had sent, and its file gave read errors. With the new
+  `docker-compose.yml` this also holds for a `juicefs gc --delete` that you run
+  by hand in the `juicefs` or `juicemount-manager` container.
+- **`POST /api/maintenance/gc` only reports** unless it gets `dry_run=false`.
+  Before, a request without a parameter deleted. **Change scripts that call
+  it.** The Maintenance tab and the GC schedule work as before.
+- **The Manager does not start with an empty or unmounted state folder** while
+  the proxy still lists Macs. Before, it took it for a new install and removed
+  every Mac from the proxy's list. The log says what to do and names the folders
+  on the NAS.
+- `test/restore-lab` checks all of this on the real compose stack, also in CI.
 - **Backups work with every destination kind.** S3, B2, SFTP and WebDAV
   backups failed at the start: the Manager gave the address and the login to
   juicefs in a form that it does not read. All six kinds (with folder and
@@ -180,6 +200,10 @@ destinations (`juicemount-setup.sh --upgrade` installs it). Open each saved
 destination and press Test Connection. A destination without a usable address
 now shows an error when you save it or run it. An SFTP destination without a
 path now writes to `juicemount-backup` in the login's home folder.
+
+If the server last ran with a proxy from before 0.5.2,
+the first start moves the volume's counters ahead once. New files then have
+large inode numbers. Nothing else changes.
 
 ## 0.5.2 — 2026-12-17 (build 42)
 

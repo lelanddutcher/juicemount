@@ -34,9 +34,7 @@ func TestObjKeysLostStoreOrphansDoNotWedge(t *testing.T) {
 		names = append(names, n)
 	}
 	r.keydDown()
-	if err := os.Remove(r.statePath); err != nil {
-		t.Fatal(err)
-	}
+	r.startOver()
 	r.open()
 	r.keydUp()
 	for i := 30; i < 34; i++ {

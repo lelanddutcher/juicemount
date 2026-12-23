@@ -124,9 +124,7 @@ func TestObjKeysRealKeydLostStoreOrphans(t *testing.T) {
 		}
 		names = append(names, n)
 	}
-	if err := os.Remove(r.statePath); err != nil {
-		t.Fatal(err)
-	}
+	r.startOver()
 	r.open()
 	for i := 80; i < 82; i++ {
 		n, _ := r.enroll(i)

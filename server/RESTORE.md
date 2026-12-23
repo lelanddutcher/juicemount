@@ -60,7 +60,7 @@ Each is small.
 | File | Why |
 |---|---|
 | `<data>/compose/.env` | **Every secret.** Without it the data cannot be opened. The tools never generate new secrets for existing data. |
-| `<data>/manager-state/` (the whole folder) | The Manager's own state: `state.json` (backup and maintenance schedules, saved destinations, job history), `principals-store.json` and its Manager ID file (the enrolled Macs, people and agent tokens), `audit-anchors.json`, and the small files of smart folders and Overview. Copy the folder, not single files. If `state.json` is damaged, the Manager keeps the damaged copy beside it as `state.json.corrupt.<time>`, shows a critical warning in Overview, and saves nothing until you repair or remove the file and restart it. |
+| `<data>/manager-state/` (the whole folder) | The Manager's own state: `state.json` (backup and maintenance schedules, saved destinations, job history), `principals-store.json` and its Manager ID file (the enrolled Macs, people and agent tokens), `audit-anchors.json`, and the small files of smart folders and Overview. Copy the folder, not single files. If `state.json` is damaged, the Manager keeps the damaged copy beside it as `state.json.corrupt.<time>`, shows a critical warning in Overview, and saves nothing until you repair or remove the file and restart it. If the folder is empty or not mounted while the proxy still lists Macs, the Manager does not start, says so in its log, and changes nothing. |
 | `<data>/respproxy/principals.json` | What the proxy enforces. The proxy writes the server entries at each start; the Manager writes the Macs. |
 | `<data>/headscale/` | JuiceMount Link state (only if Link is on): the tailnet's keys and nodes. Without it every device must join again. |
 | `<data>/objkeys/` | Per-Mac object keys. Back it up **together with** `principals-store.json` and restore them together. See `COMPOSE-ROLLOUT.md`, "objkeys/ emptied". |
@@ -85,7 +85,11 @@ Stop every service except `redis` and `minio`:
 
 ```bash
 docker compose stop juicemount-manager juicefarm juicefs respproxy
+docker compose ps respproxy          # must list no container
 ```
+
+The proxy (`respproxy`) must stay stopped until step 6. A proxy that runs while
+you load the dump lets connected Macs write into the half-loaded volume.
 
 (Use your `jm-compose` wrapper, or the same `-f`/`--env-file` flags as the
 install, if you have overlays.)
@@ -121,6 +125,10 @@ used the SILO root key; the `jm-client` policy allows List and Get, as
 `server/minio/jm-client-policy.json` shows.)
 
 ### 3. Start from an empty Redis
+
+**Do not empty Redis with `FLUSHALL` or `FLUSHDB`.** That deletes the old data,
+which you may still need, and a proxy from before this page does not notice it:
+new files can then read back as old ones.
 
 `juicefs load` refuses a database that is not empty. Move the old data aside,
 do not delete it. `<data>/redis` is usually a ZFS dataset on TrueNAS, and a
@@ -165,13 +173,55 @@ docker exec "$REDIS" cat /run/jm-redis/admin.pass | docker run --rm -i \
 ```
 
 If Redis answers that the database is not empty, step 3 did not start from
-empty data.
+empty data, or the proxy runs (it writes a key of its own): go back to step 1.
 
-### 5. Start the stack and check
+Then note the time. Step 6 needs it:
 
 ```bash
-docker compose up -d
+LOADED=$(date -u +%FT%TZ)
 ```
+
+### 5. Empty the server's cache
+
+`juicefs load` does not keep the volume's counters: it continues just above
+the highest number that a file in the dump uses. The numbers of the files that
+you lost are free again, and a cache still holds the bytes of those files
+under these numbers. The proxy prevents a second use of a number (step 6
+shows how to check it). Empty the caches too; everything in them is also in
+the object store:
+
+```bash
+find "$DATA/cache" -mindepth 1 -delete     # the juicefs service is stopped (step 1)
+```
+
+### 6. Start the stack and check
+
+The proxy must start new here. One that ran during the load still remembers which
+Mac made which file before the load, and refuses some writes because of that:
+
+```bash
+docker compose stop respproxy        # does nothing if it is stopped since step 1
+docker compose up -d
+docker compose logs --since "$LOADED" respproxy | grep 'crash fence'
+```
+
+The proxy's log must say `bumped 3 existing counter(s)` with a number above
+1,000,000,000,000. The line must be newer than your load: a line from an earlier
+restore or from a restart of Redis does not count. `--since "$LOADED"` shows only
+new ones. The proxy adds that much to the counters when it first meets a
+volume that was loaded from a dump, so that new files never get the number of
+a lost file. If the line is missing (a proxy older than this page, or one that
+ran during the load), do it
+yourself **before a Mac connects**, then go on:
+
+```bash
+docker exec "$REDIS" sh -c 'export REDISCLI_AUTH="$(cat /run/jm-redis/admin.pass)"
+  for k in nextchunk nextinode nextsession; do
+    redis-cli --user jm-admin -n 1 INCRBY $k 1000000000000; done'
+```
+
+On **each Mac**: quit JuiceMount, open it again, and click **Clear Cache** in the
+menu. It deletes downloaded data only. Files that still wait to upload stay.
 
 Open the Manager and check:
 
@@ -181,8 +231,8 @@ Open the Manager and check:
 3. The **Principals** page shows the proxy live.
 4. Open a few files from a Mac. A file made after the last dump is gone from the
    listing, but its chunks are still in the bucket. Garbage collection
-   (Manager → Maintenance) removes such chunks later. **Do not run it until
-   you have finished checking.**
+   (Manager → Maintenance) removes such chunks when they are older than 7
+   days. **Do not run it until you have finished checking.**
 
 Everything written after the newest dump is lost from the listing. With a
 6-hour interval that is up to 6 hours of work.
@@ -320,6 +370,10 @@ Drill 3 also ran the Manager's Overview probe (`TestMetaBackupProbeLiveObjectSto
 `internal/manager/overview_safety_lab_test.go`) against the real SILO server:
 it read the dump as fresh, and a wrong key read as "could not be checked".
 
+`test/restore-lab` runs steps 1 to 6 on the real compose stack with two
+client mounts, twice in a row, and leaves out the cache steps on purpose: the
+old caches stay, and every old and new file must still read back right.
+
 To repeat the drill in your own setup, set `JM_LIVE_BUCKET_URL`,
 `JM_LIVE_VOL`, `JM_LIVE_AK` and `JM_LIVE_SK` and run that test.
 
@@ -332,6 +386,11 @@ any Redis or MinIO upgrade.
   first. If the AOF cannot be saved, restore from the newest dump above.
   Do not replay a damaged AOF into a live Redis: a partial replay can leave
   metadata that disagrees with itself.
+- **`<data>/redis` put back from a snapshot or a copy.** The counters go back
+  too. Before you start the proxy, delete its marker, so that it moves the
+  counters as after a dump, then do steps 5 and 6:
+  `redis-cli --user jm-admin -n 1 DEL jmproxy:v1:last_run_id` (login as in
+  step 6).
 - **The object store lost, Redis intact.** The dump does not help. The files'
   chunks are gone. Restore the bucket dataset from your own backup.
 - **`.env` lost.** Back it up. Secrets cannot be recovered from the data.
