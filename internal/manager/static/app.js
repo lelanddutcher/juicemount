@@ -2513,6 +2513,7 @@
     const err = $('#trash-error');
     err.hidden = true;
     const list = $('#trash-list');
+    $('#trash-empty').disabled = true;
     if (trashState.entries.length === 0) {
       list.innerHTML = '<li class="trash-empty-hint">Loading…</li>';
     }
@@ -2523,14 +2524,20 @@
       trashState.entries = trashState.entries.concat(page);
       trashState.total = data.total || 0;
       trashState.truncated = !!data.truncated;
+      $('#trash-empty').disabled = false;
       renderTrashList();
     } catch (e) {
-      // 501 — standalone mode (no FUSE mount). Show the user a
-      // helpful message instead of a raw error pill.
       const msg = (e && e.message) || String(e);
+      if (msg.startsWith('501')) {
+        // The Manager has no mount of the volume, so it can neither list
+        // nor restore. Say what still works instead of offering buttons.
+        list.innerHTML = '<li class="trash-empty-hint">This server cannot show or restore deleted files from this page yet. ' +
+          'Deleted files are still kept for the retention time above.</li>';
+        return;
+      }
       err.textContent = msg;
       err.hidden = false;
-      list.innerHTML = '<li class="trash-empty-hint">Trash unavailable in this deployment mode.</li>';
+      list.innerHTML = '<li class="trash-empty-hint">The trash could not be loaded.</li>';
     }
   }
 

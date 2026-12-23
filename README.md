@@ -10,6 +10,10 @@
 
 **[juicemount.com](https://juicemount.com)** · [Install](#quick-start) · [Set up with an AI agent](#let-an-ai-agent-set-it-up-for-you) · [0.5 release notes](docs/release-0.5.md) · [Docs map](#documentation-map) · [FAQ](#faq)
 
+[![Demo: JuiceMount starts from the menu bar, its volume appears in Finder, a clip opens and plays, and the menu shows uploads finishing](assets/readme/demo.webp)](https://juicemount.com)
+
+<sub>Real JuiceMount 0.5.2 windows with sample files and numbers. Starting and uploading are shown faster than they run.</sub>
+
 **Browse and edit media from a self-hosted JuiceFS volume in Finder.** JuiceMount presents a local NFS volume backed by a local metadata database, SSD cache, write spool, and a bundled JuiceFS client. Reads fetch missing file ranges from your server. Performance depends on the project, cache state, and network.
 
 > An open-source, self-hosted macOS client for media stored in JuiceFS.
