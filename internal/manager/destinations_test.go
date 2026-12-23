@@ -410,7 +410,7 @@ func TestToSyncURIKeepsCredsOffCommandLine(t *testing.T) {
 	if strings.Contains(uri, "VERY-SECRET-AK") || strings.Contains(uri, "VERY-SECRET-SK") {
 		t.Errorf("URI leaks credentials: %q", uri)
 	}
-	if !hasEnv(env, "ACCESS_KEY=VERY-SECRET-AK") || !hasEnv(env, "SECRET_KEY=VERY-SECRET-SK") {
+	if !hasEnv(env, "AWS_ACCESS_KEY_ID=VERY-SECRET-AK") || !hasEnv(env, "AWS_SECRET_ACCESS_KEY=VERY-SECRET-SK") {
 		t.Errorf("env slice missing credentials: %v", env)
 	}
 
@@ -429,7 +429,7 @@ func TestToSyncURIKeepsCredsOffCommandLine(t *testing.T) {
 	if strings.Contains(uri2, "VERY-SECRET-PW") {
 		t.Errorf("sftp URI leaks password: %q", uri2)
 	}
-	if !hasEnv(env2, "SFTP_PASSWORD=VERY-SECRET-PW") {
+	if !hasEnv(env2, "JM_SYNC_PASSWORD=VERY-SECRET-PW") {
 		t.Errorf("sftp env missing password: %v", env2)
 	}
 }

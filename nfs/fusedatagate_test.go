@@ -169,16 +169,21 @@ func TestBackgroundAcquireNeverWaits(t *testing.T) {
 		}
 	}()
 
-	start := time.Now()
-	r, ok := tryAcquireFUSEDataBackground()
-	elapsed := time.Since(start)
-	if ok {
-		r()
-		t.Fatal("background work was admitted past a full ceiling — it must count " +
-			"toward the same budget as foreground work")
-	}
-	if r == nil {
-		t.Fatal("nil release on the background refusal path")
+	// The fastest of five: a busy machine can hold up one call, but a call
+	// that waits for a slot is slow every time.
+	elapsed := time.Hour
+	for i := 0; i < 5; i++ {
+		start := time.Now()
+		r, ok := tryAcquireFUSEDataBackground()
+		elapsed = min(elapsed, time.Since(start))
+		if ok {
+			r()
+			t.Fatal("background work was admitted past a full ceiling — it must count " +
+				"toward the same budget as foreground work")
+		}
+		if r == nil {
+			t.Fatal("nil release on the background refusal path")
+		}
 	}
 	if elapsed > 50*time.Millisecond {
 		t.Errorf("background acquire waited %v — it must yield instantly so it can "+

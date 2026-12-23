@@ -136,6 +136,9 @@ func (w *webdav) Put(key string, in io.Reader, getters ...AttrGetter) error {
 	if strings.HasSuffix(key, dirSuffix) {
 		return w.c.MkdirAll(key, 0)
 	}
+	if s, ok := in.(*jmSizedReader); ok {
+		return w.jmPut(key, s)
+	}
 	return w.c.WriteStream(key, in, 0)
 }
 
@@ -242,8 +245,10 @@ func newWebDAV(endpoint, user, passwd, token string) (ObjectStorage, error) {
 	if uri.Path == "" {
 		uri.Path = "/"
 	}
-	uri.User = url.UserPassword(user, passwd)
-	c := gowebdav.NewClient(uri.String(), user, passwd)
+	c := gowebdav.NewAuthClient(uri.String(), jmWebDAVAuth{user, passwd})
+	if user != "" {
+		uri.User = url.UserPassword(user, passwd)
+	}
 	c.SetTransport(httpClient.Transport)
 	return &webdav{endpoint: uri, c: c}, nil
 }

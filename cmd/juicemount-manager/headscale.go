@@ -68,7 +68,17 @@ type headscaleSupervisor struct {
 	listen string // the coordination listener the readiness probe dials
 }
 
+// updateCheckEnv turns off Headscale's question to GitHub for a newer version.
+// It asks at each start and at each command without "-o json", and waits 30 s
+// where a firewall drops the packets. The Manager gives a command 10 s, so Link
+// never became ready there. The image has one pinned version anyway. The
+// environment also reaches a config.yaml that an older Manager wrote.
+const updateCheckEnv = "HEADSCALE_DISABLE_CHECK_UPDATES"
+
 func newHeadscaleSupervisor() *headscaleSupervisor {
+	if os.Getenv(updateCheckEnv) == "" {
+		os.Setenv(updateCheckEnv, "true")
+	}
 	h := &headscaleSupervisor{listen: hsListen}
 	h.supervisor = newSupervisor("headscale", h.runOnce)
 	return h

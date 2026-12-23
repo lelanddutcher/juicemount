@@ -55,9 +55,13 @@ func (l Level) String() string {
 	return "fuse"
 }
 
+// NeedsDoor reports whether l uses the engine socket inside the `juicefs mount`
+// that the serving process started itself.
+func (l Level) NeedsDoor() bool { return l >= LevelReads && l < LevelDirect }
+
 // ParseLevel reads a JM_ENGINE value for the levels the app wires today:
 // fuse, shadow, reads, control, meta, writes and direct. Empty is LevelFUSE.
-// Unknown words are errors; the caller then keeps LevelFUSE. The WithX
+// Unknown words are errors; the caller refuses to start. The WithX
 // variants stop below direct, so a caller capped there keeps its ceiling.
 func ParseLevel(raw string) (Level, error) { return parseLevel(raw, true, true, true, true, true) }
 

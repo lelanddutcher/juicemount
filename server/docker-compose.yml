@@ -163,7 +163,8 @@ services:
 
   # ── MinIO: S3 object store for chunks ────────────────────────────
   # Bucket versioning is OFF here and switched on by JM_OBJ_VERSIONING=on
-  # (minio-keys, below; juicemount-setup sets it for a new install).
+  # (minio-keys, below; juicemount-setup sets it for a new install and with
+  # --upgrade).
   # Versioning cannot be turned off once on (only suspended), and juicefs gc
   # deletes without a version id, so every deleted or compacted object
   # stays on disk as a noncurrent version until the expiry rule minio-keys
@@ -214,7 +215,8 @@ services:
   # by every client. Each juicefs client brings its own key in its
   # environment instead (MINIO_ACCESS_KEY / MINIO_SECRET_KEY, which stock
   # juicefs reads when `setting` has none):
-  #   jm-client  Get/Put/List, no delete   Macs (via enrollment), farm, webdav
+  #   jm-client  reads; writes blocks only  Macs (via enrollment), farm, webdav
+  #              (<volume>/chunks/, not the metadata dumps); no delete
   #   jm-gc      adds DeleteObject          the bg mount and Manager gc/compact
   # Idempotent; runs at every `up`. Secrets reach mc via env and stdin only.
   minio-keys:
@@ -241,9 +243,9 @@ services:
       JM_OBJ_PER_MAC_SERVER: "${JM_OBJ_PER_MAC_SERVER:-0}"
       JM_OBJ_KEYADMIN_ACCESS_KEY: "${JM_OBJ_KEYADMIN_ACCESS_KEY:-jm-keyadmin}"
       JM_OBJ_KEYADMIN_SECRET_KEY: "${JM_OBJ_KEYADMIN_SECRET_KEY:-}"
-      # Bucket versioning with noncurrent-version expiry (on in a new
-      # juicemount-setup install; off here keeps an existing stack as it
-      # is). The zpool bucket exists by now: this script creates it
+      # Bucket versioning with noncurrent-version expiry (on in a
+      # juicemount-setup install, new or upgraded; off here keeps a stack
+      # run by hand as it is). The zpool bucket exists by now: this script creates it
       # (mb --ignore-existing) before any other step. Expiry = juicefs
       # trash-days 7 + 1, integer 1-3650. A failure is logged and does not
       # fail this service. server/COMPOSE-ROLLOUT.md, "Bucket versioning".
@@ -385,17 +387,40 @@ services:
       JM_OBJ_GC_SECRET_KEY: "${JM_OBJ_GC_SECRET_KEY:?set JM_OBJ_GC_SECRET_KEY in server/.env}"
       JM_OBJ_CLIENT_ACCESS_KEY: "${JM_OBJ_CLIENT_ACCESS_KEY:-jm-client}"
       JM_OBJ_CLIENT_SECRET_KEY: "${JM_OBJ_CLIENT_SECRET_KEY:?set JM_OBJ_CLIENT_SECRET_KEY in server/.env}"
+      # A `juicefs gc --delete` by hand in this container keeps blocks of the
+      # last 7 days that no file refers to: an upload may still need them.
+      JFS_GC_SKIPPEDTIME: "604800"
     volumes:
       - /mnt/zSSD/juicemount/cache:/jfs-cache    # EDIT — fast-SSD cache path
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         set -e
+        # Stop: end the FUSE connection first, then juicefs. Its watchdog looks
+        # at the mount from a process that also holds the connection. Killed
+        # while it waits for an answer (likely while Redis is down, as in an
+        # upgrade), that process can never exit, and docker cannot remove the
+        # container. `umount -f` answers every waiting call. Without this trap
+        # the shell ignores SIGTERM, and each stop is a SIGKILL after 10 s.
+        stop() {
+          trap '' TERM INT
+          timeout -k 1 3 sync -f /jfs 2>/dev/null || true
+          umount -f /jfs 2>/dev/null || true
+          kill -TERM $$pids 2>/dev/null || true
+          for i in 1 2 3 4; do
+            [ -n "$$(for p in $$pids; do cat /proc/$$p/cmdline 2>/dev/null; done | tr -d '\0')" ] || break
+            sleep 1
+          done
+          exit 0
+        }
+        pids=
+        trap stop TERM INT
         META_PASSWORD="$$JM_PROXY_BG_PASSWORD" \
         MINIO_ACCESS_KEY="$$JM_OBJ_GC_ACCESS_KEY" MINIO_SECRET_KEY="$$JM_OBJ_GC_SECRET_KEY" juicefs mount \
           --cache-dir /jfs-cache --cache-size 100000 --buffer-size 4096 --prefetch 3 \
           --backup-meta 6h \
           "$$JM_META_BG" /jfs &
+        pids=$$!
         # --backup-meta 6h, not 1h: JuiceFS skips (and only logs) the hourly
         # dump when the volume has more than 1,000,000 inodes, so a big
         # volume would silently have NO metadata backup. An interval above
@@ -419,6 +444,7 @@ services:
         META_PASSWORD="$$JM_PROXY_WEBDAV_PASSWORD" \
         MINIO_ACCESS_KEY="$$JM_OBJ_CLIENT_ACCESS_KEY" MINIO_SECRET_KEY="$$JM_OBJ_CLIENT_SECRET_KEY" juicefs webdav --no-bgjob --cache-dir /jfs-cache --cache-size 100000 \
           "$$JM_META_WEBDAV" 0.0.0.0:80 &
+        pids="$$pids $$!"
         wait
 
   # ── juicemount-manager: control-plane web UI for the JuiceFS volume ─
@@ -458,6 +484,8 @@ services:
       JM_OBJ_GC_SECRET_KEY: "${JM_OBJ_GC_SECRET_KEY:?set JM_OBJ_GC_SECRET_KEY in server/.env}"
       JM_OBJ_CLIENT_ACCESS_KEY: "${JM_OBJ_CLIENT_ACCESS_KEY:-jm-client}"
       JM_OBJ_CLIENT_SECRET_KEY: "${JM_OBJ_CLIENT_SECRET_KEY:?set JM_OBJ_CLIENT_SECRET_KEY in server/.env}"
+      # As in the juicefs service: gc by hand keeps blocks of the last 7 days.
+      JFS_GC_SKIPPEDTIME: "604800"
       # Per-Mac object keys, rollout step M2 (on in a new juicemount-setup
       # install; 0 here keeps an existing stack as it is): the Manager
       # asks minio-keyd for keys through JM_OBJKEYS_DIR and holds no MinIO
@@ -468,7 +496,9 @@ services:
       # Shared with respproxy: Mac enrollment writes principals.json here.
       JM_RESPPROXY_DIR: "/var/lib/jm-respproxy"
       JM_VOL_NAME: "zpool"
-      JM_SOURCE_ROOTS: "/sources"
+      # /sources: folders to import from (read-only below). /backups: where a
+      # "file" destination may write, and read back from.
+      JM_SOURCE_ROOTS: "/sources,/backups"
       JM_ADMIN_KEY: "${JM_ADMIN_KEY:?set JM_ADMIN_KEY to a 32+ character value before deploying Manager}"
       JM_STATE_FILE: "/var/lib/manager/state.json"   # persists job history + future control-plane state across container restart
       # The Manager's clock for Backups and Maintenance schedules (the weekly
@@ -530,6 +560,12 @@ services:
       # browsed as /sources/<name> in the UI. Add as many lines as you
       # want — one per existing dataset to migrate from.
       - /mnt/storage0/zpool:/sources/oldzpool:ro    # EDIT — your source dataset(s)
+      # Writable folder for backups to a "file" destination (path /backups/...
+      # in the Manager). The default is on the same storage as the data, so it
+      # helps after a mistake but not after a lost pool: set JM_BACKUP_DIR in
+      # server/.env to an existing folder on another disk, or back up to s3,
+      # b2, sftp or webdav.
+      - ${JM_BACKUP_DIR:-/mnt/zSSD/juicemount/backups}:/backups
       # Tiny writable mount for the JSON state file. Lets canceled
       # or interrupted jobs show up with a Resume button after a redeploy.
       # SLICE 0 also reads the legacy /var/lib/migrator/jobs.json path
@@ -620,7 +656,7 @@ services:
       # JM-16: run the STANDING queue-drain worker (heartbeat + BRPOP the shared
       # juicefarm: queue on JM_META) so Manager `POST /api/farm/sweep` enqueues are
       # picked up in near-real-time — what OpenLoupe expects. With this set the
-      # entrypoint exec's `jmfarm -queue` and JM_FARM_INTERVAL below is NOT used.
+      # entrypoint runs `jmfarm -queue` and JM_FARM_INTERVAL below is NOT used.
       JM_FARM_QUEUE: "1"
       # The stock CPU node is the generic fallback: it drains each dedicated
       # queue as well as the legacy catch-all so Manager's default job cannot

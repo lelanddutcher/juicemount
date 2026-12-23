@@ -258,7 +258,7 @@ runs on the NAS, next to the data, as the `bg` metadata principal.
 
 | Lever | Command | Default | Recommended |
 |---|---|---|---|
-| GC | `juicefs gc --delete` | off | monthly, 1st at 03:00 |
+| GC (keeps unknown blocks of the last 7 days; by hand too, if you run it in the `juicefs` or `juicemount-manager` container) | `juicefs gc --delete` | off | monthly, 1st at 03:00 |
 | FSCK | `juicefs fsck` | off | monthly, 1st at 04:00 |
 | Compact | `juicefs gc --compact` | **on, weekly, Sunday at 03:00** | weekly |
 
@@ -336,6 +336,18 @@ restore manually from the printed `<data>/compose/.upgrade-snap.*` path first).
 TrueNAS Apps-generated Compose projects are **not** covered by that script.
 Do not run the standalone `update-server.sh` against Compose-owned services
 or use a full-stack reapply as a substitute for a rehearsed TrueNAS rollout.
+
+### Versions of stored blocks
+
+The storage can keep the old content of a block that is deleted or written over.
+A new install keeps it for 8 days, and `juicemount-setup.sh --upgrade` turns this on for an
+existing install (`JM_OBJ_VERSIONING` in `.env`; an explicit `off` stays off, and so does a
+disk with less than 15 % free). It is the only way back if a computer writes
+wrong data over a block: [RESTORE.md](RESTORE.md), "Bring back overwritten blocks".
+
+The cost is disk space: as much as is deleted in 8 days. The space of deleted
+data comes back 8 days later than before. Details:
+[COMPOSE-ROLLOUT.md](COMPOSE-ROLLOUT.md#bucket-versioning).
 
 ## Security notes
 

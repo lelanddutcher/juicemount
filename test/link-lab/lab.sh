@@ -168,7 +168,8 @@ wait_link() {
     sleep 1
   done
   printf '%s\n' "$out" >&2
-  dc logs --tail 60 manager >&2
+  # The health check opens a connection and closes it again: not an error.
+  dc logs --timestamps 2>&1 | grep -v 'TLS handshake error from 127.0.0.1.*EOF' >&2 || true
   die "Link did not become ready on the Manager"
 }
 

@@ -509,7 +509,7 @@ func doCopySingle(src, dst object.ObjectStorage, key string, size int64, calChks
 		}
 		r := &chksumReader{in, 0, calChksum}
 		if err == nil {
-			err = dst.Put(key, r)
+			err = dst.Put(key, object.JMSized(dst, r, size))
 		}
 		if err != nil {
 			if _, e := src.Head(key); os.IsNotExist(e) {
@@ -551,7 +551,7 @@ func doCopySingle0(src, dst object.ObjectStorage, key string, size int64, calChk
 	}
 	r := &chksumReader{in, 0, calChksum}
 	defer in.Close()
-	err = dst.Put(key, &withProgress{r})
+	err = dst.Put(key, object.JMSized(dst, &withProgress{r}, size))
 	return r.chksum, err
 }
 

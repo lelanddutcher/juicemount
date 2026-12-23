@@ -105,6 +105,26 @@ func shortProxyAckWait(t *testing.T) {
 	t.Cleanup(func() { proxyAckWait = old })
 }
 
+// mustApprove is Approve for a step that has to succeed. It returns as soon as
+// the proxy answers, so it can wait long, also on a busy machine.
+func mustApprove(s *PrincipalStore, name string) error {
+	defer longAckWait()()
+	return s.Approve(name)
+}
+
+// mustOpenWindow is the same for the auto-approve window.
+func mustOpenWindow(s *PrincipalStore) error {
+	defer longAckWait()()
+	_, err := s.SetAutoApproveWindow(time.Hour)
+	return err
+}
+
+func longAckWait() (restore func()) {
+	old := proxyAckWait
+	proxyAckWait = 10 * time.Second
+	return func() { proxyAckWait = old }
+}
+
 // TestH8BApproveRefusedUntilProxyLive: before the proxy cutover nothing
 // acknowledges reload.request, so Approve must refuse; an approved Mac would
 // switch to a principal the plain Redis refuses (review finding 1b). Once
@@ -163,7 +183,7 @@ func TestH8BApproveRefusedUntilProxyLive(t *testing.T) {
 	// The proxy comes up after the last request was written: Approve
 	// re-requests a reload and waits for the ack.
 	startFakeProxyAck(t, dir)
-	if err := s.Approve(r.Principal); err != nil {
+	if err := mustApprove(s, r.Principal); err != nil {
 		t.Fatalf("Approve with a live proxy: %v", err)
 	}
 	if got := s.Snapshot().byName(r.Principal); got == nil || got.Status != PrincipalApproved {
@@ -274,7 +294,7 @@ func TestH8BProxyStopsWhileManagerRuns(t *testing.T) {
 	}
 	a, b := enrollTestMac(t, s, 0), enrollTestMac(t, s, 1)
 	stop := startFakeProxyAck(t, dir)
-	if err := s.Approve(a); err != nil {
+	if err := mustApprove(s, a); err != nil {
 		t.Fatalf("Approve A with a live proxy: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -371,9 +391,11 @@ func TestH8BSerialApprovalsWithLiveProxy(t *testing.T) {
 	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	// Read before the test goes on: a late goroutine would take the next
+	// request for the one it started from, and never answer it.
+	last := readStringOK(filepath.Join(dir, reloadRequestName))
 	go func() { // the entrypoint's 2 s tick, starting from the current request
 		defer close(done)
-		last := readStringOK(filepath.Join(dir, reloadRequestName))
 		for {
 			if req, ok := fakeProxyAckOnce(dir, last); ok {
 				last = req
@@ -570,6 +592,11 @@ func TestH8BDowngradedProxyStaleReceiptRefused(t *testing.T) {
 
 			stopOld := startOlderProxyImage(t, dir, tc.legacyAck)
 			time.Sleep(50 * time.Millisecond)
+			if tc.legacyAck {
+				// The refusal needs the older image's answer and comes as soon
+				// as it does, so it can wait long on a busy machine.
+				proxyAckWait = 10 * time.Second
+			}
 
 			if err := s.Approve(b); !errors.Is(err, tc.want) {
 				t.Fatalf("Approve with the older proxy image and a stale receipt = %v, want %v", err, tc.want)
@@ -583,7 +610,7 @@ func TestH8BDowngradedProxyStaleReceiptRefused(t *testing.T) {
 			stopOld()
 
 			startCurrentProxyImage(t, dir)
-			if err := s.Approve(c); err != nil {
+			if err := mustApprove(s, c); err != nil {
 				t.Fatalf("Approve after a current proxy image started again: %v", err)
 			}
 		})
@@ -631,9 +658,11 @@ func pollUntilApproved(t *testing.T, mux http.Handler, instanceID, token string)
 func startOlderProxyImage(t *testing.T, dir string, legacyAck bool) (stop func()) {
 	t.Helper()
 	quit, done := make(chan struct{}), make(chan struct{})
+	// Read before the test goes on: a late goroutine would take the next
+	// request for the one it started from, and never answer it.
+	last := readStringOK(filepath.Join(dir, reloadRequestName))
 	go func() {
 		defer close(done)
-		last := readStringOK(filepath.Join(dir, reloadRequestName))
 		for {
 			select {
 			case <-quit:
@@ -716,6 +745,8 @@ func TestH8BAutoApproveNeedsFreshProof(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			shortProxyAckWait(t)
+			// Its automatic approvals must succeed on a busy machine too.
+			proxyAckWait = time.Second
 			shortAutoApproveRetry(t)
 			dir := t.TempDir()
 			s, err := NewPrincipalStore(PrincipalStoreOptions{StatePath: filepath.Join(dir, "store.json"), ProxyDir: dir})
@@ -723,11 +754,11 @@ func TestH8BAutoApproveNeedsFreshProof(t *testing.T) {
 				t.Fatal(err)
 			}
 			stop := startCurrentProxyImage(t, dir)
-			if _, err := s.SetAutoApproveWindow(time.Hour); err != nil {
+			if err := mustOpenWindow(s); err != nil {
 				t.Fatal(err)
 			}
 			stop()
-			startOlderProxyImage(t, dir, tc.legacyAck)
+			stopOld := startOlderProxyImage(t, dir, tc.legacyAck)
 			time.Sleep(50 * time.Millisecond)
 
 			ids := []string{instanceN(1), instanceN(2)}
@@ -739,7 +770,7 @@ func TestH8BAutoApproveNeedsFreshProof(t *testing.T) {
 				}
 				macs = append(macs, r)
 			}
-			time.Sleep(4 * proxyAckWait)
+			time.Sleep(3 * proxyAckWait / 2)
 			snap := s.Snapshot()
 			for _, r := range macs {
 				if p := snap.byName(r.Principal); p.Status != PrincipalPending || !p.AutoApprovePending {
@@ -753,6 +784,7 @@ func TestH8BAutoApproveNeedsFreshProof(t *testing.T) {
 				t.Fatalf("auto_approve_used = %d, want 2 (counted at admission)", snap.AutoApproveUsed)
 			}
 
+			stopOld() // replaced, so that only the current image answers
 			startCurrentProxyImage(t, dir)
 			for i, r := range macs {
 				pollUntilStatus(t, s, ids[i], r, PrincipalApproved)
@@ -772,6 +804,8 @@ func TestH8BAutoApproveNeedsFreshProof(t *testing.T) {
 // other: the Macs stay pending until a current image runs.
 func TestH8BAutoApproveAfterManagerRestartNeedsProof(t *testing.T) {
 	shortProxyAckWait(t)
+	// Its automatic approvals must succeed on a busy machine too.
+	proxyAckWait = time.Second
 	shortAutoApproveRetry(t)
 	dir := t.TempDir()
 	state := filepath.Join(dir, "store.json")
@@ -780,7 +814,7 @@ func TestH8BAutoApproveAfterManagerRestartNeedsProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop := startCurrentProxyImage(t, dir)
-	if _, err := s.SetAutoApproveWindow(time.Hour); err != nil {
+	if err := mustOpenWindow(s); err != nil {
 		t.Fatal(err)
 	}
 	a, err := s.Enroll(EnrollRequest{InstanceID: instanceN(1), Host: "h", Secret: testMacSecret}, "192.0.2.1")
@@ -789,7 +823,7 @@ func TestH8BAutoApproveAfterManagerRestartNeedsProof(t *testing.T) {
 	}
 	waitStatus(t, s, a.Principal, PrincipalApproved)
 	stop()
-	startOlderProxyImage(t, dir, true)
+	stopOld := startOlderProxyImage(t, dir, true)
 
 	s2, err := NewPrincipalStore(PrincipalStoreOptions{StatePath: state, ProxyDir: dir})
 	if err != nil {
@@ -802,15 +836,16 @@ func TestH8BAutoApproveAfterManagerRestartNeedsProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(4 * proxyAckWait)
+	time.Sleep(3 * proxyAckWait / 2)
 	pollMac(t, s2, instanceN(2), b)
-	time.Sleep(4 * proxyAckWait)
+	time.Sleep(3 * proxyAckWait / 2)
 	if p := s2.Snapshot().byName(b.Principal); p.Status != PrincipalPending || !p.AutoApprovePending {
 		t.Fatalf("auto-approved after a Manager restart against the older image: %+v", p)
 	}
 	if prob := s2.Snapshot().AutoApproveProblem; !strings.Contains(prob, "update the jm-respproxy image") {
 		t.Fatalf("auto_approve_problem = %q", prob)
 	}
+	stopOld() // replaced, so that only the current image answers
 	startCurrentProxyImage(t, dir)
 	pollUntilStatus(t, s2, instanceN(2), b, PrincipalApproved)
 }

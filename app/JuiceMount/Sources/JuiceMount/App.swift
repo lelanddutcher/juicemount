@@ -139,13 +139,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 server.autoStart()
 
                 let redisURL = server.preferences.redisURL
+                let needsMacFUSE = server.preferences.needsMacFUSE
                 Task.detached { @MainActor in
-                    let report = await OnboardingPreflight.run(redisURL: redisURL)
-                    let localHardStop = report.juicefsPath == nil || !report.macFUSEInstalled
+                    let report = await OnboardingPreflight.run(redisURL: redisURL, needsMacFUSE: needsMacFUSE)
+                    let localHardStop = report.juicefsPath == nil || !report.macFUSEOK
                     if !report.criticalOK && localHardStop {
                         // A failed bundled-JuiceFS check means a damaged or
                         // tampered install; Homebrew is never consulted.
-                        NFSBridge.appLog("launch preflight LOCAL hard-stop (bundled juicefs=\(report.juicefsPath ?? report.juicefsProblem ?? "failed") macfuse=\(report.macFUSEInstalled)) — opening setup assistant")
+                        NFSBridge.appLog("launch preflight LOCAL hard-stop (bundled juicefs=\(report.juicefsPath ?? report.juicefsProblem ?? "failed") macfuse=\(report.macFUSEInstalled) needed=\(report.macFUSENeeded)) — opening setup assistant")
                         self.menuBarController.openOnboardingWindow()
                     } else if !report.backendReachable {
                         // Backend down at launch — the core boots offline (R-4)

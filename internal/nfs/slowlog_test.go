@@ -50,8 +50,8 @@ func TestSlowRPCLogAdmitsOneWinnerPerInterval(t *testing.T) {
 // The gate must reopen, or a stall that outlives one interval goes unreported.
 func TestSlowRPCLogReopensAfterTheInterval(t *testing.T) {
 	old := slowRPCLogInterval
-	slowRPCLogInterval = 10 * time.Millisecond
-	defer func() { slowRPCLogInterval = old }()
+	slowRPCLogInterval = time.Hour // no pause between two calls can pass it
+	defer func() { slowRPCLogInterval = old; slowRPCLogNext.Store(0) }()
 	slowRPCLogNext.Store(0)
 
 	if !allowSlowRPCLog() {
@@ -60,7 +60,7 @@ func TestSlowRPCLogReopensAfterTheInterval(t *testing.T) {
 	if allowSlowRPCLog() {
 		t.Fatal("a second call inside the interval must be refused")
 	}
-	time.Sleep(15 * time.Millisecond)
+	slowRPCLogNext.Add(-int64(slowRPCLogInterval)) // the interval passes
 	if !allowSlowRPCLog() {
 		t.Fatal("the gate never reopened — a stall longer than one interval would go silent")
 	}

@@ -243,6 +243,10 @@ func resetPendingReads(t *testing.T) {
 	priorClass := demandFirstClass
 	demandFirstClass = func() netprofile.LinkClass { return netprofile.ClassSlow }
 	resetFUSEDataGateCounts()
+	// A pread of an earlier test can still count as a demand read.
+	for end := time.Now().Add(10 * time.Second); foregroundDemand.inflight() > 0 && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
 	t.Cleanup(func() {
 		pendingFUSEReadResults = prior
 		demandFirstClass = priorClass
@@ -373,7 +377,7 @@ func TestJUKEBOXInvalidationDropsJoin(t *testing.T) {
 				_, err := joinOrReadFUSE(fp.read, key, "dir/reel.mov", q, 0, 5*time.Second)
 				got <- err
 			}()
-			time.Sleep(20 * time.Millisecond) // the retry is waiting on the pread
+			waitForParked(t, "select", "(*pendingFUSEReads).join(")
 			pendingFUSEReadResults.forget(tc.forget, tc.tree)
 			if pendingFUSEReadResults.len() != 0 {
 				t.Fatal("forget left the entry")
@@ -472,9 +476,8 @@ func TestJUKEBOXDoesNotJoinWedgedPread(t *testing.T) {
 	joinOrReadFUSE(fp.read, key, "reel.mov", p, 0, bound)
 	time.Sleep(4 * bound)
 	joinOrReadFUSE(fp.read, key, "reel.mov", p, 0, bound)
-	if c := fp.calls.Load(); c != 2 {
-		t.Fatalf("preads %d, want 2: a wedged pread must not be joined", c)
-	}
+	// The pread's goroutine may start after the bound ended.
+	waitUntil(t, "2 preads: a wedged pread must not be joined", func() bool { return fp.calls.Load() == 2 })
 }
 
 // Only the same file, descriptor, offset and length join.
@@ -490,9 +493,8 @@ func TestJUKEBOXJoinNeedsSameRead(t *testing.T) {
 	} {
 		joinOrReadFUSE(fp.read, k, k.name, p[:k.n], k.off, 10*time.Millisecond)
 	}
-	if c := fp.calls.Load(); c != 5 {
-		t.Fatalf("preads %d, want 5 distinct reads", c)
-	}
+	// A pread's goroutine may start after the bound ended.
+	waitUntil(t, "5 distinct reads", func() bool { return fp.calls.Load() == 5 })
 	fp.unblock()
 	waitPreadsDone(t)
 }

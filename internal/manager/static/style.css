@@ -921,6 +921,11 @@ main {
   align-items: baseline;
 }
 .overview-jobs li:last-child { border-bottom: none; }
+[data-card="safety"] dd { word-break: normal; overflow-wrap: anywhere; }
+/* Data safety warnings: text, then maybe file names and a link. */
+.overview-jobs[data-field="warnings"] > li { display: block; }
+.overview-jobs[data-field="warnings"] ul { margin: 0.3rem 0; padding-left: 1.2rem; font-family: var(--font-mono); overflow-wrap: anywhere; }
+.overview-jobs[data-field="warnings"] ul li { display: list-item; padding: 0; border: none; }
 .overview-jobs .ov-state {
   font-size: 0.7rem;
   padding: 0.05rem 0.4rem;
@@ -1057,6 +1062,8 @@ main {
   font-style: italic;
 }
 .trash-pager { margin: 0.5rem 0; text-align: center; }
+#trash-search { width: 100%; max-width: 28rem; box-sizing: border-box; }
+#trash-error { white-space: pre-line; }
 
 .trash-modal {
   position: fixed;

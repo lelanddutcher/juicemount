@@ -19,6 +19,14 @@ import (
 )
 
 func TestEngineLevelConfigWinsOverEnvironment(t *testing.T) {
+	engineLevel := func(cfg ServerConfig) enginehost.Level {
+		t.Helper()
+		level, err := engineLevel(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return level
+	}
 	t.Setenv("JM_ENGINE", "")
 	if got := engineLevel(ServerConfig{}); got != enginehost.LevelFUSE {
 		t.Fatalf("unset: %v", got)
@@ -55,12 +63,6 @@ func TestEngineLevelConfigWinsOverEnvironment(t *testing.T) {
 	}
 	if got := engineLevel(ServerConfig{EngineLevel: "fuse"}); got != enginehost.LevelFUSE {
 		t.Fatalf("config fuse over environment direct: %v", got)
-	}
-	t.Setenv("JM_ENGINE", "")
-	for _, bad := range []string{"nonsense"} {
-		if got := engineLevel(ServerConfig{EngineLevel: bad}); got != enginehost.LevelFUSE {
-			t.Fatalf("%q: %v, want fuse", bad, got)
-		}
 	}
 }
 
@@ -346,6 +348,13 @@ func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	levelOf := func(cfg ServerConfig) enginehost.Level {
+		level, err := engineLevel(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return level
+	}
 
 	for _, tc := range []struct {
 		level        string
@@ -363,9 +372,17 @@ func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T)
 	} {
 		cfg := base
 		cfg.EngineLevel = tc.level
-		reqCfg, reuseCfg, doorReq := resolveStartEngineConfigs(cfg, engineLevel(cfg))
+		reqCfg, reuseCfg, doorReq := resolveStartEngineConfigs(cfg, levelOf(cfg))
 		if doorReq != tc.wantDoor || reuseCfg.EngineLevel != tc.wantReuseLvl {
 			t.Fatalf("level %q: doorReq=%v reuseLvl=%q, want (%v, %q)", tc.level, doorReq, reuseCfg.EngineLevel, tc.wantDoor, tc.wantReuseLvl)
+		}
+		if tc.level == "direct" {
+			// Recovery after a crash must come back at direct, and the owner
+			// must know that it mounts nothing: the saved request says so.
+			if digest, err := servingConfigDigest(reqCfg); reqCfg.EngineLevel != "direct" || err != nil || digest == baseDigest {
+				t.Fatalf("direct is not in the saved request: %+v (err %v)", reqCfg, err)
+			}
+			continue
 		}
 		if reqCfg.EngineLevel != "" || persistableServerConfig(reqCfg) != basePersist {
 			t.Fatalf("level %q shifted persistableServerConfig(requestedConfig): %+v", tc.level, reqCfg)
@@ -380,7 +397,7 @@ func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T)
 	// the saved servingDesiredRecord with "recovery requested configuration changed".
 	for _, envLvl := range []string{"reads", "control", "meta", "writes", "direct"} {
 		t.Setenv("JM_ENGINE", envLvl)
-		reqCfg, _, _ := resolveStartEngineConfigs(base, engineLevel(base))
+		reqCfg, _, _ := resolveStartEngineConfigs(base, levelOf(base))
 		rec := servingDesiredRecord{
 			Revision: 1,
 			Config:   persistableServerConfig(reqCfg),
@@ -442,9 +459,9 @@ func TestEngineDirectHelperGlobalsLifecycle(t *testing.T) {
 	t.Cleanup(stopEngineShadow)
 
 	globalMu.Lock()
-	fresh, err := startEngineDirectLocked(cfg, "", t.TempDir(), cfg)
+	fresh, err := startEngineDirectLocked(cfg, "", testVolume(cfg, t.TempDir()), cfg)
 	first := globalDirectEngine
-	freshAgain, reused := startEngineDirectLocked(cfg, "", "", cfg)
+	freshAgain, reused := startEngineDirectLocked(cfg, "", testVolume(cfg, ""), cfg)
 	same := globalDirectEngine == first
 	globalMu.Unlock()
 	if err != nil || reused != nil || first == nil || !same || !fresh || freshAgain {
@@ -460,8 +477,8 @@ func TestEngineDirectHelperGlobalsLifecycle(t *testing.T) {
 			break
 		}
 	}
-	if !strings.Contains(args, "--jm-direct") || strings.Contains(args, "--read-only") || strings.Contains(args, "--max-deletes") {
-		t.Fatalf("helper argv is not the read-write direct launch:\n%s", args)
+	if !strings.Contains(args, "--jm-direct") || strings.Contains(args, "--read-only") || !strings.Contains(args, "--no-bgjob") || !strings.Contains(args, "--max-deletes=0") {
+		t.Fatalf("helper argv is not the read-write direct launch with the mount's settings:\n%s", args)
 	}
 
 	// A start at any other level stops the stale helper and forgets it.
@@ -475,7 +492,7 @@ func TestEngineDirectHelperGlobalsLifecycle(t *testing.T) {
 
 	// Shadow start with a direct helper left over: the helper goes, no shadow starts.
 	globalMu.Lock()
-	if _, err := startEngineDirectLocked(cfg, "", "", cfg); err != nil {
+	if _, err := startEngineDirectLocked(cfg, "", testVolume(cfg, ""), cfg); err != nil {
 		globalMu.Unlock()
 		t.Fatal(err)
 	}
@@ -489,7 +506,7 @@ func TestEngineDirectHelperGlobalsLifecycle(t *testing.T) {
 
 	// Full shutdown stops whatever helpers run.
 	globalMu.Lock()
-	if _, err := startEngineDirectLocked(cfg, "", "", cfg); err != nil {
+	if _, err := startEngineDirectLocked(cfg, "", testVolume(cfg, ""), cfg); err != nil {
 		globalMu.Unlock()
 		t.Fatal(err)
 	}
