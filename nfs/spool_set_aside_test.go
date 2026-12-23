@@ -361,3 +361,36 @@ func TestDrainerSettlesFailedInPlaceWrite(t *testing.T) {
 		t.Fatalf("the next write was refused: %v", err)
 	}
 }
+
+// The log says that a write was settled only when one was. A write that ends
+// by itself after the drainer listed it is not an interrupted one.
+func TestLogNamesOnlyASettledWrite(t *testing.T) {
+	jfs, _, d, root := newSpoolWiredHandlerNoDrain(t)
+	store := jfs.handler.store
+	logs := captureRefreshLogs(t)
+	const line = "an interrupted write is settled"
+	journal := func(id, name string) {
+		t.Helper()
+		seedFile(t, jfs, store, root, name, patternedPayload(4096, 7))
+		if _, err := store.DB().Exec(`INSERT INTO online_mutations VALUES (?,'truncate',?,'store','inc',1,'backing','mount',4096,0,0,0)`, id, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	admit := d.onDrainAdmission
+	d.onDrainAdmission = func(name string) *namespaceOperation {
+		if name == "running.mov" { // its own write ends here
+			if _, err := store.DB().Exec(`DELETE FROM online_mutations WHERE path=?`, name); err != nil {
+				t.Error(err)
+			}
+		}
+		return admit(name)
+	}
+	journal("00112233445566778899aabbccddeeff", "running.mov")
+	if d.settleOnlineWrites(d.nsRoute()) || logs.count(line) != 0 {
+		t.Fatalf("a write that ended by itself was logged %d times as settled", logs.count(line))
+	}
+	journal("ffeeddccbbaa99887766554433221100", "reel.mov")
+	if d.settleOnlineWrites(d.nsRoute()) || logs.count(line) != 1 {
+		t.Fatalf("an interrupted write was logged %d times as settled, want once", logs.count(line))
+	}
+}
