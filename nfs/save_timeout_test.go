@@ -433,12 +433,43 @@ func TestLookDuringCreateKeepsTheSave(t *testing.T) {
 		t.Fatalf("LOOKUP %d", st)
 	}
 	time.Sleep(200 * time.Millisecond) // a row was saved in the background
+	if e := a.store.LookupByPath("x.tmp"); e != nil {
+		t.Errorf("the look made a row: %+v", e)
+	}
 	ok := c.save("/x.tmp", body)
 	entry.ReleaseHandle()
 	if !ok || a.uploaded(20*time.Second) != 0 { // x.tmp is on the volume before the RENAME
 		t.Fatal(c.log)
 	}
 	a.slowRename("x.tmp")
+	if !c.rename("/x.tmp", "/x") {
+		t.Fatal(c.log)
+	}
+	a.afterUploadAndRestart(c, body)
+}
+
+// The same look when the spool file already has its inode number: it gets the
+// handle that CREATE answers, and makes no row.
+func TestLookDuringCreateGetsItsHandle(t *testing.T) {
+	a, c, _ := replaced(t)
+	entry, err := a.spool.OpenWrite("x.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.SetInode(a.srv.Handler().nextSyntheticInode())
+	st, during := c.lookup("/x.tmp")
+	if st != stOK {
+		t.Fatalf("LOOKUP %d", st)
+	}
+	if e := a.store.LookupByPath("x.tmp"); e != nil {
+		t.Errorf("the look made a row: %+v", e)
+	}
+	body := patternedPayload(30<<10, 6)
+	ok := c.save("/x.tmp", body)
+	entry.ReleaseHandle()
+	if st, after := c.lookup("/x.tmp"); !ok || st != stOK || !bytes.Equal(during, after) {
+		t.Errorf("handle %x during CREATE, %x after it (LOOKUP %d)\n%s", during, after, st, strings.Join(c.log, "\n"))
+	}
 	if !c.rename("/x.tmp", "/x") {
 		t.Fatal(c.log)
 	}
@@ -542,7 +573,7 @@ func TestSavesSurviveMountTimeouts(t *testing.T) {
 	}
 	a.stop()
 	t.Logf("RESULT %d saves: %d told done, %d told an error, %d answers 'try later', %d not right, %d uploads left, %d old names still listed", total, len(done), refused, late, len(lost), left, rows)
-	if len(done) == 0 || left != 0 || rows != 0 {
+	if len(done) == 0 || refused != 0 || len(lost) != 0 || left != 0 || rows != 0 {
 		t.Error("see RESULT")
 	}
 }
