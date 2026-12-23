@@ -909,6 +909,13 @@ func lstatNotExistWithTimeout(src metrics.FUSESource, p string, timeout time.Dur
 // (typically: treat the entry as unknown rather than blocking the request
 // goroutine on a wedged FUSE daemon).
 func lstatWithTimeout(src metrics.FUSESource, p string, timeout time.Duration) (fi os.FileInfo, ok bool) {
+	fi, _, ok = lstatErrWithTimeout(src, p, timeout)
+	return fi, ok // call completed but failed (e.g., ENOENT): nil; caller decides
+}
+
+// lstatErrWithTimeout is lstatWithTimeout for a caller that must tell "not
+// there" from another error.
+func lstatErrWithTimeout(src metrics.FUSESource, p string, timeout time.Duration) (fi os.FileInfo, err error, ok bool) {
 	start := time.Now()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -918,7 +925,7 @@ func lstatWithTimeout(src metrics.FUSESource, p string, timeout time.Duration) (
 	if !acquired {
 		metrics.Default().ObserveFUSECall(src, metrics.FUSEOpLstat, metrics.FUSEGateNFSLstat,
 			0, gateWait, time.Since(start), metrics.FUSEOutcomeGateTimeout)
-		return nil, false
+		return nil, nil, false
 	}
 	type result struct {
 		fi  os.FileInfo
@@ -935,13 +942,13 @@ func lstatWithTimeout(src metrics.FUSESource, p string, timeout time.Duration) (
 		metrics.Default().ObserveFUSECall(src, metrics.FUSEOpLstat, metrics.FUSEGateNFSLstat,
 			depth, gateWait, time.Since(start), metrics.FUSEOutcomeOK)
 		if r.err != nil {
-			return nil, true // call completed but failed (e.g., ENOENT); caller decides
+			return nil, r.err, true
 		}
-		return r.fi, true
+		return r.fi, nil, true
 	case <-timer.C:
 		metrics.Default().ObserveFUSECall(src, metrics.FUSEOpLstat, metrics.FUSEGateNFSLstat,
 			depth, gateWait, time.Since(start), metrics.FUSEOutcomeTimeout)
-		return nil, false
+		return nil, nil, false
 	}
 }
 
@@ -2853,12 +2860,12 @@ func (jfs *juiceFS) checkHandleName(name string) error {
 	// The row can also be older than the handle's file: a folder read brings
 	// back the version that our save replaces. The volume decides.
 	if !pin.IsOffline() {
-		info, ok := jfs.handler.lstatRel(metrics.FUSESrcForeground, name, fuseStatTimeout())
-		if !ok {
-			return errFUSETimeout
-		}
-		if info == nil {
-			return nil
+		info, err, ok := jfs.handler.lstatErrRel(metrics.FUSESrcForeground, name, fuseStatTimeout())
+		switch {
+		case ok && (os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR)):
+			return nil // no file that the write could damage
+		case !ok || err != nil:
+			return errFUSETimeout // not known: the client asks again
 		}
 		if st, ok := info.Sys().(*syscall.Stat_t); ok {
 			inode = st.Ino
