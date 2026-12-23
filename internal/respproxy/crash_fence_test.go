@@ -688,6 +688,14 @@ func TestCrashFenceLoadUnderRunningProxy(t *testing.T) {
 	if n := rdb.Exists(ctx, LastRunIDKey, "nextchunk", "nextinode").Val(); n != 0 {
 		t.Fatalf("%d keys were written during the load", n)
 	}
+	// Counters alone are no volume either: they do not make it a known one.
+	if err := rdb.Set(ctx, "nextchunk", 5, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	mustDeny(t, mac.do("INCRBY", "nextchunk", "4096"), ReasonProxyFenced, "INCRBY nextchunk without a format record")
+	if rdb.Exists(ctx, LastRunIDKey).Val() != 0 {
+		t.Fatal("counters without a format record were recorded as a known volume")
+	}
 	volume(500000)
 	alloc("after the load ended")
 	_ = tp.Close()
