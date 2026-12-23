@@ -439,14 +439,17 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 	}
 	moved = oldInfo == nil && !h.waitsHere(oldpath) && (h.waitsHere(newpath) || isSource(row, newInfo))
 	if moved && h.store.LookupByPath(oldpath) != nil {
-		source, destination, err := h.store.CaptureRename(oldpath, newpath)
+		from, to, err := h.store.CaptureRename(oldpath, newpath)
 		if err != nil {
 			return false, err
 		}
-		if source.Incarnation != "" {
-			if _, err := h.store.RenameExpected(source, destination); err != nil {
+		if from.Incarnation != "" {
+			if _, err := h.store.RenameExpected(from, to); err != nil {
 				return false, err
 			}
+		}
+		if *source != renameDone { // else rename moved it before the mirror refused
+			h.moveWriteSize(oldpath, newpath)
 		}
 		h.dropNameCaches(oldpath)
 		h.dropNameCaches(newpath)
