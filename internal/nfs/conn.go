@@ -491,6 +491,11 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 		}
 		return c.err(ctx, w, &ResponseCodeProcUnavailableError{})
 	}
+	var resendKey uint64
+	var resendNoted bool
+	if w.req.Header.Prog == nfsServiceID {
+		resendKey, resendNoted, w.resent = c.Server.Resends.begin(w.req)
+	}
 	appError := handler(ctx, w, handlerForRequest(c.Server.Handler, w.req.Header.Prog, w.req.Header.Proc))
 	if nfsTrace {
 		if appError != nil {
@@ -513,6 +518,10 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 		// Count it: a JUKEBOX reply is a "success" to the latency metrics, so a
 		// retry storm (the "error 100060" mechanism) is otherwise invisible.
 		recordJukebox(inflightOpName(w.req))
+	}
+	if resendNoted {
+		var status *NFSStatusError
+		c.Server.Resends.end(resendKey, !(errors.As(appError, &status) && status.NFSStatus == NFSStatusJukebox))
 	}
 	if drainErr := w.drain(ctx); drainErr != nil {
 		return drainErr
@@ -577,6 +586,9 @@ type response struct {
 	err       error
 	errorFmt  func(error) RPCError
 	req       *request
+	// resent: the run before the last crash had received this request
+	// (resend_log.go). "Already done" is then the answer of the first time.
+	resent bool
 }
 
 func (w *response) writeXdrHeader() error {

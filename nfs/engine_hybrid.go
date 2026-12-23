@@ -153,6 +153,7 @@ func NewServerWithOptions(config Config, store *metadata.Store, opts ...HandlerO
 	}
 	allOpts := append([]HandlerOption{
 		WithExportName(exportName),
+		WithExportState(s.config.ExportStateDir),
 		WithNativePreviewWarm(s.config.NativePreviewWarm),
 		WithMemBufLimits(
 			int64(s.config.MemBufFileLimitMB)<<20,

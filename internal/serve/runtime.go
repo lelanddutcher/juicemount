@@ -404,7 +404,7 @@ func (r *Runtime) assemble(ctx context.Context) error {
 		pin.SetFUSEIdentityPath(cfg.FUSEPath)
 		r.cleanup.Add(func() { pin.SetFUSEIdentityPath("") })
 	}
-	srvCfg := jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName}
+	srvCfg := jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName, ExportStateDir: jmnfs.ExportStateDirFor(cfg.DBPath)}
 	if direct {
 		r.srv = jmnfs.NewServerWithOptions(srvCfg, r.store, jmnfs.WithEngine(r.directEng))
 	} else if r.engineLevel >= enginehost.LevelReads {

@@ -161,6 +161,12 @@ func onRename(ctx context.Context, w *response, userHandle Handler) error {
 	} else {
 		err = fs.Rename(fromLoc, toLoc)
 	}
+	if err != nil && w.resent && os.IsNotExist(err) {
+		// The same request moved it before the crash: no source, and the target.
+		if _, statErr := fs.Lstat(toLoc); statErr == nil {
+			err = nil
+		}
+	}
 	if err != nil {
 		return &NFSStatusError{renameErrStatus(err), err}
 	}

@@ -147,6 +147,10 @@ func onCreate(ctx context.Context, w *response, userHandle Handler) error {
 	} else {
 		file, err = fs.Create(newFilePath)
 	}
+	if err != nil && w.resent && errors.Is(err, os.ErrExist) {
+		// The same request made the file before the crash: answer as then.
+		file, err = fs.OpenFile(newFilePath, os.O_RDWR, 0o644)
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			Log.Debugf("CREATE %q: %v", newFilePath, err)

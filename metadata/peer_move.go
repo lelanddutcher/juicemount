@@ -472,6 +472,7 @@ func (s *Store) followSyntheticHandles(m *subtreeMove) {
 		}
 		p = m.new + p[len(m.old):]
 		s.syntheticHandles[inode] = p
+		s.logHandleLocked(logHandleSet, inode, 0, p)
 		if e := s.inodeCache[inode]; e != nil && e.Inode != inode {
 			if delete(s.inodeCache, inode); s.pathCache[p] != nil {
 				s.inodeCache[inode] = s.pathCache[p]

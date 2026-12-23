@@ -68,6 +68,9 @@ func removeEntry(w *response, userHandle Handler, rmdir bool) error {
 	} else {
 		err = fs.Remove(toDelete)
 	}
+	if err != nil && w.resent && os.IsNotExist(err) {
+		err = nil // the same request removed it before the crash
+	}
 	if err != nil {
 		if status, mapped := removeErrStatus(err); mapped {
 			return status

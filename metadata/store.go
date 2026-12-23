@@ -431,6 +431,11 @@ type Store struct {
 
 	// fileInodes: the numbers one file has had (file_identity.go).
 	fileInodes fileIdentities
+	// clientsKept: this start serves the NFS export of the start before, which
+	// ended without a stop. A client of that time can still hold open files.
+	clientsKept atomic.Bool
+	// handles: the log of the maps above and of syntheticHandles (handle_log.go).
+	handles *handleLog
 
 	// serve holds the lazily-prepared SQLite serve statements used by the
 	// SQLite-direct serve path (JM_SERVE_FROM_SQLITE / JM_READDIR_PAGINATED,
@@ -475,8 +480,11 @@ func (s *Store) RecordSyntheticHandle(inode uint64, path string) {
 }
 
 func (s *Store) recordSyntheticHandleLocked(inode uint64, path string) {
-	if _, ok := s.syntheticHandles[inode]; ok {
+	if was, ok := s.syntheticHandles[inode]; ok {
 		s.syntheticHandles[inode] = path // refresh (e.g. delete + re-create)
+		if was != path {
+			s.logHandleLocked(logHandleSet, inode, 0, path)
+		}
 		return
 	}
 	if s.syntheticHandles == nil {
@@ -484,6 +492,7 @@ func (s *Store) recordSyntheticHandleLocked(inode uint64, path string) {
 	}
 	s.syntheticHandles[inode] = path
 	s.syntheticOrder = append(s.syntheticOrder, inode)
+	s.logHandleLocked(logHandleSet, inode, 0, path)
 	// Over the limit the oldest go, a few with each new one: no long pause. One
 	// that RAM still leads to its file stays, and its file identity with it.
 	for n := 0; n < 4 && len(s.syntheticOrder) > maxSyntheticHandles; n++ {
@@ -495,6 +504,9 @@ func (s *Store) recordSyntheticHandleLocked(inode uint64, path string) {
 		}
 		delete(s.syntheticHandles, oldest)
 		s.fileInodes.forget(oldest)
+		s.logHandleLocked(logHandleDrop, oldest, 0, "")
+		s.logHandleLocked(logLocalDrop, oldest, 0, "")
+		s.logHandleLocked(logApartDrop, oldest, 0, "")
 	}
 }
 

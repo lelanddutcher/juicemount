@@ -4527,6 +4527,7 @@ func nfsServerConfig(cfg ServerConfig) jmnfs.Config {
 		MemBufBudgetMB:    cfg.MemoryBufferMB,
 		MemBufFileLimitMB: cfg.MemBufFileLimitMB,
 		NativePreviewWarm: &cfg.NativePreviewWarm,
+		ExportStateDir:    jmnfs.ExportStateDirFor(cfg.DBPath),
 	}
 }
 

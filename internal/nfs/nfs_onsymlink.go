@@ -40,8 +40,16 @@ func onSymlink(ctx context.Context, w *response, userHandle Handler) error {
 	}
 
 	newFilePath := fs.Join(append(path, string(obj.Filename))...)
+	made := false // the same request made the link before the crash
 	if _, err := fs.Stat(newFilePath); err == nil {
-		return &NFSStatusError{NFSStatusExist, os.ErrExist}
+		if !w.resent {
+			return &NFSStatusError{NFSStatusExist, os.ErrExist}
+		}
+		made = true
+	} else if w.resent {
+		if _, err := fs.Lstat(newFilePath); err == nil {
+			made = true
+		}
 	}
 	if s, err := fs.Stat(fs.Join(path...)); err != nil {
 		return writeRefusalStatus(err, NFSStatusAccess)
@@ -49,7 +57,9 @@ func onSymlink(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusNotDir, nil}
 	}
 
-	err = fs.Symlink(string(target), newFilePath)
+	if !made {
+		err = fs.Symlink(string(target), newFilePath)
+	}
 	if err != nil {
 		// task #70: jfs.Symlink is now bounded (symlinkWithTimeout). On a FUSE
 		// wedge it returns ErrFUSETimeout — surface it raw so conn.handle maps it

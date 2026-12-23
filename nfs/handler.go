@@ -36,6 +36,10 @@ import (
 // JuiceMountHandler implements the go-nfs Handler interface, serving
 // metadata from SQLite and proxying file I/O to JuiceFS FUSE.
 type JuiceMountHandler struct {
+	// exportStateDir: where the export is kept across a crash; "" if it is not.
+	exportStateDir string
+	// resends: the requests of the run before a crash (internal/nfs/resend_log.go).
+	resends        *nfslib.ResendLog
 	export         exportIdentity // immutable for this handler/server lifetime
 	store          *metadata.Store
 	fusePath       string                 // path to hidden JuiceFS FUSE mount
@@ -972,12 +976,20 @@ type handlerOptions struct {
 	nativePreviewWarmSet bool
 	nativePreviewWarm    bool
 	exportName           string
+	exportStateDir       string
 	engine               Engine
 }
 
 // WithExportName sets an optional Finder display-name segment appended to the
 // handler's canonical export path ("/jm-<32-hex>/<name>"). Empty or unsafe
 // names fall back cleanly to the bare "/jm-<32-hex>" path.
+// WithExportState names the folder beside the database where the export and
+// its handles are kept while the service runs, so that a start after a crash
+// serves the same export (export_state.go). Empty: a new export at each start.
+func WithExportState(dir string) HandlerOption {
+	return func(o *handlerOptions) { o.exportStateDir = dir }
+}
+
 func WithExportName(name string) HandlerOption {
 	return func(o *handlerOptions) {
 		o.exportName = name
@@ -1016,12 +1028,30 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		previewOptIn = []bool{ho.nativePreviewWarm}
 	}
 	fdPool := NewFDPool()
+	export, kept := newExportIdentityWithName(rand.Reader, ho.exportName), false
+	if store != nil && ho.exportStateDir != "" && keepExportEnabled() {
+		export, kept = loadOrMintExport(ho.exportStateDir, ho.exportName, rand.Reader)
+		if err := store.OpenHandleLog(handleLogPath(ho.exportStateDir), kept); err != nil {
+			jmlog.Warn("no handle log: files that are open when the service stops fail after it", "error", err.Error())
+		}
+	} else {
+		ho.exportStateDir = ""
+	}
+	if store != nil {
+		store.SetClientsKept(kept)
+	}
+	var resends *nfslib.ResendLog
+	if ho.exportStateDir != "" {
+		resends, _ = nfslib.OpenResendLog(resendLogPath(ho.exportStateDir), kept)
+	}
 	h := &JuiceMountHandler{
-		export:    newExportIdentityWithName(rand.Reader, ho.exportName),
-		store:     store,
-		fusePath:  fusePath,
-		fdPool:    fdPool,
-		readahead: NewReadaheadManager(fusePath, fdPool, netprofile.Default(), previewOptIn...),
+		export:         export,
+		exportStateDir: ho.exportStateDir,
+		resends:        resends,
+		store:          store,
+		fusePath:       fusePath,
+		fdPool:         fdPool,
+		readahead:      NewReadaheadManager(fusePath, fdPool, netprofile.Default(), previewOptIn...),
 		// NewMemoryBuffer maps <= 0 to the package defaults.
 		memBuf:                     NewMemoryBuffer(ho.memBufThreshold, ho.memBufBudget),
 		writeSizes:                 make(map[string]int64),
@@ -2511,6 +2541,7 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	if h.ownsEngine {
 		_ = h.engine.Close()
 	}
+	h.endExport()
 	h.stopDone = true
 	return true
 }
