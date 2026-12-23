@@ -90,6 +90,16 @@
   a number that one of its own files has. This also keeps an unfinished upload
   of the last session in the Mac's listing: a file saved after a restart could
   push it out.
+- Copying a file with extended attributes (for example a downloaded file) into a
+  folder that had just been listed no longer fails with "Operation not
+  permitted" or leaves an empty file. macOS refused to create the companion
+  `._` file by itself; the volume is now mounted with `nordirplus`, which avoids
+  that path (issue #168). Plain `ls` of a folder with thousands of files is
+  slower than before; Finder and `ls -l` are about the same.
+- Finder tags, download marks and other extended attributes are no longer lost
+  when their `._` file uploads before the file they belong to. macOS deleted
+  such a `._` file on JuiceMount's internal mount without a message. Attributes
+  lost earlier do not come back; copy the file again if you need them.
 
 ## 0.5.2 — 2026-12-17 (build 42)
 

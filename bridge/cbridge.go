@@ -4552,7 +4552,7 @@ func mountNFSWithPrompt(serverAddr, exportPath, mountPoint string) error {
 
 // nfsMountOpts delegates to serve.NFSMountOpts, the canonical macOS mount_nfs
 // option string shared with internal/serve (including timeo=400, hard, intr,
-// mutejukebox, nonegnamecache, dsize=1048576, and validated JM_NFS_ACREG /
+// mutejukebox, nonegnamecache, nordirplus, dsize=1048576, and validated JM_NFS_ACREG /
 // JM_NFS_ACDIR / JM_NFS_LEGACY_ACTIMEO handling).
 func nfsMountOpts(port string) string {
 	return serve.NFSMountOpts(port)

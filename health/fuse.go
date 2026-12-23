@@ -1877,9 +1877,16 @@ const desktopMacFUSEDaemonTimeoutSeconds = 900
 // reports backend degradation promptly, and the FUSE watchdog still recovers a
 // genuinely dead process. This only prevents a slow data operation from being
 // mistaken for a dead filesystem session.
+//
+// native_xattr tells macOS that this mount stores extended attributes itself.
+// Without it macOS takes "._NAME" for its own leftover and deletes it when NAME
+// is created or renamed. The "._" files that Finder writes through the NFS
+// mount were then lost without a message. With it macOS no longer moves or
+// deletes "._NAME" together with NAME on this mount; the NFS client on the
+// user's volume sends those operations itself.
 func juiceFSMountPlatformOptions(goos string) []string {
 	if goos == "darwin" {
-		return []string{"--enable-xattr", "-o", fmt.Sprintf("nobrowse,daemon_timeout=%d", desktopMacFUSEDaemonTimeoutSeconds)}
+		return []string{"--enable-xattr", "-o", fmt.Sprintf("nobrowse,native_xattr,daemon_timeout=%d", desktopMacFUSEDaemonTimeoutSeconds)}
 	}
 	return nil
 }
