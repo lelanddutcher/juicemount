@@ -186,6 +186,8 @@ func (h *kernelLatencyHandler) Mount(ctx context.Context, conn net.Conn, req nfs
 	return status, h.wrap(fs), auth
 }
 
+func (h *kernelLatencyHandler) ForRequest(nfslib.RequestKind) nfslib.Handler { return h }
+
 func (h *kernelLatencyHandler) FromHandle(handle []byte) (billy.Filesystem, []string, error) {
 	fs, names, err := h.JuiceMountHandler.FromHandle(handle)
 	return h.wrap(fs), names, err

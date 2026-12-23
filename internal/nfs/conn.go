@@ -491,7 +491,7 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 		}
 		return c.err(ctx, w, &ResponseCodeProcUnavailableError{})
 	}
-	appError := handler(ctx, w, c.Server.Handler)
+	appError := handler(ctx, w, handlerForRequest(c.Server.Handler, w.req.Header.Prog, w.req.Header.Proc))
 	if nfsTrace {
 		if appError != nil {
 			Log.Infof("TRACE rpc %s -> ERR %v", w.req.String(), appError)

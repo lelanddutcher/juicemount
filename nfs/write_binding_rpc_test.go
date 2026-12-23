@@ -157,6 +157,8 @@ func TestWriteBindingRPCActiveMutationRetriesAndPoisonFails(t *testing.T) {
 
 type closeAdmissionHandler struct{ *JuiceMountHandler }
 
+func (h closeAdmissionHandler) ForRequest(nfslib.RequestKind) nfslib.Handler { return h }
+
 func (h closeAdmissionHandler) FromHandle(handle []byte) (billy.Filesystem, []string, error) {
 	fs, names, err := h.JuiceMountHandler.FromHandle(handle)
 	return closeAdmissionFS{Filesystem: fs, handler: h.JuiceMountHandler}, names, err

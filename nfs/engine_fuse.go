@@ -95,7 +95,8 @@ func (e *FUSEEngine) fusePathOf(ref NodeRef) (string, error) {
 }
 
 // OpenRead samples the epoch before the open (an open racing a remount
-// keeps the old one); a path now naming another inode than ref.Ino: ESTALE.
+// keeps the old one); a path now naming another inode than ref.Ino: ESTALE,
+// with that node's attributes (replacedNodeError).
 func (e *FUSEEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, EngineAttr, error) {
 	if err := e.live(ctx); err != nil {
 		return nil, EngineAttr{}, err
@@ -117,11 +118,12 @@ func (e *FUSEEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, Eng
 	}
 	h := &fuseReadHandle{f: f, epoch: epoch}
 	attr, err := h.Stat(ctx)
-	if err == nil && ref.Ino != 0 && attr.Ino != ref.Ino {
-		err = syscall.ESTALE
-	}
 	if err == nil {
+		// First: a folder that stands in for a missing mount replaces nothing.
 		err = pin.FUSEIdentityCheckDev(attr.Dev)
+	}
+	if err == nil && ref.Ino != 0 && attr.Ino != ref.Ino {
+		err = &replacedNodeError{attr: attr}
 	}
 	if err != nil {
 		_ = f.Close()

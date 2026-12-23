@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"slices"
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
@@ -32,20 +33,30 @@ func onCommit(ctx context.Context, w *response, userHandle Handler) error {
 	}
 	// The conn will drain the unread offset and count arguments.
 
-	fs, path, err := userHandle.FromHandle(handle)
-	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
-	}
-	if !billy.CapabilityCheck(fs, billy.WriteCapability) {
-		return &NFSStatusError{NFSStatusServerFault, os.ErrPermission}
-	}
-
-	// Durability barrier: fsync the spooled bytes for this path before we tell
-	// the client the commit succeeded.
-	if c, ok := fs.(Committer); ok {
-		if cErr := c.CommitFile(fs.Join(path...)); cErr != nil {
-			return &NFSStatusError{NFSStatusIO, cErr}
+	var fs billy.Filesystem
+	var path []string
+	if err := followRename(userHandle, handle, func(at billy.Filesystem, name []string) error {
+		fs, path = at, name
+		if !billy.CapabilityCheck(fs, billy.WriteCapability) {
+			return &NFSStatusError{NFSStatusServerFault, os.ErrPermission}
 		}
+		// Durability barrier: fsync the spooled bytes for this path before we
+		// tell the client the commit succeeded.
+		if c, ok := fs.(Committer); ok {
+			if cErr := c.CommitFile(fs.Join(path...)); cErr != nil {
+				return &NFSStatusError{NFSStatusIO, cErr}
+			}
+			// There is nothing to commit at a name the file has left: this
+			// client's own rename takes the buffered bytes along.
+			if _, now, err := userHandle.FromHandle(handle); err != nil {
+				return &NFSStatusError{NFSStatusStale, err} // as for the first look
+			} else if !slices.Equal(now, path) {
+				return &NFSStatusError{NFSStatusNoEnt, os.ErrNotExist}
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	writer := bytes.NewBuffer([]byte{})

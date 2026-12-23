@@ -31,6 +31,65 @@
   `quarantine` folder and answered every later write with an I/O error. The
   file never reached the server. Files that an earlier version set aside this
   way are complete in `quarantine`, up to the last write that was accepted.
+- Every way to ask for a file's attributes reports the same owner and link
+  count. For a file the Mac had not seen yet, one path reported the server's
+  user. macOS refuses a "._" companion whose owner differs from its file's,
+  so this may be related to #168.
+- Reading a file a teammate has just replaced gives the new file. With the
+  default settings such a read ended in "input/output error" until the Mac
+  had heard of the change.
+- A file that an application has open stays readable while a teammate renames or
+  moves it, or a folder above it. For a moment such a file was "stale" or did
+  not exist, also on the Mac that made the change.
+- An application that writes into an open file goes on when a teammate renames
+  the file or a folder above it. Such a write failed for a moment. It never goes
+  into a new file that the teammate saved under the old name, which could happen.
+- A file is no longer "not found" for the moment in which this Mac writes to it.
+- After a teammate's rename of a folder, a save this Mac was still making in it
+  could be read back as the former version once it was uploaded. It is not now.
+  An upload that ends while the old folder name is cleaned up stays listed.
+  The former version is listed in the renamed folder at once, also when the
+  upload ends at that moment.
+- A rename on this Mac no longer fails with "input/output error" because a
+  teammate's change of the same file arrived at the same moment.
+- A Mac that moves a folder in which one of its own saves still uploads no longer
+  answers with "input/output error" for that folder afterwards.
+- All names of a file with several hard links are listed. Of two names in
+  different folders the Mac showed only the last one it had read.
+- A file or folder renamed by a machine that sends no change messages (a
+  Linux mount, a render farm) no longer comes back under its old name after
+  a restart of the app.
+  When it moves a folder to another one, the files in it stay listed.
+- For about a second after a teammate's rename or delete the volume's mount
+  can still show the old name. The app no longer takes the mount's word for
+  it: it used to put the old name back, lose the new one, or give a new file
+  the size and date of the deleted one.
+- A Mac that saves all the time shows what teammates change. Its reads of a
+  shared folder lost to its own saves, for 45 seconds and more in the lab.
+- A folder that a teammate renames or moves keeps its contents on every other
+  Mac. The Mac used to take over the folder's new name alone: the files below
+  it stayed listed at the old path, so the renamed folder looked empty, or its
+  files had 0 bytes, until the next full read of the volume. Now all rows
+  below the folder move with it, in small steps, so a folder of 10,000 files
+  does not hold up other changes. Files this Mac is still uploading into the
+  old folder stay reachable there. A save that waits for its upload, or whose
+  upload failed, keeps its own name, size and open file, and the version it
+  replaces is listed under the new name. No empty folder stays under the old
+  name.
+- A Mac that lists a folder while a teammate's rename of it is still being
+  applied waits for it. It used to get no files, or a part of them. A clip that
+  is open in the folder plays on as soon as that clip has its new name. Saves
+  elsewhere do not wait for the folder.
+- "Rename the project aside, then save a new one": other Macs list both files.
+  The new one could be missing until the next change in its folder.
+- What one Mac writes can no longer end up in another Mac's file. Every Mac
+  numbered its new files 1, 2, 3 until they were uploaded, and sent that number
+  along when it renamed one. Another Mac with an open new file of the same
+  number then wrote on into the renamed file, without an error, and its own
+  file stayed empty. The numbers are random now, and a Mac does not take over
+  a number that one of its own files has. This also keeps an unfinished upload
+  of the last session in the Mac's listing: a file saved after a restart could
+  push it out.
 
 ## 0.5.2 — 2026-12-17 (build 42)
 

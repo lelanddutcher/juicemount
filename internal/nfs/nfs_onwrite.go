@@ -37,13 +37,6 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusInval, err}
 	}
 
-	fs, path, err := userHandle.FromHandle(req.Handle)
-	if err != nil {
-		return &NFSStatusError{NFSStatusStale, err}
-	}
-	if !billy.CapabilityCheck(fs, billy.WriteCapability) {
-		return &NFSStatusError{NFSStatusROFS, os.ErrPermission}
-	}
 	if len(req.Data) > math.MaxInt32 || req.Count > math.MaxInt32 {
 		return &NFSStatusError{NFSStatusFBig, os.ErrInvalid}
 	}
@@ -51,9 +44,29 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusInval, os.ErrInvalid}
 	}
 
+	var fs billy.Filesystem
+	var path []string
+	var writtenCount int
+	stability := unstable
+	if err := followRename(userHandle, req.Handle, func(at billy.Filesystem, name []string) (err error) {
+		fs, path = at, name
+		if !billy.CapabilityCheck(fs, billy.WriteCapability) {
+			return &NFSStatusError{NFSStatusROFS, os.ErrPermission}
+		}
+		writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req)
+		return err
+	}); err != nil {
+		return err
+	}
+
+	return writeReply(w, fs, path, writtenCount, stability)
+}
+
+// writeOnce writes the request's bytes to the file at fullPath, as durable as the
+// request asks.
+func writeOnce(w *response, fs billy.Filesystem, fullPath string, req *writeArgs) (int, writeStability, error) {
 	// Skip pre-op stat for performance — it adds a full stat() per WRITE RPC.
 	// WCC (weak cache consistency) data is optional per RFC 1813 §2.6.
-	fullPath := fs.Join(path...)
 
 	// now the actual op.
 	file, err := fs.OpenFile(fullPath, os.O_RDWR, 0644)
@@ -63,7 +76,7 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 		// wraps syscall.ENOSPC). That must surface as NFS3ERR_NOSPC,
 		// not EACCES. Everything else keeps the legacy Access mapping.
 		if errors.Is(err, syscall.ENOSPC) {
-			return &NFSStatusError{NFSStatusNoSPC, err}
+			return 0, unstable, &NFSStatusError{NFSStatusNoSPC, err}
 		}
 		// A trailing WRITE (classically a faststart moov seek-back at the very
 		// end of an export) can hit a just-finalized entry that is still
@@ -74,10 +87,10 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 		// the export at its final write ("connection interrupted").
 		if pin.IsSpoolBusy(err) {
 			recordJukebox(inflightOpName(w.req))
-			return &NFSStatusError{NFSStatusJukebox, err}
+			return 0, unstable, &NFSStatusError{NFSStatusJukebox, err}
 		}
 		Log.Errorf("write OpenFile failed: path=%s off=%d err=%v", fullPath, req.Offset, err)
-		return nfsStatusErrorFrom(err)
+		return 0, unstable, nfsStatusErrorFrom(err)
 	}
 	end := req.Count
 	if len(req.Data) < int(end) {
@@ -116,7 +129,7 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 				// OpenFile must Close — a dropped handle leaks the spool
 				// entry's refcount and the entry never finalizes/drains.
 				_ = file.Close()
-				return &NFSStatusError{NFSStatusIO, err}
+				return 0, unstable, &NFSStatusError{NFSStatusIO, err}
 			}
 		}
 		writtenCount, err = file.Write(req.Data[:end])
@@ -128,11 +141,11 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 		// write spool (nfs.ErrSpoolFull wraps syscall.ENOSPC) reaches
 		// the client as NFS3ERR_NOSPC — "disk full", actionable —
 		// rather than a generic I/O error. Unmatched errors still IO.
-		return nfsStatusErrorFrom(err)
+		return 0, unstable, nfsStatusErrorFrom(err)
 	}
 	if err := file.Close(); err != nil {
 		Log.Errorf("error closing: %v", err)
-		return writeRefusalStatus(err, NFSStatusIO)
+		return 0, unstable, writeRefusalStatus(err, NFSStatusIO)
 	}
 	if writtenCount > 0 {
 		// [JM6] Mark data-transfer activity so the keep-awake assertion
@@ -152,12 +165,15 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	if req.How != uint32(unstable) {
 		if c, ok := fs.(Committer); ok {
 			if cErr := c.CommitFile(fullPath); cErr != nil {
-				return writeRefusalStatus(cErr, NFSStatusIO)
+				return 0, unstable, writeRefusalStatus(cErr, NFSStatusIO)
 			}
 		}
 		stability = writeStability(req.How)
 	}
+	return writtenCount, stability, nil
+}
 
+func writeReply(w *response, fs billy.Filesystem, path []string, writtenCount int, stability writeStability) error {
 	// [JM5] Use pooled response buffer instead of allocating.
 	writer := getResponseBuffer()
 	if err := xdr.Write(writer, uint32(NFSStatusOk)); err != nil {

@@ -25,6 +25,7 @@ func (h *JuiceMountHandler) continuationFS(inode uint64, e *metadata.Entry) bill
 	if e == nil || e.IsDir || e.Inode != inode || e.Version.Revision <= 0 || e.Version.Incarnation == "" || e.Version.Path != e.Path {
 		return base
 	}
+	base.file = inode
 	spool := h.spool.Load()
 	if spool == nil {
 		return base
