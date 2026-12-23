@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -121,6 +122,35 @@ func TestSearchLimit(t *testing.T) {
 	}
 	if len(results) != 5 {
 		t.Fatalf("expected 5 results with limit, got %d", len(results))
+	}
+}
+
+// macOS writes "._clip.mov" next to clip.mov. Those files repeat the name, so
+// they filled half of the list and pushed real files out of the limit.
+func TestSearchLeavesOutAppleDoubleFiles(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Now().Truncate(time.Second)
+	for i := 0; i < 5; i++ {
+		name := fmt.Sprintf("clip_%d.mov", i)
+		s.Insert(MakeEntry("project/"+name, false, 1000, now, uint64(500+i)))
+		s.Insert(MakeEntry("project/._"+name, false, 4096, now, uint64(600+i)))
+	}
+	s.Insert(MakeEntry("project/_.clip_x.mov", false, 1000, now, 700))
+	s.RebuildFTS()
+
+	for _, scope := range []string{"", "project"} {
+		results, err := s.Search("clip", 6, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != 6 {
+			t.Fatalf("scope %q: got %d results, want the 6 real files", scope, len(results))
+		}
+		for _, r := range results {
+			if strings.HasPrefix(r.Entry.Name, "._") {
+				t.Errorf("scope %q: %s is in the results", scope, r.Entry.Path)
+			}
+		}
 	}
 }
 

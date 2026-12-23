@@ -683,6 +683,13 @@
           </p>
         </div>
 
+        <input id="trash-search" type="search" placeholder="Search deleted files by name" aria-label="Search deleted files by name" hidden>
+        <p id="trash-folder" hidden>
+          <span id="trash-folder-path"></span>
+          <button id="trash-folder-restore" type="button">Restore all of it</button>
+          <button id="trash-folder-back" type="button">Back to all</button>
+        </p>
+        <p id="trash-progress" class="hint" role="status" hidden></p>
         <div class="trash-list-wrap">
           <ul id="trash-list" class="trash-list">
             <li class="trash-empty-hint">Loading…</li>
@@ -700,17 +707,18 @@
              safety net — this modal is the operator-facing prompt. -->
         <div id="trash-empty-modal" class="trash-modal" hidden>
           <div class="trash-modal-inner" role="dialog" aria-labelledby="trash-modal-title">
-            <h3 id="trash-modal-title">Empty Trash</h3>
+            <h3 id="trash-modal-title">Delete for good</h3>
             <p>
               This permanently deletes <strong id="trash-modal-count">—</strong>
               items (<strong id="trash-modal-bytes">—</strong>) from JuiceFS.
               <strong>This cannot be undone.</strong>
             </p>
+            <p id="trash-modal-inside" class="hint" hidden></p>
             <p>To confirm, type <code>DELETE</code> below:</p>
             <input id="trash-modal-confirm" type="text" autocomplete="off" spellcheck="false">
             <div class="trash-modal-actions">
               <button id="trash-modal-cancel" type="button">Cancel</button>
-              <button id="trash-modal-go" type="button" class="danger" disabled>Empty Trash</button>
+              <button id="trash-modal-go" type="button" class="danger" disabled>Delete for good</button>
             </div>
             <p id="trash-modal-error" class="error" hidden></p>
           </div>
@@ -727,7 +735,7 @@
         <div class="dest-header">
           <h2>Destinations</h2>
           <p class="hint">
-            Saved remote-endpoint profiles for migrations and (soon)
+            Saved remote-endpoint profiles for migrations and
             scheduled backups. Credentials are encrypted at rest using
             an AES-256-GCM key derived from <code>JM_ADMIN_KEY</code>.
             Rotating that variable invalidates every saved destination
@@ -789,6 +797,12 @@
             Cron-scheduled syncs against your saved destination profiles.
             Each fire creates a normal job you can watch in the Migrations
             tab. Configure destinations first; schedules reference them by name.
+            To back up the volume, pick "Out of JuiceFS" and <code>/jfs</code>
+            (the whole volume) or a folder below it.
+            Nothing is ever deleted at a destination.
+          </p>
+          <p class="hint">
+            Only a backup of the whole volume (<code>/jfs</code>) also copies the newest metadata dump: the names, sizes and dates of all files in the volume.
           </p>
           <p id="backups-warning" class="error" hidden></p>
         </div>
@@ -808,13 +822,13 @@
               </label>
               <label class="field">
                 <span>Source path (absolute)</span>
-                <input id="backups-source" type="text" placeholder="/sources/Films" required>
+                <input id="backups-source" type="text" placeholder="/jfs" required>
               </label>
               <label class="field">
                 <span>Direction</span>
                 <select id="backups-direction">
-                  <option value="in">Into JuiceFS</option>
-                  <option value="out">Out of JuiceFS</option>
+                  <option value="out">Out of JuiceFS (back up /jfs)</option>
+                  <option value="in">From a host folder (/sources)</option>
                 </select>
               </label>
               <label class="field">
@@ -901,7 +915,8 @@
               <span class="maintenance-state" data-field="state">idle</span>
             </header>
             <p class="hint">
-              Reclaim unreferenced object-storage chunks. Dry-run reports
+              Reclaim unreferenced object-storage chunks older than 7 days
+              (a sleeping laptop may still need a newer one). Dry-run reports
               the bytes that would be reclaimed without modifying storage.
             </p>
             <div class="maintenance-controls">

@@ -326,3 +326,11 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Direct mode (`--jm-direct`).** Honors `--read-only` if explicitly set (otherwise read-write), keeps the real `getChunkConf`/`getVfsConf` cache and background-job settings (matching `cmd/mount.go`), calls `vfs.JMSetInodeInvalidator(nil)` so `1107` returns `JMRefreshKernelNone`, and serves `&jmDoorVFS{...}` (all 24 RPCs: `ReadBackend`, `ControlBackend`, `MetaBackend`, and `WriteBackend` when `!ReadOnly`) over the inherited private Unix socket with clean flush/session-close/object-shutdown on exit.
 - **Gates.** `cmd/jm_engine_door_test.go` (`TestJMDoorDirectEndToEnd`, run with `-race`).
 - **Version.** The build suffix moved to `-jm28`. The Manager still requires `-jm3` or later.
+
+## Patch 0043
+
+`patches/0043-sync-login-from-environment.patch` lets `juicefs sync` take the login of an SFTP or WebDAV address from its environment, and makes the WebDAV backend usable for large files.
+- **Login.** `jmSyncLogin` (`cmd/jm_sync_login.go`), called in `cmd/sync.go`, reads `JM_SYNC_PASSWORD` for `sftp://` and `JM_SYNC_USER` plus `JM_SYNC_PASSWORD` for `webdav://`. A password in the address wins, as upstream. Before, the only way to pass one was the address itself, which every local user can read in the process list.
+- **WebDAV.** `pkg/object/jm_webdav.go` replaces the login of the WebDAV library with plain HTTP Basic sent on every request: the library escaped the login twice and kept a copy of each body in memory for a possible second attempt. `pkg/object/jm_sized.go` gives `Put` the size, so that a file streams with a `Content-Length` and is not read into memory first. An upload has no limit on its total time; it ends after 30 minutes without progress (`jmPutStall`). Only the answers 200, 201 and 204 count as stored; a redirect does not. HTTP Digest is no longer offered for WebDAV.
+- **Gates.** `cmd/jm_sync_login_test.go` (`TestJMSyncLogin`) and `pkg/object/jm_webdav_test.go` (`TestJMWebDAV*`), run with `-race`; `test/backup-lab` against real servers.
+- **Version.** The build suffix moved to `-jm29`. The Manager needs it for SFTP and WebDAV destinations with a password, and still requires only `-jm3` for everything else.

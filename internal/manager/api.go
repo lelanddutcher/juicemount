@@ -97,6 +97,9 @@ type API struct {
 	// production value is always a *farmqueue.Client.
 	farmQ farmQueue
 
+	// volTrash is the trash of a Manager without a mount; nil with one.
+	volTrash *volumeTrash
+
 	// continuity is the experimental volume binder (continuity.go), nil
 	// unless JM_CONTINUITY=on. Set in Register before serving.
 	continuity *continuityService
@@ -302,7 +305,12 @@ func Register(outer *http.ServeMux, prefix string, cfg Config) *JobManager {
 	// a week of retention; /api/trash/config GET reads the current
 	// --trash-days value and PUT updates it via `juicefs config`.
 	// All endpoints are auth-wrapped like every other manager route.
+	if cfg.FUSEMount == "" && cfg.MetaURL != "" {
+		a.volTrash = newVolumeTrash(cfg.MetaURL, mgr.projectLeaser)
+	}
 	mux.HandleFunc(prefix+"/api/trash/list", a.auth(a.handleTrashList))
+	mux.HandleFunc(prefix+"/api/trash/op", a.auth(a.handleTrashOp))
+	mux.HandleFunc(prefix+"/api/trash/prepare", a.auth(a.handleTrashPrepare))
 	mux.HandleFunc(prefix+"/api/trash/restore", a.auth(a.handleTrashRestore))
 	mux.HandleFunc(prefix+"/api/trash/delete", a.auth(a.handleTrashDelete))
 	mux.HandleFunc(prefix+"/api/trash/empty", a.auth(a.handleTrashEmpty))
@@ -373,6 +381,7 @@ func Register(outer *http.ServeMux, prefix string, cfg Config) *JobManager {
 		return err
 	})
 	sched.Start(context.Background())
+	a.overview.backupWarnings = sched.warnings
 	mux.HandleFunc(prefix+"/api/schedules", a.auth(a.handleSchedules))
 	mux.HandleFunc(prefix+"/api/schedules/", a.auth(a.handleScheduleItem))
 
@@ -892,7 +901,7 @@ func (a *API) submitSavedDestination(w http.ResponseWriter, source, name string,
 		http.Error(w, "destination resolve: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	job, err := a.jobs.SubmitWithEnv(cleaned, destURI, opts, req.TotalBytes, dir, "", env)
+	job, err := a.jobs.SubmitWithEnv(cleaned, destURI, backupOptions(opts), req.TotalBytes, dir, "", env)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

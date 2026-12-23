@@ -212,7 +212,7 @@ Stating this up front saves everyone time:
 - **Not a review platform.** No browser viewer, comments, or approvals. Frame.io and friends own that lane and pair fine with this.
 - **Not AI media search.** Filename search uses the local index; content-aware search is on the roadmap.
 - **Not multi-OS.** macOS only today. The server side runs anywhere Docker does.
-- **Not a backup.** It's primary storage with a cache. Run real backups of the MinIO bucket and Redis. The Manager has backup-scheduling tooling, but the 3-2-1 discipline is yours.
+- **Not a backup.** It's primary storage with a cache. The Manager can copy your files to S3, B2, SFTP, WebDAV, a folder or a second JuiceFS volume on a schedule, and [server/RESTORE.md](server/RESTORE.md) tells you how to get them back, but the 3-2-1 discipline is yours.
 - **Not zero-ops.** A failed disk on your NAS is your failed disk. That's the deal that makes it free.
 
 ---

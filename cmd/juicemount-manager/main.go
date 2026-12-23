@@ -40,10 +40,18 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/manager"
 	"github.com/lelanddutcher/juicemount/internal/version"
+	"github.com/lelanddutcher/juicemount/internal/voltrash"
 	"tailscale.com/feature/buildfeatures"
 )
 
 func main() {
+	// The Manager starts itself again to change the trash (internal/voltrash).
+	if len(os.Args) == 2 && os.Args[1] == voltrash.HelperArg {
+		if err := voltrash.Serve(os.Stdin, os.Stdout); err != nil {
+			log.Fatalf("%s: %v", voltrash.HelperArg, err)
+		}
+		return
+	}
 	buildInfo := flag.Bool("build-info", false, "print release version and source commit, then exit")
 	addr := flag.String("listen", "0.0.0.0:8080", "HTTP listen address")
 	juicefsBin := flag.String("juicefs", "juicefs", "Path to juicefs binary (or just 'juicefs' for PATH lookup)")
@@ -115,6 +123,9 @@ func main() {
 		MountOwnerUID:            ownerUID,
 		MountOwnerGID:            ownerGID,
 		OverviewMetaURL:          *overviewMeta,
+	}
+	if err := manager.CheckStateFolder(cfg); err != nil {
+		log.Fatalf("juicemount-manager does not start: %v", err)
 	}
 	mgr := manager.Register(mux, "", cfg)
 

@@ -1,0 +1,48 @@
+name: restore-lab
+
+# The restore lab (test/restore-lab): lose the metadata, load a dump with old
+# caches in place, run garbage collection beside a stalled upload, and start
+# the Manager with an empty state folder, on the real compose stack. It fails
+# when any check is wrong.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'test/restore-lab/**'
+      - 'internal/respproxy/**'
+      - 'internal/manager/maintenance*.go'
+      - 'internal/manager/principals*.go'
+      - 'cmd/jm-respproxy/**'
+      - 'cmd/juicemount-manager/**'
+      - 'server/docker-compose.yml'
+      - 'server/redis.*'
+      - 'server/respproxy/**'
+      - 'server/juicemount-manager/Dockerfile'
+      - 'third_party/juicefs/cmd/gc.go'
+      - 'third_party/juicefs/cmd/load.go'
+      - 'third_party/juicefs/pkg/meta/**'
+      - '.github/workflows/restore-lab.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: restore-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Restore, garbage collection, empty state folder
+        run: |
+          set -o pipefail
+          test/restore-lab/lab.py | tee restore-lab.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: restore-lab-results
+          path: restore-lab.txt
+          if-no-files-found: warn

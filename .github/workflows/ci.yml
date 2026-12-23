@@ -112,7 +112,8 @@ jobs:
           go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/...
           # Patch 0038: the engine socket inside juicefs mount (reads, prefetch).
           # -vet=off: upstream cmd/debug.go fails go vet's printf check.
-          go test -count=1 -race -vet=off -run TestJMDoor ./cmd
+          # Patch 0043: the login of an sftp or webdav sync from the environment.
+          go test -count=1 -race -vet=off -run 'TestJMDoor|TestJMSyncLogin' ./cmd
           go test -count=1 -race -run TestNonDarwin ./pkg/fuse
       - name: Vendored juicefs Redis metadata tests
         working-directory: third_party/juicefs
@@ -146,6 +147,9 @@ jobs:
           # one per package, since packages run in parallel).
           JM_TEST_SMARTFOLDERS_META_REDIS: redis://127.0.0.1:6379/10
           JM_TEST_SMARTFOLDERS_JFS_REDIS: redis://127.0.0.1:6379/9
+          # The trash tests format throwaway volumes too (each DB is flushed).
+          JM_TEST_TRASH_REDIS: redis://127.0.0.1:6379/3
+          JM_TEST_TRASH_MANAGER_REDIS: redis://127.0.0.1:6379/2
           # The continuity binder formats throwaway volumes too (flushed).
           JM_TEST_CONTINUITY_REDIS: redis://127.0.0.1:6379/11
           JM_TEST_METADATA_REDIS: redis://127.0.0.1:6379/14
@@ -349,6 +353,9 @@ jobs:
             app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
           "$scratch/serving-agent-decision-probe"
           JM_PRIVATE_NETWORK_BUILD_CACHE="$scratch/preflight" python3 app/JuiceMount/Tests/private_network_preflight_probe.py
+          swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
+            app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift
+          "$scratch/search-navigation-probe"
           export P96_PRIVATE_TMPDIR="$scratch"
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py
