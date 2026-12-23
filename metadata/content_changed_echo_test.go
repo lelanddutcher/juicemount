@@ -6,8 +6,8 @@ import (
 )
 
 // The peer-edit refresh (nfs content_refresh.go) must not run for this
-// client's own drains: juicemount:metadata echoes every write back with no
-// origin field. The content-changed hook uses the attr push's echo test (a
+// client's own drains: juicemount:metadata echoes every write back, and an
+// event need not name its sender. The content-changed hook uses the attr push's echo test (a
 // pending local write, or a row that already holds the event's attributes).
 func TestContentChangedSkipsOwnEchoes(t *testing.T) {
 	mtime := time.Unix(1700000000, 0)

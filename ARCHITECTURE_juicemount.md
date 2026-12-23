@@ -749,9 +749,15 @@ Event format (JSON):
   "mtime": 1711300000,
   "inode": 67890,
   "is_dir": false,
-  "old_path": "old/path"
+  "old_path": "old/path",
+  "origin": "random id of the client that made the change"
 }
 ```
+
+A client also receives its own events. It does not apply them: the operation
+changed the mirror before it published, and a late echo would undo a newer
+save (`applyOwnEcho`). An event without `origin` comes from an older version
+and counts as another client's.
 
 The `subscribeLoop` runs continuously, reconnecting with 2-second delay on
 connection loss. Each received event is applied via `applyEvent()`:
