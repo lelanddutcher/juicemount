@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,39 +32,83 @@ func hasCode(s SafetySection, code string) bool {
 	return false
 }
 
-func TestMetaBackupFromKeys(t *testing.T) {
+func dumps(sized ...any) []bucketObject {
+	var out []bucketObject
+	for i := 0; i < len(sized); i += 2 {
+		out = append(out, bucketObject{Key: "zpool/meta/" + sized[i].(string), Size: int64(sized[i+1].(int)), ETag: "e"})
+	}
+	return out
+}
+
+func TestJudgeMetaDumps(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	const at06, at09 = "dump-2026-12-16-060000.json.gz", "dump-2026-12-16-090000.json.gz"
+	const mb = 1 << 20
+	good := map[string]dumpFacts{}
+	bad := func(names ...string) map[string]dumpFacts {
+		m := map[string]dumpFacts{}
+		for _, n := range names {
+			m[n] = dumpFacts{Problem: dumpCut}
+		}
+		return m
+	}
 	cases := []struct {
 		name   string
-		keys   []string
+		objs   []bucketObject
+		known  map[string]dumpFacts // a name not in it is usable
 		status string
 		age    time.Duration
 		count  int
+		codes  string
+		says   string
 	}{
-		{"none", nil, metaBackupNone, 0, 0},
-		{"ignores other keys", []string{"zpool/meta/readme", "zpool/meta/dump-bad.json.gz", "zpool/meta/dump-2026-12-16-110000.json.tmp"}, metaBackupNone, 0, 0},
-		{"fresh newest wins", []string{"zpool/meta/dump-2026-12-16-060000.json.gz", "zpool/meta/dump-2026-12-16-090000.json.gz", "zpool/meta/dump-2026-12-01-000000.json.gz"}, metaBackupOK, 3 * time.Hour, 3},
-		{"stale over 24 h", []string{"zpool/meta/dump-2026-12-14-120000.json.gz"}, metaBackupStale, 48 * time.Hour, 1},
-		{"exactly 24 h is ok", []string{"zpool/meta/dump-2026-12-15-120000.json.gz"}, metaBackupOK, 24 * time.Hour, 1},
+		{"none", nil, good, metaBackupNone, 0, 0, "", ""},
+		{"ignores other keys", dumps("readme", 1, "dump-bad.json.gz", 1, "dump-2026-12-16-110000.json.tmp", 1), good, metaBackupNone, 0, 0, "", ""},
+		{"fresh newest wins", dumps(at06, 9, at09, 9, "dump-2026-12-01-000000.json.gz", 9), good, metaBackupOK, 3 * time.Hour, 3, "", ""},
+		{"stale over 24 h", dumps("dump-2026-12-14-120000.json.gz", 9), good, metaBackupStale, 48 * time.Hour, 1, "", ""},
+		{"exactly 24 h is ok", dumps("dump-2026-12-15-120000.json.gz", 9), good, metaBackupOK, 24 * time.Hour, 1, "", ""},
+		{"only one, from the future", dumps("dump-2099-01-01-000000.json.gz", 9), good, metaBackupNone, 0, 0, "meta_backup_future", "Do not restore from it"},
+		{"future beside a good one", dumps(at09, 9, "dump-2099-01-01-000000.json.gz", 9), good, metaBackupSuspect, 3 * time.Hour, 1, "meta_backup_future", "dump-2099-01-01-000000.json.gz"},
+		{"a clock 30 min behind is no future", dumps("dump-2026-12-16-123000.json.gz", 9), good, metaBackupOK, 0, 1, "", ""},
+		{"newest cut, older good", dumps(at06, 9, at09, 9), bad(at09), metaBackupBad, 3 * time.Hour, 2, "meta_backup_bad", "The newest one that can be used is " + at06},
+		{"both cut", dumps(at06, 9, at09, 9), bad(at06, at09), metaBackupBad, 3 * time.Hour, 2, "meta_backup_bad", "The 1 before it cannot be used either"},
+		{"the only one is cut", dumps(at09, 9), bad(at09), metaBackupBad, 3 * time.Hour, 1, "meta_backup_bad", "There is no older one"},
+		{"much smaller", dumps(at06, 80*mb, at09, 3*mb), good, metaBackupSuspect, 3 * time.Hour, 2, "meta_backup_small", "3.0 MB, before: 80.0 MB"},
+		{"still smaller than two days ago", dumps("dump-2026-12-14-100000.json.gz", 80*mb, at06, 3*mb, at09, 3*mb), good, metaBackupSuspect, 3 * time.Hour, 3, "meta_backup_small", ""},
+		{"smaller since a week", dumps("dump-2026-12-09-100000.json.gz", 80*mb, at06, 3*mb, at09, 3*mb), good, metaBackupOK, 3 * time.Hour, 3, "", ""},
+		{"a bit smaller", dumps(at06, 80*mb, at09, 41*mb), good, metaBackupOK, 3 * time.Hour, 2, "", ""},
+		{"small volumes jump", dumps(at06, 9000, at09, 900), good, metaBackupOK, 3 * time.Hour, 2, "", ""},
 	}
 	for _, c := range cases {
-		got := metaBackupFromKeys(c.keys, now)
-		if got.Status != c.status || got.Count != c.count || time.Duration(got.AgeSeconds)*time.Second != c.age {
-			t.Errorf("%s: got %+v; want status %s age %v count %d", c.name, got, c.status, c.age, c.count)
+		got, need := judgeMetaDumps(c.objs, now, func(o bucketObject) (dumpFacts, bool) {
+			return c.known[strings.TrimPrefix(o.Key, "zpool/meta/")], true
+		})
+		var codes, text []string
+		for _, n := range got.notes {
+			codes, text = append(codes, n.Code), append(text, n.Message)
 		}
+		if got.Status != c.status || got.Count != c.count || time.Duration(got.AgeSeconds)*time.Second != c.age ||
+			strings.Join(codes, ",") != c.codes || !strings.Contains(strings.Join(text, "\n"), c.says) || need != nil {
+			t.Errorf("%s: got %+v need %v; want status %s age %v count %d codes %q saying %q", c.name, got, need, c.status, c.age, c.count, c.codes, c.says)
+		}
+	}
+	// Nothing read yet: the newest is asked for and never shown as ok.
+	got, need := judgeMetaDumps(dumps(at06, 9, at09, 9), now, func(bucketObject) (dumpFacts, bool) { return dumpFacts{}, false })
+	if got.Status != metaBackupChecking || need == nil || !strings.HasSuffix(need.Key, at09) {
+		t.Errorf("unread dump: %+v, need %v", got, need)
 	}
 }
 
 func TestBuildSafetyWarnings(t *testing.T) {
 	ok := MetaBackupSection{Status: metaBackupOK, AgeSeconds: 3600, Count: 2}
 	// Healthy: no warnings, and the slice is non-nil so JSON is [] not null.
-	s := buildSafety(VolumeStatusSection{TrashDays: intp(7)}, ok, "enforce", "cfg", "")
+	s := buildSafety(VolumeStatusSection{TrashDays: intp(7)}, ok, blockVersionsOn, "enforce", "cfg", "")
 	if len(s.Warnings) != 0 || s.Warnings == nil {
 		t.Fatalf("healthy volume produced warnings: %+v", s.Warnings)
 	}
 
-	s = buildSafety(VolumeStatusSection{TrashDays: intp(0)}, MetaBackupSection{Status: metaBackupNone}, "passthrough", "cfg", "state.json is damaged")
-	for _, want := range []string{"state_corrupt", "meta_backup_none", "trash_off", "proxy_passthrough"} {
+	s = buildSafety(VolumeStatusSection{TrashDays: intp(0)}, MetaBackupSection{Status: metaBackupNone}, blockVersionsOff, "passthrough", "cfg", "state.json is damaged")
+	for _, want := range []string{"state_corrupt", "meta_backup_none", "block_versions_off", "trash_off", "proxy_passthrough"} {
 		if !hasCode(s, want) {
 			t.Errorf("missing warning %s in %v", want, warnCodes(s))
 		}
@@ -72,7 +117,7 @@ func TestBuildSafetyWarnings(t *testing.T) {
 		t.Errorf("state_corrupt should be critical first, got %+v", s.Warnings[0])
 	}
 
-	s = buildSafety(VolumeStatusSection{}, MetaBackupSection{Status: metaBackupStale, AgeSeconds: 30 * 3600}, "", "proxy-start", "")
+	s = buildSafety(VolumeStatusSection{}, MetaBackupSection{Status: metaBackupStale, AgeSeconds: 30 * 3600}, blockVersionsUnknown, "", "proxy-start", "")
 	if !hasCode(s, "meta_backup_stale") || !hasCode(s, "proxy_mode_unset") || hasCode(s, "trash_off") {
 		t.Errorf("stale / unset mode / unknown trash: %v", warnCodes(s))
 	}
@@ -80,8 +125,18 @@ func TestBuildSafetyWarnings(t *testing.T) {
 		t.Errorf("stale message should say the age: %q", s.Warnings[0].Message)
 	}
 
+	// A whole dump of another volume with the same name.
+	mine := ok
+	mine.volumeUUID = "aaaa"
+	if s := buildSafety(VolumeStatusSection{uuid: "aaaa"}, mine, blockVersionsOn, "enforce", "cfg", ""); s.MetaBackup.Status != metaBackupOK || len(s.Warnings) != 0 {
+		t.Errorf("own dump: %+v", s)
+	}
+	if s := buildSafety(VolumeStatusSection{uuid: "bbbb"}, mine, blockVersionsOn, "enforce", "cfg", ""); s.MetaBackup.Status != metaBackupBad || !hasCode(s, "meta_backup_bad") {
+		t.Errorf("dump of another volume: %+v", s)
+	}
+
 	// Unknown trash days is not "trash off".
-	s = buildSafety(VolumeStatusSection{}, ok, "observe", "cfg", "")
+	s = buildSafety(VolumeStatusSection{}, ok, blockVersionsOn, "observe", "cfg", "")
 	if len(s.Warnings) != 0 {
 		t.Errorf("unknown trash / observe mode warned: %v", warnCodes(s))
 	}
@@ -148,10 +203,10 @@ func TestMetaBackupProbeUnconfiguredAndCached(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := now
 	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := dumpServer(func(w http.ResponseWriter) {
 		calls++
-		fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>zpool/meta/dump-2026-12-16-100000.json.gz</Key></Contents></ListBucketResult>`)
-	}))
+		fmt.Fprint(w, oneDumpListing)
+	})
 	defer srv.Close()
 	probe := metaBackupProbe(srv.URL+"/zpool", "zpool", "ak", "sk", func() time.Time { return clock })
 	first := probe(context.Background())
@@ -204,6 +259,17 @@ func TestCollectOverviewSafety(t *testing.T) {
 	if bare.Safety.MetaBackup.Status != metaBackupUnknown || hasCode(bare.Safety, "meta_backup_none") {
 		t.Errorf("bare: %+v", bare.Safety)
 	}
+}
+
+// dumpServer answers a listing with listing() and any object with testDump.
+func dumpServer(listing func(w http.ResponseWriter)) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/meta/dump-") {
+			w.Write(testDump)
+			return
+		}
+		listing(w)
+	}))
 }
 
 // The newest dump is on the LAST page (keys come oldest first). A listing the
@@ -260,17 +326,17 @@ func TestListBucketKeysOversizedPage(t *testing.T) {
 	}
 }
 
-const oneDumpListing = `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>zpool/meta/dump-2026-12-16-100000.json.gz</Key></Contents></ListBucketResult>`
+var oneDumpListing = fmt.Sprintf(`<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>zpool/meta/dump-2026-12-16-100000.json.gz</Key><Size>%d</Size></Contents></ListBucketResult>`, len(testDump))
 
 // Concurrent Overview polls share one request.
 func TestMetaBackupProbeSharesOneRequest(t *testing.T) {
 	var calls int32
 	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := dumpServer(func(w http.ResponseWriter) {
 		atomic.AddInt32(&calls, 1)
 		<-release
 		fmt.Fprint(w, oneDumpListing)
-	}))
+	})
 	defer srv.Close()
 	clock := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	probe := metaBackupProbe(srv.URL+"/zpool", "zpool", "ak", "sk", func() time.Time { return clock })
@@ -301,10 +367,10 @@ func TestMetaBackupProbeSharesOneRequest(t *testing.T) {
 // listing carries on for the others and fills the cache.
 func TestMetaBackupProbeCallerCancelReturnsPromptly(t *testing.T) {
 	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := dumpServer(func(w http.ResponseWriter) {
 		<-release
 		fmt.Fprint(w, oneDumpListing)
-	}))
+	})
 	defer srv.Close()
 	defer func() {
 		select {
@@ -376,9 +442,9 @@ func TestMetaBackupProbeNegativeCache(t *testing.T) {
 // A dump dated after this clock (a clock that stepped back) never shows a
 // negative age, on the first answer or from the cache.
 func TestMetaBackupProbeCacheHitClampsNegativeAge(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>zpool/meta/dump-2026-12-16-130000.json.gz</Key></Contents></ListBucketResult>`)
-	}))
+	srv := dumpServer(func(w http.ResponseWriter) {
+		fmt.Fprint(w, strings.Replace(oneDumpListing, "100000", "130000", 1))
+	})
 	defer srv.Close()
 	clock := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	probe := metaBackupProbe(srv.URL+"/zpool", "zpool", "ak", "sk", func() time.Time { return clock })
@@ -387,5 +453,25 @@ func TestMetaBackupProbeCacheHitClampsNegativeAge(t *testing.T) {
 		if got.Status != metaBackupOK || got.AgeSeconds != 0 {
 			t.Fatalf("call %d: %+v, want ok with age 0", i, got)
 		}
+	}
+}
+
+// The page must show each state of the backup in words, never as a plain age.
+func TestSafetyCardShowsEveryState(t *testing.T) {
+	js, err := os.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{metaBackupStale, metaBackupChecking, metaBackupSuspect, metaBackupBad} {
+		if !strings.Contains(string(js), status+": '") {
+			t.Errorf("app.js has no words for the state %q", status)
+		}
+	}
+	html, err := os.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(js), "setField(card, 'block_versions'") || !strings.Contains(string(html), `data-field="block_versions"`) {
+		t.Error("the page does not show whether old versions of blocks are kept")
 	}
 }

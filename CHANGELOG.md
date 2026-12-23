@@ -4,6 +4,22 @@
 
 ### Server
 
+- **Client keys can no longer write to the backup folder.** The storage keys of
+  Macs, the farm and WebDAV can write file blocks and nothing else. Only the server
+  writes the metadata dumps. Keys that Macs already have get the new limit with
+  `juicemount-setup.sh --upgrade`; no Mac needs a new key.
+- **Data safety reads the newest metadata backup** and says whether you can use it:
+  empty, cut off, damaged, no dump, from another volume, much smaller than the ones
+  before it, or dated in the future. Before, it looked only at the date in the
+  file's name.
+- **An overwritten block can be brought back.** `juicemount-manager blocks check`
+  lists the stored blocks whose content was replaced, and `blocks restore` puts the
+  first content back (`server/RESTORE.md`, "Bring back overwritten blocks"). This needs old versions of
+  blocks, which a new install keeps for 8 days. **`juicemount-setup.sh --upgrade` now
+  turns this on for existing installs.** It needs more disk: as much as you
+  delete in 8 days, and the space of deleted files comes back 8 days later. It stays
+  off if `.env` says `JM_OBJ_VERSIONING=off` or if less than 15 % of the disk is
+  free. Overview warns while it is off.
 - Link becomes ready on a NAS that cannot reach GitHub. Headscale asked GitHub
   for a newer version with nearly every command. Where a firewall drops such
   traffic, each command took 30 s, the Manager stopped waiting after 10 s, and

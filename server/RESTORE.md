@@ -38,11 +38,38 @@ number would silently stop backing up. An interval above 1 hour is never
 skipped. Do not set `--backup-meta` back to `1h` or `3600`.
 
 **How to see that it works.** The Manager's **Overview → Data safety** card
-shows the age of the newest dump. It warns when there is none, or when the
-newest is older than 24 hours. The Manager lists the `meta/` folder of the
-bucket with its own object key, so the card needs `JM_MINIO_URL`,
-`JM_VOL_NAME` and `JM_OBJ_GC_ACCESS_KEY`/`JM_OBJ_GC_SECRET_KEY`, all of which
-the compose file sets.
+shows the age of the newest dump and whether you can use it. The Manager reads
+each new dump once, from its first byte to its last (about one minute for each
+GB, in the background; the card says "being checked" meanwhile). It lists the
+`meta/` folder of the bucket and reads from it with its own object key, so the
+card needs `JM_MINIO_URL`, `JM_VOL_NAME` and
+`JM_OBJ_GC_ACCESS_KEY`/`JM_OBJ_GC_SECRET_KEY`, all of which the compose file
+sets.
+
+**Who can write there.** Only the server's own mount, with the `jm-gc` key. The
+keys of Macs, the farm and WebDAV can write blocks (`<volume>/chunks/`) and
+nothing else (`server/minio/jm-client-policy.json`). They can read the dumps.
+
+### Check the backups
+
+What the card says, and what to do:
+
+| The card says | What it means | What to do |
+|---|---|---|
+| **No metadata backup found** | The folder has no dump. | A new install writes its first one within the first hour. Later: read the log of the `juicefs` service. |
+| **... old (older than 24 hours)** | The server stopped writing dumps. | Read the log of the `juicefs` service for `backup metadata`. If it has no such line, somebody mounted the volume by hand with plain `juicefs mount`. That mount starts a backup job of its own, takes the server's turn, and may not write the dump. Mount it again with `--no-bgjob --backup-meta 0`. (The app, the farm and WebDAV do this.) |
+| **... cannot be used: ...** | The newest file is empty, cut off, damaged, no dump at all, or from another volume. The card names the newest dump that can be used. | Use that one for a restore. Is the disk full? Then free some space. The server writes a new dump within 6 hours. |
+| **... much smaller than the ones before it** | The newest dump is whole, but has less than half the size of the largest one of the last two days. | Right after you deleted many files, this is normal. If you did not, files are missing from the volume. Copy the older dumps off the server now (step 2 below): the server thins them out after 2 days. |
+| **... a date in the future** | A file's name has a date that has not come yet. | The server's clock was wrong, or something else wrote the file. Do not restore from it. Remove it (below). |
+
+To remove one file from the folder (the file's old version stays for 8 days if
+versions are on):
+
+```bash
+docker compose exec minio bash -c 'export MC_CONFIG_DIR="$(mktemp -d)"
+  mc alias set m http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+  mc rm m/zpool/zpool/meta/dump-<name>.json.gz'
+```
 
 **What a dump does not hold.** A dump holds the JuiceFS metadata only. It does
 not hold the proxy's own Redis keys: `jmlease:*` (the lease mode and the open
@@ -111,7 +138,7 @@ mkdir -p ~/jm-restore/meta && chmod 700 ~/jm-restore
   MINIO_ACCESS_KEY="${JM_OBJ_CLIENT_ACCESS_KEY:-jm-client}" MINIO_SECRET_KEY="$JM_OBJ_CLIENT_SECRET_KEY" \
   juicefs sync --include 'dump-*' --exclude '*' \
   minio://<minio host>:30151/zpool/zpool/meta/ ~/jm-restore/meta/ )
-ls -l ~/jm-restore/meta/          # names sort by time; take the last
+ls -l ~/jm-restore/meta/          # names sort by time: take the last one that is not dated in the future
 gzip -t ~/jm-restore/meta/dump-<newest>.json.gz && echo ok
 ```
 
@@ -236,6 +263,68 @@ Open the Manager and check:
 
 Everything written after the newest dump is lost from the listing. With a
 6-hour interval that is up to 6 hours of work.
+
+## Bring back overwritten blocks
+
+A file is stored as blocks. A block is written once and never changed: a changed
+file gets new blocks. If a broken or stolen computer with a storage key writes
+other data over a block, the file that uses it reads wrong. When the storage
+keeps old versions (Overview → Data safety → **Old versions of blocks: kept**),
+the right data is still there **for 8 days**.
+
+**1. Stop what can make it worse.** Revoke the computer in the Manager
+(**Principals**). In **Maintenance**, set **Compact** to Off until you are done:
+it copies the content of blocks, also a wrong one, into new blocks, and those
+cannot be brought back.
+
+**2. Look.** This changes nothing. It reads the list of all blocks, which can take
+a while on a large volume:
+
+```bash
+docker compose exec juicemount-manager juicemount-manager blocks check
+```
+
+Each line is one block whose content is not the first one: its name, when it
+was first written, and when it was written over. The last line counts them.
+
+These cases are normal, or need another choice:
+
+- **Sent twice with the same content.** A computer that lost the connection sends the
+  block again. The command counts these and does not list them.
+- **An encrypted volume** (`juicefs format --encrypt-rsa-key`). The same block sent again
+  looks different each time. The list then has honest repeats too. Both contents are
+  right, so step 3 does no harm.
+- **A volume that was once restored from a dump with JuiceMount 0.5.2 or older.** New files
+  could get the numbers of lost files. Then the *newest* content is the right one. Do not
+  restore blocks that were written over between that restore and the update.
+
+**3. Bring them back.** Without `--apply` the command only shows what it would do:
+
+```bash
+docker compose exec juicemount-manager juicemount-manager blocks restore
+docker compose exec juicemount-manager juicemount-manager blocks restore --apply
+```
+
+It puts the first content back. If you know when the damage began, you can ask
+for the content of that moment instead: `--before 2026-12-23T14:00:00Z`. To take
+only some blocks, add their names from the list. Nothing is lost: the wrong
+content becomes an old version, so you can undo a wrong choice for 8 days.
+
+**4. Empty the caches.** They can hold the wrong data:
+
+```bash
+docker compose stop juicefs juicefarm
+find "$DATA/cache" -mindepth 1 -delete     # DATA = your data folder
+docker compose up -d
+```
+
+On **each Mac**: quit JuiceMount, open it again, and click **Clear Cache** in the menu.
+
+**5. Check.** `blocks check` must end with `0 overwritten`. Open the files that were wrong.
+Then set **Compact** back to what it was.
+
+`test/client-keys-lab` runs these steps on 100 blocks and compares the SHA-256 of
+every file.
 
 ## Get files back from a backup
 
