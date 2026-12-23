@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -217,15 +218,49 @@ func settleEarlierNFS(ctx context.Context, path string) bool {
 	}
 	retired, err := retireOrphanNFS(ctx, path)
 	if err != nil {
-		jmlog.Warn("orphan NFS operation not retired by the unmount helper", "mount_point", path, "error", err.Error())
+		noteSettleError("orphan NFS operation not retired by the unmount helper", path, err)
 	} else if retired {
 		jmlog.Info("orphan NFS operation retired by the unmount helper", "mount_point", path)
 		return true
 	}
 	if retired, err = retireGoneNFS(ctx, path); err != nil {
-		jmlog.Warn("earlier NFS operation not settled", "mount_point", path, "error", err.Error())
+		noteSettleError("earlier NFS operation not settled", path, err)
 	}
 	return retired
+}
+
+// lastSettleErrors keeps the last reason of each kind. A repeated one is not
+// logged again.
+var lastSettleErrors struct {
+	sync.Mutex
+	byKind map[string]string
+	last   string
+}
+
+func noteSettleError(kind, path string, err error) {
+	l := &lastSettleErrors
+	l.Lock()
+	defer l.Unlock()
+	if l.byKind[kind] == err.Error() {
+		return
+	}
+	if l.byKind == nil {
+		l.byKind = map[string]string{}
+	}
+	l.byKind[kind], l.last = err.Error(), kind+": "+err.Error()
+	jmlog.Warn(kind, "mount_point", path, "error", err.Error())
+}
+
+func settleReason() string {
+	lastSettleErrors.Lock()
+	defer lastSettleErrors.Unlock()
+	return lastSettleErrors.last
+}
+
+func clearSettleReason() {
+	lastSettleErrors.Lock()
+	defer lastSettleErrors.Unlock()
+	lastSettleErrors.byKind, lastSettleErrors.last = nil, ""
 }
 
 // goneNFSPause lies between the two lists of mounts.
@@ -266,6 +301,9 @@ func retireGoneNFSRecord(ctx context.Context, mountPoint string) (bool, error) {
 	jmlog.Info("an earlier mount of the volume is gone; its record is closed", "mount_point", mountPoint, "operation", rec.OperationID)
 	return true, nil
 }
+
+// helperStateRegistered: the helper holds a receipt and does nothing with it.
+const helperStateRegistered = "REGISTERED"
 
 // orphanNFSRetireWait bounds one orphan retirement. It is below the
 // daemon's per-request cap; a busy volume returns pending and is retried.
@@ -331,7 +369,11 @@ func retireOrphanNFSRecord(ctx context.Context, h serviceUnmountHelper, rec *mou
 	switch {
 	case err == nil:
 		defer lease.Close()
-		if !res.Reclaimed {
+		// Without a pending timer the helper may already work on its own
+		// ordinary unmount, which a dead server can block for ever. Only this
+		// service serves the volume (it holds the control socket), so nobody
+		// else can have asked: join that work with the proof below.
+		if state := res.Outcome.State; !res.Reclaimed && (state == "" || state == helperStateRegistered) {
 			return false, errors.New("helper receipt is still held by a live owner")
 		}
 		// The NFS engine lived in the owner process. Reclaimed=true means the

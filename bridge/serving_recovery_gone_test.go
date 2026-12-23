@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ type lostHelper struct {
 	dir      string
 	starts   int
 	helper   int // calls
+	answers  int // the call from which on the helper unmounts and proves it; 0: never
 
 	mu       sync.Mutex
 	snapshot mounttable.Snapshot
@@ -107,6 +109,14 @@ func newLostHelper(t *testing.T) *lostHelper {
 	})
 	retireOrphanNFS = func(context.Context, string) (bool, error) {
 		l.helper++
+		if l.answers != 0 && l.helper >= l.answers {
+			l.mu.Lock()
+			l.snapshot.Entries = []mounttable.MountEntry{}
+			l.mu.Unlock()
+			r := l.journal()
+			return true, creator.RetireWithHelperProof(context.Background(), *r,
+				mountbroker.HelperRetirement{OpID: mountbroker.HelperOpID(*r), State: mountbroker.HelperRetiredState}, func() error { return nil })
+		}
 		return false, errors.New("unmountd client: daemon failed the client's code-signing requirement")
 	}
 	observePriorServingNFS = func(ctx context.Context, r servingDesiredRecord) (bool, error) {
@@ -117,6 +127,8 @@ func newLostHelper(t *testing.T) *lostHelper {
 	observeOwnedNFS = l.observe
 	newNFSMountCreator = func() (mountbroker.Creator, error) { return creator, nil }
 	noMountCommand = func() error { return nil }
+	clearSettleReason()
+	t.Cleanup(clearSettleReason)
 	return l
 }
 
@@ -134,10 +146,21 @@ func TestRecoveryWithoutTheHelper(t *testing.T) {
 			if l.starts != 1 || recoveryStatus() != "resumed" || l.journal().State != mountbroker.Retired || l.lists < unmounts {
 				t.Fatalf("starts=%d status=%s journal=%s lists=%d", l.starts, recoveryStatus(), l.journal().State, l.lists)
 			}
-			if unmounts > 1 && l.helper < 2 {
-				t.Fatalf("the helper was asked %d times: a helper that restarts must be asked again", l.helper)
-			}
 		})
+	}
+}
+
+// One refusal of the helper does not decide: the next attempt, a second later,
+// asks again. The mount never goes away by itself here.
+func TestRecoveryAsksTheHelperAgain(t *testing.T) {
+	l := newLostHelper(t)
+	recoveryPacing(t, time.Minute, time.Millisecond)
+	l.answers = 3
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resumeConfirmedServingOnce(ctx)
+	if l.starts != 1 || l.helper != 3 || recoveryStatus() != "resumed" {
+		t.Fatalf("starts=%d helper=%d status=%s", l.starts, l.helper, recoveryStatus())
 	}
 }
 
@@ -158,7 +181,7 @@ func TestRecoveryHoldsWhileTheMountMayExist(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			defer cancel()
 			resumeConfirmedServingOnce(ctx)
-			if l.starts != 0 || recoveryStatus() != recoveryHeldByNFS || l.journal().State != mountbroker.Observed || l.lists < 5 {
+			if l.starts != 0 || !strings.HasPrefix(recoveryStatus(), recoveryHeldByNFS+": ") || l.journal().State != mountbroker.Observed || l.lists < 5 {
 				t.Fatalf("starts=%d status=%s journal=%s lists=%d", l.starts, recoveryStatus(), l.journal().State, l.lists)
 			}
 		})

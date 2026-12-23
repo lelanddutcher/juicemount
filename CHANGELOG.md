@@ -22,11 +22,12 @@
   Before, both ran at once, and the old one could write older bytes over a save
   that the new one had confirmed.
 - **After a crash of the background service the volume comes back without a
-  restart of the Mac.** When the eject helper did not answer the new service, the
-  service waited for one minute and then never looked again, also when the old
-  mount was long gone. It now closes the record of a mount that is gone and goes
-  on looking for as long as it runs. A crash in the middle of mounting still
-  needs a restart of the Mac.
+  restart of the Mac.** The new service asked the eject helper once, hid a
+  refusal, waited for one minute and then never looked again, also when the old
+  mount was long gone. It now asks at every try, closes the record of a mount
+  that is gone, and goes on for as long as it runs. The log and the service's
+  status name the reason. A crash in the middle of mounting still needs a restart
+  of the Mac.
 - The eject helper starts again by itself after the app was replaced on the disk,
   also by a copy of the same build. Before, macOS could refuse the helper that
   still ran from the deleted copy.

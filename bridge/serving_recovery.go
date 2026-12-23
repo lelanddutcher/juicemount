@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
 )
 
@@ -20,7 +21,13 @@ var startRecoveryEngine = startServingRecoverySerialized
 
 func recoveryStatus() string {
 	if value := servingRecoveryStatus.Load(); value != nil {
-		return value.(string)
+		status := value.(string)
+		// The log file opens with the volume, so a volume that never comes back
+		// has no other place for the reason.
+		if reason := settleReason(); reason != "" && strings.HasPrefix(status, "held-") {
+			status += ": " + reason
+		}
+		return status
 	}
 	return "not-observed"
 }
@@ -157,6 +164,7 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 		// its retirement, so the wait below can observe a retired journal.
 		// Unknown or unproven outcomes change nothing.
 		if retired, rerr := retireOrphanNFS(ctx, desired.Config.MountPoint); rerr != nil {
+			noteSettleError("orphan NFS operation not retired by the unmount helper", desired.Config.MountPoint, rerr)
 			setRecoveryStatus("orphan-nfs-helper-unresolved")
 		} else if retired {
 			setRecoveryStatus("orphan-nfs-retired-by-helper")
@@ -189,13 +197,6 @@ func resumeWhenPriorEnds(ctx context.Context, desired servingDesiredRecord) {
 		if time.Since(started) >= recoveryWindow {
 			pause = recoverySlow
 			setRecoveryStatus(held)
-			// The helper may answer by now, for example after macOS has started
-			// it again from the replaced app.
-			if held == recoveryHeldByNFS {
-				if retired, _ := retireOrphanNFS(ctx, desired.Config.MountPoint); retired {
-					pause = 0
-				}
-			}
 		}
 		select {
 		case <-ctx.Done():
@@ -221,7 +222,9 @@ const (
 func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string {
 	ready, err := observePriorServingNFS(ctx, desired)
 	if err == nil && !ready {
-		if retired, _ := retireGoneNFS(ctx, desired.Config.MountPoint); retired {
+		// Every attempt asks the helper again: one refusal, for example while
+		// the killed service's connection still counts, must not decide.
+		if settleEarlierNFS(ctx, desired.Config.MountPoint) {
 			ready, err = observePriorServingNFS(ctx, desired)
 		}
 	}
@@ -272,5 +275,9 @@ func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string 
 		return ""
 	}
 	setRecoveryStatus("resumed")
+	if reason := settleReason(); reason != "" {
+		jmlog.Info("the volume came back by itself; earlier tries had failed", "last_reason", reason)
+		clearSettleReason()
+	}
 	return ""
 }
