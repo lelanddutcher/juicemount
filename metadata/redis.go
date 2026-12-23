@@ -320,7 +320,7 @@ type RedisClient struct {
 	// error 100070).
 	//
 	// Injected (not imported) to avoid a metadata→nfs import cycle: the bridge
-	// wires it via SetSpoolGuard to nfs.SpoolStore.HasPending after both the
+	// wires it via SetSpoolGuard to nfs.SpoolStore.KeepsName after both the
 	// SpoolStore and this RedisClient exist.
 	//
 	// CONCURRENCY (review FIX 1): production wiring order is rc.Start() (which
@@ -333,6 +333,8 @@ type RedisClient struct {
 	// loadSpoolGuard. nil pointer = no spool configured = the pre-spool no-op
 	// (default).
 	spoolPending atomic.Pointer[spoolGuardFunc]
+	// uploadPending: SetUploadProbe.
+	uploadPending atomic.Pointer[spoolGuardFunc]
 
 	// keyspaceRequeue re-enqueues a directory inode into the live push
 	// coalescer. Wired to inodeCoalescer.add while a subscription is up,
@@ -651,8 +653,9 @@ type spoolGuardFunc func(volRelPath string) bool
 
 // SetSpoolGuard wires the write-spool membership probe used by QA-30 Layer D
 // in scopedPrune AND syncMetadata's full-SCAN prune (see the spoolPending
-// field). fn(volRelPath) must return true while volRelPath has a live,
-// not-yet-drained spool entry — production passes nfs.SpoolStore.HasPending.
+// field). fn(volRelPath) must return true while volRelPath has a save on this
+// Mac only: one that uploads, one that waits for its check after a start, or
+// one that is set aside. Production passes nfs.SpoolStore.KeepsName.
 // Keyed in the store/JuiceFS-internal path scheme (no leading slash, no mount
 // prefix), which is exactly a prune candidate's Entry.Path, so no conversion is
 // needed at the call site.
@@ -686,6 +689,22 @@ func (rc *RedisClient) loadSpoolGuard() spoolGuardFunc {
 		return *p
 	}
 	return nil
+}
+
+// SetUploadProbe wires the narrower question of the attr push and the event
+// feed: does this Mac upload the name, so that news about it is its own? A save
+// that is blocked uploads nothing, and a teammate's change of its name is news.
+// Without a probe the spool guard answers.
+func (rc *RedisClient) SetUploadProbe(fn func(volRelPath string) bool) {
+	gf := spoolGuardFunc(fn)
+	rc.uploadPending.Store(&gf)
+}
+
+func (rc *RedisClient) loadUploadProbe() spoolGuardFunc {
+	if p := rc.uploadPending.Load(); p != nil {
+		return *p
+	}
+	return rc.loadSpoolGuard()
 }
 
 // subscriptionEventIsEcho reports that a create/update event very likely
@@ -1994,7 +2013,7 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		// cached JuiceFS slice mapping. Spurious self-echo invalidation is safe.
 		// A teammate's change (not our echo) first, while the consumer still
 		// holds the file's pooled descriptor.
-		if existing != nil && !existing.IsDir && !evt.IsDir && !subscriptionEventIsEcho(evt, existing, rc.loadSpoolGuard()) {
+		if existing != nil && !existing.IsDir && !evt.IsDir && !subscriptionEventIsEcho(evt, existing, rc.loadUploadProbe()) {
 			rc.store.NotifyContentChanged(evt.Path, existing.Inode)
 		}
 		rc.store.NotifyContentInvalidated(evt.Path, evt.IsDir)

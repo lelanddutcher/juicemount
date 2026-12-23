@@ -75,3 +75,23 @@ func TestTheKindOfARequestReachesTheWait(t *testing.T) {
 		}
 	}
 }
+
+// A save whose upload failed is only on this Mac: it needs its name.
+func TestAFailedSaveKeepsItsName(t *testing.T) {
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	e := writeSpoolEntry(t, spool, "Day1/new.mov", []byte("only here"))
+	if !spool.KeepsName("Day1/new.mov") || spool.KeepsName("Day1/other.mov") {
+		t.Fatal("a save that uploads must keep its name, and no other")
+	}
+	if claimed, err := spool.Meta().MarkDraining(e.ID()); err != nil || !claimed {
+		t.Fatal(claimed, err)
+	}
+	row, err := spool.Meta().Get(e.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.failPermanent(row, "the volume refused it")
+	if spool.HasPending("Day1/new.mov") || !spool.KeepsName("Day1/new.mov") {
+		t.Error("a save whose upload failed does not keep its name")
+	}
+}
