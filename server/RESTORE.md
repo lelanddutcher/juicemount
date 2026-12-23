@@ -50,10 +50,28 @@ sets.
 keys of Macs, the farm and WebDAV can write blocks (`<volume>/chunks/`) and
 nothing else (`server/minio/jm-client-policy.json`). They can read the dumps.
 
-**Update every Mac to 0.5.0 or newer before you update the server.** An older app,
-and a plain `juicefs mount` by hand, start a backup job of their own. It takes the
-server's turn, is not allowed to write the dump, and so there is no new dump at all.
-A mount by hand needs `--no-bgjob --backup-meta 0`.
+**Other backup jobs.** An app older than 0.5.0, and a volume mounted by hand with plain
+`juicefs mount`, run a backup job of their own. Behind the proxy that job cannot take the
+server's turn: the server's backups go on, and the job only writes a refusal to its own
+log, at most ten times in each of its intervals. To stop that, update the Mac, and mount
+by hand with `--no-bgjob --backup-meta 0`. **If you run the server without the proxy (the rollback
+setup, `--proxy-rollback` in `COMPOSE-ROLLOUT.md`), do both before you update the server:**
+there such a job takes the server's turn, is not allowed to write the dump, and so there is
+no new dump at all.
+
+**The record of the last backup.** All backup jobs of a volume share one record: the time
+of the last backup, in the field `lastBackup` of the Redis hash `x1`. The server writes a
+dump when that time is older than 6 hours. A date in the future therefore stops every dump
+until that date. The proxy removes a record that is more than 10 minutes ahead of its own
+clock, when it starts and once an hour, at most once a day. Its log then says `the record of
+the last backup says ...`, with both times. If it says `left in place`, the clock of the
+server's `juicefs` service is ahead of the clock of the proxy: correct the clocks. Without
+the proxy, look at the record yourself:
+
+```bash
+docker compose exec redis sh -c 'export REDISCLI_AUTH="$(cat /run/jm-redis/admin.pass)"
+  redis-cli --user jm-admin -n 1 HGET x1 lastBackup'      # to remove it: HDEL in place of HGET
+```
 
 ### Check the backups
 
@@ -62,7 +80,7 @@ What the card says, and what to do:
 | The card says | What it means | What to do |
 |---|---|---|
 | **No metadata backup found** | The folder has no dump. | A new install writes its first one within the first hour. Later: read the log of the `juicefs` service. |
-| **... old (older than 24 hours)** | The server stopped writing dumps. | Read the log of the `juicefs` service for `backup metadata`. If it has no such line, somebody mounted the volume by hand with plain `juicefs mount`. That mount starts a backup job of its own, takes the server's turn, and may not write the dump. Mount it again with `--no-bgjob --backup-meta 0`. (The app, the farm and WebDAV do this.) |
+| **... old (older than 24 hours)** | The server stopped writing dumps. | Read the log of the `juicefs` service for `backup metadata`. If it has no such line, read the record of the last backup (above). A date in the future blocks every backup: remove the field. Without the proxy (rollback setup), it can also be a volume that somebody mounted by hand: mount it again with `--no-bgjob --backup-meta 0`. (The app, the farm and WebDAV do this.) |
 | **... cannot be used: ...** | The newest file is empty, cut off, damaged, no dump at all, or from another volume. The card names the newest dump that can be used. | Use that one for a restore. Is the disk full? Then free some space. The server writes a new dump within 6 hours. |
 | **... much smaller than the ones before it** | The newest dump is whole, but has less than half the size of the largest one of the last two days. | Right after you deleted many files, this is normal. If you did not, files are missing from the volume. Copy the older dumps off the server now (step 2 below): the server thins them out after 2 days. |
 | **... a date in the future** | A file's name has a date that has not come yet. | The server's clock was wrong, or something else wrote the file. Do not restore from it. Remove it (below). |

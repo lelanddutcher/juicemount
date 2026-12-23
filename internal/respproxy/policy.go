@@ -169,19 +169,29 @@ const (
 	// ReasonAuditUnavailable: grants are in force and the audit log cannot
 	// record the unit. Enforced in every mode.
 	ReasonAuditUnavailable Reason = "AUDIT_UNAVAILABLE"
+	// ReasonServerOnly: a record that only the server's own logins write
+	// (server_rules.go). Enforced in every mode.
+	ReasonServerOnly Reason = "SERVER_ONLY"
+	// ReasonFilesOnly: a client login puts a folder into the farm's derivative
+	// tree, or takes one out (server_rules.go). Enforced in every mode.
+	ReasonFilesOnly Reason = "FILES_ONLY"
 )
 
 // AllReasons lists every reason the proxy can emit (tests fuzz over it).
 var AllReasons = []Reason{
 	ReasonLeaseHeld, ReasonAdminOnly, ReasonBGOnly, ReasonFarmOnly,
 	ReasonUnknownKey, ReasonPrincipalReadonly, ReasonXProject, ReasonAuthRequired, ReasonProxyFenced,
-	ReasonNotGranted, ReasonAuditUnavailable,
+	ReasonNotGranted, ReasonAuditUnavailable, ReasonServerOnly, ReasonFilesOnly,
 }
 
 // enforcedInEveryMode: refusals that passthrough and observe do not relax
 // (the modes relax only the project-lease decision).
 func enforcedInEveryMode(r Reason) bool {
-	return r == ReasonNotGranted || r == ReasonAuditUnavailable
+	switch r {
+	case ReasonNotGranted, ReasonAuditUnavailable, ReasonServerOnly, ReasonFilesOnly:
+		return true
+	}
+	return false
 }
 
 // Denial is a refusal. The proxy renders it as
