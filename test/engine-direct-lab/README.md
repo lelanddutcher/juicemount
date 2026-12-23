@@ -110,6 +110,7 @@ Flags after the arm change a case, for example
 | `-seconds N` | The length of `kill`, `busy`, `freeze`, `linkdown`, or of the pause in `rewrite`. |
 | `-files N` | `kill`, `busy`: the saves go to N files in turn. |
 | `-again` | `busy`: at the end, stop the server and start it on the same state. |
+| `-then LEVEL` | `restart`: start again at this level. With `-then fuse` on the direct arm, the saves that wait must survive the change of level. |
 | `-settle D` | `replace`: wait before the first read, to see if the new bytes come at all. |
 | `-spool-gb N` | `spool`: the write buffer. With `3` the file fits, and the case must pass. |
 | `-hang-limit D` | The longest that one call may take. |
