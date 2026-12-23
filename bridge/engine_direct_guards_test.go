@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/cache"
+	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/juicefsbin"
@@ -18,6 +19,13 @@ import (
 )
 
 const volumeInUse = "error: volume resources are still in use; saved settings remain pending until the volume can be safely restarted"
+
+// testVolume is the volume description that Start gives the direct helper.
+func testVolume(cfg ServerConfig, cacheDir string) func() health.FUSEConfig {
+	return func() health.FUSEConfig {
+		return volumeFUSEConfig(cfg, cacheDir, "", savedPinnedBytes(cfg.DBPath), nil)
+	}
+}
 
 // idleDirectHelper publishes an (unlaunchable, so idle) direct helper and its
 // config as a soft stop leaves them, and restores the globals afterwards.
@@ -201,9 +209,9 @@ func TestEngineDirectFailedStartStopsFreshHelper(t *testing.T) {
 	}
 }
 
-// A negative cache size reaches the helper as none (juicefs's default), as a
-// FUSE mount treats it, not as a flag StartDirect refuses.
-func TestEngineDirectNegativeCacheSizeStartsWithoutCacheFlag(t *testing.T) {
+// A negative cache size counts as none, as a FUSE mount treats it: the helper
+// gets the default size, not a flag that it refuses.
+func TestEngineDirectNegativeCacheSizeStartsWithDefault(t *testing.T) {
 	t.Setenv("JM_APP_ISOLATION", "")
 	_ = os.Unsetenv("JM_APP_ISOLATION")
 	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
@@ -220,7 +228,7 @@ func TestEngineDirectNegativeCacheSizeStartsWithoutCacheFlag(t *testing.T) {
 	bin, argsFile := fakeDirectBin(t)
 	cfg := ServerConfig{JuiceFSBin: bin, RedisURL: "redis://127.0.0.1:6379/1", CacheSize: "-100", DBPath: filepath.Join(t.TempDir(), "metadata.db")}
 	globalMu.Lock()
-	fresh, err := startEngineDirectLocked(cfg, "", "", cfg)
+	fresh, err := startEngineDirectLocked(cfg, "", testVolume(cfg, ""), cfg)
 	globalMu.Unlock()
 	if err != nil || !fresh {
 		t.Fatalf("start with cache -100 = %v, %v", fresh, err)
@@ -232,7 +240,7 @@ func TestEngineDirectNegativeCacheSizeStartsWithoutCacheFlag(t *testing.T) {
 			break
 		}
 	}
-	if !strings.Contains(args, "--jm-direct") || strings.Contains(args, "--cache-size") {
+	if !strings.Contains(args, "--jm-direct") || strings.Contains(args, "-100") {
 		t.Fatalf("helper argv:\n%s", args)
 	}
 }
