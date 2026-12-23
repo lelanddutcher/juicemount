@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -270,4 +271,39 @@ func TestUnreadSaveIsProvenBeforeItGoesOn(t *testing.T) {
 		t.Fatalf("the file came back and its save does not go on: %v", err)
 	}
 	_ = root
+}
+
+// A save that start-up had no time to read is not uploaded before its bytes are
+// checked, also when its row is still queued (an accepted replacement).
+func TestUnreadSaveIsNotUploaded(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	for i, name := range []string{"unread.mov", "read.mov"} {
+		simulateNFSCreateThenWrite(t, jfs, name, patternedPayload(8192, byte(i+1)), 8192)
+	}
+	spool.sweepOnce(0)
+	row, err := spool.Meta().LookupByPath("unread.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spool.unread.Store(row.ID, unreadLater)
+	pause := unreadRetry
+	unreadRetry = 10 * time.Millisecond
+	t.Cleanup(func() { unreadRetry = pause })
+	var answers atomic.Bool // the disk
+	spool.hashFileOnRecovery = func(p string) ([]byte, int64, error) {
+		if !answers.Load() {
+			return nil, 0, errSpoolReadStalled
+		}
+		return spool.hashSpoolFileWatched(p)
+	}
+	d.Start()
+	t.Cleanup(func() { d.Stop(10 * time.Second) })
+	there := func(name string) bool { _, err := os.Lstat(filepath.Join(root, name)); return err == nil }
+	untilTrue(t, "the other save", func() bool { return there("read.mov") })
+	time.Sleep(200 * time.Millisecond) // four rounds of the drainer
+	if there("unread.mov") {
+		t.Error("a save that nobody read was uploaded")
+	}
+	answers.Store(true)
+	untilTrue(t, "the save after its check", func() bool { return there("unread.mov") })
 }
