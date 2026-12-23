@@ -51,7 +51,8 @@ func (fs *continuationFS) OpenFile(name string, flag int, perm os.FileMode) (bil
 		}
 	})
 	if err != nil {
-		return nil, fs.waited(err)
+		fs.noteWait(err)
+		return nil, err
 	}
 	defer release()
 	return fs.juiceFS.openFileBound(fs.path, flag, perm, fs, deadline)

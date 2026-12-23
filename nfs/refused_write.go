@@ -117,12 +117,12 @@ func (r *refusedWrites) known(file uint64) bool {
 	return r.files[file] != nil
 }
 
-// waited passes on the error of a WRITE's open that is not a refusal.
-func (jfs *juiceFS) waited(err error) error {
+// noteWait looks at the answer of a WRITE or truncate: "try later" for another
+// reason than a refusal is a healthy wait.
+func (jfs *juiceFS) noteWait(err error) {
 	if pin.IsSpoolBusy(err) || (errors.Is(err, errFUSETimeout) && !errors.Is(err, metadata.ErrMirrorConflict)) {
 		jfs.handler.refusedWrites.waited(jfs.file)
 	}
-	return err
 }
 
 // sendAgain answers a WRITE or truncate of name that failed with err before it

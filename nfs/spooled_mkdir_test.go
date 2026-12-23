@@ -318,8 +318,18 @@ func TestSpooledMkdirAdoptsFolderCreatedElsewhere(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(fuseRoot, "w/shared"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	rc, err := metadata.NewRedisClientDeferred("redis://127.0.0.1:1", jfs.handler.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Stop()
+	jfs.handler.SetRedisClient(rc)
+	reads := metadata.OwnedDeferrals()
 	if drainer.materializePendingDirs() {
 		t.Fatal("existing folder not adopted")
+	}
+	if metadata.OwnedDeferrals() == reads {
+		t.Error("the folder is not read, although the other Mac can have files in it already")
 	}
 	if spool.pendingDirCount() != 0 {
 		t.Fatal("row kept for an adopted folder")

@@ -4166,12 +4166,12 @@ func (jfs *juiceFS) OpenFile(filename string, flag int, perm os.FileMode) (billy
 	return jfs.openFileBound(filename, flag, perm, nil, time.Time{})
 }
 
-func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, cohort *continuationFS, deadline time.Time) (billy.File, error) {
+func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, cohort *continuationFS, deadline time.Time) (file billy.File, err error) {
 	write := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
+	if write {
+		defer func() { jfs.noteWait(err) }()
+	}
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
-		if write {
-			err = jfs.waited(err)
-		}
 		return nil, err
 	}
 	if write {
@@ -4196,7 +4196,9 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 				openFlags |= os.O_WRONLY
 			}
 			if spool := jfs.handler.spool.Load(); spool != nil {
-				if _, saved := spool.LookupActive(filename); saved || pin.IsOffline() {
+				// No descriptor tells what these two open: a save that waits, and
+				// a sidecar whose cached body starts a new save.
+				if _, saved := spool.LookupActive(filename); saved || cacheableMetaName(path.Base(filename)) {
 					if err := jfs.checkResend(filename, 0); err != nil {
 						return nil, err
 					}
@@ -4262,8 +4264,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 		if cohort == nil {
 			deadline = time.Now().Add(mutationOpTimeout())
 		}
-		f, err := runNamespaceOperationUntil(jfs.handler, []string{filename}, deadline, open, closeNamespaceFile)
-		return f, jfs.waited(err)
+		return runNamespaceOperationUntil(jfs.handler, []string{filename}, deadline, open, closeNamespaceFile)
 	}
 	return jfs.openFile(filename, flag, perm)
 }
@@ -7548,12 +7549,13 @@ func (f *writeFile) Unlock() error { return nil }
 
 // Truncate publishes the authoritative size synchronously, including zero.
 // The per-path lock orders its syscall and CAS against writes and closes.
-func (f *writeFile) Truncate(size int64) error {
+func (f *writeFile) Truncate(size int64) (err error) {
+	defer func() { f.request().noteWait(err) }()
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
-		return f.request().waited(errFUSETimeout)
+		return errFUSETimeout
 	}
-	err := f.truncateOwned(size, op)
+	err = f.truncateOwned(size, op)
 	if !op.poison {
 		err = f.request().sendAgain(f.name, err)
 	}

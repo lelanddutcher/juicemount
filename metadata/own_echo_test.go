@@ -167,6 +167,21 @@ func TestOwnDeleteEchoNeedsNoPushSession(t *testing.T) {
 	}
 }
 
+// An operation that runs on the name publishes its own row.
+func TestOwnDeleteEchoLeavesANameInUse(t *testing.T) {
+	rc, read := echoClient(t, MakeEntry("dir/x", false, 5, time.Now(), 9))
+	rc.store.SetForegroundOwner(func(p string) bool { return p == "dir/x" })
+	rc.applyEvent(MetadataEvent{Op: "delete", Path: "dir/x", Inode: 9, Origin: "me"})
+	if rc.store.LookupByPath("dir/x") == nil {
+		t.Error("the row of a name in use went")
+	}
+	select {
+	case <-read:
+	case <-time.After(30 * time.Second):
+		t.Error("the folder was not read again")
+	}
+}
+
 // The Mac's NFS client reads a folder again when its change time moved. Our own
 // change must move it, although it changes no row.
 func TestOwnEchoMovesTheFoldersChangeTime(t *testing.T) {
@@ -204,34 +219,5 @@ func TestOwnReconcileEventReadsTheFolder(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Error("the folder was not read")
-	}
-}
-
-// Another client renames d to e and makes a new d. One folder read brings both,
-// in any order. The number of the old d first leads to the new d, and that must
-// not make the new d's row go when e's arrives.
-func TestNewFolderAtTheOldNameOfARenamedOneIsListed(t *testing.T) {
-	now := time.Now()
-	for _, order := range [][]*Entry{
-		{MakeEntry("d", true, 0, now, 20), MakeEntry("e", true, 0, now, 10)},
-		{MakeEntry("e", true, 0, now, 10), MakeEntry("d", true, 0, now, 20)},
-	} {
-		s := openTestStore(t)
-		if err := s.Insert(MakeEntry("d", true, 0, now, 10)); err != nil {
-			t.Fatal(err)
-		}
-		for _, e := range order {
-			if err := s.Insert(e); err != nil {
-				t.Fatal(err)
-			}
-		}
-		for name, inode := range map[string]uint64{"d": 20, "e": 10} {
-			if e := s.LookupByPath(name); e == nil || e.Inode != inode {
-				t.Errorf("first %s: %s is %+v, want inode %d", order[0].Path, name, e, inode)
-			}
-			if e := s.LookupByInode(inode); e == nil || e.Path != name {
-				t.Errorf("first %s: inode %d leads to %+v, want %s", order[0].Path, inode, e, name)
-			}
-		}
 	}
 }

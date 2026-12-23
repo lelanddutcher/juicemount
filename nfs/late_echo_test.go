@@ -167,6 +167,7 @@ func TestLateEchoBringsNoNameBack(t *testing.T) {
 func startEchoApp(t *testing.T, idle string) (*timeoutApp, *macClient, *echoServer) {
 	t.Helper()
 	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", idle)
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "60000") // see startQuietApp
 	a, s := startTimeoutApp(t, t.TempDir()), startEchoServer(t)
 	rc, err := metadata.NewRedisClientDeferred("redis://"+s.l.Addr().String(), a.store)
 	if err != nil {

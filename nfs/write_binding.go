@@ -337,9 +337,10 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 func (f *writeFile) request() *juiceFS { return &juiceFS{handler: f.handler, file: f.file} }
 
 func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err error) {
+	defer func() { f.request().noteWait(err) }()
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
-		return 0, f.request().waited(errFUSETimeout)
+		return 0, errFUSETimeout
 	}
 	defer func() { op.finish(err) }()
 	unlock := f.handler.lockInPlaceMutation(f.name, true)
@@ -350,7 +351,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	}
 	releaseData, ok := acquireFUSEData()
 	if !ok {
-		return 0, f.request().waited(errFUSETimeout)
+		return 0, errFUSETimeout
 	}
 	defer releaseData()
 	if positioned && off < 0 {

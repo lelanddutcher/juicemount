@@ -88,6 +88,10 @@ var ownedDeferralsTotal atomic.Int64
 
 func noteOwnedDeferral() { ownedDeferralsTotal.Add(1) }
 
+// OwnedDeferrals counts how often reads of a folder or file were queued for the
+// push (diagnostics and tests).
+func OwnedDeferrals() int64 { return ownedDeferralsTotal.Load() }
+
 // deferDroppedFeedEvent: a pub/sub event for an owned path is dropped. With
 // the attr push live, a teammate's change to that file also arrives as an
 // i-key event, which waits for the owner (keyspace_attr.go); a create, delete

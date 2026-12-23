@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
@@ -63,10 +65,15 @@ func (a *timeoutApp) heldWrite(name string, send func() uint32, change func()) u
 	return <-done
 }
 
-// feedRow gives name's row another inode, as a feed does.
+// feedRow gives name's row another inode, as a feed does, and the size that the
+// file has on the volume.
 func (a *timeoutApp) feedRow(name string, inode uint64) {
 	a.t.Helper()
-	if err := a.store.Insert(metadata.MakeEntry(name, false, 0, time.Now(), inode)); err != nil {
+	size := int64(0)
+	if info, err := os.Stat(filepath.Join(a.dir, "nas", name)); err == nil {
+		size = info.Size()
+	}
+	if err := a.store.Insert(metadata.MakeEntry(name, false, size, time.Now(), inode)); err != nil {
 		a.t.Fatal(err)
 	}
 }
@@ -205,7 +212,6 @@ func TestRepeatedWriteReachesOnlyItsOwnFile(t *testing.T) {
 		}, "z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			a, c := startQuietApp(t)
 			if !c.save("/x", nil) {
 				t.Fatal(c.log)
@@ -241,14 +247,15 @@ func (a *timeoutApp) refuseOnce(c *macClient, fh, body []byte, saved bool) uint3
 	if saved {
 		return a.heldWrite("x", func() uint32 { return c.writeOnce(fh, body) }, func() { a.feedRow("x", 4711) })
 	}
-	return a.refuseAt("write", func() uint32 { return c.writeOnce(fh, body) }, func() { a.rowAnew("x") })
+	return a.refuseAt("x", func() uint32 { return c.writeOnce(fh, body) }, func() { a.rowAnew("x") })
 }
 
-// refuseAt runs change when the operation on x that send starts reaches phase.
-func (a *timeoutApp) refuseAt(phase string, send func() uint32, change func()) uint32 {
+// refuseAt runs change just before the operation that send starts writes to
+// name on the volume.
+func (a *timeoutApp) refuseAt(name string, send func() uint32, change func()) uint32 {
 	var once sync.Once
-	a.atPhase.Store(func(at, name string) {
-		if at == phase && name == "x" {
+	a.atPhase.Store(func(at, on string) {
+		if at == "write" && on == name {
 			once.Do(change)
 		}
 	})
@@ -282,6 +289,10 @@ func TestWriteWhoseFileWasReplacedIsNotSentAgain(t *testing.T) {
 // startQuietApp starts the app with no feed.
 func startQuietApp(t *testing.T) (*timeoutApp, *macClient) {
 	t.Helper()
+	// On a busy machine a WRITE that a test holds back must not time out.
+	if os.Getenv("JM_MUTATION_OP_TIMEOUT_MS") == "" {
+		t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "60000")
+	}
 	a := startTimeoutApp(t, t.TempDir())
 	t.Cleanup(a.stop)
 	return a, a.dial()
@@ -316,7 +327,7 @@ func TestWriteToTheVolumeOutlivesAChangedRow(t *testing.T) {
 	}
 	_ = f.Close()
 	// The row changes after the check of the row and before the first byte.
-	if st := a.refuseAt("write", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.rowAnew("x") }); st != stJukebox {
+	if st := a.refuseAt("x", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.rowAnew("x") }); st != stJukebox {
 		t.Errorf("WRITE whose row changed just before its first byte: %d", st)
 	}
 	if _, fh := c.lookup("/x"); c.write(fh, []byte("body")) != stOK {
@@ -329,25 +340,30 @@ func TestWriteToTheVolumeOutlivesAChangedRow(t *testing.T) {
 
 // Once a truncate has cut the file, a changed row is no reason to send it again.
 func TestChangedFileIsNotSentAgain(t *testing.T) {
-	a, c := startQuietApp(t)
-	if !c.save("/x", []byte("body")) || a.finish() != 0 {
-		t.Fatal(c.log)
+	for name, truncate := range map[string]func(fs *juiceFS) error{
+		"open and cut": func(fs *juiceFS) error { _, err := fs.OpenFile("x", os.O_RDWR|os.O_TRUNC, 0); return err },
+		"cut an open file": func(fs *juiceFS) error {
+			f, err := fs.OpenFile("x", os.O_RDWR, 0)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			return f.Truncate(1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, c := startQuietApp(t)
+			fh := a.onVolume(c, "/x", []byte("body"))
+			h := a.srv.Handler()
+			h.testAfterInPlaceMutation = func(string, string) { a.rowAnew("x") }
+			if err := truncate(a.request(fh)); !errors.Is(err, metadata.ErrMirrorConflict) || errors.Is(err, errFUSETimeout) {
+				t.Errorf("a truncate that cut the file: %v, want the error", err)
+			}
+			h.namespace.mu.Lock()
+			clear(h.namespace.active) // the name stays blocked, as before; let the app stop
+			h.namespace.mu.Unlock()
+		})
 	}
-	_, fh := c.lookup("/x")
-	h := a.srv.Handler()
-	h.testAfterInPlaceMutation = func(string, string) { a.feedRow("x", 4711) }
-	fs, _, err := h.FromHandle(fh)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fs.OpenFile("x", os.O_RDWR|os.O_TRUNC, 0); !errors.Is(err, metadata.ErrMirrorConflict) || errors.Is(err, errFUSETimeout) {
-		t.Errorf("the truncate that cut the file: %v, want the error", err)
-	}
-	h.testAfterInPlaceMutation = nil
-	// The name stays blocked (as before). Let the app stop.
-	h.namespace.mu.Lock()
-	clear(h.namespace.active)
-	h.namespace.mu.Unlock()
 }
 
 // Only refusals count for the limit, and only those in a row.
@@ -435,7 +451,7 @@ func TestLimitOfRefusedWrites(t *testing.T) {
 			}
 			refuse := func(fh []byte) uint32 {
 				if where == "on the volume" {
-					return a.refuseAt("write", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.rowAnew("x") })
+					return a.refuseAt("x", func() uint32 { return c.writeOnce(fh, []byte("body")) }, func() { a.rowAnew("x") })
 				}
 				own, err := h.export.inode(fh)
 				if err != nil {
@@ -532,4 +548,253 @@ func TestUploadedInodesFollowTheFile(t *testing.T) {
 	if len(u.next) > maxUploadedInodes || len(u.order) > maxUploadedInodes {
 		t.Errorf("%d files are remembered, want %d", len(u.next), maxUploadedInodes)
 	}
+}
+
+// onVolume makes a file, waits for its upload and returns its handle.
+func (a *timeoutApp) onVolume(c *macClient, name string, body []byte) []byte {
+	a.t.Helper()
+	if !c.save(name, body) || a.finish() != 0 {
+		a.t.Fatal(c.log)
+	}
+	st, fh := c.lookup(name)
+	if st != stOK {
+		a.t.Fatal(st)
+	}
+	return fh
+}
+
+func (a *timeoutApp) request(fh []byte) *juiceFS {
+	a.t.Helper()
+	fs, _, err := a.srv.Handler().FromHandle(fh)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	if jfs, ok := fs.(*juiceFS); ok {
+		return jfs
+	}
+	return fs.(*continuationFS).juiceFS
+}
+
+// replaceThere puts another client's file at name.
+func (a *timeoutApp) replaceThere(name string, body []byte) {
+	a.t.Helper()
+	at := filepath.Join(a.dir, "nas", name)
+	if err := os.WriteFile(at+".theirs", body, 0o644); err != nil {
+		a.t.Fatal(err)
+	}
+	if err := os.Rename(at+".theirs", at); err != nil {
+		a.t.Fatal(err)
+	}
+}
+
+// Every other reason for "try later" stops the clock of the limit, and every
+// WRITE or truncate that worked sets it back.
+func TestOnlyRefusalsRunTheClock(t *testing.T) {
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "2000")
+	a, c := startQuietApp(t)
+	h := a.srv.Handler()
+	var passed atomic.Int64
+	h.refusedWrites.now = func() time.Time { return time.Unix(1000+passed.Load(), 0) }
+	clock := func(fh []byte, what string, do func(jfs *juiceFS) error, wantErr error, wantSpent time.Duration) {
+		t.Helper()
+		jfs := a.request(fh)
+		h.refusedWrites.worked(jfs.file)
+		h.refusedWrites.again(jfs.file)
+		passed.Add(30)
+		h.refusedWrites.again(jfs.file)
+		if err := do(jfs); !errors.Is(err, wantErr) {
+			t.Errorf("%s: %v, want %v", what, err, wantErr)
+		}
+		h.refusedWrites.mu.Lock()
+		defer h.refusedWrites.mu.Unlock()
+		if f := h.refusedWrites.files[jfs.file]; !f.last.IsZero() || f.spent != wantSpent {
+			t.Errorf("%s: the clock runs since %v and shows %v, want it stopped at %v", what, f.last, f.spent, wantSpent)
+		}
+	}
+	busy := func(do func() error) error { // another operation has the name
+		op := h.namespace.begin([]string{"x"})
+		if op == nil {
+			t.Fatal("x is in use")
+		}
+		defer op.finish(nil)
+		return do()
+	}
+	var open *writeFile
+	opened := func(jfs *juiceFS) *writeFile {
+		f, err := jfs.OpenFile("x", os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = f.(*writeFile)
+		return open
+	}
+
+	fh := a.onVolume(c, "/x", []byte("body"))
+	clock(fh, "open", func(jfs *juiceFS) error {
+		return busy(func() error { _, err := jfs.OpenFile("x", os.O_RDWR, 0); return err })
+	}, errFUSETimeout, 30*time.Second)
+	clock(fh, "write", func(jfs *juiceFS) error {
+		f := opened(jfs)
+		return busy(func() error { _, err := f.WriteAt([]byte("a"), 0); return err })
+	}, errFUSETimeout, 30*time.Second)
+	_ = open.Close()
+	clock(fh, "truncate", func(jfs *juiceFS) error {
+		f := opened(jfs)
+		return busy(func() error { return f.Truncate(1) })
+	}, errFUSETimeout, 30*time.Second)
+	_ = open.Close()
+	clock(fh, "a write that works", func(jfs *juiceFS) error {
+		_, err := opened(jfs).WriteAt([]byte("a"), 0)
+		return err
+	}, nil, 0)
+	_ = open.Close()
+	clock(fh, "a truncate that works", func(jfs *juiceFS) error { return opened(jfs).Truncate(1) }, nil, 0)
+	_ = open.Close()
+
+	if !c.save("/y", nil) {
+		t.Fatal(c.log)
+	}
+	_, fh = c.lookup("/y")
+	throughGate := func(*juiceFS) error {
+		fs, _, err := h.FromHandle(fh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := fs.OpenFile("y", os.O_RDWR, 0)
+		if err == nil {
+			_ = f.Close()
+		}
+		return err
+	}
+	free, err := h.continuations.acquire("y", time.Now().Add(5*time.Second), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock(fh, "a turn that does not come", throughGate, errFUSETimeout, 30*time.Second)
+	free()
+	clock(fh, "a write to a save that waits", throughGate, nil, 0)
+}
+
+// A sidecar's WRITE can start a new save from the cached body, without a look at
+// the file on the volume.
+func TestRepeatedSidecarWriteReachesOnlyItsOwnFile(t *testing.T) {
+	a, c := startQuietApp(t)
+	h := a.srv.Handler()
+	fh := a.onVolume(c, "/._x", []byte("ours"))
+	h.refusedWrites.again(a.request(fh).file) // a WRITE got "try later"
+	a.replaceThere("._x", []byte("theirs"))
+	a.rowAnew("._x")
+	row := a.store.LookupByPath("._x")
+	h.sidecar.put("._x", []byte("theirs"), row.Mtime.Unix(), row.Size)
+	if _, ok := h.offlineMetadataSeed("._x"); !ok {
+		t.Fatal("the body is not cached")
+	}
+	for range cap(nfsLstatGate) { // the volume does not answer
+		nfsLstatGate <- struct{}{}
+	}
+	st := c.writeOnce(fh, []byte("late"))
+	for range cap(nfsLstatGate) {
+		<-nfsLstatGate
+	}
+	if st != stJukebox {
+		t.Errorf("WRITE while the volume does not answer: %d, want try later", st)
+	}
+	if st := c.write(fh, []byte("late")); st != stStale {
+		t.Errorf("WRITE: %d, want %d", st, stStale)
+	}
+	if n := a.finish(); n != 0 || string(a.volume("._x")) != "theirs" {
+		t.Errorf("%d uploads are stuck, the volume holds %q", n, a.volume("._x"))
+	}
+}
+
+// Offline, SETATTR size 0 starts a new save at the name.
+func TestRepeatedTruncateOfflineReachesOnlyItsOwnFile(t *testing.T) {
+	a, c := startQuietApp(t)
+	h := a.srv.Handler()
+	fh := a.onVolume(c, "/x", []byte("ours"))
+	if st := a.refuseAt("x", func() uint32 { return c.writeOnce(fh, []byte("late")) }, func() { a.rowAnew("x") }); st != stJukebox {
+		t.Fatal(st)
+	}
+	jfs := a.request(fh)
+	wasOffline := pin.IsOffline()
+	t.Cleanup(func() { pin.SetOffline(wasOffline) })
+	pin.SetOffline(true)
+	if same, known := jfs.holdsFile("x", 0); !same || !known {
+		t.Errorf("offline, before the replace: same %v, known %v", same, known)
+	}
+	pin.SetOffline(false)
+	a.replaceThere("x", []byte("theirs"))
+	a.rowAnew("x")
+	pin.SetOffline(true)
+	var status *nfslib.NFSStatusError
+	if _, err := jfs.TruncateFile("x", 0); !errors.As(err, &status) || status.NFSStatus != nfslib.NFSStatusStale {
+		t.Errorf("truncate of another client's file: %v, want %v", err, nfslib.NFSStatusStale)
+	}
+	if _, saved := h.spool.Load().LookupActive("x"); saved {
+		t.Error("an empty save waits for the name")
+	}
+}
+
+// A volume that does not answer does not say that the file is another one.
+func TestRefusedWriteWhileTheVolumeDoesNotAnswer(t *testing.T) {
+	a, c := startQuietApp(t)
+	fh := a.onVolume(c, "/x", []byte("ours"))
+	for range cap(nfsLstatGate) {
+		nfsLstatGate <- struct{}{}
+	}
+	st := a.refuseAt("x", func() uint32 { return c.writeOnce(fh, []byte("late")) }, func() { a.rowAnew("x") })
+	for range cap(nfsLstatGate) {
+		<-nfsLstatGate
+	}
+	if st != stJukebox {
+		t.Errorf("WRITE: %d, want try later", st)
+	}
+	if st := c.write(fh, []byte("late")); st != stOK || string(a.volume("x")) != "late" {
+		t.Errorf("the WRITE that is sent again: %d, the volume holds %q", st, a.volume("x"))
+	}
+}
+
+// Two ways to a handle whose number is not the volume's: another client's event
+// brought its own local number, and the upload of a save from before a restart.
+func TestRefusedWriteKnowsTheFileOfALocalNumber(t *testing.T) {
+	t.Run("another client's event", func(t *testing.T) {
+		a, c := startQuietApp(t)
+		a.onVolume(c, "/x", []byte("ours"))
+		a.feedRow("x", 1<<63|77)
+		_, fh := c.lookup("/x")
+		if st := a.refuseAt("x", func() uint32 { return c.writeOnce(fh, []byte("late")) }, func() {
+			a.feedRow("x", 4711)
+			a.feedRow("x", 1<<63|77)
+		}); st != stJukebox {
+			t.Errorf("WRITE: %d, want try later", st)
+		}
+		if st := c.write(fh, []byte("late")); st != stOK {
+			t.Errorf("the WRITE that is sent again: %d", st)
+		}
+	})
+	t.Run("a save from before a restart", func(t *testing.T) {
+		a := startTimeoutApp(t, t.TempDir())
+		c := a.dial()
+		if !c.save("/x", []byte("body")) {
+			t.Fatal(c.log)
+		}
+		a.drainer.Stop(10 * time.Second) // nothing is uploaded in this run
+		inode := a.store.LookupByPath("x").Inode
+		for _, e := range a.spool.index.Snapshot() {
+			e.finalizeIfIdle(0)
+		}
+		a.stop()
+		a = startTimeoutApp(t, a.dir)
+		defer a.stop()
+		if n := a.uploaded(40 * time.Second); n != 0 {
+			t.Fatalf("%d uploads are stuck", n)
+		}
+		info, err := os.Stat(filepath.Join(a.dir, "nas/x"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !a.spool.uploads.same(inode, inodeOnVolume(info)) {
+			t.Errorf("inode %x is not known as %d", inode, inodeOnVolume(info))
+		}
+	})
 }
