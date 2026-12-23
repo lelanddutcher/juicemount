@@ -24,6 +24,11 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
+// The client library sends a request again after 5 s; macOS does not on a live
+// connection, and a second RENAME or REMOVE could undo a later save. Set here
+// because the clients of all tests read it.
+func init() { rpc.DefaultReadTimeout = 5 * time.Minute }
+
 // saveApp is one run of the app over a plain folder that stands for the
 // volume: the real store, spool, drainer and NFS server, and an NFS client.
 type saveApp struct {
@@ -77,9 +82,6 @@ func startSaveApp(t *testing.T, dir string) *saveApp {
 
 func (a *saveApp) dial() *saveClient {
 	a.t.Helper()
-	// The library sends a request again after 5 s; macOS does not on a live
-	// connection, and a second RENAME or REMOVE could undo a later save.
-	rpc.DefaultReadTimeout = 5 * time.Minute
 	c, err := rpc.DialTCP("tcp", a.srv.Addr(), false)
 	for n := 0; err != nil && n < 50; n++ { // it picks a random port, maybe one in use
 		c, err = rpc.DialTCP("tcp", a.srv.Addr(), false)
