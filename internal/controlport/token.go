@@ -24,6 +24,9 @@ const (
 	// a client may read the file again and repeat the call once.
 	RefusedHeader = "X-JM-Control-Refused"
 
+	// Host is the only address that clients send the token to.
+	Host = "127.0.0.1"
+
 	tokenBytes  = 32
 	maxFileSize = 256
 )

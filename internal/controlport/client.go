@@ -2,7 +2,6 @@ package controlport
 
 import (
 	"net/http"
-	"net/netip"
 	"net/url"
 	"time"
 )
@@ -52,12 +51,11 @@ func withToken(r *http.Request, token string) *http.Request {
 	return r
 }
 
-// tokenFor returns "" for every address that is not a port on this machine.
-// The name "localhost" gets no token: it can lead to ::1, and another user may
-// hold the port there when the service only got 127.0.0.1.
+// tokenFor returns "" for every address but 127.0.0.1, the only one the service
+// writes its token for. Another user can hold the same port number at ::1 or at
+// another 127.x address, and the name "localhost" can lead there.
 func tokenFor(u *url.URL) string {
-	ip, err := netip.ParseAddr(u.Hostname())
-	if u.Scheme != "http" || err != nil || !ip.IsLoopback() {
+	if u.Scheme != "http" || u.Hostname() != Host {
 		return ""
 	}
 	path, err := TokenFile(u.Port())

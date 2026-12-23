@@ -1,6 +1,7 @@
 package controlport
 
 import (
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -294,6 +297,82 @@ func TestClientRepeatsARefusedCallOnce(t *testing.T) {
 	}
 }
 
+// A body that cannot be sent twice is not sent again, and the refusal arrives.
+func TestClientDoesNotRepeatABodyItCannotSendAgain(t *testing.T) {
+	testHome(t)
+	addr, g, _ := service(t, "127.0.0.1:0", false)
+	_, port, _ := net.SplitHostPort(addr)
+	base := &tokenAfterFirstCall{publish: func() { _ = Publish(tokenPath(t, port), g.Token) }}
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/spool", io.MultiReader(strings.NewReader("body")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: Transport{Base: base}}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || base.calls != 1 {
+		t.Errorf("%d after %d calls, want the refusal after one", resp.StatusCode, base.calls)
+	}
+}
+
+// Everybody may ask for these three routes. Changing this list changes what
+// other users of the Mac can see or do.
+func TestOnlyTheseRoutesAreOpen(t *testing.T) {
+	var open []string
+	for _, r := range Routes {
+		if r.Access == Open {
+			open = append(open, r.Pattern)
+		}
+	}
+	slices.Sort(open)
+	if want := []string{"/", "/health", "/metrics"}; !slices.Equal(open, want) {
+		t.Errorf("open routes %q, want %q", open, want)
+	}
+}
+
+func TestGuardAcceptsOneRightTokenOnly(t *testing.T) {
+	token := NewToken()
+	for _, tc := range []struct {
+		name, guard string
+		sent        []string
+		want        bool
+	}{
+		{"the token", token, []string{token}, true},
+		{"nothing", token, nil, false},
+		{"an empty token", token, []string{""}, false},
+		{"a wrong token", token, []string{NewToken()}, false},
+		{"the token and another", token, []string{token, NewToken()}, false},
+		{"another and the token", token, []string{NewToken(), token}, false},
+		{"the token twice", token, []string{token, token}, false},
+		{"a guard without a token, nothing sent", "", nil, false},
+		{"a guard without a token, an empty one sent", "", []string{""}, false},
+	} {
+		ran := false
+		g := &Guard{Mux: http.NewServeMux(), Token: tc.guard}
+		g.Mux.HandleFunc("/spool", func(http.ResponseWriter, *http.Request) { ran = true })
+		r := httptest.NewRequest(http.MethodGet, "/spool", nil)
+		for _, v := range tc.sent {
+			r.Header.Add(Header, v)
+		}
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		if ran != tc.want || (w.Code == http.StatusForbidden) == tc.want {
+			t.Errorf("%s: ran %v, status %d", tc.name, ran, w.Code)
+		}
+		if body := w.Body.String(); !tc.want {
+			var answer struct {
+				OK    bool
+				Error string
+			}
+			if err := json.Unmarshal([]byte(body), &answer); err != nil || answer.OK || answer.Error == "" {
+				t.Errorf("%s: a client cannot read the refusal as an error: %q", tc.name, body)
+			}
+		}
+	}
+}
+
 // The token goes to a port of this machine only, and an older service, which
 // has no file, is called as before.
 func TestClientSendsTheTokenOnlyHere(t *testing.T) {
@@ -311,7 +390,9 @@ func TestClientSendsTheTokenOnlyHere(t *testing.T) {
 	}
 	for u, want := range map[string]bool{
 		"http://127.0.0.1:11050/spool":  true,
-		"http://[::1]:11050/spool":      true,
+		"http://[::1]:11050/spool":      false,
+		"http://127.0.0.2:11050/spool":  false,
+		"http://127.0.0.1:11050@[::1]/": false,
 		"http://127.0.0.1:11051/spool":  false,
 		"http://localhost:11050/spool":  false,
 		"http://192.0.2.1:11050/spool":  false,
@@ -325,6 +406,138 @@ func TestClientSendsTheTokenOnlyHere(t *testing.T) {
 		}
 		if (tokenFor(parsed) != "") != want {
 			t.Errorf("%s: token sent %v, want %v", u, !want, want)
+		}
+	}
+}
+
+// tokenOnlyTo127001 lets a helper call listeners that record the token they
+// get. The token file is there for the port of the first listener.
+func tokenOnlyTo127001(t *testing.T, name string, ask func(url string)) {
+	t.Helper()
+	got := make(chan string, 100)
+	listen := func(addr string) string {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Logf("no listener at %s: %v", addr, err)
+			return ""
+		}
+		srv := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			got <- r.Header.Get(Header)
+		})}
+		go func() { _ = srv.Serve(l) }()
+		t.Cleanup(func() { _ = srv.Close() })
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		return port
+	}
+	received := func(url string) (calls int, token string) {
+		ask(url)
+		for {
+			select {
+			case v := <-got:
+				calls++
+				token += v
+			default:
+				return calls, token
+			}
+		}
+	}
+	port := listen("127.0.0.1:0")
+	token := NewToken()
+	if err := Publish(tokenPath(t, port), token); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(tokenPath(t, port)) })
+	if _, sent := received("http://127.0.0.1:" + port + "/spool"); sent != token {
+		t.Fatalf("%s: sent no token to 127.0.0.1", name)
+	}
+	others := map[string]string{
+		"localhost":    "http://localhost:" + port + "/spool",
+		"another port": "http://127.0.0.1:" + listen("127.0.0.1:0") + "/spool",
+	}
+	if listen("[::1]:"+port) != "" {
+		others["::1"] = "http://[::1]:" + port + "/spool"
+	}
+	if listen("127.0.0.2:"+port) != "" {
+		others["another host"] = "http://127.0.0.2:" + port + "/spool"
+		others["a user name that looks like the address"] = "http://127.0.0.1:" + port + "@127.0.0.2:" + port + "/spool"
+	}
+	for where, url := range others {
+		if calls, sent := received(url); sent != "" {
+			t.Errorf("%s: %s got the token", name, where)
+		} else if calls == 0 {
+			t.Logf("%s: no call arrived at %s", name, where)
+		}
+	}
+}
+
+func TestGoClientTokenOnlyTo127001(t *testing.T) {
+	testHome(t)
+	tokenOnlyTo127001(t, "Go", func(u string) {
+		if resp, err := Client(3 * time.Second).Get(u); err == nil {
+			resp.Body.Close()
+		}
+	})
+}
+
+// With the token, curl connects to the control port and nowhere else: not to a
+// second URL, not after a redirect and not to a proxy in the environment.
+// Python follows a redirect without the token and takes no proxy either.
+func TestScriptHelpersLeadTheTokenNowhereElse(t *testing.T) {
+	testHome(t)
+	var leaked []string
+	other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(Header) != "" {
+			leaked = append(leaked, r.Host+r.URL.String())
+		}
+	}))
+	defer other.Close()
+	home := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" && r.Header.Get(Header) != "" {
+			http.Redirect(w, r, other.URL+"/redirected", http.StatusFound)
+		}
+	}))
+	defer home.Close()
+	_, port, _ := net.SplitHostPort(home.Listener.Addr().String())
+	if err := Publish(tokenPath(t, port), NewToken()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("http_proxy", other.URL)
+	t.Setenv("no_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	shell, _ := filepath.Abs("../../scripts/control-curl")
+	lib, _ := filepath.Abs("../../test/perf/lib")
+	const py = `import sys; sys.path.insert(0, sys.argv[1]); import control_port
+control_port.urlopen(sys.argv[2], timeout=5)`
+	for _, args := range [][]string{
+		{"bash", shell, "-s", home.URL + "/a", other.URL + "/second"},
+		{"bash", shell, "-s", "-L", home.URL + "/redirect"},
+		{"python3", "-c", py, lib, home.URL + "/a"},
+		{"python3", "-c", py, lib, home.URL + "/redirect"},
+	} {
+		out, _ := exec.Command(args[0], args[1:]...).CombinedOutput()
+		if len(leaked) > 0 {
+			t.Errorf("%s: the token went to %q (%s)", args[0], leaked, out)
+		}
+		leaked = nil
+	}
+}
+
+// A token on a command line is in the process list, which every user can read.
+func TestNoScriptPutsTheTokenOnACommandLine(t *testing.T) {
+	bad := regexp.MustCompile(`\$\((cat|<)[^)]*control-[^)]*\.token`)
+	for _, dir := range []string{"scripts", "test", "docs", "skills"} {
+		err := filepath.WalkDir(filepath.Join("../..", dir), func(p string, d os.DirEntry, err error) error {
+			if err != nil || !d.Type().IsRegular() || !slices.Contains([]string{".sh", ".py", ".md", ""}, filepath.Ext(p)) {
+				return err
+			}
+			data, err := os.ReadFile(p)
+			if m := bad.Find(data); m != nil {
+				t.Errorf("%s: %s", p, m)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -395,9 +608,12 @@ print(control_port.urlopen(sys.argv[2], timeout=5).read().decode(), end="")`
 		if err == nil || !strings.Contains(string(out), "403") {
 			t.Errorf("%s without a file: %v %s", tc.name, err, out)
 		}
-		if tc.name == "curl" && !strings.Contains(string(out), "there is no token at") {
+		if tc.name == "curl" && !strings.Contains(string(out), "there was no token at") {
 			t.Errorf("control-curl does not say what is missing: %s", out)
 		}
+		tokenOnlyTo127001(t, tc.name, func(u string) {
+			_ = exec.Command(tc.args[0], append(tc.args[1:], u)...).Run()
+		})
 		if strings.Contains(string(out), g.Token) || strings.Contains(string(out), oldGuard.Token) {
 			t.Errorf("%s printed a token", tc.name)
 		}

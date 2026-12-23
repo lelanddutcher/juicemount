@@ -10,6 +10,7 @@ package metrics
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -1193,11 +1194,7 @@ type Server struct {
 	registry *Registry
 	addr     string
 	listener net.Listener
-	// listener6 is the companion ::1 listener. See Start: a client resolving
-	// "localhost" gets ::1 FIRST on macOS, so an IPv4-only bind is refused for
-	// any client that does not fall back.
-	listener6 net.Listener
-	httpSrv   *http.Server
+	httpSrv  *http.Server
 
 	// ExtraRoutes lets callers (e.g. cbridge) register additional handlers
 	// on the same listener — Pin/Unpin/CacheStatus/Offline endpoints live
@@ -1212,8 +1209,8 @@ type Server struct {
 	// other route follows controlport.Routes. Set BEFORE calling Start().
 	SelfAuth  map[string]bool
 	guard     *controlport.Guard
-	publish   bool   // clients in other processes find the token in a file
-	tokenFile string // set once the file is written
+	publish   bool // clients in other processes find the token in a file
+	tokenFile *controlport.Keeper
 }
 
 // NewServer creates a metrics HTTP server bound to addr (e.g. 127.0.0.1:11050).
@@ -1236,22 +1233,30 @@ func NewControlServer(addr string, reg *Registry) *Server {
 // Token is what callers of this listener send. It is new at each Start.
 func (s *Server) Token() string { return s.guard.Token }
 
-// publishToken runs while the port is ours and before the first answer. If the
-// file cannot be written, the routes that need the token stay closed: the
-// volume and /health work, and the log says why the rest does not.
-func (s *Server) publishToken(port string) {
+// publishToken runs while the port is ours and before the first answer. While
+// the file cannot be written, the routes that need the token stay closed: the
+// volume and /health work, the log says why the rest does not, and a refused
+// call makes the service try again.
+func (s *Server) publishToken(at *net.TCPAddr) {
 	if !s.publish {
 		return
 	}
-	path, err := controlport.TokenFile(port)
-	if err == nil {
-		err = controlport.Publish(path, s.guard.Token)
+	if at.IP.String() != controlport.Host {
+		// Another service of this user can have the same port at 127.0.0.1, and
+		// the port alone names the file.
+		logTokenFile(errors.New("clients send the token to " + controlport.Host + " only; use that address"))
+		return
 	}
+	s.tokenFile = controlport.Keep(strconv.Itoa(at.Port), s.guard.Token, logTokenFile)
+	s.guard.Refused = s.tokenFile.Repair
+}
+
+func logTokenFile(err error) {
 	if err != nil {
 		jmlog.Error("control token not written; local controls stay closed", "error", err.Error())
 		return
 	}
-	s.tokenFile = path
+	jmlog.Info("control token written; local controls work again")
 }
 
 func logRefusedControlCall(route, why string, notLogged int) {
@@ -1288,45 +1293,20 @@ func (s *Server) Start() error {
 	}
 	s.ru.Unlock()
 
-	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+	at := l.Addr().(*net.TCPAddr)
 	s.guard = &controlport.Guard{Mux: mux, Token: controlport.NewToken(), SelfAuth: s.SelfAuth, Log: logRefusedControlCall}
-	s.publishToken(port)
+	s.publishToken(at)
 	s.httpSrv = &http.Server{
-		Handler:           controlRequestGuard(port, s.guard),
+		Handler:           controlRequestGuard(strconv.Itoa(at.Port), s.guard),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
 		_ = s.httpSrv.Serve(l)
 	}()
 
-	// ALSO BIND IPv6 LOOPBACK.
-	//
-	// macOS resolves "localhost" to ::1 BEFORE 127.0.0.1. This server bound
-	// IPv4 only, so a client that connects to the first resolved address and
-	// does not fall back gets ECONNREFUSED and concludes the control plane is
-	// down — while curl, which does fall back, reports it perfectly healthy.
-	// Measured 2026-08-04: http://[::1]:11050 refused, http://127.0.0.1:11050
-	// 200, and that is the shape of a consumer reporting "no success" against a
-	// control plane that answers fine from a shell.
-	//
-	// Loopback ONLY, deliberately: this is a second loopback family, NOT a
-	// widening of exposure. The control plane must never be reachable off-box.
-	//
-	// Best-effort: a machine with IPv6 disabled must still start. The IPv4
-	// listener above remains the one whose failure is fatal.
-	// Port comes from the BOUND listener, not from s.addr: with an ephemeral
-	// ":0" the configured port is 0, so deriving from s.addr would put the ::1
-	// listener on a DIFFERENT random port than the IPv4 one — the companion
-	// would exist and still not answer where the client is looking.
-	if host, _, perr := net.SplitHostPort(s.addr); perr == nil && isLoopbackHost(host) {
-		boundPort := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
-		if l6, e6 := net.Listen("tcp6", net.JoinHostPort("::1", boundPort)); e6 == nil {
-			s.listener6 = l6
-			go func() {
-				_ = s.httpSrv.Serve(l6)
-			}()
-		}
-	}
+	// Only the configured address, with no second listener at ::1. Another user
+	// can hold ::1 before we do, so nobody may count on that address. A client
+	// that resolves "localhost" itself has to use 127.0.0.1.
 	return nil
 }
 
@@ -1354,6 +1334,11 @@ func isLoopbackHost(host string) bool {
 // Start. Loopback binding alone does not prevent browser CSRF or DNS rebinding.
 func controlRequestGuard(boundPort string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header.Values(controlport.Header)) > 0 {
+			// Whatever the answer is, a client that stores it stores the token
+			// with it.
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		host, port, err := net.SplitHostPort(r.Host)
 		if err != nil || !(isLoopbackHost(host) || strings.EqualFold(host, "localhost")) || port != boundPort {
 			http.Error(w, "forbidden host", http.StatusForbidden)
@@ -1418,14 +1403,11 @@ func (s *Server) Patterns() []string {
 
 // Stop closes the HTTP server and listener.
 func (s *Server) Stop() {
-	if s.tokenFile != "" {
-		controlport.Withdraw(s.tokenFile, s.guard.Token)
+	if s.tokenFile != nil {
+		s.tokenFile.Stop()
 	}
 	if s.httpSrv != nil {
-		_ = s.httpSrv.Close() // closes every listener it is serving, incl. ::1
-	}
-	if s.listener6 != nil {
-		_ = s.listener6.Close()
+		_ = s.httpSrv.Close()
 	}
 }
 

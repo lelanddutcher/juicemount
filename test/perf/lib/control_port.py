@@ -3,7 +3,6 @@
 It adds the user's token from the file the service wrote. An older service
 writes no such file and needs none: the call goes out as it is.
 """
-import ipaddress
 import os
 import stat
 import sys
@@ -15,9 +14,6 @@ HEADER = "X-JM-Control-Token"
 
 def token_file(port):
     """Where the service on this port keeps its token."""
-    named = os.environ.get("JM_CONTROL_TOKEN_FILE")
-    if named:
-        return named
     root = os.environ.get("JM_APP_ISOLATION_ROOT")
     if not root:
         base = (os.path.expanduser("~/Library/Application Support") if sys.platform == "darwin"
@@ -27,10 +23,14 @@ def token_file(port):
 
 
 def token(url):
-    """The token for this URL, or None. Never print it."""
+    """The token for this URL, or None. Never print it.
+
+    Only for 127.0.0.1: another user can hold the same port at ::1 or at another
+    127.x address, and the name "localhost" can lead there.
+    """
     parts = urllib.parse.urlsplit(url)
     try:
-        if parts.scheme != "http" or not ipaddress.ip_address(parts.hostname).is_loopback:
+        if parts.scheme != "http" or parts.hostname != "127.0.0.1":
             return None
         fd = os.open(token_file(parts.port or 80), os.O_RDONLY | os.O_NOFOLLOW)
     except (ValueError, OSError):
@@ -47,7 +47,9 @@ def urlopen(url, timeout):
     """urllib.request.urlopen with the token. url is a string or a Request."""
     req = url if isinstance(url, urllib.request.Request) else urllib.request.Request(url)
     value = token(req.full_url)
-    if value:
-        # Not sent on to another address if the answer is a redirect.
-        req.add_unredirected_header(HEADER, value)
-    return urllib.request.urlopen(req, timeout=timeout)
+    if not value:
+        return urllib.request.urlopen(req, timeout=timeout)
+    # Not sent on to another address if the answer is a redirect, and not to a
+    # proxy from the environment.
+    req.add_unredirected_header(HEADER, value)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)

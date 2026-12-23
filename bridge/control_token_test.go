@@ -14,6 +14,10 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
+// Written out here and not read from controlport.Routes: a wrong row there must
+// not change what this test expects.
+var openControlRoutes = []string{"/", "/health", "/metrics"}
+
 // A new route must get a row in controlport.Routes: open or not, and why. A
 // row for a route that is gone must go too.
 func TestEveryControlRouteHasADecision(t *testing.T) {
@@ -59,6 +63,7 @@ func TestControlRoutesNeedTheToken(t *testing.T) {
 	defer client.CloseIdleConnections()
 	wrong := strings.Repeat("0", len(s.Token()))
 	for _, route := range controlport.Routes {
+		private := !slices.Contains(openControlRoutes, route.Pattern)
 		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
 			for _, tc := range []struct {
 				name   string
@@ -69,7 +74,8 @@ func TestControlRoutesNeedTheToken(t *testing.T) {
 				{"old header", http.Header{localControlHeader: {"1"}}, false},
 				{"wrong token", http.Header{localControlHeader: {"1"}, controlport.Header: {wrong}}, false},
 				{"empty token", http.Header{localControlHeader: {"1"}, controlport.Header: {""}}, false},
-				{"two tokens", http.Header{controlport.Header: {wrong, s.Token()}}, false},
+				{"a wrong token and the token", http.Header{controlport.Header: {wrong, s.Token()}}, false},
+				{"the token and a wrong token", http.Header{controlport.Header: {s.Token(), wrong}}, false},
 				{"token", http.Header{controlport.Header: {s.Token()}}, true},
 			} {
 				req, err := http.NewRequest(method, "http://"+s.Addr()+route.Pattern+"?token="+s.Token(), nil)
@@ -82,14 +88,14 @@ func TestControlRoutesNeedTheToken(t *testing.T) {
 					t.Fatal(err)
 				}
 				resp.Body.Close()
-				if route.Access == controlport.NeedsToken && resp.Header.Get("Cache-Control") != "no-store" {
+				if private && resp.Header.Get("Cache-Control") != "no-store" {
 					t.Errorf("%s %s: a client may store the answer and the token", method, route.Pattern)
 				}
 				refused := resp.StatusCode == http.StatusForbidden && resp.Header.Get(controlport.RefusedHeader) == "1"
-				if want := !tc.let && route.Access == controlport.NeedsToken; refused != want {
+				if want := !tc.let && private; refused != want {
 					t.Errorf("%s %s with %s: status %d, refused %v, want %v", method, route.Pattern, tc.name, resp.StatusCode, refused, want)
 				}
-				if tc.let && route.Access == controlport.NeedsToken && resp.StatusCode != reached {
+				if tc.let && private && resp.StatusCode != reached {
 					t.Errorf("%s %s with the token: status %d, the handler was not reached", method, route.Pattern, resp.StatusCode)
 				}
 			}

@@ -2,6 +2,7 @@ package controlport
 
 import (
 	"crypto/subtle"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -12,7 +13,9 @@ const (
 	logsPerTime = 6
 )
 
-const refusal = "this route needs the control token of the user who runs JuiceMount (docs/control-port.md)\n"
+// refusal has the shape of the routes' own error answers. A client that knows
+// nothing of the token then shows an error and not an empty success.
+const refusal = `{"ok":false,"error":"this route needs the control token of the user who runs JuiceMount (docs/control-port.md)"}` + "\n"
 
 // Guard lets a request through to mux when its route is open or when it
 // carries the token. SelfAuth names patterns that check callers themselves
@@ -25,6 +28,8 @@ type Guard struct {
 	// the token, and the route is the registered pattern, not the caller's
 	// text.
 	Log func(route, why string, notLogged int)
+	// Refused runs before a refusal is answered.
+	Refused func()
 
 	mu          sync.Mutex
 	windowStart time.Time
@@ -48,8 +53,13 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			why = "no token"
 		}
 		g.log(pattern, why)
+		if g.Refused != nil {
+			g.Refused()
+		}
 		w.Header().Set(RefusedHeader, "1")
-		http.Error(w, refusal, http.StatusForbidden)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, refusal)
 		return
 	}
 	h.ServeHTTP(w, r)

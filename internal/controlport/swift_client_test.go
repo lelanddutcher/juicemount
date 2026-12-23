@@ -82,6 +82,9 @@ func TestSwiftClient(t *testing.T) {
 		t.Fatalf("without a file: %q", got)
 	}
 
+	if !sandboxed {
+		tokenOnlyTo127001(t, "Swift", func(u string) { ask(u)() })
+	}
 	if sandboxed {
 		other, _, _ := service(t, "127.0.0.1:0", true)
 		_, port, _ := net.SplitHostPort(other)
@@ -89,6 +92,58 @@ func TestSwiftClient(t *testing.T) {
 		if got := ask("http://" + other + "/spool")(); !strings.HasPrefix(got, "403 ") {
 			t.Fatalf("the extension's sandbox can read another file: %q", got)
 		}
+	}
+}
+
+// TestSwiftShowsARefusal runs the app's own calls (JM_CONTROL_REFUSAL_PROBE,
+// built from app/JuiceMount/Tests/ControlRefusalProbe.swift) against the real
+// guard. When it refuses them, every one must end in a sentence for the user.
+func TestSwiftShowsARefusal(t *testing.T) {
+	probe := os.Getenv("JM_CONTROL_REFUSAL_PROBE")
+	if probe == "" {
+		t.Skip("needs JM_CONTROL_REFUSAL_PROBE")
+	}
+	for _, mode := range []string{"refused", "accepted"} {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := &Guard{Mux: http.NewServeMux(), Token: NewToken()}
+		for path, answer := range map[string]struct {
+			status int
+			body   string
+		}{
+			"/cache-clear": {200, `{"ok":true,"files_removed":3,"bytes_freed_gb":1.5}`},
+			"/reclaim":     {500, `{"ok":false,"error":"tmutil failed"}`},
+			"/verify-pins": {500, "not JSON"},
+			"/spool": {200, `{"enabled":true,"pending_files":2,"pending_symlinks":0,"pending_bytes":10,"in_progress":0,
+				"stalled_files":0,"failed_files":0,"declined_files":0,"entries":[]}`},
+			"/eject-now": {200, `{"ok":true,"available":true,"state":"RETIRED"}`},
+		} {
+			g.Mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
+				if mode == "refused" {
+					t.Errorf("%s ran", path)
+				}
+				w.WriteHeader(answer.status)
+				_, _ = w.Write([]byte(answer.body))
+			})
+		}
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		path := tokenPath(t, port)
+		if mode == "accepted" {
+			if err := Publish(path, g.Token); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srv := &http.Server{Handler: g}
+		go func() { _ = srv.Serve(l) }()
+		out, err := exec.Command(probe, mode, l.Addr().String()).CombinedOutput()
+		t.Logf("%s\n%s", mode, out)
+		if err != nil {
+			t.Errorf("%s: %v", mode, err)
+		}
+		_ = srv.Close()
+		_ = os.Remove(path)
 	}
 }
 
