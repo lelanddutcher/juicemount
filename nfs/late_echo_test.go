@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/metadata"
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
 )
 
 // echoServer speaks enough of the Redis protocol for PUBLISH and SUBSCRIBE. It
@@ -109,6 +111,23 @@ func (s *echoServer) deliver(t *testing.T, op string) {
 	t.Fatalf("no %q event was published", op)
 }
 
+// saveAgain saves as macOS does over a name that it can find: it empties the
+// file and writes it. A name that it cannot find becomes a new file.
+func (c *macClient) saveAgain(name string, body []byte) bool {
+	st, fh := c.lookup(name)
+	if st != stOK {
+		return c.save(name, body)
+	}
+	st, _ = c.call("SETATTR size=0 "+name, &struct {
+		rpc.Header
+		FH                                 []byte
+		Mode, UID, GID, SetSize            uint32
+		Size                               uint64
+		Atime, Mtime, OnlyIfTheCtimeIsThis uint32
+	}{hdr(nfsc.NFSProc3SetAttr), fh, 0, 0, 0, 1, 0, 0, 0, 0})
+	return st == stOK && c.write(fh, body) == stOK
+}
+
 // Redis sends each of the app's own changes back to it, sometimes late. The
 // name can hold a newer save by then, which the old change must not touch.
 func TestLateEchoLeavesTheNewerSave(t *testing.T) {
@@ -130,7 +149,7 @@ func TestLateEchoLeavesTheNewerSave(t *testing.T) {
 		{"delete, after the upload of the new save and before the next one", func(t *testing.T, a *timeoutApp, c *macClient, s *echoServer) bool {
 			ok := c.save("/x", old) && a.uploaded(20*time.Second) == 0 && c.remove("/x") == stOK && c.save("/x", old) && a.uploaded(20*time.Second) == 0
 			s.deliver(t, "delete")
-			return ok && c.save("/x", body)
+			return ok && c.saveAgain("/x", body)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
