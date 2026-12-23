@@ -185,7 +185,6 @@ func TestNoSecondScanAfterTheListIsWhole(t *testing.T) {
 	} {
 		l := newFeedLab(t)
 		l.start()
-		l.wait("the first catch-up is over", func() bool { return !l.rc.catchUpPending() })
 		before := l.scans.Load()
 		l.rc.syncMu.Lock() // a SCAN runs
 		done := make(chan struct{})
@@ -352,7 +351,6 @@ func TestGapRightAfterAScanDoesNotCountAgainstIt(t *testing.T) {
 	t.Setenv("JM_RECONCILE_BACKSTOP_SEC", "3600") // no look at rc.mu for the rhythm
 	l := newFeedLab(t)
 	l.start()
-	l.wait("the first catch-up is over", func() bool { return !l.rc.catchUpPending() })
 	l.rc.noteFeedSession(time.Now().Add(-time.Minute)) // no wait for the link to hold
 	first := l.scans.Load() + 1
 	var once sync.Once

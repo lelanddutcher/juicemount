@@ -308,7 +308,7 @@ func (l *feedLab) wait(what string, ok func() bool) {
 func (l *feedLab) start() {
 	l.t.Helper()
 	l.rc.Start()
-	l.wait("the first session is trusted", func() bool { return l.state() == keyspaceEnabled })
+	l.wait("the first session is trusted", func() bool { return l.state() == keyspaceEnabled && !l.rc.catchUpPending() })
 	l.sees("media/a.mov", 100)
 }
 
