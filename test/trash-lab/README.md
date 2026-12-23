@@ -35,6 +35,10 @@ its data folder.
 `JM_LAB_MANAGER_IMAGE`, `JM_LAB_RESPPROXY_IMAGE` and `JM_LAB_BIN` (a folder
 with `jm5` and `jmfarm`) test things built elsewhere.
 
+One setting differs from a real install: the proxy may reuse its local ports
+at once (`net.ipv4.tcp_tw_reuse`). Without it, making the 100,000 entries in a
+minute can use up the proxy's ports, and it refuses some of the deletes.
+
 What it does not show: a real Mac (macOS keeps its own caches on top of the
 NFS server), a real NAS, and the hour that JuiceFS waits before it deletes the
 objects of an emptied trash.
