@@ -3023,7 +3023,8 @@
     const params = new URLSearchParams();
     if (kind === 'gc') {
       const dry = card.querySelector('[data-field="dry-run"]');
-      if (dry && dry.checked) params.set('dry_run', 'true');
+      // The server deletes only on an explicit dry_run=false.
+      params.set('dry_run', dry && !dry.checked ? 'false' : 'true');
     } else if (kind === 'warmup') {
       const pathInput = card.querySelector('[data-field="path"]');
       const p = (pathInput && pathInput.value || '').trim();
