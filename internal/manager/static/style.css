@@ -1057,6 +1057,8 @@ main {
   font-style: italic;
 }
 .trash-pager { margin: 0.5rem 0; text-align: center; }
+#trash-search { width: 100%; max-width: 28rem; box-sizing: border-box; }
+#trash-error { white-space: pre-line; }
 
 .trash-modal {
   position: fixed;

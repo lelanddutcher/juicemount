@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### App
+
+- **Search window:** the arrow keys move through the results while you type.
+  Command-Y opens and closes a preview that follows the selection (Space only
+  does it when the list has the focus). The folder menu lists the real folders
+  of the volume. When the volume is unmounted, the old results and the folder
+  choice go away. The "._" files that macOS writes next to a file are no longer
+  in the results.
+
 ### Server
 
 - **Client keys can no longer write to the backup folder.** The storage keys of
@@ -20,6 +29,25 @@
   delete in 8 days, and the space of deleted files comes back 8 days later. It stays
   off if `.env` says `JM_OBJ_VERSIONING=off` or if less than 15 % of the disk is
   free. Overview warns while it is off.
+- The Trash tab works in the standard install, where the Manager has no mount
+  of the volume. It lists deleted files, newest first, with a deleted folder as
+  one row, and finds them by name. A restore brings back the contents, times,
+  mode and attributes, and a folder with everything the trash still holds from
+  it; other people see the folder appear complete. It never replaces a file:
+  if the name is in use, the restored one gets a new name. If the original
+  folder is gone for good, the file goes to "Restored from Trash" at the top of
+  the volume, and the page says so. "Empty trash" first counts, and then
+  deletes exactly what it counted. If a folder restore was interrupted, the
+  count includes the items that are inside the folder already, and the page
+  says how many. Every change is made by JuiceFS's own code
+  in a short helper process, with the `bg` login that gc uses.
+- The farm no longer fills the trash with its own files. It replaced each
+  clip's manifest several times, and every old copy stayed for the retention
+  time. Files that users delete still go to the trash. Unfinished files of a
+  farm that was killed are removed after a day.
+- With a mount, the Trash tab shows a deleted file's name without the numbers
+  that JuiceFS puts in front of it, and restores it under that name.
+
 - Link becomes ready on a NAS that cannot reach GitHub. Headscale asked GitHub
   for a newer version with nearly every command. Where a firewall drops such
   traffic, each command took 30 s, the Manager stopped waiting after 10 s, and

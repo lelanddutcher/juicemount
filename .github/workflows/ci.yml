@@ -147,6 +147,9 @@ jobs:
           # one per package, since packages run in parallel).
           JM_TEST_SMARTFOLDERS_META_REDIS: redis://127.0.0.1:6379/10
           JM_TEST_SMARTFOLDERS_JFS_REDIS: redis://127.0.0.1:6379/9
+          # The trash tests format throwaway volumes too (each DB is flushed).
+          JM_TEST_TRASH_REDIS: redis://127.0.0.1:6379/3
+          JM_TEST_TRASH_MANAGER_REDIS: redis://127.0.0.1:6379/2
           # The continuity binder formats throwaway volumes too (flushed).
           JM_TEST_CONTINUITY_REDIS: redis://127.0.0.1:6379/11
           JM_TEST_METADATA_REDIS: redis://127.0.0.1:6379/14
@@ -349,6 +352,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
             app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
           "$scratch/serving-agent-decision-probe"
+          swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
+            app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift
+          "$scratch/search-navigation-probe"
           export P96_PRIVATE_TMPDIR="$scratch"
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py
