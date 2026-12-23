@@ -179,8 +179,15 @@ func TestSymlinkDanglingTarget(t *testing.T) {
 // materialized by the drainer on reconnect.
 func newSymlinkSpoolTestFS(t *testing.T) (*juiceFS, string, *SpoolStore, *Drainer) {
 	t.Helper()
-	useSpoolFixtureMutationBound(t)
 	fuseRoot := t.TempDir()
+	jfs, spool, drainer := newSpoolTestFSOn(t, fuseRoot)
+	return jfs, fuseRoot, spool, drainer
+}
+
+// newSpoolTestFSOn is one app over the volume at fuseRoot.
+func newSpoolTestFSOn(t *testing.T, fuseRoot string) (*juiceFS, *SpoolStore, *Drainer) {
+	t.Helper()
+	useSpoolFixtureMutationBound(t)
 
 	store, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db"))
 	if err != nil {
@@ -210,7 +217,7 @@ func newSymlinkSpoolTestFS(t *testing.T) (*juiceFS, string, *SpoolStore, *Draine
 		_ = store.Close()
 	})
 
-	return &juiceFS{handler: handler}, fuseRoot, spool, drainer
+	return &juiceFS{handler: handler}, spool, drainer
 }
 
 // TestSymlinkOfflineDeferAndReconnect is the release-blocking offline-symlink

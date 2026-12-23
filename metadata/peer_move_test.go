@@ -556,3 +556,44 @@ func TestWhoWaitsForAMovingFolder(t *testing.T) {
 	}
 	r.s.endMove(m)
 }
+
+// A client of an older version counts its temporary inodes from 1, and sends one
+// that this client uses now, for a row or for a handle whose row has its real
+// inode since the upload.
+func TestAnEventDoesNotTakeATemporaryInodeInUse(t *testing.T) {
+	const taken = 1<<63 | 1
+	for _, session := range []bool{true, false} {
+		for _, uploaded := range []bool{true, false} {
+			for _, op := range []string{"create", "rename"} {
+				r := newPeerRig(t, openTestStore(t))
+				r.put(t, MakeEntry("a", true, 0, peerMtime, 20))
+				r.put(t, MakeEntry("b", true, 0, peerMtime, 21))
+				mine := MakeEntry("a/take.mov", false, 0, peerMtime, taken)
+				mine.LocalOnly = true
+				r.put(t, mine)
+				if uploaded {
+					r.put(t, MakeEntry("a/take.mov", false, 0, peerMtime, 22))
+				}
+				if !session {
+					r.rc.keyspaceRequeue.Store(nil)
+				}
+				evt := MetadataEvent{Op: op, Path: "b/cut.prproj", Inode: taken, Size: 7, Mtime: peerMtime.Unix()}
+				if op == "rename" {
+					evt.OldPath = "b/cut.tmp"
+				}
+				r.rc.applyEvent(evt)
+				if e := r.s.LookupByInode(taken); e == nil || e.Path != "a/take.mov" {
+					t.Errorf("session %v, uploaded %v, %s: the handle of a/take.mov leads to %+v", session, uploaded, op, e)
+				}
+				if e := r.s.LookupByPath("a/take.mov"); e == nil {
+					t.Errorf("session %v, uploaded %v, %s: a/take.mov is gone", session, uploaded, op)
+				}
+				if session && !r.wasRequeued(21) {
+					t.Errorf("uploaded %v, %s: the sender's folder is not read", uploaded, op)
+				} else if e := r.s.LookupByPath("b/cut.prproj"); !session && (e == nil || e.Inode == taken) {
+					t.Errorf("uploaded %v, %s: the sender's file is %+v, want it with a number of its own", uploaded, op, e)
+				}
+			}
+		}
+	}
+}
