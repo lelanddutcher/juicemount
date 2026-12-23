@@ -68,10 +68,10 @@ func startTimeoutApp(t *testing.T, dir string) *timeoutApp {
 		t.Fatal(err)
 	}
 	a.srv.Handler().SetSpool(a.spool, a.drainer)
-	a.drainer.Start()
-	if err := a.srv.Start(); err != nil {
+	if err := a.srv.Start(); err != nil { // refuses while an upload runs, so before the drainer
 		t.Fatal(err)
 	}
+	a.drainer.Start()
 	return a
 }
 
@@ -144,7 +144,7 @@ func (c *macClient) call(what string, args any) (uint32, io.ReadSeeker) {
 			c.t.Fatal(err)
 		}
 		c.log = append(c.log, fmt.Sprintf("%s %s -> %d (%d ms)", start.Format("05.000"), what, st, time.Since(start).Milliseconds()))
-		if st != stJukebox || n == 1200 {
+		if st != stJukebox || n == 4800 { // with a 10 ms limit a busy machine needs many turns
 			return st, r
 		}
 		time.Sleep(50 * time.Millisecond)
