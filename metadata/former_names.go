@@ -141,12 +141,6 @@ func (rc *RedisClient) FolderInode(dir string) (uint64, error) {
 	return e.Inode, nil
 }
 
-// OwnContent reports whether a file with this inode, length and date is what
-// this process itself wrote lately (own_marks.go).
-func (s *Store) OwnContent(inode uint64, size int64, mtime time.Time) bool {
-	return s.ownBytes(inode, size, mtime)
-}
-
 // RereadFile has the live push session read the folders that can hold the file:
 // the ones the volume names, and the one this mirror had it in. When these are
 // one folder, it is a folder above that has another name.

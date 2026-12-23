@@ -258,7 +258,9 @@ func TestChangeInTheKernelsBlindTimeStaysInPlace(t *testing.T) {
 						k.change(dest, func(dest string) {
 							_ = os.Chmod(dest, 0o644)
 							change(dest)
-							_ = os.Chmod(dest, mode)
+							if when != "after the chmod" { // else it can be written, as the upload made it
+								_ = os.Chmod(dest, mode)
+							}
 						})
 					}
 					if change != nil && when == "before the upload" {
@@ -506,6 +508,11 @@ func TestBaseOfASaveIsWhatThisMacShowed(t *testing.T) {
 			k.change(dest, func(dest string) { swapFile(t, dest, theirs) })
 			listAsFeed(t, jfs, dest, name)
 			openedHere(t, jfs, dest)
+		}, true},
+		"it is this Mac's own write into the file": {func(t *testing.T, jfs *juiceFS, d *Drainer, k *staleKernel, dest string) {
+			overwrite(t, dest, theirs, false)
+			now := backendIdentity(t, dest)
+			jfs.handler.store.NoteOwnBytes(name, now.Len, time.Unix(0, now.MtimeNs-1e6), time.Unix(0, now.MtimeNs+1e6))
 		}, true},
 		"it is an upload of ours that did not end": {func(t *testing.T, jfs *juiceFS, d *Drainer, k *staleKernel, dest string) {
 			e := writeSpoolEntry(t, d.spool, name, theirs)

@@ -212,7 +212,8 @@ func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, e
 		return metadata.SpoolBase{}, nil
 	}
 	base := metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: now.Inode, MtimeNs: now.MtimeNs, CtimeNs: now.CtimeNs, Len: now.Size}
-	if d.placedNow(now) || d.spool.Meta().Owner().OwnContent(now.Inode, now.Size, time.Unix(0, now.MtimeNs)) {
+	if d.placedNow(now) || // or this Mac's own write into that file
+		(e.Inode == now.Inode && d.spool.Meta().Owner().OwnBytesMarked(name, now.Size, time.Unix(0, now.MtimeNs))) {
 		return base, nil
 	}
 	if !e.LocalOnly && !syntheticInode(e.Inode) && (e.Inode != now.Inode || e.Size != now.Size || !sameDate(e, now.MtimeNs)) {
