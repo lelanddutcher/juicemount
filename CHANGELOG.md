@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### App
+
+- The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
+  run `defaults write com.juicemount.app engineLevel -string direct` and open
+  it again. A helper process then reads and writes the volume, with no mount,
+  no check for macFUSE and no prompt about it. Set `fuse` in the same way to go
+  back; saves that wait for upload are kept. This level still has known faults
+  with files that change on the server, so do not use it for real work yet.
+- At `direct` the helper gets the same settings as a mount. Before, a Mac at
+  this level could do clean-up and metadata backup work that belongs to the
+  server, and pinned files never downloaded.
+- An unknown `engineLevel` stops the start with a message. So do the levels
+  `reads` to `writes` in the installed app: they never worked there, and the
+  app ignored them without a word. `/health` and the log name the level in use.
+
 ### Server
 
 - Link becomes ready on a NAS that cannot reach GitHub. Headscale asked GitHub
