@@ -45,11 +45,7 @@ func setRedisEdge(t *testing.T, x *boundCacheFixture, parent uint64, name string
 // mirrorFolder is what the app does when it reads the folder's parent again.
 func mirrorFolder(t *testing.T, x *boundCacheFixture, inode uint64, sec int64) {
 	t.Helper()
-	e := metadata.MakeEntry("media", true, 0, time.Unix(sec, 123), inode)
-	e.MtimeNsecKnown = true
-	if err := x.store.Insert(e); err != nil {
-		t.Fatal(err)
-	}
+	folderRead(t, x, folderRow("media", inode, sec))
 }
 
 // pinWith pins the clip. between runs after the bytes were read and before the

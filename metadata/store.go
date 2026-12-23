@@ -2199,8 +2199,8 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 			}
 		}
 	}
-	// A directory content callback invalidates every cached slice mapping,
-	// including those owned by an accepted replacement elsewhere in the tree.
+	// A directory content callback drops the path-keyed read caches below it,
+	// also those of an accepted replacement in that tree.
 	// Refuse an admitted directory before any row or callback in this batch can
 	// change; a later reconciliation can retry after the publication is cleaned.
 	if reconcile && len(protected.paths) != 0 {

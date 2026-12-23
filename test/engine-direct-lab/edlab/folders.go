@@ -3,7 +3,9 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"slices"
 	"sync"
@@ -14,7 +16,8 @@ import (
 // caseFolders: a 4 GiB file is open, and 100 small files are read again and
 // again, while the teammate makes a folder every second elsewhere. All bytes are
 // on this machine's disk, so what a read costs is a question to the server. A
-// new folder changes no file and must add none.
+// new folder changes no file and must add none. With -files N, N more files are
+// pinned; they must stay ready, and none may be made again.
 //
 // The case prints the start and the end of the measured minute, so that the
 // server's own log can count the questions in it.
@@ -37,6 +40,11 @@ func caseFolders(l *lab, r *result) {
 		must(err, "4 GiB file")
 	})
 	must(big.Close(), "4 GiB file")
+	pins := l.dir + "/pinned"
+	must(os.MkdirAll(mate+"/"+pins, 0o755), "folder to pin")
+	for i := range l.files {
+		must(os.WriteFile(fmt.Sprintf("%s/%s/shot-%03d.mov", mate, pins, i), content(uint64(7000+i), piece), 0o644), "file to pin")
+	}
 	l.startApp(4000)
 	l.visible(l.dir+"/big.mov", chunks*chunk)
 	l.visible(fmt.Sprintf("%s/small-%03d", l.dir, small-1), piece)
@@ -78,6 +86,13 @@ func caseFolders(l *lab, r *result) {
 		pass()
 		time.Sleep(2 * time.Second)
 	}
+	if l.files > 0 {
+		l.visible(fmt.Sprintf("%s/shot-%03d.mov", pins, l.files-1), piece)
+		must(post("http://"+httpAddr+"/pin?path="+url.QueryEscape(appVolume+"/"+pins)), "pin")
+		l.pinsReady(l.files)
+		time.Sleep(2 * time.Second)
+	}
+	made, lowest := l.pinGenerations(), l.files
 	took = nil
 	stop := make(chan struct{})
 	folders := make(chan int)
@@ -94,6 +109,9 @@ func caseFolders(l *lab, r *result) {
 				if os.Mkdir(fmt.Sprintf("%s/runs/other-%d", mate, time.Now().UnixNano()), 0o755) == nil {
 					n++
 				}
+				if l.files > 0 {
+					lowest = min(lowest, l.readyFiles())
+				}
 			}
 		}
 	}()
@@ -109,10 +127,45 @@ func caseFolders(l *lab, r *result) {
 	r.set("from_unix", begin.Unix())
 	r.set("to_unix", finish.Unix())
 	r.set("passes_of_164_reads", passes)
+	if l.files > 0 {
+		again := 0
+		for name, generation := range l.pinGenerations() {
+			if made[name] != generation {
+				again++
+			}
+		}
+		r.set("pins", l.files)
+		r.set("pins_ready_lowest", lowest)
+		r.set("pins_made_again_at_the_end", again)
+		r.check("the pinned files stayed ready", lowest == l.files && again == 0, "lowest %d of %d, %d made again", lowest, l.files, again)
+	}
 	slices.Sort(took)
 	r.set("read_median_ms", round(took[len(took)/2]*1000))
 	r.set("read_95_percent_ms", round(took[len(took)*95/100]*1000))
 	r.set("read_longest_ms", round(took[len(took)-1]*1000))
 	r.check("every read gave the right bytes", wrong == 0, "%d wrong", wrong)
 	l.rec.report(r)
+}
+
+// pinGenerations names each pin's incarnation: a pin that is made again gets
+// another one.
+func (l *lab) pinGenerations() map[string]string {
+	out := map[string]string{}
+	db, err := sql.Open("sqlite", "file:"+state+"/pin.db?mode=ro&_pragma=busy_timeout(2000)")
+	if err != nil {
+		return out
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT path,pin_generation FROM pinned_files`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, generation string
+		if rows.Scan(&name, &generation) == nil {
+			out[name] = generation
+		}
+	}
+	return out
 }
