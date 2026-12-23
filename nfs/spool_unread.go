@@ -42,8 +42,8 @@ var (
 )
 
 const (
-	unreadLater = "This save is complete on this Mac. The app had no time to check it at start; it checks it now and then uploads it by itself."
-	unreadDead  = "The disk did not answer when this save was read. The save stays on this Mac, and the app tries again every few minutes."
+	unreadLater = "This save is complete on this Mac. The app had no time to check it at start; it checks it now and then uploads it by itself. Until then, the file and the folders above it cannot be renamed or deleted."
+	unreadDead  = "The disk did not answer when this save was read. The save stays on this Mac, and the app tries again every few minutes. Until then, the file and the folders above it cannot be renamed or deleted."
 )
 
 // readPostponed reports whether err says only that the file was not read yet.
@@ -52,7 +52,9 @@ func readPostponed(err error) bool {
 }
 
 // markUnread blocks the name of a save that was not read. Its row is failed, so
-// that no path uploads it; retry and discard leave it alone (isUnread).
+// that no path uploads it; retry and discard leave it alone (isUnread). A row
+// that the database keeps queued (an accepted replacement) stays ready, and the
+// dispatchers leave it alone.
 func (s *SpoolStore) markUnread(r *metadata.SpoolRow, cause error) {
 	s.blockRead(r.NFSPath, r.ID)
 	s.unread.Store(r.ID, unreadReason(cause))
@@ -214,7 +216,8 @@ func (s *SpoolStore) settleUnread(id int64) error {
 	if err != nil {
 		return err
 	}
-	if r.DrainState != metadata.DrainFailed || r.QualificationHold != "" || r.RetiredBy != 0 {
+	queued := r.DrainState == metadata.DrainReady
+	if !queued && r.DrainState != metadata.DrainFailed || r.QualificationHold != "" || r.RetiredBy != 0 {
 		s.unread.Delete(id)
 		return nil
 	}
@@ -245,7 +248,7 @@ func (s *SpoolStore) settleUnread(id int64) error {
 		s.unread.Delete(id)
 		return nil
 	}
-	if !r.PauseSince.IsZero() && drainPauseNow().Sub(r.PauseSince) >= drainPauseCap {
+	if !queued && !r.PauseSince.IsZero() && drainPauseNow().Sub(r.PauseSince) >= drainPauseCap {
 		s.unread.Delete(id) // it failed for good before; only the user retries it
 		return nil
 	}
@@ -258,7 +261,10 @@ func (s *SpoolStore) settleUnread(id int64) error {
 	shard.Lock()
 	defer shard.Unlock()
 	reset := s.meta.ResetForRetry
-	if !r.PauseSince.IsZero() {
+	switch {
+	case queued:
+		reset = func(int64) (bool, error) { return true, nil }
+	case !r.PauseSince.IsZero():
 		reset = s.meta.ResumeFailedPaused
 	}
 	// Reserve before the change of state, as retryFailed does, and publish the

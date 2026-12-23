@@ -618,7 +618,8 @@ func (r *Runtime) prepareSpool(h *jmnfs.JuiceMountHandler) error {
 		r.cleanup.Add(leases.Stop)
 	}
 	h.SetSpool(ss, dr)
-	r.rc.SetSpoolGuard(ss.HasPending)
+	r.rc.SetSpoolGuard(ss.KeepsName)
+	r.rc.SetUploadProbe(ss.HasPending)
 	r.spool = ss
 	r.drainer.Store(dr)
 	jmlog.Info("spool ready", "dir", cfg.SpoolDir, "capacity_gb", float64(capacity)/(1<<30))

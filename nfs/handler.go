@@ -2104,7 +2104,7 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 		if (h.fdPool != nil && h.fdPool.HasOpenRefs(fusePath)) || h.hasOpenReadHandle(filename, 0) {
 			return
 		}
-		if spool := h.spool.Load(); spool != nil && (spool.HasPending(filename) || spool.heldName(filename)) {
+		if spool := h.spool.Load(); spool != nil && spool.KeepsName(filename) {
 			return
 		}
 		// V2.3 G0: a plain-dir mountpoint (kext not loaded / mount absent)
@@ -2771,7 +2771,7 @@ func (h *JuiceMountHandler) tryRecoverEvicted(inode uint64) (*metadata.Entry, bo
 	// the spool. Recover straight from the spool shadow and skip the doomed
 	// (2s-timeout) Lstat entirely — HasPending keys by the same no-leading-slash
 	// store path scheme used to build the FUSE path below.
-	if spool := h.spool.Load(); spool != nil && spool.HasPending(strings.TrimLeft(shadow.Path, "/")) {
+	if spool := h.spool.Load(); spool != nil && spool.KeepsName(strings.TrimLeft(shadow.Path, "/")) {
 		recovered := h.store.RecoverShadow(shadow, inode)
 		jmlog.Info("FromHandle recovered spool-pending evicted entry",
 			"inode", fmt.Sprintf("%x", inode),
@@ -3144,7 +3144,7 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 				// sidecars are transient metadata; a lingering cache entry is
 				// harmless (overwritten on the next create), so keeping it is
 				// strictly safer than risking a STALE on Finder's open handle.
-			} else if spool := jfs.handler.spool.Load(); spool != nil && (spool.HasPending(filename) || spool.heldName(filename)) {
+			} else if spool := jfs.handler.spool.Load(); spool != nil && spool.KeepsName(filename) {
 				// QA-30 Layer D, on-Stat purge twin (2026-06-28): NEVER purge a
 				// spool-pending file. A file Finder wrote-and-closed sits in the
 				// spool — no active writer, no open FD, not yet on FUSE — until
@@ -4467,7 +4467,7 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 						"path", filename)
 					return nil, err
 				}
-				if spool := jfs.handler.spool.Load(); spool != nil && (spool.HasPending(filename) || spool.heldName(filename)) {
+				if spool := jfs.handler.spool.Load(); spool != nil && spool.KeepsName(filename) {
 					// QA-30 Layer D twin (2026-06-28): spool-pending file —
 					// written+closed but not yet drained, so FUSE ENOENT is
 					// expected, not a phantom. Purging it destroys the cache

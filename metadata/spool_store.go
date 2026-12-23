@@ -1462,6 +1462,27 @@ func (s *SpoolStore) Delete(id int64) error {
 	return nil
 }
 
+// DeleteFailed removes a failed row that is still as the caller listed it, and
+// reports whether it did. Otherwise the save went on, or it is now held for a
+// reason that the caller did not see.
+func (s *SpoolStore) DeleteFailed(r *SpoolRow) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.checkReplacementLocked(r.ID); err != nil {
+		return false, err
+	}
+	if err := rejectCompletionHold(s.db, r.ID); err != nil {
+		return false, err
+	}
+	res, err := s.db.Exec(`DELETE FROM spool_entries WHERE id=? AND drain_state=? AND qualification_hold=? AND spool_file=?`,
+		r.ID, DrainFailed, r.QualificationHold, r.SpoolFile)
+	if err != nil {
+		return false, fmt.Errorf("spool delete failed row %d: %w", r.ID, err)
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 // DeleteDone removes done rows older than cutoff. Garbage collection for
 // the audit trail; safe to call on a timer.
 func (s *SpoolStore) DeleteDone(cutoff time.Time) (int64, error) {

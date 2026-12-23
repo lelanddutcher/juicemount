@@ -904,6 +904,9 @@ func (d *Drainer) dispatchLoop() {
 				if d.spool.pendingAncestor(row.NFSPath) {
 					continue
 				}
+				if _, unread := d.spool.isUnread(row.ID); unread {
+					continue // checkUnread proves the bytes first
+				}
 				// Skip a row whose lane is full, so a large file is not
 				// stuck behind a burst of small ones (and the reverse).
 				if lane := d.laneFor(row.Size); len(lane) >= cap(lane) {

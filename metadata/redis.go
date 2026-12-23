@@ -320,7 +320,7 @@ type RedisClient struct {
 	// error 100070).
 	//
 	// Injected (not imported) to avoid a metadata→nfs import cycle: the bridge
-	// wires it via SetSpoolGuard to nfs.SpoolStore.HasPending after both the
+	// wires it via SetSpoolGuard to nfs.SpoolStore.KeepsName after both the
 	// SpoolStore and this RedisClient exist.
 	//
 	// CONCURRENCY (review FIX 1): production wiring order is rc.Start() (which
@@ -333,6 +333,8 @@ type RedisClient struct {
 	// loadSpoolGuard. nil pointer = no spool configured = the pre-spool no-op
 	// (default).
 	spoolPending atomic.Pointer[spoolGuardFunc]
+	// uploadPending: SetUploadProbe.
+	uploadPending atomic.Pointer[spoolGuardFunc]
 
 	// keyspaceRequeue re-enqueues a directory inode into the live push
 	// coalescer. Wired to inodeCoalescer.add while a subscription is up,
@@ -649,8 +651,9 @@ type spoolGuardFunc func(volRelPath string) bool
 
 // SetSpoolGuard wires the write-spool membership probe used by QA-30 Layer D
 // in scopedPrune AND syncMetadata's full-SCAN prune (see the spoolPending
-// field). fn(volRelPath) must return true while volRelPath has a live,
-// not-yet-drained spool entry — production passes nfs.SpoolStore.HasPending.
+// field). fn(volRelPath) must return true while volRelPath has a save on this
+// Mac only: one that uploads, one that waits for its check after a start, or
+// one that is set aside. Production passes nfs.SpoolStore.KeepsName.
 // Keyed in the store/JuiceFS-internal path scheme (no leading slash, no mount
 // prefix), which is exactly a prune candidate's Entry.Path, so no conversion is
 // needed at the call site.
@@ -681,6 +684,28 @@ func (rc *RedisClient) loadSpoolGuard() spoolGuardFunc {
 		return *p
 	}
 	return nil
+}
+
+// SetUploadProbe wires the narrower question of the attr push and the event
+// feed: does this Mac upload the name, so that news about it is its own? A save
+// that is blocked uploads nothing, and a teammate's change of its name is news.
+// Without a probe the spool guard answers.
+func (rc *RedisClient) SetUploadProbe(fn func(volRelPath string) bool) {
+	gf := spoolGuardFunc(fn)
+	rc.uploadPending.Store(&gf)
+}
+
+func (rc *RedisClient) loadUploadProbe() spoolGuardFunc {
+	if p := rc.uploadPending.Load(); p != nil {
+		return *p
+	}
+	return rc.loadSpoolGuard()
+}
+
+// keepsRow reports that a save on this Mac needs the row of p.
+func (rc *RedisClient) keepsRow(p string) bool {
+	guard := rc.loadSpoolGuard()
+	return guard != nil && guard(p)
 }
 
 // subscriptionEventIsEcho reports that a create/update event very likely
@@ -1960,7 +1985,7 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 		// cached JuiceFS slice mapping. Spurious self-echo invalidation is safe.
 		// A teammate's change (not our echo) first, while the consumer still
 		// holds the file's pooled descriptor.
-		if existing != nil && !existing.IsDir && !evt.IsDir && !subscriptionEventIsEcho(evt, existing, rc.loadSpoolGuard()) {
+		if existing != nil && !existing.IsDir && !evt.IsDir && !subscriptionEventIsEcho(evt, existing, rc.loadUploadProbe()) {
 			rc.store.NotifyContentChanged(evt.Path, existing.Inode)
 		}
 		rc.store.NotifyContentInvalidated(evt.Path, evt.IsDir)
@@ -2013,9 +2038,11 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 		// Must precede mirror eviction: the byte-cache consumer resolves the
 		// old inode from this row in order to drop its slice mapping.
 		rc.store.NotifyContentInvalidated(evt.Path, delIsDir)
-		rc.store.DeleteFromCache(evt.Path)
-		if err := rc.store.Delete(evt.Path); err != nil {
-			log.Printf("subscribe apply delete: %v", err)
+		if !rc.keepsRow(evt.Path) { // else the save here makes the name again
+			rc.store.DeleteFromCache(evt.Path)
+			if err := rc.store.Delete(evt.Path); err != nil {
+				log.Printf("subscribe apply delete: %v", err)
+			}
 		}
 		// R1: the mirror is not the only thing holding this path — the NFS layer
 		// pools open FUSE fds keyed by path alone. Dropping only the mirror row
@@ -2036,11 +2063,13 @@ func (rc *RedisClient) applyEventFromSubscription(evt MetadataEvent, generation 
 		// carries the old inode and POSIX rename may replace a cached destination.
 		rc.store.NotifyContentInvalidated(evt.OldPath, renameIsDir)
 		rc.store.NotifyContentInvalidated(evt.Path, renameIsDir)
-		// The OldPath removal is UNGATED: a rename INTO .trash is JuiceFS's
-		// delete-to-trash, and the source row must still be dropped.
+		// A rename INTO .trash is JuiceFS's delete-to-trash, and the source row
+		// must still be dropped. A save that waits here keeps its name.
 		if evt.OldPath != "" {
-			rc.store.DeleteFromCache(evt.OldPath)
-			rc.store.Delete(evt.OldPath)
+			if !rc.keepsRow(evt.OldPath) {
+				rc.store.DeleteFromCache(evt.OldPath)
+				rc.store.Delete(evt.OldPath)
+			}
 			rc.store.NoteDirectoryChanged(path.Dir(evt.OldPath))
 		}
 		// R1: both ends, same reasoning as juiceFS.Rename's local invalidation —

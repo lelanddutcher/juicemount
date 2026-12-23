@@ -264,3 +264,40 @@ func TestHeldRowsFollowARenamedFolder(t *testing.T) {
 		t.Fatal("a folder with a save that can still upload was renamed")
 	}
 }
+
+// DeleteFailed takes a row only as it was listed.
+func TestDeleteFailedTakesOnlyTheListedRow(t *testing.T) {
+	s := newTestStore(t)
+	if err := InitSpoolSchema(s.db); err != nil {
+		t.Fatal(err)
+	}
+	sp := NewSpoolStore(s.db)
+	for _, tc := range []struct {
+		name   string
+		change func(id int64) error
+		took   bool
+	}{
+		{"unchanged", func(int64) error { return nil }, true},
+		{"queued again", func(id int64) error { _, err := sp.ResetForRetry(id); return err }, false},
+		{"held meanwhile", func(id int64) error { return sp.SetAside(id, "the bytes differ") }, false},
+		{"gone", sp.Delete, false},
+	} {
+		id, err := sp.Insert(tc.name+".mov", "/spool/"+tc.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sp.MarkFailed(id, "link down"); err != nil {
+			t.Fatal(err)
+		}
+		listed, err := sp.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tc.change(id); err != nil {
+			t.Fatal(err)
+		}
+		if took, err := sp.DeleteFailed(listed); err != nil || took != tc.took {
+			t.Errorf("%s: took=%v %v, want %v", tc.name, took, err, tc.took)
+		}
+	}
+}

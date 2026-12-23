@@ -117,6 +117,9 @@ func replacementLocalCleanup(phase string) bool {
 // Each role owns a bounded pass; neither claims a row while waiting for capacity.
 // The coordinator remains the only row-claim owner when both observe settlement.
 func (d *Drainer) dispatchReplacement(ctx context.Context, id int64, local bool) error {
+	if _, unread := d.spool.isUnread(id); unread {
+		return nil // checkUnread proves the bytes first
+	}
 	if !local {
 		// A new remote attempt replaces an earlier transient diagnosis even if
 		// custody, capacity, or connectivity prevents reaching the provider.

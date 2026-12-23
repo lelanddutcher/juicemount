@@ -2608,7 +2608,8 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 						// The reconciler has already started, but cannot reach its first
 						// keyspace/SCAN prune before this live spool index is registered.
 						// Register all callbacks before the sweep can start the drainer.
-						rc.SetSpoolGuard(spool.HasPending)
+						rc.SetSpoolGuard(spool.KeepsName)
+						rc.SetUploadProbe(spool.HasPending)
 
 						// Check cold-start custody after recovery and before draining. Orphan stage
 						// deletion is deferred until backend writer ownership is fenced.
