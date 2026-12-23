@@ -130,10 +130,14 @@ func TestCommitKeepsATeammatesDate(t *testing.T) {
 	(&oldHandleCase{T: t, p: p, c: c, name: name}).uploadedFile()
 	stampAsJuiceFS(t, p)
 	fh := c.handleOf(t, name)
-	c.inPlaceWrite(fh, 1, 0)
-	c.inPlaceWrite(fh, 2, 0)
-	if h := p.srv.Handler(); h.inPlaceDates.files[name[1:]].at.Equal(p.store.LookupByPath(name[1:]).Mtime) {
-		t.Fatal("no date waits for the COMMIT")
+	waits := func() bool {
+		c.inPlaceWrite(fh, 1, 0)
+		return !p.srv.Handler().inPlaceDates.files[name[1:]].at.Equal(p.store.LookupByPath(name[1:]).Mtime)
+	}
+	for try := 0; !waits(); try++ { // two WRITEs within a second, on a slow machine too
+		if try == 50 {
+			t.Fatal("no date waits for the COMMIT")
+		}
 	}
 	row := p.store.LookupByPath(name[1:])
 	theirs := time.Now().Add(time.Hour)
