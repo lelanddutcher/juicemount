@@ -712,7 +712,10 @@ func caseRestart(l *lab, r *result) {
 	}
 	cleanProcesses()
 	begin = time.Now()
-	l.start(serverOpts{})
+	if l.then != "" {
+		r.set("then", l.then)
+	}
+	l.start(serverOpts{engine: l.then})
 	took := time.Since(begin)
 	r.set("start_s", round(took.Seconds()))
 	r.set("reads_failed_at_start", l.early)

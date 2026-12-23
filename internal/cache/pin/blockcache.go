@@ -65,7 +65,8 @@ func parseBlockCacheBytes(body []byte) (int64, bool) {
 // and reuse the last value across a transient scrape miss.
 type blockCacheScraper struct {
 	mu       sync.Mutex
-	addr     string // host:port of the FUSE daemon's prometheus metrics
+	addr     string                // host:port of the FUSE daemon's prometheus metrics
+	source   func() ([]byte, bool) // or, with no FUSE daemon: the engine helper's metrics text
 	client   *http.Client
 	lastVal  int64     // last successfully scraped gauge value
 	lastOK   bool      // have we ever scraped successfully?
@@ -88,12 +89,22 @@ var blockCache = &blockCacheScraper{
 // from the previous daemon.
 func SetBlockCacheMetricsAddr(addr string) {
 	blockCache.mu.Lock()
-	if addr != blockCache.addr {
-		blockCache.addr = addr
+	if addr != blockCache.addr || blockCache.source != nil {
+		blockCache.addr, blockCache.source = addr, nil
 		blockCache.lastVal = 0
 		blockCache.lastOK = false
 		blockCache.lastTry = time.Time{}
 	}
+	blockCache.mu.Unlock()
+}
+
+// SetBlockCacheMetricsSource is SetBlockCacheMetricsAddr for an engine helper
+// with no metrics port: read returns the same text over its private socket. A
+// later SetBlockCacheMetricsAddr replaces it.
+func SetBlockCacheMetricsSource(read func() ([]byte, bool)) {
+	blockCache.mu.Lock()
+	blockCache.addr, blockCache.source = "", read
+	blockCache.lastVal, blockCache.lastOK, blockCache.lastTry = 0, false, time.Time{}
 	blockCache.mu.Unlock()
 }
 
@@ -109,11 +120,11 @@ func BlockCacheBytes() (int64, bool) {
 
 func (s *blockCacheScraper) bytes() (int64, bool) {
 	s.mu.Lock()
-	addr := s.addr
+	addr, source := s.addr, s.source
 	now := time.Now()
 	due := s.lastTry.IsZero() || now.Sub(s.lastTry) >= s.minEvery
 	lastVal, lastOK := s.lastVal, s.lastOK
-	if addr == "" {
+	if addr == "" && source == nil {
 		s.mu.Unlock()
 		return 0, false
 	}
@@ -125,7 +136,15 @@ func (s *blockCacheScraper) bytes() (int64, bool) {
 	client := s.client
 	s.mu.Unlock()
 
-	val, ok := scrapeBlockCache(client, addr)
+	var val int64
+	var ok bool
+	if source != nil {
+		if body, got := source(); got {
+			val, ok = parseBlockCacheBytes(body)
+		}
+	} else {
+		val, ok = scrapeBlockCache(client, addr)
+	}
 	if !ok {
 		// Reuse the last good value across a transient miss; if we never
 		// scraped successfully, signal unavailable so the bridge falls back.

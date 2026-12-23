@@ -1,0 +1,49 @@
+name: client-keys-lab
+
+# The client keys lab (test/client-keys-lab): what a client's storage key can
+# change, on a new install and on two upgraded ones, and the way back for
+# overwritten blocks. It fails when any check is wrong.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'test/client-keys-lab/**'
+      - 'test/restore-lab/lab.py'
+      - 'internal/manager/overview*.go'
+      - 'internal/manager/metadump.go'
+      - 'internal/manager/blockversions.go'
+      - 'cmd/juicemount-manager/**'
+      - 'server/minio/**'
+      - 'server/docker-compose.yml'
+      - 'server/COMPOSE-ROLLOUT.md'
+      - 'server/juicemount-manager/Dockerfile'
+      - 'server/scripts/juicemount-setup.sh'
+      - 'server/scripts/lib/**'
+      - 'third_party/juicefs/pkg/vfs/backup.go'
+      - 'third_party/juicefs/pkg/chunk/**'
+      - 'third_party/juicefs/pkg/object/**'
+      - '.github/workflows/client-keys-lab.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-keys-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Client keys, dumps, overwritten blocks, upgrade and rollback
+        run: |
+          set -o pipefail
+          test/client-keys-lab/lab.py | tee client-keys-lab.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: client-keys-lab-results
+          path: client-keys-lab.txt
+          if-no-files-found: warn

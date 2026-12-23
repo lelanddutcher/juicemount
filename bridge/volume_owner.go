@@ -21,8 +21,8 @@ import (
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/appisolation"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
-	"github.com/lelanddutcher/juicemount/internal/serve"
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
 	"github.com/lelanddutcher/juicemount/internal/version"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
@@ -278,6 +278,19 @@ type ownerManagedFUSE interface {
 	Mount() error
 	StartMonitor()
 	Stop() health.FUSEStopResult
+}
+
+// ownerWithoutMount is the owner's part at engine level direct. The engine
+// helper dies with the serving process that started it, so there is no mount to
+// keep. The owner still holds Link, and its records still order start, crash
+// recovery, update and stop as at every other level.
+type ownerWithoutMount struct{}
+
+func (ownerWithoutMount) OwnerSnapshot() health.FUSEOwnerSnapshot { return health.FUSEOwnerSnapshot{} }
+func (ownerWithoutMount) Mount() error                            { return nil }
+func (ownerWithoutMount) StartMonitor()                           {}
+func (ownerWithoutMount) Stop() health.FUSEStopResult {
+	return health.FUSEStopResult{State: health.FUSEStopped}
 }
 
 type ownerSteadyFUSE interface {
@@ -669,26 +682,25 @@ func (o *volumeOwner) claim(raw string, pinnedBytes int64, policy netprofile.Lin
 		}
 		return volumeOwnerReceipt{}, pathErr
 	}
-	fm, err := o.newFUSEManager(health.FUSEConfig{
-		JuiceFSBin: cfg.JuiceFSBin, RedisURL: cfg.RedisURL, MountPoint: cfg.FUSEPath,
-		CacheSize: cfg.CacheSize, CacheDir: privatePaths.CacheBase, FreeSpaceRatio: serve.DefaultFreeSpaceRatio, BucketOverride: cfg.BucketOverride,
-		PinnedBytes: pinnedBytes, FUSEMetricsAddr: cfg.FUSEMetricsAddr, OpenCacheTTL: cfg.OpenCacheTTL,
-		ObjectKey:   health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
-		RouteTarget: backendRouteTarget(routePolicyURL),
-		LinkRTT:     o.mountLinkRTT(node, logical),
-	})
-	if err != nil {
-		if owned && node != nil {
-			stopLinkNode(node)
+	var manager ownerManagedFUSE
+	if cfg.EngineLevel == enginehost.LevelDirect.String() {
+		manager = ownerWithoutMount{} // the serving process runs the engine helper
+	} else {
+		fm, err := o.newFUSEManager(volumeFUSEConfig(cfg, privatePaths.CacheBase, routePolicyURL, pinnedBytes, o.mountLinkRTT(node, logical)))
+		if err != nil {
+			if owned && node != nil {
+				stopLinkNode(node)
+			}
+			return volumeOwnerReceipt{}, err
 		}
-		return volumeOwnerReceipt{}, err
+		fm.SetOnRemount(func() { o.publishSnapshot(fm, true) })
+		manager = fm
 	}
-	fm.SetOnRemount(func() { o.publishSnapshot(fm, true) })
-	snapshot := fm.OwnerSnapshot()
+	snapshot := manager.OwnerSnapshot()
 	o.mu.Lock()
 	o.config, o.logical, o.endpoint, o.bucket = want, logical, cfg.RedisURL, cfg.BucketOverride
 	o.juiceBin = cfg.JuiceFSBin
-	o.manager, o.status, o.link = fm, fm, node
+	o.manager, o.status, o.link = manager, manager, node
 	if node != nil {
 		o.releaseLink = func() { stopLinkNode(node) }
 	}

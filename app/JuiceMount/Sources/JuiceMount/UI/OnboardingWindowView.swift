@@ -13,7 +13,7 @@ import Security
 //      will run (no PATH or Homebrew). It must report the version
 //      build-app.sh stamped into Info.plist and carry the app's signer.
 //   2. macFUSE         — /Library/Filesystems/macfuse.fs, the filesystem
-//      bundle the macFUSE installer drops.
+//      bundle the macFUSE installer drops. Skipped at engine level direct.
 //   3. backend         — short TCP dial to the host:port parsed from the
 //      Redis URL in Preferences (the metadata server; if this is down,
 //      start() is guaranteed to fail).
@@ -28,6 +28,8 @@ struct PreflightReport: Sendable, Equatable {
     /// Why the bundled JuiceFS failed its check; nil when it passed.
     var juicefsProblem: String?
     var macFUSEInstalled: Bool = false
+    /// False when the app runs without a macFUSE mount (engine level direct).
+    var macFUSENeeded: Bool = true
     var backendReachable: Bool = false
     /// host:port we dialed, or a parse-failure explanation.
     var backendDetail: String = ""
@@ -35,8 +37,10 @@ struct PreflightReport: Sendable, Equatable {
     /// The checks a successful start() actually depends on. The mount
     /// permission row is informational and never critical.
     var criticalOK: Bool {
-        juicefsPath != nil && macFUSEInstalled && backendReachable
+        juicefsPath != nil && macFUSEOK && backendReachable
     }
+
+    var macFUSEOK: Bool { macFUSEInstalled || !macFUSENeeded }
 }
 
 enum OnboardingPreflight {
@@ -45,7 +49,7 @@ enum OnboardingPreflight {
 
     /// Run every check. The blocking piece (TCP dial) happens off the
     /// calling actor; total worst case ≈ the dial timeout (3 s).
-    static func run(redisURL: String) async -> PreflightReport {
+    static func run(redisURL: String, needsMacFUSE: Bool) async -> PreflightReport {
         var report = PreflightReport()
         let juicefs = await Task.detached(priority: .userInitiated) {
             BundledJuiceFS.check(
@@ -56,7 +60,10 @@ enum OnboardingPreflight {
         case .success(let path): report.juicefsPath = path
         case .failure(let problem): report.juicefsProblem = problem.message
         }
-        report.macFUSEInstalled = FileManager.default.fileExists(atPath: macFUSEBundlePath)
+        report.macFUSENeeded = needsMacFUSE
+        if needsMacFUSE {
+            report.macFUSEInstalled = FileManager.default.fileExists(atPath: macFUSEBundlePath)
+        }
 
         switch parseRedisHostPort(redisURL) {
         case .success(let (host, port)):
@@ -218,15 +225,17 @@ struct OnboardingWindowView: View {
                     EmptyView()
                 }
 
-                checkRow(
-                    ok: report.map(\.macFUSEInstalled),
-                    title: "macFUSE",
-                    passDetail: "Installed at \(OnboardingPreflight.macFUSEBundlePath)",
-                    failDetail: "macFUSE isn't installed — JuiceFS needs it to expose the cache filesystem.",
-                    fixHint: "Download and run the installer, then re-check:"
-                ) {
-                    Link("Download macFUSE", destination: URL(string: "https://macfuse.github.io")!)
-                        .font(.caption)
+                if server.preferences.needsMacFUSE {
+                    checkRow(
+                        ok: report.map(\.macFUSEInstalled),
+                        title: "macFUSE",
+                        passDetail: "Installed at \(OnboardingPreflight.macFUSEBundlePath)",
+                        failDetail: "macFUSE isn't installed — JuiceFS needs it to expose the cache filesystem.",
+                        fixHint: "Download and run the installer, then re-check:"
+                    ) {
+                        Link("Download macFUSE", destination: URL(string: "https://macfuse.github.io")!)
+                            .font(.caption)
+                    }
                 }
 
                 checkRow(
@@ -343,13 +352,14 @@ struct OnboardingWindowView: View {
 
     private func runChecks() {
         let redisURL = server.preferences.redisURL
+        let needsMacFUSE = server.preferences.needsMacFUSE
         let volumePath = Preferences.fuseMountPath()
         let serviceReportsLocalNetwork = server.localNetworkPermissionSuspected
         // Single-flight: a burst of focus/activation notifications (or a
         // Re-check click during a check) starts at most one check.
         recheck.run {
             checking = true
-            async let preflight = OnboardingPreflight.run(redisURL: redisURL)
+            async let preflight = OnboardingPreflight.run(redisURL: redisURL, needsMacFUSE: needsMacFUSE)
             async let perms = PermissionProbes.run(
                 redisURL: redisURL, volumePath: volumePath,
                 serviceReportsLocalNetwork: serviceReportsLocalNetwork)

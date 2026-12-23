@@ -2,9 +2,11 @@ package manager
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -181,8 +183,18 @@ func TestS3BackupDoesNotUseTheManagersToken(t *testing.T) {
 // The metadata dump lists every file of the volume. It goes with a backup of
 // the whole volume, and never with a dry run or a backup of one folder.
 func TestMetadataDumpOnlyWithTheWholeVolume(t *testing.T) {
+	// Two dumps; the content of each can be changed.
+	dumpData := map[string][]byte{"dump-2026-05-01-060000.json.gz": testDump, "dump-2026-04-30-060000.json.gz": testDump}
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>zpool/meta/dump-2026-05-01-060000.json.gz</Key></Contents></ListBucketResult>`))
+		if data, ok := dumpData[path.Base(r.URL.Path)]; ok {
+			_, _ = w.Write(data)
+			return
+		}
+		fmt.Fprint(w, `<ListBucketResult>`)
+		for name, data := range dumpData {
+			fmt.Fprintf(w, `<Contents><Key>zpool/meta/%s</Key><Size>%d</Size></Contents>`, name, len(data))
+		}
+		fmt.Fprint(w, `</ListBucketResult>`)
 	}))
 	defer store.Close()
 	t.Setenv("JM_OBJ_BUCKET_URL", store.URL+"/zpool")
@@ -222,6 +234,16 @@ func TestMetadataDumpOnlyWithTheWholeVolume(t *testing.T) {
 			t.Errorf("%s %+v: copied %v, outcome %q, err %v; want %v", c.source, c.opts, copied, outcome, err, c.want)
 		}
 	}
+	// A newest dump that cannot be used is no backup: the one before it goes.
+	dumpData[dump] = testDump[:len(testDump)/2]
+	if _, outcome, err := run("/jfs", backupOptions(SyncOptions{})); err != nil || !strings.HasPrefix(outcome, "dump-2026-04-30-060000.json.gz (the newest one, "+dump+", cannot be used: it is cut off") {
+		t.Errorf("newest dump cut off: outcome %q, err %v", outcome, err)
+	}
+	dumpData["dump-2026-04-30-060000.json.gz"] = nil
+	if copied, outcome, err := run("/jfs", backupOptions(SyncOptions{})); err != nil || copied || !strings.HasPrefix(outcome, "not copied: none of the newest metadata dumps can be used") {
+		t.Errorf("no usable dump: copied %v, outcome %q, err %v", copied, outcome, err)
+	}
+	dumpData[dump] = testDump
 	// The files arrive, the dump does not: the run is not "done".
 	t.Setenv("FAIL_ON", "/zpool/meta/")
 	if _, outcome, err := run("/jfs", backupOptions(SyncOptions{})); err == nil || !strings.Contains(err.Error(), "the metadata backup was not") || outcome != "" {
@@ -229,14 +251,11 @@ func TestMetadataDumpOnlyWithTheWholeVolume(t *testing.T) {
 	}
 }
 
-func TestNewestMetaDump(t *testing.T) {
+func TestNewestMetaDumps(t *testing.T) {
 	now := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
-	got := newestMetaDump([]string{"z/meta/dump-2026-05-02-060000.json.gz", "z/meta/dump-2026-05-01-060000.json.gz",
-		"z/meta/dump-2099-01-01-000000.json.gz", "z/meta/dump-x.json.gz"}, now)
-	if got != "dump-2026-05-02-060000.json.gz" {
-		t.Fatalf("got %q", got)
-	}
-	if got := newestMetaDump(nil, now); got != "" {
-		t.Fatalf("got %q", got)
+	got := newestMetaDumps([]bucketObject{{Key: "z/meta/dump-2026-05-01-060000.json.gz"}, {Key: "z/meta/dump-2026-05-02-060000.json.gz"},
+		{Key: "z/meta/dump-2099-01-01-000000.json.gz"}, {Key: "z/meta/dump-x.json.gz"}}, now)
+	if len(got) != 2 || got[0].name() != "dump-2026-05-02-060000.json.gz" || got[1].name() != "dump-2026-05-01-060000.json.gz" {
+		t.Fatalf("got %v", got)
 	}
 }

@@ -2,6 +2,7 @@ package health
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 )
@@ -144,6 +145,25 @@ func resolveFreeSpaceRatioArg(configured string, totalBytes, freeBytes int64) (s
 	// disk. Four decimals can round the floor by roughly 50 MiB in either
 	// direction, material when the whole constrained window is only 512 MiB.
 	return fmt.Sprintf("%.6f", derived), true
+}
+
+// smallDiskCache is the cache of the engine helper on a disk that cannot keep
+// cacheFreeFloorBytesConst free beside a cache of cacheMinimumWorkingSetBytes:
+// at most that cache, or half of a disk under 1 GiB, and never more than the
+// configured size. The rest of the disk stays free, so the ratio is below 1.
+// small is false for every larger disk and for an unknown one.
+func smallDiskCache(configured string, totalBytes int64) (sizeMiB, ratio string, small bool) {
+	window := min(cacheMinimumWorkingSetBytes, totalBytes/2)
+	if totalBytes <= 0 || totalBytes-cacheFreeFloorBytesConst >= window {
+		return "", "", false
+	}
+	size := max(window>>20, 1) // 0 would mean juicefs's own default of 100 GiB
+	if mb, err := strconv.ParseInt(configured, 10, 64); err == nil && mb > 0 {
+		size = min(size, mb)
+	} else if err != nil && configured != "" {
+		return "", "", false // not a number: the caller refuses it by name
+	}
+	return strconv.FormatInt(size, 10), fmt.Sprintf("%.6f", float64(totalBytes-window)/float64(totalBytes)), true
 }
 
 // resolveCacheSizeMiB decides the --cache-size (in MiB) to pass to juicefs.

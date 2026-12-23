@@ -116,15 +116,26 @@ apply() {
   # Forget every mapping, as a router reboot or reconfiguration does.
   conntrack -F >/dev/null 2>&1 || true
 
+  # The next start needs the port, so wait until the old process is gone.
+  stop() {
+    pkill "$@" 2>/dev/null || return 0
+    for _ in $(seq 50); do
+      pgrep "$@" >/dev/null || return 0
+      sleep 0.1
+    done
+    pkill -9 "$@" 2>/dev/null || true
+    sleep 0.1
+  }
+
   if [ "$DNS" = on ]; then
-    pkill -x dnsmasq 2>/dev/null || true
+    stop -x dnsmasq
     set -- --no-resolv --no-hosts --listen-address="$LAN_IP" --bind-interfaces \
       --server=10.232.3.53 --cache-size=0 --pid-file=/run/dnsmasq.pid
     [ -z "$SPLIT_DNS" ] || set -- "$@" --address="/${SPLIT_DNS%%/*}/${SPLIT_DNS#*/}"
     dnsmasq "$@"
   fi
 
-  pkill -f natpmp.py 2>/dev/null || true
+  stop -f natpmp.py
   if [ "$PORTMAP" = on ]; then
     python3 /lab/lib/natpmp.py --lan-ip "$LAN_IP" --public-ip "$out_ip" --out-if "$out_if" \
       >>/var/log/natpmp.log 2>&1 &
