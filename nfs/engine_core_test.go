@@ -176,7 +176,7 @@ func TestFUSEEngineOpenReadSamplesEpochBeforeOpen(t *testing.T) {
 		h, _, err := e.OpenRead(context.Background(), NodeRef{RelPath: "pipe"})
 		got <- res{h, err}
 	}()
-	time.Sleep(50 * time.Millisecond) // the open blocks until a writer opens
+	waitForParked(t, "select", "(*FUSEEngine).OpenRead(") // until a writer opens
 	if n := e.advanceEpoch(); n != 1 {
 		t.Fatalf("epoch %d, want 1", n)
 	}
@@ -421,9 +421,12 @@ func TestJUKEBOXJoinFollowsInodeAcrossRename(t *testing.T) {
 	p := make([]byte, 4)
 	joinOrReadFUSE(fp.read, readKey("a.mov", 7, 1, 0, 4), "a.mov", p, 0, 10*time.Millisecond)
 	joinOrReadFUSE(fp.read, readKey("b.mov", 7, 1, 0, 4), "b.mov", p, 0, 10*time.Millisecond)
-	if c := fp.calls.Load(); c != 1 {
-		t.Fatalf("preads %d, want 1: the renamed file's retry must join", c)
+	// A second pread would count as a second demand read. The first one's
+	// goroutine may start after the bound ended.
+	if n := foregroundDemand.inflight(); n != 1 {
+		t.Fatalf("preads %d, want 1: the renamed file's retry must join", n)
 	}
+	waitUntil(t, "the pread to start", func() bool { return fp.calls.Load() == 1 })
 	pendingFUSEReadResults.forgetIno(syntheticInodeBit | 7) // never a FUSE inode
 	if pendingFUSEReadResults.len() != 1 {
 		t.Fatal("a synthetic forget dropped a real inode's pread")
@@ -530,7 +533,7 @@ func TestForgetInoZeroDropsRenamedEntries(t *testing.T) {
 		_, err := joinOrReadFUSE(fp.read, readKey("a.mov", 7, 1, 0, 4), "a.mov", make([]byte, 4), 0, 5*time.Second)
 		got <- err
 	}()
-	time.Sleep(20 * time.Millisecond) // the retry waits on the pread
+	waitForParked(t, "select", "(*pendingFUSEReads).join(")
 	before := pendingFUSEReadResults.epoch(7, "a.mov")
 	pendingFUSEReadResults.forgetIno(0)
 	if pendingFUSEReadResults.len() != 0 || pendingFUSEReadResults.epoch(7, "a.mov") == before {

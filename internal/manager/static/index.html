@@ -65,7 +65,7 @@
               <dt>Name</dt><dd data-field="name">—</dd>
               <dt>Metadata</dt><dd data-field="status">—</dd>
               <dt>Used</dt><dd data-field="used">—</dd>
-              <dt>Files</dt><dd data-field="files">—</dd>
+              <dt>Files and folders</dt><dd data-field="files">—</dd>
             </dl>
             <p class="overview-error" hidden></p>
           </article>
@@ -166,7 +166,7 @@
             <h3>What is the farm?</h3>
             <p>
               The farm pre-generates previews, proxies, and transcripts on the NAS
-              so OpenLoupe can show thumbnails, scrub video, and search speech immediately.
+              so ClipLogger can show thumbnails, scrub video, and search speech immediately.
             </p>
           </div>
           <button type="button" id="farm-explainer-dismiss" class="farm-explainer-dismiss"
@@ -727,7 +727,7 @@
         <div class="dest-header">
           <h2>Destinations</h2>
           <p class="hint">
-            Saved remote-endpoint profiles for migrations and (soon)
+            Saved remote-endpoint profiles for migrations and
             scheduled backups. Credentials are encrypted at rest using
             an AES-256-GCM key derived from <code>JM_ADMIN_KEY</code>.
             Rotating that variable invalidates every saved destination
@@ -789,6 +789,12 @@
             Cron-scheduled syncs against your saved destination profiles.
             Each fire creates a normal job you can watch in the Migrations
             tab. Configure destinations first; schedules reference them by name.
+            To back up the volume, pick "Out of JuiceFS" and <code>/jfs</code>
+            (the whole volume) or a folder below it.
+            Nothing is ever deleted at a destination.
+          </p>
+          <p class="hint">
+            Only a backup of the whole volume (<code>/jfs</code>) also copies the newest metadata dump: the names, sizes and dates of all files in the volume.
           </p>
           <p id="backups-warning" class="error" hidden></p>
         </div>
@@ -808,13 +814,13 @@
               </label>
               <label class="field">
                 <span>Source path (absolute)</span>
-                <input id="backups-source" type="text" placeholder="/sources/Films" required>
+                <input id="backups-source" type="text" placeholder="/jfs" required>
               </label>
               <label class="field">
                 <span>Direction</span>
                 <select id="backups-direction">
-                  <option value="in">Into JuiceFS</option>
-                  <option value="out">Out of JuiceFS</option>
+                  <option value="out">Out of JuiceFS (back up /jfs)</option>
+                  <option value="in">From a host folder (/sources)</option>
                 </select>
               </label>
               <label class="field">
@@ -901,7 +907,8 @@
               <span class="maintenance-state" data-field="state">idle</span>
             </header>
             <p class="hint">
-              Reclaim unreferenced object-storage chunks. Dry-run reports
+              Reclaim unreferenced object-storage chunks older than 7 days
+              (a sleeping laptop may still need a newer one). Dry-run reports
               the bytes that would be reclaimed without modifying storage.
             </p>
             <div class="maintenance-controls">

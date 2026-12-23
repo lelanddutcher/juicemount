@@ -179,6 +179,9 @@ services:
       TS_NO_LOGS_NO_SUPPORT: "true"
     extra_hosts:
       - "link.lab.example:127.0.0.1"
+      # GitHub does not answer here, as behind a firewall that drops packets:
+      # Link must become ready without it.
+      - "api.github.com:10.255.255.1"
     volumes:
       - manager-data:/data
       - link-run:/run/juicemount-link

@@ -312,6 +312,17 @@ func shortObjKeyTimers(t *testing.T) {
 	t.Cleanup(func() { objKeyWait, objKeyPollEvery, objKeyReconcileEvery = w, p, r })
 }
 
+// startOver is a lost store after the operator gave the Macs up: without the
+// proxy's list moved away, the Manager refuses to start (checkStoreNotLost).
+func (r *objRig) startOver() {
+	r.t.Helper()
+	for _, p := range []string{r.statePath, filepath.Join(r.proxyDir, proxyPrincipalsName)} {
+		if err := os.Remove(p); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+}
+
 func newObjRig(t *testing.T) *objRig {
 	t.Helper()
 	shortObjKeyTimers(t)
@@ -1394,9 +1405,7 @@ func TestObjKeysLostStoreDoesNotMassDelete(t *testing.T) {
 		names = append(names, n)
 	}
 	r.keydDown()
-	if err := os.Remove(r.statePath); err != nil {
-		t.Fatal(err)
-	}
+	r.startOver()
 	r.open()
 	d := r.desired()
 	if d.AllowMassDelete != 0 || len(d.Keys) != len(names) {

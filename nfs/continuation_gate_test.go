@@ -263,7 +263,7 @@ func TestContinuationNamespaceDeadlineRetainsWorker(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	default:
+	case <-time.After(10 * time.Second):
 		t.Fatal("worker never entered")
 	}
 	if op := h.namespace.begin([]string{"clip.mov"}); op != nil {

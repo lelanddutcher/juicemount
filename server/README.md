@@ -258,7 +258,7 @@ runs on the NAS, next to the data, as the `bg` metadata principal.
 
 | Lever | Command | Default | Recommended |
 |---|---|---|---|
-| GC | `juicefs gc --delete` | off | monthly, 1st at 03:00 |
+| GC (keeps unknown blocks of the last 7 days; by hand too, if you run it in the `juicefs` or `juicemount-manager` container) | `juicefs gc --delete` | off | monthly, 1st at 03:00 |
 | FSCK | `juicefs fsck` | off | monthly, 1st at 04:00 |
 | Compact | `juicefs gc --compact` | **on, weekly, Sunday at 03:00** | weekly |
 
