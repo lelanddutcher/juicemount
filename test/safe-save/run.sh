@@ -37,6 +37,7 @@ client() { docker exec "$NAME" "$@"; }
 cleanup() {
   mkdir -p "$OUT"
   for c in a b; do docker exec "$NAME" sh -c "cat /var/jm/$c/jm5.log" > "$OUT/jm5-$c.log" 2>/dev/null || true; done
+  docker exec "$NAME" sh -c 'cat /var/jm/a/Library/Logs/JuiceMount/stall-dumps/*' > "$OUT/jm5-a-stalls.txt" 2>/dev/null || rm -f "$OUT/jm5-a-stalls.txt"
   docker exec "$NAME" cat /var/jm/report.json > "$OUT/report.json" 2>/dev/null || true
   [ "${SS_KEEP:-0}" = 1 ] && { log "left running: $NAME (work folder $WORK)"; return; }
   # The NFS mounts go first, while their server still answers.
@@ -64,7 +65,9 @@ docker run -d --name "$NAME-redis" --network "$NAME" --tmpfs /data "$REDIS_IMAGE
 docker run -d --name "$NAME-silo" --network "$NAME" --tmpfs /data -e MINIO_ROOT_USER=safesave -e MINIO_ROOT_PASSWORD=safesave-lab \
   -e MINIO_BROWSER=off "$SILO_IMAGE" server /data >/dev/null
 # The servers' state is in memory: on a shared disk the lab measures the disk.
-docker run -d --name "$NAME" --network "$NAME" --cpus "${SS_CPUS:-4}" --init --cap-add SYS_ADMIN --device /dev/fuse --tmpfs /var/jm:exec \
+# A save is taken only while 10 GiB stay free, so the memory disk must look larger
+# than that. It uses only what is written to it.
+docker run -d --name "$NAME" --network "$NAME" --cpus "${SS_CPUS:-4}" --init --cap-add SYS_ADMIN --device /dev/fuse --tmpfs /var/jm:exec,size=32g \
   --security-opt apparmor:unconfined -v "$WORK/bin:/bin2:ro" --entrypoint sleep "$IMAGE" infinity >/dev/null
 
 for _ in $(seq 60); do

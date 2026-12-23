@@ -71,7 +71,6 @@ def watchdog():
         with open("/proc/self/task/%s/wchan" % t) as f:
             print(t, f.read(), file=sys.stderr)
     sys.stderr.flush()
-    os.system("pkill -QUIT jm5")  # both servers write their goroutines to their logs
     os._exit(3)
 
 
