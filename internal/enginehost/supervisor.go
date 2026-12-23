@@ -84,6 +84,9 @@ type Config struct {
 	Backoff      []time.Duration // restart delays (0.5, 1, 2, 4, 8, 16, 30 s)
 	ResetAfter   time.Duration   // ready this long resets the back-off (60 s)
 	StopBound    time.Duration   // shutdown → exit before SIGTERM (30 s)
+	// PredecessorWait is how long a direct launch waits for the helper of an
+	// app that died (35 s: that helper ends itself after 30 s).
+	PredecessorWait time.Duration
 	// FailureReport is the start-failure count in a row that is reported
 	// once as persistent (5).
 	FailureReport int
@@ -118,6 +121,9 @@ func (c *Config) defaults() {
 	if c.StopBound <= 0 {
 		c.StopBound = 30 * time.Second
 	}
+	if c.PredecessorWait <= 0 {
+		c.PredecessorWait = 35 * time.Second
+	}
 	if c.FailureReport <= 0 {
 		c.FailureReport = 5
 	}
@@ -137,6 +143,7 @@ const (
 	EventUnresponsive = "unresponsive" // MissLimit misses: dump, kill, restart
 	EventBackoff      = "backoff"      // waiting Elapsed before the next launch
 	EventPaused       = "paused"       // Allow() returned false: waiting for NotifyAllowed
+	EventPredecessor  = "predecessor"  // a direct launch waits for the helper of an app that died
 	EventPersistent   = "persistent"   // FailureReport start failures in a row
 	EventStopped      = "stopped"      // Stop finished (Err = how, if not clean)
 )
@@ -209,7 +216,8 @@ type Supervisor struct {
 	stopCh    chan struct{}
 	done      chan struct{}
 	stopOne   sync.Once
-	how       string // how the last child was stopped
+	how       string          // how the last child was stopped
+	prepared  *preparedLaunch // from StartDirect, for the first launch
 
 	nextWatcherID uint64
 	watchers      []doorWatcher
@@ -250,6 +258,15 @@ func StartDirect(cfg Config) (*Supervisor, error) {
 		cfg.OnEvent = LogEvents
 	}
 	s := newSupervisor(cfg)
+	if cfg.Prepare != nil {
+		// Once here, so that a start with settings that no helper accepts ends
+		// with the reason, and not in a loop that only the log knows about.
+		args, admitted, err := s.launchArgs()
+		if err != nil {
+			return nil, fmt.Errorf("engine direct: %w", err)
+		}
+		s.prepared = &preparedLaunch{args: args, admitted: admitted, at: time.Now()}
+	}
 	s.Start()
 	return s, nil
 }
@@ -878,16 +895,19 @@ func DefaultSocketBase() (string, error) {
 	return "", fmt.Errorf("engine socket path under %s exceeds %d bytes", home, MaxSocketPath)
 }
 
+// socketBase returns the folder that holds the socket folders, and makes it.
+func socketBase(base string) (string, error) {
+	if base == "" {
+		return DefaultSocketBase()
+	}
+	return base, os.MkdirAll(base, 0o700)
+}
+
 // privateDir makes the socket folder: mode 0700, owned by this user, with a
 // compact name ("e-XXXXXXXX") so total socket paths stay within MaxSocketPath.
 func privateDir(base string) (string, error) {
-	if base == "" {
-		var err error
-		base, err = DefaultSocketBase()
-		if err != nil {
-			return "", err
-		}
-	} else if err := os.MkdirAll(base, 0o700); err != nil {
+	base, err := socketBase(base)
+	if err != nil {
 		return "", err
 	}
 	var dir string
@@ -1005,10 +1025,26 @@ func verifyDirectHello(cfg Config, h wire.HelloReply, cl *Client) error {
 	return nil
 }
 
+// preparedLaunch is one result of Config.Prepare. A first launch that comes
+// within preparedFor uses it; a later one asks again.
+type preparedLaunch struct {
+	args     []string
+	admitted func()
+	at       time.Time
+}
+
+const preparedFor = 10 * time.Second
+
 // launchArgs is the helper's argument list for one launch.
 func (s *Supervisor) launchArgs() (args []string, admitted func(), err error) {
 	if !s.cfg.Direct || s.cfg.Prepare == nil {
 		return s.cfg.Args, func() {}, nil
+	}
+	if p := s.prepared; p != nil {
+		s.prepared = nil
+		if time.Since(p.at) < preparedFor {
+			return p.args, p.admitted, nil
+		}
 	}
 	cfg := s.cfg
 	if admitted, err = cfg.Prepare(&cfg); err != nil {
@@ -1022,6 +1058,14 @@ func (s *Supervisor) launchArgs() (args []string, admitted func(), err error) {
 }
 
 func (s *Supervisor) launch() (*child, error) {
+	var lock *os.File
+	if s.cfg.Direct {
+		var err error
+		if lock, err = s.lockHelper(); err != nil {
+			return nil, err
+		}
+		defer lock.Close() // the helper holds the lock from its launch on
+	}
 	args, admitted, err := s.launchArgs()
 	if err != nil {
 		return nil, err
@@ -1076,6 +1120,9 @@ func (s *Supervisor) launch() (*child, error) {
 		cmd.Env = []string{}
 	}
 	cmd.ExtraFiles = []*os.File{pr, lf} // fd 3: start pipe, fd 4: socket
+	if lock != nil {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, lock) // fd 5: held open, never used
+	}
 	// Its own process group: a terminal's Ctrl-C reaches the app, which then
 	// stops the helper in order.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
