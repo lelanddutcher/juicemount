@@ -199,7 +199,21 @@ func TestParseJuicefsStatusJSON(t *testing.T) {
 		wantErr   bool
 	}{
 		{
-			name:      "current 1.3.x shape",
+			// Taken from the bundled juicefs (1.3.1); only the numbers differ.
+			name: "bundled juicefs shape",
+			in: `{"Setting":{"Name":"zpool","TrashDays":7},"Sessions":[],
+				"Stat":{"UsedSpace":149000000000,"AvailableSpace":1125899906842624,"UsedInodes":5321,"AvailableInodes":10485760}}`,
+			wantName:  "zpool",
+			wantUsed:  149000000000,
+			wantFiles: 5321,
+		},
+		{
+			name:    "unreadable usage is an error, not zero",
+			in:      `{"Setting":{"Name":"zpool"},"Stat":{"UsedSpace":"?"}}`,
+			wantErr: true,
+		},
+		{
+			name:      "usage on the root",
 			in:        `{"Setting":{"Name":"zpool"},"UsedSpace":1024,"FilesCount":42}`,
 			wantName:  "zpool",
 			wantUsed:  1024,

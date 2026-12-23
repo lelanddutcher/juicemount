@@ -294,9 +294,9 @@ func (s *overviewSource) realProbeVolume(ctx context.Context) VolumeStatusSectio
 // field name aliases. Exposed (lowercased) for testability.
 func parseJuicefsStatusJSON(raw []byte) VolumeStatusSection {
 	// juicefs status emits a top-level object with a "Setting"
-	// sub-object (volume metadata) and "Sessions" list. The fields
-	// we surface live on the root: UsedSpace, AvailableSpace, FilesCount
-	// in 1.3.x; some 1.2.x builds named them used_space etc.
+	// sub-object (volume metadata), a "Sessions" list and a "Stat"
+	// sub-object with the usage: UsedSpace and UsedInodes (files and
+	// folders). Root-level aliases are kept for other shapes.
 	//
 	// Tolerantly skip any leading non-JSON output (some juicefs
 	// versions interleave warnings on stdout despite the INFO banner
@@ -318,6 +318,17 @@ func parseJuicefsStatusJSON(raw []byte) VolumeStatusSection {
 		_ = json.Unmarshal(setting, &s)
 		out.Name = s.Name
 		out.TrashDays = s.TrashDays
+	}
+	if stat, ok := doc["Stat"]; ok {
+		var s struct {
+			UsedSpace  int64 `json:"UsedSpace"`
+			UsedInodes int64 `json:"UsedInodes"`
+		}
+		if err := json.Unmarshal(stat, &s); err != nil {
+			return VolumeStatusSection{Error: "parse juicefs status usage: " + err.Error()}
+		}
+		out.UsedBytes, out.Files = s.UsedSpace, s.UsedInodes
+		return out
 	}
 	// Used bytes — try common aliases.
 	for _, k := range []string{"UsedSpace", "used_space", "Used", "used"} {

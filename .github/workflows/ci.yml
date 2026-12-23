@@ -11,6 +11,13 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of the older commit: few macOS
+# jobs run at a time, and outdated ones kept the others waiting for over an
+# hour. Every push to main keeps its own run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     runs-on: ubuntu-latest

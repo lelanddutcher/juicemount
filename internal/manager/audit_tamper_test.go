@@ -17,6 +17,28 @@ import (
 
 func quietLog(string, ...any) {}
 
+// auditLogHasGap reports whether the log at dir holds a gap record.
+func auditLogHasGap(t *testing.T, dir string) bool {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			var r auditlog.Record
+			if json.Unmarshal([]byte(line), &r) == nil && r.Type == auditlog.TypeGap && r.Dropped > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // TestAuditWatchReportsARemovedDirectory: the audit directory is removed
 // while the proxy runs. Once the Manager has anchored the log, a missing
 // directory is a removed log (it read as "logging off" and the status
@@ -53,8 +75,10 @@ func TestAuditWatchReportsARemovedDirectory(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	aw.tick()
 	st := aw.status(true)
-	if syncErr == nil {
-		t.Errorf("the writer kept writing into the removed directory: sync %v, healthy %v", syncErr, w.Healthy())
+	// The writer either refuses the records, or it has already started a new
+	// log before Sync asked. The new log must then say that records were lost.
+	if syncErr == nil && !auditLogHasGap(t, dir) {
+		t.Errorf("the writer kept writing into the removed directory: healthy %v, and no gap record at the path", w.Healthy())
 	}
 	if st.ChainOK || st.Problem == "" {
 		t.Errorf("status after the directory was removed: chain_ok=%v healthy=%v problem=%q", st.ChainOK, st.Healthy, st.Problem)

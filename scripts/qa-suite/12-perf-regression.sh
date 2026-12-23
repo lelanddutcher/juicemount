@@ -35,9 +35,9 @@ ART_ROOT="${ART_ROOT:-/tmp/jm-perf-run-$(date +%s)}"
 DURATION="${DURATION:-30}"
 FAIL_ON_REGRESSION="${FAIL_ON_REGRESSION:-1}"
 
-# Best-effort default targets. Override via env if the layout differs.
-TARGET_FILE="${TARGET_FILE:-/Volumes/zpool/Film Projects/Leland Tiktoks/2026/09 beta premiere testing/A_0062C806H260427_142741EJ_LAD04.MP4}"
-BIN_BROWSE_DIR="${BIN_BROWSE_DIR:-/Volumes/zpool/Film Projects/Leland Tiktoks/2026/09 beta premiere testing}"
+# Your own media. A workload whose target is not set is skipped.
+TARGET_FILE="${TARGET_FILE:-}"
+BIN_BROWSE_DIR="${BIN_BROWSE_DIR:-}"
 STAGING_DIR="${STAGING_DIR:-/Volumes/zpool/testing}"
 
 mkdir -p "$ART_ROOT"
