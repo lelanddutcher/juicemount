@@ -37,7 +37,7 @@ clients() { docker exec "$NAME" "$@"; }
 
 cleanup() {
   mkdir -p "$OUT"
-  for c in a b; do docker exec "$NAME" sh -c "cat /var/jm/$c/jm5-before.log /var/jm/$c/jm5-killed.log /var/jm/$c/jm5.log 2>/dev/null" > "$OUT/jm5-$c.log" 2>/dev/null || true; done
+  for c in a b; do docker exec "$NAME" sh -c "cat /var/jm/$c/jm5-run.log /var/jm/$c/jm5-killed.log /var/jm/$c/jm5.log 2>/dev/null" > "$OUT/jm5-$c.log" 2>/dev/null || true; done
   [ "${TC_KEEP:-0}" = 1 ] && { log "left running: $NAME (work folder $WORK)"; return; }
   docker exec "$NAME" sh -c 'pkill jm5; umount -l /mnt/a /mnt/b' >/dev/null 2>&1 || true
   docker rm -f -v "$NAME" "$NAME-redis" "$NAME-silo" >/dev/null 2>&1 || true
@@ -78,7 +78,7 @@ for c in a b; do
 done
 
 start() { # start CLIENT PORT: jm5 over the client's mount; prints its export path
-  clients sh -c "cd /var/jm/$1 && { [ ! -f jm5.log ] || mv jm5.log jm5-before.log; } && : > jm5.log && HOME=/var/jm/$1 ${TC_ENV:-} JM_NET_FORCE_CLASS=${TC_CLASS:-medium} JM_SPOOL_ENABLE=1 \
+  clients sh -c "cd /var/jm/$1 && : > jm5.log && HOME=/var/jm/$1 ${TC_ENV:-} JM_NET_FORCE_CLASS=${TC_CLASS:-medium} JM_SPOOL_ENABLE=1 \
     JM_SPOOL_DIR=/var/jm/$1/spool JM_SPOOL_SIZE_GB=1 nohup /bin2/jm5 --redis '$META' --fuse-path /mnt/$1 --no-fuse --no-mount \
     --listen 127.0.0.1:$2 --metrics-addr 127.0.0.1:$(($2 + 1)) --db /var/jm/$1/metadata.db >> jm5.log 2>&1 & echo \$! > /var/jm/$1/pid"
   local x
@@ -101,6 +101,7 @@ clients /bin2/two-client run -a 127.0.0.1:21049 -a-export "$A" -a-mount /mnt/a -
   -n "${TC_N:-10}" -workers "${TC_WORKERS:-16}" -big "${TC_BIG:-10000}" -only "${TC_ONLY:-}" -state /var/jm/state.json | tee "$OUT/results.jsonl" || ok=1
 clients sh -c 'p=$(cat /var/jm/b/pid); kill "$p"; for i in $(seq 100); do kill -0 "$p" 2>/dev/null || exit 0; sleep 0.1; done; exit 1' \
   || die "client B did not stop"
+clients cp /var/jm/b/jm5.log /var/jm/b/jm5-run.log
 B="$(start b 22049)"
 clients /bin2/two-client check -b 127.0.0.1:22049 -b-export "$B" -state /var/jm/state.json | tee -a "$OUT/results.jsonl" || ok=1
 # A kill, not a stop, while B applies the rename of a large folder.

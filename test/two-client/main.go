@@ -410,6 +410,8 @@ func right(b *client, want tree, gone []string) string {
 			if !bytes.Equal(bytesGot, data) {
 				if shown == uint64(len(data)) {
 					oldBytes.Add(1)
+					fmt.Fprintf(os.Stderr, "%s old bytes: %s shows %d bytes and gives %q\n", time.Now().UTC().Format("15:04:05.000"),
+						full, shown, bytesGot[:min(len(bytesGot), 80)])
 					note("old_bytes", "%s: the reply carries the new size and the old bytes", full)
 				}
 				return fmt.Sprintf("%s has the wrong bytes: %d of %d, the first are %.60q", full, len(bytesGot), len(data), bytesGot)
