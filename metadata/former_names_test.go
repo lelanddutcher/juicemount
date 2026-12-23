@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -366,4 +367,43 @@ func TestAFolderReadThatFailsAfterTheStandIn(t *testing.T) {
 	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
 	r.want(t, "Day1", "clip1.mov", "sub")
 	r.want(t, "Day1/sub", "clip3.mov")
+}
+
+// B lists the folder a file was moved to before the event comes, and B's own
+// WRITE to the file is announced under its former name after the event.
+func TestALateEventDoesNotBringAFormerNameBack(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	for _, e := range []*Entry{MakeEntry("in", true, 0, peerMtime, 20), MakeEntry("out", true, 0, peerMtime, 21),
+		MakeEntry("in/a.mov", false, 1000, peerMtime, 22), MakeEntry("in/gone.mov", false, 1000, peerMtime, 24)} {
+		r.put(t, e)
+	}
+	early := MakeEntry("out/a.mov", false, 1000, peerMtime, NewSyntheticInode())
+	r.put(t, early)
+	r.rename("in/a.mov", "out/a.mov", 22, false)
+	if e := r.s.LookupByInode(22); e == nil || e.Path != "out/a.mov" {
+		t.Errorf("the file's handle leads to %+v, want out/a.mov", e)
+	}
+	r.rc.applyEvent(MetadataEvent{Op: "delete", Path: "in/gone.mov"})
+	for name, inode := range map[string]uint64{"in/a.mov": 22, "in/gone.mov": 24} {
+		r.rc.applyEvent(MetadataEvent{Op: "create", Path: name, Inode: inode, Size: 1000, Mtime: peerMtime.Unix()})
+	}
+	r.want(t, "in")
+	r.want(t, "out", "a.mov")
+	if !r.wasRequeued(20) {
+		t.Error("the former folder is not read again")
+	}
+}
+
+// A request waits for a file below a folder that a teammate renamed. The change
+// shows only in the folder above it, so that one is read.
+func TestAWaitForAFileReadsTheFolderThatChanged(t *testing.T) {
+	r := newPeerRig(t, openTestStore(t))
+	day1(t, r)
+	r.list(1, "Day1_selects", 10, true, 0)
+	r.list(10, "sub", 13, true, 0)
+	r.rc.RereadFile(context.Background(), 14, 13, "Day1/sub/clip3.mov")
+	if r.mu.Lock(); !slices.Equal(r.requeued, []uint64{1}) {
+		t.Errorf("folders %v are read, want 1, which lists the renamed folder", r.requeued)
+	}
+	r.mu.Unlock()
 }

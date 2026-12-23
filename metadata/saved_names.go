@@ -364,7 +364,7 @@ func (rc *RedisClient) settleLeftovers() {
 
 // settleLeftover reports that nothing of m is left to do.
 func (rc *RedisClient) settleLeftover(m leftoverMove) bool {
-	if rc.folderMoves.busy(m.Old) {
+	if rc.folderMoves.busy(m.Old) || rc.store.moving(m.Old) {
 		return false
 	}
 	done, above := true, ""
@@ -413,7 +413,7 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 		return false
 	}
 	// The upload made the folder on the volume again: then it stays.
-	inode, err := rc.childInode(path.Dir(dir), path.Base(dir))
+	inode, err := rc.childInode(context.Background(), path.Dir(dir), path.Base(dir))
 	if err != nil {
 		return false
 	}
@@ -425,9 +425,10 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 	defer rc.lifecycleMu.Unlock()
 	rc.store.replacementObservationMu.Lock()
 	defer rc.store.replacementObservationMu.Unlock()
-	// An upload that ended since the question made the answer an old one.
+	// An upload that ended since the question made the answer an old one, and a
+	// rename that is announced can still be taken back.
 	now, err := rc.lookBelow(dir)
-	if err != nil || now.mark != asked.mark {
+	if err != nil || rc.store.moving(dir) || now.mark != asked.mark {
 		return false
 	}
 	folder := rc.store.ownerOf(m.Inode)
@@ -497,7 +498,7 @@ func (rc *RedisClient) staysBelow(m leftoverMove, e *Entry, work bool) bool {
 }
 
 // childInode asks Redis which inode folder dir has at name; 0 for none.
-func (rc *RedisClient) childInode(dir, name string) (uint64, error) {
+func (rc *RedisClient) childInode(ctx context.Context, dir, name string) (uint64, error) {
 	parent := uint64(1)
 	if dir != "." && dir != "" {
 		e := rc.store.LookupByPath(dir)
@@ -513,7 +514,7 @@ func (rc *RedisClient) childInode(dir, name string) (uint64, error) {
 		kids, err = rc.testReadDirRaw(parent)
 		raw = kids[name]
 	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		raw, err = rc.redisDB().HGet(ctx, "d"+strconv.FormatUint(parent, 10), name).Result()
 		if errors.Is(err, redis.Nil) {
@@ -575,7 +576,13 @@ func (rc *RedisClient) endMoveAfterReading(m *subtreeMove, folders []uint64) {
 		}
 	}
 	for _, inode := range folders {
-		if err := rc.reconcileDir(inode); err != nil {
+		err := rc.reconcileDir(inode)
+		// A read that met another publication says nothing and is owed.
+		for try := 0; err == nil && try < 10 && rc.misses(m, inode); try++ {
+			time.Sleep(20 * time.Millisecond)
+			err = rc.reconcileDir(inode)
+		}
+		if err != nil {
 			jmlog.Info("folder rename by another client: a file is not listed yet",
 				"folder", m.new, "error", err.Error())
 			rc.requeueDir(inode)
@@ -584,4 +591,16 @@ func (rc *RedisClient) endMoveAfterReading(m *subtreeMove, folders []uint64) {
 	rc.lifecycleMu.Lock()
 	rc.store.endMove(m)
 	rc.lifecycleMu.Unlock()
+}
+
+// misses reports that the moved folder with this inode has no row yet for a file
+// that a local operation held during the move.
+func (rc *RedisClient) misses(m *subtreeMove, folder uint64) bool {
+	for p := range m.owned {
+		p = m.new + p[len(m.old):]
+		if at := rc.store.LookupByPath(path.Dir(p)); at != nil && at.Inode == folder && rc.store.LookupByPath(p) == nil {
+			return true
+		}
+	}
+	return false
 }

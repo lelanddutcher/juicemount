@@ -65,8 +65,13 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 }
 
 // RereadFile has the live push session read the folders that can hold the file:
-// the ones the volume names, and the one this mirror had it in.
+// the ones the volume names, and the one this mirror had it in. When these are
+// one folder, it is a folder above that has another name.
 func (rc *RedisClient) RereadFile(ctx context.Context, inode, parent uint64, name string) {
+	if d := rc.store.LookupByPath(path.Dir(name)); parent != 0 && d != nil && d.Inode == parent {
+		rc.rereadAbove(ctx, d)
+		return
+	}
 	if parent != 0 {
 		rc.readDirNow(parent)
 	} else if links, err := rc.redisDB().HKeys(ctx, "p"+strconv.FormatUint(inode, 10)).Result(); err == nil {
@@ -79,6 +84,28 @@ func (rc *RedisClient) RereadFile(ctx context.Context, inode, parent uint64, nam
 	if name != "" {
 		rc.RereadFolder(path.Dir(name))
 	}
+}
+
+// rereadAbove finds the folder at or above d that is not under its name any more,
+// and has the folder read that lists it there. None: d itself is read.
+func (rc *RedisClient) rereadAbove(ctx context.Context, d *Entry) {
+	for e := d; e != nil && e.Path != "."; e = rc.store.LookupByPath(path.Dir(e.Path)) {
+		now, err := rc.childInode(ctx, path.Dir(e.Path), path.Base(e.Path))
+		if err != nil {
+			break
+		}
+		if now == e.Inode {
+			continue
+		}
+		rc.RereadFolder(path.Dir(e.Path))
+		if rc.redisDB() != nil {
+			if there, parent, err := rc.OnVolume(ctx, e.Inode); err == nil && there {
+				rc.readDirNow(parent)
+			}
+		}
+		return
+	}
+	rc.readDirNow(d.Inode)
 }
 
 // readDirNow is requeueDir for a folder that a request waits for.

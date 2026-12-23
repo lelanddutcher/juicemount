@@ -2010,6 +2010,11 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 			rc.requeueFolderOf(owner.Path)
 			return
 		}
+		// This mirror saw the file leave that name: the event is a late one, for
+		// example of a WRITE that began before a rename. The folder tells.
+		if rc.store.InodeLeft(evt.Inode, evt.Path) && rc.requeueFolderOf(evt.Path) {
+			return
+		}
 		// Byte-cache identity changes even when path + inode do not. Fire before
 		// replacing the mirror row so the consumer can resolve the old inode's
 		// cached JuiceFS slice mapping. Spurious self-echo invalidation is safe.
@@ -2143,11 +2148,8 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		}
 		// The new row lands before the old one goes: a handle of the file
 		// resolves at every moment in between.
-		applied, err := false, error(nil)
-		if filtered {
-			noteScanFilteredSkip("applyEvent", evt.Path, 1)
-		} else {
-			applied, err = rc.store.InsertFromFeed(&Entry{
+		put := func() (bool, error) {
+			return rc.store.InsertFromFeed(&Entry{
 				Path:       evt.Path,
 				Name:       path.Base(evt.Path),
 				ParentPath: path.Dir(evt.Path),
@@ -2158,11 +2160,22 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 				Mode:       mode,
 			})
 		}
+		applied, err := false, error(nil)
+		if filtered {
+			noteScanFilteredSkip("applyEvent", evt.Path, 1)
+		} else {
+			applied, err = put()
+		}
 		// The OldPath removal is UNGATED: a rename INTO .trash is JuiceFS's
 		// delete-to-trash, and the source row must still be dropped.
 		if dropOld && !stood {
 			rc.store.DeleteFromCache(evt.OldPath)
 			rc.store.Delete(evt.OldPath)
+			// A listing had the new name before this event, with a temporary inode
+			// because the old one held the file's own. It is free now.
+			if e := rc.store.LookupByPath(evt.Path); applied && e != nil && !e.IsDir && syntheticInode(e.Inode) && !syntheticInode(evt.Inode) {
+				applied, err = put()
+			}
 		}
 		if dropOld {
 			rc.store.NoteDirectoryChanged(path.Dir(evt.OldPath))
