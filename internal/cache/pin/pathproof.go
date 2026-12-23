@@ -1,7 +1,7 @@
 package pin
 
-// pathproof.go: a Ready pin whose path was proven with an older date of a
-// folder above it.
+// pathproof.go: questions to the server about the paths of Ready pins, first the
+// ones that were proven with an older date of a folder above them.
 //
 // Such a pin stays Ready: a folder gets a new date whenever anything is added
 // beside the file. But the app may have missed that the file itself was
@@ -37,10 +37,24 @@ type pathProver interface {
 // 10,000 pins in a folder that changes all the time take 10 passes, 10 minutes.
 const pathProofBatch = 1024
 
-// provePaths gives outdated Ready pins a new proof. Pins are taken in the order
-// of their paths, from where the last pass ended, so a folder that changes all
-// the time cannot keep the others waiting. A pin that the server refuses goes
-// back to the workers; its row keeps the inode, so its blocks stay pinned.
+// A pin that looks fine can be old too: this Mac missed the file's own news, and
+// then its row, its list of blocks and its bytes are old together. Only the
+// server can tell. So each pass also asks about some of these, in turn.
+//
+//	pins      home (256 a pass)    slow or metered link (64)
+//	100       1 pass               2 passes
+//	1,000     4                    16
+//	10,000    40                   157
+//
+// A pass runs once a minute, and 64 pins are one round trip.
+const (
+	pathProofSweep     = 256
+	pathProofSweepThin = 64
+)
+
+// provePaths gives outdated Ready pins a new proof, and looks at some others. A
+// pin that the server refuses goes back to the workers; its row keeps the inode,
+// so its blocks stay pinned.
 func (p *Prefetcher) provePaths(ctx context.Context) (proven, refused int) {
 	prover, ok := p.provider.(pathProver)
 	if !ok || p.refuseFUSEContentReads || ctx.Err() != nil {
@@ -50,19 +64,25 @@ func (p *Prefetcher) provePaths(ctx context.Context) (proven, refused int) {
 	if err != nil {
 		return 0, 0
 	}
-	entries = slices.DeleteFunc(entries, func(e Entry) bool { return e.Status != StatusReady || !prover.PathOutdated(e) })
-	if len(entries) == 0 {
+	var outdated, fine []Entry
+	for _, e := range entries {
+		switch {
+		case e.Status != StatusReady:
+		case prover.PathOutdated(e):
+			outdated = append(outdated, e)
+		default:
+			fine = append(fine, e)
+		}
+	}
+	sweep := pathProofSweep
+	if p.workersForFill() == 1 { // the link class says slow or metered
+		sweep = pathProofSweepThin
+	}
+	turn := p.takeTurn(outdated, &p.pathCursor, pathProofBatch)
+	turn = append(turn, p.takeTurn(fine, &p.sweepCursor, sweep)...)
+	if len(turn) == 0 {
 		return 0, 0
 	}
-	slices.SortFunc(entries, func(a, b Entry) int { return strings.Compare(a.Path, b.Path) })
-	p.pinMu.Lock()
-	from, found := slices.BinarySearchFunc(entries, p.pathCursor, func(e Entry, last string) int { return strings.Compare(e.Path, last) })
-	p.pinMu.Unlock()
-	if found {
-		from++
-	}
-	turn := slices.Concat(entries[from:], entries[:from])
-	turn = turn[:min(len(turn), pathProofBatch)]
 	for i, answer := range prover.ProvePaths(ctx, turn) {
 		switch answer {
 		case PathProven:
@@ -73,11 +93,27 @@ func (p *Prefetcher) provePaths(ctx context.Context) (proven, refused int) {
 			}
 		}
 	}
-	p.pinMu.Lock()
-	p.pathCursor = turn[len(turn)-1].Path
-	p.pinMu.Unlock()
 	if refused > 0 {
 		p.Wake()
 	}
 	return proven, refused
+}
+
+// takeTurn picks up to n entries in the order of their paths, from where the last
+// turn ended. So a folder that changes all the time cannot keep the others waiting.
+func (p *Prefetcher) takeTurn(entries []Entry, cursor *string, n int) []Entry {
+	if len(entries) == 0 {
+		return nil
+	}
+	slices.SortFunc(entries, func(a, b Entry) int { return strings.Compare(a.Path, b.Path) })
+	p.pinMu.Lock()
+	defer p.pinMu.Unlock()
+	from, found := slices.BinarySearchFunc(entries, *cursor, func(e Entry, last string) int { return strings.Compare(e.Path, last) })
+	if found {
+		from++
+	}
+	turn := slices.Concat(entries[from:], entries[:from])
+	turn = turn[:min(len(turn), n)]
+	*cursor = turn[len(turn)-1].Path
+	return turn
 }

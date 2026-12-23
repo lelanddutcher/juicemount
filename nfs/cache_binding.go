@@ -25,6 +25,7 @@ type cacheBinding struct {
 	readProof           func(context.Context, string, string, []uint64) (metadata.RedisPathProof, error)
 	readProofs          func(context.Context, string, []metadata.PathProofRequest) ([]metadata.PathProofResult, error)
 	beforeCacheRead     func()
+	beforeNewToken      func() // test-owned, between the compare and the new token of relist
 	workMu              sync.Mutex
 	workCtx             context.Context
 	workCancel          context.CancelFunc

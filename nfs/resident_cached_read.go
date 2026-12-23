@@ -4,10 +4,12 @@ import (
 	"errors"
 	"math"
 	"syscall"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/cache"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
+	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -18,7 +20,8 @@ import (
 // CRC-backed range and authority checks; dedicated sidecar proofs take priority.
 // The Redis inode attr and slice mapping were fetched in one operation and both
 // must match the retained mirror identity. This is a local snapshot boundary,
-// not a guarantee that an unseen remote writer has not changed the server.
+// not a guarantee that an unseen remote writer has not changed the server: with
+// a server to ask, the mapping is at most 30 s old (Reader.RenewMappings).
 //
 // Every resident route answers the READ without reaching ReadAt, so the
 // in-place hole guard runs here first, ahead of the owned-pin route too (B-9):
@@ -124,6 +127,20 @@ func (f *cachedFile) prepareResidentRoute(offset uint64, count uint32) (*nfslib.
 	if err := check(nil); err != nil {
 		return nil, err
 	}
+	last := max(identity.Size-1, 0) / cache.ChunkSize
+	if !pin.IsOffline() {
+		err := f.cacheReader.RenewMappings(f.inode, min(int64(offset)/cache.ChunkSize, last), last, mappingTimeout())
+		if errors.Is(err, cache.ErrVolumeBinding) {
+			b.refuseIdentity(err)
+			return nil, f.handler.cacheBackendError()
+		}
+		if err != nil {
+			if checkErr := check(nil); checkErr != nil {
+				return nil, checkErr
+			}
+			return nil, nil // the ordinary route asks again, or reads the mount
+		}
+	}
 	witness := cache.ResidentAttr{Size: identity.Size, MtimeNS: identity.MtimeNS, Valid: true}
 	if offset >= uint64(identity.Size) {
 		token, err := f.cacheReader.ResidentEOF(f.inode, witness)
@@ -156,4 +173,18 @@ func (f *cachedFile) prepareResidentRoute(offset uint64, count uint32) (*nfslib.
 	metrics.Default().ObserveDirectSSDCacheHit(int64(len(data)))
 	metrics.Default().AddBytesRead(int64(len(data)))
 	return &nfslib.ResidentRead{Data: data, Size: identity.Size, Check: func() error { return check(&token) }}, nil
+}
+
+// mappingTimeout bounds one question for a block list. A first read needs one;
+// an unreachable Redis must not park an NFS connection for the client's full
+// soft-mount timeout. Far links get room for the verified direct→encrypted
+// handoff; explicit offline mode only admits lists that are here already.
+func mappingTimeout() time.Duration {
+	switch {
+	case pin.IsOffline():
+		return 200 * time.Millisecond
+	case netprofile.Default().HighLatency():
+		return 4 * time.Second
+	}
+	return 500 * time.Millisecond
 }

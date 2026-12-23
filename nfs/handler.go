@@ -7293,20 +7293,9 @@ func (f *cachedFile) readVerifiedSSD(p []byte, off int64, trace *cachedReadTrace
 	// read can finish that existing proof; snapshot before cache I/O so
 	// a concurrent writer or replacement cannot supply new authority.
 	cacheProof := f.cachedSidecarSourceProof(off, len(p))
-	// A mapping already in RAM never observes this deadline. A first read
-	// needs one LRANGE; bound it so an unreachable Redis cannot park an NFS
-	// connection for the client's full soft-mount timeout. Far links get room
-	// for the verified direct→encrypted handoff; explicit offline mode only
-	// admits mappings we already have locally.
-	mappingTimeout := 500 * time.Millisecond
-	if netprofile.Default().HighLatency() {
-		mappingTimeout = 4 * time.Second
-	}
-	if pin.IsOffline() {
-		mappingTimeout = 200 * time.Millisecond
-	}
+	// A mapping already in RAM never observes the deadline.
 	f.startOverlappedOpen(off)
-	n, err = f.handler.readCacheBlockTraced(context.Background(), f.cacheReader, f.cacheIdentity, f.inode, off, p, mappingTimeout, trace)
+	n, err = f.handler.readCacheBlockTraced(context.Background(), f.cacheReader, f.cacheIdentity, f.inode, off, p, mappingTimeout(), trace)
 	if errors.Is(err, syscall.EAGAIN) && !f.changedUnderRead() {
 		return 0, err, true
 	}

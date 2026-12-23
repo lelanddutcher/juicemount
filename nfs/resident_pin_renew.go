@@ -82,6 +82,9 @@ func (p *OwnedPinProvider) relist(ctx context.Context, b *cacheBinding, entries 
 		if !ok {
 			continue
 		}
+		if b.beforeNewToken != nil {
+			b.beforeNewToken()
+		}
 		if image.Digest != live.blocks || !r.BlocksOnDisk(ctx, image) {
 			if ctx.Err() == nil {
 				out[asked[n]] = pin.PathRefused
@@ -159,13 +162,20 @@ func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, 
 			refused = append(refused, observed[n])
 			out[asked[n]] = pin.PathRefused
 		case answer.Err != nil:
-		case b.paths.ConfirmCachePathContext(ctx, selected, observed[n], answer.Proof) == nil:
+		case p.provenAlready(b, entries[asked[n]], observed[n]) || b.paths.ConfirmCachePathContext(ctx, selected, observed[n], answer.Proof) == nil:
 			if live, ok := p.authority(entries[asked[n]]); ok && live.token.Valid() {
 				out[asked[n]] = pin.PathProven
 			}
 		}
 	}
 	return true
+}
+
+// provenAlready reports that the record says what the answer says. The guard asks
+// about pins in turn, and most answers are news of nothing: no write for them.
+func (p *OwnedPinProvider) provenAlready(b *cacheBinding, e pin.Entry, observed metadata.CachePathObservation) bool {
+	live, ok := p.authority(e)
+	return ok && b.paths.CachePathObservationCurrent(observed) && b.paths.CachePathEligible(live.pathBinding(), live.identity)
 }
 
 // beginWork admits one job that StopHandler must wait for. endWork ends it.
@@ -188,12 +198,15 @@ func (b *cacheBinding) endWork() {
 	}
 }
 
-// pinnedInodes are the files whose block lists the cache reader must keep.
+var errNoPinStore = errors.New("the pin store is not open yet")
+
+// pinnedInodes are the files whose block lists the cache reader must keep. The
+// reader starts before the pin store is there; that is not "no pins".
 func (h *JuiceMountHandler) pinnedInodes() (map[uint64]struct{}, error) {
 	out := map[uint64]struct{}{}
 	pins := h.pinStore.Load()
 	if pins == nil {
-		return out, nil
+		return out, errNoPinStore
 	}
 	paths, err := pins.PinInodes()
 	for _, inode := range paths {

@@ -91,7 +91,7 @@ func TestProvePathsActsOnlyOnARefusal(t *testing.T) {
 	pp.answer = map[string]PathAnswer{paths[0]: PathRefused, paths[1]: PathNoAnswer}
 	f := &fakePinner{size: 5, steps: 1}
 	p.SetBlockPinner(f)
-	if proven, refused := p.provePaths(context.Background()); proven != 1 || refused != 1 || !slices.Equal(pp.asked, paths[:3]) {
+	if proven, refused := p.provePaths(context.Background()); proven != 2 || refused != 1 || !slices.Equal(pp.asked, paths) {
 		t.Fatalf("proven %d, refused %d, asked %v", proven, refused, pp.asked)
 	}
 	for i, path := range paths {
@@ -103,10 +103,34 @@ func TestProvePathsActsOnlyOnARefusal(t *testing.T) {
 	if !slices.Contains(f.kept, 5000) {
 		t.Fatalf("the sweep dropped the blocks of the refused pin: kept %v", f.kept)
 	}
-	// Nothing to ask: no question.
-	pp.asked, pp.fresh = nil, map[string]bool{paths[1]: true, paths[2]: true, paths[3]: true}
-	if p.provePaths(context.Background()); len(pp.asked) != 0 {
-		t.Fatalf("asked about %v", pp.asked)
+}
+
+// A pin that looks fine can be old when this Mac missed the file's news. Each one
+// gets its turn: 256 in a pass, 64 on a thin link, beside the outdated ones.
+func TestProvePathsAlsoAsksAboutPinsThatLookFine(t *testing.T) {
+	for name, tc := range map[string]struct{ workers, each int }{"home": {4, 256}, "slow or metered": {1, 64}} {
+		t.Run(name, func(t *testing.T) {
+			_, p, pp, paths := readyFiles(t, 1000)
+			p.SetFillWorkers(func() int { return tc.workers })
+			for _, path := range paths {
+				pp.fresh[path] = true
+			}
+			seen := map[string]bool{}
+			for range (len(paths) + tc.each - 1) / tc.each {
+				pp.asked = nil
+				pp.fresh[paths[0]] = false // one that the folder made outdated
+				p.provePaths(context.Background())
+				if pp.asked[0] != paths[0] || len(pp.asked) > 1+tc.each {
+					t.Fatalf("asked about %d pins, first %s", len(pp.asked), pp.asked[0])
+				}
+				for _, path := range pp.asked {
+					seen[path] = true
+				}
+			}
+			if len(seen) != len(paths) {
+				t.Fatalf("asked about %d of %d pins", len(seen), len(paths))
+			}
+		})
 	}
 }
 
