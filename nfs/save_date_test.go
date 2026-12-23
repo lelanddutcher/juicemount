@@ -12,6 +12,7 @@ import (
 	"time"
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -411,5 +412,85 @@ func TestTeammateBringsBackOurOldDate(t *testing.T) {
 	}
 	if at, err := c.date(name); err != nil || at == old.UnixNano() {
 		t.Errorf("the date is again the one of our own version, %v", err)
+	}
+}
+
+// The bytes of a save are on the server, but its upload could not end. Then the
+// application sets a date: the retry still knows its own file, and one file with
+// this date is left.
+func TestDateSetAfterAnUploadThatDidNotEnd(t *testing.T) {
+	want := time.Date(2020, 1, 2, 3, 4, 5, 678901234, time.UTC)
+	for _, how := range []string{"refused", "failed", "killed"} {
+		for _, size := range []int{smallFile, largeFile} {
+			t.Run(fmt.Sprint(how, " ", size), func(t *testing.T) {
+				u := startEndless(t, how, size, false, nil)
+				save, ok := u.spool.LookupActive(u.name)
+				if !ok {
+					t.Fatal("no save waits")
+				}
+				if done, err := save.setDate(want, false); !done || err != nil {
+					t.Fatalf("set the date: %v, %v", done, err)
+				}
+				u.ends(u.first, 0)
+				if st := u.stat(u.name); st.Mtim.Nano() != want.UnixNano() {
+					t.Errorf("the server's date is off by %d ns", st.Mtim.Nano()-want.UnixNano())
+				}
+			})
+		}
+	}
+}
+
+// The last step changes the date on the server, and then it fails. The record of
+// the upload has the older date.
+func TestDateSettledBeforeTheLastStepFailed(t *testing.T) {
+	want := time.Date(2020, 1, 2, 3, 4, 5, 678901234, time.UTC)
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	u := &endlessUpload{t: t, jfs: jfs, spool: spool, d: d, root: root, name: "clip.mov", first: patternedPayload(largeFile, 1)}
+	jfs.handler.drainer.Store(d)
+	u.save(u.first)
+	save, _ := spool.LookupActive(u.name)
+	drainPreInstallHook = func(*metadata.SpoolRow) { _, _ = save.setDate(want, false) }
+	defer func() { drainPreInstallHook = nil }()
+	commit, failed := d.onDrainCommit, false
+	d.onDrainCommit = func(item metadata.DrainCommitItem) (metadata.DrainCommitResult, error) {
+		if failed {
+			return commit(item)
+		}
+		failed = true
+		row, err := spool.Meta().Get(item.SpoolID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.failTransient(row, unix.EIO)
+		return metadata.DrainCommitResult{SpoolID: item.SpoolID}, nil
+	}
+	u.drain(1)
+	if st := u.stat(u.name); !failed || st.Mtim.Nano() != want.UnixNano() {
+		t.Fatalf("precondition: failed %v, the server's date is off by %d ns", failed, st.Mtim.Nano()-want.UnixNano())
+	}
+	u.ends(u.first, 0)
+	if st := u.stat(u.name); st.Mtim.Nano() != want.UnixNano() {
+		t.Errorf("the server's date is off by %d ns", st.Mtim.Nano()-want.UnixNano())
+	}
+}
+
+// A date that the volume did not take is not answered "done".
+func TestFailedDateChangeIsNotDone(t *testing.T) {
+	jfs, _, _, root := newSpoolWiredHandlerNoDrain(t)
+	const name = "clip.mov"
+	if err := os.Symlink(name, filepath.Join(root, name)); err != nil { // to itself: every call fails
+		t.Fatal(err)
+	}
+	was := time.Unix(1700000000, 5)
+	row := metadata.MakeEntry(name, false, 4, was, 9001)
+	row.Mode = 0o644
+	if err := jfs.handler.store.Insert(row); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&juiceChange{handler: jfs.handler}).Chtimes(name, time.Time{}, was.Add(time.Hour)); err == nil {
+		t.Error("the answer is done")
+	}
+	if got := jfs.handler.store.LookupByPath(name).Mtime; !got.Equal(was) {
+		t.Errorf("the mirror has the date %v, want %v", got, was)
 	}
 }

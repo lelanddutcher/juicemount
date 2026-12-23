@@ -320,6 +320,11 @@ func InitSpoolSchema(db *sql.DB) error {
 		// The change time that belongs to a claim (ClaimDrainBaseOver);
 		// base_ctime_ns itself marks the claim.
 		`ALTER TABLE spool_entries ADD COLUMN claim_ctime_ns INTEGER NOT NULL DEFAULT 0`,
+		// What the upload with this claim sends, and claim_done: the times and
+		// the length are of the finished upload (ClaimUploaded).
+		`ALTER TABLE spool_entries ADD COLUMN claim_sha256 BLOB`,
+		`ALTER TABLE spool_entries ADD COLUMN claim_size INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE spool_entries ADD COLUMN claim_done INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("init spool schema (base identity migration): %w", err)

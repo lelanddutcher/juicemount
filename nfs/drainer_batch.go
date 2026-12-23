@@ -7,8 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -496,34 +494,24 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 
 // requeueUnadmitted makes a row wait again whose bytes are all on the server:
 // something else uses the name, so the upload could not end. Until the retry
-// the application can save into the same row. So the row records the server's
-// file as it is now: it is this row's, whatever the local copy holds then.
+// the application can save into the same row; uploaded_file.go says how the
+// retry knows the server's file then.
 func (d *Drainer) requeueUnadmitted(p *pendingDrain) {
-	if err := p.closeFD(); err != nil {
+	d.noteRefusedEnd(p.row.NFSPath)
+	err := p.closeFD() // an error can be a write that did not reach the server
+	if err != nil {
 		log.Printf("drainer: close refused row %d: %v", p.row.ID, err)
-	} else if err := d.claimUploaded(p); err != nil {
-		log.Printf("drainer: record the uploaded file of refused row %d: %v", p.row.ID, err)
+	}
+	if base, _ := d.rowDrainBase(p.row); err != nil || !base.Uploaded {
+		// Without a record the retry reads the file: until then a teammate can
+		// change it and keep its length, which the mark of a stage does not show.
+		if err := d.spool.Meta().DoubtUploaded(p.row.ID); err != nil {
+			log.Printf("drainer: refused row %d: %v", p.row.ID, err)
+		}
 	}
 	if ok, err := d.spool.Meta().RequeueUnadmittedDrain(itemsForPending(*p)); err != nil || !ok {
 		log.Printf("drainer: lease refusal could not requeue row %d: %v", p.row.ID, err)
 	}
-}
-
-// claimUploaded records nothing if the name's file is not what this upload left
-// there: the retry then compares its bytes.
-func (d *Drainer) claimUploaded(p *pendingDrain) error {
-	if !p.exact {
-		return nil
-	}
-	st, err := d.nsLstatUnix(d.nsRoute(), p.dest)
-	if err != nil {
-		return err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || !backingIdentityMatches(0, uint64(st.Ino), p.backingIdentity) ||
-		st.Size != p.n || st.Mtim.Nano() != p.mtime.UnixNano() {
-		return nil
-	}
-	return d.spool.Meta().ClaimDrainBaseOver(p.row.ID, uint64(st.Ino), st.Mtim.Nano(), st.Ctim.Nano(), st.Size)
 }
 
 // commitItem is itemsForPending with the number that the save's handles carry.

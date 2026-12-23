@@ -1148,3 +1148,66 @@ func TestRefusedWriteKnowsTheFileOfALocalNumber(t *testing.T) {
 		}
 	})
 }
+
+// The save that waits at the name has the number of the volume, and the handle
+// the local one from before the upload. Both are of one file, so a WRITE that
+// finds the row changed is sent again.
+func TestRefusedWriteKnowsTheSaveByBothNumbers(t *testing.T) {
+	a, c := startQuietApp(t)
+	fh := a.onVolume(c, "/x", []byte("ours"))
+	jfs := a.request(fh)
+	info, err := os.Stat(filepath.Join(a.dir, "nas/x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := inodeOnVolume(info)
+	if jfs.file == node || !a.store.SameFile(jfs.file, node) {
+		t.Fatalf("precondition: the handle has %x for the file %d", jfs.file, node)
+	}
+	save, err := a.spool.OpenWrite("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer save.ReleaseHandle()
+	save.SetInode(node)
+	if err := jfs.sendAgain("x", metadata.ErrMirrorConflict); !errors.Is(err, errFUSETimeout) {
+		t.Errorf("a changed row: %v, want try later", err)
+	}
+}
+
+// A descriptor that is opened a second time, because the first one was of a file
+// that a teammate replaced, still belongs to the handle of the request. Without
+// its number no later WRITE through it would be checked.
+func TestSecondOpenKeepsTheHandle(t *testing.T) {
+	a, c := startQuietApp(t)
+	fh := a.onVolume(c, "/x", patternedPayload(20<<10, 2))
+	open := func(fh []byte) (*juiceFS, *writeFile) {
+		t.Helper()
+		jfs := a.request(fh)
+		f, err := jfs.OpenFile("x", os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wf, ok := f.(*writeFile)
+		if !ok {
+			t.Fatalf("precondition: a write to the volume, got %T", f)
+		}
+		return jfs, wf
+	}
+	_, first := open(fh)
+	pooled := first.entry
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a.replaceThere("x", patternedPayload(20<<10, 7))
+	a.rowAnew("x")
+	_, now := c.lookup("/x")
+	jfs, wf := open(now)
+	defer wf.Close()
+	if wf.entry == pooled {
+		t.Fatal("precondition: the pooled descriptor was not used again")
+	}
+	if jfs.file == 0 || wf.file != jfs.file {
+		t.Errorf("the descriptor belongs to handle %x, want %x", wf.file, jfs.file)
+	}
+}

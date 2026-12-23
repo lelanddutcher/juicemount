@@ -113,6 +113,7 @@ type Drainer struct {
 	instance          string
 	instancePersisted bool
 	installedMu       sync.Mutex
+	refusedEnds       refusedEnds // uploaded_file.go
 	installed         map[int64]installedIdentity
 
 	// H-8B project leases (drain_refusal.go). nil = no lease client. Atomic:
@@ -1931,6 +1932,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 			drainedMtime = time.Unix(fi.ModTime().Unix(), 0)
 			markOwn(fi.ModTime()) // known only after the fact
 		}
+	}
+	if mtimeApplied && tgt.stage == nil {
+		d.recordUploaded(rt, row, dest, destIno, spoolMtime)
+	} else if mtimeApplied {
+		tgt.stage.mtime = spoolMtime // recorded once it has its name
 	}
 	ph.mark_(&ph.chtimes)
 	// Read a bounded complete metadata body from the exact source FD while it

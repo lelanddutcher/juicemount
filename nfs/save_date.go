@@ -183,6 +183,12 @@ func (h *JuiceMountHandler) setDate(op *namespaceOperation, rel string, mtime ti
 		if errors.Is(err, syscall.ENOENT) && h.movedAway(row, 0) {
 			return os.ErrNotExist // it has another name now (SettleHandle)
 		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EROFS) && !errors.Is(err, syscall.ENOTSUP) {
+			if isInfraUnavailable(err) {
+				return errFUSETimeout
+			}
+			return err // not done
+		}
 		// As a mode that the server refuses (Chmod): the copy itself is right.
 		jmlog.Warn("the server did not take the date of a file", "path", rel, "error", err.Error())
 		return nil

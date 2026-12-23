@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,6 +123,104 @@ func TestResumeComparesAgainWhenTheFileChanges(t *testing.T) {
 	}
 	if copies, _ := filepath.Glob(filepath.Join(root, "*onflict*")); len(copies) != 1 {
 		t.Fatalf("conflict copies: %v", copies)
+	}
+}
+
+// The comparison speaks for one state of the file. A teammate can change it
+// afterwards, keep its length and bring its date back.
+func TestComparisonCountsForOneChangeTime(t *testing.T) {
+	jfs, spool, _, root := newSpoolWiredHandlerNoDrain(t)
+	const name = "clip.mov"
+	dest := filepath.Join(root, name)
+	mine, theirs := patternedPayload(96<<10, 2), patternedPayload(40<<10, 9)
+	if err := os.WriteFile(dest, mine[:40<<10], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ino := inodeOfPath(t, dest)
+	simulateNFSCreateThenWrite(t, jfs, name, mine, 32<<10)
+	spool.sweepOnce(0)
+	if _, err := jfs.handler.store.DB().Exec(`UPDATE spool_entries SET drain_state='draining',
+ base_ino=?,base_mtime_ns=0,base_ctime_ns=-1,base_len=0`, int64(ino)); err != nil {
+		t.Fatal(err)
+	}
+	_, _, d := relaunch(t, jfs, spool, root)
+	leases := 0
+	drainPreOpenHook = func(*metadata.SpoolRow) {
+		if leases++; leases == 2 { // after the first comparison
+			overwrite(t, dest, theirs, true)
+		}
+	}
+	t.Cleanup(func() { drainPreOpenHook = nil })
+	drainPasses(t, d, 5)
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, theirs) {
+		t.Fatalf("the teammate's save was replaced: %d bytes, %v", len(got), err)
+	}
+	if copies, _ := filepath.Glob(filepath.Join(root, "*onflict*")); len(copies) != 1 {
+		t.Fatalf("conflict copies: %v", copies)
+	}
+}
+
+// Nothing is written while the proven bytes are skipped, so there is nothing to
+// wait for either: each sync is a round trip.
+func TestResumeDoesNotSyncSkippedBytes(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c := &countingWriter{durableSyncWriter: f}
+	w := &resumeWriter{durableSyncWriter: c, skip: 100}
+	for step, want := range []int{0, 0, 1} { // 60 of 100 skipped, 100 are not passed yet, 20 written
+		if _, err := w.Write(make([]byte, []int{60, 30, 30}[step])); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Sync(); err != nil || c.syncs != want {
+			t.Errorf("step %d: %d syncs, want %d, %v", step, c.syncs, want, err)
+		}
+	}
+}
+
+// The app stopped between the replacing rename of an atomic save and the record
+// of it. The bytes say whose file has the name, not its date.
+func TestReplacementThatLandedIsKnownByItsBytes(t *testing.T) {
+	for _, ours := range []bool{true, false} {
+		for _, dated := range []bool{true, false} { // the file has the save's date
+			t.Run(fmt.Sprintf("our bytes %v, our date %v", ours, dated), func(t *testing.T) {
+				_, spool, d, dest, _, body := atomicSaveFixture(t, 96<<10)
+				spool.sweepOnce(0)
+				row, err := spool.Meta().LookupByPath("edit.prproj")
+				if err != nil {
+					t.Fatal(err)
+				}
+				there := body
+				if !ours {
+					there = patternedPayload(len(body), 77)
+				}
+				local, err := os.Stat(row.SpoolFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				swapFile(t, dest, there)
+				date := local.ModTime()
+				if !dated {
+					date = date.Add(-time.Hour)
+				}
+				if err := os.Chtimes(dest, date, date); err != nil {
+					t.Fatal(err)
+				}
+				drainPasses(t, d, 3)
+				if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, there) {
+					t.Errorf("the file under the name changed: %d bytes, %v", len(got), err)
+				}
+				want := 1
+				if ours {
+					want = 0
+				}
+				if copies, _ := filepath.Glob(filepath.Join(filepath.Dir(dest), "*onflict*")); len(copies) != want {
+					t.Errorf("conflict copies: %v, want %d", copies, want)
+				}
+			})
+		}
 	}
 }
 
