@@ -67,6 +67,7 @@ type trashConfirm struct {
 	token string
 	at    time.Time
 	sel   *voltrash.Selection
+	all   bool // the whole trash
 }
 
 func newVolumeTrash(metaURL string, leaser func() ProjectLeaser) *volumeTrash {
@@ -435,14 +436,8 @@ func (t *volumeTrash) start(kind string, total int, long bool, req voltrash.Requ
 	}
 	t.mu.Unlock()
 
-	url, env := metaArgvEnv(t.metaURL, metaRoleBG)
+	url, password := metaHelperLogin(t.metaURL)
 	req.MetaURL = url
-	password := ""
-	for _, kv := range env {
-		if p, ok := strings.CutPrefix(kv, "META_PASSWORD="); ok {
-			password = p
-		}
-	}
 	go func() {
 		// Not the request's context: closing the browser must not stop half
 		// a restore.
@@ -622,7 +617,7 @@ func (a *API) handleTrashPrepare(w http.ResponseWriter, r *http.Request) {
 	}
 	var b [16]byte
 	_, _ = rand.Read(b[:])
-	c := &trashConfirm{token: hex.EncodeToString(b[:]), at: time.Now(), sel: sel}
+	c := &trashConfirm{token: hex.EncodeToString(b[:]), at: time.Now(), sel: sel, all: body.All}
 	t.mu.Lock()
 	t.prepared = slices.DeleteFunc(append(t.prepared, c), func(c *trashConfirm) bool { return time.Since(c.at) > trashConfirmTTL })
 	if n := len(t.prepared); n > trashConfirmKept {
@@ -632,13 +627,13 @@ func (a *API) handleTrashPrepare(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, trashPrepareResponse{Token: c.token, Count: sel.Count, Inside: sel.Inside, Bytes: sel.Bytes, ExpiresIn: int(trashConfirmTTL / time.Second)})
 }
 
-func (t *volumeTrash) take(token string) *voltrash.Selection {
+func (t *volumeTrash) take(token string) *trashConfirm {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for i, c := range t.prepared {
 		if c.token == token && time.Since(c.at) <= trashConfirmTTL {
 			t.prepared = slices.Delete(t.prepared, i, i+1)
-			return c.sel
+			return c
 		}
 	}
 	return nil
@@ -654,12 +649,17 @@ func (a *API) volumeTrashEmpty(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "count first: POST /api/trash/prepare, then send its token here", http.StatusPreconditionRequired)
 		return
 	}
-	sel := a.volTrash.take(body.Token)
-	if sel == nil {
+	c := a.volTrash.take(body.Token)
+	if c == nil {
 		http.Error(w, "This confirmation is no longer valid. Count again and confirm again.", http.StatusConflict)
 		return
 	}
-	a.removeSelection(w, r, sel, func(rm *voltrash.Removed) any { return rm })
+	// What the version history has not taken yet would be gone for good.
+	if err := a.history.beforeTrashChange(r.Context(), voltrash.HistoryRequest{TakeWaiting: c.all}); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	a.removeSelection(w, r, c.sel, func(rm *voltrash.Removed) any { return rm })
 }
 
 func (a *API) removeSelection(w http.ResponseWriter, r *http.Request, sel *voltrash.Selection, result func(*voltrash.Removed) any) {

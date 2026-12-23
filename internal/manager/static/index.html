@@ -31,6 +31,7 @@
         <li class="sidebar-heading" aria-hidden="true">Storage</li>
         <li><a href="#/migrations"   data-tab-link="migrations">Migrations</a></li>
         <li><a href="#/trash"        data-tab-link="trash">Trash</a></li>
+        <li><a href="#/history"      data-tab-link="history">Version history</a></li>
         <li><a href="#/destinations" data-tab-link="destinations">Destinations</a></li>
         <li><a href="#/backups"      data-tab-link="backups">Backups</a></li>
         <li><a href="#/maintenance"  data-tab-link="maintenance">Maintenance</a></li>
@@ -79,6 +80,7 @@
               <dt>Old versions of blocks</dt><dd data-field="block_versions">—</dd>
               <dt>Overwritten blocks</dt><dd data-field="block_look">—</dd>
               <dt>Trash</dt><dd data-field="trash">—</dd>
+              <dt>Version history</dt><dd data-field="history">—</dd>
               <dt>Redis proxy mode</dt><dd data-field="proxy_mode">—</dd>
             </dl>
             <ul class="overview-jobs" data-field="warnings"></ul>
@@ -725,6 +727,64 @@
             <p id="trash-modal-error" class="error" hidden></p>
           </div>
         </div>
+      </section>
+
+      <!-- Version history: the replaced versions of project files
+           (internal/manager/history.go, docs/HISTORY.md). -->
+      <section data-tab="history" class="tab-pane history-pane" hidden>
+        <header class="settings-header">
+          <h2>Version history</h2>
+          <p class="hint">
+            When a program saves a project by replacing its file, the server keeps the old file as a version.
+            You can bring one back as a copy beside the file. The file itself never changes.
+          </p>
+        </header>
+
+        <article class="overview-card history-status">
+          <header><h3>State</h3><span id="history-pill" class="overview-card-state"></span></header>
+          <p id="history-summary">Loading…</p>
+          <ul id="history-warnings" class="overview-jobs"></ul>
+          <button id="history-run" type="button" hidden>Look for new versions now</button>
+        </article>
+        <p id="history-error" class="error" role="status" hidden></p>
+
+        <fieldset class="settings-section history-browse">
+          <legend>Versions</legend>
+          <nav id="history-path" aria-label="Folder"></nav>
+          <p id="history-note" class="hint" hidden></p>
+          <ul id="history-list" class="trash-list"></ul>
+        </fieldset>
+
+        <form id="history-form" hidden>
+          <fieldset class="settings-section">
+            <legend>Folders</legend>
+            <p class="hint">Choose the folders at the top of the volume whose project files keep their versions. New folders are off.</p>
+            <div id="history-folders"></div>
+          </fieldset>
+          <fieldset class="settings-section">
+            <legend>What is kept, and for how long</legend>
+            <label class="field"><span>Every version stays for (days)</span>
+              <input id="history-all-days" type="number" min="1" max="3650" required></label>
+            <label class="field"><span>After that, the last version of each hour stays for (days)</span>
+              <input id="history-hourly-days" type="number" min="0" max="3650" required></label>
+            <p class="hint">After that, the last version of each day stays.</p>
+            <label class="opt"><input id="history-keep-all" type="checkbox">
+              <span><strong>Keep every version for ever</strong></span></label>
+            <label class="field"><span>Space limit (GB; 0 = none). Above it, the oldest versions go first, but never the last one of a file.</span>
+              <input id="history-limit" type="number" min="0" step="any" required></label>
+            <label class="field"><span>Largest file that is kept (GB)</span>
+              <input id="history-max-size" type="number" min="0.001" step="any" required></label>
+            <label class="field"><span>Kinds of files (the endings of their names)</span>
+              <textarea id="history-kinds" rows="6" spellcheck="false"></textarea></label>
+            <p id="history-unkept" class="hint" hidden></p>
+            <p class="hint">Versions that leave go to the trash first, like every deleted file.</p>
+          </fieldset>
+          <div class="settings-actions">
+            <button id="history-save" type="submit">Save</button>
+            <button id="history-defaults" type="button">Show the default kinds and times</button>
+          </div>
+          <p id="history-saved" class="settings-saved" role="status" hidden>Saved.</p>
+        </form>
       </section>
 
       <!-- Destinations tab (SLICE 4). Named, encrypted-at-rest

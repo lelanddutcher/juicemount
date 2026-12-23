@@ -45,14 +45,18 @@ type Request struct {
 	// Depth 0 checks nothing.
 	ProjectDepth int      `json:"project_depth,omitempty"`
 	Projects     []string `json:"projects,omitempty"`
+	// History is for OpHistory. OpHistoryRestore takes the version from
+	// Items.
+	History *HistoryRequest `json:"history,omitempty"`
 }
 
 // Reply is what an operation did. Err is set when it stopped before the end;
 // the other fields then say how far it came.
 type Reply struct {
-	Restored []Restored `json:"restored,omitempty"`
-	Removed  *Removed   `json:"removed,omitempty"`
-	Err      *Error     `json:"error,omitempty"`
+	Restored []Restored     `json:"restored,omitempty"`
+	Removed  *Removed       `json:"removed,omitempty"`
+	History  *HistoryReport `json:"history,omitempty"`
+	Err      *Error         `json:"error,omitempty"`
 }
 
 type event struct {

@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/voltrash"
 )
 
 // SLICE 3 — Trash tab. This file is the Manager with a mount of the volume
@@ -926,6 +928,11 @@ func (a *API) handleTrashConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if metaURL == "" {
 			http.Error(w, "metaURL not configured — cannot set trash-days from this UI", http.StatusBadRequest)
+			return
+		}
+		// With a shorter time in the trash, versions can leave at once.
+		if err := a.history.beforeTrashChange(r.Context(), voltrash.HistoryRequest{TrashDays: req.Days, TakeWaiting: req.Days == 0}); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 		if err := setTrashConfig(r.Context(), a.jobs.juicefsBin, metaURL, req.Days); err != nil {

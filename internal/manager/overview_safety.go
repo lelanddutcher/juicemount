@@ -89,6 +89,8 @@ type SafetySection struct {
 	BlockVersions string `json:"block_versions,omitempty"`
 	// BlockLook: the daily look for overwritten blocks (blocklook.go).
 	BlockLook *BlockLookSection `json:"block_look,omitempty"`
+	// History: the version history (history.go).
+	History *historyStatus `json:"history,omitempty"`
 	// TrashDays: the volume's trash retention; nil when unknown.
 	TrashDays *int `json:"trash_days,omitempty"`
 	// ProxyMode: passthrough | observe | enforce, "" when the Manager cannot

@@ -25,6 +25,15 @@ func (v *View) FilesOf(context.Context, map[uint64]bool, int) ([]string, int, er
 	return nil, 0, errors.ErrUnsupported
 }
 
+func (v *View) HistoryTop(context.Context) ([]HistoryDir, error)  { return nil, errors.ErrUnsupported }
+func (v *View) HistoryGone(context.Context) ([]HistoryDir, error) { return nil, errors.ErrUnsupported }
+func (v *View) HistoryFolder(context.Context, uint64, *HistoryRules) (*HistoryListing, error) {
+	return nil, errors.ErrUnsupported
+}
+func (v *View) HistoryVersions(context.Context, uint64, string, *HistoryRules) ([]Version, error) {
+	return nil, errors.ErrUnsupported
+}
+
 func perform(context.Context, *Request, func(int)) *Reply {
 	return &Reply{Err: asError(errors.ErrUnsupported)}
 }

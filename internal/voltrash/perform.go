@@ -48,6 +48,27 @@ func perform(ctx context.Context, req *Request, progress func(int)) *Reply {
 		m.Progress = progress
 		r, err := m.Remove(ctx, unpackMarks(req.Marks))
 		return &Reply{Removed: r, Err: asError(err)}
+	case OpHistory:
+		if req.History == nil {
+			break
+		}
+		m.Progress = progress
+		r, err := m.History(ctx, req.History)
+		return &Reply{History: r, Err: asError(err)}
+	case OpHistoryRestore:
+		if len(req.Items) != 1 {
+			break
+		}
+		id, err := ParseVersionID(req.Items[0].ID)
+		if err != nil {
+			return &Reply{Err: asError(err)}
+		}
+		m.Progress = progress
+		r, err := m.RestoreVersion(ctx, id)
+		if err != nil {
+			return &Reply{Err: asError(err)}
+		}
+		return &Reply{Restored: []Restored{*r}}
 	}
 	return &Reply{Err: &Error{Code: CodeIO, Msg: "unknown operation " + req.Op}}
 }

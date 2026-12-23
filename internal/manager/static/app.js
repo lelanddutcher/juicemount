@@ -41,6 +41,7 @@
     'farm',
     'migrations',
     'trash',
+    'history',
     'destinations',
     'backups',
     'maintenance',
@@ -118,6 +119,10 @@
     if (name === 'trash') {
       initTrashOnce();
       refreshTrash();
+    }
+    if (name === 'history') {
+      initHistoryOnce();
+      refreshHistory();
     }
     // SLICE 6: lazy-init Maintenance. Wires the per-card Run buttons
     // and resumes any SSE stream that was open when the user
@@ -2329,6 +2334,7 @@
     setField(card, 'block_look', blockLookText(sf.block_look));
     setField(card, 'trash', sf.trash_days == null ? 'unknown'
       : (sf.trash_days === 0 ? 'OFF (deleted files cannot be recovered)' : sf.trash_days + ' days'));
+    setField(card, 'history', historyText(sf.history));
     setField(card, 'proxy_mode', sf.proxy_mode
       ? sf.proxy_mode
       : (sf.proxy_mode_source === 'proxy-start' ? 'not set (runs its start mode)' : 'unknown'));
@@ -2372,6 +2378,15 @@
       stateEl.textContent = 'ok';
       stateEl.className = 'overview-card-state ok';
     }
+  }
+
+  // historyText is one line about the version history.
+  function historyText(h) {
+    if (!h || (h.status === 'off' && !h.usage.versions)) return 'off';
+    const has = h.usage.versions.toLocaleString() + (h.usage.versions === 1 ? ' version of ' : ' versions of ') +
+      h.usage.files.toLocaleString() + (h.usage.files === 1 ? ' file, ' : ' files, ') + formatBytesHuman(h.usage.bytes);
+    if (h.status === 'off') return 'off; ' + has + ' from before';
+    return (h.status === 'problem' ? 'DOES NOT WORK NOW; ' : 'on for ' + h.folders_on + (h.folders_on === 1 ? ' folder; ' : ' folders; ')) + has;
   }
 
   // blockLookText says what the daily look for overwritten blocks found and
@@ -3100,6 +3115,335 @@
       el.hidden = true;
       el.classList.remove('ok');
     }, 4000);
+  }
+
+  // ================================================================
+  // Version history (internal/manager/history_api.go). The page walks the
+  // volume by folder number: the history belongs to the number, so a folder
+  // that has another name now still shows its versions.
+  // ================================================================
+
+  const historyState = {
+    inited: false,
+    data: null,       // the last GET /api/history
+    trail: [],        // folders from the top to the open one: {ino, name}
+    file: null,       // the open file's name
+    seq: 0,           // the newest list request; older answers are dropped
+  };
+  const GB = 1024 ** 3;
+  const historyWhy = {
+    kind: 'No history: this kind of file is not on the list below',
+    size: 'No history: larger than the limit below',
+    name: 'No history: its name is too long for the trash',
+    linked: 'No history: the file has more than one name (hard links)',
+  };
+
+  function initHistoryOnce() {
+    if (historyState.inited) return;
+    historyState.inited = true;
+    $('#history-run').addEventListener('click', runHistory);
+    $('#history-form').addEventListener('submit', (e) => { e.preventDefault(); saveHistory(); });
+    $('#history-defaults').addEventListener('click', () => fillHistoryRules(historyState.data.defaults));
+    $('#history-keep-all').addEventListener('change', historyDaysState);
+  }
+
+  function historyDaysState() {
+    for (const id of ['#history-all-days', '#history-hourly-days']) $(id).disabled = $('#history-keep-all').checked;
+  }
+
+  function historySay(msg, ok) {
+    const el = $('#history-error');
+    el.textContent = msg;
+    el.classList.toggle('ok', !!ok);
+    el.hidden = !msg;
+  }
+
+  async function refreshHistory() {
+    historySay('');
+    try {
+      const d = await api('GET', '/api/history');
+      historyState.data = d;
+      renderHistoryStatus(d);
+      $('#history-form').hidden = !d.available;
+      if (!d.available) return;
+      fillHistoryRules(d.settings);
+      renderHistoryFolders(d);
+      await loadHistoryList();
+    } catch (e) {
+      $('#history-summary').textContent = 'The state could not be read.';
+      historySay(e.message || String(e));
+    }
+  }
+
+  function renderHistoryStatus(h) {
+    const pill = $('#history-pill');
+    pill.textContent = { on: 'on', off: 'off', problem: 'problem' }[h.status] || h.status;
+    pill.className = 'overview-card-state' + (h.status === 'on' ? ' ok' : h.status === 'problem' ? ' error' : '');
+    let txt = h.available === false ? 'This Manager runs with a mount of the volume. The version history needs the standard install.' : historyText(h);
+    txt = txt.charAt(0).toUpperCase() + txt.slice(1) + (h.available === false ? '' : '.');
+    if (h.status !== 'off') {
+      if (h.running) txt += ' Looking for new versions now.';
+      else if (h.last_at) txt += ' Last look: ' + new Date(h.last_at).toLocaleString() + '.';
+      const wait = (h.report || {}).waiting;
+      if (wait) txt += ` ${wait.toLocaleString()} deleted file(s) wait in the trash, where you can still restore them; the history takes them before the trash lets them go.`;
+      const skip = Object.entries((h.report || {}).skipped || {}).filter(([k]) => ['size', 'name', 'linked'].includes(k));
+      for (const [k, n] of skip) {
+        txt += ` ${n.toLocaleString()} replaced file(s) in the trash are not kept: ` + { size: 'too large', name: 'the name is too long', linked: 'they have more than one name' }[k] + '.';
+      }
+    }
+    $('#history-summary').textContent = txt;
+    const list = $('#history-warnings');
+    list.innerHTML = '';
+    for (const w of h.warnings || []) {
+      const li = document.createElement('li');
+      li.textContent = (w.level === 'critical' ? 'CRITICAL: ' : w.level === 'warn' ? 'Warning: ' : '') + w.message;
+      list.append(li);
+    }
+    $('#history-run').hidden = h.status === 'off';
+    renderHistoryUnkept((h.report || {}).kinds || {});
+  }
+
+  // renderHistoryUnkept names the kinds of files that were replaced and not
+  // kept, so that a missing one can be added.
+  function renderHistoryUnkept(kinds) {
+    const el = $('#history-unkept');
+    const top = Object.entries(kinds).filter(([k]) => k !== '?').sort((a, b) => b[1] - a[1]).slice(0, 12);
+    el.hidden = top.length === 0;
+    el.textContent = 'Replaced or deleted in these folders and not kept, because the kind is not on the list. Click one to add it, then save: ';
+    for (const [k, n] of top) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = `.${k} (${n.toLocaleString()})`;
+      b.addEventListener('click', () => {
+        $('#history-kinds').value = $('#history-kinds').value.trim() + ' ' + k;
+        b.disabled = true;
+      });
+      el.append(b);
+    }
+  }
+
+  function fillHistoryRules(r) {
+    const all = r.all_days < 0;
+    const def = historyState.data.defaults;
+    $('#history-keep-all').checked = all;
+    $('#history-all-days').value = all ? def.all_days : r.all_days;
+    $('#history-hourly-days').value = r.hourly_days;
+    $('#history-limit').value = +(r.space_limit / GB).toFixed(3);
+    $('#history-max-size').value = +(r.max_size / GB).toFixed(3);
+    $('#history-kinds').value = r.kinds.join(' ');
+    historyDaysState();
+  }
+
+  function renderHistoryFolders(d) {
+    const box = $('#history-folders');
+    box.innerHTML = '';
+    if (!d.folders.length) box.textContent = 'The volume has no folders yet.';
+    for (const f of d.folders) {
+      const label = document.createElement('label');
+      label.className = 'opt';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = f.ino;
+      cb.checked = !!f.on;
+      const text = document.createElement('span');
+      const name = document.createElement('strong');
+      name.textContent = f.name;
+      text.append(name);
+      if (f.missing) {
+        const em = document.createElement('em');
+        em.textContent = 'Not at the top of the volume any more';
+        text.append(em);
+      }
+      label.append(cb, text);
+      box.append(label);
+    }
+  }
+
+  async function saveHistory() {
+    $('#history-saved').hidden = true;
+    const btn = $('#history-save');
+    btn.disabled = true;
+    try {
+      const d = await api('PUT', '/api/history', {
+        folders: $$('#history-folders input').filter((c) => c.checked).map((c) => c.value),
+        kinds: $('#history-kinds').value.split(/[\s,;]+/).filter(Boolean),
+        max_size: Math.round($('#history-max-size').value * GB),
+        all_days: $('#history-keep-all').checked ? -1 : +$('#history-all-days').value,
+        hourly_days: +$('#history-hourly-days').value,
+        space_limit: Math.round($('#history-limit').value * GB),
+      });
+      historyState.data = d;
+      renderHistoryStatus(d);
+      renderHistoryFolders(d);
+      fillHistoryRules(d.settings);
+      historySay('');
+      $('#history-saved').hidden = false;
+      await loadHistoryList();
+    } catch (e) {
+      historySay('Not saved: ' + (e.message || e));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function runHistory() {
+    const btn = $('#history-run');
+    btn.disabled = true;
+    try {
+      const s = await api('POST', '/api/history/run');
+      renderHistoryStatus({ ...historyState.data, ...s });
+      await loadHistoryList();
+    } catch (e) {
+      historySay(e.message || String(e));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function historyOpen(trail, file) {
+    historyState.trail = trail;
+    historyState.file = file || null;
+    historySay('');
+    loadHistoryList();
+  }
+
+  function renderHistoryPath() {
+    const nav = $('#history-path');
+    nav.innerHTML = '';
+    const { trail, file } = historyState;
+    const steps = [{ name: 'Volume', go: () => historyOpen([]) }]
+      .concat(trail.map((d, i) => ({ name: d.name, go: () => historyOpen(trail.slice(0, i + 1)) })));
+    if (file) steps.push({ name: file });
+    steps.forEach((s, i) => {
+      if (i) nav.append(' / ');
+      if (i === steps.length - 1) {
+        const b = document.createElement('strong');
+        b.textContent = s.name;
+        nav.append(b);
+        return;
+      }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = s.name;
+      b.addEventListener('click', s.go);
+      nav.append(b);
+    });
+  }
+
+  // historyRow is one line: a name (a button when it opens something), notes
+  // under it, and something at the end.
+  function historyRow(name, open, notes, end) {
+    const li = document.createElement('li');
+    li.className = 'trash-row';
+    const text = document.createElement('div');
+    text.className = 'history-row-text';
+    const head = document.createElement(open ? 'button' : 'span');
+    if (open) {
+      head.type = 'button';
+      head.addEventListener('click', open);
+    }
+    head.textContent = name;
+    text.append(head);
+    for (const n of notes) {
+      if (!n) continue;
+      const small = document.createElement('small');
+      small.textContent = n.text || n;
+      if (n.warn) small.className = 'warn';
+      text.append(small);
+    }
+    li.append(text);
+    if (end) li.append(end);
+    return li;
+  }
+
+  async function loadHistoryList() {
+    const seq = ++historyState.seq;
+    renderHistoryPath();
+    const list = $('#history-list');
+    const note = $('#history-note');
+    const { trail, file } = historyState;
+    const here = trail[trail.length - 1];
+    try {
+      const rows = [];
+      let say = '';
+      if (file) {
+        const r = await api('GET', `/api/history/versions?folder=${here.ino}&name=${encodeURIComponent(file)}`);
+        for (const v of r.versions) rows.push(historyVersionRow(v));
+        if (!rows.length) say = 'No version of this file is kept.';
+      } else {
+        const l = await api('GET', '/api/history/list' + (here ? '?folder=' + here.ino : ''));
+        const dir = (d, notes) => historyRow(d.name + (here ? '/' : ''), () => historyOpen(trail.concat({ ino: d.ino, name: d.name })), notes);
+        for (const d of l.folders) rows.push(dir(d, here ? [] : [d.on ? 'Keeps versions' : 'No history: switched off']));
+        for (const d of l.gone || []) rows.push(dir(d, ['This folder is gone. Its versions are still here.']));
+        for (const f of l.files) rows.push(historyFileRow(f, l.skip, () => historyOpen(trail, f.name)));
+        say = historyListNote(l);
+      }
+      if (seq !== historyState.seq) return;
+      list.replaceChildren(...rows);
+      note.textContent = say;
+      note.hidden = !say;
+    } catch (e) {
+      if (seq !== historyState.seq) return;
+      list.replaceChildren();
+      note.hidden = true;
+      historySay(e.message || String(e));
+    }
+  }
+
+  function historyListNote(l) {
+    const notes = [];
+    if (l.skip === 'off') notes.push('The version history is switched off here. You see only what was kept before.');
+    if (l.skip === 'autosave') notes.push('No history here: this is a hidden folder, or one where a program puts its own copies.');
+    if (l.state === 'gone' || l.state === 'in_trash') notes.push((l.path || 'This folder') + ' is gone. A version comes back in the folder "Restored versions" at the top of the volume.');
+    const kinds = Object.entries(l.kinds || {}).sort((a, b) => b[1] - a[1]);
+    if (kinds.length && !l.skip) {
+      const total = kinds.reduce((n, [, c]) => n + c, 0);
+      notes.push(`${total.toLocaleString()} other file(s) here have no history, because of their kind: ` +
+        kinds.slice(0, 6).map(([k, n]) => `${n.toLocaleString()} ${k === '?' ? 'without an ending' : '.' + k}`).join(', ') + (kinds.length > 6 ? ', …' : '') + '.');
+    }
+    if (l.files.some((f) => f.live && !f.versions && !f.skip) && !l.skip) {
+      notes.push('If you saved a file more than once and it still has no history, its program writes over the file in place. Such saves leave no version.');
+    }
+    if (l.more) notes.push('The list is too long to show all of it.');
+    if (l.path && l.path !== '/' && !l.files.length && !l.folders.length && !notes.length) notes.push('Nothing here.');
+    return notes.join(' ');
+  }
+
+  function historyFileRow(f, folderSkip, open) {
+    const at = (ms) => new Date(ms).toLocaleString();
+    const notes = [];
+    if (f.versions) notes.push(`${f.versions.toLocaleString()} version${f.versions === 1 ? '' : 's'}, the last one replaced ${at(f.last_at)}`);
+    if (!f.live) notes.push('The file is not there any more');
+    if (f.skip) notes.push({ text: historyWhy[f.skip] || 'No history', warn: true });
+    else if (f.live && !f.versions && !folderSkip) notes.push('No history: no save has replaced it yet');
+    else if (f.live && !f.versions) notes.push('No history');
+    if (f.in_place && !f.skip) notes.push({ text: `Written over in place at ${at(f.saved_at)}: what it had just before that is not kept.`, warn: true });
+    const size = document.createElement('span');
+    size.className = 'trash-size';
+    size.textContent = f.live ? formatBytesHuman(f.size || 0) : '';
+    return historyRow(f.name, f.versions ? open : null, notes, size);
+  }
+
+  function historyVersionRow(v) {
+    const at = (ms) => new Date(ms).toLocaleString();
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Restore a copy';
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const r = await api('POST', '/api/history/restore', { id: v.id });
+        historySay('The copy is ' + r.restored_at + (r.folder_gone ? '\nIts own folder is not in the volume any more.' : ''), true);
+      } catch (e) {
+        historySay('Restore failed: ' + (e.message || e));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    return historyRow('Saved ' + at(v.saved_at), null, [
+      formatBytesHuman(v.size) + ', replaced ' + at(v.replaced_at) + (v.who ? ', saved by ' + v.who : ''),
+      v.waiting ? 'Still in the trash; the history takes it later' : '',
+    ], btn);
   }
 
   // -------- Maintenance (SLICE 6) --------
