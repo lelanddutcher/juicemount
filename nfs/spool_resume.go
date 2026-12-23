@@ -138,6 +138,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	e.SetInode(mirror.Inode)
 	e.writing.Store(true)
 	e.committed = e.rec.has && !e.rec.openEnded
+	e.rec.reopened, e.rec.reopenedAt = kept, time.Now().UnixNano()
 	e.lastWrite.Store(time.Now().UnixNano())
 	e.noteDate(fi.ModTime())
 	keep = true
@@ -145,6 +146,32 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		"path", r.NFSPath, "entry_id", r.ID, "size", e.writtenEnd, "has_record", e.rec.has,
 		"waits_for_its_program", e.rec.openEnded, "ranges", len(covered))
 	return e, "", nil
+}
+
+// reopenedClientWait is how long a save that was opened again waits for the
+// client of its mount to speak before it counts as quiet. A client of a hard
+// mount connects again within seconds; one that says nothing for this long is
+// not in the middle of a call.
+const reopenedClientWait = 60 * time.Second
+
+// waitsForClientLocked: a save that was opened again after a crash, with its
+// mount still there, is not quiet before its client had the time to send its
+// requests again. Quiet is counted from the client's first request to this
+// start, not from the start: otherwise a render whose last request happened to
+// be a COMMIT would be closed and uploaded while its client is still
+// connecting.
+func (e *SpoolEntry) waitsForClientLocked(idle time.Duration) bool {
+	if !e.rec.reopened || e.store == nil || e.store.meta == nil {
+		return false
+	}
+	owner := e.store.meta.Owner()
+	if owner == nil {
+		return false
+	}
+	if back := owner.ClientBack(); back != 0 {
+		return time.Since(time.Unix(0, back)) < idle
+	}
+	return time.Since(time.Unix(0, e.rec.reopenedAt)) < reopenedClientWait
 }
 
 // zeroOutside writes zeros over every byte below size that no range covers:

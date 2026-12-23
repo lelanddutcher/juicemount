@@ -4100,7 +4100,7 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	if (e.committed || small) && smallSpoolFinalizeIdle < effIdle {
 		effIdle = smallSpoolFinalizeIdle
 	}
-	if time.Since(time.Unix(0, e.lastWrite.Load())) < effIdle {
+	if time.Since(time.Unix(0, e.lastWrite.Load())) < effIdle || e.waitsForClientLocked(effIdle) {
 		e.mu.Unlock()
 		return false
 	}

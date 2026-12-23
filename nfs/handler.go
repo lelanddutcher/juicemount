@@ -2716,6 +2716,9 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 
 // FromHandle resolves an NFS file handle back to a filesystem and path.
 func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []string, error) {
+	if h.store != nil {
+		h.store.NoteClientRequest()
+	}
 	return h.fromHandle(handle, metadata.WaitName)
 }
 

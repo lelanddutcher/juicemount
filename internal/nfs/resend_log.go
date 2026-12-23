@@ -15,8 +15,9 @@ package nfs
 // operating system keeps them when the service dies. The start after a crash
 // reads the file. A request that was begun and never answered is one that the
 // client sends again, with the same arguments. So is one that was answered
-// "try again later" (JUKEBOX) while its work went on. For such a request,
-// "already done" is the answer of the first time:
+// "try again later" (JUKEBOX) while its work went on, in the run before or in
+// this one. For such a request, "already done" is the answer of the first
+// time:
 //
 //	REMOVE, RMDIR   the name is gone                    -> done
 //	RENAME          no source, and the target is there  -> done
@@ -42,6 +43,10 @@ const (
 	resendFinal  = 'F'
 	resendRotate = 4 << 20 // rewrite the file when it is this large
 	resendWindow = 10 * time.Minute
+	// A client waits at most 30 s before it sends a request again that was
+	// answered "try again later" (the macOS and the Linux client alike).
+	resendLater    = 2 * time.Minute
+	resendLaterMax = 4096
 )
 
 // ResendLog notes requests that change names and knows the unanswered ones of
@@ -50,15 +55,16 @@ type ResendLog struct {
 	mu     sync.Mutex
 	f      *os.File
 	size   int64
-	open   map[uint64]int      // begun and not finally answered, in this run
-	before map[uint64]struct{} // the same of the run before
+	open   map[uint64]int       // begun and not finally answered, in this run
+	later  map[uint64]time.Time // answered "try again later" in this run, and when
+	before map[uint64]struct{}  // the same of the run before
 	until  time.Time
 }
 
 // OpenResendLog starts the log at path. replay: the clients of the run before
 // are still there, so its requests can come again.
 func OpenResendLog(path string, replay bool) (*ResendLog, error) {
-	l := &ResendLog{open: make(map[uint64]int)}
+	l := &ResendLog{open: make(map[uint64]int), later: make(map[uint64]time.Time)}
 	if replay {
 		if raw, err := os.ReadFile(path); err == nil {
 			l.before = make(map[uint64]struct{})
@@ -171,6 +177,13 @@ func (l *ResendLog) begin(req *request) (key uint64, noted, resent bool) {
 			resent = true
 		}
 	}
+	if at, found := l.later[key]; found {
+		if time.Since(at) < resendLater {
+			resent = true
+		} else {
+			delete(l.later, key)
+		}
+	}
 	l.open[key]++
 	l.appendLocked(resendBegun, key)
 	return key, true, resent
@@ -184,8 +197,20 @@ func (l *ResendLog) end(key uint64, final bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !final {
-		return // its work can go on, and the client asks again
+		// Its work can go on, and the client asks again.
+		if len(l.later) >= resendLaterMax {
+			for k, at := range l.later {
+				if time.Since(at) >= resendLater {
+					delete(l.later, k)
+				}
+			}
+		}
+		if len(l.later) < resendLaterMax {
+			l.later[key] = time.Now()
+		}
+		return
 	}
+	delete(l.later, key)
 	delete(l.open, key)
 	delete(l.before, key)
 	l.appendLocked(resendFinal, key)

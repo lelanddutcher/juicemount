@@ -85,6 +85,10 @@ type recordState struct {
 	durable   []spoolExtent // ranges that a flush which returned covers
 	size      int64         // the size at that flush; -1: there was none
 	fresh     []freshRange  // ranges written since
+	// reopened: opened again after a crash with its mount still there, at
+	// reopenedAt (UnixNano). See waitsForClientLocked.
+	reopened   bool
+	reopenedAt int64
 }
 
 // spoolRecord is the attribute's content.

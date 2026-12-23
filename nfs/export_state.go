@@ -48,7 +48,7 @@ func loadOrMintExport(dir, displayName string, entropy io.Reader) (identity expo
 	file := filepath.Join(dir, exportStateName)
 	if raw, err := os.ReadFile(file); err == nil {
 		var st exportState
-		generation, _ := hex.DecodeString(st.Generation)
+		var generation []byte
 		if json.Unmarshal(raw, &st) == nil {
 			generation, _ = hex.DecodeString(st.Generation)
 		}

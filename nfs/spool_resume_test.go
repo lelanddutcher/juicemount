@@ -127,7 +127,14 @@ func (r *crashRig) closed(name string) *metadata.SpoolRow {
 		r.t.Fatalf("%s is not open after the start", name)
 	}
 	e.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
-	if !e.finalizeIfIdle(time.Second) {
+	if e.rec.reopened {
+		// Its client has not spoken yet: the save is not quiet.
+		if e.finalizeIfIdle(time.Nanosecond) {
+			r.t.Fatalf("%s closed before its client was back", name)
+		}
+		r.store.NoteClientRequest()
+	}
+	if !e.finalizeIfIdle(time.Nanosecond) {
 		r.t.Fatalf("%s did not close", name)
 	}
 	return r.row(name)

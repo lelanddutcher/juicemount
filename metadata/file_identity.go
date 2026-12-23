@@ -3,6 +3,7 @@ package metadata
 import (
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ONE FILE, SEVERAL INODE NUMBERS.
@@ -226,3 +227,16 @@ func (s *Store) SetClientsKept(kept bool) { s.clientsKept.Store(kept) }
 
 // ClientsKept reports what SetClientsKept recorded.
 func (s *Store) ClientsKept() bool { return s.clientsKept.Load() }
+
+// NoteClientRequest records that an NFS client has sent a request to this
+// start. A client that kept its mount over a crash sends its open requests
+// again from this moment.
+func (s *Store) NoteClientRequest() {
+	if s.clientBack.Load() == 0 {
+		s.clientBack.CompareAndSwap(0, time.Now().UnixNano())
+	}
+}
+
+// ClientBack reports when NoteClientRequest was first called (UnixNano), 0 if
+// never.
+func (s *Store) ClientBack() int64 { return s.clientBack.Load() }
