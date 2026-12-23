@@ -46,6 +46,8 @@ type Controller struct {
 	retired            bool
 	stopObservedJob    func() // package test witness; never set by production
 	interactive        bool
+	home               string              // where files found in the mount folder go
+	announceKept       func(folder string) // before the first of them moves
 	targetUID          uint32
 	targetGID          uint32
 	provisionAttempted bool
@@ -89,10 +91,16 @@ func NewWithProvisioning(creator mountbroker.Creator, spec mountbroker.Spec, opt
 		return nil, err
 	}
 	helper := filepath.Join(filepath.Dir(exe), "juicemount-mount-probe")
-	c := &Controller{creator: creator, spec: spec, options: options, helper: helper, gate: make(chan struct{}, 1), mountExecutable: "/sbin/mount_nfs", interactive: interactive, targetUID: uint32(os.Getuid()), targetGID: uint32(os.Getgid())}
+	home, _ := os.UserHomeDir() // without one, found files stop the mount
+	c := &Controller{home: home, creator: creator, spec: spec, options: options, helper: helper, gate: make(chan struct{}, 1), mountExecutable: "/sbin/mount_nfs", interactive: interactive, targetUID: uint32(os.Getuid()), targetGID: uint32(os.Getgid())}
 	c.gate <- struct{}{}
 	return c, nil
 }
+
+// SetKeptFiles names who tells the user about files that were in the mount
+// folder. Call it before Start.
+func (c *Controller) SetKeptFiles(announce func(folder string)) { c.announceKept = announce }
+
 func (c *Controller) lock(timeout time.Duration) error {
 	if timeout <= 0 {
 		return errors.New("NFS controller busy")
@@ -148,9 +156,10 @@ func (c *Controller) Record() *mountbroker.Record {
 	return &r
 }
 
-// A current-user-owned, empty, canonical local directory is already a valid
-// configured target. Missing or root-owned /Volumes children require the
-// separately reviewed one-shot privileged provisioning/migration route.
+// A current-user-owned, canonical local directory is already a valid configured
+// target; target.go decides about what is in it. Missing or root-owned /Volumes
+// children require the separately reviewed one-shot privileged
+// provisioning/migration route.
 type targetGuard struct {
 	parent, leaf int
 	name         string
@@ -166,58 +175,6 @@ func (g *targetGuard) Close() {
 	_ = unix.Close(g.leaf)
 	_ = unix.Close(g.parent)
 }
-func (g *targetGuard) Revalidate() error {
-	var leaf, parent unix.Stat_t
-	var namedParent unix.Stat_t
-	if err := unix.Lstat(g.parentPath, &namedParent); err != nil {
-		return err
-	}
-	if namedParent.Dev != g.parentStat.Dev || namedParent.Ino != g.parentStat.Ino {
-		return errors.New("NFS target parent replaced before mount birth")
-	}
-	if err := unix.Fstatat(g.parent, g.name, &leaf, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return err
-	}
-	if err := unix.Fstat(g.leaf, &parent); err != nil {
-		return err
-	}
-	if leaf.Dev != g.stat.Dev || leaf.Ino != g.stat.Ino || parent.Dev != g.stat.Dev || parent.Ino != g.stat.Ino {
-		return errors.New("NFS target directory replaced before mount birth")
-	}
-	if parent.Uid != uint32(os.Getuid()) || parent.Mode&unix.S_IFMT != unix.S_IFDIR || parent.Mode&0022 != 0 || parent.Mode&0700 != 0700 {
-		return errors.New("NFS target ownership or permissions changed before mount birth")
-	}
-	var currentParent unix.Stat_t
-	if err := unix.Fstat(g.parent, &currentParent); err != nil {
-		return err
-	}
-	if currentParent.Dev != g.parentStat.Dev || currentParent.Ino != g.parentStat.Ino || (currentParent.Uid != 0 && currentParent.Uid != uint32(os.Getuid())) || currentParent.Mode&0022 != 0 {
-		return errors.New("NFS target parent permissions changed before mount birth")
-	}
-	if err := provisionACL(g.parent, false); err != nil {
-		return err
-	}
-	if err := provisionACL(g.leaf, true); err != nil {
-		return err
-	}
-	dup, err := unix.Openat(g.leaf, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	f := os.NewFile(uintptr(dup), "NFS target revalidation")
-	names, readErr := f.Readdirnames(1)
-	closeErr := f.Close()
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return readErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if len(names) != 0 {
-		return errors.New("NFS target became nonempty before mount birth")
-	}
-	return nil
-}
 func openTrustedParent(path string) (int, error) {
 	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -231,10 +188,7 @@ func openTrustedParent(path string) (int, error) {
 		if st.Uid != 0 && st.Uid != uint32(os.Getuid()) || st.Mode&0022 != 0 {
 			return errors.New("NFS target ancestry is writable by another user")
 		}
-		if err := provisionACL(fd, false); err != nil {
-			return err
-		}
-		return nil
+		return targetACL(fd, false)
 	}
 	if err := check(fd); err != nil {
 		_ = unix.Close(fd)
@@ -300,49 +254,25 @@ func openOwnedTarget(path string) (*targetGuard, error) {
 		return nil, err
 	}
 	if !localTargetFilesystem(parentFS, leafFS) {
-		return nil, errors.New("NFS target must be an empty directory on the local parent filesystem")
+		return nil, errors.New("NFS target must be a directory on the local parent filesystem")
 	}
 	if g.stat.Uid != uint32(os.Getuid()) {
 		return nil, errors.New("NFS target requires explicit ownership provisioning or migration")
 	}
-	if err := provisionACL(leaf, true); err != nil {
+	if err := targetACL(leaf, true); err != nil {
 		return nil, err
 	}
 	if g.stat.Mode&0022 != 0 {
 		return nil, errors.New("NFS target is writable by another user")
 	}
-	if g.stat.Mode&0700 != 0700 || unix.Access(path, unix.W_OK|unix.X_OK) != nil {
+	if !usableFolderMode(uint32(g.stat.Mode)) {
 		return nil, errors.New("NFS target lacks current-user directory access")
 	}
-	dup, err := unix.Openat(leaf, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(dup), "NFS target listing")
-	names, readErr := f.Readdirnames(1)
-	closeErr := f.Close()
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return nil, readErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if len(names) != 0 {
-		return nil, errors.New("NFS target is not empty")
-	}
-	if err := g.Revalidate(); err != nil {
+	if err := g.identity(); err != nil {
 		return nil, err
 	}
 	valid = true
 	return g, nil
-}
-func validateOwnedTarget(path string) error {
-	g, err := openOwnedTarget(path)
-	if err != nil {
-		return err
-	}
-	g.Close()
-	return nil
 }
 
 func (c *Controller) observe(ctx context.Context) (mounttable.Snapshot, error) {
@@ -413,7 +343,7 @@ func (c *Controller) startCommand(rec mountbroker.Record) error {
 		}
 	}
 	defer g.Close()
-	if err := g.Revalidate(); err != nil {
+	if err := g.prepare(keptPlace{home: c.home, now: time.Now(), announce: c.announceKept}); err != nil {
 		return err
 	}
 	args := c.mountArgs()

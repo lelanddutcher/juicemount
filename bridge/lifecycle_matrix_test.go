@@ -36,6 +36,7 @@ type simMac struct {
 	owner         *simOwner
 	declinePrompt bool
 	folderGone    bool // the mount folder needs an administrator
+	marked        bool // the folder holds the marker (nfscustody/target.go)
 	prompts       int
 }
 
@@ -69,7 +70,7 @@ func (c *simController) Start(ctx context.Context) error {
 		if c.mac.declinePrompt {
 			return errors.New("JuiceMount needs an administrator")
 		}
-		c.mac.folderGone = false
+		c.mac.folderGone, c.mac.marked = false, true
 		c.mac.generation++
 		c.mac.mounts = append(c.mac.mounts, mounttable.MountEntry{Path: c.spec.MountPath, Source: c.spec.Source, Type: "nfs", FSID: [2]int32{int32(c.mac.generation), 9}})
 		return nil
@@ -94,9 +95,15 @@ func (c *simController) SettleFailedStart(ctx context.Context, d time.Duration) 
 	return c.Stop(ctx, d)
 }
 
+// unmount also does what macOS does then: it removes an empty mount folder.
 func (m *simMac) unmount() {
+	if len(m.mounts) != 0 {
+		m.clearFolder()
+	}
 	m.mounts = []mounttable.MountEntry{}
 }
+
+func (m *simMac) clearFolder() { m.folderGone = m.folderGone || !m.marked }
 
 func newSimMac(t *testing.T) *simMac {
 	t.Helper()
@@ -128,17 +135,24 @@ func newSimMac(t *testing.T) *simMac {
 	oldBuild, oldSession, oldObserve := version.Commit, loginSession, observeOwnedNFS
 	oldCreator, oldController, oldOrphan := newNFSMountCreator, newNFSController, retireOrphanNFS
 	oldEngine, oldRecovery, oldSocket := startServingEngine, startRecoveryEngine, shutdownOwnerSocketPath
-	oldInspect, oldAbandoned := inspectRecoveryOwner, selectedOwnerAbandoned
+	oldInspect, oldAbandoned, oldRelease := inspectRecoveryOwner, selectedOwnerAbandoned, releaseMountFolder
 	t.Cleanup(func() {
 		m.dropEngine()
 		m.killOwner()
 		version.Commit, loginSession, observeOwnedNFS = oldBuild, oldSession, oldObserve
 		newNFSMountCreator, newNFSController, retireOrphanNFS = oldCreator, oldController, oldOrphan
 		startServingEngine, startRecoveryEngine, shutdownOwnerSocketPath = oldEngine, oldRecovery, oldSocket
-		inspectRecoveryOwner, selectedOwnerAbandoned = oldInspect, oldAbandoned
+		inspectRecoveryOwner, selectedOwnerAbandoned, releaseMountFolder = oldInspect, oldAbandoned, oldRelease
 		servingRecoveryDone.Store(nil)
 		m.newProcess()
 	})
+	releaseMountFolder = func(path string) error {
+		if path != m.cfg.MountPoint || len(m.mounts) != 0 {
+			t.Errorf("released %s with %d mounts", path, len(m.mounts))
+		}
+		m.marked = false
+		return nil
+	}
 	setRecoveryStatus("not-observed")
 	m.newProcess()
 	loginSession = func() string { return fmt.Sprintf("boot-%d/%d", m.boot, m.login) }
@@ -396,37 +410,39 @@ func (m *simMac) reboot() {
 	m.boot++
 	m.login++
 	m.unmount()
+	m.clearFolder()
 }
 
 type lifecycleEvent struct {
 	name  string
 	apply func(*simMac)
 	comes bool // the volume must come back at the next launch
+	asks  bool // only after the user's Stop and a restart: the folder is gone
 }
 
 var lifecycleEvents = []lifecycleEvent{
-	{"quit", func(m *simMac) { m.quit() }, true},
-	{"logout", func(m *simMac) { m.quit(); m.dropEngine(); m.login++; m.serviceStart() }, true},
-	{"restart", func(m *simMac) { m.quit(); m.reboot(); m.serviceStart() }, true},
-	{"crash", func(m *simMac) { m.dropEngine(); m.serviceStart() }, true},
+	{"quit", func(m *simMac) { m.quit() }, true, false},
+	{"logout", func(m *simMac) { m.quit(); m.dropEngine(); m.login++; m.serviceStart() }, true, false},
+	{"restart", func(m *simMac) { m.quit(); m.reboot(); m.serviceStart() }, true, false},
+	{"crash", func(m *simMac) { m.dropEngine(); m.serviceStart() }, true, false},
 	{"power loss while mounting", func(m *simMac) {
 		m.pendingAdmission()
 		m.reboot()
 		m.serviceStart()
-	}, true},
-	{"power loss", func(m *simMac) { m.reboot(); m.serviceStart() }, true},
-	{"power loss, service not back yet", func(m *simMac) { m.reboot() }, true},
-	{"update", func(m *simMac) { m.quit(); m.dropEngine(); version.Commit += "-next"; m.serviceStart() }, true},
-	{"update after a restart", func(m *simMac) { m.quit(); m.reboot(); version.Commit += "-next"; m.serviceStart() }, true},
-	{"power loss, then update", func(m *simMac) { m.reboot(); version.Commit += "-next"; m.serviceStart() }, true},
-	{"user stop", func(m *simMac) { m.stop() }, false},
+	}, true, false},
+	{"power loss", func(m *simMac) { m.reboot(); m.serviceStart() }, true, false},
+	{"power loss, service not back yet", func(m *simMac) { m.reboot() }, true, false},
+	{"update", func(m *simMac) { m.quit(); m.dropEngine(); version.Commit += "-next"; m.serviceStart() }, true, false},
+	{"update after a restart", func(m *simMac) { m.quit(); m.reboot(); version.Commit += "-next"; m.serviceStart() }, true, false},
+	{"power loss, then update", func(m *simMac) { m.reboot(); version.Commit += "-next"; m.serviceStart() }, true, false},
+	{"user stop", func(m *simMac) { m.stop() }, false, false},
 	{"user stop, quit, restart, update", func(m *simMac) {
 		m.stop()
 		m.quit()
 		m.reboot()
 		version.Commit += "-next"
 		m.serviceStart()
-	}, false},
+	}, false, true},
 	{"prompt cancelled", func(m *simMac) {
 		m.stop()
 		m.declinePrompt = true
@@ -435,19 +451,26 @@ var lifecycleEvents = []lifecycleEvent{
 		if m.mounted() {
 			m.t.Fatal("a cancelled prompt mounted the volume")
 		}
-	}, true},
+	}, true, false},
 }
 
 func (m *simMac) quit() {
 	m.t.Helper()
+	marked := m.marked
 	if r := m.call("quit", 0); r.Int != 1 {
 		m.t.Fatalf("Quit refused: %+v %+v", r, lastShutdownOutcome())
+	}
+	if m.marked != marked {
+		m.t.Fatal("Quit took the marker out of the mount folder")
 	}
 }
 func (m *simMac) stop() {
 	m.t.Helper()
 	if r := m.call("shutdown-forced"); r.Int != 1 {
 		m.t.Fatalf("Stop refused: %+v %+v", r, lastShutdownOutcome())
+	}
+	if m.marked {
+		m.t.Fatal("Stop left the marker, which JuiceMount 0.5.2 refuses")
 	}
 }
 
@@ -506,6 +529,10 @@ func TestLifecycleEveryEventAndAction(t *testing.T) {
 					if m.launch(); m.mounted() != event.comes {
 						t.Fatalf("launch after Quit: mounted=%v want %v", m.mounted(), event.comes)
 					}
+				}
+				// The folder stays with its marker while the volume is away.
+				if m.prompts > 0 && !event.asks {
+					t.Fatalf("%d password prompts", m.prompts)
 				}
 				if len(m.mounts) > 1 {
 					t.Fatalf("two mounts of one volume: %+v", m.mounts)

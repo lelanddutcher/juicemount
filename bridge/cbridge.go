@@ -4172,6 +4172,9 @@ func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 		jmlog.Info("shutdown step", "component", "LinkNode.Stop")
 		node.Stop()
 	}
+	if reason == stopByUser {
+		releaseFolderAfterStop()
+	}
 
 	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})
 	jmlog.Close()

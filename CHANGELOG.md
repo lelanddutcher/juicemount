@@ -23,6 +23,19 @@
   that the new one had confirmed.
 - At `direct` the helper also starts when the cache is on a disk of 10 GiB or
   less, with a cache of at most 512 MiB.
+- **The volume comes back without a password.** macOS removes an empty folder in
+  `/Volumes` at every unmount, and only an administrator can make it again. The
+  app now keeps one hidden, empty file in the mount folder and closes the folder
+  to writing while the volume is away. A program that goes on writing then gets
+  an error and does not fill the Mac's own disk.
+- Files that Finder copied into that folder while the volume was away (it asks
+  for a password first) move to `~/JuiceMount files kept from <volume>/` before
+  the next mount, and the app says so once. If a file cannot be moved, the app
+  does not mount over it and names it.
+- **Going back to 0.5.2 or older:** click "Stop everything" first. Without that,
+  the older app refuses the folder; `docs/mount-folder.md` has the two commands
+  that help: `chmod 700 /Volumes/<name>` and
+  `rm /Volumes/<name>/.juicemount-mount-point`.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

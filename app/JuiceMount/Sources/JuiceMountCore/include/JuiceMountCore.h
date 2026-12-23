@@ -49,6 +49,12 @@ char* NFSServerLastShutdownOutcome(void);
 // ShutdownForced (1), but the volume comes back at the next launch.
 int NFSServerQuit(int allowPending);
 int NFSServerIsRunning(void);
+// What the app shows about the volume beside /health, as JSON: "kept" lists the
+// folders with files that were in the mount folder while the volume was away
+// and that the user has not heard of yet. KeptFilesSeen takes one off the list;
+// the files stay.
+char* NFSServerMountStatus(void);
+int NFSServerKeptFilesSeen(char* folder);
 // Live macOS Network.framework path-cost signal. Expensive or constrained
 // paths force metered policy; clearing both restores passive classification.
 void NFSServerSetNetworkCost(int expensive, int constrained);

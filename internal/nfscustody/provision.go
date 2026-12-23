@@ -172,6 +172,11 @@ func (c *Controller) provision(rec mountbroker.Record) error {
 	if err != nil {
 		return err
 	}
+	if mode == "migrate" {
+		if err := occupiedRootFolder(c.spec.MountPath); err != nil {
+			return err
+		}
+	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		return err
