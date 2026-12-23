@@ -116,8 +116,9 @@ type SpoolStore struct {
 	hashFileOnRecovery func(string) ([]byte, int64, error)
 	// Saves that start-up did not read in time: row ID → reason
 	// (spool_unread.go). readUntil ends the reading of recovery, 0 when idle.
-	unread    sync.Map
-	readUntil atomic.Int64
+	unread       sync.Map
+	readUntil    atomic.Int64
+	blockedReads sync.Map // spool files whose read has not returned
 	// Folders created by MKDIR and not yet on the volume (spooled_mkdir.go).
 	dirs          pendingDirSet
 	shutdownFault func(string) error // test-only, installed before shutdown
