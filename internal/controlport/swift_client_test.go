@@ -78,7 +78,7 @@ func TestSwiftClient(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if got := call(); !strings.HasPrefix(got, "403 ") {
+	if got := call(); !strings.HasPrefix(got, "403 error ") {
 		t.Fatalf("without a file: %q", got)
 	}
 
@@ -89,7 +89,7 @@ func TestSwiftClient(t *testing.T) {
 		other, _, _ := service(t, "127.0.0.1:0", true)
 		_, port, _ := net.SplitHostPort(other)
 		t.Cleanup(func() { _ = os.Remove(tokenPath(t, port)) })
-		if got := ask("http://" + other + "/spool")(); !strings.HasPrefix(got, "403 ") {
+		if got := ask("http://" + other + "/spool")(); !strings.HasPrefix(got, "403 error ") {
 			t.Fatalf("the extension's sandbox can read another file: %q", got)
 		}
 	}
