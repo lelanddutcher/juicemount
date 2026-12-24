@@ -250,6 +250,11 @@
   helper has not done it 40 seconds after the crash. It then forces it, which
   does not hang, and it locks nothing. A new service also takes the record over
   from such a process of an older version.
+- A background service that ended while a program still wrote to the volume could
+  hang in its end, with the volume, until the Mac restarted: every later unmount
+  waited behind one ordinary try. The eject helper and the leftover process now
+  see that the service is ending, and their first try is then a forced one. They
+  never force the volume of a service that lives.
 - The eject helper starts again by itself after the app was replaced on the disk,
   also by a copy of the same build. Before, macOS could refuse the helper that
   still ran from the deleted copy.
