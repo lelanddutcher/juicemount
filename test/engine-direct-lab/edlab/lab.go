@@ -58,16 +58,17 @@ func logf(format string, args ...any) {
 
 type lab struct {
 	options
-	rec     *recorder
-	dir     string // this run's folder, relative to the volume root
-	server  *exec.Cmd
-	exited  chan struct{}
-	cut     bool          // the link is cut
-	early   int           // reads that failed at the last start before one was good
-	uploads time.Duration // how long uploads may take after the case (0 = drainLimit decides)
-	starter *starter      // starts the server for the cases that kill it (cases_crash.go)
-	pid     int           // the server that the starter started
-	planted string        // the file a planted fault changed or removed on the server
+	rec       *recorder
+	dir       string // this run's folder, relative to the volume root
+	server    *exec.Cmd
+	exited    chan struct{}
+	cut       bool          // the link is cut
+	early     int           // reads that failed at the last start before one was good
+	uploads   time.Duration // how long uploads may take after the case (0 = drainLimit decides)
+	starter   *starter      // starts the server for the cases that kill it (cases_crash.go)
+	pid       int           // the server that the starter started
+	worstExit time.Duration // the longest that a killed server took to end
+	planted   string        // the file a planted fault changed or removed on the server
 }
 
 func newLab(o options, name string) *lab {

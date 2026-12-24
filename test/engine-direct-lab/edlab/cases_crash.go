@@ -76,14 +76,28 @@ func (s *starter) close() {
 	}
 }
 
-// alive reports whether process pid exists and has not ended.
+// alive reports whether any thread of process pid still runs. The process is
+// not gone when its first thread is: a thread that is inside a long flush of
+// the disk ends only when the flush does, and until then the process keeps
+// its lock on the database. A start that comes earlier is refused ("metadata
+// store already open"). macOS starts the service again when the whole process
+// has ended.
 func alive(pid int) bool {
-	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
 	if err != nil {
 		return false
 	}
-	after := stat[bytes.LastIndexByte(stat, ')')+1:]
-	return len(after) < 2 || after[1] != 'Z'
+	for _, t := range tasks {
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/stat", pid, t.Name()))
+		if err != nil {
+			continue
+		}
+		after := stat[bytes.LastIndexByte(stat, ')')+1:]
+		if len(after) < 2 || (after[1] != 'Z' && after[1] != 'X') {
+			return true
+		}
+	}
+	return false
 }
 
 // killServer ends jm5 as a crash does and starts it again on the same state
@@ -94,6 +108,7 @@ func (l *lab) killServer(down time.Duration) (answer, read time.Duration) {
 	begin := time.Now()
 	_ = syscall.Kill(l.serverPid(), syscall.SIGKILL)
 	<-l.exited
+	l.worstExit = max(l.worstExit, time.Since(begin)) // how long the killed process took to end
 	time.Sleep(down)
 	l.launch(serverOpts{})
 	// A dead mount answers with an error at once and for ever: give up after 60 s.
@@ -333,6 +348,7 @@ func caseCrash(l *lab, r *result) {
 	r.set("back_s", strings.Join(backs, " "))
 	r.set("worst_answer_s", round(worstAnswer.Seconds()))
 	r.set("worst_back_s", round(worstRead.Seconds()))
+	r.set("worst_exit_s", round(l.worstExit.Seconds()))
 	r.set("copies", copied.Load())
 	r.set("saves", saved.Load())
 	r.set("render_mib", rendered.Load()/mib)
