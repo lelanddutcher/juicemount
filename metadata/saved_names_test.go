@@ -63,10 +63,11 @@ func TestAFolderRenameDuringAnUploadsLastStep(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pending := before != "rename"
-			r.rc.SetSpoolGuard(func(p string) bool { return pending && p == "Day1/clip1.mov" })
+			var pending atomic.Bool // the reads of a folder ask from their own goroutines
+			pending.Store(before != "rename")
+			r.rc.SetSpoolGuard(func(p string) bool { return pending.Load() && p == "Day1/clip1.mov" })
 			hold := func() {
-				pending = false
+				pending.Store(false)
 				if err := sp.HoldDrainCompletion(DrainCommitItem{SpoolID: id, NFSPath: "Day1/clip1.mov", SpoolFile: "/spool/files/clip1.mov", Size: 4242}); err != nil {
 					t.Fatal(err)
 				}
@@ -115,8 +116,9 @@ func TestAWaitingSaveSurvivesATeammatesFolderRename(t *testing.T) {
 		mine := MakeEntry("Day1/clip1.mov", false, 4242, time.Now(), 11)
 		mine.LocalOnly = localOnly
 		r.put(t, mine)
-		pending := true
-		r.rc.SetSpoolGuard(func(p string) bool { return pending && p == "Day1/clip1.mov" })
+		var pending atomic.Bool
+		pending.Store(true)
+		r.rc.SetSpoolGuard(func(p string) bool { return pending.Load() && p == "Day1/clip1.mov" })
 		volumeAfterRename(r)
 		r.rename("Day1", "Day1_selects", 10, true)
 		if localOnly { // a listing that waits for the rename has the former version
@@ -142,7 +144,7 @@ func TestAWaitingSaveSurvivesATeammatesFolderRename(t *testing.T) {
 		}
 
 		// The upload made Day1 again on the volume, with a new file in it.
-		pending = false
+		pending.Store(false)
 		r.list(1, "Day1", 20, true, 0)
 		r.list(20, "clip1.mov", 21, false, 4242)
 		r.read(t, 1, 20, 10, 1)
@@ -435,8 +437,9 @@ func TestAnUploadBeforeTheRenamedFolderIsReadIsNotTheFormerVersion(t *testing.T)
 		mine := MakeEntry("Day1/clip1.mov", false, 4242, time.Now(), 11)
 		mine.LocalOnly = true
 		r.put(t, mine)
-		pending := true
-		r.rc.SetSpoolGuard(func(p string) bool { return pending && p == "Day1/clip1.mov" })
+		var pending atomic.Bool
+		pending.Store(true)
+		r.rc.SetSpoolGuard(func(p string) bool { return pending.Load() && p == "Day1/clip1.mov" })
 		volumeAfterRename(r)
 		if event {
 			r.rename("Day1", "Day1_selects", 10, true)
@@ -447,7 +450,7 @@ func TestAnUploadBeforeTheRenamedFolderIsReadIsNotTheFormerVersion(t *testing.T)
 		if err := r.s.ClearLocalOnly("Day1/clip1.mov"); err != nil {
 			t.Fatal(err)
 		}
-		pending = false
+		pending.Store(false)
 		if e := r.s.LookupByPath("Day1/clip1.mov"); e == nil || e.Inode != 11 || !r.s.SavedOver(e.Inode, e.Path) {
 			t.Errorf("%s: a read of the uploaded save goes to the former version: %+v", how, e)
 		}

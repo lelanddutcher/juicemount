@@ -1734,6 +1734,7 @@ func (rc *RedisClient) Stop() {
 		rc.attrRetryMu.Lock()
 		rc.attrRetryStopped = true
 		rc.attrRetryMu.Unlock()
+		rc.unsentRows.stop()
 		rc.redisDB().Close()
 	})
 	rc.attrRetryWG.Wait()
