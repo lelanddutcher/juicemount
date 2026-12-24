@@ -731,7 +731,8 @@ class Run:
             t.join()
         slow = sorted((s["t1"] - s["t0"] for s in saves if s.get("t1") and s.get("t0")), reverse=True)
         # A Mac that has its server must take every save.
-        refused = [s for s in saves if s.get("err") and not any(m == s["mac"] and s["t0"] < e and s["t1"] > b for m, b, e in cut)]
+        # One that never answered has no times: it counts, whatever the link did.
+        refused = [s for s in saves if s.get("err") and not (s.get("t0") and s.get("t1") and any(m == s["mac"] and s["t0"] < e and s["t1"] > b for m, b, e in cut))]
         self.note("refused", saves=refused)
         self.verdict("mix, %g minutes" % self.o.minutes, folder, saves, extra_ok=not crashed and not refused, cuts=cuts, refused_with_server=len(refused), refused_files=len({(s["mac"], s["path"]) for s in refused}), seed=self.o.seed, slowest_save_s=[round(x, 1) for x in slow[:3]], **({"driver_error": crashed} if crashed else {}))
 
