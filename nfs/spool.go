@@ -1531,7 +1531,8 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		return report, fmt.Errorf("recover: %w", err)
 	}
 
-	if err := s.adoptLostRows(ctx); err != nil {
+	named, err := s.adoptLostRows(ctx)
+	if err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
 
@@ -1574,7 +1575,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		compared, err := s.checkReplacementRecovery(ctx, r)
 		proven[r.ID] = compared
 		if err != nil {
-			if err := setAside(r, "This save replaces a file on the server, and its record on this Mac is damaged or not complete.", err); err != nil {
+			if err := setAside(r, savedReplacementDamaged, err); err != nil {
 				return report, fmt.Errorf("recover: %w", err)
 			}
 		}
@@ -1615,8 +1616,13 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				if osLitter[d.Name()] {
 					continue
 				}
-				// Spool names are one-way hashes, so the volume path is unknown.
-				unowned = append(unowned, asideFile(full, full, "", "This file is in the folder for waiting uploads, but this Mac has no record of its save."))
+				// Spool names are one-way hashes, so the volume path is unknown,
+				// unless the copy itself says it (adoptLostRows).
+				reason := "This file is in the folder for waiting uploads, but this Mac has no record of its save."
+				if named[full] != "" {
+					reason = savedWithoutRow
+				}
+				unowned = append(unowned, asideFile(full, full, named[full], reason))
 				report.SetAside++
 				continue
 			}
@@ -1677,13 +1683,17 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			return nil
 		}
 		if witness, err := s.meta.ReplacementWitness(r); err != nil {
-			return report, err
+			if err := setAside(r, savedReplacementDamaged, err); err != nil {
+				return report, fmt.Errorf("recover: %w", err)
+			}
+			continue
 		} else if witness != nil && r.DrainState == metadata.DrainDone {
 			journal, err := s.meta.ReplacementPublication(r)
-			if err != nil || journal == nil {
-				return report, metadata.ErrMirrorConflict
+			phase := ""
+			if err == nil && journal != nil {
+				phase = journal.Phase
 			}
-			switch journal.Phase {
+			switch phase {
 			case metadata.ReplacementPublicationSettled:
 				// checkReplacementRecovery verified exact private custody before
 				// reset, and the cleanup compares the checksum again. Retain capacity; normal cache reads own serving.
@@ -1692,7 +1702,9 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			case metadata.ReplacementPublicationCleaned:
 				// Historical receipt: preserve any unexpected file at this name.
 			default:
-				return report, metadata.ErrMirrorConflict
+				if err := setAside(r, savedReplacementDamaged, errors.Join(err, metadata.ErrMirrorConflict)); err != nil {
+					return report, fmt.Errorf("recover: %w", err)
+				}
 			}
 			continue // never run generic DONE pathname cleanup
 		}
@@ -1718,11 +1730,14 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 					// list: no byte was ever accepted. The client sends CREATE
 					// again; a row that is set aside would refuse it.
 					log.Printf("spool recover: row %d (%s) was not a file yet; removed", r.ID, r.NFSPath)
-					if err := os.Remove(r.SpoolFile); err != nil && !os.IsNotExist(err) {
-						return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+					err := os.Remove(r.SpoolFile)
+					if err == nil || os.IsNotExist(err) {
+						err = s.meta.Delete(r.ID)
 					}
-					if err := s.meta.Delete(r.ID); err != nil {
-						return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+					if err != nil {
+						if err := setAside(r, savedButUnproved, err); err != nil {
+							return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+						}
 					}
 					report.WritingFailedRows++
 					continue
@@ -1772,7 +1787,9 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				}
 				report.WritingFailedRows++
 			} else if mErr := s.meta.MarkReady(r.ID, sz, sha); mErr != nil {
-				return report, fmt.Errorf("recover: resume writing row %d: %w", r.ID, mErr)
+				if err := setAside(r, savedButUnproved, mErr); err != nil {
+					return report, fmt.Errorf("recover: resume writing row %d: %w", r.ID, err)
+				}
 			} else {
 				s.used.Add(sz)
 				report.WritingResumed++
@@ -1780,9 +1797,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 
 		case metadata.DrainReady:
 			if !fileExists {
-				if pruned, err := s.pruneMissingDerivative(r, &report); err != nil {
-					return report, err
-				} else if pruned {
+				if s.pruneMissingDerivative(r, &report) {
 					continue
 				}
 				if err := fail("ready-state row missing spool file after crash"); err != nil {
@@ -1797,9 +1812,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 
 		case metadata.DrainDraining:
 			if !fileExists {
-				if pruned, err := s.pruneMissingDerivative(r, &report); err != nil {
-					return report, err
-				} else if pruned {
+				if s.pruneMissingDerivative(r, &report) {
 					continue
 				}
 				if err := fail("draining-state row missing spool file after crash"); err != nil {
@@ -1852,9 +1865,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			//   • ambiguous (row.Size > 0 but size mismatch): PRESERVE, leave
 			//     failed for the operator. We do not delete >0 finalized bytes.
 			if !fileExists {
-				if _, err := s.pruneMissingDerivative(r, &report); err != nil {
-					return report, err
-				}
+				s.pruneMissingDerivative(r, &report)
 				break // already lost upstream; nothing on disk to recover
 			}
 			fi, statErr := os.Stat(r.SpoolFile)
@@ -2055,9 +2066,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			continue
 		}
 		if len(r.SHA256) != sha256.Size {
-			if pruned, err := s.pruneStaleDerivative(r, report, true, false); err != nil {
-				return err
-			} else if pruned {
+			if s.pruneStaleDerivative(r, report, true, false) {
 				continue
 			}
 			if err := hold(r, savedButUnproved, errors.New("no recorded checksum")); err != nil {
@@ -2080,9 +2089,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			continue
 		}
 		if err != nil || size != r.Size || !bytes.Equal(sha, r.SHA256) {
-			if pruned, pErr := s.pruneStaleDerivative(r, report, true, false); pErr != nil {
-				return pErr
-			} else if pruned {
+			if s.pruneStaleDerivative(r, report, true, false) {
 				continue
 			}
 			// Preserve every byte for the operator; refuse the stale backend
@@ -2098,9 +2105,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 		}
 		e, reason, cause := s.waitingEntry(r)
 		if cause != nil {
-			if pruned, pErr := s.pruneStaleDerivative(r, report, true, false); pErr != nil {
-				return pErr
-			} else if pruned {
+			if s.pruneStaleDerivative(r, report, true, false) {
 				continue
 			}
 			if err := hold(r, reason, cause); err != nil {
@@ -2153,57 +2158,59 @@ func (s *SpoolStore) privateSpoolLeaf(file string) (string, bool) {
 // missing-file path of the next boot. accounted says whether recovery already
 // charged r.Size to s.used; requireAbsent restricts pruning to rows whose file
 // is confirmed gone.
-func (s *SpoolStore) pruneStaleDerivative(r *metadata.SpoolRow, report *RecoveryReport, accounted, requireAbsent bool) (bool, error) {
+func (s *SpoolStore) pruneStaleDerivative(r *metadata.SpoolRow, report *RecoveryReport, accounted, requireAbsent bool) bool {
 	if !isDerivativeSpoolPath(r.NFSPath) {
-		return false, nil
+		return false
 	}
 	base, ok := s.privateSpoolLeaf(r.SpoolFile)
 	if !ok {
-		return false, nil
+		return false
 	}
 	if w, err := s.meta.ReplacementWitness(r); err != nil || w != nil {
-		return false, nil
+		return false
 	}
 	rootFD, err := unix.Open(s.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return false, nil
+		return false
 	}
 	root := os.NewFile(uintptr(rootFD), s.root)
 	defer root.Close()
 	files, err := birthOpenDirectoryAt(root, SpoolFilesSubdir)
 	if err != nil {
-		return false, nil
+		return false
 	}
 	defer files.Close()
 	var st unix.Stat_t
 	switch err := unix.Fstatat(int(files.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW); {
 	case err == nil:
 		if requireAbsent || st.Mode&unix.S_IFMT != unix.S_IFREG {
-			return false, nil
+			return false
 		}
 		if err := unix.Unlinkat(int(files.Fd()), base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-			return false, fmt.Errorf("recover row %d: prune stale derivative file %s: %w", r.ID, r.SpoolFile, err)
+			log.Printf("spool recover: row %d (%s): stale derivative file %s stays: %v", r.ID, r.NFSPath, r.SpoolFile, err)
+			return false
 		}
 	case !errors.Is(err, unix.ENOENT):
-		return false, nil
+		return false
 	}
 	if err := s.meta.Delete(r.ID); err != nil {
-		return false, fmt.Errorf("recover row %d: prune stale derivative row %s: %w", r.ID, r.NFSPath, err)
+		log.Printf("spool recover: stale derivative row %d (%s) stays: %v", r.ID, r.NFSPath, err)
+		return false
 	}
 	if accounted {
 		s.releaseCapacity(r.Size)
 	}
 	report.StaleDerivativesPruned++
 	log.Printf("spool recover: WARN pruned stale derivative row %d %s (spool file %s)", r.ID, r.NFSPath, r.SpoolFile)
-	return true, nil
+	return true
 }
 
 // pruneMissingDerivative finishes retiring a derivative row whose private file
 // is already gone (e.g. a crash between unlink and row delete) so it is not
 // failed, held and read-faulted on every boot. No capacity was charged for it.
-func (s *SpoolStore) pruneMissingDerivative(r *metadata.SpoolRow, report *RecoveryReport) (bool, error) {
+func (s *SpoolStore) pruneMissingDerivative(r *metadata.SpoolRow, report *RecoveryReport) bool {
 	if s.meta.Owner() == nil {
-		return false, nil
+		return false
 	}
 	return s.pruneStaleDerivative(r, report, false, true)
 }

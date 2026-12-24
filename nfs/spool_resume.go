@@ -264,6 +264,13 @@ func (s *SpoolStore) databaseID() uint64 {
 	return s.dbID
 }
 
+// lostCopy is a local copy whose row a power cut took.
+type lostCopy struct {
+	rec  *spoolRecord
+	file string
+	date time.Time
+}
+
 // adoptLostRows makes the rows again that a power cut took. The row of a new
 // save, and its line in the folder list, are in the database before the answer
 // to CREATE, but one connection of the database answers before its log is on
@@ -271,40 +278,46 @@ func (s *SpoolStore) databaseID() uint64 {
 // its speed. The local copy is on disk since its COMMIT, and its record has all
 // that the row said.
 //
-// Only a row that this database never had on disk is made again. The numbers of rows are
-// never used twice, and the database keeps the highest one: a row above it was
-// lost, one below it was removed for a reason. A record of another database (the
-// folder can be used with one after the other) is not ours. The rename or the removal of a
-// save flushes the log, so such a save still has its first name.
-func (s *SpoolStore) adoptLostRows(ctx context.Context) error {
+// A lost row is told by its number: the database keeps the highest one that its
+// disk had, so a row above it was lost, and one below it was removed for a reason.
+// The rename or the removal of a save flushes the log, so such a save still has its
+// first name. But the numbers of lost rows are given again, also to the row that
+// is made here. So a local copy that a row names, or that is listed as set aside, is
+// never looked at again, and its record gets the new number. A record of another
+// database (the folder can be used with one after the other) is not ours.
+//
+// One local copy that cannot be taken over never fails the start: it is listed as
+// set aside with its name. named has the name of every copy that stays without a
+// row. An error is one of the database itself.
+func (s *SpoolStore) adoptLostRows(ctx context.Context) (named map[string]string, err error) {
 	owner := s.meta.Owner()
 	if owner == nil {
-		return nil
+		return nil, nil
 	}
-	ours := s.databaseID()
 	dir := filepath.Join(s.root, SpoolFilesSubdir)
 	names, err := os.ReadDir(dir)
 	if err != nil || len(names) == 0 {
-		return nil // the caller looks at the folder itself
+		return nil, nil // the caller looks at the folder itself
+	}
+	known, err := s.meta.KnownFiles()
+	if err != nil {
+		return nil, err
 	}
 	last, err := s.meta.HighestRowID()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	type save struct {
-		rec  *spoolRecord
-		file string
-		date time.Time
-	}
-	lost := make(map[string]save) // by name: the last save of it
+	ours := s.databaseID()
+	named = make(map[string]string)
+	lost := make(map[string]lostCopy) // by name: the last save of it
 	for _, n := range names {
 		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !n.Type().IsRegular() {
-			continue
+			return nil, err
 		}
 		file := filepath.Join(dir, n.Name())
+		if known[file] || !n.Type().IsRegular() {
+			continue
+		}
 		f, err := os.Open(file)
 		if err != nil {
 			continue
@@ -316,34 +329,61 @@ func (s *SpoolStore) adoptLostRows(ctx context.Context) error {
 			!strings.HasPrefix(n.Name(), spoolFilePrefix(rec.Path)) {
 			continue
 		}
+		named[file] = rec.Path
 		if was, ok := lost[rec.Path]; !ok || was.rec.RowID < rec.RowID {
-			lost[rec.Path] = save{rec, file, fi.ModTime()}
+			lost[rec.Path] = lostCopy{rec, file, fi.ModTime()}
 		}
 	}
-	saves := make([]save, 0, len(lost))
+	saves := make([]lostCopy, 0, len(lost))
 	for _, l := range lost {
 		saves = append(saves, l)
 	}
 	sort.Slice(saves, func(i, j int) bool { return saves[i].rec.RowID < saves[j].rec.RowID })
 	for _, l := range saves {
-		listed := owner.LookupByPath(l.rec.Path)
-		if listed != nil && (listed.IsDir || listed.Inode != l.rec.Inode) {
-			continue // another file has the name: the copy is listed for the person
+		if err := s.adoptLostRow(l); err != nil {
+			jmlog.Warn("spool: a save whose row was lost with the power stays set aside", "path", l.rec.Path, "file", l.file, "error", err.Error())
+			continue
 		}
-		if _, err := s.meta.InsertWithBase(l.rec.Path, l.file, l.rec.Base, l.rec.Epoch); err != nil {
-			if errors.Is(err, metadata.ErrMirrorConflict) {
-				continue
-			}
-			return fmt.Errorf("the row of %s again: %w", l.rec.Path, err)
-		}
-		if listed == nil {
-			if err := s.listSave(l.rec, l.date); err != nil {
-				return fmt.Errorf("the line of %s again: %w", l.rec.Path, err)
-			}
-		}
+		delete(named, l.file)
 		jmlog.Info("spool: the row of a save was lost with the power, and its local copy brings it back", "path", l.rec.Path, "size", l.rec.Size)
 	}
+	return named, nil
+}
+
+// adoptLostRow makes one row again. After an error the copy has no row.
+func (s *SpoolStore) adoptLostRow(l lostCopy) error {
+	listed := s.meta.Owner().LookupByPath(l.rec.Path)
+	if listed != nil && (listed.IsDir || listed.Inode != l.rec.Inode) {
+		return errors.New("another file has its name")
+	}
+	id, err := s.meta.InsertWithBase(l.rec.Path, l.file, l.rec.Base, l.rec.Epoch)
+	if err != nil {
+		return err
+	}
+	// The row names the copy from here on. What fails now only makes it less
+	// complete: reopenSave puts a missing line in the folder list itself.
+	if err := renumberRecord(l.file, l.rec, id); err != nil {
+		jmlog.Warn("spool: the record of a save keeps the number of its lost row", "path", l.rec.Path, "error", err.Error())
+	}
+	if listed == nil {
+		if err := s.listSave(l.rec, l.date); err != nil {
+			jmlog.Warn("spool: a save whose row was lost is not in the folder list yet", "path", l.rec.Path, "error", err.Error())
+		}
+	}
 	return nil
+}
+
+// renumberRecord writes rec again with the number of its new row. Nothing else in
+// it changes, so a mark or a note of it stays right. It needs no flush: with the
+// old number on disk, the row still names the copy, or both are lost again.
+func renumberRecord(file string, rec *spoolRecord, id int64) error {
+	f, err := os.OpenFile(file, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	rec.RowID = id
+	return setFileAttr(f, spoolRecordAttr, rec.encode())
 }
 
 // renamedSave is a save whose rename the crash may have cut in two.

@@ -23,6 +23,8 @@ type crashRig struct {
 	spool *SpoolStore
 	// inside: the run before died inside a CREATE of this name.
 	inside string
+	// failed gets the error of a start that fails; nil: the test ends.
+	failed *error
 }
 
 func newCrashRig(t *testing.T) *crashRig {
@@ -66,7 +68,9 @@ func (r *crashRig) start(kept bool) RecoveryReport {
 		r.t.Fatalf("new spool: %v", err)
 	}
 	report, err := spool.RecoverOnBoot(context.Background())
-	if err != nil {
+	if r.failed != nil {
+		*r.failed = err
+	} else if err != nil {
 		r.t.Fatalf("recover: %v", err)
 	}
 	r.store, r.spool = store, spool

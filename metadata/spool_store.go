@@ -199,11 +199,31 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	return id, nil
 }
 
-// HighestRowID is the highest number that a row on this disk ever had. No number is
-// given twice, also not after its row was deleted.
+// HighestRowID is the highest number that a row on this disk ever had. A number is
+// not given again after its row was deleted. After a power cut it can be: the disk
+// did not have the last rows, and their numbers go to other saves.
 func (s *SpoolStore) HighestRowID() (id int64, err error) {
 	err = s.db.QueryRow(`SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='spool_entries'), 0)`).Scan(&id)
 	return id, err
+}
+
+// KnownFiles names every local copy that this database already has: one that a row
+// names, in any state, and one that is listed as set aside.
+func (s *SpoolStore) KnownFiles() (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT spool_file FROM spool_entries UNION SELECT file FROM set_aside_files`)
+	if err != nil {
+		return nil, fmt.Errorf("list local copies: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var file string
+		if err := rows.Scan(&file); err != nil {
+			return nil, err
+		}
+		out[file] = true
+	}
+	return out, rows.Err()
 }
 
 // DatabaseID is the random name that a database got when it was made.

@@ -849,3 +849,200 @@ func TestAStableWriteIsNoCommit(t *testing.T) {
 		testBootID.Store(nil)
 	}
 }
+
+// softStart is start, but a start that fails is returned: then the app does not
+// mount the volume.
+func (r *crashRig) softStart() (report RecoveryReport, err error) {
+	r.t.Helper()
+	r.failed = &err
+	defer func() { r.failed = nil }()
+	report = r.start(false)
+	return report, err
+}
+
+// loseRows is what a power cut leaves: the database has no row above number last,
+// and no line of these names in the folder list. It gives the numbers again.
+func (r *crashRig) loseRows(last int64, names ...string) {
+	r.t.Helper()
+	db := r.store.DB()
+	if _, err := db.Exec(`DELETE FROM spool_entries WHERE id>?`, last); err != nil {
+		r.t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE sqlite_sequence SET seq=? WHERE name='spool_entries'`, last); err != nil {
+		r.t.Fatal(err)
+	}
+	for _, name := range names {
+		if _, err := db.Exec(`DELETE FROM entries WHERE path=?`, name); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+}
+
+// aside returns the list of files that the person sees without a row, by local copy.
+func (r *crashRig) aside() map[string]metadata.SetAsideFile {
+	r.t.Helper()
+	files, err := r.spool.Meta().ListSetAsideFiles(100)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	out := map[string]metadata.SetAsideFile{}
+	for _, f := range files {
+		out[f.File] = f
+	}
+	return out
+}
+
+func recordOf(t *testing.T, file string) *spoolRecord {
+	t.Helper()
+	f, err := os.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rec, _, _, err := readSpoolRecord(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// The row that is made again can get a lower number than the lost one: another
+// save was lost with it, which has no record. The local copy must not count as
+// lost again at the next start, whatever became of its row.
+func TestLostRowIsMadeAgainOnce(t *testing.T) {
+	for what, body := range map[string][]byte{"in doubt": randomBytes(110, 2<<20), "finished": randomBytes(111, 50_001)} {
+		r := newCrashRig(t)
+		first := r.create("old.mov")
+		r.write(first, 0, body[:100])
+		r.commit(first)
+		last := r.closed("old.mov").ID
+		r.create("flight.mov") // no COMMIT yet, so no record
+		e := r.create("new.mov")
+		r.write(e, 0, body)
+		r.commit(e)
+		lost := r.row("new.mov").ID
+		r.loseRows(last, "new.mov", "flight.mov")
+		r.otherBoot()
+		for start := 1; start <= 4; start++ {
+			report, err := r.softStart()
+			if err != nil {
+				t.Fatalf("%s, start %d fails: %v", what, start, err)
+			}
+			rows, _ := r.spool.Meta().ListAll()
+			n := 0
+			for _, row := range rows {
+				if row.NFSPath == "new.mov" {
+					n++
+					if row.ID >= lost {
+						t.Fatalf("%s: row %d, the lost one was %d: this test needs a lower one", what, row.ID, lost)
+					}
+				}
+			}
+			if n != 1 {
+				t.Fatalf("%s, start %d: %d rows of the save, %+v", what, start, n, report)
+			}
+			row := r.row("new.mov")
+			switch {
+			case what == "in doubt":
+				r.wantAside(what, "new.mov", int64(len(body)))
+			case start == 1:
+				if rec := recordOf(t, row.SpoolFile); rec.RowID != row.ID {
+					t.Fatalf("the record names row %d, the row is %d", rec.RowID, row.ID)
+				}
+				wantRow(t, r.closed("new.mov"), metadata.DrainReady, body)
+			case start == 2: // uploaded, and the service dies before it removes the local copy
+				if _, err := r.store.DB().Exec(`UPDATE spool_entries SET drain_state='done' WHERE id=?`, row.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		testBootID.Store(nil)
+	}
+}
+
+// Which lost copies get a row again, and what the person sees of the others.
+func TestWhichLostCopyComesBack(t *testing.T) {
+	body, newer := randomBytes(112, 30_001), randomBytes(113, 40_001)
+	save := func(r *crashRig, name string, p []byte) *SpoolEntry {
+		e := r.create(name)
+		r.write(e, 0, p)
+		r.commit(e)
+		return e
+	}
+
+	// Two copies of one name: the later save wins, the other one is listed.
+	r := newCrashRig(t)
+	old := save(r, "a.mov", body)
+	if ok, err := r.spool.Meta().MarkFailed(old.ID(), "test"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	r.spool.index.Delete("a.mov")
+	time.Sleep(time.Millisecond) // the local copies are named by the clock
+	e, err := r.spool.OpenWrite("a.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.SetInode(old.Inode())
+	e.ReleaseHandle()
+	r.write(e, 0, newer)
+	r.commit(e)
+	r.loseRows(0, "a.mov")
+	if _, err := r.softStart(); err != nil {
+		t.Fatal(err)
+	}
+	wantRow(t, r.closed("a.mov"), metadata.DrainReady, newer)
+	if f := r.aside()[old.SpoolFilePath()]; f.Path != "a.mov" || f.Size != int64(len(body)) {
+		t.Fatalf("the older copy is listed as %+v", f)
+	}
+
+	// Another file has the name now. The copy never takes its place, also not when
+	// the name is free later.
+	r = newCrashRig(t)
+	e = save(r, "b.mov", body)
+	r.loseRows(0, "b.mov")
+	if err := r.store.Insert(metadata.MakeEntry("b.mov", false, 7, time.Now(), 4711)); err != nil {
+		t.Fatal(err)
+	}
+	for start := 1; start <= 2; start++ {
+		if report, err := r.softStart(); err != nil || report.WritingResumed != 0 || report.SetAside != 1 {
+			t.Fatalf("start %d: %+v, %v", start, report, err)
+		}
+		if f := r.aside()[e.SpoolFilePath()]; start == 1 && f.Path != "b.mov" {
+			t.Fatalf("the copy is listed as %+v", f)
+		}
+		if line := r.store.LookupByPath("b.mov"); start == 1 && (line == nil || line.Inode != 4711) {
+			t.Fatalf("the other file's line is %+v", line)
+		}
+		if err := r.store.Delete("b.mov"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A file with a copied record, whose name does not come from the save's name.
+	r = newCrashRig(t)
+	e = save(r, "c.mov", body)
+	r.loseRows(0, "c.mov")
+	other := filepath.Join(filepath.Dir(e.SpoolFilePath()), "0123456789abcdef-1")
+	if err := os.Rename(e.SpoolFilePath(), other); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := r.softStart(); err != nil || report.WritingResumed != 0 || report.SetAside != 1 {
+		t.Fatalf("%+v, %v", report, err)
+	}
+
+	// The database refuses the row: the start goes on with the next copy.
+	r = newCrashRig(t)
+	bad := save(r, "d.mov", body)
+	save(r, "e.mov", newer)
+	r.loseRows(0, "d.mov", "e.mov")
+	if _, err := r.store.DB().Exec(`CREATE TRIGGER refuse BEFORE INSERT ON spool_entries WHEN NEW.nfs_path='d.mov' BEGIN SELECT RAISE(ABORT,'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := r.softStart(); err != nil || report.WritingResumed != 1 || report.SetAside != 1 {
+		t.Fatalf("%+v, %v", report, err)
+	}
+	if f := r.aside()[bad.SpoolFilePath()]; f.Path != "d.mov" {
+		t.Fatalf("the refused copy is listed as %+v", f)
+	}
+	wantRow(t, r.closed("e.mov"), metadata.DrainReady, newer)
+}
