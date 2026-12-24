@@ -11,6 +11,15 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
+// serverAnswers: an earlier test can leave this process offline, and a stop then
+// ends JuiceFS without waiting.
+func serverAnswers(t *testing.T) {
+	t.Helper()
+	old := serverAway
+	t.Cleanup(func() { serverAway = old })
+	serverAway = func() bool { return false }
+}
+
 func endIfAway() {
 	if e := (&engineEnd{}); e.away() {
 		e.endNow("test")
