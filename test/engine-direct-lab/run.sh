@@ -245,13 +245,16 @@ power_round() { # [LAST]: with LAST, one writer, and the cut comes at once after
   cut_ns="$(date +%s%N)"
   sudo -n dmsetup message "$dev" 0 mark cut
   # The disk of the cut is decided. What follows only ends the processes, and
-  # in this order: nothing more reaches the servers; the writer ends while the
-  # server still answers, because the kernel flushes the writer's open files at
-  # its end and waits for ever for a server that is gone; then the mount, then
-  # the server.
-  docker exec "$name" sh -c "iptables -I OUTPUT -d $JMLAB_NAS_SUBNET -j DROP; iptables -I INPUT -s $JMLAB_NAS_SUBNET -j DROP
-    pkill -9 edlab; sleep 1; timeout 30 umount /vol || umount -f -l /vol
-    pkill -9 jm5; pkill -9 juicefs; umount -l /mate" >/dev/null 2>&1 || true
+  # in this order: the writer ends while the server still answers and has its
+  # link, because the kernel flushes the writer's open files at its end and
+  # waits for ever for a server that is gone or cannot answer; then the mount,
+  # then the server. An upload that ends in these seconds is on the servers
+  # and not in the disk of the cut, as when the power goes after an upload and
+  # before the note of it reaches the disk.
+  docker exec "$name" sh -c 'pkill -9 edlab
+    for i in $(seq 100); do pgrep -x edlab >/dev/null || break; sleep 0.2; done
+    timeout 30 umount /vol || umount -f -l /vol
+    pkill -9 jm5; pkill -9 juicefs; umount -l /mate' >/dev/null 2>&1 || true
   docker rm -f -v "$name" >/dev/null 2>&1 || true
   sudo -n umount "$dir/mnt" || sudo -n umount -l "$dir/mnt"
   sudo -n dmsetup remove --retry "$dev"
