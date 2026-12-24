@@ -137,21 +137,79 @@ func (h *JuiceMountHandler) writeParent(ctx context.Context, me MetaEngine, rel 
 
 // fsRename is os.Rename of two volume paths.
 func (h *JuiceMountHandler) fsRename(oldrel, newrel string) error {
+	return h.fsRenameGuessed(oldrel, newrel, renameGuess{})
+}
+
+// renameGuess is the file that the mirror has at the old name of a rename
+// (src; 0: no guess) and at the new name (dst; 0: none).
+type renameGuess struct {
+	src, dst uint64
+	dstDir   bool
+}
+
+// fsRenameGuessed is fsRename with the mirror's guess of the two files. Only
+// the engine without a mount uses it; a wrong guess costs round trips there,
+// and nothing else (engine_direct_path.go).
+func (h *JuiceMountHandler) fsRenameGuessed(oldrel, newrel string, g renameGuess) error {
 	me, we := h.writeRoute()
 	if we == nil {
 		return os.Rename(path.Join(h.fusePath, oldrel), path.Join(h.fusePath, newrel))
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	op, ob, err := h.writeParent(ctx, me, oldrel)
+	op, ob, np, nb, err := h.writeParents(ctx, me, oldrel, newrel)
 	if err != nil {
 		return foregroundErr(err)
 	}
-	np, nb, err := h.writeParent(ctx, me, newrel)
-	if err != nil {
-		return foregroundErr(err)
+	if gr, ok := we.(renameGuesser); ok && g.src != 0 {
+		return foregroundErr(gr.RenameGuessed(ctx, op, ob, np, nb, 0, g.src, g.dst, g.dstDir))
 	}
 	return foregroundErr(we.Rename(ctx, op, ob, np, nb, 0))
+}
+
+// writeParents is writeParent of both ends of a rename. Each folder is a round
+// trip to the metadata server at least, so two different folders are resolved
+// side by side, and one folder for both names is resolved once. An error of the
+// old name's folder comes first, as when they were resolved in turn.
+func (h *JuiceMountHandler) writeParents(ctx context.Context, me MetaEngine, oldrel, newrel string) (op NodeRef, ob string, np NodeRef, nb string, err error) {
+	if _, ok := me.(pathResolver); !ok {
+		if op, ob, err = h.writeParent(ctx, me, oldrel); err == nil {
+			np, nb, err = h.writeParent(ctx, me, newrel)
+		}
+		return op, ob, np, nb, err
+	}
+	oldDir, _, oldErr := splitWriteRel(oldrel)
+	newDir, newBase, newErr := splitWriteRel(newrel)
+	if oldErr == nil && newErr == nil && oldDir == newDir {
+		if op, ob, err = h.writeParent(ctx, me, oldrel); err == nil {
+			np, nb = op, newBase
+		}
+		return op, ob, np, nb, err
+	}
+	var nerr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		np, nb, nerr = h.writeParent(ctx, me, newrel)
+	}()
+	op, ob, err = h.writeParent(ctx, me, oldrel)
+	<-done
+	if err == nil {
+		err = nerr
+	}
+	return op, ob, np, nb, err
+}
+
+// splitWriteRel is the folder and the name of rel as writeParent takes them.
+func splitWriteRel(rel string) (dir, base string, err error) {
+	if rel, err = writeRel(rel, false); err != nil {
+		return "", "", err
+	}
+	dir, base = path.Split(path.Clean("/" + rel))
+	if !validWriteName(base) {
+		return "", "", syscall.EINVAL
+	}
+	return dir, base, nil
 }
 
 // fsRemove is os.Remove: a directory by rmdir, anything else by unlink.

@@ -64,10 +64,12 @@ var watchBatchOff = os.Getenv("JM_REDIS_WATCH_BATCH") == "0"
 func (m *redisMeta) watchTxn(ctx context.Context, txf func(*redis.Tx) error, keys []string) error {
 	client, ok := m.rdb.(*redis.Client)
 	if !ok || watchBatchOff {
+		m.jmAhead.drop() // patch 0046: the keys of the WATCHes are not seen here
 		return m.rdb.Watch(ctx, txf, keys...)
 	}
 	return client.Watch(ctx, func(tx *redis.Tx) error {
-		w := &watchBatch{tx: tx}
+		// Patch 0046: every WATCH of the transaction goes through the hook.
+		w := &watchBatch{tx: tx, onWatch: func(keys ...string) { m.jmAhead.dropWatched(m.prefix, keys...) }}
 		tx.AddHook(w)
 		if len(keys) > 0 {
 			_ = tx.Watch(ctx, keys...) // held until the first command
@@ -85,9 +87,25 @@ type watchBatch struct {
 	pending []redis.Cmder // WATCH commands not sent yet
 	live    bool          // a WATCH may be in force on the connection
 	err     error         // the first WATCH failure; fails all later commands
+	// onWatch gets the keys of every WATCH, before it is sent (patch 0046).
+	onWatch func(keys ...string)
 }
 
 func (w *watchBatch) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+// watched hands the keys of a WATCH to onWatch.
+func (w *watchBatch) watched(cmd redis.Cmder) {
+	if w.onWatch == nil || len(cmd.Args()) < 2 {
+		return
+	}
+	keys := make([]string, 0, len(cmd.Args())-1)
+	for _, a := range cmd.Args()[1:] {
+		if k, ok := a.(string); ok {
+			keys = append(keys, k)
+		}
+	}
+	w.onWatch(keys...)
+}
 
 func (w *watchBatch) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
@@ -97,6 +115,7 @@ func (w *watchBatch) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 				cmd.SetErr(w.err)
 				return w.err
 			}
+			w.watched(cmd)
 			w.pending = append(w.pending, cmd)
 			return nil
 		case "unwatch":
@@ -154,6 +173,7 @@ func (w *watchBatch) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.P
 		for _, c := range cmds {
 			if c.Name() == "watch" {
 				w.live = true
+				w.watched(c)
 			}
 		}
 		if len(w.pending) == 0 {

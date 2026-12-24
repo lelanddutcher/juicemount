@@ -72,6 +72,8 @@ PATCH_FILES = {
     "patches/0042-jmengine-step5-write-ops.patch": ["pkg/vfs/internal.go"],
     "patches/0043-sync-login-from-environment.patch": ["cmd/sync.go", "pkg/object/webdav.go", "pkg/sync/sync.go"],
     "patches/0044-control-exchange-answers.patch": ["pkg/vfs/handle.go", "pkg/vfs/vfs.go", "pkg/vfs/vfs_test.go"],
+    "patches/0046-rename-on-a-far-link.patch": [
+        "pkg/meta/interface.go", "pkg/meta/quota.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

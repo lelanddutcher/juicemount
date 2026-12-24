@@ -92,6 +92,7 @@ const (
 	OpCreate   Op = 22 // step 5, ClassWrite
 	OpWrite    Op = 23 // step 5, ClassWrite
 	OpFsync    Op = 24 // step 5, ClassWrite
+	OpResolve  Op = 25 // patch 0046, ClassMeta: a whole path in one metadata round trip
 )
 
 // String names an operation for logs and the hello's list.
@@ -145,6 +146,8 @@ func (o Op) String() string {
 		return "write"
 	case OpFsync:
 		return "fsync"
+	case OpResolve:
+		return "resolve"
 	}
 	return fmt.Sprintf("op%d", uint16(o))
 }
@@ -636,12 +639,31 @@ type RmdirRequest struct {
 }
 
 // RenameRequest is the body of OpRename. Names are raw bytes (base64 in JSON).
+//
+// Guess (patch 0046) says that Src and Dst are the inodes the app has for the
+// old and the new name (Dst 0: none; DstDir: Dst is a folder). The helper then
+// reads everything the rename needs in one round trip. A wrong guess changes
+// nothing but the number of round trips. A helper that does not know the
+// fields ignores them.
 type RenameRequest struct {
 	Parent    uint64 `json:"parent"`
 	Name      []byte `json:"name"`
 	NewParent uint64 `json:"new_parent"`
 	NewName   []byte `json:"new_name"`
 	Flags     uint32 `json:"flags,omitempty"`
+	Guess     bool   `json:"guess,omitempty"`
+	Src       uint64 `json:"src,omitempty"`
+	Dst       uint64 `json:"dst,omitempty"`
+	DstDir    bool   `json:"dst_dir,omitempty"`
+}
+
+// ResolveRequest is the body of OpResolve (patch 0046): the names of Path,
+// separated by "/", from the folder Parent. The answer is a LookupReply for
+// the last name. ENOTSUP: the helper cannot do it in one round trip (a
+// symbolic link on the way, for example), and the caller walks the path.
+type ResolveRequest struct {
+	Parent uint64 `json:"parent"`
+	Path   []byte `json:"path"`
 }
 
 // SetAttrRequest is the body of OpSetAttr. Set uses portable wire SetAttr* bits.

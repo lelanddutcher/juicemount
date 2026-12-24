@@ -81,6 +81,11 @@ func metaSegments(p string) []string {
 // nothing in the volume: ENOENT. It returns the node's attributes and its ref
 // (live inode, symlink-free RelPath).
 func (h *JuiceMountHandler) metaResolve(ctx context.Context, me MetaEngine, rel string, followFinal bool) (EngineMetaAttr, NodeRef, error) {
+	// One round trip when the engine can (engine_direct_path.go). The walk
+	// below stays for what it cannot: a symbolic link on the way, for example.
+	if a, ref, done, err := h.metaResolveOnce(ctx, me, rel, followFinal); done {
+		return a, ref, err
+	}
 	type node struct {
 		name string
 		a    EngineMetaAttr
