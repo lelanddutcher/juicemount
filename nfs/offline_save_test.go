@@ -218,7 +218,7 @@ func (a *offlineApp) offline() {
 func (a *offlineApp) online() {
 	a.link(true)
 	pin.SetOffline(false)
-	a.drainer.wakeNonBlocking()
+	a.send()
 }
 
 func (a *offlineApp) restart() {
@@ -253,14 +253,24 @@ func (a *offlineApp) quick(what string, step func() bool) {
 // onServer makes name with body through the app and waits for the upload.
 func (a *offlineApp) onServer(name string, body []byte) {
 	a.t.Helper()
-	if !a.c.save(name, body) || a.uploaded(20*time.Second) != 0 {
+	saved := a.c.save(name, body)
+	a.send()
+	if !saved || a.uploaded(20*time.Second) != 0 {
 		a.t.Fatalf("setup %s: %s", name, strings.Join(a.c.log, "\n"))
 	}
+}
+
+// send starts the uploads now, not after the second in which a file must be idle.
+// The race check of this package has little time to spare.
+func (a *offlineApp) send() {
+	a.spool.sweepOnce(0)
+	a.drainer.wakeNonBlocking()
 }
 
 // ends waits for the uploads and compares the server's folder with want.
 func (a *offlineApp) ends(want map[string][]byte) {
 	a.t.Helper()
+	a.send()
 	for end := time.Now().Add(20 * time.Second); a.waiting() > 0 && time.Now().Before(end); {
 		time.Sleep(20 * time.Millisecond)
 	}
