@@ -1612,6 +1612,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	// finish startup, so readers must see either nil or a complete spool setup.
 	h.drainer.Store(drainer)
 	h.spool.Store(spool)
+	h.store.SetMovedHere(spool.onlyMoved)
 }
 
 // publishDrainedSize syncs the real drained size and backend mtime into the metadata cache. It

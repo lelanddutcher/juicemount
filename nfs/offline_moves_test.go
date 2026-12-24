@@ -693,6 +693,46 @@ func TestNewsAboutANameThatWaits(t *testing.T) {
 	}
 }
 
+// The link comes back, and this Mac reads the server's folder before the server has the
+// new name. The file can be read under its new name then, and also after that.
+func TestFolderIsReadBeforeTheServerHasTheNewName(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		for _, over := range []bool{false, true} {
+			t.Run(map[bool]string{false: "moved", true: "moved and saved"}[over], func(t *testing.T) {
+				a := start(t)
+				rc, err := metadata.NewRedisClientDeferred("redis://127.0.0.1:1/1", a.store)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rc.SetSpoolGuard(a.spool.KeepsName) // as internal/serve/runtime.go
+				a.onServer("/x", moveOld)
+				a.known("x")
+				row := a.store.LookupByPath("x")
+				listed := func() { // the server's folder still has the former name
+					e := metadata.MakeEntry("x", false, row.Size, row.Mtime, row.Inode)
+					a.store.YieldInode(e, 1)
+				}
+				a.offline()
+				a.steps(stepMove("x", "y"))
+				want := moveOld
+				if over {
+					a.steps(stepSave("y", moveSaves[0]))
+					want = moveSaves[0]
+				}
+				listed()
+				if !over && a.store.SavedOver(row.Inode, "y") {
+					t.Error("the moved file cannot be read while the server does not have its new name")
+				}
+				a.online()
+				a.ends(map[string][]byte{"y": want})
+				if a.store.SavedOver(row.Inode, "y") {
+					t.Error("the file cannot be read under its new name")
+				}
+			})
+		}
+	})
+}
+
 // The bytes of a moved file that this Mac has are there under the new name, for a
 // program that opens it and for one that has it open.
 func TestReadOfAFileThatWasMovedOffline(t *testing.T) {

@@ -152,6 +152,13 @@ func (s *SpoolStore) movedTo(name string) (found metadata.WaitingMove, ok bool) 
 	return found, ok
 }
 
+// onlyMoved reports that name shows the server's file ino itself, and not a save that
+// waits in its place.
+func (s *SpoolStore) onlyMoved(name string, ino uint64) bool {
+	m, ok := s.movedTo(name)
+	return ok && m.File.Ino == ino && !s.HasPending(name) && !s.ReadFault(name)
+}
+
 // movedFrom reports that the server can have a file at name that this Mac shows
 // under another name, or not at all.
 func (s *SpoolStore) movedFrom(name string) (yes bool) {

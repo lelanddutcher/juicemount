@@ -448,6 +448,7 @@ func (d *Drainer) settleRenamed(rt drainRoute, m metadata.WaitingMove, at string
 	if err := d.endMove(m, ctime); err != nil {
 		return err
 	}
+	d.ns.store.NameArrived(m.File.Ino, m.To) // a listing from before the rename can have marked it
 	if !asKnown {
 		d.showServer(m)
 	} else if row := d.ns.store.LookupByPath(m.To); row != nil && !d.spool.waitsForUpload(m.To) {

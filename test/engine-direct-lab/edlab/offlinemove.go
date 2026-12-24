@@ -88,7 +88,8 @@ func inOrder(steps ...func() error) error {
 // the link is cut. The first save is before the app knows it. With -again the app is
 // killed in the middle and starts without a link. Then the link is back.
 //
-// Every save works, each one after the first in half a second, and a minute after the
+// A file of the server that only gets another name stays readable from this Mac's
+// cache. Every save works, each one after the first in half a second, and a minute after the
 // link is back the server has exactly what the programs made.
 func caseOfflineMove(l *lab, r *result) {
 	cut := 40 * time.Second
@@ -98,7 +99,7 @@ func caseOfflineMove(l *lab, r *result) {
 	rounds := min(l.rounds, 5)
 	l.startApp(4000) // cmd/jm5 does not start without a link
 	dir := filepath.Join(vol, l.dir)
-	want := map[string][]byte{"letter.rtf": nil, "scan.pdf": nil, "scene.blend": nil, "scene.blend1": nil, "._letter.rtf": nil}
+	want := map[string][]byte{"letter.rtf": nil, "scan.pdf": nil, "scene.blend": nil, "scene.blend1": nil, "._letter.rtf": nil, "clip-0.mov": nil}
 	for name := range want {
 		want[name] = content(uint64(len(name)), 60_000)
 		must(writeSynced(filepath.Join(dir, name), want[name]), "a file of the server")
@@ -151,10 +152,8 @@ func caseOfflineMove(l *lab, r *result) {
 
 	wrong, wrongNames, copies := 0, map[string]bool{}, 0
 	for turn := 1; turn <= rounds; turn++ {
-		if turn > 1 { // the version that Blender moves away is one of the server
-			for name := range want {
-				_, _ = readUncached(filepath.Join(dir, name))
-			}
+		for name := range want { // this Mac has the bytes of the server's files
+			_, _ = readUncached(filepath.Join(dir, name))
 		}
 		l.link(false)
 		begin := time.Now()
@@ -171,6 +170,12 @@ func caseOfflineMove(l *lab, r *result) {
 		stepTimes.Lock()
 		stepTimes.longest = 0 // the first save waits for the server
 		stepTimes.Unlock()
+		// A file that only gets another name: its bytes are the server's, and here.
+		clip, moved := fmt.Sprintf("clip-%d.mov", turn-1), fmt.Sprintf("clip-%d.mov", turn)
+		err := os.Rename(filepath.Join(dir, clip), filepath.Join(dir, moved))
+		r.check("a file of the server gets another name", err == nil, "%s", errText(err))
+		want[moved] = want[clip]
+		delete(want, clip)
 		for range 3 {
 			slowest = max(slowest, save("offline"))
 			time.Sleep(500 * time.Millisecond)
