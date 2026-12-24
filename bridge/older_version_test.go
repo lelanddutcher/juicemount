@@ -147,10 +147,14 @@ func start052(root, journalDirectory string, now mounttable.Snapshot) error {
 	return nil
 }
 
-// olderVersionStarts: after "Stop everything" somebody installs 0.5.2 again. It
-// refuses a service of another build, so the Mac restarts in between.
+// olderVersionStarts: after "Stop everything" and Quit somebody installs 0.5.2
+// again. It refuses a mount folder with anything in it, and it refuses a service
+// of another build, so the Mac restarts in between.
 func (m *simMac) olderVersionStarts() {
 	m.t.Helper()
+	if m.marked {
+		m.t.Fatal("the marker is in the folder, which JuiceMount 0.5.2 refuses")
+	}
 	scope, _, err := selectedOwnerControlScope()
 	if err != nil {
 		m.t.Fatal(err)

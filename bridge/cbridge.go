@@ -4049,6 +4049,12 @@ func fuseRetainedOutcome(stopResult, fallback string) shutdownOutcome {
 func shutdownServer(allowPending bool) C.int { return shutdownServerFor(stopByUser, allowPending) }
 
 func shutdownServerFor(reason stopReason, allowPending bool) C.int {
+	return shutdownServerThen(reason, allowPending, func() {})
+}
+
+// shutdownServerThen calls atEnd when everything has ended, before another Start
+// can begin.
+func shutdownServerThen(reason stopReason, allowPending bool, atEnd func()) C.int {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
 	// Decide first, then act: a refusal for unfinished uploads leaves the
@@ -4209,9 +4215,9 @@ func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 		node.Stop()
 	}
 	if reason == stopByUser {
-		releaseFolderAfterStop()
 		closeRecordsAfterStop()
 	}
+	atEnd()
 
 	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})
 	jmlog.Close()
