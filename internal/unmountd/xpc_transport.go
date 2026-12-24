@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/procid"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 )
 
@@ -126,6 +127,15 @@ func (t *xpcTransport) peerOpen(listener int, id uint64, euid, asid uint32, setR
 	return true
 }
 
+// peerProcess notes the process behind a connection, before its first message.
+func (t *xpcTransport) peerProcess(id uint64, process procid.ID) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if p := t.peers[id]; p != nil {
+		p.caller.Process = process
+	}
+}
+
 // peerRejected: libxpc found a message whose sender failed the requirement.
 func (t *xpcTransport) peerRejected(id uint64) {
 	t.mu.Lock()
@@ -169,21 +179,14 @@ func (t *xpcTransport) unbindLocked(p *xpcPeer) (jobKey, bool) {
 }
 
 // disconnectLocked arms the orphan window. Caller holds t.mu (see mu).
-// Liveness is Unknown: a dropped connection proves only that the service
-// went away, not that the server behind the mount (the NFS engine or
-// juicefs) is dead, so the orphan retirement may only try an ordinary
-// unmount. An op whose owner last sent Cancel is never restarted (see
+// Liveness is Unknown: a dropped connection proves only that the connection
+// went away. Whether the server behind the mount is dead is asked at the end of
+// the window, right before the first call: for an NFS receipt the process that
+// registered it is the server (Service.serverGone), and when that has ended the
+// call is a force. A service that lives and only lost its connection is never
+// forced, and nor is a macFUSE receipt: juicefs is another process. An op whose
+// owner last sent Cancel is not restarted while its server can be alive (see
 // Service.Disconnected).
-//
-// Known remaining risk (accepted, not widened to a force): for an NFS
-// receipt the NFS engine usually died WITH the service that dropped the
-// connection. The bridge proves that and retires with Liveness Dead (a force)
-// only if the service restarts and reclaims within OrphanReclaim. If it does
-// not, this Unknown-liveness ordinary unmount goes to a dead NFS server; per
-// converge's analysis it can block in VFS_SYNC with MNT_LUNMOUNT set and
-// leave the mount wedged until reboot. The helper cannot tell a dead engine
-// from a slow one, and forcing on a guess could drop data a live engine was
-// still writing, so the trade-off stays on the side of never forcing.
 func (t *xpcTransport) disconnectLocked(k jobKey) {
 	if t.beforeDisconnect != nil {
 		t.beforeDisconnect(k)
@@ -294,6 +297,7 @@ func (t *xpcTransport) dispatch(p *xpcPeer, caller Caller, req client.Request) c
 			t.beforeBind(p.id)
 		}
 		t.bindFinish(p, caller, jobKey{caller.UID, req.OpID})
+		t.logf("uid=%d op=%s registered by process %d", caller.UID, req.OpID, caller.Process.PID) // 0: not known
 		return client.Response{Code: client.CodeOK, Receipt: wireReceipt(r)}
 
 	case client.OpReclaim:

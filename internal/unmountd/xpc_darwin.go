@@ -30,6 +30,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/lelanddutcher/juicemount/internal/procid"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 )
 
@@ -196,7 +197,7 @@ func StaticSatisfies(path, req string) error {
 }
 
 //export jmUnmountdPeerOpen
-func jmUnmountdPeerOpen(listener C.int, id C.uint64_t, peer C.uintptr_t, euid C.uint32_t, asid C.int) C.int {
+func jmUnmountdPeerOpen(listener C.int, id C.uint64_t, peer C.uintptr_t, euid C.uint32_t, asid, pid C.int) C.int {
 	t := activeXPC.Load()
 	if t == nil {
 		return 0
@@ -210,6 +211,10 @@ func jmUnmountdPeerOpen(listener C.int, id C.uint64_t, peer C.uintptr_t, euid C.
 		return nil
 	}
 	if t.peerOpen(int(listener), uint64(id), uint32(euid), uint32(asid), set) {
+		// Read now: the peer has just connected. If it has ended already and its
+		// number names another process, the end of that one still means that the
+		// peer is gone.
+		t.peerProcess(uint64(id), procid.Of(int(pid)))
 		return 1
 	}
 	return 0

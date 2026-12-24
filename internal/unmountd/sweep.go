@@ -55,13 +55,16 @@ func (s *Service) SweepAtLaunch() (SweepReport, error) {
 // Disconnected is called by the transport when the owner's per-receipt
 // connection drops. If no Reclaim arrives within Policy.OrphanReclaim the
 // helper retires the receipt on its own, with the liveness the transport
-// could prove (LivenessUnknown → ordinary unmount only, never a force),
-// unless the owner's last request for the op was an accepted Cancel
-// (isWithdrawn): a withdrawn op is never restarted by the timer.
+// could prove (LivenessUnknown → ordinary unmount only, never a force; for NFS
+// issueFor adds its own proof that the server has ended), unless the owner's
+// last request for the op was an accepted Cancel (isWithdrawn): a withdrawn op
+// is not restarted by the timer while its server can still be alive.
 func (s *Service) Disconnected(uid uint32, opID string, liveness Liveness) error {
-	if _, err := s.store.Get(uid, opID); err != nil {
+	r, err := s.store.Get(uid, opID)
+	if err != nil {
 		return err
 	}
+	server := s.store.Server(uid, opID)
 	key := jobKey{uid, opID}
 	cancel := make(chan struct{})
 	s.mu.Lock()
@@ -83,9 +86,11 @@ func (s *Service) Disconnected(uid uint32, opID string, liveness Liveness) error
 		}
 		// The owner's last request was a Cancel (e.g. "Cancel Quit", or a
 		// Stop that gave up): it chose to keep the mount. A dropped
-		// connection is not a new request, so nothing is restarted. Read
-		// before the lock (it may touch the store).
-		withdrawn := s.isWithdrawn(key)
+		// connection is not a new request, so nothing is restarted. That holds
+		// only while there can be something to keep: when the NFS server of the
+		// mount has ended, every access to it hangs. Read before the lock (it
+		// may touch the store).
+		withdrawn := s.isWithdrawn(key) && !s.serverGone(r, server)
 		// The timer fired, but a Reclaim or a re-arm may have won the race
 		// for the lock. Only the still-current timer may act.
 		s.mu.Lock()
