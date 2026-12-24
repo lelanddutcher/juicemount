@@ -9,7 +9,8 @@ enum HelperLog {
     private static let limit = 4000
 
     /// What the report says. Each line of the helper stands alone, so a line that
-    /// may hold a credential goes and the others stay.
+    /// may hold a credential goes and the others stay. The words here must not be
+    /// markers of CredentialMarkers, or the whole file stays out of the report.
     static func report(stdout: String, stderr: String, exitCode: Int32, isUnsafe: (String) -> Bool) -> String {
         var dropped = 0
         let lines = stdout.split(separator: "\n").map(String.init).filter { line in
@@ -19,7 +20,7 @@ enum HelperLog {
         }
         var text = lines.suffix(limit).joined(separator: "\n") + "\n"
         if lines.isEmpty { text = "(no line of the eject helper in the last three days)\n" }
-        if dropped > 0 { text += "(\(dropped) lines left out: they may hold a credential)\n" }
+        if dropped > 0 { text += "(\(dropped) lines left out: a word in them could belong to a login)\n" }
         if exitCode != 0 {
             text += "(macOS did not give the whole log. Only an administrator can read it: \(isUnsafe(stderr) ? "" : stderr.prefix(300)))\n"
         }

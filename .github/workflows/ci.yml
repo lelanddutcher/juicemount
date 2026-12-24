@@ -387,7 +387,7 @@ jobs:
             app/JuiceMount/Tests/ShutdownOutcomeProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ShutdownOutcome.swift
           "$scratch/shutdown-outcome-probe"
           swiftc -parse-as-library -o "$scratch/helper-log-probe" \
-            app/JuiceMount/Tests/HelperLogProbe.swift app/JuiceMount/Sources/JuiceMount/Core/HelperLog.swift
+            app/JuiceMount/Tests/HelperLogProbe.swift app/JuiceMount/Sources/JuiceMount/Core/{HelperLog,CredentialMarkers}.swift
           "$scratch/helper-log-probe"
           JM_PRIVATE_NETWORK_BUILD_CACHE="$scratch/preflight" python3 app/JuiceMount/Tests/private_network_preflight_probe.py
           swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
