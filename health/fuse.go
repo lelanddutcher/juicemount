@@ -728,6 +728,7 @@ type FUSEManager struct {
 	done                chan struct{}
 	stopping            atomic.Bool
 	stopOnce            sync.Once
+	endNow              atomic.Bool            // see SetEndNow
 	monitorState        atomic.Int32           // 0 unstarted, 1 running, 2 stopped before start
 	activeReceipt       *MountReceipt          // guarded by mu, including incomplete launches
 	generation          *GenerationReservation // durable physical-path intent; held until proven retirement
@@ -778,7 +779,9 @@ type MountReceipt struct {
 	custodyUUID     string
 	custodyRecorded bool
 	exitErr         error
-	tailStopOnce    sync.Once
+	// endedHere: a Stop sent this child SIGKILL while its mount was still there.
+	endedHere    bool
+	tailStopOnce sync.Once
 	// juiceFSLogStart is the size of ~/.juicefs/juicefs.log just before
 	// this child started (-1 = unknown). The log tail reads from there, so
 	// the lines the child writes during mount verification (up to a

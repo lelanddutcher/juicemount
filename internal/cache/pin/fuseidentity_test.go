@@ -2,6 +2,7 @@ package pin
 
 import (
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,5 +185,27 @@ func TestFUSEIdentityRecoversFromAStuckProbe(t *testing.T) {
 	ok, reason := FUSEIdentityFresh()
 	if ok || !strings.Contains(reason, "not answering") || time.Since(start) > 250*time.Millisecond {
 		t.Fatalf("at the cap: %v %q after %v", ok, reason, time.Since(start))
+	}
+}
+
+// From the moment when a stop takes the mount away, no cached "OK" counts: the path
+// is a plain folder of this Mac soon.
+func TestFUSEIdentityEndsWithTheVolume(t *testing.T) {
+	defer ResetFUSEIdentityForTest()
+	SetFUSEIdentityPath("/proc")
+	if runtime.GOOS == "darwin" {
+		SetFUSEIdentityPath("/dev")
+	}
+	if !FUSEIdentityOK() || FUSEIdentityEnding() {
+		t.Fatal("a mounted filesystem")
+	}
+	EndFUSEIdentity()
+	fresh, _ := FUSEIdentityFresh()
+	if FUSEIdentityOK() || fresh || !FUSEIdentityEnding() {
+		t.Fatal("the gate is still open")
+	}
+	SetFUSEIdentityPath("")
+	if !FUSEIdentityOK() || FUSEIdentityEnding() {
+		t.Fatal("the next start does not open the gate")
 	}
 }

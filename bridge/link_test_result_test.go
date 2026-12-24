@@ -92,6 +92,9 @@ func TestObjectStoreHealthBaseStripsBucketAndQuery(t *testing.T) {
 	if got := objectStoreHealthBase("https://127.0.0.1:4567/zpool?token=secret"); got != "https://127.0.0.1:4567" {
 		t.Fatalf("health base = %q", got)
 	}
+	if got := objectStoreHealthBase("https://user:word@127.0.0.1:4567/zpool"); got != "https://127.0.0.1:4567" {
+		t.Fatalf("a login in the override goes no further: %q", got)
+	}
 	if got := objectStoreHealthBase("not-a-url"); got != "" {
 		t.Fatalf("invalid health base = %q, want empty", got)
 	}

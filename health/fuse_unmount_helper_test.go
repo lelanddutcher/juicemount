@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 )
@@ -201,18 +203,19 @@ func TestFUSEPendingHandsOffOnlyAfterBound(t *testing.T) {
 type abandonableCustodian struct {
 	permissionCustodian
 	abandoned bool
+	hangs     bool // the kernel does not let it go: its exit is never seen
 }
 
-func (c *abandonableCustodian) Abandon(time.Duration) error {
+func (c *abandonableCustodian) Abandon(time.Duration) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.abandoned = true
-	return nil
+	return !c.hangs, nil
 }
 func (c *abandonableCustodian) Settled() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.released || c.abandoned
+	return c.released || (c.abandoned && !c.hangs)
 }
 
 func TestFUSEBusyDescriptorDetachFallsBackToHelper(t *testing.T) {
@@ -481,4 +484,323 @@ func TestGenerationLedgerStaysParseableByOlderGrammar(t *testing.T) {
 		t.Fatalf("sidecar broke the next reservation: %v", err)
 	}
 	b.close()
+}
+
+// offlineCustodian cannot let the mount go while the server is away: its
+// detach waits for JuiceFS, and JuiceFS waits for the server.
+type offlineCustodian struct {
+	abandonableCustodian
+	waited time.Duration
+}
+
+func (c *offlineCustodian) Detach(wait time.Duration) error {
+	c.mu.Lock()
+	c.detachCalls++
+	c.waited += wait
+	c.mu.Unlock()
+	time.Sleep(wait)
+	return errors.New("custody admission pending")
+}
+
+// A person who quits while the Mac is offline: one Stop ends everything. Before,
+// the custodian that still held the dead mount refused every later Stop, and
+// the app could not quit until the link was back.
+func TestFUSEStopOfflineEndsAtOnce(t *testing.T) {
+	for _, hangs := range []bool{false, true} {
+		pin.SetOffline(true)
+		t.Cleanup(func() { pin.SetOffline(false) })
+		keeper := &offlineCustodian{abandonableCustodian: abandonableCustodian{hangs: hangs,
+			permissionCustodian: permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}}
+		fake := &fakeFUSEUnmountd{}
+		f, _ := helperStopFixture(t, keeper, fake)
+		childStays(f)
+		start := time.Now()
+		got := f.fm.stopWithBounds(10*time.Second, 2*time.Second)
+		took := time.Since(start)
+		if !got.Complete() {
+			t.Fatalf("custodian hangs %v: the offline Stop is refused: %+v", hangs, got)
+		}
+		if most := FUSEDetachWaitOffline + FUSEChildKillOffline + 3*time.Second; took > most {
+			t.Fatalf("the offline Stop took %v, want %v at most", took, most)
+		}
+		if !keeper.abandoned || keeper.waited != FUSEDetachWaitOffline {
+			t.Fatalf("custodian abandoned %v after a detach wait of %v", keeper.abandoned, keeper.waited)
+		}
+		if ws, ok := f.receipt.exitErrState(); !ok || ws.Signal() != syscall.SIGKILL {
+			t.Fatalf("the child was not ended by SIGKILL: %+v", ws)
+		}
+		if _, retires := fake.calls(); len(retires) != 1 || retires[0].rr.EjectNow {
+			t.Fatalf("the mount was not handed to the helper once, without force: %+v", retires)
+		}
+		if f.fm.activeReceipt != nil {
+			t.Fatal("the receipt was kept")
+		}
+	}
+}
+
+// childStays keeps the fixture's child alive after its mount is gone: JuiceFS
+// tries to reach the server.
+func childStays(f *permissionFixture) {
+	f.fm.observeMount = func(context.Context) (mounttable.Snapshot, error) {
+		entries := []mounttable.MountEntry{}
+		if f.present() {
+			entries = append(entries, mounttable.MountEntry{Path: f.path, Type: "macfuse", Source: f.source, FSID: f.fsid})
+		}
+		return mounttable.Snapshot{Version: 1, BootID: "test-boot", Entries: entries}, nil
+	}
+}
+
+// The custodian lets the mount go by itself, and JuiceFS stays: it tries to say
+// goodbye to the server. Offline one Stop ends it with SIGKILL. Online it is
+// left alone, and the Stop is refused.
+func TestFUSEStopAfterADetachWithAChildThatStays(t *testing.T) {
+	for _, offline := range []bool{true, false} {
+		pin.SetOffline(offline)
+		t.Cleanup(func() { pin.SetOffline(false) })
+		keeper := &permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}
+		fake := &fakeFUSEUnmountd{}
+		f, _ := helperStopFixture(t, keeper, fake)
+		childStays(f)
+		start := time.Now()
+		got := f.fm.stopWithBounds(5*time.Second, time.Second)
+		took := time.Since(start)
+		if !offline {
+			if got.Complete() || waitFUSEChannel(f.receipt.waitDone, 0) {
+				t.Fatalf("online the child was ended: %+v", got)
+			}
+			continue
+		}
+		if !got.Complete() || took > FUSEChildKillOffline+2*time.Second {
+			t.Fatalf("offline Stop after %v: %+v", took, got)
+		}
+		if ws, ok := f.receipt.exitErrState(); !ok || ws.Signal() != syscall.SIGKILL {
+			t.Fatalf("the child was not ended by SIGKILL: %+v", ws)
+		}
+		if keeper.detachCalls != 1 || !keeper.released {
+			t.Fatalf("custodian detached %d times, released %v", keeper.detachCalls, keeper.released)
+		}
+	}
+}
+
+// Online the custodian that still holds the dead mount is ended too, and the
+// child keeps its 30 s: it can have a session to close at the server.
+func TestFUSEStopOnlineEndsTheCustodianOfARetiredMount(t *testing.T) {
+	keeper := &busyAbandonable{abandonableCustodian{permissionCustodian: permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}}
+	fake := &fakeFUSEUnmountd{}
+	f, _ := helperStopFixture(t, keeper, fake)
+	start := time.Now()
+	if got := f.fm.stopWithBounds(5*time.Second, time.Second); !got.Complete() || !keeper.abandoned {
+		t.Fatalf("custodian of a retired mount kept: %+v, abandoned %v", got, keeper.abandoned)
+	}
+	if took := time.Since(start); took > 4*time.Second {
+		t.Fatalf("the Stop waited %v for a custodian that cannot end by itself", took)
+	}
+}
+
+type busyAbandonable struct{ abandonableCustodian }
+
+func (c *busyAbandonable) Detach(time.Duration) error { return syscall.EBUSY }
+
+// Online, after the helper removed the mount, the child keeps its 30 s: it is
+// not ended after the 3 s of an offline Stop.
+func TestFUSEStopOnlineTheChildKeepsItsTime(t *testing.T) {
+	denied := &permissionCustodian{denied: true, joined: true}
+	fake := &fakeFUSEUnmountd{}
+	f, _ := helperStopFixture(t, denied, fake)
+	forbidCustodianStartAllowDenied(t)
+	childStays(f)
+	now := time.Now()
+	oldNow := fuseNow
+	fuseNow = func() time.Time { return now }
+	t.Cleanup(func() { fuseNow = oldNow })
+	if got := f.fm.stopWithBounds(100*time.Millisecond, time.Second); got.State != FUSEInFlight {
+		t.Fatalf("first Stop: %+v", got)
+	}
+	now = now.Add(FUSEChildKillOffline + time.Second)
+	got := f.fm.stopWithBounds(100*time.Millisecond, time.Second)
+	if got.State != FUSEInFlight || !strings.Contains(got.Detail, "waiting for the exact JuiceFS child") || waitFUSEChannel(f.receipt.waitDone, 0) {
+		t.Fatalf("online, %v after the mount was gone, the child was ended: %+v", FUSEChildKillOffline+time.Second, got)
+	}
+}
+
+// Offline, the mount went away, but not through the custodian (it was never
+// admitted). The child is not ended: the Stop stays refused, as online.
+func TestFUSEStopOfflineNeedsTheCustodiansDetach(t *testing.T) {
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(false) })
+	denied := &permissionCustodian{denied: true, joined: true}
+	fake := &fakeFUSEUnmountd{}
+	f, _ := helperStopFixture(t, denied, fake)
+	forbidCustodianStartAllowDenied(t)
+	f.present = func() bool { return false } // gone before the Stop, by itself
+	childStays(f)
+	got := f.fm.stopWithBounds(4*time.Second, time.Second)
+	if got.Complete() || waitFUSEChannel(f.receipt.waitDone, 0) {
+		t.Fatalf("the child was ended although the custodian did not detach the mount: %+v", got)
+	}
+}
+
+// hangingUpload is a JuiceFS with an upload that hangs in it. The upload keeps its
+// file open, so no unmount works for as long as JuiceFS lives.
+type hangingUpload struct {
+	abandonableCustodian
+	alive   func() bool
+	detachs bool // the custodian can let the mount of a dead JuiceFS go
+}
+
+func (c *hangingUpload) Detach(wait time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.detachCalls++
+	if c.alive() || !c.detachs {
+		return syscall.EBUSY
+	}
+	c.detached = true
+	return nil
+}
+
+func hangingUploadFixture(t *testing.T) (*permissionFixture, *hangingUpload, *fakeFUSEUnmountd) {
+	t.Helper()
+	keeper := &hangingUpload{abandonableCustodian: abandonableCustodian{
+		permissionCustodian: permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}}
+	fake := &fakeFUSEUnmountd{retireErr: syscall.EBUSY}
+	f, _ := helperStopFixture(t, keeper, fake)
+	childStays(f)
+	keeper.alive = func() bool { return !waitFUSEChannel(f.receipt.waitDone, 0) }
+	return f, keeper, fake
+}
+
+// The server is silent, or the uploads had their time: JuiceFS ends before its
+// mount. Otherwise it is left alone, and the Stop is refused.
+func TestFUSEStopEndsJuiceFSUnderAnUploadThatHangs(t *testing.T) {
+	f, keeper, fake := hangingUploadFixture(t)
+	if got := f.fm.stopWithBounds(100*time.Millisecond, time.Second); got.State != FUSEInFlight || !keeper.alive() {
+		t.Fatalf("an ordinary Stop: %+v, JuiceFS lives=%v", got, keeper.alive())
+	}
+	// The unmount helper forces only the mount of a JuiceFS that is proven dead.
+	fake.mu.Lock()
+	fake.retireErr, fake.retires = nil, nil
+	fake.mu.Unlock()
+	f.fm.SetEndNow(true)
+	start := time.Now()
+	if got := f.fm.stopWithBounds(5*time.Second, time.Second); !got.Complete() || time.Since(start) > 2*time.Second {
+		t.Fatalf("after %v: %+v", time.Since(start), got)
+	}
+	if ws, ok := f.receipt.exitErrState(); !ok || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("JuiceFS was not ended by SIGKILL: %+v", ws)
+	}
+	if _, retires := fake.calls(); len(retires) != 1 || retires[0].rr.Liveness != client.LivenessDead {
+		t.Fatalf("the mount was not handed over once, with a dead JuiceFS: %+v", retires)
+	}
+	if !keeper.abandoned || f.fm.activeReceipt != nil {
+		t.Fatalf("custodian ended=%v, receipt kept=%v", keeper.abandoned, f.fm.activeReceipt != nil)
+	}
+}
+
+// The unmount helper does not answer. The custodian can let the dead mount go, or
+// macOS has done it, or the next Stop does it.
+func TestFUSEStopOfAnEndedJuiceFSWithoutTheHelper(t *testing.T) {
+	stop := func(f *permissionFixture) FUSEStopResult {
+		f.fm.SetEndNow(true)
+		return f.fm.stopWithBounds(300*time.Millisecond, time.Second)
+	}
+	t.Run("custodian", func(t *testing.T) {
+		f, keeper, _ := hangingUploadFixture(t)
+		keeper.detachs = true
+		if got := stop(f); !got.Complete() || !keeper.released {
+			t.Fatalf("%+v, custodian released=%v", got, keeper.released)
+		}
+	})
+	t.Run("macOS", func(t *testing.T) {
+		f, keeper, _ := hangingUploadFixture(t)
+		f.present = keeper.alive
+		if got := stop(f); !got.Complete() || !keeper.abandoned {
+			t.Fatalf("%+v, custodian ended=%v", got, keeper.abandoned)
+		}
+	})
+	t.Run("the next Stop", func(t *testing.T) {
+		f, keeper, fake := hangingUploadFixture(t)
+		there := f.present
+		if got := stop(f); got.Complete() || keeper.alive() {
+			t.Fatalf("%+v, JuiceFS lives=%v", got, keeper.alive())
+		}
+		fake.mu.Lock()
+		fake.retireErr = nil
+		fake.mu.Unlock()
+		f.fm.SetEndNow(false)
+		if got := f.fm.stopWithBounds(300*time.Millisecond, time.Second); !got.Complete() || there() {
+			t.Fatalf("the next Stop: %+v", got)
+		}
+	})
+	t.Run("macOS, before the next Stop", func(t *testing.T) {
+		f, keeper, _ := hangingUploadFixture(t)
+		if got := stop(f); got.Complete() {
+			t.Fatalf("%+v", got)
+		}
+		f.present = func() bool { return false }
+		if got := stop(f); !got.Complete() || !keeper.abandoned {
+			t.Fatalf("%+v, custodian ended=%v", got, keeper.abandoned)
+		}
+	})
+}
+
+// JuiceFS is ended only below our own mount.
+func TestFUSEStopEndsNothingBelowAnotherMount(t *testing.T) {
+	f, keeper, _ := hangingUploadFixture(t)
+	f.fsid = [2]int32{8, 8}
+	f.fm.SetEndNow(true)
+	if got := f.fm.stopWithBounds(100*time.Millisecond, time.Second); got.State != FUSEPresent || !keeper.alive() {
+		t.Fatalf("%+v, JuiceFS lives=%v", got, keeper.alive())
+	}
+}
+
+// A custodian that still waits for JuiceFS to open the volume holds nothing up.
+func TestFUSEStopEndsJuiceFSBeforeTheAdmission(t *testing.T) {
+	keeper := &abandonableCustodian{permissionCustodian: permissionCustodian{approve: make(chan struct{}), uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}
+	f, _ := helperStopFixture(t, keeper, &fakeFUSEUnmountd{})
+	childStays(f)
+	f.fm.SetEndNow(true)
+	if got := f.fm.stopWithBounds(100*time.Millisecond, time.Second); !got.Complete() || !waitFUSEChannel(f.receipt.waitDone, 0) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// The killed JuiceFS cannot exit: a thread of it hangs in the kernel until the
+// mount is gone. The unmount helper then forces the mount of a hung JuiceFS.
+func TestFUSEStopTakesTheMountFromAKilledJuiceFSThatHangs(t *testing.T) {
+	old := FUSEEndedChildJoin
+	t.Cleanup(func() { FUSEEndedChildJoin = old })
+	FUSEEndedChildJoin = 100 * time.Millisecond
+	f, _, fake := hangingUploadFixture(t)
+	fake.retireErr = nil
+	exited, seen := f.receipt.waitDone, make(chan struct{})
+	f.receipt.waitDone = seen
+	go func() {
+		<-exited
+		for f.present() {
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(seen)
+	}()
+	f.fm.SetEndNow(true)
+	start := time.Now()
+	if got := f.fm.stopWithBounds(5*time.Second, time.Second); !got.Complete() || time.Since(start) > 2*time.Second {
+		t.Fatalf("after %v: %+v", time.Since(start), got)
+	}
+	if _, retires := fake.calls(); len(retires) != 1 || retires[0].rr.Liveness != client.LivenessWedged {
+		t.Fatalf("%+v", retires)
+	}
+}
+
+// The server is silent, but this Mac does not know that it is offline yet: the
+// detach that waits for JuiceFS gets the short time too.
+func TestFUSEStopWithoutWaitingGivesTheDetachThreeSeconds(t *testing.T) {
+	keeper := &offlineCustodian{abandonableCustodian: abandonableCustodian{
+		permissionCustodian: permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}}
+	f, _ := helperStopFixture(t, keeper, &fakeFUSEUnmountd{})
+	childStays(f)
+	f.fm.SetEndNow(true)
+	if got := f.fm.stopWithBounds(10*time.Second, 2*time.Second); !got.Complete() || keeper.waited != FUSEDetachWaitOffline {
+		t.Fatalf("%+v after a detach wait of %v", got, keeper.waited)
+	}
 }

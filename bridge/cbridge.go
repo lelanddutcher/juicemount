@@ -690,6 +690,19 @@ func waitForLinkStartupReady(node *jmnfs.LinkNode, timeout time.Duration) {
 	}
 }
 
+// monitorConfig: without the setting "S3 endpoint override" the monitor itself
+// finds the store that JuiceFS uses.
+func monitorConfig(cfg ServerConfig, redisAddr string, opts *redis.Options) health.Config {
+	return health.Config{
+		RedisURL:      redisAddr,
+		RedisOptions:  opts,
+		MinIOURL:      objectStoreHealthBase(cfg.BucketOverride),
+		StoreOverride: cfg.BucketOverride,
+		FUSEPath:      cfg.FUSEPath,
+		NFSMountPoint: cfg.MountPoint,
+	}
+}
+
 // objectStoreHealthBase strips the bucket path while retaining the scheme and
 // authority. HealthMonitor appends /minio/health/live itself.
 func objectStoreHealthBase(raw string) string {
@@ -697,6 +710,7 @@ func objectStoreHealthBase(raw string) string {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
 	}
+	u.User = nil
 	u.Path = ""
 	u.RawPath = ""
 	u.RawQuery = ""
@@ -1128,6 +1142,9 @@ func NFSServerStartAutomatic(configJSON *C.char) *C.char {
 // The listener's recovery worker may call this once after it has rechecked
 // its revision under globalLifecycleMu. It must not recursively take that lock.
 func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord) *C.char {
+	if !finishStop() { // of every kind of Start
+		return C.CString(stopNotFinished)
+	}
 	globalMu.Lock()
 	defer globalMu.Unlock()
 	var linkNode *jmnfs.LinkNode
@@ -2857,13 +2874,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 
 	redisAddr, _, _ := metadata.ParseRedisURL(cfg.RedisURL)
 	jmlog.Info("BOOT-TRACE: step-7 pre-monitor")
-	globalMonitor = health.New(health.Config{
-		RedisURL:      redisAddr,
-		RedisOptions:  rc.RawDB().Options(),
-		MinIOURL:      objectStoreHealthBase(cfg.BucketOverride),
-		FUSEPath:      cfg.FUSEPath,
-		NFSMountPoint: cfg.MountPoint,
-	})
+	globalMonitor = health.New(monitorConfig(cfg, redisAddr, rc.RawDB().Options()))
 	if selectedOwner != nil {
 		// The serving process has no child or Link node. Query only its
 		// selected owner for the original Wait and complete mount identity.
@@ -3530,6 +3541,14 @@ func stopServerSerializedWithDeadline(deadline time.Duration) bool {
 // A hard shutdown must also settle FUSE before final resource closure.
 // The caller holds globalLifecycleMu throughout both phases.
 func quiesceServerSerialized(deadline time.Duration) bool {
+	return quiesceServerThen(deadline, func() {})
+}
+
+// quiesceServerThen calls uploadsHeld when no upload can begin any more, and
+// before it waits for the ones under way. The limit is for all its steps together.
+func quiesceServerThen(limit time.Duration, uploadsHeld func()) bool {
+	end := time.Now().Add(limit)
+	left := func() time.Duration { return max(time.Until(end), 50*time.Millisecond) }
 	globalMu.Lock()
 	mounted := globalMountPath != "" || globalNFSController != nil
 	globalMu.Unlock()
@@ -3537,7 +3556,7 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 		jmlog.Error("shutdown incomplete: NFS mount must be unmounted before handler teardown")
 		return false
 	}
-	if !retireNFSMountFlights(deadline) {
+	if !retireNFSMountFlights(left()) {
 		jmlog.Error("shutdown incomplete: NFS mount attempt still in flight")
 		return false
 	}
@@ -3562,18 +3581,18 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 	sweepDone := globalSpoolSweepDone
 	globalStopPending = true
 	globalMu.Unlock()
-	if preStopOwnerLoop != nil && !preStopOwnerLoop.stopWithin(deadline) {
+	if preStopOwnerLoop != nil && !preStopOwnerLoop.stopWithin(left()) {
 		jmlog.Error("shutdown incomplete: selected owner recovery callback still owns handler stores")
 		return false
 	}
-	if preStopFUSE != nil && !preStopFUSE.QuiesceRemountCallbacks(deadline) {
+	if preStopFUSE != nil && !preStopFUSE.QuiesceRemountCallbacks(left()) {
 		jmlog.Error("shutdown incomplete: FUSE recovery callback still owns handler stores")
 		return false
 	}
 	if preStopServer != nil {
 		jmlog.Info("shutdown step", "component", "server.Stop")
 		_ = preStopServer.DisableStart()
-		if !preStopServer.QuiesceClients(deadline) {
+		if !preStopServer.QuiesceClients(left()) {
 			jmlog.Error("shutdown incomplete: accepted NFS connections or RPCs still own handler stores")
 			return false
 		}
@@ -3584,8 +3603,9 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 	if preStopDrainer != nil {
 		preStopDrainer.Stop(0)
 	}
+	uploadsHeld()
 	if sweepDone != nil {
-		timer := time.NewTimer(deadline)
+		timer := time.NewTimer(left())
 		select {
 		case <-sweepDone:
 			timer.Stop()
@@ -3596,16 +3616,16 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 	}
 	// Owned pin work retains a bound-cache ticket. Cancel and join it before
 	// StopHandler waits for those tickets, while spool/FUSE remain published.
-	if preStopPrefetcher != nil && !preStopPrefetcher.StopWithin(deadline) {
+	if preStopPrefetcher != nil && !preStopPrefetcher.StopWithin(left()) {
 		jmlog.Error("shutdown incomplete: prefetch work still owns pin store and FUSE")
 		return false
 	}
 	if preStopServer != nil {
-		if !preStopServer.Handler().StopHandler() {
+		if !preStopServer.Handler().StopHandlerWithin(left()) {
 			jmlog.Error("shutdown incomplete: drainer still owns spool and metadata")
 			return false
 		}
-	} else if preStopDrainer != nil && !preStopDrainer.Stop(deadline) {
+	} else if preStopDrainer != nil && !preStopDrainer.Stop(left()) {
 		jmlog.Error("shutdown incomplete: drainer still owns spool and metadata")
 		return false
 	}
@@ -3991,6 +4011,11 @@ func fuseRetainedOutcome(stopResult, fallback string) shutdownOutcome {
 func shutdownServer(allowPending bool) C.int {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
+	return shutdownServerLocked(allowPending)
+}
+
+// The caller holds globalLifecycleMu.
+func shutdownServerLocked(allowPending bool) C.int {
 	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
 	if _, err := stopServingDesired(); err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
@@ -4054,12 +4079,13 @@ func shutdownServer(allowPending bool) C.int {
 			return 0
 		}
 	}
+	engine := &engineEnd{fuse: fuse, owner: owner}
 	if server != nil {
 		if err := server.DisableStart(); err != nil {
 			jmlog.Error("shutdown could not retire NFS listener", "error", err)
 			return 0
 		}
-		if !server.QuiesceClients(30 * time.Second) {
+		if !engine.joinCalls(server.QuiesceClients) {
 			jmlog.Error("shutdown incomplete: accepted NFS RPCs still active")
 			return 0
 		}
@@ -4085,57 +4111,13 @@ func shutdownServer(allowPending bool) C.int {
 
 	// Settle handler/drainer/callback work, but keep stores, Link and the
 	// actual manager published until the FUSE lifecycle also completes.
-	if !quiesceServerSerialized(30 * time.Second) {
+	if !engine.joinServer(quiesceServerThen) {
 		return 0
 	}
 	// The NFS volume is gone and its handler quiesced: no engine call is in
-	// flight. Stop the helper before FUSE (engine-direct design 2.7).
-	stopEngineShadow()
-	if fuse != nil {
-		result := stopManagedFUSE(fuse)
-		if !result.Complete() {
-			outcome := fuseRetainedOutcome(result.String(), "")
-			recordShutdownOutcome(outcome)
-			jmlog.Warn("shutdown incomplete: FUSE dependencies retained", "result", result.String(), "reason", outcome.Reason)
-			return 0
-		}
-	} else if owner != nil {
-		globalMu.Lock()
-		if globalOwnerStopID == "" {
-			id, err := randomOwnerID()
-			if err != nil {
-				globalMu.Unlock()
-				jmlog.Error("owner stop ID unavailable", "error", err)
-				return 0
-			}
-			globalOwnerStopID = id
-		}
-		id := globalOwnerStopID
-		globalMu.Unlock()
-		var result volumeOwnerReceipt
-		var err error
-		if confirmOwnerRetired(owner.intent) != nil {
-			result, err = stopSelectedOwner(owner, id)
-		}
-		if err != nil {
-			if result.OperationState == "error" {
-				globalMu.Lock()
-				if globalOwnerStopID == id {
-					globalOwnerStopID = ""
-				}
-				globalMu.Unlock()
-			}
-			outcome := fuseRetainedOutcome(result.StopResult, err.Error())
-			recordShutdownOutcome(outcome)
-			jmlog.Warn("shutdown incomplete: selected owner retains FUSE or Link", "error", err,
-				"stop_result", result.StopResult, "reason", outcome.Reason)
-			return 0
-		}
-		if err := owner.retire(); err != nil {
-			recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonFUSERetained, Detail: err.Error()})
-			jmlog.Warn("shutdown incomplete: selected owner terminal settlement pending", "error", err)
-			return 0
-		}
+	// flight.
+	if !engine.end() {
+		return 0
 	}
 	closeServerResourcesSerialized()
 	globalMu.Lock()

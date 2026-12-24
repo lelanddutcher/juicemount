@@ -4,6 +4,28 @@
 
 ### App
 
+- Quit no longer waits for a server that is away. With macFUSE, "Quit" and "Quit
+  Anyway" were refused for about 30 seconds, and only a third try ended the
+  app, because JuiceFS tried to say goodbye to a server that was not there. It
+  now gets 3 seconds. On a very busy Mac no try ended the app: the app waited
+  for ever for a small process that still held the hidden mount. The app now
+  ends that process. At `direct` a Quit without the server took up to 31
+  seconds, also when only the object store was away; the helper now gets 3
+  seconds there too. Saves that wait for their upload stay on the Mac, as
+  before.
+- Quit also works at once while a large file is being uploaded and the server
+  stops answering. The upload hung in JuiceFS, the quit waited 30 seconds for it
+  and was refused, with the volume off and JuiceFS still running. JuiceFS now ends
+  first, and the upload begins again after the next start. With the server there
+  an upload keeps its 30 seconds. Then everything ends too: a quit no longer
+  leaves JuiceFS behind because an upload needs longer.
+- Quit also notices that only the object store is away when "S3 endpoint
+  override" is empty, as it is on most Macs. It asked the store only with that
+  setting, so a quit with uploads waiting was refused after 30 seconds. The
+  address now comes from the volume's own settings, as it does for JuiceFS.
+- After a Stop or a Quit that failed with the volume already off, Start finishes
+  that stop first and then starts. Before, it answered "previous shutdown is
+  incomplete", and only a second Quit helped.
 - The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
   run `defaults write com.juicemount.app engineLevel -string direct` and open
   it again. A helper process then reads and writes the volume, with no mount,

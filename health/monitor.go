@@ -4,6 +4,7 @@ package health
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -25,6 +26,7 @@ type Config struct {
 	RedisURL      string         // e.g. "127.0.0.1:6379"
 	RedisOptions  *redis.Options // full saved URL options; RedisURL stays address-only for diagnostics
 	MinIOURL      string         // e.g. "http://127.0.0.1:9000"
+	StoreOverride string         // JuiceFS's --bucket; "": the volume's own settings name the store
 	FUSEPath      string         // e.g. ~/.juicemount/fuse-internal
 	NFSMountPoint string         // e.g. /mnt/juice
 }
@@ -180,7 +182,8 @@ type HealthMonitor struct {
 	cfg           Config
 	rdb           *redis.Client
 	http          *http.Client
-	netWatcher    *NetWatcher // optional: for grace period awareness
+	store         atomic.Value // string: the address of the store (store_address.go)
+	netWatcher    *NetWatcher  // optional: for grace period awareness
 	statsProvider func() MemoryStats
 	mu            sync.RWMutex
 	status        HealthStatus
@@ -1002,7 +1005,24 @@ func (m *HealthMonitor) checkRedis(ctx context.Context) ComponentStatus {
 			ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("ping failed: %v", err)})
 	}
 	m.clearLocalNetSuspect("redis")
+	m.learnStore(ctx)
 	return ComponentStatus{Healthy: true, LastCheck: now, Message: "ok"}
+}
+
+// ServerAway asks the metadata server and the object store now. True: at least
+// one of them did not answer within the limit, so nothing can be finished there.
+// An answer of any kind counts as an answer.
+func (m *HealthMonitor) ServerAway(limit time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	silent := make(chan bool, 2)
+	go func() {
+		var reply redis.Error
+		err := m.rdb.Ping(ctx).Err()
+		silent <- err != nil && !errors.As(err, &reply)
+	}()
+	go func() { silent <- m.storeSilent(ctx) }()
+	return <-silent || <-silent
 }
 
 func (m *HealthMonitor) checkMinIO() ComponentStatus {

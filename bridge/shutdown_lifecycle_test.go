@@ -13,6 +13,12 @@ import (
 
 func shutdownTestDrainer(t *testing.T) (*jmnfs.SpoolStore, *jmnfs.Drainer) {
 	t.Helper()
+	spool, drainer, _ := shutdownTestDrainerAndStore(t)
+	return spool, drainer
+}
+
+func shutdownTestDrainerAndStore(t *testing.T) (*jmnfs.SpoolStore, *jmnfs.Drainer, *metadata.Store) {
+	t.Helper()
 	// Startup fault tests can leave the process offline. This fixture drains
 	// only into a private plain directory, so establish its unit-test gates.
 	identityOK, identityReason := pin.FUSEIdentityState()
@@ -51,7 +57,7 @@ func shutdownTestDrainer(t *testing.T) (*jmnfs.SpoolStore, *jmnfs.Drainer) {
 			t.Error("fixture drainer did not stop before spool/store cleanup")
 		}
 	})
-	return spool, drainer
+	return spool, drainer, store
 }
 
 func publishShutdownTestDrainer(t *testing.T, spool *jmnfs.SpoolStore, drainer *jmnfs.Drainer, sweepDone chan struct{}) {
