@@ -142,6 +142,8 @@ type overviewSource struct {
 	probeVersions func(ctx context.Context) string
 	// blockLook: the daily look for overwritten blocks (blocklook.go).
 	blockLook func() BlockLookSection
+	// history: the version history (history.go); nil when there is none.
+	history func() historyStatus
 	// backupWarnings: failed and overdue backup schedules (schedules_health.go).
 	backupWarnings func(now time.Time) []SafetyWarning
 }
@@ -242,6 +244,11 @@ func (s *overviewSource) collectOverview(ctx context.Context) OverviewSnapshot {
 	snap.Safety = buildSafety(snap.Volume, mb, versions, mode, modeSource, stateWarning)
 	if s.blockLook != nil {
 		snap.Safety.addBlockLook(s.blockLook(), snap.Volume.encrypted)
+	}
+	if s.history != nil {
+		h := s.history()
+		snap.Safety.History = &h
+		snap.Safety.Warnings = append(snap.Safety.Warnings, h.Warnings...)
 	}
 	if s.backupWarnings != nil {
 		snap.Safety.Warnings = append(snap.Safety.Warnings, s.backupWarnings(time.Now())...)
