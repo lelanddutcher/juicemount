@@ -19,6 +19,7 @@ import (
 type cleanupRoot struct {
 	mounted          *bool
 	detaches, closes int
+	forced           int
 	failDetach       bool
 }
 
@@ -31,7 +32,8 @@ func (r *cleanupRoot) Detach() error {
 	*r.mounted = false
 	return nil
 }
-func (r *cleanupRoot) Close() error { r.closes++; return nil }
+func (r *cleanupRoot) DetachDead() error { r.forced++; return r.Detach() }
+func (r *cleanupRoot) Close() error      { r.closes++; return nil }
 
 type cleanupHeld struct{}
 
@@ -46,7 +48,7 @@ func cleanupFixture(t *testing.T) (mountbroker.Creator, mountbroker.Record, *cle
 		Source:       "127.0.0.1:/jm-abcdef0123456789abcdef0123456789",
 		MetadataPath: "/private/meta.db"}
 	mounted := false
-	creator := mountbroker.Creator{Directory: dir}
+	creator := mountbroker.Creator{Directory: dir, ServiceDead: func() bool { return true }}
 	creator.Observe = func(context.Context) (mounttable.Snapshot, error) {
 		rows := []mounttable.MountEntry{}
 		if mounted {
@@ -83,7 +85,7 @@ func TestOriginalHelperArmedCleanEOFAndOutputFailure(t *testing.T) {
 				record.Spec.MountPath, record.Spec.Source, &in, writer,
 				func(string, string) (rootCustody, error) { return root, nil },
 				func() (mountbroker.Creator, error) { return creator, nil })
-			if rc != 0 || root.detaches != 1 || root.closes != 1 {
+			if rc != 0 || root.detaches != 1 || root.forced != 1 || root.closes != 1 {
 				t.Fatalf("clean original EOF did not settle: rc=%d detach=%d close=%d", rc, root.detaches, root.closes)
 			}
 			r := bufio.NewReader(&out)
@@ -157,6 +159,21 @@ func TestFailedArmAckDoesNotTreatLiveStdinAsDeath(t *testing.T) {
 	}
 }
 
+// The end of the pipe is no proof that the service died: only a custodian that
+// launchd has inherited may force the unmount.
+func TestCustodianProvesTheEndOfItsParent(t *testing.T) {
+	parent, grace := 4711, 40*time.Second
+	creator, err := custodianCreator(func() (mountbroker.Creator, error) {
+		return mountbroker.Creator{HelperGrace: grace}, nil
+	}, func() int { return parent })()
+	if err != nil || creator.HelperGrace != grace || creator.ServiceDead == nil || creator.ServiceDead() {
+		t.Fatalf("a live parent: %+v %v", creator, err)
+	}
+	if parent = 1; !creator.ServiceDead() {
+		t.Fatal("launchd is the parent now, and the service still counts as alive")
+	}
+}
+
 type failSecondWrite struct {
 	dest   io.Writer
 	writes int
@@ -227,7 +244,7 @@ func TestArmedPartialEOFAndNormalDetachNeverCleanup(t *testing.T) {
 				func() (mountbroker.Creator, error) { return creator, nil },
 				func() { panic(cleanupHeld{}) })
 		}()
-		if root.closes != 0 || root.detaches != map[string]int{"partial": 0, "failed-normal-detach": 1, "successful-normal-detach": 1}[variant] {
+		if root.closes != 0 || root.forced != 0 || root.detaches != map[string]int{"partial": 0, "failed-normal-detach": 1, "successful-normal-detach": 1}[variant] {
 			t.Fatal("ambiguous or normal detach was repeated by armed cleanup")
 		}
 	}
