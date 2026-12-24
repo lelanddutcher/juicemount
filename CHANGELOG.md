@@ -4,6 +4,14 @@
 
 ### App
 
+- When a program reads the files of a folder one after another, the file
+  server now opens the next files on the volume before the program asks for
+  them. The first read of each file then does not wait for the volume. Before
+  such a file is used, the server asks the volume's metadata server whether
+  the file is still the same, so a teammate's change shows as fast as before.
+  It runs online, on a fast or medium link. `JM_OPEN_AHEAD=0` turns it off.
+  In a test on Linux with a folder of 5,000 new files that were each read
+  once, the first pass took 13 s where it took 32 s.
 - Adding to a file that was already uploaded no longer empties it. macOS can
   send "create this file" for a file that exists, when it does not know the
   name yet. The server then emptied the file and kept only the new bytes. Now
