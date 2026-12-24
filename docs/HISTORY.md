@@ -71,6 +71,7 @@ There is **no history** for:
 - **A program that writes over its file in place.** The server gets the new bytes into the same file, so there is no old one.
   The page says so when it can see it: "Written over in place at ...".
 - **A save that hides the old file** (`.nfs.<number>`, see above) from a Mac with an older JuiceMount. The page says how many.
+  It counts there too what was uploaded only after the program had hidden it: that is one of the saves in quick succession below.
 - **Saves in quick succession.** JuiceMount uploads a save after some seconds of quiet. Of several saves before that, only the
   last one reaches the server.
 - Projects that are folders, such as Final Cut Pro libraries, and projects in a database.
