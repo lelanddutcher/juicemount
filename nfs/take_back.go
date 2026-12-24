@@ -126,6 +126,7 @@ func (s *SpoolStore) goesOnLocked(e *SpoolEntry) (bool, error) {
 		s.takenBack.Store(id, struct{}{})
 		e.id = newID
 		e.cohortID.Store(newID)
+		s.conflicts.follow(id, newID)
 		step = "its upload was stopped"
 	}
 	e.resumeReadyLocked(f)
