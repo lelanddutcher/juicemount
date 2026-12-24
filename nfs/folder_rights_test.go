@@ -277,3 +277,28 @@ func TestNotNowIsNoRefusalForTheRights(t *testing.T) {
 		}
 	}
 }
+
+// A folder that nobody may search locks the way to those below it, so it gets its
+// rights after them.
+func TestFoldersAreClosedFromBelow(t *testing.T) {
+	skipRoot(t)
+	jfs, root, spool, d, fake := newSpooledMkdirFixture(t)
+	reservedNumbers(t, jfs, root, fake)
+	if err := errors.Join(jfs.MkdirAll("w/card", 0o755), jfs.MkdirAll("w/card/DCIM", 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(root, "w/card"), 0o755)
+		_ = os.Chmod(filepath.Join(root, "w/card/DCIM"), 0o755)
+	})
+	d.materializePendingDirs()
+	fillFolder(t, jfs, spool, "w/card/DCIM/a.mov")
+	chmodNow(t, jfs, "w/card/DCIM", 0o555)
+	chmodNow(t, jfs, "w/card", 0o600)
+	drainAllForTest(t, d)
+	closeNow(t, d)
+	wantRights(t, root, "w/card", 0o700)
+	wantRights(t, root, "w/card/DCIM", 0o555)
+	closeNow(t, d)
+	wantRights(t, root, "w/card", 0o600)
+}
