@@ -4578,6 +4578,11 @@ func (jfs *juiceFS) Open(filename string) (billy.File, error) {
 }
 
 func (jfs *juiceFS) OpenFile(filename string, flag int, perm os.FileMode) (billy.File, error) {
+	if release, err := jfs.lineUp(filename, flag); err != nil {
+		return nil, err
+	} else if release != nil {
+		defer release()
+	}
 	return jfs.openFileBound(filename, flag, perm, nil, time.Time{})
 }
 

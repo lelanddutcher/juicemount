@@ -376,8 +376,8 @@ func (f *fileWriter) flush(ctx meta.Context, writeback bool) syscall.Errno {
 	var err syscall.Errno
 	retries := jmLiveRetries(f.w.store, f.w.maxRetries) // JuiceMount patch 0027
 	var wait = time.Second * time.Duration((retries+2)*(retries+2)/2)
-	if wait < time.Minute*5 {
-		wait = time.Minute * 5
+	if wait < jmFlushWait { // JuiceMount patch 0051
+		wait = jmFlushWait
 	}
 	var deadline = time.Now().Add(wait)
 	for len(f.chunks) > 0 && err == 0 {
@@ -395,7 +395,7 @@ func (f *fileWriter) flush(ctx meta.Context, writeback bool) syscall.Errno {
 			err = syscall.EINTR
 			break
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(jmFlushDeadline(f.w.store, deadline, wait)) { // JuiceMount patch 0051
 			logger.Errorf("flush %d timeout after waited %s", f.inode, wait)
 			for _, c := range f.chunks {
 				for _, s := range c.slices {

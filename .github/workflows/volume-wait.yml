@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: volume-wait-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false # the queue for a Mac is long; a run in it goes on
 
 jobs:
   mac:

@@ -267,56 +267,51 @@ func TestSpoolCapacityExhaustion(t *testing.T) {
 	}
 }
 
-// (d) A write to a path whose prior entry is finalized-but-still-draining
-// blocks until the drain evicts it, then starts a FRESH entry — no dup-drain,
-// no write-to-closed error (Findings 2 & 4 on the live path).
-// TestSpoolReopenWhileDrainingBlocksThenDefers: a continuation WRITE that
-// arrives while a finalized entry is still draining BLOCKS (waits for the
-// drain), and when the entry evicts it must return ErrSpoolBusy — NOT a fresh
-// spool entry. A fresh entry's drain would os.Create-truncate the just-drained
-// backend file and clobber it (proven by TestReopenDuringDrainDefersToFuse);
-// the ErrSpoolBusy → NFS3ERR_JUKEBOX retry reroutes the write to the in-place
-// fdPool path once the file is durable in FUSE. (Was ...BlocksThenFresh, which
-// asserted the destructive fresh-entry behavior.)
-func TestSpoolReopenWhileDrainingBlocksThenDefers(t *testing.T) {
+// (d) A WRITE to a save whose upload has begun takes the save back at once, with every
+// byte (take_back.go). The upload has lost its row: whatever it says at its end changes
+// nothing.
+func TestSpoolReopenWhileDrainingTakesTheSaveBack(t *testing.T) {
 	s := newTestSpoolStore(t, 0)
 	e1, _ := s.OpenWrite("/reopen.bin")
 	_, _ = e1.WriteAt([]byte("first"), 0)
 	_ = e1.Close() // finalized → ready, still in the index (no drainer running)
-	claimed, err := s.Meta().MarkDraining(e1.ID())
-	if err != nil || !claimed {
+	old := e1.ID()
+	if claimed, err := s.Meta().MarkDraining(old); err != nil || !claimed {
 		t.Fatalf("claim prior row for drain: claimed=%v err=%v", claimed, err)
 	}
-
-	type res struct {
-		e   *SpoolEntry
-		err error
+	start := time.Now()
+	e2, err := s.OpenWrite("/reopen.bin")
+	if err != nil || e2 != e1 || e2.IsClosed() || e2.ID() == old || time.Since(start) > time.Second {
+		t.Fatalf("open: %v after %v; row %d, before %d", err, time.Since(start), e1.ID(), old)
 	}
-	ch := make(chan res, 1)
-	go func() {
-		e, err := s.OpenWrite("/reopen.bin")
-		ch <- res{e, err}
-	}()
-
-	select {
-	case <-ch:
-		t.Fatalf("OpenWrite returned immediately; expected it to block while the prior entry drains")
-	case <-time.After(60 * time.Millisecond):
-		// still blocked — correct
+	if _, err := e2.WriteAt([]byte("-last"), 5); err != nil {
+		t.Fatal(err)
 	}
-
-	// Simulate the drainer completing: evicts the entry from the index.
-	if _, err := s.MarkDrainComplete(e1.ID(), e1.NFSPath(), e1.SpoolFilePath(), e1.WrittenEnd()); err != nil {
-		t.Fatalf("MarkDrainComplete: %v", err)
+	if done, err := s.MarkDrainComplete(old, "/reopen.bin", e1.SpoolFilePath(), 5); done {
+		t.Fatalf("the stopped upload ended the save: %v", err)
 	}
-
-	select {
-	case r := <-ch:
-		if r.e != nil || !errors.Is(r.err, ErrSpoolBusy) {
-			t.Fatalf("reopen after drain-evict: got entry!=nil=%v err=%v; want nil entry + ErrSpoolBusy (defer to in-place fdPool, not a destructive fresh entry)", r.e != nil, r.err)
+	for what, late := range map[string]func() error{
+		"back to ready": func() error { return s.Meta().ResetToReady(old) },
+		"later":         func() error { return s.Meta().DeferReady(old, time.Now()) },
+		"tries":         func() error { return s.Meta().IncrementAttempts(old, "late") },
+		"claim":         func() error { return s.Meta().ClaimDrainBaseStaged(old, 77) },
+	} {
+		if err := late(); err != nil {
+			t.Errorf("%s: %v", what, err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("blocked OpenWrite did not return after the prior entry drained")
+	}
+	if err := s.QuarantineDrain(old, "/reopen.bin", e1.SpoolFilePath(), 5, "late"); err != nil {
+		t.Logf("quarantine: %v", err)
+	}
+	row, err := s.Meta().Get(e2.ID())
+	if err != nil || row.DrainState != metadata.DrainWriting || row.DrainAttempts != 0 || row.SpoolFile != e1.SpoolFilePath() {
+		t.Fatalf("the save's row: %+v, %v", row, err)
+	}
+	if now, ok := s.LookupActive("/reopen.bin"); !ok || now != e2 {
+		t.Fatal("the save is not in the index any more")
+	}
+	if got, err := os.ReadFile(e1.SpoolFilePath()); string(got) != "first-last" {
+		t.Fatalf("local copy %q, %v", got, err)
 	}
 }
 

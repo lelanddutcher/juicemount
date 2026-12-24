@@ -404,3 +404,11 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Cost.** The first replacing rename of an hour takes a few round trips more. A rename that replaces nothing asks for no trash folder, as before.
 - **Gates.** `pkg/meta/jm_trash_hour_test.go`: `TestJMFirstReplaceOfAnHour` (does not end without the patch), `TestJMTrashFolderOnlyForAReplace`.
 - **Version.** The build suffix moved to `-jm36`. Nothing asks for it.
+
+## Patch 0051
+
+`patches/0051-slow-link-is-no-error.patch` keeps an upload that makes progress from ending with an error. Upstream gives one object PUT `--put-timeout` and one flush of a file five minutes, both from their start. On a slow link that other transfers use too, a checkpoint of 16 MiB took longer. The flush then failed with EIO, and the app sent the whole file again.
+- **The cure** (`pkg/chunk/jm_upload_moves.go`, `pkg/vfs/jm_flush_moves.go`). Both limits count from the last bytes that left. A PUT ends when nothing of its own body went out, and no answer came, for `--put-timeout`. A flush ends when no PUT of this mount sent anything for five minutes, because its blocks can wait behind those of another file. On an encrypted volume the encrypted bytes count (`pkg/object/encrypt.go`).
+- **What stays.** A link that is gone ends both, as before, and patch 0029 ends a connection whose bytes nobody confirms.
+- **Gates.** `pkg/chunk/jm_upload_moves_test.go`: `TestJMSlowPutThatMovesIsNoError`, `TestJMPutThatStandsStillEnds`. `pkg/vfs/jm_flush_moves_test.go`: `TestJMFlushWaitsWhileBytesLeave`.
+- **Version.** The build suffix moved to `-jm37`. Nothing asks for it.

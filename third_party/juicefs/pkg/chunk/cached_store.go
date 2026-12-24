@@ -17,7 +17,6 @@
 package chunk
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -400,10 +399,10 @@ func (store *cachedStore) put(key string, p *Page) error {
 		reqID string
 		sc    = object.DefaultStorageClass
 	)
-	return utils.WithTimeout(func() error {
+	return store.jmPut(p.Data, store.putTimeout(), func(in io.Reader) error { // JuiceMount patch 0051
 		defer p.Release()
 		st := time.Now()
-		err := store.storage.Put(key, bytes.NewReader(p.Data), object.WithRequestID(&reqID), object.WithStorageClass(&sc))
+		err := store.storage.Put(key, in, object.WithRequestID(&reqID), object.WithStorageClass(&sc))
 		used := time.Since(st)
 		logRequest("PUT", key, "", reqID, err, used)
 		store.objectDataBytes.WithLabelValues("PUT", sc).Add(float64(len(p.Data)))
@@ -412,7 +411,7 @@ func (store *cachedStore) put(key string, p *Page) error {
 			store.objectReqErrors.Add(1)
 		}
 		return err
-	}, store.putTimeout())
+	})
 }
 
 func (store *cachedStore) delete(key string) error {
@@ -756,6 +755,7 @@ type cachedStore struct {
 	seekable      bool
 	spans         *spanCache   // JuiceMount: --demand-first (demand_spans.go)
 	link          jmLinkPolicy // JuiceMount patch 0027: live link policy (jm_link_policy.go)
+	sent          jmMoving     // JuiceMount patch 0051: the last bytes that left (jm_upload_moves.go)
 	upLimit       *ratelimit.Bucket
 	downLimit     *ratelimit.Bucket
 

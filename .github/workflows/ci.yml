@@ -108,7 +108,8 @@ jobs:
           # Patch 0033: the control lane. Patch 0044: one exchange on a control
           # file never sees another. Patch 0045: the length of an idle writer.
           # Patch 0048: what a rename may replace. Patch 0046: the ask-ahead message.
-          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl|TestJMAskAhead' ./pkg/vfs
+          # Patch 0051: a flush that moves does not end.
+          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl|TestJMAskAhead|TestJMFlush' ./pkg/vfs
           # Fork-owned packages (replacement guards, slice graph, engine helper,
           # signal policy) plus the non-Darwin FUSE rename-flag check.
           go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/...

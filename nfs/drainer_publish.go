@@ -495,7 +495,7 @@ func (d *Drainer) beginInstallLease(row *metadata.SpoolRow) (*namespaceOperation
 	if d.onDrainAdmission == nil {
 		return nil, true
 	}
-	op := d.onDrainAdmission(row.NFSPath)
+	op := d.admit(row.NFSPath)
 	if op == nil {
 		if err := d.spool.Meta().ResetToReady(row.ID); err != nil {
 			log.Printf("drainer: install lease refused row %d; requeue failed: %v", row.ID, err)
@@ -698,6 +698,12 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		jmlog.Info("drain: the name already holds this save's own file; completing without writing",
 			"path", row.NFSPath, "base", base.Kind.String())
 		return &drainTarget{adoptIno: uint64(st.Ino), adoptDev: uint64(st.Dev)}, nil, nil, true //nolint:unconvert // int32 on Darwin
+	case claimedFile && inPlace == "" && replacesOwn(row, base, &st, own):
+		base = metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: uint64(st.Ino), //nolint:unconvert // int types differ on Darwin
+			MtimeNs: st.Mtim.Nano(), CtimeNs: st.Ctim.Nano(), Len: st.Size, Keep: true}
+		if err = d.spool.Meta().ReplaceOwnUpload(row.ID, base); err == nil {
+			replace = expectOf(base)
+		}
 	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG:
 		allowed, why := drainBaseAllowsInPlace(base, &st, tainted)
 		switch {

@@ -266,6 +266,9 @@ func (e *encrypted) Put(key string, in io.Reader, getters ...AttrGetter) error {
 	if err != nil {
 		return err
 	}
+	if again, ok := in.(interface{ Again([]byte) io.ReadSeeker }); ok { // JuiceMount patch 0051
+		return e.ObjectStorage.Put(key, again.Again(ciphertext), getters...)
+	}
 	return e.ObjectStorage.Put(key, bytes.NewReader(ciphertext), getters...)
 }
 

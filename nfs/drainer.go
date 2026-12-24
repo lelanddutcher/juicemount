@@ -1581,6 +1581,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		d.holdCompletion(row, errors.New("exact-size completion hook not wired"))
 		return
 	}
+	uploadStep("begin", row)
 	ph := &drainPhases{t0: time.Now()}
 	if v, ok := pendingLaneWait.Load(row.ID); ok {
 		ph.dispatchWait, _ = v.(time.Duration)
@@ -1781,9 +1782,16 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if tgt.keep > 0 {
 		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
 	}
-	copyDst = supersededWriter{copyDst, func() (bool, error) { return d.drainStillClaimed(row) }}
+	takenBack := func() bool {
+		uploadStep("send", row)
+		return d.spool.isTakenBack(row.ID)
+	}
+	copyDst = supersededWriter{copyDst, takenBack, func() (bool, error) { return d.drainStillClaimed(row) }}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
+	if copyErr == nil && takenBack() {
+		copyErr = errSuperseded // what it read can be a mix of two versions
+	}
 	ph.mark_(&ph.copy)
 	// copyWithDurableCheckpoints includes every destination Sync. With JuiceFS
 	// writeback disabled, each call waits for the corresponding backend PUT;
@@ -1824,6 +1832,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	ph.mark_(&ph.close_)
 	if errors.Is(copyErr, errSuperseded) {
 		tgt.abandon()
+		d.takenBackInPlace(rt, row, tgt, dest, destIno, max(n, tgt.keep))
 		jmlog.Info("drain: stopped the upload of a save that a newer one replaced, or that has another name now", "path", row.NFSPath, "sent", n)
 		return
 	}
@@ -1977,6 +1986,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	} else if mtimeApplied {
 		tgt.stage.mtime = drainedMtime // recorded once it has its name
 	}
+	uploadStep("dated", row)
+	if tgt.stage == nil && takenBack() {
+		d.takenBackInPlace(rt, row, tgt, dest, destIno, n)
+		return
+	}
 	ph.mark_(&ph.chtimes)
 	// Read a bounded complete metadata body from the exact source FD while it
 	// is still owned by this worker. Never rediscover it by public pathname.
@@ -2003,6 +2017,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		return
 	}
 
+	uploadStep("named", row)
 	var engFD drainEffectFile
 	if !isOS {
 		var err error
