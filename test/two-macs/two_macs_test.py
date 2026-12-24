@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Checks of the test's own judgement: python3 two_macs_test.py"""
+import unittest
+
+from agent import BLOCK, content, verify
+from drive import judge
+
+
+def save(sid, parent=None, path="f", ok=True):
+    return {"id": sid, "parent": parent, "path": path, "mac": "a", "how": "cp", "ok": ok}
+
+
+class Judge(unittest.TestCase):
+    def found(self, saves, files):
+        j = judge(saves, {p: [i, 1, None] for p, i in files.items()})
+        return [s["id"] for s in j["lost"]], [o["id"] for o in j["old_version_shown"]], j["copies_beside"]
+
+    def test_a_later_save_of_a_reader_replaces(self):
+        self.assertEqual(self.found([save("1"), save("2", "1")], {"f": "2"}), ([], [], 0))
+
+    def test_two_saves_of_the_same_version_must_both_be_there(self):
+        both = [save("1"), save("2", "1"), save("3", "1")]
+        self.assertEqual(self.found(both, {"f": "3"}), (["2"], [], 0))
+        self.assertEqual(self.found(both, {"f": "3", "f (conflict)": "2"}), ([], [], 1))
+
+    def test_an_old_version_came_back(self):
+        self.assertEqual(self.found([save("1"), save("2", "1")], {"f": "1", "x": "2"}), ([], ["1"], 1))
+
+    def test_a_refused_save(self):
+        refused = [save("1"), save("2", "1", ok=False)]
+        self.assertEqual(self.found(refused, {"f": "1"}), ([], [], 0))  # the version before is still there
+        self.assertEqual(self.found(refused, {"f": "2"}), ([], [], 0))  # or it was made after all
+        self.assertEqual(self.found(refused, {}), (["1"], [], 0))  # but not neither
+
+
+class Verify(unittest.TestCase):
+    def test_whole_and_broken_files(self):
+        one, two = content("1", None, 3 * BLOCK + 10), content("2", "1", 3 * BLOCK + 10)
+        self.assertEqual(verify(two), {"id": "2", "parent": "1", "size": len(two)})
+        self.assertEqual(verify(one[:BLOCK] + two[BLOCK:])["bad"], "a mix of saves")
+        self.assertIn("bytes of a save of", verify(one[:2 * BLOCK])["bad"])
+        self.assertIn("zeros", verify(one[:BLOCK] + bytes(BLOCK) + one[2 * BLOCK:])["bad"])
+        self.assertIn("wrong bytes", verify(one[:BLOCK] + one[2 * BLOCK:3 * BLOCK] + one[2 * BLOCK:])["bad"])
+        self.assertEqual(verify(b"")["bad"], "empty")
+
+
+if __name__ == "__main__":
+    unittest.main()
