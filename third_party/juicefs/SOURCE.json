@@ -1095,7 +1095,7 @@
       "upstream_sha256": "c777704bb39cab0a78aadfd533fe8a61334163f0f79d0db45d254ac5c2d64dab"
     },
     "pkg/vfs/writer.go": {
-      "sha256": "90093394c78fb02bca26b38798bacebcd0570dc2a0282babf55b8932411af8d1",
+      "sha256": "e9f049d73c2068d232520f500a581c991bce6b8aa8ccd651f8210c2e59e1ee1a",
       "upstream_sha256": "41f15d8615d20d4eab272509f982b423bf42db762d396768fc9e62183eb3d28b"
     },
     "pkg/winfsp/trace.go": {
@@ -1285,7 +1285,7 @@
     "patches/0048-compare-in-the-rename.patch": "9e4db00b961f16bb1c79182f8a918ada256541d4b59a359c9bf8e4ae0e27f0f3",
     "patches/0049-one-owner.patch": "8775cec4ee5219c30a6ecec474f21ce74768f5a4b26a318318279bb23084e692",
     "patches/0050-trash-folder-before-the-rename.patch": "0997f2754192627812af0ecbd680c0b2580dd5381cb44bf3cbb47b20b1f5bf9b",
-    "patches/0051-slow-link-is-no-error.patch": "9c6bbb55ff57289bf05375ae9a9349c28c9885b1f79fdc01926ef5292863434b"
+    "patches/0051-slow-link-is-no-error.patch": "1d65cdbf5792a5dfe4e5678f6ba3e5a8bb91a0d9c1d4da7a8fa367567a81fca6"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",

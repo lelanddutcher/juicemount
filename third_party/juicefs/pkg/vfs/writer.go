@@ -399,7 +399,8 @@ func (f *fileWriter) flush(ctx meta.Context, writeback bool) syscall.Errno {
 			logger.Errorf("flush %d timeout after waited %s", f.inode, wait)
 			for _, c := range f.chunks {
 				for _, s := range c.slices {
-					logger.Errorf("pending slice %d-%d: %+v", f.inode, c.indx, *s)
+					// JuiceMount patch 0051: not *s, whose locks other goroutines use
+					logger.Errorf("pending slice %d-%d: id %d off %d len %d freezed %v done %v started %s", f.inode, c.indx, s.id, s.off, s.slen, s.freezed, s.done, s.started)
 				}
 			}
 			buf := make([]byte, 1<<20)
