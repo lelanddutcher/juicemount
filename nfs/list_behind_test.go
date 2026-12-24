@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -158,6 +159,63 @@ func TestSaveOverAVersionWithTheSameNumber(t *testing.T) {
 						reach(t, a, restart)
 						waysToSave[how](a, teamMine, func() { a.writesInto("x", body) })
 						a.bothStay(body, teamMine)
+					})
+				})
+			}
+		}
+	}
+}
+
+// copiesOver is a teammate's program that puts another file of the same length at name
+// and gives it the date that the one before had. Only the number tells them apart.
+func (a *offlineApp) copiesOver(name string, body []byte) {
+	a.t.Helper()
+	if a.cl == nil {
+		at := filepath.Join(a.nas, name)
+		was, err := os.Stat(at)
+		if err != nil {
+			a.t.Fatal(err)
+		}
+		swapFile(a.t, at, body)
+		if err := os.Chtimes(at, was.ModTime(), was.ModTime()); err != nil {
+			a.t.Fatal(err)
+		}
+		return
+	}
+	was, _ := a.cl.fileAttr(name)
+	a.teammate(name, body)
+	a.cl.mu.Lock()
+	defer a.cl.mu.Unlock()
+	ino, _ := a.cl.resolveInoLocked(name)
+	attr := a.cl.attrs[ino]
+	attr.Mtime = was.Mtime
+	a.cl.attrs[ino] = attr
+}
+
+func TestSaveOverAVersionWithTheSameDate(t *testing.T) {
+	theirs := patternedPayload(len(teamOld), 11)
+	inexact := func(t *testing.T, a *offlineApp) { // the server did not say what date it kept
+		row := *a.store.LookupByPath("x")
+		row.MtimeNsecKnown = false
+		if err := a.store.Insert(&row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for state, reach := range rowStates {
+		for how, save := range waysToSave {
+			for _, exact := range []bool{true, false} {
+				if exact && state == "that note after a restart" {
+					continue // length and date are all that this Mac knows
+				}
+				t.Run(state+", "+how+map[bool]string{true: "", false: ", the date is not exact"}[exact], func(t *testing.T) {
+					askingEngines(t, func(t *testing.T, a *offlineApp, restart func()) {
+						a.onServer("/x", teamOld)
+						reach(t, a, restart)
+						if !exact {
+							inexact(t, a)
+						}
+						save(a, teamMine, func() { a.copiesOver("x", theirs) })
+						a.bothStay(theirs, teamMine)
 					})
 				})
 			}

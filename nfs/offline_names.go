@@ -223,13 +223,7 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 	if since := pin.OfflineSince(); !since.IsZero() {
 		heard = since
 	}
-	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: h.fileOf(e.Inode), MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
-	if syntheticInode(fromRow.Ino) {
-		fromRow.Ino = 0
-		if spool := h.spool.Load(); spool != nil { // after a restart only the last upload's row knows
-			fromRow.Ino, _ = spool.Meta().UploadedInode(e.Path, e.Size)
-		}
-	}
+	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: h.numberOnServer(e), MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
 	if save.waits {
 		switch save.base.Kind {
 		case metadata.SpoolBaseAbsent, metadata.SpoolBasePresent, metadata.SpoolBaseReplace, metadata.SpoolBaseAtomicConflict:
@@ -251,6 +245,19 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 		return metadata.SpoolBase{}
 	}
 	return fromRow
+}
+
+// numberOnServer is the server's number of the file of row e, 0 when it is not known.
+// After a restart only the record of the last upload can know it.
+func (h *JuiceMountHandler) numberOnServer(e *metadata.Entry) (ino uint64) {
+	if ino = h.fileOf(e.Inode); !syntheticInode(ino) {
+		return ino
+	}
+	if spool := h.spool.Load(); spool != nil {
+		ino, _ = spool.Meta().UploadedInode(e.Path, e.Size)
+		return ino
+	}
+	return 0
 }
 
 // keepSent keeps what the uploads of two saves left on the volume when the first is
