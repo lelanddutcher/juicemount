@@ -59,12 +59,15 @@ var jmNotesRefused atomic.Uint64
 
 // jmNoteRefused reports that the server refused a transaction with a former
 // name in it: nothing of it was done. The rename then goes on without the name.
+// A plain NOPERM is no such answer. Redis gives it for one command of a
+// transaction that it carried out, when the rights change at that moment, and a
+// second rename would find the file moved.
 func jmNoteRefused(err error) bool {
 	if err == nil {
 		return false
 	}
 	s := err.Error()
-	if !strings.HasPrefix(s, "EXECABORT") && !strings.HasPrefix(s, "NOPERM") && !strings.HasPrefix(s, "JMDENY") {
+	if !strings.HasPrefix(s, "EXECABORT") && !strings.HasPrefix(s, "JMDENY") {
 		return false
 	}
 	if n := jmNotesRefused.Add(1); n&(n-1) == 0 { // the 1st, 2nd, 4th, 8th, ...

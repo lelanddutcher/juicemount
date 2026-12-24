@@ -233,7 +233,8 @@ func TestJMFormerNameRefused(t *testing.T) {
 		t.Errorf("%d refusals counted, want 3", n)
 	}
 	// Any other error can come after the change: it is never tried again.
-	for _, err := range []error{nil, redis.TxFailedErr, io.EOF, syscall.EIO, errors.New("ERR no"), errors.New("OOM command not allowed")} {
+	for _, err := range []error{nil, redis.TxFailedErr, io.EOF, syscall.EIO, errors.New("ERR no"), errors.New("OOM command not allowed"),
+		errors.New("NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call.")} {
 		if jmNoteRefused(err) {
 			t.Errorf("%v counts as a refusal", err)
 		}
