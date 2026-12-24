@@ -540,3 +540,37 @@ func TestReopenedSavesWaitWhileTheClientSendsAgain(t *testing.T) {
 	wantRow(t, r.closed("a.mov"), metadata.DrainReady, first)
 	wantRow(t, r.closed("b.mov"), metadata.DrainReady, last)
 }
+
+// A crash between the two halves of a rename: the save's row has the new name,
+// the folder list still has the old one, and under the new name it shows the
+// file that the rename replaces. The save keeps its own number, and the start
+// names the pair for the handler to settle.
+func TestSaveRenamedHalfWayKeepsItsIdentity(t *testing.T) {
+	r := newCrashRig(t)
+	body := randomBytes(61, 64_000)
+	old := metadata.MakeEntry("project.prproj", false, 10, time.Now(), 4711)
+	if err := r.store.Insert(old); err != nil {
+		t.Fatal(err)
+	}
+	e := r.create("project.prproj.saving")
+	own := e.Inode()
+	r.write(e, 0, body)
+	r.commit(e)
+	if n, _, err := r.spool.MigrateForRename("project.prproj.saving", "project.prproj"); err != nil || n != 1 {
+		t.Fatalf("migrate: %d, %v", n, err)
+	}
+	// The service dies here: the folder list was not told.
+
+	if report := r.start(true); report.WritingResumed != 1 {
+		t.Fatalf("report %+v", report)
+	}
+	again, ok := r.spool.LookupActive("project.prproj")
+	if !ok || again.Inode() != own {
+		t.Fatalf("the save must be open under its new name with its own number %d: %v", own, again)
+	}
+	saves := r.spool.takeRenamedSaves()
+	if len(saves) != 1 || saves[0].from != "project.prproj.saving" || saves[0].to != "project.prproj" {
+		t.Fatalf("the start names %v to settle", saves)
+	}
+	wantRow(t, r.closed("project.prproj"), metadata.DrainReady, body)
+}

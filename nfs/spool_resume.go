@@ -128,8 +128,25 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 			}
 		}
 	}
-	if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
-		return nil, savedButNameless, errors.New("no mirror entry")
+	// The name of the save. A crash can fall between the two halves of a
+	// rename: the save's row has the new name already, and the folder list
+	// still shows the old one (and, under the new name, the file that the
+	// rename replaces). The record knows the save's own number and its name at
+	// the last COMMIT, so such a save keeps its number, and the handler ends
+	// the rename in the folder list (settleRenamedSaves).
+	inode, settle := uint64(0), false
+	if recErr == nil && rec.Path != r.NFSPath && rec.Inode != 0 {
+		was := owner.LookupByPath(rec.Path)
+		half := was != nil && !was.IsDir && was.Inode == rec.Inode
+		if half || mirror == nil || mirror.Inode == 0 || mirror.IsDir {
+			inode, settle = rec.Inode, true
+		}
+	}
+	if inode == 0 {
+		if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
+			return nil, savedButNameless, errors.New("no mirror entry")
+		}
+		inode = mirror.Inode
 	}
 	// Cut what no record covers. The date of the save is the copy's: keep it.
 	if fi.Size() != e.writtenEnd {
@@ -147,7 +164,12 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		e.contiguousEnd, e.writtenExtents = advanceContig(e.contiguousEnd, e.writtenExtents, x.start, x.end)
 	}
 	e.cohortID.Store(r.ID)
-	e.SetInode(mirror.Inode)
+	e.SetInode(inode)
+	if settle {
+		s.renamedMu.Lock()
+		s.renamed = append(s.renamed, renamedSave{from: rec.Path, to: r.NFSPath})
+		s.renamedMu.Unlock()
+	}
 	e.writing.Store(true)
 	e.committed = e.rec.has && !e.rec.openEnded
 	e.rec.reopened, e.rec.reopenedAt = kept, time.Now().UnixNano()
@@ -158,6 +180,40 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		"path", r.NFSPath, "entry_id", r.ID, "size", e.writtenEnd, "has_record", e.rec.has,
 		"waits_for_its_program", e.rec.openEnded, "ranges", len(covered))
 	return e, "", nil
+}
+
+// renamedSave is a save whose rename the crash may have cut in two.
+type renamedSave struct{ from, to string }
+
+// takeRenamedSaves returns the saves that the start found renamed in their
+// row and not, or maybe not, in the folder list. Each call returns them once.
+func (s *SpoolStore) takeRenamedSaves() []renamedSave {
+	s.renamedMu.Lock()
+	defer s.renamedMu.Unlock()
+	out := s.renamed
+	s.renamed = nil
+	return out
+}
+
+// settleRenamedSaves ends such renames in the folder list: the new name gets
+// the row of the save, and the old name the row that the volume says (none,
+// for a save that is not uploaded). It owns both names meanwhile, so a request
+// of the client for one of them waits. Looking at the volume needs the link:
+// it tries for five minutes.
+func (h *JuiceMountHandler) settleRenamedSaves(spool *SpoolStore, saves []renamedSave) {
+	for _, save := range saves {
+		for try := 0; try < 150 && h.spool.Load() == spool; try++ {
+			_, err := runNamespaceOperation(h, []string{save.to, save.from}, func(op *namespaceOperation) (struct{}, error) {
+				op.what = "end a rename from before the crash"
+				return struct{}{}, h.settleNames([]string{save.to, save.from})
+			}, nil)
+			if err == nil {
+				jmlog.Info("spool: the rename of a save from before the crash is in the folder list", "old", save.from, "new", save.to)
+				break
+			}
+			time.Sleep(2 * time.Second)
+		}
+	}
 }
 
 // reopenedClientWait is how long a save that was opened again waits for the

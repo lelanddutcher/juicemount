@@ -76,6 +76,9 @@ type SpoolStore struct {
 	used     atomic.Int64
 	meta     *metadata.SpoolStore
 	index    *SpoolIndex
+	// renamed: saves whose rename a crash may have cut in two (spool_resume.go).
+	renamedMu sync.Mutex
+	renamed   []renamedSave
 	// reopenedBusy: when a WRITE or COMMIT last came for any save that was
 	// opened again after a crash (UnixNano). See waitsForClientLocked.
 	reopenedBusy atomic.Int64
