@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """History lab: the version history on the real compose stack. README.md says what each part does.
 
-  test/history-lab/lab.py [--only saves,last,programs,many,kill,enforce] [--upload] [--keep]
+  test/history-lab/lab.py [--only saves,last,programs,names,many,kill,enforce] [--upload] [--keep]
 """
 import argparse
 import importlib.util
@@ -24,7 +24,7 @@ spec = importlib.util.spec_from_file_location("trashlab", HERE.parent / "trash-l
 trash = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trash)
 row, sh, until, need = trash.row, trash.sh, trash.until, trash.need
-PARTS = ("saves", "last", "programs", "many", "kill", "enforce")
+PARTS = ("saves", "last", "programs", "names", "many", "kill", "enforce")
 
 
 class Lab(trash.Lab):
@@ -100,13 +100,14 @@ def settled(lab):
     return last[0]
 
 
-def app(lab):
-    """JuiceMount's server on /vol of the app's container, as the trash lab's part `see` starts it."""
+def app(lab, engine="fuse"):
+    """JuiceMount's server on /vol of the app's container, as the trash lab's part `see` starts it. direct: without the mount /jfs."""
+    lab.ex("app", "umount -l /vol; pkill -x jm5; while pgrep -x jm5; do sleep 0.1; done; rm -rf /app/log /app/spool /app/metadata.db*", check=False)
     name, secret = lab.macs[2]["name"], lab.macs[2]["secret"]
     lab.ex("app", "mkdir -p /app/.juicefs/cache /vol; cp /labbin/jm5 /usr/local/bin/juicefs /app/; ln -sfn /app/.juicefs/cache /var/jfsCache")
-    sh("docker", "exec", "-d", "-e", "HOME=/app", "-e", "JM_NET_FORCE_CLASS=fast", "-e", "JM_SPOOL_ENABLE=1", "-e", "JM_SPOOL_DIR=/app/spool",
+    sh("docker", "exec", "-d", "-e", "HOME=/app", "-e", "JM_NET_FORCE_CLASS=fast", "-e", "JM_ENGINE=" + engine, "-e", "JM_SPOOL_ENABLE=1", "-e", "JM_SPOOL_DIR=/app/spool",
        lab.cid("app"), "sh", "-c", "exec /app/jm5 --redis redis://%s:%s@respproxy:6379/1 --no-mount --listen 127.0.0.1:11049 --metrics-addr 127.0.0.1:11050 "
-       "--db /app/metadata.db --no-fuse --fuse-path /jfs --manager-minio-url http://minio:9000 > /app/log 2>&1" % (name, secret))
+       "--db /app/metadata.db %s --manager-minio-url http://minio:9000 > /app/log 2>&1" % (name, secret, "" if engine == "direct" else "--no-fuse --fuse-path /jfs"))
     grep = r"grep -aoE '/jm-[0-9a-f]+(/[^\" ]+)?' /app/log | tail -1"
     export = need(until(lambda: lab.ex("app", grep, check=False).stdout.decode().strip(), 60), "the app's server did not start")
     opts = "vers=3,addr=127.0.0.1,proto=tcp,port=11049,mountport=11049,mountproto=tcp,nolock,hard,timeo=400,acregmin=1,acregmax=3,acdirmin=1,acdirmax=2"
@@ -252,6 +253,38 @@ def programs(lab, n=20):
     total = lab.api("GET", "/api/trash/list?limit=1")[1]["total"]
     row("empty it anyway", "0 entries", first[0] == 409 and code == 200 and total == 0, "%s %s" % (code, r))
     lab.api("POST", "/api/history/back")
+
+
+def names(lab, n=20):
+    """The app writes the name of a file down when a program hides it. At both engine levels."""
+    lab.on("data")
+    for engine in ("fuse", "direct"):
+        app(lab, engine)
+        lab.app = engine == "fuse"
+        top = "/data/names-" + engine
+        got = lab.ask("app", "rules", "/vol%s/rules" % top, "/jfs%s/rules" % top)
+        bad = {k: v for k, v in got.items() if v[0] != v[1]}
+        row("%s: names that were written down" % engine, "%d right" % len(got), len(got) == 13 and not bad, bad or "13 right")
+        with ThreadPoolExecutor(2) as pool:
+            f = pool.submit(lab.ask, "app", "anytime", "/vol%s/any" % top, "/jfs%s/any" % top, 8, 10, 4)
+            done = lab.ask("app", "programs", "/vol" + top, "/jfs" + top, n, ["shot.psd"])
+            any_ = f.result()
+        r = lab.run_pass()
+        copies(lab, {"shot.psd": done["shot.psd"][:n]}, "%s: %d saves like Preview, the app writes the name down" % (engine, n), top)
+        ino = lab.folder(top + "/any")
+        files = {f["name"]: f["versions"] for f in lab.get("/api/history/list?folder=" + ino)["files"]}
+        wrong = kept = 0
+        for name, right in any_.items():
+            paths = []
+            for v in lab.versions(ino, name):
+                code, x = lab.api("POST", "/api/history/restore", {"id": v["id"]})
+                need(code == 200, "restore: %s %s" % (code, x))
+                paths.append(x["restored_at"])
+            shas = lab.ask("mac2", "shas", paths)
+            kept += len(paths)
+            wrong += sum(h not in right[:-1] for h in shas.values()) + len(paths) - len(set(shas.values()))
+        row("%s: 72 files hidden before, during and after their upload" % engine, "0 wrong", not wrong and kept > 0 and set(files) == set(any_),
+            "%d versions, %d wrong, %d without a name" % (kept, wrong, r["report"]["skipped"].get("hidden", 0)))
 
 
 def timed(lab):

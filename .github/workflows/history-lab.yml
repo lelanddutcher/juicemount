@@ -23,6 +23,7 @@ on:
       - 'server/juicemount-manager/Dockerfile'
       - 'third_party/juicefs/pkg/meta/base.go'
       - 'third_party/juicefs/pkg/meta/redis.go'
+      - 'third_party/juicefs/pkg/meta/redis_jm_former_name.go'
       - '.github/workflows/history-lab.yml'
 
 permissions:
@@ -39,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        parts: ['saves,last', 'programs,many', 'kill,enforce']
+        parts: ['saves,last', 'programs,many', 'kill,enforce', 'names']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -48,7 +49,7 @@ jobs:
           cache: true
       - name: The kernel's NFS client is available
         # The app's server is mounted with it, as the Mac mounts it.
-        if: contains(matrix.parts, 'saves')
+        if: contains(matrix.parts, 'saves') || matrix.parts == 'names'
         run: |
           sudo modprobe nfsv3 || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe nfsv3; }
       - name: Version history (${{ matrix.parts }})

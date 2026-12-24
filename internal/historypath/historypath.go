@@ -23,8 +23,10 @@ const Dir = "/.juicemount/history"
 // When a program replaces a file that is still open, macOS does not delete the
 // old one: it renames it to ".nfs.<number>" and deletes that some seconds
 // later. The name that says which file it was is then lost. So the client
-// writes it into this attribute before the rename. The mover reads it from the
-// file in the trash. The value is made by FormerName and has no other text.
+// writes it into this attribute together with the rename: the JuiceFS of
+// JuiceMount does (third_party/juicefs, patch 0045). The mover reads it from
+// the file in the trash. The value is made by FormerName and has no other text.
+// A file that gets a normal name again loses the attribute.
 //
 // It counts only when its folder is the one that the hidden file was deleted
 // from. So a rename to a hidden name in another folder leaves no version, and
