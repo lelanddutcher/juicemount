@@ -122,7 +122,8 @@ var (
 	// A project's lease can take some seconds to come back after the link.
 	moveGivesUpAfter = time.Minute
 	// moveStuckAfter is the same for any other error, with the link there all the
-	// time. The programs that want the names wait for so long.
+	// time: also for a server that is silent, and for a name that stays in use. The
+	// programs that want the names wait for so long, and then get an answer.
 	moveStuckAfter = 10 * time.Minute
 )
 
@@ -155,7 +156,7 @@ func (d *Drainer) tellWaitingMoves(names []string, why error) {
 }
 
 // moveFailed counts an error, and reports whether the record ends now. An error that
-// only says that the server is away, or that a name is in use, does not count.
+// only says that the server is away, or that a name is in use, is no refusal.
 func (d *Drainer) moveFailed(ino uint64, err error) (last bool) {
 	m, ok := d.spool.moveOf(ino)
 	if !ok {
@@ -168,14 +169,12 @@ func (d *Drainer) moveFailed(ino uint64, err error) (last bool) {
 		moves.fails = make(map[uint64]moveFails)
 	}
 	f, now := moves.fails[ino], time.Now()
-	if !errors.Is(err, errSentBusy) && !isInfraUnavailable(err) {
-		if f.since.IsZero() {
-			f.since = now
-		}
-		if newNameRefused(err) {
-			if f.refusals++; f.refusals == 1 {
-				f.refused = now
-			}
+	if f.since.IsZero() {
+		f.since = now
+	}
+	if newNameRefused(err) && !errors.Is(err, errSentBusy) && !isInfraUnavailable(err) {
+		if f.refusals++; f.refusals == 1 {
+			f.refused = now
 		}
 	}
 	moves.fails[ino] = f
