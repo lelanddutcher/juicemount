@@ -800,7 +800,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		if err := d.keepWhatItHad(rt, dest, stage, &st); err != nil {
 			_ = stage.f.Close()
 			stage.discard()
-			if isInfraUnavailable(err) || metaTimedOut(err) {
+			if !refusedForGood(err) {
 				d.failTransient(row, err)
 				return nil, nil, nil, false
 			}

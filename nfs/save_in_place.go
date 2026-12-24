@@ -217,6 +217,14 @@ func (h *JuiceMountHandler) baseOver(name string, e *metadata.Entry) (base metad
 			if d.nsRoute().active() { // baseNow has done it for the mount
 				base, _ = d.shownBase(name, e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
 			}
+			// The end of the upload gives the file the mode that this Mac shows
+			// (applyLegacyDrainEffects), and nobody told it about a teammate's chmod.
+			if mode := os.FileMode(st.Mode & 0o777); e.Mode.Perm() != mode {
+				if err := h.store.UpdateMode(name, mode); err != nil {
+					jmlog.Info("save in place: the mode of the file is not taken over yet; client retries", "path", name, "error", err.Error())
+					return base, epoch, false, errFUSETimeout
+				}
+			}
 			base.Kind, base.Keep = metadata.SpoolBaseReplace, true
 			return base, epoch, true, nil
 		}
@@ -336,8 +344,19 @@ func (s *SpoolStore) giveUp(e *SpoolEntry) bool {
 
 // WHAT THE NEW FILE KEEPS (SpoolBase.Keep).
 
+// refusedForGood reports that the server, or this mount, does not take a part of what
+// the file had. Any other error can be a server that is away, and the upload tries again.
+func refusedForGood(err error) bool {
+	for _, no := range []error{syscall.EPERM, syscall.EACCES, syscall.ENOTSUP, syscall.EINVAL, syscall.ENOSPC, syscall.E2BIG, syscall.ERANGE} {
+		if errors.Is(err, no) {
+			return true
+		}
+	}
+	return false
+}
+
 // keepWhatItHad gives the stage what st, the file at dest that it replaces, has. When
-// the server does not take a part of it, the caller writes into the old file instead.
+// that is refused for good, the caller writes into the old file instead.
 func (d *Drainer) keepWhatItHad(rt drainRoute, dest string, stage *drainStage, st *unix.Stat_t) error {
 	fi, err := stage.f.Stat()
 	if err != nil {
@@ -368,7 +387,7 @@ func (d *Drainer) keepWhatItHad(rt drainRoute, dest string, stage *drainStage, s
 	return nil
 }
 
-var setFileAttr = unix.Lsetxattr // tests refuse it
+var setFileAttr, listFileAttrs = unix.Lsetxattr, unix.Llistxattr // tests refuse them
 
 func (d *Drainer) nsChgrp(rt drainRoute, stage *drainStage, gid uint32) error {
 	if rt.active() {
@@ -379,7 +398,7 @@ func (d *Drainer) nsChgrp(rt drainRoute, stage *drainStage, gid uint32) error {
 
 // attrsOf reads the extended attributes of the file at name with that inode.
 func (d *Drainer) attrsOf(rt drainRoute, name string, inode uint64) (map[string][]byte, error) {
-	if rt.active() {
+	inRedis := func() (map[string][]byte, error) {
 		var rc *metadata.RedisClient
 		if d.ns != nil {
 			rc = d.ns.redisClient.Load()
@@ -391,15 +410,24 @@ func (d *Drainer) attrsOf(rt drainRoute, name string, inode uint64) (map[string]
 		defer cancel()
 		return rc.FileAttrs(ctx, inode)
 	}
+	if rt.active() {
+		return inRedis()
+	}
 	file := d.backendPath(name)
-	size, err := unix.Llistxattr(file, nil)
-	if errors.Is(err, unix.ENOTSUP) || err == nil && size == 0 {
-		return nil, nil
-	} else if err != nil {
+	size, err := listFileAttrs(file, nil)
+	if errors.Is(err, unix.ENOTSUP) {
+		// This mount passes no attributes, but the file can have some.
+		attrs, err := inRedis()
+		if err == nil && len(attrs) > 0 {
+			err = fmt.Errorf("the mount does not pass the attributes of the file: %w", syscall.ENOTSUP)
+		}
+		return nil, err
+	}
+	if err != nil || size == 0 {
 		return nil, err
 	}
 	names := make([]byte, size)
-	if size, err = unix.Llistxattr(file, names); err != nil {
+	if size, err = listFileAttrs(file, names); err != nil {
 		return nil, err
 	}
 	attrs := make(map[string][]byte)

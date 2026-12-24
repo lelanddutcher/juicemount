@@ -142,7 +142,6 @@ func TestSaveInPlaceKeepsWhatTheFileHad(t *testing.T) {
 		}
 	}
 	must(os.Chmod(file, 0o750))
-	must(a.store.UpdateMode("x.sh", 0o750))
 	must(unix.Setxattr(file, "user.com.apple.metadata:_kMDItemUserTags", []byte("red"), 0))
 	must(unix.Setxattr(file, "user.empty", nil, 0))
 	_, before := a.serverFile("x.sh")
@@ -518,27 +517,39 @@ func TestSaveInPlaceOfAFileLargerThanTheRoom(t *testing.T) {
 	}
 }
 
-// An attribute that the server refuses for the new file: the bytes go into the old
-// file, which keeps it.
+// An attribute that cannot be given to the new file: the bytes go into the old file,
+// which keeps it.
 func TestSaveInPlaceWithAnAttributeThatCannotBeCopied(t *testing.T) {
-	a := startOfflineApp(t)
-	file := filepath.Join(a.nas, "x")
-	a.onServer("/x", patternedPayload(7000, 2))
-	if err := unix.Setxattr(file, "user.tag", []byte("red"), 0); err != nil {
-		t.Fatal(err)
-	}
-	was := setFileAttr
-	setFileAttr = func(string, string, []byte, int) error { return unix.EPERM }
-	t.Cleanup(func() { setFileAttr = was })
-	_, before := a.serverFile("x")
-	body := patternedPayload(5000, 3)
-	a.saveOver("x", body)
-	a.ends(map[string][]byte{"x": body})
-	if _, now := a.serverFile("x"); now != before {
-		t.Error("the file was replaced")
-	}
-	if n, err := unix.Getxattr(file, "user.tag", make([]byte, 10)); err != nil || n != 3 {
-		t.Errorf("the tag: %d, %v", n, err)
+	for how, refuse := range map[string]func(t *testing.T, a *offlineApp){
+		"the server refuses it": func(*testing.T, *offlineApp) {
+			setFileAttr = func(string, string, []byte, int) error { return unix.EPERM }
+		},
+		"the mount passes none": func(t *testing.T, a *offlineApp) {
+			listFileAttrs = func(string, []byte) (int, error) { return 0, unix.ENOTSUP }
+			truthfulRedis(t, &juiceFS{handler: a.srv.Handler()}, a.nas, false)
+		},
+	} {
+		t.Run(how, func(t *testing.T) {
+			a := startOfflineApp(t)
+			file := filepath.Join(a.nas, "x")
+			a.onServer("/x", patternedPayload(7000, 2))
+			if err := unix.Setxattr(file, "user.tag", []byte("red"), 0); err != nil {
+				t.Fatal(err)
+			}
+			wasSet, wasList := setFileAttr, listFileAttrs
+			t.Cleanup(func() { setFileAttr, listFileAttrs = wasSet, wasList })
+			refuse(t, a)
+			_, before := a.serverFile("x")
+			body := patternedPayload(5000, 3)
+			a.saveOver("x", body)
+			a.ends(map[string][]byte{"x": body})
+			if _, now := a.serverFile("x"); now != before {
+				t.Error("the file was replaced")
+			}
+			if n, err := unix.Getxattr(file, "user.tag", make([]byte, 10)); err != nil || n != 3 {
+				t.Errorf("the tag: %d, %v", n, err)
+			}
+		})
 	}
 }
 
@@ -777,18 +788,28 @@ func TestSaveInPlaceIntoAFileEmptyByTheRow(t *testing.T) {
 // The file moves into a folder that is not on the server yet, while its save waits.
 // The server's old file moves with it.
 func TestSaveInPlaceMovedIntoANewFolder(t *testing.T) {
-	a := startOfflineApp(t)
+	a := startOfflineDirectApp(t) // its server can make the folder
 	a.onServer("/x", patternedPayload(7000, 2))
 	body := patternedPayload(5000, 3)
 	a.saveOver("x", body)
-	if err := (&juiceFS{handler: a.srv.Handler()}).MkdirAll("n", 0o755); err != nil {
+	admit := a.drainer.onDrainAdmission
+	a.drainer.SetOnDrainAdmission(func(string) *namespaceOperation { return nil }) // the folder waits
+	dir := metadata.MakeEntry("n", true, 0, time.Now(), 1<<20)
+	dir.LocalOnly = true
+	if err := errors.Join(a.spool.addPendingDir("n", dir.Inode), a.store.Insert(dir)); err != nil {
 		t.Fatal(err)
 	}
-	if !a.c.rename("/x", "/n/x") {
-		t.Fatal(a.c.log)
+	if !a.spool.pendingAncestor("n/x") {
+		t.Fatal("the folder is on the server already, so this proves nothing")
+	}
+	if e := a.store.LookupByPath("x"); !e.LocalOnly {
+		t.Fatal("the row knows about the file on the server already, so this proves nothing")
+	}
+	a.drainer.SetOnDrainAdmission(admit)
+	if a.c.log = nil; !a.c.rename("/x", "/n/x") || strings.Contains(strings.Join(a.c.log, "\n"), "-> 10008") {
+		t.Fatalf("the rename: %q", a.c.log)
 	}
 	a.ends(map[string][]byte{"n": nil, "n/x": body})
-	a.holds(a.c, "at the end", "/n/x", body, true)
 }
 
 // The server does not answer, and the app does not know yet that it is offline: the

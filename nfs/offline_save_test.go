@@ -58,6 +58,11 @@ func (c *cutClient) dead(change bool) bool {
 	return true
 }
 
+// Control makes the folders that the app asks for.
+func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
+	return (&pinDoorClient{pubDoorClient: c.pubDoorClient}).Control(ctx, cmd, p)
+}
+
 func (c *cutClient) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
 	if c.dead(false) {
 		return wire.Attr{}, syscall.EIO
