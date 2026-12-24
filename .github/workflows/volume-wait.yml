@@ -21,11 +21,7 @@ concurrency:
 jobs:
   mac:
     runs-on: macos-26
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        how: [none, wait, later, turns]
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -35,14 +31,18 @@ jobs:
       - name: Build the server
         run: go build -o "$RUNNER_TEMP/volume-wait" ./test/volume-wait
       - name: Ask while one file waits
-        env:
-          HOW: ${{ matrix.how }}
         run: |
           mkdir -p "$RUNNER_TEMP/stacks"
-          JM_WAIT_SERVER="$RUNNER_TEMP/volume-wait" JM_WAIT_STACKS="$RUNNER_TEMP/stacks" \
-            python3 test/volume-wait/run.py "$HOW"
+          export JM_WAIT_SERVER="$RUNNER_TEMP/volume-wait" JM_WAIT_STACKS="$RUNNER_TEMP/stacks"
+          status=0
+          for size in 1048576 262144 131072; do
+            for how in none later turns wait; do
+              JM_WAIT_WSIZE=$size python3 test/volume-wait/run.py "$how" || status=1
+            done
+          done
+          exit $status
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: volume-wait-${{ matrix.how }}
+          name: volume-wait
           path: ${{ runner.temp }}/stacks
