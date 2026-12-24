@@ -101,6 +101,27 @@ func TestHandOverWaitsForABusyServiceOrFile(t *testing.T) {
 	}
 }
 
+// An update does not cut an upload that runs. The volume and everything else stay
+// as they are; when the upload has ended, the old service goes.
+func TestHandOverWaitsForARunningUpload(t *testing.T) {
+	m := newSimMac(t)
+	exits := allowExit(t)
+	m.launch()
+	_, drainer := shutdownTestDrainer(t)
+	old := globalDrainerAtomic.Swap(drainer)
+	t.Cleanup(func() { globalDrainerAtomic.Store(old) })
+	drainer.Metrics().InFlight.Store(1)
+	for _, stop := range []int{0, 1} {
+		if got := askHandOver(t, "new-build", stop); got.State != handOverWaiting || got.WaitingFor != "uploads" || got.Count != 1 || !m.mounted() || exits.Load() != 0 {
+			t.Fatalf("stop=%d: %+v mounted=%v exits=%d", stop, got, m.mounted(), exits.Load())
+		}
+	}
+	drainer.Metrics().InFlight.Store(0)
+	if got := askHandOver(t, "new-build", 1); got.State != handOverLeaving || m.mounted() || exits.Load() != 1 {
+		t.Fatalf("after the upload: %+v mounted=%v exits=%d", got, m.mounted(), exits.Load())
+	}
+}
+
 // Only an open file is called an open file. The new app must hear every other
 // reason, for example that the new eject helper refuses this old service.
 func TestHandOverNamesWhyTheVolumeStays(t *testing.T) {

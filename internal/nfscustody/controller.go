@@ -330,7 +330,7 @@ func (c *Controller) startCommand(rec mountbroker.Record) error {
 	if err != nil {
 		if !c.interactive {
 			if directVolumesLeaf(c.spec.MountPath) {
-				return fmt.Errorf("%w: %w", ErrNeedsAdministrator, err)
+				return needsAdministrator(c.spec.MountPath, c.targetUID, err)
 			}
 			return err
 		}

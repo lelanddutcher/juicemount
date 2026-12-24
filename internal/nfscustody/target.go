@@ -336,18 +336,49 @@ func (g *targetGuard) release() error {
 	return unix.Unlinkat(g.leaf, MountMarker, 0)
 }
 
-// occupiedRootFolder: an administrator can only hand over an empty folder, so
-// do not ask for the password first when it is not.
-func occupiedRootFolder(path string) error {
+// freeToHandOver is the rule of the administrator step for what is in the
+// folder: nothing, or only the marker. An empty ordinary file with one name
+// holds nothing of anybody.
+func freeToHandOver(fd int) (marked bool, err error) {
+	names, err := folderNames(fd)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		var st unix.Stat_t
+		if name != MountMarker {
+			return false, errors.New("NFS directory is not empty")
+		}
+		if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return false, err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size != 0 || st.Nlink != 1 {
+			return false, errors.New("NFS directory holds a file with the marker's name")
+		}
+		marked = true
+	}
+	return marked, nil
+}
+
+// occupiedFolder: an administrator can only hand over a free folder, so do not
+// ask for the password first when it can be seen that it is not.
+func occupiedFolder(path string) error {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil // the privileged helper decides
 	}
 	defer unix.Close(fd)
+	if _, err := freeToHandOver(fd); err == nil {
+		return nil
+	}
 	names, err := folderNames(fd)
 	if err != nil || len(names) == 0 {
 		return nil
 	}
 	slices.Sort(names)
-	return &OccupiedError{Path: path, Names: names, Cause: errors.New("the folder belongs to the system")}
+	cause := errors.New("the folder belongs to the system")
+	if foreign := foreignFolder(path, uint32(os.Getuid())); foreign != nil {
+		cause = fmt.Errorf("the folder belongs to the account %s of this Mac", foreign.Owner)
+	}
+	return &OccupiedError{Path: path, Names: names, Cause: cause}
 }

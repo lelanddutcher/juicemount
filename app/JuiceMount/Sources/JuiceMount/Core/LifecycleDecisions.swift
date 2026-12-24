@@ -149,6 +149,10 @@ struct HandOverReply: Decodable, Equatable {
     /// the reasons say "files" for every cause.
     var refusedRelease: Bool { state == "waiting" && ["files", "unmount", "check"].contains(waitingFor) }
 
+    /// macOS itself said that the volume is in use. Versions before the reasons
+    /// do not tell.
+    var macOSSaysInUse: Bool { state == "waiting" && waitingFor == "files" && reason?.isEmpty == false }
+
     enum CodingKeys: String, CodingKey { case state, count, reason, waitingFor = "waiting_for" }
 
     static func decode(_ raw: String?) -> HandOverReply {
@@ -162,6 +166,9 @@ enum HandOverStep: Equatable {
     case waitForNewService
     /// The previous service is idle but cannot end by itself.
     case registerAgain
+    /// It ends by itself, but macOS would start another copy or nothing: register
+    /// this copy as soon as nothing answers.
+    case registerWhenSilent
     /// It still serves a volume: check for open files, then ask it to release.
     case checkVolume
     case wait(String)
@@ -179,9 +186,10 @@ enum HandOverDecision {
 
     /// `earlierExits`: how often a service already ended in this hand-over and
     /// another build answered again. Then macOS still starts the other copy.
-    static func next(_ reply: HandOverReply, earlierExits: Int) -> HandOverStep {
+    /// `ownFileRegistered` false: the service runs from the other agent file.
+    static func next(_ reply: HandOverReply, earlierExits: Int, ownFileRegistered: Bool) -> HandOverStep {
         switch reply.state {
-        case "leaving": return earlierExits == 0 ? .waitForNewService : .registerAgain
+        case "leaving": return earlierExits == 0 && ownFileRegistered ? .waitForNewService : .registerWhenSilent
         case "replace": return .registerAgain
         case "waiting":
             switch reply.waitingFor {
@@ -213,12 +221,23 @@ enum HandOverDecision {
     /// eject helper refuses a service whose program file was replaced, and a
     /// mount that is gone already never counted as released. After a minute of
     /// refusals its service is ended, and the new one clears up. Only when that
-    /// loses nothing: no upload runs or waits, and no app has a file open.
+    /// loses nothing: every save is on the server (`savesWait`), and no app has a
+    /// file open. When macOS says that the volume is in use, an empty list of apps
+    /// is wrong: it does not show every process.
     /// `volumeMounted` false: there is no volume to have files open on.
-    static func endsPrevious(refusedFor seconds: Double?, uploads: Int?, openIn apps: [String]?, volumeMounted: Bool?) -> Bool {
-        guard let seconds, seconds >= 60, uploads == 0 else { return false }
-        return volumeMounted == false || apps?.isEmpty == true
+    /// `lookTook`: macOS kills the service, so what was seen must be new.
+    static func endsPrevious(refusedFor seconds: Double?, savesWait: Bool?, openIn apps: [String]?, volumeMounted: Bool?,
+                             macOSSaysInUse: Bool, lookTook: Double) -> Bool {
+        guard let seconds, seconds >= 60, savesWait == false, lookTook <= lookLimit else { return false }
+        return volumeMounted == false || (apps?.isEmpty == true && !macOSSaysInUse)
     }
+
+    /// The most seconds from the start of the last look at the open files, the
+    /// mount and the saves to the request to macOS to end the service.
+    static let lookLimit = 2.0
+
+    /// Instead of the plain reason, when only saves keep the previous version.
+    static let savesHold = prefix + "upload its last saves. It cannot release the volume. The saves are safe on this Mac. If this does not end, restart the Mac."
 
     static let endingPrevious = "Update almost done. Ending the previous version's background service…"
 

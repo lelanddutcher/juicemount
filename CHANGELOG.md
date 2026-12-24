@@ -283,7 +283,8 @@
   helps (switch JuiceMount off and on in Login Items, or restart the Mac) and
   opens that page.
 - `scripts/uninstall.sh` also ends the background service. It now sees a volume
-  that is still mounted; it looked for an older name.
+  that is still mounted; it looked for an older name. It removes the empty mount
+  folder that JuiceMount kept in `/Volumes`.
 - While macOS checks a new app, the menu says so. Before, the app waited without
   a word.
 - After an error, Start works at once, and the menu names the button that helps.
@@ -300,8 +301,12 @@
 - **An update no longer waits for ever for the previous version.** That version's
   service can be unable to release its volume, because the new eject helper
   refuses it or somebody ejected the volume. The app now says so, and after a
-  minute it ends that service, only when no app has a file open and no upload
-  waits. The new version then clears up and brings the volume back.
+  minute it ends that service, only when no app has a file open, every save is on
+  the server and macOS does not say that the volume is in use. The new version
+  then clears up and brings the volume back.
+- An update of an app outside `/Applications`, or a second copy in another folder,
+  never cuts off the volume that is on. The old service first finishes its
+  uploads and waits for open files, as in `/Applications`.
 - After a Cancel in the password window the menu says what is missing and offers
   "Mount Now". Before, at `direct`, it stayed on "Starting up 5%".
 - Setup says "Not asked yet" for Local Network until the background service has
@@ -323,6 +328,13 @@
   for a password first) move to `~/JuiceMount files kept from <volume>/` before
   the next mount, and the app says so once. If a file cannot be moved, the app
   does not mount over it and names it.
+- **Two accounts on one Mac.** That folder belongs to the account that mounted
+  first. The app names that account to the other one, and with an administrator's
+  password macOS hands the folder over. It does so only while nothing is mounted
+  there and nothing but the hidden file is in it. `docs/mount-folder.md` has the
+  two commands that remove the folder.
+- When the volume goes away, the log says how long ago the Mac woke up and
+  whether macOS had announced the unmount.
 - **Going back to 0.5.2 or older:** click "Stop everything" first. Without that,
   the older app refuses the folder; `docs/mount-folder.md` has the two commands
   that help: `chmod 700 /Volumes/<name>` and

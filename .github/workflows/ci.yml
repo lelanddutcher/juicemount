@@ -367,6 +367,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/lifecycle-decision-probe" \
             app/JuiceMount/Tests/LifecycleDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/LifecycleDecisions.swift
           "$scratch/lifecycle-decision-probe"
+          swiftc -parse-as-library -o "$scratch/spool-status-decision-probe" \
+            app/JuiceMount/Tests/SpoolStatusDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SpoolStatus.swift
+          "$scratch/spool-status-decision-probe"
           swiftc -parse-as-library -o "$scratch/shutdown-outcome-probe" \
             app/JuiceMount/Tests/ShutdownOutcomeProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ShutdownOutcome.swift
           "$scratch/shutdown-outcome-probe"

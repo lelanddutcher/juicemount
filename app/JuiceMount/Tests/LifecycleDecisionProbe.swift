@@ -29,11 +29,14 @@ struct LifecycleDecisionProbe {
         check(QuitState(rawValue: 9) == nil, "a new raw value is not mistaken for a known one")
 
         // Hand-over: a clear answer moves on, a wait says why, the rest refuses.
-        func next(_ json: String?, exits: Int = 0) -> HandOverStep {
-            HandOverDecision.next(.decode(json), earlierExits: exits)
+        func next(_ json: String?, exits: Int = 0, own: Bool = true) -> HandOverStep {
+            HandOverDecision.next(.decode(json), earlierExits: exits, ownFileRegistered: own)
         }
         check(next(#"{"state":"leaving"}"#) == .waitForNewService, "leaving")
-        check(next(#"{"state":"leaving"}"#, exits: 1) == .registerAgain, "the other copy came back once")
+        check(next(#"{"state":"leaving"}"#, exits: 1) == .registerWhenSilent, "the other copy came back once")
+        check(next(#"{"state":"leaving"}"#, own: false) == .registerWhenSilent, "a service of the other agent file: the files change places")
+        check(next(#"{"state":"replace"}"#, own: false) == .registerAgain, "0.5.2 of the other agent file")
+        check(next(#"{"state":"waiting","waiting_for":"volume"}"#, own: false) == .checkVolume, "its volume and files are respected too")
         check(next(#"{"state":"replace"}"#) == .registerAgain, "idle service without the method")
         check(next(#"{"state":"waiting","waiting_for":"volume"}"#) == .checkVolume, "mounted volume")
         for (what, word) in [("uploads", "3 uploads"), ("files", "Close files"), ("cache", "restart the Mac"), ("busy", "start or a stop"), ("unmount", "tries again by itself"), ("check", "check of the volume"), ("later-reason", "finish")] {
@@ -71,14 +74,23 @@ struct LifecycleDecisionProbe {
             check(HandOverReply(state: "waiting", waitingFor: what).refusedRelease == refused, "\(what) is a refusal: \(refused)")
         }
         check(HandOverReply.decode(#"{"state":"waiting","waiting_for":"unmount","reason":"refused"}"#).reason == "refused", "the reason arrives")
-        for (seconds, uploads, apps, mounted, want) in [
-            (60, 0, [], true, true), (60, 0, nil, false, true), (600, 0, [], nil, true),
-            (59, 0, [], true, false), (nil, 0, [], true, false), (60, 1, [], true, false), (60, nil, [], false, false),
-            (60, 0, ["Premiere"], true, false), (60, 0, nil, true, false), (60, 0, nil, nil, false),
-        ] as [(Double?, Int?, [String]?, Bool?, Bool)] {
-            check(HandOverDecision.endsPrevious(refusedFor: seconds, uploads: uploads, openIn: apps, volumeMounted: mounted) == want,
-                  "end the previous service: \(String(describing: (seconds, uploads, apps, mounted)))")
+        for (what, reason, inUse) in [("files", "resource busy", true), ("files", nil, false), ("files", "", false), ("unmount", "refused", false)] as [(String, String?, Bool)] {
+            check(HandOverReply(state: "waiting", waitingFor: what, reason: reason).macOSSaysInUse == inUse, "macOS says in use: \(what) \(reason ?? "nil")")
         }
+        for (seconds, wait, apps, mounted, inUse, took, want) in [
+            (60, false, [], true, false, 0, true), (60, false, nil, false, false, 0, true), (600, false, [], nil, false, 2, true),
+            (59, false, [], true, false, 0, false), (nil, false, [], true, false, 0, false),
+            (60, true, [], true, false, 0, false), (60, true, nil, false, false, 0, false), (60, nil, [], false, false, 0, false),
+            (60, false, ["Premiere"], true, false, 0, false), (60, false, nil, true, false, 0, false), (60, false, nil, nil, false, 0, false),
+            // macOS knows of a user that the list of apps does not show.
+            (600, false, [], true, true, 0, false), (600, false, [], nil, true, 0, false), (60, false, [], false, true, 0, true),
+            // What was seen is too old.
+            (600, false, [], true, false, 2.1, false), (600, false, nil, false, false, 2.1, false),
+        ] as [(Double?, Bool?, [String]?, Bool?, Bool, Double, Bool)] {
+            check(HandOverDecision.endsPrevious(refusedFor: seconds, savesWait: wait, openIn: apps, volumeMounted: mounted, macOSSaysInUse: inUse, lookTook: took) == want,
+                  "end the previous service: \(String(describing: (seconds, wait, apps, mounted, inUse, took)))")
+        }
+        check(HandOverDecision.savesHold.contains("safe on this Mac") && HandOverDecision.savesHold.contains("restart the Mac"), "saves that hold it: \(HandOverDecision.savesHold)")
 
         // A Stop without a service and without a volume is over; anything else
         // that did not complete is not.

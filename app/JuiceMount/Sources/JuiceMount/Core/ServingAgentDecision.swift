@@ -87,6 +87,15 @@ enum ServingAgentDecision {
         probe == .unreachable && (agentStatus == .notRegistered || agentStatus == .notFound)
     }
 
+    /// macOS kills a running service when its agent file is unregistered, whoever
+    /// registered it. So neither file is unregistered while anything answers: the
+    /// hand-over runs, and the two files change places at its end. `handedOver`:
+    /// the previous service has released its volume, or it was proven that ending
+    /// it loses nothing (HandOverDecision.endsPrevious).
+    static func mayUnregister(probe: ServingServiceProbe, handedOver: Bool) -> Bool {
+        probe == .unreachable || handedOver
+    }
+
     /// Decision after a readiness poll ended. Self-heal (unregister + register)
     /// is allowed only for an enabled-but-dead registration, also one that this
     /// call made itself, and NEVER while anything answers control.sock: that
@@ -114,9 +123,15 @@ enum ServingAgentDecision {
     /// meant the first launch of every installed build refused to start and
     /// told the user to reinstall. Both states get exactly one registration
     /// attempt; only a status that survives that attempt is a failure.
-    static func step(for status: SMAppService.Status, attemptedRegister: Bool) -> ServingAgentStep {
+    ///
+    /// Not registered, but something answers: that service was registered with the
+    /// other file, by a copy in another folder or by an older version. It counts
+    /// as registered, so the hand-over decides about it.
+    static func step(for status: SMAppService.Status, attemptedRegister: Bool, probe: ServingServiceProbe) -> ServingAgentStep {
         switch status {
         case .enabled:
+            return .ready
+        case .notRegistered where probe != .unreachable, .notFound where probe != .unreachable:
             return .ready
         case .notRegistered, .notFound:
             if !attemptedRegister { return .register }

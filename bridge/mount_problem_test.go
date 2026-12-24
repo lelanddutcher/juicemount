@@ -101,6 +101,8 @@ func TestMountProblemNamesTheCause(t *testing.T) {
 		{fmt.Errorf("start: %w", occupied), mountProblemFiles, "cut.mov"},
 		{&nfscustody.PromptDeclinedError{Path: "/Volumes/X", Mode: "create"}, mountProblemPassword, "password"},
 		{fmt.Errorf("folder: %w", nfscustody.ErrNeedsAdministrator), mountProblemPassword, "password"},
+		{fmt.Errorf("%w: %w", nfscustody.ErrNeedsAdministrator, &nfscustody.ForeignFolderError{Path: "/Volumes/X", Owner: "anna"}), mountProblemPassword, "/Volumes/X belongs to the account anna"},
+		{&nfscustody.ForeignFolderError{Path: "/Volumes/X", Owner: "anna", Refused: true}, mountProblemOther, "belongs to the account anna"},
 		{errors.New("mount_nfs: busy"), mountProblemOther, "busy"},
 	} {
 		if p := mountProblemOf(tc.err); p.Kind != tc.kind || !strings.Contains(p.Text, tc.text) || !strings.HasPrefix(p.Text, "The volume is not mounted.") {
