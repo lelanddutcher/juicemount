@@ -248,13 +248,13 @@ func (d *Drainer) putBeside(rt drainRoute, at, name string, src *unix.Stat_t) (c
 		return "", errSentBusy
 	}
 	defer op.end()
-	there, err := d.lookNow(rt, name)
+	there, err := settleLook(d, rt, name)
 	if err != nil {
 		return "", errors.Join(err, errSentBusy) // the name is free now
 	}
 	d.noteOwn(at)
 	if over, _ := fileOfBase(base); over.Inode == 0 {
-		err = d.nsRename(rt, at, copied, wire.RenameFlagNoReplace)
+		err = settleRename(d, rt, at, copied, wire.RenameFlagNoReplace)
 	} else {
 		err = d.ns.renameOver(uint64(src.Ino), over, func() error { return d.nsRename(rt, at, copied, 0) }) //nolint:unconvert // int types differ on Darwin
 	}

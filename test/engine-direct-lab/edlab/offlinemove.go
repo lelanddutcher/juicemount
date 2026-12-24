@@ -151,7 +151,15 @@ func caseOfflineMove(l *lab, r *result) {
 	}
 
 	wrong, wrongNames, copies := 0, map[string]bool{}, 0
+	if l.peer {
+		_ = os.RemoveAll(peerDir)
+		must(os.MkdirAll(peerDir, 0o755), "the peer's folder")
+	}
+	peerSaves, peerLost := 0, []string{}
 	for turn := 1; turn <= rounds; turn++ {
+		if l.peer {
+			must(peerWrite(turn, "ask", peerAsk{Dir: l.dir, Most: 4, Also: []string{"scene.blend", "letter.rtf"}}), "ask the peer")
+		}
 		for name := range want { // this Mac has the bytes of the server's files
 			_, _ = readUncached(filepath.Join(dir, name))
 		}
@@ -214,6 +222,27 @@ func caseOfflineMove(l *lab, r *result) {
 
 		l.cut = true // the new server has the old cut
 		l.link(true)
+		if l.peer {
+			err := l.drained(l.drainLimit())
+			r.check("nothing waits after the link is back", err == nil, "%s", errText(err))
+			time.Sleep(2 * time.Second) // the peer's own caches
+			lost, saves := l.peerRound(turn, want)
+			peerSaves += saves
+			for _, what := range lost {
+				peerLost = append(peerLost, fmt.Sprintf("round %d: %s", turn, what))
+			}
+			// The next round has the same files in another folder. This Mac keeps showing its
+			// own bytes under a name whose save became a conflict copy.
+			l.dir = fmt.Sprintf("%s-%d", strings.TrimSuffix(l.dir, fmt.Sprintf("-%d", turn-1)), turn)
+			dir = filepath.Join(vol, l.dir)
+			must(os.MkdirAll(dir, 0o755), "the next folder")
+			for name := range want {
+				must(writeSynced(filepath.Join(dir, name), want[name]), "a file of the server")
+			}
+			must(l.drained(l.drainLimit()), "the upload for the next round")
+			time.Sleep(3 * time.Second)
+			continue
+		}
 		back := time.Now()
 		var state string
 		for {
@@ -247,6 +276,11 @@ func caseOfflineMove(l *lab, r *result) {
 	r.set("server_right_after_s", round(right.Seconds()))
 	r.set("rounds_wrong", fmt.Sprintf("%d of %d", wrong, rounds))
 	r.set("conflict_copies", copies)
+	if l.peer {
+		r.set("teammate_saves", peerSaves)
+		r.check("a teammate saved in between", peerSaves > 0, "%d", peerSaves)
+		r.check("nothing is lost, and no technical name is left", len(peerLost) == 0, "%d: %s", len(peerLost), strings.Join(peerLost[:min(6, len(peerLost))], "; "))
+	}
 	r.check("every save works", failed == 0, "%d of %d failed; %s", failed, saves, strings.Join(said[:min(4, len(said))], "; "))
 	r.check("each save after the first takes less than 0.5 s", slowest < 500*time.Millisecond, "%.2f s", slowest.Seconds())
 	r.check("the server is right within 60 s in every round", wrong == 0, "%d of %d wrong; slowest %.1f s; %s", wrong, rounds, right.Seconds(), strings.Join(said, "; "))

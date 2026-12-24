@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -486,4 +488,76 @@ func linkDiesDuringTheLook(t *testing.T, known bool) {
 	h.SetRedisClient(nil)
 	a.online()
 	a.endsAs(map[string][]byte{"y": moveOld})
+}
+
+// A teammate's version that nobody here has read, moved away while the link was there
+// and deleted without it, becomes a conflict copy. A stop in the middle, when it has its
+// name in between, does not make it a file that this Mac may delete.
+func TestUnreadVersionStaysAfterAStopInBetween(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		t.Run(map[bool]string{false: "the version of the conflict", true: "the teammate saved once more"}[again], func(t *testing.T) {
+			a := startStoppableApp(t, false)
+			a.unread("x", teamMine)
+			theirs := teamTheirs
+			if again {
+				theirs = newerTheirs
+				a.teammate("x", theirs)
+				if err := a.srv.Handler().settleName("x"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			steps := textEditSaves("x", moveSaves[0], false)
+			for _, step := range steps[:len(steps)-1] {
+				if !step.run(a) {
+					t.Fatal(step.what, a.c.log)
+				}
+			}
+			a.offline()
+			a.steps(steps[len(steps)-1])
+			var aside atomic.Bool
+			onSettle(t, func(after bool, call, name string) error {
+				if aside.Load() {
+					return syscall.EIO
+				}
+				aside.Store(after && call == "rename")
+				return nil
+			})
+			a.online()
+			untilTrue(t, "it has its name in between", func() bool { a.send(); return aside.Load() })
+			a.stopAndStart(theStop{})
+			settleHook.Store(nil)
+			untilTrue(t, "the changes end", func() bool { a.send(); return a.waiting() == 0 && a.spool.moves.n.Load() == 0 })
+			names, read := a.server()
+			if !slices.ContainsFunc(names, func(n string) bool { return bytes.Equal(read(n), theirs) && !isAside(n) }) {
+				t.Errorf("the teammate's version is gone: %q", names)
+			}
+			if c := a.spool.conflicts.unseen("x.sb-1a2b", nil); c != nil {
+				t.Errorf("a name that is free counts as unread: %+v", c)
+			}
+		})
+	}
+}
+
+// `mv x y` over y offline. When the server follows, y has its name in between, and a
+// teammate makes a new y. That one is unread here, and the old y is not: it goes away.
+func TestReplacedFileIsNotUnreadForTheNewOne(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.onServer("/y", moveBackup)
+	a.offline()
+	a.steps(stepMove("x", "y"))
+	n := 0
+	onSettle(t, func(after bool, call, name string) error {
+		if !after && call == "rename" {
+			if n++; n == 2 {
+				if err := os.WriteFile(filepath.Join(a.nas, "y"), teamTheirs, 0o644); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		return nil
+	})
+	a.online()
+	a.nothingWaits(20 * time.Second)
+	a.endsAs(map[string][]byte{"y": teamTheirs, "y (conflict)": moveOld})
 }
