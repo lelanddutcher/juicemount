@@ -79,6 +79,7 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `pins` | Set the cache to 250 MiB, pin 300 MiB, read 400 MiB of other data. Then kill and start the app, and do it again. | Reading the pinned files downloads nothing. |
 | `replace` | A teammate replaces a file. Open and read it at once. 100 files. | New bytes, 100 of 100. A retry that ends in new bytes is good. |
 | `rename` | Rename files in a folder eight levels deep, 5 runs. | `direct` takes at most 1.5 times the fuse time (the table compares the medians). |
+| `renamekinds` | The same folder, five kinds of rename, 5 runs of 4 each: a file to a free name (`plain`), over a file (`over`), a new file over a file as an app saves (`save`), into another folder (`into`), a folder (`folder`). Not in `all`: `./run.sh case renamekinds abroad`. | Every call succeeds, every save is on the server, every name is right on the teammate's mount. The numbers `s_<kind>` are the medians. With `-trace`: two renames of each kind, one by one, each printed with its start time, for a count of round trips. |
 | `spool` | Copy 1.5 GiB with a write buffer of 1 GiB. | No error, equal SHA-256. |
 | `freeze` | Stop the helper with SIGSTOP while reading, saving and listing. | No call takes longer than 90 s. No accepted save is lost. |
 | `linkdown` | Drop every packet for 60 s during the same work. | The same. |
@@ -127,6 +128,7 @@ Flags after the arm change a case, for example
 | `-hang-limit D` | The longest that one call may take. |
 | `-change WHAT` | `pinchange`: `replace` (the default), `add`, `rename` or `delete` one file, `storm` (small new files for 10 s), `folder` (rename the pinned folder), `none`, or `fresh` (no change, but the folder was filled a moment ago). |
 | `-rounds N` | `pinchange`: how many folders. `reopen`: how many pauses. |
+| `-trace` | `renamekinds`: one rename at a time, printed, with a pause of `-settle` after each. |
 | `-env NAME=VALUE` | One more variable for the server. |
 | `-break` | Plant the fault of `selfcheck`. |
 

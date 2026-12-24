@@ -50,9 +50,14 @@ func TestJMRenameBatchRoundTrips(t *testing.T) {
 	assertNoWatches(t, m)
 
 	// Replacing an existing file reads the victim's attribute after its WATCH:
-	// one more round trip.
+	// one more round trip. The victim keeps a second name: a file that loses
+	// its last one has its data deleted in the background, and those
+	// questions to Redis were counted with the rename's now and then.
 	var tino Ino
-	var tattr Attr
+	var tattr, linked Attr
+	if st := m.doLink(ctx, inos["victim"], RootInode, "victim-too", &linked); st != 0 {
+		t.Fatalf("link: %v", st)
+	}
 	wc.n.Store(0)
 	if st := m.doRename(ctx, RootInode, "old", RootInode, "victim", 0, &ino, &tino, &attr, &tattr); st != 0 {
 		t.Fatalf("replace: %v", st)

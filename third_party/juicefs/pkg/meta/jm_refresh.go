@@ -26,6 +26,12 @@ func (m *baseMeta) JMRefreshOpenFile(ctx Context, inode Ino, attr *Attr) syscall
 		return syscall.EINVAL
 	}
 	inode = m.checkRoot(inode)
+	// The answers asked ahead for a rename (patch 0046) are from before the
+	// change that this refresh is about. The next LOOKUP would give the old
+	// size back to the kernel, which keeps it for --attr-cache.
+	if a, ok := m.en.(interface{ jmForgetAhead(Ino) func() }); ok {
+		defer a.jmForgetAhead(inode)()
+	}
 	m.of.InvalidateChunk(inode, invalidateAllChunks)
 	gen := m.of.chunkGen()
 	if err := m.en.doGetAttr(ctx, inode, attr); err != 0 {

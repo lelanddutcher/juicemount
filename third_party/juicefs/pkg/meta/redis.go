@@ -94,6 +94,8 @@ type redisMeta struct {
 	prefix     string
 	shaLookup  string // The SHA returned by Redis for the loaded `scriptLookup`
 	shaResolve string // The SHA returned by Redis for the loaded `scriptResolve`
+	// JuiceMount (patch 0046): answers asked ahead and rename guesses.
+	jmAhead jmAhead
 }
 
 var _ Meta = &redisMeta{}
@@ -848,6 +850,16 @@ func (m *redisMeta) handleLuaResult(op string, res interface{}, err error, retur
 		} else if strings.Contains(msg, "ENOTSUP") {
 			return syscall.ENOTSUP
 		} else {
+			// JuiceMount (patch 0046): only an answer of the server turns a
+			// script off. A link that failed says nothing about the script.
+			// Before, one timeout cost every later lookup a second round
+			// trip, until the next mount.
+			if !isReplyError(err) {
+				if op == "resolve" {
+					return errno(err) // the caller does not walk a dead link
+				}
+				return syscall.ENOTSUP // this lookup goes the plain way
+			}
 			logger.Warnf("unexpected error for %s: %s", op, msg)
 			switch op {
 			case "lookup":
@@ -884,6 +896,11 @@ func (m *redisMeta) doLookup(ctx Context, parent Ino, name string, inode *Ino, a
 	var foundType uint8
 	var encodedAttr []byte
 	var err error
+	if attr != nil && inode != nil { // JuiceMount (patch 0046): a name asked ahead
+		if st, ok := m.jmAheadLookup(parent, name, inode, attr); ok {
+			return st
+		}
+	}
 	entryKey := m.entryKey(parent)
 	if len(m.shaLookup) > 0 && attr != nil && !m.conf.CaseInsensi && m.prefix == "" {
 		var res interface{}
@@ -949,6 +966,9 @@ func (m *redisMeta) Resolve(ctx Context, parent Ino, path string, inode *Ino, at
 }
 
 func (m *redisMeta) doGetAttr(ctx Context, inode Ino, attr *Attr) syscall.Errno {
+	if m.jmAheadAttr(inode, attr) { // JuiceMount (patch 0046): a folder asked ahead
+		return 0
+	}
 	a, err := m.rdb.Get(ctx, m.inodeKey(inode)).Bytes()
 	if err == nil {
 		m.parseAttr(a, attr)
@@ -1814,12 +1834,26 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		// lock the parentDst
 		keys[0], keys[2] = keys[2], keys[0]
 	}
+	// JuiceMount (patch 0046): with a guess of the two inodes, every read below
+	// comes from one round trip (redis_jm_ahead.go). pre is nil without one,
+	// and from the first answer on that is not the guessed inode.
+	guess, guessed := m.jmTakeRenameGuess(parentSrc, nameSrc, parentDst, nameDst)
 	err := m.txn(ctx, func(tx *redis.Tx) error {
 		opened = false
 		dino, dtyp = 0, 0
 		tattr = Attr{}
 		newSpace, newInode = 0, 0
-		buf, err := tx.HGet(ctx, m.entryKey(parentSrc), nameSrc).Bytes()
+		var pre *jmRenamePre
+		var buf []byte
+		var err error
+		if guessed {
+			if pre, err = m.jmRenamePrefetch(ctx, tx, guess, parentSrc, nameSrc, parentDst, nameDst); err != nil {
+				return err
+			}
+			buf, err = pre.src.Bytes()
+		} else {
+			buf, err = tx.HGet(ctx, m.entryKey(parentSrc), nameSrc).Bytes()
+		}
 		if err == redis.Nil && m.conf.CaseInsensi {
 			if e := m.resolveCase(ctx, parentSrc, nameSrc); e != nil {
 				nameSrc = string(e.Name)
@@ -1831,6 +1865,9 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			return err
 		}
 		typ, ino := m.parseEntry(buf)
+		if pre != nil && ino != pre.g.src {
+			pre = nil // another file has the old name: the sequence below
+		}
 		// JuiceMount (patch 0023): the guard record, the destination entry
 		// and the attributes of both parents and the source depend only on
 		// ino, so they share one round trip. Each key is WATCHed before that
@@ -1846,20 +1883,24 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			guardKey = replaceguard.Key(uint64(ino))
 			watch = append(watch, guardKey)
 		}
-		if err := tx.Watch(ctx, watch...).Err(); err != nil {
-			return err
-		}
 		var gcmd, dcmd *redis.StringCmd
 		var acmd *redis.SliceCmd
-		if _, err := tx.Pipelined(ctx, func(p redis.Pipeliner) error {
-			if guardKey != "" {
-				gcmd = p.Get(ctx, guardKey)
+		if pre != nil {
+			gcmd, dcmd, acmd = pre.guard, pre.dst, pre.attrs
+		} else {
+			if err := tx.Watch(ctx, watch...).Err(); err != nil {
+				return err
 			}
-			dcmd = p.HGet(ctx, m.entryKey(parentDst), nameDst)
-			acmd = p.MGet(ctx, m.inodeKey(parentSrc), m.inodeKey(parentDst), m.inodeKey(ino))
-			return nil
-		}); err != nil && !isReplyError(err) {
-			return err
+			if _, err := tx.Pipelined(ctx, func(p redis.Pipeliner) error {
+				if guardKey != "" {
+					gcmd = p.Get(ctx, guardKey)
+				}
+				dcmd = p.HGet(ctx, m.entryKey(parentDst), nameDst)
+				acmd = p.MGet(ctx, m.inodeKey(parentSrc), m.inodeKey(parentDst), m.inodeKey(ino))
+				return nil
+			}); err != nil && !isReplyError(err) {
+				return err
+			}
 		}
 		var protected *replaceguard.Record
 		if guardKey != "" {
@@ -1925,7 +1966,10 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				}
 			}
 		}
-		if len(keys) > 0 {
+		// preDst: the guess named this destination, so its keys are WATCHed
+		// and read already.
+		preDst := pre != nil && dino > 0 && dino == pre.g.dst && (dtyp != TypeDirectory || pre.g.dstDir)
+		if len(keys) > 0 && !preDst {
 			if err := tx.Watch(ctx, keys...).Err(); err != nil {
 				return err
 			}
@@ -1949,7 +1993,13 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		if err != nil {
 			return err
 		}
-		if dino > 0 {
+		if len(rs) < 3 || (preDst && len(rs) < 4) {
+			return syscall.EIO
+		}
+		if !preDst {
+			rs = rs[:3] // a guessed destination that is not the one there
+		}
+		if dino > 0 && !preDst {
 			// Read only after the WATCH above; a replaced destination costs
 			// this one extra round trip.
 			v, err := tx.Get(ctx, m.inodeKey(dino)).Result()
@@ -2028,7 +2078,12 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				}
 			} else {
 				if dtyp == TypeDirectory {
-					cnt, err := tx.HLen(ctx, m.entryKey(dino)).Result()
+					var cnt int64
+					if preDst && pre.dlen != nil {
+						cnt, err = pre.dlen.Result()
+					} else {
+						cnt, err = tx.HLen(ctx, m.entryKey(dino)).Result()
+					}
 					if err != nil {
 						return err
 					}

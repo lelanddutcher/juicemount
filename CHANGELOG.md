@@ -4,6 +4,30 @@
 
 ### App
 
+- A rename far from the NAS no longer stands still. On a link with 200 ms, a
+  rename in a folder eight levels deep took 5 s, and 7 s with the engine
+  without macFUSE. The app and the kernel asked the server 16 to 23 questions,
+  one after the other; after 2 s the app answered "try later", and the Mac
+  came back seconds later. They now ask 3 questions. In the lab a rename on
+  that link takes 0.7 s, with macFUSE and without it: a file, a file over
+  another file, a file into another folder, a folder. At home nothing is
+  slower. The server still decides every rename, the look before an upload
+  writes over a file is as before, and a Mac that is offline behaves as
+  before. Measured on Linux; the time through macFUSE on a real Mac is still
+  to be measured. `JM_ASK_AHEAD=0` gives the old way through macFUSE.
+  When a teammate changes a file during such a rename, this Mac shows the new
+  size at once and does not go back to the old one. Bundled JuiceFS patch
+  0046, `-jm32`.
+- Still slow on such a link: a rename while the same Mac uploads several
+  saves into the same folder. Changes in one folder go to the server one at a
+  time, so the rename waits behind the upload steps and can take 7 s. In the
+  lab this was 7 of 100 renames with macFUSE and 4 of 100 without it; before,
+  47 and 100 of 100.
+- After one question that failed on a bad link, JuiceFS asked the server twice
+  for every file name until the next start. It now goes back to one question.
+- JuiceFS no longer asks the server for every folder above a file before a
+  rename, a new file or a delete when no folder on the volume has a quota.
+
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole

@@ -8,6 +8,7 @@
 //	edlab fixture                      write the shared files (once per lab)
 //	edlab case -name rewrite -arm direct -profile lan [-long] [-break]
 //	edlab hold -arm direct [-seconds 60] start and mount the server, then wait
+//	edlab mv FROM TO                   one rename, with the time it took
 //	edlab summary RESULTS.jsonl        the table
 //
 // A case prints one JSON line. Exit status 0: the case passed; 1: it failed.
@@ -58,6 +59,7 @@ type options struct {
 	arm, profile string
 	run          int
 	long, broken bool
+	trace        bool // renamekinds: print each rename and wait -settle after it
 	seconds      int
 	hangLimit    time.Duration
 	spoolGB      int
@@ -85,6 +87,8 @@ var cases = map[string]caseFunc{
 	"linkdown": caseLinkDown,
 	"restart":  caseRestart,
 
+	"renamekinds": caseRenameKinds,
+
 	"pinchange": casePinChange,
 	"folders":   caseFolders,
 	"reopen":    caseReopen,
@@ -103,6 +107,8 @@ func main() {
 		}
 	case "hold":
 		hold(os.Args[2:])
+	case "mv":
+		mv(os.Args[2:])
 	case "case":
 		os.Exit(runCase(os.Args[2:]))
 	case "summary":
@@ -124,6 +130,10 @@ func hold(args []string) {
 	fs.StringVar(&o.arm, "arm", "direct", "JM_ENGINE: fuse or direct")
 	fs.StringVar(&o.profile, "profile", "lan", "the link profile run.sh applied")
 	seconds := fs.Int("seconds", 60, "how long to serve")
+	fs.Func("env", "NAME=VALUE for the server (repeatable)", func(v string) error {
+		o.env = append(o.env, v)
+		return nil
+	})
 	_ = fs.Parse(args)
 	l := newLab(o, "hold")
 	l.cleanSlate()
@@ -142,6 +152,7 @@ func runCase(args []string) int {
 	fs.IntVar(&o.run, "run", 1, "run number, kept in the result")
 	fs.BoolVar(&o.long, "long", false, "the long version (kill: 10 minutes and 20 GB; rename: 100 per run)")
 	fs.BoolVar(&o.broken, "break", false, "plant a fault this case must catch")
+	fs.BoolVar(&o.trace, "trace", false, "renamekinds: print each rename, and wait -settle after it")
 	fs.IntVar(&o.seconds, "seconds", 0, "length of a timed case (0 = its default)")
 	fs.DurationVar(&o.hangLimit, "hang-limit", retryWindow, "the longest one call may take")
 	fs.IntVar(&o.spoolGB, "spool-gb", 1, "spool: the write buffer; with 3 the file fits, and the case must pass")
