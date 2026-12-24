@@ -246,6 +246,11 @@ func TestFUSEConfigIgnoresJMCacheDir(t *testing.T) {
 		t.Fatalf("FUSEConfig.FreeSpaceRatio = %q, want 0.01", fc.FreeSpaceRatio)
 	}
 
+	cfg.DBPath = "/data/metadata.db"
+	if got := buildFUSEConfig(cfg, "/usr/local/bin/juicefs", "127.0.0.1:6379").ServerGone; got != "/data/server-gone" {
+		t.Fatalf("the mount looks for %q when the server is gone", got)
+	}
+
 	cfg.FUSECacheDir = "/var/jfscache"
 	fc = buildFUSEConfig(cfg, "/usr/local/bin/juicefs", "127.0.0.1:6379")
 	if fc.CacheDir != "/var/jfscache" {

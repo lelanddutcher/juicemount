@@ -56,6 +56,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/internal/liveness"
 )
 
 const (
@@ -173,6 +174,8 @@ type Reachability struct {
 
 	callbacksMu sync.Mutex
 	callbacks   []ReachabilityCallback
+	gone        *goneFile     // server_gone.go
+	goneLook    time.Duration // how long it asks again; tests shorten it
 
 	triggerCh chan struct{}
 	// transitionCh keeps state notifications ordered without letting a slow
@@ -308,6 +311,7 @@ func NewReachability(target string, opts ...ReachabilityOption) *Reachability {
 		failsToOffline:   2,
 		passesToOnline:   1,
 		confirmDelay:     defaultConfirmDelay,
+		goneLook:         goneLook,
 		reachable:        true, // presumed reachable until proven otherwise
 		livenessOverride: true, // drain-liveness false-flap suppression (kill: JM_REACH_DRAIN_LIVENESS=0)
 		dialer:           &net.Dialer{},
@@ -426,6 +430,9 @@ func (r *Reachability) Start() {
 	if !r.running.CompareAndSwap(false, true) {
 		return
 	}
+	if r.gone != nil && !r.Reachable() {
+		r.gone.lost() // a start without a link; the mount can be of an earlier start
+	}
 	go r.dispatchTransitions()
 	go r.loop()
 }
@@ -434,6 +441,9 @@ func (r *Reachability) Start() {
 func (r *Reachability) Stop() {
 	r.stopOnce.Do(func() {
 		close(r.stopCh)
+		if r.gone != nil {
+			r.gone.back()
+		}
 	})
 }
 
@@ -598,24 +608,49 @@ func (r *Reachability) probeAndUpdate() {
 func (r *Reachability) probe() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), r.effectiveDialTimeout())
 	defer cancel()
+	sent := liveness.Now()
+	rtt, ping, ok := r.ask(ctx)
+	if !ok {
+		liveness.Unanswered(sent)
+		return false
+	}
+	liveness.NoDoubt()
+	// Two numbers come out of one probe. The adaptive dial timeout gets the
+	// whole probe (handshake + PING), because that is what its deadline has
+	// to cover. The link estimator gets the PING exchange alone: one round
+	// trip, which is what an established metadata connection pays per call
+	// and what netprofile's thresholds (the high-latency flag at 40/20 ms,
+	// the RTT bootstrap classes) and every other RTT sample it takes (the
+	// mount's and the boot's TCP dials) measure. Feeding it the whole probe
+	// counted two round trips: a direct 12 ms tunnel read 25-31 ms, sat above
+	// the 20 ms release of the high-latency flag for good, and a single
+	// jitter spike to 40 ms latched the flag for the whole session (real
+	// remote run, 2026-11-26).
+	// JM_NET_PROBE_RTT=full feeds the estimator the whole probe again, as
+	// before (rollback without a rebuild).
+	r.observeRTT(rtt)
+	if r.rttObserver != nil {
+		if os.Getenv("JM_NET_PROBE_RTT") == "full" {
+			ping = rtt
+		}
+		r.rttObserver(ping)
+	}
+	return true
+}
+
+// ask sends the server one question. It changes nothing in r, so more than one can
+// be on its way. rtt is the time of all of it, ping that of the question alone.
+func (r *Reachability) ask(ctx context.Context) (rtt, ping time.Duration, ok bool) {
 	if r.remoteProbe != nil {
 		rtt, err := r.remoteProbe(ctx)
-		if err != nil || ctx.Err() != nil || rtt <= 0 {
-			return false
-		}
-		r.observeRTT(rtt)
-		if r.rttObserver != nil {
-			r.rttObserver(rtt)
-		}
-		return true
+		return rtt, rtt, err == nil && ctx.Err() == nil && rtt > 0
 	}
 	start := time.Now()
 	conn, err := r.dialer.DialContext(ctx, "tcp", r.target)
 	if err != nil {
-		return false
+		return 0, 0, false
 	}
 	defer conn.Close()
-	rtt := time.Since(start)
 
 	// A COMPLETED TCP HANDSHAKE IS NOT PROOF THE BACKEND IS THERE.
 	//
@@ -654,41 +689,18 @@ func (r *Reachability) probe() bool {
 	}
 	pingStart := time.Now()
 	if _, err := conn.Write([]byte("PING\r\n")); err != nil {
-		return false
+		return 0, 0, false
 	}
 	var buf [1]byte
 	if _, err := io.ReadFull(conn, buf[:]); err != nil {
-		return false
+		return 0, 0, false
 	}
 	switch buf[0] {
 	case '+', '-', ':', '$', '*': // any RESP type == a real server answered
 	default:
-		return false
+		return 0, 0, false
 	}
-
-	// Two numbers come out of one probe. The adaptive dial timeout gets the
-	// whole probe (handshake + PING), because that is what its deadline has
-	// to cover. The link estimator gets the PING exchange alone: one round
-	// trip, which is what an established metadata connection pays per call
-	// and what netprofile's thresholds (the high-latency flag at 40/20 ms,
-	// the RTT bootstrap classes) and every other RTT sample it takes (the
-	// mount's and the boot's TCP dials) measure. Feeding it the whole probe
-	// counted two round trips: a direct 12 ms tunnel read 25-31 ms, sat above
-	// the 20 ms release of the high-latency flag for good, and a single
-	// jitter spike to 40 ms latched the flag for the whole session (real
-	// remote run, 2026-11-26).
-	// JM_NET_PROBE_RTT=full feeds the estimator the whole probe again, as
-	// before (rollback without a rebuild).
-	rtt = time.Since(start)
-	r.observeRTT(rtt)
-	if r.rttObserver != nil {
-		if os.Getenv("JM_NET_PROBE_RTT") == "full" {
-			r.rttObserver(rtt)
-		} else {
-			r.rttObserver(time.Since(pingStart))
-		}
-	}
-	return true
+	return time.Since(start), time.Since(pingStart), true
 }
 
 // drainLivenessSuppresses reports whether a probe FAILURE should be ignored

@@ -229,6 +229,7 @@ func buildFUSEConfig(cfg Config, juiceFSBin, routeAddr string) health.FUSEConfig
 		FreeSpaceRatio:  cfg.FreeSpaceRatio,
 		FUSEMetricsAddr: cfg.FUSEMetricsAddr,
 		RouteTarget:     routeAddr,
+		ServerGone:      health.ServerGonePath(cfg.DBPath),
 		ObjectKey:       health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
 	}
 }
@@ -497,7 +498,7 @@ func DirectHelperConfig(volume func() health.FUSEConfig, socketBase, logPath str
 	v := volume()
 	metaURL, metaPassword := health.SplitMetaPassword(v.RedisURL)
 	return enginehost.Config{
-		Bin: v.JuiceFSBin, Args: []string{"jm-engine", metaURL}, Env: health.EngineHelperEnvironment(),
+		Bin: v.JuiceFSBin, Args: []string{"jm-engine", metaURL}, Env: health.DirectHelperEnvironment(v.ServerGone),
 		MetaPassword: metaPassword,
 		ObjectKey:    enginehost.ObjectKey{AccessKey: v.ObjectKey.AccessKey, SecretKey: v.ObjectKey.SecretKey},
 		SocketBase:   socketBase, LogPath: logPath, Allow: allow,
@@ -684,6 +685,7 @@ func (r *Runtime) buildNetworkMonitors(routeAddr string) {
 			}),
 			health.WithLivenessHook(liveness.ReachabilityHook()),
 		)
+		r.reach.EndCallsWhenGone(health.ServerGonePath(r.cfg.DBPath)) // before the first OnChange
 		r.cacheNet.reach = r.reach
 		if sup := r.directSup; sup != nil {
 			r.directReach.Store(r.reach)

@@ -175,3 +175,49 @@ func TestRedisHookMarksOnlyOnReply(t *testing.T) {
 		t.Fatalf("pipeline reply did not mark liveness (Since=%v)", got)
 	}
 }
+
+func TestInDoubt(t *testing.T) {
+	clock := time.Hour
+	was := monoNow
+	monoNow = func() time.Duration { return clock }
+	t.Cleanup(func() { monoNow = was; Reset() })
+	Reset()
+	if InDoubt() {
+		t.Error("in doubt before the first question")
+	}
+	Mark()
+	clock += time.Second
+	asked := Now()
+	clock += time.Second // the time of the question is over
+	Unanswered(asked)
+	if !InDoubt() {
+		t.Error("a question had no answer")
+	}
+	clock += 5 * time.Second
+	Unanswered(clock - time.Second)
+	clock = asked + maxDoubt - time.Second
+	if !InDoubt() {
+		t.Error("the doubt ended by itself")
+	}
+	clock += time.Second
+	if InDoubt() {
+		t.Error("it began with the first question and has to end")
+	}
+	Mark()
+	clock += time.Minute
+	Unanswered(clock)
+	if !InDoubt() {
+		t.Error("a new question had no answer")
+	}
+	clock += time.Second
+	Mark()
+	if InDoubt() {
+		t.Error("the server answered somebody else")
+	}
+	clock += time.Second
+	Unanswered(clock)
+	NoDoubt()
+	if InDoubt() {
+		t.Error("the next question was answered")
+	}
+}

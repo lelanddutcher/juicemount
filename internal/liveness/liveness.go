@@ -73,6 +73,37 @@ func Since() time.Duration {
 	return d
 }
 
+// doubt holds monoNow()+1 of when the oldest question was sent that has no answer yet,
+// zero when the last one had.
+var doubt atomic.Int64
+
+// maxDoubt ends a doubt that nobody settles. The monitor says "offline" within a few
+// seconds of the first question, and calls that wait for the server then end.
+const maxDoubt = 15 * time.Second
+
+// Now is the clock for Unanswered.
+func Now() time.Duration { return monoNow() }
+
+// Unanswered records that a question to the server, sent at the moment sent, had no
+// answer in its time. NoDoubt ends the doubt, and so does any reply of Redis that
+// came after the question was sent.
+func Unanswered(sent time.Duration) {
+	if old := doubt.Load(); old == 0 || lastProof.Load() > old {
+		doubt.Store(int64(sent) + 1)
+	}
+}
+
+// NoDoubt records that a question was answered.
+func NoDoubt() { doubt.Store(0) }
+
+// InDoubt reports that the server has not answered the last question, and that nobody
+// has said yet that it is gone, or that it has only just been said. An answer "try
+// later" costs the client 4 s and more, so a request waits for the decision instead.
+func InDoubt() bool {
+	d := doubt.Load()
+	return d != 0 && lastProof.Load() <= d && monoNow()-time.Duration(d-1) < maxDoubt
+}
+
 // ReachabilityHook returns Since for health.WithLivenessHook, or nil when the
 // operator has turned Redis-reply proof off with JM_REACH_REDIS_LIVENESS=0
 // (health.WithLivenessHook ignores nil). The drain-liveness override is
@@ -85,7 +116,7 @@ func ReachabilityHook() func() time.Duration {
 }
 
 // Reset clears the recorded proof. Tests only.
-func Reset() { lastProof.Store(0) }
+func Reset() { lastProof.Store(0); doubt.Store(0) }
 
 // markIfPrompt marks liveness when err is a reply and the command took no
 // longer than MaxProofLatency.
