@@ -8,6 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"golang.org/x/sys/unix"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -208,5 +212,108 @@ func TestAccessLearnsTheRights(t *testing.T) {
 		if time.Now().After(end) {
 			t.Fatalf("the file still has %v", jfs.handler.store.LookupByPath("clip.mov").Mode)
 		}
+	}
+}
+
+// A save that has begun to write into a file goes on with it when a teammate makes
+// the file read-only meanwhile. A copy beside it would leave half a file there.
+func TestFileInHandIsNotJudgedAgain(t *testing.T) {
+	skipRoot(t)
+	original, mine := patternedPayload(64<<10, 1), patternedPayload(96<<10, 2)
+	jfs, spool, d, root, _ := startStaleVolume(t)
+	real := ownerInRedis
+	t.Cleanup(func() { ownerInRedis = real })
+	ownerInRedis = func(*Drainer, string, uint64) (uint32, error) { return uint32(os.Geteuid()) + 1, nil }
+	dest := filepath.Join(root, "clip.mov")
+	putListed(t, jfs, dest, "clip.mov", original)
+	var st unix.Stat_t
+	if err := unix.Lstat(dest, &st); err != nil {
+		t.Fatal(err)
+	}
+	e := writeSpoolEntry(t, spool, "clip.mov", mine)
+	if ok, err := spool.Meta().MarkDraining(e.ID()); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := spool.Meta().ClaimDrainBaseOver(e.ID(), uint64(st.Ino), st.Mtim.Nano(), st.Ctim.Nano(), st.Size); err != nil { //nolint:unconvert // int types differ on Darwin
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dest, mine[:40<<10], 0o644); err != nil { // the upload was cut here
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dest, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := jfs.handler.store.UpdateMode("clip.mov", 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := spool.Meta().DeferReady(e.ID(), time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	drainAllForTest(t, d)
+	wantFiles(t, dest, mine)
+	if got := rightsOf(t, dest); got != 0o444 {
+		t.Errorf("the rights are %v", got)
+	}
+}
+
+// The engine without a mount tells the real owner itself. Redis is not asked.
+func TestDirectEngineTellsTheOwner(t *testing.T) {
+	f := newPubDirectFixture(t, noFUSERoot)
+	f.h.redisClient.Store(&metadata.RedisClient{})
+	real := ownerInRedis
+	t.Cleanup(func() { f.h.redisClient.Store(nil); ownerInRedis = real })
+	ownerInRedis = func(*Drainer, string, uint64) (uint32, error) {
+		t.Error("Redis was asked for the owner")
+		return 0, errServerSilent
+	}
+	me := uint32(os.Geteuid())
+	for name, owner := range map[string]uint32{"mine.mov": me, "theirs.mov": me + 1} {
+		f.cl.mu.Lock()
+		f.cl.add(60, name, wire.Attr{Type: 1, Mode: 0o444, Uid: owner, Nlink: 1, Size: 1})
+		f.cl.mu.Unlock()
+		if theirs, err := f.drainer.madeBySomebodyElse(f.drainer.nsRoute(), "w/"+name); err != nil || theirs != (owner != me) {
+			t.Errorf("%s made by somebody else: %v, %v", name, theirs, err)
+		}
+	}
+}
+
+// Without a link, and for a file that only this Mac has, there is nothing to ask.
+// The question comes the next time.
+func TestNoQuestionForRightsWhileOffline(t *testing.T) {
+	jfs, _, _, root, _ := startStaleVolume(t)
+	dest := filepath.Join(root, "clip.mov")
+	putListed(t, jfs, dest, "clip.mov", []byte("theirs"))
+	if err := os.Chmod(dest, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	store := jfs.handler.store
+	learns := func(within time.Duration) bool {
+		jfs.AccessAsked("/clip.mov")
+		for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if store.LookupByPath("clip.mov").Mode == 0o444 {
+				return true
+			}
+		}
+		return false
+	}
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(false) })
+	if learns(200 * time.Millisecond) {
+		t.Error("the volume was asked while offline")
+	}
+	pin.SetOffline(false)
+	here := *store.LookupByPath("clip.mov")
+	here.LocalOnly, here.Version = true, metadata.MirrorToken{}
+	if err := store.Insert(&here); err != nil {
+		t.Fatal(err)
+	}
+	if learns(200 * time.Millisecond) {
+		t.Error("the volume was asked for a file that only this Mac has")
+	}
+	if err := store.ClearLocalOnly("clip.mov"); err != nil {
+		t.Fatal(err)
+	}
+	if !learns(5 * time.Second) {
+		t.Error("the question did not come the next time")
 	}
 }

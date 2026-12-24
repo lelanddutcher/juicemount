@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // attrWithRights is a file's or folder's attributes as juicefs stores them.
@@ -221,4 +223,115 @@ func TestCutOfTheFeedForgetsTheQuestions(t *testing.T) {
 		_, done := l.rc.rights.asked[4242]
 		return !done
 	})
+}
+
+// Rights belong to one file. A row that shows another file by now, or that is of
+// another kind, does not get them and does not hand its own on.
+func TestRightsStayWithTheirFile(t *testing.T) {
+	store, err := Open(t.TempDir() + "/meta.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	rc := &RedisClient{store: store}
+	at := time.Unix(1700000000, 0)
+
+	// A listing that was read ahead of the database: its rows have no version.
+	store.InsertToCache(MakeEntry("shot.mov", false, 5, at, 21))
+	seen := sawRights(nil, store.LookupByPath("shot.mov").snapshot(), []byte(attrWithRights(1, 0o444, 5)))
+	store.InsertToCache(MakeEntry("shot.mov", false, 5, at, 22))
+	rc.takeRights(seen)
+	if e := store.LookupByPath("shot.mov"); e.Inode != 22 || e.Mode != 0o644 {
+		t.Errorf("the next file at the name is %d with %v", e.Inode, e.Mode)
+	}
+
+	row := func(name string, ino uint64, mode fs.FileMode) {
+		t.Helper()
+		e := MakeEntry(name, false, 5, at, ino)
+		e.Mode = mode
+		if err := store.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event := func(ino uint64, name string) fs.FileMode {
+		rc.applyEvent(MetadataEvent{Op: "update", Path: name, Size: 7, Mtime: at.Unix() + 100, Inode: ino})
+		return store.LookupByPath(name).Mode
+	}
+	row("clip.mov", 31, 0o444)
+	if got := event(31, "clip.mov"); got != 0o444 {
+		t.Errorf("the same file has %v after an event", got)
+	}
+	if got := event(32, "clip.mov"); got != 0o644 {
+		t.Errorf("a file that replaced a read-only one has %v", got)
+	}
+	row("link", 41, 0o777|fs.ModeSymlink)
+	if got := event(41, "link"); got != 0o644 { // from a version that does not say what is a link
+		t.Errorf("a thing of another kind handed on its rights: %v", got)
+	}
+}
+
+// New rights are a change of the row: clients get the new attributes, and an answer
+// from before does not overwrite what comes later.
+func TestNewRightsAreAChangeOfTheRow(t *testing.T) {
+	store, err := Open(t.TempDir() + "/meta.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	rc := &RedisClient{store: store}
+	if err := store.Insert(MakeEntry("clip.mov", false, 5, time.Unix(1700000000, 0), 11)); err != nil {
+		t.Fatal(err)
+	}
+	before := store.LookupByPath("clip.mov").snapshot()
+	store.LookupByPath("clip.mov").CacheGetAttr([]byte("644"))
+	saw := func(perm uint16) []seenRights { return sawRights(nil, before, []byte(attrWithRights(1, perm, 5))) }
+	rc.takeRights(saw(0o444))
+	now := store.LookupByPath("clip.mov")
+	if now.Mode != 0o444 || now.CachedGetAttr() != nil {
+		t.Errorf("mode %v, clients are told %q", now.Mode, now.CachedGetAttr())
+	}
+	if token, err := store.CaptureMirror("clip.mov"); err != nil || token == before.Version {
+		t.Errorf("the row still has the version %+v, %v", token, err)
+	}
+	rc.takeRights(saw(0o600)) // of the same time as the first one
+	if got := store.LookupByPath("clip.mov").Mode; got != 0o444 {
+		t.Errorf("an older answer made it %v", got)
+	}
+}
+
+// Redis did not answer: a client's question is asked again the next time, and the
+// rights of a folder are read again by the feed.
+func TestRightsAreAskedAgainAfterAFailure(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	store := l.rc.store
+	dead := &RedisClient{store: store, stopCh: make(chan struct{})}
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, DialTimeout: 100 * time.Millisecond})
+	defer client.Close()
+	dead.rdb.Store(client)
+	dead.AskRights(11)
+	dead.attrRetryWG.Wait()
+	dead.rights.mu.Lock()
+	if _, asked := dead.rights.asked[11]; asked {
+		t.Error("a question without an answer counts as asked")
+	}
+	dead.rights.mu.Unlock()
+	generation, _, _ := dead.backendAdmission()
+	if retry, _, err := dead.reconcileFileAttrsOwned([]uint64{10}, generation); err != nil || len(retry) != 1 || retry[0] != 10 {
+		t.Errorf("folders to read again: %v, %v", retry, err)
+	}
+}
+
+// The full SCAN finds another file at the name of a read-only one.
+func TestScanGivesNoRightsOfTheFormerFile(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	l.rc.takeRights(sawRights(nil, l.rc.store.LookupByPath("media/a.mov").snapshot(), []byte(attrWithRights(1, 0o444, 0))))
+	l.tree.put(10, "a.mov", feedChild{inode: 77, size: 4321, mtime: 1700000999}) // no event
+	if err := l.rc.syncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if e := l.rc.store.LookupByPath("media/a.mov"); e == nil || e.Inode != 77 || e.Mode != 0o644 {
+		t.Errorf("after the SCAN the file is %+v", e)
+	}
 }
