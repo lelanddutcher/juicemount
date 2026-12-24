@@ -4,7 +4,6 @@
 
 ### App
 
-<<<<<<< HEAD
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the
@@ -256,10 +255,7 @@
 - An application that still writes to a file which this Mac has replaced or
   deleted gets an error at once, also without a connection. It could wait for a
   minute, or without an end when the server did not answer.
-- Quit works at once while the Mac is offline. With macFUSE, "Quit" and "Quit
-=======
 - Quit no longer waits for a server that is away. With macFUSE, "Quit" and "Quit
->>>>>>> origin/fix/quit-while-offline
   Anyway" were refused for about 30 seconds, and only a third try ended the
   app, because JuiceFS tried to say goodbye to a server that was not there. It
   now gets 3 seconds. On a very busy Mac no try ended the app: the app waited
