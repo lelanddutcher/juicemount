@@ -13,7 +13,7 @@
 #   run.sh down                   remove every container, network and volume
 #
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
-# restart, and by themselves pinchange, folders and reopen (README.md says what each checks).
+# restart, and by themselves pinchange, folders, reopen and offlinesave (README.md says what each checks).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
 # run's logs.
 #

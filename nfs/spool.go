@@ -2418,7 +2418,7 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 	}
 	resolve := func(newRowPath string, old metadata.SpoolBase, oldEpoch uint64) (metadata.SpoolBase, uint64) {
 		exact := newRowPath == newPath
-		if exact && known != nil && old.Kind == metadata.SpoolBaseClaimed && pin.IsOffline() {
+		if exact && known != nil && known.offline && old.Kind == metadata.SpoolBaseClaimed {
 			// Its upload began and the link is gone. The claim is of a file under the
 			// old name; it says nothing about the one that has the new name.
 			old = metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}

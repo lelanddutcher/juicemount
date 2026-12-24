@@ -148,6 +148,13 @@ func (s *spy) requests() []wire.Request {
 	return append([]wire.Request(nil), s.reqs...)
 }
 
+var writeOps = func() (names []string) {
+	for _, op := range jmengine.WriteOps {
+		names = append(names, op.String())
+	}
+	return names
+}()
+
 func startSpy(t *testing.T, handle func(wire.Request) wire.Reply) (*Client, *spy) {
 	t.Helper()
 	sock := filepath.Join(shortTestSocketBase(t), "s")
@@ -167,7 +174,7 @@ func startSpy(t *testing.T, handle func(wire.Request) wire.Reply) (*Client, *spy
 				if _, err := wire.ReadRequest(c); err != nil {
 					return
 				}
-				hello, _ := json.Marshal(wire.HelloReply{ProtoMajor: wire.ProtoMajor, ProtoMinor: wire.ProtoMinor, Epoch: 1})
+				hello, _ := json.Marshal(wire.HelloReply{ProtoMajor: wire.ProtoMajor, ProtoMinor: wire.ProtoMinor, Epoch: 1, Ops: writeOps})
 				if wire.WriteReply(c, wire.Reply{Body: hello}) != nil {
 					return
 				}
@@ -1317,5 +1324,55 @@ func TestClientWriteReplyValidation(t *testing.T) {
 	replyCount = 0
 	if _, err := cl.Write(ctx, 1, 0, []byte("abc")); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("Write(written == 0) = %v, want io.ErrShortWrite", err)
+	}
+}
+
+// A delete or rename waits past its deadline for the helper's answer: it says that
+// the call is over. Without an answer the helper can still be at work on it.
+func TestClientChangePastItsDeadline(t *testing.T) {
+	was := answerWait
+	answerWait = 600 * time.Millisecond
+	defer func() { answerWait = was }()
+	for _, tc := range []struct {
+		name   string
+		after  time.Duration
+		status syscall.Errno
+		ended  bool
+	}{
+		{"it ends a little later", 300 * time.Millisecond, syscall.ETIMEDOUT, true},
+		{"the helper's timer is first", 0, syscall.ETIMEDOUT, true},
+		{"it does not end", 5 * time.Second, syscall.ETIMEDOUT, false},
+	} {
+		cl, _ := startSpy(t, func(wire.Request) wire.Reply {
+			time.Sleep(tc.after)
+			return wire.Reply{Status: uint32(tc.status)}
+		})
+		for what, call := range map[string]func(context.Context) error{
+			"rename": func(ctx context.Context) error { return cl.Rename(ctx, 1, "a", 1, "b", 0) },
+			"unlink": func(ctx context.Context) error { return cl.Unlink(ctx, 1, "a") },
+			"rmdir":  func(ctx context.Context) error { return cl.Rmdir(ctx, 1, "a") },
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			start := time.Now()
+			err := call(ctx)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrCallEnded) != tc.ended || time.Since(start) > 3*time.Second {
+				t.Errorf("%s, %s: %v after %v", tc.name, what, err, time.Since(start))
+			}
+		}
+	}
+	// Late, but done.
+	cl, _ := startSpy(t, func(wire.Request) wire.Reply { time.Sleep(300 * time.Millisecond); return wire.Reply{} })
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := cl.Rename(ctx, 1, "a", 1, "b", 0); err != nil {
+		t.Errorf("a rename that is done late: %v", err)
+	}
+	// A cancel does not wait.
+	ctx, cancel = context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	start := time.Now()
+	if err := cl.Rename(ctx, 1, "a", 1, "b", 0); !errors.Is(err, context.Canceled) || time.Since(start) > 250*time.Millisecond {
+		t.Errorf("a cancelled rename: %v after %v", err, time.Since(start))
 	}
 }

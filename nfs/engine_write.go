@@ -15,6 +15,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"golang.org/x/sys/unix"
 )
 
@@ -634,6 +635,9 @@ func ctxEnd(ctx context.Context) error {
 func writeErr(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, enginehost.ErrCallEnded) {
+		return err // ctx's end too
 	}
 	if cerr := ctxEnd(ctx); cerr != nil {
 		return cerr

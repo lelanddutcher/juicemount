@@ -16,6 +16,11 @@
   with "Device not configured" and changes nothing. It waited for a minute or
   more before. Deleting a file that an app still has open shows no error, and
   the file stays: macOS does not tell the server that it means a delete.
+- Offline, `cp` over a file that is on the server no longer hangs. macOS first
+  reads the Finder data of that file (`._X`), and the app waited for the server
+  although it had the data in memory. A file that is not on this Mac now says
+  "Device not configured" at once, where some reads said "try later" until the
+  link was back.
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole

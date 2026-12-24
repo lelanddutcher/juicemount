@@ -34,6 +34,9 @@ type offlineApp struct {
 	calls atomic.Int64 // changes of names that went to the mount without a link
 	hang  time.Duration
 	cl    *cutClient // the engine without a mount, or nil
+	// late, when set, is what the engine without a mount says to a rename at the
+	// deadline of the call.
+	late error
 }
 
 // cutClient is the helper of the engine without a mount, behind the same link.
@@ -43,7 +46,7 @@ type cutClient struct {
 }
 
 func (c *cutClient) dead(change bool) bool {
-	if !c.a.cut.Load() {
+	if !c.a.cut.Load() || c.a.late != nil {
 		return false
 	}
 	if change {
@@ -58,6 +61,13 @@ func (c *cutClient) Lookup(ctx context.Context, parent uint64, name string) (wir
 		return wire.Attr{}, syscall.EIO
 	}
 	return c.pubDoorClient.Lookup(ctx, parent, name)
+}
+
+func (c *cutClient) Open(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error) {
+	if c.dead(false) {
+		return 0, wire.Attr{}, syscall.EIO
+	}
+	return c.pubDoorClient.Open(ctx, ino, flags)
 }
 
 func (c *cutClient) GetAttr(ino uint64, d time.Duration) (wire.Attr, error) {
@@ -75,6 +85,11 @@ func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) erro
 }
 
 func (c *cutClient) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
+	if c.a.cut.Load() && c.a.late != nil {
+		c.a.calls.Add(1)
+		<-ctx.Done()
+		return c.a.late
+	}
 	if c.dead(true) {
 		return syscall.EIO
 	}
@@ -112,7 +127,14 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 		a.cl.children[1] = map[string]uint64{} // an empty volume
 	}
 	a.run()
-	ren, rem, lst := mountRename, mountRemove, kernelLstat
+	ren, rem, opn, lst := mountRename, mountRemove, mountOpen, kernelLstat
+	mountOpen = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+		if a.cut.Load() {
+			time.Sleep(a.hang)
+			return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EIO}
+		}
+		return opn(name, flag, perm)
+	}
 	kernelLstat = func(name string, st *unix.Stat_t) error {
 		if a.cut.Load() {
 			time.Sleep(a.hang)
@@ -136,7 +158,7 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 		a.link(true)
 		pin.SetOffline(was)
 		a.stop()
-		mountRename, mountRemove, kernelLstat = ren, rem, lst
+		mountRename, mountRemove, mountOpen, kernelLstat = ren, rem, opn, lst
 	})
 	return a
 }
@@ -318,11 +340,28 @@ func offlineSaves(t *testing.T, start func(t *testing.T) *offlineApp) {
 	rename := func(from, to string) step {
 		return step{"rename " + from + " " + to, func(a *offlineApp) bool { return a.c.rename("/"+from, "/"+to) }}
 	}
+	// macOS reads the "._" file of a file before it cuts the file for `cp new x`, and
+	// then writes the tag into the "._" file that is there.
+	copyOver := func(name string, body, tag []byte) step {
+		return step{"cp over " + name, func(a *offlineApp) bool {
+			_, got, err := a.c.read("/._" + name)
+			if err != nil || !bytes.Equal(got, tag) {
+				a.t.Errorf("the tag of %s: %d bytes, %v", name, len(got), err)
+				return false
+			}
+			_, fh := a.c.lookup("/" + name)
+			_, side := a.c.lookup("/._" + name)
+			return a.c.cut(fh) && a.c.write(fh, body) == stOK && a.c.write(side, tag[:200]) == stOK
+		}}
+	}
 	for name, tc := range map[string]struct {
 		server map[string][]byte
 		steps  []step
 		want   map[string][]byte
 	}{
+		"cp over a file with a tag": {map[string][]byte{"x": old, "._x": tag},
+			[]step{copyOver("x", first, tag)},
+			map[string][]byte{"x": first, "._x": tag}},
 		"plain": {map[string][]byte{"x": old},
 			[]step{save("x.tmp", first), rename("x.tmp", "x")},
 			map[string][]byte{"x": first}},
@@ -523,7 +562,7 @@ func TestSaveByRenameBeforeTheAppIsOffline(t *testing.T) {
 		t.Helper()
 		calls, start := a.calls.Load(), time.Now()
 		a.c.log, a.c.end = nil, start.Add(10*time.Second)
-		if ok, took := run(), time.Since(start); !ok || took > 6*time.Second || a.calls.Load() != calls {
+		if ok, took := run(), time.Since(start); !ok || took > 9*time.Second || a.calls.Load() != calls {
 			t.Fatalf("%s: ok %v after %v, %d calls to the dead mount\n%s", what, ok, took, a.calls.Load()-calls, strings.Join(a.c.log, "\n"))
 		}
 	}
@@ -536,6 +575,65 @@ func TestSaveByRenameBeforeTheAppIsOffline(t *testing.T) {
 	a.shows("offline", map[string][]byte{"x": second})
 	a.online()
 	a.ends(map[string][]byte{"x": second})
+}
+
+// The upload of a save has begun, so the volume is asked, and the link dies during
+// that call. The save is on this Mac only: the delete or rename is done.
+func TestLinkDiesDuringAChangeOfALocalSave(t *testing.T) {
+	old, mine := patternedPayload(5000, 1), patternedPayload(4000, 3)
+	a := startOfflineApp(t)
+	a.onServer("/x", old)
+	if !a.c.save("/x.tmp", mine) || !a.c.save("/._x.tmp", mine) {
+		t.Fatal(a.c.log)
+	}
+	if _, err := a.store.DB().Exec(`UPDATE spool_entries SET last_error='an upload began' WHERE nfs_path LIKE '%.tmp'`); err != nil {
+		t.Fatal(err)
+	}
+	for what, change := range map[string]func() uint32{
+		"remove": func() uint32 { return a.c.remove("/._x.tmp") },
+		"rename": func() uint32 { return a.c.renameStatus("/x.tmp", "/x") },
+	} {
+		pin.SetOffline(false)
+		a.link(false)
+		calls := a.calls.Load()
+		time.AfterFunc(300*time.Millisecond, func() { pin.SetOffline(true) })
+		a.c.end = time.Now().Add(10 * time.Second)
+		if st := change(); st != stOK || a.calls.Load() != calls+1 {
+			t.Errorf("%s: %d after %d calls\n%s", what, st, a.calls.Load()-calls, strings.Join(a.c.log, "\n"))
+		}
+		if held := a.held(); len(held) > 0 {
+			t.Errorf("%s: names are held: %q", what, held)
+		}
+	}
+	a.c.end = time.Time{}
+	a.shows("offline", map[string][]byte{"x": mine})
+	a.online()
+	a.ends(map[string][]byte{"x": mine})
+}
+
+// The app starts without a link: what it knows of the server's file is in its
+// database only.
+func TestOfflineSaveAfterAStartWithoutALink(t *testing.T) {
+	old, mine := patternedPayload(5000, 1), patternedPayload(4000, 3)
+	for i, start := range []func(*testing.T) *offlineApp{startOfflineApp, startOfflineDirectApp, startOfflineApp} {
+		a := start(t)
+		a.onServer("/x", old)
+		row := *a.store.LookupByPath("x") // the server's events bring the number of its file
+		row.Inode, row.LocalOnly = a.srv.Handler().fileOf(row.Inode), false
+		if i == 2 { // the app's own note of a change has whole seconds
+			row.Mtime, row.MtimeNsecKnown = row.Mtime.Truncate(time.Second), false
+		}
+		if err := a.store.Insert(&row); err != nil {
+			t.Fatal(err)
+		}
+		a.offline()
+		a.restart()
+		a.quick("save", func() bool {
+			return a.c.save("/x.tmp", mine) && a.c.rename("/x", "/.nfs.2005111e.4617") && a.c.rename("/x.tmp", "/x")
+		})
+		a.online()
+		a.ends(map[string][]byte{"x": mine})
+	}
 }
 
 // The link dies while macOS gives the open file its hidden name. That call waits
@@ -629,5 +727,250 @@ func TestOfflineRenameOfAnUploadWithoutAnEnd(t *testing.T) {
 	}
 	if copies, _ := filepath.Glob(filepath.Join(u.root, "*conflict*")); len(copies) != 0 {
 		t.Errorf("conflict copies: %q", copies)
+	}
+}
+
+// A READ of a file that this Mac does not have is refused. "Try later" holds the
+// program until the link is back: macOS reads "._x" before a `cp` over x.
+func TestOfflineReadOfAFileThatIsNotHere(t *testing.T) {
+	t.Setenv("JM_FUSE_OP_TIMEOUT_MS", "200")
+	for engine, start := range map[string]func(*testing.T) *offlineApp{"mount": startOfflineApp, "without a mount": startOfflineDirectApp} {
+		a := start(t)
+		body := patternedPayload(4096, 2)
+		a.onServer("/x", body)
+		a.onServer("/._x", body)
+		a.srv.Handler().sidecar.invalidate("._x")
+		a.offline()
+		for _, name := range []string{"/x", "/._x"} {
+			a.quick("read "+name, func() bool {
+				_, got, err := a.c.read(name)
+				if len(got) > 0 || err == nil || err.Error() != fmt.Sprintf("READ %d", stNxio) {
+					t.Errorf("%s: %s gives %d bytes, %v", engine, name, len(got), err)
+				}
+				return true
+			})
+		}
+		f := &cachedFile{name: "x", handler: a.srv.Handler(), reads: a.srv.Handler().reads, fusePath: filepath.Join(a.nas, "x")}
+		if _, err := f.AuthoritativeSize(); !pin.IsOfflineNotAvailable(err) { // what a wide READ asks for first
+			t.Errorf("%s: the size: %v", engine, err)
+		}
+		a.online()
+		for _, name := range []string{"/x", "/._x"} { // the calls that wait for the link end first
+			untilTrue(t, engine+": back online, a read of "+name, func() bool {
+				_, got, err := a.c.read(name)
+				return err == nil && bytes.Equal(got, body)
+			})
+		}
+	}
+}
+
+// `cp new .x.tmp && mv .x.tmp x` over a file that is kept offline.
+func TestOfflineSaveOverAPinnedFile(t *testing.T) {
+	old, mine := patternedPayload(5000, 1), patternedPayload(4000, 3)
+	a := startOfflineApp(t)
+	tag := patternedPayload(4096, 2)
+	a.onServer("/x", old)
+	a.onServer("/._x", tag)
+	pins, err := pin.Open(filepath.Join(a.dir, "pins.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pins.Close()
+	const x = "/volume/x"
+	if err := errors.Join(pins.SetReadyValidator(func(pin.Entry) bool { return true }), pins.Pin(x, int64(len(old)), "/volume")); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := pins.Get(x)
+	_, err1 := pins.UpdateStatusForEntry(*e, pin.StatusPrefetching, 0, "")
+	_, err2 := pins.CompleteReady(*e, []byte("the blocks are here"))
+	e, _ = pins.Get(x)
+	ready, err3 := pins.AdmitReady(*e)
+	if err := errors.Join(err1, err2, err3); err != nil || !ready {
+		t.Fatal(ready, err)
+	}
+	a.srv.Handler().SetPinStore(pins, "/volume")
+	if !a.srv.Handler().isPinnedReady(x) {
+		t.Fatal("the file is not kept offline")
+	}
+	a.offline()
+	a.quick("read the tag", func() bool {
+		_, got, err := a.c.read("/._x")
+		return err == nil && bytes.Equal(got, tag)
+	})
+	a.quick("save", func() bool {
+		return a.c.save("/._.x.tmp", mine) && a.c.save("/.x.tmp", mine) && a.c.remove("/._.x.tmp") == stOK && a.c.rename("/.x.tmp", "/x")
+	})
+	a.holds(a.c, "offline", "/x", mine, false)
+	a.online()
+	a.ends(map[string][]byte{"x": mine, "._x": tag})
+}
+
+// The link goes away before the server has the folder of the save.
+func TestOfflineSaveInAFolderThatWaitsForTheServer(t *testing.T) {
+	a := startOfflineApp(t)
+	a.offline()
+	dir := metadata.MakeEntry("new", true, 0, time.Now(), 1<<20)
+	dir.LocalOnly = true
+	if err := errors.Join(a.spool.addPendingDir("new", dir.Inode), a.store.Insert(dir)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range uint64(2) {
+		body := patternedPayload(4000, byte(i))
+		a.quick("save", func() bool { return a.c.save("/new/x.tmp", body) && a.c.rename("/new/x.tmp", "/new/x") })
+		a.holds(a.c, "offline", "/new/x", body, false)
+	}
+}
+
+// The app's own database refuses a change for a moment. The names get free again
+// without the server, which has no part in it.
+func TestOfflineChangeThatTheDatabaseRefuses(t *testing.T) {
+	a := startOfflineApp(t)
+	mine := patternedPayload(4000, 3)
+	a.offline()
+	for _, name := range []string{"/a", "/b", "/x.tmp", "/x"} {
+		a.quick("save", func() bool { return a.c.save(name, mine) })
+	}
+	for what, change := range map[string]func() uint32{
+		"remove":      func() uint32 { return a.c.remove("/a") },
+		"rename":      func() uint32 { return a.c.renameStatus("/b", "/c") },
+		"rename over": func() uint32 { return a.c.renameStatus("/x.tmp", "/x") },
+	} {
+		for _, q := range []string{"DELETE", "UPDATE", "INSERT"} {
+			if _, err := a.store.DB().Exec("CREATE TRIGGER no" + q + " BEFORE " + q + " ON entries BEGIN SELECT RAISE(ABORT, 'not now'); END"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a.c.end = time.Now().Add(500 * time.Millisecond)
+		if st := change(); st == stOK {
+			t.Errorf("%s: done without the database", what)
+		}
+		for _, q := range []string{"DELETE", "UPDATE", "INSERT"} {
+			if _, err := a.store.DB().Exec("DROP TRIGGER no" + q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		untilTrue(t, what+": the names are free", func() bool { return len(a.held()) == 0 })
+	}
+	if calls := a.calls.Load(); calls != 0 {
+		t.Errorf("%d calls to the dead mount", calls)
+	}
+}
+
+// A call that only ran out of time can still take effect later. Its names stay held
+// until the server answers.
+func TestCallWithoutAnAnswerKeepsItsNames(t *testing.T) {
+	old, mine := patternedPayload(5000, 1), patternedPayload(4000, 3)
+	a := startOfflineApp(t)
+	a.onServer("/x", old)
+	if !a.c.save("/x.tmp", mine) {
+		t.Fatal(a.c.log)
+	}
+	if _, err := a.store.DB().Exec(`UPDATE spool_entries SET last_error='an upload began' WHERE nfs_path='x.tmp'`); err != nil {
+		t.Fatal(err)
+	}
+	ren := mountRename
+	asked := make(chan struct{})
+	mountRename = func(string, string) error {
+		pin.SetOffline(true)
+		close(asked)
+		return errFUSETimeout
+	}
+	a.link(false)
+	a.c.end = time.Now().Add(4 * time.Second)
+	if st := a.c.renameStatus("/x.tmp", "/x"); st == stOK {
+		t.Error("the rename is done, and the server did not answer")
+	}
+	<-asked
+	untilTrue(t, "both names are held", func() bool {
+		held := heldNames(a.srv.Handler())
+		return slices.Contains(held, "x") && slices.Contains(held, "x.tmp")
+	})
+	mountRename, a.c.end = ren, time.Time{}
+	a.online()
+	untilTrue(t, "the names are free", func() bool { return len(a.held()) == 0 })
+	if !a.c.rename("/x.tmp", "/x") {
+		t.Error(a.c.log)
+	}
+	a.ends(map[string][]byte{"x": mine})
+}
+
+// The engine without a mount ends its own calls at a deadline. When the helper says
+// that the call is over, the save goes on.
+func TestHiddenRenamePastItsDeadline(t *testing.T) {
+	was := retainedWriteTimeout
+	retainedWriteTimeout = func() time.Duration { return 1500 * time.Millisecond }
+	defer func() { retainedWriteTimeout = was }()
+	const hidden = "/.nfs.2005111e.4617"
+	old, mine := patternedPayload(5000, 1), patternedPayload(4000, 3)
+	for _, over := range []bool{true, false} {
+		a := startOfflineDirectApp(t)
+		a.onServer("/x", old)
+		if _, fh := a.c.lookup("/x"); fh == nil || !a.c.save("/x.tmp", mine) {
+			t.Fatal(a.c.log)
+		}
+		a.late = context.DeadlineExceeded
+		if over {
+			a.late = fmt.Errorf("%w: %w", enginehost.ErrCallEnded, context.DeadlineExceeded)
+		}
+		a.link(false)
+		time.AfterFunc(300*time.Millisecond, func() { pin.SetOffline(true) })
+		a.c.end = time.Now().Add(5 * time.Second)
+		if st := a.c.renameStatus("/x", hidden); (st == stNoEnt) != over {
+			t.Errorf("the call is over: %v; the hidden rename: %d", over, st)
+		}
+		a.c.end = time.Time{}
+		if held := heldNames(a.srv.Handler()); (len(held) == 0) != over {
+			t.Errorf("the call is over: %v; held: %q", over, held)
+		}
+		if over {
+			a.quick("rename", func() bool { return a.c.rename("/x.tmp", "/x") })
+		}
+		a.late = nil
+		a.online()
+		untilTrue(t, "the names are free", func() bool { return len(heldNames(a.srv.Handler())) == 0 })
+		if !over && !a.c.rename("/x.tmp", "/x") {
+			t.Error(a.c.log)
+		}
+		a.ends(map[string][]byte{"x": mine})
+	}
+}
+
+// A symbolic link that was made offline is only here.
+func TestOfflineDeleteOfALinkThatIsOnlyHere(t *testing.T) {
+	a := startOfflineApp(t)
+	a.offline()
+	jfs := &juiceFS{handler: a.srv.Handler()}
+	a.quick("make and delete", func() bool { return jfs.Symlink("target", "ln") == nil && a.c.remove("/ln") == stOK })
+	if st, _ := a.c.lookup("/ln"); st != stNoEnt {
+		t.Errorf("LOOKUP: %d", st)
+	}
+	a.online()
+	time.Sleep(300 * time.Millisecond)
+	a.ends(nil)
+}
+
+// A save from another project takes the name of a file that has a waiting save. It
+// gets that save's lease epoch with that save's base: both were seen together.
+func TestOfflineSaveKeepsTheEpochOfTheWaitingSave(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", patternedPayload(5000, 1))
+	a.offline()
+	if err := errors.Join((&juiceFS{handler: a.srv.Handler()}).MkdirAll("A", 0o755), (&juiceFS{handler: a.srv.Handler()}).MkdirAll("A/one", 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	a.quick("save", func() bool { return a.c.save("/A/one/x.tmp", patternedPayload(4000, 3)) })
+	if projectOf("A/one/x.tmp") == projectOf("x") {
+		t.Fatal("the same project")
+	}
+	base := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: 9, MtimeNs: 5, Len: 5000}
+	if _, _, err := a.spool.migrateForRename("A/one/x.tmp", "x", &knownFile{base: base, epoch: 3, waits: true, offline: true}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := a.spool.Meta().LookupByPath("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, epoch, err := a.spool.Meta().DrainBase(row.ID); err != nil || got != base || epoch != 3 {
+		t.Fatalf("base %+v, epoch %d, %v", got, epoch, err)
 	}
 }

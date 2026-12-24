@@ -27,6 +27,8 @@ import (
 //	  on the volume                  the one that this Mac shows (knownBase)
 //	a file on the volume, offline    refused at once, before anything changes
 //	the same, to a ".nfs." name      "no such file" (see hiddenName)
+//
+// A READ follows the same rule (openFileExpected): from this Mac, or refused.
 
 // localSave is what the row of a waiting save says about the volume.
 type localSave struct {
@@ -59,8 +61,22 @@ func (h *JuiceMountHandler) localSave(name string) localSave {
 // row says "absent" until an upload records, before it sends anything, what it is
 // about to put there. An upload can fail to record that. Online the volume is
 // therefore asked as soon as one has begun.
-func (s localSave) onlyHere() bool {
-	return s.waits && s.base.Kind == metadata.SpoolBaseAbsent && (s.neverSent || pin.IsOffline())
+func (s localSave) onlyHere(offline bool) bool {
+	return s.waits && s.base.Kind == metadata.SpoolBaseAbsent && (s.neverSent || offline)
+}
+
+// doneAlone reports that a change of the volume failed because the link went away,
+// and that the volume has no part in it: the save is on this Mac only.
+func (s localSave) doneAlone(err error) bool {
+	return s.onlyHere(true) && !os.IsNotExist(err) && endedOffline(err)
+}
+
+// endedOffline reports that a call to the volume failed and the link is gone. A call
+// that only ran out of time does not count: it can still take effect later, on
+// whatever has the name then. Its names stay held.
+func endedOffline(err error) bool {
+	ended := !errors.Is(err, errFUSETimeout) || errors.Is(err, errCallEnded)
+	return err != nil && ended && pin.IsOffline()
 }
 
 // canMoveOffline reports whether the save can take a new name without the volume.
@@ -100,7 +116,7 @@ func (h *JuiceMountHandler) refuseOffline(what, name string) error {
 // removeOffline decides about a REMOVE or RMDIR without a link: local when this
 // Mac can do it alone, or the refusal.
 func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bool, err error) {
-	if save.onlyHere() {
+	if save.onlyHere(true) {
 		return true, nil
 	}
 	spool := h.spool.Load()
@@ -145,18 +161,22 @@ func (h *JuiceMountHandler) keepOpenFile(name, hidden string) error {
 // failed and that there is no link now. The save that wants the name can go on: if
 // the volume did the rename after all, the name is free there, and macOS deletes the
 // hidden file when the program closes it.
-func hiddenRenameFailed(newpath string) bool { return pin.IsOffline() && hiddenName(newpath) }
+func hiddenRenameFailed(newpath string, err error) bool {
+	return hiddenName(newpath) && endedOffline(err)
+}
 
 // knownFile is the file that a save takes the name of, as this Mac knows it.
 type knownFile struct {
 	base  metadata.SpoolBase
 	epoch uint64
 	waits bool // base and epoch are of the save that waits there
+	// offline: the rename is done without the volume.
+	offline bool
 }
 
-func (h *JuiceMountHandler) knownFile(name string, e *metadata.Entry) *knownFile {
+func (h *JuiceMountHandler) knownFile(name string, e *metadata.Entry, offline bool) *knownFile {
 	save := h.localSave(name)
-	return &knownFile{base: h.knownBase(e, save), epoch: save.epoch, waits: save.waits}
+	return &knownFile{base: h.knownBase(e, save), epoch: save.epoch, waits: save.waits, offline: offline}
 }
 
 // knownBase is the base of a save that takes the name of row e, from what this Mac
@@ -202,6 +222,16 @@ func rowMtimeNs(e *metadata.Entry) int64 {
 func sinceHeard(st *unix.Stat_t, mtimeNs, heardNs int64) bool {
 	near := mtimeNs%1e9 == 0 && time.Duration(st.Mtim.Nano()-mtimeNs).Abs() <= 2*time.Second
 	return st.Ctim.Nano() <= heardNs && (near || st.Mtim.Nano() == mtimeNs)
+}
+
+// heldSidecar reports that this Mac has the whole current body of a "._" file in
+// memory, and its size. macOS reads that file before it saves over the file it
+// belongs to, so without a link it must not wait for the mount.
+func (h *JuiceMountHandler) heldSidecar(name string) (size int64, held bool) {
+	if _, held = h.sidecarServe(name, nil, 0); held {
+		_, size, held = h.sidecarCurrentMeta(name)
+	}
+	return size, held
 }
 
 // settleHere ends a rename of a save that exists on this Mac only, when the mirror

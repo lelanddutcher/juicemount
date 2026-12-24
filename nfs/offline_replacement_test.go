@@ -313,8 +313,8 @@ func assertOrdinaryOfflineSave(t *testing.T, x *boundCacheFixture, spool *SpoolS
 		base.MtimeNs != original.Mtime.UnixNano() || base.CtimeNs >= 0 {
 		t.Fatalf("the save does not know what it replaces: %+v %v", base, err)
 	}
-	if got := x.store.LookupByPath(target); got == nil || got.Size != int64(len(body)) {
-		t.Fatalf("mirror of the save: %+v", got)
+	if got, err := x.jfs.Lstat(target); err != nil || got.Size() != int64(len(body)) {
+		t.Fatalf("the size of the save: %+v %v", got, err)
 	}
 	if got, err := os.ReadFile(after.SpoolFile); err != nil || !bytes.Equal(got, body) {
 		t.Fatalf("the save's bytes changed: %v", err)
@@ -322,25 +322,63 @@ func assertOrdinaryOfflineSave(t *testing.T, x *boundCacheFixture, spool *SpoolS
 	assertOfflineOriginalBacking(t, filepath.Join(x.fuseRoot, target))
 }
 
-func TestOfflineSaveWithoutTheOriginalGraph(t *testing.T) {
-	x, spool, _ := newOfflineReplacementFixture(t, false)
-	const temp = "media/.clip-unmapped.tmp"
+// Without what an accepted image needs, the save waits as an ordinary upload.
+func TestOfflineSaveThatIsNoAcceptedImage(t *testing.T) {
+	const target = "media/clip.mov"
 	body := []byte("saved but original graph incomplete")
-	simulateNFSCreateThenWrite(t, x.jfs, temp, body, len(body))
-	before, err := spool.Meta().LookupByPath(temp)
-	if err != nil {
-		t.Fatal(err)
+	save := func(t *testing.T, x *boundCacheFixture, spool *SpoolStore) *metadata.SpoolRow {
+		t.Helper()
+		const temp = "media/.clip-unmapped.tmp"
+		simulateNFSCreateThenWrite(t, x.jfs, temp, body, len(body))
+		row, err := spool.Meta().LookupByPath(temp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := x.jfs.Rename(temp, target); err != nil {
+			t.Fatalf("a save by rename: %v", err)
+		}
+		return row
 	}
-	original := x.store.LookupByPath("media/clip.mov")
-	x.session.SetOnline(false)
-	pin.SetOffline(true)
-	if err := x.rdb.Del(context.Background(), boundChunkKey(1)).Err(); err != nil {
-		t.Fatal(err)
+	noGraph := func(t *testing.T, x *boundCacheFixture) {
+		if err := x.rdb.Del(context.Background(), boundChunkKey(1)).Err(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := x.jfs.Rename(temp, "media/clip.mov"); err != nil {
-		t.Fatalf("a save over a file that was not read here: %v", err)
+	for name, tc := range map[string]struct {
+		graph bool
+		setup func(t *testing.T, x *boundCacheFixture, spool *SpoolStore)
+	}{
+		"the original was not read here": {false, func(t *testing.T, x *boundCacheFixture, _ *SpoolStore) { noGraph(t, x) }},
+		"nothing publishes accepted images": {true, func(t *testing.T, x *boundCacheFixture, spool *SpoolStore) {
+			d, err := NewDrainer(spool, DrainerConfig{FuseRoot: x.fuseRoot})
+			if err != nil {
+				t.Fatal(err)
+			}
+			x.jfs.handler.drainer.Store(d)
+		}},
+		"the volume is not known": {true, func(_ *testing.T, x *boundCacheFixture, _ *SpoolStore) { x.jfs.handler.cacheBinding.Store(nil) }},
+		"the original is uploaded and not listed yet": {true, func(t *testing.T, x *boundCacheFixture, _ *SpoolStore) {
+			e := *x.store.LookupByPath(target)
+			e.LocalOnly = true
+			if err := x.store.Insert(&e); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"an ordinary save waits there": {false, func(t *testing.T, x *boundCacheFixture, spool *SpoolStore) {
+			noGraph(t, x)
+			save(t, x, spool)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, spool, _ := newOfflineReplacementFixture(t, tc.graph)
+			original := *x.store.LookupByPath(target)
+			x.session.SetOnline(false)
+			pin.SetOffline(true)
+			tc.setup(t, x, spool)
+			before := save(t, x, spool)
+			assertOrdinaryOfflineSave(t, x, spool, &original, before, body)
+		})
 	}
-	assertOrdinaryOfflineSave(t, x, spool, original, before, body)
 }
 
 // A save of which the volume has a part already is never accepted as an image: the

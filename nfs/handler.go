@@ -789,7 +789,7 @@ func infoWithTimeout(src metrics.FUSESource, de os.DirEntry, gateWait, timeout t
 // consumption of this gate visible in /metrics. Do NOT change the gate here.
 func openFileWithTimeout(src metrics.FUSESource, p string, flag int, perm os.FileMode, timeout time.Duration) (f *os.File, err error, ok bool) {
 	return openWithTimeout(src, timeout, func() (*os.File, error) {
-		return os.OpenFile(p, flag, perm)
+		return mountOpen(p, flag, perm)
 	})
 }
 
@@ -4775,7 +4775,12 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 		pinAdmission, isPinned = jfs.handler.pinStore.Load().ReadyAdmission(canonical)
 	}
 
-	if !isWrite && pin.IsOffline() && hasPinStore && !isPinned {
+	offline := pin.IsOffline()
+	held := false
+	if !isWrite && offline {
+		_, held = jfs.handler.heldSidecar(filename)
+	}
+	if !isWrite && offline && hasPinStore && !isPinned && !held {
 		// C.2 fix (QA-12, 2026-05-17): before refusing the open,
 		// probe whether the SSD cache can serve the first block of
 		// this file. If it can, the file is "recently cached" and
@@ -4854,6 +4859,9 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 			f.sidecarProof = proof
 			return f, nil
 		}
+		if held {
+			return newCachedFile(nil), nil // ReadAt finds the body before it needs the mount
+		}
 		// Do not eagerly open JuiceFS/FUSE when the verified SSD reader is
 		// available. NFSv3 has no stateful OPEN operation: this OpenFile call is
 		// part of the READ RPC, and an eager FUSE open paid remote metadata before
@@ -4880,6 +4888,10 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 				}
 				e = row
 			}
+		}
+		if err != nil && offline && !isPinned && !os.IsNotExist(err) {
+			logOfflineRefusal("open", "the mount did not open it", filename)
+			return nil, pin.ErrOfflineNotAvailable // not "try later": that lasts until the link is back
 		}
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -5571,8 +5583,8 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if spool := jfs.handler.spool.Load(); spool != nil && (spool.ReadFaultUnder(oldpath) || spool.ReadFaultUnder(newpath)) {
 		return syscall.EIO // unresolved saved bytes require explicit recovery
 	}
-	save := jfs.handler.localSave(oldpath)
-	if pin.IsOffline() && oldpath != newpath {
+	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
+	if offline && oldpath != newpath {
 		if err := jfs.handler.renameOffline(oldpath, newpath, save); err != nil {
 			return err
 		}
@@ -5586,7 +5598,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		src := jfs.handler.store.LookupByPath(oldpath)
 		_, srcPending := spool.pendingDir(oldpath)
 		dest := jfs.handler.store.LookupByPath(newpath)
-		local := src != nil && src.LocalOnly && (dest == nil || (dest.Mode.IsRegular() && save.onlyHere())) &&
+		local := src != nil && src.LocalOnly && (dest == nil || (dest.Mode.IsRegular() && save.onlyHere(offline))) &&
 			(srcPending || (!src.IsDir && spool.HasPending(oldpath)))
 		if !local {
 			drainer := jfs.handler.drainer.Load()
@@ -5703,7 +5715,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	var source uint64 // see settleRename
 	var known *knownFile
 	if save.waits && destEntry != nil && destEntry.Mode.IsRegular() {
-		known = jfs.handler.knownFile(newpath, destEntry)
+		known = jfs.handler.knownFile(newpath, destEntry, offline)
 	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		// Cancel any active destination entry UNCONDITIONALLY (adversarial-
@@ -5795,7 +5807,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	// A save that was never sent takes the name of another file: the volume has
 	// nothing to rename, and the upload replaces that file.
-	here := save.onlyHere() || (pin.IsOffline() && save.waits)
+	here := save.onlyHere(offline) || (offline && save.waits)
 	if migrated > 0 && here && destEntry != nil && uploaded == nil {
 		skipFUSERename = true
 	}
@@ -5806,9 +5818,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if uploaded != nil && migrated > 0 {
 			uploaded.beforeMove(oldpath)
 		}
-		if err := move(oldpath, newpath); err != nil && !(migrated > 0 && os.IsNotExist(err)) {
+		err := move(oldpath, newpath)
+		if migrated > 0 && uploaded == nil && save.doneAlone(err) {
+			here, skipFUSERename, err = true, true, os.ErrNotExist // as when the volume says that it has no such file
+		}
+		if err != nil && !(migrated > 0 && os.IsNotExist(err)) {
 			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0, &source)
-			if !landed && migrated == 0 && hiddenRenameFailed(newpath) {
+			if !landed && migrated == 0 && hiddenRenameFailed(newpath, err) {
 				op.mutated = false
 				return jfs.handler.keepOpenFile(oldpath, newpath)
 			}
@@ -6038,9 +6054,9 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	if err := jfs.removeKind(filename, rmdir); err != nil {
 		return err
 	}
-	save := jfs.handler.localSave(filename)
-	skipBackendRemove := save.onlyHere()
-	if pin.IsOffline() {
+	save, offline := jfs.handler.localSave(filename), pin.IsOffline()
+	skipBackendRemove := save.onlyHere(offline)
+	if offline {
 		var err error
 		if skipBackendRemove, err = jfs.handler.removeOffline(filename, save); err != nil {
 			return err
@@ -6095,7 +6111,9 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	op.checkpoint("remove", filename)
 	var removeErr error
 	if !skipBackendRemove {
-		removeErr = jfs.handler.fsRemove(filename)
+		if removeErr = jfs.handler.fsRemove(filename); save.doneAlone(removeErr) {
+			skipBackendRemove, removeErr = true, nil
+		}
 	}
 	if removeErr != nil && !os.IsNotExist(removeErr) {
 		jmlog.Warn("FUSE remove failed; preserving mirror entry",
@@ -7223,6 +7241,12 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 	if f.pinGeneration != "" {
 		return f.ownedPinSize()
 	}
+	offline := pin.IsOffline()
+	if offline {
+		if size, held := f.handler.heldSidecar(f.name); held {
+			return size, nil
+		}
+	}
 	f.sourceProofMu.Lock()
 	f.sourceProof = nil
 	f.sourceProofMu.Unlock()
@@ -7234,6 +7258,9 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 			return 0, err
 		}
 		return s.AuthoritativeSize()
+	}
+	if err != nil && offline && !f.pinned {
+		return 0, pin.ErrOfflineNotAvailable // as in openFileExpected
 	}
 	if err != nil {
 		return 0, err

@@ -952,7 +952,7 @@ func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	if e.IsDir {
 		return metadata.SpoolBase{}, epoch
 	}
-	weak := metadata.SpoolBase{Kind: metadata.SpoolBaseWeak, MtimeNs: rowMtimeNs(e), Len: e.Size}
+	weak := metadata.SpoolBase{Kind: metadata.SpoolBaseWeak, MtimeNs: e.Mtime.Unix() * 1e9, Len: e.Size}
 	if pin.IsOffline() {
 		return weak, epoch
 	}
