@@ -92,9 +92,10 @@ var cases = map[string]caseFunc{
 	"powerwrite": casePowerWrite,
 	"powercheck": casePowerCheck,
 
-	"pinchange": casePinChange,
-	"folders":   caseFolders,
-	"reopen":    caseReopen,
+	"pinchange":   casePinChange,
+	"folders":     caseFolders,
+	"reopen":      caseReopen,
+	"offlinesave": caseOfflineSave,
 }
 
 func main() {

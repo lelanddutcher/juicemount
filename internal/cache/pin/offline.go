@@ -288,6 +288,12 @@ var OfflineReadStallWindow = 90 * time.Second
 // online, and false once we've been continuously offline longer than
 // OfflineReadStallWindow (give up — don't beach-ball the copy forever).
 func WithinOfflineReadStallWindow() bool {
+	since := OfflineSince()
+	return !since.IsZero() && time.Since(since) < OfflineReadStallWindow
+}
+
+// OfflineSince is when the offline time that lasts now began, zero when online.
+func OfflineSince() time.Time {
 	autoOfflineMu.RLock()
 	auto := autoOfflineSince
 	user := userOfflineSince
@@ -295,14 +301,10 @@ func WithinOfflineReadStallWindow() bool {
 	// "Since" = the EARLIEST still-active engage = how long we've been
 	// continuously offline. An in-flight copy is caught at the transition, so
 	// measuring from the first engage is what bounds its stall correctly.
-	since := auto
-	if since.IsZero() || (!user.IsZero() && user.Before(since)) {
-		since = user
+	if auto.IsZero() || (!user.IsZero() && user.Before(auto)) {
+		return user
 	}
-	if since.IsZero() {
-		return false
-	}
-	return time.Since(since) < OfflineReadStallWindow
+	return auto
 }
 
 // ErrSpoolIncomplete signals an NFS read landed at/past the contiguous-written

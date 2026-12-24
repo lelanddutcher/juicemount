@@ -101,3 +101,5 @@ manager/farm rendered-compose deploy pattern):
 
 The client re-probes `CONFIG GET notify-keyspace-events` on every (re)connect,
 so a later NAS enablement is picked up without restarting the Mac app.
+A client also does this when its feed was cut, for example by a restart of Redis
+that lost the setting. (Up to 0.5.x it did not notice such a cut.)

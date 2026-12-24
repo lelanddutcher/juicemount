@@ -827,13 +827,29 @@ func (s *Store) ownerOf(inode uint64) *Entry {
 	return nil
 }
 
-// takenNumber keeps an event from taking over a temporary inode that this client
-// uses for another name: a handle of that file would lead to the sender's, and a
-// write through it into the wrong file. Versions that count these numbers from 1
-// still send them. true: the event is done with, the folders are read instead.
-func (rc *RedisClient) takenNumber(evt *MetadataEvent) bool {
+// notByNumber handles an event that carries a temporary inode, one that only the
+// sender knows. true: the event is done with, the folders are read instead.
+//
+// For a file it mostly means that the sender's save is not uploaded yet: its
+// program renamed it. The server still has the former version, or nothing. A row
+// with the size of the save would promise bytes that nobody can read, and a READ
+// would find the former version by the name: an I/O error at its end, or, with
+// the same length, old bytes under the new date. The folder tells what is there,
+// and it is read again when the upload arrives.
+//
+// For a folder or a symlink it keeps the event from taking over a number that this
+// client uses for another name: a handle of that file would lead to the sender's,
+// and a write through it into the wrong file. Versions that count these numbers
+// from 1 still send them.
+func (rc *RedisClient) notByNumber(evt *MetadataEvent) bool {
 	if !syntheticInode(evt.Inode) {
 		return false
+	}
+	if !evt.IsDir && !evt.IsSymlink && rc.requeueFolderOf(evt.Path) {
+		if evt.OldPath != "" {
+			rc.requeueFolderOf(evt.OldPath)
+		}
+		return true
 	}
 	at, _ := rc.store.SyntheticHandlePath(evt.Inode)
 	if e := rc.store.LookupByInode(evt.Inode); e != nil {

@@ -22,6 +22,16 @@ import (
 // ErrClosed is returned by a client after Close.
 var ErrClosed = errors.New("engine client closed")
 
+// ErrCallEnded marks the timeout of a delete or rename that the helper answered:
+// the call is over and has no later effect. A timeout without this mark says
+// nothing: the helper can still be at work on the call.
+var ErrCallEnded = errors.New("engine call ended by its deadline")
+
+// answerWait is how long past its deadline a delete or rename waits for that
+// answer. The helper starts no new attempt after the deadline, and one attempt ends
+// with the 30 s read timeout of its Redis client.
+var answerWait = 35 * time.Second
+
 // StatusError is a non-zero reply status (an errno of this host).
 type StatusError struct {
 	Op     wire.Op
@@ -349,7 +359,8 @@ func (cl *Client) Close() {
 // (raw file bytes: no second buffer). ctx is the cancel: when it ends the
 // connection is closed, which cancels the blocked call in the helper at once
 // (design 2.9); a connection that was cut is never reused. A reply status is
-// returned as the bare syscall.Errno it carries; a full lane is EBUSY.
+// returned as the bare syscall.Errno it carries; a full lane is EBUSY. A delete or
+// rename waits a little longer for its answer (ErrCallEnded).
 func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, body, dst []byte, into bool) ([]byte, int, error) {
 	supported := cl.SupportsReads()
 	switch op {
@@ -381,7 +392,14 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 	if err != nil {
 		return nil, 0, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	cut := ctx
+	switch op {
+	case wire.OpUnlink, wire.OpRmdir, wire.OpRename:
+		var done context.CancelFunc
+		cut, done = pastDeadline(ctx, answerWait)
+		defer done()
+	}
+	stop := context.AfterFunc(cut, func() { _ = c.Close() })
 	var ms uint32
 	if dl, ok := ctx.Deadline(); ok {
 		ms = uint32(min(max(time.Until(dl)/time.Millisecond, 1), math.MaxUint32))
@@ -411,9 +429,30 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 		return nil, 0, err
 	}
 	if status != 0 {
+		// The helper's own timer can be a moment before ctx.
+		if cut != ctx && (syscall.Errno(status) == syscall.ETIMEDOUT || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+			return nil, 0, fmt.Errorf("%w: %w", ErrCallEnded, context.DeadlineExceeded)
+		}
 		return nil, 0, syscall.Errno(status)
 	}
 	return rbody, n, nil
+}
+
+// pastDeadline ends wait after ctx's deadline, or with ctx when that is cancelled.
+func pastDeadline(ctx context.Context, wait time.Duration) (context.Context, context.CancelFunc) {
+	out, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t := time.NewTimer(wait)
+			defer t.Stop()
+			select {
+			case <-t.C:
+			case <-out.Done():
+			}
+		}
+		cancel()
+	})
+	return out, func() { stop(); cancel() }
 }
 
 // Open opens one regular file (ClassRead) and returns the helper's handle,

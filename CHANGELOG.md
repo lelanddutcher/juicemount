@@ -4,6 +4,23 @@
 
 ### App
 
+- Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
+  to `X`. Offline, that save blocked the app until the link was back, or ended
+  with an I/O error or "Operation not permitted", because the app asked the
+  server to delete or rename files that were only on this Mac. Now such a save
+  ends at once, also with Finder tags, over a file that another app has open,
+  and several times in a row. When the link is back the server gets the last
+  save. If a teammate changed the file meanwhile, that change stays and the save
+  becomes a conflict copy beside it.
+- Offline, deleting or renaming a file that is on the server answers at once
+  with "Device not configured" and changes nothing. It waited for a minute or
+  more before. Deleting a file that an app still has open shows no error, and
+  the file stays: macOS does not tell the server that it means a delete.
+- Offline, `cp` over a file that is on the server no longer hangs. macOS first
+  reads the Finder data of that file (`._X`), and the app waited for the server
+  although it had the data in memory. A file that is not on this Mac now says
+  "Device not configured" at once, where some reads said "try later" until the
+  link was back.
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole
@@ -150,6 +167,25 @@
 - The size of a teammate's shorter version shows after about a second. Before,
   JuiceMount could show its own older, larger size for ten minutes, and a line
   added in that time damaged the file on the server.
+- On a Mac, a line can be added to a file at once after a teammate made it shorter.
+  When this Mac had saved the file a moment before, the volume's mount kept the
+  old length for minutes. The line was refused, and the application got an error
+  after 2.5 minutes. Bundled JuiceFS patch 0045, `-jm31`.
+- The same after a teammate saved the file as a new one, as most programs do. The
+  first line that this Mac then added gave an I/O error at once, because JuiceMount
+  still held the old file open.
+- Changing many bytes inside a file that is on the server no longer takes minutes.
+  macOS sends many writes of a file at once. JuiceMount took one and told the
+  others to come back later, and macOS then waited up to 30 s before each next
+  try. On a Mac with a fast network, 58 MB were not done after 2 minutes; now they
+  take 3 to 5 s. The writes wait in line and go one after another, and copies of
+  other files go on. Finder and `ls -l` show the file during such a save instead
+  of waiting for its end.
+- A teammate no longer gets an I/O error at the end of a file, or its old contents
+  under the new date, right after this Mac saved it. When a program renamed a save
+  that was not uploaded yet, JuiceMount told the other Macs its new size at once,
+  while the server still had the former version. The other Macs now ask the server
+  what is there.
 - A write through a file that is still open no longer lands in another file that
   took its name. The application gets "stale file handle" and nothing is written.
 - When macOS sends a rename again because the answer was late, the save is no
@@ -231,6 +267,24 @@
   that the new one had confirmed.
 - At `direct` the helper also starts when the cache is on a disk of 10 GiB or
   less, with a cache of at most 512 MiB.
+- **A teammate's change is no longer missed when the network blinks.** The app hears
+  about other people's changes through a feed from the server. When that connection broke
+  for a moment (a change of network, a sleeping Mac, a restarted router or server), the app
+  did not notice, and what a teammate changed meanwhile could stay unseen for up to 24
+  hours. Now it notices within 8 seconds (30 on a slow link) and reads the list again.
+  Folders that you looked at in the last half hour come first, within seconds. The full
+  read starts at a random moment in the next 10 seconds (60 on a slow link), so that the
+  Macs of a team do not all ask the server at once.
+- A link that breaks all the time does not cause one full read after the other. On a slow
+  or metered link the app starts at most one in 10 minutes, so there a change made during
+  a second short break can take that long to show.
+- Two more cases are fixed that could stay wrong for a day: more than 200 folders that
+  change at once, and a file that a teammate deletes in the first minute after an outage.
+  While people work on the volume, the app brings 200 changed folders up to date in one go
+  and the others in the next ones.
+- A file you saved that is still waiting for its upload keeps its size and date in the
+  list when a teammate changes another file in the same folder. Before, the list could
+  show the server's older values until the upload was through.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders
@@ -305,6 +359,16 @@
 
 ### Server
 
+- **Version history (off by default).** The server can keep the old versions of project
+  files. In the Manager, **Version history** lists the versions of a file and brings one
+  back as a copy beside it, with no upload or download. Switch it on for each folder at
+  the top of the volume. A program that writes over its file in place leaves no version.
+  `docs/HISTORY.md` says what is kept and for how long.
+- Emptying the trash and shortening its time first take the versions out of it, when the
+  version history is on.
+- The version history finds the former saves of Blender, TextEdit and other programs that
+  move the old file away before they save, and lists them under the file itself. The
+  versions of a deleted file leave after 90 days. You can remove the versions of one file.
 - **Client keys can no longer write to the backup folder.** The storage keys of
   Macs, the farm and WebDAV can write file blocks and nothing else. Only the server
   writes the metadata dumps. Keys that Macs already have get the new limit with

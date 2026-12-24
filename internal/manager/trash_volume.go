@@ -67,6 +67,7 @@ type trashConfirm struct {
 	token string
 	at    time.Time
 	sel   *voltrash.Selection
+	all   bool // the whole trash
 }
 
 func newVolumeTrash(metaURL string, leaser func() ProjectLeaser) *volumeTrash {
@@ -184,7 +185,7 @@ func trashFail(w http.ResponseWriter, err error) {
 	default:
 		status := map[string]int{
 			voltrash.CodeGone: http.StatusNotFound, voltrash.CodeChanged: http.StatusConflict,
-			voltrash.CodeProject: http.StatusConflict, voltrash.CodeDenied: http.StatusForbidden,
+			voltrash.CodeProject: http.StatusConflict, voltrash.CodeDenied: http.StatusForbidden, voltrash.CodeFull: http.StatusInsufficientStorage,
 			voltrash.CodeInterrupt: http.StatusServiceUnavailable,
 		}[e.Code]
 		switch {
@@ -248,11 +249,12 @@ type restoredJSON struct {
 	Items      int    `json:"items"`
 	Left       int    `json:"left,omitempty"`
 	Lost       int    `json:"lost,omitempty"`
+	InHistory  int    `json:"in_history,omitempty"`
 	Error      string `json:"error,omitempty"`
 }
 
 func (a *API) restoredJSON(r *voltrash.Restored) restoredJSON {
-	out := restoredJSON{ID: r.ID, Renamed: r.Renamed, FolderGone: r.FolderGone, NameCut: r.NameCut, Items: r.Items, Left: r.Left, Lost: r.Lost}
+	out := restoredJSON{ID: r.ID, Renamed: r.Renamed, FolderGone: r.FolderGone, NameCut: r.NameCut, Items: r.Items, Left: r.Left, Lost: r.Lost, InHistory: r.InHistory}
 	if r.Path != "" {
 		out.RestoredAt = a.userPath(r.Path)
 	}
@@ -435,14 +437,8 @@ func (t *volumeTrash) start(kind string, total int, long bool, req voltrash.Requ
 	}
 	t.mu.Unlock()
 
-	url, env := metaArgvEnv(t.metaURL, metaRoleBG)
+	url, password := metaHelperLogin(t.metaURL)
 	req.MetaURL = url
-	password := ""
-	for _, kv := range env {
-		if p, ok := strings.CutPrefix(kv, "META_PASSWORD="); ok {
-			password = p
-		}
-	}
 	go func() {
 		// Not the request's context: closing the browser must not stop half
 		// a restore.
@@ -568,7 +564,10 @@ type trashPrepareResponse struct {
 	// the folders: no row of the list shows it.
 	Inside    int   `json:"inside,omitempty"`
 	Bytes     int64 `json:"bytes"`
-	ExpiresIn int   `json:"expires_in_seconds"`
+	// Versions of Count are the last contents of deleted files, which the page
+	// of the version history lists too: they are gone from there as well.
+	Versions  int `json:"versions,omitempty"`
+	ExpiresIn int `json:"expires_in_seconds"`
 }
 
 // handleTrashPrepare is POST /api/trash/prepare: it counts what a deletion
@@ -620,25 +619,32 @@ func (a *API) handleTrashPrepare(w http.ResponseWriter, r *http.Request) {
 		trashFail(w, err)
 		return
 	}
+	versions := 0
+	if a.history != nil && !body.All {
+		if versions, err = a.history.lost(ctx, true, sel.In); err != nil {
+			trashFail(w, err)
+			return
+		}
+	}
 	var b [16]byte
 	_, _ = rand.Read(b[:])
-	c := &trashConfirm{token: hex.EncodeToString(b[:]), at: time.Now(), sel: sel}
+	c := &trashConfirm{token: hex.EncodeToString(b[:]), at: time.Now(), sel: sel, all: body.All}
 	t.mu.Lock()
 	t.prepared = slices.DeleteFunc(append(t.prepared, c), func(c *trashConfirm) bool { return time.Since(c.at) > trashConfirmTTL })
 	if n := len(t.prepared); n > trashConfirmKept {
 		t.prepared = slices.Delete(t.prepared, 0, n-trashConfirmKept)
 	}
 	t.mu.Unlock()
-	writeJSON(w, http.StatusOK, trashPrepareResponse{Token: c.token, Count: sel.Count, Inside: sel.Inside, Bytes: sel.Bytes, ExpiresIn: int(trashConfirmTTL / time.Second)})
+	writeJSON(w, http.StatusOK, trashPrepareResponse{Token: c.token, Count: sel.Count, Inside: sel.Inside, Bytes: sel.Bytes, Versions: versions, ExpiresIn: int(trashConfirmTTL / time.Second)})
 }
 
-func (t *volumeTrash) take(token string) *voltrash.Selection {
+func (t *volumeTrash) take(token string) *trashConfirm {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for i, c := range t.prepared {
 		if c.token == token && time.Since(c.at) <= trashConfirmTTL {
 			t.prepared = slices.Delete(t.prepared, i, i+1)
-			return c.sel
+			return c
 		}
 	}
 	return nil
@@ -648,18 +654,29 @@ func (t *volumeTrash) take(token string) *voltrash.Selection {
 func (a *API) volumeTrashEmpty(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Token string `json:"token"`
+		// Anyway: the history could not take its versions, and the user said
+		// to go on.
+		Anyway bool `json:"anyway"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
 	if body.Token == "" {
 		http.Error(w, "count first: POST /api/trash/prepare, then send its token here", http.StatusPreconditionRequired)
 		return
 	}
-	sel := a.volTrash.take(body.Token)
-	if sel == nil {
+	c := a.volTrash.take(body.Token)
+	if c == nil {
 		http.Error(w, "This confirmation is no longer valid. Count again and confirm again.", http.StatusConflict)
 		return
 	}
-	a.removeSelection(w, r, sel, func(rm *voltrash.Removed) any { return rm })
+	// What the version history has not taken yet would be gone for good.
+	if !a.historyBefore(w, r, voltrash.HistoryRequest{TakeWaiting: c.all}, c.sel.In, body.Anyway) {
+		// The confirmation stays good for "anyway".
+		a.volTrash.mu.Lock()
+		a.volTrash.prepared = append(a.volTrash.prepared, c)
+		a.volTrash.mu.Unlock()
+		return
+	}
+	a.removeSelection(w, r, c.sel, func(rm *voltrash.Removed) any { return rm })
 }
 
 func (a *API) removeSelection(w http.ResponseWriter, r *http.Request, sel *voltrash.Selection, result func(*voltrash.Removed) any) {

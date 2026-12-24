@@ -244,6 +244,7 @@ type fileWriter struct {
 	flushwaiting uint16
 	writewaiting uint16
 	refs         uint16
+	jmChanges    uint64 // JuiceMount patch 0045: writes and truncates so far
 	chunks       map[uint32]*chunkWriter
 
 	flushcond *utils.Cond // wait for chunks==nil (flush)
@@ -334,6 +335,7 @@ func (f *fileWriter) Write(ctx meta.Context, off uint64, data []byte) syscall.Er
 		}
 	}
 	f.writewaiting--
+	f.jmChanges++ // JuiceMount patch 0045
 
 	indx := uint32(off / meta.ChunkSize)
 	pos := uint32(off % meta.ChunkSize)
@@ -437,6 +439,7 @@ func (f *fileWriter) Truncate(length uint64) {
 	defer f.Unlock()
 	// TODO: truncate write buffer if length < f.length
 	f.length = length
+	f.jmChanges++ // JuiceMount patch 0045
 }
 
 type dataWriter struct {

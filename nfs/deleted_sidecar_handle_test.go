@@ -23,10 +23,6 @@ func TestDeletedSyntheticAppleDoubleHandleAcceptsLateOfflineWrite(t *testing.T) 
 	defer h.StopHandler()
 	jfs := &juiceFS{handler: h}
 
-	wasOffline := pin.IsOffline()
-	pin.SetOffline(true)
-	t.Cleanup(func() { pin.SetOffline(wasOffline) })
-
 	// Offline-created entries use synthetic inodes. Finder can unlink the
 	// AppleDouble name, keep its NFS handle, then send continuation WRITEs on
 	// that old handle. The unlink must win in the namespace while the still-open
@@ -40,6 +36,9 @@ func TestDeletedSyntheticAppleDoubleHandleAcceptsLateOfflineWrite(t *testing.T) 
 	if err := jfs.Remove(sidecarPath); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
+	wasOffline := pin.IsOffline()
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(wasOffline) })
 	fs, parts, err := h.FromHandle(handle)
 	if err != nil {
 		t.Fatalf("FromHandle after unlink: %v", err)
