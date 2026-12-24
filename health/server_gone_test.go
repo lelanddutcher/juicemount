@@ -151,3 +151,36 @@ func TestCallsEndAfterAStartWithoutALink(t *testing.T) {
 	d.setReachable(true)
 	within(t, "the file is away", 2*time.Second, func() bool { return !there(file) })
 }
+
+// Outages one after the other do not make the app slower to see the next one. A link
+// that is really slow still gets more time.
+func TestAnswerAfterAnOutageIsNoMeasure(t *testing.T) {
+	r, _, _ := goneMonitor(t)
+	r.adaptive, r.maxDialTimeout = true, 4*time.Second
+	var rtt time.Duration
+	r.remoteProbe = func(context.Context) (time.Duration, error) {
+		if rtt == 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
+		return rtt, nil
+	}
+	ask := func(took time.Duration) { rtt = took; r.probeAndUpdate() }
+	usual := r.effectiveDialTimeout()
+	for range 3 {
+		ask(time.Millisecond)
+		if ask(0); !r.Reachable() {
+			t.Fatal("one question without an answer is no outage")
+		}
+		if ask(0); r.Reachable() {
+			t.Fatal("no outage")
+		}
+		ask(900 * time.Millisecond)
+		if got := r.effectiveDialTimeout(); !r.Reachable() || got != usual {
+			t.Fatalf("after an outage a question gets %v, and %v before", got, usual)
+		}
+	}
+	ask(900 * time.Millisecond)
+	if got := r.effectiveDialTimeout(); got < 900*time.Millisecond {
+		t.Errorf("a slow link gets %v", got)
+	}
+}

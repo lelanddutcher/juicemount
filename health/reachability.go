@@ -608,7 +608,7 @@ func (r *Reachability) probeAndUpdate() {
 func (r *Reachability) probe() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), r.effectiveDialTimeout())
 	defer cancel()
-	sent := liveness.Now()
+	sent, wasThere := liveness.Now(), r.Reachable()
 	due := time.AfterFunc(r.dialTimeout+2*r.srtt, func() { liveness.Unanswered(sent) }) // the budget can be far longer
 	defer due.Stop()
 	rtt, ping, ok := r.ask(ctx)
@@ -630,7 +630,12 @@ func (r *Reachability) probe() bool {
 	// remote run, 2026-11-26).
 	// JM_NET_PROBE_RTT=full feeds the estimator the whole probe again, as
 	// before (rollback without a rebuild).
-	r.observeRTT(rtt)
+	// The answer that ends an outage says nothing about the link: its question was sent
+	// while the link was dead. Counted, it gave the next question 3 s instead of 1, and
+	// the one after the next outage 8 s.
+	if wasThere || r.srtt == 0 {
+		r.observeRTT(rtt)
+	}
 	if r.rttObserver != nil {
 		if os.Getenv("JM_NET_PROBE_RTT") == "full" {
 			ping = rtt
