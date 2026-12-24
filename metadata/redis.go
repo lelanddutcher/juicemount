@@ -3047,8 +3047,12 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 	// to SQLite on every sync cycle (reduces ~6s to <500ms steady-state).
 	var toUpsert []*Entry
 	var changedFiles []string
+	newNames := make(map[string]struct{}) // the name is new, or another file's
 	for _, e := range redisEntries {
 		existing := rc.store.LookupByPath(e.Path)
+		if existing == nil || existing.Inode != e.Inode || existing.IsDir != e.IsDir {
+			newNames[e.Path] = struct{}{}
+		}
 		if existing == nil ||
 			!existing.Mtime.Equal(e.Mtime) || existing.MtimeNsecKnown != e.MtimeNsecKnown ||
 			existing.Size != e.Size ||
@@ -3116,6 +3120,13 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 				}
 				return fmt.Errorf("bulk insert: %w", err)
 			}
+			// macOS lists a folder again only when the folder's date moved. A
+			// SCAN has to say so as the read of a folder does; the top folder
+			// has no other date at all (nfs rootFileInfo).
+			noteFoldersChanged(rc.store, chunk, func(e *Entry) (string, bool) {
+				_, isNew := newNames[e.Path]
+				return e.ParentPath, isNew
+			})
 			if rc.testAfterScanUpsertChunk != nil {
 				rc.testAfterScanUpsertChunk()
 			}
@@ -3428,6 +3439,11 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 				}
 				return fmt.Errorf("delete pruned: %w", err)
 			}
+			noteFoldersChanged(rc.store, chunk, func(p string) (string, bool) {
+				parent := path.Dir(p)
+				_, goes := seen[parent]
+				return parent, !goes
+			})
 		}
 	}
 
@@ -3483,6 +3499,19 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		"duration_ms", duration.Round(time.Millisecond).Milliseconds(),
 	)
 	return nil
+}
+
+// noteFoldersChanged tells macOS once for each folder that its list changed.
+func noteFoldersChanged[T any](store *Store, items []T, folder func(T) (string, bool)) {
+	done := make(map[string]struct{})
+	for _, item := range items {
+		dir, changed := folder(item)
+		if _, ok := done[dir]; ok || !changed {
+			continue
+		}
+		done[dir] = struct{}{}
+		store.NoteDirectoryChanged(dir)
+	}
 }
 
 // trackAbsentPaths advances the pruneAbsent counter ladder from one full-SCAN

@@ -187,6 +187,21 @@ func (tr *feedTree) del(dir uint64, name string) {
 	delete(tr.dirs[dir], name)
 }
 
+// trashFolder is where juicefs keeps what was deleted in one hour.
+const trashFolder = 0x7FFFFFFF10000000 + 1
+
+// trash deletes a name as a volume with a trash does: the file stays, and its
+// record names the trash as its folder.
+func (tr *feedTree) trash(dir uint64, name string) {
+	tr.mu.Lock()
+	c, ok := tr.dirs[dir][name]
+	tr.mu.Unlock()
+	if ok {
+		tr.del(dir, name)
+		tr.put(trashFolder, fmt.Sprintf("%d-%d-%s", dir, c.inode, name), c)
+	}
+}
+
 func (tr *feedTree) rows() []string {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
@@ -220,19 +235,31 @@ func (tr *feedTree) readDir(d uint64) (map[string]string, error) {
 func (tr *feedTree) readAttrs(keys []string) ([]interface{}, error) {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	byInode := map[string]feedChild{}
-	for _, kids := range tr.dirs {
+	byInode := map[string]string{}
+	for dir, kids := range tr.dirs {
 		for _, c := range kids {
-			byInode["i"+strconv.FormatUint(c.inode, 10)] = c
+			byInode["i"+strconv.FormatUint(c.inode, 10)] = string(encodeAttrIn(c, dir))
 		}
 	}
 	out := make([]interface{}, len(keys))
 	for i, k := range keys {
-		if c, ok := byInode[k]; ok {
-			out[i] = string(encodeInodeAttr(c.mtime, c.size))
+		if raw, ok := byInode[k]; ok {
+			out[i] = raw
 		}
 	}
 	return out, nil
+}
+
+// encodeAttrIn is the record of c with its type and its folder.
+func encodeAttrIn(c feedChild, dir uint64) []byte {
+	b := append(encodeInodeAttr(c.mtime, c.size)[:63], make([]byte, 9)...)
+	ft := jfsTypeFile
+	if c.dir {
+		ft = jfsTypeDir
+	}
+	b[1] = byte(ft) << 4
+	putBE64(b, 63, dir)
+	return b
 }
 
 // feedLab is a client on a feedServer and a feedTree.
@@ -251,7 +278,7 @@ func newFeedLab(t *testing.T) *feedLab {
 	settleNetprofileLAN(t)
 	oldSilence, oldPing, oldPause, oldStep := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout
 	oldSpread := catchUpSpread
-	catchUpSpread = func(bool) time.Duration { return 0 }
+	catchUpSpread = func() time.Duration { return 0 }
 	feedStepTimeout = time.Second
 	testFeedSilence, testFeedPing, feedRetryPause = 400*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond
 	l := &feedLab{t: t, srv: newFeedServer(t), tree: &feedTree{dirs: map[uint64]map[string]feedChild{}}}
@@ -730,10 +757,7 @@ func TestDeletionsAfterAnOutageAreReadAgain(t *testing.T) {
 		t.Run(by, func(t *testing.T) {
 			l := newFeedLab(t)
 			l.start()
-			timer := make(chan func(), 8)
-			l.rc.lateFolders.mu.Lock()
-			l.rc.lateFolders.after = func(_ time.Duration, f func()) { timer <- f }
-			l.rc.lateFolders.mu.Unlock()
+			clock := newLateClock(l.rc)
 			l.rc.mu.Lock()
 			l.rc.lastDisconnect, l.rc.lastReconnect = time.Now().Add(-time.Second), time.Now()
 			l.rc.mu.Unlock()
@@ -743,20 +767,10 @@ func TestDeletionsAfterAnOutageAreReadAgain(t *testing.T) {
 			} else if err := l.rc.SyncOnce(); err != nil {
 				t.Fatal(err)
 			}
-			var fire func()
-			select {
-			case fire = <-timer:
-			case <-time.After(5 * time.Second):
-				t.Fatal("nothing was put off")
-			}
-			if l.rc.store.LookupByPath("media/a.mov") == nil {
-				t.Fatal("deleted inside the minute")
-			}
+			l.wait("it is put off", func() bool { return clock.waiting() == 1 })
 			for i := 0; i < 2*lateFolderTries; i++ { // still inside: it waits, and no try is used up
-				fire()
-				select {
-				case fire = <-timer:
-				case <-time.After(5 * time.Second):
+				clock.pass(outageRest + time.Second)
+				if clock.waiting() != 1 {
 					t.Fatal("given up inside the minute")
 				}
 				if l.rc.store.LookupByPath("media/a.mov") == nil {
@@ -767,26 +781,53 @@ func TestDeletionsAfterAnOutageAreReadAgain(t *testing.T) {
 			l.rc.lastReconnect = time.Now().Add(-2 * time.Minute)
 			l.rc.lastDisconnect = l.rc.lastReconnect.Add(-time.Second)
 			l.rc.mu.Unlock()
-			fire()
+			clock.pass(outageRest + time.Second)
 			l.wait("the deleted file is gone", func() bool { return l.rc.store.LookupByPath("media/a.mov") == nil })
 		})
 	}
+}
+
+// lateClock is the time of lateFolders in a test: it passes when told to, and
+// then the folders that are due are read.
+type lateClock struct {
+	rc *RedisClient
+	at time.Time
+}
+
+func newLateClock(rc *RedisClient) *lateClock {
+	c := &lateClock{rc: rc, at: time.Now()}
+	rc.lateFolders.mu.Lock()
+	defer rc.lateFolders.mu.Unlock()
+	rc.lateFolders.now = func() time.Time { return c.at }
+	return c
+}
+
+func (c *lateClock) waiting() int {
+	c.rc.lateFolders.mu.Lock()
+	defer c.rc.lateFolders.mu.Unlock()
+	return len(c.rc.lateFolders.due)
+}
+
+func (c *lateClock) pass(d time.Duration) {
+	c.rc.lateFolders.mu.Lock()
+	c.at = c.at.Add(d)
+	c.rc.lateFolders.mu.Unlock()
+	c.rc.readLateFolders()
 }
 
 // A deletion that the local mount does not confirm yet is asked once more, and
 // not for ever.
 func TestLateFolderIsReadABoundedNumberOfTimes(t *testing.T) {
 	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{})}
-	var armed []func()
-	rc.lateFolders.after = func(_ time.Duration, f func()) { armed = append(armed, f) }
+	clock := newLateClock(rc)
 	read := 0
 	again := requeueFunc(func(inode uint64) { read++; rc.readFolderLater(inode) })
 	rc.connected = true
 	rc.keyspaceRequeue.Store(&again)
 	rc.readFolderLater(10)
 	rc.readFolderLater(10)
-	for i := 0; i < len(armed) && i < 40; i++ {
-		armed[i]()
+	for range 25 {
+		clock.pass(time.Minute)
 	}
 	if read != lateFolderTries {
 		t.Errorf("the folder was read %d times, want %d", read, lateFolderTries)
@@ -915,22 +956,16 @@ func TestDeletionTheLocalMountDoesNotConfirmIsAskedAgain(t *testing.T) {
 		return nil, os.ErrNotExist
 	})
 	defer setLstatFn(prev)
-	timer := make(chan func(), 8)
-	l.rc.lateFolders.after = func(_ time.Duration, f func()) { timer <- f }
+	clock := newLateClock(l.rc)
 	l.start()
 	l.tree.del(10, "a.mov")
 	l.srv.event("d10")
-	var again func()
-	select {
-	case again = <-timer:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the folder is not read again")
-	}
+	l.wait("the folder waits for a second look", func() bool { return clock.waiting() == 1 })
 	if l.rc.store.LookupByPath("media/a.mov") == nil {
 		t.Fatal("removed although the mount shows it")
 	}
 	known.Store(false)
-	again()
+	clock.pass(lateFolderDelay)
 	l.wait("the deleted file is gone", func() bool { return l.rc.store.LookupByPath("media/a.mov") == nil })
 }
 

@@ -1215,6 +1215,24 @@ func decodeInodeAttrCtime(attr []byte) (time.Time, bool) {
 	return time.Unix(int64(be64(attr, 35)), int64(ns)), true
 }
 
+// decodeInodeParent is the folder that a juicefs attr names as its own
+// (meta.Attr.Marshal: byte 63), 0 for a file with several names, and whether
+// the attr is a folder's (the type is in the high bits of the mode at byte 1).
+func decodeInodeParent(attr []byte) (parent uint64, isDir, ok bool) {
+	if len(attr) < 71 {
+		return 0, false, false
+	}
+	return be64(attr, 63), attr[1]>>4 == jfsTypeDir, true
+}
+
+// readAttrs reads juicefs attrs by key ("i" and the inode); nil: no such key.
+func (rc *RedisClient) readAttrs(ctx context.Context, keys []string) ([]interface{}, error) {
+	if rc.testReadAttrs != nil {
+		return rc.testReadAttrs(keys)
+	}
+	return rc.redisDB().MGet(ctx, keys...).Result()
+}
+
 // dirChild is one decoded, mirrorable child of a reconciling directory
 // (reconcileDir PASS 1 output).
 type dirChild struct {
@@ -1350,6 +1368,7 @@ func (rc *RedisClient) reconcileDir(dirInode uint64) error {
 }
 
 func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) error {
+	defer rc.takeTurn(dirInode)()
 	// The parent lookup below is part of the Redis observation's authority: a
 	// SCAN that replaces that row must invalidate this whole reconcile too.
 	token := rc.scanToken()
@@ -1484,7 +1503,6 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 	// PASS 2: bulk attr fetch (mtime/size) via chunked MGET.
 	attrByInode := make(map[uint64][]byte, len(children))
 	attrFetchErr := false
-	const attrMGetChunk = 1000
 	for start := 0; start < len(children); start += attrMGetChunk {
 		end := start + attrMGetChunk
 		if end > len(children) {
@@ -1494,13 +1512,7 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 		for _, c := range children[start:end] {
 			keys = append(keys, "i"+strconv.FormatUint(c.inode, 10))
 		}
-		var vals []interface{}
-		var merr error
-		if rc.testReadAttrs != nil {
-			vals, merr = rc.testReadAttrs(keys)
-		} else {
-			vals, merr = rc.redisDB().MGet(ctx, keys...).Result()
-		}
+		vals, merr := rc.readAttrs(ctx, keys)
 		if merr != nil {
 			attrFetchErr = true
 			break
@@ -1694,29 +1706,6 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		return ownedSpared, nil
 	}
 
-	// === Degrade gate (NFSv3 sprint slow-link false-flap, fix b.2 — task #66 salvage) ===
-	// Defer ALL pruning while the backend is degraded/unreachable. The periodic
-	// full-SCAN prune already gates on RecentlyDegraded (redis.go skipIncrement);
-	// the keyspace-push prune had NO such gate, so during a slow-link probe flap
-	// (drain + SCAN still succeeding, but the app arming offline) a single push
-	// 'hdel' observation could remove real files mid-copy → STALE → Finder copy
-	// error. fix b.1 makes RecentlyDegraded reachability-aware, so this gate is
-	// actually TRUE during the flap. This DEFERS the authoritative push-delete
-	// one cycle — it is NEVER dropped: the folder is read again after the
-	// window (readFolderLater), so a removed file lingers at most one
-	// degraded window. Placed AFTER the ListChildren early-out (cheap
-	// no-children skip first) and BEFORE any candidate computation; the gate
-	// covers the subtree-delete path too since the whole function returns.
-	// Upserts are UNGATED (handled in reconcileDir before this call), so
-	// navigation/convergence keeps working while pruning is paused. scopedPrune
-	// holds no rc.mu, so RecentlyDegraded's rc.mu.RLock cannot deadlock here.
-	if rc.RecentlyDegraded(60 * time.Second) {
-		jmlog.Info("metadata keyspace push: scoped prune deferred (backend degraded)",
-			"parent", parentPath, "candidates_unevaluated", len(children))
-		rc.readFolderLater(rc.folderInode(parentPath))
-		return ownedSpared, nil
-	}
-
 	var candidates []string // internal paths to delete
 	candidateEntries := make(map[string]*Entry)
 	for _, ch := range children {
@@ -1769,7 +1758,28 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		candidateEntries[ch.Path] = ch
 	}
 	if len(candidates) == 0 {
+		rc.folderDecided(rc.folderInode(parentPath))
 		return ownedSpared, nil
+	}
+	// === The minute after an outage (NFSv3 sprint slow-link false-flap, fix b.2,
+	// task #66; feed_gap.go outageRest) ===
+	// While the server is away or came back a moment ago, a name that is missing
+	// proves nothing: one such observation once removed real files in the middle
+	// of a copy. Such a name stays, and the folder is read again when the minute
+	// is over. Only what the server proves goes on (movedAway), and it still
+	// passes every guard below. A folder with no missing name is not put off.
+	// This holds no rc.mu, so RecentlyDegraded's RLock cannot deadlock here.
+	outage := rc.RecentlyDegraded(outageRest)
+	if outage {
+		proven := rc.provenGone(rc.folderInode(parentPath), candidates, candidateEntries)
+		if n := len(candidates) - len(proven); n > 0 {
+			jmlog.Info("metadata keyspace push: scoped prune deferred (backend degraded)",
+				"parent", parentPath, "candidates", n, "proven", len(proven))
+			rc.readFolderAfterOutage(rc.folderInode(parentPath))
+		}
+		if candidates = proven; len(candidates) == 0 {
+			return ownedSpared, nil
+		}
 	}
 	// Capture the candidate subtree before the FUSE absence probe. The Store
 	// commit checks these versions and each directory's child membership again.
@@ -1860,7 +1870,9 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 			}
 			isAbsent, ok := lstatNotExistWithTimeout(fusePath, time.Second)
 			if !ok {
-				lstatTimeouts++
+				if lstatTimeouts++; lstatTimeouts >= 4 && lstatTimeouts*4 > len(candidates) {
+					break // the mount does not answer; do not ask about every name
+				}
 				continue // timed out — don't prune this cycle
 			}
 			if isAbsent {
@@ -1871,6 +1883,8 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		if len(verified) < len(candidates) {
 			// The local mount may only remember the name. Ask once more.
 			rc.readFolderLater(rc.folderInode(parentPath))
+		} else if !outage {
+			rc.folderDecided(rc.folderInode(parentPath))
 		}
 		// Same >25% (floor 4) degraded-FUSE bail as syncMetadata.
 		if lstatTimeouts >= 4 && lstatTimeouts*4 > len(candidates) {
@@ -1966,6 +1980,32 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	jmlog.Info("metadata keyspace push: scoped prune",
 		"parent", parentPath, "removed_roots", len(candidates), "removed_total", len(toDelete))
 	return ownedSpared, nil
+}
+
+// provenGone keeps the candidates whose deletion or move the server proves. No
+// answer proves nothing.
+func (rc *RedisClient) provenGone(dirInode uint64, candidates []string, rows map[string]*Entry) []string {
+	if dirInode == 0 || !rc.Connected() || !reachableNow() {
+		return nil
+	}
+	entries := make([]*Entry, len(candidates))
+	for i, p := range candidates {
+		entries[i] = rows[p]
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	proven, err := rc.movedAway(ctx, dirInode, entries)
+	if err != nil {
+		jmlog.Info("metadata keyspace push: scoped prune: no answer about missing names", "error", err.Error())
+		return nil
+	}
+	var kept []string
+	for _, p := range candidates {
+		if proven[p] {
+			kept = append(kept, p)
+		}
+	}
+	return kept
 }
 
 // filterSpoolPending applies QA-30 Layer D to a prune candidate set: it removes

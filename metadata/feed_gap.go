@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,8 +37,9 @@ import (
 // that began after its subscription is through (catchUp).
 //
 // A cut also means that this Mac learns about deletions from a SCAN or in the
-// first minute after an outage, when prunes wait (RecentlyDegraded). Those
-// folders are read again later instead of at the next backstop (lateFolders).
+// first minute after an outage, when a missing name proves nothing yet
+// (outageRest). What the server proves goes at once (movedAway); the other
+// folders are read again when the minute is over (lateFolders).
 
 // feedPingEvery is how long a quiet feed waits before it asks "are you there".
 const feedPingEvery = 3 * time.Second
@@ -172,20 +174,19 @@ const (
 	// catchUpMaxWait bounds the wait after an expensive SCAN.
 	catchUpMaxWait = 5 * time.Minute
 	// catchUpFarEvery: on a far or metered link one catch-up SCAN starts in
-	// this time at most, whatever happens. (300,000 files are 25 MB.)
+	// this time at most, whatever happens. (300,000 files are 25 MB.) A small
+	// volume waits less: catchUpFarShare times what its last whole SCAN took.
 	catchUpFarEvery = 10 * time.Minute
+	catchUpFarShare = 40
+	// listedLooks is how many looks at the listed folders may follow each other
+	// at once. Each one is paid back in catchUpRepeat.
+	listedLooks = 3
 )
 
 // catchUpSpread is the random wait before a catch-up SCAN. A cut or a burst
 // often reaches every Mac of a team in the same second, and SCANs that start
 // together keep the server busy together. A variable for tests.
-var catchUpSpread = func(far bool) time.Duration {
-	limit := 10 * time.Second
-	if far {
-		limit = time.Minute
-	}
-	return rand.N(limit)
-}
+var catchUpSpread = func() time.Duration { return rand.N(10 * time.Second) }
 
 // catchUp runs the SCAN that a session needs before the feed is trusted. One
 // goroutine at most: while a SCAN runs, further requests become one more.
@@ -205,17 +206,27 @@ type catchUp struct {
 	again     bool          // it did not settle the matter
 	resumes   bool          // the link failed under it: the next one reads on from there
 	wasted    int           // SCANs in a row that brought nothing
-	lastLook  time.Time     // when readListedFolders ran
-	lookAgain bool          // it was asked for too soon and runs once more
+	farEvery  time.Duration // catchUpFarEvery for this volume; 0: not known
+	looksPaid time.Time     // when the looks of readListedFolders are paid back
+	lookAgain bool          // one was asked for too soon and runs once more
 }
 
-// wallClock is now for lastGap, lastStart, lastEnd and lastLook. Go measures
+// wallClock is now for lastGap, lastStart, lastEnd and looksPaid. Go measures
 // between two times with a clock that stands still while a Mac sleeps, so
 // "ten minutes" would be ten minutes awake and a laptop would wait in the
 // morning for a SCAN of the evening before. Without that clock's reading the
 // time of day counts. Who uses it must expect a time that lies ahead: a clock
 // can be set back.
 func wallClock(now time.Time) time.Time { return now.Round(0) }
+
+// farPace is how far apart the SCANs of a far link are when a whole one takes
+// this long.
+func farPace(whole time.Duration) time.Duration {
+	if every := catchUpFarShare * whole; every < catchUpFarEvery {
+		return max(every, catchUpSettle)
+	}
+	return catchUpFarEvery
+}
 
 // noteFeedSession records that a new session was opened.
 func (rc *RedisClient) noteFeedSession(now time.Time) {
@@ -252,7 +263,7 @@ func (c *catchUp) waitLocked(now time.Time, far bool) time.Duration {
 		until = t
 	}
 	if far && !c.lastStart.IsZero() && !c.resumes {
-		if t := c.lastStart.Add(catchUpFarEvery); t.After(until) {
+		if t := c.lastStart.Add(cmp.Or(c.farEvery, catchUpFarEvery)); t.After(until) {
 			until = t
 		}
 	}
@@ -280,7 +291,7 @@ func (rc *RedisClient) requestCatchUp(reason string) {
 	defer c.mu.Unlock()
 	// The first session of a process follows no gap: nothing to spread.
 	if !c.wanted && !c.lastGap.IsZero() {
-		c.notBefore = time.Now().Add(catchUpSpread(onFarLink()))
+		c.notBefore = time.Now().Add(catchUpSpread())
 	}
 	c.wanted = true
 	if c.wake == nil {
@@ -360,6 +371,9 @@ func (rc *RedisClient) runCatchUp() {
 		}
 		c.lastEnd, c.lastCost = wallClock(time.Now()), time.Since(start)
 		c.again = !trusted
+		if trusted && !c.resumes { // one that read on from another is no measure
+			c.farEvery = farPace(c.lastCost)
+		}
 		c.resumes = err != nil && !errors.Is(err, errScanOutdated)
 		switch {
 		case trusted || errors.Is(err, errMoreFolders):
@@ -440,8 +454,10 @@ func (rc *RedisClient) promoteToScan(reason string) {
 
 // readListedFolders reads the folders again that somebody on this Mac listed
 // lately. After a gap that is what a person looks at, and it is two requests
-// for each of a few folders, so it does not wait for the SCAN's turn. At most
-// once a minute; a gap that comes sooner gets its look when the minute is over.
+// for each of a few folders, so it does not wait for the SCAN's turn. Once a
+// minute in the long run, but listedLooks may follow each other at once: a link
+// that breaks twice in a minute is common. A gap that comes sooner still gets
+// its look when its turn has come.
 // It certifies nothing: the SCAN reads everything all the same.
 func (rc *RedisClient) readListedFolders() {
 	read := rc.keyspaceRequeue.Load()
@@ -455,16 +471,20 @@ func (rc *RedisClient) readListedFolders() {
 	}
 	c := &rc.catchUp
 	c.mu.Lock()
-	since := now.Sub(c.lastLook)
-	soon := !c.lastLook.IsZero() && since >= 0 && since < catchUpRepeat
+	paid := c.looksPaid
+	if paid.Before(now) || paid.Sub(now) > listedLooks*catchUpRepeat { // or the clock was set back
+		paid = now
+	}
+	wait := paid.Sub(now) - (listedLooks-1)*catchUpRepeat
+	soon := wait > 0
 	if !soon {
-		c.lastLook = wallClock(now)
+		c.looksPaid = wallClock(paid.Add(catchUpRepeat))
 	} else if !c.lookAgain {
 		c.lookAgain = true
 		rc.background.Add(1)
 		go func() {
 			defer rc.background.Done()
-			t := time.NewTimer(catchUpRepeat - since)
+			t := time.NewTimer(wait)
 			defer t.Stop()
 			select {
 			case <-rc.stopCh:
@@ -661,6 +681,9 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 			continue // the read of the folder above moved or removed it
 		}
 		if err := rc.reconcileDirWithBackend(f.inode, token.backend); err != nil {
+			if errors.Is(err, errScanPublicationInvalidated) {
+				return errScanOutdated // overtaken too: that says nothing about the link
+			}
 			return err
 		}
 		settled[f.inode] = struct{}{}
@@ -700,16 +723,32 @@ func (rc *RedisClient) backendAnswers() bool {
 }
 
 // ---- deletions that could not be decided ----
+//
+// A name that is gone from Redis stays in the list for one of two reasons, and
+// each has its own second look:
+//
+//   - The server came back a moment ago (outageRest). The folder is read again
+//     when that time is over. It is a wait with a known end, so it is not
+//     counted: a Mac whose Wi-Fi drops ten times in an hour has ten of them.
+//   - The local mount still shows the name. It remembers names for a minute, so
+//     the folder is read again after that, and a mount that goes on showing the
+//     name is asked lateFolderTries times.
 
 const (
-	// lateFolderDelay is past both reasons to wait: the minute after an
-	// outage, and the 60 s for which the local juicefs mount may still list a
-	// name that is gone (health/fuse.go metaCacheTTLs).
+	// outageRest is how long after an outage the mere absence of a name does
+	// not remove it. A server that is half there (started without its data, or
+	// with an old copy) looks exactly like one where the files were deleted, and
+	// only time or a person can tell. A deletion that the server PROVES
+	// (movedAway) does not wait.
+	outageRest = 60 * time.Second
+	// lateFolderDelay is past the 60 s for which the local juicefs mount may
+	// still list a name that is gone (health/fuse.go metaCacheTTLs).
 	lateFolderDelay = 65 * time.Second
-	// lateFolderTries bounds the reads of a folder whose deletion stays
-	// undecided; the backstop SCAN has the last word. The last try waits
+	// lateFolderTries bounds the reads of a folder whose deletion the mount
+	// contradicts; the backstop SCAN has the last word. The last try waits
 	// lateFolderRounds delays (about 11 minutes): a link that is full for a
-	// while leaves a deletion undecided twice in a row.
+	// while leaves a deletion undecided twice in a row. A folder in which
+	// nothing is undecided any more has all its tries again (folderDecided).
 	lateFolderTries  = 3
 	lateFolderRounds = 10
 	// lateFolderForget: a folder that nobody asked for in this time has all
@@ -717,6 +756,10 @@ const (
 	lateFolderForget = 30 * time.Minute
 	// lateFolderMax folders are read one by one; more get one SCAN.
 	lateFolderMax = 200
+	// lateFolderLook is the longest wait of the timer: it stands still while a
+	// Mac sleeps, so the time is looked at again. While the server is away,
+	// nothing is due for at least outageRest.
+	lateFolderLook = 30 * time.Second
 )
 
 // lateFolders are folders to read again because a row in them is gone from
@@ -724,11 +767,12 @@ const (
 // guards again.
 type lateFolders struct {
 	mu    sync.Mutex
-	due   map[uint64]int // how many delays a folder still waits
-	tries map[uint64]lateTries
-	armed bool
-	// after is time.AfterFunc, or a test's.
-	after func(time.Duration, func())
+	due   map[uint64]time.Time // when a folder is read; times of day (wallClock)
+	tries map[uint64]lateTries // reads that the mount contradicted
+	timer *time.Timer
+	fires time.Time // when timer ends
+	// now is time.Now, or a test's; then the test calls readLateFolders.
+	now func() time.Time
 }
 
 type lateTries struct {
@@ -736,8 +780,26 @@ type lateTries struct {
 	at time.Time
 }
 
-// readFolderLater has the folder read again after lateFolderDelay, or later
-// for the last try.
+func (l *lateFolders) clock() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return wallClock(time.Now())
+}
+
+// readFolderAfterOutage has the folder read again when outageRest is over.
+func (rc *RedisClient) readFolderAfterOutage(inode uint64) {
+	if inode == 0 {
+		return
+	}
+	l := &rc.lateFolders
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rc.readAtLocked(inode, l.clock().Add(rc.outageLeft()))
+}
+
+// readFolderLater has a folder read again whose deletion the local mount
+// contradicts: after lateFolderDelay, or later for the last try.
 func (rc *RedisClient) readFolderLater(inode uint64) {
 	if inode == 0 {
 		return
@@ -745,13 +807,10 @@ func (rc *RedisClient) readFolderLater(inode uint64) {
 	l := &rc.lateFolders
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.due == nil {
-		l.due, l.tries = make(map[uint64]int), make(map[uint64]lateTries)
-	}
 	if _, waits := l.due[inode]; waits {
 		return
 	}
-	now := time.Now()
+	now := l.clock()
 	t := l.tries[inode]
 	if now.Sub(t.at) > lateFolderForget {
 		t.n = 0
@@ -760,25 +819,71 @@ func (rc *RedisClient) readFolderLater(inode uint64) {
 		return
 	}
 	t.n, t.at = t.n+1, now
+	if l.tries == nil {
+		l.tries = make(map[uint64]lateTries)
+	}
 	l.tries[inode] = t
-	l.due[inode] = 1
+	delay := lateFolderDelay
 	if t.n == lateFolderTries {
-		l.due[inode] = lateFolderRounds
+		delay *= lateFolderRounds
+	}
+	rc.readAtLocked(inode, now.Add(delay))
+}
+
+// folderDecided: the folder was read and no deletion in it is open.
+func (rc *RedisClient) folderDecided(inode uint64) {
+	l := &rc.lateFolders
+	l.mu.Lock()
+	delete(l.tries, inode)
+	l.mu.Unlock()
+}
+
+// readAtLocked keeps the earlier time when the folder waits already.
+func (rc *RedisClient) readAtLocked(inode uint64, at time.Time) {
+	l := &rc.lateFolders
+	if l.due == nil {
+		l.due = make(map[uint64]time.Time)
+	}
+	if old, waits := l.due[inode]; !waits || at.Before(old) {
+		l.due[inode] = at
 	}
 	rc.armLateFoldersLocked()
 }
 
+// outageLeft is how much of outageRest is left. While the server is away it is
+// all of it.
+func (rc *RedisClient) outageLeft() time.Duration {
+	if !rc.RecentlyDegraded(outageRest) {
+		return 0
+	}
+	rc.mu.RLock()
+	defer rc.mu.RUnlock()
+	if left := outageRest - time.Since(rc.lastReconnect); rc.connected && left > 0 && reachableNow() {
+		return left + 100*time.Millisecond
+	}
+	return outageRest
+}
+
 func (rc *RedisClient) armLateFoldersLocked() {
 	l := &rc.lateFolders
-	if l.armed {
+	if len(l.due) == 0 || l.now != nil {
 		return
 	}
-	l.armed = true
-	after := l.after
-	if after == nil {
-		after = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
+	now := l.clock()
+	wait := lateFolderLook
+	for _, at := range l.due {
+		if d := at.Sub(now); d < wait {
+			wait = max(d, 100*time.Millisecond)
+		}
 	}
-	after(lateFolderDelay, rc.readLateFolders)
+	if l.timer != nil {
+		if !l.fires.After(now.Add(wait)) {
+			return
+		}
+		l.timer.Stop()
+	}
+	l.fires = now.Add(wait)
+	l.timer = time.AfterFunc(wait, rc.readLateFolders)
 }
 
 func (rc *RedisClient) readLateFolders() {
@@ -789,28 +894,30 @@ func (rc *RedisClient) readLateFolders() {
 	}
 	l := &rc.lateFolders
 	l.mu.Lock()
-	l.armed = false
+	l.timer = nil
+	now := l.clock()
 	for inode, t := range l.tries { // forget old counts
-		if _, waits := l.due[inode]; !waits && time.Since(t.at) > lateFolderForget {
+		if _, waits := l.due[inode]; !waits && now.Sub(t.at) > lateFolderForget {
 			delete(l.tries, inode)
 		}
 	}
-	fnp := rc.keyspaceRequeue.Load()
-	if len(l.due) > 0 && (fnp == nil || rc.RecentlyDegraded(60*time.Second)) {
-		rc.armLateFoldersLocked() // no feed, or still too early
-		l.mu.Unlock()
-		return
+	read := rc.keyspaceRequeue.Load()
+	left := rc.outageLeft()
+	if read == nil && left == 0 {
+		left = 5 * time.Second // no feed at the moment
 	}
-	due := make([]uint64, 0, len(l.due))
-	for inode := range l.due {
-		if l.due[inode]--; l.due[inode] <= 0 {
+	var due []uint64
+	for inode, at := range l.due {
+		switch {
+		case at.After(now) && at.Sub(now) <= lateFolderRounds*lateFolderDelay:
+		case left > 0: // a new outage meanwhile: its time counts
+			l.due[inode] = now.Add(left)
+		default: // also when the clock was set back
 			due = append(due, inode)
 			delete(l.due, inode)
 		}
 	}
-	if len(l.due) > 0 {
-		rc.armLateFoldersLocked()
-	}
+	rc.armLateFoldersLocked()
 	l.mu.Unlock()
 	if len(due) == 0 {
 		return
@@ -821,8 +928,38 @@ func (rc *RedisClient) readLateFolders() {
 		return
 	}
 	for _, inode := range due {
-		(*fnp)(inode)
+		(*read)(inode)
 	}
+}
+
+// movedAway returns the rows of a folder that the server PROVES to be gone from
+// it: the file or folder still exists there, and its own record names another
+// folder as its parent, the trash or where it was moved to. That is no missing
+// answer but a statement, written in the same transaction that took the name
+// away, so a server that is half there cannot make it by accident. A file that
+// left no record (no trash) or that has more than one name (no parent in its
+// record) is not proven.
+func (rc *RedisClient) movedAway(ctx context.Context, dirInode uint64, rows []*Entry) (map[string]bool, error) {
+	proven := make(map[string]bool)
+	for ; len(rows) > 0; rows = rows[min(len(rows), attrMGetChunk):] {
+		chunk := rows[:min(len(rows), attrMGetChunk)]
+		keys := make([]string, len(chunk))
+		for i, e := range chunk {
+			keys[i] = "i" + strconv.FormatUint(e.Inode, 10)
+		}
+		vals, err := rc.readAttrs(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
+		for i, v := range vals[:min(len(vals), len(chunk))] {
+			raw, _ := v.(string)
+			parent, isDir, ok := decodeInodeParent([]byte(raw))
+			if ok && parent != 0 && parent != dirInode && isDir == chunk[i].IsDir {
+				proven[chunk[i].Path] = true
+			}
+		}
+	}
+	return proven, nil
 }
 
 // folderInode is the inode of the folder with this store key, 0 if unknown.
@@ -837,10 +974,23 @@ func (rc *RedisClient) folderInode(key string) uint64 {
 }
 
 // readAbsentLater has the folders read again that hold rows which a SCAN did
-// not see and did not remove either.
+// not see and did not remove either. After an outage that is at once: the read
+// of a folder can prove a deletion, a SCAN cannot.
 func (rc *RedisClient) readAbsentLater(rows, inRedis map[string]struct{}, removed []string) {
-	for key := range rc.foldersOfAbsentRows(rows, inRedis, removed) {
-		rc.readFolderLater(rc.folderInode(key))
+	folders := rc.foldersOfAbsentRows(rows, inRedis, removed)
+	outage := rc.RecentlyDegraded(outageRest)
+	read := rc.keyspaceRequeue.Load()
+	for key := range folders {
+		inode := rc.folderInode(key)
+		switch {
+		case inode == 0:
+		case !outage:
+			rc.readFolderLater(inode)
+		case read != nil && len(folders) <= lateFolderMax:
+			(*read)(inode)
+		default:
+			rc.readFolderAfterOutage(inode)
+		}
 	}
 }
 
