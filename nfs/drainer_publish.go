@@ -76,7 +76,7 @@ type replaceExpect struct {
 	ino     uint64
 	mtimeNs int64
 	size    int64
-	ctimeNs int64 // 0: not known
+	ctimeNs int64 // 0: not known; negative: not after it (knownBase)
 }
 
 func expectOf(base metadata.SpoolBase) *replaceExpect {
@@ -84,6 +84,10 @@ func expectOf(base metadata.SpoolBase) *replaceExpect {
 }
 
 func (r *replaceExpect) matches(st *unix.Stat_t) bool {
+	if r.ctimeNs < 0 {
+		return st.Mode&unix.S_IFMT == unix.S_IFREG && uint64(st.Ino) == r.ino && //nolint:unconvert // int types differ on Darwin
+			st.Size == r.size && sinceHeard(st, r.mtimeNs, -r.ctimeNs)
+	}
 	return st.Mode&unix.S_IFMT == unix.S_IFREG && uint64(st.Ino) == r.ino &&
 		st.Mtim.Nano() == r.mtimeNs && st.Size == r.size && (r.ctimeNs == 0 || st.Ctim.Nano() == r.ctimeNs)
 }
@@ -948,7 +952,7 @@ func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	if e.IsDir {
 		return metadata.SpoolBase{}, epoch
 	}
-	weak := metadata.SpoolBase{Kind: metadata.SpoolBaseWeak, MtimeNs: e.Mtime.Unix() * 1e9, Len: e.Size}
+	weak := metadata.SpoolBase{Kind: metadata.SpoolBaseWeak, MtimeNs: rowMtimeNs(e), Len: e.Size}
 	if pin.IsOffline() {
 		return weak, epoch
 	}

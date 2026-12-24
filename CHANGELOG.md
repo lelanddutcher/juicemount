@@ -4,6 +4,18 @@
 
 ### App
 
+- Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
+  to `X`. Offline, that save blocked the app until the link was back, or ended
+  with an I/O error or "Operation not permitted", because the app asked the
+  server to delete or rename files that were only on this Mac. Now such a save
+  ends at once, also with Finder tags, over a file that another app has open,
+  and several times in a row. When the link is back the server gets the last
+  save. If a teammate changed the file meanwhile, that change stays and the save
+  becomes a conflict copy beside it.
+- Offline, deleting or renaming a file that is on the server answers at once
+  with "Device not configured" and changes nothing. It waited for a minute or
+  more before. Deleting a file that an app still has open shows no error, and
+  the file stays: macOS does not tell the server that it means a delete.
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole

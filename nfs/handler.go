@@ -5571,6 +5571,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if spool := jfs.handler.spool.Load(); spool != nil && (spool.ReadFaultUnder(oldpath) || spool.ReadFaultUnder(newpath)) {
 		return syscall.EIO // unresolved saved bytes require explicit recovery
 	}
+	save := jfs.handler.localSave(oldpath)
+	if pin.IsOffline() && oldpath != newpath {
+		if err := jfs.handler.renameOffline(oldpath, newpath, save); err != nil {
+			return err
+		}
+	}
 	// A backend rename into a folder that is still pending (spooled_mkdir.go)
 	// needs that folder, and its pending parents, on the volume first. This
 	// operation owns newpath, which covers them, so the drainer creates them
@@ -5579,7 +5585,8 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if spool := jfs.handler.spool.Load(); spool != nil && oldpath != newpath && spool.pendingAncestor(newpath) {
 		src := jfs.handler.store.LookupByPath(oldpath)
 		_, srcPending := spool.pendingDir(oldpath)
-		local := src != nil && src.LocalOnly && jfs.handler.store.LookupByPath(newpath) == nil &&
+		dest := jfs.handler.store.LookupByPath(newpath)
+		local := src != nil && src.LocalOnly && (dest == nil || (dest.Mode.IsRegular() && save.onlyHere())) &&
 			(srcPending || (!src.IsDir && spool.HasPending(oldpath)))
 		if !local {
 			drainer := jfs.handler.drainer.Load()
@@ -5694,6 +5701,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	migrated := 0
 	var source uint64 // see settleRename
+	var known *knownFile
+	if save.waits && destEntry != nil && destEntry.Mode.IsRegular() {
+		known = jfs.handler.knownFile(newpath, destEntry)
+	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		// Cancel any active destination entry UNCONDITIONALLY (adversarial-
 		// review BUG C) — gating on LookupActive missed rows recovered at
@@ -5707,7 +5718,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if cancelErr != nil {
 			return cancelErr
 		}
-		n, needSignal, err := spool.MigrateForRename(oldpath, newpath)
+		n, needSignal, err := spool.migrateForRename(oldpath, newpath, known)
 		if err != nil {
 			op.poison = true // a failed durable migration needs recovery
 			jmlog.Warn("rename: spool migration failed — failing RPC",
@@ -5782,6 +5793,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if pendingSource && destEntry == nil {
 		skipFUSERename = true
 	}
+	// A save that was never sent takes the name of another file: the volume has
+	// nothing to rename, and the upload replaces that file.
+	here := save.onlyHere() || (pin.IsOffline() && save.waits)
+	if migrated > 0 && here && destEntry != nil && uploaded == nil {
+		skipFUSERename = true
+	}
 	if !skipFUSERename {
 		// The rename's ctime change is this client's own, on every branch
 		// below (metadata/mtime_span.go; review N2 of #99).
@@ -5791,6 +5808,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		if err := move(oldpath, newpath); err != nil && !(migrated > 0 && os.IsNotExist(err)) {
 			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0, &source)
+			if !landed && migrated == 0 && hiddenRenameFailed(newpath) {
+				op.mutated = false
+				return jfs.handler.keepOpenFile(oldpath, newpath)
+			}
 			if !landed {
 				if lookErr != nil && !os.IsNotExist(err) {
 					op.mutated = true // the volume did not say; it may have happened
@@ -5911,11 +5932,18 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 				// the volume and record what it shows. A file that has the old
 				// name now is another client's.
 				source = renameDone
-				moved, settleErr := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0, &source)
+				settle := func() (bool, error) {
+					if skipFUSERename && here && pin.IsOffline() {
+						err := jfs.handler.settleHere(oldpath, newpath)
+						return err == nil, err
+					}
+					return jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0, &source)
+				}
+				moved, settleErr := settle()
 				if settleErr != nil || !moved {
 					op.mutated = settleErr != nil
 					op.settle = func() error {
-						_, err := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0, &source)
+						_, err := settle()
 						return err
 					}
 					return err
@@ -6010,6 +6038,14 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	if err := jfs.removeKind(filename, rmdir); err != nil {
 		return err
 	}
+	save := jfs.handler.localSave(filename)
+	skipBackendRemove := save.onlyHere()
+	if pin.IsOffline() {
+		var err error
+		if skipBackendRemove, err = jfs.handler.removeOffline(filename, save); err != nil {
+			return err
+		}
+	}
 
 	// Invalidate both read caches BEFORE the entry is evicted below (so the
 	// inode is still resolvable for the slice-cache drop).
@@ -6031,7 +6067,6 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 
 	// A folder MKDIR created that is not on the volume yet: dropping its row
 	// is the whole remove. It must be empty, as on the volume.
-	skipBackendRemove := false
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		if row, ok := spool.pendingDir(filename); ok {
 			children, err := jfs.handler.store.ListChildren(filename)
@@ -6072,6 +6107,9 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		jfs.handler.noteEnded(e)
 	}
 	op.checkpoint("publish", filename)
+	if skipBackendRemove {
+		op.settle = func() error { return jfs.handler.store.Delete(filename) } // the volume has no part in it
+	}
 
 	// Evict the live namespace immediately AFTER the dentry is gone. The
 	// deleted shadow keeps a retained NFS handle safe without relisting the old

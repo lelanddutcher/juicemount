@@ -135,11 +135,15 @@ func (h *JuiceMountHandler) writeParent(ctx context.Context, me MetaEngine, rel 
 	return ref, base, err
 }
 
+// The changes of names that go through the mount. Tests put a mount there that
+// does not answer.
+var mountRename, mountRemove = os.Rename, os.Remove
+
 // fsRename is os.Rename of two volume paths.
 func (h *JuiceMountHandler) fsRename(oldrel, newrel string) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		return os.Rename(path.Join(h.fusePath, oldrel), path.Join(h.fusePath, newrel))
+		return mountRename(path.Join(h.fusePath, oldrel), path.Join(h.fusePath, newrel))
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
@@ -158,7 +162,7 @@ func (h *JuiceMountHandler) fsRename(oldrel, newrel string) error {
 func (h *JuiceMountHandler) fsRemove(rel string) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		return os.Remove(path.Join(h.fusePath, rel))
+		return mountRemove(path.Join(h.fusePath, rel))
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
