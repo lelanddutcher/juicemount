@@ -3007,6 +3007,10 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 	if (set&(SetAttrUID|SetAttrGID)) != 0 && (set&SetAttrMode) != 0 {
 		attr.Mode |= (cur.Mode & 06000)
 	}
+	set, st := m.jmSetOwner(ctx, set, cur, attr)
+	if st != 0 {
+		return nil, st
+	}
 	var changed bool
 	if (cur.Mode&06000) != 0 && (set&(SetAttrUID|SetAttrGID)) != 0 {
 		clearSUGID(ctx, &dirtyAttr, attr)

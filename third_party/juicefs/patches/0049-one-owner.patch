@@ -46,7 +46,17 @@
  	// ref: https://github.com/torvalds/linux/blob/e5eb28f6d1afebed4bb7d740a797d0390bd3a357/fs/namei.c#L352-L357
  	// dont check acl if mask is 0
  	if attr.AccessACL != aclAPI.None && (attr.Mode&00070) != 0 {
-@@ -3009,7 +3013,7 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
+@@ -3003,13 +3007,17 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
+ 	if (set&(SetAttrUID|SetAttrGID)) != 0 && (set&SetAttrMode) != 0 {
+ 		attr.Mode |= (cur.Mode & 06000)
+ 	}
++	set, st := m.jmSetOwner(ctx, set, cur, attr)
++	if st != 0 {
++		return nil, st
++	}
+ 	var changed bool
+ 	if (cur.Mode&06000) != 0 && (set&(SetAttrUID|SetAttrGID)) != 0 {
+ 		clearSUGID(ctx, &dirtyAttr, attr)
  		changed = true
  	}
  	if set&SetAttrGID != 0 {
@@ -55,7 +65,7 @@
  			return nil, syscall.EPERM
  		}
  		if cur.Gid != attr.Gid {
-@@ -3039,7 +3043,7 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
+@@ -3039,7 +3047,7 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
  			dirtyAttr.Mode = attr.Mode&07000 | rule.GetMode()
  			changed = true
  		} else if attr.Mode != cur.Mode {
@@ -64,7 +74,7 @@
  				(cur.Mode&01777 != attr.Mode&01777 || attr.Mode&02000 > cur.Mode&02000 || attr.Mode&04000 > cur.Mode&04000) {
  				return nil, syscall.EPERM
  			}
-@@ -3048,17 +3052,17 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
+@@ -3048,17 +3056,17 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
  		}
  	}
  	if set&SetAttrAtimeNow != 0 || (set&SetAttrAtime) != 0 && attr.Atime < 0 {
@@ -85,7 +95,7 @@
  			return nil, syscall.EACCES
  		}
  		dirtyAttr.Atime = attr.Atime
-@@ -3066,17 +3070,17 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
+@@ -3066,17 +3074,17 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
  		changed = true
  	}
  	if set&SetAttrMtimeNow != 0 || (set&SetAttrMtime) != 0 && attr.Mtime < 0 {

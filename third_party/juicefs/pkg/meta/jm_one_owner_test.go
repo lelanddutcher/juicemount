@@ -121,6 +121,24 @@ func TestJMOneOwner(t *testing.T) {
 					if attr.Uid != me {
 						t.Errorf("a new file belongs to %d, not to the user who made it", attr.Uid)
 					}
+					// The owner's number. A kernel mount calls every file the user's own, so
+					// it lets a chown to the own number through (cp -p, chown).
+					for _, thing := range []Ino{file, readOnly, locked} {
+						ok("chown to myself", m.SetAttr(c.ctx, thing, SetAttrUID, 0, &Attr{Uid: me}))
+						ok("chown to myself with the group", m.SetAttr(c.ctx, thing, SetAttrUID|SetAttrGID, 0, &Attr{Uid: me, Gid: 20}))
+						if st := m.SetAttr(c.ctx, thing, SetAttrUID, 0, &Attr{Uid: 7}); st != syscall.EPERM {
+							t.Errorf("a new owner: %v", st)
+						}
+						ok("attributes", m.GetAttr(root, thing, &attr))
+						if attr.Uid != owner {
+							t.Errorf("a chown gave the thing of user %d to user %d", owner, attr.Uid)
+						}
+					}
+					ok("chown by root", m.SetAttr(root, file, SetAttrUID, 0, &Attr{Uid: 7}))
+					ok("attributes", m.GetAttr(root, file, &attr))
+					if attr.Uid != 7 {
+						t.Errorf("root gave the file to user 7, it has %d", attr.Uid)
+					}
 					if byKernel {
 						return // the kernel refuses these before JuiceFS sees them
 					}
@@ -129,9 +147,6 @@ func TestJMOneOwner(t *testing.T) {
 					}
 					if st := m.Create(c.ctx, locked, "new", 0644, 0, 0, &ino, &Attr{}); st != syscall.EACCES {
 						t.Errorf("new file in a read-only folder of user %d: %v", owner, st)
-					}
-					if st := m.SetAttr(c.ctx, file, SetAttrUID, 0, &Attr{Uid: 7}); st != syscall.EPERM {
-						t.Errorf("a new owner: %v", st)
 					}
 				})
 			}

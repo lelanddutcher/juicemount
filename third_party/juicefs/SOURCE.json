@@ -423,7 +423,7 @@
       "upstream_sha256": "ba7e06aad4853d8522423f9b3e5048954dd3a8cef970ed3e3118045c4ea71028"
     },
     "pkg/meta/base.go": {
-      "sha256": "31e4c442bedce3bfd1387d6999c2b9bd17840a9fedd722af00e829b7f7ffd94d",
+      "sha256": "dc50267b1b2f380e6e751f816857b4e015befb442a17b49ebae45ae15bc46070",
       "upstream_sha256": "0c1f39c842258034ccd278066f11c09fa840519ad526e6f22f0c4ce90aa46b35"
     },
     "pkg/meta/base_test.go": {
@@ -1148,8 +1148,8 @@
     "pkg/jmengine/wire/wire_test.go": "c72f9d5e48a7c0198fc04bf3350c077f546dd6f8246238f9c350d70fc128f7af",
     "pkg/jmsignal/jmsignal.go": "f06bc817d1e03cd66d10159ad282057ce22aa64ce0fa89562c6e3b06b37d3348",
     "pkg/meta/jm_create_file.go": "6d1b6c2c87c5c121a12e45dbf040a7ae411bde505dc40b077dc8845664f0db1d",
-    "pkg/meta/jm_one_owner.go": "d74298b7df57119ffbdebca7fef07729bf4e8ce086087d9179e5405efb31a056",
-    "pkg/meta/jm_one_owner_test.go": "a03d47f161bd209cbb6a83c990b022f624c29a8c9e4d8b59f2dd6f98cd0c3d7d",
+    "pkg/meta/jm_one_owner.go": "e4415ad69444c52efb74d6c75706273c3a426936786c97e71c3cf4cd2838b0e4",
+    "pkg/meta/jm_one_owner_test.go": "b48e07734fc7f688ec6c08af85b267b8b9ff244937da6c9c4360e1e072d17367",
     "pkg/meta/jm_open_round_trips_test.go": "099ccb8f92b9197be9fdea95e49a0d7c5fedb8918d39559083d9e9c8c71e0591",
     "pkg/meta/jm_pin_ops.go": "03c38dc0341f5ea58172baa76239076012fcab52d96de75a0825bd1b5d895651",
     "pkg/meta/jm_read_compaction.go": "1fee7cde72f0a4f1a3d4dbc8d456b2ee549eec664dc31b46f20795871328f62e",
@@ -1261,7 +1261,7 @@
     "patches/0043-sync-login-from-environment.patch": "9795b7e46ed3786e8d2e0309f522a0807e37befd22a22fa9a7fc237507881ce4",
     "patches/0044-control-exchange-answers.patch": "a14cc16fcde1eee1c762064a1fefc3c2e0ad74de7a578814864e3089841ba466",
     "patches/0045-idle-writer-length.patch": "0a599045682c13200b8ed0dc23e59eff3c87b036ccc63f6870d2550decda9462",
-    "patches/0049-one-owner.patch": "e8ceda0427b94e90adba05ff130542ae3927aa5f4fe4b397b037478847c4fdeb"
+    "patches/0049-one-owner.patch": "fe6096dacf8d63ff94294ca711a5d648df2ffa9ed1b660a7ff08231a944259c4"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",
