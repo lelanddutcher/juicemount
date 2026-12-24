@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -201,6 +202,45 @@ func TestAFailedQuitWithTheAppOpenBringsTheVolumeBack(t *testing.T) {
 		}
 		m.whole()
 	})
+}
+
+// The volume comes back after the failed Quit, and its first starts fail before
+// they have written anything down.
+func TestTheVolumeComesBackAfterAFailedQuitAndTwoFailedStarts(t *testing.T) {
+	m := newStuckMac(t, "direct", "an upload hangs", "quit", 1)
+	start, tries := startServingEngine, 0
+	startServingEngine = func(raw string, real func() string) string {
+		if tries++; tries <= 2 {
+			return "error: cannot read the settings"
+		}
+		return start(raw, real)
+	}
+	t.Cleanup(func() { startServingEngine = start })
+	m.appOpen()
+	m.service()
+	m.over()
+	if !m.comesBack(20*time.Second) || tries != 3 {
+		t.Fatalf("the volume stays away after %d starts: %s", tries, recoveryStatus())
+	}
+	m.whole()
+}
+
+// A start that is repeated has pauses of up to a minute. While it waits for an old
+// stop they stay at 15 seconds.
+func TestTheRepeatsOfAStartLookAtAnUnfinishedStopOften(t *testing.T) {
+	m := newStuckMac(t, "direct", "a call of the volume hangs", "quit", 1)
+	if r := m.call("start"); r.Text != stopNotFinished {
+		t.Fatalf("%+v", r)
+	}
+	var pauses []time.Duration
+	waitForRecovery = func(_ context.Context, pause time.Duration) bool {
+		pauses = append(pauses, pause)
+		return len(pauses) < 6
+	}
+	startUntilItRuns(context.Background())
+	if len(pauses) != 6 || slices.Max(pauses) != 15*time.Second {
+		t.Fatalf("pauses %v", pauses)
+	}
 }
 
 // finished waits until the service has ended the stop, and gives it time for a
