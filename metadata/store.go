@@ -277,6 +277,9 @@ type Store struct {
 	// fallback. It is monotonic for the Store lifetime.
 	cacheEvicted atomic.Bool
 
+	// How many modes changed, and how many of these are on disk (UpdateMode).
+	modeChanges, modesOnDisk atomic.Int64
+
 	// spoolStore is the sibling SpoolStore over the SAME *sql.DB (both created
 	// from store.DB(); see the shared-DB note on Open). Wired via
 	// SetSpoolStore. Used ONLY by BatchDrainComplete, which must hold
@@ -3034,11 +3037,19 @@ func (s *Store) setSizeExact(entryPath string, size int64, mtime time.Time, publ
 // else, and the upload takes it from here.
 func (s *Store) UpdateMode(entryPath string, mode fs.FileMode) error {
 	changed, err := s.updateMode(entryPath, mode)
-	if err != nil || !changed {
+	if err != nil {
 		return err
+	}
+	// A mode that the row has already can be of a request whose flush failed, or
+	// still runs.
+	last := s.modeChanges.Load()
+	if !changed && s.modesOnDisk.Load() >= last {
+		return nil
 	}
 	if err := s.FlushLog(); err != nil {
 		return fmt.Errorf("the mode of %q is not on disk: %w", entryPath, err)
+	}
+	for on := s.modesOnDisk.Load(); on < last && !s.modesOnDisk.CompareAndSwap(on, last); on = s.modesOnDisk.Load() {
 	}
 	return nil
 }
@@ -3065,6 +3076,7 @@ func (s *Store) updateMode(entryPath string, mode fs.FileMode) (changed bool, er
 	if err != nil {
 		return false, fmt.Errorf("update mode %q: %w", entryPath, err)
 	}
+	s.modeChanges.Add(1)
 
 	s.mu.Lock()
 	if e, ok := s.pathCache[entryPath]; ok {

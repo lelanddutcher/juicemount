@@ -54,8 +54,48 @@ func TestModeIsFlushed(t *testing.T) {
 		t.Fatalf("the same mode again: %d flushes, %v", n.Load(), err)
 	}
 	testLogSync = func(*os.File) error { return errors.New("the disk is full") }
-	if err := s.UpdateMode("a.txt", 0o640); err == nil {
-		t.Fatal("a mode that is not on disk was answered as done")
+	for range 2 { // the client sends it again
+		if err := s.UpdateMode("a.txt", 0o640); err == nil {
+			t.Fatal("a mode that is not on disk was answered as done")
+		}
+	}
+	n = countLogFlushes(t, nil)
+	testLogSync = func(*os.File) error { n.Add(1); return nil }
+	for range 2 {
+		if err := s.UpdateMode("a.txt", 0o640); err != nil || n.Load() != 1 {
+			t.Fatalf("the disk has room again: %d flushes, %v", n.Load(), err)
+		}
+	}
+}
+
+// Two requests for one mode: the second is not answered before the mode is on disk.
+func TestSameModeWaitsForItsFlush(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Insert(MakeEntry("a.txt", false, 0, time.Now(), 4711)); err != nil {
+		t.Fatal(err)
+	}
+	begun, goOn := make(chan struct{}, 10), make(chan struct{})
+	countLogFlushes(t, func() { begun <- struct{}{}; <-goOn })
+	done := make(chan error, 2)
+	go func() { done <- s.UpdateMode("a.txt", 0o600) }()
+	<-begun
+	go func() { done <- s.UpdateMode("a.txt", 0o600) }()
+	select {
+	case <-done:
+		close(goOn)
+		<-done
+		t.Fatal("a mode whose flush still runs was answered as done")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(goOn)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
 	}
 }
 

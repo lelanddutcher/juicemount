@@ -4192,6 +4192,9 @@ func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 	if e.file == nil || e.shutdownSealed || e.rec.idleSaid || e.endedAlone() || e.rec.off || e.punchedEnd != 0 || !e.idleLocked(idle) {
 		return
 	}
+	if !e.rec.ends && time.Since(e.lastWrite.Load()) < idle {
+		return // only silence says that it ended: the whole idle time, not the short one
+	}
 	if err := e.commitLocked(true); err != nil {
 		jmlog.Warn("spool: the record of a save that ended offline could not be written", "path", e.nfsPath, "error", err.Error())
 		return

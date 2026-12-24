@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1214,7 +1215,7 @@ func TestWhichLostCopyComesBack(t *testing.T) {
 		if report, err := r.softStart(); err != nil || report.WritingResumed != 0 || report.SetAside != 1 {
 			t.Fatalf("start %d: %+v, %v", start, report, err)
 		}
-		if f := r.aside()[e.SpoolFilePath()]; start == 1 && f.Path != "b.mov" {
+		if f := r.aside()[e.SpoolFilePath()]; f.Path != "b.mov" || !strings.Contains(f.Reason, "power") {
 			t.Fatalf("the copy is listed as %+v", f)
 		}
 		if line := r.store.LookupByPath("b.mov"); start == 1 && (line == nil || line.Inode != 4711) {
@@ -1252,4 +1253,34 @@ func TestWhichLostCopyComesBack(t *testing.T) {
 		t.Fatalf("the refused copy is listed as %+v", f)
 	}
 	wantRow(t, r.closed("e.mov"), metadata.DrainReady, newer)
+}
+
+// Offline, only silence says that this copy ended: 4 of 40 MiB, with the COMMIT that
+// a client sends by itself. A card reader or a disk that wakes up is silent for some
+// seconds. The half file must not go up, so the whole idle time counts, not the
+// short one for small and committed files.
+func TestOfflinePauseIsNoEnd(t *testing.T) {
+	for _, c := range []struct {
+		pause time.Duration
+		ended bool
+	}{{6 * time.Second, false}, {29 * time.Second, false}, {31 * time.Second, true}} {
+		r := newCrashRig(t)
+		e := r.create("copy.mov")
+		r.write(e, 0, randomBytes(302, 4<<20))
+		r.commit(e)
+		e.lastWrite.Store(time.Now().Add(-c.pause))
+		e.endIfIdle(30 * time.Second)
+		if e.rec.idleSaid != c.ended {
+			t.Errorf("a pause of %v: ended=%v, want %v", c.pause, e.rec.idleSaid, c.ended)
+		}
+		r.otherBoot()
+		if _, err := r.softStart(); err != nil {
+			t.Fatal(err)
+		}
+		if up := r.row("copy.mov").DrainState == metadata.DrainReady || r.row("copy.mov").DrainState == metadata.DrainWriting; up != c.ended {
+			t.Errorf("a pause of %v, then a power cut: the copy goes up=%v (%s)", c.pause, up, r.row("copy.mov").DrainState)
+		}
+		testBootID.Store(nil)
+		r.spool.ended.die()
+	}
 }
