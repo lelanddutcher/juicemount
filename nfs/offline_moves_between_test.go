@@ -567,11 +567,12 @@ func TestGiveUpInTheMiddle(t *testing.T) {
 		"Blender, refused":     {syscall.EROFS, blenderSaves("x", moveSaves[0]), aside, files{"x": moveOld, "x (conflict)": moveSaves[0], "y": moveBackup}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			for _, first := range []string{"x", "y"} { // the one with the lower number
+			for _, order := range [][]string{{"x", "y"}, {"y", "x"}} { // of their numbers
 				giveUpAfter(t, 200*time.Millisecond, 400*time.Millisecond)
 				a := startOfflineApp(t)
-				a.onServer("/"+first, map[string][]byte{"x": moveOld, "y": moveBackup}[first])
-				a.allOnServer(files{"x": moveOld, "y": moveBackup}, "")
+				for _, name := range order {
+					a.onServer("/"+name, files{"x": moveOld, "y": moveBackup}[name])
+				}
 				a.offline()
 				a.steps(tc.steps...)
 				var no atomic.Pointer[syscall.Errno]

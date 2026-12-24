@@ -240,7 +240,8 @@ func caseOfflineMove(l *lab, r *result) {
 				}
 			}
 			for name := range want {
-				must(writeSynced(filepath.Join(dir, name), want[name]), "a file of the server")
+				// By rename: the handle of a save that became a conflict copy only reads.
+				must(saveByRename(filepath.Join(dir, name), want[name]), "a file of the server")
 			}
 			must(l.drained(l.drainLimit()), "the upload for the next round")
 			time.Sleep(3 * time.Second)
