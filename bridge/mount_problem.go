@@ -37,9 +37,16 @@ func noteMountResult(err error) {
 func mountProblemOf(err error) *mountProblem {
 	var occupied *nfscustody.OccupiedError
 	var declined *nfscustody.PromptDeclinedError
+	var foreign *nfscustody.ForeignFolderError
 	switch {
 	case errors.As(err, &occupied):
 		return &mountProblem{Kind: mountProblemFiles, Text: "The volume is not mounted. " + occupied.Error()}
+	case errors.As(err, &foreign):
+		kind := mountProblemPassword
+		if foreign.Refused { // the password does not help
+			kind = mountProblemOther
+		}
+		return &mountProblem{Kind: kind, Text: "The volume is not mounted. " + foreign.Error()}
 	case errors.As(err, &declined), errors.Is(err, nfscustody.ErrNeedsAdministrator):
 		return &mountProblem{Kind: mountProblemPassword,
 			Text: "The volume is not mounted. macOS needs your password once to make its folder."}
