@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 )
 
@@ -80,7 +81,8 @@ func (jfs *juiceFS) WriteTurn(ctx context.Context, filename string, waits func()
 // A WRITE also waits while the names of a failed operation are settled, up to
 // settleGrace. When one WRITE of a save fails because the server is away for a
 // moment, an error for those behind it would make the Mac throw their bytes away.
-// After that the open tells what is wrong. A look does not wait for that: the
+// After that the open tells what is wrong, and so it does without a link: the write is
+// refused then in any case. A look does not wait for that: the
 // answer is "try later" or an I/O error, at once (readErrorLocked).
 func (c *namespaceCoordinator) awaitFree(name string, wait gateWait, since time.Time) error {
 	for {
@@ -120,7 +122,7 @@ func (c *namespaceCoordinator) held(name string, look bool) (held bool, again ti
 	again = settleGrace
 	for op, names := range c.active {
 		// The settle loop works on the names, or the drainer will (settles).
-		if op.failed && (look || !op.settling && !op.settles || time.Since(op.failedAt) >= settleGrace) {
+		if op.failed && (look || !op.settling && !op.settles || op.settles && pin.IsOffline() || time.Since(op.failedAt) >= settleGrace) {
 			continue
 		}
 		for _, other := range names {

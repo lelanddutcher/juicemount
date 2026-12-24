@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"path"
 	"strings"
 	"sync"
@@ -479,9 +480,17 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespacePreDeadline)
 		return zero, errFUSETimeout
 	}
+	hold := h.holdAnswer()
+	defer hold.end()
 	op := h.namespace.begin(names)
-	if op == nil {
-		return zero, h.namespace.refusal(names...)
+	for op == nil {
+		err := h.namespace.refusal(names...)
+		if !errors.Is(err, errFUSETimeout) || !hold.wait() {
+			return zero, err
+		}
+		if op = h.namespace.begin(names); op != nil {
+			deadline = time.Now().Add(max(time.Until(deadline), mutationOpTimeout()))
+		}
 	}
 	if time.Until(deadline) <= 0 {
 		op.finish(nil)
@@ -514,14 +523,23 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 	}()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	select {
-	case result := <-results:
-		<-done
-		return result.value, h.heldUploads.refusal(result.err)
-	case <-timer.C:
-		close(abandoned)
-		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)
-		return zero, errFUSETimeout
+	for {
+		select {
+		case result := <-results:
+			<-done
+			if hold.lostAnswer(result.err) {
+				return result.value, errFUSETimeout
+			}
+			return result.value, h.heldUploads.refusal(result.err)
+		case <-timer.C:
+			if hold.more() {
+				timer.Reset(holdLook)
+				continue
+			}
+			close(abandoned)
+			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)
+			return zero, errFUSETimeout
+		}
 	}
 }
 
