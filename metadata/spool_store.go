@@ -1974,13 +1974,14 @@ func (s *SpoolStore) ClaimUploaded(id int64, ino uint64, mtimeNs, ctimeNs, lengt
 	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length, Uploaded: true}, false)
 }
 
-// MoveUploaded follows this Mac's own rename of the uploaded file, which changes
-// nothing but the change time. It reports whether the row had that record.
+// MoveUploaded follows this Mac's own rename of the claimed file, which changes
+// nothing but the change time. The record can be of the finished upload, or of the
+// file before the first write to it. It reports whether the row had that record.
 func (s *SpoolStore) MoveUploaded(id int64, ino uint64, fromCtimeNs, toCtimeNs int64) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	res, err := s.db.Exec(`UPDATE spool_entries SET claim_ctime_ns=?
-	 WHERE id=? AND base_ino=? AND base_ctime_ns=? AND claim_done=1 AND claim_ctime_ns=?`,
+	 WHERE id=? AND base_ino=? AND base_ctime_ns=? AND claim_ctime_ns=?`,
 		toCtimeNs, id, int64(ino), spoolBaseCtimeClaim, fromCtimeNs)
 	if err != nil {
 		return false, fmt.Errorf("spool move uploaded %d: %w", id, err)
@@ -2173,6 +2174,10 @@ const SpoolCloneHoldReason = "copied_from_other_mac"
 func (s *SpoolStore) HoldRowsCopiedFromOtherMac() (int64, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	// The other Mac looks after the files that its uploads left on the server.
+	if _, err := s.db.Exec(`DELETE FROM spool_sent_files`); err != nil {
+		return 0, fmt.Errorf("spool clone hold: %w", err)
+	}
 	res, err := s.db.Exec(`UPDATE spool_entries SET clone_hold=?, updated_at=?
 	 WHERE drain_state<>? AND clone_hold=''`, SpoolCloneHoldReason, time.Now().Unix(), DrainDone)
 	if err != nil {

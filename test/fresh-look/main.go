@@ -540,7 +540,7 @@ func (l *lab) look(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("refuse"))
 			return
 		}
-	} else if at == "open" && f.Save == "rename" {
+	} else if at == "open" && (f.Save == "rename" || f.Save == "twice") {
 		// The look directly before the replacing rename decides. This one can
 		// refuse already, and then that one does not come.
 		f.mu.Lock()
@@ -586,11 +586,11 @@ func (l *lab) trial(f *file) error {
 				(f.Change != "samedate" || a.Mtime.Nseconds != uint32(st.Mtim.Nsec))
 			f.mu.Unlock()
 		}
-		if f.Save == "rename" || strings.HasPrefix(f.Save, "again") && !f.saved && f.again == 0 {
+		if f.Save == "rename" || f.Save == "twice" || strings.HasPrefix(f.Save, "again") && !f.saved && f.again == 0 {
 			if err := c.put(f.Name+".tmp", body("OURS", f.Name, f.size), time.Time{}); err != nil {
 				return err
 			}
-			if f.Save == "rename" {
+			if f.Save == "rename" || f.Save == "twice" {
 				f.mu.Lock()
 				f.saved = true
 				f.mu.Unlock()
@@ -617,6 +617,16 @@ func (l *lab) trial(f *file) error {
 	}
 	time.Sleep(500 * time.Millisecond)
 	switch {
+	case f.Save == "twice": // the change comes between two saves, before any upload
+		if f.T >= 4 {
+			return errors.New("the first save is uploaded after 5 s: use a shorter T")
+		}
+		if err := save(); err != nil {
+			return err
+		}
+		l.change(f)
+		time.Sleep(secs(f.T))
+		return save()
 	case f.Save == "direct":
 		l.change(f)
 		time.Sleep(time.Until(f.changed.Add(secs(f.T))))
@@ -723,7 +733,7 @@ func run(args []string) error {
 	fs.IntVar(&l.n, "n", 20, "files in each cell")
 	listen := fs.String("listen", "127.0.0.1:21060", "where the server asks")
 	ts := fs.String("t", "0.1,1,5,9,15,30,55", "")
-	saves := fs.String("saves", "rename,direct,again,again-big", "rename, direct, again, again-big, offline")
+	saves := fs.String("saves", "rename,direct,again,again-big", "rename, twice, direct, again, again-big, offline")
 	changes := fs.String("changes", "inplace,rename,samedate", "")
 	_ = fs.Parse(args)
 	http.HandleFunc("/look", l.look)

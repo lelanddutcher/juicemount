@@ -855,6 +855,8 @@ func (d *Drainer) dispatchLoop() {
 			}
 		}
 		unsettled = d.finishHeldWork(rt)
+		sentWait := d.settleSentFiles(rt)
+		unsettled = unsettled || len(sentWait) > 0
 		// The initial online wake must also recover symlinks persisted by a
 		// prior process. Only retry while unresolved; busy file-drain wakes
 		// must not issue an unbounded SQLite query for an empty link queue.
@@ -905,7 +907,7 @@ func (d *Drainer) dispatchLoop() {
 				}
 				// A file waits for its pending folder (created above, or
 				// on a later round when a lease or the link blocks it).
-				if d.spool.pendingAncestor(row.NFSPath) {
+				if d.spool.pendingAncestor(row.NFSPath) || sentWait[row.NFSPath] {
 					continue
 				}
 				if _, unread := d.spool.isUnread(row.ID); unread {

@@ -6,7 +6,7 @@
 #   FL_N=20 FL_T="0.1,1,5"            files in each cell; seconds before our look
 #   FL_WHO=plain|mac|webdav           who the teammate is
 #   FL_FEED=on|off                    does the news of the change reach this Mac
-#   FL_SAVES=rename,direct,offline    how this Mac saves (see README.md)
+#   FL_SAVES=rename,twice,direct,offline  how this Mac saves (see README.md)
 #   FL_CHANGES=inplace,rename,samedate  how the teammate changes the file
 #   FL_LEASES=passthrough|enforce     two Macs behind the server's proxy, which gives one Mac at a time a project
 #   FL_JM5=/path/to/jm5               another build of the server (a before/after)
