@@ -5803,15 +5803,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		known = jfs.handler.knownFile(newpath, destEntry, offline)
 	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
-		rowMoved := func() {}
-		if save.waits && oldpath != newpath {
-			spool.sent.mu.Lock() // until the row has its new base
-			rowMoved = sync.OnceFunc(spool.sent.mu.Unlock)
-			defer rowMoved()
-			if err := jfs.handler.keepSent(oldpath, save, newpath, known, offline); err != nil {
-				return err // nothing has changed yet
-			}
+		rowMoved, err := jfs.handler.keepSent(oldpath, save, newpath, known, offline)
+		if err != nil {
+			return err // nothing has changed yet
 		}
+		defer rowMoved()
 		// Cancel any active destination entry UNCONDITIONALLY (adversarial-
 		// review BUG C) — gating on LookupActive missed rows recovered at
 		// boot, which are deliberately NOT re-indexed (RecoverOnBoot): a
@@ -5909,9 +5905,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		skipFUSERename = true
 	}
 	// A save that was never sent takes the name of another file: the volume has
-	// nothing to rename, and the upload replaces that file.
+	// nothing to rename, and the upload replaces that file. Without a link no save is
+	// moved there now, also when its upload began (sent_files.go).
 	here := save.onlyHere(offline) || (offline && save.waits)
-	if migrated > 0 && here && destEntry != nil && uploaded == nil {
+	if migrated > 0 && uploaded == nil && here && (offline || destEntry != nil) {
 		skipFUSERename = true
 	}
 	if !skipFUSERename {

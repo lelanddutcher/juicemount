@@ -43,16 +43,13 @@ type sentFiles struct {
 	fails map[uint64]int
 }
 
-// note records what the save waiting at name can have on the server. moved: the
+// noteSent records what the save waiting at name can have on the server. moved: the
 // save gets another name now, and the server is not asked.
 func (s *SpoolStore) noteSent(name string, save localSave, moved bool) error {
 	f := metadata.SentFile{Name: name, Moved: moved, Claim: save.base}
 	if save.base.Kind == metadata.SpoolBaseReplace {
 		// Its upload can have ended without an answer. The file then has another
 		// number; its bytes say whose it is.
-		if len(save.sum) == 0 {
-			return nil
-		}
 		f.Claim.AddSent(save.sum, save.size)
 	}
 	dir := filepath.Join(s.root, sentCopiesDir)
@@ -132,7 +129,7 @@ func (d *Drainer) settleSentFiles(rt drainRoute) (wait map[string]bool) {
 		return nil
 	}
 	sent := &d.spool.sent
-	d.sweepSentCopies(files)
+	d.sweepSentCopies()
 	for _, f := range files {
 		if !f.Moved {
 			sent.mu.Lock()
@@ -172,7 +169,7 @@ func (d *Drainer) settleSentFiles(rt drainRoute) (wait map[string]bool) {
 }
 
 // sweepSentCopies removes, once, the copies that a stopped app left.
-func (d *Drainer) sweepSentCopies(files []*metadata.SentFile) {
+func (d *Drainer) sweepSentCopies() {
 	sent := &d.spool.sent
 	if sent.swept {
 		return
@@ -327,4 +324,87 @@ func (d *Drainer) ownReplaced(rt drainRoute, row *metadata.SpoolRow, base metada
 	}
 	sent, err := d.sentIs(rt, d.sentFile(base), dest, st)
 	return false, sent, err
+}
+
+// UPLOADS THAT GO ON WITHOUT THEIR ROW.
+//
+// An upload that waits for a dead link does not see that a newer save took its name,
+// or that its save got another one. When the link is back it writes the rest into the
+// server's file. A newer upload must not look at that file before it stops, and must
+// not write into it at the same time.
+
+var errSuperseded = errors.New("a newer save took the place of this upload")
+
+// supersededWriter ends an upload after the first checkpoint at which its row is gone.
+type supersededWriter struct {
+	durableSyncWriter
+	claimed func() (bool, error)
+}
+
+func (w supersededWriter) Sync() error {
+	if err := w.durableSyncWriter.Sync(); err != nil {
+		return err
+	}
+	if ok, err := w.claimed(); err == nil && !ok {
+		return errSuperseded
+	}
+	return nil
+}
+
+// fileWriters are the uploads that write into a file of the server now.
+type fileWriters struct {
+	mu    sync.Mutex
+	inode map[int64]uint64 // by spool row
+}
+
+func (w *fileWriters) begin(row int64, inode uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.inode == nil {
+		w.inode = make(map[int64]uint64)
+	}
+	w.inode[row] = inode
+}
+
+func (w *fileWriters) end(row int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.inode, row)
+}
+
+// another reports that the upload of another row writes into the file.
+func (w *fileWriters) another(row int64, inode uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for id, at := range w.inode {
+		if at == inode && id != row {
+			return true
+		}
+	}
+	return false
+}
+
+// otherWriterPause is how long an upload waits before it looks again whether an older
+// one still writes into its file.
+const otherWriterPause = time.Second
+
+// waitForOtherWriter puts the row back. It costs the save none of its tries.
+func (d *Drainer) waitForOtherWriter(row *metadata.SpoolRow) {
+	if err := d.spool.Meta().DeferReady(row.ID, time.Now().Add(otherWriterPause)); err != nil {
+		jmlog.Warn("drain: put back an upload whose file is still written", "path", row.NFSPath, "error", err.Error())
+	}
+	d.scheduleDelayedWake(otherWriterPause)
+}
+
+// sentFileGrew reports that the file which this save replaces is still the one of an
+// earlier upload of this Mac, and that its bytes can be of that upload: JuiceFS can
+// write the rest of them long after the upload ended. The next try compares them.
+func (d *Drainer) sentFileGrew(rt drainRoute, row *metadata.SpoolRow, dest string) bool {
+	base, _ := d.rowDrainBase(row)
+	f := d.sentFile(base)
+	if f == nil {
+		return false
+	}
+	st, err := d.lookNow(rt, dest)
+	return err == nil && uint64(st.Ino) == f.Claim.Ino && sentMayBe(f, &st) //nolint:unconvert // int types differ on Darwin
 }
