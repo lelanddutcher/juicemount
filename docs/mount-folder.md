@@ -46,7 +46,8 @@ that is away does not end the volume.
   volume, so a teammate's change can show later. MacBooks always did this; with the option a Mac without a battery does it too.
 
 To turn it off, click **Stop everything**, run these two commands in Terminal and click **Start**. This holds until you log out. A number
-from 60 to 3600 in place of `0` sets another time in seconds.
+from 60 to 3600 in place of `0` sets another time in seconds. The second command is needed: JuiceMount's service goes on after a
+Quit, and it reads the value only when it starts.
 
 ```sh
 launchctl setenv JM_NFS_DEADTIMEOUT 0

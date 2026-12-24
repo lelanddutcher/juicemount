@@ -83,6 +83,10 @@ struct MenuPopoverView: View {
     @State private var helperFetchInFlight = false
     @State private var helperSetUpInFlight = false
 
+    /// The tick comes every two seconds, whether the service answers or not.
+    private static let healthQuery = OneAtATime()
+    private static let leaseQuery = OneAtATime()
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             warmupCard
@@ -231,10 +235,10 @@ struct MenuPopoverView: View {
     /// the list so a stale "being edited" line never outlives the core.
     private func refreshProjectLeases() {
         let metricsAddr = server.preferences.metricsAddr
-        DispatchQueue.global(qos: .utility).async {
+        Self.leaseQuery.run {
             var items: [ProjectLeaseItem] = []
             if let url = URL(string: "http://\(metricsAddr)/project-leases"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlFetch.data(url),
                let body = try? JSONDecoder().decode(ProjectLeaseStatusBody.self, from: data),
                body.enabled, body.supported {
                 items = (body.projects ?? []).filter { $0.state != "idle" }
@@ -392,10 +396,10 @@ struct MenuPopoverView: View {
         // BEFORE hopping to the global queue (preferences is MainActor-
         // isolated state).
         let metricsAddr = server.preferences.metricsAddr
-        DispatchQueue.global(qos: .utility).async {
+        Self.healthQuery.run {
             // /health — 4 components
             if let url = URL(string: "http://\(metricsAddr)/health"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlFetch.data(url),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let comps = obj["components"] as? [String: String] {
                 let r = comps["redis"] ?? ""
@@ -412,7 +416,7 @@ struct MenuPopoverView: View {
             }
             // /metrics — bytes_read delta → MB/s
             if let url = URL(string: "http://\(metricsAddr)/metrics"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlFetch.data(url),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let br = (obj["bytes_read"] as? Int64) ?? (obj["bytes_read"] as? Double).map({ Int64($0) }) {
                 let now = Date()
