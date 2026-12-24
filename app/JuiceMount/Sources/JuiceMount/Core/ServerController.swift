@@ -1407,7 +1407,7 @@ public extension ServerController {
         case .healthy:      return "Healthy"
         case .degraded:
             if case .starting = state { return "Starting…" }
-            if !volumeMounted { return "Volume not mounted" }
+            if !volumeMounted { return MountRowDecision.headline(mountProblem) }
             return "Degraded"
         case .offlineFiles: return "Offline files mode"
         case .fault:        return state == .disconnected ? "Disconnected" : "Fault"

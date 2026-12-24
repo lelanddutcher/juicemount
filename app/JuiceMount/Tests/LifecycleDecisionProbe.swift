@@ -36,7 +36,7 @@ struct LifecycleDecisionProbe {
         check(next(#"{"state":"leaving"}"#, exits: 1) == .registerAgain, "the other copy came back once")
         check(next(#"{"state":"replace"}"#) == .registerAgain, "idle service without the method")
         check(next(#"{"state":"waiting","waiting_for":"volume"}"#) == .checkVolume, "mounted volume")
-        for (what, word) in [("uploads", "3 uploads"), ("files", "Close files"), ("cache", "restart the Mac"), ("busy", "start or a stop"), ("later-reason", "finish")] {
+        for (what, word) in [("uploads", "3 uploads"), ("files", "Close files"), ("cache", "restart the Mac"), ("busy", "start or a stop"), ("unmount", "tries again by itself"), ("check", "check of the volume"), ("later-reason", "finish")] {
             if case .wait(let message) = next(#"{"state":"waiting","waiting_for":"\#(what)","count":3}"#) {
                 check(message.contains(word) && message.contains("previous version"), "\(what) names the wait: \(message)")
             } else {
@@ -64,6 +64,21 @@ struct LifecycleDecisionProbe {
         check(HandOverDecision.holdsVolume(runningUploads: nil, openIn: []) != nil, "an unknown queue holds")
         check(HandOverDecision.holdsVolume(runningUploads: 1, openIn: [])?.contains("1 upload.") == true, "a running upload is not cut")
         check(HandOverDecision.holdsVolume(runningUploads: 0, openIn: ["Premiere"])?.contains("Premiere") == true, "an open file is named")
+
+        // A previous version that cannot let its volume go is ended, when that
+        // loses nothing.
+        for (what, refused) in [("files", true), ("unmount", true), ("check", true), ("volume", false), ("uploads", false), ("busy", false), ("cache", false)] {
+            check(HandOverReply(state: "waiting", waitingFor: what).refusedRelease == refused, "\(what) is a refusal: \(refused)")
+        }
+        check(HandOverReply.decode(#"{"state":"waiting","waiting_for":"unmount","reason":"refused"}"#).reason == "refused", "the reason arrives")
+        for (seconds, uploads, apps, mounted, want) in [
+            (60, 0, [], true, true), (60, 0, nil, false, true), (600, 0, [], nil, true),
+            (59, 0, [], true, false), (nil, 0, [], true, false), (60, 1, [], true, false), (60, nil, [], false, false),
+            (60, 0, ["Premiere"], true, false), (60, 0, nil, true, false), (60, 0, nil, nil, false),
+        ] as [(Double?, Int?, [String]?, Bool?, Bool)] {
+            check(HandOverDecision.endsPrevious(refusedFor: seconds, uploads: uploads, openIn: apps, volumeMounted: mounted) == want,
+                  "end the previous service: \(String(describing: (seconds, uploads, apps, mounted)))")
+        }
 
         // A Stop without a service and without a volume is over; anything else
         // that did not complete is not.
@@ -98,9 +113,11 @@ struct LifecycleDecisionProbe {
         check(MountRowDecision.nextStep(cancelled.problem)?.contains("Mount Now") == true, "password: the next step")
         check(MountRowDecision.nextStep(.init(kind: "files", text: "x"))?.contains("Finder") == true, "files: the next step")
         check(MountRowDecision.nextStep(.init(kind: "other", text: "x")) == nil && MountRowDecision.nextStep(nil) == nil, "else the usual advice")
-        for (kind, button) in [("password", true), ("files", true), ("other", true), ("earlier", false), ("restart", false)] {
+        for (kind, button) in [("password", true), ("files", true), ("other", true), ("ejected", true), ("earlier", false), ("restart", false)] {
             check(MountRowDecision.offersMountNow(.init(kind: kind, text: "x")) == button, "Mount Now for \(kind)")
         }
+        check(MountRowDecision.headline(.init(kind: "ejected", text: "x")) == "Ejected" && MountRowDecision.headline(nil) == "Volume not mounted"
+            && MountRowDecision.headline(cancelled.problem) == "Volume not mounted", "the short word")
         check(MountRowDecision.offersMountNow(nil), "Mount Now for a volume that went away")
         for raw in [nil, "", "{}", "error: x"] { check(MountStatus.decode(raw) == MountStatus(), "no answer is no problem: \(raw ?? "nil")") }
 

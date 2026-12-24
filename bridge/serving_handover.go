@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,7 +36,8 @@ const (
 
 type handOverReply struct {
 	State      string `json:"state"`
-	WaitingFor string `json:"waiting_for,omitempty"` // busy, uploads, volume, files, cache
+	WaitingFor string `json:"waiting_for,omitempty"` // busy, uploads, volume, files, cache, unmount, check
+	Reason     string `json:"reason,omitempty"`      // of "unmount": what macOS or the eject helper said
 	Count      int    `json:"count,omitempty"`
 }
 
@@ -61,8 +63,8 @@ func handOver(stopVolume bool) handOverReply {
 			return handOverReply{State: handOverWaiting, WaitingFor: "volume"}
 		}
 	}
-	if wait := releaseVolumeForHandOver(); wait != "" {
-		return handOverReply{State: handOverWaiting, WaitingFor: wait}
+	if wait, reason := releaseVolumeForHandOver(); wait != "" {
+		return handOverReply{State: handOverWaiting, WaitingFor: wait, Reason: reason}
 	}
 	if shutdownServerFor(stopByQuit, true) == 0 {
 		// The volume is already unmounted, so no file on it can be the cause.
@@ -82,34 +84,45 @@ func handOver(stopVolume bool) handOverReply {
 // releaseVolumeForHandOver unmounts the volume before the service gives up
 // anything else. When macOS refuses, because a file is open, the volume goes on
 // as before: still wanted, still remounted after a fault, Mount Now working and
-// the write check on. It returns what to wait for, or "".
-func releaseVolumeForHandOver() string {
+// the write check on. It returns what to wait for, or "", and the reason.
+func releaseVolumeForHandOver() (string, string) {
 	if !globalLifecycleMu.TryLock() {
-		return "busy"
+		return "busy", ""
 	}
 	defer globalLifecycleMu.Unlock()
 	globalMu.Lock()
 	path, flights := retainedNFSPathLocked(), globalMountFlights
 	globalMu.Unlock()
 	if path == "" {
-		return ""
+		return "", ""
 	}
 	armed := globalNFSWriteVerifyArmed.Load()
 	// No mount attempt and no write check may run into the unmount. The
 	// monitor's own remounts go through the same flights.
 	idle := flights.retire(30 * time.Second)
-	if idle && disarmNFSWriteVerifier("handing over to the new version", 6*time.Second) && unmountAndClearNFS(path, unmountNFS) {
-		return "" // the flights stay retired: nothing mounts again
+	wait, reason := "busy", ""
+	if idle {
+		if !disarmNFSWriteVerifier("handing over to the new version", 6*time.Second) {
+			wait = "check"
+		} else {
+			lastNFSStopError.Store("")
+			if unmountAndClearNFS(path, unmountNFS) {
+				return "", "" // the flights stay retired: nothing mounts again
+			}
+			// An open file is one cause of many: a helper of another version
+			// refuses this service, for example.
+			wait, reason = "unmount", lastNFSStopError.Load().(string)
+			if strings.Contains(reason, "busy") {
+				wait = "files"
+			}
+		}
 	}
 	flights.readmit()
 	if armed && globalNFSWriteProbeProcesses.enable(true) {
 		globalNFSWriteVerifyArmed.Store(true)
 		recordAndConfirmNFSMount(path)
 	}
-	if !idle {
-		return "busy"
-	}
-	return "files"
+	return wait, reason
 }
 
 func leaveAfterHandOver(req servicecontrol.Request, _ servicecontrol.Response, _ error) {
@@ -160,7 +173,7 @@ func requestHandOver(stopVolume bool) handOverReply {
 		return handOverRefused.last
 	}
 	reply := askHandOverOnce(stopVolume)
-	if reply.WaitingFor == "files" || reply.WaitingFor == "cache" {
+	if slices.Contains([]string{"files", "cache", "unmount", "check"}, reply.WaitingFor) {
 		handOverRefused.at, handOverRefused.last, handOverRefused.idle = handOverNow(), reply, !stopVolume
 	}
 	return reply

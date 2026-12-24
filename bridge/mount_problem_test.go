@@ -63,6 +63,29 @@ func TestCancelledPromptIsAProblemWithAWayOut(t *testing.T) {
 	}
 }
 
+// An ejected volume is not a fault and not a start under way: the menu says why
+// it is away. A Mount Now that then fails says its own reason.
+func TestEjectedVolumeIsNamed(t *testing.T) {
+	m := newSimMac(t)
+	warmupReset()
+	m.launch()
+	if p := askMountStatus(t).Problem; p != nil {
+		t.Fatalf("a mounted volume: %+v", p)
+	}
+	m.eject()
+	p := askMountStatus(t).Problem
+	if p == nil || p.Kind != mountProblemEjected || !strings.Contains(p.Text, "Mount Now") {
+		t.Fatalf("ejected: %+v", p)
+	}
+	noteMountResult(errors.New("mount_nfs: failed"))
+	if p := askMountStatus(t).Problem; p == nil || p.Kind != mountProblemOther {
+		t.Fatalf("a failed Mount Now after an eject: %+v", p)
+	}
+	if m.start(); !m.mounted() || askMountStatus(t).Problem != nil {
+		t.Fatalf("mounted=%v problem=%+v", m.mounted(), askMountStatus(t).Problem)
+	}
+}
+
 func TestMountProblemNamesTheCause(t *testing.T) {
 	occupied := &nfscustody.OccupiedError{Path: "/Volumes/X", Names: []string{"cut.mov"}, Cause: errors.New("denied")}
 	for _, tc := range []struct {

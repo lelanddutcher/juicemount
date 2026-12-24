@@ -2054,7 +2054,7 @@ struct MenuPopoverView: View {
             // this used to fall through to .running's "Connected" — amber dot
             // with a green word). The Mount Now remedy row sits right below.
             if !server.volumeMounted, isRunningLikeForMountRemedy {
-                return "Volume not mounted"
+                return MountRowDecision.headline(server.mountProblem)
             }
             // Keep the reason visible ("Degraded — Redis unreachable …",
             // "Starting…").

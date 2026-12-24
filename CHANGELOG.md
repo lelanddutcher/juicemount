@@ -55,6 +55,13 @@
 - While the volume waits for its last connection to end after a crash, the menu
   says so and names the button that tries at once.
 - After a Cancel in the password window the menu says what is missing and offers
+- A volume that somebody ejected in Finder is "Ejected" in the menu, with Mount
+  Now beside it.
+- **An update no longer waits for ever for the previous version.** That version's
+  service can be unable to release its volume, because the new eject helper
+  refuses it or somebody ejected the volume. The app now says so, and after a
+  minute it ends that service, only when no app has a file open and no upload
+  waits. The new version then clears up and brings the volume back.
   "Mount Now". Before, at `direct`, it stayed on "Starting up 5%".
 - Setup says "Not asked yet" for Local Network until the background service has
   reached the server. Before, it showed "Allowed" too early.

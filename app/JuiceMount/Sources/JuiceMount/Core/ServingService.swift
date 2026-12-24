@@ -246,7 +246,8 @@ enum ServingService {
                 return registerAgain()
             case .checkVolume:
                 guard let context else { return false }
-                let running = NFSBridge.spoolStatus(metricsAddr: context.metricsAddr).map { Int($0.inProgress) }
+                let spool = NFSBridge.spoolStatus(metricsAddr: context.metricsAddr)
+                let running = spool.map { Int($0.inProgress) }
                 let apps = openApps(on: context.mountPoint)
                 let now = ProcessInfo.processInfo.systemUptime
                 filesUnknownSince = apps == nil ? filesUnknownSince ?? now : nil
@@ -256,10 +257,18 @@ enum ServingService {
                     Thread.sleep(forTimeInterval: 3)
                 } else {
                     stopVolume = true
+        var refusedSince: TimeInterval?
+        var lastReason = ""
                 }
             case .wait(let reason):
                 context?.show(reason)
                 Thread.sleep(forTimeInterval: 3)
+            if reply.refusedRelease {
+                refusedSince = refusedSince ?? ProcessInfo.processInfo.systemUptime
+                let reason = "\(reply.waitingFor ?? "") \(reply.reason ?? "")"
+                if reason != lastReason { NFSBridge.appLog("the previous version kept its volume: \(reason)") }
+                lastReason = reason
+            }
             case .refuse:
                 // One lost answer is not a decision; three are.
                 unclear += 1
@@ -270,6 +279,14 @@ enum ServingService {
     }
 
     /// The apps with a file or folder open on the volume; nil when unknown.
+                if HandOverDecision.endsPrevious(
+                    refusedFor: refusedSince.map { now - $0 },
+                    uploads: spool.map { Int($0.inProgress) + $0.pendingFiles + $0.pendingSymlinks }, openIn: apps,
+                    volumeMounted: MountTable.isMounted(context.mountPoint, within: 2)) {
+                    context.show(HandOverDecision.endingPrevious)
+                    NFSBridge.appLog("ending the previous version's service: it cannot release its volume, no file is open and no upload waits")
+                    return registerAgain()
+                }
     private static func openApps(on mountPoint: String) -> [String]? {
         let done = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var apps: [String]?

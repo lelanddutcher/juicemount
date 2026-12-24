@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -100,6 +101,25 @@ func TestHandOverWaitsForABusyServiceOrFile(t *testing.T) {
 	}
 }
 
+// Only an open file is called an open file. The new app must hear every other
+// reason, for example that the new eject helper refuses this old service.
+func TestHandOverNamesWhyTheVolumeStays(t *testing.T) {
+	for waitingFor, cause := range map[string]string{"files": "resource busy", "unmount": "unmountd client: peer is not trusted"} {
+		t.Run(waitingFor, func(t *testing.T) {
+			m := newSimMac(t)
+			exits := allowExit(t)
+			m.launch()
+			globalMu.Lock()
+			globalNFSController = &fakeNFSCustody{path: m.cfg.MountPoint, stop: func() error { return errors.New(cause) }}
+			globalMu.Unlock()
+			got := askHandOver(t, "new-build", 1)
+			if got.State != handOverWaiting || got.WaitingFor != waitingFor || !strings.Contains(got.Reason, cause) || !m.mounted() || exits.Load() != 0 {
+				t.Errorf("%s: %+v mounted=%v exits=%d", cause, got, m.mounted(), exits.Load())
+			}
+		})
+	}
+}
+
 // macOS refuses the unmount while a file is open. Nothing else may have
 // changed: the volume is still wanted, and every way to remount it still works.
 func TestRefusedHandOverLeavesTheVolumeAsItWas(t *testing.T) {
@@ -169,7 +189,11 @@ func TestHandOverNamesTheCacheAfterTheUnmount(t *testing.T) {
 // The app repeats its question every few seconds. A busy volume sees at most
 // one release attempt per minute, from a service of any version.
 func TestRefusedHandOverIsNotRepeatedAtOnce(t *testing.T) {
-	for _, old := range []bool{false, true} {
+	for _, refusal := range []string{"files", "unmount", "check", "old"} {
+		old, want := refusal == "old", refusal
+		if old {
+			want = "files"
+		}
 		servingDesiredFixture(t)
 		if _, err := stopServingDesired(); err != nil {
 			t.Fatal(err)
@@ -182,7 +206,7 @@ func TestRefusedHandOverIsNotRepeatedAtOnce(t *testing.T) {
 				reply := `{"state":"waiting","waiting_for":"volume"}`
 				if req.Ints[0] != 0 {
 					attempts++
-					reply = `{"state":"waiting","waiting_for":"files"}`
+					reply = `{"state":"waiting","waiting_for":"` + refusal + `"}`
 				}
 				return servicecontrol.Response{Version: 1, Text: reply}, nil
 			case req.Build != "old-build":
@@ -194,19 +218,20 @@ func TestRefusedHandOverIsNotRepeatedAtOnce(t *testing.T) {
 			}
 			return servicecontrol.Response{Version: 1}, nil
 		})
+		handOverRefused.at = time.Time{}
 		now := time.Unix(1000, 0)
 		handOverNow = func() time.Time { return now }
 		for second := 0; second < 180; second += 3 {
 			if got := requestHandOver(false); got.WaitingFor != "volume" {
-				t.Fatalf("old=%v: the question without a release: %+v", old, got)
+				t.Fatalf("%s: the question without a release: %+v", refusal, got)
 			}
-			if got := requestHandOver(true); got.WaitingFor != "files" {
-				t.Fatalf("old=%v: %+v", old, got)
+			if got := requestHandOver(true); got.WaitingFor != want {
+				t.Fatalf("%s: %+v", refusal, got)
 			}
 			now = now.Add(3 * time.Second)
 		}
 		if attempts != 3 {
-			t.Errorf("old=%v: %d release attempts in three minutes, want 3", old, attempts)
+			t.Errorf("%s: %d release attempts in three minutes, want 3", refusal, attempts)
 		}
 	}
 }

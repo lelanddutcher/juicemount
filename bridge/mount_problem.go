@@ -21,6 +21,7 @@ const (
 	mountProblemOther    = "other"
 	mountProblemEarlier  = "earlier" // the last connection has not ended; the service goes on trying
 	mountProblemRestart  = "restart" // only a restart of the Mac ends it
+	mountProblemEjected  = "ejected" // somebody ejected the volume (ejected.go)
 )
 
 var lastMountProblem atomic.Pointer[mountProblem]
@@ -71,8 +72,18 @@ func currentMountProblem() *mountProblem {
 	if !running {
 		return heldRecoveryProblem(recoveryStatus())
 	}
-	p := lastMountProblem.Load()
-	if p == nil || flights.busy() || mountNowInFlight.Load() || custody != nil && custody.Active() {
+	if flights.busy() || mountNowInFlight.Load() {
+		return nil
+	}
+	p := lastMountProblem.Load() // of a Mount Now after the eject, for example
+	if volumeEjected.Load() {
+		if p != nil {
+			return p
+		}
+		return &mountProblem{Kind: mountProblemEjected,
+			Text: "Ejected. The volume stays away until you click Mount Now, open JuiceMount again or log in. Uploads go on."}
+	}
+	if custody != nil && custody.Active() {
 		return nil
 	}
 	return p

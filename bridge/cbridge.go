@@ -1126,6 +1126,7 @@ func NFSServerStart(configJSON *C.char) *C.char {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
 	if addr := runningServerAddress(C.GoString(configJSON)); addr != "" {
+		bringBackEjected()
 		return C.CString(addr) // for example back by itself after a crash
 	}
 	return C.CString(settleThenStart(C.GoString(configJSON), func() string {

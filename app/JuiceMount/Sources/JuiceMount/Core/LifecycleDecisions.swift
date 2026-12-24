@@ -104,6 +104,11 @@ enum MountRowDecision {
         problem?.kind != "earlier" && problem?.kind != "restart"
     }
 
+    /// The short word for a volume that is not there.
+    static func headline(_ problem: MountStatus.Problem?) -> String {
+        problem?.kind == "ejected" ? "Ejected" : "Volume not mounted"
+    }
+
     /// The next step after a Mount Now that failed; nil: the usual advice.
     static func nextStep(_ problem: MountStatus.Problem?) -> String? {
         switch problem?.kind {
@@ -138,8 +143,13 @@ struct HandOverReply: Decodable, Equatable {
     var state: String
     var waitingFor: String?
     var count: Int?
+    var reason: String?
 
-    enum CodingKeys: String, CodingKey { case state, count, waitingFor = "waiting_for" }
+    /// The service tried to release the volume and could not. Versions before
+    /// the reasons say "files" for every cause.
+    var refusedRelease: Bool { state == "waiting" && ["files", "unmount", "check"].contains(waitingFor) }
+
+    enum CodingKeys: String, CodingKey { case state, count, reason, waitingFor = "waiting_for" }
 
     static func decode(_ raw: String?) -> HandOverReply {
         raw.flatMap { try? JSONDecoder().decode(HandOverReply.self, from: Data($0.utf8)) }
@@ -178,6 +188,8 @@ enum HandOverDecision {
             case "volume": return .checkVolume
             case "uploads": return .wait(uploadsMessage(reply.count ?? 0))
             case "files": return .wait(prefix + "release the volume. Close files and windows that are open on it.")
+            case "unmount": return .wait(prefix + "release the volume. macOS did not unmount it. JuiceMount tries again by itself.")
+            case "check": return .wait(prefix + "finish its check of the volume.")
             case "cache": return .wait(prefix + "close its cache. The volume is already disconnected and comes back afterwards. If this does not end, restart the Mac.")
             default: return .wait(prefix + "finish a start or a stop.")
             }
@@ -196,6 +208,19 @@ enum HandOverDecision {
         if !apps.isEmpty { return prefix + "release the volume. Close its files in: \(apps.joined(separator: ", "))." }
         return nil
     }
+
+    /// The previous version can be unable to let its volume go for ever: the new
+    /// eject helper refuses a service whose program file was replaced, and a
+    /// mount that is gone already never counted as released. After a minute of
+    /// refusals its service is ended, and the new one clears up. Only when that
+    /// loses nothing: no upload runs or waits, and no app has a file open.
+    /// `volumeMounted` false: there is no volume to have files open on.
+    static func endsPrevious(refusedFor seconds: Double?, uploads: Int?, openIn apps: [String]?, volumeMounted: Bool?) -> Bool {
+        guard let seconds, seconds >= 60, uploads == 0 else { return false }
+        return volumeMounted == false || apps?.isEmpty == true
+    }
+
+    static let endingPrevious = "Update almost done. Ending the previous version's background service…"
 
     private static let prefix = "Update almost done. Waiting for the previous version of JuiceMount to "
     private static func uploadsMessage(_ n: Int) -> String {
