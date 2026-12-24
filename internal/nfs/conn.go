@@ -352,7 +352,8 @@ func (c *conn) serve(ctx context.Context) {
 				case <-connCtx.Done():
 					return
 				}
-				defer func() { <-c.Server.writeSem }()
+				w.slot = &writeSlot{sem: c.Server.writeSem, held: true}
+				defer w.slot.leave()
 			}
 			if admission == rpcAdmissionMutation && c.Server.mutationSem != nil {
 				select {
@@ -370,8 +371,13 @@ func (c *conn) serve(ctx context.Context) {
 			// before the ~40s soft-mount timeout aborts the client's copy with
 			// "error 100060". defer (not an inline call after c.handle) so the
 			// entry is always cleared, even if the handler panics.
-			ifid := inflightRegister(inflightOpName(w.req))
-			defer inflightDone(ifid)
+			// A WRITE that waits for its turn does not hang (writeSlot).
+			if w.slot != nil {
+				w.slot.track(inflightOpName(w.req))
+			} else {
+				ifid := inflightRegister(inflightOpName(w.req))
+				defer inflightDone(ifid)
+			}
 			err := c.handle(connCtx, w)
 			elapsed := time.Since(start)
 			respErr := w.finish(connCtx)
@@ -480,6 +486,37 @@ func (c *conn) serializeWrites(ctx context.Context) {
 	}
 }
 
+// BusyName is an ErrFUSETimeout of a name that another request changes at this
+// moment. AwaitName waits until that request has ended, and keeps the next one
+// from beginning until done is called.
+type BusyName interface {
+	error
+	AwaitName(ctx context.Context) (done func(), err error)
+}
+
+func afterTheWrite(ctx context.Context, busy BusyName, refused error, again func() error) error {
+	done, err := busy.AwaitName(ctx)
+	if err != nil {
+		return refused
+	}
+	defer done() // also when again panics
+	return again()
+}
+
+// onlyLooks reports a request that changes no name and no byte. When a write in
+// place refused it, it is tried once more behind that write. "Try later" would
+// cost the client 4 s and then up to 30 s, and it would meet the next write.
+func onlyLooks(r *request) bool {
+	if r.Header.Prog != nfsServiceID {
+		return false
+	}
+	switch NFSProcedure(r.Header.Proc) {
+	case NFSProcedureGetAttr, NFSProcedureLookup, NFSProcedureAccess, NFSProcedureRead, NFSProcedureCommit:
+		return true
+	}
+	return false
+}
+
 // Handle a request. errors from this method indicate a failure to read or
 // write on the network stream, and trigger a disconnection of the connection.
 func (c *conn) handle(ctx context.Context, w *response) error {
@@ -491,7 +528,21 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 		}
 		return c.err(ctx, w, &ResponseCodeProcUnavailableError{})
 	}
-	appError := handler(ctx, w, handlerForRequest(c.Server.Handler, w.req.Header.Prog, w.req.Header.Proc))
+	body, _ := w.req.Body.(*bytes.Reader)
+	var begin int64
+	if body != nil {
+		begin = body.Size() - int64(body.Len())
+	}
+	run := func() error {
+		return handler(ctx, w, handlerForRequest(c.Server.Handler, w.req.Header.Prog, w.req.Header.Proc))
+	}
+	appError := run()
+	if busy := (BusyName)(nil); appError != nil && body != nil && !w.responded && onlyLooks(w.req) && errors.As(appError, &busy) {
+		appError = afterTheWrite(ctx, busy, appError, func() error {
+			_, _ = body.Seek(begin, io.SeekStart)
+			return run()
+		})
+	}
 	if nfsTrace {
 		if appError != nil {
 			Log.Infof("TRACE rpc %s -> ERR %v", w.req.String(), appError)
@@ -577,6 +628,41 @@ type response struct {
 	err       error
 	errorFmt  func(error) RPCError
 	req       *request
+	slot      *writeSlot // of a WRITE; nil: the server has no limit for them
+}
+
+// writeSlot is the place of a WRITE among those that run. A WRITE that waits for
+// its turn at a file gives the place to WRITEs of other files.
+type writeSlot struct {
+	sem  chan struct{}
+	held bool
+	op   string
+	id   uint64 // in the list of requests that may hang (inflight.go)
+}
+
+func (s *writeSlot) track(op string) { s.op, s.id = op, inflightRegister(op) }
+
+func (s *writeSlot) leave() {
+	if s != nil && s.held {
+		inflightDone(s.id)
+		s.held = false
+		<-s.sem
+	}
+}
+
+// comeBack waits for a place. It fails when the client has gone.
+func (s *writeSlot) comeBack(ctx context.Context) error {
+	if s == nil || s.held {
+		return nil
+	}
+	select {
+	case s.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	s.held = true
+	s.track(s.op)
+	return nil
 }
 
 func (w *response) writeXdrHeader() error {

@@ -128,6 +128,7 @@ type JuiceMountHandler struct {
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
 	continuations          continuationGate
+	writeTurns             continuationGate // write_turn.go
 	refusedWrites          refusedWrites
 	metadataPrepareMu      sync.Mutex
 	metadataPrepareStop    chan struct{}
@@ -1111,6 +1112,8 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		// metadata/foreground_owner.go).
 		store.SetForegroundOwner(h.namespace.ownsForBackground)
 		h.namespace.settle = h.settleNames
+		h.writeTurns.limit = writeTurnWaiterCap
+		h.namespace.turns = &h.writeTurns
 		h.loadDirListingRecords()
 	}
 
@@ -2419,10 +2422,11 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	demandDone := h.beginDemandStop()
 	refreshDone := h.beginDirRefreshStop()
 	h.continuations.beginStop()
+	h.writeTurns.beginStop()
 	if !h.namespace.stop(deadline) {
 		return false
 	}
-	if !h.continuations.stop(deadline) {
+	if !h.continuations.stop(deadline) || !h.writeTurns.stop(deadline) {
 		return false
 	}
 	select {

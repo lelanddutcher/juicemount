@@ -129,9 +129,12 @@ func TestOnlineReadAdmissionZeroCountAndEOFResponse(t *testing.T) {
 			handle := jfs.handler.ToHandle(jfs, []string{"reel.mov"})
 			address := bindingRPCAddress(t, jfs.handler)
 			paused, resume := make(chan struct{}), make(chan struct{})
+			var admitted atomic.Int32
 			jfs.handler.testReadAfterAdmission = func(string) {
-				close(paused)
-				<-resume
+				if admitted.Add(1) == 1 {
+					close(paused)
+					<-resume
+				}
 			}
 			type result struct {
 				status uint32
@@ -168,8 +171,10 @@ func TestOnlineReadAdmissionZeroCountAndEOFResponse(t *testing.T) {
 			close(resume)
 			select {
 			case got := <-done:
-				if got.err != nil || got.status != uint32(nfslib.NFSStatusJukebox) {
-					t.Fatalf("overlapped zero-byte READ = (%d,%v), want JUKEBOX", got.status, got.err)
+				// Its first answer was from before the write: it is thrown away,
+				// and the READ runs again behind the write.
+				if got.err != nil || got.status != uint32(nfslib.NFSStatusOk) || admitted.Load() != 2 {
+					t.Fatalf("overlapped zero-byte READ = (%d,%v) after %d tries, want OK after 2", got.status, got.err, admitted.Load())
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("READ did not finish")
@@ -229,14 +234,14 @@ func TestOnlineReadAdmissionMultiSubreadPostAttrs(t *testing.T) {
 	close(resume)
 	select {
 	case got := <-done:
-		if got.err != nil || got.status != uint32(nfslib.NFSStatusJukebox) {
-			t.Fatalf("overlapped multi-subread READ = (%d,%v), want JUKEBOX", got.status, got.err)
+		if got.err != nil || got.status != uint32(nfslib.NFSStatusOk) {
+			t.Fatalf("overlapped multi-subread READ = (%d,%v), want OK from a second try", got.status, got.err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("READ did not finish")
 	}
-	if infoCalls.Load() < 2 {
-		t.Fatalf("CachedInfo calls = %d, want size and post-attrs", infoCalls.Load())
+	if infoCalls.Load() < 4 {
+		t.Fatalf("CachedInfo calls = %d, want size and post-attrs of both tries", infoCalls.Load())
 	}
 	if pending, err := store.InspectOnlineMutations(); err != nil || len(pending) != 0 {
 		t.Fatalf("successful write left intent: %+v, %v", pending, err)

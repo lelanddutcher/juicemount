@@ -250,9 +250,8 @@ func newFeedLab(t *testing.T) *feedLab {
 	t.Helper()
 	settleNetprofileLAN(t)
 	oldSilence, oldPing, oldPause, oldStep := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout
-	oldSpread, oldLook := catchUpSpread, unsentSaveLook
+	oldSpread := catchUpSpread
 	catchUpSpread = func(bool) time.Duration { return 0 }
-	unsentSaveLook = 20 * time.Millisecond
 	feedStepTimeout = time.Second
 	testFeedSilence, testFeedPing, feedRetryPause = 400*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond
 	l := &feedLab{t: t, srv: newFeedServer(t), tree: &feedTree{dirs: map[uint64]map[string]feedChild{}}}
@@ -271,6 +270,7 @@ func newFeedLab(t *testing.T) *feedLab {
 		}
 		return rows, nil
 	}
+	rc.unsentRows.every = 20 * time.Millisecond
 	rc.testReadDirRaw = l.tree.readDir
 	rc.testReadAttrs = l.tree.readAttrs
 	l.rc = rc
@@ -278,7 +278,7 @@ func newFeedLab(t *testing.T) *feedLab {
 	t.Cleanup(func() {
 		rc.Stop()
 		testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout = oldSilence, oldPing, oldPause, oldStep
-		catchUpSpread, unsentSaveLook = oldSpread, oldLook
+		catchUpSpread = oldSpread
 		bootGapFillEvaluated.Store(false)
 	})
 	return l

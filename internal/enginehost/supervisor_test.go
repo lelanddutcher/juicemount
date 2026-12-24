@@ -449,7 +449,14 @@ func waitReady(t *testing.T, s *Supervisor, within time.Duration) Status {
 	return st
 }
 
-func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+// alive is false for a process that has ended and waits for its parent (Linux).
+func alive(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	return err != nil || !strings.Contains(string(stat), ") Z ")
+}
 
 func waitGone(t *testing.T, pid int, within time.Duration) time.Duration {
 	t.Helper()
