@@ -18,7 +18,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/juicedata/juicefs/pkg/meta"
-	"github.com/redis/go-redis/v9"
 )
 
 // Mover changes the trash, only through the JuiceFS metadata client. Use it in
@@ -109,19 +108,16 @@ func opError(st syscall.Errno) error {
 	switch st {
 	case syscall.EROFS, syscall.EPERM, syscall.EACCES:
 		return &Error{Code: CodeDenied, Msg: "The server did not allow this change (" + st.Error() + ")."}
-	case syscall.EDQUOT, syscall.ENOSPC:
+	case syscall.EDQUOT:
 		return &Error{Code: CodeDenied, Msg: "The folder has a size limit and this does not fit in it."}
+	case syscall.ENOSPC:
+		return &Error{Code: CodeFull, Msg: "The volume has reached its own limit for space or for the number of files. Raise that limit, or make room: delete files and empty the trash."}
 	}
 	return &Error{Code: CodeIO, Msg: "The metadata server returned an error: " + st.Error()}
 }
 
 func (v *Mover) child(ctx context.Context, dir uint64, name string) (typ uint8, ino uint64, ok bool, err error) {
-	val, err := v.rdb.HGet(ctx, dirKey(dir), name).Result()
-	if err != nil && err != redis.Nil {
-		return 0, 0, false, err
-	}
-	typ, ino, ok = parseDirent(val)
-	return typ, ino, ok, nil
+	return v.look(ctx, dir, name)
 }
 
 // rename moves one name, never over another. exists reports a taken target;
@@ -213,7 +209,7 @@ func (v *Mover) open(ctx context.Context, h Home, leaf string) (dir uint64, dirP
 		return 0, "", err
 	}
 	if h.State == FolderGone {
-		ino, err := v.recoveredDir(ctx)
+		ino, err := v.topDir(ctx, RecoveredDir)
 		return ino, h.Dir, err
 	}
 	dir, dirPath = h.ino, h.Dir
@@ -245,27 +241,29 @@ func (v *Mover) open(ctx context.Context, h Home, leaf string) (dir uint64, dirP
 	return dir, dirPath, nil
 }
 
-func (v *Mover) recoveredDir(ctx context.Context) (uint64, error) {
+// topDir finds or makes a folder at the top of the volume for things that have
+// no folder of their own any more.
+func (v *Mover) topDir(ctx context.Context, name string) (uint64, error) {
 	for try := 0; try < 3; try++ {
-		typ, ino, ok, err := v.child(ctx, rootIno, RecoveredDir)
+		typ, ino, ok, err := v.child(ctx, rootIno, name)
 		if err != nil {
 			return 0, err
 		}
 		if ok {
 			if typ != meta.TypeDirectory {
-				return 0, &Error{Code: CodeIO, Msg: "The folder of this item is gone, and " + RecoveredDir + " at the top of the volume is not a folder. Rename it and try again."}
+				return 0, &Error{Code: CodeIO, Msg: "The folder of this item is gone, and " + name + " at the top of the volume is not a folder. Rename it and try again."}
 			}
 			return ino, nil
 		}
 		var made meta.Ino
 		// Open to everybody, like the shared folders the server creates.
-		if st := v.m.Mkdir(v.ctx, meta.RootInode, RecoveredDir, 0o777, 0, 0, &made, nil); st == 0 {
+		if st := v.m.Mkdir(v.ctx, meta.RootInode, name, 0o777, 0, 0, &made, nil); st == 0 {
 			return uint64(made), nil
 		} else if st != syscall.EEXIST {
 			return 0, opError(st)
 		}
 	}
-	return 0, &Error{Code: CodeIO, Msg: "The folder " + RecoveredDir + " could not be made."}
+	return 0, &Error{Code: CodeIO, Msg: "The folder " + name + " could not be made."}
 }
 
 // times puts a folder's own times back after things moved into it. A failure
@@ -324,6 +322,9 @@ func (v *Mover) Restore(ctx context.Context, id ID, stamp int64) (*Restored, err
 	}
 	if e.Kind != KindFolder {
 		v.sidecar(ctx, &e, dir, final)
+	}
+	if e.Kind == KindFolder {
+		r.InHistory = v.onlyInHistory(ctx, tree)
 	}
 	v.did(r.Items)
 	return r, nil
@@ -391,6 +392,7 @@ func (v *Mover) RestoreFrom(ctx context.Context, folder uint64) (*Restored, erro
 			v.times(&tree[i])
 		}
 	}
+	r.InHistory = v.onlyInHistory(ctx, tree)
 	return r, nil
 }
 

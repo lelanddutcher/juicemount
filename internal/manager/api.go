@@ -99,6 +99,8 @@ type API struct {
 
 	// volTrash is the trash of a Manager without a mount; nil with one.
 	volTrash *volumeTrash
+	// history is the version history (history.go); nil with a mount.
+	history *historyKeeper
 
 	// continuity is the experimental volume binder (continuity.go), nil
 	// unless JM_CONTINUITY=on. Set in Register before serving.
@@ -313,7 +315,13 @@ func Register(outer *http.ServeMux, prefix string, cfg Config) *JobManager {
 	// All endpoints are auth-wrapped like every other manager route.
 	if cfg.FUSEMount == "" && cfg.MetaURL != "" {
 		a.volTrash = newVolumeTrash(cfg.MetaURL, mgr.projectLeaser)
+		a.history = newHistoryKeeper(a.volTrash, cfg.StateFile, time.Now)
+		a.overview.history = a.history.status
+		historyCtx, stopHistory := context.WithCancel(context.Background())
+		mgr.onStopAll(stopHistory)
+		go a.history.run(historyCtx)
 	}
+	a.registerHistory(mux, prefix)
 	mux.HandleFunc(prefix+"/api/trash/list", a.auth(a.handleTrashList))
 	mux.HandleFunc(prefix+"/api/trash/op", a.auth(a.handleTrashOp))
 	mux.HandleFunc(prefix+"/api/trash/prepare", a.auth(a.handleTrashPrepare))

@@ -170,9 +170,22 @@
   of the volume. When the volume is unmounted, the old results and the folder
   choice go away. The "._" files that macOS writes next to a file are no longer
   in the results.
+- `ln a b` on the volume says "Operation not supported", as on other volumes without
+  hard links. Before, it said "RPC struct is bad", and the volume told programs that
+  it has hard links.
 
 ### Server
 
+- **Version history (off by default).** The server can keep the old versions of project
+  files. In the Manager, **Version history** lists the versions of a file and brings one
+  back as a copy beside it, with no upload or download. Switch it on for each folder at
+  the top of the volume. A program that writes over its file in place leaves no version.
+  `docs/HISTORY.md` says what is kept and for how long.
+- Emptying the trash and shortening its time first take the versions out of it, when the
+  version history is on.
+- The version history finds the former saves of Blender, TextEdit and other programs that
+  move the old file away before they save, and lists them under the file itself. The
+  versions of a deleted file leave after 90 days. You can remove the versions of one file.
 - **Client keys can no longer write to the backup folder.** The storage keys of
   Macs, the farm and WebDAV can write file blocks and nothing else. Only the server
   writes the metadata dumps. Keys that Macs already have get the new limit with

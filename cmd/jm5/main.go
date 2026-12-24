@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -38,6 +39,21 @@ func defaultStr(s, fallback string) string {
 	return fallback
 }
 
+// withEnvPassword adds META_PASSWORD to a metadata URL that names a user and no
+// password. Everybody on the machine can read a command line, not the environment.
+func withEnvPassword(raw string) string {
+	pw := os.Getenv("META_PASSWORD")
+	u, err := url.Parse(raw)
+	if pw == "" || err != nil || u.User.Username() == "" {
+		return raw
+	}
+	if _, has := u.User.Password(); has {
+		return raw
+	}
+	u.User = url.UserPassword(u.User.Username(), pw)
+	return u.String()
+}
+
 func splitNonEmpty(s, sep string) []string {
 	parts := strings.Split(s, sep)
 	out := parts[:0]
@@ -53,7 +69,7 @@ func splitNonEmpty(s, sep string) []string {
 func main() {
 	buildInfo := flag.Bool("build-info", false, "print release version and source commit, then exit")
 	replacementRecovery := flag.Bool("replacement-recovery", false, "Recover accepted atomic saves (requires spool and enforcing lease proxy)")
-	redisURL := flag.String("redis", "redis://127.0.0.1:6379/1", "Redis URL")
+	redisURL := flag.String("redis", "redis://127.0.0.1:6379/1", "Redis URL; when it names a user only, the password comes from the environment, META_PASSWORD")
 	fusePath := flag.String("fuse-path", "", "Path to JuiceFS FUSE mount (auto-detected if empty)")
 	mountPoint := flag.String("mount", "/Volumes/zpool", "Mount point for NFS volume")
 	listenAddr := flag.String("listen", "127.0.0.1:11049", "NFS server listen address")
@@ -72,6 +88,7 @@ func main() {
 	migratorSourceRoots := flag.String("migrator-source-roots", "", "DEPRECATED: alias for --manager-source-roots, kept for one-release compat.")
 	migratorAdminKey := flag.String("migrator-admin-key", "", "DEPRECATED: alias for --manager-admin-key, kept for one-release compat.")
 	flag.Parse()
+	*redisURL = withEnvPassword(*redisURL)
 	if *buildInfo {
 		fmt.Printf("jm5 %s (%s)\n", version.Version, version.Commit)
 		return
