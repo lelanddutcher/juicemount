@@ -71,6 +71,8 @@ func serviceDeadline(method string) time.Duration {
 	}
 }
 
+const serviceUnreachedPrefix = "serving service unavailable or operation outcome unknown: "
+
 func forwardServiceCall(method string, strings []string, ints []int) servicecontrol.Response {
 	result, _ := forwardServiceCallReached(method, strings, ints)
 	return result
@@ -83,14 +85,21 @@ func forwardServiceCall(method string, strings []string, ints []int) servicecont
 // serving process may have acted, and the caller must not replace the call
 // with an in-process one.
 func forwardServiceCallReached(method string, strings []string, ints []int) (result servicecontrol.Response, reached bool) {
+	return forwardServiceCallWithin(serviceDeadline(method), method, strings, ints)
+}
+
+// networkCostAtStart: on a Mac that has just started, an answer can take seconds.
+const networkCostAtStart = 20 * time.Second
+
+func forwardServiceCallWithin(limit time.Duration, method string, strings []string, ints []int) (result servicecontrol.Response, reached bool) {
 	failure := func(err error) servicecontrol.Response {
-		return servicecontrol.Response{Version: 1, Error: "serving service unavailable or operation outcome unknown: " + err.Error()}
+		return servicecontrol.Response{Version: 1, Error: serviceUnreachedPrefix + err.Error()}
 	}
 	path, err := servingSocketPath()
 	if err != nil {
 		return failure(err), false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), serviceDeadline(method))
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	result, err = callServingProcess(ctx, path, servicecontrol.Request{Version: 1, Build: version.Commit, Method: method, Strings: strings, Ints: ints})
 	if err != nil {
@@ -116,7 +125,8 @@ func forwardServiceText(method string, values []string, ints []int) *C.char {
 		// are chosen, serializing with live signals so an older value cannot win.
 		pendingNetworkCost.Lock()
 		if pendingNetworkCost.valid {
-			result := forwardServiceCall("network-cost", nil, []int{pendingNetworkCost.expensive, pendingNetworkCost.constrained})
+			// With the time of a Start: this answer decides whether it goes on.
+			result, _ := forwardServiceCallWithin(networkCostAtStart, "network-cost", nil, []int{pendingNetworkCost.expensive, pendingNetworkCost.constrained})
 			if result.Error != "" {
 				pendingNetworkCost.Unlock()
 				return C.CString("error: " + result.Error)
@@ -292,10 +302,24 @@ func NFSServerServiceStatus() C.int {
 	return C.int(classifyServiceProbe(resp, err))
 }
 
+// mayAskForAutomaticStart: no answer in time is no "no". The automatic Start asks
+// the same question again inside the service, where the answer cannot get lost. A
+// service of another build has said no itself.
+func mayAskForAutomaticStart(r servicecontrol.Response) int {
+	if strings.HasPrefix(r.Error, serviceUnreachedPrefix) {
+		return 1
+	}
+	if r.Error != "" {
+		return 0
+	}
+	return r.Int
+}
+
 //export NFSServerAutoStartEligible
 func NFSServerAutoStartEligible() C.int {
 	if serviceClientBuild {
-		return forwardServiceInt("auto-start-eligible", nil, nil)
+		result := forwardServiceCall("auto-start-eligible", nil, nil)
+		return C.int(mayAskForAutomaticStart(result))
 	}
 	if automaticStartEligible() {
 		return 1
@@ -497,11 +521,11 @@ func runServingProcess(args []string) error {
 	}
 	servingProcessMode.Store(true)
 	recoveryCtx, cancelRecovery := context.WithCancel(context.Background())
-	recoveryDone := make(chan struct{})
-	servingRecoveryDone.Store(&recoveryDone)
+	recoveryDone, firstRecovery := make(chan struct{}), make(chan struct{})
+	servingRecoveryDone.Store(&firstRecovery)
 	go func() {
 		defer close(recoveryDone)
-		resumeConfirmedServingOnce(recoveryCtx)
+		serveRecovery(recoveryCtx)
 	}()
 	// A recovered Start holds lifecycle custody through completion. Join this
 	// worker before Close releases the listener's process-lifetime fence.

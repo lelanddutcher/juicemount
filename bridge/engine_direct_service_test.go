@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -30,9 +31,30 @@ const serviceFixtureEnv = "JUICEMOUNT_SERVICE_FIXTURE"
 // entry point, in its own processes.
 func init() {
 	if os.Getenv(serviceFixtureEnv) == "1" && len(os.Args) == 2 && (os.Args[1] == "--serve" || os.Args[1] == "--volume-owner") {
+		if os.Args[1] == "--volume-owner" {
+			slowOwnerFixture()
+		}
 		main()
 		os.Exit(0)
 	}
+}
+
+// slowOwnerFixture is a Mac that has just started: the first owner after the test
+// has made the file fails, and the next ones need longer than some seconds.
+func slowOwnerFixture() {
+	_ = os.WriteFile(filepath.Join(os.Getenv("HOME"), "owner-pid"), []byte(strconv.Itoa(os.Getpid())), 0o600)
+	name := filepath.Join(os.Getenv("HOME"), "slow-owner")
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return
+	}
+	before, _ := os.ReadFile(name)
+	_, _ = f.WriteString("x")
+	_ = f.Close()
+	if len(before) == 0 {
+		os.Exit(1)
+	}
+	time.Sleep(6 * time.Second)
 }
 
 // volumeRedis is a backend that is reachable and has one empty volume: what the
@@ -325,6 +347,51 @@ case "$1" in "") echo '{"version":1,"boot_id":"test-boot","entries":[]}' ;; *) e
 	if again := checkDirect("after a crash"); again != first {
 		fail("recovery replaced a volume owner that was alive: %+v, %+v", first, again)
 	}
+
+	// The Mac restarts, and it is slow: the service and the owner are gone, their
+	// sockets are still there, the first new owner fails and the next one takes
+	// longer than the 5 seconds that once were the limit. The app asks too. The
+	// volume comes back, and nobody starts another owner beside the slow one.
+	pid, _ := os.ReadFile(filepath.Join(root, "owner-pid"))
+	owner, err := strconv.Atoi(string(pid))
+	if err != nil || owner < 2 {
+		fail("the owner's process is not known: %q", pid)
+	}
+	if err := os.WriteFile(filepath.Join(root, "slow-owner"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(argsFile); err != nil {
+		t.Fatal(err)
+	}
+	_ = service1.Process.Kill()
+	_ = service1.Wait()
+	_ = syscall.Kill(owner, syscall.SIGKILL)
+	service1 = launch()
+	waitFor("the service answers after the restart", ready)
+	atDirect := cfg
+	atDirect.EngineLevel = "direct"
+	raw, err := json.Marshal(atDirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := call("start-automatic", 100*time.Second, string(raw)); err != nil || r.Error != "" || strings.HasPrefix(r.Text, "error:") && !strings.Contains(r.Text, "exited before ready") {
+		fail("the app's start on a slow Mac: %+v %v", r, err)
+	}
+	waitFor("the volume is back after the restart", func() bool {
+		r, err := call("is-running", time.Second)
+		return err == nil && r.Int == 1
+	})
+	if b, _ := os.ReadFile(filepath.Join(root, "slow-owner")); len(b) != 2 {
+		fail("%d owners were started, want the one that failed and the slow one", len(b))
+	}
+	if err := os.Remove(filepath.Join(root, "slow-owner")); err != nil {
+		t.Fatal(err)
+	}
+	second := checkDirect("after a restart")
+	if second == first {
+		fail("the owner of before the restart is still selected")
+	}
+	first = second
 
 	// Quit, then start at fuse again: a new owner with a mount of its own.
 	if r, err := call("shutdown", 60*time.Second); err != nil || r.Int != 1 {

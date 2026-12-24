@@ -26,6 +26,12 @@
   dead and still leave it in the list of volumes. Every call on it then failed,
   and nothing brought it back. JuiceMount now asks macOS about its own mount,
   twice, and mounts the volume again within about one minute.
+- **The volume comes back after a restart of a slow Mac.** JuiceMount asked an
+  old socket file for a tenth of a second and gave up when no answer came in
+  time. One failed start was also the end, and the message blamed the settings.
+  JuiceMount now gives each step the time it needs, and its service starts the
+  volume again, with pauses, until it is on or you stop it. The message names the
+  true reason, and it blames the settings only when the server refused them.
 - **The menu says when the volume does not answer.** It showed "Healthy" before.
   The health details have a line "Volume". The menu also keeps up while a
   message of JuiceMount is open.

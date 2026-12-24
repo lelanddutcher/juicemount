@@ -158,6 +158,18 @@ struct LifecycleDecisionProbe {
         check(MountRowDecision.text(problem: ejected, volumeMounted: false, silent: stale, serving: true) == "ejected text", "the service's own word comes first")
         check(!MountRowDecision.offersMountNow(nil, volumeMounted: true), "Mount Now cannot help a volume that is there")
 
+        // The settings are blamed only when a server refused them.
+        for error in ["Failed to start: volume owner already active or unavailable: service control socket occupancy unknown: dial unix /x/o.sock: i/o timeout",
+                      "Failed to start: the volume's background process has not answered for 1m0s; it is still starting",
+                      "Failed to start: selected owner unavailable; original intent retained, no replacement launch"] {
+            check(StartFailure.cause(error).contains("did not answer in time") && !StartFailure.cause(error).contains("credentials"), "a slow start: \(StartFailure.cause(error))")
+            check(StartFailure.step(error)?.contains("\"Start JuiceMount\"") == true && StartFailure.step(error)?.contains("safe on this Mac") == true, "what helps: \(error)")
+        }
+        for error in ["Failed to start: redis: WRONGPASS invalid username-password pair", "Failed to start: api error InvalidAccessKeyId: x", "parse config: x"] {
+            check(StartFailure.cause(error).contains("wrong credentials") && StartFailure.step(error) == nil, "refused settings: \(error)")
+        }
+        check(StartFailure.cause("Failed to start: listen tcp 127.0.0.1:11049: address in use") == "JuiceMount gave this reason: listen tcp 127.0.0.1:11049: address in use", "any other reason is told")
+
         // A refused environment variable is named, with the command against it.
         let refused = "Failed to start: JuiceMount does not start with these environment variables: JM_A_TEST, JM_B"
         check(StartRefusal.environmentNames(refused) == ["JM_A_TEST", "JM_B"], "the names: \(StartRefusal.environmentNames(refused) ?? [])")
