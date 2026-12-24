@@ -116,21 +116,57 @@ struct LifecycleDecisionProbe {
         // engine level and also while the menu says "Disconnected".
         let cancelled = MountStatus.decode(#"{"problem":{"kind":"password","text":"The volume is not mounted. macOS needs your password once to make its folder."}}"#)
         for (mounted, serving) in [(true, true), (true, false), (false, true), (false, false)] {
-            check(MountRowDecision.text(problem: cancelled.problem, volumeMounted: mounted, serving: serving)?.contains("needs your password once") == true,
+            check(MountRowDecision.text(problem: cancelled.problem, volumeMounted: mounted, silent: nil, serving: serving)?.contains("needs your password once") == true,
                   "a cancelled password window has a way on: mounted=\(mounted) serving=\(serving)")
         }
-        check(MountRowDecision.text(problem: nil, volumeMounted: false, serving: true) != nil, "a volume that went away can be mounted")
-        check(MountRowDecision.text(problem: nil, volumeMounted: true, serving: true) == nil, "a mounted volume has no row")
-        check(MountRowDecision.text(problem: nil, volumeMounted: false, serving: false) == nil, "without a service Start is the button")
+        check(MountRowDecision.text(problem: nil, volumeMounted: false, silent: nil, serving: true) != nil, "a volume that went away can be mounted")
+        check(MountRowDecision.text(problem: nil, volumeMounted: true, silent: nil, serving: true) == nil, "a mounted volume has no row")
+        check(MountRowDecision.text(problem: nil, volumeMounted: false, silent: nil, serving: false) == nil, "without a service Start is the button")
         check(MountRowDecision.nextStep(cancelled.problem)?.contains("Mount Now") == true, "password: the next step")
         check(MountRowDecision.nextStep(.init(kind: "files", text: "x"))?.contains("Finder") == true, "files: the next step")
         check(MountRowDecision.nextStep(.init(kind: "other", text: "x")) == nil && MountRowDecision.nextStep(nil) == nil, "else the usual advice")
         for (kind, button) in [("password", true), ("files", true), ("other", true), ("ejected", true), ("earlier", false), ("restart", false)] {
-            check(MountRowDecision.offersMountNow(.init(kind: kind, text: "x")) == button, "Mount Now for \(kind)")
+            check(MountRowDecision.offersMountNow(.init(kind: kind, text: "x"), volumeMounted: false) == button, "Mount Now for \(kind)")
         }
-        check(MountRowDecision.headline(.init(kind: "ejected", text: "x")) == "Ejected" && MountRowDecision.headline(nil) == "Volume not mounted"
-            && MountRowDecision.headline(cancelled.problem) == "Volume not mounted", "the short word")
-        check(MountRowDecision.offersMountNow(nil), "Mount Now for a volume that went away")
+        check(MountRowDecision.offersMountNow(nil, volumeMounted: false), "Mount Now for a volume that went away")
+
+        // A volume that is there and does not answer: said in plain words, not
+        // green, and without a button that cannot help.
+        let stale = "stale: stat /Volumes/x: device not configured", helper = "stale mount: recovery requires the JuiceMount unmount helper"
+        for (word, silent) in [(stale, true), (helper, true), ("stale mount: macOS has given the volume up; JuiceMount mounts it again", true),
+                               ("unresponsive (stat timeout)", true), ("unresponsive (mount table timeout)", true),
+                               ("ok", false), ("busy (heavy ingest)", false), ("not mounted", false), ("", false), (nil, false)] as [(String?, Bool)] {
+            check(VolumeAnswer.silent(word) == silent, "\(word ?? "nil") is a volume that does not answer: \(silent)")
+        }
+        let ejected = MountStatus.Problem(kind: "ejected", text: "ejected text")
+        for (problem, mounted, silent, headline, detail, ok) in [
+            (nil, true, nil, nil, "OK", true), (nil, true, stale, "Volume not answering", "not answering", false),
+            (nil, false, nil, "Volume not mounted", "not mounted", false), (nil, false, stale, "Volume not mounted", "not mounted", false),
+            (cancelled.problem, true, stale, "Volume not mounted", "not mounted", false), (ejected, false, nil, "Ejected", "ejected", true),
+        ] as [(MountStatus.Problem?, Bool, String?, String?, String, Bool)] {
+            let what = "\(problem?.kind ?? "-") mounted=\(mounted) silent=\(silent ?? "-")"
+            check(MountRowDecision.headline(problem, volumeMounted: mounted, silent: silent) == headline, "the short word: \(what)")
+            let line = MountRowDecision.detail(problem, volumeMounted: mounted, silent: silent, serving: true)
+            check(line.word == detail && line.ok == ok, "the line Volume: \(what): \(line)")
+            check(MountRowDecision.detail(problem, volumeMounted: mounted, silent: silent, serving: false) == ("down", false), "without a service: \(what)")
+        }
+        let row = MountRowDecision.text(problem: nil, volumeMounted: true, silent: stale, serving: true) ?? ""
+        check(row.hasPrefix("The volume does not answer.") && row.contains("by itself") && row.contains("\"Start JuiceMount\""), "what helps: \(row)")
+        check(!row.contains("stale") && !row.contains("device not configured"), "plain words: \(row)")
+        check(MountRowDecision.text(problem: nil, volumeMounted: true, silent: helper, serving: true)?.contains("Login Items") == true, "the helper is off")
+        check(MountRowDecision.text(problem: nil, volumeMounted: true, silent: stale, serving: false) == nil, "an old word says nothing without a service")
+        check(MountRowDecision.text(problem: ejected, volumeMounted: false, silent: stale, serving: true) == "ejected text", "the service's own word comes first")
+        check(!MountRowDecision.offersMountNow(nil, volumeMounted: true), "Mount Now cannot help a volume that is there")
+
+        // A refused environment variable is named, with the command against it.
+        let refused = "Failed to start: JuiceMount does not start with these environment variables: JM_A_TEST, JM_B"
+        check(StartRefusal.environmentNames(refused) == ["JM_A_TEST", "JM_B"], "the names: \(StartRefusal.environmentNames(refused) ?? [])")
+        for other in ["Failed to start: wrong password", "", StartRefusal.environmentPrefix, "JM_A is odd"] {
+            check(StartRefusal.environmentNames(other) == nil, "another error: \(other)")
+        }
+        check(StartRefusal.environmentCause(["JM_A"]).hasPrefix("JM_A is set on this Mac.") && StartRefusal.environmentCause(["JM_A", "JM_B"]).hasPrefix("JM_A, JM_B are set"), "the cause names them")
+        check(StartRefusal.environmentStep(["JM_A", "JM_B"]).contains("launchctl unsetenv JM_A\n") && StartRefusal.environmentStep(["JM_A", "JM_B"]).contains("launchctl unsetenv JM_B\n"), "one command for each")
+        check(help(refused).contains("launchctl unsetenv JM_A_TEST"), "the menu says it too: \(help(refused))")
         for raw in [nil, "", "{}", "error: x"] { check(MountStatus.decode(raw) == MountStatus(), "no answer is no problem: \(raw ?? "nil")") }
 
         // Files that moved out of the volume's folder: said once per folder.
