@@ -4,7 +4,7 @@
 
 ### App
 
-- Quit works at once while the Mac is offline. With macFUSE, "Quit" and "Quit
+- Quit no longer waits for a server that is away. With macFUSE, "Quit" and "Quit
   Anyway" were refused for about 30 seconds, and only a third try ended the
   app, because JuiceFS tried to say goodbye to a server that was not there. It
   now gets 3 seconds. On a very busy Mac no try ended the app: the app waited
