@@ -167,6 +167,12 @@ func (e *DirectEngine) resolveIno(ctx context.Context, cl hybridClient, ref Node
 // errNoHelper is the EIO of a call that no helper took.
 var errNoHelper = fmt.Errorf("no engine helper: %w", syscall.EIO)
 
+// helperAway reports that the volume has no mount and its helper is not there now.
+func (h *JuiceMountHandler) helperAway() bool {
+	e, ok := h.engine.(*DirectEngine)
+	return ok && !e.closed.Load() && e.src.Client() == nil
+}
+
 // restarts reports that a read failed because its helper is gone and the next one is
 // expected (blipParkWindow): the read is good a moment later. An error would end the
 // program, and a database would call its file damaged.

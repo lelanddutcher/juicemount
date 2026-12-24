@@ -25,7 +25,10 @@ type namespaceCoordinator struct {
 	// settle makes the mirror agree with the volume at names whose operation
 	// ended failed (namespace_settle.go). nil: such names stay held.
 	settle func(names []string) error
-	turns  *continuationGate // of the WRITEs in place; nil: no request waits (write_turn.go)
+	// away reports that nobody can ask the server now, because the engine helper is
+	// not there. nil: with a mount that cannot be.
+	away  func() bool
+	turns *continuationGate // of the WRITEs in place; nil: no request waits (write_turn.go)
 	// Tests install immutable phase barriers before starting any operations.
 	phase func(string, string)
 }
@@ -164,6 +167,10 @@ type namespaceOperation struct {
 	failed   bool      // guarded by owner.mu
 	settling bool      // guarded by owner.mu; a settle loop works on the names
 	failedAt time.Time // the first time: the drainer can fail to settle it, and try again
+	// noHelper: the engine helper was not there when it failed, or later. backAt is
+	// when a caller first saw the next one (graceLeftLocked). Guarded by owner.mu.
+	noHelper bool
+	backAt   time.Time
 	// what names the operation in the log.
 	what string
 	// settle, set by the worker, replaces the coordinator's settle for this
@@ -396,6 +403,9 @@ func (op *namespaceOperation) finish(err error) {
 		op.failed = true
 		if op.failedAt.IsZero() {
 			op.failedAt = time.Now()
+		}
+		if c.away != nil && c.away() {
+			op.noHelper = true
 		}
 		if settle = op.settle; settle == nil && c.settle != nil {
 			settle = func() error { return c.settle(names) }

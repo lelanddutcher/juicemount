@@ -53,7 +53,8 @@ const (
 // than a start takes, and less than the other requests for the file wait (lookPatience).
 // A helper that dies again and again is started after 30 s at last. A WRITE that lost its
 // helper waits for that: one step for its bytes, one to see what the server has
-// (settleFailedMutation), and then the WRITEs behind it get "try later" for settleGrace.
+// (settleFailedMutation). Then it and the WRITEs behind it get "try later" until the next
+// helper is there (graceLeftLocked).
 var helperPatience = 12 * time.Second
 
 // inPlaceTimeout bounds one change, from the first byte to the server's answer. The mount
@@ -198,6 +199,8 @@ func (e *DirectEngine) lost(err error) bool {
 
 // steady runs step, again if the helper was lost in it, until helperPatience is over.
 // step can have done its work without an answer, so it must be one that can run twice.
+// A call in it must have no limit of its own: a call that ran into one looks like a lost
+// helper, and the same bytes would go to a helper that still works on the first ones.
 // What is not known in the end is "try later".
 func (f *inPlaceFile) steady(ctx context.Context, step func() error) error {
 	var since time.Time

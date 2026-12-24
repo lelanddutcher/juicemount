@@ -523,6 +523,164 @@ func TestAChangeInAFolderThatWasMovedAway(t *testing.T) {
 	}
 }
 
+// The helper is away for longer than settleGrace after a WRITE lost it. Each try gets
+// "try later", never an error, and the next helper takes the line. A helper that never
+// comes back ends that after refusedRunLimit.
+func TestAWriteOutlivesALongTimeWithoutAHelper(t *testing.T) {
+	was, line0 := helperPatience, writeTurnPatience
+	helperPatience, writeTurnPatience = 200*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { helperPatience, writeTurnPatience = was, line0 })
+	for _, never := range []bool{false, true} {
+		t.Run(fmt.Sprintf("never back %v", never), func(t *testing.T) {
+			body := patternedPayload(9000, 3)
+			a, c, fh := folderApp(t, body)
+			old := a.helper()
+			var again func()
+			old.at("write", 1, func() error { again = old.die(); return io.EOF })
+			line := func() uint32 { return c.writeOnceAt(fh, 9000, oneLine) }
+			if st := line(); st != stJukebox {
+				t.Fatalf("the WRITE that lost its helper: %d", st)
+			}
+			earlier := func(by time.Duration) (moved int) {
+				h := a.srv.Handler()
+				h.namespace.mu.Lock()
+				defer h.namespace.mu.Unlock()
+				for op := range h.namespace.active {
+					if op.failed {
+						op.failedAt = op.failedAt.Add(-by)
+						if !op.backAt.IsZero() {
+							op.backAt = op.backAt.Add(-by)
+						}
+						moved++
+					}
+				}
+				return moved
+			}
+			if earlier(settleGrace+time.Second) == 0 {
+				t.Fatal("no name is held")
+			}
+			if never {
+				earlier(refusedRunLimit)
+				if st := line(); st != stIO {
+					t.Errorf("a line %v after the helper died: %d, want an error", refusedRunLimit, st)
+				}
+			} else {
+				for range 2 {
+					if st := line(); st != stJukebox {
+						t.Errorf("a line while no helper is there: %d, want try later", st)
+					}
+					earlier(settleGrace + time.Second)
+				}
+				if err := a.srv.Handler().namespace.refusal("x"); !errors.Is(err, errFUSETimeout) {
+					t.Errorf("a rename over the file while no helper is there: %v, want try later", err)
+				}
+			}
+			again()
+			st := line()
+			for end := time.Now().Add(15 * time.Second); st != stOK && time.Now().Before(end) && (st == stJukebox || never); st = line() {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if st != stOK {
+				t.Errorf("the line after the next helper came: %d", st)
+			}
+			if got := a.volume("x"); !bytes.Equal(got, append(bytes.Clone(body), oneLine...)) {
+				t.Errorf("the server has %d bytes after the line", len(got))
+			}
+			a.closed()
+		})
+	}
+}
+
+// The app quits, or the volume is ejected, while a WRITE waits for a helper: the wait ends.
+func TestTheWaitForAHelperEndsWithTheEngine(t *testing.T) {
+	a, _, _ := folderApp(t, patternedPayload(9000, 3))
+	eng := a.srv.Handler().engine.(*DirectEngine)
+	f, err := (&juiceFS{handler: a.srv.Handler()}).openInPlace("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.helper().die()
+	time.AfterFunc(300*time.Millisecond, func() { _ = eng.Close() })
+	start := time.Now()
+	if _, err := f.WriteAt(oneLine, 9000); err == nil {
+		t.Error("a line without an engine was written")
+	}
+	if took := time.Since(start); took > helperPatience/2 {
+		t.Errorf("the WRITE waited %v after the engine was closed", took)
+	}
+	if eng.lost(io.EOF) {
+		t.Error("a call that the end of the engine cut waits for the next helper")
+	}
+	f.close()
+}
+
+// A teammate put a link in the place of the file. Nothing is opened, neither the link nor
+// the file that it leads to.
+func TestALinkIsNotOpenedToWriteInside(t *testing.T) {
+	a, _, _ := folderApp(t, patternedPayload(9000, 3))
+	at := filepath.Join(a.dir, "nas", "x")
+	if err := errors.Join(os.Rename(at, at+".old"), os.Symlink("x.old", at)); err != nil {
+		t.Fatal(err)
+	}
+	h := a.srv.Handler()
+	if err := h.store.Delete("x"); err != nil { // the list does not know a number to open ahead
+		t.Fatal(err)
+	}
+	before := a.helper().count("openwrite")
+	if f, err := (&juiceFS{handler: h}).openInPlace("x"); err == nil {
+		f.close()
+		t.Error("a link was opened for a change inside a file")
+	}
+	if n := a.helper().count("openwrite") - before; n != 0 {
+		t.Errorf("the helper was asked %d times to open the link", n)
+	}
+}
+
+// One change that gets no answer ends, and the answer is "try later".
+func TestOneChangeHasALimit(t *testing.T) {
+	was := inPlaceTimeout
+	inPlaceTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { inPlaceTimeout = was })
+	a, _, _ := folderApp(t, patternedPayload(9000, 3))
+	f, err := (&juiceFS{handler: a.srv.Handler()}).openInPlace("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.close()
+	// Without a limit the change is sent once more, and that try works.
+	a.helper().at("fsync", 1, func() error { time.Sleep(2 * inPlaceTimeout); return io.EOF })
+	if _, err := f.WriteAt(oneLine, 9000); !errors.Is(err, errFUSETimeout) {
+		t.Errorf("a change without an answer: %v, want try later", err)
+	}
+}
+
+// A teammate moves the folder with the open file away and makes a new folder with a new
+// file at the old path. The line goes into the file that the program opened, as on a disk
+// of this Mac, and never into the new one. (With a mount it is refused.)
+func TestALineFollowsTheOpenFileIntoAMovedFolder(t *testing.T) {
+	a, c, _ := folderApp(t, []byte("1"))
+	if _, err := c.v.Mkdir("/d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ours, theirs := patternedPayload(9000, 3), patternedPayload(20000, 4)
+	fh := a.onVolume(c, "/d/x", ours)
+	nas := func(name string) string { return filepath.Join(a.dir, "nas", name) }
+	if err := errors.Join(os.Rename(nas("d"), nas("e")), os.Mkdir(nas("d"), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	a.replaceThere("d/x", theirs)
+	time.Sleep(inPlaceLooks)
+	if st, _ := c.call("WRITE", writeCallAt(fh, 9000, oneLine)); st != stOK {
+		t.Errorf("the line: %d", st)
+	}
+	if got := a.volume("e/x"); !bytes.Equal(got, append(ours, oneLine...)) {
+		t.Errorf("the open file has %d bytes after the line", len(got))
+	}
+	if got := a.volume("d/x"); !bytes.Equal(got, theirs) {
+		t.Errorf("the teammate's new file has %d bytes, want %d", len(got), len(theirs))
+	}
+}
+
 // One program writes, cuts, writes and makes longer; a teammate changes the start of the
 // same file between the steps. Everything ends in the order of the program, and another
 // open file sees each step at once.

@@ -120,14 +120,14 @@ func (c *namespaceCoordinator) held(name string, look bool) (held bool, again ti
 	again = settleGrace
 	for op, names := range c.active {
 		// The settle loop works on the names, or the drainer will (settles).
-		if op.failed && (look || !op.settling && !op.settles || time.Since(op.failedAt) >= settleGrace) {
+		if op.failed && (look || !op.settling && !op.settles || op.graceLeftLocked() <= 0) {
 			continue
 		}
 		for _, other := range names {
 			if namespaceConflict(name, false, other, op.shallow) {
 				held = true
 				if op.failed {
-					again = min(again, settleGrace-time.Since(op.failedAt))
+					again = min(again, op.graceLeftLocked())
 				}
 			}
 		}
