@@ -54,6 +54,8 @@ var roundsSpecs = []roundsSpec{
 	{name: "far-second", what: "160 ms, second cut in a minute", delay: 80 * time.Millisecond, hold: 5 * time.Second, reset: true, double: true, looked: true, trash: 1},
 	{name: "far-unseen", what: "160 ms, nobody looked, no trash", delay: 80 * time.Millisecond, hold: 5 * time.Second, reset: true},
 	{name: "far-busy", what: "160 ms, a teammate saves all the time", delay: 80 * time.Millisecond, hold: 5 * time.Second, reset: true, looked: true, busy: true, trash: 1},
+	{name: "near-trash", what: "near, nobody looked, with a trash", hold: 5 * time.Second, reset: true, trash: 1},
+	{name: "far-trash", what: "160 ms, nobody looked, with a trash", delay: 80 * time.Millisecond, hold: 5 * time.Second, reset: true, trash: 1},
 }
 
 type roundResult struct {

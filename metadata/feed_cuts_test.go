@@ -571,6 +571,46 @@ func TestManyFoldersWaitForTheEndOfTheMinute(t *testing.T) {
 	}
 }
 
+// A folder that is due while the server is away keeps its place: a read then
+// would fail, and nobody would ask again.
+func TestSecondLookWaitsWhileTheServerIsAway(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
+	clock := newLateClock(rc)
+	read := 0
+	look := requeueFunc(func(uint64) { read++ })
+	rc.keyspaceRequeue.Store(&look)
+	rc.readFolderLater(10)
+	rc.connected = false
+	clock.pass(lateFolderDelay)
+	rc.connected = true
+	SetClassSignals(nil, func() bool { return false })
+	clock.pass(outageRest)
+	SetClassSignals(nil, nil)
+	if read != 0 || clock.waiting() != 1 {
+		t.Fatalf("read %d times, %d wait", read, clock.waiting())
+	}
+	clock.pass(outageRest)
+	if read != 1 {
+		t.Errorf("read %d times when the server is back", read)
+	}
+}
+
+// A clock that was set back a day does not take the looks away for a day.
+func TestLooksAfterTheClockWasSetBack(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{})}
+	read := 0
+	look := requeueFunc(func(uint64) { read++ })
+	rc.keyspaceRequeue.Store(&look)
+	rc.store.listed.note("", time.Now())
+	rc.catchUp.looksPaid = wallClock(time.Now().Add(24 * time.Hour))
+	rc.readListedFolders()
+	if read != 1 {
+		t.Errorf("%d looks, want 1", read)
+	}
+	close(rc.stopCh)
+	rc.background.Wait()
+}
+
 // The earlier of two times counts.
 func TestSecondLookKeepsTheEarlierTime(t *testing.T) {
 	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
@@ -781,6 +821,12 @@ func TestMountThatIsLateIsAskedAgainSoon(t *testing.T) {
 			}
 			if far {
 				return
+			}
+			l.rc.lateFolders.mu.Lock()
+			wait := l.rc.lateFolders.due[10].Sub(clock.at)
+			l.rc.lateFolders.mu.Unlock()
+			if wait != lateFolderNoAnswer {
+				t.Fatalf("asked again after %s", wait)
 			}
 			slow.Store(false)
 			clock.pass(lateFolderNoAnswer)
