@@ -81,7 +81,9 @@ func (h *JuiceMountHandler) classifyBlipError(err error) error {
 	if err == nil || !blipParkEnabled {
 		return err
 	}
-	if h != nil && !errors.Is(err, io.ErrUnexpectedEOF) { // that is a file that ended too early
+	// io.EOF from a read handle is the end of the file, io.ErrUnexpectedEOF a file that
+	// ended too early; neither says anything about the helper.
+	if h != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		if d, ok := h.engine.(*DirectEngine); ok && d.restarts(err) {
 			return fmt.Errorf("%w: %v", errBackendBlip, err)
 		}

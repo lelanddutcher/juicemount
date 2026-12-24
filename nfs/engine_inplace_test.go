@@ -575,6 +575,41 @@ func TestChangesInsideAFileEndInOrder(t *testing.T) {
 	a.closed()
 }
 
+// A program asks for whole pages, so it asks for more than a small file has: that is
+// the end of the file, not a helper that is away.
+func TestAReadPastTheEndOfASmallFileEnds(t *testing.T) {
+	for _, size := range []int{1, 9000, 32767} {
+		want := patternedPayload(size, 3)
+		_, c, fh := folderApp(t, want)
+		c.end = time.Now().Add(2 * time.Second)
+		for _, at := range []int{0, size / 2, size, size + 4096} {
+			st, reply := c.call("READ", &struct {
+				rpc.Header
+				FH     []byte
+				Offset uint64
+				Count  uint32
+			}{hdr(nfsc.NFSProc3Read), fh, uint64(at), 32768})
+			if st != stOK {
+				t.Errorf("a read at %d of %d bytes: %s", at, size, c.log[len(c.log)-1])
+				continue
+			}
+			var ok struct {
+				Has   bool       `xdr:"union"`
+				Attr  nfsc.Fattr `xdr:"unioncase=1"`
+				Count uint32
+				EOF   uint32
+				Data  []byte
+			}
+			if err := xdr.Read(reply, &ok); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(ok.Data, want[min(at, size):]) || ok.EOF == 0 {
+				t.Errorf("a read at %d of %d bytes: got %d bytes, end %d", at, size, len(ok.Data), ok.EOF)
+			}
+		}
+	}
+}
+
 // A database: one program reads and changes pages of a file and makes it longer, and the
 // helper dies at any call. Each answer has the bytes and the size of the last change, and
 // none is an error: a database would call its file damaged.

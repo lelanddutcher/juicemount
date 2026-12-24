@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -91,7 +92,7 @@ func caseInside(l *lab, r *result) {
 	}
 	table := content(7, 4*mib)
 	film := content(8, big+20*mib)
-	for name, body := range map[string][]byte{"log.txt": []byte("first\n"), "table.bin": table, "film.bin": film, "length.bin": content(9, 300_000)} {
+	for name, body := range map[string][]byte{"log.txt": []byte("first\n"), "table.bin": table, "film.bin": film, "length.bin": content(9, 300_000), "small.bin": content(11, 9000)} {
 		must(os.WriteFile(at(mate, name), body, 0o644), "a file of the server")
 	}
 	l.start(serverOpts{})
@@ -99,6 +100,7 @@ func caseInside(l *lab, r *result) {
 	l.visible(l.dir+"/log.txt", 6)
 	l.visible(l.dir+"/table.bin", int64(len(table)))
 	l.visible(l.dir+"/length.bin", 300_000)
+	l.visible(l.dir+"/small.bin", 9000)
 	time.Sleep(3 * time.Second)
 
 	told, times := map[string]bool{}, []float64{}
@@ -155,6 +157,24 @@ func caseInside(l *lab, r *result) {
 	r.set("middle_max_s", round(times[len(times)-1]))
 	r.check("every change in the middle", wrong == 0 && got == sum(table), "%d failed; the server has %d bytes, equal: %v; %s", wrong, n, got == sum(table), errText(err))
 	r.check("another open file sees it at once", stale == 0, "%d of %d reads were old", stale, rounds)
+
+	// The kernel asks for whole pages, so for more than a small file has.
+	small := append(content(11, 9000), content(12, 700)...)
+	readBack := make(chan string, 1)
+	go func() {
+		if err := appendLine(at(vol, "small.bin"), string(content(12, 700))); err != nil {
+			readBack <- err.Error()
+			return
+		}
+		b, err := exec.Command("dd", "if="+at(vol, "small.bin"), "bs=32k", "iflag=direct", "status=none").Output()
+		readBack <- fmt.Sprintf("%d bytes, equal: %v; %s", len(b), bytes.Equal(b, small), errText(err))
+	}()
+	answer := "no answer in 20 s"
+	select {
+	case answer = <-readBack:
+	case <-time.After(20 * time.Second):
+	}
+	r.check("a small file grows and is read", answer == "9700 bytes, equal: true; ok", "%s", answer)
 
 	want := content(9, 300_000)
 	step := func(what string, f func() error) {
