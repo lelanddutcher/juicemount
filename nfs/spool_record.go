@@ -60,6 +60,7 @@ const (
 	// way of two flushes.
 	recordMaxBytes = 3500
 	recordFlushing = 1 // written just before the flush that makes its new ranges durable
+	recordWhole    = 2 // one range for the whole file: its pieces did not fit (commitTwoFlushesLocked)
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -425,6 +426,14 @@ var testRecordBeforeFlush func(*SpoolEntry)
 
 // commitTwoFlushesLocked: the record does not fit with its sums. Flush first,
 // then write the record of what that flush covers, and flush again.
+//
+// A save in very many separate pieces does not fit even without sums (ext4
+// keeps an attribute inside one block of 4 KiB). Its record then names the
+// whole file up to its size as one range: after the first flush every byte
+// below the size is on disk as it is, the gaps as zeros, and no WRITE can come
+// between that flush and the record, because the caller holds the entry. The
+// record no longer says which pieces the program wrote; a gap counts as
+// written zeros, as it does when the save is closed without a crash.
 func (e *SpoolEntry) commitTwoFlushesLocked() error {
 	if err := e.file.Sync(); err != nil {
 		return err
@@ -437,9 +446,16 @@ func (e *SpoolEntry) commitTwoFlushesLocked() error {
 	rec, err := e.recordLocked(0)
 	if err == nil {
 		encoded := rec.encode()
-		if len(encoded) > 60<<10 {
-			err = errors.New("too many separate ranges")
-		} else {
+		if len(encoded) > recordMaxBytes {
+			e.rec.durable = nil
+			if e.writtenEnd > 0 {
+				e.rec.durable = []spoolExtent{{0, e.writtenEnd}}
+			}
+			if rec, err = e.recordLocked(recordWhole); err == nil {
+				encoded = rec.encode()
+			}
+		}
+		if err == nil {
 			err = setFileAttr(e.file, spoolRecordAttr, encoded)
 		}
 	}
