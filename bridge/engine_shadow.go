@@ -222,6 +222,13 @@ func startEngineShadowWithLevelLocked(cfg ServerConfig, level enginehost.Level, 
 	}
 }
 
+// directHelperConfig is the launch config of the helper of the installed app.
+func directHelperConfig(volume func() health.FUSEConfig, socketBase, fuseLog string) enginehost.Config {
+	conf := serve.DirectHelperConfig(volume, socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed)
+	conf.Away = serverAway
+	return conf
+}
+
 // startEngineDirectLocked starts the standalone helper (no FUSE mount) unless
 // one already runs from an earlier soft stop (the caller has checked reuse
 // against globalDirectConfig). fresh reports a launch by this call. Caller
@@ -236,9 +243,7 @@ func startEngineDirectLocked(cfg ServerConfig, fuseLog string, volume func() hea
 	if err != nil {
 		return false, fmt.Errorf("engine direct: socket directory: %w", err)
 	}
-	conf := serve.DirectHelperConfig(volume, socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed)
-	conf.Away = serverAway
-	sup, err := enginehost.StartDirect(conf)
+	sup, err := enginehost.StartDirect(directHelperConfig(volume, socketBase, fuseLog))
 	if err != nil {
 		return false, fmt.Errorf("engine direct: %w", err)
 	}
