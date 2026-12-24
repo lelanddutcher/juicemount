@@ -7,7 +7,7 @@ then asks the usual questions beside it: about the root, about other files, and 
 itself (a network connection, diskutil, hdiutil, lsof, sync). It prints a line for each.
 With JM_WAIT_STACKS=DIR it keeps the kernel's stacks of the moment in which a question
 gets no answer. JM_WAIT_WSIZE=BYTES mounts with another size of one WRITE than the app
-does: with 1048576 the network buffers of a Mac with little memory are full
+does: with 1048576 a copy fills the network buffers of a Mac with little memory
 (internal/serve/write_size.go).
 
 Exit status 1: a question took longer than JM_WAIT_LIMIT seconds (default 2; for the

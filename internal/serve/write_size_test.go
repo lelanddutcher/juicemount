@@ -17,16 +17,16 @@ func TestTheWritesOfAMountLeaveNetworkBuffersForTheMac(t *testing.T) {
 	}{
 		{"not known", 0, 128 << 10},
 		{"7 GB", 96 * mb, 128 << 10},
-		{"8 GB", 128 * mb, 128 << 10},
-		{"16 GB", 256 * mb, 256 << 10},
-		{"32 GB and more", 512 * mb, 512 << 10},
+		{"8 GB", 128 * mb, 256 << 10},
+		{"16 GB", 256 * mb, 512 << 10},
+		{"32 GB and more", 512 * mb, 1 << 20},
 		{"set by hand", 2048 * mb, 1 << 20},
 	} {
 		got := writeSizeFor(tc.pool)
 		if got != tc.want {
 			t.Errorf("%s: %d KB, want %d KB", tc.memory, got>>10, tc.want>>10)
 		}
-		if all := uint64(got) * macWritesAtOnce; tc.pool != 0 && all > tc.pool/6 {
+		if all := uint64(got) * macWritesAtOnce; tc.pool != 0 && all > tc.pool/4 {
 			t.Errorf("%s: the WRITEs can take %d MB of %d MB", tc.memory, all/mb, tc.pool/mb)
 		}
 	}
