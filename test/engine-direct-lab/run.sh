@@ -260,7 +260,7 @@ power_round() { # [LAST]: with LAST, one writer, and the cut comes at once after
   # and not in the disk of the cut, as when the power goes after an upload and
   # before the note of it reaches the disk.
   docker exec "$name" sh -c 'pkill -9 edlab
-    for i in $(seq 100); do pgrep -x edlab >/dev/null || break; sleep 0.2; done
+    for i in $(seq 600); do pgrep -x edlab >/dev/null || break; sleep 0.2; done
     timeout 30 umount /vol || umount -f -l /vol
     pkill -9 jm5; pkill -9 juicefs; umount -l /mate' >/dev/null 2>&1 || true
   docker rm -f -v "$name" >/dev/null 2>&1 || true
