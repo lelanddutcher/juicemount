@@ -107,6 +107,8 @@ func TestAnOrdinaryJobTurnsToForceWhenItsServerDies(t *testing.T) {
 	k, svc, _ := servedMount(t, "op-1", pol, &gone, nfsRegister(""), ourEntry())
 	k.busy[ourFSID] = true
 	_, _ = retire(t, svc, "op-1", RetireRequest{Liveness: LivenessAlive}, 20*time.Millisecond)
+	// The job goes on without its caller: on a busy machine the first try is later.
+	waitFor(t, 2*time.Second, func() bool { return len(k.recorded()) > 0 })
 	if got := flagsOf(k.recorded()); got != "N" {
 		t.Fatalf("calls %q", got)
 	}
