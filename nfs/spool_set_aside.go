@@ -25,8 +25,11 @@ const savedButUnproved = "This save was not finished when the app stopped, so th
 
 const (
 	savedButDifferent = "The saved copy of this file on this Mac does not match its checksum, so it was not uploaded."
+	savedWithoutRow   = "The power went before this Mac had noted this save, and it could not be taken up again, so it was not uploaded."
 	savedButNameless  = "This save is complete on this Mac, but its name is no longer in the volume's file list, so it was not uploaded."
 )
+
+const savedReplacementDamaged = "This save replaces a file on the server, and its record on this Mac is damaged or not complete."
 
 // osLitter are names the operating system writes into a folder a person opens.
 // The spool never uses them and they hold no save.

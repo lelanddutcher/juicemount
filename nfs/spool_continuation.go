@@ -126,7 +126,8 @@ func (e *SpoolEntry) resumeReadyLocked(f *os.File) {
 	e.hashValid = false
 	e.sha256 = nil
 	e.writtenExtents = nil
-	e.lastWrite.Store(time.Now().UnixNano())
+	e.rec = recordState{adopt: true}
+	e.lastWrite.Store(time.Now())
 }
 
 func (s *SpoolStore) hasPendingBoundContinuation(id int64) bool {

@@ -113,7 +113,7 @@ func (f *fakeUnmountd) Retire(_ context.Context, op string, rr client.RetireRequ
 	if state == "" {
 		state = "RETIRED"
 	}
-	return client.Outcome{OpID: op, State: state}, nil
+	return client.Outcome{OpID: op, State: state, Reason: client.ReasonUnmounted, Forced: rr.EjectNow}, nil
 }
 
 func (f *fakeUnmountd) snapshot() ([]client.RegisterRequest, []retireCall, []*fakeLease) {
@@ -498,6 +498,9 @@ func TestNFSStopFallsBackToHelperWhenDescriptorDetachRetained(t *testing.T) {
 	if !abandoned || !keeperJoined(s) {
 		t.Fatal("custodian holding a dead descriptor was not joined")
 	}
+	if !c.LeftCleanly() {
+		t.Fatal("an ordinary unmount is a clean one")
+	}
 }
 
 // Without proof (helper busy, pending, or absent) Stop retains everything.
@@ -559,6 +562,9 @@ func TestNFSEjectNowProofCompletesLaterStop(t *testing.T) {
 	}
 	if err := c.Stop(context.Background(), 5*time.Second); err != nil {
 		t.Fatalf("Stop after eject-now: %v", err)
+	}
+	if c.LeftCleanly() {
+		t.Fatal("a forced unmount is no clean one")
 	}
 	if journalState(t, c) != mountbroker.Retired {
 		t.Fatal("journal not retired")

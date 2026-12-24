@@ -9,12 +9,21 @@
 #   run.sh long [lan|abroad]      the long versions: kill (10 minutes, 20 GB)
 #                                 on lan, rename (100 per run) on abroad
 #   run.sh selfcheck              plant a fault in every case; each must fail
+#   run.sh power [ROUNDS]         a power cut during copies and saves (needs
+#                                 sudo for a disk that logs its writes)
+#   run.sh power last [CALL...]   the cut at once after one call returned:
+#                                 file save mkdir rename remove date mode
+#   run.sh power alone [ROUNDS]   the cut in the middle of one large copy, with no
+#                                 other work on the machine
+#   run.sh power half [ROUNDS]    the cut in the middle of a save in place over a
+#                                 file of 50 MB that the server has (20)
 #   run.sh summary [FILE...]      the table of $ED_OUT/results.jsonl
 #   run.sh down                   remove every container, network and volume
 #
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
-# restart, and by themselves pinchange, folders, reopen, offlinesave, begunupload
-# and manysaves (README.md says what each checks).
+# restart, and by themselves pinchange, folders, reopen, offlinesave, begunupload,
+# manysaves, saveinplace, killsave and killhalf (README.md says what each checks).
+# saveinplace also takes the link thin-far (10 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
 # run's logs.
 #
@@ -72,7 +81,8 @@ build() {
 
 build_probe() {
   (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -o "$BIN/edlab" ./test/engine-direct-lab/edlab \
-    && CGO_ENABLED=0 go build -trimpath -o "$BIN/juicemount-mount-probe" ./test/engine-direct-lab/mountprobe)
+    && CGO_ENABLED=0 go build -trimpath -o "$BIN/juicemount-mount-probe" ./test/engine-direct-lab/mountprobe \
+    && CGO_ENABLED=0 go build -trimpath -o "$BIN/powercut" ./test/engine-direct-lab/powercut)
 }
 
 # principals: both clients as enrolled Macs in the proxy (kind mac, its host
@@ -102,13 +112,27 @@ principals() {
     echo "the proxy did not apply the principals" >&2; exit 1'
 }
 
+# client_image: the image of the remote lab's own client. Another lab on this
+# machine can build the image again under the same name; the id is then gone,
+# and the name leads to the new one. ED_CLIENT_IMAGE names one to use instead.
+client_image() {
+  local cid image
+  cid="$("$LAB" _cid client)"
+  image="$(docker inspect --format '{{.Image}}' "$cid")"
+  docker image inspect "$image" >/dev/null 2>&1 || image="$(docker inspect --format '{{.Config.Image}}' "$cid")"
+  printf '%s' "${ED_CLIENT_IMAGE:-$image}"
+}
+
 client() { # client ARM ADDRESS
-  local arm="$1" ip="$2" name="$P-$1"
+  local arm="$1" ip="$2" name="$P-$1" volumes=(-v "$BIN:/lab/bin:ro")
+  # The power cut keeps the server's state on its own disk (power_round).
+  if [ -n "${POWER_DIR:-}" ]; then volumes+=(-v "$POWER_DIR/mnt:/var/ed" -v "$POWER_DIR/out:/var/ed-power"); fi
   docker rm -f -v "$name" >/dev/null 2>&1 || true
   docker run -d --init --name "$name" --hostname "mac-$arm" --network "${P}_remote" --ip "$ip" \
-    --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add SYS_PTRACE --device /dev/fuse --security-opt apparmor:unconfined \
+    --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add SYS_PTRACE --cap-add SYS_RESOURCE --device /dev/fuse --security-opt apparmor:unconfined \
+    "${volumes[@]}" \
     -e ED_PROXY="$JMLAB_PROXY_IP" -e ED_SILO="$JMLAB_SILO_IP" -e ED_NAS_SUBNET="$JMLAB_NAS_SUBNET" -e ED_PRINCIPAL="lab-$arm" \
-    -v "$BIN:/lab/bin:ro" --entrypoint sleep "$(docker inspect --format '{{.Image}}' "$("$LAB" _cid client)")" infinity >/dev/null
+    --entrypoint sleep "$(client_image)" infinity >/dev/null
   # The app probes a mount with /bin/test, which this image keeps in /usr/bin.
   docker exec "$name" sh -c "ethtool -K eth0 tso off gso off gro off >/dev/null 2>&1 || true
     ip route replace $JMLAB_NAS_SUBNET via $JMLAB_WAN_REMOTE_IP
@@ -145,7 +169,7 @@ one() {
 }
 
 shape() {
-  case "$1" in lan|abroad) ;; *) die "the link is lan or abroad" ;; esac
+  case "$1" in lan|abroad|thin-far) ;; *) die "the link is lan, abroad or thin-far" ;; esac
   "$LAB" shape "$1" >/dev/null
 }
 
@@ -172,6 +196,115 @@ selfcheck() {
   esac
   one "$name" lan fuse "${flags[@]}" -break
   tail -n 1 "$OUT/results.jsonl" | jq -e "$seen" >/dev/null || die "$name did not see its planted fault"
+}
+
+# power ROUNDS: the power cut. The server's state (database, saves that wait,
+# cache) is on a disk that logs every write (dm-log-writes). A writer copies and
+# saves; at a moment of chance the log gets a mark and everything is ended.
+# powercut builds the disk as a cut at the mark leaves it: no write after the
+# last flush before it. The server starts on that disk with another boot id, as
+# after a start of the machine, and powercheck looks for every call that had
+# returned. Needs sudo without a password for losetup, dmsetup, mkfs and mount.
+# The disk and its log are sparse files of 64 GB in ED_POWER_DIR (default: the
+# lab's state folder): the server wants 20 GB free for saves that wait.
+power_down() { # ends a round's devices, whatever state they are in
+  local dir="${ED_POWER_DIR:-$STATE/power}" dev="jm-power-$P" loop
+  docker rm -f -v "$P-direct" >/dev/null 2>&1 || true
+  sudo -n umount "$dir/mnt" 2>/dev/null || sudo -n umount -l "$dir/mnt" 2>/dev/null || true
+  sudo -n dmsetup remove "$dev" 2>/dev/null || true
+  for loop in $(sudo -n losetup -a | grep -F "$dir/" | cut -d: -f1); do sudo -n losetup -d "$loop" || true; done
+  rm -f "$dir"/disk.img "$dir"/log.img "$dir"/replay.img
+}
+
+power_round() { # [LAST]: with LAST, one writer, and the cut comes at once after its call LAST
+  local dir="${ED_POWER_DIR:-$STATE/power}" dev="jm-power-$P" name="$P-direct" disk log replay cut_ns wait_s sectors told last="${1:-}"
+  power_down
+  mkdir -p "$dir/mnt" "$dir/out"
+  rm -f "$dir/out/"*
+  truncate -s "${ED_POWER_DISK_GB:-64}G" "$dir/disk.img"
+  truncate -s "${ED_POWER_LOG_GB:-64}G" "$dir/log.img"
+  disk="$(sudo -n losetup --show -f "$dir/disk.img")"
+  log="$(sudo -n losetup --show -f "$dir/log.img")"
+  sectors="$(sudo -n blockdev --getsz "$disk")"
+  sudo -n dmsetup create "$dev" --table "0 $sectors log-writes $disk $log"
+  sudo -n mkfs.ext4 -q "/dev/mapper/$dev"
+  sudo -n mount "/dev/mapper/$dev" "$dir/mnt"
+
+  POWER_DIR="$dir" client direct "$NET.20.22"
+  principals
+  docker exec -d "$name" sh -c "/lab/bin/edlab case -name powerwrite -arm direct -profile lan -journal /var/ed-power/journal ${last:+-then $last} >/var/ed-power/write.out 2>/var/ed-power/write.log"
+  if [ "$last" = alone ]; then
+    # The cut comes in the middle of the copy, soon after one of its COMMITs.
+    for _ in $(seq 1200); do [ "$(grep -c '"ph":"C"' "$dir/out/journal" 2>/dev/null || true)" -ge $((2 + RANDOM % 6)) ] 2>/dev/null && break; sleep 0.05; done
+    grep -q '"ph":"C"' "$dir/out/journal" || die "the copy sent no COMMIT"
+    sleep "0.$((RANDOM % 10))"
+  elif [ -n "$last" ]; then
+    # The cut comes at once after the last call returned, before anything
+    # else can flush the disk.
+    for _ in $(seq 2400); do grep -q '"ph":"Q"' "$dir/out/journal" 2>/dev/null && break; sleep 0.05; done
+    grep -q '"ph":"Q"' "$dir/out/journal" || die "the writer did not reach its last call"
+  else
+    # The cut comes when work is under way, at a moment of chance.
+    wait_s=$(( ${ED_POWER_MIN_S:-25} + RANDOM % ${ED_POWER_SPREAD_S:-20} ))
+    for _ in $(seq 120); do
+      told="$(grep -c '"ph":"A"' "$dir/out/journal" 2>/dev/null || true)"
+      [ "${told:-0}" -ge 3 ] && break
+      sleep 1
+    done
+    sleep "$wait_s"
+  fi
+  cut_ns="$(date +%s%N)"
+  sudo -n dmsetup message "$dev" 0 mark cut
+  # The disk of the cut is decided. What follows only ends the processes, and
+  # in this order: the writer ends while the server still answers and has its
+  # link, because the kernel flushes the writer's open files at its end and
+  # waits for ever for a server that is gone or cannot answer; then the mount,
+  # then the server. An upload that ends in these seconds is on the servers
+  # and not in the disk of the cut, as when the power goes after an upload and
+  # before the note of it reaches the disk.
+  docker exec "$name" sh -c 'pkill -9 edlab
+    for i in $(seq 600); do pgrep -x edlab >/dev/null || break; sleep 0.2; done
+    timeout 30 umount /vol || umount -f -l /vol
+    pkill -9 jm5; pkill -9 juicefs; umount -l /mate' >/dev/null 2>&1 || true
+  docker rm -f -v "$name" >/dev/null 2>&1 || true
+  sudo -n umount "$dir/mnt" || sudo -n umount -l "$dir/mnt"
+  sudo -n dmsetup remove --retry "$dev"
+  sudo -n losetup -d "$disk"
+  sudo -n losetup -d "$log"
+  truncate -s "${ED_POWER_DISK_GB:-64}G" "$dir/replay.img"
+  "$BIN/powercut" "$dir/log.img" "$dir/replay.img" cut 2>&1 | tee -a "$OUT/power.log" >&2
+  rm -f "$dir/disk.img" "$dir/log.img"
+  replay="$(sudo -n losetup --show -f "$dir/replay.img")"
+  sudo -n mount "$replay" "$dir/mnt"
+
+  POWER_DIR="$dir" client direct "$NET.20.22"
+  principals
+  # Another boot: the server must not trust what was only in memory.
+  docker exec "$name" sh -c 'cat /proc/sys/kernel/random/uuid > /var/boot-id && mount --bind /var/boot-id /proc/sys/kernel/random/boot_id'
+  cp "$dir/out/journal" "$OUT/power-journal-$(date +%H%M%S).jsonl"
+  one powercheck lan direct -journal /var/ed-power/journal -cut "$cut_ns" ${last:+-then "$last"}
+  power_down
+}
+
+power() { # ROUNDS | last [CALL...] | alone [ROUNDS] | half [ROUNDS]
+  local rounds="${1:-5}" i calls
+  sudo -n true 2>/dev/null || die "power needs sudo without a password (losetup, dmsetup, mkfs, mount)"
+  sudo -n modprobe dm-log-writes 2>/dev/null || true
+  mkdir -p "$OUT"
+  if [ "$rounds" = alone ]; then
+    for i in $(seq "${2:-3}"); do log "power cut in the middle of one copy, $i"; power_round alone; done
+  elif [ "$rounds" = half ]; then
+    for i in $(seq "${2:-20}"); do log "power cut in the middle of a save in place, $i"; power_round half; done
+  elif [ "$rounds" = last ]; then
+    shift
+    calls=("$@")
+    [ "${#calls[@]}" -gt 0 ] || calls=(file save mkdir rename remove date mode)
+    for i in "${calls[@]}"; do log "power cut at once after: $i"; power_round "$i"; done
+  else
+    for i in $(seq "$rounds"); do log "power cut $i of $rounds"; power_round; done
+  fi
+  client direct "$NET.20.22"
+  principals
 }
 
 remember() { mkdir -p "$HERE/results" "$OUT"; printf '%s\n' "$OUT" > "$HERE/results/last"; }
@@ -207,6 +340,10 @@ case "$cmd" in
     remember; shape "$profile"
     if [ "$profile" = lan ]; then both kill lan -long; else both rename abroad -long; fi
     summary ;;
+  power)
+    remember; shape lan
+    power "${@:-5}"
+    summary ;;
   selfcheck)
     remember; shape lan
     for name in $LAN_CASES; do selfcheck "$name"; done
@@ -218,5 +355,5 @@ case "$cmd" in
       docker rm -f -v "$P-$arm" >/dev/null 2>&1 || true
     done
     "$LAB" down ;;
-  *) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

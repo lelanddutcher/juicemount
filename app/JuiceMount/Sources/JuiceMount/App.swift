@@ -201,32 +201,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .verifiedEmpty:
                 self.beginShutdownForQuit()
             case .pending:
-                if let sp { self.presentQuitPendingAlert(sp, metricsAddr: metricsAddr) }
+                let failed = await Task.detached { NFSBridge.failedSaves(metricsAddr: metricsAddr) }.value
+                if let sp { self.presentQuitPendingAlert(sp, failed: failed, metricsAddr: metricsAddr) }
             case .unknown:
                 self.presentQuitUnknownAlert(metricsAddr: metricsAddr)
             }
         }
     }
 
-    private func presentQuitPendingAlert(_ sp: NFSBridge.SpoolStatus, metricsAddr: String) {
-        let bytes = ByteCountFormatter.string(fromByteCount: sp.pendingBytes, countStyle: .file)
-        let alert = NSAlert()
-        alert.messageText = "Unfinished changes remain on this Mac"
-        alert.informativeText = "\(sp.pendingFiles) files pending (\(bytes)); \(sp.pendingSymlinks) links pending; \(sp.failedFiles + sp.declinedFiles) failed or declined. Finder may already have reported them as copied. If you quit now, pending changes finish only the next time JuiceMount runs; failed files need attention."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Wait for uploads")
-        alert.addButton(withTitle: "Quit anyway")
-        alert.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
+    private func presentQuitPendingAlert(_ sp: NFSBridge.SpoolStatus, failed: FailedSaveList?, metricsAddr: String) {
+        let window = FailedSaves.quitWindow(
+            pendingFiles: sp.pendingFiles, pendingBytes: sp.pendingBytes, pendingLinks: sp.pendingSymlinks,
+            stalled: sp.stalledFiles, failed: sp.failedFiles + sp.declinedFiles, list: failed)
+        switch FailedSavesAlert.ask(window) {
+        case .wait:
             // The wait panel takes over the re-entrancy guard from here
             // (spoolQuitWaitPanel != nil short-circuits a second Cmd+Q).
             quitCheckInFlight = false
             showQuitDrainWaitPanel(metricsAddr: metricsAddr)
-        case .alertSecondButtonReturn:
+        case .save:
+            // Then look again: with nothing left the quit goes on by itself.
+            Task { @MainActor in
+                let result = await Task.detached { NFSBridge.saveKept(metricsAddr: metricsAddr) }.value
+                FailedSavesAlert.showSaved(result)
+                self.checkSpoolForQuit(metricsAddr: metricsAddr)
+            }
+        case .quit:
             beginShutdownForQuit(allowPending: true)
-        default:
+        case .cancel, nil:
             quitCheckInFlight = false
             NSApp.reply(toApplicationShouldTerminate: false)
         }

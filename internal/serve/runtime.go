@@ -24,6 +24,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	jmlibnfs "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
@@ -404,7 +405,13 @@ func (r *Runtime) assemble(ctx context.Context) error {
 		pin.SetFUSEIdentityPath(cfg.FUSEPath)
 		r.cleanup.Add(func() { pin.SetFUSEIdentityPath("") })
 	}
-	srvCfg := jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName}
+	srvCfg := jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName,
+		ExportStateDir: jmnfs.ExportStateDirFor(cfg.DBPath), ExportVolume: jmnfs.ExportVolume(cfg.RedisURL)}
+	if cfg.SkipNFSMount {
+		// Somebody else mounts the volume, and nobody takes that mount away when
+		// this process dies: its programs go on after a crash.
+		srvCfg.ExportMounted = mounttable.ShowsExport
+	}
 	if direct {
 		r.srv = jmnfs.NewServerWithOptions(srvCfg, r.store, jmnfs.WithEngine(r.directEng))
 	} else if r.engineLevel >= enginehost.LevelReads {

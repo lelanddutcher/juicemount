@@ -235,6 +235,8 @@ func (s *SpoolStore) settleUnread(id int64) error {
 			return err
 		}
 		s.blockHeld(r.NFSPath, r.ID)
+		s.namesToShow.add(r.NFSPath, r.ID)
+		s.signalReady()
 		s.unread.Delete(id)
 		return nil
 	}
@@ -308,7 +310,10 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 		writtenEnd: r.Size, contiguousEnd: r.Size, closed: true, store: s, replacement: witness}
 	e.cohortID.Store(r.ID)
 	e.SetInode(mirror.Inode)
-	e.lastWrite.Store(r.UpdatedAt.UnixNano())
+	e.lastWrite.Store(r.UpdatedAt)
+	if witness == nil {
+		s.applyNotedDate(r.SpoolFile)
+	}
 	e.restoreDate()
 	return e, "", nil
 }

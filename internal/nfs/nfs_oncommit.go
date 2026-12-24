@@ -20,6 +20,13 @@ type Committer interface {
 	CommitFile(path string) error
 }
 
+// StableWriter is a Committer that wants to know which of the two it is: after
+// a WRITE with FILE_SYNC/DATA_SYNC stability CommitWrite is called instead of
+// CommitFile. A client sends such a WRITE also in the middle of a file.
+type StableWriter interface {
+	CommitWrite(path string) error
+}
+
 // onCommit makes the data written to a path durable, honoring the NFSv3 COMMIT
 // contract: after a successful COMMIT the client is entitled to drop its copy.
 // For a spooled filesystem that means fsyncing the on-disk spool file; a no-op

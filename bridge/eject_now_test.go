@@ -323,9 +323,15 @@ func TestEjectNowForcesOnlyAfterOrdinaryBusyFloor(t *testing.T) {
 		t.Fatalf("forced inside the floor: %+v", ctl.calls)
 	}
 	*now = now.Add(10 * time.Second)
+	told, tell := []bool{}, tellVolumeLeft
+	tellVolumeLeft = func(clean bool) { told = append(told, clean) }
+	defer func() { tellVolumeLeft = tell }()
 	code, body = doEjectNow(t, http.MethodPost, true)
 	if code != http.StatusOK || body["ok"] != true || body["state"] != "RETIRED" {
 		t.Fatalf("eject-now after the floor: %d %v", code, body)
+	}
+	if len(told) != 1 || told[0] { // the saves that it cut must not be uploaded
+		t.Fatalf("told the file service %v", told)
 	}
 	last := ctl.calls[len(ctl.calls)-1]
 	prev := ctl.calls[len(ctl.calls)-2]

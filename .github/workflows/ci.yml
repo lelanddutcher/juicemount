@@ -376,6 +376,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
             app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift
           "$scratch/search-navigation-probe"
+          swiftc -parse-as-library -o "$scratch/failed-saves-probe" \
+            app/JuiceMount/Tests/FailedSavesProbe.swift app/JuiceMount/Sources/JuiceMount/Core/FailedSaves.swift
+          "$scratch/failed-saves-probe"
           export P96_PRIVATE_TMPDIR="$scratch"
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py

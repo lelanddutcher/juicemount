@@ -4,6 +4,34 @@
 
 ### App
 
+- A program that empties a file and writes it again (`cat > x`, `cp` over a file,
+  many editors and exporters) no longer waits for the server. Such a save changed
+  the server's file directly: on a slow link it took minutes or failed, and it left
+  an empty or half file for everybody else. With the engine without a mount it
+  failed always. Now the save goes to the local copy and is uploaded like a new
+  file. The server and other Macs go from the whole old file to the whole new one.
+  If a teammate changed the file meanwhile, that change stays and the save becomes
+  a conflict copy beside it. The file keeps its mode, group, Finder tags and other
+  attributes. The server is changed directly, as before, for a file with several
+  hard links, a file of another user, a file larger than the space for local
+  copies, and for logs, lock files and database journals (`.log`, `.lock`, `.pid`,
+  `-journal`, `-wal` and the like). If this Mac's disk gets full during the save,
+  the program gets "no space left" and the server keeps the old file.
+- A program that keeps a file open can go on with it after the upload, also when
+  another program on this Mac saved over that file, as in `: > output.txt` under a
+  running job. The file got a new number after the upload, and Linux clients
+  answered "Stale file handle" from then on.
+- After such a save an open program could still read the old bytes of the file
+  for some seconds. The app now closes the replaced file when the upload ends.
+- When a Mac's disk is full and a program sends only some of the refused parts
+  again, the file with the missing part no longer replaces the whole one on the
+  server.
+- When the app crashes, the Mac loses power or the volume is ejected by force in the
+  middle of such a save, the server keeps the whole old file. The part that came is in
+  the menu, and can be saved to this Mac. The same when this Mac had no room for all of
+  the save, also if the program closed its file as if nothing had happened. A program
+  that goes on writing after "no space left" gets that answer again, and no longer
+  changes the old file.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the
@@ -34,6 +62,32 @@
   although it had the data in memory. A file that is not on this Mac now says
   "Device not configured" at once, where some reads said "try later" until the
   link was back.
+- After a crash, a save that could not be proved complete has a way out.
+  **Save to this Mac** in the menu moves every such file, with its name and
+  folders, to `JuiceMount files kept from <volume>/<date time>/` in your home
+  folder. It replaces nothing, and a crash in the middle loses nothing. Before,
+  the only button that did something deleted these files. When JuiceMount stops
+  in the middle of a copy to another disk, the next start removes the unfinished
+  copy.
+- The menu shows the true size of a failed upload. It said "Zero KB" for files
+  of any size. **Delete failed…** lists every file with its size and says that it
+  is the only copy, and offers to save the files first. It deletes only the list
+  that you saw. It also says when the version on the server is damaged.
+- **Retry failed** says what it did: how many uploads start again, and how many
+  files cannot be uploaded.
+- The question at Quit says which files are only on this Mac, and can save them.
+- A folder no longer shows a file of 0 bytes for a save that was not finished at
+  a crash. The name shows the version on the server, if there is one, and can be
+  used again. The unfinished save is in the menu.
+- A new save no longer disappears from its folder, and its upload no longer
+  hangs, when a program renamed the older file away a moment before.
+- A file on the server that an upload left half old and half new gives an I/O
+  error on this Mac, under every name, and never opens as if it was whole. It
+  opens again when an upload or another client writes or replaces it, or when you
+  save or delete its kept copy in the menu.
+- Half-uploaded hidden files (`._.juicemount-streaming-drain-…`) that a crash left
+  on the server are removed at the next start, as soon as the server answers.
+  Before, they stayed for ever.
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole
@@ -274,6 +328,8 @@
   on the volume.
 - The pin list tells a file that has left its folder from one whose upload is
   still waiting.
+- At `direct`, reading or renaming a file in the first moment after a start no
+  longer gives an I/O error. The volume answers when its helper is ready.
 - At `direct`, after a crash of the background service, the new helper starts
   only when the old one has sent its last writes and is gone (at most 30 s).
   Before, both ran at once, and the old one could write older bytes over a save
@@ -345,6 +401,30 @@
 - Reading a file in the moment in which its upload ends gives the file. The
   application could get "input/output error" or "no such file" for a file that
   was there.
+- Files that a program had finished when the app's background service crashed,
+  or when the Mac lost power, are in their folders afterwards and are
+  uploaded. Until now every file of the last six seconds was set aside, and
+  its folder showed 0 bytes. With each "make this safe" of macOS the service
+  now notes on the local copy which bytes are safe, in the same write to the
+  disk. The volume itself is mounted again after a crash, as before: a program
+  that was in the middle of a file gets an error.
+- The same holds offline. While the Mac had no link, no save counted as
+  finished, so a crash or a power cut put aside everything that was saved
+  since the link went.
+- Half a file does not become the file on the server. macOS also asks to make
+  bytes safe in the middle of a large copy. So the service uploads a file after
+  a crash only when something else shows that its program had ended: its last
+  piece was sent, it got its date or its last name, or nothing came for five
+  seconds. A file in doubt is set aside with all its bytes, and the app says so.
+- One damaged or unknown file among those that wait for their upload no longer
+  keeps the volume from starting. It is set aside with its name.
+- The dates of files that wait for their upload are safe one second after they
+  are set, also in a power cut. A new mode is safe at once.
+- A new folder no longer fails with "file exists" when the service answered
+  "try again later" to the first request and macOS sent it again.
+- A program that keeps a backup of its file (Blender does) no longer gets a
+  "conflict" copy of the backup when it saves again before its last save was
+  uploaded. The waiting save replaces exactly the older backup on the server.
 
 ### Server
 

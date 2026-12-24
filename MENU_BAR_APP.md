@@ -53,7 +53,7 @@ You'll see a small drive icon appear in your menu bar. Click it to open the popo
 
 The menu bar app and the Go core run **in the same process**. There's no IPC overhead — function calls cross language via the C ABI.
 
-The Go stack also runs the **write spool + drainer** (Option 2) when enabled via **Preferences → Cache & Storage → Enable write spool** — see `ARCHITECTURE_juicemount.md` § 15. (The `JM_SPOOL_ENABLE=1` env var only works for the standalone `jm5` CLI, not the app — the embedded Go runtime snapshots its environment before Swift code runs.) Its menu-bar surface shipped with the spool-UX sprint: a *Pending uploads* popover section (pending/in-flight/stalled/failed counts, per-entry age + last error, **Retry failed** / **Recover stalled** buttons backed by `/spool-recover`) and an upload-activity badge on the menu-bar icon while drains are active. The same status is exposed on the control plane at `127.0.0.1:11050/spool`.
+The Go stack also runs the **write spool + drainer** (Option 2) when enabled via **Preferences → Cache & Storage → Enable write spool** — see `ARCHITECTURE_juicemount.md` § 15. (The `JM_SPOOL_ENABLE=1` env var only works for the standalone `jm5` CLI, not the app — the embedded Go runtime snapshots its environment before Swift code runs.) Its menu-bar surface shipped with the spool-UX sprint: a *Pending uploads* popover section (pending/in-flight/stalled/failed counts, per-entry age + last error, **Save to this Mac** / **Retry failed** / **Delete failed…** / **Recover stalled** buttons backed by `/spool-recover`) and an upload-activity badge on the menu-bar icon while drains are active. The same status is exposed on the control plane at `127.0.0.1:11050/spool`.
 
 ## Features
 
@@ -224,7 +224,9 @@ The popover talks to the running app via in-process C calls, but the same operat
 | `/reclaim` | POST | Thin Time Machine local snapshots; returns freed bytes |
 | `/verify-pins` | POST | Mark every pinned-Ready/Failed entry Pending so prefetcher re-verifies coverage |
 | `/spool` | GET | Write-spool status: pending/in-flight/stalled/failed counts + per-entry detail |
-| `/spool-recover?action=retry-failed\|clear-stalled` | GET | Spool recovery actions |
+| `/spool-recover?action=clear-failed` | GET | Failed saves with kind and true size, and the `list_id` of the list |
+| `/spool-recover?action=retry-failed\|save-kept\|clear-stalled` | POST | Upload again; move saves that cannot be uploaded to the home folder; finish stuck entries |
+| `/spool-recover?action=clear-failed&confirm=true&list_id=…` | POST | Delete exactly the saves of that list (409 when the list changed) |
 | `/mount-now` | GET | Privileged NFS re-mount (single-flight; 409 when already in progress) |
 
 ## Logging

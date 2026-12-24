@@ -171,6 +171,16 @@ type Outcome struct {
 	Err           string   `json:"err,omitempty"`
 }
 
+// ReasonUnmounted is the reason of a retirement whose own unmount call took the mount away.
+const ReasonUnmounted = "fsid absent after unmount"
+
+// LeftCleanly reports that an ordinary unmount took the mount away. The kernel refuses
+// that while a program has a file open, so every file was closed. A forced unmount, and a
+// mount that somebody else took away, prove nothing.
+func (o Outcome) LeftCleanly() bool {
+	return o.State == "RETIRED" && o.Reason == ReasonUnmounted && !o.Forced
+}
+
 // Terminal states (core State.terminal).
 var terminalStates = map[string]bool{
 	"RETIRED": true, "REFUSED_IDENTITY": true, "VOID": true, "FAILED": true, "ANOMALY": true,

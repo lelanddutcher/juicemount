@@ -115,7 +115,7 @@ func TestBuildSpoolStatusStalledWriting(t *testing.T) {
 	// Simulate a leaked handle that went quiescent 11 minutes ago. Same
 	// package, so we can rewind the atomic directly (no API for this on
 	// purpose — production never rewinds clocks).
-	stuck.lastWrite.Store(time.Now().Add(-11 * time.Minute).UnixNano())
+	stuck.lastWrite.Store(time.Now().Add(-11 * time.Minute))
 
 	fresh, err := s.OpenWrite("/edit/fresh.mov")
 	if err != nil {
@@ -435,7 +435,7 @@ func TestRecoverStalledForceFinalizesLeakedEntry(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 	// Leaked handle (refcount stays 1), quiescent 11 minutes.
-	stuck.lastWrite.Store(time.Now().Add(-11 * time.Minute).UnixNano())
+	stuck.lastWrite.Store(time.Now().Add(-11 * time.Minute))
 
 	fresh, err := s.OpenWrite("/edit/active.mov")
 	if err != nil {

@@ -43,12 +43,19 @@ func (it *DrainCommitItem) saveInode(row uint64) uint64 {
 }
 
 // savedInode returns the number that row gets when the save it has landed: the
-// uploaded file's, if row is of another file. Otherwise a new LOOKUP would get
-// the replaced file's handle, and its writes would be refused, until a feed
-// reads the folder. Caller holds s.mu.
+// uploaded file's. If row is of another file, a new LOOKUP would otherwise get the
+// replaced file's handle, and its writes would be refused, until a feed reads the
+// folder. Caller holds s.mu.
 func (s *Store) savedInode(it DrainCommitItem, row *Entry) uint64 {
 	landed := backingInode(it.BackingIdentity)
-	if landed <= 1 || !row.Mode.IsRegular() || s.sameFileLocked(it.saveInode(row.Inode), row.Inode) {
+	if landed <= 1 || !row.Mode.IsRegular() {
+		return row.Inode
+	}
+	// A local number stays: programs see it, until a feed reads the folder. A number
+	// of the volume is the replaced file's when the save made a new one. Programs go
+	// on with the old number (ShownInode), but what is cached and open under it here
+	// has the old bytes.
+	if row.Inode&localInode != 0 && s.sameFileLocked(it.saveInode(row.Inode), row.Inode) {
 		return row.Inode
 	}
 	return landed
@@ -259,6 +266,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		results[i].BackingIdentity = it.BackingIdentity
 	}
 
+	s.logUploads(items, results)
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("batch drain complete commit: %w", err)
 	}
@@ -269,14 +277,20 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		}
 	}
 
-	// A row that goes to the uploaded file: what is cached for the replaced one
-	// goes first, as when a feed brings the new inode (same hook, same locks).
+	// What is cached for a file that the save replaced goes first, as when a feed
+	// brings the new inode (same hook, same locks).
 	s.mu.RLock()
 	invalidate := s.onScanContentInvalidated
 	s.mu.RUnlock()
 	for i, it := range items {
-		if pre := preimages[it.NFSPath]; invalidate != nil && results[i].Done && pre != nil && pre.Inode != inodes[it.NFSPath] {
-			invalidate(it.NFSPath, pre.Inode)
+		if pre := preimages[it.NFSPath]; invalidate != nil && results[i].Done && pre != nil {
+			// A row that keeps its local number can have been of a file that the save
+			// replaced: that one is open here, by its name.
+			was, known := s.FileOnVolume(pre.Inode)
+			landed := backingInode(it.BackingIdentity)
+			if pre.Inode != inodes[it.NFSPath] || (known && landed > 1 && was != landed) {
+				invalidate(it.NFSPath, was)
+			}
 		}
 	}
 

@@ -56,16 +56,31 @@ func onMkdir(ctx context.Context, w *response, userHandle Handler) error {
 	// records the dir in the cache; online it creates it on FUSE). Reject only
 	// on a POSITIVE cache hit that contradicts the mkdir. Filesystems without
 	// the cache-only stat keep the old FUSE path with the FUSE-timeout guard.
+	if scoped, ok := fs.(MutationPrincipalSetter); ok {
+		scoped.SetMutationPrincipal(requestPrincipal(w.req))
+	}
+	made := false // the same request made the folder
 	if cs, ok := fs.(cacheStater); ok {
 		if s, found := cs.StatCacheOnly(newFolderPath); found && s.IsDir() {
-			return &NFSStatusError{NFSStatusExist, nil}
+			made = w.resent
+			if late, ok := fs.(LateFolderMaker); ok && !made {
+				if made, err = late.FolderMadeLate(newFolderPath); err != nil {
+					return err // the name is busy: try again later
+				}
+			}
+			if !made {
+				return &NFSStatusError{NFSStatusExist, nil}
+			}
 		}
 		if s, found := cs.StatCacheOnly(fs.Join(path...)); found && !s.IsDir() {
 			return &NFSStatusError{NFSStatusNotDir, nil}
 		}
 	} else if s, err := fs.Stat(newFolderPath); err == nil {
 		if s.IsDir() {
-			return &NFSStatusError{NFSStatusExist, nil}
+			if !w.resent {
+				return &NFSStatusError{NFSStatusExist, nil}
+			}
+			made = true
 		}
 	} else {
 		// FUSE-stat TIMEOUT verifying the parent must NOT fail the mkdir (it
@@ -80,7 +95,9 @@ func onMkdir(ctx context.Context, w *response, userHandle Handler) error {
 		}
 	}
 
-	if err := fs.MkdirAll(newFolderPath, attrs.Mode(mkdirDefaultMode)); err != nil {
+	if made {
+		// Nothing to do: answer as the first time.
+	} else if err := fs.MkdirAll(newFolderPath, attrs.Mode(mkdirDefaultMode)); err != nil {
 		// task #70: jfs.MkdirAll is now bounded (mkdirAllWithTimeout). Surface a
 		// FUSE-wedge ErrFUSETimeout raw so conn.handle maps it to NFS3ERR_JUKEBOX
 		// (client retries; MkdirAll is idempotent) instead of NFSStatusAccess.

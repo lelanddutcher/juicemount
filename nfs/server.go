@@ -34,6 +34,16 @@ type Config struct {
 	MemBufFileLimitMB int // only files smaller than this are buffered
 	// Nil keeps the legacy environment switch for CLI/direct constructors.
 	NativePreviewWarm *bool
+	// ExportStateDir is the folder beside the database where the export and its
+	// handles are kept while the service runs: after a crash the next start
+	// serves the same export if ExportMounted says that its mount is still there,
+	// and open files go on. Empty: a new export at each start.
+	ExportStateDir string
+	// ExportVolume names the volume (ExportVolume of its metadata address).
+	ExportVolume string
+	// ExportMounted reports that the export is mounted now and that nothing
+	// takes that mount away. Nil: not known, which counts as no.
+	ExportMounted func(exportPath string) bool
 }
 
 // Server wraps the go-nfs server with JuiceMount-specific configuration.
@@ -69,6 +79,7 @@ func NewServer(config Config, store *metadata.Store) *Server {
 	}
 	s.handler = NewHandler(s.store, s.config.FUSEPath,
 		WithExportName(exportName),
+		WithExportState(s.config),
 		WithNativePreviewWarm(s.config.NativePreviewWarm),
 		WithMemBufLimits(
 			int64(s.config.MemBufFileLimitMB)<<20,
@@ -101,6 +112,7 @@ func (s *Server) Start() error {
 	}
 	listener := &noDelayListener{Listener: l}
 	protocol := nfslib.NewManagedServer(s.handler)
+	protocol.Resends = s.handler.resends
 	s.listener = listener
 	s.protocol = protocol
 	s.running.Store(true)
@@ -121,6 +133,9 @@ func (s *Server) Start() error {
 
 	// Start serving in background
 	go func() {
+		// The first requests wait in the socket until the engine can do them,
+		// else a read or a rename right after the start gets an I/O error.
+		s.handler.awaitEngine(firstEngineWait, s.running.Load)
 		err := protocol.Serve(listener)
 		s.mu.Lock()
 		// A stopped server may already have been started again. Only the

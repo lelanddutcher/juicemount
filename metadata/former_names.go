@@ -77,6 +77,9 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 // FileNow is a file as Redis has it at this moment. No cache is in between.
 type FileNow struct {
 	Inode            uint64
+	Mode             uint32 // the permission bits
+	Uid              uint32
+	Nlink            uint64
 	Regular          bool
 	Size             int64
 	MtimeNs, CtimeNs int64
@@ -123,7 +126,25 @@ func (rc *RedisClient) FileAt(ctx context.Context, folder uint64, name string, e
 		return FileNow{}, ErrMirrorConflict
 	}
 	const typeFile = 1 // meta.TypeFile, the upper 4 bits of the mode
-	return FileNow{Inode: inode, Regular: raw[1]>>4 == typeFile, Size: size, MtimeNs: mtime.UnixNano(), CtimeNs: ctime.UnixNano()}, nil
+	return FileNow{Inode: inode, Regular: raw[1]>>4 == typeFile, Size: size, MtimeNs: mtime.UnixNano(), CtimeNs: ctime.UnixNano(),
+		Mode: uint32(raw[1]&0xf)<<8 | uint32(raw[2]), Uid: uint32(be64(raw, 3) >> 32), Nlink: decodeInodeNlink(raw)}, nil // meta.Attr.Marshal
+}
+
+// FileAttrs returns the extended attributes of the file inode.
+func (rc *RedisClient) FileAttrs(ctx context.Context, inode uint64) (map[string][]byte, error) {
+	db := rc.redisDB()
+	if db == nil {
+		return nil, errors.New("no connection to the metadata server")
+	}
+	have, err := db.HGetAll(ctx, "x"+strconv.FormatUint(inode, 10)).Result()
+	if err != nil {
+		return nil, err
+	}
+	attrs := make(map[string][]byte, len(have))
+	for name, value := range have {
+		attrs[name] = []byte(value)
+	}
+	return attrs, nil
 }
 
 // IsRefusal reports whether err is Redis's own error reply, and one that waiting
