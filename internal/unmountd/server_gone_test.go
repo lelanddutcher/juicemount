@@ -1,8 +1,11 @@
 package unmountd
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -225,5 +228,50 @@ func TestTheTransportHandsOverTheProcess(t *testing.T) {
 	}
 	if _, err := svc.Register(tr.peers[1].caller, nfsRegister("op-1")); err != nil || st.Server(testUID, "op-1") != servingProcess {
 		t.Fatalf("%v %+v", err, st.Server(testUID, "op-1"))
+	}
+}
+
+// The log says which volume was unmounted, for whom and why: a problem report
+// has no other source. It never holds the token in the path of a cache mount.
+func TestLogNamesTheVolumeAndTheReason(t *testing.T) {
+	for _, dead := range []bool{false, true} {
+		var gone atomic.Bool
+		k, svc, _ := servedMount(t, "op-1", fastPolicy(), &gone, nfsRegister(""), ourEntry())
+		var mu sync.Mutex
+		var text strings.Builder
+		svc.logf = func(format string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			fmt.Fprintf(&text, format+"\n", args...)
+		}
+		want := []string{`unmount of volume "` + ourEntry().MntOnName + `" begins: `, "ended after ", "RETIRED", "op=op-1"}
+		if dead {
+			k.kill(ourFSID, &gone)
+			want = append(want, "by the sweep after its service had gone", "forcing the unmount of volume ", "its server has ended", "forced=true")
+			if err := svc.Disconnected(testUID, "op-1", LivenessUnknown); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			caller := service()
+			caller.Process = servingProcess
+			want = append(want, "by process 4711, only when no file on it is open", "forced=false")
+			if _, err := svc.Retire(context.Background(), caller, "op-1", RetireRequest{Liveness: LivenessAlive}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !waitFor(t, 2*time.Second, stateIs(svc, "op-1", StateRetired)) {
+			t.Fatal("not unmounted")
+		}
+		mu.Lock()
+		got := text.String()
+		mu.Unlock()
+		for _, part := range want {
+			if !strings.Contains(got, part) {
+				t.Errorf("dead=%v: %q is not in the log:\n%s", dead, part, got)
+			}
+		}
+	}
+	if what := (Receipt{Type: TypeMacFUSE, MntOnName: "/Users/me/x/0123/mount"}).what(); what != "the cache mount" {
+		t.Errorf("a cache mount is named %q", what)
 	}
 }

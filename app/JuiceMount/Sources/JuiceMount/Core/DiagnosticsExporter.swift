@@ -94,6 +94,7 @@ public final class DiagnosticsExporter {
         collectCommand(["/usr/sbin/nfsstat", "-m"],
                        file: "nfsstat.txt",
                        into: stageRoot, errors: &errors)
+        collectHelperLog(into: stageRoot, errors: &errors)
         collectSystemInfo(into: stageRoot, errors: &errors)
 
         // Write any errors.txt last so it captures everything above.
@@ -291,6 +292,15 @@ public final class DiagnosticsExporter {
             errors.append("\(file): exit=\(result.exitCode) \(result.stderr)")
         }
         try? writeRedacted(result.stdout, to: dest, maxBytes: 1 * 1024 * 1024)
+    }
+
+    private func collectHelperLog(into stage: URL, errors: inout [String]) {
+        let result = runProcess(launchPath: HelperLog.command[0],
+                                args: Array(HelperLog.command.dropFirst()), timeout: 60)
+        if result.exitCode != 0 { errors.append("eject-helper.log: exit=\(result.exitCode)") }
+        let body = HelperLog.report(stdout: result.stdout, stderr: result.stderr,
+                                    exitCode: result.exitCode, isUnsafe: Self.hasCredentialMarker)
+        try? writeRedacted(body, to: stage.appendingPathComponent("eject-helper.log"), maxBytes: 1 * 1024 * 1024)
     }
 
     private func collectSystemInfo(into stage: URL, errors: inout [String]) {

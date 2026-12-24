@@ -114,6 +114,10 @@
   not come back, and nothing mounted it again when macOS dropped it. The menu now
   goes on as before. It says that the volume is still on and which program uses it.
   Before, it said "Shutdown is incomplete" and offered Start.
+- **The eject helper's log is in the diagnostics.** The helper now writes to the
+  macOS system log which volume it unmounted, when, for which process and why, and
+  whether it was forced. Before, its lines went nowhere. "Export Diagnostics…" adds
+  the last three days; macOS gives them only to an account that is an administrator.
 - **Going back to 0.5.2 or older:** click "Stop everything", quit, replace the
   app, restart the Mac, then open the older app. Before, 0.5.2 never started
   again after that restart. Saves that wait for upload stay. Without "Stop
