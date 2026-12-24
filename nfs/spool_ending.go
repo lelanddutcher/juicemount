@@ -1,18 +1,17 @@
 package nfs
 
-import (
-	"fmt"
-	"syscall"
-)
+import "errors"
 
 // A WRITE that finds the local buffer full waits for room, with the server away
 // for as long as it takes. macOS ends an unmount only when each WRITE has its
 // answer. So a stop must first end these waits: they would hold the unmount for
 // minutes, and Finder with it.
 
-// errVolumeEnds: there was no room, and the volume is being taken away. The WRITE
-// was not acknowledged; the program gets an error.
-var errVolumeEnds = fmt.Errorf("spool: the volume is being unmounted: %w", syscall.EIO)
+// ErrVolumeEnds: there was no room, and the volume is being taken away. The WRITE
+// was not acknowledged; the program gets an I/O error. It does not wrap EIO: that
+// means a fault of the server that may pass (blip.go), and macOS would send the
+// WRITE again and again.
+var ErrVolumeEnds = errors.New("spool: no room, and the volume is being unmounted")
 
 // WaitsEndedBy says who ends the waits. Each one takes back only its own word.
 type WaitsEndedBy int
@@ -43,7 +42,7 @@ func (s *SpoolStore) mayWait() bool {
 // noRoom is the error of a WRITE that got no room.
 func (s *SpoolStore) noRoom() error {
 	if !s.mayWait() {
-		return errVolumeEnds
+		return ErrVolumeEnds
 	}
 	return ErrSpoolFull
 }

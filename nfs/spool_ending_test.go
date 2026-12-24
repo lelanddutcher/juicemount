@@ -40,7 +40,7 @@ func TestAStopAnswersTheWritesThatWaitForRoom(t *testing.T) {
 				t.Helper()
 				select {
 				case err := <-answer:
-					if !errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ENOSPC) {
+					if !errors.Is(err, ErrVolumeEnds) || errors.Is(err, syscall.ENOSPC) {
 						t.Fatalf("answer %v", err)
 					}
 				case <-time.After(5 * time.Second):
@@ -51,7 +51,7 @@ func TestAStopAnswersTheWritesThatWaitForRoom(t *testing.T) {
 			s.EndWaits(by)
 			refused(first)
 			began := time.Now()
-			if err := next(); !errors.Is(err, syscall.EIO) || time.Since(began) > time.Second {
+			if err := next(); !errors.Is(err, ErrVolumeEnds) || time.Since(began) > time.Second {
 				t.Fatalf("a later WRITE: %v after %v", err, time.Since(began))
 			}
 			if _, err := e.WriteAt([]byte("ab"), 60); err != nil {
@@ -64,7 +64,7 @@ func TestAStopAnswersTheWritesThatWaitForRoom(t *testing.T) {
 			other := WaitsEndedByStop + WaitsEndedByEject - by
 			s.EndWaits(other)
 			s.AllowWaits(by)
-			if err := next(); !errors.Is(err, syscall.EIO) {
+			if err := next(); !errors.Is(err, ErrVolumeEnds) {
 				t.Fatalf("%v", err)
 			}
 			s.AllowWaits(other)
@@ -75,5 +75,16 @@ func TestAStopAnswersTheWritesThatWaitForRoom(t *testing.T) {
 			refused(again)
 			refused(opens)
 		})
+	}
+}
+
+// The server is away as well. The error must not turn into "try again later".
+func TestTheEndOfTheVolumeIsNoPassingFault(t *testing.T) {
+	h := &JuiceMountHandler{blipHook: func() bool { return true }}
+	if err := h.classifyBlipError(syscall.EIO); !errors.Is(err, errBackendBlip) {
+		t.Fatalf("this test needs a server that is away: %v", err)
+	}
+	if err := h.classifyBlipError(ErrVolumeEnds); err != ErrVolumeEnds {
+		t.Fatal(err)
 	}
 }
