@@ -84,6 +84,16 @@ type Config struct {
 	Backoff      []time.Duration // restart delays (0.5, 1, 2, 4, 8, 16, 30 s)
 	ResetAfter   time.Duration   // ready this long resets the back-off (60 s)
 	StopBound    time.Duration   // shutdown → exit before SIGTERM (30 s)
+	// Away reports whether the server (metadata or object store) does not answer
+	// now. When it says so twice in a row while Stop waits, the helper gets
+	// AwayStopBound instead of StopBound, and then SIGKILL: what it still wants to
+	// tell the server cannot arrive, and it would try until the end of StopBound.
+	// Nothing is lost with it. JuiceFS runs without its write-back cache, so a save
+	// counts as uploaded only after an fsync that reached the server; until then
+	// it is in the spool on this Mac and uploads after the next start. One call may
+	// take some seconds. nil: the helper always gets StopBound.
+	Away          func() bool
+	AwayStopBound time.Duration // 3 s
 	// PredecessorWait is how long a direct launch waits for the helper of an
 	// app that died (35 s: that helper ends itself after 30 s).
 	PredecessorWait time.Duration
@@ -120,6 +130,9 @@ func (c *Config) defaults() {
 	}
 	if c.StopBound <= 0 {
 		c.StopBound = 30 * time.Second
+	}
+	if c.AwayStopBound <= 0 {
+		c.AwayStopBound = 3 * time.Second
 	}
 	if c.PredecessorWait <= 0 {
 		c.PredecessorWait = 35 * time.Second
@@ -738,7 +751,8 @@ func (s *Supervisor) WaitReady(ctx context.Context) (Status, error) {
 
 // Stop stops the helper (shutdown message, then the pipe, then SIGTERM after
 // StopBound, then SIGKILL) and the run loop. It returns how the helper went:
-// "shutdown", "term", "kill" or "none", and the time it took.
+// "shutdown", "term", "kill", "away" (killed because the server does not answer)
+// or "none", and the time it took.
 func (s *Supervisor) Stop() (string, time.Duration) {
 	start := time.Now()
 	s.stopOne.Do(func() { close(s.stopCh) })
@@ -1307,9 +1321,14 @@ func (s *Supervisor) retire(c *child) {
 // then SIGKILL on its process group. A writable direct helper may be flushing
 // buffered writes and closing its session, so on !answered it gets SIGCONT +
 // SIGTERM and a fresh StopBound before escalating to SIGKILL.
+//
+// While the server does not answer, no helper gets more than AwayStopBound.
 func (s *Supervisor) shutdownChild(c *child) {
 	s.clearCurrent(c)
 	how := "shutdown"
+	began, over := time.Now(), make(chan struct{})
+	away := s.serverAway(over)
+	defer close(over)
 	deadline := time.Now().Add(s.cfg.StopBound)
 	answered := c.client.Shutdown(min(5*time.Second, s.cfg.StopBound)) == nil
 	c.client.Close()
@@ -1331,6 +1350,14 @@ func (s *Supervisor) shutdownChild(c *child) {
 	select {
 	case <-c.exited:
 		drainGroupAfterExit(c.pid, processGroupDrainBound)
+	case <-away:
+		select {
+		case <-c.exited:
+			drainGroupAfterExit(c.pid, processGroupDrainBound)
+		case <-time.After(time.Until(began.Add(s.cfg.AwayStopBound))):
+			how = "away"
+			killAndDrainChild(c, processGroupDrainBound)
+		}
 	case <-time.After(time.Until(deadline)):
 		if !answered {
 			how = "kill"
@@ -1354,4 +1381,32 @@ func (s *Supervisor) shutdownChild(c *child) {
 	s.how = how
 	s.mu.Unlock()
 	os.RemoveAll(c.dir)
+}
+
+// awayLookPause lies between two questions whether the server answers.
+const awayLookPause = 500 * time.Millisecond
+
+// serverAway returns a channel that closes when the server did not answer twice
+// in a row. It asks until over closes.
+func (s *Supervisor) serverAway(over <-chan struct{}) <-chan struct{} {
+	away := make(chan struct{})
+	if s.cfg.Away == nil {
+		return away
+	}
+	go func() {
+		for silent := 0; ; {
+			if !s.cfg.Away() {
+				silent = 0
+			} else if silent++; silent == 2 {
+				close(away)
+				return
+			}
+			select {
+			case <-over:
+				return
+			case <-time.After(awayLookPause):
+			}
+		}
+	}()
+	return away
 }

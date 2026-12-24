@@ -236,7 +236,9 @@ func startEngineDirectLocked(cfg ServerConfig, fuseLog string, volume func() hea
 	if err != nil {
 		return false, fmt.Errorf("engine direct: socket directory: %w", err)
 	}
-	sup, err := enginehost.StartDirect(serve.DirectHelperConfig(volume, socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed))
+	conf := serve.DirectHelperConfig(volume, socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed)
+	conf.Away = serverAway
+	sup, err := enginehost.StartDirect(conf)
 	if err != nil {
 		return false, fmt.Errorf("engine direct: %w", err)
 	}
@@ -316,8 +318,38 @@ func attachEngineDirectReach() {
 	})
 }
 
+// serverAwayLook bounds one question to the metadata server and the store.
+const serverAwayLook = 2 * time.Second
+
+// serverAway reports whether the server cannot be reached now. Offline mode
+// follows the metadata server only, and some seconds late, so ask both.
+var serverAway = func() bool {
+	if pin.IsOffline() {
+		return true
+	}
+	globalMu.Lock()
+	mon := globalMonitor
+	globalMu.Unlock()
+	return mon != nil && mon.ServerAway(serverAwayLook)
+}
+
+// endDirectHelperIfAway ends the direct helper before the uploads are joined. An
+// upload that is under way waits for the helper, the helper waits for a server
+// that does not answer, and the Quit would wait for both and be refused. The
+// saves stay in the spool. The drainer must have stopped taking new work, or it
+// would go on with a helper that is gone. Online nothing happens here.
+func endDirectHelperIfAway() {
+	globalMu.Lock()
+	direct := globalDirectEngine != nil
+	globalMu.Unlock()
+	if direct && serverAway() && serverAway() {
+		jmlog.Info("quit: the server does not answer; ending the engine helper before its uploads", "component", "EngineHelper.Stop")
+		stopEngineShadow()
+	}
+}
+
 // stopEngineShadow stops the helpers (each bounded by the supervisor's 30 s
-// stop bound plus SIGTERM and SIGKILL) and forgets them.
+// stop bound plus SIGTERM and SIGKILL, or 3 s without a server) and forgets them.
 func stopEngineShadow() {
 	globalMu.Lock()
 	s, d := globalEngine, globalDirectEngine

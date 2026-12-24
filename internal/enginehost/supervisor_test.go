@@ -640,6 +640,46 @@ func TestStopEscalatesToTerm(t *testing.T) {
 	}
 }
 
+// The server does not answer. The helper has taken the shutdown request and tries
+// to say goodbye until the end of its time.
+func TestStopWithoutTheServerIsShort(t *testing.T) {
+	never, always := func() bool { return false }, func() bool { return true }
+	var once atomic.Int32
+	for _, tc := range []struct {
+		name string
+		away func() bool
+		how  string
+	}{
+		{"away", always, "away"},
+		{"answers", never, "term"},
+		{"nobody can say", nil, "term"},
+		{"one silent look", func() bool { return once.Add(1)%2 == 1 }, "term"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := fakeConfig("ignore-shutdown", nil)
+			cfg.StopBound, cfg.AwayStopBound, cfg.Away = 4*time.Second, time.Second, tc.away
+			s := startSupervisor(t, cfg)
+			st := waitReady(t, s, 10*time.Second)
+			how, took := s.Stop()
+			if how != tc.how || (took < 3*time.Second) != (tc.how == "away") || took < time.Second {
+				t.Fatalf("stopped by %q after %s, want %q", how, took, tc.how)
+			}
+			waitGone(t, st.PID, 2*time.Second)
+		})
+	}
+	t.Run("a helper that ends by itself", func(t *testing.T) {
+		t.Parallel()
+		cfg := fakeConfig("ok", nil)
+		cfg.Away = always
+		s := startSupervisor(t, cfg)
+		waitReady(t, s, 10*time.Second)
+		if how, took := s.Stop(); how != "shutdown" || took > 2*time.Second {
+			t.Fatalf("stopped by %q after %s", how, took)
+		}
+	})
+}
+
 func isStoppedState(pid int) bool {
 	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
 		if i := strings.LastIndexByte(string(b), ')'); i >= 0 {

@@ -600,3 +600,42 @@ func TestFUSEStopOnlineEndsTheCustodianOfARetiredMount(t *testing.T) {
 type busyAbandonable struct{ abandonableCustodian }
 
 func (c *busyAbandonable) Detach(time.Duration) error { return syscall.EBUSY }
+
+// Online, after the helper removed the mount, the child keeps its 30 s: it is
+// not ended after the 3 s of an offline Stop.
+func TestFUSEStopOnlineTheChildKeepsItsTime(t *testing.T) {
+	denied := &permissionCustodian{denied: true, joined: true}
+	fake := &fakeFUSEUnmountd{}
+	f, _ := helperStopFixture(t, denied, fake)
+	forbidCustodianStartAllowDenied(t)
+	childStays(f)
+	now := time.Now()
+	oldNow := fuseNow
+	fuseNow = func() time.Time { return now }
+	t.Cleanup(func() { fuseNow = oldNow })
+	if got := f.fm.stopWithBounds(100*time.Millisecond, time.Second); got.State != FUSEInFlight {
+		t.Fatalf("first Stop: %+v", got)
+	}
+	now = now.Add(FUSEChildKillOffline + time.Second)
+	got := f.fm.stopWithBounds(100*time.Millisecond, time.Second)
+	if got.State != FUSEInFlight || !strings.Contains(got.Detail, "waiting for the exact JuiceFS child") || waitFUSEChannel(f.receipt.waitDone, 0) {
+		t.Fatalf("online, %v after the mount was gone, the child was ended: %+v", FUSEChildKillOffline+time.Second, got)
+	}
+}
+
+// Offline, the mount went away, but not through the custodian (it was never
+// admitted). The child is not ended: the Stop stays refused, as online.
+func TestFUSEStopOfflineNeedsTheCustodiansDetach(t *testing.T) {
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(false) })
+	denied := &permissionCustodian{denied: true, joined: true}
+	fake := &fakeFUSEUnmountd{}
+	f, _ := helperStopFixture(t, denied, fake)
+	forbidCustodianStartAllowDenied(t)
+	f.present = func() bool { return false } // gone before the Stop, by itself
+	childStays(f)
+	got := f.fm.stopWithBounds(4*time.Second, time.Second)
+	if got.Complete() || waitFUSEChannel(f.receipt.waitDone, 0) {
+		t.Fatalf("the child was ended although the custodian did not detach the mount: %+v", got)
+	}
+}

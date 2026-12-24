@@ -4,6 +4,7 @@ package health
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -1058,6 +1059,37 @@ func (m *HealthMonitor) checkRedis(ctx context.Context) ComponentStatus {
 	}
 	m.clearLocalNetSuspect("redis")
 	return ComponentStatus{Healthy: true, LastCheck: now, Message: "ok"}
+}
+
+// ServerAway asks the metadata server and the object store now. True: at least
+// one of them did not answer within the limit, so nothing can be finished there.
+// An answer of any kind counts as an answer.
+func (m *HealthMonitor) ServerAway(limit time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	silent := make(chan bool, 2)
+	go func() {
+		var reply redis.Error
+		err := m.rdb.Ping(ctx).Err()
+		silent <- err != nil && !errors.As(err, &reply)
+	}()
+	go func() {
+		if m.cfg.MinIOURL == "" {
+			silent <- false
+			return
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.cfg.MinIOURL+"/minio/health/live", nil)
+		if err != nil {
+			silent <- false
+			return
+		}
+		resp, err := m.http.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		silent <- err != nil
+	}()
+	return <-silent || <-silent
 }
 
 func (m *HealthMonitor) checkMinIO() ComponentStatus {
