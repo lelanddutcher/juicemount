@@ -2,12 +2,12 @@
   "archive_sha256": "9351a0655185f4a48accae2ae3af70db932de1ee38acfa4f153e3050b817806d",
   "binary": {
     "bundle_path": "Contents/MacOS/juicefs",
-    "ldflags": "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=e0032b2ae5e9-jm30 -X github.com/juicedata/juicefs/pkg/version.revisionDate=2025-12-02",
+    "ldflags": "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=e0032b2ae5e9-jm31 -X github.com/juicedata/juicefs/pkg/version.revisionDate=2025-12-02",
     "package": ".",
     "tags": "nogateway,nowebdav,nocos,nobos,nohdfs,noibmcos,noobs,nooss,noqingstor,nosftp,noswift,noazure,nogs,noufile,nob2,nonfs,nodragonfly,nosqlite,nomysql,nopg,notikv,nobadger,noetcd",
     "upstream_commit": "e0032b2ae5e9603403ca955eed7d05426f6f2f8c",
     "upstream_tag": "v1.3.1",
-    "version_output": "juicefs version 1.3.1+2025-12-02.e0032b2ae5e9-jm30"
+    "version_output": "juicefs version 1.3.1+2025-12-02.e0032b2ae5e9-jm31"
   },
   "files": {
     "LICENSE": {
@@ -1095,7 +1095,7 @@
       "upstream_sha256": "c777704bb39cab0a78aadfd533fe8a61334163f0f79d0db45d254ac5c2d64dab"
     },
     "pkg/vfs/writer.go": {
-      "sha256": "2d4a45b1a86bb2181cb60766e5543df582b14ef9818686a262ac0deef48d5bde",
+      "sha256": "6396ccc956056ed803a6d60d8071e02fe8195b198167ac227fcad3626320bfb8",
       "upstream_sha256": "41f15d8615d20d4eab272509f982b423bf42db762d396768fc9e62183eb3d28b"
     },
     "pkg/winfsp/trace.go": {
@@ -1204,10 +1204,12 @@
     "pkg/vfs/jm_pin_test.go": "cf3bf39834e7b130c755cdeb5aa0712f8eebe947a73e3aacf762904f93277f2b",
     "pkg/vfs/jm_read_recover.go": "abdf2ac8cbb6ee55f65edf4ed59afd5041d7ea55a525cca8bbbefc5f27118af5",
     "pkg/vfs/jm_read_recover_test.go": "1949dc48d46f67da1ef20ce073f0278d74f7cf4d411b9fbf22c5cb25dafbd631",
-    "pkg/vfs/jm_refresh.go": "b94ea420944ab113872050a3da3169398862ef52b546aa4346aa9389a4929126",
+    "pkg/vfs/jm_refresh.go": "d5b03e6bcb9df92279c6c9febc9480034e35ad6543b6df0d683720d96fd66520",
     "pkg/vfs/jm_refresh_test.go": "a9c4a517b9dbb6c94516e7af2864a447ce290dffee20724aeb5f442c7a448751",
     "pkg/vfs/jm_upload_lane.go": "c35d3cda2fa958933f21e1e39a2f48ce4605ccb2e6d2e6e53fe6ceaecbf670b1",
-    "pkg/vfs/jm_upload_lane_test.go": "62897a114b7032f6cc195232ed275ab92c8725a57ecd1152499a9c2c6856af44"
+    "pkg/vfs/jm_upload_lane_test.go": "62897a114b7032f6cc195232ed275ab92c8725a57ecd1152499a9c2c6856af44",
+    "pkg/vfs/jm_writer_length.go": "c5d3613a461c490ed2e4af0e3e9891aea10fb4811e893b9063130d25cb82d413",
+    "pkg/vfs/jm_writer_length_test.go": "6ae698567fec21d117ad58cc0d45b4315e09125dd2b6c500e53f36f498fb70cb"
   },
   "module": "github.com/juicedata/juicefs",
   "module_sum": "h1:xB2I2vnOEMS77XpZuOm/Cl9SqSfUWohw+U0Wsw4N5C0=",
@@ -1254,7 +1256,8 @@
     "patches/0041-jmengine-step4-meta-ops.patch": "2289115ffbf8d091c5a05f93053d41f8309935275704eb79aa87dd48b7ee6246",
     "patches/0042-jmengine-step5-write-ops.patch": "53a27cb643ed3df52a5d385a23b0a697944c8d80ce7692cf4efb1daa5c1b009f",
     "patches/0043-sync-login-from-environment.patch": "9795b7e46ed3786e8d2e0309f522a0807e37befd22a22fa9a7fc237507881ce4",
-    "patches/0044-control-exchange-answers.patch": "a14cc16fcde1eee1c762064a1fefc3c2e0ad74de7a578814864e3089841ba466"
+    "patches/0044-control-exchange-answers.patch": "a14cc16fcde1eee1c762064a1fefc3c2e0ad74de7a578814864e3089841ba466",
+    "patches/0045-idle-writer-length.patch": "0a599045682c13200b8ed0dc23e59eff3c87b036ccc63f6870d2550decda9462"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",

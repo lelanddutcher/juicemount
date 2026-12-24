@@ -345,3 +345,11 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Also.** A message owns its bytes while it runs (they were reused by the next write), and `Flush` reads the handle's context under its lock. `pkg/vfs/vfs_test.go` wrote the second part of a message at offset 0, which no kernel does; it now uses the real offsets.
 - **Gates.** `pkg/vfs/jm_control_exchange_test.go` (`TestJMControlExchange*`), run with `-race`; `test/control-answers` against a real mount.
 - **Version.** The build suffix moved to `-jm30`. The app works with an older juicefs, at the cost of one more message per exchange. The Manager still requires only `-jm3` or later, `-jm29` for SFTP and WebDAV destinations with a password.
+
+## Patch 0045
+
+`patches/0045-idle-writer-length.patch` lets a refresh correct the length of a writer that has nothing left to send.
+- **The fault.** A GETATTR answers the larger of the server's length and that of the file's writer (`UpdateLength`), because what is written but not committed yet must count. The writer lives as long as a handle that can write. macFUSE gives all descriptors of a file one handle, so a descriptor that the app keeps for reading also keeps the writer of the Mac's last save, for minutes. When a teammate then replaced the content in place by a shorter one, the mount went on saying the old length. The app refused each append for 2.5 minutes, because its list and the mount did not agree, and the application got an I/O error. On Linux the writer ends with its own descriptor, so no lab showed it.
+- **What changes.** The refresh message (patch 0031) marks the writer before it asks the server. When the writer had nothing to send then and did nothing since, and the server's file is shorter, the writer takes the server's length (`pkg/vfs/jm_writer_length.go`). `fileWriter` counts its writes and truncates for that. A write on its way still counts, and a longer file needs nothing.
+- **Gates.** `pkg/vfs/jm_writer_length_test.go`, run with `-race`; check 17 of the Mac run.
+- **Version.** The build suffix moved to `-jm31`. The app works with an older juicefs; the fault is then still there.

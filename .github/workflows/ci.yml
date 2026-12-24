@@ -106,8 +106,8 @@ jobs:
           # read error is retried, and a read whose slice finished
           # before a drop is not an EIO. Patch 0031: the open-file refresh message.
           # Patch 0033: the control lane. Patch 0044: one exchange on a control
-          # file never sees another.
-          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMControl' ./pkg/vfs
+          # file never sees another. Patch 0045: the length of an idle writer.
+          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl' ./pkg/vfs
           # Fork-owned packages (replacement guards, slice graph, engine helper,
           # signal policy) plus the non-Darwin FUSE rename-flag check.
           go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/...
