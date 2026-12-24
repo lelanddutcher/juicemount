@@ -56,6 +56,9 @@ type Drainer struct {
 	// positive. Zero selects the live link-class policy for every drain.
 	syncIntervalBytes int64
 
+	// namesLooked is when this Mac last looked for lost names, in nanoseconds (aside_names.go).
+	namesLooked atomic.Int64
+
 	sem chan struct{}
 
 	// smallSem is a SEPARATE admission lane for tiny rows (<= smallBytes).
@@ -814,6 +817,7 @@ func (d *Drainer) dispatchLoop() {
 			// backend is still reachable and never spans the offline boundary.
 			// (In-flight stragglers are still backstopped by the batch timer.)
 			d.flushBatch()
+			d.spool.forgetMoveFails()
 			wasOffline = true
 			symlinkCheckNeeded = true
 			continue

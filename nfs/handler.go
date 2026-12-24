@@ -76,6 +76,10 @@ type JuiceMountHandler struct {
 	thumbWarmer        atomic.Pointer[ThumbWarmer]          // optional (#1 hydration pack); nil-safe
 	sidecar            *sidecarCache                        // `._` AppleDouble body cache (nav crux); nil-safe
 	blipHook           func() bool                          // test override for backendBlipActive (#9)
+
+	// hearEvent, when set, hears what teammates are told. For tests.
+	hearEvent atomic.Pointer[func(metadata.MetadataEvent)]
+
 	// Acceptance-only zero-byte remote-content budget. Immutable after
 	// construction; the production read hot path pays one predictable branch,
 	// never an os.Getenv call.
@@ -2271,6 +2275,9 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 
 // publishEvent sends a metadata event via Redis SUBSCRIBE if a client is configured.
 func (h *JuiceMountHandler) publishEvent(evt metadata.MetadataEvent) {
+	if hear := h.hearEvent.Load(); hear != nil {
+		(*hear)(evt)
+	}
 	rc := h.redisClient.Load()
 	if rc == nil {
 		return
@@ -6100,6 +6107,9 @@ func (jfs *juiceFS) RemoveDirectory(dirname string) error {
 
 func (jfs *juiceFS) removeAs(proc, filename string) error {
 	filename = strings.TrimPrefix(filename, "/")
+	if err := jfs.handler.afterMoves(filename); err != nil {
+		return err
+	}
 	return jfs.namespaceMutation([]string{filename}, func(op *namespaceOperation) error {
 		return jfs.removeOnce(proc, filename, op)
 	})

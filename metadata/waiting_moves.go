@@ -27,6 +27,17 @@ type WaitingMove struct {
 	Places []string
 	// To is its name on this Mac, "" when it was deleted.
 	To string
+	// EndedNs is when the last call of this Mac that could rename the file ended. The
+	// change time that such a rename gives the file is not after it: the JuiceFS
+	// client that writes it runs on this Mac, with the same clock. A later change
+	// time is a teammate's. 0: there was no such call.
+	EndedNs int64
+	// MovedNs is when a program of this Mac renamed the file with a link, a moment
+	// before the link went away. 0: it did not.
+	MovedNs int64
+	// Home is the name on the server that the file left for a name in between, ""
+	// before that. It goes back there when it cannot go on.
+	Home string
 }
 
 const waitingMovesSchema = `
@@ -38,13 +49,16 @@ CREATE TABLE IF NOT EXISTS waiting_moves (
     mtime_ns    INTEGER NOT NULL,
     ctime_ns    INTEGER NOT NULL,
     size        INTEGER NOT NULL,
+    ended_ns    INTEGER NOT NULL,
+    moved_ns    INTEGER NOT NULL,
+    home        TEXT NOT NULL,
     created_at  INTEGER NOT NULL
 );
 `
 
 // WaitingMoves returns every record, the oldest first.
 func (s *SpoolStore) WaitingMoves() (out []WaitingMove, _ error) {
-	rows, err := s.db.Query(`SELECT inode, shown, places, to_name, mtime_ns, ctime_ns, size FROM waiting_moves ORDER BY created_at, inode`)
+	rows, err := s.db.Query(`SELECT inode, shown, places, to_name, mtime_ns, ctime_ns, size, ended_ns, moved_ns, home FROM waiting_moves ORDER BY created_at, inode`)
 	if err != nil {
 		return nil, fmt.Errorf("waiting moves: %w", err)
 	}
@@ -53,7 +67,8 @@ func (s *SpoolStore) WaitingMoves() (out []WaitingMove, _ error) {
 		m := WaitingMove{File: SpoolBase{Kind: SpoolBaseReplace}}
 		var ino int64
 		var places string
-		if err := rows.Scan(&ino, &m.Shown, &places, &m.To, &m.File.MtimeNs, &m.File.CtimeNs, &m.File.Len); err != nil {
+		if err := rows.Scan(&ino, &m.Shown, &places, &m.To, &m.File.MtimeNs, &m.File.CtimeNs, &m.File.Len,
+			&m.EndedNs, &m.MovedNs, &m.Home); err != nil {
 			return nil, fmt.Errorf("waiting moves: %w", err)
 		}
 		if err := json.Unmarshal([]byte(places), &m.Places); err != nil {
@@ -81,10 +96,12 @@ func (s *SpoolStore) PutWaitingMoves(put []WaitingMove, drop ...uint64) error {
 			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`INSERT INTO waiting_moves(inode, shown, places, to_name, mtime_ns, ctime_ns, size, created_at)
- VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(inode) DO UPDATE SET shown=excluded.shown, places=excluded.places, to_name=excluded.to_name,
- mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns, size=excluded.size`,
-				int64(m.File.Ino), m.Shown, string(places), m.To, m.File.MtimeNs, m.File.CtimeNs, m.File.Len, time.Now().UnixNano()); err != nil {
+			if _, err := tx.Exec(`INSERT INTO waiting_moves(inode, shown, places, to_name, mtime_ns, ctime_ns, size, ended_ns, moved_ns, home, created_at)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(inode) DO UPDATE SET shown=excluded.shown, places=excluded.places, to_name=excluded.to_name,
+ mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns, size=excluded.size, ended_ns=excluded.ended_ns, moved_ns=excluded.moved_ns,
+ home=excluded.home`,
+				int64(m.File.Ino), m.Shown, string(places), m.To, m.File.MtimeNs, m.File.CtimeNs, m.File.Len,
+				m.EndedNs, m.MovedNs, m.Home, time.Now().UnixNano()); err != nil {
 				return err
 			}
 		}
