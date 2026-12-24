@@ -355,7 +355,7 @@ func parseProvisionReply(raw []byte, req provisionRequest) (provisionReceipt, bo
 	if reply.State != "created" && reply.State != "migrated" {
 		return reply, false, errors.New("NFS administrator helper outcome uncertain")
 	}
-	if reply.State != map[string]string{"create": "created", "migrate": "migrated"}[req.Mode] || reply.NoEffects || reply.AfterUID != req.UID || reply.AfterGID != req.GID || reply.AfterMode&07777 != 0700 || reply.LeafDev == 0 || reply.LeafIno == 0 || reply.ParentDev != req.ExpectedParentDev || reply.ParentIno != req.ExpectedParentIno || req.Mode == "migrate" && (reply.LeafDev != req.ExpectedLeafDev || reply.LeafIno != req.ExpectedLeafIno) {
+	if reply.State != map[string]string{"create": "created", "migrate": "migrated"}[req.Mode] || reply.NoEffects || reply.AfterUID != req.UID || reply.AfterGID != req.GID || reply.AfterMode&07777 != closedFolder || reply.LeafDev == 0 || reply.LeafIno == 0 || reply.ParentDev != req.ExpectedParentDev || reply.ParentIno != req.ExpectedParentIno || req.Mode == "migrate" && (reply.LeafDev != req.ExpectedLeafDev || reply.LeafIno != req.ExpectedLeafIno) {
 		return reply, false, errors.New("NFS administrator helper receipt invalid")
 	}
 	return reply, false, nil

@@ -35,6 +35,9 @@
   helper has not done it 40 seconds after the crash. It then forces it, which
   does not hang, and it locks nothing. A new service also takes the record over
   from such a process of an older version.
+- The folder in /Volumes is closed to writing from its first moment. When the
+  very first start stopped halfway, it stayed open without a volume, and copies
+  into it went to the Mac's own disk.
 - As a last safety net, macOS itself gives up a volume that got no answer at all
   for 5 minutes, and JuiceMount mounts it again when it can. Before, a dead volume
   could block Finder until the Mac restarted when the eject helper hung too. A

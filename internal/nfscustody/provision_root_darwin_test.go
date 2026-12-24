@@ -104,7 +104,7 @@ func TestRootProvision(t *testing.T) {
 				}
 				return
 			}
-			if int(st.Uid) != os.Getuid() || st.Mode&0777 != 0700 || inside != "" {
+			if int(st.Uid) != os.Getuid() || st.Mode&0777 != closedFolder || inside != "" {
 				t.Fatalf("owner %d mode %o files %q", st.Uid, st.Mode&0777, inside)
 			}
 		})
