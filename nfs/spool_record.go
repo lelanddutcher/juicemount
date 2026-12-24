@@ -509,20 +509,20 @@ func (e *SpoolEntry) commitLocked(closing bool) error {
 		if err := e.dropRecordLocked(errors.New("part of the save is on the server already")); err != nil {
 			return err
 		}
-		return e.file.Sync()
+		return testPlainSync(e.file)
 	}
 	if e.rec.adopt {
-		return testCommitSync(e.file) // nothing changed since its close, whose record is exact
+		return testPlainSync(e.file) // nothing changed since its close, whose record is exact
 	}
 	if (e.rec.openEnded || e.rec.gapWait) && !e.rec.resent && !closing {
 		// The COMMIT of before the crash, sent again: it brings no byte, and its
 		// answer is what tells the client to send the bytes again. The record of
 		// before stays true, and so does its mark.
-		return e.file.Sync()
+		return testPlainSync(e.file)
 	}
 	if e.rec.has && !e.rec.open && !e.rec.soft && len(e.rec.fresh) == 0 && e.rec.size == e.writtenEnd && (e.endedAlone() || !closing) {
 		e.lateWordLocked()
-		return e.file.Sync() // the record says it all already, and a note of it stays right
+		return testPlainSync(e.file) // the record says it all already, and a note of it stays right
 	}
 	flags := uint64(recordFlushing)
 	if closing {
@@ -547,7 +547,7 @@ func (e *SpoolEntry) commitLocked(closing bool) error {
 		if err := e.dropRecordLocked(err); err != nil {
 			return err
 		}
-		return e.file.Sync()
+		return testPlainSync(e.file)
 	}
 	e.rec.has = true
 	if hook := testRecordBeforeFlush; hook != nil {
@@ -581,8 +581,9 @@ func (e *SpoolEntry) lateWordLocked() {
 	}
 }
 
-// testCommitSync is the flush of a COMMIT (tests break it).
-var testCommitSync = (*os.File).Sync
+// testCommitSync is the flush of a COMMIT with its record, testPlainSync the one of
+// a COMMIT that needs no new record (tests count and break them).
+var testCommitSync, testPlainSync = (*os.File).Sync, (*os.File).Sync
 
 // failedCommitLocked: the flush of record r failed, and the client is told so.
 // r is on the local copy, and its sums decide what it is worth. It must not say

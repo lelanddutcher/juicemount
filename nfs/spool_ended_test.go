@@ -655,11 +655,11 @@ func TestTheWordOfItsCloseIsWrittenOnce(t *testing.T) {
 			again.ReleaseHandle()
 			e = again
 		}
-		n := countSyncs(t, &testCommitSync)
+		n, plain := countSyncs(t, &testCommitSync), countSyncs(t, &testPlainSync)
 		for pass := 0; pass < 4; pass++ {
 			r.idle(e)
 		}
-		if got := *n; got != c.want {
+		if got := *n + *plain; got != c.want {
 			t.Errorf("%s: %d flushes in four passes, want %d", what, got, c.want)
 		}
 	}

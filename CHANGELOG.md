@@ -357,9 +357,11 @@
   since the link went.
 - Half a file does not become the file on the server. macOS also asks to make
   bytes safe in the middle of a large copy. So the service uploads a file after
-  a crash only when something else shows that its program had ended: it closed
-  the file, gave it its date or its last name, or sent nothing more for a
-  second. A file in doubt is set aside with all its bytes, and the app says so.
+  a crash only when something else shows that its program had ended: its last
+  piece was sent, it got its date or its last name, or nothing came for five
+  seconds. A file in doubt is set aside with all its bytes, and the app says so.
+- One damaged or unknown file among those that wait for their upload no longer
+  keeps the volume from starting. It is set aside with its name.
 - The dates of files that wait for their upload are safe one second after they
   are set, also in a power cut. A new mode is safe at once.
 - A new folder no longer fails with "file exists" when the service answered

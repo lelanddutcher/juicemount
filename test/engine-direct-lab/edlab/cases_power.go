@@ -84,8 +84,8 @@ func powerSize(w, i int) int {
 
 // inDoubt: a COMMIT alone does not say that a file of this size is whole, because
 // a client also sends one in the middle of a large copy (nfs/spool_ended.go). For
-// such a file the server waits for a second sign: a date, a silent client, or its
-// own close after 5 s. Until then a power cut sets the file aside, with its bytes.
+// such a file the server waits for a second sign: a date, a new name, or its own
+// close after 5 s. Until then a power cut sets the file aside, with its bytes.
 func inDoubt(size int) bool { return size >= mib && size%4096 == 0 }
 
 const (
