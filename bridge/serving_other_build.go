@@ -109,7 +109,7 @@ func endOwnerOfOtherBuild(ctx context.Context, scope appisolation.Scope, i volum
 			return err
 		}
 	}
-	if _, err := selectedOwnerOperation(ctx, path, i, "stop", id, nil, nil); err != nil {
+	if _, err := ownerOperationOfBuild(ctx, i.Build, path, i, "stop", id, nil, nil); err != nil {
 		return err
 	}
 	if resp, err := ask("shutdown", i.Instance, ownerShutdownID(i), i.ConfigDigest); err == nil && resp.Error != "" {
