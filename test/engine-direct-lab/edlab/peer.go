@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,7 +20,8 @@ import (
 // When the link of a Mac is back, its app gives files on the server other names, or
 // deletes them. For a moment such a file has a name in between. The peer runs in the
 // client of the other arm, whose link is never cut. It lists the folder all the time,
-// and when it sees such a name it saves a new file at the former one at once.
+// and when it sees such a name it saves a new file at the former one at once. With the
+// first one it also saves the files that the programs of the Mac have saved.
 //
 // The two talk through the volume, in the folder peer: the case writes N.ask, and the
 // peer answers with N.does when N.stop is there.
@@ -27,8 +29,9 @@ import (
 const peerDir = mate + "/peer"
 
 type peerAsk struct {
-	Dir  string `json:"dir"`
-	Most int    `json:"most"` // saves in this round
+	Dir  string   `json:"dir"`
+	Most int      `json:"most"` // files with such a name in this round
+	Also []string `json:"also"` // saved together with the first one
 }
 
 type peerDid struct {
@@ -66,6 +69,25 @@ func runPeer(args []string) error {
 		does := peerDid{Saved: map[string]string{}}
 		seen := map[string]bool{}
 		dir := filepath.Join(mate, ask.Dir)
+		var mu sync.Mutex
+		var all sync.WaitGroup
+		var failed error
+		save := func(name, why string, body []byte) { // beside the looks, which must not stop
+			all.Go(func() {
+				at := filepath.Join(dir, name)
+				err := writeSynced(at+".tmp", body)
+				there, _, none := sumFile(at)
+				err = errors.Join(err, os.Rename(at+".tmp", at))
+				mu.Lock()
+				defer mu.Unlock()
+				if none == nil {
+					does.Over = append(does.Over, there)
+				}
+				does.Saved[name] = sum(body)
+				failed = errors.Join(failed, err)
+				fmt.Fprintf(os.Stderr, "%s round %d: saw %s, saved %s\n", time.Now().UTC().Format("15:04:05.000"), n, why, name)
+			})
+		}
 		for saves, looks := 0, 0; ; looks++ {
 			if looks%200 == 0 {
 				if _, err := os.Stat(peerFile(n, "stop")); err == nil {
@@ -80,23 +102,23 @@ func runPeer(args []string) error {
 			_ = d.Close()
 			for _, name := range names {
 				was, between := formerName(name)
-				if !between || seen[name] || strings.HasPrefix(was, "._") || saves >= ask.Most {
+				if !between || seen[was] || strings.HasPrefix(was, "._") || saves >= ask.Most {
 					continue
 				}
-				seen[name] = true
-				body := content(uint64(700_000+1000*n+saves), 40_000+saves)
-				at := filepath.Join(dir, was)
-				err := writeSynced(at+".tmp", body)
-				if there, _, err := sumFile(at); err == nil {
-					does.Over = append(does.Over, there)
+				seen[was] = true
+				save(was, name, content(uint64(700_000+1000*n+saves), 40_000+saves))
+				for i, more := range ask.Also {
+					if saves == 0 && !seen[more] {
+						seen[more] = true
+						save(more, name, content(uint64(700_100+1000*n+i), 41_000+i))
+					}
 				}
-				if err := errors.Join(err, os.Rename(at+".tmp", at)); err != nil {
-					return err
-				}
-				does.Saved[was] = sum(body)
 				saves++
-				fmt.Fprintf(os.Stderr, "%s round %d: saw %s, saved %s\n", time.Now().UTC().Format("15:04:05.000"), n, name, was)
 			}
+		}
+		all.Wait()
+		if failed != nil {
+			return failed
 		}
 		if err := peerWrite(n, "does", does); err != nil {
 			return err

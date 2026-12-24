@@ -159,7 +159,7 @@ var teammates = func() []teammate {
 			return ""
 		}}
 	}
-	keepsDate := teammate{"changes x and sets the date back", func(t *testing.T, _ string, open map[string]*os.File) string {
+	keepsDate := teammate{"changes x and sets the date back", func(t *testing.T, dir string, open map[string]*os.File) string {
 		f := open["x"]
 		was, err := f.Stat()
 		if err != nil {
@@ -168,7 +168,14 @@ var teammates = func() []teammate {
 		}
 		time.Sleep(10 * time.Millisecond) // the clock of file times has steps
 		_, err = f.WriteAt(sameLength, 0)
-		if err := errors.Join(err, os.Chtimes(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), was.ModTime(), was.ModTime())); err != nil {
+		names, _ := os.ReadDir(dir)
+		for _, e := range names { // a file that is gone has no name to set a date by
+			p := filepath.Join(dir, e.Name())
+			if now, there := os.Stat(p); there == nil && os.SameFile(was, now) {
+				err = errors.Join(err, os.Chtimes(p, was.ModTime(), was.ModTime()))
+			}
+		}
+		if err != nil {
 			t.Error(err)
 		}
 		return "same length"
@@ -199,8 +206,11 @@ var teammates = func() []teammate {
 
 func TestTeammateBetweenEveryTwoCalls(t *testing.T) {
 	const calls = 14 // more than any case has; a later one is after the end
-	for _, tc := range moveCases {
-		for _, mate := range teammates {
+	for i, tc := range moveCases {
+		for k, mate := range teammates {
+			if raceEnabled && (i+k)%3 != 0 {
+				continue
+			}
 			t.Run(tc.name+", a teammate "+mate.name, func(t *testing.T) {
 				a := startOfflineApp(t)
 				// One folder for each moment, so that one start of the app is enough.
@@ -284,6 +294,10 @@ func TestTeammateBetweenEveryTwoCalls(t *testing.T) {
 					if tc.want["x"] != nil && bytes.Equal(tc.want["x"], moveSaves[0]) && !mine {
 						t.Errorf("before call %s (%s): the own save is lost: %q", dir, m.last, names)
 					}
+					// A file that was moved over another one: that one goes only when it comes.
+					if to := path.Join(dir, tc.deletes); tc.deletes != "" && tc.deletes != "x" && all[to] == nil {
+						t.Errorf("before call %s (%s): nothing has the name of the replaced file: %q", dir, m.last, names)
+					}
 					if tc.deletes != "x" && strings.HasPrefix(mate.name, "saves y") && !old && !m.over {
 						t.Errorf("before call %s (%s): the moved file is lost: %q", dir, m.last, names)
 					}
@@ -308,9 +322,13 @@ func stopsEverywhere(t *testing.T, start func(*testing.T) *offlineApp, theirs []
 	{
 		for _, tc := range moveCases {
 			t.Run(tc.name, func(t *testing.T) {
-				for stop := 0; ; stop++ {
+				step := 1
+				if raceEnabled {
+					step = 3
+				}
+				for stop := 0; ; stop += step {
 					if !stopAt(t, start(t), stop, tc.server, tc.steps(""), tc.want, theirs, tc.name) || t.Failed() {
-						if stop < 2 { // TextEdit: one look, and the save replaces the file
+						if stop < 2 && !raceEnabled { // TextEdit: one look, and the save replaces the file
 							t.Errorf("only %d moments", stop)
 						}
 						return
@@ -336,6 +354,7 @@ func stopAt(t *testing.T, a *offlineApp, n int, server map[string][]byte, steps 
 	}
 	a.offline()
 	a.steps(steps...)
+	a.spool.sweepOnce(0) // the saves are whole
 	stopped := make(chan string, 1)
 	image := filepath.Join(a.dir, "stopped.db")
 	var mu sync.Mutex
@@ -456,10 +475,11 @@ func (a *offlineApp) namesComeBack(dir string, want map[string][]byte) {
 			a.t.Fatal(err)
 		}
 	}
+	rounds := 0
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		a.drainer.namesLooked.Store(0)
 		a.drainer.wakeNonBlocking()
-		if maps.EqualFunc(a.tree(), want, bytes.Equal) {
+		if rounds++; rounds > 10 && maps.EqualFunc(a.tree(), want, bytes.Equal) {
 			break
 		}
 	}
@@ -537,6 +557,7 @@ func giveUpAfter(t *testing.T, refused, stuck time.Duration) {
 func TestGiveUpInTheMiddle(t *testing.T) {
 	type files = map[string][]byte
 	aside, notAside := isAside, func(name string) bool { return !isAside(name) }
+	x := func(name string) bool { return name == "x" }
 	swap := []moveStep{stepMove("x", "t"), stepMove("y", "x"), stepMove("t", "y")}
 	for name, tc := range map[string]struct {
 		no    syscall.Errno
@@ -547,42 +568,47 @@ func TestGiveUpInTheMiddle(t *testing.T) {
 		// All further renames are refused, also the way back, until the lease is there again.
 		"swap, refused":        {syscall.EROFS, swap, aside, files{"x": moveOld, "y": moveBackup}},
 		"swap, an error":       {syscall.EIO, swap, aside, files{"x": moveOld, "y": moveBackup}},
+		"swap, only x":         {syscall.EACCES, swap, x, files{"x": moveOld, "y": moveBackup}},
 		"over y, refused":      {syscall.EACCES, []moveStep{stepMove("x", "y")}, aside, files{"x": moveOld, "y": moveBackup}},
 		"over y, not even off": {syscall.EACCES, []moveStep{stepMove("x", "y")}, notAside, files{"x": moveOld, "y": moveBackup}},
 		"Blender, refused":     {syscall.EROFS, blenderSaves("x", moveSaves[0]), aside, files{"x": moveOld, "x (conflict)": moveSaves[0], "y": moveBackup}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			giveUpAfter(t, 200*time.Millisecond, 400*time.Millisecond)
-			a := startOfflineApp(t)
-			a.allOnServer(files{"x": moveOld, "y": moveBackup}, "")
-			a.offline()
-			a.steps(tc.steps...)
-			var no atomic.Pointer[syscall.Errno]
-			no.Store(&tc.no)
-			refuses(t, &no, tc.where)
-			a.online()
-			gaveUp := func() bool {
-				a.drainer.wakeNonBlocking()
-				moves, err := a.spool.Meta().WaitingMoves()
-				for _, m := range moves {
-					if m.To != m.Home {
-						return false
-					}
+			for _, order := range [][]string{{"x", "y"}, {"y", "x"}} { // of their numbers
+				giveUpAfter(t, 200*time.Millisecond, 400*time.Millisecond)
+				a := startOfflineApp(t)
+				for _, name := range order {
+					a.onServer("/"+name, files{"x": moveOld, "y": moveBackup}[name])
 				}
-				return err == nil
-			}
-			untilTrue(t, "the change is given up", gaveUp)
-			if name == "swap, refused" {
-				// Not even the way back works. A program must not wait for ever.
-				jfs := &juiceFS{handler: a.srv.Handler()}
-				untilTrue(t, "a program gets an answer", func() bool {
+				a.offline()
+				a.steps(tc.steps...)
+				var no atomic.Pointer[syscall.Errno]
+				no.Store(&tc.no)
+				refuses(t, &no, tc.where)
+				a.online()
+				gaveUp := func() bool {
 					a.drainer.wakeNonBlocking()
-					_, err := jfs.OpenFile("y", os.O_RDONLY, 0)
-					return errors.Is(err, syscall.EIO) && !errors.Is(err, errFUSETimeout)
-				})
+					moves, err := a.spool.Meta().WaitingMoves()
+					for _, m := range moves {
+						if m.To != m.Home {
+							return false
+						}
+					}
+					return err == nil
+				}
+				untilTrue(t, "the change is given up", gaveUp)
+				if name == "swap, refused" {
+					// Not even the way back works. A program must not wait for ever.
+					jfs := &juiceFS{handler: a.srv.Handler()}
+					untilTrue(t, "a program gets an answer", func() bool {
+						a.drainer.wakeNonBlocking()
+						_, err := jfs.OpenFile("y", os.O_RDONLY, 0)
+						return errors.Is(err, syscall.EIO) && !errors.Is(err, errFUSETimeout)
+					})
+				}
+				no.Store(nil)
+				a.treeIs(tc.want)
 			}
-			no.Store(nil)
-			a.treeIs(tc.want)
 		})
 	}
 }
@@ -934,10 +960,14 @@ func TestDeleteOfAFileThatHadANameInBetween(t *testing.T) {
 // A name of another Mac, which did not come back for a day. It is made by this app only
 // when the number in it is the one of the file.
 func TestNameInBetweenOfAMacThatIsGone(t *testing.T) {
-	for _, fits := range []bool{true, false} {
-		t.Run(fmt.Sprint("the number fits: ", fits), func(t *testing.T) {
+	for name, tc := range map[string]struct{ fits, late bool }{
+		"it fits": {true, true}, "it does not fit": {false, true}, "it fits, on the first day": {true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
 			was := otherMacReturns
-			otherMacReturns = 0
+			if tc.late {
+				otherMacReturns = 0
+			}
 			t.Cleanup(func() { otherMacReturns = was }) // after the app has stopped
 			a := startOfflineApp(t)
 			p := filepath.Join(a.nas, "new")
@@ -949,7 +979,7 @@ func TestNameInBetweenOfAMacThatIsGone(t *testing.T) {
 				t.Fatal(err)
 			}
 			ino := statInode(fi)
-			if !fits {
+			if !tc.fits {
 				ino++
 			}
 			instance, _ := a.drainer.instanceID()
@@ -958,7 +988,7 @@ func TestNameInBetweenOfAMacThatIsGone(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := map[string][]byte{"x": moveOld}
-			if !fits {
+			if !tc.fits || !tc.late {
 				want = map[string][]byte{aside: moveOld}
 			}
 			a.namesComeBack("", want)
@@ -970,7 +1000,8 @@ func TestNameInBetweenOfAMacThatIsGone(t *testing.T) {
 // leaves it alone.
 func TestSearchForLostNamesLeavesTheKnown(t *testing.T) {
 	a := startOfflineApp(t)
-	a.allOnServer(map[string][]byte{"x": moveOld, "y": moveBackup}, "")
+	a.onServer("/x", moveOld) // the lower number, so y gets the name in between first
+	a.onServer("/y", moveBackup)
 	a.offline()
 	a.steps(stepMove("x", "t"), stepMove("y", "x"), stepMove("t", "y"))
 	var no atomic.Pointer[syscall.Errno]
@@ -991,12 +1022,22 @@ func TestSearchForLostNamesLeavesTheKnown(t *testing.T) {
 	if err := a.store.Insert(metadata.MakeEntry(aside, false, int64(len(moveOld)), time.Now(), 4711)); err != nil {
 		t.Fatal(err)
 	}
+	// Something has the name x, so the record waits. The name y is free.
+	var busy *namespaceOperation
+	untilTrue(t, "x is held", func() bool {
+		busy = a.srv.Handler().namespace.begin([]string{"x"})
+		return busy != nil
+	})
+	no.Store(nil)
 	for range 5 {
 		a.drainer.namesLooked.Store(0)
 		a.drainer.wakeNonBlocking()
 		time.Sleep(30 * time.Millisecond)
 	}
-	no.Store(nil)
+	if _, there := a.tree()[aside]; !there {
+		t.Error("it has another name")
+	}
+	busy.finish(nil)
 	if err := a.store.Delete(aside); err != nil { // as the news of its rename does
 		t.Fatal(err)
 	}
@@ -1162,6 +1203,19 @@ func TestWhatEndsAWaitingMove(t *testing.T) {
 			t.Errorf("%v after %v and %v ends it: %v", tc.err, tc.refused, tc.lasted, got)
 		}
 	}
+	// A file on its way back to its name has no other place to go.
+	back := moves[0]
+	back.Home = back.To
+	if err := a.spool.putMoves([]metadata.WaitingMove{back}); err != nil {
+		t.Fatal(err)
+	}
+	a.spool.moves.mu.Lock()
+	a.spool.moves.fails[ino] = moveFails{refusals: sentTries, refused: time.Now().Add(-moveStuckAfter), since: time.Now().Add(-moveStuckAfter)}
+	a.spool.moves.mu.Unlock()
+	if a.drainer.moveFailed(ino, syscall.EROFS) {
+		t.Error("the way back is given up")
+	}
+	a.spool.forgetMoveFails()
 	// The time without a link does not count.
 	if !a.drainer.moveFailed(ino, syscall.EIO) && a.spool.moveStuck(ino) {
 		t.Error("it counts already")
@@ -1367,4 +1421,38 @@ func TestTeammatesFileIsBackBeforeTheRecordEnds(t *testing.T) {
 	if all := a.tree(); len(all) != 1 || !bytes.Equal(all["x"], theirVersion) {
 		t.Errorf("the server has %d files, and x with %d bytes", len(all), len(all["x"]))
 	}
+}
+
+// The link dies while the server is brought in order for one of several files. Nothing
+// more is sent: a call to a dead mount hangs, and it would hold names that programs want.
+func TestNoCallAfterTheLinkIsGone(t *testing.T) {
+	a := startOfflineApp(t)
+	a.allOnServer(map[string][]byte{"x": moveOld, "y": moveBackup, "z": moveTag}, "")
+	a.offline()
+	a.steps(stepMove("x", "x2"), stepMove("y", "y2"), stepMove("z", "z2"))
+	var cut atomic.Bool
+	var late atomic.Int32
+	onSettle(t, func(after bool, call, _ string) error {
+		if cut.Load() {
+			if !after {
+				late.Add(1)
+			}
+			return syscall.EIO
+		}
+		if after && call == "rename" {
+			a.offline()
+			cut.Store(true)
+		}
+		return nil
+	})
+	a.online()
+	untilTrue(t, "the link is cut", cut.Load)
+	a.drainer.wakeNonBlocking()
+	time.Sleep(300 * time.Millisecond) // some rounds
+	if n := late.Load(); n > 1 {       // the look after the rename does not know yet
+		t.Errorf("%d calls to a dead link", n)
+	}
+	settleHook.Store(nil)
+	a.online()
+	a.ends(map[string][]byte{"x2": moveOld, "y2": moveBackup, "z2": moveTag})
 }

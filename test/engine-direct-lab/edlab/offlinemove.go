@@ -158,7 +158,7 @@ func caseOfflineMove(l *lab, r *result) {
 	peerSaves, peerLost := 0, []string{}
 	for turn := 1; turn <= rounds; turn++ {
 		if l.peer {
-			must(peerWrite(turn, "ask", peerAsk{Dir: l.dir, Most: 3}), "ask the peer")
+			must(peerWrite(turn, "ask", peerAsk{Dir: l.dir, Most: 4, Also: []string{"scene.blend", "letter.rtf"}}), "ask the peer")
 		}
 		for name := range want { // this Mac has the bytes of the server's files
 			_, _ = readUncached(filepath.Join(dir, name))
@@ -231,14 +231,11 @@ func caseOfflineMove(l *lab, r *result) {
 			for _, what := range lost {
 				peerLost = append(peerLost, fmt.Sprintf("round %d: %s", turn, what))
 			}
-			// The next round has the same files again.
-			entries, err := os.ReadDir(dir)
-			must(err, "the folder")
-			for _, e := range entries {
-				if _, ok := want[e.Name()]; !ok {
-					must(os.Remove(filepath.Join(dir, e.Name())), "remove a copy")
-				}
-			}
+			// The next round has the same files in another folder. This Mac keeps showing its
+			// own bytes under a name whose save became a conflict copy.
+			l.dir = fmt.Sprintf("%s-%d", strings.TrimSuffix(l.dir, fmt.Sprintf("-%d", turn-1)), turn)
+			dir = filepath.Join(vol, l.dir)
+			must(os.MkdirAll(dir, 0o755), "the next folder")
 			for name := range want {
 				must(writeSynced(filepath.Join(dir, name), want[name]), "a file of the server")
 			}

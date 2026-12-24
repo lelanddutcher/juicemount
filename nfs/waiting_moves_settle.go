@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -63,6 +65,9 @@ func (d *Drainer) settleWaitingMoves(rt drainRoute, sentWait map[string]bool) (w
 	var inos []uint64
 	spool.eachMove(func(m metadata.WaitingMove) bool { inos = append(inos, m.File.Ino); return true })
 	slices.Sort(inos)
+	var names []string // that wait, and why the last one does
+	var why error
+	defer func() { d.tellWaitingMoves(names, why) }()
 	for _, ino := range inos {
 		if ok, _ := rt.canDrain(); !ok || pin.IsOffline() || d.stopAsked() {
 			return true
@@ -72,6 +77,9 @@ func (d *Drainer) settleWaitingMoves(rt drainRoute, sentWait map[string]bool) (w
 			continue
 		}
 		wait = true
+		if m, ok := spool.moveOf(ino); ok {
+			names, why = append(names, m.Shown), err
+		}
 		if d.moveFailed(ino, err) {
 			d.giveUpMove(ino, err)
 		}
@@ -113,16 +121,34 @@ var (
 	// moveStuckAfter is the same for any other error, with the link there all the
 	// time. The programs that want the names wait for so long.
 	moveStuckAfter = 10 * time.Minute
-	// movesToldEvery is how often the log says what waits, and why.
-	movesToldEvery = time.Minute
 )
+
+// movesToldEvery is how often the log says what waits, and why.
+const movesToldEvery = time.Minute
 
 // moveFails is what the server said to one record since the link is there.
 type moveFails struct {
 	refusals int
 	refused  time.Time // the first refusal
 	since    time.Time // the first error of any kind
-	told     time.Time
+}
+
+// tellWaitingMoves writes once a minute what waits, and why.
+func (d *Drainer) tellWaitingMoves(names []string, why error) {
+	now := time.Now()
+	if len(names) == 0 {
+		d.movesTold = time.Time{}
+		return
+	}
+	if d.movesTold.IsZero() {
+		d.movesTold = now.Add(10*time.Second - movesToldEvery) // most waits are over by then
+	}
+	if now.Sub(d.movesTold) < movesToldEvery {
+		return
+	}
+	d.movesTold = now
+	jmlog.Warn("names that were changed offline wait still; programs that want them, and uploads, wait too",
+		"count", len(names), "paths", strings.Join(names[:min(3, len(names))], ", "), "reason", why.Error())
 }
 
 // moveFailed counts an error, and reports whether the record ends now. An error that
@@ -139,14 +165,6 @@ func (d *Drainer) moveFailed(ino uint64, err error) (last bool) {
 		moves.fails = make(map[uint64]moveFails)
 	}
 	f, now := moves.fails[ino], time.Now()
-	if f.told.IsZero() {
-		f.told = now.Add(10*time.Second - movesToldEvery) // most waits are over by then
-	}
-	if now.Sub(f.told) >= movesToldEvery {
-		f.told = now
-		jmlog.Warn("a change of a name that was made offline waits still; programs that want these names wait too",
-			"path", m.Shown, "new", m.To, "on_the_server", strings.Join(m.Places, ", "), "reason", err.Error())
-	}
 	if !errors.Is(err, errSentBusy) && !isInfraUnavailable(err) {
 		if f.since.IsZero() {
 			f.since = now
@@ -201,11 +219,37 @@ func (d *Drainer) giveUpMove(ino uint64, cause error) {
 	// circle the next file does not get this one's name either.
 	names := serverNames(m)
 	d.spool.eachMove(func(o metadata.WaitingMove) bool {
-		if o.To == "" && m.To != "" && slices.Contains(serverNames(o), m.To) || o.To != "" && o.Home != "" && slices.Contains(names, o.To) {
+		if wasReplacedBy(o, m) || o.To != "" && o.Home != "" && slices.Contains(names, o.To) {
 			_ = d.keepName(o.File.Ino)
 		}
 		return true
 	})
+}
+
+// doesNotCome is for a file that does not get its new name after all. One that it was
+// moved over stays then. The caller owns the names of m.
+func (d *Drainer) doesNotCome(m metadata.WaitingMove) (err error) {
+	d.spool.eachMove(func(o metadata.WaitingMove) bool {
+		if !wasReplacedBy(o, m) {
+			return true
+		}
+		jmlog.Warn("a file that was replaced offline stays on the server: the one that was moved over it does not come", "path", o.Shown)
+		if goesBack(&o) {
+			err = d.spool.putMoves([]metadata.WaitingMove{o})
+		} else {
+			err = d.endMove(o, 0)
+		}
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+	return d.endMove(m, 0)
+}
+
+// wasReplacedBy reports that o goes away only because m was moved over it.
+func wasReplacedBy(o, m metadata.WaitingMove) bool {
+	return o.To == "" && m.To != "" && o.File.Ino != m.File.Ino && slices.Contains(serverNames(o), m.To)
 }
 
 // keepName ends the record of a file that stays where it is on the server. When it can
@@ -311,14 +355,9 @@ func (d *Drainer) settleMove(rt drainRoute, ino uint64, sentWait map[string]bool
 		case n > 8:
 			return errSentBusy
 		case other.To == "":
-			stays, err := d.staysThere(rt, m)
-			if err == nil && stays {
-				jmlog.Warn("a file that was replaced offline stays on the server: the one that was moved over it does not come", "path", other.Shown)
-				err = d.keepName(first)
-			} else if err == nil {
-				err = d.settleFile(rt, first, true)
-			}
-			if err != nil {
+			// It has its name in between until this one is there. When this one does not
+			// come, it goes back (doesNotCome).
+			if err := d.settleFile(rt, first, true); err != nil {
 				return err
 			}
 		case slices.Contains(before, first) || len(before) > 64:
@@ -334,17 +373,6 @@ func (d *Drainer) settleMove(rt drainRoute, ino uint64, sentWait map[string]bool
 		}
 	}
 	return d.settleFile(rt, ino, false)
-}
-
-// staysThere reports that the file of m does not get its new name: it is gone, or a
-// teammate changed it and a save has its former name (settleRenamed).
-func (d *Drainer) staysThere(rt drainRoute, m metadata.WaitingMove) (bool, error) {
-	f, err := d.findMoved(rt, m)
-	if err != nil || f.at == "" {
-		return f.at == "" && f.other == "", err
-	}
-	save, _ := d.saveAt(f.name())
-	return f.at != m.To && save != nil && !f.known, nil
 }
 
 // settleFile does for one file what its record says. leave: the file only leaves its
@@ -396,11 +424,8 @@ func (d *Drainer) settleStep(rt drainRoute, ino uint64, leave bool) (again bool,
 	}
 	jmlog.Warn("a file that was moved or deleted offline is not on the server under its name any more; the server's names stay",
 		"path", m.Shown, "new", m.To)
-	if err := d.endMove(m, 0); err != nil {
+	if err := d.doesNotCome(m); err != nil {
 		return false, err
-	}
-	if m.Home != "" {
-		d.namesLooked.Store(0) // its folder can have another name now (restoreNames)
 	}
 	d.showServer(m)
 	return false, nil
@@ -459,8 +484,8 @@ func (d *Drainer) saveAt(name string) (save *metadata.SpoolRow, aside bool) {
 	return nil, err == nil && row != nil && row.RetiredBy == 0
 }
 
-// ownRenameTakes is longer than a rename takes. Only after a stop in the middle of one
-// it counts as the end of the call.
+// ownRenameTakes is longer than a rename takes. It counts as the end of the call after a
+// stop in the middle of one, and after one that ran out of time and can still happen.
 const ownRenameTakes = 5 * time.Second
 
 // renameFound gives the file at f.at the name to, if that is free, and looks at what
@@ -478,7 +503,9 @@ func (d *Drainer) renameFound(rt drainRoute, f *foundMove, to string) (same bool
 	}
 	d.noteOwn(from)
 	err := settleRename(d, rt, from, to, wire.RenameFlagNoReplace)
-	m.EndedNs = time.Now().UnixNano()
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, enginehost.ErrCallEnded) {
+		m.EndedNs = time.Now().UnixNano()
+	}
 	if err != nil {
 		return false, errors.Join(err, d.spool.putMoves([]metadata.WaitingMove{*m}))
 	}
@@ -566,9 +593,8 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 		if err != nil {
 			return false, err
 		}
-		o, ok := d.spool.moveOf(base.Ino)
-		if base.Ino != 0 && base.Ino != f.File.Ino && (ok && o.To == f.name() || isAside(f.at)) {
-			save = nil // it is over a file that gets this name next, or has it now
+		if o, ok := d.spool.moveOf(base.Ino); ok && o.To == f.name() && base.Ino != f.File.Ino {
+			save = nil // it is over a file that gets this name next
 		}
 	}
 	if (save != nil || setAside) && isAside(f.at) {
@@ -723,7 +749,7 @@ func (d *Drainer) settleRenamed(rt drainRoute, f foundMove, leave bool) (again b
 				return false, err
 			}
 			jmlog.Warn("a teammate changed a file that a program moved away offline; it stays, and the save goes beside it", "path", at, "moved_to", f.To)
-			if err := d.endMove(f.WaitingMove, 0); err != nil {
+			if err := d.doesNotCome(f.WaitingMove); err != nil {
 				return false, err
 			}
 			d.showServer(f.WaitingMove, at)
@@ -779,7 +805,7 @@ func (d *Drainer) settleRenamed(rt drainRoute, f foundMove, leave bool) (again b
 		_ = d.ns.keepRow(row) // a listing that was read before this must not take its place
 	}
 	if f.To == f.Home {
-		jmlog.Info("offline change: given up; the file has its name on the server again", "path", f.To)
+		jmlog.Info("offline change: the file has its former name on the server again", "path", f.To)
 		return false, nil
 	}
 	old := f.Home
