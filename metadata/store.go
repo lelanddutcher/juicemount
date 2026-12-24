@@ -242,6 +242,7 @@ type Store struct {
 	// attrObs: what the Redis publications last saw of each file
 	// (mtime_span.go).
 	attrObs                     attrObservations
+	folderRights                folderRights // folder_rights.go
 	own                         ownMarks     // this process's own changes (own_marks.go)
 	evictionMu                  sync.Mutex   // serializes bounded pressure passes; never acquired under mu/publication
 	nextCacheIdentity           uint64       // fresh RAM publication identity, guarded by mu
@@ -1213,6 +1214,10 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 		s.subtreeFiles = make(map[string]int64)
 	}
 	s.own.init()
+	if err := s.loadFolderRights(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load the rights that wait for folders: %w", err)
+	}
 	if err := s.loadNFSOverlays(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("load nfs mtime overlays: %w", err)

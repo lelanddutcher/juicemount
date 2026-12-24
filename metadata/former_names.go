@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -80,6 +81,9 @@ type FileNow struct {
 	Regular          bool
 	Size             int64
 	MtimeNs, CtimeNs int64
+	// Owner is the number of the owner in the volume. The macFUSE mount shows
+	// every file as this Mac's user's (juicefs patch 0049).
+	Owner uint32
 }
 
 // FileAt asks Redis which file folder has at name, and for its attributes.
@@ -123,7 +127,8 @@ func (rc *RedisClient) FileAt(ctx context.Context, folder uint64, name string, e
 		return FileNow{}, ErrMirrorConflict
 	}
 	const typeFile = 1 // meta.TypeFile, the upper 4 bits of the mode
-	return FileNow{Inode: inode, Regular: raw[1]>>4 == typeFile, Size: size, MtimeNs: mtime.UnixNano(), CtimeNs: ctime.UnixNano()}, nil
+	return FileNow{Inode: inode, Regular: raw[1]>>4 == typeFile, Size: size, MtimeNs: mtime.UnixNano(), CtimeNs: ctime.UnixNano(),
+		Owner: binary.BigEndian.Uint32(raw[3:7])}, nil
 }
 
 // IsRefusal reports whether err is Redis's own error reply, and one that waiting

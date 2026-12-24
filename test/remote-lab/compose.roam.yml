@@ -6,7 +6,7 @@
 # with JMLAB_ROAM=1.
 services:
   alt:
-    image: jmlab:local
+    image: jmlab:${JMLAB_TAG:-local}
     init: true
     cap_add: [NET_ADMIN]
     sysctls:

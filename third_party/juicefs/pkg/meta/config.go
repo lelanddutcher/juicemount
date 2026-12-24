@@ -51,6 +51,7 @@ type Config struct {
 	Sid                uint64
 	SortDir            bool
 	FastStatfs         bool
+	OneOwner           bool // JuiceMount patch 0049: see jm_one_owner.go
 }
 
 func DefaultConf() *Config {

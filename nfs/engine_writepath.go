@@ -15,6 +15,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"golang.org/x/sys/unix"
 )
 
 // Engine-direct step 5 (Issue #120): the handler's namespace and attribute
@@ -263,7 +264,64 @@ func (h *JuiceMountHandler) engineSymlink(ctx context.Context, me MetaEngine, we
 	return err
 }
 
-// engineChmod is os.Chmod: a symlink is followed, to its target.
+// errIsLink: the name is a symbolic link, and its rights are nobody's.
+var errIsLink = errors.New("a symbolic link has no rights of its own")
+
+// fsChmod changes the rights of what has the name rel, and never those of what a
+// symbolic link points to.
+func (h *JuiceMountHandler) fsChmod(me MetaEngine, we WriteEngine, rel string, mode os.FileMode) error {
+	if we != nil {
+		return h.engineChmod(me, we, rel, mode)
+	}
+	err := chmodNoFollow(path.Join(h.fusePath, rel), uint32(mode.Perm()), h.onVolume)
+	if errors.Is(err, syscall.ESTALE) {
+		return errFileReplaced // since the look: the client's next try decides
+	}
+	return err
+}
+
+// chmodNoFollow changes the rights of the thing named full through a descriptor
+// that was opened without following a link, so nothing can put a link in its place
+// after the look. onVolume, if any, says whether a device is the volume's: a folder
+// above the name can have been replaced by a link to this Mac's own disk. A file
+// that nobody may read has no such descriptor on macOS; it is changed by name
+// there, still without following a link.
+func chmodNoFollow(full string, mode uint32, onVolume func(dev uint64) bool) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(full, &st); err != nil {
+		return err
+	}
+	pre := EngineMetaAttr{EngineAttr: EngineAttr{Ino: uint64(st.Ino), Dev: uint64(st.Dev), Mode: fuseFileMode(uint32(st.Mode))}} //nolint:unconvert // int types differ on Darwin
+	switch {
+	case pre.Mode&fs.ModeSymlink != 0:
+		return errIsLink
+	case onVolume != nil && !onVolume(pre.Dev):
+		return syscall.EXDEV
+	}
+	if testBeforeChmod != nil {
+		testBeforeChmod(full)
+	}
+	return chmodPinned(full, pre, uint16(mode))
+}
+
+// testBeforeChmod runs between the look at a thing and the change of its rights.
+var testBeforeChmod func(name string)
+
+// onVolume reports whether dev is the device of the mounted volume. The mount is
+// asked only when the number is another than the last time.
+func (h *JuiceMountHandler) onVolume(dev uint64) bool {
+	if h.volumeDev.Load() == dev {
+		return true
+	}
+	var st unix.Stat_t
+	if unix.Stat(h.fusePath, &st) != nil {
+		return false
+	}
+	h.volumeDev.Store(uint64(st.Dev)) //nolint:unconvert // int32 on Darwin
+	return h.volumeDev.Load() == dev
+}
+
+// engineChmod changes the rights of what has the name, by its number.
 func (h *JuiceMountHandler) engineChmod(me MetaEngine, we WriteEngine, rel string, mode os.FileMode) error {
 	cleanRel, err := writeRel(rel, false)
 	if err != nil {
@@ -271,9 +329,12 @@ func (h *JuiceMountHandler) engineChmod(me MetaEngine, we WriteEngine, rel strin
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	_, ref, err := h.metaResolve(ctx, me, cleanRel, true)
+	a, ref, err := h.metaResolve(ctx, me, cleanRel, false)
 	if err != nil {
 		return foregroundErr(err)
+	}
+	if a.Mode&fs.ModeSymlink != 0 {
+		return errIsLink
 	}
 	_, err = we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrMode, Mode: uint16(mode.Perm())})
 	return foregroundErr(err)

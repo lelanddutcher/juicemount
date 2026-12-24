@@ -260,7 +260,8 @@ func (f volumeFile) kind() byte {
 // attr is JuiceFS's Attr.Marshal, as far as the feeds read it.
 func (f volumeFile) attr() string {
 	b, ctime := make([]byte, 71), ctimeOf(f.FileInfo)
-	b[1] = f.kind() << 4 // the file type is in the upper bits of the mode
+	binary.BigEndian.PutUint16(b[1:], uint16(f.kind())<<12|uint16(f.Mode().Perm())) // the file type is in the upper bits
+	binary.BigEndian.PutUint32(b[3:], f.Sys().(*syscall.Stat_t).Uid)
 	binary.BigEndian.PutUint64(b[23:], uint64(f.ModTime().Unix()))
 	binary.BigEndian.PutUint32(b[31:], uint32(f.ModTime().Nanosecond()))
 	binary.BigEndian.PutUint64(b[35:], uint64(ctime.Sec))

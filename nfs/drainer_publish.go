@@ -410,7 +410,6 @@ var (
 	drainPreReplaceHook func(dest string)
 	drainConflictHost   = defaultConflictHost
 	drainConflictNow    = time.Now
-	drainGeteuid        = os.Geteuid
 	// drainOwnReadOnlyHook runs between the chmod and the reopen. Test-only.
 	drainOwnReadOnlyHook func(dest string)
 	// drainPreInstallHook runs inside the install lease, before the claim
@@ -714,6 +713,16 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 			conflict = why
 			break
 		}
+		if !claimedFile && st.Mode&0o200 == 0 && !strings.HasPrefix(filepath.Base(dest), "._") {
+			var theirs bool
+			if theirs, err = d.madeBySomebodyElse(rt, dest); err != nil {
+				break
+			}
+			if theirs {
+				conflict = "somebody else made the file read-only"
+				break
+			}
+		}
 		// Claim the inode after the open proved it and BEFORE the first byte
 		// changes, so a retry after a partial rewrite recognises its own
 		// file (a partial write changes mtime, ctime and length).
@@ -734,8 +743,8 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		f, err = d.openExistingInPlace(rt, dest, uint64(st.Ino), examined, keep, claim)
 		if errors.Is(err, os.ErrPermission) {
 			// Our own published file may carry its final read-only mode (a
-			// Finder sidecar chmod'd 0444 by the drain effects). Rewrite it in
-			// place; never remove it. Another owner's read-only file still fails.
+			// Finder sidecar chmod'd 0444 by the drain effects), or be a
+			// teammate's sidecar. Rewrite it in place; never remove it.
 			if cerr := claim(); cerr != nil {
 				err = cerr
 			} else {
@@ -1415,8 +1424,27 @@ func stageAtName(stage *drainStage, dest string) bool {
 	return uint64(st.Ino) == stage.ino && (uint64(st.Dev) == stage.dev || stage.dev == 0 || st.Dev == 0) //nolint:unconvert // int32 on Darwin
 }
 
-// openOwnReadOnlyInPlace rewrites a read-only file that this process's user
-// owns, keeping its inode. Sequence: Lstat (regular, our uid) -> add owner
+// madeBySomebodyElse reports whether the file at dest has another owner than this
+// Mac's user. The app is refused when it opens a read-only file for writing
+// (internal/nfs/nfs_onaccess.go), so a save of one gets here only when this Mac
+// learned of the rights too late. Then the teammate's file stays as it is and the
+// save goes beside it, as for a file that the teammate changed. The number is good
+// enough for that: at worst, two people with the same one share a computer.
+func (d *Drainer) madeBySomebodyElse(rt drainRoute, dest string) (bool, error) {
+	var unknown error
+	fi, err := d.statWithOwner(rt, &unknown)(dest)
+	if err != nil {
+		return false, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) != derivClobberEUID(), nil
+}
+
+// openOwnReadOnlyInPlace rewrites a read-only file, keeping its inode: the app took
+// the save before the file became read-only, or it is a sidecar. A teammate's
+// sidecar too: two Macs of a team have different user numbers, and the save would
+// wait here for ever. A teammate's file does not get here (madeBySomebodyElse).
+// Sequence: Lstat (regular) -> add owner
 // write without following a symlink -> reopen O_RDWR|O_NOFOLLOW -> fstat must
 // equal the Lstat inode -> ftruncate -> restore the original mode on the
 // descriptor.
@@ -1428,7 +1456,7 @@ func (d *Drainer) openOwnReadOnlyInPlace(rt drainRoute, dest string, examined *u
 		return nil, permErr
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != drainGeteuid() {
+	if !ok {
 		return nil, permErr
 	}
 	orig := uint32(fi.Mode().Perm())
@@ -1501,17 +1529,6 @@ func statT(fi os.FileInfo, err error) (*syscall.Stat_t, bool) {
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	return st, ok
-}
-
-// chmodNoFollow changes a mode without following a final symlink. Linux
-// rejects AT_SYMLINK_NOFOLLOW for chmod; the caller has just Lstat'd a
-// regular file there, so fall back to a plain chmod on that platform only.
-func chmodNoFollow(path string, mode uint32) error {
-	err := unix.Fchmodat(unix.AT_FDCWD, path, mode, unix.AT_SYMLINK_NOFOLLOW)
-	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
-		return os.Chmod(path, os.FileMode(mode))
-	}
-	return err
 }
 
 // SweepDrainStages removes stages left by a crash. It deletes a file only when
