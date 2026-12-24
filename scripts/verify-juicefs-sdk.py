@@ -77,6 +77,7 @@ PATCH_FILES = {
         "pkg/meta/interface.go", "pkg/meta/quota.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
     "patches/0048-compare-in-the-rename.patch": ["pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
     "patches/0049-one-owner.patch": ["cmd/flags.go", "cmd/mount.go", "pkg/fuse/fuse.go", "pkg/meta/base.go", "pkg/meta/config.go", "pkg/meta/redis.go"],
+    "patches/0050-trash-folder-before-the-rename.patch": ["pkg/meta/redis.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

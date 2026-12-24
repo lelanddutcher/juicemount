@@ -386,3 +386,11 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Reading the real owner.** A program that looks through a mount with this option sees its own number everywhere. The app asks Redis where the real one matters (`nfs/deriv_clobber_guard.go`); the engine socket tells the real one.
 - **Gates.** `pkg/meta/jm_one_owner_test.go` (`TestJMOneOwner`, needs `JM_WATCH_BATCH_TEST_REDIS_URL`), `pkg/fuse/jm_one_owner_test.go`, and the case `users` of `test/two-macs`.
 - **Version.** The build suffix moved to `-jm35`. The app needs it: an older juicefs does not know the option.
+
+## Patch 0050
+
+`patches/0050-trash-folder-before-the-rename.patch` keeps a rename from waiting for itself. The trash has one folder for each hour, and the first client that throws something away in an hour makes it. Upstream's `doRename` makes it inside the transaction of the rename that replaces a file. A transaction holds one of 1,024 locks, chosen by a hash of its first key. Where the folder of the rename and the trash have the same lock, the rename waited for ever, and with it every later change in all folders with that lock, until the mount or the helper started again. 1 of 1,024 folders is such a folder.
+- **The cure** (`pkg/meta/jm_trash_hour.go`, used in `doRename`). The rename uses the folder of this hour when this client knows it. If not, the transaction ends before it wrote anything, the folder is found or made, and the rename starts again. The name of the folder is taken once for a rename, so the turn of an hour changes nothing. `doUnlink` and `doRmdir` always asked before their transaction.
+- **Cost.** The first replacing rename of an hour takes a few round trips more. A rename that replaces nothing asks for no trash folder, as before.
+- **Gates.** `pkg/meta/jm_trash_hour_test.go`: `TestJMFirstReplaceOfAnHour` (does not end without the patch), `TestJMTrashFolderOnlyForAReplace`.
+- **Version.** The build suffix moved to `-jm36`. Nothing asks for it.

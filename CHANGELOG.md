@@ -180,6 +180,14 @@
 - JuiceFS no longer asks the server for every folder above a file before a
   rename, a new file or a delete when no folder on the volume has a quota.
 
+- Uploads into a folder no longer stop for good at the first replaced file of
+  an hour. In about one folder of 1,000, the first save over a file in an hour
+  made JuiceFS wait for itself, when this Mac had deleted or replaced nothing
+  else in that hour. From then on every change in that folder waited until the
+  app started again. No save was lost: they stayed on the Mac and were sent
+  after the restart. Every version so far has this fault. Bundled JuiceFS patch
+  0050, `-jm36`.
+
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole
