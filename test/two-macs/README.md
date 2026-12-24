@@ -37,7 +37,7 @@ same in the end.
 | `folder` | One copies 200 files into a folder that the other renames or deletes meanwhile. |
 | `offline` | One loses its link. Both go on with the same files. The link returns. |
 | `far` | One Mac is 200 ms away, and one folder has 5,000 files. |
-| `mix` | Both work at random on 24 files for `--minutes`, with `--cuts` if you like. |
+| `mix` | Both work at random on 24 files for `--minutes`, with `--cuts` if you like. No save is lost, and a Mac that has its server takes every save. |
 
 ## With simulated Macs
 

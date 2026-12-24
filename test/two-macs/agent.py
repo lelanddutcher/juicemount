@@ -151,8 +151,13 @@ class Agent:
         """Read the file, then save a new version of what was read."""
         seen = None
         for _ in range(c.get("tries", 5)):
-            with open(self.path(c["path"]), "rb") as f:
-                seen = verify(f.read())
+            try:
+                with open(self.path(c["path"]), "rb") as f:
+                    seen = verify(f.read())
+            except FileNotFoundError:
+                if not c.get("create"):
+                    raise
+                seen = {"id": None}
             if not seen.get("bad"):
                 break
             time.sleep(0.3)

@@ -470,16 +470,19 @@ class Run:
             self.server.run({"op": "mkdir", "path": "%s/%s" % (folder, d)})
             files.update(self.base("%s/%s" % (folder, d), 8, size=100000))
         pick, end, saves, lock = random.Random(self.o.seed), now() + self.o.minutes * 60, self.bases(files), threading.Lock()
-        paths, crashed = list(files), []
+        paths, crashed, cut = list(files), [], []
 
-        def work(mac, worker, seed):
+        def work(mac, worker, seed, mine):
+            # Two programs of one Mac never save the same file: there the later
+            # one replaces the earlier one, as on any disk, and that is no loss.
             r = random.Random(seed)
             try:
                 while now() < end:
                     how = r.choice([w for w in self.kept(("rename", "rename", "swap", "cp", "cp", "bincp") + (("inplace",) if self.o.inplace else ())) if self.can(mac, w)])
-                    ops = [{"op": "edit", "path": r.choice(paths), "id": None, "how": how, "size": r.choice((9000, 100000, 100000, 3 << 20)), "think": r.choice((0, 0.1, 1.5))}]
+                    ops = [{"op": "edit", "path": r.choice(mine), "id": None, "how": how, "size": r.choice((9000, 100000, 100000, 3 << 20)), "think": r.choice((0, 0.1, 1.5))}]
                     if r.random() < 0.1:
-                        ops = [{"op": "save", "path": "%s/%s-%s" % (os.path.dirname(ops[0]["path"]), "new", r.randrange(6)), "id": None, "how": "rename", "size": 20000}]
+                        # A new file, or the next version if the name is there by now.
+                        ops = [{"op": "edit", "create": True, "path": "%s/new-%d%s" % (os.path.dirname(ops[0]["path"]), r.randrange(3), worker), "id": None, "how": "rename", "size": 20000}]
                     with lock:
                         ops[0]["id"] = self.sid(mac.name)
                     got = mac.run(*ops, worker=worker, timeout=240)
@@ -491,22 +494,26 @@ class Run:
             except Exception as e:
                 crashed.append(repr(e))
 
-        threads = [threading.Thread(target=work, args=(m, "w%d" % w, pick.random())) for m in (self.a, self.b) for w in range(2)]
+        threads = [threading.Thread(target=work, args=(m, "w%d" % w, pick.random(), paths[w::2])) for m in (self.a, self.b) for w in range(2)]
         for t in threads:
             t.start()
         cuts = 0
         while self.o.link and self.o.cuts and now() < end - 60:
             time.sleep(pick.uniform(20, 40))
             mac = pick.choice((self.a, self.b))
+            began = now()
             self.link(mac, "cut")
             time.sleep(pick.uniform(5, 40))
             self.link(mac, "near")
+            cut.append((mac.name, began, now() + 20))  # 20 s to notice that the server is back
             cuts += 1
         for t in threads:
             t.join()
         slow = sorted((s["t1"] - s["t0"] for s in saves if s.get("t1") and s.get("t0")), reverse=True)
-        # new-N files are made without reading an older one: two of them are two files.
-        self.verdict("mix, %g minutes" % self.o.minutes, folder, saves, extra_ok=not crashed, cuts=cuts, seed=self.o.seed, slowest_save_s=[round(x, 1) for x in slow[:3]], **({"driver_error": crashed} if crashed else {}))
+        # A Mac that has its server must take every save.
+        refused = [s for s in saves if s["err"] and not any(m == s["mac"] and s["t0"] < e and s["t1"] > b for m, b, e in cut)]
+        self.note("refused", saves=refused)
+        self.verdict("mix, %g minutes" % self.o.minutes, folder, saves, extra_ok=not crashed and not refused, cuts=cuts, refused_with_server=len(refused), refused_files=len({(s["mac"], s["path"]) for s in refused}), seed=self.o.seed, slowest_save_s=[round(x, 1) for x in slow[:3]], **({"driver_error": crashed} if crashed else {}))
 
 
 def known(word, tokens):
