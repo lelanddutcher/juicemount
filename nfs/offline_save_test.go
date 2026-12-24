@@ -37,6 +37,8 @@ type offlineApp struct {
 	// late, when set, is what the engine without a mount says to a rename at the
 	// deadline of the call.
 	late error
+	// onRename, when set, is the mount's rename.
+	onRename atomic.Pointer[func(from, to string) error]
 }
 
 // cutClient is the helper of the engine without a mount, behind the same link.
@@ -113,6 +115,55 @@ func startOfflineDirectApp(t *testing.T) *offlineApp { return startOfflineAppOn(
 
 func startOfflineApp(t *testing.T) *offlineApp { return startOfflineAppOn(t, false) }
 
+// offlineAppNow is the app whose mount stops with its link. The calls of the mount are
+// replaced once, for good: one that ran out of time can still be at work when the
+// next test starts.
+var offlineAppNow atomic.Pointer[offlineApp]
+
+func init() {
+	hangs := func(change bool) bool {
+		a := offlineAppNow.Load()
+		if a == nil || !a.cut.Load() {
+			return false
+		}
+		if change {
+			return a.dead()
+		}
+		time.Sleep(a.hang)
+		return true
+	}
+	ren, rem, opn, lst := mountRename, mountRemove, mountOpen, kernelLstat
+	mountOpen = func(name string, flag int, perm os.FileMode) (*os.File, error) {
+		if hangs(false) {
+			return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EIO}
+		}
+		return opn(name, flag, perm)
+	}
+	kernelLstat = func(name string, st *unix.Stat_t) error {
+		if hangs(false) {
+			return unix.EIO
+		}
+		return lst(name, st)
+	}
+	mountRename = func(from, to string) error {
+		if a := offlineAppNow.Load(); a != nil {
+			if f := a.onRename.Load(); f != nil {
+				return (*f)(from, to)
+			}
+		}
+		if hangs(true) {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
+		}
+		return ren(from, to)
+	}
+	mountRemove = func(name string) error {
+		if hangs(true) {
+			return &os.PathError{Op: "remove", Path: name, Err: syscall.EIO}
+		}
+		return rem(name)
+	}
+}
+
 func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 	t.Helper()
 	if os.Geteuid() == 0 {
@@ -127,38 +178,12 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 		a.cl.children[1] = map[string]uint64{} // an empty volume
 	}
 	a.run()
-	ren, rem, opn, lst := mountRename, mountRemove, mountOpen, kernelLstat
-	mountOpen = func(name string, flag int, perm os.FileMode) (*os.File, error) {
-		if a.cut.Load() {
-			time.Sleep(a.hang)
-			return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EIO}
-		}
-		return opn(name, flag, perm)
-	}
-	kernelLstat = func(name string, st *unix.Stat_t) error {
-		if a.cut.Load() {
-			time.Sleep(a.hang)
-			return unix.EIO
-		}
-		return lst(name, st)
-	}
-	mountRename = func(from, to string) error {
-		if a.dead() {
-			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
-		}
-		return ren(from, to)
-	}
-	mountRemove = func(name string) error {
-		if a.dead() {
-			return &os.PathError{Op: "remove", Path: name, Err: syscall.EIO}
-		}
-		return rem(name)
-	}
+	offlineAppNow.Store(a)
 	t.Cleanup(func() {
 		a.link(true)
 		pin.SetOffline(was)
 		a.stop()
-		mountRename, mountRemove, mountOpen, kernelLstat = ren, rem, opn, lst
+		offlineAppNow.Store(nil)
 	})
 	return a
 }
@@ -649,8 +674,7 @@ func TestLinkDiesDuringTheHiddenRename(t *testing.T) {
 				t.Fatal(a.c.log)
 			}
 			if landed { // and the answer is lost
-				ren := mountRename
-				mountRename = func(from, to string) error {
+				rename := func(from, to string) error {
 					if a.cut.Load() && strings.HasSuffix(to, hidden) {
 						a.link(true)
 						err := os.Rename(from, to)
@@ -659,8 +683,12 @@ func TestLinkDiesDuringTheHiddenRename(t *testing.T) {
 							t.Error(err)
 						}
 					}
-					return ren(from, to)
+					if a.dead() {
+						return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
+					}
+					return os.Rename(from, to)
 				}
+				a.onRename.Store(&rename)
 			}
 			a.link(false)
 			time.AfterFunc(300*time.Millisecond, func() { pin.SetOffline(true) })
@@ -868,13 +896,13 @@ func TestCallWithoutAnAnswerKeepsItsNames(t *testing.T) {
 	if _, err := a.store.DB().Exec(`UPDATE spool_entries SET last_error='an upload began' WHERE nfs_path='x.tmp'`); err != nil {
 		t.Fatal(err)
 	}
-	ren := mountRename
 	asked := make(chan struct{})
-	mountRename = func(string, string) error {
+	noAnswer := func(string, string) error {
 		pin.SetOffline(true)
 		close(asked)
 		return errFUSETimeout
 	}
+	a.onRename.Store(&noAnswer)
 	a.link(false)
 	a.c.end = time.Now().Add(4 * time.Second)
 	if st := a.c.renameStatus("/x.tmp", "/x"); st == stOK {
@@ -885,7 +913,8 @@ func TestCallWithoutAnAnswerKeepsItsNames(t *testing.T) {
 		held := heldNames(a.srv.Handler())
 		return slices.Contains(held, "x") && slices.Contains(held, "x.tmp")
 	})
-	mountRename, a.c.end = ren, time.Time{}
+	a.onRename.Store(nil)
+	a.c.end = time.Time{}
 	a.online()
 	untilTrue(t, "the names are free", func() bool { return len(a.held()) == 0 })
 	if !a.c.rename("/x.tmp", "/x") {
