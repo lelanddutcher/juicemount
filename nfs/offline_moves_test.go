@@ -342,6 +342,9 @@ func TestTeammateAndAFileThatWasMovedAway(t *testing.T) {
 		"mv, renamed":                    {false, mv, ren("d/x", "d/z"), files{"d/z": moveOld}},
 		"mv, folder renamed":             {false, mv, ren("d", "e"), files{"e/": nil, "e/x": moveOld}},
 		"mv, the new name":               {false, mv, create("d/y"), files{"d/y": theirs, "d/y (conflict)": moveOld}},
+		"saved and moved, changed":       {false, []moveStep{stepSave("d/x", mine), stepMove("d/x", "d/y")}, write("d/x"), files{"d/y": theirs, "d/y (conflict)": mine}},
+		"moved and saved, changed":       {false, []moveStep{stepMove("d/x", "d/y"), stepSave("d/y", mine)}, write("d/x"), files{"d/y": theirs, "d/y (conflict)": mine}},
+		"moved and saved, replaced":      {false, []moveStep{stepMove("d/x", "d/y"), stepSave("d/y", mine)}, swap, files{"d/x": theirs, "d/y": mine}},
 		"mv and rm, changed":             {false, mvrm, write("d/x"), files{"d/x": theirs}},
 		"mv and rm, replaced":            {false, mvrm, swap, files{"d/x": theirs}},
 		"mv and rm, renamed":             {false, mvrm, ren("d/x", "d/z"), files{"d/z": moveOld}},
@@ -838,9 +841,16 @@ func TestNamesWhileTheServerIsNotInOrder(t *testing.T) {
 // version becomes a conflict copy, as with a link.
 func TestLinkDiesThenATeammatesVersionWasMoved(t *testing.T) {
 	theirs := patternedPayload(5200, 21)
-	for name, change := range map[string]func(file string){
-		"changed":  func(file string) { overwrite(t, file, theirs, false) },
-		"replaced": func(file string) { swapFile(t, file, theirs) },
+	changed := func(file string) { overwrite(t, file, theirs, false) }
+	replaced := func(file string) { swapFile(t, file, theirs) }
+	textEdit, preview := textEditSaves("d/x", moveSaves[0], false), []moveStep{stepSave("d/x.tmp", moveSaves[0]), stepMove("d/x", "d/x.sb-3c4d"),
+		stepMove("d/x.tmp", "d/x"), stepMove("d/x.sb-3c4d", "d/.nfs.2005111e.4617"), stepRemove("d/.nfs.2005111e.4617")}
+	for name, tc := range map[string]struct {
+		steps  []moveStep
+		change func(file string)
+	}{
+		"TextEdit, changed": {textEdit, changed}, "TextEdit, replaced": {textEdit, replaced},
+		"Preview, changed": {preview, changed}, "Preview, replaced": {preview, replaced},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := startOfflineApp(t)
@@ -849,19 +859,19 @@ func TestLinkDiesThenATeammatesVersionWasMoved(t *testing.T) {
 			}
 			a.onServer("/d/x", moveOld)
 			a.known("d/x")
-			steps := textEditSaves("d/x", moveSaves[0], false)
-			if !steps[0].run(a) {
+			last := len(tc.steps) - 1
+			if !tc.steps[0].run(a) {
 				t.Fatal(a.c.log)
 			}
 			time.Sleep(20 * time.Millisecond) // the clock of file times has steps
-			change(filepath.Join(a.nas, "d/x"))
-			for _, s := range steps[1:3] {
+			tc.change(filepath.Join(a.nas, "d/x"))
+			for _, s := range tc.steps[1:last] {
 				if !s.run(a) {
 					t.Fatal(s.what, a.c.log)
 				}
 			}
 			a.offline()
-			a.steps(steps[3])
+			a.steps(tc.steps[last])
 			a.online()
 			a.treeIs(map[string][]byte{"d/": nil, "d/x": moveSaves[0], "d/x (conflict)": theirs})
 		})
@@ -1002,4 +1012,29 @@ func TestFolderWaitsForAFileWithItsName(t *testing.T) {
 	if _, folder := a.tree()["x/"]; !folder {
 		t.Error("the server has no folder x")
 	}
+}
+
+// The server did not say in time what a save in place is over (a weak base, or one
+// without a link's look). Then the program moves that save away.
+func TestMoveOfASaveThatTheServerDidNotAnswer(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		a := start(t)
+		a.onServer("/x", moveOld)
+		a.known("x")
+		was := a.store.LookupByPath("x")
+		a.offline()
+		a.steps(stepSave("x", moveSaves[1]))
+		if _, err := a.store.DB().Exec(`UPDATE spool_entries SET base_ino=-2, base_mtime_ns=?, base_ctime_ns=0, base_len=?
+ WHERE nfs_path='x' AND drain_state='writing'`, was.Mtime.UnixNano(), was.Size); err != nil {
+			t.Fatal(err)
+		}
+		if save := a.srv.Handler().localSave("x"); save.base.Kind != metadata.SpoolBaseWeak {
+			t.Fatal(a.rows())
+		}
+		a.steps(blenderSaves("x", moveSaves[0])...)
+		want := map[string][]byte{"x": moveSaves[0], "x1": moveSaves[1]}
+		a.shows("offline", want)
+		a.online()
+		a.ends(want)
+	})
 }
