@@ -15,6 +15,9 @@ enum ShutdownReason: Equatable {
     /// macOS refused to unmount, because something uses the volume. The volume
     /// is on, and everything is as before the Stop.
     case volumeKept
+    /// macOS did not confirm the unmount, and nobody could see if the volume is
+    /// still there. The Stop counts: the volume does not come back by itself.
+    case volumeUnknown
     /// An earlier session ended without cleaning up, and something of it is
     /// still open. Trying again rarely helps; a restart does.
     case earlierSessionAlive
@@ -30,6 +33,7 @@ enum ShutdownReason: Equatable {
         case "network_volumes_permission_denied": self = .networkVolumesPermissionDenied
         case "uploads_pending": self = .uploadsPending
         case "volume_kept": self = .volumeKept
+        case "volume_unknown": self = .volumeUnknown
         case "earlier_session_alive": self = .earlierSessionAlive
         default: self = .unknown(raw)
         }
@@ -104,6 +108,11 @@ struct ShutdownMessage: Equatable {
                 title: "The volume is still in use",
                 body: volumeKept(fileApps: [], folderApps: []),
                 offersPrivacySettings: false)
+        case .volumeUnknown:
+            return ShutdownMessage(
+                title: "The state of the volume is not known",
+                body: volumeUnknown,
+                offersPrivacySettings: false)
         case .earlierSessionAlive:
             return ShutdownMessage(
                 title: "An earlier JuiceMount session is still open",
@@ -116,6 +125,8 @@ struct ShutdownMessage: Equatable {
                 offersPrivacySettings: false)
         }
     }
+
+    static let volumeUnknown = "The state of the volume is not known, because macOS did not answer. It may be off already. Look in Finder, then try Stop again."
 
     /// Why a Stop left the volume on, with the apps that use it (VolumeHolders).
     static func volumeKept(fileApps: [String], folderApps: [String]) -> String {
@@ -145,6 +156,8 @@ struct ShutdownMessage: Equatable {
             return "Uploads are not finished. The volume stays on."
         case .volumeKept:
             return volumeKept(fileApps: [], folderApps: [])
+        case .volumeUnknown:
+            return volumeUnknown
         case .earlierSessionAlive:
             return "An earlier JuiceMount session is still open. Wait a minute, then try again. If this repeats, restart the Mac."
         case .complete, .incomplete, .unknown:

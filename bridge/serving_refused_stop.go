@@ -31,7 +31,12 @@ type stopAttempt struct {
 	path    string
 	resume  func() // the health monitor's remounts
 	armed   bool   // the write check was on
+	earlier *stopAttempt
 }
+
+// unsettledStop is a stop whose result nobody could see. When the next one shows
+// that the volume is still on, both are taken back. Guarded by globalLifecycleMu.
+var unsettledStop *stopAttempt
 
 func newStopAttempt(wish servingWish) *stopAttempt {
 	lastNFSStopError.Store("")
@@ -42,6 +47,10 @@ func newStopAttempt(wish servingWish) *stopAttempt {
 	if a.path == "" {
 		a.path = globalWantMountPoint // a mount attempt may still be under way
 	}
+	if e := unsettledStop; e != nil && e.server == a.server {
+		a.earlier, a.armed, a.resume = e, a.armed || e.armed, e.resume
+	}
+	unsettledStop = nil
 	return a
 }
 
@@ -57,7 +66,9 @@ func (a *stopAttempt) disarm() {
 	mon := globalMonitor
 	globalMu.Unlock()
 	if mon != nil {
-		a.resume = mon.PauseNFSRemounts()
+		if resume := mon.PauseNFSRemounts(); resume != nil {
+			a.resume = resume
+		}
 	}
 }
 
@@ -71,9 +82,40 @@ func (a *stopAttempt) unmount(path string) bool {
 	return false
 }
 
+type volumeSight int
+
+const (
+	volumeUnknown volumeSight = iota
+	volumeThere
+	volumeGone
+)
+
+const stopLooks = 3
+
+var stopLookPause = time.Second
+
+// lookForVolume repeats a look that could not read the mount table.
+func lookForVolume(path string) volumeSight {
+	if path == "" {
+		return volumeGone
+	}
+	for i := range stopLooks {
+		if i > 0 {
+			time.Sleep(stopLookPause)
+		}
+		switch err := nothingMountedAt(path); {
+		case err == nil:
+			return volumeGone
+		case !errors.Is(err, errMountTableUnread):
+			return volumeThere
+		}
+	}
+	return volumeUnknown
+}
+
 // refused puts everything back after a stop that left the volume mounted, and
-// reports whether it did. A volume that is provably gone stays stopped: the
-// person wanted that.
+// reports whether it did. A volume that is gone, or that nobody can see, stays
+// stopped: the person wanted that.
 func (a *stopAttempt) refused() bool {
 	globalMu.Lock()
 	pending := globalStopPending
@@ -81,11 +123,20 @@ func (a *stopAttempt) refused() bool {
 	if a.server == nil || pending {
 		return false // nothing serves here, or the teardown has begun
 	}
-	gone := a.path == "" || nothingMountedAt(a.path) == nil
-	if gone && !a.flights.busy() {
+	sight := lookForVolume(a.path)
+	if sight != volumeThere && !a.flights.busy() {
+		if sight == volumeUnknown {
+			unsettledStop = a
+			recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonVolumeUnknown})
+			jmlog.Warn("the stop stays, but nobody could see whether the volume is off", "mount_point", a.path)
+		}
 		return false
 	}
-	if err := a.wish.putBack(); err != nil {
+	err := a.wish.putBack()
+	for e := a.earlier; err == nil && e != nil; e = e.earlier {
+		err = e.wish.putBack()
+	}
+	if err != nil {
 		jmlog.Error("the volume stays on after a refused stop, but it may not come back after a fault", "error", err.Error())
 	}
 	a.server.EnableRestart()
@@ -93,7 +144,7 @@ func (a *stopAttempt) refused() bool {
 		a.resume()
 	}
 	readmitMounted(a.flights, a.path, a.armed)
-	if !gone {
+	if sight == volumeThere {
 		reason, _ := lastNFSStopError.Load().(string)
 		recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonVolumeKept, Detail: reason})
 	}
