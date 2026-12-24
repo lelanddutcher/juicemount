@@ -3,6 +3,7 @@ package nfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -484,30 +485,41 @@ func TestAnswersOfAHelperInTheMiddleOfAChange(t *testing.T) {
 	}
 }
 
-// A teammate moves the folder and puts another file at the name in it. This Mac still has
-// the old list, and the number of the folder leads to the moved one. The line does not go
-// into the other file.
+// A teammate moves the folder away and puts another file at the name in it. This Mac still
+// has the old list, and the number of the folder leads to the moved one. The line does not
+// go into the other file. When the teammate put the first file back at its old path, the
+// line goes there.
 func TestAChangeInAFolderThatWasMovedAway(t *testing.T) {
-	a, c, _ := folderApp(t, []byte("1"))
-	if _, err := c.v.Mkdir("/d", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	fh := a.onVolume(c, "/d/x", patternedPayload(9000, 3))
-	theirs := patternedPayload(20000, 4)
-	nas := func(name string) string { return filepath.Join(a.dir, "nas", name) }
-	for _, step := range [][2]string{{"d", "e"}, {"e/x", "e/x.old"}} {
-		if err := os.Rename(nas(step[0]), nas(step[1])); err != nil {
-			t.Fatal(err)
-		}
-	}
-	a.replaceThere("e/x", theirs)
-	time.Sleep(inPlaceLooks)
-	c.end = time.Now().Add(2 * time.Second)
-	if st, _ := c.call("WRITE", writeCallAt(fh, 9000, oneLine)); st == stOK {
-		t.Error("the line is told as written")
-	}
-	if got := a.volume("e/x"); !bytes.Equal(got, theirs) {
-		t.Errorf("the other file has %d bytes, want %d", len(got), len(theirs))
+	for _, back := range []bool{false, true} {
+		t.Run(fmt.Sprintf("back %v", back), func(t *testing.T) {
+			a, c, _ := folderApp(t, []byte("1"))
+			if _, err := c.v.Mkdir("/d", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ours, theirs := patternedPayload(9000, 3), patternedPayload(20000, 4)
+			fh := a.onVolume(c, "/d/x", ours)
+			nas := func(name string) string { return filepath.Join(a.dir, "nas", name) }
+			err := errors.Join(os.Rename(nas("d"), nas("e")), os.Rename(nas("e/x"), nas("x.old")))
+			if back {
+				err = errors.Join(err, os.Mkdir(nas("d"), 0o755), os.Rename(nas("x.old"), nas("d/x")))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.replaceThere("e/x", theirs)
+			time.Sleep(inPlaceLooks)
+			c.end = time.Now().Add(2 * time.Second)
+			st, _ := c.call("WRITE", writeCallAt(fh, 9000, oneLine))
+			if (st == stOK) != back {
+				t.Errorf("the line: %d", st)
+			}
+			if got := a.volume("d/x"); back && !bytes.Equal(got, append(ours, oneLine...)) {
+				t.Errorf("the file has %d bytes after the line", len(got))
+			}
+			if got := a.volume("e/x"); !bytes.Equal(got, theirs) {
+				t.Errorf("the other file has %d bytes, want %d", len(got), len(theirs))
+			}
+		})
 	}
 }
 
@@ -648,5 +660,34 @@ func TestReadsAndChangesWhileHelpersDie(t *testing.T) {
 	eng.awayAt.Add(-int64(blipParkWindow))
 	if _, err := eng.StatFS(context.Background()); eng.restarts(err) {
 		t.Errorf("no helper came: %v", err)
+	}
+}
+
+// A teammate replaces the file while this Mac writes inside it, and no news of it comes.
+// The first WRITE hears of it. The WRITEs behind it end too: "try later" without an end
+// would hang the program.
+func TestWritesBehindATeammatesNewFileEnd(t *testing.T) {
+	for _, mount := range []bool{true, false} {
+		t.Run(map[bool]string{true: "fuse", false: "direct"}[mount], func(t *testing.T) {
+			onFolderHelper.Store(!mount)
+			defer onFolderHelper.Store(false)
+			a, c := startQuietApp(t)
+			fh := a.onVolume(c, "/x", patternedPayload(9000, 3))
+			theirs := patternedPayload(20000, 4)
+			var once sync.Once
+			a.srv.Handler().testAfterInPlaceMutation = func(string, string) { once.Do(func() { a.replaceThere("x", theirs) }) }
+			if st := c.writeOnceAt(fh, 9000, oneLine); st == stOK {
+				t.Error("the first WRITE is told as done")
+			}
+			start := time.Now()
+			c.end = start.Add(40 * time.Second)
+			if st, _ := c.call("WRITE", writeCallAt(fh, 9100, oneLine)); st == stOK || st == stJukebox {
+				t.Errorf("the next WRITE: %d", st)
+			}
+			t.Logf("the next WRITE ended after %v: %s", time.Since(start).Round(time.Millisecond), c.log[len(c.log)-1])
+			if got := a.volume("x"); !bytes.Equal(got, theirs) {
+				t.Errorf("the teammate's file has %d bytes, want %d", len(got), len(theirs))
+			}
+		})
 	}
 }
