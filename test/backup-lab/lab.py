@@ -174,7 +174,7 @@ services:
         # default name of every install. Its object key is in its own settings.
         self.jfs2 = "redis://:%s@offsite-redis:6379/1" % self.redis2
         self.manager_exec("juicefs", "format", "--storage", "minio", "--bucket", "http://offsite-b2:9000/second",
-                          self.jfs2, "zpool", env={"ACCESS_KEY": "labroot", "SECRET_KEY": self.env["MINIO_ROOT_PASSWORD"]})
+                          "redis://offsite-redis:6379/1", "zpool", env={"META_PASSWORD": self.redis2, "ACCESS_KEY": "labroot", "SECRET_KEY": self.env["MINIO_ROOT_PASSWORD"]})
 
     def bucket(self, kind):
         user, pw = self.login[kind]

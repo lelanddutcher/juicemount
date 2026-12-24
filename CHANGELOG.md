@@ -571,6 +571,9 @@
 - A program that keeps a backup of its file (Blender does) no longer gets a
   "conflict" copy of the backup when it saves again before its last save was
   uploaded. The waiting save replaces exactly the older backup on the server.
+- `ln a b` on the volume says "Operation not supported", as on other volumes without
+  hard links. Before, it said "RPC struct is bad", and the volume told programs that
+  it has hard links.
 
 ### Server
 

@@ -416,6 +416,15 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Gates.** `pkg/jmlink/link_test.go`, `pkg/meta/jm_link_test.go` (a link that dies at the EXEC, once after Redis has it and once before) and `pkg/vfs/jm_link_test.go`, all run with `-race`; the case `cutduringsave` of `test/engine-direct-lab`.
 - **Version.** The patch has no build suffix of its own (`-jm38` is the first with it). The app works with an older juicefs mount; calls then wait as before.
 
+## Patch 0052
+
+`patches/0052-free-ratio-atomic.patch` makes the disk cache's `freeRatio` an atomic value (`pkg/chunk/jm_free_ratio.go`).
+- **The fault.** `checkLockFile` raises it to 20 % when the lock file of the cache is gone, 10 s after the start at the earliest, while `checkFreeSpace`, the eviction and the pins read it without a common lock. A test with `-race` that lived that long failed by chance.
+- **The same with `scanned`.** `uploadStaging` reads it with the lock now.
+- **What does not change.** The values, and when they change.
+- **Gates.** `pkg/chunk/jm_free_ratio_test.go` (`TestJMFreeRatio*`), run with `-race`.
+- **Version.** The build suffix does not move: a program cannot tell the two builds apart.
+
 ## Patch 0053
 
 `patches/0053-slow-link-is-no-error.patch` keeps an upload that makes progress from ending with an error. Upstream gives one object PUT `--put-timeout` and one flush of a file five minutes, both from their start. On a slow link that other transfers use too, a checkpoint of 16 MiB took longer. The flush then failed with EIO, and the app sent the whole file again.

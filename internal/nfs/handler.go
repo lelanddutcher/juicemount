@@ -100,7 +100,6 @@ type UnixChange interface {
 	Mknod(path string, mode uint32, major uint32, minor uint32) error
 	Mkfifo(path string, mode uint32) error
 	Socket(path string) error
-	Link(path string, link string) error
 }
 
 // CachingHandler represents the optional caching work that a user may wish to over-ride with
