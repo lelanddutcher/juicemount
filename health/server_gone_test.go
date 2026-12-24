@@ -1,6 +1,7 @@
 package health
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -68,6 +69,29 @@ func TestCallsEndOnlyWhenTheServerIsGone(t *testing.T) {
 	if liveness.InDoubt() {
 		t.Error("the server answers, and is still in doubt")
 	}
+}
+
+// A question may take far longer when the last answers were slow. The doubt does not
+// wait for that: the answer is late long before.
+func TestLateAnswerIsADoubt(t *testing.T) {
+	r, _, _ := goneMonitor(t)
+	r.adaptive, r.srtt, r.rttvar, r.maxDialTimeout = true, 10*time.Millisecond, time.Second, 4*time.Second
+	asked, ended := make(chan struct{}), make(chan bool, 1)
+	r.remoteProbe = func(ctx context.Context) (time.Duration, error) {
+		close(asked)
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	liveness.Reset()
+	go func() { ended <- r.probe() }()
+	<-asked
+	within(t, "doubt", 2*time.Second, liveness.InDoubt)
+	select {
+	case <-ended:
+		t.Error("the question had ended, so this shows nothing")
+	default:
+	}
+	<-ended
 }
 
 // A server that only pauses answers one of the questions, or another client of it.
