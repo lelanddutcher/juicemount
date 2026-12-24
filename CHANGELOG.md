@@ -195,13 +195,13 @@
   goes on at once. The app stops that upload, keeps every byte, and sends the
   whole file later. The more often a copy pauses, the longer the app waits before
   it takes it for complete. Others never see a file whose upload was stopped.
-- A busy volume no longer holds up the whole Mac. macOS keeps the bytes of every write
-  that the volume has not taken yet in memory that all programs share for their network
-  connections. The app let it keep up to 128 MB there, more than a Mac with 8 or 16 GB
-  has for that. Then disk images, the network and other programs waited in the kernel.
-  On a test Mac with 7 GB a copy of 500 MB ran at 5 MB/s or stopped, although nothing
-  was slow, and it took 25 s to attach a disk image. Now the app sends smaller writes on
-  a Mac with less memory, so that all of them together take at most half of that room.
+- A copy to the volume no longer takes all the memory that a Mac has for network
+  connections. macOS keeps the bytes of every write that the volume has not taken
+  yet in that memory, and all programs share it. The app let it keep up to 128 MB
+  there, more than a Mac with 8 or 16 GB has for that. On a test Mac with 7 GB a
+  copy of 500 MB ran at 5 MB/s or stopped, although nothing was slow. Now it runs
+  at 200 to 500 MB/s: the app sends smaller writes on a Mac with less memory, so
+  that all of them together take at most half of that room.
 - The upload of a large file over a slow link no longer begins again from its first
   byte. JuiceFS ended an upload with an error when 16 MB took longer than five
   minutes, also while the bytes were still moving. Bundled JuiceFS patch 0052,

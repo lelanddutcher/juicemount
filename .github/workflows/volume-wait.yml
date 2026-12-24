@@ -40,6 +40,15 @@ jobs:
             python3 test/volume-wait/run.py "$how" || status=1
           done
           exit $status
+      # The same with WRITEs of 1 MB, as before internal/serve/write_size.go: the network
+      # buffers of this small Mac are full then, and the lab has to notice it.
+      - name: With WRITEs that are too large
+        if: always()
+        run: |
+          export JM_WAIT_SERVER="$RUNNER_TEMP/volume-wait" JM_WAIT_STACKS="$RUNNER_TEMP/stacks" JM_WAIT_WSIZE=1048576
+          for how in none later; do
+            if python3 test/volume-wait/run.py "$how"; then echo "nothing noticed"; exit 1; fi
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

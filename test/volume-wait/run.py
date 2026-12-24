@@ -81,6 +81,11 @@ def buffers(when):
 
 subprocess.run(["hdiutil", "create", "-size", "4m", "-fs", "HFS+", "-volname", "waittest", image], check=True, stdout=subprocess.DEVNULL)
 log = open(os.path.join(STACKS or work, f"server-{NAME}.log"), "wb")
+os.mkdir(os.path.join(work, "image"))
+DISK = f"""set -e; d=$(hdiutil attach -nobrowse -mountpoint {work}/image {image} | head -1 | cut -d' ' -f1); hdiutil detach $d"""
+begin = time.time()  # the first image after the start of a Mac takes up to half a minute, with or without a volume
+subprocess.run(["/bin/bash", "-c", DISK], check=True, stdout=subprocess.DEVNULL, timeout=120)
+print(f"{NAME:11} a disk image before the volume is mounted: {time.time() - begin:.1f} s", flush=True)
 server = subprocess.Popen([SERVER, "-how", HOW, "-port", PORT], stdout=log, stderr=log)
 writer = None
 try:
@@ -109,8 +114,6 @@ try:
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(6)
     print(f"{NAME:11} the writer {'has ended' if writer.poll() is not None else 'still writes'}", flush=True)
-    disk = f"""set -e; d=$(hdiutil attach -nobrowse -mountpoint {work}/image {image} | head -1 | cut -d' ' -f1); hdiutil detach $d"""
-    os.mkdir(os.path.join(work, "image"))
     buffers("while the file waits")
     ask("16 MB over a network connection", NETWORK, LIMIT)
     ask("stat of the root", f"stat -f %i {mount}", LIMIT)
@@ -122,11 +125,11 @@ try:
     ask("write another file and fsync", f"dd if=/dev/zero of={mount}/third.bin bs=65536 count=4 conv=fsync", LIMIT, known=True)
     ask("mount list", "mount", LIMIT)
     ask("diskutil list", "diskutil list", COMMAND_LIMIT)
-    ask("attach and detach a disk image", disk, COMMAND_LIMIT)
+    ask("attach and detach a disk image", DISK, COMMAND_LIMIT)
     ask("lsof of one process", "lsof -p $$", COMMAND_LIMIT)
     ask("sync", "sync", COMMAND_LIMIT)
     ask("diskutil list after sync", "diskutil list", COMMAND_LIMIT)
-    ask("disk image after sync", disk, COMMAND_LIMIT)
+    ask("disk image after sync", DISK, COMMAND_LIMIT)
 finally:
     server.kill()
     subprocess.run(["sudo", "-n", "/sbin/umount", "-f", mount], timeout=60)

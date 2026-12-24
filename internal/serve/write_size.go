@@ -6,9 +6,9 @@ package serve
 // kernel's network buffers until the server has taken them. "Come again later" does not
 // count: the bytes stay. All programs of the Mac share these buffers, and a large WRITE
 // may use one third of them (the clusters of 16 KB). With 1 MB for each WRITE that third
-// was full on a Mac with little memory. Then every program that needed a network buffer
-// waited in the kernel. A plain copy of 500 MB ran at 5 MB/s there, and a disk image took
-// 25 s to attach (test/volume-wait, on macOS 26 with 7 GB).
+// was full on a Mac with little memory, and what needs one then waits in the kernel. A
+// plain copy of 500 MB ran at 5 MB/s there or stopped (test/volume-wait, on macOS 26 with
+// 7 GB).
 //
 // So all WRITEs together get at most half of that third.
 
