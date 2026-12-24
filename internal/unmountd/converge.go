@@ -21,6 +21,9 @@ import (
 //	call returns; poll snapshots; absent → RETIRED.
 //	success → VERIFY_ABSENT (re-snapshot, anomaly check) → RETIRED.
 //
+// "Proven dead" comes from the request, or for NFS from the helper itself: the
+// process that registered the mount has ended or is ending (serverGone).
+//
 // Why a proven-dead server goes straight to MNT_FORCE: an ordinary unmount
 // sets MNT_LUNMOUNT and then blocks in VFS_SYNC(MNT_WAIT) against the dead
 // server (vfs_syscalls.c:2737,2783). While that flag is set every later
