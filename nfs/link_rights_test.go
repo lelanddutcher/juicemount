@@ -51,12 +51,13 @@ func TestRightsNeverGoThroughALink(t *testing.T) {
 		if fi, err := jfs.Lstat(link); err != nil || fi.Mode() != os.ModeSymlink|0o755 {
 			t.Errorf("the link shows %v, %v", fi, err)
 		}
-		// The mirror is behind: the volume has the link, the list a file.
+		// The mirror is behind: the volume has the link, the list a file. The volume
+		// did not take the change, and the program hears that.
 		listAs := link + ".mov"
 		if err := os.Symlink(target, filepath.Join(root, listAs)); err != nil {
 			t.Fatal(err)
 		}
-		if err := change.Chmod(listAs, 0o777); err != nil {
+		if err := change.Chmod(listAs, 0o777); !errors.Is(err, errIsLink) {
 			t.Errorf("chmod of the unknown link to %s: %v", target, err)
 		}
 		if err := d.nsChmodNoFollow(d.nsRoute(), filepath.Join(root, listAs), 0o777); !errors.Is(err, errIsLink) {

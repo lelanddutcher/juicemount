@@ -614,10 +614,10 @@ func TestWritePathChmodNoFUSE(t *testing.T) {
 		t.Fatalf("setattr = %+v", r)
 	}
 	// The mirror calls the link a file: the volume knows better, and neither the
-	// link nor its target changes.
+	// link nor its target changes. That is not "done".
 	calls := len(f.cl.opLog())
-	if err := jc.Chmod("lf", 0o640); err != nil {
-		t.Fatal(err)
+	if err := jc.Chmod("lf", 0o640); !errors.Is(err, errIsLink) {
+		t.Fatalf("a chmod of a link: %v", err)
 	}
 	if got := f.cl.opLog(); len(got) != calls {
 		t.Fatalf("a chmod of a link changed the volume: %v", got[calls:])

@@ -6578,7 +6578,7 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			}
 			switch err := chmodErr; {
 			case err == nil, os.IsNotExist(err):
-			case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EROFS), errors.Is(err, syscall.ENOTSUP), errors.Is(err, errIsLink):
+			case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EROFS), errors.Is(err, syscall.ENOTSUP):
 				jmlog.Debug("Chmod: FUSE chmod failed (metadata mode remains authority)", "path", rel, "err", err)
 			case isInfraUnavailable(err):
 				return result, errFUSETimeout
