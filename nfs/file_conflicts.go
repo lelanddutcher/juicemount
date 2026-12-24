@@ -154,6 +154,18 @@ func (c *fileConflicts) brings(rowID int64) bool {
 	return slices.ContainsFunc(c.open, func(o *openConflict) bool { return o.RowID == rowID })
 }
 
+// follow says that the save id goes on under the number now (goesOnLocked). The
+// database has it already.
+func (c *fileConflicts) follow(id, now int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, o := range c.open {
+		if o.RowID == id {
+			o.RowID = now
+		}
+	}
+}
+
 // sent records how the save rowID left the copy that it brought.
 func (c *fileConflicts) sent(rowID int64, ino uint64, mtimeNs, length int64) {
 	c.mu.Lock()

@@ -419,6 +419,30 @@ func TestATeammatesChangeOfTheFirstPart(t *testing.T) {
 	}
 }
 
+// renameWithoutAnAnswer cuts the link after the next upload has given name to its file:
+// the server has done it, and the answer is lost.
+func (a *offlineApp) renameWithoutAnAnswer(name string) (lost chan struct{}) {
+	lost = make(chan struct{})
+	fresh, replace := drainRenameNoReplace, drainRenameReplace
+	a.t.Cleanup(func() { drainRenameNoReplace, drainRenameReplace = fresh, replace })
+	var once sync.Once
+	lose := func(rename func(string, string) error) func(string, string) error {
+		return func(from, to string) error {
+			err := rename(from, to)
+			if filepath.Base(to) == name {
+				once.Do(func() {
+					a.offline()
+					err = syscall.EIO
+					close(lost)
+				})
+			}
+			return err
+		}
+	}
+	drainRenameNoReplace, drainRenameReplace = lose(fresh), lose(replace)
+	return lost
+}
+
 // The rename that gives the upload its name lands, and its answer is lost with the link.
 // The program goes on, offline. Its file is then this save's own older version, and no
 // teammate's.
@@ -432,24 +456,7 @@ func TestAWriteAfterARenameWithoutAnAnswer(t *testing.T) {
 			if over {
 				a.onServer("/"+name, old)
 			}
-			lost := make(chan struct{})
-			fresh, replace := drainRenameNoReplace, drainRenameReplace
-			t.Cleanup(func() { drainRenameNoReplace, drainRenameReplace = fresh, replace })
-			var once sync.Once
-			lose := func(rename func(string, string) error) func(string, string) error {
-				return func(from, to string) error {
-					err := rename(from, to)
-					if filepath.Base(to) == name {
-						once.Do(func() {
-							a.offline()
-							err = syscall.EIO
-							close(lost)
-						})
-					}
-					return err
-				}
-			}
-			drainRenameNoReplace, drainRenameReplace = lose(fresh), lose(replace)
+			lost := a.renameWithoutAnAnswer(name)
 			if over {
 				a.saveOver(name, first)
 			} else {
@@ -468,6 +475,89 @@ func TestAWriteAfterARenameWithoutAnAnswer(t *testing.T) {
 			a.noneKept()
 		})
 	}
+}
+
+// The same, and the upload has begun again when the WRITE comes. The file at the name is
+// this save's own older version: the whole save replaces it, and is no conflict.
+func TestAWriteStopsTheUploadAfterARenameWithoutAnAnswer(t *testing.T) {
+	const name = "clip.mov"
+	first, rest, old := patternedPayload(3<<20, 1), patternedPayload(300<<10, 2), patternedPayload(2<<20, 3)
+	noUploadSteps(t)
+	a := startSentApp(t, startOfflineApp)
+	a.onServer("/"+name, old)
+	lost := a.renameWithoutAnAnswer(name)
+	a.saveOver(name, first)
+	_, fh := a.c.lookup("/" + name)
+	a.spool.sweepOnce(0)
+	a.drainer.wakeNonBlocking()
+	<-lost
+	c := a.dial()
+	var ok bool
+	_, wrote := a.atStep(name, "begin", func() { _, _, ok = c.writeAt(fh, len(first), rest) })
+	a.online()
+	a.untilStep(wrote)
+	if !ok {
+		t.Errorf("the WRITEs failed\n%s", strings.Join(c.log, "\n"))
+	}
+	a.ends(map[string][]byte{name: append(slices.Clone(first), rest...)})
+	a.noneKept()
+}
+
+// A copy that became a conflict copy goes on during that upload. The next save of the
+// program, which has not read the other version, takes the place of the copy: there is
+// one, not two.
+func TestASaveAfterAConflictCopyWasTakenBack(t *testing.T) {
+	const name = "clip.mov"
+	first, rest := patternedPayload(3<<20, 1), patternedPayload(400<<10, 2)
+	theirs, again := patternedPayload(1<<20, 7), patternedPayload(2<<20, 9)
+	noUploadSteps(t)
+	a := startOfflineApp(t)
+	var fh []byte
+	a.quick("the first part", func() bool {
+		ok := a.c.save("/"+name, first)
+		_, fh = a.c.lookup("/" + name)
+		return ok && fh != nil
+	})
+	a.atStep(name, "no such step", func() {}) // sets the hooks
+	c := a.dial()
+	var teammate, goesOn sync.Once
+	var ok bool
+	wrote := make(chan struct{})
+	at := func(step string, row *metadata.SpoolRow) {
+		if step == "sent" && row.NFSPath == name {
+			teammate.Do(func() { a.teammate(name, theirs) })
+		}
+		if step == "begin" && strings.Contains(row.NFSPath, " (conflict ") {
+			goesOn.Do(func() {
+				defer close(wrote)
+				_, _, ok = c.writeAt(fh, len(first), rest)
+			})
+		}
+	}
+	stepNow.Store(&at)
+	a.untilStep(wrote)
+	if !ok {
+		t.Errorf("the WRITEs failed\n%s", strings.Join(c.log, "\n"))
+	}
+	a.beside(name, theirs, append(slices.Clone(first), rest...))
+	if !a.c.save("/"+name, again) {
+		t.Fatalf("the next save failed\n%s", strings.Join(a.c.log, "\n"))
+	}
+	a.beside(name, theirs, again)
+}
+
+// untilStep sends until the work that waits for a step of an upload is done.
+func (a *offlineApp) untilStep(done chan struct{}) {
+	a.t.Helper()
+	untilTrue(a.t, "the upload comes to the step", func() bool {
+		a.send()
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	})
 }
 
 // Each wrong guess makes the next one wait longer, and a WRITE takes the word of the
