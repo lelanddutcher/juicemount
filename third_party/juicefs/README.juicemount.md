@@ -334,3 +334,12 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **WebDAV.** `pkg/object/jm_webdav.go` replaces the login of the WebDAV library with plain HTTP Basic sent on every request: the library escaped the login twice and kept a copy of each body in memory for a possible second attempt. `pkg/object/jm_sized.go` gives `Put` the size, so that a file streams with a `Content-Length` and is not read into memory first. An upload has no limit on its total time; it ends after 30 minutes without progress (`jmPutStall`). Only the answers 200, 201 and 204 count as stored; a redirect does not. HTTP Digest is no longer offered for WebDAV.
 - **Gates.** `cmd/jm_sync_login_test.go` (`TestJMSyncLogin`) and `pkg/object/jm_webdav_test.go` (`TestJMWebDAV*`), run with `-race`; `test/backup-lab` against real servers.
 - **Version.** The build suffix moved to `-jm29`. The Manager needs it for SFTP and WebDAV destinations with a password, and still requires only `-jm3` for everything else.
+
+## Patch 0052
+
+`patches/0052-free-ratio-atomic.patch` makes the disk cache's `freeRatio` an atomic value (`pkg/chunk/jm_free_ratio.go`).
+- **The fault.** `checkLockFile` raises it to 20 % when the lock file of the cache is gone, 10 s after the start at the earliest, while `checkFreeSpace`, the eviction and the pins read it without a common lock. A test with `-race` that lived that long failed by chance.
+- **The same with `scanned`.** `uploadStaging` reads it with the lock now.
+- **What does not change.** The values, and when they change.
+- **Gates.** `pkg/chunk/jm_free_ratio_test.go` (`TestJMFreeRatio*`), run with `-race`.
+- **Version.** The build suffix does not move: a program cannot tell the two builds apart.
