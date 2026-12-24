@@ -345,3 +345,14 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Also.** A message owns its bytes while it runs (they were reused by the next write), and `Flush` reads the handle's context under its lock. `pkg/vfs/vfs_test.go` wrote the second part of a message at offset 0, which no kernel does; it now uses the real offsets.
 - **Gates.** `pkg/vfs/jm_control_exchange_test.go` (`TestJMControlExchange*`), run with `-race`; `test/control-answers` against a real mount.
 - **Version.** The build suffix moved to `-jm30`. The app works with an older juicefs, at the cost of one more message per exchange. The Manager still requires only `-jm3` or later, `-jm29` for SFTP and WebDAV destinations with a password.
+
+## Patch 0045
+
+`patches/0045-former-name-of-a-hidden-file.patch` keeps the name of a file that a program hides, for the version history (`docs/HISTORY.md`).
+- **Why.** When a program replaces or deletes a file that is still open, an NFS client (macOS, Linux) renames the old one to `.nfs.<number>` and deletes that some seconds later. The server then sees only the deletion of `.nfs.<number>`, and nobody can say which file it was.
+- **What.** `doRename` calls `jmNoteFormerName` (`pkg/meta/redis_jm_former_name.go`) while it builds its transaction. A rename to a hidden name in the same folder adds one `HSET` of the attribute `user.juicemount.former-name` with `<number of the folder>/<name>` (`internal/historypath`). A rename from a hidden name to a normal one adds one `HDEL`: a stale name could later name the wrong file. All other renames are unchanged.
+- **Why here and not in the NFS server.** The transaction has read the number of the file, its links and its folder already, and has the name in the bytes of the volume. So the attribute costs no round trip and has no time limit to run into, the file never has the hidden name without it, and both engine levels (`fuse`, `direct`) use the same code.
+- **Not written** for a file with several names (the attribute belongs to the file, not to the name), a folder, a name that starts with `.` (hidden files, `._` files, stages of uploads), a rename into another folder, and an exchange.
+- **Refused.** When the server refuses the transaction (`EXECABORT`, `JMDENY`: nothing of it was done), the rename runs again without the attribute. The log counts these at the 1st, 2nd, 4th, 8th time and so on.
+- **Gates.** `pkg/meta/redis_jm_former_name_test.go` (`TestJMFormerName*`), `internal/voltrash` (`TestJuiceFSWritesTheFormerName`), `test/history-lab` (part `names`).
+- **Version.** The build suffix moved to `-jm31`. The Manager requires no newer one than before.

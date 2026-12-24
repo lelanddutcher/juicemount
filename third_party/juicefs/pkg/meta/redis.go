@@ -1809,6 +1809,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 	var dtyp uint8
 	var tattr Attr
 	var newSpace, newInode int64
+	var noNote bool // JuiceMount (patch 0045)
 	keys := []string{m.inodeKey(parentSrc), m.entryKey(parentSrc), m.inodeKey(parentDst), m.entryKey(parentDst)}
 	if isTrash(parentSrc) {
 		// lock the parentDst
@@ -2101,6 +2102,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			*tAttr = tattr
 		}
 
+		noted := false
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			if exchange { // dbuf, tattr are valid
 				pipe.Set(ctx, m.inodeKey(dino), m.marshal(&tattr), 0)
@@ -2172,8 +2174,15 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			if dupdate {
 				pipe.Set(ctx, m.inodeKey(parentDst), m.marshal(&dattr), 0)
 			}
+			if !exchange && !noNote { // JuiceMount (patch 0045)
+				noted = jmNoteFormerName(ctx, pipe, m.xattrKey(ino), parentSrc, nameSrc, parentDst, nameDst, &iattr)
+			}
 			return nil
 		})
+		if noted && jmNoteRefused(err) {
+			noNote = true
+			return redis.TxFailedErr // once more, without it
+		}
 		return err
 	}, keys...)
 	if err == nil && !exchange && trash == 0 {

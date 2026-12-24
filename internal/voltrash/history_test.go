@@ -1566,19 +1566,16 @@ func (w *vol) textEdit(p string, n uint32, i int) meta.Ino {
 	return ino
 }
 
-func (w *vol) preview(p string, n uint32, i int, attr bool) meta.Ino {
+func (w *vol) preview(p string, n uint32, i int) meta.Ino {
 	w.t.Helper()
 	ino := w.file(path.Dir(p)+"/new.tmp", n)
-	if old, _, ok := w.at(p); ok {
+	if _, _, ok := w.at(p); ok {
 		was, hidden := path.Base(p), fmt.Sprintf("%s/.nfs.%08X", path.Dir(p), 0x2003AF00+i)
 		if i == 1 { // the first save goes over two names
 			was += ".sb-1a2b3c4d-xY9zQ1"
 			w.mv(p, path.Dir(p)+"/"+was)
 		}
-		if attr {
-			w.ok(w.m.SetXattr(w.ctx, old, historypath.FormerNameAttr, historypath.FormerName(uint64(w.dir(path.Dir(p))), was), 0), "xattr")
-		}
-		w.mv(path.Dir(p)+"/"+was, hidden)
+		w.mv(path.Dir(p)+"/"+was, hidden) // JuiceFS writes the name down
 		defer w.rm(hidden)
 	}
 	w.mv(path.Dir(p)+"/new.tmp", p)
@@ -1589,7 +1586,7 @@ func TestProgramsThatMoveTheOldFileAway(t *testing.T) {
 	const n = 20
 	for name, save := range map[string]func(w *vol, i int) meta.Ino{
 		"note.txt": func(w *vol, i int) meta.Ino { return w.textEdit("/data/film/note.txt", uint32(100+i), i) },
-		"shot.psd": func(w *vol, i int) meta.Ino { return w.preview("/data/film/shot.psd", uint32(100+i), i, true) },
+		"shot.psd": func(w *vol, i int) meta.Ino { return w.preview("/data/film/shot.psd", uint32(100+i), i) },
 	} {
 		w := newVol(t)
 		film := w.dir("/data/film")
@@ -1640,6 +1637,46 @@ func TestProgramsThatMoveTheOldFileAway(t *testing.T) {
 		if r := w.keep(); r.Moved != 0 || r.Waiting != 1 {
 			t.Errorf("%s: %+v", name, r)
 		}
+	}
+}
+
+// JuiceFS (patch 0045) writes what this package reads: the same attribute, the
+// same value, for the same names.
+func TestJuiceFSWritesTheFormerName(t *testing.T) {
+	if meta.JMFormerNameAttr != historypath.FormerNameAttr {
+		t.Fatal(meta.JMFormerNameAttr)
+	}
+	w := newVol(t)
+	film := w.dir("/data/film")
+	for i, hidden := range []string{".nfs.20051234", ".nfs00000000000a1b2c00000001", ".nfsAbC.", ".nfs", ".nfs.g", "nfs.1", ".nfs.1 ", "x.nfs.1"} {
+		name := fmt.Sprintf("Caf\u00e9 %d.prproj", i)
+		ino := w.file("/data/film/"+name, uint32(1+i))
+		w.mv("/data/film/"+name, "/data/film/"+hidden)
+		var val []byte
+		st := w.m.GetXattr(w.ctx, ino, historypath.FormerNameAttr, &val)
+		if !hiddenRe.MatchString(hidden) {
+			if st != meta.ENOATTR {
+				t.Errorf("%s: %q %v", hidden, val, st)
+			}
+			continue
+		}
+		if folder, was, ok := historypath.ParseFormerName(val); st != 0 || !ok || folder != uint64(film) || was != name {
+			t.Errorf("%s: %q %v", hidden, val, st)
+		}
+		w.rm("/data/film/" + hidden)
+	}
+	if r := w.keep(); r.Waiting != 3 || r.Skipped[SkipHidden] != 0 {
+		t.Errorf("%+v", r)
+	}
+	// It has a normal name again: the next history is that of the new name.
+	w.file("/data/film/A.prproj", 100)
+	w.mv("/data/film/A.prproj", "/data/film/.nfs.00000001")
+	w.mv("/data/film/.nfs.00000001", "/data/film/B.prproj")
+	w.mv("/data/film/B.prproj", "/data/film/.nfs.00000002")
+	w.file("/data/film/B.prproj", 200)
+	w.rm("/data/film/.nfs.00000002")
+	if w.keep(); len(w.versions(film, "A.prproj")) != 0 || len(w.versions(film, "B.prproj")) != 1 {
+		t.Error("the version is not in the list of the name that the file had last")
 	}
 }
 
