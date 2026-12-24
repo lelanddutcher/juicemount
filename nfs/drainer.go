@@ -58,6 +58,8 @@ type Drainer struct {
 
 	// namesLooked is when this Mac last looked for lost names, in nanoseconds (aside_names.go).
 	namesLooked atomic.Int64
+	// movesTold is when the log last said which names wait (dispatch loop only).
+	movesTold time.Time
 
 	sem chan struct{}
 

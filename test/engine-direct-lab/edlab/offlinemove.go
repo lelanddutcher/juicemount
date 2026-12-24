@@ -158,7 +158,7 @@ func caseOfflineMove(l *lab, r *result) {
 	peerSaves, peerLost := 0, []string{}
 	for turn := 1; turn <= rounds; turn++ {
 		if l.peer {
-			must(peerWrite(turn, "ask", peerAsk{Dir: l.dir, Most: 3}), "ask the peer")
+			must(peerWrite(turn, "ask", peerAsk{Dir: l.dir, Most: 4, Also: []string{"scene.blend", "letter.rtf"}}), "ask the peer")
 		}
 		for name := range want { // this Mac has the bytes of the server's files
 			_, _ = readUncached(filepath.Join(dir, name))
