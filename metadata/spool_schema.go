@@ -405,6 +405,9 @@ END;
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_spool_birth_file ON spool_bindings(birth_file) WHERE birth_file<>''`); err != nil {
 		return fmt.Errorf("init spool schema (birth file index): %w", err)
 	}
+	if _, err := db.Exec(sentFilesSchema); err != nil {
+		return fmt.Errorf("init spool schema (sent files): %w", err)
+	}
 	if _, err := db.Exec(pendingSymlinkSchema); err != nil {
 		return fmt.Errorf("init pending-symlink schema: %w", err)
 	}

@@ -14,7 +14,7 @@ change is `T` seconds old. The change counts from the moment that the server has
 
 | Setting | Values |
 |---|---|
-| `FL_SAVES` | `rename`: a new file is renamed over the old one, as most programs save. `direct`: the file itself is written while online. `offline`: the file itself is written while offline, and uploaded later. `again`, `again-big`: a second save after an upload whose last step was refused; 4 KiB, and more than 1 MiB |
+| `FL_SAVES` | `rename`: a new file is renamed over the old one, as most programs save. `twice`: the same two times, with the teammate's change between them, before any upload (`T` below 4 s). `direct`: the file itself is written while online. `offline`: the file itself is written while offline, and uploaded later. `again`, `again-big`: a second save after an upload whose last step was refused; 4 KiB, and more than 1 MiB |
 | `FL_CHANGES` | `inplace`: into the file. `rename`: a new file over it. `samedate`: into the file, with the same length, and the old date set back |
 | `FL_WHO` | `plain`: a `juicefs mount`. `mac`: a second server like this one, over NFS. `webdav`: the server's WebDAV |
 | `FL_FEED` | `off`: this client gets no news of any change, as when its connection for the news is broken |

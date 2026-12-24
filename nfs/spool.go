@@ -122,6 +122,7 @@ type SpoolStore struct {
 	blockedReads sync.Map // spool files whose read has not returned
 	// Folders created by MKDIR and not yet on the volume (spooled_mkdir.go).
 	dirs          pendingDirSet
+	sent          sentFiles          // what begun uploads left on the server (sent_files.go)
 	shutdownFault func(string) error // test-only, installed before shutdown
 	// baseProbe returns the H-8B base identity of the backend file a new
 	// spool row replaces, and the lease epoch it is accepted under. Installed
@@ -2390,6 +2391,12 @@ func (s *SpoolStore) cancelForDelete(nfsPath string) (bool, error) {
 // e.mu → index.mu — same direction as OpenWrite, no cycles. Renames are rare
 // relative to the per-RPC write path, so the full-barrier cost is acceptable.
 func (s *SpoolStore) MigrateForRename(oldPath, newPath string) (int, bool, error) {
+	return s.migrateForRename(oldPath, newPath, nil)
+}
+
+// migrateForRename is MigrateForRename over a file that this Mac knows (known; nil:
+// none). It counts when the server does not say what the file is.
+func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile) (int, bool, error) {
 	// H-8B: re-derive each moved row's base for its new name. Probe BEFORE
 	// taking every shard: the probe may make one bounded backend lookup. Only
 	// a pending FILE at oldPath uses the destination's base, so a rename with
@@ -2404,9 +2411,17 @@ func (s *SpoolStore) MigrateForRename(oldPath, newPath string) (int, bool, error
 	}
 	if pending {
 		destBase, destEpoch = s.probeBase(newPath)
+		if known != nil && (known.waits || destBase.Kind == metadata.SpoolBaseWeak) {
+			destBase, destEpoch = known.over(destBase, destEpoch)
+		}
 	}
 	resolve := func(newRowPath string, old metadata.SpoolBase, oldEpoch uint64) (metadata.SpoolBase, uint64) {
 		exact := newRowPath == newPath
+		if exact && known != nil && known.offline && old.Kind == metadata.SpoolBaseClaimed {
+			// Its upload began and the link is gone. The claim is of a file under the
+			// old name; it says nothing about the one that has the new name.
+			old = metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}
+		}
 		base := renamedSpoolBase(exact, old, destBase)
 		// Epoch counters belong to projects, not to this Mac. Compare each
 		// row's paths: a project-root rename itself is outside projectOf's
@@ -2518,6 +2533,9 @@ func renamedSpoolBase(exact bool, old, dest metadata.SpoolBase) metadata.SpoolBa
 		return metadata.SpoolBase{Kind: metadata.SpoolBaseMoved, Ino: old.Ino, MtimeNs: old.MtimeNs, Len: old.Len}
 	case metadata.SpoolBaseAbsent:
 		if exact {
+			if dest.Kind == metadata.SpoolBaseReplace || dest.Kind == metadata.SpoolBaseAbsent {
+				return dest // the file that a waiting save there replaces; or a free name, as before
+			}
 			if dest.Kind == metadata.SpoolBasePresent {
 				return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: dest.Ino, MtimeNs: dest.MtimeNs, CtimeNs: dest.CtimeNs, Len: dest.Len}
 			}

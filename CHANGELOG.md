@@ -4,6 +4,36 @@
 
 ### App
 
+- Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
+  to `X`. Offline, that save blocked the app until the link was back, or ended
+  with an I/O error or "Operation not permitted", because the app asked the
+  server to delete or rename files that were only on this Mac. Now such a save
+  ends at once, also with Finder tags, over a file that another app has open,
+  and several times in a row. When the link is back the server gets the last
+  save. If a teammate changed the file meanwhile, that change stays and the save
+  becomes a conflict copy beside it.
+  A program that still has the replaced file open and writes to it gets an
+  error at once; before, it hung until the server was back.
+- When the link dies during an upload and the user saves again or renames the
+  file before it is back, the server ends with the last save under its last
+  name. Before, the server could keep an old or half-sent file, and the user's
+  own save became a conflict copy. If a teammate wrote into that file meanwhile,
+  the teammate's version stays, also when it is empty or begins like the user's
+  save. An upload that a newer save replaced now stops, so the newer one does not
+  wait for all of it.
+- Renaming a file within seconds after an app saved it no longer leaves the old
+  version under the old name on the server.
+- Two quick saves no longer replace a change that a teammate made between them.
+  The second save now becomes a conflict copy, as a single save already did.
+- Offline, deleting or renaming a file that is on the server answers at once
+  with "Device not configured" and changes nothing. It waited for a minute or
+  more before. Deleting a file that an app still has open shows no error, and
+  the file stays: macOS does not tell the server that it means a delete.
+- Offline, `cp` over a file that is on the server no longer hangs. macOS first
+  reads the Finder data of that file (`._X`), and the app waited for the server
+  although it had the data in memory. A file that is not on this Mac now says
+  "Device not configured" at once, where some reads said "try later" until the
+  link was back.
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole
