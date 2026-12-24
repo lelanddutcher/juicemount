@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -158,23 +157,34 @@ func caseInside(l *lab, r *result) {
 	r.check("every change in the middle", wrong == 0 && got == sum(table), "%d failed; the server has %d bytes, equal: %v; %s", wrong, n, got == sum(table), errText(err))
 	r.check("another open file sees it at once", stale == 0, "%d of %d reads were old", stale, rounds)
 
-	// The kernel asks for whole pages, so for more than a small file has.
-	small := append(content(11, 9000), content(12, 700)...)
+	// The kernel asks for whole pages, so for more than a small file has. After some
+	// changes the reads come from the engine, not from the blocks on this disk.
+	small := content(11, 9000)
+	for i := range 6 {
+		piece := content(uint64(20+i), 700)
+		copy(small[i*900:], piece)
+		if err := l.rec.do("change a small file", func() error {
+			f, err := os.OpenFile(at(vol, "small.bin"), os.O_WRONLY, 0)
+			if err != nil {
+				return err
+			}
+			_, err = f.WriteAt(piece, int64(i*900))
+			return errors.Join(err, f.Close())
+		}); err != nil {
+			break
+		}
+	}
 	readBack := make(chan string, 1)
 	go func() {
-		if err := appendLine(at(vol, "small.bin"), string(content(12, 700))); err != nil {
-			readBack <- err.Error()
-			return
-		}
-		b, err := exec.Command("dd", "if="+at(vol, "small.bin"), "bs=32k", "iflag=direct", "status=none").Output()
+		b, err := os.ReadFile(at(vol, "small.bin"))
 		readBack <- fmt.Sprintf("%d bytes, equal: %v; %s", len(b), bytes.Equal(b, small), errText(err))
 	}()
-	answer := "no answer in 20 s"
+	answer := "no answer in 4 s"
 	select {
 	case answer = <-readBack:
-	case <-time.After(20 * time.Second):
+	case <-time.After(4 * time.Second):
 	}
-	r.check("a small file grows and is read", answer == "9700 bytes, equal: true; ok", "%s", answer)
+	r.check("a small file is changed and read", answer == "9000 bytes, equal: true; ok", "%s", answer)
 
 	want := content(9, 300_000)
 	step := func(what string, f func() error) {
