@@ -143,12 +143,14 @@ def saves(lab):
     sent = done["saved"]
     if done["refused"]:
         print("      JuiceMount answered %d renames with an error, and they were repeated: %s" % (len(done["refused"]), done["refused"][:3]))
-    lab.ask("app", "inplace", "/vol" + FILM, "/jfs" + FILM, "Inplace.prproj", 3)
+    inplace = lab.ask("app", "inplace", "/vol" + FILM, "/jfs" + FILM, "Inplace.prproj", 3)
     lab.want = {n: h[:SAVES] for n, h in sent.items()}
+    # JuiceMount gives the name a new file, so these saves leave versions too.
+    lab.want["Inplace.prproj"] = inplace[:-1]
     before, objects = lab.ask("mac1", "state", "/jfs/data"), settled(lab)
     r = lab.run_pass()
-    n = FILES * SAVES
-    row("%d saves by rename through JuiceMount's upload" % n, "%d versions kept" % n, r["usage"]["versions"] == n and r["status"] == "on" and not r["report"].get("failed"), r["usage"])
+    n = FILES * SAVES + len(inplace) - 1
+    row("%d saves by rename and %d in place through JuiceMount's upload" % (FILES * SAVES, len(inplace)), "%d versions kept" % n, r["usage"]["versions"] == n and r["status"] == "on" and not r["report"].get("failed"), r["usage"])
     lost, wrong, new = trash.differ(before, lab.ask("mac1", "state", "/jfs/data"))
     row("the live files after the pass", "0 changed", not (lost or wrong or new), "%d of %d" % (len(lost + wrong + new), len(before)))
     copies(lab, lab.want, "restore each of them")
@@ -157,7 +159,7 @@ def saves(lab):
     lost, wrong, new = trash.differ(before, lab.ask("mac1", "state", "/jfs/data"))
     row("the live files after the restores", "0 changed", not (lost or wrong or new), "%d of %d" % (len(lost + wrong + new), len(before)))
     f = next(f for f in lab.get("/api/history/list?folder=" + lab.folder(FILM))["files"] if f["name"] == "Inplace.prproj")
-    row("a file that is saved in place", "shown without versions", f["live"] and f["versions"] == 0, f)
+    row("a file that a program empties and writes again", "%d versions" % (len(inplace) - 1), f["live"] and f["versions"] == len(inplace) - 1, f)
     out = lab.ex("mac1", "setpriv --reuid 501 --regid 20 --clear-groups sh -c 'ls /jfs/.juicemount/history || rm -rf /jfs/.juicemount/history/*'", check=False)
     row("a user of a Mac looks into the history folder", "refused", b"Permission denied" in out.stderr, out.stderr.decode().strip()[-90:])
 
