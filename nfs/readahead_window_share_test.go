@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"fmt"
 	"context"
 	"os"
 	"sync"
@@ -228,11 +229,17 @@ func TestSlowWindowRoundsAreBounded(t *testing.T) {
 		captures.Add(1)
 		return nil
 	}
+	// A round can start while the last blocks of the one before are still on their
+	// way, so nobody can say to which round a read belongs. But no more blocks than
+	// the rounds so far may have can be read.
 	var mu sync.Mutex
-	perRound := map[int32]int{}
+	reads, tooMany := 0, ""
 	rm.prefetchReadAt = func(fd *os.File, buf []byte, off int64) (int, error) {
 		mu.Lock()
-		perRound[captures.Load()]++
+		reads++
+		if rounds := int(captures.Load()); reads > 6*rounds && tooMany == "" {
+			tooMany = fmt.Sprintf("%d blocks in %d rounds, want at most Blocks (6) in each", reads, rounds)
+		}
 		mu.Unlock()
 		time.Sleep(10 * time.Millisecond)
 		return len(buf), nil
@@ -250,10 +257,8 @@ func TestSlowWindowRoundsAreBounded(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	for round, n := range perRound {
-		if n > 6 {
-			t.Fatalf("round %d fetched %d blocks, want at most Blocks (6)", round, n)
-		}
+	if tooMany != "" {
+		t.Fatal(tooMany)
 	}
 	if held := defaultReadQoS.prefetchHeld.Load(); held != 0 {
 		t.Fatalf("%d bulk tokens still held after the stream", held)
