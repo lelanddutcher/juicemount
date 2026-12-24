@@ -123,7 +123,7 @@ client() { # client ARM ADDRESS
   if [ -n "${POWER_DIR:-}" ]; then volumes+=(-v "$POWER_DIR/mnt:/var/ed" -v "$POWER_DIR/out:/var/ed-power"); fi
   docker rm -f -v "$name" >/dev/null 2>&1 || true
   docker run -d --init --name "$name" --hostname "mac-$arm" --network "${P}_remote" --ip "$ip" \
-    --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add SYS_PTRACE --device /dev/fuse --security-opt apparmor:unconfined \
+    --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add SYS_PTRACE --cap-add SYS_RESOURCE --device /dev/fuse --security-opt apparmor:unconfined \
     "${volumes[@]}" \
     -e ED_PROXY="$JMLAB_PROXY_IP" -e ED_SILO="$JMLAB_SILO_IP" -e ED_NAS_SUBNET="$JMLAB_NAS_SUBNET" -e ED_PRINCIPAL="lab-$arm" \
     --entrypoint sleep "$(client_image)" infinity >/dev/null

@@ -2921,7 +2921,15 @@ func (h *JuiceMountHandler) fromHandle(handle []byte, kind metadata.WaitKind) (b
 		return nil, nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
 	}
 
+	at := e.Path
 	if e, err = h.followFile(inode, e, kind); err != nil {
+		var status *nfslib.NFSStatusError
+		if errors.As(err, &status) && status.NFSStatus == nfslib.NFSStatusStale {
+			// Rare and final for the program that holds the handle: say which
+			// file, so that a run that sees it can be explained.
+			jmlog.Warn("FromHandle STALE: the handle's file is not the one at its name, and the volume does not have it",
+				"inode", fmt.Sprintf("%x", inode), "file", fmt.Sprintf("%x", h.fileOf(inode)), "path", at, "error", err.Error())
+		}
 		return nil, nil, err
 	}
 	parts := splitPath(e.Path)

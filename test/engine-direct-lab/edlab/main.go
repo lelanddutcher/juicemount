@@ -110,6 +110,8 @@ func main() {
 		}
 	case "hold":
 		hold(os.Args[2:])
+	case "noio":
+		noIO(os.Args[2:])
 	case "case":
 		os.Exit(runCase(os.Args[2:]))
 	case "summary":

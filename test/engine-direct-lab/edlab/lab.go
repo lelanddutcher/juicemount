@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -139,7 +140,9 @@ func (l *lab) run(bin string, args, env []string) {
 	log, err := os.OpenFile(state+"/server.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	must(err, "server log")
 	defer log.Close()
-	cmd := exec.Command(bin, args...)
+	self, err := os.Executable()
+	must(err, "the lab's own program")
+	cmd := exec.Command(self, append([]string{"noio", bin}, args...)...)
 	cmd.Env = append(append([]string{"HOME=" + state, "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}, env...), l.env...)
 	cmd.Stdout, cmd.Stderr, cmd.Dir = log, log, state
 	if l.starter != nil {
@@ -806,4 +809,28 @@ func (l *lab) visible(rel string, size int64) {
 		}
 	}
 	fail("%s never showed through the server", rel)
+}
+
+// noIO becomes the program of args, marked as one that the kernel's own file
+// systems wait for (PR_SET_IO_FLUSHER). The lab's NFS client is the kernel of
+// the machine, and the server is a process on it. When the machine is short of
+// memory, a process that asks for memory is made to wait until blocks of the
+// volume are safe on the server. When that process is the server, it waits for
+// itself, for ever, and with it every other process of the machine that asks
+// for memory (seen on 2026-12-24 in a speed run of the build before this
+// work: the whole machine stood still until the server was killed). With the
+// mark the server's requests for memory never wait for the volume. Threads and
+// child processes inherit it. A Mac has another NFS client; this is the lab's.
+func noIO(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: edlab noio PROGRAM [ARG...]")
+		os.Exit(2)
+	}
+	runtime.LockOSThread()
+	if err := unix.Prctl(unix.PR_SET_IO_FLUSHER, 1, 0, 0, 0); err != nil {
+		fmt.Fprintln(os.Stderr, "edlab noio: the server runs without the mark:", err)
+	}
+	err := syscall.Exec(args[0], args, os.Environ())
+	fmt.Fprintln(os.Stderr, "edlab noio:", err)
+	os.Exit(1)
 }

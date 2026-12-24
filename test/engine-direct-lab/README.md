@@ -68,6 +68,12 @@ programs that they replace.
 
 The volume keeps deleted files in the trash for one day, as a real server does.
 
+`edlab` starts the server through `edlab noio`, which marks it as a process that the kernel's file systems wait for
+(`PR_SET_IO_FLUSHER`; the client containers have `SYS_RESOURCE` for it). The NFS client here is the kernel of the
+machine that also runs the server. Without the mark, a server that asks for memory on a machine short of it can be
+made to wait for blocks of its own volume, which only it can make safe. Then it stands still, and so does every other
+process of the machine that asks for memory. If `ps` hangs during a run, kill the lab's `jm5` first.
+
 ## The cases
 
 | Case | What happens | Passes when |
