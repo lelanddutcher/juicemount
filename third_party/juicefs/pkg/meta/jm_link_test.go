@@ -187,6 +187,11 @@ func TestJMCallEndsWhenTheServerIsGone(t *testing.T) {
 			if st := m.doLookup(Background(), RootInode, "save", new(Ino), new(Attr)); st != syscall.EIO {
 				t.Errorf("a new call: %v", st)
 			}
+			// It holds a lock that every new file needs, so it may not wait either.
+			var id uint64
+			if st := m.NewSlice(Background(), &id); st != syscall.EIO || time.Since(said) > 2*time.Second {
+				t.Errorf("the number of a new slice after %v: %v", time.Since(said), st)
+			}
 			d.back()
 			sayGone(false)
 			for range 5 {
@@ -194,6 +199,9 @@ func TestJMCallEndsWhenTheServerIsGone(t *testing.T) {
 					t.Fatalf("after the link is back: save %v, save.tmp %v", m.has(t, "save"), m.has(t, "save.tmp"))
 				}
 				time.Sleep(100 * time.Millisecond)
+			}
+			if st := m.NewSlice(Background(), &id); st != 0 {
+				t.Errorf("the number of a new slice when the link is back: %v", st)
 			}
 		})
 	}

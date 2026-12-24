@@ -426,11 +426,7 @@ func (m *redisMeta) incrCounter(name string, value int64) (int64, error) {
 	if name == "nextInode" || name == "nextChunk" {
 		// for nextinode, nextchunk
 		// the current one is already used
-		rdb := m.rdb
-		if name == "nextChunk" { // JuiceMount patch 0051
-			rdb = m.jmClient(JMWaitsForLink(Background()))
-		}
-		v, err := rdb.IncrBy(Background(), key, value).Result()
+		v, err := m.rdb.IncrBy(Background(), key, value).Result()
 		return v + 1, err
 	}
 	return m.rdb.IncrBy(Background(), key, value).Result()

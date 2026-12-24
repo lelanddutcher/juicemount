@@ -59,19 +59,6 @@
  	return m.rdb.Close()
  }
  
-@@ -419,7 +426,11 @@
- 	if name == "nextInode" || name == "nextChunk" {
- 		// for nextinode, nextchunk
- 		// the current one is already used
--		v, err := m.rdb.IncrBy(Background(), key, value).Result()
-+		rdb := m.rdb
-+		if name == "nextChunk" { // JuiceMount patch 0051
-+			rdb = m.jmClient(JMWaitsForLink(Background()))
-+		}
-+		v, err := rdb.IncrBy(Background(), key, value).Result()
- 		return v + 1, err
- 	}
- 	return m.rdb.IncrBy(Background(), key, value).Result()
 --- a/pkg/meta/utils.go
 +++ b/pkg/meta/utils.go
 @@ -18,6 +18,7 @@

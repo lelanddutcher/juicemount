@@ -16,10 +16,9 @@ import (
 
 // Metadata calls end when the server is gone (patch 0051, pkg/jmlink).
 //
-// Some calls have a client of their own that is not cut (JMWaitsForLink): the commit
-// of a slice of a big file, because an upload of 20 GB would begin again for a link
-// that was gone for ten seconds (pkg/vfs/jm_link.go), and the numbers of new slices,
-// which nobody waits for.
+// One call has a client of its own that is not cut (JMWaitsForLink): the commit of a
+// slice of a big file, because an upload of 20 GB would begin again for a link that
+// was gone for ten seconds (pkg/vfs/jm_link.go).
 
 // jmWatchLink prepares the second client; newRedisMeta gives the first one its hook. A
 // cluster or a sentinel has neither.
