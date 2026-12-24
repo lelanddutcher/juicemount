@@ -72,6 +72,10 @@ func TestRequestBehindACallWithoutAnAnswer(t *testing.T) {
 		if st := a.c.renameStatus("/x", "/y"); st != stJukebox {
 			t.Fatalf("a call without an answer: %d; it has to be \"try later\" while nothing is in doubt", st)
 		}
+		asked := time.Now()
+		if st := a.c.renameStatus("/x", "/y"); st != stJukebox || time.Since(asked) > 500*time.Millisecond {
+			t.Fatalf("the next one: %d after %v; nothing is in doubt", st, time.Since(asked))
+		}
 		a.c.end = time.Time{}
 		liveness.Unanswered(liveness.Now())
 		time.AfterFunc(time.Second, func() { pin.SetOffline(true) })
@@ -92,22 +96,32 @@ func TestLinkIsBackWhenTheCallEnds(t *testing.T) {
 		a.onServer("/z", moveBackup)
 		a.known("x")
 		a.known("z")
+		a.onServer("/s", moveTag)
+		// A save whose upload has begun: the server is asked, and the save has its new name
+		// here before that.
+		if !a.c.save("/s.tmp", moveSaves[0]) {
+			t.Fatal(a.c.log)
+		}
+		if _, err := a.store.DB().Exec(`UPDATE spool_entries SET last_error='an upload began' WHERE nfs_path='s.tmp'`); err != nil {
+			t.Fatal(err)
+		}
 		a.hang = 1200 * time.Millisecond
-		for _, change := range []moveStep{stepMove("x", "y"), stepRemove("z")} {
-			calls := a.calls.Load()
+		for _, change := range []moveStep{stepMove("x", "y"), stepRemove("z"), stepMove("s.tmp", "s")} {
+			calls, back := a.calls.Load(), make(chan struct{})
 			a.link(false)
 			time.AfterFunc(200*time.Millisecond, func() { pin.SetOffline(true) })
-			back := time.AfterFunc(time.Second, func() { a.link(true); pin.SetOffline(false) })
+			time.AfterFunc(time.Second, func() { a.link(true); pin.SetOffline(false); close(back) })
 			a.c.log = nil
 			if !change.run(a) {
 				t.Errorf("%s: %s", change.what, strings.Join(a.c.log, "\n"))
 			}
-			back.Stop()
-			if a.calls.Load() == calls {
+			<-back
+			local := a.cl == nil && change.what == stepMove("s.tmp", "s").what // the mount has nothing to change yet
+			if a.calls.Load() == calls && !local {
 				t.Errorf("%s: nothing was on its way when the link died", change.what)
 			}
 		}
-		a.ends(map[string][]byte{"y": moveOld})
+		a.ends(map[string][]byte{"y": moveOld, "s": moveSaves[0]})
 	})
 }
 
@@ -126,7 +140,9 @@ func TestCallEndsBeforeTheAppKnows(t *testing.T) {
 					pin.SetOffline(false)
 					a.link(false)
 					liveness.Unanswered(liveness.Now())
+					known := make(chan struct{})
 					time.AfterFunc(500*time.Millisecond, func() {
+						defer close(known)
 						if back {
 							a.link(true)
 							liveness.NoDoubt()
@@ -138,6 +154,7 @@ func TestCallEndsBeforeTheAppKnows(t *testing.T) {
 					if !change.run(a) || a.c.triedAgain() {
 						t.Errorf("%s: %s", change.what, strings.Join(a.c.log, "\n"))
 					}
+					<-known
 				}
 				a.online()
 				a.ends(map[string][]byte{"y": moveOld})
@@ -186,6 +203,7 @@ func TestErrorOfACallThatTheLinkEnded(t *testing.T) {
 		"the link died":                    {func() {}, func() { pin.SetOffline(true) }, syscall.EIO, true},
 		"the link was away for a moment":   {func() {}, func() { pin.SetOffline(true); pin.SetOffline(false) }, syscall.EIO, true},
 		"nobody knows yet":                 {func() {}, func() { liveness.Unanswered(liveness.Now()) }, syscall.EIO, true},
+		"the helper has too many calls":    {func() {}, func() { liveness.Unanswered(liveness.Now()) }, syscall.EBUSY, true},
 		"the server is there":              {func() {}, func() {}, syscall.EIO, false},
 		"the app was offline all the time": {func() { pin.SetOffline(true) }, func() {}, syscall.EIO, false},
 		"the server's answer":              {func() {}, func() { pin.SetOffline(true) }, syscall.ENOTEMPTY, false},

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -73,35 +74,51 @@ func Since() time.Duration {
 	return d
 }
 
-// doubt holds monoNow()+1 of when the oldest question was sent that has no answer yet,
-// zero when the last one had.
-var doubt atomic.Int64
+// doubt holds when the oldest question was sent that has no answer, and answered when
+// the last answer came, both as monoNow()+1 or zero for never.
+var (
+	doubtMu         sync.Mutex
+	doubt, answered int64
+)
 
-// maxDoubt ends a doubt that nobody settles. The monitor says "offline" within a few
-// seconds of the first question, and calls that wait for the server then end.
-const maxDoubt = 15 * time.Second
+const (
+	// maxDoubt ends a doubt that nobody settles. The monitor says "offline" within some
+	// seconds of the first question, and calls that wait for the server then end.
+	maxDoubt = 15 * time.Second
+	// quietFor: a server that answered somebody a moment ago is there.
+	quietFor = time.Second
+)
 
 // Now is the clock for Unanswered.
 func Now() time.Duration { return monoNow() }
 
-// Unanswered records that a question to the server, sent at the moment sent, had no
-// answer in its time. NoDoubt ends the doubt, and so does any reply of Redis that
-// came after the question was sent.
+// Unanswered records that a question to the server, sent at the moment sent, has no
+// answer yet although one is due.
 func Unanswered(sent time.Duration) {
-	if old := doubt.Load(); old == 0 || lastProof.Load() > old {
-		doubt.Store(int64(sent) + 1)
+	doubtMu.Lock()
+	defer doubtMu.Unlock()
+	at := int64(sent) + 1
+	if answered < at && (doubt == 0 || lastProof.Load() > doubt) {
+		doubt = at
 	}
 }
 
 // NoDoubt records that a question was answered.
-func NoDoubt() { doubt.Store(0) }
+func NoDoubt() {
+	doubtMu.Lock()
+	defer doubtMu.Unlock()
+	doubt, answered = 0, int64(monoNow())+1
+}
 
-// InDoubt reports that the server has not answered the last question, and that nobody
-// has said yet that it is gone, or that it has only just been said. An answer "try
-// later" costs the client 4 s and more, so a request waits for the decision instead.
+// InDoubt reports that a question to the server has no answer, that nobody else had
+// one for a moment, and that the monitor has not said yet that the server is gone, or
+// has only just said it. An answer "try later" costs the client 4 s and more, so a
+// request waits for the decision instead.
 func InDoubt() bool {
-	d := doubt.Load()
-	return d != 0 && lastProof.Load() <= d && monoNow()-time.Duration(d-1) < maxDoubt
+	doubtMu.Lock()
+	d := doubt
+	doubtMu.Unlock()
+	return d != 0 && Since() >= quietFor && monoNow()-time.Duration(d-1) < maxDoubt
 }
 
 // ReachabilityHook returns Since for health.WithLivenessHook, or nil when the
@@ -116,7 +133,12 @@ func ReachabilityHook() func() time.Duration {
 }
 
 // Reset clears the recorded proof. Tests only.
-func Reset() { lastProof.Store(0); doubt.Store(0) }
+func Reset() {
+	lastProof.Store(0)
+	doubtMu.Lock()
+	doubt, answered = 0, 0
+	doubtMu.Unlock()
+}
 
 // markIfPrompt marks liveness when err is a reply and the command took no
 // longer than MaxProofLatency.

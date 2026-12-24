@@ -8,6 +8,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 )
 
 // WHEN THE LINK DIES DURING A SAVE.
@@ -17,18 +18,21 @@ import (
 // twice that. Meanwhile the app finds out that the server is gone, the call ends
 // (health/server_gone.go), and the save could go on without the server
 // (offline_names.go). The program would wait for nothing but the client's next try.
-// So the answer is held back while the server's state is in doubt.
+// So the answer is held back while the server's state is in doubt, and the request then
+// runs again (internal/nfs/hold_answer.go). It waits here for the first call to end,
+// which still holds the names.
 //
 // An ended call can have taken effect. When the link is back by the time it ends, the
 // server is asked again, and says so (askAgain). Else the names are settled when the
 // link is back (waiting_moves.go).
 
+// holdFor is far below the 40 s after which the client takes the app for dead.
+var holdFor = 12 * time.Second
+
 const (
 	holdLook = 50 * time.Millisecond
-	// holdFor is far below the 40 s after which the client takes the app for dead.
-	holdFor = 12 * time.Second
-	// maxHeld leaves half of the slots for changes (MutationRPCSemaphoreSize).
-	maxHeld = 16
+	// maxHeld and the limit of internal/nfs leave a quarter of the slots for changes.
+	maxHeld = nfslib.MutationRPCSemaphoreSize * 3 / 8
 )
 
 var heldAnswers atomic.Int32
@@ -44,16 +48,14 @@ func (h *JuiceMountHandler) holdAnswer() *heldAnswer {
 	return &heldAnswer{began: time.Now(), quit: quit}
 }
 
-// more reports whether the answer waits for longer. It never does while the server
-// answers.
-func (a *heldAnswer) more() bool {
-	if !liveness.InDoubt() || time.Since(a.began) > holdFor {
+// wait waits a moment and reports true, or false when the client gets its answer now.
+// It never waits while the server answers.
+func (a *heldAnswer) wait() bool { return liveness.InDoubt() && a.pause() }
+
+// pause is wait for something else than the server's state.
+func (a *heldAnswer) pause() bool {
+	if time.Since(a.began) > holdFor {
 		return false
-	}
-	select {
-	case <-a.quit:
-		return false
-	default:
 	}
 	if !a.holds {
 		if heldAnswers.Add(1) > maxHeld {
@@ -62,16 +64,12 @@ func (a *heldAnswer) more() bool {
 		}
 		a.holds = true
 	}
-	return true
-}
-
-// wait is more, and a moment.
-func (a *heldAnswer) wait() bool {
-	if a.more() {
-		time.Sleep(holdLook)
+	select {
+	case <-a.quit:
+		return false
+	case <-time.After(holdLook):
 		return true
 	}
-	return false
 }
 
 func (a *heldAnswer) end() {
@@ -94,9 +92,10 @@ func (a *heldAnswer) lostAnswer(err error) bool {
 }
 
 // noAnswer reports an error that says nothing about what the server did. juicefs gives
-// one when it cannot connect for 5 s, and that can be before the app knows more.
+// one when it cannot connect for 5 s, and that can be before the app knows more. The
+// helper of the engine without a mount is busy when too many calls wait already.
 func noAnswer(err error) bool {
-	return errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ENOTCONN)
+	return errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.EBUSY)
 }
 
 // askAgain makes a call to the volume, and makes it again when it ended without an

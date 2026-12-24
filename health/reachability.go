@@ -609,6 +609,8 @@ func (r *Reachability) probe() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), r.effectiveDialTimeout())
 	defer cancel()
 	sent := liveness.Now()
+	due := time.AfterFunc(r.dialTimeout+2*r.srtt, func() { liveness.Unanswered(sent) }) // the budget can be far longer
+	defer due.Stop()
 	rtt, ping, ok := r.ask(ctx)
 	if !ok {
 		liveness.Unanswered(sent)

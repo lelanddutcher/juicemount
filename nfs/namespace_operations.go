@@ -523,23 +523,17 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 	}()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	for {
-		select {
-		case result := <-results:
-			<-done
-			if hold.lostAnswer(result.err) {
-				return result.value, errFUSETimeout
-			}
-			return result.value, h.heldUploads.refusal(result.err)
-		case <-timer.C:
-			if hold.more() {
-				timer.Reset(holdLook)
-				continue
-			}
-			close(abandoned)
-			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)
-			return zero, errFUSETimeout
+	select {
+	case result := <-results:
+		<-done
+		if hold.lostAnswer(result.err) {
+			return result.value, errFUSETimeout
 		}
+		return result.value, h.heldUploads.refusal(result.err)
+	case <-timer.C:
+		close(abandoned)
+		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)
+		return zero, errFUSETimeout
 	}
 }
 
@@ -557,7 +551,7 @@ func closeNamespaceFile(f billy.File) error {
 }
 
 func (jfs *juiceFS) namespaceMutation(names []string, work func(*namespaceOperation) error) error {
-	if err := jfs.handler.movesFirst(names...); err != nil {
+	if err := jfs.handler.afterMoves(names...); err != nil {
 		return err
 	}
 	_, err := runNamespaceOperation(jfs.handler, names, func(op *namespaceOperation) (struct{}, error) {

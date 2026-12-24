@@ -230,7 +230,7 @@ func (a *offlineApp) behindTheLink(change func() error) {
 	if err := os.Chmod(a.nas, 0o755); err != nil {
 		a.t.Error(err)
 	}
-	if err := change(); err != nil {
+	if err := change(); err != nil && !os.IsNotExist(err) {
 		a.t.Error(err)
 	}
 	if err := os.Chmod(a.nas, 0); err != nil {

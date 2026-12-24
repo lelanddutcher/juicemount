@@ -30,7 +30,7 @@ type heldRequests struct {
 
 var (
 	heldLooks   = heldRequests{limit: DefaultRPCSemaphoreSize / 4}
-	heldChanges = heldRequests{limit: MutationRPCSemaphoreSize / 4}
+	heldChanges = heldRequests{limit: MutationRPCSemaphoreSize * 3 / 8} // nfs/hold_answer.go has as many
 	heldWrites  = heldRequests{limit: 16}
 )
 

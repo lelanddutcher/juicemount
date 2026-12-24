@@ -514,6 +514,18 @@ func (h *JuiceMountHandler) movesFirst(names ...string) error {
 	return errFUSETimeout
 }
 
+// afterMoves is movesFirst for a rename or delete, and waits here for that moment: a
+// client that is told to try later comes back only after 4 s, then 8 s.
+func (h *JuiceMountHandler) afterMoves(names ...string) error {
+	hold := h.holdAnswer()
+	defer hold.end()
+	for {
+		if err := h.movesFirst(names...); err == nil || !hold.pause() {
+			return err
+		}
+	}
+}
+
 // movesFirstUnlessSaved is movesFirst for a write: one into a save that waits here
 // needs nothing from the server.
 func (h *JuiceMountHandler) movesFirstUnlessSaved(name string) error {

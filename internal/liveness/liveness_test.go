@@ -182,42 +182,36 @@ func TestInDoubt(t *testing.T) {
 	monoNow = func() time.Duration { return clock }
 	t.Cleanup(func() { monoNow = was; Reset() })
 	Reset()
-	if InDoubt() {
-		t.Error("in doubt before the first question")
+	is := func(want bool, when string) {
+		t.Helper()
+		if InDoubt() != want {
+			t.Errorf("in doubt %v: %s", !want, when)
+		}
 	}
-	Mark()
-	clock += time.Second
+	is(false, "before the first question")
 	asked := Now()
-	clock += time.Second // the time of the question is over
+	clock += time.Second / 2
+	Mark() // somebody else had an answer after it, then the link dies
+	clock += time.Second / 2
 	Unanswered(asked)
-	if !InDoubt() {
-		t.Error("a question had no answer")
-	}
-	clock += 5 * time.Second
-	Unanswered(clock - time.Second)
-	clock = asked + maxDoubt - time.Second
-	if !InDoubt() {
-		t.Error("the doubt ended by itself")
-	}
+	is(false, "the server answered half a second ago")
 	clock += time.Second
-	if InDoubt() {
-		t.Error("it began with the first question and has to end")
-	}
+	is(true, "a question has no answer, and nobody had one for more than a second")
 	Mark()
-	clock += time.Minute
-	Unanswered(clock)
-	if !InDoubt() {
-		t.Error("a new question had no answer")
-	}
+	is(false, "the server answers somebody else")
 	clock += time.Second
-	Mark()
-	if InDoubt() {
-		t.Error("the server answered somebody else")
-	}
+	Unanswered(clock - time.Second/2)
 	clock += time.Second
-	Unanswered(clock)
+	Unanswered(clock) // the next questions
+	clock += maxDoubt - 3*time.Second
+	is(true, "the monitor has time to decide")
+	clock += 2 * time.Second
+	is(false, "it began with the first question and has to end")
 	NoDoubt()
-	if InDoubt() {
-		t.Error("the next question was answered")
-	}
+	clock += 2 * time.Second
+	is(false, "a question was answered")
+	Unanswered(clock - 4*time.Second)
+	is(false, "the news of a question from before that answer is late")
+	Unanswered(clock)
+	is(true, "a new question")
 }

@@ -861,6 +861,9 @@ func TestNamesWhileTheServerIsNotInOrder(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(a.nas, "x")); err != nil || !bytes.Equal(b, moveOld) || len(a.conflictCopies("x")) != 0 {
 		t.Errorf("the new x went before the old one had its name: %d bytes, %v", len(b), err)
 	}
+	usual := holdFor // the server says nothing for longer than a request waits
+	holdFor = 100 * time.Millisecond
+	defer func() { holdFor = usual }()
 	for what, err := range map[string]error{
 		"rename":   jfs.Rename("z", "w"),
 		"remove":   jfs.Remove("x1"),
@@ -872,8 +875,13 @@ func TestNamesWhileTheServerIsNotInOrder(t *testing.T) {
 			t.Errorf("%s: %v, not \"try later\"", what, err)
 		}
 	}
-	silent.Store(false)
-	a.ends(map[string][]byte{"x": moveSaves[0], "x1": moveOld, "z": moveBackup})
+	holdFor = usual
+	time.AfterFunc(300*time.Millisecond, func() { silent.Store(false) })
+	a.c.log = nil
+	if !a.c.rename("/z", "/w") || a.c.triedAgain() {
+		t.Errorf("a rename did not wait for the names: %s", strings.Join(a.c.log, "\n"))
+	}
+	a.ends(map[string][]byte{"x": moveSaves[0], "x1": moveOld, "w": moveBackup})
 }
 
 // A teammate saved a moment before the program moved the file away. So the program

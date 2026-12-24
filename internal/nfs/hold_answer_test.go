@@ -19,7 +19,7 @@ func requestOf(proc NFSProcedure) *request {
 // is offline, or that the server is there after all.
 func TestRequestRunsAgainWhenTheServerIsKnown(t *testing.T) {
 	was := pin.IsUserOffline()
-	t.Cleanup(func() { pin.SetOffline(was); liveness.NoDoubt() })
+	t.Cleanup(func() { pin.SetOffline(was); liveness.Reset() })
 	later := &NFSStatusError{NFSStatusJukebox, ErrFUSETimeout}
 	for name, tc := range map[string]struct {
 		proc  NFSProcedure
@@ -41,7 +41,7 @@ func TestRequestRunsAgainWhenTheServerIsKnown(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			pin.SetOffline(false)
-			liveness.NoDoubt()
+			liveness.Reset()
 			if tc.doubt {
 				liveness.Unanswered(liveness.Now())
 			}
@@ -67,7 +67,7 @@ func TestRequestRunsAgainWhenTheServerIsKnown(t *testing.T) {
 func TestHeldRequestsLeavePlaces(t *testing.T) {
 	was := pin.IsUserOffline()
 	pin.SetOffline(false)
-	t.Cleanup(func() { pin.SetOffline(was); liveness.NoDoubt() })
+	t.Cleanup(func() { pin.SetOffline(was); liveness.Reset() })
 	liveness.Unanswered(liveness.Now())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -77,7 +77,7 @@ func TestHeldRequestsLeavePlaces(t *testing.T) {
 		go func() { _ = whenKnown(ctx, requestOf(NFSProcedureRename), fails, fails); ends <- struct{}{} }()
 	}
 	time.Sleep(300 * time.Millisecond)
-	if got, want := len(ends), MutationRPCSemaphoreSize*3/4; got != want {
+	if got, want := len(ends), MutationRPCSemaphoreSize*5/8; got != want {
 		t.Errorf("%d of %d requests had their answer at once, want %d", got, MutationRPCSemaphoreSize, want)
 	}
 	cancel()
