@@ -140,6 +140,10 @@ CREATE TABLE IF NOT EXISTS spool_takeouts (
     path        TEXT NOT NULL,
     spool_id    INTEGER NOT NULL
 );
+-- Folders of the user that such moves fill now (NoteTakeoutFolder).
+CREATE TABLE IF NOT EXISTS spool_takeout_folders (
+    folder      TEXT PRIMARY KEY
+);
 -- Folders of the volume in which uploads made stages (drain_stage_dirs.go).
 CREATE TABLE IF NOT EXISTS drain_stage_dirs (
     dir         TEXT PRIMARY KEY,
@@ -416,6 +420,9 @@ END;
 	}
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_spool_birth_file ON spool_bindings(birth_file) WHERE birth_file<>''`); err != nil {
 		return fmt.Errorf("init spool schema (birth file index): %w", err)
+	}
+	if err := initHalfWritten(db); err != nil {
+		return fmt.Errorf("init spool schema (half-written files): %w", err)
 	}
 	if _, err := db.Exec(pendingSymlinkSchema); err != nil {
 		return fmt.Errorf("init pending-symlink schema: %w", err)

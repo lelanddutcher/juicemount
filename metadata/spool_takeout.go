@@ -97,6 +97,49 @@ func (s *SpoolStore) Takeouts() ([]Takeout, error) {
 	return out, rows.Err()
 }
 
+// NoteTakeoutFolder records, before the first copy, a folder that moves fill. A
+// stop in the middle of a copy leaves a part of the file there, and only this
+// record leads the next start to it.
+func (s *SpoolStore) NoteTakeoutFolder(folder string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.flushedTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT OR IGNORE INTO spool_takeout_folders(folder) VALUES(?)`, folder)
+		return err
+	}); err != nil {
+		return fmt.Errorf("note takeout folder: %w", err)
+	}
+	return nil
+}
+
+// TakeoutFolders returns the folders whose moves did not end.
+func (s *SpoolStore) TakeoutFolders() ([]string, error) {
+	rows, err := s.db.Query(`SELECT folder FROM spool_takeout_folders ORDER BY folder`)
+	if err != nil {
+		return nil, fmt.Errorf("list takeout folders: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var folder string
+		if err := rows.Scan(&folder); err != nil {
+			return nil, err
+		}
+		out = append(out, folder)
+	}
+	return out, rows.Err()
+}
+
+// ForgetTakeoutFolder: nothing unfinished is left in folder.
+func (s *SpoolStore) ForgetTakeoutFolder(folder string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if _, err := s.db.Exec(`DELETE FROM spool_takeout_folders WHERE folder=?`, folder); err != nil {
+		return fmt.Errorf("forget takeout folder: %w", err)
+	}
+	return nil
+}
+
 // FinishTakeout deletes the owner of a file that did move, and the record.
 func (s *SpoolStore) FinishTakeout(t Takeout) error {
 	s.writeMu.Lock()

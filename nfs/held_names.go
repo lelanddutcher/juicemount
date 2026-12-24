@@ -21,9 +21,11 @@ import (
 //
 // A name waits here until the server was asked once. Until then a name that the
 // server may have answers with an I/O error, and a name that only this Mac made
-// is gone from its folder at once. One kind of name stays blocked until the
-// save is taken out or discarded: an upload was rewriting the server's file
-// when it stopped, so that file can be half old and half new.
+// is gone from its folder at once.
+//
+// The server's file can be half old and half new, when an upload stopped while
+// it rewrote that file. Such a file does not open, whatever its name is
+// (half_written.go).
 
 // shownNames is the list of names to correct.
 type shownNames struct {
@@ -72,17 +74,17 @@ func (n *shownNames) list() map[string]int64 {
 	return out
 }
 
+func (n *shownNames) has(name string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	_, ok := n.rows[name]
+	return ok
+}
+
 func (n *shownNames) empty() bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return len(n.rows) == 0
-}
-
-// serverFileHalfWritten reports whether an upload of the row stopped while it
-// rewrote the server's own file. A row that cannot be read counts as one.
-func (s *SpoolStore) serverFileHalfWritten(id int64) bool {
-	base, _, err := s.meta.DrainBase(id)
-	return err != nil || base.Kind == metadata.SpoolBaseClaimed && !base.Staged && !base.Uploaded
 }
 
 // freeName ends the block that row id put on name.
@@ -99,7 +101,7 @@ func (s *SpoolStore) releaseHeldNames() {
 	}
 	s.heldFaults.Range(func(k, v any) bool {
 		name, id := k.(string), v.(int64)
-		if !s.heldName(name) || s.serverFileHalfWritten(id) {
+		if !s.heldName(name) {
 			return true
 		}
 		s.namesToShow.add(name, id)

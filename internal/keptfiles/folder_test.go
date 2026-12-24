@@ -146,3 +146,114 @@ func TestFolderNames(t *testing.T) {
 		t.Fatalf("made %v behind the link", names)
 	}
 }
+
+// The app stopped in a copy. Only what this package made and did not finish goes.
+func TestRemoveStopped(t *testing.T) {
+	defer AlwaysCopyForTest(true)()
+	home := t.TempDir()
+	f, err := Open(home, "Studio", at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, f, "d/whole.mov", "whole")
+	src := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(src, []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var temps []string
+	for _, name := range []string{"d/deep/a.mov", "b.mov", "only a folder/c.mov"} {
+		p, err := f.Place(name) // no Close: the app is gone
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(name, "only") {
+			continue
+		}
+		if err := p.Prepare(src); err != nil {
+			t.Fatal(err)
+		}
+		temps = append(temps, filepath.Join(filepath.Dir(p.Path), p.temp))
+	}
+	const name = ".juicemount-copy-12-34"
+	target := filepath.Join(t.TempDir(), "target")
+	keep := []string{name + ".txt", "x" + name, ".juicemount-copy-a-b", "d/notes.txt"}
+	for _, k := range keep {
+		if err := os.WriteFile(filepath.Join(f.Path, k), []byte("theirs"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(target, []byte("theirs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(f.Path, name)); err != nil {
+		t.Fatal(err)
+	}
+	inName := filepath.Join(f.Path, "d", name) // a folder with that name, and a file in it
+	if err := os.Mkdir(inName, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inName, "x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(home, name) // not in the folder of the run
+	if err := os.WriteFile(outside, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveStopped(f.Path); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range append(temps, filepath.Join(f.Path, "only a folder"), filepath.Join(f.Path, "d/deep")) {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("%s is left: %v", p, err)
+		}
+	}
+	for _, p := range append(keep, "d/whole.mov", name, "d/"+name+"/x") {
+		if _, err := os.Lstat(filepath.Join(f.Path, p)); err != nil {
+			t.Errorf("a file that is not a copy is gone: %v", err)
+		}
+	}
+	for _, p := range []string{outside, target} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Error(err)
+		}
+	}
+
+	// A run that moved nothing leaves no folder.
+	empty, err := Open(home, "Other", at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := empty.Place("a/b/c.mov"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveStopped(empty.Path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Dir(empty.Path)); !os.IsNotExist(err) {
+		t.Errorf("empty folders are left: %v", err)
+	}
+	// Gone, or not ours: nothing to do. The disk is away: try again later.
+	if err := RemoveStopped(empty.Path); err != nil {
+		t.Errorf("a folder that is gone: %v", err)
+	}
+	if err := RemoveStopped(filepath.Join(home, "Documents", "x")); err != nil {
+		t.Errorf("another folder: %v", err)
+	}
+	if err := RemoveStopped(filepath.Join(home, "not there", FolderPrefix+"Studio", "x")); err == nil {
+		t.Error("a home folder that is away counts as clean")
+	}
+	// A link in the place of the dated folder is not followed.
+	linked := filepath.Join(filepath.Dir(f.Path), "linked")
+	if err := os.WriteFile(filepath.Join(f.Path, ".juicemount-copy-1-1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.Path, linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveStopped(linked); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(filepath.Join(f.Path, ".juicemount-copy-1-1")); err != nil {
+		t.Errorf("followed the link: %v", err)
+	}
+}

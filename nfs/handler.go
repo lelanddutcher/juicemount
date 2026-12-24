@@ -4710,6 +4710,11 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 		if spool.ReadFault(filename) {
 			return nil, syscall.EIO // never serve an older backend image
 		}
+		// O_EXCL is a change of the length (SETATTR): a program that starts the
+		// file again makes it its own.
+		if flag&(os.O_TRUNC|os.O_EXCL) == 0 && jfs.handler.refusesHalfWritten(spool, filename) {
+			return nil, syscall.EIO
+		}
 	}
 
 	// Slice D: spool shadow for the READ path. If the requested file

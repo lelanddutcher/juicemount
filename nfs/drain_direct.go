@@ -20,7 +20,7 @@ package nfs
 // claim recheck, the base decision (only an absent name takes this path), the
 // spool SHA check, a no-replace publish (EEXIST: retry in place for our own
 // older row, otherwise a conflict copy beside it), the installed-identity
-// record and ClaimDrainBase, the FUSE identity of the published file, the
+// record and ClaimDrainBaseNew, the FUSE identity of the published file, the
 // optional at-rest re-read, the mount-device check, and the same completion.
 //
 // JM_DRAIN_DIRECT_CREATE=0 turns it off (the stage path for every file). When
@@ -239,7 +239,7 @@ func (d *Drainer) directMode(row *metadata.SpoolRow) os.FileMode {
 }
 
 // directInode returns the inode number the file is sent with, recorded as
-// the row's claimed base before the message leaves (ClaimDrainBase), so every
+// the row's claimed base before the message leaves (ClaimDrainBaseNew), so every
 // retry and every restart recognises the file as its own whatever happened to
 // the reply. A row that already claimed a number keeps it: an earlier send may
 // have committed, or may still be running in juicefs. 0: no number (no
@@ -258,7 +258,7 @@ func (d *Drainer) directInode(row *metadata.SpoolRow, fresh bool) (ino uint64, c
 	if !ok {
 		return 0, false
 	}
-	if err := d.spool.Meta().ClaimDrainBase(row.ID, ino); err != nil {
+	if err := d.spool.Meta().ClaimDrainBaseNew(row.ID, ino); err != nil {
 		log.Printf("drainer: row %d record reserved inode: %v", row.ID, err)
 		return 0, false
 	}
@@ -481,7 +481,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 	d.recordPlacedIdentity(row.ID, dev, res.ino, 0)
 	// H-8B: the name now holds THIS row's inode; a retry recognises it.
 	if res.ino != file.preIno {
-		if cerr := d.spool.Meta().ClaimDrainBase(row.ID, res.ino); cerr != nil {
+		if cerr := d.spool.Meta().ClaimDrainBaseNew(row.ID, res.ino); cerr != nil {
 			log.Printf("drainer: row %d claim installed inode: %v", row.ID, cerr)
 		}
 	}

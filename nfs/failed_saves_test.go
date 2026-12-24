@@ -197,7 +197,12 @@ func TestTakeOutLeavesWhatItCannotMove(t *testing.T) {
 	}
 	spool.takeoutMu.Lock()
 	_, err = spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
+	saves, _ = spool.FailedSaves()
+	n, _, delErr := spool.DiscardFailed(FailedListID(saves)) // must not wait, and delete later
 	spool.takeoutMu.Unlock()
+	if n != 0 || !errors.Is(delErr, ErrTakeoutRuns) {
+		t.Fatalf("a delete beside a move: %d, %v", n, delErr)
+	}
 	if !errors.Is(err, ErrTakeoutRuns) {
 		t.Fatalf("a second call beside the first: %v", err)
 	}
@@ -248,7 +253,7 @@ func TestSetAsideNameShowsTheServersFile(t *testing.T) {
 	listed("after a rename of the older version")
 	simulateNFSCreateThenWrite(t, next, "edit.prproj", []byte("a new save"), 64<<10)
 	spool2.sweepOnce(0)
-	drainPasses(t, d2, 3)
+	waitUploaded(t, spool2, d2, 1)
 	if got, err := os.ReadFile(filepath.Join(root, "edit.prproj")); err != nil || string(got) != "a new save" {
 		t.Fatalf("the new save on the server: %q %v", got, err)
 	}
@@ -376,4 +381,153 @@ func TestRetryLeavesSetAsideSaves(t *testing.T) {
 	if err != nil || len(saves) != 1 || saves[0].Path != "held.mov" || !strings.Contains(saves[0].LastError, "not finished") {
 		t.Fatalf("%+v %v", saves, err)
 	}
+}
+
+// The app is killed while it copies to another disk. The next start removes the
+// part of a copy, and what the person has in that folder stays.
+func TestStoppedCopyIsRemovedAtTheNextStart(t *testing.T) {
+	t.Cleanup(keptfiles.AlwaysCopyForTest(true))
+	jfs, spool, _, root := stoppedSaves(t, map[string][]byte{"p/a.mov": patternedPayload(100<<10, 7), "b.mov": []byte("bb")})
+	stopped, goOn, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	moves := 0
+	takeoutFault = func(at string) error {
+		if at != "recorded" {
+			return nil
+		}
+		if moves++; moves == 2 {
+			close(stopped)
+			<-goOn // the process is gone here: nothing is cleaned up
+			return errors.New("the app was killed")
+		}
+		return nil
+	}
+	home := t.TempDir()
+	go func() {
+		defer close(ended)
+		_, _ = spool.TakeOutKept(home, "Studio", keptAt)
+	}()
+	t.Cleanup(func() {
+		close(goOn)
+		<-ended
+		takeoutFault = func(string) error { return nil }
+	})
+	<-stopped
+	dated := filepath.Join(home, "JuiceMount files kept from Studio", "2026-12-24 09.05.07")
+	files := func() (copies, others []string) {
+		_ = filepath.WalkDir(home, func(p string, e os.DirEntry, _ error) error {
+			if strings.HasPrefix(e.Name(), ".juicemount-copy-") {
+				copies = append(copies, p)
+			} else if !e.IsDir() {
+				others = append(others, p)
+			}
+			return nil
+		})
+		return copies, others
+	}
+	if copies, others := files(); len(copies) != 1 || len(others) != 1 {
+		t.Fatalf("at the stop: copies %v, files %v", copies, others)
+	}
+	mine := filepath.Join(dated, "notes of the person.txt")
+	if err := os.WriteFile(mine, []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, next, _ := relaunch(t, jfs, spool, root)
+	if copies, others := files(); len(copies) != 0 || len(others) != 2 {
+		t.Fatalf("after the start: copies %v, files %v", copies, others)
+	}
+	if folders, err := next.Meta().TakeoutFolders(); err != nil || len(folders) != 0 {
+		t.Fatalf("records left: %v %v", folders, err)
+	}
+	if saves, err := next.FailedSaves(); err != nil || len(saves) != 1 || saves[0].file == "" {
+		t.Fatalf("the save that did not move: %+v %v", saves, err)
+	}
+}
+
+// A move is recorded, and at the next start its file is in neither place: a
+// person took it out of the spool folder. The entry stays on the list.
+func TestTakeOutOfAFileThatIsNowhereKeepsItsEntry(t *testing.T) {
+	jfs, spool, _, root := stoppedSaves(t, map[string][]byte{"a.mov": []byte("aaaa")})
+	saves, err := spool.FailedSaves()
+	if err != nil || len(saves) != 1 {
+		t.Fatal(saves, err)
+	}
+	takeoutFault = func(string) error { return errors.New("the app stops here") }
+	t.Cleanup(func() { takeoutFault = func(string) error { return nil } })
+	if res, err := spool.TakeOutKept(t.TempDir(), "Studio", keptAt); err != nil || len(res.Left) != 1 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if err := os.Remove(saves[0].file); err != nil {
+		t.Fatal(err)
+	}
+	_, next, _ := relaunch(t, jfs, spool, root)
+	saves, err = next.FailedSaves()
+	if err != nil || len(saves) != 1 || saves[0].Path != "a.mov" || saves[0].Kind != FailedGone {
+		t.Fatalf("the entry went without a word: %+v %v", saves, err)
+	}
+	if moves, err := next.Meta().Takeouts(); err != nil || len(moves) != 0 {
+		t.Fatalf("records left: %v %v", moves, err)
+	}
+}
+
+// It is not decided yet what this save replaces on the server. It is not moved.
+func TestTakeOutLeavesASaveWithAnOpenQuestion(t *testing.T) {
+	jfs, spool, _, _ := stoppedSaves(t, map[string][]byte{"a.mov": []byte("aaaa"), "b.mov": []byte("bb")})
+	if _, err := jfs.handler.store.DB().Exec(`UPDATE spool_entries SET replacement_witness=x'00' WHERE nfs_path='a.mov'`); err != nil {
+		t.Fatal(err)
+	}
+	res, err := spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
+	if err != nil || len(res.Saved) != 1 || res.Saved[0].Path != "b.mov" || len(res.Left) != 1 || res.Left[0].Path != "a.mov" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	saves, err := spool.FailedSaves()
+	if err != nil || len(saves) != 1 || saves[0].file == "" {
+		t.Fatalf("%+v %v", saves, err)
+	}
+	if got, err := os.ReadFile(saves[0].file); err != nil || string(got) != "aaaa" {
+		t.Fatalf("its local copy: %q %v", got, err)
+	}
+}
+
+// Two failed saves of one name are deleted together. The name is corrected for
+// the newest one, in whatever order they come.
+func TestNamesToShowKeepTheNewestSave(t *testing.T) {
+	_, spool, d, _ := stoppedSaves(t, map[string][]byte{"a.mov": []byte("aaaa")})
+	saves, err := spool.FailedSaves()
+	if err != nil || len(saves) != 1 {
+		t.Fatal(saves, err)
+	}
+	newest := saves[0].row.ID
+	spool.blockHeld("a.mov", newest)
+	spool.namesToShow.add("a.mov", newest)
+	spool.namesToShow.add("a.mov", newest-1)
+	drainPasses(t, d, 2)
+	if spool.ReadFault("a.mov") {
+		t.Fatal("the name stays blocked")
+	}
+}
+
+// A person renames a folder before the server was asked about a name in it. The
+// name is corrected at its new place.
+func TestNamesToShowFollowARenamedFolder(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	if err := jfs.MkdirAll("day/reel", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := []byte("the version on the server")
+	simulateNFSCreateThenWrite(t, jfs, "day/reel/a.prproj", old, 64<<10)
+	spool.sweepOnce(0)
+	waitUploaded(t, spool, d, 0)
+	simulateNFSCreateThenWrite(t, jfs, "day/reel/t.tmp", []byte("newer"), 64<<10)
+	if err := jfs.Rename("day/reel/t.tmp", "day/reel/a.prproj"); err != nil {
+		t.Fatal(err)
+	}
+	next, _, d2 := relaunch(t, jfs, spool, root)
+	if err := next.Rename("day", "day 1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readsAs(next, "day 1/reel/a.prproj"); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("before the server was asked: %v", err)
+	}
+	drainPasses(t, d2, 2)
+	requireReads(t, next, "day 1/reel/a.prproj", string(old), "after the server was asked")
 }

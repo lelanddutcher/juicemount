@@ -1892,9 +1892,16 @@ func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
 }
 
 // ClaimDrainBase records that a drain of row id is about to write inode ino
-// at the row's name. It only touches a row that is still draining.
+// at the row's name. It only touches a row that is still draining. The file
+// counts as half written until the drain ends (half_written.go).
 func (s *SpoolStore) ClaimDrainBase(id int64, ino uint64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino}, false)
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino}, false, true)
+}
+
+// ClaimDrainBaseNew is ClaimDrainBase for a file that appears on the server
+// whole, in one step (nfs/drain_direct.go). It is never half written.
+func (s *SpoolStore) ClaimDrainBaseNew(id int64, ino uint64) error {
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino}, false, false)
 }
 
 // NoteResend records, before a send with the number ino that the row claimed
@@ -1939,7 +1946,7 @@ func addSentRecord(earlier, sent []byte, sentLen int64) []byte {
 // file can also still hold what an earlier send with its number carried, so these
 // stay on record.
 func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length}, true)
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length}, true, true)
 }
 
 // ClaimDrainBaseStaged records that this row is installing (or installed)
@@ -1948,13 +1955,13 @@ func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, ctimeNs, 
 // leaves the name holding ino, and a retry, even after an app restart,
 // adopts it instead of publishing a conflict copy of its own file.
 func (s *SpoolStore) ClaimDrainBaseStaged(id int64, ino uint64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, Staged: true}, false)
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, Staged: true}, false, false)
 }
 
 // ClaimUploaded records the server's file as the finished upload left it. The
 // caller read these values directly after the upload's own last change.
 func (s *SpoolStore) ClaimUploaded(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
-	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length, Uploaded: true}, false)
+	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length, Uploaded: true}, false, false)
 }
 
 // MoveUploaded follows this Mac's own rename of the uploaded file, which changes
@@ -1985,8 +1992,9 @@ func (s *SpoolStore) DoubtUploaded(id int64) error {
 }
 
 // claimDrainBase starts a new record of what was sent, or, with over, adds to
-// the one that the row has for this inode.
-func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase, over bool) error {
+// the one that the row has for this inode. rewrites: the caller changes the
+// server's own file next.
+func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase, over, rewrites bool) error {
 	cIno, cMt, cCt, cLen := b.columns()
 	if cIno <= 0 {
 		return fmt.Errorf("spool claim base %d: invalid inode %d", id, b.Ino)
@@ -2005,10 +2013,22 @@ func (s *SpoolStore) claimDrainBase(id int64, b SpoolBase, over bool) error {
 			return fmt.Errorf("spool claim base %d: %w", id, err)
 		}
 	}
-	_, err := s.db.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?,
-	 claim_sha256=sha256, claim_size=size, claim_done=?, claim_earlier=? WHERE id=? AND drain_state=?`,
-		cIno, cMt, cCt, cLen, b.CtimeNs, b.Uploaded, earlier, id, DrainDraining)
+	tx, err := s.db.Begin()
 	if err != nil {
+		return fmt.Errorf("spool claim base %d: %w", id, err)
+	}
+	defer tx.Rollback()
+	if rewrites { // also when the row is gone: the caller writes all the same
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO server_half_written(ino) VALUES(?)`, cIno); err != nil {
+			return fmt.Errorf("spool claim base %d: %w", id, err)
+		}
+	}
+	if _, err := tx.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?,
+	 claim_sha256=sha256, claim_size=size, claim_done=?, claim_earlier=? WHERE id=? AND drain_state=?`,
+		cIno, cMt, cCt, cLen, b.CtimeNs, b.Uploaded, earlier, id, DrainDraining); err != nil {
+		return fmt.Errorf("spool claim base %d: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("spool claim base %d: %w", id, err)
 	}
 	return nil

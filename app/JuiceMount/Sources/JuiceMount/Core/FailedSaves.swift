@@ -19,18 +19,22 @@ struct FailedSave: Decodable, Equatable {
     var size: Int64
     var allocated: Int64
     var mayBeIncomplete: Bool
+    /// An upload stopped while it rewrote the file on the storage.
+    var serverIncomplete: Bool
 
     enum CodingKeys: String, CodingKey {
         case path, kind, size, allocated
         case mayBeIncomplete = "may_be_incomplete"
+        case serverIncomplete = "server_incomplete"
     }
 
-    init(path: String, kind: Kind, size: Int64, allocated: Int64? = nil) {
+    init(path: String, kind: Kind, size: Int64, allocated: Int64? = nil, serverIncomplete: Bool = false) {
         self.path = path
         self.kind = kind
         self.size = size
         self.allocated = allocated ?? size
         self.mayBeIncomplete = self.allocated < size
+        self.serverIncomplete = serverIncomplete
     }
 
     init(from decoder: Decoder) throws {
@@ -41,6 +45,7 @@ struct FailedSave: Decodable, Equatable {
         size = try c.decode(Int64.self, forKey: .size)
         allocated = try c.decodeIfPresent(Int64.self, forKey: .allocated) ?? size
         mayBeIncomplete = try c.decodeIfPresent(Bool.self, forKey: .mayBeIncomplete) ?? (allocated < size)
+        serverIncomplete = try c.decodeIfPresent(Bool.self, forKey: .serverIncomplete) ?? false
     }
 }
 
@@ -129,6 +134,11 @@ enum FailedSaves {
 
     static func files(_ n: Int) -> String { n == 1 ? "1 file" : "\(n) files" }
 
+    /// Files that no button touches: this Mac has no record of them.
+    private static func noNameText(_ n: Int) -> String {
+        "\(files(n)) without a name \(n == 1 ? "stays" : "stay") in JuiceMount's own folder."
+    }
+
     private static func total(_ saves: [FailedSave]) -> String {
         size(saves.reduce(0) { $0 + $1.size })
     }
@@ -189,14 +199,17 @@ enum FailedSaves {
             buttons.append(.init(choice: .cancel, title: "Cancel"))
             buttons.append(.init(choice: .delete, title: "Delete \(files(only.count))", destructive: true))
         }
-        if list.noName > 0 {
-            text += " \(files(list.noName)) without a name \(list.noName == 1 ? "stays" : "stay") in JuiceMount's own folder."
+        if list.noName > 0 { text += " " + noNameText(list.noName) }
+        let damaged = list.items.filter(\.serverIncomplete)
+        if !damaged.isEmpty {
+            text += " The version on your storage is damaged for \(files(damaged.count)), because the upload stopped half way."
         }
-        return .init(title: title, text: text, list: only.map(line), buttons: buttons)
+        return .init(title: title, text: text,
+                     list: only.map(line) + damaged.map { "\($0.path): the version on your storage is damaged" }, buttons: buttons)
     }
 
     static func discardText(_ r: DiscardFailedResult?) -> String {
-        guard let r else { return "JuiceMount did not answer. Nothing more was deleted by this window; look at the list." }
+        guard let r else { return "JuiceMount did not answer in time. It can still delete the files that the window listed. Look at the list again." }
         guard r.ok else { return "Nothing was deleted: \(r.error ?? "unknown error")" }
         let n = r.cleared ?? 0
         return n == 1 ? "1 entry is gone." : "\(n) entries are gone."
@@ -225,7 +238,7 @@ enum FailedSaves {
         var text = "\(one ? "It is" : "They are") in \(folder). JuiceMount could not prove that \(one ? "it is" : "they are") complete, so open \(one ? "it" : "them") before you delete the original\(one ? "" : "s"). To bring a file to your storage, copy it to the volume in Finder."
         var list: [String] = []
         for s in saved where s.mayBeIncomplete {
-            list.append("\(s.path): may be incomplete, a part of it was never written")
+            list.append("\(s.path): may be incomplete, a part of it is not on this Mac")
         }
         for s in saved where s.serverIncomplete {
             list.append("\(s.path): the version on your storage is damaged, because its upload stopped half way. Copy the saved file over it")
@@ -258,10 +271,12 @@ enum FailedSaves {
             let one = kept.count == 1
             parts.append("\(files(kept.count)) (\(total(kept))) \(one ? "is" : "are") only on this Mac and cannot be uploaded. Quitting does not delete \(one ? "it" : "them"). Save \(one ? "it" : "them") to a folder in your home folder, and JuiceMount stops asking about \(one ? "it" : "them").")
         }
-        let others = max(0, failed - kept.count)
+        let noName = list?.noName ?? 0
+        let others = max(0, failed - kept.count - noName)
         if others > 0 {
             parts.append("\(others) \(kept.isEmpty ? "" : "more ")failed \(others == 1 ? "entry needs" : "entries need") your attention in the menu.")
         }
+        if noName > 0 { parts.append(noNameText(noName) + " The menu has no button for \(noName == 1 ? "it" : "them").") }
         if parts.isEmpty { parts.append("Some saves are not finished.") }
         var buttons: [FailedSavesWindow<QuitChoice>.Button] = []
         if waits || stalled > 0 || kept.isEmpty { buttons.append(.init(choice: .wait, title: "Wait for uploads")) }

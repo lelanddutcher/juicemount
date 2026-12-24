@@ -7891,7 +7891,7 @@ func handleSpoolRecoverHTTP(w http.ResponseWriter, r *http.Request) {
 		// DESTRUCTIVE with confirm=true. Without it, only the list (FailedSaves).
 		if r.URL.Query().Get("confirm") == "true" {
 			deleted, bytes, err := spool.DiscardFailed(r.URL.Query().Get("list_id"))
-			if errors.Is(err, jmnfs.ErrFailedListChanged) {
+			if errors.Is(err, jmnfs.ErrFailedListChanged) || errors.Is(err, jmnfs.ErrTakeoutRuns) {
 				spoolRecoverError(w, http.StatusConflict, err)
 				return
 			} else if err != nil {

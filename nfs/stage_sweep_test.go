@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -143,5 +144,25 @@ func TestSweepLeavesAStageOfThisProcess(t *testing.T) {
 	n, err := d.SweepDrainStages(time.Now().Add(time.Hour))
 	if n != 1 || err != nil || exists(old) || !exists(stage.path) {
 		t.Fatalf("removed %d, %v; the old one is there: %v, the running one: %v", n, err, exists(old), exists(stage.path))
+	}
+}
+
+// A folder and a link with the name of a stage are not stages.
+func TestSweepRemovesOnlyFiles(t *testing.T) {
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	e := writeSpoolEntry(t, spool, "/proj/clip.mov", []byte("x"))
+	stage, folder, link := leaveStage(t, d, "proj", e.ID(), 1), leaveStage(t, d, "proj", e.ID(), 2), leaveStage(t, d, "proj", e.ID(), 3)
+	target := filepath.Join(t.TempDir(), "target")
+	if err := errors.Join(os.Remove(folder), os.Mkdir(folder, 0o755), os.Remove(link),
+		os.WriteFile(target, []byte("theirs"), 0o644), os.Symlink(target, link)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := d.SweepDrainStages(time.Now()); n != 1 || err != nil || exists(stage) {
+		t.Fatalf("removed %d, %v", n, err)
+	}
+	for _, p := range []string{folder, link, target} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("not a stage, and gone: %v", err)
+		}
 	}
 }

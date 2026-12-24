@@ -329,7 +329,10 @@ func (h *JuiceMountHandler) settleName(name string) error {
 		return nil
 	}
 	inode := statInode(fi)
-	if row != nil && row.IsDir == fi.IsDir() && row.Mode&os.ModeSymlink == fi.Mode()&os.ModeSymlink &&
+	// A half-written file is known by its number, so its row must have that one.
+	spool := h.spool.Load()
+	renumber := spool != nil && !fi.IsDir() && spool.stillHalfWritten(name, fi) && row != nil && row.Inode != inode
+	if row != nil && !renumber && row.IsDir == fi.IsDir() && row.Mode&os.ModeSymlink == fi.Mode()&os.ModeSymlink &&
 		(syntheticInode(row.Inode) || row.Inode == inode) &&
 		(row.IsDir || row.Size == fi.Size() && row.Mtime.Unix() == fi.ModTime().Unix()) {
 		return h.keepRow(row)

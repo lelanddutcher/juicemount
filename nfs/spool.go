@@ -93,6 +93,7 @@ type SpoolStore struct {
 	heldFaults sync.Map // nfs path -> row ID
 	// namesToShow are the names that must show the server's file (held_names.go).
 	namesToShow shownNames
+	halfWritten sync.Map   // numbers of the server's files that do not open (half_written.go)
 	takeoutMu   sync.Mutex // one TakeOutKept at a time
 	// Qualified conflict saves own a read-only local view, outside HasPending.
 	conflictMu       sync.RWMutex
@@ -1895,6 +1896,9 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 
 	log.Printf("spool recover: %+v", report)
 	s.bootSweep.Store(&bootSweepInventory{rows: rows})
+	if err := s.loadHalfWritten(); err != nil {
+		return report, fmt.Errorf("recover: %w", err)
+	}
 	s.releaseHeldNames()
 	return report, nil
 }

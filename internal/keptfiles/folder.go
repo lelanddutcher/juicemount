@@ -1,7 +1,7 @@
 // Package keptfiles puts files that are only on this Mac into a folder where a
 // person finds them: "JuiceMount files kept from <volume>/<date time>" in the
 // home folder. It never replaces a file, and it deletes nothing but the source
-// of a finished copy.
+// of a finished copy and its own unfinished copies.
 package keptfiles
 
 import (
@@ -295,6 +295,8 @@ func syncDir(dir string) error {
 	return f.Sync()
 }
 
+var errOtherUser = errors.New("this folder belongs to another user")
+
 func openOwn(dir int, name string) (int, error) {
 	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -302,7 +304,7 @@ func openOwn(dir int, name string) (int, error) {
 	}
 	var st unix.Stat_t
 	if err = unix.Fstat(fd, &st); err == nil && st.Uid != uint32(os.Getuid()) {
-		err = fmt.Errorf("%q belongs to another user", name)
+		err = fmt.Errorf("%q: %w", name, errOtherUser)
 	}
 	if err != nil {
 		_ = unix.Close(fd)

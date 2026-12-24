@@ -54,6 +54,7 @@ type FailedSave struct {
 	// ServerIncomplete: an upload stopped while it rewrote the server's file.
 	ServerIncomplete bool `json:"server_incomplete"`
 
+	half  uint64 // the number of that file on the server
 	file  string // the local copy, "" when there is none
 	row   *metadata.SpoolRow
 	mtime int64
@@ -115,8 +116,9 @@ func (s *SpoolStore) FailedSaves() ([]FailedSave, error) {
 			f.Kind = FailedRetry
 		default:
 			f.Kind = FailedKept
-			f.ServerIncomplete = r.RetiredBy == 0 && s.serverFileHalfWritten(r.ID)
 		}
+		f.half = s.halfWrittenFor(r)
+		f.ServerIncomplete = f.half != 0
 		out = append(out, f)
 	}
 	files, err := s.meta.ListSetAsideFiles(1 << 30)
@@ -161,8 +163,11 @@ var ErrFailedListChanged = errors.New("the list of failed saves changed; look at
 // only bytes. seen is the FailedListID of the list that the person agreed to;
 // with any other list nothing is deleted. A file without a name stays.
 func (s *SpoolStore) DiscardFailed(seen string) (deleted int, bytes int64, err error) {
-	s.takeoutMu.Lock()
+	if !s.takeoutMu.TryLock() {
+		return 0, 0, ErrTakeoutRuns // never later, when nobody waits for it any more
+	}
 	defer s.takeoutMu.Unlock()
+	defer s.endHalfWritten()
 	saves, err := s.FailedSaves()
 	if err != nil {
 		return 0, 0, err
@@ -203,8 +208,13 @@ func (s *SpoolStore) discard(f FailedSave) (took bool, err error) {
 		if err := s.meta.ForgetSetAsideFile(f.file); err != nil {
 			return false, err
 		}
-	} else if took, err := s.meta.DeleteFailed(f.row); err != nil || !took {
-		return false, err
+	} else {
+		if err := s.tellHalfWritten(f); err != nil {
+			return false, err
+		}
+		if took, err := s.meta.DeleteFailed(f.row); err != nil || !took {
+			return false, err
+		}
 	}
 	if f.file != "" {
 		if err = os.Remove(f.file); os.IsNotExist(err) {
@@ -280,11 +290,21 @@ func (s *SpoolStore) TakeOutKept(home, volume string, now time.Time) (KeptResult
 	if len(kept) == 0 {
 		return res, nil
 	}
+	defer s.endHalfWritten()
 	folder, err := keptfiles.Open(home, volume, now)
 	if err != nil {
 		return res, err
 	}
-	defer folder.Close()
+	if err := s.meta.NoteTakeoutFolder(folder.Path); err != nil {
+		folder.Close()
+		return res, err
+	}
+	defer func() {
+		folder.Close()
+		if err := s.meta.ForgetTakeoutFolder(folder.Path); err != nil {
+			log.Printf("spool: %v", err) // the next start finds nothing to clean
+		}
+	}()
 	for _, f := range kept {
 		at, err := s.takeOut(folder, f)
 		if err != nil {
@@ -319,6 +339,9 @@ func (s *SpoolStore) takeOut(folder *keptfiles.Folder, f FailedSave) (string, er
 	t := metadata.Takeout{Source: f.file, Dest: place.Path, Path: f.Path}
 	if f.row != nil {
 		t.SpoolID = f.row.ID
+		if err := s.tellHalfWritten(f); err != nil {
+			return "", err
+		}
 	}
 	_, err = s.meta.TakeOut(t, f.row, func() (bool, error) {
 		if err := takeoutFault("recorded"); err != nil {
@@ -363,6 +386,26 @@ func (s *SpoolStore) finishTakeouts() error {
 			s.namesToShow.add(t.Path, t.SpoolID)
 		}
 		jmlog.Info("spool: a save that was being moved to this Mac is there", "path", t.Path, "file", t.Dest)
+	}
+	return s.cleanTakeoutFolders()
+}
+
+// cleanTakeoutFolders removes the unfinished copies of a run that a stop ended.
+// Nobody copies into these folders now: each belongs to one run of this
+// database, and its lock allows one process.
+func (s *SpoolStore) cleanTakeoutFolders() error {
+	folders, err := s.meta.TakeoutFolders()
+	if err != nil {
+		return err
+	}
+	for _, folder := range folders {
+		if err := keptfiles.RemoveStopped(folder); err != nil {
+			log.Printf("spool: unfinished copies in %q stay until the next start: %v", folder, err)
+			continue
+		}
+		if err := s.meta.ForgetTakeoutFolder(folder); err != nil {
+			return err
+		}
 	}
 	return nil
 }
