@@ -75,6 +75,7 @@ type options struct {
 	journal      string   // powerwrite, powercheck: the journal of calls
 	cutNS        int64    // powercheck: the moment of the mark (UnixNano)
 	mb, pauses   int      // longcopy: the size in MB, and how often the writer stops
+	part         int      // longcopy: the KB of one WRITE
 	pause        time.Duration
 	over         bool // longcopy: over a file that the server has
 }
@@ -193,6 +194,7 @@ func runCase(args []string) int {
 	fs.StringVar(&o.change, "change", "replace", "pinchange: what the teammate does: "+strings.Join(pinChanges, ", "))
 	fs.IntVar(&o.rounds, "rounds", 10, "pinchange: how many folders are pinned; reopen: how many pauses; offlinemove: how many cuts (at most 5)")
 	fs.IntVar(&o.mb, "mb", 60, "longcopy: the size of the file in MB")
+	fs.IntVar(&o.part, "part", 1024, "longcopy: the KB of one WRITE")
 	fs.IntVar(&o.pauses, "pauses", 2, "longcopy: how often the writer sends a COMMIT and stops")
 	fs.DurationVar(&o.pause, "pause", 6500*time.Millisecond, "longcopy: for how long")
 	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")

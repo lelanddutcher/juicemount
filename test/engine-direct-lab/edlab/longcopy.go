@@ -27,10 +27,7 @@ import (
 // after 4, 8, 16 and then 30 s. The kernel's client of Linux comes back at once and
 // would hide the wait.
 
-const (
-	copyPart   = mib
-	copyAtOnce = 16
-)
+const copyAtOnce = 16
 
 // timedCalls keeps how long the calls of each kind took, with the waits after
 // "try later".
@@ -119,13 +116,14 @@ func (c *nfsCalls) commitOf(t *timedCalls, fh []byte) error {
 }
 
 // writeParts sends the parts from first to last of body, copyAtOnce at a time.
-func (c *nfsCalls) writeParts(t *timedCalls, fh, body []byte, first, last int) error {
+// writeParts sends body[first*each:last*each] in WRITEs of each bytes.
+func (c *nfsCalls) writeParts(t *timedCalls, fh, body []byte, each, first, last int) error {
 	parts, errs := make(chan int), make(chan error, copyAtOnce)
 	for range copyAtOnce {
 		go func() {
 			var failed error
 			for i := range parts {
-				part := body[i*copyPart : min((i+1)*copyPart, len(body))]
+				part := body[i*each : min((i+1)*each, len(body))]
 				if failed != nil {
 					continue
 				}
@@ -135,7 +133,7 @@ func (c *nfsCalls) writeParts(t *timedCalls, fh, body []byte, first, last int) e
 					Offset        uint64
 					Count, Stable uint32
 					Data          []byte
-				}{nfsHeader(nfsc.NFSProc3Write), fh, uint64(i * copyPart), uint32(len(part)), 0, part})
+				}{nfsHeader(nfsc.NFSProc3Write), fh, uint64(i * each), uint32(len(part)), 0, part})
 			}
 			errs <- failed
 		}()
@@ -267,7 +265,7 @@ func caseLongCopy(l *lab, r *result) {
 	size := l.mb * 1_000_000
 	const film = "film.mov"
 	rel := l.dir + "/" + film
-	mountWatch()
+	mountWatch("--read-only") // else JuiceFS writes the parts that a look read again as one
 	defer func() { _ = unix.Unmount(watchDir, unix.MNT_DETACH) }()
 	body, old := content(1, size), content(2, size)
 	must(os.WriteFile(filepath.Join(mate, l.dir, "other.txt"), content(3, 4096), 0o644), "another file")
@@ -287,14 +285,15 @@ func caseLongCopy(l *lab, r *result) {
 	must(err, "the folder")
 	other, err := calls.lookup(l.dir + "/other.txt")
 	must(err, "another file")
-	parts := (size + copyPart - 1) / copyPart
+	each := l.part << 10
+	parts := (size + each - 1) / each
 
 	// The same copy without a pause, removed before its upload begins.
 	must(calls.create(dir, "alone.mov"), "the copy to compare")
 	alone, err := calls.lookupIn(dir, "alone.mov")
 	must(err, "the copy to compare")
 	begin := time.Now()
-	must(calls.writeParts(&timedCalls{}, alone, body, 0, parts), "the copy to compare")
+	must(calls.writeParts(&timedCalls{}, alone, body, each, 0, parts), "the copy to compare")
 	aloneTook := time.Since(begin)
 	must(calls.remove(dir, "alone.mov"), "remove the copy to compare")
 
@@ -324,7 +323,7 @@ func caseLongCopy(l *lab, r *result) {
 			time.Sleep(l.pause)
 		}
 		step := time.Now()
-		werr = calls.writeParts(t, fh, body, n*parts/(l.pauses+1), (n+1)*parts/(l.pauses+1))
+		werr = calls.writeParts(t, fh, body, each, n*parts/(l.pauses+1), (n+1)*parts/(l.pauses+1))
 		if werr == nil {
 			werr = calls.commitOf(t, fh)
 		}

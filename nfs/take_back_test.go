@@ -75,21 +75,34 @@ func (a *offlineApp) atStep(name, step string, do func()) (came *atomic.Bool, do
 			}
 		})
 	}
-	testUploadStep = at
-	drainPreInstallHook = func(row *metadata.SpoolRow) { at("naming", row) }
-	drainPreOpenHook = func(row *metadata.SpoolRow) { at("opening", row) }
-	testEndHashed = func(e *SpoolEntry) { at("checksum", &metadata.SpoolRow{NFSPath: e.NFSPath()}) }
-	commit := a.drainer.onDrainCommit
-	a.drainer.onDrainCommit = func(item metadata.DrainCommitItem) (metadata.DrainCommitResult, error) {
-		at("ending", &metadata.SpoolRow{NFSPath: item.NFSPath})
-		return commit(item)
+	stepNow.Store(&at)
+	a.t.Cleanup(func() { none := func(string, *metadata.SpoolRow) {}; stepNow.Store(&none) })
+	now := func(step string, row *metadata.SpoolRow) { (*stepNow.Load())(step, row) }
+	if testUploadStep == nil { // else an upload may read them now
+		testUploadStep = now
+		drainPreInstallHook = func(row *metadata.SpoolRow) { now("naming", row) }
+		drainPreOpenHook = func(row *metadata.SpoolRow) { now("opening", row) }
+		testEndHashed = func(e *SpoolEntry) { now("checksum", &metadata.SpoolRow{NFSPath: e.NFSPath()}) }
 	}
-	a.t.Cleanup(func() { // after the app has stopped
-		testUploadStep, drainPreInstallHook, drainPreOpenHook, testEndHashed = nil, nil, nil, nil
-	})
+	if a.drainer != stepped {
+		stepped = a.drainer
+		commit := a.drainer.onDrainCommit
+		a.drainer.onDrainCommit = func(item metadata.DrainCommitItem) (metadata.DrainCommitResult, error) {
+			now("ending", &metadata.SpoolRow{NFSPath: item.NFSPath})
+			return commit(item)
+		}
+	}
 	return came, done
 }
 
+// stepNow is what atStep waits for, and stepped the drainer that it watches.
+var (
+	stepNow atomic.Pointer[func(step string, row *metadata.SpoolRow)]
+	stepped *Drainer
+)
+
+// noUploadSteps takes the hooks away after the app has stopped, so call it before the app
+// starts.
 func noUploadSteps(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() { testUploadStep, drainPreInstallHook, drainPreOpenHook, testEndHashed = nil, nil, nil, nil })
@@ -596,8 +609,8 @@ func TestAStopAfterAWriteStoppedTheUpload(t *testing.T) {
 	for _, step := range []string{"begin", "send", "sent", "dated", "naming", "named"} {
 		for _, over := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, over %v", step, over), func(t *testing.T) {
+				noUploadSteps(t)
 				eachStop(t, func(t *testing.T, a *offlineApp, how theStop) {
-					noUploadSteps(t)
 					versions := [][]byte{first, both}
 					var fh []byte
 					if over {
@@ -665,7 +678,9 @@ func TestAStoppedUploadSendsNoMore(t *testing.T) {
 	a := startOfflineApp(t)
 	const name = "clip.mov"
 	first, rest := patternedPayload(12<<20, 1), patternedPayload(256<<10, 2)
-	a.quick("the first part", func() bool { return a.c.save("/"+name, first) })
+	if !a.c.save("/"+name, first) {
+		t.Fatal("the first part failed")
+	}
 	_, fh := a.c.lookup("/" + name)
 	c := a.dial()
 	var row int64

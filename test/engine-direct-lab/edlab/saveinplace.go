@@ -22,12 +22,12 @@ import (
 // moment: the teammate's client keeps names and attributes for a second.
 const watchDir = "/watch"
 
-func mountWatch() {
+func mountWatch(more ...string) {
 	_ = unix.Unmount(watchDir, unix.MNT_DETACH)
 	must(os.MkdirAll(watchDir, 0o755), "watch folder")
-	cmd := exec.Command("juicefs", "mount", "-d", "redis://admin@"+proxyAddr(), watchDir, "--cache-dir", "/var/watch-cache",
+	cmd := exec.Command("juicefs", append([]string{"mount", "-d", "redis://admin@" + proxyAddr(), watchDir, "--cache-dir", "/var/watch-cache",
 		"--cache-size", "512", "--free-space-ratio", "0.01", "--no-usage-report", "--no-bgjob", "--log", "/var/watch.log",
-		"--enable-xattr", "--attr-cache", "0", "--entry-cache", "0", "--dir-entry-cache", "0")
+		"--enable-xattr", "--attr-cache", "0", "--entry-cache", "0", "--dir-entry-cache", "0"}, more...)...)
 	cmd.Env = append(os.Environ(), "META_PASSWORD="+secret("admin.pass"))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		fail("mount for the looks: %v: %s", err, lastLine(out))
