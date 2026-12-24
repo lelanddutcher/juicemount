@@ -38,6 +38,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
+	"github.com/juicedata/juicefs/pkg/jmlink"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/metric"
 	"github.com/juicedata/juicefs/pkg/usage"
@@ -573,6 +574,7 @@ func mount(c *cli.Context) error {
 	// stage 2: need the volume name to check if it's already mounted
 	// stage 3: the real service process
 	if stage != 1 {
+		jmlink.Prepare(os.Getenv(jmlink.Env)) // JuiceMount patch 0051
 		metaCli = meta.NewClient(addr, metaConf)
 		format, err = metaCli.Load(true)
 		if err != nil {
@@ -655,6 +657,7 @@ func mount(c *cli.Context) error {
 		logger.Fatalf("new session: %s", err)
 	}
 
+	defer jmlink.Start()() // JuiceMount patch 0051
 	metaCli.OnReload(func(fmt *meta.Format) {
 		updateFormat(c)(fmt)
 		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
