@@ -269,6 +269,13 @@ func TestHalfWrittenFileIsFinishedByItsUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	next, spool2, d := relaunch(t, jfs, spool, root)
+	// The feed brings the number of the server's file.
+	if _, err := next.handler.store.InsertFromFeed(metadata.MakeEntry(halfFile, false, 10<<10, time.Now(), ino)); err != nil {
+		t.Fatal(err)
+	}
+	if e := next.handler.store.LookupByPath(halfFile); e == nil || e.Inode != ino {
+		t.Fatalf("fixture: %+v", e)
+	}
 	if got, err := readsAs(next, halfFile); err != nil || got != string(whole) {
 		t.Fatalf("while it uploads, the local copy is read: %d bytes, %v", len(got), err)
 	}
@@ -279,6 +286,97 @@ func TestHalfWrittenFileIsFinishedByItsUpload(t *testing.T) {
 	requireReads(t, next, halfFile, string(whole), "after the upload")
 	if files, err := spool2.Meta().HalfWrittenFiles(); err != nil || len(files) != 0 {
 		t.Fatalf("records left: %v %v", files, err)
+	}
+}
+
+// The person is told about a save that does not know which file it replaces, while
+// another save stays on the list. The block ends with the save that was told.
+func TestHalfWrittenFileEndsWithTheSaveThatWasTold(t *testing.T) {
+	for _, how := range []string{"saved", "deleted"} {
+		t.Run(how, func(t *testing.T) {
+			jfs, spool, root, _ := halfUpload(t, true)
+			simulateNFSCreateThenWrite(t, jfs, "other.mov", []byte("another save"), 64<<10)
+			next, spool2, d := relaunch(t, jfs, spool, root)
+			drainPasses(t, d, 2)
+			db := next.handler.store.DB()
+			if _, err := db.Exec(`UPDATE spool_entries SET base_ino=0,base_mtime_ns=0,base_ctime_ns=0,base_len=0 WHERE nfs_path=?`, halfFile); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`UPDATE spool_entries SET replacement_witness=x'00' WHERE nfs_path='other.mov'`); err != nil {
+				t.Fatal(err) // it can be neither moved nor deleted
+			}
+			requireRefused(t, next, halfFile, "before")
+			if how == "saved" {
+				if res, err := spool2.TakeOutKept(t.TempDir(), "Studio", keptAt); err != nil || len(res.Saved) != 1 || !res.Saved[0].ServerIncomplete {
+					t.Fatalf("%+v %v", res, err)
+				}
+			} else {
+				saves, err := spool2.FailedSaves()
+				if err != nil || len(saves) != 2 {
+					t.Fatal(saves, err)
+				}
+				if n, _, err := spool2.DiscardFailed(FailedListID(saves)); n != 1 || err != nil {
+					t.Fatal(n, err)
+				}
+			}
+			drainPasses(t, d, 2)
+			if saves, err := spool2.FailedSaves(); err != nil || len(saves) != 1 || saves[0].Path != "other.mov" {
+				t.Fatalf("fixture: %+v %v", saves, err)
+			}
+			requireReads(t, next, halfFile, "half", "after")
+		})
+	}
+}
+
+// The menu says "damaged" only of the file that the newest save of the name shows.
+func TestHalfWrittenIsSaidOfTheRightSave(t *testing.T) {
+	for _, newer := range []bool{false, true} {
+		jfs, spool, root, ino := halfUpload(t, newer)
+		next, spool2, d := relaunch(t, jfs, spool, root)
+		drainPasses(t, d, 2)
+		saves, err := spool2.FailedSaves()
+		if err != nil || len(saves) != 1 || saves[0].half != ino {
+			t.Fatal(saves, err)
+		}
+		older := *saves[0].row
+		older.RetiredBy = older.ID + 1
+		if got := spool2.halfWrittenFor(&older); got != 0 {
+			t.Errorf("an older save of the name says %d", got)
+		}
+		// A teammate removed the file. Nothing on the storage is damaged now.
+		if err := os.Remove(filepath.Join(root, halfFile)); err != nil {
+			t.Fatal(err)
+		}
+		next, spool2, d = relaunch(t, next, spool2, root)
+		drainPasses(t, d, 2)
+		if _, err := readsAs(next, halfFile); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the file that a teammate removed: %v", err)
+		}
+		requireDamaged(t, spool2, false, "after a teammate removed the file")
+	}
+}
+
+// The half file has the length and the date of the entry in the file list, and
+// that entry still has a temporary number. The file is known all the same.
+func TestHalfWrittenFileThatLooksUnchanged(t *testing.T) {
+	jfs, spool, root, ino := halfUpload(t, false)
+	e := jfs.handler.store.LookupByPath(halfFile)
+	if e == nil || !syntheticInode(e.Inode) {
+		t.Fatalf("fixture: %+v", e)
+	}
+	server := filepath.Join(root, halfFile)
+	if err := os.WriteFile(server, patternedPayload(int(e.Size), 9), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(server, e.Mtime, e.Mtime); err != nil {
+		t.Fatal(err)
+	}
+	next, spool2, d := relaunch(t, jfs, spool, root)
+	drainPasses(t, d, 2)
+	requireRefused(t, next, halfFile, "after the start")
+	requireDamaged(t, spool2, true, "after the start")
+	if e := next.handler.store.LookupByPath(halfFile); e == nil || e.Inode != ino {
+		t.Fatalf("the entry has another number: %+v", e)
 	}
 }
 

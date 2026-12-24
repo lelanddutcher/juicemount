@@ -90,6 +90,31 @@ func TestHalfWrittenRecord(t *testing.T) {
 	}
 	half("the person was told")
 
+	// An older failed save of the name goes. The newer one still shows the file.
+	older := row("g")
+	must(s.ClaimDrainBaseOver(older, 20, 1, 1, 1))
+	if ok, err := s.MarkFailed(older, "x"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	newer, err := s.Insert("g", "/spool/g newer")
+	must(err)
+	must(s.MarkReady(newer, 4, make([]byte, 32)))
+	r, err := s.Get(older)
+	must(err)
+	if ok, err := s.DeleteFailed(r); err != nil || !ok || r.RetiredBy == 0 {
+		t.Fatal(ok, err, r.RetiredBy)
+	}
+	half("an older save of the name is gone", 20)
+	if _, err := s.StillHalfWritten(20, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.StillHalfWritten(20, 2, 1); err != nil || got {
+		t.Fatal(got, err)
+	}
+	if _, err := s.DeleteActiveByPath("g"); err != nil {
+		t.Fatal(err)
+	}
+
 	// No unfinished save is left, so nothing could end the record any more.
 	must(s.ClaimDrainBaseOver(other, 16, 1, 1, 1))
 	must(s.DropHalfWritten())

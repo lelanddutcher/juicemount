@@ -236,8 +236,18 @@ func TestRemoveStopped(t *testing.T) {
 	if err := RemoveStopped(empty.Path); err != nil {
 		t.Errorf("a folder that is gone: %v", err)
 	}
-	if err := RemoveStopped(filepath.Join(home, "Documents", "x")); err != nil {
+	theirs := filepath.Join(home, "Documents", "x", name)
+	if err := os.MkdirAll(filepath.Dir(theirs), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(theirs, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveStopped(filepath.Dir(theirs)); err != nil {
 		t.Errorf("another folder: %v", err)
+	}
+	if _, err := os.Lstat(theirs); err != nil {
+		t.Errorf("cleaned a folder of the person: %v", err)
 	}
 	if err := RemoveStopped(filepath.Join(home, "not there", FolderPrefix+"Studio", "x")); err == nil {
 		t.Error("a home folder that is away counts as clean")
