@@ -1,7 +1,6 @@
 package metadata
 
 import (
-	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -438,8 +437,10 @@ type Store struct {
 	clientsKept atomic.Bool
 	// The database's log, for FlushLog; no path for a database in memory.
 	logPath string
-	logMu   sync.Mutex
+	logRun  sync.Mutex // one flush at a time; guards logFile
 	logFile *os.File
+	logMu   sync.Mutex
+	logNext *logFlush // the flush that has not begun
 	// openCreates: see SetOpenCreates.
 	openCreates atomic.Pointer[func(path string) bool]
 	// clientBack: when the first NFS request of this start came.
@@ -1425,12 +1426,12 @@ func (s *Store) Close() error {
 	if err := s.db.Close(); err != nil {
 		return err
 	}
-	s.logMu.Lock()
+	s.logRun.Lock()
 	if s.logFile != nil {
 		_ = s.logFile.Close()
 		s.logFile = nil
 	}
-	s.logMu.Unlock()
+	s.logRun.Unlock()
 	if s.fileLock != nil {
 		return s.fileLock.Close()
 	}
@@ -3028,29 +3029,41 @@ func (s *Store) setSizeExact(entryPath string, size int64, mtime time.Time, publ
 // the FUSE chmod alone is lost on a spool-pending file (not yet on FUSE) and
 // can be clobbered by os.Create's 0644 on drain. Mirrors UpdateSize's
 // write-then-cache shape (writeMu for SQLite, mu for the cache map).
+//
+// It returns when the mode is on disk: the mode of a save that waits is nowhere
+// else, and the upload takes it from here.
 func (s *Store) UpdateMode(entryPath string, mode fs.FileMode) error {
+	changed, err := s.updateMode(entryPath, mode)
+	if err != nil || !changed {
+		return err
+	}
+	if err := s.FlushLog(); err != nil {
+		return fmt.Errorf("the mode of %q is not on disk: %w", entryPath, err)
+	}
+	return nil
+}
+
+func (s *Store) updateMode(entryPath string, mode fs.FileMode) (changed bool, err error) {
 	perm := uint32(mode & fs.ModePerm)
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if handled, err := s.updateBoundSidecarModeLocked(entryPath, mode); handled {
-		return err
+		return false, err
 	}
 	s.mu.RLock()
 	e, known := s.pathCache[entryPath]
 	same := known && uint32(e.Mode&fs.ModePerm) == perm
 	s.mu.RUnlock()
 	if same {
-		return nil // each CREATE brings the mode that its row has already
+		return false, nil // each CREATE brings the mode that its row has already
 	}
-	// On disk before the answer: the mode of a save that waits is nowhere
-	// else, and the upload takes it from here.
-	_, err := s.execDurable(
+	_, err = s.db.Exec(
 		`UPDATE entries SET mode = (mode & ~511) | ? WHERE path = ?`,
 		perm, entryPath,
 	)
 	if err != nil {
-		return fmt.Errorf("update mode %q: %w", entryPath, err)
+		return false, fmt.Errorf("update mode %q: %w", entryPath, err)
 	}
 
 	s.mu.Lock()
@@ -3064,47 +3077,52 @@ func (s *Store) UpdateMode(entryPath string, mode fs.FileMode) error {
 	}
 	s.mu.Unlock()
 
-	return nil
+	return true, nil
 }
 
-// execDurable runs one statement and returns when it is on disk. The pool's
-// connections differ: one commits without a flush of the log (synchronous=
-// NORMAL), and a statement on it is lost by a power cut until another
-// connection flushes. This takes a connection, makes it flush, and gives it back
-// as it was: that one connection is what keeps copies of small files fast.
-func (s *Store) execDurable(query string, args ...any) (_ sql.Result, err error) {
-	const full = 2
-	ctx := context.Background()
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	var was int
-	if err := conn.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&was); err != nil {
-		return nil, err
-	}
-	if was < full {
-		if _, err := conn.ExecContext(ctx, `PRAGMA synchronous=FULL`); err != nil {
-			return nil, err
-		}
-		defer func() {
-			if _, rerr := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA synchronous=%d`, was)); err == nil {
-				err = rerr
-			}
-		}()
-	}
-	return conn.ExecContext(ctx, query, args...)
-}
-
-// FlushLog puts every change that the database has answered on disk, with one
-// flush of its log. A request that is several transactions calls it at its end.
+// FlushLog puts every change that the database has answered on disk. A request that
+// is several transactions calls it at its end.
+//
+// The pool's own commits are not enough for that. One connection answers before its
+// log is on disk (synchronous=NORMAL), which keeps copies of small files fast. The
+// others call fsync, and on macOS that leaves the bytes in the cache of the disk. This
+// is Go's Sync, which empties that cache (F_FULLFSYNC) and is slow. So calls that come
+// while a flush runs share the next one: it begins after their changes were made.
 func (s *Store) FlushLog() error {
 	if s.logPath == "" {
 		return nil
 	}
 	s.logMu.Lock()
-	defer s.logMu.Unlock()
+	f := s.logNext
+	if f == nil {
+		f = &logFlush{done: make(chan struct{})}
+		s.logNext = f
+		go func() {
+			s.logRun.Lock() // the flush that runs ends
+			defer s.logRun.Unlock()
+			s.logMu.Lock()
+			s.logNext = nil // from here on a change may come too late for this one
+			s.logMu.Unlock()
+			f.err = s.syncLog()
+			close(f.done)
+		}()
+	}
+	s.logMu.Unlock()
+	<-f.done
+	return f.err
+}
+
+// logFlush is one flush of the log and all who wait for it.
+type logFlush struct {
+	done chan struct{}
+	err  error
+}
+
+// testLogSync is the flush of the log (tests count and hold it).
+var testLogSync = (*os.File).Sync
+
+// syncLog flushes the log. The caller holds logRun.
+func (s *Store) syncLog() error {
 	if s.logFile == nil {
 		f, err := os.OpenFile(s.logPath, os.O_RDWR, 0)
 		if err != nil {
@@ -3112,7 +3130,7 @@ func (s *Store) FlushLog() error {
 		}
 		s.logFile = f
 	}
-	return s.logFile.Sync()
+	return testLogSync(s.logFile)
 }
 
 // ClearLocalOnly marks an entry as no longer local-only (confirmed in Redis).

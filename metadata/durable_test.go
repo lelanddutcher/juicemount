@@ -1,46 +1,101 @@
 package metadata
 
 import (
-	"context"
+	"errors"
+	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// The connection that answers without a flush stays as it is after a statement
-// that needs one: it is what keeps copies of small files fast.
-func TestDurableStatementLeavesTheFastConnection(t *testing.T) {
+// countLogFlushes counts the flushes of the log. hold, if not nil, runs before each.
+func countLogFlushes(t *testing.T, hold func()) *atomic.Int64 {
+	t.Helper()
+	var n atomic.Int64
+	was := testLogSync
+	testLogSync = func(f *os.File) error {
+		n.Add(1)
+		if hold != nil {
+			hold()
+		}
+		return was(f)
+	}
+	t.Cleanup(func() { testLogSync = was })
+	return &n
+}
+
+// A mode is on disk before the answer, by a flush that empties the cache of the
+// disk on macOS too. SQLite's own commit does not.
+func TestModeIsFlushed(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "meta.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	s.db.SetMaxOpenConns(1)
-	for end := time.Now().Add(10 * time.Second); s.db.Stats().OpenConnections > 1; time.Sleep(time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatal("the pool keeps more than one connection")
-		}
+	if err := s.Insert(MakeEntry("a.txt", false, 0, time.Now(), 4711)); err != nil {
+		t.Fatal(err)
 	}
-	level := func() (n int) {
-		if err := s.db.QueryRowContext(context.Background(), `PRAGMA synchronous`).Scan(&n); err != nil {
+	written := func() (n int) {
+		if err := s.db.QueryRow(`SELECT mode FROM entries WHERE path='a.txt'`).Scan(&n); err != nil {
+			t.Error(err)
+		}
+		return n & 0o777
+	}
+	n := countLogFlushes(t, func() {
+		if written() != 0o600 {
+			t.Error("the flush came before the mode was in the log")
+		}
+	})
+	if err := s.UpdateMode("a.txt", 0o600); err != nil || n.Load() != 1 {
+		t.Fatalf("%d flushes, %v", n.Load(), err)
+	}
+	if err := s.UpdateMode("a.txt", 0o600); err != nil || n.Load() != 1 {
+		t.Fatalf("the same mode again: %d flushes, %v", n.Load(), err)
+	}
+	testLogSync = func(*os.File) error { return errors.New("the disk is full") }
+	if err := s.UpdateMode("a.txt", 0o640); err == nil {
+		t.Fatal("a mode that is not on disk was answered as done")
+	}
+}
+
+// Calls that come while a flush runs share the next one, and none of them returns
+// before a flush that began after it was called.
+func TestFlushesOfTheLogAreShared(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	begun, goOn := make(chan struct{}, 10), make(chan struct{})
+	n := countLogFlushes(t, func() { begun <- struct{}{}; <-goOn })
+	first := make(chan error, 1)
+	go func() { first <- s.FlushLog() }()
+	<-begun // the first flush runs; what comes now can be too late for it
+	const others = 20
+	rest := make(chan error, others)
+	for range others {
+		go func() { rest <- s.FlushLog() }()
+	}
+	time.Sleep(50 * time.Millisecond)
+	goOn <- struct{}{}
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	<-begun
+	select {
+	case <-rest:
+		t.Fatal("a call returned before its flush had ended")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(goOn)
+	for range others {
+		if err := <-rest; err != nil {
 			t.Fatal(err)
 		}
-		return n
 	}
-	if _, err := s.db.Exec(`PRAGMA synchronous=NORMAL`); err != nil {
-		t.Fatal(err)
-	}
-	before := level()
-	if _, err := s.execDurable(`UPDATE entries SET mode=mode`); err != nil {
-		t.Fatal(err)
-	}
-	if after := level(); after != before {
-		t.Fatalf("synchronous is %d after a durable statement, was %d", after, before)
-	}
-	for range 2 {
-		if err := s.FlushLog(); err != nil {
-			t.Fatalf("the log: %v", err)
-		}
+	if n.Load() > 3 {
+		t.Fatalf("%d flushes for one call and %d that came together", n.Load(), others)
 	}
 }
 
