@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -560,4 +562,36 @@ func TestReplacedFileIsNotUnreadForTheNewOne(t *testing.T) {
 	a.online()
 	a.nothingWaits(20 * time.Second)
 	a.endsAs(map[string][]byte{"y": teamTheirs, "y (conflict)": moveOld})
+}
+
+// A metered link has one slot for all uploads. The upload that meets a teammate's
+// version gives it back before the conflict copy is sent, or no save leaves this Mac
+// any more, until the app starts again.
+func TestConflictCopyDoesNotWaitForItsOwnSlot(t *testing.T) {
+	for _, size := range []int{900, 3 << 20} {
+		t.Run(fmt.Sprint(size, " bytes"), func(t *testing.T) {
+			defer forceNetClassForTest(t, netprofile.ClassMetered)()
+			if n := backgroundFUSEDataWidth(); n != 1 {
+				t.Fatalf("%d slots on a metered link, this test needs 1", n)
+			}
+			ours, theirs := patternedPayload(size, 2), patternedPayload(700, 7)
+			e := startTwoEditors(t, 900)
+			e.save(ours)
+			swapFile(t, e.dest, theirs)
+			ended := make(chan struct{})
+			go func() { defer close(ended); e.drain() }()
+			select {
+			case <-ended:
+			case <-time.After(20 * time.Second):
+				t.Error("the upload waits for its own slot")
+				go e.d.Stop(time.Second) // ends the wait, so that the test can clean up
+				<-ended
+				return
+			}
+			if used, _ := fuseDataGateDepth(); used != 0 {
+				t.Errorf("%d slots are still held", used)
+			}
+			e.ends(theirs, ours)
+		})
+	}
 }

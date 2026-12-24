@@ -1008,10 +1008,14 @@ func TestDrainDirectSameBytesAfterAnotherMac(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !d.drainDirect(d.nsRoute(), mustRow(t, spool, e.ID()), src, dest, time.Time{}, tainted, &drainPhases{}) {
+		row := mustRow(t, spool, e.ID())
+		if !d.drainDirect(d.nsRoute(), row, src, dest, time.Time{}, tainted, &drainPhases{}) {
 			t.Error("sent on to the stage path")
 		}
 		_ = src.Close()
+		if next, ok := d.besideNext.LoadAndDelete(row.ID); ok { // what drainOneRoute does after it
+			d.drainOne(next.(*metadata.SpoolRow))
+		}
 		if entries, _ := os.ReadDir(filepath.Dir(dest)); (len(entries) == 2) != tainted {
 			t.Errorf("tainted=%v: %d names", tainted, len(entries))
 		}

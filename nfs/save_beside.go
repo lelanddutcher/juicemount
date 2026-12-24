@@ -60,7 +60,7 @@ func (d *Drainer) saveBeside(rt drainRoute, row *metadata.SpoolRow, stage *drain
 		return
 	}
 	if next := d.claimRow(moved); next != nil {
-		d.drainOneRoute(rt, next)
+		d.besideNext.Store(row.ID, next) // drainOneRoute takes it when this upload has given its slot back
 	}
 }
 

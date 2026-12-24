@@ -168,6 +168,7 @@ type Drainer struct {
 	onPendingDirNameTaken     func(string) (string, error) // spooled_mkdir.go
 	mediaGateWaiters          atomic.Int32                 // media-lane drains waiting for a gate slot
 	mediaGateHeld             atomic.Int32                 // media-lane drains holding a gate slot
+	besideNext                sync.Map                     // row id -> the claimed row of the conflict copy that its save became
 	smallReserveHeld          atomic.Int32                 // small-lane drains holding a reserved slot
 	onDrainEffects            func(metadata.DrainCommitItem, metadata.DrainCommitResult, *os.File, []byte) error
 	onDrainSucceeded          func(string)
@@ -1582,7 +1583,18 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	d.drainOneRoute(d.nsRoute(), row)
 }
 
+// drainOneRoute drains row, and then the conflict copy that its save became
+// (saveBeside). An upload holds a slot of the data gate, and a metered link has one
+// for all: a copy that is sent from inside the upload would wait for it for ever.
 func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
+	for row != nil {
+		d.drainRow(rt, row)
+		next, _ := d.besideNext.LoadAndDelete(row.ID)
+		row, _ = next.(*metadata.SpoolRow)
+	}
+}
+
+func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 	if d.onDrainCommit == nil && (d.batch == nil || d.onBatchDrainComplete == nil) {
 		d.holdCompletion(row, errors.New("exact-size completion hook not wired"))
 		return
