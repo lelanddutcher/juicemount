@@ -108,7 +108,12 @@ with every write up to the last flush before the mark and none after it. The
 server starts on that disk with another boot id, and `powercheck` looks for
 every call that had returned before the mark. A round passes when nothing
 that a program was told is missing or different, no file holds bytes that no
-program wrote under its name, and the files reach the server. It needs
+program wrote under its name, and the files reach the server. A file whose
+program had not returned must not be on the server with only a part of its
+bytes. Two things are allowed and counted: a date that was younger than 2 s
+(`dates_younger_than_2s_lost`), and a finished file that nothing but a COMMIT
+of whole blocks speaks for, set aside and named to the person
+(`told_and_set_aside_in_doubt`). It needs
 `sudo` without a password for `losetup`, `dmsetup`, `mkfs.ext4` and `mount`,
 and up to 10 GB of disk for a round, in `ED_POWER_DIR`. The disk is ext4; a
 Mac has APFS.
@@ -117,6 +122,11 @@ A cut at a moment of chance comes after some other flush nearly always. So
 `run.sh power last [CALL...]` has one writer and cuts at once after its last
 call: `file`, `save`, `mkdir`, `rename`, `remove`, `date` or `mode` (without
 a name, one round for each). That call is the one that must be there.
+
+`run.sh power alone [ROUNDS]` has one writer that copies 8 GiB and asks for a
+COMMIT after each 64 MiB, as macOS does by itself in a large copy. No other
+call flushes the disk. The cut comes in the middle, soon after a COMMIT. Half
+the file must not be on the server.
 
 90 s is how long the server lets a read wait for a lost backend
 (`pin.OfflineReadStallWindow`).

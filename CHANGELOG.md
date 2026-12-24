@@ -332,25 +332,23 @@
 - Reading a file in the moment in which its upload ends gives the file. The
   application could get "input/output error" or "no such file" for a file that
   was there.
-- A crash of the app's background service no longer breaks a copy or a save
-  that is running. The Mac keeps the volume, the service starts again, and
-  every program goes on: macOS sends again what the service had not made safe.
-  Until now each open file gave "Stale file handle" after such a crash, for as
-  long as the volume stayed mounted.
-- A file whose copy had just ended when the service crashed, or when the Mac
-  lost power, is in its folder afterwards and is uploaded. Until now every
-  file of the last six seconds was set aside, and its folder showed 0 bytes.
-  With each "make this safe" of macOS the service now notes on the local copy
-  which bytes are safe, in the same write to the disk. After a power cut it
-  uploads exactly those. A save that a program had not ended, and that
-  nothing can continue, is still set aside with all its bytes. So is a save
-  that wrote into a file on the server, when the Mac lost power before its
-  upload.
-- A date or a mode that a program sets on a file that waits for its upload
-  survives a power cut that comes in the next moment. `JM_DATE_FLUSH=0` leaves
-  the date to the next write of the disk, as before.
-- `JM_KEEP_EXPORT=0` gives every start of the service a new volume identity,
-  as before: after a crash the app then mounts the volume again.
+- Files that a program had finished when the app's background service crashed,
+  or when the Mac lost power, are in their folders afterwards and are
+  uploaded. Until now every file of the last six seconds was set aside, and
+  its folder showed 0 bytes. With each "make this safe" of macOS the service
+  now notes on the local copy which bytes are safe, in the same write to the
+  disk. The volume itself is mounted again after a crash, as before: a program
+  that was in the middle of a file gets an error.
+- The same holds offline. While the Mac had no link, no save counted as
+  finished, so a crash or a power cut put aside everything that was saved
+  since the link went.
+- Half a file does not become the file on the server. macOS also asks to make
+  bytes safe in the middle of a large copy. So the service uploads a file after
+  a crash only when something else shows that its program had ended: it closed
+  the file, gave it its date or its last name, or sent nothing more for a
+  second. A file in doubt is set aside with all its bytes, and the app says so.
+- The dates of files that wait for their upload are safe one second after they
+  are set, also in a power cut. A new mode is safe at once.
 - A new folder no longer fails with "file exists" when the service answered
   "try again later" to the first request and macOS sent it again.
 - A program that keeps a backup of its file (Blender does) no longer gets a

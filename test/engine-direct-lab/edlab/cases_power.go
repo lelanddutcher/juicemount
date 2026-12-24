@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -481,7 +482,8 @@ func casePowerCheck(l *lab, r *result) {
 	// cut can be shorter: then it holds the first bytes of that program, as on
 	// any disk after a power cut, or none.
 	var odd []string
-	seen, partial, unreadable := 0, 0, 0
+	seen, partial, unreadable, twice := 0, 0, 0, 0
+	conflictName := regexp.MustCompile(` \(conflict [^)]*\)`)
 	_ = filepath.Walk(filepath.Join(vol, l.dir), func(path string, fi os.FileInfo, err error) error {
 		if err != nil || fi.IsDir() {
 			return nil
@@ -489,6 +491,12 @@ func casePowerCheck(l *lab, r *result) {
 		seen++
 		rel, _ := filepath.Rel(vol, path)
 		got, _, err := sumFile(path)
+		if own := conflictName.ReplaceAllString(rel, ""); own != rel && err == nil && contains(allSHAs[own], got) {
+			// Its upload had ended, and the disk of the cut does not know it: the
+			// same file twice. The base does the same; it is counted.
+			twice++
+			return nil
+		}
 		if _, flying := inFlight[rel]; err != nil && (flying || since[rel] > 0) {
 			unreadable++ // set aside: its name answers so until the person decides
 		} else if err != nil {
@@ -527,6 +535,7 @@ func casePowerCheck(l *lab, r *result) {
 	r.set("told_and_set_aside_in_doubt", asideInDoubt)
 	r.set("files_seen", seen)
 	r.set("in_flight_files_shorter", partial)
+	r.set("uploaded_twice_as_a_conflict_copy", twice)
 	r.set("set_aside_in_its_folder", unreadable)
 	r.set("lost", len(lost))
 	detail := fmt.Sprintf("%d things lost or wrong of %d names", len(lost), len(names))
