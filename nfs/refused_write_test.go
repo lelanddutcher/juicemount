@@ -562,6 +562,52 @@ func TestFileIsNotUploadedWhileItsWriteIsAwaited(t *testing.T) {
 	}
 }
 
+// The same when the WRITE did not get its turn in time: another operation had the
+// name, or the WRITEs before it took too long (a busy machine: the first part of
+// a file was uploaded with a hole at its end, and the program got an I/O error).
+func TestFileIsNotUploadedWhileALateWriteIsAwaited(t *testing.T) {
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "200")
+	for _, what := range []string{"the name is busy", "a WRITE before it takes long"} {
+		a, c := startQuietApp(t)
+		body := patternedPayload(20<<10, 5)
+		if !c.save("/x", body[:10<<10]) {
+			t.Fatal(c.log)
+		}
+		_, fh := c.lookup("/x")
+		h := a.srv.Handler()
+		var free func()
+		if what == "the name is busy" {
+			op := h.namespace.begin([]string{"x"})
+			if op == nil {
+				t.Fatal("busy already")
+			}
+			free = func() { op.finish(nil) }
+		} else {
+			var err error
+			if free, err = h.continuations.acquire("x", time.Now().Add(5*time.Second), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st := c.writeOnceAt(fh, 10<<10, body[10<<10:])
+		free()
+		if st != stJukebox {
+			t.Fatalf("%s: status %d, want try later", what, st)
+		}
+		if a.idleSave("x").finalizeIfIdle(30 * time.Second) {
+			t.Errorf("%s: the file was finished while its WRITE was awaited", what)
+		}
+		if st := c.writeOnceAt(fh, 10<<10, body[10<<10:]); st != stOK {
+			t.Fatalf("%s: the WRITE again: %d", what, st)
+		}
+		if !a.idleSave("x").finalizeIfIdle(30 * time.Second) {
+			t.Errorf("%s: the file is not finished after its WRITE came", what)
+		}
+		if n := a.uploaded(40 * time.Second); n != 0 || !bytes.Equal(a.volume("x"), body) {
+			t.Errorf("%s: %d wait, the volume has %d bytes", what, n, len(a.volume("x")))
+		}
+	}
+}
+
 // idleSave returns the save at name, as if its last WRITE was 40 s ago.
 func (a *timeoutApp) idleSave(name string) *SpoolEntry {
 	a.t.Helper()

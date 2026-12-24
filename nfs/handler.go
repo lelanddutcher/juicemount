@@ -4618,7 +4618,7 @@ func (jfs *juiceFS) OpenFile(filename string, flag int, perm os.FileMode) (billy
 func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, cohort *continuationFS, deadline time.Time) (file billy.File, err error) {
 	write := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
 	if write {
-		defer func() { jfs.noteWait(err) }()
+		defer func() { jfs.noteWait(err); jfs.holdForLate(filename, err) }()
 	}
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
 		return nil, err
