@@ -2,12 +2,12 @@
   "archive_sha256": "9351a0655185f4a48accae2ae3af70db932de1ee38acfa4f153e3050b817806d",
   "binary": {
     "bundle_path": "Contents/MacOS/juicefs",
-    "ldflags": "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=e0032b2ae5e9-jm32 -X github.com/juicedata/juicefs/pkg/version.revisionDate=2025-12-02",
+    "ldflags": "-s -w -X github.com/juicedata/juicefs/pkg/version.revision=e0032b2ae5e9-jm36 -X github.com/juicedata/juicefs/pkg/version.revisionDate=2025-12-02",
     "package": ".",
     "tags": "nogateway,nowebdav,nocos,nobos,nohdfs,noibmcos,noobs,nooss,noqingstor,nosftp,noswift,noazure,nogs,noufile,nob2,nonfs,nodragonfly,nosqlite,nomysql,nopg,notikv,nobadger,noetcd",
     "upstream_commit": "e0032b2ae5e9603403ca955eed7d05426f6f2f8c",
     "upstream_tag": "v1.3.1",
-    "version_output": "juicefs version 1.3.1+2025-12-02.e0032b2ae5e9-jm32"
+    "version_output": "juicefs version 1.3.1+2025-12-02.e0032b2ae5e9-jm36"
   },
   "files": {
     "LICENSE": {
@@ -507,7 +507,7 @@
       "upstream_sha256": "95c7c7ce661adcff3e77bb9ae28a3e421503f13c1a3dd86150babd60e606a04e"
     },
     "pkg/meta/redis.go": {
-      "sha256": "608453634b800caf52283777ef64b08c5765d1d8000c11dcd28d2bf084b19894",
+      "sha256": "dae8406485b62996972b64a996f97be99ab970c00062c7223168dfcaf27f3554",
       "upstream_sha256": "2aa585ced13b1385adbe0bbcfb5a11f603d9f7cab3a017d827cf1148d0860456"
     },
     "pkg/meta/redis_bak.go": {
@@ -1157,6 +1157,8 @@
     "pkg/meta/jm_refresh_test.go": "cad76793e36cc581323341ec6a569a8314b9d28a8ae7f85d592859e56193b2f9",
     "pkg/meta/jm_reserved_inode.go": "1b5e0d26e9cafc6d685fe04e9625af0212ecc08b06f9f2d1123af8f9431c65d8",
     "pkg/meta/jm_reserved_inode_test.go": "bac1a7ec4e51fe895d2539df45f8e3afd80231c8c7cecd7540db5a025ea59652",
+    "pkg/meta/jm_trash_hour.go": "e1ea45866597ffe83ed2b6681b8585c7deecdf868ac94b492e5acf2437e06639",
+    "pkg/meta/jm_trash_hour_test.go": "49035cf7fb0b86af8591a23745836a5b8352cd4bd944ac3b2f20de1315123d7a",
     "pkg/meta/redis_birth.go": "2f1bc40448c3aa7a8eca1d580e78242d87957695d9f3c41db77a978dca9a2d8b",
     "pkg/meta/redis_birth_test.go": "0b14d67d11963426e82ddb1812e4e14206ff4413b1b0d4b02cceff020c68c2b6",
     "pkg/meta/redis_jm_ahead.go": "1b93d6a6b2a453ec7e243085d9e08119d1282eae01d205ed973b98402bede16c",
@@ -1261,7 +1263,8 @@
     "patches/0042-jmengine-step5-write-ops.patch": "53a27cb643ed3df52a5d385a23b0a697944c8d80ce7692cf4efb1daa5c1b009f",
     "patches/0043-sync-login-from-environment.patch": "9795b7e46ed3786e8d2e0309f522a0807e37befd22a22fa9a7fc237507881ce4",
     "patches/0044-control-exchange-answers.patch": "a14cc16fcde1eee1c762064a1fefc3c2e0ad74de7a578814864e3089841ba466",
-    "patches/0046-rename-on-a-far-link.patch": "3b5870eed8d900632d54f321a2d1261ac49b17a91a4a3574b018158dad751934"
+    "patches/0046-rename-on-a-far-link.patch": "3b5870eed8d900632d54f321a2d1261ac49b17a91a4a3574b018158dad751934",
+    "patches/0050-trash-folder-before-the-rename.patch": "e8304833a13ba0adca446b88ba8e8a10dde8b2c4696d43975a322e2905eb14f6"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",

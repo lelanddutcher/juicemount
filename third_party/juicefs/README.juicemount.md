@@ -357,3 +357,11 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **What the proxy sees.** Plain reads, WATCH, the script `scriptResolve` by its checksum, and the MULTI/EXEC of a rename as before. Nothing in the proxy changed; `internal/respproxy/rename_ahead_test.go` runs every new form through the enforcing proxy.
 - **Gates.** `pkg/meta/redis_jm_ahead_test.go` (`TestJMRename*`, `TestJMAskAhead*`, `TestJMNoDirQuotas`, `TestJMScriptStaysAfterALinkError`), `pkg/vfs/jm_ask_ahead_test.go` (`TestJMAskAhead*`), `pkg/jmengine/server_path_test.go` (`TestJMResolve*`, `TestJMRenameGuess*`), `cmd/jm_engine_door_path_test.go` (`TestJMDoorResolve`), run with `-race`; `test/engine-direct-lab`, case `renamekinds`.
 - **Version.** The build suffix moved to `-jm32`. The app works with an older juicefs: it asks once, gets EINVAL, and renames as before. The Manager still requires only `-jm3` or later, `-jm29` for SFTP and WebDAV destinations with a password.
+
+## Patch 0050
+
+`patches/0050-trash-folder-before-the-rename.patch` keeps a rename from waiting for itself. The trash has one folder for each hour, and the first client that throws something away in an hour makes it. Upstream's `doRename` makes it inside the transaction of the rename that replaces a file. A transaction holds one of 1,024 locks, chosen by a hash of its first key. Where the folder of the rename and the trash have the same lock, the rename waited for ever, and with it every later change in all folders with that lock, until the mount or the helper started again. 1 of 1,024 folders is such a folder.
+- **The cure** (`pkg/meta/jm_trash_hour.go`, used in `doRename`). The rename uses the folder of this hour when this client knows it. If not, the transaction ends before it wrote anything, the folder is found or made, and the rename starts again. The name of the folder is taken once for a rename, so the turn of an hour changes nothing. `doUnlink` and `doRmdir` always asked before their transaction.
+- **Cost.** The first replacing rename of an hour takes a few round trips more. A rename that replaces nothing asks for no trash folder, as before.
+- **Gates.** `pkg/meta/jm_trash_hour_test.go`: `TestJMFirstReplaceOfAnHour` (does not end without the patch), `TestJMTrashFolderOnlyForAReplace`.
+- **Version.** The build suffix moved to `-jm36`. Nothing asks for it.
