@@ -56,6 +56,35 @@ Before it measures a profile, `measure.py` checks it. 60 pings must average
 within about 10% of the RTT. A UDP iperf3 probe in each direction must arrive
 at 80–105% of the rate cap. If either fails, the run stops and says why.
 
+## Real Macs through the door
+
+Two or more real Macs can use the lab's server at the same time. They need no
+tunnel and no administrator rights. Set the lab up with the address of this host
+that the Macs can reach:
+
+```sh
+JMLAB_DOOR=192.0.2.10 test/remote-lab/lab.sh up
+test/remote-lab/lab.sh shape abroad          # the profile of the "far" way
+test/remote-lab/lab.sh door near 192.0.2.21  # this Mac is beside the server
+test/remote-lab/lab.sh door far  192.0.2.22  # this one is 200 ms away
+test/remote-lab/lab.sh door cut  192.0.2.22  # and now it has no link
+```
+
+The Macs use `redis://admin@192.0.2.10:36379/1` and the object store address
+`http://192.0.2.10:39000/jmlab` (in the app: the setting for another storage
+address; `juicefs mount --bucket`). `near`, `far` and `cut` work while the Mac
+works. A change between near and far ends its open connections, as a change of
+the network does. A cut does not: the packets are lost, and after it the
+connections go on.
+
+Only a Mac that `lab.sh door` has named gets an answer. The ports are open on the
+one address that you give, with the lab's throwaway passwords, until
+`lab.sh down`. `JMLAB_DOOR_REDIS_PORT` and `JMLAB_DOOR_S3_PORT` change them.
+
+Checked with a Mac on the same wired network: a new request to the object store
+takes 2 ms near and 404 ms far with the `abroad` profile (one trip to connect, one
+for the answer).
+
 ## Run it
 
 You need Docker with Compose v2, Python 3, and a Linux kernel with FUSE.
