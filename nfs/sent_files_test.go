@@ -83,6 +83,11 @@ func (a *offlineApp) move(from, to string) {
 	a.quick("mv "+from+" "+to, func() bool { return a.c.rename("/"+from, "/"+to) })
 }
 
+// admission decides from now on whether an upload gets a name; admit is the app's answer.
+func (a *offlineApp) admission(at func(admit func(string) *namespaceOperation, name string) *namespaceOperation) {
+	a.atAdmission.Store(&at)
+}
+
 // noneKept checks that no record of a begun upload is left, and no copy.
 func (a *offlineApp) noneKept() {
 	a.t.Helper()
@@ -301,13 +306,12 @@ func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
 				a.onServer("/x", with(head, sentOld))
 				a.known("x")
 				var hold atomic.Bool
-				ask := a.drainer.onDrainAdmission
-				a.drainer.onDrainAdmission = func(name string) *namespaceOperation {
+				a.admission(func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
 					if hold.Load() && name == "x" {
 						return nil
 					}
-					return ask(name)
-				}
+					return admit(name)
+				})
 				hold.Store(true)
 				teammate := func(now bool) {
 					if now && theirs != nil {
@@ -405,14 +409,13 @@ func TestTeammatesNewFileUnderTheFormerName(t *testing.T) {
 			})
 			tc.then(a)
 			var once atomic.Bool
-			ask := a.drainer.onDrainAdmission
-			a.drainer.onDrainAdmission = func(name string) *namespaceOperation {
-				op := ask(name)
+			a.admission(func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
+				op := admit(name)
 				if tc.late && name == "x" && op != nil && once.CompareAndSwap(false, true) {
 					replace(t, a)
 				}
 				return op
-			}
+			})
 			a.online()
 			a.ends(tc.want)
 			a.noneKept()
@@ -458,18 +461,18 @@ func TestBegunUploadGetsAnotherNameDuringTheMove(t *testing.T) {
 	a.begunUpload("x", firstPart(t))
 	a.move("x", "y")
 	var once atomic.Bool
-	ask := a.drainer.onDrainAdmission
-	a.drainer.onDrainAdmission = func(name string) *namespaceOperation {
+	a.admission(func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
 		if name == "y" && once.CompareAndSwap(false, true) {
 			a.offline()
 			a.move("y", "w")
 			a.online()
 		}
-		return ask(name)
-	}
+		return admit(name)
+	})
 	a.online()
+	untilTrue(t, "the upload ends", func() bool { return a.waiting() == 0 })
+	a.noneKept() // the upload to w did not have to wait for it
 	a.ends(map[string][]byte{"w": sentFirst})
-	a.noneKept()
 	if !once.Load() {
 		t.Error("the file was not moved")
 	}
@@ -517,7 +520,8 @@ func TestSetAsideSaveKeepsTheServersFile(t *testing.T) {
 	if err != nil || row == nil {
 		t.Fatal(row, err)
 	}
-	if _, err := a.store.DB().Exec(`UPDATE spool_entries SET drain_state='failed' WHERE id=?`, row.ID); err != nil {
+	// As after a kill: such a save is not tried again by itself.
+	if _, err := a.store.DB().Exec(`UPDATE spool_entries SET drain_state='failed', qualification_hold='test' WHERE id=?`, row.ID); err != nil {
 		t.Fatal(err)
 	}
 	a.online()

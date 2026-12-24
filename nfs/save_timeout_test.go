@@ -29,13 +29,16 @@ import (
 // timeoutApp is one run of the app over a plain folder that stands for the
 // volume: the real store, spool, drainer and NFS server.
 type timeoutApp struct {
-	t       *testing.T
-	dir     string
-	store   *metadata.Store
-	srv     *Server
-	spool   *SpoolStore
-	drainer *Drainer
-	atPhase atomic.Value // func(phase, name string): where an operation is
+	// atAdmission, when set, decides whether an upload, or a new folder, gets a name. admit is the
+	// app's own answer. It can change while the uploads run.
+	atAdmission atomic.Pointer[func(admit func(string) *namespaceOperation, name string) *namespaceOperation]
+	t           *testing.T
+	dir         string
+	store       *metadata.Store
+	srv         *Server
+	spool       *SpoolStore
+	drainer     *Drainer
+	atPhase     atomic.Value // func(phase, name string): where an operation is
 }
 
 func init() { rpc.DefaultReadTimeout = 5 * time.Minute } // the client must not send a call again by itself
@@ -78,6 +81,16 @@ func startTimeoutAppOn(t *testing.T, dir string, eng Engine) *timeoutApp {
 	if err := a.srv.Start(); err != nil { // refuses while an upload runs, so before the drainer
 		t.Fatal(err)
 	}
+	held := func(admit func(string) *namespaceOperation) func(string) *namespaceOperation {
+		return func(name string) *namespaceOperation {
+			if at := a.atAdmission.Load(); at != nil {
+				return (*at)(admit, name)
+			}
+			return admit(name)
+		}
+	}
+	a.drainer.SetOnDrainAdmission(held(a.drainer.onDrainAdmission))
+	a.drainer.SetOnDirAdmission(held(a.drainer.onDirAdmission))
 	a.drainer.Start()
 	return a
 }
