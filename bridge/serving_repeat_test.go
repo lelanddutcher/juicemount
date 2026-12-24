@@ -159,6 +159,11 @@ func TestTheServiceGoesOnAfterTheAppsFailedStart(t *testing.T) {
 
 // No answer in time is no "no": the service asks itself again.
 func TestALateAnswerDoesNotStopTheAutomaticStart(t *testing.T) {
+	for _, item := range os.Environ() { // Start refuses the JM_ variables that CI sets
+		if key, _, _ := strings.Cut(item, "="); strings.HasPrefix(key, "JM_") {
+			t.Setenv(key, "")
+		}
+	}
 	late := forwardServiceCall
 	old, oldPath := callServingProcess, servingSocketPath
 	t.Cleanup(func() { callServingProcess, servingSocketPath = old, oldPath })
