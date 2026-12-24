@@ -36,8 +36,10 @@ const (
 	halfPart = 512 << 10 // one WRITE
 )
 
-// halfWays is how much of what came was asked to be safe when the end comes.
-var halfWays = []string{"no COMMIT", "a COMMIT after each 4 MiB", "at once after a COMMIT"}
+// halfWays is how much of what came was asked to be safe when the end comes. In the last
+// one the bytes end in the middle of a block. For a new file that COMMIT is the end; the
+// server must know that this file is not new.
+var halfWays = []string{"no COMMIT", "a COMMIT after each 4 MiB", "at once after a COMMIT in the middle of a block"}
 
 type nfsCalls struct{ v *nfsc.Target }
 
@@ -121,6 +123,9 @@ func (c *nfsCalls) writeHalf(rel string, body []byte, way, stopAt int, committed
 	}
 	for i, off := 0, 0; off < len(body); i, off = i+1, off+halfPart {
 		part := body[off:min(off+halfPart, len(body))]
+		if way == 2 && i == stopAt {
+			part = part[:len(part)-1234]
+		}
 		if _, err := c.call("WRITE", &struct {
 			rpc.Header
 			FH            []byte
