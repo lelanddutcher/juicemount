@@ -27,7 +27,7 @@ func mountWatch() {
 	must(os.MkdirAll(watchDir, 0o755), "watch folder")
 	cmd := exec.Command("juicefs", "mount", "-d", "redis://admin@"+proxyAddr(), watchDir, "--cache-dir", "/var/watch-cache",
 		"--cache-size", "512", "--free-space-ratio", "0.01", "--no-usage-report", "--no-bgjob", "--log", "/var/watch.log",
-		"--attr-cache", "0", "--entry-cache", "0", "--dir-entry-cache", "0")
+		"--enable-xattr", "--attr-cache", "0", "--entry-cache", "0", "--dir-entry-cache", "0")
 	cmd.Env = append(os.Environ(), "META_PASSWORD="+secret("admin.pass"))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		fail("mount for the looks: %v: %s", err, lastLine(out))
@@ -129,7 +129,7 @@ func caseSaveInPlace(l *lab, r *result) {
 	put("note.txt", content(2, 900_000))
 	put("big.log", content(3, 8*mib))
 	put("tagged.sh", content(4, 50_000))
-	must(errors.Join(os.Chmod(at(mate, "tagged.sh"), 0o750), unix.Setxattr(at(mate, "tagged.sh"), "user.tag", []byte("red"), 0)), "a mode and an attribute")
+	must(errors.Join(os.Chmod(at(mate, "tagged.sh"), 0o750), unix.Setxattr(at(watchDir, "tagged.sh"), "user.tag", []byte("red"), 0)), "a mode and an attribute")
 	teammates := 20
 	for i := range teammates {
 		put(fmt.Sprintf("theirs-%02d.txt", i), content(uint64(100+i), 40_000))
@@ -238,7 +238,7 @@ func caseSaveInPlace(l *lab, r *result) {
 	got, n, serr = sumFile(at(mate, "tagged.sh"))
 	r.check("a file with an attribute: the server has the new bytes", err == nil && drained == nil && got == sum(last), "%d bytes, %s %s %s", n, errText(err), errText(serr), errText(drained))
 	tag := make([]byte, 10)
-	n2, terr := unix.Getxattr(at(mate, "tagged.sh"), "user.tag", tag)
+	n2, terr := unix.Getxattr(at(watchDir, "tagged.sh"), "user.tag", tag)
 	fi, serr := os.Stat(at(mate, "tagged.sh"))
 	r.check("its mode and attribute stay", serr == nil && fi.Mode().Perm() == 0o750 && string(tag[:max(n2, 0)]) == "red", "%v, %q, %s %s", fi, tag[:max(n2, 0)], errText(terr), errText(serr))
 

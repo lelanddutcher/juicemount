@@ -164,8 +164,9 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 			return nil, nil
 		}
 		var ok bool
-		if base, epoch, ok = h.baseOver(filename, row); !ok && !offline {
-			return nil, nil
+		var err error
+		if base, epoch, ok, err = h.baseOver(filename, row); err != nil || (!ok && !offline) {
+			return nil, err
 		}
 		if !cut && base.Len != 0 {
 			return nil, nil // the row is behind: the file has bytes, and they stay
@@ -194,35 +195,43 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 	return save, nil
 }
 
-// baseOver is the file on the server that a save over the file of row e replaces, as
-// this Mac knows it. ok is false for a file that has to be changed directly, and when
-// nobody can say what the server has.
-func (h *JuiceMountHandler) baseOver(name string, e *metadata.Entry) (base metadata.SpoolBase, epoch uint64, ok bool) {
+// baseOver is the file on the server that a save over the file of row e replaces.
+// Without a link, and when nobody answers (a slow link, the first seconds after a
+// start), it is what this Mac knows. ok is false for a file that has to be changed
+// directly. The error says "try later".
+func (h *JuiceMountHandler) baseOver(name string, e *metadata.Entry) (base metadata.SpoolBase, epoch uint64, ok bool, err error) {
 	d := h.drainer.Load()
 	if d == nil {
-		return base, 0, false
+		return base, 0, false, nil
 	}
 	leases := d.ProjectLeases()
 	epoch = leases.EpochFor(name)
 	leases.Touch(name)
-	if pin.IsOffline() {
-		// What the server has now counts when the upload starts (openDrainTargetOnce).
-		if base = h.knownBase(e, localSave{}); base.Kind == metadata.SpoolBaseReplace {
-			base.Keep = true
-			return base, epoch, true
+	offline := pin.IsOffline()
+	if !offline {
+		base, st, err := d.baseOfRow(name, e)
+		if err == nil {
+			if base.Kind != metadata.SpoolBasePresent || !ordinaryFile(&st) {
+				return base, epoch, false, nil
+			}
+			if d.nsRoute().active() { // baseNow has done it for the mount
+				base, _ = d.shownBase(name, e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
+			}
+			base.Kind, base.Keep = metadata.SpoolBaseReplace, true
+			return base, epoch, true, nil
 		}
-		base, epoch = d.probeBase(name)
-		return base, epoch, false
+		jmlog.Info("the server does not say which file this save replaces; the upload compares it with what this Mac knows", "path", name, "error", err.Error())
 	}
-	base, st, err := d.baseOfRow(name, e)
-	if err != nil || base.Kind != metadata.SpoolBasePresent || !ordinaryFile(&st) {
-		return base, epoch, false
+	// What the server has now counts when the upload starts (openDrainTargetOnce).
+	if base = h.knownBase(e, localSave{}); base.Kind == metadata.SpoolBaseReplace {
+		base.Keep = true
+		return base, epoch, true, nil
 	}
-	if d.nsRoute().active() { // baseNow has done it for the mount
-		base, _ = d.shownBase(name, e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
+	if !offline {
+		return base, epoch, false, errFUSETimeout
 	}
-	base.Kind, base.Keep = metadata.SpoolBaseReplace, true
-	return base, epoch, true
+	base, epoch = d.probeBase(name)
+	return base, epoch, false, nil
 }
 
 // leavesUpload reports whether a save is complete, waits for its upload or is in it,

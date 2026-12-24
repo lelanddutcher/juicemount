@@ -472,7 +472,7 @@ func TestLimitOfRefusedWrites(t *testing.T) {
 			var passed atomic.Int64
 			h.refusedWrites.now = func() time.Time { return time.Unix(1000+passed.Load(), 0) }
 			file := func() []byte {
-				if !c.save("/x", nil) {
+				if !c.save("/x", []byte("1234")) { // an empty one takes a WRITE in the local copy
 					t.Fatal(c.log)
 				}
 				_, fh := c.lookup("/x")
