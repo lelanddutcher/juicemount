@@ -2068,7 +2068,7 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		// re-read the authoritative value and let the backend decide. Costs one
 		// round trip, and only on the rare shrink — an append-only write stream
 		// (the common case) never takes this path at all.
-		if rc.takenNumber(&evt) {
+		if rc.notByNumber(&evt) {
 			return
 		}
 		existing := rc.store.LookupByPath(evt.Path)
@@ -2186,10 +2186,13 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		oldRow := rc.store.LookupByPath(evt.OldPath)
 		if oldRow != nil && !evt.IsDir && !oldRow.IsDir && syntheticInode(evt.Inode) && !oldRow.LocalOnly {
 			// The sender has only a temporary inode yet; the handles this mirror
-			// gave out carry the one it knows.
-			evt.Inode = oldRow.Inode
+			// gave out carry the one it knows. The event has the size of a save
+			// that may not be uploaded yet; the file that moved is the one we know.
+			evt.Inode, evt.Size = oldRow.Inode, oldRow.Size
+			evt.Mtime, evt.MtimeNsec = oldRow.Mtime.Unix(), uint32(oldRow.Mtime.Nanosecond())
+			rc.requeueFolderOf(evt.Path)
 		}
-		if rc.takenNumber(&evt) {
+		if rc.notByNumber(&evt) {
 			return
 		}
 		verdict := renameRow
