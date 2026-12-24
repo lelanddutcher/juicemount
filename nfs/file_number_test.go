@@ -197,3 +197,26 @@ func TestAnotherFileHasAnotherNumber(t *testing.T) {
 		})
 	}
 }
+
+// A save by rename waits, and a folder read brings back the row of the file that it
+// replaces. The listing has the number of the save all the same, as GETATTR has.
+func TestListedNumberOfASaveWhoseRowIsTheReplacedFile(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x.txt", patternedPayload(9000, 1))
+	a.known("x.txt")
+	replaced := a.store.LookupByPath("x.txt").Inode
+	a.uploads(false)
+	a.saveByRename("x.txt", patternedPayload(5000, 5))
+	number, _ := a.c.named("before", "x.txt")
+	read := *a.store.LookupByPath("x.txt")
+	read.Inode = replaced
+	if err := a.store.Insert(&read); err != nil {
+		t.Fatal(err)
+	}
+	if row := a.store.LookupByPath("x.txt"); row.Inode == number {
+		t.Fatal("the row is the save's, so this proves nothing")
+	}
+	if now, _ := a.c.named("after a folder read", "x.txt"); now != number {
+		t.Errorf("the save has number %d, before %d", now, number)
+	}
+}

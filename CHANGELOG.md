@@ -21,6 +21,8 @@
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients
   answered "Stale file handle" from then on.
+- After such a save an open program could still read the old bytes of the file
+  for some seconds. The app now closes the replaced file when the upload ends.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the

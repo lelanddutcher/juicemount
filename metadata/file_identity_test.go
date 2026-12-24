@@ -138,8 +138,9 @@ func TestEndOfAnUploadMovesTheRowToTheUploadedFile(t *testing.T) {
 		{"the row is the save's", save, save, 0, save},
 		{"the save's number is not known, the row is local", save, 0, 0, save},
 		{"the save's number is not known, the row is the replaced file's", 42, 0, 0, uploaded},
-		{"a save over the file, uploaded as a new one", 42, 42, 0, 42},
-		{"the row has a former inode of the save's file", 42, save, 42, 42},
+		{"a save over the file, uploaded as a new one", 42, 42, 0, uploaded},
+		{"the row has a former inode of the save's file", 42, save, 42, uploaded},
+		{"a local row of a file that the save replaced", save, save, 42, save},
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			s, spool := openStoreWithSpool(t)
@@ -176,13 +177,20 @@ func TestEndOfAnUploadMovesTheRowToTheUploadedFile(t *testing.T) {
 				t.Errorf("the folder counts %d files and %d bytes, want 1 and 4096", files, s.subtreeBytes["."])
 			}
 			var wantDropped []uint64
+			own := tc.row == tc.save || tc.row == tc.was // the row was of the save's file
+			if tc.was != 0 {
+				wantDropped = []uint64{tc.was}
+			}
 			if tc.want != tc.row {
 				wantDropped = []uint64{tc.row}
 				if at := s.LookupByInode(tc.row); at == nil || at.Path != name {
 					t.Errorf("the replaced file's handle leads to %+v, want the name", at)
 				}
-				if s.SameFile(tc.row, uploaded) {
-					t.Error("the replaced file and the uploaded one are said to be one file")
+				if s.SameFile(tc.row, uploaded) != own {
+					t.Errorf("the file of the row and the uploaded one are said to be one file: %v", !own)
+				}
+				if shown := s.ShownInode(uploaded); own && shown != tc.row {
+					t.Errorf("programs see number %x, before the upload it was %x", shown, tc.row)
 				}
 			}
 			if !slices.Equal(dropped, wantDropped) {
