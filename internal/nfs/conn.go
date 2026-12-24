@@ -352,7 +352,8 @@ func (c *conn) serve(ctx context.Context) {
 				case <-connCtx.Done():
 					return
 				}
-				defer func() { <-c.Server.writeSem }()
+				w.slot = &writeSlot{sem: c.Server.writeSem, held: true}
+				defer w.slot.leave()
 			}
 			if admission == rpcAdmissionMutation && c.Server.mutationSem != nil {
 				select {
@@ -370,8 +371,13 @@ func (c *conn) serve(ctx context.Context) {
 			// before the ~40s soft-mount timeout aborts the client's copy with
 			// "error 100060". defer (not an inline call after c.handle) so the
 			// entry is always cleared, even if the handler panics.
-			ifid := inflightRegister(inflightOpName(w.req))
-			defer inflightDone(ifid)
+			// A WRITE that waits for its turn does not hang (writeSlot).
+			if w.slot != nil {
+				w.slot.track(inflightOpName(w.req))
+			} else {
+				ifid := inflightRegister(inflightOpName(w.req))
+				defer inflightDone(ifid)
+			}
 			err := c.handle(connCtx, w)
 			elapsed := time.Since(start)
 			respErr := w.finish(connCtx)
@@ -485,11 +491,11 @@ func (c *conn) serializeWrites(ctx context.Context) {
 // from beginning until done is called.
 type BusyName interface {
 	error
-	AwaitName() (done func(), err error)
+	AwaitName(ctx context.Context) (done func(), err error)
 }
 
-func afterTheWrite(busy BusyName, refused error, again func() error) error {
-	done, err := busy.AwaitName()
+func afterTheWrite(ctx context.Context, busy BusyName, refused error, again func() error) error {
+	done, err := busy.AwaitName(ctx)
 	if err != nil {
 		return refused
 	}
@@ -532,7 +538,7 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 	}
 	appError := run()
 	if busy := (BusyName)(nil); appError != nil && body != nil && !w.responded && onlyLooks(w.req) && errors.As(appError, &busy) {
-		appError = afterTheWrite(busy, appError, func() error {
+		appError = afterTheWrite(ctx, busy, appError, func() error {
 			_, _ = body.Seek(begin, io.SeekStart)
 			return run()
 		})
@@ -622,6 +628,41 @@ type response struct {
 	err       error
 	errorFmt  func(error) RPCError
 	req       *request
+	slot      *writeSlot // of a WRITE; nil: the server has no limit for them
+}
+
+// writeSlot is the place of a WRITE among those that run. A WRITE that waits for
+// its turn at a file gives the place to WRITEs of other files.
+type writeSlot struct {
+	sem  chan struct{}
+	held bool
+	op   string
+	id   uint64 // in the list of requests that may hang (inflight.go)
+}
+
+func (s *writeSlot) track(op string) { s.op, s.id = op, inflightRegister(op) }
+
+func (s *writeSlot) leave() {
+	if s != nil && s.held {
+		inflightDone(s.id)
+		s.held = false
+		<-s.sem
+	}
+}
+
+// comeBack waits for a place. It fails when the client has gone.
+func (s *writeSlot) comeBack(ctx context.Context) error {
+	if s == nil || s.held {
+		return nil
+	}
+	select {
+	case s.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	s.held = true
+	s.track(s.op)
+	return nil
 }
 
 func (w *response) writeXdrHeader() error {

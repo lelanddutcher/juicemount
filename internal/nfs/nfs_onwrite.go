@@ -39,9 +39,11 @@ type WriteAnnouncer interface {
 // WriteOrderer is a filesystem in which only one WRITE at a time may change a
 // file. WriteTurn waits for the turn of a WRITE to filename. The turn lasts
 // until done is called: over the open, the write, the close and the attributes
-// of the reply. The error is that of a WRITE that the client sends again.
+// of the reply. waits is called once if the WRITE has to wait. The error is that
+// of a WRITE that the client sends again; it also ends the wait of a WRITE whose
+// connection is gone, because the client sends that one again too.
 type WriteOrderer interface {
-	WriteTurn(filename string) (done func(), err error)
+	WriteTurn(ctx context.Context, filename string, waits func()) (done func(), err error)
 }
 
 func onWrite(ctx context.Context, w *response, userHandle Handler) error {
@@ -70,11 +72,14 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 			return &NFSStatusError{NFSStatusROFS, os.ErrPermission}
 		}
 		if o, ok := fs.(WriteOrderer); ok {
-			turn, err := o.WriteTurn(fs.Join(path...))
+			turn, err := o.WriteTurn(ctx, fs.Join(path...), w.slot.leave)
 			if err != nil {
 				return nfsStatusErrorFrom(err)
 			}
 			done = turn
+			if err := w.slot.comeBack(ctx); err != nil {
+				return &NFSStatusError{NFSStatusJukebox, err}
+			}
 		}
 		if writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req); err != nil {
 			done() // not while the reason is looked for

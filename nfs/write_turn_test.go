@@ -2,8 +2,11 @@ package nfs
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,14 +34,18 @@ func (c *saveClient) header(proc uint32) rpc.Header {
 }
 
 func (c *saveClient) writeOnce(fh []byte, off int64, data []byte) (status uint32, err error) {
-	return c.once(nfsc.NFSProc3Write, &struct {
+	return c.once(nfsc.NFSProc3Write, c.writeCall(fh, off, data))
+}
+
+func (c *saveClient) writeCall(fh []byte, off int64, data []byte) any {
+	return &struct {
 		rpc.Header
 		FH       []byte
 		Offset   uint64
 		Count    uint32
 		How      uint32
 		Contents []byte
-	}{c.header(nfsc.NFSProc3Write), fh, uint64(off), uint32(len(data)), 2, data})
+	}{c.header(nfsc.NFSProc3Write), fh, uint64(off), uint32(len(data)), 2, data}
 }
 
 func (c *saveClient) getAttrOnce(fh []byte) (uint32, error) {
@@ -72,29 +79,107 @@ func (x *oldHandleCase) slowWrites(d time.Duration) {
 	x.p.srv.Handler().testBeforeInPlaceMutation = func(string, string) error { time.Sleep(d); return nil }
 }
 
-// macOS sends up to 16 WRITEs of a file at once, and one that is refused comes
-// again after 4 to 30 s. So each has to get through at its first try.
+// macOS sends up to 128 WRITEs of a file at once, and one that is refused comes
+// again after 4 to 30 s. So each has to get through at its first try. While they
+// wait, WRITEs of other files go on.
 func TestWritesInPlaceTakeTurns(t *testing.T) {
 	runOldHandleCases(t, map[string]func(x *oldHandleCase){"": func(x *oldHandleCase) {
+		const n, size = 128, 4 << 10
 		x.uploadedFile()
-		fh := x.c.handleOf(x.T, x.name)
-		x.slowWrites(20 * time.Millisecond)
-		want := patternedPayload(16*64<<10, 3)
+		fh, other := x.c.handleOf(x.T, x.name), x.c.create(x.T, "/other.txt", nil)
+		free := make(chan struct{})
+		x.p.srv.Handler().testBeforeInPlaceMutation = func(string, string) error { <-free; return nil }
+		want := patternedPayload(n*size, 3)
 		var wg sync.WaitGroup
-		for i := range 16 {
+		for i := range n {
 			c := x.p.dial()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if status, err := c.writeOnce(fh, int64(i)*64<<10, want[i*64<<10:(i+1)*64<<10]); status != 0 || err != nil {
+				if status, err := c.writeOnce(fh, int64(i)*size, want[i*size:(i+1)*size]); status != 0 || err != nil {
 					x.Errorf("WRITE %d: status %d, %v", i, status, err)
 				}
 			}()
 		}
+		x.waiting(n - 1)
+		at := time.Now()
+		if status, err := x.c.writeOnce(other, 0, oneLine); status != 0 || err != nil || time.Since(at) > 5*time.Second {
+			x.Errorf("a WRITE of another file: status %d, %v, after %v", status, err, time.Since(at))
+		}
+		close(free)
 		wg.Wait()
 		if got := x.onVolume(x.name); !bytes.Equal(got, want) {
-			x.Errorf("the file has %d bytes and they are not the ones that were written", len(got))
+			x.Error("the file does not have the bytes that were written")
 		}
+	}})
+}
+
+// waiting returns when n WRITEs wait for their turn. It gives up before
+// writeTurnPatience ends their wait.
+func (x *oldHandleCase) waiting(n int) {
+	x.Helper()
+	gate := &x.p.srv.Handler().writeTurns
+	for end := time.Now().Add(12 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		gate.mu.Lock()
+		have := gate.waiters
+		gate.mu.Unlock()
+		if have == n {
+			return
+		}
+		if time.Now().After(end) {
+			x.Fatalf("%d WRITEs wait, want %d", have, n)
+		}
+	}
+}
+
+func (x *oldHandleCase) nothingInTheLine() {
+	x.Helper()
+	gate := &x.p.srv.Handler().writeTurns
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	if len(gate.lanes) != 0 || gate.waiters != 0 || gate.inFlight != 0 {
+		x.Errorf("something is left in the line: %d lanes, %d waiters, %d in flight", len(gate.lanes), gate.waiters, gate.inFlight)
+	}
+}
+
+// A WRITE whose connection is gone does not run later: the client has sent it
+// again, and maybe a newer one, on the next connection.
+func TestAWriteOfAClosedConnectionDoesNotRun(t *testing.T) {
+	runOldHandleCases(t, map[string]func(x *oldHandleCase){"": func(x *oldHandleCase) {
+		body := x.uploadedFile()
+		fh := x.c.handleOf(x.T, x.name)
+		done, err := x.p.srv.Handler().writeTurns.acquire(x.name[1:], time.Now().Add(time.Second), nil)
+		if err != nil {
+			x.Fatal(err)
+		}
+		// Not the RPC client: its Close can panic.
+		call, conn := new(bytes.Buffer), net.Conn(nil)
+		if err = xdr.Write(call, &struct {
+			Xid, Type uint32
+			Body      any
+		}{1, 0, x.c.writeCall(fh, 0, oneLine)}); err == nil {
+			conn, err = net.Dial("tcp", x.p.srv.Addr())
+		}
+		if err == nil {
+			_, err = conn.Write(append(binary.BigEndian.AppendUint32(nil, 1<<31|uint32(call.Len())), call.Bytes()...))
+		}
+		if err != nil {
+			x.Fatal(err)
+		}
+		x.waiting(1)
+		conn.Close()
+		x.waiting(0)
+		done()
+		if got := x.onVolume(x.name); !bytes.Equal(got, body) {
+			x.Error("the WRITE changed the file after its client had left")
+		}
+		// The client leaves in the moment in which the WRITE gets the turn.
+		gone, leave := context.WithCancel(context.Background())
+		leave()
+		if _, err := (&juiceFS{handler: x.p.srv.Handler()}).WriteTurn(gone, x.name, nil); !errors.Is(err, errFUSETimeout) {
+			x.Errorf("the turn of a WRITE whose client has left: %v", err)
+		}
+		x.nothingInTheLine()
 	}})
 }
 
@@ -147,19 +232,17 @@ func TestALookGetsBetweenWritesInPlace(t *testing.T) {
 	}})
 }
 
-// A WRITE that does not get its turn in time is sent again by the client, and
-// one that never ends does not hold the others for ever.
-func TestAWriteThatWaitsTooLongIsSentAgain(t *testing.T) {
-	old := writeTurnWait
-	writeTurnWait = 200 * time.Millisecond
-	t.Cleanup(func() { writeTurnWait = old })
+// A WRITE waits as long as the line moves, and is sent again by the client when
+// the one before it hangs.
+func TestAWriteWaitsWhileTheLineMoves(t *testing.T) {
+	const patience, each, n = 400 * time.Millisecond, 100 * time.Millisecond, 10
+	old := writeTurnPatience
+	writeTurnPatience = patience
+	t.Cleanup(func() { writeTurnPatience = old })
 	runOldHandleCases(t, map[string]func(x *oldHandleCase){"": func(x *oldHandleCase) {
 		body := x.uploadedFile()
 		fh := x.c.handleOf(x.T, x.name)
 		gate := &x.p.srv.Handler().writeTurns
-		if gate.limit != writeTurnWaiterCap {
-			x.Errorf("%d WRITEs may wait, want %d", gate.limit, writeTurnWaiterCap)
-		}
 		done, err := gate.acquire(x.name[1:], time.Now().Add(time.Second), nil)
 		if err != nil {
 			x.Fatal(err)
@@ -171,14 +254,20 @@ func TestAWriteThatWaitsTooLongIsSentAgain(t *testing.T) {
 			x.Error("the refused WRITE changed the file")
 		}
 		done()
-		if status, err := x.c.writeOnce(fh, 0, oneLine); status != 0 || err != nil {
-			x.Errorf("the same WRITE later: status %d, %v", status, err)
+		x.slowWrites(each)
+		var wg sync.WaitGroup
+		for i := range n {
+			c := x.p.dial()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if status, err := c.writeOnce(fh, 0, oneLine); status != 0 || err != nil {
+					x.Errorf("WRITE %d of a line of %v: status %d, %v", i, n*each, status, err)
+				}
+			}()
 		}
-		gate.mu.Lock()
-		defer gate.mu.Unlock()
-		if len(gate.lanes) != 0 || gate.waiters != 0 || gate.inFlight != 0 {
-			x.Errorf("something is left in the line: %d lanes, %d waiters, %d in flight", len(gate.lanes), gate.waiters, gate.inFlight)
-		}
+		wg.Wait()
+		x.nothingInTheLine()
 	}})
 }
 
@@ -192,7 +281,7 @@ func TestASaveInTheLocalCopyTakesNoTurn(t *testing.T) {
 		}
 		defer done()
 		fh, at := x.c.create(x.T, x.name, nil), time.Now()
-		if status, err := x.c.writeOnce(fh, 0, patternedPayload(64<<10, 5)); status != 0 || err != nil || time.Since(at) > writeTurnWait/2 {
+		if status, err := x.c.writeOnce(fh, 0, patternedPayload(64<<10, 5)); status != 0 || err != nil || time.Since(at) > 5*time.Second {
 			x.Errorf("a WRITE of a new file: status %d, %v, after %v", status, err, time.Since(at))
 		}
 	}})
@@ -210,7 +299,7 @@ func TestTheLineOfAFile(t *testing.T) {
 	queued := make(chan struct{})
 	wait := func(who string, front bool) {
 		go func() {
-			done, err := g.acquireAt("a", far, func() { queued <- struct{}{} }, front)
+			done, err := g.acquireAs("a", gateWait{deadline: far, look: front, onQueued: func() { queued <- struct{}{} }})
 			if err != nil {
 				order <- fmt.Sprint(who, " refused ", errors.Is(err, errFUSETimeout))
 				return
@@ -243,8 +332,7 @@ func TestTheLineOfAFile(t *testing.T) {
 	}
 }
 
-// WRITEs that wait leave slots for the WRITEs of other files, and neither they
-// nor the looks take the places of the others.
+// Neither the WRITEs nor the looks take the places of the others.
 func TestTheLineOfAFileHasTwoLimits(t *testing.T) {
 	g := &continuationGate{limit: writeTurnWaiterCap}
 	soon := time.Now().Add(20 * time.Second)
@@ -257,13 +345,13 @@ func TestTheLineOfAFileHasTwoLimits(t *testing.T) {
 		name string
 		look bool
 		most int
-	}{{"WRITEs", false, 48}, {"looks", true, 24}} {
-		queued, refused := make(chan struct{}, 200), atomic.Int32{}
+	}{{"WRITEs", false, 256}, {"looks", true, 24}} {
+		queued, refused := make(chan struct{}, 300), atomic.Int32{}
 		for range kind.most + 5 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				done, err := g.acquireAt("a", soon, func() { queued <- struct{}{} }, kind.look)
+				done, err := g.acquireAs("a", gateWait{deadline: soon, look: kind.look, onQueued: func() { queued <- struct{}{} }})
 				if err != nil {
 					refused.Add(1)
 					queued <- struct{}{}
