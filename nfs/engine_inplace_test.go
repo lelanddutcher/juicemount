@@ -1,0 +1,414 @@
+package nfs
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+)
+
+// The rules for a change inside a file of the server hold without a mount too. These
+// tests were written for the mount; here they run on the engine without one.
+func TestChangeInsideAFileWithoutAMount(t *testing.T) {
+	before := folderChanges.Load()
+	withoutAMount(t, map[string]func(*testing.T){
+		// Rule: a write reaches the file that the program opened, and no other.
+		"TestWriteThroughAnOldHandleNeverReachesAnotherFile": TestWriteThroughAnOldHandleNeverReachesAnotherFile,
+		"TestWriteThroughTheHandleOfADeletedFileIsRefused":   TestWriteThroughTheHandleOfADeletedFileIsRefused,
+		"TestWriteThroughAHandleOfTheSameFileWorks":          TestWriteThroughAHandleOfTheSameFileWorks,
+		"TestWriteToTheVolumeOutlivesAChangedRow":            TestWriteToTheVolumeOutlivesAChangedRow,
+		// Rule: the WRITEs of one file take turns.
+		"TestWritesInPlaceTakeTurns":                 TestWritesInPlaceTakeTurns,
+		"TestAWriteOfAClosedConnectionDoesNotRun":    TestAWriteOfAClosedConnectionDoesNotRun,
+		"TestALookGetsBetweenWritesInPlace":          TestALookGetsBetweenWritesInPlace,
+		"TestAWriteWaitsWhileTheLineMoves":           TestAWriteWaitsWhileTheLineMoves,
+		"TestALookDoesNotWaitForAWriteInsideTheFile": TestALookDoesNotWaitForAWriteInsideTheFile,
+		"TestALookHearsOfAFailure":                   TestALookHearsOfAFailure,
+		"TestALookDuringAWriteKeepsTheSizeMark":      TestALookDuringAWriteKeepsTheSizeMark,
+		"TestChangedFileIsNotSentAgain":              TestChangedFileIsNotSentAgain,
+		"TestRefusedWriteEnds":                       TestRefusedWriteEnds,
+		"TestWriteOpenedOnTheVolumeHoldsTheNewSave":  TestWriteOpenedOnTheVolumeHoldsTheNewSave,
+		"TestOnlyAChangedRowIsSentAgain":             TestOnlyAChangedRowIsSentAgain,
+		"TestTruncateThatArrivedReleasesTheSave":     TestTruncateThatArrivedReleasesTheSave,
+		"TestRefusedWriteKnowsTheFileOfALocalNumber": TestRefusedWriteKnowsTheFileOfALocalNumber,
+		// Rule: this Mac shows what the server has, with its dates.
+		"TestPeerShorterVersionAfterInPlaceWrite":      TestPeerShorterVersionAfterInPlaceWrite,
+		"TestPeerFileAtTheOldNameOfARenamedFolder":     TestPeerFileAtTheOldNameOfARenamedFolder,
+		"TestLateRowOfOurOwnWriteDoesNotShrinkTheFile": TestLateRowOfOurOwnWriteDoesNotShrinkTheFile,
+		"TestInPlaceMarkIsOfOneFile":                   TestInPlaceMarkIsOfOneFile,
+		"TestDateWhileAProgramWritesInPlace":           TestDateWhileAProgramWritesInPlace,
+		"TestCommitKeepsATeammatesDate":                TestCommitKeepsATeammatesDate,
+		// Rule: a save that waits in the local copy, and a change in place, keep their order.
+		"TestSaveInPlaceIntoTheServersFile":                TestSaveInPlaceIntoTheServersFile,
+		"TestSaveInPlaceThenAnotherChange":                 TestSaveInPlaceThenAnotherChange,
+		"TestCutAgainThroughAnOldHandle":                   TestCutAgainThroughAnOldHandle,
+		"TestSaveInPlaceWithoutRoom":                       TestSaveInPlaceWithoutRoom,
+		"TestSaveInPlaceWithAHoleAfterNoRoom":              TestSaveInPlaceWithAHoleAfterNoRoom,
+		"TestSaveInPlaceSmallerAfterNoRoom":                TestSaveInPlaceSmallerAfterNoRoom,
+		"TestSaveInPlaceKeepsATeammatesChange":             TestSaveInPlaceKeepsATeammatesChange,
+		"TestRepeatedWriteReachesOnlyItsOwnFile":           TestRepeatedWriteReachesOnlyItsOwnFile,
+		"TestRepeatedTruncateOfflineReachesOnlyItsOwnFile": TestRepeatedTruncateOfflineReachesOnlyItsOwnFile,
+		"TestReplacedFileCanBeAppendedTo":                  TestReplacedFileCanBeAppendedTo,
+	})
+	if folderChanges.Load() == before {
+		t.Error("no change went through the helper")
+	}
+}
+
+// folderApp is the app over a helper whose volume is a folder, and x is a file on it.
+func folderApp(t *testing.T, body []byte) (a *timeoutApp, c *macClient, fh []byte) {
+	t.Helper()
+	onFolderHelper.Store(true)
+	defer onFolderHelper.Store(false)
+	a, c = startQuietApp(t)
+	return a, c, a.onVolume(c, "/x", body)
+}
+
+func (a *timeoutApp) helper() *folderHelper { return helperOf(a.srv.Handler()) }
+
+// at runs do at the nth next call of that kind. What do returns is the answer; nil lets
+// the call go on.
+func (c *folderHelper) at(op string, nth int64, do func() error) {
+	var n atomic.Int64
+	f := func(now string) error {
+		if now != op || n.Add(1) != nth {
+			return nil
+		}
+		return do()
+	}
+	c.onCall.Store(&f)
+}
+
+// size is what this Mac shows for the file.
+func (c *macClient) size(fh []byte) uint64 {
+	c.t.Helper()
+	a, err := c.v.GetAttr(fh)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return uint64(a.Size())
+}
+
+// closed waits until the helper has no file open for writing.
+func (a *timeoutApp) closed() {
+	a.t.Helper()
+	for end := time.Now().Add(10 * time.Second); a.helper().writing() != 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			a.t.Fatalf("the helper still has %d files open", a.helper().writing())
+		}
+	}
+}
+
+// The helper dies at each call of a change, before the call or after its work. The
+// program sent its bytes once, and `echo >>` does not even hear of an error. So the
+// change is made by the next helper, and once.
+func TestAHelperThatDiesLosesNoChange(t *testing.T) {
+	body := patternedPayload(9000, 3)
+	a, c, fh := folderApp(t, body)
+	for _, op := range []string{"lookup", "openwrite", "write", "fsync", "release", "setattr"} {
+		for _, done := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, done %v", op, done), func(t *testing.T) {
+				old := a.helper()
+				died := make(chan struct{})
+				old.at(op, 1, func() error {
+					if done && op == "fsync" { // the bytes arrive, and the answer does not
+						old.mu.Lock()
+						for _, h := range old.files {
+							_ = old.flushLocked(h.ino)
+						}
+						old.mu.Unlock()
+					}
+					if done && op == "setattr" {
+						if err := os.Truncate(filepath.Join(a.dir, "nas/x"), 5000); err != nil {
+							t.Error(err)
+						}
+					}
+					again := old.die()
+					close(died)
+					old.onCall.Store(nil)
+					time.AfterFunc(100*time.Millisecond, again)
+					return io.EOF
+				})
+				if op == "setattr" {
+					if _, err := c.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true, Size: 5000}}); err != nil {
+						t.Errorf("the new length: %v", err)
+					}
+					body = body[:5000]
+				} else {
+					time.Sleep(inPlaceLooks) // the next change looks at the name
+					if st := c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stOK {
+						t.Errorf("the line: %d", st)
+					}
+					body = append(body, oneLine...)
+				}
+				select {
+				case <-died:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("no %s was made", op)
+				}
+				if got := a.volume("x"); !bytes.Equal(got, body) {
+					t.Errorf("the server has %d bytes, want %d", len(got), len(body))
+				}
+				for a.helper() == nil || a.helper() == old {
+					time.Sleep(5 * time.Millisecond)
+				}
+				if n := c.size(fh); n != uint64(len(body)) {
+					t.Errorf("this Mac shows %d bytes of %d", n, len(body))
+				}
+			})
+		}
+	}
+	a.closed()
+}
+
+// A helper that stays away: the program hears "try later" in time, and nothing is told
+// as done. When the helper is back, the WRITE that is sent again adds the line once.
+func TestAChangeWhileNoHelperIsThere(t *testing.T) {
+	was := helperPatience
+	helperPatience = 300 * time.Millisecond
+	t.Cleanup(func() { helperPatience = was })
+	body := patternedPayload(9000, 3)
+	a, c, fh := folderApp(t, body)
+	old := a.helper()
+	again := old.die()
+	for range 3 {
+		start := time.Now()
+		if st := c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stJukebox {
+			t.Errorf("a line without a helper: %d", st)
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("the answer took %v", took)
+		}
+	}
+	if got := a.volume("x"); !bytes.Equal(got, body) {
+		t.Errorf("the server has %d bytes", len(got))
+	}
+	again()
+	if n := c.size(fh); n != uint64(len(body)) {
+		t.Errorf("this Mac shows %d bytes of %d", n, len(body))
+	}
+	if st, _ := c.call("WRITE", writeCallAt(fh, uint64(len(body)), oneLine)); st != stOK {
+		t.Errorf("the line that is sent again: %d", st)
+	}
+	if got := a.volume("x"); !bytes.Equal(got, append(bytes.Clone(body), oneLine...)) {
+		t.Errorf("the server has %d bytes after the line", len(got))
+	}
+	a.closed()
+}
+
+// A teammate puts a new file at the name while the helper is away. The change of the old
+// file does not reach it, however the helper died.
+func TestAChangeAfterTheHelperDiedStaysOutOfATeammatesFile(t *testing.T) {
+	for _, op := range []string{"openwrite", "write", "fsync"} {
+		t.Run(op, func(t *testing.T) {
+			a, c, fh := folderApp(t, patternedPayload(9000, 3))
+			theirs := patternedPayload(20000, 4)
+			old := a.helper()
+			old.at(op, 1, func() error {
+				again := old.die()
+				old.onCall.Store(nil)
+				a.replaceThere("x", theirs)
+				time.AfterFunc(50*time.Millisecond, again)
+				return io.EOF
+			})
+			if st := c.write(fh, oneLine); st == stOK {
+				t.Error("the change of the old file is told as done")
+			}
+			if got := a.volume("x"); !bytes.Equal(got, theirs) {
+				t.Errorf("the teammate's file has %d bytes, want %d", len(got), len(theirs))
+			}
+			a.own("x").finish(nil) // the name is usable again
+			a.closed()
+		})
+	}
+}
+
+// The server refuses a change: the program hears it, this Mac shows what the server has,
+// and the next change of the same file works.
+func TestAChangeThatTheServerRefuses(t *testing.T) {
+	body := patternedPayload(9000, 3)
+	a, c, fh := folderApp(t, body)
+	for _, op := range []string{"write", "fsync", "setattr"} {
+		for _, no := range []syscall.Errno{syscall.EIO, syscall.ENOSPC} {
+			a.helper().at(op, 1, func() error {
+				if op == "fsync" { // JuiceFS gives up the bytes
+					a.helper().mu.Lock()
+					for _, h := range a.helper().files {
+						h.pending = nil
+					}
+					a.helper().mu.Unlock()
+				}
+				return no
+			})
+			if op == "setattr" {
+				if c.cutAt(fh, 100) {
+					t.Errorf("%s, %v: the new length is told as done", op, no)
+				}
+			} else if st := c.writeOnceAt(fh, uint64(len(body)), oneLine); st == stOK {
+				t.Errorf("%s, %v: the line is told as done", op, no)
+			}
+			if got := a.volume("x"); !bytes.Equal(got, body) {
+				t.Errorf("%s, %v: the server has %d bytes, want %d", op, no, len(got), len(body))
+			}
+			if n := c.size(fh); n != uint64(len(body)) {
+				t.Errorf("%s, %v: this Mac shows %d bytes, the server has %d", op, no, n, len(body))
+			}
+			if st, _ := c.call("WRITE", writeCallAt(fh, uint64(len(body)), oneLine)); st != stOK {
+				t.Errorf("%s, %v: the next line: %d", op, no, st)
+			}
+			body = append(body, oneLine...)
+			if got := a.volume("x"); !bytes.Equal(got, body) {
+				t.Errorf("%s, %v: the server has %d bytes after the next line, want %d", op, no, len(got), len(body))
+			}
+		}
+	}
+	a.closed()
+}
+
+// All lanes of the helper are taken for a moment, by uploads for example. That is no
+// error: nothing was sent yet.
+func TestAChangeWaitsForABusyHelper(t *testing.T) {
+	body := patternedPayload(9000, 3)
+	a, c, fh := folderApp(t, body)
+	var busy sync.Map
+	f := func(op string) error {
+		n, _ := busy.LoadOrStore(op, new(atomic.Int64))
+		if n.(*atomic.Int64).Add(1) <= 3 {
+			return syscall.EBUSY
+		}
+		return nil
+	}
+	a.helper().onCall.Store(&f)
+	if st := c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stOK {
+		t.Errorf("the line: %d", st)
+	}
+	if !c.cutAt(fh, 9001) {
+		t.Error("the new length is refused")
+	}
+	if got := a.volume("x"); !bytes.Equal(got, append(body, oneLine[0])) {
+		t.Errorf("the server has %d bytes", len(got))
+	}
+	a.closed()
+}
+
+// The server does not answer a flush. The program hears "try later" at the limit, the
+// next WRITE gets its turn, and the one that is sent again adds the line once.
+func TestAFlushWithoutAnAnswerEnds(t *testing.T) {
+	was := inPlaceTimeout
+	inPlaceTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { inPlaceTimeout = was })
+	body := patternedPayload(9000, 3)
+	a, c, fh := folderApp(t, body)
+	a.helper().at("fsync", 1, func() error { time.Sleep(inPlaceTimeout + 100*time.Millisecond); return syscall.ETIMEDOUT })
+	if st := c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stJukebox {
+		t.Errorf("a line without an answer: %d", st)
+	}
+	// The bytes arrive late, with the close of the file, and the feed tells of them.
+	a.closed()
+	info, err := os.Stat(filepath.Join(a.dir, "nas/x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.feedRow("x", inodeOnVolume(info))
+	if st, _ := c.call("WRITE", writeCallAt(fh, uint64(len(body)), oneLine)); st != stOK {
+		t.Errorf("the line that is sent again: %d", st)
+	}
+	if got := a.volume("x"); !bytes.Equal(got, append(bytes.Clone(body), oneLine...)) {
+		t.Errorf("the server has %d bytes", len(got))
+	}
+	a.closed()
+}
+
+// Each round trip to a far server takes 0.2 s. The depth of the folder must not count.
+func TestALineCostsFewRoundTrips(t *testing.T) {
+	a, c, _ := folderApp(t, []byte("1"))
+	deep := "/"
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		if _, err := c.v.Mkdir(filepath.Join(deep, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		deep = filepath.Join(deep, name)
+	}
+	fh := a.onVolume(c, filepath.Join(deep, "file"), []byte("1"))
+	trips := func() (n int64) {
+		a.helper().calls.Range(func(op, v any) bool {
+			if op != "write" { // it goes no further than the helper
+				n += v.(*atomic.Int64).Load()
+			}
+			return true
+		})
+		return n
+	}
+	before := trips()
+	for i := range uint64(10) {
+		if st, _ := c.call("WRITE", writeCallAt(fh, 1+i*uint64(len(oneLine)), oneLine)); st != stOK {
+			t.Fatal(st)
+		}
+	}
+	if n := trips() - before; n > 50 { // look, open, flush, close, look
+		t.Errorf("10 lines took %d trips", n)
+	}
+	if want := append([]byte("1"), bytes.Repeat(oneLine, 10)...); !bytes.Equal(a.volume(filepath.Join(deep, "file")), want) {
+		t.Error("the server has other bytes")
+	}
+}
+
+// One program writes, cuts, writes and makes longer; a teammate changes the start of the
+// same file between the steps. Everything ends in the order of the program, and another
+// open file sees each step at once.
+func TestChangesInsideAFileEndInOrder(t *testing.T) {
+	want := patternedPayload(300<<10, 3)
+	a, c, fh := folderApp(t, want)
+	theirs := patternedPayload(1000, 9)
+	hole := false // a read of a part that is made longer waits for its bytes (inplace_contig.go)
+	write := func(off int, body []byte) func() bool {
+		return func() bool {
+			want = append(want[:min(off, len(want))], append(make([]byte, max(0, off-len(want))), append(bytes.Clone(body), want[min(len(want), off+len(body)):]...)...)...)
+			hole = false
+			st, _ := c.call("WRITE", writeCallAt(fh, uint64(off), body))
+			return st == stOK
+		}
+	}
+	size := func(n int) func() bool {
+		return func() bool {
+			hole = n > len(want)
+			want = append(want[:min(n, len(want))], make([]byte, max(0, n-len(want)))...)
+			return c.cutAt(fh, uint64(n))
+		}
+	}
+	for i, step := range []func() bool{
+		write(300<<10, oneLine), write(150<<10, theirs), size(100 << 10), write(100<<10, oneLine),
+		size(200 << 10), write(100<<10+len(oneLine), patternedPayload(100<<10-len(oneLine), 5)), write(7000, theirs),
+	} {
+		f, err := os.OpenFile(filepath.Join(a.dir, "nas/x"), os.O_WRONLY, 0) // a teammate
+		if err == nil {
+			_, err = f.WriteAt([]byte{byte(i)}, int64(i))
+			_ = f.Close()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[i] = byte(i)
+		if !step() {
+			t.Fatalf("step %d: %s", i, c.log[len(c.log)-1])
+		}
+		if got := a.volume("x"); !bytes.Equal(got, want) {
+			t.Errorf("step %d: the server has %d bytes, want %d", i, len(got), len(want))
+		}
+		if hole {
+			continue
+		}
+		if n, got, err := c.read("/x"); err != nil || n != int64(len(want)) || !bytes.Equal(got, want) {
+			t.Errorf("step %d: this Mac shows %d bytes and reads %d of %d: %v", i, n, len(got), len(want), err)
+		}
+	}
+	a.closed()
+}

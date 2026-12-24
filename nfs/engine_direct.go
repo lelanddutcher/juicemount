@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
@@ -161,6 +162,9 @@ func (e *DirectEngine) resolveIno(ctx context.Context, cl hybridClient, ref Node
 	return cur, nil
 }
 
+// errNoHelper is the EIO of a call that no helper took.
+var errNoHelper = fmt.Errorf("no engine helper: %w", syscall.EIO)
+
 type directPair[A, B any] struct {
 	a A
 	b B
@@ -174,7 +178,7 @@ func directCall[T any](ctx context.Context, e *DirectEngine, check func(hybridCl
 	cl := e.src.Client()
 	switch {
 	case cl == nil:
-		return zero, syscall.EIO
+		return zero, errNoHelper
 	case check != nil && !check(cl):
 		return zero, syscall.ENOSYS
 	}

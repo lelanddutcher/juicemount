@@ -110,6 +110,8 @@ func (a *offlineApp) run() {
 		direct := newDirectEngine(newDSource(a.cl, enginehost.Status{State: enginehost.StateReady}))
 		a.t.Cleanup(func() { _ = direct.Close() })
 		eng = direct
+	} else {
+		eng = folderEngine(a.t, a.nas)
 	}
 	a.timeoutApp = startTimeoutAppOn(a.t, a.dir, eng)
 	a.c = a.dial()
