@@ -499,7 +499,9 @@ func casePowerCheck(l *lab, r *result) {
 			if flying && fi.Size() <= int64(b.Size) && b.Size <= 256*mib {
 				body, rerr = readUncached(path)
 			}
-			if !flying || rerr != nil || fi.Size() > int64(b.Size) || !bytes.Equal(body, content(b.Seed, b.Size)[:len(body)]) {
+			if flying && rerr != nil {
+				unreadable++ // set aside, and the list still has the size of its CREATE
+			} else if !flying || fi.Size() > int64(b.Size) || !bytes.Equal(body, content(b.Seed, b.Size)[:len(body)]) {
 				odd = append(odd, fmt.Sprintf("%s: %d bytes that no program wrote there", rel, fi.Size()))
 			} else {
 				partial++

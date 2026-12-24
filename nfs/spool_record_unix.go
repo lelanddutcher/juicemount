@@ -9,7 +9,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func setFileAttr(f *os.File, name string, value []byte) error {
+// setFileAttr is a variable for the tests, which break it.
+var setFileAttr = func(f *os.File, name string, value []byte) error {
 	return unix.Fsetxattr(int(f.Fd()), name, value, 0)
 }
 

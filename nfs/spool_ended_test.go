@@ -291,13 +291,26 @@ func TestCommitSentAgainDoesNotEndTheSave(t *testing.T) {
 		testBootID.Store(nil)
 	}
 
-	// A change of the size does not end it either.
-	r, again = begin()
+	// A change of the size does not end it either, also when it leaves only
+	// bytes that an earlier COMMIT covered.
+	r = newCrashRig(t)
+	e := r.create("render.mov")
+	r.write(e, 0, body[:1<<20-4096])
+	r.commit(e)
+	r.write(e, 1<<20-4096, body[1<<20-4096:1<<20])
+	r.commit(e)
+	r.write(e, 1<<20, body[1<<20:])
+	r.start(true)
+	again, _ = r.spool.LookupActive("render.mov")
 	if err := again.Truncate(1<<20 - 4096); err != nil {
 		t.Fatal(err)
 	}
 	if report := r.start(false); report.SetAside != 1 {
 		t.Fatalf("after a change of the size: %+v", report)
+	}
+	r.wantAside("after a change of the size", "render.mov", 1<<20-4096)
+	if hold := r.row("render.mov").QualificationHold; hold != savedNotFinished {
+		t.Fatalf("the person is told %q", hold)
 	}
 }
 
@@ -445,7 +458,7 @@ func TestDatesShareOneFlush(t *testing.T) {
 		}
 	}
 	r.spool.ended.flush(false)
-	if *notes != 1 || *commits != len(names)+0 {
+	if *notes != 1 || *commits != len(names)+1 { // one more: the close of the first one
 		t.Fatalf("%d flushes for the dates, %d for the bytes", *notes, *commits)
 	}
 	// The disk has the date of the last COMMIT: cut.
@@ -625,4 +638,80 @@ func TestRowThatThePowerTook(t *testing.T) {
 		wantRow(t, r.closed("new.mov"), metadata.DrainReady, body)
 		testBootID.Store(nil)
 	}
+}
+
+// A line of the log that the power cut in two, or that has other bytes, is no
+// proof, and neither is what follows it.
+func TestNoteWithWrongBytesIsNoNote(t *testing.T) {
+	r := newCrashRig(t)
+	for _, name := range []string{"a.mov", "b.mov", "c.mov"} {
+		e := r.create(name)
+		r.write(e, 0, randomBytes(97, 1<<20))
+		r.commit(e)
+		r.silent()
+	}
+	raw, err := os.ReadFile(r.spool.ended.path)
+	if err != nil || len(raw) != 3*endedNoteSize {
+		t.Fatalf("the log has %d bytes, %v", len(raw), err)
+	}
+	raw[endedNoteSize+17] ^= 1 // a byte of the date of the second line
+	if err := os.WriteFile(r.spool.ended.path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if report := r.start(false); report.WritingResumed != 1 || report.SetAside != 2 {
+		t.Fatalf("report %+v", report)
+	}
+}
+
+// If the local copy does not take a new record, the old one goes: after a crash
+// it would say that the save is what it was before.
+func TestARecordThatCannotBeRenewedIsRemoved(t *testing.T) {
+	r := newCrashRig(t)
+	e := r.create("render.mov")
+	r.write(e, 0, randomBytes(98, 100_001))
+	r.commit(e)
+	r.write(e, 100_001, randomBytes(99, 100_000))
+	was := setFileAttr
+	setFileAttr = func(*os.File, string, []byte) error { return errNoAttrsForTest }
+	err := e.Sync()
+	setFileAttr = was
+	if err != nil {
+		t.Fatalf("the bytes are on disk, so the COMMIT must work: %v", err)
+	}
+	if _, err := getFileAttr(e.file, spoolRecordAttr); !attrMissing(err) {
+		t.Fatalf("the old record is still there (%v)", err)
+	}
+	if report := r.start(false); report.SetAside != 1 {
+		t.Fatalf("report %+v", report)
+	}
+	r.wantAside("without a record", "render.mov", 200_001)
+}
+
+var errNoAttrsForTest = errors.New("no attributes here")
+
+// A file whose size was set before its bytes, with its mount still there after
+// a crash: the bytes that did not come are only reserved. It waits for them like
+// a save with gaps, and it does not close at the first quiet moment.
+func TestReservedSizeWaitsForItsBytes(t *testing.T) {
+	r := newCrashRig(t)
+	body := randomBytes(100, 3<<20)
+	e := r.create("reserved.mov")
+	if err := e.Truncate(int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	r.write(e, 0, body[:1<<20])
+	r.commit(e)
+	if report := r.start(true); report.WritingResumed != 1 {
+		t.Fatalf("report %+v", report)
+	}
+	again, _ := r.spool.LookupActive("reserved.mov")
+	r.store.NoteClientRequest()
+	again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	time.Sleep(2 * time.Millisecond)
+	if again.finalizeIfIdle(time.Nanosecond) {
+		t.Fatal("a third of a file closed as all of it")
+	}
+	r.write(again, 1<<20, body[1<<20:])
+	r.commit(again)
+	wantRow(t, r.closed("reserved.mov"), metadata.DrainReady, body)
 }

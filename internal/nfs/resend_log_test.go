@@ -25,13 +25,15 @@ func TestResendLogKnowsTheRequestsOfTheRunBefore(t *testing.T) {
 		t.Fatal("a new request counts as sent again")
 	}
 	first.end(answered, true)
-	if _, noted, resent, _ := first.begin(resendRequest(NFSProcedureRemove, "file b")); !noted || resent {
-		t.Fatalf("noted=%v resent=%v for a new REMOVE", noted, resent)
+	if _, noted, resent, _ := first.begin(resendRequest(NFSProcedureSymlink, "file b")); !noted || resent {
+		t.Fatalf("noted=%v resent=%v for a new SYMLINK", noted, resent)
 	}
 	later, _, _, _ := first.begin(resendRequest(NFSProcedureRename, "c to d"))
 	first.end(later, false) // "try again later": its work goes on
-	if _, noted, _, _ := first.begin(resendRequest(NFSProcedureWrite, "bytes")); noted {
-		t.Fatal("a WRITE is noted; only requests that change names are")
+	for _, proc := range []NFSProcedure{NFSProcedureWrite, NFSProcedureRemove, NFSProcedureRmDir} {
+		if _, noted, _, _ := first.begin(resendRequest(proc, "bytes")); noted {
+			t.Fatalf("procedure %d is noted, and nothing asks for it", proc)
+		}
 	}
 	// The service dies here: no Close.
 
@@ -42,15 +44,15 @@ func TestResendLogKnowsTheRequestsOfTheRunBefore(t *testing.T) {
 	if _, _, resent, _ := second.begin(resendRequest(NFSProcedureMkDir, "folder a")); resent {
 		t.Fatal("an answered request counts as sent again")
 	}
-	key, _, resent, _ := second.begin(resendRequest(NFSProcedureRemove, "file b"))
+	key, _, resent, _ := second.begin(resendRequest(NFSProcedureSymlink, "file b"))
 	if !resent {
-		t.Fatal("the unanswered REMOVE is not known")
+		t.Fatal("the unanswered SYMLINK is not known")
 	}
-	if _, _, resent, _ := second.begin(resendRequest(NFSProcedureRmDir, "file b")); resent {
+	if _, _, resent, _ := second.begin(resendRequest(NFSProcedureCreate, "file b")); resent {
 		t.Fatal("another procedure with the same arguments counts as the same request")
 	}
 	second.end(key, true)
-	if _, _, resent, _ := second.begin(resendRequest(NFSProcedureRemove, "file b")); resent {
+	if _, _, resent, _ := second.begin(resendRequest(NFSProcedureSymlink, "file b")); resent {
 		t.Fatal("the request stays a resend after its answer")
 	}
 	if _, _, resent, _ := second.begin(resendRequest(NFSProcedureRename, "c to d")); !resent {

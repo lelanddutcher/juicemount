@@ -101,6 +101,12 @@ func wireRemove(t *testing.T, v *nfsc.Target, name string) uint32 {
 	return status
 }
 
+func wireRmdir(t *testing.T, v *nfsc.Target, name string) uint32 {
+	t.Helper()
+	status, _ := wireCall(t, v, &WireNames{wireHeader(13), wireRoot(t, v), name})
+	return status
+}
+
 func wireRename(t *testing.T, v *nfsc.Target, from, to string) uint32 {
 	t.Helper()
 	status, _ := wireCall(t, v, &struct {
@@ -242,7 +248,6 @@ func TestRequestDoneBeforeTheCrashIsAnsweredDone(t *testing.T) {
 		"CREATE unchecked": {call: func(v *nfsc.Target) uint32 { s, _ := wireCreate(t, v, "a", 0); return s }},
 		"MKDIR":            {call: func(v *nfsc.Target) uint32 { return wireMkdir(t, v, "d") }},
 		"SYMLINK":          {call: func(v *nfsc.Target) uint32 { return wireSymlink(t, v, "l", "to/there") }},
-		"REMOVE":           {file("r"), func(v *nfsc.Target) uint32 { return wireRemove(t, v, "r") }},
 		"RENAME":           {file("from"), func(v *nfsc.Target) uint32 { return wireRename(t, v, "from", "to") }},
 		"RENAME of a new save": {func(a *lateApp, v *nfsc.Target) {
 			if status, _ := wireCreate(t, v, "from", 0); status != wireDone {
@@ -270,6 +275,19 @@ func TestRequestDoneBeforeTheCrashIsAnsweredDone(t *testing.T) {
 			}
 		})
 	}
+	// A name that is gone needs no memory: REMOVE of it always succeeds.
+	t.Run("REMOVE and RMDIR", func(t *testing.T) {
+		a := startKept(t, t.TempDir())
+		defer a.stop(t)
+		v := a.dial(t)
+		a.serverFile(t, "r", "r")
+		wireMkdir(t, v, "d")
+		for n := range 2 {
+			if file, dir := wireRemove(t, v, "r"), wireRmdir(t, v, "d"); file != wireDone || dir != wireDone {
+				t.Errorf("%d: REMOVE status %d, RMDIR status %d", n, file, dir)
+			}
+		}
+	})
 	t.Run("another link", func(t *testing.T) {
 		dir := t.TempDir()
 		a := startKept(t, dir)
@@ -291,6 +309,68 @@ func TestRequestDoneBeforeTheCrashIsAnsweredDone(t *testing.T) {
 			t.Error("another program's link is answered as the one that was asked for")
 		}
 	})
+}
+
+// The service died inside CREATE: the save has its row, and the local copy was
+// not made yet. No byte was ever accepted, so nothing is set aside for the
+// person, and the CREATE that comes again makes the file.
+func TestCreateCutInTwo(t *testing.T) {
+	dir := t.TempDir()
+	a := startKept(t, dir)
+	if status, _ := wireCreate(t, a.dial(t), "new.txt", 0); status != wireDone {
+		t.Fatal(status)
+	}
+	e, ok := a.spool.LookupActive("new.txt")
+	if !ok {
+		t.Fatal("the new file is no save")
+	}
+	a.die(t)
+	loseAnswer(t, dir)
+	if err := os.Remove(e.SpoolFilePath()); err != nil {
+		t.Fatal(err)
+	}
+	a = startKept(t, dir)
+	defer a.stop(t)
+	if n := spoolStatus(t, a.spool).FailedFiles; n != 0 {
+		t.Errorf("%d saves set aside for a file that never got a byte", n)
+	}
+	if status, _ := wireCreate(t, a.dial(t), "new.txt", 0); status != wireDone {
+		t.Errorf("CREATE again: status %d", status)
+	}
+}
+
+// The service died between the two halves of a rename: the save has its new
+// name, and the folder list still shows the old one. The start ends the rename.
+func TestStartEndsARenameThatWasCutInTwo(t *testing.T) {
+	dir := t.TempDir()
+	a := startKept(t, dir)
+	v := a.dial(t)
+	a.serverFile(t, "doc", "the old one")
+	if status, _ := wireCreate(t, v, "doc.tmp", 0); status != wireDone {
+		t.Fatal(status)
+	}
+	e, _ := a.spool.LookupActive("doc.tmp")
+	if _, err := e.WriteAt([]byte("the new one, longer"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := a.spool.MigrateForRename("doc.tmp", "doc"); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	a.die(t)
+	a = startKept(t, dir)
+	defer a.stop(t)
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		old, now := a.store.LookupByPath("doc.tmp"), a.store.LookupByPath("doc")
+		if old == nil && now != nil && now.Size == 19 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the folder list has doc.tmp %+v and doc %+v", old, now)
+		}
+	}
 }
 
 // A MKDIR whose work ended after the answer "try again later" is done when it

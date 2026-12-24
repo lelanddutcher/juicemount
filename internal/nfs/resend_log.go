@@ -4,9 +4,9 @@ package nfs
 //
 // A client of a hard mount sends a request again until it has an answer. For a
 // request that changes names that is a trap when the server died between the
-// change and the answer: the second REMOVE finds no file, the second RENAME no
-// source, the second MKDIR a folder that exists, and the program gets an error
-// for a call that worked. An NFS server answers such a resend from the memory
+// change and the answer: the second RENAME finds no source, the second MKDIR a
+// folder that exists, and the program gets an error for a call that worked.
+// (REMOVE and RMDIR of a name that is gone always succeed here.) An NFS server answers such a resend from the memory
 // of its replies; a crash takes that memory.
 //
 // The resend log keeps the least that is needed. Before a request that changes
@@ -18,7 +18,6 @@ package nfs
 // say that it was done: another program or a teammate can have made or removed
 // the name since. "Done" is the answer only with a proof:
 //
-//	REMOVE, RMDIR   the name is gone
 //	RENAME          no source, and the target is the file that the request moved
 //	MKDIR           the folder is there
 //	SYMLINK         the same link is there
@@ -143,7 +142,7 @@ func (l *ResendLog) Close() {
 // changesNames reports the procedures that the log covers.
 func changesNames(proc uint32) bool {
 	switch NFSProcedure(proc) {
-	case NFSProcedureCreate, NFSProcedureMkDir, NFSProcedureSymlink, NFSProcedureRemove, NFSProcedureRmDir, NFSProcedureRename:
+	case NFSProcedureCreate, NFSProcedureMkDir, NFSProcedureSymlink, NFSProcedureRename:
 		return true
 	}
 	return false
