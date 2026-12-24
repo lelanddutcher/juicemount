@@ -278,12 +278,15 @@ var appStartFailed = make(chan struct{}, 1)
 func serveRecovery(ctx context.Context) {
 	resumeConfirmedServingOnce(ctx)
 	firstRecoveryOver()
+	bringBackAfterQuit(ctx) // the last service died after a Quit that did not end the app
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-appStartFailed:
 			startUntilItRuns(ctx)
+		case <-stopFailed:
+			finishStopUntilDone(ctx)
 		}
 	}
 }
@@ -307,7 +310,11 @@ func startFailed(status string) string {
 func startUntilItRuns(ctx context.Context) {
 	firstRecoveryOver() // the app need not wait for the next one
 	for i := 0; ; i++ {
-		if !waitForRecovery(ctx, recoveryPauses[min(i, len(recoveryPauses)-1)]) {
+		pause := recoveryPauses[min(i, len(recoveryPauses)-1)]
+		if last := finishPauses[len(finishPauses)-1]; pause > last && stopUnderWay() {
+			pause = last
+		}
+		if !waitForRecovery(ctx, pause) {
 			return
 		}
 		if startOnceMore(ctx) {
@@ -326,7 +333,7 @@ func startOnceMore(ctx context.Context) bool {
 	globalMu.Lock()
 	server := globalServer
 	globalMu.Unlock()
-	if server != nil {
+	if server != nil && !stopUnderWay() {
 		setRecoveryStatus("resumed") // the app's own Start, or the person's
 		clearSettleReason()
 		return true

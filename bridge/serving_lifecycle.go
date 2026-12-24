@@ -37,7 +37,8 @@ type stopReason string
 const (
 	stopByUser  stopReason = "user"        // Stop: stays stopped until Start
 	stopByQuit  stopReason = "quit"        // Quit, logout, restart, update: comes back
-	stopByFault stopReason = "interrupted" // was running when its boot or build ended
+	stopByFault stopReason = "interrupted" // was running when its boot or build ended, or is wanted again
+	stopAgain   stopReason = ""            // a stop that goes on: the reason that is written down
 )
 
 const servingStopLeaf = "serving-stop-reason.json"
@@ -84,6 +85,18 @@ func writeStopNote(scope appisolation.Scope, n servingStopNote) {
 	if err != nil {
 		jmlog.Warn("could not record why the volume was stopped; it may need a manual Start", "error", err.Error())
 	}
+}
+
+// writtenStopReason: why the volume was stopped.
+func writtenStopReason() stopReason {
+	if scope, _, err := selectedOwnerControlScope(); err == nil && servingProcessMode.Load() {
+		if r, err := readServingDesiredRecord(scope, servingDesiredLeaf); err == nil {
+			if n := readStopNote(scope, r.Revision); n.Reason != "" {
+				return n.Reason
+			}
+		}
+	}
+	return stopByUser
 }
 
 // servingComesBack is the one rule for "start it again at the next launch".
@@ -384,7 +397,7 @@ func startServingAutomatically(raw string, engine func() string) string {
 	globalMu.Lock()
 	server := globalServer
 	globalMu.Unlock()
-	if server != nil {
+	if server != nil && !stopUnderWay() {
 		bringBackEjected()
 		return automaticStartSuperseded
 	}
@@ -404,6 +417,9 @@ func startServingAutomatically(raw string, engine func() string) string {
 
 // settleThenStart is every fresh Start. The caller holds globalLifecycleMu.
 func settleThenStart(raw string, engine func() string) string {
+	if !finishStopForStart() {
+		return stopNotFinished
+	}
 	if _, err := settleUnreadableServing(); err != nil {
 		return "error: the volume's earlier session is not over: " + err.Error()
 	}
@@ -493,6 +509,9 @@ func startRecordedServing(r servingDesiredRecord) string {
 	data, err := json.Marshal(hydrateServingConfig(r.Config))
 	if err != nil {
 		return startFailed(err.Error())
+	}
+	if !finishStopForStart() {
+		return startFailed(stopNotFinished)
 	}
 	setRecoveryStatus("resuming")
 	servingResuming = true
