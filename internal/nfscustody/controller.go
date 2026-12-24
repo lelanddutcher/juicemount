@@ -596,10 +596,44 @@ func (c *Controller) createOperation(ctx context.Context, mount func(mountbroker
 	return done
 }
 
+// SettleFailedStart ends a Start that failed before it produced a mount, so a
+// later Start is not refused by this controller or its journal row. It never
+// detaches anything: while a mount row or a descriptor custodian exists, the
+// operation stays retained for Stop. Stop holds every other proof.
+func (c *Controller) SettleFailedStart(ctx context.Context, timeout time.Duration) error {
+	if c == nil {
+		return errors.New("missing NFS controller")
+	}
+	c.mu.Lock()
+	started, r, s := c.started, c.record, c.session
+	c.mu.Unlock()
+	if !started || s != nil {
+		return errors.New("NFS operation not started or already in custody; Stop owns it")
+	}
+	if r != nil {
+		fresh, err := c.observe(ctx)
+		if err != nil {
+			return err
+		}
+		if row, err := matchingRow(fresh, c.spec, [2]int32{}); err != nil || row != nil {
+			return errors.Join(errors.New("NFS mount present or ambiguous; Stop owns this operation"), err)
+		}
+	}
+	return c.stop(ctx, timeout, false)
+}
+
+var errLateNFSMount = errors.New("the NFS volume mounted while its failed start was being settled; Stop owns it")
+
 // Stop never infers authority from a path or journal row. Every possible
 // mount birth remains attached to this controller until descriptor release,
 // the original child wait, and durable retirement have all completed.
 func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
+	return c.stop(ctx, timeout, true)
+}
+
+// stop without mayDetach refuses as soon as it finds a mount or a custodian,
+// also one that appeared while it waited for the creation job.
+func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach bool) error {
 	if c == nil {
 		return nil
 	}
@@ -630,6 +664,9 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	r, done, s, cmd, probe := c.record, c.commandDone, c.session, c.command, c.capability
 	finalized := c.finalized
 	c.mu.Unlock()
+	if s != nil && !mayDetach {
+		return errLateNFSMount
+	}
 	if s != nil && s.ArmPending() {
 		if finalized == nil {
 			return errors.New("pending NFS arm lost finalized operation")
@@ -696,6 +733,9 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	row, err := matchingRow(fresh, c.spec, [2]int32{})
 	if err != nil {
 		return err
+	}
+	if row != nil && !mayDetach {
+		return errLateNFSMount
 	}
 	proof := c.helperProof()
 	if row != nil && proof != nil {

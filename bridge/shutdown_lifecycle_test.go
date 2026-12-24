@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/metadata"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
@@ -303,4 +305,40 @@ func TestSoftStopRefusalDoesNotRetireMountRecovery(t *testing.T) {
 		t.Fatal("refused soft stop retired mount recovery")
 	}
 	flights.end()
+}
+
+// An unfinished upload is refused before the unmount, and the refusal leaves
+// Mount Now working. "Stop everything" (allow pending) then finishes.
+func TestShutdownRefusesUploadsBeforeUnmount(t *testing.T) {
+	isolateNFSCustody(t)
+	spool, drainer := shutdownTestDrainer(t)
+	publishShutdownTestDrainer(t, spool, drainer, nil)
+	if _, err := spool.Meta().Insert("/Project/clip.mov", filepath.Join(t.TempDir(), "clip.mov")); err != nil {
+		t.Fatal(err)
+	}
+	unmounts := 0
+	c := &fakeNFSCustody{path: filepath.Join(t.TempDir(), "volume"), stop: func() error { unmounts++; return nil }}
+	observeOwnedNFS = func(context.Context) (mounttable.Snapshot, error) {
+		return mounttable.Snapshot{Version: 1, BootID: "boot", Entries: []mounttable.MountEntry{}}, nil
+	}
+	flights := newNFSMountFlights()
+	globalMu.Lock()
+	oldFlights := globalMountFlights
+	globalNFSController, globalMountPath, globalMountFlights = c, c.path, flights
+	globalMu.Unlock()
+	t.Cleanup(func() {
+		globalMu.Lock()
+		globalMountFlights = oldFlights
+		globalMu.Unlock()
+	})
+	if shutdownServer(false) != 0 || unmounts != 0 || lastShutdownOutcome().Reason != shutdownReasonUploadsPending {
+		t.Fatalf("refusal: unmounts=%d outcome=%+v", unmounts, lastShutdownOutcome())
+	}
+	if !flights.begin() {
+		t.Fatal("Mount Now is refused after the refused stop")
+	}
+	flights.end()
+	if shutdownServer(true) != 1 || unmounts != 1 {
+		t.Fatalf("stop with queued uploads: unmounts=%d outcome=%+v", unmounts, lastShutdownOutcome())
+	}
 }

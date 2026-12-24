@@ -93,7 +93,7 @@ func (l *ownerLifetime) close() {
 		return
 	}
 	if l.lock != nil {
-		_ = l.lock.Close()
+		_ = privatefile.CloseLock(l.lock)
 		l.lock = nil
 	}
 	if l.dir != nil {

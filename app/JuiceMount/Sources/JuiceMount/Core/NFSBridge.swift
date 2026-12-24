@@ -1304,8 +1304,11 @@ public enum NFSBridge {
     ///
     /// Returns the typed outcome: `complete` comes only from the C result;
     /// on failure the engine's recorded reason explains why.
+    ///
+    /// Unfinished uploads never hold it back: the confirmation says they stay
+    /// queued on this Mac and resume on the next Start.
     @discardableResult static func stop() -> ShutdownOutcome {
-        shutdown(allowPending: false)
+        shutdown(allowPending: true)
     }
 
     /// Legacy low-level soft stop. It leaves FUSE + NFS mounted, so it must not
