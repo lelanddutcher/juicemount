@@ -30,9 +30,11 @@
   of the Mac.
 - After a crash of the background service a leftover process could block the
   volume until the Mac restarted: it unmounted the dead volume itself, macOS
-  held it in that step for ever, and it kept the record of the mount locked. It
-  now leaves the unmount to the eject helper first and locks nothing. A new
-  service also takes the record over from such a process of an older version.
+  held it in that step for ever, and it kept the record of the mount locked. The
+  eject helper now does this unmount. The leftover process does it only when the
+  helper has not done it 40 seconds after the crash. It then forces it, which
+  does not hang, and it locks nothing. A new service also takes the record over
+  from such a process of an older version.
 - The eject helper starts again by itself after the app was replaced on the disk,
   also by a copy of the same build. Before, macOS could refuse the helper that
   still ran from the deleted copy.

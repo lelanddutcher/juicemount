@@ -48,12 +48,55 @@ func TestCustodianHoldsNothingWhileItWaitsOrUnmounts(t *testing.T) {
 	}
 }
 
+// A forced unmount drops held writes. While the service may live, the custodian
+// only looks, and the helper's time begins with the service's end.
+func TestCustodianNeverForcesTheMountOfALiveService(t *testing.T) {
+	c, record, d := armedFixture(t)
+	c.HelperGrace = 0
+	asked := 0
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.ServiceDead = func() bool {
+		if asked++; asked == 2 {
+			cancel()
+		}
+		return false
+	}
+	a, err := c.ArmDescriptorRetirement(context.Background(), record, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Cleanup(ctx); !errors.Is(err, context.Canceled) || d.detaches != 0 {
+		t.Fatalf("live service: err=%v detaches=%d", err, d.detaches)
+	}
+
+	c, record, d = armedFixture(t)
+	c.HelperGrace = 1200 * time.Millisecond
+	started := time.Now()
+	c.ServiceDead = func() bool { return time.Since(started) > 1500*time.Millisecond }
+	if a, err = c.ArmDescriptorRetirement(context.Background(), record, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Cleanup(context.Background()); err != nil || d.detaches != 1 || time.Since(started) < 2200*time.Millisecond {
+		t.Fatalf("dead service: err=%v detaches=%d after %v", err, d.detaches, time.Since(started))
+	}
+
+	c, record, d = armedFixture(t)
+	c.ServiceDead = nil
+	if a, err = c.ArmDescriptorRetirement(context.Background(), record, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Cleanup(context.Background()); err == nil || d.detaches != 0 {
+		t.Fatalf("no proof: err=%v detaches=%d", err, d.detaches)
+	}
+}
+
 type unmountHook struct {
 	*originalDescriptor
 	during func()
 }
 
-func (u *unmountHook) Detach() error { u.during(); return u.originalDescriptor.Detach() }
+func (u *unmountHook) DetachDead() error { u.during(); return u.originalDescriptor.DetachDead() }
 
 // The helper or the next service ends the mount first. Then the custodian leaves
 // without an unmount of its own, whatever has become of the record.
