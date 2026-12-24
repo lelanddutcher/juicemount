@@ -158,6 +158,28 @@ func TestRefetchGraphsKeepsANewerList(t *testing.T) {
 	}
 }
 
+// The same for a file of two chunks: the newer list can be of any of them.
+func TestRefetchGraphsKeepsANewerListOfAnyChunk(t *testing.T) {
+	const inode = 77
+	raw, attr := fileAttr(1700000000, ChunkSize+4096)
+	for chunk := range int64(2) {
+		h := &answerHook{answer: func(string, int) (string, string) { return raw, listOf(9) }}
+		r := boundReader(t, h)
+		r.testFetchMapping = func(string, uint64) ([]string, ResidentAttr, error) { return []string{listOf(10)}, attr, nil }
+		h.during = func() {
+			if _, err := r.getSlices(context.Background(), inode, chunk); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.RefetchGraphs(context.Background(), []GraphRequest{{Inode: inode, Attr: attr}}); err != nil {
+			t.Fatal(err)
+		}
+		if list, _ := r.getSlices(context.Background(), inode, chunk); list[0].SliceID != 10 {
+			t.Fatalf("chunk %d: slice %d replaced the newer list", chunk, list[0].SliceID)
+		}
+	}
+}
+
 // One chunk's answer is from before a change of the file, the other's from after
 // it. No list of such a mixture is published.
 func TestRefetchGraphsRefusesChunksOfTwoVersions(t *testing.T) {

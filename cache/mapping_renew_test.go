@@ -36,12 +36,13 @@ func TestRenewMappingsAsksForNeighboursToo(t *testing.T) {
 		"in some disorder": func(i int) int { return i * 37 % 100 },
 	} {
 		t.Run(name, func(t *testing.T) {
-			r, h, _ := dueReader(t, 100)
+			r, h, server := dueReader(t, 100)
+			h.answer = func(key string, _ int) (string, string) { return server[key], listOf(9) }
 			for i := range 100 {
 				if err := r.RenewMappings(uint64(100+file(i)), 0, 0, time.Second); err != nil {
 					t.Fatal(err)
 				}
-				if list := r.sliceCache[fmt.Sprintf("%d_0", 100+file(i))]; list[0].SliceID != 10 {
+				if r.mappingsDue(uint64(100+file(i)), 0, 0) {
 					t.Fatalf("file %d still has the old list", file(i))
 				}
 			}
@@ -55,13 +56,19 @@ func TestRenewMappingsAsksForNeighboursToo(t *testing.T) {
 // What the answer does to each list.
 func TestRenewMappingsPublishesOnlyWhatItKnows(t *testing.T) {
 	changed, _ := fileAttr(1700000500, 4096)
-	r, h, server := dueReader(t, 6)
+	r, h, server := dueReader(t, 7)
 	server["101_0"] = changed // a neighbour that a teammate wrote again
 	server["102_0"] = ""      // and one that is gone
+	h.answer = func(key string, _ int) (string, string) {
+		if key == "106_0" {
+			return server[key], listOf(9) // nothing changed
+		}
+		return server[key], listOf(10) // 100 and 105: a compaction, the date stays
+	}
 	token := func(inode uint64) ResidentToken {
 		return ResidentToken{reader: r, inode: inode, generation: r.generationLocked(inode)}
 	}
-	same, other, gone := token(100), token(101), token(102)
+	read, other, gone, compacted, same := token(100), token(101), token(102), token(105), token(106)
 	h.during = func() { // while the answer is under way
 		r.InvalidateSliceCache(103)
 		r.sliceMu.Lock()
@@ -71,20 +78,30 @@ func TestRenewMappingsPublishesOnlyWhatItKnows(t *testing.T) {
 	if err := r.RenewMappings(100, 0, 0, time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if !same.Valid() || other.Valid() || gone.Valid() {
-		t.Fatalf("promises: same %v, changed %v, gone %v", same.Valid(), other.Valid(), gone.Valid())
+	if read.Valid() || other.Valid() || gone.Valid() || !compacted.Valid() || !same.Valid() {
+		t.Fatalf("promises: read %v, changed %v, gone %v, compacted %v, same %v",
+			read.Valid(), other.Valid(), gone.Valid(), compacted.Valid(), same.Valid())
 	}
 	if r.HasChunkMapping(103, 0) {
 		t.Fatal("a list that was dropped meanwhile came back")
 	}
-	if got := r.sliceCache["104_0"][0].SliceID; got != 11 {
-		t.Fatalf("slice %d replaced the newer list", got)
+	for key, want := range map[string]uint64{"100_0": 10, "104_0": 11, "105_0": 9, "106_0": 9} {
+		if got := r.sliceCache[key][0].SliceID; got != want {
+			t.Fatalf("%s: slice %d, want %d", key, got, want)
+		}
+	}
+	if r.mappingsDue(106, 0, 0) || !r.mappingsDue(105, 0, 0) {
+		t.Fatal("the unchanged list must be young, and the neighbour's former list still due")
 	}
 	if err := r.RenewMappings(100, 0, 0, time.Second); err != nil || h.trips != 1 {
 		t.Fatalf("asked again about a young list: %d trips, %v", h.trips, err)
 	}
+	// Its own read takes the new list.
+	if err := r.RenewMappings(105, 0, 0, time.Second); err != nil || r.sliceCache["105_0"][0].SliceID != 10 || compacted.Valid() {
+		t.Fatalf("the compacted file's own read: slice %d, promise %v, %v", r.sliceCache["105_0"][0].SliceID, compacted.Valid(), err)
+	}
 	// A list that is not there is the read's own miss, and no question.
-	if err := r.RenewMappings(4242, 0, 0, time.Second); err != nil || h.trips != 1 {
+	if err := r.RenewMappings(4242, 0, 0, time.Second); err != nil || h.trips != 2 {
 		t.Fatalf("%d trips, %v", h.trips, err)
 	}
 }
