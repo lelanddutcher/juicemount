@@ -29,7 +29,7 @@ func TestSpoolCommittedLargeFinalizesOnShortIdle(t *testing.T) {
 		if commit {
 			e.MarkCommitted()
 		}
-		e.lastWrite.Store(time.Now().Add(-quiescent).UnixNano())
+		e.lastWrite.Store(time.Now().Add(-quiescent))
 		return e
 	}
 
@@ -46,7 +46,7 @@ func TestSpoolCommittedLargeFinalizesOnShortIdle(t *testing.T) {
 		t.Fatalf("uncommitted large entry finalized on the short idle — should wait the full window")
 	}
 	// …but it DOES finalize once quiescent past the full window.
-	uncommitted.lastWrite.Store(time.Now().Add(-(fullWindow + time.Second)).UnixNano())
+	uncommitted.lastWrite.Store(time.Now().Add(-(fullWindow + time.Second)))
 	if !uncommitted.finalizeIfIdle(fullWindow) {
 		t.Fatalf("uncommitted large entry did not finalize even past the full window")
 	}

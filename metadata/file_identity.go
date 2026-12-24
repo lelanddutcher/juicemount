@@ -242,11 +242,17 @@ func (s *Store) CreateWasOpen(path string) bool {
 // start. A client that kept its mount over a crash sends its open requests
 // again from this moment.
 func (s *Store) NoteClientRequest() {
-	if s.clientBack.Load() == 0 {
-		s.clientBack.CompareAndSwap(0, time.Now().UnixNano())
+	if s.clientBack.Load() == nil {
+		now := time.Now()
+		s.clientBack.CompareAndSwap(nil, &now)
 	}
 }
 
-// ClientBack reports when NoteClientRequest was first called (UnixNano), 0 if
-// never.
-func (s *Store) ClientBack() int64 { return s.clientBack.Load() }
+// ClientBack reports when NoteClientRequest was first called, the zero time if
+// never. It has the steady clock, for time.Since.
+func (s *Store) ClientBack() time.Time {
+	if at := s.clientBack.Load(); at != nil {
+		return *at
+	}
+	return time.Time{}
+}

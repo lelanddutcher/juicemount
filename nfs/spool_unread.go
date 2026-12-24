@@ -308,7 +308,7 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 		writtenEnd: r.Size, contiguousEnd: r.Size, closed: true, store: s, replacement: witness}
 	e.cohortID.Store(r.ID)
 	e.SetInode(mirror.Inode)
-	e.lastWrite.Store(r.UpdatedAt.UnixNano())
+	e.lastWrite.Store(r.UpdatedAt)
 	if witness == nil {
 		s.applyNotedDate(r.SpoolFile)
 	}

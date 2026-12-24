@@ -80,8 +80,8 @@ type SpoolStore struct {
 	renamedMu sync.Mutex
 	renamed   []renamedSave
 	// reopenedBusy: when a WRITE or COMMIT last came for any save that was
-	// opened again after a crash (UnixNano). See waitsForClientLocked.
-	reopenedBusy atomic.Int64
+	// opened again after a crash. See waitsForClientLocked.
+	reopenedBusy moment
 	// ended: the notes of saves that ended, and their dates (spool_ended.go).
 	ended *endedLog
 	// dbID: see databaseID.
@@ -727,7 +727,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				// the sweeper won't finalize it out from under this open.
 				admit := func() {
 					existing.refcount++
-					existing.lastWrite.Store(time.Now().UnixNano())
+					existing.lastWrite.Store(time.Now())
 				}
 				var admitErr error
 				if continuation.Legacy {
@@ -918,7 +918,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		entry.initialIdentity, _ = liveSpoolIdentity(f)
 		entry.cohortID.Store(id)
 		entry.writing.Store(true)
-		entry.lastWrite.Store(time.Now().UnixNano())
+		entry.lastWrite.Store(time.Now())
 		entry.readDateLocked()
 		s.index.Insert(nfsPath, entry)
 		s.revokeConflictRead(nfsPath)
@@ -961,7 +961,7 @@ func (s *SpoolStore) OpenWriteExpected(nfsPath string, expected *SpoolEntry, exp
 	}
 	admit := func() {
 		current.refcount++
-		current.lastWrite.Store(time.Now().UnixNano())
+		current.lastWrite.Store(time.Now())
 	}
 	if continuation.Legacy {
 		err = s.meta.AdmitLegacyActive(continuation, admit)
@@ -1091,7 +1091,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		entry.initialIdentity, _ = liveSpoolIdentity(f)
 		entry.cohortID.Store(id)
 		entry.writing.Store(true)
-		entry.lastWrite.Store(time.Now().UnixNano())
+		entry.lastWrite.Store(time.Now())
 		entry.readDateLocked()
 		s.index.Insert(nfsPath, entry)
 		s.revokeConflictRead(nfsPath)
@@ -3188,7 +3188,7 @@ type SpoolEntry struct {
 	// lastWrite is atomic Unix-nanoseconds of the last writer activity (an
 	// open, a write, a wait for space). It decides when the save is finished
 	// and is not a date to show: that is date.
-	lastWrite atomic.Int64
+	lastWrite moment
 
 	// date is the save's date, the one its local copy has (save_date.go). nil:
 	// not read yet. wanted is one that the local copy cannot take.
@@ -3414,7 +3414,7 @@ func (e *SpoolEntry) writeBelowPunchedLocked(p []byte, off int64) (int, error) {
 	// writtenEnd / contiguousEnd are deliberately NOT touched: they describe the
 	// SPOOL file's extent, and these bytes are not going there.
 	e.hashValid = false
-	e.lastWrite.Store(time.Now().UnixNano())
+	e.lastWrite.Store(time.Now())
 	e.noteDate(time.Now()) // the bytes do not go to the local copy
 	e.keepDateLocked()
 
@@ -3638,7 +3638,6 @@ func (e *SpoolEntry) syncAs(byWrite bool) error {
 		return nil
 	}
 	e.noteReopenedBusy()
-	e.endedLog().busy()
 	return e.commitLocked(false)
 }
 
@@ -3677,7 +3676,7 @@ func (e *SpoolEntry) Inode() uint64 { return e.inode.Load() }
 // LastWrite returns the time of the last writer activity. ModTime is the date
 // to show.
 func (e *SpoolEntry) LastWrite() time.Time {
-	return time.Unix(0, e.lastWrite.Load())
+	return e.lastWrite.Load()
 }
 
 // SHA256 returns the final streaming SHA-256 hash. Returns nil if Close
@@ -3865,7 +3864,7 @@ func (e *SpoolEntry) logInflightJukebox(name string, off, cend, wend int64) {
 	jmlog.Warn("spool: in-flight read JUKEBOX-held (offset past contiguous prefix)",
 		"path", name, "off", off, "contiguous_end", cend, "written_end", wend,
 		"gap", wend-cend,
-		"since_last_write_ms", time.Since(time.Unix(0, e.lastWrite.Load())).Milliseconds())
+		"since_last_write_ms", time.Since(e.lastWrite.Load()).Milliseconds())
 }
 
 func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
@@ -3923,7 +3922,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 			// well past the 10-min escalation window). lastWrite is atomic, safe
 			// to store with e.mu released.
 			if !e.store.reserveCapacityOrWait(reserved, func() {
-				e.lastWrite.Store(time.Now().UnixNano())
+				e.lastWrite.Store(time.Now())
 			}) {
 				return 0, ErrSpoolFull
 			}
@@ -3950,7 +3949,6 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	}
 	e.rec.resent, e.rec.reserved = true, e.rec.grown
 	e.noteReopenedBusy()
-	e.endedLog().busy()
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
 		e.noteFreshLocked(off, p[:n])
@@ -3962,7 +3960,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 				e.store.releaseCapacity(reserved - actualDelta)
 			}
 			e.writtenEnd = end
-			e.lastWrite.Store(time.Now().UnixNano())
+			e.lastWrite.Store(time.Now())
 		} else if reserved > 0 {
 			// Wrote bytes but did not extend writtenEnd — release the
 			// whole reservation since we never actually grew the file.
@@ -4070,7 +4068,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	e.hashValid = false
 	// Truncate is writer activity: bump quiescence so the sweeper doesn't
 	// finalize between a client's ftruncate and its first WRITE.
-	e.lastWrite.Store(time.Now().UnixNano())
+	e.lastWrite.Store(time.Now())
 	e.readDateLocked()
 	return nil
 }
@@ -4187,16 +4185,18 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	return true
 }
 
-// endIfIdle writes the record of the save's own close, and the save stays open.
+// endIfIdle writes the record of the save's own close, once, and the save stays open.
 func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.file == nil || e.shutdownSealed || e.endedAlone() || e.rec.off || e.punchedEnd != 0 || !e.idleLocked(idle) {
+	if e.file == nil || e.shutdownSealed || e.rec.idleSaid || e.endedAlone() || e.rec.off || e.punchedEnd != 0 || !e.idleLocked(idle) {
 		return
 	}
 	if err := e.commitLocked(true); err != nil {
 		jmlog.Warn("spool: the record of a save that ended offline could not be written", "path", e.nfsPath, "error", err.Error())
+		return
 	}
+	e.rec.idleSaid = true
 }
 
 // idleLocked is the rule for the end of a save. The caller holds e.mu.
@@ -4216,7 +4216,7 @@ func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	if (e.committed || small) && smallSpoolFinalizeIdle < effIdle {
 		effIdle = smallSpoolFinalizeIdle
 	}
-	return time.Since(time.Unix(0, e.lastWrite.Load())) >= effIdle && !e.waitsForClientLocked(effIdle)
+	return time.Since(e.lastWrite.Load()) >= effIdle && !e.waitsForClientLocked(effIdle)
 }
 
 // escalateIfStuck force-finalizes an entry whose write handles leaked: it
@@ -4233,7 +4233,7 @@ func (e *SpoolEntry) escalateIfStuck(window time.Duration) bool {
 		e.mu.Unlock()
 		return false
 	}
-	idleFor := time.Since(time.Unix(0, e.lastWrite.Load()))
+	idleFor := time.Since(e.lastWrite.Load())
 	if idleFor < window {
 		e.mu.Unlock()
 		return false

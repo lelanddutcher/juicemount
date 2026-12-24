@@ -62,7 +62,7 @@ func offlineKill(t *testing.T, a *offlineApp) {
 	// The usual pass over the saves, after the time in which they must be idle.
 	hoursAgo := time.Now().Add(-5 * time.Hour)
 	for i, e := range a.spool.index.Snapshot() {
-		e.lastWrite.Store(hoursAgo.UnixNano())
+		e.lastWrite.Store(hoursAgo)
 		if i%2 == 0 { // some of them are hours old by the clock
 			if done, err := e.setDate(hoursAgo.Add(time.Duration(i)*time.Second), true); !done || err != nil {
 				t.Fatal(done, err)
@@ -113,7 +113,7 @@ func TestCopyThatGoesOnOffline(t *testing.T) {
 	e := r.create("copy.mov")
 	r.write(e, 0, body[:1<<20])
 	r.commit(e)
-	e.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	e.lastWrite.Store(time.Now().Add(-time.Hour))
 	commits := countSyncs(t, &testCommitSync)
 	r.spool.sweepOnce(time.Second)
 	r.spool.sweepOnce(time.Second)

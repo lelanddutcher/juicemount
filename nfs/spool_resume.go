@@ -56,12 +56,9 @@ const savedNotFinished = "This save was not finished when the app stopped: the p
 const savedMaybeHalf = "The app stopped while this save was under way, and nothing shows that the program had written all of the file. Open the file and check it, or save it again."
 
 // endedBefore reports that something besides a COMMIT says that the save had
-// ended with record rec (nil: it had no byte): see spool_ended.go. inPlace: it
-// writes into a file of the server, where half a file would replace a whole one.
+// ended with record rec: see spool_ended.go. inPlace: it writes into a file of the
+// server, where half a file would replace a whole one.
 func endedBefore(rec *spoolRecord, name string, noted bool, note endedNote, inPlace bool) bool {
-	if rec == nil {
-		return noted && note.seq == 0
-	}
 	return rec.Flags&recordClosed != 0 || noted && note.seq == rec.Seq ||
 		path.Base(rec.Path) != path.Base(name) || // a rename, which the database had on disk
 		rec.Flags&recordAsked != 0 && !inPlace
@@ -127,8 +124,9 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	changed := false // the copy was written here; its date must not move
 	switch {
 	case recErr != nil && fi.Size() == 0:
-		// The program had created the file and written nothing: it is empty.
-		if !kept && !endedBefore(nil, r.NFSPath, noted, note, inPlace) {
+		// The program had created the file and written nothing: it is empty. Only
+		// its own close says that it stays so, and that makes a record.
+		if !kept {
 			return nil, savedMaybeHalf, errors.New("created, and no byte came")
 		}
 	case recErr != nil:
@@ -159,6 +157,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		e.rec.has, e.rec.seq, e.rec.size = true, rec.Seq, rec.PrevSize
 		e.rec.open, e.rec.openEnded, e.rec.gapWait = after, after, kept && gaps && !after
 		e.rec.ends, e.rec.ownEnd = rec.Flags&(recordAsked|recordClosed) != 0, rec.Flags&recordClosed != 0
+		e.rec.asked, e.rec.goesOn = rec.Flags&recordAsked != 0, rec.Flags&recordGoesOn != 0
 		e.rec.grown, e.rec.unnamed = rec.Flags&recordReserved != 0, rec.Flags&recordWhole != 0
 		e.rec.durable, e.rec.fresh = rec.Durable, rec.Fresh
 		if !sameBoot {
@@ -230,8 +229,8 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	}
 	e.writing.Store(true)
 	e.committed = e.rec.has && !e.rec.openEnded && !e.rec.gapWait
-	e.rec.reopened, e.rec.reopenedAt = kept, time.Now().UnixNano()
-	e.lastWrite.Store(time.Now().UnixNano())
+	e.rec.reopened, e.rec.reopenedAt = kept, time.Now()
+	e.lastWrite.Store(time.Now())
 	e.noteDate(date)
 	keep = true
 	jmlog.Info("spool: a save that was open when the app stopped is open again",
@@ -450,7 +449,7 @@ const (
 // holds e.mu.
 func (e *SpoolEntry) noteReopenedBusy() {
 	if e.rec.reopened && e.store != nil {
-		e.store.reopenedBusy.Store(time.Now().UnixNano())
+		e.store.reopenedBusy.Store(time.Now())
 	}
 }
 
@@ -468,17 +467,16 @@ func (e *SpoolEntry) waitsForClientLocked(idle time.Duration) bool {
 		return false
 	}
 	back := owner.ClientBack()
-	if back == 0 {
-		return time.Since(time.Unix(0, e.rec.reopenedAt)) < reopenedClientWait
+	if back.IsZero() {
+		return time.Since(e.rec.reopenedAt) < reopenedClientWait
 	}
-	if time.Since(time.Unix(0, back)) < idle {
+	if time.Since(back) < idle {
 		return true
 	}
-	if time.Since(time.Unix(0, back)) > testReopenedBusyLimit() {
+	if time.Since(back) > testReopenedBusyLimit() {
 		return false
 	}
-	busy := e.store.reopenedBusy.Load()
-	return busy != 0 && time.Since(time.Unix(0, busy)) < testReopenedQuiet()
+	return time.Since(e.store.reopenedBusy.Load()) < testReopenedQuiet()
 }
 
 // gapsOverLocked: a reopened save with gaps may close. Either its program had
@@ -490,8 +488,8 @@ func (e *SpoolEntry) gapsOverLocked() bool {
 	if !e.rec.gapWait || e.store == nil || e.store.meta == nil || e.store.meta.Owner() == nil {
 		return true
 	}
-	back := max(e.store.meta.Owner().ClientBack(), e.lastWrite.Load())
-	return e.store.meta.Owner().ClientBack() != 0 && time.Since(time.Unix(0, back)) > testReopenedBusyLimit()
+	back := e.store.meta.Owner().ClientBack()
+	return !back.IsZero() && min(time.Since(back), time.Since(e.lastWrite.Load())) > testReopenedBusyLimit()
 }
 
 // testReopenedBusyLimit is reopenedBusyLimit, or what a test set.

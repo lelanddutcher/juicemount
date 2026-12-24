@@ -632,7 +632,7 @@ func TestEmptyFileIsNotUploadedBeforeItsCreateIsAnswered(t *testing.T) {
 		}
 	}
 	idle := func() bool {
-		save.lastWrite.Store(time.Now().Add(-40 * time.Second).UnixNano())
+		save.lastWrite.Store(time.Now().Add(-40 * time.Second))
 		return save.finalizeIfIdle(30 * time.Second)
 	}
 	if idle() {
@@ -659,7 +659,7 @@ func (a *timeoutApp) idleSave(name string) *SpoolEntry {
 	if !ok {
 		a.t.Fatal("the save is gone")
 	}
-	save.lastWrite.Store(time.Now().Add(-40 * time.Second).UnixNano())
+	save.lastWrite.Store(time.Now().Add(-40 * time.Second))
 	return save
 }
 

@@ -55,7 +55,7 @@ func TestSweeperEscalatesQuiescentLeakedHandle(t *testing.T) {
 
 	// Backdate the last write far past the window: the entry is now
 	// quiescent + refcount>0 → leaked. The sweeper must escalate.
-	e.lastWrite.Store(time.Now().Add(-time.Minute).UnixNano())
+	e.lastWrite.Store(time.Now().Add(-time.Minute))
 	if n := s.sweepOnce(0); n < 1 {
 		t.Fatal("sweeper silently skipped a quiescent refcount-leaked entry forever (finalized 0)")
 	}
@@ -124,7 +124,7 @@ func TestSweeperEscalationEndToEndDrains(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 	// Leak the handle, backdate, escalate.
-	e.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	e.lastWrite.Store(time.Now().Add(-time.Hour))
 	if n := s.sweepOnce(0); n < 1 {
 		t.Fatal("escalation did not finalize the leaked entry")
 	}

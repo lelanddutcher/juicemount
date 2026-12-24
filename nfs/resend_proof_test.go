@@ -540,7 +540,7 @@ func TestExportAfterEachKindOfEnd(t *testing.T) {
 	dir := t.TempDir()
 	a := startKept(t, dir)
 	first := a.srv.ExportPath()
-	if a.store.ClientsKept() || a.store.ClientBack() != 0 {
+	if a.store.ClientsKept() || !a.store.ClientBack().IsZero() {
 		t.Fatal("a first start believes in clients of a run before")
 	}
 	a.dial(t)
@@ -550,13 +550,13 @@ func TestExportAfterEachKindOfEnd(t *testing.T) {
 	if a.srv.ExportPath() != first || !a.store.ClientsKept() {
 		t.Fatalf("after a crash with its mount: %s, kept %v", a.srv.ExportPath(), a.store.ClientsKept())
 	}
-	if a.store.ClientBack() != 0 {
+	if !a.store.ClientBack().IsZero() {
 		t.Fatal("the client is back before it said a word")
 	}
 	wireRoot(t, a.dial(t))
-	if a.store.ClientBack() == 0 {
+	if a.store.ClientBack().IsZero() {
 		wireCreate(t, a.dial(t), "x", 0)
-		if a.store.ClientBack() == 0 {
+		if a.store.ClientBack().IsZero() {
 			t.Fatal("the client's request is not noted")
 		}
 	}

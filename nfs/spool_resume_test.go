@@ -110,8 +110,21 @@ func (r *crashRig) commit(e *SpoolEntry) {
 	e.MarkCommitted()
 }
 
-// silent is a second in which the client sends nothing.
-func (r *crashRig) silent() { r.spool.ended.lastCall.Store(0); r.spool.ended.flush(false) }
+// dated is a program that dates its file after the last byte, as Finder does, and
+// the second in which that is written down.
+func (r *crashRig) dated(e *SpoolEntry) {
+	r.t.Helper()
+	if done, err := e.setDate(time.Unix(1700000000, 77), true); !done || err != nil {
+		r.t.Fatal(done, err)
+	}
+	r.spool.ended.flush()
+}
+
+// idle is the usual time without a WRITE while the Mac is offline.
+func (r *crashRig) idle(e *SpoolEntry) {
+	e.lastWrite.Store(time.Now().Add(-time.Hour))
+	e.endIfIdle(time.Nanosecond)
+}
 
 // die ends the log as a crash does: what waits is lost.
 func (l *endedLog) die() {
@@ -147,8 +160,8 @@ func (r *crashRig) closed(name string) *metadata.SpoolRow {
 	if !ok {
 		r.t.Fatalf("%s is not open after the start", name)
 	}
-	e.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
-	if e.rec.reopened && r.store.ClientBack() == 0 {
+	e.lastWrite.Store(time.Now().Add(-time.Hour))
+	if e.rec.reopened && r.store.ClientBack().IsZero() {
 		// Its client has not spoken yet: the save is not quiet.
 		if e.finalizeIfIdle(time.Nanosecond) {
 			r.t.Fatalf("%s closed before its client was back", name)
@@ -228,7 +241,7 @@ func TestBytesAfterTheRecordWaitForTheirProgram(t *testing.T) {
 	if fi, err := os.Stat(again.SpoolFilePath()); err != nil || fi.Size() != 1<<20 {
 		t.Fatalf("the local copy keeps bytes that no record covers: %v", fi)
 	}
-	again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	again.lastWrite.Store(time.Now().Add(-time.Hour))
 	if again.finalizeIfIdle(time.Second) {
 		t.Fatal("a save whose program had not ended closed by the idle rule")
 	}
@@ -323,7 +336,7 @@ func TestOtherBootChecksTheBytes(t *testing.T) {
 	e := r.create("a.mov")
 	r.write(e, 0, body)
 	r.commit(e)
-	r.silent()
+	r.dated(e)
 	testBootID.Store(&other)
 	if report := r.start(false); report.WritingResumed != 1 {
 		t.Fatalf("good bytes: report %+v", report)
@@ -336,7 +349,7 @@ func TestOtherBootChecksTheBytes(t *testing.T) {
 	e = r.create("b.mov")
 	r.write(e, 0, body)
 	r.commit(e)
-	r.silent()
+	r.dated(e)
 	f, err := os.OpenFile(e.SpoolFilePath(), os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -365,7 +378,7 @@ func TestSecondCommitKeepsTheFirstRanges(t *testing.T) {
 	r.write(e, 1<<20, body[1<<20:2<<20])
 	r.write(e, 100, body[100:200]) // a rewrite of bytes that the first flush covered
 	r.commit(e)
-	r.silent()
+	r.dated(e)
 	testBootID.Store(&other)
 	if report := r.start(false); report.WritingResumed != 1 {
 		t.Fatalf("report %+v", report)
@@ -470,7 +483,7 @@ func TestManyRangesTakeTwoFlushes(t *testing.T) {
 	if !ok {
 		t.Fatal("the save is not open after the start")
 	}
-	again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	again.lastWrite.Store(time.Now().Add(-time.Hour))
 	r.store.NoteClientRequest()
 	if again.finalizeIfIdle(time.Nanosecond) {
 		t.Fatal("a save in pieces closed by the idle rule")
@@ -504,7 +517,7 @@ func TestGapInTheRecordNeedsItsProgram(t *testing.T) {
 			t.Fatalf("report %+v", report)
 		}
 		again, _ := r.spool.LookupActive("render.mov")
-		again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+		again.lastWrite.Store(time.Now().Add(-time.Hour))
 		r.store.NoteClientRequest()
 		if again.finalizeIfIdle(time.Nanosecond) {
 			t.Fatal("a save with a gap closed by the idle rule: zeros would go to the server as its bytes")
@@ -553,7 +566,7 @@ func TestReopenedSavesWaitWhileTheClientSendsAgain(t *testing.T) {
 	}
 	r.store.NoteClientRequest()
 	r.write(againB, 100_000, last[100_000:]) // the client is at b.mov
-	againA.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	againA.lastWrite.Store(time.Now().Add(-time.Hour))
 	if againA.finalizeIfIdle(time.Nanosecond) {
 		t.Fatal("a.mov closed while the client was still sending again")
 	}

@@ -51,6 +51,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -69,6 +70,7 @@ const (
 	recordAsked    = 4  // no client sends this COMMIT by itself: see askedLocked
 	recordClosed   = 8  // the save's own close: no WRITE came for the whole idle time
 	recordReserved = 16 // its size was set before its bytes came: a part can be only reserved
+	recordGoesOn   = 32 // the save went on after a COMMIT that recordAsked was for
 
 	// A client sends a COMMIT without being asked when it holds many bytes that
 	// no COMMIT covers. macOS counts blocks: 256 of them (NFS_A_LOT_OF_NEEDCOMMITS
@@ -99,7 +101,8 @@ type recordState struct {
 	soft      bool          // that record has had no flush of its own yet
 	ends      bool          // that record says by itself that the save had ended
 	ownEnd    bool          // and it is the one of the save's own close
-	goesOn    bool          // a WRITE came after a COMMIT: its COMMITs do not mean the end
+	asked     bool          // a COMMIT of the save counted as its program's end: in that record, or in a note
+	goesOn    bool          // a WRITE came after such a COMMIT: its COMMITs do not mean the end
 	grown     bool          // a change of the size made it longer
 	reserved  bool          // and a WRITE came after that
 	unnamed   bool          // its pieces did not fit in a record once: gaps in it can be hidden (recordWhole)
@@ -112,9 +115,10 @@ type recordState struct {
 	size      int64         // the size at that flush; -1: there was none
 	fresh     []freshRange  // ranges written since
 	// reopened: opened again after a crash with its mount still there, at
-	// reopenedAt (UnixNano). See waitsForClientLocked.
+	// reopenedAt. See waitsForClientLocked.
 	reopened   bool
-	reopenedAt int64
+	reopenedAt time.Time
+	idleSaid   bool // endIfIdle ran since the last change
 }
 
 // spoolRecord is the attribute's content.
@@ -332,6 +336,7 @@ func (e *SpoolEntry) noteFreshLocked(off int64, p []byte) {
 // local copy. After an error the copy must not change: its record would be a
 // false proof. The caller holds e.mu.
 func (e *SpoolEntry) beforeChangeLocked() error {
+	e.rec.idleSaid = false
 	if e.rec.adopt {
 		// A closed save that is written again. All of it was flushed when it
 		// closed, and its record of that time, if it has one, is still exact.
@@ -365,7 +370,11 @@ func (e *SpoolEntry) markOpenLocked() error {
 	if e.rec.open || e.file == nil {
 		return nil
 	}
-	ended := (e.endedLog().take(endedKey(e.spoolFile)) || e.rec.ends) && !isAppleDoubleNFSPath(e.nfsPath)
+	appleDouble := isAppleDoubleNFSPath(e.nfsPath)
+	ended := (e.endedLog().take(endedKey(e.spoolFile)) || e.rec.ends) && !appleDouble
+	if e.rec.asked && !appleDouble {
+		e.rec.goesOn = true // that COMMIT was not the end, and the next one can be the same
+	}
 	if e.rec.off || !e.rec.has {
 		return nil // without a record the copy proves nothing anyway
 	}
@@ -423,6 +432,9 @@ func (e *SpoolEntry) recordLocked(flags uint64) (*spoolRecord, error) {
 	if e.rec.unnamed {
 		flags |= recordWhole
 	}
+	if e.rec.goesOn {
+		flags |= recordGoesOn
+	}
 	r := &spoolRecord{RowID: e.id, Seq: e.rec.seq + 1, Flags: flags, Size: e.writtenEnd, PrevSize: e.rec.size,
 		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Base: e.base, Epoch: e.epoch, Store: e.store.databaseID(), Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
 	for i := range e.rec.fresh {
@@ -463,9 +475,14 @@ func crcOfRange(f io.ReaderAt, start, end int64) (uint32, error) {
 // askedLocked reports that a program must have asked for the COMMIT that r is
 // for, by a close or an fsync: the save is smaller than what a client commits by
 // itself, or its last block was sent half full, which a client does for a block
-// that a program still fills only when it must send everything. It says nothing
-// about a save that went on after such a COMMIT once, that has gaps, or whose
-// size was set apart from its bytes. The caller holds e.mu.
+// that a program still fills only when it must send everything.
+//
+// It is a guess. macOS sends everything also when the system flushes its disks, and
+// every 30 s for a file that a program writes slowly (nfs_vfs_sync and
+// nfs_buf_delwri_thread in Apple's NFS client). So one WRITE after such a COMMIT
+// ends the guess for the whole save: a slow program is wrong at most once, until
+// its next WRITE. It says nothing either about a save that has gaps or whose size
+// was set apart from its bytes. The caller holds e.mu.
 //
 // A WRITE that asks to be safe itself (DATA_SYNC, FILE_SYNC) is no COMMIT. A
 // client sends one in the middle of a file too, when it cleans its cache. Only a
@@ -495,7 +512,7 @@ func (e *SpoolEntry) commitLocked(closing bool) error {
 		return e.file.Sync()
 	}
 	if e.rec.adopt {
-		return e.file.Sync() // nothing changed since its close, whose record is exact
+		return testCommitSync(e.file) // nothing changed since its close, whose record is exact
 	}
 	if (e.rec.openEnded || e.rec.gapWait) && !e.rec.resent && !closing {
 		// The COMMIT of before the crash, sent again: it brings no byte, and its
@@ -559,8 +576,8 @@ func (e *SpoolEntry) lateWordLocked() {
 		return
 	}
 	if rec, err := e.recordLocked(0); err == nil && e.askedLocked(rec) {
-		e.rec.noCommit = false
-		e.endedLog().note(endedKey(e.spoolFile), endedNote{seq: e.rec.seq, atOnce: true})
+		e.rec.noCommit, e.rec.asked = false, true
+		e.endedLog().note(endedKey(e.spoolFile), endedNote{seq: e.rec.seq})
 	}
 }
 
@@ -642,18 +659,8 @@ func (e *SpoolEntry) flushedLocked(r *spoolRecord) {
 	e.rec.seq, e.rec.size, e.rec.open, e.rec.openEnded, e.rec.noSoft = r.Seq, e.writtenEnd, false, false, false
 	e.rec.soft, e.rec.gapWait, e.rec.resent = false, false, false
 	e.rec.ends, e.rec.ownEnd = r.Flags&(recordAsked|recordClosed) != 0, r.Flags&recordClosed != 0
+	e.rec.asked = r.Flags&recordAsked != 0
 	e.rec.noCommit = e.rec.byWrite && !e.rec.ends
-	e.quietNoteLocked(r)
-}
-
-// quietNoteLocked: when the client now falls silent, the save had ended with
-// record r. A save that has gaps, that went on after a COMMIT before, or whose
-// size came before its bytes can fall silent in the middle: only its own close,
-// its date or its new name count.
-func (e *SpoolEntry) quietNoteLocked(r *spoolRecord) {
-	if !e.rec.ends && !e.rec.goesOn && !e.rec.reserved && !e.closed && (r.Size == 0 || r.whole()) {
-		e.endedLog().note(endedKey(e.spoolFile), endedNote{seq: r.Seq})
-	}
 }
 
 // softRecordLocked writes a record without a flush: before the first bytes of
@@ -685,9 +692,6 @@ func (e *SpoolEntry) softRecordLocked() error {
 	e.rec.open, e.rec.ends, e.rec.ownEnd = false, false, false
 	if len(e.rec.fresh) > 0 || e.rec.openEnded {
 		return e.markOpenLocked()
-	}
-	if e.rec.size >= 0 { // a change of the size; not the record before the first bytes
-		e.quietNoteLocked(rec)
 	}
 	return nil
 }

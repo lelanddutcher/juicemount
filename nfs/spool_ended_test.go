@@ -2,8 +2,10 @@ package nfs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,13 +90,13 @@ func TestFinishedSavesAreKeptWithoutTheirClient(t *testing.T) {
 	}{
 		"the last block is half full":  {odd, func(*crashRig, *SpoolEntry) string { return "a.mov" }},
 		"smaller than an own COMMIT":   {small, func(*crashRig, *SpoolEntry) string { return "a.mov" }},
-		"the client was silent":        {aligned, func(r *crashRig, _ *SpoolEntry) string { r.silent(); return "a.mov" }},
+		"its own close, offline":       {aligned, func(r *crashRig, e *SpoolEntry) string { r.idle(e); return "a.mov" }},
 		"a rename after the last byte": {aligned, func(r *crashRig, e *SpoolEntry) string { r.rename(e, "a.mov", "b.mov"); return "b.mov" }},
 		"a date after the last byte": {aligned, func(r *crashRig, e *SpoolEntry) string {
 			if done, err := e.setDate(date, true); !done || err != nil {
 				t.Fatal(done, err)
 			}
-			r.spool.ended.flush(false) // the client is not silent
+			r.spool.ended.flush()
 			return "a.mov"
 		}},
 	}
@@ -104,7 +106,6 @@ func TestFinishedSavesAreKeptWithoutTheirClient(t *testing.T) {
 			e := r.create("a.mov")
 			r.write(e, 0, c.body)
 			r.commit(e)
-			r.spool.ended.busy()
 			name := c.end(r, e)
 			if machine {
 				r.otherBoot()
@@ -121,8 +122,7 @@ func TestFinishedSavesAreKeptWithoutTheirClient(t *testing.T) {
 	e := r.create("a.mov")
 	r.write(e, 0, aligned)
 	r.commit(e)
-	r.spool.ended.busy()
-	r.spool.ended.flush(false)
+	r.spool.ended.flush()
 	r.start(false)
 	r.wantAside("nothing says that it had ended", "a.mov", int64(len(aligned)))
 }
@@ -187,7 +187,7 @@ func TestASaveThatGoesOnTakesItsEndBack(t *testing.T) {
 	body := randomBytes(85, 900_000)
 	for what, end := range map[string]func(r *crashRig, e *SpoolEntry){
 		"the record says it": func(*crashRig, *SpoolEntry) {},
-		"a note says it":     func(r *crashRig, _ *SpoolEntry) { r.silent() },
+		"a note says it":     func(r *crashRig, e *SpoolEntry) { r.dated(e) },
 	} {
 		r := newCrashRig(t)
 		first := int64(100_001)
@@ -210,7 +210,7 @@ func TestASaveThatGoesOnTakesItsEndBack(t *testing.T) {
 			t.Fatalf("%s: %d flushes for marks, want one in a save", what, *marks)
 		}
 		r.commit(e)
-		r.silent() // it writes, waits, writes: silence says nothing
+		r.spool.ended.flush()
 		r.otherBoot()
 		if report := r.start(false); report.SetAside != 1 {
 			t.Fatalf("%s: %+v", what, report)
@@ -290,7 +290,7 @@ func TestCommitSentAgainDoesNotEndTheSave(t *testing.T) {
 	}
 	r, again := begin()
 	r.store.NoteClientRequest()
-	again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	again.lastWrite.Store(time.Now().Add(-time.Hour))
 	if again.finalizeIfIdle(time.Nanosecond) {
 		t.Fatal("half a save closed after the COMMIT that was sent again")
 	}
@@ -373,7 +373,7 @@ func TestFileWithAHoleIsNotForgotten(t *testing.T) {
 		if e, _ := r.spool.LookupActive("disk.img"); dated {
 			_, _ = e.setDate(time.Now(), true)
 		}
-		r.silent()
+		r.spool.ended.flush()
 		report := r.start(false)
 		if resumed := report.WritingResumed == 1; resumed != dated {
 			t.Fatalf("dated=%v: %+v", dated, report)
@@ -391,7 +391,7 @@ func TestFileWithAHoleIsNotForgotten(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.commit(e)
-	r.silent()
+	r.dated(e)
 	if report := r.start(false); report.WritingResumed != 1 {
 		t.Fatalf("report %+v", report)
 	}
@@ -406,7 +406,6 @@ func TestFileWithAHoleIsNotForgotten(t *testing.T) {
 	}
 	r.write(e, 0, randomBytes(90, 1<<20))
 	r.commit(e)
-	r.silent()
 	if report := r.start(false); report.SetAside != 1 {
 		t.Fatalf("a third of a file counts as all of it: %+v", report)
 	}
@@ -426,7 +425,7 @@ func TestSaveIntoAServerFileNeedsItsEnd(t *testing.T) {
 		r.commit(e)
 		if dated {
 			_, _ = e.setDate(time.Now(), true)
-			r.spool.ended.flush(false)
+			r.spool.ended.flush()
 		}
 		if report := r.start(false); report.SetAside == 1 == dated {
 			t.Fatalf("dated=%v: %+v", dated, report)
@@ -442,7 +441,7 @@ func TestSaveIntoAServerFileNeedsItsEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.commit(w)
-	s.spool.ended.flush(false)
+	s.spool.ended.flush()
 	if report := s.start(false); report.SetAside != 1 {
 		t.Fatalf("a stable WRITE and a COMMIT: %+v", report)
 	}
@@ -461,42 +460,213 @@ func TestSaveIntoAServerFileNeedsItsEnd(t *testing.T) {
 	}
 }
 
-// A file that was only created can be a copy that was about to begin.
+// A file that was only created can be a copy that was about to begin, also when
+// its program dated it first and then waits for what it copies.
 func TestCreatedFileWithoutItsClient(t *testing.T) {
-	r := newCrashRig(t)
-	r.create("copy.txt")
-	r.silent() // a busy machine can take seconds before the first WRITE
-	r.start(false)
-	r.wantAside("created only", "copy.txt", 0)
-	r = newCrashRig(t)
-	e := r.create("touched.txt")
-	_, _ = e.setDate(time.Unix(1600000000, 5), true) // touch
-	r.spool.ended.busy()
-	r.spool.ended.flush(false)
-	if _, noted := r.spool.ended.of(e.spoolFile); noted {
-		t.Fatal("a date right after CREATE counts while the client is busy")
+	for what, c := range map[string]struct {
+		then     func(r *crashRig, e *SpoolEntry)
+		finished bool
+	}{
+		"created only":         {func(*crashRig, *SpoolEntry) {}, false},
+		"dated":                {func(r *crashRig, e *SpoolEntry) { r.dated(e) }, false},
+		"a COMMIT, then dated": {func(r *crashRig, e *SpoolEntry) { r.commit(e); r.dated(e) }, false},
+		"dated, its own close": {func(r *crashRig, e *SpoolEntry) { r.dated(e); r.idle(e) }, true},
+	} {
+		r := newCrashRig(t)
+		e := r.create("touched.txt")
+		c.then(r, e)
+		date := e.ModTime()
+		if report := r.start(false); report.WritingResumed == 1 != c.finished {
+			t.Fatalf("%s: %+v", what, report)
+		}
+		if !c.finished {
+			r.wantAside(what, "touched.txt", 0)
+			continue
+		}
+		if again, _ := r.spool.LookupActive("touched.txt"); !again.ModTime().Equal(date) {
+			t.Fatalf("%s: the date is %v, want %v", what, again.ModTime(), date)
+		}
+		wantRow(t, r.closed("touched.txt"), metadata.DrainReady, nil)
 	}
-	r.silent()
-	if report := r.start(false); report.WritingResumed != 1 {
-		t.Fatalf("report %+v", report)
-	}
-	wantRow(t, r.closed("touched.txt"), metadata.DrainReady, nil)
 }
 
-// A client that was told to send a WRITE later is silent because it waits.
-func TestSilenceOfAClientThatWaitsSaysNothing(t *testing.T) {
+// The source of a large copy stands still after a COMMIT that the client sent by
+// itself. However long that is, silence is no end.
+func TestPauseOfALargeCopy(t *testing.T) {
 	r := newCrashRig(t)
 	e := r.create("copy.mov")
 	r.write(e, 0, randomBytes(102, 4<<20))
 	r.commit(e)
-	e.awaitWrite(1, &byteRange{4 << 20, 5 << 20}, time.Now().Add(refusedWriteGap))
-	r.silent()
+	time.Sleep(1500 * time.Millisecond)
 	if report := r.start(false); report.SetAside != 1 {
 		t.Fatalf("half a copy counts as finished: %+v", report)
 	}
+	r.wantAside("a pause", "copy.mov", 4<<20)
 }
 
-// Nor does its COMMIT: it is for the WRITEs that had their answer. The one after
+// A program that writes slowly: the system flushes its file between two writes, and
+// that COMMIT looks like the program's. The next WRITE shows that it was not, and
+// from then on no COMMIT of this save counts as its end. That holds after a crash
+// with a mount that is still there, too.
+func TestASlowProgramIsWrongAtMostOnce(t *testing.T) {
+	body := randomBytes(114, 700_003)
+	at := func(i int) int64 { return int64(i) * 100_001 }
+	for what, c := range map[string]struct {
+		first func(e *SpoolEntry) error
+		crash bool // between the second and the third part
+	}{
+		"a COMMIT":                 {(*SpoolEntry).Sync, false},
+		"a WRITE and its COMMIT":   {func(e *SpoolEntry) error { return errors.Join(e.SyncWrite(), e.Sync()) }, false},
+		"a crash, the mount stays": {(*SpoolEntry).Sync, true},
+	} {
+		r := newCrashRig(t)
+		e := r.create("render.mov")
+		r.write(e, 0, body[:at(1)])
+		if what == "a WRITE and its COMMIT" { // whole blocks: only the COMMIT looks like an end
+			at = func(i int) int64 { return int64(i) * 131_072 }
+			if err := e.Truncate(0); err != nil {
+				t.Fatal(err)
+			}
+			e.rec = recordState{size: -1}
+			r.write(e, 0, body[:at(1)])
+		}
+		if err := c.first(e); err != nil {
+			t.Fatal(err)
+		}
+		r.write(e, at(1), body[at(1):at(2)])
+		r.commit(e)
+		if c.crash {
+			r.start(true)
+			e, _ = r.spool.LookupActive("render.mov")
+			r.write(e, at(2), body[at(2):at(3)])
+			r.commit(e)
+		}
+		size := e.WrittenEnd()
+		if report := r.start(false); report.SetAside != 1 {
+			t.Fatalf("%s: part of a file counts as all of it: %+v", what, report)
+		}
+		r.wantAside(what, "render.mov", size)
+	}
+}
+
+// What ordinary programs send, each with a stop at once after its last answer.
+// Only a program that goes on after a COMMIT is in doubt.
+func TestOrdinaryProgramsAreFinished(t *testing.T) {
+	odd := randomBytes(115, 2<<20+77)
+	small := randomBytes(116, 16<<10)
+	write := func(r *crashRig, e *SpoolEntry, p []byte) {
+		for off := 0; off < len(p); off += 1 << 20 { // the client commits large files in steps
+			r.write(e, int64(off), p[off:min(len(p), off+1<<20)])
+			if off > 0 {
+				r.commit(e)
+			}
+		}
+		if len(p) <= 1<<20 {
+			r.commit(e)
+		}
+	}
+	for what, c := range map[string]struct {
+		run      func(r *crashRig, p []byte) string // the name at the end
+		finished bool
+	}{
+		"cp":             {func(r *crashRig, p []byte) string { write(r, r.create("a"), p); return "a" }, true},
+		"Finder, cp -p":  {func(r *crashRig, p []byte) string { e := r.create("a"); write(r, e, p); r.dated(e); return "a" }, true},
+		"tar, date last": {func(r *crashRig, p []byte) string { e := r.create("a"); write(r, e, p); r.dated(e); return "a" }, true},
+		"rsync": {func(r *crashRig, p []byte) string {
+			e := r.create(".a.x1")
+			write(r, e, p)
+			r.dated(e)
+			r.rename(e, ".a.x1", "a")
+			return "a"
+		}, true},
+		"TextEdit, a save by rename": {func(r *crashRig, p []byte) string {
+			e := r.create("a.sb-1")
+			write(r, e, p)
+			r.rename(e, "a.sb-1", "a")
+			return "a"
+		}, true},
+		"fsync at the end, then close": {func(r *crashRig, p []byte) string {
+			e := r.create("a")
+			write(r, e, p)
+			r.commit(e)
+			return "a"
+		}, true},
+		"a log with an fsync for each line": {func(r *crashRig, p []byte) string {
+			e := r.create("a")
+			for off := 0; off < 5*101; off += 101 {
+				r.write(e, int64(off), p[off:off+101])
+				r.commit(e)
+			}
+			return "a"
+		}, false},
+	} {
+		for _, body := range [][]byte{odd, small} {
+			r := newCrashRig(t)
+			name := c.run(r, body)
+			r.start(false)
+			if _, open := r.spool.LookupActive(name); open != c.finished {
+				t.Errorf("%s, %d bytes: counts as finished %v, want %v", what, len(body), open, c.finished)
+			}
+		}
+	}
+}
+
+// A date that comes while bytes wait for their COMMIT is no end: those bytes are
+// on no disk yet.
+func TestADateBeforeTheLastCommitIsNoEnd(t *testing.T) {
+	r := newCrashRig(t)
+	e := r.create("a.mov")
+	r.write(e, 0, randomBytes(117, 1<<20))
+	r.commit(e)
+	r.write(e, 1<<20, randomBytes(118, 1<<20))
+	r.dated(e)
+	if _, noted := r.spool.ended.of(e.SpoolFilePath()); noted {
+		t.Fatal("the date counts as the end of a save with bytes that no COMMIT covers")
+	}
+	r.cutMark(e) // the power went, and the disk did not have the mark
+	r.otherBoot()
+	if report := r.start(false); report.SetAside != 1 {
+		t.Fatalf("%+v", report)
+	}
+}
+
+// Offline a save stays open, and the word that it had ended is written once: not at
+// each pass, and not at all when its COMMIT said it.
+func TestTheWordOfItsCloseIsWrittenOnce(t *testing.T) {
+	for what, c := range map[string]struct {
+		body   []byte
+		reopen bool // it was closed, and opened again without a new byte
+		want   int
+	}{
+		"its COMMIT said it": {randomBytes(119, 5001), false, 0},
+		"whole blocks":       {randomBytes(120, 2<<20), false, 1},
+		"opened again":       {randomBytes(121, 2<<20), true, 1},
+	} {
+		r := newCrashRig(t)
+		e := r.create("a.mov")
+		r.write(e, 0, c.body)
+		r.commit(e)
+		if c.reopen {
+			r.closed("a.mov")
+			again, err := r.spool.OpenWrite("a.mov")
+			if err != nil {
+				t.Fatal(err)
+			}
+			again.ReleaseHandle()
+			e = again
+		}
+		n := countSyncs(t, &testCommitSync)
+		for pass := 0; pass < 4; pass++ {
+			r.idle(e)
+		}
+		if got := *n; got != c.want {
+			t.Errorf("%s: %d flushes in four passes, want %d", what, got, c.want)
+		}
+	}
+}
+
+// A COMMIT before a WRITE that was told to come later is for the WRITEs that had
+// their answer. The one after
 // the last WRITE still means the end, and the save pays no flush for a mark.
 func TestCommitBeforeALateWriteDoesNotEndTheSave(t *testing.T) {
 	body := randomBytes(103, 180_244)
@@ -544,7 +714,7 @@ func TestDatesShareOneFlush(t *testing.T) {
 			t.Fatal(done, err)
 		}
 	}
-	r.spool.ended.flush(false)
+	r.spool.ended.flush()
 	if *notes != 1 || *commits != len(names) {
 		t.Fatalf("%d flushes for the dates, %d for the bytes", *notes, *commits)
 	}
@@ -615,6 +785,43 @@ func TestNotesAreWrittenInTheBackground(t *testing.T) {
 	}
 }
 
+// The notes are flushed at most once a second, also when nothing waits in between
+// and the next note starts anew.
+func TestNotesAreFlushedOnceASecond(t *testing.T) {
+	r := newCrashRig(t)
+	var mu sync.Mutex
+	var ends []time.Time
+	was := testEndedSync
+	testEndedSync = func(f *os.File) error {
+		err := was(f)
+		mu.Lock()
+		ends = append(ends, time.Now())
+		mu.Unlock()
+		return err
+	}
+	t.Cleanup(func() { r.spool.ended.stop(); testEndedSync = was })
+	for i, start := 0, time.Now(); time.Since(start) < 2500*time.Millisecond; i++ {
+		name := fmt.Sprintf("a%03d.jpg", i)
+		e := r.create(name)
+		r.write(e, 0, []byte(name))
+		r.commit(e)
+		if done, err := e.setDate(time.Unix(1600000000, 0), true); !done || err != nil {
+			t.Fatal(done, err)
+		}
+		time.Sleep(300 * time.Millisecond) // longer than the first notes wait
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ends) < 2 {
+		t.Fatalf("%d flushes: this test needs two", len(ends))
+	}
+	for i := 1; i < len(ends); i++ {
+		if gap := ends[i].Sub(ends[i-1]); gap < endedNoteEvery-20*time.Millisecond {
+			t.Errorf("two flushes %v apart", gap)
+		}
+	}
+}
+
 // A row without a local copy: the bytes of a save were removed by something else,
 // and the person hears of it. Only a CREATE that the crash cut in two leaves
 // nothing behind.
@@ -658,7 +865,7 @@ func TestReopenedSavesDoNotWaitForEver(t *testing.T) {
 	again.mu.Lock()
 	again.noteReopenedBusy()
 	again.mu.Unlock()
-	again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	again.lastWrite.Store(time.Now().Add(-time.Hour))
 	if again.finalizeIfIdle(time.Nanosecond) {
 		t.Fatal("it closed while the client was busy")
 	}
@@ -735,7 +942,7 @@ func TestNoteWithWrongBytesIsNoNote(t *testing.T) {
 		e := r.create(name)
 		r.write(e, 0, randomBytes(97, 1<<20))
 		r.commit(e)
-		r.silent()
+		r.dated(e)
 	}
 	raw, err := os.ReadFile(r.spool.ended.path)
 	if err != nil || len(raw) != 3*endedNoteSize {
@@ -793,7 +1000,7 @@ func TestReservedSizeWaitsForItsBytes(t *testing.T) {
 	}
 	again, _ := r.spool.LookupActive("reserved.mov")
 	r.store.NoteClientRequest()
-	again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	again.lastWrite.Store(time.Now().Add(-time.Hour))
 	time.Sleep(2 * time.Millisecond)
 	if again.finalizeIfIdle(time.Nanosecond) {
 		t.Fatal("a third of a file closed as all of it")
@@ -832,7 +1039,7 @@ func TestAStableWriteIsNoCommit(t *testing.T) {
 		stable(e)
 		commits := countSyncs(t, &testCommitSync)
 		c.rest(r, e)
-		r.spool.ended.flush(false)
+		r.spool.ended.flush()
 		if c.size == 128<<10 && *commits != 0 {
 			t.Errorf("%s: the COMMIT without new bytes paid %d flushes for a record", what, *commits)
 		}

@@ -17,14 +17,16 @@ package nfs
 //	what was sent    the last block was sent half full, or the save is smaller
 //	                 than what a client commits without being asked
 //	                 (recordAsked, and only for a save that went on after no
-//	                 COMMIT and does not write into a file of the server)
-//	a note here      the program set its date after the last COMMIT, or the
-//	                 client sent nothing at all for a moment after it
+//	                 such COMMIT and does not write into a file of the server)
+//	a note here      the program set its date after the last COMMIT
 //
-// Otherwise it is set aside, with its bytes, and the person is told.
+// Otherwise it is set aside, with its bytes, and the person is told. A client that
+// is silent for a moment says nothing: the source of a copy can stand still, and a
+// program can compute what it writes next.
 //
 // The notes are a file in the spool folder, one line of fixed size for each.
-// They are written together, at most once a second, with one flush for all. So a
+// They are written together, at most once a second, with one flush for all: a flush
+// on a Mac empties the cache of the whole disk (F_FULLFSYNC) and is slow. So a
 // date costs no flush of its own. A power cut in that second leaves the file
 // with the date of its last COMMIT, never with wrong bytes.
 //
@@ -40,7 +42,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -50,32 +51,27 @@ const (
 	endedLogName   = "ended.log"
 	endedNoteSize  = 28 // key, record number, date, checksum
 	endedLogMax    = 1 << 20
-	endedNoteEvery = time.Second // between two flushes
-	// endedQuiet is how long the client must send no WRITE and no COMMIT, for
-	// any save, before the silence after a COMMIT counts. While it is busy with
-	// another file, a copy can stand still for seconds in the middle.
-	endedQuiet = time.Second
+	endedNoteEvery = time.Second            // between two flushes
+	endedNoteFirst = 250 * time.Millisecond // the first notes wait only so long for others
 )
 
-// endedNote: the save's record `seq` was its last (0: it had none), and its date
-// (UnixNano, 0: not set). atOnce: it counts without a silence of the client.
+// endedNote: the save's record `seq` was its last, and its date (UnixNano, 0: not
+// set).
 type endedNote struct {
-	seq    uint64
-	date   int64
-	atOnce bool
+	seq  uint64
+	date int64
 }
 
 type endedLog struct {
-	path     string
-	lastCall atomic.Int64 // the last WRITE or COMMIT for any save (UnixNano)
-	resends  atomic.Int64 // until then a WRITE that was told to come later can come (UnixNano)
+	path string
 
 	mu      sync.Mutex
 	f       *os.File
 	size    int64
 	waiting map[uint64]endedNote // not written yet
 	written map[uint64]endedNote // on disk, or on its way
-	running bool
+	due     bool                 // a flush is on its way
+	flushed time.Time            // the end of the last one
 	stopped bool
 	warned  bool
 	flushMu sync.Mutex // one flush at a time
@@ -95,21 +91,6 @@ func endedKey(spoolFile string) uint64 {
 	return h.Sum64()
 }
 
-// busy: a WRITE or COMMIT came.
-func (l *endedLog) busy() {
-	if l != nil {
-		l.lastCall.Store(time.Now().UnixNano())
-	}
-}
-
-// awaits: a WRITE was told to come later. Until then the client's silence says
-// nothing: it waits because it was asked to.
-func (l *endedLog) awaits(until time.Time) {
-	if l != nil && until.UnixNano() > l.resends.Load() {
-		l.resends.Store(until.UnixNano())
-	}
-}
-
 // note: record n.seq of the save was its last one, unless take comes first.
 func (l *endedLog) note(key uint64, n endedNote) {
 	if l == nil {
@@ -121,15 +102,32 @@ func (l *endedLog) note(key uint64, n endedNote) {
 		return
 	}
 	for _, known := range []map[uint64]endedNote{l.waiting, l.written} {
-		if was, ok := known[key]; ok && was.seq == n.seq && (n.date == 0 || was.date == n.date) && (was.atOnce || !n.atOnce) {
+		if was, ok := known[key]; ok && was.seq == n.seq && (n.date == 0 || was.date == n.date) {
 			return
 		}
 	}
 	l.waiting[key] = n
-	if !l.running {
-		l.running = true
-		go l.run()
+	l.flushLaterLocked()
+}
+
+// flushLaterLocked: what waits is written in a moment, and never sooner than
+// endedNoteEvery after the flush before. The caller holds l.mu.
+func (l *endedLog) flushLaterLocked() {
+	if l.due || l.stopped || len(l.waiting) == 0 {
+		return
 	}
+	l.due = true
+	wait := endedNoteFirst
+	if !l.flushed.IsZero() {
+		wait = max(wait, endedNoteEvery-time.Since(l.flushed))
+	}
+	time.AfterFunc(wait, func() {
+		l.flush()
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.due = false
+		l.flushLaterLocked()
+	})
 }
 
 // take: the save goes on. True: its note can be on disk.
@@ -145,54 +143,29 @@ func (l *endedLog) take(key uint64) bool {
 	return was
 }
 
-func (l *endedLog) run() {
-	pause := endedQuiet / 4 // the first notes do not wait a whole second
-	for {
-		time.Sleep(pause)
-		wrote := l.flush(false)
-		l.mu.Lock()
-		if len(l.waiting) == 0 || l.stopped {
-			l.running = false
-			l.mu.Unlock()
-			return
-		}
-		l.mu.Unlock()
-		if pause = endedQuiet / 4; wrote {
-			pause = endedNoteEvery
-		}
-	}
-}
-
-// flush writes the notes that count now, or all of them, and flushes them once.
-func (l *endedLog) flush(all bool) bool {
-	if l == nil {
-		return false
-	}
+// flush writes the notes that wait and flushes them once.
+func (l *endedLog) flush() {
 	l.flushMu.Lock()
 	defer l.flushMu.Unlock()
-	quiet := all || time.Since(time.Unix(0, l.lastCall.Load())) >= endedQuiet && time.Now().UnixNano() > l.resends.Load()
 	l.mu.Lock()
-	batch := make(map[uint64]endedNote)
+	batch := l.waiting
+	l.waiting = make(map[uint64]endedNote)
 	var b []byte
-	for key, n := range l.waiting {
-		if !n.atOnce && !quiet {
-			continue
-		}
-		batch[key] = n
+	for key, n := range batch {
 		b = appendEndedNote(b, key, n)
-		delete(l.waiting, key)
 		l.written[key] = n // from here on a WRITE must not trust that it is not on disk
 	}
 	l.mu.Unlock()
 	if len(batch) == 0 {
-		return false
+		return
 	}
 	err := l.append(b)
-	if err == nil {
-		return true
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.flushed = time.Now()
+	if err == nil {
+		return
+	}
 	for key, n := range batch { // again in a second
 		if now, ok := l.written[key]; ok && now == n {
 			if _, newer := l.waiting[key]; !newer {
@@ -205,7 +178,6 @@ func (l *endedLog) flush(all bool) bool {
 		jmlog.Warn("spool: the notes of ended saves cannot be written; after a power cut such a save can be set aside or have an older date",
 			"error", err.Error())
 	}
-	return true
 }
 
 func appendEndedNote(b []byte, key uint64, n endedNote) []byte {
@@ -286,7 +258,7 @@ func (l *endedLog) stop() {
 	l.mu.Lock()
 	l.stopped = true
 	l.mu.Unlock()
-	l.flush(true)
+	l.flush()
 	l.flushMu.Lock()
 	defer l.flushMu.Unlock()
 	if l.f != nil {
@@ -310,7 +282,7 @@ func (l *endedLog) load() {
 			return
 		}
 		l.written[binary.LittleEndian.Uint64(line)] = endedNote{
-			seq: binary.LittleEndian.Uint64(line[8:]), date: int64(binary.LittleEndian.Uint64(line[16:])), atOnce: true}
+			seq: binary.LittleEndian.Uint64(line[8:]), date: int64(binary.LittleEndian.Uint64(line[16:]))}
 	}
 }
 

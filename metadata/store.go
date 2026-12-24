@@ -442,8 +442,8 @@ type Store struct {
 	logFile *os.File
 	// openCreates: see SetOpenCreates.
 	openCreates atomic.Pointer[func(path string) bool]
-	// clientBack: when the first NFS request of this start came (UnixNano).
-	clientBack atomic.Int64
+	// clientBack: when the first NFS request of this start came.
+	clientBack atomic.Pointer[time.Time]
 	// handles: the log of the maps above and of syntheticHandles (handle_log.go).
 	handles *handleLog
 
