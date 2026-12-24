@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Checks of the test's own judgement: python3 two_macs_test.py"""
+import contextlib
 import hashlib
+import io
+import json
 import os
+import socket
 import tempfile
+import threading
+import types
 import unittest
 
 from agent import BLOCK, Agent, content, verify
-from drive import judge, known
+from drive import Peer, Run, judge, known
 
 
 def save(sid, parent=None, path="f", ok=True):
@@ -72,6 +78,32 @@ class Token(unittest.TestCase):
         tokens = ["red", "sha256:" + hashlib.sha256(b"blue").hexdigest()]
         for word, ok in (("red", True), ("blue", True), ("green", False), ("", False), (None, False), (tokens[1], False)):
             self.assertEqual(known(word, tokens), ok, word)
+
+
+class WholeRun(unittest.TestCase):
+    def test_random_run_on_a_plain_folder(self):
+        """All three agents in one folder of this disk: nothing can go wrong but the test itself."""
+        with tempfile.TemporaryDirectory() as top, socket.create_server(("127.0.0.1", 0)) as s:
+            root, out = os.path.join(top, "root"), os.path.join(top, "out")
+            os.mkdir(root)
+            os.mkdir(out)
+            peers = {}
+            for name in ("a", "b", "server"):
+                threading.Thread(target=Agent(name, root).serve, args=("127.0.0.1", s.getsockname()[1], "word"), daemon=True).start()
+                conn, _ = s.accept()
+                stream = conn.makefile("rb")
+                self.assertEqual(json.loads(stream.readline()), {"hello": name, "token": "word"})
+                peers[name] = Peer(name, conn, stream)
+            o = types.SimpleNamespace(out=out, only="new,rename,swap", skip="", not_inside="", link=None, cuts=False, seed=7, minutes=0.1, settle=20, inplace=False, files=8)
+            run = Run(peers, o)
+            with contextlib.redirect_stdout(io.StringIO()):
+                run.case_mix()
+            self.assertEqual([(r["damaged"] if "damaged" in r else 0, r["refused_with_server"]) for r in run.rows], [(0, 0)], run.rows)
+            self.assertGreater(run.rows[0]["saves"], 24)
+            for p in peers.values():
+                p.conn.shutdown(socket.SHUT_RDWR)
+                p.conn.close()
+            run.log.close()
 
 
 if __name__ == "__main__":
