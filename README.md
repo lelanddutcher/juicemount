@@ -148,6 +148,8 @@ The Manager delivers this Mac's Redis principal and object key after approval; t
 
 Enable the bundled eject helper in **System Settings → General → Login Items & Extensions** if prompted, then hit **Start**. macOS may ask for administrator approval to create the mount folder. `/Volumes/<name>` appears in Finder; point your NLE's media browser at it and edit.
 
+**If the first Start fails** with "Another JuiceMount copy or a stale Login Item registration": on a new install, macOS sometimes does not start the background service that you have just switched on. In **System Settings → General → Login Items & Extensions**, switch JuiceMount off and on again, then click **Start**. If that does not help, restart the Mac. We have seen this with 0.5.2 on macOS 26.6; a fix is in progress.
+
 To check the helper from a terminal, run `/Applications/JuiceMount.app/Contents/MacOS/JuiceMount --eject-helper-status`. It prints one JSON line and exits 0 when the helper is ready (details in [`docs/signing.md`](docs/signing.md)).
 
 ---
