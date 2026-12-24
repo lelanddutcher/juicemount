@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -498,8 +499,8 @@ func TestSaveInPlaceWithoutRoom(t *testing.T) {
 	a.spool.used.Store(used)
 
 	// The program writes the same bytes again when there is room: nothing is lost.
-	if st, _ := a.c.call("WRITE", writeCallAt(fh, 1<<20, body[1<<20:2<<20])); st != stOK || save.noRoomAt.Load() != 0 {
-		t.Fatalf("a WRITE when there is room again: %d, %d", st, save.noRoomAt.Load())
+	if st, _ := a.c.call("WRITE", writeCallAt(fh, 1<<20, body[1<<20:2<<20])); st != stOK || save.lost.some.Load() {
+		t.Fatalf("a WRITE when there is room again: %d, %v", st, save.lost.parts)
 	}
 	a.spool.used.Store(a.spool.capacity)
 	if st, _ := a.c.call("WRITE", writeCallAt(fh, 2<<20, body[2<<20:])); st != stNoSpace {
@@ -600,35 +601,97 @@ func TestCutAgainThroughAnOldHandle(t *testing.T) {
 	}
 }
 
-// A program that gets "no space left" at two places, or that cuts the file before the
-// missing part and goes on: only a file without its bytes is given up.
+// A program that gets "no space left" at several places, or that cuts the file before
+// the missing part and goes on: only a file without its bytes is given up.
 func TestSaveInPlaceKnowsWhatIsMissing(t *testing.T) {
 	noRoom := fmt.Errorf("write: %w", unix.ENOSPC)
 	for what, tc := range map[string]struct {
-		do      func(e *SpoolEntry)
+		do      func(l *lostWrites)
 		missing bool
 	}{
-		"two places, one written again": {func(e *SpoolEntry) {
-			e.noteNoRoom(100, noRoom)
-			e.noteNoRoom(300, noRoom)
-			e.noteNoRoom(200, noRoom)
-			e.roomAgain(100, 200)
+		"two places, the first written again": {func(l *lostWrites) {
+			l.add(100, 200, noRoom)
+			l.add(300, 400, noRoom)
+			l.came(100, 200)
 		}, true},
-		"both written again": {func(e *SpoolEntry) {
-			e.noteNoRoom(100, noRoom)
-			e.noteNoRoom(300, noRoom)
-			e.roomAgain(100, 300)
-			e.roomAgain(300, 400)
+		"two places, the last written again": {func(l *lostWrites) {
+			l.add(100, 200, noRoom)
+			l.add(300, 400, noRoom)
+			l.came(300, 400)
+			l.came(400, 500)
+		}, true},
+		"both written again": {func(l *lostWrites) {
+			l.add(100, 200, noRoom)
+			l.add(300, 400, noRoom)
+			l.came(0, 300)
+			l.came(300, 400)
 		}, false},
-		"cut before it": {func(e *SpoolEntry) { e.noteNoRoom(300, noRoom); e.cutTo(300) }, false},
-		"cut behind it": {func(e *SpoolEntry) { e.noteNoRoom(300, noRoom); e.cutTo(301) }, true},
-		"another error": {func(e *SpoolEntry) { e.noteNoRoom(300, unix.EIO) }, false},
+		"written again in parts": {func(l *lostWrites) {
+			l.add(100, 400, noRoom)
+			l.came(200, 300)
+			l.came(100, 200)
+			l.came(300, 400)
+		}, false},
+		"a part is still missing": {func(l *lostWrites) {
+			l.add(100, 400, noRoom)
+			l.came(100, 200)
+			l.came(300, 400)
+		}, true},
+		"refused twice, written once": {func(l *lostWrites) {
+			l.add(100, 200, noRoom)
+			l.add(100, 200, noRoom)
+			l.came(100, 200)
+		}, false},
+		"cut before it": {func(l *lostWrites) { l.add(300, 400, noRoom); l.came(300, math.MaxInt64) }, false},
+		"cut in it":     {func(l *lostWrites) { l.add(300, 400, noRoom); l.came(301, math.MaxInt64) }, true},
+		"another error": {func(l *lostWrites) { l.add(300, 400, unix.EIO) }, false},
 	} {
-		e := &SpoolEntry{}
-		tc.do(e)
-		if missing := e.noRoomAt.Load() != 0; missing != tc.missing {
-			t.Errorf("%s: bytes are missing: %v, want %v", what, missing, tc.missing)
+		l := &lostWrites{}
+		tc.do(l)
+		if missing := l.some.Load(); missing != tc.missing {
+			t.Errorf("%s: bytes are missing: %v, want %v (%v)", what, missing, tc.missing, l.parts)
 		}
+	}
+}
+
+// Two WRITEs find no room, and only the later one is sent again. The file has a hole
+// then, and must not replace the whole one on the server.
+func TestSaveInPlaceWithAHoleAfterNoRoom(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		t.Run(fmt.Sprintf("both sent again %v", both), func(t *testing.T) {
+			a := startOfflineApp(t)
+			old, body := patternedPayload(7000, 2), patternedPayload(4<<20, 3)
+			a.onServer("/x", old)
+			was := capacityWaitDeadline
+			capacityWaitDeadline = 50 * time.Millisecond
+			t.Cleanup(func() { capacityWaitDeadline = was })
+			_, fh := a.c.lookup("/x")
+			if !a.c.cut(fh) {
+				t.Fatal(a.c.log)
+			}
+			write := func(mib int, want uint32) {
+				t.Helper()
+				if st, _ := a.c.call("WRITE", writeCallAt(fh, uint64(mib)<<20, body[mib<<20:(mib+1)<<20])); st != want {
+					t.Fatalf("WRITE at %d MiB: %d, want %d", mib, st, want)
+				}
+			}
+			const stNoSpace = 28
+			write(0, stOK)
+			used := a.spool.used.Load()
+			a.spool.used.Store(a.spool.capacity)
+			write(1, stNoSpace)
+			write(2, stNoSpace)
+			a.spool.used.Store(used)
+			write(2, stOK)
+			write(3, stOK)
+			want := old
+			if both {
+				write(1, stOK)
+				want = body
+			}
+			a.c.commit(fh)
+			a.ends(map[string][]byte{"x": want})
+		})
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -292,32 +294,49 @@ func (s *SpoolStore) openOver(nfsPath string, base metadata.SpoolBase, epoch uin
 // space left", and it does not write again. Its bytes are a part of a file. They must
 // not replace the whole one on the server.
 
-// noteNoRoom remembers where a WRITE found no room: the last such place, because a
-// program that tries again does it from the front.
-func (e *SpoolEntry) noteNoRoom(off int64, err error) {
-	if !errors.Is(err, syscall.ENOSPC) {
+// lostWrites are the parts of a save that found no room. Several WRITEs can be under
+// way when the disk gets full, and a program can send any of them again, or not.
+type lostWrites struct {
+	some  atomic.Bool // asked at each WRITE
+	mu    sync.Mutex
+	parts [][2]int64 // from, to; no two overlap
+}
+
+// add records that the WRITE of these bytes ended with err.
+func (l *lostWrites) add(from, to int64, err error) {
+	if !errors.Is(err, syscall.ENOSPC) || from >= to {
 		return
 	}
-	for {
-		at := e.noRoomAt.Load()
-		if at > off || e.noRoomAt.CompareAndSwap(at, off+1) {
-			return
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dropLocked(from, to)
+	l.parts = append(l.parts, [2]int64{from, to})
+	l.some.Store(true)
+}
+
+// came records that these bytes are there after all, or that the file ends before
+// them and nothing is missing.
+func (l *lostWrites) came(from, to int64) {
+	if !l.some.Load() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dropLocked(from, to)
+	l.some.Store(len(l.parts) != 0)
+}
+
+func (l *lostWrites) dropLocked(from, to int64) {
+	var left [][2]int64
+	for _, part := range l.parts {
+		if before := [2]int64{part[0], min(part[1], from)}; before[0] < before[1] {
+			left = append(left, before)
+		}
+		if behind := [2]int64{max(part[0], to), part[1]}; behind[0] < behind[1] {
+			left = append(left, behind)
 		}
 	}
-}
-
-// roomAgain ends that when the bytes came after all.
-func (e *SpoolEntry) roomAgain(off, end int64) {
-	if at := e.noRoomAt.Load(); at != 0 && off <= at-1 && at-1 < end {
-		e.noRoomAt.CompareAndSwap(at, 0)
-	}
-}
-
-// cutTo ends it when the program cut the file before that place: nothing is missing.
-func (e *SpoolEntry) cutTo(size int64) {
-	if at := e.noRoomAt.Load(); at != 0 && size <= at-1 {
-		e.noRoomAt.CompareAndSwap(at, 0)
-	}
+	l.parts = left
 }
 
 // giveUp ends a save over a file of the server that had no room. The file on the
@@ -332,7 +351,7 @@ func (s *SpoolStore) giveUp(e *SpoolEntry) bool {
 		return false // the next sweep tries again
 	}
 	op.what = "end a save that had no room"
-	if now, ok := s.LookupActive(name); !ok || now != e || e.noRoomAt.Load() == 0 {
+	if now, ok := s.LookupActive(name); !ok || now != e || !e.lost.some.Load() {
 		op.finish(nil)
 		return false
 	}
@@ -352,9 +371,10 @@ func (s *SpoolStore) giveUp(e *SpoolEntry) bool {
 // WHAT THE NEW FILE KEEPS (SpoolBase.Keep).
 
 // refusedForGood reports that the server, or this mount, does not take a part of what
-// the file had. Any other error can be a server that is away, and the upload tries again.
+// the file had. Any other error can be a server that is away, or full, and the upload
+// tries again.
 func refusedForGood(err error) bool {
-	for _, no := range []error{syscall.EPERM, syscall.EACCES, syscall.ENOTSUP, syscall.EINVAL, syscall.ENOSPC, syscall.E2BIG, syscall.ERANGE} {
+	for _, no := range []error{syscall.EPERM, syscall.EACCES, syscall.ENOTSUP, syscall.EINVAL, syscall.E2BIG, syscall.ERANGE} {
 		if errors.Is(err, no) {
 			return true
 		}

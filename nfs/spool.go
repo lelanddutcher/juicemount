@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"log"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -3196,11 +3197,11 @@ type SpoolEntry struct {
 	// streaming SHA is a usable optimization or just noise.
 	hashValid      bool
 	closed         bool
-	shutdownSealed bool         // no further writes after shutdown proof begins
-	coverageLost   bool         // legacy finalization once advanced across unwritten gaps
-	over           bool         // it replaces a file of the server (save_in_place.go); never changes
-	noRoomAt       atomic.Int64 // 1 + where a WRITE found no room, 0: none
-	writeFailed    atomic.Bool  // sticky: known incomplete WRITE/SETATTR is never shutdown-qualified
+	shutdownSealed bool        // no further writes after shutdown proof begins
+	coverageLost   bool        // legacy finalization once advanced across unwritten gaps
+	over           bool        // it replaces a file of the server (save_in_place.go); never changes
+	lost           lostWrites  // what found no room (save_in_place.go)
+	writeFailed    atomic.Bool // sticky: known incomplete WRITE/SETATTR is never shutdown-qualified
 	// committed records that the client issued an NFS COMMIT for this path — an
 	// explicit durability request. It lets the sweeper finalize the entry on the
 	// SHORT idle even when large (#105), so a Premiere save/export finalizes ~a
@@ -3789,9 +3790,9 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	defer func() {
 		if err != nil || n != len(p) {
 			e.writeFailed.Store(true)
-			e.noteNoRoom(off, err)
+			e.lost.add(off+int64(n), off+int64(len(p)), err)
 		} else {
-			e.roomAgain(off, off+int64(n))
+			e.lost.came(off, off+int64(n))
 		}
 	}()
 	if len(p) == 0 {
@@ -3929,7 +3930,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	if e.closed || e.shutdownSealed || e.file == nil {
 		return fmt.Errorf("spool: truncate on closed entry")
 	}
-	e.cutTo(size)
+	e.lost.came(size, math.MaxInt64)
 	if size == e.writtenEnd {
 		return nil
 	}
@@ -4093,7 +4094,7 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 		e.mu.Unlock()
 		return false
 	}
-	if e.over && e.noRoomAt.Load() != 0 {
+	if e.over && e.lost.some.Load() {
 		e.mu.Unlock()
 		return e.store.giveUp(e)
 	}

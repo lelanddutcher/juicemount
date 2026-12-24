@@ -23,6 +23,9 @@
   answered "Stale file handle" from then on.
 - After such a save an open program could still read the old bytes of the file
   for some seconds. The app now closes the replaced file when the upload ends.
+- When a Mac's disk is full and a program sends only some of the refused parts
+  again, the file with the missing part no longer replaces the whole one on the
+  server.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the
