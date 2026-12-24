@@ -2093,6 +2093,12 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 			rc.store.NotifyContentChanged(evt.Path, existing.Inode)
 		}
 		rc.store.NotifyContentInvalidated(evt.Path, evt.IsDir)
+		if !evt.IsDir && rc.unsentRow(evt.Path) {
+			// A teammate saved the file while a save of it waits here. The row
+			// shows that one, and the folder is read when it is through.
+			rc.readAfterSave(evt.Path)
+			return
+		}
 		if existing != nil && !evt.IsDir && evt.Size < existing.Size {
 			rc.reconcileShrunkEntry(evt, existing.Size)
 			return
@@ -2242,8 +2248,11 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 			})
 		}
 		applied, err := false, error(nil)
+		waits := !filtered && !evt.IsDir && rc.unsentRow(evt.Path) // a save of the new name waits here: as for an update
 		if filtered {
 			noteScanFilteredSkip("applyEvent", evt.Path, 1)
+		} else if waits {
+			rc.readAfterSave(evt.Path)
 		} else {
 			applied, err = put()
 		}
@@ -2272,7 +2281,7 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		}
 		if err != nil {
 			log.Printf("subscribe apply rename: %v", err)
-		} else if !applied {
+		} else if !applied && !waits {
 			// The source row is already gone: always read the destination
 			// folder again, even with the attr push on (review L2 of #100).
 			rc.deferDroppedFeedEvent(evt)

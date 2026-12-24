@@ -904,26 +904,38 @@ func (rc *RedisClient) scannedRows(entries []*Entry) []*Entry {
 // leaveUnsentSaves takes the files out of a list from the server that have a
 // save of this Mac which is not sent yet. Their rows show that save, and until
 // it is sent the server's older version is no news. It is the one rule for
-// everything that writes such a list: the SCAN and the read of a folder.
+// everything that writes such a list: the SCAN and the read of a folder. The
+// events of a teammate follow it too (applyFeedEventLocked).
 //
 // Their folders are read again when the save is over (readAfterSave). Most
 // saves change the server's file, and the feed reports that as well. But the
 // server keeps a teammate's version when the upload is given up, or when it
 // goes to a file of another name.
 func (rc *RedisClient) leaveUnsentSaves(entries []*Entry) []*Entry {
-	guard := rc.loadSpoolGuard()
-	if guard == nil {
+	if rc.loadUploadProbe() == nil {
 		return entries
 	}
 	kept := entries[:0]
 	for _, e := range entries {
-		if !e.IsDir && rc.store.LookupByPath(e.Path) != nil && guard(e.Path) {
+		if !e.IsDir && rc.unsentRow(e.Path) {
 			rc.readAfterSave(e.Path)
 			continue
 		}
 		kept = append(kept, e)
 	}
 	return kept
+}
+
+// unsentRow reports a row that shows a save of this Mac which waits for its
+// upload or is being sent. A save that failed sends nothing: its name shows the
+// server's file.
+func (rc *RedisClient) unsentRow(p string) bool {
+	uploads := rc.loadUploadProbe()
+	if uploads == nil || !uploads(p) {
+		return false
+	}
+	row := rc.store.LookupByPath(p)
+	return row != nil && !row.IsDir
 }
 
 // unsentSaveLook is how often the files that were left alone are looked at. It
@@ -961,13 +973,13 @@ func (rc *RedisClient) lookAtUnsentRows() {
 		return
 	default:
 	}
-	guard := rc.loadSpoolGuard()
+	uploads := rc.loadUploadProbe()
 	u := &rc.unsentRows
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.armed = false
 	for p := range u.paths {
-		if guard == nil || !guard(p) {
+		if uploads == nil || !uploads(p) {
 			delete(u.paths, p)
 			rc.deferOwnedPath(p)
 		}

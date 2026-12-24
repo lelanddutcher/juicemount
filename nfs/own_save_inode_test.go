@@ -73,8 +73,8 @@ func TestNewLookupAfterOurSaveByRenameCanWrite(t *testing.T) {
 			}
 			if read {
 				x.folderRead()
-				if row := x.p.store.LookupByPath(x.name[1:]); row.Inode != inodeOf(info) && x.p.spool.HasPending(x.name[1:]) {
-					x.Fatalf("the replaced file's row is not back: inode %x, want %x", row.Inode, inodeOf(info))
+				if row := x.p.store.LookupByPath(x.name[1:]); row.Inode == inodeOf(info) && x.p.spool.HasPending(x.name[1:]) {
+					x.Fatalf("the read of the folder brought the replaced file's row back: inode %x", row.Inode)
 				}
 			}
 			x.p.uploaded(x.name)
