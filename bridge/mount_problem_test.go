@@ -84,6 +84,12 @@ func TestEjectedVolumeIsNamed(t *testing.T) {
 	if m.start(); !m.mounted() || askMountStatus(t).Problem != nil {
 		t.Fatalf("mounted=%v problem=%+v", m.mounted(), askMountStatus(t).Problem)
 	}
+	// The Start button of a service that runs is a wish for the volume too.
+	m.eject()
+	m.call("start")
+	if m.settled(); !m.mounted() || askMountStatus(t).Problem != nil {
+		t.Fatalf("Start: mounted=%v problem=%+v", m.mounted(), askMountStatus(t).Problem)
+	}
 }
 
 func TestMountProblemNamesTheCause(t *testing.T) {
