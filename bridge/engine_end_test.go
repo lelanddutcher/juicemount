@@ -32,16 +32,19 @@ func newHangingJuiceFS(t *testing.T, away bool, uploadTime time.Duration) *hangi
 	j := &hangingJuiceFS{ended: make(chan struct{})}
 	oldStop, oldAway, oldTime, oldEnd := stopManagedFUSE, serverAway, engineUploadTime, engineAfterEnd
 	spool, drainer := shutdownTestDrainer(t)
-	entry, err := spool.OpenWrite("/big.mov")
-	if err == nil {
-		_, err = entry.WriteAt([]byte("frames"), 0)
+	save := func(name string) {
+		entry, err := spool.OpenWrite(name)
+		if err == nil {
+			_, err = entry.WriteAt([]byte("frames"), 0)
+		}
+		if err == nil {
+			err = entry.Close()
+		}
+		if err != nil {
+			t.Error(err)
+		}
 	}
-	if err == nil {
-		err = entry.Close()
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	save("/big.mov")
 	began := make(chan struct{})
 	drainer.SetOnDrainCommit(func(item metadata.DrainCommitItem) (metadata.DrainCommitResult, error) {
 		if j.uploads++; j.uploads == 1 {
@@ -63,6 +66,10 @@ func newHangingJuiceFS(t *testing.T, away bool, uploadTime time.Duration) *hangi
 			t.Errorf("without waiting=%v, but the gate of the mount is closed=%v", m.EndNow(), pin.FUSEIdentityEnding())
 		}
 		j.stops = append(j.stops, m.EndNow())
+		if len(j.stops) == 1 {
+			save("/late.mov") // no upload may begin with a JuiceFS that ends
+			time.Sleep(100 * time.Millisecond)
+		}
 		if j.result != nil {
 			if r := j.result(len(j.stops)); !r.Complete() {
 				return r
@@ -117,7 +124,7 @@ func TestQuitDuringAnUploadThatHangsInJuiceFS(t *testing.T) {
 	if !slices.Equal(j.stops, []bool{true}) || j.uploads != 1 {
 		t.Fatalf("stops of JuiceFS %v, uploads %d", j.stops, j.uploads)
 	}
-	if rows := j.left(); len(rows) != 1 || rows[0].DrainState == metadata.DrainDone || rows[0].DrainAttempts != 0 {
+	if rows := j.left(); len(rows) != 2 || rows[0].DrainState == metadata.DrainDone || rows[0].DrainAttempts != 0 {
 		t.Fatalf("the save must wait for the next start: %+v", rows)
 	}
 	globalMu.Lock()
@@ -180,12 +187,13 @@ func TestQuitDoesNotLeaveJuiceFSBehind(t *testing.T) {
 func TestQuitDoesNotWaitForACallThatHangs(t *testing.T) {
 	oldLook, oldTime := engineCallsLook, engineCallsTime
 	t.Cleanup(func() { engineCallsLook, engineCallsTime = oldLook, oldTime })
-	engineCallsLook, engineCallsTime = 50*time.Millisecond, 400*time.Millisecond
+	engineCallsLook, engineCallsTime = 50*time.Millisecond, 1500*time.Millisecond
 	for name, tc := range map[string]struct {
 		away        bool
 		least, most time.Duration
-	}{"away": {true, 0, 350 * time.Millisecond}, "answers": {false, 400 * time.Millisecond, 3 * time.Second}} {
+	}{"away": {true, 0, 1200 * time.Millisecond}, "answers": {false, 1500 * time.Millisecond, 5 * time.Second}} {
 		t.Run(name, func(t *testing.T) {
+			t.Setenv("JM_FUSE_IDENTITY_GATE", "0") // the level direct does not ask that gate either
 			j := newHangingJuiceFS(t, tc.away, 30*time.Second)
 			e := &engineEnd{fuse: globalFUSE}
 			start := time.Now()
@@ -197,8 +205,8 @@ func TestQuitDoesNotWaitForACallThatHangs(t *testing.T) {
 					return false
 				}
 			})
-			if took := time.Since(start); !ok || took < tc.least || took > tc.most || !slices.Equal(j.stops, []bool{true}) {
-				t.Fatalf("%v after %v, stops of JuiceFS %v", ok, took, j.stops)
+			if took := time.Since(start); !ok || took < tc.least || took > tc.most || !slices.Equal(j.stops, []bool{true}) || j.uploads != 1 {
+				t.Fatalf("%v after %v, stops of JuiceFS %v, uploads %d", ok, took, j.stops, j.uploads)
 			}
 		})
 	}

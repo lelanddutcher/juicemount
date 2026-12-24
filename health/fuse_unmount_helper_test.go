@@ -764,3 +764,43 @@ func TestFUSEStopEndsJuiceFSBeforeTheAdmission(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// The killed JuiceFS cannot exit: a thread of it hangs in the kernel until the
+// mount is gone. The unmount helper then forces the mount of a hung JuiceFS.
+func TestFUSEStopTakesTheMountFromAKilledJuiceFSThatHangs(t *testing.T) {
+	old := FUSEEndedChildJoin
+	t.Cleanup(func() { FUSEEndedChildJoin = old })
+	FUSEEndedChildJoin = 100 * time.Millisecond
+	f, _, fake := hangingUploadFixture(t)
+	fake.retireErr = nil
+	exited, seen := f.receipt.waitDone, make(chan struct{})
+	f.receipt.waitDone = seen
+	go func() {
+		<-exited
+		for f.present() {
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(seen)
+	}()
+	f.fm.SetEndNow(true)
+	start := time.Now()
+	if got := f.fm.stopWithBounds(5*time.Second, time.Second); !got.Complete() || time.Since(start) > 2*time.Second {
+		t.Fatalf("after %v: %+v", time.Since(start), got)
+	}
+	if _, retires := fake.calls(); len(retires) != 1 || retires[0].rr.Liveness != client.LivenessWedged {
+		t.Fatalf("%+v", retires)
+	}
+}
+
+// The server is silent, but this Mac does not know that it is offline yet: the
+// detach that waits for JuiceFS gets the short time too.
+func TestFUSEStopWithoutWaitingGivesTheDetachThreeSeconds(t *testing.T) {
+	keeper := &offlineCustodian{abandonableCustodian: abandonableCustodian{
+		permissionCustodian: permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}}
+	f, _ := helperStopFixture(t, keeper, &fakeFUSEUnmountd{})
+	childStays(f)
+	f.fm.SetEndNow(true)
+	if got := f.fm.stopWithBounds(10*time.Second, 2*time.Second); !got.Complete() || keeper.waited != FUSEDetachWaitOffline {
+		t.Fatalf("%+v after a detach wait of %v", got, keeper.waited)
+	}
+}
