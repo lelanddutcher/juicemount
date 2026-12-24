@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -97,5 +98,18 @@ func TestQuitAsksTwiceWhetherTheServerIsAway(t *testing.T) {
 	defer pin.SetOffline(false)
 	if !serverAway() {
 		t.Fatal("offline")
+	}
+}
+
+// The helper asks this app whether the server is away.
+func TestTheHelperIsToldWhenTheServerIsAway(t *testing.T) {
+	old := serverAway
+	t.Cleanup(func() { serverAway = old })
+	for _, away := range []bool{true, false} {
+		serverAway = func() bool { return away }
+		conf := directHelperConfig(func() health.FUSEConfig { return health.FUSEConfig{} }, t.TempDir(), "")
+		if conf.Away == nil || conf.Away() != away {
+			t.Fatalf("away=%v does not reach the helper", away)
+		}
 	}
 }
