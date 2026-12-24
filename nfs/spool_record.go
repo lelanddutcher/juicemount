@@ -29,6 +29,10 @@ package nfs
 // NFS client does when the write verifier of the server has changed
 // (RFC 1813, 3.3.7 and 3.3.21). Only a COMMIT closes it.
 //
+// The mark waits for the next flush of the disk. A record that says by itself
+// that its save had ended (or a note that says so, spool_ended.go) must not
+// outlive the first WRITE after it, so that one mark is flushed at once.
+//
 // Nothing here changes a table. A build that does not know the attributes
 // ignores them.
 
@@ -59,8 +63,17 @@ const (
 	// systems takes for one attribute (ext4: one block). A larger one goes the
 	// way of two flushes.
 	recordMaxBytes = 3500
-	recordFlushing = 1 // written just before the flush that makes its new ranges durable
-	recordWhole    = 2 // one range for the whole file: its pieces did not fit (commitTwoFlushesLocked)
+	recordFlushing = 1  // written just before the flush that makes its new ranges durable
+	recordWhole    = 2  // one range for the whole file: its pieces did not fit (commitTwoFlushesLocked)
+	recordAsked    = 4  // no client sends this COMMIT by itself: see askedLocked
+	recordClosed   = 8  // the save's own close: no WRITE came for the whole idle time
+	recordReserved = 16 // its size was set before its bytes came: a part can be only reserved
+
+	// A client sends a COMMIT without being asked when it holds many bytes that
+	// no COMMIT covers. macOS counts blocks: 256 of them (NFS_A_LOT_OF_NEEDCOMMITS
+	// in Apple's nfsnode.h), and a block has at least the size of a page.
+	unaskedCommitBlock = 4096
+	unaskedCommitMin   = 256 * unaskedCommitBlock
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -82,7 +95,15 @@ type recordState struct {
 	has       bool          // the local copy has a record
 	seq       uint64        // the counter of that record
 	open      bool          // the "open" attribute names seq
+	soft      bool          // that record has had no flush of its own yet
+	ends      bool          // that record says by itself that the save had ended
+	goesOn    bool          // a WRITE came after a COMMIT: its COMMITs do not mean the end
+	grown     bool          // a change of the size made it longer
+	reserved  bool          // and a WRITE came after that
+	unnamed   bool          // its pieces did not fit in a record once: gaps in it can be hidden (recordWhole)
 	openEnded bool          // opened again with bytes after its record: only a COMMIT closes it
+	gapWait   bool          // opened again with gaps in its record: see gapsOverLocked
+	resent    bool          // openEnded or gapWait, and a WRITE has come since the start
 	durable   []spoolExtent // ranges that a flush which returned covers
 	size      int64         // the size at that flush; -1: there was none
 	fresh     []freshRange  // ranges written since
@@ -203,6 +224,12 @@ func (r *spoolRecord) covered() []spoolExtent {
 	return joinExtents(out)
 }
 
+// whole: the record lists every byte of its size as written.
+func (r *spoolRecord) whole() bool {
+	c := r.covered()
+	return r.Flags&(recordWhole|recordReserved) == 0 && len(c) == 1 && c[0].start == 0 && c[0].end == r.Size
+}
+
 // joinExtents sorts and joins ranges that touch.
 func joinExtents(exts []spoolExtent) []spoolExtent {
 	if len(exts) < 2 {
@@ -281,44 +308,69 @@ func (e *SpoolEntry) noteFreshLocked(off int64, p []byte) {
 }
 
 // beforeChangeLocked runs before a WRITE or a change of the size reaches the
-// local copy. The caller holds e.mu.
-func (e *SpoolEntry) beforeChangeLocked() {
+// local copy. After an error the copy must not change: its record would be a
+// false proof. The caller holds e.mu.
+func (e *SpoolEntry) beforeChangeLocked() error {
 	if e.rec.adopt {
 		// A closed save that is written again. All of it was flushed when it
 		// closed, and its record of that time, if it has one, is still exact.
-		e.rec = recordState{size: e.writtenEnd}
+		e.rec = recordState{size: e.writtenEnd, goesOn: true}
 		if e.writtenEnd > 0 {
 			e.rec.durable = []spoolExtent{{0, e.writtenEnd}}
 		}
 		if e.file != nil {
 			if rec, _, _, err := readSpoolRecord(e.file); err == nil {
 				e.rec.has, e.rec.seq = true, rec.Seq
+				e.rec.ends = rec.Flags&(recordAsked|recordClosed) != 0
 			}
 		}
 	}
 	if !e.rec.has && !e.rec.off && !e.rec.noSoft {
 		// The first bytes of a save: a record of what it is before them, so that
 		// a copy without a record always means "nothing is proven".
-		e.softRecordLocked()
+		if err := e.softRecordLocked(); err != nil {
+			return err
+		}
 	}
-	e.markOpenLocked()
+	return e.markOpenLocked()
 }
 
 // markOpenLocked says on the local copy that bytes follow which its record does
-// not list. It runs before the bytes are written. The caller holds e.mu.
-func (e *SpoolEntry) markOpenLocked() {
-	if e.rec.off || e.rec.open || e.file == nil {
-		return
+// not list. It runs before the bytes are written. If the disk can say that the
+// save had ended, the mark is flushed: otherwise a power cut would leave that
+// word without the mark, and half a file would count as finished. The caller
+// holds e.mu.
+func (e *SpoolEntry) markOpenLocked() error {
+	if e.rec.open || e.file == nil {
+		return nil
 	}
-	if !e.rec.has {
-		return // without a record the copy proves nothing anyway
+	ended := (e.endedLog().take(endedKey(e.spoolFile)) || e.rec.ends) && !isAppleDoubleNFSPath(e.nfsPath)
+	if e.rec.off || !e.rec.has {
+		return nil // without a record the copy proves nothing anyway
 	}
 	if err := setFileAttr(e.file, spoolOpenAttr, []byte(strconv.FormatUint(e.rec.seq, 10))); err != nil {
 		e.rec.off = true
-		_ = e.dropRecordLocked(err)
-		return
+		return e.dropRecordLocked(err)
 	}
-	e.rec.open = true
+	if ended {
+		e.rec.goesOn = true
+		if err := testMarkSync(e.file); err != nil {
+			e.rec.ends = true // the next WRITE tries again
+			return fmt.Errorf("spool: the mark of a save that goes on is not on disk: %w", err)
+		}
+	}
+	e.rec.open, e.rec.ends = true, false
+	return nil
+}
+
+// testMarkSync is the flush of a mark (tests count it).
+var testMarkSync = (*os.File).Sync
+
+func (e *SpoolEntry) endedLog() *endedLog {
+	if e.store == nil {
+		return nil
+	}
+	return e.store.ended
 }
 
 var recordUnavailableOnce sync.Once
@@ -332,7 +384,7 @@ func (e *SpoolEntry) dropRecordLocked(cause error) error {
 			return fmt.Errorf("spool: the record of the local copy cannot be renewed (%v) or removed: %w", cause, err)
 		}
 	}
-	e.rec.has, e.rec.open = false, false
+	e.rec.has, e.rec.open, e.rec.ends = false, false, false
 	if e.rec.off {
 		recordUnavailableOnce.Do(func() {
 			jmlog.Warn("spool: the folder for waiting uploads takes no extended attribute; a save that is open when the app stops is set aside",
@@ -344,6 +396,12 @@ func (e *SpoolEntry) dropRecordLocked(cause error) error {
 
 // recordLocked builds the record of the entry as it is now.
 func (e *SpoolEntry) recordLocked(flags uint64) (*spoolRecord, error) {
+	if e.rec.reserved {
+		flags |= recordReserved
+	}
+	if e.rec.unnamed {
+		flags |= recordWhole
+	}
 	r := &spoolRecord{RowID: e.id, Seq: e.rec.seq + 1, Flags: flags, Size: e.writtenEnd, PrevSize: e.rec.size,
 		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
 	for i := range e.rec.fresh {
@@ -381,9 +439,27 @@ func crcOfRange(f io.ReaderAt, start, end int64) (uint32, error) {
 	return sum, nil
 }
 
+// askedLocked reports that a program must have asked for the COMMIT that r is
+// for, by a close or an fsync: the save is smaller than what a client commits by
+// itself, or its last block was sent half full, which a client does for a block
+// that a program still fills only when it must send everything. It says nothing
+// about a save that went on after such a COMMIT once, that has gaps, or whose
+// size was set apart from its bytes. The caller holds e.mu.
+//
+// A "._" file is the exception. The system writes the tags of a file into it one
+// after the other, each with its own COMMIT, and it is whole after each.
+func (e *SpoolEntry) askedLocked(r *spoolRecord) bool {
+	if isAppleDoubleNFSPath(e.nfsPath) {
+		return r.Size > 0 && r.whole()
+	}
+	return !e.rec.goesOn && !e.rec.grown && r.Size > 0 && r.whole() &&
+		(r.Size < unaskedCommitMin || r.Size%unaskedCommitBlock != 0)
+}
+
 // commitLocked is the COMMIT of a save that is open: the record, then the one
-// flush. The caller holds e.mu and has checked that the entry is open.
-func (e *SpoolEntry) commitLocked() error {
+// flush. closing: the save's own close. The caller holds e.mu and has checked
+// that the entry is open.
+func (e *SpoolEntry) commitLocked(closing bool) error {
 	if e.rec.off || e.punchedEnd != 0 {
 		// A save whose first part is on the server already has no whole local
 		// copy that a record could describe.
@@ -392,17 +468,36 @@ func (e *SpoolEntry) commitLocked() error {
 		}
 		return e.file.Sync()
 	}
-	rec, err := e.recordLocked(recordFlushing)
+	if e.rec.adopt {
+		return e.file.Sync() // nothing changed since its close, whose record is exact
+	}
+	if (e.rec.openEnded || e.rec.gapWait) && !e.rec.resent && !closing {
+		// The COMMIT of before the crash, sent again: it brings no byte, and its
+		// answer is what tells the client to send the bytes again. The record of
+		// before stays true, and so does its mark.
+		return e.file.Sync()
+	}
+	if e.rec.has && !e.rec.open && !e.rec.soft && len(e.rec.fresh) == 0 && e.rec.size == e.writtenEnd && (e.rec.ends || !closing) {
+		return e.file.Sync() // the record says it all already, and a note of it stays right
+	}
+	flags := uint64(recordFlushing)
+	if closing {
+		flags |= recordClosed
+	}
+	rec, err := e.recordLocked(flags)
 	var encoded []byte
 	if err == nil {
+		if e.askedLocked(rec) {
+			rec.Flags |= recordAsked
+		}
 		encoded = rec.encode()
 	}
 	if err != nil || len(encoded) > recordMaxBytes {
-		return e.commitTwoFlushesLocked()
+		return e.commitTwoFlushesLocked(flags)
 	}
 	if err := setFileAttr(e.file, spoolRecordAttr, encoded); err != nil {
 		if attrTooLarge(err) {
-			return e.commitTwoFlushesLocked()
+			return e.commitTwoFlushesLocked(flags)
 		}
 		e.rec.off = true
 		if err := e.dropRecordLocked(err); err != nil {
@@ -414,11 +509,22 @@ func (e *SpoolEntry) commitLocked() error {
 	if hook := testRecordBeforeFlush; hook != nil {
 		hook(e)
 	}
-	if err := e.file.Sync(); err != nil {
-		return err // the record stays: its sums decide what it is worth
+	if err := testCommitSync(e.file); err != nil {
+		return e.failedCommitLocked(rec, err)
 	}
-	e.flushedLocked(rec.Seq)
+	e.flushedLocked(rec)
 	return nil
+}
+
+// testCommitSync is the flush of a COMMIT (tests break it).
+var testCommitSync = (*os.File).Sync
+
+// failedCommitLocked: the flush of record r failed, and the client is told so.
+// r is on the local copy, and its sums decide what it is worth. It must not say
+// that the save had ended, so the mark comes at once.
+func (e *SpoolEntry) failedCommitLocked(r *spoolRecord, cause error) error {
+	e.rec.has, e.rec.seq, e.rec.open, e.rec.ends = true, r.Seq, false, true
+	return errors.Join(cause, e.markOpenLocked())
 }
 
 // testRecordBeforeFlush runs between the record and its flush.
@@ -434,24 +540,28 @@ var testRecordBeforeFlush func(*SpoolEntry)
 // between that flush and the record, because the caller holds the entry. The
 // record no longer says which pieces the program wrote; a gap counts as
 // written zeros, as it does when the save is closed without a crash.
-func (e *SpoolEntry) commitTwoFlushesLocked() error {
+func (e *SpoolEntry) commitTwoFlushesLocked(flags uint64) error {
 	if err := e.file.Sync(); err != nil {
 		return err
 	}
-	seq := e.rec.seq + 1
+	flags &^= recordFlushing
 	for _, x := range e.rec.fresh {
 		e.rec.durable = insertExtent(e.rec.durable, x.start, x.end)
 	}
 	e.rec.durable, e.rec.fresh, e.rec.size = joinExtents(e.rec.durable), nil, e.writtenEnd
-	rec, err := e.recordLocked(0)
+	rec, err := e.recordLocked(flags)
 	if err == nil {
+		if e.askedLocked(rec) {
+			rec.Flags |= recordAsked
+		}
 		encoded := rec.encode()
 		if len(encoded) > recordMaxBytes {
 			e.rec.durable = nil
 			if e.writtenEnd > 0 {
 				e.rec.durable = []spoolExtent{{0, e.writtenEnd}}
 			}
-			if rec, err = e.recordLocked(recordWhole); err == nil {
+			e.rec.unnamed = true
+			if rec, err = e.recordLocked(flags); err == nil {
 				encoded = rec.encode()
 			}
 		}
@@ -465,28 +575,44 @@ func (e *SpoolEntry) commitTwoFlushesLocked() error {
 		return e.dropRecordLocked(err)
 	}
 	e.rec.has = true
-	if err := e.file.Sync(); err != nil {
-		return err
+	if err := testCommitSync(e.file); err != nil {
+		return e.failedCommitLocked(rec, err)
 	}
-	e.flushedLocked(seq)
+	e.flushedLocked(rec)
 	return nil
 }
 
-// flushedLocked: the flush of record seq returned.
-func (e *SpoolEntry) flushedLocked(seq uint64) {
+// flushedLocked: the flush of record r returned.
+func (e *SpoolEntry) flushedLocked(r *spoolRecord) {
 	for _, x := range e.rec.fresh {
 		e.rec.durable = insertExtent(e.rec.durable, x.start, x.end)
 	}
 	e.rec.durable, e.rec.fresh = joinExtents(e.rec.durable), nil
-	e.rec.seq, e.rec.size, e.rec.open, e.rec.openEnded, e.rec.noSoft = seq, e.writtenEnd, false, false, false
+	if e.rec.openEnded || e.rec.gapWait {
+		e.rec.goesOn = true // it was written on both sides of a crash
+	}
+	e.rec.seq, e.rec.size, e.rec.open, e.rec.openEnded, e.rec.noSoft = r.Seq, e.writtenEnd, false, false, false
+	e.rec.soft, e.rec.gapWait, e.rec.resent = false, false, false
+	e.rec.ends = r.Flags&(recordAsked|recordClosed) != 0
+	e.quietNoteLocked(r)
+}
+
+// quietNoteLocked: when the client now falls silent, the save had ended with
+// record r. A save that has gaps, that went on after a COMMIT before, or whose
+// size came before its bytes can fall silent in the middle: only its own close,
+// its date or its new name count.
+func (e *SpoolEntry) quietNoteLocked(r *spoolRecord) {
+	if !e.rec.ends && !e.rec.goesOn && !e.rec.reserved && !e.closed && (r.Size == 0 || r.whole()) {
+		e.endedLog().note(endedKey(e.spoolFile), endedNote{seq: r.Seq})
+	}
 }
 
 // softRecordLocked writes a record without a flush: before the first bytes of
 // a save, and for a change of the size, which the client does not send again.
 // After a start in the same boot it is exact. After a power cut its sums decide.
-func (e *SpoolEntry) softRecordLocked() {
+func (e *SpoolEntry) softRecordLocked() error {
 	if e.rec.off || e.file == nil || e.punchedEnd != 0 {
-		return
+		return nil
 	}
 	rec, err := e.recordLocked(0)
 	if err == nil {
@@ -502,15 +628,19 @@ func (e *SpoolEntry) softRecordLocked() {
 			e.rec.off = true
 		}
 		e.rec.noSoft = true
-		_ = e.dropRecordLocked(err)
-		return
+		return e.dropRecordLocked(err)
 	}
-	e.rec.has, e.rec.seq = true, rec.Seq
-	// Bytes that no flush covers keep the save open.
-	e.rec.open = false
-	if len(e.rec.fresh) > 0 {
-		e.markOpenLocked()
+	e.rec.has, e.rec.soft, e.rec.seq = true, true, rec.Seq
+	// Bytes that no flush covers keep the save open, and so do bytes that the
+	// client must still send again.
+	e.rec.open, e.rec.ends = false, false
+	if len(e.rec.fresh) > 0 || e.rec.openEnded {
+		return e.markOpenLocked()
 	}
+	if e.rec.size >= 0 { // a change of the size; not the record before the first bytes
+		e.quietNoteLocked(rec)
+	}
+	return nil
 }
 
 // readSpoolRecord returns the record of a local copy and the counter that its

@@ -11,22 +11,24 @@ package nfs
 //	                                save gets its first record before its first
 //	                                byte, so this is a copy of an older build or
 //	                                a disk without attributes)
-//	record, nothing after it        the save is what its last COMMIT left. Open it
-//	                                again; after the usual idle time it is closed
-//	                                and uploaded like any other
-//	record with gaps                the same as "bytes after it": the client had
-//	                                not sent all of the file
 //	record, bytes after it          the program had not ended. If its mount is
-//	                                still there (the service died, the machine did
-//	                                not, and the export is the same), open the save
-//	                                and wait: the client sends those bytes again,
-//	                                and only its COMMIT closes the save. Otherwise
+//	                                still there (ClientsKept), open the save and
+//	                                wait: the client sends those bytes again, and
+//	                                only its COMMIT closes the save. Otherwise
 //	                                nobody can send them: set aside as not finished
+//	record, nothing after it        the save is what its last COMMIT left. If its
+//	                                mount is still there, or something besides that
+//	                                COMMIT says that the program had ended
+//	                                (endedBefore), open it again; after the usual
+//	                                idle time it is closed and uploaded like any
+//	                                other. Otherwise it can be the first half of a
+//	                                copy: set aside
 //
-// After a stop of the whole machine the new ranges of the record must still
-// have their checksums, and a save that replaced a file in place is not
-// uploaded on the word of a record alone: a half file must not replace a whole
-// one on the server.
+// A file without any byte is judged the same way: a program that had only
+// created its file can have been about to write it.
+//
+// After a stop of the whole machine the new ranges of the record must also
+// still have their checksums.
 //
 // The local copy is cut to the size of the record. What lies beyond it was
 // never covered by a COMMIT, and the client sends it again.
@@ -35,6 +37,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +46,21 @@ import (
 )
 
 const savedNotFinished = "This save was not finished when the app stopped: the program had sent bytes that it had not yet asked to keep, and it can no longer send them again."
+
+// savedMaybeHalf: no byte is known to be missing, and nothing says that all came.
+const savedMaybeHalf = "The app stopped while this save was under way, and nothing shows that the program had written all of the file. Open the file and check it, or save it again."
+
+// endedBefore reports that something besides a COMMIT says that the save had
+// ended with record rec (nil: it had no byte): see spool_ended.go. inPlace: it
+// writes into a file of the server, where half a file would replace a whole one.
+func endedBefore(rec *spoolRecord, name string, noted bool, note endedNote, inPlace bool) bool {
+	if rec == nil {
+		return noted && note.seq == 0
+	}
+	return rec.Flags&recordClosed != 0 || noted && note.seq == rec.Seq ||
+		path.Base(rec.Path) != path.Base(name) || // a rename, which the database had on disk
+		rec.Flags&recordAsked != 0 && !inPlace
+}
 
 // reopenSave returns the entry of a writing row that can go on, or the reason
 // to set the row aside. The entry is not in the index yet.
@@ -73,6 +91,13 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		}
 	}()
 	kept := owner.ClientsKept() // the mount of before the stop is still there
+	base, _, err := s.meta.DrainBase(r.ID)
+	if err != nil {
+		return nil, savedButUnproved, err
+	}
+	inPlace := base.Kind == metadata.SpoolBasePresent || base.Kind == metadata.SpoolBaseWeak
+	note, noted := s.ended.of(r.SpoolFile)
+	date := fi.ModTime()
 	rec, openSeq, open, recErr := readSpoolRecord(f)
 	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile, file: f, store: s, rec: recordState{size: -1}}
 	var covered []spoolExtent
@@ -80,13 +105,17 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	switch {
 	case recErr != nil && fi.Size() == 0:
 		// The program had created the file and written nothing: it is empty.
+		if !kept && !endedBefore(nil, r.NFSPath, noted, note, inPlace) {
+			return nil, savedMaybeHalf, errors.New("created, and no byte came")
+		}
 	case recErr != nil:
 		// A build before the record, or a disk without attributes.
 		return nil, savedButUnproved, fmt.Errorf("still writing at exit, no record: %w", recErr)
 	default:
 		sameBoot := rec.Boot == bootID()
+		kept = kept && sameBoot
 		after := open && openSeq == rec.Seq
-		if after && !(sameBoot && kept) {
+		if after && !kept {
 			return nil, savedNotFinished, errors.New("bytes after the last record")
 		}
 		covered = rec.covered()
@@ -95,28 +124,27 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		}
 		// Gaps between the ranges: the client had not sent all of the file when
 		// it asked for the COMMIT (clients send in several streams), or the
-		// record could not name its pieces. The save is not whole on the word of
-		// that COMMIT. Its program must continue it, or it is not finished.
-		gaps := rec.Size > 0 && (rec.Flags&recordWhole != 0 ||
-			len(covered) != 1 || covered[0].start != 0 || covered[0].end != rec.Size)
-		if gaps && !(sameBoot && kept) {
-			return nil, savedNotFinished, errors.New("gaps between the ranges of the last record")
+		// program left a hole, or the record could not name its pieces. The save
+		// is not whole on the word of that COMMIT.
+		gaps := rec.Size > 0 && !rec.whole()
+		if !kept && !endedBefore(rec, r.NFSPath, noted, note, inPlace) {
+			if gaps {
+				return nil, savedMaybeHalf, errors.New("gaps between the ranges of the last record")
+			}
+			return nil, savedMaybeHalf, errors.New("only a COMMIT says that it had ended")
 		}
 		e.rec.has, e.rec.seq, e.rec.size = true, rec.Seq, rec.PrevSize
-		e.rec.open, e.rec.openEnded = after, after || gaps
+		e.rec.open, e.rec.openEnded, e.rec.gapWait = after, after, kept && gaps && !after
+		e.rec.ends = rec.Flags&(recordAsked|recordClosed) != 0
+		e.rec.grown, e.rec.unnamed = rec.Flags&recordReserved != 0, rec.Flags&recordWhole != 0
 		e.rec.durable, e.rec.fresh = rec.Durable, rec.Fresh
 		if !sameBoot {
 			// The machine stopped. Only bytes that reached the disk are there.
 			if err := verifyFresh(f, rec); err != nil {
 				return nil, savedNotFinished, err
 			}
-			if base, _, err := s.meta.DrainBase(r.ID); err != nil ||
-				base.Kind == metadata.SpoolBasePresent || base.Kind == metadata.SpoolBaseWeak {
-				return nil, savedButUnproved, errors.Join(err, errors.New("it replaces a file in place, and nothing proves that its program had ended"))
-			}
-			changed = true
-			if err := zeroOutside(f, covered, rec.Size); err != nil {
-				return nil, "The saved copy of this file on this Mac cannot be read.", err
+			if noted && note.seq == rec.Seq && note.date != 0 {
+				date, changed = time.Unix(0, note.date), true // the disk can have an older one
 			}
 			// Each range is on disk now, whatever the next record says.
 			e.rec.durable, e.rec.fresh, e.rec.size = covered, nil, rec.Size
@@ -156,7 +184,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		}
 	}
 	if changed {
-		if err := replacementFDSetMtime(int(f.Fd()), fi.ModTime().UnixNano()); err != nil {
+		if err := replacementFDSetMtime(int(f.Fd()), date.UnixNano()); err != nil {
 			jmlog.Warn("spool: the local copy did not keep its date", "path", r.NFSPath, "error", err.Error())
 		}
 	}
@@ -171,14 +199,14 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		s.renamedMu.Unlock()
 	}
 	e.writing.Store(true)
-	e.committed = e.rec.has && !e.rec.openEnded
+	e.committed = e.rec.has && !e.rec.openEnded && !e.rec.gapWait
 	e.rec.reopened, e.rec.reopenedAt = kept, time.Now().UnixNano()
 	e.lastWrite.Store(time.Now().UnixNano())
-	e.noteDate(fi.ModTime())
+	e.noteDate(date)
 	keep = true
 	jmlog.Info("spool: a save that was open when the app stopped is open again",
 		"path", r.NFSPath, "entry_id", r.ID, "size", e.writtenEnd, "has_record", e.rec.has,
-		"waits_for_its_program", e.rec.openEnded, "ranges", len(covered))
+		"waits_for_its_program", e.rec.openEnded || e.rec.gapWait, "ranges", len(covered))
 	return e, "", nil
 }
 
@@ -270,11 +298,34 @@ func (e *SpoolEntry) waitsForClientLocked(idle time.Duration) bool {
 	if time.Since(time.Unix(0, back)) < idle {
 		return true
 	}
-	if time.Since(time.Unix(0, back)) > reopenedBusyLimit {
+	if time.Since(time.Unix(0, back)) > testReopenedBusyLimit() {
 		return false
 	}
 	busy := e.store.reopenedBusy.Load()
 	return busy != 0 && time.Since(time.Unix(0, busy)) < testReopenedQuiet()
+}
+
+// gapsOverLocked: a reopened save with gaps may close. Either its program had
+// not sent all of it, and the client sends the rest, or the program left a hole
+// (a disk image, a file made longer before its bytes) and nothing more comes. A
+// client that is back and has sent nothing for this save for reopenedBusyLimit
+// had nothing to send.
+func (e *SpoolEntry) gapsOverLocked() bool {
+	if !e.rec.gapWait || e.store == nil || e.store.meta == nil || e.store.meta.Owner() == nil {
+		return true
+	}
+	back := max(e.store.meta.Owner().ClientBack(), e.lastWrite.Load())
+	return e.store.meta.Owner().ClientBack() != 0 && time.Since(time.Unix(0, back)) > testReopenedBusyLimit()
+}
+
+// testReopenedBusyLimit is reopenedBusyLimit, or what a test set.
+var reopenedBusyLimitForTest atomic.Int64
+
+func testReopenedBusyLimit() time.Duration {
+	if d := reopenedBusyLimitForTest.Load(); d != 0 {
+		return time.Duration(d)
+	}
+	return reopenedBusyLimit
 }
 
 // testReopenedQuiet is reopenedQuiet, or what a test set.
@@ -285,32 +336,4 @@ func testReopenedQuiet() time.Duration {
 		return time.Duration(d)
 	}
 	return reopenedQuiet
-}
-
-// zeroOutside writes zeros over every byte below size that no range covers:
-// after a stop of the machine such bytes can be from a WRITE that no record
-// lists.
-func zeroOutside(f *os.File, covered []spoolExtent, size int64) error {
-	zeros := make([]byte, 0)
-	fill := func(from, to int64) error {
-		for from < to {
-			if len(zeros) == 0 {
-				zeros = make([]byte, 1<<20)
-			}
-			n := min(to-from, int64(len(zeros)))
-			if _, err := f.WriteAt(zeros[:n], from); err != nil {
-				return err
-			}
-			from += n
-		}
-		return nil
-	}
-	at := int64(0)
-	for _, x := range covered {
-		if err := fill(at, min(x.start, size)); err != nil {
-			return err
-		}
-		at = max(at, x.end)
-	}
-	return fill(at, size)
 }

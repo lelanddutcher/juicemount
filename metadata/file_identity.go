@@ -228,6 +228,16 @@ func (s *Store) SetClientsKept(kept bool) { s.clientsKept.Store(kept) }
 // ClientsKept reports what SetClientsKept recorded.
 func (s *Store) ClientsKept() bool { return s.clientsKept.Load() }
 
+// SetOpenCreates records which CREATE requests the run before had received and
+// not answered when it died. was reports it for a path.
+func (s *Store) SetOpenCreates(was func(path string) bool) { s.openCreates.Store(&was) }
+
+// CreateWasOpen reports that the run before died inside a CREATE of path.
+func (s *Store) CreateWasOpen(path string) bool {
+	was := s.openCreates.Load()
+	return was != nil && (*was)(path)
+}
+
 // NoteClientRequest records that an NFS client has sent a request to this
 // start. A client that kept its mount over a crash sends its open requests
 // again from this moment.

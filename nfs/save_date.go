@@ -6,7 +6,6 @@ import (
 	"os"
 	"path"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -110,35 +109,26 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 	}
 	if err == nil {
 		e.noteDate(t)
-		err = e.dateOnDiskLocked()
+		e.noteDateLocked(t)
 	}
 	return true, err
 }
 
-// dateFlushEnabled: JM_DATE_FLUSH=0 leaves the date of a save to the next
-// flush of the disk, as before.
-var dateFlushEnabled = sync.OnceValue(func() bool { return os.Getenv("JM_DATE_FLUSH") != "0" })
-
-// dateOnDiskLocked makes the date of the local copy survive a power cut, when
+// noteDateLocked makes the date of the local copy survive a power cut, when
 // nothing else will. Bytes that came after the last record bring a COMMIT, and
-// its flush takes the date along. A save without such bytes gets no further
-// flush: a cut then gave the file the date of its last write, although the
-// program had its answer (the power-cut lab, cut at once after "date"). That
-// case costs one flush more: a program that sets the date after its last
-// fsync or close, as the Linux client's order makes every copy do.
-func (e *SpoolEntry) dateOnDiskLocked() error {
-	if !dateFlushEnabled() || (e.file != nil && e.rec.open) {
-		return nil
+// its flush takes the date along. Any other date goes into the notes of ended
+// saves: a program sets it after its last byte (macOS sends every byte and its
+// COMMIT before the date), and one flush a second is enough for all of them. The
+// date of an empty file says less: some clients set one right after CREATE.
+func (e *SpoolEntry) noteDateLocked(at time.Time) {
+	if e.rec.open || e.rec.off {
+		return
 	}
-	if e.file != nil {
-		return e.file.Sync()
+	seq := e.rec.seq
+	if e.file == nil || e.rec.adopt {
+		seq = recordSeqOf(e.spoolFile)
 	}
-	f, err := os.Open(e.spoolFile)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return f.Sync()
+	e.endedLog().note(endedKey(e.spoolFile), endedNote{seq: seq, date: at.UnixNano(), atOnce: e.writtenEnd > 0})
 }
 
 // Chtimes applies the date of an NFS SETATTR (cp -p, ditto, Finder, touch). The

@@ -56,13 +56,21 @@ func onMkdir(ctx context.Context, w *response, userHandle Handler) error {
 	// records the dir in the cache; online it creates it on FUSE). Reject only
 	// on a POSITIVE cache hit that contradicts the mkdir. Filesystems without
 	// the cache-only stat keep the old FUSE path with the FUSE-timeout guard.
-	made := false // the same request made the folder before the crash
+	if scoped, ok := fs.(MutationPrincipalSetter); ok {
+		scoped.SetMutationPrincipal(requestPrincipal(w.req))
+	}
+	made := false // the same request made the folder
 	if cs, ok := fs.(cacheStater); ok {
 		if s, found := cs.StatCacheOnly(newFolderPath); found && s.IsDir() {
-			if !w.resent {
+			made = w.resent
+			if late, ok := fs.(LateFolderMaker); ok && !made {
+				if made, err = late.FolderMadeLate(newFolderPath); err != nil {
+					return err // the name is busy: try again later
+				}
+			}
+			if !made {
 				return &NFSStatusError{NFSStatusExist, nil}
 			}
-			made = true
 		}
 		if s, found := cs.StatCacheOnly(fs.Join(path...)); found && !s.IsDir() {
 			return &NFSStatusError{NFSStatusNotDir, nil}

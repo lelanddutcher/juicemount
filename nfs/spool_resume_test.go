@@ -21,6 +21,8 @@ type crashRig struct {
 	dir   string
 	store *metadata.Store
 	spool *SpoolStore
+	// inside: the run before died inside a CREATE of this name.
+	inside string
 }
 
 func newCrashRig(t *testing.T) *crashRig {
@@ -44,6 +46,7 @@ func newCrashRig(t *testing.T) *crashRig {
 func (r *crashRig) start(kept bool) RecoveryReport {
 	r.t.Helper()
 	if r.store != nil {
+		r.spool.ended.die()
 		_ = r.store.Close() // the process is gone; nothing was finalized
 	}
 	store, err := metadata.Open(filepath.Join(r.dir, "meta.db"))
@@ -57,6 +60,7 @@ func (r *crashRig) start(kept bool) RecoveryReport {
 	meta := metadata.NewSpoolStore(store.DB())
 	store.SetSpoolStore(meta)
 	store.SetClientsKept(kept)
+	store.SetOpenCreates(func(name string) bool { return r.inside != "" && name == r.inside })
 	spool, err := NewSpoolStore(filepath.Join(r.dir, "spool"), 0, meta)
 	if err != nil {
 		r.t.Fatalf("new spool: %v", err)
@@ -100,6 +104,18 @@ func (r *crashRig) commit(e *SpoolEntry) {
 		r.t.Fatalf("commit: %v", err)
 	}
 	e.MarkCommitted()
+}
+
+// silent is a second in which the client sends nothing.
+func (r *crashRig) silent() { r.spool.ended.lastCall.Store(0); r.spool.ended.flush(false) }
+
+// die ends the log as a crash does: what waits is lost.
+func (l *endedLog) die() {
+	l.mu.Lock()
+	l.stopped, l.waiting = true, map[uint64]endedNote{}
+	l.mu.Unlock()
+	l.flushMu.Lock() // a flush that runs ends
+	l.flushMu.Unlock()
 }
 
 func (r *crashRig) row(name string) *metadata.SpoolRow {
@@ -303,6 +319,7 @@ func TestOtherBootChecksTheBytes(t *testing.T) {
 	e := r.create("a.mov")
 	r.write(e, 0, body)
 	r.commit(e)
+	r.silent()
 	testBootID.Store(&other)
 	if report := r.start(false); report.WritingResumed != 1 {
 		t.Fatalf("good bytes: report %+v", report)
@@ -315,9 +332,7 @@ func TestOtherBootChecksTheBytes(t *testing.T) {
 	e = r.create("b.mov")
 	r.write(e, 0, body)
 	r.commit(e)
-	if err := os.WriteFile(e.SpoolFilePath()+".zero", nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	r.silent()
 	f, err := os.OpenFile(e.SpoolFilePath(), os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -326,7 +341,6 @@ func TestOtherBootChecksTheBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = f.Close()
-	_ = os.Remove(e.SpoolFilePath() + ".zero")
 	testBootID.Store(&other)
 	report := r.start(false)
 	row := r.row("b.mov")
@@ -347,6 +361,7 @@ func TestSecondCommitKeepsTheFirstRanges(t *testing.T) {
 	r.write(e, 1<<20, body[1<<20:2<<20])
 	r.write(e, 100, body[100:200]) // a rewrite of bytes that the first flush covered
 	r.commit(e)
+	r.silent()
 	testBootID.Store(&other)
 	if report := r.start(false); report.WritingResumed != 1 {
 		t.Fatalf("report %+v", report)
@@ -456,6 +471,7 @@ func TestManyRangesTakeTwoFlushes(t *testing.T) {
 	if again.finalizeIfIdle(time.Nanosecond) {
 		t.Fatal("a save in pieces closed by the idle rule")
 	}
+	r.write(again, 0, body[:4096]) // the client sends a piece again
 	r.commit(again)
 	wantRow(t, r.closed("sparse.bin"), metadata.DrainReady, body)
 
@@ -497,7 +513,7 @@ func TestGapInTheRecordNeedsItsProgram(t *testing.T) {
 		r := begin(t)
 		report := r.start(false)
 		row := r.row("render.mov")
-		if report.SetAside != 1 || row.DrainState != metadata.DrainFailed || row.QualificationHold != savedNotFinished {
+		if report.SetAside != 1 || row.DrainState != metadata.DrainFailed || row.QualificationHold != savedMaybeHalf {
 			t.Fatalf("report %+v, row %s %q", report, row.DrainState, row.QualificationHold)
 		}
 	})
@@ -650,7 +666,7 @@ func TestSaveIntoAServerFileIsSetAsideAfterAMachineStop(t *testing.T) {
 	defer testBootID.Store(nil)
 	report := r.start(false)
 	row := r.row("edit.prproj")
-	if report.WritingResumed != 0 || report.SetAside != 1 || row.DrainState != metadata.DrainFailed || row.QualificationHold != savedButUnproved {
+	if report.WritingResumed != 0 || report.SetAside != 1 || row.DrainState != metadata.DrainFailed || row.QualificationHold != savedMaybeHalf {
 		t.Fatalf("after a machine stop: report %+v, row %s %q", report, row.DrainState, row.QualificationHold)
 	}
 	if got, err := os.ReadFile(row.SpoolFile); err != nil || !bytes.Equal(got, body) {

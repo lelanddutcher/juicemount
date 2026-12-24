@@ -69,9 +69,13 @@ func (h *JuiceMountHandler) ExportPath() string {
 	if h == nil || h.export.validate() != nil {
 		return ""
 	}
-	base := "/jm-" + hex.EncodeToString(h.export.generation[:])
-	if h.export.displayName != "" {
-		return base + "/" + h.export.displayName
+	return h.export.path()
+}
+
+func (e exportIdentity) path() string {
+	base := "/jm-" + hex.EncodeToString(e.generation[:])
+	if e.displayName != "" {
+		return base + "/" + e.displayName
 	}
 	return base
 }

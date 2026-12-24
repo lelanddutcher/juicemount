@@ -979,19 +979,14 @@ type handlerOptions struct {
 	nativePreviewWarm    bool
 	exportName           string
 	exportStateDir       string
+	exportVolume         string
+	exportMounted        func(exportPath string) bool
 	engine               Engine
 }
 
 // WithExportName sets an optional Finder display-name segment appended to the
 // handler's canonical export path ("/jm-<32-hex>/<name>"). Empty or unsafe
 // names fall back cleanly to the bare "/jm-<32-hex>" path.
-// WithExportState names the folder beside the database where the export and
-// its handles are kept while the service runs, so that a start after a crash
-// serves the same export (export_state.go). Empty: a new export at each start.
-func WithExportState(dir string) HandlerOption {
-	return func(o *handlerOptions) { o.exportStateDir = dir }
-}
-
 func WithExportName(name string) HandlerOption {
 	return func(o *handlerOptions) {
 		o.exportName = name
@@ -1020,6 +1015,16 @@ func WithMemBufLimits(thresholdBytes, budgetBytes int64) HandlerOption {
 	}
 }
 
+// WithExportState names the folder beside the database where the export and
+// its handles are kept while the service runs, so that a start after a crash
+// serves the same export if its mount is still there (export_state.go). An empty
+// folder: a new export at each start.
+func WithExportState(c Config) HandlerOption {
+	return func(o *handlerOptions) {
+		o.exportStateDir, o.exportVolume, o.exportMounted = c.ExportStateDir, c.ExportVolume, c.ExportMounted
+	}
+}
+
 func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *JuiceMountHandler {
 	var ho handlerOptions
 	for _, opt := range opts {
@@ -1030,9 +1035,13 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		previewOptIn = []bool{ho.nativePreviewWarm}
 	}
 	fdPool := NewFDPool()
-	export, kept := newExportIdentityWithName(rand.Reader, ho.exportName), false
+	export, kept, died := newExportIdentityWithName(rand.Reader, ho.exportName), false, false
 	if store != nil && ho.exportStateDir != "" && keepExportEnabled() {
-		export, kept = loadOrMintExport(ho.exportStateDir, ho.exportName, rand.Reader)
+		export, kept, died = loadOrMintExport(ho.exportStateDir,
+			exportRun{name: ho.exportName, volume: ho.exportVolume, mounted: ho.exportMounted}, rand.Reader)
+		if died {
+			store.SetOpenCreates(nfslib.OpenCreates(resendLogPath(ho.exportStateDir)))
+		}
 		if err := store.OpenHandleLog(handleLogPath(ho.exportStateDir), kept); err != nil {
 			jmlog.Warn("no handle log: files that are open when the service stops fail after it", "error", err.Error())
 		}
@@ -6269,7 +6278,7 @@ func (jfs *juiceFS) removeKind(filename string, rmdir bool) error {
 func (jfs *juiceFS) MkdirAll(dirname string, perm os.FileMode) error {
 	dirname = strings.TrimPrefix(dirname, "/")
 	return jfs.namespaceMutation([]string{dirname}, func(op *namespaceOperation) error {
-		return jfs.mkdirAll(dirname, perm, op)
+		return jfs.mkdirOnce(dirname, perm, op)
 	})
 }
 

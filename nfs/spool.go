@@ -82,6 +82,8 @@ type SpoolStore struct {
 	// reopenedBusy: when a WRITE or COMMIT last came for any save that was
 	// opened again after a crash (UnixNano). See waitsForClientLocked.
 	reopenedBusy atomic.Int64
+	// ended: the notes of saves that ended, and their dates (spool_ended.go).
+	ended *endedLog
 	// Per-store accounting only: a historical cleaned receipt never creates a
 	// refund. Boot reconstructs this alongside used, before serving.
 	replacementCleanupCharges sync.Map // row ID -> replacementCleanupCharge
@@ -366,6 +368,7 @@ func NewSpoolStore(root string, capacity int64, meta *metadata.SpoolStore) (*Spo
 		escalateAfter: DefaultStuckEscalationWindow,
 	}
 	s.hashFileOnRecovery = s.hashSpoolFileWatched
+	s.ended = newEndedLog(root, s.liveSaves)
 	// Seed the live ceiling synchronously, before anyone can admit a byte.
 	// cachedCeiling's single-flight is non-blocking, so a caller that loses the
 	// TryLock race falls through to whatever capCeiling holds — and the zero
@@ -912,6 +915,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		entry.writing.Store(true)
 		entry.lastWrite.Store(time.Now().UnixNano())
 		entry.readDateLocked()
+		s.ended.note(endedKey(spoolFile), endedNote{}) // empty, unless a WRITE comes
 		s.index.Insert(nfsPath, entry)
 		s.revokeConflictRead(nfsPath)
 		shard.Unlock()
@@ -1070,7 +1074,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 			refcount:      1,
 			rec:           recordState{size: -1},
 		}
-		entry.markOpenLocked() // not published yet
+		_ = entry.markOpenLocked() // not published yet, and it has no record
 		entry.noteFreshLocked(0, seed)
 		entry.initialIdentity, _ = liveSpoolIdentity(f)
 		entry.cohortID.Store(id)
@@ -1377,6 +1381,7 @@ func (s *SpoolStore) Meta() *metadata.SpoolStore { return s.meta }
 // must close them first. Idempotent.
 func (s *SpoolStore) Stop() {
 	s.closed.Store(true)
+	s.ended.stop()
 	if s.manifest != nil {
 		_ = s.manifest.Close()
 	}
@@ -1499,6 +1504,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		s.readUntil.Store(time.Now().Add(spoolReadBudget).UnixNano())
 		defer s.readUntil.Store(0)
 	}
+	s.ended.load()
 	if err := s.setAsidePrivateBirths(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
@@ -1683,11 +1689,12 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				// The row has no digest. Only the record of its local copy says
 				// which bytes were written: a sparse file of the right size can
 				// still hold zeros that nobody wrote (spool_resume.go).
-				if !fileExists {
-					// The service stopped inside CREATE, between the row and its
-					// local copy: a WRITE needs the copy, so no byte was ever
-					// accepted, and CREATE was not answered. The client sends it
-					// again; a row that is set aside would refuse it.
+				if !fileExists && s.meta.Owner().CreateWasOpen(r.NFSPath) {
+					// The service died inside CREATE, between the row and its
+					// local copy (the request log has it without an answer): a
+					// WRITE needs the copy, so no byte was ever accepted. The
+					// client sends CREATE again; a row that is set aside would
+					// refuse it.
 					log.Printf("spool recover: row %d (%s) had no local copy yet; removed", r.ID, r.NFSPath)
 					if err := s.meta.Delete(r.ID); err != nil {
 						return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
@@ -2470,8 +2477,7 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 			// Never refresh an old same-project row past a foreign tenure.
 			return base, oldEpoch
 		}
-		if exact && base.Kind == metadata.SpoolBaseReplace &&
-			(old.Kind == metadata.SpoolBaseAbsent || old.Kind == metadata.SpoolBaseAtomicConflict) {
+		if exact && old.Kind == metadata.SpoolBaseAbsent && base.Kind == metadata.SpoolBaseReplace {
 			// This is the first observation of the destination the temp save
 			// replaces. Bind its epoch together with its newly captured base.
 			return base, destEpoch
@@ -2556,8 +2562,6 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 //   - claimed: this row already wrote that inode; the inode is what matters.
 //   - weak, unknown and replace: unchanged (a rename keeps length and mtime;
 //     a replace row renamed again moves the file it replaces with it).
-//   - atomic-conflict: unchanged, but over a file with an exact present base
-//     it becomes "replace" of that file (see the case below).
 //   - absent: the source exists only in the spool, so the FUSE rename finds
 //     no source and the handler's rename branch decides what happens to the
 //     destination. For the renamed file itself (Premiere's temp-then-rename
@@ -2586,18 +2590,6 @@ func renamedSpoolBase(exact bool, old, dest metadata.SpoolBase) metadata.SpoolBa
 	case metadata.SpoolBaseUnknown, metadata.SpoolBaseWeak:
 		if exact {
 			return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}
-		}
-	case metadata.SpoolBaseAtomicConflict:
-		// The save waits still, and takes one more name: an editor that keeps a
-		// backup moves its last version to the backup's name while that version
-		// has not been uploaded (after a crash of the service it waits longer).
-		// The file it could not prove was at its FIRST name. If the server has
-		// one there, the rename that follows moves it to this name, and then the
-		// file here is not the one of dest: the upload sees that and makes a
-		// conflict copy, as before. If the server has none, the file here stays
-		// the one of dest, and the save replaces exactly that one.
-		if exact && dest.Kind == metadata.SpoolBasePresent {
-			return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: dest.Ino, MtimeNs: dest.MtimeNs, CtimeNs: dest.CtimeNs, Len: dest.Len}
 		}
 	}
 	return old
@@ -3605,7 +3597,8 @@ func (e *SpoolEntry) Sync() error {
 		return nil
 	}
 	e.noteReopenedBusy()
-	return e.commitLocked()
+	e.endedLog().busy()
+	return e.commitLocked(false)
 }
 
 // cancelClose marks the entry closed and closes its fd. Used by CancelForDelete
@@ -3907,8 +3900,16 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	// good save ("sha mismatch (spool)") and refuse every later write to it.
 	outOfOrder := off != e.writtenEnd
 
-	e.beforeChangeLocked()
+	if err := e.beforeChangeLocked(); err != nil {
+		if reserved > 0 {
+			e.store.releaseCapacity(reserved)
+		}
+		e.mu.Unlock()
+		return 0, err
+	}
+	e.rec.resent, e.rec.reserved = true, e.rec.grown
 	e.noteReopenedBusy()
+	e.endedLog().busy()
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
 		e.noteFreshLocked(off, p[:n])
@@ -3981,13 +3982,20 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	if size == e.writtenEnd {
 		return nil
 	}
-	e.beforeChangeLocked()
-	// The client does not send a change of the size again: the record takes it now.
+	if err := e.beforeChangeLocked(); err != nil {
+		return err
+	}
+	// The client does not send a change of the size again: the record takes it
+	// now. What it added is known: zeros.
+	was := e.writtenEnd
 	defer func() {
 		if retErr == nil {
 			e.rec.durable = clipExtents(e.rec.durable, size)
 			e.rec.fresh = clipFresh(e.rec.fresh, size)
-			e.softRecordLocked()
+			if size > was {
+				e.rec.durable, e.rec.grown = insertExtent(e.rec.durable, was, size), true
+			}
+			retErr = e.softRecordLocked()
 		}
 	}()
 	if size > e.writtenEnd {
@@ -4130,7 +4138,7 @@ func (e *SpoolEntry) MarkCommitted() {
 
 func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	e.mu.Lock()
-	if e.closed || e.refcount != 0 || e.awaitsWrite() || e.rec.openEnded {
+	if e.closed || e.refcount != 0 || e.awaitsWrite() || e.rec.openEnded || !e.gapsOverLocked() {
 		e.mu.Unlock()
 		return false
 	}
@@ -4213,7 +4221,7 @@ func (e *SpoolEntry) finalizeLocked() error {
 		e.keepDateLocked()
 		// With its record: the save can be opened again later, and a crash
 		// after that must find what it holds now.
-		if err := e.commitLocked(); err != nil {
+		if err := e.commitLocked(true); err != nil {
 			firstErr = fmt.Errorf("spool: fsync: %w", err)
 		}
 		if err := e.file.Close(); err != nil && firstErr == nil {

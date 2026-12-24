@@ -141,6 +141,9 @@ func onCreate(ctx context.Context, w *response, userHandle Handler) error {
 	if scoped, ok := fs.(MutationPrincipalSetter); ok {
 		scoped.SetMutationPrincipal(requestPrincipal(w.req))
 	}
+	if w.noteFile != nil {
+		w.noteFile(createdName(newFilePath))
+	}
 	var file billy.File
 	if creator, ok := fs.(ModeCreator); ok {
 		file, err = creator.CreateMode(newFilePath, createHow)
@@ -148,8 +151,10 @@ func onCreate(ctx context.Context, w *response, userHandle Handler) error {
 		file, err = fs.Create(newFilePath)
 	}
 	if err != nil && w.resent && errors.Is(err, os.ErrExist) {
-		// The same request made the file before the crash: answer as then.
-		file, err = fs.OpenFile(newFilePath, os.O_RDWR, 0o644)
+		// The same request may have made the file before the crash.
+		if own, ok := fs.(ResendProver); ok && own.IsEmptyNewSave(newFilePath) {
+			file, err = fs.OpenFile(newFilePath, os.O_RDWR, 0o644)
+		}
 	}
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {

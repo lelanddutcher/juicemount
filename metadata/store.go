@@ -436,6 +436,8 @@ type Store struct {
 	// clientsKept: this start serves the NFS export of the start before, which
 	// ended without a stop. A client of that time can still hold open files.
 	clientsKept atomic.Bool
+	// openCreates: see SetOpenCreates.
+	openCreates atomic.Pointer[func(path string) bool]
 	// clientBack: when the first NFS request of this start came (UnixNano).
 	clientBack atomic.Int64
 	// handles: the log of the maps above and of syntheticHandles (handle_log.go).

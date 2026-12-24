@@ -41,15 +41,12 @@ func onSymlink(ctx context.Context, w *response, userHandle Handler) error {
 
 	newFilePath := fs.Join(append(path, string(obj.Filename))...)
 	made := false // the same request made the link before the crash
-	if _, err := fs.Stat(newFilePath); err == nil {
-		if !w.resent {
-			return &NFSStatusError{NFSStatusExist, os.ErrExist}
-		}
-		made = true
-	} else if w.resent {
-		if _, err := fs.Lstat(newFilePath); err == nil {
-			made = true
-		}
+	if w.resent {
+		at, err := fs.Readlink(newFilePath)
+		made = err == nil && at == string(target)
+	}
+	if _, err := fs.Stat(newFilePath); err == nil && !made {
+		return &NFSStatusError{NFSStatusExist, os.ErrExist}
 	}
 	if s, err := fs.Stat(fs.Join(path...)); err != nil {
 		return writeRefusalStatus(err, NFSStatusAccess)

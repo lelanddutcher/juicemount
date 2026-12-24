@@ -38,8 +38,8 @@ func TestWaitingSaveBecomesTheBackupWithoutAConflictCopy(t *testing.T) {
 	if err != nil || row == nil {
 		t.Fatalf("the waiting save: %v, %v", row, err)
 	}
-	if got, _ := drainer.rowDrainBase(row); got.Kind != metadata.SpoolBaseAtomicConflict {
-		t.Fatalf("the test needs a save with nothing proved at its first name, got %+v", got)
+	if got, _ := drainer.rowDrainBase(row); got.Kind != metadata.SpoolBaseAbsent {
+		t.Fatalf("the test needs a save with a free first name, got %+v", got)
 	}
 
 	// Version 3, before version 2 was uploaded.

@@ -36,9 +36,14 @@ type Config struct {
 	NativePreviewWarm *bool
 	// ExportStateDir is the folder beside the database where the export and its
 	// handles are kept while the service runs: after a crash the next start
-	// serves the same export, and open files go on. Empty: a new export at
-	// each start.
+	// serves the same export if ExportMounted says that its mount is still there,
+	// and open files go on. Empty: a new export at each start.
 	ExportStateDir string
+	// ExportVolume names the volume (ExportVolume of its metadata address).
+	ExportVolume string
+	// ExportMounted reports that the export is mounted now and that nothing
+	// takes that mount away. Nil: not known, which counts as no.
+	ExportMounted func(exportPath string) bool
 }
 
 // Server wraps the go-nfs server with JuiceMount-specific configuration.
@@ -74,7 +79,7 @@ func NewServer(config Config, store *metadata.Store) *Server {
 	}
 	s.handler = NewHandler(s.store, s.config.FUSEPath,
 		WithExportName(exportName),
-		WithExportState(s.config.ExportStateDir),
+		WithExportState(s.config),
 		WithNativePreviewWarm(s.config.NativePreviewWarm),
 		WithMemBufLimits(
 			int64(s.config.MemBufFileLimitMB)<<20,

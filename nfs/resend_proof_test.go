@@ -1,0 +1,376 @@
+package nfs
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
+	"github.com/willscott/go-nfs-client/nfs/xdr"
+
+	"github.com/lelanddutcher/juicemount/metadata"
+)
+
+// Requests over the wire, sent again: after "try again later" in one run, and
+// after a crash with the mount still there.
+
+const (
+	wireDone, wireNoEnt, wireExists, wireLater = 0, 2, 17, 10008
+)
+
+func wireHeader(proc uint32) rpc.Header {
+	return rpc.Header{Rpcvers: 2, Prog: nfsc.Nfs3Prog, Vers: nfsc.Nfs3Vers, Proc: proc,
+		Cred: rpc.NewAuthUnix("t", 0, 0).Auth(), Verf: rpc.AuthNull}
+}
+
+type WireNames struct {
+	rpc.Header
+	Dir  []byte
+	Name string
+}
+
+func wireCall(t *testing.T, v *nfsc.Target, call any) (uint32, *bytes.Reader) {
+	t.Helper()
+	r, err := v.Call(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := xdr.ReadUint32(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest := new(bytes.Buffer)
+	_, _ = rest.ReadFrom(r)
+	return status, bytes.NewReader(rest.Bytes())
+}
+
+func wireRoot(t *testing.T, v *nfsc.Target) []byte {
+	t.Helper()
+	_, fh, err := v.Lookup("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fh
+}
+
+// wireCreate sends CREATE; how: 0 unchecked, 1 guarded.
+func wireCreate(t *testing.T, v *nfsc.Target, name string, how uint32) (uint32, []byte) {
+	t.Helper()
+	status, r := wireCall(t, v, &struct {
+		WireNames
+		How, SetMode, Mode, UID, GID, Size, Atime, Mtime uint32
+	}{WireNames: WireNames{wireHeader(8), wireRoot(t, v), name}, How: how, SetMode: 1, Mode: 0o644})
+	if status != wireDone {
+		return status, nil
+	}
+	if follows, _ := xdr.ReadUint32(r); follows != 1 {
+		t.Fatal("no handle in the answer to CREATE")
+	}
+	fh, err := xdr.ReadOpaque(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status, fh
+}
+
+func wireMkdir(t *testing.T, v *nfsc.Target, name string) uint32 {
+	t.Helper()
+	status, _ := wireCall(t, v, &struct {
+		WireNames
+		Mode, UID, GID, Size, Atime, Mtime uint32
+	}{WireNames: WireNames{wireHeader(9), wireRoot(t, v), name}})
+	return status
+}
+
+func wireSymlink(t *testing.T, v *nfsc.Target, name, target string) uint32 {
+	t.Helper()
+	status, _ := wireCall(t, v, &struct {
+		WireNames
+		Mode, UID, GID, Size, Atime, Mtime uint32
+		Target                             string
+	}{WireNames: WireNames{wireHeader(10), wireRoot(t, v), name}, Target: target})
+	return status
+}
+
+func wireRemove(t *testing.T, v *nfsc.Target, name string) uint32 {
+	t.Helper()
+	status, _ := wireCall(t, v, &WireNames{wireHeader(12), wireRoot(t, v), name})
+	return status
+}
+
+func wireRename(t *testing.T, v *nfsc.Target, from, to string) uint32 {
+	t.Helper()
+	status, _ := wireCall(t, v, &struct {
+		WireNames
+		ToDir  []byte
+		ToName string
+	}{WireNames: WireNames{wireHeader(14), wireRoot(t, v), from}, ToDir: wireRoot(t, v), ToName: to})
+	return status
+}
+
+// serverFile is a file that a teammate has put on the volume, and its row.
+func (a *lateApp) serverFile(t *testing.T, name, body string) {
+	t.Helper()
+	p := filepath.Join(a.nas, name)
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.store.Insert(metadata.MakeEntry(name, false, fi.Size(), fi.ModTime(), statInode(fi))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// busy runs do while something else owns name: a request for it is answered "try
+// again later" and does nothing.
+func (a *lateApp) busy(t *testing.T, name string, do func() uint32) {
+	t.Helper()
+	op := a.srv.Handler().namespace.begin([]string{name})
+	if op == nil {
+		t.Fatalf("%s is busy already", name)
+	}
+	status := do()
+	op.finish(nil)
+	if status != wireLater {
+		t.Fatalf("a request for a busy name: status %d", status)
+	}
+}
+
+// die ends the app as a crash does: nothing is stopped in order.
+func (a *lateApp) die(t *testing.T) {
+	t.Helper()
+	_ = a.srv.Stop() // only the listener
+	a.srv.Handler().spoolSweeperStop()
+	a.drainer.Stop(5 * time.Second)
+	a.spool.ended.die()
+	if err := a.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// loseAnswer takes the last final answer out of the request log: the app died
+// between the change and its answer.
+func loseAnswer(t *testing.T, dir string) {
+	t.Helper()
+	p := filepath.Join(dir, resendLogName)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const record = 17
+	if len(raw) < record || raw[len(raw)-record] != 'F' {
+		t.Fatalf("the request log does not end with an answer (%d bytes)", len(raw))
+	}
+	if err := os.WriteFile(p, raw[:len(raw)-record], 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mounted(string) bool { return true }
+
+func startKept(t *testing.T, dir string) *lateApp {
+	t.Helper()
+	return startLateAppWith(t, dir, Config{ExportStateDir: dir, ExportMounted: mounted})
+}
+
+// "Try again later" is no proof that anything was done. A teammate's file that
+// came meanwhile must not be answered as the one that the program created: the
+// program would write into it.
+func TestRequestThatDidNothingIsNotDone(t *testing.T) {
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "300")
+	for _, crash := range []bool{false, true} {
+		dir := t.TempDir()
+		a := startKept(t, dir)
+		v := a.dial(t)
+		a.serverFile(t, "doc.tmp", "the new one")
+		a.serverFile(t, "doc", "the old one")
+		names := map[string]uint32{"unchecked.txt": 0, "guarded.txt": 1}
+		for name, how := range names {
+			a.busy(t, name, func() uint32 { s, _ := wireCreate(t, v, name, how); return s })
+			a.serverFile(t, name, "THEIRS")
+		}
+		a.busy(t, "doc", func() uint32 { return wireRename(t, v, "doc.tmp", "doc") })
+		if err := os.Remove(filepath.Join(a.nas, "doc.tmp")); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.store.Delete("doc.tmp"); err != nil {
+			t.Fatal(err)
+		}
+		if crash {
+			a.die(t)
+			a = startKept(t, dir)
+			if !a.store.ClientsKept() {
+				t.Fatal("the export is not kept")
+			}
+			v = a.dial(t)
+		}
+		for name, how := range names {
+			if status, _ := wireCreate(t, v, name, how); status != wireExists {
+				t.Errorf("crash=%v: CREATE %s again: status %d; it is a teammate's file", crash, name, status)
+			}
+		}
+		if status := wireRename(t, v, "doc.tmp", "doc"); status != wireNoEnt {
+			t.Errorf("crash=%v: RENAME again: status %d; it never ran", crash, status)
+		}
+		for name, want := range map[string]string{"unchecked.txt": "THEIRS", "guarded.txt": "THEIRS", "doc": "the old one"} {
+			if got, err := os.ReadFile(filepath.Join(a.nas, name)); err != nil || string(got) != want {
+				t.Errorf("crash=%v: %s holds %q, %v", crash, name, got, err)
+			}
+		}
+		a.stop(t)
+	}
+}
+
+// A request that was done, and the service died before its answer: the client
+// sends it again and must hear that it worked. Each kind is a run of its own.
+func TestRequestDoneBeforeTheCrashIsAnsweredDone(t *testing.T) {
+	type step struct {
+		prepare func(a *lateApp, v *nfsc.Target)
+		call    func(v *nfsc.Target) uint32
+	}
+	file := func(name string) func(*lateApp, *nfsc.Target) {
+		return func(a *lateApp, v *nfsc.Target) { a.serverFile(t, name, name) }
+	}
+	for what, s := range map[string]step{
+		"CREATE guarded":   {call: func(v *nfsc.Target) uint32 { s, _ := wireCreate(t, v, "a", 1); return s }},
+		"CREATE unchecked": {call: func(v *nfsc.Target) uint32 { s, _ := wireCreate(t, v, "a", 0); return s }},
+		"MKDIR":            {call: func(v *nfsc.Target) uint32 { return wireMkdir(t, v, "d") }},
+		"SYMLINK":          {call: func(v *nfsc.Target) uint32 { return wireSymlink(t, v, "l", "to/there") }},
+		"REMOVE":           {file("r"), func(v *nfsc.Target) uint32 { return wireRemove(t, v, "r") }},
+		"RENAME":           {file("from"), func(v *nfsc.Target) uint32 { return wireRename(t, v, "from", "to") }},
+		"RENAME of a new save": {func(a *lateApp, v *nfsc.Target) {
+			if status, _ := wireCreate(t, v, "from", 0); status != wireDone {
+				t.Fatal(status)
+			}
+		}, func(v *nfsc.Target) uint32 { return wireRename(t, v, "from", "to") }},
+	} {
+		t.Run(what, func(t *testing.T) {
+			dir := t.TempDir()
+			a := startKept(t, dir)
+			v := a.dial(t)
+			if s.prepare != nil {
+				s.prepare(a, v)
+			}
+			if status := s.call(v); status != wireDone {
+				t.Fatalf("the first time: status %d", status)
+			}
+			a.die(t)
+			loseAnswer(t, dir)
+			a = startKept(t, dir)
+			defer a.stop(t)
+			v = a.dial(t)
+			if status := s.call(v); status != wireDone {
+				t.Errorf("sent again after the crash: status %d", status)
+			}
+		})
+	}
+	t.Run("another link", func(t *testing.T) {
+		dir := t.TempDir()
+		a := startKept(t, dir)
+		v := a.dial(t)
+		if status := wireSymlink(t, v, "l", "to/there"); status != wireDone {
+			t.Fatal(status)
+		}
+		a.die(t)
+		loseAnswer(t, dir)
+		if err := os.Remove(filepath.Join(a.nas, "l")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("elsewhere", filepath.Join(a.nas, "l")); err != nil {
+			t.Fatal(err)
+		}
+		a = startKept(t, dir)
+		defer a.stop(t)
+		if status := wireSymlink(t, a.dial(t), "l", "to/there"); status == wireDone {
+			t.Error("another program's link is answered as the one that was asked for")
+		}
+	})
+}
+
+// A MKDIR whose work ended after the answer "try again later" is done when it
+// comes again, once. The measured fault: 2 of 1,742 calls of a copy failed with
+// "file exists".
+func TestMkdirThatEndedLate(t *testing.T) {
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "300")
+	a := startLateApp(t, t.TempDir())
+	defer a.stop(t)
+	h := a.srv.Handler()
+	release := make(chan struct{})
+	h.namespace.phase = func(stage, name string) {
+		if stage == "publish" && name == "d" {
+			<-release
+		}
+	}
+	v := a.dial(t)
+	if status := wireMkdir(t, v, "d"); status != wireLater {
+		t.Fatalf("a MKDIR that takes long: status %d", status)
+	}
+	if status := wireMkdir(t, v, "d"); status != wireLater {
+		t.Fatalf("again while the first one runs: status %d", status)
+	}
+	close(release)
+	var status uint32 = wireLater
+	for end := time.Now().Add(10 * time.Second); status == wireLater && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		status = wireMkdir(t, v, "d")
+	}
+	if status != wireDone {
+		t.Fatalf("again after it ended: status %d", status)
+	}
+	if status := wireMkdir(t, v, "d"); status != wireExists {
+		t.Fatalf("another MKDIR of the same folder: status %d", status)
+	}
+}
+
+// The export of the run before is used again only after a crash whose mount is
+// still there. An orderly stop and a mount that is gone make a new one, and the
+// start knows that no client is left. The first request of a client is noted.
+func TestExportAfterEachKindOfEnd(t *testing.T) {
+	dir := t.TempDir()
+	a := startKept(t, dir)
+	first := a.srv.ExportPath()
+	if a.store.ClientsKept() || a.store.ClientBack() != 0 {
+		t.Fatal("a first start believes in clients of a run before")
+	}
+	a.dial(t)
+	a.die(t)
+
+	a = startKept(t, dir)
+	if a.srv.ExportPath() != first || !a.store.ClientsKept() {
+		t.Fatalf("after a crash with its mount: %s, kept %v", a.srv.ExportPath(), a.store.ClientsKept())
+	}
+	if a.store.ClientBack() != 0 {
+		t.Fatal("the client is back before it said a word")
+	}
+	wireRoot(t, a.dial(t))
+	if a.store.ClientBack() == 0 {
+		wireCreate(t, a.dial(t), "x", 0)
+		if a.store.ClientBack() == 0 {
+			t.Fatal("the client's request is not noted")
+		}
+	}
+	a.stop(t)
+	for _, left := range []string{exportStateName, handleLogName, resendLogName} {
+		if _, err := os.Stat(filepath.Join(dir, left)); err == nil {
+			t.Errorf("%s is still there after an orderly stop", left)
+		}
+	}
+
+	a = startKept(t, dir)
+	second := a.srv.ExportPath()
+	if second == first || a.store.ClientsKept() {
+		t.Fatal("an orderly stop did not end the export")
+	}
+	a.die(t)
+
+	a = startLateAppWith(t, dir, Config{ExportStateDir: dir}) // as the Mac app: it takes no mount over
+	if a.srv.ExportPath() == second || a.store.ClientsKept() {
+		t.Fatal("the export was used again without a look at the mount table")
+	}
+	a.stop(t)
+}
