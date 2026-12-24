@@ -83,12 +83,25 @@ public final class ServerController {
     /// volume. Nil while an attempt is under way.
     public private(set) var mountProblem: MountStatus.Problem?
 
+    /// The service's word for a mounted volume that does not answer, else nil.
+    private(set) var volumeSilent: String?
+
+    /// The short word for a volume that is not there or does not answer.
+    var volumeTrouble: String? {
+        MountRowDecision.headline(mountProblem, volumeMounted: volumeMounted, silent: volumeSilent)
+    }
+
+    /// The line "Volume" in the health details.
+    var volumeDetail: (word: String, ok: Bool) {
+        MountRowDecision.detail(mountProblem, volumeMounted: volumeMounted, silent: volumeSilent, serving: isRunningLike)
+    }
+
     /// Folders of moved files that this app has already named.
     private var keptFoldersShown: Set<String> = []
 
     /// The text beside "Mount Now", nil when there is nothing to mount.
     var mountRowText: String? {
-        MountRowDecision.text(problem: mountProblem, volumeMounted: volumeMounted, serving: isRunningLike)
+        MountRowDecision.text(problem: mountProblem, volumeMounted: volumeMounted, silent: volumeSilent, serving: isRunningLike)
     }
 
     /// True while a /mount-now round-trip is in flight (it can sit on the
@@ -191,7 +204,7 @@ public final class ServerController {
     /// one slow cgo op freeze every poll behind it → stuck "Starting…").
     private let pollQueue = DispatchQueue(label: "com.juicemount.poll", qos: .userInitiated)
 
-    private var pollTask: Task<Void, Never>?
+    private var pollTimer: Timer?
 
     /// F2 drop-if-pending/single-flight flags (all touched on MainActor
     /// only). A poll that finds its predecessor still executing is DROPPED
@@ -363,6 +376,7 @@ public final class ServerController {
                     // the transition to .running/.degraded/.disconnected).
                     self.state = .starting
                     self.awaitingFirstHealth = true
+                    self.volumeSilent = nil
                     self.lastError = nil
                     self.stopsFailed = 0
                     self.appliedServerConfig = cfg
@@ -405,6 +419,7 @@ public final class ServerController {
         NFSBridge.appLog("the service already runs the volume; the app joins it")
         state = .starting
         awaitingFirstHealth = true
+        volumeSilent = nil
         lastError = nil
         stopsFailed = 0
         startPolling()
@@ -442,8 +457,8 @@ public final class ServerController {
         stopRefusal = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
-        pollTask?.cancel()
-        pollTask = nil
+        pollTimer?.invalidate()
+        pollTimer = nil
         let mountPoint = preferences.mountPoint
         workQueue.async { [weak self] in
             var outcome = NFSBridge.stop()
@@ -495,8 +510,8 @@ public final class ServerController {
         stopRefusal = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
-        pollTask?.cancel()
-        pollTask = nil
+        pollTimer?.invalidate()
+        pollTimer = nil
         let mountPoint = preferences.mountPoint
         workQueue.async { [weak self] in
             var outcome = NFSBridge.stopMount()
@@ -759,7 +774,8 @@ public final class ServerController {
             // hot path.
             let hp: NFSBridge.HealthProbe? = NFSBridge.healthProbe(metricsAddr: metricsAddr)
             let mount = NFSBridge.mountStatus()
-            Task { @MainActor in
+            // The menu keeps up while a message of JuiceMount is open.
+            MainLoop.run {
                 guard let self else { return }
                 self.cacheRefreshInFlight = false
                 guard generation == self.lifecycleGeneration else { return }
@@ -800,9 +816,9 @@ public final class ServerController {
                     ? sp?.effectiveRecoveryEnabledForCurrentResponse : nil
 
                 // NFS-mounted (LB-2). Only the monitor's explicit
-                // "not mounted" verdict flips this off — "stale"/"
-                // unresponsive" are a different condition (wedged mount,
-                // remedied by Force Eject, not Mount Now). Keep last-known
+                // "not mounted" verdict flips this off. "stale" and
+                // "unresponsive" are a mounted volume that does not answer
+                // (volumeSilent): Mount Now cannot help it. Keep last-known
                 // when the probe is unreachable.
                 // The service's own word on a failed mount comes first: it is
                 // there before the monitor has looked.
@@ -812,6 +828,11 @@ public final class ServerController {
                     let prevMounted = self.volumeMounted
                     let nfsLabel = hp.components["nfs"] ?? ""
                     self.volumeMounted = mount.problem == nil && !nfsLabel.contains("not mounted")
+                    let silent = VolumeAnswer.silent(nfsLabel) ? nfsLabel : nil
+                    if (silent == nil) != (self.volumeSilent == nil) {
+                        NFSBridge.appLog("volume answers: \(silent == nil) (nfs=\(nfsLabel))")
+                    }
+                    self.volumeSilent = silent
                     if prevMounted != self.volumeMounted {
                         NFSBridge.appLog("volumeMounted \(prevMounted) -> \(self.volumeMounted) (nfs=\(nfsLabel))")
                     }
@@ -1018,42 +1039,41 @@ public final class ServerController {
     // MARK: - Polling
 
     private func startPolling() {
-        pollTask?.cancel()
+        pollTimer?.invalidate()
         lastPollTickAt = Date()
         startRecoveryWatchdog()
-        pollTask = Task { [weak self] in
-            var tick = 0
-            while !Task.isCancelled {
-                self?.lastPollTickAt = Date()   // heartbeat for the recovery watchdog
-                self?.refreshStats()
-                // QA-23 fix (2026-05-18): the offline/cache state was only
-                // refreshing on UI events (popover open, toggle click). After
-                // auto-offline recovered the header banner "Offline · Xm"
-                // stayed stuck because offlineState was never re-read.
-                //
-                // QA-26 (2026-05-21): bumped cadence from every-5th (10s) to
-                // every-2nd (4s). The semi-stale window after a second wifi-
-                // recovery was on the order of minutes; cutting the worst-case
-                // re-converge time matters more than the extra HTTP calls
-                // (loopback, ~ms each).
-                tick &+= 1
-                if tick % 2 == 0 {
-                    self?.refreshCacheStatus()
-                }
-                // QA-26 backstop (2026-05-21): if the state machine has been
-                // stuck in .disconnected/.degraded for ≥3 consecutive ticks
-                // (~6s) AND the Go-side /health endpoint reports healthy,
-                // force-transition to .running. This is independent of the
-                // cgo Stats path and protects against any future stuck-state
-                // failure mode where Stats keeps reporting unhealthy while
-                // the Go monitor disagrees. Costs one extra HTTP call per
-                // tick only while stuck — zero overhead in the healthy case.
-                if let self {
-                    self.runStuckStateBackstop()
-                }
-                try? await Task.sleep(for: .seconds(2))
-            }
+        pollTick = 0
+        pollTimer = MainLoop.every(2) { [weak self] in self?.pollOnce() }
+    }
+
+    private var pollTick = 0
+
+    private func pollOnce() {
+        lastPollTickAt = Date()   // heartbeat for the recovery watchdog
+        refreshStats()
+        // QA-23 fix (2026-05-18): the offline/cache state was only
+        // refreshing on UI events (popover open, toggle click). After
+        // auto-offline recovered the header banner "Offline · Xm"
+        // stayed stuck because offlineState was never re-read.
+        //
+        // QA-26 (2026-05-21): bumped cadence from every-5th (10s) to
+        // every-2nd (4s). The semi-stale window after a second wifi-
+        // recovery was on the order of minutes; cutting the worst-case
+        // re-converge time matters more than the extra HTTP calls
+        // (loopback, ~ms each).
+        pollTick &+= 1
+        if pollTick % 2 == 0 {
+            refreshCacheStatus()
         }
+        // QA-26 backstop (2026-05-21): if the state machine has been
+        // stuck in .disconnected/.degraded for ≥3 consecutive ticks
+        // (~6s) AND the Go-side /health endpoint reports healthy,
+        // force-transition to .running. This is independent of the
+        // cgo Stats path and protects against any future stuck-state
+        // failure mode where Stats keeps reporting unhealthy while
+        // the Go monitor disagrees. Costs one extra HTTP call per
+        // tick only while stuck — zero overhead in the healthy case.
+        runStuckStateBackstop()
     }
 
     /// QA-26: counter for consecutive ticks observed in a non-healthy state.
@@ -1234,7 +1254,7 @@ public final class ServerController {
                 let confirmingProbe = needsConfirmation
                     ? NFSBridge.healthProbe(metricsAddr: metricsAddr)
                     : nil
-                Task { @MainActor in
+                MainLoop.run {
                     self.statsRefreshInFlight = false
                     self.stats = s
                     self.updateStateFromStats(s, confirmingProbe: confirmingProbe)
@@ -1242,7 +1262,7 @@ public final class ServerController {
             } catch {
                 // Bridge may be torn down — release the slot so a later
                 // tick can retry.
-                Task { @MainActor in
+                MainLoop.run {
                     self.statsRefreshInFlight = false
                 }
             }
@@ -1408,10 +1428,10 @@ public extension ServerController {
     ///     offline, and the VISION spec colors it blue so users learn it's
     ///     not a fault. (Same precedence the popover status dot has always
     ///     used.)
-    ///  4. degraded — .degraded/.starting, or running with the volume NOT
-    ///     mounted (LB-2: the server is fine but Finder has nothing — amber,
-    ///     with "Mount Now" as the popover remedy).
-    ///  5. healthy  — .running/.syncing with the volume mounted.
+    ///  4. degraded — .degraded/.starting, or running with a volume that is
+    ///     not mounted (LB-2: the server is fine but Finder has nothing —
+    ///     amber, with "Mount Now" as the popover remedy) or does not answer.
+    ///  5. healthy  — .running/.syncing with a volume that answers.
     var glanceState: GlanceState {
         // R-8: trust cacheStatus.offline_mode (read via the in-process cgo
         // NFSServerCacheStatus on every refresh — it CANNOT go stale the way the
@@ -1431,10 +1451,10 @@ public extension ServerController {
         case .starting:
             return effectivelyOffline ? .offlineFiles : .degraded
         case .degraded:
-            if !volumeMounted { return .degraded }
+            if volumeTrouble != nil { return .degraded }
             return effectivelyOffline ? .offlineFiles : .degraded
         case .running, .syncing:
-            if !volumeMounted { return .degraded }
+            if volumeTrouble != nil { return .degraded }
             return effectivelyOffline ? .offlineFiles : .healthy
         }
     }
@@ -1446,7 +1466,7 @@ public extension ServerController {
         case .healthy:      return "Healthy"
         case .degraded:
             if case .starting = state { return "Starting…" }
-            if !volumeMounted { return MountRowDecision.headline(mountProblem) }
+            if let volumeTrouble { return volumeTrouble }
             return "Degraded"
         case .offlineFiles: return "Offline files mode"
         case .fault:        return state == .disconnected ? "Disconnected" : "Fault"

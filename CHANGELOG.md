@@ -311,6 +311,20 @@
   only when the old one has sent its last writes and is gone (at most 30 s).
   Before, both ran at once, and the old one could write older bytes over a save
   that the new one had confirmed.
+- **A volume that macOS has given up comes back by itself.** When JuiceMount's
+  service stood still for more than five minutes, macOS could mark the volume
+  dead and still leave it in the list of volumes. Every call on it then failed,
+  and nothing brought it back. JuiceMount now asks macOS about its own mount,
+  twice, and mounts the volume again within about one minute.
+- **The menu says when the volume does not answer.** It showed "Healthy" before.
+  The health details have a line "Volume". The menu also keeps up while a
+  message of JuiceMount is open.
+- After "Stop everything" the volume's folder stays closed until you quit
+  JuiceMount. Before, a copy that was still running could go on into the folder
+  on the Mac's own disk.
+- When an environment variable stops the start, the message names it and the
+  command that removes it. `JM_NFS_DEADTIMEOUT`, which
+  `docs/mount-folder.md` describes, no longer stops the start of the app.
 - **After a crash of the background service the volume comes back without a
   restart of the Mac.** The new service asked the eject helper once, hid a
   refusal, waited for one minute and then never looked again, also when the old

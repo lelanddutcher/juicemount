@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -137,6 +138,27 @@ func forwardServiceText(method string, values []string, ints []int) *C.char {
 var servingGUIEnvAllowed = map[string]bool{
 	"JM_SPOOL_DIR": true, "JM_SPOOL_SIZE_GB": true, "JM_SPOOL_ENABLE": true,
 	"JM_APP_ISOLATION": true, "JM_APP_ISOLATION_ROOT": true, "JM_APP_ISOLATION_FUSE_METRICS_ADDR": true,
+	// docs/mount-folder.md sets it with "launchctl setenv", which gives it to the
+	// service and to every app that opens later. Only the service reads it.
+	"JM_NFS_DEADTIMEOUT": true,
+}
+
+// unsupportedServingEnv names every JM_ variable that Start refuses. The app
+// shows the text as it is (StartRefusal in LifecycleDecisions.swift knows its
+// first words).
+func unsupportedServingEnv(environ []string) error {
+	var names []string
+	for _, item := range environ {
+		key, value, _ := strings.Cut(item, "=")
+		if strings.HasPrefix(key, "JM_") && value != "" && !servingGUIEnvAllowed[key] {
+			names = append(names, key)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	slices.Sort(names)
+	return fmt.Errorf("JuiceMount does not start with these environment variables: %s", strings.Join(names, ", "))
 }
 
 func servingConfiguration(raw string) (string, error) {
@@ -146,11 +168,8 @@ func servingConfiguration(raw string) (string, error) {
 	} // engine returns its ordinary parse error
 	// A launchd job does not inherit GUI overrides. Translate supported custody
 	// settings explicitly; never silently switch a custom spool to another dir.
-	for _, item := range os.Environ() {
-		key, value, _ := strings.Cut(item, "=")
-		if strings.HasPrefix(key, "JM_") && value != "" && !servingGUIEnvAllowed[key] {
-			return "", fmt.Errorf("GUI environment override %s is not supported by the serving service; use explicit service configuration", key)
-		}
+	if err := unsupportedServingEnv(os.Environ()); err != nil {
+		return "", err
 	}
 	if cfg.JuiceFSBin == "" {
 		cfg.JuiceFSBin = resolveServingJuiceFS()

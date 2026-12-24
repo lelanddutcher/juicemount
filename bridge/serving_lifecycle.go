@@ -510,5 +510,5 @@ func NFSServerQuit(allowPending C.int) C.int {
 	if serviceClientBuild {
 		return forwardServiceInt("quit", nil, []int{int(allowPending)})
 	}
-	return shutdownServerFor(stopByQuit, allowPending != 0)
+	return shutdownServerThen(stopByQuit, allowPending != 0, releaseFolderAfterStoppedQuit)
 }

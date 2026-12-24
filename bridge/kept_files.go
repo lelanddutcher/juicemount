@@ -142,12 +142,25 @@ func keptFilesSeen(folder string) error {
 // releaseMountFolder is nfscustody.ReleaseFolder (a test seam).
 var releaseMountFolder = nfscustody.ReleaseFolder
 
-// releaseFolderAfterStop hands the mount folder back after the user's own Stop:
-// an older JuiceMount, which somebody may install next, refuses the marker. The
-// volume is gone; a mount of anybody else at the path keeps us away.
-func releaseFolderAfterStop() {
+// releaseFolderAfterStoppedQuit opens the mount folder when the person quits the
+// app after their own Stop. An older JuiceMount, which somebody may install next,
+// refuses a closed folder with the marker, and Quit is a step of the way back to
+// it (docs/mount-folder.md).
+//
+// Not at the Stop itself: a copy that still runs then would go on into the open
+// folder, onto the Mac's own disk. In the closed one it gets an error at once. A
+// Quit without a Stop, and an update, leave the folder closed: the volume comes
+// back there. A mount of anybody else at the path keeps us away.
+func releaseFolderAfterStoppedQuit() {
 	r, err := readServingDesired()
-	if err != nil || !filepath.IsAbs(r.Config.MountPoint) {
+	if err != nil || r.Desired != "stopped" || !filepath.IsAbs(r.Config.MountPoint) {
+		return
+	}
+	if r.Owner != (volumeOwnerIntent{}) {
+		return // "Stop mount" keeps its records open, and an older version refuses those
+	}
+	scope, _, err := selectedOwnerControlScope()
+	if err != nil || servingComesBack(r, readStopNote(scope, r.Revision).Reason) {
 		return
 	}
 	path := r.Config.MountPoint

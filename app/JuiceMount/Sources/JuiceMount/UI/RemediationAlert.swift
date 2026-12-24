@@ -111,6 +111,7 @@ public enum RemediationCategory {
             return "The /verify-pins endpoint didn't respond. The " +
                    "NFS server may be shutting down or already stopped."
         case .startFailed:
+            if let names = StartRefusal.environmentNames(rawError) { return StartRefusal.environmentCause(names) }
             if lower.contains("belongs to another app build") {
                 return "Another JuiceMount copy or a stale Login Item " +
                        "registration may be holding the background " +
@@ -181,6 +182,7 @@ public enum RemediationCategory {
                    "If any are red, fix the backend first " +
                    "(usually a network issue)."
         case .startFailed:
+            if let names = StartRefusal.environmentNames(rawError) { return StartRefusal.environmentStep(names) }
             if rawError.contains(ServingAgentPlist.wrongPlacePrefix) {
                 return "Move JuiceMount to the Applications folder, open " +
                        "it there, then click Start."

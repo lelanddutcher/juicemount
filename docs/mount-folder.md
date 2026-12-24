@@ -26,12 +26,15 @@ time, or at the next login.
 JuiceMount mounts the volume again by itself only when nobody ejected it: after a crash of its service, when the volume had
 stopped answering, when macOS dropped it while the Mac slept, or when it went away while JuiceMount's service stood still. When
 JuiceMount cannot tell, it takes the volume for ejected. One exception: a forced eject (`umount -f`) while the service stands still
-looks the same as a volume that macOS dropped, so the volume comes back once. Eject it again and it stays away.
+looks the same as a volume that macOS dropped, so the volume comes back once. Eject it again and it stays away. The same holds for
+a volume that macOS has given up.
 
 ## A volume that gets no answer for 5 minutes
 
 JuiceMount mounts the volume with the macOS option `deadtimeout=300`. When the volume gets no answer at all for 5 minutes, macOS
-removes it. "Try later" is an answer, so a server that is away does not end the volume.
+gives it up: it removes the volume, or it leaves it in the list of volumes and answers every call on it with an error. JuiceMount
+mounts the volume again in both cases, within about one minute after its service goes on. "Try later" is an answer, so a server
+that is away does not end the volume.
 
 - **Open files.** When the service stands still for 5 minutes and then goes on, files that were open on the volume get an error, and
   data that macOS had not sent yet is lost. We keep it so, because a service that never comes back would otherwise block every program
@@ -65,9 +68,8 @@ sudo rmdir /Volumes/<name>
 
 ## Going back to JuiceMount 0.5.2 or older
 
-1. Click **Stop everything**. That takes the hidden file out, opens the folder and closes the records of the volume, which the
-   older version reads.
-2. Quit JuiceMount and replace the app.
+1. Click **Stop everything**. That closes the records of the volume, which the older version reads.
+2. Quit JuiceMount. That takes the hidden file out and opens the folder. Then replace the app.
 3. Restart the Mac. The older version refuses the background service of the newer one while it runs.
 4. Open the older version. Files that wait for upload are still there.
 

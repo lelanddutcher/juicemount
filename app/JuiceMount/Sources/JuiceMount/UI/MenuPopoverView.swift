@@ -1862,7 +1862,7 @@ struct MenuPopoverView: View {
                     .foregroundStyle(Self.glanceAmber)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                if MountRowDecision.offersMountNow(server.mountProblem) {
+                if MountRowDecision.offersMountNow(server.mountProblem, volumeMounted: server.volumeMounted) {
                     Button {
                         server.mountNow()
                     } label: {
@@ -2068,8 +2068,8 @@ struct MenuPopoverView: View {
             // Running-but-unmounted is its own honest message (review B-gap:
             // this used to fall through to .running's "Connected" — amber dot
             // with a green word). The Mount Now remedy row sits right below.
-            if !server.volumeMounted, isRunningLikeForMountRemedy {
-                return MountRowDecision.headline(server.mountProblem)
+            if let trouble = server.volumeTrouble, isRunningLikeForMountRemedy {
+                return trouble
             }
             // Keep the reason visible ("Degraded — Redis unreachable …",
             // "Starting…").
@@ -2177,6 +2177,7 @@ struct MenuPopoverView: View {
                 healthRow(label: "Redis", healthy: server.stats.healthRedis)
                 healthRow(label: "MinIO", healthy: server.stats.healthMinIO)
                 healthRow(label: server.preferences.engineName, healthy: server.stats.healthFUSE)
+                healthRow(label: "Volume", healthy: server.volumeDetail.ok, word: server.volumeDetail.word)
                 if let row = helperReadiness.map(UnmountHelperDecision.row(for:)), row.visible {
                     healthRow(label: row.title, healthy: row.tone == .ok)
                 }
@@ -2209,10 +2210,10 @@ struct MenuPopoverView: View {
     }
 
     private var allComponentsHealthy: Bool {
-        server.stats.healthRedis && server.stats.healthMinIO && server.stats.healthFUSE
+        server.stats.healthRedis && server.stats.healthMinIO && server.stats.healthFUSE && server.volumeDetail.ok
     }
 
-    private func healthRow(label: String, healthy: Bool) -> some View {
+    private func healthRow(label: String, healthy: Bool, word: String? = nil) -> some View {
         HStack {
             Image(systemName: healthy ? "checkmark.circle.fill" : "xmark.circle.fill")
                 .foregroundStyle(healthy ? .green : .red)
@@ -2220,7 +2221,7 @@ struct MenuPopoverView: View {
             Text(label)
                 .font(.caption)
             Spacer()
-            Text(healthy ? "OK" : "down")
+            Text(word ?? (healthy ? "OK" : "down"))
                 .font(.caption.monospaced())
                 .foregroundStyle(healthy ? Color.gray : Color.red)
         }

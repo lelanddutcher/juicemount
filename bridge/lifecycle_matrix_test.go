@@ -651,21 +651,24 @@ var lifecycleEvents = []lifecycleEvent{
 
 func (m *simMac) quit() {
 	m.t.Helper()
+	was, _ := readServingDesired()
+	stopped := was.Desired == "stopped" && was.Owner == (volumeOwnerIntent{}) && !automaticStartEligible()
 	marked := m.marked
 	if r := m.call("quit", 0); r.Int != 1 {
 		m.t.Fatalf("Quit refused: %+v %+v", r, lastShutdownOutcome())
 	}
-	if m.marked != marked {
-		m.t.Fatal("Quit took the marker out of the mount folder")
+	if m.marked != (marked && !stopped) {
+		m.t.Fatalf("Quit after a Stop=%v: the folder is closed=%v, was %v", stopped, m.marked, marked)
 	}
 }
 func (m *simMac) stop() {
 	m.t.Helper()
+	marked := m.marked
 	if r := m.call("shutdown-forced"); r.Int != 1 {
 		m.t.Fatalf("Stop refused: %+v %+v", r, lastShutdownOutcome())
 	}
-	if m.marked {
-		m.t.Fatal("Stop left the marker, which JuiceMount 0.5.2 refuses")
+	if marked && !m.marked {
+		m.t.Fatal("Stop opened the folder; a copy that still runs would go on to the Mac's own disk")
 	}
 }
 
@@ -806,6 +809,7 @@ func TestLifecycleEveryEventAndAction(t *testing.T) {
 					t.Fatalf("two mounts of one volume: %+v", m.mounts)
 				}
 				m.stop()
+				m.quit()
 				m.olderVersionStarts()
 				if got := m.start(); !m.mounted() {
 					t.Fatalf("dead end: Start after Stop gave %s", got)

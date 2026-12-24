@@ -2973,7 +2973,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		// receipt), never by path, and only when the exact JuiceFS child is
 		// proven dead; then the remount below runs a new birth.
 		wireStaleNFSRecovery(globalMonitor)
-		globalMonitor.EnableNFSRemount(func() error {
+		remount := func() error {
 			if !flights.begin() {
 				return fmt.Errorf("NFS mount is stopping")
 			}
@@ -2987,7 +2987,11 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			}
 			recordAndConfirmNFSMount(remountPoint)
 			return nil
-		})
+		}
+		globalMonitor.EnableNFSRemount(remount)
+		// A mount that macOS itself has given up is replaced also while the
+		// storage engine lives.
+		globalMonitor.SetDeadNFSMount(deadNFSMount{flights: flights, mount: remount})
 		// #93 NFS-layer absent-mount recovery: when the volume is genuinely
 		// GONE from the mount table while juicefs is alive and this listener
 		// is up, the monitor uses the same controller path as boot. Shares
@@ -4041,6 +4045,12 @@ func fuseRetainedOutcome(stopResult, fallback string) shutdownOutcome {
 func shutdownServer(allowPending bool) C.int { return shutdownServerFor(stopByUser, allowPending) }
 
 func shutdownServerFor(reason stopReason, allowPending bool) C.int {
+	return shutdownServerThen(reason, allowPending, func() {})
+}
+
+// shutdownServerThen calls atEnd when everything has ended, before another Start
+// can begin.
+func shutdownServerThen(reason stopReason, allowPending bool, atEnd func()) C.int {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
 	// Decide first, then act: a refusal for unfinished uploads leaves the
@@ -4201,9 +4211,9 @@ func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 		node.Stop()
 	}
 	if reason == stopByUser {
-		releaseFolderAfterStop()
 		closeRecordsAfterStop()
 	}
+	atEnd()
 
 	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})
 	jmlog.Close()
