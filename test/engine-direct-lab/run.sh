@@ -13,9 +13,9 @@
 #   run.sh down                   remove every container, network and volume
 #
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
-# restart, and by themselves pinchange, folders, reopen, offlinesave, saveinplace
-# and killsave (README.md says what each checks). saveinplace also takes the link
-# thin-far (10 Mbit/s, 200 ms).
+# restart, and by themselves pinchange, folders, reopen, offlinesave, begunupload,
+# manysaves, saveinplace and killsave (README.md says what each checks).
+# saveinplace also takes the link thin-far (10 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
 # run's logs.
 #
@@ -219,5 +219,5 @@ case "$cmd" in
       docker rm -f -v "$P-$arm" >/dev/null 2>&1 || true
     done
     "$LAB" down ;;
-  *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
