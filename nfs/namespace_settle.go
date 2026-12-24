@@ -105,7 +105,8 @@ func (c *namespaceCoordinator) refusal(names ...string) error {
 // heldUploads answers a change of a name whose last upload step is still
 // repeated (spool_set_aside.go): try later at first, because that normally ends
 // within seconds, and an I/O error once the same upload refused for longer than
-// the grace.
+// the grace. Without a link nobody repeats the step, so the answer is "not available
+// offline" at once, and the grace begins when the link is back.
 type heldUploads struct {
 	mu    sync.Mutex
 	since map[string]time.Time // completion ID -> first refusal
@@ -117,6 +118,9 @@ func (u *heldUploads) refusal(err error) error {
 		return err
 	}
 	id, now := held.Rows[0].CompletionID, time.Now()
+	if pin.IsOffline() {
+		return fmt.Errorf("%w: %w", pin.ErrOfflineNotAvailable, err)
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if len(u.since) >= 1024 {
