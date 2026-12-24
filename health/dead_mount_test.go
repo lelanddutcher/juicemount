@@ -190,3 +190,26 @@ func TestAnEjectOfADeadVolume(t *testing.T) {
 		t.Fatal("the second eject did not hold")
 	}
 }
+
+// JuiceFS has ended as well, so the older recovery for a stale mount could act
+// too. A dead mount goes to one recovery only.
+func TestADeadVolumeGoesToOneRecoveryOnly(t *testing.T) {
+	m, d := newDeadMonitor(t)
+	old := &countingRetirer{}
+	m.SetStaleMountRetirer(old)
+	m.SetJuiceFSLiveness(func() (bool, bool) { return false, true })
+	d.refuses = errors.New("the helper refused")
+	for range 2 * NFSStaleHardRemountThreshold {
+		m.enxio()
+	}
+	if len(d.replaced) == 0 || old.calls.Load() != 0 || len(m.mounts) != 0 {
+		t.Fatalf("replaced %d times, the older recovery ran %d times, %d other mounts", len(d.replaced), old.calls.Load(), len(m.mounts))
+	}
+	d.dead = false // the kernel takes nothing back, but another cause is the older one's
+	for range NFSStaleThreshold {
+		m.enxio()
+	}
+	if old.calls.Load() == 0 {
+		t.Fatal("this test would not notice the older recovery")
+	}
+}
