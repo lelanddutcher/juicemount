@@ -502,6 +502,8 @@ func TestLimitOfRefusedWrites(t *testing.T) {
 			op := a.own("x") // an upload has the name
 			patience := writeTurnPatience
 			writeTurnPatience = 50 * time.Millisecond
+			bound := os.Getenv("JM_MUTATION_OP_TIMEOUT_MS")
+			t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "100") // each open waits half of it for the name
 			for range 10 {
 				if st := c.writeOnce(fh, []byte("body")); st != stJukebox {
 					t.Fatalf("a WRITE while the upload has the name: %d", st)
@@ -510,6 +512,7 @@ func TestLimitOfRefusedWrites(t *testing.T) {
 			}
 			op.finish(nil)
 			writeTurnPatience = patience
+			t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", bound)
 			for n := range 3 {
 				if st := refuse(fh); st != stJukebox {
 					t.Fatalf("refusal %d after a wait of 5 minutes: %d", n, st)
