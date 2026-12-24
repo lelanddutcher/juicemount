@@ -4,6 +4,8 @@ package servicecontrol
 
 import (
 	"net"
+	"os"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -28,4 +30,9 @@ func peerUID(conn *net.UnixConn) (uint32, error) {
 		return 0, err
 	}
 	return uid, socketErr
+}
+
+func currentBootID() string {
+	b, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return strings.TrimSpace(string(b))
 }

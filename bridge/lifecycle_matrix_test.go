@@ -403,8 +403,12 @@ func (m *simMac) dropEngine() {
 func (m *simMac) serviceStart() {
 	done := make(chan struct{})
 	servingRecoveryDone.Store(&done)
+	select { // a new process
+	case <-appStartFailed:
+	default:
+	}
 	resumeConfirmedServingOnce(context.Background())
-	close(done)
+	firstRecoveryOver()
 }
 
 func (m *simMac) call(method string, ints ...int) servicecontrol.Response {

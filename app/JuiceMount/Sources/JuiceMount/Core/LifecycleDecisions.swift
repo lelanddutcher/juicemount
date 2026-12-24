@@ -114,6 +114,38 @@ enum StartRefusal {
     }
 }
 
+/// Why a Start failed, when nothing more special is known. The settings are to
+/// blame only when a server refused them.
+enum StartFailure {
+    static func settingsRefused(_ error: String) -> Bool {
+        let lower = error.lowercased()
+        return ["wrongpass", "noauth", "invalid username-password", "user is disabled", "invalidaccesskeyid",
+                "signaturedoesnotmatch", "accessdenied", "nosuchbucket", "parse config", "redis url"].contains { lower.contains($0) }
+    }
+
+    /// The process that holds the volume was slow or ended.
+    static func backgroundProcess(_ error: String) -> Bool {
+        ["selected owner", "volume owner", "the volume's background process", "serving service unavailable"].contains { error.contains($0) }
+    }
+
+    static func cause(_ error: String) -> String {
+        if settingsRefused(error) {
+            return "The server refused the settings: wrong Redis URL, wrong bucket, or wrong credentials."
+        }
+        if backgroundProcess(error) {
+            return "JuiceMount's background process did not answer in time. This can happen when the Mac has just started."
+        }
+        let reason = error.hasPrefix("Failed to start: ") ? String(error.dropFirst("Failed to start: ".count)) : error
+        return "JuiceMount gave this reason: \(reason)"
+    }
+
+    /// nil: check the settings.
+    static func step(_ error: String) -> String? {
+        settingsRefused(error) ? nil :
+            "Click \"Start JuiceMount\" again. If this repeats, restart the Mac. Files that wait for upload are safe on this Mac."
+    }
+}
+
 /// Whether the mounted volume answers, from the word of the service's own look
 /// at it ("nfs" in /health, health/monitor.go). "busy (heavy ingest)" is a volume
 /// that works.

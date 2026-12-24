@@ -373,6 +373,7 @@ func Listen(path string) (*Server, error) {
 	if err := s.removeStaleSocket(); err != nil {
 		return fail(err)
 	}
+	s.noteBoot()
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return fail(err)
@@ -444,6 +445,18 @@ func ensureDirectory(path string) error {
 	return parent.Sync()
 }
 
+// staleDialLimit is for one question to an old socket, staleAskLimit for all of
+// them. The kernel refuses a socket without a listener at once, but on a Mac that
+// has just started even that can take seconds.
+var (
+	staleDialLimit = 2 * time.Second
+	staleAskLimit  = 20 * time.Second
+	dialStale      = func(path string, limit time.Duration) (net.Conn, error) { return net.DialTimeout("unix", path, limit) }
+)
+
+// removeStaleSocket runs under the lock, so no other JuiceMount of this kind
+// listens. The question to the socket is only for a listener whose lock file was
+// lost. A socket whose lock file names an earlier boot has no listener.
 func (s *Server) removeStaleSocket() error {
 	st, err := s.root.Lstat(s.name)
 	if errors.Is(err, os.ErrNotExist) {
@@ -455,21 +468,64 @@ func (s *Server) removeStaleSocket() error {
 	if err := privateSocket(st); err != nil {
 		return err
 	}
-	// The lock is the cooperating-service exclusion, but do not replace an
-	// unrelated responsive same-user listener if its lockfile was lost.
-	probe, dialErr := net.DialTimeout("unix", s.path, 100*time.Millisecond)
-	if dialErr == nil {
-		_ = probe.Close()
-		return errors.New("service control socket is still responsive")
-	}
-	if !errors.Is(dialErr, syscall.ECONNREFUSED) {
-		return fmt.Errorf("service control socket occupancy unknown: %w", dialErr)
+	if !s.lockOfEarlierBoot() {
+		if gone, err := noListener(s.path); err != nil || gone {
+			return err
+		}
 	}
 	current, err := s.root.Lstat(s.name)
 	if err != nil || !os.SameFile(st, current) {
 		return errors.New("service control socket changed during stale check")
 	}
 	return s.root.Remove(s.name)
+}
+
+// noListener proves that nobody listens. A timeout proves nothing, so it asks
+// again. gone: the socket itself has gone.
+func noListener(path string) (gone bool, err error) {
+	for deadline := time.Now().Add(staleAskLimit); ; time.Sleep(50 * time.Millisecond) {
+		probe, err := dialStale(path, staleDialLimit)
+		switch {
+		case err == nil:
+			_ = probe.Close()
+			return false, errors.New("service control socket is still responsive")
+		case errors.Is(err, syscall.ECONNREFUSED):
+			return false, nil
+		case errors.Is(err, os.ErrNotExist):
+			return true, nil
+		case !timedOut(err), time.Now().After(deadline):
+			return false, fmt.Errorf("service control socket occupancy unknown: %w", err)
+		}
+	}
+}
+
+func timedOut(err error) bool {
+	var e net.Error
+	return errors.As(err, &e) && e.Timeout()
+}
+
+// bootID names this start of the computer, "" when unknown (a test seam). A clock
+// cannot tell: it can be wrong at the start and is set later.
+var bootID = currentBootID
+
+// The lock file names the boot of its last holder. Versions up to 0.5.2 leave it
+// empty, and do not mind the text.
+func (s *Server) lockOfEarlierBoot() bool {
+	b := make([]byte, 128)
+	n, err := s.lock.ReadAt(b, 0)
+	if err != nil && err != io.EOF {
+		return false
+	}
+	was, now := strings.TrimSpace(string(b[:n])), bootID()
+	return was != "" && now != "" && was != now
+}
+
+// noteBoot runs before the socket is made. Without the note the next start asks
+// the socket.
+func (s *Server) noteBoot() {
+	if err := s.lock.Truncate(0); err == nil {
+		_, _ = s.lock.WriteAt([]byte(bootID()+"\n"), 0)
+	}
 }
 
 // Serve admits independent handlers. A client disconnect after a complete

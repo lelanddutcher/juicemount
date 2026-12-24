@@ -130,9 +130,7 @@ public enum RemediationCategory {
                 return "An earlier JuiceMount session on this Mac has " +
                        "not ended yet. Nothing was changed."
             }
-            return "The NFS server couldn't initialize. The most " +
-                   "common cause is a configuration error: wrong " +
-                   "Redis URL, wrong bucket, or wrong credentials."
+            return StartFailure.cause(rawError)
         case .stopFailed:
             return "The teardown sequence hit an error. The mount " +
                    "may be in an inconsistent state — check " +
@@ -201,6 +199,7 @@ public enum RemediationCategory {
                        "Settings → General → Login Items & Extensions, " +
                        "toggle JuiceMount off and on, and click Start again."
             }
+            if let step = StartFailure.step(rawError) { return step }
             return "Open Preferences, verify the active profile's " +
                    "Redis URL and bucket URL. Test them from " +
                    "terminal with:\n" +

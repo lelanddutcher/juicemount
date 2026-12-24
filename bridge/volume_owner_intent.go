@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -263,6 +264,11 @@ func createOwnerIntentUnfenced(scope appisolation.Scope, cfg ServerConfig) (volu
 	return i, true, nil
 }
 
+// ownerStartWait is how long one Start waits for an owner that is starting. On a
+// Mac that has just started, each step can take seconds. ownerAnswerWait bounds
+// one question to it; an owner that has ended refuses at once.
+var ownerStartWait, ownerAnswerWait = time.Minute, 2 * time.Second
+
 func selectVolumeOwner(cfg ServerConfig) (volumeOwnerIntent, error) {
 	scope, _, err := selectedOwnerScope()
 	if err != nil {
@@ -350,9 +356,12 @@ func selectVolumeOwner(cfg ServerConfig) (volumeOwnerIntent, error) {
 			return volumeOwnerIntent{}, fmt.Errorf("selected child bootstrap uncertain; intent retained: %w", sendErr)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	// An owner that this service has started, now or at an earlier Start, is
+	// waited for as long as it lives. Nobody starts a second one.
+	starting := created || ownerChildLive(i)
+	deadline := time.Now().Add(ownerStartWait)
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), ownerAnswerWait)
 		resp, callErr := servicecontrol.Call(ctx, path, servicecontrol.Request{Version: servicecontrol.ProtocolVersion,
 			Build: version.Commit, Method: "inspect", Strings: []string{i.Instance, i.ConfigDigest}})
 		cancel()
@@ -365,7 +374,10 @@ func selectVolumeOwner(cfg ServerConfig) (volumeOwnerIntent, error) {
 			}
 			return volumeOwnerIntent{}, errors.New("selected owner socket returned another identity")
 		}
-		if !created || time.Now().After(deadline) {
+		if starting && time.Now().After(deadline) {
+			return volumeOwnerIntent{}, fmt.Errorf("the volume's background process has not answered for %s; it is still starting", ownerStartWait)
+		}
+		if !starting {
 			if holdReason != "" {
 				return volumeOwnerIntent{}, fmt.Errorf("selected owner unavailable; original intent retained, no replacement launch: %s", holdReason)
 			}
@@ -373,10 +385,32 @@ func selectVolumeOwner(cfg ServerConfig) (volumeOwnerIntent, error) {
 		}
 		select {
 		case <-servingOwnerSelection.childResult.done:
-			return volumeOwnerIntent{}, fmt.Errorf("original selected owner exited before ready: %v; intent retained", servingOwnerSelection.childResult.err)
+			return volumeOwnerIntent{}, fmt.Errorf("original selected owner exited before ready: %v; intent retained%s", servingOwnerSelection.childResult.err, ownerLastWords(scope))
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
+}
+
+// ownerLastWords is why an owner that has just ended says it did: the last line
+// of its log.
+func ownerLastWords(scope appisolation.Scope) string {
+	f, err := os.Open(filepath.Join(scope.Root, "volume-owner.log"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return ""
+	} else if st.Size() > 1024 {
+		_, _ = f.Seek(-1024, io.SeekEnd)
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, 1024))
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	const own = "juicemount-volume-owner: "
+	if last := lines[len(lines)-1]; strings.HasPrefix(last, own) {
+		return ": " + strings.TrimPrefix(last, own)
+	}
+	return ""
 }
 
 // inspectSelectedOwner is the replacement engine's read-only gate. It never
@@ -463,7 +497,7 @@ var errOwnerStillRunning = errors.New("the volume owner's lifetime lock is held:
 // ownerSocketAnswers reports whether the exact original answers its control
 // socket. Only a live owner past lifetime admission listens there.
 func ownerSocketAnswers(path string, i volumeOwnerIntent) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), ownerAnswerWait)
 	defer cancel()
 	resp, err := servicecontrol.Call(ctx, path, servicecontrol.Request{Version: servicecontrol.ProtocolVersion,
 		Build: version.Commit, Method: "inspect", Strings: []string{i.Instance, i.ConfigDigest}})

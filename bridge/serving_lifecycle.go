@@ -391,7 +391,15 @@ func startServingAutomatically(raw string, engine func() string) string {
 	if !automaticStartEligible() {
 		return automaticStartSuperseded
 	}
-	return settleThenStart(raw, engine)
+	status := settleThenStart(raw, engine)
+	if strings.HasPrefix(status, "error:") {
+		startFailed(status)
+		select {
+		case appStartFailed <- struct{}{}:
+		default:
+		}
+	}
+	return status
 }
 
 // settleThenStart is every fresh Start. The caller holds globalLifecycleMu.
@@ -446,8 +454,15 @@ func automaticStartEligible() bool {
 	return servingComesBack(r, readStopNote(scope, r.Revision).Reason)
 }
 
-// Closed when the service's start-up recovery has ended.
+// Closed when the service's start-up recovery has ended, or its first Start has
+// failed.
 var servingRecoveryDone atomic.Pointer[chan struct{}]
+
+func firstRecoveryOver() {
+	if done := servingRecoveryDone.Swap(nil); done != nil {
+		close(*done)
+	}
+}
 
 // resumesAtServiceStart: the service returns a stopped volume without the app
 // only in a new login session, or right after it settled an interrupted one.
@@ -461,16 +476,23 @@ func resumesAtServiceStart(r servingDesiredRecord) bool {
 	return n.Reason == stopByFault || n.Reason == stopByQuit && n.Session != "" && now != "" && n.Session != now
 }
 
-func resumeStoppedServing(ctx context.Context, revision uint64) {
+// resumeStoppedServing returns recoveryStartFailed when the Start failed.
+func resumeStoppedServing(ctx context.Context, revision uint64) string {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
 	r, err := readServingDesired()
 	if ctx.Err() != nil || err != nil || r.Revision != revision || r.Desired != "stopped" {
-		return
+		return ""
 	}
+	return startRecordedServing(r)
+}
+
+// startRecordedServing is the Start behind the button, with the recorded
+// settings, for nobody. The caller holds globalLifecycleMu.
+func startRecordedServing(r servingDesiredRecord) string {
 	data, err := json.Marshal(hydrateServingConfig(r.Config))
 	if err != nil {
-		return
+		return startFailed(err.Error())
 	}
 	setRecoveryStatus("resuming")
 	servingResuming = true
@@ -481,11 +503,11 @@ func resumeStoppedServing(ctx context.Context, revision uint64) {
 		return takeCString(nfsServerStartSerialized(input, nil))
 	})
 	if strings.HasPrefix(status, "error:") {
-		jmlog.Error("the volume did not come back at service start", "error", status)
-		setRecoveryStatus("held-resume-start")
-		return
+		return startFailed(status)
 	}
 	setRecoveryStatus("resumed")
+	clearSettleReason()
+	return ""
 }
 
 // settlePendingAdmission handles "running, mount admission pending": the
