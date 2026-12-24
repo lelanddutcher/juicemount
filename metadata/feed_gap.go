@@ -745,6 +745,9 @@ const (
 	// lateFolderDelay is past the 60 s for which the local juicefs mount may
 	// still list a name that is gone (health/fuse.go metaCacheTTLs).
 	lateFolderDelay = 65 * time.Second
+	// lateFolderNoAnswer: the mount did not answer in time. That says nothing
+	// about the name, so it is asked again soon.
+	lateFolderNoAnswer = 10 * time.Second
 	// lateFolderTries bounds the reads of a folder whose deletion the mount
 	// contradicts; the backstop SCAN has the last word. The last try waits
 	// lateFolderRounds delays (about 11 minutes): a link that is full for a
@@ -801,7 +804,9 @@ func (rc *RedisClient) readFolderAfterOutage(inode uint64) {
 
 // readFolderLater has a folder read again whose deletion the local mount
 // contradicts: after lateFolderDelay, or later for the last try.
-func (rc *RedisClient) readFolderLater(inode uint64) {
+func (rc *RedisClient) readFolderLater(inode uint64) { rc.tryFolderAgain(inode, lateFolderDelay) }
+
+func (rc *RedisClient) tryFolderAgain(inode uint64, delay time.Duration) {
 	if inode == 0 {
 		return
 	}
@@ -824,9 +829,8 @@ func (rc *RedisClient) readFolderLater(inode uint64) {
 		l.tries = make(map[uint64]lateTries)
 	}
 	l.tries[inode] = t
-	delay := lateFolderDelay
 	if t.n == lateFolderTries {
-		delay *= lateFolderRounds
+		delay = lateFolderRounds * lateFolderDelay
 	}
 	rc.readAtLocked(inode, now.Add(delay))
 }

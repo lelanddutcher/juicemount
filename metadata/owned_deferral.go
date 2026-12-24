@@ -32,7 +32,8 @@ type ownedDeferralQueue struct {
 	armed bool
 	races map[uint64]int // consecutive publication-race requeues per folder
 
-	// turn: a folder read that lost a race runs alone. Every publication
+	// turn: a folder read that lost a race runs alone, and on a far link every
+	// folder read does. Every publication
 	// outdates every read that is under way, whatever folder it is of. On a
 	// far link a read takes two round trips, and a teammate who saves a few
 	// files a second publishes more often than that, so the read lost each
@@ -42,13 +43,15 @@ type ownedDeferralQueue struct {
 
 // takeTurn is held by a background read from its first look at the server until
 // it has published. Reads run side by side, but one that lost has the turn
-// alone. SCANs do not take part.
+// alone, and on a far link the read of a folder has it from the start: there it
+// would nearly always lose first. dirInode is 0 for a refresh of files. SCANs
+// do not take part.
 func (rc *RedisClient) takeTurn(dirInode uint64) (release func()) {
 	q := &rc.ownedDeferrals
 	q.mu.Lock()
 	lost := q.races[dirInode] > 0
 	q.mu.Unlock()
-	if lost {
+	if lost || dirInode != 0 && onFarLink() {
 		q.turn.Lock()
 		return q.turn.Unlock
 	}

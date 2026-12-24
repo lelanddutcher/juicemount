@@ -1873,7 +1873,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 				asked.Add(1)
 				go func() {
 					defer asked.Done()
-					absent[i], answered[i] = lstatNotExistWithTimeout(rc.fusePathFor(p), time.Second)
+					absent[i], answered[i] = lstatNotExistWithTimeout(rc.fusePathFor(p), lstatLimit())
 				}()
 			}
 			asked.Wait()
@@ -1890,9 +1890,12 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 			// The local mount may only remember the name. Ask once more. What
 			// went while the server was away is forgotten when the minute after
 			// the outage is over.
-			if outage {
+			switch {
+			case outage:
 				rc.readFolderAfterOutage(rc.folderInode(parentPath))
-			} else {
+			case lstatTimeouts > 0:
+				rc.tryFolderAgain(rc.folderInode(parentPath), lateFolderNoAnswer)
+			default:
 				rc.readFolderLater(rc.folderInode(parentPath))
 			}
 		} else if !outage {
@@ -1997,6 +2000,15 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 // lstatsAtOnce is how many names scopedPrune asks the local mount about at the
 // same time: half of what lstatGate lets through.
 const lstatsAtOnce = 4
+
+// lstatLimit is how long the local mount may take for a name. On a far link one
+// answer takes about five round trips.
+func lstatLimit() time.Duration {
+	if onFarLink() {
+		return 3 * time.Second
+	}
+	return time.Second
+}
 
 // provenGone keeps the candidates whose deletion or move the server proves. No
 // answer proves nothing.

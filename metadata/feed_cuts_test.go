@@ -621,6 +621,43 @@ func TestMountIsAskedAFewNamesAtOnce(t *testing.T) {
 	}
 }
 
+// No answer in time is not "the name is still there": it is asked again soon,
+// and a far mount has more time for it.
+func TestMountThatIsLateIsAskedAgainSoon(t *testing.T) {
+	for _, far := range []bool{false, true} {
+		t.Run(fmt.Sprintf("far=%v", far), func(t *testing.T) {
+			l := newFeedLab(t)
+			l.start()
+			if far {
+				driveNetprofileHighLatency(t)
+			}
+			l.rc.SetPathConfig("/Volumes/x", t.TempDir())
+			var slow atomic.Bool
+			slow.Store(true)
+			defer setLstatFn(setLstatFn(func(string) (os.FileInfo, error) {
+				if slow.Load() {
+					time.Sleep(1300 * time.Millisecond)
+				}
+				return nil, os.ErrNotExist
+			}))
+			clock := newLateClock(l.rc)
+			l.tree.del(10, "a.mov")
+			if err := l.rc.reconcileDir(10); err != nil {
+				t.Fatal(err)
+			}
+			if gone := l.rc.store.LookupByPath("media/a.mov") == nil; gone != far {
+				t.Fatalf("gone after an answer of 1.3 s: %v", gone)
+			}
+			if far {
+				return
+			}
+			slow.Store(false)
+			clock.pass(lateFolderNoAnswer)
+			l.wait("the deleted file is gone", func() bool { return l.rc.store.LookupByPath("media/a.mov") == nil })
+		})
+	}
+}
+
 // ---- a SCAN and macOS ----
 
 // macOS lists a folder again only when its date moves. A SCAN that writes or
@@ -686,6 +723,11 @@ func TestFarPaceFollowsTheSizeOfTheVolume(t *testing.T) {
 // Somebody publishes rows more often than a folder can be read. The read loses
 // once and then has its turn: the feed stays trusted and no SCAN is needed.
 func TestFolderReadThatLostHasItsTurn(t *testing.T) {
+	t.Run("near", func(t *testing.T) { testFolderTurn(t, false) })
+	t.Run("far, it never loses", func(t *testing.T) { testFolderTurn(t, true) })
+}
+
+func testFolderTurn(t *testing.T, far bool) {
 	l := newFeedLab(t)
 	l.tree.put(1, "other", feedChild{inode: 20, dir: true})
 	l.start()
@@ -712,6 +754,10 @@ func TestFolderReadThatLostHasItsTurn(t *testing.T) {
 		}
 	}()
 	defer func() { close(stop); wg.Wait() }()
+	if far {
+		driveNetprofileHighLatency(t)
+		time.Sleep(300 * time.Millisecond) // the reads that began before
+	}
 	scans := l.scans.Load()
 	l.rc.lifecycleMu.Lock()
 	debt := l.rc.debtGeneration
@@ -722,8 +768,8 @@ func TestFolderReadThatLostHasItsTurn(t *testing.T) {
 		l.srv.event("d10")
 		l.sees("media/new.mov", int64(7+i))
 	}
-	if publicationRaceRequeues.Load() == lost {
-		t.Error("no read lost: this tests nothing")
+	if n := publicationRaceRequeues.Load() - lost; (n == 0) != far {
+		t.Errorf("far %v: %d reads lost", far, n)
 	}
 	l.rc.lifecycleMu.Lock()
 	defer l.rc.lifecycleMu.Unlock()
