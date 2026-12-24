@@ -529,18 +529,21 @@ func (c *Controller) createOperation(ctx context.Context, mount func(mountbroker
 	return done
 }
 
-// SettleFailedStart ends a Start that failed before it produced a mount, so a
-// later Start is not refused by this controller or its journal row. It never
-// detaches anything: while a mount row or a descriptor custodian exists, the
-// operation stays retained for Stop. Stop holds every other proof.
+// SettleFailedStart ends a Start that failed before it produced a mount, or one
+// whose mount somebody else has ended since (an eject in Finder, a mount that
+// macOS dropped). A later Start is then not refused by this controller or its
+// journal row. It never detaches anything: while a mount row exists, or a
+// custodian whose mount was never seen, the operation stays retained for Stop.
+// Stop holds every other proof.
 func (c *Controller) SettleFailedStart(ctx context.Context, timeout time.Duration) error {
 	if c == nil {
 		return errors.New("missing NFS controller")
 	}
 	c.mu.Lock()
 	started, r, s := c.started, c.record, c.session
+	seen := c.finalized != nil && c.finalized.Mount != nil
 	c.mu.Unlock()
-	if !started || s != nil {
+	if !started || s != nil && !seen {
 		return errors.New("NFS operation not started or already in custody; Stop owns it")
 	}
 	if r != nil {
@@ -597,7 +600,7 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 	r, done, s, cmd, probe := c.record, c.commandDone, c.session, c.command, c.capability
 	finalized := c.finalized
 	c.mu.Unlock()
-	if s != nil && !mayDetach {
+	if s != nil && !mayDetach && (finalized == nil || finalized.Mount == nil) {
 		return errLateNFSMount
 	}
 	if s != nil && s.ArmPending() {
@@ -671,6 +674,7 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 		return errLateNFSMount
 	}
 	proof := c.helperProof()
+	gone := false // our mount was seen, and somebody else has ended it
 	if row != nil && proof != nil {
 		// The helper retired our fsid; whatever is at the path now is not
 		// ours to detach.
@@ -720,7 +724,12 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 			c.mu.Unlock()
 		}
 	} else if s != nil && !s.Detached() && proof == nil {
-		if err := s.ReconcileDetach(time.Until(deadline)); err != nil {
+		if finalized != nil && !s.DetachPending() {
+			if err := c.mountEndedByOthers(ctx, *finalized); err != nil {
+				return err
+			}
+			gone = true
+		} else if err := s.ReconcileDetach(time.Until(deadline)); err != nil {
 			return fmt.Errorf("NFS mount absent but custodian detach unconfirmed: %w", err)
 		}
 	}
@@ -740,7 +749,7 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 		}
 	}
 	if s != nil {
-		if !s.Detached() && proof == nil {
+		if !s.Detached() && proof == nil && !gone {
 			return errors.New("NFS custodian not detached")
 		}
 		absent, err := c.observe(ctx)
@@ -757,7 +766,7 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 		if still != nil {
 			return errors.New("NFS mount still present after descriptor detach")
 		}
-		if proof != nil && !s.Detached() {
+		if !s.Detached() {
 			if err := c.abandonKeeper(s, time.Until(deadline)); err != nil {
 				return err
 			}
@@ -773,7 +782,7 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 		default:
 			return errors.New("original mount child not joined")
 		}
-		if s != nil && !s.Settled() && !(proof != nil && keeperJoined(s)) {
+		if s != nil && !s.Settled() && !((proof != nil || gone) && keeperJoined(s)) {
 			return errors.New("NFS descriptor helper not joined")
 		}
 		if row == nil && s == nil {
@@ -809,6 +818,36 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 	c.retired = true
 	c.mu.Unlock()
 	c.finishHelperReceipt(2 * time.Second)
+	return nil
+}
+
+// goneMountPause lies between two of the lists that prove a mount gone.
+var goneMountPause = time.Second
+
+// mountEndedByOthers proves that the mount of a finished mount command is gone,
+// although nothing here unmounted it. The custodian's descriptor cannot report
+// that. The mount was seen, and its command has ended, so it cannot appear
+// later. The caller has one complete list of mounts without it; this is a second
+// one, some time later, and Retire takes a third.
+func (c *Controller) mountEndedByOthers(ctx context.Context, r mountbroker.Record) error {
+	if r.Mount == nil || r.Mount.FSID == [2]int32{} {
+		return errors.New("only an NFS mount that was seen can be known to be gone")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(goneMountPause):
+	}
+	list, err := c.observe(ctx)
+	if err != nil {
+		return err
+	}
+	if list.BootID != r.BootID {
+		return errors.New("NFS boot changed before retirement")
+	}
+	if row, err := matchingRow(list, c.spec, r.Mount.FSID); err != nil || row != nil {
+		return errors.Join(errors.New("the NFS mount is still there or cannot be checked"), err)
+	}
 	return nil
 }
 
@@ -1168,7 +1207,8 @@ func (c *Controller) finishHelperReceipt(wait time.Duration) {
 	lease.Close()
 }
 
-// abandonKeeper ends the custodian after the helper retired its mount. Its
+// abandonKeeper ends the custodian after the helper, or somebody outside
+// JuiceMount, ended its mount. Its
 // descriptor now refers to a detached mount, so it can never report a
 // descriptor detach and would hold forever. It is our unreaped child (its
 // exec handle is retained), so SIGKILL reaches exactly that process; it is

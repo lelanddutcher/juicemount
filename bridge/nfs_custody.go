@@ -97,6 +97,7 @@ func startOwnedNFSMount(addr, export, path string, interactive bool) error {
 		releaseFailedNFSStart(controller, revision)
 		return err
 	}
+	clearVolumeEjected()
 	return markServingNFSBound(revision, controller.Record())
 }
 

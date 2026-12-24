@@ -38,6 +38,11 @@
   app now keeps one hidden, empty file in the mount folder and closes the folder
   to writing while the volume is away. A program that goes on writing then gets
   an error and does not fill the Mac's own disk.
+- **A volume that you eject in Finder stays away** until you click Mount Now, open
+  the app again or log in. Before, JuiceMount tried to bring it back, and after
+  an eject Mount Now and Quit were refused. The volume still comes back by
+  itself after a crash, when it had stopped answering, and when macOS dropped it
+  during sleep.
 - Files that Finder copied into that folder while the volume was away (it asks
   for a password first) move to `~/JuiceMount files kept from <volume>/` before
   the next mount, and the app says so once. If a file cannot be moved, the app

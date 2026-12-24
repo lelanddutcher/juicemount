@@ -299,7 +299,7 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		return result
 	}
 	shapes := map[string][2]int{
-		"ready": {}, "auto-start-eligible": {}, "recovery-status": {}, "start": {1, 0}, "start-automatic": {1, 0}, "link-test": {1, 0}, "stop": {}, "stop-mount": {},
+		"ready": {}, "app-launched": {}, "auto-start-eligible": {}, "recovery-status": {}, "start": {1, 0}, "start-automatic": {1, 0}, "link-test": {1, 0}, "stop": {}, "stop-mount": {},
 		"shutdown": {}, "shutdown-forced": {}, "quit": {0, 1}, "is-running": {}, "stats": {}, "metrics": {},
 		"sync": {}, "search": {2, 1}, "pin": {1, 0}, "unpin": {1, 0}, "cache-status": {},
 		"set-offline": {0, 1}, "is-offline": {}, "network-cost": {0, 2}, "log": {1, 0},
@@ -344,6 +344,8 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		result.Int = int(NFSServerServiceReady())
 	case "auto-start-eligible":
 		result.Int = int(NFSServerAutoStartEligible())
+	case "app-launched":
+		NFSServerAppLaunched()
 	case "recovery-status":
 		result.Text = recoveryStatus()
 	case "start":

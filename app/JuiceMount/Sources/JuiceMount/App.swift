@@ -116,6 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.startOnFirstLaunchIfEligible()
                 }
             }
+        } else {
+            Task.detached { NFSBridge.appLaunched() }
         }
     }
 

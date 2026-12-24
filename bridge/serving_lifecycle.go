@@ -334,6 +334,7 @@ func startServingAutomatically(raw string, engine func() string) string {
 	server := globalServer
 	globalMu.Unlock()
 	if server != nil {
+		bringBackEjected()
 		if servingRunsConfig(raw) {
 			return server.Addr() // recovery already brought this volume back
 		}

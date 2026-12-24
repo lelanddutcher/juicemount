@@ -243,6 +243,15 @@ func (f *nfsMountFlights) end() {
 	f.mu.Unlock()
 }
 
+func (f *nfsMountFlights) busy() bool {
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.active > 0
+}
+
 func (f *nfsMountFlights) retire(deadline time.Duration) bool {
 	if f == nil {
 		return true
@@ -2771,6 +2780,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// their own goroutine AFTER the boot wiring, taking globalMu only for
 	// the globalMountPath publish; the prompt itself is bounded (180s) in
 	// mountNFSWithPrompt. Boot never waits on a human again.
+	settleEjectionAtStart(servingStartUnattended(recovery))
 	bootMounted := recordExistingBootNFSMount(cfg.MountPoint, inspectConfiguredNFSMount)
 	if cfg.MountPoint != "" && !bootNFSMountAllowed(cfg.FUSEPath, bootFUSEReady, startedOffline) {
 		// Never publish an ONLINE loopback NFS volume over an unverified/partial
@@ -2830,7 +2840,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 				if flights.isRetired() {
 					return
 				}
-				if err := mountAtStart(unattended, mountAddr, mountExportPath, mountPoint); err != nil {
+				if err := mountAtStart(unattended, mountAddr, mountExportPath, mountPoint); errors.Is(err, errVolumeEjected) {
+					return
+				} else if err != nil {
 					jmlog.Error("nfs mount incomplete; original operation retained", "mount_point", mountPoint, "error", err)
 					return
 				}
@@ -2967,6 +2979,8 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		// is up, the monitor uses the same controller path as boot. Shares
 		// /mount-now's single-flight CAS; retained custody refuses a new birth.
 		globalMonitor.SetNFSServerAddr(srv.Addr())
+		globalMonitor.SetNFSEjection(volumeEjection{flights})
+		srv.Handler().SetOnUnmounted(globalMonitor.NoteNFSGoodbye)
 		globalMonitor.EnableNFSAbsentRemount(func() error {
 			if !mountNowInFlight.CompareAndSwap(false, true) {
 				return fmt.Errorf("mount already in flight")
@@ -3449,6 +3463,7 @@ func recordAndConfirmNFSMount(mountPoint string) {
 	globalMu.Unlock()
 	generation := globalNFSWriteGeneration.Load()
 	if mon != nil {
+		mon.NoteNFSMounted()
 		confirmNFSMountReady(mon, mountPoint, generation)
 		return
 	}
@@ -3462,6 +3477,7 @@ func recordAndConfirmNFSMount(mountPoint string) {
 			candidate := globalMonitor
 			globalMu.Unlock()
 			if candidate != nil {
+				candidate.NoteNFSMounted()
 				confirmNFSMountReady(candidate, mountPoint, generation)
 				return
 			}

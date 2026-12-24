@@ -275,6 +275,7 @@ func (m *simMac) engine(raw string, recovery *servingDesiredRecord) string {
 	globalMountFlights, globalWantMountPoint = newNFSMountFlights(), cfg.MountPoint
 	globalMu.Unlock()
 	flights := globalMountFlights
+	settleEjectionAtStart(servingStartUnattended(recovery))
 	if flights.begin() { // like the real Start, a failed mount does not fail it
 		_ = mountAtStart(servingStartUnattended(recovery), srv.Addr(), srv.ExportPath(), cfg.MountPoint)
 		flights.end()
@@ -394,12 +395,18 @@ func (m *simMac) mounted() bool { return len(m.mounts) == 1 && m.mounts[0].Path 
 
 // launch is the app's own launch sequence (App.swift).
 func (m *simMac) launch() string {
-	if m.call("is-running").Int != 0 || m.call("auto-start-eligible").Int != 1 {
+	if m.call("is-running").Int != 0 {
+		m.call("app-launched")
+		m.settled()
+		return "left alone"
+	}
+	if m.call("auto-start-eligible").Int != 1 {
 		return "left alone"
 	}
 	if r := m.call("start-automatic"); strings.HasPrefix(r.Text, "error:") {
 		return r.Text
 	}
+	m.settled()
 	return "started"
 }
 
@@ -421,6 +428,7 @@ func (m *simMac) start() string {
 func (m *simMac) newProcess() {
 	servingAppOpen.Store(false)
 	mountWaitsForApp.Store(false)
+	volumeEjected.Store(false)
 }
 
 // settled waits for a mount that the app's arrival started.
@@ -502,6 +510,25 @@ var lifecycleEvents = []lifecycleEvent{
 	{"update", func(m *simMac) { m.quit(); m.dropEngine(); version.Commit += "-next"; m.serviceStart() }, true, false},
 	{"update after a restart", func(m *simMac) { m.quit(); m.reboot(); version.Commit += "-next"; m.serviceStart() }, true, false},
 	{"power loss, then update", func(m *simMac) { m.reboot(); version.Commit += "-next"; m.serviceStart() }, true, false},
+	{"eject", func(m *simMac) { m.eject() }, true, false},
+	{"eject, crash", func(m *simMac) {
+		m.eject()
+		m.dropEngine()
+		m.serviceStart()
+		m.awayAfterEject()
+	}, true, false},
+	{"eject, crash with the owner, twice", func(m *simMac) {
+		m.eject()
+		for range 2 {
+			m.dropEngine()
+			m.killOwner()
+			m.serviceStart()
+			m.awayAfterEject()
+		}
+	}, true, false},
+	{"eject, logout", func(m *simMac) { m.eject(); m.quit(); m.dropEngine(); m.login++; m.serviceStart(); m.backAtLogin() }, true, false},
+	{"eject, power loss", func(m *simMac) { m.eject(); m.reboot(); m.serviceStart(); m.backAtLogin() }, true, false},
+	{"eject, Mount Now, crash", func(m *simMac) { m.eject(); m.start(); m.dropEngine(); m.serviceStart(); m.backAtLogin() }, true, false},
 	{"user stop", func(m *simMac) { m.stop() }, false, false},
 	{"user stop, quit, restart, update", func(m *simMac) {
 		m.stop()
@@ -538,6 +565,33 @@ func (m *simMac) stop() {
 	}
 	if m.marked {
 		m.t.Fatal("Stop left the marker, which JuiceMount 0.5.2 refuses")
+	}
+}
+
+// eject is Finder's eject: the mount goes, and the health monitor tells the
+// bridge (health/eject.go).
+func (m *simMac) eject() {
+	m.t.Helper()
+	m.unmount()
+	e := volumeEjection{globalMountFlights}
+	if !e.Held() || e.Ejected() {
+		m.t.Fatalf("before the eject: held=%v ejected=%v", e.Held(), e.Ejected())
+	}
+	e.Eject("test")
+	m.awayAfterEject()
+}
+
+func (m *simMac) awayAfterEject() {
+	m.t.Helper()
+	if m.mounted() || !volumeEjected.Load() || m.call("is-running").Int == 0 {
+		m.t.Fatalf("the ejected volume: mounted=%v ejected=%v running=%d (%s)", m.mounted(), volumeEjected.Load(), m.call("is-running").Int, recoveryStatus())
+	}
+}
+
+func (m *simMac) backAtLogin() {
+	m.t.Helper()
+	if !m.mounted() || volumeEjected.Load() {
+		m.t.Fatalf("the volume did not come back: ejected=%v (%s)", volumeEjected.Load(), recoveryStatus())
 	}
 }
 

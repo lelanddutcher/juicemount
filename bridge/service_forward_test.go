@@ -51,6 +51,7 @@ func TestServingClientForwardsEveryExportWithoutOwningEngine(t *testing.T) {
 	ops := []operation{
 		{"NFSServerLinkTest", "link-test", []string{"{"}, nil}, {"NFSServerStart", "start", []string{"{"}, nil},
 		{"NFSServerStartAutomatic", "start-automatic", []string{"{"}, nil}, {"NFSServerAutoStartEligible", "auto-start-eligible", nil, nil},
+		{"NFSServerAppLaunched", "app-launched", nil, nil},
 		{"NFSServerStop", "stop", nil, nil}, {"NFSServerStopMount", "stop-mount", nil, nil},
 		{"NFSServerShutdown", "shutdown", nil, nil}, {"NFSServerShutdownForced", "shutdown-forced", nil, nil},
 		{"NFSServerIsRunning", "is-running", nil, nil}, {"NFSServerStats", "stats", nil, nil},
