@@ -16,6 +16,11 @@
   before. Measured on Linux; the time through macFUSE on a real Mac is still
   to be measured. `JM_ASK_AHEAD=0` gives the old way through macFUSE.
   Bundled JuiceFS patch 0046, `-jm32`.
+- Still slow on such a link: a rename while the same Mac uploads several
+  saves into the same folder. Changes in one folder go to the server one at a
+  time, so the rename waits behind the upload steps and can take 7 s. In the
+  lab this was 7 of 100 renames with macFUSE and 4 of 100 without it; before,
+  47 and 100 of 100.
 - After one question that failed on a bad link, JuiceFS asked the server twice
   for every file name until the next start. It now goes back to one question.
 - JuiceFS no longer asks the server for every folder above a file before a
