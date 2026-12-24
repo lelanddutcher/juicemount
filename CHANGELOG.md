@@ -49,6 +49,8 @@
   Applications first. If the service still does not start, the window says what
   helps (switch JuiceMount off and on in Login Items, or restart the Mac) and
   opens that page.
+- `scripts/uninstall.sh` also ends the background service. It now sees a volume
+  that is still mounted; it looked for an older name.
 - While macOS checks a new app, the menu says so. Before, the app waited without
   a word.
 - After an error, Start works at once, and the menu names the button that helps.
