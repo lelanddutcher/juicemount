@@ -159,7 +159,7 @@ var teammates = func() []teammate {
 			return ""
 		}}
 	}
-	keepsDate := teammate{"changes x and sets the date back", func(t *testing.T, _ string, open map[string]*os.File) string {
+	keepsDate := teammate{"changes x and sets the date back", func(t *testing.T, dir string, open map[string]*os.File) string {
 		f := open["x"]
 		was, err := f.Stat()
 		if err != nil {
@@ -168,7 +168,14 @@ var teammates = func() []teammate {
 		}
 		time.Sleep(10 * time.Millisecond) // the clock of file times has steps
 		_, err = f.WriteAt(sameLength, 0)
-		if err := errors.Join(err, os.Chtimes(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), was.ModTime(), was.ModTime())); err != nil {
+		names, _ := os.ReadDir(dir)
+		for _, e := range names { // a file that is gone has no name to set a date by
+			p := filepath.Join(dir, e.Name())
+			if now, there := os.Stat(p); there == nil && os.SameFile(was, now) {
+				err = errors.Join(err, os.Chtimes(p, was.ModTime(), was.ModTime()))
+			}
+		}
+		if err != nil {
 			t.Error(err)
 		}
 		return "same length"
