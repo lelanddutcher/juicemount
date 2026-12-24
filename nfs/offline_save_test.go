@@ -68,6 +68,9 @@ func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, 
 
 func (c *cutClient) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
 	if c.dead(false) {
+		if ctx.Err() != nil {
+			return wire.Attr{}, ctx.Err()
+		}
 		return wire.Attr{}, syscall.EIO
 	}
 	return c.pubDoorClient.Lookup(ctx, parent, name)

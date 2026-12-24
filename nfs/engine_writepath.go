@@ -102,10 +102,15 @@ func foregroundErr(err error) error {
 // the helper said that its call is over, or the change was never sent.
 var errCallEnded = fmt.Errorf("%w: the call has ended", errFUSETimeout)
 
-// notSent is foregroundErr of a look before the change.
+// errNotSent is an errCallEnded of a look before the change: nothing was sent at all.
+// The names need no hold, and the client can try again at once.
+var errNotSent = fmt.Errorf("%w before the change", errCallEnded)
+
+// notSent is foregroundErr of a look before the change. A look that says nothing about
+// the name (EIO: the server did not answer the helper) is one that ran out of time.
 func notSent(err error) error {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return errCallEnded
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errFUSETimeout) || errors.Is(err, syscall.EIO) {
+		return errNotSent
 	}
 	return err
 }
@@ -213,11 +218,11 @@ func (e *renameEnds) look() (os.FileInfo, error) {
 	}
 	folders := make(chan error, 1)
 	go func() { folders <- e.resolve() }()
-	fi, err := e.h.lstatErr(e.from)
+	fi, err := e.h.metaStatBounded(e.me, e.from, false, mutationOpTimeout())
 	if ferr := <-folders; err == nil {
 		err = ferr
 	}
-	return fi, err
+	return fi, notSent(err)
 }
 
 func (e *renameEnds) rename(flags uint32) error {

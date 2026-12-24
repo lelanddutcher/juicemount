@@ -11,6 +11,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -440,4 +441,49 @@ func TestNamesThatWaitAreOnDisk(t *testing.T) {
 	}
 	a.online()
 	a.treeIs(map[string][]byte{})
+}
+
+// The link dies, and the app does not know it yet. A rename looks at its file first, and
+// gets no answer. Nothing was sent, so the names are not held: as soon as the app knows
+// that it is offline, the rename goes on here.
+func TestLinkDiesDuringTheLookBeforeARename(t *testing.T) {
+	t.Run("at the folder", func(t *testing.T) { linkDiesDuringTheLook(t, false) })
+	t.Run("at the file", func(t *testing.T) { linkDiesDuringTheLook(t, true) })
+}
+
+func linkDiesDuringTheLook(t *testing.T, known bool) {
+	a := startOfflineDirectApp(t)
+	a.onServer("/x", moveOld)
+	a.onServer("/y", moveBackup)
+	h := a.srv.Handler()
+	if known { // with Redis the app says which file it replaces, and looks at both first
+		rc, err := metadata.NewRedisClientDeferred("redis://127.0.0.1:1/1", h.store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(rc.Stop)
+		h.SetRedisClient(rc)
+		t.Cleanup(func() { h.SetRedisClient(nil) })
+	}
+	a.link(false)
+	done := make(chan uint32, 1)
+	go func() { done <- a.c.renameStatus("/x", "/y") }()
+	time.Sleep(3 * time.Second)
+	pin.SetOffline(true)
+	select {
+	case st := <-done:
+		if st != stOK {
+			t.Errorf("the rename answers %d", st)
+		}
+	case <-time.After(15 * time.Second):
+		t.Error("the rename waits still")
+	}
+	for _, name := range []string{"x", "y"} {
+		if err := h.namespace.servingError(name); err != nil {
+			t.Errorf("%s is held: %v", name, err)
+		}
+	}
+	h.SetRedisClient(nil)
+	a.online()
+	a.endsAs(map[string][]byte{"y": moveOld})
 }

@@ -5928,6 +5928,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			here, skipFUSERename, err = true, true, nil
 			alone = &serverChange{}
 		}
+		if errors.Is(err, errNotSent) && migrated == 0 && !op.mutated {
+			return err // nothing has changed, here or there; the client comes back
+		}
 		if err != nil && !(migrated > 0 && os.IsNotExist(err)) {
 			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0, &source)
 			if !landed && migrated == 0 && hiddenRenameFailed(newpath, err) {

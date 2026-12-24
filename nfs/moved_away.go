@@ -88,9 +88,13 @@ func (h *JuiceMountHandler) movedForASave(name string) (movedFile, bool) {
 // removeKnown deletes the server's file at name, or keeps it as a conflict copy when
 // it is a teammate's version that a program moved away without having seen it. save
 // is what waited at name.
-func (h *JuiceMountHandler) removeKnown(name string, save localSave) error {
+func (h *JuiceMountHandler) removeKnown(name string, save localSave) (err error) {
 	f, moved := h.movedForASave(name)
-	defer h.moves.forget(name)
+	defer func() {
+		if !errors.Is(err, errFUSETimeout) { // else the next try has to know it too
+			h.moves.forget(name)
+		}
+	}()
 	if !moved {
 		return h.fsRemove(name)
 	}
@@ -101,7 +105,7 @@ func (h *JuiceMountHandler) removeKnown(name string, save localSave) error {
 	case errors.Is(err, os.ErrNotExist):
 		return h.fsRemove(name)
 	case err != nil:
-		return errFUSETimeout
+		return errNotSent
 	}
 	if now.Mode&unix.S_IFMT != unix.S_IFREG || now.Size == 0 || h.isMoved(f, name, save, &now) {
 		return h.fsRemove(name)
@@ -110,14 +114,14 @@ func (h *JuiceMountHandler) removeKnown(name string, save localSave) error {
 		copied := conflictName(f.was, "teammate", n)
 		free, err := d.nameIsFree(rt, copied)
 		if err != nil {
-			return errFUSETimeout
+			return errNotSent
 		}
 		if !free {
 			continue
 		}
 		op := h.namespace.begin([]string{copied})
 		if op == nil {
-			return errFUSETimeout
+			return errNotSent
 		}
 		err = h.fsRenameNew(name, copied)
 		op.finish(nil)
@@ -133,7 +137,7 @@ func (h *JuiceMountHandler) removeKnown(name string, save localSave) error {
 		}
 		return err
 	}
-	return errFUSETimeout
+	return errNotSent
 }
 
 // noteKeptVersion lists that a teammate's version of name is a conflict copy now.
