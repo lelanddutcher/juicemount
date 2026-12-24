@@ -9,6 +9,8 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -169,19 +171,19 @@ func (d *Drainer) closeFolder(rt drainRoute, name string, w metadata.FolderRight
 		return
 	}
 	row := store.LookupByPath(name)
-	fi, err := d.nsLstat(rt, name)
+	inode, now, change, err := d.folderOnVolume(rt, name)
 	switch {
-	case errors.Is(err, os.ErrNotExist) && row == nil, err == nil && (!fi.IsDir() || !d.folderIs(name, fi, w.Inode)):
+	case errors.Is(err, os.ErrNotExist) && row == nil, err == nil && (!now.IsDir() || inode != w.Inode && !syntheticInode(w.Inode)):
 		d.endFolderRights(w) // it was deleted, or the name has another folder now
 		return
-	case err == nil && fi.Mode().Perm() != w.Open:
+	case err == nil && now.Perm() != w.Open:
 		jmlog.Info("a teammate changed the rights of a folder while its uploads ran; they stay", "path", name,
-			"rights", fi.Mode().Perm().String(), "ours", w.Mode.String())
-		d.showFolderRights(name, w, fi.Mode().Perm())
+			"rights", now.Perm().String(), "ours", w.Mode.String())
+		d.showFolderRights(name, w, now.Perm())
 		return
 	case err == nil:
 		store.NoteOwnAttrChange(name)
-		err = d.nsChmodNoFollow(rt, name, uint16(w.Mode))
+		err = change(w.Mode)
 	}
 	if err == nil {
 		d.showFolderRights(name, w, w.Mode)
@@ -216,8 +218,26 @@ func (d *Drainer) endFolderRights(w metadata.FolderRights) {
 	d.wakeNonBlocking() // the folder above may be next
 }
 
-// folderIs reports whether the folder that was looked at has the number inode. One
-// that this Mac made while offline has a number of its own until the list is read.
-func (d *Drainer) folderIs(name string, fi os.FileInfo, inode uint64) bool {
-	return syntheticInode(inode) || testOpenedInode(filepath.Join(d.fuseRoot, name), fi) == inode
+// folderOnVolume looks at what has the name on the volume. change gives it new
+// rights: over the engine by its number, so that each part of the path is asked for
+// once. Nobody waits for this, so it has the long limit: far away, each part of the
+// path is a round trip, and the limit for a client's call was over before the end.
+func (d *Drainer) folderOnVolume(rt drainRoute, name string) (inode uint64, mode os.FileMode, change func(os.FileMode) error, err error) {
+	if !rt.active() {
+		full := filepath.Join(d.fuseRoot, name)
+		fi, err := os.Lstat(full)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		return testOpenedInode(full, fi), fi.Mode(), func(mode os.FileMode) error { return chmodNoFollow(full, uint32(mode), nil) }, nil
+	}
+	ctx, cancel := foregroundCtx()
+	defer cancel()
+	a, ref, err := d.ns.metaResolve(ctx, rt.me, name, false)
+	return a.Ino, a.Mode, func(mode os.FileMode) error {
+		ctx, cancel := foregroundCtx()
+		defer cancel()
+		_, err := rt.we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrMode, Mode: uint16(mode.Perm())})
+		return err
+	}, err
 }

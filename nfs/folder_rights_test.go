@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -301,4 +303,45 @@ func TestFoldersAreClosedFromBelow(t *testing.T) {
 	wantRights(t, root, "w/card/DCIM", 0o555)
 	closeNow(t, d)
 	wantRights(t, root, "w/card", 0o600)
+}
+
+// Far away, each part of a path costs the engine a round trip. The whole look takes
+// longer than a client's call may, and the folder is closed all the same.
+func TestFolderFarAwayIsClosed(t *testing.T) {
+	f := newPubDirectFixture(t, noFUSERoot)
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "100")
+	add := func(parent uint64, name string) uint64 {
+		f.cl.mu.Lock()
+		defer f.cl.mu.Unlock()
+		return f.cl.add(parent, name, wire.Attr{Type: 2, Mode: 0o755, Nlink: 2}).Inode
+	}
+	ino := add(add(60, "card"), "DCIM")
+	for name, inode := range map[string]uint64{"w/card": 0, "w/card/DCIM": ino} {
+		if err := f.h.store.Insert(metadata.MakeEntry(name, true, 0, time.Now(), max(inode, 990))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.h.store.PutFolderRights(metadata.FolderRights{Inode: ino, Path: "w/card/DCIM", Mode: 0o555, Open: 0o755}); err != nil {
+		t.Fatal(err)
+	}
+	f.cl.mu.Lock()
+	f.cl.lookupHook = func(parent uint64, name string) (wire.Attr, error) {
+		time.Sleep(60 * time.Millisecond)
+		f.cl.mu.Lock()
+		defer f.cl.mu.Unlock()
+		return f.cl.attrs[f.cl.children[parent][name]], nil
+	}
+	f.cl.mu.Unlock()
+	closeNow(t, f.drainer)
+	f.cl.mu.Lock()
+	defer f.cl.mu.Unlock()
+	if got := f.cl.attrs[ino].Mode; got&0o777 != 0o555 {
+		t.Errorf("the folder has %o", got)
+	}
+	if w := f.h.store.ListFolderRights(); len(w) != 0 {
+		t.Errorf("still waits: %+v", w)
+	}
+	if n := len(f.cl.lookups); n != 3 {
+		t.Errorf("%d questions for a path of 3 names", n)
+	}
 }
