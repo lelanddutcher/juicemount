@@ -480,6 +480,24 @@ func (m *HealthMonitor) EnableNFSAbsentRemount(fn func() error) {
 	m.absentRemountFn = fn
 }
 
+// PauseNFSRemounts switches both remounts off for a deliberate unmount. The
+// returned function switches them on again, for a stop that macOS refused. It is
+// nil when both were off already.
+func (m *HealthMonitor) PauseNFSRemounts() (resume func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	remount, absent := m.remountFn, m.absentRemountFn
+	if remount == nil && absent == nil {
+		return nil
+	}
+	m.remountFn, m.absentRemountFn = nil, nil
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.remountFn, m.absentRemountFn = remount, absent
+	}
+}
+
 // SetNFSServerAddr tells the monitor where the app's own NFS listener
 // lives (e.g. "127.0.0.1:11049") so the absent-mount recovery can verify
 // the server is up before remounting. Empty (never set) keeps the

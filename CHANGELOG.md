@@ -109,6 +109,11 @@
   service's status says that the Mac must restart. Before, it only went on waiting.
 - When the volume goes away, the log says how long ago the Mac woke up and
   whether macOS had announced the unmount.
+- **A Stop that macOS refuses, because a file is open, changes nothing.** Before,
+  the volume stayed on, but after the next crash of the background service it did
+  not come back, and nothing mounted it again when macOS dropped it. The menu now
+  goes on as before. It says that the volume is still on and which program uses it.
+  Before, it said "Shutdown is incomplete" and offered Start.
 - **Going back to 0.5.2 or older:** click "Stop everything" first. Without that,
   the older app refuses the folder; `docs/mount-folder.md` has the two commands
   that help: `chmod 700 /Volumes/<name>` and

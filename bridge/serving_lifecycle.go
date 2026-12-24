@@ -98,28 +98,45 @@ func servingComesBack(r servingDesiredRecord, reason stopReason) bool {
 	return reason != stopByUser
 }
 
+func removeStopNote(scope appisolation.Scope) {
+	dir, err := os.Open(scope.Root)
+	if err == nil {
+		defer dir.Close()
+		err = unix.Unlinkat(int(dir.Fd()), servingStopLeaf, 0)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		jmlog.Warn("could not remove the note of a refused stop", "error", err.Error())
+	}
+}
+
 // recordServingStop writes the stop intent and its reason. Quitting an app
 // whose volume the user had already stopped does not turn that Stop into a
-// Quit. The caller holds globalLifecycleMu.
-func recordServingStop(reason stopReason) (uint64, error) {
+// Quit. It returns the new revision and the wish as it was, for a stop that
+// macOS refuses. The caller holds globalLifecycleMu.
+func recordServingStop(reason stopReason) (revision uint64, was servingWish, err error) {
 	mountWaitsForApp.Store(false)
 	if !servingProcessMode.Load() {
-		return 0, nil
+		return 0, was, nil
 	}
 	if _, err := settleUnreadableServing(); err != nil {
 		jmlog.Warn("earlier serving record not settled", "error", err.Error())
 	}
 	scope, _, err := selectedOwnerControlScope()
 	if err != nil {
-		return 0, err
+		return 0, was, err
 	}
 	if r, err := readServingDesiredRecord(scope, servingDesiredLeaf); reason == stopByQuit && err == nil &&
 		!servingComesBack(r, readStopNote(scope, r.Revision).Reason) {
 		reason = stopByUser
 	}
-	return stopServingDesiredAfter(func(revision uint64) {
+	revision, err = stopServingDesiredAfter(func(old servingDesiredRecord, revision uint64) {
+		was = servingWish{taken: old.Revision != 0, record: old, active: servingDesiredActiveRevision}
+		if old.Desired == "stopped" {
+			was.note = readStopNote(scope, old.Revision)
+		}
 		writeStopNote(scope, servingStopNote{Revision: revision, Reason: reason, Session: loginSession()})
 	})
+	return revision, was, err
 }
 
 // servingEngineIdle: this process holds no part of a volume.

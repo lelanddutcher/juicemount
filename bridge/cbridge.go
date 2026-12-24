@@ -3533,11 +3533,23 @@ func NFSServerStop() C.int {
 func stopServerLocked() bool {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	if _, err := recordServingStop(stopByUser); err != nil {
+	_, wish, err := recordServingStop(stopByUser)
+	if err != nil {
 		jmlog.Error("soft stop desired state unavailable", "error", err)
 		return false
 	}
-	return stopServerSerialized()
+	return softStopServer(wish)
+}
+
+// softStopServer ends the service's part of a soft stop. It refuses while the
+// volume is mounted, and then the wish is as it was before.
+func softStopServer(wish servingWish) bool {
+	attempt := newStopAttempt(wish)
+	if stopServerSerialized() {
+		return true
+	}
+	attempt.refused()
+	return false
 }
 
 // stopServerSerialized implements the teardown after the caller has acquired
@@ -3832,46 +3844,35 @@ func NFSServerStopMount() C.int {
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	if _, err := recordServingStop(stopByUser); err != nil {
+	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
+	_, wish, err := recordServingStop(stopByUser)
+	if err != nil {
 		jmlog.Error("StopMount desired state unavailable", "error", err)
 		return 0
 	}
+	attempt := newStopAttempt(wish)
 	if !retireNFSMountFlights(30 * time.Second) {
 		jmlog.Error("StopMount incomplete: NFS mount attempt still in flight")
+		attempt.refused()
 		return 0
 	}
 	globalMu.Lock()
 	mountPath := retainedNFSPathLocked()
-	mon := globalMonitor
-	server := globalServer
 	globalMu.Unlock()
-	if server != nil {
-		server.DisableRestart()
-	}
-
-	// Disarm NFS auto-remount BEFORE unmounting (review P1-B): the
-	// monitor's 10s tick can land mid-unmount, see its stale-streak hit
-	// the threshold, and REMOUNT the volume this deliberate stop is
-	// tearing down — once the server then dies, that's an orphaned kernel
-	// NFS mount (the QA-27 60s-EIO Finder-hang class). The monitor itself
-	// is stopped later in stopServerSerialized; only the remount callback must
-	// be neutered before the unmount window opens.
-	if mon != nil {
-		mon.EnableNFSRemount(nil)
-		mon.EnableNFSAbsentRemount(nil) // #93 path too — same rationale
-	}
+	attempt.disarm()
 	// The write-readiness verifier owns short-lived dd helpers that mutate the
 	// same hard mount. Retire it before unmount so it cannot hold the volume busy
 	// or race a replacement probe into the teardown window.
 	if !disarmNFSWriteVerifier("server stopping", 6*time.Second) {
 		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
+		attempt.refused()
 		return 0
 	}
 
 	// Step 1: unmount NFS while server is still alive so the kernel
 	// gets clean flush/getattr responses during the unmount handshake.
 	if mountPath != "" {
-		if !unmountAndClearNFS(mountPath, unmountNFS) {
+		if !attempt.unmount(mountPath) {
 			jmlog.Error("nfs unmount FAILED during StopMount",
 				"mount_point", mountPath,
 				"hint", "server and mount retained for retry")
@@ -3890,6 +3891,7 @@ func NFSServerStopMount() C.int {
 	// Step 3: deliberately DO NOT touch globalFUSE — leaving
 	// FUSE/JuiceFS alive is the whole point of this entry point.
 	// The next Start will reuse the existing FUSE mount.
+	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})
 	return 1
 }
 
@@ -3988,6 +3990,7 @@ const (
 	shutdownReasonComplete                 = "complete"
 	shutdownReasonIncomplete               = "incomplete"
 	shutdownReasonUploadsPending           = "uploads_pending" // refused before any change
+	shutdownReasonVolumeKept               = "volume_kept"     // macOS refused the unmount; everything is as before
 	shutdownReasonEarlierSession           = "earlier_session_alive" // its owner is gone, but something of it is still there
 	shutdownReasonFUSERetained             = "fuse_or_link_retained"
 	shutdownReasonFUSEAdmissionPending     = "fuse_admission_pending"
@@ -4050,12 +4053,15 @@ func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 		return 0
 	}
 	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
-	if _, err := recordServingStop(reason); err != nil {
+	_, wish, err := recordServingStop(reason)
+	if err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
 		return 0
 	}
+	attempt := newStopAttempt(wish)
 	if !retireNFSMountFlights(30 * time.Second) {
 		jmlog.Error("shutdown incomplete: NFS mount attempt still in flight")
+		attempt.refused()
 		return 0
 	}
 	// Snapshot briefly, then keep dependencies published while bounded
@@ -4065,7 +4071,6 @@ func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 	mountPath := retainedNFSPathLocked()
 	fuse := globalFUSE
 	owner := globalOwner
-	mon := globalMonitor
 	server := globalServer
 	globalMu.Unlock()
 	if servingProcessMode.Load() && fuse == nil && owner == nil {
@@ -4085,28 +4090,19 @@ func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 			owner = recovered
 		}
 	}
-	if server != nil {
-		server.DisableRestart()
-	}
-
-	// Disarm NFS auto-remount BEFORE the unmount window (review P1-B —
-	// see NFSServerStopMount for the full rationale): a monitor tick
-	// landing mid-unmount must not remount the volume we're shutting down.
-	if mon != nil {
-		mon.EnableNFSRemount(nil)
-		mon.EnableNFSAbsentRemount(nil) // #93 path too — same rationale
-	}
+	attempt.disarm()
 	// See NFSServerStopMount: verifier helpers must be gone before the first
 	// unmount syscall, while the NFS server is still alive to finish their RPCs.
 	if !disarmNFSWriteVerifier("server shutting down", 6*time.Second) {
 		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
+		attempt.refused()
 		return 0
 	}
 
 	// Prove NFS absence while its server is still available. Present or
 	// unknown occupancy keeps the serving stack alive for recovery.
 	if mountPath != "" {
-		if !unmountAndClearNFS(mountPath, unmountNFS) {
+		if !attempt.unmount(mountPath) {
 			jmlog.Error("nfs unmount FAILED during shutdown",
 				"mount_point", mountPath,
 				"hint", "server and mount retained for retry")
@@ -8140,11 +8136,12 @@ func handleStopHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var stopRevision uint64
+	var wish servingWish
 	globalLifecycleMu.Lock()
 	admitted := stopInProgress.CompareAndSwap(false, true)
 	if admitted {
 		var err error
-		stopRevision, err = recordServingStop(stopByUser)
+		stopRevision, wish, err = recordServingStop(stopByUser)
 		if err != nil {
 			stopInProgress.Store(false)
 			globalLifecycleMu.Unlock()
@@ -8179,7 +8176,7 @@ func handleStopHTTP(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(100 * time.Millisecond)
 			globalLifecycleMu.Lock()
 			if !servingProcessMode.Load() || stoppedServingRevision(stopRevision) {
-				if !stopServerSerialized() {
+				if !softStopServer(wish) {
 					stopInProgress.Store(false)
 				}
 			} else {

@@ -106,6 +106,9 @@ public final class ServerController {
     private(set) var lastShutdownOutcome: ShutdownOutcome?
     /// Stops in a row that did not complete.
     private var stopsFailed = 0
+    /// Why the last Stop left the volume on. The menu shows it above the
+    /// buttons for some minutes, or until the next Start or Stop.
+    private(set) var stopRefusal: String?
 
     /// What helps in an error or disconnected state; names the button to click.
     var stoppedHelp: String {
@@ -293,6 +296,7 @@ public final class ServerController {
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         state = .starting
+        stopRefusal = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
         userStopRequested = false
@@ -403,6 +407,23 @@ public final class ServerController {
         startPolling()
     }
 
+    /// macOS refused the unmount: the service goes on, and so does the app. A
+    /// Stop that the volume refused is no fault, so the menu shows no error.
+    private func volumeKeptAfterStop(_ outcome: ShutdownOutcome, mountPoint: String, generation: UInt64) {
+        NFSBridge.appLog("stop refused, the volume stays on: \(outcome.detail)")
+        lastShutdownOutcome = outcome
+        userStopRequested = false
+        joinRunningService()
+        stopRefusal = ShutdownMessage.statusLine(outcome)
+        Task { @MainActor [weak self] in
+            if let census = await VolumeHolders.census(path: mountPoint), self?.lifecycleGeneration == generation {
+                self?.stopRefusal = ShutdownMessage.volumeKept(fileApps: census.fileApps, folderApps: census.folderApps)
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000_000)
+            if self?.lifecycleGeneration == generation { self?.stopRefusal = nil }
+        }
+    }
+
     /// Off the main thread: a Stop that did not complete, but left nothing.
     private nonisolated static func nothingLeftToStop(mountPoint: String) -> Bool {
         StoppedDecision.nothingLeft(state: NFSBridge.quitState,
@@ -415,6 +436,7 @@ public final class ServerController {
         let generation = lifecycleGeneration
         lifecycleOperationInFlight = true
         userStopRequested = true
+        stopRefusal = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
         pollTask?.cancel()
@@ -426,6 +448,10 @@ public final class ServerController {
             Task { @MainActor in
                 guard self?.lifecycleGeneration == generation else { return }
                 self?.lifecycleOperationInFlight = false
+                if outcome.reason == .volumeKept {
+                    self?.volumeKeptAfterStop(outcome, mountPoint: mountPoint, generation: generation)
+                    return
+                }
                 guard outcome.complete else {
                     let message = ShutdownMessage.statusLine(outcome)
                     NFSBridge.appLog("stop incomplete: reason=\(outcome.reason) detail=\(outcome.detail)")
@@ -463,17 +489,23 @@ public final class ServerController {
         let generation = lifecycleGeneration
         lifecycleOperationInFlight = true
         userStopRequested = true
+        stopRefusal = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
         pollTask?.cancel()
         pollTask = nil
         let mountPoint = preferences.mountPoint
         workQueue.async { [weak self] in
-            let stopped = NFSBridge.stopMount() || Self.nothingLeftToStop(mountPoint: mountPoint)
+            var outcome = NFSBridge.stopMount()
+            if !outcome.complete, Self.nothingLeftToStop(mountPoint: mountPoint) { outcome = .completed }
             Task { @MainActor in
                 guard self?.lifecycleGeneration == generation else { return }
                 self?.lifecycleOperationInFlight = false
-                guard stopped else {
+                if outcome.reason == .volumeKept {
+                    self?.volumeKeptAfterStop(outcome, mountPoint: mountPoint, generation: generation)
+                    return
+                }
+                guard outcome.complete else {
                     let message = "Shutdown is incomplete. Retry Stop before starting again."
                     self?.stopsFailed += 1
                     self?.state = .error(message)
