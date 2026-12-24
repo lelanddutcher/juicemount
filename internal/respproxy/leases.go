@@ -619,6 +619,19 @@ func (e *LeaseEngine) heartbeat(p Principal, pending map[uint64]bool) (held []le
 	return held, lost
 }
 
+// signOfLife keeps every lease of p for another orphan_s.
+func (e *LeaseEngine) signOfLife(p Principal) {
+	now := ms(e.now())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, l := range e.leases {
+		if l.holder == p.Name && !l.unresolved {
+			l.lastHbMs = now
+			l.dirty = true
+		}
+	}
+}
+
 // expiryReason says why l should end now ("" = it stays).
 func (e *LeaseEngine) expiryReason(l *lease, now int64, c leaseCfg) string {
 	if !l.held() || l.unresolved {

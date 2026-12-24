@@ -3,6 +3,7 @@ package respproxy
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // A Mac keeps its uploads back for as long as ACQUIRE answers HELD. Outside
@@ -83,5 +84,37 @@ func TestLeaseHeldFollowsTheModeAtRunTime(t *testing.T) {
 		if v := mac2.do("JM.LEASE", "ACQUIRE", "ino:3", "auto"); (v.Type == '*') != c.held {
 			t.Fatalf("%s: %c %q", c.mode, v.Type, v.Str)
 		}
+	}
+}
+
+// Apps up to 0.5.2 send no heartbeat for five minutes after that answer. Their
+// next save into the project of somebody else asks again, and that must keep
+// the projects they hold themselves.
+func TestLeaseQuestionKeepsTheOwnProjects(t *testing.T) {
+	r := startLeaseRig(t, ModePassthrough)
+	mac1, mac2 := r.conn(t, "mac1"), r.conn(t, "mac2")
+	mac1.do("JM.LEASE", "ACQUIRE", "ino:3", "auto")
+	mac2.do("JM.LEASE", "ACQUIRE", "ino:4", "auto")
+	for minute := 1; minute <= 60; minute++ {
+		r.clk.Add(time.Minute)
+		mac1.do("JM.LEASE", "HEARTBEAT")
+		if minute%6 == 0 {
+			mac2.do("JM.LEASE", "ACQUIRE", "ino:3", "auto")
+		}
+		r.eng.sweep()
+	}
+	if h := r.eng.holderOf(4); h != "mac2" {
+		t.Fatalf("after an hour of saves next door, the own project is held by %q, want mac2", h)
+	}
+	for range 11 { // and a Mac that is really gone still loses it
+		r.clk.Add(time.Minute)
+		mac1.do("JM.LEASE", "HEARTBEAT")
+		r.eng.sweep()
+	}
+	if h := r.eng.holderOf(4); h != "" {
+		t.Fatalf("a Mac that says nothing for 11 minutes still holds the project (%q)", h)
+	}
+	if h := r.eng.holderOf(3); h != "mac1" {
+		t.Fatalf("the project of the Mac that is there is held by %q", h)
 	}
 }

@@ -39,7 +39,8 @@
   saves back, without an error, until the first Mac was idle for four hours or
   gone for ten minutes. Now it says that only when the rule is on. Saves that
   wait on a Mac go up within about 20 seconds after the server is updated; the
-  Mac app needs no update for this.
+  Mac app needs no update for this. Until the app is updated too, its menu
+  hides the "Projects" list while you save into a project of somebody else.
 - **Version history (off by default).** The server can keep the old versions of project
   files. In the Manager, **Version history** lists the versions of a file and brings one
   back as a copy beside it, with no upload or download. Switch it on for each folder at

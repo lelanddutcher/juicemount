@@ -157,7 +157,8 @@ func (e errBadProj) Error() string { return string(e) }
 // back for as long as it hears HELD, up to 4 h after the holder's last write,
 // although the proxy would admit every one of them. "unknown command" is the
 // answer each released app already knows as "no leases here": it uploads, and it
-// lets go of what it kept back earlier.
+// lets go of what it kept back earlier. Those apps then send no heartbeat for
+// five minutes, so the question itself is a sign of life (signOfLife).
 func notEnforcedReply(proj uint64, holder string, proxyMode Mode) []byte {
 	return errFrame("unknown command 'JM.LEASE ACQUIRE' for a held project in " + string(proxyMode) +
 		" mode: leases are not enforced, write without one (project " + strconv.FormatUint(proj, 10) + " is held by " + holder + ")")
@@ -210,6 +211,7 @@ func (e *LeaseEngine) cmdAcquire(p Principal, a [][]byte, proxyMode Mode) []byte
 	switch {
 	case s.Holder != p.Name:
 		if proxyMode != ModeEnforce && p.Kind == KindMac && mode == LeaseAuto {
+			e.signOfLife(p)
 			return notEnforcedReply(proj, holderStr(s.Holder, s.Host), proxyMode)
 		}
 		status = "HELD"

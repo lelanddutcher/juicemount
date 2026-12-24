@@ -41,9 +41,13 @@ package nfs
 //
 // Against a plain Redis (no proxy) every JM.LEASE fails "unknown command".
 // The client then reports leases as unsupported and the drainer behaves
-// exactly as before H-8B. A proxy that does not enforce leases (passthrough
-// and observe mode) answers the same to an ACQUIRE of a project that somebody
-// else holds: it admits the writes, so nothing may wait for the project.
+// exactly as before H-8B.
+//
+// A proxy that does not enforce leases (passthrough and observe mode) refuses
+// an ACQUIRE of a project that somebody else holds with "unknown command ...
+// leases are not enforced": it admits the writes, so nothing may wait for the
+// project. Apps up to 0.5.2 read that as "no leases at all" and are silent for
+// five minutes; this client takes it for that one project.
 
 import (
 	"context"
@@ -87,6 +91,10 @@ const (
 
 // errLeasesUnsupported means the server has no JM.LEASE command.
 var errLeasesUnsupported = errors.New("project leases not supported by the metadata server")
+
+// errLeaseNotEnforced means somebody else holds the project, and the server
+// admits the writes all the same.
+var errLeaseNotEnforced = errors.New("project leases are not enforced by the metadata server")
 
 // projectOf returns the project path ("A/B") for an in-mount path, or "" when
 // the path is not inside a project: files at depth 1-2 (namespace root), the
@@ -173,6 +181,13 @@ type projectLeaseState struct {
 	refusedAt     time.Time
 	releaseWanted bool
 	lastStatus    string
+	notEnforced   time.Time // the server said errLeaseNotEnforced then
+}
+
+// fresh reports whether the server need not be asked again about the project.
+func (st *projectLeaseState) fresh(now time.Time) bool {
+	return st != nil && (st.held && now.Sub(st.confirmedAt) < projectLeaseFresh ||
+		!st.notEnforced.IsZero() && now.Sub(st.notEnforced) < projectLeaseFresh)
 }
 
 // ProjectLeaseClient is the Mac's lease client. All methods are safe for
@@ -329,6 +344,9 @@ func (c *ProjectLeaseClient) classifyErr(err error) error {
 		return nil
 	}
 	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "leases are not enforced") {
+		return errLeaseNotEnforced
+	}
 	if strings.Contains(msg, "unknown command") || strings.Contains(msg, "unknown subcommand") {
 		c.mu.Lock()
 		if c.unsupported.IsZero() || !c.now().Before(c.unsupported) {
@@ -359,7 +377,14 @@ func (c *ProjectLeaseClient) acquire(parent context.Context, project, mode strin
 	defer cancel()
 	v, err := c.rdb.Do(ctx, args...).Result()
 	if err != nil {
-		return dec, c.classifyErr(err)
+		err = c.classifyErr(err)
+		if errors.Is(err, errLeaseNotEnforced) {
+			c.mu.Lock()
+			st := c.stateLocked(project)
+			st.held, st.heldBy, st.confirmedAt, st.notEnforced = false, "", time.Time{}, c.now()
+			c.mu.Unlock()
+		}
+		return dec, err
 	}
 	arr, ok := v.([]any)
 	if !ok || len(arr) != 5 {
@@ -376,7 +401,7 @@ func (c *ProjectLeaseClient) acquire(parent context.Context, project, mode strin
 	st.lastStatus = status
 	switch status {
 	case leaseGranted, leaseRenewed:
-		dec.held = true
+		dec.held, st.notEnforced = true, time.Time{}
 		st.held = true
 		st.heldBy = ""
 		st.epoch = epoch
@@ -391,7 +416,7 @@ func (c *ProjectLeaseClient) acquire(parent context.Context, project, mode strin
 		}
 		dec.foreignBefore = st.foreignBefore
 	case leaseHeld:
-		st.held = false
+		st.held, st.notEnforced = false, time.Time{}
 		st.heldBy = holder
 		st.epoch = epoch
 		st.confirmedAt = time.Time{}
@@ -417,6 +442,9 @@ func (c *ProjectLeaseClient) EnsureForDrain(project string) (leaseDecision, erro
 		dec := leaseDecision{project: project, held: true, epoch: st.epoch, foreignBefore: st.foreignBefore}
 		c.mu.Unlock()
 		return dec, nil
+	} else if st != nil && !st.notEnforced.IsZero() && c.now().Sub(st.notEnforced) < projectLeaseFresh {
+		c.mu.Unlock()
+		return leaseDecision{project: project}, errLeaseNotEnforced
 	}
 	c.mu.Unlock()
 	return c.acquire(context.Background(), project, "auto", 0)
@@ -461,7 +489,7 @@ func (c *ProjectLeaseClient) Touch(nfsPath string) {
 	}
 	c.mu.Lock()
 	st := c.projects[p]
-	fresh := st != nil && st.held && c.now().Sub(st.confirmedAt) < projectLeaseFresh
+	fresh := st.fresh(c.now())
 	c.mu.Unlock()
 	if fresh {
 		return
@@ -475,7 +503,7 @@ func (c *ProjectLeaseClient) Touch(nfsPath string) {
 func (c *ProjectLeaseClient) acquireAsync(project string) {
 	c.mu.Lock()
 	st := c.projects[project]
-	fresh := st != nil && st.held && c.now().Sub(st.confirmedAt) < projectLeaseFresh
+	fresh := st.fresh(c.now())
 	c.mu.Unlock()
 	if fresh {
 		return
@@ -495,7 +523,7 @@ func (c *ProjectLeaseClient) NoteRefused(project, holder string) {
 	st := c.stateLocked(project)
 	st.held = false
 	st.confirmedAt = time.Time{}
-	st.refusedAt = c.now()
+	st.refusedAt, st.notEnforced = c.now(), time.Time{}
 	if holder != "" {
 		st.heldBy = holder
 	}
@@ -711,9 +739,10 @@ func (c *ProjectLeaseClient) retryWaiting(parent context.Context) {
 	for p := range waiting {
 		dec, err := c.acquire(parent, p, "auto", 0)
 		if err != nil {
-			if errors.Is(err, errLeasesUnsupported) {
-				// No proxy any more (rollback): nothing will ever grant, so
-				// let the rows drain the pre-H-8B way.
+			if errors.Is(err, errLeasesUnsupported) || errors.Is(err, errLeaseNotEnforced) {
+				// No proxy any more (rollback), or one that admits every
+				// write: nothing will ever grant, so let the rows drain the
+				// pre-H-8B way.
 				_, _ = c.spool.Meta().ReleaseProjectHold(p)
 				c.spool.signalReady()
 			}

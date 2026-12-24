@@ -336,6 +336,11 @@ func TestSavesDoNotWaitForALeaseThatIsNotEnforced(t *testing.T) {
 	if w, _ := spool.Meta().WaitProject(first.ID()); w != "" {
 		t.Fatalf("the save still waits for %q", w)
 	}
+	for _, p := range c.Snapshot().Projects {
+		if p.State == "other" || p.State == "waiting" {
+			t.Fatalf("the menu still says that the project is locked: %+v", p)
+		}
+	}
 	writeSpoolEntry(t, spool, "Film/ProjA/second.txt", []byte("saved after it"))
 	if n := d.DrainOnceForTest(context.Background()); n != 2 {
 		t.Errorf("%d saves went up in one pass, want 2", n)
@@ -344,6 +349,59 @@ func TestSavesDoNotWaitForALeaseThatIsNotEnforced(t *testing.T) {
 		if !saved(name) {
 			t.Errorf("%s did not reach the volume", name)
 		}
+	}
+}
+
+// The answer is about one project. The Mac keeps its own projects, its
+// heartbeat and its menu, and does not ask for each upload again.
+func TestLeaseNotEnforcedIsAboutOneProject(t *testing.T) {
+	f := newFakeLeaseServer(t)
+	f.setHolder("Film/ProjA", "mac-b@Edit-Bay-2")
+	f.open = true
+	now := time.Unix(1_800_000_000, 0)
+	spool, _ := newTestDrainer(t, DrainerConfig{})
+	c := newTestLeaseClient(t, f, spool, func() time.Time { return now })
+	if dec, err := c.EnsureForDrain("Film/ProjB"); err != nil || !dec.held {
+		t.Fatal(dec, err)
+	}
+	asked := func() (n int) {
+		for _, call := range f.callLog() {
+			if strings.HasPrefix(call, "ACQUIRE path:Film/ProjA") {
+				n++
+			}
+		}
+		return n
+	}
+	for range 5 {
+		if _, err := c.EnsureForDrain("Film/ProjA"); err != errLeaseNotEnforced {
+			t.Fatalf("err=%v want errLeaseNotEnforced", err)
+		}
+	}
+	if n := asked(); n != 1 {
+		t.Fatalf("five uploads asked %d times, want once", n)
+	}
+	before := len(f.callLog())
+	c.Tick(context.Background())
+	if log := f.callLog(); len(log) == before || !strings.HasPrefix(log[before], "HEARTBEAT") {
+		t.Fatalf("no heartbeat after the answer: %q", log[before:])
+	}
+	s := c.Snapshot()
+	if !s.Supported || len(s.Projects) != 1 || s.Projects[0].Project != "Film/ProjB" || s.Projects[0].State != "held" {
+		t.Fatalf("the menu: %+v", s)
+	}
+	now = now.Add(projectLeaseFresh)
+	_, _ = c.EnsureForDrain("Film/ProjA")
+	if n := asked(); n != 2 {
+		t.Fatalf("asked %d times after %v, want twice", n, projectLeaseFresh)
+	}
+	// The mode goes to enforce: the server refuses an upload, and the next one
+	// asks at once.
+	f.mu.Lock()
+	f.open = false
+	f.mu.Unlock()
+	c.NoteRefused("Film/ProjA", "")
+	if dec, err := c.EnsureForDrain("Film/ProjA"); err != nil || dec.heldBy != "mac-b@Edit-Bay-2" {
+		t.Fatalf("after a refusal: %+v %v", dec, err)
 	}
 }
 
