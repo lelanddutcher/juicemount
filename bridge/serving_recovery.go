@@ -430,7 +430,7 @@ func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string 
 		return ""
 	}
 	current, err := readServingDesired()
-	if err != nil || startedHere(current) || current.Revision != desired.Revision || current.Desired != "running" ||
+	if err != nil || current.Revision != desired.Revision || current.Desired != "running" ||
 		current.Config != desired.Config || current.Owner != desired.Owner || current.NFSPhase != desired.NFSPhase ||
 		!reflect.DeepEqual(current.NFSRecord, desired.NFSRecord) {
 		return ""

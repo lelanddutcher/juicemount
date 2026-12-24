@@ -129,8 +129,14 @@ func TestAnEjectEndsTheWaitForRoom(t *testing.T) {
 	m.spool.EndWaits(jmnfs.WaitsEndedByStop)
 	<-answer
 	e.Listed(true)
-	if _, err := m.entry.WriteAt(make([]byte, 10), 0); !errors.Is(err, jmnfs.ErrVolumeEnds) {
-		t.Fatalf("a look of the monitor during a Stop lets WRITEs wait: %v", err)
+	go func() { _, err := m.entry.WriteAt(make([]byte, 10), 0); answer <- err }()
+	select {
+	case err := <-answer:
+		if !errors.Is(err, jmnfs.ErrVolumeEnds) {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a look of the monitor during a Stop lets WRITEs wait")
 	}
 	// Mount Now after it: the volume is wanted again.
 	m.unmount()
