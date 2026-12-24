@@ -336,6 +336,10 @@ jobs:
           JM_ADHOC: '1'
           JM_QUICK: '1'
         run: scripts/build-app.sh --release
+      - name: Administrator step for the mount folder, as root in /Volumes
+        run: |
+          export JM_ROOT_PROVISION_HELPER="$PWD/build/JuiceMount.app/Contents/MacOS/juicemount-mount-probe"
+          go test -count=1 -v -run '^TestRootProvision$' ./internal/nfscustody
       - name: The eject helper's lines are in the system log
         run: |
           export JM_SYSLOG_MARK="probe-$RANDOM-$RANDOM"

@@ -118,6 +118,8 @@
   macOS system log which volume it unmounted, when, for which process and why, and
   whether it was forced. Before, its lines went nowhere. "Export Diagnostics…" adds
   the last three days; macOS gives them only to an account that is an administrator.
+- `scripts/uninstall.sh` leaves the mount folder as it was when it cannot remove it
+  without a password, so a second run finds it.
 - **Going back to 0.5.2 or older:** click "Stop everything", quit, replace the
   app, restart the Mac, then open the older app. Before, 0.5.2 never started
   again after that restart. Saves that wait for upload stay. Without "Stop
