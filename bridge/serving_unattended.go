@@ -32,6 +32,9 @@ func servingStartUnattended(recovery *servingDesiredRecord) bool {
 }
 
 func mountAtStart(unattended bool, addr, export, path string) error {
+	if volumeEjected.Load() {
+		return errVolumeEjected
+	}
 	if !unattended || servingAppOpen.Load() {
 		return mountNFSWithPrompt(addr, export, path)
 	}
@@ -58,9 +61,12 @@ func noteAppRequest(method string) {
 
 // mountForApp runs the waiting mount once, as Mount Now does.
 func mountForApp() {
-	if !mountWaitsForApp.CompareAndSwap(true, false) {
-		return
+	if mountWaitsForApp.CompareAndSwap(true, false) {
+		mountInBackground()
 	}
+}
+
+func mountInBackground() {
 	appMounts.Go(func() {
 		// The attempt that found the folder missing may still be returning.
 		for deadline := time.Now().Add(15 * time.Second); !mountNowInFlight.CompareAndSwap(false, true); {

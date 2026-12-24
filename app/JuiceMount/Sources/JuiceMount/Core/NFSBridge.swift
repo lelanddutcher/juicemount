@@ -1378,6 +1378,12 @@ public enum NFSBridge {
         NFSServerAutoStartEligible() == 1
     }
 
+    /// The app has just been opened while the service already runs the volume. A
+    /// volume that somebody ejected comes back (bridge/ejected.go).
+    public static func appLaunched() {
+        NFSServerAppLaunched()
+    }
+
     /// Feed macOS's authoritative path-cost signal into the Go policy engine.
     /// This is independent of server lifecycle: applying it before start lets
     /// immutable JuiceFS cache/prefetch flags be minted for the correct class,

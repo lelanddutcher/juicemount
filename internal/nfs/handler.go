@@ -33,6 +33,12 @@ type Handler interface {
 	HandleLimit() int
 }
 
+// UnmountNoter is an optional Handler method. The client sends the UMNT request
+// of the MOUNT protocol when somebody unmounts the volume in the ordinary way.
+type UnmountNoter interface {
+	Unmounted(net.Conn)
+}
+
 // ParentRenameObservation is the original export handle and the scalar file ID
 // obtained from a successful parent Stat before the rename interleaving window.
 // Proven is false when ToFileAttribute had to synthesize a pathname hash.

@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/nfsexport"
@@ -85,8 +85,11 @@ func (r Result) Failure() error {
 type Creator struct {
 	Directory string
 	Observe   func(context.Context) (mounttable.Snapshot, error)
-	syncFile  func(*os.File) error
-	syncDir   func(*os.File) error
+	// HelperGrace is how long a custodian without its service leaves the
+	// unmount to the eject helper. Its sweep of dead services begins at 30 s.
+	HelperGrace time.Duration
+	syncFile    func(*os.File) error
+	syncDir     func(*os.File) error
 }
 
 // ExportToken validates an NFS export path and returns its 32-character
@@ -323,8 +326,7 @@ func openJournal(directory, mountPath string) (*journal, error) {
 	if err := privateFile(j.dir, true); err != nil {
 		return fail(err)
 	}
-	sum := sha256.Sum256([]byte(strings.ToLower(mountPath)))
-	j.name = hex.EncodeToString(sum[:]) + ".json"
+	j.name = journalName(mountPath)
 	j.lock, err = privatefile.OpenAt(j.dir, j.name+".lock", os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return fail(err)
@@ -333,9 +335,13 @@ func openJournal(directory, mountPath string) (*journal, error) {
 		return fail(err)
 	}
 	if err := unix.Flock(int(j.lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return fail(fmt.Errorf("mount transaction in flight: %w", err))
+		return fail(fmt.Errorf("%w: %w", ErrJournalBusy, err))
 	}
-	// The lock's name is persistent and is never removed on Close.
+	if err := lockStillNamed(j.dir, j.lock, j.name+".lock"); err != nil {
+		return fail(err)
+	}
+	// The lock's name is persistent and is never removed on Close. Only
+	// TakeOverJournal replaces it.
 	return j, nil
 }
 func (j *journal) close() {

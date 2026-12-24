@@ -14,6 +14,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"golang.org/x/sys/unix"
 )
 
 func recoveryPacing(t *testing.T, window, slow time.Duration) {
@@ -147,6 +148,58 @@ func TestRecoveryWithoutTheHelper(t *testing.T) {
 				t.Fatalf("starts=%d status=%s journal=%s lists=%d", l.starts, recoveryStatus(), l.journal().State, l.lists)
 			}
 		})
+	}
+}
+
+// LIFE-4: the custodian of the killed service hangs in its unmount for ever and
+// keeps the journal locked. The volume comes back all the same, and until then
+// the status names the custodian.
+func TestRecoveryTakesTheJournalFromAHungCustodian(t *testing.T) { takesTheJournal(t, false) }
+
+func TestOneTryTakesTheJournalFromAHungCustodian(t *testing.T) { takesTheJournal(t, true) }
+
+func takesTheJournal(t *testing.T, stops bool) {
+	l := newLostHelper(t)
+	recoveryPacing(t, 0, time.Millisecond)
+	op := l.journal().OperationID
+	locks, err := filepath.Glob(filepath.Join(l.dir, "*.json.lock"))
+	if err != nil || len(locks) != 1 {
+		t.Fatalf("%v %v", locks, err)
+	}
+	held, err := os.OpenFile(locks[0], os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := unix.Flock(int(held.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	list, end := listCustodians, endCustodian
+	t.Cleanup(func() { listCustodians, endCustodian = list, end })
+	orphan, killed, status := false, 0, ""
+	listCustodians = func() ([]mountbroker.Custodian, error) {
+		return []mountbroker.Custodian{{PID: 1583, Orphan: orphan, Operation: op}}, nil
+	}
+	endCustodian = func(pid int) error { killed = pid; return nil } // it hangs in the kernel
+	l.lists, l.unmounts = 0, 1
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	resumeConfirmedServingOnce(ctx)
+	if status = recoveryStatus(); l.starts != 0 || killed != 0 || !strings.Contains(status, "in use by another process (custodian 1583, whose service runs)") {
+		t.Fatalf("a custodian with a living service: starts=%d killed=%d status=%s", l.starts, killed, status)
+	}
+	orphan = true
+	if stops { // Stop, Mount Now and an update ask only once
+		if !settleEarlierNFS(context.Background(), l.spec.MountPath) || killed != 1583 || l.journal().State != mountbroker.Retired {
+			t.Fatalf("one try: killed=%d journal=%s status=%s", killed, l.journal().State, settleReason())
+		}
+		return
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	resumeConfirmedServingOnce(ctx)
+	if l.starts != 1 || killed != 1583 || recoveryStatus() != "resumed" || l.journal().State != mountbroker.Retired {
+		t.Fatalf("starts=%d killed=%d status=%s journal=%s", l.starts, killed, recoveryStatus(), l.journal().State)
 	}
 }
 

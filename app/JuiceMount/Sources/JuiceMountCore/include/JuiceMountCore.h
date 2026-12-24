@@ -15,6 +15,7 @@ int NFSServerServiceReady(void);
 // 1 = ready, 2 = something answers (other build, busy, or not ready).
 int NFSServerServiceStatus(void);
 int NFSServerAutoStartEligible(void);
+void NFSServerAppLaunched(void);
 char* NFSServerStart(char* configJSON);
 char* NFSServerStartAutomatic(char* configJSON);
 // Join/refresh JuiceMount Link and probe the NAS backend route. Returns JSON.

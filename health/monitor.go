@@ -214,6 +214,10 @@ type HealthMonitor struct {
 	nfsServerAddr   string
 	absentTicks     int
 
+	// Whether somebody ejected the volume (eject.go). Guarded by mu.
+	ejection NFSEjection
+	presence nfsPresence
+
 	// #106: per-component "local-network-permission suspected" latches, so
 	// the guidance WARN fires once per suspicion streak instead of every
 	// 10s tick. Guarded by mu; lazily allocated.
@@ -791,6 +795,9 @@ func (m *HealthMonitor) handleNFSAutoRemount(healthy, absent bool) {
 				"mount_point", mountPoint, "error", err.Error())
 			return
 		}
+		m.mu.Lock()
+		m.presence.ownDetach = true // until the next mount
+		m.mu.Unlock()
 	}
 
 	jmlog.Warn("nfs mount stale, attempting auto-remount",
@@ -830,6 +837,9 @@ func (m *HealthMonitor) handleNFSAbsentRecovery(st ComponentStatus, rawFUSEHealt
 	m.mu.Unlock()
 	if fn == nil || mountPoint == "" {
 		return false
+	}
+	if m.nfsStaysEjected(st) {
+		return true // claimed: the legacy handler must not mount it either
 	}
 	if threshold <= 0 {
 		threshold = absentRemountTicksFromEnv()

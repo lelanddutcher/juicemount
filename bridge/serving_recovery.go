@@ -160,11 +160,8 @@ func priorServingNFSRetiredAcrossBoots(ctx context.Context, desired servingDesir
 // the same lock that orders Start and every intentional Stop.
 func resumeConfirmedServingOnce(ctx context.Context) {
 	setRecoveryStatus("checking")
-	globalLifecycleMu.Lock()
-	_, settleErr := settleUnreadableServing()
-	globalLifecycleMu.Unlock()
-	if settleErr != nil {
-		jmlog.Warn("earlier serving record not settled", "error", settleErr.Error())
+	if !settleOtherBuildAtStart(ctx) {
+		return
 	}
 	desired, err := readServingDesired()
 	if err == nil && desired.Config.MountPoint != "" && desired.NFSPhase != "pending" {
@@ -203,6 +200,29 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 		return
 	}
 	keepTrying(ctx, desired, "waiting-nfs-retirement", func() string { return resumeServingNow(ctx, desired) })
+}
+
+// settleOtherBuildAtStart reports false when this service must not go on: it
+// ends, or the user's own Start or Stop has taken over.
+func settleOtherBuildAtStart(ctx context.Context) bool {
+	err := settleServiceOfOtherBuild(ctx)
+	if err == nil {
+		return true
+	}
+	jmlog.Warn("earlier serving record not settled", "error", err.Error())
+	if scope, _, scopeErr := selectedOwnerControlScope(); scopeErr != nil {
+		return true
+	} else if _, readErr := readServingDesiredRecord(scope, servingDesiredLeaf); readErr != nil {
+		return true // nothing to wait for
+	}
+	keepTrying(ctx, servingDesiredRecord{}, "waiting-nfs-retirement", func() string {
+		if err = settleServiceOfOtherBuild(ctx); err != nil {
+			noteSettleError("the previous version's volume is not settled", "", err)
+			return recoveryHeldByNFS
+		}
+		return ""
+	})
+	return err == nil
 }
 
 // The service looks every second for a minute, then every 15 seconds for as long

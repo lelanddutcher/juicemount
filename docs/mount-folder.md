@@ -18,6 +18,14 @@ says so once. It deletes nothing and replaces nothing.
 If a file cannot be moved, JuiceMount does not mount. The message names the file and the folder. Move the file in Finder, then
 click **Mount Now**.
 
+## Ejecting the volume
+
+Eject the volume in Finder and it stays away. Uploads go on. It comes back with **Mount Now**, when you open JuiceMount the next
+time, or at the next login.
+
+JuiceMount mounts the volume again by itself only when nobody ejected it: after a crash of its service, when the volume had
+stopped answering, or when macOS dropped it while the Mac slept. When JuiceMount cannot tell, it takes the volume for ejected.
+
 ## Going back to JuiceMount 0.5.2 or older
 
 Older versions refuse a folder with a file in it. Click **Stop everything** before you install the older version: that takes the
