@@ -690,6 +690,19 @@ func waitForLinkStartupReady(node *jmnfs.LinkNode, timeout time.Duration) {
 	}
 }
 
+// monitorConfig: without the setting "S3 endpoint override" the monitor itself
+// finds the store that JuiceFS uses.
+func monitorConfig(cfg ServerConfig, redisAddr string, opts *redis.Options) health.Config {
+	return health.Config{
+		RedisURL:      redisAddr,
+		RedisOptions:  opts,
+		MinIOURL:      objectStoreHealthBase(cfg.BucketOverride),
+		StoreOverride: cfg.BucketOverride,
+		FUSEPath:      cfg.FUSEPath,
+		NFSMountPoint: cfg.MountPoint,
+	}
+}
+
 // objectStoreHealthBase strips the bucket path while retaining the scheme and
 // authority. HealthMonitor appends /minio/health/live itself.
 func objectStoreHealthBase(raw string) string {
@@ -697,6 +710,7 @@ func objectStoreHealthBase(raw string) string {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
 	}
+	u.User = nil
 	u.Path = ""
 	u.RawPath = ""
 	u.RawQuery = ""
@@ -2857,13 +2871,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 
 	redisAddr, _, _ := metadata.ParseRedisURL(cfg.RedisURL)
 	jmlog.Info("BOOT-TRACE: step-7 pre-monitor")
-	globalMonitor = health.New(health.Config{
-		RedisURL:      redisAddr,
-		RedisOptions:  rc.RawDB().Options(),
-		MinIOURL:      objectStoreHealthBase(cfg.BucketOverride),
-		FUSEPath:      cfg.FUSEPath,
-		NFSMountPoint: cfg.MountPoint,
-	})
+	globalMonitor = health.New(monitorConfig(cfg, redisAddr, rc.RawDB().Options()))
 	if selectedOwner != nil {
 		// The serving process has no child or Link node. Query only its
 		// selected owner for the original Wait and complete mount identity.
@@ -3534,8 +3542,11 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 }
 
 // quiesceServerThen calls uploadsHeld when no upload can begin any more, and
-// before it waits for the ones under way.
-func quiesceServerThen(deadline time.Duration, uploadsHeld func()) bool {
+// before it waits for the ones under way. The limit is for all its steps together,
+// without uploadsHeld.
+func quiesceServerThen(limit time.Duration, uploadsHeld func()) bool {
+	end := time.Now().Add(limit)
+	left := func() time.Duration { return max(time.Until(end), 50*time.Millisecond) }
 	globalMu.Lock()
 	mounted := globalMountPath != "" || globalNFSController != nil
 	globalMu.Unlock()
@@ -3543,7 +3554,7 @@ func quiesceServerThen(deadline time.Duration, uploadsHeld func()) bool {
 		jmlog.Error("shutdown incomplete: NFS mount must be unmounted before handler teardown")
 		return false
 	}
-	if !retireNFSMountFlights(deadline) {
+	if !retireNFSMountFlights(left()) {
 		jmlog.Error("shutdown incomplete: NFS mount attempt still in flight")
 		return false
 	}
@@ -3568,18 +3579,18 @@ func quiesceServerThen(deadline time.Duration, uploadsHeld func()) bool {
 	sweepDone := globalSpoolSweepDone
 	globalStopPending = true
 	globalMu.Unlock()
-	if preStopOwnerLoop != nil && !preStopOwnerLoop.stopWithin(deadline) {
+	if preStopOwnerLoop != nil && !preStopOwnerLoop.stopWithin(left()) {
 		jmlog.Error("shutdown incomplete: selected owner recovery callback still owns handler stores")
 		return false
 	}
-	if preStopFUSE != nil && !preStopFUSE.QuiesceRemountCallbacks(deadline) {
+	if preStopFUSE != nil && !preStopFUSE.QuiesceRemountCallbacks(left()) {
 		jmlog.Error("shutdown incomplete: FUSE recovery callback still owns handler stores")
 		return false
 	}
 	if preStopServer != nil {
 		jmlog.Info("shutdown step", "component", "server.Stop")
 		_ = preStopServer.DisableStart()
-		if !preStopServer.QuiesceClients(deadline) {
+		if !preStopServer.QuiesceClients(left()) {
 			jmlog.Error("shutdown incomplete: accepted NFS connections or RPCs still own handler stores")
 			return false
 		}
@@ -3590,9 +3601,11 @@ func quiesceServerThen(deadline time.Duration, uploadsHeld func()) bool {
 	if preStopDrainer != nil {
 		preStopDrainer.Stop(0)
 	}
+	asked := time.Now()
 	uploadsHeld()
+	end = end.Add(time.Since(asked)) // it ends an engine, which has its own limits
 	if sweepDone != nil {
-		timer := time.NewTimer(deadline)
+		timer := time.NewTimer(left())
 		select {
 		case <-sweepDone:
 			timer.Stop()
@@ -3603,16 +3616,16 @@ func quiesceServerThen(deadline time.Duration, uploadsHeld func()) bool {
 	}
 	// Owned pin work retains a bound-cache ticket. Cancel and join it before
 	// StopHandler waits for those tickets, while spool/FUSE remain published.
-	if preStopPrefetcher != nil && !preStopPrefetcher.StopWithin(deadline) {
+	if preStopPrefetcher != nil && !preStopPrefetcher.StopWithin(left()) {
 		jmlog.Error("shutdown incomplete: prefetch work still owns pin store and FUSE")
 		return false
 	}
 	if preStopServer != nil {
-		if !preStopServer.Handler().StopHandler() {
+		if !preStopServer.Handler().StopHandlerWithin(left()) {
 			jmlog.Error("shutdown incomplete: drainer still owns spool and metadata")
 			return false
 		}
-	} else if preStopDrainer != nil && !preStopDrainer.Stop(deadline) {
+	} else if preStopDrainer != nil && !preStopDrainer.Stop(left()) {
 		jmlog.Error("shutdown incomplete: drainer still owns spool and metadata")
 		return false
 	}
