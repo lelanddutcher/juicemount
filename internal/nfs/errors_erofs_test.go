@@ -126,7 +126,6 @@ func (erofsChanger) Chtimes(string, time.Time, time.Time) error { return leaseRe
 func (erofsChanger) Mknod(string, uint32, uint32, uint32) error { return leaseRefusal("mknod") }
 func (erofsChanger) Mkfifo(string, uint32) error                { return leaseRefusal("mkfifo") }
 func (erofsChanger) Socket(string) error                        { return leaseRefusal("socket") }
-func (erofsChanger) Link(string, string) error                  { return leaseRefusal("link") }
 
 type erofsHandler struct{ mockHandler }
 
@@ -178,9 +177,6 @@ func TestWriteHandlersReturnROFSOnEROFS(t *testing.T) {
 		}, nil, nil},
 		{"MKNOD sock", onMknod, func(t *testing.T) *bytes.Buffer {
 			return xdrBody(t, dirop("sock"), uint32(FTYPE_NF3SOCK), emptySattr)
-		}, nil, nil},
-		{"LINK", onLink, func(t *testing.T) *bytes.Buffer {
-			return xdrBody(t, dirop("hard"), emptySattr, []byte("f.bin/src"))
 		}, nil, nil},
 		{"REMOVE", onRemove, func(t *testing.T) *bytes.Buffer {
 			return xdrBody(t, dirop("old.mov"))
@@ -278,7 +274,6 @@ func (c followUpChanger) Chtimes(string, time.Time, time.Time) error { return le
 func (c followUpChanger) Mknod(p string, _, _, _ uint32) error       { c.fs.created[p] = true; return nil }
 func (c followUpChanger) Mkfifo(p string, _ uint32) error            { c.fs.created[p] = true; return nil }
 func (c followUpChanger) Socket(p string) error                      { c.fs.created[p] = true; return nil }
-func (c followUpChanger) Link(_, link string) error                  { c.fs.created[link] = true; return nil }
 
 type followUpHandler struct {
 	mockHandler
@@ -303,9 +298,6 @@ func TestWriteHandlersReturnROFSOnFollowUpEROFS(t *testing.T) {
 		{"CREATE close", onCreate, func(t *testing.T) *bytes.Buffer {
 			return xdrBody(t, dirop("new.mov"), uint32(CreateUnchecked), emptySattr)
 		}, "f.bin/new.mov"},
-		{"LINK attrs", onLink, func(t *testing.T) *bytes.Buffer {
-			return xdrBody(t, dirop("hard"), [7]uint32(chmodSattr), []byte("f.bin/src"))
-		}, "f.bin/hard"},
 		{"SYMLINK attrs", onSymlink, func(t *testing.T) *bytes.Buffer {
 			return xdrBody(t, dirop("ln"), [7]uint32(chmodSattr), []byte("target"))
 		}, "f.bin/ln"},
