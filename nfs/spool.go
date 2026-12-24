@@ -3616,9 +3616,17 @@ func (e *SpoolEntry) SealedEnd() int64 {
 // WriteAt only reaches the OS page cache). No-op once closed. Without this,
 // onCommit was a lie — a client told its fsync succeeded could lose
 // acknowledged bytes on power loss before the idle sweeper's finalize fsync.
-func (e *SpoolEntry) Sync() error {
+func (e *SpoolEntry) Sync() error { return e.syncAs(false) }
+
+// SyncWrite is Sync for a WRITE that asks for stable storage itself. Its answer
+// says as much about the bytes, but less about the end of the save (askedLocked).
+func (e *SpoolEntry) SyncWrite() error { return e.syncAs(true) }
+
+func (e *SpoolEntry) syncAs(byWrite bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.rec.byWrite = byWrite
+	defer func() { e.rec.byWrite = false }()
 	if e.closed || e.file == nil {
 		return nil
 	}

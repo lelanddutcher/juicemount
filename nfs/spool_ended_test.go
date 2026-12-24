@@ -715,3 +715,45 @@ func TestReservedSizeWaitsForItsBytes(t *testing.T) {
 	r.commit(again)
 	wantRow(t, r.closed("reserved.mov"), metadata.DrainReady, body)
 }
+
+// A client also sends a WRITE that asks to be safe itself, in the middle of a
+// file (seen in a power-cut run: the first 128 KiB of a file of 236 KB). It says
+// less than a COMMIT: a half file must not count as finished, and the COMMIT
+// after the rest still means what it says.
+func TestAStableWriteIsNoCommit(t *testing.T) {
+	body := randomBytes(101, 236_494)
+	stable := func(e *SpoolEntry) {
+		if err := e.SyncWrite(); err != nil {
+			t.Fatal(err)
+		}
+		e.MarkCommitted()
+	}
+	for what, c := range map[string]struct {
+		size     int
+		rest     func(r *crashRig, e *SpoolEntry)
+		finished bool
+	}{
+		"the middle of a file":        {128 << 10, func(*crashRig, *SpoolEntry) {}, false},
+		"the rest and a COMMIT":       {len(body), func(r *crashRig, e *SpoolEntry) { r.write(e, 128<<10, body[128<<10:]); r.commit(e) }, true},
+		"a COMMIT and no other bytes": {128 << 10, func(r *crashRig, e *SpoolEntry) { r.commit(e) }, true},
+		"all of a small file":         {50_001, func(*crashRig, *SpoolEntry) {}, true},
+	} {
+		r := newCrashRig(t)
+		marks := countSyncs(t, &testMarkSync)
+		e := r.create("a.mov")
+		r.write(e, 0, body[:min(c.size, 128<<10)])
+		stable(e)
+		c.rest(r, e)
+		if *marks != 0 {
+			t.Errorf("%s: %d flushes for marks", what, *marks)
+		}
+		r.otherBoot()
+		if report := r.start(false); report.WritingResumed == 1 != c.finished {
+			t.Fatalf("%s: %+v", what, report)
+		}
+		if c.finished {
+			wantRow(t, r.closed("a.mov"), metadata.DrainReady, body[:c.size])
+		}
+		testBootID.Store(nil)
+	}
+}

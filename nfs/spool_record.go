@@ -106,6 +106,8 @@ type recordState struct {
 	openEnded bool          // opened again with bytes after its record: only a COMMIT closes it
 	gapWait   bool          // opened again with gaps in its record: see gapsOverLocked
 	resent    bool          // openEnded or gapWait, and a WRITE has come since the start
+	byWrite   bool          // the flush that runs is the one of a stable WRITE, not of a COMMIT
+	noCommit  bool          // such a flush made the record, and a COMMIT could say more
 	durable   []spoolExtent // ranges that a flush which returned covers
 	size      int64         // the size at that flush; -1: there was none
 	fresh     []freshRange  // ranges written since
@@ -465,6 +467,10 @@ func crcOfRange(f io.ReaderAt, start, end int64) (uint32, error) {
 // about a save that went on after such a COMMIT once, that has gaps, or whose
 // size was set apart from its bytes. The caller holds e.mu.
 //
+// A WRITE that asks to be safe itself (DATA_SYNC, FILE_SYNC) is no COMMIT. A
+// client sends one in the middle of a file too, when it cleans its cache. Only a
+// last block that is half full says something then.
+//
 // A "._" file is the exception. The system writes the tags of a file into it one
 // after the other, each with its own COMMIT, and it is whole after each.
 func (e *SpoolEntry) askedLocked(r *spoolRecord) bool {
@@ -472,7 +478,7 @@ func (e *SpoolEntry) askedLocked(r *spoolRecord) bool {
 		return r.Size > 0 && r.whole()
 	}
 	return !e.rec.goesOn && !e.rec.grown && r.Size > 0 && r.whole() &&
-		(r.Size < unaskedCommitMin || r.Size%unaskedCommitBlock != 0)
+		(r.Size < unaskedCommitMin && !e.rec.byWrite || r.Size%unaskedCommitBlock != 0)
 }
 
 // commitLocked is the COMMIT of a save that is open: the record, then the one
@@ -496,7 +502,7 @@ func (e *SpoolEntry) commitLocked(closing bool) error {
 		// before stays true, and so does its mark.
 		return e.file.Sync()
 	}
-	if e.rec.has && !e.rec.open && !e.rec.soft && len(e.rec.fresh) == 0 && e.rec.size == e.writtenEnd && (e.rec.ownEnd || !closing) {
+	if e.rec.has && !e.rec.open && !e.rec.soft && len(e.rec.fresh) == 0 && e.rec.size == e.writtenEnd && (e.rec.ownEnd || !closing) && (!e.rec.noCommit || e.rec.byWrite) {
 		return e.file.Sync() // the record says it all already, and a note of it stays right
 	}
 	flags := uint64(recordFlushing)
@@ -613,6 +619,7 @@ func (e *SpoolEntry) flushedLocked(r *spoolRecord) {
 	e.rec.seq, e.rec.size, e.rec.open, e.rec.openEnded, e.rec.noSoft = r.Seq, e.writtenEnd, false, false, false
 	e.rec.soft, e.rec.gapWait, e.rec.resent = false, false, false
 	e.rec.ends, e.rec.ownEnd = r.Flags&(recordAsked|recordClosed) != 0, r.Flags&recordClosed != 0
+	e.rec.noCommit = e.rec.byWrite && !e.rec.ends
 	e.quietNoteLocked(r)
 }
 

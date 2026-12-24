@@ -198,10 +198,14 @@ func writeOnce(w *response, fs billy.Filesystem, fullPath string, req *writeArgs
 	// loss would lose acknowledged data.
 	stability := unstable
 	if req.How != uint32(unstable) {
-		if c, ok := fs.(Committer); ok {
-			if cErr := c.CommitFile(fullPath); cErr != nil {
-				return 0, unstable, writeRefusalStatus(cErr, NFSStatusIO)
-			}
+		var cErr error
+		if c, ok := fs.(StableWriter); ok {
+			cErr = c.CommitWrite(fullPath)
+		} else if c, ok := fs.(Committer); ok {
+			cErr = c.CommitFile(fullPath)
+		}
+		if cErr != nil {
+			return 0, unstable, writeRefusalStatus(cErr, NFSStatusIO)
 		}
 		stability = writeStability(req.How)
 	}

@@ -5337,6 +5337,16 @@ func (jfs *juiceFS) TruncateFile(filename string, size int64) (bool, error) {
 // not currently spooled (already drained, or spool disabled — those bytes are
 // durable via their own path), but for the date of an in-place save.
 func (jfs *juiceFS) CommitFile(path string) error {
+	return jfs.commitFile(path, (*SpoolEntry).Sync)
+}
+
+// CommitWrite implements internal/nfs.StableWriter: the same after a WRITE that
+// asks to be safe itself.
+func (jfs *juiceFS) CommitWrite(path string) error {
+	return jfs.commitFile(path, (*SpoolEntry).SyncWrite)
+}
+
+func (jfs *juiceFS) commitFile(path string, sync func(*SpoolEntry) error) error {
 	if err := jfs.handler.namespace.servingError(path); err != nil {
 		return err
 	}
@@ -5347,7 +5357,7 @@ func (jfs *juiceFS) CommitFile(path string) error {
 	}
 	if e, ok := spool.Index().Lookup(path); ok {
 		start := time.Now()
-		err := e.Sync()
+		err := sync(e)
 		// #105: mark committed so the sweeper finalizes even a large entry on the
 		// short idle — a Premiere save/export close finalizes ~seconds after its
 		// COMMIT instead of waiting the full window (safe via the reopen-defer).
