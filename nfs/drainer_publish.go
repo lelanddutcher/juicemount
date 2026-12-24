@@ -1003,6 +1003,9 @@ func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	if err != nil {
 		return weak, epoch
 	}
+	if base.Kind == metadata.SpoolBasePresent && d.nsRoute().active() { // baseNow has done it for the mount
+		base, _ = d.shownBase(strings.TrimPrefix(nfsPath, "/"), e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
+	}
 	return base, epoch
 }
 
