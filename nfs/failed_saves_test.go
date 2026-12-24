@@ -531,3 +531,38 @@ func TestNamesToShowFollowARenamedFolder(t *testing.T) {
 	drainPasses(t, d2, 2)
 	requireReads(t, next, "day 1/reel/a.prproj", string(old), "after the server was asked")
 }
+
+// A look asks the server for a file. Before the answer "no such file" comes, a
+// program renames the file and saves a new one under the name. The late answer
+// must not take the new save out of the folder: its upload could not end then.
+func TestLateAnswerAboutAFileLeavesTheNewSave(t *testing.T) {
+	for _, uploaded := range []bool{false, true} {
+		jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+		simulateNFSCreateThenWrite(t, jfs, "a.prproj", []byte("old"), 64<<10)
+		spool.sweepOnce(0)
+		waitUploaded(t, spool, d, 0)
+		asked := jfs.handler.store.LookupByPath("a.prproj")
+		if err := jfs.Rename("a.prproj", "old.prproj"); err != nil {
+			t.Fatal(err)
+		}
+		simulateNFSCreateThenWrite(t, jfs, "a.prproj", []byte("a new save"), 64<<10)
+		if uploaded {
+			spool.sweepOnce(0)
+			waitUploaded(t, spool, d, 0)
+		}
+		jfs.handler.dropPhantom(asked)
+		if jfs.handler.store.LookupByPath("a.prproj") == nil {
+			t.Fatalf("uploaded %v: the new save left the folder", uploaded)
+		}
+		spool.sweepOnce(0)
+		waitUploaded(t, spool, d, 0)
+		if got, err := os.ReadFile(filepath.Join(root, "a.prproj")); err != nil || string(got) != "a new save" {
+			t.Fatalf("uploaded %v: the server has %q, %v", uploaded, got, err)
+		}
+		if row := jfs.handler.store.LookupByPath("old.prproj"); row == nil {
+			t.Fatal("fixture: no row to drop")
+		} else if jfs.handler.dropPhantom(row); jfs.handler.store.LookupByPath("old.prproj") != nil {
+			t.Fatal("a file that the server does not have stays")
+		}
+	}
+}

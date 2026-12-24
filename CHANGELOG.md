@@ -21,6 +21,8 @@
 - A folder no longer shows a file of 0 bytes for a save that was not finished at
   a crash. The name shows the version on the server, if there is one, and can be
   used again. The unfinished save is in the menu.
+- A new save no longer disappears from its folder, and its upload no longer
+  hangs, when a program renamed the older file away a moment before.
 - A file on the server that an upload left half old and half new gives an I/O
   error on this Mac, under every name, and never opens as if it was whole. It
   opens again when an upload or another client writes or replaces it, or when you
