@@ -93,6 +93,7 @@ func (a *saveApp) dial() *saveClient {
 	if err != nil {
 		a.t.Fatal(err)
 	}
+	a.t.Cleanup(c.Close)
 	v, err := (&nfsc.Mount{Client: c}).Mount(a.srv.Handler().ExportPath(), rpc.NewAuthUnix("t", 0, 0).Auth())
 	if err != nil {
 		a.t.Fatal(err)
