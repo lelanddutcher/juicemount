@@ -377,10 +377,6 @@ type drainTarget struct {
 	path  string      // the pathname the bytes are written through
 	keep  int64       // f holds this row's bytes [0,keep) already (drain_resume.go)
 	stage *drainStage // nil when writing the existing destination in place
-	// conflict: the destination holds a file this row must not replace
-	// (H-8B base mismatch). The stage is published beside it as a conflict
-	// copy instead of at the destination.
-	conflict string
 	// direct: the name is free and the file small; drainDirect publishes it
 	// whole (no f, path or stage).
 	direct bool
@@ -478,31 +474,13 @@ func truncateUTF8(s string, n int) string {
 	return s[:n]
 }
 
-// conflictCopyMarker is in the last_error of every row whose bytes were
-// published as a conflict copy. Such a row is finished: RetryFailed skips it,
-// or a retry would publish a duplicate copy.
+// conflictCopyMarker is in the last_error of the rows that older versions left
+// when they published a conflict copy (now save_beside.go). Such a row is
+// finished: RetryFailed skips it, and the next start ends it.
 const conflictCopyMarker = "published as conflict copy"
 
 func isConflictCopyFailure(lastError string) bool {
 	return strings.Contains(lastError, conflictCopyMarker)
-}
-
-// installConflictCopy publishes the stage beside dest with a no-replace rename.
-func (d *Drainer) installConflictCopy(rt drainRoute, stage *drainStage, dest string) (string, error) {
-	host, now := drainConflictHost(), drainConflictNow()
-	var last error
-	for n := 1; n <= 9; n++ {
-		target := conflictCopyPath(dest, host, now, n)
-		err := d.nsRename(rt, stage.path, target, wire.RenameFlagNoReplace)
-		if err == nil {
-			return target, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-		last = err
-	}
-	return "", fmt.Errorf("drain install: no free conflict name for %q: %w", dest, last)
 }
 
 // beginInstallLease takes the same namespace lease the completion path takes.
@@ -772,15 +750,19 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 	if exactBaseRefusal {
 		logExactBaseRefusal(row, base, &st, accepted, lease, conflict)
 	}
-	if conflict == "" && err == nil && f != nil {
+	if conflict != "" {
+		d.saveBeside(rt, row, nil, dest, conflict)
+		return nil, nil, nil, false
+	}
+	if err == nil && f != nil {
 		d.recordInstalled(row, f)
 		return &drainTarget{f: f, path: dest, keep: keep}, nil, nil, true
 	}
-	if conflict == "" && replace == nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) {
+	if replace == nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) {
 		d.failTransient(row, fmt.Errorf("open existing dest: %w", err))
 		return nil, nil, nil, false
 	}
-	if conflict == "" && replace == nil && d.directEligible(row) {
+	if replace == nil && d.directEligible(row) {
 		return &drainTarget{direct: true}, nil, nil, true
 	}
 	instance, _ := d.instanceID()
@@ -789,11 +771,8 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		d.failTransient(row, fmt.Errorf("create drain stage: %w", err))
 		return nil, nil, nil, false
 	}
-	if conflict != "" {
-		log.Printf("drainer: row %d (%s) will publish a conflict copy: %s", row.ID, row.NFSPath, conflict)
-	}
 	stage.replace = replace
-	return &drainTarget{f: stage.f, path: stage.path, stage: stage, conflict: conflict}, nil, nil, true
+	return &drainTarget{f: stage.f, path: stage.path, stage: stage}, nil, nil, true
 }
 
 // stagedClaimAdoptable reports whether the name holds this row's own complete
@@ -945,12 +924,17 @@ func drainBaseAllowsInPlace(base metadata.SpoolBase, st *unix.Stat_t, tainted bo
 //     that the mirror's length and whole-second mtime (weak). See baseNow for a
 //     change that this Mac has not shown yet.
 //   - A mirror entry, offline: weak.
+//   - A teammate's version that no program here has read since a save of this Mac
+//     went beside it: a conflict, whatever the server has (file_conflicts.go).
 func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	leases := d.ProjectLeases()
 	epoch := leases.EpochFor(nfsPath)
 	leases.Touch(nfsPath)
 	if isDerivativePath(nfsPath) {
 		return metadata.SpoolBase{}, epoch
+	}
+	if d.spool.conflicts.unseen(strings.TrimPrefix(nfsPath, "/"), d.ns) != nil {
+		return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}, epoch
 	}
 	var e *metadata.Entry
 	if store := d.spool.Meta().Owner(); store != nil {
@@ -1051,46 +1035,6 @@ func lstatUnixWithTimeout(p string, timeout time.Duration) (unix.Stat_t, error, 
 	}
 }
 
-// publishConflictCopy installs a verified stage beside dest under the
-// install lease. The row is then retired exactly like installNewName's
-// conflict branch: failed with the published name, spool source retained.
-func (d *Drainer) publishConflictCopy(rt drainRoute, row *metadata.SpoolRow, stage *drainStage, dest, why string) {
-	op, ok := d.beginInstallLease(row)
-	if !ok {
-		stage.discard()
-		return
-	}
-	finish := func() {
-		if op != nil {
-			op.finish(nil)
-		}
-	}
-	claimed, err := d.drainStillClaimed(row)
-	if err != nil || !claimed {
-		finish()
-		stage.discard()
-		if err != nil {
-			d.failTransient(row, fmt.Errorf("recheck drain claim: %w", err))
-		} else {
-			log.Printf("drainer: row %d (%s) canceled before conflict install — stage discarded", row.ID, row.NFSPath)
-		}
-		return
-	}
-	published, cerr := d.installConflictCopy(rt, stage, dest)
-	if cerr == nil && op != nil {
-		op.mutated = true
-	}
-	finish()
-	if cerr != nil {
-		stage.discard()
-		d.failTransient(row, fmt.Errorf("install conflict copy: %w", cerr))
-		return
-	}
-	jmlog.Warn("drain: published a conflict copy instead of replacing a file this save did not expect",
-		"path", row.NFSPath, "conflict_copy", filepath.Base(published), "reason", why)
-	d.failPermanent(row, fmt.Sprintf("%s; %s %q", why, conflictCopyMarker, filepath.Base(published)))
-}
-
 // installNewName publishes a staged new file under the install lease. It
 // returns ok=false when it has already disposed of the row.
 func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *drainStage, dest string, tainted bool) bool {
@@ -1159,20 +1103,8 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 			d.failTransient(row, errDestinationChanging)
 			return false
 		case lerr == nil:
-			published, cerr := d.installConflictCopy(rt, stage, dest)
-			if cerr == nil && op != nil {
-				op.mutated = true
-			}
 			finish()
-			if cerr != nil {
-				stage.discard()
-				d.failTransient(row, fmt.Errorf("install conflict copy: %w", cerr))
-				return false
-			}
-			why := "the file this save replaces changed while it uploaded"
-			jmlog.Warn("drain: published a conflict copy instead of replacing a file this save did not expect",
-				"path", row.NFSPath, "conflict_copy", filepath.Base(published), "reason", why)
-			d.failPermanent(row, fmt.Sprintf("%s; %s %q", why, conflictCopyMarker, filepath.Base(published)))
+			d.saveBeside(rt, row, stage, dest, "the file this save replaces changed while it uploaded")
 			return false
 		case errors.Is(lerr, unix.ENOENT) || os.IsNotExist(lerr):
 			err = d.nsRename(rt, stage.path, dest, wire.RenameFlagNoReplace)
@@ -1247,16 +1179,8 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 			return false
 		}
 	}
-	published, cerr := d.installConflictCopy(rt, stage, dest)
 	finish()
-	if cerr != nil {
-		stage.discard()
-		d.failTransient(row, fmt.Errorf("install conflict copy: %w", cerr))
-		return false
-	}
-	// The bytes are safe beside dest. Completing the row would publish them at
-	// row.NFSPath, so retain the spool source and stop.
-	d.failPermanent(row, fmt.Sprintf("name created elsewhere while this new file drained; %s %q", conflictCopyMarker, filepath.Base(published)))
+	d.saveBeside(rt, row, stage, dest, "the name was created elsewhere while this new file drained")
 	return false
 }
 

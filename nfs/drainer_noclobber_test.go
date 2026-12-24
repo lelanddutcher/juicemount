@@ -239,7 +239,7 @@ func fixConflictClock(t *testing.T) {
 }
 
 // A new name that another writer creates while this drain copies is never
-// overwritten: the drain publishes a conflict copy and keeps its spool source.
+// overwritten: the save goes to a conflict copy.
 func TestDrainNewNameTakenPublishesConflictCopy(t *testing.T) {
 	fixConflictClock(t)
 	spool, d := newTestDrainer(t, DrainerConfig{})
@@ -264,12 +264,11 @@ func TestDrainNewNameTakenPublishesConflictCopy(t *testing.T) {
 	if got, err := os.ReadFile(conflict); err != nil || !bytes.Equal(got, ours) {
 		t.Fatalf("conflict copy: %d bytes err=%v", len(got), err)
 	}
-	row, _ := spool.Meta().Get(e.ID())
-	if row == nil || row.DrainState == metadata.DrainDone {
-		t.Fatalf("conflict-published row must not complete at the original name: %+v", row)
+	if row, _ := spool.Meta().Get(e.ID()); row != nil && row.NFSPath == name {
+		t.Fatalf("the save must not complete at the name of the other file: %+v", row)
 	}
-	if _, err := os.Stat(e.SpoolFilePath()); err != nil {
-		t.Fatalf("spool source must be retained: %v", err)
+	if c := wentBeside(t, spool, name); c.Copy != conflictCopyPath(name, "mac2", drainConflictNow(), 1) {
+		t.Fatalf("the record names %q", c.Copy)
 	}
 	assertNoDrainStages(t, filepath.Dir(dest))
 }

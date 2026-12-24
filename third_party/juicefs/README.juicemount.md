@@ -353,3 +353,13 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **What changes.** The refresh message (patch 0031) marks the writer before it asks the server. When the writer had nothing to send then and did nothing since, and the server's file is shorter, the writer takes the server's length (`pkg/vfs/jm_writer_length.go`). `fileWriter` counts its writes and truncates for that. A write on its way still counts, and a longer file needs nothing.
 - **Gates.** `pkg/vfs/jm_writer_length_test.go`, run with `-race`; check 17 of the Mac run.
 - **Version.** The build suffix moved to `-jm31`. The app works with an older juicefs; the fault is then still there.
+
+## Patch 0048
+
+`patches/0048-compare-in-the-rename.patch` lets a rename replace only the file that its caller looked at.
+- **The fault.** The app looks at the server's file, and then renames its upload over the name. Another client's file could take the name in between. The rename then removed a version that nobody had seen. `rename(2)` cannot say which file it expects.
+- **The message.** 1109 `JMRenameExpect` (`pkg/vfs/jm_rename_expect.go`) says, for the inode that the next rename moves, what the file at the new name must be: its inode, mtime, ctime (0: not known) and length. It asks the server nothing.
+- **The comparison** is inside the transaction of the rename (`doRename`, `pkg/meta/redis_jm_rename_expect.go`), which has read and WATCHed the name and that file already, so it costs no round trip. Another file, another state of it, or no file: `EBUSY`, and nothing has changed. An expectation ends with its rename. At most 1024 wait, and old ones go after an hour.
+- **Uploads fail closed.** A source whose name starts like the app's upload stages (`._.juicemount-streaming-drain-`) replaces nothing when this process has no expectation for it. So a juicefs that started again between the message and the rename does not replace blindly.
+- **Gates.** `pkg/meta/redis_jm_rename_expect_test.go` (`TestJMRenameExpect*`, against Redis, with another client's change inside the transaction) and `pkg/vfs/jm_rename_expect_test.go` (`TestJMControlRenameExpect`), run with `-race`; `test/two-macs`, case `rename`/`same`.
+- **Version.** The build suffix moved to `-jm34` (0046 and 0047 belong to other changes). The app works with an older juicefs, and then has the short moment again; it says so once in its log.

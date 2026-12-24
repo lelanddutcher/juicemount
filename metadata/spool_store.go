@@ -564,6 +564,13 @@ func (s *SpoolStore) MigrateActivePaths(oldPath, newPath string) ([]SpoolPathMig
 // Every migrated row also leaves any project wait: its project may have
 // changed with its path.
 func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64)) ([]SpoolPathMigration, error) {
+	return s.migrateActive(oldPath, newPath, 0, resolve, nil)
+}
+
+// migrateActive is MigrateActivePathsWithBase. With only (not 0) it moves that row
+// and no other one. also runs in the same transaction, for each moved row.
+func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64),
+	also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
 	if oldPath == "" || oldPath == newPath {
 		return nil, nil
 	}
@@ -598,12 +605,12 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
 		 FROM spool_entries
 			 WHERE drain_state IN ('writing','ready','draining') AND retired_by=0
-		   AND (nfs_path = ? OR substr(nfs_path, 1, ?) = ?)`,
+		   AND (nfs_path = ? OR substr(nfs_path, 1, ?) = ?) AND (? = 0 OR id = ?)`,
 		// substr counts CHARACTERS, len() counts BYTES (adversarial-review
 		// BUG B): a multi-byte dir name ("vidéos/") made the byte length
 		// overshoot the rune count, so the prefix never matched and a
 		// unicode directory rename silently migrated zero children.
-		oldPath, utf8.RuneCountInString(prefix), prefix,
+		oldPath, utf8.RuneCountInString(prefix), prefix, only, only,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("spool migrate-paths select %q: %w", oldPath, err)
@@ -783,6 +790,13 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 	// folder, or it would create that folder with a new inode.
 	if _, err := movePendingDirsTx(tx, oldPath, newPath); err != nil {
 		return nil, err
+	}
+	if also != nil {
+		for _, m := range out {
+			if err := also(tx, m); err != nil {
+				return nil, fmt.Errorf("spool migrate-paths: %w", err)
+			}
+		}
 	}
 	// Moved rows may have left (or entered) a pending folder: drop their
 	// waiting marks; the next listing sets them again where they still hold.

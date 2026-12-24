@@ -75,6 +75,10 @@ const (
 	// pages after another client changed it (JuiceMount patch 0031,
 	// pkg/vfs/jm_refresh.go).
 	JMRefreshInode = 1107
+	// JMRenameExpect says what the file that a rename replaces must still be
+	// (JuiceMount patch 0048, pkg/vfs/jm_rename_expect.go). 1108 is
+	// JMAskAhead (patch 0046).
+	JMRenameExpect = 1109
 )
 
 const (

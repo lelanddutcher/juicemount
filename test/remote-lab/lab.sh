@@ -11,6 +11,9 @@
 #                             mount a real server's volume through the wan
 #                             instead (set up with JMLAB_REALNAS=1; see README)
 #   lab.sh umount             unmount the client
+#   lab.sh door near|far|cut IP
+#                             the way of a real Mac to the server (set up with
+#                             JMLAB_DOOR=<this host's address>; lib/door.sh)
 #   lab.sh exec CMD...        run a command in the client container
 #   lab.sh proxy-counter      the RESP proxy's command/flush counters (JSON)
 #   lab.sh cc                 TCP congestion control of silo, respproxy, client
@@ -50,6 +53,13 @@ dc() {
   # JMLAB_ROAM=1 at setup: a second router for path changes (compose.roam.yml,
   # driven by experiments/roam-lab.sh).
   [ ! -f "$STATE/roam" ] || files+=(-f "$HERE/compose.roam.yml")
+  # JMLAB_DOOR=ADDRESS at setup: published ports for real Macs
+  # (compose.doors.yml). Its address is kept in .state/door.
+  local door="${JMLAB_DOOR:-}"
+  if [ -f "$STATE/door" ]; then
+    files+=(-f "$HERE/compose.doors.yml")
+    [ -n "$door" ] || door="$(cat "$STATE/door")"
+  fi
   # JMLAB_REALNAS=1 at setup: the alias of a real server (compose.realnas.yml).
   # Its address is kept in .state/realnas (git-ignored), never in the repo.
   local realnas_host="${JMLAB_REALNAS_HOST:-}"
@@ -57,7 +67,7 @@ dc() {
     files+=(-f "$HERE/compose.realnas.yml")
     [ -n "$realnas_host" ] || realnas_host="$(cat "$STATE/realnas")"
   fi
-  JMLAB_REALNAS_HOST="$realnas_host" JMLAB_COMMIT="$(git -C "$HERE" rev-parse HEAD 2>/dev/null || printf '%040d' 0)" \
+  JMLAB_DOOR="$door" JMLAB_REALNAS_HOST="$realnas_host" JMLAB_COMMIT="$(git -C "$HERE" rev-parse HEAD 2>/dev/null || printf '%040d' 0)" \
     docker compose "${files[@]}" --env-file "$ENV_FILE" "$@"
 }
 in_client() { dc exec -T client "$@"; }
@@ -202,6 +212,7 @@ case "$cmd" in
       (umask 077 && printf '%s\n' "$JMLAB_REALNAS_HOST" > "$STATE/realnas")
       log "with the real-server alias at ${JMLAB_REALNAS_IP:-10.231.10.50} (compose.realnas.yml)"
     fi
+    [ -z "${JMLAB_DOOR:-}" ] || (umask 077 && printf '%s\n' "$JMLAB_DOOR" > "$STATE/door")
     log "building images and starting project $JMLAB_PROJECT"
     dc up -d --build --wait --quiet-pull >&2
     nas_offloads_off
@@ -242,6 +253,10 @@ case "$cmd" in
     do_mount "${rn_cold:---warm}" "$rn_meta" "${rn_flags[@]}"
     ;;
   umount) do_umount ;;
+  door)
+    [ -f "$STATE/door" ] || die "the lab was not set up with JMLAB_DOOR"
+    dc exec -T door /lab/lib/door.sh "$@"
+    ;;
   exec) in_client "$@" ;;
   proxy-counter)
     docker exec "$(dc ps -q respproxy)" wget -q -O - http://127.0.0.1:9180/counter
@@ -267,5 +282,5 @@ case "$cmd" in
     rm -rf "$STATE"
     log "down: project $JMLAB_PROJECT removed"
     ;;
-  *) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
