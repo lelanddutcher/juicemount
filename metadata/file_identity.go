@@ -99,36 +99,88 @@ func (s *Store) noteFileLocked(name string, inode, volumeInode uint64) {
 	if inode <= 1 || volumeInode <= 1 || volumeInode&localInode != 0 {
 		return
 	}
-	f := &s.fileInodes
-	to, _ := f.of(volumeInode)
-	if was, ok := f.apart[inode]; ok {
-		if was != volumeInode { // a save of this file was uploaded as a new one
-			delete(f.apart, inode)
-			set(&f.local, inode, to)
-			s.logHandleLocked(logApartDrop, inode, 0, "")
-			s.logHandleLocked(logLocalSet, inode, to, "")
-		}
+	changes := s.fileInodes.sameFile(inode, volumeInode)
+	if len(changes) == 0 {
 		return
 	}
-	file, known := f.of(inode)
-	if file == to {
-		return
-	}
-	if !known {
+	if changes[0].kind == logLocalSet {
 		if _, held := s.syntheticHandles[inode]; !held {
 			if name == "" {
 				return
 			}
 			s.recordSyntheticHandleLocked(inode, name)
 		}
-		set(&f.local, inode, to)
-		s.logHandleLocked(logLocalSet, inode, to, "")
+	}
+	for _, c := range changes {
+		s.fileInodes.apply(c.kind, c.a, c.v)
+	}
+	s.logIdentitiesLocked(changes)
+}
+
+// identityChange is one change of fileIdentities, as the handle log has it.
+type identityChange struct {
+	kind byte
+	a, v uint64
+}
+
+// sameFile returns the changes that make inode and volumeInode, the volume's number of
+// it, numbers of one file.
+func (f *fileIdentities) sameFile(inode, volumeInode uint64) []identityChange {
+	to, _ := f.of(volumeInode)
+	if was, ok := f.apart[inode]; ok {
+		if was == volumeInode {
+			return nil
+		}
+		// A save of this file was uploaded as a new one.
+		return []identityChange{{logApartDrop, inode, 0}, {logLocalSet, inode, to}}
+	}
+	file, known := f.of(inode)
+	if file == to {
+		return nil
+	}
+	if !known {
+		return []identityChange{{logLocalSet, inode, to}}
+	}
+	return []identityChange{{logNewestSet, file, f.now(to)}, {logVolumeSet, to, file}}
+}
+
+// apply makes one change. false: it is not one of fileIdentities.
+func (f *fileIdentities) apply(kind byte, a, v uint64) bool {
+	switch kind {
+	case logLocalSet:
+		set(&f.local, a, v)
+	case logLocalDrop:
+		delete(f.local, a)
+	case logVolumeSet:
+		set(&f.volume, a, v)
+	case logNewestSet:
+		set(&f.newest, a, v)
+	case logApartSet:
+		set(&f.apart, a, v)
+	case logApartDrop:
+		delete(f.apart, a)
+	default:
+		return false
+	}
+	return true
+}
+
+// logUploads writes to the handle log, before the commit, which new numbers the
+// uploads that it ends have made. If the service dies between the commit and the change
+// of the maps, the row has the new number already, and a program that has the file open
+// still has the old one. The uploads are on the volume, so it is true in any case.
+func (s *Store) logUploads(items []DrainCommitItem, results []DrainCommitResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handles == nil {
 		return
 	}
-	set(&f.newest, file, f.now(to))
-	set(&f.volume, to, file)
-	s.logHandleLocked(logNewestSet, file, f.now(to), "")
-	s.logHandleLocked(logVolumeSet, to, file, "")
+	for i, it := range items {
+		landed := backingInode(it.BackingIdentity)
+		if e := s.pathCache[it.NFSPath]; results[i].Done && e != nil && landed > 1 {
+			s.logIdentitiesLocked(s.fileInodes.sameFile(it.saveInode(e.Inode), landed))
+		}
+	}
 }
 
 // NoteFileInode records that the file at name, which the mirror and its handles
@@ -195,7 +247,8 @@ func backingInode(identity string) uint64 {
 // change the number. An NFS client takes a file whose number changes for another
 // file, and a program that has it open gets "stale file handle". The handle, the
 // attributes and the folder listing of a name all have this number.
-// It lives as long as this server: after a restart every handle is new.
+// It lives as long as the export: after a stop every handle is new. After a crash with
+// the mount still there the handle log brings it back (handle_log.go).
 //
 // Not while another row has it: the volume can still have the former version, under
 // another name. A local number is shown as it is.

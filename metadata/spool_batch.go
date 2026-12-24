@@ -266,6 +266,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		results[i].BackingIdentity = it.BackingIdentity
 	}
 
+	s.logUploads(items, results)
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("batch drain complete commit: %w", err)
 	}

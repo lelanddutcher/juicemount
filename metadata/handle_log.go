@@ -84,12 +84,27 @@ func appendHandleRecord(b []byte, kind byte, a, v uint64, path string) []byte {
 
 // logHandleLocked appends one change. The caller holds s.mu.
 func (s *Store) logHandleLocked(kind byte, a, v uint64, path string) {
-	h := s.handles
-	if h == nil {
+	if s.handles == nil {
 		return
 	}
-	rec := appendHandleRecord(make([]byte, 0, 32+len(path)), kind, a, v, path)
-	n, err := h.f.Write(rec)
+	s.writeHandleLogLocked(appendHandleRecord(make([]byte, 0, 32+len(path)), kind, a, v, path))
+}
+
+// logIdentitiesLocked appends changes that belong together, in one write.
+func (s *Store) logIdentitiesLocked(changes []identityChange) {
+	if s.handles == nil || len(changes) == 0 {
+		return
+	}
+	var b []byte
+	for _, c := range changes {
+		b = appendHandleRecord(b, c.kind, c.a, c.v, "")
+	}
+	s.writeHandleLogLocked(b)
+}
+
+func (s *Store) writeHandleLogLocked(records []byte) {
+	h := s.handles
+	n, err := h.f.Write(records)
 	h.size += int64(n)
 	if err != nil {
 		jmlog.Warn("the handle log cannot be written; it ends here", "error", err.Error())
@@ -185,20 +200,10 @@ func (s *Store) replayHandleLogLocked(path string) (int, error) {
 			s.syntheticHandles[a] = string(name)
 		case logHandleDrop:
 			delete(s.syntheticHandles, a)
-		case logLocalSet:
-			set(&f.local, a, v)
-		case logLocalDrop:
-			delete(f.local, a)
-		case logVolumeSet:
-			set(&f.volume, a, v)
-		case logNewestSet:
-			set(&f.newest, a, v)
-		case logApartSet:
-			set(&f.apart, a, v)
-		case logApartDrop:
-			delete(f.apart, a)
 		default:
-			return n, nil
+			if !f.apply(kind, a, v) {
+				return n, nil
+			}
 		}
 	}
 }
