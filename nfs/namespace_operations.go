@@ -25,6 +25,7 @@ type namespaceCoordinator struct {
 	// settle makes the mirror agree with the volume at names whose operation
 	// ended failed (namespace_settle.go). nil: such names stay held.
 	settle func(names []string) error
+	turns  *continuationGate // of the WRITEs in place; nil: no request waits (write_turn.go)
 	// Tests install immutable phase barriers before starting any operations.
 	phase func(string, string)
 }
@@ -50,7 +51,7 @@ func cleanNamespaceName(name string) string {
 }
 
 func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) error {
-	active := false
+	active, shown := false, !allActive
 	for op, names := range c.active {
 		if !allActive && !op.failed && !op.blocksReads {
 			continue
@@ -58,7 +59,7 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 		for _, held := range names {
 			if op.failed && op.tryLaterLocked() {
 				if namespaceCovers(name, held, op.shallow) {
-					active = true
+					active, shown = true, false
 				}
 				continue
 			}
@@ -80,7 +81,7 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 				// made LOOKUP answer NOENT for every folder above the file
 				// for the 4–9 s an abroad save takes (StatCacheOnly).
 				if namespaceCovers(name, held, op.shallow) {
-					active = true
+					active, shown = true, shown && op.keepsSize
 				}
 				continue
 			}
@@ -93,7 +94,7 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 		if !allActive {
 			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceServingBlocked)
 		}
-		return errFUSETimeout
+		return c.busy(name, shown)
 	}
 	return nil
 }
@@ -124,7 +125,7 @@ func (r *readAdmission) checkLocked() error {
 		return err
 	}
 	if r.epoch.generation != r.generation {
-		return errFUSETimeout
+		return r.owner.busy(r.name, false)
 	}
 	return nil
 }
@@ -166,6 +167,7 @@ type namespaceOperation struct {
 	// operation.
 	settle      func() error
 	blocksReads bool // guarded by owner.mu
+	keepsSize   bool // guarded by owner.mu; a WRITE inside the file (write_turn.go)
 	// settles marks a failed in-place write that the drainer may take over
 	// (reclaim) and settle from the server's file.
 	settles bool // guarded by owner.mu
@@ -181,9 +183,11 @@ type namespaceOperation struct {
 	completed func()
 }
 
-func (op *namespaceOperation) blockReads() {
+func (op *namespaceOperation) blockReads() { op.blockReadsOf(false) }
+
+func (op *namespaceOperation) blockReadsOf(keepsSize bool) {
 	op.owner.mu.Lock()
-	op.blocksReads = true
+	op.blocksReads, op.keepsSize = true, keepsSize
 	op.owner.mu.Unlock()
 }
 

@@ -49,13 +49,30 @@ func (f *writeFile) BeginReadAdmission() (func() error, func(), error) {
 	return r.check, r.release, nil
 }
 
+// descriptorInfo is the file behind the descriptor. The pool keeps a descriptor
+// that wrote, also when another client then deletes or replaces its file. The
+// server knows that file no more, and the mount says "no such file"; macFUSE says
+// "device not configured" from then on. That is a conflict like a descriptor of
+// another file, and not the state of the name: the name has to be opened again.
+func (f *writeFile) descriptorInfo() (os.FileInfo, error) {
+	stat := (*os.File).Stat
+	if f.handler.testWriteFDStat != nil {
+		stat = f.handler.testWriteFDStat
+	}
+	info, err := stat(f.File)
+	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.ESTALE) {
+		return nil, fmt.Errorf("%w: the open file is gone: %v", metadata.ErrMirrorConflict, err) // not ErrNotExist: the name can have a file
+	}
+	return info, err
+}
+
 // bind runs while the foreground namespace owns this pathname. The mirror
 // token is not a backing identity: pooled descriptors must be checked too.
 func (f *writeFile) bind(expected metadata.MirrorToken) error {
 	if expected.Incarnation == "" {
 		return metadata.ErrMirrorConflict
 	}
-	info, err := f.File.Stat()
+	info, err := f.descriptorInfo()
 	if err != nil {
 		return err
 	}
@@ -91,7 +108,7 @@ func (f *writeFile) validateBinding() (metadata.MirrorToken, error) {
 	if f.bound.Incarnation == "" || expected.Incarnation != f.bound.Incarnation || expected.Path != f.bound.Path {
 		return metadata.MirrorToken{}, metadata.ErrMirrorConflict
 	}
-	info, err := f.File.Stat()
+	info, err := f.descriptorInfo()
 	if err != nil {
 		return metadata.MirrorToken{}, err
 	}
@@ -459,7 +476,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if err != nil {
 		return 0, req.sendAgain(f.name, err) // no byte is written yet
 	}
-	op.blockReads()
+	op.blockReadsOf(m.TargetEOF == oldEOF)
 	op.poison = true
 	defer f.settleFailedMutation(op)
 	if hook := f.handler.testBeforeInPlaceMutation; hook != nil {

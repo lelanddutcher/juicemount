@@ -1,76 +1,73 @@
 package metadata
 
 import (
-	"fmt"
-	"sync/atomic"
+	"io/fs"
+	"maps"
+	"os"
+	"slices"
 	"testing"
 	"time"
 )
 
-// A teammate saves a file, or renames another one to its name, while a save of
-// it waits on this Mac. The row keeps this Mac's save. When the save is over the
-// folder is read, so the teammate's file shows when the upload was given up.
-func TestTeammatesEventLeavesAnUnsentSave(t *testing.T) {
-	for _, op := range []string{"update", "create", "rename"} {
-		for _, size := range []int64{70, 9999} { // smaller and larger than this Mac's
-			t.Run(fmt.Sprintf("%s to %d bytes", op, size), func(t *testing.T) {
-				l := newFeedLab(t)
-				const p, mine = "media/edited.mov", 5555
-				l.tree.put(10, "edited.mov", feedChild{inode: 16, size: 50})
-				l.tree.put(10, "other.mov", feedChild{inode: 17, size: size})
-				var pending atomic.Bool
-				l.rc.SetSpoolGuard(func(q string) bool { return q == p && pending.Load() })
-				l.start()
-				l.sees(p, 50)
-				st := l.rc.store
-				pending.Store(true)
-				if err := st.SetSizeExact(p, mine, time.Unix(1700000101, 0)); err != nil {
-					t.Fatal(err)
+// An event with a temporary inode is about a save that is not uploaded yet, or
+// about a file whose inode the sender does not know. The list must not promise its
+// size: the server still has the former version. The folder is read instead.
+func TestAnEventAboutAnUnsentSaveChangesNoRow(t *testing.T) {
+	const temporary = 1<<63 | 5
+	then := time.Unix(1700000000, 123)
+	event := MetadataEvent{Size: 200, Mtime: 1700000900, Inode: temporary, Origin: "other"}
+	was := map[string]string{"dir/x": "inode 7, 100 bytes"}
+	for what, tc := range map[string]struct {
+		op, path, old string
+		want          map[string]string
+		reads         []uint64
+	}{
+		"saved":                          {"create", "dir/x", "", was, []uint64{2}},
+		"changed":                        {"update", "dir/x", "", was, []uint64{2}},
+		"new":                            {"create", "dir/new", "", was, []uint64{2}},
+		"its temporary file gets a name": {"rename", "dir/x", "to/tmp", was, []uint64{2, 3}},
+		// The file that we know moved. Its bytes are not those of the save.
+		"renamed": {"rename", "dir/y", "dir/x", map[string]string{"dir/y": "inode 7, 100 bytes"}, []uint64{2}},
+	} {
+		t.Run(what, func(t *testing.T) {
+			rc, _ := echoClient(t, MakeEntry("dir/x", false, 100, then, 7))
+			var reads []uint64
+			read := requeueFunc(func(inode uint64) { reads = append(reads, inode) })
+			rc.keyspaceRequeue.Store(&read)
+			evt := event
+			evt.Op, evt.Path, evt.OldPath = tc.op, tc.path, tc.old
+			rc.applyEvent(evt)
+			if got := listed(t, rc.store, "dir"); !maps.Equal(got, tc.want) {
+				t.Errorf("the folder lists %v, want %v", got, tc.want)
+			}
+			for name := range tc.want {
+				if at := rc.store.LookupByPath(name).Mtime; !at.Equal(then) {
+					t.Errorf("%s has the date %v, want %v", name, at, then)
 				}
-				evt := MetadataEvent{Op: op, Path: p, Size: size, Mtime: 1700000200, Inode: 16}
-				if op == "rename" {
-					evt.OldPath, evt.Inode = "media/other.mov", 17
-					l.tree.del(10, "other.mov")
-				}
-				l.tree.put(10, "edited.mov", feedChild{inode: evt.Inode, size: size, mtime: 1700000200})
-				l.rc.applyEvent(evt)
-				for end := time.Now().Add(attrRetryBase + 500*time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
-					if e := st.LookupByPath(p); e == nil || e.Size != mine || e.Mtime.Unix() != 1700000101 {
-						t.Fatalf("the save that waits: %+v", e)
-					}
-				}
-				if e := st.LookupByPath("media/other.mov"); (e == nil) != (op == "rename") {
-					t.Errorf("the other file: %+v", e)
-				}
-				pending.Store(false) // given up: the server says nothing more
-				l.sees(p, size)
-			})
+			}
+			if slices.Sort(reads); !slices.Equal(slices.Compact(reads), tc.reads) {
+				t.Errorf("the folders %v are read, want %v", reads, tc.reads)
+			}
+		})
+	}
+	// Without a push session nobody would read the folder. Folders and symlinks
+	// have no bytes that could be missing.
+	for what, evt := range map[string]MetadataEvent{
+		"no push session": {Path: "dir/x"},
+		"a folder":        {Path: "dir/new", IsDir: true},
+		"a symlink":       {Path: "dir/new", IsSymlink: true},
+	} {
+		rc, _ := echoClient(t, MakeEntry("dir/x", false, 100, then, 7))
+		if what == "no push session" {
+			rc.keyspaceRequeue.Store(nil)
 		}
-	}
-}
-
-// A save that failed is kept on this Mac but sends nothing. The name shows the
-// server's file, for an event and for a read of the folder.
-func TestTeammatesEventShowsOverAFailedSave(t *testing.T) {
-	l := newFeedLab(t)
-	const p = "media/edited.mov"
-	l.tree.put(10, "edited.mov", feedChild{inode: 16, size: 50})
-	var failed atomic.Bool
-	l.rc.SetSpoolGuard(func(q string) bool { return q == p && failed.Load() })
-	l.rc.SetUploadProbe(func(string) bool { return false })
-	l.start()
-	l.sees(p, 50)
-	failed.Store(true)
-	l.tree.put(10, "edited.mov", feedChild{inode: 16, size: 9999, mtime: 1700000200})
-	l.rc.applyEvent(MetadataEvent{Op: "update", Path: p, Size: 9999, Mtime: 1700000200, Inode: 16})
-	if e := l.rc.store.LookupByPath(p); e == nil || e.Size != 9999 {
-		t.Errorf("after the event: %+v", e)
-	}
-	l.tree.put(10, "edited.mov", feedChild{inode: 16, size: 120, mtime: 1700000300})
-	if err := l.rc.reconcileDir(10); err != nil {
-		t.Fatal(err)
-	}
-	if e := l.rc.store.LookupByPath(p); e == nil || e.Size != 120 {
-		t.Errorf("after the folder was read: %+v", e)
+		evt.Op, evt.Size, evt.Mtime, evt.Inode, evt.Origin = "create", 200, 1700000900, temporary, "other"
+		rc.applyEvent(evt)
+		e := rc.store.LookupByPath(evt.Path)
+		if e == nil || e.Inode != temporary {
+			t.Errorf("%s: the row is %+v, want the event's", what, e)
+		} else if evt.IsSymlink && e.Mode&fs.ModeType != os.ModeSymlink {
+			t.Errorf("%s: mode %v", what, e.Mode)
+		}
 	}
 }

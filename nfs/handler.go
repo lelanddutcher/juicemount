@@ -84,6 +84,7 @@ type JuiceMountHandler struct {
 	testAfterInPlaceMutation   func(path, operation string)
 	testReadAfterAdmission     func(path string)
 	testCacheBeforeIdentity    func(path string)
+	testWriteFDStat            func(f *os.File) (os.FileInfo, error)
 	testReadAfterServingCheck  func(path string)
 	// testAfterInPlaceReadBound runs between the pre-read in-place hole check
 	// and the content read (B-9 mid-read hole race).
@@ -126,6 +127,7 @@ type JuiceMountHandler struct {
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
 	continuations          continuationGate
+	writeTurns             continuationGate // write_turn.go
 	refusedWrites          refusedWrites
 	metadataPrepareMu      sync.Mutex
 	metadataPrepareStop    chan struct{}
@@ -1109,6 +1111,8 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		// metadata/foreground_owner.go).
 		store.SetForegroundOwner(h.namespace.ownsForBackground)
 		h.namespace.settle = h.settleNames
+		h.writeTurns.limit = writeTurnWaiterCap
+		h.namespace.turns = &h.writeTurns
 		h.loadDirListingRecords()
 	}
 
@@ -2417,10 +2421,11 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	demandDone := h.beginDemandStop()
 	refreshDone := h.beginDirRefreshStop()
 	h.continuations.beginStop()
+	h.writeTurns.beginStop()
 	if !h.namespace.stop(deadline) {
 		return false
 	}
-	if !h.continuations.stop(deadline) {
+	if !h.continuations.stop(deadline) || !h.writeTurns.stop(deadline) {
 		return false
 	}
 	select {
@@ -3208,6 +3213,9 @@ type juiceFS struct {
 	// retryPrincipal is the RPC credential of the request this value serves
 	// (defense in depth only); see SetMutationPrincipal.
 	retryPrincipal string
+	// hasTurn: the request is a WRITE that has the turn of its file
+	// (write_turn.go). It may wait longer for the open.
+	hasTurn bool
 }
 
 // deletedHandleFS represents a recently-unlinked AppleDouble file or removed
@@ -3345,7 +3353,7 @@ func (jfs *juiceFS) rootFileInfo() os.FileInfo {
 
 func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
-		return nil, err
+		return jfs.beforeTheWrite(filename, err)
 	}
 	if filename == "" || filename == "." || filename == "/" {
 		return jfs.rootFileInfo(), nil
@@ -3644,7 +3652,7 @@ func fallbackStatError(filename string, err error, ok bool) error {
 // existence-of-handle implies existence-of-entry in the common case.
 func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
-		return nil, err
+		return jfs.beforeTheWrite(filename, err)
 	}
 	if filename == "" || filename == "." || filename == "/" {
 		return jfs.rootFileInfo(), nil
@@ -4500,8 +4508,9 @@ func (jfs *juiceFS) HeldName(filename string) error {
 // non-existence; use only where an optimistic "not present locally → proceed"
 // is correct (a CREATE whose fs.Create is the real arbiter).
 func (jfs *juiceFS) StatCacheOnly(filename string) (os.FileInfo, bool) {
-	if jfs.handler.namespace.servingError(filename) != nil {
-		return nil, false
+	if err := jfs.handler.namespace.servingError(filename); err != nil {
+		info, err := jfs.beforeTheWrite(filename, err)
+		return info, err == nil
 	}
 	filename = strings.TrimPrefix(filename, "/")
 	if spool := jfs.handler.spool.Load(); spool != nil {
@@ -4684,7 +4693,11 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			return f, jfs.sendAgain(filename, err)
 		}
 		if cohort == nil {
-			deadline = time.Now().Add(mutationOpTimeout())
+			wait := mutationOpTimeout()
+			if jfs.hasTurn {
+				wait = max(wait, turnOpenWait)
+			}
+			deadline = time.Now().Add(wait)
 		}
 		return runNamespaceOperationUntil(jfs.handler, []string{filename}, deadline, open, closeNamespaceFile)
 	}
@@ -6903,6 +6916,13 @@ func readRefOf(ino uint64, name string) NodeRef {
 	return NodeRef{Ino: ino, RelPath: name}
 }
 
+// openInode is the number of the file that f reads from, 0 when none is open.
+func (f *cachedFile) openInode() uint64 {
+	f.fdMu.Lock()
+	defer f.fdMu.Unlock()
+	return f.lease.Ino()
+}
+
 // retainLease returns a reference of the read handle that outlives Close: a
 // pread or stat that times out keeps running on its handle, which must stay
 // open until it returns. Nothing reads f.lease outside fdMu.
@@ -7882,7 +7902,7 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 	if n == 0 && prematureFUSEEOF(n, err, off, f.fileSize) {
 		metrics.Default().IncReadFail()
 		jmlog.Warn("premature EOF before fileSize after retries; surfacing EIO not truncating EOF",
-			"path", f.name, "off", off, "fileSize", f.fileSize)
+			"path", f.name, "off", off, "fileSize", f.fileSize, "inode", f.inode, "open_inode", f.openInode())
 		err = io.ErrUnexpectedEOF
 	}
 	// A PARTIAL read with a transient error (n>0, non-EOF, non-offline): the n

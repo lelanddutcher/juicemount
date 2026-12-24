@@ -167,6 +167,25 @@
 - The size of a teammate's shorter version shows after about a second. Before,
   JuiceMount could show its own older, larger size for ten minutes, and a line
   added in that time damaged the file on the server.
+- On a Mac, a line can be added to a file at once after a teammate made it shorter.
+  When this Mac had saved the file a moment before, the volume's mount kept the
+  old length for minutes. The line was refused, and the application got an error
+  after 2.5 minutes. Bundled JuiceFS patch 0045, `-jm31`.
+- The same after a teammate saved the file as a new one, as most programs do. The
+  first line that this Mac then added gave an I/O error at once, because JuiceMount
+  still held the old file open.
+- Changing many bytes inside a file that is on the server no longer takes minutes.
+  macOS sends many writes of a file at once. JuiceMount took one and told the
+  others to come back later, and macOS then waited up to 30 s before each next
+  try. On a Mac with a fast network, 58 MB were not done after 2 minutes; now they
+  take 3 to 5 s. The writes wait in line and go one after another, and copies of
+  other files go on. Finder and `ls -l` show the file during such a save instead
+  of waiting for its end.
+- A teammate no longer gets an I/O error at the end of a file, or its old contents
+  under the new date, right after this Mac saved it. When a program renamed a save
+  that was not uploaded yet, JuiceMount told the other Macs its new size at once,
+  while the server still had the former version. The other Macs now ask the server
+  what is there.
 - A write through a file that is still open no longer lands in another file that
   took its name. The application gets "stale file handle" and nothing is written.
 - When macOS sends a rename again because the answer was late, the save is no
