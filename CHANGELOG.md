@@ -264,6 +264,12 @@
   seconds, also when only the object store was away; the helper now gets 3
   seconds there too. Saves that wait for their upload stay on the Mac, as
   before.
+- Quit also works at once while a large file is being uploaded and the server
+  stops answering. The upload hung in JuiceFS, the quit waited 30 seconds for it
+  and was refused, with the volume off and JuiceFS still running. JuiceFS now ends
+  first, and the upload begins again after the next start. With the server there
+  an upload keeps its 30 seconds. Then everything ends too: a quit no longer
+  leaves JuiceFS behind because an upload needs longer.
 - The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
   run `defaults write com.juicemount.app engineLevel -string direct` and open
   it again. A helper process then reads and writes the volume, with no mount,

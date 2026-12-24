@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/health"
@@ -36,6 +37,8 @@ type ownerFacade struct {
 	// logicalRedisURL is the Redis endpoint this owner was claimed for
 	// (before any Link rewrite); "" for a facade rebuilt for recovery.
 	logicalRedisURL string
+	// endNow: the next stop does not wait for JuiceFS (engineEnd).
+	endNow atomic.Bool
 }
 
 // linkRedisLoopback returns the owner's loopback Redis proxy address when
@@ -543,7 +546,11 @@ func (f *ownerFacade) transportStatus() (string, uint64, uint64) {
 func (f *ownerFacade) stop(id string) (volumeOwnerReceipt, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	return selectedOwnerOperation(ctx, f.client.path, f.intent, "stop", id, nil, nil)
+	var ints []int
+	if f.endNow.Load() {
+		ints = []int{1}
+	}
+	return selectedOwnerOperation(ctx, f.client.path, f.intent, "stop", id, nil, ints)
 }
 
 func cachePolicyFromOwner(r volumeOwnerReceipt) {

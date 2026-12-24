@@ -783,6 +783,17 @@ func (o *volumeOwner) mountWithMode(inline bool) (volumeOwnerReceipt, error) {
 	return r, err
 }
 
+// setEndNow says for the next stop whether JuiceFS gets time to finish
+// (health.FUSEManager.SetEndNow).
+func (o *volumeOwner) setEndNow(on bool) {
+	o.mu.Lock()
+	fm := o.manager
+	o.mu.Unlock()
+	if m, ok := fm.(interface{ SetEndNow(bool) }); ok {
+		m.SetEndNow(on)
+	}
+}
+
 func (o *volumeOwner) stop() (volumeOwnerReceipt, error) {
 	o.mu.Lock()
 	o.stopRequested = true // admission fence before any physical Stop work
@@ -1007,7 +1018,7 @@ func (o *volumeOwner) dispatch(req servicecontrol.Request) servicecontrol.Respon
 			return o.claim(string(canonical), int64(req.Ints[0]), policy)
 		})
 	case "mount", "stop":
-		if len(req.Strings) != 3 || (req.Method == "stop" && len(req.Ints) != 0) ||
+		if len(req.Strings) != 3 || (req.Method == "stop" && len(req.Ints) != 0 && (len(req.Ints) != 1 || req.Ints[0] != 1)) ||
 			(req.Method == "mount" && (len(req.Ints) > 1 || (len(req.Ints) == 1 && req.Ints[0] != 0 && req.Ints[0] != 1))) {
 			err = errors.New("invalid mutation shape")
 			break
@@ -1036,6 +1047,7 @@ func (o *volumeOwner) dispatch(req servicecontrol.Request) servicecontrol.Respon
 			if method == "mount" {
 				return o.mountWithMode(inline)
 			}
+			o.setEndNow(len(req.Ints) == 1)
 			return o.stop()
 		})
 	case "shutdown":

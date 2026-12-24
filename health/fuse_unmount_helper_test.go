@@ -639,3 +639,128 @@ func TestFUSEStopOfflineNeedsTheCustodiansDetach(t *testing.T) {
 		t.Fatalf("the child was ended although the custodian did not detach the mount: %+v", got)
 	}
 }
+
+// hangingUpload is a JuiceFS with an upload that hangs in it. The upload keeps its
+// file open, so no unmount works for as long as JuiceFS lives.
+type hangingUpload struct {
+	abandonableCustodian
+	alive   func() bool
+	detachs bool // the custodian can let the mount of a dead JuiceFS go
+}
+
+func (c *hangingUpload) Detach(wait time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.detachCalls++
+	if c.alive() || !c.detachs {
+		return syscall.EBUSY
+	}
+	c.detached = true
+	return nil
+}
+
+func hangingUploadFixture(t *testing.T) (*permissionFixture, *hangingUpload, *fakeFUSEUnmountd) {
+	t.Helper()
+	keeper := &hangingUpload{abandonableCustodian: abandonableCustodian{
+		permissionCustodian: permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}}
+	fake := &fakeFUSEUnmountd{retireErr: syscall.EBUSY}
+	f, _ := helperStopFixture(t, keeper, fake)
+	childStays(f)
+	keeper.alive = func() bool { return !waitFUSEChannel(f.receipt.waitDone, 0) }
+	return f, keeper, fake
+}
+
+// The server is silent, or the uploads had their time: JuiceFS ends before its
+// mount. Otherwise it is left alone, and the Stop is refused.
+func TestFUSEStopEndsJuiceFSUnderAnUploadThatHangs(t *testing.T) {
+	f, keeper, fake := hangingUploadFixture(t)
+	if got := f.fm.stopWithBounds(100*time.Millisecond, time.Second); got.State != FUSEInFlight || !keeper.alive() {
+		t.Fatalf("an ordinary Stop: %+v, JuiceFS lives=%v", got, keeper.alive())
+	}
+	// The unmount helper forces only the mount of a JuiceFS that is proven dead.
+	fake.mu.Lock()
+	fake.retireErr, fake.retires = nil, nil
+	fake.mu.Unlock()
+	f.fm.SetEndNow(true)
+	start := time.Now()
+	if got := f.fm.stopWithBounds(5*time.Second, time.Second); !got.Complete() || time.Since(start) > 2*time.Second {
+		t.Fatalf("after %v: %+v", time.Since(start), got)
+	}
+	if ws, ok := f.receipt.exitErrState(); !ok || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("JuiceFS was not ended by SIGKILL: %+v", ws)
+	}
+	if _, retires := fake.calls(); len(retires) != 1 || retires[0].rr.Liveness != client.LivenessDead {
+		t.Fatalf("the mount was not handed over once, with a dead JuiceFS: %+v", retires)
+	}
+	if !keeper.abandoned || f.fm.activeReceipt != nil {
+		t.Fatalf("custodian ended=%v, receipt kept=%v", keeper.abandoned, f.fm.activeReceipt != nil)
+	}
+}
+
+// The unmount helper does not answer. The custodian can let the dead mount go, or
+// macOS has done it, or the next Stop does it.
+func TestFUSEStopOfAnEndedJuiceFSWithoutTheHelper(t *testing.T) {
+	stop := func(f *permissionFixture) FUSEStopResult {
+		f.fm.SetEndNow(true)
+		return f.fm.stopWithBounds(300*time.Millisecond, time.Second)
+	}
+	t.Run("custodian", func(t *testing.T) {
+		f, keeper, _ := hangingUploadFixture(t)
+		keeper.detachs = true
+		if got := stop(f); !got.Complete() || !keeper.released {
+			t.Fatalf("%+v, custodian released=%v", got, keeper.released)
+		}
+	})
+	t.Run("macOS", func(t *testing.T) {
+		f, keeper, _ := hangingUploadFixture(t)
+		f.present = keeper.alive
+		if got := stop(f); !got.Complete() || !keeper.abandoned {
+			t.Fatalf("%+v, custodian ended=%v", got, keeper.abandoned)
+		}
+	})
+	t.Run("the next Stop", func(t *testing.T) {
+		f, keeper, fake := hangingUploadFixture(t)
+		there := f.present
+		if got := stop(f); got.Complete() || keeper.alive() {
+			t.Fatalf("%+v, JuiceFS lives=%v", got, keeper.alive())
+		}
+		fake.mu.Lock()
+		fake.retireErr = nil
+		fake.mu.Unlock()
+		f.fm.SetEndNow(false)
+		if got := f.fm.stopWithBounds(300*time.Millisecond, time.Second); !got.Complete() || there() {
+			t.Fatalf("the next Stop: %+v", got)
+		}
+	})
+	t.Run("macOS, before the next Stop", func(t *testing.T) {
+		f, keeper, _ := hangingUploadFixture(t)
+		if got := stop(f); got.Complete() {
+			t.Fatalf("%+v", got)
+		}
+		f.present = func() bool { return false }
+		if got := stop(f); !got.Complete() || !keeper.abandoned {
+			t.Fatalf("%+v, custodian ended=%v", got, keeper.abandoned)
+		}
+	})
+}
+
+// JuiceFS is ended only below our own mount.
+func TestFUSEStopEndsNothingBelowAnotherMount(t *testing.T) {
+	f, keeper, _ := hangingUploadFixture(t)
+	f.fsid = [2]int32{8, 8}
+	f.fm.SetEndNow(true)
+	if got := f.fm.stopWithBounds(100*time.Millisecond, time.Second); got.State != FUSEPresent || !keeper.alive() {
+		t.Fatalf("%+v, JuiceFS lives=%v", got, keeper.alive())
+	}
+}
+
+// A custodian that still waits for JuiceFS to open the volume holds nothing up.
+func TestFUSEStopEndsJuiceFSBeforeTheAdmission(t *testing.T) {
+	keeper := &abandonableCustodian{permissionCustodian: permissionCustodian{approve: make(chan struct{}), uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}
+	f, _ := helperStopFixture(t, keeper, &fakeFUSEUnmountd{})
+	childStays(f)
+	f.fm.SetEndNow(true)
+	if got := f.fm.stopWithBounds(100*time.Millisecond, time.Second); !got.Complete() || !waitFUSEChannel(f.receipt.waitDone, 0) {
+		t.Fatalf("%+v", got)
+	}
+}
