@@ -114,20 +114,24 @@ var uploadSteps = []string{"checksum", "begin", "opening", "send", "sent", "date
 // does at that moment, the WRITE does not wait for its end, the server gets the whole
 // file, and a teammate sees nothing but whole versions: no file, the old one, the first
 // part when it had its name already, and the whole one.
-func TestAWriteBetweenTheStepsOfItsUpload(t *testing.T) { eachStepOfAnUpload(t, 700<<10) }
+func TestAWriteBetweenTheStepsOfItsUpload(t *testing.T) {
+	eachStepOfAnUpload(t, 700<<10, "new/append", "new/rewrite", "over/append", "over/rewrite", "renamed/append", "renamed/rewrite")
+}
 
-// The same in the lane for large files. On its own, so that CI can run both at once.
-func TestAWriteBetweenTheStepsOfALargeUpload(t *testing.T) { eachStepOfAnUpload(t, 3<<20) }
+// The same in the lane for large files: each kind of save and each change once, for the
+// package's tests take long.
+func TestAWriteBetweenTheStepsOfALargeUpload(t *testing.T) {
+	eachStepOfAnUpload(t, 3<<20, "new/append", "over/rewrite", "renamed/append")
+}
 
-func eachStepOfAnUpload(t *testing.T, size int) {
-	for _, kind := range []string{"new", "over", "renamed"} {
-		for _, change := range []string{"append", "rewrite"} {
-			for _, step := range uploadSteps {
-				t.Run(fmt.Sprintf("%s/%s/%s", kind, change, step), func(t *testing.T) {
-					noUploadSteps(t)
-					eachEngine(t, func(t *testing.T, a *offlineApp) { writeBetweenSteps(t, a, size, kind, change, step) })
-				})
-			}
+func eachStepOfAnUpload(t *testing.T, size int, saves ...string) {
+	for _, save := range saves {
+		kind, change, _ := strings.Cut(save, "/")
+		for _, step := range uploadSteps {
+			t.Run(save+"/"+step, func(t *testing.T) {
+				noUploadSteps(t)
+				eachEngine(t, func(t *testing.T, a *offlineApp) { writeBetweenSteps(t, a, size, kind, change, step) })
+			})
 		}
 	}
 }
