@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-git/go-billy/v5"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -618,6 +620,48 @@ func TestAStoppedUploadSendsNoMore(t *testing.T) {
 	}
 	if n := a.drainer.metrics.Quarantined.Load(); n != 0 {
 		t.Errorf("%d files count as damaged", n)
+	}
+}
+
+// A save is closed after the handle of a WRITE was resolved. The WRITE then waits for the
+// step in which the upload gives the file its name, also when that takes a second.
+func TestASaveClosedOnTheWayOfItsWrite(t *testing.T) {
+	noUploadSteps(t)
+	t.Setenv("JM_FUSE_OP_TIMEOUT_MS", "800") // as in the app
+	a := startOfflineApp(t)
+	const name = "clip.mov"
+	first := patternedPayload(3<<20, 1)
+	a.quick("the first part", func() bool { return a.c.save("/"+name, first) })
+	_, fh := a.c.lookup("/" + name)
+	fs, _, err := a.srv.Handler().FromHandle(fh)
+	bound, ok := fs.(*continuationFS)
+	if err != nil || !ok {
+		t.Fatalf("no binding: %T, %v", fs, err)
+	}
+	opened := make(chan error, 1)
+	drainPreInstallHook = func(*metadata.SpoolRow) { // the upload has the name now
+		if len(opened) != 0 {
+			return
+		}
+		go func() {
+			turn, err := bound.WriteTurn(context.Background(), name, func() {})
+			if err == nil {
+				defer turn()
+				var f billy.File
+				if f, err = bound.OpenFile(name, os.O_RDWR, 0); err == nil {
+					err = f.Close()
+				}
+			}
+			opened <- err
+		}()
+		time.Sleep(1500 * time.Millisecond)
+	}
+	a.send()
+	if err := <-opened; err != nil {
+		t.Errorf("the WRITE did not get its file: %v", err)
+	}
+	if row, saved := a.spool.LookupActive(name); !saved || row.IsClosed() {
+		t.Error("the save is not open again")
 	}
 }
 

@@ -45,9 +45,9 @@ func (h *JuiceMountHandler) continuationFS(inode uint64, e *metadata.Entry) bill
 }
 
 func (fs *continuationFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
-	// The save was closed when this WRITE came, or since, and goes on with another number
-	// (take_back.go): the binding is an old one.
-	if flag != os.O_RDWR || fs.hasTurn || fs.entry.cohortID.Load() != fs.rowID || cleanNamespaceName(name) != cleanNamespaceName(fs.path) {
+	// With the turn: the save was closed since the handle was resolved, and this WRITE
+	// opens it again (take_back.go). That can take as long as a rename on the server.
+	if flag != os.O_RDWR || fs.hasTurn || cleanNamespaceName(name) != cleanNamespaceName(fs.path) {
 		return fs.juiceFS.OpenFile(name, flag, perm)
 	}
 	deadline := time.Now().Add(mutationOpTimeout())

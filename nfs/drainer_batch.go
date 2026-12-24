@@ -218,10 +218,6 @@ func (b *drainBatcher) commitExactCohort(batch []pendingDrain) {
 	ready := make([]admitted, 0, len(batch))
 	items := make([]metadata.DrainCommitItem, 0, len(batch))
 	for _, p := range batch {
-		if d.spool.isTakenBack(p.row.ID) {
-			_ = p.closeFD() // the save goes on, and its next upload ends it
-			continue
-		}
 		op := d.admit(p.row.NFSPath)
 		if op == nil {
 			d.requeueUnadmitted(&p)
@@ -381,9 +377,6 @@ func (d *Drainer) completeInline(p pendingDrain) {
 			return
 		}
 		defer op.finish(nil)
-		if d.spool.isTakenBack(p.row.ID) {
-			return // the save goes on, and its next upload ends it
-		}
 		d.settleDate(&p)
 	}
 	if d.onDrainCommit == nil {
