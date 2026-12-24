@@ -750,6 +750,7 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 		attrRequeue := requeueFunc(attrCo.add)
 		rc.attrRequeue.Store(&attrRequeue)
 		defer rc.attrRequeue.Store(nil)
+		rc.forgetRights() // changes before this feed were not seen
 	}
 	// Paths deferred while owned during the gap reach this session.
 	rc.resumeOwnedDeferrals()
@@ -1295,8 +1296,9 @@ func buildReconcileChildEntries(children []dirChild, attrByInode map[uint64][]by
 	for _, c := range children {
 		var mtime, ctime time.Time
 		var size int64
-		attrOK := false
+		attrOK, mode := false, c.mode
 		if attr, ok := attrByInode[c.inode]; ok {
+			mode = withRights(mode, attr)
 			if mt, sz, ok2 := decodeInodeAttrTime(attr); ok2 {
 				mtime = mt
 				size = sz
@@ -1322,7 +1324,7 @@ func buildReconcileChildEntries(children []dirChild, attrByInode map[uint64][]by
 			Mtime:          mtime,
 			MtimeNsecKnown: attrOK,
 			Inode:          c.inode,
-			Mode:           c.mode,
+			Mode:           mode,
 			span:           &attrSpan{ctime: ctime, sig: unknownSig},
 		}
 
@@ -1524,8 +1526,9 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		return err
 	}
 	from := make(map[string]MirrorToken, len(rows))
+	byInode := make(map[uint64]*Entry, len(rows))
 	for _, e := range rows {
-		from[e.Path] = e.Version
+		from[e.Path], byInode[e.Inode] = e.Version, e
 	}
 
 	var raw map[string]string
@@ -1715,6 +1718,15 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
 		return err
 	}
+	// Rows of which only the rights differ. One that was just written has a new
+	// version, and the right mode already.
+	var rights []seenRights
+	for _, c := range children {
+		if e := byInode[c.inode]; e != nil && e.Path == c.childPath {
+			rights = sawRights(rights, e, attrByInode[c.inode])
+		}
+	}
+	rc.takeRights(rights)
 	deferred, folderAgain := rc.readAgain(dirInode, toUpsert, owned)
 	rc.readSlicesOf(toUpsert)
 

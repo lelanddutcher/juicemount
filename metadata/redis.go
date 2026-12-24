@@ -363,6 +363,7 @@ type RedisClient struct {
 	// while no session runs or the attr push is off. ownedDeferrals waits
 	// out paths a foreground mutation owns (owned_deferral.go).
 	attrRequeue    atomic.Pointer[requeueFunc]
+	rights         rightsQuestions // rights.go
 	ownedDeferrals ownedDeferralQueue
 	catchUp        catchUp     // the SCAN after a cut of the feed (feed_gap.go)
 	lateFolders    lateFolders // deletions that had to wait
@@ -2015,6 +2016,14 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		// write-side juiceFS.Symlink mapping and modeForFiletype's ft==3 case.
 		mode = (mode &^ os.ModeType) | os.ModeSymlink
 	}
+	// An event does not say the rights: a known file keeps those it has.
+	known := rc.store.LookupByPath(evt.Path)
+	if evt.OldPath != "" && (known == nil || known.Inode != evt.Inode) {
+		known = rc.store.LookupByPath(evt.OldPath)
+	}
+	if known != nil && known.Inode == evt.Inode {
+		mode = keepRights(mode, known)
+	}
 
 	switch evt.Op {
 	case "reconcile":
@@ -3269,6 +3278,9 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 	for _, e := range redisEntries {
 		rc.store.yieldInode(e) // a save of this client holds it (saved_names.go)
 		existing := rc.store.LookupByPath(e.Path)
+		if existing != nil && existing.Inode == e.Inode {
+			e.Mode = keepRights(e.Mode, existing) // the SCAN does not read them
+		}
 		if existing == nil ||
 			!existing.Mtime.Equal(e.Mtime) || existing.MtimeNsecKnown != e.MtimeNsecKnown ||
 			existing.Size != e.Size ||
