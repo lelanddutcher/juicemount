@@ -14,6 +14,8 @@ package nfs
 //	record, nothing after it        the save is what its last COMMIT left. Open it
 //	                                again; after the usual idle time it is closed
 //	                                and uploaded like any other
+//	record with gaps                the same as "bytes after it": the client had
+//	                                not sent all of the file
 //	record, bytes after it          the program had not ended. If its mount is
 //	                                still there (the service died, the machine did
 //	                                not, and the export is the same), open the save
@@ -33,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -90,8 +93,17 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		if n := len(covered); n > 0 && covered[n-1].end > fi.Size() {
 			return nil, savedButUnproved, fmt.Errorf("the record names %d bytes, the copy has %d", covered[n-1].end, fi.Size())
 		}
+		// Gaps between the ranges: the client had not sent all of the file when
+		// it asked for the COMMIT (clients send in several streams), or the
+		// record could not name its pieces. The save is not whole on the word of
+		// that COMMIT. Its program must continue it, or it is not finished.
+		gaps := rec.Size > 0 && (rec.Flags&recordWhole != 0 ||
+			len(covered) != 1 || covered[0].start != 0 || covered[0].end != rec.Size)
+		if gaps && !(sameBoot && kept) {
+			return nil, savedNotFinished, errors.New("gaps between the ranges of the last record")
+		}
 		e.rec.has, e.rec.seq, e.rec.size = true, rec.Seq, rec.PrevSize
-		e.rec.open, e.rec.openEnded = after, after
+		e.rec.open, e.rec.openEnded = after, after || gaps
 		e.rec.durable, e.rec.fresh = rec.Durable, rec.Fresh
 		if !sameBoot {
 			// The machine stopped. Only bytes that reached the disk are there.
@@ -154,12 +166,33 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 // not in the middle of a call.
 const reopenedClientWait = 60 * time.Second
 
+// reopenedQuiet is how long the client must have sent no WRITE and no COMMIT
+// for any reopened save before one of them counts as quiet, and
+// reopenedBusyLimit is how long that rule holds after the client came back.
+//
+// After a crash the client sends again every WRITE that no COMMIT covered, for
+// all its open files, one after the other. A file at the end of that queue
+// gets its next WRITE long after the usual idle time. Measured without this
+// rule (kill every 30 s, 200 files up to 1 GiB): a render was closed 8 s after
+// a start, with gaps, while its bytes waited behind a large file's.
+const (
+	reopenedQuiet     = 15 * time.Second
+	reopenedBusyLimit = 10 * time.Minute
+)
+
+// noteReopenedBusy records a WRITE or COMMIT for a reopened save. The caller
+// holds e.mu.
+func (e *SpoolEntry) noteReopenedBusy() {
+	if e.rec.reopened && e.store != nil {
+		e.store.reopenedBusy.Store(time.Now().UnixNano())
+	}
+}
+
 // waitsForClientLocked: a save that was opened again after a crash, with its
 // mount still there, is not quiet before its client had the time to send its
-// requests again. Quiet is counted from the client's first request to this
-// start, not from the start: otherwise a render whose last request happened to
-// be a COMMIT would be closed and uploaded while its client is still
-// connecting.
+// requests again. Quiet is counted from the client's first request to the new
+// start, not from the start, and while the client still sends to any reopened
+// save, none of them is quiet (reopenedQuiet).
 func (e *SpoolEntry) waitsForClientLocked(idle time.Duration) bool {
 	if !e.rec.reopened || e.store == nil || e.store.meta == nil {
 		return false
@@ -168,10 +201,28 @@ func (e *SpoolEntry) waitsForClientLocked(idle time.Duration) bool {
 	if owner == nil {
 		return false
 	}
-	if back := owner.ClientBack(); back != 0 {
-		return time.Since(time.Unix(0, back)) < idle
+	back := owner.ClientBack()
+	if back == 0 {
+		return time.Since(time.Unix(0, e.rec.reopenedAt)) < reopenedClientWait
 	}
-	return time.Since(time.Unix(0, e.rec.reopenedAt)) < reopenedClientWait
+	if time.Since(time.Unix(0, back)) < idle {
+		return true
+	}
+	if time.Since(time.Unix(0, back)) > reopenedBusyLimit {
+		return false
+	}
+	busy := e.store.reopenedBusy.Load()
+	return busy != 0 && time.Since(time.Unix(0, busy)) < testReopenedQuiet()
+}
+
+// testReopenedQuiet is reopenedQuiet, or what a test set.
+var reopenedQuietForTest atomic.Int64
+
+func testReopenedQuiet() time.Duration {
+	if d := reopenedQuietForTest.Load(); d != 0 {
+		return time.Duration(d)
+	}
+	return reopenedQuiet
 }
 
 // zeroOutside writes zeros over every byte below size that no range covers:

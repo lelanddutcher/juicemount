@@ -76,6 +76,9 @@ type SpoolStore struct {
 	used     atomic.Int64
 	meta     *metadata.SpoolStore
 	index    *SpoolIndex
+	// reopenedBusy: when a WRITE or COMMIT last came for any save that was
+	// opened again after a crash (UnixNano). See waitsForClientLocked.
+	reopenedBusy atomic.Int64
 	// Per-store accounting only: a historical cleaned receipt never creates a
 	// refund. Boot reconstructs this alongside used, before serving.
 	replacementCleanupCharges sync.Map // row ID -> replacementCleanupCharge
@@ -3564,6 +3567,7 @@ func (e *SpoolEntry) Sync() error {
 	if e.closed || e.file == nil {
 		return nil
 	}
+	e.noteReopenedBusy()
 	return e.commitLocked()
 }
 
@@ -3867,6 +3871,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	outOfOrder := off != e.writtenEnd
 
 	e.beforeChangeLocked()
+	e.noteReopenedBusy()
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
 		e.noteFreshLocked(off, p[:n])

@@ -34,7 +34,8 @@ func newCrashRig(t *testing.T) *crashRig {
 		t.Skipf("this file system takes no extended attributes: %v", err)
 	}
 	r := &crashRig{t: t, dir: t.TempDir()}
-	t.Cleanup(func() { testBootID.Store(nil) })
+	reopenedQuietForTest.Store(1) // tests that need the rule set it themselves
+	t.Cleanup(func() { testBootID.Store(nil); reopenedQuietForTest.Store(0) })
 	r.start(false)
 	return r
 }
@@ -127,7 +128,7 @@ func (r *crashRig) closed(name string) *metadata.SpoolRow {
 		r.t.Fatalf("%s is not open after the start", name)
 	}
 	e.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
-	if e.rec.reopened {
+	if e.rec.reopened && r.store.ClientBack() == 0 {
 		// Its client has not spoken yet: the save is not quiet.
 		if e.finalizeIfIdle(time.Nanosecond) {
 			r.t.Fatalf("%s closed before its client was back", name)
@@ -439,8 +440,103 @@ func TestManyRangesTakeTwoFlushes(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.commit(e)
-	if report := r.start(false); report.WritingResumed != 1 {
+	if report := r.start(true); report.WritingResumed != 1 {
 		t.Fatalf("report %+v", report)
 	}
+	// The record could not name the pieces, so nothing says that the file is
+	// whole: only a COMMIT of its program closes it.
+	again, ok := r.spool.LookupActive("sparse.bin")
+	if !ok {
+		t.Fatal("the save is not open after the start")
+	}
+	again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	r.store.NoteClientRequest()
+	if again.finalizeIfIdle(time.Nanosecond) {
+		t.Fatal("a save in pieces closed by the idle rule")
+	}
+	r.commit(again)
 	wantRow(t, r.closed("sparse.bin"), metadata.DrainReady, body)
+
+	// Without its mount nobody can say that it is whole.
+	if report := r.start(false); report.SetAside != 0 {
+		t.Fatalf("a closed save was set aside: %+v", report)
+	}
+}
+
+// A COMMIT can come while the client still holds parts of the file: it sends
+// in several streams. The record then has a gap. Such a save is not whole on
+// the word of that COMMIT.
+func TestGapInTheRecordNeedsItsProgram(t *testing.T) {
+	body := randomBytes(41, 3<<20)
+	begin := func(t *testing.T) *crashRig {
+		r := newCrashRig(t)
+		e := r.create("render.mov")
+		r.write(e, 0, body[:1<<20])
+		r.write(e, 2<<20, body[2<<20:]) // the middle is still on its way
+		r.commit(e)
+		return r
+	}
+	t.Run("mount kept", func(t *testing.T) {
+		r := begin(t)
+		if report := r.start(true); report.WritingResumed != 1 {
+			t.Fatalf("report %+v", report)
+		}
+		again, _ := r.spool.LookupActive("render.mov")
+		again.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+		r.store.NoteClientRequest()
+		if again.finalizeIfIdle(time.Nanosecond) {
+			t.Fatal("a save with a gap closed by the idle rule: zeros would go to the server as its bytes")
+		}
+		r.write(again, 1<<20, body[1<<20:2<<20])
+		r.commit(again)
+		wantRow(t, r.closed("render.mov"), metadata.DrainReady, body)
+	})
+	t.Run("mount gone", func(t *testing.T) {
+		r := begin(t)
+		report := r.start(false)
+		row := r.row("render.mov")
+		if report.SetAside != 1 || row.DrainState != metadata.DrainFailed || row.QualificationHold != savedNotFinished {
+			t.Fatalf("report %+v, row %s %q", report, row.DrainState, row.QualificationHold)
+		}
+	})
+	t.Run("machine stopped", func(t *testing.T) {
+		r := begin(t)
+		testBootID.Store(&[16]byte{9})
+		if report := r.start(false); report.SetAside != 1 {
+			t.Fatalf("report %+v", report)
+		}
+	})
+}
+
+// After a crash the client sends its open WRITEs again for all its files, one
+// after the other. While it still sends to one reopened save, no other one
+// counts as quiet, although nothing came for it for longer than the idle time.
+func TestReopenedSavesWaitWhileTheClientSendsAgain(t *testing.T) {
+	r := newCrashRig(t)
+	first, last := randomBytes(51, 100_000), randomBytes(52, 200_000)
+	a := r.create("a.mov")
+	r.write(a, 0, first)
+	r.commit(a)
+	b := r.create("b.mov")
+	r.write(b, 0, last[:100_000])
+	r.commit(b)
+	r.write(b, 100_000, last[100_000:]) // not committed
+
+	r.start(true)
+	reopenedQuietForTest.Store(int64(time.Hour))
+	againA, _ := r.spool.LookupActive("a.mov")
+	againB, _ := r.spool.LookupActive("b.mov")
+	if againA == nil || againB == nil {
+		t.Fatal("both saves must be open again")
+	}
+	r.store.NoteClientRequest()
+	r.write(againB, 100_000, last[100_000:]) // the client is at b.mov
+	againA.lastWrite.Store(time.Now().Add(-time.Hour).UnixNano())
+	if againA.finalizeIfIdle(time.Nanosecond) {
+		t.Fatal("a.mov closed while the client was still sending again")
+	}
+	reopenedQuietForTest.Store(1) // the client has been quiet
+	r.commit(againB)
+	wantRow(t, r.closed("a.mov"), metadata.DrainReady, first)
+	wantRow(t, r.closed("b.mov"), metadata.DrainReady, last)
 }
