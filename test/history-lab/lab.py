@@ -104,9 +104,9 @@ def app(lab):
     """JuiceMount's server on /vol of the app's container, as the trash lab's part `see` starts it."""
     name, secret = lab.macs[2]["name"], lab.macs[2]["secret"]
     lab.ex("app", "mkdir -p /app/.juicefs/cache /vol; cp /labbin/jm5 /usr/local/bin/juicefs /app/; ln -sfn /app/.juicefs/cache /var/jfsCache")
-    sh("docker", "exec", "-d", "-e", "HOME=/app", "-e", "JM_NET_FORCE_CLASS=fast", "-e", "JM_SPOOL_ENABLE=1", "-e", "JM_SPOOL_DIR=/app/spool",
-       lab.cid("app"), "sh", "-c", "exec /app/jm5 --redis redis://%s:%s@respproxy:6379/1 --no-mount --listen 127.0.0.1:11049 --metrics-addr 127.0.0.1:11050 "
-       "--db /app/metadata.db --no-fuse --fuse-path /jfs --manager-minio-url http://minio:9000 > /app/log 2>&1" % (name, secret))
+    sh("docker", "exec", "-d", "-e", "HOME=/app", "-e", "JM_NET_FORCE_CLASS=fast", "-e", "JM_SPOOL_ENABLE=1", "-e", "JM_SPOOL_DIR=/app/spool", "-e", "META_PASSWORD",
+       lab.cid("app"), "sh", "-c", "exec /app/jm5 --redis redis://%s@respproxy:6379/1 --no-mount --listen 127.0.0.1:11049 --metrics-addr 127.0.0.1:11050 "
+       "--db /app/metadata.db --no-fuse --fuse-path /jfs --manager-minio-url http://minio:9000 > /app/log 2>&1" % name, env={"META_PASSWORD": secret})
     grep = r"grep -aoE '/jm-[0-9a-f]+(/[^\" ]+)?' /app/log | tail -1"
     export = need(until(lambda: lab.ex("app", grep, check=False).stdout.decode().strip(), 60), "the app's server did not start")
     opts = "vers=3,addr=127.0.0.1,proto=tcp,port=11049,mountport=11049,mountproto=tcp,nolock,hard,timeo=400,acregmin=1,acregmax=3,acdirmin=1,acdirmax=2"

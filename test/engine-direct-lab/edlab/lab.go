@@ -109,19 +109,30 @@ func (l *lab) launch(o serverOpts) {
 	if o.engine == "" {
 		o.engine = l.arm
 	}
-	args := []string{"--redis", "redis://" + os.Getenv("ED_PRINCIPAL") + ":" + secret("mac.pass") + "@" + proxyAddr(),
-		"--no-mount", "--listen", fmt.Sprintf("127.0.0.1:%d", nfsPort), "--metrics-addr", httpAddr,
-		"--db", state + "/metadata.db", "--fuse-path", state + "/fuse", "--manager-minio-url", "http://" + os.Getenv("ED_SILO") + ":9000"}
-	env := []string{"JM_ENGINE=" + o.engine, "JM_NET_FORCE_CLASS=" + o.class,
-		"JM_SPOOL_ENABLE=1", "JM_SPOOL_DIR=" + state + "/spool"}
-	if o.spoolGB > 0 {
-		env = append(env, "JM_SPOOL_SIZE_GB="+strconv.Itoa(o.spoolGB))
-	}
 	bin := binDir
 	if o.binDir != "" {
 		bin = o.binDir
 	}
+	login := os.Getenv("ED_PRINCIPAL")
+	if !takesPasswordFromEnv(bin + "/jm5") {
+		login += ":" + secret("mac.pass")
+	}
+	args := []string{"--redis", "redis://" + login + "@" + proxyAddr(),
+		"--no-mount", "--listen", fmt.Sprintf("127.0.0.1:%d", nfsPort), "--metrics-addr", httpAddr,
+		"--db", state + "/metadata.db", "--fuse-path", state + "/fuse", "--manager-minio-url", "http://" + os.Getenv("ED_SILO") + ":9000"}
+	env := []string{"META_PASSWORD=" + secret("mac.pass"), "JM_ENGINE=" + o.engine, "JM_NET_FORCE_CLASS=" + o.class,
+		"JM_SPOOL_ENABLE=1", "JM_SPOOL_DIR=" + state + "/spool"}
+	if o.spoolGB > 0 {
+		env = append(env, "JM_SPOOL_SIZE_GB="+strconv.Itoa(o.spoolGB))
+	}
 	l.run(bin+"/jm5", args, env)
+}
+
+// takesPasswordFromEnv: a build from before 2026-12-24 needs the password in its URL,
+// where everybody on the machine can read it. Such builds are used to compare.
+func takesPasswordFromEnv(jm5 string) bool {
+	help, _ := exec.Command(jm5, "-h").CombinedOutput()
+	return bytes.Contains(help, []byte("META_PASSWORD"))
 }
 
 func (l *lab) run(bin string, args, env []string) {
