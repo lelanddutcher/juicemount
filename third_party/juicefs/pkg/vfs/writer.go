@@ -410,7 +410,7 @@ func (f *fileWriter) flush(ctx meta.Context, writeback bool) syscall.Errno {
 			err = syscall.EINTR
 			break
 		}
-		if time.Now().After(jmFlushDeadline(f.w.store, deadline, wait)) { // JuiceMount patch 0053
+		if deadline = jmFlushDeadline(f.w.store, deadline, wait); time.Now().After(deadline) { // JuiceMount patch 0053
 			logger.Errorf("flush %d timeout after waited %s", f.inode, wait)
 			for _, c := range f.chunks {
 				for _, s := range c.slices {

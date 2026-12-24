@@ -1095,7 +1095,7 @@
       "upstream_sha256": "c777704bb39cab0a78aadfd533fe8a61334163f0f79d0db45d254ac5c2d64dab"
     },
     "pkg/vfs/writer.go": {
-      "sha256": "6e094697a29144a9fc2838959c7b9b87532f714a9cd84e63197d9eba741da861",
+      "sha256": "1701ebf774669016e6f387d6b51d84f232bce904f7fa905d4ef9e013eec992a7",
       "upstream_sha256": "41f15d8615d20d4eab272509f982b423bf42db762d396768fc9e62183eb3d28b"
     },
     "pkg/winfsp/trace.go": {
@@ -1223,8 +1223,8 @@
     "pkg/vfs/jm_control_lane_test.go": "83d6da7b3bb713cf438e84c65b43b4f16a3d78d8a83019622e46480e450eadd6",
     "pkg/vfs/jm_create_files.go": "574ace818067f4ed273d2d978eb4619d7d574ba9888519fd9bb5bd16982656d2",
     "pkg/vfs/jm_create_files_test.go": "ad0fd6a4a49b514d7edeaa83f6c2076ece903ca763f3c860e014c201e9379ec0",
-    "pkg/vfs/jm_flush_moves.go": "2668b88089103d73dcdcf2ec924e4139254ef570590450e395f3a8f284340509",
-    "pkg/vfs/jm_flush_moves_test.go": "e7238871c6613b822b26f0f845028cf2c6d19db7f27ea5958c61d97813b5eac6",
+    "pkg/vfs/jm_flush_moves.go": "c854183568e5349d0d810534a929795e7563530c5123529b3d15e935c386307f",
+    "pkg/vfs/jm_flush_moves_test.go": "b0f0b67862734ced747ac4444d62e699d4395678de99896a4ccb5a564356e6ea",
     "pkg/vfs/jm_link.go": "89318c061c7779179ccc047a2abda4b0ec6fd630b063acd31873d1afc716afd4",
     "pkg/vfs/jm_link_policy.go": "41e34184cbd81afdd4a7ba185a9b8029ae9d8f2892d451637f4f786845bab639",
     "pkg/vfs/jm_link_policy_test.go": "fba71dd7b84a4f57d3eeb3e1374b6ec3f0652580d6a1216090dbf5b0af4c02ff",
@@ -1296,7 +1296,7 @@
     "patches/0050-trash-folder-before-the-rename.patch": "0997f2754192627812af0ecbd680c0b2580dd5381cb44bf3cbb47b20b1f5bf9b",
     "patches/0051-calls-end-when-the-server-is-gone.patch": "9f680d4b1680cf56970a6adcdcdb34384f694ca8fb7740cfec4085ff66b307fb",
     "patches/0052-free-ratio-atomic.patch": "dd79c78ee0c4aa7e3d116c593057be6e2c704c938d588eeebf4d8e38bc4c0b51",
-    "patches/0053-slow-link-is-no-error.patch": "a9b737ac8382c2406f8c63c78651570dd5e87e5ce0c30234d4abd3ab92e0eff7"
+    "patches/0053-slow-link-is-no-error.patch": "036c82bf4c8b4ee49b579979444b2ad457262e2ceb9cea422676fe23b3a89e76"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",
