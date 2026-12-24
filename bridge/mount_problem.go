@@ -62,6 +62,9 @@ func heldRecoveryProblem(status string) *mountProblem {
 	case recoveryHeldByNFS, recoveryHeldByUnknown, recoveryHeldByOwner:
 		return &mountProblem{Kind: mountProblemEarlier,
 			Text: "The volume's last connection has not ended yet. JuiceMount goes on trying by itself. To try now, click Start JuiceMount."}
+	case recoveryHeldByEnding:
+		return &mountProblem{Kind: mountProblemRestart,
+			Text: "JuiceMount's earlier session does not end, because macOS holds it. Restart the Mac, then open JuiceMount. Files that wait for upload are safe on this Mac."}
 	case recoveryHeldByAdmission:
 		return &mountProblem{Kind: mountProblemRestart,
 			Text: "JuiceMount stopped in the middle of mounting the volume, and macOS may still finish that. Restart the Mac, then open JuiceMount. Files that wait for upload are safe on this Mac."}
