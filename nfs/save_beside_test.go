@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -614,6 +615,34 @@ func TestSaveThatMovesTheOldVersionAway(t *testing.T) {
 			t.Error("the teammate's version is lost")
 		}
 	})
+}
+
+// The feed changes the row while a save moves to its conflict copy.
+func TestRowMovesWhileTheFeedChangesIt(t *testing.T) {
+	jfs, _, _, root, _ := startStaleVolume(t)
+	h := jfs.handler
+	for n := range 40 {
+		from, to := fmt.Sprintf("a%d.prproj", n), fmt.Sprintf("b%d.prproj", n)
+		putListed(t, jfs, filepath.Join(root, from), from, patternedPayload(900, 1))
+		row := h.store.LookupByPath(from)
+		var feed sync.WaitGroup
+		feed.Add(1)
+		go func() {
+			defer feed.Done()
+			for size := range int64(3) {
+				e := metadata.MakeEntry(from, false, size, row.Mtime, row.Inode)
+				h.store.InsertToCache(e)
+				time.Sleep(time.Duration(n%4) * 100 * time.Microsecond)
+				_ = h.store.Insert(e)
+			}
+		}()
+		time.Sleep(time.Duration(n%7) * 50 * time.Microsecond)
+		err := h.moveRow(from, to)
+		feed.Wait()
+		if err != nil {
+			t.Fatalf("file %d: %v", n, err)
+		}
+	}
 }
 
 // An older version of the app left a failed row for a conflict copy, and the name
