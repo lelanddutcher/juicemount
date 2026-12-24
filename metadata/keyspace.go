@@ -1862,32 +1862,44 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	if rc.fuseRoot != "" {
 		verified := candidates[:0]
 		lstatTimeouts := 0
-		for _, p := range candidates {
-			fusePath := rc.fusePathFor(p)
-			if fusePath == "" {
-				verified = append(verified, p)
-				continue
+		// A few at once: on a far link each question is a round trip. When the
+		// mount does not answer, not every name is asked.
+		degraded := func() bool { return lstatTimeouts >= 4 && lstatTimeouts*4 > len(candidates) }
+		for start := 0; start < len(candidates) && !degraded(); start += lstatsAtOnce {
+			names := candidates[start:min(start+lstatsAtOnce, len(candidates))]
+			var absent, answered [lstatsAtOnce]bool
+			var asked sync.WaitGroup
+			for i, p := range names {
+				asked.Add(1)
+				go func() {
+					defer asked.Done()
+					absent[i], answered[i] = lstatNotExistWithTimeout(rc.fusePathFor(p), time.Second)
+				}()
 			}
-			isAbsent, ok := lstatNotExistWithTimeout(fusePath, time.Second)
-			if !ok {
-				if lstatTimeouts++; lstatTimeouts >= 4 && lstatTimeouts*4 > len(candidates) {
-					break // the mount does not answer; do not ask about every name
-				}
-				continue // timed out — don't prune this cycle
+			asked.Wait()
+			for i, p := range names {
+				switch {
+				case !answered[i]:
+					lstatTimeouts++
+				case absent[i]:
+					verified = append(verified, p)
+				} // else: FUSE says present — keep it (drop from candidates)
 			}
-			if isAbsent {
-				verified = append(verified, p)
-			}
-			// else: FUSE says present — keep it (drop from candidates)
 		}
 		if len(verified) < len(candidates) {
-			// The local mount may only remember the name. Ask once more.
-			rc.readFolderLater(rc.folderInode(parentPath))
+			// The local mount may only remember the name. Ask once more. What
+			// went while the server was away is forgotten when the minute after
+			// the outage is over.
+			if outage {
+				rc.readFolderAfterOutage(rc.folderInode(parentPath))
+			} else {
+				rc.readFolderLater(rc.folderInode(parentPath))
+			}
 		} else if !outage {
 			rc.folderDecided(rc.folderInode(parentPath))
 		}
 		// Same >25% (floor 4) degraded-FUSE bail as syncMetadata.
-		if lstatTimeouts >= 4 && lstatTimeouts*4 > len(candidates) {
+		if degraded() {
 			jmlog.Warn("metadata keyspace push: FUSE degraded, skipping scoped prune",
 				"timeouts", lstatTimeouts, "candidates", len(candidates), "parent", parentPath)
 			return ownedSpared, nil
@@ -1981,6 +1993,10 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		"parent", parentPath, "removed_roots", len(candidates), "removed_total", len(toDelete))
 	return ownedSpared, nil
 }
+
+// lstatsAtOnce is how many names scopedPrune asks the local mount about at the
+// same time: half of what lstatGate lets through.
+const lstatsAtOnce = 4
 
 // provenGone keeps the candidates whose deletion or move the server proves. No
 // answer proves nothing.

@@ -181,18 +181,18 @@ func TestDeletionsAfterEveryCut(t *testing.T) {
 		second  time.Duration // a cut before this one, this long ago
 		deleted time.Duration // the limit for deleted names
 	}{
-		{name: "near", trash: true, looked: true, deleted: 70 * time.Second},
-		{name: "far", far: true, trash: true, looked: true, deleted: 70 * time.Second},
+		{name: "near", trash: true, looked: true, deleted: 63 * time.Second},
+		{name: "far", far: true, trash: true, looked: true, deleted: 63 * time.Second},
 		{name: "near, not looked at", trash: true, deleted: 30 * time.Second},
 		{name: "far, not looked at", far: true, trash: true, deleted: 30 * time.Second},
-		{name: "near, no trash", looked: true, deleted: 70 * time.Second},
-		{name: "far, no trash", far: true, looked: true, deleted: 70 * time.Second},
-		{name: "near, second cut", trash: true, looked: true, second: 20 * time.Second, deleted: 90 * time.Second},
-		{name: "far, second cut", far: true, trash: true, looked: true, second: 20 * time.Second, deleted: 90 * time.Second},
-		{name: "near, second cut, no trash", looked: true, second: 20 * time.Second, deleted: 90 * time.Second},
+		{name: "near, no trash", looked: true, deleted: 63 * time.Second},
+		{name: "far, no trash", far: true, looked: true, deleted: 63 * time.Second},
+		{name: "near, second cut", trash: true, looked: true, second: 20 * time.Second, deleted: 63 * time.Second},
+		{name: "far, second cut", far: true, trash: true, looked: true, second: 20 * time.Second, deleted: 63 * time.Second},
+		{name: "near, second cut, no trash", looked: true, second: 20 * time.Second, deleted: 63 * time.Second},
 		{name: "near, second cut, not looked at", trash: true, second: 20 * time.Second, deleted: 30 * time.Second},
 		{name: "far, second cut, not looked at", far: true, trash: true, second: 20 * time.Second, deleted: 30 * time.Second},
-		{name: "far, not looked at, no trash", far: true, deleted: 70 * time.Second},
+		{name: "far, not looked at, no trash", far: true, deleted: 63 * time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			settleNetprofileLAN(t)
@@ -588,6 +588,36 @@ func TestDeadMountIsAskedAFewTimes(t *testing.T) {
 	}
 	if l.rc.store.LookupByPath("media/m0") == nil {
 		t.Error("removed without an answer")
+	}
+}
+
+// On a far link the mount answers a few questions at once.
+func TestMountIsAskedAFewNamesAtOnce(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	l.rc.SetPathConfig("/Volumes/x", t.TempDir())
+	var now, most atomic.Int32
+	defer setLstatFn(setLstatFn(func(string) (os.FileInfo, error) {
+		if n := now.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		time.Sleep(50 * time.Millisecond)
+		now.Add(-1)
+		return nil, os.ErrNotExist
+	}))
+	for i := range 10 {
+		if err := l.rc.store.Insert(MakeEntry(fmt.Sprintf("media/m%d", i), false, 1, time.Unix(1700000000, 0), uint64(900+i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.rc.reconcileDir(10); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := l.rc.store.ListChildren("media"); len(rows) != 1 {
+		t.Errorf("%d rows left, want 1", len(rows))
+	}
+	if n := most.Load(); n < 2 || n > lstatsAtOnce {
+		t.Errorf("%d questions at once", n)
 	}
 }
 

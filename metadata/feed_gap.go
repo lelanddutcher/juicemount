@@ -730,9 +730,10 @@ func (rc *RedisClient) backendAnswers() bool {
 //   - The server came back a moment ago (outageRest). The folder is read again
 //     when that time is over. It is a wait with a known end, so it is not
 //     counted: a Mac whose Wi-Fi drops ten times in an hour has ten of them.
-//   - The local mount still shows the name. It remembers names for a minute, so
-//     the folder is read again after that, and a mount that goes on showing the
-//     name is asked lateFolderTries times.
+//     The local mount has then forgotten too what went during the outage.
+//   - The local mount still shows the name at another time. It remembers names
+//     for a minute, so the folder is read again after that, and a mount that
+//     goes on showing the name is asked lateFolderTries times.
 
 const (
 	// outageRest is how long after an outage the mere absence of a name does
