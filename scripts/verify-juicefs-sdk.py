@@ -72,6 +72,7 @@ PATCH_FILES = {
     "patches/0042-jmengine-step5-write-ops.patch": ["pkg/vfs/internal.go"],
     "patches/0043-sync-login-from-environment.patch": ["cmd/sync.go", "pkg/object/webdav.go", "pkg/sync/sync.go"],
     "patches/0044-control-exchange-answers.patch": ["pkg/vfs/handle.go", "pkg/vfs/vfs.go", "pkg/vfs/vfs_test.go"],
+    "patches/0052-free-ratio-atomic.patch": ["pkg/chunk/disk_cache.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

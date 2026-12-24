@@ -1,91 +1,38 @@
 package nfs
 
 import (
-	"bytes"
 	"context"
-	"os"
+	"errors"
+	"runtime"
+	"syscall"
 
-	"github.com/go-git/go-billy/v5"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 )
 
-// Backing billy.FS doesn't support hard links
+var errNoHardLinks = errors.New("the volume has no hard links")
+
+// noHardLinks is the answer to LINK. macOS gives a program the number of the answer as
+// its error, but makes an I/O error of each number from 10001 on (nfs_maperr in Apple's
+// nfs_subs.c), and NFS3ERR_NOTSUPP is 10004. So a Mac, which is always the one that we
+// run on, gets the number of its own ENOTSUP.
+func noHardLinks() NFSStatus {
+	if runtime.GOOS == "darwin" {
+		return NFSStatus(syscall.ENOTSUP)
+	}
+	return NFSStatusNotSupp
+}
+
+// onLink refuses a second name for a file. The list of files knows one name for each,
+// so a hard link is not supported, and FSINFO says so. A program gets ENOTSUP, as on
+// other volumes without hard links, and makes a copy or renames.
 func onLink(ctx context.Context, w *response, userHandle Handler) error {
-	w.errorFmt = wccDataErrorFormatter
-	obj := DirOpArg{}
-	err := xdr.Read(w.req.Body, &obj)
+	w.errorFmt = linkErrorFormatter
+	file, err := xdr.ReadOpaque(w.req.Body) // LINK3args: the file, then folder and name
 	if err != nil {
 		return &NFSStatusError{NFSStatusInval, err}
 	}
-	attrs, err := ReadSetFileAttributes(w.req.Body)
-	if err != nil {
-		return &NFSStatusError{NFSStatusInval, err}
-	}
-
-	target, err := xdr.ReadOpaque(w.req.Body)
-	if err != nil {
-		return &NFSStatusError{NFSStatusInval, err}
-	}
-
-	fs, path, err := userHandle.FromHandle(obj.Handle)
-	if err != nil {
+	if _, _, err := userHandle.FromHandle(file); err != nil {
 		return &NFSStatusError{NFSStatusStale, err}
 	}
-	if !billy.CapabilityCheck(fs, billy.WriteCapability) {
-		return &NFSStatusError{NFSStatusROFS, os.ErrPermission}
-	}
-
-	if len(string(obj.Filename)) > PathNameMax {
-		return &NFSStatusError{NFSStatusNameTooLong, os.ErrInvalid}
-	}
-
-	newFilePath := fs.Join(append(path, string(obj.Filename))...)
-	if _, err := fs.Stat(newFilePath); err == nil {
-		return &NFSStatusError{NFSStatusExist, os.ErrExist}
-	}
-	if s, err := fs.Stat(fs.Join(path...)); err != nil {
-		return &NFSStatusError{NFSStatusAccess, err}
-	} else if !s.IsDir() {
-		return &NFSStatusError{NFSStatusNotDir, nil}
-	}
-
-	fp := userHandle.ToHandle(fs, append(path, string(obj.Filename)))
-	changer := userHandle.Change(fs)
-	if changer == nil {
-		return &NFSStatusError{NFSStatusAccess, err}
-	}
-	cos, ok := changer.(UnixChange)
-	if !ok {
-		return &NFSStatusError{NFSStatusAccess, err}
-	}
-
-	err = cos.Link(string(target), newFilePath)
-	if err != nil {
-		return writeRefusalStatus(err, NFSStatusAccess)
-	}
-	if err := attrs.Apply(changer, fs, newFilePath); err != nil {
-		return writeRefusalStatus(err, NFSStatusIO)
-	}
-
-	writer := bytes.NewBuffer([]byte{})
-	if err := xdr.Write(writer, uint32(NFSStatusOk)); err != nil {
-		return &NFSStatusError{NFSStatusServerFault, err}
-	}
-
-	// "handle follows"
-	if err := writeHandleFollows(writer, fp); err != nil {
-		return &NFSStatusError{NFSStatusServerFault, err}
-	}
-	if err := WritePostOpAttrs(writer, tryStat(fs, append(path, string(obj.Filename)))); err != nil {
-		return &NFSStatusError{NFSStatusServerFault, err}
-	}
-
-	if err := WriteWcc(writer, nil, tryStat(fs, path)); err != nil {
-		return &NFSStatusError{NFSStatusServerFault, err}
-	}
-
-	if err := w.Write(writer.Bytes()); err != nil {
-		return &NFSStatusError{NFSStatusServerFault, err}
-	}
-	return nil
+	return &NFSStatusError{noHardLinks(), errNoHardLinks}
 }

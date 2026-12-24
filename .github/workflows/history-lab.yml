@@ -1,0 +1,60 @@
+name: history-lab
+
+# The history lab (test/history-lab): the version history on the real compose
+# stack. It fails when any check is wrong.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'test/history-lab/**'
+      - 'test/trash-lab/lab.py'
+      - 'internal/voltrash/**'
+      - 'internal/historypath/**'
+      - 'internal/manager/history*.go'
+      - 'internal/manager/trash*.go'
+      - 'internal/respproxy/decide.go'
+      - 'internal/respproxy/guard.go'
+      - 'internal/respproxy/server_rules.go'
+      - 'internal/respproxy/sidepool.go'
+      - 'internal/respproxy/txnunit.go'
+      - 'cmd/juicemount-manager/main.go'
+      - 'server/docker-compose.yml'
+      - 'server/redis.*'
+      - 'server/juicemount-manager/Dockerfile'
+      - 'third_party/juicefs/pkg/meta/base.go'
+      - 'third_party/juicefs/pkg/meta/redis.go'
+      - '.github/workflows/history-lab.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-lab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        parts: ['saves,last', 'programs,many', 'kill,enforce']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: The kernel's NFS client is available
+        # The app's server is mounted with it, as the Mac mounts it.
+        if: contains(matrix.parts, 'saves')
+        run: |
+          sudo modprobe nfsv3 || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe nfsv3; }
+      - name: Version history (${{ matrix.parts }})
+        run: |
+          set -o pipefail
+          test/history-lab/lab.py --only '${{ matrix.parts }}' | tee history-lab.txt
+      - name: Table
+        if: always()
+        run: '{ echo "\`\`\`"; cat history-lab.txt; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"'

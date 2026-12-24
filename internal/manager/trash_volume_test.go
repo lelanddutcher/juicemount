@@ -43,7 +43,7 @@ type trashFixture struct {
 
 // newTrashFixture is a Manager without a mount on a throwaway volume in
 // JM_TEST_TRASH_MANAGER_REDIS (a database of its own; it is flushed).
-func newTrashFixture(t *testing.T) *trashFixture {
+func newTrashFixture(t *testing.T, stateFile ...string) *trashFixture {
 	t.Helper()
 	url := os.Getenv("JM_TEST_TRASH_MANAGER_REDIS")
 	if url == "" {
@@ -70,7 +70,7 @@ func newTrashFixture(t *testing.T) *trashFixture {
 	}
 	t.Cleanup(func() { m.Shutdown() })
 	mux := http.NewServeMux()
-	mgr := Register(mux, "", Config{MetaURL: url, VolName: "trash", DestMount: "/jfs", SourceRoots: []string{t.TempDir()}})
+	mgr := Register(mux, "", Config{MetaURL: url, VolName: "trash", DestMount: "/jfs", SourceRoots: []string{t.TempDir()}, StateFile: strings.Join(stateFile, "")})
 	t.Cleanup(mgr.StopAll)
 	return &trashFixture{t: t, mux: mux, m: m, ctx: meta.Background(), mgr: mgr, url: url}
 }
@@ -275,7 +275,7 @@ func TestTrashConfirmationExpires(t *testing.T) {
 	if tr.take("old") != nil {
 		t.Error("an old confirmation was taken")
 	}
-	if tr.take("new") != sel || tr.take("new") != nil {
+	if c := tr.take("new"); c == nil || c.sel != sel || tr.take("new") != nil {
 		t.Error("a confirmation is good for one time")
 	}
 }

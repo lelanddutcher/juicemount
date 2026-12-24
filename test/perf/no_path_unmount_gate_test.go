@@ -102,7 +102,7 @@ var gateAllowlist = []gateAllow{
 	},
 	{
 		path: "server/juicefarm/entrypoint.sh", pattern: "umount",
-		line: regexp.MustCompile(`juicefs umount "\$MNT"`),
+		line: regexp.MustCompile(`^ *umount -f "\$MNT"|`+"`umount -f`"+` answers`),
 		why:  "Linux container entrypoint unmounting the juicefs mount it created itself at $MNT inside its own mount namespace during container shutdown; no Mac mount is reachable",
 	},
 	{
