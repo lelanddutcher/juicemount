@@ -268,16 +268,30 @@ func (s *SpoolStore) openOver(nfsPath string, base metadata.SpoolBase, epoch uin
 // space left", and it does not write again. Its bytes are a part of a file. They must
 // not replace the whole one on the server.
 
-// noteNoRoom remembers where a WRITE found no room.
+// noteNoRoom remembers where a WRITE found no room: the last such place, because a
+// program that tries again does it from the front.
 func (e *SpoolEntry) noteNoRoom(off int64, err error) {
-	if errors.Is(err, syscall.ENOSPC) {
-		e.noRoomAt.CompareAndSwap(0, off+1)
+	if !errors.Is(err, syscall.ENOSPC) {
+		return
+	}
+	for {
+		at := e.noRoomAt.Load()
+		if at > off || e.noRoomAt.CompareAndSwap(at, off+1) {
+			return
+		}
 	}
 }
 
 // roomAgain ends that when the bytes came after all.
 func (e *SpoolEntry) roomAgain(off, end int64) {
 	if at := e.noRoomAt.Load(); at != 0 && off <= at-1 && at-1 < end {
+		e.noRoomAt.CompareAndSwap(at, 0)
+	}
+}
+
+// cutTo ends it when the program cut the file before that place: nothing is missing.
+func (e *SpoolEntry) cutTo(size int64) {
+	if at := e.noRoomAt.Load(); at != 0 && size <= at-1 {
 		e.noRoomAt.CompareAndSwap(at, 0)
 	}
 }

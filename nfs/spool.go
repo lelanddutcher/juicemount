@@ -3932,6 +3932,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	if e.closed || e.shutdownSealed || e.file == nil {
 		return fmt.Errorf("spool: truncate on closed entry")
 	}
+	e.cutTo(size)
 	if size == e.writtenEnd {
 		return nil
 	}

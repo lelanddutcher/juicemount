@@ -113,6 +113,7 @@ func (k *looker) end() (looks, bad int, what string) {
 //     each look sees a whole version.
 //   - 20 files that a teammate changes at the same moment: the teammate's stays, and
 //     the save becomes a conflict copy.
+//   - A file with a mode and an attribute keeps both.
 //   - A line added to a file, and a change in its middle, for the time they take.
 func caseSaveInPlace(l *lab, r *result) {
 	mountWatch()
@@ -127,6 +128,8 @@ func caseSaveInPlace(l *lab, r *result) {
 	put("film.mov", content(1, film))
 	put("note.txt", content(2, 900_000))
 	put("big.log", content(3, 8*mib))
+	put("tagged.sh", content(4, 50_000))
+	must(errors.Join(os.Chmod(at(mate, "tagged.sh"), 0o750), unix.Setxattr(at(mate, "tagged.sh"), "user.tag", []byte("red"), 0)), "a mode and an attribute")
 	teammates := 20
 	for i := range teammates {
 		put(fmt.Sprintf("theirs-%02d.txt", i), content(uint64(100+i), 40_000))
@@ -143,7 +146,11 @@ func caseSaveInPlace(l *lab, r *result) {
 			break
 		}
 		var times []float64
-		for i := range 5 {
+		n := 5
+		if whole {
+			n = 40
+		}
+		for i := range n {
 			begin := time.Now()
 			err := l.rec.do(what, func() error {
 				f, err := os.OpenFile(at(vol, "big.log"), os.O_WRONLY, 0)
@@ -153,11 +160,13 @@ func caseSaveInPlace(l *lab, r *result) {
 				_, err = f.WriteAt([]byte("one more line\n"), off+int64(14*i))
 				return errors.Join(err, f.Sync(), f.Close())
 			})
-			r.check(fmt.Sprintf("%s %d", what, i), err == nil, "%s", errText(err))
+			if err != nil {
+				r.check(fmt.Sprintf("%s %d", what, i), false, "%s", err)
+			}
 			times = append(times, time.Since(begin).Seconds())
 		}
 		sort.Float64s(times)
-		r.set(what, round(times[2]))
+		r.set(what, round(times[len(times)/2]))
 	}
 
 	next := content(11, film-1_000_000)
@@ -221,6 +230,17 @@ func caseSaveInPlace(l *lab, r *result) {
 	r.check("1 MB: every look sees a whole file", bad == 0 && looks > 0, "%d of %d looks: %s", bad, looks, seen)
 	got, n, serr = sumFile(at(mate, "note.txt"))
 	r.check("1 MB: the server has the last save", drained == nil && got == sum(last), "%d bytes, %s %s", n, errText(serr), errText(drained))
+
+	last = content(5, 40_000)
+	err = l.rec.do("cat > tagged.sh", func() error { return saveInPlace(at(vol, "tagged.sh"), last) })
+	drained = l.drained(l.drainLimit())
+	time.Sleep(1500 * time.Millisecond) // the teammate's client keeps attributes for a second
+	got, n, serr = sumFile(at(mate, "tagged.sh"))
+	r.check("a file with an attribute: the server has the new bytes", err == nil && drained == nil && got == sum(last), "%d bytes, %s %s %s", n, errText(err), errText(serr), errText(drained))
+	tag := make([]byte, 10)
+	n2, terr := unix.Getxattr(at(mate, "tagged.sh"), "user.tag", tag)
+	fi, serr := os.Stat(at(mate, "tagged.sh"))
+	r.check("its mode and attribute stay", serr == nil && fi.Mode().Perm() == 0o750 && string(tag[:max(n2, 0)]) == "red", "%v, %q, %s %s", fi, tag[:max(n2, 0)], errText(terr), errText(serr))
 
 	kept, copied := 0, 0
 	var wrong []string

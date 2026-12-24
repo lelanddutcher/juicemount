@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
@@ -36,6 +37,11 @@ func (c *macClient) fill(fh, body []byte) bool {
 		}
 	}
 	return c.commit(fh) == stOK
+}
+
+func (c *macClient) cutAt(fh []byte, size uint64) bool {
+	_, err := c.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true, Size: size}})
+	return err == nil
 }
 
 func (c *macClient) commit(fh []byte) uint32 {
@@ -527,4 +533,207 @@ func TestCutAgainThroughAnOldHandle(t *testing.T) {
 		t.Error("the cut through the old handle worked")
 	}
 	a.holds(a.c, "after it", "/x", theirs, true)
+}
+
+// A program that gets "no space left" at two places, or that cuts the file before the
+// missing part and goes on: only a file without its bytes is given up.
+func TestSaveInPlaceKnowsWhatIsMissing(t *testing.T) {
+	noRoom := fmt.Errorf("write: %w", unix.ENOSPC)
+	for what, tc := range map[string]struct {
+		do      func(e *SpoolEntry)
+		missing bool
+	}{
+		"two places, one written again": {func(e *SpoolEntry) {
+			e.noteNoRoom(100, noRoom)
+			e.noteNoRoom(300, noRoom)
+			e.noteNoRoom(200, noRoom)
+			e.roomAgain(100, 200)
+		}, true},
+		"both written again": {func(e *SpoolEntry) {
+			e.noteNoRoom(100, noRoom)
+			e.noteNoRoom(300, noRoom)
+			e.roomAgain(100, 300)
+			e.roomAgain(300, 400)
+		}, false},
+		"cut before it": {func(e *SpoolEntry) { e.noteNoRoom(300, noRoom); e.cutTo(300) }, false},
+		"cut behind it": {func(e *SpoolEntry) { e.noteNoRoom(300, noRoom); e.cutTo(301) }, true},
+		"another error": {func(e *SpoolEntry) { e.noteNoRoom(300, unix.EIO) }, false},
+	} {
+		e := &SpoolEntry{}
+		tc.do(e)
+		if missing := e.noRoomAt.Load() != 0; missing != tc.missing {
+			t.Errorf("%s: bytes are missing: %v, want %v", what, missing, tc.missing)
+		}
+	}
+}
+
+// The program got "no space left", empties the file again and writes something small.
+func TestSaveInPlaceSmallerAfterNoRoom(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", patternedPayload(7000, 2))
+	was := capacityWaitDeadline
+	capacityWaitDeadline = 50 * time.Millisecond
+	t.Cleanup(func() { capacityWaitDeadline = was })
+	_, fh := a.c.lookup("/x")
+	if !a.c.cut(fh) || !a.c.fill(fh, patternedPayload(256<<10, 3)) {
+		t.Fatal(a.c.log)
+	}
+	used := a.spool.used.Load()
+	a.spool.used.Store(a.spool.capacity)
+	if st, _ := a.c.call("WRITE", writeCallAt(fh, 256<<10, patternedPayload(1000, 3))); st == stOK {
+		t.Fatal("there was room")
+	}
+	a.spool.used.Store(used)
+	small := patternedPayload(900, 4)
+	if !a.c.cut(fh) || !a.c.fill(fh, small) {
+		t.Fatal(a.c.log)
+	}
+	a.ends(map[string][]byte{"x": small})
+}
+
+// The file is kept offline. It stays so, and the save is seen at once. After the upload
+// the pin loads the new blocks, as after any other save (it has none in this test).
+func TestSaveInPlaceOfAPinnedFile(t *testing.T) {
+	a := startOfflineApp(t)
+	old, body := patternedPayload(5000, 1), patternedPayload(4000, 3)
+	a.onServer("/x", old)
+	pins, err := pin.Open(filepath.Join(a.dir, "pins.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pins.Close()
+	const x = "/volume/x"
+	if err := errors.Join(pins.SetReadyValidator(func(pin.Entry) bool { return true }), pins.Pin(x, int64(len(old)), "/volume")); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := pins.Get(x)
+	_, err1 := pins.UpdateStatusForEntry(*e, pin.StatusPrefetching, 0, "")
+	_, err2 := pins.CompleteReady(*e, []byte("the blocks are here"))
+	e, _ = pins.Get(x)
+	ready, err3 := pins.AdmitReady(*e)
+	if err := errors.Join(err1, err2, err3); err != nil || !ready {
+		t.Fatal(ready, err)
+	}
+	a.srv.Handler().SetPinStore(pins, "/volume")
+	a.saveOver("x", body)
+	a.holds(a.c, "before the upload", "/x", body, false)
+	a.ends(map[string][]byte{"x": body})
+	if e, ok := pins.Get(x); !ok || e == nil {
+		t.Error("the file is not kept offline any more")
+	}
+}
+
+// The Finder data of a file (`._x`) is a file like any other.
+func TestSaveInPlaceOfFinderData(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		data, tag := patternedPayload(5000, 1), patternedPayload(4096, 3)
+		a.onServer("/x", data)
+		a.onServer("/._x", patternedPayload(4096, 2))
+		a.saveOver("._x", tag)
+		a.holds(a.c, "before the upload", "/._x", tag, false)
+		a.ends(map[string][]byte{"x": data, "._x": tag})
+		a.holds(a.c, "after the upload", "/._x", tag, false)
+	})
+}
+
+// The folder gets another name while the save waits.
+func TestSaveInPlaceInAFolderThatIsRenamed(t *testing.T) {
+	a := startOfflineApp(t)
+	if err := os.Mkdir(filepath.Join(a.nas, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Stat(filepath.Join(a.nas, "d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.store.Insert(metadata.MakeEntry("d", true, 0, time.Now(), inodeOnVolume(dir))); err != nil {
+		t.Fatal(err)
+	}
+	body := patternedPayload(5000, 3)
+	a.onServer("/d/x", patternedPayload(7000, 2))
+	a.saveOver("d/x", body)
+	if !a.c.rename("/d", "/e") {
+		t.Fatal(a.c.log)
+	}
+	a.holds(a.c, "after the rename", "/e/x", body, false)
+	a.ends(map[string][]byte{"e": nil, "e/x": body})
+	if entries, _ := os.ReadDir(filepath.Join(a.nas, "e")); len(entries) != 1 {
+		t.Errorf("%d files in the folder", len(entries))
+	}
+}
+
+// In the middle of a save nothing goes to the server, also not of a big file: only the
+// whole new file may leave the local copy.
+func TestSaveInPlaceThatWasNotFinished(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		old := patternedPayload(9<<20, 2)
+		a.onServer("/x", old)
+		_, fh := a.c.lookup("/x")
+		if !a.c.cut(fh) {
+			t.Fatal(a.c.log)
+		}
+		if st, _ := a.c.call("WRITE", writeCallAt(fh, 0, patternedPayload(1<<20, 3))); st != stOK {
+			t.Fatal(a.c.log)
+		}
+		save, ok := a.spool.LookupActive("x")
+		if !ok {
+			t.Fatal("no local copy")
+		}
+		if why := streamIneligible(save); !strings.Contains(why, "it replaces a file") {
+			t.Errorf("an upload can start before the save is complete: %q", why)
+		}
+		if got, _ := a.serverFile("x"); !bytes.Equal(got, old) {
+			t.Errorf("the server has %d bytes", len(got))
+		}
+	})
+}
+
+// A file cut to 0 bytes and then made longer (truncate -s 0; truncate -s 3000).
+func TestSaveInPlaceMadeLongerWithoutBytes(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", patternedPayload(7000, 2))
+		a.quick("cut and grow", func() bool {
+			_, fh := a.c.lookup("/x")
+			return a.c.cut(fh) && a.c.cutAt(fh, 3000)
+		})
+		a.ends(map[string][]byte{"x": make([]byte, 3000)})
+	})
+}
+
+// This Mac still believes that the file is empty, but a teammate has written into it.
+// A WRITE then changes only its own bytes, as before.
+func TestSaveInPlaceIntoAFileEmptyByTheRow(t *testing.T) {
+	a := startOfflineApp(t)
+	theirs, line := patternedPayload(7000, 7), patternedPayload(100, 3)
+	a.onServer("/x", nil)
+	if err := os.WriteFile(filepath.Join(a.nas, "x"), theirs, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, fh := a.c.lookup("/x")
+	if st, _ := a.c.call("WRITE", writeCallAt(fh, 0, line)); st != stOK { // macOS repeats it after "try later"
+		t.Fatalf("WRITE: %d", st)
+	}
+	a.ends(map[string][]byte{"x": append(bytes.Clone(line), theirs[len(line):]...)})
+}
+
+func TestOrdinaryFile(t *testing.T) {
+	st := func(change func(st *unix.Stat_t)) *unix.Stat_t {
+		s := &unix.Stat_t{Mode: unix.S_IFREG | 0o644, Uid: uint32(drainGeteuid()), Nlink: 1}
+		change(s)
+		return s
+	}
+	for what, tc := range map[string]struct {
+		st   *unix.Stat_t
+		want bool
+	}{
+		"a file":             {st(func(*unix.Stat_t) {}), true},
+		"two names":          {st(func(s *unix.Stat_t) { s.Nlink = 2 }), false},
+		"another owner":      {st(func(s *unix.Stat_t) { s.Uid++ }), false},
+		"may not be written": {st(func(s *unix.Stat_t) { s.Mode = unix.S_IFREG | 0o444 }), false},
+		"a link":             {st(func(s *unix.Stat_t) { s.Mode = unix.S_IFLNK | 0o777 }), false},
+	} {
+		if got := ordinaryFile(tc.st); got != tc.want {
+			t.Errorf("%s: %v", what, got)
+		}
+	}
 }
