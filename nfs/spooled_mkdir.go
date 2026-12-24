@@ -553,16 +553,22 @@ func (jfs *juiceFS) spoolMkdir(dirname string, perm os.FileMode, op *namespaceOp
 	if spool.loadPendingDirs() != nil {
 		return false, nil
 	}
-	// Half the mutation deadline: a refill is one round trip; if it takes
-	// longer, the synchronous create would not be faster.
-	ino, ok := drainer.dirInodes.take(mutationOpTimeout() / 2)
-	if !ok {
-		return false, nil
-	}
 	// Durable before visible, as for an offline symlink: a crash between the
-	// two leaves a row to create, never a folder that vanishes on restart.
-	if err := spool.addPendingDir(dirname, ino); err != nil {
-		return true, err
+	// two leaves a row to create, never a folder that vanishes on restart. The
+	// client sends the MKDIR again after such a crash, and it goes on with that
+	// row: a second one is refused.
+	var ino uint64
+	if cut, ok := spool.pendingDir(dirname); ok {
+		ino = cut.Inode
+	} else {
+		// Half the mutation deadline: a refill is one round trip; if it takes
+		// longer, the synchronous create would not be faster.
+		if ino, ok = drainer.dirInodes.take(mutationOpTimeout() / 2); !ok {
+			return false, nil
+		}
+		if err := spool.addPendingDir(dirname, ino); err != nil {
+			return true, err
+		}
 	}
 	op.mutated = true
 	e := metadata.MakeEntry(dirname, true, 0, time.Now(), ino)

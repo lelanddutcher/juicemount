@@ -74,6 +74,17 @@ func intoServerFile(base metadata.SpoolBase) bool {
 	return base.Len > 0 && (base.Kind == metadata.SpoolBasePresent || base.Kind == metadata.SpoolBaseWeak)
 }
 
+// createWasCut reports that the CREATE of row r had not come to its end: the
+// local copy is not there, or it is empty and the folder list does not have the
+// file yet.
+func (s *SpoolStore) createWasCut(r *metadata.SpoolRow) bool {
+	fi, err := os.Lstat(r.SpoolFile)
+	if os.IsNotExist(err) {
+		return true
+	}
+	return err == nil && fi.Size() == 0 && s.meta.Owner().LookupByPath(r.NFSPath) == nil
+}
+
 // reopenSave returns the entry of a writing row that can go on, or the reason
 // to set the row aside. The entry is not in the index yet.
 func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason string, cause error) {

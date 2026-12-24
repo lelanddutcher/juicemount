@@ -1712,13 +1712,15 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				// The row has no digest. Only the record of its local copy says
 				// which bytes were written: a sparse file of the right size can
 				// still hold zeros that nobody wrote (spool_resume.go).
-				if !fileExists && s.meta.Owner().CreateWasOpen(r.NFSPath) {
-					// The service died inside CREATE, between the row and its
-					// local copy (the request log has it without an answer): a
-					// WRITE needs the copy, so no byte was ever accepted. The
-					// client sends CREATE again; a row that is set aside would
-					// refuse it.
-					log.Printf("spool recover: row %d (%s) had no local copy yet; removed", r.ID, r.NFSPath)
+				if s.meta.Owner().CreateWasOpen(r.NFSPath) && s.createWasCut(r) {
+					// The service died inside CREATE (the request log has it
+					// without an answer), before the file was in the folder
+					// list: no byte was ever accepted. The client sends CREATE
+					// again; a row that is set aside would refuse it.
+					log.Printf("spool recover: row %d (%s) was not a file yet; removed", r.ID, r.NFSPath)
+					if err := os.Remove(r.SpoolFile); err != nil && !os.IsNotExist(err) {
+						return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+					}
 					if err := s.meta.Delete(r.ID); err != nil {
 						return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
 					}

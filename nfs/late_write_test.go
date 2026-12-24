@@ -80,7 +80,7 @@ func startLateApp(t *testing.T, dir string) *lateApp {
 	return startLateAppWith(t, dir, Config{})
 }
 
-func startLateAppWith(t *testing.T, dir string, cfg Config) *lateApp {
+func startLateAppWith(t *testing.T, dir string, cfg Config, opts ...HandlerOption) *lateApp {
 	t.Helper()
 	a := &lateApp{nas: filepath.Join(dir, "nas")}
 	err := os.MkdirAll(a.nas, 0o755)
@@ -92,7 +92,7 @@ func startLateAppWith(t *testing.T, dir string, cfg Config) *lateApp {
 	}
 	initServerTestSpoolSchema(t, a.store)
 	cfg.ListenAddr, cfg.FUSEPath = "127.0.0.1:0", a.nas
-	a.srv = NewServer(cfg, a.store)
+	a.srv = NewServerWithOptions(cfg, a.store, opts...)
 	meta := metadata.NewSpoolStore(a.store.DB())
 	a.store.SetSpoolStore(meta)
 	if a.spool, err = NewSpoolStore(filepath.Join(dir, "spool"), 0, meta); err != nil {

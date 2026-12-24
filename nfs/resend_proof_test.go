@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -315,6 +318,51 @@ func TestRequestDoneBeforeTheCrashIsAnsweredDone(t *testing.T) {
 // not made yet. No byte was ever accepted, so nothing is set aside for the
 // person, and the CREATE that comes again makes the file.
 func TestCreateCutInTwo(t *testing.T) {
+	// The copy is made next, and the line in the folder list last.
+	for _, madeCopy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("copy made=%v", madeCopy), func(t *testing.T) { createCutInTwo(t, madeCopy) })
+	}
+	// With its line the file was made: only the answer is missing.
+	t.Run("whole", func(t *testing.T) {
+		dir := t.TempDir()
+		a := startKept(t, dir)
+		if status, _ := wireCreate(t, a.dial(t), "new.txt", 0); status != wireDone {
+			t.Fatal(status)
+		}
+		a.die(t)
+		loseAnswer(t, dir)
+		a = startKept(t, dir)
+		defer a.stop(t)
+		if _, ok := a.spool.LookupActive("new.txt"); !ok {
+			t.Error("the save of a file that was made is gone")
+		}
+	})
+}
+
+// Bytes are never deleted on the word of the request log alone.
+func TestCreateCutInTwoKeepsBytes(t *testing.T) {
+	dir := t.TempDir()
+	a := startKept(t, dir)
+	if status, _ := wireCreate(t, a.dial(t), "new.txt", 0); status != wireDone {
+		t.Fatal(status)
+	}
+	e, _ := a.spool.LookupActive("new.txt")
+	if err := a.store.Delete("new.txt"); err != nil {
+		t.Fatal(err)
+	}
+	a.die(t)
+	loseAnswer(t, dir)
+	if err := os.WriteFile(e.SpoolFilePath(), []byte("bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a = startKept(t, dir)
+	defer a.stop(t)
+	if got, err := os.ReadFile(e.SpoolFilePath()); err != nil || string(got) != "bytes" {
+		t.Errorf("the copy holds %q, %v", got, err)
+	}
+}
+
+func createCutInTwo(t *testing.T, madeCopy bool) {
 	dir := t.TempDir()
 	a := startKept(t, dir)
 	if status, _ := wireCreate(t, a.dial(t), "new.txt", 0); status != wireDone {
@@ -324,10 +372,15 @@ func TestCreateCutInTwo(t *testing.T) {
 	if !ok {
 		t.Fatal("the new file is no save")
 	}
+	if err := a.store.Delete("new.txt"); err != nil {
+		t.Fatal(err)
+	}
 	a.die(t)
 	loseAnswer(t, dir)
-	if err := os.Remove(e.SpoolFilePath()); err != nil {
-		t.Fatal(err)
+	if !madeCopy {
+		if err := os.Remove(e.SpoolFilePath()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	a = startKept(t, dir)
 	defer a.stop(t)
@@ -336,6 +389,86 @@ func TestCreateCutInTwo(t *testing.T) {
 	}
 	if status, _ := wireCreate(t, a.dial(t), "new.txt", 0); status != wireDone {
 		t.Errorf("CREATE again: status %d", status)
+	}
+}
+
+// The service died inside MKDIR: the note of the folder to make is on disk, and
+// the folder list does not have it yet. The MKDIR that comes again goes on with
+// that note. The measured fault: "permission denied".
+func TestMkdirCutInTwo(t *testing.T) {
+	dir := t.TempDir()
+	a := startKept(t, dir)
+	const number = 1 << 40
+	if err := a.spool.addPendingDir("d", number); err != nil {
+		t.Fatal(err)
+	}
+	a.die(t)
+	a = startKept(t, dir)
+	defer a.stop(t)
+	a.drainer.dirInodes = &dirInodePool{ctl: newJFSControl(a.nas), ranges: []inodeRange{{next: 2 * number, end: 2*number + 100}}}
+	if status := wireMkdir(t, a.dial(t), "d"); status != wireDone {
+		t.Errorf("MKDIR again: status %d", status)
+	}
+	if e := a.store.LookupByPath("d"); e == nil || !e.IsDir {
+		t.Errorf("the folder list has %+v", e)
+	}
+}
+
+// A client that kept its mount sends its open requests as soon as the server is
+// there. The engine needs a moment longer, and a rename that comes before it got
+// an I/O error for good. A client of a new mount has no request to send again.
+func TestKeptClientWaitsForTheEngine(t *testing.T) {
+	src := newDSource(nil, enginehost.Status{})
+	h := &JuiceMountHandler{engine: newDirectEngine(src)}
+	yes := func() bool { return true }
+	took := func(limit time.Duration, on func() bool) time.Duration {
+		begun := time.Now()
+		h.awaitEngine(limit, on)
+		return time.Since(begun)
+	}
+	if d := took(100*time.Millisecond, yes); d < 100*time.Millisecond || d > 5*time.Second {
+		t.Errorf("an engine that does not come: %v", d)
+	}
+	if d := took(time.Minute, func() bool { return false }); d > 5*time.Second {
+		t.Errorf("a server that stopped: %v", d)
+	}
+	pin.SetOffline(true)
+	if d := took(time.Minute, yes); d > 5*time.Second {
+		t.Errorf("without a link: %v", d)
+	}
+	pin.SetOffline(false)
+	time.AfterFunc(100*time.Millisecond, func() {
+		src.mu.Lock()
+		defer src.mu.Unlock()
+		src.cl = &dClient{reads: true, control: true, meta: true, writes: true}
+	})
+	if d := took(time.Minute, yes); d < 100*time.Millisecond || d > 30*time.Second {
+		t.Errorf("an engine that comes after 100 ms: %v", d)
+	}
+
+	dir := t.TempDir()
+	a := startKept(t, dir)
+	a.die(t)
+	late := newDSource(nil, enginehost.Status{})
+	a = startLateAppWith(t, dir, Config{ExportStateDir: dir, ExportMounted: mounted}, WithEngine(newDirectEngine(late)))
+	begun := time.Now()
+	time.AfterFunc(300*time.Millisecond, func() {
+		late.mu.Lock()
+		defer late.mu.Unlock()
+		late.cl = &dClient{reads: true, control: true, meta: true, writes: true}
+	})
+	a.dial(t)
+	if d := time.Since(begun); d < 300*time.Millisecond {
+		t.Errorf("the server answered after %v, before its engine", d)
+	}
+	a.stop(t)
+
+	a = startLateAppWith(t, dir, Config{ExportStateDir: dir}, WithEngine(newDirectEngine(newDSource(nil, enginehost.Status{}))))
+	defer a.stop(t)
+	begun = time.Now()
+	a.dial(t)
+	if d := time.Since(begun); d >= keptEngineWait {
+		t.Errorf("a new mount waited %v for the engine", d)
 	}
 }
 

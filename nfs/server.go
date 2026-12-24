@@ -133,6 +133,12 @@ func (s *Server) Start() error {
 
 	// Start serving in background
 	go func() {
+		if s.store.ClientsKept() {
+			// A client that kept its mount sends its open requests at once. They
+			// wait in the socket until the engine can do them, else a rename gets
+			// an I/O error for good.
+			s.handler.awaitEngine(keptEngineWait, s.running.Load)
+		}
 		err := protocol.Serve(listener)
 		s.mu.Lock()
 		// A stopped server may already have been started again. Only the
