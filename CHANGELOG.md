@@ -191,8 +191,8 @@
   a copy has ended, so the app takes a file for complete when nothing came for five
   seconds. A copy that paused for longer had to wait for the upload of its own first
   part: a minute for 20 MB at 10 Mbit/s, and many minutes for a large file. Other
-  programs that write to the volume waited too. Now the copy goes on at once. The app stops that upload, keeps every byte, and sends the
-  whole file later. The more often a copy pauses, the longer the app waits before it
+  programs that write to the volume waited too. Now the copy goes on at once. The app
+  stops that upload, keeps every byte, and sends the whole file later. The more often a copy pauses, the longer the app waits before it
   takes it for complete. Others never see a file whose upload was stopped.
 - The upload of a large file over a slow link no longer begins again from its first
   byte. JuiceFS ended an upload with an error when 16 MB took longer than five

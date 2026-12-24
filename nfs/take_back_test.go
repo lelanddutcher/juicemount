@@ -586,6 +586,78 @@ func TestACrashAfterASaveWasTakenBack(t *testing.T) {
 	}
 }
 
+// The same stops, with a WRITE and its COMMIT in each step of the upload and the server's
+// file in the state that this step leaves. The server has a whole version or none, and
+// every byte is on this Mac or on the server.
+func TestAStopAfterAWriteStoppedTheUpload(t *testing.T) {
+	const name = "clip.mov"
+	first, rest, old := patternedPayload(3<<20, 1), patternedPayload(300<<10, 2), patternedPayload(2<<20, 3)
+	both := append(slices.Clone(first), rest...)
+	for _, step := range []string{"begin", "send", "sent", "dated", "naming", "named"} {
+		for _, over := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, over %v", step, over), func(t *testing.T) {
+				eachStop(t, func(t *testing.T, a *offlineApp, how theStop) {
+					noUploadSteps(t)
+					versions := [][]byte{first, both}
+					var fh []byte
+					if over {
+						a.onServer("/"+name, old)
+						versions = append(versions, old)
+						fh = a.emptied(name)
+					} else {
+						versions = append(versions, nil)
+						fh = a.created(name)
+					}
+					put := func(c *macClient, off int, body []byte) bool {
+						_, _, ok := c.writeAt(fh, off, body)
+						return ok && c.commit(fh) == stOK
+					}
+					if !put(a.c, 0, first) {
+						t.Fatal("the first part failed")
+					}
+					c, ok := a.dial(), false
+					_, done := a.atStep(name, step, func() { ok = put(c, len(first), rest) })
+					a.send()
+					<-done
+					a.stopAndStart(how)
+					if !ok {
+						t.Fatal("the WRITE before the stop failed")
+					}
+					if got := a.volume(name); !slices.ContainsFunc(versions, func(v []byte) bool { return bytes.Equal(v, got) }) {
+						t.Errorf("after the stop the server has %d bytes, which is no whole version", len(got))
+					}
+					if how.kept { // the program goes on
+						more := append(slices.Clone(both), rest...)
+						if !put(a.c, len(both), rest) {
+							t.Fatal("the program could not go on")
+						}
+						a.serverHas(map[string][]byte{name: more})
+						return
+					}
+					untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+					got := a.volume(name)
+					if bytes.Equal(got, both) {
+						return
+					}
+					if !slices.ContainsFunc(versions, func(v []byte) bool { return bytes.Equal(v, got) }) {
+						t.Errorf("the server has %d bytes, which is no whole version", len(got))
+					}
+					rows, err := a.spool.Meta().ListAll()
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, r := range rows {
+						if kept, err := os.ReadFile(r.SpoolFile); err == nil && r.DrainState == metadata.DrainFailed && bytes.Equal(kept, both) {
+							return
+						}
+					}
+					t.Errorf("the save is gone; %s", a.rows())
+				})
+			})
+		}
+	}
+}
+
 // The upload that lost its save sends no further block: each one takes the time of a slow
 // link, and the next upload waits for it. Nothing of it counts as a damaged file.
 func TestAStoppedUploadSendsNoMore(t *testing.T) {

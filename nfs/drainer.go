@@ -1793,9 +1793,6 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
 	uploadStep("sent", row)
-	if copyErr == nil && takenBack() {
-		copyErr = errSuperseded // what it read can be a mix of two versions
-	}
 	ph.mark_(&ph.copy)
 	// copyWithDurableCheckpoints includes every destination Sync. With JuiceFS
 	// writeback disabled, each call waits for the corresponding backend PUT;
