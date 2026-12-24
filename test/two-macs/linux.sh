@@ -20,7 +20,10 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export ED_PROJECT="${ED_PROJECT:-jm-two-lab}" ED_STATE="${ED_STATE:-.state-two}" ED_NET="${ED_NET:-10.247}"
+export ED_PROJECT="${ED_PROJECT:-jm-two-lab}" ED_STATE="${ED_STATE:-.state-two}"
+# A lab that is up says its own range; a wrong one would make every cut do nothing.
+net="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "${ED_PROJECT}_nas" 2>/dev/null | cut -d. -f1,2 || true)"
+export ED_NET="${net:-${ED_NET:-10.247}}"
 P="$ED_PROJECT"
 STATE="$HERE/../remote-lab/$ED_STATE"
 NAS="$ED_NET.10.0/24"

@@ -367,6 +367,26 @@ class Run:
             time.sleep(0.3)
         return last
 
+    def case_behind(self):
+        """a saves a file that b has read; b saves its own version a moment later.
+
+        b may not know a's version yet. A program that first moves the old file
+        away, and then deletes it, must not take a's version with it.
+        """
+        gaps = (0.2, 0.5, 1, 1.5, 2, 3, 4, 6)
+        for how in self.kept(("rename", "swap")):
+            for first, second in ((self.a, self.b), (self.b, self.a)):
+                folder = self.folder("behind-%s-%s" % (how, second.name))
+                files = self.base(folder, max(len(gaps), self.o.files))
+                saves = self.bases(files)
+                for n, path in enumerate(files):
+                    one = {"op": "edit", "path": path, "id": self.sid(first.name), "how": "rename", "think": 0.05}
+                    two = {"op": "edit", "path": path, "id": self.sid(second.name), "how": how, "think": 0.05 + gaps[n % len(gaps)]}
+                    at = now() + 0.1
+                    started = [(m, m.start(c, at=at), c) for m, c in ((first, one), (second, two))]
+                    saves += self.edits([(m, wait(s, 300), [c]) for m, s, c in started], "")
+                self.verdict("%s saves behind %s: %s" % (second.name, first.name, how), folder, saves)
+
     @staticmethod
     def bases(files):
         return [{"id": i, "parent": None, "path": p, "mac": "server", "how": "new", "ok": True} for p, i in files.items()]
@@ -555,7 +575,7 @@ class Run:
             t.join()
         slow = sorted((s["t1"] - s["t0"] for s in saves if s.get("t1") and s.get("t0")), reverse=True)
         # A Mac that has its server must take every save.
-        refused = [s for s in saves if s["err"] and not any(m == s["mac"] and s["t0"] < e and s["t1"] > b for m, b, e in cut)]
+        refused = [s for s in saves if s.get("err") and not any(m == s["mac"] and s["t0"] < e and s["t1"] > b for m, b, e in cut)]
         self.note("refused", saves=refused)
         self.verdict("mix, %g minutes" % self.o.minutes, folder, saves, extra_ok=not crashed and not refused, cuts=cuts, refused_with_server=len(refused), refused_files=len({(s["mac"], s["path"]) for s in refused}), seed=self.o.seed, slowest_save_s=[round(x, 1) for x in slow[:3]], **({"driver_error": crashed} if crashed else {}))
 
@@ -616,7 +636,7 @@ def main():
     o = a.parse_args()
     unknown = [c for c in o.cases if not hasattr(Run, "case_" + c)]
     if unknown or not o.cases or not o.listen:
-        a.error("name the cases: see same again users open folder offline far mix (and --listen, --token)")
+        a.error("name the cases: see same behind again users open folder offline far mix (and --listen, --token)")
     os.makedirs(o.out, exist_ok=True)
     with open(o.token) as f:
         tokens = f.read().split()

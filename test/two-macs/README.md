@@ -33,6 +33,7 @@ same in the end.
 | `see` | One saves, deletes or renames; how long until the other one sees it? |
 | `same` | Both read 20 files and save them at the same moment, in five ways of saving. |
 | `again` | Both save the same 20 files at the same moment. Then one saves again, first without a look at the file, then after one. |
+| `behind` | One Mac saves a file, the other one saves the version it read before 0.2 to 6 s later. Both versions are kept. |
 | `users` | One saves into a folder, and over a file, that the user of the other Mac made. |
 | `open` | One has a file open. The other replaces, moves or deletes it. |
 | `folder` | One copies 200 files into a folder that the other renames or deletes meanwhile. |
