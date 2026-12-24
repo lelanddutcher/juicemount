@@ -875,8 +875,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		// timestamp. SHA prefix avoids filesystem-path-character issues
 		// (slashes, spaces, unicode). Timestamp suffix avoids collisions on
 		// rapid re-opens after a Delete.
-		h := sha256.Sum256([]byte(nfsPath))
-		basename := hex.EncodeToString(h[:8]) + fmt.Sprintf("-%d", time.Now().UnixMicro())
+		basename := spoolFilePrefix(nfsPath) + strconv.FormatInt(time.Now().UnixMicro(), 10)
 		spoolFile := filepath.Join(s.root, SpoolFilesSubdir, basename)
 
 		// H-8B: record what this write replaces (or "absent"), so the drain
@@ -909,6 +908,8 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			store:     s,
 			refcount:  1,
 			rec:       recordState{size: -1},
+			base:      probedBase,
+			epoch:     probedEpoch,
 		}
 		entry.initialIdentity, _ = liveSpoolIdentity(f)
 		entry.cohortID.Store(id)
@@ -921,6 +922,13 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		shard.Unlock()
 		return entry, nil
 	}
+}
+
+// spoolFilePrefix begins the name of a local copy: it comes from the name that
+// the save was opened under.
+func spoolFilePrefix(nfsPath string) string {
+	h := sha256.Sum256([]byte(nfsPath))
+	return hex.EncodeToString(h[:8]) + "-"
 }
 
 // OpenWriteExpected admits only the active row resolved by the original NFS
@@ -1029,8 +1037,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 			reserved = true
 		}
 
-		h := sha256.Sum256([]byte(nfsPath))
-		basename := hex.EncodeToString(h[:8]) + fmt.Sprintf("-%d", time.Now().UnixMicro())
+		basename := spoolFilePrefix(nfsPath) + strconv.FormatInt(time.Now().UnixMicro(), 10)
 		spoolFile := filepath.Join(s.root, SpoolFilesSubdir, basename)
 
 		id, err := s.meta.InsertWithBase(nfsPath, spoolFile, probedBase, probedEpoch)
@@ -1073,6 +1080,8 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 			store:         s,
 			refcount:      1,
 			rec:           recordState{size: -1},
+			base:          probedBase,
+			epoch:         probedEpoch,
 		}
 		_ = entry.markOpenLocked() // not published yet, and it has no record
 		entry.noteFreshLocked(0, seed)
@@ -1509,6 +1518,10 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		return report, fmt.Errorf("recover: %w", err)
 	}
 	if err := s.meta.SetAsideFaults(); err != nil {
+		return report, fmt.Errorf("recover: %w", err)
+	}
+
+	if err := s.adoptLostRows(ctx); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
 
@@ -3261,6 +3274,9 @@ type SpoolEntry struct {
 	// rec is what the entry keeps for the record of an open save
 	// (spool_record.go). Guarded by mu.
 	rec recordState
+	// base and epoch are what the row got when it was made, for the record.
+	base  metadata.SpoolBase
+	epoch uint64
 }
 
 // ID returns the SQLite spool_entries.id this entry is bound to. Locked:

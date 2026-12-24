@@ -199,6 +199,13 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	return id, nil
 }
 
+// LastRowID is the highest number that a row on this disk ever had. No number is
+// given twice, also not after its row was deleted.
+func (s *SpoolStore) LastRowID() (id int64, err error) {
+	err = s.db.QueryRow(`SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='spool_entries'), 0)`).Scan(&id)
+	return id, err
+}
+
 // MarkReady transitions id from writing→ready and persists final size + sha.
 // Only succeeds if the current state is writing — protects against races
 // where a scrubber has already marked the row failed.

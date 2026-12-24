@@ -34,10 +34,14 @@ package nfs
 // never covered by a COMMIT, and the client sends it again.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -99,7 +103,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	note, noted := s.ended.of(r.SpoolFile)
 	date := fi.ModTime()
 	rec, openSeq, open, recErr := readSpoolRecord(f)
-	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile, file: f, store: s, rec: recordState{size: -1}}
+	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile, file: f, store: s, rec: recordState{size: -1}, base: base}
 	var covered []spoolExtent
 	changed := false // the copy was written here; its date must not move
 	switch {
@@ -170,6 +174,13 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 			inode, settle = rec.Inode, true
 		}
 	}
+	if inode == 0 && mirror == nil && recErr == nil && rec.Inode != 0 {
+		// The power went before the disk had the save's line in the folder list.
+		if err := s.listSave(rec, date); err != nil {
+			return nil, savedButNameless, err
+		}
+		mirror = owner.LookupByPath(r.NFSPath)
+	}
 	if inode == 0 {
 		if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
 			return nil, savedButNameless, errors.New("no mirror entry")
@@ -208,6 +219,93 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		"path", r.NFSPath, "entry_id", r.ID, "size", e.writtenEnd, "has_record", e.rec.has,
 		"waits_for_its_program", e.rec.openEnded || e.rec.gapWait, "ranges", len(covered))
 	return e, "", nil
+}
+
+// listSave puts the save of rec in the folder list under its name.
+func (s *SpoolStore) listSave(rec *spoolRecord, date time.Time) error {
+	row := metadata.MakeEntry(rec.Path, false, rec.Size, date, rec.Inode)
+	row.LocalOnly = true
+	return s.meta.Owner().Insert(row)
+}
+
+// adoptLostRows makes the rows again that a power cut took. The row of a new
+// save, and its line in the folder list, are in the database before the answer
+// to CREATE, but one connection of the database answers before its log is on
+// disk, and a flush for each new file would cost a copy of small files a fifth of
+// its speed. The local copy is on disk since its COMMIT, and its record has all
+// that the row said.
+//
+// Only a row that this disk never had is made again. The numbers of rows are
+// never used twice, and the database keeps the highest one: a row above it was
+// lost, one below it was removed for a reason. The rename or the removal of a
+// save flushes the log, so such a save still has its first name.
+func (s *SpoolStore) adoptLostRows(ctx context.Context) error {
+	owner := s.meta.Owner()
+	if owner == nil {
+		return nil
+	}
+	dir := filepath.Join(s.root, SpoolFilesSubdir)
+	names, err := os.ReadDir(dir)
+	if err != nil || len(names) == 0 {
+		return nil // the caller looks at the folder itself
+	}
+	last, err := s.meta.LastRowID()
+	if err != nil {
+		return err
+	}
+	type save struct {
+		rec  *spoolRecord
+		file string
+		date time.Time
+	}
+	lost := make(map[string]save) // by name: the last save of it
+	for _, n := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !n.Type().IsRegular() {
+			continue
+		}
+		file := filepath.Join(dir, n.Name())
+		f, err := os.Open(file)
+		if err != nil {
+			continue
+		}
+		rec, _, _, err := readSpoolRecord(f)
+		fi, statErr := f.Stat()
+		_ = f.Close()
+		if err != nil || statErr != nil || rec.RowID <= last || rec.Inode == 0 || rec.Path == "" ||
+			!strings.HasPrefix(n.Name(), spoolFilePrefix(rec.Path)) {
+			continue
+		}
+		if was, ok := lost[rec.Path]; !ok || was.rec.RowID < rec.RowID {
+			lost[rec.Path] = save{rec, file, fi.ModTime()}
+		}
+	}
+	saves := make([]save, 0, len(lost))
+	for _, l := range lost {
+		saves = append(saves, l)
+	}
+	sort.Slice(saves, func(i, j int) bool { return saves[i].rec.RowID < saves[j].rec.RowID })
+	for _, l := range saves {
+		listed := owner.LookupByPath(l.rec.Path)
+		if listed != nil && (listed.IsDir || listed.Inode != l.rec.Inode) {
+			continue // another file has the name: the copy is listed for the person
+		}
+		if _, err := s.meta.InsertWithBase(l.rec.Path, l.file, l.rec.Base, l.rec.Epoch); err != nil {
+			if errors.Is(err, metadata.ErrMirrorConflict) {
+				continue
+			}
+			return fmt.Errorf("the row of %s again: %w", l.rec.Path, err)
+		}
+		if listed == nil {
+			if err := s.listSave(l.rec, l.date); err != nil {
+				return fmt.Errorf("the line of %s again: %w", l.rec.Path, err)
+			}
+		}
+		jmlog.Info("spool: the row of a save was lost with the power, and its local copy brings it back", "path", l.rec.Path, "size", l.rec.Size)
+	}
+	return nil
 }
 
 // renamedSave is a save whose rename the crash may have cut in two.

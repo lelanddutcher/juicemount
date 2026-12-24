@@ -580,3 +580,49 @@ func TestRecordOfMoreThanTheCopyHas(t *testing.T) {
 	r.start(true)
 	r.wantAside("a copy that was cut", "a.txt", 4000)
 }
+
+// A power cut can take the row of a new save, and its line in the folder list:
+// the database answers before its log is on disk. The local copy brings both
+// back. A row that was removed for a reason stays away.
+func TestRowThatThePowerTook(t *testing.T) {
+	body := randomBytes(95, 50_001)
+	for what, c := range map[string]struct {
+		lose string
+		back bool
+	}{
+		"row and line":        {`DELETE FROM spool_entries WHERE nfs_path='new.mov'; DELETE FROM entries WHERE path='new.mov'; UPDATE sqlite_sequence SET seq=1 WHERE name='spool_entries'`, true},
+		"only the line":       {`DELETE FROM entries WHERE path='new.mov'`, true},
+		"the row was removed": {`DELETE FROM spool_entries WHERE nfs_path='new.mov'; DELETE FROM entries WHERE path='new.mov'`, false},
+	} {
+		r := newCrashRig(t)
+		first := r.create("old.mov")
+		r.write(first, 0, body[:100])
+		r.commit(first)
+		r.closed("old.mov")
+		e := r.create("new.mov")
+		inode := e.Inode()
+		r.write(e, 0, body)
+		r.commit(e)
+		if _, err := r.store.DB().Exec(c.lose); err != nil {
+			t.Fatal(err)
+		}
+		r.otherBoot()
+		report := r.start(false)
+		again, ok := r.spool.LookupActive("new.mov")
+		if ok != c.back {
+			t.Fatalf("%s: open again %v, %+v", what, ok, report)
+		}
+		if !c.back {
+			if report.SetAside != 1 {
+				t.Fatalf("%s: the local copy is not listed: %+v", what, report)
+			}
+			continue
+		}
+		line := r.store.LookupByPath("new.mov")
+		if line == nil || line.Inode != inode || again.Inode() != inode || !line.LocalOnly {
+			t.Fatalf("%s: the line is %+v", what, line)
+		}
+		wantRow(t, r.closed("new.mov"), metadata.DrainReady, body)
+		testBootID.Store(nil)
+	}
+}

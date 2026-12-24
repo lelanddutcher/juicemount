@@ -53,6 +53,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 const (
@@ -126,6 +127,10 @@ type spoolRecord struct {
 	Durable  []spoolExtent
 	Fresh    []freshRange
 	Hash     []byte // SHA-256 state of [0,Size), when the save was written in order
+	// What the row says about the server's file of that name. The row itself can
+	// be lost with the power: see adoptLostRows.
+	Base  metadata.SpoolBase
+	Epoch uint64
 }
 
 func (r *spoolRecord) encode() []byte {
@@ -153,6 +158,12 @@ func (r *spoolRecord) encode() []byte {
 	}
 	b = binary.AppendUvarint(b, uint64(len(r.Hash)))
 	b = append(b, r.Hash...)
+	b = binary.AppendUvarint(b, uint64(r.Base.Kind))
+	b = binary.AppendUvarint(b, r.Base.Ino)
+	b = binary.AppendVarint(b, r.Base.MtimeNs)
+	b = binary.AppendVarint(b, r.Base.CtimeNs)
+	b = binary.AppendVarint(b, r.Base.Len)
+	b = binary.AppendUvarint(b, r.Epoch)
 	return binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, castagnoli))
 }
 
@@ -179,11 +190,14 @@ func decodeSpoolRecord(b []byte) (*spoolRecord, error) {
 		_, _ = io.ReadFull(in, out)
 		return out
 	}
+	i := func() int64 {
+		v, err := binary.ReadVarint(in)
+		failed = failed || err != nil
+		return v
+	}
 	r := &spoolRecord{}
 	r.RowID, r.Seq, r.Flags, r.Size = int64(u()), u(), u(), int64(u())
-	prev, err := binary.ReadVarint(in)
-	failed = failed || err != nil
-	r.PrevSize, r.Inode = prev, u()
+	r.PrevSize, r.Inode = i(), u()
 	copy(r.Boot[:], take(16))
 	r.Path = string(take(u()))
 	for n := u(); n > 0 && !failed; n-- {
@@ -199,6 +213,8 @@ func decodeSpoolRecord(b []byte) (*spoolRecord, error) {
 		r.Fresh = append(r.Fresh, freshRange{start: start, end: start + length, crc: binary.LittleEndian.Uint32(sum)})
 	}
 	r.Hash = take(u())
+	r.Base = metadata.SpoolBase{Kind: metadata.SpoolBaseKind(u()), Ino: u(), MtimeNs: i(), CtimeNs: i(), Len: i()}
+	r.Epoch = u()
 	if failed || in.Len() != 0 || r.Size < 0 || r.PrevSize < -1 {
 		return nil, errBadRecord
 	}
@@ -403,7 +419,7 @@ func (e *SpoolEntry) recordLocked(flags uint64) (*spoolRecord, error) {
 		flags |= recordWhole
 	}
 	r := &spoolRecord{RowID: e.id, Seq: e.rec.seq + 1, Flags: flags, Size: e.writtenEnd, PrevSize: e.rec.size,
-		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
+		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Base: e.base, Epoch: e.epoch, Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
 	for i := range e.rec.fresh {
 		x := &e.rec.fresh[i]
 		if x.stale {
