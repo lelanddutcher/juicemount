@@ -90,14 +90,9 @@ type SpoolStore struct {
 	readFaults sync.Map // nfs path -> newest failed row ID
 	// heldFaults are the readFaults of set-aside saves. No upload and no retry
 	// can use such a row, so it does not block the folders above it.
-	heldFaults sync.Map // nfs path -> row ID
-	// Qualified conflict saves own a read-only local view, outside HasPending.
-	conflictMu       sync.RWMutex
-	conflictHandler  *JuiceMountHandler // assigned before NFS serving
-	conflictByPath   map[string]*conflictReadView
-	conflictByInode  map[uint64]*conflictReadView
-	revokedConflicts map[uint64]bool
-	closed           atomic.Bool
+	heldFaults sync.Map                          // nfs path -> row ID
+	handler    atomic.Pointer[JuiceMountHandler] // set before NFS serving
+	closed     atomic.Bool
 	// Prepared births retain their reservation even after their FDs close.
 	// Startup discovers the durable intent before any capacity reset.
 	birthMu       sync.Mutex
@@ -123,6 +118,7 @@ type SpoolStore struct {
 	// Folders created by MKDIR and not yet on the volume (spooled_mkdir.go).
 	dirs          pendingDirSet
 	sent          sentFiles          // what begun uploads left on the server (sent_files.go)
+	conflicts     fileConflicts      // whose other version nobody here has read (file_conflicts.go)
 	shutdownFault func(string) error // test-only, installed before shutdown
 	// baseProbe returns the H-8B base identity of the backend file a new
 	// spool row replaces, and the lease epoch it is accepted under. Installed
@@ -907,7 +903,6 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		entry.lastWrite.Store(time.Now().UnixNano())
 		entry.readDateLocked()
 		s.index.Insert(nfsPath, entry)
-		s.revokeConflictRead(nfsPath)
 		shard.Unlock()
 		return entry, nil
 	}
@@ -1069,7 +1064,6 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		entry.lastWrite.Store(time.Now().UnixNano())
 		entry.readDateLocked()
 		s.index.Insert(nfsPath, entry)
-		s.revokeConflictRead(nfsPath)
 		shard.Unlock()
 		return entry, nil
 	}
@@ -1496,6 +1490,15 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	if err := s.meta.SetAsideFaults(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
+
+	// Such a save is on the server. The row kept its name from showing the other
+	// version for as long as the row was there.
+	if n, err := s.meta.RetireConflictCopies(conflictCopyMarker); err != nil {
+		return report, fmt.Errorf("recover: %w", err)
+	} else if n > 0 {
+		log.Printf("spool recover: the names of %d conflict copies show the server's file again", n)
+	}
+	s.conflicts.reload(s.meta)
 
 	rows, err := s.meta.ListAll()
 	if err != nil {
@@ -1964,9 +1967,6 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 						continue
 					}
 					qualified = r.PunchedEnd == 0 && err == nil && size == r.Size && bytes.Equal(sha, r.SHA256)
-					if qualified && isConflictCopyFailure(r.LastError) {
-						qualified = s.qualifyConflictRead(r, 0)
-					}
 				}
 				if !qualified {
 					if err := hold(r, savedButUnproved, errors.New("the failed upload's local copy is not verified")); err != nil {
@@ -2359,7 +2359,6 @@ func (s *SpoolStore) cancelForDelete(nfsPath string) (bool, error) {
 	}
 	if canceledMax != 0 {
 		s.clearReadFault(nfsPath, canceledMax)
-		s.revokeConflictRead(nfsPath)
 	}
 	return indexed || len(rows) > 0, cleanupErr
 }
@@ -2460,32 +2459,10 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 	s.movePendingDirsInMemoryLocked(oldPath, newPath)
 	requeued := false
 	for _, m := range migs {
-		s.clearReadFault(m.OldPath, m.OldID)
-		s.clearReadFault(m.NewPath, m.NewID)
 		if m.Requeued {
 			requeued = true
 		}
-		e, ok := s.index.Lookup(m.OldPath)
-		if !ok || e.ID() != m.OldID {
-			// Not in the index (e.g. a ready/draining row recovered by the
-			// boot scrubber, which doesn't repopulate the index) — the SQL
-			// migration alone is sufficient for those.
-			continue
-		}
-		e.adoptRename(m.NewPath, m.NewID)
-		s.index.Move(m.OldPath, m.NewPath, e)
-
-		// Close the eviction race: if a drain for this row completed in
-		// the window between the SQL commit and the index Move above, its
-		// MarkDrainComplete looked up the new path BEFORE the entry was
-		// there and evicted nothing — leaving a permanent stale shadow.
-		// Re-check the row's state and evict ourselves if it went
-		// terminal. DeleteIfMatches is identity-checked, so double
-		// eviction is harmless.
-		if row, gerr := s.meta.Get(m.NewID); gerr == nil && row != nil &&
-			(row.DrainState == metadata.DrainDone || row.DrainState == metadata.DrainFailed) {
-			s.index.DeleteIfMatches(m.NewPath, e)
-		}
+		s.followMigration(m)
 	}
 	// NOTE (2026-08-03): we deliberately do NOT wake the drainer here, and
 	// return the need-to-signal to the caller instead.
@@ -2505,6 +2482,35 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 	//
 	// The caller signals after its rename completes — see juiceFS.Rename.
 	return len(migs), requeued, nil
+}
+
+// followMigration gives the open save of a moved row its new name, and returns it.
+// The caller holds every shard.
+func (s *SpoolStore) followMigration(m metadata.SpoolPathMigration) *SpoolEntry {
+	s.clearReadFault(m.OldPath, m.OldID)
+	s.clearReadFault(m.NewPath, m.NewID)
+	e, ok := s.index.Lookup(m.OldPath)
+	if !ok || e.ID() != m.OldID {
+		// Not in the index (e.g. a ready/draining row recovered by the
+		// boot scrubber, which doesn't repopulate the index) — the SQL
+		// migration alone is sufficient for those.
+		return nil
+	}
+	e.adoptRename(m.NewPath, m.NewID)
+	s.index.Move(m.OldPath, m.NewPath, e)
+
+	// Close the eviction race: if a drain for this row completed in
+	// the window between the SQL commit and the index Move above, its
+	// MarkDrainComplete looked up the new path BEFORE the entry was
+	// there and evicted nothing — leaving a permanent stale shadow.
+	// Re-check the row's state and evict ourselves if it went
+	// terminal. DeleteIfMatches is identity-checked, so double
+	// eviction is harmless.
+	if row, gerr := s.meta.Get(m.NewID); gerr == nil && row != nil &&
+		(row.DrainState == metadata.DrainDone || row.DrainState == metadata.DrainFailed) {
+		s.index.DeleteIfMatches(m.NewPath, e)
+	}
+	return e
 }
 
 // renamedSpoolBase is the base a pending row carries after a rename.
@@ -3029,7 +3035,6 @@ func (s *SpoolStore) ClearFailed(confirm bool) (items []ClearFailedItem, cleared
 				log.Printf("spool: clear-failed remove file %d (%s): %v", r.ID, r.SpoolFile, rmErr)
 			}
 		}
-		s.revokeConflictReadIf(r.NFSPath, r.ID)
 		s.clearReadFault(r.NFSPath, r.ID)
 		shard.Unlock()
 		cleared++

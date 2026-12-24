@@ -1067,10 +1067,9 @@ func (d *Drainer) dispatchRow(row *metadata.SpoolRow) bool {
 	return d.dispatchRowRoute(d.nsRoute(), row)
 }
 
-func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
-	if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
-		return true
-	}
+// claimRow makes a ready row this worker's, and returns it as it is then. nil:
+// it is not ready any more.
+func (d *Drainer) claimRow(id int64) *metadata.SpoolRow {
 	// The inclusive list is valid only while no lease client is wired. Sample
 	// the current client again at claim time; a newly installed client keeps
 	// the ordinary wait guard. The worker checks the live lease gate again
@@ -1078,18 +1077,18 @@ func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
 	var claimed bool
 	var err error
 	if d.ProjectLeases() == nil {
-		claimed, err = d.spool.Meta().MarkDrainingWithoutProjectLease(row.ID)
+		claimed, err = d.spool.Meta().MarkDrainingWithoutProjectLease(id)
 	} else {
-		claimed, err = d.spool.Meta().MarkDraining(row.ID)
+		claimed, err = d.spool.Meta().MarkDraining(id)
 	}
 	if err != nil {
-		log.Printf("drainer: claim %d: %v", row.ID, err)
-		return true
+		log.Printf("drainer: claim %d: %v", id, err)
+		return nil
 	}
 	if !claimed {
 		// Another worker beat us (unlikely with one dispatcher, but
 		// defensive — could happen after recovery).
-		return true
+		return nil
 	}
 
 	// Re-read the row AFTER the claim and drain from the fresh copy, never
@@ -1102,19 +1101,29 @@ func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
 	// `draining`, so any later migration takes the DELETE+requeue path and
 	// this drain's MarkDone observes done=false and undoes itself (QA-37
 	// contract) — making the re-read stable.
-	fresh, err := d.spool.Meta().Get(row.ID)
+	fresh, err := d.spool.Meta().Get(id)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Row deleted between claim and re-read (CancelForDelete) — nothing
 		// to drain; the cancel path owns file + capacity cleanup.
-		return true
+		return nil
 	}
 	if err != nil {
 		// Transient read failure: surrender the claim so the row is retried.
-		log.Printf("drainer: post-claim re-read %d: %v — returning to ready", row.ID, err)
-		_ = d.spool.Meta().ResetToReady(row.ID)
+		log.Printf("drainer: post-claim re-read %d: %v — returning to ready", id, err)
+		_ = d.spool.Meta().ResetToReady(id)
+		return nil
+	}
+	return fresh
+}
+
+func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
+	if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 		return true
 	}
-	row = fresh
+	row = d.claimRow(row.ID)
+	if row == nil {
+		return true
+	}
 
 	// WaitGroup Add happens BEFORE sem to satisfy Stop's invariant
 	// (see fn doc above). The InFlight metric, by contrast, tracks
@@ -1966,12 +1975,6 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		sidecarBody = body
 	}
 
-	// H-8B: the destination holds a file this save did not expect. Publish
-	// the verified bytes beside it; the original is never touched.
-	if tgt.stage != nil && tgt.conflict != "" {
-		d.publishConflictCopy(rt, row, tgt.stage, dest, tgt.conflict)
-		return
-	}
 	// H-8: a new name is published by one no-replace rename under the
 	// namespace lease, after rechecking that the row was not canceled.
 	if tgt.stage != nil && !d.installNewName(rt, row, tgt.stage, dest, tainted) {
@@ -2129,12 +2132,6 @@ func (d *Drainer) scheduleDelayedWake(delay time.Duration) {
 // file-already-missing case (reservation never held) cannot drive the
 // counter negative.
 func (d *Drainer) failPermanent(row *metadata.SpoolRow, reason string) {
-	var liveInode uint64
-	if isConflictCopyFailure(reason) {
-		if entry, ok := d.spool.LookupActive(row.NFSPath); ok && entry.ID() == row.ID {
-			liveInode = entry.Inode()
-		}
-	}
 	transitioned, err := d.spool.Meta().FailClaimedDrain(row.ID, row.NFSPath, row.SpoolFile, reason, false, func() error {
 		d.spool.afterClaimedFailure(row.ID, row.NFSPath, row.Size)
 		return nil
@@ -2149,16 +2146,6 @@ func (d *Drainer) failPermanent(row *metadata.SpoolRow, reason string) {
 	// The callback completed RAM, capacity and index changes under the same
 	// metadata write lock as the exact draining-row CAS.
 	d.metrics.DrainsFailed.Add(1)
-	if isConflictCopyFailure(reason) {
-		if d.ns != nil {
-			d.ns.clearWriteSize(row.NFSPath) // the name now belongs to the other file
-		}
-		if failed, err := d.spool.Meta().Get(row.ID); err == nil {
-			// Hash and SQL qualification happen after FailClaimedDrain releases
-			// its write lock. A failed proof leaves the normal EIO fault in place.
-			d.spool.qualifyConflictRead(failed, liveInode)
-		}
-	}
 }
 
 // quarantine: SHA-mismatch path. Moves the spool file aside, marks the

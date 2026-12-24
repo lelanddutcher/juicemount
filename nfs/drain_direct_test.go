@@ -180,11 +180,8 @@ func TestDrainDirectNameTakenPublishesConflictCopy(t *testing.T) {
 		t.Fatalf("conflict copy: %d bytes err=%v", len(got), err)
 	}
 	row, _ := spool.Meta().Get(e.ID())
-	if row == nil || row.DrainState != metadata.DrainFailed || !isConflictCopyFailure(row.LastError) {
-		t.Fatalf("row %+v, want failed with the conflict-copy marker", row)
-	}
-	if _, err := os.Stat(e.SpoolFilePath()); err != nil {
-		t.Fatalf("spool source must be retained: %v", err)
+	if row == nil || row.DrainState != metadata.DrainDone {
+		t.Fatalf("row %+v, want done", row)
 	}
 }
 

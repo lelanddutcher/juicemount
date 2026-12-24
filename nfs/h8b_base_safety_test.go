@@ -247,8 +247,11 @@ func TestH8BInPlaceOpenRefusesSwappedInode(t *testing.T) {
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, swapped) {
 		t.Fatalf("H8B: swapped-in file modified: %q", got)
 	}
-	if r := rowOf(t, spool, e); r.DrainState == metadata.DrainDone {
+	if r := rowOf(t, spool, e); r.NFSPath == name {
 		t.Fatalf("H8B: drain completed onto a swapped inode: %+v", r)
+	}
+	if got, _ := os.ReadFile(filepath.Join(filepath.Dir(dest), filepath.Base(wentBeside(t, spool, name).Copy))); string(got) != "v2 ours" {
+		t.Fatalf("H8B: the save is not beside it: %q", got)
 	}
 }
 
@@ -363,12 +366,11 @@ func TestH8BOfflineNewNameTakenElsewhereBecomesConflictCopy(t *testing.T) {
 	if got, err := os.ReadFile(conflictCopyOf(d, name)); err != nil || !bytes.Equal(got, ours) {
 		t.Fatalf("H8B: no conflict copy: %v", err)
 	}
-	// The conflict-copied row is finished: RetryFailed must not requeue it
-	// and publish a duplicate copy.
+	// The save is on the server: it is no failed one, and nothing is sent again.
 	if n, err := spool.RetryFailed(); err != nil || n != 0 {
 		t.Fatalf("H8B: RetryFailed requeued a conflict-copied row (n=%d err=%v)", n, err)
 	}
-	if r := rowOf(t, spool, e); r.DrainState != metadata.DrainFailed {
+	if r := rowOf(t, spool, e); r.DrainState != metadata.DrainDone {
 		t.Fatalf("conflict row state %s", r.DrainState)
 	}
 }

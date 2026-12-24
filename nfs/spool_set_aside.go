@@ -127,7 +127,7 @@ func (s *SpoolStore) setAsideViews(resp *SpoolStatusResponse, ageOf func(time.Ti
 		resp.Error = err.Error()
 	}
 	for _, name := range names {
-		if h := s.conflictHandler; h != nil && errors.Is(h.namespace.servingError(name), errFUSETimeout) {
+		if h := s.handler.Load(); h != nil && errors.Is(h.namespace.servingError(name), errFUSETimeout) {
 			continue // this write is in progress
 		}
 		now := time.Now()

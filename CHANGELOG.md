@@ -4,6 +4,21 @@
 
 ### App
 
+- Two people who save the same file in the same moment keep both versions. In
+  about one of ten such saves the version of the first one vanished without a
+  word: both Macs looked, saw the old file, and the second save replaced the
+  first. Now the server compares the file in the same step that replaces it.
+- After such a conflict both Macs show the same files within seconds. The name
+  has the version that arrived first, and the other one is beside it as
+  "NAME (conflict MAC DATE)". Before, the Mac that came second went on showing
+  its own version under the name and never the teammate's.
+- If an app still has the document open and saves again, the new version goes to
+  the conflict copy, and the teammate's version stays. When somebody on this Mac
+  has opened the teammate's version, the next save replaces it, as usual. A
+  Finder preview that reads a whole small file counts as opened.
+- A save that became a conflict copy is no longer in the list of failed uploads.
+  `/spool` lists these files as `file_conflicts`. Conflicts from earlier versions
+  leave the failed list at the next start, and their names show the server's file.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the
@@ -331,9 +346,8 @@
   It asks in the folder that has the name at that moment, also when a teammate
   has just renamed a folder and made a new one under its name. An error that the
   server answers with, such as a missing permission, is shown at the save.
-  As on every file server, two things still replace the other version at once: a
-  program that writes into a file on the server, and a rename of a file that is
-  already on the server over another one.
+  As on every file server, a program that writes into a file on the server still
+  replaces the other version at once.
 - An application that saves by way of a folder of its own (TextEdit and other
   Apple programs) no longer leaves that folder behind for everyone. When the
   upload began in the moment in which the application ended its save, the upload
