@@ -1,6 +1,8 @@
 package nfs
 
 import (
+	"maps"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -43,8 +45,10 @@ type waitingMoves struct {
 	mu     sync.RWMutex
 	n      atomic.Int32 // len(byIno), or -1 before the first load
 	byIno  map[uint64]metadata.WaitingMove
+	byTo   map[string]uint64   // by the name on this Mac
+	byAt   map[string][]uint64 // by each name that the file can have on the server
 	loaded bool
-	fails  map[uint64]int
+	fails  map[uint64]moveFails
 	// Files that this Mac renamed online a moment ago: new name -> what it was.
 	recent map[string]recentMove
 }
@@ -60,36 +64,77 @@ const recentMoveFor = time.Minute
 
 func (s *SpoolStore) loadMovesLocked() error {
 	if s.moves.loaded {
+		s.moves.n.Store(int32(len(s.moves.byIno)))
 		return nil
 	}
 	list, err := s.meta.WaitingMoves()
 	if err != nil {
 		return err
 	}
-	s.moves.byIno = make(map[uint64]metadata.WaitingMove, len(list))
-	for _, m := range list {
-		s.moves.byIno[m.File.Ino] = m
+	m := &s.moves
+	m.byIno, m.byTo, m.byAt = make(map[uint64]metadata.WaitingMove, len(list)), make(map[string]uint64), make(map[string][]uint64)
+	for _, w := range list {
+		m.setLocked(w)
 	}
-	s.moves.loaded = true
-	s.moves.n.Store(int32(len(list)))
+	m.loaded = true
+	m.n.Store(int32(len(list)))
 	return nil
 }
 
-// eachMove calls do for the records until it returns false.
-func (s *SpoolStore) eachMove(do func(m metadata.WaitingMove) bool) {
+func (m *waitingMoves) setLocked(w metadata.WaitingMove) {
+	m.dropLocked(w.File.Ino)
+	m.byIno[w.File.Ino] = w
+	if w.To != "" {
+		m.byTo[w.To] = w.File.Ino
+	}
+	for _, p := range w.Places {
+		m.byAt[p] = append(m.byAt[p], w.File.Ino)
+	}
+}
+
+func (m *waitingMoves) dropLocked(ino uint64) {
+	w, ok := m.byIno[ino]
+	if !ok {
+		return
+	}
+	delete(m.byIno, ino)
+	if m.byTo[w.To] == ino {
+		delete(m.byTo, w.To)
+	}
+	for _, p := range w.Places {
+		if left := slices.DeleteFunc(m.byAt[p], func(i uint64) bool { return i == ino }); len(left) > 0 {
+			m.byAt[p] = left
+		} else {
+			delete(m.byAt, p)
+		}
+	}
+}
+
+// look runs do on the records. It is not called while there is none, which costs one
+// atomic load.
+func (s *SpoolStore) look(do func(m *waitingMoves)) {
 	if s == nil || s.moves.n.Load() == 0 {
 		return
 	}
-	s.moves.mu.Lock()
-	err := s.loadMovesLocked()
-	list := make([]metadata.WaitingMove, 0, len(s.moves.byIno))
-	for _, m := range s.moves.byIno {
-		list = append(list, m)
+	m := &s.moves
+	if m.n.Load() < 0 {
+		m.mu.Lock()
+		err := s.loadMovesLocked()
+		m.mu.Unlock()
+		if err != nil {
+			jmlog.Warn("cannot read which files wait for their name on the server", "error", err.Error())
+			return
+		}
 	}
-	s.moves.mu.Unlock()
-	if err != nil {
-		jmlog.Warn("cannot read which files wait for their name on the server", "error", err.Error())
-	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	do(m)
+}
+
+// eachMove calls do for a copy of the records until it returns false.
+func (s *SpoolStore) eachMove(do func(m metadata.WaitingMove) bool) {
+	var list []metadata.WaitingMove
+	s.look(func(m *waitingMoves) { list = slices.Collect(maps.Values(m.byIno)) })
 	for _, m := range list {
 		if !do(m) {
 			return
@@ -99,11 +144,10 @@ func (s *SpoolStore) eachMove(do func(m metadata.WaitingMove) bool) {
 
 // movedTo returns the file of the server that has name on this Mac only.
 func (s *SpoolStore) movedTo(name string) (found metadata.WaitingMove, ok bool) {
-	s.eachMove(func(m metadata.WaitingMove) bool {
-		if ok = m.To == name && name != ""; ok {
-			found = m
+	s.look(func(m *waitingMoves) {
+		if ino, is := m.byTo[name]; is {
+			found, ok = m.byIno[ino]
 		}
-		return !ok
 	})
 	return found, ok
 }
@@ -111,19 +155,35 @@ func (s *SpoolStore) movedTo(name string) (found metadata.WaitingMove, ok bool) 
 // movedFrom reports that the server can have a file at name that this Mac shows
 // under another name, or not at all.
 func (s *SpoolStore) movedFrom(name string) (yes bool) {
-	s.eachMove(func(m metadata.WaitingMove) bool {
-		yes = m.To != name && slices.Contains(m.Places, name)
-		return !yes
+	s.look(func(m *waitingMoves) {
+		yes = slices.ContainsFunc(m.byAt[name], func(ino uint64) bool { return m.byIno[ino].To != name })
 	})
 	return yes
+}
+
+// firstAt returns another file than ino that has name on the server, when that one
+// waits for a new name or its delete.
+func (s *SpoolStore) firstAt(name string, ino uint64) (found metadata.WaitingMove, ok bool) {
+	s.look(func(m *waitingMoves) {
+		for _, i := range m.byAt[name] {
+			if i != ino {
+				found, ok = m.byIno[i], true
+			}
+		}
+	})
+	return found, ok
 }
 
 // waitsForServer reports that the server has to change something at name first, or at
 // a folder above it, which can have the name of a file that was moved away.
 func (s *SpoolStore) waitsForServer(name string) (yes bool) {
-	s.eachMove(func(m metadata.WaitingMove) bool {
-		yes = m.To == name || slices.ContainsFunc(m.Places, func(p string) bool { return p == name || strings.HasPrefix(name, p+"/") })
-		return !yes
+	s.look(func(m *waitingMoves) {
+		if _, yes = m.byTo[name]; yes {
+			return
+		}
+		for p := name; p != "." && p != "/" && p != "" && !yes; p = path.Dir(p) {
+			yes = len(m.byAt[p]) > 0
+		}
 	})
 	return yes
 }
@@ -143,11 +203,11 @@ func (s *SpoolStore) changeMoves(inDatabase func() error, put []metadata.Waiting
 		return err
 	}
 	for _, ino := range drop {
-		delete(s.moves.byIno, ino)
+		s.moves.dropLocked(ino)
 		delete(s.moves.fails, ino)
 	}
 	for _, m := range put {
-		s.moves.byIno[m.File.Ino] = m
+		s.moves.setLocked(m)
 	}
 	s.moves.n.Store(int32(len(s.moves.byIno)))
 	return nil

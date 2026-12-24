@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -510,36 +511,47 @@ func TestLinkComesAndGoesDuringASave(t *testing.T) {
 	}
 }
 
-// The delete of the file that was moved away ends without an answer.
+// The delete of a file ends without an answer: of the one that a program moved away,
+// and of one that a person deletes. It goes on here, and the server follows.
 func TestLinkDiesDuringTheDeleteOfTheOldFile(t *testing.T) {
 	was := mountRemove
 	defer func() { mountRemove = was }()
-	for _, landed := range []bool{false, true} {
-		a := startOfflineApp(t)
-		a.onServer("/x", moveOld)
-		a.known("x")
-		steps := textEditSaves("x", moveSaves[0], false)
-		for _, s := range steps[:len(steps)-1] {
-			if !s.run(a) {
-				t.Fatal(s.what, a.c.log)
-			}
-		}
-		mountRemove = func(name string) error {
-			if landed {
-				if err := os.Remove(name); err != nil {
-					t.Error(err)
+	for name, tc := range map[string]struct {
+		steps []moveStep
+		want  map[string][]byte
+	}{
+		"TextEdit": {textEditSaves("x", moveSaves[0], false), map[string][]byte{"x": moveSaves[0]}},
+		"rm":       {[]moveStep{stepRemove("x")}, map[string][]byte{}},
+	} {
+		for _, landed := range []bool{false, true} {
+			t.Run(name+map[bool]string{false: ", not done", true: ", done"}[landed], func(t *testing.T) {
+				a := startOfflineApp(t)
+				a.onServer("/x", moveOld)
+				a.known("x")
+				last := len(tc.steps) - 1
+				for _, s := range tc.steps[:last] {
+					if !s.run(a) {
+						t.Fatal(s.what, a.c.log)
+					}
 				}
-			}
-			mountRemove = was
-			a.offline()
-			return &os.PathError{Op: "remove", Path: name, Err: os.ErrDeadlineExceeded}
+				mountRemove = func(name string) error {
+					if landed {
+						if err := os.Remove(name); err != nil {
+							t.Error(err)
+						}
+					}
+					mountRemove = was
+					a.offline()
+					return &os.PathError{Op: "remove", Path: name, Err: os.ErrDeadlineExceeded}
+				}
+				if !tc.steps[last].run(a) {
+					t.Fatalf("%s: %s", tc.steps[last].what, strings.Join(a.c.log, "\n"))
+				}
+				a.shows("offline", tc.want)
+				a.online()
+				a.ends(tc.want)
+			})
 		}
-		if s := steps[len(steps)-1]; !s.run(a) {
-			t.Fatalf("done on the server: %v; %s: %s", landed, s.what, strings.Join(a.c.log, "\n"))
-		}
-		a.shows("offline", map[string][]byte{"x": moveSaves[0]})
-		a.online()
-		a.ends(map[string][]byte{"x": moveSaves[0]})
 	}
 }
 
@@ -610,15 +622,26 @@ func TestAnswerOfAWaitingRenameIsLost(t *testing.T) {
 }
 
 // The server refuses the new name for good. The save goes on, and nothing is lost. A
-// link that gives errors is no refusal.
+// link that gives errors is no refusal, and neither is one that is soon over.
 func TestServerRefusesAWaitingRename(t *testing.T) {
-	was := drainRenameNoReplace
-	defer func() { drainRenameNoReplace = was }()
-	for no, want := range map[error]map[string][]byte{
-		syscall.EACCES: {"x": moveOld, "x (conflict)": moveSaves[0], "d/": nil},
-		syscall.EIO:    {"x": moveSaves[0], "x1": moveOld, "d/": nil},
+	was, wait := drainRenameNoReplace, moveGivesUpAfter
+	defer func() { drainRenameNoReplace, moveGivesUpAfter = was, wait }()
+	done := map[string][]byte{"x": moveSaves[0], "x1": moveOld, "d/": nil}
+	notDone := map[string][]byte{"x": moveOld, "x (conflict)": moveSaves[0], "d/": nil}
+	const always = 1 << 20
+	for name, tc := range map[string]struct {
+		no    error
+		times int32
+		after time.Duration
+		want  map[string][]byte
+	}{
+		"no access":                           {syscall.EACCES, always, 200 * time.Millisecond, notDone},
+		"a teammate has the project's lease":  {syscall.EROFS, always, 200 * time.Millisecond, notDone},
+		"the lease comes back after a moment": {syscall.EROFS, 2 * sentTries, time.Hour, done},
+		"no answer":                           {syscall.EIO, 4 * sentTries, 0, done},
 	} {
-		t.Run(no.Error(), func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
+			moveGivesUpAfter = tc.after
 			a := startOfflineApp(t)
 			if err := (&juiceFS{handler: a.srv.Handler()}).MkdirAll("d", 0o755); err != nil {
 				t.Fatal(err)
@@ -628,8 +651,8 @@ func TestServerRefusesAWaitingRename(t *testing.T) {
 			a.steps(blenderSaves("x", moveSaves[0])...)
 			var n atomic.Int32
 			drainRenameNoReplace = func(from, to string) error {
-				if strings.HasSuffix(to, "/x1") && n.Add(1) <= 2*sentTries {
-					return &os.LinkError{Op: "rename", Old: from, New: to, Err: no}
+				if strings.HasSuffix(to, "/x1") && n.Add(1) <= tc.times {
+					return &os.LinkError{Op: "rename", Old: from, New: to, Err: tc.no}
 				}
 				return was(from, to)
 			}
@@ -637,7 +660,7 @@ func TestServerRefusesAWaitingRename(t *testing.T) {
 			for end := time.Now().Add(20 * time.Second); a.waiting() > 0 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 				a.drainer.wakeNonBlocking()
 			}
-			a.treeIs(want)
+			a.treeIs(tc.want)
 		})
 	}
 }
@@ -780,6 +803,15 @@ func TestNamesWhileTheServerIsNotInOrder(t *testing.T) {
 			t.Errorf("the former name y: %v", err)
 		}
 	}
+	entries, err := os.ReadDir(a.nas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fi := range jfs.coldDirListing(metrics.FUSESrcForeground, ".", entries, nfsLstatGate).infos {
+		if fi.Name() == "y" {
+			t.Error("the server's list of the folder shows y")
+		}
+	}
 	if !a.spool.KeepsName("z") || a.spool.KeepsName("y") {
 		t.Error("a scan can remove z, which the server does not have yet")
 	}
@@ -882,4 +914,92 @@ func TestUploadThatBeganBeforeTheMove(t *testing.T) {
 	})
 	a.online()
 	a.ends(map[string][]byte{"x": moveSaves[0], "x1": moveOld})
+}
+
+// The server does a waiting rename, the link dies before the answer, and the user
+// gives the file one more name. It is found where that rename left it.
+func TestAnswerIsLostAndTheFileMovesOn(t *testing.T) {
+	was := drainRenameNoReplace
+	defer func() { drainRenameNoReplace = was }()
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.offline()
+	a.steps(stepMove("x", "y"))
+	var once sync.Once
+	gone := make(chan struct{})
+	drainRenameNoReplace = func(from, to string) error {
+		err := was(from, to)
+		once.Do(func() {
+			a.offline()
+			close(gone)
+			err = &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
+		})
+		return err
+	}
+	a.online()
+	<-gone
+	untilTrue(t, "the name is free", func() bool { return len(a.held()) == 0 })
+	a.steps(stepMove("y", "z"))
+	a.shows("offline", map[string][]byte{"z": moveOld})
+	a.online()
+	a.ends(map[string][]byte{"z": moveOld})
+}
+
+// With files that are kept offline, a name that is not here says "not available
+// offline". The former name of a file that was moved here says "no such file".
+func TestFormerNameIsNotThere(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	pins, err := pin.Open(filepath.Join(a.dir, "pins.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pins.Close()
+	a.srv.Handler().SetPinStore(pins, "/volume")
+	a.offline()
+	a.steps(stepMove("x", "y"))
+	jfs := &juiceFS{handler: a.srv.Handler()}
+	for name, look := range map[string]func(string) (os.FileInfo, error){"stat": jfs.Stat, "lstat": jfs.Lstat} {
+		if _, err := look("x"); !os.IsNotExist(err) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	a.online()
+	a.ends(map[string][]byte{"y": moveOld})
+}
+
+// A folder has the name of a file that was moved away, and the server does not answer
+// to that yet. The folder waits, and is not taken for the file.
+func TestFolderWaitsForAFileWithItsName(t *testing.T) {
+	was := drainRenameNoReplace
+	defer func() { drainRenameNoReplace = was }()
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.offline()
+	a.steps(stepMove("x", "y"))
+	dir := metadata.MakeEntry("x", true, 0, time.Now(), 1<<63|5)
+	dir.LocalOnly = true
+	if err := errors.Join(a.spool.loadPendingDirs(), a.spool.addPendingDir("x", dir.Inode), a.store.Insert(dir)); err != nil {
+		t.Fatal(err)
+	}
+	var tries atomic.Int32
+	drainRenameNoReplace = func(from, to string) error {
+		if tries.Add(1) <= 6 {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
+		}
+		return was(from, to)
+	}
+	a.online()
+	for end := time.Now().Add(20 * time.Second); (a.waiting() > 0 || a.spool.pendingDirCount() > 0) && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if _, waits := a.spool.pendingDir("x"); !waits && tries.Load() <= 6 {
+			t.Fatal("the folder counts as made while the file still has its name")
+		}
+		a.drainer.wakeNonBlocking()
+	}
+	if all := a.tree(); len(all) != 2 || !bytes.Equal(all["y"], moveOld) || all["x/"] != nil {
+		t.Errorf("the server has %d names", len(all))
+	}
+	if _, folder := a.tree()["x/"]; !folder {
+		t.Error("the server has no folder x")
+	}
 }

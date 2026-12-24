@@ -54,7 +54,7 @@ func (d *Drainer) settleWaitingMoves(rt drainRoute, sentWait map[string]bool) (w
 		wait = true
 		if !newNameRefused(err) {
 			jmlog.Debug("a change of a name that was made offline waits", "file", ino, "error", err.Error())
-		} else if d.moveFailed(ino) >= sentTries {
+		} else if d.moveFailed(ino) {
 			d.giveUpMove(ino, err)
 		}
 	}
@@ -69,7 +69,7 @@ func newNameRefused(err error) bool {
 	for _, no := range []error{errNoFreeName, syscall.EPERM, syscall.EACCES, syscall.EROFS, syscall.ENAMETOOLONG, syscall.EINVAL,
 		syscall.ENOTDIR, syscall.EISDIR, syscall.EEXIST, syscall.EDQUOT, syscall.ENOSPC, syscall.ENOENT} {
 		if errors.Is(err, no) {
-			return !isLeaseRefusal(err)
+			return true
 		}
 	}
 	return false
@@ -84,15 +84,29 @@ func (d *Drainer) stopAsked() bool {
 	}
 }
 
-func (d *Drainer) moveFailed(ino uint64) int {
+// moveGivesUpAfter is how long the server refuses a change before its record ends. A
+// project's lease can take some seconds to come back after the link.
+var moveGivesUpAfter = time.Minute
+
+type moveFails struct {
+	n     int
+	since time.Time
+}
+
+// moveFailed counts a refusal, and reports whether it was the last one.
+func (d *Drainer) moveFailed(ino uint64) (last bool) {
 	moves := &d.spool.moves
 	moves.mu.Lock()
 	defer moves.mu.Unlock()
 	if moves.fails == nil {
-		moves.fails = make(map[uint64]int)
+		moves.fails = make(map[uint64]moveFails)
 	}
-	moves.fails[ino]++
-	return moves.fails[ino]
+	f := moves.fails[ino]
+	if f.n++; f.n == 1 {
+		f.since = time.Now()
+	}
+	moves.fails[ino] = f
+	return f.n >= sentTries && time.Since(f.since) >= moveGivesUpAfter
 }
 
 func (s *SpoolStore) moveOf(ino uint64) (metadata.WaitingMove, bool) {
@@ -159,15 +173,9 @@ func (d *Drainer) settleMove(rt drainRoute, ino uint64, sentWait map[string]bool
 			return errSentBusy
 		}
 		// The new name can have another file that goes away first.
-		var first uint64
-		var deleted bool
-		d.spool.eachMove(func(o metadata.WaitingMove) bool {
-			if o.File.Ino != ino && slices.Contains(o.Places, m.To) {
-				first, deleted = o.File.Ino, o.To == ""
-			}
-			return first == 0
-		})
-		if first != 0 && deleted {
+		other, waits := d.spool.firstAt(m.To, ino)
+		first := other.File.Ino
+		if waits && other.To == "" {
 			// It goes away only for this file. When this one does not come, it stays.
 			if stays, err := d.staysThere(rt, m); err != nil {
 				return err
