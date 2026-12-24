@@ -282,7 +282,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 			// Each range is on disk now, whatever the next record says.
 			e.rec.durable, e.rec.fresh, e.rec.size = covered, nil, rec.Size
 		}
-		e.writtenEnd = rec.Size
+		e.setEndLocked(rec.Size)
 		if len(covered) == 1 && covered[0].start == 0 && covered[0].end == rec.Size {
 			if h := restoreHasher(rec.Hash); h != nil {
 				e.hasher, e.hashValid = h, true

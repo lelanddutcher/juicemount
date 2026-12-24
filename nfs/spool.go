@@ -1084,6 +1084,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 			base:          probedBase,
 			epoch:         probedEpoch,
 		}
+		entry.setEndLocked(int64(len(seed)))
 		_ = entry.markOpenLocked() // not published yet, and it has no record
 		entry.noteFreshLocked(0, seed)
 		entry.initialIdentity, _ = liveSpoolIdentity(f)
@@ -3248,6 +3249,7 @@ type SpoolEntry struct {
 	replacement *metadata.SpoolReplacementWitness // immutable accepted local image; guarded by mu
 	file        *os.File                          // nil after Close
 	writtenEnd  int64
+	shownEnd    atomic.Int64 // the same for those who do not hold mu (WrittenEnd)
 	// contiguousEnd is the end of the contiguously-written prefix from offset
 	// 0 — i.e. the largest N such that bytes [0,N) all actually contain written
 	// data. Distinct from writtenEnd, which is the high-water/allocated size:
@@ -3380,11 +3382,17 @@ func (e *SpoolEntry) SpoolFilePath() string { return e.spoolFile }
 
 // WrittenEnd returns the current high-water byte count. Safe to call
 // concurrently with WriteAt; the value is monotonic.
-func (e *SpoolEntry) WrittenEnd() int64 {
-	e.mu.RLock()
-	n := e.writtenEnd
-	e.mu.RUnlock()
-	return n
+//
+// It takes no lock. A list of the folder asks every save in it, and e.mu is held while a
+// save writes to the database (OpenWrite, take_back.go): the list then waited for whoever
+// else had the database.
+func (e *SpoolEntry) WrittenEnd() int64 { return e.shownEnd.Load() }
+
+// setEndLocked changes the length of the save. The caller holds e.mu, or e is not
+// published yet.
+func (e *SpoolEntry) setEndLocked(end int64) {
+	e.writtenEnd = end
+	e.shownEnd.Store(end)
 }
 
 // ContiguousEnd returns the end of the contiguously-written prefix — the
@@ -4033,7 +4041,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 			if actualDelta < reserved {
 				e.store.releaseCapacity(reserved - actualDelta)
 			}
-			e.writtenEnd = end
+			e.setEndLocked(end)
 			e.lastWrite.Store(time.Now())
 		} else if reserved > 0 {
 			// Wrote bytes but did not extend writtenEnd — release the
@@ -4130,7 +4138,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 		}
 		e.store.releaseCapacity(e.writtenEnd - size)
 	}
-	e.writtenEnd = size
+	e.setEndLocked(size)
 	if e.contiguousEnd > size {
 		// Shrink past the contiguous prefix: those bytes are gone.
 		e.contiguousEnd = size

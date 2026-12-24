@@ -185,7 +185,8 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 	e.closed = true
 	e.writing.Store(false)
 	e.sha256 = append([]byte(nil), w.Image.SHA256...)
-	e.writtenEnd, e.contiguousEnd = w.Image.Size, w.Image.Size
+	e.setEndLocked(w.Image.Size)
+	e.contiguousEnd = w.Image.Size
 	e.replacement = &w
 	e.nfsPath = destination.Path
 	if predecessor != nil {

@@ -314,7 +314,8 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 		return nil, savedButUnproved, err
 	}
 	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile,
-		writtenEnd: r.Size, contiguousEnd: r.Size, closed: true, store: s, replacement: witness}
+		contiguousEnd: r.Size, closed: true, store: s, replacement: witness}
+	e.setEndLocked(r.Size)
 	e.cohortID.Store(r.ID)
 	e.SetInode(mirror.Inode)
 	e.lastWrite.Store(r.UpdatedAt)
