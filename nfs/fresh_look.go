@@ -98,6 +98,8 @@ func setStat(st *unix.Stat_t, now metadata.FileNow) {
 	st.Ino, st.Size = now.Inode, now.Size
 	st.Mtim, st.Ctim = unix.NsecToTimespec(now.MtimeNs), unix.NsecToTimespec(now.CtimeNs)
 	setNum(&st.Nlink, now.Nlink)
+	st.Uid = now.Owner
+	setNum(&st.Mode, uint64(st.Mode)&^0o7777|uint64(now.Mode))
 }
 
 // setNum stores n in a field of a stat, whose size differs between systems.
@@ -324,12 +326,13 @@ func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, u
 	was := <-kernel
 	st := was.st // for what only the kernel says, when Redis has no answer
 	if err == nil {
-		st = unix.Stat_t{Uid: now.Uid}
-		setNum(&st.Mode, uint64(now.Mode))
+		st = unix.Stat_t{}
 		if now.Regular {
 			st.Mode |= unix.S_IFREG
 		}
 		setStat(&st, now)
+	} else if d.ns.redisClient.Load() != nil {
+		st.Uid = ownerUnknown // the kernel does not know it
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) && was.ok {
 		now, err = metadata.FileNow{Inode: uint64(was.st.Ino), Regular: was.st.Mode&unix.S_IFMT == unix.S_IFREG, //nolint:unconvert // int types differ on Darwin

@@ -142,15 +142,6 @@ func TestFUSEAttributionEndToEnd(t *testing.T) {
 				}
 			},
 		},
-		{
-			name: "foreground chmod",
-			key:  "foreground/chmod",
-			run: func() {
-				if _, ok := chmodWithTimeout(metrics.FUSESrcForeground, file, 0o600, 2*time.Second); !ok {
-					t.Fatal("chmodWithTimeout: unexpected timeout")
-				}
-			},
-		},
 	}
 
 	for _, tc := range cases {

@@ -358,7 +358,7 @@ func (d *Drainer) nsRename(rt drainRoute, oldPath, newPath string, flags uint32)
 }
 func (d *Drainer) nsChmodNoFollow(rt drainRoute, name string, mode uint16) error {
 	if !rt.active() {
-		return chmodNoFollow(d.backendPath(name), uint32(mode&0o7777))
+		return chmodNoFollow(d.backendPath(name), uint32(mode&0o7777), nil)
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()

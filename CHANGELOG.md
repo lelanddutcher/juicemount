@@ -56,6 +56,38 @@
 - A save that became a conflict copy is no longer in the list of failed uploads.
   `/spool` lists these files as `file_conflicts`. Conflicts from earlier versions
   leave the failed list at the next start, and their names show the server's file.
+- Every Mac of a team can change everything on the volume, whatever user number
+  its account has. macOS gives the first account of a Mac the number 501 and the
+  second one 502, and folders that the server made belong to user 0. A save into
+  a folder, or over a file, of another number was taken by the Mac and never got
+  to the server, and nobody was told. New files, saves, renames, deletes, new
+  folders, dates, rights and Finder tags now all arrive, also in folders with
+  private rights. A changed file keeps its owner; a new one belongs to the user
+  who made it. Bundled JuiceFS patch 0049, `-jm35`.
+- A read-only file is read-only on every Mac. Each Mac knew only the rights that
+  it had set itself and took all other files for writable, so an app could open
+  a teammate's read-only file and save. The rights now come from the server, and
+  the app that opens such a file for writing, or adds to a read-only folder, gets
+  the error at once. "Get Info" can still make it writable. A program that saves
+  by replacing the file can still do so, as on any disk. macOS may use an older
+  answer for up to a minute; a save made in that time becomes a copy beside the
+  read-only file.
+- Update all Macs of a team at the same time. A Mac with an older version still
+  cannot change files and folders of another user number, and an updated Mac now
+  puts such files into its folders: a save by replacing gives the file the number
+  of the Mac that saved. The older Mac then gets "Permission denied" for its own
+  former file, or its new file in such a folder waits on that Mac for a day.
+  After the update it can change everything again, and what waited is sent.
+- A copy of a read-only folder (from a disc image, or with `cp -R`) arrives whole.
+  The folder was closed on the server at the end of the copy, before its files
+  were uploaded, and the server refused all of them. Teammates now see the
+  folder open until its last file is there; on the Mac that copies it is
+  read-only at once.
+- A new symbolic link no longer opens what it points to. The rights of the link
+  went to its target, so a read-only or private file, also one on the Mac's own
+  disk, became writable for everybody.
+- A save that the server refuses because of the rights goes to the list of failed
+  saves within a minute, with the reason. It waited for a day before.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the

@@ -100,7 +100,7 @@ nas_offloads_off() {
   for svc in respproxy silo iperf; do
     cid="$(dc ps -q "$svc")"
     [ -n "$cid" ] || die "service $svc is not running"
-    docker run --rm --network "container:$cid" --cap-add NET_ADMIN --entrypoint /bin/sh jmlab:local \
+    docker run --rm --network "container:$cid" --cap-add NET_ADMIN --entrypoint /bin/sh "jmlab:${JMLAB_TAG:-local}" \
       -c 'ethtool -K eth0 tso off gso off gro off >/dev/null 2>&1 || true'
   done
 }

@@ -192,6 +192,9 @@ type Drainer struct {
 	// handler's write engine (engine_writepath.go); nil: the mount.
 	ns          *JuiceMountHandler
 	symlinkWake atomic.Bool
+	// The rights of folders that wait for uploads (folder_rights.go).
+	closingFolders atomic.Bool
+	rightsRetry    dirRetryBackoff
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.
@@ -773,6 +776,7 @@ func (d *Drainer) dispatchLoop() {
 	symlinkCheckNeeded := true
 	dirsRemaining := false
 	unsettled := false
+	foldersOpen := false
 	var nextSymlinkAttempt time.Time
 	for {
 		// When offline, poll at a tighter cadence than pollFallback so we
@@ -781,7 +785,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled || foldersOpen {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -867,6 +871,7 @@ func (d *Drainer) dispatchLoop() {
 		}
 		unsettled = unsettled || movesWait
 		d.dirInodes.topUp()
+		foldersOpen = d.closeFolders(rt)
 		if d.symlinkWake.Swap(false) {
 			symlinkCheckNeeded = true
 			nextSymlinkAttempt = time.Time{}
@@ -1664,6 +1669,10 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	// on 2026-08-11 this was 14 uploads that would each have replaced a
 	// full-resolution farm waveform with a 2,000-pixel preview.
 	if cerr := d.checkDerivClobberRoute(rt, row.NFSPath, dest, row.SpoolFile, row.Size); cerr != nil {
+		if errors.Is(cerr, errOwnerUnknown) {
+			d.failTransient(row, cerr)
+			return
+		}
 		d.failPermanent(row, cerr.Error())
 		return
 	}
@@ -2017,6 +2026,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	ph.report(row.NFSPath, row.Size)
 }
 
+// refusedForRights is what the list of failed saves says about such a refusal.
+const refusedForRights = "the file or its folder is read-only on the server; make it writable, then use Retry (this Mac keeps the save)"
+
 // failTransient: retryable failure path. Bumps attempts, schedules a
 // delayed wake (so the dispatcher re-picks the row after backoff), and
 // returns. If the bump would exceed maxAttempts, transitions to
@@ -2063,12 +2075,21 @@ func (d *Drainer) failTransient(row *metadata.SpoolRow, err error) {
 	}
 	// F2: a row that already changed the server copy must not run out its
 	// attempt budget and leave that copy damaged with nothing retrying it.
-	if d.pauseIfServerCopyAtRisk(row, err) {
+	// Waiting does not end a refusal for the rights (a file or folder that
+	// somebody made read-only): after the usual attempts the person sees it
+	// in the list of failed saves. That is EACCES alone. JuiceFS says EPERM
+	// for what cannot be now: a save that is being installed, a file in the trash.
+	refused := errors.Is(err, syscall.EACCES)
+	if !refused && d.pauseIfServerCopyAtRisk(row, err) {
 		return
 	}
 	nextAttempts := row.DrainAttempts + 1
 	if nextAttempts >= d.maxAttempts {
-		d.failPermanent(row, err.Error())
+		why := err.Error()
+		if refused {
+			why = refusedForRights + ": " + why
+		}
+		d.failPermanent(row, why)
 		return
 	}
 	delay := d.backoffDuration(nextAttempts)

@@ -1612,7 +1612,7 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 		}
 		if rs[1] != nil {
 			m.parseAttr([]byte(rs[1].(string)), attr)
-			if ctx.Uid() != 0 && pattr.Mode&01000 != 0 && ctx.Uid() != pattr.Uid && ctx.Uid() != attr.Uid {
+			if pattr.Mode&01000 != 0 && !m.jmOwns(ctx, &pattr) && !m.jmOwns(ctx, attr) {
 				return syscall.EACCES
 			}
 			if (attr.Flags&FlagAppend) != 0 || (attr.Flags&FlagImmutable) != 0 {
@@ -1758,7 +1758,7 @@ func (m *redisMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, s
 		}
 		if rs[1] != nil {
 			m.parseAttr([]byte(rs[1].(string)), &attr)
-			if ctx.Uid() != 0 && pattr.Mode&01000 != 0 && ctx.Uid() != pattr.Uid && ctx.Uid() != attr.Uid {
+			if pattr.Mode&01000 != 0 && !m.jmOwns(ctx, &pattr) && !m.jmOwns(ctx, &attr) {
 				return syscall.EACCES
 			}
 			if trash > 0 {
@@ -1999,8 +1999,8 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		if (sattr.Flags&FlagAppend) != 0 || (sattr.Flags&FlagImmutable) != 0 || (dattr.Flags&FlagImmutable) != 0 || (iattr.Flags&FlagAppend) != 0 || (iattr.Flags&FlagImmutable) != 0 {
 			return syscall.EPERM
 		}
-		if parentSrc != parentDst && sattr.Mode&0o1000 != 0 && ctx.Uid() != 0 &&
-			ctx.Uid() != iattr.Uid && (ctx.Uid() != sattr.Uid || iattr.Typ == TypeDirectory) {
+		if parentSrc != parentDst && sattr.Mode&0o1000 != 0 &&
+			!m.jmOwns(ctx, &iattr) && (!m.jmOwns(ctx, &sattr) || iattr.Typ == TypeDirectory) {
 			return syscall.EACCES
 		}
 
@@ -2065,7 +2065,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 					}
 				}
 			}
-			if ctx.Uid() != 0 && dattr.Mode&01000 != 0 && ctx.Uid() != dattr.Uid && ctx.Uid() != tattr.Uid {
+			if dattr.Mode&01000 != 0 && !m.jmOwns(ctx, &dattr) && !m.jmOwns(ctx, &tattr) {
 				return syscall.EACCES
 			}
 		} else {
@@ -2073,7 +2073,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				return syscall.ENOENT
 			}
 		}
-		if ctx.Uid() != 0 && sattr.Mode&01000 != 0 && ctx.Uid() != sattr.Uid && ctx.Uid() != iattr.Uid {
+		if sattr.Mode&01000 != 0 && !m.jmOwns(ctx, &sattr) && !m.jmOwns(ctx, &iattr) {
 			return syscall.EACCES
 		}
 
@@ -5027,7 +5027,7 @@ func (m *redisMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.
 		attr := &Attr{}
 		m.parseAttr(val, attr)
 
-		if ctx.Uid() != 0 && ctx.Uid() != attr.Uid {
+		if !m.jmOwns(ctx, attr) {
 			return syscall.EPERM
 		}
 

@@ -45,8 +45,8 @@ import (
 // These go to the server's file directly, as before (savesWhole, ordinaryFile):
 //
 //   - a file with more than one name (hard links): all names must get the bytes
-//   - a file of another user, or one that may not be written: only the server's own
-//     file system knows whether this save is allowed
+//   - a file of another user, or one that may not be written: a new one would
+//     belong to this user from then on, and a read-only one stays what it is
 //   - the files that other programs look at while they change (liveNameRe)
 //   - a file that is larger than the room for local copies
 
@@ -66,10 +66,14 @@ func (h *JuiceMountHandler) savesWhole(name string, row *metadata.Entry) bool {
 }
 
 // ordinaryFile reports whether a new file can take the place of st without a
-// difference that a person would see.
+// difference that a person would see. The owner in st is the one that the volume has:
+// the macFUSE mount shows every file as this user's (juicefs patch 0049), so there it
+// comes from Redis (setStat), and nobody (ownerUnknown) without an answer of Redis.
 func ordinaryFile(st *unix.Stat_t) bool {
-	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink <= 1 && int(st.Uid) == drainGeteuid() && st.Mode&0o200 != 0
+	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink <= 1 && int(st.Uid) == derivClobberEUID() && st.Mode&0o200 != 0
 }
+
+const ownerUnknown = ^uint32(0)
 
 // TruncateFile implements internal/nfs.FileTruncater for a SETATTR of the size. It
 // starts a save in the local copy when nothing of the old bytes is left. handled is

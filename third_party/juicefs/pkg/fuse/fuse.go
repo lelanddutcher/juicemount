@@ -68,6 +68,9 @@ func (fs *fileSystem) replyAttr(ctx *fuseContext, entry *meta.Entry, attr *fuse.
 	}
 	fs.v.UpdateLength(entry.Inode, entry.Attr)
 	attrToStat(entry.Inode, entry.Attr, attr)
+	if fs.conf.Meta.OneOwner {
+		attr.Uid = uint32(os.Getuid()) // JuiceMount patch 0049: the kernel checks with this number
+	}
 }
 
 func (fs *fileSystem) replyEntry(ctx *fuseContext, out *fuse.EntryOut, e *meta.Entry) fuse.Status {

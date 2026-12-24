@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -127,6 +128,10 @@ func (e *errDerivClobber) Error() string {
 // guard had just approved still died with `permission denied`: 84 of them on
 // 2026-08-19, after the resolution comparison started allowing them through.
 //
+// Since juicefs patch 0049 the mount no longer refuses that truncate. Unlinking is
+// still right: the new blob then belongs to this producer, and the guard knows it
+// again the next time.
+//
 // Unlinking first turns an in-place truncate into a directory-entry replacement,
 // which is exactly the permission the tree grants.
 //
@@ -144,10 +149,58 @@ func prepareDerivOverwrite(nfsPath, dest string) error {
 }
 
 func (d *Drainer) prepareDerivOverwriteRoute(rt drainRoute, nfsPath, dest string) error {
-	return prepareDerivOverwriteWith(nfsPath, dest, func(name string) (os.FileInfo, error) {
-		return d.nsStat(rt, name, false)
-	}, func(name string) error { return d.nsUnlink(rt, name) })
+	var unknown error
+	err := prepareDerivOverwriteWith(nfsPath, dest, d.statWithOwner(rt, &unknown), func(name string) error { return d.nsUnlink(rt, name) })
+	if unknown != nil {
+		return unknown
+	}
+	return err
 }
+
+// errOwnerUnknown: the server did not say whose the existing blob is. The upload
+// waits; to go on could replace the farm's blob with a preview.
+var errOwnerUnknown = errors.New("cannot tell which producer made the existing file")
+
+// ownerInRedis is the question to Redis; tests answer it.
+var ownerInRedis = func(d *Drainer, name string, inode uint64) (uint32, error) {
+	now, err := d.fileInRedis(name, inode)
+	return now.Owner, err
+}
+
+// statWithOwner is an lstat with the owner that the volume has. The macFUSE mount
+// shows every file as this Mac's user's, so there the owner comes from Redis; the
+// engine without a mount tells it itself. unknown gets the reason if the owner of
+// an existing file cannot be told.
+func (d *Drainer) statWithOwner(rt drainRoute, unknown *error) func(string) (os.FileInfo, error) {
+	return func(name string) (os.FileInfo, error) {
+		fi, err := d.nsStat(rt, name, false)
+		if err != nil || rt.active() || !fi.Mode().IsRegular() || d.ns == nil || d.ns.redisClient.Load() == nil {
+			return fi, err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fi, nil
+		}
+		owner, err := ownerInRedis(d, name, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err // deleted meanwhile
+		}
+		if err != nil {
+			*unknown = fmt.Errorf("%w: %w", errOwnerUnknown, err)
+			return nil, *unknown
+		}
+		real := *st
+		real.Uid = owner
+		return ownedFileInfo{FileInfo: fi, st: &real}, nil
+	}
+}
+
+type ownedFileInfo struct {
+	os.FileInfo
+	st *syscall.Stat_t
+}
+
+func (i ownedFileInfo) Sys() any { return i.st }
 
 func prepareDerivOverwriteWith(nfsPath, dest string, lstat func(string) (os.FileInfo, error), remove func(string) error) error {
 	if !isDerivativeBlobPath(nfsPath) {
@@ -181,9 +234,8 @@ func checkDerivClobber(nfsPath, dest, incomingPath string, incomingSize int64) e
 }
 
 func (d *Drainer) checkDerivClobberRoute(rt drainRoute, nfsPath, dest, incomingPath string, incomingSize int64) error {
-	return checkDerivClobberWithReader(nfsPath, dest, incomingPath, incomingSize, func(name string) (os.FileInfo, error) {
-		return d.nsStat(rt, name, false)
-	}, func() (*waveformDoc, error) {
+	var unknown error
+	err := checkDerivClobberWithReader(nfsPath, dest, incomingPath, incomingSize, d.statWithOwner(rt, &unknown), func() (*waveformDoc, error) {
 		f, err := d.nsOpenRead(rt, dest)
 		if err != nil {
 			return nil, err
@@ -192,6 +244,10 @@ func (d *Drainer) checkDerivClobberRoute(rt drainRoute, nfsPath, dest, incomingP
 		// One byte past the cap, so readWaveformDocFrom can refuse an oversize blob.
 		return readWaveformDocFrom(io.NewSectionReader(f, 0, maxWaveformBytes+1), dest)
 	})
+	if unknown != nil {
+		return unknown
+	}
+	return err
 }
 
 func checkDerivClobberWith(nfsPath, dest, incomingPath string, incomingSize int64, lstat func(string) (os.FileInfo, error)) error {

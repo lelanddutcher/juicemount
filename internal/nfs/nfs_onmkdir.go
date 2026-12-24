@@ -72,8 +72,13 @@ func onMkdir(ctx context.Context, w *response, userHandle Handler) error {
 				return &NFSStatusError{NFSStatusExist, nil}
 			}
 		}
-		if s, found := cs.StatCacheOnly(fs.Join(path...)); found && !s.IsDir() {
-			return &NFSStatusError{NFSStatusNotDir, nil}
+		if s, found := cs.StatCacheOnly(fs.Join(path...)); found {
+			if !s.IsDir() {
+				return &NFSStatusError{NFSStatusNotDir, nil}
+			}
+			if madeReadOnly(s.Mode()) {
+				return &NFSStatusError{NFSStatusAccess, os.ErrPermission}
+			}
 		}
 	} else if s, err := fs.Stat(newFolderPath); err == nil {
 		if s.IsDir() {

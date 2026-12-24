@@ -207,8 +207,12 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 	}
 	guard := rc.loadUploadProbe()
 	known := make([]*Entry, 0, len(inodes))
+	var folders []uint64 // only their rights
 	for _, inode := range inodes {
 		e := rc.store.LookupByInode(inode)
+		if e != nil && e.IsDir && e.Inode == inode && !scanFilteredPath(e.Path) {
+			folders = append(folders, inode)
+		}
 		// A folder, an unknown inode (a new file reaches the mirror through
 		// its parent's d-key event), a row this client has not seen in Redis
 		// yet, or an internal namespace: nothing to refresh.
@@ -229,8 +233,16 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 		}
 		known = append(known, e)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for start := 0; start < len(folders); start += attrMGetChunk {
+		chunk := folders[start:min(start+attrMGetChunk, len(folders))]
+		if err := rc.readRights(ctx, chunk); err != nil {
+			retry = append(retry, chunk...)
+		}
+	}
 	if len(known) == 0 {
-		return nil, deferred, nil
+		return retry, deferred, nil
 	}
 	if len(known) > attrBurstCeiling {
 		noteKeyspaceScanPromotion()
@@ -241,9 +253,10 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 	}
 	attrPushBatches.Add(1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	var toUpsert []*Entry
+	var rights []seenRights
+	// After the writes below: a row that they changed has the rights already.
+	defer func() { rc.takeRights(rights) }()
 	for start := 0; start < len(known); start += attrMGetChunk {
 		chunk := known[start:min(start+attrMGetChunk, len(known))]
 		keys := make([]string, len(chunk))
@@ -274,6 +287,8 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 				continue
 			}
 			e := chunk[i]
+			rights = sawRights(rights, e, []byte(str))
+			mode := withRights(e.Mode, []byte(str))
 			sig := sigs[i]
 			if chunksFor(size) != chunksFor(e.Size) {
 				sig = unknownSig // read for other chunk lists
@@ -321,7 +336,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 					Mtime:          mtime,
 					MtimeNsecKnown: true,
 					Inode:          e.Inode,
-					Mode:           e.Mode,
+					Mode:           mode,
 					// Another client's part committed after this mtime.
 					span: &attrSpan{ctime: ctime, sig: sig, lateCommit: true, echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
 				})
@@ -335,7 +350,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 				Mtime:          mtime,
 				MtimeNsecKnown: true,
 				Inode:          e.Inode,
-				Mode:           e.Mode,
+				Mode:           mode,
 				// The Mac's own bytes (an exact content mark) are reported
 				// with their true mtime (review N6). Nothing is used up
 				// before the write (settleOwnMarks).
@@ -357,7 +372,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 		toUpsert = rc.holdPeerChanges(toUpsert, rowSize)
 	}
 	if len(toUpsert) == 0 {
-		return nil, deferred, nil
+		return retry, deferred, nil
 	}
 	owned, err := rc.applyReconcileUpsertsOwned(toUpsert, &token)
 	if err != nil {
@@ -398,5 +413,5 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 		jmlog.Info("metadata attr push: refreshed", "events", len(inodes), "files", len(known), "changed", refreshed,
 			"first", toUpsert[0].Path, "late_commits", late)
 	}
-	return nil, deferred, nil
+	return retry, deferred, nil
 }

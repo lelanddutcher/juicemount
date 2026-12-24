@@ -228,6 +228,44 @@ class Agent:
     def op_rmtree(self, c):
         shutil.rmtree(self.path(c["path"]))
 
+    def op_chmod(self, c):
+        os.chmod(self.path(c["path"]), c["mode"])
+
+    def op_date(self, c):
+        os.utime(self.path(c["path"]), (c["to"], c["to"]))
+
+    def op_tag(self, c):
+        """An extended attribute, as Finder writes a tag. On a network volume macOS
+        keeps it in the file "._NAME", so a simulated Mac writes that file."""
+        path = self.path(c["path"])
+        if sys.platform == "darwin":
+            import ctypes
+            libc, value = ctypes.CDLL(None, use_errno=True), c["id"].encode()
+            if libc.setxattr(os.fsencode(path), b"com.example.two-macs", value, ctypes.c_size_t(len(value)), 0, 0):
+                raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+        else:
+            fd = os.open(os.path.join(os.path.dirname(path), "._" + os.path.basename(path)), os.O_WRONLY | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, content(c["id"], None, 4096))
+            finally:
+                os.close(fd)
+
+    def op_stat(self, c):
+        """What is at each of the paths: None, or its mode, owner, date and save."""
+        out = {}
+        for rel in c["paths"]:
+            path = self.path(rel)
+            try:
+                st = os.lstat(path)
+                out[rel] = {"mode": stat.S_IMODE(st.st_mode), "user": st.st_uid, "date": st.st_mtime_ns / 1e9, "id": None}
+                if stat.S_ISREG(st.st_mode):
+                    with open(path, "rb") as f:
+                        v = verify(f.read())
+                    out[rel]["id"] = v.get("bad") or v["id"]
+            except FileNotFoundError:
+                out[rel] = None
+        return {"at": out}
+
     def op_fill(self, c):
         """Copy many new files into a folder; says of each whether it was saved, and when."""
         saved, refused = [], []

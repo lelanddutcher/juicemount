@@ -196,6 +196,9 @@ func (op *namespaceOperation) blockReadsOf(keepsSize bool) {
 
 func (c *namespaceCoordinator) servingError(name string) error {
 	name = cleanNamespaceName(name)
+	if err := closedToPrograms(name); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.readErrorLocked(name, false)
@@ -475,6 +478,11 @@ func runNamespaceOperation[T any](h *JuiceMountHandler, names []string, work fun
 
 func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, deadline time.Time, work func(*namespaceOperation) (T, error), abandon func(T) error) (T, error) {
 	var zero T
+	for _, name := range names {
+		if err := closedToPrograms(cleanNamespaceName(name)); err != nil {
+			return zero, err
+		}
+	}
 	if time.Until(deadline) <= 0 {
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespacePreDeadline)
 		return zero, errFUSETimeout

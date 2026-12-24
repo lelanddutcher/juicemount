@@ -607,17 +607,20 @@ func TestWritePathChmodNoFUSE(t *testing.T) {
 		}
 	}
 	jc := &juiceChange{handler: f.h}
-	for name, tc := range map[string]struct {
-		rel string
-		ino uint64
-	}{"file": {"f", 20}, "link, followed to its target": {"lf", 20}} {
-		if err := jc.Chmod(tc.rel, 0o600); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		r := f.cl.lastSetAttr
-		if r.Ino != tc.ino || r.Set != wire.SetAttrMode || r.Mode != 0o600 {
-			t.Fatalf("%s: setattr = %+v", name, r)
-		}
+	if err := jc.Chmod("f", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.cl.lastSetAttr; r.Ino != 20 || r.Set != wire.SetAttrMode || r.Mode != 0o600 {
+		t.Fatalf("setattr = %+v", r)
+	}
+	// The mirror calls the link a file: the volume knows better, and neither the
+	// link nor its target changes. That is not "done".
+	calls := len(f.cl.opLog())
+	if err := jc.Chmod("lf", 0o640); !errors.Is(err, errIsLink) {
+		t.Fatalf("a chmod of a link: %v", err)
+	}
+	if got := f.cl.opLog(); len(got) != calls {
+		t.Fatalf("a chmod of a link changed the volume: %v", got[calls:])
 	}
 	noFUSEOnDisk(t)
 }

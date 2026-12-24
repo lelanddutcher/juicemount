@@ -1,0 +1,186 @@
+--- a/cmd/flags.go
++++ b/cmd/flags.go
+@@ -325,6 +325,10 @@
+ 			Value: false,
+ 			Usage: "Use local counters for statfs instead of querying metadata service",
+ 		},
++		&cli.BoolFlag{
++			Name:  "one-owner",
++			Usage: "every file counts as owned by the user who runs this client (JuiceMount)",
++		},
+ 	})
+ }
+ 
+--- a/cmd/mount.go
++++ b/cmd/mount.go
+@@ -331,6 +331,7 @@
+ 	conf.Sid, _ = strconv.ParseUint(os.Getenv("_JFS_META_SID"), 10, 64)
+ 	conf.SortDir = c.Bool("sort-dir")
+ 	conf.FastStatfs = c.Bool("fast-statfs")
++	conf.OneOwner = c.Bool("one-owner")
+ 
+ 	atimeMode := c.String("atime-mode")
+ 	if atimeMode != meta.RelAtime && atimeMode != meta.StrictAtime && atimeMode != meta.NoAtime {
+--- a/pkg/fuse/fuse.go
++++ b/pkg/fuse/fuse.go
+@@ -68,6 +68,9 @@
+ 	}
+ 	fs.v.UpdateLength(entry.Inode, entry.Attr)
+ 	attrToStat(entry.Inode, entry.Attr, attr)
++	if fs.conf.Meta.OneOwner {
++		attr.Uid = uint32(os.Getuid()) // JuiceMount patch 0049: the kernel checks with this number
++	}
+ }
+ 
+ func (fs *fileSystem) replyEntry(ctx *fuseContext, out *fuse.EntryOut, e *meta.Entry) fuse.Status {
+--- a/pkg/meta/base.go
++++ b/pkg/meta/base.go
+@@ -1046,6 +1046,10 @@
+ 		}
+ 	}
+ 
++	if m.conf.OneOwner {
++		return jmOwnerAccess(attr, mmask)
++	}
++
+ 	// ref: https://github.com/torvalds/linux/blob/e5eb28f6d1afebed4bb7d740a797d0390bd3a357/fs/namei.c#L352-L357
+ 	// dont check acl if mask is 0
+ 	if attr.AccessACL != aclAPI.None && (attr.Mode&00070) != 0 {
+@@ -3003,13 +3007,17 @@
+ 	if (set&(SetAttrUID|SetAttrGID)) != 0 && (set&SetAttrMode) != 0 {
+ 		attr.Mode |= (cur.Mode & 06000)
+ 	}
++	set, st := m.jmSetOwner(ctx, set, cur, attr)
++	if st != 0 {
++		return nil, st
++	}
+ 	var changed bool
+ 	if (cur.Mode&06000) != 0 && (set&(SetAttrUID|SetAttrGID)) != 0 {
+ 		clearSUGID(ctx, &dirtyAttr, attr)
+ 		changed = true
+ 	}
+ 	if set&SetAttrGID != 0 {
+-		if ctx.Uid() != 0 && ctx.Uid() != cur.Uid {
++		if !m.jmOwns(ctx, cur) {
+ 			return nil, syscall.EPERM
+ 		}
+ 		if cur.Gid != attr.Gid {
+@@ -3039,7 +3047,7 @@
+ 			dirtyAttr.Mode = attr.Mode&07000 | rule.GetMode()
+ 			changed = true
+ 		} else if attr.Mode != cur.Mode {
+-			if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
++			if !m.jmOwns(ctx, cur) &&
+ 				(cur.Mode&01777 != attr.Mode&01777 || attr.Mode&02000 > cur.Mode&02000 || attr.Mode&04000 > cur.Mode&04000) {
+ 				return nil, syscall.EPERM
+ 			}
+@@ -3048,17 +3056,17 @@
+ 		}
+ 	}
+ 	if set&SetAttrAtimeNow != 0 || (set&SetAttrAtime) != 0 && attr.Atime < 0 {
+-		if st := m.Access(ctx, inode, MODE_MASK_W, cur); ctx.Uid() != cur.Uid && st != 0 {
++		if st := m.Access(ctx, inode, MODE_MASK_W, cur); !m.jmOwns(ctx, cur) && st != 0 {
+ 			return nil, syscall.EACCES
+ 		}
+ 		dirtyAttr.Atime = now.Unix()
+ 		dirtyAttr.Atimensec = uint32(now.Nanosecond())
+ 		changed = true
+ 	} else if set&SetAttrAtime != 0 && (cur.Atime != attr.Atime || cur.Atimensec != attr.Atimensec) {
+-		if cur.Uid == 0 && ctx.Uid() != 0 {
++		if cur.Uid == 0 && !m.jmOwns(ctx, cur) {
+ 			return nil, syscall.EPERM
+ 		}
+-		if st := m.Access(ctx, inode, MODE_MASK_W, cur); ctx.Uid() != cur.Uid && st != 0 {
++		if st := m.Access(ctx, inode, MODE_MASK_W, cur); !m.jmOwns(ctx, cur) && st != 0 {
+ 			return nil, syscall.EACCES
+ 		}
+ 		dirtyAttr.Atime = attr.Atime
+@@ -3066,17 +3074,17 @@
+ 		changed = true
+ 	}
+ 	if set&SetAttrMtimeNow != 0 || (set&SetAttrMtime) != 0 && attr.Mtime < 0 {
+-		if st := m.Access(ctx, inode, MODE_MASK_W, cur); ctx.Uid() != cur.Uid && st != 0 {
++		if st := m.Access(ctx, inode, MODE_MASK_W, cur); !m.jmOwns(ctx, cur) && st != 0 {
+ 			return nil, syscall.EACCES
+ 		}
+ 		dirtyAttr.Mtime = now.Unix()
+ 		dirtyAttr.Mtimensec = uint32(now.Nanosecond())
+ 		changed = true
+ 	} else if set&SetAttrMtime != 0 && (cur.Mtime != attr.Mtime || cur.Mtimensec != attr.Mtimensec) {
+-		if cur.Uid == 0 && ctx.Uid() != 0 {
++		if cur.Uid == 0 && !m.jmOwns(ctx, cur) {
+ 			return nil, syscall.EPERM
+ 		}
+-		if st := m.Access(ctx, inode, MODE_MASK_W, cur); ctx.Uid() != cur.Uid && st != 0 {
++		if st := m.Access(ctx, inode, MODE_MASK_W, cur); !m.jmOwns(ctx, cur) && st != 0 {
+ 			return nil, syscall.EACCES
+ 		}
+ 		dirtyAttr.Mtime = attr.Mtime
+--- a/pkg/meta/config.go
++++ b/pkg/meta/config.go
+@@ -51,6 +51,7 @@
+ 	Sid                uint64
+ 	SortDir            bool
+ 	FastStatfs         bool
++	OneOwner           bool // JuiceMount patch 0049: see jm_one_owner.go
+ }
+ 
+ func DefaultConf() *Config {
+--- a/pkg/meta/redis.go
++++ b/pkg/meta/redis.go
+@@ -1612,7 +1612,7 @@
+ 		}
+ 		if rs[1] != nil {
+ 			m.parseAttr([]byte(rs[1].(string)), attr)
+-			if ctx.Uid() != 0 && pattr.Mode&01000 != 0 && ctx.Uid() != pattr.Uid && ctx.Uid() != attr.Uid {
++			if pattr.Mode&01000 != 0 && !m.jmOwns(ctx, &pattr) && !m.jmOwns(ctx, attr) {
+ 				return syscall.EACCES
+ 			}
+ 			if (attr.Flags&FlagAppend) != 0 || (attr.Flags&FlagImmutable) != 0 {
+@@ -1758,7 +1758,7 @@
+ 		}
+ 		if rs[1] != nil {
+ 			m.parseAttr([]byte(rs[1].(string)), &attr)
+-			if ctx.Uid() != 0 && pattr.Mode&01000 != 0 && ctx.Uid() != pattr.Uid && ctx.Uid() != attr.Uid {
++			if pattr.Mode&01000 != 0 && !m.jmOwns(ctx, &pattr) && !m.jmOwns(ctx, &attr) {
+ 				return syscall.EACCES
+ 			}
+ 			if trash > 0 {
+@@ -1999,8 +1999,8 @@
+ 		if (sattr.Flags&FlagAppend) != 0 || (sattr.Flags&FlagImmutable) != 0 || (dattr.Flags&FlagImmutable) != 0 || (iattr.Flags&FlagAppend) != 0 || (iattr.Flags&FlagImmutable) != 0 {
+ 			return syscall.EPERM
+ 		}
+-		if parentSrc != parentDst && sattr.Mode&0o1000 != 0 && ctx.Uid() != 0 &&
+-			ctx.Uid() != iattr.Uid && (ctx.Uid() != sattr.Uid || iattr.Typ == TypeDirectory) {
++		if parentSrc != parentDst && sattr.Mode&0o1000 != 0 &&
++			!m.jmOwns(ctx, &iattr) && (!m.jmOwns(ctx, &sattr) || iattr.Typ == TypeDirectory) {
+ 			return syscall.EACCES
+ 		}
+ 
+@@ -2065,7 +2065,7 @@
+ 					}
+ 				}
+ 			}
+-			if ctx.Uid() != 0 && dattr.Mode&01000 != 0 && ctx.Uid() != dattr.Uid && ctx.Uid() != tattr.Uid {
++			if dattr.Mode&01000 != 0 && !m.jmOwns(ctx, &dattr) && !m.jmOwns(ctx, &tattr) {
+ 				return syscall.EACCES
+ 			}
+ 		} else {
+@@ -2073,7 +2073,7 @@
+ 				return syscall.ENOENT
+ 			}
+ 		}
+-		if ctx.Uid() != 0 && sattr.Mode&01000 != 0 && ctx.Uid() != sattr.Uid && ctx.Uid() != iattr.Uid {
++		if sattr.Mode&01000 != 0 && !m.jmOwns(ctx, &sattr) && !m.jmOwns(ctx, &iattr) {
+ 			return syscall.EACCES
+ 		}
+ 
+@@ -5027,7 +5027,7 @@
+ 		attr := &Attr{}
+ 		m.parseAttr(val, attr)
+ 
+-		if ctx.Uid() != 0 && ctx.Uid() != attr.Uid {
++		if !m.jmOwns(ctx, attr) {
+ 			return syscall.EPERM
+ 		}
+ 

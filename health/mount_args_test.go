@@ -20,7 +20,7 @@ import (
 // every user fails here. If a change of the mount is wanted, change the list.
 func TestMountCommandLine(t *testing.T) {
 	const (
-		start  = "mount redis://mac@127.0.0.1:30179/1 MOUNT --no-usage-report --no-bgjob --max-deletes 0 "
+		start  = "mount redis://mac@127.0.0.1:30179/1 MOUNT --no-usage-report --no-bgjob --max-deletes 0 --one-owner "
 		far    = "--get-timeout 2m --put-timeout 3m --io-retries 3 --demand-first --no-read-compaction "
 		meter  = "--get-timeout 3m --put-timeout 5m --io-retries 2 --demand-first --no-read-compaction "
 		common = "--heartbeat 60s --max-uploads 4 --small-uploads "
