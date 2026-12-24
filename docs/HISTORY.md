@@ -73,6 +73,7 @@ There is **no history** for:
 - **A program that changes its file in place**, or that empties it and writes it again on a machine without this version of
   JuiceMount. The server gets the new bytes into the same file, so there is no old one.
   The page says so when it can see it: "Written over in place at ...".
+  JuiceMount also writes into the same file when the file belongs to another user of the server, or has several names.
 - **A save that hides the old file** (`.nfs.<number>`, see above) from a Mac with an older JuiceMount. The page says how many.
   It counts there too what was uploaded only after the program had hidden it: that is one of the saves in quick succession below.
 - **Saves in quick succession.** JuiceMount uploads a save after some seconds of quiet. Of several saves before that, only the
