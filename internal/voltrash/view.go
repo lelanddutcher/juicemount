@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/lelanddutcher/juicemount/internal/historypath"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
 	"github.com/redis/go-redis/v9"
 )
@@ -337,6 +338,15 @@ func (v *View) gone(ctx context.Context, id ID) error {
 			if where, state, err := v.newResolver().path(ctx, ino); err == nil && state == FolderLive {
 				e.Where = where
 				e.Msg = "This item is already back in the volume, at " + where + "."
+				if rest, ok := strings.CutPrefix(where, historypath.Dir+"/"); ok {
+					e.Msg = "This item is a version in the version history now. Open Version history to restore a copy of it."
+					if p := strings.Split(rest, "/"); len(p) == 3 {
+						num, _ := strconv.ParseUint(p[0], 10, 64)
+						if dir, _, err := v.Where(ctx, num); err == nil && dir != "" {
+							e.Msg = "This item is a version of " + join(dir, p[1]) + " in the version history now. Open Version history to restore a copy of it."
+						}
+					}
+				}
 			}
 		}
 	}

@@ -4,6 +4,7 @@ package voltrash
 
 import (
 	"context"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/utils"
 )
@@ -48,6 +49,40 @@ func perform(ctx context.Context, req *Request, progress func(int)) *Reply {
 		m.Progress = progress
 		r, err := m.Remove(ctx, unpackMarks(req.Marks))
 		return &Reply{Removed: r, Err: asError(err)}
+	case OpHistory:
+		if req.History == nil {
+			break
+		}
+		m.Progress = progress
+		r, err := m.History(ctx, req.History)
+		return &Reply{History: r, Err: asError(err)}
+	case OpHistoryRestore:
+		if len(req.Items) != 1 || req.History == nil {
+			break
+		}
+		id, err := ParseVersionID(req.Items[0].ID)
+		if err != nil {
+			return &Reply{Err: asError(err)}
+		}
+		m.Progress = progress
+		zone := time.Local
+		if req.Zone != nil {
+			zone = time.FixedZone("", *req.Zone*60)
+		}
+		r, err := m.RestoreVersion(ctx, id, zone, &req.History.Rules)
+		if err != nil {
+			return &Reply{Err: asError(err)}
+		}
+		return &Reply{Restored: []Restored{*r}}
+	case OpHistoryRemove:
+		if req.History == nil {
+			break
+		}
+		m.Progress = progress
+		r, err := m.RemoveVersions(ctx, req.Folder, string(req.File), req.Count, req.History)
+		return &Reply{Removed: r, Err: asError(err)}
+	case OpHistoryBack:
+		return &Reply{Err: asError(m.HistoryBack(ctx, req.Folder))}
 	}
 	return &Reply{Err: &Error{Code: CodeIO, Msg: "unknown operation " + req.Op}}
 }
