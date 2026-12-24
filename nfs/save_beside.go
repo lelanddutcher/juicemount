@@ -343,44 +343,6 @@ func (h *JuiceMountHandler) unseenBeneath(name string, save localSave) bool {
 	return save.waits && save.base.Kind == metadata.SpoolBaseAtomicConflict && h.spool.Load().conflicts.unseen(name, nil) != nil
 }
 
-// removeKnown deletes the server's file at name. A program that saves by moving the
-// old version away deletes it at the end: when that is a teammate's version that
-// nobody here has read, it gets a conflict name.
-func (h *JuiceMountHandler) removeKnown(name string) error {
-	spool, d := h.spool.Load(), h.drainer.Load()
-	if spool == nil || d == nil {
-		return h.fsRemove(name)
-	}
-	was := spool.conflicts.movedForASave(name)
-	if was == "" || (h.store.LookupByPath(was) == nil && !h.waitsHere(was)) {
-		return h.fsRemove(name)
-	}
-	for n := 1; n <= besideNames; n++ {
-		copied := conflictCopyPath(withoutConflictTag(was), "teammate", drainConflictNow(), n)
-		switch free, err := d.nameIsFree(d.nsRoute(), copied); {
-		case err != nil:
-			return errFUSETimeout
-		case !free:
-			continue
-		}
-		op := h.namespace.begin([]string{copied})
-		if op == nil {
-			return errFUSETimeout
-		}
-		err := h.fsRenameNew(name, copied)
-		op.finish(nil)
-		if errors.Is(err, os.ErrExist) {
-			continue
-		}
-		if err == nil {
-			jmlog.Warn("remove: a teammate's version that nobody here has read is a conflict copy now", "path", was, "conflict_copy", path.Base(copied))
-			h.showAgain(copied)
-		}
-		return err
-	}
-	return errFUSETimeout
-}
-
 // showAgain has the folder of name read, which brings the server's file there.
 func (h *JuiceMountHandler) showAgain(name string) {
 	if rc := h.redisClient.Load(); rc != nil {

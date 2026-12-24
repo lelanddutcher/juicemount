@@ -244,6 +244,7 @@ type JuiceMountHandler struct {
 	// reads until the drainer copies them to FUSE (documented
 	// limitation in docs/ROADMAP/option-2-spool.md).
 	spool            atomic.Pointer[SpoolStore]
+	moves            movedAway // moved_away.go
 	drainer          atomic.Pointer[Drainer]
 	spoolLifecycleMu sync.Mutex
 	spoolSweeperStop func()        // guarded by spoolLifecycleMu
@@ -5775,6 +5776,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if uploaded != nil && migrated > 0 {
 			uploaded.beforeMove(oldpath)
 		}
+		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
+			jfs.handler.moves.note(oldpath, newpath, shownFile{entry: oldEntry, save: save})
+		}
 		err := move(oldpath, newpath)
 		if errors.Is(err, errTheirs) {
 			if migrated == 0 {
@@ -6023,7 +6027,8 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	}
 	save, offline := jfs.handler.localSave(filename), pin.IsOffline()
 	skipBackendRemove := save.onlyHere(offline)
-	if beneath := jfs.handler.unseenBeneath(filename, save); beneath && !offline {
+	_, moved := jfs.handler.movedForASave(filename)
+	if beneath := jfs.handler.unseenBeneath(filename, save); beneath && !offline && !moved {
 		// The user sees and deletes the own version only.
 		skipBackendRemove = true
 		defer jfs.handler.showAgain(filename)
@@ -6083,7 +6088,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	op.checkpoint("remove", filename)
 	var removeErr error
 	if !skipBackendRemove {
-		if removeErr = jfs.handler.removeKnown(filename); save.doneAlone(removeErr) {
+		if removeErr = jfs.handler.removeKnown(filename, save); save.doneAlone(removeErr) {
 			skipBackendRemove, removeErr = true, nil
 		}
 	}

@@ -120,25 +120,9 @@ func (s shownFile) lookedAt(d *Drainer, name string) (over metadata.FileNow, err
 		return over, errFUSETimeout
 	}
 	if s.save.waits {
-		b, there := s.save.base, fileNow(&now)
-		switch b.Kind {
-		case metadata.SpoolBaseClaimed: // its upload began
-			if there.Inode != b.Ino && !b.Carried(there.Size, nil) {
-				return over, errTheirs
-			}
-			return there, nil
-		case metadata.SpoolBaseWeak:
-			if there.Size != b.Len || there.MtimeNs/1e9 != b.MtimeNs/1e9 {
-				return over, errTheirs
-			}
-			return there, nil
-		case metadata.SpoolBaseUnknown:
-			return there, nil // a row of an old version; its upload does not compare either
-		case metadata.SpoolBaseReplace:
-			// An upload can have ended without an answer: then the bytes that this
-			// Mac sent are there.
-			if f := d.sentFile(b); replaceMayHaveLanded(&metadata.SpoolRow{Size: s.save.size, SHA256: s.save.sum}, b, &now) || sentMayBe(f, &now) {
-				return there, nil
+		if b := s.save.base; !fileOfBaseKnown(b) || b.Kind == metadata.SpoolBaseReplace {
+			if d.saveIsAbout(rt, s.save, d.backendPath(name), &now, false) {
+				return fileNow(&now), nil
 			}
 		}
 		return over, errTheirs
@@ -163,6 +147,37 @@ func (s shownFile) lookedAt(d *Drainer, name string) (over metadata.FileNow, err
 		return over, errTheirs
 	}
 	return over, nil
+}
+
+func fileOfBaseKnown(b metadata.SpoolBase) bool { _, known := fileOfBase(b); return known }
+
+// comparedInACall is the longest file whose bytes are compared while a program waits
+// for its rename or delete. A longer one counts as a teammate's.
+const comparedInACall = 32 << 20
+
+// saveIsAbout reports that the server's file now is the one that a waiting save was
+// made from, or what this Mac sent of the save already. A rename changes the ctime
+// of that file: renamed leaves it out. dest is where the file is.
+func (d *Drainer) saveIsAbout(rt drainRoute, save localSave, dest string, now *unix.Stat_t, renamed bool) bool {
+	b, there := save.base, fileNow(now)
+	switch b.Kind {
+	case metadata.SpoolBaseClaimed: // its upload began
+		return there.Inode == b.Ino || b.Carried(there.Size, nil)
+	case metadata.SpoolBaseWeak:
+		return there.Size == b.Len && there.MtimeNs/1e9 == b.MtimeNs/1e9
+	case metadata.SpoolBaseUnknown:
+		return true // a row of an old version; its upload does not compare either
+	case metadata.SpoolBaseReplace:
+		// An upload can have ended without an answer: then the bytes that this Mac
+		// sent are there. Only the bytes say so, and a program waits for this.
+		if there.Size <= comparedInACall {
+			if landed, sent, err := d.ownReplaced(rt, &metadata.SpoolRow{Size: save.size, SHA256: save.sum}, b, dest, now); err == nil && (landed || sent) {
+				return true
+			}
+		}
+	}
+	over, known := fileOfBase(b)
+	return known && sameButForCtime(over, there) && (renamed || over.CtimeNs == 0 || over.CtimeNs == there.CtimeNs)
 }
 
 // fsRenameNew renames a file of the volume to a name that must be free.

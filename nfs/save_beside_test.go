@@ -3,10 +3,14 @@ package nfs
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -379,6 +383,25 @@ func TestSaveAgainAfterAConflict(t *testing.T) {
 			e.ends(v5, v4)
 		})
 	}
+	// These write into the server's file at once. They are not refused.
+	t.Run("cp over it, and a write inside it", func(t *testing.T) {
+		e := conflict(t)
+		simulateNFSCreateThenWrite(t, e.jfs, e.name, v3, 1<<20)
+		e.drain()
+		e.ends(v3, v2)
+		f, err := e.jfs.OpenFile(e.name, os.O_RDWR, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.(io.WriterAt).WriteAt([]byte("written inside"), 100); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		e.drain()
+		e.ends(slices.Concat(v3[:100], []byte("written inside"), v3[114:]), v2)
+	})
 	t.Run("a preview is not a look at the file", func(t *testing.T) {
 		e := conflict(t)
 		f, err := e.jfs.Open(e.name)
@@ -493,6 +516,102 @@ func TestSaveAgainAfterAConflict(t *testing.T) {
 		e.drain()
 		if got, _ := os.ReadFile(e.dest); !bytes.Equal(got, v3) {
 			t.Error("the save did not get the free name")
+		}
+	})
+}
+
+// A program moves the old version away, puts the new one at the name and deletes the
+// old one. The teammate saved a moment before, and this Mac did not show it yet.
+func TestSaveThatMovesTheOldVersionAway(t *testing.T) {
+	const size = 5000
+	mine, more, theirs := patternedPayload(size, 2), patternedPayload(size, 3), patternedPayload(size, 7)
+	swap := func(e *twoEditors, body []byte, between func()) {
+		e.t.Helper()
+		simulateNFSCreateThenWrite(e.t, e.jfs, e.name+".tmp", body, 1<<20)
+		between()
+		for _, err := range []error{e.jfs.Rename(e.name, e.name+".old"), e.jfs.Rename(e.name+".tmp", e.name), e.jfs.Remove(e.name + ".old")} {
+			if err != nil {
+				e.t.Fatal(err)
+			}
+		}
+	}
+	folder := func(e *twoEditors) map[string][]byte {
+		e.t.Helper()
+		found := map[string][]byte{}
+		entries, _ := os.ReadDir(filepath.Dir(e.dest))
+		for _, f := range entries {
+			if f.Type().IsRegular() && !strings.HasPrefix(f.Name(), "._.") {
+				found[f.Name()], _ = os.ReadFile(filepath.Join(filepath.Dir(e.dest), f.Name()))
+			}
+		}
+		return found
+	}
+	copied := filepath.Base(conflictCopyPath("edit.prproj", "teammate", time.Date(2026, 10, 6, 14, 3, 9, 0, time.UTC), 1))
+	for _, waiting := range []bool{false, true} {
+		for _, change := range []string{"another file", "in place", "none"} {
+			t.Run(fmt.Sprintf("%s, a save waits %v", change, waiting), func(t *testing.T) {
+				e := startTwoEditors(t, size)
+				if waiting {
+					e.save(more)
+				}
+				swap(e, mine, func() {
+					switch change {
+					case "another file":
+						e.k.change(e.dest, func(dest string) { swapFile(t, dest, theirs) })
+					case "in place":
+						e.k.change(e.dest, func(dest string) { overwrite(t, dest, theirs, false) })
+					}
+				})
+				e.drain()
+				want := map[string][]byte{"edit.prproj": mine}
+				if change != "none" {
+					want[copied] = theirs
+				}
+				got := folder(e)
+				for name, body := range want {
+					if !bytes.Equal(got[name], body) {
+						t.Errorf("%s has %d bytes that are not the version it should have", name, len(got[name]))
+					}
+				}
+				if len(got) != len(want) {
+					t.Errorf("%d files, want %d", len(got), len(want))
+				}
+			})
+		}
+	}
+	t.Run("the user moves a file and deletes it", func(t *testing.T) {
+		e := startTwoEditors(t, size)
+		e.k.change(e.dest, func(dest string) { swapFile(t, dest, theirs) })
+		for _, err := range []error{e.jfs.Rename(e.name, "trash.prproj"), e.jfs.Remove("trash.prproj")} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := folder(e); len(got) != 0 {
+			t.Errorf("a deleted file is back: %d", len(got))
+		}
+	})
+	t.Run("the server does not answer", func(t *testing.T) {
+		e := startTwoEditors(t, size)
+		simulateNFSCreateThenWrite(t, e.jfs, e.name+".tmp", mine, 1<<20)
+		e.k.change(e.dest, func(dest string) { swapFile(t, dest, theirs) })
+		if err := errors.Join(e.jfs.Rename(e.name, e.name+".old"), e.jfs.Rename(e.name+".tmp", e.name)); err != nil {
+			t.Fatal(err)
+		}
+		rc := e.jfs.handler.redisClient.Load()
+		away, err := metadata.NewRedisClientDeferred("redis://127.0.0.1:1/1", e.jfs.handler.store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(away.Stop)
+		e.jfs.handler.SetRedisClient(away)
+		err = e.jfs.Remove(e.name + ".old")
+		e.jfs.handler.SetRedisClient(rc)
+		if err == nil {
+			t.Error("the file is deleted without a look")
+		}
+		if got, _ := os.ReadFile(e.dest + ".old"); !bytes.Equal(got, theirs) {
+			t.Error("the teammate's version is lost")
 		}
 	})
 }

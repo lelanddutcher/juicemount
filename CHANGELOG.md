@@ -16,6 +16,12 @@
   the conflict copy, and the teammate's version stays. When somebody on this Mac
   has opened the teammate's version, the next save replaces it, as usual. A
   Finder preview that reads a whole small file counts as opened.
+- After a conflict the file can be changed again on that Mac. Until now every
+  save, rename and delete of it ended with "input/output error", and `cp` over
+  it with "read-only file system", also after a restart.
+- Some apps save by moving the old file away, putting the new one in its place and
+  deleting the old one. When a teammate had saved a moment before, that deleted
+  the teammate's version. Now it stays as "NAME (conflict teammate DATE)".
 - A save that became a conflict copy is no longer in the list of failed uploads.
   `/spool` lists these files as `file_conflicts`. Conflicts from earlier versions
   leave the failed list at the next start, and their names show the server's file.

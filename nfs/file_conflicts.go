@@ -6,7 +6,6 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -24,10 +23,6 @@ import (
 //	less: a preview, the head of a clip      the next save goes to the conflict copy
 //	the name is removed or renamed here      the user decided about it
 //
-// Some programs save in another order: they move the old file away, put the new one
-// at the name, and delete the old one. What they delete is then the version that
-// nobody has read, so it goes to a conflict copy instead (movedForASave).
-//
 // A Finder preview of a small file reads all of it and counts as opened.
 
 // fileConflicts are the conflicts whose other version nobody here has read.
@@ -44,8 +39,6 @@ type openConflict struct {
 	size  int64 // of the version that read counts for
 	inode uint64
 	read  []span
-	was   string    // the name before a rename at this Mac
-	moved time.Time // that rename
 }
 
 type span struct{ from, to int64 }
@@ -76,7 +69,7 @@ func (c *fileConflicts) loadLocked(meta *metadata.SpoolStore) {
 	for _, f := range list {
 		o := &openConflict{FileConflict: f}
 		if old := was[f.ID]; old != nil {
-			o.size, o.inode, o.read, o.was, o.moved = old.size, old.inode, old.read, old.was, old.moved
+			o.size, o.inode, o.read = old.size, old.inode, old.read
 		}
 		c.open = append(c.open, o)
 	}
@@ -192,9 +185,6 @@ func (c *fileConflicts) renamed(from, to string, onVolume bool) {
 		name, copied := o.Path, o.Copy
 		if onVolume && isUnder(name, from) {
 			name = to + name[len(from):]
-			if o.Path == from {
-				o.was, o.moved = from, time.Now()
-			}
 		}
 		if isUnder(copied, from) {
 			copied = to + copied[len(from):]
@@ -203,26 +193,6 @@ func (c *fileConflicts) renamed(from, to string, onVolume bool) {
 			c.moveLocked(o, name, copied)
 		}
 	}
-}
-
-// savesByMoving is how long a program takes from the first step of such a save to
-// the last. A file that the user moves and then deletes is deleted.
-const savesByMoving = time.Minute
-
-// movedForASave returns the former name of the unread version at name when a program
-// has just moved it away.
-func (c *fileConflicts) movedForASave(name string) string {
-	if c.n.Load() == 0 {
-		return ""
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, o := range c.open {
-		if o.Path == name && o.was != "" && time.Since(o.moved) < savesByMoving {
-			return o.was
-		}
-	}
-	return ""
 }
 
 func (c *fileConflicts) moveLocked(o *openConflict, name, copied string) {
