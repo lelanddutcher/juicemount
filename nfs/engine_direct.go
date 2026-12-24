@@ -64,9 +64,9 @@ func newDirectEngine(src directSource) *DirectEngine {
 	return e
 }
 
-// keptEngineWait bounds awaitEngine. An engine that does not come up must not keep
+// firstEngineWait bounds awaitEngine. An engine that does not come up must not keep
 // the files of this Mac from their programs.
-const keptEngineWait = 5 * time.Second
+const firstEngineWait = 5 * time.Second
 
 // awaitEngine returns when an engine without a mount can change files, when the
 // link is down, when on says that the server has stopped, or after limit.

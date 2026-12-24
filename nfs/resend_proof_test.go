@@ -414,10 +414,9 @@ func TestMkdirCutInTwo(t *testing.T) {
 	}
 }
 
-// A client that kept its mount sends its open requests as soon as the server is
-// there. The engine needs a moment longer, and a rename that comes before it got
-// an I/O error for good. A client of a new mount has no request to send again.
-func TestKeptClientWaitsForTheEngine(t *testing.T) {
+// The engine is there some moments after the server. A rename of a client that kept
+// its mount, or the first read of a new one, got an I/O error in that time.
+func TestFirstRequestsWaitForTheEngine(t *testing.T) {
 	src := newDSource(nil, enginehost.Status{})
 	h := &JuiceMountHandler{engine: newDirectEngine(src)}
 	yes := func() bool { return true }
@@ -446,29 +445,23 @@ func TestKeptClientWaitsForTheEngine(t *testing.T) {
 		t.Errorf("an engine that comes after 100 ms: %v", d)
 	}
 
+	// After a crash with its mount, and after any other start.
 	dir := t.TempDir()
-	a := startKept(t, dir)
-	a.die(t)
-	late := newDSource(nil, enginehost.Status{})
-	a = startLateAppWith(t, dir, Config{ExportStateDir: dir, ExportMounted: mounted}, WithEngine(newDirectEngine(late)))
-	begun := time.Now()
-	time.AfterFunc(300*time.Millisecond, func() {
-		late.mu.Lock()
-		defer late.mu.Unlock()
-		late.cl = &dClient{reads: true, control: true, meta: true, writes: true}
-	})
-	a.dial(t)
-	if d := time.Since(begun); d < 300*time.Millisecond {
-		t.Errorf("the server answered after %v, before its engine", d)
-	}
-	a.stop(t)
-
-	a = startLateAppWith(t, dir, Config{ExportStateDir: dir}, WithEngine(newDirectEngine(newDSource(nil, enginehost.Status{}))))
-	defer a.stop(t)
-	begun = time.Now()
-	a.dial(t)
-	if d := time.Since(begun); d >= keptEngineWait {
-		t.Errorf("a new mount waited %v for the engine", d)
+	startKept(t, dir).die(t)
+	for _, cfg := range []Config{{ExportStateDir: dir, ExportMounted: mounted}, {}} {
+		late := newDSource(nil, enginehost.Status{})
+		a := startLateAppWith(t, dir, cfg, WithEngine(newDirectEngine(late)))
+		begun := time.Now()
+		time.AfterFunc(300*time.Millisecond, func() {
+			late.mu.Lock()
+			defer late.mu.Unlock()
+			late.cl = &dClient{reads: true, control: true, meta: true, writes: true}
+		})
+		a.dial(t)
+		if d := time.Since(begun); d < 300*time.Millisecond {
+			t.Errorf("kept %v: the server answered after %v, before its engine", a.store.ClientsKept(), d)
+		}
+		a.stop(t)
 	}
 }
 

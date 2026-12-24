@@ -271,6 +271,8 @@
   on the volume.
 - The pin list tells a file that has left its folder from one whose upload is
   still waiting.
+- At `direct`, reading or renaming a file in the first moment after a start no
+  longer gives an I/O error. The volume answers when its helper is ready.
 - At `direct`, after a crash of the background service, the new helper starts
   only when the old one has sent its last writes and is gone (at most 30 s).
   Before, both ran at once, and the old one could write older bytes over a save
