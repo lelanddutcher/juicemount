@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """run.py HOW [SECONDS]: does the rest of a Mac answer while one file of the volume waits?
 
-It starts the server of main.go, mounts it with the app's options, writes a large file
-whose WRITEs wait (HOW: wait, later, turns; none is the control), and then asks the usual
-questions beside it: about the root, about other files, and of macOS itself (diskutil,
-hdiutil, lsof, sync). It prints one line for each question. With JM_WAIT_STACKS=DIR it
-keeps the kernel's stacks of the moment in which a question gets no answer.
-
-JM_WAIT_WSIZE=BYTES mounts with another size of one WRITE than the app does.
+It starts the server of main.go and mounts it with the app's options. It copies 500 MB,
+writes a large file whose WRITEs wait (HOW: wait, later, turns; none is the control), and
+then asks the usual questions beside it: about the root, about other files, and of macOS
+itself (a network connection, diskutil, hdiutil, lsof, sync). It prints a line for each.
+With JM_WAIT_STACKS=DIR it keeps the kernel's stacks of the moment in which a question
+gets no answer. JM_WAIT_WSIZE=BYTES mounts with another size of one WRITE than the app
+does: with 1048576 the network buffers of a Mac with little memory are full
+(internal/serve/write_size.go).
 
 Exit status 1: a question took longer than JM_WAIT_LIMIT seconds (default 2; for the
-commands of macOS the limit is that plus what the control needed, see COMMAND_LIMIT).
+commands of macOS COMMAND_LIMIT), or the copy was slower than 50 MB/s. A WRITE of another
+file is only shown: macOS sends 128 WRITEs of a mount at once, and the file that waits has
+them all. In the app only a file that is changed on the server itself can wait.
 Needs a Mac and sudo without a password. Unmounts by force at its end.
 """
 import os
@@ -45,7 +48,7 @@ os.mkdir(mount)
 late, stacks_taken = [], False
 
 
-def ask(what, command, limit):
+def ask(what, command, limit, known=False):
     """Runs command, waits for it at most PATIENCE seconds. It is left behind when it
     does not end: a process that waits in the kernel cannot be killed."""
     global stacks_taken
@@ -60,7 +63,7 @@ def ask(what, command, limit):
     ended = child.poll() is not None
     words = child.stderr.read().decode(errors="replace").strip()[:120] if ended else "no answer"
     print(f"{NAME:11} {what:34} {took:7.2f} s  {'' if ended and child.returncode == 0 else words}", flush=True)
-    if took > limit:
+    if took > limit and not (known and HOW != "none"):
         late.append(what)
 
 
@@ -91,10 +94,16 @@ try:
     speeds = []
     for _ in range(3):
         begin = time.time()
-        subprocess.run(["/bin/dd", "if=/dev/zero", f"of={mount}/speed.bin", "bs=1048576", "count=500", "conv=fsync"], check=True, stderr=subprocess.DEVNULL, timeout=120)
+        try:
+            subprocess.run(["/bin/dd", "if=/dev/zero", f"of={mount}/speed.bin", "bs=1048576", "count=500", "conv=fsync"], check=True, stderr=subprocess.DEVNULL, timeout=60)
+        except subprocess.TimeoutExpired:
+            speeds.append(0)
+            break
         speeds.append(500 / (time.time() - begin))
         os.remove(os.path.join(mount, "speed.bin"))
     print(f"{NAME:11} a copy of 500 MB: {', '.join('%.0f' % v for v in speeds)} MB/s", flush=True)
+    if max(speeds) < 50:
+        late.append("the copy of 500 MB")
     buffers("before")
     writer = subprocess.Popen(["/bin/dd", "if=/dev/zero", f"of={mount}/held.bin", "bs=1048576", "count=600"],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -109,8 +118,8 @@ try:
     ask("df of the volume", f"df -k {mount}", LIMIT)
     ask("read another file", f"cat {mount}/other.txt", LIMIT)
     ask("ls -l of the root", f"ls -l {mount}", LIMIT)
-    ask("write another file", f"echo y > {mount}/second.txt", LIMIT)
-    ask("write another file and fsync", f"dd if=/dev/zero of={mount}/third.bin bs=65536 count=4 conv=fsync", LIMIT)
+    ask("write another file", f"echo y > {mount}/second.txt", LIMIT, known=True)
+    ask("write another file and fsync", f"dd if=/dev/zero of={mount}/third.bin bs=65536 count=4 conv=fsync", LIMIT, known=True)
     ask("mount list", "mount", LIMIT)
     ask("diskutil list", "diskutil list", COMMAND_LIMIT)
     ask("attach and detach a disk image", disk, COMMAND_LIMIT)

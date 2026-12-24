@@ -267,7 +267,8 @@ func TestNFSMountOptsCanonicalAndOverrides(t *testing.T) {
 		"nonegnamecache",
 		"nordirplus",
 		"nolocks,locallocks",
-		"rsize=1048576,wsize=1048576,dsize=1048576",
+		"rsize=1048576,wsize=", // write_size_test.go
+		"dsize=1048576",
 		"readahead=2",
 		"acregmin=1,acregmax=3,acdirmin=1,acdirmax=2",
 		"vers=3,tcp",
