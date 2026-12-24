@@ -385,3 +385,40 @@ func (s *Session) Release(timeout time.Duration) error {
 		return errors.New("custody helper join pending")
 	}
 }
+
+// AbandonJoin bounds the wait for the helper's exit after its SIGKILL.
+const AbandonJoin = 3 * time.Second
+
+// Abandon ends the helper with SIGKILL. The caller has proven that the mount is
+// gone: somebody else than this helper removed it. The helper then holds a
+// descriptor of a dead mount, so it can never report a detach, and it would
+// stay for ever. The exec handle is retained, so the signal reaches exactly
+// that process.
+//
+// A process that hangs in the kernel does not end at once. It is no reason to
+// keep the volume's owner: it holds nothing but that descriptor, and it ends
+// when the kernel lets it go. joined says whether its exit was seen.
+func (s *Session) Abandon(timeout time.Duration) (joined bool, err error) {
+	if s == nil {
+		return true, nil
+	}
+	select {
+	case <-s.waitDone:
+		return true, nil
+	default:
+	}
+	if s.cmd == nil || s.cmd.Process == nil {
+		return false, errors.New("custody helper exec handle missing")
+	}
+	if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return false, fmt.Errorf("SIGKILL custody helper: %w", err)
+	}
+	timer := time.NewTimer(min(timeout, AbandonJoin))
+	defer timer.Stop()
+	select {
+	case <-s.waitDone:
+		return true, nil
+	case <-timer.C:
+		return false, nil
+	}
+}

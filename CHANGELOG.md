@@ -4,6 +4,13 @@
 
 ### App
 
+- Quit works while the Mac is offline. With macFUSE, "Quit" and "Quit Anyway"
+  were refused again and again until the server was back: the app had removed
+  its hidden mount, and then waited for ever for the small process that had
+  held it. The app now ends that process. JuiceFS gets 3 seconds to leave
+  while the Mac is offline, not 30, because it has no server to say goodbye to.
+  Saves that wait for their upload stay on the Mac, as before. Seen on a Mac;
+  the cure is measured in tests so far.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the

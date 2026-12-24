@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 )
@@ -201,18 +203,19 @@ func TestFUSEPendingHandsOffOnlyAfterBound(t *testing.T) {
 type abandonableCustodian struct {
 	permissionCustodian
 	abandoned bool
+	hangs     bool // the kernel does not let it go: its exit is never seen
 }
 
-func (c *abandonableCustodian) Abandon(time.Duration) error {
+func (c *abandonableCustodian) Abandon(time.Duration) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.abandoned = true
-	return nil
+	return !c.hangs, nil
 }
 func (c *abandonableCustodian) Settled() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.released || c.abandoned
+	return c.released || (c.abandoned && !c.hangs)
 }
 
 func TestFUSEBusyDescriptorDetachFallsBackToHelper(t *testing.T) {
@@ -482,3 +485,81 @@ func TestGenerationLedgerStaysParseableByOlderGrammar(t *testing.T) {
 	}
 	b.close()
 }
+
+// offlineCustodian cannot let the mount go while the server is away: its
+// detach waits for JuiceFS, and JuiceFS waits for the server.
+type offlineCustodian struct {
+	abandonableCustodian
+	waited time.Duration
+}
+
+func (c *offlineCustodian) Detach(wait time.Duration) error {
+	c.mu.Lock()
+	c.detachCalls++
+	c.waited += wait
+	c.mu.Unlock()
+	time.Sleep(wait)
+	return errors.New("custody admission pending")
+}
+
+// A person who quits while the Mac is offline: one Stop ends everything. Before,
+// the custodian that still held the dead mount refused every later Stop, and
+// the app could not quit until the link was back.
+func TestFUSEStopOfflineEndsAtOnce(t *testing.T) {
+	for _, hangs := range []bool{false, true} {
+		pin.SetOffline(true)
+		t.Cleanup(func() { pin.SetOffline(false) })
+		keeper := &offlineCustodian{abandonableCustodian: abandonableCustodian{hangs: hangs,
+			permissionCustodian: permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}}
+		fake := &fakeFUSEUnmountd{}
+		f, _ := helperStopFixture(t, keeper, fake)
+		// The child does not end by itself: JuiceFS tries to reach the server.
+		f.fm.observeMount = func(context.Context) (mounttable.Snapshot, error) {
+			entries := []mounttable.MountEntry{}
+			if f.present() {
+				entries = append(entries, mounttable.MountEntry{Path: f.path, Type: "macfuse", Source: f.source, FSID: f.fsid})
+			}
+			return mounttable.Snapshot{Version: 1, BootID: "test-boot", Entries: entries}, nil
+		}
+		start := time.Now()
+		got := f.fm.stopWithBounds(10*time.Second, 2*time.Second)
+		took := time.Since(start)
+		if !got.Complete() {
+			t.Fatalf("custodian hangs %v: the offline Stop is refused: %+v", hangs, got)
+		}
+		if most := FUSEDetachWaitOffline + FUSEChildKillOffline + 3*time.Second; took > most {
+			t.Fatalf("the offline Stop took %v, want %v at most", took, most)
+		}
+		if !keeper.abandoned || keeper.waited != FUSEDetachWaitOffline {
+			t.Fatalf("custodian abandoned %v after a detach wait of %v", keeper.abandoned, keeper.waited)
+		}
+		if ws, ok := f.receipt.exitErrState(); !ok || ws.Signal() != syscall.SIGKILL {
+			t.Fatalf("the child was not ended by SIGKILL: %+v", ws)
+		}
+		if _, retires := fake.calls(); len(retires) != 1 || retires[0].rr.EjectNow {
+			t.Fatalf("the mount was not handed to the helper once, without force: %+v", retires)
+		}
+		if f.fm.activeReceipt != nil {
+			t.Fatal("the receipt was kept")
+		}
+	}
+}
+
+// Online the custodian that still holds the dead mount is ended too, and the
+// child keeps its 30 s: it can have a session to close at the server.
+func TestFUSEStopOnlineEndsTheCustodianOfARetiredMount(t *testing.T) {
+	keeper := &busyAbandonable{abandonableCustodian{permissionCustodian: permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}}
+	fake := &fakeFUSEUnmountd{}
+	f, _ := helperStopFixture(t, keeper, fake)
+	start := time.Now()
+	if got := f.fm.stopWithBounds(5*time.Second, time.Second); !got.Complete() || !keeper.abandoned {
+		t.Fatalf("custodian of a retired mount kept: %+v, abandoned %v", got, keeper.abandoned)
+	}
+	if took := time.Since(start); took > 4*time.Second {
+		t.Fatalf("the Stop waited %v for a custodian that cannot end by itself", took)
+	}
+}
+
+type busyAbandonable struct{ abandonableCustodian }
+
+func (c *busyAbandonable) Detach(time.Duration) error { return syscall.EBUSY }
