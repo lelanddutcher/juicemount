@@ -242,7 +242,7 @@ note "the Homebrew juicefs binary, macFUSE, and everything server-side."
 echo ""
 
 for dir in "$VOLUMES_DIR"/*; do
-    if our_mount_folder "$dir"; then note "The empty mount folder $dir goes too (needs sudo)."; fi
+    if our_mount_folder "$dir"; then note "The empty mount folder $dir goes too (needs your admin password)."; fi
 done
 
 # Spool check — pending uploads are data that exists ONLY on this Mac.
