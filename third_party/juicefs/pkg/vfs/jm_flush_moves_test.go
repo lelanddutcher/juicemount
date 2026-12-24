@@ -1,6 +1,6 @@
 package vfs
 
-// JuiceMount: a slow link is no error (patch 0052, jm_flush_moves.go).
+// JuiceMount: a slow link is no error (patch 0053, jm_flush_moves.go).
 
 import (
 	"syscall"

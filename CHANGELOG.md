@@ -204,7 +204,7 @@
   quarters of that room.
 - The upload of a large file over a slow link no longer begins again from its first
   byte. JuiceFS ended an upload with an error when 16 MB took longer than five
-  minutes, also while the bytes were still moving. Bundled JuiceFS patch 0052,
+  minutes, also while the bytes were still moving. Bundled JuiceFS patch 0053,
   `-jm38`.
 - Uploads into a folder no longer stop for good at the first replaced file of
   an hour. In about one folder of 1,000, the first save over a file in an hour

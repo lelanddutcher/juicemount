@@ -399,7 +399,7 @@ func (store *cachedStore) put(key string, p *Page) error {
 		reqID string
 		sc    = object.DefaultStorageClass
 	)
-	return store.jmPut(p.Data, store.putTimeout(), func(in io.Reader) error { // JuiceMount patch 0052
+	return store.jmPut(p.Data, store.putTimeout(), func(in io.Reader) error { // JuiceMount patch 0053
 		defer p.Release()
 		st := time.Now()
 		err := store.storage.Put(key, in, object.WithRequestID(&reqID), object.WithStorageClass(&sc))
@@ -755,7 +755,7 @@ type cachedStore struct {
 	seekable      bool
 	spans         *spanCache   // JuiceMount: --demand-first (demand_spans.go)
 	link          jmLinkPolicy // JuiceMount patch 0027: live link policy (jm_link_policy.go)
-	sent          jmMoving     // JuiceMount patch 0052: the last bytes that left (jm_upload_moves.go)
+	sent          jmMoving     // JuiceMount patch 0053: the last bytes that left (jm_upload_moves.go)
 	upLimit       *ratelimit.Bucket
 	downLimit     *ratelimit.Bucket
 

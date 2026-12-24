@@ -1,6 +1,6 @@
 package vfs
 
-// JuiceMount (patch 0052): the end of a flush that waits for a slow link. See
+// JuiceMount (patch 0053): the end of a flush that waits for a slow link. See
 // pkg/chunk/jm_upload_moves.go.
 
 import (

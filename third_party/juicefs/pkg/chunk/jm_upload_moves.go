@@ -1,6 +1,6 @@
 package chunk
 
-// JuiceMount (patch 0052): a slow link is no error.
+// JuiceMount (patch 0053): a slow link is no error.
 //
 // Upstream gives one object PUT --put-timeout, and one flush of a file five
 // minutes. Both count from the start, whatever has been sent since. On a slow
