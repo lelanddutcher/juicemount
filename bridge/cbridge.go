@@ -4061,12 +4061,13 @@ func shutdownServer(allowPending bool) C.int {
 			return 0
 		}
 	}
+	engine := &engineEnd{fuse: fuse, owner: owner}
 	if server != nil {
 		if err := server.DisableStart(); err != nil {
 			jmlog.Error("shutdown could not retire NFS listener", "error", err)
 			return 0
 		}
-		if !server.QuiesceClients(30 * time.Second) {
+		if !engine.joinCalls(server.QuiesceClients) {
 			jmlog.Error("shutdown incomplete: accepted NFS RPCs still active")
 			return 0
 		}
@@ -4092,57 +4093,13 @@ func shutdownServer(allowPending bool) C.int {
 
 	// Settle handler/drainer/callback work, but keep stores, Link and the
 	// actual manager published until the FUSE lifecycle also completes.
-	if !quiesceServerThen(30*time.Second, endDirectHelperIfAway) {
+	if !engine.joinServer(quiesceServerThen) {
 		return 0
 	}
 	// The NFS volume is gone and its handler quiesced: no engine call is in
-	// flight. Stop the helper before FUSE (engine-direct design 2.7).
-	stopEngineShadow()
-	if fuse != nil {
-		result := stopManagedFUSE(fuse)
-		if !result.Complete() {
-			outcome := fuseRetainedOutcome(result.String(), "")
-			recordShutdownOutcome(outcome)
-			jmlog.Warn("shutdown incomplete: FUSE dependencies retained", "result", result.String(), "reason", outcome.Reason)
-			return 0
-		}
-	} else if owner != nil {
-		globalMu.Lock()
-		if globalOwnerStopID == "" {
-			id, err := randomOwnerID()
-			if err != nil {
-				globalMu.Unlock()
-				jmlog.Error("owner stop ID unavailable", "error", err)
-				return 0
-			}
-			globalOwnerStopID = id
-		}
-		id := globalOwnerStopID
-		globalMu.Unlock()
-		var result volumeOwnerReceipt
-		var err error
-		if confirmOwnerRetired(owner.intent) != nil {
-			result, err = stopSelectedOwner(owner, id)
-		}
-		if err != nil {
-			if result.OperationState == "error" {
-				globalMu.Lock()
-				if globalOwnerStopID == id {
-					globalOwnerStopID = ""
-				}
-				globalMu.Unlock()
-			}
-			outcome := fuseRetainedOutcome(result.StopResult, err.Error())
-			recordShutdownOutcome(outcome)
-			jmlog.Warn("shutdown incomplete: selected owner retains FUSE or Link", "error", err,
-				"stop_result", result.StopResult, "reason", outcome.Reason)
-			return 0
-		}
-		if err := owner.retire(); err != nil {
-			recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonFUSERetained, Detail: err.Error()})
-			jmlog.Warn("shutdown incomplete: selected owner terminal settlement pending", "error", err)
-			return 0
-		}
+	// flight.
+	if !engine.end() {
+		return 0
 	}
 	closeServerResourcesSerialized()
 	globalMu.Lock()

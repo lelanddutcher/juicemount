@@ -11,6 +11,12 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
+func endIfAway() {
+	if e := (&engineEnd{}); e.away() {
+		e.endNow("test")
+	}
+}
+
 func directHelperGone() bool {
 	globalMu.Lock()
 	defer globalMu.Unlock()
@@ -67,7 +73,7 @@ func TestQuitWithoutTheServerEndsTheHelperBeforeItsUploads(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("no upload began")
 			}
-			if got := quiesceServerThen(500*time.Millisecond, endDirectHelperIfAway); got != away {
+			if got := quiesceServerThen(500*time.Millisecond, func() { endIfAway() }); got != away {
 				t.Fatalf("the stop went through: %v", got)
 			}
 			if directHelperGone() != away {
@@ -87,7 +93,7 @@ func TestQuitAsksTwiceWhetherTheServerIsAway(t *testing.T) {
 	t.Cleanup(func() { serverAway = old })
 	asked := 0
 	serverAway = func() bool { asked++; return asked == 1 }
-	if endDirectHelperIfAway(); directHelperGone() {
+	if endIfAway(); directHelperGone() {
 		t.Fatal("ended after one look")
 	}
 	serverAway = old

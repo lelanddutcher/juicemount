@@ -225,7 +225,7 @@ func startEngineShadowWithLevelLocked(cfg ServerConfig, level enginehost.Level, 
 // directHelperConfig is the launch config of the helper of the installed app.
 func directHelperConfig(volume func() health.FUSEConfig, socketBase, fuseLog string) enginehost.Config {
 	conf := serve.DirectHelperConfig(volume, socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed)
-	conf.Away = serverAway
+	conf.Away = func() bool { return engineEndNow.Load() || serverAway() }
 	return conf
 }
 
@@ -319,21 +319,6 @@ var serverAway = func() bool {
 	mon := globalMonitor
 	globalMu.Unlock()
 	return mon != nil && mon.ServerAway(serverAwayLook)
-}
-
-// endDirectHelperIfAway ends the direct helper before the uploads are joined. An
-// upload that is under way waits for the helper, the helper waits for a server
-// that does not answer, and the Quit would wait for both and be refused. The
-// saves stay in the spool. The drainer must have stopped taking new work, or it
-// would go on with a helper that is gone. Online nothing happens here.
-func endDirectHelperIfAway() {
-	globalMu.Lock()
-	direct := globalDirectEngine != nil
-	globalMu.Unlock()
-	if direct && serverAway() && serverAway() {
-		jmlog.Info("quit: the server does not answer; ending the engine helper before its uploads", "component", "EngineHelper.Stop")
-		stopEngineShadow()
-	}
 }
 
 // stopEngineShadow stops the helpers (each bounded by the supervisor's 30 s
