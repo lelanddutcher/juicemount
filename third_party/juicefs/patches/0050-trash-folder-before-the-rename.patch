@@ -1,0 +1,45 @@
+--- a/pkg/meta/redis.go
++++ b/pkg/meta/redis.go
+@@ -1838,7 +1838,10 @@
+ 	// comes from one round trip (redis_jm_ahead.go). pre is nil without one,
+ 	// and from the first answer on that is not the guessed inode.
+ 	guess, guessed := m.jmTakeRenameGuess(parentSrc, nameSrc, parentDst, nameDst)
+-	err := m.txn(ctx, func(tx *redis.Tx) error {
++	// JuiceMount (patch 0050): the trash folder of this hour is never made
++	// inside the transaction (jm_trash_hour.go).
++	hourTrash, haveTrash := m.jmHourTrash(parentDst)
++	rename := func(tx *redis.Tx) error {
+ 		opened = false
+ 		dino, dtyp = 0, 0
+ 		tattr = Attr{}
+@@ -1961,9 +1964,10 @@
+ 				keys = append(keys, m.entryKey(dino))
+ 			}
+ 			if !exchange {
+-				if st := m.checkTrash(parentDst, &trash); st != 0 {
+-					return st
+-				}
++				if !haveTrash {
++					return errJMTrashFirst
++				}
++				trash = hourTrash
+ 			}
+ 		}
+ 		// preDst: the guess named this destination, so its keys are WATCHed
+@@ -2230,7 +2234,15 @@
+ 			return nil
+ 		})
+ 		return err
+-	}, keys...)
++	}
++	err := m.txn(ctx, rename, keys...)
++	if err == errJMTrashFirst {
++		if st := m.checkTrash(parentDst, &hourTrash); st != 0 {
++			return st
++		}
++		haveTrash = true
++		err = m.txn(ctx, rename, keys...)
++	}
+ 	if err == nil && !exchange && trash == 0 {
+ 		if dino > 0 && dtyp == TypeFile && tattr.Nlink == 0 {
+ 			m.fileDeleted(opened, false, dino, tattr.Length)
