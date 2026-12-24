@@ -147,7 +147,7 @@ func newSimMac(t *testing.T) *simMac {
 	oldBuild, oldSession, oldObserve := version.Commit, loginSession, observeOwnedNFS
 	oldCreator, oldController, oldOrphan := newNFSMountCreator, newNFSController, retireOrphanNFS
 	oldEngine, oldRecovery, oldSocket := startServingEngine, startRecoveryEngine, shutdownOwnerSocketPath
-	oldInspect, oldAbandoned, oldRelease := inspectRecoveryOwner, selectedOwnerAbandoned, releaseMountFolder
+	oldInspect, oldAbandoned := inspectRecoveryOwner, selectedOwnerAbandoned
 	oldCommand, oldWait := noMountCommand, waitForRecovery
 	clearSettleReason()
 	t.Cleanup(func() {
@@ -156,18 +156,11 @@ func newSimMac(t *testing.T) *simMac {
 		version.Commit, loginSession, observeOwnedNFS = oldBuild, oldSession, oldObserve
 		newNFSMountCreator, newNFSController, retireOrphanNFS = oldCreator, oldController, oldOrphan
 		startServingEngine, startRecoveryEngine, shutdownOwnerSocketPath = oldEngine, oldRecovery, oldSocket
-		inspectRecoveryOwner, selectedOwnerAbandoned, releaseMountFolder = oldInspect, oldAbandoned, oldRelease
+		inspectRecoveryOwner, selectedOwnerAbandoned = oldInspect, oldAbandoned
 		noMountCommand, waitForRecovery = oldCommand, oldWait
 		servingRecoveryDone.Store(nil)
 		m.newProcess()
 	})
-	releaseMountFolder = func(path string) error {
-		if path != m.cfg.MountPoint || len(m.mounts) != 0 {
-			t.Errorf("released %s with %d mounts", path, len(m.mounts))
-		}
-		m.marked = false
-		return nil
-	}
 	setRecoveryStatus("not-observed")
 	m.newProcess()
 	loginSession = func() string { return fmt.Sprintf("boot-%d/%d", m.boot, m.login) }
@@ -480,14 +473,13 @@ type lifecycleEvent struct {
 	name  string
 	apply func(*simMac)
 	comes bool // the volume must come back at the next launch
-	asks  bool // only after the user's Stop and a restart: the folder is gone
 }
 
 var lifecycleEvents = []lifecycleEvent{
-	{"quit", func(m *simMac) { m.quit() }, true, false},
-	{"logout", func(m *simMac) { m.quit(); m.dropEngine(); m.login++; m.serviceStart() }, true, false},
-	{"restart", func(m *simMac) { m.quit(); m.reboot(); m.serviceStart() }, true, false},
-	{"crash", func(m *simMac) { m.dropEngine(); m.serviceStart() }, true, false},
+	{"quit", func(m *simMac) { m.quit() }, true},
+	{"logout", func(m *simMac) { m.quit(); m.dropEngine(); m.login++; m.serviceStart() }, true},
+	{"restart", func(m *simMac) { m.quit(); m.reboot(); m.serviceStart() }, true},
+	{"crash", func(m *simMac) { m.dropEngine(); m.serviceStart() }, true},
 	// The helper never answers the new service. The old mount goes away after
 	// some tries, or before the user's next step.
 	{"crash without the helper", func(m *simMac) {
@@ -499,7 +491,7 @@ var lifecycleEvents = []lifecycleEvent{
 			}
 		}
 		m.serviceStart()
-	}, true, false},
+	}, true},
 	{"crash without the helper, mount gone late", func(m *simMac) {
 		m.dropEngine()
 		m.helperRefuses = true
@@ -508,43 +500,43 @@ var lifecycleEvents = []lifecycleEvent{
 			m.t.Fatal("started over a mount that is still there")
 		}
 		m.unmount()
-	}, true, false},
+	}, true},
 	{"crash with the owner, mount gone late", func(m *simMac) {
 		m.dropEngine()
 		m.killOwner()
 		m.helperRefuses = true
 		m.serviceStart()
 		m.unmount()
-	}, true, false},
+	}, true},
 	{"crash between mount and record, mount gone late", func(m *simMac) {
 		m.pendingAdmission()
 		m.dropEngine()
 		m.helperRefuses = true
 		m.serviceStart()
 		m.unmount()
-	}, true, false},
+	}, true},
 	{"crash between mount and record", func(m *simMac) {
 		m.pendingAdmission()
 		m.dropEngine()
 		m.helperRefuses = true
 		m.afterTry = func() { m.unmount() }
 		m.serviceStart()
-	}, true, false},
+	}, true},
 	{"power loss while mounting", func(m *simMac) {
 		m.pendingAdmission()
 		m.reboot()
 		m.serviceStart()
-	}, true, false},
-	{"power loss", func(m *simMac) { m.reboot(); m.serviceStart() }, true, false},
-	{"power loss, service not back yet", func(m *simMac) { m.reboot() }, true, false},
-	{"update", func(m *simMac) { m.quit(); m.dropEngine(); version.Commit += "-next"; m.serviceStart() }, true, false},
+	}, true},
+	{"power loss", func(m *simMac) { m.reboot(); m.serviceStart() }, true},
+	{"power loss, service not back yet", func(m *simMac) { m.reboot() }, true},
+	{"update", func(m *simMac) { m.quit(); m.dropEngine(); version.Commit += "-next"; m.serviceStart() }, true},
 	// The previous version's service ends while its volume is on. Its owner lives.
 	{"update, old service killed", func(m *simMac) {
 		m.dropEngine()
 		version.Commit += "-next"
 		m.serviceStart()
 		m.backAtLogin()
-	}, true, false},
+	}, true},
 	{"update, old service killed after the helper took its mount", func(m *simMac) {
 		m.unmount()
 		m.dropEngine()
@@ -552,7 +544,7 @@ var lifecycleEvents = []lifecycleEvent{
 		version.Commit += "-next"
 		m.serviceStart()
 		m.backAtLogin()
-	}, true, false},
+	}, true},
 	{"update, old service killed, mount gone late", func(m *simMac) {
 		m.dropEngine()
 		m.helperRefuses = true
@@ -571,23 +563,23 @@ var lifecycleEvents = []lifecycleEvent{
 		version.Commit += "-next"
 		m.serviceStart()
 		m.backAtLogin()
-	}, true, false},
+	}, true},
 	{"update, old service and owner killed", func(m *simMac) {
 		m.dropEngine()
 		m.killOwner()
 		version.Commit += "-next"
 		m.serviceStart()
 		m.backAtLogin()
-	}, true, false},
-	{"update after a restart", func(m *simMac) { m.quit(); m.reboot(); version.Commit += "-next"; m.serviceStart() }, true, false},
-	{"power loss, then update", func(m *simMac) { m.reboot(); version.Commit += "-next"; m.serviceStart() }, true, false},
-	{"eject", func(m *simMac) { m.eject() }, true, false},
+	}, true},
+	{"update after a restart", func(m *simMac) { m.quit(); m.reboot(); version.Commit += "-next"; m.serviceStart() }, true},
+	{"power loss, then update", func(m *simMac) { m.reboot(); version.Commit += "-next"; m.serviceStart() }, true},
+	{"eject", func(m *simMac) { m.eject() }, true},
 	{"eject, crash", func(m *simMac) {
 		m.eject()
 		m.dropEngine()
 		m.serviceStart()
 		m.awayAfterEject()
-	}, true, false},
+	}, true},
 	{"eject, crash with the owner, twice", func(m *simMac) {
 		m.eject()
 		for range 2 {
@@ -596,7 +588,7 @@ var lifecycleEvents = []lifecycleEvent{
 			m.serviceStart()
 			m.awayAfterEject()
 		}
-	}, true, false},
+	}, true},
 	{"eject, logout", func(m *simMac) {
 		m.eject()
 		m.quit()
@@ -604,44 +596,44 @@ var lifecycleEvents = []lifecycleEvent{
 		m.login++
 		m.serviceStart()
 		m.backAtLogin()
-	}, true, false},
-	{"eject, power loss", func(m *simMac) { m.eject(); m.reboot(); m.serviceStart(); m.backAtLogin() }, true, false},
-	{"eject, Mount Now, crash", func(m *simMac) { m.eject(); m.start(); m.dropEngine(); m.serviceStart(); m.backAtLogin() }, true, false},
-	{"mount not written down yet", func(m *simMac) { m.pendingAdmission() }, true, false},
-	{"refused stop", func(m *simMac) { m.refused("shutdown-forced") }, true, false},
-	{"refused stop, crash", func(m *simMac) { m.refused("shutdown-forced"); m.crash() }, true, false},
+	}, true},
+	{"eject, power loss", func(m *simMac) { m.eject(); m.reboot(); m.serviceStart(); m.backAtLogin() }, true},
+	{"eject, Mount Now, crash", func(m *simMac) { m.eject(); m.start(); m.dropEngine(); m.serviceStart(); m.backAtLogin() }, true},
+	{"mount not written down yet", func(m *simMac) { m.pendingAdmission() }, true},
+	{"refused stop", func(m *simMac) { m.refused("shutdown-forced") }, true},
+	{"refused stop, crash", func(m *simMac) { m.refused("shutdown-forced"); m.crash() }, true},
 	{"refused stop twice, crash with the owner", func(m *simMac) {
 		m.refused("shutdown-forced")
 		m.refused("shutdown-forced")
 		m.killOwner()
 		m.crash()
-	}, true, false},
-	{"refused quit, crash", func(m *simMac) { m.refused("quit", 1); m.crash() }, true, false},
-	{"refused stop of the mount, power loss", func(m *simMac) { m.refused("stop-mount"); m.reboot(); m.serviceStart(); m.backAtLogin() }, true, false},
-	{"refused stop, macOS drops the volume, Mount Now", func(m *simMac) { m.refused("shutdown-forced"); m.unmount(); m.start(); m.backAtLogin() }, true, false},
+	}, true},
+	{"refused quit, crash", func(m *simMac) { m.refused("quit", 1); m.crash() }, true},
+	{"refused stop of the mount, power loss", func(m *simMac) { m.refused("stop-mount"); m.reboot(); m.serviceStart(); m.backAtLogin() }, true},
+	{"refused stop, macOS drops the volume, Mount Now", func(m *simMac) { m.refused("shutdown-forced"); m.unmount(); m.start(); m.backAtLogin() }, true},
 	{"refused stop, update", func(m *simMac) {
 		m.refused("shutdown-forced")
 		m.quit()
 		m.dropEngine()
 		version.Commit += "-next"
 		m.serviceStart()
-	}, true, false},
-	{"refused stop, stop", func(m *simMac) { m.refused("shutdown-forced"); m.stop() }, false, false},
-	{"refused quit, stop, quit", func(m *simMac) { m.refused("quit", 1); m.stop(); m.quit() }, false, false},
+	}, true},
+	{"refused stop, stop", func(m *simMac) { m.refused("shutdown-forced"); m.stop() }, false},
+	{"refused quit, stop, quit", func(m *simMac) { m.refused("quit", 1); m.stop(); m.quit() }, false},
 	// The person asked for a stop, and the service died before macOS answered,
 	// or between the answer and the records. The volume stays stopped, and Start
 	// brings it back.
-	{"crash during a stop", func(m *simMac) { m.crashDuring("shutdown-forced") }, false, false},
-	{"crash during a stop of the mount", func(m *simMac) { m.crashDuring("stop-mount") }, false, false},
-	{"crash during a quit", func(m *simMac) { m.crashDuring("quit", 1) }, true, false},
-	{"user stop", func(m *simMac) { m.stop() }, false, false},
+	{"crash during a stop", func(m *simMac) { m.crashDuring("shutdown-forced") }, false},
+	{"crash during a stop of the mount", func(m *simMac) { m.crashDuring("stop-mount") }, false},
+	{"crash during a quit", func(m *simMac) { m.crashDuring("quit", 1) }, true},
+	{"user stop", func(m *simMac) { m.stop() }, false},
 	{"user stop, quit, restart, update", func(m *simMac) {
 		m.stop()
 		m.quit()
 		m.reboot()
 		version.Commit += "-next"
 		m.serviceStart()
-	}, false, true},
+	}, false},
 	{"prompt cancelled", func(m *simMac) {
 		m.stop()
 		m.declinePrompt = true
@@ -650,29 +642,19 @@ var lifecycleEvents = []lifecycleEvent{
 		if m.mounted() {
 			m.t.Fatal("a cancelled prompt mounted the volume")
 		}
-	}, true, false},
+	}, true},
 }
 
 func (m *simMac) quit() {
 	m.t.Helper()
-	was, _ := readServingDesired()
-	stopped := was.Desired == "stopped" && was.Owner == (volumeOwnerIntent{}) && !automaticStartEligible()
-	marked := m.marked
 	if r := m.call("quit", 0); r.Int != 1 {
 		m.t.Fatalf("Quit refused: %+v %+v", r, lastShutdownOutcome())
-	}
-	if m.marked != (marked && !stopped) {
-		m.t.Fatalf("Quit after a Stop=%v: the folder is closed=%v, was %v", stopped, m.marked, marked)
 	}
 }
 func (m *simMac) stop() {
 	m.t.Helper()
-	marked := m.marked
 	if r := m.call("shutdown-forced"); r.Int != 1 {
 		m.t.Fatalf("Stop refused: %+v %+v", r, lastShutdownOutcome())
-	}
-	if marked && !m.marked {
-		m.t.Fatal("Stop opened the folder; a copy that still runs would go on to the Mac's own disk")
 	}
 }
 
@@ -805,8 +787,15 @@ func TestLifecycleEveryEventAndAction(t *testing.T) {
 						t.Fatalf("launch after Quit: mounted=%v want %v", m.mounted(), event.comes)
 					}
 				}
-				// The folder stays with its marker while the volume is away.
-				if m.prompts > 0 && !event.asks {
+				// The folder stays with its marker while the volume is away, also
+				// after a Stop, a Quit and a restart of the Mac.
+				m.stop()
+				m.quit()
+				m.reboot()
+				if got := m.start(); !m.mounted() {
+					t.Fatalf("dead end: Start after Stop, Quit and a restart gave %s", got)
+				}
+				if m.prompts > 0 {
 					t.Fatalf("%d password prompts", m.prompts)
 				}
 				if len(m.mounts) > 1 {

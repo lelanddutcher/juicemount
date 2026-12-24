@@ -9,6 +9,9 @@ JuiceMount puts one hidden, empty file into the folder, `.juicemount-mount-point
 `0500`). So the folder stays, and the volume comes back after a quit, a crash, an update or a restart without a password. While
 the volume is away, a program that writes to `/Volumes/<name>` gets "permission denied". It does not fill the Mac's own disk.
 
+The folder also stays closed after **Stop everything** and after you quit. A copy that still runs then gets the error at once, and
+the next **Start** needs no password, also after a restart of the Mac.
+
 ## Files that were put there while the volume was away
 
 Finder can still copy into the folder after it asks for an administrator password. Such files are only on this Mac. The next
@@ -69,15 +72,18 @@ sudo rmdir /Volumes/<name>
 ## Going back to JuiceMount 0.5.2 or older
 
 1. Click **Stop everything**. That closes the records of the volume, which the older version reads.
-2. Quit JuiceMount. That takes the hidden file out and opens the folder. Then replace the app.
+2. Quit JuiceMount and replace the app.
 3. Restart the Mac. The older version refuses the background service of the newer one while it runs.
-4. Open the older version. Files that wait for upload are still there.
-
-Older versions refuse a folder with a file in it, and the records of a volume that was not stopped. If the older version is already
-installed, install the newer one again and begin at step 1. When only the folder is refused, run these two commands while the
-volume is not mounted:
+4. Open Terminal and run this one line, with the name of your volume at its end in place of `<name>`. It takes the hidden file out
+   and opens the folder, which the older version needs. It changes nothing while a volume is mounted there, or when the folder holds
+   other files. Run it after the restart: macOS can remove an open, empty folder at a restart, and the older version then asks
+   for a password.
 
 ```sh
-chmod 700 /Volumes/<name>
-rm /Volumes/<name>/.juicemount-mount-point
+sh -c 'd="/Volumes/$1" m=.juicemount-mount-point; if mount | grep -qiF " on $d ("; then echo "Nothing changed: a volume is mounted at $d."; exit 1; elif [ -L "$d" ] || [ ! -O "$d" ] || [ "$(ls -A "$d")" != "$m" ] || [ -s "$d/$m" ]; then echo "Nothing changed: $d is not there, is not yours, or holds other files."; exit 1; fi; chmod 700 "$d" && rm -f "${d:?}/${m:?}" && echo "Open: $d"' sh "<name>"
 ```
+
+5. Open the older version. Files that wait for upload are still there.
+
+Older versions refuse a folder with a file in it, and the records of a volume that was not stopped. If the older version is already
+installed and still refuses after step 4, install the newer one again and begin at step 1.

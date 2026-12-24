@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 
@@ -137,40 +136,6 @@ func keptFilesSeen(folder string) error {
 		return nil
 	}
 	return writeKeptFolders(slices.DeleteFunc(folders, is))
-}
-
-// releaseMountFolder is nfscustody.ReleaseFolder (a test seam).
-var releaseMountFolder = nfscustody.ReleaseFolder
-
-// releaseFolderAfterStoppedQuit opens the mount folder when the person quits the
-// app after their own Stop. An older JuiceMount, which somebody may install next,
-// refuses a closed folder with the marker, and Quit is a step of the way back to
-// it (docs/mount-folder.md).
-//
-// Not at the Stop itself: a copy that still runs then would go on into the open
-// folder, onto the Mac's own disk. In the closed one it gets an error at once. A
-// Quit without a Stop, and an update, leave the folder closed: the volume comes
-// back there. A mount of anybody else at the path keeps us away.
-func releaseFolderAfterStoppedQuit() {
-	r, err := readServingDesired()
-	if err != nil || r.Desired != "stopped" || !filepath.IsAbs(r.Config.MountPoint) {
-		return
-	}
-	if r.Owner != (volumeOwnerIntent{}) {
-		return // "Stop mount" keeps its records open, and an older version refuses those
-	}
-	scope, _, err := selectedOwnerControlScope()
-	if err != nil || servingComesBack(r, readStopNote(scope, r.Revision).Reason) {
-		return
-	}
-	path := r.Config.MountPoint
-	if err := nothingMountedAt(path); err != nil {
-		jmlog.Warn("mount folder not released", "mount_point", path, "error", err.Error())
-		return
-	}
-	if err := releaseMountFolder(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		jmlog.Info("mount folder stays closed", "mount_point", path, "reason", err.Error())
-	}
 }
 
 //export NFSServerMountStatus

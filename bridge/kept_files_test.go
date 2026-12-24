@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/lelanddutcher/juicemount/internal/appisolation"
-	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
 	"github.com/lelanddutcher/juicemount/internal/version"
 )
@@ -83,44 +82,4 @@ func TestKeptFilesAreToldOnce(t *testing.T) {
 			}
 		})
 	}
-}
-
-// The folder opens when the person quits after "Stop everything", and at no other
-// moment: a copy that still runs must not go on to the Mac's own disk.
-func TestTheFolderOpensOnlyAtAQuitAfterAStop(t *testing.T) {
-	m := newSimMac(t)
-	released := 0
-	releaseMountFolder = func(string) error { released++; return nil }
-	step := func(name string, want int, do func()) {
-		t.Helper()
-		released = 0
-		do()
-		if released != want {
-			t.Fatalf("%s: opened %d times, want %d", name, released, want)
-		}
-	}
-	call := func(method string, ints ...int) func() {
-		return func() {
-			t.Helper()
-			if r := m.call(method, ints...); r.Int != 1 {
-				t.Fatalf("%s: %+v %+v", method, r, lastShutdownOutcome())
-			}
-		}
-	}
-	m.launch()
-	step("while the volume is on", 0, releaseFolderAfterStoppedQuit)
-	step("Quit", 0, call("quit", 0))
-	m.launch()
-	step("Stop everything", 0, call("shutdown-forced"))
-	step("an update after the Stop", 0, func() { shutdownServerFor(stopByQuit, true) })
-	mine := m.mounts
-	m.mounts = append(m.mounts, mounttable.MountEntry{Path: m.cfg.MountPoint, Source: "other", Type: "smbfs", FSID: [2]int32{7, 7}})
-	step("below another mount", 0, releaseFolderAfterStoppedQuit)
-	m.mounts = mine
-	step("Quit after the Stop", 1, call("quit", 0))
-	m.start()
-	step("Quit after a new Start", 0, call("quit", 0))
-	m.launch()
-	step("Stop mount", 0, call("stop-mount"))
-	step("Quit after Stop mount", 0, call("quit", 0))
 }

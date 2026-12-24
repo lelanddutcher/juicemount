@@ -35,9 +35,11 @@
 - **The menu says when the volume does not answer.** It showed "Healthy" before.
   The health details have a line "Volume". The menu also keeps up while a
   message of JuiceMount is open.
-- After "Stop everything" the volume's folder stays closed until you quit
-  JuiceMount. Before, a copy that was still running could go on into the folder
-  on the Mac's own disk.
+- After "Stop everything" the volume's folder stays closed, also when you quit.
+  Before, a copy that was still running could go on into the folder on the Mac's
+  own disk, and after a restart of the Mac the next Start could ask for an
+  administrator password. To go back to 0.5.2 you now run one line in Terminal;
+  see "Going back" below.
 - When an environment variable stops the start, the message names it and the
   command that removes it. `JM_NFS_DEADTIMEOUT`, which
   `docs/mount-folder.md` describes, no longer stops the start of the app.
@@ -154,12 +156,17 @@
 - `scripts/uninstall.sh` leaves the mount folder as it was when it cannot remove it
   without a password, so a second run finds it.
 - **Going back to 0.5.2 or older:** click "Stop everything", quit, replace the
-  app, restart the Mac, then open the older app. Before, 0.5.2 never started
-  again after that restart. Saves that wait for upload stay. Without "Stop
-  everything" the older app still refuses to start: open the newer app again and
-  click it there. It also refuses the folder then; `docs/mount-folder.md` has the
-  two commands that help: `chmod 700 /Volumes/<name>` and
-  `rm /Volumes/<name>/.juicemount-mount-point`.
+  app, restart the Mac, run the line below in Terminal, then open the older app.
+  Before, 0.5.2 never started again after that restart. Saves that wait for
+  upload stay. Without "Stop everything" the older app still refuses to start:
+  open the newer app again and click it there. The line opens the volume's
+  folder, which 0.5.2 refuses with JuiceMount's hidden file in it. Put the name of
+  your volume at its end. It changes nothing while a volume is mounted there or
+  when the folder holds other files. `docs/mount-folder.md` has all steps.
+
+  ```sh
+  sh -c 'd="/Volumes/$1" m=.juicemount-mount-point; if mount | grep -qiF " on $d ("; then echo "Nothing changed: a volume is mounted at $d."; exit 1; elif [ -L "$d" ] || [ ! -O "$d" ] || [ "$(ls -A "$d")" != "$m" ] || [ -s "$d/$m" ]; then echo "Nothing changed: $d is not there, is not yours, or holds other files."; exit 1; fi; chmod 700 "$d" && rm -f "${d:?}/${m:?}" && echo "Open: $d"' sh "<name>"
+  ```
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders
