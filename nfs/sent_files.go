@@ -54,7 +54,10 @@ func (s *SpoolStore) noteSent(name string, save localSave, moved bool) error {
 	}
 	dir := filepath.Join(s.root, sentCopiesDir)
 	copied := filepath.Join(dir, fmt.Sprintf("%d-%d", save.base.Ino, time.Now().UnixNano()))
-	if err := os.MkdirAll(dir, 0o700); err == nil && os.Link(save.file, copied) == nil {
+	// Only an upload in place writes into the file with this number, and leaves the
+	// beginning of its bytes there. A save by rename never does: a file that it is to
+	// replace and that begins like it (an empty one too) is a teammate's.
+	if save.base.Kind == metadata.SpoolBaseClaimed && os.MkdirAll(dir, 0o700) == nil && os.Link(save.file, copied) == nil {
 		f.Copy = copied // without it only a whole file is known by its checksum
 	}
 	former, err := s.meta.NoteSentFile(f)
@@ -238,6 +241,14 @@ func (d *Drainer) settleSentFile(rt drainRoute, f *metadata.SentFile, row *metad
 		jmlog.Warn("drain: a file of an earlier upload has other bytes now; it stays under its former name", "path", f.Name, "why", why)
 		return d.spool.forgetSent(f)
 	}
+	// A save that was set aside is on this Mac only. Without this file the server
+	// would have no version at all.
+	if aside, err := d.spool.Meta().FailedSaveOfFile(f.Claim.Ino); err != nil {
+		return err
+	} else if aside != "" {
+		jmlog.Warn("drain: a file of an earlier upload stays under its former name, because its save is not on the server", "path", f.Name, "save", aside)
+		return d.spool.forgetSent(f)
+	}
 	if err := d.nsUnlink(rt, f.Name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -355,6 +366,7 @@ func (w supersededWriter) Sync() error {
 type fileWriters struct {
 	mu    sync.Mutex
 	inode map[int64]uint64 // by spool row
+	told  map[int64]bool   // the rows that wait, once each in the log
 }
 
 func (w *fileWriters) begin(row int64, inode uint64) {
@@ -364,6 +376,7 @@ func (w *fileWriters) begin(row int64, inode uint64) {
 		w.inode = make(map[int64]uint64)
 	}
 	w.inode[row] = inode
+	delete(w.told, row)
 }
 
 func (w *fileWriters) end(row int64) {
@@ -388,8 +401,25 @@ func (w *fileWriters) another(row int64, inode uint64) bool {
 // one still writes into its file.
 const otherWriterPause = time.Second
 
+// firstWait reports, once for each row, that it begins to wait.
+func (w *fileWriters) firstWait(row int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.told[row] {
+		return false
+	}
+	if w.told == nil {
+		w.told = make(map[int64]bool)
+	}
+	w.told[row] = true
+	return true
+}
+
 // waitForOtherWriter puts the row back. It costs the save none of its tries.
 func (d *Drainer) waitForOtherWriter(row *metadata.SpoolRow) {
+	if d.writers.firstWait(row.ID) {
+		jmlog.Info("drain: this upload waits until an older one of this Mac has stopped to write into the same file", "path", row.NFSPath)
+	}
 	if err := d.spool.Meta().DeferReady(row.ID, time.Now().Add(otherWriterPause)); err != nil {
 		jmlog.Warn("drain: put back an upload whose file is still written", "path", row.NFSPath, "error", err.Error())
 	}
