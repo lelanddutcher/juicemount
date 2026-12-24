@@ -422,3 +422,22 @@ func TestUnreadVersionThatIsRenamedOffline(t *testing.T) {
 		t.Errorf("the save is not beside it: %q", names)
 	}
 }
+
+// What the server is still to be told is on disk before the program gets its answer.
+func TestNamesThatWaitAreOnDisk(t *testing.T) {
+	n, flush := 0, testFlushLog
+	t.Cleanup(func() { testFlushLog = flush })
+	testFlushLog = func(s *metadata.Store) error { n++; return flush(s) }
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.offline()
+	for _, step := range []moveStep{stepMove("x", "y"), stepMove("y", "z"), stepRemove("z")} {
+		n = 0
+		a.steps(step)
+		if n == 0 {
+			t.Errorf("%s: answered without a flush", step.what)
+		}
+	}
+	a.online()
+	a.treeIs(map[string][]byte{})
+}

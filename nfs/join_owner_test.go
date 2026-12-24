@@ -142,6 +142,7 @@ func TestFolderIsClosedAfterTheNamesInIt(t *testing.T) {
 		"a file gets another name": {stepMove("d/x", "d/y")},
 		"a file goes out":          {stepMove("d/x", "e/y")},
 		"a file comes in":          {stepMove("e/x", "d/y")},
+		"only the name waits":      {stepMove("d/x", "d/y"), stepRemove("d/z")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := startOfflineApp(t)
@@ -157,6 +158,11 @@ func TestFolderIsClosedAfterTheNamesInIt(t *testing.T) {
 			}
 			a.offline()
 			a.steps(steps...)
+			// The drainer asks this before it closes the folder. A rename that has to try
+			// again must still find it open.
+			if waits, err := a.spool.meta.UploadWaitsBelow("d"); err != nil || !waits {
+				t.Errorf("nothing waits below d: %v, %v", waits, err)
+			}
 			a.uploads(true)
 			a.online()
 			a.closesTo("d")
@@ -171,6 +177,10 @@ func TestFolderIsClosedAfterTheNamesInIt(t *testing.T) {
 			case "a file comes in":
 				delete(want, "e/x")
 				want["d/y"] = moveBackup
+			case "only the name waits":
+				delete(want, "d/x")
+				delete(want, "d/z")
+				want["d/y"] = moveOld
 			}
 			a.treeIs(want)
 		})

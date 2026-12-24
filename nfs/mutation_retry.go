@@ -196,11 +196,12 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 // a late REMOVE must not answer an RMDIR of the same name (or the reverse).
 func (jfs *juiceFS) removeOnce(proc, filename string, op *namespaceOperation) error {
 	return jfs.replayOrRun(op, jfs.mutationKey(proc, filename, ""), nil, func() error {
-		waits := jfs.waitsHere(filename)
+		name, spool := cleanNamespaceName(filename), jfs.handler.spool.Load()
+		waits := jfs.waitsHere(filename) || spool.waitsForServer(name)
 		if err := jfs.remove(filename, proc == "rmdir", op); err != nil {
 			return err
 		}
-		jfs.flushNames(waits || jfs.handler.spool.Load().waitsForServer(cleanNamespaceName(filename)), filename)
+		jfs.flushNames(waits || spool.waitsForServer(name), filename)
 		jfs.handler.clearExclusiveCreate(filename)
 		return nil
 	})
