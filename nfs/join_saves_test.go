@@ -680,16 +680,19 @@ func TestQuitInTheMiddleOfASaveInPlace(t *testing.T) {
 	for what, tc := range map[string]struct {
 		clean, commit, dated bool
 		reason               string
+		untold               bool // the service stops without a word about its volume
 	}{
-		"bytes":             {false, false, false, savedNotFinished},
-		"a COMMIT":          {false, true, false, savedMaybeHalf},
-		"a COMMIT and date": {false, true, true, ""},
+		"bytes":             {false, false, false, savedNotFinished, false},
+		"a COMMIT":          {false, true, false, savedMaybeHalf, false},
+		"a COMMIT and date": {false, true, true, "", false},
+		"bytes, untold":     {false, false, false, savedNotFinished, true},
+		"a COMMIT, untold":  {false, true, false, savedMaybeHalf, true},
 		// The volume went away without force, so the program had closed the file.
-		"closed": {true, true, false, ""},
+		"closed": {true, true, false, "", false},
 	} {
 		t.Run(what, func(t *testing.T) {
 			a := startStoppableApp(t, false)
-			a.cfg.ExportMounted, a.forced = nil, !tc.clean
+			a.cfg.ExportMounted, a.forced, a.untold = nil, !tc.clean, tc.untold
 			old, part := patternedPayload(3<<20, 2), patternedPayload(1<<20, 3)
 			a.onServer("/x", old)
 			fh := a.emptied("x")
@@ -729,6 +732,62 @@ func TestQuitInTheMiddleOfASaveInPlace(t *testing.T) {
 	a.write(a.created("new"), 0, body, stOK)
 	a.restart()
 	a.ends(map[string][]byte{"new": body})
+}
+
+// After a forced eject the app can live on: it asks about the uploads that wait. The part
+// of a save in place must not go up then, when it was quiet for the usual time.
+func TestForcedEjectWhileTheAppLivesOn(t *testing.T) {
+	old, part := patternedPayload(3<<20, 2), patternedPayload(1<<20, 3)
+	for what, tc := range map[string]struct {
+		more   func(a *offlineApp, fh []byte)
+		reason string
+	}{
+		"bytes": {func(*offlineApp, []byte) {}, savedNotFinished},
+		"a COMMIT": {func(a *offlineApp, fh []byte) {
+			if st := a.c.commit(fh); st != stOK {
+				a.t.Fatal(st)
+			}
+		}, savedMaybeHalf},
+		"no room": {func(a *offlineApp, fh []byte) {
+			a.full(func() { a.write(fh, 1<<20, part, stNoSpace) })
+		}, savedNoRoom},
+	} {
+		t.Run(what, func(t *testing.T) {
+			a := startStoppableApp(t, false)
+			a.onServer("/x", old)
+			fh := a.emptied("x")
+			a.write(fh, 0, part, stOK)
+			tc.more(a, fh)
+			a.srv.Handler().VolumeLeft(false)
+			if _, ok := a.spool.LookupActive("x"); ok {
+				t.Error("the save is still open")
+			}
+			a.kept("x", tc.reason, len(part), old)
+			if used := a.spool.used.Load(); used != 0 {
+				t.Errorf("%d bytes still count as waiting", used)
+			}
+			a.stopAndStart(theStop{})
+			a.kept("x", tc.reason, len(part), old)
+		})
+	}
+	// A save that ended, one into a new file, and any save after an eject without force.
+	a := startStoppableApp(t, false)
+	a.onServer("/dated", old)
+	a.onServer("/closed", old)
+	a.write(a.created("new"), 0, part, stOK)
+	fh := a.emptied("dated")
+	a.write(fh, 0, part, stOK)
+	if st := a.c.commit(fh); st != stOK {
+		t.Fatal(st)
+	}
+	save, _ := a.spool.LookupActive("dated")
+	if done, err := save.setDate(time.Unix(1700000000, 0), true); !done || err != nil {
+		t.Fatal(done, err)
+	}
+	a.srv.Handler().VolumeLeft(false)
+	a.write(a.emptied("closed"), 0, part, stOK)
+	a.srv.Handler().VolumeLeft(true)
+	a.ends(map[string][]byte{"new": part, "dated": part, "closed": part})
 }
 
 // What else can happen to a save in place around a stop.

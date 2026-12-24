@@ -136,7 +136,6 @@ func stopOwnedNFSMount(path string) bool {
 	globalMu.Lock()
 	c := globalNFSController
 	globalMu.Unlock()
-	tellVolumeLeft(false)
 	if c == nil {
 		// No live controller (e.g. after a service restart): a same-boot
 		// Observed journal row is retired through the dead owner's helper
@@ -186,14 +185,14 @@ func stopOwnedNFSMount(path string) bool {
 	return true
 }
 
-// tellVolumeLeft tells the file service how its volume went away. The saves that are
-// still open when it stops are judged by that.
+// tellVolumeLeft tells the file service that its volume is gone, and how. The saves that
+// are still open are judged by that.
 var tellVolumeLeft = func(clean bool) {
 	globalMu.Lock()
 	server := globalServer
 	globalMu.Unlock()
 	if server != nil {
-		server.Handler().SetVolumeLeftCleanly(clean)
+		server.Handler().VolumeLeft(clean)
 	}
 }
 

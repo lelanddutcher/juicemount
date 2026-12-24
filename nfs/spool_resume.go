@@ -71,12 +71,63 @@ func endedBefore(rec *spoolRecord, name string, noted bool, note endedNote, inPl
 			path.Base(rec.Path) != path.Base(name)) // a rename, which the database had on disk
 }
 
-// SetVolumeLeftCleanly tells how the volume went away before the service stops: yes, when
-// an unmount without force did it, so no program had a file open.
-func (h *JuiceMountHandler) SetVolumeLeftCleanly(yes bool) {
-	if s := h.spool.Load(); s != nil {
-		s.leftCleanly.Store(yes)
+// VolumeLeft tells that the volume went away. clean: an unmount without force did it, so
+// no program had a file open. Otherwise a save into a whole file of the server can be cut
+// in its middle, and nobody can send the rest. It is set aside at once, unless it has a
+// sign of its end: the app can live on, and after the idle time the part would be uploaded.
+func (h *JuiceMountHandler) VolumeLeft(clean bool) {
+	s := h.spool.Load()
+	if s == nil {
+		return
 	}
+	s.leftCleanly.Store(clean)
+	if clean {
+		return
+	}
+	for _, e := range s.index.Snapshot() {
+		s.setAsideCut(e)
+	}
+}
+
+// setAsideCut sets save e aside while the service runs, if it can be a part of a file.
+func (s *SpoolStore) setAsideCut(e *SpoolEntry) {
+	name := e.NFSPath()
+	shard := s.pathShard(name)
+	shard.Lock()
+	defer shard.Unlock()
+	if now, ok := s.index.Lookup(name); !ok || now != e || s.hasPendingBoundContinuation(e.id) {
+		return
+	}
+	e.mu.Lock()
+	if e.closed || e.file == nil || e.endedForQuit() {
+		e.mu.Unlock()
+		return
+	}
+	reason := savedMaybeHalf
+	switch {
+	case e.lost.some.Load():
+		reason = savedNoRoom
+	case e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0:
+		reason = savedNotFinished
+	}
+	size := e.writtenEnd
+	err := e.file.Sync()
+	e.mu.Unlock()
+	if err == nil {
+		err = s.meta.SetAside(e.id, reason)
+	}
+	if err != nil {
+		jmlog.Error("a save that a forced eject cut is not set aside yet; the next start does it", "path", name, "error", err.Error())
+		return
+	}
+	s.blockHeld(name, e.id)
+	e.retired.Store(true)
+	s.index.DeleteIfMatches(name, e)
+	e.cancelClose()
+	s.releaseCapacity(size)
+	s.namesToShow.add(name, e.id)
+	s.signalReady()
+	jmlog.Warn("the volume was ejected by force in the middle of a save; it is set aside", "path", name, "bytes", size)
 }
 
 // endedForQuit reports that a save that is still open while the app quits may be uploaded

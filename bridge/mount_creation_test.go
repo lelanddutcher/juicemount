@@ -157,8 +157,8 @@ func TestNFSCustodyStopRequiresSettlementAndFreshAbsence(t *testing.T) {
 			defer func() { tellVolumeLeft = tell }()
 			c.clean = true
 			got := stopOwnedNFSMount(c.path)
-			// Only a volume that is gone, by an unmount without force, left cleanly.
-			if len(told) == 0 || told[len(told)-1] != (mode == "absent") {
+			// Nothing is told before the volume is gone.
+			if (len(told) == 1 && told[0]) != (mode == "absent") || len(told) > 1 {
 				t.Fatalf("told the file service %v", told)
 			}
 			if got != (mode == "absent") {

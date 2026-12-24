@@ -108,7 +108,7 @@ type SpoolStore struct {
 	halfWritten sync.Map    // numbers of the server's files that do not open (half_written.go)
 	takeoutMu   sync.Mutex  // one TakeOutKept at a time
 	endedOver   endedOver   // saves in place that ended without their bytes (save_in_place.go)
-	leftCleanly atomic.Bool // see SetVolumeLeftCleanly
+	leftCleanly atomic.Bool // see VolumeLeft
 	// Qualified conflict saves own a read-only local view, outside HasPending.
 	conflictMu       sync.RWMutex
 	conflictHandler  *JuiceMountHandler // assigned before NFS serving
