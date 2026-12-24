@@ -36,7 +36,7 @@ import (
 //
 //   - The answers are asked after the program's request, for this request. They
 //     live 2 s, each serves eight questions, and juicefs forgets the ones about
-//     a folder or a file as soon as this Mac starts to change it.
+//     a name or a folder as soon as this Mac sends a change of it.
 //   - A number of the mirror is only a guess. Where the server has another file
 //     at a name, juicefs keeps no answer for it, and the kernel asks as before.
 //   - The rename itself reads everything again in its own transaction on the

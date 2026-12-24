@@ -7,10 +7,16 @@
 package meta
 
 import (
+	"context"
+	"fmt"
+	"reflect"
+	"sort"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 func aheadDir(t *testing.T, m *redisMeta, parent Ino, name string, ino Ino) Ino {
@@ -422,22 +428,41 @@ func TestJMAskAhead(t *testing.T) {
 		t.Fatal("a folder's attributes were given out after their life")
 	}
 
-	// A change of this client in another folder leaves the answers: only
-	// those about the keys that it WATCHes go (here the top folder's).
+	// A change of this client drops what it makes old, and nothing else. A
+	// new file in the top folder changes that folder's attributes; the other
+	// names in it stay.
 	ask()
 	aheadFile(t, m, RootInode, "elsewhere", 3306)
 	wc.n.Store(0)
+	if _, _, trips := lookup(RootInode, "d1"); trips != 0 {
+		t.Fatal("a new name in a folder dropped the answer for another name in it")
+	}
 	if _, _, trips := lookup(d1, "d2"); trips != 0 {
 		t.Fatal("a change in another folder dropped the answer for a name")
 	}
 	if _, trips := getattr(d2); trips != 0 {
 		t.Fatal("a change in another folder dropped a folder's attributes")
 	}
-	if _, _, trips := lookup(RootInode, "d1"); trips != 1 {
-		t.Fatal("a name in the changed folder was answered from before the change")
-	}
 	if _, trips := getattr(RootInode); trips != 1 {
 		t.Fatal("the changed folder's attributes were answered from before the change")
+	}
+
+	// A new file in d1 changes d1's attributes. The name that leads to d1
+	// carries them, so it goes with them.
+	ask()
+	aheadFile(t, m, d1, "beside", 3307)
+	wc.n.Store(0)
+	if _, _, trips := lookup(RootInode, "d1"); trips != 1 {
+		t.Fatal("the name of a changed folder was answered with its attributes from before the change")
+	}
+	if _, trips := getattr(d1); trips != 1 {
+		t.Fatal("the changed folder's attributes were answered from before the change")
+	}
+	if _, _, trips := lookup(d1, "d2"); trips != 0 {
+		t.Fatal("a new name in a folder dropped the answer for another name in it")
+	}
+	if _, _, trips := lookup(d2, "f"); trips != 0 {
+		t.Fatal("a change in the folder above dropped the answer for a name")
 	}
 
 	// Not after a change of this client: here it removes the file itself.
@@ -452,6 +477,207 @@ func TestJMAskAhead(t *testing.T) {
 	}
 	if _, trips := getattr(d2); trips != 1 {
 		t.Fatal("a folder's attributes outlived a change of this client")
+	}
+	if _, _, trips := lookup(d1, "d2"); trips != 1 {
+		t.Fatal("the name of a changed folder was answered with its attributes from before the change")
+	}
+	if _, st, trips := lookup(d2, "new"); st != syscall.ENOENT || trips != 0 {
+		t.Fatalf("the answer for a name that the change left alone: %v, %d round trips", st, trips)
+	}
+	// "No such name" goes when this client puts a file there.
+	created := aheadFile(t, m, d2, "new", 3308)
+	wc.n.Store(0)
+	if ino, st, trips := lookup(d2, "new"); ino != created || st != 0 || trips != 1 {
+		t.Fatalf("lookup of a file this client created: inode %d, %v, %d round trips; want %d from Redis", ino, st, trips, created)
+	}
+}
+
+// Without the hook on the transaction the writes are not seen: every answer
+// goes when this client changes anything.
+func TestJMAskAheadWithoutTheHook(t *testing.T) {
+	m, wc := countedMeta(t)
+	setWatchBatch(t, false)
+	ctx := Background()
+	d := aheadDir(t, m, RootInode, "d", 3351)
+	f := aheadFile(t, m, d, "f", 3352)
+	aheadDir(t, m, RootInode, "other", 3353)
+	if kept, st := m.JMAskAhead(ctx, []JMAheadLink{{RootInode, "d", d}, {d, "f", f}}); st != 0 || kept != 4 {
+		t.Fatalf("ask ahead: %v, kept %d answers, want 4", st, kept)
+	}
+	var ino Ino
+	var a Attr
+	wc.n.Store(0)
+	if st := m.doLookup(ctx, d, "f", &ino, &a); st != 0 || wc.n.Load() != 0 {
+		t.Fatalf("lookup after the question: %v, %d round trips, want 0", st, wc.n.Load())
+	}
+	aheadFile(t, m, 3353, "g", 3354)
+	wc.n.Store(0)
+	if st := m.doLookup(ctx, d, "f", &ino, &a); st != 0 || wc.n.Load() == 0 {
+		t.Fatalf("lookup after a change that nothing describes: %v, and Redis was not asked", st)
+	}
+	wc.n.Store(0)
+	if st := m.doGetAttr(ctx, d, &a); st != 0 || wc.n.Load() == 0 {
+		t.Fatalf("getattr after a change that nothing describes: %v, and Redis was not asked", st)
+	}
+}
+
+// What each write command makes old. The volume's key prefix is taken off.
+func TestJMAskAheadDropsOf(t *testing.T) {
+	ctx := context.Background()
+	cmd := func(args ...interface{}) redis.Cmder { return redis.NewCmd(ctx, args...) }
+	got := jmDropsOf("vol:", []redis.Cmder{
+		cmd("multi"),
+		cmd("hset", "vol:d5", "g", []byte{1}, "h", "v"),
+		cmd("hsetnx", "vol:d5", "n", "v"),
+		cmd("hdel", "vol:d6", "x", []byte("y")),
+		cmd("set", "vol:i5", "attr"),
+		cmd("del", "vol:i7", "vol:d7", "vol:c7_0"),
+		cmd("hincrby", "vol:d8", "field", 1),
+		cmd("incrby", "vol:usedSpace", 4096),
+		cmd("hset", "vol:dirDataLength", "5", 1),
+		cmd("rpush", "vol:c5_0", "slice"),
+		cmd("hset", "vol:x5", "name", "value"),
+		cmd("get", "vol:i9"),
+		cmd("hget", "vol:d9", "name"),
+		cmd("watch", "vol:i10", "vol:d10"),
+		cmd("exec"),
+	})
+	want := []jmAheadDrop{
+		{jmDropName, 5, "g"}, {jmDropName, 5, "h"}, {jmDropName, 5, "n"},
+		{jmDropName, 6, "x"}, {jmDropName, 6, "y"},
+		{jmDropInode, 5, ""},
+		{jmDropInode, 7, ""}, {jmDropFolder, 7, ""},
+		{jmDropFolder, 8, ""},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("drops:\n got %v\nwant %v", got, want)
+	}
+	if got := jmDropsOf("", []redis.Cmder{cmd("get", "i1"), cmd("watch", "d1")}); got != nil {
+		t.Fatalf("commands that only read drop %v", got)
+	}
+}
+
+// A question that is on its way while this client writes stores nothing that
+// the write made old, whichever of the two reaches Redis first.
+func TestJMAskAheadWriteOnTheWay(t *testing.T) {
+	brought := func() (map[jmAheadName]*jmAheadEntry, map[Ino]*jmAheadAttr) {
+		return map[jmAheadName]*jmAheadEntry{
+				{1, "d"}: {ino: 5, attr: []byte("a")},
+				{5, "f"}: {ino: 6, attr: []byte("a")},
+				{5, "g"}: {},
+			}, map[Ino]*jmAheadAttr{
+				1: {attr: []byte("a")},
+				5: {attr: []byte("a")},
+			}
+	}
+	// The write puts a file at "g" in folder 5: the name and the folder's
+	// attributes are old. The file "f" in the folder is not.
+	write := []jmAheadDrop{{jmDropName, 5, "g"}, {jmDropInode, 5, ""}}
+	held := func(a *jmAhead) string {
+		var out []string
+		for k := range a.names {
+			out = append(out, fmt.Sprintf("%d/%s", k.parent, k.name))
+		}
+		for ino := range a.folders {
+			out = append(out, fmt.Sprintf("folder %d", ino))
+		}
+		sort.Strings(out)
+		return strings.Join(out, ", ")
+	}
+	const without, all = "5/f, folder 1", "1/d, 5/f, 5/g, folder 1, folder 5"
+	for _, c := range []struct {
+		name string
+		run  func(a *jmAhead)
+		want string
+	}{
+		{"the write began before the question and is still out", func(a *jmAhead) {
+			done := a.writing(write)
+			a.ask()(brought())
+			done()
+		}, without},
+		{"the write began before the question and ended during it", func(a *jmAhead) {
+			done := a.writing(write)
+			store := a.ask()
+			done()
+			store(brought())
+		}, without},
+		{"the write began and ended during the question", func(a *jmAhead) {
+			store := a.ask()
+			a.writing(write)()
+			store(brought())
+		}, without},
+		{"the write began during the question and is still out", func(a *jmAhead) {
+			store := a.ask()
+			done := a.writing(write)
+			store(brought())
+			done()
+		}, without},
+		{"the write came after the answers", func(a *jmAhead) {
+			a.ask()(brought())
+			a.writing(write)()
+		}, without},
+		{"the write ended before the question left", func(a *jmAhead) {
+			a.writing(write)()
+			a.ask()(brought())
+		}, all},
+		{"a write during an earlier question", func(a *jmAhead) {
+			store := a.ask()
+			a.writing(write)()
+			store(brought())
+			a.ask()(brought())
+		}, all},
+		{"a write during the first of two questions", func(a *jmAhead) {
+			first := a.ask()
+			a.writing(write)()
+			second := a.ask()
+			first(brought())
+			second(brought())
+		}, all},
+		{"a write during both of two questions", func(a *jmAhead) {
+			first := a.ask()
+			second := a.ask()
+			a.writing(write)()
+			first(nil, nil)
+			second(brought())
+		}, without},
+		{"a question that failed leaves the earlier answers", func(a *jmAhead) {
+			a.ask()(brought())
+			a.ask()(nil, nil)
+		}, all},
+		{"a write that names nothing takes every answer", func(a *jmAhead) {
+			store := a.ask()
+			a.writing([]jmAheadDrop{{what: jmDropAll}})()
+			store(brought())
+		}, ""},
+		{"more writes than the list holds: the question stores nothing", func(a *jmAhead) {
+			store := a.ask()
+			for i := 0; i <= jmAheadMaxMissed; i++ {
+				a.writing([]jmAheadDrop{{jmDropName, 99, "other"}})()
+			}
+			store(brought())
+		}, ""},
+		{"and the next question stores again", func(a *jmAhead) {
+			store := a.ask()
+			for i := 0; i <= jmAheadMaxMissed; i++ {
+				a.writing([]jmAheadDrop{{jmDropName, 99, "other"}})()
+			}
+			store(brought())
+			a.ask()(brought())
+		}, all},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var a jmAhead
+			c.run(&a)
+			if got := held(&a); got != c.want {
+				t.Errorf("held: %q, want %q", got, c.want)
+			}
+			if a.asking != 0 || len(a.open) != 0 || a.missed != nil || a.flood {
+				t.Errorf("left over: asking %d, open %d, missed %d, flood %v", a.asking, len(a.open), len(a.missed), a.flood)
+			}
+			if int(a.n.Load()) != len(a.names)+len(a.folders) {
+				t.Errorf("count %d, held %d", a.n.Load(), len(a.names)+len(a.folders))
+			}
+		})
 	}
 }
 

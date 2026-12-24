@@ -23,12 +23,16 @@ package meta
 //     has that inode (or does not exist), and the inode has attributes. Else
 //     the kernel's question goes to Redis as before.
 //   - It lives jmAheadLife (2 s) and is given out at most jmAheadUses times.
-//   - A transaction of this client drops the answers about every key that it
-//     WATCHes, before it reads (dropWatched), so none outlives a change that
-//     this client makes itself. JuiceFS changes an inode or a folder's entries
-//     only in a transaction that WATCHes that key. An upload that runs beside
-//     the rename, for another file, leaves the answers alone; without that a
-//     rename during an upload lost them and took 7 s again.
+//   - A write of this client drops the answers that it makes old, before it
+//     is sent (jmDropsOf, writing): the name that it sets or deletes in a
+//     folder, and everything about an inode whose attributes it writes. A
+//     question that was on its way during the write stores nothing that the
+//     write made old (ask). So none outlives a change that this client makes
+//     itself. JuiceFS changes an inode or a folder's entries only inside a
+//     transaction, and every command of a transaction passes the hook. An
+//     upload that runs beside the rename, also in the same folder, leaves the
+//     other answers alone; without that a rename during an upload lost them
+//     and took 7 s again.
 //   - Attributes are given out for folders only, and only to GETATTR. The
 //     attributes of a file leave only as the answer to a LOOKUP of exactly the
 //     asked name. So no read or open of a file ever sees an attribute from here.
@@ -121,7 +125,35 @@ type jmAhead struct {
 	names   map[jmAheadName]*jmAheadEntry
 	folders map[Ino]*jmAheadAttr
 	guesses map[jmRenameKey]jmRenameGuess
+
+	// A question that is on its way to Redis while this client writes can
+	// come back with the state before the write. So the writes that are on
+	// their way are known (open), and those that ended while a question was
+	// out are kept (missed). JMAskAhead takes both out of what it stores.
+	asking int
+	seq    uint64
+	open   map[uint64][]jmAheadDrop
+	missed []jmAheadDrop
+	flood  bool // too many writes during one question: it stores nothing
 }
+
+// jmAheadDrop is what one write of this client makes old.
+type jmAheadDrop struct {
+	what byte
+	ino  Ino
+	name string
+}
+
+const (
+	jmDropInode  = 'i' // the attributes of ino, and every name that leads to it
+	jmDropFolder = 'd' // every name in folder ino
+	jmDropName   = 'n' // one name in folder ino
+	jmDropAll    = '*'
+
+	jmAheadMaxMissed = 4096
+)
+
+var jmNothing = func() {}
 
 // jmAheadNow is the clock of the answers. Tests set it.
 var jmAheadNow = time.Now
@@ -134,48 +166,163 @@ func (a *jmAhead) countLocked() {
 	a.n.Store(int32(len(a.names) + len(a.folders) + len(a.guesses)))
 }
 
-// drop forgets every answer: this client is about to change something, and
-// nothing says what. Guesses stay; they are not answers.
-func (a *jmAhead) drop() {
-	if a.n.Load() == 0 {
-		return
+// jmDropsOf says what the commands in cmds make old. A command on the entries
+// of a folder (d<inode>) takes the names that it sets or deletes, and every
+// name in the folder when it is another command. A command on an inode
+// (i<inode>) takes the folder's attributes and every name that leads to that
+// inode, because the answer to a LOOKUP carries the attributes. Other keys
+// concern no answer, and neither does a command that only reads.
+//
+// It was the keys of the WATCHes first. An upload that renames its file into a
+// folder watches that folder, and so every upload beside a rename in the same
+// folder took the rename's answers away: the rename asked the server again,
+// one question at a time, and passed the 2 s that the app allows.
+func jmDropsOf(prefix string, cmds []redis.Cmder) (drops []jmAheadDrop) {
+	key := func(arg interface{}) (kind byte, ino Ino, ok bool) {
+		k, isString := arg.(string)
+		k = strings.TrimPrefix(k, prefix)
+		if !isString || len(k) < 2 || (k[0] != 'i' && k[0] != 'd') {
+			return 0, 0, false
+		}
+		n, err := strconv.ParseUint(k[1:], 10, 64)
+		return k[0], Ino(n), err == nil
 	}
-	a.mu.Lock()
-	a.names, a.folders = nil, nil
-	a.countLocked()
-	a.mu.Unlock()
+	whole := func(kind byte, ino Ino) {
+		if kind == 'i' {
+			drops = append(drops, jmAheadDrop{what: jmDropInode, ino: ino})
+		} else {
+			drops = append(drops, jmAheadDrop{what: jmDropFolder, ino: ino})
+		}
+	}
+	name := func(ino Ino, field interface{}) {
+		switch f := field.(type) {
+		case string:
+			drops = append(drops, jmAheadDrop{what: jmDropName, ino: ino, name: f})
+		case []byte:
+			drops = append(drops, jmAheadDrop{what: jmDropName, ino: ino, name: string(f)})
+		default:
+			whole('d', ino)
+		}
+	}
+	for _, cmd := range cmds {
+		args := cmd.Args()
+		if len(args) < 2 || readOnly(cmd) {
+			continue
+		}
+		switch cmd.Name() {
+		case "multi", "exec", "discard", "watch", "unwatch":
+			continue
+		case "del", "unlink":
+			for _, arg := range args[1:] {
+				if kind, ino, ok := key(arg); ok {
+					whole(kind, ino)
+				}
+			}
+			continue
+		}
+		kind, ino, ok := key(args[1])
+		switch {
+		case !ok:
+		case kind == 'i':
+			whole(kind, ino)
+		case cmd.Name() == "hdel":
+			for _, f := range args[2:] {
+				name(ino, f)
+			}
+		case (cmd.Name() == "hset" || cmd.Name() == "hsetnx") && len(args)%2 == 0:
+			for i := 2; i < len(args); i += 2 {
+				name(ino, args[i])
+			}
+		default:
+			whole(kind, ino)
+		}
+	}
+	return drops
 }
 
-// dropWatched forgets the answers about the keys that a transaction of this
-// client WATCHes: it may change them. The attribute key of an inode takes the
-// folder's attributes and every name that leads to that inode; the entry key
-// of a folder takes every name in it. A key that is neither concerns no answer.
-func (a *jmAhead) dropWatched(prefix string, keys ...string) {
-	if a.n.Load() == 0 {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, key := range keys {
-		key = strings.TrimPrefix(key, prefix)
-		if len(key) < 2 || (key[0] != 'i' && key[0] != 'd') {
-			continue
-		}
-		n, err := strconv.ParseUint(key[1:], 10, 64)
-		if err != nil {
-			continue
-		}
-		ino := Ino(n)
-		if key[0] == 'i' {
-			delete(a.folders, ino)
-		}
-		for k, e := range a.names {
-			if (key[0] == 'i' && e.ino == ino) || (key[0] == 'd' && k.parent == ino) {
-				delete(a.names, k)
+// jmApplyDrops takes what drops make old out of names and folders.
+func jmApplyDrops(names map[jmAheadName]*jmAheadEntry, folders map[Ino]*jmAheadAttr, drops []jmAheadDrop) (map[jmAheadName]*jmAheadEntry, map[Ino]*jmAheadAttr) {
+	for _, d := range drops {
+		switch d.what {
+		case jmDropAll:
+			return nil, nil
+		case jmDropName:
+			delete(names, jmAheadName{d.ino, d.name})
+		case jmDropFolder:
+			for k := range names {
+				if k.parent == d.ino {
+					delete(names, k)
+				}
+			}
+		case jmDropInode:
+			delete(folders, d.ino)
+			for k, e := range names {
+				if e.ino == d.ino {
+					delete(names, k)
+				}
 			}
 		}
 	}
+	return names, folders
+}
+
+// writing forgets the answers that a write of this client makes old, before
+// the write is sent. The caller runs the returned function when the reply is
+// in, or the send failed. Guesses stay; they are not answers.
+func (a *jmAhead) writing(drops []jmAheadDrop) (done func()) {
+	if len(drops) == 0 {
+		return jmNothing
+	}
+	a.mu.Lock()
+	a.names, a.folders = jmApplyDrops(a.names, a.folders, drops)
 	a.countLocked()
+	a.seq++
+	id := a.seq
+	if a.open == nil {
+		a.open = make(map[uint64][]jmAheadDrop)
+	}
+	a.open[id] = drops
+	a.mu.Unlock()
+	return func() {
+		a.mu.Lock()
+		delete(a.open, id)
+		switch {
+		case a.asking == 0:
+		case len(a.missed)+len(drops) > jmAheadMaxMissed:
+			a.flood = true
+		default:
+			a.missed = append(a.missed, drops...)
+		}
+		a.mu.Unlock()
+	}
+}
+
+// ask notes that a question leaves for Redis. The caller gives what the
+// question brought to the returned function, which stores it without what a
+// write of this client made old in the meantime; nil, nil stores nothing.
+func (a *jmAhead) ask() (store func(names map[jmAheadName]*jmAheadEntry, folders map[Ino]*jmAheadAttr)) {
+	a.mu.Lock()
+	a.asking++
+	from := len(a.missed)
+	a.mu.Unlock()
+	return func(names map[jmAheadName]*jmAheadEntry, folders map[Ino]*jmAheadAttr) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.flood {
+			names, folders = nil, nil
+		}
+		if names != nil || folders != nil {
+			names, folders = jmApplyDrops(names, folders, a.missed[from:])
+			for _, drops := range a.open {
+				names, folders = jmApplyDrops(names, folders, drops)
+			}
+			a.names, a.folders, a.until = names, folders, jmAheadNow().Add(jmAheadLife)
+			a.countLocked()
+		}
+		if a.asking--; a.asking == 0 {
+			a.missed, a.flood = nil, false
+		}
+	}
 }
 
 // JMAskAhead asks Redis for the names in links and for the attributes of
@@ -186,6 +333,13 @@ func (m *redisMeta) JMAskAhead(ctx Context, links []JMAheadLink) (int, syscall.E
 	if len(links) == 0 || len(links) > jmAheadMaxLinks || m.conf.CaseInsensi {
 		return 0, syscall.EINVAL
 	}
+	store := m.jmAhead.ask()
+	stored := false
+	defer func() {
+		if !stored {
+			store(nil, nil)
+		}
+	}()
 	var inodes []Ino
 	seen := map[Ino]int{}
 	want := func(ino Ino) {
@@ -262,12 +416,10 @@ func (m *redisMeta) JMAskAhead(ctx Context, links []JMAheadLink) (int, syscall.E
 			}
 		}
 	}
-	a := &m.jmAhead
-	a.mu.Lock()
-	a.names, a.folders, a.until = names, folders, jmAheadNow().Add(jmAheadLife)
-	a.countLocked()
-	a.mu.Unlock()
-	return kept + len(folders), 0
+	answers := kept + len(folders)
+	stored = true
+	store(names, folders)
+	return answers, 0
 }
 
 // expireLocked forgets everything once the answers are too old.

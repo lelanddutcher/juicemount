@@ -64,12 +64,13 @@ var watchBatchOff = os.Getenv("JM_REDIS_WATCH_BATCH") == "0"
 func (m *redisMeta) watchTxn(ctx context.Context, txf func(*redis.Tx) error, keys []string) error {
 	client, ok := m.rdb.(*redis.Client)
 	if !ok || watchBatchOff {
-		m.jmAhead.drop() // patch 0046: the keys of the WATCHes are not seen here
+		// Patch 0046: the writes are not seen here, so every answer goes.
+		defer m.jmAhead.writing([]jmAheadDrop{{what: jmDropAll}})()
 		return m.rdb.Watch(ctx, txf, keys...)
 	}
 	return client.Watch(ctx, func(tx *redis.Tx) error {
-		// Patch 0046: every WATCH of the transaction goes through the hook.
-		w := &watchBatch{tx: tx, onWatch: func(keys ...string) { m.jmAhead.dropWatched(m.prefix, keys...) }}
+		// Patch 0046: every write of the transaction goes through the hook.
+		w := &watchBatch{tx: tx, onWrite: func(cmds []redis.Cmder) func() { return m.jmAhead.writing(jmDropsOf(m.prefix, cmds)) }}
 		tx.AddHook(w)
 		if len(keys) > 0 {
 			_ = tx.Watch(ctx, keys...) // held until the first command
@@ -87,24 +88,20 @@ type watchBatch struct {
 	pending []redis.Cmder // WATCH commands not sent yet
 	live    bool          // a WATCH may be in force on the connection
 	err     error         // the first WATCH failure; fails all later commands
-	// onWatch gets the keys of every WATCH, before it is sent (patch 0046).
-	onWatch func(keys ...string)
+	// onWrite gets every command of the transaction before it is sent, and
+	// looks at those that change a key. The function that it returns runs
+	// when the reply is in or the send failed (patch 0046).
+	onWrite func(cmds []redis.Cmder) (done func())
 }
 
 func (w *watchBatch) DialHook(next redis.DialHook) redis.DialHook { return next }
 
-// watched hands the keys of a WATCH to onWatch.
-func (w *watchBatch) watched(cmd redis.Cmder) {
-	if w.onWatch == nil || len(cmd.Args()) < 2 {
-		return
+// writing hands commands to onWrite.
+func (w *watchBatch) writing(cmds ...redis.Cmder) (done func()) {
+	if w.onWrite == nil {
+		return jmNothing
 	}
-	keys := make([]string, 0, len(cmd.Args())-1)
-	for _, a := range cmd.Args()[1:] {
-		if k, ok := a.(string); ok {
-			keys = append(keys, k)
-		}
-	}
-	w.onWatch(keys...)
+	return w.onWrite(cmds)
 }
 
 func (w *watchBatch) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
@@ -115,7 +112,6 @@ func (w *watchBatch) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 				cmd.SetErr(w.err)
 				return w.err
 			}
-			w.watched(cmd)
 			w.pending = append(w.pending, cmd)
 			return nil
 		case "unwatch":
@@ -130,6 +126,7 @@ func (w *watchBatch) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 			cmd.SetErr(w.err)
 			return w.err
 		}
+		defer w.writing(cmd)()
 		if len(w.pending) == 0 {
 			return next(ctx, cmd)
 		}
@@ -157,6 +154,7 @@ func (w *watchBatch) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.P
 			setErrs(cmds, w.err)
 			return w.err
 		}
+		defer w.writing(cmds...)()
 		if len(cmds) > 0 && cmds[0].Name() == "multi" {
 			// go-redis reads a MULTI/EXEC pipeline by position, so a held
 			// WATCH goes first in its own round trip (as upstream).
@@ -173,7 +171,6 @@ func (w *watchBatch) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.P
 		for _, c := range cmds {
 			if c.Name() == "watch" {
 				w.live = true
-				w.watched(c)
 			}
 		}
 		if len(w.pending) == 0 {
