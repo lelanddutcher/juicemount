@@ -106,17 +106,21 @@ def wait(started, timeout=180):
 # --- the rule for saves -----------------------------------------------------
 
 def judge(saves, files):
-    """saves: [{id, parent, path, mac, how, ok}], files: {path: [id, size, bad]}.
+    """saves: [{id, parent, path, mac, how, ok}], files: {path: [id, size, bad, parent]}.
 
     Returns what is wrong. A save with an error counts as made if the server has
     it; nobody was told that it is there, so it is no loss if not.
     """
     at = collections.defaultdict(list)
+    read = set()
     for path, v in files.items():
         if v:
             at[v[0]].append(path)
+            # The file says it too: the agent of a save that hung could not.
+            read.update(v[3:4])
     made = [s for s in saves if s["ok"] or s["id"] in at]
-    read = {s["parent"] for s in made if s["parent"]}
+    read |= {s["parent"] for s in made}
+    read.discard(None)
     known = {s["id"]: s for s in saves}
     lost = [s for s in made if s["id"] not in at and s["id"] not in read]
     old = [{"path": p, "id": i} for i, paths in at.items() for p in paths if i in read and p == known.get(i, {}).get("path")]

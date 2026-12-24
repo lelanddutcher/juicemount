@@ -255,7 +255,7 @@ class Agent:
                     else:
                         with open(e.path, "rb") as f:
                             v = verify(f.read())
-                        out[rel] = [v["id"], v["size"], v.get("bad")]
+                        out[rel] = [v["id"], v["size"], v.get("bad"), v.get("parent")]
                 except OSError as err:
                     errors[rel] = self.word(err)
 

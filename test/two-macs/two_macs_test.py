@@ -27,6 +27,10 @@ class Judge(unittest.TestCase):
     def test_an_old_version_came_back(self):
         self.assertEqual(self.found([save("1"), save("2", "1")], {"f": "1", "x": "2"}), ([], ["1"], 1))
 
+    def test_a_save_that_hung_says_its_parent_in_the_file(self):
+        hung = dict(save("2", None, ok=False), hang=True)
+        self.assertEqual(judge([save("1"), hung], {"f": ["2", 1, None, "1"]})["lost"], [])
+
     def test_a_refused_save(self):
         refused = [save("1"), save("2", "1", ok=False)]
         self.assertEqual(self.found(refused, {"f": "1"}), ([], [], 0))  # the version before is still there
