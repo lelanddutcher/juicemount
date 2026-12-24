@@ -456,7 +456,9 @@ var (
 
 // removeStaleSocket runs under the lock, so no other JuiceMount of this kind
 // listens. The question to the socket is only for a listener whose lock file was
-// lost. A socket whose lock file names an earlier boot has no listener.
+// lost. When the lock file names an earlier boot, one question is enough, and only
+// an answer counts: such a file can also come out of a backup that somebody has
+// restored beside a living listener.
 func (s *Server) removeStaleSocket() error {
 	st, err := s.root.Lstat(s.name)
 	if errors.Is(err, os.ErrNotExist) {
@@ -468,16 +470,30 @@ func (s *Server) removeStaleSocket() error {
 	if err := privateSocket(st); err != nil {
 		return err
 	}
-	if !s.lockOfEarlierBoot() {
-		if gone, err := noListener(s.path); err != nil || gone {
-			return err
-		}
+	ask := noListener
+	if s.lockOfEarlierBoot() {
+		ask = noAnswer
+	}
+	if gone, err := ask(s.path); err != nil || gone {
+		return err
 	}
 	current, err := s.root.Lstat(s.name)
 	if err != nil || !os.SameFile(st, current) {
 		return errors.New("service control socket changed during stale check")
 	}
 	return s.root.Remove(s.name)
+}
+
+var errResponsive = errors.New("service control socket is still responsive")
+
+// noAnswer asks once. Whatever is no answer comes from a socket without a listener.
+func noAnswer(path string) (gone bool, err error) {
+	probe, err := dialStale(path, staleDialLimit)
+	if err == nil {
+		_ = probe.Close()
+		return false, errResponsive
+	}
+	return errors.Is(err, os.ErrNotExist), nil
 }
 
 // noListener proves that nobody listens. A timeout proves nothing, so it asks
@@ -488,7 +504,7 @@ func noListener(path string) (gone bool, err error) {
 		switch {
 		case err == nil:
 			_ = probe.Close()
-			return false, errors.New("service control socket is still responsive")
+			return false, errResponsive
 		case errors.Is(err, syscall.ECONNREFUSED):
 			return false, nil
 		case errors.Is(err, os.ErrNotExist):
