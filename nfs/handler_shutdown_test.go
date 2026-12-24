@@ -60,3 +60,36 @@ func TestStopHandlerRetainsSpoolWhileSweeperIsBlocked(t *testing.T) {
 		t.Fatal("spool remained open after completed stop")
 	}
 }
+
+// The stages of a stop share one limit: a late file operation uses most of it, and
+// then the sweeper hangs.
+func TestTheStagesOfAStopShareOneLimit(t *testing.T) {
+	const limit, first = 2 * time.Second, 1500 * time.Millisecond
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "20")
+	jfs, store, root := newIntegrityHarness(t)
+	seedFile(t, jfs, store, root, "take.mov", []byte("original"))
+	entered, release, swept := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	jfs.handler.namespace.phase = func(phase, _ string) {
+		if phase == "remove" {
+			close(entered)
+			<-release
+		}
+	}
+	go func() { _ = jfs.Remove("take.mov") }()
+	<-entered
+	jfs.handler.spoolLifecycleMu.Lock()
+	jfs.handler.spoolSweeperStop = func() { <-swept }
+	jfs.handler.spoolLifecycleMu.Unlock()
+	start := time.Now()
+	time.AfterFunc(first, func() { close(release) })
+	if jfs.handler.StopHandlerWithin(limit) {
+		t.Fatal("the sweeper still runs")
+	}
+	if took := time.Since(start); took < first || took > limit+first-300*time.Millisecond {
+		t.Fatalf("together they have %v, and the stop took %v", limit, took)
+	}
+	close(swept)
+	if !jfs.handler.StopHandlerWithin(10 * time.Second) {
+		t.Fatal("a later stop goes on from there")
+	}
+}

@@ -3545,8 +3545,7 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 }
 
 // quiesceServerThen calls uploadsHeld when no upload can begin any more, and
-// before it waits for the ones under way. The limit is for all its steps together,
-// without uploadsHeld.
+// before it waits for the ones under way. The limit is for all its steps together.
 func quiesceServerThen(limit time.Duration, uploadsHeld func()) bool {
 	end := time.Now().Add(limit)
 	left := func() time.Duration { return max(time.Until(end), 50*time.Millisecond) }
@@ -3604,9 +3603,7 @@ func quiesceServerThen(limit time.Duration, uploadsHeld func()) bool {
 	if preStopDrainer != nil {
 		preStopDrainer.Stop(0)
 	}
-	asked := time.Now()
 	uploadsHeld()
-	end = end.Add(time.Since(asked)) // it ends an engine, which has its own limits
 	if sweepDone != nil {
 		timer := time.NewTimer(left())
 		select {

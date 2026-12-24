@@ -3,7 +3,11 @@ package health
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -125,6 +129,13 @@ func TestServerAwayFindsTheStoreInTheVolumesSettings(t *testing.T) {
 			c.Close()
 		}
 	}()
+	moved := httptest.NewServer(http.RedirectHandler("http://"+silent.Addr().String()+"/", http.StatusTemporaryRedirect))
+	defer moved.Close()
+	refuses := httptest.NewUnstartedServer(http.HandlerFunc(answer)) // ends the TLS talk with an alert
+	refuses.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, errors.New("no") }}
+	refuses.Config.ErrorLog = log.New(io.Discard, "", 0)
+	refuses.StartTLS()
+	defer refuses.Close()
 	host := func(l net.Listener) string { return l.Addr().String() }
 	for name, tc := range map[string]struct {
 		storage, bucket, override string
@@ -134,6 +145,9 @@ func TestServerAwayFindsTheStoreInTheVolumesSettings(t *testing.T) {
 		"answers, address without http":    {"minio", host(plain.Listener) + "/zpool", "", false},
 		"a certificate nobody here knows":  {"s3", private.URL + "/zpool", "", false},
 		"https asked of a plain server":    {"s3", "https://" + host(plain.Listener) + "/zpool", "", false},
+		"refuses the TLS talk":             {"s3", refuses.URL + "/zpool", "", false},
+		"sends to a silent server":         {"minio", moved.URL + "/zpool", "", false},
+		"a store without a web address":    {"ceph", host(silent), "", false},
 		"silent":                           {"minio", "http://" + host(silent) + "/zpool", "", true},
 		"silent, address without http":     {"minio", host(silent) + "/zpool", "", true},
 		"silent, https":                    {"s3", "https://" + host(silent) + "/zpool", "", true},

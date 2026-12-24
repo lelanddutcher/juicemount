@@ -183,7 +183,7 @@ type HealthMonitor struct {
 	rdb           *redis.Client
 	http          *http.Client
 	store         atomic.Value // string: the address of the store (store_address.go)
-	netWatcher    *NetWatcher // optional: for grace period awareness
+	netWatcher    *NetWatcher  // optional: for grace period awareness
 	statsProvider func() MemoryStats
 	mu            sync.RWMutex
 	status        HealthStatus
