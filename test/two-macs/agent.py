@@ -93,7 +93,7 @@ class Agent:
         time.sleep(c["s"])
 
     def op_mkdir(self, c):
-        os.makedirs(self.path(c["path"]), exist_ok=bool(c.get("ok")))
+        os.makedirs(self.path(c["path"]), mode=0o777, exist_ok=bool(c.get("ok")))
 
     def op_save(self, c):
         path, sid, size, how = self.path(c["path"]), c["id"], c.get("size", 65536), c["how"]
@@ -102,7 +102,7 @@ class Agent:
         tmp = os.path.join(folder, ".%s.%s.tmp" % (base, sid))
 
         def write(to, flags):
-            fd = os.open(to, flags, 0o644)
+            fd = os.open(to, flags, 0o666)
             try:
                 view = memoryview(data)
                 while view:
@@ -324,5 +324,8 @@ if __name__ == "__main__":
     where = sys.argv[3].rsplit(":", 1)
     with open(sys.argv[4]) as f:
         secret = f.read().strip()
+    # The server's folders are open to everybody. The case "users" tests a folder
+    # of another Mac's user, with the usual rights.
+    os.umask(0 if sys.argv[1] == "server" else 0o022)
     Agent(sys.argv[1], sys.argv[2]).serve(where[0], int(where[1]), secret)
     os._exit(0)  # a worker may hang in a call on a dead volume

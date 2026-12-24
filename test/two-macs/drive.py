@@ -13,6 +13,7 @@ holds. Then it runs the cases one after another:
   folder   one copies files into a folder that the other renames or empties
   offline  one works without a link, the other goes on, the link returns
   far      as see and same, with one Mac far away, and a folder of 5,000 files
+  users    one saves into a folder, and over a file, that the other made
   mix      both work at random on the same files for --minutes
 
 The rule for saves: every save that ended without an error must be on the server
@@ -414,6 +415,17 @@ class Run:
                 slow = max((s["t1"] - s["t0"] for s in saves if s["mac"] == away.name and s.get("t1") and s.get("t0")), default=0)
                 self.verdict("offline %s, saves by %s" % (away.name, how), folder, self.bases(files) + saves, slowest_offline_save_s=round(slow, 2))
 
+    def case_users(self):
+        """The users of two Macs often have different numbers (501, 502): no bar between teammates."""
+        for owner, other in ((self.a, self.b), (self.b, self.a)):
+            folder = self.folder("users-%s" % owner.name)
+            sub, base = folder + "/theirs", self.sid(owner.name)
+            made = owner.run({"op": "mkdir", "path": sub}, {"op": "save", "path": sub + "/plan", "id": base, "how": "new"})
+            other.run({"op": "watch", "path": sub + "/plan", "want": base, "timeout": 60})
+            ops = [{"op": "edit", "path": sub + "/plan", "id": self.sid(other.name), "how": "rename"}, {"op": "save", "path": sub + "/new", "id": self.sid(other.name), "how": "new"}]
+            saves = self.edits([(owner, made, [{"op": "mkdir"}, {"op": "save", "path": sub + "/plan", "id": base, "how": "new"}]), (other, other.run(*ops), ops)], "")
+            self.verdict("folder of %s's user, saves by %s" % (owner.name, other.name), folder, saves)
+
     def case_far(self):
         folder = self.folder("crowd")
         self.server.run({"op": "fill", "path": folder, "id": self.sid(), "files": 5000, "size": 4096}, timeout=900)
@@ -534,7 +546,7 @@ def main():
     o = a.parse_args()
     unknown = [c for c in o.cases if not hasattr(Run, "case_" + c)]
     if unknown or not o.cases or not o.listen:
-        a.error("name the cases: see same open folder offline far mix (and --listen, --token)")
+        a.error("name the cases: see same users open folder offline far mix (and --listen, --token)")
     os.makedirs(o.out, exist_ok=True)
     with open(o.token) as f:
         token = f.read().strip()

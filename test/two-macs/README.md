@@ -32,6 +32,7 @@ same in the end.
 |---|---|
 | `see` | One saves, deletes or renames; how long until the other one sees it? |
 | `same` | Both read 20 files and save them at the same moment, in five ways of saving. |
+| `users` | One saves into a folder, and over a file, that the user of the other Mac made. |
 | `open` | One has a file open. The other replaces, moves or deletes it. |
 | `folder` | One copies 200 files into a folder that the other renames or deletes meanwhile. |
 | `offline` | One loses its link. Both go on with the same files. The link returns. |
