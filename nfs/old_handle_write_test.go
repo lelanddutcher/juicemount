@@ -2,7 +2,6 @@ package nfs
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path"
@@ -172,21 +171,14 @@ func (x *oldHandleCase) unmirroredHandle() []byte {
 	return h.ToHandle(&juiceFS{handler: h}, []string{x.name[1:]})
 }
 
-// event is a message of a teammate's client.
+// event leaves the row that a teammate's message with his own number made. Former
+// versions took each such message; this one does so while no push session runs
+// (metadata/peer_move.go notByNumber). The rows of both are in databases.
 func (x *oldHandleCase) event(evt metadata.MetadataEvent) {
 	x.Helper()
-	raw, err := json.Marshal(evt)
-	if err != nil {
-		x.Fatal(err)
-	}
-	x.p.redis.send(false, bulks("message", "juicemount:metadata", string(raw)))
-	for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if row := x.p.store.LookupByPath(evt.Path); row != nil && row.Inode == evt.Inode {
-			return
-		}
-		if time.Now().After(end) {
-			x.Fatalf("the event did not reach the mirror: %+v", x.p.store.LookupByPath(evt.Path))
-		}
+	row := metadata.MakeEntry(evt.Path, false, evt.Size, time.Unix(evt.Mtime, 0), evt.Inode)
+	if done, err := x.p.store.InsertFromFeed(row); err != nil || !done {
+		x.Fatalf("the row of the event: %v, %v", done, err)
 	}
 }
 

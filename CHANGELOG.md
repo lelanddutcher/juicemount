@@ -164,6 +164,11 @@
   take 3 to 5 s. The writes wait in line and go one after another, and copies of
   other files go on. Finder and `ls -l` show the file during such a save instead
   of waiting for its end.
+- A teammate no longer gets an I/O error at the end of a file, or its old contents
+  under the new date, right after this Mac saved it. When a program renamed a save
+  that was not uploaded yet, JuiceMount told the other Macs its new size at once,
+  while the server still had the former version. The other Macs now ask the server
+  what is there.
 - A write through a file that is still open no longer lands in another file that
   took its name. The application gets "stale file handle" and nothing is written.
 - When macOS sends a rename again because the answer was late, the save is no

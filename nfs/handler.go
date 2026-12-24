@@ -6860,6 +6860,13 @@ func readRefOf(ino uint64, name string) NodeRef {
 	return NodeRef{Ino: ino, RelPath: name}
 }
 
+// openInode is the number of the file that f reads from, 0 when none is open.
+func (f *cachedFile) openInode() uint64 {
+	f.fdMu.Lock()
+	defer f.fdMu.Unlock()
+	return f.lease.Ino()
+}
+
 // retainLease returns a reference of the read handle that outlives Close: a
 // pread or stat that times out keeps running on its handle, which must stay
 // open until it returns. Nothing reads f.lease outside fdMu.
@@ -7830,7 +7837,7 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 	if n == 0 && prematureFUSEEOF(n, err, off, f.fileSize) {
 		metrics.Default().IncReadFail()
 		jmlog.Warn("premature EOF before fileSize after retries; surfacing EIO not truncating EOF",
-			"path", f.name, "off", off, "fileSize", f.fileSize)
+			"path", f.name, "off", off, "fileSize", f.fileSize, "inode", f.inode, "open_inode", f.openInode())
 		err = io.ErrUnexpectedEOF
 	}
 	// A PARTIAL read with a transient error (n>0, non-EOF, non-offline): the n
