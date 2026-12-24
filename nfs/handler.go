@@ -74,6 +74,7 @@ type JuiceMountHandler struct {
 	endedInodes        inodeSet                             // files whose name this client took away (noteEnded)
 	ghostFolders       lookedForGhosts                      // folders read again for their "._" files (ghost_sidecar.go)
 	testRenameObserved func()                               // before a rename captures the rows it read
+	testUploadedLook   func()                               // before uploadedAt asks the volume
 	pinStore           atomic.Pointer[pin.Store]            // optional; gates reads when offline mode is on
 	presence           atomic.Pointer[PresenceTracker]      // optional; who-has-this-open (Tier-1 #3)
 	thumbWarmer        atomic.Pointer[ThumbWarmer]          // optional (#1 hydration pack); nil-safe
@@ -5697,7 +5698,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// volume. It moves too, or its old name stays there for everyone.
 	var uploaded *uploadedAtName
 	if oldpath != newpath && !pendingSource && (oldEntry == nil || !oldEntry.IsDir) {
-		if uploaded, err = jfs.handler.uploadedAt(oldpath); err != nil {
+		if uploaded, err = jfs.handler.uploadedAt(oldpath, asked); err != nil {
 			return err // nothing has changed yet
 		}
 	}

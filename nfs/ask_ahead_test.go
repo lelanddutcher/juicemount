@@ -283,3 +283,41 @@ func TestRenameDoesNotWaitForALateAnswer(t *testing.T) {
 		t.Fatalf("the file has no new name: %v", err)
 	}
 }
+
+// A save whose upload has begun has a file on the volume, and the rename looks
+// at it through the kernel. That look waits for the questions asked ahead too;
+// a save whose upload has not begun asks the volume nothing and waits for
+// nothing.
+func TestRenameAsksAheadBeforeTheUploadedLook(t *testing.T) {
+	u := startEndless(t, "refused", smallFile, false, nil)
+	lane := useAheadLane(t, u.root)
+	h := u.jfs.handler
+	answered, looks, early := false, 0, 0
+	lane.before = func() {
+		time.Sleep(100 * time.Millisecond) // the message is on its way
+		answered = true
+	}
+	h.testUploadedLook = func() {
+		looks++
+		if !answered {
+			early++
+		}
+	}
+	if err := u.jfs.Rename(u.name, "final.mov"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if lane.sent() != 1 || looks != 1 {
+		t.Fatalf("%d messages and %d looks at the uploaded file, want 1 and 1", lane.sent(), looks)
+	}
+	if early != 0 {
+		t.Fatal("the rename looked at the uploaded file before the answers were in")
+	}
+	u.name = "final.mov"
+	u.ends(u.first, 0)
+
+	// No upload has begun: nothing waits.
+	waited := 0
+	if up, err := h.uploadedAt("no-such-save.mov", func() { waited++ }); up != nil || err != nil || waited != 0 {
+		t.Fatalf("a name with no waiting save: %v, %v, waited %d times", up, err, waited)
+	}
+}
