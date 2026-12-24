@@ -659,6 +659,13 @@ func TestSaveThatMovesTheOldVersionAway(t *testing.T) {
 		if got, _ := os.ReadFile(e.dest + ".old"); !bytes.Equal(got, theirs) {
 			t.Error("the teammate's version is lost")
 		}
+		// macOS comes back some seconds later, and the server answers.
+		if err := e.jfs.Remove(e.name + ".old"); err != nil {
+			t.Error(err)
+		}
+		if got := folder(e)[copied]; !bytes.Equal(got, theirs) {
+			t.Error("the teammate's version is lost at the second try")
+		}
 	})
 }
 

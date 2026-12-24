@@ -9,6 +9,7 @@
 //	edlab case -name rewrite -arm direct -profile lan [-long] [-break]
 //	edlab hold -arm direct [-seconds 60] start and mount the server, then wait
 //	edlab mv FROM TO                   one rename, with the time it took
+//	edlab peer [-rounds 5]             the teammate of offlinemove -peer (peer.go)
 //	edlab summary RESULTS.jsonl        the table
 //
 // A case prints one JSON line. Exit status 0: the case passed; 1: it failed.
@@ -65,6 +66,7 @@ type options struct {
 	spoolGB      int
 	files        int
 	again        bool
+	peer         bool
 	settle       time.Duration
 	then         string
 	change       string
@@ -131,6 +133,11 @@ func main() {
 		mv(os.Args[2:])
 	case "case":
 		os.Exit(runCase(os.Args[2:]))
+	case "peer":
+		if err := runPeer(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab peer:", err)
+			os.Exit(1)
+		}
 	case "summary":
 		if err := summary(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "edlab summary:", err)
@@ -179,6 +186,7 @@ func runCase(args []string) int {
 	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10)")
 	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state; offlinemove: kill the app during each cut and start it without a link")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read; reopen: the pause (31s)")
+	fs.BoolVar(&o.peer, "peer", false, "offlinemove: a teammate saves when the link is back; run `edlab peer` in the client of the other arm")
 	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait")
 	fs.StringVar(&o.journal, "journal", "", "powerwrite, powercheck: the journal of calls, outside the server's state")
 	fs.Int64Var(&o.cutNS, "cut", 0, "powercheck: the moment of the cut, in ns since 1970")

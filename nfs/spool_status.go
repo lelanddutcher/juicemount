@@ -191,7 +191,7 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 		resp.Error = "pending stats: " + err.Error()
 		return resp, err
 	}
-	resp.PendingFiles = pendingFiles
+	resp.PendingFiles = pendingFiles + spool.movesWaiting()
 	resp.PendingBytes = pendingBytes
 	links, err := spool.Meta().CountPendingSymlinks()
 	if err != nil {

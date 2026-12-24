@@ -84,6 +84,10 @@ type JuiceMountHandler struct {
 	thumbWarmer        atomic.Pointer[ThumbWarmer]          // optional (#1 hydration pack); nil-safe
 	sidecar            *sidecarCache                        // `._` AppleDouble body cache (nav crux); nil-safe
 	blipHook           func() bool                          // test override for backendBlipActive (#9)
+
+	// hearEvent, when set, hears what teammates are told. For tests.
+	hearEvent atomic.Pointer[func(metadata.MetadataEvent)]
+
 	// Acceptance-only zero-byte remote-content budget. Immutable after
 	// construction; the production read hot path pays one predictable branch,
 	// never an os.Getenv call.
@@ -2301,6 +2305,9 @@ func (h *JuiceMountHandler) dropPhantom(row *metadata.Entry) {
 
 // publishEvent sends a metadata event via Redis SUBSCRIBE if a client is configured.
 func (h *JuiceMountHandler) publishEvent(evt metadata.MetadataEvent) {
+	if hear := h.hearEvent.Load(); hear != nil {
+		(*hear)(evt)
+	}
 	rc := h.redisClient.Load()
 	if rc == nil {
 		return
@@ -5932,6 +5939,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if endedOffline(err) && !os.IsNotExist(err) && jfs.handler.afterFailedRename(oldpath, newpath, oldEntry, destEntry, save) {
 			here, skipFUSERename, err = true, true, nil
 			alone = &serverChange{}
+		}
+		if errors.Is(err, errNotSent) && migrated == 0 && !op.mutated {
+			return err // nothing has changed, here or there; the client comes back
 		}
 		if err != nil && !(migrated > 0 && os.IsNotExist(err)) {
 			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0, &source)

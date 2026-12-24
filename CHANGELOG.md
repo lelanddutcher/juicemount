@@ -120,6 +120,13 @@
   file meanwhile, that stays, and your own version is beside it. An earlier version
   of the app does not know about names that still wait: it shows the server's names
   again, and a save that waits becomes a conflict copy.
+  A teammate's file is never deleted or renamed by mistake, also when it arrives in
+  the moment in which the server follows: each file first gets a hidden name for a
+  moment, and the app looks at what it has there. When a file was replaced by a moved
+  one, it goes only after that one has its name. A change that the server refuses for
+  a minute, or cannot do for ten, is given up, and every file has its name again.
+- Offline, a delete or a rename no longer takes six seconds when the disk of the Mac
+  is slow for one.
 - Offline, deleting a file that is on the server, and renaming or deleting a
   folder there, answers at once with "Device not configured" and changes nothing.
   It waited for a minute or more before. Deleting a file that an app still has

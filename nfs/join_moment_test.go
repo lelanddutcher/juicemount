@@ -6,11 +6,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -440,4 +443,121 @@ func TestNamesThatWaitAreOnDisk(t *testing.T) {
 	}
 	a.online()
 	a.treeIs(map[string][]byte{})
+}
+
+// The link dies, and the app does not know it yet. A rename looks at its file first, and
+// gets no answer. Nothing was sent, so the names are not held: as soon as the app knows
+// that it is offline, the rename goes on here.
+func TestLinkDiesDuringTheLookBeforeARename(t *testing.T) {
+	t.Run("at the folder", func(t *testing.T) { linkDiesDuringTheLook(t, false) })
+	t.Run("at the file", func(t *testing.T) { linkDiesDuringTheLook(t, true) })
+}
+
+func linkDiesDuringTheLook(t *testing.T, known bool) {
+	a := startOfflineDirectApp(t)
+	a.onServer("/x", moveOld)
+	a.onServer("/y", moveBackup)
+	h := a.srv.Handler()
+	if known { // with Redis the app says which file it replaces, and looks at both first
+		rc, err := metadata.NewRedisClientDeferred("redis://127.0.0.1:1/1", h.store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(rc.Stop)
+		h.SetRedisClient(rc)
+		t.Cleanup(func() { h.SetRedisClient(nil) })
+	}
+	a.link(false)
+	done := make(chan uint32, 1)
+	go func() { done <- a.c.renameStatus("/x", "/y") }()
+	time.Sleep(3 * time.Second)
+	pin.SetOffline(true)
+	select {
+	case st := <-done:
+		if st != stOK {
+			t.Errorf("the rename answers %d", st)
+		}
+	case <-time.After(15 * time.Second):
+		t.Error("the rename waits still")
+	}
+	for _, name := range []string{"x", "y"} {
+		if err := h.namespace.servingError(name); err != nil {
+			t.Errorf("%s is held: %v", name, err)
+		}
+	}
+	h.SetRedisClient(nil)
+	a.online()
+	a.endsAs(map[string][]byte{"y": moveOld})
+}
+
+// A teammate's version that nobody here has read, moved away while the link was there
+// and deleted without it, becomes a conflict copy. A stop in the middle, when it has its
+// name in between, does not make it a file that this Mac may delete.
+func TestUnreadVersionStaysAfterAStopInBetween(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		t.Run(map[bool]string{false: "the version of the conflict", true: "the teammate saved once more"}[again], func(t *testing.T) {
+			a := startStoppableApp(t, false)
+			a.unread("x", teamMine)
+			theirs := teamTheirs
+			if again {
+				theirs = newerTheirs
+				a.teammate("x", theirs)
+				if err := a.srv.Handler().settleName("x"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			steps := textEditSaves("x", moveSaves[0], false)
+			for _, step := range steps[:len(steps)-1] {
+				if !step.run(a) {
+					t.Fatal(step.what, a.c.log)
+				}
+			}
+			a.offline()
+			a.steps(steps[len(steps)-1])
+			var aside atomic.Bool
+			onSettle(t, func(after bool, call, name string) error {
+				if aside.Load() {
+					return syscall.EIO
+				}
+				aside.Store(after && call == "rename")
+				return nil
+			})
+			a.online()
+			untilTrue(t, "it has its name in between", func() bool { a.send(); return aside.Load() })
+			a.stopAndStart(theStop{})
+			settleHook.Store(nil)
+			untilTrue(t, "the changes end", func() bool { a.send(); return a.waiting() == 0 && a.spool.moves.n.Load() == 0 })
+			names, read := a.server()
+			if !slices.ContainsFunc(names, func(n string) bool { return bytes.Equal(read(n), theirs) && !isAside(n) }) {
+				t.Errorf("the teammate's version is gone: %q", names)
+			}
+			if c := a.spool.conflicts.unseen("x.sb-1a2b", nil); c != nil {
+				t.Errorf("a name that is free counts as unread: %+v", c)
+			}
+		})
+	}
+}
+
+// `mv x y` over y offline. When the server follows, y has its name in between, and a
+// teammate makes a new y. That one is unread here, and the old y is not: it goes away.
+func TestReplacedFileIsNotUnreadForTheNewOne(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.onServer("/y", moveBackup)
+	a.offline()
+	a.steps(stepMove("x", "y"))
+	n := 0
+	onSettle(t, func(after bool, call, name string) error {
+		if !after && call == "rename" {
+			if n++; n == 2 {
+				if err := os.WriteFile(filepath.Join(a.nas, "y"), teamTheirs, 0o644); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		return nil
+	})
+	a.online()
+	a.nothingWaits(20 * time.Second)
+	a.endsAs(map[string][]byte{"y": teamTheirs, "y (conflict)": moveOld})
 }

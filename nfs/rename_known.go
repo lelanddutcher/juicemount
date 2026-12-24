@@ -51,7 +51,7 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 				return errTheirs
 			}
 			if over, err = dest.lookedAt(d, to); err != nil {
-				return err
+				return notSent(err)
 			}
 			looked = true
 		}
@@ -75,7 +75,7 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 		}
 		if err = h.renameOver(src, over, func() error { return ends.rename(0) }); !errors.Is(err, errNameTaken) {
 			if errors.Is(err, errExpectNotSaid) {
-				return errFUSETimeout
+				return errNotSent
 			}
 			return err
 		}
