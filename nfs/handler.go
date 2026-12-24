@@ -5895,7 +5895,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// nothing to rename, and the upload replaces that file. Without a link no save is
 	// moved there now, also when its upload began (sent_files.go).
 	here := save.onlyHere(offline) || (offline && save.waits) || alone != nil
-	skipFUSERename = skipFUSERename || alone != nil
+	// A save that goes beside a version that it did not see: that version keeps the name.
+	beside := save.waits && save.base.Kind == metadata.SpoolBaseAtomicConflict && uploaded == nil && migrated > 0
+	skipFUSERename = skipFUSERename || alone != nil || beside
 	if migrated > 0 && uploaded == nil && here && (offline || destEntry != nil) {
 		skipFUSERename = true
 	}
@@ -6099,7 +6101,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// pub/sub AND peers) rebuilds the destination entry from the event alone,
 		// and without the discriminator it collapses a renamed symlink back to a
 		// 0644 regular file — re-clobbering the type the clone above preserved.
-		if alone != nil {
+		if alone != nil || beside {
 			return nil // it has not happened for anybody else yet
 		}
 		jfs.handler.publishEvent(metadata.MetadataEvent{

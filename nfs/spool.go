@@ -2640,11 +2640,14 @@ func (s *SpoolStore) followMigration(m metadata.SpoolPathMigration) *SpoolEntry 
 //   - anything weaker cannot authorize an in-place rewrite. Carry absent so
 //     an existing destination is preserved and publication becomes a conflict.
 //     Children of a directory rename stay absent.
+//   - atomic conflict: as absent. The save goes beside the version at its former
+//     name and never into it, and that version does not move (juiceFS.rename).
 func renamedSpoolBase(exact bool, old, dest metadata.SpoolBase) metadata.SpoolBase {
 	switch old.Kind {
 	case metadata.SpoolBasePresent:
 		return metadata.SpoolBase{Kind: metadata.SpoolBaseMoved, Ino: old.Ino, MtimeNs: old.MtimeNs, Len: old.Len}
-	case metadata.SpoolBaseAbsent:
+	case metadata.SpoolBaseAbsent, metadata.SpoolBaseAtomicConflict:
+		// The save is on this Mac only: it never writes into a file at its name.
 		if exact {
 			if dest.Kind == metadata.SpoolBaseReplace || dest.Kind == metadata.SpoolBaseAbsent {
 				dest.Keep = false // this save brings a file of its own
@@ -2654,10 +2657,6 @@ func renamedSpoolBase(exact bool, old, dest metadata.SpoolBase) metadata.SpoolBa
 				return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: dest.Ino, MtimeNs: dest.MtimeNs, CtimeNs: dest.CtimeNs, Len: dest.Len}
 			}
 			return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}
-		}
-	case metadata.SpoolBaseAtomicConflict:
-		if exact && dest.Kind == metadata.SpoolBaseAbsent {
-			return dest // it never writes into a file; at a free name it is on this Mac only
 		}
 	case metadata.SpoolBaseUnknown, metadata.SpoolBaseWeak:
 		if exact {
