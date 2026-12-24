@@ -131,7 +131,8 @@ disk never waits for it.
 - The history is part of the volume: `df` counts it, a dump of the metadata has it, and a backup of the whole volume copies each version
   as a full file. To leave it out, exclude `.juicemount/history/`.
 - It does not count in the size limit (quota) of a project folder. A restored copy does.
-- Do not change anything in `/.juicemount/history`. The folder is closed for normal users of a Mac (owner root, mode 0700). That is no
+- Do not change anything in `/.juicemount/history`. The folder is closed for normal users of a Mac (owner root, mode 0700, and
+  JuiceMount itself lets no program in). That is no
   protection against somebody who has the login of a Mac and means harm.
 - **Do not switch it on for a volume where other people have Mac logins**, until the server keeps Macs out of the history folder.
 - The settings are in `history.json` in the Manager's state folder.

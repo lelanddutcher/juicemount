@@ -67,6 +67,7 @@ func TestFileAtAgainstRedis(t *testing.T) {
 	entry := func(ino uint64) []byte { return binary.BigEndian.AppendUint64([]byte{1}, ino) }
 	attr := make([]byte, 71)
 	attr[1] = 1 << 4
+	binary.BigEndian.PutUint32(attr[3:], 502)
 	binary.BigEndian.PutUint64(attr[23:], 100)
 	binary.BigEndian.PutUint32(attr[31:], 5)
 	binary.BigEndian.PutUint64(attr[35:], 200)
@@ -78,7 +79,7 @@ func TestFileAtAgainstRedis(t *testing.T) {
 	folderAttr := append([]byte(nil), attr...)
 	folderAttr[1] = 2 << 4
 	db.Set(ctx, "i990003", folderAttr, 0)
-	want := FileNow{Inode: ino, Regular: true, Size: 77, MtimeNs: 100e9 + 5, CtimeNs: 200e9 + 6}
+	want := FileNow{Inode: ino, Regular: true, Size: 77, MtimeNs: 100e9 + 5, CtimeNs: 200e9 + 6, Owner: 502}
 	for _, expect := range []uint64{ino, other} {
 		if got, err := rc.FileAt(ctx, folder, "a", expect); err != nil || got != want {
 			t.Errorf("expecting %d: %+v, %v, want %+v", expect, got, err, want)

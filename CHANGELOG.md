@@ -4,6 +4,24 @@
 
 ### App
 
+- Every Mac of a team can change everything on the volume, whatever user number
+  its account has. macOS gives the first account of a Mac the number 501 and the
+  second one 502, and folders that the server made belong to user 0. A save into
+  a folder, or over a file, of another number was taken by the Mac and never got
+  to the server, and nobody was told. New files, saves, renames, deletes, new
+  folders, dates, rights and Finder tags now all arrive, also in folders with
+  private rights. A changed file keeps its owner; a new one belongs to the user
+  who made it. Bundled JuiceFS patch 0049, `-jm35`.
+- A read-only file is read-only on every Mac. Each Mac knew only the rights that
+  it had set itself and took all other files for writable, so an app could open
+  a teammate's read-only file and save. The rights now come from the server, and
+  the app that opens such a file for writing, or adds to a read-only folder, gets
+  the error at once. "Get Info" can still make it writable. A program that saves
+  by replacing the file can still do so, as on any disk. macOS may use an older
+  answer for up to a minute; a save made in that time becomes a copy beside the
+  read-only file.
+- A save that the server refuses because of the rights goes to the list of failed
+  saves within a minute, with the reason. It waited for a day before.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the

@@ -3750,6 +3750,9 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 // folder rename overtook is made again, and is JUKEBOX if that was no help.
 func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 	store, dir := jfs.handler.store, strings.TrimPrefix(dirname, "/")
+	if err := closedToPrograms(cleanNamespaceName(dir)); err != nil {
+		return nil, err
+	}
 	for range 2 {
 		mark := store.MovesEnded()
 		infos, err := jfs.readDir(dirname)
@@ -6634,6 +6637,18 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			"backend_errno", backendErrno, "backend_error", result.backendError)
 	}
 	return err
+}
+
+// AccessAsked implements internal/nfs.AccessObserver: the mirror may not have the
+// rights of the file from the volume yet (metadata/rights.go).
+func (jfs *juiceFS) AccessAsked(name string) {
+	rc := jfs.handler.redisClient.Load()
+	if rc == nil || pin.IsOffline() {
+		return
+	}
+	if e := jfs.handler.store.LookupByPath(strings.TrimPrefix(name, "/")); e != nil && !e.LocalOnly {
+		rc.AskRights(e.Inode)
+	}
 }
 
 // Ownership is not stored, but a SETATTR of it is the client's

@@ -763,29 +763,29 @@ func TestPublishPathDirectInPlaceAndRefusals(t *testing.T) {
 		t.Fatalf("mismatched inode was truncated: %q", got)
 	}
 
-	// 4. Read-only own file: openOwnReadOnlyInPlace restores write bit, truncates, restores 0444.
+	// 4. Read-only file of another user number: openOwnReadOnlyInPlace restores write bit, truncates, restores 0444.
 	roOrig := []byte("readonly-v1")
 	f.cl.mu.Lock()
-	roAttr := f.cl.add(60, "ro.sidecar", wire.Attr{
-		Type: 1, Mode: 0o444, Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()),
+	roAttr := f.cl.add(60, "._ro", wire.Attr{
+		Type: 1, Mode: 0o444, Uid: uint32(os.Geteuid()) + 1, Gid: uint32(os.Getegid()),
 		Nlink: 1, Size: uint64(len(roOrig)), Mtime: 1600 * 1e9, Ctime: 1600 * 1e9,
 	})
 	f.cl.data[roAttr.Inode] = append([]byte(nil), roOrig...)
 	f.cl.mu.Unlock()
-	if err := f.h.store.Insert(metadata.MakeEntry("w/ro.sidecar", false, int64(len(roOrig)), time.Unix(1600, 0), roAttr.Inode)); err != nil {
+	if err := f.h.store.Insert(metadata.MakeEntry("w/._ro", false, int64(len(roOrig)), time.Unix(1600, 0), roAttr.Inode)); err != nil {
 		t.Fatal(err)
 	}
 	roV2 := []byte("readonly-v2-rewritten")
-	eRO := f.createSpooledFile(t, "w/ro.sidecar", roV2, 0o444)
+	eRO := f.createSpooledFile(t, "w/._ro", roV2, 0o444)
 	drainOnce(t, f.drainer)
 	if row, _ := f.spool.Meta().Get(eRO.ID()); row == nil || row.DrainState != metadata.DrainDone {
 		t.Fatalf("read-only in-place row=%+v, want done", row)
 	}
-	roAfter, ok := f.cl.fileAttr("w/ro.sidecar")
+	roAfter, ok := f.cl.fileAttr("w/._ro")
 	if !ok || roAfter.Inode != roAttr.Inode || os.FileMode(roAfter.Mode).Perm() != 0o444 {
 		t.Fatalf("read-only after = %+v, want ino=%d mode=0444", roAfter, roAttr.Inode)
 	}
-	if got, _ := f.cl.fileBytes("w/ro.sidecar"); !bytes.Equal(got, roV2) {
+	if got, _ := f.cl.fileBytes("w/._ro"); !bytes.Equal(got, roV2) {
 		t.Fatalf("read-only bytes=%q want=%q", got, roV2)
 	}
 	if open := f.cl.openCount(); open != 0 {
