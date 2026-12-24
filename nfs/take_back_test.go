@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -92,7 +93,7 @@ func noUploadSteps(t *testing.T) {
 	t.Cleanup(func() { testUploadStep, drainPreInstallHook, drainPreOpenHook, testEndHashed = nil, nil, nil, nil })
 }
 
-var uploadSteps = []string{"checksum", "begin", "opening", "send", "dated", "naming", "named", "ending"}
+var uploadSteps = []string{"checksum", "begin", "opening", "send", "sent", "dated", "naming", "named", "ending"}
 
 // A copy pauses, and its upload begins. Then the program goes on. Whatever the upload
 // does at that moment, the WRITE does not wait for its end, the server gets the whole
@@ -211,6 +212,9 @@ func writeBetweenSteps(t *testing.T, a *offlineApp, size int, kind, change, step
 	if failed := a.failedRows(); failed != "" {
 		t.Error("failed saves: " + failed)
 	}
+	if n := a.drainer.metrics.Quarantined.Load(); n != 0 {
+		t.Errorf("%d files count as damaged", n)
+	}
 	a.noneKept()
 }
 
@@ -294,7 +298,7 @@ func TestAWriteStopsAnUploadInPlace(t *testing.T) {
 	const name = "clip.mov"
 	first, rest, old := patternedPayload(3<<20, 1), patternedPayload(300<<10, 2), patternedPayload(2<<20, 3)
 	whole := append(slices.Clone(rest), first[len(rest):]...)
-	for _, step := range []string{"begin", "opening", "send", "dated"} {
+	for _, step := range []string{"begin", "opening", "send", "sent", "dated"} {
 		for _, teammate := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/teammate %v", step, teammate), func(t *testing.T) {
 				noUploadSteps(t)
@@ -577,5 +581,57 @@ func TestACrashAfterASaveWasTakenBack(t *testing.T) {
 				t.Errorf("the local copy has %d bytes, %v; want %d", len(got), err, len(tc.has))
 			}
 		})
+	}
+}
+
+// The upload that lost its save sends no further block: each one takes the time of a slow
+// link, and the next upload waits for it. Nothing of it counts as a damaged file.
+func TestAStoppedUploadSendsNoMore(t *testing.T) {
+	noUploadSteps(t)
+	a := startOfflineApp(t)
+	const name = "clip.mov"
+	first, rest := patternedPayload(12<<20, 1), patternedPayload(256<<10, 2)
+	a.quick("the first part", func() bool { return a.c.save("/"+name, first) })
+	_, fh := a.c.lookup("/" + name)
+	c := a.dial()
+	var row int64
+	var after atomic.Int32
+	_, done := a.atStep(name, "send", func() { c.writeAt(fh, 0, rest) })
+	at := testUploadStep
+	testUploadStep = func(step string, r *metadata.SpoolRow) {
+		at(step, r)
+		if step != "send" {
+			return
+		}
+		if row == 0 {
+			row = r.ID
+		} else if r.ID == row {
+			after.Add(1)
+		}
+	}
+	a.spool.sweepOnce(0)
+	a.drainer.wakeNonBlocking()
+	<-done
+	a.ends(map[string][]byte{name: append(slices.Clone(rest), first[len(rest):]...)})
+	if n := after.Load(); n > 1 {
+		t.Errorf("the stopped upload went on for %d steps", n)
+	}
+	if n := a.drainer.metrics.Quarantined.Load(); n != 0 {
+		t.Errorf("%d files count as damaged", n)
+	}
+}
+
+// The checksum of a large save ends when a WRITE calls the end of the save off.
+func TestAChecksumThatNobodyNeedsEnds(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(file, make([]byte, 5<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	if _, n, err := hashSpoolFileUnless(file, func() bool { asked++; return asked > 2 }); !errors.Is(err, errHashOff) || n != 2<<20 {
+		t.Errorf("%d bytes, %v; want an end after 2 MiB", n, err)
+	}
+	if _, n, err := hashSpoolFileUnless(file, func() bool { return false }); err != nil || n != 5<<20 {
+		t.Errorf("%d bytes, %v", n, err)
 	}
 }

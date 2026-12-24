@@ -1788,13 +1788,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if tgt.keep > 0 {
 		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
 	}
-	takenBack := func() bool {
-		uploadStep("send", row)
-		return d.spool.isTakenBack(row.ID)
-	}
-	copyDst = supersededWriter{copyDst, takenBack, func() (bool, error) { return d.drainStillClaimed(row) }}
+	takenBack := func() bool { return d.spool.isTakenBack(row.ID) }
+	copyDst = supersededWriter{copyDst, func() bool { uploadStep("send", row); return takenBack() }, func() (bool, error) { return d.drainStillClaimed(row) }}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
+	uploadStep("sent", row)
 	if copyErr == nil && takenBack() {
 		copyErr = errSuperseded // what it read can be a mix of two versions
 	}
