@@ -329,7 +329,12 @@ func (a *offlineApp) ends(want map[string][]byte) {
 	if n := a.uploaded(100 * time.Millisecond); n != 0 {
 		a.t.Errorf("%d uploads left: %s", n, a.rows())
 	}
+	// An upload that is canceled gives the name free first and then removes its own file.
 	names, read := a.server()
+	for end := time.Now().Add(5 * time.Second); slices.ContainsFunc(names, drainStageName.MatchString) && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+		names, read = a.server()
+	}
 	for _, name := range names {
 		if _, ok := want[name]; !ok {
 			a.t.Errorf("the server also has %q", name)
