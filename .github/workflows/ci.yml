@@ -107,8 +107,8 @@ jobs:
           # before a drop is not an EIO. Patch 0031: the open-file refresh message.
           # Patch 0033: the control lane. Patch 0044: one exchange on a control
           # file never sees another. Patch 0045: the length of an idle writer.
-          # Patch 0048: what a rename may replace.
-          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl' ./pkg/vfs
+          # Patch 0048: what a rename may replace. Patch 0046: the ask-ahead message.
+          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl|TestJMAskAhead' ./pkg/vfs
           # Fork-owned packages (replacement guards, slice graph, engine helper,
           # signal policy) plus the non-Darwin FUSE rename-flag check.
           go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/...
@@ -123,9 +123,10 @@ jobs:
         # Patch 0019 (batched WATCH), the birth/replace guards, patch 0022
         # (reserved folder inodes), 0023 (batched rename) and 0025
         # (JMCreateFiles), 0028 (open round trips), 0031 (open-file refresh),
-        # 0036 (read compaction gate), 0048 (what a rename may replace), 0049
-        # (one owner) and etcd TLS with -race; then upstream's whole Redis metadata
-        # suite, which uses DB 10 (the smart-folder tests below flush it before use).
+        # 0036 (read compaction gate), 0046 (a rename with a guess, answers asked
+        # ahead, no quota walk), 0048 (what a rename may replace), 0049 (one owner)
+        # and etcd TLS with -race; then upstream's whole Redis metadata suite, which
+        # uses DB 10 (the smart-folder tests below flush it before use).
         env:
           JM_WATCH_BATCH_TEST_REDIS_URL: redis://127.0.0.1:6379/6
           JM_WATCH_BATCH_STRESS_REDIS_URL: redis://127.0.0.1:6379/5
@@ -134,7 +135,7 @@ jobs:
           # uses this Redis while the step runs.
           JM_WATCH_BATCH_CHAOS_REDIS_URL: redis://127.0.0.1:6379/4
         run: |
-          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestEtcdTLS' ./pkg/meta
+          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestEtcdTLS' ./pkg/meta
           go test -count=1 -race -run 'TestJMCreateFiles' ./pkg/vfs
           go test -count=1 -run 'TestRedisClient$' ./pkg/meta
       - name: Unit and integration-safe tests

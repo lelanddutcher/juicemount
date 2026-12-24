@@ -77,6 +77,7 @@ type Client struct {
 	// The peer's protocol version and capabilities from its latest hello.
 	peerMajor, peerMinor atomic.Int32
 	peerControl          atomic.Bool
+	peerResolve          atomic.Bool // the peer resolves a path in one round trip (OpResolve)
 	peerMeta             atomic.Bool
 	peerWrites           atomic.Bool
 }
@@ -153,6 +154,7 @@ func (cl *Client) noteHello(h wire.HelloReply) {
 	cl.peerMajor.Store(int32(h.ProtoMajor))
 	cl.peerMinor.Store(int32(h.ProtoMinor))
 	cl.peerControl.Store(slices.Contains(h.Ops, wire.OpControl.String()))
+	cl.peerResolve.Store(slices.Contains(h.Ops, wire.OpResolve.String()))
 	cl.peerMeta.Store(
 		slices.Contains(h.Ops, wire.OpLookup.String()) &&
 			slices.Contains(h.Ops, wire.OpReadDir.String()) &&
@@ -190,6 +192,12 @@ func (cl *Client) SupportsControl() bool {
 // advertises lookup, readdir, readlink and statfs in its hello (engine-direct step 4).
 func (cl *Client) SupportsMeta() bool {
 	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 3 && cl.peerMeta.Load()
+}
+
+// SupportsResolve reports whether the peer resolves a whole path in one
+// metadata round trip (OpResolve in its hello; juicefs patch 0046).
+func (cl *Client) SupportsResolve() bool {
+	return cl.SupportsMeta() && cl.peerResolve.Load()
 }
 
 // SupportsWrites reports whether the peer speaks protocol 1.4 or later, is not
@@ -368,6 +376,8 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 		supported = cl.SupportsControl()
 	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS:
 		supported = cl.SupportsMeta()
+	case wire.OpResolve:
+		supported = cl.SupportsResolve()
 	case wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr,
 		wire.OpSymlink, wire.OpLink, wire.OpCreate, wire.OpWrite, wire.OpFsync:
 		supported = cl.SupportsWrites()
@@ -545,6 +555,13 @@ func (cl *Client) Lookup(ctx context.Context, parent uint64, name string) (wire.
 	return r.Attr, nil
 }
 
+// Resolve walks path (names separated by "/") from parent in one metadata
+// round trip. ENOTSUP: the helper cannot, and the caller walks by Lookup.
+func (cl *Client) Resolve(ctx context.Context, parent uint64, path string) (wire.Attr, error) {
+	r, err := exchangeJSON[wire.LookupReply](cl, ctx, wire.ClassMeta, wire.OpResolve, wire.ResolveRequest{Parent: parent, Path: []byte(path)})
+	return r.Attr, err
+}
+
 // ReadDir lists directory entries on ClassMeta using snapshot cookies and
 // AfterName fallback. For the initial call pass offset=0, cookieVerf=0,
 // afterName=nil; for subsequent pages pass the previous reply's NextOffset,
@@ -661,6 +678,17 @@ func (cl *Client) Rmdir(ctx context.Context, parent uint64, name string) error {
 func (cl *Client) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
 	return cl.exchangeEmpty(ctx, wire.ClassMeta, wire.OpRename, wire.RenameRequest{
 		Parent: parent, Name: []byte(name), NewParent: newParent, NewName: []byte(newName), Flags: flags,
+	})
+}
+
+// RenameGuessed is Rename with the inodes that the caller has for the old name
+// (src) and the new one (dst; 0: none). The helper then reads what the rename
+// needs in one round trip. A wrong guess costs round trips and changes nothing
+// else; a helper without juicefs patch 0046 ignores it.
+func (cl *Client) RenameGuessed(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32, src, dst uint64, dstDir bool) error {
+	return cl.exchangeEmpty(ctx, wire.ClassMeta, wire.OpRename, wire.RenameRequest{
+		Parent: parent, Name: []byte(name), NewParent: newParent, NewName: []byte(newName), Flags: flags,
+		Guess: src != 0, Src: src, Dst: dst, DstDir: dstDir,
 	})
 }
 

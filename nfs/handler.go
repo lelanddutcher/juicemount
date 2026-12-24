@@ -67,6 +67,9 @@ type JuiceMountHandler struct {
 	// (content_refresh.go); refreshLengthCount counts its entries.
 	refreshLengths     sync.Map
 	refreshLengthCount atomic.Int64
+	// askAhead counts the questions that a rename asked juicefs ahead of the
+	// kernel (ask_ahead.go).
+	askAhead           askAheadState
 	readahead          *ReadaheadManager
 	memBuf             *MemoryBuffer
 	redisClient        atomic.Pointer[metadata.RedisClient] // for publishing events
@@ -75,6 +78,7 @@ type JuiceMountHandler struct {
 	endedInodes        inodeSet                             // files whose name this client took away (noteEnded)
 	ghostFolders       lookedForGhosts                      // folders read again for their "._" files (ghost_sidecar.go)
 	testRenameObserved func()                               // before a rename captures the rows it read
+	testUploadedLook   func()                               // before uploadedAt asks the volume
 	pinStore           atomic.Pointer[pin.Store]            // optional; gates reads when offline mode is on
 	presence           atomic.Pointer[PresenceTracker]      // optional; who-has-this-open (Tier-1 #3)
 	thumbWarmer        atomic.Pointer[ThumbWarmer]          // optional (#1 hydration pack); nil-safe
@@ -5675,6 +5679,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			return err
 		}
 	}
+	// From here on the volume is asked. Through the mount, the kernel's
+	// questions about both paths get their answers in one round trip, ahead
+	// (ask_ahead.go). The question travels during the local steps below;
+	// asked() waits for its answer before the first step that needs the kernel.
+	asked := jfs.handler.askAheadRename(oldpath, newpath, oldEntry, destEntry)
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		if err := spool.meta.CheckReplacementUnder(oldpath, newpath); err != nil {
 			return err
@@ -5733,6 +5742,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// stops here too, before something is lost.
 	if spool := jfs.handler.spool.Load(); spool != nil && oldpath != newpath && !pendingSource && alone == nil &&
 		(oldEntry == nil || spool.waitsForUpload(newpath)) && !spool.waitsForUpload(oldpath) {
+		asked()
 		if _, err := jfs.handler.lstatErr(oldpath); err != nil {
 			return err
 		}
@@ -5741,7 +5751,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// volume. It moves too, or its old name stays there for everyone.
 	var uploaded *uploadedAtName
 	if oldpath != newpath && !pendingSource && (oldEntry == nil || !oldEntry.IsDir) {
-		if uploaded, err = jfs.handler.uploadedAt(oldpath); err != nil {
+		if uploaded, err = jfs.handler.uploadedAt(oldpath, asked); err != nil {
 			return err // nothing has changed yet
 		}
 	}
@@ -5845,10 +5855,17 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// known-nonexistent remote probe with another remote Lstat would preserve the
 	// very head-of-line delay this fast path removes.
 	skipFUSERename := false
-	move := jfs.handler.fsRename
+	// The mirror's numbers for both names go with the rename as a guess, so
+	// that it reads what it needs in one round trip (engine_direct_path.go).
+	guess := renameGuess{src: jfs.handler.serverNumber(oldEntry), dst: jfs.handler.serverNumber(destEntry), dstDir: destEntry != nil && destEntry.IsDir}
+	move := func(from, to string) error {
+		asked()
+		return jfs.handler.fsRenameGuessed(from, to, guess)
+	}
 	if oldEntry != nil && oldEntry.Mode.IsRegular() && (destEntry == nil || destEntry.Mode.IsRegular()) && oldpath != newpath {
 		move = func(from, to string) error {
-			return jfs.handler.renameKnown(from, to, shownFile{entry: destEntry, save: destSave})
+			asked()
+			return jfs.handler.renameKnown(from, to, shownFile{entry: destEntry, save: destSave}, guess)
 		}
 	}
 	if migrated > 0 && oldEntry != nil && !oldEntry.IsDir && oldEntry.LocalOnly && destEntry == nil {
@@ -5860,6 +5877,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			// A file that the mirror does not list is another client's: it
 			// stays, and the save becomes a conflict copy beside it.
 			move = func(from, to string) error {
+				asked()
 				err := d.nsRename(d.nsRoute(), from, to, wire.RenameFlagNoReplace)
 				if errors.Is(err, os.ErrExist) {
 					jmlog.Warn("rename: another client's file has the new name; the file of this save keeps its old one on the volume", "old", from, "new", to)

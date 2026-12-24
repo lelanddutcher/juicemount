@@ -1,31 +1,27 @@
 --- a/pkg/meta/interface.go
 +++ b/pkg/meta/interface.go
-@@ -75,6 +75,10 @@
- 	// pages after another client changed it (JuiceMount patch 0031,
- 	// pkg/vfs/jm_refresh.go).
- 	JMRefreshInode = 1107
+@@ -79,6 +79,9 @@
+ 	// kernel is about to look up for a rename (JuiceMount patch 0046,
+ 	// pkg/vfs/jm_ask_ahead.go). Only a mount takes it.
+ 	JMAskAhead = 1108
 +	// JMRenameExpect says what the file that a rename replaces must still be
-+	// (JuiceMount patch 0048, pkg/vfs/jm_rename_expect.go). 1108 is
-+	// JMAskAhead (patch 0046).
++	// (JuiceMount patch 0048, pkg/vfs/jm_rename_expect.go).
 +	JMRenameExpect = 1109
  )
  
  const (
 --- a/pkg/meta/redis.go
 +++ b/pkg/meta/redis.go
-@@ -92,8 +92,9 @@
- 	*baseMeta
- 	rdb        redis.UniversalClient
- 	prefix     string
--	shaLookup  string // The SHA returned by Redis for the loaded `scriptLookup`
--	shaResolve string // The SHA returned by Redis for the loaded `scriptResolve`
-+	shaLookup  string          // The SHA returned by Redis for the loaded `scriptLookup`
-+	shaResolve string          // The SHA returned by Redis for the loaded `scriptResolve`
-+	jmExpect   jmRenameExpects // JuiceMount (patch 0048)
+@@ -96,6 +96,8 @@
+ 	shaResolve string // The SHA returned by Redis for the loaded `scriptResolve`
+ 	// JuiceMount (patch 0046): answers asked ahead and rename guesses.
+ 	jmAhead jmAhead
++	// JuiceMount (patch 0048): what a rename may replace.
++	jmExpect jmRenameExpects
  }
  
  var _ Meta = &redisMeta{}
-@@ -1809,6 +1810,8 @@
+@@ -1829,6 +1831,8 @@
  	var dtyp uint8
  	var tattr Attr
  	var newSpace, newInode int64
@@ -34,7 +30,7 @@
  	keys := []string{m.inodeKey(parentSrc), m.entryKey(parentSrc), m.inodeKey(parentDst), m.entryKey(parentDst)}
  	if isTrash(parentSrc) {
  		// lock the parentDst
-@@ -2001,6 +2004,16 @@
+@@ -2051,6 +2055,16 @@
  			return syscall.EACCES
  		}
  
@@ -51,7 +47,7 @@
  		var supdate, dupdate bool
  		now := time.Now()
  		if dino > 0 {
-@@ -2101,6 +2114,9 @@
+@@ -2156,6 +2170,9 @@
  			*tAttr = tattr
  		}
  
@@ -90,10 +86,10 @@
  // returns its raw reply bytes, propagating ctx cancellation to meta.Context.
  func (v *VFS) HandleJMControl(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
  	if ctx != nil && ctx.Err() != nil {
-@@ -723,6 +725,9 @@
- 	case meta.JMRefreshInode:
- 		// JuiceMount patch 0031 (jm_refresh.go).
- 		v.jmRefreshMsg(ctx, r, out)
+@@ -726,6 +728,9 @@
+ 	case meta.JMAskAhead:
+ 		// JuiceMount patch 0046 (jm_ask_ahead.go).
+ 		v.jmAskAheadMsg(ctx, r, out)
 +	case meta.JMRenameExpect:
 +		// JuiceMount patch 0048 (jm_rename_expect.go).
 +		v.jmRenameExpectMsg(r, out)

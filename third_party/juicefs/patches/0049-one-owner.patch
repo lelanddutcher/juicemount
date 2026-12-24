@@ -128,7 +128,7 @@
  func DefaultConf() *Config {
 --- a/pkg/meta/redis.go
 +++ b/pkg/meta/redis.go
-@@ -1612,7 +1612,7 @@
+@@ -1633,7 +1633,7 @@
  		}
  		if rs[1] != nil {
  			m.parseAttr([]byte(rs[1].(string)), attr)
@@ -137,7 +137,7 @@
  				return syscall.EACCES
  			}
  			if (attr.Flags&FlagAppend) != 0 || (attr.Flags&FlagImmutable) != 0 {
-@@ -1758,7 +1758,7 @@
+@@ -1779,7 +1779,7 @@
  		}
  		if rs[1] != nil {
  			m.parseAttr([]byte(rs[1].(string)), &attr)
@@ -146,7 +146,7 @@
  				return syscall.EACCES
  			}
  			if trash > 0 {
-@@ -1999,8 +1999,8 @@
+@@ -2050,8 +2050,8 @@
  		if (sattr.Flags&FlagAppend) != 0 || (sattr.Flags&FlagImmutable) != 0 || (dattr.Flags&FlagImmutable) != 0 || (iattr.Flags&FlagAppend) != 0 || (iattr.Flags&FlagImmutable) != 0 {
  			return syscall.EPERM
  		}
@@ -157,7 +157,7 @@
  			return syscall.EACCES
  		}
  
-@@ -2065,7 +2065,7 @@
+@@ -2121,7 +2121,7 @@
  					}
  				}
  			}
@@ -166,7 +166,7 @@
  				return syscall.EACCES
  			}
  		} else {
-@@ -2073,7 +2073,7 @@
+@@ -2129,7 +2129,7 @@
  				return syscall.ENOENT
  			}
  		}
@@ -175,7 +175,7 @@
  			return syscall.EACCES
  		}
  
-@@ -5027,7 +5027,7 @@
+@@ -5083,7 +5083,7 @@
  		attr := &Attr{}
  		m.parseAttr(val, attr)
  

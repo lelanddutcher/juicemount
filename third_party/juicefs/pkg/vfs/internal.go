@@ -725,6 +725,9 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 	case meta.JMRefreshInode:
 		// JuiceMount patch 0031 (jm_refresh.go).
 		v.jmRefreshMsg(ctx, r, out)
+	case meta.JMAskAhead:
+		// JuiceMount patch 0046 (jm_ask_ahead.go).
+		v.jmAskAheadMsg(ctx, r, out)
 	case meta.JMRenameExpect:
 		// JuiceMount patch 0048 (jm_rename_expect.go).
 		v.jmRenameExpectMsg(r, out)

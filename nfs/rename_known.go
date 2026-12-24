@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 
 	"golang.org/x/sys/unix"
 
@@ -35,19 +34,16 @@ type shownFile struct {
 
 // renameKnown renames the server's file from over the file that this Mac shows at
 // to. errTheirs: another one is there, and nothing was renamed.
-func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile) error {
-	d := h.drainer.Load()
+func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess renameGuess) error {
+	ends, d := h.renameEnds(from, to, guess), h.drainer.Load()
 	if d == nil || h.redisClient.Load() == nil || pin.IsOffline() {
-		return h.fsRename(from, to) // a folder that stands for the volume (tests), or a refusal
+		return ends.rename(0) // a folder that stands for the volume (tests), or a refusal
 	}
-	fi, err := h.lstatErr(from)
-	if err != nil {
-		return err
-	}
-	src, rename := statInode(fi), func() error { return h.fsRename(from, to) }
 	if spool := h.spool.Load(); spool != nil && !dest.save.waits && spool.conflicts.unseen(to, h) != nil {
 		return errTheirs
 	}
+	var src uint64
+	var err error
 	over, known := dest.shown(h)
 	for looked := false; ; {
 		if !known {
@@ -59,16 +55,25 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile) error {
 			}
 			looked = true
 		}
-		if over.Inode == 0 {
-			if err = h.fsRenameNew(from, to); errors.Is(err, os.ErrExist) {
+		ends.guess.dst = over.Inode
+		if over.Inode == 0 { // the rename itself says whether the file is still there
+			if err = ends.rename(wire.RenameFlagNoReplace); errors.Is(err, os.ErrExist) {
 				return errTheirs
 			}
 			return err
 		}
-		if over.Inode == src {
-			return rename() // one file under two names
+		if src == 0 {
+			fi, err := ends.look()
+			if err != nil {
+				return err
+			}
+			src = statInode(fi)
+			ends.guess.src = src
 		}
-		if err = h.renameOver(src, over, rename); !errors.Is(err, errNameTaken) {
+		if over.Inode == src {
+			return ends.rename(0) // one file under two names
+		}
+		if err = h.renameOver(src, over, func() error { return ends.rename(0) }); !errors.Is(err, errNameTaken) {
 			if errors.Is(err, errExpectNotSaid) {
 				return errFUSETimeout
 			}
@@ -182,21 +187,7 @@ func (d *Drainer) saveIsAbout(rt drainRoute, save localSave, dest string, now *u
 
 // fsRenameNew renames a file of the volume to a name that must be free.
 func (h *JuiceMountHandler) fsRenameNew(from, to string) error {
-	me, we := h.writeRoute()
-	if we == nil {
-		return drainRenameNoReplace(filepath.Join(h.fusePath, from), filepath.Join(h.fusePath, to))
-	}
-	ctx, cancel := foregroundCtx()
-	defer cancel()
-	op, ob, err := h.writeParent(ctx, me, from)
-	if err != nil {
-		return notSent(err)
-	}
-	np, nb, err := h.writeParent(ctx, me, to)
-	if err != nil {
-		return notSent(err)
-	}
-	return foregroundErr(we.Rename(ctx, op, ob, np, nb, wire.RenameFlagNoReplace))
+	return h.renameEnds(from, to, renameGuess{}).rename(wire.RenameFlagNoReplace)
 }
 
 // renameBeside gives the server's file from, which cannot have the name to, a

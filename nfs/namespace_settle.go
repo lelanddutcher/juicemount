@@ -434,7 +434,7 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 		return false, err
 	}
 	if oldInfo != nil && localMoved && !h.waitsHere(oldpath) && *source != 0 && statInode(oldInfo) == *source {
-		err := h.renameKnown(oldpath, newpath, shownFile{entry: h.store.LookupByPath(newpath)})
+		err := h.renameKnown(oldpath, newpath, shownFile{entry: h.store.LookupByPath(newpath)}, renameGuess{src: *source})
 		if errors.Is(err, errTheirs) {
 			err = h.leaveUploaded(oldpath, newpath, h.localSave(newpath))
 			*source = 0
