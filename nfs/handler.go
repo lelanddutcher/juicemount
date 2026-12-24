@@ -5109,7 +5109,7 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 		if err := jfs.handler.cacheBackendError(); err != nil {
 			return nil, err
 		}
-		fd, err := jfs.handler.fdPool.GetWrite(fullPath, flag|syscall.O_NOFOLLOW, perm) // never through a link that took the name
+		fd, err := jfs.handler.fdPool.GetWrite(fullPath, flag, perm)
 		if err != nil {
 			return nil, err
 		}

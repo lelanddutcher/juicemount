@@ -159,23 +159,25 @@ func TestChmodOfWhatNobodyMayRead(t *testing.T) {
 }
 
 // A write into a file whose name a teammate gave to a link stops. It does not reach
-// what the link points to.
+// what the link points to, and does not empty it.
 func TestInPlaceWriteDoesNotFollowALink(t *testing.T) {
-	jfs, _, _, root, _ := startStaleVolume(t)
-	name, target := filepath.Join(root, "clip.mov"), filepath.Join(t.TempDir(), "private.txt")
-	putListed(t, jfs, name, "clip.mov", []byte("the clip"))
-	if err := errors.Join(os.WriteFile(target, []byte("private"), 0o600), os.Remove(name), os.Symlink(target, name)); err != nil {
-		t.Fatal(err)
-	}
-	f, err := jfs.OpenFile("clip.mov", os.O_RDWR, 0o644)
-	if err == nil {
-		_, err = f.Write([]byte("changed"))
-		_ = f.Close()
-	}
-	if err == nil {
-		t.Error("the write says done")
-	}
-	if got, rerr := os.ReadFile(target); rerr != nil || string(got) != "private" {
-		t.Errorf("the target of the link has %q, %v", got, rerr)
+	for _, flag := range []int{0, os.O_TRUNC} {
+		jfs, _, _, root, _ := startStaleVolume(t)
+		name, target := filepath.Join(root, "clip.mov"), filepath.Join(t.TempDir(), "private.txt")
+		putListed(t, jfs, name, "clip.mov", []byte("the clip"))
+		if err := errors.Join(os.WriteFile(target, []byte("private"), 0o600), os.Remove(name), os.Symlink(target, name)); err != nil {
+			t.Fatal(err)
+		}
+		f, err := jfs.OpenFile("clip.mov", os.O_RDWR|flag, 0o644)
+		if err == nil {
+			_, err = f.Write([]byte("changed"))
+			_ = f.Close()
+		}
+		if err == nil {
+			t.Error("the write says done")
+		}
+		if got, rerr := os.ReadFile(target); rerr != nil || string(got) != "private" {
+			t.Errorf("flag %#x: the target of the link has %q, %v", flag, got, rerr)
+		}
 	}
 }
