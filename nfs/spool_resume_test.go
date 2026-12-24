@@ -626,3 +626,41 @@ func TestSaveByRenameThenAnOrdinaryQuit(t *testing.T) {
 		t.Fatalf("a rename that was whole is named for settling: %v", left)
 	}
 }
+
+// After a stop of the machine nobody can continue a save. One that wrote into
+// a file of the server is set aside, with a good record too: the record says
+// which bytes are safe, not that the program had written all of its file. A
+// half file must not replace a whole one. The same save is uploaded after a
+// crash of the service alone, where its program is still there.
+func TestSaveIntoAServerFileIsSetAsideAfterAMachineStop(t *testing.T) {
+	other := [16]byte{7, 7}
+	body := randomBytes(21, 1<<20)
+	onServer := metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: 4242, MtimeNs: 1, CtimeNs: 2, Len: 3 << 20}
+	save := func(r *crashRig) {
+		probe := spoolBaseProbe(func(string) (metadata.SpoolBase, uint64) { return onServer, 0 })
+		r.spool.baseProbe.Store(&probe)
+		e := r.create("edit.prproj")
+		r.write(e, 0, body)
+		r.commit(e)
+	}
+
+	r := newCrashRig(t)
+	save(r)
+	testBootID.Store(&other)
+	defer testBootID.Store(nil)
+	report := r.start(false)
+	row := r.row("edit.prproj")
+	if report.WritingResumed != 0 || report.SetAside != 1 || row.DrainState != metadata.DrainFailed || row.QualificationHold != savedButUnproved {
+		t.Fatalf("after a machine stop: report %+v, row %s %q", report, row.DrainState, row.QualificationHold)
+	}
+	if got, err := os.ReadFile(row.SpoolFile); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("the bytes of the save that was set aside are not kept (%d, %v)", len(got), err)
+	}
+
+	testBootID.Store(nil)
+	r = newCrashRig(t)
+	save(r)
+	if report := r.start(true); report.WritingResumed != 1 || report.SetAside != 0 {
+		t.Fatalf("after a crash of the service: report %+v", report)
+	}
+}
