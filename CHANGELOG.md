@@ -19,6 +19,9 @@
 - After a conflict the file can be changed again on that Mac. Until now every
   save, rename and delete of it ended with "input/output error", and `cp` over
   it with "read-only file system", also after a restart.
+- The same holds when a teammate saves while you have the document open for longer.
+  When nobody on this Mac has read the teammate's version, your next save goes
+  beside it. Before, it replaced that version as soon as the file list showed it.
 - Some apps save by moving the old file away, putting the new one in its place and
   deleting the old one. When a teammate had saved a moment before, that deleted
   the teammate's version. Now it stays as "NAME (conflict teammate DATE)", also

@@ -31,11 +31,13 @@ import (
 // file that it is about to remove. Another one than that goes to a conflict copy of
 // NAME, and the program gets its answer.
 //
-// The list can also show the teammate's version already, seconds before the program
-// saves, and the program still has the one that it read. So this Mac remembers the
-// file that was read or saved here last at a name (lastUsed). When the name has
-// another one that nobody here read, that is a teammate's too. Without a memory of
-// the name, after a start for example, the file that the list shows counts.
+// The list can also show the teammate's version already, seconds or hours before the
+// program saves, and the program still has the one that it read. So this Mac
+// remembers the file that was read or saved here last at a name (lastUsed). When the
+// name has another one that nobody here read, that is a teammate's too, for every
+// way to save by a rename (unopened). Any READ counts: some programs read only parts
+// of what they open. Without a memory of the name, after a start for example, the
+// file that the list shows counts.
 //
 // The look costs one question to the server, for a save of this kind only: the file
 // was renamed at this Mac a moment ago, and its former name has a file again.
@@ -126,6 +128,17 @@ func (m *movedAway) forget(name string) {
 	m.mu.Lock()
 	delete(m.files, name)
 	m.mu.Unlock()
+}
+
+// unopened reports that the list shows a teammate's file at a name, that this Mac read
+// or saved another one there before, and that nobody here has read this one. A
+// program can still have the one before.
+func (h *JuiceMountHandler) unopened(e *metadata.Entry) bool {
+	if h == nil || e == nil || !e.Mode.IsRegular() || e.LocalOnly || e.Size == 0 {
+		return false
+	}
+	used, file := h.used.at(e.Path), h.fileOf(e.Inode)
+	return used != 0 && file != 0 && !syntheticInode(file) && used != file
 }
 
 // noteSaveSent records the server's file of a finished upload: a program here has it.

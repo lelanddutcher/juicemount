@@ -621,6 +621,50 @@ func TestSaveThatMovesTheOldVersionAway(t *testing.T) {
 			})
 		}
 	}
+	for _, first := range []string{"read", "saved"} {
+		for _, then := range []string{"nobody read it", "somebody read its head"} {
+			for _, way := range []string{"an upload", "uploaded, then renamed", "cp"} {
+				t.Run("listed already, "+first+", "+then+", "+way, func(t *testing.T) {
+					e := startTwoEditors(t, size)
+					if e.read(e.name); first == "saved" {
+						e.save(more)
+						e.drain()
+					}
+					swapFile(t, e.dest, theirs)
+					listAsFeed(t, e.jfs, e.dest, e.name)
+					e.jfs.handler.onContentInvalidated(e.name, false)
+					if then != "nobody read it" {
+						f, err := e.jfs.Open(e.name)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if _, err := f.ReadAt(make([]byte, 10), 0); err != nil {
+							t.Fatal(err)
+						}
+						f.Close()
+					}
+					switch way {
+					case "an upload":
+						e.save(mine)
+					case "cp":
+						simulateNFSCreateThenWrite(t, e.jfs, e.name, mine, 1<<20)
+					default:
+						simulateNFSCreateThenWrite(t, e.jfs, e.name+".tmp", mine, 1<<20)
+						e.drain()
+						if err := e.jfs.Rename(e.name+".tmp", e.name); err != nil {
+							t.Fatal(err)
+						}
+					}
+					e.drain()
+					if then == "nobody read it" && way != "cp" {
+						e.ends(theirs, mine)
+					} else {
+						e.ends(mine)
+					}
+				})
+			}
+		}
+	}
 	t.Run("the user moves a file and deletes it", func(t *testing.T) {
 		e := startTwoEditors(t, size)
 		e.k.change(e.dest, func(dest string) { swapFile(t, dest, theirs) })
