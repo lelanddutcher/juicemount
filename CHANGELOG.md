@@ -38,11 +38,16 @@
 - The folder in /Volumes is closed to writing from its first moment. When the
   very first start stopped halfway, it could stay open without a volume, and
   copies into it would have gone to the Mac's own disk.
-- As a last safety net, macOS itself gives up a volume that got no answer at all
-  for 5 minutes, and JuiceMount mounts it again when it can. Before, a dead volume
-  could block Finder until the Mac restarted when the eject helper hung too. A
-  server that is away does not end the volume. `JM_NFS_DEADTIMEOUT` (60 to 3600
-  seconds, 0 for never) changes it.
+- As a last safety net, macOS itself removes a volume that got no answer at all
+  for 5 minutes. Files that are open on it then get an error, and data that macOS
+  had not sent yet is lost. JuiceMount mounts the volume again when its service
+  runs again, also when that service only stood still. Before, a dead volume could
+  block Finder until the Mac restarted when the eject helper hung too. A server
+  that is away does not end the volume. `JM_NFS_DEADTIMEOUT` (60 to 3600 seconds,
+  0 for never) changes it; `docs/mount-folder.md` says how.
+- A Stop that macOS carried out stays a Stop, also when JuiceMount cannot read the
+  list of mounts right after it. The menu then says that the state of the volume is
+  not known. It could say "The volume stays on" and bring the volume back later.
 - A background service that ended while a program still wrote to the volume could
   hang in its end, with the volume, until the Mac restarted: every later unmount
   waited behind one ordinary try. The eject helper and the leftover process now
