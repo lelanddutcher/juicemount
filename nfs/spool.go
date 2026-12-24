@@ -920,7 +920,6 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		entry.writing.Store(true)
 		entry.lastWrite.Store(time.Now().UnixNano())
 		entry.readDateLocked()
-		s.ended.note(endedKey(spoolFile), endedNote{}) // empty, unless a WRITE comes
 		s.index.Insert(nfsPath, entry)
 		s.revokeConflictRead(nfsPath)
 		shard.Unlock()

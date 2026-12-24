@@ -68,6 +68,7 @@ type endedNote struct {
 type endedLog struct {
 	path     string
 	lastCall atomic.Int64 // the last WRITE or COMMIT for any save (UnixNano)
+	resends  atomic.Int64 // until then a WRITE that was told to come later can come (UnixNano)
 
 	mu      sync.Mutex
 	f       *os.File
@@ -98,6 +99,14 @@ func endedKey(spoolFile string) uint64 {
 func (l *endedLog) busy() {
 	if l != nil {
 		l.lastCall.Store(time.Now().UnixNano())
+	}
+}
+
+// awaits: a WRITE was told to come later. Until then the client's silence says
+// nothing: it waits because it was asked to.
+func (l *endedLog) awaits(until time.Time) {
+	if l != nil && until.UnixNano() > l.resends.Load() {
+		l.resends.Store(until.UnixNano())
 	}
 }
 
@@ -161,7 +170,7 @@ func (l *endedLog) flush(all bool) bool {
 	}
 	l.flushMu.Lock()
 	defer l.flushMu.Unlock()
-	quiet := all || time.Since(time.Unix(0, l.lastCall.Load())) >= endedQuiet
+	quiet := all || time.Since(time.Unix(0, l.lastCall.Load())) >= endedQuiet && time.Now().UnixNano() > l.resends.Load()
 	l.mu.Lock()
 	batch := make(map[uint64]endedNote)
 	var b []byte

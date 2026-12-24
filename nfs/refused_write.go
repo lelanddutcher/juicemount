@@ -211,6 +211,7 @@ func (e *SpoolEntry) holdForAnswer(hold bool) {
 }
 
 func (e *SpoolEntry) awaitWrite(file uint64, bytes *byteRange, until time.Time) {
+	e.endedLog().awaits(until)
 	a := &e.awaited
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -433,6 +433,7 @@ func TestSaveIntoAServerFileNeedsItsEnd(t *testing.T) {
 func TestCreatedFileWithoutItsClient(t *testing.T) {
 	r := newCrashRig(t)
 	r.create("copy.txt")
+	r.silent() // a busy machine can take seconds before the first WRITE
 	r.start(false)
 	r.wantAside("created only", "copy.txt", 0)
 	r = newCrashRig(t)
@@ -448,6 +449,19 @@ func TestCreatedFileWithoutItsClient(t *testing.T) {
 		t.Fatalf("report %+v", report)
 	}
 	wantRow(t, r.closed("touched.txt"), metadata.DrainReady, nil)
+}
+
+// A client that was told to send a WRITE later is silent because it waits.
+func TestSilenceOfAClientThatWaitsSaysNothing(t *testing.T) {
+	r := newCrashRig(t)
+	e := r.create("copy.mov")
+	r.write(e, 0, randomBytes(102, 4<<20))
+	r.commit(e)
+	e.awaitWrite(1, &byteRange{4 << 20, 5 << 20}, time.Now().Add(refusedWriteGap))
+	r.silent()
+	if report := r.start(false); report.SetAside != 1 {
+		t.Fatalf("half a copy counts as finished: %+v", report)
+	}
 }
 
 // Dates cost one flush together, and a power cut after it keeps each of them, of
