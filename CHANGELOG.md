@@ -29,6 +29,9 @@
   of the volume. When the volume is unmounted, the old results and the folder
   choice go away. The "._" files that macOS writes next to a file are no longer
   in the results.
+- `ln a b` on the volume says "Operation not supported", as on other volumes without
+  hard links. Before, it said "RPC struct is bad", and the volume told programs that
+  it has hard links.
 
 ### Server
 

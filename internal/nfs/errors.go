@@ -248,6 +248,9 @@ var (
 	opAttrErrorFormatter  = errFormatterWithBody(opAttrErrorBody[:])
 	wccDataErrorBody      = [8]byte{}
 	wccDataErrorFormatter = errFormatterWithBody(wccDataErrorBody[:])
+	// LINK3resfail: post_op_attr of the file, wcc_data of the folder.
+	linkErrorBody      = [12]byte{}
+	linkErrorFormatter = errFormatterWithBody(linkErrorBody[:])
 )
 
 // nfsStatusErrorFrom guarantees an error is reply-encodable at the NFS
