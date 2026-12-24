@@ -19,6 +19,11 @@ import (
 // closed to writing: a program that goes on writing gets an error and does not
 // fill the Mac's own disk unnoticed.
 //
+// Nothing opens the folder by itself, also not a Stop or a Quit: a copy that
+// still runs would go on into it, and macOS removes an empty folder at the next
+// restart, so the next Start would need a password. JuiceMount up to 0.5.2
+// refuses the marker; docs/mount-folder.md has the line that opens the folder.
+//
 // Every step below leaves something that the next start accepts: an open or a
 // closed folder, with or without the marker, with or without other files.
 const (
@@ -308,32 +313,6 @@ func openOwnFolderAt(dir int, name string) (int, error) {
 		return -1, err
 	}
 	return fd, nil
-}
-
-// ReleaseFolder gives the folder back as JuiceMount up to 0.5.2 expects it:
-// empty and open. Call it only while nothing is mounted there. A folder that
-// holds anything else stays as it is.
-func ReleaseFolder(path string) error {
-	g, err := openOwnedTarget(path)
-	if err != nil {
-		return err
-	}
-	defer g.Close()
-	return g.release()
-}
-
-func (g *targetGuard) release() error {
-	found, marked, err := g.contents()
-	if err != nil {
-		return err
-	}
-	if len(found) != 0 {
-		return &OccupiedError{Path: filepath.Join(g.parentPath, g.name), Names: found, Cause: errors.New("not tried")}
-	}
-	if err := unix.Fchmod(g.leaf, openFolder); err != nil || !marked {
-		return err
-	}
-	return unix.Unlinkat(g.leaf, MountMarker, 0)
 }
 
 // freeToHandOver is the rule of the administrator step for what is in the
