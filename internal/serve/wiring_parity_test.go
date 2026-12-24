@@ -21,6 +21,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
+	"github.com/lelanddutcher/juicemount/nfs"
 )
 
 const fakeVolumeSettingJSON = `{"UUID":"11111111-1111-4111-8111-111111111111","BlockSize":4096}`
@@ -515,16 +516,39 @@ func TestStartAutoEnablesSpoolOnUnfinishedRows(t *testing.T) {
 					rt.Config().SpoolEnabled, rt.Spool() != nil, rt.Drainer() != nil)
 			}
 			if tc.name == "unfinished_spool_entries" {
-				// The save has no checksum, so it does not upload. Its bytes are
-				// only here, and a teammate's rename of the file on the volume
-				// must leave it its name.
-				for _, name := range []string{"clip.mov", "renamed.mov"} {
-					if _, err := rt.Store().InsertFromFeed(metadata.MakeEntry(name, false, 7, time.Now(), 11)); err != nil {
-						t.Fatal(err)
-					}
+				// The feed asks the spool before a teammate's rename takes a
+				// name away. A save that still uploads keeps its name.
+				writing, err := rt.Spool().OpenWrite("writing.mov")
+				if err != nil {
+					t.Fatal(err)
 				}
-				if e := rt.Store().LookupByInode(11); e == nil || e.Path != "clip.mov" {
-					t.Errorf("a save that did not upload lost its name: %+v", e)
+				rename := func(from, to string, inode uint64) string {
+					for _, name := range []string{from, to} {
+						if _, err := rt.Store().InsertFromFeed(metadata.MakeEntry(name, false, 7, time.Now(), inode)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if e := rt.Store().LookupByInode(inode); e != nil {
+						return e.Path
+					}
+					return ""
+				}
+				if at := rename("writing.mov", "other.mov", 12); at != "writing.mov" {
+					t.Errorf("a save that uploads lost its name: the file is at %q", at)
+				}
+				_ = writing.Close()
+				// The save without a checksum is set aside. Its name shows the
+				// teammate's file and follows it. The save itself stays listed
+				// under its own name, with its bytes.
+				if at := rename("clip.mov", "renamed.mov", 11); at != "renamed.mov" {
+					t.Errorf("the teammate's file is at %q", at)
+				}
+				saves, err := rt.Spool().FailedSaves()
+				if err != nil || len(saves) != 1 || saves[0].Path != "clip.mov" || saves[0].Kind != nfs.FailedKept || saves[0].Size != 7 {
+					t.Errorf("the set-aside save: %+v, %v", saves, err)
+				}
+				if b, err := os.ReadFile(filepath.Join(spoolDir, "undrained.bin")); err != nil || string(b) != "payload" {
+					t.Errorf("its bytes: %q, %v", b, err)
 				}
 			}
 			if err := rt.Stop(context.Background()); err != nil {
