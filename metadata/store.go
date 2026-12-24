@@ -3036,6 +3036,13 @@ func (s *Store) UpdateMode(entryPath string, mode fs.FileMode) error {
 	if handled, err := s.updateBoundSidecarModeLocked(entryPath, mode); handled {
 		return err
 	}
+	s.mu.RLock()
+	e, known := s.pathCache[entryPath]
+	same := known && uint32(e.Mode&fs.ModePerm) == perm
+	s.mu.RUnlock()
+	if same {
+		return nil // each CREATE brings the mode that its row has already
+	}
 	// On disk before the answer: the mode of a save that waits is nowhere
 	// else, and the upload takes it from here.
 	_, err := s.execDurable(

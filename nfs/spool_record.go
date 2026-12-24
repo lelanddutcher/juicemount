@@ -503,7 +503,8 @@ func (e *SpoolEntry) commitLocked(closing bool) error {
 		// before stays true, and so does its mark.
 		return e.file.Sync()
 	}
-	if e.rec.has && !e.rec.open && !e.rec.soft && len(e.rec.fresh) == 0 && e.rec.size == e.writtenEnd && (e.rec.ownEnd || !closing) && (!e.rec.noCommit || e.rec.byWrite) {
+	if e.rec.has && !e.rec.open && !e.rec.soft && len(e.rec.fresh) == 0 && e.rec.size == e.writtenEnd && (e.endedAlone() || !closing) {
+		e.lateWordLocked()
 		return e.file.Sync() // the record says it all already, and a note of it stays right
 	}
 	flags := uint64(recordFlushing)
@@ -540,6 +541,27 @@ func (e *SpoolEntry) commitLocked(closing bool) error {
 	}
 	e.flushedLocked(rec)
 	return nil
+}
+
+// endedAlone: the record says that the save had ended, and needs no other sign
+// after any stop (endedBefore). Its close then costs no flush.
+func (e *SpoolEntry) endedAlone() bool {
+	return e.rec.ownEnd || e.rec.ends && !intoServerFile(e.base)
+}
+
+// lateWordLocked: a COMMIT brings no byte, but the record is from a WRITE that
+// asked to be safe itself, and the COMMIT says more (askedLocked). A second record
+// would cost a second flush for each small file of a client that sends both. A
+// note says it too. Not for a save into a file of the server: there a note counts
+// for more than a COMMIT does.
+func (e *SpoolEntry) lateWordLocked() {
+	if !e.rec.noCommit || e.rec.byWrite || intoServerFile(e.base) {
+		return
+	}
+	if rec, err := e.recordLocked(0); err == nil && e.askedLocked(rec) {
+		e.rec.noCommit = false
+		e.endedLog().note(endedKey(e.spoolFile), endedNote{seq: e.rec.seq, atOnce: true})
+	}
 }
 
 // testCommitSync is the flush of a COMMIT (tests break it).

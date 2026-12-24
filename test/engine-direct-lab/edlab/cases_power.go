@@ -452,7 +452,12 @@ func casePowerCheck(l *lab, r *result) {
 			continue
 		}
 		got, _, err := sumFile(filepath.Join(vol, p))
-		if ago, doubt := since[p]; doubt && ago < doubtLasts && err != nil {
+		// Set aside, its name gives an error, or the size of its CREATE.
+		hidden := func(p string) bool {
+			fi, serr := os.Stat(filepath.Join(vol, p))
+			return err != nil || serr == nil && fi.Size() == 0
+		}
+		if ago, doubt := since[p]; doubt && ago < doubtLasts && hidden(p) {
 			asideInDoubt++ // the check of what was set aside, below, wants its bytes
 			continue
 		}
@@ -507,7 +512,7 @@ func casePowerCheck(l *lab, r *result) {
 			if flying && fi.Size() <= int64(b.Size) && b.Size <= 256*mib {
 				body, rerr = readUncached(path)
 			}
-			if flying && rerr != nil {
+			if ago, doubt := since[rel]; flying && rerr != nil || doubt && ago < doubtLasts && fi.Size() == 0 {
 				unreadable++ // set aside, and the list still has the size of its CREATE
 			} else if !flying || fi.Size() > int64(b.Size) || !bytes.Equal(body, content(b.Seed, b.Size)[:len(body)]) {
 				odd = append(odd, fmt.Sprintf("%s: %d bytes that no program wrote there", rel, fi.Size()))

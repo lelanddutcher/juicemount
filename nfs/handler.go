@@ -5834,6 +5834,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		migrated = n
 		op.mutated = op.mutated || n > 0
+		if oldEntry == nil || !oldEntry.IsDir {
+			// The save has its new name on disk. The rest of the rename is not
+			// flushed: the start after a power cut ends it (settleRenamedSaves).
+			jfs.flushNames(n > 0, newpath)
+		}
 		if needSignal {
 			// Wake the drainer only AFTER our FUSE rename below. Waking it
 			// here raced us: draining a just-migrated entry MkdirAll's the

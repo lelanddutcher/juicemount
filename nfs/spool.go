@@ -4182,7 +4182,7 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.file == nil || e.shutdownSealed || e.rec.ownEnd || e.rec.off || e.punchedEnd != 0 || !e.idleLocked(idle) {
+	if e.file == nil || e.shutdownSealed || e.endedAlone() || e.rec.off || e.punchedEnd != 0 || !e.idleLocked(idle) {
 		return
 	}
 	if err := e.commitLocked(true); err != nil {

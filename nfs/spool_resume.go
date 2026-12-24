@@ -67,6 +67,13 @@ func endedBefore(rec *spoolRecord, name string, noted bool, note endedNote, inPl
 		rec.Flags&recordAsked != 0 && !inPlace
 }
 
+// intoServerFile: the save writes into a file that the server has. An empty file is
+// no whole one: often it is the CREATE of this very save, which was uploaded while
+// the client waited to send its request again.
+func intoServerFile(base metadata.SpoolBase) bool {
+	return base.Len > 0 && (base.Kind == metadata.SpoolBasePresent || base.Kind == metadata.SpoolBaseWeak)
+}
+
 // reopenSave returns the entry of a writing row that can go on, or the reason
 // to set the row aside. The entry is not in the index yet.
 func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason string, cause error) {
@@ -100,9 +107,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	if err != nil {
 		return nil, savedButUnproved, err
 	}
-	// An empty file is no whole one: often it is the CREATE of this very save, which
-	// was uploaded while the client waited to send its request again.
-	inPlace := base.Len > 0 && (base.Kind == metadata.SpoolBasePresent || base.Kind == metadata.SpoolBaseWeak)
+	inPlace := intoServerFile(base)
 	note, noted := s.ended.of(r.SpoolFile)
 	date := fi.ModTime()
 	rec, openSeq, open, recErr := readSpoolRecord(f)

@@ -146,20 +146,38 @@ func (r *crashRig) rename(e *SpoolEntry, from, to string) {
 // The save's own close counts, also when the row of that close did not reach
 // the disk.
 func TestTheOwnCloseIsInTheRecord(t *testing.T) {
-	r := newCrashRig(t)
-	body := randomBytes(84, 4<<20)
-	e := r.create("a.mov")
-	r.write(e, 0, body)
-	r.commit(e)
-	r.closed("a.mov")
-	if _, err := r.store.DB().Exec(`UPDATE spool_entries SET drain_state='writing', size=0, sha256=NULL`); err != nil {
-		t.Fatal(err)
+	onServer := metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: 4242, MtimeNs: 1, CtimeNs: 2, Len: 3 << 20}
+	for what, c := range map[string]struct {
+		size    int
+		base    metadata.SpoolBase
+		flushes int // of a record at the close
+	}{
+		"whole blocks":               {4 << 20, metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, 1},
+		"into a file of the server":  {4<<20 + 5, onServer, 1},
+		"its COMMIT said it already": {4<<20 + 5, metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, 0},
+	} {
+		r := newCrashRig(t)
+		probe := spoolBaseProbe(func(string) (metadata.SpoolBase, uint64) { return c.base, 0 })
+		r.spool.baseProbe.Store(&probe)
+		body := randomBytes(84, c.size)
+		e := r.create("a.mov")
+		r.write(e, 0, body)
+		r.commit(e)
+		commits := countSyncs(t, &testCommitSync)
+		r.closed("a.mov")
+		if *commits != c.flushes {
+			t.Errorf("%s: %d records at the close, want %d", what, *commits, c.flushes)
+		}
+		if _, err := r.store.DB().Exec(`UPDATE spool_entries SET drain_state='writing', size=0, sha256=NULL`); err != nil {
+			t.Fatal(err)
+		}
+		r.otherBoot()
+		if report := r.start(false); report.WritingResumed != 1 {
+			t.Fatalf("%s: report %+v", what, report)
+		}
+		wantRow(t, r.closed("a.mov"), metadata.DrainReady, body)
+		testBootID.Store(nil)
 	}
-	r.otherBoot()
-	if report := r.start(false); report.WritingResumed != 1 {
-		t.Fatalf("report %+v", report)
-	}
-	wantRow(t, r.closed("a.mov"), metadata.DrainReady, body)
 }
 
 // A program that asks for a COMMIT in the middle and goes on. The word "it had
@@ -414,6 +432,20 @@ func TestSaveIntoAServerFileNeedsItsEnd(t *testing.T) {
 			t.Fatalf("dated=%v: %+v", dated, report)
 		}
 	}
+	// The same when a WRITE that asks to be safe itself came before the COMMIT.
+	s := newCrashRig(t)
+	there := spoolBaseProbe(func(string) (metadata.SpoolBase, uint64) { return onServer, 0 })
+	s.spool.baseProbe.Store(&there)
+	w := s.create("edit.prproj")
+	s.write(w, 0, body[:8192])
+	if err := w.SyncWrite(); err != nil {
+		t.Fatal(err)
+	}
+	s.commit(w)
+	s.spool.ended.flush(false)
+	if report := s.start(false); report.SetAside != 1 {
+		t.Fatalf("a stable WRITE and a COMMIT: %+v", report)
+	}
 	// Over an empty file there is nothing to lose. A CREATE that was told to come
 	// later leaves one, when the client sends it again after the upload.
 	r := newCrashRig(t)
@@ -513,7 +545,7 @@ func TestDatesShareOneFlush(t *testing.T) {
 		}
 	}
 	r.spool.ended.flush(false)
-	if *notes != 1 || *commits != len(names)+1 { // one more: the close of the first one
+	if *notes != 1 || *commits != len(names) {
 		t.Fatalf("%d flushes for the dates, %d for the bytes", *notes, *commits)
 	}
 	// The disk has the date of the last COMMIT: cut.
@@ -798,7 +830,12 @@ func TestAStableWriteIsNoCommit(t *testing.T) {
 		e := r.create("a.mov")
 		r.write(e, 0, body[:min(c.size, 128<<10)])
 		stable(e)
+		commits := countSyncs(t, &testCommitSync)
 		c.rest(r, e)
+		r.spool.ended.flush(false)
+		if c.size == 128<<10 && *commits != 0 {
+			t.Errorf("%s: the COMMIT without new bytes paid %d flushes for a record", what, *commits)
+		}
 		if *marks != 0 {
 			t.Errorf("%s: %d flushes for marks", what, *marks)
 		}

@@ -121,7 +121,7 @@ func (l *endedLog) note(key uint64, n endedNote) {
 		return
 	}
 	for _, known := range []map[uint64]endedNote{l.waiting, l.written} {
-		if was, ok := known[key]; ok && was.seq == n.seq && (n.date == 0 || was.date == n.date) {
+		if was, ok := known[key]; ok && was.seq == n.seq && (n.date == 0 || was.date == n.date) && (was.atOnce || !n.atOnce) {
 			return
 		}
 	}
