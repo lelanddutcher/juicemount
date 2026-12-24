@@ -59,7 +59,7 @@ func deadNFSController(ctx context.Context, c nfsMountController) (string, bool,
 	found := false
 	for _, e := range list.Entries {
 		if e.FSID == r.Mount.FSID || e.Path == r.Mount.Path {
-			if found || e != *r.Mount {
+			if e != *r.Mount {
 				return "", false, errors.New("another mount has the path or the number of ours")
 			}
 			found = true

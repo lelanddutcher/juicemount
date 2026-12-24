@@ -1,69 +1,351 @@
+//go:build !serviceclient
+
 package main
 
 import (
-	"path/filepath"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/lelanddutcher/juicemount/health"
-	"github.com/lelanddutcher/juicemount/metadata"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
-// JuiceFS did not end, so the Quit failed with the volume off. The next Start, of
-// any kind, finishes that Quit itself.
-func TestAStartFinishesTheStopThatFailed(t *testing.T) {
-	serverAnswers(t)
-	store, err := metadata.Open(filepath.Join(t.TempDir(), "metadata.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
-		t.Fatal(err)
-	}
-	globalMu.Lock()
-	if globalFUSE != nil || globalStore != nil || globalServer != nil || globalStopPending {
-		globalMu.Unlock()
-		t.Fatal("test requires an idle bridge")
-	}
-	oldPath := globalFUSEPath
-	globalStore = store
-	globalFUSE = health.NewFUSEManager(health.FUSEConfig{MountPoint: t.TempDir(), JuiceFSBin: "/unused-fixture-binary"})
-	globalMu.Unlock()
-	oldStop, stops, stays := stopManagedFUSE, 0, true
-	stopManagedFUSE = func(*health.FUSEManager) health.FUSEStopResult {
-		stops++
-		if stays {
-			return health.FUSEStopResult{State: health.FUSEPresent, Detail: "test"}
-		}
-		return health.FUSEStopResult{State: health.FUSEStopped}
-	}
-	t.Cleanup(func() {
-		stopManagedFUSE = oldStop
+// hangingSteps are the three steps of a stop that can fail after macOS has let the
+// volume go. Each makes its step fail until the returned function is called.
+var hangingSteps = map[string]func(t *testing.T) (over func()){
+	"a call of the volume hangs": func(t *testing.T) func() {
+		var hangs atomic.Bool
+		hangs.Store(true)
+		old := quiesceVolumeCalls
+		t.Cleanup(func() { quiesceVolumeCalls = old })
+		quiesceVolumeCalls = func(s *jmnfs.Server, limit time.Duration) bool { return !hangs.Load() && old(s, limit) }
+		return func() { hangs.Store(false) }
+	},
+	"an upload hangs": func(t *testing.T) func() {
+		done := make(chan struct{})
 		globalMu.Lock()
-		globalStore, globalFUSE, globalFUSEPath, globalStopPending = nil, nil, oldPath, false
+		globalSpoolSweepDone = done
 		globalMu.Unlock()
+		over := sync.OnceFunc(func() { close(done) })
+		t.Cleanup(over)
+		return over
+	},
+	"JuiceFS does not end": func(t *testing.T) func() {
+		var stays atomic.Bool
+		stays.Store(true)
+		old := stopSelectedOwner
+		t.Cleanup(func() { stopSelectedOwner = old })
+		stopSelectedOwner = func(f *ownerFacade, id string) (volumeOwnerReceipt, error) {
+			if stays.Load() {
+				return volumeOwnerReceipt{OperationState: "error", StopResult: "retained: JuiceFS did not end"}, errors.New("JuiceFS did not end")
+			}
+			return old(f, id)
+		}
+		return func() { stays.Store(false) }
+	},
+}
+
+// stuckMac is a simulated Mac with a stop that failed behind the unmount.
+type stuckMac struct {
+	*simMac
+	over func() // what hung goes on
+}
+
+func newStuckMac(t *testing.T, level, step, method string, ints ...int) *stuckMac {
+	t.Helper()
+	shortStopLimits(t, 60*time.Millisecond)
+	m := newSimMac(t)
+	m.cfg.EngineLevel = level
+	if got := m.launch(); got != "started" || !m.mounted() {
+		t.Fatalf("launch: %q mounted=%v", got, m.mounted())
+	}
+	s := &stuckMac{simMac: m, over: hangingSteps[step](t)}
+	if r := m.call(method, ints...); r.Int != 0 || m.mounted() || !stopUnderWay() || !unfinishedStop.Load() {
+		t.Fatalf("%s must fail behind the unmount: %+v mounted=%v under way=%v", method, r, m.mounted(), stopUnderWay())
+	}
+	return s
+}
+
+func eachHangingStep(t *testing.T, run func(t *testing.T, level, step string)) {
+	for _, level := range []string{"fuse", "direct"} {
+		for step := range hangingSteps {
+			t.Run(level+"/"+step, func(t *testing.T) { run(t, level, step) })
+		}
+	}
+}
+
+// whole: the volume is on, and nothing is left of the failed stop.
+func (m *stuckMac) whole() {
+	m.t.Helper()
+	globalLifecycleMu.Lock()
+	defer globalLifecycleMu.Unlock()
+	if !m.mounted() || stopUnderWay() || unfinishedStop.Load() || currentMountProblem() != nil {
+		m.t.Fatalf("mounted=%v, stop under way=%v, problem %+v", m.mounted(), stopUnderWay(), currentMountProblem())
+	}
+}
+
+// service runs the service's own worker, which has no pauses in this test.
+func (m *stuckMac) service() (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	waitForRecovery = func(ctx context.Context, _ time.Duration) bool {
+		time.Sleep(5 * time.Millisecond)
+		return ctx.Err() == nil
+	}
+	done := make(chan struct{})
+	go func() { serveRecovery(ctx); close(done) }()
+	stop = sync.OnceFunc(func() { cancel(); <-done })
+	m.t.Cleanup(stop)
+	return stop
+}
+
+// appOpen: the app asks for the state again and again, until close.
+func (m *stuckMac) appOpen() (close func()) {
+	oldStays, oldLooks := appStaysOpen, appLookEnds
+	m.t.Cleanup(func() { appStaysOpen, appLookEnds = oldStays, oldLooks })
+	appStaysOpen = 30 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer func() { done <- struct{}{} }()
+		for ctx.Err() == nil {
+			noteAppRequest("stats")
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	close = sync.OnceFunc(func() { cancel(); <-done })
+	m.t.Cleanup(close)
+	return close
+}
+
+func (m *stuckMac) comesBack(limit time.Duration) bool {
+	for end := time.Now().Add(limit); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if globalLifecycleMu.TryLock() {
+			on := m.mounted() && !stopUnderWay()
+			globalLifecycleMu.Unlock()
+			if on {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The probe of the review: a Quit fails, and what hung goes on. The next start of
+// the app, or a click on Start, has the volume without a second Quit.
+func TestTheNextStartFinishesAFailedQuit(t *testing.T) {
+	eachHangingStep(t, func(t *testing.T, level, step string) {
+		for _, how := range []string{"start-automatic", "start"} {
+			t.Run(how, func(t *testing.T) {
+				m := newStuckMac(t, level, step, "quit", 1)
+				m.over()
+				if m.call("auto-start-eligible").Int != 1 || m.call("is-running").Int != 0 {
+					t.Fatal("the app would not ask for a start")
+				}
+				if r := m.call(how); strings.HasPrefix(r.Text, "error:") || r.Text == automaticStartSuperseded || r.Error != "" {
+					t.Fatalf("%+v", r)
+				}
+				m.whole()
+			})
+		}
 	})
-	// A configuration that no Start gets past, so the test needs no server.
-	start := func() string {
-		globalLifecycleMu.Lock()
-		defer globalLifecycleMu.Unlock()
-		return startServingRecoverySerialized(servingDesiredRecord{Config: ServerConfig{EngineLevel: "none"}}).Error()
+}
+
+// The stop cannot end yet. The person reads that, and the volume comes back by
+// itself when the stop can end, also with the app closed: somebody asked for it.
+func TestAStartDuringAStopThatCannotEndIsRemembered(t *testing.T) {
+	eachHangingStep(t, func(t *testing.T, level, step string) {
+		for _, stop := range []string{"quit", "shutdown-forced"} {
+			t.Run(stop, func(t *testing.T) {
+				var ints []int
+				if stop == "quit" {
+					ints = []int{1}
+				}
+				m := newStuckMac(t, level, step, stop, ints...)
+				if r := m.call("start"); r.Text != stopNotFinished {
+					t.Fatalf("%+v", r)
+				}
+				if startOnceMore(context.Background()); recoveryStatus() == "resumed" {
+					t.Fatal("\"resumed\" for a service that is stopping")
+				}
+				if p := currentMountProblem(); p == nil || p.Kind != mountProblemStopping {
+					t.Fatalf("the menu says %+v", p)
+				}
+				m.service()
+				time.Sleep(50 * time.Millisecond)
+				m.over()
+				if !m.comesBack(20 * time.Second) {
+					t.Fatalf("the volume stays away: %s", recoveryStatus())
+				}
+				m.whole()
+			})
+		}
+	})
+}
+
+// Nobody clicks anything after the failed Quit, and the app stays open.
+func TestAFailedQuitWithTheAppOpenBringsTheVolumeBack(t *testing.T) {
+	eachHangingStep(t, func(t *testing.T, level, step string) {
+		m := newStuckMac(t, level, step, "quit", 1)
+		m.appOpen()
+		m.service()
+		time.Sleep(50 * time.Millisecond)
+		m.over()
+		if !m.comesBack(20 * time.Second) {
+			t.Fatalf("the volume stays away: %s", recoveryStatus())
+		}
+		m.whole()
+	})
+}
+
+// finished waits until the service has ended the stop, and gives it time for a
+// wrong start.
+func (m *stuckMac) finished() {
+	m.t.Helper()
+	for end := time.Now().Add(20 * time.Second); !servingEngineIdle(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			m.t.Fatalf("the stop does not end: %s", recoveryStatus())
+		}
 	}
-	if got := start(); !strings.Contains(got, "engine level") || stops != 0 {
-		t.Fatalf("nothing was under way: %q, %d stops", got, stops)
+	time.Sleep(200 * time.Millisecond)
+	globalLifecycleMu.Lock()
+	defer globalLifecycleMu.Unlock()
+	if m.mounted() || !servingEngineIdle() || unfinishedStop.Load() {
+		m.t.Fatalf("mounted=%v idle=%v (%s)", m.mounted(), servingEngineIdle(), recoveryStatus())
 	}
-	if shutdownServer(true) != 0 || !stopUnderWay() {
-		t.Fatal("the Quit must fail, and be known as failed")
+}
+
+// The person ends the app all the same ("Quit anyway"). The stop ends without it,
+// and the next start has the volume.
+func TestAFailedQuitWithoutTheAppEndsAndStaysOff(t *testing.T) {
+	m := newStuckMac(t, "fuse", "JuiceFS does not end", "quit", 1)
+	closeApp := m.appOpen()
+	time.Sleep(20 * time.Millisecond)
+	closeApp()
+	appLookEnds = 5
+	m.service()
+	m.over()
+	m.finished()
+	if got := m.launch(); got != "started" {
+		t.Fatalf("the next start: %q", got)
 	}
-	if got := start(); got != stopNotFinished || stops != 2 || !stopUnderWay() {
-		t.Fatalf("JuiceFS is still there: %q, %d stops", got, stops)
+	m.whole()
+}
+
+// The person's own Stop fails. The service finishes it, and the volume stays off
+// until somebody starts it, also with the app open.
+func TestAFailedStopEndsAndStaysOff(t *testing.T) {
+	for _, method := range []string{"shutdown-forced", "stop-mount"} {
+		t.Run(method, func(t *testing.T) {
+			m := newStuckMac(t, "direct", "an upload hangs", method)
+			m.appOpen()
+			m.service()
+			m.over()
+			m.finished()
+			if got := m.launch(); got != "left alone" || m.mounted() {
+				t.Fatalf("the person's Stop did not last: %q", got)
+			}
+			if r := m.call("start"); strings.HasPrefix(r.Text, "error:") {
+				t.Fatal(r.Text)
+			}
+			m.whole()
+		})
 	}
-	stays = false
-	if got := start(); !strings.Contains(got, "engine level") || stops != 3 || stopUnderWay() {
-		t.Fatalf("the Start did not finish the Quit: %q, %d stops", got, stops)
+}
+
+// The service is killed between the failed Quit and its end. The app is still open,
+// or somebody had asked for the volume, or neither.
+func TestAKillAfterAFailedQuit(t *testing.T) {
+	for name, tc := range map[string]struct{ open, asked, back bool }{
+		"the app is open":         {open: true, back: true},
+		"a start had been wanted": {asked: true, back: true},
+		"nobody is there":         {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newStuckMac(t, "fuse", "JuiceFS does not end", "quit", 1)
+			if tc.asked && m.call("start").Text != stopNotFinished {
+				t.Fatal("this start must fail")
+			}
+			m.over()
+			m.dropEngine()
+			if tc.open {
+				m.appOpen()
+			}
+			m.service()
+			if got := m.comesBack(time.Second); got != tc.back {
+				t.Fatalf("back=%v (%s)", got, recoveryStatus())
+			}
+			if !tc.back && m.launch() != "started" {
+				t.Fatal("the next start does not help")
+			}
+			m.whole()
+		})
 	}
-	if start(); stops != 3 {
-		t.Fatal("a finished stop ran again")
+}
+
+// Everything at once: two starts, Mount Now and a Quit, while the service finishes
+// the stop. The last word counts, and never do two volumes run.
+func TestStartsAndAQuitDuringTheEndOfAFailedQuit(t *testing.T) {
+	for _, last := range []string{"quit", "start"} {
+		t.Run(last, func(t *testing.T) {
+			m := newStuckMac(t, "direct", "a call of the volume hangs", "quit", 1)
+			m.service()
+			var all sync.WaitGroup
+			for _, method := range []string{"start", "start-automatic", "start"} {
+				all.Go(func() { m.call(method) })
+			}
+			all.Go(func() { mountNowOverHTTP(m.cfg.MountPoint) })
+			time.Sleep(20 * time.Millisecond)
+			m.over()
+			all.Wait()
+			if last == "start" {
+				if !m.comesBack(20 * time.Second) {
+					t.Fatal("no volume")
+				}
+				m.whole()
+				return
+			}
+			// The service may be about to start the volume: a Quit is the last word.
+			for i := 0; m.call("quit", 1).Int != 1; i++ {
+				if i == 20 {
+					t.Fatalf("Quit refused: %+v", lastShutdownOutcome())
+				}
+			}
+			appLookEnds = 5
+			m.finished()
+			if m.launch() != "started" {
+				t.Fatal("the next start")
+			}
+			m.whole()
+		})
 	}
+}
+
+func mountNowOverHTTP(path string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, "/mount-now", nil)
+	r.Header.Set("X-JM-Control", "1")
+	r.RemoteAddr = "127.0.0.1:1"
+	r.Host = "127.0.0.1"
+	w := httptest.NewRecorder()
+	handleMountNowHTTP(w, r)
+	return w
+}
+
+// Mount Now after a failed Quit is a wish for the volume, not an error.
+func TestMountNowAfterAFailedQuit(t *testing.T) {
+	m := newStuckMac(t, "fuse", "JuiceFS does not end", "quit", 1)
+	m.over()
+	if w := mountNowOverHTTP(m.cfg.MountPoint); w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"ok":true`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	m.service()
+	if !m.comesBack(20 * time.Second) {
+		t.Fatalf("no volume: %s", recoveryStatus())
+	}
+	m.whole()
 }

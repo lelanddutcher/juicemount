@@ -96,7 +96,7 @@ struct ShutdownMessage: Equatable {
         case .fuseOrLinkRetained:
             return ShutdownMessage(
                 title: "JuiceMount could not finish disconnecting",
-                body: "The cache filesystem or the JuiceMount Link connection is still in use. JuiceMount kept them open for a safe retry.",
+                body: "The cache filesystem or the JuiceMount Link connection is still in use. \(goesOn)",
                 offersPrivacySettings: false)
         case .uploadsPending:
             return ShutdownMessage(
@@ -121,8 +121,24 @@ struct ShutdownMessage: Equatable {
         case .complete, .incomplete, .unknown:
             return ShutdownMessage(
                 title: "JuiceMount could not finish disconnecting",
-                body: "An upload, mount, or filesystem operation is still active. JuiceMount kept its resources open for a safe retry.",
+                body: "An upload, mount, or filesystem operation is still active. \(goesOn)",
                 offersPrivacySettings: false)
+        }
+    }
+
+    /// The service finishes such a stop itself (bridge/unfinished_stop.go).
+    static let goesOn = "JuiceMount goes on finishing this by itself. Files that wait for upload are safe on this Mac."
+
+    /// What the two ways out of the message after a failed Quit mean.
+    static func quitChoices(_ outcome: ShutdownOutcome) -> String {
+        switch outcome.reason {
+        case .volumeKept, .uploadsPending:
+            return "Quit anyway ends the app and leaves the volume on in the background."
+        case .earlierSessionAlive:
+            return "Quit anyway ends the app now, and the uploads go on after the next start."
+        default:
+            return "With Cancel, or when you leave this message open, the volume comes back as soon as that works, and the uploads go on. "
+                + "Quit anyway ends the app now, and the uploads go on after the next start."
         }
     }
 
@@ -151,7 +167,7 @@ struct ShutdownMessage: Equatable {
         case .fuseAdmissionPending:
             return "Shutdown is incomplete: waiting for macOS to open the volume (a pending Network Volumes prompt or an unresponsive filesystem). Retry Stop."
         case .fuseOrLinkRetained:
-            return "Shutdown is incomplete: the cache filesystem or Link is still in use. Retry Stop before starting again."
+            return "The stop is not finished: the cache filesystem or Link is still in use. JuiceMount goes on with it by itself."
         case .uploadsPending:
             return "Uploads are not finished. The volume stays on."
         case .volumeKept:
@@ -161,7 +177,7 @@ struct ShutdownMessage: Equatable {
         case .earlierSessionAlive:
             return "An earlier JuiceMount session is still open. Wait a minute, then try again. If this repeats, restart the Mac."
         case .complete, .incomplete, .unknown:
-            return "Shutdown is incomplete. Retry Stop before starting again."
+            return "The stop is not finished. JuiceMount goes on with it by itself."
         }
     }
 }

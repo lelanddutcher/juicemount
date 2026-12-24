@@ -340,6 +340,15 @@
 - **The menu says when the volume does not answer.** It showed "Healthy" before.
   The health details have a line "Volume". The menu also keeps up while a
   message of JuiceMount is open.
+  It also says when JuiceMount's background service itself does not answer; the
+  icon stayed green then. The menu no longer waits for that service or for the
+  free disk space before it opens.
+- **A Stop or a Quit that could not finish no longer needs a second one.** The
+  volume was off then, the uploads stood still, "Mount Now" and Start failed, and
+  a new start of the app did nothing. Now every start finishes the old stop
+  first. Without a click JuiceMount finishes it by itself. After a Quit, when you
+  leave the app open, the volume then comes back and the uploads go on. After a
+  Stop the volume stays off.
 - After "Stop everything" the volume's folder stays closed, also when you quit.
   Before, a copy that was still running could go on into the folder on the Mac's
   own disk, and after a restart of the Mac the next Start could ask for an
@@ -488,7 +497,7 @@
   when the folder holds other files. `docs/mount-folder.md` has all steps.
 
   ```sh
-  sh -c 'd="/Volumes/$1" m=.juicemount-mount-point; if mount | grep -qiF " on $d ("; then echo "Nothing changed: a volume is mounted at $d."; exit 1; elif [ -L "$d" ] || [ ! -O "$d" ] || [ "$(ls -A "$d")" != "$m" ] || [ -s "$d/$m" ]; then echo "Nothing changed: $d is not there, is not yours, or holds other files."; exit 1; fi; chmod 700 "$d" && rm -f "${d:?}/${m:?}" && echo "Open: $d"' sh "<name>"
+  sh -c 'd="/Volumes/$1" m=.juicemount-mount-point; if mount | grep -qiF " on $d ("; then echo "Nothing changed: a volume is mounted at $d."; exit 1; elif [ -L "$d" ] || [ ! -O "$d" ] || [ "$(ls -A "$d")" != "$m" ] || [ -s "$d/$m" ]; then echo "Nothing changed: $d is not there, is not yours, or holds other files."; exit 1; fi; chmod 700 "$d" && rm -f "${d:?}/${m:?}" && echo "Open: $d"' sh '<name>'
   ```
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only

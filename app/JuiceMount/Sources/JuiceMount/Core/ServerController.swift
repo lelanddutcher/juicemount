@@ -86,14 +86,18 @@ public final class ServerController {
     /// The service's word for a mounted volume that does not answer, else nil.
     private(set) var volumeSilent: String?
 
+    /// Whether the background service still answers.
+    private var serviceSilence = ServiceSilence()
+    private var silentWord: String? { serviceSilence.silent ? ServiceSilence.word : volumeSilent }
+
     /// The short word for a volume that is not there or does not answer.
     var volumeTrouble: String? {
-        MountRowDecision.headline(mountProblem, volumeMounted: volumeMounted, silent: volumeSilent)
+        MountRowDecision.headline(mountProblem, volumeMounted: volumeMounted, silent: silentWord)
     }
 
     /// The line "Volume" in the health details.
     var volumeDetail: (word: String, ok: Bool) {
-        MountRowDecision.detail(mountProblem, volumeMounted: volumeMounted, silent: volumeSilent, serving: isRunningLike)
+        MountRowDecision.detail(mountProblem, volumeMounted: volumeMounted, silent: silentWord, serving: isRunningLike)
     }
 
     /// Folders of moved files that this app has already named.
@@ -101,7 +105,7 @@ public final class ServerController {
 
     /// The text beside "Mount Now", nil when there is nothing to mount.
     var mountRowText: String? {
-        MountRowDecision.text(problem: mountProblem, volumeMounted: volumeMounted, silent: volumeSilent, serving: isRunningLike)
+        MountRowDecision.text(problem: mountProblem, volumeMounted: volumeMounted, silent: silentWord, serving: isRunningLike)
     }
 
     /// True while a /mount-now round-trip is in flight (it can sit on the
@@ -1043,6 +1047,7 @@ public final class ServerController {
         lastPollTickAt = Date()
         startRecoveryWatchdog()
         pollTick = 0
+        serviceSilence.answers()
         pollTimer = MainLoop.every(2) { [weak self] in self?.pollOnce() }
     }
 
@@ -1050,6 +1055,7 @@ public final class ServerController {
 
     private func pollOnce() {
         lastPollTickAt = Date()   // heartbeat for the recovery watchdog
+        serviceSilence.asks()
         refreshStats()
         // QA-23 fix (2026-05-18): the offline/cache state was only
         // refreshing on UI events (popover open, toggle click). After
@@ -1256,14 +1262,19 @@ public final class ServerController {
                     : nil
                 MainLoop.run {
                     self.statsRefreshInFlight = false
+                    if self.serviceSilence.silent { NFSBridge.appLog("the background service answers again") }
+                    self.serviceSilence.answers()
                     self.stats = s
                     self.updateStateFromStats(s, confirmingProbe: confirmingProbe)
                 }
             } catch {
                 // Bridge may be torn down — release the slot so a later
                 // tick can retry.
+                var answered = true
+                if case NFSBridge.BridgeError.noAnswer = error { answered = false }
                 MainLoop.run {
                     self.statsRefreshInFlight = false
+                    if answered { self.serviceSilence.answers() }
                 }
             }
         }

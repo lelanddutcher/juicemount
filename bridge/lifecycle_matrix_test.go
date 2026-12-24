@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/nfscustody"
@@ -281,6 +282,9 @@ func (m *simMac) engine(raw string, recovery *servingDesiredRecord) string {
 	globalMountFlights, globalWantMountPoint = newNFSMountFlights(), cfg.MountPoint
 	globalMu.Unlock()
 	flights := globalMountFlights
+	if level == enginehost.LevelDirect {
+		idleDirectHelper(m.t, cfg)
+	}
 	settleEjectionAtStart()
 	if flights.begin() { // like the real Start, a failed mount does not fail it
 		_ = mountAtStart(servingStartUnattended(recovery), srv.Addr(), srv.ExportPath(), cfg.MountPoint)
@@ -378,6 +382,7 @@ func (m *simMac) dropEngine() {
 	globalMu.Lock()
 	srv, store := globalServer, globalStore
 	globalServer, globalStore, globalOwner, globalOwnerStopID, globalNFSController = nil, nil, nil, "", nil
+	globalDirectEngine, globalDirectConfig, globalSpoolSweepDone = nil, nil, nil
 	globalMountPath, globalWantMountPoint, globalMountFlights, globalStopPending, globalDBPath = "", "", nil, false, ""
 	globalMu.Unlock()
 	if srv != nil {
@@ -390,6 +395,12 @@ func (m *simMac) dropEngine() {
 	servingDesiredMu.Lock()
 	servingDesiredActiveRevision = 0
 	servingDesiredMu.Unlock()
+	unfinishedStop.Store(false)
+	appAskedAt.Store(0)
+	select {
+	case <-stopFailed:
+	default:
+	}
 }
 
 // serviceStart is what launchd's fresh juicemount-service does first.

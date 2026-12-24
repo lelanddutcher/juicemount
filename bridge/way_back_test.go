@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -56,7 +57,7 @@ func wayBackLine(t *testing.T, document string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := regexp.MustCompile(`(?m)^ *(sh -c '.*' sh "<name>")$`).FindAllStringSubmatch(string(data), -1)
+	lines := regexp.MustCompile(`(?m)^ *(sh -c '.*' sh '<name>')$`).FindAllStringSubmatch(string(data), -1)
 	if len(lines) != 1 {
 		t.Fatalf("%s has %d such lines", document, len(lines))
 	}
@@ -69,7 +70,7 @@ func openForOlderVersion(t *testing.T, path, mounts string) (string, bool) {
 	t.Helper()
 	line := wayBackLine(t, "docs/mount-folder.md")
 	line = strings.Replace(line, "/Volumes/", filepath.Dir(path)+"/", 1)
-	line = strings.Replace(line, "<name>", filepath.Base(path), 1)
+	line = strings.Replace(line, "<name>", strings.ReplaceAll(filepath.Base(path), "'", `'\''`), 1) // the document's rule for a '
 	cmd := exec.Command("sh", "-c", line)
 	if mounts != "" {
 		bin := t.TempDir()
@@ -129,6 +130,21 @@ func TestTheLineForTheWayBackToAnOlderVersion(t *testing.T) {
 			}
 			if again, ok := openForOlderVersion(t, path, mounts); ok || !strings.Contains(again, "Nothing changed") {
 				t.Fatalf("a second time: %s", again)
+			}
+		})
+	}
+	// The person's shell must not read anything in the name.
+	parent := t.TempDir()
+	for i, name := range []string{"a$HOME", "a`id`b", `a\b`, `a"b`, "a'b", "a*", " a ", "-n", "a;b", "a!!", "Média (2)"} {
+		t.Run("name "+name, func(t *testing.T) {
+			dir := filepath.Join(parent, strconv.Itoa(i)) // the document's line holds /Volumes here
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, name)
+			closedMountFolder(t, path)
+			if out, ok := openForOlderVersion(t, path, ""); !ok || folderState(t, path) != "-rwx------" {
+				t.Fatalf("%s: %s", out, folderState(t, path))
 			}
 		})
 	}

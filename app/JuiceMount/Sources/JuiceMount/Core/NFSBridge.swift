@@ -1210,6 +1210,7 @@ public enum NFSBridge {
         case startFailed(String)
         case decodingFailed(String)
         case searchFailed(String)
+        case noAnswer
 
         public var errorDescription: String? {
             switch self {
@@ -1217,6 +1218,7 @@ public enum NFSBridge {
             case .startFailed(let msg):      return "Failed to start: \(msg)"
             case .decodingFailed(let msg):   return "Failed to decode response: \(msg)"
             case .searchFailed(let msg):     return "Search failed: \(msg)"
+            case .noAnswer:                  return "JuiceMount's background service does not answer"
             }
         }
     }
@@ -1226,9 +1228,19 @@ public enum NFSBridge {
     /// are NOT persisted to `log show`, which kept the Swift state machine
     /// invisible across rounds of the stuck-offline bug. This routes key
     /// UI-state events into the same log everything else uses (prefixed
-    /// "[swift]"). Cheap — a buffered file write on the Go side.
+    /// "[swift]"). It never waits: the line goes to the background service, which
+    /// may stand still, and many callers are on the main thread.
     public static func appLog(_ message: String) {
-        message.withMutableCString { NFSServerLog($0) }
+        logQueue.async { message.withMutableCString { NFSServerLog($0) } }
+    }
+
+    private static let logQueue = DispatchQueue(label: "com.juicemount.log", qos: .utility)
+
+    /// The last lines before the app ends, but no longer than this.
+    public static func flushLog(within seconds: Double) {
+        let written = DispatchSemaphore(value: 0)
+        logQueue.async { written.signal() }
+        _ = written.wait(timeout: .now() + seconds)
     }
 
     // MARK: - Lifecycle
@@ -1391,6 +1403,7 @@ public enum NFSBridge {
         }
         defer { NFSServerFreeString(cstr) }
         let json = String(cString: cstr)
+        guard ServiceSilence.isAnswer(json) else { throw BridgeError.noAnswer }
         guard let data = json.data(using: .utf8) else {
             throw BridgeError.decodingFailed("invalid utf8")
         }

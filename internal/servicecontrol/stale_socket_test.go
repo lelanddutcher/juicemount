@@ -1,6 +1,8 @@
 package servicecontrol
 
 import (
+	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -91,9 +93,9 @@ func TestAStaleSocketOnASlowMac(t *testing.T) {
 	}
 }
 
-// A socket of an earlier boot has no listener, whatever a question to it says.
-// Only the lock file's own word counts: a lock file that was lost, or that an
-// older version wrote, says nothing.
+// A socket of an earlier boot has no listener, also when the one question to it
+// gets no answer in time. Only the lock file's own word counts: a lock file that
+// was lost, or that an older version wrote, says nothing.
 func TestASocketOfAnEarlierBootIsStale(t *testing.T) {
 	old := bootID
 	t.Cleanup(func() { bootID = old })
@@ -116,7 +118,7 @@ func TestASocketOfAnEarlierBootIsStale(t *testing.T) {
 			if err == nil {
 				defer s.Close()
 			}
-			if (err == nil) != tc.stale || (*asked == 0) != tc.stale {
+			if (err == nil) != tc.stale || *asked != 1 {
 				t.Fatalf("err=%v asked=%d", err, *asked)
 			}
 			if b, _ := os.ReadFile(path + ".lock"); tc.stale && string(b) != tc.boot+"\n" || !tc.stale && string(b) != tc.lock {
@@ -126,5 +128,36 @@ func TestASocketOfAnEarlierBootIsStale(t *testing.T) {
 	}
 	if old() == "" {
 		t.Fatal("the boot of this computer is not known")
+	}
+}
+
+// Somebody restores the folder from a backup while JuiceMount runs. The lock file
+// is another one now, and names an earlier boot. The socket is still the living one.
+func TestALivingListenerKeepsItsSocketBesideAnOlderLockFile(t *testing.T) {
+	path := leftover(t, "")
+	first, err := Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	go first.Serve(func(Request) Response { return Response{Version: ProtocolVersion, Text: "first"} })
+	for name, text := range map[string]string{"empty": "", "an earlier boot": "boot-1\n"} {
+		if err := os.WriteFile(path+".new", []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(path+".new", path+".lock"); err != nil {
+			t.Fatal(err)
+		}
+		if second, err := Listen(path); err == nil {
+			second.Close()
+			t.Fatalf("%s: two listeners", name)
+		} else if !errors.Is(err, errResponsive) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if r, err := Call(ctx, path, Request{Version: ProtocolVersion, Method: "x"}); err != nil || r.Text != "first" {
+		t.Fatalf("the first listener: %+v %v", r, err)
 	}
 }
