@@ -60,17 +60,28 @@ type stuckMac struct {
 
 func newStuckMac(t *testing.T, level, step, method string, ints ...int) *stuckMac {
 	t.Helper()
+	m := hangingMac(t, level, step)
+	m.stopFails(method, ints...)
+	return m
+}
+
+// hangingMac has the volume on. Its next stop will fail.
+func hangingMac(t *testing.T, level, step string) *stuckMac {
+	t.Helper()
 	shortStopLimits(t, 60*time.Millisecond)
 	m := newSimMac(t)
 	m.cfg.EngineLevel = level
 	if got := m.launch(); got != "started" || !m.mounted() {
 		t.Fatalf("launch: %q mounted=%v", got, m.mounted())
 	}
-	s := &stuckMac{simMac: m, over: hangingSteps[step](t)}
+	return &stuckMac{simMac: m, over: hangingSteps[step](t)}
+}
+
+func (m *stuckMac) stopFails(method string, ints ...int) {
+	m.t.Helper()
 	if r := m.call(method, ints...); r.Int != 0 || m.mounted() || !stopUnderWay() || !unfinishedStop.Load() {
-		t.Fatalf("%s must fail behind the unmount: %+v mounted=%v under way=%v", method, r, m.mounted(), stopUnderWay())
+		m.t.Fatalf("%s must fail behind the unmount: %+v mounted=%v under way=%v", method, r, m.mounted(), stopUnderWay())
 	}
-	return s
 }
 
 func eachHangingStep(t *testing.T, run func(t *testing.T, level, step string)) {
@@ -189,12 +200,15 @@ func TestAStartDuringAStopThatCannotEndIsRemembered(t *testing.T) {
 	})
 }
 
-// Nobody clicks anything after the failed Quit, and the app stays open.
+// Nobody clicks anything after the failed Quit, and the app stays open. The service
+// runs all the time, as on a Mac.
 func TestAFailedQuitWithTheAppOpenBringsTheVolumeBack(t *testing.T) {
 	eachHangingStep(t, func(t *testing.T, level, step string) {
-		m := newStuckMac(t, level, step, "quit", 1)
+		m := hangingMac(t, level, step)
 		m.appOpen()
 		m.service()
+		time.Sleep(50 * time.Millisecond) // its look at the start is over
+		m.stopFails("quit", 1)
 		time.Sleep(50 * time.Millisecond)
 		m.over()
 		if !m.comesBack(20 * time.Second) {
@@ -223,6 +237,34 @@ func TestTheVolumeComesBackAfterAFailedQuitAndTwoFailedStarts(t *testing.T) {
 		t.Fatalf("the volume stays away after %d starts: %s", tries, recoveryStatus())
 	}
 	m.whole()
+}
+
+// While the service looks whether the app is still open, the person starts the
+// volume and quits again. That Quit counts, not the one before.
+func TestANewerQuitCountsAfterAFailedOne(t *testing.T) {
+	m := newStuckMac(t, "direct", "an upload hangs", "quit", 1)
+	m.over()
+	globalLifecycleMu.Lock()
+	over := finishStop()
+	globalLifecycleMu.Unlock()
+	if !over {
+		t.Fatal("nothing hangs any more")
+	}
+	t.Cleanup(func() { appAskedAt.Store(0) })
+	waitForRecovery = func(context.Context, time.Duration) bool {
+		if r := m.call("start"); strings.HasPrefix(r.Text, "error:") {
+			t.Fatal(r.Text)
+		}
+		if m.call("quit", 1).Int != 1 {
+			t.Fatal("this Quit has nothing in its way")
+		}
+		appAskedAt.Store(time.Now().Add(time.Hour).UnixNano())
+		return true
+	}
+	bringBackAfterQuit(context.Background())
+	if m.mounted() || !servingEngineIdle() {
+		t.Fatal("the volume came back after the newer Quit")
+	}
 }
 
 // A start that is repeated has pauses of up to a minute. While it waits for an old
@@ -267,7 +309,7 @@ func TestAFailedQuitWithoutTheAppEndsAndStaysOff(t *testing.T) {
 	closeApp := m.appOpen()
 	time.Sleep(20 * time.Millisecond)
 	closeApp()
-	appLookEnds = 5
+	fewLooks(t)
 	m.service()
 	m.over()
 	m.finished()
@@ -356,7 +398,7 @@ func TestStartsAndAQuitDuringTheEndOfAFailedQuit(t *testing.T) {
 					t.Fatalf("Quit refused: %+v", lastShutdownOutcome())
 				}
 			}
-			appLookEnds = 5
+			fewLooks(t)
 			m.finished()
 			if m.launch() != "started" {
 				t.Fatal("the next start")
@@ -364,6 +406,13 @@ func TestStartsAndAQuitDuringTheEndOfAFailedQuit(t *testing.T) {
 			m.whole()
 		})
 	}
+}
+
+// fewLooks: the service soon knows that the app has ended.
+func fewLooks(t *testing.T) {
+	old := appLookEnds
+	t.Cleanup(func() { appLookEnds = old })
+	appLookEnds = 5
 }
 
 func mountNowOverHTTP(path string) *httptest.ResponseRecorder {
