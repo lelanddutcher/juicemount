@@ -635,7 +635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = message.title
         var info = message.body
         if let ejectNote { info = ejectNote + "\n\n" + info }
-        info += " Quit anyway may leave a stale volume in Finder that only a restart of the Mac clears, and unfinished uploads will wait until the next launch. Prefer Retry shutdown, or use \"Stop mount and finish sync\" and try again."
+        info += "\n\n" + ShutdownMessage.quitChoices(outcome)
         alert.informativeText = info
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Retry shutdown")
@@ -651,7 +651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quitCheckInFlight = true
             checkSpoolForQuit(metricsAddr: server?.preferences.metricsAddr ?? "127.0.0.1:11050")
         case .alertSecondButtonReturn:
-            NSApp.reply(toApplicationShouldTerminate: true)
+            quitAnyway()
         case openSettings:
             SystemSettingsLinks.open(SystemSettingsLinks.filesAndFolders)
             quitCheckInFlight = false
@@ -660,6 +660,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quitCheckInFlight = false
             NSApp.reply(toApplicationShouldTerminate: false)
         }
+    }
+
+    /// Ends the app after a Quit that failed. While the message was open the
+    /// service can have brought the volume back, so it hears of this Quit once
+    /// more. The app does not wait for the end of it.
+    private func quitAnyway() {
+        NFSBridge.appLog("quit: Quit anyway after an incomplete shutdown")
+        quitAnywayReplied = false
+        Task { @MainActor in
+            _ = await Task.detached { NFSBridge.quit(allowPending: true) }.value
+            self.endAfterQuitAnyway()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            self.endAfterQuitAnyway()
+        }
+    }
+
+    private var quitAnywayReplied = false
+
+    private func endAfterQuitAnyway() {
+        guard !quitAnywayReplied else { return }
+        quitAnywayReplied = true
+        NSApp.reply(toApplicationShouldTerminate: true)
     }
 
     /// Repoints the app menu's "Settings…" item from SwiftUI's placeholder
@@ -714,6 +738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // applicationShouldTerminate before AppKit accepts the quit. Never run
         // that blocking cgo bridge on the main thread during termination.
         HotkeyManager.shared.unregister()
+        NFSBridge.flushLog(within: 0.3)
     }
 
     /// Called by Preferences when the user toggles the hotkey on/off.

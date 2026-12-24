@@ -107,7 +107,8 @@ struct LifecycleDecisionProbe {
         }
         check(help("wrong password") == "Click \"Start JuiceMount\" to try again.", "a failed start starts again")
         check(help(login: true).contains("Open Login Items…") && help(login: true).contains("restart the Mac"), "Login Items is named")
-        check(help(stops: 1).contains("\"Stop everything\" again"), "one failed stop: again")
+        check(help(stops: 1).contains("by itself") && help(stops: 1).contains("\"Start JuiceMount\""), "one failed stop: the service finishes it, and Start works")
+        check(help("Failed to start: the last Stop or Quit is not finished yet. JuiceMount goes on").contains("by itself"), "a start that must wait for the last stop")
         check(help(stops: 2).contains("Restart the Mac") && help(stops: 5, login: true).contains("Restart the Mac"), "no loop between Stop and Start")
         check(help(disconnected: true).contains("tries again by itself"), "a lost connection comes back")
         check(help("Failed to start: previous shutdown is incomplete; retry Stop").contains("Stop everything"), "a retained session is stopped first")
@@ -157,6 +158,27 @@ struct LifecycleDecisionProbe {
         check(MountRowDecision.text(problem: nil, volumeMounted: true, silent: stale, serving: false) == nil, "an old word says nothing without a service")
         check(MountRowDecision.text(problem: ejected, volumeMounted: false, silent: stale, serving: true) == "ejected text", "the service's own word comes first")
         check(!MountRowDecision.offersMountNow(nil, volumeMounted: true), "Mount Now cannot help a volume that is there")
+        check(MountRowDecision.offersMountNow(.init(kind: "stopping", text: "x"), volumeMounted: false), "Mount Now after a stop that did not finish")
+
+        // The background service stands still. It says nothing, so the app must.
+        var service = ServiceSilence()
+        for look in 1...4 { service.asks(); check(!service.silent, "look \(look) is no reason yet") }
+        service.asks()
+        check(service.silent, "five looks, ten seconds, without an answer")
+        service.asks()
+        check(service.silent, "and it stays so")
+        service.answers()
+        check(!service.silent, "one answer clears it")
+        for _ in 1...20 { service.asks(); service.answers() }
+        check(!service.silent, "a service that answers every look")
+        for (text, answer) in [("error: serving service unavailable or operation outcome unknown: read unix: i/o timeout", false),
+                               ("{\"running\":false}", true), ("error: serving service build/protocol differs; existing runtime retained", true)] {
+            check(ServiceSilence.isAnswer(text) == answer, "an answer=\(answer): \(text)")
+        }
+        let quiet = ServiceSilence.word
+        check(MountRowDecision.headline(nil, volumeMounted: true, silent: quiet) == "Background service not answering", "the short word for it")
+        check(MountRowDecision.detail(nil, volumeMounted: true, silent: quiet, serving: true) == ("not known", false), "the line Volume says so")
+        check(MountRowDecision.text(problem: nil, volumeMounted: true, silent: quiet, serving: true)?.contains("background service does not answer") == true, "in plain words")
 
         // The settings are blamed only when a server refused them.
         for error in ["Failed to start: volume owner already active or unavailable: service control socket occupancy unknown: dial unix /x/o.sock: i/o timeout",

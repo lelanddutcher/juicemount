@@ -23,6 +23,7 @@ struct MenuPopoverView: View {
     @State private var diskFreeGB: Double = 0
     @State private var diskImportantGB: Double = 0
     @State private var diskTotalGB: Double = 0
+    @State private var diskSpaceInFlight = false
     @State private var reclaimBusy = false
     @State private var cacheClearBusy = false
     // Pin-progress rate readout (QA-1 perception fix). Tracks
@@ -514,20 +515,30 @@ struct MenuPopoverView: View {
     /// (what the system would free for an important request, including
     /// purgeable Time Machine snapshots and system caches). The gap between
     /// these is what the "Reclaim" button can recover.
+    ///
+    /// Not on the main thread: a program of macOS answers this question, and the
+    /// menu opens only after it. That program can wait for a volume that hangs.
     private func refreshDiskSpace() {
-        let url = URL(fileURLWithPath: "/")
-        let keys: Set<URLResourceKey> = [
-            .volumeAvailableCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeTotalCapacityKey,
-        ]
-        guard let v = try? url.resourceValues(forKeys: keys) else { return }
-        let toGB: (Int?) -> Double = { ($0.map { Double($0) / 1e9 }) ?? 0 }
-        diskFreeGB = toGB(v.volumeAvailableCapacity)
-        diskTotalGB = toGB(v.volumeTotalCapacity)
-        diskImportantGB = (v.volumeAvailableCapacityForImportantUsage.map {
-            Double($0) / 1e9
-        }) ?? diskFreeGB
+        guard !diskSpaceInFlight else { return }
+        diskSpaceInFlight = true
+        DispatchQueue.global(qos: .utility).async {
+            let keys: Set<URLResourceKey> = [
+                .volumeAvailableCapacityKey,
+                .volumeAvailableCapacityForImportantUsageKey,
+                .volumeTotalCapacityKey,
+            ]
+            let v = try? URL(fileURLWithPath: "/").resourceValues(forKeys: keys)
+            DispatchQueue.main.async {
+                diskSpaceInFlight = false
+                guard let v else { return }
+                let toGB: (Int?) -> Double = { ($0.map { Double($0) / 1e9 }) ?? 0 }
+                diskFreeGB = toGB(v.volumeAvailableCapacity)
+                diskTotalGB = toGB(v.volumeTotalCapacity)
+                diskImportantGB = (v.volumeAvailableCapacityForImportantUsage.map {
+                    Double($0) / 1e9
+                }) ?? diskFreeGB
+            }
+        }
     }
 
     /// "Cache disk: 38 GB free · 283 GB reclaimable" with a Reclaim button.

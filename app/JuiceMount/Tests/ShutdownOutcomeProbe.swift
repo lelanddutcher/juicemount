@@ -45,6 +45,14 @@ struct ShutdownOutcomeProbe {
         check(folder.contains("in use by: Terminal.") && !folder.contains("open"), "a refused Stop names the app that is in a folder: \(folder)")
         check(ShutdownMessage.volumeKept(fileApps: ["A", "B", "C", "D"], folderApps: []).contains("A, B, C and others."), "a long list is cut")
         check(outcome("brand_new").reason == .unknown("brand_new"), "unknown reason kept as unknown")
+        for reason in ["incomplete", "fuse_or_link_retained"] {
+            for text in [ShutdownMessage.forOutcome(outcome(reason)).body, ShutdownMessage.statusLine(outcome(reason))] {
+                check(text.contains("by itself") && !text.contains("Retry Stop"), "\(reason): nobody has to stop it again: \(text)")
+            }
+            check(ShutdownMessage.quitChoices(outcome(reason)).contains("the volume comes back"), "\(reason): what happens without a click")
+        }
+        check(ShutdownMessage.quitChoices(outcome("volume_kept")).contains("leaves the volume on"), "Quit anyway with an open file")
+        check(!ShutdownMessage.quitChoices(outcome("earlier_session_alive")).contains("comes back"), "no promise for an earlier session")
         check(outcome("network_volumes_permission_denied").detail == "d", "detail carried")
 
         // The "not granted" wording appears ONLY for the denied reason.
