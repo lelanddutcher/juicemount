@@ -37,6 +37,7 @@ import time
 
 now = time.monotonic
 MACS = ("a", "b")
+INSIDE = ("inplace", "cp", "bincp")  # ways that write into the file on the server
 
 
 class Peer:
@@ -159,6 +160,9 @@ class Run:
         only = self.o.only.split(",") if self.o.only else ways
         return [w for w in ways if w in only and w not in self.o.skip.split(",")]
 
+    def can(self, mac, way):
+        return not (mac.name in self.o.not_inside and way in INSIDE)
+
     def sid(self, mac="s"):
         self.n += 1
         return "%s%s%d" % (mac, self.stamp, self.n)
@@ -268,6 +272,8 @@ class Run:
         rounds = rounds or self.o.rounds
         for way in self.kept(ways):
             for writer, reader in directions or ((self.a, self.b), (self.b, self.a)):
+                if not self.can(writer, way):
+                    continue
                 times, odd, bad = [], collections.Counter(), []
                 folder = self.folder("%s-%s-%s" % (label.replace(" ", "-"), way.replace(" ", "-"), writer.name))
                 files = self.base(folder, rounds)
@@ -307,8 +313,8 @@ class Run:
                     numbers["wrong"] = bad[:3]
                 self.row("%s: %s, %s to %s" % (label, way, writer.name, reader.name), not bad, n=len(times), **numbers)
 
-    def case_same(self, label="same moment", pairs=(("cp", "cp"), ("bincp", "bincp"), ("rename", "rename"), ("swap", "swap"), ("rename", "cp"), ("inplace", "inplace"))):
-        for left, right in [p for p in pairs if len(self.kept(p)) == 2]:
+    def case_same(self, label="same moment", pairs=(("cp", "cp"), ("bincp", "bincp"), ("rename", "rename"), ("swap", "swap"), ("rename", "cp"), ("cp", "rename"), ("inplace", "inplace"))):
+        for left, right in [p for p in pairs if len(self.kept(p)) == 2 and self.can(self.a, p[0]) and self.can(self.b, p[1])]:
             folder = self.folder("%s-%s-%s" % (label.replace(" ", "-"), left, right))
             files = self.base(folder, self.o.files)
             lists = {m.name: [{"op": "edit", "path": p, "id": self.sid(m.name), "how": how, "think": 0.05} for p in files] for m, how in ((self.a, left), (self.b, right))}
@@ -324,7 +330,7 @@ class Run:
     def case_open(self):
         for holder, other in ((self.a, self.b), (self.b, self.a)):
             for what in ("replaced", "moved", "folder moved", "deleted"):
-                for use in ("read",) if "inplace" in self.o.skip else ("read", "write"):
+                for use in ("read", "write") if self.kept(("inplace",)) and self.can(holder, "inplace") else ("read",):
                     folder = self.folder("open-%s-%s-%s" % (what.replace(" ", "-"), use, holder.name))
                     size, rounds = 4 << 20, max(3, self.o.rounds // 2)
                     mixed, silent, errors, saves = [], [], collections.Counter(), []
@@ -397,7 +403,7 @@ class Run:
 
     def case_offline(self):
         for away, home in ((self.a, self.b), (self.b, self.a)):
-            for how in self.kept(("cp", "rename", "swap")):
+            for how in [w for w in self.kept(("cp", "rename", "swap")) if self.can(away, w) and self.can(home, w)]:
                 folder = self.folder("offline-%s-%s" % (how, away.name))
                 files = self.base(folder, 12)
                 paths = list(files)
@@ -407,7 +413,7 @@ class Run:
                     time.sleep(3)
                     ops = {m.name: [{"op": "edit", "path": p, "id": self.sid(m.name), "how": how} for p in paths[:8]]
                            + [{"op": "save", "path": "%s/new-%s-%d" % (folder, m.name, n), "id": self.sid(m.name), "how": "new"} for n in range(4)]
-                           + [{"op": "save", "path": "%s/both-%d" % (folder, n), "id": self.sid(m.name), "how": "cp"} for n in range(3)]
+                           + [{"op": "save", "path": "%s/both-%d" % (folder, n), "id": self.sid(m.name), "how": "rename"} for n in range(3)]
                            for m in (away, home)}
                     ops[home.name] += [{"op": "rename", "path": paths[8], "to": paths[8] + "-moved"}]
                     ops[away.name] += [{"op": "edit", "path": paths[8], "id": self.sid(away.name), "how": how}, {"op": "edit", "path": paths[9], "id": self.sid(away.name), "how": how}]
@@ -470,10 +476,10 @@ class Run:
             r = random.Random(seed)
             try:
                 while now() < end:
-                    how = r.choice(self.kept(("rename", "rename", "swap", "cp", "cp", "bincp") + (("inplace",) if self.o.inplace else ())))
+                    how = r.choice([w for w in self.kept(("rename", "rename", "swap", "cp", "cp", "bincp") + (("inplace",) if self.o.inplace else ())) if self.can(mac, w)])
                     ops = [{"op": "edit", "path": r.choice(paths), "id": None, "how": how, "size": r.choice((9000, 100000, 100000, 3 << 20)), "think": r.choice((0, 0.1, 1.5))}]
                     if r.random() < 0.1:
-                        ops = [{"op": "save", "path": "%s/%s-%s" % (os.path.dirname(ops[0]["path"]), "new", r.randrange(6)), "id": None, "how": "cp", "size": 20000}]
+                        ops = [{"op": "save", "path": "%s/%s-%s" % (os.path.dirname(ops[0]["path"]), "new", r.randrange(6)), "id": None, "how": "rename", "size": 20000}]
                     with lock:
                         ops[0]["id"] = self.sid(mac.name)
                     got = mac.run(*ops, worker=worker, timeout=240)
@@ -545,6 +551,7 @@ def main():
     a.add_argument("--out", default="results")
     a.add_argument("--link", help="command that sets a Mac's link; gets the Mac and near, far or cut")
     a.add_argument("--skip", default="", help="ways to save that are left out, for example inplace,cp")
+    a.add_argument("--not-inside", default="", metavar="MACS", help="Macs (a, b or ab) that cannot write inside a file: they save in the other ways only")
     a.add_argument("--only", default="", help="only these ways to save")
     a.add_argument("--rounds", type=int, default=6)
     a.add_argument("--files", type=int, default=20)

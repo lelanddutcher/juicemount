@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Checks of the test's own judgement: python3 two_macs_test.py"""
 import hashlib
+import os
+import tempfile
 import unittest
 
-from agent import BLOCK, content, verify
+from agent import BLOCK, Agent, content, verify
 from drive import judge, known
 
 
@@ -47,6 +49,22 @@ class Verify(unittest.TestCase):
         self.assertIn("zeros", verify(one[:BLOCK] + bytes(BLOCK) + one[2 * BLOCK:])["bad"])
         self.assertIn("wrong bytes", verify(one[:BLOCK] + one[2 * BLOCK:3 * BLOCK] + one[2 * BLOCK:])["bad"])
         self.assertEqual(verify(b"")["bad"], "empty")
+
+
+class Fence(unittest.TestCase):
+    def test_nothing_outside_the_test_folder(self):
+        with tempfile.TemporaryDirectory() as top:
+            root = os.path.join(top, "root")
+            os.mkdir(root)
+            agent = Agent("a", root)
+            for how in ("new", "cp", "bincp", "rename"):
+                for bad in ({"path": "../x", "id": "1"}, {"path": "/x", "id": "1"}, {"path": "x", "id": "../../x"}, {"path": "x", "id": "a/b"}, {"path": "x", "id": ".."}, {"path": "x", "id": ""}, {"path": "x", "id": "1\n"}):
+                    r = agent.do([dict(bad, op="save", how=how, size=10)])[0]
+                    self.assertIn("err", r, (how, bad))
+                self.assertNotIn("err", agent.do([{"op": "save", "path": how, "id": "a1.2-3", "how": how, "size": 10}])[0])
+            self.assertEqual(sorted(os.listdir(top)), ["root"])
+            self.assertEqual(sorted(os.listdir(root)), ["bincp", "cp", "new", "rename"])
+            os.rmdir(agent.temp)
 
 
 class Token(unittest.TestCase):

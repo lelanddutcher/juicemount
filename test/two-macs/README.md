@@ -71,9 +71,13 @@ here says nothing about what a Mac keeps in its memory.
    `cut`, and calls `../remote-lab/lab.sh door STATE ADDRESS`.
 4. On each Mac, with the same word in a file:
    `python3 agent.py a /Volumes/NAME/two-macs 192.0.2.10:47100 word.txt` (`b` on
-   the second one).
+   the second one). A Mac at the engine level `direct` cannot write inside a file
+   yet: `--not-inside b` for the driver.
 5. Near the server, on a plain JuiceFS mount:
    `python3 agent.py server /mnt/two-macs 192.0.2.10:47100 word.txt`.
 
 `results/results.json` has a line for each check, and `events.jsonl` every step.
-The connection between the parts is not encrypted. Use it in your own network.
+The connection between the parts is not encrypted, and the agent cannot know who
+the driver is. Use it in your own network. The agent touches only its folder on the
+volume and one temporary folder; on a Mac with other work on it, let macOS hold it
+to that, with `sandbox-exec` and a profile that allows writes in these two only.
