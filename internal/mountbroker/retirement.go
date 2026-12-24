@@ -15,7 +15,9 @@ import (
 // descriptor. A journal row alone can never authorize a detach.
 type DescriptorRetirementCustody interface {
 	FSID() [2]int32
-	Detach() error
+	// DetachDead forces the unmount. The Mac drops the writes that it still
+	// holds for the mount, so it is only for a server that can never answer.
+	DetachDead() error
 	Close() error
 }
 
@@ -91,11 +93,17 @@ func (c Creator) ArmDescriptorRetirement(ctx context.Context, expected Record,
 	return &ArmedDescriptorRetirement{creator: c, expected: expected, custody: custody}, nil
 }
 
-// Cleanup runs in the custodian after its service has died. The unmount of a
-// mount whose server is gone can hang in the kernel for ever, and then nothing
-// ends this process. So it leaves the work to the eject helper first, which can
-// force such a mount (Creator.HelperGrace), and it holds no lock and no file of
-// the journal while it waits or unmounts: the next service needs them.
+// Cleanup runs in the custodian after it has lost its service. The unmount after
+// a crash belongs to the eject helper, for the next service or by its own sweep.
+// The custodian does it only when the mount is still there long after the
+// service has provably died (Creator.ServiceDead, HelperGrace): the helper is
+// then not there or does not answer. It forces the unmount, because an ordinary
+// one first sends the held writes to the dead server and hangs in the kernel.
+// Forcing loses nothing that could still arrive: every service makes a new
+// export generation, and a later one refuses each request of this mount.
+//
+// It holds no lock and no file of the journal while it waits or unmounts: the
+// next service needs them.
 //
 // It never retries Detach after a successful original invocation. On post-detach
 // uncertainty the same retained object alone may reconcile.
@@ -124,7 +132,7 @@ func (a *ArmedDescriptorRetirement) Cleanup(ctx context.Context) error {
 				return errors.New("armed retirement pre-detach mount identity changed")
 			}
 			a.detachAttempted = true
-			if err := a.custody.Detach(); err != nil {
+			if err := a.custody.DetachDead(); err != nil {
 				return err
 			}
 		}
@@ -144,9 +152,16 @@ func (a *ArmedDescriptorRetirement) Cleanup(ctx context.Context) error {
 const helperPoll = time.Second
 
 // waitForOthers gives the eject helper and the next service HelperGrace to end
-// the mount. over: the mount is gone. The record must be ours, or closed.
+// the mount, counted from the proof that the service is dead. over: the mount is
+// gone. The record must be ours, or closed.
 func (a *ArmedDescriptorRetirement) waitForOthers(ctx context.Context) (mounttable.Snapshot, bool, error) {
+	if a.creator.ServiceDead == nil {
+		return mounttable.Snapshot{}, false, errors.New("armed retirement cannot prove that the service is dead")
+	}
 	for deadline := time.Now().Add(a.creator.HelperGrace); ; {
+		if !a.creator.ServiceDead() {
+			deadline = time.Now().Add(max(a.creator.HelperGrace, helperPoll))
+		}
 		snapshot, err := a.creator.Observe(ctx)
 		if err == nil && mountOver(snapshot, a.expected, a.custody.FSID()) {
 			return snapshot, true, nil

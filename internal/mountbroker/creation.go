@@ -88,6 +88,9 @@ type Creator struct {
 	// HelperGrace is how long a custodian without its service leaves the
 	// unmount to the eject helper. Its sweep of dead services begins at 30 s.
 	HelperGrace time.Duration
+	// ServiceDead proves that the service process, and so the NFS server of its
+	// mount, has ended. Only a custodian has it. Without it nothing is forced.
+	ServiceDead func() bool
 	syncFile    func(*os.File) error
 	syncDir     func(*os.File) error
 }
