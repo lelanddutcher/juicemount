@@ -12,7 +12,7 @@
 name: ${JMLAB_PROJECT:-jmlab}
 
 x-lab-image: &lab-image
-  image: jmlab:local
+  image: jmlab:${JMLAB_TAG:-local}
   build:
     context: ../..
     dockerfile: test/remote-lab/image/Dockerfile
@@ -68,7 +68,7 @@ services:
   # The RESP proxy, built from this checkout (cmd/jm-respproxy), so a change
   # to the proxy is measured by the lab that tests it.
   respproxy:
-    image: jmlab-respproxy:local
+    image: jmlab-respproxy:${JMLAB_TAG:-local}
     build:
       context: ../..
       dockerfile: server/respproxy/Dockerfile

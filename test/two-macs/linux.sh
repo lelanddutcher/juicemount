@@ -12,6 +12,9 @@
 # TWO_ENGINES="fuse direct" picks the engine of a and of b (default fuse fuse).
 # direct cannot write inside a file yet: --skip inplace,cp,bincp.
 #
+# TWO_USERS="501 502" are the numbers of the users of a and of b, as the first
+# and the second account of a Mac have them. "0 0" runs both as root.
+#
 # TWO_ENV="NAME=VALUE ..." is more environment for both servers.
 #
 # ED_PROJECT, ED_STATE, ED_NET, ED_BIN as in ../engine-direct-lab/run.sh. The
@@ -28,6 +31,12 @@ P="$ED_PROJECT"
 STATE="$HERE/../remote-lab/$ED_STATE"
 NAS="$ED_NET.10.0/24"
 
+user() { # the number of the user of a or b
+  local a b _
+  read -r a b _ <<< "${TWO_USERS:-501 502}"
+  case "$1" in a) echo "$a" ;; b) echo "$b" ;; *) echo 0 ;; esac
+}
+
 die() { printf '[two-macs] %s\n' "$*" >&2; exit 2; }
 box() { case "$1" in a) echo "$P-fuse" ;; b) echo "$P-direct" ;; server) echo "$P-server" ;; *) die "a, b or server" ;; esac; }
 
@@ -38,6 +47,7 @@ place() { # the scripts and the token, into every container
     docker exec -i "$(box "$m")" sh -c 'umask 077; cat > /var/agent.py' < "$HERE/agent.py"
     docker exec -i "$(box "$m")" sh -c 'umask 077; cat > /var/client.py' < "$HERE/client.py"
     docker exec -i "$(box "$m")" sh -c 'umask 077; cat > /var/two.token' < "$STATE/two.token"
+    docker exec "$(box "$m")" chown "$(user "$m")" /var/agent.py /var/two.token
   done
 }
 
@@ -66,8 +76,8 @@ restart() { # both clients from nothing, with the engines of TWO_ENGINES
       for i in 1 2 3; do grep -o " /var/two/[^ ]*" /proc/mounts | while read -r at; do umount -l "$at"; done; done
       ! grep -q " /var/two/" /proc/mounts && rm -rf /var/two /var/jfsCache' || die "$m: an old mount stays"
     # shellcheck disable=SC2086
-    docker exec "$(box "$m")" python3 /var/client.py start "$e" ${TWO_ENV:-}
-    echo "[two-macs] $m runs with the engine $e"
+    docker exec "$(box "$m")" python3 /var/client.py start "$e" "$(user "$m")" ${TWO_ENV:-}
+    echo "[two-macs] $m runs with the engine $e, user $(user "$m")"
   done
 }
 
@@ -95,7 +105,7 @@ run() {
   python3 "$HERE/drive.py" --listen "$at" --token "$STATE/two.token" --link "$HERE/linux.sh link" "$@" &
   pid=$!
   sleep 1
-  for m in a b server; do docker exec -d "$(box "$m")" python3 /var/agent.py "$m" /vol/two-macs "$at" /var/two.token; done
+  for m in a b server; do docker exec -d -u "$(user "$m"):20" "$(box "$m")" python3 /var/agent.py "$m" /vol/two-macs "$at" /var/two.token; done
   wait "$pid" || status=$?
   for m in a b server; do docker exec "$(box "$m")" pkill -f /var/agent.py 2>/dev/null || true; done
   return "$status"

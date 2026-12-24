@@ -15,7 +15,7 @@
 # default. realnas gets NET_ADMIN for its own network namespace only.
 services:
   realnas:
-    image: jmlab:local
+    image: jmlab:${JMLAB_TAG:-local}
     init: true
     cap_add: [NET_ADMIN]
     sysctls:

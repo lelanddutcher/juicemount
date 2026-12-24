@@ -13,7 +13,8 @@ holds. Then it runs the cases one after another:
   folder   one copies files into a folder that the other renames or empties
   offline  one works without a link, the other goes on, the link returns
   far      as see and same, with one Mac far away, and a folder of 5,000 files
-  users    one saves into a folder, and over a file, that the other made
+  users    one changes things that belong to the other's user or to user 0;
+           and a read-only file stays as it is
   mix      both work at random on the same files for --minutes
 
 The rule for saves: every save that ended without an error must be on the server
@@ -23,7 +24,9 @@ the Mac (a or b) and near, far or cut.
 """
 import argparse
 import collections
+import errno
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -138,11 +141,12 @@ def judge(saves, files):
 
 class Run:
     def __init__(self, peers, options):
-        self.p, self.o, self.n = peers, options, 0
+        self.p, self.o, self.n = peers, options, itertools.count(1)
         self.a, self.b, self.server = (peers[n] for n in ("a", "b", "server"))
         self.stamp = time.strftime("%H%M%S")
         self.top = "run-" + self.stamp
         self.rows = []
+        self.unseen = set()  # rights that a Mac never saw
         self.log = open(os.path.join(options.out, "events.jsonl"), "a", buffering=1)
 
     # --- small helpers ---
@@ -164,8 +168,7 @@ class Run:
         return not (mac.name in self.o.not_inside and way in INSIDE)
 
     def sid(self, mac="s"):
-        self.n += 1
-        return "%s%s%d" % (mac, self.stamp, self.n)
+        return "%s%s%d" % (mac, self.stamp, next(self.n))  # several threads ask
 
     def folder(self, name):
         """A new folder that all three see."""
@@ -359,7 +362,7 @@ class Run:
                         self.server.run({"op": "mkdir", "path": sub})
                         path, base = next(iter(self.base(sub, 1, size=size).items()))
                         saves += self.bases({path: base})
-                        h = "h%s%d" % (use, self.n)
+                        h = "h%s%d" % (use, next(self.n))
                         first = holder.run({"op": "open", "path": path, "h": h, "mode": "r" if use == "read" else "rw"}, {"op": "hread", "h": h, "at": 0, "blocks": 64})
                         sid, end = self.sid(other.name), path
                         if what == "replaced":
@@ -456,6 +459,158 @@ class Run:
             ops = [{"op": "edit", "path": sub + "/plan", "id": self.sid(other.name), "how": "rename"}, {"op": "save", "path": sub + "/new", "id": self.sid(other.name), "how": "new"}]
             saves = self.edits([(owner, made, [{"op": "mkdir"}, {"op": "save", "path": sub + "/plan", "id": base, "how": "new"}]), (other, other.run(*ops), ops)], "")
             self.verdict("folder of %s's user, saves by %s" % (owner.name, other.name), folder, saves)
+        # The same with every other change, in folders of the other Mac's user and of
+        # a program on the server (user 0), with the usual rights and private ones.
+        pairs = [(self.a, self.b), (self.b, self.a), (self.server, self.a), (self.server, self.b)]
+        lanes = [threading.Thread(target=self.lane, args=(owner, mac)) for owner, mac in pairs]
+        for t in lanes:
+            t.start()
+        for t in lanes:
+            t.join()
+        self.row("rights that somebody else set are seen", not self.unseen, not_seen=sorted(self.unseen))
+
+    def lane(self, owner, mac):
+        for rights, folder, file in (("usual", 0o755, 0o644), ("private", 0o700, 0o600)):
+            self.changes(owner, mac, rights, folder, file)
+        self.read_only(owner, mac)
+
+    def theirs(self, name, owner, mac, files, folders, folder_mode, file_mode):
+        """A folder of owner's user with these files and folders, that mac sees."""
+        top = "%s/%s-%s-%s" % (self.top, name, owner.name, mac.name)
+        lane = "%s-%s" % (owner.name, mac.name)
+        ids = {"%s/%s" % (top, f): self.sid(owner.name) for f in files}
+        dirs = [top] + ["%s/%s" % (top, d) for d in folders]
+        made = owner.run(*[{"op": "mkdir", "path": d, "ok": True} for d in dirs], *[{"op": "save", "path": p, "id": i, "how": "new"} for p, i in ids.items()],
+                         *[{"op": "chmod", "path": p, "mode": file_mode} for p in ids], worker=lane)
+        # A folder that is closed before its files are on the server keeps them out.
+        wrong = ["not on the server: %s" % p for p in self.reach([(p, {p: {"id": i}}) for p, i in ids.items()], lane)[0]]
+        made += owner.run(*[{"op": "chmod", "path": d, "mode": folder_mode} for d in reversed(dirs)], worker=lane)
+        wrong += [r["err"] for r in made if r.get("err")]
+        end = now() + 60
+        while not wrong:
+            at = self.server.run({"op": "stat", "paths": list(ids) + dirs}, worker=lane)[0].get("at", {})
+            if all(at.get(p) and at[p]["mode"] == file_mode and at[p]["id"] == i for p, i in ids.items()) and all(at.get(d) and at[d]["mode"] == folder_mode for d in dirs):
+                break
+            if now() > end:
+                wrong = ["not on the server after 60 s: %s" % {p: v for p, v in at.items()}]
+            time.sleep(0.5)
+        for p, i in ids.items():
+            r = {} if wrong else mac.run({"op": "watch", "path": p, "want": i, "timeout": 60}, worker=lane)[0]
+            if r.get("err"):
+                wrong = ["%s: %s" % (p, r)]
+        end = now() + 15
+        while not wrong:  # the rights too: this Mac learns of them by its own way
+            at = mac.run({"op": "stat", "paths": list(ids) + dirs}, worker=lane)[0].get("at", {})
+            if all(at.get(p) and at[p]["mode"] == (file_mode if p in ids else folder_mode) for p in list(ids) + dirs):
+                break
+            if now() > end:
+                self.unseen.add("%s: rights of %s's things" % (mac.name, owner.name))
+                break
+            time.sleep(0.5)
+        self.note("theirs", top=top, wrong=wrong)
+        return top, ids, wrong
+
+    def changes(self, owner, mac, rights, folder_mode, file_mode):
+        case = "%s changes %s's things, %s rights" % (mac.name, owner.name, rights)
+        inside = [w for w in self.kept(("cp", "inplace")) if self.can(mac, w)]
+        top, ids, wrong = self.theirs("users-" + rights, owner, mac, inside + ["rename", "moved", "gone", "dated", "moded", "tagged", "d-moved/x", "d-gone/x"],
+                                      ["d-moved", "d-gone", "d-dated", "d-moded", "d-tagged"], folder_mode, file_mode)
+        if wrong:
+            return self.row(case, False, not_made=wrong[0][:300])
+        t = lambda name: "%s/%s" % (top, name)  # noqa: E731
+        new = {k: self.sid(mac.name) for k in ["new", "sub/x", "rename", "tagged", "d-tagged"] + inside}
+        # what mac does, and what must be on the server afterwards: {path: None or a part of its stat}
+        todo = [("new file", [{"op": "save", "path": t("new"), "id": new["new"], "how": "new"}], {t("new"): {"id": new["new"]}}),
+                ("new folder", [{"op": "mkdir", "path": t("sub")}, {"op": "save", "path": t("sub/x"), "id": new["sub/x"], "how": "new"}], {t("sub/x"): {"id": new["sub/x"]}}),
+                ("save by rename", [{"op": "save", "path": t("rename"), "id": new["rename"], "parent": ids[t("rename")], "how": "rename"}], {t("rename"): {"id": new["rename"]}}),
+                ("rename a file", [{"op": "rename", "path": t("moved"), "to": t("moved-2")}], {t("moved"): None, t("moved-2"): {"id": ids[t("moved")]}}),
+                ("rename a folder", [{"op": "rename", "path": t("d-moved"), "to": t("d-moved-2")}], {t("d-moved"): None, t("d-moved-2/x"): {"id": ids[t("d-moved/x")]}}),
+                ("delete a file", [{"op": "unlink", "path": t("gone")}], {t("gone"): None}),
+                ("delete a folder", [{"op": "rmtree", "path": t("d-gone")}], {t("d-gone"): None}),
+                ("date of a file", [{"op": "date", "path": t("dated"), "to": 1600000000}], {t("dated"): {"date": 1600000000}}),
+                ("date of a folder", [{"op": "date", "path": t("d-dated"), "to": 1600000000}], {t("d-dated"): {"date": 1600000000}}),
+                ("rights of a file", [{"op": "chmod", "path": t("moded"), "mode": 0o640}], {t("moded"): {"mode": 0o640}}),
+                ("rights of a folder", [{"op": "chmod", "path": t("d-moded"), "mode": 0o750}], {t("d-moded"): {"mode": 0o750}}),
+                ("tag of a file", [{"op": "tag", "path": t("tagged"), "id": new["tagged"]}], {t("._tagged"): {}}),
+                ("tag of a folder", [{"op": "tag", "path": t("d-tagged"), "id": new["d-tagged"]}], {t("._d-tagged"): {}})]
+        todo += [("save in place, " + w, [{"op": "save", "path": t(w), "id": new[w], "parent": ids[t(w)], "how": w}], {t(w): {"id": new[w]}}) for w in inside]
+        lane = "%s-%s" % (owner.name, mac.name)
+        refused = {}
+        for name, ops, _ in todo:
+            errors = [r["err"] for r in mac.run(*ops, worker=lane) if r.get("err")]
+            if errors:
+                refused[name] = errors[0]
+        waiting, at = self.reach([(name, want) for name, _, want in todo if name not in refused], lane)
+        # Whose are the things afterwards? The user of a file must not change by a teammate's save.
+        users = collections.defaultdict(list)
+        for p, v in sorted(at.items()):
+            if v:
+                users[str(v["user"])].append(p[len(top) + 1:])
+        self.note("changes", case=case, refused=refused, waiting=waiting, at=at)
+        numbers = {"tried": len(todo), "on_the_server": len(todo) - len(refused) - len(waiting)}
+        if refused:
+            numbers["refused"] = refused
+        if waiting:
+            numbers["never_there"] = waiting
+        self.row(case, not refused and not waiting, **numbers, users=dict(users))
+
+    def reach(self, wants, lane, limit=45):
+        """Waits until the server has what each of wants says; returns the names of the rest."""
+        end, at = now() + limit, {}
+        while True:
+            at = self.server.run({"op": "stat", "paths": sorted({p for _, want in wants for p in want})}, worker=lane)[0].get("at", {})
+            rest = [name for name, want in wants
+                    if not all((at.get(p) is None) if v is None else (at.get(p) and all(at[p][k] == x for k, x in v.items())) for p, v in want.items())]
+            if not rest or now() > end:
+                return rest, at
+            time.sleep(0.5)
+
+    def read_only(self, owner, mac):
+        """A file with the rights 444 and a folder with 555: a change is refused at
+        once, on the owner's Mac and on the other one. Whoever wants to can unlock them."""
+        lane, no = "%s-%s" % (owner.name, mac.name), {}
+        ways = self.kept(("cp", "inplace"))
+        who = [m for m in (owner, mac) if m is not self.server]
+        files = ["%s-%s" % (w, m.name) for m in who for w in ways] + ["tagged", "replaced"]
+        top, ids, wrong = self.theirs("users-locked", owner, mac, files, [], 0o755, 0o444)
+        locked, held, more = self.theirs("users-closed", owner, mac, ["writable"], [], 0o555, 0o644)
+        case = "%s's read-only things, changes by %s" % (owner.name, mac.name)
+        if wrong or more:
+            return self.row(case, False, not_made=(wrong + more)[0][:300])
+        for m in who:
+            tries = [("%s by %s" % (w, m.name), {"op": "save", "path": "%s/%s-%s" % (top, w, m.name), "id": self.sid(m.name), "how": w}) for w in ways]
+            tries.append(("new file in the folder by " + m.name, {"op": "save", "path": "%s/new-%s" % (locked, m.name), "id": self.sid(m.name), "how": "new"}))
+            for name, op in tries:
+                r = m.run(op, worker=lane)[0]
+                no[name] = [r.get("err") or "taken", round(r.get("t1", 0) - r.get("t0", 0), 2), r.get("errno") in (errno.EACCES, errno.EPERM, errno.EROFS) and r["t1"] - r["t0"] < 1]
+        time.sleep(5)
+        at = self.server.run({"op": "stat", "paths": list(ids) + [locked + "/new-" + m.name for m in who]}, worker=lane)[0].get("at", {})
+        changed = [p for p, v in at.items() if (v and v["id"]) != ids.get(p)]
+        # A file in the closed folder is still a file with its own rights.
+        inside = [w for w in ways if self.can(mac, w)][:1]
+        if inside:
+            sid = self.sid(mac.name)
+            r = mac.run({"op": "save", "path": locked + "/writable", "id": sid, "parent": held[locked + "/writable"], "how": inside[0]}, worker=lane)[0]
+            if r.get("err") or self.reach([("in the closed folder", {locked + "/writable": {"id": sid}})], lane)[0]:
+                more = ["save in a writable file of the closed folder: %s" % r.get("err", "never there")]
+        # As on every disk: a program that replaces the file may do so, a tag can be
+        # set, and after "unlock" everything goes.
+        free = {k: self.sid(mac.name) for k in ("replaced", "tagged", "open", "new")}
+        done = mac.run({"op": "save", "path": top + "/replaced", "id": free["replaced"], "parent": ids[top + "/replaced"], "how": "rename"}, {"op": "tag", "path": top + "/tagged", "id": free["tagged"]},
+                       {"op": "chmod", "path": top + "/tagged", "mode": 0o644}, {"op": "chmod", "path": locked, "mode": 0o755},
+                       {"op": "save", "path": top + "/tagged", "id": free["open"], "parent": ids[top + "/tagged"], "how": "cp" if self.can(mac, "cp") and self.kept(("cp",)) else "rename"},
+                       {"op": "save", "path": locked + "/new", "id": free["new"], "how": "new"}, worker=lane)
+        errors = more + [r["err"] for r in done if r.get("err")]
+        waiting, _ = self.reach([("replaced", {top + "/replaced": {"id": free["replaced"]}}), ("tag", {top + "/._tagged": {}}), ("unlocked file", {top + "/tagged": {"id": free["open"]}}), ("unlocked folder", {locked + "/new": {"id": free["new"]}})], lane)
+        self.note("read only", case=case, tries=no, at=at, errors=errors)
+        numbers = {"tried": len(no), "refused_at_once": sum(1 for v in no.values() if v[2])}
+        if numbers["refused_at_once"] < len(no):
+            numbers["not"] = {k: v[:2] for k, v in no.items() if not v[2]}
+        if changed:
+            numbers["changed_on_the_server"] = [p[len(self.top) + 1:] for p in changed]
+        if errors or waiting:
+            numbers.update(after_unlock=errors[:3], never_there=waiting)
+        self.row(case, len(numbers) == 2 and numbers["refused_at_once"] == len(no), **numbers)
 
     def case_far(self):
         folder = self.folder("crowd")

@@ -33,7 +33,7 @@ same in the end.
 | `see` | One saves, deletes or renames; how long until the other one sees it? |
 | `same` | Both read 20 files and save them at the same moment, in five ways of saving. |
 | `behind` | One Mac saves a file, the other one saves the version it read before 0.2 to 6 s later. Both versions are kept. |
-| `users` | One saves into a folder, and over a file, that the user of the other Mac made. |
+| `users` | One changes everything in folders that belong to the user of the other Mac, or to user 0 of the server, with the usual rights (755, 644) and with private ones (700, 600). Then both try to write into read-only files and folders. |
 | `open` | One has a file open. The other replaces, moves or deletes it. |
 | `folder` | One copies 200 files into a folder that the other renames or deletes meanwhile. |
 | `offline` | One loses its link. Both go on with the same files. The link returns. |
@@ -50,6 +50,12 @@ cd test/two-macs
 ./linux.sh logs /srv/x && ./linux.sh down
 python3 two_macs_test.py               # the test's own judgement
 ```
+
+The two servers run as the users 501 and 502, as the first and the second account
+of a Mac. `TWO_USERS="0 0"` runs both as root, who may do everything.
+
+Several labs on one machine replace each other's images. Give each one its own
+name for them: `JMLAB_TAG=mine`.
 
 These clients use the Linux kernel's NFS client. A fault here is a fault. A pass
 here says nothing about what a Mac keeps in its memory.

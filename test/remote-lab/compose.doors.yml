@@ -14,7 +14,7 @@
 # throwaway ones.
 services:
   door:
-    image: jmlab:local
+    image: jmlab:${JMLAB_TAG:-local}
     init: true
     depends_on:
       wan:

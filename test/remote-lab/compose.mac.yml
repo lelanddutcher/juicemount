@@ -13,7 +13,7 @@
 # one host-visible change is the published UDP port.
 services:
   gateway:
-    image: jmlab:local
+    image: jmlab:${JMLAB_TAG:-local}
     init: true
     depends_on:
       wan:

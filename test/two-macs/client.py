@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """client.py: starts one simulated Mac inside a container of the engine lab.
 
-    client.py start fuse|direct [NAME=VALUE...]   jm5 and the kernel's NFS mount at /vol
+    client.py start fuse|direct USER [NAME=VALUE...]   jm5 and the kernel's NFS mount at /vol
     client.py mount                               a plain JuiceFS mount at /vol (the server's view)
 
 Mount options and arguments are those of ../engine-direct-lab/edlab/lab.go.
@@ -21,9 +21,16 @@ def secret(name):
         return f.read().strip()
 
 
-def start(engine):
+def start(engine, user):
+    """jm5 runs as the user with this number, in the group of a Mac's users (20)."""
+    with open("/etc/passwd", "a+") as f:  # fusermount3 wants a name for the number
+        f.seek(0)
+        if not any(line.split(":")[2] == str(user) for line in f):
+            f.write("user%d:x:%d:20::%s:/sbin/nologin\n" % (user, user, STATE))
     os.makedirs(STATE + "/.juicefs/cache", exist_ok=True)
     os.makedirs(VOL, exist_ok=True)
+    for folder in (STATE, STATE + "/.juicefs", STATE + "/.juicefs/cache"):
+        os.chown(folder, user, 20)
     if not os.path.lexists("/var/jfsCache"):
         os.symlink(STATE + "/.juicefs/cache", "/var/jfsCache")
     proxy = os.environ["ED_PROXY"] + ":6379/1"
@@ -35,8 +42,8 @@ def start(engine):
         env={"HOME": STATE, "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "JM_ENGINE": engine, "JM_SPOOL_ENABLE": "1", "JM_SPOOL_DIR": STATE + "/spool",
              # macFUSE keeps no names (novncache); the Linux kernel would, for 60 s.
              "JM_META_ENTRY_CACHE": "0s", "JM_META_DIR_ENTRY_CACHE": "0s", "JM_META_NEGATIVE_CACHE": "0s",
-             **dict(kv.split("=", 1) for kv in sys.argv[3:])},
-        stdout=log, stderr=log, cwd=STATE, start_new_session=True)
+             **dict(kv.split("=", 1) for kv in sys.argv[4:])},
+        stdout=log, stderr=log, cwd=STATE, start_new_session=True, user=user, group=20, extra_groups=[])
     export, end = None, time.time() + 120
     while not export:
         with open(STATE + "/server.log", "rb") as f:
@@ -77,8 +84,8 @@ def ready():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["start"] and len(sys.argv) > 2:
-        start(sys.argv[2])
+    if sys.argv[1:2] == ["start"] and len(sys.argv) > 3:
+        start(sys.argv[2], int(sys.argv[3]))
     elif sys.argv[1:] == ["mount"]:
         mount()
     else:
