@@ -3213,6 +3213,9 @@ type juiceFS struct {
 	// retryPrincipal is the RPC credential of the request this value serves
 	// (defense in depth only); see SetMutationPrincipal.
 	retryPrincipal string
+	// hasTurn: the request is a WRITE that has the turn of its file
+	// (write_turn.go). It may wait longer for the open.
+	hasTurn bool
 }
 
 // deletedHandleFS represents a recently-unlinked AppleDouble file or removed
@@ -3350,7 +3353,7 @@ func (jfs *juiceFS) rootFileInfo() os.FileInfo {
 
 func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
-		return nil, err
+		return jfs.beforeTheWrite(filename, err)
 	}
 	if filename == "" || filename == "." || filename == "/" {
 		return jfs.rootFileInfo(), nil
@@ -3649,7 +3652,7 @@ func fallbackStatError(filename string, err error, ok bool) error {
 // existence-of-handle implies existence-of-entry in the common case.
 func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
-		return nil, err
+		return jfs.beforeTheWrite(filename, err)
 	}
 	if filename == "" || filename == "." || filename == "/" {
 		return jfs.rootFileInfo(), nil
@@ -4505,8 +4508,9 @@ func (jfs *juiceFS) HeldName(filename string) error {
 // non-existence; use only where an optimistic "not present locally → proceed"
 // is correct (a CREATE whose fs.Create is the real arbiter).
 func (jfs *juiceFS) StatCacheOnly(filename string) (os.FileInfo, bool) {
-	if jfs.handler.namespace.servingError(filename) != nil {
-		return nil, false
+	if err := jfs.handler.namespace.servingError(filename); err != nil {
+		info, err := jfs.beforeTheWrite(filename, err)
+		return info, err == nil
 	}
 	filename = strings.TrimPrefix(filename, "/")
 	if spool := jfs.handler.spool.Load(); spool != nil {
@@ -4689,7 +4693,11 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			return f, jfs.sendAgain(filename, err)
 		}
 		if cohort == nil {
-			deadline = time.Now().Add(mutationOpTimeout())
+			wait := mutationOpTimeout()
+			if jfs.hasTurn {
+				wait = max(wait, turnOpenWait)
+			}
+			deadline = time.Now().Add(wait)
 		}
 		return runNamespaceOperationUntil(jfs.handler, []string{filename}, deadline, open, closeNamespaceFile)
 	}

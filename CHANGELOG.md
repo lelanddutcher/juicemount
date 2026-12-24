@@ -160,10 +160,10 @@
 - Changing many bytes inside a file that is on the server no longer takes minutes.
   macOS sends many writes of a file at once. JuiceMount took one and told the
   others to come back later, and macOS then waited up to 30 s before each next
-  try: after 2 minutes 9 of 58 MB were done, also on a fast network. Now the
-  writes wait in line and go one after another, and copies of other files go on. A
-  look at the file during a long save (Finder, another application) gets its
-  answer between two writes instead of "come back later".
+  try. On a Mac with a fast network, 58 MB were not done after 2 minutes; now they
+  take 3 to 5 s. The writes wait in line and go one after another, and copies of
+  other files go on. Finder and `ls -l` show the file during such a save instead
+  of waiting for its end.
 - A write through a file that is still open no longer lands in another file that
   took its name. The application gets "stale file handle" and nothing is written.
 - When macOS sends a rename again because the answer was late, the save is no
