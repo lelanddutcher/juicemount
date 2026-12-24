@@ -12,6 +12,8 @@
   and several times in a row. When the link is back the server gets the last
   save. If a teammate changed the file meanwhile, that change stays and the save
   becomes a conflict copy beside it.
+  A program that still has the replaced file open and writes to it gets an
+  error at once; before, it hung until the server was back.
 - When the link dies during an upload and the user saves again or renames the
   file before it is back, the server ends with the last save under its last
   name. Before, the server could keep an old or half-sent file, and the user's

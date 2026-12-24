@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ func writeAnswer(err error) string {
 func TestWriteOfAFileThisMacReplaced(t *testing.T) {
 	const theirs = "our new save"
 	for _, how := range []string{"rename over it", "remove, and another file"} {
-		for _, link := range []string{"silent", "offline", "the file is elsewhere"} {
+		for _, link := range []string{"silent", "offline", "no answer at all", "offline, no answer at all", "the file is elsewhere"} {
 			t.Run(how+", "+link, func(t *testing.T) {
 				v := newPeerVolume(t)
 				shortWait(t, 300*time.Millisecond)
@@ -65,17 +66,21 @@ func TestWriteOfAFileThisMacReplaced(t *testing.T) {
 				switch link {
 				case "the file is elsewhere":
 					want = "try later" // the mirror has not heard of the other name
-				case "offline":
+				case "offline", "offline, no answer at all":
 					pin.SetOffline(true)
 					defer pin.SetOffline(false)
-					fallthrough
-				case "silent":
+				}
+				if link != "the file is elsewhere" {
 					r.mu.Lock()
 					r.silent = true
+					if strings.HasSuffix(link, "no answer at all") {
+						r.slow = 2 * time.Second // past the limit of the write
+					}
 					r.mu.Unlock()
 				}
+				start := time.Now()
 				if _, err := v.writeThrough(handle, "OLD!"); writeAnswer(err) != want {
-					t.Errorf("the write got %q, want %q", writeAnswer(err), want)
+					t.Errorf("the write got %q after %v, want %q", writeAnswer(err), time.Since(start), want)
 				}
 				if body, _ := os.ReadFile(filepath.Join(v.root, "a.mov")); string(body) != theirs {
 					t.Errorf("the new file holds %q", body)
