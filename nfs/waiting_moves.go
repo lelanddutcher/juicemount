@@ -564,8 +564,12 @@ func (h *JuiceMountHandler) movesFirst(names ...string) error {
 func (h *JuiceMountHandler) afterMoves(names ...string) error {
 	hold := h.holdAnswer()
 	defer hold.end()
+	taken := func(name string) bool { held, _ := h.namespace.held(cleanNamespaceName(name), false); return held }
 	for {
-		if err := h.movesFirst(names...); !errors.Is(err, errFUSETimeout) || !hold.pause() {
+		err := h.movesFirst(names...)
+		// The uploader holds the names a moment longer than the record.
+		wait := errors.Is(err, errFUSETimeout) || err == nil && hold.holds && slices.ContainsFunc(names, taken)
+		if !wait || !hold.pause() {
 			return err
 		}
 	}
