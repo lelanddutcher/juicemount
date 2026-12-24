@@ -3524,6 +3524,8 @@
       if (h.leaves_at) notes.push(`All of its versions leave on ${at(h.leaves_at)}, if it does not come back before.`);
       else if (historyState.data.settings.gone_days > 0) notes.push(`All of its versions leave ${historyState.data.settings.gone_days} days after it went, if it does not come back before.`);
     }
+    const others = [...new Set(h.versions.map((v) => v.name).filter(Boolean))];
+    if (others.length) notes.push(`Versions of ${[h.name, ...others].join(', ')} are in this one list, and the rules about age and space count them as one file.`);
     return notes.join(' ');
   }
 
@@ -3564,6 +3566,7 @@
       }
     });
     return historyRow('Saved ' + at(v.saved_at), null, [
+      v.name ? 'Its name was ' + v.name : '',
       formatBytesHuman(v.size) + ', replaced ' + at(v.replaced_at) + (v.who ? ', saved by ' + v.who : ''),
       v.waiting ? 'Still in the trash; the history takes it later' : '',
     ], btn);

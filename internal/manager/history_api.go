@@ -346,6 +346,9 @@ type historyVersionJSON struct {
 	SavedAt    int64  `json:"saved_at"`
 	ReplacedAt int64  `json:"replaced_at"`
 	Size       int64  `json:"size"`
+	// Name is the name that it had when it is not that of the page: a former
+	// save, or another file that shares the list.
+	Name string `json:"name,omitempty"`
 	// Who saved it, from the proxy's log; empty when that does not know.
 	Who string `json:"who,omitempty"`
 	// Waiting: it is still in the trash.
@@ -396,7 +399,11 @@ func (a *API) handleHistoryVersions(w http.ResponseWriter, r *http.Request, v *v
 	}
 	out := historyVersionsJSON{Name: f.Name, Key: nameKey(f.Name), Live: f.Live, Versions: make([]historyVersionJSON, 0, len(f.Versions))}
 	for _, x := range f.Versions {
-		out.Versions = append(out.Versions, historyVersionJSON{ID: x.ID.String(), SavedAt: x.Saved.UnixMilli(), ReplacedAt: x.Replaced.UnixMilli(), Size: x.Size, Who: who[x.Ino], Waiting: x.ID.Hour != ""})
+		j := historyVersionJSON{ID: x.ID.String(), SavedAt: x.Saved.UnixMilli(), ReplacedAt: x.Replaced.UnixMilli(), Size: x.Size, Who: who[x.Ino], Waiting: x.ID.Hour != ""}
+		if n := string(x.ID.Name); n != f.Name {
+			j.Name = n
+		}
+		out.Versions = append(out.Versions, j)
 	}
 	for _, b := range f.Beside {
 		out.Beside = append(out.Beside, besideJSON{b.Name, b.Size, b.Saved.UnixMilli()})
@@ -485,6 +492,7 @@ func (a *API) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "zone is a number of minutes east of UTC", http.StatusBadRequest)
 		return
 	}
+	rules, _ := a.history.rules()
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	t := a.volTrash
@@ -500,7 +508,7 @@ func (a *API) handleHistoryRestore(w http.ResponseWriter, r *http.Request) {
 	if state != voltrash.FolderLive {
 		dir = "/" + voltrash.RestoredVersionsDir
 	}
-	req := voltrash.Request{Op: voltrash.OpHistoryRestore, Zone: body.Zone, Items: []voltrash.Item{{ID: body.ID}}}
+	req := voltrash.Request{Op: voltrash.OpHistoryRestore, Zone: body.Zone, Items: []voltrash.Item{{ID: body.ID}}, History: &voltrash.HistoryRequest{Rules: rules}}
 	release, stop, err := t.checkout(ctx, &req, []string{strings.TrimSuffix(dir, "/") + "/" + string(id.Name)})
 	if err != nil {
 		trashFail(w, err)

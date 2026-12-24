@@ -45,7 +45,7 @@ type Request struct {
 	// Depth 0 checks nothing.
 	ProjectDepth int      `json:"project_depth,omitempty"`
 	Projects     []string `json:"projects,omitempty"`
-	// History is for OpHistory. OpHistoryRestore takes the version from Items;
+	// History is for OpHistory. OpHistoryRestore takes the version from Items, and the rules;
 	// OpHistoryRemove takes Folder, File, Count, the rules and Root; OpHistoryBack takes Folder.
 	History *HistoryRequest `json:"history,omitempty"`
 	File    []byte          `json:"file,omitempty"`

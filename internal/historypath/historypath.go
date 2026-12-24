@@ -25,6 +25,10 @@ const Dir = "/.juicemount/history"
 // later. The name that says which file it was is then lost. So the client
 // writes it into this attribute before the rename. The mover reads it from the
 // file in the trash. The value is made by FormerName and has no other text.
+//
+// It counts only when its folder is the one that the hidden file was deleted
+// from. So a rename to a hidden name in another folder leaves no version, and
+// nobody can add versions to a file in a folder where they cannot save.
 const FormerNameAttr = "user.juicemount.former-name"
 
 // FormerName is the value for a file with that name in the folder with that

@@ -57,7 +57,7 @@ func perform(ctx context.Context, req *Request, progress func(int)) *Reply {
 		r, err := m.History(ctx, req.History)
 		return &Reply{History: r, Err: asError(err)}
 	case OpHistoryRestore:
-		if len(req.Items) != 1 {
+		if len(req.Items) != 1 || req.History == nil {
 			break
 		}
 		id, err := ParseVersionID(req.Items[0].ID)
@@ -69,7 +69,7 @@ func perform(ctx context.Context, req *Request, progress func(int)) *Reply {
 		if req.Zone != nil {
 			zone = time.FixedZone("", *req.Zone*60)
 		}
-		r, err := m.RestoreVersion(ctx, id, zone)
+		r, err := m.RestoreVersion(ctx, id, zone, &req.History.Rules)
 		if err != nil {
 			return &Reply{Err: asError(err)}
 		}

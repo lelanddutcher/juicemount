@@ -851,3 +851,104 @@ func TestTheCopyHasTheTimeOfThePerson(t *testing.T) {
 		t.Error("the page does not know the server's zone")
 	}
 }
+
+// Before the trash is emptied the passes go on until one says that nothing is
+// left. A pass moves a limited number of versions, and the rest would be lost.
+func TestTheTrashWaitsForTheLastPass(t *testing.T) {
+	url := os.Getenv("JM_TEST_TRASH_MANAGER_REDIS")
+	if url == "" {
+		t.Skip("set JM_TEST_TRASH_MANAGER_REDIS to a disposable Redis database of its own")
+	}
+	dir := t.TempDir()
+	passes, bin := filepath.Join(dir, "passes"), filepath.Join(dir, "helper")
+	// A helper whose first two passes say "more". It ends with its stdin.
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho x >> "+passes+"\nmore=true\n[ $(wc -l < "+passes+") -lt 3 ] || more=false\n"+
+		`echo "{\"reply\":{\"history\":{\"root\":5,\"trash_days\":7,\"moved\":100000,\"more\":$more}}}"`+"\ncat > /dev/null\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	trash := newVolumeTrash(url, nil)
+	trash.run.Command = func() (string, []string, error) { return bin, nil, nil }
+	k := newHistoryKeeper(trash, filepath.Join(dir, "state.json"), time.Now)
+	k.st.Rules.Folders = []uint64{2}
+	if err := k.beforeTrashChange(context.Background(), voltrash.HistoryRequest{TakeWaiting: true}, func(*voltrash.Entry) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(passes); strings.Count(string(b), "x") != 3 || k.st.Usage.Versions != 300000 {
+		t.Errorf("the trash may go after %d passes of 3, %d versions", strings.Count(string(b), "x"), k.st.Usage.Versions)
+	}
+}
+
+// The user went on without the history. That is one note, and no second one
+// when the time of those hours in the trash is over.
+func TestWhatWasEmptiedIsNotedOnce(t *testing.T) {
+	now := time.Date(2026, 12, 23, 18, 10, 0, 0, time.Local)
+	k := newHistoryKeeper(&volumeTrash{}, filepath.Join(t.TempDir(), "state.json"), func() time.Time { return now })
+	k.st.Rules.Folders = []uint64{2}
+	k.st.Good = now.UnixMilli()
+	left, stays := voltrash.TrashHour(now.Add(-20*time.Hour)), voltrash.TrashHour(now.Add(-2*time.Hour))
+	k.takeInLocked(&voltrash.HistoryReport{TrashDays: 1, WaitHours: map[string]int{left: 3, stays: 2}}, false, nil, now, now)
+	k.emptied(3, func(hour string) bool { return hour == left })
+	now = now.Add(6 * time.Hour)
+	k.takeInLocked(&voltrash.HistoryReport{TrashDays: 1, WaitHours: map[string]int{stays: 2}}, false, nil, now, now)
+	if n := k.st.Notes; len(n) != 1 || n[0].Kind != noteEmptied || n[0].N != 3 {
+		t.Errorf("%+v", n)
+	}
+	now = now.Add(24 * time.Hour)
+	k.takeInLocked(&voltrash.HistoryReport{TrashDays: 1}, false, nil, now, now)
+	if n := k.st.Notes; len(n) < 2 || n[1].Kind != noteWaiting || n[1].N != 2 {
+		t.Errorf("the others are lost: %+v", n)
+	}
+}
+
+// Nothing is switched on: calls made by hand neither make the folder of the
+// history nor take anything out of the trash.
+func TestCallsByHandWithTheSwitchOff(t *testing.T) {
+	f := newHistoryFixture(t)
+	f.save("Cut.prproj")
+	f.save("Cut.prproj")
+	f.save("Gone.prproj")
+	if st := f.m.Unlink(f.ctx, f.film, "Gone.prproj"); st != 0 {
+		t.Fatal(st)
+	}
+	f.on() // only to learn the ids
+	ids := map[string]any{}
+	for _, name := range []string{"Cut.prproj", "Gone.prproj"} {
+		ids[name] = f.versions(name)[0].(map[string]any)["id"]
+	}
+	s := f.do("GET", "/api/history", nil, 200)["settings"].(map[string]any)
+	s["folders"] = []string{}
+	f.do("PUT", "/api/history", s, 200)
+	trash := len(f.list(""))
+	for name, id := range ids {
+		if vs := f.versions(name); len(vs) != 0 {
+			t.Errorf("%s: %v", name, vs)
+		}
+		f.do("POST", "/api/history/restore", map[string]any{"id": id}, http.StatusNotFound)
+		f.do("POST", "/api/history/remove", map[string]any{"folder": inoText(uint64(f.film)), "key": nameKey(name), "count": 1}, http.StatusConflict)
+	}
+	f.do("POST", "/api/history/run", nil, 200)
+	f.do("POST", "/api/history/back", nil, http.StatusConflict)
+	f.do("GET", fmt.Sprintf("/api/history/list?folder=%d", f.film), nil, 200)
+	if f.redis().HExists(f.ctx, "d1", ".juicemount").Val() || len(f.list("")) != trash {
+		t.Error("something was made or moved")
+	}
+}
+
+// Two files share a list: each version has its name when it is not the page's.
+func TestAVersionSaysWhichFileItWas(t *testing.T) {
+	f := newHistoryFixture(t)
+	f.on()
+	for _, name := range []string{"a.txt", "a.txt.bak"} {
+		f.save(name)
+		f.save(name)
+	}
+	f.do("POST", "/api/history/run", nil, 200)
+	names := map[any]string{}
+	for _, x := range f.versions("a.txt") {
+		v := x.(map[string]any)
+		names[v["name"]] = f.do("POST", "/api/history/restore", map[string]any{"id": v["id"]}, 200)["restored_at"].(string)
+	}
+	if len(names) != 2 || !strings.HasSuffix(names[nil], ").txt") || !strings.HasSuffix(names["a.txt.bak"], ").txt.bak") {
+		t.Errorf("%v", names)
+	}
+}

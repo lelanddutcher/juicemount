@@ -144,6 +144,16 @@ func fileOf(name string, has func(string) bool) string {
 	return file
 }
 
+// savedAs is the name under which a version was saved. For a name that only a
+// program gives to a former save it is that of the file. A person can name a
+// file x.bak, so that name stays.
+func savedAs(name string) string {
+	for b, sure := backupOf(name); sure; b, sure = backupOf(b) {
+		name = b
+	}
+	return name
+}
+
 // kindOfName returns the ending that decides about name. A former save counts
 // as its file. ok is false for a name that is never a version: hidden files,
 // lock files and temporary ones.
