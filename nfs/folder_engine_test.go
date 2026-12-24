@@ -91,13 +91,13 @@ func (c *folderHelper) die() (again func()) {
 	}
 	c.mu.Unlock()
 	c.src.mu.Lock()
-	c.src.cl = nil
+	c.src.cl, c.src.status.State = nil, enginehost.StateBackoff
 	c.src.mu.Unlock()
 	return func() {
 		n := &folderHelper{t: c.t, root: c.root, src: c.src, paths: map[uint64]string{}, files: map[uint64]*folderHandle{}}
 		n.onCall.Store(c.onCall.Load())
 		c.src.mu.Lock()
-		c.src.cl = n
+		c.src.cl, c.src.status.State = n, enginehost.StateReady
 		var told []func(uint64)
 		for _, fn := range c.src.watchers {
 			told = append(told, fn)
@@ -141,7 +141,7 @@ func (c *folderHelper) begin(ctx context.Context, op string) error {
 		return err
 	}
 	if c.dead.Load() {
-		return io.EOF
+		return enginehost.ErrClosed
 	}
 	return nil
 }

@@ -6968,6 +6968,11 @@ func openReadLease(reads *readHandlePool, ref NodeRef, fusePath string) (*readHa
 	if !ok {
 		return nil, errFUSETimeout
 	}
+	if e, ok := reads.eng.(noEpochEngine); ok {
+		if d, ok := e.Engine.(*DirectEngine); ok && d.restarts(err) {
+			return nil, fmt.Errorf("%w: %v", errBackendBlip, err)
+		}
+	}
 	return l, err
 }
 

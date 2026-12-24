@@ -263,6 +263,9 @@
   even show it. A write is confirmed only when the server has it. When the helper
   process stops in the middle of a write, the app sends the write again to the new
   one: no confirmed line is lost, and none is there twice.
+- At `direct`, a program that reads a file while the helper process starts again
+  waits a moment. It got an input/output error, and a database called its file
+  "malformed".
 - At `direct` the helper gets the same settings as a mount. Before, a Mac at
   this level could do clean-up and metadata backup work that belongs to the
   server, and pinned files never downloaded.

@@ -3,6 +3,7 @@ package nfs
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"syscall"
 	"time"
@@ -31,6 +32,8 @@ import (
 //     retry succeeds. Ops keep failing-fast in every other respect.
 //   - BOUNDED: past blipParkWindow the wrap stops and hard errors surface
 //     exactly as before — a real outage still reports, no infinite tarpit.
+//   - Without a mount, a READ whose helper has just died gets the same answer,
+//     for as long (DirectEngine.restarts).
 //   - NOT the watchdog/remount machinery (explicitly off-limits this
 //     sprint); this never restarts anything, it only re-maps an error for
 //     ops that were already in flight during a blip.
@@ -77,6 +80,11 @@ func isBlipErrno(err error) bool {
 func (h *JuiceMountHandler) classifyBlipError(err error) error {
 	if err == nil || !blipParkEnabled {
 		return err
+	}
+	if h != nil && !errors.Is(err, io.ErrUnexpectedEOF) { // that is a file that ended too early
+		if d, ok := h.engine.(*DirectEngine); ok && d.restarts(err) {
+			return fmt.Errorf("%w: %v", errBackendBlip, err)
+		}
 	}
 	if !isBlipErrno(err) {
 		return err

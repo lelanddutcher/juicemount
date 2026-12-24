@@ -2,8 +2,10 @@ package nfs
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,6 +15,8 @@ import (
 	"time"
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
+	"github.com/willscott/go-nfs-client/nfs/xdr"
 )
 
 // The rules for a change inside a file of the server hold without a mount too. These
@@ -259,30 +263,41 @@ func TestAChangeWhoseHelperStaysAway(t *testing.T) {
 	}
 }
 
-// A teammate puts a new file at the name while the helper is away. The change of the old
-// file does not reach it, however the helper died.
+// A teammate puts a new file at the name while the helper is away, and deletes the old one
+// or moves it. The change of the old file does not reach the new one, however the helper
+// died, and a change that is refused is in neither file.
 func TestAChangeAfterTheHelperDiedStaysOutOfATeammatesFile(t *testing.T) {
-	for _, op := range []string{"openwrite", "write", "fsync"} {
-		t.Run(op, func(t *testing.T) {
-			a, c, fh := folderApp(t, patternedPayload(9000, 3))
-			theirs := patternedPayload(20000, 4)
-			old := a.helper()
-			old.at(op, 1, func() error {
-				again := old.die()
-				old.onCall.Store(nil)
-				a.replaceThere("x", theirs)
-				time.AfterFunc(50*time.Millisecond, again)
-				return io.EOF
+	for _, moved := range []bool{false, true} {
+		for _, op := range []string{"openwrite", "write", "fsync"} {
+			t.Run(fmt.Sprintf("%s, moved %v", op, moved), func(t *testing.T) {
+				ours, theirs := patternedPayload(9000, 3), patternedPayload(20000, 4)
+				a, c, fh := folderApp(t, ours)
+				old := a.helper()
+				old.at(op, 1, func() error {
+					again := old.die()
+					old.onCall.Store(nil)
+					if moved {
+						if err := os.Rename(filepath.Join(a.dir, "nas/x"), filepath.Join(a.dir, "nas/x.old")); err != nil {
+							t.Error(err)
+						}
+					}
+					a.replaceThere("x", theirs)
+					time.AfterFunc(50*time.Millisecond, again)
+					return io.EOF
+				})
+				if st := c.write(fh, oneLine); st == stOK {
+					t.Error("the change of the old file is told as done")
+				}
+				if got := a.volume("x"); !bytes.Equal(got, theirs) {
+					t.Errorf("the teammate's file has %d bytes, want %d", len(got), len(theirs))
+				}
+				if got := a.volume("x.old"); moved && !bytes.Equal(got, ours) {
+					t.Errorf("the refused change is in the old file")
+				}
+				a.own("x").finish(nil) // the name is usable again
+				a.closed()
 			})
-			if st := c.write(fh, oneLine); st == stOK {
-				t.Error("the change of the old file is told as done")
-			}
-			if got := a.volume("x"); !bytes.Equal(got, theirs) {
-				t.Errorf("the teammate's file has %d bytes, want %d", len(got), len(theirs))
-			}
-			a.own("x").finish(nil) // the name is usable again
-			a.closed()
-		})
+		}
 	}
 }
 
@@ -466,4 +481,92 @@ func TestChangesInsideAFileEndInOrder(t *testing.T) {
 		}
 	}
 	a.closed()
+}
+
+// A database: one program reads and changes pages of a file and makes it longer, and the
+// helper dies at any call. Each answer has the bytes and the size of the last change, and
+// none is an error: a database would call its file damaged.
+func TestReadsAndChangesWhileHelpersDie(t *testing.T) {
+	const page = 4096
+	want := patternedPayload(20*page, 3)
+	a, c, fh := folderApp(t, want)
+	r := rand.New(rand.NewPCG(1, 2))
+	var dead atomic.Int64
+	arm := func() {
+		old := a.helper()
+		if old == nil || old.onCall.Load() != nil {
+			return
+		}
+		left := atomic.Int64{}
+		left.Store(int64(1 + r.IntN(25)))
+		f := func(string) error {
+			if left.Add(-1) != 0 {
+				return nil
+			}
+			dead.Add(1)
+			again := old.die()
+			old.onCall.Store(nil)
+			time.AfterFunc(60*time.Millisecond, again)
+			return io.EOF
+		}
+		old.onCall.Store(&f)
+	}
+	for i := range 600 {
+		arm()
+		at := r.IntN(len(want)/page + 1)
+		if i%3 == 0 {
+			body := patternedPayload(page, byte(i))
+			if st, _ := c.call("WRITE", writeCallAt(fh, uint64(at*page), body)); st != stOK {
+				t.Fatalf("change %d of page %d: %s", i, at, c.log[len(c.log)-1])
+			}
+			want = append(want[:at*page:at*page], append(body, want[min(len(want), (at+1)*page):]...)...)
+			continue
+		}
+		at = min(at, len(want)/page-1)
+		st, reply := c.call("READ", &struct {
+			rpc.Header
+			FH     []byte
+			Offset uint64
+			Count  uint32
+		}{hdr(nfsc.NFSProc3Read), fh, uint64(at * page), page})
+		if st != stOK {
+			t.Fatalf("read %d of page %d: %s", i, at, c.log[len(c.log)-1])
+		}
+		var ok struct {
+			Has   bool       `xdr:"union"`
+			Attr  nfsc.Fattr `xdr:"unioncase=1"`
+			Count uint32
+			EOF   uint32
+			Data  []byte
+		}
+		if err := xdr.Read(reply, &ok); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(ok.Data, want[at*page:(at+1)*page]) {
+			t.Errorf("read %d of page %d of %d: %d bytes, others; %d helpers died so far", i, at, len(want)/page, len(ok.Data), dead.Load())
+		}
+		if ok.Has && ok.Attr.Size() != int64(len(want)) {
+			t.Errorf("read %d says that the file has %d bytes of %d", i, ok.Attr.Size(), len(want))
+		}
+	}
+	if dead.Load() < 10 {
+		t.Errorf("only %d helpers died", dead.Load())
+	}
+	if got := a.volume("x"); !bytes.Equal(got, want) {
+		t.Errorf("the server has %d bytes, want %d", len(got), len(want))
+	}
+	// A helper that never comes back is an error at last.
+	for a.helper() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	a.helper().onCall.Store(nil)
+	a.helper().die()
+	eng := a.srv.Handler().engine.(*DirectEngine)
+	if _, err := eng.StatFS(context.Background()); !eng.restarts(err) {
+		t.Errorf("no helper is there for a moment: %v", err)
+	}
+	eng.awayAt.Add(-int64(blipParkWindow))
+	if _, err := eng.StatFS(context.Background()); eng.restarts(err) {
+		t.Errorf("no helper came: %v", err)
+	}
 }

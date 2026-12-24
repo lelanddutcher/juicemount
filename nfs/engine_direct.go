@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
@@ -25,7 +26,8 @@ type DirectEngine struct {
 	cancelWatch  func()
 	closed       atomic.Bool
 	epoch        atomic.Uint64
-	notifyMu, mu sync.Mutex // notifyMu orders bumps; mu guards fns
+	awayAt       atomic.Int64 // the first call without a helper, 0 when there is one (restarts)
+	notifyMu, mu sync.Mutex   // notifyMu orders bumps; mu guards fns
 	fns          []func(uint64)
 }
 
@@ -165,6 +167,17 @@ func (e *DirectEngine) resolveIno(ctx context.Context, cl hybridClient, ref Node
 // errNoHelper is the EIO of a call that no helper took.
 var errNoHelper = fmt.Errorf("no engine helper: %w", syscall.EIO)
 
+// restarts reports that a read failed because its helper is gone and the next one is
+// expected (blipParkWindow): the read is good a moment later. An error would end the
+// program, and a database would call its file damaged.
+func (e *DirectEngine) restarts(err error) bool {
+	if err == nil || !blipParkEnabled || !e.lost(err, e.epoch.Load()) {
+		return false
+	}
+	at := e.awayAt.Load()
+	return at == 0 || time.Since(time.Unix(0, at)) < blipParkWindow
+}
+
 type directPair[A, B any] struct {
 	a A
 	b B
@@ -178,8 +191,12 @@ func directCall[T any](ctx context.Context, e *DirectEngine, check func(hybridCl
 	cl := e.src.Client()
 	switch {
 	case cl == nil:
+		e.awayAt.CompareAndSwap(0, time.Now().UnixNano())
 		return zero, errNoHelper
-	case check != nil && !check(cl):
+	case e.awayAt.Load() != 0:
+		e.awayAt.Store(0)
+	}
+	if check != nil && !check(cl) {
 		return zero, syscall.ENOSYS
 	}
 	inos := make([]uint64, len(refs))
