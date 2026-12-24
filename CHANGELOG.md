@@ -19,6 +19,13 @@
   first, and the upload begins again after the next start. With the server there
   an upload keeps its 30 seconds. Then everything ends too: a quit no longer
   leaves JuiceFS behind because an upload needs longer.
+- Quit also notices that only the object store is away when "S3 endpoint
+  override" is empty, as it is on most Macs. It asked the store only with that
+  setting, so a quit with uploads waiting was refused after 30 seconds. The
+  address now comes from the volume's own settings, as it does for JuiceFS.
+- After a Stop or a Quit that failed with the volume already off, Start finishes
+  that stop first and then starts. Before, it answered "previous shutdown is
+  incomplete", and only a second Quit helped.
 - The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
   run `defaults write com.juicemount.app engineLevel -string direct` and open
   it again. A helper process then reads and writes the volume, with no mount,

@@ -1142,6 +1142,9 @@ func NFSServerStartAutomatic(configJSON *C.char) *C.char {
 // The listener's recovery worker may call this once after it has rechecked
 // its revision under globalLifecycleMu. It must not recursively take that lock.
 func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord) *C.char {
+	if !finishStop() { // of every kind of Start
+		return C.CString(stopNotFinished)
+	}
 	globalMu.Lock()
 	defer globalMu.Unlock()
 	var linkNode *jmnfs.LinkNode
@@ -4011,6 +4014,11 @@ func fuseRetainedOutcome(stopResult, fallback string) shutdownOutcome {
 func shutdownServer(allowPending bool) C.int {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
+	return shutdownServerLocked(allowPending)
+}
+
+// The caller holds globalLifecycleMu.
+func shutdownServerLocked(allowPending bool) C.int {
 	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
 	if _, err := stopServingDesired(); err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
