@@ -109,7 +109,7 @@ func setupE2E(t *testing.T) *e2eEnv {
 	os.MkdirAll(mountPoint, 0755)
 
 	parts := splitAddr(srv.Addr())
-	opts := fmt.Sprintf("port=%s,mountport=%s,soft,intr,timeo=50,retrans=3,nolocks,locallocks,rsize=1048576,wsize=1048576,noac,vers=3,tcp", parts[1], parts[1])
+	opts := fmt.Sprintf("port=%s,mountport=%s,soft,intr,timeo=50,retrans=3,locallocks,rsize=1048576,wsize=1048576,noac,vers=3,tcp", parts[1], parts[1])
 	cmd := exec.Command("sudo", "mount_nfs", "-o", opts, parts[0]+":"+srv.ExportPath(), mountPoint)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Skipf("mount_nfs failed: %v\n%s", err, out)
