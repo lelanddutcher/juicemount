@@ -4,8 +4,6 @@ import (
 	"errors"
 	"os"
 	"path"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -31,14 +29,6 @@ import (
 // file that it is about to remove. Another one than that goes to a conflict copy of
 // NAME, and the program gets its answer.
 //
-// The list can also show the teammate's version already, seconds or hours before the
-// program saves, and the program still has the one that it read. So this Mac
-// remembers the file that was read or saved here last at a name (lastUsed). When the
-// name has another one that nobody here read, that is a teammate's too, for every
-// way to save by a rename (unopened). Any READ counts: some programs read only parts
-// of what they open. Without a memory of the name, after a start for example, the
-// file that the list shows counts.
-//
 // The look costs one question to the server, for a save of this kind only: the file
 // was renamed at this Mac a moment ago, and its former name has a file again.
 
@@ -57,51 +47,6 @@ type movedFile struct {
 	was   string // the former name
 	shown shownFile
 	at    time.Time
-}
-
-const lastUsedMax = 8192
-
-// lastUsed is the server's file that was read or saved at this Mac last, for each
-// name.
-type lastUsed struct {
-	mu    sync.RWMutex
-	files map[string]uint64
-}
-
-func (l *lastUsed) at(name string) uint64 {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return l.files[name]
-}
-
-// is records file at name; 0 forgets the name.
-func (l *lastUsed) is(name string, file uint64) {
-	if l.at(name) == file {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if file == 0 || syntheticInode(file) {
-		delete(l.files, name)
-		return
-	}
-	if l.files == nil {
-		l.files = make(map[string]uint64)
-	}
-	for old := range l.files {
-		if len(l.files) < lastUsedMax {
-			break
-		}
-		delete(l.files, old)
-	}
-	l.files[name] = file
-}
-
-// renamed follows a rename at this Mac. A file that nobody read stays one.
-func (l *lastUsed) renamed(from, to string) {
-	file := l.at(from)
-	l.is(from, 0)
-	l.is(to, file)
 }
 
 // note records that this Mac renames the file that it shows at from.
@@ -128,27 +73,6 @@ func (m *movedAway) forget(name string) {
 	m.mu.Lock()
 	delete(m.files, name)
 	m.mu.Unlock()
-}
-
-// unopened reports that the list shows a teammate's file at a name, that this Mac read
-// or saved another one there before, and that nobody here has read this one. A
-// program can still have the one before.
-func (h *JuiceMountHandler) unopened(e *metadata.Entry) bool {
-	if h == nil || e == nil || !e.Mode.IsRegular() || e.LocalOnly || e.Size == 0 {
-		return false
-	}
-	used, file := h.used.at(e.Path), h.fileOf(e.Inode)
-	return used != 0 && file != 0 && !syntheticInode(file) && used != file
-}
-
-// noteSaveSent records the server's file of a finished upload: a program here has it.
-func (d *Drainer) noteSaveSent(p *pendingDrain) {
-	if d.ns == nil {
-		return
-	}
-	_, inode, _ := strings.Cut(p.backingIdentity, ":")
-	file, _ := strconv.ParseUint(inode, 10, 64) // 0, not known: the name is forgotten
-	d.ns.used.is(strings.TrimPrefix(p.row.NFSPath, "/"), file)
 }
 
 // movedForASave returns what was renamed to name when a program saves that way.
@@ -223,7 +147,7 @@ func (h *JuiceMountHandler) isMoved(f movedFile, name string, save localSave, no
 		return !save.waits || h.drainer.Load().saveIsAbout(h.drainer.Load().nsRoute(), save, h.drainer.Load().backendPath(name), now, true)
 	}
 	e := f.shown.entry
-	if used := h.used.at(name); e == nil || (used != 0 && used != there.Inode) {
+	if e == nil {
 		return false
 	}
 	if over, known := f.shown.shown(h); known {

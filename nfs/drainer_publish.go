@@ -925,8 +925,7 @@ func drainBaseAllowsInPlace(base metadata.SpoolBase, st *unix.Stat_t, tainted bo
 //     change that this Mac has not shown yet.
 //   - A mirror entry, offline: weak.
 //   - A teammate's version that no program here has read since a save of this Mac
-//     went beside it, or since a program here read or saved the version before
-//     (moved_away.go): a conflict, whatever the server has.
+//     went beside it: a conflict, whatever the server has (file_conflicts.go).
 func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	leases := d.ProjectLeases()
 	epoch := leases.EpochFor(nfsPath)
@@ -949,9 +948,6 @@ func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	}
 	if e.IsDir {
 		return metadata.SpoolBase{}, epoch
-	}
-	if d.ns.unopened(e) {
-		return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}, epoch
 	}
 	weak := metadata.SpoolBase{Kind: metadata.SpoolBaseWeak, MtimeNs: e.Mtime.Unix() * 1e9, Len: e.Size}
 	if pin.IsOffline() {

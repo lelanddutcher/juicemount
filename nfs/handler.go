@@ -245,7 +245,6 @@ type JuiceMountHandler struct {
 	// limitation in docs/ROADMAP/option-2-spool.md).
 	spool            atomic.Pointer[SpoolStore]
 	moves            movedAway // moved_away.go
-	used             lastUsed
 	drainer          atomic.Pointer[Drainer]
 	spoolLifecycleMu sync.Mutex
 	spoolSweeperStop func()        // guarded by spoolLifecycleMu
@@ -5832,7 +5831,6 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		jfs.handler.noteEnded(destEntry)
 	}
 	jfs.handler.conflictRenamed(oldpath, newpath, !skipFUSERename)
-	jfs.handler.used.renamed(oldpath, newpath)
 	// Pending folder rows moved with the spool rows (MigrateForRename, one
 	// SQLite transaction).
 	op.checkpoint("publish", oldpath)
@@ -6145,7 +6143,6 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	jfs.handler.inPlaceHoles.forget(filename)
 	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove {
 		spool.conflicts.over(filename, true)
-		jfs.handler.used.is(filename, 0)
 	}
 
 	// Publish delete event
@@ -7481,7 +7478,6 @@ func (f *cachedFile) readAtTraced(p []byte, off int64, trace *cachedReadTrace) (
 		r.finishBytes(p, &n, &readErr)
 	}
 	if spool := f.handler.spool.Load(); spool != nil && n > 0 {
-		f.handler.used.is(f.name, f.handler.fileOf(f.inode))
 		spool.conflicts.noteRead(f.name, f.inode, f.fileSize, off, int64(n))
 	}
 	if trace != nil {

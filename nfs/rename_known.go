@@ -45,7 +45,7 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile) error {
 		return err
 	}
 	src, rename := statInode(fi), func() error { return h.fsRename(from, to) }
-	if spool := h.spool.Load(); spool != nil && !dest.save.waits && (spool.conflicts.unseen(to, h) != nil || h.unopened(dest.entry)) {
+	if spool := h.spool.Load(); spool != nil && !dest.save.waits && spool.conflicts.unseen(to, h) != nil {
 		return errTheirs
 	}
 	over, known := dest.shown(h)
