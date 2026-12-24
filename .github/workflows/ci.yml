@@ -215,9 +215,15 @@ jobs:
           bash server/scripts/rollout-compose.test.sh
           bash server/scripts/rollout-compose-proxy.test.sh
 
+  # ./nfs is split: with -race the whole package needs more than 25 minutes.
   linux-race:
+    name: linux-race (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [nfs 1/3, nfs 2/3, nfs 3/3, others]
     services:
       redis:
         image: redis:7.4-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf  # same digest as server/docker-compose.yml; the acceptance tests require Redis 7.4.11
@@ -249,7 +255,13 @@ jobs:
           JM_RESPPROXY_TEST_REDIS: 127.0.0.1:6380
           JM_FARM_TEST_REDIS_URL: redis://127.0.0.1:6379/15
           JM_FARM_TEST_REDIS_FLUSH: '1'
-        run: go test -count=1 -race -timeout=25m ./nfs ./cache ./metadata ./internal/enginehost ./internal/respproxy ./internal/unmountd/... ./internal/farmqueue
+          PART: ${{ matrix.part }}
+        run: |
+          case "$PART" in
+            nfs\ *) scripts/go-test-shard.sh ./nfs "${PART#nfs }" -race -timeout=25m ;;
+            others) go test -count=1 -race -timeout=25m ./cache ./metadata ./internal/enginehost ./internal/respproxy ./internal/unmountd/... ./internal/farmqueue ;;
+            *) echo "unknown part $PART" >&2; exit 1 ;;
+          esac
 
   mac-app:
     runs-on: macos-26

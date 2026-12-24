@@ -25,6 +25,7 @@ type namespaceCoordinator struct {
 	// settle makes the mirror agree with the volume at names whose operation
 	// ended failed (namespace_settle.go). nil: such names stay held.
 	settle func(names []string) error
+	turns  *continuationGate // of the WRITEs in place; nil: no request waits (write_turn.go)
 	// Tests install immutable phase barriers before starting any operations.
 	phase func(string, string)
 }
@@ -50,7 +51,7 @@ func cleanNamespaceName(name string) string {
 }
 
 func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) error {
-	active := false
+	active, shown, later := false, !allActive, false
 	for op, names := range c.active {
 		if !allActive && !op.failed && !op.blocksReads {
 			continue
@@ -58,7 +59,7 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 		for _, held := range names {
 			if op.failed && op.tryLaterLocked() {
 				if namespaceCovers(name, held, op.shallow) {
-					active = true
+					later = true
 				}
 				continue
 			}
@@ -80,7 +81,7 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 				// made LOOKUP answer NOENT for every folder above the file
 				// for the 4–9 s an abroad save takes (StatCacheOnly).
 				if namespaceCovers(name, held, op.shallow) {
-					active = true
+					active, shown = true, shown && op.keepsSize
 				}
 				continue
 			}
@@ -89,11 +90,14 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 			}
 		}
 	}
-	if active {
-		if !allActive {
-			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceServingBlocked)
-		}
-		return errFUSETimeout
+	if (active || later) && !allActive {
+		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceServingBlocked)
+	}
+	switch {
+	case later:
+		return errFUSETimeout // not busy: the server can be away for long
+	case active:
+		return c.busy(name, shown)
 	}
 	return nil
 }
@@ -124,7 +128,7 @@ func (r *readAdmission) checkLocked() error {
 		return err
 	}
 	if r.epoch.generation != r.generation {
-		return errFUSETimeout
+		return r.owner.busy(r.name, false)
 	}
 	return nil
 }
@@ -157,15 +161,16 @@ type namespaceOperation struct {
 	mutated  bool
 	cut      bool // a truncate changed the file; stays set when the change is settled
 	poison   bool
-	failed   bool // guarded by owner.mu
-	settling bool // guarded by owner.mu; a settle loop works on the names
-	failedAt time.Time
+	failed   bool      // guarded by owner.mu
+	settling bool      // guarded by owner.mu; a settle loop works on the names
+	failedAt time.Time // the first time: the drainer can fail to settle it, and try again
 	// what names the operation in the log.
 	what string
 	// settle, set by the worker, replaces the coordinator's settle for this
 	// operation.
 	settle      func() error
 	blocksReads bool // guarded by owner.mu
+	keepsSize   bool // guarded by owner.mu; a WRITE inside the file (write_turn.go)
 	// settles marks a failed in-place write that the drainer may take over
 	// (reclaim) and settle from the server's file.
 	settles bool // guarded by owner.mu
@@ -181,9 +186,11 @@ type namespaceOperation struct {
 	completed func()
 }
 
-func (op *namespaceOperation) blockReads() {
+func (op *namespaceOperation) blockReads() { op.blockReadsOf(false) }
+
+func (op *namespaceOperation) blockReadsOf(keepsSize bool) {
 	op.owner.mu.Lock()
-	op.blocksReads = true
+	op.blocksReads, op.keepsSize = true, keepsSize
 	op.owner.mu.Unlock()
 }
 
@@ -386,7 +393,10 @@ func (op *namespaceOperation) finish(err error) {
 	failed := held && (op.poison || (op.mutated && err != nil))
 	var settle func() error
 	if failed {
-		op.failed, op.failedAt = true, time.Now()
+		op.failed = true
+		if op.failedAt.IsZero() {
+			op.failedAt = time.Now()
+		}
 		if settle = op.settle; settle == nil && c.settle != nil {
 			settle = func() error { return c.settle(names) }
 		}

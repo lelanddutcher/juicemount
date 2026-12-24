@@ -73,8 +73,8 @@ func TestOwnSaveBackgroundEchoWaitsForInPlaceWrite(t *testing.T) {
 	jfs.handler.testBeforeInPlaceMutation = func(_, op string) error {
 		if op == "write" {
 			feedApplied, owned, pruneErr = echoDuringMutation(t, store, name, true)
-			// The folders above the file keep answering during the save; the
-			// file itself waits (JUKEBOX).
+			// The folders above the file keep answering during the save. So does
+			// the file, whose size stays the same: as it was before the save.
 			for _, dir := range []string{".", "w", "w/proj"} {
 				if _, ok := jfs.StatCacheOnly(dir); !ok && dir != "." { // the root is not a mirror row
 					t.Errorf("LOOKUP of %q during the save answered NOENT", dir)
@@ -83,8 +83,9 @@ func TestOwnSaveBackgroundEchoWaitsForInPlaceWrite(t *testing.T) {
 					t.Errorf("Stat(%q) during the save = %v", dir, err)
 				}
 			}
-			if _, err := jfs.Stat(name); !errors.Is(err, errFUSETimeout) {
-				t.Errorf("Stat of the file during its save = %v, want retry", err)
+			was := store.LookupByPath(name)
+			if info, err := jfs.Stat(name); err != nil || info.Size() != 8192 || !info.ModTime().Equal(was.Mtime) || was.Version != before {
+				t.Errorf("Stat of the file during its save = %+v, %v, want the row from before", info, err)
 			}
 		}
 		return nil
