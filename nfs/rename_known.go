@@ -95,7 +95,7 @@ func (s shownFile) shown(h *JuiceMountHandler) (over metadata.FileNow, known boo
 		return fileOfBase(s.save.base)
 	case e == nil:
 		return over, true
-	case e.LocalOnly || !e.MtimeNsecKnown:
+	case !e.MtimeNsecKnown:
 		return over, false
 	}
 	over = metadata.FileNow{Inode: h.fileOf(e.Inode), Size: e.Size, MtimeNs: e.Mtime.UnixNano()}
@@ -138,7 +138,7 @@ func (s shownFile) lookedAt(d *Drainer, name string) (over metadata.FileNow, err
 	if rt.active() {
 		// Without a mount this look is the only one that there is: what the list
 		// shows must be the same file.
-		if over, known := s.shown(d.ns); known && (over.Inode != uint64(now.Ino) || over.Size != now.Size || over.MtimeNs != now.Mtim.Nano()) { //nolint:unconvert // int types differ on Darwin
+		if _, other, _ := d.showsOther(name, s.entry, fileNow(&now)); other {
 			return over, errTheirs
 		}
 		return fileNow(&now), nil

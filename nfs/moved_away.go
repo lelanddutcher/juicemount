@@ -165,7 +165,8 @@ func (h *JuiceMountHandler) isMoved(f movedFile, name string, save localSave, no
 	if over, known := f.shown.shown(h); known {
 		return sameButForCtime(over, there)
 	}
-	return e.Size == there.Size && e.Mtime.Unix() == there.MtimeNs/1e9
+	file := h.fileOf(e.Inode)
+	return e.Size == there.Size && e.Mtime.Unix() == there.MtimeNs/1e9 && (syntheticInode(file) || file == there.Inode)
 }
 
 // sameButForCtime: a rename changes the ctime.

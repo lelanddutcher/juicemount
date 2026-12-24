@@ -241,11 +241,15 @@ func (h *JuiceMountHandler) baseOver(name string, e *metadata.Entry) (base metad
 	if !offline {
 		base, st, err := d.baseOfRow(name, e)
 		if err == nil {
+			if base.Kind == metadata.SpoolBasePresent && d.nsRoute().active() { // baseNow has done it for the mount
+				base, _ = d.shownBase(name, e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
+			}
+			if base.Kind == metadata.SpoolBaseAtomicConflict {
+				base.Keep = true // a version that this Mac did not show stays as it is
+				return base, epoch, true, nil
+			}
 			if base.Kind != metadata.SpoolBasePresent || !ordinaryFile(&st) {
 				return base, epoch, false, nil
-			}
-			if d.nsRoute().active() { // baseNow has done it for the mount
-				base, _ = d.shownBase(name, e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
 			}
 			// The end of the upload gives the file the mode that this Mac shows
 			// (applyLegacyDrainEffects), and nobody told it about a teammate's chmod.
