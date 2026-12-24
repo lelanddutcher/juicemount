@@ -41,7 +41,9 @@ package nfs
 //
 // Against a plain Redis (no proxy) every JM.LEASE fails "unknown command".
 // The client then reports leases as unsupported and the drainer behaves
-// exactly as before H-8B.
+// exactly as before H-8B. A proxy that does not enforce leases (passthrough
+// and observe mode) answers the same to an ACQUIRE of a project that somebody
+// else holds: it admits the writes, so nothing may wait for the project.
 
 import (
 	"context"

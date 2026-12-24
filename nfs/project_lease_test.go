@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +31,9 @@ type fakeLeaseServer struct {
 	calls    []string
 	// unknown makes every JM.LEASE reply "unknown command" (plain Redis).
 	unknown bool
+	// open: the proxy does not enforce leases. It then answers a project of
+	// somebody else as notEnforcedReply in internal/respproxy/leasecmd.go.
+	open bool
 }
 
 type fakeLeaseProject struct {
@@ -177,6 +182,9 @@ func (f *fakeLeaseServer) reply(args []string) string {
 			pr.holder = f.me
 			pr.lastMine = pr.epoch
 		default:
+			if f.open {
+				return "-ERR unknown command 'JM.LEASE ACQUIRE' for a held project in passthrough mode: leases are not enforced, write without one (project 3 is held by " + pr.holder + ")\r\n"
+			}
 			status = "HELD"
 		}
 		if status == "RENEWED" {
@@ -300,6 +308,42 @@ func TestProjectLeaseUnknownCommandMeansUnsupported(t *testing.T) {
 	}
 	if s := c.Snapshot(); s.Supported {
 		t.Fatal("snapshot reports leases supported against plain Redis")
+	}
+}
+
+// A second person's saves waited on their Mac for hours in a server that does
+// not enforce leases. When such a server says so, a save that already waits
+// goes up at the next heartbeat, and the next one does not wait.
+func TestSavesDoNotWaitForALeaseThatIsNotEnforced(t *testing.T) {
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	f := newFakeLeaseServer(t)
+	f.setHolder("Film/ProjA", "mac-b@Edit-Bay-2")
+	c := newTestLeaseClient(t, f, spool, nil)
+	d.SetProjectLeases(c)
+	saved := func(name string) bool {
+		_, err := os.Stat(filepath.Join(d.fuseRoot, name))
+		return err == nil
+	}
+	first := writeSpoolEntry(t, spool, "Film/ProjA/first.txt", []byte("saved before the server was updated"))
+	drainOnce(t, d)
+	if w, _ := spool.Meta().WaitProject(first.ID()); w != "Film/ProjA" || saved("Film/ProjA/first.txt") {
+		t.Fatalf("the save does not wait for the project (waits for %q)", w)
+	}
+	f.mu.Lock()
+	f.open = true
+	f.mu.Unlock()
+	c.Tick(context.Background())
+	if w, _ := spool.Meta().WaitProject(first.ID()); w != "" {
+		t.Fatalf("the save still waits for %q", w)
+	}
+	writeSpoolEntry(t, spool, "Film/ProjA/second.txt", []byte("saved after it"))
+	if n := d.DrainOnceForTest(context.Background()); n != 2 {
+		t.Errorf("%d saves went up in one pass, want 2", n)
+	}
+	for _, name := range []string{"Film/ProjA/first.txt", "Film/ProjA/second.txt"} {
+		if !saved(name) {
+			t.Errorf("%s did not reach the volume", name)
+		}
 	}
 }
 

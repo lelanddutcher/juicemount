@@ -32,6 +32,14 @@
 
 ### Server
 
+- **Two Macs in one project:** the saves of the second person reach the server
+  at once. A project is a folder at the second level of the volume. The server
+  can be told to let one Mac at a time write in it; that is off by default. The
+  server still answered "held by another Mac", and the second Mac kept its
+  saves back, without an error, until the first Mac was idle for four hours or
+  gone for ten minutes. Now it says that only when the rule is on. Saves that
+  wait on a Mac go up within about 20 seconds after the server is updated; the
+  Mac app needs no update for this.
 - **Version history (off by default).** The server can keep the old versions of project
   files. In the Manager, **Version history** lists the versions of a file and brings one
   back as a copy beside it, with no upload or download. Switch it on for each folder at

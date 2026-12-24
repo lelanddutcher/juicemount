@@ -1912,6 +1912,10 @@ func (c *conn) local(args [][]byte) {
 		c.reply(e.armReplacement(*c.principal, c.db, c.p.Incarnation(), args[2], required))
 		return
 	}
+	if e, ok := c.p.policy.(*LeaseEngine); ok {
+		c.reply(e.handleLocal(*c.principal, args, c.p.Mode()))
+		return
+	}
 	if h, ok := c.p.policy.(LocalHandler); ok {
 		c.reply(h.HandleLocal(*c.principal, c.db, args))
 		return
