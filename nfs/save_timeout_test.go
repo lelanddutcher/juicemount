@@ -272,8 +272,8 @@ func (c *macClient) cut(fh []byte) bool {
 	for n := 0; ; n++ {
 		_, err := c.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}})
 		c.log = append(c.log, fmt.Sprintf("%s cut -> %v", time.Now().Format("05.000"), err))
-		var refused *nfsc.Error
-		if !errors.As(err, &refused) || refused.ErrorNum != stJukebox || n == 100 {
+		// The library does not know the answer "try later", and says "invalid argument".
+		if !errors.Is(err, os.ErrInvalid) || n == 100 {
 			return err == nil
 		}
 		time.Sleep(50 * time.Millisecond)
