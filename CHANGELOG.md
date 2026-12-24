@@ -278,6 +278,27 @@
 - Reading a file in the moment in which its upload ends gives the file. The
   application could get "input/output error" or "no such file" for a file that
   was there.
+- A crash of the app's background service no longer breaks a copy or a save
+  that is running. The Mac keeps the volume, the service starts again, and
+  every program goes on: macOS sends again what the service had not made safe.
+  Until now each open file gave "Stale file handle" after such a crash, for as
+  long as the volume stayed mounted.
+- A file whose copy had just ended when the service crashed, or when the Mac
+  lost power, is in its folder afterwards and is uploaded. Until now every
+  file of the last six seconds was set aside, and its folder showed 0 bytes.
+  With each "make this safe" of macOS the service now notes on the local copy
+  which bytes are safe, in the same write to the disk. After a power cut it
+  uploads exactly those. A save that a program had not ended, and that
+  nothing can continue, is still set aside with all its bytes. So is a save
+  that wrote into a file on the server, when the Mac lost power before its
+  upload.
+- A date or a mode that a program sets on a file that waits for its upload
+  survives a power cut that comes in the next moment. `JM_DATE_FLUSH=0` leaves
+  the date to the next write of the disk, as before.
+- `JM_KEEP_EXPORT=0` gives every start of the service a new volume identity,
+  as before: after a crash the app then mounts the volume again.
+- A new folder no longer fails with "file exists" when the service answered
+  "try again later" to the first request and macOS sent it again.
 
 ### Server
 
