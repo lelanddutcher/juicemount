@@ -73,8 +73,7 @@ func (x *oldHandleCase) slowWrites(d time.Duration) {
 }
 
 // macOS sends up to 16 WRITEs of a file at once, and one that is refused comes
-// again after 4 to 30 s. So each has to get through at its first try (Mac gate,
-// check 31).
+// again after 4 to 30 s. So each has to get through at its first try.
 func TestWritesInPlaceTakeTurns(t *testing.T) {
 	runOldHandleCases(t, map[string]func(x *oldHandleCase){"": func(x *oldHandleCase) {
 		x.uploadedFile()
@@ -158,6 +157,9 @@ func TestAWriteThatWaitsTooLongIsSentAgain(t *testing.T) {
 		body := x.uploadedFile()
 		fh := x.c.handleOf(x.T, x.name)
 		gate := &x.p.srv.Handler().writeTurns
+		if gate.limit != writeTurnWaiterCap {
+			x.Errorf("%d WRITEs may wait, want %d", gate.limit, writeTurnWaiterCap)
+		}
 		done, err := gate.acquire(x.name[1:], time.Now().Add(time.Second), nil)
 		if err != nil {
 			x.Fatal(err)
@@ -238,5 +240,54 @@ func TestTheLineOfAFile(t *testing.T) {
 	first()
 	if !g.stop(time.Second) {
 		t.Error("the line did not end")
+	}
+}
+
+// WRITEs that wait leave slots for the WRITEs of other files, and neither they
+// nor the looks take the places of the others.
+func TestTheLineOfAFileHasTwoLimits(t *testing.T) {
+	g := &continuationGate{limit: writeTurnWaiterCap}
+	soon := time.Now().Add(20 * time.Second)
+	first, err := g.acquire("a", soon, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for _, kind := range []struct {
+		name string
+		look bool
+		most int
+	}{{"WRITEs", false, 48}, {"looks", true, 24}} {
+		queued, refused := make(chan struct{}, 200), atomic.Int32{}
+		for range kind.most + 5 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				done, err := g.acquireAt("a", soon, func() { queued <- struct{}{} }, kind.look)
+				if err != nil {
+					refused.Add(1)
+					queued <- struct{}{}
+					return
+				}
+				done()
+			}()
+		}
+		for range kind.most + 5 {
+			<-queued
+		}
+		if refused.Load() != 5 {
+			t.Errorf("%d of %d %s were refused, want 5", refused.Load(), kind.most+5, kind.name)
+		}
+	}
+	other, err := g.acquire("b", soon, nil)
+	if err != nil {
+		t.Errorf("a WRITE to another file: %v", err)
+	} else {
+		other()
+	}
+	first()
+	wg.Wait()
+	if g.waiters != 0 || g.looks != 0 || g.inFlight != 0 || len(g.lanes) != 0 {
+		t.Errorf("left: %d waiters, %d looks, %d in flight, %d lines", g.waiters, g.looks, g.inFlight, len(g.lanes))
 	}
 }

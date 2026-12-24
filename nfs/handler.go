@@ -1111,6 +1111,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		// metadata/foreground_owner.go).
 		store.SetForegroundOwner(h.namespace.ownsForBackground)
 		h.namespace.settle = h.settleNames
+		h.writeTurns.limit = writeTurnWaiterCap
 		h.namespace.turns = &h.writeTurns
 		h.loadDirListingRecords()
 	}

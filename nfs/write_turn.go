@@ -3,6 +3,8 @@ package nfs
 import (
 	"strings"
 	"time"
+
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 )
 
 // WRITEs IN PLACE TAKE TURNS.
@@ -22,6 +24,16 @@ import (
 // the end is not taken for one that hangs (internal/nfs/inflight.go). A WRITE that
 // waited in vain is sent again by the client.
 var writeTurnWait = 15 * time.Second
+
+// A request that waits holds one of the slots of its kind (internal/nfs/server.go).
+// WRITEs in place may hold half of the slots for WRITEs, so that a copy of other
+// files goes on. Looks may hold fewer than the smallest kind has (COMMIT, 32):
+// when no slot is left for looks, the whole volume stands still. A request that
+// finds the line full is refused, as all were before.
+const (
+	writeTurnWaiterCap = (nfslib.DefaultRPCSemaphoreSize - nfslib.WriteRPCReserve) / 2
+	lookWaiterCap      = nfslib.MutationRPCSemaphoreSize - 8
+)
 
 // WriteTurn implements internal/nfs.WriteOrderer.
 func (jfs *juiceFS) WriteTurn(filename string) (done func(), err error) {

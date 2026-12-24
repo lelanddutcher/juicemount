@@ -19,6 +19,8 @@ type continuationGate struct {
 	mu       sync.Mutex
 	lanes    map[string]*continuationLane
 	waiters  int
+	looks    int // of the waiters: those at the front
+	limit    int // of the other waiters; 0: continuationWaiterCap
 	inFlight int
 	stopping bool
 	changed  chan struct{}
@@ -32,6 +34,25 @@ type continuationLane struct {
 type continuationWaiter struct {
 	ready   chan bool
 	granted bool
+	look    bool
+}
+
+func (g *continuationGate) fullLocked(look bool) bool {
+	if look {
+		return g.looks >= lookWaiterCap
+	}
+	limit := g.limit
+	if limit == 0 {
+		limit = continuationWaiterCap
+	}
+	return g.waiters-g.looks >= limit
+}
+
+func (g *continuationGate) leftLocked(w *continuationWaiter) {
+	g.waiters--
+	if w.look {
+		g.looks--
+	}
 }
 
 func (g *continuationGate) signalLocked() {
@@ -52,7 +73,7 @@ func (g *continuationGate) release(path string) {
 	if len(lane.queue) != 0 && !g.stopping {
 		w := lane.queue[0]
 		lane.queue = lane.queue[1:]
-		g.waiters--
+		g.leftLocked(w)
 		w.granted = true
 		w.ready <- true
 	} else {
@@ -65,8 +86,8 @@ func (g *continuationGate) acquire(path string, deadline time.Time, onQueued fun
 	return g.acquireAt(path, deadline, onQueued, false)
 }
 
-// acquireAt puts the caller at the end of the line, or at its front.
-func (g *continuationGate) acquireAt(path string, deadline time.Time, onQueued func(), front bool) (func(), error) {
+// acquireAt puts the caller at the end of the line, or a look at its front.
+func (g *continuationGate) acquireAt(path string, deadline time.Time, onQueued func(), look bool) (func(), error) {
 	g.mu.Lock()
 	if g.stopping || time.Until(deadline) <= 0 {
 		// Keep the original short-circuit priority: stop wins if both hold.
@@ -89,13 +110,14 @@ func (g *continuationGate) acquireAt(path string, deadline time.Time, onQueued f
 		g.mu.Unlock()
 		return func() { g.release(path) }, nil
 	}
-	if g.waiters >= continuationWaiterCap {
+	if g.fullLocked(look) {
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionContinuationWaiterCap)
 		g.mu.Unlock()
 		return nil, errFUSETimeout
 	}
-	w := &continuationWaiter{ready: make(chan bool, 1)}
-	if front {
+	w := &continuationWaiter{ready: make(chan bool, 1), look: look}
+	if look {
+		g.looks++
 		lane.queue = append([]*continuationWaiter{w}, lane.queue...)
 	} else {
 		lane.queue = append(lane.queue, w)
@@ -128,7 +150,7 @@ func (g *continuationGate) acquireAt(path string, deadline time.Time, onQueued f
 	for i, queued := range lane.queue {
 		if queued == w {
 			lane.queue = append(lane.queue[:i], lane.queue[i+1:]...)
-			g.waiters--
+			g.leftLocked(w)
 			break
 		}
 	}
@@ -156,7 +178,7 @@ func (g *continuationGate) beginStop() {
 		}
 		lane.queue = nil
 	}
-	g.waiters = 0
+	g.waiters, g.looks = 0, 0
 	g.signalLocked()
 }
 
