@@ -89,6 +89,7 @@ var cases = map[string]caseFunc{
 	"folders":     caseFolders,
 	"reopen":      caseReopen,
 	"offlinesave": caseOfflineSave,
+	"stages":      caseStages,
 }
 
 func main() {

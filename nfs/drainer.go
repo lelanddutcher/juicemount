@@ -243,9 +243,12 @@ type Drainer struct {
 	streamer *streamer
 
 	// Uploads whose last step failed (spool_set_aside.go).
-	heldOnce sync.Once
-	heldMu   sync.Mutex
-	held     map[int64]*heldCompletion
+	heldOnce  sync.Once
+	sweep     stageSweep // stages of earlier processes (stage_sweep.go)
+	showNames sideJob    // names of set-aside saves (held_names.go)
+
+	heldMu sync.Mutex
+	held   map[int64]*heldCompletion
 }
 
 // DrainerConfig controls drainer behavior. Zero values fall back to
@@ -479,20 +482,9 @@ func (d *Drainer) Start() {
 	// waiting_project (a previous run had a client; this one does not). Clear
 	// the waits so those changes drain the pre-lease way.
 	d.releaseHoldsWithoutLeases()
-	// H-8: remove drain stages a crash left behind. Only stages created before
-	// this instant can be swept, so a drain this process starts is never
-	// touched. Runs beside dispatch so a slow readdir cannot delay draining;
-	// counted in inFlight (before the dispatcher exists) so Stop joins it.
-	sweepCutoff := time.Now()
-	d.inFlight.Add(1)
-	go func() {
-		defer d.inFlight.Done()
-		if n, err := d.SweepDrainStages(sweepCutoff); err != nil {
-			log.Printf("drainer: %v", err)
-		} else if n > 0 {
-			log.Printf("drainer: removed %d orphan drain stage(s) left by a crash", n)
-		}
-	}()
+	// H-8: the dispatcher sweeps the stages that an earlier process left
+	// (stage_sweep.go). Only stages made before this instant can be swept.
+	d.sweep.started = time.Now()
 	d.inFlight.Add(1)
 	go func() {
 		defer d.inFlight.Done()
@@ -853,6 +845,10 @@ func (d *Drainer) dispatchLoop() {
 			} else if n > 0 {
 				log.Printf("drainer: reconnect requeued %d failed spool row(s)", n)
 			}
+		}
+		d.startStageSweep()
+		if !d.spool.namesToShow.empty() {
+			d.runBeside(&d.showNames, d.showServerNames)
 		}
 		unsettled = d.finishHeldWork(rt)
 		// The initial online wake must also recover symlinks persisted by a
@@ -2190,6 +2186,7 @@ func (d *Drainer) quarantine(row *metadata.SpoolRow, reason string) {
 //
 // Returns the number of rows processed (claimed + handed to workers).
 func (d *Drainer) DrainOnceForTest(ctx context.Context) int {
+	d.showServerNames()
 	d.finishHeldWork(d.nsRoute())
 	rows, _ := d.listDispatchable(d.workers * 2)
 	count := 0

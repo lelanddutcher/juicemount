@@ -1,7 +1,6 @@
 package metadata
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -147,28 +146,16 @@ func (s *SpoolStore) RecordSetAsideFiles(files []SetAsideFile) error {
 }
 
 func (s *SpoolStore) recordSetAsideFilesLocked(files []SetAsideFile) error {
-	ctx := context.Background()
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `PRAGMA synchronous=FULL`); err != nil {
-		return err
-	}
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, f := range files {
-		if _, err := tx.Exec(`INSERT INTO set_aside_files(file,path,size,reason,created_at) VALUES(?,?,?,?,?)
+	return s.flushedTx(func(tx *sql.Tx) error {
+		for _, f := range files {
+			if _, err := tx.Exec(`INSERT INTO set_aside_files(file,path,size,reason,created_at) VALUES(?,?,?,?,?)
  ON CONFLICT(file) DO UPDATE SET path=excluded.path,size=excluded.size,reason=excluded.reason`,
-			f.File, f.Path, f.Size, f.Reason, time.Now().Unix()); err != nil {
-			return err
+				f.File, f.Path, f.Size, f.Reason, time.Now().Unix()); err != nil {
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }
 
 // ListSetAsideFiles returns the newest recorded files first.

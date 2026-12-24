@@ -65,10 +65,8 @@ struct MenuPopoverView: View {
     // popover itself is never blocked on the fetch (background queue).
     @State private var warmup: NFSBridge.WarmupStatus?
     @State private var lastWarmupFetchAt: Date = .distantPast
-    // Clear-failed confirm flow (4.8): the preview result drives an alert that
-    // shows what will be discarded BEFORE the destructive confirm.
-    @State private var showClearFailedConfirm = false
-    @State private var clearFailedPreview: NFSBridge.ClearFailedResult?
+    /// What the last button for failed saves did.
+    @State private var spoolRecoverMessage: String?
     // Project leases (H-8B): which projects this Mac is editing, and which
     // are being edited by another Mac (changes wait here until it is free).
     // Polled from GET /project-leases on the same 2s tick; an unreachable or
@@ -1066,14 +1064,25 @@ struct MenuPopoverView: View {
                             .help(err)
                     }
 
+                    if let text = FailedSaves.menuText(server.failedSaves) {
+                        Text(text)
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Save to this Mac") { saveKept() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(spoolRecoverInFlight)
+                            .help("Moves these files, with their names and folders, into a folder in your home folder. Deletes nothing.")
+                    }
+
                     // Generic recovery cannot resolve an accepted replacement.
                     if s.failedFiles > 0 || s.stalledFiles > 0 {
                         HStack(spacing: 8) {
                             if s.failedFiles > 0 {
-                                Button("Retry failed") { runSpoolRecover("retry-failed") }
-                                    .help("Re-queue failed uploads whose data is still on this Mac's spool.")
-                                Button("Clear failed") { startClearFailed() }
-                                    .help("Permanently discard failed uploads. You'll be asked to confirm first — these files never reached your storage.")
+                                Button("Retry failed") { retryFailed() }
+                                    .help("Uploads again what can be uploaded, and says what cannot.")
+                                Button("Delete failed\u{2026}") { startDiscardFailed() }
+                                    .help("Shows every file with its size first. You decide then.")
                             }
                             if s.stalledFiles > 0 {
                                 Button("Recover stalled") { runSpoolRecover("clear-stalled") }
@@ -1086,21 +1095,18 @@ struct MenuPopoverView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(spoolRecoverInFlight)
-                        // Clear-failed confirm (4.8): destructive, so the user sees
-                        // exactly what will be discarded before committing.
-                        .alert("Discard failed uploads?", isPresented: $showClearFailedConfirm, presenting: clearFailedPreview) { preview in
-                            Button("Cancel", role: .cancel) { clearFailedPreview = nil }
-                            Button("Discard \(preview.wouldClear) file\(preview.wouldClear == 1 ? "" : "s")", role: .destructive) {
-                                confirmClearFailed()
-                            }
-                        } message: { preview in
-                            Text("\(preview.wouldClear) file\(preview.wouldClear == 1 ? "" : "s") (\(formatBytes(preview.wouldFreeBytes))) failed to upload and never reached your storage. Discarding removes them from the spool permanently — this cannot be undone.")
-                        }
                     }
                 } else {
                     Text("All uploads drained — writes are caught up with your storage.")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
+                }
+
+                if let spoolRecoverMessage {
+                    Text(spoolRecoverMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 // Spool disk fill.
@@ -1248,45 +1254,54 @@ struct MenuPopoverView: View {
         }
     }
 
-    // MARK: - Clear failed files (4.8)
+    // MARK: - Failed saves (texts and rules: FailedSaves.swift)
 
-    /// Step 1: PREVIEW. Fetch the count/bytes that would be discarded, then
-    /// raise the confirm alert. No mutation here — the destructive call only
-    /// happens on the user's explicit confirm (confirmClearFailed).
-    private func startClearFailed() {
+    /// Run a blocking call off the main thread, then `done` on it.
+    private func runFailedSavesCall<T: Sendable>(_ call: @escaping @Sendable (String) -> T, done: @escaping @MainActor (T) -> Void) {
         spoolRecoverInFlight = true
+        spoolRecoverMessage = nil
         let addr = server.preferences.metricsAddr
         Task {
-            let preview = await Task.detached { NFSBridge.spoolClearFailed(confirm: false, metricsAddr: addr) }.value
+            let result = await Task.detached { call(addr) }.value
             await MainActor.run {
                 spoolRecoverInFlight = false
-                if let preview, preview.wouldClear > 0 {
-                    clearFailedPreview = preview
-                    showClearFailedConfirm = true
-                } else {
-                    // Nothing left to clear (e.g. a concurrent retry drained them).
-                    server.refreshCacheStatus()
-                }
+                done(result)
+                server.refreshCacheStatus()
             }
         }
     }
 
-    /// Step 2: CONFIRM. The user accepted the destructive discard — call with
-    /// confirm=true, then refresh so the failed count drops to zero.
-    private func confirmClearFailed() {
-        spoolRecoverInFlight = true
-        let addr = server.preferences.metricsAddr
-        Task {
-            let result = await Task.detached { NFSBridge.spoolClearFailed(confirm: true, metricsAddr: addr) }.value
-            await MainActor.run {
-                spoolRecoverInFlight = false
-                if let result, result.ok {
-                    NFSBridge.appLog("clear-failed: discarded \(result.cleared) file(s), freed \(result.freedBytes) bytes")
-                } else if let err = result?.error {
-                    NFSBridge.appLog("clear-failed confirm failed: \(err)")
+    private func retryFailed() {
+        runFailedSavesCall { NFSBridge.retryFailed(metricsAddr: $0) } done: { result in
+            spoolRecoverMessage = FailedSaves.retryText(result)
+        }
+    }
+
+    private func saveKept() {
+        runFailedSavesCall { NFSBridge.saveKept(metricsAddr: $0) } done: { result in
+            FailedSavesAlert.showSaved(result)
+        }
+    }
+
+    /// Fetch the list, show all of it, and act on what the person chooses. The
+    /// service deletes only this list.
+    private func startDiscardFailed() {
+        runFailedSavesCall { NFSBridge.failedSaves(metricsAddr: $0) } done: { list in
+            guard let list, list.ok else {
+                spoolRecoverMessage = "JuiceMount did not answer. Nothing was deleted."
+                return
+            }
+            guard let window = FailedSaves.discardWindow(list) else {
+                spoolRecoverMessage = "There is nothing to delete."
+                return
+            }
+            switch FailedSavesAlert.ask(window) {
+            case .save: saveKept()
+            case .delete:
+                runFailedSavesCall { NFSBridge.discardFailed(list, metricsAddr: $0) } done: { result in
+                    spoolRecoverMessage = FailedSaves.discardText(result)
                 }
-                clearFailedPreview = nil
-                server.refreshCacheStatus()
+            case .cancel, nil: break
             }
         }
     }

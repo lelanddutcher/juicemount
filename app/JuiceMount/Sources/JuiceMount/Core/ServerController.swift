@@ -59,6 +59,9 @@ public final class ServerController {
     /// when the metrics server is unreachable. The popover's "Pending
     /// uploads" section reads this and renders only when `.enabled`.
     public private(set) var spoolStatus: NFSBridge.SpoolStatus?
+    /// The failed saves behind `spoolStatus.failedFiles`; nil when there are none
+    /// or the service did not say.
+    private(set) var failedSaves: FailedSaveList?
 
     /// R-4 (start-while-offline): set to the reason string when the server
     /// booted with the backend unreachable (Go returned "started_offline:").
@@ -716,6 +719,7 @@ public final class ServerController {
             // side decide whether to apply or keep last-known state.
             let o: NFSBridge.OfflineState? = NFSBridge.offlineState(metricsAddr: metricsAddr)
             let sp: NFSBridge.SpoolStatus? = NFSBridge.spoolStatus(metricsAddr: metricsAddr)
+            let failed = (sp?.failedFiles ?? 0) > 0 ? NFSBridge.failedSaves(metricsAddr: metricsAddr) : nil
             // LB-2: piggyback the NFS-mounted signal on the same tick —
             // /health is a cached-snapshot read on the Go side (the
             // monitor's 10 s loop does the actual probing), so this adds
@@ -750,7 +754,10 @@ public final class ServerController {
                 }
                 // Spool status: keep last-known on a nil (unreachable) fetch,
                 // same rationale as offlineState below.
-                if let sp { self.spoolStatus = sp }
+                if let sp {
+                    self.spoolStatus = sp
+                    self.failedSaves = failed
+                }
                 // A stale or malformed response is not proof that a newly
                 // saved write policy is active. The disabled endpoint uses
                 // HTTP 503 with enabled:false; enabled uses a complete 200.
