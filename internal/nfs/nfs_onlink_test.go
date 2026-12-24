@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"testing"
 
 	"github.com/go-git/go-billy/v5"
@@ -19,11 +20,15 @@ func (staleHandler) FromHandle([]byte) (billy.Filesystem, []string, error) {
 // macOS checks the length of the answer: with too few bytes `ln` says "RPC struct is
 // bad", and not that the volume has no hard links.
 func TestHardLinkIsNotSupported(t *testing.T) {
+	refused := NFSStatusNotSupp
+	if runtime.GOOS == "darwin" {
+		refused = 45 // ENOTSUP in Apple's sys/errno.h
+	}
 	for name, tc := range map[string]struct {
 		handler Handler
 		want    NFSStatus
 	}{
-		"a file":         {&mockHandler{fs: &mockFS{}}, NFSStatusNotSupp},
+		"a file":         {&mockHandler{fs: &mockFS{}}, refused},
 		"a file no more": {&staleHandler{}, NFSStatusStale},
 	} {
 		t.Run(name, func(t *testing.T) {
