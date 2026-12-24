@@ -86,6 +86,13 @@ func (s *SpoolStore) NoteFileConflict(c FileConflict) error {
 	return tx.Commit()
 }
 
+// NoteKeptVersion records, for the list in the app, that a teammate's version of path
+// has the name copied now. It says nothing about the version at path.
+func (s *SpoolStore) NoteKeptVersion(path, copied string, inode uint64) error {
+	return s.execConflict(`INSERT INTO file_conflicts(path, copy, there_ino, unseen, row_id, copy_ino, created_at) VALUES(?,?,0,0,0,?,?)`,
+		path, copied, int64(inode), time.Now().Unix()) //nolint:gosec // two's complement in the table
+}
+
 // SaveBeside gives the save of row c.RowID, which is waiting or being sent at
 // c.Path, the name c.Copy, and records the conflict in the same transaction. base
 // is what the save expects at its new name; the claim of a file that it has on the

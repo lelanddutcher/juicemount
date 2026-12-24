@@ -539,6 +539,9 @@ func closeNamespaceFile(f billy.File) error {
 }
 
 func (jfs *juiceFS) namespaceMutation(names []string, work func(*namespaceOperation) error) error {
+	if err := jfs.handler.movesFirst(names...); err != nil {
+		return err
+	}
 	_, err := runNamespaceOperation(jfs.handler, names, func(op *namespaceOperation) (struct{}, error) {
 		return struct{}{}, work(op)
 	}, nil)

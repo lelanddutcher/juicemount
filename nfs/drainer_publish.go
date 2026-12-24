@@ -605,6 +605,15 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		}
 		return nil, nil, nil, false
 	}
+	if d.spool.waitsForServer(row.NFSPath) {
+		if op != nil {
+			op.finish(nil)
+		}
+		if err := d.spool.Meta().DeferReady(row.ID, time.Now()); err != nil {
+			jmlog.Warn("drain: put back an upload whose name waits for the server", "path", row.NFSPath, "error", err.Error())
+		}
+		return nil, nil, nil, false
+	}
 	var st unix.Stat_t
 	var lerr error
 	if seen != nil {

@@ -120,6 +120,17 @@ func (c *fileConflicts) unseen(name string, h *JuiceMountHandler) *metadata.File
 	return nil
 }
 
+// unreadAt reports that the server's file inode, which has one of names there, is a
+// version that nobody here has read.
+func (c *fileConflicts) unreadAt(inode uint64, names []string) bool {
+	if c.n.Load() == 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.ContainsFunc(c.open, func(o *openConflict) bool { return o.There == inode || slices.Contains(names, o.Path) })
+}
+
 // sending reports that the save that brings the copy of f is still on its way.
 func (c *fileConflicts) sending(f *metadata.FileConflict) bool {
 	if f.RowID == 0 || f.Ino != 0 || c.meta == nil {

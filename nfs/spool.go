@@ -137,6 +137,7 @@ type SpoolStore struct {
 	dirs          pendingDirSet
 	sent          sentFiles          // what begun uploads left on the server (sent_files.go)
 	conflicts     fileConflicts      // whose other version nobody here has read (file_conflicts.go)
+	moves         waitingMoves       // names that the server still has to change (waiting_moves.go)
 	shutdownFault func(string) error // test-only, installed before shutdown
 	// baseProbe returns the H-8B base identity of the backend file a new
 	// spool row replaces, and the lease epoch it is accepted under. Installed
@@ -1336,7 +1337,11 @@ func (s *SpoolStore) clearReadFault(path string, id int64) {
 // does not show the server's file yet (held_names.go). Without its name a
 // checked save could not upload any more.
 func (s *SpoolStore) KeepsName(volRelPath string) bool {
-	return s.HasPending(volRelPath) || s.ReadFault(volRelPath)
+	if s.HasPending(volRelPath) || s.ReadFault(volRelPath) {
+		return true
+	}
+	_, moved := s.movedTo(volRelPath)
+	return moved
 }
 
 // HasPending reports whether volRelPath has a live spool entry that has not
@@ -2515,6 +2520,9 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 	}
 	resolve := func(newRowPath string, old metadata.SpoolBase, oldEpoch uint64) (metadata.SpoolBase, uint64) {
 		exact := newRowPath == newPath
+		if exact && known != nil && known.own != nil {
+			return *known.own, oldEpoch // the file that it replaces moves with it
+		}
 		if exact && known != nil && known.offline && old.Kind == metadata.SpoolBaseClaimed {
 			// Its upload began and the link is gone. The claim is of a file under the
 			// old name; it says nothing about the one that has the new name.
@@ -2646,6 +2654,10 @@ func renamedSpoolBase(exact bool, old, dest metadata.SpoolBase) metadata.SpoolBa
 				return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: dest.Ino, MtimeNs: dest.MtimeNs, CtimeNs: dest.CtimeNs, Len: dest.Len}
 			}
 			return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}
+		}
+	case metadata.SpoolBaseAtomicConflict:
+		if exact && dest.Kind == metadata.SpoolBaseAbsent {
+			return dest // it never writes into a file; at a free name it is on this Mac only
 		}
 	case metadata.SpoolBaseUnknown, metadata.SpoolBaseWeak:
 		if exact {

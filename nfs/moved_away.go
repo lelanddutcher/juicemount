@@ -107,7 +107,7 @@ func (h *JuiceMountHandler) removeKnown(name string, save localSave) error {
 		return h.fsRemove(name)
 	}
 	for n := 1; n <= besideNames; n++ {
-		copied := conflictCopyPath(withoutConflictTag(f.was), "teammate", drainConflictNow(), n)
+		copied := conflictName(f.was, "teammate", n)
 		free, err := d.nameIsFree(rt, copied)
 		if err != nil {
 			return errFUSETimeout
@@ -128,11 +128,19 @@ func (h *JuiceMountHandler) removeKnown(name string, save localSave) error {
 			jmlog.Warn("remove: a program moved a teammate's version away that nobody here has read; it is a conflict copy now",
 				"path", f.was, "conflict_copy", path.Base(copied))
 			h.spool.Load().conflicts.over(name, false)
+			h.spool.Load().noteKeptVersion(f.was, copied, uint64(now.Ino)) //nolint:unconvert // int types differ on Darwin
 			h.showAgain(copied)
 		}
 		return err
 	}
 	return errFUSETimeout
+}
+
+// noteKeptVersion lists that a teammate's version of name is a conflict copy now.
+func (s *SpoolStore) noteKeptVersion(name, copied string, inode uint64) {
+	if err := s.meta.NoteKeptVersion(name, copied, inode); err != nil {
+		jmlog.Warn("spool: a conflict copy is not in the list", "path", copied, "error", err.Error())
+	}
 }
 
 // isMoved reports that the server's file at name is the one that this Mac showed

@@ -100,6 +100,9 @@ func (jfs *juiceFS) TruncateFile(filename string, size int64) (handled bool, err
 	if !offline && !h.savesWhole(filename, h.store.LookupByPath(filename)) {
 		return false, nil
 	}
+	if err := h.movesFirstUnlessSaved(filename); err != nil {
+		return true, err
+	}
 	h.clearExclusiveCreate(filename)
 	defer func() { jfs.noteWait(err) }()
 	// Longer than one try: a look at the server takes a round trip, and macOS comes

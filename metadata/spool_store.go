@@ -2250,9 +2250,12 @@ const SpoolCloneHoldReason = "copied_from_other_mac"
 func (s *SpoolStore) HoldRowsCopiedFromOtherMac() (int64, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	// The other Mac looks after the files that its uploads left on the server.
-	if _, err := s.db.Exec(`DELETE FROM spool_sent_files`); err != nil {
-		return 0, fmt.Errorf("spool clone hold: %w", err)
+	// The other Mac looks after the files that its uploads left on the server, and
+	// after the names that it changed without a link.
+	for _, table := range []string{"spool_sent_files", "waiting_moves"} {
+		if _, err := s.db.Exec(`DELETE FROM ` + table); err != nil {
+			return 0, fmt.Errorf("spool clone hold: %w", err)
+		}
 	}
 	res, err := s.db.Exec(`UPDATE spool_entries SET clone_hold=?, updated_at=?
 	 WHERE drain_state<>? AND clone_hold=''`, SpoolCloneHoldReason, time.Now().Unix(), DrainDone)

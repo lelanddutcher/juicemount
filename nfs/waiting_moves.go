@@ -1,0 +1,564 @@
+package nfs
+
+import (
+	"maps"
+	"path"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/lelanddutcher/juicemount/cache"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/metadata"
+)
+
+// A FILE OF THE SERVER GETS ANOTHER NAME WITHOUT THE SERVER.
+//
+// Many programs save in this order, and TextEdit, Preview and Blender are three:
+//
+//	write NAME.tmp
+//	rename NAME to NAME.old        a file that is on the server
+//	rename NAME.tmp to NAME        the name is free now
+//	delete NAME.old                or keep it as the backup
+//
+// Without a link the rename of NAME is done in the list of this Mac and written down
+// (metadata.WaitingMove). So is the delete of a file that was moved this way. When
+// the link is back the uploader brings the server in order before it uploads
+// anything at these names (waiting_moves_settle.go). Moved away, replaced and deleted
+// is one save over the old file for the server.
+//
+// The record is written before the list changes. Until the server is in order, news
+// about these names stays out of the list (waitsForServer), and online every change of
+// them is told to try later.
+//
+// A file only: a folder of the server keeps its name until the link is back, and
+// `rm` of a file that no program has moved is refused, as before (offline_names.go).
+
+// waitingMoves are the records in memory. Each lookup is one atomic load while there
+// is none.
+type waitingMoves struct {
+	mu     sync.RWMutex
+	n      atomic.Int32 // len(byIno), or -1 before the first load
+	byIno  map[uint64]metadata.WaitingMove
+	byTo   map[string]uint64   // by the name on this Mac
+	byAt   map[string][]uint64 // by each name that the file can have on the server
+	loaded bool
+	fails  map[uint64]moveFails
+	// Files that this Mac renamed online a moment ago: new name -> what it was.
+	recent map[string]recentMove
+}
+
+type recentMove struct {
+	was string
+	at  time.Time
+}
+
+// recentMoveFor is how long a program takes from the first step of such a save to
+// the last. A file that a person moves and deletes later is deleted by a person.
+const recentMoveFor = time.Minute
+
+func (s *SpoolStore) loadMovesLocked() error {
+	if s.moves.loaded {
+		s.moves.n.Store(int32(len(s.moves.byIno)))
+		return nil
+	}
+	list, err := s.meta.WaitingMoves()
+	if err != nil {
+		return err
+	}
+	m := &s.moves
+	m.byIno, m.byTo, m.byAt = make(map[uint64]metadata.WaitingMove, len(list)), make(map[string]uint64), make(map[string][]uint64)
+	for _, w := range list {
+		m.setLocked(w)
+	}
+	m.loaded = true
+	m.n.Store(int32(len(list)))
+	return nil
+}
+
+func (m *waitingMoves) setLocked(w metadata.WaitingMove) {
+	m.dropLocked(w.File.Ino)
+	m.byIno[w.File.Ino] = w
+	if w.To != "" {
+		m.byTo[w.To] = w.File.Ino
+	}
+	for _, p := range w.Places {
+		m.byAt[p] = append(m.byAt[p], w.File.Ino)
+	}
+}
+
+func (m *waitingMoves) dropLocked(ino uint64) {
+	w, ok := m.byIno[ino]
+	if !ok {
+		return
+	}
+	delete(m.byIno, ino)
+	if m.byTo[w.To] == ino {
+		delete(m.byTo, w.To)
+	}
+	for _, p := range w.Places {
+		if left := slices.DeleteFunc(m.byAt[p], func(i uint64) bool { return i == ino }); len(left) > 0 {
+			m.byAt[p] = left
+		} else {
+			delete(m.byAt, p)
+		}
+	}
+}
+
+// look runs do on the records. It is not called while there is none, which costs one
+// atomic load.
+func (s *SpoolStore) look(do func(m *waitingMoves)) {
+	if s == nil || s.moves.n.Load() == 0 {
+		return
+	}
+	m := &s.moves
+	if m.n.Load() < 0 {
+		m.mu.Lock()
+		err := s.loadMovesLocked()
+		m.mu.Unlock()
+		if err != nil {
+			jmlog.Warn("cannot read which files wait for their name on the server", "error", err.Error())
+			return
+		}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	do(m)
+}
+
+// eachMove calls do for a copy of the records until it returns false.
+func (s *SpoolStore) eachMove(do func(m metadata.WaitingMove) bool) {
+	var list []metadata.WaitingMove
+	s.look(func(m *waitingMoves) { list = slices.Collect(maps.Values(m.byIno)) })
+	for _, m := range list {
+		if !do(m) {
+			return
+		}
+	}
+}
+
+// movedTo returns the file of the server that has name on this Mac only.
+func (s *SpoolStore) movedTo(name string) (found metadata.WaitingMove, ok bool) {
+	s.look(func(m *waitingMoves) {
+		if ino, is := m.byTo[name]; is {
+			found, ok = m.byIno[ino]
+		}
+	})
+	return found, ok
+}
+
+// onlyMoved reports that name shows the server's file ino itself, and not a save that
+// waits in its place.
+func (s *SpoolStore) onlyMoved(name string, ino uint64) bool {
+	m, ok := s.movedTo(name)
+	return ok && m.File.Ino == ino && !s.HasPending(name) && !s.ReadFault(name)
+}
+
+// movedFrom reports that the server can have a file at name that this Mac shows
+// under another name, or not at all.
+func (s *SpoolStore) movedFrom(name string) (yes bool) {
+	s.look(func(m *waitingMoves) {
+		yes = slices.ContainsFunc(m.byAt[name], func(ino uint64) bool { return m.byIno[ino].To != name })
+	})
+	return yes
+}
+
+// firstAt returns another file than ino that has name on the server, when that one
+// waits for a new name or its delete.
+func (s *SpoolStore) firstAt(name string, ino uint64) (found metadata.WaitingMove, ok bool) {
+	s.look(func(m *waitingMoves) {
+		for _, i := range m.byAt[name] {
+			if i != ino {
+				found, ok = m.byIno[i], true
+			}
+		}
+	})
+	return found, ok
+}
+
+// waitsForServer reports that the server has to change something at name first, or at
+// a folder above it, which can have the name of a file that was moved away.
+func (s *SpoolStore) waitsForServer(name string) (yes bool) {
+	s.look(func(m *waitingMoves) {
+		if _, yes = m.byTo[name]; yes {
+			return
+		}
+		for p := name; p != "." && p != "/" && p != "" && !yes; p = path.Dir(p) {
+			yes = len(m.byAt[p]) > 0
+		}
+	})
+	return yes
+}
+
+// putMoves writes the records, in the database first.
+func (s *SpoolStore) putMoves(put []metadata.WaitingMove, drop ...uint64) error {
+	return s.changeMoves(func() error { return s.meta.PutWaitingMoves(put, drop...) }, put, drop...)
+}
+
+func (s *SpoolStore) changeMoves(inDatabase func() error, put []metadata.WaitingMove, drop ...uint64) error {
+	s.moves.mu.Lock()
+	defer s.moves.mu.Unlock()
+	if err := s.loadMovesLocked(); err != nil {
+		return err
+	}
+	if err := inDatabase(); err != nil {
+		return err
+	}
+	for _, ino := range drop {
+		s.moves.dropLocked(ino)
+		delete(s.moves.fails, ino)
+	}
+	for _, m := range put {
+		s.moves.setLocked(m)
+	}
+	s.moves.n.Store(int32(len(s.moves.byIno)))
+	return nil
+}
+
+// checkMoves drops, at the start, the records that the list of this Mac does not
+// agree with: the app stopped between the record and the list, so the program got no
+// answer, or an older app has used the files meanwhile. The server keeps its names.
+func (h *JuiceMountHandler) checkMoves(spool *SpoolStore) {
+	spool.moves.n.Store(-1)
+	var drop []uint64
+	spool.eachMove(func(m metadata.WaitingMove) bool {
+		if row, err := spool.Meta().LookupByPath(m.To); m.To != "" && err == nil && row != nil {
+			if base, _, err := spool.Meta().DrainBase(row.ID); err == nil && base.Kind == metadata.SpoolBaseReplace && base.Ino == m.File.Ino {
+				return true // the save over this file has its new name; the start ends the rename in the list
+			}
+		}
+		stale := m.To != "" && h.store.LookupByPath(m.To) == nil
+		for _, name := range m.Places {
+			if row := h.store.LookupByPath(name); name != m.To && row != nil && row.Inode == m.File.Ino && !spool.waitsForUpload(name) {
+				stale = true
+			}
+		}
+		if stale {
+			jmlog.Warn("a change of a name that was made offline is dropped: the list of this Mac does not have it", "path", m.Shown, "new", m.To)
+			drop = append(drop, m.File.Ino)
+		}
+		return true
+	})
+	if len(drop) > 0 {
+		if err := spool.putMoves(nil, drop...); err != nil {
+			jmlog.Warn("cannot drop the record of a changed name", "error", err.Error())
+		}
+	}
+}
+
+// serverChange is what a RENAME or REMOVE without a link leaves for the server.
+type serverChange struct {
+	spool *SpoolStore
+	put   []metadata.WaitingMove
+	drop  []uint64
+	// own is the base of the save that moves together with the file it replaces.
+	own *metadata.SpoolBase
+	// sent: the upload of the save at the new name had begun, and what it left there
+	// has to go (sent_files.go).
+	sent *localSave
+}
+
+// fileOnServer describes the server's file that name stands for on this Mac: the one
+// that got this name here, the one of row e, or the one that the save waiting here
+// replaces. known is false when there can be one and this Mac cannot say which.
+// There is none (Ino 0) when the save is on this Mac only.
+func (h *JuiceMountHandler) fileOnServer(spool *SpoolStore, name string, e *metadata.Entry, save localSave) (m metadata.WaitingMove, known bool) {
+	if m, moved := spool.movedTo(name); moved {
+		return m, true
+	}
+	if save.waits && !save.overAFile() {
+		return m, true // absent, or an upload has begun and sent_files.go knows
+	}
+	if e == nil || !e.Mode.IsRegular() {
+		return m, false
+	}
+	base := h.knownBase(e, save)
+	if base.Ino == 0 || base.Ino > 1<<62 {
+		return m, false
+	}
+	base.Kind, base.Keep = metadata.SpoolBaseReplace, false
+	return metadata.WaitingMove{File: base, Shown: name, Places: []string{name}, To: name}, true
+}
+
+// moveAlone plans the rename of oldpath to newpath without the server. nil, nil: the
+// server has no part in it, or the save's upload replaces the file at newpath.
+func (h *JuiceMountHandler) moveAlone(oldpath, newpath string, source, dest *metadata.Entry, save localSave) (*serverChange, error) {
+	spool := h.spool.Load()
+	if spool == nil {
+		return nil, h.refuseOffline("rename", oldpath)
+	}
+	file, known := h.fileOnServer(spool, oldpath, source, save)
+	if !known {
+		return nil, h.refuseOffline("rename", oldpath)
+	}
+	c := &serverChange{spool: spool}
+	if dest != nil && dest.Mode.IsRegular() {
+		there := h.localSave(newpath)
+		_, moved := spool.movedTo(newpath)
+		old, known := h.fileOnServer(spool, newpath, dest, there)
+		switch {
+		case file.File.Ino == 0 && !moved:
+			return nil, nil // offline_names.go has the rule
+		case !known:
+			return nil, h.refuseOffline("rename over", newpath)
+		case old.File.Ino == 0:
+			if there.waits && there.base.Kind == metadata.SpoolBaseClaimed {
+				c.sent = &there
+			}
+		case old.File.Ino != file.File.Ino:
+			old.To = ""
+			c.put = append(c.put, old)
+		}
+	} else if file.File.Ino == 0 {
+		return nil, nil
+	}
+	if file.File.Ino == 0 {
+		return c, nil
+	}
+	if save.waits {
+		own := file.File
+		own.Keep = save.base.Kind != metadata.SpoolBaseReplace || save.base.Keep // written inside the old file, or in place
+		c.own = &own
+	}
+	if len(file.Places) == 1 && file.Places[0] == newpath {
+		c.drop = append(c.drop, file.File.Ino) // it is back where it was
+	} else {
+		file.To = newpath
+		c.put = append(c.put, file)
+	}
+	return c, nil
+}
+
+// record writes the change down. The names are owned by the caller. until: the
+// caller's rows have their new names.
+func (c *serverChange) record(newpath string) (until func(), err error) {
+	until = func() {}
+	if c.sent != nil {
+		c.spool.sent.mu.Lock()
+		until = sync.OnceFunc(c.spool.sent.mu.Unlock)
+		if err := c.spool.noteSent(newpath, *c.sent, true); err != nil {
+			until()
+			return until, err
+		}
+	}
+	if err := c.spool.putMoves(c.put, c.drop...); err != nil {
+		until()
+		return until, err
+	}
+	return until, nil
+}
+
+// afterFailedRename goes on without the server after the rename of a server's file
+// ended without an answer and the link is gone. The file can have either name now.
+func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, dest *metadata.Entry, save localSave) bool {
+	spool := h.spool.Load()
+	if spool == nil || hiddenName(newpath) {
+		return false
+	}
+	if save.waits && save.base.Kind == metadata.SpoolBaseClaimed {
+		spool.sent.mu.Lock()
+		defer spool.sent.mu.Unlock()
+		return spool.noteSent(oldpath, save, true) == nil
+	}
+	file, known := h.fileOnServer(spool, oldpath, source, save)
+	if !known || file.File.Ino == 0 {
+		return false
+	}
+	file.Places, file.To = []string{oldpath, newpath}, newpath
+	put := []metadata.WaitingMove{file}
+	if dest != nil {
+		old, known := h.fileOnServer(spool, newpath, dest, localSave{})
+		if !known {
+			return false
+		}
+		if old.File.Ino != file.File.Ino {
+			old.To = ""
+			put = append(put, old)
+		}
+	}
+	if err := spool.putMoves(put); err != nil {
+		jmlog.Warn("a rename ended without an answer and cannot wait for the server", "path", oldpath, "error", err.Error())
+		return false
+	}
+	jmlog.Info("offline: a rename ended without an answer; it goes on here and the server follows", "old", oldpath, "new", newpath)
+	return true
+}
+
+// deleteAlone writes down the delete of a file that a program moved away, without a
+// link or after the call for it ended without an answer (asked). false: the usual
+// answer.
+func (h *JuiceMountHandler) deleteAlone(name string, row *metadata.Entry, save localSave, asked bool) (bool, error) {
+	spool := h.spool.Load()
+	if spool == nil {
+		return false, nil
+	}
+	if save.waits && save.base.Kind == metadata.SpoolBaseClaimed {
+		return h.deleteMovedUpload(spool, name, save)
+	}
+	// A hidden name: macOS made it, and the program has closed the file.
+	if _, moved := spool.movedTo(name); !moved && !asked && !hiddenName(name) && !h.movedForSave(name) {
+		return false, nil
+	}
+	file, known := h.fileOnServer(spool, name, row, save)
+	if !known || file.File.Ino == 0 {
+		return false, nil
+	}
+	file.To = ""
+	if was, ok := h.recentMove(name); ok {
+		file.Shown = was
+	}
+	if err := spool.putMoves([]metadata.WaitingMove{file}); err != nil {
+		return false, err
+	}
+	jmlog.Info("offline: the delete of a file that was moved away waits for the server", "path", name, "was", file.Shown)
+	return true, nil
+}
+
+// deleteMovedUpload is the delete of a save that a program moved away after its upload
+// had begun. What the upload left is still under the former name (sent_files.go). When
+// a new save has that name, its upload replaces it.
+func (h *JuiceMountHandler) deleteMovedUpload(spool *SpoolStore, name string, save localSave) (bool, error) {
+	spool.sent.mu.Lock()
+	defer spool.sent.mu.Unlock()
+	f, err := spool.Meta().SentFile(save.base.Ino)
+	if err != nil || f == nil || !f.Moved || f.Name == name {
+		return false, err
+	}
+	base := save.base
+	base.Kind = metadata.SpoolBaseReplace
+	if replaced, err := spool.meta.WaitingMoveReplaced(f.Name, base); err != nil || !replaced {
+		return err == nil, err // without a save there, the next round removes the file
+	}
+	return true, spool.noteSent(f.Name, save, false)
+}
+
+// noteRecentMove remembers an online rename of a server's file for movedForSave.
+func (s *SpoolStore) noteRecentMove(from, to string) {
+	s.moves.mu.Lock()
+	defer s.moves.mu.Unlock()
+	was := from
+	if m, ok := s.moves.recent[from]; ok && time.Since(m.at) < recentMoveFor {
+		was = m.was // in two steps, as Preview's old file: NAME.sb-1, then a hidden name
+		delete(s.moves.recent, from)
+	}
+	if s.moves.recent == nil || len(s.moves.recent) >= 1024 {
+		s.moves.recent = make(map[string]recentMove) // thousands of renames in a minute are no saves
+	}
+	s.moves.recent[to] = recentMove{was: was, at: time.Now()}
+}
+
+func (h *JuiceMountHandler) recentMove(name string) (was string, ok bool) {
+	spool := h.spool.Load()
+	if spool == nil {
+		return "", false
+	}
+	spool.moves.mu.RLock()
+	defer spool.moves.mu.RUnlock()
+	m, ok := spool.moves.recent[name]
+	return m.was, ok && time.Since(m.at) < recentMoveFor
+}
+
+// movedForSave reports that a program moved the file to name a moment ago, while the
+// link was there, and that its former name has a new file: the rest of such a save.
+func (h *JuiceMountHandler) movedForSave(name string) bool {
+	was, ok := h.recentMove(name)
+	return ok && (h.store.LookupByPath(was) != nil || h.waitsHere(was))
+}
+
+// moveFolder follows the rename of a folder that is not on the server yet.
+func (s *SpoolStore) moveFolder(from, to string) error {
+	var put []metadata.WaitingMove
+	s.eachMove(func(m metadata.WaitingMove) bool {
+		if strings.HasPrefix(m.To, from+"/") {
+			m.To = to + m.To[len(from):]
+			put = append(put, m)
+		}
+		return true
+	})
+	if len(put) == 0 {
+		return nil
+	}
+	return s.putMoves(put)
+}
+
+// movesFirst says "try later" for a change of a name that the server is still brought
+// in order for. It is over within a moment, or the names are given up.
+func (h *JuiceMountHandler) movesFirst(names ...string) error {
+	spool := h.spool.Load()
+	if spool == nil || spool.moves.n.Load() == 0 || pin.IsOffline() {
+		return nil
+	}
+	var wait bool
+	spool.eachMove(func(m metadata.WaitingMove) bool {
+		for _, name := range names {
+			name = cleanNamespaceName(name)
+			at := func(p string) bool { return p == name || strings.HasPrefix(p, name+"/") }
+			wait = wait || at(m.To) || slices.ContainsFunc(m.Places, at)
+		}
+		return !wait
+	})
+	if !wait {
+		return nil
+	}
+	spool.SignalReady()
+	return errFUSETimeout
+}
+
+// movesFirstUnlessSaved is movesFirst for a write: one into a save that waits here
+// needs nothing from the server.
+func (h *JuiceMountHandler) movesFirstUnlessSaved(name string) error {
+	if spool := h.spool.Load(); spool != nil {
+		if _, saved := spool.LookupActive(strings.TrimPrefix(name, "/")); saved {
+			return nil
+		}
+	}
+	return h.movesFirst(name)
+}
+
+// showMoved writes the row of a file that has name on this Mac only.
+func (h *JuiceMountHandler) showMoved(name string, m metadata.WaitingMove) error {
+	if row := h.store.LookupByPath(name); row != nil && row.Mode.IsRegular() {
+		return h.keepRow(row)
+	}
+	return h.settledRow(metadata.MakeEntry(name, false, m.File.Len, time.Unix(0, m.File.MtimeNs), m.File.Ino))
+}
+
+// movedGeneration marks a read of a moved file from this Mac's cache alone.
+const movedGeneration = "moved on this Mac"
+
+// movedResident reports that the local cache knows the blocks of the moved file at
+// name. A read then takes them from there, or is refused. A pin is of the former name,
+// and its proof is about the path; the blocks belong to the file, and only this Mac
+// has moved it.
+func (h *JuiceMountHandler) movedResident(name string, row *metadata.Entry) bool {
+	spool := h.spool.Load()
+	if spool == nil || row == nil || !pin.IsOffline() || !cacheReaderServeEnabled {
+		return false
+	}
+	m, moved := spool.movedTo(name)
+	reader := h.cacheReader.Load()
+	if !moved || reader == nil || h.fileOf(row.Inode) != m.File.Ino || row.Size != m.File.Len {
+		return false
+	}
+	id, known := h.store.LookupCachedFileIdentity(name)
+	if !known {
+		return false
+	}
+	token, err := reader.ResidentEOF(id.Inode, cache.ResidentAttr{Size: id.Size, MtimeNS: id.MtimeNS, Valid: true})
+	return err == nil && token.Valid()
+}
+
+// isAsKnown reports whether st is the file m as this Mac knew it. renamed: this Mac's
+// own rename has changed its change time since.
+func isAsKnown(m metadata.WaitingMove, st *unix.Stat_t, renamed bool) bool {
+	want := expectOf(m.File)
+	if renamed {
+		want.ctimeNs = -1 << 62 // whenever
+	}
+	return want.matches(st)
+}

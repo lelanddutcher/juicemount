@@ -200,9 +200,9 @@ func (d *Drainer) besideName(rt drainRoute, name string) (copied string, base me
 			// Somebody works with the copy, or took it away: this is another one.
 		}
 	}
-	host, now := drainConflictHost(), drainConflictNow()
+	host := drainConflictHost()
 	for n := 1; n <= besideNames; n++ {
-		copied = conflictCopyPath(withoutConflictTag(name), host, now, n)
+		copied = conflictName(name, host, n)
 		free, err := d.nameIsFree(rt, copied)
 		if err != nil {
 			return "", absent, false, err
@@ -226,6 +226,56 @@ func (d *Drainer) nameIsFree(rt drainRoute, name string) (bool, error) {
 		return true, nil // the rename or the create at the end proves it once more
 	}
 	return false, err
+}
+
+// conflictName is the n-th name for a version of name that whose has: the one form of
+// these names, for a save and for a file that is on the server.
+func conflictName(name, whose string, n int) string {
+	return conflictCopyPath(withoutConflictTag(name), whose, drainConflictNow(), n)
+}
+
+// putBeside renames the server's file at, with the number src, which cannot have name,
+// to a conflict name beside it. The caller owns at and name.
+func (d *Drainer) putBeside(rt drainRoute, at, name string, src *unix.Stat_t) (copied string, _ error) {
+	copied, base, wait, err := d.besideName(rt, name)
+	if wait {
+		return "", errSentBusy // the upload of the last copy ends first
+	} else if err != nil {
+		return "", err
+	}
+	op, ok := d.reserve(copied)
+	if !ok {
+		return "", errSentBusy
+	}
+	defer op.end()
+	there, err := d.lookNow(rt, name)
+	if err != nil {
+		return "", errors.Join(err, errSentBusy) // the name is free now
+	}
+	d.noteOwn(at)
+	if over, _ := fileOfBase(base); over.Inode == 0 {
+		err = d.nsRename(rt, at, copied, wire.RenameFlagNoReplace)
+	} else {
+		err = d.ns.renameOver(uint64(src.Ino), over, func() error { return d.nsRename(rt, at, copied, 0) }) //nolint:unconvert // int types differ on Darwin
+	}
+	switch {
+	case errors.Is(err, os.ErrExist), errors.Is(err, errNameTaken), errors.Is(err, errExpectNotSaid):
+		return "", errors.Join(errSentBusy, errNoFreeName) // the next try takes another name
+	case err != nil:
+		return "", err
+	}
+	d.ns.noteBeside(name, copied, &there, uint64(src.Ino), src.Mtim.Nano(), src.Size) //nolint:unconvert // int types differ on Darwin
+	return copied, nil
+}
+
+// noteBeside records that this Mac's file is at copied, beside the server's file there.
+func (h *JuiceMountHandler) noteBeside(name, copied string, there *unix.Stat_t, ino uint64, mtimeNs, length int64) {
+	spool := h.spool.Load()
+	if err := spool.Meta().NoteFileConflict(metadata.FileConflict{Path: name, Copy: copied, There: uint64(there.Ino), //nolint:unconvert // int types differ on Darwin
+		Unseen: there.Mode&unix.S_IFMT == unix.S_IFREG && there.Size > 0, Ino: ino, MtimeNs: mtimeNs, Len: length}); err != nil {
+		jmlog.Warn("spool: a conflict is not recorded", "path", name, "error", err.Error())
+	}
+	spool.conflicts.reload(spool.Meta())
 }
 
 var conflictTagRe = regexp.MustCompile(`^(.*) \(conflict .{1,200} \d{4}-\d{2}-\d{2} \d{6}(?: \d)?\)(\.[^.]*)?$`)

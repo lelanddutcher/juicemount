@@ -189,3 +189,216 @@ func TestConflictNameIsOnDiskBeforeTheServerHasIt(t *testing.T) {
 		t.Error("no flush")
 	}
 }
+
+// endsAs waits until nothing waits, and checks the names and bytes on the server and the
+// names on this Mac. "(conflict)" and "(teammate)" stand for the tag of a conflict copy.
+func (a *offlineApp) endsAs(want map[string][]byte) {
+	a.t.Helper()
+	tag := func(name string) string {
+		if strings.Contains(name, " (conflict teammate ") {
+			return conflictTag.ReplaceAllString(name, " (teammate)")
+		}
+		return conflictTag.ReplaceAllString(name, " (conflict)")
+	}
+	untilTrue(a.t, "the changes and uploads end", func() bool {
+		a.send()
+		return a.waiting() == 0 && a.spool.moves.n.Load() == 0
+	})
+	names, read := a.server()
+	got := map[string][]byte{}
+	for _, name := range names {
+		if _, twice := got[tag(name)]; twice {
+			a.t.Errorf("two files are %s: %q", tag(name), names)
+		}
+		got[tag(name)] = read(name)
+	}
+	for name, body := range want {
+		if b, there := got[name]; !there || !bytes.Equal(b, body) {
+			a.t.Errorf("the server's %s: there %v, %d bytes, want %d; it has %q; %s", name, there, len(b), len(body), names, a.rows())
+		}
+	}
+	if len(got) != len(want) {
+		a.t.Errorf("the server has %q, want %d files", names, len(want))
+	}
+	var here []string
+	untilTrue(a.t, "this Mac lists what the server has", func() bool {
+		infos, err := (&juiceFS{handler: a.srv.Handler()}).ReadDir("")
+		here = nil
+		for _, fi := range infos {
+			here = append(here, fi.Name())
+		}
+		slices.Sort(here)
+		return err == nil && slices.Equal(here, names)
+	})
+	status, err := BuildSpoolStatus(a.spool, a.drainer)
+	if err != nil || status.Failed != 0 {
+		a.t.Errorf("%d failed saves, %v", status.Failed, err)
+	}
+	for _, name := range names {
+		if strings.Contains(name, " (conflict ") && !slices.ContainsFunc(status.FileConflicts, func(c FileConflictView) bool { return c.ConflictPath == name }) {
+			a.t.Errorf("%s is not in the list of conflict copies: %+v", name, status.FileConflicts)
+		}
+	}
+}
+
+// Nobody here has read the teammate's version, and programs save offline: over it, or by
+// moving it away. It stays, whatever they do with its name.
+func TestUnreadVersionStaysThroughOfflineSaves(t *testing.T) {
+	type files = map[string][]byte
+	next := patternedPayload(4400, 6)
+	inPlace := moveStep{"cp over x", func(a *offlineApp) bool { _, fh := a.c.lookup("/x"); return a.c.cut(fh) && a.c.fill(fh, teamAgain) }}
+	for what, tc := range map[string]struct {
+		steps []moveStep
+		want  files
+	}{
+		"by rename":         {[]moveStep{stepSave("x.tmp", teamAgain), stepMove("x.tmp", "x")}, files{"x": teamTheirs, "x (conflict)": teamAgain}},
+		"in place":          {[]moveStep{inPlace}, files{"x": teamTheirs, "x (conflict)": teamAgain}},
+		"as TextEdit does":  {textEditSaves("x", teamAgain, false), files{"x": teamTheirs, "x (conflict)": teamAgain}},
+		"as Preview does":   {previewSaves("x", teamAgain), files{"x": teamTheirs, "x (conflict)": teamAgain}},
+		"as Blender does":   {blenderSaves("x", teamAgain), files{"x": teamAgain, "x1": teamTheirs, "x (conflict)": teamMine}},
+		"twice, as Blender": {append(blenderSaves("x", teamAgain), blenderSaves("x", next)...), files{"x": teamTheirs, "x1": teamAgain, "x (conflict)": next}},
+		"in place, then as TextEdit": {append([]moveStep{inPlace}, textEditSaves("x", next, false)...),
+			files{"x": teamTheirs, "x (conflict)": next}},
+		"another file is moved over it":     {[]moveStep{stepMove("y", "x")}, files{"x": teamTheirs, "x (conflict)": moveBackup}},
+		"the user moves it":                 {[]moveStep{stepMove("x", "z")}, files{"z": teamTheirs, "x (conflict)": teamMine}},
+		"in place, and the user moves that": {[]moveStep{inPlace, stepMove("x", "z")}, files{"x": teamTheirs, "z": teamAgain, "x (conflict)": teamMine}},
+	} {
+		t.Run(what, func(t *testing.T) {
+			onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+				a := start(t)
+				a.unread("x", teamMine)
+				if strings.Contains(what, "another file") {
+					a.onServer("/y", moveBackup)
+					a.known("y")
+				}
+				a.offline()
+				a.steps(tc.steps...)
+				a.restart()
+				a.online()
+				if _, there := tc.want["x"]; there {
+					untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 && a.spool.moves.n.Load() == 0 })
+					if err := a.srv.Handler().settleName("x"); err != nil { // the feed does it, and there is no Redis here
+						t.Fatal(err)
+					}
+				}
+				a.endsAs(tc.want)
+			})
+		})
+	}
+}
+
+// A teammate puts a new file at the name in the moment between the look and the rename
+// that the server still has to do. The rename takes that file, so it goes back.
+func TestFileThatChangesWhileTheServerFollows(t *testing.T) {
+	for what, tc := range map[string]struct {
+		steps []moveStep
+		swap  bool
+		want  map[string][]byte
+	}{
+		"mv, another file":          {[]moveStep{stepMove("x", "z")}, true, map[string][]byte{"x": teamTheirs}},
+		"mv, other bytes":           {[]moveStep{stepMove("x", "z")}, false, map[string][]byte{"z": teamTheirs}},
+		"as Blender, another file":  {blenderSaves("x", teamAgain), true, map[string][]byte{"x": teamTheirs, "x (conflict)": teamAgain}},
+		"as Blender, changed bytes": {blenderSaves("x", teamAgain), false, map[string][]byte{"x": teamTheirs, "x (conflict)": teamAgain}},
+	} {
+		t.Run(what, func(t *testing.T) {
+			a := startOfflineApp(t)
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.offline()
+			a.steps(tc.steps...)
+			fresh, once := drainRenameNoReplace, false
+			t.Cleanup(func() { drainRenameNoReplace = fresh })
+			drainRenameNoReplace = func(from, to string) error {
+				if !once && filepath.Base(from) == "x" {
+					once = true
+					if tc.swap {
+						swapFile(t, from, teamTheirs)
+					} else {
+						overwrite(t, from, teamTheirs, false)
+					}
+				}
+				return fresh(from, to)
+			}
+			a.online()
+			a.endsAs(tc.want)
+			if !once {
+				t.Error("the test did not reach the rename")
+			}
+		})
+	}
+}
+
+// idle is the pause after which a save counts as ended, also offline.
+func (a *offlineApp) idle() {
+	for _, e := range a.spool.index.Snapshot() {
+		e.lastWrite.Store(time.Now().Add(-time.Hour))
+	}
+	a.spool.sweepOnce(time.Nanosecond)
+}
+
+// The app is killed offline after each step of a program that moves the old file away. The
+// save and the record of the move are in one database, the record first; the program goes
+// on after the start as if nothing had happened.
+func TestKillBetweenTheStepsOfAnOfflineSave(t *testing.T) {
+	for what, tc := range map[string]struct {
+		steps []moveStep
+		want  map[string][]byte
+	}{
+		"TextEdit":                    {textEditSaves("x", teamAgain, false), map[string][]byte{"x": teamAgain}},
+		"Blender":                     {blenderSaves("x", teamAgain), map[string][]byte{"x": teamAgain, "x1": teamOld}},
+		"in place, then as Blender":   {append([]moveStep{stepSave("x", teamMine)}, blenderSaves("x", teamAgain)...), map[string][]byte{"x": teamAgain, "x1": teamMine}},
+		"moved, and saved over there": {[]moveStep{stepMove("x", "y"), stepSave("y", teamAgain)}, map[string][]byte{"y": teamAgain}},
+	} {
+		for stop := range tc.steps {
+			t.Run(what+" "+tc.steps[stop].what, func(t *testing.T) {
+				onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+					a := start(t)
+					a.onServer("/x", teamOld)
+					a.known("x")
+					a.offline()
+					a.steps(tc.steps[:stop+1]...)
+					a.idle()
+					a.kill()
+					a.steps(tc.steps[stop+1:]...)
+					a.online()
+					a.endsAs(tc.want)
+				})
+			})
+		}
+	}
+}
+
+// The app is killed in the middle of a rename that moves a waiting save and the server's
+// file below it: the record and the save's row have the new name, the list has the old one.
+func TestKillInTheMiddleOfAMoveWithItsFile(t *testing.T) {
+	for _, half := range []bool{false, true} {
+		t.Run(map[bool]string{false: "only the record", true: "the record and the row"}[half], func(t *testing.T) {
+			a := startOfflineApp(t)
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.offline()
+			a.saveOver("x", teamAgain)
+			a.idle()
+			h := a.srv.Handler()
+			save := h.localSave("x")
+			c, err := h.moveAlone("x", "z", a.store.LookupByPath("x"), nil, save)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.record("z"); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string][]byte{"x": teamAgain}
+			if half {
+				known := &knownFile{base: metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, epoch: save.epoch, waits: true, offline: true, own: c.own}
+				if n, _, err := a.spool.migrateForRename("x", "z", known); n != 1 || err != nil {
+					t.Fatal(n, err)
+				}
+				want = map[string][]byte{"z": teamAgain}
+			}
+			a.kill()
+			a.online()
+			a.endsAs(want)
+		})
+	}
+}

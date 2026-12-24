@@ -202,7 +202,7 @@ func (h *JuiceMountHandler) fsRenameNew(from, to string) error {
 // renameBeside gives the server's file from, which cannot have the name to, a
 // conflict name beside it. The operation op holds from and to.
 func (h *JuiceMountHandler) renameBeside(source *metadata.Entry, from, to string, op *namespaceOperation) error {
-	d, spool := h.drainer.Load(), h.spool.Load()
+	d := h.drainer.Load()
 	rt := d.nsRoute()
 	copied, base, wait, err := d.besideName(rt, to)
 	switch {
@@ -240,12 +240,7 @@ func (h *JuiceMountHandler) renameBeside(source *metadata.Entry, from, to string
 	op.mutated = true
 	jmlog.Warn("rename: a teammate's version has the name of this save; the save is a conflict copy beside it",
 		"path", to, "conflict_copy", path.Base(copied))
-	if err := spool.Meta().NoteFileConflict(metadata.FileConflict{Path: to, Copy: copied, There: uint64(there.Ino), //nolint:unconvert // int types differ on Darwin
-		Unseen: there.Mode&unix.S_IFMT == unix.S_IFREG && there.Size > 0,
-		Ino:    statInode(fi), MtimeNs: fi.ModTime().UnixNano(), Len: fi.Size()}); err != nil {
-		jmlog.Warn("spool: a conflict is not recorded", "path", to, "error", err.Error())
-	}
-	spool.conflicts.reload(spool.Meta())
+	h.noteBeside(to, copied, &there, statInode(fi), fi.ModTime().UnixNano(), fi.Size())
 	settle := func() error {
 		if h.store.LookupByPath(from) != nil {
 			if err := h.moveRow(from, copied); err != nil {

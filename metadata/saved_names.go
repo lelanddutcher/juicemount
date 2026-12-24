@@ -62,6 +62,9 @@ func (s *Store) saveHolds(inode uint64, name string) bool {
 	if at.Inode != inode {
 		return false // the name has another file now, and it is not our save
 	}
+	if moved := s.movedHere.Load(); moved != nil && (*moved)(at.Path, inode) {
+		return true // the file itself, not a save over it
+	}
 	if now != inode || at.LocalOnly || s.savePending(at.Path) {
 		s.savedOver[inode] = at.Path
 		return true
@@ -109,6 +112,22 @@ func (s *Store) SavedOver(inode uint64, name string) bool {
 	s.savedMu.Lock()
 	defer s.savedMu.Unlock()
 	return s.savedOver[inode] == name && name != ""
+}
+
+// SetMovedHere sets the question whether the server's file inode has name on this
+// client only, because the server did not hear of its rename yet. Such a name keeps
+// its place in the list as a save does, but it leads to the file that the server
+// knows by this inode.
+func (s *Store) SetMovedHere(moved func(name string, inode uint64) bool) { s.movedHere.Store(&moved) }
+
+// NameArrived ends the mark of a save over the file inode: the server has that file
+// at the save's name now.
+func (s *Store) NameArrived(inode uint64, name string) {
+	s.savedMu.Lock()
+	defer s.savedMu.Unlock()
+	if s.savedOver[inode] == name {
+		delete(s.savedOver, inode)
+	}
 }
 
 func (s *Store) noteSavedOver(e *Entry) {

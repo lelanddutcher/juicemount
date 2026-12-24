@@ -96,6 +96,7 @@ var cases = map[string]caseFunc{
 	"folders":     caseFolders,
 	"reopen":      caseReopen,
 	"offlinesave": caseOfflineSave,
+	"offlinemove": caseOfflineMove,
 	"begunupload": caseBegunUpload,
 	"manysaves":   caseManySaves,
 	"saveinplace": caseSaveInPlace,
@@ -158,17 +159,17 @@ func runCase(args []string) int {
 	fs.IntVar(&o.run, "run", 1, "run number, kept in the result")
 	fs.BoolVar(&o.long, "long", false, "the long version (kill: 10 minutes and 20 GB; rename: 100 per run)")
 	fs.BoolVar(&o.broken, "break", false, "plant a fault this case must catch")
-	fs.IntVar(&o.seconds, "seconds", 0, "length of a timed case (0 = its default)")
+	fs.IntVar(&o.seconds, "seconds", 0, "length of a timed case (0 = its default); offlinemove: of each cut (40)")
 	fs.DurationVar(&o.hangLimit, "hang-limit", retryWindow, "the longest one call may take")
 	fs.IntVar(&o.spoolGB, "spool-gb", 1, "spool: the write buffer; with 3 the file fits, and the case must pass")
 	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10)")
-	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state")
+	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state; offlinemove: kill the app during each cut and start it without a link")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read; reopen: the pause (31s)")
 	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait")
 	fs.StringVar(&o.journal, "journal", "", "powerwrite, powercheck: the journal of calls, outside the server's state")
 	fs.Int64Var(&o.cutNS, "cut", 0, "powercheck: the moment of the cut, in ns since 1970")
 	fs.StringVar(&o.change, "change", "replace", "pinchange: what the teammate does: "+strings.Join(pinChanges, ", "))
-	fs.IntVar(&o.rounds, "rounds", 10, "pinchange: how many folders are pinned; reopen: how many pauses")
+	fs.IntVar(&o.rounds, "rounds", 10, "pinchange: how many folders are pinned; reopen: how many pauses; offlinemove: how many cuts (at most 5)")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
 		o.env = append(o.env, v)
 		return nil

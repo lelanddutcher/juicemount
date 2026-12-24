@@ -64,6 +64,7 @@ type lab struct {
 	server    *exec.Cmd
 	exited    chan struct{}
 	cut       bool          // the link is cut
+	away      bool          // the server starts without a link: no file has to read
 	early     int           // reads that failed at the last start before one was good
 	uploads   time.Duration // how long uploads may take after the case (0 = drainLimit decides)
 	starter   *starter      // starts the server for the cases that kill it (cases_crash.go)
@@ -206,6 +207,9 @@ func (l *lab) mount(extra ...string) {
 	l.early = 0
 	for {
 		_, err := os.ReadFile(vol + "/fixture/ready.txt")
+		if l.away {
+			_, err = os.ReadDir(filepath.Join(vol, l.dir))
+		}
 		if err == nil {
 			break
 		}

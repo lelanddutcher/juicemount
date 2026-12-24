@@ -145,7 +145,7 @@ func (a *timeoutApp) dial() *macClient {
 	if err != nil {
 		a.t.Fatal(err)
 	}
-	a.t.Cleanup(c.Close)
+	a.t.Cleanup(c.Close) // or its goroutines stay until the last test
 	v, err := (&nfsc.Mount{Client: c}).Mount(a.srv.Handler().ExportPath(), rpc.NewAuthUnix("t", 0, 0).Auth())
 	if err != nil {
 		a.t.Fatal(err)
