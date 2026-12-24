@@ -194,6 +194,11 @@ func TestLinkDiesWhileTheOldFileIsMovedAway(t *testing.T) {
 	}
 }
 
+func (a *offlineApp) conflictCopies(name string) []string {
+	files, _ := filepath.Glob(filepath.Join(a.nas, name+" (conflict*"))
+	return files
+}
+
 var conflictTag = regexp.MustCompile(` \(conflict [^)]*\)`)
 
 // tree is every file of the server, with "(conflict)" for the name of any conflict
@@ -721,4 +726,160 @@ func TestReadOfAFileThatWasMovedOffline(t *testing.T) {
 	if err := read("media/clip2.mov"); err != nil {
 		t.Error(err)
 	}
+}
+
+// Moved away, replaced and deleted is one save for the server: the old file is there
+// until the new one takes its place, also when the upload takes long.
+func TestOldFileStaysUntilTheNewOneIsThere(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		a := start(t)
+		a.onServer("/x", moveOld)
+		a.offline()
+		a.steps(textEditSaves("x", moveSaves[0], false)...)
+		a.admission(func(func(string) *namespaceOperation, string) *namespaceOperation { return nil }) // no upload gets a name
+		a.online()
+		untilTrue(t, "the names are in order", func() bool {
+			moves, err := a.spool.Meta().WaitingMoves()
+			return err == nil && len(moves) == 0
+		})
+		if names, read := a.server(); !bytes.Equal(read("x"), moveOld) {
+			t.Errorf("the server has %q, and x with %d bytes", names, len(read("x")))
+		}
+		a.atAdmission.Store(nil)
+		a.ends(map[string][]byte{"x": moveSaves[0]})
+	})
+}
+
+// The link is back, and the server does not answer yet to the change of the names.
+// This Mac shows its own names, the uploads wait, and a change of these names is told
+// to come again.
+func TestNamesWhileTheServerIsNotInOrder(t *testing.T) {
+	was := drainRenameNoReplace
+	defer func() { drainRenameNoReplace = was }()
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.onServer("/y", moveBackup)
+	a.offline()
+	a.steps(stepMove("y", "z"), stepMove("x", "x1"), stepSave("x", moveSaves[0]))
+	var silent atomic.Bool
+	silent.Store(true)
+	drainRenameNoReplace = func(from, to string) error {
+		if silent.Load() && !strings.Contains(from, drainStagePrefix) {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
+		}
+		return was(from, to)
+	}
+	a.online()
+	time.Sleep(500 * time.Millisecond) // some rounds of the uploader
+	jfs := &juiceFS{handler: a.srv.Handler()}
+	if infos, err := jfs.ReadDir(""); err != nil || len(infos) != 3 {
+		t.Errorf("the folder lists %v, %v", infos, err)
+	}
+	for _, look := range []func(string) (os.FileInfo, error){jfs.Stat, jfs.Lstat} {
+		if _, err := look("y"); !os.IsNotExist(err) {
+			t.Errorf("the former name y: %v", err)
+		}
+	}
+	if !a.spool.KeepsName("z") || a.spool.KeepsName("y") {
+		t.Error("a scan can remove z, which the server does not have yet")
+	}
+	if b, err := os.ReadFile(filepath.Join(a.nas, "x")); err != nil || !bytes.Equal(b, moveOld) || len(a.conflictCopies("x")) != 0 {
+		t.Errorf("the new x went before the old one had its name: %d bytes, %v", len(b), err)
+	}
+	for what, err := range map[string]error{
+		"rename":   jfs.Rename("z", "w"),
+		"remove":   jfs.Remove("x1"),
+		"take y":   jfs.Rename("x", "y"),
+		"new file": func() error { _, err := jfs.Create("y"); return err }(),
+		"read":     func() error { _, err := jfs.OpenFile("z", os.O_RDONLY, 0); return err }(),
+	} {
+		if !errors.Is(err, errFUSETimeout) {
+			t.Errorf("%s: %v, not \"try later\"", what, err)
+		}
+	}
+	silent.Store(false)
+	a.ends(map[string][]byte{"x": moveSaves[0], "x1": moveOld, "z": moveBackup})
+}
+
+// A teammate saved a moment before the program moved the file away. So the program
+// took the teammate's version along, and then the link died before the delete. That
+// version becomes a conflict copy, as with a link.
+func TestLinkDiesThenATeammatesVersionWasMoved(t *testing.T) {
+	theirs := patternedPayload(5200, 21)
+	for name, change := range map[string]func(file string){
+		"changed":  func(file string) { overwrite(t, file, theirs, false) },
+		"replaced": func(file string) { swapFile(t, file, theirs) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := startOfflineApp(t)
+			if err := (&juiceFS{handler: a.srv.Handler()}).MkdirAll("d", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			a.onServer("/d/x", moveOld)
+			a.known("d/x")
+			steps := textEditSaves("d/x", moveSaves[0], false)
+			if !steps[0].run(a) {
+				t.Fatal(a.c.log)
+			}
+			time.Sleep(20 * time.Millisecond) // the clock of file times has steps
+			change(filepath.Join(a.nas, "d/x"))
+			for _, s := range steps[1:3] {
+				if !s.run(a) {
+					t.Fatal(s.what, a.c.log)
+				}
+			}
+			a.offline()
+			a.steps(steps[3])
+			a.online()
+			a.treeIs(map[string][]byte{"d/": nil, "d/x": moveSaves[0], "d/x (conflict)": theirs})
+		})
+	}
+}
+
+// `rm` of a file that a program has open: macOS gives it a hidden name, and deletes
+// that when the program closes it, also without a link.
+func TestHiddenFileIsDeletedOffline(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		const hidden = ".nfs.2005111e.4617"
+		a := start(t)
+		a.onServer("/x", moveOld)
+		a.known("x")
+		if !a.c.rename("/x", "/"+hidden) {
+			t.Fatal(a.c.log)
+		}
+		a.offline()
+		a.steps(stepRemove(hidden))
+		a.shows("offline", nil)
+		a.online()
+		a.ends(nil)
+	})
+}
+
+// The upload of a save starts just when the file below it gets another name. It waits
+// for that name, or the save would become a conflict copy.
+func TestUploadThatBeganBeforeTheMove(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.offline()
+	a.steps(blenderSaves("x", moveSaves[0])...)
+	moves, err := a.spool.Meta().WaitingMoves()
+	if err != nil || len(moves) != 1 {
+		t.Fatal(moves, err)
+	}
+	if err := a.spool.putMoves(nil, moves[0].File.Ino); err != nil { // the uploader does not know yet
+		t.Fatal(err)
+	}
+	var once sync.Once
+	a.admission(func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
+		if name == "x" {
+			once.Do(func() {
+				if err := a.spool.putMoves(moves); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		return admit(name)
+	})
+	a.online()
+	a.ends(map[string][]byte{"x": moveSaves[0], "x1": moveOld})
 }

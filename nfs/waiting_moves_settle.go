@@ -204,6 +204,20 @@ func (d *Drainer) settleMove(rt drainRoute, ino uint64, sentWait map[string]bool
 	if err != nil {
 		return err
 	}
+	if at == "" && m.To == "" && !slices.Contains(m.Places, m.Shown) {
+		// While the link was there, the program moved away what the server had at Shown,
+		// and that was a teammate's new file, which nobody here has seen.
+		if beside, err := d.keepTheirs(rt, m.Places[0], m.Shown); err == nil {
+			jmlog.Warn("a program moved a teammate's version away that nobody here has read; it is a conflict copy now", "path", m.Shown, "conflict_copy", path.Base(beside))
+			if err := d.endMove(m, 0); err != nil {
+				return err
+			}
+			d.showServer(m, beside)
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	if at == "" {
 		jmlog.Warn("a file that was moved or deleted offline is not on the server under its name any more; the server's names stay",
 			"path", m.Shown, "new", m.To)
