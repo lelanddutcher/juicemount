@@ -46,6 +46,9 @@ type offlineApp struct {
 	looksWork atomic.Bool
 	// busy: so many calls find no free place in the helper, and are not sent.
 	busy atomic.Int32
+	// bytesDie: writes into a file of the helper get no answer either. On the mount an
+	// open file goes on.
+	bytesDie atomic.Bool
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
 	cfg      Config // of the next start
@@ -105,6 +108,40 @@ func (c *cutClient) GetAttr(ino uint64, d time.Duration) (wire.Attr, error) {
 	return c.pubDoorClient.GetAttr(ino, d)
 }
 
+func (c *cutClient) bytesDead() bool { return c.a.bytesDie.Load() && c.dead(true) }
+
+func (c *cutClient) OpenWrite(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error) {
+	if c.bytesDead() {
+		return 0, wire.Attr{}, syscall.EIO
+	}
+	return c.pubDoorClient.OpenWrite(ctx, ino, flags)
+}
+
+func (c *cutClient) Create(ctx context.Context, parent uint64, name string, mode, umask uint16, flags uint32) (uint64, wire.Attr, error) {
+	if c.a.bytesDie.Load() && c.a.cut.Load() && c.a.didIt.Load() {
+		_, _, _ = c.pubDoorClient.Create(ctx, parent, name, mode, umask, flags)
+	}
+	if c.bytesDead() {
+		return 0, wire.Attr{}, syscall.EIO
+	}
+	return c.pubDoorClient.Create(ctx, parent, name, mode, umask, flags)
+}
+
+func (c *cutClient) Write(ctx context.Context, fh, off uint64, data []byte) (uint32, error) {
+	if c.bytesDead() {
+		return 0, syscall.EIO
+	}
+	return c.pubDoorClient.Write(ctx, fh, off, data)
+}
+
+// Fsync: the bytes can be on the server without an answer.
+func (c *cutClient) Fsync(ctx context.Context, fh, ino uint64, data bool) error {
+	if c.bytesDead() {
+		return syscall.EIO
+	}
+	return c.pubDoorClient.Fsync(ctx, fh, ino, data)
+}
+
 func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) error {
 	if c.a.busy.Add(-1) >= 0 {
 		return enginehost.ErrNoPlace
@@ -145,6 +182,8 @@ func (a *offlineApp) run() {
 		direct := newDirectEngine(newDSource(a.cl, enginehost.Status{State: enginehost.StateReady}))
 		a.t.Cleanup(func() { _ = direct.Close() })
 		eng = direct
+	} else {
+		eng = folderEngine(a.t, a.nas)
 	}
 	a.timeoutApp = startTimeoutAppWith(a.t, a.dir, eng, a.cfg)
 	a.c = a.dial()

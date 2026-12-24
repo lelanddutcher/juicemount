@@ -198,6 +198,10 @@ type JuiceMountHandler struct {
 	// when no hole exists anywhere — see inplace_contig.go.
 	inPlaceHoles inPlaceTracker
 
+	// inPlaceLanes limits the changes in files of the server that are under way
+	// without a mount (engine_inplace.go).
+	inPlaceLanes chan struct{}
+
 	phantomPurgeMu       sync.Mutex
 	phantomPurgeInFlight map[string]struct{}
 
@@ -1041,6 +1045,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		store:          store,
 		fusePath:       fusePath,
 		fdPool:         fdPool,
+		inPlaceLanes:   make(chan struct{}, inPlaceAtOnce),
 		readahead:      NewReadaheadManager(fusePath, fdPool, netprofile.Default(), previewOptIn...),
 		// NewMemoryBuffer maps <= 0 to the package defaults.
 		memBuf:                     NewMemoryBuffer(ho.memBufThreshold, ho.memBufBudget),
@@ -1133,6 +1138,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 			return h.namespace.ownsForBackground(name) || h.spool.Load().waitsForServer(cleanNamespaceName(name))
 		})
 		h.namespace.settle = h.settleNames
+		h.namespace.away = h.helperAway
 		h.writeTurns.limit = writeTurnWaiterCap
 		h.namespace.turns = &h.writeTurns
 		h.loadDirListingRecords()
@@ -4652,7 +4658,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 				wf.file = jfs.file
 				if expected.Incarnation == "" {
 					op.mutated = flag&os.O_CREATE != 0
-					info, statErr := wf.File.Stat()
+					info, statErr := wf.fileInfo()
 					if statErr != nil {
 						wf.release()
 						return nil, statErr
@@ -5201,13 +5207,19 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 			return nil, pin.ErrOfflineNotAvailable
 		}
 
-		if jfs.handler.mountless() {
-			return nil, syscall.EIO // no mount to open: only the spool takes a write
-		}
 		if err := jfs.handler.cacheBackendError(); err != nil {
 			return nil, err
 		}
-		fd, err := jfs.handler.fdPool.GetWrite(fullPath, flag, perm)
+		var fd *os.File
+		var inPlace *inPlaceFile
+		var err error
+		if !jfs.handler.mountless() {
+			fd, err = jfs.handler.fdPool.GetWrite(fullPath, flag, perm)
+		} else if flag&os.O_CREATE != 0 {
+			err = syscall.EIO // a new file is made in the local copy only
+		} else {
+			inPlace, err = jfs.openInPlace(filename)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -5232,6 +5244,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 		}
 		return &writeFile{
 			File:     fd,
+			inPlace:  inPlace,
 			name:     filename,
 			handler:  jfs.handler,
 			entry:    entry,
@@ -7124,6 +7137,11 @@ func openReadLease(reads *readHandlePool, ref NodeRef, fusePath string) (*readHa
 	if !ok {
 		return nil, errFUSETimeout
 	}
+	if e, ok := reads.eng.(noEpochEngine); ok {
+		if d, ok := e.Engine.(*DirectEngine); ok && d.restarts(err) {
+			return nil, fmt.Errorf("%w: %v", errBackendBlip, err)
+		}
+	}
 	return l, err
 }
 
@@ -8334,7 +8352,8 @@ func (h *JuiceMountHandler) lockInPlaceMutation(path string, exclusive bool) fun
 // writeFile binds a pooled descriptor to one mirror incarnation and publishes
 // each mutation before releasing namespace ownership.
 type writeFile struct {
-	*os.File
+	*os.File                // nil with inPlace
+	inPlace    *inPlaceFile // with the engine without a mount
 	name       string
 	handler    *JuiceMountHandler
 	entry      *metadata.Entry
@@ -8407,7 +8426,9 @@ func (f *writeFile) Close() error {
 	}
 	// Each mutation already published its exact EOF. Close only releases the
 	// descriptor; it must never replay a path-keyed high-water contribution.
-	f.handler.cacheWrittenMetadataFromFUSE(f.name, f.File)
+	if f.File != nil {
+		f.handler.cacheWrittenMetadataFromFUSE(f.name, f.File)
+	}
 	return nil
 }
 

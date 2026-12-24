@@ -113,6 +113,8 @@ var cases = map[string]caseFunc{
 	"killhalf":    caseKillHalf,
 	"stages":      caseStages,
 	"longcopy":    caseLongCopy,
+	"inside":      caseInside,
+	"insidekill":  caseInsideKill,
 
 	"cutduringsave": caseCutDuringSave,
 }

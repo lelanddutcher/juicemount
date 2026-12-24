@@ -425,8 +425,17 @@
   run `defaults write com.juicemount.app engineLevel -string direct` and open
   it again. A helper process then reads and writes the volume, with no mount,
   no check for macFUSE and no prompt about it. Set `fuse` in the same way to go
-  back; saves that wait for upload are kept. This level still has known faults
-  with files that change on the server, so do not use it for real work yet.
+  back; saves that wait for upload are kept. This level is still being tested, so
+  do not use it for real work yet.
+- At `direct` a program can change a file that is on the server: add a line, write
+  in its middle, make it shorter or longer, and go on after a pause. Before, each
+  of these ended with an input/output error, and `echo >> file` in a shell did not
+  even show it. A write is confirmed only when the server has it. When the helper
+  process stops in the middle of a write, the app sends the write again to the new
+  one: no confirmed line is lost, and none is there twice.
+- At `direct`, a program that reads a file while the helper process starts again
+  waits a moment. It got an input/output error, and a database called its file
+  "malformed".
 - At `direct` the helper gets the same settings as a mount. Before, a Mac at
   this level could do clean-up and metadata backup work that belongs to the
   server, and pinned files never downloaded.

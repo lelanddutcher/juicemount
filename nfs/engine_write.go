@@ -859,5 +859,7 @@ func (h *doorWriteHandle) Close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), doorWriteCloseTimeout)
 	defer cancel()
-	return mapErr(h.cl.Release(ctx, h.ino, h.fh))
+	// A lane that is taken sent nothing: the helper would keep the file open for good.
+	_, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, h.cl.Release(ctx, h.ino, h.fh) })
+	return mapErr(err)
 }

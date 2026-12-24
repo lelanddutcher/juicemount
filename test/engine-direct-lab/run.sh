@@ -22,8 +22,9 @@
 #
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
 # restart, and by themselves pinchange, folders, reopen, offlinesave, offlinemove,
-# cutduringsave, begunupload, manysaves, saveinplace, killsave, killhalf and longcopy (README.md
-# says what each checks). saveinplace and longcopy also take the link thin-far (10 Mbit/s, 200 ms).
+# cutduringsave, begunupload, manysaves, saveinplace, killsave, killhalf, longcopy, inside and
+# insidekill (README.md says what each checks). saveinplace and longcopy also take the link
+# thin-far (10 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
 # run's logs.
 #

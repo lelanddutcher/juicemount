@@ -50,7 +50,29 @@ var errHeldByJournal = errors.New("an unfinished change is recorded for this nam
 // tryLaterLocked reports whether a caller of a failed operation's name should
 // come back: the names are being settled, and not for too long yet.
 func (op *namespaceOperation) tryLaterLocked() bool {
-	return op.settling && time.Since(op.failedAt) < settleGrace
+	return (op.settling || op.settles && op.noHelper) && op.graceLeftLocked() > 0
+}
+
+// graceLeftLocked is how much of settleGrace is left. A time without the engine helper
+// does not count: nobody can settle a name then, and an error would make macOS throw
+// away the bytes of a WRITE that the next helper takes. The limit of refusedRunLimit
+// holds all the same, so no program hangs for ever.
+func (op *namespaceOperation) graceLeftLocked() time.Duration {
+	from := op.failedAt
+	if time.Since(from) >= refusedRunLimit {
+		return 0
+	}
+	if away := op.owner.away; away != nil && away() {
+		op.noHelper, op.backAt = true, time.Time{}
+		return settleGrace
+	}
+	if op.noHelper {
+		if op.backAt.IsZero() {
+			op.backAt = time.Now()
+		}
+		from = op.backAt
+	}
+	return settleGrace - time.Since(from)
 }
 
 // refusal is the answer to a caller whose begin was refused: try later while

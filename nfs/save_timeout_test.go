@@ -43,7 +43,10 @@ type timeoutApp struct {
 
 func init() { rpc.DefaultReadTimeout = 5 * time.Minute } // the client must not send a call again by itself
 
-func startTimeoutApp(t *testing.T, dir string) *timeoutApp { return startTimeoutAppOn(t, dir, nil) }
+func startTimeoutApp(t *testing.T, dir string) *timeoutApp {
+	t.Helper()
+	return startTimeoutAppOn(t, dir, folderEngine(t, filepath.Join(dir, "nas")))
+}
 
 // startTimeoutAppOn runs over eng, or over the plain folder (nil).
 func startTimeoutAppOn(t *testing.T, dir string, eng Engine) *timeoutApp {

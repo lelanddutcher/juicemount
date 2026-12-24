@@ -204,23 +204,24 @@ func TestSaveInPlaceOverAChangeThisMacDidNotShow(t *testing.T) {
 // A program changes the server's file in place, so the app holds it open. After a save
 // in place the next such change must reach the new file.
 func TestChangeAfterASaveInPlaceReachesTheNewFile(t *testing.T) {
-	a := startOfflineApp(t)
-	a.onServer("/x", patternedPayload(7000, 2))
-	_, fh := a.c.lookup("/x")
-	if st := a.c.writeOnceAt(fh, 7000, oneLine); st != stOK || a.waiting() != 0 {
-		t.Fatalf("a line into the server's file: %d, %d uploads wait", st, a.waiting())
-	}
-	body := patternedPayload(5000, 3)
-	a.saveOver("x", body)
-	a.ends(map[string][]byte{"x": body})
-	// Until it is closed, the server keeps all blocks of the old file.
-	if held := heldOpen(t, filepath.Join(a.nas, "x")); len(held) != 0 {
-		t.Errorf("the replaced file is still open: %q", held)
-	}
-	if st := a.c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stOK {
-		t.Fatalf("a line into the new file: %d", st)
-	}
-	a.ends(map[string][]byte{"x": append(bytes.Clone(body), oneLine...)})
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", patternedPayload(7000, 2))
+		_, fh := a.c.lookup("/x")
+		if st := a.c.writeOnceAt(fh, 7000, oneLine); st != stOK || a.waiting() != 0 {
+			t.Fatalf("a line into the server's file: %d, %d uploads wait", st, a.waiting())
+		}
+		body := patternedPayload(5000, 3)
+		a.saveOver("x", body)
+		a.ends(map[string][]byte{"x": body})
+		// Until it is closed, the server keeps all blocks of the old file.
+		if held := heldOpen(t, filepath.Join(a.nas, "x")); len(held) != 0 {
+			t.Errorf("the replaced file is still open: %q", held)
+		}
+		if st := a.c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stOK {
+			t.Fatalf("a line into the new file: %d", st)
+		}
+		a.ends(map[string][]byte{"x": append(bytes.Clone(body), oneLine...)})
+	})
 }
 
 // A program has read the file. After the cut it reads only what the save has, also when

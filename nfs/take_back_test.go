@@ -190,9 +190,6 @@ func writeBetweenSteps(t *testing.T, a *offlineApp, size int, kind, change, step
 		}
 	}()
 
-	if step == "ending" && a.cl != nil {
-		t.Skip("this engine cannot change a file of the server in place, so it refuses a WRITE that comes after the end")
-	}
 	var longest time.Duration
 	var later int
 	var ok bool

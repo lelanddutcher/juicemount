@@ -59,13 +59,17 @@ func startSaveApp(t *testing.T, dir string) *saveApp {
 	}
 	a := &saveApp{t: t, dir: dir, store: store}
 	initServerTestSpoolSchema(t, store)
-	a.srv = NewServer(Config{ListenAddr: "127.0.0.1:0", FUSEPath: nas}, store)
+	eng, opts := folderEngine(t, nas), []HandlerOption(nil)
+	if eng != nil {
+		nas, opts = "", []HandlerOption{WithEngine(eng)}
+	}
+	a.srv = NewServerWithOptions(Config{ListenAddr: "127.0.0.1:0", FUSEPath: nas}, store, opts...)
 	meta := metadata.NewSpoolStore(store.DB())
 	store.SetSpoolStore(meta)
 	if a.spool, err = NewSpoolStore(filepath.Join(dir, "spool"), 1<<30, meta); err != nil {
 		t.Fatal(err)
 	}
-	a.drainer, err = NewDrainer(a.spool, DrainerConfig{FuseRoot: nas, BackoffBase: 20 * time.Millisecond, PollFallback: 100 * time.Millisecond})
+	a.drainer, err = NewDrainer(a.spool, DrainerConfig{FuseRoot: nas, Engine: eng, BackoffBase: 20 * time.Millisecond, PollFallback: 100 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +93,7 @@ func (a *saveApp) dial() *saveClient {
 	if err != nil {
 		a.t.Fatal(err)
 	}
+	a.t.Cleanup(c.Close)
 	v, err := (&nfsc.Mount{Client: c}).Mount(a.srv.Handler().ExportPath(), rpc.NewAuthUnix("t", 0, 0).Auth())
 	if err != nil {
 		a.t.Fatal(err)

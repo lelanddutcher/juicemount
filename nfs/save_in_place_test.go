@@ -131,13 +131,11 @@ func TestSaveInPlaceGoesToTheLocalCopy(t *testing.T) {
 			t.Error("the server's file was written over, not replaced")
 		}
 		// The old handle leads to the new file: a line is added to it in place.
-		if a.cl == nil {
-			if st := a.c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stOK {
-				t.Fatalf("a WRITE through the old handle: %d", st)
-			}
-			if got, _ := a.serverFile("x.txt"); !bytes.Equal(got, append(bytes.Clone(body), oneLine...)) {
-				t.Errorf("the server has %d bytes after a line was added", len(got))
-			}
+		if st := a.c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stOK {
+			t.Fatalf("a WRITE through the old handle: %d", st)
+		}
+		if got, _ := a.serverFile("x.txt"); !bytes.Equal(got, append(bytes.Clone(body), oneLine...)) {
+			t.Errorf("the server has %d bytes after a line was added", len(got))
 		}
 	})
 }

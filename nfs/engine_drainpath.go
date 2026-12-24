@@ -114,7 +114,7 @@ func (d *Drainer) nsChtimes(r drainRoute, rel string, inode uint64, at time.Time
 
 func (d *Drainer) nsUnlink(r drainRoute, rel string) error {
 	if !r.active() {
-		return os.Remove(d.backendPath(rel))
+		return mountRemove(d.backendPath(rel))
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()
