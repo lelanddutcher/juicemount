@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/netprofile"
 )
 
 // fakeThumbCache is an in-RAM ThumbBlobCache.
@@ -44,6 +46,15 @@ func (f *fakeThumbCache) count() int {
 	return len(f.blob)
 }
 
+// fastLink sets the class of the link. The warmer skips folders on a slow one,
+// and the reads of other tests feed the shared measurement.
+func fastLink(t *testing.T) {
+	t.Helper()
+	class := netprofile.ClassFast
+	netprofile.Default().ForceClass(&class)
+	t.Cleanup(func() { netprofile.Default().ForceClass(nil) })
+}
+
 // waitForCond polls until cond or timeout.
 func waitForCond(t *testing.T, what string, cond func() bool) {
 	t.Helper()
@@ -61,6 +72,7 @@ func waitForCond(t *testing.T, what string, cond func() bool) {
 // land in the cache; children without stay negative and are not re-resolved
 // on a second visit.
 func TestThumbWarmerHydratesDir(t *testing.T) {
+	fastLink(t)
 	dir := t.TempDir()
 	// Two real blobs on "FUSE" (plain files stand in for the mount).
 	blobA := filepath.Join(dir, "a.jpg")
@@ -127,6 +139,7 @@ func TestThumbWarmerHydratesDir(t *testing.T) {
 // the same child), a negative inode is resolved once and then served from
 // the negative cache.
 func TestThumbWarmerNegativeTTL(t *testing.T) {
+	fastLink(t)
 	var calls int
 	var mu sync.Mutex
 	resolve := func(inode uint64) (string, string, bool) {
@@ -155,6 +168,7 @@ func TestThumbWarmerNegativeTTL(t *testing.T) {
 // TestThumbWarmerOversizedBlobRejected: a blob past thumbWarmBlobCap is not
 // cached and the inode goes negative.
 func TestThumbWarmerOversizedBlobRejected(t *testing.T) {
+	fastLink(t)
 	dir := t.TempDir()
 	big := filepath.Join(dir, "big.jpg")
 	f, _ := os.Create(big)

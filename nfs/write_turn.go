@@ -36,8 +36,8 @@ const (
 	// costs its bytes in memory and none of the server's slots.
 	writeTurnWaiterCap = 256
 	// lookWaiterCap: a look that waits keeps its slot (internal/nfs/server.go).
-	// When no slot is left for looks, the whole volume stands still, so they are
-	// fewer than the smallest kind has (COMMIT, 32).
+	// When no slot is left for looks, the whole volume stands still, so all that
+	// wait on the volume are fewer than the smallest kind has (COMMIT, 32).
 	lookWaiterCap = nfslib.MutationRPCSemaphoreSize - 8
 )
 
@@ -56,62 +56,87 @@ func (jfs *juiceFS) WriteTurn(ctx context.Context, filename string, waits func()
 		}
 	}
 	wait := gateWait{patience: writeTurnPatience, gone: ctx.Done(), onQueued: waits}
-	if done, err = jfs.handler.writeTurns.acquireAs(name, wait); err == nil {
-		if err = jfs.handler.namespace.awaitFree(name, wait); err == nil && ctx.Err() != nil {
+	turn, err := jfs.handler.writeTurns.acquireAs(name, wait)
+	if err == nil {
+		if err = jfs.handler.namespace.awaitFree(name, wait, turn.moved); err == nil && ctx.Err() != nil {
 			// The client has sent this WRITE again, and maybe a newer one, on
 			// another connection.
 			err = errFUSETimeout
 		}
 		if err != nil {
-			done()
+			turn.giveUp()
 		}
 	}
 	jfs.noteWait(err)
 	jfs.hasTurn = err == nil
-	return done, err
+	return turn.done, err
 }
 
-// awaitFree waits until no operation holds name. The operation of a request that
-// timed out goes on (runNamespaceOperation), and other requests change the file
-// too: SETATTR, or a rename of its folder. A failed operation that nothing
-// settles is not waited for; the open tells what is wrong.
-func (c *namespaceCoordinator) awaitFree(name string, wait gateWait) error {
-	timer := time.NewTimer(wait.patience)
-	defer timer.Stop()
+// awaitFree waits until no operation holds name, from since on for as long as the
+// patience of wait. The operation of a request that timed out goes on
+// (runNamespaceOperation), and other requests change the file too: SETATTR, or a
+// rename of its folder.
+//
+// A WRITE also waits while the names of a failed operation are settled, up to
+// settleGrace. When one WRITE of a save fails because the server is away for a
+// moment, an error for those behind it would make the Mac throw their bytes away.
+// After that the open tells what is wrong. A look does not wait for that: the
+// answer is "try later" or an I/O error, at once (readErrorLocked).
+func (c *namespaceCoordinator) awaitFree(name string, wait gateWait, since time.Time) error {
 	for {
 		changed, quit := c.changes()
-		if !c.held(name) {
+		held, settled := c.held(name, wait.look)
+		if !held {
 			return nil
+		}
+		left := wait.patience - time.Since(since)
+		if left <= 0 {
+			return errFUSETimeout
 		}
 		if wait.onQueued != nil {
 			wait.onQueued()
 		}
+		timer := time.NewTimer(min(left, settled))
 		select {
 		case <-changed:
 		case <-timer.C:
-			return errFUSETimeout
 		case <-wait.gone:
-			return errFUSETimeout
+			left = 0
 		case <-quit:
+			left = 0
+		}
+		timer.Stop()
+		if left == 0 {
 			return errFUSETimeout
 		}
 	}
 }
 
-func (c *namespaceCoordinator) held(name string) bool {
+// held reports whether an operation holds name, and when to look again if nothing
+// changes.
+func (c *namespaceCoordinator) held(name string, look bool) (held bool, again time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	again = settleGrace
 	for op, names := range c.active {
+		// The settle loop works on the names, or the drainer will (settles).
+		if op.failed && (look || !op.settling && !op.settles || time.Since(op.failedAt) >= settleGrace) {
+			continue
+		}
 		for _, other := range names {
-			if (!op.failed || op.settling) && namespaceConflict(name, false, other, op.shallow) {
-				return true
+			if namespaceConflict(name, false, other, op.shallow) {
+				held = true
+				if op.failed {
+					again = min(again, settleGrace-time.Since(op.failedAt))
+				}
 			}
 		}
 	}
-	return false
+	return held, again
 }
 
-// A LOOK (GETATTR, LOOKUP, ACCESS, READ, COMMIT) that meets a running WRITE.
+// A LOOK (GETATTR, LOOKUP, READ, COMMIT) that meets a running WRITE. ACCESS always
+// answers at once, without the attributes when it cannot have them.
 //
 // When the WRITE stays inside the file, its size does not change, and GETATTR and
 // LOOKUP answer with the row, as if they had come before the WRITE. On a slow link
@@ -139,23 +164,32 @@ func (b *busyName) Is(target error) bool { return target == errFUSETimeout }
 
 func (b *busyName) AwaitName(ctx context.Context) (done func(), err error) {
 	turns := b.owner.turns
-	if turns == nil {
+	if turns == nil || !turns.lookEnters() {
 		return nil, b
 	}
+	defer turns.lookLeaves()
 	wait := gateWait{patience: lookPatience, look: true, gone: ctx.Done()}
-	if done, err = turns.acquireAs(b.name, wait); err != nil {
+	turn, err := turns.acquireAs(b.name, wait)
+	if err != nil {
 		return nil, err
 	}
-	if err = b.owner.awaitFree(b.name, wait); err != nil {
-		done()
+	if err = b.owner.awaitFree(b.name, wait, turn.moved); err != nil {
+		turn.giveUp()
+		return nil, err
 	}
-	return done, err
+	return turn.done, nil
 }
 
 // beforeTheWrite answers a look at a name that the coordinator refused.
 func (jfs *juiceFS) beforeTheWrite(filename string, refused error) (os.FileInfo, error) {
 	if busy, ok := refused.(*busyName); ok && busy.shown {
 		if e := jfs.handler.store.LookupByPath(busy.name); e != nil && !e.IsDir {
+			if size := jfs.handler.markedSize(busy.name, e); size > e.Size {
+				clone := *e
+				clone.Size = size
+				clone.ResetGetAttrCache()
+				e = &clone
+			}
 			return jfs.entryToFileInfo(e), nil
 		}
 	}
