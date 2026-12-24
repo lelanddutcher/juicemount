@@ -46,6 +46,9 @@ type offlineApp struct {
 	looksWork atomic.Bool
 	// busy: so many calls find no free place in the helper, and are not sent.
 	busy atomic.Int32
+	// callsEnd: as juicefs does it, a call without an answer ends when the app is offline,
+	// and a new one at once.
+	callsEnd atomic.Bool
 	// bytesDie: writes into a file of the helper get no answer either. On the mount an
 	// open file goes on.
 	bytesDie atomic.Bool
@@ -72,7 +75,7 @@ func (c *cutClient) dead(change bool) bool {
 	if c.a.looksWork.Load() {
 		return false
 	}
-	time.Sleep(c.a.hang)
+	c.a.noAnswer()
 	return true
 }
 
@@ -208,7 +211,7 @@ func init() {
 		if change {
 			return a.dead()
 		}
-		time.Sleep(a.hang)
+		a.noAnswer()
 		return true
 	}
 	ren, rem, opn, lst := mountRename, mountRemove, mountOpen, kernelLstat
@@ -274,12 +277,19 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 	return a
 }
 
+// noAnswer is the time that a call waits for the dead server.
+func (a *offlineApp) noAnswer() {
+	for end := time.Now().Add(a.hang); time.Now().Before(end) && !(a.callsEnd.Load() && pin.IsOffline()); {
+		time.Sleep(min(10*time.Millisecond, time.Until(end)))
+	}
+}
+
 func (a *offlineApp) dead() bool {
 	if !a.cut.Load() {
 		return false
 	}
 	a.calls.Add(1)
-	time.Sleep(a.hang)
+	a.noAnswer()
 	return true
 }
 

@@ -1,9 +1,19 @@
 package nfs
 
 import (
+	"context"
+	"fmt"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/willscott/go-nfs-client/nfs/xdr"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/liveness"
 )
 
 // The calls that end with a dead link, together with the other rules of a save.
@@ -63,5 +73,374 @@ func TestTwoKindsOfBusy(t *testing.T) {
 			t.Fatalf("%d calls less found no place than this test wants", left)
 		}
 		a.ends(map[string][]byte{"x": mine})
+	})
+}
+
+// linkDies cuts the link while something waits for the server: a question to it gets no
+// answer, and soon the app says "offline". A call that waits ends after the hang, and
+// the server has done it or not (did).
+func (a *offlineApp) linkDies(did bool) {
+	a.hang = 700 * time.Millisecond
+	a.didIt.Store(did)
+	a.bytesDie.Store(true)
+	a.callsEnd.Store(true)
+	a.link(false)
+	liveness.Unanswered(liveness.Now())
+	time.AfterFunc(300*time.Millisecond, func() { pin.SetOffline(true) })
+}
+
+// linkComesBack is online, and no late call of before counts.
+func (a *offlineApp) linkComesBack() {
+	a.t.Helper()
+	untilTrue(a.t, "the app is offline", pin.IsOffline)
+	a.didIt.Store(false)
+	a.online()
+}
+
+// soonLooksForStages looks for the hidden files of uploads without the usual pause.
+func soonLooksForStages(t *testing.T) {
+	was := lostStageEvery
+	lostStageEvery = 20 * time.Millisecond
+	t.Cleanup(func() { lostStageEvery = was })
+}
+
+// A copy goes on during its upload, and the link dies at that moment: the call of the
+// upload ends because of the link, not because of the WRITE, and nobody knows whether the
+// server did it. The app still knows its own first part and its hidden file. In the end
+// the server has the whole file, once, and nothing else.
+func TestTheLinkDiesWhenAWriteStopsTheUpload(t *testing.T) {
+	const name = "clip.mov"
+	first, rest, old := patternedPayload(3<<20, 1), patternedPayload(400<<10, 2), patternedPayload(200<<10, 3)
+	whole := append(slices.Clone(first), rest...)
+	for _, step := range uploadSteps {
+		for _, over := range []bool{false, true} {
+			for _, did := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/over %v/the server did it %v", step, over, did), func(t *testing.T) {
+					soonLooksForStages(t)
+					noUploadSteps(t)
+					askingApps(t, func(t *testing.T, a *offlineApp) {
+						if over {
+							a.onServer("/"+name, old)
+							a.known(name)
+						}
+						var fh []byte
+						a.quick("the first part", func() bool {
+							ok := a.c.save("/"+name, first)
+							_, fh = a.c.lookup("/" + name)
+							return ok && fh != nil
+						})
+						if step == "checksum" {
+							a.quick("a byte again", func() bool { _, _, ok := a.c.writeAt(fh, 0, first[:4096]); return ok && a.c.commit(fh) == stOK })
+						}
+						c := a.dial()
+						var longest time.Duration
+						var ok bool
+						_, done := a.atStep(name, step, func() {
+							a.linkDies(did)
+							longest, _, ok = c.writeAt(fh, len(first), rest)
+						})
+						a.untilStep(done)
+						if longest > 10*time.Second {
+							t.Errorf("a WRITE took %v", longest)
+						}
+						want := whole
+						if !ok {
+							want = first
+							if step != "ending" { // then the save has left this Mac, and offline nobody can change it
+								t.Errorf("the WRITEs failed:\n%s", strings.Join(c.log, "\n"))
+							}
+						}
+						a.linkComesBack()
+						a.ends(map[string][]byte{name: want})
+						if failed := a.failedRows(); failed != "" {
+							t.Error("failed saves: " + failed)
+						}
+						a.noneKept()
+					})
+				})
+			}
+		}
+	}
+}
+
+// answers sends WRITEs of each bytes of body from off on, many at once as macOS does, and
+// reports every status and the longest wait. A WRITE is not sent again.
+func (a *offlineApp) answers(clients []*macClient, fh []byte, off, each int, body []byte) (status []uint32, longest time.Duration) {
+	status = make([]uint32, len(body)/each)
+	var all sync.WaitGroup
+	var most atomic.Int64
+	for i := range status {
+		all.Add(1)
+		go func() {
+			defer all.Done()
+			start := time.Now()
+			r, err := clients[i%len(clients)].v.Call(writeCallAt(fh, uint64(off+i*each), body[i*each:(i+1)*each]))
+			if err == nil {
+				status[i], err = xdr.ReadUint32(r)
+			}
+			if err != nil {
+				status[i] = 999
+			}
+			for took := int64(time.Since(start)); ; {
+				if was := most.Load(); took <= was || most.CompareAndSwap(was, took) {
+					break
+				}
+			}
+		}()
+	}
+	all.Wait()
+	return status, time.Duration(most.Load())
+}
+
+// looksAt asks for name over and over until stop is called, which reports the longest
+// answer. read: also for its bytes, which are on the server.
+func (a *offlineApp) looksAt(name string, read bool) (stop func() time.Duration) {
+	c, end, longest := a.dial(), make(chan struct{}), make(chan time.Duration, 1)
+	_, fh := c.lookup(name)
+	go func() {
+		var most time.Duration
+		for {
+			for what, look := range map[string]func(){
+				"LOOKUP":  func() { c.lookup(name) },
+				"GETATTR": func() { _, _ = c.v.GetAttr(fh) },
+				"READ": func() {
+					if read {
+						_, _, _ = c.read(name)
+					}
+				},
+				"READDIR": func() { _, _ = c.v.ReadDirPlus("/") },
+			} {
+				start := time.Now()
+				look()
+				if took := time.Since(start); took > most {
+					most = took
+					if took > time.Second {
+						a.t.Logf("%s took %v", what, took)
+					}
+				}
+			}
+			select {
+			case <-end:
+				longest <- most
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}()
+	return func() time.Duration { close(end); return <-longest }
+}
+
+// 128 WRITEs of one file are on their way, as macOS sends them, and the link dies. The app
+// needs six seconds to know it, as in the lab. No WRITE waits longer than ten, and other
+// files answer all the time. The line is open again when the link is back.
+func TestManyWritesWhileTheLinkDies(t *testing.T) {
+	const name, many, each = "clip.mov", 128, 32 << 10
+	first, rest := patternedPayload(many*each, 1), patternedPayload(many*each, 2)
+	dies := func(a *offlineApp) {
+		a.hang = 6200 * time.Millisecond
+		a.bytesDie.Store(true)
+		a.callsEnd.Store(true)
+		a.link(false)
+		liveness.Unanswered(liveness.Now())
+		time.AfterFunc(6*time.Second, func() { pin.SetOffline(true) })
+	}
+	clientsOf := func(a *offlineApp) (c []*macClient) {
+		for range 16 {
+			c = append(c, a.dial())
+		}
+		return c
+	}
+	t.Run("a copy whose upload gets its name", func(t *testing.T) {
+		soonLooksForStages(t)
+		noUploadSteps(t)
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/other", moveTag)
+			a.known("other")
+			var fh []byte
+			a.quick("the first part", func() bool {
+				ok := a.c.save("/"+name, first)
+				_, fh = a.c.lookup("/" + name)
+				return ok && fh != nil
+			})
+			clients, stop := clientsOf(a), a.looksAt("/other", false)
+			var status []uint32
+			var longest time.Duration
+			_, done := a.atStep(name, "naming", func() {
+				dies(a)
+				status, longest = a.answers(clients, fh, len(first), each, rest)
+			})
+			a.untilStep(done)
+			if longest > 10*time.Second {
+				t.Errorf("a WRITE waited %v", longest)
+			}
+			if took := stop(); took > 2*time.Second {
+				t.Errorf("another file answered after %v", took)
+			}
+			again := 0
+			for i, st := range status {
+				if st == stJukebox { // macOS sends it again
+					again++
+					_, _, ok := a.c.writeAt(fh, len(first)+i*each, rest[i*each:(i+1)*each])
+					if ok {
+						st = stOK
+					}
+				}
+				if st != stOK {
+					t.Errorf("WRITE %d: %d", i, st)
+				}
+			}
+			t.Logf("the longest WRITE %v, %d told to come again", longest.Round(time.Millisecond), again)
+			a.linkComesBack()
+			a.ends(map[string][]byte{"other": moveTag, name: append(slices.Clone(first), rest...)})
+			a.noneKept()
+		})
+	})
+	t.Run("inside a file of the server", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			if a.cl == nil {
+				t.Skip("an open file of this stand-in's mount goes on without the link")
+			}
+			a.onServer("/other", moveTag)
+			a.known("other")
+			a.onServer("/"+name, first)
+			a.known(name)
+			_, fh := a.c.lookup("/" + name)
+			clients, stop := clientsOf(a), a.looksAt("/other", false)
+			dies(a)
+			status, longest := a.answers(clients, fh, 0, each, rest)
+			if longest > 10*time.Second {
+				t.Errorf("a WRITE waited %v", longest)
+			}
+			if took := stop(); took > 2*time.Second {
+				t.Errorf("another file answered after %v", took)
+			}
+			count := map[uint32]int{}
+			for _, st := range status {
+				count[st]++
+			}
+			t.Logf("the longest WRITE %v, answers %v", longest.Round(time.Millisecond), count)
+			if count[stOK] > 0 {
+				t.Errorf("%d WRITEs are told as done without a link", count[stOK])
+			}
+			a.linkComesBack()
+			start := time.Now()
+			if _, _, ok := a.c.writeAt(fh, 0, rest); !ok || time.Since(start) > 3*time.Second {
+				t.Errorf("the same bytes with the link: %v after %v\n%s", ok, time.Since(start), strings.Join(a.c.log, "\n"))
+			}
+			a.ends(map[string][]byte{"other": moveTag, name: rest})
+		})
+	})
+}
+
+// This Mac changed a part of a file on the server. That is no other version for the save
+// that takes its name later: the comparison inside the rename knows the change. A
+// teammate's change after it is one.
+func TestARenameOverAFileThatThisMacChanged(t *testing.T) {
+	mine := patternedPayload(9000, 5)
+	for _, theirs := range [][]byte{nil, patternedPayload(7000, 6)} {
+		t.Run(fmt.Sprintf("a teammate saves after it %v", theirs != nil), func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", moveOld)
+				a.known("x")
+				a.onServer("/x.tmp", mine)
+				a.known("x.tmp")
+				_, fh := a.c.lookup("/x")
+				for i := range 3 {
+					if st := a.c.writeOnceAt(fh, uint64(len(moveOld)+i*len(oneLine)), oneLine); st != stOK {
+						t.Fatalf("line %d: %d", i, st)
+					}
+				}
+				if theirs != nil {
+					a.teammate("x", theirs)
+				}
+				if !a.c.rename("/x.tmp", "/x") {
+					t.Fatal(strings.Join(a.c.log, "\n"))
+				}
+				// The program still has the old file open. Its next line is not for the new one.
+				if st := a.c.writeOnceAt(fh, 0, oneLine); st == stOK && theirs != nil {
+					t.Error("a line went into a version that nobody here has read")
+				}
+				if theirs != nil {
+					a.beside("x", theirs, mine)
+				} else {
+					a.ends(map[string][]byte{"x": mine})
+				}
+			})
+		})
+	}
+}
+
+// Nothing holds a lock that a look needs while it writes to the database. Another writer
+// has the database for five seconds, and all that a save does wants to write too. Looks at
+// other files answer, and the writer itself, which asks who owns a name, gets its answer.
+func TestLooksWhileTheDatabaseIsBusy(t *testing.T) {
+	const name = "clip.mov"
+	first, rest := patternedPayload(3<<20, 1), patternedPayload(256<<10, 2)
+	noUploadSteps(t)
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		for _, n := range []string{"other", "x", "z"} {
+			a.onServer("/"+n, moveOld)
+			a.known(n)
+		}
+		var fh []byte
+		a.quick("the first part", func() bool {
+			ok := a.c.save("/"+name, first)
+			_, fh = a.c.lookup("/" + name)
+			return ok && fh != nil
+		})
+		_, inside := a.c.lookup("/x")
+		h := a.srv.Handler()
+		var changes sync.WaitGroup
+		change := func(what string, do func(c *macClient) bool) {
+			c := a.dial()
+			changes.Add(1)
+			go func() {
+				defer changes.Done()
+				if !do(c) {
+					t.Errorf("%s: %s", what, strings.Join(c.log, "\n"))
+				}
+			}()
+		}
+		var looked, owned time.Duration
+		_, done := a.atStep(name, "send", func() {
+			conn, err := a.store.DB().Conn(context.Background())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			if _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+				t.Error(err)
+				return
+			}
+			change("a WRITE takes a save back", func(c *macClient) bool { _, _, ok := c.writeAt(fh, len(first), rest); return ok })
+			change("a line inside a file", func(c *macClient) bool { return c.writeOnceAt(inside, uint64(len(moveOld)), oneLine) != 999 })
+			change("a rename", func(c *macClient) bool { return c.rename("/z", "/z2") })
+			change("a new file", func(c *macClient) bool { return c.save("/new", moveTag) })
+			change("the record of a waiting name", func(*macClient) bool { return h.spool.Load().putMoves(nil, 4711) == nil })
+			stop := a.looksAt("/other", true)
+			for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+				start := time.Now()
+				for _, n := range []string{"other", "x", "z", "new", name} {
+					h.store.ForegroundOwned(n)
+				}
+				owned = max(owned, time.Since(start))
+			}
+			if _, err := conn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+				t.Error(err)
+			}
+			looked = stop()
+			changes.Wait()
+		})
+		a.untilStep(done)
+		if looked > 2*time.Second || owned > 2*time.Second {
+			t.Errorf("a look at another file took %v, the writer's question %v", looked, owned)
+		}
+		t.Logf("a look at another file took %v, the writer's question %v", looked, owned)
+		untilTrue(t, "the whole file", func() bool {
+			a.send()
+			_, read := a.server()
+			return len(read(name)) == len(first)+len(rest)
+		})
 	})
 }
