@@ -38,7 +38,7 @@ same in the end.
 | `folder` | One copies 200 files into a folder that the other renames or deletes meanwhile. |
 | `offline` | One loses its link. Both go on with the same files. The link returns. |
 | `far` | One Mac is 200 ms away, and one folder has 5,000 files. |
-| `mix` | Both work at random on 24 files for `--minutes`, with `--cuts` if you like. |
+| `mix` | Both work at random on 24 files for `--minutes`, with `--cuts` if you like. No save is lost, and a Mac that has its server takes every save. |
 
 ## With simulated Macs
 
@@ -60,7 +60,8 @@ here says nothing about what a Mac keeps in its memory.
    the door" in `../remote-lab/README.md`) and name both Macs `near`.
 2. On each Mac: mount the lab's volume with JuiceMount. Use a test volume, never
    one with real files.
-3. On the Linux machine, with a file that holds a random word:
+3. On the Linux machine, with a file that holds a random word (or the line
+   `sha256:HEX` of a word that only the Mac knows):
 
    ```sh
    ./drive.py --listen 192.0.2.10:47100 --token word.txt --out results \
@@ -71,9 +72,13 @@ here says nothing about what a Mac keeps in its memory.
    `cut`, and calls `../remote-lab/lab.sh door STATE ADDRESS`.
 4. On each Mac, with the same word in a file:
    `python3 agent.py a /Volumes/NAME/two-macs 192.0.2.10:47100 word.txt` (`b` on
-   the second one).
+   the second one). A Mac at the engine level `direct` cannot write inside a file
+   yet: `--not-inside b` for the driver.
 5. Near the server, on a plain JuiceFS mount:
    `python3 agent.py server /mnt/two-macs 192.0.2.10:47100 word.txt`.
 
 `results/results.json` has a line for each check, and `events.jsonl` every step.
-The connection between the parts is not encrypted. Use it in your own network.
+The connection between the parts is not encrypted, and the agent cannot know who
+the driver is. Use it in your own network. The agent touches only its folder on the
+volume and one temporary folder; on a Mac with other work on it, let macOS hold it
+to that, with `sandbox-exec` and a profile that allows writes in these two only.

@@ -23,6 +23,7 @@ the Mac (a or b) and near, far or cut.
 """
 import argparse
 import collections
+import hashlib
 import json
 import os
 import random
@@ -36,6 +37,7 @@ import time
 
 now = time.monotonic
 MACS = ("a", "b")
+INSIDE = ("inplace", "cp", "bincp")  # ways that write into the file on the server
 
 
 class Peer:
@@ -105,17 +107,21 @@ def wait(started, timeout=180):
 # --- the rule for saves -----------------------------------------------------
 
 def judge(saves, files):
-    """saves: [{id, parent, path, mac, how, ok}], files: {path: [id, size, bad]}.
+    """saves: [{id, parent, path, mac, how, ok}], files: {path: [id, size, bad, parent]}.
 
     Returns what is wrong. A save with an error counts as made if the server has
     it; nobody was told that it is there, so it is no loss if not.
     """
     at = collections.defaultdict(list)
+    read = set()
     for path, v in files.items():
         if v:
             at[v[0]].append(path)
+            # The file says it too: the agent of a save that hung could not.
+            read.update(v[3:4])
     made = [s for s in saves if s["ok"] or s["id"] in at]
-    read = {s["parent"] for s in made if s["parent"]}
+    read |= {s["parent"] for s in made}
+    read.discard(None)
     known = {s["id"]: s for s in saves}
     lost = [s for s in made if s["id"] not in at and s["id"] not in read]
     old = [{"path": p, "id": i} for i, paths in at.items() for p in paths if i in read and p == known.get(i, {}).get("path")]
@@ -153,6 +159,9 @@ class Run:
     def kept(self, ways):
         only = self.o.only.split(",") if self.o.only else ways
         return [w for w in ways if w in only and w not in self.o.skip.split(",")]
+
+    def can(self, mac, way):
+        return not (mac.name in self.o.not_inside and way in INSIDE)
 
     def sid(self, mac="s"):
         self.n += 1
@@ -268,6 +277,8 @@ class Run:
         rounds = rounds or self.o.rounds
         for way in self.kept(ways):
             for writer, reader in directions or ((self.a, self.b), (self.b, self.a)):
+                if not self.can(writer, way):
+                    continue
                 times, odd, bad = [], collections.Counter(), []
                 folder = self.folder("%s-%s-%s" % (label.replace(" ", "-"), way.replace(" ", "-"), writer.name))
                 files = self.base(folder, rounds)
@@ -307,8 +318,8 @@ class Run:
                     numbers["wrong"] = bad[:3]
                 self.row("%s: %s, %s to %s" % (label, way, writer.name, reader.name), not bad, n=len(times), **numbers)
 
-    def case_same(self, label="same moment", pairs=(("cp", "cp"), ("bincp", "bincp"), ("rename", "rename"), ("swap", "swap"), ("rename", "cp"), ("inplace", "inplace"))):
-        for left, right in [p for p in pairs if len(self.kept(p)) == 2]:
+    def case_same(self, label="same moment", pairs=(("cp", "cp"), ("bincp", "bincp"), ("rename", "rename"), ("swap", "swap"), ("rename", "cp"), ("cp", "rename"), ("inplace", "inplace"))):
+        for left, right in [p for p in pairs if len(self.kept(p)) == 2 and self.can(self.a, p[0]) and self.can(self.b, p[1])]:
             folder = self.folder("%s-%s-%s" % (label.replace(" ", "-"), left, right))
             files = self.base(folder, self.o.files)
             lists = {m.name: [{"op": "edit", "path": p, "id": self.sid(m.name), "how": how, "think": 0.05} for p in files] for m, how in ((self.a, left), (self.b, right))}
@@ -363,7 +374,7 @@ class Run:
     def case_open(self):
         for holder, other in ((self.a, self.b), (self.b, self.a)):
             for what in ("replaced", "moved", "folder moved", "deleted"):
-                for use in ("read",) if "inplace" in self.o.skip else ("read", "write"):
+                for use in ("read", "write") if self.kept(("inplace",)) and self.can(holder, "inplace") else ("read",):
                     folder = self.folder("open-%s-%s-%s" % (what.replace(" ", "-"), use, holder.name))
                     size, rounds = 4 << 20, max(3, self.o.rounds // 2)
                     mixed, silent, errors, saves = [], [], collections.Counter(), []
@@ -436,7 +447,7 @@ class Run:
 
     def case_offline(self):
         for away, home in ((self.a, self.b), (self.b, self.a)):
-            for how in self.kept(("cp", "rename", "swap")):
+            for how in [w for w in self.kept(("cp", "rename", "swap")) if self.can(away, w) and self.can(home, w)]:
                 folder = self.folder("offline-%s-%s" % (how, away.name))
                 files = self.base(folder, 12)
                 paths = list(files)
@@ -446,7 +457,7 @@ class Run:
                     time.sleep(3)
                     ops = {m.name: [{"op": "edit", "path": p, "id": self.sid(m.name), "how": how} for p in paths[:8]]
                            + [{"op": "save", "path": "%s/new-%s-%d" % (folder, m.name, n), "id": self.sid(m.name), "how": "new"} for n in range(4)]
-                           + [{"op": "save", "path": "%s/both-%d" % (folder, n), "id": self.sid(m.name), "how": "cp"} for n in range(3)]
+                           + [{"op": "save", "path": "%s/both-%d" % (folder, n), "id": self.sid(m.name), "how": "rename"} for n in range(3)]
                            for m in (away, home)}
                     ops[home.name] += [{"op": "rename", "path": paths[8], "to": paths[8] + "-moved"}]
                     ops[away.name] += [{"op": "edit", "path": paths[8], "id": self.sid(away.name), "how": how}, {"op": "edit", "path": paths[9], "id": self.sid(away.name), "how": how}]
@@ -503,16 +514,19 @@ class Run:
             self.server.run({"op": "mkdir", "path": "%s/%s" % (folder, d)})
             files.update(self.base("%s/%s" % (folder, d), 8, size=100000))
         pick, end, saves, lock = random.Random(self.o.seed), now() + self.o.minutes * 60, self.bases(files), threading.Lock()
-        paths, crashed = list(files), []
+        paths, crashed, cut = list(files), [], []
 
-        def work(mac, worker, seed):
+        def work(mac, worker, seed, mine):
+            # Two programs of one Mac never save the same file: there the later
+            # one replaces the earlier one, as on any disk, and that is no loss.
             r = random.Random(seed)
             try:
                 while now() < end:
-                    how = r.choice(self.kept(("rename", "rename", "swap", "cp", "cp", "bincp") + (("inplace",) if self.o.inplace else ())))
-                    ops = [{"op": "edit", "path": r.choice(paths), "id": None, "how": how, "size": r.choice((9000, 100000, 100000, 3 << 20)), "think": r.choice((0, 0.1, 1.5))}]
+                    how = r.choice([w for w in self.kept(("rename", "rename", "swap", "cp", "cp", "bincp") + (("inplace",) if self.o.inplace else ())) if self.can(mac, w)])
+                    ops = [{"op": "edit", "path": r.choice(mine), "id": None, "how": how, "size": r.choice((9000, 100000, 100000, 3 << 20)), "think": r.choice((0, 0.1, 1.5))}]
                     if r.random() < 0.1:
-                        ops = [{"op": "save", "path": "%s/%s-%s" % (os.path.dirname(ops[0]["path"]), "new", r.randrange(6)), "id": None, "how": "cp", "size": 20000}]
+                        # A new file, or the next version if the name is there by now.
+                        ops = [{"op": "edit", "create": True, "path": "%s/new-%d%s" % (os.path.dirname(ops[0]["path"]), r.randrange(3), worker), "id": None, "how": "rename", "size": 20000}]
                     with lock:
                         ops[0]["id"] = self.sid(mac.name)
                     got = mac.run(*ops, worker=worker, timeout=240)
@@ -524,25 +538,36 @@ class Run:
             except Exception as e:
                 crashed.append(repr(e))
 
-        threads = [threading.Thread(target=work, args=(m, "w%d" % w, pick.random())) for m in (self.a, self.b) for w in range(2)]
+        threads = [threading.Thread(target=work, args=(m, "w%d" % w, pick.random(), paths[w::2])) for m in (self.a, self.b) for w in range(2)]
         for t in threads:
             t.start()
         cuts = 0
         while self.o.link and self.o.cuts and now() < end - 60:
             time.sleep(pick.uniform(20, 40))
             mac = pick.choice((self.a, self.b))
+            began = now()
             self.link(mac, "cut")
             time.sleep(pick.uniform(5, 40))
             self.link(mac, "near")
+            cut.append((mac.name, began, now() + 20))  # 20 s to notice that the server is back
             cuts += 1
         for t in threads:
             t.join()
         slow = sorted((s["t1"] - s["t0"] for s in saves if s.get("t1") and s.get("t0")), reverse=True)
-        # new-N files are made without reading an older one: two of them are two files.
-        self.verdict("mix, %g minutes" % self.o.minutes, folder, saves, extra_ok=not crashed, cuts=cuts, seed=self.o.seed, slowest_save_s=[round(x, 1) for x in slow[:3]], **({"driver_error": crashed} if crashed else {}))
+        # A Mac that has its server must take every save.
+        refused = [s for s in saves if s["err"] and not any(m == s["mac"] and s["t0"] < e and s["t1"] > b for m, b, e in cut)]
+        self.note("refused", saves=refused)
+        self.verdict("mix, %g minutes" % self.o.minutes, folder, saves, extra_ok=not crashed and not refused, cuts=cuts, refused_with_server=len(refused), refused_files=len({(s["mac"], s["path"]) for s in refused}), seed=self.o.seed, slowest_save_s=[round(x, 1) for x in slow[:3]], **({"driver_error": crashed} if crashed else {}))
 
 
-def meet(listen, token, names):
+def known(word, tokens):
+    """tokens are the lines of the token file: the word itself, or sha256:HEX of it."""
+    if not isinstance(word, str) or not word or word.startswith("sha256:"):
+        return False
+    return word in tokens or "sha256:" + hashlib.sha256(word.encode()).hexdigest() in tokens
+
+
+def meet(listen, tokens, names):
     host, port = listen.rsplit(":", 1)
     s = socket.create_server((host, int(port)))
     peers = {}
@@ -556,7 +581,7 @@ def meet(listen, token, names):
         except (ValueError, OSError):
             conn.close()
             continue
-        if hello.get("token") != token or hello.get("hello") not in names:
+        if not known(hello.get("token"), tokens) or hello.get("hello") not in names:
             conn.close()
             continue
         conn.settimeout(None)
@@ -573,10 +598,11 @@ def meet(listen, token, names):
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--listen")
-    a.add_argument("--token", help="file with the word that every agent must say")
+    a.add_argument("--token", help="file with the words that an agent may say, one in a line, or sha256:HEX of a word")
     a.add_argument("--out", default="results")
     a.add_argument("--link", help="command that sets a Mac's link; gets the Mac and near, far or cut")
     a.add_argument("--skip", default="", help="ways to save that are left out, for example inplace,cp")
+    a.add_argument("--not-inside", default="", metavar="MACS", help="Macs (a, b or ab) that cannot write inside a file: they save in the other ways only")
     a.add_argument("--only", default="", help="only these ways to save")
     a.add_argument("--rounds", type=int, default=6)
     a.add_argument("--files", type=int, default=20)
@@ -593,8 +619,8 @@ def main():
         a.error("name the cases: see same again users open folder offline far mix (and --listen, --token)")
     os.makedirs(o.out, exist_ok=True)
     with open(o.token) as f:
-        token = f.read().strip()
-    run = Run(meet(o.listen, token, MACS + ("server",)), o)
+        tokens = f.read().split()
+    run = Run(meet(o.listen, tokens, MACS + ("server",)), o)
     for case in o.cases:
         try:
             getattr(run, "case_" + case)()

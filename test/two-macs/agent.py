@@ -8,6 +8,10 @@ file calls and only below ROOT, a folder on the mounted volume. It has no
 command that starts a program, but one: "bincp" runs /bin/cp of a file that the
 agent made itself. Python 3.9 or later, no other module.
 
+The word in TOKENFILE proves the agent to the driver. Nothing proves the driver
+to the agent, and the line is not encrypted: use it in your own network only, and
+on a Mac with other work on it start it in a sandbox (README.md).
+
 Every file that it saves describes itself: each 4 KiB block starts with the
 save's id, the id of the version that the save was made from, the size and the
 number of the block. A reader can tell which save it sees, and a mix of two.
@@ -16,6 +20,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import shutil
 import socket
 import stat
@@ -26,6 +31,7 @@ import threading
 import time
 
 BLOCK = 4096
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,79}")  # an id becomes a part of file names
 MAGIC = b"TWOMACS1"
 now = time.monotonic
 
@@ -145,8 +151,13 @@ class Agent:
         """Read the file, then save a new version of what was read."""
         seen = None
         for _ in range(c.get("tries", 5)):
-            with open(self.path(c["path"]), "rb") as f:
-                seen = verify(f.read())
+            try:
+                with open(self.path(c["path"]), "rb") as f:
+                    seen = verify(f.read())
+            except FileNotFoundError:
+                if not c.get("create"):
+                    raise
+                seen = {"id": None}
             if not seen.get("bad"):
                 break
             time.sleep(0.3)
@@ -255,7 +266,7 @@ class Agent:
                     else:
                         with open(e.path, "rb") as f:
                             v = verify(f.read())
-                        out[rel] = [v["id"], v["size"], v.get("bad")]
+                        out[rel] = [v["id"], v["size"], v.get("bad"), v.get("parent")]
                 except OSError as err:
                     errors[rel] = self.word(err)
 
@@ -273,6 +284,9 @@ class Agent:
         for c in ops:
             t0 = now()
             try:
+                for k in ("id", "parent"):
+                    if c.get(k) is not None and not ID.fullmatch(c[k]):
+                        raise ValueError("not an id: %r" % c[k])
                 r = getattr(self, "op_" + c["op"])(c) or {}
             except Exception as e:  # an application would see it; the driver decides
                 r = {"err": self.word(e), "errno": getattr(e, "errno", None)}
