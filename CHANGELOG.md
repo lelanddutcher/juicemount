@@ -35,6 +35,11 @@
   helper has not done it 40 seconds after the crash. It then forces it, which
   does not hang, and it locks nothing. A new service also takes the record over
   from such a process of an older version.
+- As a last safety net, macOS itself gives up a volume that got no answer at all
+  for 5 minutes, and JuiceMount mounts it again when it can. Before, a dead volume
+  could block Finder until the Mac restarted when the eject helper hung too. A
+  server that is away does not end the volume. `JM_NFS_DEADTIMEOUT` (60 to 3600
+  seconds, 0 for never) changes it.
 - A background service that ended while a program still wrote to the volume could
   hang in its end, with the volume, until the Mac restarted: every later unmount
   waited behind one ordinary try. The eject helper and the leftover process now
