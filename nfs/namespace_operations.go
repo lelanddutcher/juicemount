@@ -4,10 +4,13 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
@@ -166,6 +169,8 @@ type namespaceOperation struct {
 	failedAt time.Time // the first time: the drainer can fail to settle it, and try again
 	// what names the operation in the log.
 	what string
+	// step is what the worker does now, for the log of a call that takes too long.
+	step atomic.Pointer[string]
 	// settle, set by the worker, replaces the coordinator's settle for this
 	// operation.
 	settle      func() error
@@ -379,6 +384,7 @@ func (c *namespaceCoordinator) reclaim(name string) *namespaceOperation {
 }
 
 func (op *namespaceOperation) checkpoint(phase, name string) {
+	op.step.Store(&phase)
 	if op.owner.phase != nil {
 		op.owner.phase(phase, name)
 	}
@@ -520,9 +526,23 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 		return result.value, h.heldUploads.refusal(result.err)
 	case <-timer.C:
 		close(abandoned)
+		op.tellLateOffline(names)
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)
 		return zero, errFUSETimeout
 	}
+}
+
+// tellLateOffline writes down a call that is told to try later without a link. Nothing
+// of it needs the server, so something on this Mac was slow; step says what.
+func (op *namespaceOperation) tellLateOffline(names []string) {
+	if !pin.IsOffline() {
+		return
+	}
+	step := "start"
+	if s := op.step.Load(); s != nil {
+		step = *s
+	}
+	jmlog.Warn("offline: a change of a name took too long and is told to try later", "path", strings.Join(names, " to "), "step", step)
 }
 
 func closeNamespaceFile(f billy.File) error {

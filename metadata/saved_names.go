@@ -120,6 +120,25 @@ func (s *Store) SavedOver(inode uint64, name string) bool {
 // knows by this inode.
 func (s *Store) SetMovedHere(moved func(name string, inode uint64) bool) { s.movedHere.Store(&moved) }
 
+// NamesWithPrefix returns the paths of the files in the list whose last part starts
+// with prefix. It uses the index of the names.
+func (s *Store) NamesWithPrefix(prefix string) (paths []string, _ error) {
+	rows, err := s.db.Query(`SELECT path FROM entries WHERE name >= ? COLLATE NOCASE AND name < ? COLLATE NOCASE AND is_dir = 0`,
+		prefix, prefix[:len(prefix)-1]+string(prefix[len(prefix)-1]+1))
+	if err != nil {
+		return nil, fmt.Errorf("names with %q: %w", prefix, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("names with %q: %w", prefix, err)
+		}
+		paths = append(paths, p)
+	}
+	return paths, rows.Err()
+}
+
 // NameArrived ends the mark of a save over the file inode: the server has that file
 // at the save's name now.
 func (s *Store) NameArrived(inode uint64, name string) {
