@@ -140,7 +140,7 @@ func bringBackAfterQuit(ctx context.Context) {
 	}
 	globalLifecycleMu.Lock()
 	r, now := stopped()
-	if ctx.Err() != nil || r.Revision != first.Revision || now != stopByQuit && now != stopByFault || !servingEngineIdle() {
+	if ctx.Err() != nil || r.Revision != first.Revision || now != stopByQuit && now != stopByFault {
 		globalLifecycleMu.Unlock()
 		return // the person's own Start, Stop or Quit has taken over
 	}
