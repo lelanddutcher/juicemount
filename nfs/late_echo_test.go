@@ -252,6 +252,8 @@ func startEchoApp(t *testing.T, idle string) (*timeoutApp, *macClient, *echoServ
 	a.srv.Handler().SetRedisClient(rc)
 	rc.SetSpoolGuard(a.spool.HasPending)
 	rc.Start()
+	// It says what the file at a name is: a save over a file asks (fresh_look.go).
+	truthfulRedis(t, &juiceFS{handler: a.srv.Handler()}, filepath.Join(a.dir, "nas"), true)
 	t.Cleanup(func() { rc.Stop(); a.stop() })
 	return a, a.dial(), s
 }

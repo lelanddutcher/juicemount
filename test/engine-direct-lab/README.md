@@ -86,8 +86,10 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `folders` | Read a 4 GiB file that stays open and 100 small files once a second, all from the local disk, while the teammate makes a folder every second elsewhere. | Every read gives the right bytes. The numbers are what counts: the times of the reads, and `from_unix` and `to_unix` to count the questions in the log of Redis (`MONITOR`). |
 | `reopen` | Read 100 small files from the local disk, one after the other, again after a pause (`-settle`, 31 s) in which the server's lists of their blocks got too old to trust. `-rounds` times. | Every read gives the right bytes. The numbers are what counts: the seconds for the 100 files. |
 | `offlinesave` | Cut the link. Save by rename over files of the server, as macOS does: with "._" files, with a file that is open, twice, and `cp` over a file. First before the app knows that it is offline, then offline. Bring the link back. | Offline each call works in less than 1 s. The server ends with the last save of each file and no other name. |
-| `begunupload` | Save three files in place offline. Bring the link back until their uploads have begun, and cut it: the server has empty or half files. Offline, save over one by rename, rename one, and do both with one. Bring the link back. Use `abroad`, else the uploads are too fast. | The server ends with the last saves under the last names, and no other name. |
+| `begunupload` | Save three files with a second name (hard link) in place offline: such a file is written over by its upload. Bring the link back until their uploads have begun, and cut it: the server has empty or half files. Offline, save over one by rename, rename one, and do both with one. Bring the link back. Use `abroad`, else the uploads are too fast. | The server ends with the last saves under the last names, and no other name. |
 | `manysaves` | Save by rename 200 times over ten files, with short pauses, and 50 times offline. | No conflict copy, and the last save of each file is on the server. `own_number_after_*` counts the files that the app's list still has under its own number after the uploads. |
+| `saveinplace` | Programs that empty a file of the server and write it again (`cat > x`): 50 MB once, 1 MB many times, 20 files that a teammate changes at the same moment, a file with a mode and an attribute. The server's file is looked at every 100 ms. For the times: a line added to a file and a change in its middle, on `fuse` only. | The 50 MB take the program less than 2 s, with no error. Each look sees a whole old or a whole new file. The teammate's change stays, 20 of 20, and the save is beside it as a conflict copy. Mode and attribute stay. |
+| `killsave` | `kill -9` the server and its helper at a random moment 0 to 7 s after a save in place, and start it again. `-rounds` times, 30 by default. On `direct` only: a start after a kill needs macOS for the mount. | The server has the whole old file or the whole new one. The save is not lost. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
 
 90 s is how long the server lets a read wait for a lost backend
@@ -129,7 +131,7 @@ Flags after the arm change a case, for example
 | `-spool-gb N` | `spool`: the write buffer. With `3` the file fits, and the case must pass. |
 | `-hang-limit D` | The longest that one call may take. |
 | `-change WHAT` | `pinchange`: `replace` (the default), `add`, `rename` or `delete` one file, `storm` (small new files for 10 s), `folder` (rename the pinned folder), `none`, or `fresh` (no change, but the folder was filled a moment ago). |
-| `-rounds N` | `pinchange`: how many folders. `reopen`: how many pauses. |
+| `-rounds N` | `pinchange`: how many folders. `reopen`: how many pauses. `killsave`: how many kills. |
 | `-env NAME=VALUE` | One more variable for the server. |
 | `-break` | Plant the fault of `selfcheck`. |
 

@@ -23,3 +23,5 @@ cellular    120     60         0         20         20
 thin-near   20      0          0         16         8
 # down: every packet lost both ways (a link outage; engine-life-lab.sh E6).
 down        0       0          100       0          0
+# thin-far: a far and thin link without loss. The gate checks of saves use it.
+thin-far    200     0          0         10         10

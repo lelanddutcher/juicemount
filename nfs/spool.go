@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"log"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -863,54 +864,61 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			continue
 		}
 
-		// Spool file basename: SHA-256(nfs_path) hex prefix + a microsecond
-		// timestamp. SHA prefix avoids filesystem-path-character issues
-		// (slashes, spaces, unicode). Timestamp suffix avoids collisions on
-		// rapid re-opens after a Delete.
-		h := sha256.Sum256([]byte(nfsPath))
-		basename := hex.EncodeToString(h[:8]) + fmt.Sprintf("-%d", time.Now().UnixMicro())
-		spoolFile := filepath.Join(s.root, SpoolFilesSubdir, basename)
-
-		// H-8B: record what this write replaces (or "absent"), so the drain
-		// can tell the user's save from a file another writer put there.
-		id, err := s.meta.InsertWithBase(nfsPath, spoolFile, probedBase, probedEpoch)
-		if err != nil {
-			shard.Unlock()
-			return nil, err
-		}
-
-		f, err := os.OpenFile(spoolFile, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			// Roll back the SQL insert. We DELETE rather than MarkFailed:
-			// nothing happened on disk to preserve, and leaving a `failed`
-			// row would let a persistent disk failure (full / permissions)
-			// grow spool_entries unboundedly because LookupByPath ignores
-			// failed rows and every retry would Insert a new one.
-			_ = s.meta.Delete(id)
-			shard.Unlock()
-			return nil, fmt.Errorf("spool: open file: %w", err)
-		}
-
-		entry := &SpoolEntry{
-			id:        id,
-			nfsPath:   nfsPath,
-			spoolFile: spoolFile,
-			file:      f,
-			hasher:    sha256.New(),
-			hashValid: true,
-			store:     s,
-			refcount:  1,
-		}
-		entry.initialIdentity, _ = liveSpoolIdentity(f)
-		entry.cohortID.Store(id)
-		entry.writing.Store(true)
-		entry.lastWrite.Store(time.Now().UnixNano())
-		entry.readDateLocked()
-		s.index.Insert(nfsPath, entry)
-		s.revokeConflictRead(nfsPath)
+		entry, err := s.newEntryLocked(nfsPath, probedBase, probedEpoch, false)
 		shard.Unlock()
-		return entry, nil
+		return entry, err
 	}
+}
+
+// newEntryLocked makes the row, the local copy and the entry of a new save. The
+// caller holds the shard of nfsPath and found no entry there. over: the save is of
+// a file that the server has (save_in_place.go).
+func (s *SpoolStore) newEntryLocked(nfsPath string, base metadata.SpoolBase, epoch uint64, over bool) (*SpoolEntry, error) {
+	// Spool file basename: SHA-256(nfs_path) hex prefix + a microsecond
+	// timestamp. SHA prefix avoids filesystem-path-character issues
+	// (slashes, spaces, unicode). Timestamp suffix avoids collisions on
+	// rapid re-opens after a Delete.
+	h := sha256.Sum256([]byte(nfsPath))
+	basename := hex.EncodeToString(h[:8]) + fmt.Sprintf("-%d", time.Now().UnixMicro())
+	spoolFile := filepath.Join(s.root, SpoolFilesSubdir, basename)
+
+	// H-8B: record what this write replaces (or "absent"), so the drain
+	// can tell the user's save from a file another writer put there.
+	id, err := s.meta.InsertWithBase(nfsPath, spoolFile, base, epoch)
+	if err != nil {
+		return nil, err
+	}
+
+	f, err := os.OpenFile(spoolFile, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		// Roll back the SQL insert. We DELETE rather than MarkFailed:
+		// nothing happened on disk to preserve, and leaving a `failed`
+		// row would let a persistent disk failure (full / permissions)
+		// grow spool_entries unboundedly because LookupByPath ignores
+		// failed rows and every retry would Insert a new one.
+		_ = s.meta.Delete(id)
+		return nil, fmt.Errorf("spool: open file: %w", err)
+	}
+
+	entry := &SpoolEntry{
+		id:        id,
+		nfsPath:   nfsPath,
+		spoolFile: spoolFile,
+		file:      f,
+		hasher:    sha256.New(),
+		hashValid: true,
+		store:     s,
+		refcount:  1,
+		over:      over,
+	}
+	entry.initialIdentity, _ = liveSpoolIdentity(f)
+	entry.cohortID.Store(id)
+	entry.writing.Store(true)
+	entry.lastWrite.Store(time.Now().UnixNano())
+	entry.readDateLocked()
+	s.index.Insert(nfsPath, entry)
+	s.revokeConflictRead(nfsPath)
+	return entry, nil
 }
 
 // OpenWriteExpected admits only the active row resolved by the original NFS
@@ -2534,7 +2542,8 @@ func renamedSpoolBase(exact bool, old, dest metadata.SpoolBase) metadata.SpoolBa
 	case metadata.SpoolBaseAbsent:
 		if exact {
 			if dest.Kind == metadata.SpoolBaseReplace || dest.Kind == metadata.SpoolBaseAbsent {
-				return dest // the file that a waiting save there replaces; or a free name, as before
+				dest.Keep = false // this save brings a file of its own
+				return dest       // the file that a waiting save there replaces; or a free name, as before
 			}
 			if dest.Kind == metadata.SpoolBasePresent {
 				return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: dest.Ino, MtimeNs: dest.MtimeNs, CtimeNs: dest.CtimeNs, Len: dest.Len}
@@ -3190,6 +3199,8 @@ type SpoolEntry struct {
 	closed         bool
 	shutdownSealed bool        // no further writes after shutdown proof begins
 	coverageLost   bool        // legacy finalization once advanced across unwritten gaps
+	over           bool        // it replaces a file of the server (save_in_place.go); never changes
+	lost           lostWrites  // what found no room (save_in_place.go)
 	writeFailed    atomic.Bool // sticky: known incomplete WRITE/SETATTR is never shutdown-qualified
 	// committed records that the client issued an NFS COMMIT for this path — an
 	// explicit durability request. It lets the sweeper finalize the entry on the
@@ -3779,6 +3790,9 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	defer func() {
 		if err != nil || n != len(p) {
 			e.writeFailed.Store(true)
+			e.lost.add(off+int64(n), off+int64(len(p)), err)
+		} else {
+			e.lost.came(off, off+int64(n))
 		}
 	}()
 	if len(p) == 0 {
@@ -3916,6 +3930,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	if e.closed || e.shutdownSealed || e.file == nil {
 		return fmt.Errorf("spool: truncate on closed entry")
 	}
+	e.lost.came(size, math.MaxInt64)
 	if size == e.writtenEnd {
 		return nil
 	}
@@ -4078,6 +4093,10 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	if time.Since(time.Unix(0, e.lastWrite.Load())) < effIdle {
 		e.mu.Unlock()
 		return false
+	}
+	if e.over && e.lost.some.Load() {
+		e.mu.Unlock()
+		return e.store.giveUp(e)
 	}
 	_ = e.finalizeLocked() // releases e.mu
 	return true

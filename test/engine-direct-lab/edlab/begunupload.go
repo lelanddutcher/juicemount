@@ -44,7 +44,8 @@ func (l *lab) onServer(r *result, want map[string][]byte) {
 }
 
 // caseBegunUpload: the link comes back for a moment and dies in the middle of
-// the uploads of files that were saved in place offline. Then the user goes on:
+// the uploads of files that were saved in place offline, and that have a second name.
+// Then the user goes on:
 // saves again by rename, and gives files other names. JuiceFS shows an upload in
 // steps, so the server has empty files or half ones then. In the end it must have the last saves under the last names only.
 func caseBegunUpload(l *lab, r *result) {
@@ -56,6 +57,13 @@ func caseBegunUpload(l *lab, r *result) {
 		must(writeSynced(filepath.Join(dir, name), content(uint64(300+i), 100_000)), "a file of the server")
 	}
 	must(l.drained(l.drainLimit()), "the first upload")
+	// A file with a second name is written in place by its upload. Any other gets its
+	// whole new file in one step (saveinplace), and is never half there.
+	links := filepath.Join(mate, l.dir+"-links")
+	must(os.MkdirAll(links, 0o755), "folder for the second names")
+	for _, name := range files {
+		must(os.Link(filepath.Join(mate, l.dir, name), filepath.Join(links, name)), "a second name")
+	}
 	l.offlineNow(true)
 	for i, name := range files {
 		must(writeSynced(filepath.Join(dir, name), content(uint64(400+i), size)), "save in place")

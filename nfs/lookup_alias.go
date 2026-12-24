@@ -134,6 +134,7 @@ func (jfs *juiceFS) boundLookupAliasSnapshot(name string, afterSnapshot func()) 
 			if activeInfo.inode == 0 || activeInfo.inode != inode {
 				return nil, errFUSETimeout
 			}
+			activeInfo.inode = jfs.number(inode)
 			info = activeInfo
 		} else {
 			if size := jfs.handler.markedSize(name, entry); size > entry.Size {
@@ -172,7 +173,7 @@ func (jfs *juiceFS) boundLookupAliasSnapshot(name string, afterSnapshot func()) 
 		}
 		jfs.handler.store.RecordSyntheticHandle(inode, name)
 	}
-	return &nfslib.LookupAlias{Name: path.Base(name), Handle: jfs.handler.export.handle(inode), Info: info}, nil
+	return &nfslib.LookupAlias{Name: path.Base(name), Handle: jfs.handler.export.handle(jfs.handler.store.ShownInode(inode)), Info: info}, nil
 }
 
 func (s *SpoolStore) lookupReservedPaths() ([]string, error) {

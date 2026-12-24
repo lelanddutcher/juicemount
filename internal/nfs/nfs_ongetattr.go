@@ -54,7 +54,7 @@ func onGetAttr(ctx context.Context, w *response, userHandle Handler) error {
 	// [JM5] Fast path: if the underlying FileInfo has pre-serialized XDR
 	// bytes (from our metadata cache), skip XDR marshaling entirely.
 	// This eliminates reflection-based encoding on the hottest NFS path.
-	if fi, ok := info.(*metadata.FileInfo); ok {
+	if fi, ok := info.(*metadata.FileInfo); ok && !fi.Renumbered() {
 		if entry := fi.Entry(); entry != nil {
 			if cached := entry.CachedGetAttr(); cached != nil {
 				if err := w.Write(cached); err != nil {
@@ -88,7 +88,7 @@ func onGetAttr(ctx context.Context, w *response, userHandle Handler) error {
 	// throwaway Entry, so caching on it is marshaled-then-discarded work with
 	// no next-time hit. No new lock, no correctness change.
 	if !metadata.ServeFromSQLite() {
-		if fi, ok := info.(*metadata.FileInfo); ok {
+		if fi, ok := info.(*metadata.FileInfo); ok && !fi.Renumbered() {
 			if entry := fi.Entry(); entry != nil {
 				entry.CacheGetAttr(bodyBytes)
 			}

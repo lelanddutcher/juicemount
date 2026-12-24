@@ -96,7 +96,11 @@ func (d *Drainer) askServer(name string, st unix.Stat_t) (unix.Stat_t, error) {
 func setStat(st *unix.Stat_t, now metadata.FileNow) {
 	st.Ino, st.Size = now.Inode, now.Size
 	st.Mtim, st.Ctim = unix.NsecToTimespec(now.MtimeNs), unix.NsecToTimespec(now.CtimeNs)
+	setNum(&st.Nlink, now.Nlink)
 }
+
+// setNum stores n in a field of a stat, whose size differs between systems.
+func setNum[T uint16 | uint32 | uint64](to *T, n uint64) { *to = T(min(n, uint64(^T(0)))) }
 
 // kernelFolder is the number of the folder that the kernel has at name's path.
 func (d *Drainer) kernelFolder(name string) (uint64, error) {
@@ -203,7 +207,12 @@ func sameFile(a, b *unix.Stat_t) bool {
 // changedSinceLook ends an attempt to write into a file: the last look, directly
 // before the first byte, found it changed. now is what it is; the upload decides
 // again for that.
-type changedSinceLook struct{ now unix.Stat_t }
+type changedSinceLook struct {
+	now unix.Stat_t
+	// inPlace, when set: the file did not change, but a new one cannot take its
+	// place, for this reason.
+	inPlace string
+}
 
 func (*changedSinceLook) Error() string { return errDestinationChanging.Error() }
 
@@ -212,7 +221,7 @@ func (*changedSinceLook) Error() string { return errDestinationChanging.Error() 
 func (d *Drainer) lookAgain(name string, st unix.Stat_t, examined *unix.Stat_t) error {
 	now, err := d.askServer(name, st)
 	if err == nil && !sameFile(&now, examined) {
-		err = &changedSinceLook{now}
+		err = &changedSinceLook{now: now}
 	}
 	return err
 }
@@ -279,7 +288,9 @@ func lookFollows(base metadata.SpoolBase, st *unix.Stat_t, tainted bool) bool {
 //
 // Without an answer of Redis the kernel's own is taken. It can be old, and then
 // the upload, which asks Redis again, makes a conflict copy.
-func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, error) {
+//
+// The second value is the server's file now.
+func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, unix.Stat_t, error) {
 	type answer struct {
 		st  unix.Stat_t
 		err error
@@ -290,36 +301,60 @@ func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, e
 		st, err, ok := drainBaseLstat(filepath.Join(d.fuseRoot, name), drainBaseProbeTimeout)
 		kernel <- answer{st, err, ok}
 	}()
-	now, err := d.fileInRedis(name, e.Inode)
+	file := d.ns.fileOf(e.Inode)
+	now, err := d.fileInRedis(name, file)
 	was := <-kernel
+	st := was.st // for what only the kernel says, when Redis has no answer
+	if err == nil {
+		st = unix.Stat_t{Uid: now.Uid}
+		setNum(&st.Mode, uint64(now.Mode))
+		if now.Regular {
+			st.Mode |= unix.S_IFREG
+		}
+		setStat(&st, now)
+	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) && was.ok {
 		now, err = metadata.FileNow{Inode: uint64(was.st.Ino), Regular: was.st.Mode&unix.S_IFMT == unix.S_IFREG, //nolint:unconvert // int types differ on Darwin
 			Size: was.st.Size, MtimeNs: was.st.Mtim.Nano(), CtimeNs: was.st.Ctim.Nano()}, was.err
 	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, nil
+		return metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, st, nil
 	case err != nil:
-		return metadata.SpoolBase{}, err
+		return metadata.SpoolBase{}, st, err
 	case !now.Regular:
-		return metadata.SpoolBase{}, nil
+		return metadata.SpoolBase{}, st, nil
 	}
 	base := metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: now.Inode, MtimeNs: now.MtimeNs, CtimeNs: now.CtimeNs, Len: now.Size}
-	if d.placedNow(now) || // or this Mac's own write into that file
-		(e.Inode == now.Inode && d.spool.Meta().Owner().OwnBytesMarked(name, now.Size, time.Unix(0, now.MtimeNs))) {
-		return base, nil
-	}
-	if !e.LocalOnly && !syntheticInode(e.Inode) && (e.Inode != now.Inode || e.Size != now.Size || !sameDate(e, now.MtimeNs)) {
-		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: e.Inode, MtimeNs: e.Mtime.UnixNano(), Len: e.Size}, nil
+	base, own := d.shownBase(name, e, now, base)
+	if own || base.Ino != now.Inode || base.CtimeNs == 0 {
+		return base, st, nil
 	}
 	// Without the change time: the kernel can keep the old one after a rename or a
 	// chmod of this Mac's own, and that must not cost a conflict copy.
 	if ino := uint64(was.st.Ino); was.ok && was.err == nil && was.st.Mode&unix.S_IFMT == unix.S_IFREG && //nolint:unconvert // int types differ on Darwin
 		(ino != now.Inode || was.st.Size != now.Size || was.st.Mtim.Nano() != now.MtimeNs) &&
 		(ino == now.Inode || !d.ns.reads.RecentlyOpened(now.Inode, 0)) {
-		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: ino, MtimeNs: was.st.Mtim.Nano(), Len: was.st.Size}, nil
+		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: ino, MtimeNs: was.st.Mtim.Nano(), Len: was.st.Size}, st, nil
 	}
-	return base, nil
+	return base, st, nil
+}
+
+// shownBase returns base, the server's file now, or the version of row e when that
+// is what this Mac shows. own: the difference is this Mac's own upload or write.
+func (d *Drainer) shownBase(name string, e *metadata.Entry, now metadata.FileNow, base metadata.SpoolBase) (_ metadata.SpoolBase, own bool) {
+	file := e.Inode
+	if d.ns != nil {
+		file = d.ns.fileOf(e.Inode)
+	}
+	if d.placedNow(now) || // or this Mac's own write into that file
+		(file == now.Inode && d.spool.Meta().Owner().OwnBytesMarked(name, now.Size, time.Unix(0, now.MtimeNs))) {
+		return base, true
+	}
+	if !e.LocalOnly && !syntheticInode(e.Inode) && (file != now.Inode || e.Size != now.Size || !sameDate(e, now.MtimeNs)) {
+		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: file, MtimeNs: e.Mtime.UnixNano(), Len: e.Size}, false
+	}
+	return base, false
 }
 
 // sameDate reports whether the mirror's row has the date mtimeNs. A row without
