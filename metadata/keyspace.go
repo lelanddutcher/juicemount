@@ -1770,6 +1770,10 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	// passes every guard below. A folder with no missing name is not put off.
 	// This holds no rc.mu, so RecentlyDegraded's RLock cannot deadlock here.
 	outage := rc.RecentlyDegraded(outageRest)
+	if left := rc.newsFirst(); outage && left > 0 {
+		rc.readFolderAfterNews(rc.folderInode(parentPath), left)
+		return ownedSpared, nil
+	}
 	if outage {
 		proven := rc.provenGone(rc.folderInode(parentPath), candidates, candidateEntries)
 		if n := len(candidates) - len(proven); n > 0 {

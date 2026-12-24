@@ -354,6 +354,7 @@ type RedisClient struct {
 	unsentRows     unsentRows  // files a list from the server left alone
 	settled        settledFolders
 	scansDone      atomic.Int64 // SCANs that made the feed trusted
+	scanReadTook   atomic.Int64 // ns that the last whole read of the server took; 0: used
 	noAttrFeed     atomic.Bool  // a session is up that does not report file changes
 	// peerGate holds another client's later content changes of a file
 	// until its interval ends (finding R1, peer_refresh_gate.go).
@@ -2915,6 +2916,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		}
 		token.store = storeEpoch
 	}
+	resumed, readFrom := cursor != "0", time.Now()
 	for {
 		var res []string
 		var err error
@@ -2958,6 +2960,9 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		if cursor == "0" {
 			break
 		}
+	}
+	if !resumed { // one that read on from another is no measure
+		rc.scanReadTook.Store(max(1, int64(time.Since(readFrom))))
 	}
 	overtaken := !rc.scanTokenValid(token)
 	if overtaken && !rc.scanOvertaken(token) {

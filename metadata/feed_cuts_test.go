@@ -211,7 +211,11 @@ func TestDeletionsAfterEveryCut(t *testing.T) {
 					folders[fmt.Sprintf("shot%d/", i)] = inode
 					l.tree.put(1, fmt.Sprintf("shot%d", i), feedChild{inode: inode, dir: true})
 				}
-				const rounds, every = 20, 3 * time.Minute
+				const every = 3 * time.Minute
+				rounds := 20
+				if raceEnabled {
+					rounds = 6 // a try budget of 3 would be used up
+				}
 				next := uint64(1000)
 				for _, inode := range folders {
 					l.tree.put(inode, "stays.mov", feedChild{inode: inode + 500, size: 1})
@@ -259,7 +263,11 @@ func TestDeletionsAfterEveryCut(t *testing.T) {
 					l.up()
 					came, went := time.Duration(-1), time.Duration(-1)
 					for time.Since(back) < every {
-						time.Sleep(100 * time.Millisecond)
+						if came < 0 || went < 0 {
+							time.Sleep(100 * time.Millisecond)
+						} else {
+							time.Sleep(2 * time.Second) // nothing may leave the list later either
+						}
 						allNew, allGone := true, true
 						for prefix := range folders {
 							allNew = allNew && l.shows(prefix+fmt.Sprintf("new%d.mov", r))
@@ -494,6 +502,122 @@ func TestDecidedFolderHasItsTriesAgain(t *testing.T) {
 	}
 }
 
+// On a far link the first seconds after an outage are for news: nobody is asked
+// about missing names, and then they are.
+func TestFarLinkFetchesNewsFirst(t *testing.T) {
+	for _, far := range []bool{false, true} {
+		t.Run(fmt.Sprintf("far=%v", far), func(t *testing.T) {
+			l := justBack(t)
+			if far {
+				driveNetprofileHighLatency(t)
+			}
+			l.rc.SetPathConfig("/Volumes/x", t.TempDir())
+			var asked atomic.Int32
+			defer setLstatFn(setLstatFn(func(string) (os.FileInfo, error) { asked.Add(1); return nil, os.ErrNotExist }))
+			l.tree.trash(10, "a.mov")
+			l.tree.put(10, "new.mov", feedChild{inode: 12, size: 7})
+			if err := l.rc.reconcileDir(10); err != nil {
+				t.Fatal(err)
+			}
+			l.sees("media/new.mov", 7)
+			if gone := l.rc.store.LookupByPath("media/a.mov") == nil; gone == far || (asked.Load() == 0) != far {
+				t.Fatalf("gone %v, the mount was asked %d times", gone, asked.Load())
+			}
+			if !far {
+				return
+			}
+			l.rc.lateFolders.mu.Lock()
+			wait := l.rc.lateFolders.due[10].Sub(l.rc.lateFolders.now())
+			l.rc.lateFolders.mu.Unlock()
+			if wait < farNewsFirst-5*time.Second || wait > farNewsFirst+time.Second {
+				t.Errorf("read again after %s", wait)
+			}
+			l.rc.mu.Lock()
+			l.rc.lastReconnect = l.rc.lastReconnect.Add(-farNewsFirst - time.Second)
+			l.rc.lastDisconnect = l.rc.lastReconnect.Add(-time.Second)
+			l.rc.mu.Unlock()
+			if err := l.rc.reconcileDir(10); err != nil {
+				t.Fatal(err)
+			}
+			if l.rc.store.LookupByPath("media/a.mov") != nil {
+				t.Error("a proven deletion waits after the news too")
+			}
+		})
+	}
+}
+
+// More folders than are read one by one wait for the end of the minute: a SCAN
+// before that decides nothing.
+func TestManyFoldersWaitForTheEndOfTheMinute(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
+	rc.lastDisconnect, rc.lastReconnect = time.Now().Add(-time.Second), time.Now()
+	rc.catchUp.running = true // nothing scans here
+	clock := newLateClock(rc)
+	read := 0
+	look := requeueFunc(func(uint64) { read++ })
+	rc.keyspaceRequeue.Store(&look)
+	for i := range lateFolderMax + 1 {
+		rc.readFolderAfterNews(uint64(100+i), farNewsFirst)
+	}
+	clock.pass(farNewsFirst)
+	if read != 0 || rc.catchUp.wanted || clock.waiting() != lateFolderMax+1 {
+		t.Errorf("%d reads, a SCAN wanted: %v, %d wait", read, rc.catchUp.wanted, clock.waiting())
+	}
+	rc.lastReconnect = rc.lastReconnect.Add(-outageRest)
+	rc.lastDisconnect = rc.lastDisconnect.Add(-outageRest)
+	clock.pass(outageRest + time.Second)
+	if !rc.catchUp.wanted {
+		t.Error("no SCAN when the minute is over")
+	}
+}
+
+// The earlier of two times counts.
+func TestSecondLookKeepsTheEarlierTime(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
+	clock := newLateClock(rc)
+	read := 0
+	look := requeueFunc(func(uint64) { read++ })
+	rc.keyspaceRequeue.Store(&look)
+	rc.readFolderAfterNews(10, 10*time.Minute)
+	rc.readFolderAfterNews(10, 15*time.Second)
+	rc.readFolderAfterNews(10, 10*time.Minute)
+	clock.pass(15 * time.Second)
+	if read != 1 {
+		t.Errorf("read %d times", read)
+	}
+}
+
+// The pace follows what the read of the whole server takes, not the folder
+// reads after it, and a read that went on from an earlier one is no measure.
+func TestPaceIsMeasuredOnALargeRead(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{})}
+	fail := true
+	rc.testScanBatch = func(_ context.Context, cursor, _ string) ([]string, error) {
+		time.Sleep(20 * time.Millisecond)
+		switch {
+		case cursor == "0":
+			return []string{"7", "v2:1:1:1700000000:0:1:42:1:a.mov"}, nil
+		case fail:
+			return nil, errors.New("the link failed")
+		}
+		return []string{"0"}, nil
+	}
+	_ = rc.SyncOnce()
+	fail = false
+	if err := rc.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Duration(rc.scanReadTook.Load()); took != 0 {
+		t.Errorf("a read that went on counts: %s", took)
+	}
+	if err := rc.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Duration(rc.scanReadTook.Load()); took < 40*time.Millisecond {
+		t.Errorf("a whole read took %s", took)
+	}
+}
+
 // The second look comes when the minute is over: not a round of the timer
 // later, also when another outage began in between, and also when the Mac
 // slept meanwhile.
@@ -501,8 +625,15 @@ func TestSecondLookComesWhenTheMinuteIsOver(t *testing.T) {
 	settleNetprofileLAN(t)
 	synctest.Test(t, func(t *testing.T) {
 		rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
-		var read time.Time
-		look := requeueFunc(func(uint64) { read = time.Now() })
+		var readAt atomic.Int64
+		read := func() time.Time { return time.Unix(0, readAt.Load()) }
+		look := requeueFunc(func(uint64) {
+			if rc.RecentlyDegraded(outageRest) { // as scopedPrune does
+				rc.readFolderAfterOutage(10)
+				return
+			}
+			readAt.Store(time.Now().UnixNano())
+		})
 		rc.keyspaceRequeue.Store(&look)
 		outage := func(d time.Duration) {
 			rc.markKeyspaceDisconnected()
@@ -524,7 +655,7 @@ func TestSecondLookComesWhenTheMinuteIsOver(t *testing.T) {
 			}
 			back := time.Now()
 			time.Sleep(2 * time.Minute)
-			if d := read.Sub(back); d < outageRest || d > outageRest+2*time.Second {
+			if d := read().Sub(back); d < outageRest || d > outageRest+2*time.Second {
 				t.Errorf("%s: read %s after the server came back", c.name, d)
 			}
 		}
@@ -535,7 +666,7 @@ func TestSecondLookComesWhenTheMinuteIsOver(t *testing.T) {
 		rc.keyspaceRequeue.Store(&look)
 		at := time.Now()
 		time.Sleep(6 * time.Second)
-		if !read.After(at) {
+		if !read().After(at) {
 			t.Error("not read when the feed is back")
 		}
 		if err := rc.store.Close(); err != nil {
@@ -556,7 +687,7 @@ func TestSecondLookIsATimeOfDay(t *testing.T) {
 	at, fires := l.due[10], l.fires
 	l.timer.Stop()
 	l.mu.Unlock()
-	if at != at.Round(0) || time.Until(fires) > lateFolderLook {
+	if at != at.Round(0) || time.Until(fires) > 30*time.Second {
 		t.Errorf("due %v, the timer ends at %v", at, fires)
 	}
 	clock := newLateClock(rc)

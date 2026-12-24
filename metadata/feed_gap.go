@@ -371,8 +371,8 @@ func (rc *RedisClient) runCatchUp() {
 		}
 		c.lastEnd, c.lastCost = wallClock(time.Now()), time.Since(start)
 		c.again = !trusted
-		if trusted && !c.resumes { // one that read on from another is no measure
-			c.farEvery = farPace(c.lastCost)
+		if took := rc.scanReadTook.Swap(0); took > 0 {
+			c.farEvery = farPace(time.Duration(took))
 		}
 		c.resumes = err != nil && !errors.Is(err, errScanOutdated)
 		switch {
@@ -742,6 +742,10 @@ const (
 	// only time or a person can tell. A deletion that the server PROVES
 	// (movedAway) does not wait.
 	outageRest = 60 * time.Second
+	// farNewsFirst: this long after an outage a far link only fetches news.
+	// Asking the server and the mount about missing names takes a second for
+	// each folder there, and the next folder's news would wait for it.
+	farNewsFirst = 15 * time.Second
 	// lateFolderDelay is past the 60 s for which the local juicefs mount may
 	// still list a name that is gone (health/fuse.go metaCacheTTLs).
 	lateFolderDelay = 65 * time.Second
@@ -869,6 +873,25 @@ func (rc *RedisClient) outageLeft() time.Duration {
 	return outageRest
 }
 
+// newsFirst is how much of farNewsFirst is left.
+func (rc *RedisClient) newsFirst() time.Duration {
+	if !onFarLink() {
+		return 0
+	}
+	return max(0, rc.outageLeft()-(outageRest-farNewsFirst))
+}
+
+// readFolderAfterNews has the folder read again when farNewsFirst is over.
+func (rc *RedisClient) readFolderAfterNews(inode uint64, left time.Duration) {
+	if inode == 0 {
+		return
+	}
+	l := &rc.lateFolders
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rc.readAtLocked(inode, l.clock().Add(left))
+}
+
 func (rc *RedisClient) armLateFoldersLocked() {
 	l := &rc.lateFolders
 	if len(l.due) == 0 || l.now != nil {
@@ -907,20 +930,30 @@ func (rc *RedisClient) readLateFolders() {
 		}
 	}
 	read := rc.keyspaceRequeue.Load()
-	left := rc.outageLeft()
-	if read == nil && left == 0 {
-		left = 5 * time.Second // no feed at the moment
+	wait := time.Duration(0)
+	switch {
+	case !rc.Connected() || !reachableNow():
+		wait = outageRest // the server is away: its time begins when it is back
+	case read == nil:
+		wait = 5 * time.Second // no feed at the moment
 	}
 	var due []uint64
 	for inode, at := range l.due {
 		switch {
 		case at.After(now) && at.Sub(now) <= lateFolderRounds*lateFolderDelay:
-		case left > 0: // a new outage meanwhile: its time counts
-			l.due[inode] = now.Add(left)
+		case wait > 0:
+			l.due[inode] = now.Add(wait)
 		default: // also when the clock was set back
 			due = append(due, inode)
 			delete(l.due, inode)
 		}
+	}
+	if left := rc.outageLeft(); left > 0 && len(due) > lateFolderMax {
+		// Too many to read one by one, and a SCAN decides nothing yet.
+		for _, inode := range due {
+			l.due[inode] = now.Add(left)
+		}
+		due = nil
 	}
 	rc.armLateFoldersLocked()
 	l.mu.Unlock()

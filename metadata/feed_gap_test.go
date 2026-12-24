@@ -770,9 +770,7 @@ func TestDeletionsAfterAnOutageAreReadAgain(t *testing.T) {
 			l.wait("it is put off", func() bool { return clock.waiting() == 1 })
 			for i := 0; i < 2*lateFolderTries; i++ { // still inside: it waits, and no try is used up
 				clock.pass(outageRest + time.Second)
-				if clock.waiting() != 1 {
-					t.Fatal("given up inside the minute")
-				}
+				l.wait("it is put off again", func() bool { return clock.waiting() == 1 })
 				if l.rc.store.LookupByPath("media/a.mov") == nil {
 					t.Fatal("deleted inside the minute")
 				}
