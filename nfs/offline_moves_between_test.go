@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -24,7 +25,10 @@ import (
 // The server follows what this Mac did offline in several calls. Here something happens
 // between every two of them: a teammate changes the files, or the app stops.
 
-var theirVersion = patternedPayload(5200, 21)
+var (
+	theirVersion = patternedPayload(5200, 21)
+	sameLength   = patternedPayload(len(moveOld), 23)
+)
 
 // settleHook, when set, runs before and after each call of a settle to the server. An
 // error before: the call is not sent. An error after: its answer is lost.
@@ -87,15 +91,17 @@ var moveCases = []struct {
 		func(d string) []moveStep { return textEditSaves(d+"x", moveSaves[0], false) }, map[string][]byte{"x": moveSaves[0]}, "x"},
 }
 
-// allOnServer makes the files of one case in each folder.
+// allOnServer makes the files of one case in each folder; "" is the top folder.
 func (a *offlineApp) allOnServer(files map[string][]byte, dirs ...string) {
 	a.t.Helper()
 	for _, dir := range dirs {
-		if err := (&juiceFS{handler: a.srv.Handler()}).MkdirAll(dir, 0o755); err != nil {
-			a.t.Fatal(err)
+		if dir != "" {
+			if err := (&juiceFS{handler: a.srv.Handler()}).MkdirAll(dir, 0o755); err != nil {
+				a.t.Fatal(err)
+			}
 		}
 		for name, body := range files {
-			if !a.c.save("/"+dir+"/"+name, body) {
+			if !a.c.save("/"+path.Join(dir, name), body) {
 				a.t.Fatal(a.c.log)
 			}
 		}
@@ -118,7 +124,8 @@ func (a *offlineApp) nothingWaits(limit time.Duration) {
 }
 
 // teammate is one client's change of the files of a folder on the server. It returns
-// what the server must have afterwards for it: a file at a name, or, for "", anywhere.
+// what the server must have afterwards for it: a file at a name, or, for "" and "same
+// length", anywhere.
 type teammate struct {
 	name string
 	act  func(t *testing.T, dir string, open map[string]*os.File) (at string)
@@ -152,7 +159,33 @@ var teammates = func() []teammate {
 			return ""
 		}}
 	}
-	return []teammate{saves("x"), saves("y"), saves("x1"), writes("x"), writes("y"), writes("x1"),
+	keepsDate := teammate{"changes x and sets the date back", func(t *testing.T, _ string, open map[string]*os.File) string {
+		f := open["x"]
+		was, err := f.Stat()
+		if err != nil {
+			t.Error(err)
+			return "none"
+		}
+		time.Sleep(10 * time.Millisecond) // the clock of file times has steps
+		_, err = f.WriteAt(sameLength, 0)
+		if err := errors.Join(err, os.Chtimes(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), was.ModTime(), was.ModTime())); err != nil {
+			t.Error(err)
+		}
+		return "same length"
+	}}
+	twin := teammate{"replaces x by one of the same length and date", func(t *testing.T, dir string, open map[string]*os.File) string {
+		p := filepath.Join(dir, "x")
+		was, err := open["x"].Stat()
+		if err != nil {
+			t.Error(err)
+			return "none"
+		}
+		if err := errors.Join(os.WriteFile(p+".new", sameLength, 0o644), os.Chtimes(p+".new", was.ModTime(), was.ModTime()), os.Rename(p+".new", p)); err != nil {
+			t.Error(err)
+		}
+		return "x"
+	}}
+	return []teammate{keepsDate, twin, saves("x"), saves("y"), saves("x1"), writes("x"), writes("y"), writes("x1"),
 		{"renames x", func(_ *testing.T, dir string, _ map[string]*os.File) string {
 			_ = os.Rename(filepath.Join(dir, "x"), filepath.Join(dir, "z")) // it can be gone
 			return "none"
@@ -237,13 +270,15 @@ func TestTeammateBetweenEveryTwoCalls(t *testing.T) {
 						if isAside(name) {
 							t.Errorf("before call %s (%s): %s has a technical name", dir, m.last, name)
 						}
-						theirs := bytes.Equal(body, theirVersion)
-						found = found || theirs && (m.at == "" || path.Base(name) == m.at)
+						theirs := bytes.Equal(body, theirVersion) || bytes.Equal(body, sameLength)
+						found = found || theirs && (m.at == "" || m.at == "same length" || path.Base(name) == m.at)
 						mine, old = mine || bytes.Equal(body, moveSaves[0]), old || bytes.Equal(body, moveOld)
 					}
 					// The last look is directly before the delete. A teammate who has the file
 					// open and writes after it writes into the trash of the volume.
-					if m.at != "none" && !found && !(m.at == "" && m.last == "unlink") {
+					// And the rename itself gives the file a new change time, so a change just
+					// before it that keeps the length and the date is not seen.
+					if m.at != "none" && !found && !(m.at == "" && m.last == "unlink") && !(m.at == "same length" && m.last != "look") {
 						t.Errorf("before call %s (%s): the teammate's version is lost: %q", dir, m.last, names)
 					}
 					if tc.want["x"] != nil && bytes.Equal(tc.want["x"], moveSaves[0]) && !mine {
@@ -412,7 +447,9 @@ func (a *offlineApp) namesComeBack(dir string, want map[string][]byte) {
 	}
 	for _, e := range entries {
 		fi, err := e.Info()
-		if err != nil {
+		if os.IsNotExist(err) {
+			break // it has its name already
+		} else if err != nil {
 			a.t.Fatal(err)
 		}
 		if err := a.store.Insert(metadata.MakeEntry(path.Join(dir, e.Name()), false, fi.Size(), fi.ModTime(), statInode(fi))); err != nil {
@@ -449,12 +486,18 @@ func TestNameInBetweenWithoutARecord(t *testing.T) {
 		"of this Mac":                {"", false, false, map[string][]byte{"x": moveOld}},
 		"of this Mac, was to go":     {"", true, false, map[string][]byte{"x": moveOld}},
 		"of this Mac, name is taken": {"", false, true, map[string][]byte{"x": theirVersion, "x (conflict)": moveOld}},
+		"of this Mac, a long name":   {"", false, false, map[string][]byte{"(conflict)": moveOld}},
 		"of another Mac":             {"00112233445566ff", false, false, nil},
 		"of another Mac, to go":      {"00112233445566ff", true, false, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := startOfflineApp(t)
 			aside := path.Base(a.drainer.asideName("x", 77, tc.gone))
+			if tc.want["(conflict)"] != nil {
+				aside = path.Base(a.drainer.asideName(strings.Repeat("n", 255), 77, tc.gone))
+				b, _ := readInBetween(aside)
+				tc.want = map[string][]byte{b.was + " (conflict)": moveOld}
+			}
 			if tc.mac != "" {
 				instance, _ := a.drainer.instanceID()
 				aside = strings.Replace(aside, instance, tc.mac, 1)
@@ -511,7 +554,7 @@ func TestGiveUpInTheMiddle(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			giveUpAfter(t, 200*time.Millisecond, 400*time.Millisecond)
 			a := startOfflineApp(t)
-			a.allOnServer(files{"x": moveOld, "y": moveBackup}, ".")
+			a.allOnServer(files{"x": moveOld, "y": moveBackup}, "")
 			a.offline()
 			a.steps(tc.steps...)
 			var no atomic.Pointer[syscall.Errno]
@@ -681,9 +724,17 @@ func TestFileStaysForASaveThatWasSetAside(t *testing.T) {
 	if _, err := a.store.DB().Exec(`UPDATE spool_entries SET drain_state='failed', last_error='set aside' WHERE nfs_path='x' AND drain_state<>'done'`); err != nil {
 		t.Fatal(err)
 	}
+	moves, err := a.spool.Meta().WaitingMoves()
+	if err != nil || len(moves) != 1 {
+		t.Fatal(moves, err)
+	}
+	a.drainer.Stop(10 * time.Second) // it would try the save again
 	a.link(true)
-	a.drainer.settleWaitingMoves(a.drainer.nsRoute(), nil) // before the uploader tries the save again
-	if moves, err := a.spool.Meta().WaitingMoves(); err != nil || len(moves) != 0 {
+	pin.SetOffline(false)
+	if err := a.drainer.settleMove(a.drainer.nsRoute(), moves[0].File.Ino, nil, nil); err != nil {
+		t.Error(err)
+	}
+	if moves, err = a.spool.Meta().WaitingMoves(); err != nil || len(moves) != 0 {
 		t.Errorf("%d records, %v", len(moves), err)
 	}
 	if all := a.tree(); len(all) != 1 || !bytes.Equal(all["x"], moveOld) {
@@ -877,5 +928,443 @@ func TestDeleteOfAFileThatHadANameInBetween(t *testing.T) {
 				t.Errorf("%q after %q", call, from[:i])
 			}
 		}
+	}
+}
+
+// A name of another Mac, which did not come back for a day. It is made by this app only
+// when the number in it is the one of the file.
+func TestNameInBetweenOfAMacThatIsGone(t *testing.T) {
+	for _, fits := range []bool{true, false} {
+		t.Run(fmt.Sprint("the number fits: ", fits), func(t *testing.T) {
+			was := otherMacReturns
+			otherMacReturns = 0
+			t.Cleanup(func() { otherMacReturns = was }) // after the app has stopped
+			a := startOfflineApp(t)
+			p := filepath.Join(a.nas, "new")
+			if err := os.WriteFile(p, moveOld, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ino := statInode(fi)
+			if !fits {
+				ino++
+			}
+			instance, _ := a.drainer.instanceID()
+			aside := strings.Replace(path.Base(a.drainer.asideName("x", ino, true)), instance, "00112233445566ff", 1)
+			if err := os.Rename(p, filepath.Join(a.nas, aside)); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string][]byte{"x": moveOld}
+			if !fits {
+				want = map[string][]byte{aside: moveOld}
+			}
+			a.namesComeBack("", want)
+		})
+	}
+}
+
+// A file waits with its name in between, and its record knows. The search for lost names
+// leaves it alone.
+func TestSearchForLostNamesLeavesTheKnown(t *testing.T) {
+	a := startOfflineApp(t)
+	a.allOnServer(map[string][]byte{"x": moveOld, "y": moveBackup}, "")
+	a.offline()
+	a.steps(stepMove("x", "t"), stepMove("y", "x"), stepMove("t", "y"))
+	var no atomic.Pointer[syscall.Errno]
+	eio := syscall.EIO
+	no.Store(&eio)
+	refuses(t, &no, isAside)
+	a.online()
+	var aside string
+	untilTrue(t, "a file has a name in between", func() bool {
+		a.drainer.wakeNonBlocking()
+		for name := range a.tree() {
+			if isAside(name) {
+				aside = name
+			}
+		}
+		return aside != ""
+	})
+	if err := a.store.Insert(metadata.MakeEntry(aside, false, int64(len(moveOld)), time.Now(), 4711)); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		a.drainer.namesLooked.Store(0)
+		a.drainer.wakeNonBlocking()
+		time.Sleep(30 * time.Millisecond)
+	}
+	no.Store(nil)
+	if err := a.store.Delete(aside); err != nil { // as the news of its rename does
+		t.Fatal(err)
+	}
+	a.ends(map[string][]byte{"x": moveBackup, "y": moveOld})
+}
+
+// A teammate saves x just before the server renames it, and once more before that file
+// has its name again. Both are there afterwards.
+func TestTeammateSavesTwiceInBetween(t *testing.T) {
+	second := patternedPayload(5300, 22)
+	a := startOfflineApp(t)
+	a.allOnServer(map[string][]byte{"x": moveOld}, "d")
+	a.offline()
+	a.steps(stepMove("d/x", "d/y"), stepRemove("d/y"))
+	x := filepath.Join(a.nas, "d/x")
+	var mu sync.Mutex
+	renames := 0
+	onSettle(t, func(after bool, call, _ string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if call == "rename" && !after {
+			renames++
+			switch renames {
+			case 1:
+				swapFile(t, x, theirVersion)
+			case 2:
+				if err := os.WriteFile(x, second, 0o644); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		return nil
+	})
+	a.online()
+	a.treeIs(map[string][]byte{"d/": nil, "d/x": second, "d/x (conflict)": theirVersion})
+}
+
+// The link dies again just after the first rename of the settle, and the user goes on.
+// In the end the server has what this Mac showed.
+func TestLinkDiesDuringTheSettle(t *testing.T) {
+	type files = map[string][]byte
+	for name, tc := range map[string]struct {
+		more []moveStep
+		want files
+	}{
+		"nothing more":            {nil, files{"y": moveOld}},
+		"moved on":                {[]moveStep{stepMove("y", "z")}, files{"z": moveOld}},
+		"deleted":                 {[]moveStep{stepRemove("y")}, files{}},
+		"moved back":              {[]moveStep{stepMove("y", "x")}, files{"x": moveOld}},
+		"a new file at x":         {[]moveStep{stepSave("x", moveSaves[0])}, files{"x": moveSaves[0], "y": moveOld}},
+		"a new x, and y deleted":  {[]moveStep{stepSave("x", moveSaves[0]), stepRemove("y")}, files{"x": moveSaves[0]}},
+		"saved over y":            {[]moveStep{stepSave("y.tmp", moveSaves[0]), stepMove("y.tmp", "y")}, files{"y": moveSaves[0]}},
+		"TextEdit over y":         {textEditSaves("y", moveSaves[0], false), files{"y": moveSaves[0]}},
+		"Blender over y":          {blenderSaves("y", moveSaves[0]), files{"y": moveSaves[0], "y1": moveOld}},
+		"back, and another new y": {[]moveStep{stepSave("y1", moveSaves[1]), stepMove("y", "x"), stepMove("y1", "y")}, files{"x": moveOld, "y": moveSaves[1]}},
+	} {
+		for renames := range 3 { // of y, of x, and of x to its new name
+			t.Run(fmt.Sprintf("%s, after rename %d", name, renames+1), func(t *testing.T) {
+				a := startOfflineApp(t)
+				a.allOnServer(files{"x": moveOld, "y": moveBackup}, "")
+				a.offline()
+				a.steps(stepMove("x", "y"))
+				var mu sync.Mutex
+				n, cut := 0, make(chan struct{})
+				onSettle(t, func(after bool, call, _ string) error {
+					mu.Lock()
+					defer mu.Unlock()
+					if !after || call != "rename" {
+						return nil
+					}
+					if n++; n != renames+1 {
+						return nil
+					}
+					a.offline()
+					close(cut)
+					return syscall.EIO
+				})
+				a.online()
+				<-cut
+				untilTrue(t, "the names are free", func() bool { return len(a.held()) == 0 })
+				a.steps(tc.more...)
+				a.shows("offline", tc.want)
+				a.online()
+				a.treeIs(tc.want)
+				a.shows("at the end", tc.want)
+			})
+		}
+	}
+}
+
+// The answer to the rename that keeps a teammate's version is lost. The next round goes
+// on with it, and it does not get the name that the program had given it.
+func TestAnswerIsLostForATeammatesVersion(t *testing.T) {
+	a := startOfflineApp(t)
+	a.allOnServer(map[string][]byte{"x": moveOld}, "d")
+	a.known("d/x")
+	steps := textEditSaves("d/x", moveSaves[0], false)
+	if !steps[0].run(a) {
+		t.Fatal(a.c.log)
+	}
+	time.Sleep(20 * time.Millisecond) // the clock of file times has steps
+	overwrite(t, filepath.Join(a.nas, "d/x"), theirVersion, false)
+	if !steps[1].run(a) || !steps[2].run(a) {
+		t.Fatal(a.c.log)
+	}
+	a.offline()
+	a.steps(steps[3])
+	var once sync.Once
+	onSettle(t, func(after bool, call, _ string) (err error) {
+		if after && call == "rename" {
+			once.Do(func() { err = syscall.EIO })
+		}
+		return err
+	})
+	a.online()
+	a.treeIs(map[string][]byte{"d/": nil, "d/x": moveSaves[0], "d/x (conflict)": theirVersion})
+}
+
+// Which errors end a record, and when.
+func TestWhatEndsAWaitingMove(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.offline()
+	a.steps(stepMove("x", "y"))
+	moves, err := a.spool.Meta().WaitingMoves()
+	if err != nil || len(moves) != 1 {
+		t.Fatal(moves, err)
+	}
+	ino := moves[0].File.Ino
+	for _, tc := range []struct {
+		err             error
+		refused, lasted time.Duration
+		ends            bool
+	}{
+		{syscall.EROFS, moveGivesUpAfter, 0, true},
+		{syscall.EROFS, moveGivesUpAfter / 2, 0, false},
+		{errServerRefuses, moveGivesUpAfter, 0, true},
+		{syscall.EIO, 0, moveStuckAfter, true},
+		{syscall.EIO, 0, moveStuckAfter / 2, false},
+		{syscall.EBUSY, 0, moveStuckAfter, true},
+		{errFolderFirst, 0, moveStuckAfter, true},
+		{errSentBusy, 0, moveStuckAfter, false},     // a program or an upload has the name
+		{errServerSilent, 0, moveStuckAfter, false}, // the server is away
+	} {
+		a.spool.forgetMoveFails()
+		for range sentTries {
+			if a.drainer.moveFailed(ino, tc.err) {
+				t.Errorf("%v ends it at once", tc.err)
+			}
+		}
+		a.spool.moves.mu.Lock()
+		if f := a.spool.moves.fails[ino]; true {
+			if !f.refused.IsZero() {
+				f.refused = f.refused.Add(-tc.refused)
+			}
+			if !f.since.IsZero() {
+				f.since = f.since.Add(-tc.lasted)
+			}
+			a.spool.moves.fails[ino] = f
+		}
+		a.spool.moves.mu.Unlock()
+		if got := a.drainer.moveFailed(ino, tc.err); got != tc.ends {
+			t.Errorf("%v after %v and %v ends it: %v", tc.err, tc.refused, tc.lasted, got)
+		}
+	}
+	// The time without a link does not count.
+	if !a.drainer.moveFailed(ino, syscall.EIO) && a.spool.moveStuck(ino) {
+		t.Error("it counts already")
+	}
+	untilTrue(t, "the count starts again", func() bool {
+		a.drainer.wakeNonBlocking()
+		a.spool.moves.mu.RLock()
+		defer a.spool.moves.mu.RUnlock()
+		return len(a.spool.moves.fails) == 0
+	})
+}
+
+// The program took a teammate's version along to its own name for the old file. A
+// teammate has a new file at that name just before the first one gets its conflict name.
+func TestTeammateActsBeforeTheConflictName(t *testing.T) {
+	second := patternedPayload(5300, 22)
+	a := startOfflineApp(t)
+	a.allOnServer(map[string][]byte{"x": moveOld}, "d")
+	a.known("d/x")
+	steps := textEditSaves("d/x", moveSaves[0], false)
+	if !steps[0].run(a) {
+		t.Fatal(a.c.log)
+	}
+	time.Sleep(20 * time.Millisecond) // the clock of file times has steps
+	overwrite(t, filepath.Join(a.nas, "d/x"), theirVersion, false)
+	if !steps[1].run(a) || !steps[2].run(a) {
+		t.Fatal(a.c.log)
+	}
+	a.offline()
+	a.steps(steps[3])
+	var once sync.Once
+	onSettle(t, func(after bool, call, _ string) error {
+		if !after && call == "rename" {
+			once.Do(func() { swapFile(t, filepath.Join(a.nas, "d/x.sb-1a2b"), second) })
+		}
+		return nil
+	})
+	a.online()
+	a.treeIs(map[string][]byte{"d/": nil, "d/x": moveSaves[0], "d/x.sb-1a2b": second})
+}
+
+// A teammate writes into the file between the look and the rename, and a save has its
+// former name. The file stays there, and the save goes beside it.
+func TestTeammateWritesUnderASave(t *testing.T) {
+	a := startOfflineApp(t)
+	a.allOnServer(map[string][]byte{"x": moveOld}, "d")
+	a.offline()
+	a.steps(blenderSaves("d/x", moveSaves[0])...)
+	var once sync.Once
+	onSettle(t, func(after bool, call, name string) error {
+		if !after && call == "rename" {
+			once.Do(func() { overwrite(t, filepath.Join(a.nas, name), theirVersion, false) })
+		}
+		return nil
+	})
+	a.online()
+	a.treeIs(map[string][]byte{"d/": nil, "d/x": theirVersion, "d/x (conflict)": moveSaves[0]})
+}
+
+// cutAfterTheTake lets the link die when x has its name in between.
+func (a *offlineApp) cutAfterTheTake() {
+	a.t.Helper()
+	var once sync.Once
+	cut := make(chan struct{})
+	onSettle(a.t, func(after bool, call, _ string) (err error) {
+		if after && call == "rename" {
+			once.Do(func() { a.offline(); close(cut); err = syscall.EIO })
+		}
+		return err
+	})
+	a.online()
+	<-cut
+	untilTrue(a.t, "the names are free", func() bool { return len(a.held()) == 0 })
+}
+
+// The link dies when the file has its name in between. Then a new file has its former
+// name, and it is deleted. The new one takes the place of the old one in one step.
+func TestOldFileStaysAfterACut(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.offline()
+	a.steps(stepMove("x", "y"))
+	a.cutAfterTheTake()
+	a.steps(stepSave("x", moveSaves[0]), stepRemove("y"))
+	var unlinks atomic.Int32
+	onSettle(t, func(_ bool, call, _ string) error {
+		if call == "unlink" {
+			unlinks.Add(1)
+		}
+		return nil
+	})
+	a.online()
+	a.ends(map[string][]byte{"x": moveSaves[0]})
+	if unlinks.Load() != 0 {
+		t.Error("for a moment teammates had no x")
+	}
+}
+
+// The link dies when the file has its name in between, and then the list of this Mac
+// loses it. The start gives the file its name on the server back.
+func TestStopWithANameInBetween(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.offline()
+	a.steps(stepMove("x", "y"))
+	a.cutAfterTheTake()
+	if err := a.store.Delete("y"); err != nil {
+		t.Fatal(err)
+	}
+	a.restart()
+	a.online()
+	a.ends(map[string][]byte{"x": moveOld})
+}
+
+// macOS gave the old file a hidden name while the link was there, and a teammate changed
+// that file after it. Nobody finds it under that name, so it gets a conflict name.
+func TestHiddenNameNeverStays(t *testing.T) {
+	const hidden = "d/.nfs.2005111e.4617"
+	for name, change := range map[string]func(file string){
+		"changed":  func(file string) { overwrite(t, file, theirVersion, false) },
+		"replaced": func(file string) { swapFile(t, file, theirVersion) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := startOfflineApp(t)
+			a.allOnServer(map[string][]byte{"x": moveOld}, "d")
+			a.known("d/x")
+			for _, s := range []moveStep{stepSave("d/x.tmp", moveSaves[0]), stepMove("d/x", hidden), stepMove("d/x.tmp", "d/x")} {
+				if !s.run(a) {
+					t.Fatal(s.what, a.c.log)
+				}
+			}
+			a.offline()
+			a.steps(stepRemove(hidden))
+			a.link(true)
+			time.Sleep(20 * time.Millisecond) // the clock of file times has steps
+			change(filepath.Join(a.nas, hidden))
+			a.online()
+			a.treeIs(map[string][]byte{"d/": nil, "d/x": moveSaves[0], "d/x (conflict)": theirVersion})
+		})
+	}
+}
+
+// The disk of this Mac is slow for a moment while it is offline. A call that needs no
+// server takes that long, and is not told to try later.
+func TestSlowDiskOffline(t *testing.T) {
+	a := startOfflineApp(t)
+	a.offline()
+	for _, s := range []moveStep{stepSave("x", moveSaves[0]), stepSave("y", moveSaves[1])} {
+		a.steps(s)
+	}
+	for _, s := range []moveStep{stepRemove("x"), stepMove("y", "z")} {
+		busy, err := a.store.DB().Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := busy.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		time.AfterFunc(1500*time.Millisecond, func() {
+			_, err := busy.ExecContext(context.Background(), "ROLLBACK")
+			done <- errors.Join(err, busy.Close())
+		})
+		a.c.log = nil
+		begin := time.Now()
+		if !s.run(a) || strings.Contains(strings.Join(a.c.log, "\n"), fmt.Sprint(stJukebox)) {
+			t.Errorf("%s: %q", s.what, a.c.log)
+		}
+		if took := time.Since(begin); took < time.Second || took > offlineChangeTimeout {
+			t.Errorf("%s took %v", s.what, took)
+		}
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	a.shows("offline", map[string][]byte{"z": moveSaves[1]})
+}
+
+// A teammate's file that got the name in between has its own name again before the record
+// ends. The search for lost names is not needed for that.
+func TestTeammatesFileIsBackBeforeTheRecordEnds(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.offline()
+	a.steps(stepMove("x", "y"), stepRemove("y"))
+	moves, err := a.spool.Meta().WaitingMoves()
+	if err != nil || len(moves) != 1 {
+		t.Fatal(moves, err)
+	}
+	a.drainer.Stop(10 * time.Second)
+	a.link(true)
+	pin.SetOffline(false)
+	var once sync.Once
+	onSettle(t, func(after bool, call, _ string) error {
+		if !after && call == "rename" {
+			once.Do(func() { swapFile(t, filepath.Join(a.nas, "x"), theirVersion) })
+		}
+		return nil
+	})
+	if err := a.drainer.settleMove(a.drainer.nsRoute(), moves[0].File.Ino, nil, nil); err != nil {
+		t.Error(err)
+	}
+	if all := a.tree(); len(all) != 1 || !bytes.Equal(all["x"], theirVersion) {
+		t.Errorf("the server has %d files, and x with %d bytes", len(all), len(all["x"]))
 	}
 }

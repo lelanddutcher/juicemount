@@ -476,7 +476,19 @@ func (c *namespaceCoordinator) stop(timeout time.Duration) bool {
 // The result channel transfers ownership of a returned file only if the RPC
 // is still waiting. A late file is closed while the namespace is still owned.
 func runNamespaceOperation[T any](h *JuiceMountHandler, names []string, work func(*namespaceOperation) (T, error), abandon func(T) error) (T, error) {
-	return runNamespaceOperationUntil(h, names, time.Now().Add(mutationOpTimeout()), work, abandon)
+	return runNamespaceOperationUntil(h, names, time.Now().Add(nameChangeTimeout()), work, abandon)
+}
+
+// offlineChangeTimeout: without a link a change of a name is done on this Mac alone, and
+// only its disk can be slow. A client that is told to try later comes back after 4 to 5
+// seconds, so a shorter limit makes a call of one second a call of six.
+const offlineChangeTimeout = 4 * time.Second
+
+func nameChangeTimeout() time.Duration {
+	if pin.IsOffline() {
+		return max(offlineChangeTimeout, mutationOpTimeout())
+	}
+	return mutationOpTimeout()
 }
 
 func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, deadline time.Time, work func(*namespaceOperation) (T, error), abandon func(T) error) (T, error) {

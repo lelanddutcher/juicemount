@@ -96,7 +96,7 @@ func (d *Drainer) asideName(at string, ino uint64, gone bool) string {
 const namesLookedEvery = time.Minute
 
 // otherMacReturns is how long a name of another Mac waits for that Mac.
-const otherMacReturns = 24 * time.Hour
+var otherMacReturns = 24 * time.Hour
 
 // restoreNames gives the files whose record is lost their names again.
 func (d *Drainer) restoreNames(rt drainRoute) {
@@ -142,7 +142,7 @@ func (d *Drainer) restoreName(rt drainRoute, name string) error {
 		return errSentBusy
 	}
 	defer op.finish(nil)
-	if b.cut || d.spool.waitsForUpload(to) {
+	if b.cut {
 		to, err = d.renameBeside(rt, name, to, "teammate")
 	} else {
 		to, err = d.renameOrBeside(rt, name, to, "teammate")

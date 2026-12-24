@@ -13,6 +13,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"golang.org/x/sys/unix"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -41,6 +42,10 @@ import (
 // deleted. For each file these are one rename and one look more. The record says
 // before each step where the file can be, so a stop or a lost answer does no harm.
 //
+// One change is not seen: a teammate who, in the moment between the first look and the
+// rename, writes as many bytes into the file and also sets its date back. The rename
+// itself gives the file a new change time.
+//
 // A teammate who has the file open can still write into it after the last look. For a
 // moved file that changes nothing. A deleted one is in the trash of the volume for as
 // long as the volume keeps that, with these bytes: JuiceFS writes by number.
@@ -59,7 +64,7 @@ func (d *Drainer) settleWaitingMoves(rt drainRoute, sentWait map[string]bool) (w
 	spool.eachMove(func(m metadata.WaitingMove) bool { inos = append(inos, m.File.Ino); return true })
 	slices.Sort(inos)
 	for _, ino := range inos {
-		if ok, _ := rt.canDrain(); !ok || d.stopAsked() {
+		if ok, _ := rt.canDrain(); !ok || pin.IsOffline() || d.stopAsked() {
 			return true
 		}
 		err := d.settleMove(rt, ino, sentWait, nil)
@@ -346,6 +351,9 @@ func (d *Drainer) staysThere(rt drainRoute, m metadata.WaitingMove) (bool, error
 // name, because another one waits for that.
 func (d *Drainer) settleFile(rt drainRoute, ino uint64, leave bool) error {
 	for range 8 {
+		if pin.IsOffline() {
+			return errServerSilent // a call would hang, and the user's programs want the names
+		}
 		again, err := d.settleStep(rt, ino, leave)
 		if err != nil || !again {
 			return err
@@ -472,9 +480,6 @@ func (d *Drainer) renameFound(rt drainRoute, f *foundMove, to string) (same bool
 	err := settleRename(d, rt, from, to, wire.RenameFlagNoReplace)
 	m.EndedNs = time.Now().UnixNano()
 	if err != nil {
-		if errors.Is(err, os.ErrExist) { // what is there is not this file
-			m.Places = slices.DeleteFunc(m.Places, func(p string) bool { return p == to && p != from })
-		}
 		return false, errors.Join(err, d.spool.putMoves([]metadata.WaitingMove{*m}))
 	}
 	now, err := settleLook(d, rt, to)
@@ -536,24 +541,19 @@ func (d *Drainer) returnOther(rt drainRoute, m metadata.WaitingMove, aside strin
 }
 
 // goHome brings the file of f from its name in between back to its former one. When a
-// teammate has a file there now, it gets a conflict name, and gone is true.
-func (d *Drainer) goHome(rt drainRoute, f *foundMove) (at string, gone bool, _ error) {
+// teammate has a file there now, it gets a conflict name. A teammate has changed it.
+func (d *Drainer) goHome(rt drainRoute, f *foundMove) (at string, _ error) {
 	if !isAside(f.at) {
-		return f.at, false, nil
+		return f.at, nil
 	}
 	same, err := d.renameFound(rt, f, f.Home)
 	switch {
 	case errors.Is(err, os.ErrExist):
-		whose := "teammate"
-		if f.known {
-			whose = drainConflictHost()
-		}
-		at, err = d.renameBeside(rt, f.at, f.Home, whose)
-		return at, true, err
+		return d.renameBeside(rt, f.at, f.Home, "teammate")
 	case err == nil && !same:
 		err = errSentBusy
 	}
-	return f.at, false, err
+	return f.at, err
 }
 
 func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bool, _ error) {
@@ -572,11 +572,11 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 		}
 	}
 	if (save != nil || setAside) && isAside(f.at) {
-		if at, gone, err := d.goHome(rt, &f); err != nil || !gone {
+		// The save takes its place in one step, from its own name.
+		if _, err := d.renameFound(rt, &f, f.Home); !errors.Is(err, os.ErrExist) {
 			return err == nil, err
-		} else { // the save becomes a conflict copy of the teammate's file there
-			return false, d.keptOnServer(f, at)
 		}
+		save, setAside = nil, false // it is over the file that has the name now
 	}
 	switch {
 	case save != nil && f.known:
@@ -630,22 +630,17 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 			return true, nil
 		}
 	} else {
-		kept, _, err = d.goHome(rt, &f)
+		kept, err = d.goHome(rt, &f)
 	}
 	if err != nil {
 		return false, err
 	}
-	return false, d.keptOnServer(f, kept)
-}
-
-// keptOnServer ends the record of a deleted file that a teammate changed.
-func (d *Drainer) keptOnServer(f foundMove, at string) error {
-	jmlog.Warn("a file that was deleted offline has a teammate's newer version on the server; it stays", "path", at, "was", f.Shown)
+	jmlog.Warn("a file that was deleted offline has a teammate's newer version on the server; it stays", "path", kept, "was", f.Shown)
 	if err := d.endMove(f.WaitingMove, 0); err != nil {
-		return err
+		return false, err
 	}
-	d.showServer(f.WaitingMove, at)
-	return nil
+	d.showServer(f.WaitingMove, kept)
+	return false, nil
 }
 
 // keepMovedAlong is for a file that is not there. While the link was there, the program
@@ -660,7 +655,7 @@ func (d *Drainer) keepMovedAlong(rt drainRoute, m metadata.WaitingMove) (again, 
 	} else if err != nil {
 		return false, false, err
 	}
-	if isAside(at) || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Ctim.Nano() > m.MovedNs && !hiddenName(at) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Ctim.Nano() > m.MovedNs && !hiddenName(at) {
 		return false, false, nil
 	}
 	beside, same, err := d.keepTheirs(rt, foundMove{WaitingMove: m, at: at, st: st})
@@ -723,7 +718,7 @@ func (d *Drainer) settleRenamed(rt drainRoute, f foundMove, leave bool) (again b
 			// a teammate changed that one meanwhile. The save becomes a conflict copy
 			// beside it, as after a save by rename. The old version is gone, as it is
 			// after any save of a teammate.
-			at, _, err := d.goHome(rt, &f)
+			at, err := d.goHome(rt, &f)
 			if err != nil {
 				return false, err
 			}
