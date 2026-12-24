@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -927,15 +928,16 @@ func (rc *RedisClient) leaveUnsentSaves(entries []*Entry) []*Entry {
 }
 
 // unsentSaveLook is how often the files that were left alone are looked at. It
-// asks this Mac's own list of saves, not the server. A variable for tests.
-var unsentSaveLook = time.Second
+// asks this Mac's own list of saves, not the server.
+const unsentSaveLook = time.Second
 
 // unsentRows are the files that leaveUnsentSaves left alone.
 type unsentRows struct {
 	mu    sync.Mutex
 	paths map[string]struct{}
-	next  *time.Timer // the next look; nil when none is due
-	over  bool        // the client has stopped: no more looks
+	next  *time.Timer   // the next look; nil when none is due
+	every time.Duration // a test's unsentSaveLook; set before the client starts
+	over  bool          // the client has stopped: no more looks
 }
 
 // stop ends the looks. One that has begun is over when stop returns.
@@ -962,7 +964,7 @@ func (rc *RedisClient) readAfterSave(p string) {
 
 func (rc *RedisClient) armUnsentRowsLocked() {
 	if u := &rc.unsentRows; !u.over && u.next == nil && len(u.paths) > 0 {
-		u.next = time.AfterFunc(unsentSaveLook, rc.lookAtUnsentRows)
+		u.next = time.AfterFunc(cmp.Or(u.every, unsentSaveLook), rc.lookAtUnsentRows)
 	}
 }
 
