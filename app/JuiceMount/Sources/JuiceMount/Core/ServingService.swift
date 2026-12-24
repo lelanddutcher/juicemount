@@ -128,8 +128,14 @@ enum ServingService {
     /// When this app registered the agent; guarded by `lock`.
     nonisolated(unsafe) private static var registeredAt: TimeInterval?
 
-    private static func register() throws {
-        if otherAgent.status == .enabled { try? otherAgent.unregister() }
+    private static func register(handedOver: Bool = false) throws {
+        if otherAgent.status == .enabled {
+            guard ServingAgentDecision.mayUnregister(
+                probe: ServingServiceProbe(rawStatus: NFSServerServiceStatus()), handedOver: handedOver) else {
+                throw Failure.unavailable(ServingAgentDecision.occupiedMessage)
+            }
+            try? otherAgent.unregister()
+        }
         try agent.register()
         registeredAt = ProcessInfo.processInfo.systemUptime
     }
@@ -174,7 +180,8 @@ enum ServingService {
             guard let status = agentStatus() else {
                 throw Failure.unavailable(ServingAgentDecision.noAnswerMessage)
             }
-            switch ServingAgentDecision.step(for: status, attemptedRegister: attemptedRegister) {
+            switch ServingAgentDecision.step(for: status, attemptedRegister: attemptedRegister,
+                                             probe: ServingServiceProbe(rawStatus: NFSServerServiceStatus())) {
             case .ready:
                 break decide
             case .register:
@@ -210,12 +217,12 @@ enum ServingService {
                 curesUsed += 1
                 // Re-check right before the destructive step.
                 let latest = ServingServiceProbe(rawStatus: NFSServerServiceStatus())
-                guard latest == .unreachable else {
+                guard ServingAgentDecision.mayUnregister(probe: latest, handedOver: false) else {
                     probe = latest
                     continue
                 }
                 handOverContext?.show(ServingAgentDecision.registeringAgainStatus)
-                guard registerAgain() else {
+                guard registerAgain(handedOver: false) else {
                     throw Failure.unavailable(ServingAgentDecision.unreachableMessage)
                 }
                 probe = pollServiceStatus(seconds: ServingAgentDecision.startTime)
@@ -267,7 +274,11 @@ enum ServingService {
         var unclear = 0
         var filesUnknownSince: TimeInterval?
         var refusedSince: TimeInterval?
+        var macOSSaysInUse = false
+        var savesHold = false
         var lastReason = ""
+        let status = agentStatus()
+        let ownFileRegistered = status != .notRegistered && status != .notFound
         while true {
             let reply = NFSBridge.handOver(stopVolume: stopVolume)
             stopVolume = false
@@ -277,36 +288,50 @@ enum ServingService {
                 let reason = "\(reply.waitingFor ?? "") \(reply.reason ?? "")"
                 if reason != lastReason { NFSBridge.appLog("the previous version kept its volume: \(reason)") }
                 lastReason = reason
+                macOSSaysInUse = reply.macOSSaysInUse
             }
-            switch HandOverDecision.next(reply, earlierExits: earlierExits) {
+            switch HandOverDecision.next(reply, earlierExits: earlierExits, ownFileRegistered: ownFileRegistered) {
             case .waitForNewService:
                 return true
             case .registerAgain:
-                return registerAgain()
+                return registerAgain(handedOver: true)
+            case .registerWhenSilent:
+                // It ends right after its answer. When macOS has already started
+                // another service, that one is asked or used instead.
+                let deadline = ProcessInfo.processInfo.systemUptime + 2
+                while ServingServiceProbe(rawStatus: NFSServerServiceStatus()) != .unreachable {
+                    if ProcessInfo.processInfo.systemUptime > deadline { return true }
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+                return registerAgain(handedOver: false)
             case .checkVolume:
                 guard let context else { return false }
-                let spool = NFSBridge.spoolStatus(metricsAddr: context.metricsAddr)
-                let running = spool.map { Int($0.inProgress) }
-                let apps = openApps(on: context.mountPoint)
-                let now = ProcessInfo.processInfo.systemUptime
-                if HandOverDecision.endsPrevious(
-                    refusedFor: refusedSince.map { now - $0 },
-                    uploads: spool.map { Int($0.inProgress) + $0.pendingFiles + $0.pendingSymlinks }, openIn: apps,
-                    volumeMounted: MountTable.isMounted(context.mountPoint, within: 2)) {
-                    context.show(HandOverDecision.endingPrevious)
-                    NFSBridge.appLog("ending the previous version's service: it cannot release its volume, no file is open and no upload waits")
-                    return registerAgain()
+                func ends(_ look: HandOverLook) -> Bool {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    return HandOverDecision.endsPrevious(
+                        refusedFor: refusedSince.map { now - $0 }, savesWait: look.spool?.savesWait, openIn: look.apps,
+                        volumeMounted: look.mounted, macOSSaysInUse: macOSSaysInUse, lookTook: now - look.began)
                 }
+                var look = lookAtVolume(context)
+                if ends(look) {
+                    context.show(HandOverDecision.endingPrevious)
+                    // Once more, and then nothing in between.
+                    look = lookAtVolume(context)
+                    if ends(look) { return registerAgain(handedOver: true, look: look) }
+                }
+                let apps = look.apps
+                let now = ProcessInfo.processInfo.systemUptime
+                savesHold = refusedSince.map { now - $0 >= 60 } == true && look.spool?.savesWait == true
                 filesUnknownSince = apps == nil ? filesUnknownSince ?? now : nil
                 if let reason = HandOverDecision.holdsVolume(
-                    runningUploads: running, openIn: apps, unknownFor: now - (filesUnknownSince ?? now)) {
+                    runningUploads: look.spool.map { Int($0.inProgress) }, openIn: apps, unknownFor: now - (filesUnknownSince ?? now)) {
                     context.show(reason)
                     Thread.sleep(forTimeInterval: 3)
                 } else {
                     stopVolume = true
                 }
             case .wait(let reason):
-                context?.show(reason)
+                context?.show(savesHold && reply.refusedRelease ? HandOverDecision.savesHold : reason)
                 Thread.sleep(forTimeInterval: 3)
             case .refuse:
                 // One lost answer is not a decision; three are.
@@ -315,6 +340,25 @@ enum ServingService {
                 Thread.sleep(forTimeInterval: 1)
             }
         }
+    }
+
+    /// What must hold before the previous service is ended. The saves are read
+    /// last: an app that has no file open any more can still have left one.
+    private struct HandOverLook {
+        let began: TimeInterval
+        let apps: [String]?
+        let mounted: Bool?
+        let spool: NFSBridge.SpoolStatus?
+        let savesReadAt: TimeInterval
+    }
+
+    private static func lookAtVolume(_ context: HandOverContext) -> HandOverLook {
+        let began = ProcessInfo.processInfo.systemUptime
+        let apps = openApps(on: context.mountPoint)
+        let mounted = MountTable.isMounted(context.mountPoint, within: 2)
+        let savesReadAt = ProcessInfo.processInfo.systemUptime
+        let spool = NFSBridge.spoolStatus(metricsAddr: context.metricsAddr)
+        return HandOverLook(began: began, apps: apps, mounted: mounted, spool: spool, savesReadAt: savesReadAt)
     }
 
     /// The apps with a file or folder open on the volume; nil when unknown.
@@ -332,13 +376,25 @@ enum ServingService {
     }
 
     /// Unregister ends the idle previous service; register starts this build's.
-    /// macOS can refuse to register for a moment after an unregister.
-    private static func registerAgain() -> Bool {
+    /// macOS can refuse to register for a moment after an unregister. `look`: what
+    /// was seen of a service that is ended while it still has its volume.
+    private static func registerAgain(handedOver: Bool, look: HandOverLook? = nil) -> Bool {
+        let asked = ProcessInfo.processInfo.systemUptime
         do { try agent.unregister() } catch {
             log.warning("unregister failed (continuing to register): \(error.localizedDescription, privacy: .public)")
         }
+        // Before the log: it is this call that ends a service of the other file.
+        if handedOver, otherAgent.status == .enabled { try? otherAgent.unregister() }
+        if let look {
+            let done = ProcessInfo.processInfo.systemUptime
+            let silent = ServingServiceProbe(rawStatus: NFSServerServiceStatus()) == .unreachable
+            func ms(_ from: TimeInterval, _ to: TimeInterval) -> Int { Int((to - from) * 1000) }
+            NFSBridge.appLog("ended the previous version's service: it could not release its volume, no file was open and no save waited. "
+                + "macOS was asked \(ms(look.began, asked)) ms after the look at the open files began and \(ms(look.savesReadAt, asked)) ms after the question about the saves; "
+                + "it returned after \(ms(asked, done)) ms, and the service \(silent ? "no longer answers" : "still answers")")
+        }
         for _ in 0..<5 {
-            do { try register(); return true } catch {
+            do { try register(handedOver: handedOver); return true } catch {
                 log.warning("register failed: \(error.localizedDescription, privacy: .public)")
                 if agentStatus() == .enabled { return true }
                 Thread.sleep(forTimeInterval: 1)

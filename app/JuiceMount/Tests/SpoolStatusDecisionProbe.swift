@@ -61,6 +61,29 @@ struct SpoolStatusDecisionProbe {
             }
             print("PASS \(name)")
         }
-        print("RESULT declared=17 executed=17 failures=0")
+        // The end of the service: everything that is not on the server counts.
+        func with(_ field: String, _ n: Int) -> String {
+            let old = "\"\(field)\":0"
+            return complete.contains(old) ? complete.replacingOccurrences(of: old, with: "\"\(field)\":\(n)")
+                : complete.replacingOccurrences(of: "\"entries\":[]", with: "\"\(field)\":\(n),\"entries\":[]")
+        }
+        let waiting: [(String, String?, Int?, Bool?)] = [
+            ("nothing waits", complete, 200, false),
+            ("a declined file is final", with("declined_files", 1), 200, false),
+            ("no queue", disabled, 503, false),
+            ("no complete answer", missingEntries, 503, nil),
+            ("an answer with an error", complete, 500, nil),
+            ("unreachable", nil, nil, nil),
+        ] + ["pending_files", "pending_symlinks", "pending_folders", "in_progress", "stalled_files", "failed_files",
+             "replacement_conflicts", "replacement_waiting"].map { ($0, with($0, 1), 200, true) }
+        for (name, body, code, expected) in waiting {
+            var status = body.flatMap { try? JSONDecoder().decode(NFSBridge.SpoolStatus.self, from: Data($0.utf8)) }
+            status?.httpStatusCode = code
+            guard status?.savesWait == expected else {
+                fatalError("\(name): saves wait \(String(describing: status?.savesWait)), expected \(String(describing: expected))")
+            }
+            print("PASS saves wait: \(name)")
+        }
+        print("RESULT declared=31 executed=31 failures=0")
     }
 }

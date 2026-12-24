@@ -13,17 +13,45 @@ struct ServingAgentDecisionProbe {
         }
         // First launch of an installed build: macOS reports .notFound before
         // the agent was ever registered. It must register, not refuse.
-        expect(ServingAgentDecision.step(for: .notFound, attemptedRegister: false), .register, "never-registered agent (.notFound)")
-        expect(ServingAgentDecision.step(for: .notRegistered, attemptedRegister: false), .register, "unregistered agent")
-        expect(ServingAgentDecision.step(for: .enabled, attemptedRegister: false), .ready, "enabled agent")
-        if case .fail = ServingAgentDecision.step(for: .notFound, attemptedRegister: true) {} else {
+        expect(ServingAgentDecision.step(for: .notFound, attemptedRegister: false, probe: .unreachable), .register, "never-registered agent (.notFound)")
+        expect(ServingAgentDecision.step(for: .notRegistered, attemptedRegister: false, probe: .unreachable), .register, "unregistered agent")
+        expect(ServingAgentDecision.step(for: .enabled, attemptedRegister: false, probe: .unreachable), .ready, "enabled agent")
+        if case .fail = ServingAgentDecision.step(for: .notFound, attemptedRegister: true, probe: .unreachable) {} else {
             print("FAIL: .notFound after a registration attempt must fail, not loop"); failures += 1
         }
-        if case .fail = ServingAgentDecision.step(for: .notRegistered, attemptedRegister: true) {} else {
+        if case .fail = ServingAgentDecision.step(for: .notRegistered, attemptedRegister: true, probe: .unreachable) {} else {
             print("FAIL: .notRegistered after a registration attempt must fail, not loop"); failures += 1
         }
-        if case .fail = ServingAgentDecision.step(for: .requiresApproval, attemptedRegister: true) {} else {
+        if case .fail = ServingAgentDecision.step(for: .requiresApproval, attemptedRegister: true, probe: .unreachable) {} else {
             print("FAIL: requiresApproval must surface the Login Items instruction"); failures += 1
+        }
+
+        // An agent file is unregistered only when that ends no service that may
+        // hold a volume: macOS kills it. `own` is the state of this copy's file.
+        // When something answers, nothing is registered or unregistered here; the
+        // hand-over begins (or the service is this build's and is used).
+        let occupied = ServingServiceProbe.buildMismatchOrBusy
+        for (what, own, answers, want) in [
+            ("0.5.2 in ~/Applications, replaced in place", .notRegistered, occupied, .ready),
+            ("the same, macOS never saw the new file", .notFound, occupied, .ready),
+            ("0.5.2 in /Applications, replaced in place", .enabled, occupied, .ready),
+            ("a second copy of another build, the first serves", .notRegistered, occupied, .ready),
+            ("the app moved to /Applications, its service runs", .notRegistered, .ready, .ready),
+            ("the app moved and was updated, its service runs", .notFound, occupied, .ready),
+            ("nothing answers", .notRegistered, .unreachable, .register),
+            ("the app moved, its service is gone", .notFound, .unreachable, .register),
+        ] as [(String, SMAppService.Status, ServingServiceProbe, ServingAgentStep)] {
+            expect(ServingAgentDecision.step(for: own, attemptedRegister: false, probe: answers), want, what)
+            if answers != .unreachable {
+                expect(ServingAgentDecision.step(for: own, attemptedRegister: true, probe: answers), .ready, what + ", it came up meanwhile")
+            }
+            // Its end is allowed when nothing answers, or after the hand-over.
+            if ServingAgentDecision.mayUnregister(probe: answers, handedOver: false) != (answers == .unreachable) {
+                print("FAIL: \(what): an agent file is unregistered while something answers"); failures += 1
+            }
+            if !ServingAgentDecision.mayUnregister(probe: answers, handedOver: true) {
+                print("FAIL: \(what): the files must change places after the hand-over"); failures += 1
+            }
         }
 
         // Recovery. Only an enabled agent with an unreachable socket may be
