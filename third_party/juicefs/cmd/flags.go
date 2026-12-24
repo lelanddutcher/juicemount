@@ -325,6 +325,10 @@ func metaFlags() []cli.Flag {
 			Value: false,
 			Usage: "Use local counters for statfs instead of querying metadata service",
 		},
+		&cli.BoolFlag{
+			Name:  "one-owner",
+			Usage: "every file counts as owned by the user who runs this client (JuiceMount)",
+		},
 	})
 }
 

@@ -115,13 +115,14 @@ jobs:
           # -vet=off: upstream cmd/debug.go fails go vet's printf check.
           # Patch 0043: the login of an sftp or webdav sync from the environment.
           go test -count=1 -race -vet=off -run 'TestJMDoor|TestJMSyncLogin' ./cmd
+          # Patch 0049: the owner that the kernel is told.
           go test -count=1 -race -run TestNonDarwin ./pkg/fuse
       - name: Vendored juicefs Redis metadata tests
         working-directory: third_party/juicefs
         # Patch 0019 (batched WATCH), the birth/replace guards, patch 0022
         # (reserved folder inodes), 0023 (batched rename) and 0025
         # (JMCreateFiles), 0028 (open round trips), 0031 (open-file refresh),
-        # 0036 (read compaction gate) and etcd TLS with -race; then upstream's
+        # 0036 (read compaction gate), 0049 (one owner) and etcd TLS with -race; then upstream's
         # whole Redis metadata suite, which uses DB 10 (the smart-folder tests
         # below flush it before use).
         env:
@@ -132,7 +133,7 @@ jobs:
           # uses this Redis while the step runs.
           JM_WATCH_BATCH_CHAOS_REDIS_URL: redis://127.0.0.1:6379/4
         run: |
-          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestEtcdTLS' ./pkg/meta
+          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestEtcdTLS' ./pkg/meta
           go test -count=1 -race -run 'TestJMCreateFiles' ./pkg/vfs
           go test -count=1 -run 'TestRedisClient$' ./pkg/meta
       - name: Unit and integration-safe tests

@@ -353,3 +353,14 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **What changes.** The refresh message (patch 0031) marks the writer before it asks the server. When the writer had nothing to send then and did nothing since, and the server's file is shorter, the writer takes the server's length (`pkg/vfs/jm_writer_length.go`). `fileWriter` counts its writes and truncates for that. A write on its way still counts, and a longer file needs nothing.
 - **Gates.** `pkg/vfs/jm_writer_length_test.go`, run with `-race`; check 17 of the Mac run.
 - **Version.** The build suffix moved to `-jm31`. The app works with an older juicefs; the fault is then still there.
+
+## Patch 0049
+
+`patches/0049-one-owner.patch` adds the option `--one-owner`: every file and folder counts as owned by the user who runs the client.
+- **The fault.** JuiceFS and the kernel compare the user number of the caller with that of the file. The first account of a Mac has the number 501, the second 502, and a server program is user 0. So a Mac could not add to a folder that another Mac or the server had made (rights 755), and could not change its files (644). The app had taken the save already, and it waited on that Mac.
+- **Where the numbers decide.** `Access` in `pkg/meta/base.go` (only the engine without a mount: it asks JuiceFS), `mergeAttr` in the same file (mode, dates; on both engines), the sticky bit in `pkg/meta/redis.go`, and the kernel of a macFUSE mount (`default_permissions`).
+- **What changes with the option.** `jmOwns` (`pkg/meta/jm_one_owner.go`) says yes for every file, `Access` uses the owner's part of the mode, and the mount tells the kernel the number of the user who runs it as the owner (`replyAttr`). The kernel then checks as it does for the user's own files, with no more questions than before. A mount without `default_permissions` would ask for each access.
+- **What does not change.** The numbers in the volume: a changed file keeps its owner, a new one belongs to the user who made it, and nobody but root gives a file another owner. The owner's own rights still count, so a file with 0444 stays read-only. The trash and the immutable flag stay protected.
+- **Reading the real owner.** A program that looks through a mount with this option sees its own number everywhere. The app asks Redis where the real one matters (`nfs/deriv_clobber_guard.go`); the engine socket tells the real one.
+- **Gates.** `pkg/meta/jm_one_owner_test.go` (`TestJMOneOwner`, needs `JM_WATCH_BATCH_TEST_REDIS_URL`), `pkg/fuse/jm_one_owner_test.go`, and the case `users` of `test/two-macs`.
+- **Version.** The build suffix moved to `-jm35`. The app needs it: an older juicefs does not know the option.

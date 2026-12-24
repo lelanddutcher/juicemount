@@ -548,6 +548,9 @@ func desktopJuiceFSMountArgs(redisURL, mountPoint string, bufferSizeMB, prefetch
 		"--no-usage-report",
 		"--no-bgjob",
 		"--max-deletes", "0",
+		// Who has a key for the volume may change everything in it. The user's
+		// number on this Mac (501, 502, ...) says nothing about that.
+		"--one-owner",
 		"--buffer-size", strconv.Itoa(bufferSizeMB),
 		"--prefetch", strconv.Itoa(prefetch),
 	}, metaPassword
