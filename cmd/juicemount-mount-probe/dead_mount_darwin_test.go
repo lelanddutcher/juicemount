@@ -41,7 +41,19 @@ func within(d time.Duration, f func() error) error {
 	}
 }
 
+// Apple's KernelEventAgent usually takes a dead mount away within a second, also
+// while a file is open on it. On a Mac where it did not, the volume never came
+// back. So the first case suspends that program (sudo without a password: CI).
 func TestMacOSCallsAGivenUpMountDead(t *testing.T) {
+	t.Run("macOS leaves it in the list", func(t *testing.T) { giveUp(t, true) })
+	t.Run("macOS takes it away", func(t *testing.T) { giveUp(t, false) })
+}
+
+func signalKernelEventAgent(sig string) error {
+	return exec.Command("/usr/bin/sudo", "-n", "/usr/bin/killall", sig, "KernelEventAgent").Run()
+}
+
+func giveUp(t *testing.T, stays bool) {
 	probe := os.Getenv("JM_DEAD_MOUNT_PROBE")
 	if probe == "" {
 		t.Skip("set JM_DEAD_MOUNT_PROBE to the path of juicemount-mount-probe; it takes some minutes")
@@ -129,6 +141,21 @@ func TestMacOSCallsAGivenUpMountDead(t *testing.T) {
 		t.Fatal("an answer about a mount that does not exist")
 	}
 
+	if stays {
+		t.Cleanup(func() {
+			if err := signalKernelEventAgent("-CONT"); err != nil {
+				t.Error("KernelEventAgent is still suspended:", err)
+			}
+		})
+		if err := signalKernelEventAgent("-STOP"); err != nil {
+			t.Fatal("KernelEventAgent:", err)
+		}
+		f, err := os.Open(filepath.Join(dir, "before"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+	}
 	if err := server.Process.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
@@ -141,30 +168,34 @@ func TestMacOSCallsAGivenUpMountDead(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}()
-	dead, waited := false, false
-	for !dead && time.Since(stopped) < 5*time.Minute {
+	dead, waited, gone := false, false, false
+	for !dead && !gone && time.Since(stopped) < 4*time.Minute {
 		time.Sleep(200 * time.Millisecond)
 		s, err := ask(e.FSID)
 		if err != nil {
-			if _, there := row(dir); !there {
-				t.Fatalf("macOS took the mount away after %s before anybody saw it dead", time.Since(stopped))
+			if _, there := row(dir); there || stays {
+				t.Fatalf("no answer after %s, in the list: %v: %v", time.Since(stopped), there, err)
 			}
-			t.Fatal(err)
+			gone = true
+			break
 		}
 		dead, waited = s.Dead, waited || s.Waiting
 	}
-	if !dead {
+	if !dead && !gone {
 		t.Fatal("macOS never gave the volume up")
 	}
-	t.Logf("dead after %s; seen as not responding before: %v", time.Since(stopped).Round(time.Second), waited)
+	t.Logf("over after %s: dead %v, taken away %v; seen as not responding before: %v", time.Since(stopped).Round(time.Second), dead, gone, waited)
 	time.Sleep(15 * time.Second)
-	_, stays := row(dir)
-	t.Logf("15 s later the mount is in the list: %v", stays)
+	_, there = row(dir)
+	t.Logf("15 s later the mount is in the list: %v", there)
+	if stays && !there {
+		t.Fatal("the dead mount did not stay in the list")
+	}
 	if err := server.Process.Signal(syscall.SIGCONT); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(5 * time.Second)
-	if _, stays = row(dir); stays {
+	if _, there = row(dir); there {
 		if s, err := ask(e.FSID); err != nil || !s.Dead {
 			t.Fatalf("the server goes on, and the volume: %+v %v; dead must be for good", s, err)
 		}
