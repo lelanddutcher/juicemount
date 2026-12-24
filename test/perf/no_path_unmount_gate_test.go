@@ -84,9 +84,9 @@ type gateAllow struct {
 	pending string
 }
 
-const uninstallRmdirLines = `if sudo -n rmdir "\$dir" 2>/dev/null; then` +
-	`|elif \[ -t 0 \] && \[ "\$ASSUME_YES" -ne 1 \] && note "removing \$dir requires your admin password:" && sudo rmdir "\$dir"; then` +
-	`|warn "could not remove the empty folder \$dir — remove it manually: sudo rmdir \\"\$dir\\""`
+const uninstallRmdirLines = `if sudo -n /bin/rmdir "\$dir" 2>/dev/null; then` +
+	`|elif \[ -t 0 \] && \[ "\$ASSUME_YES" -ne 1 \] && note "removing \$dir requires your admin password:" && sudo /bin/rmdir "\$dir"; then` +
+	`|warn "could not remove the mount folder \$dir — remove it manually: sudo rm \\"\$dir/\$MOUNT_MARKER\\" && sudo /bin/rmdir \\"\$dir\\""`
 
 var gateAllowlist = []gateAllow{
 	{

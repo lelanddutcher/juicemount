@@ -42,6 +42,8 @@ type simMac struct {
 	mountRuns     bool // a mount command of a killed service still runs
 	tries         int  // recovery attempts of the present service
 	afterTry      func()
+	fileOpen      bool   // macOS refuses the unmount
+	duringStop    func() // runs while a stop asks macOS
 }
 
 type simOwner struct {
@@ -88,6 +90,12 @@ func (c *simController) Start(ctx context.Context) error {
 func (c *simController) Stop(ctx context.Context, _ time.Duration) error {
 	if c.record == nil {
 		return nil
+	}
+	if c.mac.duringStop != nil {
+		c.mac.duringStop()
+	}
+	if c.mac.fileOpen && len(c.mac.mounts) != 0 {
+		return errors.New("NFS detach refused: resource busy")
 	}
 	c.mac.unmount()
 	return c.creator.Retire(ctx, *c.record, func() error { return nil })
@@ -595,6 +603,33 @@ var lifecycleEvents = []lifecycleEvent{
 	}, true, false},
 	{"eject, power loss", func(m *simMac) { m.eject(); m.reboot(); m.serviceStart(); m.backAtLogin() }, true, false},
 	{"eject, Mount Now, crash", func(m *simMac) { m.eject(); m.start(); m.dropEngine(); m.serviceStart(); m.backAtLogin() }, true, false},
+	{"mount not written down yet", func(m *simMac) { m.pendingAdmission() }, true, false},
+	{"refused stop", func(m *simMac) { m.refused("shutdown-forced") }, true, false},
+	{"refused stop, crash", func(m *simMac) { m.refused("shutdown-forced"); m.crash() }, true, false},
+	{"refused stop twice, crash with the owner", func(m *simMac) {
+		m.refused("shutdown-forced")
+		m.refused("shutdown-forced")
+		m.killOwner()
+		m.crash()
+	}, true, false},
+	{"refused quit, crash", func(m *simMac) { m.refused("quit", 1); m.crash() }, true, false},
+	{"refused stop of the mount, power loss", func(m *simMac) { m.refused("stop-mount"); m.reboot(); m.serviceStart(); m.backAtLogin() }, true, false},
+	{"refused stop, macOS drops the volume, Mount Now", func(m *simMac) { m.refused("shutdown-forced"); m.unmount(); m.start(); m.backAtLogin() }, true, false},
+	{"refused stop, update", func(m *simMac) {
+		m.refused("shutdown-forced")
+		m.quit()
+		m.dropEngine()
+		version.Commit += "-next"
+		m.serviceStart()
+	}, true, false},
+	{"refused stop, stop", func(m *simMac) { m.refused("shutdown-forced"); m.stop() }, false, false},
+	{"refused quit, stop, quit", func(m *simMac) { m.refused("quit", 1); m.stop(); m.quit() }, false, false},
+	// The person asked for a stop, and the service died before macOS answered,
+	// or between the answer and the records. The volume stays stopped, and Start
+	// brings it back.
+	{"crash during a stop", func(m *simMac) { m.crashDuring("shutdown-forced") }, false, false},
+	{"crash during a stop of the mount", func(m *simMac) { m.crashDuring("stop-mount") }, false, false},
+	{"crash during a quit", func(m *simMac) { m.crashDuring("quit", 1) }, true, false},
 	{"user stop", func(m *simMac) { m.stop() }, false, false},
 	{"user stop, quit, restart, update", func(m *simMac) {
 		m.stop()
@@ -658,6 +693,52 @@ func (m *simMac) backAtLogin() {
 	m.t.Helper()
 	if !m.mounted() || volumeEjected.Load() {
 		m.t.Fatalf("the volume did not come back: ejected=%v (%s)", volumeEjected.Load(), recoveryStatus())
+	}
+}
+
+// refused: a file is open, so macOS refuses this stop. The volume goes on, and
+// nothing else has changed.
+func (m *simMac) refused(method string, ints ...int) {
+	m.t.Helper()
+	m.fileOpen = true
+	if r := m.call(method, ints...); r.Int != 0 || !m.mounted() {
+		m.t.Fatalf("%s with an open file: %+v mounted=%v", method, r, m.mounted())
+	}
+	m.fileOpen = false
+	if got := lastShutdownOutcome(); got.Reason != shutdownReasonVolumeKept || !strings.Contains(got.Detail, "busy") {
+		m.t.Fatalf("the reason of the refused %s: %+v", method, got)
+	}
+}
+
+func (m *simMac) crash() { m.dropEngine(); m.serviceStart(); m.backAtLogin() }
+
+// crashDuring kills the service at the moment when macOS is asked to unmount:
+// what is on the disk then is what the next service finds.
+func (m *simMac) crashDuring(method string, ints ...int) {
+	m.t.Helper()
+	scope, _, err := selectedOwnerControlScope()
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	disk := map[string][]byte{}
+	m.duringStop = func() {
+		for _, leaf := range []string{servingDesiredLeaf, servingStopLeaf} {
+			if disk[leaf], err = os.ReadFile(filepath.Join(scope.Root, leaf)); err != nil {
+				m.t.Fatal(err)
+			}
+		}
+	}
+	m.refused(method, ints...)
+	m.duringStop = nil
+	for leaf, data := range disk {
+		if err := writeServingLeaf(scope, leaf, data); err != nil {
+			m.t.Fatal(err)
+		}
+	}
+	m.dropEngine()
+	m.serviceStart()
+	if m.mounted() {
+		m.t.Fatalf("the volume came back after a %s that was under way", method)
 	}
 }
 
@@ -725,6 +806,7 @@ func TestLifecycleEveryEventAndAction(t *testing.T) {
 					t.Fatalf("two mounts of one volume: %+v", m.mounts)
 				}
 				m.stop()
+				m.olderVersionStarts()
 				if got := m.start(); !m.mounted() {
 					t.Fatalf("dead end: Start after Stop gave %s", got)
 				}

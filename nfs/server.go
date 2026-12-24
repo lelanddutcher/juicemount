@@ -164,6 +164,13 @@ func (s *Server) DisableRestart() {
 	s.mu.Unlock()
 }
 
+// EnableRestart undoes DisableRestart after a stop that was refused.
+func (s *Server) EnableRestart() {
+	s.mu.Lock()
+	s.startDisabled = false
+	s.mu.Unlock()
+}
+
 // DisableStart retires this server instance and closes its listener.
 func (s *Server) DisableStart() error {
 	s.DisableRestart()

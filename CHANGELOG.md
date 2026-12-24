@@ -305,6 +305,11 @@
   helper has not done it 40 seconds after the crash. It then forces it, which
   does not hang, and it locks nothing. A new service also takes the record over
   from such a process of an older version.
+- As a last safety net, macOS itself gives up a volume that got no answer at all
+  for 5 minutes, and JuiceMount mounts it again when it can. Before, a dead volume
+  could block Finder until the Mac restarted when the eject helper hung too. A
+  server that is away does not end the volume. `JM_NFS_DEADTIMEOUT` (60 to 3600
+  seconds, 0 for never) changes it.
 - A background service that ended while a program still wrote to the volume could
   hang in its end, with the volume, until the Mac restarted: every later unmount
   waited behind one ordinary try. The eject helper and the leftover process now
@@ -397,9 +402,23 @@
   service's status says that the Mac must restart. Before, it only went on waiting.
 - When the volume goes away, the log says how long ago the Mac woke up and
   whether macOS had announced the unmount.
-- **Going back to 0.5.2 or older:** click "Stop everything" first. Without that,
-  the older app refuses the folder; `docs/mount-folder.md` has the two commands
-  that help: `chmod 700 /Volumes/<name>` and
+- **A Stop that macOS refuses, because a file is open, changes nothing.** Before,
+  the volume stayed on, but after the next crash of the background service it did
+  not come back, and nothing mounted it again when macOS dropped it. The menu now
+  goes on as before. It says that the volume is still on and which program uses it.
+  Before, it said "Shutdown is incomplete" and offered Start.
+- **The eject helper's log is in the diagnostics.** The helper now writes to the
+  macOS system log which volume it unmounted, when, for which process and why, and
+  whether it was forced. Before, its lines went nowhere. "Export Diagnostics…" adds
+  the last three days; macOS gives them only to an account that is an administrator.
+- `scripts/uninstall.sh` leaves the mount folder as it was when it cannot remove it
+  without a password, so a second run finds it.
+- **Going back to 0.5.2 or older:** click "Stop everything", quit, replace the
+  app, restart the Mac, then open the older app. Before, 0.5.2 never started
+  again after that restart. Saves that wait for upload stay. Without "Stop
+  everything" the older app still refuses to start: open the newer app again and
+  click it there. It also refuses the folder then; `docs/mount-folder.md` has the
+  two commands that help: `chmod 700 /Volumes/<name>` and
   `rm /Volumes/<name>/.juicemount-mount-point`.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only

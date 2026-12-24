@@ -108,6 +108,19 @@ type RetireRequest struct {
 
 func (r RetireRequest) wantsForce() bool { return r.EjectNow || r.Liveness.provenGone() }
 
+// why is for the log.
+func (r RetireRequest) why() string {
+	switch {
+	case r.Liveness == LivenessDead:
+		return "its server has ended"
+	case r.Liveness == LivenessWedged:
+		return "its server does not answer"
+	case r.EjectNow:
+		return "somebody asked for it now, with files open"
+	}
+	return "only when no file on it is open"
+}
+
 // Outcome is the result (or current progress) of a retirement.
 type Outcome struct {
 	OpID     string
@@ -470,6 +483,11 @@ func (s *Service) join(j *job, req RetireRequest) bool {
 // the same job instead of the stale CANCELLED.
 func (s *Service) run(j *job) {
 	var out Outcome
+	began, asked := s.clock.Now(), "by the sweep after its service had gone"
+	if pid := j.caller.Process.PID; pid != 0 {
+		asked = fmt.Sprintf("by process %d", pid)
+	}
+	s.logf("unmount of %s begins: uid=%d op=%s, asked for %s, %s", j.receipt.what(), j.key.uid, j.key.op, asked, j.request().why())
 	for {
 		out = s.converge(j)
 		if s.afterConverge != nil {
@@ -486,6 +504,8 @@ func (s *Service) run(j *job) {
 		}
 		s.logf("unmountd: op=%s revived by a request that arrived as it was withdrawn", j.key.op)
 	}
+	s.logf("unmount of %s ended after %s: %s (%s), %d calls, forced=%v, uid=%d op=%s", j.receipt.what(),
+		s.clock.Now().Sub(began).Round(time.Second), out.State, out.Reason, out.Syscalls, out.Forced, j.key.uid, j.key.op)
 	j.update(func(o *Outcome) { *o = out })
 	if s.beforeRemove != nil {
 		s.beforeRemove(j.key.op)
@@ -608,6 +628,9 @@ func (s *Service) issueFor(j *job, flags int) (c *kcall, started, escalated bool
 		return nil, false, true
 	}
 	c, started = s.issue(j.receipt.FSID, flags)
+	if started && flags&FlagForce != 0 && !j.out.Forced {
+		s.logf("forcing the unmount of %s: %s, uid=%d op=%s", j.receipt.what(), j.req.why(), j.key.uid, j.key.op)
+	}
 	return c, started, false
 }
 

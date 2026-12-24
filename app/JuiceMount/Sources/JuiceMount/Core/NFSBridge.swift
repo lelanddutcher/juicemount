@@ -1357,8 +1357,8 @@ public enum NFSBridge {
     /// and the JuiceFS daemon alive so the subsequent Start avoids the
     /// admin password re-prompt for re-mount. Wired to the "Stop mount
     /// and finish sync" menu item.
-    @discardableResult public static func stopMount() -> Bool {
-        NFSServerStopMount() != 0
+    @discardableResult static func stopMount() -> ShutdownOutcome {
+        outcome(of: NFSServerStopMount())
     }
 
     public static var isRunning: Bool {

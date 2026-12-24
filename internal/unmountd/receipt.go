@@ -52,6 +52,15 @@ type Receipt struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// what names the mount for the log. The path of a cache mount holds the
+// installation's token, so it stays out.
+func (r Receipt) what() string {
+	if r.Type == TypeNFS {
+		return fmt.Sprintf("volume %q", r.MntOnName)
+	}
+	return "the cache mount"
+}
+
 // validate checks a receipt's internal consistency, including that the
 // kernel strings carry the token in the type-specific place:
 //

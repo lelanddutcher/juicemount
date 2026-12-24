@@ -12,6 +12,9 @@ enum ShutdownReason: Equatable {
     case networkVolumesPermissionDenied
     /// Refused before anything changed: the volume is still on.
     case uploadsPending
+    /// macOS refused to unmount, because something uses the volume. The volume
+    /// is on, and everything is as before the Stop.
+    case volumeKept
     /// An earlier session ended without cleaning up, and something of it is
     /// still open. Trying again rarely helps; a restart does.
     case earlierSessionAlive
@@ -26,6 +29,7 @@ enum ShutdownReason: Equatable {
         case "fuse_admission_pending": self = .fuseAdmissionPending
         case "network_volumes_permission_denied": self = .networkVolumesPermissionDenied
         case "uploads_pending": self = .uploadsPending
+        case "volume_kept": self = .volumeKept
         case "earlier_session_alive": self = .earlierSessionAlive
         default: self = .unknown(raw)
         }
@@ -95,6 +99,11 @@ struct ShutdownMessage: Equatable {
                 title: "Uploads are not finished",
                 body: "Saved files are still on their way to the server. The volume stays on. Wait for the uploads, or use Stop everything: the files stay queued on this Mac and upload after the next Start.",
                 offersPrivacySettings: false)
+        case .volumeKept:
+            return ShutdownMessage(
+                title: "The volume is still in use",
+                body: volumeKept(fileApps: [], folderApps: []),
+                offersPrivacySettings: false)
         case .earlierSessionAlive:
             return ShutdownMessage(
                 title: "An earlier JuiceMount session is still open",
@@ -108,6 +117,21 @@ struct ShutdownMessage: Equatable {
         }
     }
 
+    /// Why a Stop left the volume on, with the apps that use it (VolumeHolders).
+    static func volumeKept(fileApps: [String], folderApps: [String]) -> String {
+        let on = "The volume stays on and works as before"
+        func list(_ apps: [String]) -> String {
+            apps.count > 3 ? apps.prefix(3).joined(separator: ", ") + " and others" : apps.joined(separator: ", ")
+        }
+        if !fileApps.isEmpty {
+            return "\(on). Files on it are open in: \(list(fileApps)). Close them, then try again."
+        }
+        if !folderApps.isEmpty {
+            return "\(on). A folder on it is in use by: \(list(folderApps)). Leave that folder, then try again."
+        }
+        return "\(on), because macOS did not release it. Close the files that are open on it, then try again."
+    }
+
     /// Short single-line status for the menu (ServerController.lastError).
     static func statusLine(_ outcome: ShutdownOutcome) -> String {
         switch outcome.reason {
@@ -119,6 +143,8 @@ struct ShutdownMessage: Equatable {
             return "Shutdown is incomplete: the cache filesystem or Link is still in use. Retry Stop before starting again."
         case .uploadsPending:
             return "Uploads are not finished. The volume stays on."
+        case .volumeKept:
+            return volumeKept(fileApps: [], folderApps: [])
         case .earlierSessionAlive:
             return "An earlier JuiceMount session is still open. Wait a minute, then try again. If this repeats, restart the Mac."
         case .complete, .incomplete, .unknown:

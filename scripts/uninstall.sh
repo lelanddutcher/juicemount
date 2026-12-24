@@ -319,12 +319,14 @@ if [ "$STILL_MOUNTED" -eq 0 ]; then
         our_mount_folder "$dir" || continue
         info "Mount folder"
         chmod 700 "$dir" && rm -f "$dir/$MOUNT_MARKER"
-        if sudo -n rmdir "$dir" 2>/dev/null; then
+        if sudo -n /bin/rmdir "$dir" 2>/dev/null; then
             note "removed $dir"
-        elif [ -t 0 ] && [ "$ASSUME_YES" -ne 1 ] && note "removing $dir requires your admin password:" && sudo rmdir "$dir"; then
+        elif [ -t 0 ] && [ "$ASSUME_YES" -ne 1 ] && note "removing $dir requires your admin password:" && sudo /bin/rmdir "$dir"; then
             note "removed $dir"
         else
-            warn "could not remove the empty folder $dir — remove it manually: sudo rmdir \"$dir\""
+            # Still ours: a second run, or the next install, finds it as it was.
+            : > "$dir/$MOUNT_MARKER" && chmod 400 "$dir/$MOUNT_MARKER" && chmod 500 "$dir" || true
+            warn "could not remove the mount folder $dir — remove it manually: sudo rm \"$dir/$MOUNT_MARKER\" && sudo /bin/rmdir \"$dir\""
         fi
     done
 fi

@@ -2342,8 +2342,8 @@ struct MenuPopoverView: View {
 
     @ViewBuilder
     private var primaryActionButton: some View {
-        if let waiting = server.handOverStatus {
-            Text(waiting)
+        ForEach([server.handOverStatus, server.stopRefusal].compactMap { $0 }, id: \.self) { text in
+            Text(text)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

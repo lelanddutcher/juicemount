@@ -44,9 +44,15 @@ sudo rmdir /Volumes/<name>
 
 ## Going back to JuiceMount 0.5.2 or older
 
-Older versions refuse a folder with a file in it. Click **Stop everything** before you install the older version: that takes the
-hidden file out and opens the folder. If the older version is already installed, run these two commands while the volume is not
-mounted:
+1. Click **Stop everything**. That takes the hidden file out, opens the folder and closes the records of the volume, which the
+   older version reads.
+2. Quit JuiceMount and replace the app.
+3. Restart the Mac. The older version refuses the background service of the newer one while it runs.
+4. Open the older version. Files that wait for upload are still there.
+
+Older versions refuse a folder with a file in it, and the records of a volume that was not stopped. If the older version is already
+installed, install the newer one again and begin at step 1. When only the folder is refused, run these two commands while the
+volume is not mounted:
 
 ```sh
 chmod 700 /Volumes/<name>

@@ -328,11 +328,12 @@ func admitServingRecovery(expected servingDesiredRecord) (servingDesiredRecord, 
 }
 
 func stopServingDesired() (uint64, error) {
-	return stopServingDesiredAfter(func(uint64) {})
+	return stopServingDesiredAfter(func(servingDesiredRecord, uint64) {})
 }
 
-// before runs with the new revision just before the record is written.
-func stopServingDesiredAfter(before func(uint64)) (uint64, error) {
+// before runs just before the record is written. It gets the record as it was
+// (revision 0: there was none) and the new revision.
+func stopServingDesiredAfter(before func(servingDesiredRecord, uint64)) (uint64, error) {
 	if !servingProcessMode.Load() {
 		return 0, nil
 	}
@@ -345,12 +346,13 @@ func stopServingDesiredAfter(before func(uint64)) (uint64, error) {
 	if old.Revision == ^uint64(0) {
 		return 0, errors.New("desired revision exhausted")
 	}
+	was := old
 	old.Revision++
 	if old.NFSPhase == "" {
 		old.NFSPhase = "none"
 	}
 	old.Desired = "stopped"
-	before(old.Revision)
+	before(was, old.Revision)
 	if err := writeServingDesired(old); err != nil {
 		return 0, err
 	}
