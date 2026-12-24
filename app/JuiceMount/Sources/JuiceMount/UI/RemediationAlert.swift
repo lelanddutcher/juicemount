@@ -117,6 +117,10 @@ public enum RemediationCategory {
                        "service, so this copy can't use it. Your " +
                        "existing storage was left untouched."
             }
+            if rawError.contains(ServingAgentPlist.wrongPlacePrefix) {
+                return ServingAgentPlist.wrongPlacePrefix + " Its " +
+                       "background service would be gone with it."
+            }
             if lower.contains("macos is still checking") {
                 return "macOS checks a new app before its first start " +
                        "and has not finished."
@@ -177,6 +181,10 @@ public enum RemediationCategory {
                    "If any are red, fix the backend first " +
                    "(usually a network issue)."
         case .startFailed:
+            if rawError.contains(ServingAgentPlist.wrongPlacePrefix) {
+                return "Move JuiceMount to the Applications folder, open " +
+                       "it there, then click Start."
+            }
             if lower.contains("macos is still checking") {
                 return "Wait a minute, then click Start JuiceMount. If " +
                        "this repeats, restart the Mac."

@@ -273,6 +273,9 @@ struct UnmountHelperDecisionProbe {
         let helperSource = source("UnmountHelperService.swift")
         check(before("Self.beforeRegistration()", "try service.register()", in: helperSource), "the service is registered before the helper")
         check(source("../AppEntryPoint.swift").contains("beforeRegistration = ServingService.registerBeforeHelper"), "every launch sets the order")
+        check(before("otherAgent.unregister()", "try agent.register()", in: serving), "the registration of another place ends first")
+        check(before("throw Failure.unavailable(ServingAgentPlist.wrongPlaceMessage)", "try register()", in: body(of: "static func ensureServiceAvailable() throws {", in: serving)),
+              "a disk image registers nothing")
         let bridge = source("NFSBridge.swift")
         check(body(of: "public static func testLink(config: ServerConfig)", in: bridge).contains("ensureAvailable(forMount: false)"), "Link test is not gated")
         check(body(of: "private static func start(config: ServerConfig, automatic: Bool)", in: bridge).contains("ServingService.ensureAvailable()"), "Start is gated")

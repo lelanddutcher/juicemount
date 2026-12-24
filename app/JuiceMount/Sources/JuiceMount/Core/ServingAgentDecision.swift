@@ -29,6 +29,30 @@ enum ServingRecoveryStep: Equatable {
     case fail(String)
 }
 
+/// Which of the bundled LaunchAgent files this copy of the app registers. Both
+/// have the same label, so launchd never runs two services.
+enum ServingAgentPlist {
+    /// Names the program by its absolute path in /Applications. That also starts
+    /// where macOS stored the registration without its app.
+    static let standard = "com.juicemount.serving.plist"
+    /// Names it relative to the app, for a copy in another folder: the absolute
+    /// path would start another copy, or nothing.
+    static let inPlace = "com.juicemount.serving-in-place.plist"
+
+    static let home = "/Applications/JuiceMount.app"
+
+    /// nil: a service must not be registered from there, because the program is
+    /// gone soon. macOS runs a downloaded app from a temporary copy, and a disk
+    /// image is ejected.
+    static func choose(appPath: String, readOnlyVolume: Bool) -> String? {
+        if appPath == home { return standard }
+        return readOnlyVolume || appPath.contains("/AppTranslocation/") ? nil : inPlace
+    }
+
+    static let wrongPlacePrefix = "JuiceMount cannot start from a disk image or a temporary copy."
+    static let wrongPlaceMessage = wrongPlacePrefix + " Move JuiceMount to the Applications folder, open it there, then click Start. Nothing was changed."
+}
+
 enum ServingAgentDecision {
     static let occupiedMessage = "The background service belongs to another app build or is busy. Existing storage has been retained; Start was not sent. Quit any other JuiceMount copy, or toggle JuiceMount off and on in System Settings → General → Login Items & Extensions."
     /// RemediationAlert offers the Login Items page for a text that starts so.

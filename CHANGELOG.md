@@ -43,9 +43,12 @@
 - **The first start on a new Mac.** macOS could store the app's background
   service without its app and then refuse it, so a clean install did not start.
   The app now registers this service before the eject helper; the other order
-  caused it. If the service still does not start, the window says what helps
-  (switch JuiceMount off and on in Login Items, or restart the Mac) and opens
-  that page.
+  caused it. It also names the service by its full path in /Applications. That
+  heals a Mac on which 0.5.2 never started, too. A copy of the app in another
+  folder works as before. From a disk image the app now asks you to move it to
+  Applications first. If the service still does not start, the window says what
+  helps (switch JuiceMount off and on in Login Items, or restart the Mac) and
+  opens that page.
 - While macOS checks a new app, the menu says so. Before, the app waited without
   a word.
 - After an error, Start works at once, and the menu names the button that helps.

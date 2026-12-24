@@ -71,6 +71,29 @@ struct ServingAgentDecisionProbe {
             }
         }
 
+        // The place of the app decides which file is registered, or that none is.
+        typealias P = ServingAgentPlist
+        for (path, readOnly, want) in [
+            ("/Applications/JuiceMount.app", false, P.standard),
+            ("/Users/a/Applications/JuiceMount.app", false, P.inPlace), ("/Volumes/Disk/JuiceMount.app", false, P.inPlace),
+            ("/Applications/Tools/JuiceMount.app", false, P.inPlace), ("/Volumes/JuiceMount/JuiceMount.app", true, nil),
+            ("/private/var/folders/x/T/AppTranslocation/y/d/JuiceMount.app", false, nil),
+        ] as [(String, Bool, String?)] {
+            if P.choose(appPath: path, readOnlyVolume: readOnly) != want { print("FAIL: registration for \(path)"); failures += 1 }
+        }
+        if !P.wrongPlaceMessage.contains("Applications") { print("FAIL: the way out of a disk image is not named"); failures += 1 }
+        // The two files differ in the program only: same label, so one service.
+        func keys(_ name: String) -> NSMutableDictionary {
+            let data = FileManager.default.contents(atPath: "scripts/" + name) ?? Data()
+            return NSMutableDictionary(dictionary: (try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]) ?? [:])
+        }
+        let standard = keys(P.standard), inPlace = keys(P.inPlace)
+        let relative = "Contents/MacOS/juicemount-service"
+        if standard["Program"] as? String != "\(P.home)/\(relative)" || standard["BundleProgram"] != nil { print("FAIL: \(P.standard) needs the absolute program"); failures += 1 }
+        if inPlace["BundleProgram"] as? String != relative || inPlace["Program"] != nil { print("FAIL: \(P.inPlace) needs the relative program"); failures += 1 }
+        standard.removeObject(forKey: "Program"); inPlace.removeObject(forKey: "BundleProgram")
+        if standard["Label"] as? String != "com.juicemount.serving" || !standard.isEqual(to: inPlace as! [AnyHashable: Any]) { print("FAIL: the two files differ in more than the program"); failures += 1 }
+
         // A slow question: the limit holds, a second caller joins the first
         // question, and the next question is a new one.
         let gate = DispatchSemaphore(value: 0)
@@ -78,7 +101,8 @@ struct ServingAgentDecisionProbe {
         let slow = SlowAnswer { () -> Int in let n = asked.next(); gate.wait(); return n }
         let began = Date()
         if slow.value(within: 0.1) != nil || Date().timeIntervalSince(began) > 5 { print("FAIL: the time limit does not hold"); failures += 1 }
-        gate.signal()
+        // The answer comes after the second caller has joined.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { gate.signal() }
         if slow.value(within: 5) != 1 { print("FAIL: a second caller must get the open question's answer"); failures += 1 }
         gate.signal()
         if slow.value(within: 5) != 2 { print("FAIL: a later question must be asked anew"); failures += 1 }

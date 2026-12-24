@@ -10,7 +10,15 @@ import JuiceMountCore
 enum ServingService {
     private static let lock = NSLock()
     private static let log = Logger(subsystem: "com.juicemount.app", category: "ServingService")
-    private static let agent = SMAppService.agent(plistName: "com.juicemount.serving.plist")
+    private static let plist: String? = {
+        let app = Bundle.main.bundleURL
+        let readOnly = try? app.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly
+        return ServingAgentPlist.choose(appPath: app.standardizedFileURL.path, readOnlyVolume: readOnly ?? false)
+    }()
+    private static let agent = SMAppService.agent(plistName: plist ?? ServingAgentPlist.standard)
+    /// What this copy registered while it lay in another folder, or as an older version.
+    private static let otherAgent = SMAppService.agent(
+        plistName: plist == ServingAgentPlist.inPlace ? ServingAgentPlist.standard : ServingAgentPlist.inPlace)
 
     enum Failure: LocalizedError {
         case unavailable(String)
@@ -121,6 +129,7 @@ enum ServingService {
     nonisolated(unsafe) private static var registeredAt: TimeInterval?
 
     private static func register() throws {
+        if otherAgent.status == .enabled { try? otherAgent.unregister() }
         try agent.register()
         registeredAt = ProcessInfo.processInfo.systemUptime
     }
@@ -129,7 +138,7 @@ enum ServingService {
     /// `--prepare-eject-helper`. See ServingAgentDecision.registersBeforeHelper.
     /// A Start that holds the lock registers the agent itself. Blocking.
     static func registerBeforeHelper() {
-        guard AppIsolation.active == nil, NFSServerUsesServingService() != 0, lock.try() else { return }
+        guard AppIsolation.active == nil, plist != nil, NFSServerUsesServingService() != 0, lock.try() else { return }
         defer { lock.unlock() }
         guard ServingAgentDecision.registersBeforeHelper(
             agentStatus: agentStatus(), probe: ServingServiceProbe(rawStatus: NFSServerServiceStatus())) else { return }
@@ -157,6 +166,7 @@ enum ServingService {
         }
         // A service that answers needs nothing from macOS.
         if ServingServiceProbe(rawStatus: NFSServerServiceStatus()) == .ready { return }
+        guard plist != nil else { throw Failure.unavailable(ServingAgentPlist.wrongPlaceMessage) }
         defer { handOverContext?.show(nil) }
         var attemptedRegister = false
         var registerError: Error?
