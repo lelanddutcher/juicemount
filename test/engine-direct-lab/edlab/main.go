@@ -93,6 +93,8 @@ var cases = map[string]caseFunc{
 	"manysaves":   caseManySaves,
 	"saveinplace": caseSaveInPlace,
 	"killsave":    caseKillSave,
+	"inside":      caseInside,
+	"insidekill":  caseInsideKill,
 }
 
 func main() {

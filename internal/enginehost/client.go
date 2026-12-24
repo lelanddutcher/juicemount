@@ -50,8 +50,8 @@ func DefaultClassLimits() map[wire.Class]int {
 	return map[wire.Class]int{
 		wire.ClassCtl:   16,
 		wire.ClassRead:  32,
-		wire.ClassMeta:  8,
-		wire.ClassWrite: 8,
+		wire.ClassMeta:  24, // eight files that are changed in place look at their names
+		wire.ClassWrite: 16, // a change in place holds one until the server has it
 		wire.ClassBulk:  12,
 	}
 }

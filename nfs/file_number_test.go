@@ -40,7 +40,7 @@ func (c *macClient) numberIn(what string, r io.Reader, before bool) uint64 {
 }
 
 // numbers asks for the file of fh in each way that a program's calls do, and returns
-// the numbers in the answers. write is false where the engine cannot change a file.
+// the numbers in the answers. write is false while a save waits, which the test would change.
 func (c *macClient) numbers(fh []byte, write bool) map[string]uint64 {
 	c.t.Helper()
 	out := map[string]uint64{}
@@ -152,7 +152,7 @@ func TestOpenFileKeepsItsNumberOverSavesInPlace(t *testing.T) {
 			if row := a.store.LookupByPath("x.txt"); row.Inode == number {
 				t.Fatalf("%s: the row has number %d as before, so this proves nothing", when, row.Inode)
 			}
-			check(when+" is uploaded and the folder is read", a.cl == nil)
+			check(when+" is uploaded and the folder is read", true)
 		}
 	})
 }
@@ -172,7 +172,7 @@ func TestNewFileKeepsTheNumberOfItsHandle(t *testing.T) {
 		if now, _ := a.c.named("after", "new.txt"); now == number || !syntheticInode(number) {
 			t.Fatalf("number %d, before %d: this proves nothing", now, number)
 		}
-		for call, got := range a.c.numbers(open, a.cl == nil) {
+		for call, got := range a.c.numbers(open, true) {
 			if got != number {
 				t.Errorf("%s says number %d, the file was opened as %d", call, got, number)
 			}

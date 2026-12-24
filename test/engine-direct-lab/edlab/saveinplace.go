@@ -139,12 +139,8 @@ func caseSaveInPlace(l *lab, r *result) {
 	l.visible(fmt.Sprintf("%s/theirs-%02d.txt", l.dir, teammates-1), 40_000)
 	time.Sleep(3 * time.Second)
 
-	// The other ways to write first: nothing else uses the link then. The engine
-	// without a mount cannot change a file of the server.
+	// The other ways to write first: nothing else uses the link then.
 	for what, off := range map[string]int64{"line_added_s": 8 * mib, "change_in_the_middle_s": 4 * mib} {
-		if l.arm == "direct" {
-			break
-		}
 		var times []float64
 		n := 5
 		if whole {

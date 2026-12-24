@@ -27,10 +27,10 @@ import (
 // mutation is never replayed here; WriteEngine decides what a door that went
 // away may fall back to.
 //
-// File creation and write opens that are not spooled (the FDPool and writeFile
-// paths) are not routed: a handler on a mount-less engine (mountless) fails
-// them closed with EIO, as it does the offline replacement publish. The spool
-// takes the bytes, and the drainer publishes them over the engine.
+// A write into a file of the server goes through engine_inplace.go when there is no
+// mount (mountless). A new file is made in the spool only, and the drainer publishes
+// it over the engine: without a spool, creating one fails with EIO, as does the offline
+// replacement publish.
 
 // writeRoute is the (MetaEngine, WriteEngine) pair the mutations use now; both
 // nil keeps the FUSE path. A caller captures it once per operation and uses
