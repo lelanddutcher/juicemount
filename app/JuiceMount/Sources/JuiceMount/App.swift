@@ -622,7 +622,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let sp = await Task.detached { NFSBridge.spoolStatus(metricsAddr: metricsAddr) }.value
                     if let sp, sp.safetyState == .pending {
                         self.quitCheckInFlight = true
-                        self.presentQuitPendingAlert(sp, metricsAddr: metricsAddr)
+                        let failed = await Task.detached { NFSBridge.failedSaves(metricsAddr: metricsAddr) }.value
+                        self.presentQuitPendingAlert(sp, failed: failed, metricsAddr: metricsAddr)
                         return
                     }
                 }
