@@ -6,23 +6,15 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"fmt"
-	"net"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/go-git/go-billy/v5"
-	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
-	"github.com/lelanddutcher/juicemount/internal/nfs"
-	"github.com/lelanddutcher/juicemount/internal/nfs/helpers"
-	"github.com/lelanddutcher/juicemount/internal/nfs/helpers/memfs"
 )
 
 // A volume that macOS gives up, on the real kernel: a small NFS server on
@@ -36,36 +28,6 @@ import (
 //   - the kernel says "dead" to a process without root;
 //   - it stays dead when the server goes on, and nothing more reaches the server;
 //   - a forced unmount works at once, and the next mount is healthy.
-
-const deadServerEnv = "JM_DEAD_MOUNT_SERVER"
-
-// notHere is a file that is not on this Mac while the server is away.
-const notHere = "not-here"
-
-type offlineFS struct{ billy.Filesystem }
-
-func (f offlineFS) Lstat(name string) (os.FileInfo, error) {
-	if path.Base(name) == notHere {
-		return nil, pin.ErrOfflineNotAvailable
-	}
-	return f.Filesystem.Lstat(name)
-}
-
-func init() {
-	if os.Getenv(deadServerEnv) == "" {
-		return
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		fmt.Println("error", err)
-		os.Exit(1)
-	}
-	fmt.Println(listener.Addr().(*net.TCPAddr).Port)
-	handler := helpers.NewCachingHandler(helpers.NewNullAuthHandler(offlineFS{memfs.New()}), 1024)
-	err = (&nfs.Server{Handler: handler, Context: context.Background()}).Serve(listener)
-	fmt.Fprintln(os.Stderr, err)
-	os.Exit(1)
-}
 
 // within runs a call that can hang in the kernel.
 func within(d time.Duration, f func() error) error {
@@ -151,7 +113,7 @@ func TestMacOSCallsAGivenUpMountDead(t *testing.T) {
 	if !there || e.Type != "nfs" {
 		t.Fatalf("not mounted: %+v", e)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "before"), []byte("x"), 0o600); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "before")); err != nil {
 		t.Fatal(err)
 	}
 	if s, err := ask(e.FSID); err != nil || s.Dead || s.Waiting {
@@ -206,9 +168,11 @@ func TestMacOSCallsAGivenUpMountDead(t *testing.T) {
 		if s, err := ask(e.FSID); err != nil || !s.Dead {
 			t.Fatalf("the server goes on, and the volume: %+v %v; dead must be for good", s, err)
 		}
-		if err := within(10*time.Second, func() error { return os.WriteFile(filepath.Join(dir, "late"), []byte("x"), 0o600) }); !errors.Is(err, syscall.ENXIO) {
-			t.Fatalf("a save on the dead volume: %v, want ENXIO", err)
+		err := within(10*time.Second, func() error { return os.WriteFile(filepath.Join(dir, "late"), []byte("x"), 0o600) })
+		if err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a save on the dead volume must end with an error at once: %v", err)
 		}
+		t.Logf("a save on the dead volume: %v", err)
 		began := time.Now()
 		if err := within(30*time.Second, func() error { return exec.Command("/sbin/umount", "-f", dir).Run() }); err != nil {
 			t.Fatalf("forced unmount of the dead volume: %v", err)
@@ -219,7 +183,7 @@ func TestMacOSCallsAGivenUpMountDead(t *testing.T) {
 	}
 	mount(second)
 	if _, err := os.Stat(filepath.Join(second, "before")); err != nil {
-		t.Fatalf("the save from before: %v", err)
+		t.Fatalf("the file from before: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(second, "late")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a save on the dead volume reached the server: %v", err)

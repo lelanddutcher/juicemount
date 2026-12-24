@@ -144,10 +144,21 @@ func TestOnlyOurOwnDeadMountIsReplaced(t *testing.T) {
 			e.Path += "2"
 			m.mounts = append(m.mounts, e)
 		},
-		"gone":              func(m *deadMac) { m.unmount() },
-		"no longer ours":    func(m *deadMac) { globalMu.Lock(); globalNFSController = nil; globalMu.Unlock() },
+		"gone":           func(m *deadMac) { m.unmount() },
+		"no longer ours": func(m *deadMac) { globalMu.Lock(); globalNFSController = nil; globalMu.Unlock() },
+		"another attempt is under way": func(m *deadMac) {
+			mountNowInFlight.Store(true)
+			m.t.Cleanup(func() { mountNowInFlight.Store(false) })
+		},
 		"a Stop is running": func(m *deadMac) { globalMountFlights.retire(0) },
 		"another boot":      func(m *deadMac) { m.boot++ },
+		"a list of another boot": func(m *deadMac) {
+			boot := m.made[0].Record().BootID
+			m.boot++
+			askNFSState = func(_ context.Context, fsid [2]int32) (mounttable.NFSState, error) {
+				return mounttable.NFSState{BootID: boot, FSID: fsid, Dead: true}, nil
+			}
+		},
 		"the kernel does not answer": func(m *deadMac) {
 			askNFSState = func(context.Context, [2]int32) (mounttable.NFSState, error) {
 				return mounttable.NFSState{Dead: true}, errors.New("timeout")
