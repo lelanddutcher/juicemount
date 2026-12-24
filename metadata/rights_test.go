@@ -186,3 +186,39 @@ func TestRightsDoNotOvertakeThisMac(t *testing.T) {
 		}
 	}
 }
+
+// The full SCAN does not read the rights. A file whose size changed is written
+// anew then, and keeps those that are known.
+func TestScanKeepsTheRights(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	row := l.rc.store.LookupByPath("media/a.mov")
+	if row == nil {
+		t.Fatal("the lab has no media/a.mov")
+	}
+	l.rc.takeRights(sawRights(nil, row.snapshot(), []byte(attrWithRights(1, 0o444, 0))))
+	l.tree.put(10, "a.mov", feedChild{inode: 11, size: 4321, mtime: 1700000999}) // no event
+	if err := l.rc.syncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if e := l.rc.store.LookupByPath("media/a.mov"); e == nil || e.Size != 4321 || e.Mode != 0o444 {
+		t.Errorf("after the SCAN the file is %+v", e)
+	}
+}
+
+// A change of the rights during a cut of the feed is not lost: after it, a
+// client's question is asked again.
+func TestCutOfTheFeedForgetsTheQuestions(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	l.rc.rights.mu.Lock()
+	l.rc.rights.asked = map[uint64]struct{}{4242: {}} // answered long ago
+	l.rc.rights.mu.Unlock()
+	l.srv.cut()
+	l.wait("the question is forgotten", func() bool {
+		l.rc.rights.mu.Lock()
+		defer l.rc.rights.mu.Unlock()
+		_, done := l.rc.rights.asked[4242]
+		return !done
+	})
+}

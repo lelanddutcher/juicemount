@@ -41,6 +41,13 @@ func (h *namedHandler) FromHandle([]byte) (billy.Filesystem, []string, error) {
 	return h.fs, []string{h.name}, nil
 }
 
+type askedFS struct {
+	*mockFS
+	asked []string
+}
+
+func (f *askedFS) AccessAsked(name string) { f.asked = append(f.asked, name) }
+
 // A program that opens a read-only file for writing gets the error at once: the
 // client asks with ACCESS and needs EXTEND for that. MODIFY stays: macOS wants it
 // for the chmod that makes the file writable again.
@@ -63,7 +70,7 @@ func TestAccessOfReadOnlyThings(t *testing.T) {
 		{"folder", os.ModeDir | 0o555, all &^ extend},
 		{"link", os.ModeSymlink | 0o555, all},
 	} {
-		fs := &mockFS{lstatInfo: &mockFileInfo{name: c.name, mode: c.mode, dir: c.mode.IsDir()}}
+		fs := &askedFS{mockFS: &mockFS{lstatInfo: &mockFileInfo{name: c.name, mode: c.mode, dir: c.mode.IsDir()}}}
 		out := &bytes.Buffer{}
 		w := &response{conn: &conn{Server: &Server{}}, writer: out, req: &request{Body: xdrBody(t, struct {
 			Handle []byte
@@ -71,6 +78,9 @@ func TestAccessOfReadOnlyThings(t *testing.T) {
 		}{[]byte{1, 2, 3, 4}, all})}}
 		if err := onAccess(context.Background(), w, &namedHandler{mockHandler{fs: fs}, c.name}); err != nil {
 			t.Fatal(err)
+		}
+		if len(fs.asked) != 1 || fs.asked[0] != c.name {
+			t.Errorf("the filesystem heard of %q, want %s", fs.asked, c.name) // it learns the rights then
 		}
 		reply := out.Bytes()
 		if got := binary.BigEndian.Uint32(reply[len(reply)-4:]); got != c.want {

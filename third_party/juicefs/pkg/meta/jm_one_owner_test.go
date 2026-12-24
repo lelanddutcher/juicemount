@@ -3,6 +3,8 @@ package meta
 import (
 	"syscall"
 	"testing"
+
+	aclAPI "github.com/juicedata/juicefs/pkg/acl"
 )
 
 // kernelChecked is the context of a request through a kernel mount: the kernel
@@ -36,8 +38,10 @@ func TestJMOneOwner(t *testing.T) {
 			for _, one := range []bool{false, true} {
 				m.conf.OneOwner = one
 				t.Run(c.name, func(t *testing.T) {
-					if st := m.Remove(root, RootInode, "theirs", true, 1, nil); st != 0 && st != syscall.ENOENT {
-						t.Fatal(st)
+					for _, old := range []string{"theirs", "away"} {
+						if st := m.Remove(root, RootInode, old, true, 1, nil); st != 0 && st != syscall.ENOENT {
+							t.Fatal(st)
+						}
 					}
 					theirs := NewContext(1, owner, []uint32{20})
 					var dir, locked, file, readOnly, other Ino
@@ -55,6 +59,8 @@ func TestJMOneOwner(t *testing.T) {
 						ok("close", m.Close(theirs, *ino))
 					}
 					ok("mkdir", m.Mkdir(theirs, dir, "locked", 0755, 0, 0, &locked, &attr))
+					ok("mkdir", m.Mkdir(theirs, dir, "empty", 0755, 0, 0, &other, &attr))
+					ok("mkdir", m.Mkdir(theirs, dir, "away", 0755, 0, 0, &other, &attr))
 					ok("lock a file", m.SetAttr(root, readOnly, SetAttrMode, 0, &Attr{Mode: 0444}))
 					ok("lock a folder", m.SetAttr(root, locked, SetAttrMode, 0, &Attr{Mode: 0555}))
 					// Sticky, as a shared folder on many systems: only the owner deletes there.
@@ -87,6 +93,13 @@ func TestJMOneOwner(t *testing.T) {
 						{"rename", true, func() syscall.Errno { return m.Rename(c.ctx, dir, "moved", dir, "moved-2", 0, &ino, &Attr{}) }},
 						{"rename over", true, func() syscall.Errno { return m.Rename(c.ctx, dir, "moved-2", dir, "gone", 0, &ino, &Attr{}) }},
 						{"delete", true, func() syscall.Errno { return m.Unlink(c.ctx, dir, "gone") }},
+						{"touch", false, func() syscall.Errno { return m.SetAttr(c.ctx, readOnly, SetAttrMtimeNow|SetAttrAtimeNow, 0, &Attr{}) }},
+						{"group", true, func() syscall.Errno { return m.SetAttr(c.ctx, file, SetAttrGID, 0, &Attr{Gid: 20}) }},
+						{"move to another folder", true, func() syscall.Errno { return m.Rename(c.ctx, dir, "away", RootInode, "away", 0, &ino, &Attr{}) }},
+						{"access list", true, func() syscall.Errno {
+							return m.SetFacl(c.ctx, file, aclAPI.TypeAccess, &aclAPI.Rule{Owner: 6, Group: 0, Mask: 0xFFFF, Other: 4})
+						}},
+						{"delete a folder", true, func() syscall.Errno { return m.Rmdir(c.ctx, dir, "empty") }},
 						{"unlock a file", true, func() syscall.Errno { return m.SetAttr(c.ctx, readOnly, SetAttrMode, 0, &Attr{Mode: 0444 | 01000}) }},
 					} {
 						st := op.do()

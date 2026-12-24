@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -189,6 +190,23 @@ func TestProgramsStayOutOfTheHistory(t *testing.T) {
 	for _, name := range []string{".juicemount", ".juicemount/history-notes", "a/.juicemount/history"} {
 		if err := closedToPrograms(name); err != nil {
 			t.Errorf("%s is closed: %v", name, err)
+		}
+	}
+}
+
+// The rights that a teammate gave a file are here soon after a program asks what
+// it may do with the file: the next open for writing is refused.
+func TestAccessLearnsTheRights(t *testing.T) {
+	jfs, _, _, root, _ := startStaleVolume(t)
+	dest := filepath.Join(root, "clip.mov")
+	putListed(t, jfs, dest, "clip.mov", []byte("theirs"))
+	if err := os.Chmod(dest, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	jfs.AccessAsked("/clip.mov")
+	for end := time.Now().Add(5 * time.Second); jfs.handler.store.LookupByPath("clip.mov").Mode != 0o444; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("the file still has %v", jfs.handler.store.LookupByPath("clip.mov").Mode)
 		}
 	}
 }
