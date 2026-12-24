@@ -24,9 +24,8 @@ enum ServingServiceProbe: Int, Equatable {
 /// What ensureServiceAvailable does after a readiness poll times out.
 enum ServingRecoveryStep: Equatable {
     case ready
-    /// Unregister, wait `pause` seconds, register, then wait up to `wait`
-    /// seconds for an answer.
-    case registerAgain(pause: Double, wait: Double)
+    /// Unregister, register, then wait for an answer.
+    case registerAgain
     case fail(String)
 }
 
@@ -46,19 +45,29 @@ enum ServingAgentDecision {
         text.hasPrefix(loginItemsPrefix) || text.hasPrefix(approvalMessage)
     }
 
-    /// Seconds to wait for the service before the first cure.
-    static let firstWait = 5.0
+    /// Seconds a new registration gets. launchd can refuse the first start
+    /// (exit 78) and tries again 10 s later; then macOS checks the new program.
+    /// Registering again within that time ends the start that would have worked.
+    static let startTime = 25.0
 
-    /// What helps when macOS reports the agent as enabled, but nothing starts.
-    /// On a Mac that never had JuiceMount, macOS can store the agent without its
-    /// app; launchd then refuses it (exit 78) until it is registered again. The
-    /// second try gives macOS time between the two calls.
-    static let cures: [(pause: Double, wait: Double)] = [(0, 10), (2, 15)]
+    /// Seconds to wait for the service before the cure.
+    static func firstWait(sinceRegistration seconds: Double?) -> Double {
+        max(5, startTime - (seconds ?? startTime))
+    }
+
+    /// macOS stores JuiceMount's background items for the helper (all users) and
+    /// for the agent (this user). When the helper comes first on a new Mac, the
+    /// agent's record can miss its app, and launchd refuses it (exit 78) until a
+    /// restart. So the agent is registered first. Never while anything answers.
+    static func registersBeforeHelper(agentStatus: SMAppService.Status?, probe: ServingServiceProbe) -> Bool {
+        probe == .unreachable && (agentStatus == .notRegistered || agentStatus == .notFound)
+    }
 
     /// Decision after a readiness poll ended. Self-heal (unregister + register)
     /// is allowed only for an enabled-but-dead registration, also one that this
     /// call made itself, and NEVER while anything answers control.sock: that
-    /// could be a live mount. `curesUsed` counts within one Start.
+    /// could be a live mount. One time within one Start: more do not help, and
+    /// this one does not heal a first start on a new Mac (registersBeforeHelper).
     static func recovery(agentStatus: SMAppService.Status?, probe: ServingServiceProbe, curesUsed: Int) -> ServingRecoveryStep {
         switch probe {
         case .ready:
@@ -69,8 +78,8 @@ enum ServingAgentDecision {
             switch agentStatus {
             case .none: return .fail(noAnswerMessage)
             case .requiresApproval: return .fail(approvalMessage)
-            case .enabled where curesUsed < cures.count:
-                return .registerAgain(pause: cures[curesUsed].pause, wait: cures[curesUsed].wait)
+            case .enabled where curesUsed == 0:
+                return .registerAgain
             default: return .fail(unreachableMessage)
             }
         }

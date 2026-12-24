@@ -34,18 +34,26 @@ struct ServingAgentDecisionProbe {
         func isFail(_ step: ServingRecoveryStep) -> Bool { if case .fail = step { return true } else { return false } }
         typealias D = ServingAgentDecision
         expectRecovery(D.recovery(agentStatus: .enabled, probe: .ready, curesUsed: 0), .ready, "enabled + ready")
-        // Enabled, but nothing runs: register again, each time with more
-        // patience, and end with a text that names what helps.
-        // The first cure is quick. The second gives macOS time between the calls.
-        if D.cures.count != 2 || D.cures[0].pause != 0 || D.cures[1].pause <= 0 { print("FAIL: a clean Mac needs two cures, the second with a pause"); failures += 1 }
-        for (used, cure) in D.cures.enumerated() {
-            expectRecovery(D.recovery(agentStatus: .enabled, probe: .unreachable, curesUsed: used),
-                           .registerAgain(pause: cure.pause, wait: cure.wait), "enabled + unreachable, cure \(used)")
+        // Enabled, but nothing runs: register again once, then a text that names
+        // what helps.
+        expectRecovery(D.recovery(agentStatus: .enabled, probe: .unreachable, curesUsed: 0), .registerAgain, "enabled + unreachable")
+        expectRecovery(D.recovery(agentStatus: .enabled, probe: .unreachable, curesUsed: 1), .fail(D.unreachableMessage), "no cure left")
+        // A new registration keeps launchd's 10 s and the check of the program.
+        for (since, wait) in [(nil, 5.0), (0, 25), (10, 15), (22, 5), (600, 5)] as [(Double?, Double)] {
+            if D.firstWait(sinceRegistration: since) != wait { print("FAIL: first wait \(String(describing: since)) s after a registration"); failures += 1 }
         }
-        expectRecovery(D.recovery(agentStatus: .enabled, probe: .unreachable, curesUsed: D.cures.count),
-                       .fail(D.unreachableMessage), "no cure left")
+        // The agent goes before the helper, but only a new one, and never while
+        // anything answers.
+        for status in [nil, .notRegistered, .enabled, .requiresApproval, .notFound] as [SMAppService.Status?] {
+            for probe in [ServingServiceProbe.unreachable, .ready, .buildMismatchOrBusy] {
+                let want = probe == .unreachable && (status == .notRegistered || status == .notFound)
+                if D.registersBeforeHelper(agentStatus: status, probe: probe) != want {
+                    print("FAIL: before the helper: \(String(describing: status)) \(probe)"); failures += 1
+                }
+            }
+        }
         // A different build or busy service may own live storage: never unregister.
-        for used in 0...D.cures.count {
+        for used in 0...1 {
             expectRecovery(D.recovery(agentStatus: .enabled, probe: .buildMismatchOrBusy, curesUsed: used),
                            .fail(D.occupiedMessage), "enabled + build mismatch refuses (used=\(used))")
         }

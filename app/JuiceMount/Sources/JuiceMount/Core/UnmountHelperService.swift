@@ -731,7 +731,12 @@ final class SMAppServiceUnmountHelperDaemon: UnmountHelperDaemon {
     static let plistName = "com.juicemount.unmountd.plist"
     private let service = SMAppService.daemon(plistName: plistName)
     var approval: UnmountHelperApproval { UnmountHelperApproval(service.status) }
-    func register() throws { try service.register() }
+    /// Set at launch: registers the background service first, when it is not.
+    nonisolated(unsafe) static var beforeRegistration: () -> Void = {}
+    func register() throws {
+        Self.beforeRegistration()
+        try service.register()
+    }
 }
 
 final class UnmountHelperService {

@@ -40,9 +40,10 @@
   less, with a cache of at most 512 MiB.
 - **The first start on a new Mac.** macOS could store the app's background
   service without its app and then refuse it, so a clean install did not start.
-  The app now registers the service again when it does not answer, up to two
-  times. If that does not help, the window says what does (switch JuiceMount off
-  and on in Login Items, or restart the Mac) and opens that page.
+  The app now registers this service before the eject helper; the other order
+  caused it. If the service still does not start, the window says what helps
+  (switch JuiceMount off and on in Login Items, or restart the Mac) and opens
+  that page.
 - While macOS checks a new app, the menu says so. Before, the app waited without
   a word.
 - After an error, Start works at once, and the menu names the button that helps.
@@ -54,7 +55,6 @@
   volume works, so Search, Open in Finder and Sync Now work there too.
 - While the volume waits for its last connection to end after a crash, the menu
   says so and names the button that tries at once.
-- After a Cancel in the password window the menu says what is missing and offers
 - A volume that somebody ejected in Finder is "Ejected" in the menu, with Mount
   Now beside it.
 - **An update no longer waits for ever for the previous version.** That version's
@@ -62,6 +62,7 @@
   refuses it or somebody ejected the volume. The app now says so, and after a
   minute it ends that service, only when no app has a file open and no upload
   waits. The new version then clears up and brings the volume back.
+- After a Cancel in the password window the menu says what is missing and offers
   "Mount Now". Before, at `direct`, it stayed on "Starting up 5%".
 - Setup says "Not asked yet" for Local Network until the background service has
   reached the server. Before, it showed "Allowed" too early.
