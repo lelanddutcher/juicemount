@@ -57,6 +57,7 @@ restart() { # both clients from nothing, with the engines of TWO_ENGINES
   set -- ${TWO_ENGINES:-fuse fuse}
   for m in a b; do
     e="$1"; shift
+    link "$m" near # a run that was stopped can leave it cut
     # Nothing is removed while the volume is still mounted below /var/two.
     docker exec "$(box "$m")" sh -c 'umount -f -l /vol 2>/dev/null; pkill -TERM jm5; sleep 2; pkill -9 jm5; pkill -9 -f "^/lab/bin/juicefs"
       for i in 1 2 3; do grep -o " /var/two/[^ ]*" /proc/mounts | while read -r at; do umount -l "$at"; done; done
