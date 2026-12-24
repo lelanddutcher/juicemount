@@ -221,14 +221,19 @@ class Run:
         self.note("tree", folder=folder, hidden=trees[2].get("hidden"), **out)
         return out
 
-    def verdict(self, case, folder, saves, extra_ok=True, **numbers):
-        """Settle, then hold every save against what the server has."""
+    def verdict(self, case, folder, saves, extra_ok=True, count=None, at_the_name=(), **numbers):
+        """Settle, then hold every save against what the server has: also count files in all, and each of these saves under its own name."""
         self.note("saves", folder=folder, saves=saves)
         s = self.settle(folder)
         j = judge(saves, {"%s/%s" % (folder, k): v for k, v in s["files"].items()})
         refused = collections.Counter(x["err"] for x in saves if x.get("err"))
         ok = extra_ok and not j["lost"] and not j["old_version_shown"] and not j["damaged"] and s["settled_s"] is not None and not any(x.get("hang") for x in saves)
         show = {k: v for k, v in numbers.items()}
+        if count is not None:
+            show["files"], ok = len(s["files"]), ok and len(s["files"]) == count
+        if at_the_name:
+            show["replaced"] = sum((s["files"].get(os.path.relpath(c["path"], folder)) or [0])[0] == c["id"] for c in at_the_name)
+            ok = ok and show["replaced"] == len(at_the_name)
         show.update(saves=j["saves"], last=j["last_versions"], copies=j["copies_beside"], settled_s=s["settled_s"])
         for k in ("lost", "old_version_shown", "damaged", "twice"):
             if j[k]:
@@ -311,6 +316,45 @@ class Run:
             started = [(m, m.start(*lists[m.name], at=at)) for m in (self.a, self.b)]
             saves = self.edits([(m, wait(s, 300), lists[m.name]) for m, s in started], "")
             self.verdict("%s: %s and %s" % (label, left, right), folder, self.bases(files) + saves)
+
+    def case_again(self):
+        """After two saves at the same moment, one goes on: without a look at the file, then after one."""
+        for how in self.kept(("rename", "swap")):
+            for when in ("at once", "later"):
+                folder = self.folder("again-%s-%s" % (how, when.replace(" ", "-")))
+                files = self.base(folder, self.o.files)
+
+                def both(ops, macs, **k):
+                    started = [(m, m.start(*ops[m.name], **k)) for m in macs]
+                    return self.edits([(m, wait(s, 300), ops[m.name]) for m, s in started], how)
+
+                saves = self.bases(files)
+                first = {m.name: [{"op": "edit", "path": p, "id": self.sid(m.name), "how": how} for p in files] for m in (self.a, self.b)}
+                saves += both(first, (self.a, self.b), at=now() + 0.5)
+                mine = {(s["mac"], s["path"]): s["id"] for s in saves}
+                goes_on = {p: self.b for p in files}
+                if when == "later":  # the one whose version is beside the file
+                    held = self.quiet(folder, 2 * len(files))
+                    goes_on = {p: self.a if held.get(os.path.basename(p)) == mine[("b", p)] else self.b for p in files}
+                again = {m.name: [{"op": "save", "path": p, "id": self.sid(m.name), "parent": mine[(m.name, p)], "how": how} for p in files if goes_on[p] is m] for m in (self.a, self.b)}
+                saves += both(again, (self.a, self.b))
+                self.verdict("again, %s: not read, %s" % (when, how), folder, saves, count=2 * len(files))
+                if when == "later":  # now everybody has read everything
+                    last = {m.name: [{"op": "edit", "path": p, "id": self.sid(m.name), "how": how} for p in files if goes_on[p] is m] for m in (self.a, self.b)}
+                    saves += both(last, (self.a, self.b))
+                    self.verdict("again, after a look, %s" % how, folder, saves, count=2 * len(files), at_the_name=[c for ops in last.values() for c in ops])
+
+    def quiet(self, folder, count, limit=60):
+        """What the server has, {name: id}, when that has not changed for 3 s. The clients read nothing."""
+        end, last, since = now() + limit, None, now()
+        while now() < end:
+            files = {k: v and v[0] for k, v in self.server.run({"op": "tree", "path": folder})[0].get("files", {}).items()}
+            if files != last:
+                last, since = files, now()
+            if len(files) >= count and now() - since > 3:
+                break
+            time.sleep(0.3)
+        return last
 
     @staticmethod
     def bases(files):
@@ -546,7 +590,7 @@ def main():
     o = a.parse_args()
     unknown = [c for c in o.cases if not hasattr(Run, "case_" + c)]
     if unknown or not o.cases or not o.listen:
-        a.error("name the cases: see same users open folder offline far mix (and --listen, --token)")
+        a.error("name the cases: see same again users open folder offline far mix (and --listen, --token)")
     os.makedirs(o.out, exist_ok=True)
     with open(o.token) as f:
         token = f.read().strip()
