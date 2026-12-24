@@ -1155,6 +1155,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 
 // SetCacheReader attaches a direct SSD cache reader for bypassing FUSE on cached reads.
 func (h *JuiceMountHandler) SetCacheReader(cr *cache.Reader) {
+	cr.SetPinnedInodes(h.pinnedInodes)
 	h.cacheReader.Store(cr)
 }
 
@@ -1307,8 +1308,9 @@ func (h *JuiceMountHandler) onRemotePathInvalidated(inMountPath string, isDir bo
 // onContentInvalidated drops derived byte caches and, for a file, the pooled
 // READ descriptor. Metadata fires this BEFORE mutating the mirror, which
 // lets invalidateReadCaches resolve the previous inode for an overwrite,
-// delete, or rename destination. A directory replacement invalidates all slice
-// mappings conservatively because one event can cover an entire subtree.
+// delete, or rename destination. An event of a FOLDER drops no block list: a
+// list belongs to a file number, and only a write of that file changes it. Which
+// number is at a path now is the path proof's business (folder_event_test.go).
 //
 // PEER EDITS (bug B1, laptop run 2026-11-13). An update keeps the path's
 // identity, so the pooled descriptor is not "stale" in the rename sense, but
@@ -1334,9 +1336,6 @@ func (h *JuiceMountHandler) onContentInvalidated(inMountPath string, isDir bool)
 		pendingFUSEReadResults.forget(inMountPath, true)
 		if h.memBuf != nil {
 			h.memBuf.InvalidateTree(inMountPath)
-		}
-		if cr := h.cacheReader.Load(); cr != nil {
-			cr.InvalidateAll()
 		}
 		return
 	}
@@ -7923,20 +7922,9 @@ func (f *cachedFile) readVerifiedSSD(p []byte, off int64, trace *cachedReadTrace
 	// read can finish that existing proof; snapshot before cache I/O so
 	// a concurrent writer or replacement cannot supply new authority.
 	cacheProof := f.cachedSidecarSourceProof(off, len(p))
-	// A mapping already in RAM never observes this deadline. A first read
-	// needs one LRANGE; bound it so an unreachable Redis cannot park an NFS
-	// connection for the client's full soft-mount timeout. Far links get room
-	// for the verified direct→encrypted handoff; explicit offline mode only
-	// admits mappings we already have locally.
-	mappingTimeout := 500 * time.Millisecond
-	if netprofile.Default().HighLatency() {
-		mappingTimeout = 4 * time.Second
-	}
-	if pin.IsOffline() {
-		mappingTimeout = 200 * time.Millisecond
-	}
+	// A mapping already in RAM never observes the deadline.
 	f.startOverlappedOpen(off)
-	n, err = f.handler.readCacheBlockTraced(context.Background(), f.cacheReader, f.cacheIdentity, f.inode, off, p, mappingTimeout, trace)
+	n, err = f.handler.readCacheBlockTraced(context.Background(), f.cacheReader, f.cacheIdentity, f.inode, off, p, mappingTimeout(), trace)
 	if errors.Is(err, syscall.EAGAIN) && !f.changedUnderRead() {
 		return 0, err, true
 	}

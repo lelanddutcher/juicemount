@@ -536,6 +536,26 @@ func (s *Store) PinInodes() (map[string]uint64, error) {
 	return out, rows.Err()
 }
 
+// ReadyWithoutInode returns the authority of every ready path that has no
+// recorded inode: a pin that was made without juicefs's own pins.
+func (s *Store) ReadyWithoutInode() (authorities [][]byte, err error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.db.Query(`SELECT authority FROM pinned_files WHERE pin_inode = 0 AND status = ?`, int(StatusReady))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var authority []byte
+		if err := rows.Scan(&authority); err != nil {
+			return nil, err
+		}
+		authorities = append(authorities, authority)
+	}
+	return authorities, rows.Err()
+}
+
 // RequeueForRepair revokes any earlier worker before Pending becomes visible.
 // It keeps pin_inode (SetPinInode).
 func (s *Store) RequeueForRepair(e Entry) (bool, error) {
