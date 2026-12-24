@@ -62,6 +62,17 @@ func (a *offlineApp) begunUpload(name string, onServer func(file string)) {
 	untilTrue(a.t, "the upload of "+name+" has sent its bytes", sent.Load)
 }
 
+// known gives the row of name the server's number, as its events do soon after an
+// upload. Until then the row has this Mac's own number.
+func (a *offlineApp) known(name string) {
+	a.t.Helper()
+	row := *a.store.LookupByPath(name)
+	row.Inode, row.LocalOnly = a.srv.Handler().fileOf(row.Inode), false
+	if err := a.store.Insert(&row); err != nil || syntheticInode(row.Inode) {
+		a.t.Fatal(row.Inode, err)
+	}
+}
+
 func (a *offlineApp) saveByRename(name string, body []byte) {
 	a.t.Helper()
 	a.quick("save "+name, func() bool { return a.c.save("/"+name+".tmp", body) && a.c.rename("/"+name+".tmp", "/"+name) })
@@ -120,7 +131,7 @@ func TestSavesAroundABegunUpload(t *testing.T) {
 		"half sent, another name, and saved there": {false, inPlace, "x", true, func(a app) { a.move("x", "y"); a.saveByRename("y", sentNext) }, map[string][]byte{"y": sentNext}},
 		"half sent, another name, and a new file": {false, inPlace, "x", true, func(a app) { a.move("x", "y"); a.quick("save x", func() bool { return a.c.save("/x", sentNext) }) },
 			map[string][]byte{"x": sentNext, "y": sentFirst}},
-		"half sent, then over another file": {false, func(a app) { a.saveByRename("z", sentLast); inPlace(a) }, "x", true, func(a app) { a.move("x", "z") }, map[string][]byte{"z": sentFirst}},
+		"half sent, then over another file": {false, func(a app) { a.online(); a.onServer("/z", sentLast); a.offline(); inPlace(a) }, "x", true, func(a app) { a.move("x", "z") }, map[string][]byte{"z": sentFirst}},
 	} {
 		starts := map[string]func(*testing.T) *offlineApp{"": startOfflineApp}
 		if tc.direct {
@@ -130,6 +141,7 @@ func TestSavesAroundABegunUpload(t *testing.T) {
 			t.Run(name+engine, func(t *testing.T) {
 				a := startSentApp(t, start)
 				a.onServer("/x", sentOld)
+				a.known("x")
 				a.offline()
 				tc.before(a)
 				var cut func(string)
@@ -139,6 +151,10 @@ func TestSavesAroundABegunUpload(t *testing.T) {
 				a.begunUpload(tc.upload, cut)
 				tc.then(a)
 				if len(name)%2 == 0 { // the records outlive the app
+					stray := filepath.Join(a.dir, "spool", sentCopiesDir, "1-1") // of a stopped app
+					if err := errors.Join(os.MkdirAll(filepath.Dir(stray), 0o700), os.WriteFile(stray, sentOld, 0o600)); err != nil {
+						t.Fatal(err)
+					}
 					a.restart()
 				}
 				a.online()
@@ -168,6 +184,7 @@ func TestTeammateWritesIntoABegunUpload(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a := startSentApp(t, startOfflineApp)
 			a.onServer("/x", sentOld)
+			a.known("x")
 			a.offline()
 			a.quick("save", func() bool { return a.c.save("/"+tc.upload, sentFirst) })
 			a.begunUpload(tc.upload, func(file string) { overwrite(t, file, sentTheir, false) })
@@ -214,6 +231,198 @@ func TestNewNameOfABegunUploadIsTaken(t *testing.T) {
 	copies, _ := filepath.Glob(filepath.Join(a.nas, "y (conflict*"))
 	if len(names) != 2 || len(copies) != 1 || !bytes.Equal(read("y"), sentTheir) || !bytes.Equal(read(filepath.Base(copies[0])), sentFirst) {
 		t.Errorf("the server has %q", names)
+	}
+}
+
+// The link dies after the upload has recorded which file it writes into, and before
+// the first byte: the server has the version from before the save. It is known by its
+// times, also after it got the new name.
+func TestLinkDiesBeforeTheFirstByte(t *testing.T) {
+	for name, tc := range map[string]struct {
+		then func(a *offlineApp)
+		want map[string][]byte
+	}{
+		"saved by rename":             {func(a *offlineApp) { a.saveByRename("x", sentNext) }, map[string][]byte{"x": sentNext}},
+		"another name":                {func(a *offlineApp) { a.move("x", "y") }, map[string][]byte{"y": sentFirst}},
+		"another name, saved there":   {func(a *offlineApp) { a.move("x", "y"); a.saveByRename("y", sentNext) }, map[string][]byte{"y": sentNext}},
+		"another name, then replaced": {func(a *offlineApp) { a.saveByRename("z", sentNext); a.move("x", "z") }, map[string][]byte{"z": sentFirst}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var cut atomic.Bool
+			checked := drainCheckedHook
+			t.Cleanup(func() { drainCheckedHook = checked })
+			drainCheckedHook = func(dest string) {
+				a := offlineAppNow.Load()
+				if a == nil || filepath.Base(dest) != "x" || !cut.CompareAndSwap(false, true) {
+					return
+				}
+				var st unix.Stat_t
+				err := unix.Lstat(dest, &st)
+				row, rerr := a.spool.Meta().LookupByPath("x")
+				if err = errors.Join(err, rerr); err == nil {
+					err = a.spool.Meta().ClaimDrainBaseOver(row.ID, st.Ino, st.Mtim.Nano(), st.Ctim.Nano(), st.Size)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+				a.link(false)
+				pin.SetOffline(true)
+			}
+			a := startSentApp(t, startOfflineApp)
+			a.hang = 50 * time.Millisecond
+			a.onServer("/x", sentOld)
+			a.known("x")
+			a.offline()
+			a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+			a.online()
+			untilTrue(t, "the upload has stopped", func() bool {
+				row, err := a.spool.Meta().LookupByPath("x")
+				return cut.Load() && err == nil && row != nil && row.DrainState == metadata.DrainReady && len(a.held()) == 0
+			})
+			tc.then(a)
+			a.online()
+			a.ends(tc.want)
+			a.noneKept()
+		})
+	}
+}
+
+// While the file of a begun upload waits for its new name, no upload goes to either
+// name: a new file at the former one would meet it.
+func TestUploadsWaitForTheFormerName(t *testing.T) {
+	a := startSentApp(t, startOfflineApp)
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+	a.begunUpload("x", firstPart(t))
+	a.move("x", "y")
+	a.quick("save x", func() bool { return a.c.save("/x", sentNext) })
+	busy := a.srv.Handler().namespace.begin([]string{"y"}) // an application uses the name
+	a.online()
+	time.Sleep(300 * time.Millisecond)
+	if n := a.waiting(); n != 2 {
+		t.Errorf("%d saves wait, want both: %s", n, a.rows())
+	}
+	busy.finish(nil)
+	a.ends(map[string][]byte{"x": sentNext, "y": sentFirst})
+	a.noneKept()
+}
+
+// What a save by rename replaces when another save waits at the name.
+func TestBaseOverAWaitingSave(t *testing.T) {
+	jfs, _, _, _ := newSpoolWiredHandlerNoDrain(t)
+	e := metadata.MakeEntry("x", false, 50, time.Unix(900, 0), 7)
+	known := metadata.SpoolBase{Ino: 9, MtimeNs: 5, CtimeNs: 6, Len: 40}
+	for kind, want := range map[metadata.SpoolBaseKind]metadata.SpoolBaseKind{
+		metadata.SpoolBasePresent:        metadata.SpoolBasePresent,
+		metadata.SpoolBaseMoved:          metadata.SpoolBaseReplace, // this Mac renamed it on the server
+		metadata.SpoolBaseClaimed:        metadata.SpoolBaseReplace,
+		metadata.SpoolBaseReplace:        metadata.SpoolBaseReplace,
+		metadata.SpoolBaseAtomicConflict: metadata.SpoolBaseAtomicConflict, // not known then, not known now
+	} {
+		there := known
+		there.Kind = kind
+		wanted := known
+		wanted.Kind = want
+		if got := jfs.handler.knownBase(e, localSave{waits: true, base: there}); got != wanted {
+			t.Errorf("over a save with the base %v: %+v", kind, got)
+		}
+	}
+}
+
+// The upload that waited for the link still runs when it is back, and writes the rest
+// of its bytes. The upload of the next save waits for it, and takes the name then.
+func TestSaveWhileAnOlderUploadStillWrites(t *testing.T) {
+	a := startSentApp(t, startOfflineApp)
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+	sent, goOn := make(chan struct{}), make(chan struct{})
+	file, ask := filepath.Join(a.nas, "x"), a.drainer.onDrainAdmission
+	var asked atomic.Int32
+	a.drainer.onDrainAdmission = func(name string) *namespaceOperation {
+		if name == "x" && asked.Add(1) == 2 { // first for the open, then for the end
+			firstPart(t)(file)
+			close(sent)
+			<-goOn
+			if err := os.WriteFile(file, sentFirst, 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+		return ask(name)
+	}
+	a.online()
+	<-sent
+	a.offline()
+	a.saveByRename("x", sentNext)
+	a.online()
+	time.Sleep(300 * time.Millisecond)
+	if fi, err := os.Stat(file); err != nil || fi.Size() != 3000 {
+		t.Errorf("the next save did not wait: %v, %v", fi, err)
+	}
+	close(goOn)
+	a.ends(map[string][]byte{"x": sentNext})
+	a.noneKept()
+}
+
+// JuiceFS writes the rest of an earlier upload while the next save is on its way. The
+// save compares again; it is no conflict.
+func TestSentFileGrowsBeforeItIsReplaced(t *testing.T) {
+	var grown atomic.Bool
+	hook := drainPreReplaceHook
+	t.Cleanup(func() { drainPreReplaceHook = hook })
+	drainPreReplaceHook = func(dest string) {
+		if offlineAppNow.Load() != nil && grown.CompareAndSwap(false, true) {
+			overwrite(t, dest, sentFirst, false)
+		}
+	}
+	a := startSentApp(t, startOfflineApp)
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+	a.begunUpload("x", firstPart(t))
+	a.saveByRename("x", sentNext)
+	a.online()
+	a.ends(map[string][]byte{"x": sentNext})
+	if !grown.Load() {
+		t.Error("the file did not grow")
+	}
+	a.noneKept()
+}
+
+// An upload whose save is gone ends at its next checkpoint.
+func TestSupersededUploadStops(t *testing.T) {
+	t.Setenv("JM_DRAIN_SYNC_BYTES", "1") // the least there is
+	checked := drainCheckedHook
+	t.Cleanup(func() { drainCheckedHook = checked })
+	var gone atomic.Bool
+	drainCheckedHook = func(dest string) {
+		if a := offlineAppNow.Load(); a != nil && gone.CompareAndSwap(false, true) {
+			if _, err := a.store.DB().Exec(`DELETE FROM spool_entries WHERE drain_state='draining'`); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	a := startOfflineApp(t)
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save in place", func() bool { return a.c.save("/x", make([]byte, 2*drainSyncMinBytes)) })
+	a.online()
+	var size int64
+	untilTrue(t, "the upload has ended", func() bool {
+		fi, err := os.Stat(filepath.Join(a.nas, "x"))
+		if err != nil || fi.Size() < drainSyncMinBytes || !gone.Load() {
+			return false
+		}
+		size = fi.Size()
+		return !a.drainer.writers.another(0, statInode(fi))
+	})
+	if size != drainSyncMinBytes {
+		t.Errorf("the server's file has %d bytes, want the first %d", size, drainSyncMinBytes)
 	}
 }
 
@@ -286,6 +495,7 @@ func TestMoveOfASaveThatIsNotUploaded(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a := startOfflineApp(t)
 			a.onServer("/x", sentOld)
+			a.known("x")
 			if !a.c.save("/x.tmp", sentFirst) || !a.c.rename("/x.tmp", "/x") || !tc.run(t, a) {
 				t.Fatal(a.c.log)
 			}

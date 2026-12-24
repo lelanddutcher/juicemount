@@ -608,6 +608,13 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		// only for a decision that a later look checks.
 		st, lerr = d.askServer(dest, st)
 	}
+	if lerr == nil && d.writers.another(row.ID, uint64(st.Ino)) { //nolint:unconvert // int types differ on Darwin
+		if op != nil {
+			op.finish(nil)
+		}
+		d.waitForOtherWriter(row)
+		return nil, nil, nil, false
+	}
 	conflict := ""
 	exactBaseRefusal := false
 	var keep int64
@@ -731,8 +738,11 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		}
 		return nil, nil, changed, false
 	}
-	if err == nil && f != nil && op != nil {
-		op.mutated = true
+	if err == nil && f != nil {
+		d.writers.begin(row.ID, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
+		if op != nil {
+			op.mutated = true
+		}
 	}
 	if op != nil {
 		op.finish(nil)
@@ -1087,6 +1097,11 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		case lerr == nil && matches:
 			over = stage.replace.ino
 			err = rerr
+		case lerr == nil && d.sentFileGrew(rt, row, dest):
+			finish()
+			stage.discard()
+			d.failTransient(row, errDestinationChanging)
+			return false
 		case lerr == nil:
 			finish()
 			d.saveBeside(rt, row, stage, dest, "the file this save replaces changed while it uploaded")

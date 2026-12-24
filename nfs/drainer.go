@@ -113,6 +113,7 @@ type Drainer struct {
 	instance          string
 	instancePersisted bool
 	installedMu       sync.Mutex
+	writers           fileWriters
 	refusedEnds       refusedEnds // uploaded_file.go
 	installed         map[int64]installedIdentity
 
@@ -1677,6 +1678,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if main, ok := mainFileOf(row.NFSPath); ok {
 		ph.main = d.lookAtMainFile(rt, main)
 	}
+	defer d.writers.end(row.ID)
 	tgt, ok := d.openDrainTargetRoute(rt, row, dest, lease, spoolMtime)
 	if !ok {
 		return
@@ -1765,6 +1767,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if tgt.keep > 0 {
 		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
 	}
+	copyDst = supersededWriter{copyDst, func() (bool, error) { return d.drainStillClaimed(row) }}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
 	ph.mark_(&ph.copy)
@@ -1805,6 +1808,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		}()
 	}
 	ph.mark_(&ph.close_)
+	if errors.Is(copyErr, errSuperseded) {
+		tgt.abandon()
+		jmlog.Info("drain: stopped the upload of a save that a newer one replaced, or that has another name now", "path", row.NFSPath, "sent", n)
+		return
+	}
 	if copyErr != nil {
 		tgt.abandon() // never removes dest
 		d.failTransient(row, fmt.Errorf("copy to fuse: %w", copyErr))
