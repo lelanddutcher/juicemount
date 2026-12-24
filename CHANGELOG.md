@@ -20,6 +20,20 @@
   by replacing the file can still do so, as on any disk. macOS may use an older
   answer for up to a minute; a save made in that time becomes a copy beside the
   read-only file.
+- Update all Macs of a team at the same time. A Mac with an older version still
+  cannot change files and folders of another user number, and an updated Mac now
+  puts such files into its folders: a save by replacing gives the file the number
+  of the Mac that saved. The older Mac then gets "Permission denied" for its own
+  former file, or its new file in such a folder waits on that Mac for a day.
+  After the update it can change everything again, and what waited is sent.
+- A copy of a read-only folder (from a disc image, or with `cp -R`) arrives whole.
+  The folder was closed on the server at the end of the copy, before its files
+  were uploaded, and the server refused all of them. Teammates now see the
+  folder open until its last file is there; on the Mac that copies it is
+  read-only at once.
+- A new symbolic link no longer opens what it points to. The rights of the link
+  went to its target, so a read-only or private file, also one on the Mac's own
+  disk, became writable for everybody.
 - A save that the server refuses because of the rights goes to the list of failed
   saves within a minute, with the reason. It waited for a day before.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it

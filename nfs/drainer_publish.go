@@ -1531,17 +1531,6 @@ func statT(fi os.FileInfo, err error) (*syscall.Stat_t, bool) {
 	return st, ok
 }
 
-// chmodNoFollow changes a mode without following a final symlink. Linux
-// rejects AT_SYMLINK_NOFOLLOW for chmod; the caller has just Lstat'd a
-// regular file there, so fall back to a plain chmod on that platform only.
-func chmodNoFollow(path string, mode uint32) error {
-	err := unix.Fchmodat(unix.AT_FDCWD, path, mode, unix.AT_SYMLINK_NOFOLLOW)
-	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
-		return os.Chmod(path, os.FileMode(mode))
-	}
-	return err
-}
-
 // SweepDrainStages removes stages left by a crash. It deletes a file only when
 // all of these hold:
 //   - its name matches drainStageName exactly;

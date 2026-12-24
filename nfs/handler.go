@@ -122,7 +122,8 @@ type JuiceMountHandler struct {
 	inPlaceMutations       map[string]*inPlaceMutationLock
 	inPlaceDates           inPlaceDates // in_place_date.go
 	namespace              namespaceCoordinator
-	laterDates             laterDates // dates that wait for the volume (later_date.go)
+	volumeDev              atomic.Uint64 // see onVolume
+	laterDates             laterDates    // dates that wait for the volume (later_date.go)
 	completedMutations     completedMutations
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
@@ -633,37 +634,6 @@ func mkdirAllWithTimeout(src metrics.FUSESource, p string, perm os.FileMode, tim
 		return e, true
 	case <-timer.C:
 		metrics.Default().ObserveFUSECall(src, metrics.FUSEOpMkdirAll, metrics.FUSEGateNFSLstat,
-			depth, gateWait, time.Since(start), metrics.FUSEOutcomeTimeout)
-		return nil, false
-	}
-}
-
-// chmodWithTimeout is the bounded os.Chmod sibling. os.Chmod FOLLOWS symlinks,
-// so a framework's nested links drive it into the most contended JuiceFS
-// resolution — exactly the path that wedged. ok=false → FUSE wedged.
-func chmodWithTimeout(src metrics.FUSESource, p string, mode os.FileMode, timeout time.Duration) (err error, ok bool) {
-	start := time.Now()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	gateWait, depth, acquired := acquireFUSEGate(nfsLstatGate, timer)
-	if !acquired {
-		metrics.Default().ObserveFUSECall(src, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
-			0, gateWait, time.Since(start), metrics.FUSEOutcomeGateTimeout)
-		return nil, false
-	}
-	ch := make(chan error, 1)
-	go func() {
-		e := os.Chmod(p, mode)
-		ch <- e
-		<-nfsLstatGate
-	}()
-	select {
-	case e := <-ch:
-		metrics.Default().ObserveFUSECall(src, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
-			depth, gateWait, time.Since(start), metrics.FUSEOutcomeOK)
-		return e, true
-	case <-timer.C:
-		metrics.Default().ObserveFUSECall(src, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
 			depth, gateWait, time.Since(start), metrics.FUSEOutcomeTimeout)
 		return nil, false
 	}
@@ -5139,7 +5109,7 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 		if err := jfs.handler.cacheBackendError(); err != nil {
 			return nil, err
 		}
-		fd, err := jfs.handler.fdPool.GetWrite(fullPath, flag, perm)
+		fd, err := jfs.handler.fdPool.GetWrite(fullPath, flag|syscall.O_NOFOLLOW, perm) // never through a link that took the name
 		if err != nil {
 			return nil, err
 		}
@@ -6507,11 +6477,13 @@ func (deletedHandleChange) Chtimes(string, time.Time, time.Time) error { return 
 // Two-part apply, both bounded (this is the write/SETATTR path, NOT the hot
 // read path — no per-read FUSE here):
 //
-//  1. os.Chmod on the FUSE file. Succeeds for a file already on
+//  1. A chmod on the FUSE file. Succeeds for a file already on
 //     FUSE (in-place modify). For a spool-pending file (written+closed, not yet
 //     drained to FUSE) the path doesn't exist yet, so this ENOENTs — tolerated,
 //     not fatal, as is a file that this user may not change: the cached/persisted Mode below is the authority NFS GETATTR
-//     serves, and that's what the client reads back.
+//     serves, and that's what the client reads back. It never follows a symbolic
+//     link (fsChmod): SYMLINK carries rights of its own, and through the link they
+//     would reach a read-only file, or one on this Mac's own disk.
 //  2. Persist the perm bits to the metadata store (cache + SQLite) via
 //     UpdateMode. Type bits are preserved there, so a stray mode on a directory
 //     can never flip it to a regular file. This is the durable fix — it
@@ -6546,7 +6518,9 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 		// never got it when this call failed.
 		result := chmodResult{observed: true}
 		me, we := h.writeRoute() // once: the engine needs no mount path
-		backendEligible := !pin.IsOffline() && (h.fusePath != "" || we != nil)
+		row := h.store.LookupByPath(rel)
+		link := row != nil && row.Mode&os.ModeSymlink != 0 // its rights mean nothing on the volume
+		backendEligible := !link && !pin.IsOffline() && (h.fusePath != "" || we != nil)
 		if backendEligible {
 			spool := h.spool.Load()
 			result.spoolChecked = spool != nil
@@ -6557,8 +6531,14 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 				_, result.spoolPending = spool.pendingDir(rel)
 			}
 		}
+		// A folder that this closes stays open on the volume while uploads
+		// into it wait (folder_rights.go).
+		rights, err := h.planFolderRights(row, mode, backendEligible)
+		if err != nil {
+			return result, errFUSETimeout
+		}
+		defer func() { rights.settle(backendEligible && !result.spoolPending && !result.backendApplied) }()
 		if backendEligible && !result.spoolPending {
-			fusePath := path.Join(h.fusePath, rel)
 			// The ctime-only change this makes is not another client's
 			// commit (metadata/mtime_span.go, review M1 of #99).
 			h.store.NoteOwnAttrChange(rel)
@@ -6578,12 +6558,7 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 				}
 			}
 			result.backendAttempted = true
-			var chmodErr error
-			if we != nil {
-				chmodErr = h.engineChmod(me, we, rel, mode)
-			} else {
-				chmodErr = os.Chmod(fusePath, mode.Perm())
-			}
+			chmodErr := h.fsChmod(me, we, rel, rights.server)
 			result.backendApplied = chmodErr == nil
 			if chmodErr == nil {
 				result.errnoKnown = true
@@ -6603,7 +6578,7 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			}
 			switch err := chmodErr; {
 			case err == nil, os.IsNotExist(err):
-			case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EROFS), errors.Is(err, syscall.ENOTSUP):
+			case errors.Is(err, os.ErrPermission), errors.Is(err, syscall.EROFS), errors.Is(err, syscall.ENOTSUP), errors.Is(err, errIsLink):
 				jmlog.Debug("Chmod: FUSE chmod failed (metadata mode remains authority)", "path", rel, "err", err)
 			case isInfraUnavailable(err):
 				return result, errFUSETimeout
@@ -6611,7 +6586,7 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 				return result, err // not done
 			}
 		}
-		err := h.store.UpdateMode(rel, mode)
+		err = h.store.UpdateMode(rel, mode)
 		var pending *metadata.PendingDrainCompletion
 		if errors.Is(err, metadata.ErrMirrorConflict) || errors.As(err, &pending) {
 			err = errFUSETimeout

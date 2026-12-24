@@ -27,7 +27,8 @@ import (
 // do with the file starts a question to Redis: about 100 bytes, in the background.
 //
 // WHAT WINS. A row that changed since the question, one that a local operation has
-// in hand and one that shows a save which waits here keep their mode.
+// in hand and one that shows a save which waits here keep their mode. So does a
+// folder whose new rights wait for the uploads into it (folder_rights.go).
 
 // withRights is mode with the rights of attr (meta.Attr.Marshal: flags, then type
 // and mode in two bytes). A symbolic link has none of its own. No rights at all
@@ -90,7 +91,7 @@ func (s *Store) takeRights(seen []seenRights) error {
 	kept := make([]seenRights, 0, len(seen))
 	for _, r := range seen {
 		e := s.pathCache[r.path]
-		if e != nil && e.Version == r.from && e.Inode == r.inode && !e.LocalOnly && e.Mode != r.mode && !s.ForegroundOwned(r.path) {
+		if e != nil && e.Version == r.from && e.Inode == r.inode && !e.LocalOnly && e.Mode != r.mode && !s.ForegroundOwned(r.path) && !s.folderRightsWait(r.inode) {
 			kept = append(kept, r)
 		}
 	}
@@ -123,6 +124,11 @@ func (s *Store) takeRights(seen []seenRights) error {
 		}
 	}
 	return nil
+}
+
+func (s *Store) folderRightsWait(inode uint64) bool {
+	_, waits := s.WaitingFolderRights(inode)
+	return waits
 }
 
 // rightsQuestions are the files whose rights a client wants to know.

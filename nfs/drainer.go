@@ -192,6 +192,9 @@ type Drainer struct {
 	// handler's write engine (engine_writepath.go); nil: the mount.
 	ns          *JuiceMountHandler
 	symlinkWake atomic.Bool
+	// The rights of folders that wait for uploads (folder_rights.go).
+	closingFolders atomic.Bool
+	rightsRetry    dirRetryBackoff
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.
@@ -781,6 +784,7 @@ func (d *Drainer) dispatchLoop() {
 	symlinkCheckNeeded := true
 	dirsRemaining := false
 	unsettled := false
+	foldersOpen := false
 	var nextSymlinkAttempt time.Time
 	for {
 		// When offline, poll at a tighter cadence than pollFallback so we
@@ -789,7 +793,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled || foldersOpen {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -866,6 +870,7 @@ func (d *Drainer) dispatchLoop() {
 		// round creates parents before children (spooled_mkdir.go).
 		dirsRemaining = d.materializePendingDirs()
 		d.dirInodes.topUp()
+		foldersOpen = d.closeFolders(rt)
 		if d.symlinkWake.Swap(false) {
 			symlinkCheckNeeded = true
 			nextSymlinkAttempt = time.Time{}
@@ -2064,8 +2069,9 @@ func (d *Drainer) failTransient(row *metadata.SpoolRow, err error) {
 	// attempt budget and leave that copy damaged with nothing retrying it.
 	// Waiting does not end a refusal for the rights (a file or folder that
 	// somebody made read-only): after the usual attempts the person sees it
-	// in the list of failed saves.
-	refused := errors.Is(err, os.ErrPermission)
+	// in the list of failed saves. That is EACCES alone. JuiceFS says EPERM
+	// for what cannot be now: a save that is being installed, a file in the trash.
+	refused := errors.Is(err, syscall.EACCES)
 	if !refused && d.pauseIfServerCopyAtRisk(row, err) {
 		return
 	}
