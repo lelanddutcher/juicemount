@@ -3569,7 +3569,7 @@ func softStopServer(wish servingWish) bool {
 // unmount and call this directly, preventing a concurrent Start from rearming
 // the verifier between disarm and component teardown.
 func stopServerSerialized() bool {
-	return stopServerSerializedWithDeadline(30 * time.Second)
+	return stopServerSerializedWithDeadline(stopServerTime)
 }
 
 func stopServerSerializedWithDeadline(deadline time.Duration) bool {
