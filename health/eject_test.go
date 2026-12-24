@@ -26,16 +26,23 @@ type ejectMonitor struct {
 	wish   *fakeEjection
 	mounts chan struct{}
 	slept  time.Duration
+	awake  time.Duration // each look is 10 s after the one before
 }
 
 func newEjectMonitor(t *testing.T) *ejectMonitor {
 	t.Helper()
 	m := &ejectMonitor{HealthMonitor: New(Config{NFSMountPoint: "/Volumes/x", FUSEPath: "/fuse"}), wish: &fakeEjection{held: true}, mounts: make(chan struct{}, 100)}
 	oldAlive, oldUp, oldSlept := isJuiceFSProcessAliveFn, nfsServerUpFn, sleptSoFar
+	oldAwake, oldWait := awakeSoFar, goodbyeWait
+	m.awake, goodbyeWait = time.Hour, 0
+	awakeSoFar = func() time.Duration { return m.awake }
 	isJuiceFSProcessAliveFn = func(string) bool { return true }
 	nfsServerUpFn = func(string) bool { return true }
 	sleptSoFar = func() time.Duration { return m.slept }
-	t.Cleanup(func() { isJuiceFSProcessAliveFn, nfsServerUpFn, sleptSoFar = oldAlive, oldUp, oldSlept })
+	t.Cleanup(func() {
+		isJuiceFSProcessAliveFn, nfsServerUpFn, sleptSoFar = oldAlive, oldUp, oldSlept
+		awakeSoFar, goodbyeWait = oldAwake, oldWait
+	})
 	m.SetNFSServerAddr("127.0.0.1:1")
 	m.SetNFSEjection(m.wish)
 	mount := func() error { m.mounts <- struct{}{}; return nil }
@@ -47,7 +54,12 @@ func newEjectMonitor(t *testing.T) *ejectMonitor {
 func (m *ejectMonitor) well()  { m.look(ComponentStatus{Healthy: true}) }
 func (m *ejectMonitor) stuck() { m.look(ComponentStatus{Message: "unresponsive (stat timeout)"}) }
 func (m *ejectMonitor) gone()  { m.look(ComponentStatus{Message: nfsMsgNotMounted}) }
+
+// standStill: this process does not run, and the Mac does not sleep.
+func (m *ejectMonitor) standStill(d time.Duration) { m.awake += d }
+
 func (m *ejectMonitor) look(st ComponentStatus) {
+	m.awake += 10 * time.Second
 	m.routeNFSRecovery(st, true)
 }
 
@@ -86,6 +98,35 @@ func TestAnEjectIsRespectedAndADroppedMountComesBack(t *testing.T) {
 			m.look(ComponentStatus{Message: "stale: mount table unreadable", nfsObserverUnavailable: true})
 		}, true},
 
+		{"a slow look, then a forced eject", func(m *ejectMonitor) { m.well(); m.standStill(15 * time.Second) }, true},
+		{"Finder's eject while the service stood still", func(m *ejectMonitor) { m.well(); m.standStill(330 * time.Second); m.NoteNFSGoodbye() }, true},
+		{"the service stood still, healthy since", func(m *ejectMonitor) { m.well(); m.standStill(330 * time.Second); m.well() }, true},
+		{"a mount after a long wait for the password", func(m *ejectMonitor) { m.stuck(); m.standStill(3 * time.Minute); m.NoteNFSMounted() }, true},
+		{"a long list of looks that could not see", func(m *ejectMonitor) {
+			m.well()
+			for range 6 {
+				m.look(ComponentStatus{Message: "stale: mount table unreadable", nfsObserverUnavailable: true})
+			}
+		}, true},
+
+		{"the service stood still", func(m *ejectMonitor) { m.well(); m.standStill(330 * time.Second) }, false},
+		{"the service stood still, then an unreadable list of mounts", func(m *ejectMonitor) {
+			m.well()
+			m.standStill(330 * time.Second)
+			m.look(ComponentStatus{Message: "stale: mount table unreadable", nfsObserverUnavailable: true})
+		}, false},
+		{"the service stood still inside a look that had seen the volume", func(m *ejectMonitor) {
+			m.well()
+			began := m.awake + 10*time.Second
+			m.standStill(330 * time.Second)
+			m.look(ComponentStatus{Healthy: true, began: began})
+		}, false},
+		{"the service stood still inside the look that finds no volume", func(m *ejectMonitor) {
+			m.well()
+			began := m.awake + 10*time.Second
+			m.standStill(330 * time.Second)
+			m.look(ComponentStatus{Message: nfsMsgNotMounted, began: began})
+		}, false},
 		{"macOS dropped it at the wake-up", func(m *ejectMonitor) { m.well(); m.slept += time.Minute }, false},
 		{"it stopped answering, then macOS dropped it", func(m *ejectMonitor) { m.well(); m.stuck() }, false},
 		{"a wake-up, then no answer", func(m *ejectMonitor) { m.well(); m.slept += time.Hour; m.stuck() }, false},
@@ -103,6 +144,18 @@ func TestAnEjectIsRespectedAndADroppedMountComesBack(t *testing.T) {
 				t.Fatal("the recovery after a storage fault may mount an ejected volume")
 			}
 		})
+	}
+}
+
+// The service goes on, and looks before it has read the goodbye in its socket.
+func TestTheFirstLookAfterAStandstillWaitsForTheGoodbye(t *testing.T) {
+	m := newEjectMonitor(t)
+	goodbyeWait = 300 * time.Millisecond
+	m.well()
+	m.standStill(330 * time.Second)
+	time.AfterFunc(50*time.Millisecond, m.NoteNFSGoodbye)
+	if m.mountsAgain() || !m.wish.ejected {
+		t.Fatalf("an eject was undone: ejected=%v", m.wish.ejected)
 	}
 }
 
@@ -148,6 +201,8 @@ func TestTheLogTellsALateDropFromAnEject(t *testing.T) {
 			[]string{"was ejected", `"goodbye":"0s ago"`, `"since_wake":"0s"`}},
 		{"a forced eject, no sleep", func(m *ejectMonitor) { m.slept = time.Hour; m.well() },
 			[]string{"was ejected", `"goodbye":"no"`, `"since_wake":"no sleep seen"`}},
+		{"the service stood still", func(m *ejectMonitor) { m.well(); m.standStill(330 * time.Second) },
+			[]string{"nobody ejected it", "service stood still", `"stood_still":"5m40s"`, `"goodbye":"no"`}},
 		{"dropped at the wake-up", func(m *ejectMonitor) { m.well(); m.slept += time.Minute },
 			[]string{"nobody ejected it", `"goodbye":"no"`, `"since_wake":"0s"`, `"last_sleep":"1m0s"`}},
 	} {

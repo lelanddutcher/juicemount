@@ -38,6 +38,19 @@ var serveTransport func(*unmountd.Service, *log.Logger) error
 // serveTransport.
 var checkPeer func(role, path string) error
 
+// systemLog writes one line to the macOS system log. Set with serveTransport.
+// launchd gives the helper no stderr, and a log file of its own would be a file
+// that root writes: the system log has neither problem.
+var systemLog io.Writer
+
+// newLogger also writes to stderr, for a run by hand.
+func newLogger(stderr io.Writer) *log.Logger {
+	if systemLog == nil {
+		return log.New(stderr, "juicemount-unmountd: ", log.LstdFlags)
+	}
+	return log.New(io.MultiWriter(stderr, systemLog), "", 0)
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Geteuid(), os.Stderr))
 }
@@ -69,7 +82,7 @@ func run(args []string, euid int, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "check-peer %s %s: satisfied\n", *checkRole, *checkPath)
 		return 0
 	}
-	logger := log.New(stderr, "juicemount-unmountd: ", log.LstdFlags)
+	logger := newLogger(stderr)
 	if euid != 0 {
 		logger.Print("refusing to run: must be root (launched by launchd as a LaunchDaemon)")
 		return 1

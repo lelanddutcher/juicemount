@@ -336,6 +336,20 @@ jobs:
           JM_ADHOC: '1'
           JM_QUICK: '1'
         run: scripts/build-app.sh --release
+      - name: Administrator step for the mount folder, as root in /Volumes
+        run: |
+          export JM_ROOT_PROVISION_HELPER="$PWD/build/JuiceMount.app/Contents/MacOS/juicemount-mount-probe"
+          go test -count=1 -v -run '^TestRootProvision$' ./internal/nfscustody
+      - name: The eject helper's lines are in the system log
+        run: |
+          export JM_SYSLOG_MARK="probe-$RANDOM-$RANDOM"
+          go test -count=1 -v -run '^TestSystemLogLine$' ./cmd/juicemount-unmountd
+          for _ in $(seq 20); do
+            /usr/bin/log show --last 3m --style compact --predicate 'subsystem == "com.juicemount.unmountd"' > "$RUNNER_TEMP/helper.log" || true
+            if grep -F "\"/Volumes/Probe\" begins: $JM_SYSLOG_MARK" "$RUNNER_TEMP/helper.log"; then exit 0; fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/helper.log"; exit 1
       - name: Scan macOS Go module graphs
         run: bash scripts/check-go-security.sh --mac-shipped
       - name: Verify exact linked identity and reject a stale expectation
@@ -372,6 +386,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/shutdown-outcome-probe" \
             app/JuiceMount/Tests/ShutdownOutcomeProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ShutdownOutcome.swift
           "$scratch/shutdown-outcome-probe"
+          swiftc -parse-as-library -o "$scratch/helper-log-probe" \
+            app/JuiceMount/Tests/HelperLogProbe.swift app/JuiceMount/Sources/JuiceMount/Core/{HelperLog,CredentialMarkers}.swift
+          "$scratch/helper-log-probe"
           JM_PRIVATE_NETWORK_BUILD_CACHE="$scratch/preflight" python3 app/JuiceMount/Tests/private_network_preflight_probe.py
           swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
             app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift

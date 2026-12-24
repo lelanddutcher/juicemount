@@ -69,6 +69,7 @@ type Controller struct {
 	unmountdRetryCancel context.CancelFunc
 	unmountdRetryDone   chan struct{}
 	unmountdStopping    bool
+	unmountdRetry       *client.RegisterRequest // the retry that has not ended yet
 	abandonedKeeper     bool
 	// retireGate orders helper retire requests against withdrawals and owns
 	// the eject-now busy window (/eject-now forces only after the founder's
@@ -569,7 +570,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 
 // stop without mayDetach refuses as soon as it finds a mount or a custodian,
 // also one that appeared while it waited for the creation job.
-func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach bool) error {
+func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach bool) (result error) {
 	if c == nil {
 		return nil
 	}
@@ -596,6 +597,11 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 		}
 	}
 	c.cancelHelperRegisterRetry()
+	defer func() {
+		if result != nil {
+			c.resumeHelperRegister() // the mount goes on, and still needs its receipt
+		}
+	}()
 	c.mu.Lock()
 	r, done, s, cmd, probe := c.record, c.commandDone, c.session, c.command, c.capability
 	finalized := c.finalized
@@ -1023,6 +1029,7 @@ func (c *Controller) scheduleHelperRegisterRetry(req client.RegisterRequest) {
 	done := make(chan struct{})
 	c.unmountdRetryCancel = cancel
 	c.unmountdRetryDone = done
+	c.unmountdRetry = &req
 	c.mu.Unlock()
 
 	go func() {
@@ -1042,7 +1049,13 @@ func (c *Controller) scheduleHelperRegisterRetry(req client.RegisterRequest) {
 		}
 		h := c.unmountd
 		c.mu.Unlock()
-		if err := c.attemptHelperRegister(retryCtx, h, req); err != nil {
+		err := c.attemptHelperRegister(retryCtx, h, req)
+		c.mu.Lock()
+		if !c.unmountdStopping {
+			c.unmountdRetry = nil // else a Stop cut it off, and resumeHelperRegister may need it
+		}
+		c.mu.Unlock()
+		if err != nil {
 			if retryCtx.Err() != nil {
 				return
 			}
@@ -1071,6 +1084,17 @@ func (c *Controller) cancelHelperRegisterRetry() {
 	}
 	if done != nil {
 		<-done
+	}
+}
+
+// resumeHelperRegister undoes cancelHelperRegisterRetry after a stop that failed.
+func (c *Controller) resumeHelperRegister() {
+	c.mu.Lock()
+	c.unmountdStopping = false
+	req := c.unmountdRetry
+	c.mu.Unlock()
+	if req != nil {
+		c.scheduleHelperRegisterRetry(*req)
 	}
 }
 

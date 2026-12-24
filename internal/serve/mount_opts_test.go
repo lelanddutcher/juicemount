@@ -47,3 +47,20 @@ func TestNFSMountOptsReadaheadEnvAndHelper(t *testing.T) {
 		t.Fatalf("NFSMountOptsWithReadahead(64) = %s, want readahead=16", got)
 	}
 }
+
+func TestNFSMountOptsDeadTimeout(t *testing.T) {
+	for env, want := range map[string]string{
+		"":         ",deadtimeout=300",
+		"0":        "",
+		" 600 ":    ",deadtimeout=600",
+		"45":       ",deadtimeout=300", // too short: a busy Mac would lose its volume
+		"3601":     ",deadtimeout=300",
+		"300,soft": ",deadtimeout=300",
+	} {
+		t.Setenv("JM_NFS_DEADTIMEOUT", env)
+		opts := NFSMountOpts("12049")
+		if want == "" && strings.Contains(opts, "deadtimeout") || !strings.HasSuffix(opts, ",tcp"+want) {
+			t.Errorf("JM_NFS_DEADTIMEOUT=%q: %s, want the end %q", env, opts, want)
+		}
+	}
+}

@@ -38,6 +38,7 @@ type ComponentStatus struct {
 	// mount or an absent one. Keep reporting unhealthy, but do not recover
 	// from this uncertainty. Unexported to preserve the public status shape.
 	nfsObserverUnavailable bool
+	began                  time.Duration // awakeSoFar when an NFS look began
 }
 
 // NFSRecoveryState is the typed outcome of stale-NFS recovery. It is
@@ -217,6 +218,7 @@ type HealthMonitor struct {
 	// Whether somebody ejected the volume (eject.go). Guarded by mu.
 	ejection NFSEjection
 	presence nfsPresence
+	lookedAt time.Duration // awakeSoFar at the last NFS look or mount; guarded by mu
 	wake     wakeWatch
 
 	// #106: per-component "local-network-permission suspected" latches, so
@@ -480,6 +482,24 @@ func (m *HealthMonitor) EnableNFSAbsentRemount(fn func() error) {
 	m.absentRemountFn = fn
 }
 
+// PauseNFSRemounts switches both remounts off for a deliberate unmount. The
+// returned function switches them on again, for a stop that macOS refused. It is
+// nil when both were off already.
+func (m *HealthMonitor) PauseNFSRemounts() (resume func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	remount, absent := m.remountFn, m.absentRemountFn
+	if remount == nil && absent == nil {
+		return nil
+	}
+	m.remountFn, m.absentRemountFn = nil, nil
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.remountFn, m.absentRemountFn = remount, absent
+	}
+}
+
 // SetNFSServerAddr tells the monitor where the app's own NFS listener
 // lives (e.g. "127.0.0.1:11049") so the absent-mount recovery can verify
 // the server is up before remounting. Empty (never set) keeps the
@@ -656,6 +676,7 @@ func (m *HealthMonitor) runChecks(ctx context.Context) {
 // table is still an unhealthy observation, but cannot authorize an unmount or
 // contribute to a stale-mount streak. The legacy bool handler stays unchanged.
 func (m *HealthMonitor) routeNFSRecovery(st ComponentStatus, rawFUSEHealthy bool) {
+	m.noteNFSLook(st)
 	claimed := m.handleNFSAbsentRecovery(st, rawFUSEHealthy)
 	m.handleNFSAutoRemount(st.Healthy || claimed || st.nfsObserverUnavailable,
 		st.Message == nfsMsgNotMounted)
@@ -1182,7 +1203,9 @@ func (m *HealthMonitor) logWedgeDiagnostics(reason string) {
 // The combined probe is time-bounded; the last observed phase identifies
 // how far the worker progressed without changing the health decision.
 func (m *HealthMonitor) checkNFS() ComponentStatus {
+	began := awakeSoFar()
 	st, _ := m.checkNFSWithProbe(nfsProbeDeps{stat: os.Stat, mountTable: mountTableHas}, NFSStatTimeout)
+	st.began = began
 	return st
 }
 

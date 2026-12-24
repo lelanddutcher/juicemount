@@ -94,8 +94,8 @@ class Uninstall(unittest.TestCase):
 
     def test_without_a_password_the_command_is_named(self):
         self.run_script("--yes", fill=lambda: self.folder("v", self.MARKER))
-        self.assertEqual(self.kept, {"v": []})
-        self.assertIn(f'sudo rmdir "{self.volumes}/v"', self.said)
+        self.assertEqual(self.kept, {"v": [self.MARKER[0]]})  # as it was: the next run finds it
+        self.assertIn(f'sudo /bin/rmdir "{self.volumes}/v"', self.said)
 
     def test_dry_run_changes_nothing(self):
         self.run_script("--dry-run", sudo=self.SUDO, fill=lambda: self.folder("v", self.MARKER))

@@ -98,28 +98,45 @@ func servingComesBack(r servingDesiredRecord, reason stopReason) bool {
 	return reason != stopByUser
 }
 
+func removeStopNote(scope appisolation.Scope) {
+	dir, err := os.Open(scope.Root)
+	if err == nil {
+		defer dir.Close()
+		err = unix.Unlinkat(int(dir.Fd()), servingStopLeaf, 0)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		jmlog.Warn("could not remove the note of a refused stop", "error", err.Error())
+	}
+}
+
 // recordServingStop writes the stop intent and its reason. Quitting an app
 // whose volume the user had already stopped does not turn that Stop into a
-// Quit. The caller holds globalLifecycleMu.
-func recordServingStop(reason stopReason) (uint64, error) {
+// Quit. It returns the new revision and the wish as it was, for a stop that
+// macOS refuses. The caller holds globalLifecycleMu.
+func recordServingStop(reason stopReason) (revision uint64, was servingWish, err error) {
 	mountWaitsForApp.Store(false)
 	if !servingProcessMode.Load() {
-		return 0, nil
+		return 0, was, nil
 	}
 	if _, err := settleUnreadableServing(); err != nil {
 		jmlog.Warn("earlier serving record not settled", "error", err.Error())
 	}
 	scope, _, err := selectedOwnerControlScope()
 	if err != nil {
-		return 0, err
+		return 0, was, err
 	}
 	if r, err := readServingDesiredRecord(scope, servingDesiredLeaf); reason == stopByQuit && err == nil &&
 		!servingComesBack(r, readStopNote(scope, r.Revision).Reason) {
 		reason = stopByUser
 	}
-	return stopServingDesiredAfter(func(revision uint64) {
+	revision, err = stopServingDesiredAfter(func(old servingDesiredRecord, revision uint64) {
+		was = servingWish{taken: old.Revision != 0, record: old, active: servingDesiredActiveRevision}
+		if old.Desired == "stopped" {
+			was.note = readStopNote(scope, old.Revision)
+		}
 		writeStopNote(scope, servingStopNote{Revision: revision, Reason: reason, Session: loginSession()})
 	})
+	return revision, was, err
 }
 
 // servingEngineIdle: this process holds no part of a volume.
@@ -222,6 +239,36 @@ func settleServingRecordLocked() error {
 	}
 	jmlog.Info("settled an earlier volume record", "was", r.Desired, "nfs_phase", r.NFSPhase, "other_build", r.Build != version.Commit)
 	return nil
+}
+
+// closeRecordsAfterStop runs at the end of the person's own Stop. An older
+// JuiceMount, which somebody may install next, reads the same records. 0.5.2
+// refuses the ones of a volume that was mounted when the Mac has restarted
+// since, or when the Stop came in the middle of mounting, and then it never
+// starts again. It accepts a plain "stopped" that names no owner and no mount.
+// A failure costs only that; the volume is off. The caller holds
+// globalLifecycleMu.
+func closeRecordsAfterStop() {
+	if !servingProcessMode.Load() {
+		return
+	}
+	servingDesiredMu.Lock()
+	defer servingDesiredMu.Unlock()
+	r, err := readServingDesired()
+	if err == nil && r.Desired == "stopped" {
+		err = settleServingRecordLocked()
+	}
+	if err == nil && r.Config.MountPoint != "" {
+		var creator mountbroker.Creator
+		if creator, err = newNFSMountCreator(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err = creator.RetireEarlierBoot(ctx, r.Config.MountPoint)
+		}
+	}
+	if err != nil {
+		jmlog.Warn("the volume is off, but an older JuiceMount may not start with its records", "error", err.Error())
+	}
 }
 
 var errEarlierMount = errors.New("a mount of this session did not end cleanly; if this persists, restart the Mac")

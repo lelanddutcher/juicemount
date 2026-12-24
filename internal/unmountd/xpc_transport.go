@@ -297,7 +297,7 @@ func (t *xpcTransport) dispatch(p *xpcPeer, caller Caller, req client.Request) c
 			t.beforeBind(p.id)
 		}
 		t.bindFinish(p, caller, jobKey{caller.UID, req.OpID})
-		t.logf("uid=%d op=%s registered by process %d", caller.UID, req.OpID, caller.Process.PID) // 0: not known
+		t.logf("%s: uid=%d op=%s registered by process %d", r.what(), caller.UID, req.OpID, caller.Process.PID) // 0: not known
 		return client.Response{Code: client.CodeOK, Receipt: wireReceipt(r)}
 
 	case client.OpReclaim:

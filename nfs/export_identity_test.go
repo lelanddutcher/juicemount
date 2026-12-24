@@ -182,11 +182,9 @@ func TestExportIdentityEncodedRPC(t *testing.T) {
 	}
 }
 
-func exportRPC(t *testing.T, conn net.Conn, program, proc uint32, opaque []byte) []byte {
+// exportRequest is one call with an opaque argument, framed for TCP.
+func exportRequest(t *testing.T, program, proc uint32, opaque []byte) []byte {
 	t.Helper()
-	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
 	var request bytes.Buffer
 	// xid, CALL, RPC v2, program, v3, procedure, AUTH_NULL credential/verifier.
 	for _, word := range []uint32{1, 0, 2, program, 3, proc, 0, 0, 0, 0} {
@@ -200,7 +198,15 @@ func exportRPC(t *testing.T, conn net.Conn, program, proc uint32, opaque []byte)
 	frame := make([]byte, 4+request.Len())
 	binary.BigEndian.PutUint32(frame, uint32(request.Len())|0x80000000)
 	copy(frame[4:], request.Bytes())
-	if _, err := conn.Write(frame); err != nil {
+	return frame
+}
+
+func exportRPC(t *testing.T, conn net.Conn, program, proc uint32, opaque []byte) []byte {
+	t.Helper()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(exportRequest(t, program, proc, opaque)); err != nil {
 		t.Fatal(err)
 	}
 	var reply []byte

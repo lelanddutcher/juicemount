@@ -88,7 +88,7 @@ func TestProvisionRunTerminalEvidence(t *testing.T) {
 				if got != r {
 					t.Fatalf("helper correlation lost: %+v", got)
 				}
-				return provisionReceipt{Request: got, State: "created", ParentDev: 1, ParentIno: 2, LeafDev: 1, LeafIno: 3, AfterUID: got.UID, AfterGID: got.GID, AfterMode: 0700}, tc.effect, tc.nativeErr
+				return provisionReceipt{Request: got, State: "created", ParentDev: 1, ParentIno: 2, LeafDev: 1, LeafIno: 3, AfterUID: got.UID, AfterGID: got.GID, AfterMode: closedFolder}, tc.effect, tc.nativeErr
 			})
 			if status != 0 || called != 1 {
 				t.Fatalf("status=%d called=%d diagnostic=%s", status, called, diagnostic.String())
@@ -117,7 +117,7 @@ func TestProvisionRunTerminalEvidence(t *testing.T) {
 func TestPersistProvisionReceiptSameOutcomeRetry(t *testing.T) {
 	dir := t.TempDir()
 	r := testProvisionRequest()
-	receipt := provisionReceipt{Request: r, State: "created", ParentDev: r.ExpectedParentDev, ParentIno: r.ExpectedParentIno, LeafDev: 1, LeafIno: 3, AfterUID: r.UID, AfterGID: r.GID, AfterMode: 0700}
+	receipt := provisionReceipt{Request: r, State: "created", ParentDev: r.ExpectedParentDev, ParentIno: r.ExpectedParentIno, LeafDev: 1, LeafIno: 3, AfterUID: r.UID, AfterGID: r.GID, AfterMode: closedFolder}
 	if err := persistProvisionReceipt(dir, receipt); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestProvisionOrdinaryOwnedEmptyDirectoryNoACL(t *testing.T) {
 
 func TestParseProvisionReplyRefusesUnboundOrAmbiguousFrames(t *testing.T) {
 	r := testProvisionRequest()
-	good := provisionReceipt{Request: r, State: "created", ParentDev: r.ExpectedParentDev, ParentIno: r.ExpectedParentIno, LeafDev: 1, LeafIno: 3, AfterUID: r.UID, AfterGID: r.GID, AfterMode: 0700}
+	good := provisionReceipt{Request: r, State: "created", ParentDev: r.ExpectedParentDev, ParentIno: r.ExpectedParentIno, LeafDev: 1, LeafIno: 3, AfterUID: r.UID, AfterGID: r.GID, AfterMode: closedFolder}
 	encode := func(x provisionReceipt) []byte {
 		b, err := json.Marshal(x)
 		if err != nil {
@@ -248,6 +248,7 @@ func TestParseProvisionReplyRefusesUnboundOrAmbiguousFrames(t *testing.T) {
 		{"wrong-operation", func() []byte { x := good; x.Request.Operation = strings.Repeat("c", 32); return encode(x) }()},
 		{"wrong-gid", func() []byte { x := good; x.AfterGID++; return encode(x) }()},
 		{"wrong-mode", func() []byte { x := good; x.AfterMode = 0777; return encode(x) }()},
+		{"open-folder", func() []byte { x := good; x.AfterMode = openFolder; return encode(x) }()},
 		{"wrong-action", func() []byte { x := good; x.State = "migrated"; return encode(x) }()},
 		{"effectful-refusal", func() []byte { x := good; x.State = "refused"; x.NoEffects = false; return encode(x) }()},
 	} {

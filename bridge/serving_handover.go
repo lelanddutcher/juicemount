@@ -117,11 +117,7 @@ func releaseVolumeForHandOver() (string, string) {
 			}
 		}
 	}
-	flights.readmit()
-	if armed && globalNFSWriteProbeProcesses.enable(true) {
-		globalNFSWriteVerifyArmed.Store(true)
-		recordAndConfirmNFSMount(path)
-	}
+	readmitMounted(flights, path, armed)
 	return wait, reason
 }
 

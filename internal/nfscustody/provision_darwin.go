@@ -269,10 +269,13 @@ func nativeProvision(req provisionRequest) (provisionReceipt, bool, error) {
 			return result, effect, err
 		}
 	}
-	if err := unix.Fchown(leaf, int(req.UID), int(req.GID)); err != nil {
+	// Closed before it belongs to the user: a start that hangs or fails before the
+	// first mount would leave an open folder, and copies into it would land on the
+	// Mac's own disk (target.go). The app opens it for its marker only.
+	if err := unix.Fchmod(leaf, closedFolder); err != nil {
 		return result, effect, err
 	}
-	if err := unix.Fchmod(leaf, 0700); err != nil {
+	if err := unix.Fchown(leaf, int(req.UID), int(req.GID)); err != nil {
 		return result, effect, err
 	}
 	if err := unix.Fstat(leaf, &st); err != nil {
@@ -281,7 +284,7 @@ func nativeProvision(req provisionRequest) (provisionReceipt, bool, error) {
 	if err := unix.Fstatat(parent, leafName, &namedLeaf, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return result, effect, err
 	}
-	if st.Dev != namedLeaf.Dev || st.Ino != namedLeaf.Ino || st.Uid != req.UID || st.Gid != req.GID || st.Mode&0777 != 0700 {
+	if st.Dev != namedLeaf.Dev || st.Ino != namedLeaf.Ino || st.Uid != req.UID || st.Gid != req.GID || st.Mode&0777 != closedFolder {
 		return result, effect, errors.New("provision postcondition mismatch")
 	}
 	if err := provisionACL(leaf, true); err != nil {

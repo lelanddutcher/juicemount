@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -467,6 +468,72 @@ func TestRegisterWithHelperNamedExportRetryRecoversAndCancels(t *testing.T) {
 		if len(regs) != 1 {
 			t.Fatalf("Register attempts after Stop cancel = %d, want 1", len(regs))
 		}
+	})
+
+	t.Run("resumes-after-a-stop-that-failed", func(t *testing.T) {
+		oldDelay := helperRegisterRetryDelay
+		helperRegisterRetryDelay = 200 * time.Millisecond
+		t.Cleanup(func() { helperRegisterRetryDelay = oldDelay })
+		c := &Controller{gate: make(chan struct{}, 1), command: &exec.Cmd{}} // no journal row: Stop refuses
+		c.gate <- struct{}{}
+		fake := &fakeUnmountd{registerFn: func(attempt int, _ client.RegisterRequest) error {
+			if attempt == 1 {
+				return errors.New("old daemon rejected named export")
+			}
+			return nil
+		}}
+		c.SetUnmountHelper(fake)
+		c.registerWithHelper(namedRec())
+		if err := c.Stop(context.Background(), time.Second); err == nil {
+			t.Fatal("Stop completed")
+		}
+		for range 400 {
+			if c.HelperStatus().State == HelperStateRegistered {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("the mount goes on without a helper receipt: %+v", c.HelperStatus())
+	})
+
+	t.Run("resumes-when-the-stop-cut-it-off-under-way", func(t *testing.T) {
+		oldDelay := helperRegisterRetryDelay
+		helperRegisterRetryDelay = 20 * time.Millisecond
+		t.Cleanup(func() { helperRegisterRetryDelay = oldDelay })
+		c := &Controller{gate: make(chan struct{}, 1), command: &exec.Cmd{}} // no journal row: Stop refuses
+		c.gate <- struct{}{}
+		underWay, release := make(chan struct{}), make(chan struct{})
+		fake := &fakeUnmountd{registerFn: func(attempt int, _ client.RegisterRequest) error {
+			switch attempt {
+			case 1:
+				return errors.New("old daemon rejected named export")
+			case 2:
+				close(underWay)
+				<-release // the request is with the helper
+			}
+			return nil
+		}}
+		c.SetUnmountHelper(fake)
+		c.registerWithHelper(namedRec())
+		<-underWay
+		go func() {
+			for stopping := false; !stopping; time.Sleep(time.Millisecond) {
+				c.mu.Lock()
+				stopping = c.unmountdStopping
+				c.mu.Unlock()
+			}
+			close(release)
+		}()
+		if err := c.Stop(context.Background(), time.Second); err == nil {
+			t.Fatal("Stop completed")
+		}
+		for range 400 {
+			if c.HelperStatus().State == HelperStateRegistered {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("the mount goes on without a helper receipt: %+v", c.HelperStatus())
 	})
 }
 
