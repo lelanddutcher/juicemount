@@ -204,11 +204,23 @@ func (a *offlineApp) conflictCopies(name string) []string {
 var conflictTag = regexp.MustCompile(` \(conflict [^)]*\)`)
 
 // tree is every file of the server, with "(conflict)" for the name of any conflict
-// copy, and its folders with a slash.
+// copy, and its folders with a slash. It looks again when a name moves meanwhile.
 func (a *offlineApp) tree() map[string][]byte {
 	a.t.Helper()
 	all := map[string][]byte{}
-	if err := filepath.WalkDir(a.nas, func(p string, e os.DirEntry, err error) error {
+	err := os.ErrNotExist
+	for end := time.Now().Add(5 * time.Second); errors.Is(err, os.ErrNotExist) && time.Now().Before(end); {
+		clear(all)
+		err = a.walk(all)
+	}
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return all
+}
+
+func (a *offlineApp) walk(all map[string][]byte) error {
+	return filepath.WalkDir(a.nas, func(p string, e os.DirEntry, err error) error {
 		name, _ := filepath.Rel(a.nas, p)
 		if err != nil || name == "." {
 			return err
@@ -223,10 +235,7 @@ func (a *offlineApp) tree() map[string][]byte {
 		}
 		all[name], err = os.ReadFile(p)
 		return err
-	}); err != nil {
-		a.t.Fatal(err)
-	}
-	return all
+	})
 }
 
 // treeIs compares the server with want, once nothing waits, and then the list of this

@@ -292,7 +292,12 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return false, err
 	}
-	res, err := s.db.Exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("spool reopen ready %d: %w", id, err)
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	res, err := tx.Exec(
 		`UPDATE spool_entries SET drain_state=?, updated_at=?,
 		 base_mtime_ns=CASE WHEN base_ctime_ns=? AND base_mtime_ns=? THEN 0 ELSE base_mtime_ns END
 		 WHERE id=? AND drain_state=? AND punched_end=0
@@ -302,8 +307,16 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("spool reopen ready %d: %w", id, err)
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if err := noteReplacingSave(tx, id); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("spool reopen ready %d: %w", id, err)
+	}
+	return true, nil
 }
 
 // MarkDraining transitions a self-contained ready row to draining. A punched
@@ -1817,6 +1830,9 @@ type SpoolBase struct {
 	// finished upload left it, and the row still holds the bytes that it sent.
 	// It is bound to the checksum, so any other bytes in the row end it.
 	Uploaded bool
+	// Finished (claimed only): as Uploaded, but the application can have saved into the
+	// row since. The file is a whole older version of it.
+	Finished bool
 }
 
 // sentRecord is one entry of SpoolBase.Earlier: the length (8 bytes) and the
@@ -1958,6 +1974,7 @@ func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
 		base.Earlier = string(earlier)
 		if base.MtimeNs != 0 {
 			base.CtimeNs = claimCt
+			base.Finished = done != 0
 			base.Uploaded = done != 0 && base.SentSHA != "" && bytes.Equal(sent, saved)
 		}
 	}

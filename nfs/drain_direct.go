@@ -476,6 +476,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		}
 	}
 	finish()
+	uploadStep("named", row)
 	d.finishPublished(rt, row, dest, res.ino, dev, mtime, data, ph)
 	return true
 }

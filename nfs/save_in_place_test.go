@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -323,7 +324,10 @@ func TestSaveInPlaceKeepsATeammatesChange(t *testing.T) {
 					a.online()
 				}
 				a.send()
-				copies := func() []string { c, _ := filepath.Glob(filepath.Join(a.nas, "*conflict*")); return c }
+				copies := func() []string { // without the file that an upload still fills
+					c, _ := filepath.Glob(filepath.Join(a.nas, "*conflict*"))
+					return slices.DeleteFunc(c, func(name string) bool { return drainStageName.MatchString(filepath.Base(name)) })
+				}
 				for end := time.Now().Add(20 * time.Second); len(copies()) == 0 && time.Now().Before(end); {
 					time.Sleep(20 * time.Millisecond)
 				}

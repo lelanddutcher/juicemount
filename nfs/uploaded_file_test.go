@@ -598,6 +598,10 @@ func TestChangeBeforeTheRewriteStays(t *testing.T) {
 					t.Skip("root writes every file")
 				}
 				u := startEndless(t, "refused", largeFile, false, nil)
+				// A second name: such a file is written in place (replacesOwn).
+				if err := os.Link(u.dest, filepath.Join(t.TempDir(), "second")); err != nil {
+					t.Fatal(err)
+				}
 				u.save(patternedPayload(largeFile, 2))
 				theirs := patternedPayload(largeFile+500, 7)
 				want := theirs
