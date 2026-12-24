@@ -934,7 +934,19 @@ var unsentSaveLook = time.Second
 type unsentRows struct {
 	mu    sync.Mutex
 	paths map[string]struct{}
-	armed bool
+	next  *time.Timer // the next look; nil when none is due
+	over  bool        // the client has stopped: no more looks
+}
+
+// stop ends the looks. One that has begun is over when stop returns.
+func (u *unsentRows) stop() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.over = true
+	if u.next != nil {
+		u.next.Stop()
+		u.next = nil
+	}
 }
 
 func (rc *RedisClient) readAfterSave(p string) {
@@ -949,23 +961,20 @@ func (rc *RedisClient) readAfterSave(p string) {
 }
 
 func (rc *RedisClient) armUnsentRowsLocked() {
-	if u := &rc.unsentRows; !u.armed && len(u.paths) > 0 {
-		u.armed = true
-		time.AfterFunc(unsentSaveLook, rc.lookAtUnsentRows)
+	if u := &rc.unsentRows; !u.over && u.next == nil && len(u.paths) > 0 {
+		u.next = time.AfterFunc(unsentSaveLook, rc.lookAtUnsentRows)
 	}
 }
 
 func (rc *RedisClient) lookAtUnsentRows() {
-	select {
-	case <-rc.stopCh:
-		return
-	default:
-	}
 	guard := rc.loadSpoolGuard()
 	u := &rc.unsentRows
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.armed = false
+	if u.over {
+		return
+	}
+	u.next = nil
 	for p := range u.paths {
 		if guard == nil || !guard(p) {
 			delete(u.paths, p)
