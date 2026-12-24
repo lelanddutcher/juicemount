@@ -154,6 +154,13 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 		if base.Kind != metadata.SpoolBaseReplace {
 			return nil, nil
 		}
+		// That upload can have taken the name without an answer. The record of what it
+		// sent lets the upload of the new save replace that file too (sent_files.go).
+		spool.sent.mu.Lock() // until the new row is there
+		defer spool.sent.mu.Unlock()
+		if err := spool.noteSent(filename, before, false); err != nil {
+			return nil, err // nothing has changed yet
+		}
 		if _, err := spool.cancelForDelete(filename); err != nil {
 			op.mutated = true
 			return nil, err

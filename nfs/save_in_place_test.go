@@ -883,3 +883,43 @@ func TestOrdinaryFile(t *testing.T) {
 		}
 	}
 }
+
+// The upload of a save in place takes the name, and its answer is lost. The next save
+// in place, offline or online, replaces that file: it has the bytes that this Mac sent.
+func TestSaveInPlaceOverAnUploadWithALostAnswer(t *testing.T) {
+	for _, offline := range []bool{true, false} {
+		t.Run(fmt.Sprintf("offline %v", offline), func(t *testing.T) {
+			var landed atomic.Bool
+			replace := drainRenameReplace
+			t.Cleanup(func() { drainRenameReplace = replace })
+			drainRenameReplace = func(from, to string) error {
+				err := replace(from, to)
+				if a := offlineAppNow.Load(); a != nil && landed.CompareAndSwap(false, true) {
+					a.link(false)
+					pin.SetOffline(true)
+					return unix.EIO
+				}
+				return err
+			}
+			a := startSentApp(t, startOfflineApp)
+			a.onServer("/x", sentOld)
+			a.saveOver("x", sentFirst)
+			admit := a.drainer.onDrainAdmission
+			a.send()
+			untilTrue(t, "the upload has landed", func() bool {
+				row, err := a.spool.Meta().LookupByPath("x")
+				return landed.Load() && err == nil && row != nil && row.DrainState == metadata.DrainReady
+			})
+			if !offline {
+				a.drainer.SetOnDrainAdmission(func(string) *namespaceOperation { return nil }) // no upload before the next save
+				a.link(true)
+				pin.SetOffline(false)
+			}
+			a.saveOver("x", sentNext)
+			a.drainer.SetOnDrainAdmission(admit)
+			a.online()
+			a.ends(map[string][]byte{"x": sentNext})
+			a.noneKept()
+		})
+	}
+}
