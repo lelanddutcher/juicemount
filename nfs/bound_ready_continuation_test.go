@@ -59,7 +59,7 @@ func TestBoundReadyContinuationKeepsPrivateIdentity(t *testing.T) {
 			}
 			entry := &SpoolEntry{id: receipt.SpoolID, nfsPath: path, spoolFile: file, file: fd, store: spool, refcount: 1}
 			entry.SetInode(born.Inode)
-			entry.lastWrite.Store(time.Now().UnixNano())
+			entry.lastWrite.Store(time.Now())
 			spool.index.Insert(path, entry)
 			const body = "original-complete-body"
 			if n, err := entry.WriteAt([]byte(body), 0); err != nil || n != len(body) {

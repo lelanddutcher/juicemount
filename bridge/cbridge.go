@@ -4527,6 +4527,12 @@ func nfsServerConfig(cfg ServerConfig) jmnfs.Config {
 		MemBufBudgetMB:    cfg.MemoryBufferMB,
 		MemBufFileLimitMB: cfg.MemBufFileLimitMB,
 		NativePreviewWarm: &cfg.NativePreviewWarm,
+		// After a crash the app does not take its old mount over: the mount
+		// helper, or the next start (retireOrphanNFS), forces it away. So
+		// ExportMounted stays nil, each start has a new export, and the state
+		// folder only says how the last run ended.
+		ExportStateDir: jmnfs.ExportStateDirFor(cfg.DBPath),
+		ExportVolume:   jmnfs.ExportVolume(cfg.RedisURL),
 	}
 }
 

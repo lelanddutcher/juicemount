@@ -9,8 +9,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 )
 
@@ -60,6 +62,19 @@ func newDirectEngine(src directSource) *DirectEngine {
 	e.epoch.Store(1)
 	e.cancelWatch = src.OnEpochChangeCancel(func(uint64) { e.bump() })
 	return e
+}
+
+// firstEngineWait bounds awaitEngine. An engine that does not come up must not keep
+// the files of this Mac from their programs.
+const firstEngineWait = 5 * time.Second
+
+// awaitEngine returns when an engine without a mount can change files, when the
+// link is down, when on says that the server has stopped, or after limit.
+func (h *JuiceMountHandler) awaitEngine(limit time.Duration, on func() bool) {
+	e, ok := h.engine.(*DirectEngine)
+	for end := time.Now().Add(limit); ok && on() && !pin.IsOffline() && !e.Caps().SupportsWriteRPC && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (e *DirectEngine) bump() {

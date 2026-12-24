@@ -109,8 +109,28 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 	}
 	if err == nil {
 		e.noteDate(t)
+		e.noteDateLocked(t)
 	}
 	return true, err
+}
+
+// noteDateLocked makes the date of the local copy survive a power cut, when
+// nothing else will. Bytes that came after the last record bring a COMMIT, and
+// its flush takes the date along. Any other date goes into the notes of ended
+// saves: a program sets it after its last byte (macOS sends every byte and its
+// COMMIT before the date), and one flush a second is enough for all of them.
+//
+// Not for an open save without a byte: a program can create its file, date it and
+// only then read what it copies. Its own close brings a record and a flush.
+func (e *SpoolEntry) noteDateLocked(at time.Time) {
+	if e.rec.open || e.rec.off || e.file != nil && e.writtenEnd == 0 {
+		return
+	}
+	seq := e.rec.seq
+	if e.file == nil || e.rec.adopt {
+		seq = recordSeqOf(e.spoolFile)
+	}
+	e.endedLog().note(endedKey(e.spoolFile), endedNote{seq: seq, date: at.UnixNano()})
 }
 
 // Chtimes applies the date of an NFS SETATTR (cp -p, ditto, Finder, touch). The

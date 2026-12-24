@@ -562,6 +562,96 @@ func TestFileIsNotUploadedWhileItsWriteIsAwaited(t *testing.T) {
 	}
 }
 
+// The same when the WRITE did not get its turn in time: another operation had the
+// name, or the WRITEs before it took too long (a busy machine: the first part of
+// a file was uploaded with a hole at its end, and the program got an I/O error).
+func TestFileIsNotUploadedWhileALateWriteIsAwaited(t *testing.T) {
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "200")
+	for _, what := range []string{"the name is busy", "a WRITE before it takes long"} {
+		a, c := startQuietApp(t)
+		body := patternedPayload(20<<10, 5)
+		if !c.save("/x", body[:10<<10]) {
+			t.Fatal(c.log)
+		}
+		_, fh := c.lookup("/x")
+		h := a.srv.Handler()
+		var free func()
+		if what == "the name is busy" {
+			op := h.namespace.begin([]string{"x"})
+			if op == nil {
+				t.Fatal("busy already")
+			}
+			free = func() { op.finish(nil) }
+		} else {
+			var err error
+			if free, err = h.continuations.acquire("x", time.Now().Add(5*time.Second), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st := c.writeOnceAt(fh, 10<<10, body[10<<10:])
+		free()
+		if st != stJukebox {
+			t.Fatalf("%s: status %d, want try later", what, st)
+		}
+		if a.idleSave("x").finalizeIfIdle(30 * time.Second) {
+			t.Errorf("%s: the file was finished while its WRITE was awaited", what)
+		}
+		if st := c.writeOnceAt(fh, 10<<10, body[10<<10:]); st != stOK {
+			t.Fatalf("%s: the WRITE again: %d", what, st)
+		}
+		if !a.idleSave("x").finalizeIfIdle(30 * time.Second) {
+			t.Errorf("%s: the file is not finished after its WRITE came", what)
+		}
+		if n := a.uploaded(40 * time.Second); n != 0 || !bytes.Equal(a.volume("x"), body) {
+			t.Errorf("%s: %d wait, the volume has %d bytes", what, n, len(a.volume("x")))
+		}
+	}
+}
+
+// A CREATE that was told to come later has made an empty save. It is not uploaded
+// before the client has sent the CREATE again and had its answer.
+func TestEmptyFileIsNotUploadedBeforeItsCreateIsAnswered(t *testing.T) {
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "300")
+	a := startLateApp(t, t.TempDir())
+	defer a.stop(t)
+	release := make(chan struct{})
+	a.srv.Handler().namespace.phase = func(stage, name string) {
+		if stage == "publish" && name == "new.mov" {
+			<-release
+		}
+	}
+	v := a.dial(t)
+	if st, _ := wireCreate(t, v, "new.mov", 0); st != wireLater {
+		t.Fatalf("a CREATE that takes long: status %d", st)
+	}
+	close(release)
+	var save *SpoolEntry
+	for end := time.Now().Add(10 * time.Second); save == nil || save.Inode() == 0 || !save.awaitsWrite(); time.Sleep(10 * time.Millisecond) {
+		if save, _ = a.spool.LookupActive("new.mov"); time.Now().After(end) {
+			t.Fatal("the CREATE did not end, or its save is not held")
+		}
+	}
+	idle := func() bool {
+		save.lastWrite.Store(time.Now().Add(-40 * time.Second))
+		return save.finalizeIfIdle(30 * time.Second)
+	}
+	if idle() {
+		t.Fatal("the empty file was finished")
+	}
+	st := uint32(wireLater)
+	for end := time.Now().Add(10 * time.Second); st == wireLater && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		st, _ = wireCreate(t, v, "new.mov", 0)
+	}
+	if st != wireDone {
+		t.Fatalf("the CREATE again: status %d", st)
+	}
+	for end := time.Now().Add(10 * time.Second); !idle(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the file is never finished")
+		}
+	}
+}
+
 // idleSave returns the save at name, as if its last WRITE was 40 s ago.
 func (a *timeoutApp) idleSave(name string) *SpoolEntry {
 	a.t.Helper()
@@ -569,7 +659,7 @@ func (a *timeoutApp) idleSave(name string) *SpoolEntry {
 	if !ok {
 		a.t.Fatal("the save is gone")
 	}
-	save.lastWrite.Store(time.Now().Add(-40 * time.Second).UnixNano())
+	save.lastWrite.Store(time.Now().Add(-40 * time.Second))
 	return save
 }
 

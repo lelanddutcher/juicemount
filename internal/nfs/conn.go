@@ -528,6 +528,14 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 		}
 		return c.err(ctx, w, &ResponseCodeProcUnavailableError{})
 	}
+	var resendKey uint64
+	var resendNoted bool
+	if w.req.Header.Prog == nfsServiceID {
+		resendKey, resendNoted, w.resent, w.resentFile = c.Server.Resends.begin(w.req)
+		if resendNoted {
+			w.noteFile = func(file uint64) { c.Server.Resends.noteFile(resendKey, file) }
+		}
+	}
 	body, _ := w.req.Body.(*bytes.Reader)
 	var begin int64
 	if body != nil {
@@ -564,6 +572,10 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 		// Count it: a JUKEBOX reply is a "success" to the latency metrics, so a
 		// retry storm (the "error 100060" mechanism) is otherwise invisible.
 		recordJukebox(inflightOpName(w.req))
+	}
+	if resendNoted {
+		var status *NFSStatusError
+		c.Server.Resends.end(resendKey, !(errors.As(appError, &status) && status.NFSStatus == NFSStatusJukebox))
 	}
 	if drainErr := w.drain(ctx); drainErr != nil {
 		return drainErr
@@ -628,7 +640,14 @@ type response struct {
 	err       error
 	errorFmt  func(error) RPCError
 	req       *request
-	slot      *writeSlot // of a WRITE; nil: the server has no limit for them
+	// resent: the run before the last crash had received this request and not
+	// answered it (resend_log.go). If the handler can prove that it was done
+	// then, "done" is the answer. resentFile is what that run noted with
+	// noteFile, which is nil when no log is kept.
+	resent     bool
+	resentFile uint64
+	noteFile   func(file uint64)
+	slot       *writeSlot // of a WRITE; nil: the server has no limit for them
 }
 
 // writeSlot is the place of a WRITE among those that run. A WRITE that waits for

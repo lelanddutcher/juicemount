@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func belowPunchFixture(t *testing.T) (*SpoolEntry, string) {
@@ -172,12 +173,12 @@ func TestWriteBelowPunchedEndInvalidatesTheStreamingHash(t *testing.T) {
 // finalizing under it would end the file mid-rewrite.
 func TestWriteBelowPunchedEndCountsAsWriterActivity(t *testing.T) {
 	e, _ := belowPunchFixture(t)
-	e.lastWrite.Store(0)
+	e.lastWrite.Store(time.Time{})
 
 	if _, err := e.WriteAt([]byte("NEWDATA!"), 4096); err != nil {
 		t.Fatal(err)
 	}
-	if e.lastWrite.Load() == 0 {
+	if e.lastWrite.Load().IsZero() {
 		t.Error("a below-punch write did not stamp lastWrite — the idle sweeper " +
 			"would treat an actively-rewriting entry as quiescent and finalize it " +
 			"mid-rewrite")

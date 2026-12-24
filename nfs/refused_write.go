@@ -134,6 +134,21 @@ func (jfs *juiceFS) noteWait(err error) {
 	}
 }
 
+// holdForLate keeps the save at name open for a WRITE that was told to come later
+// for another reason than a refusal: the name was busy for too long. The client
+// waits before it sends it again, longer than the save's idle time. Closed
+// before that, the save is uploaded with a hole, and the WRITE gets an error.
+func (jfs *juiceFS) holdForLate(name string, err error) {
+	if jfs.write == nil || !errors.Is(err, errFUSETimeout) || errors.Is(err, metadata.ErrMirrorConflict) {
+		return
+	}
+	if spool := jfs.handler.spool.Load(); spool != nil {
+		if save, ok := spool.LookupActive(cleanNamespaceName(name)); ok && !save.IsClosed() {
+			save.awaitWrite(jfs.file, jfs.write, time.Now().Add(refusedWriteGap))
+		}
+	}
+}
+
 // sendAgain answers a WRITE or truncate of name that failed with err before it
 // changed anything. The caller owns the name.
 func (jfs *juiceFS) sendAgain(name string, err error) error {
@@ -181,6 +196,18 @@ type awaitedWrites struct {
 	mu   sync.Mutex
 	list []awaitedWrite
 	more time.Time // the end for those that had no room
+	// answer: the CREATE of this save may have been told to come later. Its
+	// program has not begun to write, and an empty file must not go up meanwhile.
+	answer time.Time
+}
+
+func (e *SpoolEntry) holdForAnswer(hold bool) {
+	a := &e.awaited
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.answer = (time.Time{}); hold {
+		a.answer = time.Now().Add(refusedWriteGap)
+	}
 }
 
 func (e *SpoolEntry) awaitWrite(file uint64, bytes *byteRange, until time.Time) {
@@ -236,7 +263,7 @@ func (e *SpoolEntry) awaitsWrite() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
-	return now.Before(a.more) || slices.ContainsFunc(a.list, func(w awaitedWrite) bool { return now.Before(w.until) })
+	return now.Before(a.answer) || now.Before(a.more) || slices.ContainsFunc(a.list, func(w awaitedWrite) bool { return now.Before(w.until) })
 }
 
 // checkResend refuses a WRITE through a handle that got "try later", if the name

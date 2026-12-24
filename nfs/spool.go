@@ -76,6 +76,17 @@ type SpoolStore struct {
 	used     atomic.Int64
 	meta     *metadata.SpoolStore
 	index    *SpoolIndex
+	// renamed: saves whose rename a crash may have cut in two (spool_resume.go).
+	renamedMu sync.Mutex
+	renamed   []renamedSave
+	// reopenedBusy: when a WRITE or COMMIT last came for any save that was
+	// opened again after a crash. See waitsForClientLocked.
+	reopenedBusy moment
+	// ended: the notes of saves that ended, and their dates (spool_ended.go).
+	ended *endedLog
+	// dbID: see databaseID.
+	dbIDOnce sync.Once
+	dbID     uint64
 	// Per-store accounting only: a historical cleaned receipt never creates a
 	// refund. Boot reconstructs this alongside used, before serving.
 	replacementCleanupCharges sync.Map // row ID -> replacementCleanupCharge
@@ -361,6 +372,7 @@ func NewSpoolStore(root string, capacity int64, meta *metadata.SpoolStore) (*Spo
 		escalateAfter: DefaultStuckEscalationWindow,
 	}
 	s.hashFileOnRecovery = s.hashSpoolFileWatched
+	s.ended = newEndedLog(root, s.liveSaves)
 	// Seed the live ceiling synchronously, before anyone can admit a byte.
 	// cachedCeiling's single-flight is non-blocking, so a caller that loses the
 	// TryLock race falls through to whatever capCeiling holds — and the zero
@@ -715,7 +727,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				// the sweeper won't finalize it out from under this open.
 				admit := func() {
 					existing.refcount++
-					existing.lastWrite.Store(time.Now().UnixNano())
+					existing.lastWrite.Store(time.Now())
 				}
 				var admitErr error
 				if continuation.Legacy {
@@ -867,8 +879,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		// timestamp. SHA prefix avoids filesystem-path-character issues
 		// (slashes, spaces, unicode). Timestamp suffix avoids collisions on
 		// rapid re-opens after a Delete.
-		h := sha256.Sum256([]byte(nfsPath))
-		basename := hex.EncodeToString(h[:8]) + fmt.Sprintf("-%d", time.Now().UnixMicro())
+		basename := spoolFilePrefix(nfsPath) + strconv.FormatInt(time.Now().UnixMicro(), 10)
 		spoolFile := filepath.Join(s.root, SpoolFilesSubdir, basename)
 
 		// H-8B: record what this write replaces (or "absent"), so the drain
@@ -900,17 +911,27 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			hashValid: true,
 			store:     s,
 			refcount:  1,
+			rec:       recordState{size: -1},
+			base:      probedBase,
+			epoch:     probedEpoch,
 		}
 		entry.initialIdentity, _ = liveSpoolIdentity(f)
 		entry.cohortID.Store(id)
 		entry.writing.Store(true)
-		entry.lastWrite.Store(time.Now().UnixNano())
+		entry.lastWrite.Store(time.Now())
 		entry.readDateLocked()
 		s.index.Insert(nfsPath, entry)
 		s.revokeConflictRead(nfsPath)
 		shard.Unlock()
 		return entry, nil
 	}
+}
+
+// spoolFilePrefix begins the name of a local copy: it comes from the name that
+// the save was opened under.
+func spoolFilePrefix(nfsPath string) string {
+	h := sha256.Sum256([]byte(nfsPath))
+	return hex.EncodeToString(h[:8]) + "-"
 }
 
 // OpenWriteExpected admits only the active row resolved by the original NFS
@@ -940,7 +961,7 @@ func (s *SpoolStore) OpenWriteExpected(nfsPath string, expected *SpoolEntry, exp
 	}
 	admit := func() {
 		current.refcount++
-		current.lastWrite.Store(time.Now().UnixNano())
+		current.lastWrite.Store(time.Now())
 	}
 	if continuation.Legacy {
 		err = s.meta.AdmitLegacyActive(continuation, admit)
@@ -1019,8 +1040,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 			reserved = true
 		}
 
-		h := sha256.Sum256([]byte(nfsPath))
-		basename := hex.EncodeToString(h[:8]) + fmt.Sprintf("-%d", time.Now().UnixMicro())
+		basename := spoolFilePrefix(nfsPath) + strconv.FormatInt(time.Now().UnixMicro(), 10)
 		spoolFile := filepath.Join(s.root, SpoolFilesSubdir, basename)
 
 		id, err := s.meta.InsertWithBase(nfsPath, spoolFile, probedBase, probedEpoch)
@@ -1062,11 +1082,16 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 			hashValid:     true,
 			store:         s,
 			refcount:      1,
+			rec:           recordState{size: -1},
+			base:          probedBase,
+			epoch:         probedEpoch,
 		}
+		_ = entry.markOpenLocked() // not published yet, and it has no record
+		entry.noteFreshLocked(0, seed)
 		entry.initialIdentity, _ = liveSpoolIdentity(f)
 		entry.cohortID.Store(id)
 		entry.writing.Store(true)
-		entry.lastWrite.Store(time.Now().UnixNano())
+		entry.lastWrite.Store(time.Now())
 		entry.readDateLocked()
 		s.index.Insert(nfsPath, entry)
 		s.revokeConflictRead(nfsPath)
@@ -1107,7 +1132,14 @@ func (s *SpoolStore) sweepOnce(idle time.Duration) int {
 	// genuinely-idle entry → drains. Orderly shutdown separately proves complete
 	// received images after quiescence. Boot holds unproved writing rows; a
 	// pathname hash alone cannot establish that every byte was received.
+	//
+	// So the row stays open, but the save's record says that it was idle for the
+	// usual time: after a kill or a power cut offline, hours of finished saves are
+	// there again. A WRITE that comes later takes that word back.
 	if pin.IsOffline() {
+		for _, e := range s.index.Snapshot() {
+			e.endIfIdle(idle)
+		}
 		return 0
 	}
 	entries := s.index.Snapshot()
@@ -1368,6 +1400,7 @@ func (s *SpoolStore) Meta() *metadata.SpoolStore { return s.meta }
 // must close them first. Idempotent.
 func (s *SpoolStore) Stop() {
 	s.closed.Store(true)
+	s.ended.stop()
 	if s.manifest != nil {
 		_ = s.manifest.Close()
 	}
@@ -1490,10 +1523,16 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		s.readUntil.Store(time.Now().Add(spoolReadBudget).UnixNano())
 		defer s.readUntil.Store(0)
 	}
+	s.ended.load()
 	if err := s.setAsidePrivateBirths(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
 	if err := s.meta.SetAsideFaults(); err != nil {
+		return report, fmt.Errorf("recover: %w", err)
+	}
+
+	named, err := s.adoptLostRows(ctx)
+	if err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
 
@@ -1530,12 +1569,13 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		r.DrainState, r.QualificationHold = metadata.DrainFailed, reason
 		return nil
 	}
-	proven := make(map[int64]bool) // rows whose checksum this run compared
+	proven := make(map[int64]bool)          // rows whose checksum this run compared
+	reopened := make(map[int64]*SpoolEntry) // saves that were open, and are again
 	for _, r := range rows {
 		compared, err := s.checkReplacementRecovery(ctx, r)
 		proven[r.ID] = compared
 		if err != nil {
-			if err := setAside(r, "This save replaces a file on the server, and its record on this Mac is damaged or not complete.", err); err != nil {
+			if err := setAside(r, savedReplacementDamaged, err); err != nil {
 				return report, fmt.Errorf("recover: %w", err)
 			}
 		}
@@ -1576,8 +1616,13 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				if osLitter[d.Name()] {
 					continue
 				}
-				// Spool names are one-way hashes, so the volume path is unknown.
-				unowned = append(unowned, asideFile(full, full, "", "This file is in the folder for waiting uploads, but this Mac has no record of its save."))
+				// Spool names are one-way hashes, so the volume path is unknown,
+				// unless the copy itself says it (adoptLostRows).
+				reason := "This file is in the folder for waiting uploads, but this Mac has no record of its save."
+				if named[full] != "" {
+					reason = savedWithoutRow
+				}
+				unowned = append(unowned, asideFile(full, full, named[full], reason))
 				report.SetAside++
 				continue
 			}
@@ -1638,13 +1683,17 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			return nil
 		}
 		if witness, err := s.meta.ReplacementWitness(r); err != nil {
-			return report, err
+			if err := setAside(r, savedReplacementDamaged, err); err != nil {
+				return report, fmt.Errorf("recover: %w", err)
+			}
+			continue
 		} else if witness != nil && r.DrainState == metadata.DrainDone {
 			journal, err := s.meta.ReplacementPublication(r)
-			if err != nil || journal == nil {
-				return report, metadata.ErrMirrorConflict
+			phase := ""
+			if err == nil && journal != nil {
+				phase = journal.Phase
 			}
-			switch journal.Phase {
+			switch phase {
 			case metadata.ReplacementPublicationSettled:
 				// checkReplacementRecovery verified exact private custody before
 				// reset, and the cleanup compares the checksum again. Retain capacity; normal cache reads own serving.
@@ -1653,7 +1702,9 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			case metadata.ReplacementPublicationCleaned:
 				// Historical receipt: preserve any unexpected file at this name.
 			default:
-				return report, metadata.ErrMirrorConflict
+				if err := setAside(r, savedReplacementDamaged, errors.Join(err, metadata.ErrMirrorConflict)); err != nil {
+					return report, fmt.Errorf("recover: %w", err)
+				}
 			}
 			continue // never run generic DONE pathname cleanup
 		}
@@ -1670,12 +1721,38 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		switch r.DrainState {
 		case metadata.DrainWriting:
 			if s.meta.Owner() != nil {
-				// The row never finalized a digest or durable written extents.
-				// A size-matching sparse file can still contain fabricated zeros.
-				if err := setAside(r, savedButUnproved, errors.New("still writing at exit")); err != nil {
-					return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+				// The row has no digest. Only the record of its local copy says
+				// which bytes were written: a sparse file of the right size can
+				// still hold zeros that nobody wrote (spool_resume.go).
+				if s.meta.Owner().CreateWasOpen(r.NFSPath) && s.createWasCut(r) {
+					// The service died inside CREATE (the request log has it
+					// without an answer), before the file was in the folder
+					// list: no byte was ever accepted. The client sends CREATE
+					// again; a row that is set aside would refuse it.
+					log.Printf("spool recover: row %d (%s) was not a file yet; removed", r.ID, r.NFSPath)
+					err := os.Remove(r.SpoolFile)
+					if err == nil || os.IsNotExist(err) {
+						err = s.meta.Delete(r.ID)
+					}
+					if err != nil {
+						if err := setAside(r, savedButUnproved, err); err != nil {
+							return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+						}
+					}
+					report.WritingFailedRows++
+					continue
 				}
-				report.WritingFailedRows++
+				entry, reason, cause := s.reopenSave(r)
+				if entry == nil {
+					if err := setAside(r, reason, cause); err != nil {
+						return report, fmt.Errorf("recover interrupted row %d: %w", r.ID, err)
+					}
+					report.WritingFailedRows++
+					continue
+				}
+				reopened[r.ID] = entry
+				s.used.Add(entry.writtenEnd)
+				report.WritingResumed++
 				continue
 			}
 			// RESUME the written data instead of discarding it. A crash / power
@@ -1710,7 +1787,9 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				}
 				report.WritingFailedRows++
 			} else if mErr := s.meta.MarkReady(r.ID, sz, sha); mErr != nil {
-				return report, fmt.Errorf("recover: resume writing row %d: %w", r.ID, mErr)
+				if err := setAside(r, savedButUnproved, mErr); err != nil {
+					return report, fmt.Errorf("recover: resume writing row %d: %w", r.ID, err)
+				}
 			} else {
 				s.used.Add(sz)
 				report.WritingResumed++
@@ -1718,9 +1797,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 
 		case metadata.DrainReady:
 			if !fileExists {
-				if pruned, err := s.pruneMissingDerivative(r, &report); err != nil {
-					return report, err
-				} else if pruned {
+				if s.pruneMissingDerivative(r, &report) {
 					continue
 				}
 				if err := fail("ready-state row missing spool file after crash"); err != nil {
@@ -1735,9 +1812,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 
 		case metadata.DrainDraining:
 			if !fileExists {
-				if pruned, err := s.pruneMissingDerivative(r, &report); err != nil {
-					return report, err
-				} else if pruned {
+				if s.pruneMissingDerivative(r, &report) {
 					continue
 				}
 				if err := fail("draining-state row missing spool file after crash"); err != nil {
@@ -1790,9 +1865,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			//   • ambiguous (row.Size > 0 but size mismatch): PRESERVE, leave
 			//     failed for the operator. We do not delete >0 finalized bytes.
 			if !fileExists {
-				if _, err := s.pruneMissingDerivative(r, &report); err != nil {
-					return report, err
-				}
+				s.pruneMissingDerivative(r, &report)
 				break // already lost upstream; nothing on disk to recover
 			}
 			fi, statErr := os.Stat(r.SpoolFile)
@@ -1876,7 +1949,10 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			}
 		}
 	}
-	if err := s.restoreReadAuthority(ctx, latest, proven, &report); err != nil {
+	if err := s.restoreReadAuthority(ctx, latest, proven, reopened, &report); err != nil {
+		for _, e := range reopened {
+			_ = e.file.Close()
+		}
 		return report, err
 	}
 	if report.StaleDerivativesPruned > 0 {
@@ -1893,7 +1969,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 // restoreReadAuthority runs before SetSpool publishes this store to NFS. It
 // validates the latest durable source once, then installs an O(1) RAM shadow;
 // no read request ever needs SQLite or a backend probe to find saved bytes.
-func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string]int64, proven map[int64]bool, report *RecoveryReport) error {
+func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string]int64, proven map[int64]bool, reopened map[int64]*SpoolEntry, report *RecoveryReport) error {
 	if s.meta.Owner() == nil {
 		return nil
 	} // standalone scrubber has no NFS listener
@@ -1950,6 +2026,10 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			s.blockRead(r.NFSPath, r.ID)
 			continue // a copied save has no local read authority on this Mac
 		}
+		if e := reopened[r.ID]; e != nil && r.DrainState == metadata.DrainWriting {
+			s.index.Insert(r.NFSPath, e)
+			continue
+		}
 		if r.DrainState == metadata.DrainFailed {
 			qualified := false
 			if _, err := os.Lstat(r.SpoolFile); r.QualificationHold == "" && os.IsNotExist(err) {
@@ -1986,9 +2066,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			continue
 		}
 		if len(r.SHA256) != sha256.Size {
-			if pruned, err := s.pruneStaleDerivative(r, report, true, false); err != nil {
-				return err
-			} else if pruned {
+			if s.pruneStaleDerivative(r, report, true, false) {
 				continue
 			}
 			if err := hold(r, savedButUnproved, errors.New("no recorded checksum")); err != nil {
@@ -2011,9 +2089,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			continue
 		}
 		if err != nil || size != r.Size || !bytes.Equal(sha, r.SHA256) {
-			if pruned, pErr := s.pruneStaleDerivative(r, report, true, false); pErr != nil {
-				return pErr
-			} else if pruned {
+			if s.pruneStaleDerivative(r, report, true, false) {
 				continue
 			}
 			// Preserve every byte for the operator; refuse the stale backend
@@ -2029,9 +2105,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 		}
 		e, reason, cause := s.waitingEntry(r)
 		if cause != nil {
-			if pruned, pErr := s.pruneStaleDerivative(r, report, true, false); pErr != nil {
-				return pErr
-			} else if pruned {
+			if s.pruneStaleDerivative(r, report, true, false) {
 				continue
 			}
 			if err := hold(r, reason, cause); err != nil {
@@ -2084,57 +2158,59 @@ func (s *SpoolStore) privateSpoolLeaf(file string) (string, bool) {
 // missing-file path of the next boot. accounted says whether recovery already
 // charged r.Size to s.used; requireAbsent restricts pruning to rows whose file
 // is confirmed gone.
-func (s *SpoolStore) pruneStaleDerivative(r *metadata.SpoolRow, report *RecoveryReport, accounted, requireAbsent bool) (bool, error) {
+func (s *SpoolStore) pruneStaleDerivative(r *metadata.SpoolRow, report *RecoveryReport, accounted, requireAbsent bool) bool {
 	if !isDerivativeSpoolPath(r.NFSPath) {
-		return false, nil
+		return false
 	}
 	base, ok := s.privateSpoolLeaf(r.SpoolFile)
 	if !ok {
-		return false, nil
+		return false
 	}
 	if w, err := s.meta.ReplacementWitness(r); err != nil || w != nil {
-		return false, nil
+		return false
 	}
 	rootFD, err := unix.Open(s.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return false, nil
+		return false
 	}
 	root := os.NewFile(uintptr(rootFD), s.root)
 	defer root.Close()
 	files, err := birthOpenDirectoryAt(root, SpoolFilesSubdir)
 	if err != nil {
-		return false, nil
+		return false
 	}
 	defer files.Close()
 	var st unix.Stat_t
 	switch err := unix.Fstatat(int(files.Fd()), base, &st, unix.AT_SYMLINK_NOFOLLOW); {
 	case err == nil:
 		if requireAbsent || st.Mode&unix.S_IFMT != unix.S_IFREG {
-			return false, nil
+			return false
 		}
 		if err := unix.Unlinkat(int(files.Fd()), base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-			return false, fmt.Errorf("recover row %d: prune stale derivative file %s: %w", r.ID, r.SpoolFile, err)
+			log.Printf("spool recover: row %d (%s): stale derivative file %s stays: %v", r.ID, r.NFSPath, r.SpoolFile, err)
+			return false
 		}
 	case !errors.Is(err, unix.ENOENT):
-		return false, nil
+		return false
 	}
 	if err := s.meta.Delete(r.ID); err != nil {
-		return false, fmt.Errorf("recover row %d: prune stale derivative row %s: %w", r.ID, r.NFSPath, err)
+		log.Printf("spool recover: stale derivative row %d (%s) stays: %v", r.ID, r.NFSPath, err)
+		return false
 	}
 	if accounted {
 		s.releaseCapacity(r.Size)
 	}
 	report.StaleDerivativesPruned++
 	log.Printf("spool recover: WARN pruned stale derivative row %d %s (spool file %s)", r.ID, r.NFSPath, r.SpoolFile)
-	return true, nil
+	return true
 }
 
 // pruneMissingDerivative finishes retiring a derivative row whose private file
 // is already gone (e.g. a crash between unlink and row delete) so it is not
 // failed, held and read-faulted on every boot. No capacity was charged for it.
-func (s *SpoolStore) pruneMissingDerivative(r *metadata.SpoolRow, report *RecoveryReport) (bool, error) {
+func (s *SpoolStore) pruneMissingDerivative(r *metadata.SpoolRow, report *RecoveryReport) bool {
 	if s.meta.Owner() == nil {
-		return false, nil
+		return false
 	}
 	return s.pruneStaleDerivative(r, report, false, true)
 }
@@ -3112,7 +3188,7 @@ type SpoolEntry struct {
 	// lastWrite is atomic Unix-nanoseconds of the last writer activity (an
 	// open, a write, a wait for space). It decides when the save is finished
 	// and is not a date to show: that is date.
-	lastWrite atomic.Int64
+	lastWrite moment
 
 	// date is the save's date, the one its local copy has (save_date.go). nil:
 	// not read yet. wanted is one that the local copy cannot take.
@@ -3211,6 +3287,13 @@ type SpoolEntry struct {
 	// FDPool.evictLoop handles the same per-RPC open/close churn for fds.
 	refcount int
 	store    *SpoolStore
+
+	// rec is what the entry keeps for the record of an open save
+	// (spool_record.go). Guarded by mu.
+	rec recordState
+	// base and epoch are what the row got when it was made, for the record.
+	base  metadata.SpoolBase
+	epoch uint64
 }
 
 // ID returns the SQLite spool_entries.id this entry is bound to. Locked:
@@ -3331,7 +3414,7 @@ func (e *SpoolEntry) writeBelowPunchedLocked(p []byte, off int64) (int, error) {
 	// writtenEnd / contiguousEnd are deliberately NOT touched: they describe the
 	// SPOOL file's extent, and these bytes are not going there.
 	e.hashValid = false
-	e.lastWrite.Store(time.Now().UnixNano())
+	e.lastWrite.Store(time.Now())
 	e.noteDate(time.Now()) // the bytes do not go to the local copy
 	e.keepDateLocked()
 
@@ -3540,13 +3623,22 @@ func (e *SpoolEntry) SealedEnd() int64 {
 // WriteAt only reaches the OS page cache). No-op once closed. Without this,
 // onCommit was a lie — a client told its fsync succeeded could lose
 // acknowledged bytes on power loss before the idle sweeper's finalize fsync.
-func (e *SpoolEntry) Sync() error {
+func (e *SpoolEntry) Sync() error { return e.syncAs(false) }
+
+// SyncWrite is Sync for a WRITE that asks for stable storage itself. Its answer
+// says as much about the bytes, but less about the end of the save (askedLocked).
+func (e *SpoolEntry) SyncWrite() error { return e.syncAs(true) }
+
+func (e *SpoolEntry) syncAs(byWrite bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.rec.byWrite = byWrite
+	defer func() { e.rec.byWrite = false }()
 	if e.closed || e.file == nil {
 		return nil
 	}
-	return e.file.Sync()
+	e.noteReopenedBusy()
+	return e.commitLocked(false)
 }
 
 // cancelClose marks the entry closed and closes its fd. Used by CancelForDelete
@@ -3584,7 +3676,7 @@ func (e *SpoolEntry) Inode() uint64 { return e.inode.Load() }
 // LastWrite returns the time of the last writer activity. ModTime is the date
 // to show.
 func (e *SpoolEntry) LastWrite() time.Time {
-	return time.Unix(0, e.lastWrite.Load())
+	return e.lastWrite.Load()
 }
 
 // SHA256 returns the final streaming SHA-256 hash. Returns nil if Close
@@ -3772,7 +3864,7 @@ func (e *SpoolEntry) logInflightJukebox(name string, off, cend, wend int64) {
 	jmlog.Warn("spool: in-flight read JUKEBOX-held (offset past contiguous prefix)",
 		"path", name, "off", off, "contiguous_end", cend, "written_end", wend,
 		"gap", wend-cend,
-		"since_last_write_ms", time.Since(time.Unix(0, e.lastWrite.Load())).Milliseconds())
+		"since_last_write_ms", time.Since(e.lastWrite.Load()).Milliseconds())
 }
 
 func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
@@ -3830,7 +3922,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 			// well past the 10-min escalation window). lastWrite is atomic, safe
 			// to store with e.mu released.
 			if !e.store.reserveCapacityOrWait(reserved, func() {
-				e.lastWrite.Store(time.Now().UnixNano())
+				e.lastWrite.Store(time.Now())
 			}) {
 				return 0, ErrSpoolFull
 			}
@@ -3848,8 +3940,18 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	// good save ("sha mismatch (spool)") and refuse every later write to it.
 	outOfOrder := off != e.writtenEnd
 
+	if err := e.beforeChangeLocked(); err != nil {
+		if reserved > 0 {
+			e.store.releaseCapacity(reserved)
+		}
+		e.mu.Unlock()
+		return 0, err
+	}
+	e.rec.resent, e.rec.reserved = true, e.rec.grown
+	e.noteReopenedBusy()
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
+		e.noteFreshLocked(off, p[:n])
 		e.readDateLocked()
 		end := off + int64(n)
 		if end > e.writtenEnd {
@@ -3858,7 +3960,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 				e.store.releaseCapacity(reserved - actualDelta)
 			}
 			e.writtenEnd = end
-			e.lastWrite.Store(time.Now().UnixNano())
+			e.lastWrite.Store(time.Now())
 		} else if reserved > 0 {
 			// Wrote bytes but did not extend writtenEnd — release the
 			// whole reservation since we never actually grew the file.
@@ -3919,6 +4021,22 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	if size == e.writtenEnd {
 		return nil
 	}
+	if err := e.beforeChangeLocked(); err != nil {
+		return err
+	}
+	// The client does not send a change of the size again: the record takes it
+	// now. What it added is known: zeros.
+	was := e.writtenEnd
+	defer func() {
+		if retErr == nil {
+			e.rec.durable = clipExtents(e.rec.durable, size)
+			e.rec.fresh = clipFresh(e.rec.fresh, size)
+			if size > was {
+				e.rec.durable, e.rec.grown = insertExtent(e.rec.durable, was, size), true
+			}
+			retErr = e.softRecordLocked()
+		}
+	}()
 	if size > e.writtenEnd {
 		delta := size - e.writtenEnd
 		if !e.store.tryReserveCapacity(delta) {
@@ -3950,7 +4068,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	e.hashValid = false
 	// Truncate is writer activity: bump quiescence so the sweeper doesn't
 	// finalize between a client's ftruncate and its first WRITE.
-	e.lastWrite.Store(time.Now().UnixNano())
+	e.lastWrite.Store(time.Now())
 	e.readDateLocked()
 	return nil
 }
@@ -4059,8 +4177,34 @@ func (e *SpoolEntry) MarkCommitted() {
 
 func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	e.mu.Lock()
-	if e.closed || e.refcount != 0 || e.awaitsWrite() {
+	if !e.idleLocked(idle) {
 		e.mu.Unlock()
+		return false
+	}
+	_ = e.finalizeLocked() // releases e.mu
+	return true
+}
+
+// endIfIdle writes the record of the save's own close, once, and the save stays open.
+func (e *SpoolEntry) endIfIdle(idle time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.file == nil || e.shutdownSealed || e.rec.idleSaid || e.endedAlone() || e.rec.off || e.punchedEnd != 0 || !e.idleLocked(idle) {
+		return
+	}
+	if !e.rec.ends && time.Since(e.lastWrite.Load()) < idle {
+		return // only silence says that it ended: the whole idle time, not the short one
+	}
+	if err := e.commitLocked(true); err != nil {
+		jmlog.Warn("spool: the record of a save that ended offline could not be written", "path", e.nfsPath, "error", err.Error())
+		return
+	}
+	e.rec.idleSaid = true
+}
+
+// idleLocked is the rule for the end of a save. The caller holds e.mu.
+func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
+	if e.closed || e.refcount != 0 || e.awaitsWrite() || e.rec.openEnded || !e.gapsOverLocked() {
 		return false
 	}
 	// #105 fast finalize: a COMMITted entry (the client explicitly asked for
@@ -4075,12 +4219,7 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	if (e.committed || small) && smallSpoolFinalizeIdle < effIdle {
 		effIdle = smallSpoolFinalizeIdle
 	}
-	if time.Since(time.Unix(0, e.lastWrite.Load())) < effIdle {
-		e.mu.Unlock()
-		return false
-	}
-	_ = e.finalizeLocked() // releases e.mu
-	return true
+	return time.Since(e.lastWrite.Load()) >= effIdle && !e.waitsForClientLocked(effIdle)
 }
 
 // escalateIfStuck force-finalizes an entry whose write handles leaked: it
@@ -4097,7 +4236,7 @@ func (e *SpoolEntry) escalateIfStuck(window time.Duration) bool {
 		e.mu.Unlock()
 		return false
 	}
-	idleFor := time.Since(time.Unix(0, e.lastWrite.Load()))
+	idleFor := time.Since(e.lastWrite.Load())
 	if idleFor < window {
 		e.mu.Unlock()
 		return false
@@ -4140,7 +4279,9 @@ func (e *SpoolEntry) finalizeLocked() error {
 	var firstErr error
 	if e.file != nil {
 		e.keepDateLocked()
-		if err := e.file.Sync(); err != nil {
+		// With its record: the save can be opened again later, and a crash
+		// after that must find what it holds now.
+		if err := e.commitLocked(true); err != nil {
 			firstErr = fmt.Errorf("spool: fsync: %w", err)
 		}
 		if err := e.file.Close(); err != nil && firstErr == nil {

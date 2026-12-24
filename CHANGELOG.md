@@ -274,6 +274,8 @@
   on the volume.
 - The pin list tells a file that has left its folder from one whose upload is
   still waiting.
+- At `direct`, reading or renaming a file in the first moment after a start no
+  longer gives an I/O error. The volume answers when its helper is ready.
 - At `direct`, after a crash of the background service, the new helper starts
   only when the old one has sent its last writes and is gone (at most 30 s).
   Before, both ran at once, and the old one could write older bytes over a save
@@ -345,6 +347,30 @@
 - Reading a file in the moment in which its upload ends gives the file. The
   application could get "input/output error" or "no such file" for a file that
   was there.
+- Files that a program had finished when the app's background service crashed,
+  or when the Mac lost power, are in their folders afterwards and are
+  uploaded. Until now every file of the last six seconds was set aside, and
+  its folder showed 0 bytes. With each "make this safe" of macOS the service
+  now notes on the local copy which bytes are safe, in the same write to the
+  disk. The volume itself is mounted again after a crash, as before: a program
+  that was in the middle of a file gets an error.
+- The same holds offline. While the Mac had no link, no save counted as
+  finished, so a crash or a power cut put aside everything that was saved
+  since the link went.
+- Half a file does not become the file on the server. macOS also asks to make
+  bytes safe in the middle of a large copy. So the service uploads a file after
+  a crash only when something else shows that its program had ended: its last
+  piece was sent, it got its date or its last name, or nothing came for five
+  seconds. A file in doubt is set aside with all its bytes, and the app says so.
+- One damaged or unknown file among those that wait for their upload no longer
+  keeps the volume from starting. It is set aside with its name.
+- The dates of files that wait for their upload are safe one second after they
+  are set, also in a power cut. A new mode is safe at once.
+- A new folder no longer fails with "file exists" when the service answered
+  "try again later" to the first request and macOS sent it again.
+- A program that keeps a backup of its file (Blender does) no longer gets a
+  "conflict" copy of the backup when it saves again before its last save was
+  uploaded. The waiting save replaces exactly the older backup on the server.
 
 ### Server
 

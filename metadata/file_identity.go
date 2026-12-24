@@ -3,6 +3,7 @@ package metadata
 import (
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ONE FILE, SEVERAL INODE NUMBERS.
@@ -79,7 +80,7 @@ func (f *fileIdentities) onVolume(inode uint64) (now uint64, known bool) {
 	return f.now(file), known
 }
 
-// forget drops what is known for a local number.
+// forget drops what is known for a local number. The caller logs it.
 func (f *fileIdentities) forget(inode uint64) {
 	delete(f.local, inode)
 	delete(f.apart, inode)
@@ -104,6 +105,8 @@ func (s *Store) noteFileLocked(name string, inode, volumeInode uint64) {
 		if was != volumeInode { // a save of this file was uploaded as a new one
 			delete(f.apart, inode)
 			set(&f.local, inode, to)
+			s.logHandleLocked(logApartDrop, inode, 0, "")
+			s.logHandleLocked(logLocalSet, inode, to, "")
 		}
 		return
 	}
@@ -119,10 +122,13 @@ func (s *Store) noteFileLocked(name string, inode, volumeInode uint64) {
 			s.recordSyntheticHandleLocked(inode, name)
 		}
 		set(&f.local, inode, to)
+		s.logHandleLocked(logLocalSet, inode, to, "")
 		return
 	}
 	set(&f.newest, file, f.now(to))
 	set(&f.volume, to, file)
+	s.logHandleLocked(logNewestSet, file, f.now(to), "")
+	s.logHandleLocked(logVolumeSet, to, file, "")
 }
 
 // NoteFileInode records that the file at name, which the mirror and its handles
@@ -160,6 +166,8 @@ func (s *Store) noteApartLocked(name string, inode, volumeInode uint64) {
 	s.recordSyntheticHandleLocked(inode, name)
 	delete(s.fileInodes.local, inode)
 	set(&s.fileInodes.apart, inode, volumeInode)
+	s.logHandleLocked(logLocalDrop, inode, 0, "")
+	s.logHandleLocked(logApartSet, inode, volumeInode, "")
 }
 
 // volumeOnly is onVolume for a local number. A number of the volume is itself.
@@ -211,4 +219,40 @@ func (s *Store) FileOnVolume(inode uint64) (uint64, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.fileInodes.onVolume(inode)
+}
+
+// SetClientsKept records that this start serves the NFS export of the start
+// before, which ended without an orderly stop: its client can go on.
+func (s *Store) SetClientsKept(kept bool) { s.clientsKept.Store(kept) }
+
+// ClientsKept reports what SetClientsKept recorded.
+func (s *Store) ClientsKept() bool { return s.clientsKept.Load() }
+
+// SetOpenCreates records which CREATE requests the run before had received and
+// not answered when it died. was reports it for a path.
+func (s *Store) SetOpenCreates(was func(path string) bool) { s.openCreates.Store(&was) }
+
+// CreateWasOpen reports that the run before died inside a CREATE of path.
+func (s *Store) CreateWasOpen(path string) bool {
+	was := s.openCreates.Load()
+	return was != nil && (*was)(path)
+}
+
+// NoteClientRequest records that an NFS client has sent a request to this
+// start. A client that kept its mount over a crash sends its open requests
+// again from this moment.
+func (s *Store) NoteClientRequest() {
+	if s.clientBack.Load() == nil {
+		now := time.Now()
+		s.clientBack.CompareAndSwap(nil, &now)
+	}
+}
+
+// ClientBack reports when NoteClientRequest was first called, the zero time if
+// never. It has the steady clock, for time.Since.
+func (s *Store) ClientBack() time.Time {
+	if at := s.clientBack.Load(); at != nil {
+		return *at
+	}
+	return time.Time{}
 }

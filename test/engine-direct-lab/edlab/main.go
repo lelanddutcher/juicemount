@@ -68,22 +68,29 @@ type options struct {
 	change       string
 	rounds       int
 	env          []string // added to the server's environment
+	journal      string   // powerwrite, powercheck: the journal of calls
+	cutNS        int64    // powercheck: the moment of the mark (UnixNano)
 }
 
 type caseFunc func(*lab, *result)
 
 var cases = map[string]caseFunc{
-	"rewrite":  caseRewrite,
-	"kill":     caseKill,
-	"busy":     caseBusy,
-	"flags":    caseFlags,
-	"pins":     casePins,
-	"replace":  caseReplace,
-	"rename":   caseRename,
-	"spool":    caseSpool,
-	"freeze":   caseFreeze,
-	"linkdown": caseLinkDown,
-	"restart":  caseRestart,
+	"rewrite":    caseRewrite,
+	"kill":       caseKill,
+	"busy":       caseBusy,
+	"flags":      caseFlags,
+	"pins":       casePins,
+	"replace":    caseReplace,
+	"rename":     caseRename,
+	"spool":      caseSpool,
+	"freeze":     caseFreeze,
+	"linkdown":   caseLinkDown,
+	"restart":    caseRestart,
+	"crash":      caseCrash,
+	"crashdone":  caseCrashDone,
+	"speed":      caseSpeed,
+	"powerwrite": casePowerWrite,
+	"powercheck": casePowerCheck,
 
 	"pinchange":   casePinChange,
 	"folders":     caseFolders,
@@ -106,6 +113,8 @@ func main() {
 		}
 	case "hold":
 		hold(os.Args[2:])
+	case "noio":
+		noIO(os.Args[2:])
 	case "case":
 		os.Exit(runCase(os.Args[2:]))
 	case "summary":
@@ -152,6 +161,8 @@ func runCase(args []string) int {
 	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read; reopen: the pause (31s)")
 	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait")
+	fs.StringVar(&o.journal, "journal", "", "powerwrite, powercheck: the journal of calls, outside the server's state")
+	fs.Int64Var(&o.cutNS, "cut", 0, "powercheck: the moment of the cut, in ns since 1970")
 	fs.StringVar(&o.change, "change", "replace", "pinchange: what the teammate does: "+strings.Join(pinChanges, ", "))
 	fs.IntVar(&o.rounds, "rounds", 10, "pinchange: how many folders are pinned; reopen: how many pauses")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
@@ -172,7 +183,11 @@ func runCase(args []string) int {
 	r := &result{Case: *name, Arm: o.arm, Profile: o.profile, Run: o.run, Long: o.long, Broken: o.broken, Numbers: map[string]any{}}
 	start := time.Now()
 	l := newLab(o, *name)
-	l.cleanSlate()
+	if *name == "powercheck" {
+		l.keptSlate() // the state is what the cut left
+	} else {
+		l.cleanSlate()
+	}
 	func() {
 		defer func() {
 			if p := recover(); p != nil {

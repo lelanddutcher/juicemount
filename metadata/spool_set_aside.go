@@ -138,7 +138,11 @@ func (s *SpoolStore) RecordSetAsideFiles(files []SetAsideFile) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.recordSetAsideFilesLocked(files); err != nil {
+	err := s.recordSetAsideFilesLocked(files)
+	if owner := s.owner.Load(); err == nil && owner != nil {
+		err = owner.FlushLog() // on macOS the commit itself stops at the cache of the disk
+	}
+	if err != nil {
 		return fmt.Errorf("record %d set-aside file(s): %w", len(files), err)
 	}
 	jmlog.Warn("spool: files set aside; the volume starts", "count", len(files),
@@ -163,7 +167,9 @@ func (s *SpoolStore) recordSetAsideFilesLocked(files []SetAsideFile) error {
 	defer tx.Rollback()
 	for _, f := range files {
 		if _, err := tx.Exec(`INSERT INTO set_aside_files(file,path,size,reason,created_at) VALUES(?,?,?,?,?)
- ON CONFLICT(file) DO UPDATE SET path=excluded.path,size=excluded.size,reason=excluded.reason`,
+ ON CONFLICT(file) DO UPDATE SET size=excluded.size,
+ reason=CASE WHEN excluded.path='' AND path<>'' THEN reason ELSE excluded.reason END,
+ path=CASE WHEN excluded.path='' THEN path ELSE excluded.path END`,
 			f.File, f.Path, f.Size, f.Reason, time.Now().Unix()); err != nil {
 			return err
 		}

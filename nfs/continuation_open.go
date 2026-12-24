@@ -53,6 +53,7 @@ func (fs *continuationFS) OpenFile(name string, flag int, perm os.FileMode) (bil
 	})
 	if err != nil {
 		fs.noteWait(err)
+		fs.holdForLate(fs.path, err)
 		return nil, err
 	}
 	defer release()

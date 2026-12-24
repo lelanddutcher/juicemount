@@ -36,6 +36,10 @@ import (
 // JuiceMountHandler implements the go-nfs Handler interface, serving
 // metadata from SQLite and proxying file I/O to JuiceFS FUSE.
 type JuiceMountHandler struct {
+	// exportStateDir: where the export is kept across a crash; "" if it is not.
+	exportStateDir string
+	// resends: the requests of the run before a crash (internal/nfs/resend_log.go).
+	resends        *nfslib.ResendLog
 	export         exportIdentity // immutable for this handler/server lifetime
 	store          *metadata.Store
 	fusePath       string                 // path to hidden JuiceFS FUSE mount
@@ -974,6 +978,9 @@ type handlerOptions struct {
 	nativePreviewWarmSet bool
 	nativePreviewWarm    bool
 	exportName           string
+	exportStateDir       string
+	exportVolume         string
+	exportMounted        func(exportPath string) bool
 	engine               Engine
 }
 
@@ -1008,6 +1015,16 @@ func WithMemBufLimits(thresholdBytes, budgetBytes int64) HandlerOption {
 	}
 }
 
+// WithExportState names the folder beside the database where the export and
+// its handles are kept while the service runs, so that a start after a crash
+// serves the same export if its mount is still there (export_state.go). An empty
+// folder: a new export at each start.
+func WithExportState(c Config) HandlerOption {
+	return func(o *handlerOptions) {
+		o.exportStateDir, o.exportVolume, o.exportMounted = c.ExportStateDir, c.ExportVolume, c.ExportMounted
+	}
+}
+
 func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *JuiceMountHandler {
 	var ho handlerOptions
 	for _, opt := range opts {
@@ -1018,12 +1035,34 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		previewOptIn = []bool{ho.nativePreviewWarm}
 	}
 	fdPool := NewFDPool()
+	export, kept, died := newExportIdentityWithName(rand.Reader, ho.exportName), false, false
+	if store != nil && ho.exportStateDir != "" && keepExportEnabled() {
+		export, kept, died = loadOrMintExport(ho.exportStateDir,
+			exportRun{name: ho.exportName, volume: ho.exportVolume, mounted: ho.exportMounted}, rand.Reader)
+		if died {
+			store.SetOpenCreates(nfslib.OpenCreates(resendLogPath(ho.exportStateDir)))
+		}
+		if err := store.OpenHandleLog(handleLogPath(ho.exportStateDir), kept); err != nil {
+			jmlog.Warn("no handle log: files that are open when the service stops fail after it", "error", err.Error())
+		}
+	} else {
+		ho.exportStateDir = ""
+	}
+	if store != nil {
+		store.SetClientsKept(kept)
+	}
+	var resends *nfslib.ResendLog
+	if ho.exportStateDir != "" {
+		resends, _ = nfslib.OpenResendLog(resendLogPath(ho.exportStateDir), kept)
+	}
 	h := &JuiceMountHandler{
-		export:    newExportIdentityWithName(rand.Reader, ho.exportName),
-		store:     store,
-		fusePath:  fusePath,
-		fdPool:    fdPool,
-		readahead: NewReadaheadManager(fusePath, fdPool, netprofile.Default(), previewOptIn...),
+		export:         export,
+		exportStateDir: ho.exportStateDir,
+		resends:        resends,
+		store:          store,
+		fusePath:       fusePath,
+		fdPool:         fdPool,
+		readahead:      NewReadaheadManager(fusePath, fdPool, netprofile.Default(), previewOptIn...),
 		// NewMemoryBuffer maps <= 0 to the package defaults.
 		memBuf:                     NewMemoryBuffer(ho.memBufThreshold, ho.memBufBudget),
 		writeSizes:                 make(map[string]int64),
@@ -1602,6 +1641,11 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	// finish startup, so readers must see either nil or a complete spool setup.
 	h.drainer.Store(drainer)
 	h.spool.Store(spool)
+	if spool != nil {
+		if saves := spool.takeRenamedSaves(); len(saves) > 0 {
+			go h.settleRenamedSaves(spool, saves)
+		}
+	}
 }
 
 // publishDrainedSize syncs the real drained size and backend mtime into the metadata cache. It
@@ -2515,6 +2559,7 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	if h.ownsEngine {
 		_ = h.engine.Close()
 	}
+	h.endExport()
 	h.stopDone = true
 	return true
 }
@@ -2689,6 +2734,9 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 
 // FromHandle resolves an NFS file handle back to a filesystem and path.
 func (h *JuiceMountHandler) FromHandle(handle []byte) (billy.Filesystem, []string, error) {
+	if h.store != nil {
+		h.store.NoteClientRequest()
+	}
 	return h.fromHandle(handle, metadata.WaitName)
 }
 
@@ -2887,7 +2935,15 @@ func (h *JuiceMountHandler) fromHandle(handle []byte, kind metadata.WaitKind) (b
 		return nil, nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
 	}
 
+	at := e.Path
 	if e, err = h.followFile(inode, e, kind); err != nil {
+		var status *nfslib.NFSStatusError
+		if errors.As(err, &status) && status.NFSStatus == nfslib.NFSStatusStale {
+			// Rare and final for the program that holds the handle: say which
+			// file, so that a run that sees it can be explained.
+			jmlog.Warn("FromHandle STALE: the handle's file is not the one at its name, and the volume does not have it",
+				"inode", fmt.Sprintf("%x", inode), "file", fmt.Sprintf("%x", h.fileOf(inode)), "path", at, "error", err.Error())
+		}
 		return nil, nil, err
 	}
 	parts := splitPath(e.Path)
@@ -4562,7 +4618,7 @@ func (jfs *juiceFS) OpenFile(filename string, flag int, perm os.FileMode) (billy
 func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, cohort *continuationFS, deadline time.Time) (file billy.File, err error) {
 	write := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
 	if write {
-		defer func() { jfs.noteWait(err) }()
+		defer func() { jfs.noteWait(err); jfs.holdForLate(filename, err) }()
 	}
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
 		return nil, err
@@ -5281,6 +5337,16 @@ func (jfs *juiceFS) TruncateFile(filename string, size int64) (bool, error) {
 // not currently spooled (already drained, or spool disabled — those bytes are
 // durable via their own path), but for the date of an in-place save.
 func (jfs *juiceFS) CommitFile(path string) error {
+	return jfs.commitFile(path, (*SpoolEntry).Sync)
+}
+
+// CommitWrite implements internal/nfs.StableWriter: the same after a WRITE that
+// asks to be safe itself.
+func (jfs *juiceFS) CommitWrite(path string) error {
+	return jfs.commitFile(path, (*SpoolEntry).SyncWrite)
+}
+
+func (jfs *juiceFS) commitFile(path string, sync func(*SpoolEntry) error) error {
 	if err := jfs.handler.namespace.servingError(path); err != nil {
 		return err
 	}
@@ -5291,7 +5357,7 @@ func (jfs *juiceFS) CommitFile(path string) error {
 	}
 	if e, ok := spool.Index().Lookup(path); ok {
 		start := time.Now()
-		err := e.Sync()
+		err := sync(e)
 		// #105: mark committed so the sweeper finalizes even a large entry on the
 		// short idle — a Premiere save/export close finalizes ~seconds after its
 		// COMMIT instead of waiting the full window (safe via the reopen-defer).
@@ -5320,9 +5386,15 @@ func (jfs *juiceFS) Create(filename string) (billy.File, error) {
 // CreateMode implements internal/nfs.ModeCreator: CREATE with its mode.
 func (jfs *juiceFS) CreateMode(filename string, how nfslib.CreateHow) (billy.File, error) {
 	filename = strings.TrimPrefix(filename, "/")
-	return runNamespaceOperation(jfs.handler, []string{filename}, func(op *namespaceOperation) (billy.File, error) {
+	f, err := runNamespaceOperation(jfs.handler, []string{filename}, func(op *namespaceOperation) (billy.File, error) {
 		return jfs.createOnce(filename, how, op)
 	}, closeNamespaceFile)
+	if spool := jfs.handler.spool.Load(); err == nil && spool != nil {
+		if save, ok := spool.LookupActive(filename); ok {
+			save.holdForAnswer(false)
+		}
+	}
+	return f, err
 }
 
 func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceOperation) (billy.File, error) {
@@ -5758,6 +5830,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		migrated = n
 		op.mutated = op.mutated || n > 0
+		if oldEntry == nil || !oldEntry.IsDir {
+			// The save has its new name on disk. The rest of the rename is not
+			// flushed: the start after a power cut ends it (settleRenamedSaves).
+			jfs.flushNames(n > 0, newpath)
+		}
 		if needSignal {
 			// Wake the drainer only AFTER our FUSE rename below. Waking it
 			// here raced us: draining a just-migrated entry MkdirAll's the
@@ -6232,7 +6309,7 @@ func (jfs *juiceFS) removeKind(filename string, rmdir bool) error {
 func (jfs *juiceFS) MkdirAll(dirname string, perm os.FileMode) error {
 	dirname = strings.TrimPrefix(dirname, "/")
 	return jfs.namespaceMutation([]string{dirname}, func(op *namespaceOperation) error {
-		return jfs.mkdirAll(dirname, perm, op)
+		return jfs.mkdirOnce(dirname, perm, op)
 	})
 }
 

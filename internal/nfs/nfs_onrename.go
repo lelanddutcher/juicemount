@@ -160,10 +160,20 @@ func onRename(ctx context.Context, w *response, userHandle Handler) error {
 	if scoped, ok := fs.(MutationPrincipalSetter); ok {
 		scoped.SetMutationPrincipal(requestPrincipal(w.req))
 	}
+	prover, _ := fs.(ResendProver)
+	if w.noteFile != nil && prover != nil {
+		w.noteFile(prover.FileNumber(fromLoc))
+	}
 	if renamer, ok := fs.(ParentObservedRenamer); ok {
 		err = renamer.RenameWithParentObservations(fromLoc, toLoc, fromObservation, toObservation)
 	} else {
 		err = fs.Rename(fromLoc, toLoc)
+	}
+	if err != nil && w.resent && os.IsNotExist(err) {
+		// The same request may have moved it before the crash.
+		if prover != nil && w.resentFile != 0 && prover.IsFile(toLoc, w.resentFile) {
+			err = nil
+		}
 	}
 	if err != nil {
 		return &NFSStatusError{renameErrStatus(err), err}
