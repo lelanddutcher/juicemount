@@ -137,11 +137,7 @@ func (s *SpoolStore) RecordSetAsideFiles(files []SetAsideFile) error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	err := s.recordSetAsideFilesLocked(files)
-	if owner := s.owner.Load(); err == nil && owner != nil {
-		err = owner.FlushLog() // on macOS the commit itself stops at the cache of the disk
-	}
-	if err != nil {
+	if err := s.recordSetAsideFilesLocked(files); err != nil {
 		return fmt.Errorf("record %d set-aside file(s): %w", len(files), err)
 	}
 	jmlog.Warn("spool: files set aside; the volume starts", "count", len(files),

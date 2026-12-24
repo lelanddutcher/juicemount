@@ -194,7 +194,8 @@ func (s *SpoolStore) ForgetSetAsideFile(file string) error {
 	return nil
 }
 
-// flushedTx runs fn in a transaction that is on the disk when it returns.
+// flushedTx runs fn in a transaction that is on the disk when it returns. On macOS the
+// commit itself stops at the cache of the disk, so the log is flushed after it.
 func (s *SpoolStore) flushedTx(fn func(*sql.Tx) error) error {
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
@@ -213,5 +214,11 @@ func (s *SpoolStore) flushedTx(fn func(*sql.Tx) error) error {
 	if err := fn(tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if owner := s.owner.Load(); owner != nil {
+		return owner.FlushLog()
+	}
+	return nil
 }

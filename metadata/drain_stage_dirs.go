@@ -65,14 +65,3 @@ func (s *SpoolStore) MoveStageDirs(oldDir, newDir string) error {
 	}
 	return nil
 }
-
-// LastRowID is the highest row ID that this database ever gave to a save. IDs
-// are never used twice, so a higher one belongs to another database.
-func (s *SpoolStore) LastRowID() (int64, error) {
-	var id int64
-	err := s.db.QueryRow(`SELECT COALESCE(MAX(seq),0) FROM sqlite_sequence WHERE name='spool_entries'`).Scan(&id)
-	if err != nil {
-		return 0, fmt.Errorf("last spool row: %w", err)
-	}
-	return id, nil
-}

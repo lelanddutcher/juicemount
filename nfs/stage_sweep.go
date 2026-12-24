@@ -84,7 +84,8 @@ func (d *Drainer) startStageSweep() {
 //   - its name matches drainStageName exactly;
 //   - its instance ID is THIS spool's persisted ID, so another Mac's stage stays;
 //   - its row ID is one that THIS spool database gave out. The row itself may be
-//     finished, canceled or moved to another folder;
+//     finished, canceled or moved to another folder. After a power cut a number can
+//     be given a second time; the age below then keeps the stage of the new row;
 //   - the creation time in its name is before cutoff and this process did not
 //     make it, so no upload that runs can own it;
 //   - it is a regular file.
@@ -113,7 +114,7 @@ func (d *Drainer) sweepDrainStages(cutoff time.Time) (removed int, done bool, er
 		return 0, false, fmt.Errorf("drain stage sweep: spool instance ID not persisted; sweep skipped")
 	}
 	meta := d.spool.Meta()
-	lastID, err := meta.LastRowID()
+	lastID, err := meta.HighestRowID()
 	if err != nil {
 		return 0, false, fmt.Errorf("drain stage sweep: %w", err)
 	}
