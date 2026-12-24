@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/fusecustody"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
@@ -499,7 +500,11 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 			}
 		}
 		if r.custody != nil && !r.helper.proven() {
-			if err := r.custody.Detach(joinWait); err != nil {
+			wait := joinWait
+			if pin.IsOffline() {
+				wait = min(wait, FUSEDetachWaitOffline)
+			}
+			if err := r.custody.Detach(wait); err != nil {
 				// Descriptor detach retained (busy or lost): retire by fsid.
 				if herr := fm.retireViaHelper(r, client.RetireRequest{Liveness: childLiveness(r)}, joinWait); herr != nil {
 					return FUSEStopResult{FUSEInFlight, "retained FUSE detach pending: " + err.Error() + "; unmount helper: " + herr.Error()}
@@ -538,12 +543,8 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 			if err := awaitChildAfterRetire(r, joinWait); err != nil {
 				return FUSEStopResult{FUSEInFlight, err.Error()}
 			}
-		} else if !waitFUSEChannel(r.waitDone, joinWait) {
-			// JuiceFS handles TERM by force-unmounting its configured pathname.
-			// Even an exact child PID cannot authorize that indirect effect after
-			// the observed mount has been replaced. Retain it until independently
-			// exited and reaped; Stop itself has no child signal authority.
-			return FUSEStopResult{FUSEInFlight, "exact JuiceFS child remains live; identity-safe stop unavailable"}
+		} else if err := awaitChildAfterDetach(r, joinWait); err != nil {
+			return FUSEStopResult{FUSEInFlight, err.Error()}
 		}
 		r.stopTail()
 		if r.tailDone != nil && !waitFUSEChannel(r.tailDone, joinWait) {
@@ -635,7 +636,16 @@ var (
 	// alive after the helper proved its mount gone. Then, and only then, the
 	// parent sends SIGKILL to that unreaped child. JuiceFS never gets
 	// SIGTERM from us: it answers TERM with a pathname force-unmount.
-	FUSEChildKillAfterRetire  = 30 * time.Second
+	FUSEChildKillAfterRetire = 30 * time.Second
+	// FUSEChildKillOffline is the same while this Mac is offline. JuiceFS then
+	// has nothing left to finish: what it wants to say to the server (used
+	// space, the end of its session) cannot arrive, and it tries for minutes.
+	// Saves that wait for their upload are in the spool, not in JuiceFS.
+	FUSEChildKillOffline = 3 * time.Second
+	// FUSEDetachWaitOffline is how long an offline Stop waits for the
+	// custodian's own detach before it hands the mount to the helper: the
+	// detach asks JuiceFS, and JuiceFS waits for the server.
+	FUSEDetachWaitOffline     = 3 * time.Second
 	fuseHelperRegisterTimeout = 5 * time.Second
 	fuseNow                   = time.Now
 )
@@ -826,17 +836,57 @@ func pendingBeyondHandoff(r *MountReceipt) bool {
 // awaitChildAfterRetire joins the exact JuiceFS child after the helper
 // proved its mount gone. The kernel closed the macFUSE channel, so JuiceFS
 // normally exits by itself. Only if it is still alive FUSEChildKillAfterRetire
-// after the proven absence does the parent SIGKILL its own unreaped child.
+// after the proven absence (FUSEChildKillOffline while this Mac is offline)
+// does the parent SIGKILL its own unreaped child.
 func awaitChildAfterRetire(r *MountReceipt, joinWait time.Duration) error {
-	if waitFUSEChannel(r.waitDone, joinWait) {
-		return nil
+	grace := FUSEChildKillAfterRetire
+	if pin.IsOffline() {
+		grace = FUSEChildKillOffline
 	}
 	r.helper.mu.Lock()
 	absentAt := r.helper.absentAt
 	r.helper.mu.Unlock()
-	if absentAt.IsZero() || fuseNow().Sub(absentAt) < FUSEChildKillAfterRetire {
+	wait := joinWait
+	if !absentAt.IsZero() {
+		wait = max(0, min(wait, grace-fuseNow().Sub(absentAt)))
+	}
+	if waitFUSEChannel(r.waitDone, wait) {
+		return nil
+	}
+	if absentAt.IsZero() || fuseNow().Sub(absentAt) < grace {
 		return errors.New("waiting for the exact JuiceFS child to exit after helper retirement")
 	}
+	return killUnmountedChild(r, joinWait, grace)
+}
+
+// awaitChildAfterDetach joins the exact JuiceFS child after its mount went away
+// without the helper.
+//
+// JuiceFS handles TERM by force-unmounting its configured pathname. Even an
+// exact child PID cannot authorize that indirect effect after the observed
+// mount has been replaced. So the child is retained until it has exited and is
+// reaped. The one exception: this Mac is offline, and the custodian has
+// detached exactly this mount. JuiceFS then tries for half a minute to tell the
+// server goodbye, and every Stop in that time was refused. It gets
+// FUSEChildKillOffline and then SIGKILL, which runs no handler.
+func awaitChildAfterDetach(r *MountReceipt, joinWait time.Duration) error {
+	offline := pin.IsOffline() && r.custody != nil && r.custody.Detached()
+	wait := joinWait
+	if offline {
+		wait = min(wait, FUSEChildKillOffline)
+	}
+	if waitFUSEChannel(r.waitDone, wait) {
+		return nil
+	}
+	if !offline {
+		return errors.New("exact JuiceFS child remains live; identity-safe stop unavailable")
+	}
+	return killUnmountedChild(r, joinWait, FUSEChildKillOffline)
+}
+
+// killUnmountedChild ends the exact JuiceFS child, whose mount is proven gone
+// for grace, and joins it.
+func killUnmountedChild(r *MountReceipt, joinWait, grace time.Duration) error {
 	if r.process == nil {
 		return errors.New("exact JuiceFS child handle unavailable")
 	}
@@ -850,7 +900,7 @@ func awaitChildAfterRetire(r *MountReceipt, joinWait time.Duration) error {
 	if err := r.process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("SIGKILL exact JuiceFS child: %w", err)
 	}
-	log.Printf("[fuse] exact JuiceFS child %d still alive %v after helper retirement; sent SIGKILL", r.process.Pid, FUSEChildKillAfterRetire)
+	log.Printf("[fuse] exact JuiceFS child %d still alive %v after its mount was gone; sent SIGKILL", r.process.Pid, grace)
 	if !waitFUSEChannel(r.waitDone, joinWait) {
 		return errors.New("exact JuiceFS child not joined after SIGKILL")
 	}
@@ -859,8 +909,13 @@ func awaitChildAfterRetire(r *MountReceipt, joinWait time.Duration) error {
 
 // custodianAbandoner is implemented by a custodian that can be ended once
 // the helper retired its mount (a descriptor on a detached mount can never
-// report a descriptor detach).
-type custodianAbandoner interface{ Abandon(time.Duration) error }
+// report a descriptor detach). joined is false when the process got its
+// SIGKILL and the kernel has not let it go yet.
+type custodianAbandoner interface {
+	Abandon(time.Duration) (joined bool, err error)
+}
+
+var _ custodianAbandoner = (*fusecustody.Session)(nil)
 
 // settleCustodianAfterRetire joins the custodian after a helper retirement.
 // A denied or pending custodian exits once its open fails; an admitted one
@@ -870,6 +925,9 @@ func settleCustodianAfterRetire(c fuseCustodian, joinWait time.Duration) error {
 		return nil
 	}
 	deadline := time.Now().Add(joinWait)
+	if _, _, _, admitted := c.Identity(); admitted {
+		deadline = time.Now() // it holds the dead descriptor and never ends by itself
+	}
 	for {
 		if c.Settled() || c.NeverAdmittedSettled() {
 			return nil
@@ -880,7 +938,11 @@ func settleCustodianAfterRetire(c fuseCustodian, joinWait time.Duration) error {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if a, ok := c.(custodianAbandoner); ok {
-		return a.Abandon(joinWait)
+		joined, err := a.Abandon(joinWait)
+		if err == nil && !joined {
+			log.Printf("[fuse] FUSE custodian %d got SIGKILL after helper retirement and has not ended yet; the mount is gone, the stop goes on", c.PID())
+		}
+		return err
 	}
 	return errors.New("FUSE custodian retained after helper retirement (fusecustody has no Abandon)")
 }

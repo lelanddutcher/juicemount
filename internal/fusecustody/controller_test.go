@@ -411,3 +411,29 @@ func TestSessionTypesPermissionDeniedAndPendingAdmission(t *testing.T) {
 		t.Fatalf("ordinary refusal mistyped: %v", err)
 	}
 }
+
+// The mount is gone and the helper still holds its dead descriptor: Abandon
+// ends the process and joins it, also when a detach is pending.
+func TestSessionAbandonEndsTheHelper(t *testing.T) {
+	s := startTestSession(t, "delay_admit")
+	if err := s.WaitReady(helperBound); err != nil {
+		t.Fatal(err)
+	}
+	joined, err := s.Abandon(helperBound)
+	if err != nil || !joined {
+		t.Fatalf("abandon: joined %v, %v", joined, err)
+	}
+	if s.Settled() || s.Detached() {
+		t.Fatal("an abandoned helper counts as a clean release")
+	}
+	if joined, err := s.Abandon(0); err != nil || !joined {
+		t.Fatalf("a second abandon: joined %v, %v", joined, err)
+	}
+	var none *Session
+	if joined, err := none.Abandon(0); err != nil || !joined {
+		t.Fatalf("abandon of no helper: joined %v, %v", joined, err)
+	}
+	if _, err := (&Session{waitDone: make(chan struct{})}).Abandon(0); err == nil {
+		t.Fatal("abandon without a process handle")
+	}
+}
