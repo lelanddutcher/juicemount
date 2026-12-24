@@ -62,7 +62,15 @@ func (fs *continuationFS) OpenFile(name string, flag int, perm os.FileMode) (bil
 		return nil, err
 	}
 	defer release()
+	fs.afterTheStep(fs.path, time.Until(deadline)/2)
 	return fs.juiceFS.openFileBound(fs.path, flag, perm, fs, deadline)
+}
+
+// afterTheStep waits for limit at most until nobody else has the name of a save. An upload
+// that has just lost the save (take_back.go) takes the name once more, to see that. The
+// open would be refused at once, and macOS waits 4 s before it asks again.
+func (jfs *juiceFS) afterTheStep(name string, limit time.Duration) {
+	_ = jfs.handler.namespace.awaitFree(name, gateWait{patience: limit}, time.Now()) // else the open says why
 }
 
 // lineUp orders the opens of a save whose WRITEs have no binding, because it was closed
@@ -81,6 +89,8 @@ func (jfs *juiceFS) lineUp(filename string, flag int) (release func(), err error
 	if err != nil {
 		jfs.noteWait(err)
 		jfs.holdForLate(name, err)
+		return nil, err
 	}
-	return release, err
+	jfs.afterTheStep(name, mutationOpTimeout()/2)
+	return release, nil
 }

@@ -114,17 +114,19 @@ var uploadSteps = []string{"checksum", "begin", "opening", "send", "sent", "date
 // does at that moment, the WRITE does not wait for its end, the server gets the whole
 // file, and a teammate sees nothing but whole versions: no file, the old one, the first
 // part when it had its name already, and the whole one.
-func TestAWriteBetweenTheStepsOfItsUpload(t *testing.T) {
-	small, large := 700<<10, 3<<20
-	for _, size := range []int{small, large} {
-		for _, kind := range []string{"new", "over", "renamed"} {
-			for _, change := range []string{"append", "rewrite"} {
-				for _, step := range uploadSteps {
-					t.Run(fmt.Sprintf("%dK/%s/%s/%s", size>>10, kind, change, step), func(t *testing.T) {
-						noUploadSteps(t)
-						eachEngine(t, func(t *testing.T, a *offlineApp) { writeBetweenSteps(t, a, size, kind, change, step) })
-					})
-				}
+func TestAWriteBetweenTheStepsOfItsUpload(t *testing.T) { eachStepOfAnUpload(t, 700<<10) }
+
+// The same in the lane for large files. On its own, so that CI can run both at once.
+func TestAWriteBetweenTheStepsOfALargeUpload(t *testing.T) { eachStepOfAnUpload(t, 3<<20) }
+
+func eachStepOfAnUpload(t *testing.T, size int) {
+	for _, kind := range []string{"new", "over", "renamed"} {
+		for _, change := range []string{"append", "rewrite"} {
+			for _, step := range uploadSteps {
+				t.Run(fmt.Sprintf("%s/%s/%s", kind, change, step), func(t *testing.T) {
+					noUploadSteps(t)
+					eachEngine(t, func(t *testing.T, a *offlineApp) { writeBetweenSteps(t, a, size, kind, change, step) })
+				})
 			}
 		}
 	}
@@ -749,6 +751,36 @@ func TestASaveClosedOnTheWayOfItsWrite(t *testing.T) {
 	}
 	if row, saved := a.spool.LookupActive(name); !saved || row.IsClosed() {
 		t.Error("the save is not open again")
+	}
+}
+
+// An upload that lost its save takes the name once more for a moment. A WRITE that comes
+// just then waits, with and without a binding to the save.
+func TestAWriteWaitsForTheLastLookOfAStoppedUpload(t *testing.T) {
+	t.Setenv("JM_FUSE_OP_TIMEOUT_MS", "800") // as in the app
+	a := startOfflineApp(t)
+	const name = "clip.mov"
+	a.quick("the first part", func() bool { return a.c.save("/"+name, patternedPayload(1<<20, 1)) })
+	_, fh := a.c.lookup("/" + name)
+	fs, _, err := a.srv.Handler().FromHandle(fh)
+	bound, ok := fs.(*continuationFS)
+	if err != nil || !ok {
+		t.Fatalf("no binding: %T, %v", fs, err)
+	}
+	for what, fs := range map[string]billy.Filesystem{"bound": bound, "plain": bound.juiceFS} {
+		op := a.srv.Handler().namespace.begin([]string{name})
+		if op == nil {
+			t.Fatal("the name is in use")
+		}
+		time.AfterFunc(150*time.Millisecond, func() { op.finish(nil) })
+		f, err := fs.OpenFile(name, os.O_RDWR, 0)
+		if err != nil {
+			t.Errorf("%s: %v", what, err)
+			continue
+		}
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
 	}
 }
 
