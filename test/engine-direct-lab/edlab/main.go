@@ -100,6 +100,7 @@ var cases = map[string]caseFunc{
 	"manysaves":   caseManySaves,
 	"saveinplace": caseSaveInPlace,
 	"killsave":    caseKillSave,
+	"killhalf":    caseKillHalf,
 	"stages":      caseStages,
 }
 

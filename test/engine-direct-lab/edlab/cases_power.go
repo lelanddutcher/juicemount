@@ -139,6 +139,10 @@ func casePowerWrite(l *lab, r *result) {
 		powerAlone(l, j, end)
 		return
 	}
+	if l.then == "half" {
+		powerHalf(l, j, end)
+		return
+	}
 	if l.then != "" {
 		// One writer, and a last call of one kind. After it the disk is quiet:
 		// run.sh cuts at once.
@@ -278,6 +282,10 @@ type powerNode struct {
 }
 
 func casePowerCheck(l *lab, r *result) {
+	if l.then == "half" {
+		powerHalfCheck(l, r)
+		return
+	}
 	f, err := os.Open(l.journal)
 	must(err, "journal")
 	defer f.Close()

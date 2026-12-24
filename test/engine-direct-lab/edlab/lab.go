@@ -69,6 +69,7 @@ type lab struct {
 	starter   *starter      // starts the server for the cases that kill it (cases_crash.go)
 	pid       int           // the server that the starter started
 	worstExit time.Duration // the longest that a killed server took to end
+	export    string        // the name of the server's NFS export
 	planted   string        // the file a planted fault changed or removed on the server
 }
 
@@ -186,6 +187,7 @@ func (l *lab) mount(extra ...string) {
 			fail("the server was not up after 120 s: %s", lastLine(log))
 		}
 	}
+	l.export = export
 	must(os.MkdirAll(vol, 0o755), "mount folder")
 	opts := fmt.Sprintf("vers=3,addr=127.0.0.1,proto=tcp,port=%d,mountport=%d,mountproto=tcp,nolock,hard,timeo=400,retrans=2,"+
 		"rsize=%d,wsize=%d,acregmin=1,acregmax=3,acdirmin=1,acdirmax=2", nfsPort, nfsPort, mib, mib)

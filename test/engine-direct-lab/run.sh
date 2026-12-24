@@ -15,12 +15,14 @@
 #                                 file save mkdir rename remove date mode
 #   run.sh power alone [ROUNDS]   the cut in the middle of one large copy, with no
 #                                 other work on the machine
+#   run.sh power half [ROUNDS]    the cut in the middle of a save in place over a
+#                                 file of 50 MB that the server has (20)
 #   run.sh summary [FILE...]      the table of $ED_OUT/results.jsonl
 #   run.sh down                   remove every container, network and volume
 #
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
 # restart, and by themselves pinchange, folders, reopen, offlinesave, begunupload,
-# manysaves, saveinplace and killsave (README.md says what each checks).
+# manysaves, saveinplace, killsave and killhalf (README.md says what each checks).
 # saveinplace also takes the link thin-far (10 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
 # run's logs.
@@ -284,13 +286,15 @@ power_round() { # [LAST]: with LAST, one writer, and the cut comes at once after
   power_down
 }
 
-power() { # ROUNDS | last [CALL...] | alone [ROUNDS]
+power() { # ROUNDS | last [CALL...] | alone [ROUNDS] | half [ROUNDS]
   local rounds="${1:-5}" i calls
   sudo -n true 2>/dev/null || die "power needs sudo without a password (losetup, dmsetup, mkfs, mount)"
   sudo -n modprobe dm-log-writes 2>/dev/null || true
   mkdir -p "$OUT"
   if [ "$rounds" = alone ]; then
     for i in $(seq "${2:-3}"); do log "power cut in the middle of one copy, $i"; power_round alone; done
+  elif [ "$rounds" = half ]; then
+    for i in $(seq "${2:-20}"); do log "power cut in the middle of a save in place, $i"; power_round half; done
   elif [ "$rounds" = last ]; then
     shift
     calls=("$@")
@@ -351,5 +355,5 @@ case "$cmd" in
       docker rm -f -v "$P-$arm" >/dev/null 2>&1 || true
     done
     "$LAB" down ;;
-  *) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

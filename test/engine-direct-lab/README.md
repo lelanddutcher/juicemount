@@ -97,6 +97,7 @@ process of the machine that asks for memory. If `ps` hangs during a run, kill th
 | `manysaves` | Save by rename 200 times over ten files, with short pauses, and 50 times offline. | No conflict copy, and the last save of each file is on the server. `own_number_after_*` counts the files that the app's list still has under its own number after the uploads. |
 | `saveinplace` | Programs that empty a file of the server and write it again (`cat > x`): 50 MB once, 1 MB many times, 20 files that a teammate changes at the same moment, a file with a mode and an attribute. The server's file is looked at every 100 ms. For the times: a line added to a file and a change in its middle, on `fuse` only. | The 50 MB take the program less than 2 s, with no error. Each look sees a whole old or a whole new file. The teammate's change stays, 20 of 20, and the save is beside it as a conflict copy. Mode and attribute stay. |
 | `killsave` | `kill -9` the server and its helper at a random moment 0 to 7 s after a save in place, and start it again. `-rounds` times, 30 by default. On `direct` only: a start after a kill needs macOS for the mount. | The server has the whole old file or the whole new one. The save is not lost. |
+| `killhalf` | `kill -9` the server and its helper in the middle of a save in place over a file of 50 MB that the server has, and start it again. 20 files, `-rounds`. In turn: no COMMIT was sent, one after each 4 MiB, and the kill comes at once after one. On `direct` only. | A while after the last start each file is the whole old one, on the server and through this Mac, and the app lists every cut save. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
 | `crash` | `kill -9` the server itself (`jm5`) every 30 s, and start it again 2 s later, during a copy of 40 files, 40 project saves in four ways of real programs, and a render that writes one file the whole time. The kernel's mount stays. `-long`: 10 minutes, 200 files up to 1 GiB, 100 saves. `-again`: the same work without a kill, to compare. | 0 application errors, every file with the right bytes in its folder and on the server, no conflict copy, nothing set aside, the volume back within 10 s each time. |
 | `crashdone` | Four copies of 100 MiB, a new folder and a rename end. Two seconds later the server is killed. `-again`: the mount goes too, as after a start of the machine. | All four are in their folders with the right bytes, and on the server. Nothing is set aside. |
@@ -132,6 +133,12 @@ a name, one round for each). That call is the one that must be there.
 COMMIT after each 64 MiB, as macOS does by itself in a large copy. No other
 call flushes the disk. The cut comes in the middle, soon after a COMMIT. Half
 the file must not be on the server.
+
+`run.sh power half [ROUNDS]` is `killhalf` with a power cut: the cut comes in the
+middle of a save in place over a file of 50 MB that the server has. After the
+start the server must have the whole old file. `half` rounds send their NFS calls
+themselves (`edlab/savehalf.go`): a program with unsent bytes for a dead server
+cannot end, and the kernel's client can then stop the whole machine.
 
 90 s is how long the server lets a read wait for a lost backend
 (`pin.OfflineReadStallWindow`).
