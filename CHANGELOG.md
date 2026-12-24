@@ -47,6 +47,16 @@
   version under the old name on the server.
 - Two quick saves no longer replace a change that a teammate made between them.
   The second save now becomes a conflict copy, as a single save already did.
+- A program that saves in the moment the link dies no longer stands still. Its save
+  waited for the server for one to four minutes, long after JuiceMount knew that the
+  Mac was offline. Now the call ends about 2 s after that, and the save goes on as an
+  offline save: the slowest program waits about 9 s in all. If the server had done
+  the change after all, the two are brought together when the link is back, without a
+  second file or a conflict copy. A read of a file that is not on this Mac ends as
+  fast. A slow server is not taken for a missing one: calls end only when it gave no
+  sign for more than 4 s. A write inside a file of the server (a database, a tag
+  editor) gets an I/O error then instead of waiting for the link. Bundled JuiceFS
+  patch 0051, `-jm37`.
 - TextEdit, Preview, Blender and other programs can save offline over a file that
   is on the server. They move the old file away before they give its name to the
   new one, and every such save failed with "Device not configured", the first one
