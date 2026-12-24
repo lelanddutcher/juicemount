@@ -29,6 +29,16 @@ func (a *offlineApp) saveOver(name string, body []byte) {
 	})
 }
 
+// uploads lets the uploads, and new folders, take names, or not.
+func (a *offlineApp) uploads(allowed bool) {
+	if allowed {
+		a.atAdmission.Store(nil)
+		return
+	}
+	none := func(func(string) *namespaceOperation, string) *namespaceOperation { return nil }
+	a.atAdmission.Store(&none)
+}
+
 // fill writes body from the start of the file and commits it.
 func (c *macClient) fill(fh, body []byte) bool {
 	for off := 0; off < len(body); off += 256 << 10 {
@@ -219,19 +229,20 @@ func TestSaveInPlaceOfAFileThatGotAnotherName(t *testing.T) {
 // that upload, and only the last save gets the name.
 func TestSaveInPlaceAgainDuringTheUpload(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
-		a.onServer("/x.bin", patternedPayload(20<<20, 1))
-		second, third := patternedPayload(20<<20, 2), patternedPayload(3<<20, 3)
+		a.onServer("/x.bin", patternedPayload(3<<20, 1))
+		second, third := patternedPayload(3<<20, 2), patternedPayload(2<<20, 3)
 		// Hold the first upload when all its bytes are on the server, before it takes
 		// the name: the second time that it asks for the name.
 		reached, free := make(chan struct{}), make(chan struct{})
-		admit, asked := a.drainer.onDrainAdmission, new(atomic.Int32)
-		a.drainer.SetOnDrainAdmission(func(name string) *namespaceOperation {
+		var asked atomic.Int32
+		hold := func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
 			if asked.Add(1) == 2 {
 				close(reached)
 				<-free
 			}
 			return admit(name)
-		})
+		}
+		a.atAdmission.Store(&hold)
 		a.saveOver("x.bin", second)
 		a.send()
 		select {
@@ -268,7 +279,7 @@ func TestSaveInPlaceAndARestart(t *testing.T) {
 	a := startOfflineApp(t)
 	body, last := patternedPayload(600<<10, 4), patternedPayload(20<<10, 5)
 	a.onServer("/x.txt", patternedPayload(700<<10, 3))
-	a.drainer.SetOnDrainAdmission(func(string) *namespaceOperation { return nil }) // no upload
+	a.uploads(false) // no upload
 	a.saveOver("x.txt", body)
 	a.spool.sweepOnce(0)
 	a.restart()
@@ -792,8 +803,7 @@ func TestSaveInPlaceMovedIntoANewFolder(t *testing.T) {
 	a.onServer("/x", patternedPayload(7000, 2))
 	body := patternedPayload(5000, 3)
 	a.saveOver("x", body)
-	admit := a.drainer.onDrainAdmission
-	a.drainer.SetOnDrainAdmission(func(string) *namespaceOperation { return nil }) // the folder waits
+	a.uploads(false) // the folder waits
 	dir := metadata.MakeEntry("n", true, 0, time.Now(), 1<<20)
 	dir.LocalOnly = true
 	if err := errors.Join(a.spool.addPendingDir("n", dir.Inode), a.store.Insert(dir)); err != nil {
@@ -805,10 +815,10 @@ func TestSaveInPlaceMovedIntoANewFolder(t *testing.T) {
 	if e := a.store.LookupByPath("x"); !e.LocalOnly {
 		t.Fatal("the row knows about the file on the server already, so this proves nothing")
 	}
-	a.drainer.SetOnDrainAdmission(admit)
 	if a.c.log = nil; !a.c.rename("/x", "/n/x") || strings.Contains(strings.Join(a.c.log, "\n"), "-> 10008") {
 		t.Fatalf("the rename: %q", a.c.log)
 	}
+	a.uploads(true)
 	a.ends(map[string][]byte{"n": nil, "n/x": body})
 }
 
@@ -904,19 +914,18 @@ func TestSaveInPlaceOverAnUploadWithALostAnswer(t *testing.T) {
 			a := startSentApp(t, startOfflineApp)
 			a.onServer("/x", sentOld)
 			a.saveOver("x", sentFirst)
-			admit := a.drainer.onDrainAdmission
 			a.send()
 			untilTrue(t, "the upload has landed", func() bool {
 				row, err := a.spool.Meta().LookupByPath("x")
 				return landed.Load() && err == nil && row != nil && row.DrainState == metadata.DrainReady
 			})
 			if !offline {
-				a.drainer.SetOnDrainAdmission(func(string) *namespaceOperation { return nil }) // no upload before the next save
+				a.uploads(false) // no upload before the next save
 				a.link(true)
 				pin.SetOffline(false)
 			}
 			a.saveOver("x", sentNext)
-			a.drainer.SetOnDrainAdmission(admit)
+			a.uploads(true)
 			a.online()
 			a.ends(map[string][]byte{"x": sentNext})
 			a.noneKept()
