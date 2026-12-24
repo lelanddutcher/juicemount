@@ -46,7 +46,8 @@ const (
 
 // parseNFSMountInfo reads the head of the kernel's answer: version, length, the
 // bitmap of what follows, the bitmap of flags. A bitmap is its length in words,
-// then the words; all are big-endian.
+// then the words; all are big-endian. b is the whole buffer: what follows the
+// answer is zero, and a buffer that nothing answered still begins with the fsid.
 func parseNFSMountInfo(b []byte) (dead, waiting bool, err error) {
 	word := func() uint32 {
 		if err != nil || len(b) < 4 {
@@ -73,8 +74,11 @@ func parseNFSMountInfo(b []byte) (dead, waiting bool, err error) {
 	if v := word(); err == nil && v != nfsMountInfoVersion {
 		return false, false, fmt.Errorf("unknown NFS mount information version %d", v)
 	}
-	if n := word(); err == nil && int64(n) > int64(size) {
-		return false, false, errors.New("NFS mount information is cut off")
+	if n := word(); err == nil {
+		if int64(n) > int64(size) || n < 8 {
+			return false, false, fmt.Errorf("NFS mount information says that it has %d bytes", n)
+		}
+		b = b[:n-8]
 	}
 	has := bitmap()
 	if err == nil && has&(1<<nfsMountInfoFlags) == 0 {
