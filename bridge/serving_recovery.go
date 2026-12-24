@@ -257,6 +257,7 @@ const (
 	recoveryHeldByNFS       = "held-nfs-retirement-timeout"
 	recoveryHeldByUnknown   = "held-nfs-observation-unknown"
 	recoveryHeldByOwner     = "held-original-owner-unavailable"
+	recoveryHeldByEnding    = "held-original-owner-ending" // only a restart of the Mac is sure to end it
 	recoveryHeldByAdmission = "held-nfs-admission-uncertain"
 )
 
@@ -331,6 +332,9 @@ func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string 
 	}
 	selected, err := inspectRecoveryOwner(current.Config)
 	if err == nil && selected != current.Owner || err != nil && !selectedOwnerAbandoned(current.Owner) {
+		if ownerHangsInItsEnd(current.Owner) {
+			return recoveryHeldByEnding
+		}
 		return recoveryHeldByOwner
 	}
 	// err != nil here means the original ended without retirement (crash,
