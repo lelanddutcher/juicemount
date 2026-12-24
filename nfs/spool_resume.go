@@ -269,7 +269,7 @@ func (s *SpoolStore) adoptLostRows(ctx context.Context) error {
 	if err != nil || len(names) == 0 {
 		return nil // the caller looks at the folder itself
 	}
-	last, err := s.meta.LastRowID()
+	last, err := s.meta.HighestRowID()
 	if err != nil {
 		return err
 	}
