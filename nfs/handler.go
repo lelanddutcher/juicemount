@@ -4653,6 +4653,10 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 			return nil, syscall.EIO // never serve an older backend image
 		}
 	}
+	if isWrite && jfs.handler.unreadAtServer(filename) {
+		jmlog.Warn("a write into a teammate's version that nobody on this Mac has read; refused", "path", filename)
+		return nil, syscall.EROFS
+	}
 
 	// Slice D: spool shadow for the READ path. If the requested file
 	// is currently in the spool index (a writer's bytes are durable on
@@ -7477,9 +7481,7 @@ func (f *cachedFile) readAtTraced(p []byte, off int64, trace *cachedReadTrace) (
 	if r != nil {
 		r.finishBytes(p, &n, &readErr)
 	}
-	if spool := f.handler.spool.Load(); spool != nil && n > 0 {
-		spool.conflicts.noteRead(f.name, f.inode, f.fileSize, off, int64(n))
-	}
+	f.noteRead(off, n)
 	if trace != nil {
 		trace.finish(start, n, readErr)
 		if trace.logEligible && trace.TotalNS > int64(200*time.Millisecond) {

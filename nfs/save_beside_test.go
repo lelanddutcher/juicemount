@@ -384,9 +384,17 @@ func TestSaveAgainAfterAConflict(t *testing.T) {
 			e.ends(v5, v4)
 		})
 	}
-	// These write into the server's file at once. They are not refused.
+	// These write into the server's file at once. Its bytes are in no other file, so
+	// somebody must have read them first.
 	t.Run("cp over it, and a write inside it", func(t *testing.T) {
 		e := conflict(t)
+		for _, flag := range []int{os.O_RDWR, os.O_WRONLY | os.O_CREATE | os.O_TRUNC} {
+			if f, err := e.jfs.OpenFile(e.name, flag, 0o644); !errors.Is(err, syscall.EROFS) {
+				t.Fatalf("a write into a version that nobody read was not refused: %v, %v", f, err)
+			}
+		}
+		e.ends(theirs, v2)
+		e.read(e.name)
 		simulateNFSCreateThenWrite(t, e.jfs, e.name, v3, 1<<20)
 		e.drain()
 		e.ends(v3, v2)
@@ -519,6 +527,43 @@ func TestSaveAgainAfterAConflict(t *testing.T) {
 			t.Error("the save did not get the free name")
 		}
 	})
+}
+
+// A small file is read with one READ that is wider than the file. It is answered from
+// this disk by another route than the others, and counts too.
+func TestReadPastTheEndIsALook(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	if _, n, err := readClip(x); n == 0 {
+		t.Fatal(err)
+	}
+	if err := metadata.InitSpoolSchema(x.store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	rows := metadata.NewSpoolStore(x.store.DB())
+	x.store.SetSpoolStore(rows)
+	spool, err := NewSpoolStore(filepath.Join(t.TempDir(), "spool"), 0, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.jfs.handler.SetSpool(spool, nil)
+	f := openBoundCacheFile(t, x)
+	if err := spool.Meta().NoteFileConflict(metadata.FileConflict{Path: f.name, Copy: "media/clip (conflict).mov", There: x.ino, Unseen: true}); err != nil {
+		t.Fatal(err)
+	}
+	spool.conflicts.reload(spool.Meta())
+	size := len(x.want)
+	for _, c := range []struct {
+		off  int
+		open int64
+	}{{size - 100, 1}, {0, 0}} {
+		r, err := f.PrepareResidentRead(uint64(c.off), uint32(size+4096)) //nolint:gosec // a test's size
+		if err != nil || r == nil || len(r.Data) != size-c.off {
+			t.Fatalf("a READ from %d past the end took another route: %v, %v", c.off, r, err)
+		}
+		if n := spool.conflicts.n.Load(); n != c.open {
+			t.Fatalf("after a READ of the last %d of %d bytes %d versions count as not read, want %d", size-c.off, size, n, c.open)
+		}
+	}
 }
 
 // A program moves the old version away, puts the new one at the name and deletes the

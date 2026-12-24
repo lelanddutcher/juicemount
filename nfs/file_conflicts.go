@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -22,6 +23,8 @@ import (
 //	                                         replaces it
 //	less: a preview, the head of a clip      the next save goes to the conflict copy
 //	the name is removed or renamed here      the user decided about it
+//	a write into the file itself             refused until somebody has read it
+//	                                         (cp over it, a line added)
 //
 // A Finder preview of a small file reads all of it and counts as opened.
 
@@ -200,6 +203,28 @@ func (c *fileConflicts) moveLocked(o *openConflict, name, copied string) {
 		jmlog.Warn("spool: a conflict keeps its former name in the record", "path", o.Path, "error", err.Error())
 	}
 	o.Path, o.Copy = name, copied
+}
+
+// noteRead counts a READ that is answered with the bytes of the server's file.
+func (f *cachedFile) noteRead(off int64, n int) {
+	if spool := f.handler.spool.Load(); spool != nil && n > 0 {
+		spool.conflicts.noteRead(f.name, f.inode, f.fileSize, off, int64(n))
+	}
+}
+
+// unreadAtServer reports that a program is about to write into the server's file at
+// name, and that this is a teammate's version which nobody here has read. The write
+// would destroy it, and no copy of it exists. Offline, and when a save waits at the
+// name, the bytes go to the save, which finds its place beside the other version.
+func (h *JuiceMountHandler) unreadAtServer(name string) bool {
+	spool := h.spool.Load()
+	if spool == nil || spool.conflicts.n.Load() == 0 || pin.IsOffline() {
+		return false
+	}
+	if _, waits := spool.LookupActive(name); waits {
+		return false
+	}
+	return spool.conflicts.unseen(name, h) != nil
 }
 
 // noteRead counts a READ of the server's file at name.
