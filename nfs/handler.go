@@ -5923,7 +5923,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
 			jfs.handler.moves.note(oldpath, newpath, shownFile{entry: oldEntry, save: save})
 		}
-		err := move(oldpath, newpath)
+		gone, err := askAgain(func() error { return move(oldpath, newpath) })
 		if errors.Is(err, errTheirs) {
 			if migrated == 0 {
 				return jfs.handler.renameBeside(oldEntry, oldpath, newpath, op)
@@ -5933,10 +5933,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			}
 			uploaded, skipFUSERename = nil, true
 		}
-		if migrated > 0 && uploaded == nil && save.doneAlone(err) {
+		if migrated > 0 && uploaded == nil && save.doneAlone(gone, err) {
 			here, skipFUSERename, err = true, true, os.ErrNotExist // as when the volume says that it has no such file
 		}
-		if endedOffline(err) && !os.IsNotExist(err) && jfs.handler.afterFailedRename(oldpath, newpath, oldEntry, destEntry, save) {
+		if endedOffline(gone, err) && !os.IsNotExist(err) && jfs.handler.afterFailedRename(oldpath, newpath, oldEntry, destEntry, save) {
 			here, skipFUSERename, err = true, true, nil
 			alone = &serverChange{}
 		}
@@ -5945,7 +5945,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		if err != nil && !(migrated > 0 && os.IsNotExist(err)) {
 			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0, &source)
-			if !landed && migrated == 0 && hiddenRenameFailed(newpath, err) {
+			if !landed && migrated == 0 && hiddenRenameFailed(newpath, gone, err) {
 				op.mutated = false
 				return jfs.handler.keepOpenFile(oldpath, newpath)
 			}
@@ -6160,6 +6160,9 @@ func (jfs *juiceFS) RemoveDirectory(dirname string) error {
 
 func (jfs *juiceFS) removeAs(proc, filename string) error {
 	filename = strings.TrimPrefix(filename, "/")
+	if err := jfs.handler.afterMoves(filename); err != nil {
+		return err
+	}
 	return jfs.namespaceMutation([]string{filename}, func(op *namespaceOperation) error {
 		return jfs.removeOnce(proc, filename, op)
 	})
@@ -6250,9 +6253,10 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	op.checkpoint("remove", filename)
 	var removeErr error
 	if !skipBackendRemove {
-		if removeErr = jfs.handler.removeKnown(filename, save); save.doneAlone(removeErr) {
+		var gone bool
+		if gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, save) }); save.doneAlone(gone, removeErr) {
 			skipBackendRemove, removeErr = true, nil
-		} else if !rmdir && endedOffline(removeErr) && !os.IsNotExist(removeErr) {
+		} else if !rmdir && endedOffline(gone, removeErr) && !os.IsNotExist(removeErr) {
 			// It can have happened. This Mac goes on, and the server follows.
 			if done, err := jfs.handler.deleteAlone(filename, e, save, true); err != nil {
 				removeErr = errors.Join(removeErr, err)

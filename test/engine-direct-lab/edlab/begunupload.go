@@ -128,10 +128,14 @@ func caseManySaves(l *lab, r *result) {
 		must(l.rec.do("save "+name, func() error { return saveByRename(filepath.Join(dir, name), body) }), "save "+name)
 		want[name] = body
 	}
+	var took []float64
 	for i := range 200 {
+		began := time.Now()
 		save(i)
+		took = append(took, time.Since(began).Seconds())
 		time.Sleep(time.Duration(50+i*37%400) * time.Millisecond)
 	}
+	r.set("online_save_median_s", round(median(took)))
 	must(l.drained(l.drainLimit()), "the uploads")
 	db, err := sql.Open("sqlite", "file:"+state+"/metadata.db?mode=ro")
 	must(err, "open the app's list")

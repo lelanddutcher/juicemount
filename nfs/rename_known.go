@@ -73,7 +73,7 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 		if over.Inode == src {
 			return ends.rename(0) // one file under two names
 		}
-		if err = h.renameOver(src, over, func() error { return ends.rename(0) }); !errors.Is(err, errNameTaken) {
+		if err = h.renameOver(src, over, func() error { return ends.rename(0) }); !nameTaken(err) {
 			if errors.Is(err, errExpectNotSaid) {
 				return errNotSent
 			}
@@ -222,7 +222,7 @@ func (h *JuiceMountHandler) renameBeside(source *metadata.Entry, from, to string
 		err = h.renameOver(statInode(fi), over, func() error { return h.fsRename(from, copied) })
 	}
 	switch {
-	case errors.Is(err, os.ErrExist), errors.Is(err, errNameTaken), errors.Is(err, errExpectNotSaid):
+	case errors.Is(err, os.ErrExist), nameTaken(err), errors.Is(err, errExpectNotSaid):
 		return errFUSETimeout // the next try takes another name
 	case err != nil:
 		op.mutated = !os.IsNotExist(err)

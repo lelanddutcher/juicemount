@@ -61,6 +61,8 @@ type Drainer struct {
 	// movesTold is when the log last said which names wait (dispatch loop only).
 	movesTold time.Time
 
+	lost lostStages // stages that may be on the server without an upload
+
 	sem chan struct{}
 
 	// smallSem is a SEPARATE admission lane for tiny rows (<= smallBytes).
@@ -862,6 +864,7 @@ func (d *Drainer) dispatchLoop() {
 		if !d.spool.namesToShow.empty() {
 			d.runBeside(&d.showNames, d.showServerNames)
 		}
+		d.startLostStages(rt)
 		unsettled = d.finishHeldWork(rt)
 		sentWait := d.settleSentFiles(rt)
 		unsettled = unsettled || len(sentWait) > 0

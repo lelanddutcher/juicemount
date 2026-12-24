@@ -649,7 +649,7 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 	if !ok {
 		count(&s.refused, "busy")
 		count(&s.refused, "busy:"+className(normalizeClass(opClass(req))))
-		return errReply(syscall.EBUSY), false, nil
+		return wire.Reply{Status: uint32(syscall.EBUSY), Flags: wire.ReplyFlagNoPlace}, false, nil
 	}
 	defer release()
 

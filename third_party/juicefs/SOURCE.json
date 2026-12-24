@@ -139,7 +139,7 @@
       "upstream_sha256": "92acd00a05ce40edf3779f0fd4918d09365de8c9369e016685085503c4ec118f"
     },
     "cmd/mount.go": {
-      "sha256": "2b8e41d6f6d2b5ad7dc3e75ac821d813e535aed896fbf98e3b81cf92a1f4eb22",
+      "sha256": "4b7aeaa7de79462248f53d251f5d5d2aeb67886f548df51b12fad32240bafaf9",
       "upstream_sha256": "973badb4b0619b5262b83457c627037aa38595d0b30bd0ba52009d83ddda029e"
     },
     "cmd/mount_test.go": {
@@ -507,7 +507,7 @@
       "upstream_sha256": "95c7c7ce661adcff3e77bb9ae28a3e421503f13c1a3dd86150babd60e606a04e"
     },
     "pkg/meta/redis.go": {
-      "sha256": "126916efcb4813496367b6cc9ba58021c196e47d6064e40938da511c8d594ac2",
+      "sha256": "3efe10dd6ab674b2e32931a950535395264d65eb6e9a1a46dc711a722ef9a81e",
       "upstream_sha256": "2aa585ced13b1385adbe0bbcfb5a11f603d9f7cab3a017d827cf1148d0860456"
     },
     "pkg/meta/redis_bak.go": {
@@ -599,7 +599,7 @@
       "upstream_sha256": "51648be9a38d7110a42ab1b5eb916211bbfed35c94e226d3862cdbe7bbe51ba3"
     },
     "pkg/meta/utils.go": {
-      "sha256": "482d1120296310e149f34576692537688dd86ef02bf32d38337abe9d3b4fd43f",
+      "sha256": "959718c6878b60c787ffc8aba06440f14946c8234eca9e17645bc3e8774f614e",
       "upstream_sha256": "922e049ad33bca433461c1ebc6ca17a0455d48969c44b0aa19d0ee0c0552af65"
     },
     "pkg/meta/utils_darwin.go": {
@@ -1075,7 +1075,7 @@
       "upstream_sha256": "72e176b7c4e2c3a3fcd93646998235a93197298d8f6ca12742eccac53bd869b8"
     },
     "pkg/vfs/reader.go": {
-      "sha256": "595f927e7b7e5a356b6a2b74c64dc835b9b987c6b31457dbcc09ac8c4afc33a4",
+      "sha256": "ae507fcf2cc1af2fbfdb2554af58c6b8811173330715dbdc3c94312a0f6c0a93",
       "upstream_sha256": "0daec90c25b4ce8872423bb4d5541cf752f45f5110381ab1c822116a2461a60d"
     },
     "pkg/vfs/vfs.go": {
@@ -1095,7 +1095,7 @@
       "upstream_sha256": "c777704bb39cab0a78aadfd533fe8a61334163f0f79d0db45d254ac5c2d64dab"
     },
     "pkg/vfs/writer.go": {
-      "sha256": "dbca86f9e8a2c1e65f5e3c63ae3e54a723e83a8fa4330f0475f5c4f2c8131c9e",
+      "sha256": "6e094697a29144a9fc2838959c7b9b87532f714a9cd84e63197d9eba741da861",
       "upstream_sha256": "41f15d8615d20d4eab272509f982b423bf42db762d396768fc9e62183eb3d28b"
     },
     "pkg/winfsp/trace.go": {
@@ -1108,7 +1108,7 @@
     }
   },
   "local_files": {
-    "cmd/jm_engine.go": "e5c3f921dfbbcdf9ef2f97b800843b2742f1e87b3009e259e552d7e147a04ba1",
+    "cmd/jm_engine.go": "df02e79d96a7215fd7f9011ddb3ea64dd84939fb17f649239292d024acf26a00",
     "cmd/jm_engine_door.go": "82dc9b19e789b658036baf283c5bb29bf6efadd5304b455012ca95811fe5972f",
     "cmd/jm_engine_door_path_test.go": "fe50cda954fd3dfcc8600bfad53d3db8dc6105360ac71d64b30752ded0a65d56",
     "cmd/jm_engine_door_test.go": "7b875d50782cccc0a5e2040d1bd188103ba12b3b758cbaed8b3369c489a44f6e",
@@ -1128,7 +1128,7 @@
     "pkg/chunk/jm_prefetch_range_test.go": "9b965a63c81486c608ee92c03dfc28e241188aa3db531671839933b113986fa4",
     "pkg/chunk/jm_upload_lane.go": "b5723b388d774efab56c0839cd1fa5637f2c6cace7bc5f02bc00dd6f901640d5",
     "pkg/chunk/jm_upload_lane_test.go": "aa177c18e17e3761b73eef4c960b0683687206c9b3e8e72eea1ceeac2b5431b8",
-    "pkg/chunk/jm_upload_moves.go": "27ae3dc5205e09f69da6d053330c2c5f90789b59608d00aec546743fca79af82",
+    "pkg/chunk/jm_upload_moves.go": "62db5b2e4d3532f9fdad353ef1140a34240edac9ad4c780a2fbf3c97f754db61",
     "pkg/chunk/jm_upload_moves_test.go": "edd71e52717ec325964abaafcc6bef522014ddef62b2f672426436d33840854e",
     "pkg/chunk/ranged_first_read_test.go": "0b2c6bfdd311a2824e650b4fd3f019199c1a9b2caa64993eacfbbd81dab77ac9",
     "pkg/chunk/upload_cache_ownership_test.go": "ebb66944296ae43b5579e12a8688d5a4c03e9ef8eecb61107d0ef0427429d791",
@@ -1141,17 +1141,22 @@
     "pkg/jmengine/peer_darwin.go": "01d15bdaecf072d2235d0bd9dab4a1ba7dea709a82c24663a4cb0a7804c61dc1",
     "pkg/jmengine/peer_linux.go": "9cad03baf72d92816eedc89981ae5239f5dbc5832a317a9daf5f47ef6ef340b9",
     "pkg/jmengine/peer_other.go": "9d97fc58eabc7789c911599e6df833a8eef4ac315effeaf71e6c499114963644",
-    "pkg/jmengine/server.go": "38951529c4becc785f2e57f801408dc3343843b5eb3b379052c6315b874e0f59",
+    "pkg/jmengine/server.go": "79e7d2161813224b2f31494bf8562fb6d80173bde2c656cf91b3136e684d4c4c",
     "pkg/jmengine/server_control_test.go": "432e3c3681ec84fc5ca70b3ef0e6bf281a3e59c52010d75d776181b4fee97c17",
     "pkg/jmengine/server_meta_test.go": "c6adfdc2d836d94bf0e60b965cd7789597353188924231a8d014e302e054ec4c",
     "pkg/jmengine/server_path_test.go": "1ef9dd4fd0f374f302f805225f153eb9220d34630402be69e27827bffd249671",
     "pkg/jmengine/server_read_test.go": "95e793c94870926081e8418f8c9a0b22fcde4b11ac22aac4d92e1b082657ce83",
-    "pkg/jmengine/server_test.go": "3a708a7dac4a0fbbde92610c41c5eb22ee13627a92839a01b121691ce7785fad",
+    "pkg/jmengine/server_test.go": "aeb0c5c643f404d6699e286dc9b5d73522447c909b329c0cc37dc547574e6ff4",
     "pkg/jmengine/server_write_test.go": "a5ef6ff6c1e1776574086829b6e02eb3f4ff79e2f78f3f21415c27f8e6de97ea",
-    "pkg/jmengine/wire/wire.go": "518c673b4776426ca08c6b49325d30a0a199b7037212ebe75dfe50653be81900",
+    "pkg/jmengine/wire/wire.go": "0dad0be7bd6ed9e0d99418cc55394b5cf8ef6cc71d17a67fb9f48aa94074f9e1",
     "pkg/jmengine/wire/wire_test.go": "c72f9d5e48a7c0198fc04bf3350c077f546dd6f8246238f9c350d70fc128f7af",
+    "pkg/jmlink/link.go": "2190c3b401b3dc6688104541614c25c4ccc1321ae60c8652786a0a771c7699ce",
+    "pkg/jmlink/link_test.go": "bbc2ac2c897ecc917f581128f9b08be980fdcb6a288a62a297d6e80c322df6a8",
     "pkg/jmsignal/jmsignal.go": "f06bc817d1e03cd66d10159ad282057ce22aa64ce0fa89562c6e3b06b37d3348",
     "pkg/meta/jm_create_file.go": "6d1b6c2c87c5c121a12e45dbf040a7ae411bde505dc40b077dc8845664f0db1d",
+    "pkg/meta/jm_link.go": "722660e677385f57218e54bc1f387d544427ffe6638a64d8ccd56b9f0c05373e",
+    "pkg/meta/jm_link_test.go": "40e6de9505612b065279c4a54504244efbd28a029c69ed93b26e54f3dae7ea4e",
+    "pkg/meta/jm_link_wait.go": "ec7b9425ee64f1fab8533233eca8245d8c46878deebc0b4f2b69f2a7952039f0",
     "pkg/meta/jm_one_owner.go": "e4415ad69444c52efb74d6c75706273c3a426936786c97e71c3cf4cd2838b0e4",
     "pkg/meta/jm_one_owner_test.go": "b48e07734fc7f688ec6c08af85b267b8b9ff244937da6c9c4360e1e072d17367",
     "pkg/meta/jm_open_round_trips_test.go": "099ccb8f92b9197be9fdea95e49a0d7c5fedb8918d39559083d9e9c8c71e0591",
@@ -1178,7 +1183,7 @@
     "pkg/meta/redis_rename_batch_test.go": "69a7ab183b3a21c3be963121e3ff1b48b7d1774ff02a7eef364182209651fb90",
     "pkg/meta/redis_replace.go": "e5448c51d27fc74581b6cef09a41e2d189863b0e4deaa0b12a7244f4987ec6f5",
     "pkg/meta/redis_replace_test.go": "ccbc7af2182cc73932ee5b3a07471ab029c511e5373d07433d41f7b4d06672de",
-    "pkg/meta/redis_watch_batch.go": "467eba76c829b5a5b65b5b206aef4ddda3581c7b7f908493c8a6918b1227f6ff",
+    "pkg/meta/redis_watch_batch.go": "188387ad61c321d999da9411cdec15fb44f59e06a40b3d9a5991a6c88da90b55",
     "pkg/meta/redis_watch_batch_chaos_test.go": "e39b862ae24be81f78f0c867c20856261bd2f8b08d5f613642bc951397cb7186",
     "pkg/meta/redis_watch_batch_stress_test.go": "bffcc9bb5472189a966f0caab3dd7dc7e6b4779d381b34369bc0537ceb8bcb78",
     "pkg/meta/redis_watch_batch_test.go": "2d0429f6563fb21bd8c0ac12ad2d70d4f6ee6b1df4c7eaa10937835005fb927d",
@@ -1218,8 +1223,10 @@
     "pkg/vfs/jm_create_files_test.go": "ad0fd6a4a49b514d7edeaa83f6c2076ece903ca763f3c860e014c201e9379ec0",
     "pkg/vfs/jm_flush_moves.go": "2668b88089103d73dcdcf2ec924e4139254ef570590450e395f3a8f284340509",
     "pkg/vfs/jm_flush_moves_test.go": "e7238871c6613b822b26f0f845028cf2c6d19db7f27ea5958c61d97813b5eac6",
+    "pkg/vfs/jm_link.go": "89318c061c7779179ccc047a2abda4b0ec6fd630b063acd31873d1afc716afd4",
     "pkg/vfs/jm_link_policy.go": "41e34184cbd81afdd4a7ba185a9b8029ae9d8f2892d451637f4f786845bab639",
     "pkg/vfs/jm_link_policy_test.go": "fba71dd7b84a4f57d3eeb3e1374b6ec3f0652580d6a1216090dbf5b0af4c02ff",
+    "pkg/vfs/jm_link_test.go": "a8633fb75e9c2f8ffa3259ec543458fd41cb609f7b8e1afd6e424b84062a0f6b",
     "pkg/vfs/jm_pin.go": "2f229860b5593348913bcbb5903d17d759f9826f5da8517ef6c01a66f783c39c",
     "pkg/vfs/jm_pin_test.go": "cf3bf39834e7b130c755cdeb5aa0712f8eebe947a73e3aacf762904f93277f2b",
     "pkg/vfs/jm_read_recover.go": "abdf2ac8cbb6ee55f65edf4ed59afd5041d7ea55a525cca8bbbefc5f27118af5",
@@ -1285,7 +1292,8 @@
     "patches/0048-compare-in-the-rename.patch": "9e4db00b961f16bb1c79182f8a918ada256541d4b59a359c9bf8e4ae0e27f0f3",
     "patches/0049-one-owner.patch": "8775cec4ee5219c30a6ecec474f21ce74768f5a4b26a318318279bb23084e692",
     "patches/0050-trash-folder-before-the-rename.patch": "0997f2754192627812af0ecbd680c0b2580dd5381cb44bf3cbb47b20b1f5bf9b",
-    "patches/0053-slow-link-is-no-error.patch": "6ac53838741ed967a7f3f6ac79e136e94990ab89d87ccbdf78fe8a51e82c039b"
+    "patches/0051-calls-end-when-the-server-is-gone.patch": "9f680d4b1680cf56970a6adcdcdb34384f694ca8fb7740cfec4085ff66b307fb",
+    "patches/0053-slow-link-is-no-error.patch": "a9b737ac8382c2406f8c63c78651570dd5e87e5ce0c30234d4abd3ab92e0eff7"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",

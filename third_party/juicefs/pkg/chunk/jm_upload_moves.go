@@ -11,7 +11,10 @@ package chunk
 // Now both count from the last byte that left. A PUT ends when nothing of its
 // body went out, and no answer came, for --put-timeout. A flush ends when no
 // PUT of this store sent anything for five minutes: its own blocks can wait
-// behind those of another file. A link that is gone ends both as before.
+// behind those of another file. A link that is gone ends both: a PUT that fails at
+// once counts here too, so a flush then ends when its own blocks have used their
+// tries, or at once when the app says that the server is gone (patch 0051). What the
+// app says comes first: a flush does not look at this file then.
 
 import (
 	"bytes"

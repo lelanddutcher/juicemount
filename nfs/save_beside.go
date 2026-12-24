@@ -259,7 +259,7 @@ func (d *Drainer) putBeside(rt drainRoute, at, name string, src *unix.Stat_t) (c
 		err = d.ns.renameOver(uint64(src.Ino), over, func() error { return d.nsRename(rt, at, copied, 0) }) //nolint:unconvert // int types differ on Darwin
 	}
 	switch {
-	case errors.Is(err, os.ErrExist), errors.Is(err, errNameTaken), errors.Is(err, errExpectNotSaid):
+	case errors.Is(err, os.ErrExist), nameTaken(err), errors.Is(err, errExpectNotSaid):
 		return "", errors.Join(errSentBusy, errNoFreeName) // the next try takes another name
 	case err != nil:
 		return "", err

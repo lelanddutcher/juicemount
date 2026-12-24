@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -50,6 +51,12 @@ const renameExpectTimeout = 10 * time.Second
 // errNameTaken: the name holds another file than the look found.
 const errNameTaken = syscall.EBUSY
 
+// nameTaken reports that answer. A helper without a free place says EBUSY too, and has
+// not looked at anything (enginehost.ErrNoPlace).
+func nameTaken(err error) bool {
+	return errors.Is(err, errNameTaken) && !errors.Is(err, enginehost.ErrNoPlace)
+}
+
 // errExpectNotSaid: juicefs did not confirm the message, so nothing was renamed.
 var errExpectNotSaid = errors.New("juicefs did not confirm what the rename may replace")
 
@@ -74,7 +81,7 @@ func (h *JuiceMountHandler) renameOver(src uint64, over metadata.FileNow, rename
 		betweenLookAndRename(over)
 	}
 	err = rename()
-	if err != nil && said && !errors.Is(err, errNameTaken) && !mayStillRun(err) {
+	if err != nil && said && !nameTaken(err) && !mayStillRun(err) {
 		// The rename may not have come as far as the transaction, which ends the
 		// message. A later rename of the same file must not meet it.
 		_ = tellRename(h, renameExpectForget, src)

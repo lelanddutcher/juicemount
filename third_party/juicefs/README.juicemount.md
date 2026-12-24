@@ -405,10 +405,21 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Gates.** `pkg/meta/jm_trash_hour_test.go`: `TestJMFirstReplaceOfAnHour` (does not end without the patch), `TestJMTrashFolderOnlyForAReplace`.
 - **Version.** The build suffix moved to `-jm36`. Nothing asks for it.
 
+## Patch 0051
+
+`patches/0051-calls-end-when-the-server-is-gone.patch` ends the calls that wait for a server that is gone.
+- **The fault.** A dead link gives no error. A metadata call that is on its way waits for the read timeout of the Redis client (30 s), its repeats and their pauses, and a FUSE call cannot be taken back. A program that saved in the moment the link died stood still for up to four minutes, long after the app knew that it was offline.
+- **The app decides.** The app writes the file that `JM_LINK_STATE` names while it finds no sign of the server, and touches it every 2 s (`health/server_gone.go`). juicefs looks every 200 ms (`pkg/jmlink`). It ignores a file older than 10 s, so an app that crashed stops nothing, and it ignores the file while bytes of the server arrive. It is a file and no control message, because those go through the mount, and a call that waits can hold them up. Without the variable nothing changes.
+- **What ends.** Redis calls (`pkg/meta/jm_link.go`): the connection is reset, so that bytes that were not sent are thrown away and do not reach the server later. (Over Link the tunnel in the app can have taken them. A transaction that arrives late is refused by its WATCH when somebody changed the names meanwhile.) The wait for a connection or before a repeat ends too, and new calls fail at once. READ, WRITE, FLUSH and FSYNC (`pkg/vfs/jm_link.go`). The error is EIO, and it does not say whether the server did the change. Nothing is sent again after it, and slices of an open file that were not committed by then never are.
+- **What goes on waiting, as before.** A file that has sent 64 MiB or more: JuiceFS keeps the first error of an open file, so its upload would begin again. Its commits have a Redis client of their own that is not cut.
+- **Not covered.** Redis Cluster and Sentinel, and the other metadata engines.
+- **Gates.** `pkg/jmlink/link_test.go`, `pkg/meta/jm_link_test.go` (a link that dies at the EXEC, once after Redis has it and once before) and `pkg/vfs/jm_link_test.go`, all run with `-race`; the case `cutduringsave` of `test/engine-direct-lab`.
+- **Version.** The patch has no build suffix of its own (`-jm38` is the first with it). The app works with an older juicefs mount; calls then wait as before.
+
 ## Patch 0053
 
 `patches/0053-slow-link-is-no-error.patch` keeps an upload that makes progress from ending with an error. Upstream gives one object PUT `--put-timeout` and one flush of a file five minutes, both from their start. On a slow link that other transfers use too, a checkpoint of 16 MiB took longer. The flush then failed with EIO, and the app sent the whole file again.
 - **The cure** (`pkg/chunk/jm_upload_moves.go`, `pkg/vfs/jm_flush_moves.go`). Both limits count from the last bytes that left. A PUT ends when nothing of its own body went out, and no answer came, for `--put-timeout`. A flush ends when no PUT of this mount sent anything for five minutes, because its blocks can wait behind those of another file. On an encrypted volume the encrypted bytes count (`pkg/object/encrypt.go`).
-- **What stays.** A link that is gone ends both, as before, and patch 0029 ends a connection whose bytes nobody confirms.
+- **What stays.** A link that is gone ends both. A PUT that fails at once counts as a sign of life for the flush, so a flush then ends when its own blocks have used their tries (`--io-retries`), or at once when the app says that the server is gone (patch 0051). Patch 0029 ends a connection whose bytes nobody confirms.
 - **Gates.** `pkg/chunk/jm_upload_moves_test.go`: `TestJMSlowPutThatMovesIsNoError`, `TestJMPutThatStandsStillEnds`. `pkg/vfs/jm_flush_moves_test.go`: `TestJMFlushWaitsWhileBytesLeave`.
 - **Version.** The build suffix moved to `-jm38`. Nothing asks for it.

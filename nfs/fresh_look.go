@@ -173,7 +173,7 @@ func (d *Drainer) fileInRedis(name string, inode uint64) (metadata.FileNow, erro
 func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
 	for looks := 0; looks <= drainLooksLimit; looks++ {
 		matches, lookErr, err = d.replaceOnce(rt, stage, dest)
-		if !matches || !errors.Is(err, errNameTaken) {
+		if !matches || !nameTaken(err) {
 			if errors.Is(err, errExpectNotSaid) {
 				return false, err, nil
 			}

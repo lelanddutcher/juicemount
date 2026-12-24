@@ -544,12 +544,18 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 	run := func() error {
 		return handler(ctx, w, handlerForRequest(c.Server.Handler, w.req.Header.Prog, w.req.Header.Proc))
 	}
-	appError := run()
+	again := func() error {
+		_, _ = body.Seek(begin, io.SeekStart)
+		return run()
+	}
+	var appError error
+	if body != nil {
+		appError = whenKnown(ctx, w.req, run, again)
+	} else {
+		appError = run()
+	}
 	if busy := (BusyName)(nil); appError != nil && body != nil && !w.responded && onlyLooks(w.req) && errors.As(appError, &busy) {
-		appError = afterTheWrite(ctx, busy, appError, func() error {
-			_, _ = body.Seek(begin, io.SeekStart)
-			return run()
-		})
+		appError = afterTheWrite(ctx, busy, appError, again)
 	}
 	if nfsTrace {
 		if appError != nil {

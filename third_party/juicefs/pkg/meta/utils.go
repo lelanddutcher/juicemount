@@ -18,6 +18,7 @@ package meta
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
@@ -31,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/jmlink"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/redis/go-redis/v9"
 )
@@ -136,6 +138,9 @@ func errno(err error) syscall.Errno {
 	// retry token).
 	if strings.HasPrefix(err.Error(), "JMDENY") {
 		return syscall.EROFS
+	}
+	if errors.Is(err, jmlink.ErrDown) { // JuiceMount patch 0051: no fault, and the outcome is not known
+		return syscall.EIO
 	}
 	logger.Errorf("error: %s\n%s", err, debug.Stack())
 	return syscall.EIO

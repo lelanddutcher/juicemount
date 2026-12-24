@@ -678,6 +678,10 @@ type FUSEConfig struct {
 	// Excluded from JSON so generationConfigDigest never hashes it.
 	ObjectKey ObjectKey `json:"-"`
 
+	// ServerGone is the file that tells juicefs that the server is gone
+	// (ServerGonePath). Empty: juicefs waits for every call.
+	ServerGone string `json:"-"`
+
 	// EngineDoor, when set (JM_ENGINE=reads, engine-direct step 2), opens
 	// the engine socket inside every juicefs mount child this manager
 	// starts: two doors into one engine. nil (the default) changes nothing.
@@ -1195,7 +1199,7 @@ func (fm *FUSEManager) MountWithReceipt() (*MountReceipt, error) {
 	// object request exceeds roughly a minute. JuiceMount's monitor below has
 	// measured-link grace periods and is the sole restart authority.
 	cmd := exec.Command(fm.cfg.JuiceFSBin, args...)
-	cmd.Env = juiceFSDirectEnvironment(os.Getpid(), metaPassword, fm.cfg.ObjectKey)
+	cmd.Env = append(juiceFSDirectEnvironment(os.Getpid(), metaPassword, fm.cfg.ObjectKey), serverGoneEnv(fm.cfg.ServerGone)...)
 	scope, isolated, isolationErr := appisolation.Current()
 	if isolationErr != nil {
 		return nil, isolationErr

@@ -598,7 +598,10 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int, 
 	for _, req := range reqs {
 		s := req.s
 		for s.state != READY && uint64(s.currentPos) < s.block.len {
-			if s.cond.WaitWithTimeout(time.Second) {
+			if s.cond.WaitWithTimeout(jmLinkLook) {
+				if jmLinkDown(start) { // JuiceMount patch 0051
+					return 0, syscall.EIO
+				}
 				if ctx.Canceled() {
 					logger.Warnf("read %d interrupted after %s", f.inode, time.Since(start))
 					return 0, syscall.EINTR

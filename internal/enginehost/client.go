@@ -32,6 +32,10 @@ var ErrCallEnded = errors.New("engine call ended by its deadline")
 // with the 30 s read timeout of its Redis client.
 var answerWait = 35 * time.Second
 
+// ErrNoPlace marks a call that found no free place, here or in the helper. It was never
+// done. A plain EBUSY is an answer: a rename met another file than it may replace.
+var ErrNoPlace = fmt.Errorf("the engine has no place for one more call: %w", syscall.EBUSY)
+
 // StatusError is a non-zero reply status (an errno of this host).
 type StatusError struct {
 	Op     wire.Op
@@ -274,7 +278,7 @@ func (cl *Client) Call(class wire.Class, op wire.Op, req interface{}, timeout ti
 		case sem <- struct{}{}:
 			defer func() { <-sem }()
 		default:
-			return nil, &StatusError{Op: op, Status: syscall.EBUSY}
+			return nil, fmt.Errorf("engine %s: %w", op, ErrNoPlace)
 		}
 	}
 	deadline := time.Now().Add(timeout)
@@ -305,6 +309,9 @@ func (cl *Client) Call(class wire.Class, op wire.Op, req interface{}, timeout ti
 		c.Close()
 	} else {
 		cl.put(normClass, c)
+	}
+	if r.Flags&wire.ReplyFlagNoPlace != 0 {
+		return nil, fmt.Errorf("engine %s: %w", op, ErrNoPlace)
 	}
 	if r.Status != 0 {
 		return nil, &StatusError{Op: op, Status: syscall.Errno(r.Status)}
@@ -367,7 +374,7 @@ func (cl *Client) Close() {
 // (raw file bytes: no second buffer). ctx is the cancel: when it ends the
 // connection is closed, which cancels the blocked call in the helper at once
 // (design 2.9); a connection that was cut is never reused. A reply status is
-// returned as the bare syscall.Errno it carries; a full lane is EBUSY. A delete or
+// returned as the bare syscall.Errno it carries; a full lane is ErrNoPlace. A delete or
 // rename waits a little longer for its answer (ErrCallEnded).
 func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, body, dst []byte, into bool) ([]byte, int, error) {
 	supported := cl.SupportsReads()
@@ -396,7 +403,7 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 	case cl.sems[class] <- struct{}{}:
 		defer func() { <-cl.sems[class] }()
 	default:
-		return nil, 0, syscall.EBUSY
+		return nil, 0, ErrNoPlace
 	}
 	c, err := cl.getCtx(ctx, class)
 	if err != nil {
@@ -415,15 +422,17 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 		ms = uint32(min(max(time.Until(dl)/time.Millisecond, 1), math.MaxUint32))
 	}
 	var status uint32
+	var noPlace bool
 	var n int
 	var rbody []byte
 	err = wire.WriteRequest(c, wire.Request{Op: op, Class: class, DeadlineMs: ms, Body: body})
 	if err == nil && into {
 		status, n, err = wire.ReadReplyInto(c, dst)
+		noPlace = syscall.Errno(status) == syscall.EBUSY // a read has no other EBUSY
 	} else if err == nil {
 		var r wire.Reply
 		r, err = wire.ReadReply(c)
-		status, rbody = r.Status, r.Body
+		status, rbody, noPlace = r.Status, r.Body, r.Flags&wire.ReplyFlagNoPlace != 0
 	}
 	// stop() false: ctx ended and its func closes (or closed) the connection.
 	// A reply read in full is still a good answer.
@@ -437,6 +446,9 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 			err = cerr
 		}
 		return nil, 0, err
+	}
+	if noPlace {
+		return nil, 0, ErrNoPlace
 	}
 	if status != 0 {
 		// The helper's own timer can be a moment before ctx.

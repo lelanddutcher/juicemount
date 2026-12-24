@@ -18,6 +18,9 @@ func (jfs *juiceFS) RenameWithParentObservations(oldpath, newpath string, from, 
 	// The namespace worker may outlive the RPC's request buffer.
 	from.Handle = append([]byte(nil), from.Handle...)
 	to.Handle = append([]byte(nil), to.Handle...)
+	if err := jfs.handler.afterMoves(oldpath, newpath); err != nil {
+		return err
+	}
 	return jfs.namespaceMutation([]string{oldpath, newpath}, func(op *namespaceOperation) error {
 		if !from.Proven || !to.Proven {
 			return fmt.Errorf("rename parent file ID unproved: %w", syscall.EAGAIN)

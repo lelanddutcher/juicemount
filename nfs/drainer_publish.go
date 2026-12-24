@@ -348,6 +348,7 @@ func (d *Drainer) createDrainStageRoute(rt drainRoute, dest, instance string, ro
 	d.noteStage(rt, path)
 	f, attr, err := d.nsCreateExclusive(rt, path, 0o666)
 	if err != nil {
+		d.stageMayStay(path, err)
 		return nil, err
 	}
 	return &drainStage{path: path, f: f, d: d, rt: rt, dev: attr.Dev, ino: attr.Ino}, nil
@@ -361,6 +362,7 @@ func (s *drainStage) discard() {
 	}
 	fi, err := s.d.nsStat(s.rt, s.path, false)
 	if err != nil {
+		s.d.stageMayStay(s.path, err)
 		return
 	}
 	sys, ok := fi.Sys().(*syscall.Stat_t)
@@ -371,7 +373,7 @@ func (s *drainStage) discard() {
 	if !devMatch || uint64(sys.Ino) != s.ino {
 		return
 	}
-	_ = s.d.nsUnlink(s.rt, s.path)
+	s.d.stageMayStay(s.path, s.d.nsUnlink(s.rt, s.path))
 }
 
 // drainTarget is where a drain writes: the destination in place, or a stage.

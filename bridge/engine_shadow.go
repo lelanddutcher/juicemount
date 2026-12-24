@@ -268,6 +268,7 @@ func volumeFUSEConfig(cfg ServerConfig, cacheBase, routePolicyURL string, pinned
 		ObjectKey:       health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
 		RouteTarget:     backendRouteTarget(routePolicyURL),
 		LinkRTT:         linkRTT,
+		ServerGone:      health.ServerGonePath(cfg.DBPath),
 	}
 }
 

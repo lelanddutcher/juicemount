@@ -175,3 +175,43 @@ func TestRedisHookMarksOnlyOnReply(t *testing.T) {
 		t.Fatalf("pipeline reply did not mark liveness (Since=%v)", got)
 	}
 }
+
+func TestInDoubt(t *testing.T) {
+	clock := time.Hour
+	was := monoNow
+	monoNow = func() time.Duration { return clock }
+	t.Cleanup(func() { monoNow = was; Reset() })
+	Reset()
+	is := func(want bool, when string) {
+		t.Helper()
+		if InDoubt() != want {
+			t.Errorf("in doubt %v: %s", !want, when)
+		}
+	}
+	is(false, "before the first question")
+	asked := Now()
+	clock += time.Second / 2
+	Mark() // somebody else had an answer after it, then the link dies
+	clock += time.Second / 2
+	Unanswered(asked)
+	is(false, "the server answered half a second ago")
+	clock += time.Second
+	is(true, "a question has no answer, and nobody had one for more than a second")
+	Mark()
+	is(false, "the server answers somebody else")
+	clock += time.Second
+	Unanswered(clock - time.Second/2)
+	clock += time.Second
+	Unanswered(clock) // the next questions
+	clock += maxDoubt - 3*time.Second
+	is(true, "the monitor has time to decide")
+	clock += 2 * time.Second
+	is(false, "it began with the first question and has to end")
+	NoDoubt()
+	clock += 2 * time.Second
+	is(false, "a question was answered")
+	Unanswered(clock - 4*time.Second)
+	is(false, "the news of a question from before that answer is late")
+	Unanswered(clock)
+	is(true, "a new question")
+}

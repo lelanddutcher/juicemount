@@ -2060,6 +2060,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			}))
 		}
 		globalReach = health.NewReachability(reachAddr, reachOpts...)
+		globalReach.EndCallsWhenGone(health.ServerGonePath(cfg.DBPath)) // before the first OnChange
 		globalReach.OnChange(cacheOwner.reachChanged)
 		if directLevel {
 			attachEngineDirectReach()

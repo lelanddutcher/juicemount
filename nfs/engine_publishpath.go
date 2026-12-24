@@ -346,15 +346,17 @@ func (d *Drainer) nsRename(rt drainRoute, oldPath, newPath string, flags uint32)
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()
-	op, ob, err := d.ns.writeParent(ctx, rt.me, oldRel)
-	if err != nil {
-		return err
-	}
-	np, nb, err := d.ns.writeParent(ctx, rt.me, newRel)
-	if err != nil {
-		return err
-	}
-	return rt.we.Rename(ctx, op, ob, np, nb, flags)
+	return whenFree(ctx, func() error {
+		op, ob, err := d.ns.writeParent(ctx, rt.me, oldRel)
+		if err != nil {
+			return err
+		}
+		np, nb, err := d.ns.writeParent(ctx, rt.me, newRel)
+		if err != nil {
+			return err
+		}
+		return rt.we.Rename(ctx, op, ob, np, nb, flags)
+	})
 }
 func (d *Drainer) nsChmodNoFollow(rt drainRoute, name string, mode uint16) error {
 	if !rt.active() {

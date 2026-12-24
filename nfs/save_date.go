@@ -278,8 +278,12 @@ func (h *JuiceMountHandler) dateOnServer(me MetaEngine, we WriteEngine, rel stri
 	if we != nil {
 		ctx, cancel := foregroundCtx()
 		defer cancel()
-		got, err := h.engineChtimes(ctx, me, we, rel, at, dir, before)
-		if err = foregroundErr(err); errors.Is(err, syscall.ESTALE) {
+		var got time.Time
+		err := whenFree(ctx, func() (err error) {
+			got, err = h.engineChtimes(ctx, me, we, rel, at, dir, before)
+			return foregroundErr(err)
+		})
+		if errors.Is(err, syscall.ESTALE) {
 			err = errFileReplaced // since the look at its number: the next try decides
 		}
 		return got, err

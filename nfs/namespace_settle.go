@@ -60,12 +60,18 @@ func (c *namespaceCoordinator) refusal(names ...string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for op, held := range c.active {
-		if !op.failed || op.tryLaterLocked() {
+		// Without a link a write inside a file of the server is refused, also behind one
+		// whose outcome nobody knows until the link is back.
+		alone := op.failed && op.settles && pin.IsOffline()
+		if !alone && (!op.failed || op.tryLaterLocked()) {
 			continue
 		}
 		for _, name := range names {
 			for _, other := range held {
 				if namespaceConflict(cleanNamespaceName(name), false, other, op.shallow) {
+					if alone {
+						return pin.ErrOfflineNotAvailable
+					}
 					return syscall.EIO
 				}
 			}

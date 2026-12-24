@@ -19,6 +19,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/internal/liveness"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -37,6 +38,14 @@ type offlineApp struct {
 	// late, when set, is what the engine without a mount says to a rename at the
 	// deadline of the call.
 	late error
+	// didIt: a change that is sent to the dead server takes effect, and the answer is
+	// lost.
+	didIt atomic.Bool
+	// looksWork: the link dies between the look and the change (the engine without a
+	// mount).
+	looksWork atomic.Bool
+	// busy: so many calls find no free place in the helper, and are not sent.
+	busy atomic.Int32
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
 	cfg      Config // of the next start
@@ -57,6 +66,9 @@ func (c *cutClient) dead(change bool) bool {
 	if change {
 		return c.a.dead()
 	}
+	if c.a.looksWork.Load() {
+		return false
+	}
 	time.Sleep(c.a.hang)
 	return true
 }
@@ -67,6 +79,9 @@ func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, 
 }
 
 func (c *cutClient) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
+	if c.a.busy.Add(-1) >= 0 {
+		return wire.Attr{}, enginehost.ErrNoPlace
+	}
 	if c.dead(false) {
 		if ctx.Err() != nil {
 			return wire.Attr{}, ctx.Err()
@@ -91,6 +106,12 @@ func (c *cutClient) GetAttr(ino uint64, d time.Duration) (wire.Attr, error) {
 }
 
 func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) error {
+	if c.a.busy.Add(-1) >= 0 {
+		return enginehost.ErrNoPlace
+	}
+	if c.a.cut.Load() && c.a.didIt.Load() {
+		c.a.behindTheLink(func() error { return c.pubDoorClient.Unlink(ctx, parent, name) })
+	}
 	if c.dead(true) {
 		return syscall.EIO
 	}
@@ -98,10 +119,18 @@ func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) erro
 }
 
 func (c *cutClient) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
+	if c.a.busy.Add(-1) >= 0 {
+		return enginehost.ErrNoPlace
+	}
 	if c.a.cut.Load() && c.a.late != nil {
 		c.a.calls.Add(1)
 		<-ctx.Done()
 		return c.a.late
+	}
+	if c.a.cut.Load() && c.a.didIt.Load() {
+		c.a.behindTheLink(func() error {
+			return c.pubDoorClient.Rename(ctx, parent, name, newParent, newName, flags)
+		})
 	}
 	if c.dead(true) {
 		return syscall.EIO
@@ -162,12 +191,18 @@ func init() {
 				return (*f)(from, to)
 			}
 		}
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(func() error { return ren(from, to) })
+		}
 		if hangs(true) {
 			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
 		}
 		return ren(from, to)
 	}
 	mountRemove = func(name string) error {
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(func() error { return rem(name) })
+		}
 		if hangs(true) {
 			return &os.PathError{Op: "remove", Path: name, Err: syscall.EIO}
 		}
@@ -182,6 +217,7 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 	}
 	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "1")
 	was := pin.IsUserOffline()
+	liveness.Reset() // an answer that the test before got says nothing about this link
 	a := &offlineApp{timeoutApp: &timeoutApp{t: t, dir: t.TempDir()}, hang: 1500 * time.Millisecond}
 	a.nas = filepath.Join(a.dir, "nas")
 	if direct {
@@ -206,6 +242,19 @@ func (a *offlineApp) dead() bool {
 	a.calls.Add(1)
 	time.Sleep(a.hang)
 	return true
+}
+
+// behindTheLink is what the server does while nobody hears of it.
+func (a *offlineApp) behindTheLink(change func() error) {
+	if err := os.Chmod(a.nas, 0o755); err != nil {
+		a.t.Error(err)
+	}
+	if err := change(); err != nil && !os.IsNotExist(err) {
+		a.t.Error(err)
+	}
+	if err := os.Chmod(a.nas, 0); err != nil {
+		a.t.Error(err)
+	}
 }
 
 // link cuts the link, or brings it back. The app knows it only through offline.

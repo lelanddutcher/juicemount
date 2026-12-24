@@ -429,7 +429,7 @@ func (e *HybridEngine) Prefetch(ctx context.Context, ref NodeRef, off, length in
 	}
 	fail := func(err error) (error, bool) {
 		out, done := answered(ctx, err)
-		if out == syscall.EBUSY {
+		if errors.Is(out, syscall.EBUSY) {
 			out = syscall.EAGAIN
 		}
 		return out, done

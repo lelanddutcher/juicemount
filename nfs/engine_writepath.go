@@ -115,6 +115,24 @@ func notSent(err error) error {
 	return err
 }
 
+// whenFree makes a change through the helper, and again while the helper has no place
+// for one more call. Such a call was never sent, so it is no answer to a program: a
+// server that is silent for some seconds fills the places. Every step of do can run twice.
+// A plain EBUSY is an answer (nameTaken), and ends it.
+func whenFree(ctx context.Context, do func() error) error {
+	for {
+		err := do()
+		if !errors.Is(err, enginehost.ErrNoPlace) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errCallEnded
+		case <-time.After(holdLook):
+		}
+	}
+}
+
 // writeRel is rel as a mutation names it: no "." or ".." segment (what they
 // name is the filesystem's to say, not a lexical clean-up's), and a trailing
 // "/" only for a folder to make (dir). "" is the root.
@@ -205,7 +223,10 @@ func (e *renameEnds) resolve() (err error) {
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	e.op, e.ob, e.np, e.nb, err = e.h.writeParents(ctx, e.me, e.from, e.to)
+	err = whenFree(ctx, func() (err error) {
+		e.op, e.ob, e.np, e.nb, err = e.h.writeParents(ctx, e.me, e.from, e.to)
+		return err
+	})
 	e.resolved = err == nil
 	return notSent(err)
 }
@@ -218,7 +239,13 @@ func (e *renameEnds) look() (os.FileInfo, error) {
 	}
 	folders := make(chan error, 1)
 	go func() { folders <- e.resolve() }()
-	fi, err := e.h.metaStatBounded(e.me, e.from, false, mutationOpTimeout())
+	ctx, cancel := foregroundCtx()
+	defer cancel()
+	var fi os.FileInfo
+	err := whenFree(ctx, func() (err error) {
+		fi, err = e.h.metaStatBounded(e.me, e.from, false, mutationOpTimeout())
+		return err
+	})
 	if ferr := <-folders; err == nil {
 		err = ferr
 	}
@@ -238,10 +265,12 @@ func (e *renameEnds) rename(flags uint32) error {
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	if gr, ok := e.we.(renameGuesser); ok && e.guess.src != 0 {
-		return foregroundErr(gr.RenameGuessed(ctx, e.op, e.ob, e.np, e.nb, flags, e.guess.src, e.guess.dst, e.guess.dstDir))
-	}
-	return foregroundErr(e.we.Rename(ctx, e.op, e.ob, e.np, e.nb, flags))
+	return whenFree(ctx, func() error {
+		if gr, ok := e.we.(renameGuesser); ok && e.guess.src != 0 {
+			return foregroundErr(gr.RenameGuessed(ctx, e.op, e.ob, e.np, e.nb, flags, e.guess.src, e.guess.dst, e.guess.dstDir))
+		}
+		return foregroundErr(e.we.Rename(ctx, e.op, e.ob, e.np, e.nb, flags))
+	})
 }
 
 // writeParents is writeParent of both ends of a rename. Each folder is a round
@@ -297,18 +326,20 @@ func (h *JuiceMountHandler) fsRemove(rel string) error {
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	parent, base, err := h.writeParent(ctx, me, rel)
-	if err != nil {
-		return notSent(err)
-	}
-	a, err := me.Lookup(ctx, parent, base)
-	switch {
-	case err != nil:
-		return notSent(err)
-	case a.Mode.IsDir():
-		return foregroundErr(we.Rmdir(ctx, parent, base))
-	}
-	return foregroundErr(we.Unlink(ctx, parent, base))
+	return whenFree(ctx, func() error {
+		parent, base, err := h.writeParent(ctx, me, rel)
+		if err != nil {
+			return notSent(err)
+		}
+		a, err := me.Lookup(ctx, parent, base)
+		switch {
+		case err != nil:
+			return notSent(err)
+		case a.Mode.IsDir():
+			return foregroundErr(we.Rmdir(ctx, parent, base))
+		}
+		return foregroundErr(we.Unlink(ctx, parent, base))
+	})
 }
 
 // fsMkdirAll is os.MkdirAll of a volume path.
@@ -319,7 +350,7 @@ func (h *JuiceMountHandler) fsMkdirAll(rel string, perm os.FileMode) error {
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	return foregroundErr(h.engineMkdirAll(ctx, me, we, rel, perm))
+	return whenFree(ctx, func() error { return foregroundErr(h.engineMkdirAll(ctx, me, we, rel, perm)) })
 }
 
 // engineMkdirAll makes each missing folder of rel in turn. A name that is a
@@ -366,7 +397,7 @@ func (h *JuiceMountHandler) fsSymlink(target, rel string) error {
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	return foregroundErr(h.engineSymlink(ctx, me, we, target, rel))
+	return whenFree(ctx, func() error { return foregroundErr(h.engineSymlink(ctx, me, we, target, rel)) })
 }
 
 func (h *JuiceMountHandler) engineSymlink(ctx context.Context, me MetaEngine, we WriteEngine, target, rel string) error {
@@ -443,15 +474,17 @@ func (h *JuiceMountHandler) engineChmod(me MetaEngine, we WriteEngine, rel strin
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	a, ref, err := h.metaResolve(ctx, me, cleanRel, false)
-	if err != nil {
+	return whenFree(ctx, func() error {
+		a, ref, err := h.metaResolve(ctx, me, cleanRel, false)
+		if err != nil {
+			return foregroundErr(err)
+		}
+		if a.Mode&fs.ModeSymlink != 0 {
+			return errIsLink
+		}
+		_, err = we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrMode, Mode: uint16(mode.Perm())})
 		return foregroundErr(err)
-	}
-	if a.Mode&fs.ModeSymlink != 0 {
-		return errIsLink
-	}
-	_, err = we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrMode, Mode: uint16(mode.Perm())})
-	return foregroundErr(err)
+	})
 }
 
 // removeProbe is the type of an unmirrored name for REMOVE/RMDIR, on the

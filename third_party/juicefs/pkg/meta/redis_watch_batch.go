@@ -62,11 +62,12 @@ var watchBatchOff = os.Getenv("JM_REDIS_WATCH_BATCH") == "0"
 
 // watchTxn runs txf in a WATCH transaction on keys, like rdb.Watch.
 func (m *redisMeta) watchTxn(ctx context.Context, txf func(*redis.Tx) error, keys []string) error {
-	client, ok := m.rdb.(*redis.Client)
+	rdb := m.jmClient(ctx) // patch 0051
+	client, ok := rdb.(*redis.Client)
 	if !ok || watchBatchOff {
 		// Patch 0046: the writes are not seen here, so every answer goes.
 		defer m.jmAhead.writing([]jmAheadDrop{{what: jmDropAll}})()
-		return m.rdb.Watch(ctx, txf, keys...)
+		return rdb.Watch(ctx, txf, keys...)
 	}
 	return client.Watch(ctx, func(tx *redis.Tx) error {
 		// Patch 0046: every write of the transaction goes through the hook.

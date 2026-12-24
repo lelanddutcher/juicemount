@@ -52,7 +52,7 @@
  
 --- a/pkg/vfs/writer.go
 +++ b/pkg/vfs/writer.go
-@@ -376,8 +376,8 @@
+@@ -387,8 +387,8 @@
  	var err syscall.Errno
  	retries := jmLiveRetries(f.w.store, f.w.maxRetries) // JuiceMount patch 0027
  	var wait = time.Second * time.Duration((retries+2)*(retries+2)/2)
@@ -63,7 +63,7 @@
  	}
  	var deadline = time.Now().Add(wait)
  	for len(f.chunks) > 0 && err == 0 {
-@@ -395,11 +395,12 @@
+@@ -410,11 +410,12 @@
  			err = syscall.EINTR
  			break
  		}

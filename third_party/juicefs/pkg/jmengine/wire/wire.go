@@ -180,6 +180,11 @@ type Reply struct {
 	Body   []byte
 }
 
+// ReplyFlagNoPlace is on the EBUSY of a server that has no place for one more request:
+// nothing was done. Without it EBUSY is the engine's answer: a rename met another file
+// than its caller expected (patch 0048).
+const ReplyFlagNoPlace uint16 = 1
+
 // ErrTooLarge is returned for a body over the bound.
 var ErrTooLarge = errors.New("engine wire: body too large")
 

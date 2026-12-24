@@ -108,11 +108,12 @@ jobs:
           # Patch 0033: the control lane. Patch 0044: one exchange on a control
           # file never sees another. Patch 0045: the length of an idle writer.
           # Patch 0048: what a rename may replace. Patch 0046: the ask-ahead message.
+          # Patch 0051: a wait for a server that is gone ends.
           # Patch 0053: a flush that moves does not end.
-          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl|TestJMAskAhead|TestJMFlush' ./pkg/vfs
+          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLink|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl|TestJMAskAhead|TestJMFlush' ./pkg/vfs
           # Fork-owned packages (replacement guards, slice graph, engine helper,
-          # signal policy) plus the non-Darwin FUSE rename-flag check.
-          go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/...
+          # signal policy, link state) plus the non-Darwin FUSE rename-flag check.
+          go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/... ./pkg/jmlink
           # Patch 0038: the engine socket inside juicefs mount (reads, prefetch).
           # -vet=off: upstream cmd/debug.go fails go vet's printf check.
           # Patch 0043: the login of an sftp or webdav sync from the environment.
@@ -126,9 +127,10 @@ jobs:
         # (JMCreateFiles), 0028 (open round trips), 0031 (open-file refresh),
         # 0036 (read compaction gate), 0046 (a rename with a guess, answers asked
         # ahead, no quota walk), 0047 (former names), 0048 (what a rename may replace),
-        # 0049 (one owner), 0050 (the trash folder of the hour) and etcd TLS with -race; then upstream's
-        # whole Redis metadata suite, which uses DB 10 (the smart-folder tests below
-        # flush it before use).
+        # 0049 (one owner), 0050 (the trash folder of the hour), 0051 (calls end when the
+        # server is gone) and etcd TLS with -race; then upstream's whole Redis
+        # metadata suite, which uses DB 10 (the smart-folder tests below flush it
+        # before use).
         env:
           JM_WATCH_BATCH_TEST_REDIS_URL: redis://127.0.0.1:6379/6
           JM_WATCH_BATCH_STRESS_REDIS_URL: redis://127.0.0.1:6379/5
@@ -137,7 +139,7 @@ jobs:
           # uses this Redis while the step runs.
           JM_WATCH_BATCH_CHAOS_REDIS_URL: redis://127.0.0.1:6379/4
         run: |
-          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestEtcdTLS' ./pkg/meta
+          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestJMCallEnds|TestJMCommitOf|TestEtcdTLS' ./pkg/meta
           go test -count=1 -race -run 'TestJMCreateFiles' ./pkg/vfs
           go test -count=1 -run 'TestRedisClient$' ./pkg/meta
       - name: Unit and integration-safe tests
