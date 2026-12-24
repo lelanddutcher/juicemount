@@ -206,6 +206,12 @@ func (s *SpoolStore) LastRowID() (id int64, err error) {
 	return id, err
 }
 
+// DatabaseID is the random name that a database got when it was made.
+func (s *SpoolStore) DatabaseID() (id string, err error) {
+	err = s.db.QueryRow(`SELECT COALESCE((SELECT value FROM store_meta WHERE key='mirror_store_id'), '')`).Scan(&id)
+	return id, err
+}
+
 // MarkReady transitions id from writing→ready and persists final size + sha.
 // Only succeeds if the current state is writing — protects against races
 // where a scrubber has already marked the row failed.

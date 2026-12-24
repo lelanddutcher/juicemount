@@ -84,6 +84,9 @@ type SpoolStore struct {
 	reopenedBusy atomic.Int64
 	// ended: the notes of saves that ended, and their dates (spool_ended.go).
 	ended *endedLog
+	// dbID: see databaseID.
+	dbIDOnce sync.Once
+	dbID     uint64
 	// Per-store accounting only: a historical cleaned receipt never creates a
 	// refund. Boot reconstructs this alongside used, before serving.
 	replacementCleanupCharges sync.Map // row ID -> replacementCleanupCharge

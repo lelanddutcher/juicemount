@@ -436,6 +436,10 @@ type Store struct {
 	// clientsKept: this start serves the NFS export of the start before, which
 	// ended without a stop. A client of that time can still hold open files.
 	clientsKept atomic.Bool
+	// The database's log, for FlushLog; no path for a database in memory.
+	logPath string
+	logMu   sync.Mutex
+	logFile *os.File
 	// openCreates: see SetOpenCreates.
 	openCreates atomic.Pointer[func(path string) bool]
 	// clientBack: when the first NFS request of this start came (UnixNano).
@@ -1221,6 +1225,9 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 		ftsDefer:         ftsDeferEnabled(),
 		subtreeOn:        subtreeSizesEnabled(),
 	}
+	if dbPath != ":memory:" {
+		s.logPath = dbPath + "-wal"
+	}
 	// Allocate the subtree-aggregate maps only when the gate is on: flag-off
 	// leaves them nil and untouched forever (every maintenance helper checks
 	// subtreeOn first), so the off path is byte-identical to pre-feature
@@ -1418,6 +1425,12 @@ func (s *Store) Close() error {
 	if err := s.db.Close(); err != nil {
 		return err
 	}
+	s.logMu.Lock()
+	if s.logFile != nil {
+		_ = s.logFile.Close()
+		s.logFile = nil
+	}
+	s.logMu.Unlock()
 	if s.fileLock != nil {
 		return s.fileLock.Close()
 	}
@@ -3050,18 +3063,49 @@ func (s *Store) UpdateMode(entryPath string, mode fs.FileMode) error {
 // execDurable runs one statement and returns when it is on disk. The pool's
 // connections differ: one commits without a flush of the log (synchronous=
 // NORMAL), and a statement on it is lost by a power cut until another
-// connection flushes. This takes a connection and makes it flush.
-func (s *Store) execDurable(query string, args ...any) (sql.Result, error) {
+// connection flushes. This takes a connection, makes it flush, and gives it back
+// as it was: that one connection is what keeps copies of small files fast.
+func (s *Store) execDurable(query string, args ...any) (_ sql.Result, err error) {
+	const full = 2
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `PRAGMA synchronous=FULL`); err != nil {
+	var was int
+	if err := conn.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&was); err != nil {
 		return nil, err
 	}
+	if was < full {
+		if _, err := conn.ExecContext(ctx, `PRAGMA synchronous=FULL`); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if _, rerr := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA synchronous=%d`, was)); err == nil {
+				err = rerr
+			}
+		}()
+	}
 	return conn.ExecContext(ctx, query, args...)
+}
+
+// FlushLog puts every change that the database has answered on disk, with one
+// flush of its log. A request that is several transactions calls it at its end.
+func (s *Store) FlushLog() error {
+	if s.logPath == "" {
+		return nil
+	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if s.logFile == nil {
+		f, err := os.OpenFile(s.logPath, os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		s.logFile = f
+	}
+	return s.logFile.Sync()
 }
 
 // ClearLocalOnly marks an entry as no longer local-only (confirmed in Redis).

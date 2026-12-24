@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -178,9 +179,11 @@ func (jfs *juiceFS) replayOrRun(op *namespaceOperation, key completedMutationKey
 // renameOnce is rename with replay of a late success.
 func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) error {
 	return jfs.replayOrRun(op, jfs.mutationKey("rename", oldpath, newpath), nil, func() error {
+		waits := jfs.waitsHere(oldpath)
 		if err := jfs.rename(oldpath, newpath, op); err != nil {
 			return err
 		}
+		jfs.flushNames(waits, newpath)
 		jfs.handler.clearExclusiveCreate(oldpath)
 		jfs.handler.clearExclusiveCreate(newpath)
 		return nil
@@ -192,9 +195,11 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 // a late REMOVE must not answer an RMDIR of the same name (or the reverse).
 func (jfs *juiceFS) removeOnce(proc, filename string, op *namespaceOperation) error {
 	return jfs.replayOrRun(op, jfs.mutationKey(proc, filename, ""), nil, func() error {
+		waits := jfs.waitsHere(filename)
 		if err := jfs.remove(filename, proc == "rmdir", op); err != nil {
 			return err
 		}
+		jfs.flushNames(waits, filename)
 		jfs.handler.clearExclusiveCreate(filename)
 		return nil
 	})
@@ -207,8 +212,48 @@ func (jfs *juiceFS) mkdirOnce(dirname string, perm os.FileMode, op *namespaceOpe
 		return e != nil && e.IsDir
 	}
 	return jfs.replayOrRun(op, jfs.mutationKey("mkdir", dirname, ""), there, func() error {
-		return jfs.mkdirAll(dirname, perm, op)
+		err := jfs.mkdirAll(dirname, perm, op)
+		if err == nil {
+			jfs.flushNames(jfs.waitsHere(dirname), dirname)
+		}
+		return err
 	})
+}
+
+// waitsHere reports that what has this name is only on this Mac yet: a save, or
+// a folder that is new or holds one.
+func (jfs *juiceFS) waitsHere(name string) bool {
+	name = strings.TrimPrefix(name, "/")
+	spool := jfs.handler.spool.Load()
+	if spool == nil {
+		return false
+	}
+	if _, folder := spool.pendingDir(name); folder || spool.HasPending(name) {
+		return true
+	}
+	if row := jfs.handler.store.LookupByPath(name); row == nil || !row.IsDir {
+		return false
+	}
+	for _, e := range spool.index.Snapshot() {
+		if strings.HasPrefix(e.NFSPath(), name+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// testFlushLog is the flush of flushNames (tests count it).
+var testFlushLog = (*metadata.Store).FlushLog
+
+// flushNames: a change of a name that only this Mac has is answered when it is on
+// disk. The change is made, so an error of the flush is no error of the request.
+func (jfs *juiceFS) flushNames(waits bool, name string) {
+	if !waits {
+		return
+	}
+	if err := testFlushLog(jfs.handler.store); err != nil {
+		jmlog.Warn("the database's log could not be flushed; a power cut now can undo the last change of a name", "path", name, "error", err.Error())
+	}
 }
 
 // FolderMadeLate reports, once, that a MKDIR of name finished after its answer

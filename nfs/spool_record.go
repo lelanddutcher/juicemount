@@ -131,6 +131,7 @@ type spoolRecord struct {
 	// be lost with the power: see adoptLostRows.
 	Base  metadata.SpoolBase
 	Epoch uint64
+	Store uint64 // the database that had the row
 }
 
 func (r *spoolRecord) encode() []byte {
@@ -164,6 +165,7 @@ func (r *spoolRecord) encode() []byte {
 	b = binary.AppendVarint(b, r.Base.CtimeNs)
 	b = binary.AppendVarint(b, r.Base.Len)
 	b = binary.AppendUvarint(b, r.Epoch)
+	b = binary.AppendUvarint(b, r.Store)
 	return binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, castagnoli))
 }
 
@@ -214,7 +216,7 @@ func decodeSpoolRecord(b []byte) (*spoolRecord, error) {
 	}
 	r.Hash = take(u())
 	r.Base = metadata.SpoolBase{Kind: metadata.SpoolBaseKind(u()), Ino: u(), MtimeNs: i(), CtimeNs: i(), Len: i()}
-	r.Epoch = u()
+	r.Epoch, r.Store = u(), u()
 	if failed || in.Len() != 0 || r.Size < 0 || r.PrevSize < -1 {
 		return nil, errBadRecord
 	}
@@ -419,7 +421,7 @@ func (e *SpoolEntry) recordLocked(flags uint64) (*spoolRecord, error) {
 		flags |= recordWhole
 	}
 	r := &spoolRecord{RowID: e.id, Seq: e.rec.seq + 1, Flags: flags, Size: e.writtenEnd, PrevSize: e.rec.size,
-		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Base: e.base, Epoch: e.epoch, Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
+		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Base: e.base, Epoch: e.epoch, Store: e.store.databaseID(), Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
 	for i := range e.rec.fresh {
 		x := &e.rec.fresh[i]
 		if x.stale {

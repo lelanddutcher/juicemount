@@ -13,6 +13,8 @@
 #                                 sudo for a disk that logs its writes)
 #   run.sh power last [CALL...]   the cut at once after one call returned:
 #                                 file save mkdir rename remove date mode
+#   run.sh power alone [ROUNDS]   the cut in the middle of one large copy, with no
+#                                 other work on the machine
 #   run.sh summary [FILE...]      the table of $ED_OUT/results.jsonl
 #   run.sh down                   remove every container, network and volume
 #
@@ -227,7 +229,12 @@ power_round() { # [LAST]: with LAST, one writer, and the cut comes at once after
   POWER_DIR="$dir" client direct "$NET.20.22"
   principals
   docker exec -d "$name" sh -c "/lab/bin/edlab case -name powerwrite -arm direct -profile lan -journal /var/ed-power/journal ${last:+-then $last} >/var/ed-power/write.out 2>/var/ed-power/write.log"
-  if [ -n "$last" ]; then
+  if [ "$last" = alone ]; then
+    # The cut comes in the middle of the copy, soon after one of its COMMITs.
+    for _ in $(seq 1200); do [ "$(grep -c '"ph":"C"' "$dir/out/journal" 2>/dev/null || true)" -ge $((2 + RANDOM % 6)) ] 2>/dev/null && break; sleep 0.05; done
+    grep -q '"ph":"C"' "$dir/out/journal" || die "the copy sent no COMMIT"
+    sleep "0.$((RANDOM % 10))"
+  elif [ -n "$last" ]; then
     # The cut comes at once after the last call returned, before anything
     # else can flush the disk.
     for _ in $(seq 2400); do grep -q '"ph":"Q"' "$dir/out/journal" 2>/dev/null && break; sleep 0.05; done
@@ -275,12 +282,14 @@ power_round() { # [LAST]: with LAST, one writer, and the cut comes at once after
   power_down
 }
 
-power() { # ROUNDS | last [CALL...]
+power() { # ROUNDS | last [CALL...] | alone [ROUNDS]
   local rounds="${1:-5}" i calls
   sudo -n true 2>/dev/null || die "power needs sudo without a password (losetup, dmsetup, mkfs, mount)"
   sudo -n modprobe dm-log-writes 2>/dev/null || true
   mkdir -p "$OUT"
-  if [ "$rounds" = last ]; then
+  if [ "$rounds" = alone ]; then
+    for i in $(seq "${2:-3}"); do log "power cut in the middle of one copy, $i"; power_round alone; done
+  elif [ "$rounds" = last ]; then
     shift
     calls=("$@")
     [ "${#calls[@]}" -gt 0 ] || calls=(file save mkdir rename remove date mode)
@@ -340,5 +349,5 @@ case "$cmd" in
       docker rm -f -v "$P-$arm" >/dev/null 2>&1 || true
     done
     "$LAB" down ;;
-  *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -29,7 +29,7 @@ type powerLine struct {
 	T    int64  `json:"t"`              // UnixNano
 	W    int    `json:"w"`              // the worker
 	ID   int    `json:"id"`             // the call, per worker
-	Ph   string `json:"ph"`             // B: begins, A: returned without an error, E: an error
+	Ph   string `json:"ph"`             // B: begins, A: returned without an error, E: an error, C: a COMMIT in the middle
 	Op   string `json:"op,omitempty"`   // file save mkdir rename remove date mode
 	Path string `json:"path,omitempty"` // relative to the volume
 	To   string `json:"to,omitempty"`   // rename, save: the new name
@@ -68,15 +68,55 @@ func (j *powerJournal) call(l powerLine, do func() error) bool {
 	return true
 }
 
+// powerSize: most files do not end on the border of a block, as most real ones.
+// Those that do and are large (inDoubt) are a class of their own.
 func powerSize(w, i int) int {
 	switch {
 	case i%40 == 17:
 		return 64 * mib
 	case i%7 == 3:
-		return (2 + i%7) * mib
+		return (2+i%7)*mib + (i*7919)%4096
 	default:
 		return 4096 + (i*7919+w*104729)%(256<<10)
 	}
+}
+
+// inDoubt: a COMMIT alone does not say that a file of this size is whole, because
+// a client also sends one in the middle of a large copy (nfs/spool_ended.go). For
+// such a file the server waits for a second sign: a date, a silent client, or its
+// own close after 5 s. Until then a power cut sets the file aside, with its bytes.
+func inDoubt(size int) bool { return size >= mib && size%4096 == 0 }
+
+const (
+	doubtLasts = 7 * time.Second // the own close, and the pass that makes it
+	noteLasts  = 2 * time.Second // dates share one flush a second
+)
+
+// powerAlone is one large copy with nothing else on the machine: no other call
+// flushes the disk. After each 64 MiB the client sends a COMMIT, as macOS does by
+// itself when it holds 256 blocks, and the copy goes on. It never ends.
+func powerAlone(l *lab, j *powerJournal, end time.Time) {
+	const step = 8 * mib
+	line := powerLine{ID: 1, Op: "file", Path: l.dir + "/alone.mov", Seed: 777, Size: 8 << 30}
+	j.call(line, func() error {
+		f, err := os.Create(filepath.Join(vol, line.Path))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		for at := 0; at < line.Size && time.Now().Before(end); at += step {
+			if _, err := f.Write(content(line.Seed+uint64(at/step), step)); err != nil {
+				return err
+			}
+			if at%(8*step) == 7*step {
+				if err := f.Sync(); err != nil {
+					return err
+				}
+				j.put(powerLine{ID: 1, Ph: "C", Size: at + step})
+			}
+		}
+		return fmt.Errorf("the copy came to its end")
+	})
 }
 
 func casePowerWrite(l *lab, r *result) {
@@ -88,15 +128,23 @@ func casePowerWrite(l *lab, r *result) {
 	j := &powerJournal{f: f}
 	l.start(serverOpts{})
 	j.put(powerLine{Dir: l.dir})
+	must(os.MkdirAll(filepath.Join(vol, l.dir), 0o755), "the run's folder")
 	length := 10 * time.Minute
 	if l.seconds > 0 {
 		length = time.Duration(l.seconds) * time.Second
 	}
 	end := time.Now().Add(length)
+	if l.then == "alone" {
+		powerAlone(l, j, end)
+		return
+	}
 	if l.then != "" {
 		// One writer, and a last call of one kind. After it the disk is quiet:
 		// run.sh cuts at once.
 		powerWorker(l, j, 0, end, l.then)
+		if l.then == "date" {
+			time.Sleep(noteLasts) // what a date is promised
+		}
 		j.put(powerLine{Ph: "Q"})
 		time.Sleep(length)
 		return
@@ -236,7 +284,7 @@ func casePowerCheck(l *lab, r *result) {
 	begun := map[key]powerLine{}
 	var order []key
 	returned := map[key]int64{}
-	failed, firstError := 0, ""
+	failed, firstError, commits := 0, "", 0
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	for sc.Scan() {
@@ -253,6 +301,8 @@ func casePowerCheck(l *lab, r *result) {
 			order = append(order, k)
 		case line.Ph == "A":
 			returned[k] = line.T
+		case line.Ph == "C" && line.T < l.cutNS:
+			commits++
 		case line.Ph == "E" && line.T < l.cutNS:
 			failed++
 			firstError = line.Err
@@ -280,8 +330,10 @@ func casePowerCheck(l *lab, r *result) {
 			n.unsure = true
 		}
 	}
-	allSHAs := map[string][]string{}   // every content a name ever had, in the journal
-	inFlight := map[string]powerLine{} // the file or save that had not returned at the cut, by name
+	since := map[string]time.Duration{}    // how long before the cut a file was told saved
+	datedFor := map[string]time.Duration{} // the same for its date
+	allSHAs := map[string][]string{}       // every content a name ever had, in the journal
+	inFlight := map[string]powerLine{}     // the file or save that had not returned at the cut, by name
 	for _, k := range order {
 		b := begun[k]
 		if b.SHA != "" {
@@ -306,6 +358,20 @@ func casePowerCheck(l *lab, r *result) {
 			continue
 		}
 		told[b.Op]++
+		ago := time.Duration(l.cutNS - at)
+		switch b.Op {
+		case "file":
+			if inDoubt(b.Size) {
+				since[b.Path] = ago
+			}
+		case "rename":
+			delete(since, b.Path) // a new name says that it is whole
+		case "date":
+			datedFor[b.Path] = ago
+			if ago > noteLasts {
+				delete(since, b.Path)
+			}
+		}
 		switch b.Op {
 		case "file":
 			nodes[b.Path] = &powerNode{sha: b.SHA, how: "file"}
@@ -352,6 +418,7 @@ func casePowerCheck(l *lab, r *result) {
 	sort.Strings(names)
 	want := expected{}
 	dates, datesKept, modes, modesKept := 0, 0, 0, 0
+	asideInDoubt, datesTooYoung := 0, 0
 	modeOf := map[string]uint32{}
 	for _, p := range names {
 		n := nodes[p]
@@ -384,6 +451,10 @@ func casePowerCheck(l *lab, r *result) {
 			continue
 		}
 		got, _, err := sumFile(filepath.Join(vol, p))
+		if ago, doubt := since[p]; doubt && ago < doubtLasts && err != nil {
+			asideInDoubt++ // the check of what was set aside, below, wants its bytes
+			continue
+		}
 		if err != nil || got != n.sha {
 			miss(n.how+" has other bytes:", p, err)
 			continue
@@ -394,6 +465,8 @@ func casePowerCheck(l *lab, r *result) {
 			dates++
 			if fi.ModTime().UnixNano() == n.ns {
 				datesKept++
+			} else if datedFor[p] < noteLasts {
+				datesTooYoung++
 			} else {
 				miss("date:", p, fi.ModTime().UTC().Format(time.RFC3339Nano))
 			}
@@ -408,7 +481,7 @@ func casePowerCheck(l *lab, r *result) {
 	// cut can be shorter: then it holds the first bytes of that program, as on
 	// any disk after a power cut, or none.
 	var odd []string
-	seen, partial := 0, 0
+	seen, partial, unreadable := 0, 0, 0
 	_ = filepath.Walk(filepath.Join(vol, l.dir), func(path string, fi os.FileInfo, err error) error {
 		if err != nil || fi.IsDir() {
 			return nil
@@ -416,12 +489,14 @@ func casePowerCheck(l *lab, r *result) {
 		seen++
 		rel, _ := filepath.Rel(vol, path)
 		got, _, err := sumFile(path)
-		if err != nil {
+		if _, flying := inFlight[rel]; err != nil && (flying || since[rel] > 0) {
+			unreadable++ // set aside: its name answers so until the person decides
+		} else if err != nil {
 			odd = append(odd, rel+": "+err.Error())
 		} else if !contains(allSHAs[rel], got) {
 			b, flying := inFlight[rel]
 			body, rerr := []byte(nil), error(nil)
-			if flying && fi.Size() <= int64(b.Size) {
+			if flying && fi.Size() <= int64(b.Size) && b.Size <= 256*mib {
 				body, rerr = readUncached(path)
 			}
 			if !flying || rerr != nil || fi.Size() > int64(b.Size) || !bytes.Equal(body, content(b.Seed, b.Size)[:len(body)]) {
@@ -446,8 +521,11 @@ func casePowerCheck(l *lab, r *result) {
 	}
 	r.set("dates_checked", dates)
 	r.set("dates_kept", datesKept)
+	r.set("dates_younger_than_2s_lost", datesTooYoung)
+	r.set("told_and_set_aside_in_doubt", asideInDoubt)
 	r.set("files_seen", seen)
 	r.set("in_flight_files_shorter", partial)
+	r.set("set_aside_in_its_folder", unreadable)
 	r.set("lost", len(lost))
 	detail := fmt.Sprintf("%d things lost or wrong of %d names", len(lost), len(names))
 	if len(lost) > 0 {
@@ -462,6 +540,26 @@ func casePowerCheck(l *lab, r *result) {
 	r.check("no program got an error before the cut", failed == 0, "%d calls failed %s", failed, firstError)
 	l.uploads = 5 * time.Minute
 	l.compare(r, "equal checksums on the server", want)
+	// Half of a file must not be on the server under its name: there it counts as
+	// finished, for every teammate and for good. In the folder of this Mac it may
+	// be, while its program could still be there; after a power cut it cannot.
+	half, there := []string{}, 0
+	for rel, b := range inFlight {
+		for _, name := range []string{rel, b.To} {
+			fi, err := os.Lstat(filepath.Join(mate, name))
+			if name == "" || err != nil || fi.IsDir() {
+				continue
+			}
+			got, _, err := sumFile(filepath.Join(mate, name))
+			if there++; err != nil || !contains(allSHAs[name], got) {
+				half = append(half, fmt.Sprintf("%s: %d of %d bytes %v", strings.TrimPrefix(name, l.dir+"/"), fi.Size(), b.Size, err))
+			}
+		}
+	}
+	r.set("in_flight_files", len(inFlight))
+	r.set("in_flight_files_whole_on_the_server", there-len(half))
+	r.check("no half file on the server", len(half) == 0, "%d of %d files that were on their way: %s", len(half), len(inFlight),
+		strings.Join(half[:min(4, len(half))], "; "))
 	// Modes are read on the server, after the uploads. This client shows
 	// rw-r--r-- for a file whose mode it set, with or without a cut: a fault of
 	// its own, counted apart (modes_shown_here).
@@ -488,4 +586,8 @@ func casePowerCheck(l *lab, r *result) {
 	r.check("every mode that was set is on the server", len(wrongModes) == 0, "%d of %d wrong %s", len(wrongModes), modes, strings.Join(wrongModes[:min(4, len(wrongModes))], "; "))
 	s := l.spoolStatus()
 	r.set("set_aside", s.Failed)
+	r.check("a save in doubt is named to the person", s.Failed >= asideInDoubt, "%d told and set aside, %d listed", asideInDoubt, s.Failed)
+	if l.then == "alone" {
+		r.check("the copy had begun", len(inFlight) == 1 && commits > 0, "%d files, %d COMMITs before the cut", len(inFlight), commits)
+	}
 }

@@ -37,6 +37,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path"
 	"path/filepath"
@@ -228,6 +229,23 @@ func (s *SpoolStore) listSave(rec *spoolRecord, date time.Time) error {
 	return s.meta.Owner().Insert(row)
 }
 
+// databaseID names the database of this store, 0 if it has no name.
+func (s *SpoolStore) databaseID() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.dbIDOnce.Do(func() {
+		name, err := s.meta.DatabaseID()
+		if err != nil || name == "" {
+			return
+		}
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(name))
+		s.dbID = h.Sum64()
+	})
+	return s.dbID
+}
+
 // adoptLostRows makes the rows again that a power cut took. The row of a new
 // save, and its line in the folder list, are in the database before the answer
 // to CREATE, but one connection of the database answers before its log is on
@@ -235,15 +253,17 @@ func (s *SpoolStore) listSave(rec *spoolRecord, date time.Time) error {
 // its speed. The local copy is on disk since its COMMIT, and its record has all
 // that the row said.
 //
-// Only a row that this disk never had is made again. The numbers of rows are
+// Only a row that this database never had on disk is made again. The numbers of rows are
 // never used twice, and the database keeps the highest one: a row above it was
-// lost, one below it was removed for a reason. The rename or the removal of a
+// lost, one below it was removed for a reason. A record of another database (the
+// folder can be used with one after the other) is not ours. The rename or the removal of a
 // save flushes the log, so such a save still has its first name.
 func (s *SpoolStore) adoptLostRows(ctx context.Context) error {
 	owner := s.meta.Owner()
 	if owner == nil {
 		return nil
 	}
+	ours := s.databaseID()
 	dir := filepath.Join(s.root, SpoolFilesSubdir)
 	names, err := os.ReadDir(dir)
 	if err != nil || len(names) == 0 {
@@ -274,7 +294,7 @@ func (s *SpoolStore) adoptLostRows(ctx context.Context) error {
 		rec, _, _, err := readSpoolRecord(f)
 		fi, statErr := f.Stat()
 		_ = f.Close()
-		if err != nil || statErr != nil || rec.RowID <= last || rec.Inode == 0 || rec.Path == "" ||
+		if err != nil || statErr != nil || rec.Store == 0 || rec.Store != ours || rec.RowID <= last || rec.Inode == 0 || rec.Path == "" ||
 			!strings.HasPrefix(n.Name(), spoolFilePrefix(rec.Path)) {
 			continue
 		}
