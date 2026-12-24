@@ -172,8 +172,17 @@ func TestAnEjectOfADeadVolume(t *testing.T) {
 	m, d := newDeadMonitor(t)
 	m.well()
 	m.enxio()
-	if !m.mountsAgain() || m.wish.ejected || len(d.replaced) != 0 {
-		t.Fatalf("ejected=%v replaced=%v", m.wish.ejected, d.replaced)
+	back := false
+	for look := 0; look < 2*NFSStaleHardRemountThreshold && !back; look++ {
+		m.gone() // not once more after it is back: that would start another mount
+		select {
+		case <-m.mounts:
+			back = true
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !back || m.wish.ejected || len(d.replaced) != 0 {
+		t.Fatalf("back=%v ejected=%v replaced=%v", back, m.wish.ejected, d.replaced)
 	}
 	m.well()
 	m.NoteNFSGoodbye()
