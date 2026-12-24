@@ -3530,6 +3530,12 @@ func stopServerSerializedWithDeadline(deadline time.Duration) bool {
 // A hard shutdown must also settle FUSE before final resource closure.
 // The caller holds globalLifecycleMu throughout both phases.
 func quiesceServerSerialized(deadline time.Duration) bool {
+	return quiesceServerThen(deadline, func() {})
+}
+
+// quiesceServerThen calls uploadsHeld when no upload can begin any more, and
+// before it waits for the ones under way.
+func quiesceServerThen(deadline time.Duration, uploadsHeld func()) bool {
 	globalMu.Lock()
 	mounted := globalMountPath != "" || globalNFSController != nil
 	globalMu.Unlock()
@@ -3584,6 +3590,7 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 	if preStopDrainer != nil {
 		preStopDrainer.Stop(0)
 	}
+	uploadsHeld()
 	if sweepDone != nil {
 		timer := time.NewTimer(deadline)
 		select {
@@ -4085,7 +4092,7 @@ func shutdownServer(allowPending bool) C.int {
 
 	// Settle handler/drainer/callback work, but keep stores, Link and the
 	// actual manager published until the FUSE lifecycle also completes.
-	if !quiesceServerSerialized(30 * time.Second) {
+	if !quiesceServerThen(30*time.Second, endDirectHelperIfAway) {
 		return 0
 	}
 	// The NFS volume is gone and its handler quiesced: no engine call is in

@@ -9,7 +9,9 @@
   app, because JuiceFS tried to say goodbye to a server that was not there. It
   now gets 3 seconds. On a very busy Mac no try ended the app: the app waited
   for ever for a small process that still held the hidden mount. The app now
-  ends that process. Saves that wait for their upload stay on the Mac, as
+  ends that process. At `direct` a Quit without the server took up to 31
+  seconds, also when only the object store was away; the helper now gets 3
+  seconds there too. Saves that wait for their upload stay on the Mac, as
   before.
 - The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
   run `defaults write com.juicemount.app engineLevel -string direct` and open
