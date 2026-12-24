@@ -1078,3 +1078,51 @@ func TestMoveOfASaveThatTheServerDidNotAnswer(t *testing.T) {
 		a.ends(want)
 	})
 }
+
+// The metadata store asks which names wait while it writes the news of the server. The
+// record of another name waits for that write to end, so the answer may not wait for
+// the record.
+func TestNamesAreAnsweredWhileARecordIsWritten(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.known("x")
+	a.offline()
+	if !a.c.rename("/x", "/x.sb-1a2b") {
+		t.Fatal(a.c.log)
+	}
+	conn, err := a.store.DB().Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	spool := a.srv.Handler().spool.Load()
+	written := make(chan error, 1)
+	go func() { written <- spool.putMoves(nil, 4711) }()
+	time.Sleep(200 * time.Millisecond)
+	answered := make(chan bool, 1)
+	go func() { answered <- spool.waitsForServer("x") }()
+	select {
+	case yes := <-answered:
+		if !yes {
+			t.Error("x does not wait for the server")
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("no answer while the database is busy")
+	}
+	select {
+	case err := <-written:
+		t.Errorf("the record did not wait for the database: %v", err)
+	default:
+	}
+	if _, err := conn.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-written; err != nil {
+		t.Error(err)
+	}
+	a.online()
+	a.ends(map[string][]byte{"x.sb-1a2b": moveOld})
+}
