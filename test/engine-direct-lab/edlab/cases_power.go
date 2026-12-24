@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -31,6 +32,8 @@ type powerLine struct {
 	Path string `json:"path,omitempty"` // relative to the volume
 	To   string `json:"to,omitempty"`   // rename, save: the new name
 	SHA  string `json:"sha,omitempty"`
+	Seed uint64 `json:"seed,omitempty"` // the bytes of a file or save: content(seed, size)
+	Size int    `json:"size,omitempty"`
 	NS   int64  `json:"ns,omitempty"`   // date
 	Mode uint32 `json:"mode,omitempty"` // mode
 	Dir  string `json:"dir,omitempty"`  // the first line: the run's folder
@@ -88,12 +91,20 @@ func casePowerWrite(l *lab, r *result) {
 		length = time.Duration(l.seconds) * time.Second
 	}
 	end := time.Now().Add(length)
+	if l.then != "" {
+		// One writer, and a last call of one kind. After it the disk is quiet:
+		// run.sh cuts at once.
+		powerWorker(l, j, 0, end, l.then)
+		j.put(powerLine{Ph: "Q"})
+		time.Sleep(length)
+		return
+	}
 	var wg sync.WaitGroup
 	for w := 0; w < 3; w++ {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			powerWorker(l, j, w, end)
+			powerWorker(l, j, w, end, "")
 		}(w)
 	}
 	wg.Wait()
@@ -101,8 +112,8 @@ func casePowerWrite(l *lab, r *result) {
 }
 
 // powerWorker does what applications do, one call after the other, in its own
-// folder.
-func powerWorker(l *lab, j *powerJournal, w int, end time.Time) {
+// folder. With last, it ends after 30 calls with one call of that kind.
+func powerWorker(l *lab, j *powerJournal, w int, end time.Time, last string) {
 	base := fmt.Sprintf("%s/w%d", l.dir, w)
 	abs := func(rel string) string { return filepath.Join(vol, rel) }
 	id := 0
@@ -133,14 +144,21 @@ func powerWorker(l *lab, j *powerJournal, w int, end time.Time) {
 		return v
 	}
 	project := base + "/project.prproj"
+	lastStep := map[string]int{"save": 5, "mkdir": 7, "rename": 8, "remove": 9, "date": 10, "mode": 11, "file": 0}
 	for i := 0; time.Now().Before(end); i++ {
-		switch step := i % 12; {
+		step := i % 12
+		if last != "" && i == 36 {
+			step = lastStep[last]
+			end = time.Time{} // this is the last call
+		}
+		switch {
 		case step == 5:
 			// A save as most programs do it: a new file, then its name.
-			body := content(uint64(900000+w*10000+i), 200<<10+i*512)
+			seed, size := uint64(900000+w*10000+i), 200<<10+i*512
+			body := content(seed, size)
 			tmp := project + ".saving"
 			line := next("save", tmp)
-			line.To, line.SHA = project, sum(body)
+			line.To, line.SHA, line.Seed, line.Size = project, sum(body), seed, size
 			j.call(line, func() error {
 				if err := write(tmp, body); err != nil {
 					return err
@@ -166,11 +184,17 @@ func powerWorker(l *lab, j *powerJournal, w int, end time.Time) {
 		case step == 10 && len(files) > 0:
 			// A date of the past, to the nanosecond, as a copy that keeps dates sets it.
 			rel := files[(i*5)%len(files)]
+			if last != "" {
+				rel = files[len(files)-1] // the newest: its save still waits
+			}
 			line := next("date", rel)
 			line.NS = time.Date(2021, 3, 4, 5, 6, 7, 0, time.UTC).UnixNano() + int64(w*1000000+i)*1001
 			j.call(line, func() error { t := time.Unix(0, line.NS); return os.Chtimes(abs(rel), t, t) })
 		case step == 11 && len(files) > 0:
 			rel := files[(i*11)%len(files)]
+			if last != "" {
+				rel = files[len(files)-1]
+			}
 			line := next("mode", rel)
 			line.Mode = 0o640
 			if i%2 == 1 {
@@ -179,9 +203,10 @@ func powerWorker(l *lab, j *powerJournal, w int, end time.Time) {
 			j.call(line, func() error { return os.Chmod(abs(rel), os.FileMode(line.Mode)) })
 		default:
 			rel := fmt.Sprintf("%s/f%04d.bin", base, i)
-			body := content(uint64(w*100000+i), powerSize(w, i))
+			seed, size := uint64(w*100000+i), powerSize(w, i)
+			body := content(seed, size)
 			line := next("file", rel)
-			line.SHA = sum(body)
+			line.SHA, line.Seed, line.Size = sum(body), seed, size
 			if j.call(line, func() error { return write(rel, body) }) {
 				files = append(files, rel)
 			}
@@ -253,7 +278,8 @@ func casePowerCheck(l *lab, r *result) {
 			n.unsure = true
 		}
 	}
-	allSHAs := map[string][]string{} // every content a name ever had, in the journal
+	allSHAs := map[string][]string{}   // every content a name ever had, in the journal
+	inFlight := map[string]powerLine{} // the file or save that had not returned at the cut, by name
 	for _, k := range order {
 		b := begun[k]
 		if b.SHA != "" {
@@ -272,6 +298,9 @@ func casePowerCheck(l *lab, r *result) {
 		at, ok := returned[k]
 		if !ok || at >= l.cutNS {
 			unsure(b.Path, b.To) // in flight at the cut, or it began after it
+			if b.Size > 0 {
+				inFlight[b.Path] = b
+			}
 			continue
 		}
 		told[b.Op]++
@@ -321,6 +350,7 @@ func casePowerCheck(l *lab, r *result) {
 	sort.Strings(names)
 	want := expected{}
 	dates, datesKept, modes, modesKept := 0, 0, 0, 0
+	modeOf := map[string]uint32{}
 	for _, p := range names {
 		n := nodes[p]
 		if n.unsure {
@@ -367,19 +397,16 @@ func casePowerCheck(l *lab, r *result) {
 			}
 		}
 		if n.mode != 0 {
-			modes++
-			if uint32(fi.Mode().Perm()) == n.mode {
-				modesKept++
-			} else {
-				miss("mode:", p, fi.Mode().Perm())
-			}
+			modeOf[p] = n.mode
 		}
 	}
 
 	// Nothing invented: a file that is there holds bytes that a program wrote
-	// under that name, whole.
+	// under that name, whole. Only a file whose program had not returned at the
+	// cut can be shorter: then it holds the first bytes of that program, as on
+	// any disk after a power cut, or none.
 	var odd []string
-	seen := 0
+	seen, partial := 0, 0
 	_ = filepath.Walk(filepath.Join(vol, l.dir), func(path string, fi os.FileInfo, err error) error {
 		if err != nil || fi.IsDir() {
 			return nil
@@ -390,12 +417,24 @@ func casePowerCheck(l *lab, r *result) {
 		if err != nil {
 			odd = append(odd, rel+": "+err.Error())
 		} else if !contains(allSHAs[rel], got) {
-			odd = append(odd, fmt.Sprintf("%s: %d bytes that no program wrote there", rel, fi.Size()))
+			b, flying := inFlight[rel]
+			body, rerr := []byte(nil), error(nil)
+			if flying && fi.Size() <= int64(b.Size) {
+				body, rerr = readUncached(path)
+			}
+			if !flying || rerr != nil || fi.Size() > int64(b.Size) || !bytes.Equal(body, content(b.Seed, b.Size)[:len(body)]) {
+				odd = append(odd, fmt.Sprintf("%s: %d bytes that no program wrote there", rel, fi.Size()))
+			} else {
+				partial++
+			}
 		}
 		return nil
 	})
 
 	r.set("calls_in_the_journal", len(order))
+	if l.then != "" {
+		r.set("cut_at_once_after", l.then)
+	}
 	r.set("calls_told_done", told["file"]+told["save"]+told["mkdir"]+told["rename"]+told["remove"]+told["date"]+told["mode"])
 	r.set("program_errors", failed)
 	for how, label := range map[string]string{"file": "files", "save": "saves", "mkdir": "folders", "rename": "renamed",
@@ -405,9 +444,8 @@ func casePowerCheck(l *lab, r *result) {
 	}
 	r.set("dates_checked", dates)
 	r.set("dates_kept", datesKept)
-	r.set("modes_checked", modes)
-	r.set("modes_kept", modesKept)
 	r.set("files_seen", seen)
+	r.set("in_flight_files_shorter", partial)
 	r.set("lost", len(lost))
 	detail := fmt.Sprintf("%d things lost or wrong of %d names", len(lost), len(names))
 	if len(lost) > 0 {
@@ -422,6 +460,30 @@ func casePowerCheck(l *lab, r *result) {
 	r.check("no program got an error before the cut", failed == 0, "%d calls failed %s", failed, firstError)
 	l.uploads = 5 * time.Minute
 	l.compare(r, "equal checksums on the server", want)
+	// Modes are read on the server, after the uploads. This client shows
+	// rw-r--r-- for a file whose mode it set, with or without a cut: a fault of
+	// its own, counted apart (modes_shown_here).
+	var wrongModes []string
+	shown := 0
+	for p, mode := range modeOf {
+		modes++
+		if here, err := os.Lstat(filepath.Join(vol, p)); err == nil && uint32(here.Mode().Perm()) == mode {
+			shown++
+		}
+		fi, err := os.Lstat(filepath.Join(mate, p))
+		if err == nil && uint32(fi.Mode().Perm()) == mode {
+			modesKept++
+		} else if err != nil {
+			wrongModes = append(wrongModes, strings.TrimPrefix(p, l.dir+"/")+" "+err.Error())
+		} else {
+			wrongModes = append(wrongModes, strings.TrimPrefix(p, l.dir+"/")+" "+fi.Mode().Perm().String())
+		}
+	}
+	sort.Strings(wrongModes)
+	r.set("modes_checked", modes)
+	r.set("modes_kept", modesKept)
+	r.set("modes_shown_here", shown)
+	r.check("every mode that was set is on the server", len(wrongModes) == 0, "%d of %d wrong %s", len(wrongModes), modes, strings.Join(wrongModes[:min(4, len(wrongModes))], "; "))
 	s := l.spoolStatus()
 	r.set("set_aside", s.Failed)
 }

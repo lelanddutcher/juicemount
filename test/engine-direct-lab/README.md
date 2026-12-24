@@ -100,7 +100,8 @@ every call that had returned before the mark. A round passes when nothing
 that a program was told is missing or different, no file holds bytes that no
 program wrote under its name, and the files reach the server. It needs
 `sudo` without a password for `losetup`, `dmsetup`, `mkfs.ext4` and `mount`,
-and 10 GB of disk for a round. The disk is ext4; a Mac has APFS.
+and up to 10 GB of disk for a round, in `ED_POWER_DIR`. The disk is ext4; a
+Mac has APFS.
 
 90 s is how long the server lets a read wait for a lost backend
 (`pin.OfflineReadStallWindow`).

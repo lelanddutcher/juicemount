@@ -11,6 +11,8 @@
 #   run.sh selfcheck              plant a fault in every case; each must fail
 #   run.sh power [ROUNDS]         a power cut during copies and saves (needs
 #                                 sudo for a disk that logs its writes)
+#   run.sh power last [CALL...]   the cut at once after one call returned:
+#                                 file save mkdir rename remove date mode
 #   run.sh summary [FILE...]      the table of $ED_OUT/results.jsonl
 #   run.sh down                   remove every container, network and volume
 #
@@ -103,6 +105,17 @@ principals() {
     echo "the proxy did not apply the principals" >&2; exit 1'
 }
 
+# client_image: the image of the remote lab's own client. Another lab on this
+# machine can build the image again under the same name; the id is then gone,
+# and the name leads to the new one. ED_CLIENT_IMAGE names one to use instead.
+client_image() {
+  local cid image
+  cid="$("$LAB" _cid client)"
+  image="$(docker inspect --format '{{.Image}}' "$cid")"
+  docker image inspect "$image" >/dev/null 2>&1 || image="$(docker inspect --format '{{.Config.Image}}' "$cid")"
+  printf '%s' "${ED_CLIENT_IMAGE:-$image}"
+}
+
 client() { # client ARM ADDRESS
   local arm="$1" ip="$2" name="$P-$1" volumes=(-v "$BIN:/lab/bin:ro")
   # The power cut keeps the server's state on its own disk (power_round).
@@ -112,7 +125,7 @@ client() { # client ARM ADDRESS
     --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add SYS_PTRACE --device /dev/fuse --security-opt apparmor:unconfined \
     "${volumes[@]}" \
     -e ED_PROXY="$JMLAB_PROXY_IP" -e ED_SILO="$JMLAB_SILO_IP" -e ED_NAS_SUBNET="$JMLAB_NAS_SUBNET" -e ED_PRINCIPAL="lab-$arm" \
-    --entrypoint sleep "$(docker inspect --format '{{.Image}}' "$("$LAB" _cid client)")" infinity >/dev/null
+    --entrypoint sleep "$(client_image)" infinity >/dev/null
   # The app probes a mount with /bin/test, which this image keeps in /usr/bin.
   docker exec "$name" sh -c "ethtool -K eth0 tso off gso off gro off >/dev/null 2>&1 || true
     ip route replace $JMLAB_NAS_SUBNET via $JMLAB_WAN_REMOTE_IP
@@ -185,8 +198,10 @@ selfcheck() {
 # last flush before it. The server starts on that disk with another boot id, as
 # after a start of the machine, and powercheck looks for every call that had
 # returned. Needs sudo without a password for losetup, dmsetup, mkfs and mount.
+# The disk and its log are sparse files of 64 GB in ED_POWER_DIR (default: the
+# lab's state folder): the server wants 20 GB free for saves that wait.
 power_down() { # ends a round's devices, whatever state they are in
-  local dir="$STATE/power" dev="jm-power-$P" loop
+  local dir="${ED_POWER_DIR:-$STATE/power}" dev="jm-power-$P" loop
   docker rm -f -v "$P-direct" >/dev/null 2>&1 || true
   sudo -n umount "$dir/mnt" 2>/dev/null || sudo -n umount -l "$dir/mnt" 2>/dev/null || true
   sudo -n dmsetup remove "$dev" 2>/dev/null || true
@@ -194,36 +209,54 @@ power_down() { # ends a round's devices, whatever state they are in
   rm -f "$dir"/disk.img "$dir"/log.img "$dir"/replay.img
 }
 
-power_round() {
-  local dir="$STATE/power" dev="jm-power-$P" name="$P-direct" disk log replay cut_ns wait_s sectors
+power_round() { # [LAST]: with LAST, one writer, and the cut comes at once after its call LAST
+  local dir="${ED_POWER_DIR:-$STATE/power}" dev="jm-power-$P" name="$P-direct" disk log replay cut_ns wait_s sectors told last="${1:-}"
   power_down
   mkdir -p "$dir/mnt" "$dir/out"
   rm -f "$dir/out/"*
-  truncate -s "${ED_POWER_DISK_GB:-8}G" "$dir/disk.img"
-  truncate -s "${ED_POWER_LOG_GB:-24}G" "$dir/log.img"
+  truncate -s "${ED_POWER_DISK_GB:-64}G" "$dir/disk.img"
+  truncate -s "${ED_POWER_LOG_GB:-64}G" "$dir/log.img"
   disk="$(sudo -n losetup --show -f "$dir/disk.img")"
   log="$(sudo -n losetup --show -f "$dir/log.img")"
   sectors="$(sudo -n blockdev --getsz "$disk")"
   sudo -n dmsetup create "$dev" --table "0 $sectors log-writes $disk $log"
-  sudo -n mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "/dev/mapper/$dev"
+  sudo -n mkfs.ext4 -q "/dev/mapper/$dev"
   sudo -n mount "/dev/mapper/$dev" "$dir/mnt"
 
   POWER_DIR="$dir" client direct "$NET.20.22"
   principals
-  docker exec -d "$name" sh -c '/lab/bin/edlab case -name powerwrite -arm direct -profile lan -journal /var/ed-power/journal >/var/ed-power/write.out 2>/var/ed-power/write.log'
-  # The cut comes when work is under way, at a moment of chance.
-  wait_s=$(( ${ED_POWER_MIN_S:-25} + RANDOM % ${ED_POWER_SPREAD_S:-20} ))
-  for _ in $(seq 120); do [ "$(grep -c '"ph":"A"' "$dir/out/journal" 2>/dev/null || true)" -ge 3 ] && break; sleep 1; done
-  sleep "$wait_s"
+  docker exec -d "$name" sh -c "/lab/bin/edlab case -name powerwrite -arm direct -profile lan -journal /var/ed-power/journal ${last:+-then $last} >/var/ed-power/write.out 2>/var/ed-power/write.log"
+  if [ -n "$last" ]; then
+    # The cut comes at once after the last call returned, before anything
+    # else can flush the disk.
+    for _ in $(seq 2400); do grep -q '"ph":"Q"' "$dir/out/journal" 2>/dev/null && break; sleep 0.05; done
+    grep -q '"ph":"Q"' "$dir/out/journal" || die "the writer did not reach its last call"
+  else
+    # The cut comes when work is under way, at a moment of chance.
+    wait_s=$(( ${ED_POWER_MIN_S:-25} + RANDOM % ${ED_POWER_SPREAD_S:-20} ))
+    for _ in $(seq 120); do
+      told="$(grep -c '"ph":"A"' "$dir/out/journal" 2>/dev/null || true)"
+      [ "${told:-0}" -ge 3 ] && break
+      sleep 1
+    done
+    sleep "$wait_s"
+  fi
   cut_ns="$(date +%s%N)"
   sudo -n dmsetup message "$dev" 0 mark cut
-  docker exec "$name" sh -c 'pkill -9 edlab; pkill -9 jm5; pkill -9 juicefs; umount -f -l /vol; umount -l /mate' >/dev/null 2>&1 || true
+  # The disk of the cut is decided. What follows only ends the processes, and
+  # in this order: nothing more reaches the servers; the writer ends while the
+  # server still answers, because the kernel flushes the writer's open files at
+  # its end and waits for ever for a server that is gone; then the mount, then
+  # the server.
+  docker exec "$name" sh -c "iptables -I OUTPUT -d $JMLAB_NAS_SUBNET -j DROP; iptables -I INPUT -s $JMLAB_NAS_SUBNET -j DROP
+    pkill -9 edlab; sleep 1; timeout 30 umount /vol || umount -f -l /vol
+    pkill -9 jm5; pkill -9 juicefs; umount -l /mate" >/dev/null 2>&1 || true
   docker rm -f -v "$name" >/dev/null 2>&1 || true
   sudo -n umount "$dir/mnt" || sudo -n umount -l "$dir/mnt"
   sudo -n dmsetup remove --retry "$dev"
   sudo -n losetup -d "$disk"
   sudo -n losetup -d "$log"
-  truncate -s "${ED_POWER_DISK_GB:-8}G" "$dir/replay.img"
+  truncate -s "${ED_POWER_DISK_GB:-64}G" "$dir/replay.img"
   "$BIN/powercut" "$dir/log.img" "$dir/replay.img" cut 2>&1 | tee -a "$OUT/power.log" >&2
   rm -f "$dir/disk.img" "$dir/log.img"
   replay="$(sudo -n losetup --show -f "$dir/replay.img")"
@@ -234,16 +267,23 @@ power_round() {
   # Another boot: the server must not trust what was only in memory.
   docker exec "$name" sh -c 'cat /proc/sys/kernel/random/uuid > /var/boot-id && mount --bind /var/boot-id /proc/sys/kernel/random/boot_id'
   cp "$dir/out/journal" "$OUT/power-journal-$(date +%H%M%S).jsonl"
-  one powercheck lan direct -journal /var/ed-power/journal -cut "$cut_ns"
+  one powercheck lan direct -journal /var/ed-power/journal -cut "$cut_ns" ${last:+-then "$last"}
   power_down
 }
 
-power() {
-  local rounds="${1:-5}" i
+power() { # ROUNDS | last [CALL...]
+  local rounds="${1:-5}" i calls
   sudo -n true 2>/dev/null || die "power needs sudo without a password (losetup, dmsetup, mkfs, mount)"
   sudo -n modprobe dm-log-writes 2>/dev/null || true
   mkdir -p "$OUT"
-  for i in $(seq "$rounds"); do log "power cut $i of $rounds"; power_round; done
+  if [ "$rounds" = last ]; then
+    shift
+    calls=("$@")
+    [ "${#calls[@]}" -gt 0 ] || calls=(file save mkdir rename remove date mode)
+    for i in "${calls[@]}"; do log "power cut at once after: $i"; power_round "$i"; done
+  else
+    for i in $(seq "$rounds"); do log "power cut $i of $rounds"; power_round; done
+  fi
   client direct "$NET.20.22"
   principals
 }
@@ -283,7 +323,7 @@ case "$cmd" in
     summary ;;
   power)
     remember; shape lan
-    power "${1:-5}"
+    power "${@:-5}"
     summary ;;
   selfcheck)
     remember; shape lan
