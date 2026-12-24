@@ -332,6 +332,8 @@ func (jfs *juiceFS) createOnce(filename string, how nfslib.CreateHow, op *namesp
 	}
 	if file == nil {
 		file = replayedCreate{name: filename}
+	} else if f, ok := file.(*spoolWriteFile); ok {
+		f.entry.holdForAnswer(true) // CreateMode takes it back, unless it gave up waiting
 	}
 	return file, nil
 }

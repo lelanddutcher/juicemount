@@ -100,7 +100,9 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	if err != nil {
 		return nil, savedButUnproved, err
 	}
-	inPlace := base.Kind == metadata.SpoolBasePresent || base.Kind == metadata.SpoolBaseWeak
+	// An empty file is no whole one: often it is the CREATE of this very save, which
+	// was uploaded while the client waited to send its request again.
+	inPlace := base.Len > 0 && (base.Kind == metadata.SpoolBasePresent || base.Kind == metadata.SpoolBaseWeak)
 	note, noted := s.ended.of(r.SpoolFile)
 	date := fi.ModTime()
 	rec, openSeq, open, recErr := readSpoolRecord(f)

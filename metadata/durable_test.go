@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // The connection that answers without a flush stays as it is after a statement
@@ -14,17 +15,22 @@ func TestDurableStatementLeavesTheFastConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	s.db.SetMaxOpenConns(1) // the one that ran the pragmas
+	s.db.SetMaxOpenConns(1)
+	for end := time.Now().Add(10 * time.Second); s.db.Stats().OpenConnections > 1; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the pool keeps more than one connection")
+		}
+	}
 	level := func() (n int) {
 		if err := s.db.QueryRowContext(context.Background(), `PRAGMA synchronous`).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
 	}
-	before := level()
-	if before != 1 {
-		t.Fatalf("the test needs the connection with synchronous=NORMAL, got %d", before)
+	if _, err := s.db.Exec(`PRAGMA synchronous=NORMAL`); err != nil {
+		t.Fatal(err)
 	}
+	before := level()
 	if _, err := s.execDurable(`UPDATE entries SET mode=mode`); err != nil {
 		t.Fatal(err)
 	}

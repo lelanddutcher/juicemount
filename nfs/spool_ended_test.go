@@ -414,6 +414,19 @@ func TestSaveIntoAServerFileNeedsItsEnd(t *testing.T) {
 			t.Fatalf("dated=%v: %+v", dated, report)
 		}
 	}
+	// Over an empty file there is nothing to lose. A CREATE that was told to come
+	// later leaves one, when the client sends it again after the upload.
+	r := newCrashRig(t)
+	empty := onServer
+	empty.Len = 0
+	probe := spoolBaseProbe(func(string) (metadata.SpoolBase, uint64) { return empty, 0 })
+	r.spool.baseProbe.Store(&probe)
+	e := r.create("new.txt")
+	r.write(e, 0, body)
+	r.commit(e)
+	if report := r.start(false); report.WritingResumed != 1 {
+		t.Fatalf("over an empty file: %+v", report)
+	}
 }
 
 // A file that was only created can be a copy that was about to begin.

@@ -5386,9 +5386,15 @@ func (jfs *juiceFS) Create(filename string) (billy.File, error) {
 // CreateMode implements internal/nfs.ModeCreator: CREATE with its mode.
 func (jfs *juiceFS) CreateMode(filename string, how nfslib.CreateHow) (billy.File, error) {
 	filename = strings.TrimPrefix(filename, "/")
-	return runNamespaceOperation(jfs.handler, []string{filename}, func(op *namespaceOperation) (billy.File, error) {
+	f, err := runNamespaceOperation(jfs.handler, []string{filename}, func(op *namespaceOperation) (billy.File, error) {
 		return jfs.createOnce(filename, how, op)
 	}, closeNamespaceFile)
+	if spool := jfs.handler.spool.Load(); err == nil && spool != nil {
+		if save, ok := spool.LookupActive(filename); ok {
+			save.holdForAnswer(false)
+		}
+	}
+	return f, err
 }
 
 func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceOperation) (billy.File, error) {

@@ -608,6 +608,50 @@ func TestFileIsNotUploadedWhileALateWriteIsAwaited(t *testing.T) {
 	}
 }
 
+// A CREATE that was told to come later has made an empty save. It is not uploaded
+// before the client has sent the CREATE again and had its answer.
+func TestEmptyFileIsNotUploadedBeforeItsCreateIsAnswered(t *testing.T) {
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "300")
+	a := startLateApp(t, t.TempDir())
+	defer a.stop(t)
+	release := make(chan struct{})
+	a.srv.Handler().namespace.phase = func(stage, name string) {
+		if stage == "publish" && name == "new.mov" {
+			<-release
+		}
+	}
+	v := a.dial(t)
+	if st, _ := wireCreate(t, v, "new.mov", 0); st != wireLater {
+		t.Fatalf("a CREATE that takes long: status %d", st)
+	}
+	close(release)
+	var save *SpoolEntry
+	for end := time.Now().Add(10 * time.Second); save == nil || save.Inode() == 0 || !save.awaitsWrite(); time.Sleep(10 * time.Millisecond) {
+		if save, _ = a.spool.LookupActive("new.mov"); time.Now().After(end) {
+			t.Fatal("the CREATE did not end, or its save is not held")
+		}
+	}
+	idle := func() bool {
+		save.lastWrite.Store(time.Now().Add(-40 * time.Second).UnixNano())
+		return save.finalizeIfIdle(30 * time.Second)
+	}
+	if idle() {
+		t.Fatal("the empty file was finished")
+	}
+	st := uint32(wireLater)
+	for end := time.Now().Add(10 * time.Second); st == wireLater && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		st, _ = wireCreate(t, v, "new.mov", 0)
+	}
+	if st != wireDone {
+		t.Fatalf("the CREATE again: status %d", st)
+	}
+	for end := time.Now().Add(10 * time.Second); !idle(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the file is never finished")
+		}
+	}
+}
+
 // idleSave returns the save at name, as if its last WRITE was 40 s ago.
 func (a *timeoutApp) idleSave(name string) *SpoolEntry {
 	a.t.Helper()

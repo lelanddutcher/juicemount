@@ -196,6 +196,18 @@ type awaitedWrites struct {
 	mu   sync.Mutex
 	list []awaitedWrite
 	more time.Time // the end for those that had no room
+	// answer: the CREATE of this save may have been told to come later. Its
+	// program has not begun to write, and an empty file must not go up meanwhile.
+	answer time.Time
+}
+
+func (e *SpoolEntry) holdForAnswer(hold bool) {
+	a := &e.awaited
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.answer = (time.Time{}); hold {
+		a.answer = time.Now().Add(refusedWriteGap)
+	}
 }
 
 func (e *SpoolEntry) awaitWrite(file uint64, bytes *byteRange, until time.Time) {
@@ -251,7 +263,7 @@ func (e *SpoolEntry) awaitsWrite() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
-	return now.Before(a.more) || slices.ContainsFunc(a.list, func(w awaitedWrite) bool { return now.Before(w.until) })
+	return now.Before(a.answer) || now.Before(a.more) || slices.ContainsFunc(a.list, func(w awaitedWrite) bool { return now.Before(w.until) })
 }
 
 // checkResend refuses a WRITE through a handle that got "try later", if the name
