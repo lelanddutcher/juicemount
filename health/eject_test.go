@@ -2,6 +2,7 @@ package health
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -12,12 +13,14 @@ import (
 
 type fakeEjection struct {
 	held, ejected bool
+	listed        []bool
 	why           string
 }
 
-func (f *fakeEjection) Held() bool       { return f.held }
-func (f *fakeEjection) Ejected() bool    { return f.ejected }
-func (f *fakeEjection) Eject(why string) { f.ejected, f.why = true, why }
+func (f *fakeEjection) Held() bool        { return f.held }
+func (f *fakeEjection) Ejected() bool     { return f.ejected }
+func (f *fakeEjection) Listed(there bool) { f.listed = append(f.listed, there) }
+func (f *fakeEjection) Eject(why string)  { f.ejected, f.why = true, why }
 
 // ejectMonitor is a monitor over simulated looks. mounts counts the mounts that
 // the monitor started by itself, by either path.
@@ -268,5 +271,21 @@ func TestTheEndOfADeadMountIsNoEject(t *testing.T) {
 	m.well() // the new mount
 	if m.presence.ownDetach {
 		t.Fatal("an eject of the new mount would not count")
+	}
+}
+
+// Each look tells whether the mount is in the list: a WRITE that waits for room
+// holds the unmount that has just taken it out. Without a mount of ours, or in a
+// look that could not see the list, nothing is said.
+func TestTheEjectionHearsWhetherTheMountIsListed(t *testing.T) {
+	m := newEjectMonitor(t)
+	m.well()
+	m.gone()
+	m.stuck()
+	m.look(ComponentStatus{nfsObserverUnavailable: true})
+	m.wish.held, m.wish.ejected = false, false
+	m.gone()
+	if want := []bool{true, false, true}; !slices.Equal(m.wish.listed, want) {
+		t.Fatalf("heard %v, want %v", m.wish.listed, want)
 	}
 }

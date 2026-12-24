@@ -125,7 +125,7 @@ func (f *fakeUnmountd) snapshot() ([]client.RegisterRequest, []retireCall, []*fa
 
 // helperFixture runs the real Start/Stop against an owned scripted
 // custodian. detach selects the custodian's answer to "detach": "detached"
-// (descriptor tier works) or "retained_retry" (busy: the descriptor cannot
+// (descriptor tier works), "hangs" (the same, but late) or "retained_retry" (busy: the descriptor cannot
 // detach). Nothing mounts; "mounted" is a marker file the observer reads.
 func helperFixture(t *testing.T, detach string) (*Controller, string) {
 	t.Helper()
@@ -149,6 +149,9 @@ printf '{"version":1,"session":"%%s","id":3,"state":"released","boot":"%%s","ope
 		onDetach = `printf '{"version":1,"session":"%s","id":2,"state":"retained_retry","boot":"%s","operation":"%s","path":"%s","source":"%s"}\n' "$session" "$boot" "$operation" "$path" "$source"
 while IFS= read -r more; do :; done
 sleep 600`
+	}
+	if detach == "hangs" { // the unmount call returns when the test makes the file
+		onDetach = fmt.Sprintf("while [ ! -e %q ]; do sleep 0.02; done\n", marker+".returns") + onDetach
 	}
 	helper := filepath.Join(root, "owned-custodian.sh")
 	script := fmt.Sprintf(`#!/bin/sh

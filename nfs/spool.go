@@ -157,6 +157,8 @@ type SpoolStore struct {
 	// buffer full — N copies waiting, reconnect to drain" instead of the
 	// bare "disk is full" the NFS NOSPC used to produce.
 	stallWaiters atomic.Int64
+	// waitsEnded: the volume is being unmounted (spool_ending.go).
+	waitsEnded [waitsEndedReasons]atomic.Bool
 	// openShards serializes OpenWrite per-path. Sharded by path hash so a
 	// slow create (the new-file path holds its shard across s.meta.Insert +
 	// os.OpenFile) blocks only concurrent opens of the SAME file, never
@@ -853,7 +855,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			// hard,intr NFS mount makes the client wait through the stall.
 			shard.Unlock()
 			if !s.waitForHeadroom() {
-				return nil, ErrSpoolFull
+				return nil, s.noRoom()
 			}
 			continue
 		}
@@ -1005,7 +1007,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 			if !s.tryReserveCapacity(int64(len(seed))) {
 				shard.Unlock()
 				if !s.reserveCapacityOrWait(int64(len(seed)), nil) {
-					return nil, ErrSpoolFull
+					return nil, s.noRoom()
 				}
 				reserved = true
 				continue
@@ -2541,7 +2543,8 @@ func envBackstop(key string, def time.Duration) time.Duration {
 }
 
 // waitForCapacity is the spool's flow-control valve. It blocks until try()
-// succeeds (capacity reserved / headroom available), the store closes, or — only
+// succeeds (capacity reserved / headroom available), the store closes, the volume
+// is unmounted (spool_ending.go), or — only
 // while ONLINE and the drain has frozen for capacityWaitDeadline — gives up
 // (false → ErrSpoolFull at the call site). A full spool therefore STALLS the
 // copy to zero speed (the hard NFS mount keeps the client waiting) instead of
@@ -2567,7 +2570,7 @@ func (s *SpoolStore) waitForCapacity(try func() bool, touch func()) bool {
 	frozenSince := time.Now()
 	wasOffline := pin.IsOffline()
 	for {
-		if s.closed.Load() {
+		if !s.mayWait() {
 			return false
 		}
 		if touch != nil {
@@ -3623,7 +3626,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 			if !e.store.reserveCapacityOrWait(reserved, func() {
 				e.lastWrite.Store(time.Now().UnixNano())
 			}) {
-				return 0, ErrSpoolFull
+				return 0, e.store.noRoom()
 			}
 			e.mu.Lock()
 			if e.closed || e.shutdownSealed || e.file == nil {

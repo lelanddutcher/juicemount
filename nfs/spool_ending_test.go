@@ -1,0 +1,79 @@
+package nfs
+
+import (
+	"errors"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+)
+
+// The buffer is full, the server is away, and one WRITE of an open file and one
+// new file wait for room. A stop, or an eject, answers both at once, with an error
+// that does not say "disk full". What was acknowledged before stays.
+func TestAStopAnswersTheWritesThatWaitForRoom(t *testing.T) {
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(false) })
+	for name, by := range map[string]WaitsEndedBy{"stop": WaitsEndedByStop, "eject": WaitsEndedByEject} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestSpoolStore(t, 64)
+			e, err := s.OpenWrite("/big.mov")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.WriteAt(make([]byte, 60), 0); err != nil {
+				t.Fatal(err)
+			}
+			waits := func(write func() error) chan error {
+				before, answer := s.StallWaiters(), make(chan error, 1)
+				go func() { answer <- write() }()
+				for end := time.Now().Add(10 * time.Second); s.StallWaiters() == before; time.Sleep(time.Millisecond) {
+					if time.Now().After(end) {
+						t.Fatal("the WRITE does not wait")
+					}
+				}
+				return answer
+			}
+			next := func() error { _, err := e.WriteAt(make([]byte, 10), 60); return err }
+			refused := func(answer chan error) {
+				t.Helper()
+				select {
+				case err := <-answer:
+					if !errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ENOSPC) {
+						t.Fatalf("answer %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the WRITE still waits")
+				}
+			}
+			first := waits(next)
+			s.EndWaits(by)
+			refused(first)
+			began := time.Now()
+			if err := next(); !errors.Is(err, syscall.EIO) || time.Since(began) > time.Second {
+				t.Fatalf("a later WRITE: %v after %v", err, time.Since(began))
+			}
+			if _, err := e.WriteAt([]byte("ab"), 60); err != nil {
+				t.Fatalf("a WRITE that has room: %v", err)
+			}
+			if used, _ := s.Capacity(); used != 62 {
+				t.Fatalf("%d bytes in use", used)
+			}
+			// The volume stays after all. The other one's word still counts.
+			other := WaitsEndedByStop + WaitsEndedByEject - by
+			s.EndWaits(other)
+			s.AllowWaits(by)
+			if err := next(); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("%v", err)
+			}
+			s.AllowWaits(other)
+			again := waits(next)
+			s.used.Store(64)
+			opens := waits(func() error { _, err := s.OpenWrite("/new.mov"); return err })
+			s.EndWaits(by)
+			refused(again)
+			refused(opens)
+		})
+	}
+}
