@@ -154,6 +154,9 @@
   When this Mac had saved the file a moment before, the volume's mount kept the
   old length for minutes. The line was refused, and the application got an error
   after 2.5 minutes. Bundled JuiceFS patch 0045, `-jm31`.
+- The same after a teammate saved the file as a new one, as most programs do. The
+  first line that this Mac then added gave an I/O error at once, because JuiceMount
+  still held the old file open.
 - A write through a file that is still open no longer lands in another file that
   took its name. The application gets "stale file handle" and nothing is written.
 - When macOS sends a rename again because the answer was late, the save is no

@@ -199,9 +199,12 @@ func (x *oldHandleCase) onVolume(name string) []byte {
 	return got
 }
 
-func runOldHandleCases(t *testing.T, cases map[string]func(x *oldHandleCase)) {
+func runOldHandleCases(t *testing.T, cases map[string]func(x *oldHandleCase), prepare ...func(h *JuiceMountHandler)) {
 	p := startPeerApp(t)
 	defer p.stop()
+	for _, f := range prepare {
+		f(p.srv.Handler())
+	}
 	p.redis.mu.Lock()
 	p.redis.noEcho = true
 	p.redis.mu.Unlock()
