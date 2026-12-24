@@ -25,6 +25,7 @@ type namespaceCoordinator struct {
 	// settle makes the mirror agree with the volume at names whose operation
 	// ended failed (namespace_settle.go). nil: such names stay held.
 	settle func(names []string) error
+	turns  *continuationGate // of the WRITEs in place; nil: no request waits (write_turn.go)
 	// Tests install immutable phase barriers before starting any operations.
 	phase func(string, string)
 }
@@ -93,7 +94,7 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 		if !allActive {
 			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceServingBlocked)
 		}
-		return errFUSETimeout
+		return c.busy(name)
 	}
 	return nil
 }
@@ -124,7 +125,7 @@ func (r *readAdmission) checkLocked() error {
 		return err
 	}
 	if r.epoch.generation != r.generation {
-		return errFUSETimeout
+		return r.owner.busy(r.name)
 	}
 	return nil
 }

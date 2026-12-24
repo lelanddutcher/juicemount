@@ -62,6 +62,11 @@ func (g *continuationGate) release(path string) {
 }
 
 func (g *continuationGate) acquire(path string, deadline time.Time, onQueued func()) (func(), error) {
+	return g.acquireAt(path, deadline, onQueued, false)
+}
+
+// acquireAt puts the caller at the end of the line, or at its front.
+func (g *continuationGate) acquireAt(path string, deadline time.Time, onQueued func(), front bool) (func(), error) {
 	g.mu.Lock()
 	if g.stopping || time.Until(deadline) <= 0 {
 		// Keep the original short-circuit priority: stop wins if both hold.
@@ -90,7 +95,11 @@ func (g *continuationGate) acquire(path string, deadline time.Time, onQueued fun
 		return nil, errFUSETimeout
 	}
 	w := &continuationWaiter{ready: make(chan bool, 1)}
-	lane.queue = append(lane.queue, w)
+	if front {
+		lane.queue = append([]*continuationWaiter{w}, lane.queue...)
+	} else {
+		lane.queue = append(lane.queue, w)
+	}
 	g.waiters++
 	g.inFlight++
 	g.signalLocked()

@@ -480,6 +480,37 @@ func (c *conn) serializeWrites(ctx context.Context) {
 	}
 }
 
+// BusyName is an ErrFUSETimeout of a name that another request changes at this
+// moment. AwaitName waits until that request has ended, and keeps the next one
+// from beginning until done is called.
+type BusyName interface {
+	error
+	AwaitName() (done func(), err error)
+}
+
+func afterTheWrite(busy BusyName, refused error, again func() error) error {
+	done, err := busy.AwaitName()
+	if err != nil {
+		return refused
+	}
+	defer done() // also when again panics
+	return again()
+}
+
+// onlyLooks reports a request that changes no name and no byte. When a write in
+// place refused it, it is tried once more behind that write. "Try later" would
+// cost the client 4 s and then up to 30 s, and it would meet the next write.
+func onlyLooks(r *request) bool {
+	if r.Header.Prog != nfsServiceID {
+		return false
+	}
+	switch NFSProcedure(r.Header.Proc) {
+	case NFSProcedureGetAttr, NFSProcedureLookup, NFSProcedureAccess, NFSProcedureRead, NFSProcedureCommit:
+		return true
+	}
+	return false
+}
+
 // Handle a request. errors from this method indicate a failure to read or
 // write on the network stream, and trigger a disconnection of the connection.
 func (c *conn) handle(ctx context.Context, w *response) error {
@@ -491,7 +522,21 @@ func (c *conn) handle(ctx context.Context, w *response) error {
 		}
 		return c.err(ctx, w, &ResponseCodeProcUnavailableError{})
 	}
-	appError := handler(ctx, w, handlerForRequest(c.Server.Handler, w.req.Header.Prog, w.req.Header.Proc))
+	body, _ := w.req.Body.(*bytes.Reader)
+	var begin int64
+	if body != nil {
+		begin = body.Size() - int64(body.Len())
+	}
+	run := func() error {
+		return handler(ctx, w, handlerForRequest(c.Server.Handler, w.req.Header.Prog, w.req.Header.Proc))
+	}
+	appError := run()
+	if busy := (BusyName)(nil); appError != nil && body != nil && !w.responded && onlyLooks(w.req) && errors.As(appError, &busy) {
+		appError = afterTheWrite(busy, appError, func() error {
+			_, _ = body.Seek(begin, io.SeekStart)
+			return run()
+		})
+	}
 	if nfsTrace {
 		if appError != nil {
 			Log.Infof("TRACE rpc %s -> ERR %v", w.req.String(), appError)
