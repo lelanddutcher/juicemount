@@ -49,8 +49,16 @@ char* NFSServerLastShutdownOutcome(void);
 // Hard stop for Quit, logout, restart and update: as Shutdown (0) or
 // ShutdownForced (1), but the volume comes back at the next launch.
 int NFSServerQuit(int allowPending);
+// What Quit has to ask about: 0 unknown, 1 stopped, 2 active, 3 a Start or Stop
+// is running, 4 no service, 5 a service of another build.
+int NFSServerQuitState(void);
+// After an update: ask the previous build's service to make room. JSON
+// {"state":...,"waiting_for":...,"count":n}. Never forces an unmount; pass 1
+// only after checking that no file on the volume is open.
+char* NFSServerHandOver(int stopVolume);
 int NFSServerIsRunning(void);
-// What the app shows about the volume beside /health, as JSON: "kept" lists the
+// What the app shows about the volume beside /health, as JSON: "problem" says why
+// it is not mounted while the service runs (kind and text); "kept" lists the
 // folders with files that were in the mount folder while the volume was away
 // and that the user has not heard of yet. KeptFilesSeen takes one off the list;
 // the files stay.

@@ -1,6 +1,8 @@
 import Foundation
 
-/// Early, registration-only command surface for the bundled eject helper.
+/// Early, registration-only command surface for the bundled eject helper. On a
+/// new Mac "prepare" registers the background service first (ServingService
+/// .registerBeforeHelper).
 /// Every recognized invocation writes one JSON line. Exit codes are stable:
 /// 0 = enabled and authenticated ping succeeded; 2 = registration or user
 /// approval still needed; 1 = invalid arguments, refusal, or failed operation.

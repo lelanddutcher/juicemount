@@ -1325,6 +1325,28 @@ public enum NFSBridge {
         outcome(of: NFSServerQuit(allowPending ? 1 : 0))
     }
 
+    /// What Quit has to ask about. Blocking (1 s bound); off the main thread.
+    static var quitState: QuitState { QuitState(rawValue: NFSServerQuitState()) ?? .unknown }
+
+    /// Why the volume is not mounted, and which files moved. Off the main thread.
+    static func mountStatus() -> MountStatus {
+        guard let cstr = NFSServerMountStatus() else { return MountStatus() }
+        defer { NFSServerFreeString(cstr) }
+        return .decode(String(cString: cstr))
+    }
+
+    /// The user has read about this folder. Off the main thread.
+    static func keptFilesSeen(_ folder: String) {
+        folder.withCString { _ = NFSServerKeptFilesSeen(UnsafeMutablePointer(mutating: $0)) }
+    }
+
+    /// Ask the previous build's service to make room. Blocking.
+    static func handOver(stopVolume: Bool) -> HandOverReply {
+        guard let cstr = NFSServerHandOver(stopVolume ? 1 : 0) else { return .decode(nil) }
+        defer { NFSServerFreeString(cstr) }
+        return .decode(String(cString: cstr))
+    }
+
     private static func outcome(of result: Int32) -> ShutdownOutcome {
         guard result == 0 else { return .completed }
         return ShutdownOutcome.resolve(cResult: result, fetchedJSON: lastShutdownOutcomeJSON())

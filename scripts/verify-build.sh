@@ -300,6 +300,22 @@ else
     FAILURES=$((FAILURES + 1))
 fi
 
+# --- Background service (LaunchAgent) ---
+# Two files with one label: the absolute program for /Applications, the relative
+# one for a copy in another folder. The app chooses (ServingAgentPlist).
+serving_plist() {
+    local file="$APP_PATH/Contents/Library/LaunchAgents/$1.plist"
+    # PlistBuddy writes about a missing file to its standard output.
+    [[ -f "$file" ]] && /usr/libexec/PlistBuddy -c "Print :$2" "$file" 2>/dev/null || echo "<missing>"
+}
+for name in com.juicemount.serving com.juicemount.serving-in-place; do
+    check_equal "$name Label" "$(serving_plist "$name" Label)" "com.juicemount.serving"
+    check_equal "$name KeepAlive" "$(serving_plist "$name" KeepAlive)" "true"
+done
+check_equal "service Program" "$(serving_plist com.juicemount.serving Program)" "/Applications/JuiceMount.app/Contents/MacOS/juicemount-service"
+check_equal "service BundleProgram" "$(serving_plist com.juicemount.serving BundleProgram)" "<missing>"
+check_equal "service BundleProgram in place" "$(serving_plist com.juicemount.serving-in-place BundleProgram)" "Contents/MacOS/juicemount-service"
+
 # --- Privileged unmount helper (H-3) ---
 # SMAppService.daemon needs the plist in Contents/Library/LaunchDaemons and the
 # program at its BundleProgram. The helper admits a peer only if libxpc finds

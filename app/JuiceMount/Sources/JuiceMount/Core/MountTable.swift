@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 
 /// Kernel mount table, read with getfsstat(MNT_NOWAIT): the kernel's cached
 /// mount list, without calling into any mounted filesystem, so a wedged
@@ -6,6 +7,25 @@ import Darwin
 enum MountTable {
     static func isMounted(_ path: String) -> Bool {
         fsid(of: path) != nil
+    }
+
+    /// isMounted with a time limit; nil when the kernel does not answer in
+    /// time, which a half-made macFUSE mount can cause. Blocking.
+    static func isMounted(_ path: String, within seconds: TimeInterval) -> Bool? {
+        let answer = LockedAnswer()
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            answer.set(isMounted(path))
+            done.signal()
+        }
+        return done.wait(timeout: .now() + seconds) == .success ? answer.get() : nil
+    }
+
+    private final class LockedAnswer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Bool?
+        func set(_ v: Bool) { lock.lock(); value = v; lock.unlock() }
+        func get() -> Bool? { lock.lock(); defer { lock.unlock() }; return value }
     }
 
     /// The fsid of the mount whose mount-on path is exactly `path`.

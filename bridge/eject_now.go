@@ -27,6 +27,7 @@ import (
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/nfscustody"
+	"github.com/lelanddutcher/juicemount/internal/serve"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 )
 
@@ -501,7 +502,14 @@ func exactJuiceFSLiveness() (alive, proven bool) {
 	}
 	fm := globalFUSE
 	owner := globalOwner
+	direct := globalDirectEngine
 	globalMu.Unlock()
+	if direct != nil {
+		// A ready helper is alive. One that is not ready may be starting
+		// again: that never proves a death.
+		ready := serve.DirectHelperEvidence(direct)().Ready
+		return ready, ready
+	}
 	if fm != nil {
 		return fm.ExactChildLiveness()
 	}

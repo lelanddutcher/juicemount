@@ -1104,7 +1104,11 @@ func (m *HealthMonitor) checkFUSEWith(deps healthMountDeps) ComponentStatus {
 		if evidence.Ready && evidence.ChildProven && evidence.ChildAlive {
 			return ComponentStatus{Healthy: true, LastCheck: now, Message: "ok"}
 		}
-		return ComponentStatus{Healthy: false, LastCheck: now, Message: "owned JuiceFS mount unproven or unavailable"}
+		problem := evidence.Problem
+		if problem == "" {
+			problem = "owned JuiceFS mount unproven or unavailable"
+		}
+		return ComponentStatus{Healthy: false, LastCheck: now, Message: problem}
 	}
 
 	// Check 1: a complete native snapshot proves exact macFUSE presence on

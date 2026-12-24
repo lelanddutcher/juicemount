@@ -1,0 +1,151 @@
+import Foundation
+
+// Compile with the production Core/LifecycleDecisions.swift:
+//   swiftc -parse-as-library app/JuiceMount/Sources/JuiceMount/Core/LifecycleDecisions.swift \
+//     app/JuiceMount/Tests/LifecycleDecisionProbe.swift -o <scratch>/probe && <scratch>/probe
+@main
+struct LifecycleDecisionProbe {
+    static func main() {
+        var failures = 0
+        func check(_ ok: Bool, _ what: String) {
+            if !ok { print("FAIL: \(what)"); failures += 1 }
+        }
+
+        // Quit: every service state, with and without a mounted volume.
+        let quit: [(QuitState, Bool?, QuitStep)] = [
+            (.stopped, false, .disconnect), (.stopped, true, .disconnect),
+            (.busy, false, .disconnect), (.busy, true, .disconnect),
+            (.noService, false, .quitNow), (.noService, true, .askAboutUploads), (.noService, nil, .askAboutUploads),
+            (.otherBuild, false, .quitNow), (.otherBuild, true, .quitNow),
+            (.active, false, .askAboutUploads), (.active, true, .askAboutUploads),
+            (.unknown, false, .askAboutUploads), (.unknown, true, .askAboutUploads),
+        ]
+        for (state, mounted, want) in quit {
+            var reads = 0
+            let got = QuitDecision.next(state: state, volumeMounted: { reads += 1; return mounted })
+            check(got == want, "quit \(state) mounted=\(String(describing: mounted)): got \(got), want \(want)")
+            check(reads == (state == .noService ? 1 : 0), "quit \(state) read the mount table \(reads) times")
+        }
+        check(QuitState(rawValue: 9) == nil, "a new raw value is not mistaken for a known one")
+
+        // Hand-over: a clear answer moves on, a wait says why, the rest refuses.
+        func next(_ json: String?, exits: Int = 0, own: Bool = true) -> HandOverStep {
+            HandOverDecision.next(.decode(json), earlierExits: exits, ownFileRegistered: own)
+        }
+        check(next(#"{"state":"leaving"}"#) == .waitForNewService, "leaving")
+        check(next(#"{"state":"leaving"}"#, exits: 1) == .registerWhenSilent, "the other copy came back once")
+        check(next(#"{"state":"leaving"}"#, own: false) == .registerWhenSilent, "a service of the other agent file: the files change places")
+        check(next(#"{"state":"replace"}"#, own: false) == .registerAgain, "0.5.2 of the other agent file")
+        check(next(#"{"state":"waiting","waiting_for":"volume"}"#, own: false) == .checkVolume, "its volume and files are respected too")
+        check(next(#"{"state":"replace"}"#) == .registerAgain, "idle service without the method")
+        check(next(#"{"state":"waiting","waiting_for":"volume"}"#) == .checkVolume, "mounted volume")
+        for (what, word) in [("uploads", "3 uploads"), ("files", "Close files"), ("cache", "restart the Mac"), ("busy", "start or a stop"), ("unmount", "tries again by itself"), ("check", "check of the volume"), ("later-reason", "finish")] {
+            if case .wait(let message) = next(#"{"state":"waiting","waiting_for":"\#(what)","count":3}"#) {
+                check(message.contains(word) && message.contains("previous version"), "\(what) names the wait: \(message)")
+            } else {
+                check(false, "\(what) must wait")
+            }
+        }
+        if case .wait(let message) = next(#"{"state":"waiting","waiting_for":"cache"}"#) {
+            check(!message.contains("Close files"), "a volume that is gone has no open files: \(message)")
+        }
+        for raw in [nil, "", "error: x", "{", #"{"state":"unknown"}"#, #"{"state":"same-build"}"#, #"{"state":"later"}"#] {
+            check(next(raw) == .refuse, "unclear answer must not replace anything: \(raw ?? "nil")")
+        }
+
+        // A second open copy is not an update.
+        check(HandOverDecision.mayBegin(otherBuildAnswers: true, earlierExits: 0, otherCopies: 0), "an update hands over")
+        check(!HandOverDecision.mayBegin(otherBuildAnswers: true, earlierExits: 0, otherCopies: 1), "another open copy keeps its volume")
+        check(!HandOverDecision.mayBegin(otherBuildAnswers: true, earlierExits: 3, otherCopies: 0), "it ends after three tries")
+        check(!HandOverDecision.mayBegin(otherBuildAnswers: false, earlierExits: 0, otherCopies: 0), "no other build, no hand-over")
+
+        // Before the previous version is asked to release its volume.
+        check(HandOverDecision.holdsVolume(runningUploads: 0, openIn: nil, unknownFor: 59)?.contains("open files") == true, "unknown open files hold for a minute")
+        check(HandOverDecision.holdsVolume(runningUploads: 0, openIn: nil, unknownFor: 60) == nil, "then the ordinary unmount decides")
+        check(HandOverDecision.holdsVolume(runningUploads: 1, openIn: nil, unknownFor: 60) != nil, "a running upload still holds")
+        check(HandOverDecision.holdsVolume(runningUploads: 0, openIn: []) == nil, "free volume")
+        check(HandOverDecision.holdsVolume(runningUploads: nil, openIn: []) != nil, "an unknown queue holds")
+        check(HandOverDecision.holdsVolume(runningUploads: 1, openIn: [])?.contains("1 upload.") == true, "a running upload is not cut")
+        check(HandOverDecision.holdsVolume(runningUploads: 0, openIn: ["Premiere"])?.contains("Premiere") == true, "an open file is named")
+
+        // A previous version that cannot let its volume go is ended, when that
+        // loses nothing.
+        for (what, refused) in [("files", true), ("unmount", true), ("check", true), ("volume", false), ("uploads", false), ("busy", false), ("cache", false)] {
+            check(HandOverReply(state: "waiting", waitingFor: what).refusedRelease == refused, "\(what) is a refusal: \(refused)")
+        }
+        check(HandOverReply.decode(#"{"state":"waiting","waiting_for":"unmount","reason":"refused"}"#).reason == "refused", "the reason arrives")
+        for (what, reason, inUse) in [("files", "resource busy", true), ("files", nil, false), ("files", "", false), ("unmount", "refused", false)] as [(String, String?, Bool)] {
+            check(HandOverReply(state: "waiting", waitingFor: what, reason: reason).macOSSaysInUse == inUse, "macOS says in use: \(what) \(reason ?? "nil")")
+        }
+        for (seconds, wait, apps, mounted, inUse, took, want) in [
+            (60, false, [], true, false, 0, true), (60, false, nil, false, false, 0, true), (600, false, [], nil, false, 2, true),
+            (59, false, [], true, false, 0, false), (nil, false, [], true, false, 0, false),
+            (60, true, [], true, false, 0, false), (60, true, nil, false, false, 0, false), (60, nil, [], false, false, 0, false),
+            (60, false, ["Premiere"], true, false, 0, false), (60, false, nil, true, false, 0, false), (60, false, nil, nil, false, 0, false),
+            // macOS knows of a user that the list of apps does not show.
+            (600, false, [], true, true, 0, false), (600, false, [], nil, true, 0, false), (60, false, [], false, true, 0, true),
+            // What was seen is too old.
+            (600, false, [], true, false, 2.1, false), (600, false, nil, false, false, 2.1, false),
+        ] as [(Double?, Bool?, [String]?, Bool?, Bool, Double, Bool)] {
+            check(HandOverDecision.endsPrevious(refusedFor: seconds, savesWait: wait, openIn: apps, volumeMounted: mounted, macOSSaysInUse: inUse, lookTook: took) == want,
+                  "end the previous service: \(String(describing: (seconds, wait, apps, mounted, inUse, took)))")
+        }
+        check(HandOverDecision.savesHold.contains("safe on this Mac") && HandOverDecision.savesHold.contains("restart the Mac"), "saves that hold it: \(HandOverDecision.savesHold)")
+
+        // A Stop without a service and without a volume is over; anything else
+        // that did not complete is not.
+        for state in [QuitState.unknown, .stopped, .active, .busy, .noService, .otherBuild] {
+            for mounted in [Bool?.none, false, true] {
+                check(StoppedDecision.nothingLeft(state: state, volumeMounted: { mounted }) == (state == .noService && mounted == false),
+                      "nothing left to stop: \(state) mounted=\(String(describing: mounted))")
+            }
+        }
+
+        // Every error names one button, or the restart when no button helps.
+        func help(_ error: String = "", stops: Int = 0, login: Bool = false, disconnected: Bool = false) -> String {
+            StoppedDecision.help(error: error, stopsFailed: stops, loginItems: login, disconnected: disconnected)
+        }
+        check(help("wrong password") == "Click \"Start JuiceMount\" to try again.", "a failed start starts again")
+        check(help(login: true).contains("Open Login Items…") && help(login: true).contains("restart the Mac"), "Login Items is named")
+        check(help(stops: 1).contains("\"Stop everything\" again"), "one failed stop: again")
+        check(help(stops: 2).contains("Restart the Mac") && help(stops: 5, login: true).contains("Restart the Mac"), "no loop between Stop and Start")
+        check(help(disconnected: true).contains("tries again by itself"), "a lost connection comes back")
+        check(help("Failed to start: previous shutdown is incomplete; retry Stop").contains("Stop everything"), "a retained session is stopped first")
+
+        // A volume that is not mounted always has a text and Mount Now, at every
+        // engine level and also while the menu says "Disconnected".
+        let cancelled = MountStatus.decode(#"{"problem":{"kind":"password","text":"The volume is not mounted. macOS needs your password once to make its folder."}}"#)
+        for (mounted, serving) in [(true, true), (true, false), (false, true), (false, false)] {
+            check(MountRowDecision.text(problem: cancelled.problem, volumeMounted: mounted, serving: serving)?.contains("needs your password once") == true,
+                  "a cancelled password window has a way on: mounted=\(mounted) serving=\(serving)")
+        }
+        check(MountRowDecision.text(problem: nil, volumeMounted: false, serving: true) != nil, "a volume that went away can be mounted")
+        check(MountRowDecision.text(problem: nil, volumeMounted: true, serving: true) == nil, "a mounted volume has no row")
+        check(MountRowDecision.text(problem: nil, volumeMounted: false, serving: false) == nil, "without a service Start is the button")
+        check(MountRowDecision.nextStep(cancelled.problem)?.contains("Mount Now") == true, "password: the next step")
+        check(MountRowDecision.nextStep(.init(kind: "files", text: "x"))?.contains("Finder") == true, "files: the next step")
+        check(MountRowDecision.nextStep(.init(kind: "other", text: "x")) == nil && MountRowDecision.nextStep(nil) == nil, "else the usual advice")
+        for (kind, button) in [("password", true), ("files", true), ("other", true), ("ejected", true), ("earlier", false), ("restart", false)] {
+            check(MountRowDecision.offersMountNow(.init(kind: kind, text: "x")) == button, "Mount Now for \(kind)")
+        }
+        check(MountRowDecision.headline(.init(kind: "ejected", text: "x")) == "Ejected" && MountRowDecision.headline(nil) == "Volume not mounted"
+            && MountRowDecision.headline(cancelled.problem) == "Volume not mounted", "the short word")
+        check(MountRowDecision.offersMountNow(nil), "Mount Now for a volume that went away")
+        for raw in [nil, "", "{}", "error: x"] { check(MountStatus.decode(raw) == MountStatus(), "no answer is no problem: \(raw ?? "nil")") }
+
+        // Files that moved out of the volume's folder: said once per folder.
+        let kept = MountStatus.decode(#"{"kept":[{"folder":"/Users/a/K/1","count":2,"names":["a.mov","b"]},{"folder":"/Users/a/K/2","count":7,"names":["c"]}]}"#).kept
+        let first = KeptFilesNotice.next(kept, shown: []), second = KeptFilesNotice.next(kept, shown: ["/Users/a/K/1"])
+        check(first?.count == 2 && second?.count == 7, "one folder after the other")
+        check(KeptFilesNotice.next(kept, shown: ["/Users/a/K/1", "/Users/a/K/2"]) == nil && KeptFilesNotice.next(nil, shown: []) == nil, "each folder once")
+        if let first, let second {
+            check(KeptFilesNotice.title(first) == "2 files were saved to this Mac while the volume was away", "title: \(KeptFilesNotice.title(first))")
+            check(KeptFilesNotice.text(first).hasPrefix("a.mov, b\n") && KeptFilesNotice.text(first).contains("/Users/a/K/1"), "names and folder")
+            check(KeptFilesNotice.text(second).hasPrefix("c and 6 more\n"), "the rest is counted")
+            check(KeptFilesNotice.title(.init(folder: "/x", count: 1, names: ["a"])).hasPrefix("1 file was"), "one file")
+        }
+
+        if failures > 0 { exit(1) }
+        print("PASS: lifecycle decisions")
+    }
+}

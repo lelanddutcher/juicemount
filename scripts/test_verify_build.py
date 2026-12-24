@@ -43,6 +43,8 @@ class VerifySplitService(unittest.TestCase):
                 cls.source / "Contents/MacOS/juicemount-unmountd",
                 cls.source / "Contents/MacOS/juicemount-mcp",
                 cls.source / "Contents/Library/LaunchDaemons/com.juicemount.unmountd.plist",
+                cls.source / "Contents/Library/LaunchAgents/com.juicemount.serving.plist",
+                cls.source / "Contents/Library/LaunchAgents/com.juicemount.serving-in-place.plist",
                 cls.source / "Contents/Info.plist",
                 cls.source / "Contents/PlugIns/JuiceMountThumbnails.appex/Contents/Info.plist",
                 cls.source / "Contents/PlugIns/JuiceMountThumbnails.appex/Contents/MacOS/JuiceMountThumbnails",
@@ -68,6 +70,8 @@ class VerifySplitService(unittest.TestCase):
             "Contents/MacOS/juicemount-unmountd",
             "Contents/MacOS/juicemount-mcp",
             "Contents/Library/LaunchDaemons/com.juicemount.unmountd.plist",
+            "Contents/Library/LaunchAgents/com.juicemount.serving.plist",
+            "Contents/Library/LaunchAgents/com.juicemount.serving-in-place.plist",
             "Contents/Info.plist",
             "Contents/PlugIns/JuiceMountThumbnails.appex/Contents/Info.plist",
             "Contents/PlugIns/JuiceMountThumbnails.appex/Contents/MacOS/JuiceMountThumbnails",
@@ -146,6 +150,19 @@ class VerifySplitService(unittest.TestCase):
         self.assertIn("bundled juicefs version: got 'juicefs version 1.3.1+2025-12-02.e0032b2ae5e9'", unpinned.stdout)
         juicefs.unlink()
         juicefs.symlink_to(self.source / "Contents/MacOS/juicefs")
+
+    def test_service_plist_names_the_absolute_program(self):
+        plist = self.replace_with_copy("Contents/Library/LaunchAgents/com.juicemount.serving.plist")
+        keys = plistlib.loads(plist.read_bytes())
+        keys["BundleProgram"] = "Contents/MacOS/juicemount-service"
+        plist.write_bytes(plistlib.dumps(keys))
+        relative = self.run_verifier()
+        self.assertEqual(relative.returncode, 1, relative.stdout)
+        self.assertIn("service BundleProgram: got", relative.stdout)
+        plist.unlink()
+        missing = self.run_verifier()
+        self.assertEqual(missing.returncode, 1, missing.stdout)
+        self.assertIn("service Program: got '<missing>'", missing.stdout)
 
     def test_agent_mcp_server_gate(self):
         # The agent token's Keychain item trusts the bundled juicemount-mcp:

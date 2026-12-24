@@ -1453,7 +1453,7 @@ struct MenuPopoverView: View {
             HStack(spacing: 8) {
                 healthDot(label: "R", reason: healthRedis, full: "Redis")
                 healthDot(label: "M", reason: healthMinIO, full: "MinIO")
-                healthDot(label: "F", reason: healthFUSE, full: "FUSE")
+                healthDot(label: server.preferences.needsMacFUSE ? "F" : "E", reason: healthFUSE, full: server.preferences.engineName)
                 healthDot(label: "N", reason: healthNFS, full: "NFS")
                 Spacer()
                 if readRateMBps >= 0.1 {
@@ -1833,30 +1833,33 @@ struct MenuPopoverView: View {
     }
 
     /// LB-2 remedy row (review P1-A: the plumbing existed with no UI). Shown
-    /// only when the server runs but /Volumes/<name> is gone — the exact
-    /// state where every other indicator used to read "Connected".
+    /// while the service runs without /Volumes/<name>, in every state: after a
+    /// cancelled password window this is the only way on.
     @ViewBuilder
     private var mountRemedyRow: some View {
-        if !server.volumeMounted, isRunningLikeForMountRemedy {
-            HStack(spacing: 6) {
+        if let text = server.mountRowText {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(Self.glanceAmber)
-                Text("Volume not mounted — Finder can't see your files")
+                Text(text)
                     .font(.caption)
                     .foregroundStyle(Self.glanceAmber)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button {
-                    server.mountNow()
-                } label: {
-                    if server.mountNowInFlight {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Mount Now").font(.caption)
+                if MountRowDecision.offersMountNow(server.mountProblem) {
+                    Button {
+                        server.mountNow()
+                    } label: {
+                        if server.mountNowInFlight {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Mount Now").font(.caption)
+                        }
                     }
+                    .disabled(server.mountNowInFlight)
+                    .help("Re-mounts the volume. macOS may ask for your administrator password to create the mount folder.")
                 }
-                .disabled(server.mountNowInFlight)
-                .help("Re-mounts the volume. macOS may ask for your administrator password to create the mount folder.")
             }
         }
     }
@@ -2051,7 +2054,7 @@ struct MenuPopoverView: View {
             // this used to fall through to .running's "Connected" — amber dot
             // with a green word). The Mount Now remedy row sits right below.
             if !server.volumeMounted, isRunningLikeForMountRemedy {
-                return "Volume not mounted"
+                return MountRowDecision.headline(server.mountProblem)
             }
             // Keep the reason visible ("Degraded — Redis unreachable …",
             // "Starting…").
@@ -2158,7 +2161,7 @@ struct MenuPopoverView: View {
             VStack(alignment: .leading, spacing: 4) {
                 healthRow(label: "Redis", healthy: server.stats.healthRedis)
                 healthRow(label: "MinIO", healthy: server.stats.healthMinIO)
-                healthRow(label: "FUSE",  healthy: server.stats.healthFUSE)
+                healthRow(label: server.preferences.engineName, healthy: server.stats.healthFUSE)
                 if let row = helperReadiness.map(UnmountHelperDecision.row(for:)), row.visible {
                     healthRow(label: row.title, healthy: row.tone == .ok)
                 }
@@ -2324,6 +2327,13 @@ struct MenuPopoverView: View {
 
     @ViewBuilder
     private var primaryActionButton: some View {
+        if let waiting = server.handOverStatus {
+            Text(waiting)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+        }
         switch server.state {
         case .idle:
             ActionButton(
@@ -2335,24 +2345,29 @@ struct MenuPopoverView: View {
                 action: { server.start() }
             )
         case .error, .disconnected:
-            // QA-11 fix (Loop C.3, 2026-05-17): in .error/.disconnected,
-            // ServerController.start() silently returns (guard case .idle).
-            // Previously the popover offered a Start button anyway → user
-            // clicked, nothing happened, no visible recovery path. Now we
-            // disable Start, surface the reason, and offer Stop everything
-            // as the explicit recovery action below.
+            // Never a dead end: Start works from here too, and the text names
+            // the button that helps (StoppedDecision).
             ActionButton(
-                title: "Start JuiceMount",
+                title: server.lifecycleOperationInFlight ? "Finishing stop…" : "Start JuiceMount",
                 systemImage: "play.fill",
                 tint: .accentColor,
-                disabled: true,
-                action: {}
+                disabled: server.linkTestInFlight || server.lifecycleOperationInFlight,
+                action: { server.start() }
             )
-            Text("Server is \(server.state == .disconnected ? "disconnected" : "in error") — use \"Stop everything\" to fully reset, then Start.")
+            Text(server.stoppedHelp)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 8)
                 .padding(.bottom, 4)
+            if server.offersLoginItems {
+                ActionButton(
+                    title: "Open Login Items…",
+                    systemImage: "switch.2",
+                    tint: .accentColor,
+                    action: { SystemSettingsLinks.openLoginItems() }
+                )
+            }
             ActionButton(
                 title: "Stop everything",
                 systemImage: "stop.fill",
@@ -2369,7 +2384,7 @@ struct MenuPopoverView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Tears down FUSE and any partial state so the next Start can begin from a clean slate." + stopEverythingSpoolWarning)
+                Text("Disconnects the volume and ends its engine, so the next Start begins from a clean slate." + stopEverythingSpoolWarning)
             }
         case .starting:
             ActionButton(

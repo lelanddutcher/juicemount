@@ -84,6 +84,10 @@ type gateAllow struct {
 	pending string
 }
 
+const uninstallRmdirLines = `if sudo -n rmdir "\$dir" 2>/dev/null; then` +
+	`|elif \[ -t 0 \] && \[ "\$ASSUME_YES" -ne 1 \] && note "removing \$dir requires your admin password:" && sudo rmdir "\$dir"; then` +
+	`|warn "could not remove the empty folder \$dir — remove it manually: sudo rmdir \\"\$dir\\""`
+
 var gateAllowlist = []gateAllow{
 	{
 		path: "internal/nfscustody/native_darwin.go", pattern: "unmount( call",
@@ -117,6 +121,12 @@ var gateAllowlist = []gateAllow{
 		path: "scripts/uninstall.sh", pattern: "sudo",
 		line: regexp.MustCompile(`SUDOERS_FILE|/etc/sudoers\.d/juicemount-mount|Legacy sudoers rule`),
 		why:  "removes the legacy /etc/sudoers.d/juicemount-mount rule that older versions offered; that rule granted passwordless umount, so removing it is the hardening step",
+	},
+	{
+		path: "scripts/uninstall.sh", pattern: "sudo",
+		line: regexp.MustCompile(`^\s*(` + uninstallRmdirLines + `)$`),
+		why: "rmdir of the empty mount folder that JuiceMount kept in /Volumes; only an administrator can remove a folder there. rmdir unmounts nothing: " +
+			"a mounted folder is busy, and one with a file in it is refused. The three lines are named in full, so no other command passes",
 	},
 	{
 		path: "cmd/jmctl/main.go", pattern: "umount",

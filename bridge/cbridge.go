@@ -268,6 +268,16 @@ func (f *nfsMountFlights) retire(deadline time.Duration) bool {
 	}
 }
 
+// readmit undoes retire after a teardown that changed nothing.
+func (f *nfsMountFlights) readmit() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.retired = false
+	f.mu.Unlock()
+}
+
 func (f *nfsMountFlights) isRetired() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1115,6 +1125,10 @@ func NFSServerStart(configJSON *C.char) *C.char {
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
+	if addr := runningServerAddress(C.GoString(configJSON)); addr != "" {
+		bringBackEjected()
+		return C.CString(addr) // for example back by itself after a crash
+	}
 	return C.CString(settleThenStart(C.GoString(configJSON), func() string {
 		return takeCString(nfsServerStartSerialized(configJSON, nil))
 	}))
@@ -1155,11 +1169,11 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		}
 	}()
 
+	if globalServer != nil && !globalStopPending {
+		return C.CString("error: server already running")
+	}
 	if globalStopPending || globalNFSController != nil {
 		return C.CString("error: previous shutdown is incomplete; retry Stop before starting again")
-	}
-	if globalServer != nil {
-		return C.CString("error: server already running")
 	}
 
 	// Reset the /stop gate so the next /stop in this process lifetime
@@ -2863,6 +2877,13 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			"fuse_path", cfg.FUSEPath)
 	}
 
+	if directLevel && globalDirectEngine != nil && engineHelperAllowed() {
+		// The same for the helper at direct, which starts in the background.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = globalDirectEngine.WaitReady(ctx)
+		cancel()
+	}
+
 	redisAddr, _, _ := metadata.ParseRedisURL(cfg.RedisURL)
 	jmlog.Info("BOOT-TRACE: step-7 pre-monitor")
 	globalMonitor = health.New(health.Config{
@@ -2872,15 +2893,12 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		FUSEPath:      cfg.FUSEPath,
 		NFSMountPoint: cfg.MountPoint,
 	})
-	if selectedOwner != nil {
-		// The serving process has no child or Link node. Query only its
-		// selected owner for the original Wait and complete mount identity.
-		globalMonitor.SetOwnedFUSEProbe(selectedOwner.fuseEvidence)
-	} else if globalFUSE != nil {
-		manager := globalFUSE
-		globalMonitor.SetOwnedFUSEProbe(manager.SteadyEvidence)
-	} else if directLevel && globalDirectEngine != nil {
-		globalMonitor.SetOwnedFUSEProbe(serve.DirectHelperEvidence(globalDirectEngine))
+	var directEngine *enginehost.Supervisor
+	if directLevel {
+		directEngine = globalDirectEngine
+	}
+	if probe := juiceFSHealthProbe(directEngine, selectedOwner, globalFUSE); probe != nil {
+		globalMonitor.SetOwnedFUSEProbe(probe)
 	}
 	// L1 (2026-08-06): the network-change grace period had NEVER FIRED in the
 	// shipping app.
@@ -3701,6 +3719,7 @@ func closeServerResourcesSerialized() {
 			_ = eng.Close() // the helper itself outlives a soft stop
 		}
 		warmupReset()
+		lastMountProblem.Store(nil)
 	}
 	if metricsSrv != nil {
 		jmlog.Info("shutdown step", "component", "metricsSrv.Stop")

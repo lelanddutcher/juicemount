@@ -18,6 +18,7 @@ enum AppEntryPoint {
             FileHandle.standardError.write(Data((message + "\n").utf8))
             exit(IsolationContract.refusalExitCode)
         }
+        SMAppServiceUnmountHelperDaemon.beforeRegistration = ServingService.registerBeforeHelper
         let code = UnmountHelperCommand.dispatch(
             arguments: CommandLine.arguments,
             environment: ProcessInfo.processInfo.environment,

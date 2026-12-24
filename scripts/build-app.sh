@@ -453,7 +453,8 @@ CGO_ENABLED=1 go build "${GO_BUILD_VCS_ARGS[@]}" -trimpath \
     -ldflags "$GO_BUILD_LDFLAGS" \
     -o "$APP_BIN_DIR/juicemount-service" ./bridge
 mkdir -p "$APP_DIR/Contents/Library/LaunchAgents"
-cp "$PROJECT_ROOT/scripts/com.juicemount.serving.plist" "$APP_DIR/Contents/Library/LaunchAgents/"
+cp "$PROJECT_ROOT/scripts/com.juicemount.serving.plist" "$PROJECT_ROOT/scripts/com.juicemount.serving-in-place.plist" \
+    "$APP_DIR/Contents/Library/LaunchAgents/"
 
 # Privileged unmount helper (H-3): a root LaunchDaemon registered by the app
 # with SMAppService.daemon(plistName: "com.juicemount.unmountd.plist"). That
