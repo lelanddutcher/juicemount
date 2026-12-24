@@ -83,6 +83,7 @@ process of the machine that asks for memory. If `ps` hangs during a run, kill th
 | `busy` | List a folder of 5,000 files in a loop, save 200 times and read a clip at the same time. | 0 errors. The helper's count of open handles returns to its start value. |
 | `flags` | Start the FUSE mount and the helper for each of the four link classes. | The arguments are equal, except those that only a mount or only a helper has. |
 | `pins` | Set the cache to 250 MiB, pin 300 MiB, read 400 MiB of other data. Then kill and start the app, and do it again. | Reading the pinned files downloads nothing. |
+| `stages` | Run the app's library (`jmapp`) and stop everything at once in the middle of uploads, 5 times. Then ask it to save the set-aside files to this machine. Only `direct`; not a part of `all`. | A minute after each start no half-uploaded file of the stopped process is on the server, and no name is listed with 0 bytes. The app lists each set-aside file with its size. At the end every finished copy is whole, on the server or in the folder of kept files. |
 | `replace` | A teammate replaces a file. Open and read it at once. 100 files. | New bytes, 100 of 100. A retry that ends in new bytes is good. |
 | `rename` | Rename files in a folder eight levels deep, 5 runs. | `direct` takes at most 1.5 times the fuse time (the table compares the medians). |
 | `spool` | Copy 1.5 GiB with a write buffer of 1 GiB. | No error, equal SHA-256. |

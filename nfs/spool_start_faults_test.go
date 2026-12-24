@@ -280,6 +280,9 @@ func TestHeldFileDoesNotBlockItsFolders(t *testing.T) {
 		_ = f.Close()
 		t.Fatal("the held file opened as if it was complete")
 	}
+	if e := next.handler.store.LookupByPath(held); e != nil {
+		t.Fatalf("the folder shows a file of %d bytes that is not on the server", e.Size)
+	}
 	if f, err := next.Create("project/day2/new.mov"); err != nil {
 		t.Fatalf("a new file beside it: %v", err)
 	} else {
@@ -287,12 +290,6 @@ func TestHeldFileDoesNotBlockItsFolders(t *testing.T) {
 	}
 	if err := next.Remove("project/day2/new.mov"); err != nil {
 		t.Fatal(err)
-	}
-	if err := next.RemoveDirectory("project/day2"); !errors.Is(err, syscall.ENOTEMPTY) {
-		t.Fatalf("remove a folder that still shows the held file = %v", err)
-	}
-	if err := next.Remove(held); err != nil {
-		t.Fatalf("delete the held file: %v", err)
 	}
 	if err := next.RemoveDirectory("project/day2"); err != nil {
 		t.Fatalf("delete the folder: %v", err)
@@ -303,7 +300,7 @@ func TestHeldFileDoesNotBlockItsFolders(t *testing.T) {
 }
 
 // The server refuses the rename of a folder: the held file in it keeps its place
-// in the list, and its name stays protected.
+// in the list. Its name is free: the server has no such file.
 func TestRefusedFolderRenameKeepsHeldFileInPlace(t *testing.T) {
 	jfs, spool, _, root := newSpoolWiredHandlerNoDrain(t)
 	for _, dir := range []string{"proj", "proj/day1"} {
@@ -326,12 +323,13 @@ func TestRefusedFolderRenameKeepsHeldFileInPlace(t *testing.T) {
 	if st := spoolStatus(t, spool2); len(st.Entries) != 1 || st.Entries[0].Path != held {
 		t.Errorf("the list after the refused rename: %+v", st.Entries)
 	}
-	if !spool2.heldName(held) || spool2.heldName("proj/day2/edit.prproj") {
-		t.Error("the block left the visible name")
+	f, err := next.Create(held)
+	if err != nil {
+		t.Fatalf("a new save under the name of the held file: %v", err)
 	}
-	if f, err := next.Create(held); err == nil {
-		_ = f.Close()
-		t.Error("the visible name of the held file was saved over")
+	_ = f.Close()
+	if st := spoolStatus(t, spool2); st.FailedFiles != 1 {
+		t.Errorf("the new save took the held one from the list: %+v", st.Entries)
 	}
 }
 

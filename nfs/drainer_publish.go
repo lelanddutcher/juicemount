@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -346,6 +345,7 @@ func (d *Drainer) createDrainStageRoute(rt drainRoute, dest, instance string, ro
 	if err != nil {
 		return nil, err
 	}
+	d.noteStage(rt, path)
 	f, attr, err := d.nsCreateExclusive(rt, path, 0o666)
 	if err != nil {
 		return nil, err
@@ -1545,92 +1545,6 @@ func chmodNoFollow(path string, mode uint32) error {
 		return os.Chmod(path, os.FileMode(mode))
 	}
 	return err
-}
-
-// SweepDrainStages removes stages left by a crash. It deletes a file only when
-// all of these hold:
-//   - its name matches drainStageName exactly;
-//   - its instance ID is THIS spool's persisted ID;
-//   - its row ID is a row in THIS spool database whose path puts the stage in
-//     that directory (IDs are AUTOINCREMENT, so they are never reused);
-//   - the creation time in its name is before cutoff, so no drain started by
-//     this process can own it;
-//   - it is a regular file.
-//
-// Only parent directories of rows in this spool are listed. A stage for a row
-// that was deleted before the crash is not found; it is hidden and inert.
-func (d *Drainer) SweepDrainStages(cutoff time.Time) (removed int, err error) {
-	if d == nil || d.spool == nil {
-		return 0, nil
-	}
-	rt := d.nsRoute()
-	if !rt.active() && d.fuseRoot == "" {
-		return 0, nil
-	}
-	if ok, _ := rt.canDrain(); !ok {
-		return 0, nil
-	}
-	instance, persisted := d.instanceID()
-	if !persisted {
-		return 0, fmt.Errorf("drain stage sweep: spool instance ID not persisted; sweep skipped")
-	}
-	rows, err := d.spool.Meta().ListAll()
-	if err != nil {
-		return 0, fmt.Errorf("drain stage sweep: list rows: %w", err)
-	}
-	byDir := make(map[string]map[int64]bool)
-	for _, r := range rows {
-		if r == nil || r.NFSPath == "" {
-			continue
-		}
-		var dir string
-		if rt.active() {
-			dir = dirRelFromNFSPath(r.NFSPath)
-		} else {
-			dir = filepath.Dir(filepath.Join(d.fuseRoot, r.NFSPath))
-		}
-		if byDir[dir] == nil {
-			byDir[dir] = make(map[int64]bool)
-		}
-		byDir[dir][r.ID] = true
-	}
-	for dir, ids := range byDir {
-		select {
-		case <-d.stop:
-			return removed, nil
-		default:
-		}
-		ents, rerr := d.nsReadDir(rt, dir)
-		if rerr != nil {
-			continue
-		}
-		for _, e := range ents {
-			m := drainStageName.FindStringSubmatch(e.Name())
-			if m == nil {
-				continue
-			}
-			if m[1] != instance {
-				continue // another spool's stage (another Mac sharing the volume)
-			}
-			id, perr := strconv.ParseInt(m[2], 10, 64)
-			if perr != nil || !ids[id] {
-				continue
-			}
-			nanos, perr := strconv.ParseInt(m[3], 16, 64)
-			if perr != nil || !time.Unix(0, nanos).Before(cutoff) {
-				continue
-			}
-			p := filepath.Join(dir, e.Name())
-			fi, lerr := d.nsStat(rt, p, false)
-			if lerr != nil || !fi.Mode().IsRegular() {
-				continue
-			}
-			if d.nsUnlink(rt, p) == nil {
-				removed++
-			}
-		}
-	}
-	return removed, nil
 }
 
 // A DRAIN THAT ALREADY CHANGED THE SERVER COPY IS PAUSED, NOT FAILED (F2).

@@ -235,6 +235,8 @@ func (s *SpoolStore) settleUnread(id int64) error {
 			return err
 		}
 		s.blockHeld(r.NFSPath, r.ID)
+		s.namesToShow.add(r.NFSPath, r.ID)
+		s.signalReady()
 		s.unread.Delete(id)
 		return nil
 	}

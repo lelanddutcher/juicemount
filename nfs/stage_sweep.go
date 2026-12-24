@@ -1,0 +1,215 @@
+package nfs
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Stages that a stop left on the server.
+//
+// The sweep runs once in each process, as soon as the volume can be written, and
+// is tried again until it has looked into every folder. At a start the volume is
+// normally not there yet, so a single try at the start removed nothing.
+
+// stageSweep is the state of the sweep of one process.
+type stageSweep struct {
+	job     sideJob
+	started time.Time // a stage named after this moment is not swept
+	done    atomic.Bool
+	noted   sync.Map // folders that this process recorded (NoteStageDir)
+	own     sync.Map // names of the stages that this process made, until done
+}
+
+// noteStage records a stage before it is made: its folder for a later start, and
+// its name for the sweep of this process. The clock can go back after the start,
+// so the time in the name alone does not prove that a stage is older.
+func (d *Drainer) noteStage(rt drainRoute, stage string) {
+	if d == nil || d.spool == nil {
+		return // a test makes a stage without a spool
+	}
+	if !d.sweep.done.Load() {
+		d.sweep.own.Store(filepath.Base(stage), true)
+	}
+	dir := d.relativeStageDir(rt, filepath.Dir(stage))
+	if _, noted := d.sweep.noted.Load(dir); noted {
+		return
+	}
+	if err := d.spool.Meta().NoteStageDir(dir, d.sweep.started.UnixNano()); err != nil {
+		log.Printf("drainer: a stage in %q may stay on the server after a stop: %v", dir, err)
+		return
+	}
+	d.sweep.noted.Store(dir, true)
+}
+
+// relativeStageDir names a folder relative to the volume; "" is the volume.
+func (d *Drainer) relativeStageDir(rt drainRoute, dir string) string {
+	if !rt.active() {
+		if rel, err := filepath.Rel(d.fuseRoot, dir); err == nil {
+			dir = rel
+		}
+	}
+	return dirRelFromNFSPath(filepath.Join(dir, "x"))
+}
+
+func (d *Drainer) startStageSweep() {
+	if d.sweep.done.Load() {
+		return
+	}
+	d.runBeside(&d.sweep.job, func() bool {
+		removed, done, err := d.sweepDrainStages(d.sweep.started)
+		if removed > 0 {
+			log.Printf("drainer: removed %d orphan drain stage(s) left by a crash", removed)
+		}
+		if err != nil {
+			log.Printf("drainer: %v", err)
+		}
+		if done {
+			d.sweep.done.Store(true)
+			d.sweep.own.Clear()
+		}
+		return done
+	})
+}
+
+// SweepDrainStages removes stages left by a crash. It deletes a file only when
+// all of these hold:
+//   - its name matches drainStageName exactly;
+//   - its instance ID is THIS spool's persisted ID, so another Mac's stage stays;
+//   - its row ID is one that THIS spool database gave out. The row itself may be
+//     finished, canceled or moved to another folder;
+//   - the creation time in its name is before cutoff and this process did not
+//     make it, so no upload that runs can own it;
+//   - it is a regular file.
+//
+// It looks into the folders where uploads made stages (NoteStageDir) and into
+// those of the rows in this spool.
+func (d *Drainer) SweepDrainStages(cutoff time.Time) (removed int, err error) {
+	removed, _, err = d.sweepDrainStages(cutoff)
+	return removed, err
+}
+
+// sweepDrainStages also reports whether every folder was looked at.
+func (d *Drainer) sweepDrainStages(cutoff time.Time) (removed int, done bool, err error) {
+	if d == nil || d.spool == nil {
+		return 0, true, nil
+	}
+	rt := d.nsRoute()
+	if !rt.active() && d.fuseRoot == "" {
+		return 0, false, nil
+	}
+	if ok, _ := rt.canDrain(); !ok {
+		return 0, false, nil
+	}
+	instance, persisted := d.instanceID()
+	if !persisted {
+		return 0, false, fmt.Errorf("drain stage sweep: spool instance ID not persisted; sweep skipped")
+	}
+	meta := d.spool.Meta()
+	lastID, err := meta.LastRowID()
+	if err != nil {
+		return 0, false, fmt.Errorf("drain stage sweep: %w", err)
+	}
+	dirs, err := meta.StageDirs()
+	if err != nil {
+		return 0, false, fmt.Errorf("drain stage sweep: %w", err)
+	}
+	rows, err := meta.ListAll()
+	if err != nil {
+		return 0, false, fmt.Errorf("drain stage sweep: list rows: %w", err)
+	}
+	for _, r := range rows {
+		if r.NFSPath != "" {
+			dirs = append(dirs, dirRelFromNFSPath(r.NFSPath))
+		}
+	}
+	seen := make(map[string]bool, len(dirs))
+	done = true
+	for _, dir := range dirs {
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		select {
+		case <-d.stop:
+			return removed, false, nil
+		default:
+		}
+		if ok, _ := rt.canDrain(); !ok {
+			return removed, false, nil // the volume went away
+		}
+		n, dirErr := d.sweepStageDir(rt, dir, instance, lastID, cutoff)
+		removed += n
+		if dirErr == nil {
+			dirErr = meta.ForgetStageDir(dir, d.sweep.started.UnixNano())
+		}
+		if dirErr != nil {
+			done = false
+			err = errors.Join(err, fmt.Errorf("drain stage sweep of %q: %w", dir, dirErr))
+		}
+	}
+	return removed, done, err
+}
+
+func (d *Drainer) sweepStageDir(rt drainRoute, dir, instance string, lastID int64, cutoff time.Time) (removed int, err error) {
+	at := dir
+	if !rt.active() {
+		at = filepath.Join(d.fuseRoot, dir)
+	}
+	ents, err := d.nsReadDir(rt, at)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil // the folder is gone, and its stages with it
+	}
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range ents {
+		m := drainStageName.FindStringSubmatch(e.Name())
+		if m == nil || m[1] != instance {
+			continue
+		}
+		id, perr := strconv.ParseInt(m[2], 10, 64)
+		if perr != nil || id <= 0 || id > lastID {
+			continue
+		}
+		nanos, perr := strconv.ParseInt(m[3], 16, 64)
+		if perr != nil || !time.Unix(0, nanos).Before(cutoff) {
+			continue
+		}
+		if _, own := d.sweep.own.Load(e.Name()); own {
+			continue
+		}
+		p := filepath.Join(at, e.Name())
+		fi, serr := d.nsStat(rt, p, false)
+		if errors.Is(serr, fs.ErrNotExist) {
+			continue
+		}
+		if serr == nil && !fi.Mode().IsRegular() {
+			continue
+		}
+		if serr == nil {
+			serr = d.nsUnlink(rt, p)
+		}
+		switch {
+		case serr == nil:
+			removed++
+		case !errors.Is(serr, fs.ErrNotExist):
+			err = errors.Join(err, serr)
+		}
+	}
+	return removed, err
+}
+
+// moveStageDirs follows a folder that was renamed on the server.
+func (s *SpoolStore) moveStageDirs(oldDir, newDir string) {
+	if err := s.meta.MoveStageDirs(strings.Trim(oldDir, "/"), strings.Trim(newDir, "/")); err != nil {
+		log.Printf("spool: stages under %q, now %q, may stay on the server: %v", oldDir, newDir, err)
+	}
+}
