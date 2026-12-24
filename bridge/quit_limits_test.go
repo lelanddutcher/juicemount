@@ -9,6 +9,30 @@ import (
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
+// All steps of a stop share one limit: here the look at the parts of earlier uploads
+// uses most of it, and then an upload hangs.
+func TestTheStepsOfAStopShareOneLimit(t *testing.T) {
+	const limit, first = 2 * time.Second, 1500 * time.Millisecond
+	j := newHangingJuiceFS(t, false, limit)
+	swept := make(chan struct{})
+	globalMu.Lock()
+	globalSpoolSweepDone = swept
+	globalMu.Unlock()
+	t.Cleanup(func() {
+		globalMu.Lock()
+		globalSpoolSweepDone = nil
+		globalMu.Unlock()
+	})
+	start := time.Now()
+	time.AfterFunc(first, func() { close(swept) })
+	if !j.joined() || !slices.Equal(j.stops, []bool{true}) {
+		t.Fatalf("stops of JuiceFS %v", j.stops)
+	}
+	if took := time.Since(start); took < limit || took > limit+first-300*time.Millisecond {
+		t.Fatalf("together they have %v, and the stop took %v", limit, took)
+	}
+}
+
 // The limits of a Quit are its limits also when a server holds the uploads: in the
 // app they are joined inside the server's handler.
 func TestTheUploadsLimitCountsWithAServer(t *testing.T) {

@@ -15,11 +15,24 @@ import (
 )
 
 // The monitor that Start makes, with the app's default settings: "S3 endpoint
-// override" is empty. It must notice that only the store is away.
+// override" is empty. It must notice that only the store is away. An override
+// without "http://", which JuiceFS takes too, wins over the volume's own settings.
 func TestTheAppsMonitorNoticesThatTheStoreIsAway(t *testing.T) {
+	t.Run("no override", func(t *testing.T) { theAppsMonitorNoticesTheStore(t, false) })
+	t.Run("override without a scheme", func(t *testing.T) { theAppsMonitorNoticesTheStore(t, true) })
+}
+
+func theAppsMonitorNoticesTheStore(t *testing.T, override bool) {
 	store := httptest.NewServer(http.NotFoundHandler())
 	defer store.Close()
 	settings := fmt.Sprintf(`{"Storage":"minio","Bucket":"%s/zpool"}`, store.URL)
+	cfg := ServerConfig{}
+	if override {
+		elsewhere := httptest.NewServer(http.NotFoundHandler())
+		defer elsewhere.Close()
+		settings = fmt.Sprintf(`{"Storage":"minio","Bucket":"%s/zpool"}`, elsewhere.URL)
+		cfg.BucketOverride = strings.TrimPrefix(store.URL, "http://") + "/zpool"
+	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +61,7 @@ func TestTheAppsMonitorNoticesThatTheStoreIsAway(t *testing.T) {
 			}()
 		}
 	}()
-	cfg := ServerConfig{RedisURL: "redis://" + l.Addr().String() + "/1"}
+	cfg.RedisURL = "redis://" + l.Addr().String() + "/1"
 	opts, err := redis.ParseURL(cfg.RedisURL)
 	if err != nil {
 		t.Fatal(err)
