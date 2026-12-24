@@ -511,7 +511,7 @@ func onlyLooks(r *request) bool {
 		return false
 	}
 	switch NFSProcedure(r.Header.Proc) {
-	case NFSProcedureGetAttr, NFSProcedureLookup, NFSProcedureAccess, NFSProcedureRead, NFSProcedureCommit:
+	case NFSProcedureGetAttr, NFSProcedureLookup, NFSProcedureRead, NFSProcedureCommit:
 		return true
 	}
 	return false

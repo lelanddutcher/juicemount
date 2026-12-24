@@ -8,15 +8,21 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 const nfs3Jukebox = 10008
@@ -74,6 +80,14 @@ func (c *saveClient) commitOnce(fh []byte) (uint32, error) {
 		Offset uint64
 		Count  uint32
 	}{c.header(commit), fh, 0, 0})
+}
+
+func (c *saveClient) accessOnce(fh []byte) (uint32, error) {
+	return c.once(nfsc.NFSProc3Access, &struct {
+		rpc.Header
+		FH     []byte
+		Access uint32
+	}{c.header(nfsc.NFSProc3Access), fh, 1})
 }
 
 // slowWrites makes each write in place take d.
@@ -172,11 +186,20 @@ func TestAWriteOfAClosedConnectionDoesNotRun(t *testing.T) {
 		conn.Close()
 		x.waiting(0)
 		done()
+		x.nothingInTheLine()
+		other := x.p.srv.Handler().namespace.begin([]string{x.name})
+		gone, leave := context.WithCancel(context.Background())
+		time.AfterFunc(100*time.Millisecond, leave)
+		at := time.Now()
+		if _, err := (&juiceFS{handler: x.p.srv.Handler()}).WriteTurn(gone, x.name, nil); !errors.Is(err, errFUSETimeout) || time.Since(at) > 5*time.Second {
+			x.Errorf("the client left while its WRITE waited for another operation: %v after %v", err, time.Since(at))
+		}
+		other.finish(nil)
 		if got := x.onVolume(x.name); !bytes.Equal(got, body) {
 			x.Error("the WRITE changed the file after its client had left")
 		}
 		// The client leaves in the moment in which the WRITE gets the turn.
-		gone, leave := context.WithCancel(context.Background())
+		gone, leave = context.WithCancel(context.Background())
 		leave()
 		if _, err := (&juiceFS{handler: x.p.srv.Handler()}).WriteTurn(gone, x.name, nil); !errors.Is(err, errFUSETimeout) {
 			x.Errorf("the turn of a WRITE whose client has left: %v", err)
@@ -301,13 +324,13 @@ func TestTheLineOfAFile(t *testing.T) {
 	queued := make(chan struct{})
 	wait := func(who string, front bool) {
 		go func() {
-			done, err := g.acquireAs("a", gateWait{deadline: far, look: front, onQueued: func() { queued <- struct{}{} }})
+			turn, err := g.acquireAs("a", gateWait{deadline: far, look: front, onQueued: func() { queued <- struct{}{} }})
 			if err != nil {
 				order <- fmt.Sprint(who, " refused ", errors.Is(err, errFUSETimeout))
 				return
 			}
 			order <- who
-			done()
+			turn.done()
 		}()
 		<-queued
 	}
@@ -334,56 +357,73 @@ func TestTheLineOfAFile(t *testing.T) {
 	}
 }
 
-// Neither the WRITEs nor the looks take the places of the others.
-func TestTheLineOfAFileHasTwoLimits(t *testing.T) {
-	g := &continuationGate{limit: writeTurnWaiterCap}
-	soon := time.Now().Add(20 * time.Second)
-	first, err := g.acquire("a", soon, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+func newSpoolHandler(t *testing.T) *JuiceMountHandler {
+	t.Helper()
+	fs, _, _, _ := newSpoolWiredHandlerNoDrain(t)
+	return fs.handler
+}
+
+// 256 WRITEs may wait, and 24 looks on the whole volume, at one name or at many.
+func TestTheLineHasTwoLimits(t *testing.T) {
+	old := writeTurnPatience
+	writeTurnPatience = 20 * time.Second
+	t.Cleanup(func() { writeTurnPatience = old })
+	h := newSpoolHandler(t)
+	folder := h.namespace.begin([]string{"dir"})
 	var wg sync.WaitGroup
 	for _, kind := range []struct {
 		name string
-		look bool
 		most int
-	}{{"WRITEs", false, 256}, {"looks", true, 24}} {
-		queued, refused := make(chan struct{}, 300), atomic.Int32{}
-		for range kind.most + 5 {
+		wait func(i int, queued func()) error
+	}{
+		{"WRITEs of one file", writeTurnWaiterCap + 1, func(i int, queued func()) error { // one has the turn
+			done, err := (&juiceFS{handler: h}).WriteTurn(context.Background(), "dir/a", queued)
+			if err == nil {
+				done()
+			}
+			return err
+		}},
+		{"looks at many files", lookWaiterCap, func(i int, queued func()) error {
+			done, err := h.namespace.busy(fmt.Sprint("dir/", i), false).(*busyName).AwaitName(context.Background())
+			if err == nil {
+				done()
+			}
+			return err
+		}},
+	} {
+		refused := make(chan error, 300)
+		for i := range kind.most + 5 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				done, err := g.acquireAs("a", gateWait{deadline: soon, look: kind.look, onQueued: func() { queued <- struct{}{} }})
-				if err != nil {
-					refused.Add(1)
-					queued <- struct{}{}
-					return
+				if err := kind.wait(i, func() {}); err != nil {
+					refused <- err
 				}
-				done()
 			}()
 		}
-		for range kind.most + 5 {
-			<-queued
+		for range 5 {
+			select {
+			case <-refused:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s: more than %d wait", kind.name, kind.most)
+			}
 		}
-		if refused.Load() != 5 {
-			t.Errorf("%d of %d %s were refused, want 5", refused.Load(), kind.most+5, kind.name)
+		select {
+		case <-refused:
+			t.Errorf("%s: fewer than %d wait", kind.name, kind.most)
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	other, err := g.acquire("b", soon, nil)
-	if err != nil {
-		t.Errorf("a WRITE to another file: %v", err)
-	} else {
-		other()
-	}
-	first()
+	folder.finish(nil)
 	wg.Wait()
+	g := &h.writeTurns
 	if g.waiters != 0 || g.looks != 0 || g.inFlight != 0 || len(g.lanes) != 0 {
 		t.Errorf("left: %d waiters, %d looks, %d in flight, %d lines", g.waiters, g.looks, g.inFlight, len(g.lanes))
 	}
 }
 
 // While a WRITE inside a file runs, GETATTR and LOOKUP show the file as it was.
-// While one makes it longer they wait, and so does every READ.
+// While one makes it longer they wait, and so does every READ. ACCESS never waits.
 func TestALookDoesNotWaitForAWriteInsideTheFile(t *testing.T) {
 	for _, longer := range []bool{false, true} {
 		runOldHandleCases(t, map[string]func(x *oldHandleCase){fmt.Sprint("longer=", longer): func(x *oldHandleCase) {
@@ -414,7 +454,8 @@ func TestALookDoesNotWaitForAWriteInsideTheFile(t *testing.T) {
 					}
 					return 0, err
 				},
-				"READ": func(c *saveClient) (uint32, error) { return c.readOnce(fh, 0, 10) },
+				"READ":   func(c *saveClient) (uint32, error) { return c.readOnce(fh, 0, 10) },
+				"ACCESS": func(c *saveClient) (uint32, error) { return c.accessOnce(fh) },
 			} {
 				c := x.p.dial()
 				go func() {
@@ -435,11 +476,11 @@ func TestALookDoesNotWaitForAWriteInsideTheFile(t *testing.T) {
 				}
 			}
 			close(free)
-			for range 3 - len(now) {
+			for range 4 - len(now) {
 				<-answers
 			}
 			slices.Sort(now)
-			if longer && len(now) != 0 || !longer && !slices.Equal(now, []string{"GETATTR", "LOOKUP"}) {
+			if at := []string{"ACCESS", "GETATTR", "LOOKUP"}; !longer && !slices.Equal(now, at) || longer && !slices.Equal(now, at[:1]) {
 				x.Errorf("answered while the WRITE ran: %v", now)
 			}
 			if err := <-wrote; err != nil {
@@ -496,4 +537,282 @@ func TestAWriteWithTheTurnWaitsForItsOpen(t *testing.T) {
 			x.Errorf("a WRITE with a slow open: status %d, %v", status, err)
 		}
 	}})
+}
+
+// One WRITE of a save fails while the server is away for a moment. The Mac throws
+// the bytes of a WRITE away when it gets an error, so those behind it wait until
+// the name is settled. Only the WRITE that failed gets one, and none when the
+// outage is known to be short.
+func TestWritesBehindAFailedOneAreWritten(t *testing.T) {
+	for _, short := range []bool{false, true} {
+		runOldHandleCases(t, map[string]func(x *oldHandleCase){fmt.Sprint("short=", short): func(x *oldHandleCase) {
+			const n, size, away = 20, 4 << 10, 2 * time.Second
+			want := bytes.Clone(x.uploadedFile())
+			fh, h := x.c.handleOf(x.T, x.name), x.p.srv.Handler()
+			if short {
+				h.blipHook = func() bool { return true }
+			}
+			var failed atomic.Bool
+			h.testSyncOnlineMutation = func(f *os.File) error {
+				if !failed.CompareAndSwap(false, true) {
+					return f.Sync()
+				}
+				x.waiting(n - 1)
+				pin.SetFUSEIdentityPath(filepath.Join(x.p.volume("/"), "mount-check"))
+				time.AfterFunc(away, pin.ResetFUSEIdentityForTest)
+				return syscall.EIO
+			}
+			defer pin.ResetFUSEIdentityForTest()
+			var lost atomic.Int32
+			var wg sync.WaitGroup
+			for i := range n {
+				c, block := x.p.dial(), bytes.Repeat([]byte{byte('a' + i)}, size)
+				copy(want[i*size:], block)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					status, err := c.writeOnce(fh, int64(i)*size, block)
+					if status == nfs3Jukebox {
+						time.Sleep(4 * time.Second)
+						status, err = c.writeOnce(fh, int64(i)*size, block)
+					}
+					if status != 0 || err != nil {
+						lost.Add(1)
+						x.Logf("WRITE %d: status %d, %v", i, status, err)
+					}
+				}()
+			}
+			wg.Wait()
+			if got := lost.Load(); got > 1 || short && got != 0 {
+				x.Errorf("%d of %d WRITEs gave the program an error", got, n)
+			}
+			if got := x.onVolume(x.name); !bytes.Equal(got[:n*size], want[:n*size]) {
+				x.Error("the file does not have the bytes that were written")
+			}
+			x.nothingInTheLine()
+		}})
+	}
+}
+
+// failedFolder leaves the folder of the file as a rename does that failed after it
+// changed something, age ago, while the server does not answer.
+func (x *oldHandleCase) failedFolder(age time.Duration) (end func()) {
+	x.Helper()
+	c := &x.p.srv.Handler().namespace
+	op := c.begin([]string{path.Dir(x.name)})
+	if op == nil {
+		x.Fatal("the folder is not free")
+	}
+	var back atomic.Bool
+	op.poison = true
+	op.settle = func() error {
+		if back.Load() {
+			return nil
+		}
+		return errors.New("the server does not answer")
+	}
+	op.finish(errors.New("the answer of the server was lost"))
+	c.mu.Lock()
+	op.failedAt = time.Now().Add(-age)
+	c.mu.Unlock()
+	return func() {
+		back.Store(true)
+		for end := time.Now().Add(20 * time.Second); c.has(op) && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func (c *namespaceCoordinator) has(op *namespaceOperation) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.active[op] != nil
+}
+
+// While the server is away, nobody waits long for a name that is not settled. The
+// answer is "try later", and after settleGrace an I/O error.
+func TestNobodyWaitsLongForAFailedName(t *testing.T) {
+	const io = 5
+	type answer struct {
+		status uint32
+		after  time.Duration
+	}
+	for _, tc := range []struct {
+		name  string
+		age   time.Duration
+		write bool
+		want  uint32
+	}{
+		{"a look, right after it", 0, false, nfs3Jukebox},
+		{"a look, after the grace", settleGrace, false, io},
+		{"a WRITE, 1 s before the end of the grace", settleGrace - time.Second, true, io},
+		{"a WRITE, after the grace", settleGrace, true, io},
+	} {
+		runOldHandleCases(t, map[string]func(x *oldHandleCase){tc.name: func(x *oldHandleCase) {
+			x.uploadedFile()
+			fh := x.c.handleOf(x.T, x.name)
+			end := x.failedFolder(tc.age)
+			defer end()
+			if !tc.write && tc.age == 0 {
+				turn, err := x.p.srv.Handler().writeTurns.acquire(x.name[1:], time.Now().Add(time.Second), nil)
+				if err != nil {
+					x.Fatal(err)
+				}
+				defer x.nothingInTheLine()
+				defer turn() // of a WRITE that waits until the name is settled
+			} else {
+				defer x.nothingInTheLine()
+			}
+			answers := make(chan answer, 6)
+			for range cap(answers) {
+				c, at := x.p.dial(), time.Now()
+				go func() {
+					call := func() (uint32, error) { return c.getAttrOnce(fh) }
+					if tc.write {
+						call = func() (uint32, error) { return c.writeOnce(fh, 0, oneLine) }
+					}
+					status, err := call()
+					if err != nil {
+						x.Error(err)
+					}
+					answers <- answer{status, time.Since(at)}
+				}()
+			}
+			for range cap(answers) {
+				if got := <-answers; got.status != tc.want || got.after > 4*time.Second {
+					x.Errorf("status %d after %v, want %d", got.status, got.after, tc.want)
+				}
+			}
+		}})
+	}
+}
+
+// A look that waits for an operation hears at once when that one fails.
+func TestALookHearsOfAFailure(t *testing.T) {
+	h := newSpoolHandler(t)
+	op := h.namespace.begin([]string{"a"})
+	op.poison, op.settle = true, func() error { return errors.New("the server does not answer") }
+	time.AfterFunc(100*time.Millisecond, func() { op.finish(nil) })
+	at := time.Now()
+	done, err := h.namespace.busy("a", false).(*busyName).AwaitName(context.Background())
+	if err != nil || time.Since(at) > 5*time.Second {
+		t.Fatalf("%v after %v", err, time.Since(at))
+	}
+	done()
+	if err := h.namespace.servingError("a"); !errors.Is(err, errFUSETimeout) || errors.As(err, new(*busyName)) {
+		t.Errorf("the second try: %v, want try later and no other wait", err)
+	}
+}
+
+// The drainer looks again and again at a write that failed. The grace is of the
+// first failure, or it would never end.
+func TestTheGraceBeginsWithTheFirstFailure(t *testing.T) {
+	c := &namespaceCoordinator{}
+	op := c.begin([]string{"a"})
+	op.setSettles()
+	op.poison = true
+	op.finish(nil)
+	if held, _ := c.held("a", false); !held {
+		t.Error("a WRITE does not wait for the drainer")
+	}
+	op.failedAt = time.Now().Add(100*time.Millisecond - settleGrace)
+	at := time.Now()
+	if err := c.awaitFree("a", gateWait{patience: 20 * time.Second}, at); err != nil || time.Since(at) > 5*time.Second {
+		t.Errorf("a WRITE that waits when the grace ends: %v after %v", err, time.Since(at))
+	}
+	if op = c.reclaim("a"); op == nil {
+		t.Fatal("the drainer does not get the write")
+	}
+	op.poison = true
+	op.finish(nil)
+	if held, _ := c.held("a", false); held {
+		t.Error("a WRITE waits again after the grace")
+	}
+}
+
+// The answer during a WRITE keeps the size mark, as every other answer does.
+func TestALookDuringAWriteKeepsTheSizeMark(t *testing.T) {
+	fs, _, _, _ := newSpoolWiredHandlerNoDrain(t)
+	h := fs.handler
+	if err := h.store.Insert(metadata.MakeEntry("a", false, 10, time.Now(), 4711)); err != nil {
+		t.Fatal(err)
+	}
+	h.setInPlaceSize("a", 20, 4711) // a late event made the row smaller
+	op := h.namespace.begin([]string{"a"})
+	defer op.finish(nil)
+	for _, during := range []bool{false, true} {
+		if during {
+			op.blockReadsOf(true)
+		}
+		if info, err := fs.Lstat("a"); err != nil || info.Size() != 20 {
+			t.Errorf("during the write %v: %v, %v, want 20 bytes", during, info, err)
+		}
+	}
+}
+
+// When the operation that holds a name hangs, those in the line end their wait
+// together, and not one after another.
+func TestTheLineGivesUpTogether(t *testing.T) {
+	const patience, n = time.Second, 5
+	old := writeTurnPatience
+	writeTurnPatience = patience
+	t.Cleanup(func() { writeTurnPatience = old })
+	h := newSpoolHandler(t)
+	file := uint64(7)
+	h.refusedWrites.again(file)
+	hangs := h.namespace.begin([]string{"dir"})
+	defer hangs.finish(nil)
+	at, ended := time.Now(), make(chan error, n)
+	for range n {
+		go func() {
+			_, err := (&juiceFS{handler: h, file: file}).WriteTurn(context.Background(), "dir/a", nil)
+			ended <- err
+		}()
+	}
+	for range n {
+		if err := <-ended; !errors.Is(err, errFUSETimeout) {
+			t.Error(err)
+		}
+	}
+	if took := time.Since(at); took > 2*patience {
+		t.Errorf("%d WRITEs waited %v, one waits %v", n, took, patience)
+	}
+	if f := h.refusedWrites.files[file]; !f.wait {
+		t.Error("the wait counts as a refusal of the file")
+	}
+}
+
+// A stop of the service does not wait for the line, and ends after it.
+func TestAStopEndsTheLine(t *testing.T) {
+	h := newSpoolHandler(t)
+	turn, err := h.writeTurns.acquire("a", time.Now().Add(time.Minute), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, ended := make(chan struct{}), make(chan error, 1)
+	go func() {
+		_, err := (&juiceFS{handler: h}).WriteTurn(context.Background(), "a", func() { close(queued) })
+		ended <- err
+	}()
+	<-queued
+	hangs := h.namespace.begin([]string{"b"})
+	if h.stopHandlerWithDeadline(300 * time.Millisecond) {
+		t.Error("the handler stopped while an operation ran")
+	}
+	select {
+	case err := <-ended:
+		if !errors.Is(err, errFUSETimeout) {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("a WRITE waits after the stop")
+	}
+	hangs.finish(nil)
+	if h.stopHandlerWithDeadline(300 * time.Millisecond) {
+		t.Error("the handler stopped while a WRITE had the turn")
+	}
+	turn()
+	if !h.stopHandlerWithDeadline(5 * time.Second) {
+		t.Error("the handler does not stop")
+	}
 }
