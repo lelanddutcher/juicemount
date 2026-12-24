@@ -299,6 +299,9 @@
   as before: after a crash the app then mounts the volume again.
 - A new folder no longer fails with "file exists" when the service answered
   "try again later" to the first request and macOS sent it again.
+- A program that keeps a backup of its file (Blender does) no longer gets a
+  "conflict" copy of the backup when it saves again before its last save was
+  uploaded. The waiting save replaces exactly the older backup on the server.
 
 ### Server
 

@@ -2454,7 +2454,8 @@ func (s *SpoolStore) MigrateForRename(oldPath, newPath string) (int, bool, error
 			// Never refresh an old same-project row past a foreign tenure.
 			return base, oldEpoch
 		}
-		if exact && old.Kind == metadata.SpoolBaseAbsent && base.Kind == metadata.SpoolBaseReplace {
+		if exact && base.Kind == metadata.SpoolBaseReplace &&
+			(old.Kind == metadata.SpoolBaseAbsent || old.Kind == metadata.SpoolBaseAtomicConflict) {
 			// This is the first observation of the destination the temp save
 			// replaces. Bind its epoch together with its newly captured base.
 			return base, destEpoch
@@ -2539,6 +2540,8 @@ func (s *SpoolStore) MigrateForRename(oldPath, newPath string) (int, bool, error
 //   - claimed: this row already wrote that inode; the inode is what matters.
 //   - weak, unknown and replace: unchanged (a rename keeps length and mtime;
 //     a replace row renamed again moves the file it replaces with it).
+//   - atomic-conflict: unchanged, but over a file with an exact present base
+//     it becomes "replace" of that file (see the case below).
 //   - absent: the source exists only in the spool, so the FUSE rename finds
 //     no source and the handler's rename branch decides what happens to the
 //     destination. For the renamed file itself (Premiere's temp-then-rename
@@ -2564,6 +2567,18 @@ func renamedSpoolBase(exact bool, old, dest metadata.SpoolBase) metadata.SpoolBa
 	case metadata.SpoolBaseUnknown, metadata.SpoolBaseWeak:
 		if exact {
 			return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}
+		}
+	case metadata.SpoolBaseAtomicConflict:
+		// The save waits still, and takes one more name: an editor that keeps a
+		// backup moves its last version to the backup's name while that version
+		// has not been uploaded (after a crash of the service it waits longer).
+		// The file it could not prove was at its FIRST name. If the server has
+		// one there, the rename that follows moves it to this name, and then the
+		// file here is not the one of dest: the upload sees that and makes a
+		// conflict copy, as before. If the server has none, the file here stays
+		// the one of dest, and the save replaces exactly that one.
+		if exact && dest.Kind == metadata.SpoolBasePresent {
+			return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: dest.Ino, MtimeNs: dest.MtimeNs, CtimeNs: dest.CtimeNs, Len: dest.Len}
 		}
 	}
 	return old
