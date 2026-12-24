@@ -579,6 +579,48 @@ func TestSaveThatMovesTheOldVersionAway(t *testing.T) {
 			})
 		}
 	}
+	// The list has the teammate's version for a while. The program still has what it
+	// read or saved before.
+	for _, first := range []string{"read", "saved", "saved by a rename after its upload"} {
+		for _, then := range []string{"nobody read it", "somebody read its head"} {
+			t.Run("listed already, "+first+", "+then, func(t *testing.T) {
+				e := startTwoEditors(t, size)
+				switch first {
+				case "read":
+					e.read(e.name)
+				case "saved":
+					e.save(more)
+					e.drain()
+				default:
+					simulateNFSCreateThenWrite(t, e.jfs, e.name+".new", more, 1<<20)
+					e.drain()
+					if err := e.jfs.Rename(e.name+".new", e.name); err != nil {
+						t.Fatal(err)
+					}
+				}
+				swapFile(t, e.dest, theirs)
+				listAsFeed(t, e.jfs, e.dest, e.name)
+				e.jfs.handler.onContentInvalidated(e.name, false)
+				want := map[string][]byte{"edit.prproj": mine, copied: theirs}
+				if then != "nobody read it" {
+					f, err := e.jfs.Open(e.name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := f.ReadAt(make([]byte, 10), 0); err != nil {
+						t.Fatal(err)
+					}
+					f.Close()
+					delete(want, copied)
+				}
+				swap(e, mine, func() {})
+				e.drain()
+				if got := folder(e); len(got) != len(want) || !bytes.Equal(got["edit.prproj"], mine) || !bytes.Equal(got[copied], want[copied]) {
+					t.Errorf("%d files, want %d; the teammate's version is there: %v", len(got), len(want), bytes.Equal(got[copied], theirs))
+				}
+			})
+		}
+	}
 	t.Run("the user moves a file and deletes it", func(t *testing.T) {
 		e := startTwoEditors(t, size)
 		e.k.change(e.dest, func(dest string) { swapFile(t, dest, theirs) })

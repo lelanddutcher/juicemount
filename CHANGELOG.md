@@ -21,7 +21,8 @@
   it with "read-only file system", also after a restart.
 - Some apps save by moving the old file away, putting the new one in its place and
   deleting the old one. When a teammate had saved a moment before, that deleted
-  the teammate's version. Now it stays as "NAME (conflict teammate DATE)".
+  the teammate's version. Now it stays as "NAME (conflict teammate DATE)", also
+  when nobody on this Mac has opened it yet.
 - A save that became a conflict copy is no longer in the list of failed uploads.
   `/spool` lists these files as `file_conflicts`. Conflicts from earlier versions
   leave the failed list at the next start, and their names show the server's file.

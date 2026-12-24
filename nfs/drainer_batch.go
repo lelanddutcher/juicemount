@@ -485,6 +485,7 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 		d.retryCompletionLater(p.row.ID, err)
 		return
 	}
+	d.noteSaveSent(p)
 	d.noteConflictCopySent(p)
 	d.metrics.DrainsSucceeded.Add(1)
 	d.metrics.BytesDrained.Add(p.n)
