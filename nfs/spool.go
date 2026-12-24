@@ -135,6 +135,8 @@ type SpoolStore struct {
 	blockedReads sync.Map // spool files whose read has not returned
 	// Folders created by MKDIR and not yet on the volume (spooled_mkdir.go).
 	dirs          pendingDirSet
+	takenBack     sync.Map           // int64 -> struct{}: see isTakenBack (take_back.go)
+	coming        comingWrites       // see writeComes (take_back.go)
 	sent          sentFiles          // what begun uploads left on the server (sent_files.go)
 	conflicts     fileConflicts      // whose other version nobody here has read (file_conflicts.go)
 	moves         waitingMoves       // names that the server still has to change (waiting_moves.go)
@@ -658,19 +660,11 @@ func (s *SpoolStore) Index() *SpoolIndex { return s.index }
 // the index already has an entry for this path, that entry is returned
 // directly (same-path-reopen). This matches the FDPool same-path-dedupe
 // semantics so a single Finder copy's multi-RPC write lifecycle reuses
-// one spool file. A finalized but still-unclaimed, non-streaming entry is
-// atomically reopened in place; a row the drainer already claimed is never
-// reopened and keeps the bounded wait/defer path below.
+// one spool file. A closed save goes on, also when its upload has begun
+// (take_back.go): the caller owns the name.
 func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
-	// reopenPoll/reopenMaxWait bound the rare wait for the case where a
-	// PREVIOUS entry for this exact path was finalized but the drainer
-	// hasn't evicted it yet. Reusing a finalized entry would error
-	// (write-to-closed); creating a SECOND live entry would race two drains
-	// to the same FUSE dest (Finding 4). So we wait for the drain to evict
-	// it, then create fresh. The common path — no entry, or an active
-	// `writing` entry to reuse — never waits.
-	const reopenPoll = 10 * time.Millisecond
-	const reopenMaxWait = 30 * time.Second
+	// waited counts the rare wait for a closed save that cannot go on at this moment
+	// (waitForEnd). A second save beside it would race two uploads to one name.
 	var waited time.Duration
 	// sawClosed records that we encountered a FINALIZED (closed) entry for this
 	// path — i.e. this is a reopen of a file that is draining, not a brand-new
@@ -749,70 +743,62 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				return existing, nil
 			}
 
-			// Finder and copyfile can revisit a small file tens of seconds after a
-			// COMMIT (notably a directory's `._` sidecar). The five-second small-
-			// file idle finalizer used to put that continuation behind the entire
-			// ready queue: OpenWrite waited 30s for drain eviction and returned
-			// JUKEBOX repeatedly. If the row is still READY, it has not been
-			// claimed and its unpunched spool file is still the authoritative whole
-			// image. Reopen that SAME file and row in place. ReopenReady is the CAS
-			// against a concurrent drainer; if the drainer won, it returns false and
-			// we retain the corruption-safe wait/defer behavior.
-			//
-			// Keep streamed entries out even before the durable CAS. A streaming
-			// row can have bytes only in streamDest after punching, so an ordinary
-			// reopen of its sparse spool image is never safe. The metadata CAS also
-			// requires punched_end=0 so this in-memory check is not the safety gate.
-			canReopenReady := existing.punchedEnd == 0 && existing.streamDest == "" && existing.writtenEnd < spoolStreamMinSize
-			if canReopenReady {
-				var f *os.File
-				var openErr error
-				if continuation.Legacy {
-					f, openErr = os.OpenFile(existing.spoolFile, os.O_RDWR, 0)
-				} else {
-					f, openErr = s.qualifyBoundContinuation(continuation, nil)
+			// The save seemed to have ended, and a WRITE comes for it. It goes on, also
+			// when its upload runs already (take_back.go). A save with a binding is taken
+			// back only before its upload.
+			if continuation.Legacy {
+				goesOn, err := s.goesOnLocked(existing)
+				busyID := existing.id
+				existing.mu.Unlock()
+				shard.Unlock()
+				if err != nil {
+					return nil, err
 				}
-				if openErr != nil && !continuation.Legacy {
+				if goesOn {
+					// Before the WRITE is answered: with the old row a power cut would
+					// leave a finished save whose local copy is another one.
+					if owner := s.meta.Owner(); owner != nil {
+						if err := testFlushLog(owner); err != nil {
+							jmlog.Warn("the database's log could not be flushed; a power cut now can set aside a save that goes on", "path", nfsPath, "error", err.Error())
+						}
+					}
+					return existing, nil
+				}
+				sawClosed = true
+				if !s.waitForEnd(nfsPath, busyID, &waited) {
+					return nil, ErrSpoolBusy
+				}
+				continue
+			}
+			if existing.punchedEnd == 0 && existing.streamDest == "" {
+				f, openErr := s.qualifyBoundContinuation(continuation, nil)
+				if openErr != nil {
 					existing.mu.Unlock()
 					shard.Unlock()
 					return nil, openErr
 				}
-				if openErr == nil {
-					var reopened bool
-					var reopenErr error
-					if continuation.Legacy {
-						reopened, reopenErr = s.meta.ReopenReady(existing.id)
-					} else {
-						transition := s.boundReadyTransition
-						if transition == nil {
-							transition = s.meta.ReopenBoundReady
-						}
-						reopened, reopenErr = transition(continuation, func() { existing.resumeReadyLocked(f) })
-					}
-					if reopenErr != nil {
-						var pending *metadata.PendingSpoolContinuation
-						if !continuation.Legacy && errors.As(reopenErr, &pending) {
-							s.retainPendingBoundContinuation(existing.id, nfsPath, continuation.File, f)
-						} else {
-							_ = f.Close()
-						}
-						existing.mu.Unlock()
-						shard.Unlock()
-						return nil, reopenErr
-					}
-					if reopened {
-						if continuation.Legacy {
-							existing.resumeReadyLocked(f)
-						}
-						id := existing.id
-						existing.mu.Unlock()
-						shard.Unlock()
-						jmlog.Info("spool: reopened finalized ready entry for continuation write",
-							"path", nfsPath, "entry_id", id)
-						return existing, nil
-					}
-					_ = f.Close()
+				transition := s.boundReadyTransition
+				if transition == nil {
+					transition = s.meta.ReopenBoundReady
 				}
+				reopened, reopenErr := transition(continuation, func() { existing.resumeReadyLocked(f) })
+				if reopenErr != nil {
+					var pending *metadata.PendingSpoolContinuation
+					if errors.As(reopenErr, &pending) {
+						s.retainPendingBoundContinuation(existing.id, nfsPath, continuation.File, f)
+					} else {
+						_ = f.Close()
+					}
+					existing.mu.Unlock()
+					shard.Unlock()
+					return nil, reopenErr
+				}
+				if reopened {
+					existing.mu.Unlock()
+					shard.Unlock()
+					return existing, nil
+				}
+				_ = f.Close()
 			}
 			// Finalized-but-not-yet-drained entry holds this path. Don't
 			// reuse after the drainer has claimed it (writes would race the
@@ -822,21 +808,9 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			busyID := existing.id
 			existing.mu.Unlock()
 			shard.Unlock()
-			if waited == 0 {
-				// First park for this OpenWrite: a WRITE (classically a
-				// faststart moov seek-back at end-of-export) arrived for a path
-				// whose prior entry finalized mid-copy and is still draining.
-				jmlog.Info("spool: OpenWrite waiting for finalized-not-drained entry to evict",
-					"path", nfsPath, "entry_id", busyID)
-			}
-			if waited >= reopenMaxWait {
-				jmlog.Warn("spool: OpenWrite gave up waiting for drain-evict — returning ErrSpoolBusy (client retries via JUKEBOX)",
-					"path", nfsPath, "entry_id", busyID,
-					"waited_ms", waited.Milliseconds(), "reopen_max_ms", reopenMaxWait.Milliseconds())
+			if !s.waitForEnd(nfsPath, busyID, &waited) {
 				return nil, ErrSpoolBusy
 			}
-			time.Sleep(reopenPoll)
-			waited += reopenPoll
 			continue
 		}
 
@@ -883,6 +857,20 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		shard.Unlock()
 		return entry, err
 	}
+}
+
+// waitForEnd waits a moment for a closed save that cannot go on now: its row changes its
+// state, or the last step of its upload is on record. false: long enough. The caller owns
+// the name, and that step may need it, so this is no wait for an upload.
+func (s *SpoolStore) waitForEnd(nfsPath string, id int64, waited *time.Duration) bool {
+	const poll, limit = 10 * time.Millisecond, 2 * time.Second
+	if *waited >= limit {
+		jmlog.Warn("spool: a write came for a save that ends at this moment; the client sends it again", "path", nfsPath, "entry_id", id)
+		return false
+	}
+	time.Sleep(poll)
+	*waited += poll
+	return true
 }
 
 // spoolFilePrefix begins the name of a local copy: it comes from the name that
@@ -3327,9 +3315,12 @@ type SpoolEntry struct {
 	// explicit durability request. It lets the sweeper finalize the entry on the
 	// SHORT idle even when large (#105), so a Premiere save/export finalizes ~a
 	// few seconds after its close-COMMIT instead of waiting the full window.
-	// Safe because a continuation write during the resulting drain defers to the
-	// in-place fdPool path (OpenWrite sawClosed) rather than corrupting.
+	// Each WRITE takes it back: a client also sends a COMMIT in the middle of a copy.
 	committed bool
+	// ending is the end that runs: closed, and the row does not say so yet. wrongEnds
+	// counts the ends that a later WRITE proved wrong (take_back.go).
+	ending    *endRun
+	wrongEnds int
 
 	// refcount is the number of live write handles for this entry (one per
 	// in-flight spoolWriteFile). Guarded by mu. OpenWrite increments on
@@ -4029,6 +4020,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 		e.mu.Unlock()
 		return 0, err
 	}
+	e.committed = false // that COMMIT was not the end
 	e.rec.resent, e.rec.reserved = true, e.rec.grown
 	e.noteReopenedBusy()
 	n, err = e.file.WriteAt(p, off)
@@ -4239,16 +4231,11 @@ func (e *SpoolEntry) Finalize() error {
 // it mutually exclusive with OpenWrite's reuse path (which also takes e.mu
 // before incrementing refcount), so the sweeper can never finalize an entry
 // a concurrent reopen is about to write to.
-// smallSpoolFinalizeBytes / smallSpoolFinalizeIdle (#105): a SMALL file is
-// written in a single burst with no multi-second mid-write gaps, so it can
-// finalize on a much shorter idle WITHOUT the mid-write-finalize→reopen
-// corruption risk. That corruption needs a write gap LONGER than the window
-// DURING active writing (the sweeper finalizes+drains the partial, then a later
-// write reopens a fresh entry whose drain os.Create-truncates the dest → a
-// zero-prefixed file). A file that writes in well under a second can't produce
-// such a gap. This cuts a Premiere project-save's spool→drain latency from ~30s
-// to ~5s. Large files (video exports/copies) keep the full window as the
-// guardrail — a slow encode or slow source CAN stall > the window mid-write.
+// smallSpoolFinalizeBytes / smallSpoolFinalizeIdle (#105): a SMALL file is written in
+// one burst, so it ends after a much shorter idle time. This cuts a Premiere
+// project-save's spool→drain latency from ~30s to ~5s. Large files (video exports and
+// copies) without a COMMIT keep the full window: a slow encode or a slow source can stall
+// in the middle, and each wrong guess sends bytes for nothing (take_back.go).
 const smallSpoolFinalizeBytes = 16 * 1024 * 1024 // 16 MiB
 const smallSpoolFinalizeIdle = 5 * time.Second
 
@@ -4306,14 +4293,13 @@ func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	// #105 fast finalize: a COMMITted entry (the client explicitly asked for
 	// durability — a Premiere save/export close) OR a SMALL file (written in one
 	// burst) finalizes on the SHORT idle. This cuts a large export's close from
-	// the full window to ~the short idle after its close-COMMIT. Safe now that a
-	// continuation write during the resulting drain defers to the in-place
-	// fdPool path (OpenWrite sawClosed) instead of corrupting; large UNcommitted
-	// files keep the full window as the fallback.
+	// the full window to ~the short idle after its close-COMMIT. It is a guess: a
+	// WRITE that comes later stops the upload, and the save goes on
+	// (take_back.go). Large UNcommitted files keep the full window.
 	effIdle := idle
 	small := e.writtenEnd > 0 && e.writtenEnd <= smallSpoolFinalizeBytes
-	if (e.committed || small) && smallSpoolFinalizeIdle < effIdle {
-		effIdle = smallSpoolFinalizeIdle
+	if e.committed || small {
+		effIdle = quietTime(smallSpoolFinalizeIdle, idle, e.wrongEnds)
 	}
 	return time.Since(e.lastWrite.Load()) >= effIdle && !e.waitsForClientLocked(effIdle)
 }
@@ -4439,6 +4425,8 @@ func (e *SpoolEntry) finalizeLocked() error {
 	finalSha := e.sha256 // nil if streaming hash was invalidated (out-of-order)
 	finalSpoolFile := e.spoolFile
 	finalID := e.id // capture under mu: rename migration can re-bind id
+	run := &endRun{}
+	e.ending = run
 	e.mu.Unlock()
 
 	// #104 surfacing, off the entry lock: one counter bump, ONE Warn (finalize
@@ -4473,10 +4461,21 @@ func (e *SpoolEntry) finalizeLocked() error {
 	// extra full read, only for the rare out-of-order case; sequential
 	// cp/Finder writes keep the streaming hash and never reach here.
 	if finalSha == nil && finalSpoolFile != "" {
-		if sha, _, herr := hashSpoolFile(finalSpoolFile); herr == nil {
+		if sha, _, herr := hashSpoolFileUnless(finalSpoolFile, run.off.Load); herr == nil {
 			finalSha = sha
 		}
+		if testEndHashed != nil {
+			testEndHashed(e)
+		}
 	}
+	e.mu.Lock()
+	if e.ending != run {
+		e.mu.Unlock() // a WRITE came meanwhile, and the save is open again
+		return firstErr
+	}
+	e.ending = nil
+	finalID = e.id
+	e.mu.Unlock()
 
 	if err := e.store.meta.MarkReady(finalID, finalSize, finalSha); err != nil && firstErr == nil {
 		firstErr = err
@@ -4484,6 +4483,8 @@ func (e *SpoolEntry) finalizeLocked() error {
 	e.store.signalReady()
 	return firstErr
 }
+
+var testEndHashed func(*SpoolEntry) // tests only: the checksum is made, the row does not say so yet
 
 // CloseAndDelete is used by tests + the boot-scrubber failure path:
 // abandons the entry, removes the spool file, marks the SQL row failed.

@@ -17,8 +17,10 @@ import (
 // file of 60 MB took more than ten minutes on a Mac, on every link.
 // Now they wait in the order in which they came.
 //
-// A save that waits in the local copy needs no turn: its WRITEs do not wait for
-// the server, and continuation_open.go orders their opens.
+// A save that is open in the local copy needs no turn: its WRITEs do not wait for
+// the server, and continuation_open.go orders their opens. A closed one does: the
+// first WRITE stops its upload (take_back.go), and can wait for the step in which
+// the upload gives the file its name.
 
 // writeTurnPatience: a WRITE waits as long as the line moves. When one WRITE has
 // had the turn for this long, those behind it are refused and the client sends
@@ -50,10 +52,16 @@ const turnOpenWait = 10 * time.Second
 // WriteTurn implements internal/nfs.WriteOrderer.
 func (jfs *juiceFS) WriteTurn(ctx context.Context, filename string, waits func()) (done func(), err error) {
 	name := cleanNamespaceName(filename)
+	open, gone := func() bool { return false }, func() {}
 	if spool := jfs.handler.spool.Load(); spool != nil {
-		if _, saved := spool.LookupActive(name); saved {
+		open = func() bool {
+			save, saved := spool.LookupActive(name)
+			return saved && !save.IsClosed()
+		}
+		if open() {
 			return func() {}, nil
 		}
+		gone = spool.coming.add(name)
 	}
 	wait := gateWait{patience: writeTurnPatience, gone: ctx.Done(), onQueued: waits}
 	turn, err := jfs.handler.writeTurns.acquireAs(name, wait)
@@ -69,7 +77,16 @@ func (jfs *juiceFS) WriteTurn(ctx context.Context, filename string, waits func()
 	}
 	jfs.noteWait(err)
 	jfs.hasTurn = err == nil
-	return turn.done, err
+	if err != nil {
+		gone()
+		return nil, err
+	}
+	if open() {
+		gone()
+		turn.done() // the WRITE before this one opened the save again (take_back.go)
+		return func() {}, nil
+	}
+	return func() { gone(); turn.done() }, nil
 }
 
 // awaitFree waits until no operation holds name, from since on for as long as the

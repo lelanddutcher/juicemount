@@ -51,7 +51,7 @@ func TestUploadedRecordIsOfTheSentBytes(t *testing.T) {
 	if err := spool.ClaimUploaded(id, 77, 1000, 2000, 4096); err != nil {
 		t.Fatal(err)
 	}
-	want := SpoolBase{Kind: SpoolBaseClaimed, Ino: 77, MtimeNs: 1000, CtimeNs: 2000, Len: 4096, SentSHA: string(sum("one")), SentLen: 4096, Uploaded: true}
+	want := SpoolBase{Kind: SpoolBaseClaimed, Ino: 77, MtimeNs: 1000, CtimeNs: 2000, Len: 4096, SentSHA: string(sum("one")), SentLen: 4096, Uploaded: true, Finished: true}
 	if got := base(); got != want {
 		t.Fatalf("record %+v, want %+v", got, want)
 	}

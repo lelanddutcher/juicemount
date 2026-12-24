@@ -45,7 +45,9 @@ func (h *JuiceMountHandler) continuationFS(inode uint64, e *metadata.Entry) bill
 }
 
 func (fs *continuationFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
-	if flag != os.O_RDWR || cleanNamespaceName(name) != cleanNamespaceName(fs.path) {
+	// With the turn: the save was closed since the handle was resolved, and this WRITE
+	// opens it again (take_back.go). That can take as long as a rename on the server.
+	if flag != os.O_RDWR || fs.hasTurn || cleanNamespaceName(name) != cleanNamespaceName(fs.path) {
 		return fs.juiceFS.OpenFile(name, flag, perm)
 	}
 	deadline := time.Now().Add(mutationOpTimeout())
@@ -60,5 +62,35 @@ func (fs *continuationFS) OpenFile(name string, flag int, perm os.FileMode) (bil
 		return nil, err
 	}
 	defer release()
+	fs.afterTheStep(fs.path, time.Until(deadline)/2)
 	return fs.juiceFS.openFileBound(fs.path, flag, perm, fs, deadline)
+}
+
+// afterTheStep waits for limit at most until nobody else has the name of a save. An upload
+// that has just lost the save (take_back.go) takes the name once more, to see that. The
+// open would be refused at once, and macOS waits 4 s before it asks again.
+func (jfs *juiceFS) afterTheStep(name string, limit time.Duration) {
+	_ = jfs.handler.namespace.awaitFree(name, gateWait{patience: limit}, time.Now()) // else the open says why
+}
+
+// lineUp orders the opens of a save whose WRITEs have no binding, because it was closed
+// when they came: up to 128 at once, and each open owns the name for a moment. Those
+// behind would be told to come again, and macOS waits 4 s before it does. nil: no need to.
+func (jfs *juiceFS) lineUp(filename string, flag int) (release func(), err error) {
+	spool := jfs.handler.spool.Load()
+	if flag != os.O_RDWR || spool == nil {
+		return nil, nil
+	}
+	name := cleanNamespaceName(filename)
+	if _, saved := spool.LookupActive(name); !saved {
+		return nil, nil
+	}
+	release, err = jfs.handler.continuations.acquire(name, time.Now().Add(turnOpenWait), nil)
+	if err != nil {
+		jfs.noteWait(err)
+		jfs.holdForLate(name, err)
+		return nil, err
+	}
+	jfs.afterTheStep(name, mutationOpTimeout()/2)
+	return release, nil
 }

@@ -187,6 +187,25 @@
 - JuiceFS no longer asks the server for every folder above a file before a
   rename, a new file or a delete when no folder on the volume has a quota.
 
+- A large copy over a slow link no longer stops in the middle. macOS never says
+  that a copy has ended, so the app takes a file for complete when nothing came
+  for five seconds. A copy that paused for longer had to wait for the upload of
+  its own first part: a minute for 20 MB at 10 Mbit/s, and many minutes for a
+  large file. Other programs that write to the volume waited too. Now the copy
+  goes on at once. The app stops that upload, keeps every byte, and sends the
+  whole file later. The more often a copy pauses, the longer the app waits before
+  it takes it for complete. Others never see a file whose upload was stopped.
+- A copy to the volume runs at full speed on a Mac with little memory. macOS keeps
+  the bytes of every write that the volume has not taken yet in memory for network
+  connections, and has room for 32 to 85 MB of them on a Mac with less than 32 GB.
+  The app let macOS keep up to 128 MB there. On a test Mac with 7 GB a copy of 500
+  MB then ran at 5 MB/s or stopped, although nothing was slow. Now it runs at 200
+  to 500 MB/s: on such a Mac macOS sends smaller writes, which take at most three
+  quarters of that room.
+- The upload of a large file over a slow link no longer begins again from its first
+  byte. JuiceFS ended an upload with an error when 16 MB took longer than five
+  minutes, also while the bytes were still moving. Bundled JuiceFS patch 0053,
+  `-jm38`.
 - Uploads into a folder no longer stop for good at the first replaced file of
   an hour. In about one folder of 1,000, the first save over a file in an hour
   made JuiceFS wait for itself, when this Mac had deleted or replaced nothing

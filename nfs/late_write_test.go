@@ -347,6 +347,11 @@ func lateWrites(t *testing.T, restart bool) {
 		}
 	})
 	if restart {
+		// These copies are complete, and the app has to know it before it stops: their client
+		// sends no COMMIT, and a last WRITE can have stopped an upload (take_back.go).
+		for n := range files {
+			untilTrue(t, name(n)+" has ended", func() bool { return cut(n) || a.state(name(n)) != string(metadata.DrainWriting) })
+		}
 		// The first half of the other copies, without a pause: the app stops
 		// while saves are open, wait for their upload or are being uploaded.
 		run(func(n int, v *nfsc.Target) {
