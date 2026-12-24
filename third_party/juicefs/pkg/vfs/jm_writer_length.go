@@ -4,12 +4,10 @@ package vfs
 //
 // A writer keeps the length of its file, and a GETATTR answers the larger of
 // that and the server's (UpdateLength): what is written but not committed yet
-// must count. The writer lives as long as a handle that can write. On Linux
-// that ends with the program's close. macFUSE gives all descriptors of a file
-// one handle, so a descriptor that only reads keeps the writer of an earlier
-// save alive, for minutes in the app. When another client then made the file
-// shorter, its old length stayed: an append went to the wrong place or was
-// refused until the application got an error.
+// must count. The writer lives as long as a handle that can write, and the app
+// keeps the descriptor of its last write in place for minutes. When another
+// client then made the file shorter, the old length stayed: an append went to
+// the wrong place or was refused until the application got an error.
 //
 // A refresh knows the server's length. The writer takes it when nothing of the
 // writer was on its way since before the server was asked.
