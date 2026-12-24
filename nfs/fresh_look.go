@@ -372,7 +372,7 @@ func (d *Drainer) shownBase(name string, e *metadata.Entry, now metadata.FileNow
 		(file == now.Inode && d.spool.Meta().Owner().OwnBytesMarked(name, now.Size, time.Unix(0, now.MtimeNs))) {
 		return base, true
 	}
-	if !e.LocalOnly && !syntheticInode(e.Inode) && (file != now.Inode || e.Size != now.Size || !sameDate(e, now.MtimeNs)) {
+	if !e.LocalOnly && !syntheticInode(file) && (file != now.Inode || e.Size != now.Size || !sameDate(e, now.MtimeNs)) {
 		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: file, MtimeNs: e.Mtime.UnixNano(), Len: e.Size}, false
 	}
 	return base, false
