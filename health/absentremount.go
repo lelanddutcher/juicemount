@@ -2,8 +2,8 @@ package health
 
 // NFS-layer absent-mount auto-recovery (#93).
 //
-// The P0 hole this closes: when the user-visible NFS mount (e.g.
-// /Volumes/zpool) DISAPPEARS — user ran umount, or macOS dropped it — while
+// The P0 hole this closes: when macOS drops the user-visible NFS mount (e.g.
+// /Volumes/zpool) — not when somebody ejects it: eject.go decides that — while
 // juicefs/FUSE stays alive and healthy, nothing ever put it back. The
 // legacy handleNFSAutoRemount treats every unhealthy-NFS tick the same and,
 // while juicefs is alive, defers to the FUSE watchdog:
@@ -46,6 +46,7 @@ package health
 // without protecting against a distinct failure mode.
 // Guards:
 //
+//   - never after somebody ejected the volume (eject.go);
 //   - never while the user is in offline mode (pin.IsOffline());
 //   - kill switch: JM_NFS_AUTOREMOUNT=0 disables this path entirely
 //     (the legacy juicefs-dead remount path is NOT affected);

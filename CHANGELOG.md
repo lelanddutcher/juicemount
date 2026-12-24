@@ -45,6 +45,36 @@
   still ran from the deleted copy.
 - At `direct` the helper also starts when the cache is on a disk of 10 GiB or
   less, with a cache of at most 512 MiB.
+- **The volume comes back without a password.** macOS removes an empty folder in
+  `/Volumes` at every unmount, and only an administrator can make it again. The
+  app now keeps one hidden, empty file in the mount folder and closes the folder
+  to writing while the volume is away. A program that goes on writing then gets
+  an error and does not fill the Mac's own disk.
+- When the background service of an older version ends while its volume is on, the
+  new version's service now clears up what it left (the mount, the cache mount
+  and their owner) and brings the volume back. Before, the volume stayed away.
+- **A volume that you eject in Finder stays away** until you click Mount Now, open
+  the app again or log in. Before, JuiceMount tried to bring it back, and after
+  an eject Mount Now and Quit were refused. The volume still comes back by
+  itself after a crash, when it had stopped answering, and when macOS dropped it
+  during sleep.
+- Files that Finder copied into that folder while the volume was away (it asks
+  for a password first) move to `~/JuiceMount files kept from <volume>/` before
+  the next mount, and the app says so once. If a file cannot be moved, the app
+  does not mount over it and names it.
+- **Two accounts on one Mac.** That folder belongs to the account that mounted
+  first. The app names that account to the other one, and with an administrator's
+  password macOS hands the folder over. It does so only while nothing is mounted
+  there and nothing but the hidden file is in it. `docs/mount-folder.md` has the
+  two commands that remove the folder.
+- When a killed background process hangs in macOS and keeps the volume's lock, the
+  service's status says that the Mac must restart. Before, it only went on waiting.
+- When the volume goes away, the log says how long ago the Mac woke up and
+  whether macOS had announced the unmount.
+- **Going back to 0.5.2 or older:** click "Stop everything" first. Without that,
+  the older app refuses the folder; `docs/mount-folder.md` has the two commands
+  that help: `chmod 700 /Volumes/<name>` and
+  `rm /Volumes/<name>/.juicemount-mount-point`.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

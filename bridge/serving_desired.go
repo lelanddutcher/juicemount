@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -192,7 +191,36 @@ func writeServingDesired(r servingDesiredRecord) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	leaf := fmt.Sprintf(".serving-desired-%d-%d", os.Getpid(), r.Revision)
+	return publishServingLeaf(scope, servingDesiredLeaf, b)
+}
+
+// publishServingDesired writes a complete record. The caller has decided that
+// the previous one may be replaced.
+func publishServingDesired(scope appisolation.Scope, r servingDesiredRecord) error {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	return publishServingLeaf(scope, servingDesiredLeaf, b)
+}
+
+// publishServingLeaf replaces one private control file atomically and durably.
+var publishServingLeaf = writeServingLeaf
+
+func writeServingLeaf(scope appisolation.Scope, name string, b []byte) error {
+	if err := scope.RequireChild(filepath.Join(scope.Root, name)); err != nil {
+		return err
+	}
+	dir, err := os.Open(scope.Root)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	id, err := randomOwnerID()
+	if err != nil {
+		return err
+	}
+	leaf := "." + name + "-" + id
 	f, err := privatefile.OpenAt(dir, leaf, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -215,7 +243,7 @@ func writeServingDesired(r servingDesiredRecord) error {
 	if err != nil {
 		return err
 	}
-	if err := unix.Renameat(int(dir.Fd()), leaf, int(dir.Fd()), servingDesiredLeaf); err != nil {
+	if err := unix.Renameat(int(dir.Fd()), leaf, int(dir.Fd()), name); err != nil {
 		return err
 	}
 	if err := dir.Sync(); err != nil {
@@ -300,6 +328,11 @@ func admitServingRecovery(expected servingDesiredRecord) (servingDesiredRecord, 
 }
 
 func stopServingDesired() (uint64, error) {
+	return stopServingDesiredAfter(func(uint64) {})
+}
+
+// before runs with the new revision just before the record is written.
+func stopServingDesiredAfter(before func(uint64)) (uint64, error) {
 	if !servingProcessMode.Load() {
 		return 0, nil
 	}
@@ -317,6 +350,7 @@ func stopServingDesired() (uint64, error) {
 		old.NFSPhase = "none"
 	}
 	old.Desired = "stopped"
+	before(old.Revision)
 	if err := writeServingDesired(old); err != nil {
 		return 0, err
 	}

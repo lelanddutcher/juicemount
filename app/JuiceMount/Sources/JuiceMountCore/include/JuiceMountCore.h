@@ -15,6 +15,7 @@ int NFSServerServiceReady(void);
 // 1 = ready, 2 = something answers (other build, busy, or not ready).
 int NFSServerServiceStatus(void);
 int NFSServerAutoStartEligible(void);
+void NFSServerAppLaunched(void);
 char* NFSServerStart(char* configJSON);
 char* NFSServerStartAutomatic(char* configJSON);
 // Join/refresh JuiceMount Link and probe the NAS backend route. Returns JSON.
@@ -37,15 +38,24 @@ int NFSServerStop(void);
 // and tears down the server, but leaves FUSE + JuiceFS daemon alive so
 // the next Start is fast (no admin password re-prompt for re-mount).
 int NFSServerStopMount(void);
-// Hard stop: soft stop, then unmount NFS and FUSE. Use on app Quit.
+// Hard stop: soft stop, then unmount NFS and FUSE. The user's own Stop.
 int NFSServerShutdown(void);
-// Explicit user choice to quit with unfinished uploads; still quiesces NFS.
+// The same with unfinished uploads, which stay queued; still quiesces NFS.
 int NFSServerShutdownForced(void);
 // Typed reason behind the last Shutdown/ShutdownForced result, as JSON
 // {"complete":bool,"reason":string,"detail":string}, or "error: ..." when the
 // serving service cannot be asked. The int result above stays authoritative.
 char* NFSServerLastShutdownOutcome(void);
+// Hard stop for Quit, logout, restart and update: as Shutdown (0) or
+// ShutdownForced (1), but the volume comes back at the next launch.
+int NFSServerQuit(int allowPending);
 int NFSServerIsRunning(void);
+// What the app shows about the volume beside /health, as JSON: "kept" lists the
+// folders with files that were in the mount folder while the volume was away
+// and that the user has not heard of yet. KeptFilesSeen takes one off the list;
+// the files stay.
+char* NFSServerMountStatus(void);
+int NFSServerKeptFilesSeen(char* folder);
 // Live macOS Network.framework path-cost signal. Expensive or constrained
 // paths force metered policy; clearing both restores passive classification.
 void NFSServerSetNetworkCost(int expensive, int constrained);
