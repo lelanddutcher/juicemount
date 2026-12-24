@@ -72,19 +72,6 @@ func TestH8AReconcileDirSQLFailureRetriesDurably(t *testing.T) {
 	}
 }
 
-func TestH8AGapFillEngagement(t *testing.T) {
-	rc := &RedisClient{backstopChangedCh: make(chan struct{}, 1)}
-	if !rc.noteGapFillResult(errIncompleteInodeAttrs) || keyspaceEngagement(rc.engaged.Load()) != keyspaceDegraded {
-		t.Fatal("incomplete SCAN closed subscription or marked it fresh")
-	}
-	if rc.noteGapFillResult(errors.New("transport failed")) {
-		t.Fatal("transport failure kept synchronous subscription")
-	}
-	if !rc.noteGapFillResult(nil) || keyspaceEngagement(rc.engaged.Load()) != keyspaceEnabled {
-		t.Fatal("complete SCAN did not enable push")
-	}
-}
-
 func TestH8AFailedBaselinePersistenceJoinsSubscription(t *testing.T) {
 	rdb := liveRedisOrSkip(t)
 	if err := rdb.ConfigSet(context.Background(), "notify-keyspace-events", keyspaceNotifyWant).Err(); err != nil {

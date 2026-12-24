@@ -236,7 +236,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 		noteKeyspaceScanPromotion()
 		jmlog.Info("metadata attr push: burst over ceiling, promoting to full SCAN",
 			"files", len(known), "ceiling", attrBurstCeiling)
-		rc.keyspaceTriggerSync()
+		rc.promoteToScan("a burst of changed files")
 		return nil, deferred, nil
 	}
 	attrPushBatches.Add(1)
