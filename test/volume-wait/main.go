@@ -13,6 +13,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -34,11 +35,18 @@ var procs = []string{"NULL", "GETATTR", "SETATTR", "LOOKUP", "ACCESS", "READLINK
 
 type volume struct {
 	billy.Filesystem
-	billy.Change
 	how  string
 	turn time.Duration
 	line sync.Mutex
+	// memory is held for each change of a file.
+	memory sync.Mutex
 }
+
+// The memory keeps no owner, mode or date, but a Mac sets them on each new file.
+func (v *volume) Chmod(string, os.FileMode) error            { return nil }
+func (v *volume) Lchown(string, int, int) error              { return nil }
+func (v *volume) Chown(string, int, int) error               { return nil }
+func (v *volume) Chtimes(string, time.Time, time.Time) error { return nil }
 
 func (v *volume) held(name string) bool { return strings.Contains(name, "held") }
 
@@ -47,29 +55,47 @@ func (v *volume) OpenFile(name string, flag int, perm os.FileMode) (billy.File, 
 		return nil, pin.ErrSpoolBusy
 	}
 	f, err := v.Filesystem.OpenFile(name, flag, perm)
-	if err != nil || !v.held(name) {
-		return f, err
+	if err != nil {
+		return nil, err
 	}
-	return &file{f, v}, nil
+	return &file{f, v, v.held(name)}, nil
 }
 
 type file struct {
 	billy.File
-	v *volume
+	v    *volume
+	held bool
 }
 
 func (f *file) WriteAt(p []byte, off int64) (int, error) {
-	switch f.v.how {
-	case "wait":
+	switch {
+	case !f.held:
+	case f.v.how == "wait":
 		select {}
-	case "turns":
+	case f.v.how == "turns":
 		f.v.line.Lock()
 		time.Sleep(f.v.turn)
 		f.v.line.Unlock()
 	}
-	return f.File.(interface {
-		WriteAt([]byte, int64) (int, error)
-	}).WriteAt(p, off)
+	return f.put(p, off)
+}
+
+// put is WriteAt for the memory, which has none.
+func (f *file) put(p []byte, off int64) (int, error) {
+	f.v.memory.Lock()
+	defer f.v.memory.Unlock()
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		return 0, err
+	}
+	return f.File.Write(p)
+}
+
+func newHandler(how string, turn time.Duration) nfs.Handler {
+	disk := memfs.New()
+	if err := disk.MkdirAll("/", 0o777); err != nil { // an empty memfs has no root
+		log.Fatal(err)
+	}
+	return helpers.NewCachingHandler(helpers.NewNullAuthHandler(&volume{Filesystem: disk, how: how, turn: turn}), 4096)
 }
 
 func main() {
@@ -82,9 +108,7 @@ func main() {
 		fmt.Println(serve.NFSMountOptsWithReadahead(fmt.Sprint(*port), 2))
 		return
 	}
-	disk := memfs.New()
-	change, _ := disk.(billy.Change)
-	v := &volume{Filesystem: disk, Change: change, how: *how, turn: *turn}
+	handler := newHandler(*how, *turn)
 	nfs.SetObserver(func(program, proc uint32, took time.Duration, err error) {
 		if program == 100003 && int(proc) < len(procs) {
 			log.Printf("%s %.3f s %v", procs[proc], took.Seconds(), err)
@@ -94,5 +118,5 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Fatal(nfs.Serve(l, helpers.NewCachingHandler(helpers.NewNullAuthHandler(v), 4096)))
+	log.Fatal(nfs.Serve(l, handler))
 }
