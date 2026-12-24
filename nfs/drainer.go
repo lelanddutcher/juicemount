@@ -858,6 +858,7 @@ func (d *Drainer) dispatchLoop() {
 		unsettled = d.finishHeldWork(rt)
 		sentWait := d.settleSentFiles(rt)
 		unsettled = unsettled || len(sentWait) > 0
+		movesWait := d.settleWaitingMoves(rt, sentWait)
 		// The initial online wake must also recover symlinks persisted by a
 		// prior process. Only retry while unresolved; busy file-drain wakes
 		// must not issue an unbounded SQLite query for an empty link queue.
@@ -865,6 +866,10 @@ func (d *Drainer) dispatchLoop() {
 		// The spooled MKDIR row is created before any file in it, and each
 		// round creates parents before children (spooled_mkdir.go).
 		dirsRemaining = d.materializePendingDirs()
+		if movesWait { // for a folder, for example
+			movesWait = d.settleWaitingMoves(rt, sentWait)
+		}
+		unsettled = unsettled || movesWait
 		d.dirInodes.topUp()
 		if d.symlinkWake.Swap(false) {
 			symlinkCheckNeeded = true
@@ -909,6 +914,10 @@ func (d *Drainer) dispatchLoop() {
 				// A file waits for its pending folder (created above, or
 				// on a later round when a lease or the link blocks it).
 				if d.spool.pendingAncestor(row.NFSPath) || sentWait[row.NFSPath] {
+					continue
+				}
+				if d.spool.waitsForServer(row.NFSPath) {
+					unsettled = true // the names first (waiting_moves_settle.go)
 					continue
 				}
 				if _, unread := d.spool.isUnread(row.ID); unread {

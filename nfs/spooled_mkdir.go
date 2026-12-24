@@ -727,6 +727,9 @@ func hasAncestorIn(set map[string]bool, p string) bool {
 // materializeDir creates one pending folder. It returns false when the row
 // must stay for a later attempt.
 func (d *Drainer) materializeDir(p metadata.PendingDir) bool {
+	if d.spool.movedFrom(p.Path) {
+		return false // a file that was moved away offline still has the name there
+	}
 	rt := d.nsRoute()
 	if pin.IsOffline() || (!rt.active() && !pin.FUSEIdentityOK()) {
 		return false

@@ -16,12 +16,7 @@ func (f *cachedFile) ownedPinCheck(token *cache.ResidentToken) error {
 	if f.handler == nil || f.cacheReader == nil || f.cacheReader != f.handler.cacheReader.Load() {
 		return pin.ErrOfflineNotAvailable
 	}
-	ps := f.handler.pinStore.Load()
-	if ps == nil {
-		return pin.ErrOfflineNotAvailable
-	}
-	entry, ok := ps.ReadyAdmission(f.handler.canonicalize(f.name))
-	if !ok || entry.Generation != f.pinGeneration || entry.Size != f.fileSize {
+	if !f.pinAdmitted() {
 		return pin.ErrOfflineNotAvailable
 	}
 	if err := f.handler.namespace.servingError(f.name); err != nil {
@@ -34,6 +29,20 @@ func (f *cachedFile) ownedPinCheck(token *cache.ResidentToken) error {
 		return pin.ErrOfflineNotAvailable
 	}
 	return nil
+}
+
+// pinAdmitted reports that the admission of the open still counts: the pin is ready,
+// or the file still waits under a name that only this Mac gave it.
+func (f *cachedFile) pinAdmitted() bool {
+	if f.pinGeneration == movedGeneration {
+		return f.handler.movedResident(f.name, f.handler.store.LookupByPath(f.name))
+	}
+	ps := f.handler.pinStore.Load()
+	if ps == nil {
+		return false
+	}
+	entry, ok := ps.ReadyAdmission(f.handler.canonicalize(f.name))
+	return ok && entry.Generation == f.pinGeneration && entry.Size == f.fileSize
 }
 
 func (f *cachedFile) ownedPinSize() (int64, error) {
@@ -109,13 +118,10 @@ func (f *cachedFile) readOwnedPinResident(dst []byte, off int64, trace *cachedRe
 	if len(dst) == 0 {
 		return 0, nil
 	}
-	ps := f.handler.pinStore.Load()
-	if ps == nil || f.cacheReader == nil || f.cacheReader != f.handler.cacheReader.Load() || !cacheReaderServeEnabled {
+	if f.cacheReader == nil || f.cacheReader != f.handler.cacheReader.Load() || !cacheReaderServeEnabled {
 		return 0, pin.ErrOfflineNotAvailable
 	}
-	canonical := f.handler.canonicalize(f.name)
-	entry, ok := ps.ReadyAdmission(canonical)
-	if !ok || entry.Generation != f.pinGeneration || entry.Size != f.fileSize {
+	if !f.pinAdmitted() {
 		return 0, pin.ErrOfflineNotAvailable
 	}
 	id := f.cacheIdentity
@@ -131,7 +137,7 @@ func (f *cachedFile) readOwnedPinResident(dst []byte, off int64, trace *cachedRe
 		if err != nil || !token.Valid() {
 			return 0, pin.ErrOfflineNotAvailable
 		}
-		if current, ready := ps.ReadyAdmission(canonical); !ready || current.Generation != entry.Generation || !token.Valid() {
+		if !f.pinAdmitted() || !token.Valid() {
 			return 0, pin.ErrOfflineNotAvailable
 		}
 		if trace != nil {
@@ -148,7 +154,7 @@ func (f *cachedFile) readOwnedPinResident(dst []byte, off int64, trace *cachedRe
 		clear(dst)
 		return 0, pin.ErrOfflineNotAvailable
 	}
-	if current, ready := ps.ReadyAdmission(canonical); !ready || current.Generation != entry.Generation || !token.Valid() {
+	if !f.pinAdmitted() || !token.Valid() {
 		clear(dst)
 		return 0, pin.ErrOfflineNotAvailable
 	}

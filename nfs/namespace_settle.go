@@ -248,6 +248,9 @@ func (h *JuiceMountHandler) waitsHere(name string) bool {
 	if _, ok := spool.pendingDir(name); ok || spool.HasPending(name) {
 		return true
 	}
+	if _, moved := spool.movedTo(name); moved {
+		return true // the server does not have it under this name yet
+	}
 	if row, err := spool.Meta().LookupUndrainedByPath(name); err == nil && row != nil && row.RetiredBy == 0 {
 		return true // a save without an open entry, also one whose upload failed
 	}
@@ -299,8 +302,21 @@ func (h *JuiceMountHandler) settleName(name string) error {
 			e.LocalOnly = true
 			return h.settledRow(e)
 		}
+		if m, moved := spool.movedTo(name); moved && !spool.waitsForUpload(name) {
+			return h.showMoved(name, m)
+		}
 		if h.waitsHere(name) {
 			return nil // a link, or a save from before the start: its row stands
+		}
+		if spool.movedFrom(name) {
+			if err := h.store.Delete(name); err != nil { // the server's file has another name here
+				return err
+			}
+			if row != nil {
+				h.dropNameCaches(name)
+				h.clearWriteSize(name)
+			}
+			return nil
 		}
 	}
 	fi, err := h.volumeLstat(name)

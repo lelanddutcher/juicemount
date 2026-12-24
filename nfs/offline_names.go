@@ -26,7 +26,9 @@ import (
 //	                                 whole delete or rename, with or without a link
 //	it takes the name of a file      the upload replaces the file, if it is still
 //	  on the volume                  the one that this Mac shows (knownBase)
-//	a file on the volume, offline    refused at once, before anything changes
+//	a file on the volume, offline    a new name: the volume follows later
+//	                                 (waiting_moves.go). A delete, and a folder:
+//	                                 refused at once, before anything changes
 //	the same, to a ".nfs." name      "no such file" (see hiddenName)
 //
 // A READ follows the same rule (openFileExpected): from this Mac, or refused.
@@ -138,26 +140,34 @@ func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bo
 	if err := spool.meta.CheckReplacementUnder(name); err != nil {
 		return false, err
 	}
+	if alone, err := h.deleteAlone(name, h.store.LookupByPath(name), save, false); alone || err != nil {
+		return alone, err
+	}
 	if target, err := spool.Meta().GetPendingSymlink(name); err == nil && target != "" {
 		return true, spool.Meta().DeletePendingSymlink(name) // a link that was made offline
 	}
 	return false, h.refuseOffline("remove", name)
 }
 
-// renameOffline refuses a RENAME without a link that needs the volume.
-func (h *JuiceMountHandler) renameOffline(oldpath, newpath string, save localSave) error {
-	if save.canMoveOffline() {
-		return nil
-	}
-	if spool := h.spool.Load(); spool != nil {
+// renameOffline decides about a RENAME without a link: nil when the volume has no part
+// in it, what the volume has to do later (waiting_moves.go), or the refusal.
+func (h *JuiceMountHandler) renameOffline(oldpath, newpath string, save localSave) (*serverChange, error) {
+	source := h.store.LookupByPath(oldpath)
+	spool := h.spool.Load()
+	if spool != nil && !save.waits {
 		if _, ok := spool.pendingDir(oldpath); ok {
-			return nil
+			return nil, nil
+		}
+		if source == nil || source.IsDir {
+			return nil, h.refuseOffline("rename", oldpath)
 		}
 	}
-	if hiddenName(newpath) {
-		return h.keepOpenFile(oldpath, newpath)
+	if hiddenName(newpath) && !save.canMoveOffline() {
+		if _, moved := spool.movedTo(oldpath); !moved && !h.movedForSave(oldpath) {
+			return nil, h.keepOpenFile(oldpath, newpath)
+		}
 	}
-	return h.refuseOffline("rename", oldpath)
+	return h.moveAlone(oldpath, newpath, source, h.store.LookupByPath(newpath), save)
 }
 
 func (h *JuiceMountHandler) keepOpenFile(name, hidden string) error {
@@ -181,6 +191,8 @@ type knownFile struct {
 	waits bool // base and epoch are of the save that waits there
 	// offline: the rename is done without the volume.
 	offline bool
+	// own, when set, is the base of the save that moves, after the move.
+	own *metadata.SpoolBase
 }
 
 func (h *JuiceMountHandler) knownFile(name string, e *metadata.Entry, offline bool) *knownFile {

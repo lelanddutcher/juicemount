@@ -310,10 +310,11 @@ func (a *offlineApp) server() (names []string, read func(name string) []byte) {
 	return names, func(name string) []byte { b, _ := os.ReadFile(filepath.Join(a.nas, name)); return b }
 }
 
-// waiting counts the saves whose upload is still tried.
+// waiting counts the saves whose upload is still tried, and the names that the server
+// still has to change.
 func (a *offlineApp) waiting() (n int) {
 	if err := a.store.DB().QueryRow(`SELECT (SELECT count(*) FROM spool_entries WHERE drain_state NOT IN ('done','failed') AND retired_by=0)+
- (SELECT count(*) FROM spool_completion_holds)`).Scan(&n); err != nil {
+ (SELECT count(*) FROM spool_completion_holds) + (SELECT count(*) FROM waiting_moves)`).Scan(&n); err != nil {
 		a.t.Fatal(err)
 	}
 	return n
@@ -521,8 +522,9 @@ func TestOfflineSaveKeepsATeammatesChange(t *testing.T) {
 	}
 }
 
-// What is on the server only cannot change without it. The answer comes at once,
-// is not "try later", and nothing has changed.
+// A delete of a file that is on the server, and any change of a folder there, needs
+// the link. The answer comes at once, is not "try later", and nothing has changed. A
+// new name for a file needs no link (offline_moves_test.go).
 func TestOfflineChangeOfAServersFileIsRefused(t *testing.T) {
 	a := startOfflineApp(t)
 	body := patternedPayload(5000, 1)
@@ -543,17 +545,17 @@ func TestOfflineChangeOfAServersFileIsRefused(t *testing.T) {
 		return true
 	}
 	a.quick("remove", func() bool { return a.c.remove("/x") == stNxio })
-	a.quick("rename", func() bool { return a.c.renameStatus("/x", "/y") == stNxio })
 	a.quick("rmdir", func() bool { return refused("rmdir", jfs.RemoveDirectory("d")) })
 	a.quick("rename of a folder", func() bool { return refused("rename d", jfs.Rename("d", "e")) })
 	a.quick("remove of a name that is not there", func() bool { return a.c.remove("/z") == stNoEnt })
 	a.quick("rename of a name that is not there", func() bool { return a.c.renameStatus("/z", "/y") == stNoEnt })
 	a.quick("hidden name", func() bool { return a.c.renameStatus("/x", "/.nfs.2005111e.4617") == stNoEnt })
-	a.quick("another name that begins like it", func() bool { return a.c.renameStatus("/x", "/.nfs.x") == stNxio })
+	a.quick("another name that begins like it", func() bool {
+		return a.c.renameStatus("/x", "/.nfs.x") == stOK && a.c.renameStatus("/.nfs.x", "/x") == stOK
+	})
 	// The same for a save that waits over it: the server's file would stay.
 	a.quick("save", func() bool { return a.c.save("/x.tmp", mine) && a.c.rename("/x.tmp", "/x") })
 	a.quick("remove a save over it", func() bool { return a.c.remove("/x") == stNxio })
-	a.quick("rename a save over it", func() bool { return a.c.renameStatus("/x", "/y") == stNxio })
 	want := map[string][]byte{"x": mine, "d": nil}
 	delete(want, "d")
 	a.holds(a.c, "offline", "/x", mine, false)
