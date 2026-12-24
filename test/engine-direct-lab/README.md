@@ -87,6 +87,8 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `folders` | Read a 4 GiB file that stays open and 100 small files once a second, all from the local disk, while the teammate makes a folder every second elsewhere. | Every read gives the right bytes. The numbers are what counts: the times of the reads, and `from_unix` and `to_unix` to count the questions in the log of Redis (`MONITOR`). |
 | `reopen` | Read 100 small files from the local disk, one after the other, again after a pause (`-settle`, 31 s) in which the server's lists of their blocks got too old to trust. `-rounds` times. | Every read gives the right bytes. The numbers are what counts: the seconds for the 100 files. |
 | `offlinesave` | Cut the link. Save by rename over files of the server, as macOS does: with "._" files, with a file that is open, twice, and `cp` over a file. First before the app knows that it is offline, then offline. Bring the link back. | Offline each call works in less than 1 s. The server ends with the last save of each file and no other name. |
+| `begunupload` | Save three files in place offline. Bring the link back until their uploads have begun, and cut it: the server has empty or half files. Offline, save over one by rename, rename one, and do both with one. Bring the link back. Use `abroad`, else the uploads are too fast. | The server ends with the last saves under the last names, and no other name. |
+| `manysaves` | Save by rename 200 times over ten files, with short pauses, and 50 times offline. | No conflict copy, and the last save of each file is on the server. `own_number_after_*` counts the files that the app's list still has under its own number after the uploads. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
 
 90 s is how long the server lets a read wait for a lost backend
@@ -107,7 +109,7 @@ Most cases take one to two minutes. `pins` takes up to four: the app makes its
 cache larger for a pinned set on a pass that runs once a minute. A case that
 fails can take longer, because it waits 60 s for uploads and 90 s for a call.
 
-`pinchange`, `folders` and `reopen` are not part of `all` and `selfcheck`; run them with `case`.
+`pinchange`, `folders`, `reopen`, `offlinesave`, `begunupload` and `manysaves` are not part of `all` and `selfcheck`; run them with `case`.
 `pinchange` asks for one
 change at a time: `./run.sh case pinchange lan fuse -change add`. With `folder`
 it passes when no file is ready under the old name. On `abroad` its files are 1 MiB

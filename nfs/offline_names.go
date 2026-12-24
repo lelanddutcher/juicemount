@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -37,6 +38,9 @@ type localSave struct {
 	epoch     uint64
 	created   time.Time
 	neverSent bool
+	file      string // the local copy
+	sum       []byte // its checksum and size, when the save is finished
+	size      int64
 }
 
 func (h *JuiceMountHandler) localSave(name string) localSave {
@@ -52,7 +56,7 @@ func (h *JuiceMountHandler) localSave(name string) localSave {
 	if err != nil {
 		return localSave{}
 	}
-	return localSave{waits: true, base: base, epoch: epoch, created: row.CreatedAt,
+	return localSave{waits: true, base: base, epoch: epoch, created: row.CreatedAt, file: row.SpoolFile, sum: row.SHA256, size: row.Size,
 		neverSent: row.DrainAttempts == 0 && row.LastError == "" &&
 			(row.DrainState == metadata.DrainWriting || row.DrainState == metadata.DrainReady)}
 }
@@ -81,13 +85,18 @@ func endedOffline(err error) bool {
 
 // canMoveOffline reports whether the save can take a new name without the volume.
 // A row with the version of a file that it replaces cannot: that file would keep
-// the old name on the volume.
-func (s localSave) canMoveOffline() bool {
+// the old name on the volume. What a begun upload of the save left there gets the
+// new name later (sent_files.go).
+func (s localSave) canMoveOffline() bool { return s.waits && !s.overAFile() }
+
+// overAFile reports that the save goes over a file that the volume has under this
+// name, and that no upload of it wrote there yet.
+func (s localSave) overAFile() bool {
 	switch s.base.Kind {
 	case metadata.SpoolBasePresent, metadata.SpoolBaseMoved, metadata.SpoolBaseReplace, metadata.SpoolBaseWeak:
-		return false
+		return s.waits
 	}
-	return s.waits
+	return false
 }
 
 // macOS gives a file that is still open a name like ".nfs.2005111e.4617" when
@@ -179,6 +188,20 @@ func (h *JuiceMountHandler) knownFile(name string, e *metadata.Entry, offline bo
 	return &knownFile{base: h.knownBase(e, save), epoch: save.epoch, waits: save.waits, offline: offline}
 }
 
+// over is the base of the save that takes the name. now is what the server has
+// there, or weak: it did not say. The second of two saves replaces the file that the
+// first one was to replace. A change that a teammate made between them was never
+// shown here, because this Mac shows its own save, so now must not count.
+func (k *knownFile) over(now metadata.SpoolBase, epoch uint64) (metadata.SpoolBase, uint64) {
+	switch {
+	case !k.waits:
+		return k.base, epoch
+	case k.base.Kind == metadata.SpoolBaseUnknown && now.Kind != metadata.SpoolBaseWeak:
+		return now, epoch // a row of an old version; its upload does not compare either
+	}
+	return k.base, k.epoch
+}
+
 // knownBase is the base of a save that takes the name of row e, from what this Mac
 // knows: the version that the save waiting there replaces, or the row itself. The
 // mirror has no change time. A teammate's change that keeps the length and the date
@@ -189,10 +212,20 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 		heard = since
 	}
 	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: h.fileOf(e.Inode), MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
+	if syntheticInode(fromRow.Ino) {
+		fromRow.Ino = 0
+		if spool := h.spool.Load(); spool != nil { // after a restart only the last upload's row knows
+			fromRow.Ino, _ = spool.Meta().UploadedInode(e.Path, e.Size)
+		}
+	}
 	if save.waits {
 		switch save.base.Kind {
-		case metadata.SpoolBaseAbsent, metadata.SpoolBasePresent, metadata.SpoolBaseReplace:
+		case metadata.SpoolBaseAbsent, metadata.SpoolBasePresent, metadata.SpoolBaseReplace, metadata.SpoolBaseAtomicConflict:
 			return save.base
+		case metadata.SpoolBaseClaimed, metadata.SpoolBaseMoved:
+			// claimed: an upload of that save began. The file is the one that it wrote,
+			// as recorded, or with bytes that it sent (sentFile).
+			return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: save.base.Ino, MtimeNs: save.base.MtimeNs, CtimeNs: save.base.CtimeNs, Len: save.base.Len}
 		case metadata.SpoolBaseWeak: // the row has the save's own size and date
 			if at := save.created.Add(time.Second); at.Before(heard) { // it is kept in whole seconds
 				heard = at
@@ -202,10 +235,39 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 			return metadata.SpoolBase{}
 		}
 	}
-	if fromRow.Ino == 0 || syntheticInode(fromRow.Ino) {
+	if fromRow.Ino == 0 {
 		return metadata.SpoolBase{}
 	}
 	return fromRow
+}
+
+// keepSent keeps what the uploads of two saves left on the volume when the first is
+// renamed over the second (over; nil: to a free name), before their rows change. The
+// caller calls moved when they have.
+func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath string, over *knownFile, unasked bool) (moved func(), _ error) {
+	left := unasked && save.waits && save.base.Kind == metadata.SpoolBaseClaimed
+	var there localSave
+	if over != nil && over.waits {
+		there = h.localSave(newpath)
+	}
+	replaced := there.waits && (there.base.Kind == metadata.SpoolBaseClaimed || there.base.Kind == metadata.SpoolBaseReplace && len(there.sum) > 0)
+	if !left && !replaced {
+		return func() {}, nil
+	}
+	spool := h.spool.Load()
+	spool.sent.mu.Lock()
+	moved = sync.OnceFunc(spool.sent.mu.Unlock)
+	var err error
+	if left {
+		err = spool.noteSent(oldpath, save, true)
+	}
+	if err == nil && replaced {
+		err = spool.noteSent(newpath, there, false)
+	}
+	if err != nil {
+		moved()
+	}
+	return moved, err
 }
 
 // rowMtimeNs is the date of a row, in whole seconds when it knows no more.

@@ -126,6 +126,7 @@ type SpoolStore struct {
 	blockedReads sync.Map // spool files whose read has not returned
 	// Folders created by MKDIR and not yet on the volume (spooled_mkdir.go).
 	dirs          pendingDirSet
+	sent          sentFiles          // what begun uploads left on the server (sent_files.go)
 	shutdownFault func(string) error // test-only, installed before shutdown
 	// baseProbe returns the H-8B base identity of the backend file a new
 	// spool row replaces, and the lease epoch it is accepted under. Installed
@@ -2424,10 +2425,8 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 	}
 	if pending {
 		destBase, destEpoch = s.probeBase(newPath)
-		if known != nil && destBase.Kind == metadata.SpoolBaseWeak {
-			if destBase = known.base; known.waits {
-				destEpoch = known.epoch
-			}
+		if known != nil && (known.waits || destBase.Kind == metadata.SpoolBaseWeak) {
+			destBase, destEpoch = known.over(destBase, destEpoch)
 		}
 	}
 	resolve := func(newRowPath string, old metadata.SpoolBase, oldEpoch uint64) (metadata.SpoolBase, uint64) {

@@ -5758,6 +5758,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		known = jfs.handler.knownFile(newpath, destEntry, offline)
 	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
+		rowMoved, err := jfs.handler.keepSent(oldpath, save, newpath, known, offline)
+		if err != nil {
+			return err // nothing has changed yet
+		}
+		defer rowMoved()
 		// Cancel any active destination entry UNCONDITIONALLY (adversarial-
 		// review BUG C) — gating on LookupActive missed rows recovered at
 		// boot, which are deliberately NOT re-indexed (RecoverOnBoot): a
@@ -5771,6 +5776,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			return cancelErr
 		}
 		n, needSignal, err := spool.migrateForRename(oldpath, newpath, known)
+		rowMoved()
 		if err != nil {
 			op.poison = true // a failed durable migration needs recovery
 			jmlog.Warn("rename: spool migration failed — failing RPC",
@@ -5827,14 +5833,17 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	skipFUSERename := false
 	move := jfs.handler.fsRename
 	if migrated > 0 && oldEntry != nil && !oldEntry.IsDir && oldEntry.LocalOnly && destEntry == nil {
-		skipFUSERename = uploaded == nil
-		if uploaded != nil {
+		// The file that the save replaces gets the new name too, as a file does
+		// that is not being saved. Else it stays for everyone but this Mac.
+		d := jfs.handler.drainer.Load()
+		skipFUSERename = d == nil || (uploaded == nil && !save.overAFile())
+		if !skipFUSERename {
 			// A file that the mirror does not list is another client's: it
 			// stays, and the save becomes a conflict copy beside it.
 			move = func(from, to string) error {
-				err := uploaded.d.nsRename(uploaded.rt, from, to, wire.RenameFlagNoReplace)
+				err := d.nsRename(d.nsRoute(), from, to, wire.RenameFlagNoReplace)
 				if errors.Is(err, os.ErrExist) {
-					jmlog.Warn("rename: another client's file has the new name; the uploaded file keeps its old one on the volume", "old", from, "new", to)
+					jmlog.Warn("rename: another client's file has the new name; the file of this save keeps its old one on the volume", "old", from, "new", to)
 					return nil
 				}
 				return err
@@ -5846,9 +5855,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		skipFUSERename = true
 	}
 	// A save that was never sent takes the name of another file: the volume has
-	// nothing to rename, and the upload replaces that file.
+	// nothing to rename, and the upload replaces that file. Without a link no save is
+	// moved there now, also when its upload began (sent_files.go).
 	here := save.onlyHere(offline) || (offline && save.waits)
-	if migrated > 0 && here && destEntry != nil && uploaded == nil {
+	if migrated > 0 && uploaded == nil && here && (offline || destEntry != nil) {
 		skipFUSERename = true
 	}
 	if !skipFUSERename {

@@ -424,6 +424,9 @@ END;
 	if err := initHalfWritten(db); err != nil {
 		return fmt.Errorf("init spool schema (half-written files): %w", err)
 	}
+	if _, err := db.Exec(sentFilesSchema); err != nil {
+		return fmt.Errorf("init spool schema (sent files): %w", err)
+	}
 	if _, err := db.Exec(pendingSymlinkSchema); err != nil {
 		return fmt.Errorf("init pending-symlink schema: %w", err)
 	}

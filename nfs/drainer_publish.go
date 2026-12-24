@@ -630,13 +630,21 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		// only for a decision that a later look checks.
 		st, lerr = d.askServer(dest, st)
 	}
+	if lerr == nil && d.writers.another(row.ID, uint64(st.Ino)) { //nolint:unconvert // int types differ on Darwin
+		if op != nil {
+			op.finish(nil)
+		}
+		d.waitForOtherWriter(row)
+		return nil, nil, nil, false
+	}
 	conflict := ""
 	exactBaseRefusal := false
 	var keep int64
 	var replace *replaceExpect
 	var f drainWriteFile
 	claimedFile := lerr == nil && claimedByRow(row, base, &st, tainted)
-	mayHaveLanded := lerr == nil && !tainted && replaceMayHaveLanded(row, base, &st)
+	mayHaveLanded := lerr == nil && !tainted && base.Kind == metadata.SpoolBaseReplace && !expectOf(base).matches(&st) &&
+		(replaceMayHaveLanded(row, base, &st) || sentMayBe(d.sentFile(base), &st))
 	original := claimedOriginal(base, &st)
 	// The recorded file may be rewritten without a look at its bytes.
 	compare := claimedFile && !original && st.Size > 0 && (st.Size <= row.Size || base.Carried(st.Size, nil))
@@ -659,6 +667,8 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 			conflict = "another Mac held the project after this atomic save was accepted"
 		case expectOf(base).matches(&st):
 			replace = expectOf(base)
+		case mayHaveLanded && own.sent:
+			replace = cur
 		case d.olderRowInstalledDestRoute(rt, row, dest, tainted):
 			replace = cur // an unfinished older row of ours put it there
 		default:
@@ -750,8 +760,11 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		}
 		return nil, nil, changed, false
 	}
-	if err == nil && f != nil && op != nil {
-		op.mutated = true
+	if err == nil && f != nil {
+		d.writers.begin(row.ID, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
+		if op != nil {
+			op.mutated = true
+		}
 	}
 	if op != nil {
 		op.finish(nil)
@@ -1140,6 +1153,11 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		case lerr == nil && matches:
 			over = stage.replace.ino
 			err = rerr
+		case lerr == nil && d.sentFileGrew(rt, row, dest):
+			finish()
+			stage.discard()
+			d.failTransient(row, errDestinationChanging)
+			return false
 		case lerr == nil:
 			published, cerr := d.installConflictCopy(rt, stage, dest)
 			if cerr == nil && op != nil {

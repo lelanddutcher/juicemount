@@ -113,6 +113,7 @@ type Drainer struct {
 	instance          string
 	instancePersisted bool
 	installedMu       sync.Mutex
+	writers           fileWriters
 	refusedEnds       refusedEnds // uploaded_file.go
 	installed         map[int64]installedIdentity
 
@@ -851,6 +852,8 @@ func (d *Drainer) dispatchLoop() {
 			d.runBeside(&d.showNames, d.showServerNames)
 		}
 		unsettled = d.finishHeldWork(rt)
+		sentWait := d.settleSentFiles(rt)
+		unsettled = unsettled || len(sentWait) > 0
 		// The initial online wake must also recover symlinks persisted by a
 		// prior process. Only retry while unresolved; busy file-drain wakes
 		// must not issue an unbounded SQLite query for an empty link queue.
@@ -901,7 +904,7 @@ func (d *Drainer) dispatchLoop() {
 				}
 				// A file waits for its pending folder (created above, or
 				// on a later round when a lease or the link blocks it).
-				if d.spool.pendingAncestor(row.NFSPath) {
+				if d.spool.pendingAncestor(row.NFSPath) || sentWait[row.NFSPath] {
 					continue
 				}
 				if _, unread := d.spool.isUnread(row.ID); unread {
@@ -1662,6 +1665,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if main, ok := mainFileOf(row.NFSPath); ok {
 		ph.main = d.lookAtMainFile(rt, main)
 	}
+	defer d.writers.end(row.ID)
 	tgt, ok := d.openDrainTargetRoute(rt, row, dest, lease, spoolMtime)
 	if !ok {
 		return
@@ -1750,6 +1754,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if tgt.keep > 0 {
 		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
 	}
+	copyDst = supersededWriter{copyDst, func() (bool, error) { return d.drainStillClaimed(row) }}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
 	ph.mark_(&ph.copy)
@@ -1790,6 +1795,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		}()
 	}
 	ph.mark_(&ph.close_)
+	if errors.Is(copyErr, errSuperseded) {
+		tgt.abandon()
+		jmlog.Info("drain: stopped the upload of a save that a newer one replaced, or that has another name now", "path", row.NFSPath, "sent", n)
+		return
+	}
 	if copyErr != nil {
 		tgt.abandon() // never removes dest
 		d.failTransient(row, fmt.Errorf("copy to fuse: %w", copyErr))
