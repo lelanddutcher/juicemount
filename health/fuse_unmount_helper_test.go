@@ -513,14 +513,7 @@ func TestFUSEStopOfflineEndsAtOnce(t *testing.T) {
 			permissionCustodian: permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}}}
 		fake := &fakeFUSEUnmountd{}
 		f, _ := helperStopFixture(t, keeper, fake)
-		// The child does not end by itself: JuiceFS tries to reach the server.
-		f.fm.observeMount = func(context.Context) (mounttable.Snapshot, error) {
-			entries := []mounttable.MountEntry{}
-			if f.present() {
-				entries = append(entries, mounttable.MountEntry{Path: f.path, Type: "macfuse", Source: f.source, FSID: f.fsid})
-			}
-			return mounttable.Snapshot{Version: 1, BootID: "test-boot", Entries: entries}, nil
-		}
+		childStays(f)
 		start := time.Now()
 		got := f.fm.stopWithBounds(10*time.Second, 2*time.Second)
 		took := time.Since(start)
@@ -541,6 +534,50 @@ func TestFUSEStopOfflineEndsAtOnce(t *testing.T) {
 		}
 		if f.fm.activeReceipt != nil {
 			t.Fatal("the receipt was kept")
+		}
+	}
+}
+
+// childStays keeps the fixture's child alive after its mount is gone: JuiceFS
+// tries to reach the server.
+func childStays(f *permissionFixture) {
+	f.fm.observeMount = func(context.Context) (mounttable.Snapshot, error) {
+		entries := []mounttable.MountEntry{}
+		if f.present() {
+			entries = append(entries, mounttable.MountEntry{Path: f.path, Type: "macfuse", Source: f.source, FSID: f.fsid})
+		}
+		return mounttable.Snapshot{Version: 1, BootID: "test-boot", Entries: entries}, nil
+	}
+}
+
+// The custodian lets the mount go by itself, and JuiceFS stays: it tries to say
+// goodbye to the server. Offline one Stop ends it with SIGKILL. Online it is
+// left alone, and the Stop is refused.
+func TestFUSEStopAfterADetachWithAChildThatStays(t *testing.T) {
+	for _, offline := range []bool{true, false} {
+		pin.SetOffline(offline)
+		t.Cleanup(func() { pin.SetOffline(false) })
+		keeper := &permissionCustodian{ready: true, uuid: permissionTestUUID, fsid: [2]int32{7, 9}}
+		fake := &fakeFUSEUnmountd{}
+		f, _ := helperStopFixture(t, keeper, fake)
+		childStays(f)
+		start := time.Now()
+		got := f.fm.stopWithBounds(5*time.Second, time.Second)
+		took := time.Since(start)
+		if !offline {
+			if got.Complete() || waitFUSEChannel(f.receipt.waitDone, 0) {
+				t.Fatalf("online the child was ended: %+v", got)
+			}
+			continue
+		}
+		if !got.Complete() || took > FUSEChildKillOffline+2*time.Second {
+			t.Fatalf("offline Stop after %v: %+v", took, got)
+		}
+		if ws, ok := f.receipt.exitErrState(); !ok || ws.Signal() != syscall.SIGKILL {
+			t.Fatalf("the child was not ended by SIGKILL: %+v", ws)
+		}
+		if keeper.detachCalls != 1 || !keeper.released {
+			t.Fatalf("custodian detached %d times, released %v", keeper.detachCalls, keeper.released)
 		}
 	}
 }
