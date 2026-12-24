@@ -2573,12 +2573,17 @@ func (h *JuiceMountHandler) FSStat(ctx context.Context, f billy.Filesystem, stat
 	return nil
 }
 
-// handleInode returns the number for a handle of name: the row's, or the one of
+// handleInode returns the number for a handle of name, as programs see it.
+func (h *JuiceMountHandler) handleInode(name string) uint64 {
+	return h.store.ShownInode(h.ownInode(name))
+}
+
+// ownInode returns the number that this Mac has for name: the row's, or the one of
 // a save that waits there, which its writer holds. The row can be of the file
 // the save replaces: a folder read brings that back. A CREATE that is still
 // being recorded has no row yet, but its save has the number it will answer.
 // 0: neither.
-func (h *JuiceMountHandler) handleInode(name string) uint64 {
+func (h *JuiceMountHandler) ownInode(name string) uint64 {
 	e := h.store.LookupByPath(name)
 	if spool := h.spool.Load(); spool != nil {
 		if save, ok := spool.LookupActive(name); ok && save.Inode() != 0 &&
@@ -2655,7 +2660,7 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 				jmlog.Warn("a file of the volume is not recorded in the list", "path", fullPath, "error", err.Error())
 			} else if applied {
 				h.store.RecordSyntheticHandle(entry.Inode, fullPath)
-				return h.export.handle(entry.Inode)
+				return h.export.handle(h.store.ShownInode(entry.Inode))
 			}
 		} else if ok {
 			// Gone. A row made up here would list, at 0 bytes, a file that a
@@ -3344,7 +3349,24 @@ func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
 		mtime := jfs.handler.store.DirectoryVisibilityMtime(e.Path, e.Mtime)
 		return e.FileInfoWithModTime(mtime)
 	}
-	return e.FileInfo()
+	return e.FileInfo().WithNumber(jfs.number(e.Inode))
+}
+
+// number is the file number in an answer about the file of inode. A request
+// through a handle of the file gets the number of that handle, whatever number the
+// file has by now: a client that sees another one drops the open file as stale.
+func (jfs *juiceFS) number(inode uint64) uint64 {
+	if jfs.file == inode || (jfs.file != 0 && jfs.handler.store.SameFile(jfs.file, inode)) {
+		return jfs.file
+	}
+	return jfs.handler.store.ShownInode(inode)
+}
+
+// savedInfo is the answer about a file whose save waits here.
+func (jfs *juiceFS) savedInfo(name string, save *SpoolEntry) *spoolFileInfo {
+	info := spoolFileInfoForEntry(path.Base(name), save)
+	info.inode = jfs.number(info.inode)
+	return info
 }
 
 func (jfs *juiceFS) rootFileInfo() os.FileInfo {
@@ -3381,7 +3403,7 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	// per-RPC tax at a no-op when no writes are in flight.
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		if e, ok := spool.LookupActive(filename); ok {
-			return spoolFileInfoForEntry(path.Base(filename), e), nil
+			return jfs.savedInfo(filename, e), nil
 		}
 	}
 
@@ -3673,7 +3695,7 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	// base names is still served from spool. (Unlikely but valid.)
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		if e, ok := spool.LookupActive(filename); ok {
-			return spoolFileInfoForEntry(path.Base(filename), e), nil
+			return jfs.savedInfo(filename, e), nil
 		}
 	}
 
@@ -3835,6 +3857,9 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 					saved := *e
 					saved.Size, saved.Mtime = active.WrittenEnd(), active.ModTime()
 					saved.ResetGetAttrCache()
+					if inode := jfs.handler.ownInode(e.Path); inode != 0 {
+						saved.Inode = inode // its handle's, not the replaced file's
+					}
 					infos = append(infos, waitingFileInfo{jfs.entryToFileInfo(&saved), e.Mtime})
 					continue
 				}
@@ -4538,7 +4563,7 @@ func (jfs *juiceFS) StatCacheOnly(filename string) (os.FileInfo, bool) {
 	// correctly sees "absent" and proceeds.
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		if e, ok := spool.LookupActive(filename); ok {
-			return spoolFileInfoForEntry(path.Base(filename), e), true
+			return jfs.savedInfo(filename, e), true
 		}
 	}
 	return nil, false
@@ -4758,9 +4783,11 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	// back to SQLite after RAM eviction) and before the offline cache probe.
 	if !isWrite {
 		if shot := jfs.handler.beginSidecarSnapshotRead(filename); shot != nil {
+			info := shot.fileInfo()
+			info.inode = jfs.number(info.inode)
 			return &cachedFile{
 				snapshotProof: shot, name: filename, handler: jfs.handler,
-				cachedInfo: shot.fileInfo(), inode: shot.snapshot.Inode,
+				cachedInfo: info, inode: shot.snapshot.Inode,
 				fileSize: shot.snapshot.Size,
 			}, nil
 		}
@@ -4864,7 +4891,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					mode:  e.Mode,
 					mtime: e.NFSMtime(), // a late commit moves it (metadata/mtime_span.go)
 					isDir: e.IsDir,
-					inode: e.Inode,
+					inode: jfs.number(e.Inode),
 				},
 			}
 		}
@@ -5219,8 +5246,8 @@ func (jfs *juiceFS) openUnmirroredRead(filename, fullPath string, pinned bool) (
 		lease.Release()
 		return nil, err
 	}
-	snap := &snapshotFileInfo{name: path.Base(filename), size: info.Size(), mode: info.Mode(), mtime: info.ModTime(), inode: lease.Ino()}
-	return &cachedFile{name: filename, lease: lease, reads: h.reads, fusePath: fullPath, handler: h, inode: snap.inode,
+	snap := &snapshotFileInfo{name: path.Base(filename), size: info.Size(), mode: info.Mode(), mtime: info.ModTime(), inode: jfs.number(lease.Ino())}
+	return &cachedFile{name: filename, lease: lease, reads: h.reads, fusePath: fullPath, handler: h, inode: lease.Ino(),
 		fileSize: snap.size, pinned: pinned, cachedInfo: snap}, nil
 }
 

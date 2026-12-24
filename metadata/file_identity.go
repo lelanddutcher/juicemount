@@ -182,6 +182,31 @@ func backingInode(identity string) uint64 {
 	return inode
 }
 
+// ShownInode is the number under which programs on this Mac see the file of
+// inode: its id, so that a save which puts a new inode at the name does not
+// change the number. An NFS client takes a file whose number changes for another
+// file, and a program that has it open gets "stale file handle". The handle, the
+// attributes and the folder listing of a name all have this number.
+// It lives as long as this server: after a restart every handle is new.
+//
+// Not while another row has it: the volume can still have the former version, under
+// another name. A local number is shown as it is.
+func (s *Store) ShownInode(inode uint64) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.fileInodes.volume) == 0 || inode&localInode != 0 {
+		return inode
+	}
+	id, _ := s.fileInodes.of(inode)
+	if id == inode || id&localInode != 0 {
+		return inode
+	}
+	if row := s.inodeCache[id]; row != nil && row.Inode == id && s.pathCache[row.Path] == row {
+		return inode
+	}
+	return id
+}
+
 func (s *Store) sameFileLocked(a, b uint64) bool {
 	if a == b {
 		return true

@@ -17,6 +17,10 @@
   copies, and for logs, lock files and database journals (`.log`, `.lock`, `.pid`,
   `-journal`, `-wal` and the like). If this Mac's disk gets full during the save,
   the program gets "no space left" and the server keeps the old file.
+- A program that keeps a file open can go on with it after the upload, also when
+  another program on this Mac saved over that file, as in `: > output.txt` under a
+  running job. The file got a new number after the upload, and Linux clients
+  answered "Stale file handle" from then on.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the

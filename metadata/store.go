@@ -1766,6 +1766,18 @@ func (s *Store) evictPathOrphanLocked(old, new *Entry) {
 // eviction, a RAM miss falls back to SQLite because the durable mirror is still
 // complete; JM_DURABLE_SERVE_FALLBACK=0 restores strict RAM-only misses.
 func (s *Store) LookupByInode(inode uint64) *Entry {
+	e := s.lookupByOneInode(inode)
+	if e == nil && inode&localInode == 0 {
+		// The row left the cache, and what led there from the number that
+		// programs know went with it (ShownInode).
+		if now, _ := s.FileOnVolume(inode); now != inode {
+			return s.lookupByOneInode(now)
+		}
+	}
+	return e
+}
+
+func (s *Store) lookupByOneInode(inode uint64) *Entry {
 	if serveFromSQLite() {
 		return s.lookupByInodeSQLite(inode)
 	}
