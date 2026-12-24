@@ -267,7 +267,7 @@ def names(lab, engine="fuse", n=20):
     bad = {k: v for k, v in got.items() if v[0] != v[1]}
     row("%s: names that were written down" % engine, "%d right" % len(got), len(got) == 13 and not bad, bad or "13 right")
     with ThreadPoolExecutor(2) as pool:
-        f = pool.submit(lab.ask, "app", "anytime", "/vol%s/any" % top, "/jfs%s/any" % top, 8, 10, 4)
+        f = pool.submit(lab.ask, "app", "anytime", "/vol%s/any" % top, "/jfs%s/any" % top, 8, 10, 9)  # an upload starts about 5 s after the last write
         done = lab.ask("app", "programs", "/vol" + top, "/jfs" + top, n, ["shot.psd"])
         any_ = f.result()
     r = lab.run_pass()
