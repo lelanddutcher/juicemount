@@ -57,6 +57,8 @@
   sign for more than 4 s. A write inside a file of the server (a database, a tag
   editor) gets an I/O error then instead of waiting for the link. Bundled JuiceFS
   patch 0051, `-jm37`.
+- An upload on a slow or dying link no longer leaves an empty hidden file
+  (`._.juicemount-streaming-drain-…`) in the folder on the server.
 - TextEdit, Preview, Blender and other programs can save offline over a file that
   is on the server. They move the old file away before they give its name to the
   new one, and every such save failed with "Device not configured", the first one
