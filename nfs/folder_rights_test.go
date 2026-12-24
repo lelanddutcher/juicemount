@@ -298,6 +298,14 @@ func TestFoldersAreClosedFromBelow(t *testing.T) {
 	chmodNow(t, jfs, "w/card/DCIM", 0o555)
 	chmodNow(t, jfs, "w/card", 0o600)
 	drainAllForTest(t, d)
+	// The folder below waits after a refusal. The one above is not closed before it.
+	below := int64(jfs.handler.store.LookupByPath("w/card/DCIM").Inode)
+	for range 6 {
+		d.rightsRetry.failed(below) // the next try is in 16 s
+	}
+	closeNow(t, d)
+	wantRights(t, root, "w/card", 0o700)
+	d.rightsRetry.clear(below)
 	closeNow(t, d)
 	wantRights(t, root, "w/card", 0o700)
 	wantRights(t, root, "w/card/DCIM", 0o555)
