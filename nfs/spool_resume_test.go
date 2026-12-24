@@ -135,6 +135,8 @@ func (r *crashRig) closed(name string) *metadata.SpoolRow {
 		}
 		r.store.NoteClientRequest()
 	}
+	// A clock that counts in microseconds (macOS) can give the same time twice.
+	time.Sleep(2 * time.Millisecond)
 	if !e.finalizeIfIdle(time.Nanosecond) {
 		r.t.Fatalf("%s did not close", name)
 	}
