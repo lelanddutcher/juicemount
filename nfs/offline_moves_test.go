@@ -2,13 +2,21 @@ package nfs
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // Programs that move the old file away before they give its name to the new one,
@@ -352,5 +360,365 @@ func TestTeammateAndAFileThatWasMovedAway(t *testing.T) {
 			}
 			a.treeIs(tc.want)
 		})
+	}
+}
+
+// The file of the server goes to another folder, also to one that is made offline,
+// and a folder is made where it was.
+func TestOfflineMoveToAnotherFolder(t *testing.T) {
+	type files = map[string][]byte
+	mkdir := func(name string) moveStep {
+		return moveStep{"mkdir " + name, func(a *offlineApp) bool {
+			return (&juiceFS{handler: a.srv.Handler()}).MkdirAll(name, 0o755) == nil
+		}}
+	}
+	// A folder that was made a moment before the link went away.
+	waits := func(name string) moveStep {
+		return moveStep{"folder " + name, func(a *offlineApp) bool {
+			dir := metadata.MakeEntry(name, true, 0, time.Now(), 1<<63|uint64(len(name)))
+			dir.LocalOnly = true
+			return errors.Join(a.spool.loadPendingDirs(), a.spool.addPendingDir(name, dir.Inode), a.store.Insert(dir)) == nil
+		}}
+	}
+	for name, tc := range map[string]struct {
+		steps []moveStep
+		want  files
+	}{
+		"a folder of the server": {[]moveStep{stepMove("d/x", "e/x")}, files{"d/": nil, "e/": nil, "e/x": moveOld}},
+		"and a save over it": {append([]moveStep{stepMove("d/x", "e/x")}, textEditSaves("e/x", moveSaves[0], false)...),
+			files{"d/": nil, "e/": nil, "e/x": moveSaves[0]}},
+		"a new folder": {[]moveStep{mkdir("n"), mkdir("n/m"), stepMove("d/x", "n/m/y")},
+			files{"d/": nil, "e/": nil, "n/": nil, "n/m/": nil, "n/m/y": moveOld}},
+		"a new folder that gets another name": {[]moveStep{waits("n"), stepMove("d/x", "n/x"), stepMove("n", "m")},
+			files{"d/": nil, "e/": nil, "m/": nil, "m/x": moveOld}},
+		"a folder that waits, with its name": {[]moveStep{stepMove("d/x", "d/y"), waits("d/x"), stepMove("d/y", "d/x/y")},
+			files{"d/": nil, "e/": nil, "d/x/": nil, "d/x/y": moveOld}},
+		"a folder with its name": {[]moveStep{stepMove("d/x", "d/y"), mkdir("d/x"), stepMove("d/y", "d/x/y")},
+			files{"d/": nil, "e/": nil, "d/x/": nil, "d/x/y": moveOld}},
+		"a new file in a folder with its name": {[]moveStep{stepMove("d/x", "d/y"), mkdir("d/x"), stepSave("d/x/z", moveSaves[0])},
+			files{"d/": nil, "e/": nil, "d/x/": nil, "d/x/z": moveSaves[0], "d/y": moveOld}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := startOfflineApp(t)
+			jfs := &juiceFS{handler: a.srv.Handler()}
+			for _, dir := range []string{"d", "e"} {
+				if err := jfs.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			untilTrue(t, "the folders are there", func() bool { _, err := os.Stat(filepath.Join(a.nas, "e")); return err == nil })
+			a.onServer("/d/x", moveOld)
+			a.offline()
+			a.steps(tc.steps...)
+			a.restart()
+			a.online()
+			a.treeIs(tc.want)
+		})
+	}
+}
+
+// The upload of a save has begun when the link dies. Then a program moves files
+// around it, and in the end the server has them as they are here.
+func TestOfflineMoveAroundABegunUpload(t *testing.T) {
+	type files = map[string][]byte
+	for name, tc := range map[string]struct {
+		upload string
+		steps  []moveStep
+		want   files
+	}{
+		"Blender over it":              {"x", blenderSaves("x", moveSaves[1]), files{"x": moveSaves[1], "x1": moveSaves[0], "y": moveBackup}},
+		"TextEdit over it":             {"x", textEditSaves("x", moveSaves[1], false), files{"x": moveSaves[1], "y": moveBackup}},
+		"another file moved over it":   {"x", []moveStep{stepMove("y", "x")}, files{"x": moveBackup}},
+		"it is moved over another":     {"x", []moveStep{stepMove("x", "y")}, files{"y": moveSaves[0]}},
+		"a new file, another moved on": {"n", []moveStep{stepMove("x", "n")}, files{"n": moveOld, "y": moveBackup}},
+		"swapped with another":         {"x", []moveStep{stepMove("x", "t"), stepMove("y", "x"), stepMove("t", "y")}, files{"x": moveBackup, "y": moveSaves[0]}},
+	} {
+		for _, half := range []bool{false, true} {
+			t.Run(name+map[bool]string{false: ", whole", true: ", half"}[half], func(t *testing.T) {
+				a := startSentApp(t, startOfflineApp)
+				a.onServer("/x", moveOld)
+				a.onServer("/y", moveBackup)
+				a.known("x")
+				a.known("y")
+				var part func(string)
+				if half {
+					part = firstPart(t)
+					if tc.upload == "x" {
+						a.twoNames("x")
+					}
+				}
+				a.offline()
+				a.steps(stepSave(tc.upload, moveSaves[0]))
+				a.begunUpload(tc.upload, part)
+				a.steps(tc.steps...)
+				a.restart()
+				a.online()
+				a.treeIs(tc.want)
+				a.noneKept()
+			})
+		}
+	}
+}
+
+// The link dies at each step of a save, and comes back at each later one. The app
+// says "try later" while it brings the server in order, as macOS expects.
+func TestLinkComesAndGoesDuringASave(t *testing.T) {
+	for name, steps := range map[string][]moveStep{
+		"TextEdit": textEditSaves("x", moveSaves[0], false),
+		"Preview":  previewSaves("x", moveSaves[0]),
+		"Blender":  blenderSaves("x", moveSaves[0]),
+	} {
+		for from := range steps {
+			for to := from + 1; to <= len(steps); to++ {
+				t.Run(fmt.Sprintf("%s, offline from step %d to %d", name, from, to), func(t *testing.T) {
+					onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+						a := start(t)
+						a.onServer("/x", moveOld)
+						a.known("x")
+						for i, s := range steps {
+							if i == from {
+								a.offline()
+							} else if i == to {
+								a.link(true)
+								pin.SetOffline(false)
+							}
+							if !s.run(a) {
+								t.Fatalf("%s: %s", s.what, strings.Join(a.c.log[max(0, len(a.c.log)-12):], "\n"))
+							}
+						}
+						if to == len(steps) {
+							a.online()
+						}
+						want := map[string][]byte{"x": moveSaves[0]}
+						if name == "Blender" {
+							want["x1"] = moveOld
+						}
+						a.ends(want)
+						a.shows("online", want)
+						if held := a.held(); len(held) > 0 {
+							t.Errorf("names are still held: %q", held)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// The delete of the file that was moved away ends without an answer.
+func TestLinkDiesDuringTheDeleteOfTheOldFile(t *testing.T) {
+	was := mountRemove
+	defer func() { mountRemove = was }()
+	for _, landed := range []bool{false, true} {
+		a := startOfflineApp(t)
+		a.onServer("/x", moveOld)
+		a.known("x")
+		steps := textEditSaves("x", moveSaves[0], false)
+		for _, s := range steps[:len(steps)-1] {
+			if !s.run(a) {
+				t.Fatal(s.what, a.c.log)
+			}
+		}
+		mountRemove = func(name string) error {
+			if landed {
+				if err := os.Remove(name); err != nil {
+					t.Error(err)
+				}
+			}
+			mountRemove = was
+			a.offline()
+			return &os.PathError{Op: "remove", Path: name, Err: os.ErrDeadlineExceeded}
+		}
+		if s := steps[len(steps)-1]; !s.run(a) {
+			t.Fatalf("done on the server: %v; %s: %s", landed, s.what, strings.Join(a.c.log, "\n"))
+		}
+		a.shows("offline", map[string][]byte{"x": moveSaves[0]})
+		a.online()
+		a.ends(map[string][]byte{"x": moveSaves[0]})
+	}
+}
+
+// The app stops after it wrote the change down and before its list has it. The
+// program got no answer, so nothing has happened.
+func TestStopBetweenTheRecordAndTheList(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.onServer("/y", moveBackup)
+	a.known("x")
+	a.known("y")
+	a.offline()
+	h := a.srv.Handler()
+	c, err := h.moveAlone("x", "y", a.store.LookupByPath("x"), a.store.LookupByPath("y"), localSave{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.record("y"); err != nil {
+		t.Fatal(err)
+	}
+	a.restart()
+	want := map[string][]byte{"x": moveOld, "y": moveBackup}
+	a.shows("after the start", want)
+	if a.waiting() != 0 {
+		t.Error("the record is still there")
+	}
+	a.online()
+	a.ends(want)
+}
+
+// The server does a waiting rename, and its answer is lost. Nothing is done twice.
+func TestAnswerOfAWaitingRenameIsLost(t *testing.T) {
+	was := drainRenameNoReplace
+	defer func() { drainRenameNoReplace = was }()
+	for name, tc := range map[string]struct {
+		steps []moveStep
+		want  map[string][]byte
+	}{
+		"Blender":     {blenderSaves("x", moveSaves[0]), map[string][]byte{"x": moveSaves[0], "x1": moveOld, "y": moveBackup}},
+		"two swapped": {[]moveStep{stepMove("x", "t"), stepMove("y", "x"), stepMove("t", "y")}, map[string][]byte{"x": moveBackup, "y": moveOld}},
+	} {
+		a := startOfflineApp(t)
+		a.onServer("/x", moveOld)
+		a.onServer("/y", moveBackup)
+		a.offline()
+		a.steps(tc.steps...)
+		var mu sync.Mutex
+		lost := map[string]bool{}
+		drainRenameNoReplace = func(from, to string) error {
+			err := was(from, to)
+			mu.Lock()
+			defer mu.Unlock()
+			if key := filepath.Base(from); err == nil && !lost[key] && !strings.Contains(from, drainStagePrefix) {
+				lost[key] = true
+				return &os.LinkError{Op: "rename", Old: from, New: to, Err: os.ErrDeadlineExceeded}
+			}
+			return err
+		}
+		a.online()
+		a.ends(tc.want)
+		mu.Lock()
+		if len(lost) == 0 {
+			t.Errorf("%s: no answer was lost", name)
+		}
+		mu.Unlock()
+		drainRenameNoReplace = was
+	}
+}
+
+// The server refuses the new name for good. The save goes on, and nothing is lost. A
+// link that gives errors is no refusal.
+func TestServerRefusesAWaitingRename(t *testing.T) {
+	was := drainRenameNoReplace
+	defer func() { drainRenameNoReplace = was }()
+	for no, want := range map[error]map[string][]byte{
+		syscall.EACCES: {"x": moveOld, "x (conflict)": moveSaves[0], "d/": nil},
+		syscall.EIO:    {"x": moveSaves[0], "x1": moveOld, "d/": nil},
+	} {
+		t.Run(no.Error(), func(t *testing.T) {
+			a := startOfflineApp(t)
+			if err := (&juiceFS{handler: a.srv.Handler()}).MkdirAll("d", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			a.onServer("/x", moveOld)
+			a.offline()
+			a.steps(blenderSaves("x", moveSaves[0])...)
+			var n atomic.Int32
+			drainRenameNoReplace = func(from, to string) error {
+				if strings.HasSuffix(to, "/x1") && n.Add(1) <= 2*sentTries {
+					return &os.LinkError{Op: "rename", Old: from, New: to, Err: no}
+				}
+				return was(from, to)
+			}
+			a.online()
+			for end := time.Now().Add(20 * time.Second); a.waiting() > 0 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+				a.drainer.wakeNonBlocking()
+			}
+			a.treeIs(want)
+		})
+	}
+}
+
+// News about names that wait for the server stays out of the list of this Mac.
+func TestNewsAboutANameThatWaits(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.known("x")
+	row := a.store.LookupByPath("x")
+	was := metadata.MakeEntry("x", false, row.Size, row.Mtime, row.Inode)
+	a.offline()
+	a.steps(stepMove("x", "y"), stepSave("x", moveSaves[0]))
+	for _, name := range []string{"x", "y"} {
+		if !a.store.ForegroundOwned(name) {
+			t.Errorf("a scan of the server can change %s", name)
+		}
+	}
+	if written, err := a.store.InsertFromFeed(was); written || err != nil {
+		t.Errorf("the server's old row of x is written: %v, %v", written, err)
+	}
+	a.shows("offline", map[string][]byte{"x": moveSaves[0], "y": moveOld})
+	a.online()
+	a.ends(map[string][]byte{"x": moveSaves[0], "y": moveOld})
+	if a.store.ForegroundOwned("x") || a.store.ForegroundOwned("y") {
+		t.Error("news is still kept out after the server is in order")
+	}
+}
+
+// The bytes of a moved file that this Mac has are there under the new name, for a
+// program that opens it and for one that has it open.
+func TestReadOfAFileThatWasMovedOffline(t *testing.T) {
+	useSpoolFixtureMutationBound(t)
+	x := newBoundCacheFixture(t)
+	if err := metadata.InitSpoolSchema(x.store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(x.store.DB()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDrainer(spool, DrainerConfig{FuseRoot: x.fuseRoot}); err != nil { // not started
+		t.Fatal(err)
+	}
+	x.jfs.handler.SetSpool(spool, nil)
+	if err := openBoundCacheFile(t, x).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, n, err := readClip(x); n == 0 || got[0] != 'B' {
+		t.Fatal("the first read:", err)
+	}
+	read := func(name string) error {
+		f, err := x.jfs.OpenFile(name, os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		got := make([]byte, 4096)
+		if n, err := f.ReadAt(got, 0); err != nil || n != len(got) {
+			return fmt.Errorf("%d bytes: %w", n, err)
+		}
+		if !bytes.Equal(got, x.want[:len(got)]) { // the mount has other bytes than the cache
+			return fmt.Errorf("not from the cache: %q", got[:4])
+		}
+		return nil
+	}
+	x.session.SetOnline(false)
+	pin.SetOffline(true)
+	for _, to := range []string{"media/clip.mov.sb-1", "media/clip2.mov"} {
+		from := "media/clip.mov"
+		if to == "media/clip2.mov" {
+			from = "media/clip.mov.sb-1"
+		}
+		if err := x.jfs.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+		if err := read(to); err != nil {
+			t.Errorf("read %s: %v", to, err)
+		}
+		if err := read(from); !os.IsNotExist(err) {
+			t.Errorf("read %s: %v", from, err)
+		}
+	}
+	// A new handler, as after a start: only the database knows.
+	x.jfs.handler.checkMoves(x.jfs.handler.spool.Load())
+	if err := read("media/clip2.mov"); err != nil {
+		t.Error(err)
 	}
 }

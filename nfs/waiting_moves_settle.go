@@ -52,14 +52,27 @@ func (d *Drainer) settleWaitingMoves(rt drainRoute, sentWait map[string]bool) (w
 			continue
 		}
 		wait = true
-		if errors.Is(err, errSentBusy) || errors.Is(err, errFUSETimeout) || isInfraUnavailable(err) || isLeaseRefusal(err) || endedOffline(err) {
-			continue
-		}
-		if d.moveFailed(ino) >= sentTries {
+		if !newNameRefused(err) {
+			jmlog.Debug("a change of a name that was made offline waits", "file", ino, "error", err.Error())
+		} else if d.moveFailed(ino) >= sentTries {
 			d.giveUpMove(ino, err)
 		}
 	}
 	return wait || spool.moves.n.Load() != 0 // one that moved aside goes on in the next round
+}
+
+var errNoFreeName = errors.New("no free conflict name")
+
+// newNameRefused reports that the server answered, and that the answer is no. A link
+// that comes and goes gives other errors, and the change then waits as long as it has to.
+func newNameRefused(err error) bool {
+	for _, no := range []error{errNoFreeName, syscall.EPERM, syscall.EACCES, syscall.EROFS, syscall.ENAMETOOLONG, syscall.EINVAL,
+		syscall.ENOTDIR, syscall.EISDIR, syscall.EEXIST, syscall.EDQUOT, syscall.ENOSPC, syscall.ENOENT} {
+		if errors.Is(err, no) {
+			return !isLeaseRefusal(err)
+		}
+	}
+	return false
 }
 
 func (d *Drainer) stopAsked() bool {
@@ -352,7 +365,7 @@ func (d *Drainer) renameBeside(rt drainRoute, at, name, whose string) (string, e
 			return "", err
 		}
 	}
-	return "", fmt.Errorf("no free conflict name for %q", name)
+	return "", fmt.Errorf("%q: %w", name, errNoFreeName)
 }
 
 func (d *Drainer) settleRenamed(rt drainRoute, m metadata.WaitingMove, at string, st *unix.Stat_t, asKnown bool) error {
@@ -369,10 +382,10 @@ func (d *Drainer) settleRenamed(rt drainRoute, m metadata.WaitingMove, at string
 			d.showServer(m)
 			return nil
 		}
+		if hasAncestorIn(map[string]bool{at: true}, m.To) {
+			return d.moveAsideOwned(rt, m, at, asKnown) // a folder takes this file's name first
+		}
 		if d.spool.pendingAncestor(m.To) {
-			if hasAncestorIn(map[string]bool{at: true}, m.To) {
-				return d.moveAsideOwned(rt, m, at, asKnown) // the folder takes this file's name first
-			}
 			return errSentBusy // the folder is made first
 		}
 		if !d.hasParent(rt, m.To) {
@@ -453,8 +466,9 @@ func (d *Drainer) moveAside(rt drainRoute, ino uint64) error {
 const asidePrefix = ".juicemount-moving-"
 
 func (d *Drainer) moveAsideOwned(rt drainRoute, m metadata.WaitingMove, at string, asKnown bool) error {
-	if strings.HasPrefix(path.Base(at), asidePrefix) {
-		return errSentBusy
+	if strings.HasPrefix(path.Base(at), asidePrefix) { // the answer to that rename was lost
+		m.Places = []string{at}
+		return d.spool.putMoves([]metadata.WaitingMove{m})
 	}
 	aside := path.Join(path.Dir(at), fmt.Sprintf("%s%d-%x", asidePrefix, m.File.Ino, time.Now().UnixNano()))
 	m.Places = append(slices.Clone(m.Places), aside)

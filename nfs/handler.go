@@ -4841,6 +4841,8 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	if !isWrite && offline {
 		if _, held = jfs.handler.heldSidecar(filename); !held && jfs.handler.movedResident(filename, e) {
 			isPinned, pinAdmission = true, pin.Entry{Generation: movedGeneration}
+		} else if e == nil && jfs.handler.spool.Load().movedFrom(filename) {
+			return nil, &os.PathError{Op: "open", Path: filename, Err: os.ErrNotExist}
 		}
 	} else if !isWrite && !offline {
 		if err := jfs.handler.movesFirst(filename); err != nil {

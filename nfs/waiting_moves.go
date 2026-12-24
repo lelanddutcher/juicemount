@@ -118,10 +118,11 @@ func (s *SpoolStore) movedFrom(name string) (yes bool) {
 	return yes
 }
 
-// waitsForServer reports that the server has to change something at name first.
+// waitsForServer reports that the server has to change something at name first, or at
+// a folder above it, which can have the name of a file that was moved away.
 func (s *SpoolStore) waitsForServer(name string) (yes bool) {
 	s.eachMove(func(m metadata.WaitingMove) bool {
-		yes = m.To == name || slices.Contains(m.Places, name)
+		yes = m.To == name || slices.ContainsFunc(m.Places, func(p string) bool { return p == name || strings.HasPrefix(name, p+"/") })
 		return !yes
 	})
 	return yes
@@ -324,7 +325,11 @@ func (h *JuiceMountHandler) deleteAlone(name string, row *metadata.Entry, save l
 	if spool == nil {
 		return false, nil
 	}
-	if _, moved := spool.movedTo(name); !moved && !asked && !h.movedForSave(name) {
+	if save.waits && save.base.Kind == metadata.SpoolBaseClaimed {
+		return h.deleteMovedUpload(spool, name, save)
+	}
+	// A hidden name: macOS made it, and the program has closed the file.
+	if _, moved := spool.movedTo(name); !moved && !asked && !hiddenName(name) && !h.movedForSave(name) {
 		return false, nil
 	}
 	file, known := h.fileOnServer(spool, name, row, save)
@@ -342,14 +347,37 @@ func (h *JuiceMountHandler) deleteAlone(name string, row *metadata.Entry, save l
 	return true, nil
 }
 
+// deleteMovedUpload is the delete of a save that a program moved away after its upload
+// had begun. What the upload left is still under the former name (sent_files.go). When
+// a new save has that name, its upload replaces it.
+func (h *JuiceMountHandler) deleteMovedUpload(spool *SpoolStore, name string, save localSave) (bool, error) {
+	spool.sent.mu.Lock()
+	defer spool.sent.mu.Unlock()
+	f, err := spool.Meta().SentFile(save.base.Ino)
+	if err != nil || f == nil || !f.Moved || f.Name == name {
+		return false, err
+	}
+	base := save.base
+	base.Kind = metadata.SpoolBaseReplace
+	if replaced, err := spool.meta.WaitingMoveReplaced(f.Name, base); err != nil || !replaced {
+		return err == nil, err // without a save there, the next round removes the file
+	}
+	return true, spool.noteSent(f.Name, save, false)
+}
+
 // noteRecentMove remembers an online rename of a server's file for movedForSave.
 func (s *SpoolStore) noteRecentMove(from, to string) {
 	s.moves.mu.Lock()
 	defer s.moves.mu.Unlock()
+	was := from
+	if m, ok := s.moves.recent[from]; ok && time.Since(m.at) < recentMoveFor {
+		was = m.was // in two steps, as Preview's old file: NAME.sb-1, then a hidden name
+		delete(s.moves.recent, from)
+	}
 	if s.moves.recent == nil || len(s.moves.recent) >= 1024 {
 		s.moves.recent = make(map[string]recentMove) // thousands of renames in a minute are no saves
 	}
-	s.moves.recent[to] = recentMove{was: from, at: time.Now()}
+	s.moves.recent[to] = recentMove{was: was, at: time.Now()}
 }
 
 func (h *JuiceMountHandler) recentMove(name string) (was string, ok bool) {
