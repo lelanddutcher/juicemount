@@ -205,7 +205,16 @@ type catchUp struct {
 	resumes   bool          // the link failed under it: the next one reads on from there
 	wasted    int           // SCANs in a row that brought nothing
 	lastLook  time.Time     // when readListedFolders ran
+	lookAgain bool          // it was asked for too soon and runs once more
 }
+
+// wallClock is now for lastGap, lastStart, lastEnd and lastLook. Go measures
+// between two times with a clock that stands still while a Mac sleeps, so
+// "ten minutes" would be ten minutes awake and a laptop would wait in the
+// morning for a SCAN of the evening before. Without that clock's reading the
+// time of day counts. Who uses it must expect a time that lies ahead: a clock
+// can be set back.
+func wallClock(now time.Time) time.Time { return now.Round(0) }
 
 // noteFeedSession records that a new session was opened.
 func (rc *RedisClient) noteFeedSession(now time.Time) {
@@ -221,7 +230,7 @@ func (rc *RedisClient) noteFeedGap(now time.Time) {
 	c := &rc.catchUp
 	c.mu.Lock()
 	c.series = !c.lastGap.IsZero() && now.Sub(c.lastGap) < catchUpRepeat
-	c.lastGap = now
+	c.lastGap = wallClock(now)
 	c.resumes = false // what a SCAN has read is older than the gap
 	c.mu.Unlock()
 }
@@ -232,6 +241,11 @@ func (rc *RedisClient) noteFeedGap(now time.Time) {
 // was in vain), so a link that breaks all the time is not filled with SCANs.
 // On a far link catchUpFarEvery comes on top.
 func (c *catchUp) waitLocked(now time.Time, far bool) time.Duration {
+	for _, t := range []*time.Time{&c.lastStart, &c.lastEnd} {
+		if t.After(now) { // the clock was set back
+			*t = wallClock(now)
+		}
+	}
 	until := c.notBefore
 	if t := c.sessionAt.Add(catchUpSettle); c.series && t.After(until) {
 		until = t
@@ -301,6 +315,9 @@ func (rc *RedisClient) runCatchUp() {
 		wake := c.wake
 		c.mu.Unlock()
 		if wait > 0 {
+			if wait > 30*time.Second { // a timer stands still while the Mac sleeps: look at the time again
+				wait = 30 * time.Second
+			}
 			t := time.NewTimer(wait)
 			select {
 			case <-rc.stopCh:
@@ -338,9 +355,9 @@ func (rc *RedisClient) runCatchUp() {
 		trusted := rc.scansDone.Load() != done
 		c.mu.Lock()
 		if !c.lastGap.IsZero() { // the SCAN at the start of the app does not count
-			c.lastStart = start
+			c.lastStart = wallClock(start)
 		}
-		c.lastEnd, c.lastCost = time.Now(), time.Since(start)
+		c.lastEnd, c.lastCost = wallClock(time.Now()), time.Since(start)
 		c.again = !trusted
 		c.resumes = err != nil && !errors.Is(err, errScanOutdated)
 		switch {
@@ -423,8 +440,8 @@ func (rc *RedisClient) promoteToScan(reason string) {
 // readListedFolders reads the folders again that somebody on this Mac listed
 // lately. After a gap that is what a person looks at, and it is two requests
 // for each of a few folders, so it does not wait for the SCAN's turn. At most
-// once a minute, and it certifies nothing: the SCAN reads everything all the
-// same.
+// once a minute; a gap that comes sooner gets its look when the minute is over.
+// It certifies nothing: the SCAN reads everything all the same.
 func (rc *RedisClient) readListedFolders() {
 	read := rc.keyspaceRequeue.Load()
 	if read == nil || rc.store == nil {
@@ -437,9 +454,30 @@ func (rc *RedisClient) readListedFolders() {
 	}
 	c := &rc.catchUp
 	c.mu.Lock()
-	soon := !c.lastLook.IsZero() && now.Sub(c.lastLook) < catchUpRepeat
+	since := now.Sub(c.lastLook)
+	soon := !c.lastLook.IsZero() && since >= 0 && since < catchUpRepeat
 	if !soon {
-		c.lastLook = now
+		c.lastLook = wallClock(now)
+	} else if !c.lookAgain {
+		c.lookAgain = true
+		rc.background.Add(1)
+		go func() {
+			defer rc.background.Done()
+			t := time.NewTimer(catchUpRepeat - since)
+			defer t.Stop()
+			select {
+			case <-rc.stopCh:
+				return
+			case <-t.C:
+			}
+			c.mu.Lock()
+			c.lookAgain = false
+			c.mu.Unlock()
+			// Without a session the next one looks, and a SCAN may be through.
+			if rc.feedNeedsScan() {
+				rc.readListedFolders()
+			}
+		}()
 	}
 	c.mu.Unlock()
 	if soon {
@@ -528,7 +566,9 @@ var errMoreFolders = fmt.Errorf("%w: more folders differ than one SCAN reads", e
 
 // settledFolders are the folders that overtaken SCANs have read for one gap.
 // Their next change is the feed's business, so a later SCAN of the same gap
-// leaves them out, even if they still look different to it. Under syncMu.
+// leaves them out, even if they still look different to it. The gap ends when
+// the feed is trusted (listIsWholeLocked): from then on a folder that differs is one
+// that the feed did not report, and every SCAN reads it. Under syncMu.
 type settledFolders struct {
 	gap    scanBaselineToken // only session, debt and backend are set
 	inodes map[uint64]struct{}
@@ -540,6 +580,14 @@ func (s *settledFolders) of(token scanBaselineToken) map[uint64]struct{} {
 		s.gap, s.inodes = gap, make(map[uint64]struct{})
 	}
 	return s.inodes
+}
+
+// listIsWholeLocked ends the gap: the feed is trusted again. Under syncMu and
+// lifecycleMu.
+func (rc *RedisClient) listIsWholeLocked() {
+	rc.settled = settledFolders{}
+	rc.scansDone.Add(1)
+	rc.setEngagement(keyspaceEnabled)
 }
 
 // scanOvertaken reports that the mirror changed while a SCAN with this token
@@ -629,8 +677,7 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 	if blocked || !rc.sessionActive || !rc.scanCoversGapLocked(token) {
 		return errScanOutdated
 	}
-	rc.scansDone.Add(1)
-	rc.setEngagement(keyspaceEnabled)
+	rc.listIsWholeLocked()
 	rc.mu.Lock()
 	start := rc.lastSyncStartedAt
 	rc.lastSyncTime, rc.lastSyncDuration = time.Now(), time.Since(start)

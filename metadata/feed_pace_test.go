@@ -111,6 +111,9 @@ func TestManyFoldersOnABusyVolumeConverge(t *testing.T) {
 				if l.rc.catchUp.wasted != 0 {
 					t.Error("a SCAN that brought 200 folders up to date was in vain")
 				}
+				if l.rc.catchUp.resumes {
+					t.Error("it counts as one that the link ended, so a far link's pace does not hold")
+				}
 			})
 			for i := range folders {
 				if stubborn { // a row in the SCAN that no folder read brings
@@ -168,6 +171,66 @@ func TestSettledFoldersAreOfOneGap(t *testing.T) {
 	}
 }
 
+// A folder that was read for one gap is read again when a later SCAN finds that
+// it differs and the feed said nothing (a server without file events, an event
+// for a folder that the list did not know). The feed's session is the same.
+func TestTrustEndsTheGap(t *testing.T) {
+	l := newFeedLab(t)
+	l.tree.put(1, "other", feedChild{inode: 20, dir: true})
+	l.start()
+	i := int64(0)
+	l.onScan(func(int32) { // somebody saves during every SCAN
+		i++
+		l.tree.put(20, "busy.mov", feedChild{inode: 22, size: i})
+		if err := l.rc.reconcileDir(20); err != nil {
+			t.Error(err)
+		}
+	})
+	l.tree.put(10, "a.mov", feedChild{inode: 11, size: 200, mtime: 1700000060})
+	before := l.scans.Load()
+	l.srv.cut()
+	l.wait("trusted again", func() bool {
+		return l.scans.Load() > before && l.state() == keyspaceEnabled && !l.rc.catchUpPending()
+	})
+	l.sees("media/a.mov", 200)
+	l.tree.put(10, "a.mov", feedChild{inode: 11, size: 300, mtime: 1700000120}) // no event
+	if err := l.rc.syncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if e := l.rc.store.LookupByPath("media/a.mov"); e == nil || e.Size != 300 {
+		t.Errorf("the next SCAN left the folder out: %+v", e)
+	}
+}
+
+// A folder counts as read for a gap only when its read succeeded.
+func TestFolderWhoseReadFailedIsReadAgain(t *testing.T) {
+	l := newFeedLab(t)
+	l.tree.put(1, "other", feedChild{inode: 20, dir: true})
+	l.start()
+	i := int64(0)
+	l.onScan(func(int32) {
+		i++
+		l.tree.put(20, "busy.mov", feedChild{inode: 22, size: i})
+		if err := l.rc.reconcileDir(20); err != nil {
+			t.Error(err)
+		}
+	})
+	var failed atomic.Bool
+	l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) {
+		if d == 10 && !failed.Swap(true) {
+			return nil, errors.New("the link is gone")
+		}
+		return l.tree.readDir(d)
+	}
+	l.tree.put(10, "a.mov", feedChild{inode: 11, size: 200, mtime: 1700000060})
+	l.srv.cut()
+	l.wait("the first read failed", failed.Load)
+	l.wait("trusted again", func() bool { return l.state() == keyspaceEnabled })
+	if e := l.rc.store.LookupByPath("media/a.mov"); e == nil || e.Size != 200 {
+		t.Errorf("trusted without the folder: %+v", e)
+	}
+}
+
 // ---- one pace for all SCANs ----
 
 // A periodic SCAN that waited for its turn is dropped when the one before it
@@ -210,6 +273,42 @@ func TestNoSecondScanAfterTheListIsWhole(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The same for the catch-up's own SCAN.
+func TestCatchUpDropsItsScanWhenTheListIsWhole(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	_, runs := FeedGapCounters()
+	before := l.scans.Load()
+	l.rc.syncMu.Lock() // a SCAN runs
+	l.srv.cut()
+	l.wait("the catch-up", func() bool { _, n := FeedGapCounters(); return n > runs })
+	time.Sleep(100 * time.Millisecond) // it queues
+	l.rc.scansDone.Add(1)
+	l.rc.setEngagement(keyspaceEnabled)
+	l.rc.syncMu.Unlock()
+	l.wait("the catch-up's end", func() bool { return !l.rc.catchUpPending() })
+	if n := l.scans.Load() - before; n != 0 {
+		t.Errorf("%d SCANs of a list that is whole", n)
+	}
+}
+
+// Who sees that the feed is not trusted also sees the gap (feedWillAsk).
+func TestGapIsNotedBeforeTheStateShowsIt(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	gaps, _ := FeedGapCounters()
+	l.rc.catchUp.mu.Lock() // noteFeedGap waits here
+	l.srv.cut()
+	l.wait("the cut", func() bool { n, _ := FeedGapCounters(); return n > gaps })
+	time.Sleep(100 * time.Millisecond)
+	state := l.state()
+	l.rc.catchUp.mu.Unlock()
+	if state != keyspaceEnabled {
+		t.Errorf("%s before the gap is noted", state)
+	}
+	l.wait("trusted again", func() bool { return l.state() == keyspaceEnabled })
 }
 
 // While a catch-up waits, neither the periodic SCAN nor a network change scans
@@ -532,6 +631,148 @@ func TestListedFolderDoesNotWaitForTheScan(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A gap within a minute of the last look gets its own look when the minute is
+// over, once, and only while the feed is not trusted.
+func TestSecondGapInAMinuteGetsItsLook(t *testing.T) {
+	for _, trusted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("trusted=%v", trusted), func(t *testing.T) {
+			l := newFeedLab(t)
+			catchUpSpread = func(bool) time.Duration { return time.Hour }
+			l.start()
+			if _, err := l.rc.store.ListChildrenForReadDir("media"); err != nil {
+				t.Fatal(err)
+			}
+			var reads atomic.Int32
+			l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) { reads.Add(1); return l.tree.readDir(d) }
+			l.rc.catchUp.mu.Lock()
+			l.rc.catchUp.lastLook = wallClock(time.Now().Add(2*time.Second - catchUpRepeat))
+			l.rc.catchUp.mu.Unlock()
+			l.tree.put(10, "second.mov", feedChild{inode: 13, size: 7})
+			if trusted {
+				l.rc.readListedFolders()
+			} else {
+				l.rc.promoteToScan("one")
+				l.rc.promoteToScan("two")
+			}
+			time.Sleep(time.Second)
+			if n := reads.Load(); n != 0 {
+				t.Errorf("%d reads before the minute is over", n)
+			}
+			time.Sleep(3 * time.Second)
+			want := int32(1)
+			if trusted {
+				want = 0
+			} else {
+				l.sees("media/second.mov", 7)
+			}
+			if n := reads.Load(); n != want {
+				t.Errorf("%d reads after the minute, want %d", n, want)
+			}
+		})
+	}
+}
+
+// However many gaps come within the minute, one look follows it.
+func TestManyGapsInAMinuteGetOneLook(t *testing.T) {
+	settleNetprofileLAN(t)
+	synctest.Test(t, func(t *testing.T) {
+		rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{})}
+		if _, err := rc.openPushSession(); err != nil {
+			t.Fatal(err)
+		}
+		rc.setEngagement(keyspaceDegraded)
+		var looks atomic.Int32
+		look := requeueFunc(func(uint64) { looks.Add(1) })
+		rc.keyspaceRequeue.Store(&look)
+		rc.store.listed.note("", time.Now()) // the volume's top folder
+		for range 5 {
+			rc.readListedFolders()
+			time.Sleep(time.Second)
+		}
+		time.Sleep(20 * time.Minute)
+		if n := looks.Load(); n != 2 {
+			t.Errorf("%d looks, want 2: at once, and after the minute", n)
+		}
+		close(rc.stopCh)
+		rc.background.Wait()
+		if err := rc.store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// The four times that waits of minutes are measured from are times of the day.
+// (Go leaves its own clock's reading out inside a synctest bubble, so this
+// needs a real run.)
+func TestPaceTimesAreTimesOfDay(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	if _, err := l.rc.store.ListChildrenForReadDir("media"); err != nil {
+		t.Fatal(err)
+	}
+	before := l.scans.Load()
+	l.srv.cut()
+	l.wait("the catch-up", func() bool { return l.scans.Load() > before && l.state() == keyspaceEnabled && !l.rc.catchUpPending() })
+	c := &l.rc.catchUp
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for name, at := range map[string]time.Time{"gap": c.lastGap, "start": c.lastStart, "end": c.lastEnd, "look": c.lastLook} {
+		if at.IsZero() || at != at.Round(0) {
+			t.Errorf("%s is measured with the clock that stands still in sleep: %v", name, at)
+		}
+	}
+}
+
+// Minutes are minutes of the day, not minutes awake: Go's own clock and its
+// timers stand still while a Mac sleeps.
+func TestPaceCountsSleep(t *testing.T) {
+	settleNetprofileLAN(t)
+	t.Setenv("JM_WAN_MODE", "1")
+	synctest.Test(t, func(t *testing.T) {
+		rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), syncNowCh: make(chan struct{}, 1), backstopChangedCh: make(chan struct{}, 1)}
+		var scans atomic.Int32
+		rc.testScanBatch = func(context.Context, string, string) ([]string, error) {
+			scans.Add(1)
+			return []string{"0"}, nil
+		}
+		session, err := rc.openPushSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut := func() {
+			rc.closePushSession(session, false)
+			rc.setEngagement(keyspaceDegraded)
+			rc.noteFeedGap(time.Now())
+			if session, err = rc.openPushSession(); err != nil {
+				t.Fatal(err)
+			}
+			rc.noteFeedSession(time.Now())
+			rc.requestCatchUp("test")
+		}
+		cut()
+		time.Sleep(2 * time.Minute)
+		c := &rc.catchUp
+		cut()
+		time.Sleep(time.Minute)
+		if n := scans.Load(); n != 1 {
+			t.Fatalf("%d SCANs, want 1: a far link has one in ten minutes", n)
+		}
+		// The Mac slept for a night: the time of day moved, the timer did not.
+		c.mu.Lock()
+		c.lastStart, c.lastEnd = c.lastStart.Add(-8*time.Hour), c.lastEnd.Add(-8*time.Hour)
+		c.mu.Unlock()
+		time.Sleep(31 * time.Second)
+		if n := scans.Load(); n != 2 {
+			t.Errorf("%d SCANs half a minute after the night, want 2", n)
+		}
+		close(rc.stopCh)
+		rc.background.Wait()
+		if err := rc.store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 // ---- readFeed ----

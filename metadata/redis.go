@@ -1571,8 +1571,7 @@ func (rc *RedisClient) finishScanBaseline(token scanBaselineToken) error {
 	rc.attrRetryMu.Unlock()
 	if rc.sessionActive {
 		rc.sessionClean = token.events == rc.eventGeneration
-		rc.scansDone.Add(1)
-		rc.setEngagement(keyspaceEnabled)
+		rc.listIsWholeLocked()
 	}
 	return nil
 }
@@ -1636,8 +1635,7 @@ func (rc *RedisClient) completeScanPublication(token scanBaselineToken, syncedAt
 	rc.attrRetryMu.Unlock()
 	if rc.sessionActive {
 		rc.sessionClean = token.events == rc.eventGeneration
-		rc.scansDone.Add(1)
-		rc.setEngagement(keyspaceEnabled)
+		rc.listIsWholeLocked()
 	}
 	published = true
 	return true, nil

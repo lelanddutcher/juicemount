@@ -506,6 +506,7 @@ func TestCatchUpWait(t *testing.T) {
 		{"far, first SCAN", &catchUp{sessionAt: now}, true, 0},
 		{"far, one cut soon after a SCAN", &catchUp{sessionAt: now, lastStart: now.Add(-4 * time.Minute), lastEnd: now.Add(-time.Minute), lastCost: 3 * time.Minute}, true, 6 * time.Minute},
 		{"far, one cut long after a SCAN", &catchUp{sessionAt: now, lastStart: now.Add(-time.Hour), lastEnd: now.Add(-time.Hour)}, true, 0},
+		{"far, the clock was set back", &catchUp{sessionAt: now, lastStart: now.Add(8 * time.Hour), lastEnd: now.Add(8 * time.Hour)}, true, 10 * time.Minute},
 		{"far, the link failed under the SCAN", &catchUp{sessionAt: now, lastStart: now, lastEnd: now, lastCost: time.Second, again: true, wasted: 1, resumes: true}, true, 5 * time.Second},
 	} {
 		if got := c.c.waitLocked(now, c.far); got != c.want {
