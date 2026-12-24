@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Checks of the test's own judgement: python3 two_macs_test.py"""
+import hashlib
 import unittest
 
 from agent import BLOCK, content, verify
-from drive import judge
+from drive import judge, known
 
 
 def save(sid, parent=None, path="f", ok=True):
@@ -42,6 +43,13 @@ class Verify(unittest.TestCase):
         self.assertIn("zeros", verify(one[:BLOCK] + bytes(BLOCK) + one[2 * BLOCK:])["bad"])
         self.assertIn("wrong bytes", verify(one[:BLOCK] + one[2 * BLOCK:3 * BLOCK] + one[2 * BLOCK:])["bad"])
         self.assertEqual(verify(b"")["bad"], "empty")
+
+
+class Token(unittest.TestCase):
+    def test_word_or_its_hash(self):
+        tokens = ["red", "sha256:" + hashlib.sha256(b"blue").hexdigest()]
+        for word, ok in (("red", True), ("blue", True), ("green", False), ("", False), (None, False), (tokens[1], False)):
+            self.assertEqual(known(word, tokens), ok, word)
 
 
 if __name__ == "__main__":

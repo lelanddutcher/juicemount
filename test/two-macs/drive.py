@@ -23,6 +23,7 @@ the Mac (a or b) and near, far or cut.
 """
 import argparse
 import collections
+import hashlib
 import json
 import os
 import random
@@ -498,7 +499,14 @@ class Run:
         self.verdict("mix, %g minutes" % self.o.minutes, folder, saves, extra_ok=not crashed, cuts=cuts, seed=self.o.seed, slowest_save_s=[round(x, 1) for x in slow[:3]], **({"driver_error": crashed} if crashed else {}))
 
 
-def meet(listen, token, names):
+def known(word, tokens):
+    """tokens are the lines of the token file: the word itself, or sha256:HEX of it."""
+    if not isinstance(word, str) or not word or word.startswith("sha256:"):
+        return False
+    return word in tokens or "sha256:" + hashlib.sha256(word.encode()).hexdigest() in tokens
+
+
+def meet(listen, tokens, names):
     host, port = listen.rsplit(":", 1)
     s = socket.create_server((host, int(port)))
     peers = {}
@@ -512,7 +520,7 @@ def meet(listen, token, names):
         except (ValueError, OSError):
             conn.close()
             continue
-        if hello.get("token") != token or hello.get("hello") not in names:
+        if not known(hello.get("token"), tokens) or hello.get("hello") not in names:
             conn.close()
             continue
         conn.settimeout(None)
@@ -529,7 +537,7 @@ def meet(listen, token, names):
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("--listen")
-    a.add_argument("--token", help="file with the word that every agent must say")
+    a.add_argument("--token", help="file with the words that an agent may say, one in a line, or sha256:HEX of a word")
     a.add_argument("--out", default="results")
     a.add_argument("--link", help="command that sets a Mac's link; gets the Mac and near, far or cut")
     a.add_argument("--skip", default="", help="ways to save that are left out, for example inplace,cp")
@@ -549,8 +557,8 @@ def main():
         a.error("name the cases: see same users open folder offline far mix (and --listen, --token)")
     os.makedirs(o.out, exist_ok=True)
     with open(o.token) as f:
-        token = f.read().strip()
-    run = Run(meet(o.listen, token, MACS + ("server",)), o)
+        tokens = f.read().split()
+    run = Run(meet(o.listen, tokens, MACS + ("server",)), o)
     for case in o.cases:
         try:
             getattr(run, "case_" + case)()

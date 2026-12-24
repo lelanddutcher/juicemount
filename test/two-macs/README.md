@@ -59,7 +59,8 @@ here says nothing about what a Mac keeps in its memory.
    the door" in `../remote-lab/README.md`) and name both Macs `near`.
 2. On each Mac: mount the lab's volume with JuiceMount. Use a test volume, never
    one with real files.
-3. On the Linux machine, with a file that holds a random word:
+3. On the Linux machine, with a file that holds a random word (or the line
+   `sha256:HEX` of a word that only the Mac knows):
 
    ```sh
    ./drive.py --listen 192.0.2.10:47100 --token word.txt --out results \
