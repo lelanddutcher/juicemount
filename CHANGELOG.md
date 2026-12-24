@@ -345,6 +345,8 @@
   password macOS hands the folder over. It does so only while nothing is mounted
   there and nothing but the hidden file is in it. `docs/mount-folder.md` has the
   two commands that remove the folder.
+- When a killed background process hangs in macOS and keeps the volume's lock, the
+  service's status says that the Mac must restart. Before, it only went on waiting.
 - When the volume goes away, the log says how long ago the Mac woke up and
   whether macOS had announced the unmount.
 - **Going back to 0.5.2 or older:** click "Stop everything" first. Without that,

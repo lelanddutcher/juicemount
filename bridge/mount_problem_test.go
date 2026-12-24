@@ -197,7 +197,7 @@ func TestHeldRecoveryIsAProblemWithAWayOut(t *testing.T) {
 	}
 	for status, kind := range map[string]string{
 		recoveryHeldByUnknown: mountProblemEarlier, recoveryHeldByOwner + ": x": mountProblemEarlier,
-		recoveryHeldByAdmission: mountProblemRestart, "waiting-nfs-retirement": "", "resumed": "", "held-no-confirmed-intent": "",
+		recoveryHeldByAdmission: mountProblemRestart, recoveryHeldByEnding + ": x": mountProblemRestart, "waiting-nfs-retirement": "", "resumed": "", "held-no-confirmed-intent": "",
 	} {
 		got := ""
 		if p := heldRecoveryProblem(status); p != nil {

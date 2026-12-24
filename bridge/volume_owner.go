@@ -23,6 +23,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
+	"github.com/lelanddutcher/juicemount/internal/procid"
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
 	"github.com/lelanddutcher/juicemount/internal/version"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
@@ -1253,6 +1254,7 @@ func runVolumeOwnerProcess() error {
 		if _, err := readOwnerRetirement(scope, intent); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("selected owner already has a retirement record or uncertain terminal state")
 		}
+		noteOwnerProcess(lifetime, intent, procid.Of(os.Getpid()))
 	}
 	server, err := servicecontrol.Listen(path)
 	if err != nil {
