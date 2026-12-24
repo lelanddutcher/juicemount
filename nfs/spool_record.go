@@ -469,7 +469,8 @@ func crcOfRange(f io.ReaderAt, start, end int64) (uint32, error) {
 //
 // A WRITE that asks to be safe itself (DATA_SYNC, FILE_SYNC) is no COMMIT. A
 // client sends one in the middle of a file too, when it cleans its cache. Only a
-// last block that is half full says something then.
+// last block that is half full says something then. And while a WRITE of the save
+// was told to come later, a client can ask for a COMMIT of the ones before it.
 //
 // A "._" file is the exception. The system writes the tags of a file into it one
 // after the other, each with its own COMMIT, and it is whole after each.
@@ -477,7 +478,7 @@ func (e *SpoolEntry) askedLocked(r *spoolRecord) bool {
 	if isAppleDoubleNFSPath(e.nfsPath) {
 		return r.Size > 0 && r.whole()
 	}
-	return !e.rec.goesOn && !e.rec.grown && r.Size > 0 && r.whole() &&
+	return !e.rec.goesOn && !e.rec.grown && r.Size > 0 && r.whole() && !e.awaitsWrite() &&
 		(r.Size < unaskedCommitMin && !e.rec.byWrite || r.Size%unaskedCommitBlock != 0)
 }
 

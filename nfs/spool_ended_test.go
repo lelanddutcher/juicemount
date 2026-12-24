@@ -464,6 +464,34 @@ func TestSilenceOfAClientThatWaitsSaysNothing(t *testing.T) {
 	}
 }
 
+// Nor does its COMMIT: it is for the WRITEs that had their answer. The one after
+// the last WRITE still means the end, and the save pays no flush for a mark.
+func TestCommitBeforeALateWriteDoesNotEndTheSave(t *testing.T) {
+	body := randomBytes(103, 180_244)
+	for _, all := range []bool{false, true} {
+		r := newCrashRig(t)
+		marks := countSyncs(t, &testMarkSync)
+		e := r.create("copy.mov")
+		r.write(e, 0, body[:128<<10])
+		e.awaitWrite(1, &byteRange{128 << 10, 180_244}, time.Now().Add(refusedWriteGap))
+		r.commit(e)
+		if all {
+			r.write(e, 128<<10, body[128<<10:])
+			e.writeArrived(1, &byteRange{128 << 10, 180_244})
+			r.commit(e)
+		}
+		if *marks != 0 {
+			t.Errorf("%d flushes for marks", *marks)
+		}
+		if report := r.start(false); report.WritingResumed == 1 != all {
+			t.Fatalf("all=%v: %+v", all, report)
+		}
+		if all {
+			wantRow(t, r.closed("copy.mov"), metadata.DrainReady, body)
+		}
+	}
+}
+
 // Dates cost one flush together, and a power cut after it keeps each of them, of
 // a save that is open and of one that waits for its upload.
 func TestDatesShareOneFlush(t *testing.T) {
