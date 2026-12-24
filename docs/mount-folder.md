@@ -26,6 +26,22 @@ time, or at the next login.
 JuiceMount mounts the volume again by itself only when nobody ejected it: after a crash of its service, when the volume had
 stopped answering, or when macOS dropped it while the Mac slept. When JuiceMount cannot tell, it takes the volume for ejected.
 
+## Two accounts on one Mac
+
+The folder belongs to the account that mounted the volume first, and it stays when that account logs out. When another account
+mounts a volume of the same name, JuiceMount says who owns the folder. Click **Mount Now** and type the password of an
+administrator: macOS then gives the folder to this account. That happens only while nothing is mounted there and the folder is
+empty but for the hidden file. JuiceMount never takes over a folder with other files in it. The first account gets the folder back
+in the same way.
+
+An administrator can also remove the folder in Terminal, while the volume is not mounted. The second command refuses a folder that
+still holds files:
+
+```sh
+sudo rm /Volumes/<name>/.juicemount-mount-point
+sudo rmdir /Volumes/<name>
+```
+
 ## Going back to JuiceMount 0.5.2 or older
 
 Older versions refuse a folder with a file in it. Click **Stop everything** before you install the older version: that takes the

@@ -2,6 +2,7 @@ package nfscustody
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -230,6 +231,22 @@ func TestRenameNeverReplaces(t *testing.T) {
 	}
 }
 
+// The folder in the home is new each time. A file of the same name that somebody
+// puts there while the files move is still not replaced, and nothing is mounted.
+func TestFoundFilesNeverReplaceAKeptFile(t *testing.T) {
+	f := newMountFolder(t)
+	f.put("clip.mov", "from the mount folder")
+	err := f.guard().prepare(keptPlace{home: f.home, now: f.now, announce: func(place string) {
+		if err := os.WriteFile(filepath.Join(place, "clip.mov"), []byte("somebody's"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	var occupied *OccupiedError
+	if !errors.As(err, &occupied) || !slices.Equal(f.kept(), []string{"clip.mov=somebody's"}) || !slices.Contains(f.names(f.path), "clip.mov") {
+		t.Fatalf("%v; kept %v, in the folder %v", err, f.kept(), f.names(f.path))
+	}
+}
+
 // Only an empty ordinary file of this user is the marker. Anything else of that
 // name is somebody's file.
 func TestMarkerOfAnotherKindIsAFoundFile(t *testing.T) {
@@ -417,16 +434,86 @@ func TestStartCommandPreparesTheFolder(t *testing.T) {
 }
 
 // A folder of root with files in it: no password prompt for a change that the
-// helper then refuses.
+// helper then refuses. The marker of another account is no such file.
 func TestOccupiedFolderOfRootAsksForNoPassword(t *testing.T) {
 	f := newMountFolder(t)
-	if err := occupiedRootFolder(f.path); err != nil {
+	if err := occupiedFolder(f.path); err != nil {
+		t.Fatal(err)
+	}
+	f.put(MountMarker, "")
+	if err := occupiedFolder(f.path); err != nil {
 		t.Fatal(err)
 	}
 	f.put("cut.mov", "frames")
 	var occupied *OccupiedError
-	if err := occupiedRootFolder(f.path); !errors.As(err, &occupied) || !strings.Contains(err.Error(), "cut.mov") {
+	if err := occupiedFolder(f.path); !errors.As(err, &occupied) || !strings.Contains(err.Error(), "cut.mov") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// The administrator step takes a folder over only when nothing of anybody is in
+// it: no file at all, or the empty marker.
+func TestOnlyAFreeFolderIsHandedOver(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		fill         func(*mountFolder) error
+		free, marked bool
+	}{
+		{"empty", func(*mountFolder) error { return nil }, true, false},
+		{"the marker", func(f *mountFolder) error { f.put(MountMarker, ""); return nil }, true, true},
+		{"a marker with text", func(f *mountFolder) error { f.put(MountMarker, "x"); return nil }, false, false},
+		{"a file", func(f *mountFolder) error { f.put("a", ""); return nil }, false, false},
+		{"a file beside the marker", func(f *mountFolder) error { f.put(MountMarker, ""); f.put(".DS_Store", ""); return nil }, false, false},
+		{"a folder", func(f *mountFolder) error { return os.Mkdir(filepath.Join(f.path, MountMarker), 0o700) }, false, false},
+		{"a link", func(f *mountFolder) error { return os.Symlink("x", filepath.Join(f.path, MountMarker)) }, false, false},
+		{"a marker with a second name", func(f *mountFolder) error {
+			f.put(MountMarker, "")
+			return os.Link(filepath.Join(f.path, MountMarker), filepath.Join(f.home, "b"))
+		}, false, false},
+	} {
+		f := newMountFolder(t)
+		if err := tc.fill(f); err != nil {
+			t.Fatal(err)
+		}
+		before := f.names(f.path)
+		marked, err := freeToHandOver(f.guard().leaf)
+		if (err == nil) != tc.free || marked != tc.marked || !slices.Equal(f.names(f.path), before) {
+			t.Errorf("%s: marked=%v %v", tc.name, marked, err)
+		}
+	}
+}
+
+// Another account's folder is named with its owner and what helps, before the
+// password and after a refusal.
+func TestAFolderOfAnotherAccountIsNamed(t *testing.T) {
+	f := newMountFolder(t)
+	me := uint32(os.Getuid())
+	if foreignFolder(f.path, me) != nil || foreignFolder("/", me) != nil || foreignFolder(filepath.Join(f.path, "gone"), me+1) != nil {
+		t.Fatal("our folder, the system's or none is not another account's")
+	}
+	owner := accountName(me)
+	if owner == "" || accountName(4000000001) != "with the number 4000000001" {
+		t.Fatalf("names %q %q", owner, accountName(4000000001))
+	}
+	var foreign *ForeignFolderError
+	cause := errors.New("cause")
+	if err := needsAdministrator(f.path, me+1, cause); !errors.Is(err, ErrNeedsAdministrator) || !errors.As(err, &foreign) || foreign.Refused ||
+		!strings.Contains(err.Error(), "account "+owner) || !strings.Contains(err.Error(), "Mount Now") {
+		t.Fatal(err)
+	}
+	if err := needsAdministrator(f.path, me, cause); !errors.Is(err, ErrNeedsAdministrator) || !errors.Is(err, cause) || errors.As(err, &foreign) {
+		t.Fatal(err)
+	}
+
+	req := testProvisionRequest()
+	req.Path, req.UID = f.path, me+1
+	raw, err := json.Marshal(provisionReceipt{Request: req, State: "refused", NoEffects: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Controller{}
+	if err := c.finishProvision(req, raw, nil, nil, nil); !errors.As(err, &foreign) || !foreign.Refused || !c.provisionSettled || !strings.Contains(err.Error(), "account "+owner) {
+		t.Fatal(err)
 	}
 }
 
