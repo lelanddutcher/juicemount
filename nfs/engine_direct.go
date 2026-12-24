@@ -171,7 +171,7 @@ var errNoHelper = fmt.Errorf("no engine helper: %w", syscall.EIO)
 // expected (blipParkWindow): the read is good a moment later. An error would end the
 // program, and a database would call its file damaged.
 func (e *DirectEngine) restarts(err error) bool {
-	if err == nil || !blipParkEnabled || !e.lost(err, e.epoch.Load()) {
+	if err == nil || !blipParkEnabled || !e.lost(err) {
 		return false
 	}
 	at := e.awayAt.Load()

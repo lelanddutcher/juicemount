@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,8 +33,8 @@ import (
 //   - A helper that died is started again within seconds. The request waits for it and
 //     sends its change again: the same bytes to the same place. An error would make
 //     macOS throw the bytes away, and `echo >>` does not even tell the person.
-//   - The handle is opened for each request and never kept. It costs one round trip,
-//     and an old handle would keep the length that the file had before a teammate's
+//   - The handle is opened for each request, beside the look at the name, and never
+//     kept: an old handle would keep the length that the file had before a teammate's
 //     change (juicefs patch 0045).
 
 const (
@@ -80,15 +81,43 @@ func (jfs *juiceFS) openInPlace(filename string) (*inPlaceFile, error) {
 	ctx, cancel := foregroundCtx() // the caller answers before that (turnOpenWait)
 	defer cancel()
 	err := f.steady(ctx, func() error {
+		// The list of the app knows the file. To open it while the look at its name is
+		// under way saves a round trip. Another file there is closed again, unchanged.
+		ahead := make(chan WriteHandle, 1)
+		var guess uint64
+		if row := h.store.LookupByPath(strings.TrimPrefix(path.Clean("/"+filename), "/")); row != nil && !h.store.SavedOver(row.Inode, row.Path) {
+			if on, known := h.store.FileOnVolume(row.Inode); known {
+				guess = on
+			}
+		}
+		go func() {
+			var w WriteHandle
+			if guess != 0 {
+				w, _ = f.openInode(ctx, guess)
+			}
+			ahead <- w
+		}()
 		parent, name, a, err := jfs.findInPlace(ctx, f.eng, filename)
+		if err == nil && !a.Mode.IsRegular() {
+			err = notRegular(a.Mode)
+		}
+		if err != nil || a.Ino != guess {
+			go func() {
+				if w := <-ahead; w != nil {
+					w.Close()
+				}
+			}()
+		}
 		if err != nil {
 			return err
 		}
-		if !a.Mode.IsRegular() {
-			return notRegular(a.Mode)
-		}
 		f.parent, f.name, f.ino = parent, name, a.Ino
 		f.see(a)
+		if a.Ino == guess {
+			if f.h = <-ahead; f.h != nil {
+				return nil
+			}
+		}
 		return f.open(ctx)
 	})
 	if err != nil {
@@ -150,8 +179,8 @@ func pauseInPlace(ctx context.Context) bool {
 }
 
 // lost reports that err is not an answer of the helper: there is none, or it died before
-// it answered. epoch is that of the handle that was used.
-func (e *DirectEngine) lost(err error, epoch uint64) bool {
+// it answered.
+func (e *DirectEngine) lost(err error) bool {
 	if e.closed.Load() {
 		return false
 	}
@@ -160,7 +189,7 @@ func (e *DirectEngine) lost(err error, epoch uint64) bool {
 		return true
 	}
 	if _, answered := hybridErr(err); answered {
-		return err == syscall.EBADF && epoch != e.epoch.Load() // a handle of the one before
+		return false
 	}
 	var socket net.Error
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, enginehost.ErrClosed) ||
@@ -173,16 +202,12 @@ func (e *DirectEngine) lost(err error, epoch uint64) bool {
 func (f *inPlaceFile) steady(ctx context.Context, step func() error) error {
 	var since time.Time
 	for {
-		epoch := f.eng.epoch.Load()
-		if f.h != nil {
-			epoch = f.h.Epoch()
-		}
 		err := step()
 		if err == nil {
 			return nil
 		}
 		f.seen = nil
-		if ctxEnd(ctx) == nil && f.eng.lost(err, epoch) {
+		if ctxEnd(ctx) == nil && f.eng.lost(err) {
 			if since.IsZero() {
 				since = time.Now()
 			}
@@ -203,16 +228,22 @@ func (f *inPlaceFile) see(a EngineMetaAttr) {
 	f.seen, f.seenAt = &engineFileInfo{name: f.name, a: a}, time.Now()
 }
 
-func (f *inPlaceFile) open(ctx context.Context) error {
-	h, err := onLane(ctx, func() (WriteHandle, error) {
-		h, _, err := f.eng.OpenWrite(ctx, NodeRef{Ino: f.ino}, wire.OpenFlagWrite)
-		return h, err
+func (f *inPlaceFile) openInode(ctx context.Context, ino uint64) (WriteHandle, error) {
+	return onLane(ctx, func() (WriteHandle, error) {
+		h, _, err := f.eng.OpenWrite(ctx, NodeRef{Ino: ino}, wire.OpenFlagWrite)
+		if err != nil {
+			return nil, err
+		}
+		return h, nil
 	})
-	if err != nil {
-		return err
+}
+
+func (f *inPlaceFile) open(ctx context.Context) error {
+	h, err := f.openInode(ctx, f.ino)
+	if err == nil {
+		f.h = h
 	}
-	f.h = h
-	return nil
+	return err
 }
 
 // drop gives up a handle after a failure. Its close sends what the helper still has,

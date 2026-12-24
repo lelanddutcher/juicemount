@@ -431,6 +431,86 @@ func TestALineCostsFewRoundTrips(t *testing.T) {
 	}
 }
 
+// The look at the name and the open are one trip: they run at the same time.
+func TestAFileIsOpenedWhileItsNameIsLookedAt(t *testing.T) {
+	a, c, fh := folderApp(t, []byte("1"))
+	opens := make(chan struct{})
+	var once, look sync.Once
+	alone := false
+	f := func(op string) error {
+		switch op {
+		case "openwrite":
+			once.Do(func() { close(opens) })
+		case "lookup":
+			look.Do(func() {
+				select {
+				case <-opens:
+				case <-time.After(10 * time.Second):
+					alone = true
+				}
+			})
+		}
+		return nil
+	}
+	a.helper().onCall.Store(&f)
+	if st, _ := c.call("WRITE", writeCallAt(fh, 1, oneLine)); st != stOK || alone {
+		t.Errorf("the line: %d; the open waited for the look: %v", st, alone)
+	}
+	a.closed()
+}
+
+// What the helper says about a file that went away, or about a server that is slow, has
+// the same answer as with the mount.
+func TestAnswersOfAHelperInTheMiddleOfAChange(t *testing.T) {
+	body := patternedPayload(9000, 3)
+	for _, tc := range []struct {
+		name, op string
+		do       func(a *timeoutApp) error
+		want     uint32
+	}{
+		{"deleted before the bytes", "write", func(a *timeoutApp) error { _ = os.Remove(filepath.Join(a.dir, "nas/x")); return syscall.EBADF }, stIO},
+		{"deleted before the flush", "fsync", func(a *timeoutApp) error { _ = os.Remove(filepath.Join(a.dir, "nas/x")); return syscall.ENOENT }, stIO},
+		{"the server is slow", "fsync", func(*timeoutApp) error { return syscall.ETIMEDOUT }, stJukebox},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, c, fh := folderApp(t, body)
+			a.helper().at(tc.op, 1, func() error { return tc.do(a) })
+			if st := c.writeOnceAt(fh, 9000, oneLine); st != tc.want {
+				t.Errorf("the line: %d, want %d", st, tc.want)
+			}
+			a.own("x").finish(nil)
+			a.closed()
+		})
+	}
+}
+
+// A teammate moves the folder and puts another file at the name in it. This Mac still has
+// the old list, and the number of the folder leads to the moved one. The line does not go
+// into the other file.
+func TestAChangeInAFolderThatWasMovedAway(t *testing.T) {
+	a, c, _ := folderApp(t, []byte("1"))
+	if _, err := c.v.Mkdir("/d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fh := a.onVolume(c, "/d/x", patternedPayload(9000, 3))
+	theirs := patternedPayload(20000, 4)
+	nas := func(name string) string { return filepath.Join(a.dir, "nas", name) }
+	for _, step := range [][2]string{{"d", "e"}, {"e/x", "e/x.old"}} {
+		if err := os.Rename(nas(step[0]), nas(step[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.replaceThere("e/x", theirs)
+	time.Sleep(inPlaceLooks)
+	c.end = time.Now().Add(2 * time.Second)
+	if st, _ := c.call("WRITE", writeCallAt(fh, 9000, oneLine)); st == stOK {
+		t.Error("the line is told as written")
+	}
+	if got := a.volume("e/x"); !bytes.Equal(got, theirs) {
+		t.Errorf("the other file has %d bytes, want %d", len(got), len(theirs))
+	}
+}
+
 // One program writes, cuts, writes and makes longer; a teammate changes the start of the
 // same file between the steps. Everything ends in the order of the program, and another
 // open file sees each step at once.
