@@ -85,6 +85,7 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `pinchange` | Pin a folder of 20 files, 10 times. During each pin the teammate changes something beside them (`-change`). | All 20 get ready in every round, and every read gives the right bytes, at the end also with the link cut. |
 | `folders` | Read a 4 GiB file that stays open and 100 small files once a second, all from the local disk, while the teammate makes a folder every second elsewhere. | Every read gives the right bytes. The numbers are what counts: the times of the reads, and `from_unix` and `to_unix` to count the questions in the log of Redis (`MONITOR`). |
 | `reopen` | Read 100 small files from the local disk, one after the other, again after a pause (`-settle`, 31 s) in which the server's lists of their blocks got too old to trust. `-rounds` times. | Every read gives the right bytes. The numbers are what counts: the seconds for the 100 files. |
+| `offlinesave` | Cut the link. Save by rename over files of the server, as macOS does: with "._" files, with a file that is open, twice, and `cp` over a file. First before the app knows that it is offline, then offline. Bring the link back. | Offline each call works in less than 1 s. The server ends with the last save of each file and no other name. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
 
 90 s is how long the server lets a read wait for a lost backend

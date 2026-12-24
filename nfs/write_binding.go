@@ -476,7 +476,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if err != nil {
 		return 0, req.sendAgain(f.name, err) // no byte is written yet
 	}
-	op.blockReads()
+	op.blockReadsOf(m.TargetEOF == oldEOF)
 	op.poison = true
 	defer f.settleFailedMutation(op)
 	if hook := f.handler.testBeforeInPlaceMutation; hook != nil {

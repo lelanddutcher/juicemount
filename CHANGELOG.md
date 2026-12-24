@@ -4,6 +4,23 @@
 
 ### App
 
+- Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
+  to `X`. Offline, that save blocked the app until the link was back, or ended
+  with an I/O error or "Operation not permitted", because the app asked the
+  server to delete or rename files that were only on this Mac. Now such a save
+  ends at once, also with Finder tags, over a file that another app has open,
+  and several times in a row. When the link is back the server gets the last
+  save. If a teammate changed the file meanwhile, that change stays and the save
+  becomes a conflict copy beside it.
+- Offline, deleting or renaming a file that is on the server answers at once
+  with "Device not configured" and changes nothing. It waited for a minute or
+  more before. Deleting a file that an app still has open shows no error, and
+  the file stays: macOS does not tell the server that it means a delete.
+- Offline, `cp` over a file that is on the server no longer hangs. macOS first
+  reads the Finder data of that file (`._X`), and the app waited for the server
+  although it had the data in memory. A file that is not on this Mac now says
+  "Device not configured" at once, where some reads said "try later" until the
+  link was back.
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole
@@ -160,10 +177,15 @@
 - Changing many bytes inside a file that is on the server no longer takes minutes.
   macOS sends many writes of a file at once. JuiceMount took one and told the
   others to come back later, and macOS then waited up to 30 s before each next
-  try: after 2 minutes 9 of 58 MB were done, also on a fast network. Now the
-  writes wait in line and go one after another, and copies of other files go on. A
-  look at the file during a long save (Finder, another application) gets its
-  answer between two writes instead of "come back later".
+  try. On a Mac with a fast network, 58 MB were not done after 2 minutes; now they
+  take 3 to 5 s. The writes wait in line and go one after another, and copies of
+  other files go on. Finder and `ls -l` show the file during such a save instead
+  of waiting for its end.
+- A teammate no longer gets an I/O error at the end of a file, or its old contents
+  under the new date, right after this Mac saved it. When a program renamed a save
+  that was not uploaded yet, JuiceMount told the other Macs its new size at once,
+  while the server still had the former version. The other Macs now ask the server
+  what is there.
 - A write through a file that is still open no longer lands in another file that
   took its name. The application gets "stale file handle" and nothing is written.
 - When macOS sends a rename again because the answer was late, the save is no

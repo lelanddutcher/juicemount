@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"syscall"
@@ -13,6 +14,12 @@ import (
 // acceptOfflineReplacement owns the complete local save boundary. It never
 // cancels a destination or touches FUSE. Accepted images remain queued until
 // conditional remote publication can compare the persisted original graph.
+//
+// handled is false when this Mac does not know the original's block list (it was
+// not read since the start of the app), when the save is partly on the volume, or
+// when nothing would publish an accepted image. The save then waits as an ordinary
+// upload that replaces the file which the mirror shows (offline_names.go). It was
+// answered "try later" before, for as long as the Mac was offline.
 func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry, op *namespaceOperation) (bool, error) {
 	h := jfs.handler
 	s := h.spool.Load()
@@ -21,14 +28,17 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 	if s == nil || h.mountless() || !pin.IsOffline() || source == nil || destination == nil || source.Path == destination.Path || !source.LocalOnly || source.IsDir || source.Mode.Type() != 0 || destination.IsDir || destination.Mode.Type() != 0 {
 		return false, nil
 	}
+	if d := h.drainer.Load(); d != nil && (d.replacementDispatch == nil || !d.replacementDispatch.enabled) {
+		return false, nil
+	}
 	refuse := func(err error) (bool, error) { return true, fmt.Errorf("offline replacement: %w", err) }
 	b := h.cacheBinding.Load()
 	if b == nil || b.session == nil || b.paths == nil || b.identityRefused.Load() {
-		return refuse(syscall.EAGAIN)
+		return false, nil
 	}
 	binding, ok := b.session.SnapshotBinding()
 	if !ok {
-		return refuse(syscall.EAGAIN)
+		return false, nil
 	}
 	w := metadata.SpoolReplacementWitness{Version: 1, Source: source.Version, CurrentDestination: destination.Version, Binding: metadata.CachePathBinding{Digest: binding.Backend, FormatUUID: binding.UUID}}
 	var graph cache.ContentGraphExport
@@ -36,6 +46,9 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 	var err error
 	if destination.LocalOnly {
 		prior, err = s.meta.LookupByPath(destination.Path)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil // uploaded, and not seen in a listing yet
+		}
 		if err != nil {
 			return refuse(err)
 		}
@@ -43,7 +56,10 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 		if err != nil {
 			return refuse(err)
 		}
-		if witness == nil || witness.Binding != w.Binding {
+		if witness == nil {
+			return false, nil // an ordinary save waits there
+		}
+		if witness.Binding != w.Binding {
 			return refuse(syscall.EAGAIN)
 		}
 		w.PredecessorRowID = prior.ID
@@ -51,23 +67,23 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 	} else {
 		reader := h.cacheReader.Load()
 		if reader == nil {
-			return refuse(syscall.EAGAIN)
+			return false, nil
 		}
 		selected, ok := reader.VolumeBinding()
 		if !ok || selected != binding {
-			return refuse(syscall.EAGAIN)
+			return false, nil
 		}
 		identity, ok := h.store.LookupCachedFileIdentity(destination.Path)
 		if !ok || identity.Version != destination.Version {
-			return refuse(syscall.EAGAIN)
+			return false, nil
 		}
 		w.Destination, ok = b.paths.SnapshotEligibleCachePath(w.Binding, identity)
 		if !ok {
-			return refuse(syscall.EAGAIN)
+			return false, nil
 		}
 		graph, err = reader.ExportContentGraph(identity.Inode, cache.ResidentAttr{Size: identity.Size, MtimeNS: identity.MtimeNS, Valid: true})
 		if err != nil {
-			return refuse(err)
+			return false, nil //nolint:nilerr // the block list is not known
 		}
 		w.Graph, w.GraphDigest = graph.Canonical(), graph.Digest
 	}
@@ -91,6 +107,9 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 	defer e.streamAdmission.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if prior == nil && !e.retired.Load() && !e.readBlocked.Load() && e.nfsPath == source.Path && (e.punchedEnd != 0 || e.streamDest != "" || e.contiguousEnd != e.writtenEnd) {
+		return false, nil
+	}
 	if e.retired.Load() || e.readBlocked.Load() || e.replacement != nil || e.refcount != 0 || e.punchedEnd != 0 || e.streamDest != "" || e.contiguousEnd != e.writtenEnd || s.hasPendingBoundContinuation(e.id) || e.nfsPath != source.Path {
 		return refuse(syscall.EAGAIN)
 	}

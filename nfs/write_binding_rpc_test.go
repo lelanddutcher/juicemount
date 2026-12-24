@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,9 +86,10 @@ func TestWriteBindingRPCActiveMutationRetriesAndPoisonFails(t *testing.T) {
 	handle := jfs.handler.ToHandle(jfs, []string{"take.mov"})
 	address := bindingRPCAddress(t, jfs.handler)
 	paused, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
 	jfs.handler.testAfterInPlaceMutation = func(_, op string) {
 		if op == "write" {
-			close(paused)
+			once.Do(func() { close(paused) })
 			<-resume
 		}
 	}
@@ -112,6 +114,12 @@ func TestWriteBindingRPCActiveMutationRetriesAndPoisonFails(t *testing.T) {
 		Count  uint32
 	}{handle, 0, 4}
 	attrArgs := struct{ Handle []byte }{handle}
+	// A look is answered at once: the size does not change. A second WRITE and a
+	// READ wait for the first WRITE (write_turn.go).
+	if status, err := bindingRPCStatus(address, nfslib.NFSProcedureGetAttr, attrArgs); err != nil || status != uint32(nfslib.NFSStatusOk) {
+		t.Errorf("getattr during the write: status=%d err=%v, want OK", status, err)
+	}
+	behind := make(chan string, 2)
 	for _, tc := range []struct {
 		name string
 		proc nfslib.NFSProcedure
@@ -119,18 +127,27 @@ func TestWriteBindingRPCActiveMutationRetriesAndPoisonFails(t *testing.T) {
 	}{
 		{"write", nfslib.NFSProcedureWrite, bindingWriteArgs{Handle: handle, Count: 4, Data: []byte("next")}},
 		{"read", nfslib.NFSProcedureRead, readArgs},
-		{"getattr", nfslib.NFSProcedureGetAttr, attrArgs},
 	} {
-		status, err := bindingRPCStatus(address, tc.proc, tc.args)
-		if err != nil || status != uint32(nfslib.NFSStatusJukebox) {
-			t.Errorf("active %s status=%d err=%v, want JUKEBOX", tc.name, status, err)
-		}
+		go func() {
+			status, err := bindingRPCStatus(address, tc.proc, tc.args)
+			if err != nil || status != uint32(nfslib.NFSStatusOk) {
+				t.Errorf("%s behind the write: status=%d err=%v, want OK", tc.name, status, err)
+			}
+			behind <- tc.name
+		}()
+	}
+	select {
+	case name := <-behind:
+		t.Errorf("the %s did not wait for the write", name)
+	case <-time.After(300 * time.Millisecond):
 	}
 	close(resume)
 	first := <-done
 	if first.err != nil || first.status != uint32(nfslib.NFSStatusOk) {
 		t.Fatalf("first write status=%d err=%v", first.status, first.err)
 	}
+	<-behind
+	<-behind
 	jfs.handler.testAfterInPlaceMutation = nil
 	// The second trigger keeps the failed write from being settled.
 	if _, err := store.DB().Exec(`CREATE TRIGGER fail_rpc_size BEFORE UPDATE OF size ON entries BEGIN SELECT RAISE(FAIL, 'RPC publication failure'); END;

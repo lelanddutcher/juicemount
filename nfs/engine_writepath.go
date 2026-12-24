@@ -3,6 +3,7 @@ package nfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 )
 
 // Engine-direct step 5 (Issue #120): the handler's namespace and attribute
@@ -86,8 +88,23 @@ func foregroundCtx() (context.Context, context.CancelFunc) {
 // foregroundErr turns an ended deadline into the retryable answer (JUKEBOX): any
 // other error is the volume's and stays as it is.
 func foregroundErr(err error) error {
+	if errors.Is(err, enginehost.ErrCallEnded) {
+		return errCallEnded
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return errFUSETimeout
+	}
+	return err
+}
+
+// errCallEnded is an errFUSETimeout of a delete or rename that has no later effect:
+// the helper said that its call is over, or the change was never sent.
+var errCallEnded = fmt.Errorf("%w: the call has ended", errFUSETimeout)
+
+// notSent is foregroundErr of a look before the change.
+func notSent(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errCallEnded
 	}
 	return err
 }
@@ -135,21 +152,24 @@ func (h *JuiceMountHandler) writeParent(ctx context.Context, me MetaEngine, rel 
 	return ref, base, err
 }
 
+// Calls that go through the mount. Tests put a mount there that does not answer.
+var mountRename, mountRemove, mountOpen = os.Rename, os.Remove, os.OpenFile
+
 // fsRename is os.Rename of two volume paths.
 func (h *JuiceMountHandler) fsRename(oldrel, newrel string) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		return os.Rename(path.Join(h.fusePath, oldrel), path.Join(h.fusePath, newrel))
+		return mountRename(path.Join(h.fusePath, oldrel), path.Join(h.fusePath, newrel))
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
 	op, ob, err := h.writeParent(ctx, me, oldrel)
 	if err != nil {
-		return foregroundErr(err)
+		return notSent(err)
 	}
 	np, nb, err := h.writeParent(ctx, me, newrel)
 	if err != nil {
-		return foregroundErr(err)
+		return notSent(err)
 	}
 	return foregroundErr(we.Rename(ctx, op, ob, np, nb, 0))
 }
@@ -158,18 +178,18 @@ func (h *JuiceMountHandler) fsRename(oldrel, newrel string) error {
 func (h *JuiceMountHandler) fsRemove(rel string) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		return os.Remove(path.Join(h.fusePath, rel))
+		return mountRemove(path.Join(h.fusePath, rel))
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
 	parent, base, err := h.writeParent(ctx, me, rel)
 	if err != nil {
-		return foregroundErr(err)
+		return notSent(err)
 	}
 	a, err := me.Lookup(ctx, parent, base)
 	switch {
 	case err != nil:
-		return foregroundErr(err)
+		return notSent(err)
 	case a.Mode.IsDir():
 		return foregroundErr(we.Rmdir(ctx, parent, base))
 	}

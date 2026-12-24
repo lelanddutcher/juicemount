@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -378,4 +380,120 @@ func TestTheLineOfAFileHasTwoLimits(t *testing.T) {
 	if g.waiters != 0 || g.looks != 0 || g.inFlight != 0 || len(g.lanes) != 0 {
 		t.Errorf("left: %d waiters, %d looks, %d in flight, %d lines", g.waiters, g.looks, g.inFlight, len(g.lanes))
 	}
+}
+
+// While a WRITE inside a file runs, GETATTR and LOOKUP show the file as it was.
+// While one makes it longer they wait, and so does every READ.
+func TestALookDoesNotWaitForAWriteInsideTheFile(t *testing.T) {
+	for _, longer := range []bool{false, true} {
+		runOldHandleCases(t, map[string]func(x *oldHandleCase){fmt.Sprint("longer=", longer): func(x *oldHandleCase) {
+			body := x.uploadedFile()
+			fh, off, want := x.c.handleOf(x.T, x.name), int64(0), uint64(len(body))
+			if longer {
+				off, want = int64(len(body)), want+uint64(len(oneLine))
+			}
+			began, free := make(chan struct{}), make(chan struct{})
+			x.p.srv.Handler().testBeforeInPlaceMutation = func(string, string) error { close(began); <-free; return nil }
+			wrote := make(chan error, 1)
+			writer := x.p.dial()
+			go func() {
+				status, err := writer.writeOnce(fh, off, oneLine)
+				if status != 0 {
+					err = errors.Join(err, fmt.Errorf("status %d", status))
+				}
+				wrote <- err
+			}()
+			<-began
+			answers := make(chan string, 4)
+			for name, call := range map[string]func(c *saveClient) (uint32, error){
+				"GETATTR": func(c *saveClient) (uint32, error) { return c.getAttrOnce(fh) },
+				"LOOKUP": func(c *saveClient) (uint32, error) {
+					info, _, err := c.v.Lookup(x.name, false)
+					if err == nil && uint64(info.Size()) != want {
+						err = fmt.Errorf("%d bytes, want %d", info.Size(), want)
+					}
+					return 0, err
+				},
+				"READ": func(c *saveClient) (uint32, error) { return c.readOnce(fh, 0, 10) },
+			} {
+				c := x.p.dial()
+				go func() {
+					status, err := call(c)
+					if status != 0 || err != nil {
+						x.Errorf("%s: status %d, %v", name, status, err)
+					}
+					answers <- name
+				}()
+			}
+			var now []string
+			for end := time.After(time.Second); end != nil; {
+				select {
+				case name := <-answers:
+					now = append(now, name)
+				case <-end:
+					end = nil
+				}
+			}
+			close(free)
+			for range 3 - len(now) {
+				<-answers
+			}
+			slices.Sort(now)
+			if longer && len(now) != 0 || !longer && !slices.Equal(now, []string{"GETATTR", "LOOKUP"}) {
+				x.Errorf("answered while the WRITE ran: %v", now)
+			}
+			if err := <-wrote; err != nil {
+				x.Errorf("the WRITE: %v", err)
+			}
+		}})
+	}
+}
+
+// The open of a request that timed out goes on and owns the name. The WRITEs that
+// come next wait for its end, and so do the looks.
+func TestAWriteWaitsForAnOpenThatTimedOut(t *testing.T) {
+	runOldHandleCases(t, map[string]func(x *oldHandleCase){"": func(x *oldHandleCase) {
+		x.uploadedFile()
+		fh := x.c.handleOf(x.T, x.name)
+		lateOpen := func() {
+			late := x.p.srv.Handler().namespace.begin([]string{x.name})
+			if late == nil {
+				x.Fatal("the name is not free")
+			}
+			time.AfterFunc(500*time.Millisecond, func() { late.finish(nil) })
+		}
+		lateOpen()
+		var wg sync.WaitGroup
+		for i := range 3 {
+			c := x.p.dial()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if status, err := c.writeOnce(fh, 0, oneLine); status != 0 || err != nil {
+					x.Errorf("WRITE %d: status %d, %v", i, status, err)
+				}
+			}()
+		}
+		wg.Wait()
+		lateOpen()
+		if status, err := x.c.readOnce(fh, 0, 10); status != 0 || err != nil {
+			x.Errorf("a READ behind the open: status %d, %v", status, err)
+		}
+		x.nothingInTheLine()
+	}})
+}
+
+// A WRITE that has the turn waits longer for its own open than other changes do.
+func TestAWriteWithTheTurnWaitsForItsOpen(t *testing.T) {
+	runOldHandleCases(t, map[string]func(x *oldHandleCase){"": func(x *oldHandleCase) {
+		x.uploadedFile()
+		fh := x.c.handleOf(x.T, x.name)
+		x.p.srv.Handler().testWriteFDStat = func(f *os.File) (os.FileInfo, error) {
+			time.Sleep(lanFUSEStatTimeout + 400*time.Millisecond)
+			return f.Stat()
+		}
+		if status, err := x.c.writeOnce(fh, 0, oneLine); status != 0 || err != nil {
+			x.Errorf("a WRITE with a slow open: status %d, %v", status, err)
+		}
+	}})
 }
