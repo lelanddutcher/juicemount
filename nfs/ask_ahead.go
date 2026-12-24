@@ -161,10 +161,11 @@ func (h *JuiceMountHandler) askAheadRename(oldpath, newpath string, source, dest
 	done := make(chan struct{})
 	// The lane takes one message at a time, and the wait for it has no bound
 	// of its own. The rename does not wait longer than the exchange may take.
-	late := time.NewTimer(askAheadTimeout)
+	timeout := askAheadTimeout
+	late := time.NewTimer(timeout)
 	go func() {
 		defer close(done)
-		kept, err := h.askAheadNow(links)
+		kept, err := h.askAheadNow(links, timeout)
 		switch {
 		case errors.Is(err, errControlUnsupported):
 			h.askAhead.unsupported.Store(true)
@@ -189,7 +190,7 @@ func (h *JuiceMountHandler) askAheadRename(oldpath, newpath string, source, dest
 }
 
 // askAheadNow sends one JMAskAhead and returns how many answers juicefs kept.
-func (h *JuiceMountHandler) askAheadNow(links []aheadLink) (int, error) {
+func (h *JuiceMountHandler) askAheadNow(links []aheadLink, timeout time.Duration) (int, error) {
 	var ch controlChannel = engineControl{h.engine, ControlQuick}
 	if h.engine == nil {
 		ch = refreshJFSControl(h.fusePath)
@@ -199,7 +200,7 @@ func (h *JuiceMountHandler) askAheadNow(links []aheadLink) (int, error) {
 			return 1
 		}
 		return jfsAskAheadReplyLen
-	}, askAheadTimeout)
+	}, timeout)
 	switch {
 	case err != nil:
 		return 0, err
