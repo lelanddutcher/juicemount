@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -241,22 +242,32 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 }
 
 // keepSent keeps what the uploads of two saves left on the volume when the first is
-// renamed over the second (nil: to a free name), before their rows change.
-func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath string, over *knownFile, unasked bool) error {
+// renamed over the second (over; nil: to a free name), before their rows change. The
+// caller calls moved when they have.
+func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath string, over *knownFile, unasked bool) (moved func(), _ error) {
+	left := unasked && save.waits && save.base.Kind == metadata.SpoolBaseClaimed
+	var there localSave
+	if over != nil && over.waits {
+		there = h.localSave(newpath)
+	}
+	replaced := there.waits && (there.base.Kind == metadata.SpoolBaseClaimed || there.base.Kind == metadata.SpoolBaseReplace && len(there.sum) > 0)
+	if !left && !replaced {
+		return func() {}, nil
+	}
 	spool := h.spool.Load()
-	if unasked && save.waits && save.base.Kind == metadata.SpoolBaseClaimed {
-		if err := spool.noteSent(oldpath, save, true); err != nil {
-			return err
-		}
+	spool.sent.mu.Lock()
+	moved = sync.OnceFunc(spool.sent.mu.Unlock)
+	var err error
+	if left {
+		err = spool.noteSent(oldpath, save, true)
 	}
-	if over == nil || !over.waits {
-		return nil
+	if err == nil && replaced {
+		err = spool.noteSent(newpath, there, false)
 	}
-	there := h.localSave(newpath)
-	if k := there.base.Kind; there.waits && (k == metadata.SpoolBaseClaimed || k == metadata.SpoolBaseReplace) {
-		return spool.noteSent(newpath, there, false)
+	if err != nil {
+		moved()
 	}
-	return nil
+	return moved, err
 }
 
 // rowMtimeNs is the date of a row, in whole seconds when it knows no more.
