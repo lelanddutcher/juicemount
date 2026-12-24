@@ -65,6 +65,17 @@ func (s localSave) onlyHere(offline bool) bool {
 	return s.waits && s.base.Kind == metadata.SpoolBaseAbsent && (s.neverSent || offline)
 }
 
+// overServerFile reports that the volume has a file under the name of this save: the
+// version that it replaces. A rename moves that file too. The row can still call it
+// local, because the news of its own upload is not here yet.
+func (s localSave) overServerFile() bool {
+	switch s.base.Kind {
+	case metadata.SpoolBasePresent, metadata.SpoolBaseMoved, metadata.SpoolBaseReplace, metadata.SpoolBaseWeak:
+		return s.waits
+	}
+	return false
+}
+
 // doneAlone reports that a change of the volume failed because the link went away,
 // and that the volume has no part in it: the save is on this Mac only.
 func (s localSave) doneAlone(err error) bool {
@@ -83,11 +94,7 @@ func endedOffline(err error) bool {
 // A row with the version of a file that it replaces cannot: that file would keep
 // the old name on the volume.
 func (s localSave) canMoveOffline() bool {
-	switch s.base.Kind {
-	case metadata.SpoolBasePresent, metadata.SpoolBaseMoved, metadata.SpoolBaseReplace, metadata.SpoolBaseWeak:
-		return false
-	}
-	return s.waits
+	return s.waits && !s.overServerFile()
 }
 
 // macOS gives a file that is still open a name like ".nfs.2005111e.4617" when

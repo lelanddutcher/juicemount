@@ -4604,7 +4604,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			if err := jfs.checkHandleName(filename); err != nil {
 				return nil, err
 			}
-			f, err := jfs.openFileExpected(filename, openFlags, perm, cohort)
+			f, err := jfs.openFileExpected(op, filename, openFlags, perm, cohort)
 			if err != nil {
 				return nil, err
 			}
@@ -4638,7 +4638,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 					// has replaced. Nothing is written yet: open the name again.
 					wf.release()
 					jfs.handler.invalidateWriteFDs(filename, false)
-					if f, err = jfs.openFileExpected(filename, openFlags, perm, cohort); err != nil {
+					if f, err = jfs.openFileExpected(op, filename, openFlags, perm, cohort); err != nil {
 						return nil, err
 					}
 					if wf, ok = f.(*writeFile); !ok {
@@ -4705,10 +4705,11 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 }
 
 func (jfs *juiceFS) openFile(filename string, flag int, perm os.FileMode) (billy.File, error) {
-	return jfs.openFileExpected(filename, flag, perm, nil)
+	return jfs.openFileExpected(nil, filename, flag, perm, nil)
 }
 
-func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode, cohort *continuationFS) (billy.File, error) {
+// openFileExpected opens filename. op owns the name; nil for a read.
+func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, flag int, perm os.FileMode, cohort *continuationFS) (billy.File, error) {
 	filename = strings.TrimPrefix(filename, "/")
 
 	// Detect write intent
@@ -5056,6 +5057,19 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 			return nil, ErrSpoolBusy
 		}
 
+		// An empty file has nothing to keep, so what is written now is all of it: a
+		// program can empty a file and write only much later.
+		if e != nil && e.Size == 0 && op != nil && !pin.IsOffline() && jfs.handler.spool.Load() != nil && jfs.handler.savesWhole(filename, e) {
+			sentry, err := jfs.startOver(op, filename, false)
+			if err != nil {
+				return nil, err
+			}
+			if sentry != nil {
+				jfs.handler.incActiveWriterFrom(filename, "open-empty-file")
+				return &spoolWriteFile{name: filename, entry: sentry, handler: jfs.handler}, nil
+			}
+		}
+
 		// A complete cached AppleDouble/.DS_Store body makes an in-place
 		// metadata rewrite safe to keep on the local spool even while online.
 		// Finder issues these rewrites as multiple independent NFS WRITE RPCs.
@@ -5091,7 +5105,7 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 		// file. During a route outage that path cannot be made durable locally
 		// without first knowing the untouched byte ranges, so fail promptly.
 		// SETATTR{size=0} for a whole-file replacement creates the spool shadow
-		// through TruncateFile before its WRITE RPCs reach this branch.
+		// (save_in_place.go) before its WRITE RPCs reach this branch.
 		if pin.IsOffline() {
 			// Finder can revisit an already-drained `._` sidecar (or .DS_Store)
 			// after the route flips offline. If we retained its COMPLETE previous
@@ -5213,65 +5227,6 @@ func (jfs *juiceFS) openUnmirroredRead(filename, fullPath string, pinned bool) (
 // engineUsesFUSE: the engine reads the hidden mount (true without an engine).
 func (h *JuiceMountHandler) engineUsesFUSE() bool {
 	return h == nil || h.engine == nil || h.engine.Caps().UsesFUSE
-}
-
-// TruncateFile implements internal/nfs.FileTruncater. While online the normal
-// OpenFile+Truncate path retains existing in-place semantics. While offline, an
-// active spool entry is already safe and likewise uses the normal path. For a
-// backend-resident file with no spool shadow, only truncate-to-zero is a safe
-// local operation: it declares a complete replacement and lets all subsequent
-// WRITE RPCs populate a fresh durable spool image. Non-zero truncates would
-// require copying unavailable old bytes, so they fail immediately.
-func (jfs *juiceFS) TruncateFile(filename string, size int64) (bool, error) {
-	if !pin.IsOffline() {
-		return false, nil
-	}
-	filename = strings.TrimPrefix(filename, "/")
-	jfs.handler.clearExclusiveCreate(filename)
-	spool := jfs.handler.spool.Load()
-	if spool == nil {
-		return true, pin.ErrOfflineNotAvailable
-	}
-	if _, active := spool.LookupActive(filename); active {
-		return false, nil
-	}
-	if size != 0 {
-		jmlog.Warn("offline: refusing unsafe partial truncate without spool shadow",
-			"in_mount", filename, "size", size)
-		return true, pin.ErrOfflineNotAvailable
-	}
-
-	entry := jfs.handler.store.LookupByPath(filename)
-	if entry == nil || entry.IsDir {
-		return true, os.ErrNotExist
-	}
-	if err := jfs.checkResend(filename, 0); err != nil {
-		return true, err
-	}
-	if err := jfs.checkHandleName(filename); err != nil {
-		return true, err
-	}
-	sentry, err := spool.OpenWrite(filename)
-	if err != nil {
-		return true, err
-	}
-	inode := entry.Inode
-	if inode == 0 {
-		inode = jfs.handler.nextSyntheticInode()
-	}
-	sentry.SetInode(inode)
-	jfs.handler.clampWriteSize(filename, 0)
-	if err := jfs.handler.store.SetSizeExact(filename, 0, time.Now()); err != nil {
-		// This entry was created by this method and has not been exposed to a
-		// writer yet, so cancellation is a complete rollback.
-		spool.CancelForDelete(filename)
-		return true, err
-	}
-	// OpenWrite owns one per-operation reference. SETATTR itself does not
-	// return a file handle, so release it now; subsequent WRITE RPCs reopen the
-	// same entry and hold their own references.
-	sentry.ReleaseHandle()
-	return true, nil
 }
 
 // CommitFile satisfies the internal/nfs Committer interface: it fsyncs any
@@ -5611,7 +5566,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		src := jfs.handler.store.LookupByPath(oldpath)
 		_, srcPending := spool.pendingDir(oldpath)
 		dest := jfs.handler.store.LookupByPath(newpath)
-		local := src != nil && src.LocalOnly && (dest == nil || (dest.Mode.IsRegular() && save.onlyHere(offline))) &&
+		local := src != nil && src.LocalOnly && !save.overServerFile() && (dest == nil || (dest.Mode.IsRegular() && save.onlyHere(offline))) &&
 			(srcPending || (!src.IsDir && spool.HasPending(oldpath)))
 		if !local {
 			drainer := jfs.handler.drainer.Load()
@@ -5799,7 +5754,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// very head-of-line delay this fast path removes.
 	skipFUSERename := false
 	move := jfs.handler.fsRename
-	if migrated > 0 && oldEntry != nil && !oldEntry.IsDir && oldEntry.LocalOnly && destEntry == nil {
+	if migrated > 0 && oldEntry != nil && !oldEntry.IsDir && oldEntry.LocalOnly && !save.overServerFile() && destEntry == nil {
 		skipFUSERename = uploaded == nil
 		if uploaded != nil {
 			// A file that the mirror does not list is another client's: it

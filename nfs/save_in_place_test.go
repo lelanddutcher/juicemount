@@ -1,0 +1,530 @@
+package nfs
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/lelanddutcher/juicemount/metadata"
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
+)
+
+// saveOver is `cat > name`: look the name up, cut the file, write, commit. Like a
+// program on a Mac it gets no error, and it does not wait for the server.
+func (a *offlineApp) saveOver(name string, body []byte) {
+	a.t.Helper()
+	a.quick("save over "+name, func() bool {
+		st, fh := a.c.lookup("/" + name)
+		return st == stOK && a.c.cut(fh) && a.c.fill(fh, body)
+	})
+}
+
+// fill writes body from the start of the file and commits it.
+func (c *macClient) fill(fh, body []byte) bool {
+	for off := 0; off < len(body); off += 256 << 10 {
+		if st, _ := c.call("WRITE", writeCallAt(fh, uint64(off), body[off:min(off+256<<10, len(body))])); st != stOK {
+			return false
+		}
+	}
+	return c.commit(fh) == stOK
+}
+
+func (c *macClient) commit(fh []byte) uint32 {
+	st, _ := c.call("COMMIT", &struct {
+		rpc.Header
+		FH     []byte
+		Offset uint64
+		Count  uint32
+	}{hdr(nfsc.NFSProc3Commit), fh, 0, 0})
+	return st
+}
+
+// serverFile is the file as the server has it. The number counts its inodes.
+func (a *offlineApp) serverFile(name string) (body []byte, inode uint64) {
+	a.t.Helper()
+	if a.cl != nil {
+		body, _ = a.cl.fileBytes(name)
+		a.cl.mu.Lock()
+		defer a.cl.mu.Unlock()
+		inode, _ = a.cl.resolveInoLocked(name)
+		return body, inode
+	}
+	_, read := a.server()
+	fi, err := os.Lstat(filepath.Join(a.nas, name))
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return read(name), inodeOnVolume(fi)
+}
+
+func eachEngine(t *testing.T, run func(t *testing.T, a *offlineApp)) {
+	t.Run("fuse", func(t *testing.T) { run(t, startOfflineApp(t)) })
+	t.Run("direct", func(t *testing.T) { run(t, startOfflineDirectApp(t)) })
+}
+
+// A program empties a file of the server and writes it again. The server keeps the
+// whole old file until it gets the whole new one, and this Mac shows the new one at
+// once, through the handle that the program had before.
+func TestSaveInPlaceGoesToTheLocalCopy(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		old, body := patternedPayload(700<<10, 3), patternedPayload(600<<10, 4)
+		a.onServer("/x.txt", old)
+		_, before := a.serverFile("x.txt")
+		_, fh := a.c.lookup("/x.txt")
+
+		stop, done := make(chan struct{}), make(chan struct{})
+		var other []int
+		go func() { // the looks of a teammate
+			defer close(done)
+			for {
+				if got, _ := a.serverFile("x.txt"); !bytes.Equal(got, old) && !bytes.Equal(got, body) {
+					other = append(other, len(got))
+				}
+				select {
+				case <-stop:
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
+		}()
+		a.quick("cut", func() bool { return a.c.cut(fh) })
+		if got, _ := a.serverFile("x.txt"); !bytes.Equal(got, old) {
+			t.Errorf("the server has %d bytes after the cut", len(got))
+		}
+		a.quick("write", func() bool { return a.c.fill(fh, body) })
+		a.holds(a.c, "before the upload", "/x.txt", body, false)
+		a.ends(map[string][]byte{"x.txt": body})
+		close(stop)
+		<-done
+		if len(other) != 0 {
+			t.Errorf("%d looks saw another file on the server, for example one of %d bytes", len(other), other[0])
+		}
+		a.holds(a.c, "after the upload", "/x.txt", body, false)
+		if _, now := a.serverFile("x.txt"); now == before {
+			t.Error("the server's file was written over, not replaced")
+		}
+		// The old handle leads to the new file: a line is added to it in place.
+		if a.cl == nil {
+			if st := a.c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stOK {
+				t.Fatalf("a WRITE through the old handle: %d", st)
+			}
+			if got, _ := a.serverFile("x.txt"); !bytes.Equal(got, append(bytes.Clone(body), oneLine...)) {
+				t.Errorf("the server has %d bytes after a line was added", len(got))
+			}
+		}
+	})
+}
+
+// The new file has what the old one had.
+func TestSaveInPlaceKeepsWhatTheFileHad(t *testing.T) {
+	a := startOfflineApp(t)
+	file := filepath.Join(a.nas, "x.sh")
+	a.onServer("/x.sh", []byte("old"))
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Chmod(file, 0o750))
+	must(a.store.UpdateMode("x.sh", 0o750))
+	must(unix.Setxattr(file, "user.com.apple.metadata:_kMDItemUserTags", []byte("red"), 0))
+	must(unix.Setxattr(file, "user.empty", nil, 0))
+	_, before := a.serverFile("x.sh")
+	a.saveOver("x.sh", []byte("new body"))
+	a.ends(map[string][]byte{"x.sh": []byte("new body")})
+	fi, err := os.Stat(file)
+	must(err)
+	if fi.Mode().Perm() != 0o750 {
+		t.Errorf("mode %v", fi.Mode())
+	}
+	value := make([]byte, 10)
+	if n, err := unix.Getxattr(file, "user.com.apple.metadata:_kMDItemUserTags", value); err != nil || string(value[:n]) != "red" {
+		t.Errorf("the tag is %q, %v", value[:max(n, 0)], err)
+	}
+	if _, err := unix.Getxattr(file, "user.empty", value); err != nil {
+		t.Errorf("the empty attribute: %v", err)
+	}
+	if _, now := a.serverFile("x.sh"); now == before {
+		t.Error("the file was not replaced, so this proves nothing")
+	}
+}
+
+// Files that cannot be replaced by a new one keep today's way: the server's own file
+// is changed.
+func TestSaveInPlaceIntoTheServersFile(t *testing.T) {
+	a := startOfflineApp(t)
+	body := patternedPayload(5000, 9)
+	for name, prepare := range map[string]func(file string) error{
+		"two-names.txt":     func(file string) error { return os.Link(file, file+".link") },
+		"db.sqlite-journal": func(string) error { return nil },
+		"render.lock":       func(string) error { return nil },
+	} {
+		a.onServer("/"+name, patternedPayload(7000, 2))
+		if err := prepare(filepath.Join(a.nas, name)); err != nil {
+			t.Fatal(err)
+		}
+		_, before := a.serverFile(name)
+		_, fh := a.c.lookup("/" + name)
+		if !a.c.cut(fh) {
+			t.Fatalf("%s: cut: %s", name, strings.Join(a.c.log, "\n"))
+		}
+		if got, _ := a.serverFile(name); len(got) != 0 {
+			t.Errorf("%s: the server has %d bytes after the cut", name, len(got))
+		}
+		if !a.c.fill(fh, body) {
+			t.Fatalf("%s: write: %s", name, strings.Join(a.c.log, "\n"))
+		}
+		if got, now := a.serverFile(name); !bytes.Equal(got, body) || now != before {
+			t.Errorf("%s: %d bytes, the same file: %v", name, len(got), now == before)
+		}
+		if n := a.waiting(); n != 0 {
+			t.Errorf("%s: %d uploads wait", name, n)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(a.nas, "two-names.txt.link")); err != nil || !bytes.Equal(got, body) {
+		t.Errorf("the other name has %d bytes, %v", len(got), err)
+	}
+}
+
+// Another name for the file appears while there is no link. Both names get the bytes.
+func TestSaveInPlaceOfAFileThatGotAnotherName(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x.txt", patternedPayload(7000, 2))
+	if err := os.Link(filepath.Join(a.nas, "x.txt"), filepath.Join(a.nas, "y.txt")); err != nil {
+		t.Fatal(err)
+	}
+	a.offline()
+	body := patternedPayload(6000, 3)
+	a.saveOver("x.txt", body)
+	a.online()
+	a.ends(map[string][]byte{"x.txt": body, "y.txt": body})
+}
+
+// The program saves again while the save before is in its upload. It does not wait for
+// that upload, and only the last save gets the name.
+func TestSaveInPlaceAgainDuringTheUpload(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x.bin", patternedPayload(20<<20, 1))
+		second, third := patternedPayload(20<<20, 2), patternedPayload(3<<20, 3)
+		// Hold the first upload when all its bytes are on the server, before it takes
+		// the name: the second time that it asks for the name.
+		reached, free := make(chan struct{}), make(chan struct{})
+		admit, asked := a.drainer.onDrainAdmission, new(atomic.Int32)
+		a.drainer.SetOnDrainAdmission(func(name string) *namespaceOperation {
+			if asked.Add(1) == 2 {
+				close(reached)
+				<-free
+			}
+			return admit(name)
+		})
+		a.saveOver("x.bin", second)
+		a.send()
+		select {
+		case <-reached:
+		case <-time.After(20 * time.Second):
+			t.Fatal("no upload")
+		}
+		a.saveOver("x.bin", third)
+		a.holds(a.c, "during the upload", "/x.bin", third, false)
+		close(free)
+		a.ends(map[string][]byte{"x.bin": third})
+	})
+}
+
+// A program empties a file and writes much later, when the empty file is on the
+// server already.
+func TestSaveInPlaceWithAPause(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x.txt", patternedPayload(7000, 2))
+		_, fh := a.c.lookup("/x.txt")
+		a.quick("cut", func() bool { return a.c.cut(fh) })
+		a.ends(map[string][]byte{"x.txt": nil})
+		body := patternedPayload(600<<10, 4)
+		a.quick("write", func() bool { return a.c.fill(fh, body) })
+		if got, _ := a.serverFile("x.txt"); len(got) != 0 {
+			t.Errorf("the server has %d bytes before the upload", len(got))
+		}
+		a.ends(map[string][]byte{"x.txt": body})
+	})
+}
+
+// A restart, before and after the upload.
+func TestSaveInPlaceAndARestart(t *testing.T) {
+	a := startOfflineApp(t)
+	body, last := patternedPayload(600<<10, 4), patternedPayload(20<<10, 5)
+	a.onServer("/x.txt", patternedPayload(700<<10, 3))
+	a.drainer.SetOnDrainAdmission(func(string) *namespaceOperation { return nil }) // no upload
+	a.saveOver("x.txt", body)
+	a.spool.sweepOnce(0)
+	a.restart()
+	a.holds(a.c, "after the restart", "/x.txt", body, false)
+	a.ends(map[string][]byte{"x.txt": body})
+	a.restart()
+	a.saveOver("x.txt", last)
+	a.ends(map[string][]byte{"x.txt": last})
+	a.holds(a.c, "at the end", "/x.txt", last, false)
+}
+
+// A teammate changes the file while the save waits. The change stays, and the save is
+// beside it. This Mac then shows the teammate's file.
+func TestSaveInPlaceKeepsATeammatesChange(t *testing.T) {
+	theirs, mine := patternedPayload(7000, 7), patternedPayload(5000, 3)
+	for how, change := range map[string]func(file string) error{
+		"a new file at the name": func(file string) error {
+			return errors.Join(os.WriteFile(file+".t", theirs, 0o644), os.Rename(file+".t", file))
+		},
+		"the same file, the same length and date": func(file string) error {
+			fi, err := os.Stat(file)
+			return errors.Join(err, os.WriteFile(file, theirs, 0o644), os.Chtimes(file, fi.ModTime(), fi.ModTime()))
+		},
+	} {
+		for _, offline := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, offline %v", how, offline), func(t *testing.T) {
+				a := startOfflineApp(t)
+				a.onServer("/x.txt", patternedPayload(7000, 2))
+				if offline {
+					a.offline()
+					time.Sleep(20 * time.Millisecond)
+				}
+				a.saveOver("x.txt", mine)
+				a.link(true)
+				time.Sleep(20 * time.Millisecond) // the change time moves in steps of some ms
+				if err := change(filepath.Join(a.nas, "x.txt")); err != nil {
+					t.Fatal(err)
+				}
+				if offline {
+					a.online()
+				}
+				a.send()
+				copies := func() []string { c, _ := filepath.Glob(filepath.Join(a.nas, "*conflict*")); return c }
+				for end := time.Now().Add(20 * time.Second); len(copies()) == 0 && time.Now().Before(end); {
+					time.Sleep(20 * time.Millisecond)
+				}
+				if got := a.volume("x.txt"); !bytes.Equal(got, theirs) {
+					t.Errorf("the server's file has %d bytes, not the teammate's", len(got))
+				}
+				if c := copies(); len(c) != 1 {
+					t.Errorf("conflict copies: %q; %s", c, a.rows())
+				} else if got, _ := os.ReadFile(c[0]); !bytes.Equal(got, mine) {
+					t.Errorf("the conflict copy has %d bytes", len(got))
+				}
+			})
+		}
+	}
+}
+
+// What else happens to a save that waits: a new mode, a date, another name for the
+// file or its folder, a save by rename over it, a delete. None of it makes a conflict
+// copy.
+func TestSaveInPlaceThenAnotherChange(t *testing.T) {
+	body, third := patternedPayload(5000, 3), patternedPayload(4000, 4)
+	date := time.Date(2020, 1, 2, 3, 4, 5, 6000, time.UTC)
+	for what, tc := range map[string]struct {
+		change func(a *offlineApp) error
+		want   map[string][]byte
+	}{
+		"a mode": {func(a *offlineApp) error {
+			return a.srv.Handler().Change(nil).(*juiceChange).Chmod("d/x", 0o600)
+		}, map[string][]byte{"x": body}},
+		"a date": {func(a *offlineApp) error {
+			return a.srv.Handler().Change(nil).(*juiceChange).Chtimes("d/x", date, date)
+		}, map[string][]byte{"x": body}},
+		"another name": {func(a *offlineApp) error {
+			return did(a.c.rename("/d/x", "/d/y"))
+		}, map[string][]byte{"y": body}},
+		"a save by rename over it": {func(a *offlineApp) error {
+			return did(a.c.save("/d/x.tmp", third) && a.c.rename("/d/x.tmp", "/d/x"))
+		}, map[string][]byte{"x": third}},
+		"moved aside, and a new file": {func(a *offlineApp) error {
+			return did(a.c.rename("/d/x", "/d/x.bak") && a.c.save("/d/x", third))
+		}, map[string][]byte{"x": third, "x.bak": body}},
+		"in place again": {func(a *offlineApp) error {
+			a.saveOver("d/x", third)
+			return nil
+		}, map[string][]byte{"x": third}},
+		"deleted": {func(a *offlineApp) error {
+			return did(a.c.remove("/d/x") == stOK)
+		}, map[string][]byte{}},
+	} {
+		t.Run(what, func(t *testing.T) {
+			a := startOfflineApp(t)
+			if err := os.Mkdir(filepath.Join(a.nas, "d"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			dir, err := os.Stat(filepath.Join(a.nas, "d"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.store.Insert(metadata.MakeEntry("d", true, 0, time.Now(), inodeOnVolume(dir))); err != nil {
+				t.Fatal(err)
+			}
+			a.onServer("/d/x", patternedPayload(7000, 2))
+			a.saveOver("d/x", body)
+			if err := tc.change(a); err != nil {
+				t.Fatal(err, strings.Join(a.c.log, "\n"))
+			}
+			a.send()
+			for end := time.Now().Add(20 * time.Second); a.waiting() > 0 && time.Now().Before(end); {
+				time.Sleep(20 * time.Millisecond)
+			}
+			entries, err := os.ReadDir(filepath.Join(a.nas, "d"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if want, ok := tc.want[e.Name()]; !ok || !bytes.Equal(a.volume("d/"+e.Name()), want) {
+					t.Errorf("the server's %s has %d bytes; %s", e.Name(), len(a.volume("d/"+e.Name())), a.rows())
+				}
+			}
+			if len(entries) != len(tc.want) {
+				t.Errorf("%d files on the server, want %d", len(entries), len(tc.want))
+			}
+			fi, _ := os.Stat(filepath.Join(a.nas, "d/x"))
+			if what == "a mode" && fi.Mode().Perm() != 0o600 {
+				t.Errorf("mode %v", fi.Mode())
+			}
+			if what == "a date" && !fi.ModTime().Equal(date) {
+				t.Errorf("date %v", fi.ModTime())
+			}
+		})
+	}
+}
+
+func did(ok bool) error {
+	if !ok {
+		return errors.New("refused")
+	}
+	return nil
+}
+
+// A save by rename over a save in place that waits: the new file is one of its own and
+// takes nothing over.
+func TestSaveByRenameOverASaveInPlaceTakesNothingOver(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", patternedPayload(7000, 2))
+	if err := unix.Setxattr(filepath.Join(a.nas, "x"), "user.tag", []byte("red"), 0); err != nil {
+		t.Fatal(err)
+	}
+	body := patternedPayload(4000, 4)
+	a.saveOver("x", patternedPayload(5000, 3))
+	if !a.c.save("/x.tmp", body) || !a.c.rename("/x.tmp", "/x") {
+		t.Fatal(a.c.log)
+	}
+	a.ends(map[string][]byte{"x": body})
+	if n, err := unix.Getxattr(filepath.Join(a.nas, "x"), "user.tag", make([]byte, 10)); err == nil {
+		t.Errorf("the tag of the old file is on the new one (%d bytes)", n)
+	}
+}
+
+// The disk of this Mac gets full during the save. The program gets "no space left",
+// and the server keeps the whole old file, which this Mac shows again.
+func TestSaveInPlaceWithoutRoom(t *testing.T) {
+	a := startOfflineApp(t)
+	old, body := patternedPayload(7000, 2), patternedPayload(3<<20, 3)
+	a.onServer("/x", old)
+	was := capacityWaitDeadline
+	capacityWaitDeadline = 50 * time.Millisecond
+	t.Cleanup(func() { capacityWaitDeadline = was })
+	_, fh := a.c.lookup("/x")
+	if !a.c.cut(fh) {
+		t.Fatal(a.c.log)
+	}
+	save, _ := a.spool.LookupActive("x")
+	if st, _ := a.c.call("WRITE", writeCallAt(fh, 0, body[:1<<20])); st != stOK {
+		t.Fatal(a.c.log)
+	}
+	used := a.spool.used.Load()
+	a.spool.used.Store(a.spool.capacity) // something else fills the disk
+	const stNoSpace = 28
+	if st, _ := a.c.call("WRITE", writeCallAt(fh, 1<<20, body[1<<20:2<<20])); st != stNoSpace {
+		t.Fatalf("a WRITE without room: %d", st)
+	}
+	a.spool.used.Store(used)
+
+	// The program writes the same bytes again when there is room: nothing is lost.
+	if st, _ := a.c.call("WRITE", writeCallAt(fh, 1<<20, body[1<<20:2<<20])); st != stOK || save.noRoomAt.Load() != 0 {
+		t.Fatalf("a WRITE when there is room again: %d, %d", st, save.noRoomAt.Load())
+	}
+	a.spool.used.Store(a.spool.capacity)
+	if st, _ := a.c.call("WRITE", writeCallAt(fh, 2<<20, body[2<<20:])); st != stNoSpace {
+		t.Fatalf("a WRITE without room: %d", st)
+	}
+	a.spool.used.Store(used + 1<<20)
+	a.ends(map[string][]byte{"x": old})
+	a.holds(a.c, "at the end", "/x", old, true)
+	if n := a.spool.used.Load(); n != 0 {
+		t.Errorf("%d bytes of the disk are still counted", n)
+	}
+}
+
+// Without room for a file of the old one's size the server's file is changed, as
+// before.
+func TestSaveInPlaceOfAFileLargerThanTheRoom(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", patternedPayload(3<<20, 2))
+	a.spool.used.Store(a.spool.capacity - roomToSpare - 2<<20)
+	_, fh := a.c.lookup("/x")
+	if !a.c.cut(fh) {
+		t.Fatal(a.c.log)
+	}
+	if _, saved := a.spool.LookupActive("x"); saved || len(a.volume("x")) != 0 {
+		t.Errorf("in the local copy: %v, on the server %d bytes", saved, len(a.volume("x")))
+	}
+}
+
+// An attribute that the server refuses for the new file: the bytes go into the old
+// file, which keeps it.
+func TestSaveInPlaceWithAnAttributeThatCannotBeCopied(t *testing.T) {
+	a := startOfflineApp(t)
+	file := filepath.Join(a.nas, "x")
+	a.onServer("/x", patternedPayload(7000, 2))
+	if err := unix.Setxattr(file, "user.tag", []byte("red"), 0); err != nil {
+		t.Fatal(err)
+	}
+	was := setFileAttr
+	setFileAttr = func(string, string, []byte, int) error { return unix.EPERM }
+	t.Cleanup(func() { setFileAttr = was })
+	_, before := a.serverFile("x")
+	body := patternedPayload(5000, 3)
+	a.saveOver("x", body)
+	a.ends(map[string][]byte{"x": body})
+	if _, now := a.serverFile("x"); now != before {
+		t.Error("the file was replaced")
+	}
+	if n, err := unix.Getxattr(file, "user.tag", make([]byte, 10)); err != nil || n != 3 {
+		t.Errorf("the tag: %d, %v", n, err)
+	}
+}
+
+// A handle that got "try later" cuts the file again after another file took the name.
+// The other file stays whole.
+func TestCutAgainThroughAnOldHandle(t *testing.T) {
+	a := startOfflineApp(t)
+	theirs := patternedPayload(4000, 9)
+	a.onServer("/x", patternedPayload(7000, 2))
+	_, fh := a.c.lookup("/x")
+	h := a.srv.Handler()
+	inode, err := h.export.inode(fh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.refusedWrites.again(inode)
+	if !a.c.save("/y", theirs) || !a.c.rename("/y", "/x") {
+		t.Fatal(a.c.log)
+	}
+	a.ends(map[string][]byte{"x": theirs})
+	if a.c.cut(fh) {
+		t.Error("the cut through the old handle worked")
+	}
+	a.holds(a.c, "after it", "/x", theirs, true)
+}

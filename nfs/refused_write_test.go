@@ -231,7 +231,7 @@ func TestRepeatedWriteReachesOnlyItsOwnFile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, c := startQuietApp(t)
-			if !c.save("/x", nil) {
+			if !c.save("/x", []byte("old")) {
 				t.Fatal(c.log)
 			}
 			_, fh := c.lookup("/x")
@@ -316,11 +316,11 @@ func startQuietApp(t *testing.T) (*timeoutApp, *macClient) {
 	return a, a.dial()
 }
 
-// The same after the upload of the empty file: the WRITE goes to the volume,
+// The same after the upload of the file: the WRITE goes to the volume,
 // and the row changes between its open and its turn to write.
 func TestWriteToTheVolumeOutlivesAChangedRow(t *testing.T) {
 	a, c, _ := startEchoApp(t, "1")
-	if !c.save("/x", nil) || a.uploaded(10*time.Second) != 0 {
+	if !c.save("/x", []byte("1234")) || a.uploaded(10*time.Second) != 0 {
 		t.Fatal(c.log)
 	}
 	_, fh := c.lookup("/x")

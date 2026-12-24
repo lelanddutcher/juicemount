@@ -41,13 +41,16 @@ import (
 //     install it with one no-replace rename. If the name appears first, the
 //     bytes become a conflict copy beside it; nothing is overwritten.
 //   - REPLACE (F1: an atomic save renamed a spool-only temp over an existing
-//     file, base "replace"): copy into a stage, then install it with one
+//     file, or a program emptied the file and wrote it again, save_in_place.go;
+//     base "replace"): copy into a stage, then install it with one
 //     REPLACING rename, but only while the destination is still the exact
 //     file the save replaced (inode, mtime ns, length). Other Macs see the old
 //     file until the new one takes the name; never a missing name. If the
 //     destination changed, the bytes become a conflict copy. The inode
 //     changes, as it already did on every atomic save (the temp's), so the
 //     c28f1f0 objection to replace-by-rename (in-place edits) does not apply.
+//     After a save in place the new file takes over what the old one had, or
+//     the bytes go into the old one.
 //
 // In both cases the claim recheck and the step that touches the public name
 // (the in-place open or the rename) run inside the namespace lease, so a REMOVE
@@ -560,9 +563,13 @@ func (d *Drainer) openDrainTarget(row *metadata.SpoolRow, dest string, lease lea
 func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, dest string, lease leaseDecision, mtime time.Time) (*drainTarget, bool) {
 	var own ownBytes
 	var seen *unix.Stat_t // the server's file at the last look, which a decision was not made for yet
+	inPlace := ""         // why a save in place is written into the old file (keepWhatItHad)
 	for proofs, looks := 0, 0; proofs < ownBytesProofLimit; {
-		tgt, unproved, changed, ok := d.openDrainTargetOnce(rt, row, dest, lease, mtime, &own, seen)
+		tgt, unproved, changed, ok := d.openDrainTargetOnce(rt, row, dest, lease, mtime, &own, seen, inPlace)
 		if changed != nil {
+			if inPlace == "" {
+				inPlace = changed.inPlace
+			}
 			if looks++; looks > drainLooksLimit {
 				d.failTransient(row, fmt.Errorf("open existing dest: %w", errDestinationChanging))
 				return nil, false
@@ -586,7 +593,7 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 	}
 	// Another client keeps writing the file. It is theirs.
 	own = ownBytes{changing: true, why: "the file kept changing while it was compared with this save"}
-	tgt, _, _, ok := d.openDrainTargetOnce(rt, row, dest, lease, mtime, &own, nil)
+	tgt, _, _, ok := d.openDrainTargetOnce(rt, row, dest, lease, mtime, &own, nil, inPlace)
 	return tgt, ok
 }
 
@@ -598,7 +605,7 @@ const drainLooksLimit = 5
 // can hold this row's own bytes; the caller reads it and calls again. changed:
 // the file changed after the decision; the caller calls again with what it is
 // now (seen).
-func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, dest string, lease leaseDecision, mtime time.Time, own *ownBytes, seen *unix.Stat_t) (tgt *drainTarget, unproved *unix.Stat_t, changed *changedSinceLook, _ bool) {
+func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, dest string, lease leaseDecision, mtime time.Time, own *ownBytes, seen *unix.Stat_t, inPlace string) (tgt *drainTarget, unproved *unix.Stat_t, changed *changedSinceLook, _ bool) {
 	base, accepted := d.rowDrainBase(row)
 	tainted := lease.taints(accepted)
 	op, ok := d.beginInstallLease(row)
@@ -629,6 +636,15 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		// The kernel's answer can be old (fresh_look.go). It is good enough
 		// only for a decision that a later look checks.
 		st, lerr = d.askServer(dest, st)
+	}
+	if base.Keep && lerr == nil && !tainted && expectOf(base).matches(&st) && (inPlace != "" || !ordinaryFile(&st)) {
+		// A new file cannot take the place of this one without a loss.
+		if inPlace == "" {
+			inPlace = "the file has other names or another owner"
+		}
+		inPlaceInstead(row, inPlace)
+		base = metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: uint64(st.Ino), //nolint:unconvert // int types differ on Darwin
+			MtimeNs: st.Mtim.Nano(), CtimeNs: st.Ctim.Nano(), Len: st.Size}
 	}
 	conflict := ""
 	exactBaseRefusal := false
@@ -686,20 +702,20 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 			"path", row.NFSPath, "base", base.Kind.String())
 		return &drainTarget{adoptIno: uint64(st.Ino), adoptDev: uint64(st.Dev)}, nil, nil, true //nolint:unconvert // int32 on Darwin
 	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG:
-		inPlace, why := drainBaseAllowsInPlace(base, &st, tainted)
+		allowed, why := drainBaseAllowsInPlace(base, &st, tainted)
 		switch {
 		case !claimedFile:
 		case compare:
-			inPlace, why, keep = own.why == "", own.why, own.keep
+			allowed, why, keep = own.why == "", own.why, own.keep
 		case st.Size > row.Size && !original:
-			inPlace, why = false, "the file changed after this drain started writing it"
+			allowed, why = false, "the file changed after this drain started writing it"
 		}
-		if !inPlace && base.Kind == metadata.SpoolBaseAbsent && d.olderRowInstalledDestRoute(rt, row, dest, tainted) {
+		if !allowed && base.Kind == metadata.SpoolBaseAbsent && d.olderRowInstalledDestRoute(rt, row, dest, tainted) {
 			// An unfinished older row of ours created the name: rewrite it in
 			// place to keep save order (same rule as installNewName).
-			inPlace, why = true, ""
+			allowed, why = true, ""
 		}
-		if !inPlace {
+		if !allowed {
 			exactBaseRefusal = base.Kind == metadata.SpoolBasePresent
 			conflict = why
 			break
@@ -780,6 +796,17 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		log.Printf("drainer: row %d (%s) will publish a conflict copy: %s", row.ID, row.NFSPath, conflict)
 	}
 	stage.replace = replace
+	if replace != nil && base.Keep {
+		if err := d.keepWhatItHad(rt, dest, stage, &st); err != nil {
+			_ = stage.f.Close()
+			stage.discard()
+			if isInfraUnavailable(err) || metaTimedOut(err) {
+				d.failTransient(row, err)
+				return nil, nil, nil, false
+			}
+			return nil, nil, &changedSinceLook{now: st, inPlace: err.Error()}, false
+		}
+	}
 	return &drainTarget{f: stage.f, path: stage.path, stage: stage, conflict: conflict}, nil, nil, true
 }
 
@@ -835,7 +862,7 @@ func (d *Drainer) openExistingInPlace(rt drainRoute, dest string, ino uint64, ex
 		var err error
 		if rt.active() {
 			if !sameFile(&now, examined) {
-				err = &changedSinceLook{now}
+				err = &changedSinceLook{now: now}
 			}
 		} else {
 			err = d.lookAgain(dest, now, examined)
@@ -956,17 +983,23 @@ func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	if pin.IsOffline() {
 		return weak, epoch
 	}
+	base, _, err := d.baseOfRow(nfsPath, e)
+	if err != nil {
+		return weak, epoch
+	}
+	return base, epoch
+}
+
+// baseOfRow is the base of a save that opens now over the file of row e, and that
+// file as the server has it. An error: nobody said what the server has.
+func (d *Drainer) baseOfRow(nfsPath string, e *metadata.Entry) (metadata.SpoolBase, unix.Stat_t, error) {
+	rt := d.nsRoute()
+	if !rt.active() && d.ns != nil && d.ns.redisClient.Load() != nil {
+		return d.baseNow(nfsPath, e)
+	}
 	var st unix.Stat_t
 	var err error
 	var ok bool
-	rt := d.nsRoute()
-	if !rt.active() && d.ns != nil && d.ns.redisClient.Load() != nil {
-		base, err := d.baseNow(nfsPath, e)
-		if err != nil {
-			return weak, epoch
-		}
-		return base, epoch
-	}
 	if rt.active() {
 		st, err = d.nsLstatUnixBounded(rt, nfsPath, drainBaseProbeTimeout)
 		ok = !metaTimedOut(err)
@@ -975,16 +1008,16 @@ func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	}
 	switch {
 	case !ok:
-		return weak, epoch
+		return metadata.SpoolBase{}, st, errServerSilent
 	case errors.Is(err, unix.ENOENT) || os.IsNotExist(err):
-		return metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, epoch
+		return metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, st, nil
 	case err != nil:
-		return weak, epoch
+		return metadata.SpoolBase{}, st, err
 	case st.Mode&unix.S_IFMT != unix.S_IFREG:
-		return metadata.SpoolBase{}, epoch
+		return metadata.SpoolBase{}, st, nil
 	}
-	return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: uint64(st.Ino),
-		MtimeNs: st.Mtim.Nano(), CtimeNs: st.Ctim.Nano(), Len: st.Size}, epoch
+	return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: uint64(st.Ino), //nolint:unconvert // int types differ on Darwin
+		MtimeNs: st.Mtim.Nano(), CtimeNs: st.Ctim.Nano(), Len: st.Size}, st, nil
 }
 
 // drainBaseLstat is the probe's backend Lstat. A test seam (call counting);
@@ -1420,7 +1453,7 @@ func (d *Drainer) openOwnReadOnlyInPlace(rt drainRoute, dest string, examined *u
 	if examined != nil { // now: the chmod below gives the file another change time
 		now, err := d.lookNow(rt, dest)
 		if err == nil && !sameFile(&now, examined) {
-			err = &changedSinceLook{now}
+			err = &changedSinceLook{now: now}
 		}
 		if err != nil {
 			return nil, err

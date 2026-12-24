@@ -235,7 +235,7 @@ func engineUnixTimespec(t time.Time) unix.Timespec {
 func engineUnixStat(a EngineMetaAttr) unix.Stat_t {
 	s := engineStatT(a)
 	return unix.Stat_t{
-		Dev: s.Dev, Ino: s.Ino, Mode: s.Mode, Uid: s.Uid, Gid: s.Gid, Size: s.Size,
+		Dev: s.Dev, Ino: s.Ino, Mode: s.Mode, Nlink: s.Nlink, Uid: s.Uid, Gid: s.Gid, Size: s.Size,
 		Atim: engineUnixTimespec(a.Atime), Mtim: engineUnixTimespec(a.Mtime), Ctim: engineUnixTimespec(a.Ctime),
 	}
 }
