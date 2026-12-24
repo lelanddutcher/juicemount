@@ -24,7 +24,7 @@ The stack:
 | `minio-keys`          | Provisions separate client and GC object keys | — |
 | `juicefs-init`        | One-shot pre-flight + first-time volume format | —    |
 | `juicefs`             | Live FUSE mount + loopback-only WebDAV | 127.0.0.1:30180 |
-| `juicemount-manager`  | Control-plane web UI (migrations, trash, backups, maintenance, settings) | 30190 |
+| `juicemount-manager`  | Control-plane web UI (migrations, trash, version history, backups, maintenance, settings) | 30190 |
 | `juicefarm`           | NAS CPU derivative worker | — |
 
 The Mac JuiceMount.app uses the server through:

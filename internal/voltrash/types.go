@@ -98,6 +98,9 @@ type Entry struct {
 	linked  bool // has or had several names
 	mtime   time.Time
 	atime   time.Time
+	// nameless: it has a hidden name, and its real one is not known. Only
+	// realNames sets it.
+	nameless bool
 }
 
 // Stamp changes when the entry was restored and deleted again since it was
@@ -176,6 +179,7 @@ const (
 	CodeGone      = "gone"      // the entry is no longer in the trash
 	CodeChanged   = "changed"   // it is, but it is not the one that was shown
 	CodeDenied    = "denied"    // the login may not write there
+	CodeFull      = "full"      // the volume's own limit
 	CodeProject   = "project"   // the target moved into a project that is not checked out
 	CodeInterrupt = "interrupt" // stopped before the end
 	CodeIO        = "io"
@@ -208,8 +212,11 @@ type Restored struct {
 	Left int `json:"left,omitempty"`
 	// Lost counts entries that left the trash while the restore ran (the
 	// hourly clean-up or another person).
-	Lost int    `json:"lost,omitempty"`
-	Err  *Error `json:"error,omitempty"`
+	Lost int `json:"lost,omitempty"`
+	// InHistory counts files of the folder that are not in it now and have
+	// versions in the version history.
+	InHistory int    `json:"in_history,omitempty"`
+	Err       *Error `json:"error,omitempty"`
 }
 
 // Removed is what a removal did.

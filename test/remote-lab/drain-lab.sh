@@ -98,7 +98,7 @@ run() {
   # jm5 reaches Redis through the RESP proxy, across the wan, as the app does.
   # shellcheck disable=SC2016
   "$LAB" exec sh -c 'cd /var/jm && HOME=/var/jm JM_SPOOL_ENABLE=1 JM_SPOOL_DIR=/var/jm/spool JM_SPOOL_SIZE_GB=8 JM_NET_FORCE_CLASS='"$class"' JM_DRAIN_PHASE_LOG=1 '"${DRAIN_JM5_ENV:-}"' \
-    nohup /lab/'"$STATE_NAME/${DRAIN_BIN:-bin}"'/jm5 --redis "redis://admin:$META_PASSWORD@'"$PROXY_IP"':6379/1" \
+    nohup /lab/'"$STATE_NAME/${DRAIN_BIN:-bin}"'/jm5 --redis "redis://admin@'"$PROXY_IP"':6379/1" \
       --fuse-path /jfs --no-fuse --no-mount --listen 127.0.0.1:21049 --metrics-addr 127.0.0.1:21050 \
       --db /var/jm/metadata.db >/var/jm/jm5.log 2>&1 & echo $! > /var/jm/jm5.pid'
   local up=0

@@ -14,6 +14,8 @@ on:
       - 'internal/derivatives/notrash*.go'
       - 'internal/respproxy/decide.go'
       - 'internal/respproxy/guard.go'
+      - 'internal/respproxy/server_rules.go'
+      - 'internal/respproxy/sidepool.go'
       - 'internal/respproxy/txnunit.go'
       - 'cmd/juicemount-manager/main.go'
       - 'server/docker-compose.yml'

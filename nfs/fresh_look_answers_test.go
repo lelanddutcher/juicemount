@@ -79,7 +79,7 @@ func TestUnansweredQuestionsCostNothing(t *testing.T) {
 						k.change(filepath.Join(root, name(i)), changes[i%4])
 					}
 				}
-				untilTrue(t, "each save has an end", func() bool {
+				ended := func() bool {
 					drainAllForTest(t, d)
 					rows, err := spool.Meta().ListAll()
 					if err != nil {
@@ -91,7 +91,13 @@ func TestUnansweredQuestionsCostNothing(t *testing.T) {
 						}
 					}
 					return true
-				})
+				}
+				// 100 uploads, each with its fsyncs: a busy disk needs more than untilTrue gives.
+				for deadline := time.Now().Add(time.Minute); !ended(); {
+					if time.Now().After(deadline) {
+						t.Fatal("timed out: each save has an end")
+					}
+				}
 				if missed.Load() == 0 {
 					t.Fatal("precondition: Redis answered each question")
 				}

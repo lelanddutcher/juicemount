@@ -213,7 +213,7 @@ func New(cfg Config) (*Proxy, error) {
 		stop:      make(chan struct{}),
 		closeDone: make(chan struct{}),
 	}
-	p.side = &SidePool{dial: p.dialUpstream, max: 8, onTransportErr: p.markCrashFenceDirty}
+	p.side = &SidePool{dial: p.dialUpstream, max: sideIdle, onTransportErr: p.markCrashFenceDirty}
 	p.Guard = NewGuard(&redisSessions{p: p, cache: map[uint64]string{}}, sideChunks{p})
 	p.Guard.slices = &redisSlices{redisRanges: redisRanges{p: p, key: SliceOwnersKey}}
 	p.inodeOwners = &redisRanges{p: p, key: InodeOwnersKey}

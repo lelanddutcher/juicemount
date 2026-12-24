@@ -5,10 +5,12 @@ package voltrash
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1037,5 +1039,43 @@ func TestIDs(t *testing.T) {
 		if _, err := IDFromPath(bad); err == nil {
 			t.Errorf("%s was accepted", bad)
 		}
+	}
+}
+
+// A slice leads to the files that use it, also through a clone, a hard link
+// and the trash.
+func TestFilesOf(t *testing.T) {
+	w := newVol(t)
+	slice := func(path string) uint64 {
+		ino, _, _ := w.at(path)
+		l, err := w.v.rdb.LRange(bg, fmt.Sprintf("c%d_0", ino), 0, -1).Result()
+		if err != nil || len(l) == 0 {
+			t.Fatalf("%s: %v %v", path, l, err)
+		}
+		return binary.BigEndian.Uint64([]byte(l[0][4:12]))
+	}
+	for i := range 30 {
+		w.file(fmt.Sprintf("/data/film/other%d", i), 10)
+	}
+	ids := map[uint64]bool{}
+	w.file("/data/film/a b.mov", 100)
+	ids[slice("/data/film/a b.mov")] = true
+	linked := w.file("/data/film/one", 10)
+	dir, _, _ := w.at("/data/film")
+	w.ok(w.m.Link(w.ctx, linked, dir, "two", nil), "link")
+	ids[slice("/data/film/one")] = true
+	w.file("/data/film/gone.mov", 10)
+	ids[slice("/data/film/gone.mov")] = true
+	w.rm("/data/film/gone.mov")
+	names, total, err := w.v.FilesOf(bg, ids, 20)
+	want := []string{"/data/film/a b.mov", "/data/film/one", "/data/film/gone.mov (in the trash)"}
+	if err != nil || total != 3 || !slices.Equal(names, want) {
+		t.Errorf("%q, %d files, %v; want %q", names, total, err, want)
+	}
+	if names, total, err := w.v.FilesOf(bg, ids, 1); err != nil || total != 3 || len(names) != 1 {
+		t.Errorf("limit 1: %q, %d files, %v", names, total, err)
+	}
+	if names, total, err := w.v.FilesOf(bg, map[uint64]bool{1 << 40: true}, 20); err != nil || total != 0 || len(names) != 0 {
+		t.Errorf("a slice of no file: %q, %d, %v", names, total, err)
 	}
 }

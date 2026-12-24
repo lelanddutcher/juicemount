@@ -36,6 +36,26 @@ func (s *flakyStore) Get(key string, off, limit int64, getters ...object.AttrGet
 	return s.ObjectStorage.Get(key, off, limit, getters...)
 }
 
+// recoverCacheDir is t.TempDir for a cache that still writes a block it has just
+// read when the test ends: then a file can appear while the folder is removed.
+func recoverCacheDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "jm-read-recover-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for range 50 {
+			if err = os.RemoveAll(dir); err == nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Errorf("remove the cache folder: %v", err)
+	})
+	return dir
+}
+
 // recoverVFS writes data to /f through one VFS, then returns a second VFS on
 // the same metadata whose store reads through flaky with an empty cache, and
 // the file's inode.
@@ -52,7 +72,7 @@ func recoverVFS(t *testing.T, data []byte) (*VFS, *flakyStore, Ino) {
 	blob, _ := object.CreateStorage("mem", "", "", "", "")
 	flaky := &flakyStore{ObjectStorage: blob}
 	newVFS := func() *VFS {
-		dir := t.TempDir()
+		dir := recoverCacheDir(t)
 		conf := &Config{
 			Meta: metaConf, Format: *format, Version: "Juicefs", FuseOpts: &FuseOptions{},
 			Chunk: &chunk.Config{BlockSize: 1 << 20, Compress: "none", MaxUpload: 2, BufferSize: 64 << 20,

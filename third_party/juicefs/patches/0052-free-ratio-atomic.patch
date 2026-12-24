@@ -1,0 +1,119 @@
+--- a/pkg/chunk/disk_cache.go
++++ b/pkg/chunk/disk_cache.go
+@@ -82,7 +82,7 @@
+ 	maxStageWrite int
+ 	capacity      int64
+ 	maxItems      int64
+-	freeRatio     float32
++	freeRatio     jmRatio // JuiceMount patch 0052: checkLockFile changes it
+ 	hashPrefix    bool
+ 	scanInterval  time.Duration
+ 	cacheExpire   time.Duration
+@@ -124,7 +124,6 @@
+ 		capacity:      cacheSize,
+ 		maxItems:      maxItems,
+ 		maxStageWrite: config.MaxStageWrite,
+-		freeRatio:     config.FreeSpace,
+ 		eviction:      config.CacheEviction,
+ 		checksum:      config.CacheChecksum,
+ 		hashPrefix:    config.HashPrefix,
+@@ -136,6 +135,7 @@
+ 		uploader:      uploader,
+ 		opTs:          make(map[time.Duration]func() error),
+ 	}
++	c.freeRatio.Store(config.FreeSpace) // JuiceMount patch 0052
+ 	c.stateLock = sync.Mutex{}
+ 	c.jmPins = jmPinsForDir(dir) // JuiceMount patch 0026: before any scan or eviction
+ 	c.fdLRU = newJMFDLRU(jmFDCacheCap)
+@@ -147,13 +147,13 @@
+ 
+ 	c.createDir(c.dir)
+ 	usage := c.curFreeRatio()
+-	if usage.br < c.freeRatio || usage.fr < c.freeRatio {
+-		logger.Warnf("not enough space (%d%%) or inodes (%d%%) for caching in %s: free ratio should be >= %d%%", int(usage.br*100), int(usage.fr*100), c.dir, int(c.freeRatio*100))
++	if usage.br < c.freeRatio.Load() || usage.fr < c.freeRatio.Load() {
++		logger.Warnf("not enough space (%d%%) or inodes (%d%%) for caching in %s: free ratio should be >= %d%%", int(usage.br*100), int(usage.fr*100), c.dir, int(c.freeRatio.Load()*100))
+ 	}
+ 	logger.Infof("Disk cache (%s): used ratio - [space %s%%, inode %s%%]",
+ 		c.dir, humanize.FtoaWithDigits(float64((1-usage.br)*100), 1), humanize.FtoaWithDigits(float64((1-usage.fr)*100), 1))
+ 
+-	c.setlimitByFreeRatio(usage, c.freeRatio)
++	c.setlimitByFreeRatio(usage, c.freeRatio.Load())
+ 
+ 	c.createLockFile()
+ 	go c.checkLockFile()
+@@ -221,9 +221,9 @@
+ 		time.Sleep(time.Second * 10)
+ 		if err := cache.statFile(lockfile); err != nil && os.IsNotExist(err) {
+ 			logger.Infof("lockfile is lost, cache device maybe broken")
+-			if inRootVolume(cache.dir) && cache.freeRatio < 0.2 {
++			if inRootVolume(cache.dir) && cache.freeRatio.Load() < 0.2 {
+ 				logger.Infof("cache directory %s is in root volume, keep 20%% space free", cache.dir)
+-				cache.freeRatio = 0.2
++				cache.freeRatio.Store(0.2)
+ 			}
+ 		}
+ 	}
+@@ -337,15 +337,15 @@
+ func (cache *cacheStore) checkFreeSpace() {
+ 	for cache.available() {
+ 		usage := cache.curFreeRatio()
+-		cache.stageFull.Store(usage.br < cache.freeRatio/2 || usage.fr < cache.freeRatio/2)
+-		cache.rawFull.Store(usage.br < cache.freeRatio || usage.fr < cache.freeRatio)
++		cache.stageFull.Store(usage.br < cache.freeRatio.Load()/2 || usage.fr < cache.freeRatio.Load()/2)
++		cache.rawFull.Store(usage.br < cache.freeRatio.Load() || usage.fr < cache.freeRatio.Load())
+ 		if cache.rawFull.Load() && cache.eviction != "none" {
+-			logger.Tracef("Cleanup cache when check free space (%s): free ratio (%d%%), space usage (%d%%), inodes usage (%d%%)", cache.dir, int(cache.freeRatio*100), int(usage.br*100), int(usage.fr*100))
++			logger.Tracef("Cleanup cache when check free space (%s): free ratio (%d%%), space usage (%d%%), inodes usage (%d%%)", cache.dir, int(cache.freeRatio.Load()*100), int(usage.br*100), int(usage.fr*100))
+ 			cache.Lock()
+ 			cache.cleanupFull()
+ 			cache.Unlock()
+ 			usage = cache.curFreeRatio()
+-			cache.rawFull.Store(usage.br < cache.freeRatio || usage.fr < cache.freeRatio)
++			cache.rawFull.Store(usage.br < cache.freeRatio.Load() || usage.fr < cache.freeRatio.Load())
+ 		}
+ 		if cache.rawFull.Load() {
+ 			cache.uploadStaging()
+@@ -849,17 +849,17 @@
+ 	// make sure we have enough free space after cleanup
+ 	usage := cache.curFreeRatio()
+ 	cache.Lock()
+-	if usage.br < cache.freeRatio {
+-		toFree := int64(float32(usage.spaceCap) * (cache.freeRatio - usage.br))
++	if usage.br < cache.freeRatio.Load() {
++		toFree := int64(float32(usage.spaceCap) * (cache.freeRatio.Load() - usage.br))
+ 		if toFree > cache.used {
+ 			goal = 0
+ 		} else if cache.used-toFree < goal {
+ 			goal = (cache.used - toFree) * 95 / 100
+ 		}
+ 	}
+-	inodesShort := usage.fr < cache.freeRatio // JuiceMount patch 0026
+-	if usage.fr < cache.freeRatio {
+-		toFree := int(float32(usage.inodeCap) * (cache.freeRatio - usage.fr))
++	inodesShort := usage.fr < cache.freeRatio.Load() // JuiceMount patch 0026
++	if usage.fr < cache.freeRatio.Load() {
++		toFree := int(float32(usage.inodeCap) * (cache.freeRatio.Load() - usage.fr))
+ 		if toFree > len(cache.keys) {
+ 			num = 0
+ 		} else {
+@@ -940,13 +940,16 @@
+ }
+ 
+ func (cache *cacheStore) uploadStaging() {
+-	if !cache.scanned || cache.uploader == nil {
++	cache.Lock() // JuiceMount patch 0052: scanCached changes it
++	scanned := cache.scanned
++	cache.Unlock()
++	if !scanned || cache.uploader == nil {
+ 		return
+ 	}
+ 	var toFree int64
+ 	usage := cache.curFreeRatio()
+-	if usage.br < cache.freeRatio || usage.fr < cache.freeRatio {
+-		toFree = int64(float64(usage.spaceCap)*float64(cache.freeRatio) - math.Min(float64(usage.br), float64(usage.fr)))
++	if usage.br < cache.freeRatio.Load() || usage.fr < cache.freeRatio.Load() {
++		toFree = int64(float64(usage.spaceCap)*float64(cache.freeRatio.Load()) - math.Min(float64(usage.br), float64(usage.fr)))
+ 	}
+ 	cache.Lock()
+ 	defer cache.Unlock()

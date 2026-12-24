@@ -45,14 +45,23 @@ type Request struct {
 	// Depth 0 checks nothing.
 	ProjectDepth int      `json:"project_depth,omitempty"`
 	Projects     []string `json:"projects,omitempty"`
+	// History is for OpHistory. OpHistoryRestore takes the version from Items, and the rules;
+	// OpHistoryRemove takes Folder, File, Count, the rules and Root; OpHistoryBack takes Folder.
+	History *HistoryRequest `json:"history,omitempty"`
+	File    []byte          `json:"file,omitempty"`
+	Count   int             `json:"count,omitempty"` // the versions that the user saw
+	// Zone is the time zone of the person, in minutes east of UTC, for the time
+	// in a copy's name. Without it the server's zone counts.
+	Zone *int `json:"zone,omitempty"`
 }
 
 // Reply is what an operation did. Err is set when it stopped before the end;
 // the other fields then say how far it came.
 type Reply struct {
-	Restored []Restored `json:"restored,omitempty"`
-	Removed  *Removed   `json:"removed,omitempty"`
-	Err      *Error     `json:"error,omitempty"`
+	Restored []Restored     `json:"restored,omitempty"`
+	Removed  *Removed       `json:"removed,omitempty"`
+	History  *HistoryReport `json:"history,omitempty"`
+	Err      *Error         `json:"error,omitempty"`
 }
 
 type event struct {
