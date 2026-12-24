@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -3019,7 +3020,9 @@ func (s *Store) UpdateMode(entryPath string, mode fs.FileMode) error {
 	if handled, err := s.updateBoundSidecarModeLocked(entryPath, mode); handled {
 		return err
 	}
-	_, err := s.db.Exec(
+	// On disk before the answer: the mode of a save that waits is nowhere
+	// else, and the upload takes it from here.
+	_, err := s.execDurable(
 		`UPDATE entries SET mode = (mode & ~511) | ? WHERE path = ?`,
 		perm, entryPath,
 	)
@@ -3039,6 +3042,23 @@ func (s *Store) UpdateMode(entryPath string, mode fs.FileMode) error {
 	s.mu.Unlock()
 
 	return nil
+}
+
+// execDurable runs one statement and returns when it is on disk. The pool's
+// connections differ: one commits without a flush of the log (synchronous=
+// NORMAL), and a statement on it is lost by a power cut until another
+// connection flushes. This takes a connection and makes it flush.
+func (s *Store) execDurable(query string, args ...any) (sql.Result, error) {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `PRAGMA synchronous=FULL`); err != nil {
+		return nil, err
+	}
+	return conn.ExecContext(ctx, query, args...)
 }
 
 // ClearLocalOnly marks an entry as no longer local-only (confirmed in Redis).
