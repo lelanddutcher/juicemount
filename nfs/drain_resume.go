@@ -40,6 +40,7 @@ type ownBytes struct {
 	st     unix.Stat_t
 	valid  bool
 	landed bool   // an atomic save that already has its name
+	sent   bool   // the file is an earlier save of this Mac, which an atomic save replaces
 	keep   int64  // the server's bytes [0,keep) are this row's
 	why    string // not this row's bytes: the reason for the conflict copy
 	// changing: no comparison ended before the file changed again. Then why
@@ -87,11 +88,9 @@ func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base meta
 		return own, nil
 	}
 	if base.Kind == metadata.SpoolBaseReplace {
-		sum, _, err := d.nsHashFile(rt, dest)
-		if err != nil {
+		if own.landed, own.sent, err = d.ownReplaced(rt, row, base, dest, &st); err != nil {
 			return ownBytes{}, err
 		}
-		own.landed = bytes.Equal(sum, row.SHA256)
 		return own, nil
 	}
 	if st.Size <= row.Size {
