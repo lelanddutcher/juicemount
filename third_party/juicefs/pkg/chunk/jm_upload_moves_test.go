@@ -1,6 +1,6 @@
 package chunk
 
-// JuiceMount: a slow link is no error (patch 0051, jm_upload_moves.go).
+// JuiceMount: a slow link is no error (patch 0052, jm_upload_moves.go).
 
 import (
 	"bytes"
