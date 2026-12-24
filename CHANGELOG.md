@@ -43,6 +43,9 @@
   app now keeps one hidden, empty file in the mount folder and closes the folder
   to writing while the volume is away. A program that goes on writing then gets
   an error and does not fill the Mac's own disk.
+- When the background service of an older version ends while its volume is on, the
+  new version's service now clears up what it left (the mount, the cache mount
+  and their owner) and brings the volume back. Before, the volume stayed away.
 - **A volume that you eject in Finder stays away** until you click Mount Now, open
   the app again or log in. Before, JuiceMount tried to bring it back, and after
   an eject Mount Now and Quit were refused. The volume still comes back by

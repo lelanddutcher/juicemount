@@ -180,7 +180,7 @@ func settleServingRecordLocked() error {
 		return errors.New("desired revision exhausted")
 	}
 	if err := servingResidueGone(scope, isolated, r); err != nil {
-		if !errors.Is(err, errEarlierMount) {
+		if !errors.Is(err, errEarlierMount) && !errors.Is(err, mountbroker.ErrJournalBusy) {
 			return err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

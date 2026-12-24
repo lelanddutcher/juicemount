@@ -275,7 +275,7 @@ func (m *simMac) engine(raw string, recovery *servingDesiredRecord) string {
 	globalMountFlights, globalWantMountPoint = newNFSMountFlights(), cfg.MountPoint
 	globalMu.Unlock()
 	flights := globalMountFlights
-	settleEjectionAtStart(servingStartUnattended(recovery))
+	settleEjectionAtStart()
 	if flights.begin() { // like the real Start, a failed mount does not fail it
 		_ = mountAtStart(servingStartUnattended(recovery), srv.Addr(), srv.ExportPath(), cfg.MountPoint)
 		flights.end()
@@ -329,7 +329,7 @@ func (m *simMac) selectOwner(cfg ServerConfig) (volumeOwnerIntent, error) {
 	m.owner = &simOwner{intent: intent, lifetime: lifetime, server: server}
 	go func() {
 		_ = server.Serve(func(req servicecontrol.Request) servicecontrol.Response {
-			resp := process.dispatch(req)
+			resp := intent.ownBuild(process, req)
 			if req.Method == "shutdown" && resp.Error == "" {
 				if err := lifetime.publishRetired(intent, ownerShutdownID(intent)); err != nil {
 					resp.Error = err.Error()
@@ -340,6 +340,19 @@ func (m *simMac) selectOwner(cfg ServerConfig) (volumeOwnerIntent, error) {
 		})
 	}()
 	return intent, nil
+}
+
+// ownBuild: an owner keeps the build of the service that started it, also when
+// the test goes on as the next version.
+func (i volumeOwnerIntent) ownBuild(o *volumeOwner, req servicecontrol.Request) servicecontrol.Response {
+	if req.Build != i.Build {
+		return servicecontrol.Response{Version: servicecontrol.ProtocolVersion, Error: "volume owner build/protocol mismatch"}
+	}
+	now := version.Commit
+	req.Build = now
+	resp := o.dispatch(req)
+	resp.Text = strings.ReplaceAll(resp.Text, `"build":"`+now+`"`, `"build":"`+i.Build+`"`)
+	return resp
 }
 
 func (m *simMac) killOwner() {
@@ -508,6 +521,40 @@ var lifecycleEvents = []lifecycleEvent{
 	{"power loss", func(m *simMac) { m.reboot(); m.serviceStart() }, true, false},
 	{"power loss, service not back yet", func(m *simMac) { m.reboot() }, true, false},
 	{"update", func(m *simMac) { m.quit(); m.dropEngine(); version.Commit += "-next"; m.serviceStart() }, true, false},
+	// The previous version's service ends while its volume is on. Its owner lives.
+	{"update, old service killed", func(m *simMac) {
+		m.dropEngine()
+		version.Commit += "-next"
+		m.serviceStart()
+		m.backAtLogin()
+	}, true, false},
+	{"update, old service killed after the helper took its mount", func(m *simMac) {
+		m.unmount()
+		m.dropEngine()
+		m.helperRefuses = true
+		version.Commit += "-next"
+		m.serviceStart()
+		m.backAtLogin()
+	}, true, false},
+	{"update, old service killed, mount gone late", func(m *simMac) {
+		m.dropEngine()
+		m.helperRefuses = true
+		m.afterTry = func() {
+			if m.tries == 2 {
+				m.unmount()
+			}
+		}
+		version.Commit += "-next"
+		m.serviceStart()
+		m.backAtLogin()
+	}, true, false},
+	{"update, old service and owner killed", func(m *simMac) {
+		m.dropEngine()
+		m.killOwner()
+		version.Commit += "-next"
+		m.serviceStart()
+		m.backAtLogin()
+	}, true, false},
 	{"update after a restart", func(m *simMac) { m.quit(); m.reboot(); version.Commit += "-next"; m.serviceStart() }, true, false},
 	{"power loss, then update", func(m *simMac) { m.reboot(); version.Commit += "-next"; m.serviceStart() }, true, false},
 	{"eject", func(m *simMac) { m.eject() }, true, false},
@@ -526,7 +573,14 @@ var lifecycleEvents = []lifecycleEvent{
 			m.awayAfterEject()
 		}
 	}, true, false},
-	{"eject, logout", func(m *simMac) { m.eject(); m.quit(); m.dropEngine(); m.login++; m.serviceStart(); m.backAtLogin() }, true, false},
+	{"eject, logout", func(m *simMac) {
+		m.eject()
+		m.quit()
+		m.dropEngine()
+		m.login++
+		m.serviceStart()
+		m.backAtLogin()
+	}, true, false},
 	{"eject, power loss", func(m *simMac) { m.eject(); m.reboot(); m.serviceStart(); m.backAtLogin() }, true, false},
 	{"eject, Mount Now, crash", func(m *simMac) { m.eject(); m.start(); m.dropEngine(); m.serviceStart(); m.backAtLogin() }, true, false},
 	{"user stop", func(m *simMac) { m.stop() }, false, false},

@@ -134,7 +134,7 @@ func (c *volumeOwnerClient) probeStartup(ctx context.Context, id string) (volume
 func selectedOwnerOperation(ctx context.Context, path string, intent volumeOwnerIntent, method, id string, extra []string, ints []int) (volumeOwnerReceipt, error) {
 	query := func() (volumeOwnerReceipt, bool, error) {
 		resp, err := servicecontrol.Call(ctx, path, servicecontrol.Request{Version: servicecontrol.ProtocolVersion,
-			Build: version.Commit, Method: "query", Strings: []string{intent.Instance, id, intent.ConfigDigest}})
+			Build: intent.Build, Method: "query", Strings: []string{intent.Instance, id, intent.ConfigDigest}})
 		if err != nil {
 			return volumeOwnerReceipt{}, false, err
 		}
@@ -145,7 +145,7 @@ func selectedOwnerOperation(ctx context.Context, path string, intent volumeOwner
 		if err := json.Unmarshal([]byte(resp.Text), &r); err != nil {
 			return r, false, err
 		}
-		if r.Instance != intent.Instance || r.Build != version.Commit || r.ConfigDigest != intent.ConfigDigest ||
+		if r.Instance != intent.Instance || r.Build != intent.Build || r.ConfigDigest != intent.ConfigDigest ||
 			r.IsolationRoot != intent.Root || r.Operation != id {
 			return r, false, errors.New("original owner operation changed identity")
 		}
@@ -172,7 +172,7 @@ func selectedOwnerOperation(ctx context.Context, path string, intent volumeOwner
 	}
 	if !found {
 		resp, sendErr := servicecontrol.Call(ctx, path, servicecontrol.Request{Version: servicecontrol.ProtocolVersion,
-			Build: version.Commit, Method: method, Strings: strings, Ints: ints})
+			Build: intent.Build, Method: method, Strings: strings, Ints: ints})
 		if sendErr == nil {
 			if resp.Error != "" {
 				return volumeOwnerReceipt{}, errors.New(resp.Error)
@@ -181,7 +181,7 @@ func selectedOwnerOperation(ctx context.Context, path string, intent volumeOwner
 			if err := json.Unmarshal([]byte(resp.Text), &sent); err != nil {
 				return sent, err
 			}
-			if sent.Instance != intent.Instance || sent.Build != version.Commit || sent.ConfigDigest != intent.ConfigDigest ||
+			if sent.Instance != intent.Instance || sent.Build != intent.Build || sent.ConfigDigest != intent.ConfigDigest ||
 				sent.IsolationRoot != intent.Root || sent.Operation != id {
 				return sent, errors.New("selected owner operation response identity changed")
 			}

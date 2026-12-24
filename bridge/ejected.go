@@ -96,9 +96,10 @@ func clearVolumeEjected() {
 }
 
 // settleEjectionAtStart runs before a Start mounts the volume. Only the
-// service's own restart inside one login leaves an ejected volume away.
-func settleEjectionAtStart(unattended bool) {
-	if unattended && ejectedNoteHolds() {
+// service's own restart inside one login leaves an ejected volume away: every
+// other Start has a new intent, which ends the note.
+func settleEjectionAtStart() {
+	if ejectedNoteHolds() {
 		volumeEjected.Store(true)
 		jmlog.Info("the volume stays away: it was ejected before the service restarted")
 		return
