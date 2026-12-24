@@ -303,7 +303,11 @@ fi
 # --- Background service (LaunchAgent) ---
 # Two files with one label: the absolute program for /Applications, the relative
 # one for a copy in another folder. The app chooses (ServingAgentPlist).
-serving_plist() { /usr/libexec/PlistBuddy -c "Print :$2" "$APP_PATH/Contents/Library/LaunchAgents/$1.plist" 2>/dev/null || echo "<missing>"; }
+serving_plist() {
+    local file="$APP_PATH/Contents/Library/LaunchAgents/$1.plist"
+    # PlistBuddy writes about a missing file to its standard output.
+    [[ -f "$file" ]] && /usr/libexec/PlistBuddy -c "Print :$2" "$file" 2>/dev/null || echo "<missing>"
+}
 for name in com.juicemount.serving com.juicemount.serving-in-place; do
     check_equal "$name Label" "$(serving_plist "$name" Label)" "com.juicemount.serving"
     check_equal "$name KeepAlive" "$(serving_plist "$name" KeepAlive)" "true"
