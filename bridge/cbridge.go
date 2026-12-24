@@ -4205,6 +4205,7 @@ func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 	}
 	if reason == stopByUser {
 		releaseFolderAfterStop()
+		closeRecordsAfterStop()
 	}
 
 	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})

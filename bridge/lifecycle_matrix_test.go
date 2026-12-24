@@ -806,6 +806,7 @@ func TestLifecycleEveryEventAndAction(t *testing.T) {
 					t.Fatalf("two mounts of one volume: %+v", m.mounts)
 				}
 				m.stop()
+				m.olderVersionStarts()
 				if got := m.start(); !m.mounted() {
 					t.Fatalf("dead end: Start after Stop gave %s", got)
 				}

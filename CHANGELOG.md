@@ -114,9 +114,12 @@
   not come back, and nothing mounted it again when macOS dropped it. The menu now
   goes on as before. It says that the volume is still on and which program uses it.
   Before, it said "Shutdown is incomplete" and offered Start.
-- **Going back to 0.5.2 or older:** click "Stop everything" first. Without that,
-  the older app refuses the folder; `docs/mount-folder.md` has the two commands
-  that help: `chmod 700 /Volumes/<name>` and
+- **Going back to 0.5.2 or older:** click "Stop everything", quit, replace the
+  app, restart the Mac, then open the older app. Before, 0.5.2 never started
+  again after that restart. Saves that wait for upload stay. Without "Stop
+  everything" the older app still refuses to start: open the newer app again and
+  click it there. It also refuses the folder then; `docs/mount-folder.md` has the
+  two commands that help: `chmod 700 /Volumes/<name>` and
   `rm /Volumes/<name>/.juicemount-mount-point`.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only

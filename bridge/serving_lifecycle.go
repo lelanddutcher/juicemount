@@ -241,6 +241,36 @@ func settleServingRecordLocked() error {
 	return nil
 }
 
+// closeRecordsAfterStop runs at the end of the person's own Stop. An older
+// JuiceMount, which somebody may install next, reads the same records. 0.5.2
+// refuses the ones of a volume that was mounted when the Mac has restarted
+// since, or when the Stop came in the middle of mounting, and then it never
+// starts again. It accepts a plain "stopped" that names no owner and no mount.
+// A failure costs only that; the volume is off. The caller holds
+// globalLifecycleMu.
+func closeRecordsAfterStop() {
+	if !servingProcessMode.Load() {
+		return
+	}
+	servingDesiredMu.Lock()
+	defer servingDesiredMu.Unlock()
+	r, err := readServingDesired()
+	if err == nil && r.Desired == "stopped" {
+		err = settleServingRecordLocked()
+	}
+	if err == nil && r.Config.MountPoint != "" {
+		var creator mountbroker.Creator
+		if creator, err = newNFSMountCreator(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err = creator.RetireEarlierBoot(ctx, r.Config.MountPoint)
+		}
+	}
+	if err != nil {
+		jmlog.Warn("the volume is off, but an older JuiceMount may not start with its records", "error", err.Error())
+	}
+}
+
 var errEarlierMount = errors.New("a mount of this session did not end cleanly; if this persists, restart the Mac")
 
 func servingResidueGone(scope appisolation.Scope, isolated bool, r servingDesiredRecord) error {
