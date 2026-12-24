@@ -878,12 +878,20 @@ func TestJMScriptStaysAfterALinkError(t *testing.T) {
 	}
 }
 
-// jmPeerOf is another client on the same volume: it has no answers of m, and
-// m does not see its writes.
-func jmPeerOf(m *redisMeta) *redisMeta {
-	p := *m
-	p.jmAhead = jmAhead{}
-	return &p
+// aheadPeer is another client on the volume of countedMeta: it has no answers
+// of the first one, and the first one does not see its writes.
+func aheadPeer(t *testing.T) *redisMeta {
+	t.Helper()
+	store, err := newRedisMeta("redis", strings.TrimPrefix(watchBatchURL(t), "redis://"), testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := store.(*redisMeta)
+	t.Cleanup(func() { _ = m.rdb.Close() })
+	if _, err := m.Load(false); err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 // Another client's change reaches this one as a refresh (JMRefreshOpenFile).
@@ -894,12 +902,13 @@ func TestJMAskAheadThenRefresh(t *testing.T) {
 	ctx := Background()
 	d := aheadDir(t, m, RootInode, "d", 5001)
 	f := aheadFile(t, m, d, "clip", 5002)
+	mate := aheadPeer(t)
 	links := func() []JMAheadLink { return []JMAheadLink{{RootInode, "d", d}, {d, "clip", f}, {d, "clip2", 0}} }
 	grow := func(size uint64) {
 		t.Helper()
 		var delta dirStat
 		var a Attr
-		if st := jmPeerOf(m).doTruncate(ctx, f, 0, size, &delta, &a, true); st != 0 {
+		if st := mate.doTruncate(ctx, f, 0, size, &delta, &a, true); st != 0 {
 			t.Fatalf("the other client's change: %v", st)
 		}
 	}

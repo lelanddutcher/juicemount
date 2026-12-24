@@ -1160,7 +1160,7 @@
     "pkg/meta/redis_birth.go": "2f1bc40448c3aa7a8eca1d580e78242d87957695d9f3c41db77a978dca9a2d8b",
     "pkg/meta/redis_birth_test.go": "0b14d67d11963426e82ddb1812e4e14206ff4413b1b0d4b02cceff020c68c2b6",
     "pkg/meta/redis_jm_ahead.go": "1b93d6a6b2a453ec7e243085d9e08119d1282eae01d205ed973b98402bede16c",
-    "pkg/meta/redis_jm_ahead_test.go": "8ebcf959d8d8c41d50e8cfc3f415907de42d53eb314a016e839d97d197424844",
+    "pkg/meta/redis_jm_ahead_test.go": "9281de944d00e6d3d819bdb4e1f7c28d6c47b8a0afeaa7f46508c0637c171977",
     "pkg/meta/redis_jm_create_file.go": "bbff4c304e8d142d5666503de476508be6a336a865e46278784e69b776d953fd",
     "pkg/meta/redis_jm_create_file_test.go": "65b4f25235ac3dfb8c45a08fd6870133a8b60964514860a4b2f866e6192c6b40",
     "pkg/meta/redis_rename_batch_test.go": "69a7ab183b3a21c3be963121e3ff1b48b7d1774ff02a7eef364182209651fb90",
