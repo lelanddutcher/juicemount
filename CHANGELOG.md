@@ -28,6 +28,11 @@
   that is gone, and goes on for as long as it runs. The log and the service's
   status name the reason. A crash in the middle of mounting still needs a restart
   of the Mac.
+- After a crash of the background service a leftover process could block the
+  volume until the Mac restarted: it unmounted the dead volume itself, macOS
+  held it in that step for ever, and it kept the record of the mount locked. It
+  now leaves the unmount to the eject helper first and locks nothing. A new
+  service also takes the record over from such a process of an older version.
 - The eject helper starts again by itself after the app was replaced on the disk,
   also by a copy of the same build. Before, macOS could refuse the helper that
   still ran from the deleted copy.

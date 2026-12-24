@@ -1,19 +1,16 @@
 package mountbroker
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/lelanddutcher/juicemount/internal/appisolation"
 	"github.com/lelanddutcher/juicemount/internal/privatefile"
 	"golang.org/x/sys/unix"
 )
 
-var ErrJournalBusy = errors.New("mount journal retirement still in flight")
+var ErrJournalBusy = errors.New("the record of the last mount is in use by another process")
 
 // LocalJournalDirectory names the existing per-user journal without creating
 // it. Recovery observation must never provision or claim a mount transaction.
@@ -52,8 +49,7 @@ func ReadRecordReadonly(directory, mountPath string) (*Record, error) {
 	if err := privateFile(dir, true); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(strings.ToLower(mountPath)))
-	name := hex.EncodeToString(sum[:]) + ".json"
+	name := journalName(mountPath)
 	j := &journal{dir: dir, name: name}
 	lock, err := privatefile.OpenAt(dir, name+".lock", os.O_RDONLY, 0)
 	if errors.Is(err, os.ErrNotExist) {
@@ -77,6 +73,9 @@ func ReadRecordReadonly(directory, mountPath string) (*Record, error) {
 		return nil, ErrJournalBusy
 	}
 	defer unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	if err := lockStillNamed(dir, lock, name+".lock"); err != nil {
+		return nil, err
+	}
 	record, err := j.read()
 	if err != nil {
 		return nil, err

@@ -91,8 +91,14 @@ func (c Creator) ArmDescriptorRetirement(ctx context.Context, expected Record,
 	return &ArmedDescriptorRetirement{creator: c, expected: expected, custody: custody}, nil
 }
 
-// Cleanup never retries Detach after a successful original invocation. On
-// post-detach uncertainty the same retained object alone may reconcile.
+// Cleanup runs in the custodian after its service has died. The unmount of a
+// mount whose server is gone can hang in the kernel for ever, and then nothing
+// ends this process. So it leaves the work to the eject helper first, which can
+// force such a mount (Creator.HelperGrace), and it holds no lock and no file of
+// the journal while it waits or unmounts: the next service needs them.
+//
+// It never retries Detach after a successful original invocation. On post-detach
+// uncertainty the same retained object alone may reconcile.
 func (a *ArmedDescriptorRetirement) Cleanup(ctx context.Context) error {
 	if a == nil || ctx == nil {
 		return errors.New("missing armed descriptor cleanup")
@@ -108,75 +114,112 @@ func (a *ArmedDescriptorRetirement) Cleanup(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	journal, err := openJournal(a.creator.Directory, a.expected.Spec.MountPath)
-	if err != nil {
-		return err
-	}
-	if a.creator.syncFile != nil {
-		journal.syncFile = a.creator.syncFile
-	}
-	if a.creator.syncDir != nil {
-		journal.syncDir = a.creator.syncDir
-	}
-	// Keep the lock through original physical detach, fresh absence and the
-	// durable Retired CAS. Close only after releasing the journal lock.
-	err = func() error {
-		defer journal.close()
-		current, err := journal.read()
+	if !a.detached {
+		snapshot, over, err := a.waitForOthers(ctx)
 		if err != nil {
 			return err
 		}
-		if a.detached && current != nil && current.State == Retired &&
-			current.Version == a.expected.Version &&
-			current.OperationID == a.expected.OperationID &&
-			current.BootID == a.expected.BootID &&
-			current.Spec == a.expected.Spec && current.Mount != nil &&
-			*current.Mount == *a.expected.Mount {
-			snapshot, err := a.creator.Observe(ctx)
-			if err != nil || !exactAbsent(snapshot, a.expected, a.custody.FSID()) {
-				return errors.New("retired reconciliation absence unavailable")
-			}
-			// A prior rename may have succeeded before its directory sync failed.
-			// Rewriting the exact record reestablishes durability with current hooks.
-			if err := journal.write(*current); err != nil {
-				return fmt.Errorf("reestablish original NFS retirement durability: %w", err)
-			}
-			a.retired = true
-			return nil
-		}
-		if !exactObservedRecord(current, a.expected) {
-			return errors.New("armed retirement journal successor or divergence")
-		}
-		if !a.detached {
-			snapshot, err := a.creator.Observe(ctx)
-			if err != nil || !exactMounted(snapshot, a.expected, a.custody.FSID()) {
+		if !over {
+			if !exactMounted(snapshot, a.expected, a.custody.FSID()) {
 				return errors.New("armed retirement pre-detach mount identity changed")
 			}
 			a.detachAttempted = true
 			if err := a.custody.Detach(); err != nil {
 				return err
 			}
-			a.detached = true
 		}
-		snapshot, err := a.creator.Observe(ctx)
-		if err != nil || !exactAbsent(snapshot, a.expected, a.custody.FSID()) {
-			return errors.New("armed retirement post-detach absence unavailable")
-		}
-		retired := *current
-		retired.State = Retired
-		if err := journal.write(retired); err != nil {
-			return fmt.Errorf("persist armed NFS retirement: %w", err)
-		}
-		a.retired = true
-		return nil
-	}()
-	if err != nil {
+		a.detached = true
+	}
+	if err := a.recordRetired(ctx); err != nil {
 		return err
 	}
 	a.closeAttempted = true
 	if err := a.custody.Close(); err != nil {
 		return fmt.Errorf("NFS operation retired but original descriptor close failed: %w", err)
 	}
+	return nil
+}
+
+// helperPoll is the pause between two looks while the helper has its turn.
+const helperPoll = time.Second
+
+// waitForOthers gives the eject helper and the next service HelperGrace to end
+// the mount. over: the mount is gone. The record must be ours, or closed.
+func (a *ArmedDescriptorRetirement) waitForOthers(ctx context.Context) (mounttable.Snapshot, bool, error) {
+	for deadline := time.Now().Add(a.creator.HelperGrace); ; {
+		snapshot, err := a.creator.Observe(ctx)
+		if err == nil && mountOver(snapshot, a.expected, a.custody.FSID()) {
+			return snapshot, true, nil
+		}
+		if time.Until(deadline) <= 0 {
+			if err != nil {
+				return snapshot, false, errors.New("armed retirement mount observation unavailable")
+			}
+			current, err := readUnlocked(a.creator.Directory, a.expected.Spec.MountPath)
+			if err != nil {
+				return snapshot, false, err
+			}
+			if !exactObservedRecord(current, a.expected) {
+				return snapshot, false, errors.New("armed retirement journal successor or divergence")
+			}
+			return snapshot, false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return snapshot, false, ctx.Err()
+		case <-time.After(min(helperPoll, time.Until(deadline))):
+		}
+	}
+}
+
+// mountOver: this mount is gone. A later mount can already be at its path.
+func mountOver(snapshot mounttable.Snapshot, expected Record, fsid [2]int32) bool {
+	return validSnapshot(snapshot) && snapshot.BootID == expected.BootID &&
+		!sourceOrFSIDPresent(snapshot, expected.Spec.Source, fsid)
+}
+
+// recordRetired closes the record of a mount that is over. Somebody else may
+// have done that, or gone on with a new operation. A journal in use belongs to
+// the next service, which closes the record itself.
+func (a *ArmedDescriptorRetirement) recordRetired(ctx context.Context) error {
+	journal, err := openJournal(a.creator.Directory, a.expected.Spec.MountPath)
+	if errors.Is(err, ErrJournalBusy) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer journal.close()
+	if a.creator.syncFile != nil {
+		journal.syncFile = a.creator.syncFile
+	}
+	if a.creator.syncDir != nil {
+		journal.syncDir = a.creator.syncDir
+	}
+	current, err := journal.read()
+	if err != nil {
+		return err
+	}
+	if current == nil || current.OperationID != a.expected.OperationID {
+		return nil
+	}
+	ours := *current
+	ours.State = Observed
+	if !exactObservedRecord(&ours, a.expected) {
+		return errors.New("armed retirement journal divergence")
+	}
+	snapshot, err := a.creator.Observe(ctx)
+	if err != nil || !mountOver(snapshot, a.expected, a.custody.FSID()) {
+		return errors.New("armed retirement post-detach absence unavailable")
+	}
+	// Also when it is Retired already: a prior rename may have succeeded before
+	// its directory sync failed, and this write makes it durable.
+	retired := *current
+	retired.State = Retired
+	if err := journal.write(retired); err != nil {
+		return fmt.Errorf("persist armed NFS retirement: %w", err)
+	}
+	a.retired = true
 	return nil
 }
 

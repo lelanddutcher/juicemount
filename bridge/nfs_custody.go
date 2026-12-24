@@ -268,6 +268,7 @@ func clearSettleReason() {
 // goneNFSPause lies between the two lists of mounts.
 var goneNFSPause = 3 * time.Second
 var noMountCommand = mountbroker.NoMountCommand
+var listCustodians, endCustodian = mountbroker.Custodians, mountbroker.EndCustodian
 var retireGoneNFS = retireGoneNFSRecord
 
 // retireGoneNFSRecord writes down that an earlier mount of this boot is gone
@@ -288,7 +289,16 @@ func retireGoneNFSRecord(ctx context.Context, mountPoint string) (bool, error) {
 		return false, err
 	}
 	rec, err := mountbroker.ReadRecordReadonly(creator.Directory, mountPoint)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, mountbroker.ErrJournalBusy) {
+	if errors.Is(err, mountbroker.ErrJournalBusy) {
+		// The custodian of the dead service can hang in its unmount for ever,
+		// with the record in its hand.
+		if err := creator.TakeOverJournal(ctx, mountPoint, goneNFSPause, noMountCommand, listCustodians, endCustodian); err != nil {
+			return false, err
+		}
+		jmlog.Warn("took the mount record over from the custodian of a dead service", "mount_point", mountPoint)
+		rec, err = mountbroker.ReadRecordReadonly(creator.Directory, mountPoint)
+	}
+	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
@@ -356,7 +366,7 @@ func retireOrphanNFSWithHelper(ctx context.Context, mountPoint string) (bool, er
 	}
 	rec, err := mountbroker.ReadRecordReadonly(directory, mountPoint)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, mountbroker.ErrJournalBusy) {
-		return false, nil
+		return false, nil // busy: retireGoneNFSRecord names the reason and has the cure
 	}
 	if err != nil {
 		return false, err
