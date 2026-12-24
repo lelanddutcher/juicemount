@@ -44,6 +44,11 @@ import (
 // waitingMoves are the records in memory. Each lookup is one atomic load while there
 // is none.
 type waitingMoves struct {
+	// changing comes before mu, and is held while the database is written. mu never is:
+	// the metadata store looks here inside a transaction of its own, so each of them
+	// waited for the other until SQLite gave up after 30 s or more.
+	changing sync.Mutex
+
 	mu     sync.RWMutex
 	n      atomic.Int32 // len(byIno), or -1 before the first load
 	byIno  map[uint64]metadata.WaitingMove
@@ -228,14 +233,19 @@ func (s *SpoolStore) putMoves(put []metadata.WaitingMove, drop ...uint64) error 
 }
 
 func (s *SpoolStore) changeMoves(inDatabase func() error, put []metadata.WaitingMove, drop ...uint64) error {
+	s.moves.changing.Lock()
+	defer s.moves.changing.Unlock()
 	s.moves.mu.Lock()
-	defer s.moves.mu.Unlock()
-	if err := s.loadMovesLocked(); err != nil {
+	err := s.loadMovesLocked()
+	s.moves.mu.Unlock()
+	if err != nil {
 		return err
 	}
 	if err := inDatabase(); err != nil {
 		return err
 	}
+	s.moves.mu.Lock()
+	defer s.moves.mu.Unlock()
 	for _, ino := range drop {
 		s.moves.dropLocked(ino)
 		delete(s.moves.fails, ino)
