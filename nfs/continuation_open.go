@@ -22,10 +22,13 @@ type continuationFS struct {
 
 func (h *JuiceMountHandler) continuationFS(inode uint64, e *metadata.Entry) billy.Filesystem {
 	base := h.fileFS(inode, e)
-	if e == nil || e.IsDir || e.Inode != inode || e.Version.Revision <= 0 || e.Version.Incarnation == "" || e.Version.Path != e.Path {
+	if e == nil || e.IsDir || !h.store.SameFile(e.Inode, inode) || e.Version.Revision <= 0 || e.Version.Incarnation == "" || e.Version.Path != e.Path {
 		return base
 	}
 	base.file = inode
+	// The handle can have a former number of the file (metadata/file_identity.go).
+	// The save has the row's.
+	inode = e.Inode
 	spool := h.spool.Load()
 	if spool == nil {
 		return base

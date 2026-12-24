@@ -54,7 +54,9 @@ other.
 | TextEdit 1.21 | moves the old file to `NAME.sb-...`, then deletes it | yes |
 | Preview 11.0 | moves the old file to `.nfs.<number>`, deletes it 7 to 16 seconds later | only when JuiceMount on that Mac writes the name down; the page counts the others |
 | Any program that writes a new file and renames it over the old one | | yes |
-| Any program that writes over its file in place | | **no** |
+| Any program that empties its file and writes it again, on a Mac with this version of JuiceMount | | yes |
+| The same on a Mac with an older JuiceMount, or on a machine without JuiceMount | | **no** |
+| Any program that changes a part of its file in place | | **no** |
 
 The first three were measured on a Mac. Other programs are not measured yet. To test yours: save a file twice, press **Check
 for new versions now**, and look at the file on the page.
@@ -68,7 +70,8 @@ for new versions now**, and look at the file on the page.
 
 There is **no history** for:
 
-- **A program that writes over its file in place.** The server gets the new bytes into the same file, so there is no old one.
+- **A program that changes its file in place**, or that empties it and writes it again on a machine without this version of
+  JuiceMount. The server gets the new bytes into the same file, so there is no old one.
   The page says so when it can see it: "Written over in place at ...".
 - **A save that hides the old file** (`.nfs.<number>`, see above) from a Mac with an older JuiceMount. The page says how many.
 - **Saves in quick succession.** JuiceMount uploads a save after some seconds of quiet. Of several saves before that, only the

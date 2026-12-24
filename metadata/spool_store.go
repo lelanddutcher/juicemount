@@ -170,6 +170,10 @@ func (s *SpoolStore) Insert(nfsPath, spoolFile string) (int64, error) {
 func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, acceptedEpoch uint64) (int64, error) {
 	now := time.Now().Unix()
 	ino, mt, ct, ln := base.columns()
+	var replaced int64 // the change time of the file that base "replace" names
+	if base.Kind == SpoolBaseReplace {
+		replaced = base.CtimeNs
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if err := rejectCompletionPath(s.db, nfsPath, false); err != nil {
@@ -185,9 +189,9 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	}
 	res, err := s.db.Exec(
 		`INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, drain_attempts, created_at, updated_at,
-		 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch)
-		 VALUES (?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
-		nfsPath, spoolFile, DrainWriting, now, now, ino, mt, ct, ln, int64(acceptedEpoch),
+		 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns)
+		 VALUES (?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		nfsPath, spoolFile, DrainWriting, now, now, ino, mt, ct, ln, int64(acceptedEpoch), replaced,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("spool insert %q: %w", nfsPath, err)
@@ -1761,11 +1765,12 @@ func (k SpoolBaseKind) String() string {
 //	         claim_size are of the bytes that the upload sends, claim_earlier
 //	         of other ones that a send with the same number carried before
 //	moved    base_ino > 0, base_ctime_ns = -2, base_mtime_ns, base_len
-//	replace  base_ino > 0, base_ctime_ns = -3, base_mtime_ns, base_len, and
-//	         claim_ctime_ns, 0 when not known
+//	replace  base_ino > 0, base_ctime_ns = -3 (-5 with Keep), base_mtime_ns,
+//	         base_len, and claim_ctime_ns, 0 when not known
 //
-// A build that predates "replace" reads it as present with ctime -3, which
-// never matches a real file: it publishes a conflict copy (the safe side).
+// A build that predates "replace" (or Keep) reads it as present with ctime -3
+// (-5), which never matches a real file: it publishes a conflict copy (the safe
+// side).
 // A build that predates Staged reads a staged claim as a plain claim (it
 // rewrites its own file in place, as before).
 type SpoolBase struct {
@@ -1787,6 +1792,10 @@ type SpoolBase struct {
 	// carried, when the application saved into the row in between and no answer
 	// said which of them made the file (NoteResend). Use CarriedOnly and Carried.
 	Earlier string
+	// Keep (replace only): the save emptied the file and wrote it again. It is the
+	// same file for the person, so the new one takes over what the old one has: mode,
+	// group and extended attributes. A save by rename made a file of its own.
+	Keep bool
 	// Uploaded (claimed only): the times and the length are the file as the
 	// finished upload left it, and the row still holds the bytes that it sent.
 	// It is bound to the checksum, so any other bytes in the row end it.
@@ -1830,6 +1839,7 @@ const (
 	spoolBaseClaimStaged         = 1 // base_mtime_ns of a staged claim
 	spoolBaseCtimeMoved          = -2
 	spoolBaseCtimeRepl           = -3
+	spoolBaseCtimeKeep           = -5
 )
 
 func (b SpoolBase) columns() (ino, mtimeNs, ctimeNs, length int64) {
@@ -1865,6 +1875,9 @@ func (b SpoolBase) columns() (ino, mtimeNs, ctimeNs, length int64) {
 		if b.Ino == 0 || b.Ino > 1<<62 {
 			return 0, 0, 0, 0
 		}
+		if b.Keep {
+			return int64(b.Ino), b.MtimeNs, spoolBaseCtimeKeep, b.Len
+		}
 		return int64(b.Ino), b.MtimeNs, spoolBaseCtimeRepl, b.Len
 	}
 	return 0, 0, 0, 0
@@ -1885,8 +1898,8 @@ func spoolBaseFromColumns(ino, mtimeNs, ctimeNs, length int64) SpoolBase {
 		return SpoolBase{Kind: SpoolBaseClaimed, Ino: uint64(ino), MtimeNs: mtimeNs, Len: length}
 	case ino > 0 && ctimeNs == spoolBaseCtimeMoved:
 		return SpoolBase{Kind: SpoolBaseMoved, Ino: uint64(ino), MtimeNs: mtimeNs, Len: length}
-	case ino > 0 && ctimeNs == spoolBaseCtimeRepl:
-		return SpoolBase{Kind: SpoolBaseReplace, Ino: uint64(ino), MtimeNs: mtimeNs, Len: length}
+	case ino > 0 && (ctimeNs == spoolBaseCtimeRepl || ctimeNs == spoolBaseCtimeKeep):
+		return SpoolBase{Kind: SpoolBaseReplace, Ino: uint64(ino), MtimeNs: mtimeNs, Len: length, Keep: ctimeNs == spoolBaseCtimeKeep}
 	case ino > 0:
 		return SpoolBase{Kind: SpoolBasePresent, Ino: uint64(ino), MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length}
 	}

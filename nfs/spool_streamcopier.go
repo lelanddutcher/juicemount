@@ -29,6 +29,9 @@ func streamIneligible(entry *SpoolEntry) string {
 	if replacement {
 		return "accepted replacement awaits conditional publication"
 	}
+	if entry.over {
+		return "it replaces a file, which needs the whole local copy (save_in_place.go)"
+	}
 	if !streamDrainEnabled() {
 		return "disabled (JM_SPOOL_STREAM_DRAIN != 1)"
 	}

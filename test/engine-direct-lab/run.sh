@@ -19,8 +19,9 @@
 #   run.sh down                   remove every container, network and volume
 #
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
-# restart, and by themselves pinchange, folders, reopen, offlinesave, begunupload
-# and manysaves (README.md says what each checks).
+# restart, and by themselves pinchange, folders, reopen, offlinesave, begunupload,
+# manysaves, saveinplace and killsave (README.md says what each checks).
+# saveinplace also takes the link thin-far (10 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
 # run's logs.
 #
@@ -166,7 +167,7 @@ one() {
 }
 
 shape() {
-  case "$1" in lan|abroad) ;; *) die "the link is lan or abroad" ;; esac
+  case "$1" in lan|abroad|thin-far) ;; *) die "the link is lan, abroad or thin-far" ;; esac
   "$LAB" shape "$1" >/dev/null
 }
 

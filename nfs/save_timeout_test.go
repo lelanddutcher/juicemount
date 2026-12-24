@@ -261,10 +261,17 @@ func (c *macClient) save(name string, body []byte) bool {
 	return st == stOK
 }
 
-// cut sets the size to 0.
+// cut sets the size to 0. Like call, it comes again after "try later".
 func (c *macClient) cut(fh []byte) bool {
-	_, err := c.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}})
-	return err == nil
+	for n := 0; ; n++ {
+		_, err := c.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}})
+		c.log = append(c.log, fmt.Sprintf("%s cut -> %v", time.Now().Format("05.000"), err))
+		var refused *nfsc.Error
+		if !errors.As(err, &refused) || refused.ErrorNum != stJukebox || n == 100 {
+			return err == nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // rename reports whether the app is told that the rename is done.
