@@ -1,8 +1,13 @@
 package health
 
 import (
+	"bytes"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 )
 
 type fakeEjection struct {
@@ -96,6 +101,73 @@ func TestAnEjectIsRespectedAndADroppedMountComesBack(t *testing.T) {
 			}
 			if tc.eject && m.RecoverAbsentNFSNow() == false {
 				t.Fatal("the recovery after a storage fault may mount an ejected volume")
+			}
+		})
+	}
+}
+
+type logLines struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logLines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logLines) with(text string) (out []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range strings.Split(l.b.String(), "\n") {
+		if strings.Contains(line, text) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// macOS may drop the mount some time after the wake-up. That counts as an eject,
+// so one line must tell the two apart afterwards: how long after the wake-up,
+// and whether the Mac's client said goodbye.
+func TestTheLogTellsALateDropFromAnEject(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		steps func(*ejectMonitor)
+		want  []string
+	}{
+		{"gone 40 s after the wake-up", func(m *ejectMonitor) {
+			m.well()
+			m.slept += time.Hour
+			m.well()
+			m.wake.noted = m.wake.noted.Add(-40 * time.Second)
+			m.well()
+		}, []string{"was ejected", `"goodbye":"no"`, `"since_wake":"40s"`, `"last_sleep":"1h0m0s"`, `"answered_before":true`}},
+		{"Finder's eject after the wake-up", func(m *ejectMonitor) { m.well(); m.slept += time.Hour; m.well(); m.NoteNFSGoodbye() },
+			[]string{"was ejected", `"goodbye":"0s ago"`, `"since_wake":"0s"`}},
+		{"a forced eject, no sleep", func(m *ejectMonitor) { m.slept = time.Hour; m.well() },
+			[]string{"was ejected", `"goodbye":"no"`, `"since_wake":"no sleep seen"`}},
+		{"dropped at the wake-up", func(m *ejectMonitor) { m.well(); m.slept += time.Minute },
+			[]string{"nobody ejected it", `"goodbye":"no"`, `"since_wake":"0s"`, `"last_sleep":"1m0s"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log logLines
+			if err := jmlog.Init(jmlog.Config{Stderr: &log}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = jmlog.Init(jmlog.Config{}) })
+			m := newEjectMonitor(t)
+			tc.steps(m)
+			m.mountsAgain()
+			lines := log.with("ejected")
+			if len(lines) != 1 {
+				t.Fatalf("%d lines: %q", len(lines), lines)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(lines[0], want) {
+					t.Errorf("no %s in %s", want, lines[0])
+				}
 			}
 		})
 	}
