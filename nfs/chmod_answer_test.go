@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -126,5 +127,24 @@ func TestFailedModeChangeIsNotDone(t *testing.T) {
 	}
 	if got := jfs.handler.store.LookupByPath(name).Mode.Perm(); got != 0o644 {
 		t.Errorf("the mirror has mode %#o, want 0644", got)
+	}
+}
+
+// A volume that is not there did not take the mode: the client comes back.
+func TestModeChangeWaitsForALostVolume(t *testing.T) {
+	f := newWritePathFixture(t)
+	row := metadata.MakeEntry("f", false, 4, time.Now(), 9001)
+	row.Mode = 0o644
+	if err := f.h.store.Insert(row); err != nil {
+		t.Fatal(err)
+	}
+	f.cl.mu.Lock()
+	f.cl.writeErr = syscall.ENXIO
+	f.cl.mu.Unlock()
+	if err := (&juiceChange{handler: f.h}).Chmod("f", 0o600); !errors.Is(err, errFUSETimeout) {
+		t.Errorf("mode change = %v, want try later", err)
+	}
+	if got := f.h.store.LookupByPath("f").Mode.Perm(); got != 0o644 {
+		t.Errorf("the mirror has mode %#o, want 0644 as on the volume", got)
 	}
 }

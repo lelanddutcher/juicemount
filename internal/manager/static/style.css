@@ -921,6 +921,11 @@ main {
   align-items: baseline;
 }
 .overview-jobs li:last-child { border-bottom: none; }
+[data-card="safety"] dd { word-break: normal; overflow-wrap: anywhere; }
+/* Data safety warnings: text, then maybe file names and a link. */
+.overview-jobs[data-field="warnings"] > li { display: block; }
+.overview-jobs[data-field="warnings"] ul { margin: 0.3rem 0; padding-left: 1.2rem; font-family: var(--font-mono); overflow-wrap: anywhere; }
+.overview-jobs[data-field="warnings"] ul li { display: list-item; padding: 0; border: none; }
 .overview-jobs .ov-state {
   font-size: 0.7rem;
   padding: 0.05rem 0.4rem;
@@ -1059,6 +1064,31 @@ main {
 .trash-pager { margin: 0.5rem 0; text-align: center; }
 #trash-search { width: 100%; max-width: 28rem; box-sizing: border-box; }
 #trash-error { white-space: pre-line; }
+
+/* Version history: the trash's list with one more line for each file. */
+.history-pane { max-width: 900px; }
+.history-status { margin-bottom: 1rem; }
+.history-status p { margin: 0.25rem 0 0.75rem; }
+#history-path { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; margin: 0.25rem 0 0.75rem; }
+#history-path button[type=button] { padding: 0.15rem 0.5rem; min-height: 0; }
+#history-error { white-space: pre-line; }
+#history-error { margin-bottom: 1rem; }
+#history-error.ok { background: var(--accent-bg); color: var(--text); }
+.history-pane button[type=button] { background: var(--bg-elev); color: var(--text); border: 1px solid var(--control-border); border-radius: 4px; padding: 0.3rem 0.8rem; font-weight: 600; cursor: pointer; }
+.history-pane button[type=button]:hover { border-color: var(--accent-strong); }
+.history-pane button[type=button]:disabled { opacity: 0.5; cursor: default; }
+#history-warnings li { display: block; white-space: normal; overflow-wrap: anywhere; }
+#history-run, #history-back { align-self: flex-start; }
+#history-back { margin-bottom: 0.5rem; }
+.history-remove { display: flex; justify-content: flex-end; padding: 0.75rem; }
+.history-browse .trash-row { grid-template-columns: minmax(0, 1fr) max-content; }
+.history-row-text { min-width: 0; overflow-wrap: anywhere; }
+.history-row-text small { display: block; color: var(--text-muted); }
+.history-row-text small.warn { color: var(--warn); }
+#history-list .history-row-text button { background: none; border: 0; padding: 0; font: inherit; font-weight: 600; color: var(--accent-text); text-align: left; cursor: pointer; min-height: 0; overflow-wrap: anywhere; }
+#history-list .history-row-text button:hover { text-decoration: underline; }
+#history-kinds { width: 100%; box-sizing: border-box; font-family: var(--font-mono); font-size: 0.85rem; color: var(--text); background: var(--bg-elev); border: 1px solid var(--control-border); padding: 0.5rem; }
+#history-unkept button[type=button] { margin: 0.15rem 0.25rem 0.15rem 0; min-height: 0; padding: 0.15rem 0.5rem; }
 
 .trash-modal {
   position: fixed;

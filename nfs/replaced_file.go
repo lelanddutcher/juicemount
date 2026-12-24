@@ -398,6 +398,11 @@ func (h *JuiceMountHandler) followFile(handle uint64, e *metadata.Entry, kind me
 			e = at
 			return true
 		}
+		if changes {
+			// What is left of the wait can be shorter than one round trip to a
+			// far server. macOS sends the tries seconds apart.
+			wait = max(wait, fuseStatTimeout())
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), wait)
 		defer cancel()
 		there, parent, err := rc.OnVolume(ctx, inode)

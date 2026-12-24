@@ -90,11 +90,12 @@ func TestSizeMarkFollowsASettledRename(t *testing.T) {
 func TestSizeMarkFollowsATeammatesFolder(t *testing.T) {
 	t.Setenv("JM_METADATA_KEYSPACE_PUSH", "0") // the events alone
 	forceLinkClass(t, netprofile.ClassFast)
-	bus, root := newEventBus(t), t.TempDir()
+	_, url := newEventBus(t)
+	root := t.TempDir()
 	jfs, _, _ := newSpoolTestFSOn(t, root)
 	h := jfs.handler
 	client := func() *metadata.RedisClient {
-		rc, err := metadata.NewRedisClientDeferred(bus, h.store)
+		rc, err := metadata.NewRedisClientDeferred(url, h.store)
 		if err != nil {
 			t.Fatal(err)
 		}

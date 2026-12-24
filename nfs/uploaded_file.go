@@ -65,6 +65,7 @@ type uploadedAtName struct {
 	ino  uint64
 	st   unix.Stat_t
 	base metadata.SpoolBase
+	same bool // the file was still as in st directly before the rename
 }
 
 // uploadedAt returns the file on the volume that the save waiting at name
@@ -107,10 +108,19 @@ func (u *uploadedAtName) look(name string) (unix.Stat_t, error) {
 	return st, err
 }
 
+// beforeMove looks again directly before the rename on the volume. The rows have
+// moved since the first look, and a teammate can have changed the file meanwhile.
+func (u *uploadedAtName) beforeMove(name string) {
+	st, err := u.look(name)
+	u.same = err == nil && st.Ino == u.st.Ino && st.Size == u.st.Size &&
+		st.Mtim.Nano() == u.st.Mtim.Nano() && st.Ctim.Nano() == u.st.Ctim.Nano()
+}
+
 // moved follows this Mac's own rename to name, which gave the file another
 // change time. The record goes with it only if the file was as recorded before.
+// Without it the next upload reads the file and compares the bytes.
 func (u *uploadedAtName) moved(name string) {
-	if !claimedOriginal(u.base, &u.st) {
+	if !u.same || !claimedOriginal(u.base, &u.st) {
 		return
 	}
 	st, err := u.look(name)

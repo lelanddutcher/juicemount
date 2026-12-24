@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -642,5 +643,69 @@ func TestRenameLeavesATeammatesFile(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(u.root, "final.mov")); err != nil || !bytes.Equal(got, u.first) {
 			t.Errorf("%d bytes: our save is not under its new name: %d bytes, %v", size, len(got), err)
 		}
+	}
+}
+
+// The rename looks at the uploaded file, then moves the rows, then renames on the
+// volume. A teammate's change in between, of the same length and with the old
+// date, is not our upload: our next save becomes a conflict copy beside it.
+func TestRenameSeesATeammatesChangeInBetween(t *testing.T) {
+	u := startEndless(t, "refused", largeFile, false, nil)
+	if !u.base().Uploaded {
+		t.Fatal("precondition: the row has a record")
+	}
+	theirs := patternedPayload(largeFile, 7)
+	u.spool.lockAllShards() // the rows cannot move yet
+	done := make(chan error, 1)
+	go func() { done <- u.jfs.Rename(u.name, "final.mov") }()
+	select {
+	case err := <-done:
+		u.spool.unlockAllShards()
+		t.Fatalf("precondition: the rename waits: %v", err)
+	case <-time.After(700 * time.Millisecond):
+	}
+	overwrite(t, u.dest, theirs, true)
+	u.spool.unlockAllShards()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	u.name = "final.mov"
+	u.save(patternedPayload(largeFile, 2))
+	u.drain(3)
+	if got, err := os.ReadFile(filepath.Join(u.root, u.name)); err != nil || !bytes.Equal(got, theirs) {
+		t.Errorf("the teammate's change is gone: %d bytes, %v", len(got), err)
+	}
+	copies, _ := filepath.Glob(filepath.Join(u.root, "final (conflict*"))
+	if len(copies) != 1 {
+		t.Fatalf("conflict copies: %q, want our save", copies)
+	}
+	if got, err := os.ReadFile(copies[0]); err != nil || !bytes.Equal(got, patternedPayload(largeFile, 2)) {
+		t.Errorf("our save's copy: %d bytes, %v", len(got), err)
+	}
+}
+
+// A Mac that is offline does not ask the volume: the rename is done at once.
+func TestOfflineRenameDoesNotAskTheVolume(t *testing.T) {
+	u := startEndless(t, "refused", smallFile, false, nil)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every folder")
+	}
+	was := pin.IsOffline()
+	t.Cleanup(func() { pin.SetOffline(was) })
+	pin.SetOffline(true)
+	if err := os.Chmod(u.root, 0o000); err != nil { // an answer would be an error
+		t.Fatal(err)
+	}
+	err := u.jfs.Rename(u.name, "final.mov")
+	if chErr := os.Chmod(u.root, 0o755); chErr != nil {
+		t.Fatal(chErr)
+	}
+	pin.SetOffline(false)
+	if err != nil {
+		t.Fatalf("the rename waits for the volume: %v", err)
+	}
+	u.drain(3)
+	if got, err := os.ReadFile(filepath.Join(u.root, "final.mov")); err != nil || !bytes.Equal(got, u.first) {
+		t.Errorf("our save is not under its new name: %d bytes, %v", len(got), err)
 	}
 }

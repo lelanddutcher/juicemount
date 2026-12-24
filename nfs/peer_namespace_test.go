@@ -265,8 +265,9 @@ type dirRedis struct {
 	dirs map[string]map[string]uint64 // "d<inode>" -> name -> inode
 	// The folder of each file that still exists; a former one is absent.
 	files  map[uint64]uint64
-	gets   int  // GETs so far
-	silent bool // no answer about files
+	gets   int           // GETs so far
+	silent bool          // no answer about files
+	slow   time.Duration // the round trip of an answer about a file
 }
 
 func (d *dirRedis) file(inode, folder uint64) {
@@ -285,6 +286,10 @@ func (d *dirRedis) reply(args []string) string {
 	switch strings.ToUpper(args[0]) {
 	case "HMGET":
 	case "GET":
+		d.mu.Lock()
+		slow := d.slow
+		d.mu.Unlock()
+		time.Sleep(slow)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.gets++

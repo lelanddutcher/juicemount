@@ -345,3 +345,12 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Also.** A message owns its bytes while it runs (they were reused by the next write), and `Flush` reads the handle's context under its lock. `pkg/vfs/vfs_test.go` wrote the second part of a message at offset 0, which no kernel does; it now uses the real offsets.
 - **Gates.** `pkg/vfs/jm_control_exchange_test.go` (`TestJMControlExchange*`), run with `-race`; `test/control-answers` against a real mount.
 - **Version.** The build suffix moved to `-jm30`. The app works with an older juicefs, at the cost of one more message per exchange. The Manager still requires only `-jm3` or later, `-jm29` for SFTP and WebDAV destinations with a password.
+
+## Patch 0052
+
+`patches/0052-free-ratio-atomic.patch` makes the disk cache's `freeRatio` an atomic value (`pkg/chunk/jm_free_ratio.go`).
+- **The fault.** `checkLockFile` raises it to 20 % when the lock file of the cache is gone, 10 s after the start at the earliest, while `checkFreeSpace`, the eviction and the pins read it without a common lock. A test with `-race` that lived that long failed by chance.
+- **The same with `scanned`.** `uploadStaging` reads it with the lock now.
+- **What does not change.** The values, and when they change.
+- **Gates.** `pkg/chunk/jm_free_ratio_test.go` (`TestJMFreeRatio*`), run with `-race`.
+- **Version.** The build suffix does not move: a program cannot tell the two builds apart.

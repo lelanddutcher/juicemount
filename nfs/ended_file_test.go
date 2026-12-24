@@ -182,3 +182,22 @@ func TestWhichFilesAreKnownToBeGone(t *testing.T) {
 		}
 	})
 }
+
+// Redis is far away: one answer takes longer than what is left of the wait. The
+// try gets the time for one round trip, so the write learns that its file is gone.
+func TestWriteLearnsFromAFarRedis(t *testing.T) {
+	v := newPeerVolume(t)
+	shortWait(t, 50*time.Millisecond)
+	v.write("a.mov", []byte("first version"))
+	v.mirror("a.mov")
+	r := v.redis()
+	handle := v.h.ToHandle(v.fs, []string{"a.mov"})
+	v.replace("a.mov", []byte("TEAMMATE DATA"))
+	v.mirror("a.mov")
+	r.mu.Lock()
+	r.slow = 250 * time.Millisecond
+	r.mu.Unlock()
+	if _, err := v.writeThrough(handle, "OLD!"); writeAnswer(err) != "stale" {
+		t.Errorf("the write got %q, want stale", writeAnswer(err))
+	}
+}
