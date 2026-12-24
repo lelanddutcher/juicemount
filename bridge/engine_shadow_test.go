@@ -432,7 +432,7 @@ func fakeDirectBin(t *testing.T) (bin, argsFile string) {
 	t.Helper()
 	dir := t.TempDir()
 	bin, argsFile = filepath.Join(dir, "juicefs"), filepath.Join(dir, "args")
-	script := "#!/bin/sh\n[ \"$1\" = jm-engine ] || exit 0\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexec sleep 60\n"
+	script := "#!/bin/sh\n[ \"$1\" = jm-engine ] || exit 0\nprintf '%s\\n' \"$@\" > '" + argsFile + ".part' && mv '" + argsFile + ".part' '" + argsFile + "'\nexec sleep 60\n"
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
