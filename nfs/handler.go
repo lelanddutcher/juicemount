@@ -84,6 +84,7 @@ type JuiceMountHandler struct {
 	testAfterInPlaceMutation   func(path, operation string)
 	testReadAfterAdmission     func(path string)
 	testCacheBeforeIdentity    func(path string)
+	testWriteFDStat            func(f *os.File) (os.FileInfo, error)
 	testReadAfterServingCheck  func(path string)
 	// testAfterInPlaceReadBound runs between the pre-read in-place hole check
 	// and the content read (B-9 mid-read hole race).

@@ -150,6 +150,13 @@
 - The size of a teammate's shorter version shows after about a second. Before,
   JuiceMount could show its own older, larger size for ten minutes, and a line
   added in that time damaged the file on the server.
+- On a Mac, a line can be added to a file at once after a teammate made it shorter.
+  When this Mac had saved the file a moment before, the volume's mount kept the
+  old length for minutes. The line was refused, and the application got an error
+  after 2.5 minutes. Bundled JuiceFS patch 0045, `-jm31`.
+- The same after a teammate saved the file as a new one, as most programs do. The
+  first line that this Mac then added gave an I/O error at once, because JuiceMount
+  still held the old file open.
 - A write through a file that is still open no longer lands in another file that
   took its name. The application gets "stale file handle" and nothing is written.
 - When macOS sends a rename again because the answer was late, the save is no
