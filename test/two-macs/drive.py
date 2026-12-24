@@ -237,7 +237,7 @@ class Run:
         j = judge(saves, {"%s/%s" % (folder, k): v for k, v in s["files"].items()})
         refused = collections.Counter(x["err"] for x in saves if x.get("err"))
         ok = extra_ok and not j["lost"] and not j["old_version_shown"] and not j["damaged"] and s["settled_s"] is not None and not any(x.get("hang") for x in saves)
-        show = {k: v for k, v in numbers.items()}
+        show = {k: v(j) if callable(v) else v for k, v in numbers.items()}
         if count is not None:
             show["files"], ok = len(s["files"]), ok and len(s["files"]) == count
         if at_the_name:
@@ -373,7 +373,7 @@ class Run:
         b may not know a's version yet. A program that first moves the old file
         away, and then deletes it, must not take a's version with it.
         """
-        gaps = (0.2, 0.5, 1, 1.5, 2, 3, 4, 6)
+        gaps = [float(g) for g in self.o.gaps.split(",")]
         for how in self.kept(("rename", "swap")):
             for first, second in ((self.a, self.b), (self.b, self.a)):
                 folder = self.folder("behind-%s-%s" % (how, second.name))
@@ -385,7 +385,8 @@ class Run:
                     at = now() + 0.1
                     started = [(m, m.start(c, at=at), c) for m, c in ((first, one), (second, two))]
                     saves += self.edits([(m, wait(s, 300), [c]) for m, s, c in started], "")
-                self.verdict("%s saves behind %s: %s" % (second.name, first.name, how), folder, saves)
+                at = {p: gaps[n % len(gaps)] for n, p in enumerate(files)}
+                self.verdict("%s saves behind %s: %s" % (second.name, first.name, how), folder, saves, gaps=self.o.gaps, gap_of_lost=lambda j: sorted(at[x["path"]] for x in j["lost"]))
 
     @staticmethod
     def bases(files):
@@ -628,6 +629,7 @@ def main():
     a.add_argument("--files", type=int, default=20)
     a.add_argument("--minutes", type=float, default=10)
     a.add_argument("--settle", type=float, default=240, help="most seconds until all show the same")
+    a.add_argument("--gaps", default="0.2,0.5,1,1.5,2,3,4,6", help="behind: seconds between the two saves")
     a.add_argument("--outage", type=float, default=20)
     a.add_argument("--cuts", action="store_true", help="mix: cut one Mac off now and then")
     a.add_argument("--inplace", action="store_true", help="mix: also saves that write inside a file")
