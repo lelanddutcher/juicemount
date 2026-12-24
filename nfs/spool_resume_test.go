@@ -576,3 +576,53 @@ func TestSaveRenamedHalfWayKeepsItsIdentity(t *testing.T) {
 	}
 	wantRow(t, r.closed("project.prproj"), metadata.DrainReady, body)
 }
+
+// An ordinary quit right after a save (seen on a Mac, 2026-12-23): a save by
+// rename, doc9.txt.tmp with its "._" file, both with their COMMIT, then the
+// rename, and the app is quit 0.8 s later. The volume was unmounted in order,
+// so macOS had sent everything. The rows were still "writing" at the next
+// start, and that start set both aside and lost the date's part of a second.
+// The record says what such a save is: complete as its COMMIT left it.
+func TestSaveByRenameThenAnOrdinaryQuit(t *testing.T) {
+	r := newCrashRig(t)
+	body, tags := []byte("hello\n"), randomBytes(71, 4096)
+	date := time.Date(2026, 12, 23, 20, 31, 12, 484784123, time.UTC)
+	names := map[string][]byte{"apps/doc9.txt": body, "apps/._doc9.txt": tags}
+	for final, content := range names {
+		tmp := final + ".tmp"
+		e := r.create(tmp)
+		r.write(e, 0, content)
+		if done, err := e.setDate(date, true); !done || err != nil {
+			t.Fatalf("date: %v, %v", done, err)
+		}
+		r.commit(e)
+		// The rename, both halves: the save's row and the folder list.
+		if n, _, err := r.spool.MigrateForRename(tmp, final); err != nil || n != 1 {
+			t.Fatalf("migrate: %d, %v", n, err)
+		}
+		row := metadata.MakeEntry(final, false, int64(len(content)), date, e.Inode())
+		row.LocalOnly = true
+		if err := r.store.Delete(tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.store.Insert(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The quit: the mount is gone in order, the rows are still "writing".
+	report := r.start(false)
+	if report.WritingResumed != 2 || report.SetAside != 0 {
+		t.Fatalf("report %+v", report)
+	}
+	for final, content := range names {
+		row := r.closed(final)
+		wantRow(t, row, metadata.DrainReady, content)
+		fi, err := os.Stat(row.SpoolFile)
+		if err != nil || !fi.ModTime().Equal(date) {
+			t.Fatalf("%s: the date is %v, want %v to the nanosecond (%v)", final, fi.ModTime().UTC(), date, err)
+		}
+	}
+	if left := r.spool.takeRenamedSaves(); len(left) != 0 {
+		t.Fatalf("a rename that was whole is named for settling: %v", left)
+	}
+}

@@ -231,9 +231,15 @@ const reopenedClientWait = 60 * time.Second
 // gets its next WRITE long after the usual idle time. Measured without this
 // rule (kill every 30 s, 200 files up to 1 GiB): a render was closed 8 s after
 // a start, with gaps, while its bytes waited behind a large file's.
+//
+// The limit keeps a program that never stops writing (a long render) from
+// holding back the upload of files that were whole before the crash. What a
+// client can have sent and not yet got an answer for is bounded by its own
+// memory limits for dirty network data, some hundred megabytes, which a
+// server on the same machine takes in seconds.
 const (
 	reopenedQuiet     = 15 * time.Second
-	reopenedBusyLimit = 10 * time.Minute
+	reopenedBusyLimit = 2 * time.Minute
 )
 
 // noteReopenedBusy records a WRITE or COMMIT for a reopened save. The caller
