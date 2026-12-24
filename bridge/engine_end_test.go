@@ -15,6 +15,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
 	"github.com/lelanddutcher/juicemount/internal/version"
 	"github.com/lelanddutcher/juicemount/metadata"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
 // hangingJuiceFS is a volume at the level fuse with one upload that hangs in
@@ -27,11 +28,11 @@ type hangingJuiceFS struct {
 	result  func(try int) health.FUSEStopResult
 }
 
-func newHangingJuiceFS(t *testing.T, away bool, uploadTime time.Duration) *hangingJuiceFS {
+func newHangingJuiceFS(t *testing.T, away bool, uploadTime time.Duration, attach ...func(*jmnfs.SpoolStore, *jmnfs.Drainer, *metadata.Store)) *hangingJuiceFS {
 	t.Helper()
 	j := &hangingJuiceFS{ended: make(chan struct{})}
 	oldStop, oldAway, oldTime, oldEnd := stopManagedFUSE, serverAway, engineUploadTime, engineAfterEnd
-	spool, drainer := shutdownTestDrainer(t)
+	spool, drainer, store := shutdownTestDrainerAndStore(t)
 	save := func(name string) {
 		entry, err := spool.OpenWrite(name)
 		if err == nil {
@@ -45,6 +46,9 @@ func newHangingJuiceFS(t *testing.T, away bool, uploadTime time.Duration) *hangi
 		}
 	}
 	save("/big.mov")
+	for _, f := range attach {
+		f(spool, drainer, store)
+	}
 	began := make(chan struct{})
 	drainer.SetOnDrainCommit(func(item metadata.DrainCommitItem) (metadata.DrainCommitResult, error) {
 		if j.uploads++; j.uploads == 1 {
