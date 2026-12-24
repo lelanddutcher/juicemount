@@ -551,6 +551,9 @@ func TestLateAnswerAboutAFileLeavesTheNewSave(t *testing.T) {
 			waitUploaded(t, spool, d, 0)
 		}
 		jfs.handler.dropPhantom(asked)
+		if !uploaded { // the question was about the new save, which the server cannot have yet
+			jfs.handler.dropPhantom(jfs.handler.store.LookupByPath("a.prproj"))
+		}
 		if jfs.handler.store.LookupByPath("a.prproj") == nil {
 			t.Fatalf("uploaded %v: the new save left the folder", uploaded)
 		}
