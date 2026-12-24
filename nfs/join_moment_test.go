@@ -402,3 +402,23 @@ func TestKillInTheMiddleOfAMoveWithItsFile(t *testing.T) {
 		})
 	}
 }
+
+// Nobody here has read the version, and somebody renames it offline. It is still unread
+// under its new name on the server: a save over it goes beside it.
+func TestUnreadVersionThatIsRenamedOffline(t *testing.T) {
+	a := startOfflineApp(t)
+	a.unread("x", teamMine)
+	a.offline()
+	a.steps(stepMove("x", "y"))
+	a.online()
+	untilTrue(t, "the server has the new name", func() bool { a.send(); return a.waiting() == 0 && a.spool.moves.n.Load() == 0 })
+	a.saveOver("y", teamAgain)
+	untilTrue(t, "the upload ends", func() bool { a.send(); return a.waiting() == 0 })
+	names, read := a.server()
+	if got := read("y"); !bytes.Equal(got, teamTheirs) {
+		t.Errorf("y has %d bytes, not the teammate's version; the server has %q", len(got), names)
+	}
+	if !slices.ContainsFunc(names, func(n string) bool { return strings.Contains(n, " (conflict ") && bytes.Equal(read(n), teamAgain) }) {
+		t.Errorf("the save is not beside it: %q", names)
+	}
+}

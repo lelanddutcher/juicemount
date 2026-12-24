@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -278,10 +279,27 @@ func (a *offlineApp) treeIs(want map[string][]byte) {
 			}
 		}
 		if maps.Equal(here, files) {
+			a.copiesAreListed()
 			return
 		}
 	}
 	a.t.Errorf("this Mac lists %v, the server has %v", here, files)
+}
+
+// copiesAreListed: each conflict copy on the server is in the list that the menu shows.
+func (a *offlineApp) copiesAreListed() {
+	a.t.Helper()
+	status, err := BuildSpoolStatus(a.spool, a.drainer)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	_ = filepath.WalkDir(a.nas, func(p string, e os.DirEntry, err error) error {
+		name, _ := filepath.Rel(a.nas, p)
+		if err == nil && strings.Contains(name, " (conflict ") && !slices.ContainsFunc(status.FileConflicts, func(c FileConflictView) bool { return c.ConflictPath == name }) {
+			a.t.Errorf("%s is not in the list of conflict copies: %+v", name, status.FileConflicts)
+		}
+		return err
+	})
 }
 
 // A teammate changes the names or the bytes while this Mac is offline and a program
