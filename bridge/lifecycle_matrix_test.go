@@ -45,6 +45,7 @@ type simMac struct {
 	afterTry      func()
 	fileOpen      bool   // macOS refuses the unmount
 	duringStop    func() // runs while a stop asks macOS
+	unmountRuns   bool   // the unmount call does not come back; the mount has left the list
 }
 
 type simOwner struct {
@@ -94,6 +95,10 @@ func (c *simController) Stop(ctx context.Context, _ time.Duration) error {
 	}
 	if c.mac.duringStop != nil {
 		c.mac.duringStop()
+	}
+	if c.mac.unmountRuns {
+		c.mac.mounts = []mounttable.MountEntry{}
+		return nfscustody.ErrUnmountRuns
 	}
 	if c.mac.fileOpen && len(c.mac.mounts) != 0 {
 		return errors.New("NFS detach refused: resource busy")
@@ -178,6 +183,12 @@ func newSimMac(t *testing.T) *simMac {
 	retireOrphanNFS = func(ctx context.Context, path string) (bool, error) {
 		if m.helperRefuses {
 			return false, errors.New("the helper refused")
+		}
+		globalMu.Lock()
+		live := globalNFSController != nil
+		globalMu.Unlock()
+		if live { // as retireOrphanNFSWithHelper
+			return false, errors.New("a live NFS controller owns this path")
 		}
 		rec, err := mountbroker.ReadRecordReadonly(journal, path)
 		if err != nil || rec == nil || rec.State != mountbroker.Observed || rec.BootID != fmt.Sprintf("boot-%d", m.boot) {

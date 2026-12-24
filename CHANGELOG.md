@@ -349,6 +349,13 @@
   first. Without a click JuiceMount finishes it by itself. After a Quit, when you
   leave the app open, the volume then comes back and the uploads go on. After a
   Stop the volume stays off.
+- "Stop everything" during a large copy with a full local buffer ends at the first
+  click. The copy waited for room, macOS waited for the copy, and Finder hung for
+  up to five minutes. Now the copy gets an error at once, also at a Quit and when
+  you eject the volume in Finder. JuiceMount also said that the stop was complete
+  while macOS was still busy with it. It now waits for the end.
+- The open menu no longer collects more and more waiting questions while the
+  background service does not answer.
 - After "Stop everything" the volume's folder stays closed, also when you quit.
   Before, a copy that was still running could go on into the folder on the Mac's
   own disk, and after a restart of the Mac the next Start could ask for an

@@ -2,12 +2,16 @@ package nfscustody
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 )
 
 // ejectFixture is a controller with a finished mount, the scripted custodian and
@@ -126,4 +130,43 @@ func TestOneListWithoutTheMountIsNoProof(t *testing.T) {
 	if err := c.SettleFailedStart(context.Background(), 2*time.Second); err == nil || c.Retired() || keeperJoined(c.session) {
 		t.Fatalf("err=%v retired=%v custodian ended=%v after %d lists", err, c.Retired(), keeperJoined(c.session), lists)
 	}
+}
+
+// macOS takes the mount out of its list while the unmount runs, and the unmount
+// waits for an answer of our server. The Stop is not over before the call returns,
+// whatever the list and the helper say, and the custodian is not killed.
+func TestAStopWaitsForTheUnmountCall(t *testing.T) {
+	c, fake, set, _ := ejectFixture(t, "hangs")
+	go func() {
+		for !c.session.DetachPending() {
+			time.Sleep(time.Millisecond)
+		}
+		set()
+	}()
+	for try := range 3 {
+		if err := c.Stop(context.Background(), 300*time.Millisecond); !errors.Is(err, ErrUnmountRuns) {
+			t.Fatalf("try %d: %v", try, err)
+		}
+	}
+	// "Eject now" asks the helper, which reads the same list.
+	if out, err := c.RetireWithHelper(context.Background(), client.RetireRequest{Liveness: client.LivenessAlive, EjectNow: true}, time.Second); err != nil || out.State != "RETIRED" {
+		t.Fatalf("%+v, %v", out, err)
+	}
+	if err := c.Stop(context.Background(), 300*time.Millisecond); !errors.Is(err, ErrUnmountRuns) || c.Retired() || keeperJoined(c.session) ||
+		journalState(t, c) != mountbroker.Observed {
+		t.Fatalf("err=%v retired=%v custodian ended=%v", err, c.Retired(), keeperJoined(c.session))
+	}
+	if _, retires, _ := fake.snapshot(); len(retires) != 1 {
+		t.Fatalf("a Stop asked the helper about a mount that is not in the list: %+v", retires)
+	}
+	if err := os.WriteFile(unmountReturns(c), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Stop(context.Background(), 5*time.Second); err != nil || !c.Retired() || journalState(t, c) != mountbroker.Retired {
+		t.Fatalf("after the call: %v", err)
+	}
+}
+
+func unmountReturns(c *Controller) string {
+	return filepath.Join(filepath.Dir(c.helper), "mounted.returns")
 }

@@ -415,6 +415,35 @@ func fewLooks(t *testing.T) {
 	appLookEnds = 5
 }
 
+// The service looks at the last session only after a person's Start in it has
+// ended. That volume is its own, and not left over from a service that died.
+func TestTheLookAtTheLastSessionComesAfterAStart(t *testing.T) {
+	m := newSimMac(t)
+	if r := m.call("start"); strings.HasPrefix(r.Text, "error:") {
+		t.Fatal(r.Text)
+	}
+	asked := 0
+	retire := retireOrphanNFS
+	retireOrphanNFS = func(ctx context.Context, path string) (bool, error) { asked++; return retire(ctx, path) }
+	t.Cleanup(func() { retireOrphanNFS = retire })
+	resumeConfirmedServingOnce(context.Background())
+	if !m.mounted() || recoveryStatus() != "resumed" || asked != 0 {
+		t.Fatalf("mounted=%v, %s, the eject helper was asked %d times", m.mounted(), recoveryStatus(), asked)
+	}
+	// The same, when the look had begun before the Start, and the volume is ejected.
+	desired, err := readServingDesired()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.unmount()
+	if held := resumeServingNow(context.Background(), desired); held != "" {
+		t.Fatalf("held: %s", held)
+	}
+	if r, err := readServingDesired(); err != nil || r.Desired != "running" {
+		t.Fatalf("%v, the record of a volume that runs says %q", err, r.Desired)
+	}
+}
+
 func mountNowOverHTTP(path string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, "/mount-now", nil)
 	r.Header.Set("X-JM-Control", "1")

@@ -665,6 +665,9 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 	case <-time.After(time.Until(deadline)):
 		return errors.New("original mount_nfs child still live")
 	}
+	if err := joinDetach(s, time.Until(deadline)); err != nil {
+		return err
+	}
 	fresh, err := c.observe(ctx)
 	if err != nil {
 		return err
@@ -703,6 +706,9 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 			}
 			return s.Detach(time.Until(deadline))
 		}()
+		if detachErr != nil && detachRuns(s) {
+			return ErrUnmountRuns // the helper would see no mount, and call it gone
+		}
 		if detachErr != nil {
 			// Descriptor tier unavailable (busy, lost or never admitted):
 			// the helper retires the registered fsid instead. The engine is
@@ -829,6 +835,26 @@ func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach 
 
 // goneMountPause lies between two of the lists that prove a mount gone.
 var goneMountPause = time.Second
+
+// ErrUnmountRuns: macOS leaves a mount out of its list while it unmounts it, and
+// still needs our server for that. So neither the list nor the helper, which reads
+// the same list, can say that the volume is gone. Only the end of the call can.
+var ErrUnmountRuns = errors.New("macOS has not finished the unmount yet")
+
+// detachRuns: the custodian's unmount call has not come back.
+func detachRuns(s *Session) bool { return s != nil && s.DetachPending() && !keeperJoined(s) }
+
+// joinDetach waits for the unmount call of an earlier Stop. An answer of either
+// kind is enough: after a refusal the stop goes on from the mount that is there.
+func joinDetach(s *Session, timeout time.Duration) error {
+	if !detachRuns(s) {
+		return nil
+	}
+	if err := s.ReconcileDetach(timeout); err != nil && detachRuns(s) {
+		return ErrUnmountRuns
+	}
+	return nil
+}
 
 // mountEndedByOthers proves that the mount of a finished mount command is gone,
 // although nothing here unmounted it. The custodian's descriptor cannot report

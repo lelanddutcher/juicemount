@@ -164,6 +164,10 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 		return
 	}
 	desired, err := readServingDesired()
+	if err == nil && startedHere(desired) {
+		setRecoveryStatus("resumed")
+		return
+	}
 	if err == nil && desired.Config.MountPoint != "" && desired.NFSPhase != "pending" {
 		// Service-start orphan sweep (H-3 L4): reclaim a dead previous
 		// owner's helper receipt inside the helper's 30 s window and drive
@@ -393,9 +397,19 @@ var waitForRecovery = func(ctx context.Context, pause time.Duration) bool {
 	}
 }
 
+// startedHere: a person's Start in this service was faster than the recovery. The
+// volume is this service's own, and not left over from one that died.
+func startedHere(r servingDesiredRecord) bool {
+	return r.Desired == "running" && !servingEngineIdle()
+}
+
 // resumeServingNow makes one attempt. It returns what holds the volume when a
 // later attempt can succeed, and "" when the matter is over.
 func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string {
+	if r, err := readServingDesired(); err == nil && startedHere(r) {
+		setRecoveryStatus("resumed")
+		return ""
+	}
 	ready, err := observePriorServingNFS(ctx, desired)
 	if err == nil && !ready {
 		// Every attempt asks the helper again: one refusal, for example while
@@ -416,7 +430,7 @@ func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string 
 		return ""
 	}
 	current, err := readServingDesired()
-	if err != nil || current.Revision != desired.Revision || current.Desired != "running" ||
+	if err != nil || startedHere(current) || current.Revision != desired.Revision || current.Desired != "running" ||
 		current.Config != desired.Config || current.Owner != desired.Owner || current.NFSPhase != desired.NFSPhase ||
 		!reflect.DeepEqual(current.NFSRecord, desired.NFSRecord) {
 		return ""
