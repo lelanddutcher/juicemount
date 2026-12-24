@@ -188,6 +188,30 @@ func TestWriteBehindAWriteWithoutAnAnswer(t *testing.T) {
 	}
 }
 
+// The helper has only so many places, and a server that is silent for a moment fills
+// them. A call without a place is never sent, so the program does not hear of it.
+func TestHelperWithoutAFreePlace(t *testing.T) {
+	a := startOfflineDirectApp(t)
+	a.onServer("/x", moveOld)
+	a.onServer("/z", moveBackup)
+	a.known("x")
+	a.known("z")
+	for _, change := range []moveStep{stepMove("x", "y"), stepRemove("z")} {
+		a.c.log = nil
+		a.busy.Store(6)
+		if !change.run(a) || a.c.triedAgain() {
+			t.Errorf("%s: %s", change.what, strings.Join(a.c.log, "\n"))
+		}
+		if left := a.busy.Load(); left > 0 {
+			t.Errorf("%s: %d calls less found no place than this test wants", change.what, left)
+		}
+		if held := a.held(); len(held) > 0 {
+			t.Errorf("%s: names are held: %q", change.what, held)
+		}
+	}
+	a.ends(map[string][]byte{"y": moveOld})
+}
+
 // Any other change that ended without an answer gets "try later": the same request
 // again goes the way without the server, or the server answers it. A real I/O error
 // stays one.

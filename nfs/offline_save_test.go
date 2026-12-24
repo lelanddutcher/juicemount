@@ -43,6 +43,8 @@ type offlineApp struct {
 	// looksWork: the link dies between the look and the change (the engine without a
 	// mount).
 	looksWork atomic.Bool
+	// busy: so many calls find no free place in the helper, and are not sent.
+	busy atomic.Int32
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
 }
@@ -73,6 +75,9 @@ func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, 
 }
 
 func (c *cutClient) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
+	if c.a.busy.Add(-1) >= 0 {
+		return wire.Attr{}, syscall.EBUSY
+	}
 	if c.dead(false) {
 		return wire.Attr{}, syscall.EIO
 	}
@@ -94,6 +99,9 @@ func (c *cutClient) GetAttr(ino uint64, d time.Duration) (wire.Attr, error) {
 }
 
 func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) error {
+	if c.a.busy.Add(-1) >= 0 {
+		return syscall.EBUSY
+	}
 	if c.a.cut.Load() && c.a.didIt.Load() {
 		c.a.behindTheLink(func() error { return c.pubDoorClient.Unlink(ctx, parent, name) })
 	}
@@ -104,6 +112,9 @@ func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) erro
 }
 
 func (c *cutClient) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
+	if c.a.busy.Add(-1) >= 0 {
+		return syscall.EBUSY
+	}
 	if c.a.cut.Load() && c.a.late != nil {
 		c.a.calls.Add(1)
 		<-ctx.Done()
