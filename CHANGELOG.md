@@ -15,7 +15,9 @@
   writes over a file is as before, and a Mac that is offline behaves as
   before. Measured on Linux; the time through macFUSE on a real Mac is still
   to be measured. `JM_ASK_AHEAD=0` gives the old way through macFUSE.
-  Bundled JuiceFS patch 0046, `-jm32`.
+  When a teammate changes a file during such a rename, this Mac shows the new
+  size at once and does not go back to the old one. Bundled JuiceFS patch
+  0046, `-jm32`.
 - Still slow on such a link: a rename while the same Mac uploads several
   saves into the same folder. Changes in one folder go to the server one at a
   time, so the rename waits behind the upload steps and can take 7 s. In the

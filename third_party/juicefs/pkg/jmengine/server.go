@@ -1123,14 +1123,15 @@ func (s *Server) lookup(ctx, parentCtx context.Context, mb MetaBackend, req wire
 }
 
 // resolve answers OpResolve. Every name is checked as lookup checks its one
-// name. A path with "." or ".." is left to the caller's walk (ENOTSUP).
+// name. A path with "." or "..", and one of more than 4096 bytes, is left to the
+// caller's walk (ENOTSUP).
 func (s *Server) resolve(ctx, parentCtx context.Context, pb PathBackend, req wire.Request) wire.Reply {
 	var r wire.ResolveRequest
 	if json.Unmarshal(req.Body, &r) != nil || badMetaInode(r.Parent) || bytes.IndexByte(r.Path, 0) >= 0 {
 		return errReply(syscall.EINVAL)
 	}
 	if len(r.Path) > 4096 {
-		return errReply(syscall.ENAMETOOLONG)
+		return errReply(syscall.ENOTSUP) // the walk has no limit for the whole path
 	}
 	parent := r.Parent
 	for _, name := range bytes.Split(r.Path, []byte{'/'}) {

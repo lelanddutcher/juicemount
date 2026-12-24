@@ -9,6 +9,7 @@ package meta
 import (
 	"context"
 	"fmt"
+	"io"
 	"reflect"
 	"sort"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/replaceguard"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -873,5 +875,260 @@ func TestJMScriptStaysAfterALinkError(t *testing.T) {
 	}
 	if m.shaResolve != "" {
 		t.Fatal("a refused script stays in use")
+	}
+}
+
+// jmPeerOf is another client on the same volume: it has no answers of m, and
+// m does not see its writes.
+func jmPeerOf(m *redisMeta) *redisMeta {
+	p := *m
+	p.jmAhead = jmAhead{}
+	return &p
+}
+
+// Another client's change reaches this one as a refresh (JMRefreshOpenFile).
+// A LOOKUP after it gets the new attributes, not the ones asked ahead before.
+func TestJMAskAheadThenRefresh(t *testing.T) {
+	m, _ := countedMeta(t)
+	setWatchBatch(t, true)
+	ctx := Background()
+	d := aheadDir(t, m, RootInode, "d", 5001)
+	f := aheadFile(t, m, d, "clip", 5002)
+	links := func() []JMAheadLink { return []JMAheadLink{{RootInode, "d", d}, {d, "clip", f}, {d, "clip2", 0}} }
+	grow := func(size uint64) {
+		t.Helper()
+		var delta dirStat
+		var a Attr
+		if st := jmPeerOf(m).doTruncate(ctx, f, 0, size, &delta, &a, true); st != 0 {
+			t.Fatalf("the other client's change: %v", st)
+		}
+	}
+	look := func() uint64 {
+		t.Helper()
+		var ino Ino
+		var a Attr
+		if st := m.doLookup(ctx, d, "clip", &ino, &a); st != 0 || ino != f {
+			t.Fatalf("lookup: inode %d, %v", ino, st)
+		}
+		return a.Length
+	}
+	refresh := func() {
+		t.Helper()
+		var a Attr
+		if st := m.JMRefreshOpenFile(ctx, f, &a); st != 0 {
+			t.Fatalf("refresh: %v", st)
+		}
+	}
+
+	if kept, st := m.JMAskAhead(ctx, links()); st != 0 || kept == 0 {
+		t.Fatalf("ask ahead: kept %d, %v", kept, st)
+	}
+	grow(1 << 20)
+	if got := look(); got != 0 {
+		t.Fatalf("the answer asked ahead was not used (length %d): the test proves nothing", got)
+	}
+	refresh()
+	if got := look(); got != 1<<20 {
+		t.Fatalf("lookup after the refresh: length %d, want %d", got, 1<<20)
+	}
+
+	// The refresh runs while the question is on its way: the question may
+	// come back with the state before the change.
+	var stale string
+	h := &jmAfterPipeline{}
+	m.rdb.AddHook(h)
+	stale = m.rdb.Get(ctx, m.inodeKey(f)).Val()
+	h.f = func(cmds []redis.Cmder) {
+		mget, ok := cmds[len(cmds)-1].(*redis.SliceCmd)
+		if !ok {
+			t.Errorf("the question ends with %s", cmds[len(cmds)-1].Name())
+			return
+		}
+		grow(2 << 20)
+		refresh()
+		v := mget.Val()
+		for i, arg := range mget.Args()[1:] {
+			if arg == m.inodeKey(f) {
+				v[i] = stale // what Redis said before the change
+			}
+		}
+	}
+	if _, st := m.JMAskAhead(ctx, links()); st != 0 {
+		t.Fatalf("ask ahead: %v", st)
+	}
+	if got := look(); got != 2<<20 {
+		t.Fatalf("lookup after a refresh during the question: length %d, want %d", got, 2<<20)
+	}
+}
+
+// jmAfterPipeline runs f once, when the reply of the next pipeline that asks
+// for entries is in and before the caller sees it.
+type jmAfterPipeline struct{ f func(cmds []redis.Cmder) }
+
+func (h *jmAfterPipeline) DialHook(n redis.DialHook) redis.DialHook          { return n }
+func (h *jmAfterPipeline) ProcessHook(n redis.ProcessHook) redis.ProcessHook { return n }
+func (h *jmAfterPipeline) ProcessPipelineHook(n redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		err := n(ctx, cmds)
+		if f := h.f; f != nil && len(cmds) > 0 && cmds[0].Name() == "hget" {
+			h.f = nil
+			f(cmds)
+		}
+		return err
+	}
+}
+
+// jmBeforeExec runs f once, right before a transaction is sent.
+type jmBeforeExec struct{ f func() }
+
+func (h *jmBeforeExec) DialHook(n redis.DialHook) redis.DialHook          { return n }
+func (h *jmBeforeExec) ProcessHook(n redis.ProcessHook) redis.ProcessHook { return n }
+func (h *jmBeforeExec) ProcessPipelineHook(n redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		if f := h.f; f != nil && len(cmds) > 0 && cmds[0].Name() == "multi" {
+			h.f = nil
+			f()
+		}
+		return n(ctx, cmds)
+	}
+}
+
+// jmLostAnswer lets the server do a transaction and loses the answer.
+type jmLostAnswer struct{ on bool }
+
+func (h *jmLostAnswer) DialHook(n redis.DialHook) redis.DialHook          { return n }
+func (h *jmLostAnswer) ProcessHook(n redis.ProcessHook) redis.ProcessHook { return n }
+func (h *jmLostAnswer) ProcessPipelineHook(n redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		err := n(ctx, cmds)
+		if h.on && len(cmds) > 0 && cmds[0].Name() == "multi" {
+			for _, c := range cmds {
+				c.SetErr(io.EOF)
+			}
+			return io.EOF
+		}
+		return err
+	}
+}
+
+// oncePrefetched runs f once, after the rename has read everything in one
+// round trip and before it writes.
+func oncePrefetched(t *testing.T, f func()) (ran func() bool) {
+	t.Helper()
+	done := false
+	jmRenamePrefetched = func() {
+		if !done {
+			done = true
+			f()
+		}
+	}
+	t.Cleanup(func() { jmRenamePrefetched = nil })
+	return func() bool { return done }
+}
+
+// A rename that replaces an empty folder fails when another client puts a file
+// into that folder in the meantime. The other client's write is reduced to the
+// entry alone, so that only the WATCH of the folder's entries can see it.
+func TestJMRenameGuessWatchesTheReplacedFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dstDir     bool // the caller said that the new name is a folder
+		beforeExec bool // the file arrives after the last read
+	}{
+		{"guessed as a folder, after the reads", true, false},
+		{"guessed as a file, after the reads", false, false},
+		{"guessed as a file, before the write", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := countedMeta(t)
+			setWatchBatch(t, true)
+			src := aheadDir(t, m, RootInode, "src", 6001)
+			dst := aheadDir(t, m, RootInode, "dst", 6002)
+			c := uncounted(m)
+			defer c.Close()
+			fill := func() { c.HSet(Background(), m.entryKey(dst), "saved", m.packEntry(TypeFile, 6003)) }
+			ran := func() bool { return true }
+			if tc.beforeExec {
+				m.rdb.AddHook(&jmBeforeExec{fill})
+			} else {
+				ran = oncePrefetched(t, fill)
+			}
+			m.JMRenameGuess(RootInode, "src", src, RootInode, "dst", dst, tc.dstDir)
+			var i, ti Ino
+			var a, ta Attr
+			if st := m.doRename(Background(), RootInode, "src", RootInode, "dst", 0, &i, &ti, &a, &ta); st != syscall.ENOTEMPTY {
+				t.Fatalf("rename over a folder that got a file: %v, want ENOTEMPTY", st)
+			}
+			if !ran() {
+				t.Fatal("the rename did not read in one round trip")
+			}
+		})
+	}
+}
+
+// A guard record that appears between the reads and the write stops the rename.
+func TestJMRenameGuessWatchesTheGuard(t *testing.T) {
+	m, _ := countedMeta(t)
+	setWatchBatch(t, true)
+	src := aheadFile(t, m, RootInode, "src", 6101)
+	c := uncounted(m)
+	defer c.Close()
+	ran := oncePrefetched(t, func() { c.Set(Background(), replaceguard.Key(uint64(src)), "not a record", 0) })
+	m.JMRenameGuess(RootInode, "src", src, RootInode, "dst", 0, false)
+	var i, ti Ino
+	var a, ta Attr
+	if st := m.doRename(Background(), RootInode, "src", RootInode, "dst", 0, &i, &ti, &a, &ta); st != syscall.EIO {
+		t.Fatalf("rename of a file that got a guard: %v, want EIO", st)
+	}
+	if !ran() {
+		t.Fatal("the rename did not read in one round trip")
+	}
+}
+
+// Another file than the guessed one is at the new name: its own attributes
+// count, not those of the guessed file.
+func TestJMRenameGuessOtherFileKeepsItsAttributes(t *testing.T) {
+	m, _ := countedMeta(t)
+	setWatchBatch(t, true)
+	src := aheadFile(t, m, RootInode, "src", 6201)
+	guessed := aheadFile(t, m, RootInode, "by", 6202)
+	there := aheadFile(t, m, RootInode, "dst", 6203)
+	var d dirStat
+	var a, ta Attr
+	if st := m.doTruncate(Background(), there, 0, 7777, &d, &a, true); st != 0 {
+		t.Fatal(st)
+	}
+	m.JMRenameGuess(RootInode, "src", src, RootInode, "dst", guessed, false)
+	var i, ti Ino
+	st := m.doRename(Background(), RootInode, "src", RootInode, "dst", 0, &i, &ti, &a, &ta)
+	if st != 0 || ti != there || ta.Length != 7777 {
+		t.Fatalf("%v, replaced %d with length %d, want %d with length 7777", st, ti, ta.Length, there)
+	}
+}
+
+// The server did the rename and the answer is lost: the rename says "unknown"
+// (EIO), and both names are asked at the server after it.
+func TestJMRenameLostAnswerIsUnknown(t *testing.T) {
+	m, _ := countedMeta(t)
+	setWatchBatch(t, true)
+	ctx := Background()
+	f := aheadFile(t, m, RootInode, "old", 6501)
+	h := &jmLostAnswer{on: true}
+	m.rdb.AddHook(h)
+	if _, st := m.JMAskAhead(ctx, []JMAheadLink{{RootInode, "old", f}, {RootInode, "new", 0}}); st != 0 {
+		t.Fatalf("ask ahead: %v", st)
+	}
+	var i, ti, ino Ino
+	var a, ta Attr
+	st := m.doRename(ctx, RootInode, "old", RootInode, "new", 0, &i, &ti, &a, &ta)
+	h.on = false
+	if st != syscall.EIO {
+		t.Fatalf("a rename with a lost answer: %v, want EIO", st)
+	}
+	if st := m.doLookup(ctx, RootInode, "old", &ino, &a); st != syscall.ENOENT {
+		t.Fatalf("the old name after it: %v, want ENOENT", st)
+	}
+	if st := m.doLookup(ctx, RootInode, "new", &ino, &a); st != 0 || ino != f {
+		t.Fatalf("the new name after it: inode %d, %v, want %d", ino, st, f)
 	}
 }

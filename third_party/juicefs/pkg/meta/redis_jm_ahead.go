@@ -297,6 +297,13 @@ func (a *jmAhead) writing(drops []jmAheadDrop) (done func()) {
 	}
 }
 
+// jmForgetAhead forgets the answers about ino: another client changed it. The
+// caller runs the returned function when it has the new attributes. Until then
+// a question that is on its way stores nothing about ino either.
+func (m *redisMeta) jmForgetAhead(ino Ino) (done func()) {
+	return m.jmAhead.writing([]jmAheadDrop{{what: jmDropInode, ino: ino}})
+}
+
 // ask notes that a question leaves for Redis. The caller gives what the
 // question brought to the returned function, which stores it without what a
 // write of this client made old in the meantime; nil, nil stores nothing.

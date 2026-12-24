@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -58,6 +60,10 @@ const (
 	jfsAskAheadReplyLen = 1 + 2
 	// askAheadMaxLinks is juicefs's limit for one message.
 	askAheadMaxLinks = 64
+	// jfsMaxName is meta.MaxName, and jfsFirstOwnInode the first of the file
+	// numbers that juicefs keeps for itself.
+	jfsMaxName       = 255
+	jfsFirstOwnInode = 0x7FFFFFFF00000000
 )
 
 // askAheadTimeout bounds the one exchange. The rename goes on without it.
@@ -70,6 +76,23 @@ func askAheadWanted() bool { return os.Getenv("JM_ASK_AHEAD") != "0" }
 type aheadLink struct {
 	parent, expect uint64 // expect 0: the app has no file there
 	name           string
+}
+
+// askable reports that juicefs takes l. It refuses the whole message for one
+// link about a file of its own, and that answer is the same as the one of a
+// juicefs without the message: the app would never ask again.
+func (l aheadLink) askable() bool {
+	if l.name == "" || len(l.name) > jfsMaxName || l.parent >= jfsFirstOwnInode || l.expect >= jfsFirstOwnInode {
+		return false
+	}
+	if l.parent != directRootInode {
+		return true
+	}
+	switch l.name {
+	case ".control", ".jmcontrol", ".accesslog", ".stats", ".config", ".trash":
+		return false
+	}
+	return true
 }
 
 // askAheadState is what the handler remembers about the message.
@@ -140,6 +163,7 @@ func (h *JuiceMountHandler) renameAheadLinks(oldpath, newpath string, source, de
 	if okTo && oldpath != newpath {
 		links = append(links, aheadLink{parent: to, expect: onVolume(destination), name: path.Base(newpath)})
 	}
+	links = slices.DeleteFunc(links, func(l aheadLink) bool { return !l.askable() })
 	if len(links) > askAheadMaxLinks {
 		return nil // deeper than one message holds: as before
 	}
@@ -149,7 +173,8 @@ func (h *JuiceMountHandler) renameAheadLinks(oldpath, newpath string, source, de
 // askAheadRename tells juicefs what the kernel is about to ask for this rename.
 // It never fails the rename. The question travels while the rename does its
 // local work; the function that it returns waits for the answer, and the
-// rename calls it just before it goes to the kernel.
+// rename calls it just before it goes to the kernel. It may call it more than
+// once: all the waits together end when the time for the exchange is up.
 func (h *JuiceMountHandler) askAheadRename(oldpath, newpath string, source, destination *metadata.Entry) (wait func()) {
 	if h.metaRoute() != nil || h.fusePath == "" || h.askAhead.unsupported.Load() || pin.IsOffline() || !askAheadWanted() {
 		return func() {}
@@ -162,7 +187,8 @@ func (h *JuiceMountHandler) askAheadRename(oldpath, newpath string, source, dest
 	// The lane takes one message at a time, and the wait for it has no bound
 	// of its own. The rename does not wait longer than the exchange may take.
 	timeout := askAheadTimeout
-	late := time.NewTimer(timeout)
+	late := make(chan struct{})
+	timer := time.AfterFunc(timeout, func() { close(late) })
 	go func() {
 		defer close(done)
 		kept, err := h.askAheadNow(links, timeout)
@@ -179,12 +205,13 @@ func (h *JuiceMountHandler) askAheadRename(oldpath, newpath string, source, dest
 			h.askAhead.kept.Add(int64(kept))
 		}
 	}()
+	var once sync.Once
 	return func() {
-		defer late.Stop()
 		select {
 		case <-done:
-		case <-late.C:
-			h.askAhead.late.Add(1)
+			timer.Stop()
+		case <-late:
+			once.Do(func() { h.askAhead.late.Add(1) })
 		}
 	}
 }
@@ -208,7 +235,8 @@ func (h *JuiceMountHandler) askAheadNow(links []aheadLink, timeout time.Duration
 		return 0, errors.New("juicefs ask ahead: empty reply")
 	case syscall.Errno(reply[0]) == syscall.EINVAL:
 		// A juicefs without patch 0046 refuses the unknown message with one
-		// EINVAL byte. The app never sends a body that a patched one refuses.
+		// EINVAL byte. The app never sends a body that a patched one refuses
+		// (askable).
 		return 0, errControlUnsupported
 	}
 	if err := controlErrno(reply[0]); err != nil {

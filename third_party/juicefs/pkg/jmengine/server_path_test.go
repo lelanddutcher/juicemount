@@ -106,8 +106,8 @@ func TestJMResolveGuards(t *testing.T) {
 	if r := resolve(1, "a/"+string(bytes.Repeat([]byte("x"), 256))); r.Status != uint32(syscall.ENAMETOOLONG) {
 		t.Fatalf("a name of 256 bytes: status %d, want ENAMETOOLONG", r.Status)
 	}
-	if r := resolve(1, string(bytes.Repeat([]byte("x/"), 2100))+"x"); r.Status != uint32(syscall.ENAMETOOLONG) {
-		t.Fatalf("a path over 4096 bytes: status %d, want ENAMETOOLONG", r.Status)
+	if r := resolve(1, string(bytes.Repeat([]byte("x/"), 2100))+"x"); r.Status != uint32(syscall.ENOTSUP) {
+		t.Fatalf("a path over 4096 bytes: status %d, want ENOTSUP (the caller walks it)", r.Status)
 	}
 	// Internal files: at the top of the volume, and the control files in any folder.
 	for _, p := range []string{".control", ".jmcontrol/x", ".stats", ".config", ".accesslog", ".trash/a", "a/.control", "a/b/.jmcontrol"} {

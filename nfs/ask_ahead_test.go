@@ -4,12 +4,14 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/vfs"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -319,5 +321,89 @@ func TestRenameAsksAheadBeforeTheUploadedLook(t *testing.T) {
 	waited := 0
 	if up, err := h.uploadedAt("no-such-save.mov", func() { waited++ }); up != nil || err != nil || waited != 0 {
 		t.Fatalf("a name with no waiting save: %v, %v, waited %d times", up, err, waited)
+	}
+}
+
+// A rename can wait for the answers twice: before the look at an uploaded save
+// and before the move. The time for the exchange bounds both waits together.
+func TestAskAheadWaitsShareOneBound(t *testing.T) {
+	jfs, _, _, root := newSpoolWiredHandlerNoDrain(t)
+	lane := useAheadLane(t, root)
+	old := askAheadTimeout
+	askAheadTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { askAheadTimeout = old })
+	release := make(chan struct{})
+	lane.before = func() { <-release }
+	h := jfs.handler
+	aheadRow(t, h.store, "old", 20, false, false)
+	asked := h.askAheadRename("old", "new", h.store.LookupByPath("old"), nil)
+	waited := make(chan struct{})
+	go func() {
+		defer close(waited)
+		asked()
+		asked()
+		asked()
+	}()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Error("a later wait has no bound")
+	}
+	close(release)
+	<-waited
+	if n := h.askAhead.late.Load(); n != 1 {
+		t.Fatalf("one rename without the answer counts as %d", n)
+	}
+}
+
+// juicefs refuses the whole message for one name or number of its own, and the
+// app takes that answer for a juicefs that does not know the message. So such
+// a link is never sent, and one odd name does not end the questions.
+func TestAskAheadLeavesOutWhatJuiceFSRefuses(t *testing.T) {
+	own := []string{".control", ".jmcontrol", ".accesslog", ".stats", ".config", meta.TrashName}
+	for _, name := range own {
+		if !vfs.IsSpecialName(name) {
+			t.Fatalf("%q is no name of juicefs", name)
+		}
+		if (aheadLink{parent: directRootInode, name: name}).askable() {
+			t.Errorf("%q at the top is sent", name)
+		}
+		if !(aheadLink{parent: 11, name: name}).askable() {
+			t.Errorf("%q in a folder is an ordinary name and is not sent", name)
+		}
+	}
+	first := uint64(jfsFirstOwnInode)
+	if !vfs.IsSpecialNode(meta.Ino(first)) || vfs.IsSpecialNode(meta.Ino(first-1)) {
+		t.Fatalf("the first number that juicefs keeps is not %x", first)
+	}
+	if jfsMaxName != meta.MaxName {
+		t.Fatalf("the longest name is %d here and %d in juicefs", jfsMaxName, meta.MaxName)
+	}
+	for _, c := range []struct {
+		l    aheadLink
+		want bool
+	}{
+		{aheadLink{first, 0, "a"}, false},
+		{aheadLink{first - 1, 0, "a"}, true},
+		{aheadLink{11, first, "a"}, false},
+		{aheadLink{11, first - 1, "a"}, true},
+		{aheadLink{11, 0, strings.Repeat("x", 256)}, false},
+		{aheadLink{11, 0, strings.Repeat("x", 255)}, true},
+		{aheadLink{11, 0, ""}, false},
+	} {
+		if got := c.l.askable(); got != c.want {
+			t.Errorf("parent %x expect %x, name of %d bytes: askable %v", c.l.parent, c.l.expect, len(c.l.name), got)
+		}
+	}
+
+	jfs, _, _, _ := newSpoolWiredHandlerNoDrain(t)
+	h := jfs.handler
+	aheadRow(t, h.store, "old", 20, false, false)
+	src := h.store.LookupByPath("old")
+	for _, to := range []string{".config", strings.Repeat("x", 256)} {
+		got := h.renameAheadLinks("old", to, src, nil)
+		if len(got) != 1 || got[0] != (aheadLink{1, 20, "old"}) {
+			t.Fatalf("a rename to %.20q asks %+v, want the old name alone", to, got)
+		}
 	}
 }
