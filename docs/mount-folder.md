@@ -61,12 +61,15 @@ administrator: macOS then gives the folder to this account. That happens only wh
 empty but for the hidden file. JuiceMount never takes over a folder with other files in it. The first account gets the folder back
 in the same way.
 
-An administrator can also remove the folder in Terminal, while the volume is not mounted. The second command refuses a folder that
-still holds files:
+## Removing the folder
+
+The folder stays in `/Volumes` when you only move the app to the Trash. `scripts/uninstall.sh` removes it. Without that script an
+administrator removes it with these two commands in Terminal, while the volume is not mounted. The second command refuses a folder
+that still holds files. When the name has a `'` in it, type `'\''` in its place:
 
 ```sh
-sudo rm /Volumes/<name>/.juicemount-mount-point
-sudo rmdir /Volumes/<name>
+sudo rm '/Volumes/<name>/.juicemount-mount-point'
+sudo rmdir '/Volumes/<name>'
 ```
 
 ## Going back to JuiceMount 0.5.2 or older
@@ -76,11 +79,12 @@ sudo rmdir /Volumes/<name>
 3. Restart the Mac. The older version refuses the background service of the newer one while it runs.
 4. Open Terminal and run this one line, with the name of your volume at its end in place of `<name>`. It takes the hidden file out
    and opens the folder, which the older version needs. It changes nothing while a volume is mounted there, or when the folder holds
-   other files. Run it after the restart: macOS can remove an open, empty folder at a restart, and the older version then asks
+   other files. Leave the `'` before and after the name. When the name itself has a `'`, type `'\''` in its place. Run the line
+   after the restart: macOS can remove an open, empty folder at a restart, and the older version then asks
    for a password.
 
 ```sh
-sh -c 'd="/Volumes/$1" m=.juicemount-mount-point; if mount | grep -qiF " on $d ("; then echo "Nothing changed: a volume is mounted at $d."; exit 1; elif [ -L "$d" ] || [ ! -O "$d" ] || [ "$(ls -A "$d")" != "$m" ] || [ -s "$d/$m" ]; then echo "Nothing changed: $d is not there, is not yours, or holds other files."; exit 1; fi; chmod 700 "$d" && rm -f "${d:?}/${m:?}" && echo "Open: $d"' sh "<name>"
+sh -c 'd="/Volumes/$1" m=.juicemount-mount-point; if mount | grep -qiF " on $d ("; then echo "Nothing changed: a volume is mounted at $d."; exit 1; elif [ -L "$d" ] || [ ! -O "$d" ] || [ "$(ls -A "$d")" != "$m" ] || [ -s "$d/$m" ]; then echo "Nothing changed: $d is not there, is not yours, or holds other files."; exit 1; fi; chmod 700 "$d" && rm -f "${d:?}/${m:?}" && echo "Open: $d"' sh '<name>'
 ```
 
 5. Open the older version. Files that wait for upload are still there.
