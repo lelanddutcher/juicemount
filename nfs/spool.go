@@ -91,6 +91,10 @@ type SpoolStore struct {
 	// heldFaults are the readFaults of set-aside saves. No upload and no retry
 	// can use such a row, so it does not block the folders above it.
 	heldFaults sync.Map // nfs path -> row ID
+	// namesToShow are the names that must show the server's file (held_names.go).
+	namesToShow shownNames
+	halfWritten sync.Map   // numbers of the server's files that do not open (half_written.go)
+	takeoutMu   sync.Mutex // one TakeOutKept at a time
 	// Qualified conflict saves own a read-only local view, outside HasPending.
 	conflictMu       sync.RWMutex
 	conflictHandler  *JuiceMountHandler // assigned before NFS serving
@@ -1278,6 +1282,8 @@ func (s *SpoolStore) moveHeld(oldDir, newDir string) {
 		s.clearReadFault(name, id.(int64))
 		s.blockHeld(newDir+strings.TrimPrefix(name, oldDir), id.(int64))
 	}
+	s.namesToShow.move(oldDir, newDir)
+	s.moveStageDirs(oldDir, newDir)
 }
 
 func (s *SpoolStore) clearReadFault(path string, id int64) {
@@ -1289,8 +1295,9 @@ func (s *SpoolStore) clearReadFault(path string, id int64) {
 // KeepsName is the one question before a name leaves the file list because the
 // server does not have it: does a save on this Mac need the name? That is a save
 // that uploads (HasPending), and every save whose name is blocked: it waits for
-// its check after a start, its upload failed, or it is set aside. Without its
-// name a checked save could not upload any more.
+// its check after a start, its upload failed, or it is set aside and its name
+// does not show the server's file yet (held_names.go). Without its name a
+// checked save could not upload any more.
 func (s *SpoolStore) KeepsName(volRelPath string) bool {
 	return s.HasPending(volRelPath) || s.ReadFault(volRelPath)
 }
@@ -1488,6 +1495,9 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	if s.meta.Owner() != nil {
 		s.readUntil.Store(time.Now().Add(spoolReadBudget).UnixNano())
 		defer s.readUntil.Store(0)
+	}
+	if err := s.finishTakeouts(); err != nil {
+		return report, fmt.Errorf("recover: %w", err)
 	}
 	if err := s.setAsidePrivateBirths(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
@@ -1886,6 +1896,10 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 
 	log.Printf("spool recover: %+v", report)
 	s.bootSweep.Store(&bootSweepInventory{rows: rows})
+	if err := s.loadHalfWritten(); err != nil {
+		return report, fmt.Errorf("recover: %w", err)
+	}
+	s.releaseHeldNames()
 	return report, nil
 }
 
@@ -2873,6 +2887,39 @@ func (s *SpoolStore) RetryFailedAutomatic() (int, error) {
 	return s.retryFailed(true)
 }
 
+// canUploadAgain is the one rule for a failed row: may an upload of its local
+// copy start again? stale means that a newer save has the name.
+func (s *SpoolStore) canUploadAgain(r *metadata.SpoolRow, automatic bool) (can, stale bool) {
+	if r.SpoolFile == "" || r.QualificationHold != "" || r.RetiredBy != 0 {
+		return false, false
+	}
+	if _, unread := s.isUnread(r.ID); unread {
+		return false, false // checkUnread proves the bytes first
+	}
+	if _, statErr := os.Stat(r.SpoolFile); statErr != nil {
+		return false, false
+	}
+	// H-8: a row whose bytes were already published as a conflict copy is
+	// finished. Requeueing it would publish a second, duplicate copy.
+	if isConflictCopyFailure(r.LastError) {
+		return false, false
+	}
+	if automatic && !r.PauseSince.IsZero() && drainPauseNow().Sub(r.PauseSince) >= drainPauseCap {
+		return false, false
+	}
+	// Staleness guard (adversarial-review BUG 3): a NEWER row for the
+	// same path — drained, in flight, or even failed-again — means the
+	// user acted on the path after this failure. Requeuing the old spool
+	// file would clobber newer bytes with stale ones (the drainer's SHA
+	// check validates integrity, not freshness).
+	newer, err := s.meta.HasNewerRowForPath(r.NFSPath, r.ID)
+	if err != nil {
+		log.Printf("spool: retry-failed newer-row check %d (%s): %v", r.ID, r.NFSPath, err)
+		return false, false
+	}
+	return !newer, newer
+}
+
 func (s *SpoolStore) retryFailed(automatic bool) (int, error) {
 	rows, err := s.meta.ListAll()
 	if err != nil {
@@ -2881,34 +2928,13 @@ func (s *SpoolStore) retryFailed(automatic bool) (int, error) {
 	n := 0
 	skippedStale := 0
 	for _, r := range rows {
-		if r.DrainState != metadata.DrainFailed || r.SpoolFile == "" || r.QualificationHold != "" || r.RetiredBy != 0 {
+		if r.DrainState != metadata.DrainFailed {
 			continue
 		}
-		if _, unread := s.isUnread(r.ID); unread {
-			continue // checkUnread proves the bytes first
-		}
-		if _, statErr := os.Stat(r.SpoolFile); statErr != nil {
-			continue
-		}
-		// H-8: a row whose bytes were already published as a conflict copy is
-		// finished. Requeueing it would publish a second, duplicate copy.
-		if isConflictCopyFailure(r.LastError) {
-			continue
-		}
-		if automatic && !r.PauseSince.IsZero() && drainPauseNow().Sub(r.PauseSince) >= drainPauseCap {
-			continue
-		}
-		// Staleness guard (adversarial-review BUG 3): a NEWER row for the
-		// same path — drained, in flight, or even failed-again — means the
-		// user acted on the path after this failure. Requeuing the old spool
-		// file would clobber newer bytes with stale ones (the drainer's SHA
-		// check validates integrity, not freshness). Skip; the row stays
-		// failed and ages out of the status view.
-		if newer, nErr := s.meta.HasNewerRowForPath(r.NFSPath, r.ID); nErr != nil {
-			log.Printf("spool: retry-failed newer-row check %d (%s): %v", r.ID, r.NFSPath, nErr)
-			continue
-		} else if newer {
-			skippedStale++
+		if can, stale := s.canUploadAgain(r, automatic); !can {
+			if stale {
+				skippedStale++
+			}
 			continue
 		}
 		// Reserve BEFORE the state transition (adversarial-review BUG 4):
@@ -2945,85 +2971,6 @@ func (s *SpoolStore) retryFailed(automatic bool) (int, error) {
 		s.signalReady()
 	}
 	return n, nil
-}
-
-// ClearFailedItem describes one FAILED spool entry that ClearFailed would
-// discard. The JSON-friendly preview the UI shows before the user confirms.
-type ClearFailedItem struct {
-	Path      string `json:"path"`
-	Size      int64  `json:"size"`
-	Attempts  int    `json:"attempts"`
-	LastError string `json:"last_error"`
-}
-
-// ClearFailed PERMANENTLY discards FAILED spool rows: it removes the DB row and
-// deletes the local spool file (the bytes that never reached the backend). This
-// is DESTRUCTIVE — for a file whose source no longer exists, the spool file is
-// the only copy. So it mutates ONLY when confirm=true; with confirm=false it
-// returns the preview list (and total bytes) and changes nothing, letting the UI
-// warn ("N files / X GB never uploaded — discard?") before the user commits.
-//
-// Failed rows are NOT part of the `used` capacity budget (failPermanent already
-// released them, see RetryFailed's note), so we do NOT touch s.used here. A
-// NEWER row for the same path is irrelevant to clearing (unlike retry, we're not
-// resurrecting bytes) — we still discard this terminal failed row. Returns the
-// preview items (always), the count actually cleared (0 when !confirm), and the
-// bytes freed.
-func (s *SpoolStore) ClearFailed(confirm bool) (items []ClearFailedItem, cleared int, bytes int64, err error) {
-	rows, err := s.meta.ListAll()
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	for _, r := range rows {
-		if r.DrainState != metadata.DrainFailed {
-			continue
-		}
-		if why, _ := s.isUnread(r.ID); why != "" {
-			continue // it did not fail; it waits
-		}
-		item := ClearFailedItem{
-			Path:      r.NFSPath,
-			Size:      r.Size,
-			Attempts:  r.DrainAttempts,
-			LastError: r.LastError,
-		}
-		if !confirm {
-			items = append(items, item)
-			continue
-		}
-		shard := s.pathShard(r.NFSPath)
-		shard.Lock()
-		// The row goes first, and only as it was listed: a save that was checked
-		// or retried meanwhile is no longer discarded, and its file may be the
-		// only copy. A file that then stays is listed at the next start.
-		took, delErr := s.meta.DeleteFailed(r)
-		if delErr != nil || !took {
-			shard.Unlock()
-			if delErr != nil {
-				log.Printf("spool: clear-failed delete row %d (%s): %v", r.ID, r.NFSPath, delErr)
-				items = append(items, item)
-			}
-			continue
-		}
-		items = append(items, item)
-		if r.SpoolFile != "" {
-			if rmErr := os.Remove(r.SpoolFile); rmErr != nil && !os.IsNotExist(rmErr) {
-				log.Printf("spool: clear-failed remove file %d (%s): %v", r.ID, r.SpoolFile, rmErr)
-			}
-		}
-		s.revokeConflictReadIf(r.NFSPath, r.ID)
-		s.clearReadFault(r.NFSPath, r.ID)
-		shard.Unlock()
-		cleared++
-		bytes += r.Size
-		jmlog.Info("spool: clear-failed discarded a permanently-failed entry",
-			"path", r.NFSPath, "bytes", r.Size, "attempts", r.DrainAttempts, "last_error", r.LastError)
-	}
-	if confirm && cleared > 0 {
-		jmlog.Warn("spool: clear-failed discarded failed entries (un-drained bytes deleted)",
-			"cleared", cleared, "bytes", bytes)
-	}
-	return items, cleared, bytes, nil
 }
 
 // RecoverStalled force-finalizes every stalled `writing` entry NOW

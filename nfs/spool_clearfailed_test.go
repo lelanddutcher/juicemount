@@ -1,147 +1,187 @@
 package nfs
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
-// TestClearFailedPreviewThenConfirm exercises the 4.8 "clear failed files" path:
-// a PREVIEW (confirm=false) must report the failed entry and mutate NOTHING, and
-// only a CONFIRM (confirm=true) deletes the spool file + DB row. This is the
-// data-safety contract — un-drained bytes are never discarded without confirm.
-func TestClearFailedPreviewThenConfirm(t *testing.T) {
-	spoolDir := t.TempDir()
+// discardAll is a person who agrees to the list as it is.
+func discardAll(s *SpoolStore) (int, error) {
+	saves, err := s.FailedSaves()
+	if err != nil {
+		return 0, err
+	}
+	n, _, err := s.DiscardFailed(FailedListID(saves))
+	return n, err
+}
+
+func plainSpool(t *testing.T) *SpoolStore {
+	t.Helper()
 	db := openTestDB(t, filepath.Join(t.TempDir(), "m.db"))
 	if err := metadata.InitSpoolSchema(db); err != nil {
-		t.Fatalf("init schema: %v", err)
+		t.Fatal(err)
 	}
-	meta := metadata.NewSpoolStore(db)
-	spool, err := NewSpoolStore(spoolDir, 0, meta)
+	spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(db))
 	if err != nil {
-		t.Fatalf("new spool: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(spool.Stop)
+	return spool
+}
 
-	// Build a ready entry with real bytes on disk, then mark it FAILED.
-	e, err := spool.OpenWrite("doomed.bin")
+func finishedSave(t *testing.T, s *SpoolStore, name string, body []byte) *metadata.SpoolRow {
+	t.Helper()
+	e, err := s.OpenWrite(name)
 	if err != nil {
-		t.Fatalf("openwrite: %v", err)
+		t.Fatal(err)
 	}
-	payload := deterministicPayload(7, 4096)
-	if _, err := e.WriteAt(payload, 0); err != nil {
-		t.Fatalf("writeat: %v", err)
+	if _, err := e.WriteAt(body, 0); err != nil {
+		t.Fatal(err)
 	}
 	e.ReleaseHandle()
-	spool.sweepOnce(0) // finalize → ready
-	row, err := meta.Get(e.ID())
-	if err != nil || row == nil {
-		t.Fatalf("get row: %v", err)
+	s.sweepOnce(0)
+	row, err := s.meta.Get(e.ID())
+	if err != nil || row.DrainState != metadata.DrainReady {
+		t.Fatalf("%s is not finished: %+v %v", name, row, err)
 	}
-	spoolFile := row.SpoolFile
-	if _, err := os.Stat(spoolFile); err != nil {
-		t.Fatalf("spool file should exist before clear: %v", err)
-	}
-	if ok, err := meta.MarkFailed(e.ID(), "simulated permanent failure"); err != nil || !ok {
-		t.Fatalf("markfailed: ok=%v err=%v", ok, err)
-	}
+	return row
+}
 
-	// PREVIEW: reports exactly 1 item, clears 0, deletes nothing.
-	items, cleared, bytes, err := spool.ClearFailed(false)
-	if err != nil {
-		t.Fatalf("clearfailed preview: %v", err)
+// Nothing is deleted without the list that the person saw. A save that failed
+// after the list was shown makes it another list.
+func TestDiscardDeletesOnlyTheListThatWasShown(t *testing.T) {
+	s := plainSpool(t)
+	keep := finishedSave(t, s, "keep.bin", deterministicPayload(2, 2048))
+	first := finishedSave(t, s, "first.bin", deterministicPayload(3, 4096))
+	fail := func(r *metadata.SpoolRow) {
+		if ok, err := s.meta.MarkFailed(r.ID, "link down"); err != nil || !ok {
+			t.Fatalf("fail: %v %v", ok, err)
+		}
 	}
-	if len(items) != 1 || cleared != 0 || bytes != 0 {
-		t.Fatalf("preview: items=%d cleared=%d bytes=%d, want 1/0/0", len(items), cleared, bytes)
+	fail(first)
+	shown, err := s.FailedSaves()
+	if err != nil || len(shown) != 1 || shown[0].Path != "first.bin" || shown[0].Size != 4096 || shown[0].LastError == "" {
+		t.Fatalf("list = %+v, %v", shown, err)
 	}
-	if items[0].Size != int64(len(payload)) || items[0].LastError == "" {
-		t.Fatalf("preview item missing detail: %+v", items[0])
+	second := finishedSave(t, s, "second.bin", deterministicPayload(4, 1024))
+	fail(second)
+	for _, seen := range []string{"", FailedListID(shown), "0123"} {
+		if n, _, err := s.DiscardFailed(seen); n != 0 || !errors.Is(err, ErrFailedListChanged) {
+			t.Fatalf("with list %q: deleted %d, %v", seen, n, err)
+		}
 	}
-	if _, err := os.Stat(spoolFile); err != nil {
-		t.Fatalf("PREVIEW must NOT delete the spool file: %v", err)
+	// The same save with other bytes is another list too.
+	shown, _ = s.FailedSaves()
+	if err := os.WriteFile(second.SpoolFile, []byte("longer than before? no, but new"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if r, err := meta.Get(e.ID()); err != nil || r == nil {
-		t.Fatalf("PREVIEW must NOT delete the DB row: %v", err)
+	if n, _, err := s.DiscardFailed(FailedListID(shown)); n != 0 || !errors.Is(err, ErrFailedListChanged) {
+		t.Fatalf("with changed bytes: deleted %d, %v", n, err)
 	}
-
-	// CONFIRM: discards the file + row, reports accurate count/bytes.
-	_, cleared2, bytes2, err := spool.ClearFailed(true)
-	if err != nil {
-		t.Fatalf("clearfailed confirm: %v", err)
+	if n, err := discardAll(s); n != 2 || err != nil {
+		t.Fatalf("deleted %d, %v", n, err)
 	}
-	if cleared2 != 1 || bytes2 != int64(len(payload)) {
-		t.Fatalf("confirm: cleared=%d bytes=%d, want 1/%d", cleared2, bytes2, len(payload))
+	for _, r := range []*metadata.SpoolRow{first, second} {
+		if _, err := os.Stat(r.SpoolFile); !os.IsNotExist(err) {
+			t.Fatalf("%s is still there: %v", r.NFSPath, err)
+		}
 	}
-	if _, err := os.Stat(spoolFile); !os.IsNotExist(err) {
-		t.Fatalf("CONFIRM must delete the spool file, stat err=%v", err)
+	if _, err := os.Stat(keep.SpoolFile); err != nil {
+		t.Fatalf("a waiting save was deleted: %v", err)
 	}
-	if r, _ := meta.Get(e.ID()); r != nil {
-		t.Fatalf("CONFIRM must delete the DB row, got %+v", r)
-	}
-
-	// Idempotent: nothing left to clear.
-	items3, cleared3, _, err := spool.ClearFailed(false)
-	if err != nil {
-		t.Fatalf("clearfailed empty: %v", err)
-	}
-	if len(items3) != 0 || cleared3 != 0 {
-		t.Fatalf("after clear, preview should be empty: items=%d cleared=%d", len(items3), cleared3)
+	if n, err := discardAll(s); n != 0 || err != nil {
+		t.Fatalf("again: %d, %v", n, err)
 	}
 }
 
-// TestClearFailedLeavesNonFailedRowsAlone confirms clear-failed is surgical: a
-// READY (drainable) row and a DONE row must survive a confirm=true clear.
-func TestClearFailedLeavesNonFailedRowsAlone(t *testing.T) {
-	spoolDir := t.TempDir()
-	db := openTestDB(t, filepath.Join(t.TempDir(), "m.db"))
-	if err := metadata.InitSpoolSchema(db); err != nil {
-		t.Fatalf("init schema: %v", err)
+// Each kind of failed save says what is left of it, and only what can be the
+// one copy of a save is offered to be moved.
+func TestFailedSavesSayWhatIsLeft(t *testing.T) {
+	s := plainSpool(t)
+	body := deterministicPayload(5, 1<<20)
+	mark := func(name, reason string) *metadata.SpoolRow {
+		r := finishedSave(t, s, name, body)
+		if _, err := s.meta.MarkFailed(r.ID, reason); err != nil {
+			t.Fatal(err)
+		}
+		return r
 	}
-	meta := metadata.NewSpoolStore(db)
-	spool, err := NewSpoolStore(spoolDir, 0, meta)
-	if err != nil {
-		t.Fatalf("new spool: %v", err)
+	mark("retry.mov", "link down")
+	mark("conflict.mov", "published as conflict copy conflict (2).mov")
+	mark(".juicemount/derivatives/a/b.jpg", DeclinedPrefix+"another producer")
+	gone := mark("gone.mov", "link down")
+	if err := os.Remove(gone.SpoolFile); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(spool.Stop)
-
-	// A healthy READY entry that must NOT be touched.
-	keep, err := spool.OpenWrite("keep.bin")
-	if err != nil {
-		t.Fatalf("openwrite keep: %v", err)
+	held := finishedSave(t, s, "held.mov", body)
+	if err := s.meta.SetAside(held.ID, savedButUnproved); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := keep.WriteAt(deterministicPayload(2, 2048), 0); err != nil {
-		t.Fatalf("writeat keep: %v", err)
+	holes := finishedSave(t, s, "holes.mov", body)
+	if err := os.Truncate(holes.SpoolFile, 0); err != nil {
+		t.Fatal(err)
 	}
-	keep.ReleaseHandle()
-	spool.sweepOnce(0) // ready
-	keepRow, _ := meta.Get(keep.ID())
-
-	// A FAILED entry that SHOULD be cleared.
-	fail, err := spool.OpenWrite("fail.bin")
-	if err != nil {
-		t.Fatalf("openwrite fail: %v", err)
+	if err := os.Truncate(holes.SpoolFile, 1<<20); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := fail.WriteAt(deterministicPayload(3, 2048), 0); err != nil {
-		t.Fatalf("writeat fail: %v", err)
+	if err := s.meta.SetAside(holes.ID, savedButUnproved); err != nil {
+		t.Fatal(err)
 	}
-	fail.ReleaseHandle()
-	spool.sweepOnce(0)
-	meta.MarkFailed(fail.ID(), "boom")
-
-	_, cleared, _, err := spool.ClearFailed(true)
-	if err != nil {
-		t.Fatalf("clearfailed: %v", err)
+	// The checksum was wrong at the upload: the bytes are in quarantine/.
+	bad := finishedSave(t, s, "bad.mov", body)
+	if ok, err := s.meta.MarkDraining(bad.ID); err != nil || !ok {
+		t.Fatal(ok, err)
 	}
-	if cleared != 1 {
-		t.Fatalf("cleared=%d, want exactly 1 (only the failed row)", cleared)
+	if err := s.QuarantineDrain(bad.ID, bad.NFSPath, bad.SpoolFile, bad.Size, "sha mismatch"); err != nil {
+		t.Fatal(err)
 	}
-	// The READY row + its file survive.
-	if r, err := meta.Get(keep.ID()); err != nil || r == nil {
-		t.Fatalf("READY row must survive clear-failed: %v", err)
+	unknown := filepath.Join(s.root, SpoolFilesSubdir, "unknown-file")
+	if err := os.WriteFile(unknown, []byte("whose?"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(keepRow.SpoolFile); err != nil {
-		t.Fatalf("READY spool file must survive clear-failed: %v", err)
+	if err := s.recordAside(asideFile(unknown, unknown, "", "no record")); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]FailedKind{"retry.mov": FailedRetry, "conflict.mov": FailedElsewhere,
+		".juicemount/derivatives/a/b.jpg": FailedElsewhere, "gone.mov": FailedGone, "held.mov": FailedKept,
+		"holes.mov": FailedKept, "bad.mov": FailedKept, "unknown-file": FailedNoName}
+	saves, err := s.FailedSaves()
+	if err != nil || len(saves) != len(want) {
+		t.Fatalf("list = %+v, %v", saves, err)
+	}
+	for _, f := range saves {
+		if f.Kind != want[f.Path] {
+			t.Errorf("%s: kind %s, want %s", f.Path, f.Kind, want[f.Path])
+		}
+		if f.Kind == FailedKept && f.Size != 1<<20 {
+			t.Errorf("%s: size %d", f.Path, f.Size)
+		}
+		if f.MaybeIncomplete != (f.Path == "holes.mov") {
+			t.Errorf("%s: %d of %d bytes on the disk, may be incomplete = %v", f.Path, f.Allocated, f.Size, f.MaybeIncomplete)
+		}
+	}
+	for _, e := range spoolStatus(t, s).Entries {
+		if want[e.Path] == FailedKept && e.Size != 1<<20 {
+			t.Errorf("the menu lists %s with %d bytes", e.Path, e.Size)
+		}
+	}
+	// Discard takes the quarantined bytes too, and never a file without a name.
+	if n, err := discardAll(s); n != len(want)-1 || err != nil {
+		t.Fatalf("deleted %d, %v", n, err)
+	}
+	if left, _ := os.ReadDir(filepath.Join(s.root, "quarantine")); len(left) != 0 {
+		t.Fatalf("quarantine still holds %v", left)
+	}
+	if got, err := os.ReadFile(unknown); err != nil || !bytes.Equal(got, []byte("whose?")) {
+		t.Fatalf("the file without a name: %q %v", got, err)
+	}
+	if st := spoolStatus(t, s); st.FailedFiles != 1 || !strings.Contains(st.Entries[0].LastError, unknown) {
+		t.Fatalf("status: %+v", st.Entries)
 	}
 }

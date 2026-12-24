@@ -181,6 +181,9 @@ func (h *JuiceMountHandler) setDate(op *namespaceOperation, rel string, mtime ti
 		if spool.HasPending(rel) || spool.ReadFault(rel) {
 			return nil // a save that this Mac cannot read now
 		}
+		if h.refusesHalfWritten(spool, rel) {
+			return nil // a new date would look like a new version
+		}
 	}
 	return h.setServerDate(op, rel, mtime, file)
 }

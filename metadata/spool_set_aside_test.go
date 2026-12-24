@@ -254,9 +254,10 @@ func TestHeldRowsFollowARenamedFolder(t *testing.T) {
 		t.Fatalf("moved %d held rows, %v", n, err)
 	}
 	at("after it", "ünïcode/other/a.mov")
-	if _, err := sp.MigrateActivePathsWithBase("ünïcode/other/a.mov", "ünïcode/c.mov", nil); err == nil {
-		t.Fatal("the held name itself was renamed")
+	if _, err := sp.MigrateActivePathsWithBase("ünïcode/other/a.mov", "ünïcode/c.mov", nil); err != nil {
+		t.Fatalf("a rename of the server's file under a held name: %v", err)
 	}
+	at("after a rename of the server's file with its name", "ünïcode/other/a.mov")
 	if _, err := sp.MarkFailed(insert("p/c.mov"), "link down"); err != nil {
 		t.Fatal(err)
 	}

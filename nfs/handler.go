@@ -2234,24 +2234,35 @@ func (h *JuiceMountHandler) asyncConfirmPhantomPurge(filename, fusePath string) 
 			return
 		}
 
+		asked := h.store.LookupByPath(filename) // the row that the answer is about
+		if asked == nil {
+			return
+		}
 		isNotExist, ok := h.lstatNotExistWith(me, metrics.FUSESrcPhantomPurge, filename, fuseStatTimeout())
 		if ok && isNotExist {
-			// Confirm the entry is still the same phantom before deleting —
-			// a concurrent recreate/drain could have re-inserted it.
-			if h.store.LookupByPath(filename) == nil {
-				return
-			}
 			// The mount can be a second behind a teammate's create, and the
 			// mirror behind a rename. The file's folders are read again then.
-			if e := h.store.LookupByPath(filename); e == nil || h.volumeHas(e.Inode, filename, fuseStatTimeout()) == fileThere {
+			if h.volumeHas(asked.Inode, filename, fuseStatTimeout()) == fileThere {
 				return
 			}
-			jmlog.Warn("purging phantom file (stale cache, confirmed async)", "path", filename)
-			h.store.DeleteFromCache(filename)
-			go h.store.Delete(filename)
+			h.dropPhantom(asked)
 		}
 		// !ok (timeout) or exists → keep the entry; a future Stat reverifies.
 	}()
+}
+
+// dropPhantom removes row, of which the server said that it has no such file.
+// The answer can come late: meanwhile a program can have renamed the file and
+// saved a new one under the name. That row stays, or its upload could never end.
+func (h *JuiceMountHandler) dropPhantom(row *metadata.Entry) {
+	if spool := h.spool.Load(); spool != nil && spool.KeepsName(row.Path) {
+		return
+	}
+	if err := h.store.DeletePathsConditional([]*metadata.Entry{row}); err != nil {
+		jmlog.Debug("a file that the server does not have stays listed: its entry changed", "path", row.Path, "error", err.Error())
+		return
+	}
+	jmlog.Warn("purged phantom file (stale cache, confirmed async)", "path", row.Path)
 }
 
 // publishEvent sends a metadata event via Redis SUBSCRIBE if a client is configured.
@@ -4709,6 +4720,11 @@ func (jfs *juiceFS) openFileExpected(filename string, flag int, perm os.FileMode
 		}
 		if spool.ReadFault(filename) {
 			return nil, syscall.EIO // never serve an older backend image
+		}
+		// O_EXCL is a change of the length (SETATTR): a program that starts the
+		// file again makes it its own.
+		if flag&(os.O_TRUNC|os.O_EXCL) == 0 && jfs.handler.refusesHalfWritten(spool, filename) {
+			return nil, syscall.EIO
 		}
 	}
 
