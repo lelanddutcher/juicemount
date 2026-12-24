@@ -288,7 +288,7 @@ fi
 # when the app goes to the Trash.
 info "Background service"
 if [ "$STILL_MOUNTED" -eq 1 ]; then
-    note "left running because a volume is still mounted; it ends at the restart."
+    note "left running because a volume is still mounted. Eject it, then run this again."
 else
     run launchctl bootout "gui/$(id -u)/$SERVING_AGENT_LABEL" 2>/dev/null || true
 fi
