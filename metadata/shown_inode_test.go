@@ -59,3 +59,24 @@ func TestShownInodeWithoutTheCache(t *testing.T) {
 		t.Errorf("the handle leads to %+v", e)
 	}
 }
+
+// Programs keep the first number of a file over any number of saves, and it leads
+// to the row of today: a row of the past has another size, and what looks at the
+// number again takes the file for a changed one.
+func TestShownInodeAfterManySaves(t *testing.T) {
+	s, row := shownStore(t)
+	row("x", 100)
+	for now := uint64(200); now <= 900; now += 100 {
+		s.NoteFileInode("x", now-100, now)
+		row("x", now)
+		for inode := uint64(100); inode <= now; inode += 100 {
+			if e := s.LookupByInode(inode); e == nil || e.Inode != now {
+				t.Fatalf("after the save that made %d, the number %d leads to %+v", now, inode, e)
+			}
+		}
+	}
+	row("y", 900) // renamed
+	if e := s.LookupByInode(100); e == nil || e.Path != "y" || e.Inode != 900 {
+		t.Errorf("after a rename the first number leads to %+v", e)
+	}
+}

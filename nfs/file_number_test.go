@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -107,10 +109,24 @@ func (c *macClient) named(when, name string) (number uint64, fh []byte) {
 	return attr.Fileid, fh
 }
 
+// neverAgain keeps the number of the server's file from being given to another one.
+// JuiceFS does not do that; some file systems of a test folder do.
+func (a *offlineApp) neverAgain(name string) {
+	if a.cl != nil {
+		return
+	}
+	f, err := os.Open(filepath.Join(a.nas, name))
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	a.t.Cleanup(func() { f.Close() })
+}
+
 func TestOpenFileKeepsItsNumberOverSavesInPlace(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		a.onServer("/x.txt", patternedPayload(9000, 1))
 		a.known("x.txt")
+		a.neverAgain("x.txt")
 		number, open := a.c.named("before", "x.txt")
 		check := func(when string, write bool) {
 			t.Helper()
@@ -130,6 +146,7 @@ func TestOpenFileKeepsItsNumberOverSavesInPlace(t *testing.T) {
 			check(when+" waits", false)
 			a.uploads(true)
 			a.ends(map[string][]byte{"x.txt": body})
+			a.neverAgain("x.txt")
 			check(when+" is uploaded", false)
 			a.known("x.txt") // the folder is read again
 			if row := a.store.LookupByPath("x.txt"); row.Inode == number {
@@ -183,9 +200,11 @@ func TestAnotherFileHasAnotherNumber(t *testing.T) {
 			a := startOfflineApp(t)
 			a.onServer("/x.txt", patternedPayload(9000, 1))
 			a.known("x.txt")
+			a.neverAgain("x.txt")
 			a.saveOver("x.txt", patternedPayload(8000, 2)) // so that the name has its former number
 			a.ends(map[string][]byte{"x.txt": patternedPayload(8000, 2)})
 			a.known("x.txt")
+			a.neverAgain("x.txt")
 			number, open := a.c.named("before", "x.txt")
 			replace(a)
 			if now, fh := a.c.named("after", "x.txt"); now == number || bytes.Equal(fh, open) {
@@ -219,4 +238,57 @@ func TestListedNumberOfASaveWhoseRowIsTheReplacedFile(t *testing.T) {
 	if now, _ := a.c.named("after a folder read", "x.txt"); now != number {
 		t.Errorf("the save has number %d, before %d", now, number)
 	}
+}
+
+// A Mac sends many WRITEs of a save at once. Those to a save that is open here do not
+// wait for each other's turn at the name, also through a handle from before an upload:
+// one that is refused comes again only after 5 s.
+func TestWritesThroughAFormerNumberDoNotCollide(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x.txt", patternedPayload(9000, 1))
+		a.known("x.txt")
+		a.neverAgain("x.txt")
+		_, fh := a.c.lookup("/x.txt")
+		for i := range byte(3) { // the first number leads past two others
+			before := patternedPayload(8000+int(i), 10+i)
+			a.saveOver("x.txt", before)
+			a.ends(map[string][]byte{"x.txt": before})
+			a.known("x.txt")
+			a.neverAgain("x.txt")
+		}
+		body := patternedPayload(4<<20, 3)
+		if !a.c.cut(fh) {
+			t.Fatal(a.c.log)
+		}
+		const part = 64 << 10
+		answers := make(chan uint32, len(body)/part)
+		clients := make([]*macClient, 8)
+		for i := range clients {
+			clients[i] = a.dial()
+		}
+		for i, c := range clients {
+			go func() {
+				for off := i * part; off < len(body); off += len(clients) * part {
+					r, err := c.v.Call(writeCallAt(fh, uint64(off), body[off:off+part]))
+					st := uint32(1 << 31)
+					if err == nil {
+						_ = binary.Read(r, binary.BigEndian, &st)
+					}
+					answers <- st
+				}
+			}()
+		}
+		refused := map[uint32]int{}
+		for range cap(answers) {
+			if st := <-answers; st != stOK {
+				refused[st]++
+			}
+		}
+		if len(refused) != 0 {
+			t.Errorf("answers other than OK, by status: %v", refused)
+			return
+		}
+		a.c.commit(fh)
+		a.ends(map[string][]byte{"x.txt": body})
+	})
 }

@@ -310,7 +310,7 @@ func TestLinkDiesBeforeTheFirstByte(t *testing.T) {
 	}
 }
 
-// Two saves by rename wait, the first one finished, as behind a long queue. This Mac
+// Two saves, by rename or in place, wait, the first one finished, as behind a long queue. This Mac
 // has not written into the server's file. When a teammate writes into it, it is
 // theirs, also while it is empty or has only the part that all versions begin with.
 func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
@@ -318,8 +318,8 @@ func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
 	head := patternedPayload(3000, 9)
 	first, next := with(head, sentFirst), with(head, sentNext)
 	for name, theirs := range map[string][]byte{"empty": {}, "the common beginning": head, "no teammate": nil} {
-		for _, late := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, after both saves %v", name, late), func(t *testing.T) {
+		for _, way := range []struct{ late, inPlace bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+			t.Run(fmt.Sprintf("%s, after both saves %v, in place %v", name, way.late, way.inPlace), func(t *testing.T) {
 				a := startOfflineApp(t)
 				a.onServer("/x", with(head, sentOld))
 				a.known("x")
@@ -337,6 +337,10 @@ func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
 					}
 				}
 				save := func(body []byte) {
+					if way.inPlace {
+						a.saveOver("x", body)
+						return
+					}
 					if !a.c.save("/x.tmp", body) || !a.c.rename("/x.tmp", "/x") {
 						t.Fatal(a.c.log)
 					}
@@ -347,9 +351,9 @@ func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
 					row, err := a.spool.Meta().LookupByPath("x")
 					return err == nil && row != nil && len(row.SHA256) > 0
 				})
-				teammate(!late)
+				teammate(!way.late)
 				save(next)
-				teammate(late)
+				teammate(way.late)
 				hold.Store(false)
 				untilTrue(t, "the upload ends", func() bool { a.send(); return a.waiting() == 0 })
 				names, read := a.server()

@@ -1799,6 +1799,13 @@ func (s *Store) lookupByInodeRAM(inode uint64) *Entry {
 		if at := s.inodeCache[e.Inode]; at != nil && (at.Inode == e.Inode || at.Path == e.Path) {
 			e = at
 		}
+		// Each new number takes over from the one before it only. After several saves
+		// the first number, which programs still have, leads to a row of the past.
+		if now, _ := s.fileInodes.onVolume(inode); now != inode && inode&localInode == 0 {
+			if at := s.inodeCache[now]; at != nil && at.Inode == now && s.pathCache[at.Path] == at {
+				e = at
+			}
+		}
 	}
 	if syntheticInode(inode) {
 		if at := s.volumeRowLocked(inode, e); at != nil {
