@@ -32,6 +32,15 @@ func (h *movingHandler) FromHandle([]byte) (billy.Filesystem, []string, error) {
 type commitFS struct {
 	billy.Filesystem
 	committed string
+	turns     []string // that WRITEs have now
+}
+
+func (c *commitFS) WriteTurn(_ context.Context, name string, _ func()) (func(), error) {
+	if len(c.turns) != 0 {
+		return nil, errors.New("the WRITE has a turn already")
+	}
+	c.turns = append(c.turns, name)
+	return func() { c.turns = slices.DeleteFunc(c.turns, func(had string) bool { return had == name }) }, nil
 }
 
 func (c *commitFS) CommitFile(name string) error {
@@ -83,6 +92,8 @@ func TestARequestFollowsARenameThatOvertookIt(t *testing.T) {
 			t.Errorf("%s: %v, want the file at its new path", name, err)
 		} else if at := h.fs.(*commitFS).committed; name == "COMMIT" && at != "Day1_selects/a.mov" {
 			t.Errorf("COMMIT ended at %q, want the file's new path", at)
+		} else if left := h.fs.(*commitFS).turns; len(left) != 0 {
+			t.Errorf("%s still has the turn at %q", name, left)
 		}
 	}
 	if got, err := util.ReadFile(fs, "Day1_selects/a.mov"); err != nil || string(got) != "BYTES" {

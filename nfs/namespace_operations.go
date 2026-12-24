@@ -51,7 +51,7 @@ func cleanNamespaceName(name string) string {
 }
 
 func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) error {
-	active, shown := false, !allActive
+	active, shown, later := false, !allActive, false
 	for op, names := range c.active {
 		if !allActive && !op.failed && !op.blocksReads {
 			continue
@@ -59,7 +59,7 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 		for _, held := range names {
 			if op.failed && op.tryLaterLocked() {
 				if namespaceCovers(name, held, op.shallow) {
-					active, shown = true, false
+					later = true
 				}
 				continue
 			}
@@ -90,10 +90,13 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 			}
 		}
 	}
-	if active {
-		if !allActive {
-			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceServingBlocked)
-		}
+	if (active || later) && !allActive {
+		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceServingBlocked)
+	}
+	switch {
+	case later:
+		return errFUSETimeout // not busy: the server can be away for long
+	case active:
 		return c.busy(name, shown)
 	}
 	return nil
@@ -158,9 +161,9 @@ type namespaceOperation struct {
 	mutated  bool
 	cut      bool // a truncate changed the file; stays set when the change is settled
 	poison   bool
-	failed   bool // guarded by owner.mu
-	settling bool // guarded by owner.mu; a settle loop works on the names
-	failedAt time.Time
+	failed   bool      // guarded by owner.mu
+	settling bool      // guarded by owner.mu; a settle loop works on the names
+	failedAt time.Time // the first time: the drainer can fail to settle it, and try again
 	// what names the operation in the log.
 	what string
 	// settle, set by the worker, replaces the coordinator's settle for this
@@ -390,7 +393,10 @@ func (op *namespaceOperation) finish(err error) {
 	failed := held && (op.poison || (op.mutated && err != nil))
 	var settle func() error
 	if failed {
-		op.failed, op.failedAt = true, time.Now()
+		op.failed = true
+		if op.failedAt.IsZero() {
+			op.failedAt = time.Now()
+		}
 		if settle = op.settle; settle == nil && c.settle != nil {
 			settle = func() error { return c.settle(names) }
 		}

@@ -187,7 +187,7 @@ func TestContinuationGateSharedDeadlineAndCapacity(t *testing.T) {
 	} else {
 		// The unrelated holder is released separately below.
 	}
-	gate.release("other.mov")
+	gate.release("other.mov", true)
 	if !gate.stop(10 * time.Millisecond) {
 		for i := 0; i < expectedWaiters; i++ {
 			if err := <-results; !errors.Is(err, errFUSETimeout) {
