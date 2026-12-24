@@ -48,8 +48,11 @@ const (
 	inPlaceAtOnce = 8
 )
 
-// helperPatience is how long a request waits for a helper that is not there. It is more
+// helperPatience is how long one step waits for a helper that is not there. It is more
 // than a start takes, and less than the other requests for the file wait (lookPatience).
+// A helper that dies again and again is started after 30 s at last. A WRITE that lost its
+// helper waits for that: one step for its bytes, one to see what the server has
+// (settleFailedMutation), and then the WRITEs behind it get "try later" for settleGrace.
 var helperPatience = 12 * time.Second
 
 // inPlaceTimeout bounds one change, from the first byte to the server's answer. The mount

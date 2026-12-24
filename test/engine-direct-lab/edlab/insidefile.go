@@ -237,8 +237,20 @@ func caseInside(l *lab, r *result) {
 func caseInsideKill(l *lab, r *result) {
 	at := func(root, name string) string { return filepath.Join(root, l.dir, name) }
 	must(os.WriteFile(at(mate, "log.txt"), []byte("first\n"), 0o644), "a file of the server")
+	// The teammate makes the database: the transactions shall change a file of the server.
+	// A new file gets another number after its upload, and SQLite then calls it "readonly".
+	database := func(at string) *sql.DB {
+		db, err := sql.Open("sqlite", at+"?_pragma=busy_timeout(60000)&_pragma=synchronous(FULL)")
+		must(err, "database")
+		db.SetMaxOpenConns(1)
+		return db
+	}
+	db := database(at(mate, "app.db"))
+	_, err := db.Exec(`CREATE TABLE rows (id INTEGER PRIMARY KEY, body BLOB); CREATE INDEX by_body ON rows(body)`)
+	must(errors.Join(err, db.Close()), "database")
 	l.start(serverOpts{})
 	l.visible(l.dir+"/log.txt", 6)
+	l.visible(l.dir+"/app.db", 12288)
 	time.Sleep(2 * time.Second)
 	kills := 0
 	kill := func() {
@@ -255,13 +267,7 @@ func caseInsideKill(l *lab, r *result) {
 	if l.profile != "lan" {
 		transactions = 20
 	}
-	db, err := sql.Open("sqlite", at(vol, "app.db")+"?_pragma=busy_timeout(60000)&_pragma=synchronous(FULL)")
-	must(err, "database")
-	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`CREATE TABLE rows (id INTEGER PRIMARY KEY, body BLOB); CREATE INDEX by_body ON rows(body)`)
-	must(err, "database")
-	must(l.drained(l.drainLimit()), "the database is on the server before the first transaction")
-	time.Sleep(time.Second)
+	db = database(at(vol, "app.db"))
 	done := map[int]bool{}
 	failed, first := 0, ""
 	begin := time.Now()

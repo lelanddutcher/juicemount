@@ -204,6 +204,61 @@ func TestAChangeWhileNoHelperIsThere(t *testing.T) {
 	a.closed()
 }
 
+// The helper dies in the middle of a WRITE and stays away for longer than the WRITE
+// waits. Nobody knows then what the server has. The next helper tells, and the WRITE that
+// is sent again adds the line once.
+func TestAChangeWhoseHelperStaysAway(t *testing.T) {
+	was := helperPatience
+	helperPatience = 300 * time.Millisecond
+	t.Cleanup(func() { helperPatience = was })
+	for _, op := range []string{"write", "fsync", "setattr"} {
+		t.Run(op, func(t *testing.T) {
+			body := patternedPayload(9000, 3)
+			a, c, fh := folderApp(t, body)
+			old := a.helper()
+			old.at(op, 1, func() error {
+				if op == "fsync" { // the bytes arrive, and the answer does not
+					old.mu.Lock()
+					for _, h := range old.files {
+						_ = old.flushLocked(h.ino)
+					}
+					old.mu.Unlock()
+				}
+				again := old.die()
+				old.onCall.Store(nil)
+				time.AfterFunc(2*time.Second, again)
+				return io.EOF
+			})
+			if op == "setattr" {
+				body = body[:5000]
+				if c.cutAt(fh, 5000) {
+					t.Error("a new length without a helper is told as done")
+				}
+				for end := time.Now().Add(15 * time.Second); !c.cutAt(fh, 5000); time.Sleep(50 * time.Millisecond) { // sent again
+					if time.Now().After(end) {
+						t.Fatal("the new length is never taken")
+					}
+				}
+			} else {
+				if st := c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stJukebox {
+					t.Errorf("a line without a helper: %d", st)
+				}
+				if st, _ := c.call("WRITE", writeCallAt(fh, uint64(len(body)), oneLine)); st != stOK {
+					t.Errorf("the line that is sent again: %d", st)
+				}
+				body = append(body, oneLine...)
+			}
+			if got := a.volume("x"); !bytes.Equal(got, body) {
+				t.Errorf("the server has %d bytes, want %d", len(got), len(body))
+			}
+			if n := c.size(fh); n != uint64(len(body)) {
+				t.Errorf("this Mac shows %d bytes of %d", n, len(body))
+			}
+			a.closed()
+		})
+	}
+}
+
 // A teammate puts a new file at the name while the helper is away. The change of the old
 // file does not reach it, however the helper died.
 func TestAChangeAfterTheHelperDiedStaysOutOfATeammatesFile(t *testing.T) {
