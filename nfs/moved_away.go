@@ -46,11 +46,16 @@ type movedAway struct {
 type movedFile struct {
 	was   string // the former name
 	shown shownFile
+	file  uint64 // the number of the file shown, where its date is not exact; 0: not known
 	at    time.Time
 }
 
-// note records that this Mac renames the file that it shows at from.
-func (m *movedAway) note(from, to string, shown shownFile) {
+// noteMovedAway records that this Mac renames the file that it shows at from.
+func (h *JuiceMountHandler) noteMovedAway(from, to string, shown shownFile) {
+	m, moved := &h.moves, movedFile{was: from, shown: shown, at: time.Now()}
+	if !shown.save.waits && !shown.entry.MtimeNsecKnown {
+		moved.file = h.numberOnServer(shown.entry) // the save that comes to the name has a record of its own
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.files == nil {
@@ -66,7 +71,7 @@ func (m *movedAway) note(from, to string, shown shownFile) {
 			return // thousands of renames in a minute are no saves
 		}
 	}
-	m.files[to] = movedFile{was: from, shown: shown, at: time.Now()}
+	m.files[to] = moved
 }
 
 func (m *movedAway) forget(name string) {
@@ -165,7 +170,7 @@ func (h *JuiceMountHandler) isMoved(f movedFile, name string, save localSave, no
 	if over, known := f.shown.shown(h); known {
 		return sameButForCtime(over, there)
 	}
-	return e.Size == there.Size && e.Mtime.Unix() == there.MtimeNs/1e9
+	return e.Size == there.Size && e.Mtime.Unix() == there.MtimeNs/1e9 && (f.file == 0 || f.file == there.Inode)
 }
 
 // sameButForCtime: a rename changes the ctime.

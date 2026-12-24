@@ -1179,8 +1179,11 @@ func TestWhatEndsAWaitingMove(t *testing.T) {
 		{syscall.EIO, 0, moveStuckAfter / 2, false},
 		{syscall.EBUSY, 0, moveStuckAfter, true},
 		{errFolderFirst, 0, moveStuckAfter, true},
-		{errSentBusy, 0, moveStuckAfter, false},     // a program or an upload has the name
-		{errServerSilent, 0, moveStuckAfter, false}, // the server is away
+		{errSentBusy, 0, moveStuckAfter, true}, // a program or an upload has the name
+		{errSentBusy, moveGivesUpAfter, moveGivesUpAfter, false},
+		{errors.Join(errSentBusy, errNoFreeName), moveGivesUpAfter, moveGivesUpAfter, false},
+		{errServerSilent, 0, moveStuckAfter, true}, // the server is away, and the link counts as up
+		{errServerSilent, moveGivesUpAfter, moveGivesUpAfter, false},
 	} {
 		a.spool.forgetMoveFails()
 		for range sentTries {
@@ -1226,6 +1229,55 @@ func TestWhatEndsAWaitingMove(t *testing.T) {
 		defer a.spool.moves.mu.RUnlock()
 		return len(a.spool.moves.fails) == 0
 	})
+}
+
+// The link counts as up, and the server gives no answer, or something at this Mac holds
+// the former name. A program that wants the new name gets an answer in the end. The file
+// keeps its former name on the server, and a save that waits arrives there.
+func TestNameThatWaitsGetsAnAnswerInTheEnd(t *testing.T) {
+	for _, why := range []string{"the server is silent", "the name is in use"} {
+		t.Run(why, func(t *testing.T) {
+			onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+				giveUpAfter(t, 100*time.Millisecond, 400*time.Millisecond)
+				a := start(t)
+				a.onServer("/x", moveOld)
+				a.known("x")
+				a.offline()
+				a.steps(stepMove("x", "y"), stepSave("z", moveSaves[0]))
+				var silent atomic.Bool
+				h := a.srv.Handler()
+				if why == "the server is silent" {
+					silent.Store(true)
+					onSettle(t, func(after bool, call, _ string) error {
+						if !after && call == "look" && silent.Load() {
+							return errServerSilent
+						}
+						return nil
+					})
+				} else if op := h.namespace.begin([]string{"x"}); op == nil {
+					t.Fatal("the name is not free")
+				} else {
+					defer op.finish(nil)
+				}
+				a.online()
+				if err := h.movesFirst("y"); !errors.Is(err, errFUSETimeout) {
+					t.Errorf("the first answer is %v, want try later", err)
+				}
+				untilTrue(t, "an answer that is not try later", func() bool { a.send(); return !errors.Is(h.movesFirst("y"), errFUSETimeout) })
+				if names, read := a.server(); !slices.Contains(names, "x") || !bytes.Equal(read("x"), moveOld) {
+					t.Errorf("the server has %q", names)
+				}
+				if why == "the server is silent" {
+					untilTrue(t, "the record ends", func() bool { a.send(); return a.spool.moves.n.Load() == 0 })
+					silent.Store(false)
+					a.ends(map[string][]byte{"x": moveOld, "z": moveSaves[0]})
+					if a.cl == nil {
+						a.treeIs(map[string][]byte{"x": moveOld, "z": moveSaves[0]})
+					}
+				}
+			})
+		})
+	}
 }
 
 // The program took a teammate's version along to its own name for the old file. A

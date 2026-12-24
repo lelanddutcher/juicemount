@@ -5923,7 +5923,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// A save that goes beside a version that it did not see: that version keeps the name.
 	beside := save.waits && save.base.Kind == metadata.SpoolBaseAtomicConflict && uploaded == nil && migrated > 0
 	skipFUSERename = skipFUSERename || alone != nil || beside
-	if migrated > 0 && uploaded == nil && here && (offline || destEntry != nil) {
+	if migrated > 0 && uploaded == nil && here {
+		// The save made the name. A file that the server has there is a teammate's: it
+		// keeps the name, also when a listing has put its row there meanwhile.
 		skipFUSERename = true
 	}
 	if !skipFUSERename {
@@ -5934,7 +5936,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			uploaded.beforeMove(oldpath)
 		}
 		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
-			jfs.handler.moves.note(oldpath, newpath, shownFile{entry: oldEntry, save: save})
+			jfs.handler.noteMovedAway(oldpath, newpath, shownFile{entry: oldEntry, save: save})
 		}
 		gone, err := askAgain(func() error { return move(oldpath, newpath) })
 		if errors.Is(err, errTheirs) {

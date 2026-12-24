@@ -361,21 +361,49 @@ func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, u
 	return base, st, nil
 }
 
-// shownBase returns base, the server's file now, or the version of row e when that
-// is what this Mac shows. own: the difference is this Mac's own upload or write.
+// shownBase returns base, the server's file now, or what the save may replace when
+// this Mac shows another version: that one, or nothing when its number on the server
+// is not known. own: the difference is this Mac's own upload or write.
 func (d *Drainer) shownBase(name string, e *metadata.Entry, now metadata.FileNow, base metadata.SpoolBase) (_ metadata.SpoolBase, own bool) {
-	file := e.Inode
+	file, other, own := d.showsOther(name, e, now)
+	switch {
+	case !other:
+		return base, own
+	case syntheticInode(file): // a base needs a number
+		return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}, false
+	}
+	return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: file, MtimeNs: e.Mtime.UnixNano(), Len: e.Size}, false
+}
+
+// showsOther reports whether row e shows another version than now, the server's file
+// at name. file is the number that the version of the row has on the server, or a
+// local one while that is not known.
+//
+// The row can be this Mac's own note of its last upload: no word of the server has
+// confirmed it yet. It says as much as any other row. The upload knows the number of
+// the file that it made, and has read the date back from the server. After a restart
+// the number can be unknown. The length and the date then decide, and where the date
+// is not exact, the record of the upload.
+func (d *Drainer) showsOther(name string, e *metadata.Entry, now metadata.FileNow) (file uint64, other, own bool) {
+	file = e.Inode
 	if d.ns != nil {
 		file = d.ns.fileOf(e.Inode)
 	}
 	if d.placedNow(now) || // or this Mac's own write into that file
 		(file == now.Inode && d.spool.Meta().Owner().OwnBytesMarked(name, now.Size, time.Unix(0, now.MtimeNs))) {
-		return base, true
+		return file, false, true
 	}
-	if !e.LocalOnly && !syntheticInode(file) && (file != now.Inode || e.Size != now.Size || !sameDate(e, now.MtimeNs)) {
-		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: file, MtimeNs: e.Mtime.UnixNano(), Len: e.Size}, false
+	if e.Size != now.Size || !sameDate(e, now.MtimeNs) {
+		return file, true, false
 	}
-	return base, false
+	if !syntheticInode(file) {
+		return file, file != now.Inode, false
+	}
+	if e.MtimeNsecKnown {
+		return file, false, false
+	}
+	sent, err := d.spool.Meta().UploadedInode(name, e.Size)
+	return file, err != nil || sent != 0 && sent != now.Inode, false
 }
 
 // sameDate reports whether the mirror's row has the date mtimeNs. A row without
