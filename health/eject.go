@@ -48,6 +48,37 @@ type nfsPresence struct {
 	slept     time.Duration
 	goodbye   time.Time // the last UMNT request
 	ownDetach bool      // JuiceMount retired a dead mount
+	told      bool      // the log says how it went away
+}
+
+// wakeWatch remembers the last wake-up that a look noticed, for the log only. A
+// mount that macOS drops some time after the wake-up looks like an eject here;
+// the log line must tell the two apart afterwards. Guarded by the monitor's mu.
+type wakeWatch struct {
+	known  bool
+	slept  time.Duration // at the last look
+	noted  time.Time
+	length time.Duration
+}
+
+func (w *wakeWatch) look(now time.Time, slept time.Duration) {
+	if w.known && slept-w.slept >= sleptEnough {
+		w.noted, w.length = now, slept-w.slept
+	}
+	w.known, w.slept = true, slept
+}
+
+// traces is what the log says beside the reason. The Mac woke up at most one
+// look (10 s) before since_wake.
+func (w wakeWatch) traces(now time.Time, p nfsPresence) []any {
+	wake, slept, goodbye := "no sleep seen", "0s", "no"
+	if !w.noted.IsZero() {
+		wake, slept = now.Sub(w.noted).Round(time.Second).String(), w.length.Round(time.Second).String()
+	}
+	if !p.goodbye.IsZero() {
+		goodbye = now.Sub(p.goodbye).Round(time.Second).String() + " ago"
+	}
+	return []any{"goodbye", goodbye, "since_wake", wake, "last_sleep", slept, "answered_before", p.answered}
 }
 
 type absenceEvidence struct {
@@ -102,6 +133,7 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 	now, slept := time.Now(), sleptSoFar()
 	absent := !st.Healthy && st.Message == nfsMsgNotMounted
 	m.mu.Lock()
+	m.wake.look(now, slept)
 	e := m.ejection
 	if !absent {
 		if !st.nfsObserverUnavailable { // else: not known whether it is there
@@ -114,7 +146,7 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 		m.mu.Unlock()
 		return false
 	}
-	evidence := m.presence.evidence(slept)
+	evidence, traces, told := m.presence.evidence(slept), m.wake.traces(now, m.presence), m.presence.told
 	m.mu.Unlock()
 	if e == nil {
 		return false
@@ -127,10 +159,15 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 	}
 	ejected, why := evidence.ejected()
 	if !ejected {
-		jmlog.Debug("the volume is gone, but nobody ejected it", "why", why)
+		if !told {
+			jmlog.Info("the volume is gone, but nobody ejected it", append([]any{"why", why}, traces...)...)
+			m.mu.Lock()
+			m.presence.told = true
+			m.mu.Unlock()
+		}
 		return false
 	}
-	jmlog.Info("the volume was ejected; it stays away until Mount Now, the next start of the app or a login", "why", why)
+	jmlog.Info("the volume was ejected; it stays away until Mount Now, the next start of the app or a login", append([]any{"why", why}, traces...)...)
 	e.Eject(why)
 	return true
 }

@@ -184,14 +184,18 @@ func nativeProvision(req provisionRequest) (provisionReceipt, bool, error) {
 		if err != nil {
 			return result, false, err
 		}
-		if before.Mode&unix.S_IFMT != unix.S_IFDIR || before.Uid != 0 {
-			return result, false, errors.New("migration target must be root-owned directory")
+		if before.Mode&unix.S_IFMT != unix.S_IFDIR || before.Uid == req.UID {
+			return result, false, errors.New("migration target must be a directory of the system or of another account")
 		}
 		if uint64(before.Dev) != req.ExpectedLeafDev || before.Ino != req.ExpectedLeafIno {
 			return result, false, errors.New("migration target changed after authorization")
 		}
 	}
 	effect := false
+	owner := uint32(0) // of a new folder
+	if req.Mode == "migrate" {
+		owner = before.Uid
+	}
 	if req.Mode == "create" {
 		if err := unix.Mkdirat(parent, leafName, 0700); err != nil {
 			return result, false, err
@@ -219,13 +223,13 @@ func nativeProvision(req provisionRequest) (provisionReceipt, bool, error) {
 	if err := unix.Fstatfs(leaf, &leafFS); err != nil {
 		return result, effect, err
 	}
-	if st.Dev != namedLeaf.Dev || st.Ino != namedLeaf.Ino || leafFS.Fsid != parentFS.Fsid || st.Uid != 0 || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+	if st.Dev != namedLeaf.Dev || st.Ino != namedLeaf.Ino || leafFS.Fsid != parentFS.Fsid || st.Uid != owner || st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return result, effect, errors.New("provision leaf identity or filesystem changed")
 	}
 	if req.Mode == "migrate" && (st.Dev != before.Dev || st.Ino != before.Ino) {
 		return result, effect, errors.New("migration leaf replaced")
 	}
-	if err := rootDirectoryEmpty(leaf); err != nil {
+	if _, err := freeToHandOver(leaf); err != nil {
 		return result, effect, err
 	}
 	if err := provisionACL(leaf, true); err != nil {
@@ -246,8 +250,12 @@ func nativeProvision(req provisionRequest) (provisionReceipt, bool, error) {
 	if err := unix.Fstat(leaf, &st); err != nil {
 		return result, effect, err
 	}
-	if st.Dev != namedLeaf.Dev || st.Ino != namedLeaf.Ino || st.Uid != 0 {
+	if st.Dev != namedLeaf.Dev || st.Ino != namedLeaf.Ino || st.Uid != owner {
 		return result, effect, errors.New("provision leaf changed before mutation")
+	}
+	marked, err := freeToHandOver(leaf)
+	if err != nil {
+		return result, effect, err
 	}
 	result.BeforeUID = st.Uid
 	result.BeforeGID = st.Gid
@@ -255,6 +263,12 @@ func nativeProvision(req provisionRequest) (provisionReceipt, bool, error) {
 	// Every potentially mutating syscall follows all refusal checks. A failed
 	// fchown may still have had an effect, so mark the operation uncertain.
 	effect = true
+	if marked {
+		// The new owner makes its own. Only this name is removed, never a folder.
+		if err := unix.Unlinkat(leaf, MountMarker, 0); err != nil {
+			return result, effect, err
+		}
+	}
 	if err := unix.Fchown(leaf, int(req.UID), int(req.GID)); err != nil {
 		return result, effect, err
 	}

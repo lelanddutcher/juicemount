@@ -90,6 +90,13 @@
   for a password first) move to `~/JuiceMount files kept from <volume>/` before
   the next mount, and the app says so once. If a file cannot be moved, the app
   does not mount over it and names it.
+- **Two accounts on one Mac.** That folder belongs to the account that mounted
+  first. The app names that account to the other one, and with an administrator's
+  password macOS hands the folder over. It does so only while nothing is mounted
+  there and nothing but the hidden file is in it. `docs/mount-folder.md` has the
+  two commands that remove the folder.
+- When the volume goes away, the log says how long ago the Mac woke up and
+  whether macOS had announced the unmount.
 - **Going back to 0.5.2 or older:** click "Stop everything" first. Without that,
   the older app refuses the folder; `docs/mount-folder.md` has the two commands
   that help: `chmod 700 /Volumes/<name>` and

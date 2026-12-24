@@ -217,6 +217,7 @@ type HealthMonitor struct {
 	// Whether somebody ejected the volume (eject.go). Guarded by mu.
 	ejection NFSEjection
 	presence nfsPresence
+	wake     wakeWatch
 
 	// #106: per-component "local-network-permission suspected" latches, so
 	// the guidance WARN fires once per suspicion streak instead of every
