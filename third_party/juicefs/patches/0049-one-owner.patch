@@ -146,7 +146,7 @@
  				return syscall.EACCES
  			}
  			if trash > 0 {
-@@ -2050,8 +2050,8 @@
+@@ -2052,8 +2052,8 @@
  		if (sattr.Flags&FlagAppend) != 0 || (sattr.Flags&FlagImmutable) != 0 || (dattr.Flags&FlagImmutable) != 0 || (iattr.Flags&FlagAppend) != 0 || (iattr.Flags&FlagImmutable) != 0 {
  			return syscall.EPERM
  		}
@@ -157,7 +157,7 @@
  			return syscall.EACCES
  		}
  
-@@ -2121,7 +2121,7 @@
+@@ -2123,7 +2123,7 @@
  					}
  				}
  			}
@@ -166,7 +166,7 @@
  				return syscall.EACCES
  			}
  		} else {
-@@ -2129,7 +2129,7 @@
+@@ -2131,7 +2131,7 @@
  				return syscall.ENOENT
  			}
  		}
@@ -175,7 +175,7 @@
  			return syscall.EACCES
  		}
  
-@@ -5083,7 +5083,7 @@
+@@ -5093,7 +5093,7 @@
  		attr := &Attr{}
  		m.parseAttr(val, attr)
  

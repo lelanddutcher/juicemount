@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/historypath"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -514,7 +515,8 @@ func (d *Drainer) nsChgrp(rt drainRoute, stage *drainStage, gid uint32) error {
 	return os.Lchown(d.backendPath(stage.path), -1, int(gid))
 }
 
-// attrsOf reads the extended attributes of the file at name with that inode.
+// attrsOf reads the extended attributes of the file at name with that inode. The name
+// that a file had before a program hid it belongs to that file alone.
 func (d *Drainer) attrsOf(rt drainRoute, name string, inode uint64) (map[string][]byte, error) {
 	inRedis := func() (map[string][]byte, error) {
 		var rc *metadata.RedisClient
@@ -526,7 +528,9 @@ func (d *Drainer) attrsOf(rt drainRoute, name string, inode uint64) (map[string]
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), lookNowTimeout)
 		defer cancel()
-		return rc.FileAttrs(ctx, inode)
+		attrs, err := rc.FileAttrs(ctx, inode)
+		delete(attrs, historypath.FormerNameAttr)
+		return attrs, err
 	}
 	if rt.active() {
 		return inRedis()
@@ -550,7 +554,7 @@ func (d *Drainer) attrsOf(rt drainRoute, name string, inode uint64) (map[string]
 	}
 	attrs := make(map[string][]byte)
 	for _, name := range strings.Split(strings.TrimSuffix(string(names[:size]), "\x00"), "\x00") {
-		if name == "" || ownedBySystem(name) {
+		if name == "" || ownedBySystem(name) || name == historypath.FormerNameAttr {
 			continue
 		}
 		n, err := unix.Lgetxattr(file, name, nil)

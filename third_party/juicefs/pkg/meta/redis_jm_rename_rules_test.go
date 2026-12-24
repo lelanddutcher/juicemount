@@ -1,6 +1,6 @@
 /*
- * JuiceMount-owned test (patches 0046, 0048 and 0050 together). Not part of
- * upstream JuiceFS.
+ * JuiceMount-owned test (patches 0046, 0047, 0048 and 0050
+ * together). Not part of upstream JuiceFS.
  *
  * Needs JM_WATCH_BATCH_TEST_REDIS_URL, as redis_watch_batch_test.go.
  */
@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // jmSized makes a file with that many bytes, and returns what a rename over it expects.
@@ -143,6 +145,61 @@ func TestJMRenameThreeRulesRoundTrips(t *testing.T) {
 		}
 		if got := wc.n.Load(); n == 1 && got != 2 {
 			t.Errorf("%d round trips, want 2", got)
+		}
+	}
+}
+
+// A program hides an open file over a name that somebody took (0047 with the others). The
+// name is written down only by the rename that happens. When the server refuses the
+// attribute, the rename runs again without it, and it still compares.
+func TestJMRenameToAHiddenNameWithTheRules(t *testing.T) {
+	first, _ := countedMeta(t)
+	withTrash(t, first)
+	first.rdb.Do(Background(), "ACL", "SETUSER", "jmnoxattr", "reset", "on", ">pw", "~[^x]*", "&*", "+@all")
+	free := uncounted(first)
+	t.Cleanup(func() { free.Do(Background(), "ACL", "DELUSER", "jmnoxattr"); _ = free.Close() })
+	setWatchBatch(t, true)
+	next := Ino(800000)
+	for _, refused := range []bool{false, true} {
+		m := aheadPeer(t)
+		if refused {
+			opt := *free.Options()
+			opt.PoolSize, opt.MaxIdleConns = 8, 8
+			opt.Username, opt.Password = "jmnoxattr", "pw"
+			m.rdb = redis.NewClient(&opt)
+			t.Cleanup(func() { _ = m.rdb.Close() })
+		}
+		for _, met := range []bool{true, false} {
+			next += 10
+			d := aheadDir(t, m, RootInode, fmt.Sprint("d", next), next)
+			aheadFile(t, m, d, "shot.png", next+1)
+			there := jmSized(t, m, d, ".nfs.20051234", next+2, 300)
+			if !met {
+				there.Length++
+			}
+			m.Lock()
+			m.subTrash.name, m.subTrash.inode = "", 0
+			m.Unlock()
+			m.JMRenameGuess(d, "shot.png", next+1, d, ".nfs.20051234", there.Inode, false)
+			m.JMRenameExpect(next+1, there)
+			st := m.doRename(Background(), d, "shot.png", d, ".nfs.20051234", 0, new(Ino), new(Ino), &Attr{}, &Attr{})
+			at, want, name := there.Inode, syscall.EBUSY, ""
+			if met {
+				at, want = next+1, 0
+				if !refused {
+					name = d.String() + "/shot.png"
+				}
+			}
+			if st != want || aheadAt(t, m, d, ".nfs.20051234") != at {
+				t.Errorf("refused %v, met %v: %v, the name has %d", refused, met, st, aheadAt(t, m, d, ".nfs.20051234"))
+			}
+			got, err := free.HGet(Background(), "x"+Ino(next+1).String(), JMFormerNameAttr).Result()
+			if (err != nil && err != redis.Nil) || got != name {
+				t.Errorf("refused %v, met %v: the former name is %q, %v, want %q", refused, met, got, err, name)
+			}
+			if e := (&expectTest{T: t, m: m}); e.kept() != 0 {
+				t.Error("what was said outlived its rename")
+			}
 		}
 	}
 }

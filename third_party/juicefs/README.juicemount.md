@@ -14,7 +14,6 @@ The first upstream source change is `patches/0001-synchronize-upload-failure.pat
 
 `patches/0004-preflight-link-counters.patch` validates each hard-link parent counter under WATCH before queuing namespace effects. Wrong-type, noncanonical, negative and overflowing counters are refused; same-parent increments are checked together, and the inode link count cannot wrap. A concurrent counter mutation aborts EXEC and is checked again. Actual Redis/SDK tests cover retained bytes, collisions, ordinary links and a held-EXEC mutation. This prevents the diagnosed counter failures from partially publishing a link; it does not provide rollback for other Redis runtime errors, resolve ambiguous EXEC replies, or authorize media receipts or local spool retirement.
 
-
 The fourth patch also supplies optional `PublishNewName` and `RecoverNewName`
 Redis methods. Publication guards a captured root-to-parent chain and exact
 private stage identity, rejects an occupied target and configured quotas, and
@@ -365,6 +364,17 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **What the proxy sees.** Plain reads, WATCH, the script `scriptResolve` by its checksum, and the MULTI/EXEC of a rename as before. Nothing in the proxy changed; `internal/respproxy/rename_ahead_test.go` runs every new form through the enforcing proxy.
 - **Gates.** `pkg/meta/redis_jm_ahead_test.go` (`TestJMRename*`, `TestJMAskAhead*`, `TestJMNoDirQuotas`, `TestJMScriptStaysAfterALinkError`), `pkg/vfs/jm_ask_ahead_test.go` (`TestJMAskAhead*`), `pkg/jmengine/server_path_test.go` (`TestJMResolve*`, `TestJMRenameGuess*`), `cmd/jm_engine_door_path_test.go` (`TestJMDoorResolve`), run with `-race`; `test/engine-direct-lab`, case `renamekinds`.
 - **Version.** The build suffix moved to `-jm32`. The app works with an older juicefs: it asks once, gets EINVAL, and renames as before. The Manager still requires only `-jm3` or later, `-jm29` for SFTP and WebDAV destinations with a password.
+
+## Patch 0047
+
+`patches/0047-former-name-of-a-hidden-file.patch` keeps the name of a file that a program hides, for the version history (`docs/HISTORY.md`).
+- **Why.** When a program replaces or deletes a file that is still open, an NFS client (macOS, Linux) renames the old one to `.nfs.<number>` and deletes that some seconds later. The server then sees only the deletion of `.nfs.<number>`, and nobody can say which file it was.
+- **What.** `doRename` calls `jmNoteFormerName` (`pkg/meta/redis_jm_former_name.go`) while it builds its transaction. A rename to a hidden name in the same folder adds one `HSET` of the attribute `user.juicemount.former-name` with `<number of the folder>/<name>` (`internal/historypath`). A rename from a hidden name to a normal one adds one `HDEL`: a stale name could later name the wrong file. All other renames are unchanged.
+- **Why here and not in the NFS server.** The transaction has read the number of the file, its links and its folder already, and has the name in the bytes of the volume. So the attribute costs no round trip and has no time limit to run into, the file never has the hidden name without it, and both engine levels (`fuse`, `direct`) use the same code.
+- **Not written** for a file with several names (the attribute belongs to the file, not to the name), a folder, a name that starts with `.` (hidden files, `._` files, stages of uploads), a rename into another folder, and an exchange.
+- **Refused.** When the server refuses the transaction (`EXECABORT`, `JMDENY`: nothing of it was done), the rename runs again without the attribute. The log counts these at the 1st, 2nd, 4th, 8th time and so on.
+- **Gates.** `pkg/meta/redis_jm_former_name_test.go` (`TestJMFormerName*`), `internal/voltrash` (`TestJuiceFSWritesTheFormerName`), `test/history-lab` (part `names`).
+- **Version.** The patch has no build suffix of its own (`-jm36` is the first with it). The Manager requires no newer one than before.
 
 ## Patch 0048
 

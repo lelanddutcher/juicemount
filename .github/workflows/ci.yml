@@ -124,8 +124,8 @@ jobs:
         # (reserved folder inodes), 0023 (batched rename) and 0025
         # (JMCreateFiles), 0028 (open round trips), 0031 (open-file refresh),
         # 0036 (read compaction gate), 0046 (a rename with a guess, answers asked
-        # ahead, no quota walk), 0048 (what a rename may replace), 0049 (one owner),
-        # 0050 (the trash folder of the hour) and etcd TLS with -race; then upstream's
+        # ahead, no quota walk), 0047 (former names), 0048 (what a rename may replace),
+        # 0049 (one owner), 0050 (the trash folder of the hour) and etcd TLS with -race; then upstream's
         # whole Redis metadata suite, which uses DB 10 (the smart-folder tests below
         # flush it before use).
         env:
@@ -136,7 +136,7 @@ jobs:
           # uses this Redis while the step runs.
           JM_WATCH_BATCH_CHAOS_REDIS_URL: redis://127.0.0.1:6379/4
         run: |
-          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestEtcdTLS' ./pkg/meta
+          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestEtcdTLS' ./pkg/meta
           go test -count=1 -race -run 'TestJMCreateFiles' ./pkg/vfs
           go test -count=1 -run 'TestRedisClient$' ./pkg/meta
       - name: Unit and integration-safe tests

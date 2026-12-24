@@ -534,6 +534,10 @@
   `docs/HISTORY.md` says what is kept and for how long.
 - Emptying the trash and shortening its time first take the versions out of it, when the
   version history is on.
+- The version history keeps the saves of Preview and of other programs that replace a file
+  while they still have it open. macOS hides the old file as `.nfs.<number>` then, and its
+  name was lost. JuiceMount on the Mac now writes the name down in the same step, so a save
+  takes no longer than before.
 - The version history finds the former saves of Blender, TextEdit and other programs that
   move the old file away before they save, and lists them under the file itself. The
   versions of a deleted file leave after 90 days. You can remove the versions of one file.

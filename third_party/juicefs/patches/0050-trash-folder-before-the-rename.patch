@@ -1,6 +1,6 @@
 --- a/pkg/meta/redis.go
 +++ b/pkg/meta/redis.go
-@@ -1842,7 +1842,10 @@
+@@ -1844,7 +1844,10 @@
  	// comes from one round trip (redis_jm_ahead.go). pre is nil without one,
  	// and from the first answer on that is not the guessed inode.
  	guess, guessed := m.jmTakeRenameGuess(parentSrc, nameSrc, parentDst, nameDst)
@@ -12,7 +12,7 @@
  		opened = false
  		dino, dtyp = 0, 0
  		tattr = Attr{}
-@@ -1965,9 +1968,10 @@
+@@ -1967,9 +1970,10 @@
  				keys = append(keys, m.entryKey(dino))
  			}
  			if !exchange {
@@ -26,9 +26,9 @@
  			}
  		}
  		// preDst: the guess named this destination, so its keys are WATCHed
-@@ -2247,7 +2251,15 @@
- 			return nil
- 		})
+@@ -2257,7 +2261,15 @@
+ 			return redis.TxFailedErr // once more, without it
+ 		}
  		return err
 -	}, keys...)
 +	}

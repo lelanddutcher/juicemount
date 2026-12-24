@@ -507,7 +507,7 @@
       "upstream_sha256": "95c7c7ce661adcff3e77bb9ae28a3e421503f13c1a3dd86150babd60e606a04e"
     },
     "pkg/meta/redis.go": {
-      "sha256": "b05bf415bd0f291725d477eb61e14ab6908ffa021f079dc6b8369b03ff953e16",
+      "sha256": "126916efcb4813496367b6cc9ba58021c196e47d6064e40938da511c8d594ac2",
       "upstream_sha256": "2aa585ced13b1385adbe0bbcfb5a11f603d9f7cab3a017d827cf1148d0860456"
     },
     "pkg/meta/redis_bak.go": {
@@ -1168,9 +1168,11 @@
     "pkg/meta/redis_jm_ahead_test.go": "d7f6e4d64cfb4879d91664f74d58069e398f4f8f7e9b27ab9e1b6976a3719b4a",
     "pkg/meta/redis_jm_create_file.go": "bbff4c304e8d142d5666503de476508be6a336a865e46278784e69b776d953fd",
     "pkg/meta/redis_jm_create_file_test.go": "65b4f25235ac3dfb8c45a08fd6870133a8b60964514860a4b2f866e6192c6b40",
+    "pkg/meta/redis_jm_former_name.go": "ae2472ae65edd45a274b6212450a9dab03d7ab9dc4f3dd27d55359ed65c824f5",
+    "pkg/meta/redis_jm_former_name_test.go": "541ab36fe39f2dccf7a50548c933751f13f93679660d90346e935a930ee9c83b",
     "pkg/meta/redis_jm_rename_expect.go": "9d30efac263872656dafa9500b0c58344fe5e94148e41578b57393c4d08af5d6",
     "pkg/meta/redis_jm_rename_expect_test.go": "511fef0443ccfa892a05eee1c3df32a4fce13a4a696fd26da92b1ce173a0cd9f",
-    "pkg/meta/redis_jm_rename_rules_test.go": "cc7e1c6342ba0958286488365cc906137cedcc0633a503eaa898d06adc6faced",
+    "pkg/meta/redis_jm_rename_rules_test.go": "394ade65faf34d5bef39bc4b7f415445d89879110cffb15e854ee3254d8b584a",
     "pkg/meta/redis_rename_batch_test.go": "69a7ab183b3a21c3be963121e3ff1b48b7d1774ff02a7eef364182209651fb90",
     "pkg/meta/redis_replace.go": "e5448c51d27fc74581b6cef09a41e2d189863b0e4deaa0b12a7244f4987ec6f5",
     "pkg/meta/redis_replace_test.go": "ccbc7af2182cc73932ee5b3a07471ab029c511e5373d07433d41f7b4d06672de",
@@ -1275,9 +1277,10 @@
     "patches/0044-control-exchange-answers.patch": "a14cc16fcde1eee1c762064a1fefc3c2e0ad74de7a578814864e3089841ba466",
     "patches/0045-idle-writer-length.patch": "0a599045682c13200b8ed0dc23e59eff3c87b036ccc63f6870d2550decda9462",
     "patches/0046-rename-on-a-far-link.patch": "3b5870eed8d900632d54f321a2d1261ac49b17a91a4a3574b018158dad751934",
-    "patches/0048-compare-in-the-rename.patch": "818bfecdb4dd58e4b3d682991b51f2d125a0cf5c65da02c09fddab99d7a827ce",
-    "patches/0049-one-owner.patch": "1b0ac811da558d24343b33cb1c2146e5f5a6827d4f67b57f53ef8e19ccbbab45",
-    "patches/0050-trash-folder-before-the-rename.patch": "ab3f5b114e526db94d7371ec0f81bec9d79e7017861d2742b8e28ac2577b7b20"
+    "patches/0047-former-name-of-a-hidden-file.patch": "9e285b321af4da547b4f2ada6ca404983c9609de75e0296d5c6c5cecb20a2a77",
+    "patches/0048-compare-in-the-rename.patch": "9e4db00b961f16bb1c79182f8a918ada256541d4b59a359c9bf8e4ae0e27f0f3",
+    "patches/0049-one-owner.patch": "8775cec4ee5219c30a6ecec474f21ce74768f5a4b26a318318279bb23084e692",
+    "patches/0050-trash-folder-before-the-rename.patch": "0997f2754192627812af0ecbd680c0b2580dd5381cb44bf3cbb47b20b1f5bf9b"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",

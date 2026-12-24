@@ -8,7 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/historypath"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -259,5 +262,40 @@ func TestClosedFolderThatIsRenamedOffline(t *testing.T) {
 		a.online()
 		a.closesTo("m")
 		a.treeIs(map[string][]byte{"m/": nil, "m/a": moveSaves[0], "m/b": moveSaves[1], "m/x": moveOld})
+	}
+}
+
+// A file can still carry the name that it had before a program hid it (juicefs patch
+// 0047, internal/historypath). The new file of a save in place gets the other attributes
+// and not this one: the version history would take it for that other file. It is no reason
+// to write into the server's file either.
+func TestNewFileDoesNotGetAFormerName(t *testing.T) {
+	a := startOfflineApp(t)
+	file := filepath.Join(a.nas, "x")
+	a.onServer("/x", moveOld)
+	for name, value := range map[string]string{historypath.FormerNameAttr: "1/other", "user.tag": "red"} {
+		if err := unix.Setxattr(file, name, []byte(value), 0); err != nil {
+			t.Skip("no attributes here: ", err)
+		}
+	}
+	before := inodeAt(t, file)
+	set := setPathAttr
+	t.Cleanup(func() { setPathAttr = set })
+	setPathAttr = func(path, name string, value []byte, flags int) error {
+		if name == historypath.FormerNameAttr {
+			return unix.EPERM
+		}
+		return set(path, name, value, flags)
+	}
+	a.saveOver("x", moveSaves[0])
+	a.ends(map[string][]byte{"x": moveSaves[0]})
+	if inodeAt(t, file) == before {
+		t.Error("the save went into the old file")
+	}
+	if n, err := unix.Getxattr(file, historypath.FormerNameAttr, make([]byte, 20)); err == nil {
+		t.Errorf("the new file has a former name of %d bytes", n)
+	}
+	if n, err := unix.Getxattr(file, "user.tag", make([]byte, 20)); err != nil || n != 3 {
+		t.Errorf("the tag: %d, %v", n, err)
 	}
 }

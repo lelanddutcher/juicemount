@@ -1831,7 +1831,9 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 	var dtyp uint8
 	var tattr Attr
 	var newSpace, newInode int64
-	var expected Ino // JuiceMount (patch 0048)
+	var noNote bool // JuiceMount (patch 0047)
+	// JuiceMount (patch 0048): what the caller said ends with this rename.
+	var expected Ino
 	defer func() { m.jmExpect.forget(expected) }()
 	keys := []string{m.inodeKey(parentSrc), m.entryKey(parentSrc), m.inodeKey(parentDst), m.entryKey(parentDst)}
 	if isTrash(parentSrc) {
@@ -2174,6 +2176,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			*tAttr = tattr
 		}
 
+		noted := false
 		if jmBeforeExec != nil { // JuiceMount (patch 0048): tests
 			jmBeforeExec()
 		}
@@ -2248,8 +2251,15 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			if dupdate {
 				pipe.Set(ctx, m.inodeKey(parentDst), m.marshal(&dattr), 0)
 			}
+			if !exchange && !noNote { // JuiceMount (patch 0047)
+				noted = jmNoteFormerName(ctx, pipe, m.xattrKey(ino), parentSrc, nameSrc, parentDst, nameDst, &iattr)
+			}
 			return nil
 		})
+		if noted && jmNoteRefused(err) {
+			noNote = true
+			return redis.TxFailedErr // once more, without it
+		}
 		return err
 	}
 	err := m.txn(ctx, rename, keys...)

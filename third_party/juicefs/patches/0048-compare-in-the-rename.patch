@@ -21,16 +21,17 @@
  }
  
  var _ Meta = &redisMeta{}
-@@ -1829,6 +1831,8 @@
- 	var dtyp uint8
+@@ -1830,6 +1832,9 @@
  	var tattr Attr
  	var newSpace, newInode int64
-+	var expected Ino // JuiceMount (patch 0048)
+ 	var noNote bool // JuiceMount (patch 0047)
++	// JuiceMount (patch 0048): what the caller said ends with this rename.
++	var expected Ino
 +	defer func() { m.jmExpect.forget(expected) }()
  	keys := []string{m.inodeKey(parentSrc), m.entryKey(parentSrc), m.inodeKey(parentDst), m.entryKey(parentDst)}
  	if isTrash(parentSrc) {
  		// lock the parentDst
-@@ -2051,6 +2055,16 @@
+@@ -2052,6 +2057,16 @@
  			return syscall.EACCES
  		}
  
@@ -47,10 +48,10 @@
  		var supdate, dupdate bool
  		now := time.Now()
  		if dino > 0 {
-@@ -2156,6 +2170,9 @@
- 			*tAttr = tattr
+@@ -2158,6 +2173,9 @@
  		}
  
+ 		noted := false
 +		if jmBeforeExec != nil { // JuiceMount (patch 0048): tests
 +			jmBeforeExec()
 +		}
