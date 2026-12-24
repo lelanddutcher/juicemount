@@ -546,6 +546,13 @@ var lifecycleEvents = []lifecycleEvent{
 		m.helperRefuses = true
 		m.afterTry = func() {
 			if m.tries == 2 {
+				// The cache under a volume that is still on must stay.
+				if scope, _, err := selectedOwnerControlScope(); err != nil {
+					m.t.Fatal(err)
+				} else if l, err := acquireOwnerLifetime(scope); err == nil {
+					l.close()
+					m.t.Fatal("the owner ended before the volume was off")
+				}
 				m.unmount()
 			}
 		}
