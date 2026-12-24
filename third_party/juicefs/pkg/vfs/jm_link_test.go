@@ -99,6 +99,12 @@ func TestJMLinkFlushEndsAndNothingComesLater(t *testing.T) {
 		t.Errorf("the program had an error, and %d bytes came into the file later", n)
 	}
 	f.v.Release(f.ctx, f.ino, f.fh)
+	w := f.v.writer.(*dataWriter) // a release goes on in the background, and until then an open gets the writer that failed
+	for end := time.Now().Add(10 * time.Second); w.find(f.ino) != nil; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the writer that failed stays")
+		}
+	}
 	fe, fh, st := f.v.Open(f.ctx, f.ino, syscall.O_RDWR)
 	if st != 0 {
 		t.Fatal(st)

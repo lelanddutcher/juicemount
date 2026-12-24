@@ -1206,7 +1206,7 @@
     "pkg/vfs/jm_link.go": "89318c061c7779179ccc047a2abda4b0ec6fd630b063acd31873d1afc716afd4",
     "pkg/vfs/jm_link_policy.go": "41e34184cbd81afdd4a7ba185a9b8029ae9d8f2892d451637f4f786845bab639",
     "pkg/vfs/jm_link_policy_test.go": "fba71dd7b84a4f57d3eeb3e1374b6ec3f0652580d6a1216090dbf5b0af4c02ff",
-    "pkg/vfs/jm_link_test.go": "b10f146ad58fa52c78ec562c6ab05897ba99e2892466de65fc58d13cbd1b9e6f",
+    "pkg/vfs/jm_link_test.go": "a8633fb75e9c2f8ffa3259ec543458fd41cb609f7b8e1afd6e424b84062a0f6b",
     "pkg/vfs/jm_pin.go": "2f229860b5593348913bcbb5903d17d759f9826f5da8517ef6c01a66f783c39c",
     "pkg/vfs/jm_pin_test.go": "cf3bf39834e7b130c755cdeb5aa0712f8eebe947a73e3aacf762904f93277f2b",
     "pkg/vfs/jm_read_recover.go": "abdf2ac8cbb6ee55f65edf4ed59afd5041d7ea55a525cca8bbbefc5f27118af5",
