@@ -2977,7 +2977,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		// receipt), never by path, and only when the exact JuiceFS child is
 		// proven dead; then the remount below runs a new birth.
 		wireStaleNFSRecovery(globalMonitor)
-		globalMonitor.EnableNFSRemount(func() error {
+		remount := func() error {
 			if !flights.begin() {
 				return fmt.Errorf("NFS mount is stopping")
 			}
@@ -2991,7 +2991,11 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			}
 			recordAndConfirmNFSMount(remountPoint)
 			return nil
-		})
+		}
+		globalMonitor.EnableNFSRemount(remount)
+		// A mount that macOS itself has given up is replaced also while the
+		// storage engine lives.
+		globalMonitor.SetDeadNFSMount(deadNFSMount{flights: flights, mount: remount})
 		// #93 NFS-layer absent-mount recovery: when the volume is genuinely
 		// GONE from the mount table while juicefs is alive and this listener
 		// is up, the monitor uses the same controller path as boot. Shares

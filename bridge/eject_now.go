@@ -462,6 +462,10 @@ func (nfsStaleRetirer) RetireStaleNFSMount(ctx context.Context, liveness string)
 	if c == nil || rc == nil {
 		return errors.New("no owned NFS controller with a helper receipt")
 	}
+	return retireOwnedNFS(ctx, c, rc, liveness)
+}
+
+func retireOwnedNFS(ctx context.Context, c nfsMountController, rc helperRetiringNFS, liveness string) error {
 	wait := 15 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = time.Until(deadline) - 2*time.Second

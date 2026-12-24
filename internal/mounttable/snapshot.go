@@ -64,37 +64,47 @@ func (b *boundedSnapshotOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// SnapshotFromHelper runs only the exact supplied executable, with no shell,
-// arguments, or in-process kernel mount-table syscall. An incomplete output
+// SnapshotFromHelper runs only the exact supplied executable, with no shell, no
+// arguments, and no in-process kernel mount-table syscall. An incomplete output
 // or a helper that cannot settle is an error, never an empty snapshot.
 func SnapshotFromHelper(ctx context.Context, helperPath string) (Snapshot, error) {
+	out, err := runMountHelper(ctx, helperPath, "native snapshot")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return parseSnapshot(out)
+}
+
+// runMountHelper runs the mount-probe program once, one at a time in this
+// process, and returns its complete output.
+func runMountHelper(ctx context.Context, helperPath, what string, args ...string) ([]byte, error) {
 	if ctx == nil {
-		return Snapshot{}, errors.New("mount snapshot: nil context")
+		return nil, errors.New("mount snapshot: nil context")
 	}
 	if err := ctx.Err(); err != nil {
-		return Snapshot{}, fmt.Errorf("mount snapshot: %w", err)
+		return nil, fmt.Errorf("mount snapshot: %w", err)
 	}
 	if helperPath == "" || !filepath.IsAbs(helperPath) {
-		return Snapshot{}, fmt.Errorf("mount snapshot: helper path must be absolute")
+		return nil, fmt.Errorf("mount snapshot: helper path must be absolute")
 	}
 	select {
 	case snapshotHelperGate <- struct{}{}:
 	case <-ctx.Done():
-		return Snapshot{}, fmt.Errorf("mount snapshot: prior helper still running (%s): %w", blockedObservation(), ctx.Err())
+		return nil, fmt.Errorf("mount snapshot: prior helper still running (%s): %w", blockedObservation(), ctx.Err())
 	}
-	op := beginObservation(ctx, snapshotHelperGate, "native snapshot", helperPath)
+	op := beginObservation(ctx, snapshotHelperGate, what, helperPath)
 	if err := ctx.Err(); err != nil {
 		finishObservation(op, snapshotHelperGate, err, false)
-		return Snapshot{}, fmt.Errorf("mount snapshot: %w", err)
+		return nil, fmt.Errorf("mount snapshot: %w", err)
 	}
 
 	stdout := &boundedSnapshotOutput{limit: maxSnapshotBytes, overflow: make(chan struct{})}
 	stderr := &boundedSnapshotOutput{limit: maxDiagnosticBytes}
-	cmd := exec.Command(helperPath)
+	cmd := exec.Command(helperPath, args...)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
 		finishObservation(op, snapshotHelperGate, err, false)
-		return Snapshot{}, fmt.Errorf("mount snapshot: start helper: %w", err)
+		return nil, fmt.Errorf("mount snapshot: start helper: %w", err)
 	}
 	launchedObservation(op, cmd)
 	done := make(chan error, 1)
@@ -107,21 +117,21 @@ func SnapshotFromHelper(ctx context.Context, helperPath string) (Snapshot, error
 	case <-ctx.Done():
 		timeoutObservation(op, ctx.Err())
 		_ = cmd.Process.Kill()
-		return Snapshot{}, fmt.Errorf("mount snapshot: helper deadline: %w", ctx.Err())
+		return nil, fmt.Errorf("mount snapshot: helper deadline: %w", ctx.Err())
 	case <-stdout.overflow:
 		timeoutObservation(op, fmt.Errorf("output exceeds %d bytes", maxSnapshotBytes))
 		_ = cmd.Process.Kill()
-		return Snapshot{}, fmt.Errorf("mount snapshot: helper output exceeds %d bytes", maxSnapshotBytes)
+		return nil, fmt.Errorf("mount snapshot: helper output exceeds %d bytes", maxSnapshotBytes)
 	case err := <-done:
 		if err != nil {
-			return Snapshot{}, fmt.Errorf("mount snapshot: helper failed: %w: %s", err, strings.TrimSpace(stderr.buf.String()))
+			return nil, fmt.Errorf("mount snapshot: helper failed: %w: %s", err, strings.TrimSpace(stderr.buf.String()))
 		}
 		select {
 		case <-stdout.overflow:
-			return Snapshot{}, fmt.Errorf("mount snapshot: helper output exceeds %d bytes", maxSnapshotBytes)
+			return nil, fmt.Errorf("mount snapshot: helper output exceeds %d bytes", maxSnapshotBytes)
 		default:
 		}
-		return parseSnapshot(stdout.buf.Bytes())
+		return stdout.buf.Bytes(), nil
 	}
 }
 

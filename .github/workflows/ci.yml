@@ -340,6 +340,11 @@ jobs:
         run: |
           export JM_ROOT_PROVISION_HELPER="$PWD/build/JuiceMount.app/Contents/MacOS/juicemount-mount-probe"
           go test -count=1 -v -run '^TestRootProvision$' ./internal/nfscustody
+      - name: A volume that macOS gives up, on the real kernel
+        timeout-minutes: 10
+        run: |
+          export JM_DEAD_MOUNT_PROBE="$PWD/build/JuiceMount.app/Contents/MacOS/juicemount-mount-probe"
+          go test -count=1 -v -timeout 9m -run '^TestMacOSCallsAGivenUpMountDead$' ./cmd/juicemount-mount-probe
       - name: The eject helper's lines are in the system log
         run: |
           export JM_SYSLOG_MARK="probe-$RANDOM-$RANDOM"
