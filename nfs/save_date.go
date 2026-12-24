@@ -145,6 +145,9 @@ func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
 			}
 		}
 	}
+	if err := h.movesFirstUnlessSaved(rel); err != nil {
+		return err
+	}
 	_, err = runNamespaceOperation(h, []string{rel}, func(op *namespaceOperation) (struct{}, error) {
 		op.what = "set the date"
 		if err := jfs.checkHandleName(rel); err != nil {

@@ -4,10 +4,13 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
@@ -166,6 +169,8 @@ type namespaceOperation struct {
 	failedAt time.Time // the first time: the drainer can fail to settle it, and try again
 	// what names the operation in the log.
 	what string
+	// step is what the worker does now, for the log of a call that takes too long.
+	step atomic.Pointer[string]
 	// settle, set by the worker, replaces the coordinator's settle for this
 	// operation.
 	settle      func() error
@@ -379,6 +384,7 @@ func (c *namespaceCoordinator) reclaim(name string) *namespaceOperation {
 }
 
 func (op *namespaceOperation) checkpoint(phase, name string) {
+	op.step.Store(&phase)
 	if op.owner.phase != nil {
 		op.owner.phase(phase, name)
 	}
@@ -470,7 +476,19 @@ func (c *namespaceCoordinator) stop(timeout time.Duration) bool {
 // The result channel transfers ownership of a returned file only if the RPC
 // is still waiting. A late file is closed while the namespace is still owned.
 func runNamespaceOperation[T any](h *JuiceMountHandler, names []string, work func(*namespaceOperation) (T, error), abandon func(T) error) (T, error) {
-	return runNamespaceOperationUntil(h, names, time.Now().Add(mutationOpTimeout()), work, abandon)
+	return runNamespaceOperationUntil(h, names, time.Now().Add(nameChangeTimeout()), work, abandon)
+}
+
+// offlineChangeTimeout: without a link a change of a name is done on this Mac alone, and
+// only its disk can be slow. A client that is told to try later comes back after 4 to 5
+// seconds, so a shorter limit makes a call of one second a call of six.
+const offlineChangeTimeout = 4 * time.Second
+
+func nameChangeTimeout() time.Duration {
+	if pin.IsOffline() {
+		return max(offlineChangeTimeout, mutationOpTimeout())
+	}
+	return mutationOpTimeout()
 }
 
 func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, deadline time.Time, work func(*namespaceOperation) (T, error), abandon func(T) error) (T, error) {
@@ -520,9 +538,23 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 		return result.value, h.heldUploads.refusal(result.err)
 	case <-timer.C:
 		close(abandoned)
+		op.tellLateOffline(names)
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)
 		return zero, errFUSETimeout
 	}
+}
+
+// tellLateOffline writes down a call that is told to try later without a link. Nothing
+// of it needs the server, so something on this Mac was slow; step says what.
+func (op *namespaceOperation) tellLateOffline(names []string) {
+	if !pin.IsOffline() {
+		return
+	}
+	step := "start"
+	if s := op.step.Load(); s != nil {
+		step = *s
+	}
+	jmlog.Warn("offline: a change of a name took too long and is told to try later", "path", strings.Join(names, " to "), "step", step)
 }
 
 func closeNamespaceFile(f billy.File) error {
@@ -539,6 +571,9 @@ func closeNamespaceFile(f billy.File) error {
 }
 
 func (jfs *juiceFS) namespaceMutation(names []string, work func(*namespaceOperation) error) error {
+	if err := jfs.handler.movesFirst(names...); err != nil {
+		return err
+	}
 	_, err := runNamespaceOperation(jfs.handler, names, func(op *namespaceOperation) (struct{}, error) {
 		return struct{}{}, work(op)
 	}, nil)
