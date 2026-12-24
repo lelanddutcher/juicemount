@@ -39,7 +39,8 @@ import (
 // The rules for the callers:
 //
 //   - The last look comes directly before the act (the rename or the truncate).
-//     What is left is the time of one call.
+//     A rename compares once more in the same step (rename_expect.go); for a
+//     truncate the time of one call is left.
 //   - What the row records about the server's file (its base, and the upload's
 //     record) is read the same way. Two looks from two sources can differ for
 //     this Mac's own change.
@@ -164,19 +165,33 @@ func (d *Drainer) fileInRedis(name string, inode uint64) (metadata.FileNow, erro
 
 // replaceAtName renames stage over the file at dest, if that is still the file
 // that the save expects. matches is false when it is another one, and lookErr is
-// set when the look has no answer; nothing is renamed then.
-//
+// set when the look has no answer; nothing is renamed then. juicefs compares once
+// more inside the rename (rename_expect.go), and when it finds another file than
+// the look did, the look is made again.
+func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
+	for looks := 0; looks <= drainLooksLimit; looks++ {
+		matches, lookErr, err = d.replaceOnce(rt, stage, dest)
+		if !matches || !errors.Is(err, errNameTaken) {
+			if errors.Is(err, errExpectNotSaid) {
+				return false, err, nil
+			}
+			return matches, lookErr, err
+		}
+	}
+	return false, errDestinationChanging, nil
+}
+
 // A teammate can swap the folder between the look and the rename. Through the
 // mount the rename then finds no stage in the new folder, and fails. Without a
 // mount the two ends of a rename are resolved one after the other, so the folder
 // is resolved once, for the look and for both ends.
-func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
+func (d *Drainer) replaceOnce(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
 	if !rt.active() {
 		st, err := d.lookNow(rt, dest)
 		if err != nil || !stage.replace.matches(&st) {
 			return false, err, nil
 		}
-		return true, nil, d.nsRename(rt, stage.path, dest, 0)
+		return true, nil, d.ns.renameOver(stage.ino, fileNow(&st), func() error { return d.nsRename(rt, stage.path, dest, 0) })
 	}
 	rel, err := d.engineRel(dest)
 	if err != nil {
@@ -192,10 +207,13 @@ func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (
 	if err != nil {
 		return false, err, nil
 	}
-	if st := engineUnixStat(a); !stage.replace.matches(&st) {
+	st := engineUnixStat(a)
+	if !stage.replace.matches(&st) {
 		return false, nil, nil
 	}
-	return true, nil, rt.we.Rename(ctx, folder, path.Base(stage.path), folder, name, 0)
+	return true, nil, d.ns.renameOver(stage.ino, fileNow(&st), func() error {
+		return rt.we.Rename(ctx, folder, path.Base(stage.path), folder, name, 0)
+	})
 }
 
 // sameFile reports whether two looks found one file that did not change in

@@ -427,6 +427,9 @@ END;
 	if _, err := db.Exec(sentFilesSchema); err != nil {
 		return fmt.Errorf("init spool schema (sent files): %w", err)
 	}
+	if _, err := db.Exec(fileConflictsSchema); err != nil {
+		return fmt.Errorf("init spool schema (file conflicts): %w", err)
+	}
 	if _, err := db.Exec(pendingSymlinkSchema); err != nil {
 		return fmt.Errorf("init pending-symlink schema: %w", err)
 	}

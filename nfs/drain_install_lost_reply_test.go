@@ -192,6 +192,16 @@ func TestDrainStagedClaimDecision(t *testing.T) {
 				lease.foreignBefore = accepted + 1
 			}
 			target, ok := d.openDrainTarget(row, dest, lease, time.Time{})
+			if tc.tainted {
+				if ok {
+					t.Fatalf("tainted: want a conflict copy, got %+v", target)
+				}
+				wentBeside(t, spool, name)
+				if got, _ := os.ReadFile(dest); !bytes.Equal(got, body) {
+					t.Fatalf("the other Mac's edit was overwritten: %q", got)
+				}
+				return
+			}
 			if !ok || target == nil {
 				t.Fatalf("decision disposed of the row: %v", ok)
 			}
@@ -206,18 +216,9 @@ func TestDrainStagedClaimDecision(t *testing.T) {
 				if target.adoptIno != uint64(st.Ino) || target.f != nil || target.stage != nil {
 					t.Fatalf("want adoption of inode %d without writing, got %+v", st.Ino, target)
 				}
-			case tc.tainted:
-				if target.stage == nil || target.conflict == "" {
-					t.Fatalf("tainted: want a conflict copy, got %+v", target)
-				}
 			default:
 				if target.f == nil || target.stage != nil || target.adoptIno != 0 {
 					t.Fatalf("plain claim: want an in-place rewrite, got %+v", target)
-				}
-			}
-			if !tc.wantAdopt && tc.tainted {
-				if got, _ := os.ReadFile(dest); !bytes.Equal(got, body) {
-					t.Fatalf("the other Mac's edit was overwritten: %q", got)
 				}
 			}
 		})
@@ -233,7 +234,7 @@ func TestDrainInstallForeignNameStillConflicts(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	e := writeSpoolEntry(t, spool, name, bytes.Repeat([]byte("mine"), 2<<20/4))
+	writeSpoolEntry(t, spool, name, bytes.Repeat([]byte("mine"), 2<<20/4))
 	orig := drainRenameNoReplace
 	drainRenameNoReplace = func(a, b string) error {
 		if b == dest {
@@ -250,10 +251,7 @@ func TestDrainInstallForeignNameStillConflicts(t *testing.T) {
 	if got, _ := os.ReadFile(dest); string(got) != "someone else's" {
 		t.Fatalf("the foreign file was replaced: %q", got)
 	}
-	row, _ := spool.Meta().Get(e.ID())
-	if !strings.Contains(row.LastError, conflictCopyMarker) {
-		t.Fatalf("no conflict copy for a foreign file: state %s err %q", row.DrainState, row.LastError)
-	}
+	wentBeside(t, spool, name)
 }
 
 // An older row's file at the name is rewritten in place only while no other

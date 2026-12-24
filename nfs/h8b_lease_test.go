@@ -132,9 +132,9 @@ func TestH8BAtomicSaveThroughHandlerChecksRecordedBase(t *testing.T) {
 	if string(b) != "version 1b written by another Mac" {
 		t.Fatalf("H8B: drain replaced a file that changed after the save: %q", b)
 	}
-	r, _ := spool.Meta().Get(row.ID)
-	if r.DrainState != metadata.DrainFailed || !isConflictCopyFailure(r.LastError) {
-		t.Fatalf("H8B: expected a conflict copy, got state=%s last_error=%q", r.DrainState, r.LastError)
+	copied := filepath.Join(filepath.Dir(dest), filepath.Base(wentBeside(t, spool, name).Copy))
+	if b, err := os.ReadFile(copied); err != nil || string(b) != "version 2 saved on this Mac" {
+		t.Fatalf("H8B: the conflict copy has %q, %v", b, err)
 	}
 }
 

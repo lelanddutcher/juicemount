@@ -503,34 +503,3 @@ func TestReplacedFileCanBeAppendedTo(t *testing.T) {
 		t.Errorf("after another client's shorter save: %+v, %v; want 700 bytes", attr, err)
 	}
 }
-
-// Our save became a conflict copy, so the name belongs to the other person's
-// file. Once the failed row is cleared, the name must show that file's size,
-// not the size of our save.
-func TestConflictCopyLeavesNoSizeUnderTheName(t *testing.T) {
-	jfs, spool, drainer, dest, _, saved := atomicSaveFixture(t, 2<<20)
-	drainer.ns = jfs.handler // as SetSpool wires it
-	spool.sweepOnce(0)
-	row, err := spool.Meta().LookupByPath("edit.prproj")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := spool.Meta().MarkDraining(row.ID); err != nil || !ok {
-		t.Fatalf("claim: %v %v", ok, err)
-	}
-	drainer.failPermanent(row, "test: published as conflict copy edit (conflict).prproj")
-	theirs := []byte("the other person's shorter file")
-	if err := os.WriteFile(dest, theirs, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := jfs.handler.store.Insert(metadata.MakeEntry("edit.prproj", false, int64(len(theirs)), time.Now(), 987654)); err != nil {
-		t.Fatal(err)
-	}
-	if cleared, err := discardAll(spool); err != nil || cleared != 1 {
-		t.Fatalf("clear: %d %v", cleared, err)
-	}
-	info, err := jfs.Stat("edit.prproj")
-	if err != nil || info.Size() != int64(len(theirs)) {
-		t.Fatalf("got %+v (err %v), want %d bytes; our save had %d", info, err, len(theirs), len(saved))
-	}
-}

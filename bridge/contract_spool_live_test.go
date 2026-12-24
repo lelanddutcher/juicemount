@@ -61,6 +61,9 @@ func TestContractLiveSpoolStatusConforms(t *testing.T) {
 	if err := meta.PutPendingSymlink("links/reel", "../reel.mov"); err != nil {
 		t.Fatal(err)
 	}
+	if err := meta.NoteFileConflict(metadata.FileConflict{Path: "plan.prproj", Copy: "plan (conflict mac).prproj", Unseen: true}); err != nil {
+		t.Fatal(err)
+	}
 	globalMu.Lock()
 	globalSpool = spool
 	globalMu.Unlock()

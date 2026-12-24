@@ -92,8 +92,9 @@ type redisMeta struct {
 	*baseMeta
 	rdb        redis.UniversalClient
 	prefix     string
-	shaLookup  string // The SHA returned by Redis for the loaded `scriptLookup`
-	shaResolve string // The SHA returned by Redis for the loaded `scriptResolve`
+	shaLookup  string          // The SHA returned by Redis for the loaded `scriptLookup`
+	shaResolve string          // The SHA returned by Redis for the loaded `scriptResolve`
+	jmExpect   jmRenameExpects // JuiceMount (patch 0048)
 }
 
 var _ Meta = &redisMeta{}
@@ -1809,6 +1810,8 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 	var dtyp uint8
 	var tattr Attr
 	var newSpace, newInode int64
+	var expected Ino // JuiceMount (patch 0048)
+	defer func() { m.jmExpect.forget(expected) }()
 	keys := []string{m.inodeKey(parentSrc), m.entryKey(parentSrc), m.inodeKey(parentDst), m.entryKey(parentDst)}
 	if isTrash(parentSrc) {
 		// lock the parentDst
@@ -2001,6 +2004,16 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			return syscall.EACCES
 		}
 
+		if flags&(RenameNoReplace|RenameExchange) == 0 { // JuiceMount (patch 0048)
+			var there interface{}
+			if dino > 0 {
+				there = rs[3]
+			}
+			expected = ino
+			if !m.jmMayReplace(ino, nameSrc, dino, there) {
+				return syscall.EBUSY
+			}
+		}
 		var supdate, dupdate bool
 		now := time.Now()
 		if dino > 0 {
@@ -2101,6 +2114,9 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			*tAttr = tattr
 		}
 
+		if jmBeforeExec != nil { // JuiceMount (patch 0048): tests
+			jmBeforeExec()
+		}
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			if exchange { // dbuf, tattr are valid
 				pipe.Set(ctx, m.inodeKey(dino), m.marshal(&tattr), 0)

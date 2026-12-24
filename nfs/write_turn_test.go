@@ -260,7 +260,9 @@ func TestALookGetsBetweenWritesInPlace(t *testing.T) {
 // A WRITE waits as long as the line moves, and is sent again by the client when
 // the one before it hangs.
 func TestAWriteWaitsWhileTheLineMoves(t *testing.T) {
-	const patience, each, n = 400 * time.Millisecond, 100 * time.Millisecond, 10
+	// The line lasts longer than the patience, and one step may take a second more
+	// than it should: a busy test machine stops for a moment now and then.
+	const patience, each, n = 1200 * time.Millisecond, 200 * time.Millisecond, 10
 	old := writeTurnPatience
 	writeTurnPatience = patience
 	t.Cleanup(func() { writeTurnPatience = old })

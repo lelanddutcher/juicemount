@@ -34,6 +34,10 @@ import (
 // to the whole new one. If the server's file is not the one that was emptied, it
 // stays, and the save becomes a conflict copy.
 //
+// A teammate's version that nobody at this Mac has read stays too, whatever this Mac
+// lists (file_conflicts.go). The save goes beside it. Only a change of a part of that
+// file is refused: its bytes would have to go into the teammate's.
+//
 // The program did not make a new file, so the new one keeps what the old one had
 // (SpoolBase.Keep): its mode, its group and its extended attributes. On this Mac it
 // also keeps its handle (metadata/file_identity.go).
@@ -154,15 +158,20 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 		// while this operation owns it. The new save replaces the same file.
 		before := h.localSave(filename)
 		base, epoch, inode = before.base, before.epoch, save.Inode()
-		if base.Kind != metadata.SpoolBaseReplace {
+		if !savedWhole(base) {
 			return nil, nil
+		}
+		if base.Kind == metadata.SpoolBaseAtomicConflict {
+			base.Keep = true // the server's file is not touched, and half a save is not the end
 		}
 		// That upload can have taken the name without an answer. The record of what it
 		// sent lets the upload of the new save replace that file too (sent_files.go).
 		spool.sent.mu.Lock() // until the new row is there
 		defer spool.sent.mu.Unlock()
-		if err := spool.noteSent(filename, before, false); err != nil {
-			return nil, err // nothing has changed yet
+		if before.base.Kind == metadata.SpoolBaseReplace { // else nothing of it was sent under this name
+			if err := spool.noteSent(filename, before, false); err != nil {
+				return nil, err // nothing has changed yet
+			}
 		}
 		if _, err := spool.cancelForDelete(filename); err != nil {
 			op.mutated = true
@@ -217,6 +226,9 @@ func (h *JuiceMountHandler) baseOver(name string, e *metadata.Entry) (base metad
 	leases := d.ProjectLeases()
 	epoch = leases.EpochFor(name)
 	leases.Touch(name)
+	if d.spool.conflicts.unseen(name, h) != nil {
+		return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict, Keep: true}, epoch, true, nil
+	}
 	offline := pin.IsOffline()
 	if !offline {
 		base, st, err := d.baseOfRow(name, e)
@@ -265,7 +277,13 @@ func (s *SpoolStore) leavesUpload(save *SpoolEntry) bool {
 		return false
 	}
 	base, _, err := s.meta.DrainBase(id)
-	return err == nil && base.Kind == metadata.SpoolBaseReplace
+	return err == nil && savedWhole(base)
+}
+
+// savedWhole: the upload of a save with this base never writes into the server's file
+// at its name.
+func savedWhole(base metadata.SpoolBase) bool {
+	return base.Kind == metadata.SpoolBaseReplace || base.Kind == metadata.SpoolBaseAtomicConflict
 }
 
 // hasRoomFor reports whether n more bytes fit in the space for local copies.
@@ -354,7 +372,7 @@ func (e *SpoolEntry) replacesServerFile() (bool, error) {
 // giveUp ends a save over a file of the server that had no room. The file on the
 // server was never touched, and this Mac shows it again.
 func (s *SpoolStore) giveUp(e *SpoolEntry) bool {
-	h, name := s.conflictHandler, e.NFSPath()
+	h, name := s.handler.Load(), e.NFSPath()
 	if h == nil {
 		return false
 	}

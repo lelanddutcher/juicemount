@@ -73,6 +73,7 @@ PATCH_FILES = {
     "patches/0043-sync-login-from-environment.patch": ["cmd/sync.go", "pkg/object/webdav.go", "pkg/sync/sync.go"],
     "patches/0044-control-exchange-answers.patch": ["pkg/vfs/handle.go", "pkg/vfs/vfs.go", "pkg/vfs/vfs_test.go"],
     "patches/0045-idle-writer-length.patch": ["pkg/vfs/writer.go"],
+    "patches/0048-compare-in-the-rename.patch": ["pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

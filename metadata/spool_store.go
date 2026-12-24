@@ -605,6 +605,13 @@ func (s *SpoolStore) MigrateActivePaths(oldPath, newPath string) ([]SpoolPathMig
 // Every migrated row also leaves any project wait: its project may have
 // changed with its path.
 func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64)) ([]SpoolPathMigration, error) {
+	return s.migrateActive(oldPath, newPath, 0, resolve, nil)
+}
+
+// migrateActive is MigrateActivePathsWithBase. With only (not 0) it moves that row
+// and no other one. also runs in the same transaction, for each moved row.
+func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64),
+	also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
 	if oldPath == "" || oldPath == newPath {
 		return nil, nil
 	}
@@ -639,12 +646,12 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
 		 FROM spool_entries
 			 WHERE drain_state IN ('writing','ready','draining') AND retired_by=0
-		   AND (nfs_path = ? OR substr(nfs_path, 1, ?) = ?)`,
+		   AND (nfs_path = ? OR substr(nfs_path, 1, ?) = ?) AND (? = 0 OR id = ?)`,
 		// substr counts CHARACTERS, len() counts BYTES (adversarial-review
 		// BUG B): a multi-byte dir name ("vidéos/") made the byte length
 		// overshoot the rune count, so the prefix never matched and a
 		// unicode directory rename silently migrated zero children.
-		oldPath, utf8.RuneCountInString(prefix), prefix,
+		oldPath, utf8.RuneCountInString(prefix), prefix, only, only,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("spool migrate-paths select %q: %w", oldPath, err)
@@ -824,6 +831,13 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 	// folder, or it would create that folder with a new inode.
 	if _, err := movePendingDirsTx(tx, oldPath, newPath); err != nil {
 		return nil, err
+	}
+	if also != nil {
+		for _, m := range out {
+			if err := also(tx, m); err != nil {
+				return nil, fmt.Errorf("spool migrate-paths: %w", err)
+			}
+		}
 	}
 	// Moved rows may have left (or entered) a pending folder: drop their
 	// waiting marks; the next listing sets them again where they still hold.
@@ -1723,7 +1737,9 @@ const (
 	SpoolBaseReplace
 	// SpoolBaseAtomicConflict marks a temp-file rename whose destination
 	// identity could not be proved. It must stage and keep any old destination;
-	// a collision publishes a conflict copy. This intent survives restart.
+	// a collision publishes a conflict copy. This intent survives restart. With Keep
+	// it is a save that empties a teammate's version, which nobody at this Mac has
+	// read, and writes the file again: it goes beside that version.
 	SpoolBaseAtomicConflict
 )
 
@@ -1754,6 +1770,7 @@ func (k SpoolBaseKind) String() string {
 //
 //	unknown  base_ino = 0
 //	absent   base_ino = -1
+//	conflict base_ino = -1, base_ctime_ns = -4 (-6 with Keep)
 //	weak     base_ino = -2, base_mtime_ns, base_len
 //	present  base_ino > 0, base_ctime_ns >= 0, all four fields
 //	claimed  base_ino > 0, base_ctime_ns = -1; base_mtime_ns = 1 when the
@@ -1792,7 +1809,7 @@ type SpoolBase struct {
 	// carried, when the application saved into the row in between and no answer
 	// said which of them made the file (NoteResend). Use CarriedOnly and Carried.
 	Earlier string
-	// Keep (replace only): the save emptied the file and wrote it again. It is the
+	// Keep (replace, and atomic-conflict): the save emptied the file and wrote it again. It is the
 	// same file for the person, so the new one takes over what the old one has: mode,
 	// group and extended attributes. A save by rename made a file of its own.
 	Keep bool
@@ -1840,6 +1857,7 @@ const (
 	spoolBaseCtimeMoved          = -2
 	spoolBaseCtimeRepl           = -3
 	spoolBaseCtimeKeep           = -5
+	spoolBaseCtimeConflictKeep   = -6
 )
 
 func (b SpoolBase) columns() (ino, mtimeNs, ctimeNs, length int64) {
@@ -1847,6 +1865,9 @@ func (b SpoolBase) columns() (ino, mtimeNs, ctimeNs, length int64) {
 	case SpoolBaseAbsent:
 		return spoolBaseInoAbsent, 0, 0, 0
 	case SpoolBaseAtomicConflict:
+		if b.Keep {
+			return spoolBaseInoAbsent, 0, spoolBaseCtimeConflictKeep, 0
+		}
 		return spoolBaseInoAbsent, 0, spoolBaseCtimeAtomicConflict, 0
 	case SpoolBaseWeak:
 		return spoolBaseInoWeak, b.MtimeNs, 0, b.Len
@@ -1887,6 +1908,8 @@ func spoolBaseFromColumns(ino, mtimeNs, ctimeNs, length int64) SpoolBase {
 	switch {
 	case ino == spoolBaseInoAbsent && ctimeNs == spoolBaseCtimeAtomicConflict:
 		return SpoolBase{Kind: SpoolBaseAtomicConflict}
+	case ino == spoolBaseInoAbsent && ctimeNs == spoolBaseCtimeConflictKeep:
+		return SpoolBase{Kind: SpoolBaseAtomicConflict, Keep: true}
 	case ino == spoolBaseInoAbsent:
 		return SpoolBase{Kind: SpoolBaseAbsent}
 	case ino == spoolBaseInoWeak:

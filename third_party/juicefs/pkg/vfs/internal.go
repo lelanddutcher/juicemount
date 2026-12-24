@@ -321,7 +321,7 @@ type jmFolderInodes interface {
 func IsAllowedJMControlCmd(cmd uint32) bool {
 	switch cmd {
 	case meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles,
-		meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode:
+		meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode, meta.JMRenameExpect:
 		return true
 	}
 	return false
@@ -398,6 +398,8 @@ func ValidateJMControlPayload(cmd uint32, payload []byte) syscall.Errno {
 		if IsBadJMMetaInode(ino) {
 			return syscall.EINVAL
 		}
+	case meta.JMRenameExpect:
+		return validateJMRenameExpect(payload)
 	}
 	return 0
 }
@@ -447,7 +449,7 @@ func validateJMCreateFilesPayload(payload []byte) syscall.Errno {
 	return 0
 }
 
-// HandleJMControl runs an allowlisted control message (1101..1107) and
+// HandleJMControl runs an allowlisted control message (1101..1109) and
 // returns its raw reply bytes, propagating ctx cancellation to meta.Context.
 func (v *VFS) HandleJMControl(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
 	if ctx != nil && ctx.Err() != nil {
@@ -723,6 +725,9 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 	case meta.JMRefreshInode:
 		// JuiceMount patch 0031 (jm_refresh.go).
 		v.jmRefreshMsg(ctx, r, out)
+	case meta.JMRenameExpect:
+		// JuiceMount patch 0048 (jm_rename_expect.go).
+		v.jmRenameExpectMsg(r, out)
 	case meta.JMReleaseInodes:
 		// JuiceMount patch 0022. Reply: errno (1 byte), released count (4).
 		first := Ino(r.Get64())

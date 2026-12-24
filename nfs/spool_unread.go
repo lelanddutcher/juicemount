@@ -244,10 +244,7 @@ func (s *SpoolStore) settleUnread(id int64) error {
 		return hold(savedButDifferent, fmt.Errorf("size %d, want %d: %w", size, r.Size, err))
 	}
 	if isConflictCopyFailure(r.LastError) {
-		if !s.qualifyConflictRead(r, 0) {
-			return hold(savedButUnproved, errors.New("the failed upload's local copy is not verified"))
-		}
-		s.unread.Delete(id)
+		s.unread.Delete(id) // it is on the server
 		return nil
 	}
 	if !queued && !r.PauseSince.IsZero() && drainPauseNow().Sub(r.PauseSince) >= drainPauseCap {
@@ -298,6 +295,16 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 	mirror := owner.LookupByPath(r.NFSPath)
 	if mirror == nil && strings.HasPrefix(r.NFSPath, "/") {
 		mirror = owner.LookupByPath(strings.TrimPrefix(r.NFSPath, "/"))
+	}
+	if mirror == nil {
+		// The app stopped between the two steps of a move to a conflict copy.
+		if c, err := s.meta.FileConflictOfRow(r.ID); err == nil && c != nil && c.Copy == r.NFSPath {
+			mirror = metadata.MakeEntry(r.NFSPath, false, r.Size, r.CreatedAt, metadata.NewSyntheticInode())
+			mirror.LocalOnly = true
+			if err := owner.Insert(mirror); err != nil {
+				return nil, savedButNameless, err
+			}
+		}
 	}
 	if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
 		return nil, savedButNameless, errors.New("no mirror entry")

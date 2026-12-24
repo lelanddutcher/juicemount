@@ -248,6 +248,7 @@ type JuiceMountHandler struct {
 	// reads until the drainer copies them to FUSE (documented
 	// limitation in docs/ROADMAP/option-2-spool.md).
 	spool            atomic.Pointer[SpoolStore]
+	moves            movedAway // moved_away.go
 	drainer          atomic.Pointer[Drainer]
 	spoolLifecycleMu sync.Mutex
 	spoolSweeperStop func()        // guarded by spoolLifecycleMu
@@ -1590,7 +1591,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		drainer.onPendingDirNameTaken = h.resolvePendingDirNameTaken
 	}
 	if spool != nil {
-		spool.bindConflictHandler(h)
+		spool.handler.Store(h)
 		// QA-37: wire the sibling metadata.SpoolStore (same DB, spool.Meta())
 		// into the entries Store so BatchDrainComplete can mark spool_entries
 		// done under SpoolStore.writeMu — serializing the batched mark-done
@@ -2585,9 +2586,6 @@ func (h *JuiceMountHandler) Mount(ctx context.Context, conn net.Conn, req nfslib
 
 // Change returns the change interface (for write ops).
 func (h *JuiceMountHandler) Change(fs billy.Filesystem) billy.Change {
-	if _, ok := fs.(*conflictHandleFS); ok {
-		return conflictHandleChange{}
-	}
 	// macOS can issue a final metadata operation after unlinking an AppleDouble
 	// sidecar or removing a directory whose NFS handle it still holds.
 	// FromHandle represents that still-valid open-but-unlinked handle with a
@@ -2665,14 +2663,6 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 	if fullPath == "" || fullPath == "." {
 		return h.export.handle(1)
 	}
-	if spool := h.spool.Load(); spool != nil {
-		if view := spool.conflictRead(fullPath); view != nil {
-			if view.inode == 0 {
-				return nil
-			}
-			return h.export.handle(view.inode)
-		}
-	}
 
 	if inode := h.handleInode(fullPath); inode != 0 {
 		// Record the synthetic→path mapping for handles handed out via THIS
@@ -2733,14 +2723,6 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 	hash := fnv.New64a()
 	hash.Write([]byte(fullPath))
 	inode := hash.Sum64() | (1 << 63) // high bit set = synthetic
-	if spool := h.spool.Load(); spool != nil {
-		if view, revoked := spool.conflictHandle(inode); view != nil || revoked {
-			inode = spool.allocateConflictSafeInode(h)
-			if inode == 0 {
-				return nil
-			}
-		}
-	}
 	if _, known := h.store.FileOnVolume(inode); known {
 		inode = h.nextSyntheticInode() // the number of a former file at this name
 	}
@@ -2788,13 +2770,6 @@ func (h *JuiceMountHandler) fromHandle(handle []byte, kind metadata.WaitKind) (b
 	// Root directory
 	if inode == 1 {
 		return &juiceFS{handler: h}, []string{}, nil
-	}
-	if spool := h.spool.Load(); spool != nil {
-		if view, revoked := spool.conflictHandle(inode); view != nil {
-			return &conflictHandleFS{juiceFS: &juiceFS{handler: h}, view: view}, splitPath(view.name), nil
-		} else if revoked {
-			return nil, nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
-		}
 	}
 
 	// A synthetic handle can outlive two pathname generations: reconcile first
@@ -3448,14 +3423,6 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 		return jfs.rootFileInfo(), nil
 	}
 	filename = strings.TrimPrefix(filename, "/")
-	if spool := jfs.handler.spool.Load(); spool != nil {
-		if view := spool.conflictRead(filename); view != nil {
-			if err := view.check(); err != nil {
-				return nil, err
-			}
-			return view.info(), nil
-		}
-	}
 
 	// Slice D: spool shadow. If a writer just landed bytes for this
 	// path AND the drainer hasn't copied them to FUSE yet, the entry
@@ -3747,14 +3714,6 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 		return jfs.rootFileInfo(), nil
 	}
 	filename = strings.TrimPrefix(filename, "/")
-	if spool := jfs.handler.spool.Load(); spool != nil {
-		if view := spool.conflictRead(filename); view != nil {
-			if err := view.check(); err != nil {
-				return nil, err
-			}
-			return view.info(), nil
-		}
-	}
 
 	// Slice D: spool shadow. Same QA-35-disciplined pre-check Stat does
 	// — empty-spool lookup is ~8 ns and gates the lookup before the
@@ -3873,10 +3832,6 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	var conflictChildren []*conflictReadView
-	if spool := jfs.handler.spool.Load(); spool != nil {
-		conflictChildren = spool.conflictChildren(dirname)
-	}
 
 	// Rows of a folder recorded as possibly partial (dirlisting.go) are not
 	// the whole folder: re-list it first.
@@ -3884,18 +3839,15 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 		children = jfs.relistIncompleteDir(dirname, children)
 	}
 
-	if len(children) > 0 || len(conflictChildren) > 0 {
+	if len(children) > 0 {
 		// Reuse the one ordering pass for both returned infos and preview
 		// selection. The RAM mirror's map iteration is otherwise unstable.
 		sort.Slice(children, func(i, j int) bool {
 			return children[i].Name < children[j].Name
 		})
-		infos := make([]os.FileInfo, 0, len(children)+len(conflictChildren))
+		infos := make([]os.FileInfo, 0, len(children))
 		for _, e := range children {
 			base := e.Name
-			if spool := jfs.handler.spool.Load(); spool != nil && spool.conflictRead(e.Path) != nil {
-				continue // the accepted local size/inode replaces the backend row
-			}
 			// Do NOT hide `._*` AppleDouble sidecars: they are created,
 			// stored, and stat/open/read-accessible (QA-13 removed them from
 			// the Stat/Open filter at handler.go ~1167 so they round-trip).
@@ -3933,15 +3885,6 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 			}
 			infos = append(infos, jfs.entryToFileInfo(e))
 		}
-		for _, view := range conflictChildren {
-			if err := view.check(); err != nil {
-				return nil, err
-			}
-			infos = append(infos, view.info())
-		}
-		// The NFS directory cookie is positional; keep the merged listing
-		// deterministic after replacing a backend entry with a local view.
-		sort.Slice(infos, func(i, j int) bool { return infos[i].Name() < infos[j].Name() })
 		// Proactively prefetch subdirectories' children in background so
 		// Finder's subsequent navigation is instant. Two guards make this
 		// safe under a bulk recursive walk (crash 2026-06-14, threads→5200+
@@ -4605,14 +4548,6 @@ func (jfs *juiceFS) StatCacheOnly(filename string) (os.FileInfo, bool) {
 		return info, err == nil
 	}
 	filename = strings.TrimPrefix(filename, "/")
-	if spool := jfs.handler.spool.Load(); spool != nil {
-		if view := spool.conflictRead(filename); view != nil {
-			if view.check() == nil {
-				return view.info(), true
-			}
-			return nil, false
-		}
-	}
 	if e := jfs.handler.store.LookupByPath(filename); e != nil {
 		return jfs.entryToFileInfo(e), true
 	}
@@ -4807,12 +4742,6 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	// Detect write intent
 	isWrite := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
 	if spool := jfs.handler.spool.Load(); spool != nil {
-		if view := spool.conflictRead(filename); view != nil {
-			if isWrite {
-				return nil, syscall.EROFS
-			}
-			return view.open()
-		}
 		if spool.ReadFault(filename) {
 			return nil, syscall.EIO // never serve an older backend image
 		}
@@ -4828,6 +4757,10 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 				}
 			}
 		}
+	}
+	if isWrite && jfs.handler.unreadAtServer(filename) {
+		jmlog.Warn("a write into a teammate's version that nobody on this Mac has read; refused", "path", filename)
+		return nil, syscall.EROFS
 	}
 
 	// Slice D: spool shadow for the READ path. If the requested file
@@ -5674,6 +5607,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		return syscall.EIO // unresolved saved bytes require explicit recovery
 	}
 	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
+	destSave := jfs.handler.localSave(newpath) // it ends below
 	if offline && oldpath != newpath {
 		if err := jfs.handler.renameOffline(oldpath, newpath, save); err != nil {
 			return err
@@ -5887,6 +5821,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// very head-of-line delay this fast path removes.
 	skipFUSERename := false
 	move := jfs.handler.fsRename
+	if oldEntry != nil && oldEntry.Mode.IsRegular() && (destEntry == nil || destEntry.Mode.IsRegular()) && oldpath != newpath {
+		move = func(from, to string) error {
+			return jfs.handler.renameKnown(from, to, shownFile{entry: destEntry, save: destSave})
+		}
+	}
 	if migrated > 0 && oldEntry != nil && !oldEntry.IsDir && oldEntry.LocalOnly && destEntry == nil {
 		// The file that the save replaces gets the new name too, as a file does
 		// that is not being saved. Else it stays for everyone but this Mac.
@@ -5923,7 +5862,19 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if uploaded != nil && migrated > 0 {
 			uploaded.beforeMove(oldpath)
 		}
+		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
+			jfs.handler.moves.note(oldpath, newpath, shownFile{entry: oldEntry, save: save})
+		}
 		err := move(oldpath, newpath)
+		if errors.Is(err, errTheirs) {
+			if migrated == 0 {
+				return jfs.handler.renameBeside(oldEntry, oldpath, newpath, op)
+			}
+			if err = jfs.handler.leaveUploaded(oldpath, newpath, save); err != nil {
+				return err
+			}
+			uploaded, skipFUSERename = nil, true
+		}
 		if migrated > 0 && uploaded == nil && save.doneAlone(err) {
 			here, skipFUSERename, err = true, true, os.ErrNotExist // as when the volume says that it has no such file
 		}
@@ -5965,6 +5916,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
 		jfs.handler.noteEnded(destEntry)
 	}
+	jfs.handler.conflictRenamed(oldpath, newpath, !skipFUSERename)
 	// Pending folder rows moved with the spool rows (MigrateForRename, one
 	// SQLite transaction).
 	op.checkpoint("publish", oldpath)
@@ -6161,6 +6113,12 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	}
 	save, offline := jfs.handler.localSave(filename), pin.IsOffline()
 	skipBackendRemove := save.onlyHere(offline)
+	_, moved := jfs.handler.movedForASave(filename)
+	if beneath := jfs.handler.unseenBeneath(filename, save); beneath && !offline && !moved {
+		// The user sees and deletes the own version only.
+		skipBackendRemove = true
+		defer jfs.handler.showAgain(filename)
+	}
 	if offline {
 		var err error
 		if skipBackendRemove, err = jfs.handler.removeOffline(filename, save); err != nil {
@@ -6216,7 +6174,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	op.checkpoint("remove", filename)
 	var removeErr error
 	if !skipBackendRemove {
-		if removeErr = jfs.handler.fsRemove(filename); save.doneAlone(removeErr) {
+		if removeErr = jfs.handler.removeKnown(filename, save); save.doneAlone(removeErr) {
 			skipBackendRemove, removeErr = true, nil
 		}
 	}
@@ -6269,6 +6227,9 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// Rename already carries/clears the mark (see Rename); Remove never did.
 	jfs.handler.clearWriteSize(filename)
 	jfs.handler.inPlaceHoles.forget(filename)
+	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove {
+		spool.conflicts.over(filename, true)
+	}
 
 	// Publish delete event
 	if e != nil {
@@ -7602,6 +7563,7 @@ func (f *cachedFile) readAtTraced(p []byte, off int64, trace *cachedReadTrace) (
 	if r != nil {
 		r.finishBytes(p, &n, &readErr)
 	}
+	f.noteRead(off, n)
 	if trace != nil {
 		trace.finish(start, n, readErr)
 		if trace.logEligible && trace.TotalNS > int64(200*time.Millisecond) {

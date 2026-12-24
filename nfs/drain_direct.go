@@ -431,18 +431,8 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 				break
 			}
 		}
-		cfile := file
-		cfile.preIno = 0
-		published, cerr := d.directConflictCopy(rt, cfile, dest, sum[:])
-		if cerr == nil && op != nil {
-			op.mutated = true
-		}
 		finish()
-		if cerr != nil {
-			d.failTransient(row, fmt.Errorf("install conflict copy: %w", cerr))
-			return true
-		}
-		d.failPermanent(row, fmt.Sprintf("name created elsewhere while this new file drained; %s %q", conflictCopyMarker, filepath.Base(published)))
+		d.saveBeside(rt, row, nil, dest, "the name was created elsewhere while this new file drained")
 		return true
 	case !res.refused:
 		// The transaction may have committed, or may still. With a recorded
@@ -760,33 +750,6 @@ func (d *Drainer) directAdoptTarget(rt drainRoute, row *metadata.SpoolRow, dest 
 	}
 	ino, same := d.directAdoptIdenticalRoute(rt, dest, row.Size, row.SHA256)
 	return same && ino == uint64(st.Ino)
-}
-
-// directConflictCopy publishes the bytes beside dest under a conflict name.
-// Only this Mac uses that name, so a file there with exactly these bytes is
-// the copy, whatever became of the answer.
-func (d *Drainer) directConflictCopy(rt drainRoute, file jfsNewFile, dest string, sum []byte) (string, error) {
-	host, now := drainConflictHost(), drainConflictNow()
-	var last error
-	for n := 1; n <= 9; n++ {
-		target := conflictCopyPath(dest, host, now, n)
-		file.name = filepath.Base(target)
-		res := d.direct.publish(file)
-		if res.err == nil {
-			return target, nil
-		}
-		exists := res.refused && errors.Is(res.err, syscall.EEXIST)
-		if (exists || !res.refused) && len(file.data) > 0 {
-			if _, same := d.directAdoptIdenticalRoute(rt, target, int64(len(file.data)), sum); same {
-				return target, nil
-			}
-		}
-		if !exists {
-			return "", res.err
-		}
-		last = res.err
-	}
-	return "", fmt.Errorf("drain install: no free conflict name for %q: %w", dest, last)
 }
 
 // directAdoptIdentical reports whether dest is a regular file holding exactly
