@@ -24,7 +24,28 @@ Eject the volume in Finder and it stays away. Uploads go on. It comes back with 
 time, or at the next login.
 
 JuiceMount mounts the volume again by itself only when nobody ejected it: after a crash of its service, when the volume had
-stopped answering, or when macOS dropped it while the Mac slept. When JuiceMount cannot tell, it takes the volume for ejected.
+stopped answering, when macOS dropped it while the Mac slept, or when it went away while JuiceMount's service stood still. When
+JuiceMount cannot tell, it takes the volume for ejected. One exception: a forced eject (`umount -f`) while the service stands still
+looks the same as a volume that macOS dropped, so the volume comes back once. Eject it again and it stays away.
+
+## A volume that gets no answer for 5 minutes
+
+JuiceMount mounts the volume with the macOS option `deadtimeout=300`. When the volume gets no answer at all for 5 minutes, macOS
+removes it. "Try later" is an answer, so a server that is away does not end the volume.
+
+- **Open files.** When the service stands still for 5 minutes and then goes on, files that were open on the volume get an error, and
+  data that macOS had not sent yet is lost. We keep it so, because a service that never comes back would otherwise block every program
+  that touches the volume until the Mac restarts.
+- **Late changes.** While one read waits long for the server, macOS may show older sizes, dates and rights for the other files of the
+  volume, so a teammate's change can show later. MacBooks always did this; with the option a Mac without a battery does it too.
+
+To turn it off, click **Stop everything**, run these two commands in Terminal and click **Start**. This holds until you log out. A number
+from 60 to 3600 in place of `0` sets another time in seconds.
+
+```sh
+launchctl setenv JM_NFS_DEADTIMEOUT 0
+launchctl kickstart -k gui/$(id -u)/com.juicemount.serving
+```
 
 ## Two accounts on one Mac
 

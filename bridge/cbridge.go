@@ -3985,8 +3985,9 @@ var stopSelectedOwner = (*ownerFacade).stop
 const (
 	shutdownReasonComplete                 = "complete"
 	shutdownReasonIncomplete               = "incomplete"
-	shutdownReasonUploadsPending           = "uploads_pending" // refused before any change
-	shutdownReasonVolumeKept               = "volume_kept"     // macOS refused the unmount; everything is as before
+	shutdownReasonUploadsPending           = "uploads_pending"       // refused before any change
+	shutdownReasonVolumeKept               = "volume_kept"           // macOS refused the unmount; everything is as before
+	shutdownReasonVolumeUnknown            = "volume_unknown"        // the unmount did not confirm, and the mount table cannot be read
 	shutdownReasonEarlierSession           = "earlier_session_alive" // its owner is gone, but something of it is still there
 	shutdownReasonFUSERetained             = "fuse_or_link_retained"
 	shutdownReasonFUSEAdmissionPending     = "fuse_admission_pending"

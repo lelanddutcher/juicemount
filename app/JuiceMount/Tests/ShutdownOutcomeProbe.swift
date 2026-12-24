@@ -35,6 +35,10 @@ struct ShutdownOutcomeProbe {
         for text in [ShutdownMessage.forOutcome(outcome("volume_kept")).body, ShutdownMessage.statusLine(outcome("volume_kept"))] {
             check(text.contains("The volume stays on") && text.contains("then try again"), "a refused Stop says that the volume is on, and what helps: \(text)")
         }
+        check(outcome("volume_unknown").reason == .volumeUnknown, "decode volume unknown")
+        for text in [ShutdownMessage.forOutcome(outcome("volume_unknown")).body, ShutdownMessage.statusLine(outcome("volume_unknown"))] {
+            check(text.contains("state of the volume is not known") && text.contains("try Stop again") && !text.contains("stays on"), "a Stop that nobody could check says so: \(text)")
+        }
         let files = ShutdownMessage.volumeKept(fileApps: ["Resolve", "Preview"], folderApps: ["Terminal"])
         check(files.contains("open in: Resolve, Preview.") && !files.contains("Terminal"), "a refused Stop names the apps with open files: \(files)")
         let folder = ShutdownMessage.volumeKept(fileApps: [], folderApps: ["Terminal"])

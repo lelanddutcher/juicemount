@@ -3,14 +3,18 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/appisolation"
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
 )
 
 func servingFiles(t *testing.T, scope appisolation.Scope) (record, note string) {
@@ -82,11 +86,12 @@ func TestRefusedStopLeavesTheVolumeAsItWas(t *testing.T) {
 				if flights.isRetired() || !globalNFSWriteVerifyArmed.Load() {
 					t.Fatalf("Mount Now refused=%v write check=%v", flights.isRetired(), globalNFSWriteVerifyArmed.Load())
 				}
-				resume := mon.PauseNFSRemounts()
-				if resume == nil {
-					t.Fatal("the health monitor no longer mounts a volume that macOS drops")
+				// One mounts a volume that is gone, the other one that hangs.
+				for _, remount := range []string{"absentRemountFn", "remountFn"} {
+					if reflect.ValueOf(mon).Elem().FieldByName(remount).IsNil() {
+						t.Fatalf("the health monitor lost its %s", remount)
+					}
 				}
-				resume()
 			}
 			if err := server.Stop(); err != nil {
 				t.Fatal(err)
@@ -110,6 +115,129 @@ func TestRefusedStopLeavesTheVolumeAsItWas(t *testing.T) {
 				t.Fatalf("next launch: mounted=%v want %v", m.mounted(), want)
 			}
 		})
+	}
+}
+
+// blindAfter makes the list of mounts unreadable for a number of looks, once
+// macOS has been asked to unmount.
+func blindAfter(t *testing.T, m *simMac, looks int) {
+	good, pause := observeOwnedNFS, stopLookPause
+	stopLookPause = 0
+	t.Cleanup(func() { observeOwnedNFS, stopLookPause = good, pause })
+	m.duringStop = func() {
+		observeOwnedNFS = func(ctx context.Context) (mounttable.Snapshot, error) {
+			if looks--; looks >= 0 {
+				return mounttable.Snapshot{}, errors.New("mount probe: time limit")
+			}
+			return good(ctx)
+		}
+	}
+}
+
+// macOS unmounted the volume, but the looks that confirm it fail. The person
+// wanted it off: it does not come back, and the menu does not say that it is on.
+func TestStopThatNobodyCouldSeeStaysStopped(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		looks  int
+		reason string
+	}{{"never", 1000, shutdownReasonVolumeUnknown}, {"the third look sees it", 3, shutdownReasonIncomplete}} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newSimMac(t)
+			m.launch()
+			scope, _, _ := selectedOwnerControlScope()
+			good := observeOwnedNFS
+			blindAfter(t, m, tc.looks)
+			r := m.call("shutdown-forced")
+			observeOwnedNFS, m.duringStop = good, nil
+			if r.Int != 0 || lastShutdownOutcome().Reason != tc.reason || m.mounted() {
+				t.Fatalf("%+v %+v mounted=%v", r, lastShutdownOutcome(), m.mounted())
+			}
+			if !stoppedServingRevision(boundRecordRevision(t, scope)) {
+				t.Fatal("a volume that is off is wanted again")
+			}
+			m.dropEngine()
+			m.serviceStart()
+			if m.mounted() {
+				t.Fatal("the stopped volume came back after a crash of the service")
+			}
+		})
+	}
+}
+
+// The volume is on, but only a later look can see it.
+func TestRefusedStopLooksAgain(t *testing.T) {
+	m := newSimMac(t)
+	m.launch()
+	scope, _, _ := selectedOwnerControlScope()
+	record, note := servingFiles(t, scope)
+	blindAfter(t, m, 2)
+	m.refused("shutdown-forced")
+	if r, n := servingFiles(t, scope); r != record || n != note {
+		t.Fatalf("the wish changed: %s %s", r, n)
+	}
+}
+
+// Nobody could see that the first stop was refused. The second one shows it, and
+// then everything is as it was before the first.
+func TestStopAfterAnUnseenRefusalPutsEverythingBack(t *testing.T) {
+	m := newSimMac(t)
+	m.launch()
+	scope, _, _ := selectedOwnerControlScope()
+	mon := health.New(health.Config{NFSMountPoint: m.cfg.MountPoint})
+	mon.EnableNFSRemount(func() error { return nil })
+	globalMu.Lock()
+	oldMonitor := globalMonitor
+	globalMonitor = mon
+	globalMu.Unlock()
+	t.Cleanup(func() {
+		globalMu.Lock()
+		globalMonitor = oldMonitor
+		globalMu.Unlock()
+	})
+	record, note := servingFiles(t, scope)
+	good := observeOwnedNFS
+	blindAfter(t, m, 1000)
+	m.fileOpen = true
+	for range 2 {
+		m.call("shutdown-forced")
+		observeOwnedNFS = good
+		if got := lastShutdownOutcome().Reason; got != shutdownReasonVolumeUnknown || !m.mounted() {
+			t.Fatalf("%s mounted=%v", got, m.mounted())
+		}
+	}
+	m.duringStop = nil
+	m.refused("shutdown-forced")
+	if r, n := servingFiles(t, scope); r != record || n != note {
+		t.Fatalf("the wish changed: %s %s", r, n)
+	}
+	if mon.PauseNFSRemounts() == nil {
+		t.Fatal("the health monitor no longer mounts a volume that it lost")
+	}
+}
+
+// A stop has begun to take the server down and gave up. Then another volume is
+// mounted at the same path, and the control port asks for a soft stop: there is
+// nothing left of this volume that could go on.
+func TestRefusedStopAfterTheTeardownBeganPutsNothingBack(t *testing.T) {
+	m := newSimMac(t)
+	m.launch()
+	scope, _, _ := selectedOwnerControlScope()
+	_, wish, err := recordServingStop(stopByUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := newStopAttempt(wish)
+	attempt.flights.retire(0)
+	setPending := func(on bool) {
+		globalMu.Lock()
+		globalStopPending = on
+		globalMu.Unlock()
+	}
+	setPending(true)
+	t.Cleanup(func() { setPending(false) })
+	if attempt.refused() || !attempt.flights.isRetired() || !stoppedServingRevision(boundRecordRevision(t, scope)) {
+		t.Fatal("a half closed server serves on")
 	}
 }
 

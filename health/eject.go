@@ -18,6 +18,12 @@ import (
 //   - The volume did not answer at the last look before it went away (a dead or
 //     stuck server, "Disconnect" in the macOS dialog): macOS dropped it.
 //   - The Mac slept since the last look: macOS dropped it at the wake-up.
+//   - This service stood still since the last look (it was suspended, or the Mac
+//     had no time for it), so that look proves nothing. macOS drops a volume that
+//     got no answer for some minutes (deadTimeout in internal/serve). The goodbye
+//     of an ordinary unmount has a connection of its own and waits in the socket
+//     until the service goes on, so that eject still counts. A forced eject in
+//     that time cannot be told from a drop: the volume comes back once.
 //   - Everything else is an eject, also when it is not certain (a forced eject of
 //     a volume that answered).
 //
@@ -41,14 +47,23 @@ const ejectNoticeAge = 15 * time.Second
 // sleptEnough is the shortest sleep that counts.
 const sleptEnough = time.Second
 
+// stoodStillAfter is the time without a look after which the last look proves
+// nothing. Looks begin every 10 s, and the time that the Mac slept does not count.
+const stoodStillAfter = 30 * time.Second
+
+// goodbyeWait: a service that goes on again may look at the volume before it has
+// read the goodbye that waits in its socket.
+var goodbyeWait = time.Second
+
 // nfsPresence is what the last look at the mounted volume found. Guarded by the
 // monitor's mu.
 type nfsPresence struct {
 	answered  bool // a mount was there and answered at the last look
 	slept     time.Duration
-	goodbye   time.Time // the last UMNT request
-	ownDetach bool      // JuiceMount retired a dead mount
-	told      bool      // the log says how it went away
+	goodbye   time.Time     // the last UMNT request
+	ownDetach bool          // JuiceMount retired a dead mount
+	stood     time.Duration // no look for this long since; 0: the looks went on
+	told      bool          // the log says how it went away
 }
 
 // wakeWatch remembers the last wake-up that a look noticed, for the log only. A
@@ -78,15 +93,15 @@ func (w wakeWatch) traces(now time.Time, p nfsPresence) []any {
 	if !p.goodbye.IsZero() {
 		goodbye = now.Sub(p.goodbye).Round(time.Second).String() + " ago"
 	}
-	return []any{"goodbye", goodbye, "since_wake", wake, "last_sleep", slept, "answered_before", p.answered}
+	return []any{"stood_still", p.stood.Round(time.Second).String(), "goodbye", goodbye, "since_wake", wake, "last_sleep", slept, "answered_before", p.answered}
 }
 
 type absenceEvidence struct {
-	answered, goodbye, slept, ownDetach bool
+	answered, goodbye, slept, ownDetach, stoodStill bool
 }
 
 func (p nfsPresence) evidence(slept time.Duration) absenceEvidence {
-	return absenceEvidence{answered: p.answered, ownDetach: p.ownDetach,
+	return absenceEvidence{answered: p.answered, ownDetach: p.ownDetach, stoodStill: p.stood > 0,
 		goodbye: !p.goodbye.IsZero(), slept: slept-p.slept >= sleptEnough}
 }
 
@@ -99,6 +114,8 @@ func (e absenceEvidence) ejected() (bool, string) {
 		return true, "somebody unmounted it"
 	case !e.answered: // or it was not mounted yet
 		return false, "it had stopped answering"
+	case e.stoodStill:
+		return false, "JuiceMount's service stood still"
 	case e.slept:
 		return false, "the Mac slept"
 	}
@@ -118,6 +135,7 @@ func (m *HealthMonitor) NoteNFSMounted() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.presence = nfsPresence{answered: true, slept: slept}
+	m.lookedAt = awakeSoFar()
 }
 
 // NoteNFSGoodbye: the NFS client sent the UMNT request.
@@ -125,6 +143,26 @@ func (m *HealthMonitor) NoteNFSGoodbye() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.presence.goodbye = time.Now()
+}
+
+// noteNFSLook sees when this process stood still, between two looks or inside
+// one. It runs for every look, also while the remounts are paused.
+func (m *HealthMonitor) noteNFSLook(st ComponentStatus) {
+	now := awakeSoFar()
+	began := st.began
+	if began == 0 {
+		began = now
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	gap := now - began
+	if m.lookedAt > 0 {
+		gap = max(gap, began-m.lookedAt)
+	}
+	if gap > stoodStillAfter {
+		m.presence.stood = gap
+	}
+	m.lookedAt = began // so a verdict from before a stop counts as old at the next look
 }
 
 // nfsStaysEjected folds one look into the evidence. True: the volume is gone
@@ -158,6 +196,13 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 		return false
 	}
 	ejected, why := evidence.ejected()
+	if !ejected && evidence.stoodStill && !told {
+		time.Sleep(goodbyeWait)
+		m.mu.Lock()
+		evidence, traces = m.presence.evidence(slept), m.wake.traces(time.Now(), m.presence)
+		m.mu.Unlock()
+		ejected, why = evidence.ejected()
+	}
 	if !ejected {
 		if !told {
 			jmlog.Info("the volume is gone, but nobody ejected it", append([]any{"why", why}, traces...)...)

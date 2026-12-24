@@ -509,7 +509,7 @@ public final class ServerController {
                     return
                 }
                 guard outcome.complete else {
-                    let message = "Shutdown is incomplete. Retry Stop before starting again."
+                    let message = ShutdownMessage.statusLine(outcome)
                     self?.stopsFailed += 1
                     self?.state = .error(message)
                     self?.lastError = message

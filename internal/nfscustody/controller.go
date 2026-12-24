@@ -69,7 +69,7 @@ type Controller struct {
 	unmountdRetryCancel context.CancelFunc
 	unmountdRetryDone   chan struct{}
 	unmountdStopping    bool
-	unmountdRetry       *client.RegisterRequest // the retry that still has to run
+	unmountdRetry       *client.RegisterRequest // the retry that has not ended yet
 	abandonedKeeper     bool
 	// retireGate orders helper retire requests against withdrawals and owns
 	// the eject-now busy window (/eject-now forces only after the founder's
@@ -1048,9 +1048,14 @@ func (c *Controller) scheduleHelperRegisterRetry(req client.RegisterRequest) {
 			return
 		}
 		h := c.unmountd
-		c.unmountdRetry = nil
 		c.mu.Unlock()
-		if err := c.attemptHelperRegister(retryCtx, h, req); err != nil {
+		err := c.attemptHelperRegister(retryCtx, h, req)
+		c.mu.Lock()
+		if !c.unmountdStopping {
+			c.unmountdRetry = nil // else a Stop cut it off, and resumeHelperRegister may need it
+		}
+		c.mu.Unlock()
+		if err != nil {
 			if retryCtx.Err() != nil {
 				return
 			}

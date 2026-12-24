@@ -327,6 +327,8 @@ const helperStateRegistered = "REGISTERED"
 // daemon's per-request cap; a busy volume returns pending and is retried.
 var orphanNFSRetireWait = 45 * time.Second
 
+var errMountTableUnread = errors.New("the mount table could not be read")
+
 // nothingMountedAt is an error unless the kernel's complete mount list shows
 // nothing at the path or below it.
 func nothingMountedAt(path string) error {
@@ -334,7 +336,7 @@ func nothingMountedAt(path string) error {
 	defer cancel()
 	snapshot, err := observeOwnedNFS(ctx)
 	if err != nil || snapshot.Version != 1 || snapshot.BootID == "" || snapshot.Entries == nil {
-		return errors.Join(errors.New("the mount table could not be read"), err)
+		return errors.Join(errMountTableUnread, err)
 	}
 	for _, e := range snapshot.Entries {
 		if strings.EqualFold(e.Path, path) || strings.HasPrefix(strings.ToLower(e.Path), strings.ToLower(path)+"/") {
