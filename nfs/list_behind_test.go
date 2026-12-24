@@ -222,3 +222,45 @@ func TestSaveOverAVersionWithTheSameDate(t *testing.T) {
 		}
 	}
 }
+
+// A save waits at a name that its program had freed, a teammate's file takes the name,
+// and this Mac's list hears of it. The next save moves "the old file" away. The
+// teammate's file keeps its name: under the program's own name nobody would find it.
+func TestTeammateTakesANameThatASaveWaitsFor(t *testing.T) {
+	for how, save := range waysToSave {
+		for _, heard := range []bool{true, false} {
+			t.Run(how+map[bool]string{true: ", heard", false: ""}[heard], func(t *testing.T) {
+				a := startOfflineApp(t) // the other stand-in has no folders to read
+				truthfulRedis(t, &juiceFS{handler: a.srv.Handler()}, a.nas, false)
+				startComparing(t)
+				if how == "by rename, after a long upload" {
+					a.onServer("/x.long", teamAgain)
+				}
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.uploads(false)
+				a.steps(textEditSaves("x", teamMine, false)...)
+				a.teammate("x", teamTheirs)
+				if heard {
+					if err := a.srv.Handler().redisClient.Load().ReconcileSubtree(1, 1); err != nil {
+						t.Fatal(err)
+					}
+					_, number := a.serverFile("x")
+					untilTrue(t, "the list has the teammate's file", func() bool { return a.store.LookupByPath("x").Inode == number })
+				}
+				switch how {
+				case "by rename, after a long upload":
+					a.quick("rename", func() bool { return a.c.rename("/x.long", "/x") })
+				default:
+					save(a, teamAgain, func() {})
+				}
+				a.uploads(true)
+				if how == "the old file moved away" { // the program keeps the save before as well
+					a.bothStay(teamTheirs, teamAgain, teamMine)
+					return
+				}
+				a.bothStay(teamTheirs, teamAgain)
+			})
+		}
+	}
+}
