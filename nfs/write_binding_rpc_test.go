@@ -160,11 +160,20 @@ func TestWriteBindingRPCActiveMutationRetriesAndPoisonFails(t *testing.T) {
 		args any
 	}{
 		{"faulted-write", nfslib.NFSProcedureWrite, bindingWriteArgs{Handle: handle, Count: 4, Data: []byte("fail")}},
-		{"poisoned-write", nfslib.NFSProcedureWrite, bindingWriteArgs{Handle: handle, Count: 4, Data: []byte("more")}},
 		{"read", nfslib.NFSProcedureRead, readArgs},
 		{"getattr", nfslib.NFSProcedureGetAttr, attrArgs},
 		{"commit", nfslib.NFSProcedureCommit, readArgs},
+		// The next WRITE waits for the drainer to settle the name, up to
+		// settleGrace. That is over here.
+		{"poisoned-write", nfslib.NFSProcedureWrite, bindingWriteArgs{Handle: handle, Count: 4, Data: []byte("more")}},
 	} {
+		if tc.name == "poisoned-write" {
+			jfs.handler.namespace.mu.Lock()
+			for op := range jfs.handler.namespace.active {
+				op.failedAt = op.failedAt.Add(-settleGrace)
+			}
+			jfs.handler.namespace.mu.Unlock()
+		}
 		status, err := bindingRPCStatus(address, tc.proc, tc.args)
 		if err != nil || status != uint32(nfslib.NFSStatusIO) {
 			t.Errorf("poisoned %s status=%d err=%v, want IO", tc.name, status, err)

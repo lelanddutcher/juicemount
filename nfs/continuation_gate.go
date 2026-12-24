@@ -18,9 +18,9 @@ const continuationWaiterCap = nfslib.DefaultRPCSemaphoreSize - nfslib.WriteRPCRe
 type continuationGate struct {
 	mu       sync.Mutex
 	lanes    map[string]*continuationLane
-	waiters  int
-	looks    int // of the waiters: those at the front
-	limit    int // of the other waiters; 0: continuationWaiterCap
+	waiters  int // without the looks
+	looks    int // that wait, in a line or for an operation (AwaitName)
+	limit    int // of the waiters; 0: continuationWaiterCap
 	inFlight int
 	stopping bool
 	changed  chan struct{}
@@ -28,7 +28,7 @@ type continuationGate struct {
 
 type continuationLane struct {
 	held  bool
-	moved time.Time // when the holder came
+	moved time.Time // when the last holder that did its work left, or the first one came
 	queue []*continuationWaiter
 }
 
@@ -38,23 +38,51 @@ type continuationWaiter struct {
 	look    bool
 }
 
-func (g *continuationGate) fullLocked(look bool) bool {
-	if look {
-		return g.looks >= lookWaiterCap
-	}
+func (g *continuationGate) fullLocked() bool {
 	limit := g.limit
 	if limit == 0 {
 		limit = continuationWaiterCap
 	}
-	return g.waiters-g.looks >= limit
+	return g.waiters >= limit
 }
 
 func (g *continuationGate) leftLocked(w *continuationWaiter) {
-	g.waiters--
-	if w.look {
-		g.looks--
+	if !w.look {
+		g.waiters--
 	}
 }
+
+// lookEnters counts a look that is going to wait, also one that is the first at
+// its name. false: enough of them wait.
+func (g *continuationGate) lookEnters() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.looks >= lookWaiterCap {
+		metrics.Default().IncAdmissionRefusal(metrics.AdmissionContinuationWaiterCap)
+		return false
+	}
+	g.looks++
+	return true
+}
+
+func (g *continuationGate) lookLeaves() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.looks--
+}
+
+// gateTurn is the turn of one caller at path.
+type gateTurn struct {
+	gate  *continuationGate
+	path  string
+	moved time.Time // the patience counts from here
+}
+
+func (t gateTurn) done() { t.gate.release(t.path, true) }
+
+// giveUp ends a turn that did nothing. Those behind have waited for the same
+// thing, so their wait ends with this one and does not begin again.
+func (t gateTurn) giveUp() { t.gate.release(t.path, false) }
 
 func (g *continuationGate) signalLocked() {
 	if g.changed != nil {
@@ -63,7 +91,7 @@ func (g *continuationGate) signalLocked() {
 	g.changed = make(chan struct{})
 }
 
-func (g *continuationGate) release(path string) {
+func (g *continuationGate) release(path string, moved bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	lane := g.lanes[path]
@@ -74,7 +102,9 @@ func (g *continuationGate) release(path string) {
 	if len(lane.queue) != 0 && !g.stopping {
 		w := lane.queue[0]
 		lane.queue = lane.queue[1:]
-		lane.moved = time.Now()
+		if moved {
+			lane.moved = time.Now()
+		}
 		g.leftLocked(w)
 		w.granted = true
 		w.ready <- true
@@ -85,7 +115,11 @@ func (g *continuationGate) release(path string) {
 }
 
 func (g *continuationGate) acquire(path string, deadline time.Time, onQueued func()) (func(), error) {
-	return g.acquireAs(path, gateWait{deadline: deadline, onQueued: onQueued})
+	turn, err := g.acquireAs(path, gateWait{deadline: deadline, onQueued: onQueued})
+	if err != nil {
+		return nil, err
+	}
+	return turn.done, nil
 }
 
 // gateWait says how a caller waits.
@@ -106,7 +140,7 @@ func (wait gateWait) left(lane *continuationLane) time.Duration {
 	return time.Until(wait.deadline)
 }
 
-func (g *continuationGate) acquireAs(path string, wait gateWait) (func(), error) {
+func (g *continuationGate) acquireAs(path string, wait gateWait) (turn gateTurn, err error) {
 	g.mu.Lock()
 	if g.stopping || wait.patience <= 0 && time.Until(wait.deadline) <= 0 {
 		// Keep the original short-circuit priority: stop wins if both hold.
@@ -116,7 +150,7 @@ func (g *continuationGate) acquireAs(path string, wait gateWait) (func(), error)
 			metrics.Default().IncAdmissionRefusal(metrics.AdmissionContinuationEntryExpired)
 		}
 		g.mu.Unlock()
-		return nil, errFUSETimeout
+		return turn, errFUSETimeout
 	}
 	if g.lanes == nil {
 		g.lanes = make(map[string]*continuationLane)
@@ -126,22 +160,22 @@ func (g *continuationGate) acquireAs(path string, wait gateWait) (func(), error)
 		lane = &continuationLane{held: true, moved: time.Now()}
 		g.lanes[path] = lane
 		g.inFlight++
+		turn = gateTurn{g, path, lane.moved}
 		g.mu.Unlock()
-		return func() { g.release(path) }, nil
+		return turn, nil
 	}
-	if g.fullLocked(wait.look) {
+	if !wait.look && g.fullLocked() {
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionContinuationWaiterCap)
 		g.mu.Unlock()
-		return nil, errFUSETimeout
+		return turn, errFUSETimeout
 	}
 	w := &continuationWaiter{ready: make(chan bool, 1), look: wait.look}
 	if wait.look {
-		g.looks++
 		lane.queue = append([]*continuationWaiter{w}, lane.queue...)
 	} else {
 		lane.queue = append(lane.queue, w)
+		g.waiters++
 	}
-	g.waiters++
 	g.inFlight++
 	g.signalLocked()
 	left := wait.left(lane)
@@ -156,7 +190,10 @@ func (g *continuationGate) acquireAs(path string, wait gateWait) (func(), error)
 		select {
 		case ok := <-w.ready:
 			if ok && (wait.patience > 0 || time.Until(wait.deadline) > 0) {
-				return func() { g.release(path) }, nil
+				g.mu.Lock()
+				turn = gateTurn{g, path, lane.moved}
+				g.mu.Unlock()
+				return turn, nil
 			}
 			stopped = !ok // only beginStop sends false
 			waiting = false
@@ -173,9 +210,9 @@ func (g *continuationGate) acquireAs(path string, wait gateWait) (func(), error)
 	g.mu.Lock()
 	if w.granted {
 		g.mu.Unlock()
-		g.release(path)
+		g.release(path, false)
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionContinuationQueuedExpired)
-		return nil, errFUSETimeout
+		return turn, errFUSETimeout
 	}
 	for i, queued := range lane.queue {
 		if queued == w {
@@ -192,7 +229,7 @@ func (g *continuationGate) acquireAs(path string, wait gateWait) (func(), error)
 	} else {
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionContinuationQueuedExpired)
 	}
-	return nil, errFUSETimeout
+	return turn, errFUSETimeout
 }
 
 func (g *continuationGate) beginStop() {
@@ -208,7 +245,7 @@ func (g *continuationGate) beginStop() {
 		}
 		lane.queue = nil
 	}
-	g.waiters, g.looks = 0, 0
+	g.waiters = 0
 	g.signalLocked()
 }
 
