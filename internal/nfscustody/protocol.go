@@ -41,7 +41,8 @@ type request struct {
 }
 type rootCustody interface {
 	FSID() [2]int32
-	Detach() error
+	Detach() error     // ordinary; for a server that answers
+	DetachDead() error // forced; see mountbroker.DescriptorRetirementCustody
 	Close() error
 }
 
@@ -172,7 +173,20 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return runWithOpen(args[0], args[1], args[2], args[3], args[4], stdin, stdout, openNativeRoot)
 }
 func runWithOpen(session, boot, operation, path, source string, stdin io.Reader, stdout io.Writer, open func(string, string) (rootCustody, error)) int {
-	return runWithOpenAndCreator(session, boot, operation, path, source, stdin, stdout, open, mountbroker.LocalCreator)
+	return runWithOpenAndCreator(session, boot, operation, path, source, stdin, stdout, open,
+		custodianCreator(mountbroker.LocalCreator, os.Getppid))
+}
+
+// custodianCreator adds the proof that the service is dead. The service starts
+// its custodian itself, and the NFS server runs in the service's process. A
+// process whose parent has ended belongs to launchd (process 1). The end of the
+// command pipe alone does not prove that.
+func custodianCreator(local func() (mountbroker.Creator, error), parent func() int) func() (mountbroker.Creator, error) {
+	return func() (mountbroker.Creator, error) {
+		creator, err := local()
+		creator.ServiceDead = func() bool { return parent() == 1 }
+		return creator, err
+	}
 }
 func runWithOpenAndCreator(session, boot, operation, path, source string, stdin io.Reader, stdout io.Writer, open func(string, string) (rootCustody, error), makeCreator func() (mountbroker.Creator, error)) int {
 	return runWithOpenAndCreatorHold(session, boot, operation, path, source,

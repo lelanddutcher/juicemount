@@ -245,6 +245,23 @@ func startEngineDirectLocked(cfg ServerConfig, fuseLog string, volume func() hea
 	return true, nil
 }
 
+// juiceFSHealthProbe says who knows whether JuiceFS works; /health shows it as
+// "fuse". At direct that is the engine helper, also in the installed app: the
+// volume owner mounts nothing then and would report a missing mount for ever.
+func juiceFSHealthProbe(direct *enginehost.Supervisor, owner *ownerFacade, fuse *health.FUSEManager) func() health.FUSESteadyEvidence {
+	switch {
+	case direct != nil:
+		return serve.DirectHelperEvidence(direct)
+	case owner != nil:
+		// The serving process has no child or Link node. Query only its
+		// selected owner for the original Wait and complete mount identity.
+		return owner.fuseEvidence
+	case fuse != nil:
+		return fuse.SteadyEvidence
+	}
+	return nil
+}
+
 // volumeFUSEConfig is the one description of this volume's JuiceFS process: a
 // mount started here, the mount of the volume owner, or the direct helper. cfg
 // holds the endpoints in use (after Link); pinnedBytes is the pinned set now.

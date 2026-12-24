@@ -14,6 +14,7 @@
 #
 # What it removes:
 #   - LaunchAgent            ~/Library/LaunchAgents/com.juicemount.agent.plist
+#   - Background service     ended now (com.juicemount.serving)
 #   - Legacy sudoers rule    /etc/sudoers.d/juicemount-mount   (needs sudo;
 #                            older versions offered it; it granted umount)
 #   - App state              ~/.juicemount        (incl. metadata.db — the
@@ -70,7 +71,7 @@ for arg in "$@"; do
         --yes|-y)                 ASSUME_YES=1 ;;
         --delete-pending-uploads) DELETE_PENDING_UPLOADS=1 ;;
         -h|--help)
-            sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -85,6 +86,7 @@ done
 
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/com.juicemount.agent.plist"
 LAUNCH_AGENT_LABEL="com.juicemount.agent"
+SERVING_AGENT_LABEL="com.juicemount.serving"
 SUDOERS_FILE="/etc/sudoers.d/juicemount-mount"
 STATE_DIR="$HOME/.juicemount"
 APP_SUPPORT_DIR="$HOME/Library/Application Support/JuiceMount"
@@ -189,7 +191,7 @@ while read -r nfs_mp; do
     warn "still mounted: $nfs_mp"
     STILL_MOUNTED=1
 done <<EOF_MOUNTS
-$(mount | sed -nE 's|^127\.0\.0\.1:/ on (.*) \(nfs.*|\1|p')
+$(mount | sed -nE -e 's#^127\.0\.0\.1:/ on (.*) \(nfs.*#\1#p' -e 's#^[^ ]*:/jm-[0-9a-f]{32}[^ ]* on (.*) \(nfs.*#\1#p')
 EOF_MOUNTS
 if mount | grep -qF " on $FUSE_INTERNAL "; then
     warn "still mounted: $FUSE_INTERNAL"
@@ -281,6 +283,16 @@ else
     note "not installed."
 fi
 
+# The background service lives on after the app quits. End it, but never under a
+# volume that is still mounted: that would leave a dead mount. macOS forgets it
+# when the app goes to the Trash.
+info "Background service"
+if [ "$STILL_MOUNTED" -eq 1 ]; then
+    note "left running because a volume is still mounted. Eject it, then run this again."
+else
+    run launchctl bootout "gui/$(id -u)/$SERVING_AGENT_LABEL" 2>/dev/null || true
+fi
+
 # ---------------------------------------------------------------------------
 # 6. Legacy sudoers rule (root-owned; needs sudo). Older versions offered
 #    it; it granted passwordless umount, so removing it is a hardening step.
@@ -352,7 +364,8 @@ fi
 echo ""
 info "Uninstall complete."
 note "Still installed (by design):"
-note "  /Applications/JuiceMount.app — drag to Trash to finish removal"
+note "  /Applications/JuiceMount.app — drag to Trash to finish removal (macOS then also"
+note "                                 forgets its background service)"
 note "  juicefs binary               — brew uninstall juicefs"
 note "  macFUSE                      — remove via System Settings / its installer"
 note "Server-side data (Redis + MinIO) was not touched."

@@ -345,7 +345,7 @@ func Listen(path string) (*Server, error) {
 			}
 		}
 		if s.lock != nil {
-			_ = s.lock.Close()
+			_ = privatefile.CloseLock(s.lock)
 		}
 		if s.dir != nil {
 			_ = s.dir.Close()
@@ -644,7 +644,7 @@ func (s *Server) maybeReleaseLocked() {
 	if !s.closed || !s.serveEnd || len(s.pending) != 0 || s.active != 0 || s.handlers != 0 || s.lock == nil {
 		return
 	}
-	_ = s.lock.Close()
+	_ = privatefile.CloseLock(s.lock)
 	s.lock = nil
 	_ = s.dir.Close()
 	s.dir = nil

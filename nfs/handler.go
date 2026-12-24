@@ -40,6 +40,7 @@ type JuiceMountHandler struct {
 	store          *metadata.Store
 	fusePath       string                 // path to hidden JuiceFS FUSE mount
 	mountPoint     atomic.Pointer[string] // user-facing NFS mount; published with pinStore
+	onUnmounted    atomic.Pointer[func()] // a client said that it unmounted the volume
 	cacheReader    atomic.Pointer[cache.Reader]
 	cacheBinding   atomic.Pointer[cacheBinding]
 	demandMu       sync.Mutex // handler-wide, including a replaced cache binding
@@ -2521,6 +2522,16 @@ func (h *JuiceMountHandler) Mount(ctx context.Context, conn net.Conn, req nfslib
 		return nfslib.MountStatusErrAcces, nil, nil
 	}
 	return nfslib.MountStatusOk, &juiceFS{handler: h}, []nfslib.AuthFlavor{nfslib.AuthFlavorNull}
+}
+
+// SetOnUnmounted names who hears that a client has unmounted the volume.
+func (h *JuiceMountHandler) SetOnUnmounted(fn func()) { h.onUnmounted.Store(&fn) }
+
+// Unmounted handles the NFS UMNT RPC (nfslib.UnmountNoter).
+func (h *JuiceMountHandler) Unmounted(net.Conn) {
+	if fn := h.onUnmounted.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
 }
 
 // Change returns the change interface (for write ops).

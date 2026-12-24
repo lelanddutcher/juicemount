@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"golang.org/x/sys/unix"
 )
 
@@ -331,5 +332,77 @@ func TestProvisionAncestryACLAllowsOnlyOwnerMutation(t *testing.T) {
 	}
 	if err := provisionACL(fd, false); err == nil {
 		t.Fatal("foreign mutation ACL unexpectedly accepted")
+	}
+}
+
+// scriptExit runs an owned shell child, so waitErr is a real *exec.ExitError.
+func scriptExit(t *testing.T, body string) error {
+	t.Helper()
+	return exec.Command("/bin/sh", "-c", body).Run()
+}
+
+func TestPromptDeclinedNeedsTheWrappersOwnRefusal(t *testing.T) {
+	const canceled = "0:12: execution error: User canceled. (-128)\n"
+	for _, tc := range []struct {
+		name, said, exit string
+		raw              string
+		want             bool
+	}{
+		{"canceled", canceled, "exit 1", "", true},
+		{"wrong password", "execution error: The administrator user name or password was incorrect. (-60007)", "exit 1", "", true},
+		{"no user interaction", "execution error: No user interaction allowed. (-1713)", "exit 1", "", true},
+		{"helper spoke first", canceled, "exit 1", "{", false},
+		{"helper failed", "execution error: provision arguments invalid (64)", "exit 1", "", false},
+		{"number not at the end", "User canceled. (-128) then more", "exit 1", "", false},
+		{"success", canceled, "exit 0", "", false},
+		{"other exit code", canceled, "exit 2", "", false},
+		{"killed", canceled, "kill -9 $$", "", false},
+	} {
+		if got := promptDeclined([]byte(tc.raw), tc.said, scriptExit(t, tc.exit)); got != tc.want {
+			t.Errorf("%s: declined=%v want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// After a failed attempt that mounted nothing, the same path can be tried
+// again at once. An attempt that may have mounted something stays retained.
+func TestSettleFailedStartFreesThePathOnlyWithoutAMount(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		settled bool
+		mounted bool
+		want    bool
+	}{
+		{"prompt canceled", true, false, true},
+		{"prompt outcome unknown", false, false, false},
+		{"something mounted at the path", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, creator, spec := noMountController(t)
+			if c.SettleFailedStart(context.Background(), time.Second) == nil {
+				t.Fatal("an operation that has not started was discarded")
+			}
+			c.started = true
+			<-c.createOperation(context.Background(), func(rec mountbroker.Record) error {
+				c.mu.Lock()
+				c.record, c.provisionAttempted, c.provisionSettled = &rec, true, tc.settled
+				c.mu.Unlock()
+				return &PromptDeclinedError{Path: spec.MountPath, Mode: "create"}
+			})
+			if tc.mounted {
+				c.creator.Observe = func(context.Context) (mounttable.Snapshot, error) {
+					return mounttable.Snapshot{Version: 1, BootID: "boot", Entries: []mounttable.MountEntry{{Path: spec.MountPath, Source: spec.Source, Type: "nfs", FSID: [2]int32{1, 2}}}}, nil
+				}
+			}
+			err := c.SettleFailedStart(context.Background(), time.Second)
+			if (err == nil) != tc.want || c.Retired() != tc.want {
+				t.Fatalf("settled=%v retired=%v want %v: %v", err == nil, c.Retired(), tc.want, err)
+			}
+			ran := false
+			creator.CreateBound(context.Background(), spec, func(mountbroker.Record) error { ran = true; return nil })
+			if ran != tc.want {
+				t.Fatalf("next attempt admitted=%v want %v", ran, tc.want)
+			}
+		})
 	}
 }

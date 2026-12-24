@@ -177,13 +177,17 @@ func TestExecutableReplacedDetectsAnUpdate(t *testing.T) {
 	if executableReplaced(p, start) {
 		t.Fatal("a touch was reported as a replacement")
 	}
-	// Replaced by rename with identical bytes (same build re-installed).
+	// Replaced by rename with identical bytes (same build installed again): the
+	// running process belongs to the deleted file.
 	write(p+".new", "build 1")
 	if err := os.Rename(p+".new", p); err != nil {
 		t.Fatal(err)
 	}
-	if executableReplaced(p, start) {
-		t.Fatal("identical content was reported as a replacement")
+	if !executableReplaced(p, start) {
+		t.Fatal("another file with the same content was not reported as a replacement")
+	}
+	if start, err = identifyExecutable(p); err != nil {
+		t.Fatal(err)
 	}
 	// An update replaces the file by rename with new content.
 	write(p+".new", "build 2")
@@ -226,5 +230,12 @@ func TestServiceIdleOnlyWithoutRetirementWork(t *testing.T) {
 	}
 	if svc.idle() {
 		t.Fatal("idle while a retirement job runs")
+	}
+}
+
+// The go test binary has no Developer ID signature, so the check must refuse it.
+func TestSelfValidRefusesAForeignSignature(t *testing.T) {
+	if err := selfValid(); err == nil {
+		t.Fatal("an unsigned process satisfies the helper's requirement: the check proves nothing")
 	}
 }

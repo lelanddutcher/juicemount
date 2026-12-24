@@ -1304,8 +1304,11 @@ public enum NFSBridge {
     ///
     /// Returns the typed outcome: `complete` comes only from the C result;
     /// on failure the engine's recorded reason explains why.
+    ///
+    /// Unfinished uploads never hold it back: the confirmation says they stay
+    /// queued on this Mac and resume on the next Start.
     @discardableResult static func stop() -> ShutdownOutcome {
-        shutdown(allowPending: false)
+        outcome(of: NFSServerShutdownForced())
     }
 
     /// Legacy low-level soft stop. It leaves FUSE + NFS mounted, so it must not
@@ -1316,10 +1319,35 @@ public enum NFSBridge {
         NFSServerStop() != 0
     }
 
-    /// Hard stop (alias for `stop()`). Kept for callers that want to be
-    /// explicit about intent (e.g. applicationWillTerminate).
-    @discardableResult static func shutdown(allowPending: Bool = false) -> ShutdownOutcome {
-        let result = allowPending ? NFSServerShutdownForced() : NFSServerShutdown()
+    /// The same teardown for Quit, logout, restart and update. The service
+    /// records that the user did not stop the volume, so it comes back.
+    @discardableResult static func quit(allowPending: Bool) -> ShutdownOutcome {
+        outcome(of: NFSServerQuit(allowPending ? 1 : 0))
+    }
+
+    /// What Quit has to ask about. Blocking (1 s bound); off the main thread.
+    static var quitState: QuitState { QuitState(rawValue: NFSServerQuitState()) ?? .unknown }
+
+    /// Why the volume is not mounted, and which files moved. Off the main thread.
+    static func mountStatus() -> MountStatus {
+        guard let cstr = NFSServerMountStatus() else { return MountStatus() }
+        defer { NFSServerFreeString(cstr) }
+        return .decode(String(cString: cstr))
+    }
+
+    /// The user has read about this folder. Off the main thread.
+    static func keptFilesSeen(_ folder: String) {
+        folder.withCString { _ = NFSServerKeptFilesSeen(UnsafeMutablePointer(mutating: $0)) }
+    }
+
+    /// Ask the previous build's service to make room. Blocking.
+    static func handOver(stopVolume: Bool) -> HandOverReply {
+        guard let cstr = NFSServerHandOver(stopVolume ? 1 : 0) else { return .decode(nil) }
+        defer { NFSServerFreeString(cstr) }
+        return .decode(String(cString: cstr))
+    }
+
+    private static func outcome(of result: Int32) -> ShutdownOutcome {
         guard result == 0 else { return .completed }
         return ShutdownOutcome.resolve(cResult: result, fetchedJSON: lastShutdownOutcomeJSON())
     }
@@ -1348,6 +1376,12 @@ public enum NFSBridge {
 
     public static var autoStartEligible: Bool {
         NFSServerAutoStartEligible() == 1
+    }
+
+    /// The app has just been opened while the service already runs the volume. A
+    /// volume that somebody ejected comes back (bridge/ejected.go).
+    public static func appLaunched() {
+        NFSServerAppLaunched()
     }
 
     /// Feed macOS's authoritative path-cost signal into the Go policy engine.

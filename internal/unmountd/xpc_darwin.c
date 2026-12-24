@@ -112,3 +112,17 @@ int jm_ud_static_satisfies(const char *path, int is_dir, const char *requirement
 	CFRelease(code);
 	return (int)st;
 }
+
+int jm_ud_self_satisfies(const char *requirement) {
+	SecCodeRef code = NULL;
+	OSStatus st = SecCodeCopySelf(kSecCSDefaultFlags, &code);
+	if (st != errSecSuccess) return (int)st;
+	CFStringRef s = jm_ud_cfstr(requirement);
+	SecRequirementRef req = NULL;
+	st = s ? SecRequirementCreateWithString(s, kSecCSDefaultFlags, &req) : -1;
+	if (s != NULL) CFRelease(s);
+	if (st == errSecSuccess) st = SecCodeCheckValidity(code, kSecCSDefaultFlags, req);
+	if (req != NULL) CFRelease(req);
+	CFRelease(code);
+	return (int)st;
+}

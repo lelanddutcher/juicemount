@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/lelanddutcher/juicemount/internal/privatefile"
 	"golang.org/x/sys/unix"
 )
 
@@ -99,7 +100,7 @@ func (l *storeFileLock) Close() error {
 	}
 	l.once.Do(func() {
 		if l.file != nil {
-			l.err = l.file.Close()
+			l.err = privatefile.CloseLock(l.file)
 		}
 	})
 	return l.err

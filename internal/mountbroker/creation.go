@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/nfsexport"
@@ -85,8 +85,14 @@ func (r Result) Failure() error {
 type Creator struct {
 	Directory string
 	Observe   func(context.Context) (mounttable.Snapshot, error)
-	syncFile  func(*os.File) error
-	syncDir   func(*os.File) error
+	// HelperGrace is how long a custodian without its service leaves the
+	// unmount to the eject helper. Its sweep of dead services begins at 30 s.
+	HelperGrace time.Duration
+	// ServiceDead proves that the service process, and so the NFS server of its
+	// mount, has ended. Only a custodian has it. Without it nothing is forced.
+	ServiceDead func() bool
+	syncFile    func(*os.File) error
+	syncDir     func(*os.File) error
 }
 
 // ExportToken validates an NFS export path and returns its 32-character
@@ -138,7 +144,10 @@ func (c Creator) Create(ctx context.Context, spec Spec, mount func() error) Resu
 }
 
 // CreateBound publishes the exact operation before any effect. Only a prior
-// durably retired operation may be superseded, after fresh absence checks.
+// operation that is over may be superseded, after fresh absence checks: one
+// that is durably retired, or one from an earlier boot. Neither a kernel mount
+// nor a mount process survives a reboot, so after a power loss nothing is left
+// that could ever retire such a record.
 func (c Creator) CreateBound(ctx context.Context, spec Spec, mount func(Record) error) Result {
 	result := Result{State: NotStarted}
 	if err := spec.validate(); err != nil {
@@ -168,14 +177,18 @@ func (c Creator) CreateBound(ctx context.Context, spec Spec, mount func(Record) 
 		result.Err = fmt.Errorf("read mount intent: %w", err)
 		return result
 	}
-	if old != nil && old.State != Retired {
+	before, err := c.Observe(ctx)
+	if old != nil && old.State != Retired && (err != nil || !validSnapshot(before) || before.BootID == old.BootID) {
 		result.State = InFlight
 		result.Record = old
 		result.OperationID = old.OperationID
-		result.Err = errors.New("prior mount transaction requires broker reconciliation")
+		if old.State == Observed && err == nil && validSnapshot(before) {
+			result.Err = errors.New("the last mount of this volume has not ended yet; JuiceMount tries again by itself; if this lasts, restart the Mac")
+			return result
+		}
+		result.Err = errors.New("prior mount transaction requires broker reconciliation: the last mount of this volume did not end cleanly, and its mount command may still be running; restart the Mac to use this volume again")
 		return result
 	}
-	before, err := c.Observe(ctx)
 	if err != nil || !validSnapshot(before) {
 		result.State = Unknown
 		result.Err = fmt.Errorf("pre-mount observation unavailable: %w", observationError(err))
@@ -316,8 +329,7 @@ func openJournal(directory, mountPath string) (*journal, error) {
 	if err := privateFile(j.dir, true); err != nil {
 		return fail(err)
 	}
-	sum := sha256.Sum256([]byte(strings.ToLower(mountPath)))
-	j.name = hex.EncodeToString(sum[:]) + ".json"
+	j.name = journalName(mountPath)
 	j.lock, err = privatefile.OpenAt(j.dir, j.name+".lock", os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return fail(err)
@@ -326,14 +338,18 @@ func openJournal(directory, mountPath string) (*journal, error) {
 		return fail(err)
 	}
 	if err := unix.Flock(int(j.lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return fail(fmt.Errorf("mount transaction in flight: %w", err))
+		return fail(fmt.Errorf("%w: %w", ErrJournalBusy, err))
 	}
-	// The lock's name is persistent and is never removed on Close.
+	if err := lockStillNamed(j.dir, j.lock, j.name+".lock"); err != nil {
+		return fail(err)
+	}
+	// The lock's name is persistent and is never removed on Close. Only
+	// TakeOverJournal replaces it.
 	return j, nil
 }
 func (j *journal) close() {
 	if j.lock != nil {
-		_ = j.lock.Close()
+		_ = privatefile.CloseLock(j.lock)
 	}
 	if j.dir != nil {
 		_ = j.dir.Close()

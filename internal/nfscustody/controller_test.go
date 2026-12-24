@@ -28,6 +28,13 @@ func requireDarwinNativeTarget(t *testing.T) {
 	}
 }
 
+// reopenFolderAtEnd: a mount folder is closed to writing, and TempDir cannot
+// remove the marker in a closed folder.
+func reopenFolderAtEnd(t *testing.T, path string) {
+	t.Helper()
+	t.Cleanup(func() { _ = os.Chmod(path, 0700) })
+}
+
 func noMountController(t *testing.T) (*Controller, mountbroker.Creator, mountbroker.Spec) {
 	t.Helper()
 	root := t.TempDir()
@@ -36,6 +43,7 @@ func noMountController(t *testing.T) (*Controller, mountbroker.Creator, mountbro
 		t.Fatal(err)
 	}
 	spec := mountbroker.Spec{MountPath: filepath.Join(root, "volume"), Source: "127.0.0.1:/jm-0123456789abcdef0123456789abcdef", Endpoint: "127.0.0.1:12049", ExportPath: "/jm-0123456789abcdef0123456789abcdef", MetadataPath: filepath.Join(root, "meta.db")}
+	reopenFolderAtEnd(t, spec.MountPath)
 	creator := mountbroker.Creator{Directory: journal, Observe: func(context.Context) (mounttable.Snapshot, error) {
 		return mounttable.Snapshot{Version: 1, BootID: "boot", Entries: []mounttable.MountEntry{}}, nil
 	}}

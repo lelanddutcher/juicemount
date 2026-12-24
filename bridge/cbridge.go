@@ -243,6 +243,15 @@ func (f *nfsMountFlights) end() {
 	f.mu.Unlock()
 }
 
+func (f *nfsMountFlights) busy() bool {
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.active > 0
+}
+
 func (f *nfsMountFlights) retire(deadline time.Duration) bool {
 	if f == nil {
 		return true
@@ -257,6 +266,16 @@ func (f *nfsMountFlights) retire(deadline time.Duration) bool {
 	case <-time.After(deadline):
 		return false
 	}
+}
+
+// readmit undoes retire after a teardown that changed nothing.
+func (f *nfsMountFlights) readmit() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.retired = false
+	f.mu.Unlock()
 }
 
 func (f *nfsMountFlights) isRetired() bool {
@@ -1106,7 +1125,13 @@ func NFSServerStart(configJSON *C.char) *C.char {
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	return nfsServerStartSerialized(configJSON, nil)
+	if addr := runningServerAddress(C.GoString(configJSON)); addr != "" {
+		bringBackEjected()
+		return C.CString(addr) // for example back by itself after a crash
+	}
+	return C.CString(settleThenStart(C.GoString(configJSON), func() string {
+		return takeCString(nfsServerStartSerialized(configJSON, nil))
+	}))
 }
 
 //export NFSServerStartAutomatic
@@ -1114,15 +1139,9 @@ func NFSServerStartAutomatic(configJSON *C.char) *C.char {
 	if serviceClientBuild {
 		return forwardServiceText("start-automatic", []string{C.GoString(configJSON)}, nil)
 	}
-	globalLifecycleMu.Lock()
-	defer globalLifecycleMu.Unlock()
-	servingDesiredMu.Lock()
-	_, err := readServingDesired()
-	servingDesiredMu.Unlock()
-	if !errors.Is(err, os.ErrNotExist) {
-		return C.CString("automatic_start_superseded")
-	}
-	return nfsServerStartSerialized(configJSON, nil)
+	return C.CString(startServingAutomatically(C.GoString(configJSON), func() string {
+		return takeCString(nfsServerStartSerialized(configJSON, nil))
+	}))
 }
 
 // The listener's recovery worker may call this once after it has rechecked
@@ -1150,11 +1169,11 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		}
 	}()
 
+	if globalServer != nil && !globalStopPending {
+		return C.CString("error: server already running")
+	}
 	if globalStopPending || globalNFSController != nil {
 		return C.CString("error: previous shutdown is incomplete; retry Stop before starting again")
-	}
-	if globalServer != nil {
-		return C.CString("error: server already running")
 	}
 
 	// Reset the /stop gate so the next /stop in this process lifetime
@@ -2771,6 +2790,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// their own goroutine AFTER the boot wiring, taking globalMu only for
 	// the globalMountPath publish; the prompt itself is bounded (180s) in
 	// mountNFSWithPrompt. Boot never waits on a human again.
+	settleEjectionAtStart()
 	bootMounted := recordExistingBootNFSMount(cfg.MountPoint, inspectConfiguredNFSMount)
 	if cfg.MountPoint != "" && !bootNFSMountAllowed(cfg.FUSEPath, bootFUSEReady, startedOffline) {
 		// Never publish an ONLINE loopback NFS volume over an unverified/partial
@@ -2791,7 +2811,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			globalMountPath = cfg.MountPoint
 		} else {
 			mountAddr, mountExportPath, mountPoint := srv.Addr(), srv.ExportPath(), cfg.MountPoint
-			flights := globalMountFlights
+			flights, unattended := globalMountFlights, servingStartUnattended(recovery)
 			go func() {
 				// Share the same process-wide mount flight as /mount-now and
 				// absent-mount recovery. With immediate recovery enabled, the
@@ -2830,7 +2850,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 				if flights.isRetired() {
 					return
 				}
-				if err := mountNFSWithPrompt(mountAddr, mountExportPath, mountPoint); err != nil {
+				if err := mountAtStart(unattended, mountAddr, mountExportPath, mountPoint); errors.Is(err, errVolumeEjected) {
+					return
+				} else if err != nil {
 					jmlog.Error("nfs mount incomplete; original operation retained", "mount_point", mountPoint, "error", err)
 					return
 				}
@@ -2851,6 +2873,13 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			"fuse_path", cfg.FUSEPath)
 	}
 
+	if directLevel && globalDirectEngine != nil && engineHelperAllowed() {
+		// The same for the helper at direct, which starts in the background.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _ = globalDirectEngine.WaitReady(ctx)
+		cancel()
+	}
+
 	redisAddr, _, _ := metadata.ParseRedisURL(cfg.RedisURL)
 	jmlog.Info("BOOT-TRACE: step-7 pre-monitor")
 	globalMonitor = health.New(health.Config{
@@ -2860,15 +2889,12 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		FUSEPath:      cfg.FUSEPath,
 		NFSMountPoint: cfg.MountPoint,
 	})
-	if selectedOwner != nil {
-		// The serving process has no child or Link node. Query only its
-		// selected owner for the original Wait and complete mount identity.
-		globalMonitor.SetOwnedFUSEProbe(selectedOwner.fuseEvidence)
-	} else if globalFUSE != nil {
-		manager := globalFUSE
-		globalMonitor.SetOwnedFUSEProbe(manager.SteadyEvidence)
-	} else if directLevel && globalDirectEngine != nil {
-		globalMonitor.SetOwnedFUSEProbe(serve.DirectHelperEvidence(globalDirectEngine))
+	var directEngine *enginehost.Supervisor
+	if directLevel {
+		directEngine = globalDirectEngine
+	}
+	if probe := juiceFSHealthProbe(directEngine, selectedOwner, globalFUSE); probe != nil {
+		globalMonitor.SetOwnedFUSEProbe(probe)
 	}
 	// L1 (2026-08-06): the network-change grace period had NEVER FIRED in the
 	// shipping app.
@@ -2967,6 +2993,8 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		// is up, the monitor uses the same controller path as boot. Shares
 		// /mount-now's single-flight CAS; retained custody refuses a new birth.
 		globalMonitor.SetNFSServerAddr(srv.Addr())
+		globalMonitor.SetNFSEjection(volumeEjection{flights})
+		srv.Handler().SetOnUnmounted(globalMonitor.NoteNFSGoodbye)
 		globalMonitor.EnableNFSAbsentRemount(func() error {
 			if !mountNowInFlight.CompareAndSwap(false, true) {
 				return fmt.Errorf("mount already in flight")
@@ -3449,6 +3477,7 @@ func recordAndConfirmNFSMount(mountPoint string) {
 	globalMu.Unlock()
 	generation := globalNFSWriteGeneration.Load()
 	if mon != nil {
+		mon.NoteNFSMounted()
 		confirmNFSMountReady(mon, mountPoint, generation)
 		return
 	}
@@ -3462,6 +3491,7 @@ func recordAndConfirmNFSMount(mountPoint string) {
 			candidate := globalMonitor
 			globalMu.Unlock()
 			if candidate != nil {
+				candidate.NoteNFSMounted()
 				confirmNFSMountReady(candidate, mountPoint, generation)
 				return
 			}
@@ -3499,7 +3529,7 @@ func NFSServerStop() C.int {
 func stopServerLocked() bool {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	if _, err := stopServingDesired(); err != nil {
+	if _, err := recordServingStop(stopByUser); err != nil {
 		jmlog.Error("soft stop desired state unavailable", "error", err)
 		return false
 	}
@@ -3685,6 +3715,7 @@ func closeServerResourcesSerialized() {
 			_ = eng.Close() // the helper itself outlives a soft stop
 		}
 		warmupReset()
+		lastMountProblem.Store(nil)
 	}
 	if metricsSrv != nil {
 		jmlog.Info("shutdown step", "component", "metricsSrv.Stop")
@@ -3797,7 +3828,7 @@ func NFSServerStopMount() C.int {
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	if _, err := stopServingDesired(); err != nil {
+	if _, err := recordServingStop(stopByUser); err != nil {
 		jmlog.Error("StopMount desired state unavailable", "error", err)
 		return 0
 	}
@@ -3911,6 +3942,23 @@ func pendingSymlinksClearAfterUnmount(store *metadata.Store) bool {
 	return true
 }
 
+// pendingChangesBlockStop decides, before anything is unmounted, whether an
+// ordinary shutdown must refuse.
+func pendingChangesBlockStop() bool {
+	globalMu.Lock()
+	spool, store, sweepDone := globalSpool, globalStore, globalSpoolSweepDone
+	globalMu.Unlock()
+	if sweepDone != nil {
+		select {
+		case <-sweepDone:
+		default:
+			jmlog.Warn("shutdown cannot verify spool while boot sweep is active")
+			return true
+		}
+	}
+	return !spoolClearAfterUnmount(spool) || !pendingSymlinksClearAfterUnmount(store)
+}
+
 func unmountAndClearNFS(mountPath string, unmount func(string) bool) bool {
 	if !unmount(mountPath) {
 		return false
@@ -3926,7 +3974,7 @@ func unmountAndClearNFS(mountPath string, unmount func(string) bool) bool {
 // Test seam for lifecycle outcomes; production always uses the manager's
 // complete observation and exact-child settlement, never a pathname unmount.
 var stopManagedFUSE = (*health.FUSEManager).Stop
-var recoverShutdownOwner = recoverServingShutdownOwner
+var recoverShutdownOwner = recoverOrSettleShutdownOwner
 var stopSelectedOwner = (*ownerFacade).stop
 
 // Typed reasons behind shutdown's Boolean C result. The C ABI stays 1 = done,
@@ -3935,6 +3983,8 @@ var stopSelectedOwner = (*ownerFacade).stop
 const (
 	shutdownReasonComplete                 = "complete"
 	shutdownReasonIncomplete               = "incomplete"
+	shutdownReasonUploadsPending           = "uploads_pending" // refused before any change
+	shutdownReasonEarlierSession           = "earlier_session_alive" // its owner is gone, but something of it is still there
 	shutdownReasonFUSERetained             = "fuse_or_link_retained"
 	shutdownReasonFUSEAdmissionPending     = "fuse_admission_pending"
 	shutdownReasonNetworkVolumesNotGranted = "network_volumes_permission_denied"
@@ -3984,11 +4034,19 @@ func fuseRetainedOutcome(stopResult, fallback string) shutdownOutcome {
 	return shutdownOutcome{Reason: reason, Detail: detail}
 }
 
-func shutdownServer(allowPending bool) C.int {
+func shutdownServer(allowPending bool) C.int { return shutdownServerFor(stopByUser, allowPending) }
+
+func shutdownServerFor(reason stopReason, allowPending bool) C.int {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
+	// Decide first, then act: a refusal for unfinished uploads leaves the
+	// volume mounted, the intent unchanged and Mount Now working.
+	if !allowPending && pendingChangesBlockStop() {
+		recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonUploadsPending})
+		return 0
+	}
 	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
-	if _, err := stopServingDesired(); err != nil {
+	if _, err := recordServingStop(reason); err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
 		return 0
 	}
@@ -4013,6 +4071,7 @@ func shutdownServer(allowPending bool) C.int {
 		recovered, err := recoverShutdownOwner()
 		if err != nil {
 			jmlog.Error("shutdown original owner custody unavailable", "error", err)
+			recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonEarlierSession, Detail: err.Error()})
 			return 0
 		}
 		if recovered != nil {
@@ -4060,23 +4119,10 @@ func shutdownServer(allowPending bool) C.int {
 			return 0
 		}
 	}
-	if !allowPending {
-		globalMu.Lock()
-		spool := globalSpool
-		store := globalStore
-		sweepDone := globalSpoolSweepDone
-		globalMu.Unlock()
-		if sweepDone != nil {
-			select {
-			case <-sweepDone:
-			default:
-				jmlog.Warn("shutdown cannot verify spool while boot sweep is active")
-				return 0
-			}
-		}
-		if !spoolClearAfterUnmount(spool) || !pendingSymlinksClearAfterUnmount(store) {
-			return 0
-		}
+	if !allowPending && pendingChangesBlockStop() {
+		// Saved between the check above and the unmount. The volume is already
+		// gone, so finish: the change is on this Mac and uploads after the next Start.
+		jmlog.Warn("changes arrived during shutdown; they stay queued and upload after the next Start")
 	}
 
 	// Settle handler/drainer/callback work, but keep stores, Link and the
@@ -4156,6 +4202,9 @@ func shutdownServer(allowPending bool) C.int {
 	if node := takeGlobalLinkNode(); node != nil {
 		jmlog.Info("shutdown step", "component", "LinkNode.Stop")
 		node.Stop()
+	}
+	if reason == stopByUser {
+		releaseFolderAfterStop()
 	}
 
 	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})
@@ -8091,7 +8140,7 @@ func handleStopHTTP(w http.ResponseWriter, r *http.Request) {
 	admitted := stopInProgress.CompareAndSwap(false, true)
 	if admitted {
 		var err error
-		stopRevision, err = stopServingDesired()
+		stopRevision, err = recordServingStop(stopByUser)
 		if err != nil {
 			stopInProgress.Store(false)
 			globalLifecycleMu.Unlock()

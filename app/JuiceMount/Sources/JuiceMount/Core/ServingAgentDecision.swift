@@ -24,28 +24,88 @@ enum ServingServiceProbe: Int, Equatable {
 /// What ensureServiceAvailable does after a readiness poll times out.
 enum ServingRecoveryStep: Equatable {
     case ready
-    /// Unregister then register once more, then poll once more.
-    case reRegisterOnce
+    /// Unregister, register, then wait for an answer.
+    case registerAgain
     case fail(String)
+}
+
+/// Which of the bundled LaunchAgent files this copy of the app registers. Both
+/// have the same label, so launchd never runs two services.
+enum ServingAgentPlist {
+    /// Names the program by its absolute path in /Applications. That also starts
+    /// where macOS stored the registration without its app.
+    static let standard = "com.juicemount.serving.plist"
+    /// Names it relative to the app, for a copy in another folder: the absolute
+    /// path would start another copy, or nothing.
+    static let inPlace = "com.juicemount.serving-in-place.plist"
+
+    static let home = "/Applications/JuiceMount.app"
+
+    /// nil: a service must not be registered from there, because the program is
+    /// gone soon. macOS runs a downloaded app from a temporary copy, and a disk
+    /// image is ejected.
+    static func choose(appPath: String, readOnlyVolume: Bool) -> String? {
+        if appPath == home { return standard }
+        return readOnlyVolume || appPath.contains("/AppTranslocation/") ? nil : inPlace
+    }
+
+    static let wrongPlacePrefix = "JuiceMount cannot start from a disk image or a temporary copy."
+    static let wrongPlaceMessage = wrongPlacePrefix + " Move JuiceMount to the Applications folder, open it there, then click Start. Nothing was changed."
 }
 
 enum ServingAgentDecision {
     static let occupiedMessage = "The background service belongs to another app build or is busy. Existing storage has been retained; Start was not sent. Quit any other JuiceMount copy, or toggle JuiceMount off and on in System Settings → General → Login Items & Extensions."
-    static let unreachableMessage = "The background service is unavailable: macOS reports it enabled, but it did not start even after re-registering. Toggle JuiceMount off and on in System Settings → General → Login Items & Extensions, or reinstall the app. Start was not sent."
+    /// RemediationAlert offers the Login Items page for a text that starts so.
+    static let loginItemsPrefix = "macOS did not start JuiceMount's background service."
+    static let unreachableMessage = loginItemsPrefix + " Open System Settings → General → Login Items & Extensions and switch JuiceMount off and on. Or restart the Mac. Then click Start. Nothing was changed."
+    static let approvalMessage = "Allow JuiceMount in System Settings → General → Login Items & Extensions to start its background service. Then click Start."
+    static let noAnswerMessage = "macOS is still checking JuiceMount and has not answered. Wait a minute, then click Start. If this repeats, restart the Mac."
+
+    /// Shown while the app waits.
+    static let checkingStatus = "macOS is checking the app. This can take a few minutes."
+    static let registeringAgainStatus = "macOS did not start the background service. Registering it again…"
+
+    static func offersLoginItems(_ text: String) -> Bool {
+        text.hasPrefix(loginItemsPrefix) || text.hasPrefix(approvalMessage)
+    }
+
+    /// Seconds a new registration gets. launchd can refuse the first start
+    /// (exit 78) and tries again 10 s later; then macOS checks the new program.
+    /// Registering again within that time ends the start that would have worked.
+    static let startTime = 25.0
+
+    /// Seconds to wait for the service before the cure.
+    static func firstWait(sinceRegistration seconds: Double?) -> Double {
+        max(5, startTime - (seconds ?? startTime))
+    }
+
+    /// macOS stores JuiceMount's background items for the helper (all users) and
+    /// for the agent (this user). When the helper comes first on a new Mac, the
+    /// agent's record can miss its app, and launchd refuses it (exit 78) until a
+    /// restart. So the agent is registered first. Never while anything answers.
+    static func registersBeforeHelper(agentStatus: SMAppService.Status?, probe: ServingServiceProbe) -> Bool {
+        probe == .unreachable && (agentStatus == .notRegistered || agentStatus == .notFound)
+    }
 
     /// Decision after a readiness poll ended. Self-heal (unregister + register)
-    /// is allowed only for an enabled-but-dead registration (stale BTM entry
-    /// or unloaded launchd job), exactly once per call, and NEVER while
-    /// anything answers control.sock: that could be a live mount.
-    static func recovery(agentStatus: SMAppService.Status, probe: ServingServiceProbe, alreadyReRegistered: Bool) -> ServingRecoveryStep {
+    /// is allowed only for an enabled-but-dead registration, also one that this
+    /// call made itself, and NEVER while anything answers control.sock: that
+    /// could be a live mount. One time within one Start: more do not help, and
+    /// this one does not heal a first start on a new Mac (registersBeforeHelper).
+    static func recovery(agentStatus: SMAppService.Status?, probe: ServingServiceProbe, curesUsed: Int) -> ServingRecoveryStep {
         switch probe {
         case .ready:
             return .ready
         case .buildMismatchOrBusy:
             return .fail(occupiedMessage)
         case .unreachable:
-            if agentStatus == .enabled && !alreadyReRegistered { return .reRegisterOnce }
-            return .fail(unreachableMessage)
+            switch agentStatus {
+            case .none: return .fail(noAnswerMessage)
+            case .requiresApproval: return .fail(approvalMessage)
+            case .enabled where curesUsed == 0:
+                return .registerAgain
+            default: return .fail(unreachableMessage)
+            }
         }
     }
 
@@ -64,7 +124,7 @@ enum ServingAgentDecision {
                 ? "macOS could not find the JuiceMount background service in this app bundle. Reinstall the complete app bundle."
                 : "The JuiceMount background service could not be registered.")
         case .requiresApproval:
-            return .fail("Allow JuiceMount in System Settings → General → Login Items & Extensions to start its background service.")
+            return .fail(approvalMessage)
         @unknown default:
             return .fail("The JuiceMount background service has an unknown approval state.")
         }

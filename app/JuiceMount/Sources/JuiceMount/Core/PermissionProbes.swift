@@ -29,17 +29,24 @@ enum PermissionProbes {
     static let probeTimeout: TimeInterval = 3
 
     /// Run all three checks concurrently. Worst case ≈ `probeTimeout`.
-    static func run(redisURL: String, volumePath: String, serviceReportsLocalNetwork: Bool) async -> PermissionReport {
+    static func run(redisURL: String, volumePath: String, serviceReportsLocalNetwork: Bool, serviceReachesBackend: Bool) async -> PermissionReport {
         async let volume = VolumeAccessProbe.probe(path: volumePath, timeout: probeTimeout)
         async let dial = probeLocalNetwork(redisURL: redisURL)
+        // On its own thread: macOS can take minutes to answer.
+        async let status: SMAppService.Status? = withCheckedContinuation { (done: CheckedContinuation<SMAppService.Status?, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                done.resume(returning: ServingService.approvalStatus(within: probeTimeout))
+            }
+        }
         let approval = PermissionClassifier.serviceApproval(
-            ServingService.approvalStatus, isolated: AppIsolation.active != nil)
+            await status, isolated: AppIsolation.active != nil)
         let (dialOutcome, privateTarget) = await dial
         return PermissionReport(
             networkVolumes: PermissionClassifier.networkVolumes(await volume),
             localNetwork: PermissionClassifier.localNetwork(
                 dialOutcome, privateTarget: privateTarget,
-                serviceReportsPermission: serviceReportsLocalNetwork),
+                serviceReportsPermission: serviceReportsLocalNetwork,
+                serviceReachesBackend: serviceReachesBackend),
             serviceApproval: approval)
     }
 

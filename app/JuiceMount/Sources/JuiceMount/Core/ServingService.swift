@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import os
 import ServiceManagement
@@ -9,7 +10,15 @@ import JuiceMountCore
 enum ServingService {
     private static let lock = NSLock()
     private static let log = Logger(subsystem: "com.juicemount.app", category: "ServingService")
-    private static let agent = SMAppService.agent(plistName: "com.juicemount.serving.plist")
+    private static let plist: String? = {
+        let app = Bundle.main.bundleURL
+        let readOnly = try? app.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly
+        return ServingAgentPlist.choose(appPath: app.standardizedFileURL.path, readOnlyVolume: readOnly ?? false)
+    }()
+    private static let agent = SMAppService.agent(plistName: plist ?? ServingAgentPlist.standard)
+    /// What this copy registered while it lay in another folder, or as an older version.
+    private static let otherAgent = SMAppService.agent(
+        plistName: plist == ServingAgentPlist.inPlace ? ServingAgentPlist.standard : ServingAgentPlist.inPlace)
 
     enum Failure: LocalizedError {
         case unavailable(String)
@@ -18,9 +27,26 @@ enum ServingService {
         }
     }
 
+    // Two askers: the Setup Assistant may ask before this app registers its
+    // agent, and Start must not take that older answer for a new one.
+    private static let setupStatus = SlowAnswer { ServingService.agent.status }
+    private static let startStatus = SlowAnswer { ServingService.agent.status }
+
     /// Read-only LaunchAgent approval state for the Setup Assistant's
-    /// "Background service" row. Reading status never registers anything.
-    static var approvalStatus: SMAppService.Status { agent.status }
+    /// "Background service" row; nil while macOS does not answer. Reading status
+    /// never registers anything. Blocks up to `seconds`; call off the main thread.
+    static func approvalStatus(within seconds: Double) -> SMAppService.Status? {
+        setupStatus.value(within: seconds)
+    }
+
+    /// The agent's status for Start. Says so when macOS takes its time; nil when
+    /// it gave no answer within about three minutes.
+    private static func agentStatus() -> SMAppService.Status? {
+        if let status = startStatus.value(within: 3) { return status }
+        handOverContext?.show(ServingAgentDecision.checkingStatus)
+        defer { handOverContext?.show(nil) }
+        return startStatus.value(within: 180)
+    }
 
     /// Result of asking for a force-eject of the busy volume on Quit.
     typealias EjectRequestResult = UnmountHelperDecision.EjectResult
@@ -72,9 +98,18 @@ enum ServingService {
     /// it and offers "Open Login Items…". Never touches a running mount.
     /// Throws UnmountHelperGateError (its text starts with the gate prefix).
     static func ensureHelperAllowsMount() throws {
-        try UnmountHelperService.shared.ensureAllowsMount(
-            isolated: AppIsolation.active != nil,
-            mountActive: NFSServerIsRunning() != 0)
+        let gate = SlowAnswer { Result {
+            try UnmountHelperService.shared.ensureAllowsMount(
+                isolated: AppIsolation.active != nil,
+                mountActive: NFSServerIsRunning() != 0)
+        } }
+        if let answer = gate.value(within: 10) { return try answer.get() }
+        handOverContext?.show(ServingAgentDecision.checkingStatus)
+        defer { handOverContext?.show(nil) }
+        guard let answer = gate.value(within: 180) else {
+            throw Failure.unavailable(ServingAgentDecision.noAnswerMessage)
+        }
+        try answer.get()
     }
 
     /// Called on a background work queue before Start or Link pairing. Readiness
@@ -88,6 +123,28 @@ enum ServingService {
             forMount: forMount,
             service: ensureServiceAvailable,
             helper: ensureHelperAllowsMount)
+    }
+
+    /// When this app registered the agent; guarded by `lock`.
+    nonisolated(unsafe) private static var registeredAt: TimeInterval?
+
+    private static func register() throws {
+        if otherAgent.status == .enabled { try? otherAgent.unregister() }
+        try agent.register()
+        registeredAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// Right before the eject helper is registered, by Setup, by a Start or by
+    /// `--prepare-eject-helper`. See ServingAgentDecision.registersBeforeHelper.
+    /// A Start that holds the lock registers the agent itself. Blocking.
+    static func registerBeforeHelper() {
+        guard AppIsolation.active == nil, plist != nil, NFSServerUsesServingService() != 0, lock.try() else { return }
+        defer { lock.unlock() }
+        guard ServingAgentDecision.registersBeforeHelper(
+            agentStatus: agentStatus(), probe: ServingServiceProbe(rawStatus: NFSServerServiceStatus())) else { return }
+        do { try register() } catch {
+            log.warning("register before the helper failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private static func ensureServiceAvailable() throws {
@@ -107,17 +164,26 @@ enum ServingService {
             } while ProcessInfo.processInfo.systemUptime < deadline
             throw Failure.unavailable("The isolated background service is unavailable; Start was not sent.")
         }
+        // A service that answers needs nothing from macOS.
+        if ServingServiceProbe(rawStatus: NFSServerServiceStatus()) == .ready { return }
+        guard plist != nil else { throw Failure.unavailable(ServingAgentPlist.wrongPlaceMessage) }
+        defer { handOverContext?.show(nil) }
         var attemptedRegister = false
         var registerError: Error?
         decide: while true {
-            switch ServingAgentDecision.step(for: agent.status, attemptedRegister: attemptedRegister) {
+            guard let status = agentStatus() else {
+                throw Failure.unavailable(ServingAgentDecision.noAnswerMessage)
+            }
+            switch ServingAgentDecision.step(for: status, attemptedRegister: attemptedRegister) {
             case .ready:
                 break decide
             case .register:
                 attemptedRegister = true
+                handOverContext?.show(ServingAgentDecision.checkingStatus)
                 // A simultaneous registration may have succeeded; the next
                 // pass inspects the actual status instead of retrying blindly.
-                do { try agent.register() } catch { registerError = error }
+                do { try register() } catch { registerError = error }
+                handOverContext?.show(nil)
             case .fail(let message):
                 if let registerError {
                     throw Failure.unavailable("\(message) (\(registerError.localizedDescription))")
@@ -126,37 +192,159 @@ enum ServingService {
             }
         }
         // SMAppService can report .enabled for an orphaned BTM entry or an
-        // unloaded launchd job. If nothing answers control.sock, re-register
-        // exactly once. If anything answers (another build, busy), refuse and
-        // leave the registration alone: a mount may be live behind it.
-        var probe = pollServiceStatus(seconds: 5)
-        // A registration made moments ago by the loop above is not retried.
-        var reRegistered = attemptedRegister
+        // unloaded launchd job, also right after a first registration. If
+        // nothing answers control.sock, register again (ServingAgentDecision
+        // .recovery). If another build answers, this is the first launch after an
+        // update: finish the hand-over. A busy service of this build keeps its
+        // registration: a mount may be live behind it.
+        var probe = pollServiceStatus(seconds: ServingAgentDecision.firstWait(
+            sinceRegistration: registeredAt.map { ProcessInfo.processInfo.systemUptime - $0 }))
+        var curesUsed = 0
+        var earlierExits = 0
         while true {
-            switch ServingAgentDecision.recovery(agentStatus: agent.status, probe: probe, alreadyReRegistered: reRegistered) {
+            let status = probe == .unreachable ? agentStatus() : .enabled
+            switch ServingAgentDecision.recovery(agentStatus: status, probe: probe, curesUsed: curesUsed) {
             case .ready:
                 return
-            case .reRegisterOnce:
-                reRegistered = true
+            case .registerAgain:
+                curesUsed += 1
                 // Re-check right before the destructive step.
                 let latest = ServingServiceProbe(rawStatus: NFSServerServiceStatus())
                 guard latest == .unreachable else {
                     probe = latest
                     continue
                 }
-                do {
-                    try agent.unregister()
-                } catch {
-                    log.warning("ServingService self-heal unregister failed (continuing to register): \(error.localizedDescription, privacy: .public)")
+                handOverContext?.show(ServingAgentDecision.registeringAgainStatus)
+                guard registerAgain() else {
+                    throw Failure.unavailable(ServingAgentDecision.unreachableMessage)
                 }
-                do { try agent.register() } catch {
-                    throw Failure.unavailable("\(ServingAgentDecision.unreachableMessage) (\(error.localizedDescription))")
-                }
-                probe = pollServiceStatus(seconds: 5)
+                probe = pollServiceStatus(seconds: ServingAgentDecision.startTime)
+                NFSBridge.appLog("the background service did not start; after a new registration: \(probe)")
             case .fail(let message):
-                throw Failure.unavailable(message)
+                guard HandOverDecision.mayBegin(
+                    otherBuildAnswers: probe == .buildMismatchOrBusy, earlierExits: earlierExits,
+                    otherCopies: otherCopies()),
+                    finishHandOver(earlierExits: earlierExits) else {
+                    throw Failure.unavailable(message)
+                }
+                earlierExits += 1
+                curesUsed = 0
+                // launchd waits up to 10 s before it starts a job again.
+                probe = pollServiceStatus(seconds: 20)
             }
         }
+    }
+
+    /// Where the previous version's volume and upload queue are found, and who
+    /// shows what a Start waits for. Set once by ServerController.
+    struct HandOverContext: Sendable {
+        let mountPoint: String
+        let metricsAddr: String
+        let show: @Sendable (String?) -> Void
+    }
+    nonisolated(unsafe) static var handOverContext: HandOverContext?
+
+    /// Other running copies of this app. The copy that an updater replaced may
+    /// take a few seconds to go away.
+    private static func otherCopies() -> Int {
+        guard let id = Bundle.main.bundleIdentifier else { return 0 }
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while true {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+                .filter { $0.processIdentifier != getpid() && !$0.isTerminated }.count
+            if others == 0 || ProcessInfo.processInfo.systemUptime > deadline { return others }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+    }
+
+    /// After an update the previous build's service may still run. Get it to
+    /// release its volume and end, and wait as long as an upload or an open
+    /// file needs. True when a new service is due; false when nothing is known.
+    private static func finishHandOver(earlierExits: Int) -> Bool {
+        let context = handOverContext
+        defer { context?.show(nil) }
+        var stopVolume = false
+        var unclear = 0
+        var filesUnknownSince: TimeInterval?
+        var refusedSince: TimeInterval?
+        var lastReason = ""
+        while true {
+            let reply = NFSBridge.handOver(stopVolume: stopVolume)
+            stopVolume = false
+            log.info("hand-over: \(reply.state, privacy: .public) \(reply.waitingFor ?? "", privacy: .public)")
+            if reply.refusedRelease {
+                refusedSince = refusedSince ?? ProcessInfo.processInfo.systemUptime
+                let reason = "\(reply.waitingFor ?? "") \(reply.reason ?? "")"
+                if reason != lastReason { NFSBridge.appLog("the previous version kept its volume: \(reason)") }
+                lastReason = reason
+            }
+            switch HandOverDecision.next(reply, earlierExits: earlierExits) {
+            case .waitForNewService:
+                return true
+            case .registerAgain:
+                return registerAgain()
+            case .checkVolume:
+                guard let context else { return false }
+                let spool = NFSBridge.spoolStatus(metricsAddr: context.metricsAddr)
+                let running = spool.map { Int($0.inProgress) }
+                let apps = openApps(on: context.mountPoint)
+                let now = ProcessInfo.processInfo.systemUptime
+                if HandOverDecision.endsPrevious(
+                    refusedFor: refusedSince.map { now - $0 },
+                    uploads: spool.map { Int($0.inProgress) + $0.pendingFiles + $0.pendingSymlinks }, openIn: apps,
+                    volumeMounted: MountTable.isMounted(context.mountPoint, within: 2)) {
+                    context.show(HandOverDecision.endingPrevious)
+                    NFSBridge.appLog("ending the previous version's service: it cannot release its volume, no file is open and no upload waits")
+                    return registerAgain()
+                }
+                filesUnknownSince = apps == nil ? filesUnknownSince ?? now : nil
+                if let reason = HandOverDecision.holdsVolume(
+                    runningUploads: running, openIn: apps, unknownFor: now - (filesUnknownSince ?? now)) {
+                    context.show(reason)
+                    Thread.sleep(forTimeInterval: 3)
+                } else {
+                    stopVolume = true
+                }
+            case .wait(let reason):
+                context?.show(reason)
+                Thread.sleep(forTimeInterval: 3)
+            case .refuse:
+                // One lost answer is not a decision; three are.
+                unclear += 1
+                if reply.state == "same-build" || unclear >= 3 { return false }
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+    }
+
+    /// The apps with a file or folder open on the volume; nil when unknown.
+    private static func openApps(on mountPoint: String) -> [String]? {
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var apps: [String]?
+        Task.detached {
+            if let census = await VolumeHolders.census(path: mountPoint) {
+                apps = census.fileApps + census.folderApps
+            }
+            done.signal()
+        }
+        done.wait()
+        return apps
+    }
+
+    /// Unregister ends the idle previous service; register starts this build's.
+    /// macOS can refuse to register for a moment after an unregister.
+    private static func registerAgain() -> Bool {
+        do { try agent.unregister() } catch {
+            log.warning("unregister failed (continuing to register): \(error.localizedDescription, privacy: .public)")
+        }
+        for _ in 0..<5 {
+            do { try register(); return true } catch {
+                log.warning("register failed: \(error.localizedDescription, privacy: .public)")
+                if agentStatus() == .enabled { return true }
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+        return false
     }
 
     /// Polls the read-only status until the service is ready or the budget

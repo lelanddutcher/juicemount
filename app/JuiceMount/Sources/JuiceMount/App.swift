@@ -82,9 +82,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSUpdateDynamicServices()
         }
 
-        // Auto-start the server on launch — saves the user a click.
-        // If they want to manually control start/stop, they can quit and
-        // start it from the popover instead. Most-common case is auto-start.
+        // Start the volume on launch, unless the user's own Stop ended it.
+        // Quit, logout, restart, update, a crash and a power loss all bring it
+        // back (bridge/serving_lifecycle.go decides).
         //
         // LB-1 onboarding gate: instead of auto-starting into a dead-end
         // "Disconnected", first-run (hasCompletedOnboarding == false) or a
@@ -116,6 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.startOnFirstLaunchIfEligible()
                 }
             }
+        } else {
+            Task.detached { NFSBridge.appLaunched() }
         }
     }
 
@@ -190,8 +192,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
         quitCheckInFlight = true
-        checkSpoolForQuit(metricsAddr: server?.preferences.metricsAddr ?? "127.0.0.1:11050")
+        decideQuit()
         return .terminateLater
+    }
+
+    /// Ask the service over its private socket whether anything is connected.
+    /// The control port is closed while the volume is stopped, so its silence
+    /// must not raise "Can't verify the upload queue" and block a Mac restart.
+    private func decideQuit() {
+        let metricsAddr = server?.preferences.metricsAddr ?? "127.0.0.1:11050"
+        let mountPoint = server?.preferences.mountPoint ?? ""
+        Task { @MainActor in
+            let step = await Task.detached {
+                QuitDecision.next(state: NFSBridge.quitState, volumeMounted: { MountTable.isMounted(mountPoint, within: 2) })
+            }.value
+            switch step {
+            case .quitNow:
+                self.quitCheckInFlight = false
+                NSApp.reply(toApplicationShouldTerminate: true)
+            case .disconnect:
+                self.runShutdownForQuit()
+            case .askAboutUploads:
+                self.checkSpoolForQuit(metricsAddr: metricsAddr)
+            }
+        }
     }
 
     private func checkSpoolForQuit(metricsAddr: String) {
@@ -582,7 +606,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shutdownQuitPanel = panel
 
         Task { @MainActor in
-            let outcome = await Task.detached { NFSBridge.shutdown(allowPending: allowPending) }.value
+            let outcome = await Task.detached { NFSBridge.quit(allowPending: allowPending) }.value
             self.shutdownQuitPanel?.orderOut(nil)
             self.shutdownQuitPanel = nil
             self.quitShutdownInFlight = false
@@ -590,6 +614,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.reply(toApplicationShouldTerminate: true)
             } else {
                 NFSBridge.appLog("quit: shutdown incomplete reason=\(outcome.reason) detail=\(outcome.detail)")
+                if outcome.reason == .uploadsPending {
+                    // Nothing was changed. Offer the usual choice with numbers.
+                    let metricsAddr = self.server?.preferences.metricsAddr ?? "127.0.0.1:11050"
+                    let sp = await Task.detached { NFSBridge.spoolStatus(metricsAddr: metricsAddr) }.value
+                    if let sp, sp.safetyState == .pending {
+                        self.quitCheckInFlight = true
+                        self.presentQuitPendingAlert(sp, metricsAddr: metricsAddr)
+                        return
+                    }
+                }
                 self.presentIncompleteShutdownAlert(outcome, ejectNote: ejectNote)
             }
         }

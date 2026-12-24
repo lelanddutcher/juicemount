@@ -170,16 +170,30 @@ func TestRecoveryWorkerHoldsPendingAndUnknownNFS(t *testing.T) {
 	if err := markServingNFSPending(revision); err != nil {
 		t.Fatal(err)
 	}
-	resumeConfirmedServingOnce(context.Background())
-	if observations != 0 || recoveryStatus() != "held-nfs-admission-uncertain" {
-		t.Fatalf("pending admission observed: calls=%d status=%s", observations, recoveryStatus())
+	recoveryPacing(t, 0, time.Millisecond)
+	settling, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer stop()
+	resumeConfirmedServingOnce(settling)
+	if !strings.HasPrefix(recoveryStatus(), recoveryHeldByAdmission) {
+		t.Fatalf("pending admission with an unknown inventory: status=%s", recoveryStatus())
 	}
+	observations = 0
 	if err := updateServingDesired(revision, func(r *servingDesiredRecord) error { r.NFSPhase = "none"; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	resumeConfirmedServingOnce(context.Background())
-	if observations != 1 || recoveryStatus() != "held-nfs-observation-unknown" {
-		t.Fatalf("unknown inventory admitted: calls=%d status=%s", observations, recoveryStatus())
+	// An unknown inventory admits nothing, and the service goes on looking.
+	recoveryPacing(t, 0, time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	observe := observePriorServingNFS
+	observePriorServingNFS = func(ctx context.Context, r servingDesiredRecord) (bool, error) {
+		if observations == 3 {
+			cancel()
+		}
+		return observe(ctx, r)
+	}
+	resumeConfirmedServingOnce(ctx)
+	if observations != 4 || recoveryStatus() != recoveryHeldByUnknown {
+		t.Fatalf("unknown inventory: calls=%d status=%s", observations, recoveryStatus())
 	}
 }
 

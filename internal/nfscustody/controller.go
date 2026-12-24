@@ -46,6 +46,8 @@ type Controller struct {
 	retired            bool
 	stopObservedJob    func() // package test witness; never set by production
 	interactive        bool
+	home               string              // where files found in the mount folder go
+	announceKept       func(folder string) // before the first of them moves
 	targetUID          uint32
 	targetGID          uint32
 	provisionAttempted bool
@@ -89,10 +91,16 @@ func NewWithProvisioning(creator mountbroker.Creator, spec mountbroker.Spec, opt
 		return nil, err
 	}
 	helper := filepath.Join(filepath.Dir(exe), "juicemount-mount-probe")
-	c := &Controller{creator: creator, spec: spec, options: options, helper: helper, gate: make(chan struct{}, 1), mountExecutable: "/sbin/mount_nfs", interactive: interactive, targetUID: uint32(os.Getuid()), targetGID: uint32(os.Getgid())}
+	home, _ := os.UserHomeDir() // without one, found files stop the mount
+	c := &Controller{home: home, creator: creator, spec: spec, options: options, helper: helper, gate: make(chan struct{}, 1), mountExecutable: "/sbin/mount_nfs", interactive: interactive, targetUID: uint32(os.Getuid()), targetGID: uint32(os.Getgid())}
 	c.gate <- struct{}{}
 	return c, nil
 }
+
+// SetKeptFiles names who tells the user about files that were in the mount
+// folder. Call it before Start.
+func (c *Controller) SetKeptFiles(announce func(folder string)) { c.announceKept = announce }
+
 func (c *Controller) lock(timeout time.Duration) error {
 	if timeout <= 0 {
 		return errors.New("NFS controller busy")
@@ -148,9 +156,10 @@ func (c *Controller) Record() *mountbroker.Record {
 	return &r
 }
 
-// A current-user-owned, empty, canonical local directory is already a valid
-// configured target. Missing or root-owned /Volumes children require the
-// separately reviewed one-shot privileged provisioning/migration route.
+// A current-user-owned, canonical local directory is already a valid configured
+// target; target.go decides about what is in it. Missing or root-owned /Volumes
+// children require the separately reviewed one-shot privileged
+// provisioning/migration route.
 type targetGuard struct {
 	parent, leaf int
 	name         string
@@ -166,58 +175,6 @@ func (g *targetGuard) Close() {
 	_ = unix.Close(g.leaf)
 	_ = unix.Close(g.parent)
 }
-func (g *targetGuard) Revalidate() error {
-	var leaf, parent unix.Stat_t
-	var namedParent unix.Stat_t
-	if err := unix.Lstat(g.parentPath, &namedParent); err != nil {
-		return err
-	}
-	if namedParent.Dev != g.parentStat.Dev || namedParent.Ino != g.parentStat.Ino {
-		return errors.New("NFS target parent replaced before mount birth")
-	}
-	if err := unix.Fstatat(g.parent, g.name, &leaf, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return err
-	}
-	if err := unix.Fstat(g.leaf, &parent); err != nil {
-		return err
-	}
-	if leaf.Dev != g.stat.Dev || leaf.Ino != g.stat.Ino || parent.Dev != g.stat.Dev || parent.Ino != g.stat.Ino {
-		return errors.New("NFS target directory replaced before mount birth")
-	}
-	if parent.Uid != uint32(os.Getuid()) || parent.Mode&unix.S_IFMT != unix.S_IFDIR || parent.Mode&0022 != 0 || parent.Mode&0700 != 0700 {
-		return errors.New("NFS target ownership or permissions changed before mount birth")
-	}
-	var currentParent unix.Stat_t
-	if err := unix.Fstat(g.parent, &currentParent); err != nil {
-		return err
-	}
-	if currentParent.Dev != g.parentStat.Dev || currentParent.Ino != g.parentStat.Ino || (currentParent.Uid != 0 && currentParent.Uid != uint32(os.Getuid())) || currentParent.Mode&0022 != 0 {
-		return errors.New("NFS target parent permissions changed before mount birth")
-	}
-	if err := provisionACL(g.parent, false); err != nil {
-		return err
-	}
-	if err := provisionACL(g.leaf, true); err != nil {
-		return err
-	}
-	dup, err := unix.Openat(g.leaf, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	f := os.NewFile(uintptr(dup), "NFS target revalidation")
-	names, readErr := f.Readdirnames(1)
-	closeErr := f.Close()
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return readErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if len(names) != 0 {
-		return errors.New("NFS target became nonempty before mount birth")
-	}
-	return nil
-}
 func openTrustedParent(path string) (int, error) {
 	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -231,10 +188,7 @@ func openTrustedParent(path string) (int, error) {
 		if st.Uid != 0 && st.Uid != uint32(os.Getuid()) || st.Mode&0022 != 0 {
 			return errors.New("NFS target ancestry is writable by another user")
 		}
-		if err := provisionACL(fd, false); err != nil {
-			return err
-		}
-		return nil
+		return targetACL(fd, false)
 	}
 	if err := check(fd); err != nil {
 		_ = unix.Close(fd)
@@ -300,49 +254,25 @@ func openOwnedTarget(path string) (*targetGuard, error) {
 		return nil, err
 	}
 	if !localTargetFilesystem(parentFS, leafFS) {
-		return nil, errors.New("NFS target must be an empty directory on the local parent filesystem")
+		return nil, errors.New("NFS target must be a directory on the local parent filesystem")
 	}
 	if g.stat.Uid != uint32(os.Getuid()) {
 		return nil, errors.New("NFS target requires explicit ownership provisioning or migration")
 	}
-	if err := provisionACL(leaf, true); err != nil {
+	if err := targetACL(leaf, true); err != nil {
 		return nil, err
 	}
 	if g.stat.Mode&0022 != 0 {
 		return nil, errors.New("NFS target is writable by another user")
 	}
-	if g.stat.Mode&0700 != 0700 || unix.Access(path, unix.W_OK|unix.X_OK) != nil {
+	if !usableFolderMode(uint32(g.stat.Mode)) {
 		return nil, errors.New("NFS target lacks current-user directory access")
 	}
-	dup, err := unix.Openat(leaf, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(dup), "NFS target listing")
-	names, readErr := f.Readdirnames(1)
-	closeErr := f.Close()
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return nil, readErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if len(names) != 0 {
-		return nil, errors.New("NFS target is not empty")
-	}
-	if err := g.Revalidate(); err != nil {
+	if err := g.identity(); err != nil {
 		return nil, err
 	}
 	valid = true
 	return g, nil
-}
-func validateOwnedTarget(path string) error {
-	g, err := openOwnedTarget(path)
-	if err != nil {
-		return err
-	}
-	g.Close()
-	return nil
 }
 
 func (c *Controller) observe(ctx context.Context) (mounttable.Snapshot, error) {
@@ -399,6 +329,9 @@ func (c *Controller) startCommand(rec mountbroker.Record) error {
 	g, err := openOwnedTarget(c.spec.MountPath)
 	if err != nil {
 		if !c.interactive {
+			if directVolumesLeaf(c.spec.MountPath) {
+				return fmt.Errorf("%w: %w", ErrNeedsAdministrator, err)
+			}
 			return err
 		}
 		if err := c.provision(rec); err != nil {
@@ -410,7 +343,7 @@ func (c *Controller) startCommand(rec mountbroker.Record) error {
 		}
 	}
 	defer g.Close()
-	if err := g.Revalidate(); err != nil {
+	if err := g.prepare(keptPlace{home: c.home, now: time.Now(), announce: c.announceKept}); err != nil {
 		return err
 	}
 	args := c.mountArgs()
@@ -596,10 +529,47 @@ func (c *Controller) createOperation(ctx context.Context, mount func(mountbroker
 	return done
 }
 
+// SettleFailedStart ends a Start that failed before it produced a mount, or one
+// whose mount somebody else has ended since (an eject in Finder, a mount that
+// macOS dropped). A later Start is then not refused by this controller or its
+// journal row. It never detaches anything: while a mount row exists, or a
+// custodian whose mount was never seen, the operation stays retained for Stop.
+// Stop holds every other proof.
+func (c *Controller) SettleFailedStart(ctx context.Context, timeout time.Duration) error {
+	if c == nil {
+		return errors.New("missing NFS controller")
+	}
+	c.mu.Lock()
+	started, r, s := c.started, c.record, c.session
+	seen := c.finalized != nil && c.finalized.Mount != nil
+	c.mu.Unlock()
+	if !started || s != nil && !seen {
+		return errors.New("NFS operation not started or already in custody; Stop owns it")
+	}
+	if r != nil {
+		fresh, err := c.observe(ctx)
+		if err != nil {
+			return err
+		}
+		if row, err := matchingRow(fresh, c.spec, [2]int32{}); err != nil || row != nil {
+			return errors.Join(errors.New("NFS mount present or ambiguous; Stop owns this operation"), err)
+		}
+	}
+	return c.stop(ctx, timeout, false)
+}
+
+var errLateNFSMount = errors.New("the NFS volume mounted while its failed start was being settled; Stop owns it")
+
 // Stop never infers authority from a path or journal row. Every possible
 // mount birth remains attached to this controller until descriptor release,
 // the original child wait, and durable retirement have all completed.
 func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
+	return c.stop(ctx, timeout, true)
+}
+
+// stop without mayDetach refuses as soon as it finds a mount or a custodian,
+// also one that appeared while it waited for the creation job.
+func (c *Controller) stop(ctx context.Context, timeout time.Duration, mayDetach bool) error {
 	if c == nil {
 		return nil
 	}
@@ -630,6 +600,9 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	r, done, s, cmd, probe := c.record, c.commandDone, c.session, c.command, c.capability
 	finalized := c.finalized
 	c.mu.Unlock()
+	if s != nil && !mayDetach && (finalized == nil || finalized.Mount == nil) {
+		return errLateNFSMount
+	}
 	if s != nil && s.ArmPending() {
 		if finalized == nil {
 			return errors.New("pending NFS arm lost finalized operation")
@@ -697,7 +670,11 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	if err != nil {
 		return err
 	}
+	if row != nil && !mayDetach {
+		return errLateNFSMount
+	}
 	proof := c.helperProof()
+	gone := false // our mount was seen, and somebody else has ended it
 	if row != nil && proof != nil {
 		// The helper retired our fsid; whatever is at the path now is not
 		// ours to detach.
@@ -747,7 +724,12 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 			c.mu.Unlock()
 		}
 	} else if s != nil && !s.Detached() && proof == nil {
-		if err := s.ReconcileDetach(time.Until(deadline)); err != nil {
+		if finalized != nil && !s.DetachPending() {
+			if err := c.mountEndedByOthers(ctx, *finalized); err != nil {
+				return err
+			}
+			gone = true
+		} else if err := s.ReconcileDetach(time.Until(deadline)); err != nil {
 			return fmt.Errorf("NFS mount absent but custodian detach unconfirmed: %w", err)
 		}
 	}
@@ -767,7 +749,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 		}
 	}
 	if s != nil {
-		if !s.Detached() && proof == nil {
+		if !s.Detached() && proof == nil && !gone {
 			return errors.New("NFS custodian not detached")
 		}
 		absent, err := c.observe(ctx)
@@ -784,7 +766,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 		if still != nil {
 			return errors.New("NFS mount still present after descriptor detach")
 		}
-		if proof != nil && !s.Detached() {
+		if !s.Detached() {
 			if err := c.abandonKeeper(s, time.Until(deadline)); err != nil {
 				return err
 			}
@@ -800,7 +782,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 		default:
 			return errors.New("original mount child not joined")
 		}
-		if s != nil && !s.Settled() && !(proof != nil && keeperJoined(s)) {
+		if s != nil && !s.Settled() && !((proof != nil || gone) && keeperJoined(s)) {
 			return errors.New("NFS descriptor helper not joined")
 		}
 		if row == nil && s == nil {
@@ -836,6 +818,36 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	c.retired = true
 	c.mu.Unlock()
 	c.finishHelperReceipt(2 * time.Second)
+	return nil
+}
+
+// goneMountPause lies between two of the lists that prove a mount gone.
+var goneMountPause = time.Second
+
+// mountEndedByOthers proves that the mount of a finished mount command is gone,
+// although nothing here unmounted it. The custodian's descriptor cannot report
+// that. The mount was seen, and its command has ended, so it cannot appear
+// later. The caller has one complete list of mounts without it; this is a second
+// one, some time later, and Retire takes a third.
+func (c *Controller) mountEndedByOthers(ctx context.Context, r mountbroker.Record) error {
+	if r.Mount == nil || r.Mount.FSID == [2]int32{} {
+		return errors.New("only an NFS mount that was seen can be known to be gone")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(goneMountPause):
+	}
+	list, err := c.observe(ctx)
+	if err != nil {
+		return err
+	}
+	if list.BootID != r.BootID {
+		return errors.New("NFS boot changed before retirement")
+	}
+	if row, err := matchingRow(list, c.spec, r.Mount.FSID); err != nil || row != nil {
+		return errors.Join(errors.New("the NFS mount is still there or cannot be checked"), err)
+	}
 	return nil
 }
 
@@ -1195,7 +1207,8 @@ func (c *Controller) finishHelperReceipt(wait time.Duration) {
 	lease.Close()
 }
 
-// abandonKeeper ends the custodian after the helper retired its mount. Its
+// abandonKeeper ends the custodian after the helper, or somebody outside
+// JuiceMount, ended its mount. Its
 // descriptor now refers to a detached mount, so it can never report a
 // descriptor detach and would hold forever. It is our unreaped child (its
 // exec handle is retained), so SIGKILL reaches exactly that process; it is

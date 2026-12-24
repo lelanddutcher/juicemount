@@ -199,6 +199,7 @@ jobs:
           JM_NET_SERVER_URL: https://link.example.com:30193
           JM_NET_NAS_ROUTE: 192.0.2.0/24
         run: |
+          bash test/lifecycle/test_run.sh
           find scripts server/scripts test -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
           node --check internal/manager/static/app.js
           docker compose -f server/docker-compose.yml config --quiet
@@ -358,13 +359,23 @@ jobs:
             app/JuiceMount/Tests/IsolationContractProbe.swift app/JuiceMount/Sources/JuiceMount/Core/IsolationContract.swift
           "$scratch/isolation-contract-probe"
           swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
-            app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
+            app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/{ServingAgentDecision,SlowAnswer}.swift
           "$scratch/serving-agent-decision-probe"
+          swiftc -parse-as-library -o "$scratch/permission-check-probe" \
+            app/JuiceMount/Tests/PermissionCheckProbe.swift app/JuiceMount/Sources/JuiceMount/Core/PermissionChecks.swift
+          "$scratch/permission-check-probe"
+          swiftc -parse-as-library -o "$scratch/lifecycle-decision-probe" \
+            app/JuiceMount/Tests/LifecycleDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/LifecycleDecisions.swift
+          "$scratch/lifecycle-decision-probe"
+          swiftc -parse-as-library -o "$scratch/shutdown-outcome-probe" \
+            app/JuiceMount/Tests/ShutdownOutcomeProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ShutdownOutcome.swift
+          "$scratch/shutdown-outcome-probe"
           JM_PRIVATE_NETWORK_BUILD_CACHE="$scratch/preflight" python3 app/JuiceMount/Tests/private_network_preflight_probe.py
           swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
             app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift
           "$scratch/search-navigation-probe"
           export P96_PRIVATE_TMPDIR="$scratch"
+          python3 scripts/test_uninstall.py
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py
           P96_SOURCE_APP=build/JuiceMount.app \

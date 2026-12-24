@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -171,6 +172,11 @@ func (c *Controller) provision(rec mountbroker.Record) error {
 	if err != nil {
 		return err
 	}
+	if mode == "migrate" {
+		if err := occupiedRootFolder(c.spec.MountPath); err != nil {
+			return err
+		}
+	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		return err
@@ -186,7 +192,8 @@ func (c *Controller) provision(rec mountbroker.Record) error {
 	if err != nil {
 		return err
 	}
-	cmd.Stderr = os.Stderr
+	var said boundedText
+	cmd.Stderr = io.MultiWriter(os.Stderr, &said)
 	c.mu.Lock()
 	c.provisionAttempted = true
 	c.provisionCmd = cmd
@@ -207,7 +214,55 @@ func (c *Controller) provision(rec mountbroker.Record) error {
 	_, drainErr := io.Copy(io.Discard, reader)
 	waitErr := cmd.Wait()
 	close(done)
+	if promptDeclined(raw, said.String(), waitErr) {
+		c.mu.Lock()
+		c.provisionWaitErr = waitErr
+		c.provisionSettled = true // the helper was never launched
+		c.mu.Unlock()
+		return &PromptDeclinedError{Path: req.Path, Mode: req.Mode}
+	}
 	return c.finishProvision(req, raw, readErr, drainErr, waitErr)
+}
+
+// ErrNeedsAdministrator: the folder below /Volumes is missing or belongs to
+// someone else, and this attempt may not show the administrator prompt.
+var ErrNeedsAdministrator = errors.New("the mount folder needs an administrator")
+
+// PromptDeclinedError means the administrator prompt ended without starting
+// the privileged helper: nothing was created or changed.
+type PromptDeclinedError struct{ Path, Mode string }
+
+func (e *PromptDeclinedError) Error() string {
+	what := "create the folder " + e.Path
+	if e.Mode == "migrate" {
+		what = "give this user the folder " + e.Path
+	}
+	return "JuiceMount needs an administrator to " + what + ". Nothing was changed. Choose Mount Now to try again."
+}
+
+// boundedText keeps the first part of a child's error text.
+type boundedText struct{ b []byte }
+
+func (t *boundedText) Write(p []byte) (int, error) {
+	if room := maxProvisionFrame - len(t.b); room > 0 {
+		t.b = append(t.b, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+func (t *boundedText) String() string { return string(t.b) }
+
+// AppleScript ends its error text with the error number. These numbers mean
+// that authorization itself ended, before "do shell script" ran anything:
+// user canceled (-128), authorization denied, canceled or not possible without
+// a user (-60005, -60006, -60007), and no user interaction allowed (-1713).
+var promptDeclinedText = regexp.MustCompile(`\((-128|-60005|-60006|-60007|-1713)\)\s*$`)
+
+// promptDeclined is true only for the wrapper's own normal exit 1 with no
+// helper output. Any other ending stays uncertain (finishProvision).
+func promptDeclined(raw []byte, said string, waitErr error) bool {
+	var exited *exec.ExitError
+	return errors.As(waitErr, &exited) && exited.Exited() && exited.ExitCode() == 1 &&
+		len(raw) == 0 && promptDeclinedText.MatchString(said)
 }
 
 // finishProvision retains bounded transport evidence even when it cannot be

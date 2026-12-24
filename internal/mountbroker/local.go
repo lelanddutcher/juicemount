@@ -40,7 +40,7 @@ func LocalCreator() (Creator, error) {
 		return Creator{}, err
 	}
 	helper := filepath.Join(filepath.Dir(executable), "juicemount-mount-probe")
-	return Creator{Directory: directory, Observe: func(parent context.Context) (mounttable.Snapshot, error) {
+	return Creator{Directory: directory, HelperGrace: 40 * time.Second, Observe: func(parent context.Context) (mounttable.Snapshot, error) {
 		ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 		defer cancel()
 		return mounttable.SnapshotFromHelper(ctx, helper)

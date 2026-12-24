@@ -515,7 +515,8 @@ func DirectHelperConfig(volume func() health.FUSEConfig, socketBase, logPath str
 func DirectHelperEvidence(sup *enginehost.Supervisor) func() health.FUSESteadyEvidence {
 	return func() health.FUSESteadyEvidence {
 		ready := sup.Status().State == enginehost.StateReady
-		return health.FUSESteadyEvidence{Ready: ready, ChildProven: true, ChildAlive: ready}
+		return health.FUSESteadyEvidence{Ready: ready, ChildProven: true, ChildAlive: ready,
+			Problem: "the JuiceFS engine helper is not running"}
 	}
 }
 

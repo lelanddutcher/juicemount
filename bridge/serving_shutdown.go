@@ -42,6 +42,9 @@ func recoverServingShutdownOwner() (*ownerFacade, error) {
 	if desired.Desired != "stopped" {
 		return nil, errors.New("shutdown lacks durable stopped intent")
 	}
+	settling, settled := context.WithTimeout(context.Background(), 15*time.Second)
+	desired, _ = settleAdmission(settling, desired)
+	settled()
 	scope, _, err := selectedOwnerControlScope()
 	if err != nil {
 		return nil, err
@@ -77,6 +80,13 @@ func recoverServingShutdownOwner() (*ownerFacade, error) {
 		return nil, fmt.Errorf("shutdown original NFS retirement or absence unconfirmed: %w", err)
 	}
 	if !ready {
+		settleCtx, cancelSettle := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelSettle()
+		if retired, _ := retireGoneNFS(settleCtx, desired.Config.MountPoint); retired {
+			ready, err = observePriorServingShutdownNFS(settleCtx, desired)
+		}
+	}
+	if err != nil || !ready {
 		return nil, errors.New("shutdown original NFS retirement or absence unconfirmed")
 	}
 	path, err := shutdownOwnerSocketPath()
