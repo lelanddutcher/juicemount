@@ -37,6 +37,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/procid"
 )
 
 // FSID is the kernel fsid_t: { int32_t val[2]; }.
@@ -91,14 +93,18 @@ const (
 )
 
 // Caller is the authenticated peer. UID is the connection's effective uid
-// (xpc_connection_get_euid), never a payload field. There is deliberately no
-// PID: a pid is reusable and must never stand for identity. AuditSession and
+// (xpc_connection_get_euid), never a payload field. AuditSession and
 // SigningID are diagnostic, audit-derived context only.
+//
+// Process is no identity either and gives no right to anything. It has one use:
+// to prove later that the process which registered an NFS mount has ended, and
+// with it the NFS server of that mount (Service.serverGone).
 type Caller struct {
 	UID          uint32
 	Role         Role
 	AuditSession uint32
 	SigningID    string
+	Process      procid.ID // of the connection's peer; zero when unknown
 }
 
 func (c Caller) String() string {

@@ -52,7 +52,7 @@ int jm_ud_listen(const char *name, int listener) {
 			xpc_connection_cancel(peer);
 		});
 		int ok = jmUnmountdPeerOpen(listener, id, (uintptr_t)peer,
-			(uint32_t)xpc_connection_get_euid(peer), (int)xpc_connection_get_asid(peer));
+			(uint32_t)xpc_connection_get_euid(peer), (int)xpc_connection_get_asid(peer), (int)xpc_connection_get_pid(peer));
 		xpc_connection_activate(peer);
 		if (!ok) xpc_connection_cancel(peer);
 	});
