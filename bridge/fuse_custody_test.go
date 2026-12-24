@@ -15,6 +15,7 @@ import (
 )
 
 func TestFUSEShutdownRetainsDependenciesUntilTypedCompletion(t *testing.T) {
+	serverAnswers(t)
 	store, err := metadata.Open(filepath.Join(t.TempDir(), "metadata.db"))
 	if err != nil {
 		t.Fatal(err)

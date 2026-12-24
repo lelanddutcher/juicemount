@@ -77,6 +77,7 @@ func TestSelectedOwnerStopReturnsTypedReceiptOnDefinitiveFailure(t *testing.T) {
 }
 
 func TestShutdownReportsTypedNetworkVolumesReasonWhenOwnerRetainsFUSE(t *testing.T) {
+	serverAnswers(t)
 	globalMu.Lock()
 	if globalFUSE != nil || globalOwner != nil || globalServer != nil || globalStopPending || globalMountPath != "" {
 		globalMu.Unlock()
