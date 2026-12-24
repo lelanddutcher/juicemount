@@ -3,6 +3,7 @@ package nfs
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -65,6 +66,12 @@ func (s *SpoolStore) finalizeQuiescentEntry(ctx context.Context, e *SpoolEntry) 
 		e.contiguousEnd != e.writtenEnd || len(e.writtenExtents) != 0 {
 		e.mu.Unlock()
 		return metadata.ErrSpoolContinuationConflict
+	}
+	if !e.endedForQuit() {
+		// The bytes have no gap, but they can be the first half of the file. The row stays
+		// open, and the next start decides by its record, as after a crash.
+		e.mu.Unlock()
+		return errors.New("nothing shows that the program had written all of the file")
 	}
 	e.shutdownSealed = true
 	fd, id, file, size := e.file, e.id, e.spoolFile, e.writtenEnd

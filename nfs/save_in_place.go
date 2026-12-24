@@ -92,6 +92,7 @@ func (jfs *juiceFS) TruncateFile(filename string, size int64) (handled bool, err
 		}
 		return false, nil
 	}
+	_ = spool.endedOver.refuses(jfs.file, true, h.store.SameFile) // it starts the file again
 	if !offline && !h.savesWhole(filename, h.store.LookupByPath(filename)) {
 		return false, nil
 	}
@@ -339,6 +340,17 @@ func (l *lostWrites) dropLocked(from, to int64) {
 	l.parts = left
 }
 
+// replacesServerFile reports that the upload of the save takes the place of a file that
+// the server has: the save emptied that file, or its program moved it over the file. The
+// caller holds e.mu.
+func (e *SpoolEntry) replacesServerFile() (bool, error) {
+	if e.over {
+		return true, nil
+	}
+	base, _, err := e.store.meta.DrainBase(e.id) // a rename changes it
+	return base.Kind == metadata.SpoolBaseReplace || intoServerFile(base), err
+}
+
 // giveUp ends a save over a file of the server that had no room. The file on the
 // server was never touched, and this Mac shows it again.
 func (s *SpoolStore) giveUp(e *SpoolEntry) bool {
@@ -358,6 +370,7 @@ func (s *SpoolStore) giveUp(e *SpoolEntry) bool {
 	size := e.WrittenEnd()
 	_, err := s.cancelForDelete(name)
 	if err == nil {
+		s.endedOver.add(e.Inode(), ErrSpoolFull)
 		h.clearWriteSize(name)
 		err = h.settleName(name)
 	}
@@ -366,6 +379,59 @@ func (s *SpoolStore) giveUp(e *SpoolEntry) bool {
 	jmlog.Warn("a save had no room on this Mac's disk and its program got an error; the file on the server stays as it was",
 		"path", name, "bytes_that_fitted", size, "error", fmt.Sprint(err))
 	return true
+}
+
+// endedOver are the files of the server whose save in place ended without its bytes. The
+// program that made the save can go on, and it holds the number of that file. Its later
+// WRITEs would go into the old version, which must stay whole. So a WRITE is refused
+// until nobody has tried one for endedOverQuiet. A program that starts the file again
+// (size 0) is free at once.
+type endedOver struct {
+	some  atomic.Bool // asked at each WRITE into a file of the server
+	mu    sync.Mutex
+	files map[uint64]endedOverFile
+}
+
+type endedOverFile struct {
+	until time.Time
+	err   error
+}
+
+const endedOverQuiet = 10 * time.Minute
+
+func (o *endedOver) add(inode uint64, err error) {
+	if inode == 0 {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.files == nil {
+		o.files = make(map[uint64]endedOverFile)
+	}
+	o.files[inode] = endedOverFile{time.Now().Add(endedOverQuiet), err}
+	o.some.Store(true)
+}
+
+// refuses returns the answer to a WRITE through a handle of file, or nil. again: the
+// program starts the file anew. same reports two numbers of one file.
+func (o *endedOver) refuses(file uint64, again bool, same func(a, b uint64) bool) error {
+	if file == 0 || !o.some.Load() {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var refused error
+	for inode, f := range o.files {
+		switch {
+		case time.Now().After(f.until), again && same(file, inode):
+			delete(o.files, inode)
+		case same(file, inode):
+			o.files[inode] = endedOverFile{time.Now().Add(endedOverQuiet), f.err}
+			refused = f.err
+		}
+	}
+	o.some.Store(len(o.files) != 0)
+	return refused
 }
 
 // WHAT THE NEW FILE KEEPS (SpoolBase.Keep).

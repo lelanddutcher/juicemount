@@ -4821,6 +4821,13 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 		if flag&(os.O_TRUNC|os.O_EXCL) == 0 && jfs.handler.refusesHalfWritten(spool, filename) {
 			return nil, syscall.EIO
 		}
+		if isWrite && flag&os.O_TRUNC == 0 && spool.endedOver.some.Load() {
+			if _, open := spool.LookupActive(filename); !open {
+				if err := spool.endedOver.refuses(jfs.file, false, jfs.handler.store.SameFile); err != nil {
+					return nil, err // the rest of a save that ended (save_in_place.go)
+				}
+			}
+		}
 	}
 
 	// Slice D: spool shadow for the READ path. If the requested file

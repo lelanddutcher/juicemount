@@ -105,8 +105,10 @@ type SpoolStore struct {
 	heldFaults sync.Map // nfs path -> row ID
 	// namesToShow are the names that must show the server's file (held_names.go).
 	namesToShow shownNames
-	halfWritten sync.Map   // numbers of the server's files that do not open (half_written.go)
-	takeoutMu   sync.Mutex // one TakeOutKept at a time
+	halfWritten sync.Map    // numbers of the server's files that do not open (half_written.go)
+	takeoutMu   sync.Mutex  // one TakeOutKept at a time
+	endedOver   endedOver   // saves in place that ended without their bytes (save_in_place.go)
+	leftCleanly atomic.Bool // see SetVolumeLeftCleanly
 	// Qualified conflict saves own a read-only local view, outside HasPending.
 	conflictMu       sync.RWMutex
 	conflictHandler  *JuiceMountHandler // assigned before NFS serving
@@ -3224,6 +3226,8 @@ type SpoolEntry struct {
 	coverageLost   bool        // legacy finalization once advanced across unwritten gaps
 	over           bool        // it replaces a file of the server (save_in_place.go); never changes
 	lost           lostWrites  // what found no room (save_in_place.go)
+	lostSigned     atomic.Bool // the local copy says so (signLostLocked)
+	parked         int         // WRITEs that wait here for room; guarded by mu
 	writeFailed    atomic.Bool // sticky: known incomplete WRITE/SETATTR is never shutdown-qualified
 	// committed records that the client issued an NFS COMMIT for this path — an
 	// explicit durability request. It lets the sweeper finalize the entry on the
@@ -3833,6 +3837,15 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 		} else {
 			e.lost.came(off, off+int64(n))
 		}
+		if e.lost.some.Load() == e.lostSigned.Load() {
+			return
+		}
+		// Before the answer: after a stop only the local copy can say it.
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if signErr := e.signLostLocked(); signErr != nil {
+			err = errors.Join(err, signErr)
+		}
 	}()
 	if len(p) == 0 {
 		return 0, nil
@@ -3876,18 +3889,32 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 			// writtenEnd) against the then-current writtenEnd — since writtenEnd
 			// only moves forward, the actual extension is <= reserved and the
 			// excess is refunded, so the accounting stays correct.
+			//
+			// The wait can take hours, and the app can stop in it. So the local copy
+			// says now that more was coming, also after a COMMIT meanwhile.
+			if err := e.beforeChangeLocked(); err != nil {
+				e.mu.Unlock()
+				return 0, err
+			}
+			e.parked++
 			e.mu.Unlock()
 			// touch refreshes lastWrite each poll so the sweeper's leaked-handle
 			// escalation never force-finalizes this entry TRUNCATED while the
 			// write is parked (offline buffer full can park for many minutes,
 			// well past the 10-min escalation window). lastWrite is atomic, safe
 			// to store with e.mu released.
-			if !e.store.reserveCapacityOrWait(reserved, func() {
+			room := e.store.reserveCapacityOrWait(reserved, func() {
 				e.lastWrite.Store(time.Now())
-			}) {
+			})
+			e.mu.Lock()
+			e.parked--
+			if !room {
+				e.mu.Unlock()
+				if e.store.closed.Load() {
+					return 0, fmt.Errorf("spool: store is closed") // the app quits: no room is not the reason
+				}
 				return 0, ErrSpoolFull
 			}
-			e.mu.Lock()
 			if e.closed || e.shutdownSealed || e.file == nil {
 				e.store.releaseCapacity(reserved)
 				e.mu.Unlock()
@@ -3980,6 +4007,9 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 		return fmt.Errorf("spool: truncate on closed entry")
 	}
 	e.lost.came(size, math.MaxInt64)
+	if err := e.signLostLocked(); err != nil {
+		return err
+	}
 	if size == e.writtenEnd {
 		return nil
 	}
@@ -4143,9 +4173,12 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 		e.mu.Unlock()
 		return false
 	}
-	if e.over && e.lost.some.Load() {
-		e.mu.Unlock()
-		return e.store.giveUp(e)
+	if e.lost.some.Load() {
+		over, err := e.replacesServerFile()
+		if over || err != nil {
+			e.mu.Unlock()
+			return err == nil && e.store.giveUp(e)
+		}
 	}
 	_ = e.finalizeLocked() // releases e.mu
 	return true
@@ -4157,6 +4190,9 @@ func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 	defer e.mu.Unlock()
 	if e.file == nil || e.shutdownSealed || e.rec.idleSaid || e.endedAlone() || e.rec.off || e.punchedEnd != 0 || !e.idleLocked(idle) {
 		return
+	}
+	if e.lost.some.Load() {
+		return // a part found no room: this is no end (signLostLocked, giveUp)
 	}
 	if !e.rec.ends && time.Since(e.lastWrite.Load()) < idle {
 		return // only silence says that it ended: the whole idle time, not the short one
@@ -4220,6 +4256,12 @@ func (e *SpoolEntry) escalateIfStuck(window time.Duration) bool {
 		"quiescent", idleFor.Round(time.Second).String(),
 		"bytes", size,
 	)
+	if e.lost.some.Load() {
+		if over, err := e.replacesServerFile(); over || err != nil {
+			e.mu.Unlock()
+			return err == nil && e.store.giveUp(e)
+		}
+	}
 	if err := e.finalizeLocked(); err != nil { // releases e.mu
 		jmlog.Warn("spool: stuck-entry force-finalize failed",
 			"path", path, "id", id, "error", err.Error())

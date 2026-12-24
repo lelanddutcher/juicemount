@@ -11,6 +11,7 @@ import (
 )
 
 type fakeNFSCustody struct {
+	clean  bool
 	path   string
 	record *mountbroker.Record
 	start  func() error
@@ -18,6 +19,7 @@ type fakeNFSCustody struct {
 	active bool
 }
 
+func (c *fakeNFSCustody) LeftCleanly() bool           { return c.clean }
 func (c *fakeNFSCustody) Path() string                { return c.path }
 func (c *fakeNFSCustody) Record() *mountbroker.Record { return c.record }
 func (c *fakeNFSCustody) Active() bool                { return c.active }
@@ -150,7 +152,15 @@ func TestNFSCustodyStopRequiresSettlementAndFreshAbsence(t *testing.T) {
 				}
 				return snap, nil
 			}
+			told, tell := []bool{}, tellVolumeLeft
+			tellVolumeLeft = func(clean bool) { told = append(told, clean) }
+			defer func() { tellVolumeLeft = tell }()
+			c.clean = true
 			got := stopOwnedNFSMount(c.path)
+			// Only a volume that is gone, by an unmount without force, left cleanly.
+			if len(told) == 0 || told[len(told)-1] != (mode == "absent") {
+				t.Fatalf("told the file service %v", told)
+			}
 			if got != (mode == "absent") {
 				t.Fatalf("settlement=%v", got)
 			}

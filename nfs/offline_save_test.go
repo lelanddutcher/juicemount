@@ -39,6 +39,8 @@ type offlineApp struct {
 	late error
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
+	cfg      Config // of the next start
+	forced   bool   // a restart ejects the volume by force
 }
 
 // cutClient is the helper of the engine without a mount, behind the same link.
@@ -111,7 +113,7 @@ func (a *offlineApp) run() {
 		a.t.Cleanup(func() { _ = direct.Close() })
 		eng = direct
 	}
-	a.timeoutApp = startTimeoutAppOn(a.t, a.dir, eng)
+	a.timeoutApp = startTimeoutAppWith(a.t, a.dir, eng, a.cfg)
 	a.c = a.dial()
 }
 
@@ -228,6 +230,7 @@ func (a *offlineApp) online() {
 
 func (a *offlineApp) restart() {
 	a.t.Helper()
+	a.srv.Handler().SetVolumeLeftCleanly(!a.forced)
 	a.stop()
 	mode, cut := os.FileMode(0o755), a.cut.Load()
 	if cut { // startTimeoutApp makes the folder

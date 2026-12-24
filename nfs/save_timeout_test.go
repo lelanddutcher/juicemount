@@ -47,6 +47,10 @@ func startTimeoutApp(t *testing.T, dir string) *timeoutApp { return startTimeout
 
 // startTimeoutAppOn runs over eng, or over the plain folder (nil).
 func startTimeoutAppOn(t *testing.T, dir string, eng Engine) *timeoutApp {
+	return startTimeoutAppWith(t, dir, eng, Config{})
+}
+
+func startTimeoutAppWith(t *testing.T, dir string, eng Engine, cfg Config) *timeoutApp {
 	t.Helper()
 	nas := filepath.Join(dir, "nas")
 	if err := os.MkdirAll(nas, 0o755); err != nil {
@@ -62,7 +66,8 @@ func startTimeoutAppOn(t *testing.T, dir string, eng Engine) *timeoutApp {
 	if eng != nil {
 		nas, opts = "", []HandlerOption{WithEngine(eng)}
 	}
-	a.srv = NewServerWithOptions(Config{ListenAddr: "127.0.0.1:0", FUSEPath: nas}, store, opts...)
+	cfg.ListenAddr, cfg.FUSEPath = "127.0.0.1:0", nas
+	a.srv = NewServerWithOptions(cfg, store, opts...)
 	a.atPhase.Store(func(string, string) {})
 	a.srv.Handler().namespace.phase = func(phase, name string) { a.atPhase.Load().(func(string, string))(phase, name) }
 	meta := metadata.NewSpoolStore(store.DB())

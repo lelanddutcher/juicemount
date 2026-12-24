@@ -294,6 +294,20 @@ func (l *endedLog) of(spoolFile string) (endedNote, bool) {
 	return n, ok
 }
 
+// noteOf is of for a save of this run: its note may not be written yet.
+func (l *endedLog) noteOf(spoolFile string) (endedNote, bool) {
+	if l == nil {
+		return endedNote{}, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if n, ok := l.waiting[endedKey(spoolFile)]; ok {
+		return n, true
+	}
+	n, ok := l.written[endedKey(spoolFile)]
+	return n, ok
+}
+
 // liveSaves names the saves that wait for their upload.
 func (s *SpoolStore) liveSaves() map[uint64]bool {
 	out := make(map[uint64]bool)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -105,11 +106,16 @@ func (s *SpoolStore) releaseHeldNames() {
 			return true
 		}
 		s.namesToShow.add(name, id)
+		base, _, err := s.meta.DrainBase(id)
+		if owner.ClientsKept() && base.Ino != 0 {
+			// Its client sends the rest again, and the handle can be the one of the
+			// server's file.
+			s.endedOver.add(base.Ino, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale})
+		}
 		row := owner.LookupByPath(name)
 		if row != nil && (row.IsDir || !row.LocalOnly) {
 			return true // the server has or had it; it is asked first
 		}
-		base, _, err := s.meta.DrainBase(id)
 		if err != nil || base.Kind != metadata.SpoolBaseAbsent && base.Kind != metadata.SpoolBaseUnknown {
 			return true
 		}

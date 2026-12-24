@@ -26,6 +26,11 @@
 - When a Mac's disk is full and a program sends only some of the refused parts
   again, the file with the missing part no longer replaces the whole one on the
   server.
+- When the app quits, crashes or loses power in the middle of such a save, the server
+  keeps the whole old file. The part that came is in the menu, and can be saved to
+  this Mac. The same when this Mac had no room for all of the save, also if the
+  program closed its file as if nothing had happened. A program that goes on writing
+  after "no space left" gets that answer again, and no longer changes the old file.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the

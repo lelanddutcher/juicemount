@@ -33,6 +33,11 @@ package nfs
 // that its save had ended (or a note that says so, spool_ended.go) must not
 // outlive the first WRITE after it, so that one mark is flushed at once.
 //
+// A third attribute, "lost", says that a WRITE of the save found no room on this
+// Mac's disk and that its bytes are still missing. No COMMIT takes it away: a record
+// lists what came, and a program that got "no space left" can still close its file.
+// Such a save is never taken up again after a stop (signLostLocked).
+//
 // Nothing here changes a table. A build that does not know the attributes
 // ignores them.
 
@@ -60,6 +65,7 @@ import (
 const (
 	spoolRecordAttr = "user.jm.record"
 	spoolOpenAttr   = "user.jm.open"
+	spoolLostAttr   = "user.jm.lost"
 	recordMagic     = "JMR1"
 	// recordMaxBytes keeps a record inside what the smallest of the usual file
 	// systems takes for one attribute (ext4: one block). A larger one goes the
@@ -71,6 +77,7 @@ const (
 	recordClosed   = 8  // the save's own close: no WRITE came for the whole idle time
 	recordReserved = 16 // its size was set before its bytes came: a part can be only reserved
 	recordGoesOn   = 32 // the save went on after a COMMIT that recordAsked was for
+	recordKeep     = 64 // SpoolBase.Keep: the save emptied the server's file and writes it again
 
 	// A client sends a COMMIT without being asked when it holds many bytes that
 	// no COMMIT covers. macOS counts blocks: 256 of them (NFS_A_LOT_OF_NEEDCOMMITS
@@ -224,6 +231,7 @@ func decodeSpoolRecord(b []byte) (*spoolRecord, error) {
 	r.Hash = take(u())
 	r.Base = metadata.SpoolBase{Kind: metadata.SpoolBaseKind(u()), Ino: u(), MtimeNs: i(), CtimeNs: i(), Len: i()}
 	r.Epoch, r.Store = u(), u()
+	r.Base.Keep = r.Flags&recordKeep != 0
 	if failed || in.Len() != 0 || r.Size < 0 || r.PrevSize < -1 {
 		return nil, errBadRecord
 	}
@@ -435,6 +443,9 @@ func (e *SpoolEntry) recordLocked(flags uint64) (*spoolRecord, error) {
 	if e.rec.goesOn {
 		flags |= recordGoesOn
 	}
+	if e.base.Keep {
+		flags |= recordKeep
+	}
 	r := &spoolRecord{RowID: e.id, Seq: e.rec.seq + 1, Flags: flags, Size: e.writtenEnd, PrevSize: e.rec.size,
 		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Base: e.base, Epoch: e.epoch, Store: e.store.databaseID(), Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
 	for i := range e.rec.fresh {
@@ -487,11 +498,15 @@ func crcOfRange(f io.ReaderAt, start, end int64) (uint32, error) {
 // A WRITE that asks to be safe itself (DATA_SYNC, FILE_SYNC) is no COMMIT. A
 // client sends one in the middle of a file too, when it cleans its cache. Only a
 // last block that is half full says something then. And while a WRITE of the save
-// was told to come later, a client can ask for a COMMIT of the ones before it.
+// was told to come later, a client can ask for a COMMIT of the ones before it. The same
+// while one waits here for room, or found none.
 //
 // A "._" file is the exception. The system writes the tags of a file into it one
 // after the other, each with its own COMMIT, and it is whole after each.
 func (e *SpoolEntry) askedLocked(r *spoolRecord) bool {
+	if e.parked > 0 || e.lost.some.Load() {
+		return false
+	}
 	if isAppleDoubleNFSPath(e.nfsPath) {
 		return r.Size > 0 && r.whole()
 	}
@@ -556,8 +571,44 @@ func (e *SpoolEntry) commitLocked(closing bool) error {
 	if err := testCommitSync(e.file); err != nil {
 		return e.failedCommitLocked(rec, err)
 	}
-	e.flushedLocked(rec)
+	return e.flushedLocked(rec)
+}
+
+// signLostLocked makes the local copy say whether bytes of the save found no room and
+// are still missing. The sign is on disk when it returns, and does not name a record,
+// so no COMMIT ends it. The caller holds e.mu.
+func (e *SpoolEntry) signLostLocked() error {
+	missing := e.lost.some.Load()
+	if e.file == nil || missing == e.lostSigned.Load() {
+		return nil
+	}
+	if !missing {
+		// Not flushed: the next COMMIT does it. A power cut before that sets aside a save
+		// that had no COMMIT for these bytes.
+		if err := removeFileAttr(e.file, spoolLostAttr); err != nil && !attrMissing(err) {
+			return fmt.Errorf("spool: the sign of missing bytes cannot be removed: %w", err)
+		}
+		e.lostSigned.Store(false)
+		return nil
+	}
+	if err := setFileAttr(e.file, spoolLostAttr, []byte("1")); err != nil {
+		// Without a record the copy proves nothing, which says enough.
+		e.rec.off = true
+		if err := e.dropRecordLocked(err); err != nil {
+			return err
+		}
+	}
+	if err := testMarkSync(e.file); err != nil {
+		return fmt.Errorf("spool: the sign of missing bytes is not on disk: %w", err)
+	}
+	e.lostSigned.Store(true)
 	return nil
+}
+
+// hasLostSign reports that the local copy misses bytes that found no room.
+func hasLostSign(f *os.File) bool {
+	_, err := getFileAttr(f, spoolLostAttr)
+	return err == nil
 }
 
 // endedAlone: the record says that the save had ended, and needs no other sign
@@ -644,12 +695,11 @@ func (e *SpoolEntry) commitTwoFlushesLocked(flags uint64) error {
 	if err := testCommitSync(e.file); err != nil {
 		return e.failedCommitLocked(rec, err)
 	}
-	e.flushedLocked(rec)
-	return nil
+	return e.flushedLocked(rec)
 }
 
 // flushedLocked: the flush of record r returned.
-func (e *SpoolEntry) flushedLocked(r *spoolRecord) {
+func (e *SpoolEntry) flushedLocked(r *spoolRecord) error {
 	for _, x := range e.rec.fresh {
 		e.rec.durable = insertExtent(e.rec.durable, x.start, x.end)
 	}
@@ -662,6 +712,10 @@ func (e *SpoolEntry) flushedLocked(r *spoolRecord) {
 	e.rec.ends, e.rec.ownEnd = r.Flags&(recordAsked|recordClosed) != 0, r.Flags&recordClosed != 0
 	e.rec.asked = r.Flags&recordAsked != 0
 	e.rec.noCommit = e.rec.byWrite && !e.rec.ends
+	if e.parked > 0 {
+		return e.markOpenLocked() // a WRITE that waits for room comes after this record too
+	}
+	return nil
 }
 
 // softRecordLocked writes a record without a flush: before the first bytes of

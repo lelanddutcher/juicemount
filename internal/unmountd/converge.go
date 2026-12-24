@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"syscall"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 )
 
 // converge is the per-receipt state machine (design §3, with the review's
@@ -98,7 +100,7 @@ func (s *Service) converge(j *job) Outcome {
 					j.update(func(o *Outcome) { o.Anomaly = a })
 					s.logf("unmountd: post_state_anomaly op=%s fsid=%s vanished=%d", r.OpID, r.FSID, len(a))
 				}
-				return retire("fsid absent after unmount"), true
+				return retire(client.ReasonUnmounted), true
 			}
 			// Success with the fsid still present: the kernel did not do what
 			// it said (an fs-specific vfs_sysctl may have intercepted

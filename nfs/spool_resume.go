@@ -11,6 +11,8 @@ package nfs
 //	                                save gets its first record before its first
 //	                                byte, so this is a copy of an older build or
 //	                                a disk without attributes)
+//	some bytes found no room        a part is missing, whatever a record says: set
+//	                                aside (signLostLocked)
 //	record, bytes after it          the program had not ended. If its mount is
 //	                                still there (ClientsKept), open the save and
 //	                                wait: the client sends those bytes again, and
@@ -55,20 +57,70 @@ const savedNotFinished = "This save was not finished when the app stopped: the p
 // savedMaybeHalf: no byte is known to be missing, and nothing says that all came.
 const savedMaybeHalf = "The app stopped while this save was under way, and nothing shows that the program had written all of the file. Open the file and check it, or save it again."
 
+// savedNoRoom: the program got "no space left", and never sent the bytes again.
+const savedNoRoom = "This Mac had no room for all of this save, so a part of the file is missing. Nothing of it was uploaded."
+
 // endedBefore reports that something besides a COMMIT says that the save had
 // ended with record rec: see spool_ended.go. inPlace: it writes into a file of the
-// server, where half a file would replace a whole one.
+// server, where half a file would replace a whole one. A new name says nothing then: a
+// program moves its new file into place at the end, but one that writes an old file
+// again does not rename it, so that was somebody else.
 func endedBefore(rec *spoolRecord, name string, noted bool, note endedNote, inPlace bool) bool {
 	return rec.Flags&recordClosed != 0 || noted && note.seq == rec.Seq ||
-		path.Base(rec.Path) != path.Base(name) || // a rename, which the database had on disk
-		rec.Flags&recordAsked != 0 && !inPlace
+		!inPlace && (rec.Flags&recordAsked != 0 ||
+			path.Base(rec.Path) != path.Base(name)) // a rename, which the database had on disk
 }
 
-// intoServerFile: the save writes into a file that the server has. An empty file is
-// no whole one: often it is the CREATE of this very save, which was uploaded while
-// the client waited to send its request again.
+// SetVolumeLeftCleanly tells how the volume went away before the service stops: yes, when
+// an unmount without force did it, so no program had a file open.
+func (h *JuiceMountHandler) SetVolumeLeftCleanly(yes bool) {
+	if s := h.spool.Load(); s != nil {
+		s.leftCleanly.Store(yes)
+	}
+}
+
+// endedForQuit reports that a save that is still open while the app quits may be uploaded
+// as it is. The volume is gone by then, so a new file is what its program left. That is
+// not enough for a save into a whole file of the server: an eject can be forced, and half
+// a file would replace that one. Unless the volume left cleanly, it needs a sign of its
+// end, as after a crash (endedBefore). The caller holds e.mu.
+func (e *SpoolEntry) endedForQuit() bool {
+	base, _, err := e.store.meta.DrainBase(e.id)
+	if err != nil {
+		return false
+	}
+	if !e.over && !intoServerFile(base) || e.rec.adopt {
+		return true // adopt: it was closed, and no byte came since
+	}
+	if e.lost.some.Load() || e.parked > 0 {
+		return false
+	}
+	if e.store.leftCleanly.Load() {
+		return true
+	}
+	if e.rec.open || len(e.rec.fresh) != 0 {
+		return false
+	}
+	rec, _, _, err := readSpoolRecord(e.file)
+	if err != nil {
+		return false
+	}
+	note, noted := e.endedLog().noteOf(e.spoolFile)
+	return endedBefore(rec, e.nfsPath, noted, note, true)
+}
+
+// intoServerFile: the save writes into a file that the server has, or it emptied that
+// file and writes it again (Keep), also when the file got another name since (moved). An
+// empty file is no whole one: often it is the CREATE of this very save, which was
+// uploaded while the client waited to send its request again.
 func intoServerFile(base metadata.SpoolBase) bool {
-	return base.Len > 0 && (base.Kind == metadata.SpoolBasePresent || base.Kind == metadata.SpoolBaseWeak)
+	switch base.Kind {
+	case metadata.SpoolBasePresent, metadata.SpoolBaseWeak, metadata.SpoolBaseMoved:
+		return base.Len > 0
+	case metadata.SpoolBaseReplace:
+		return base.Len > 0 && base.Keep
+	}
+	return false
 }
 
 // createWasCut reports that the CREATE of row r had not come to its end: the
@@ -110,6 +162,9 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 			_ = f.Close()
 		}
 	}()
+	if hasLostSign(f) {
+		return nil, savedNoRoom, errors.New("some of its bytes found no room")
+	}
 	kept := owner.ClientsKept() // the mount of before the stop is still there
 	base, _, err := s.meta.DrainBase(r.ID)
 	if err != nil {
@@ -119,7 +174,8 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	note, noted := s.ended.of(r.SpoolFile)
 	date := fi.ModTime()
 	rec, openSeq, open, recErr := readSpoolRecord(f)
-	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile, file: f, store: s, rec: recordState{size: -1}, base: base}
+	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile, file: f, store: s, rec: recordState{size: -1}, base: base,
+		over: base.Keep || intoServerFile(base)}
 	var covered []spoolExtent
 	changed := false // the copy was written here; its date must not move
 	switch {
