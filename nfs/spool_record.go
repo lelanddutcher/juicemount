@@ -98,6 +98,7 @@ type recordState struct {
 	open      bool          // the "open" attribute names seq
 	soft      bool          // that record has had no flush of its own yet
 	ends      bool          // that record says by itself that the save had ended
+	ownEnd    bool          // and it is the one of the save's own close
 	goesOn    bool          // a WRITE came after a COMMIT: its COMMITs do not mean the end
 	grown     bool          // a change of the size made it longer
 	reserved  bool          // and a WRITE came after that
@@ -377,7 +378,7 @@ func (e *SpoolEntry) markOpenLocked() error {
 			return fmt.Errorf("spool: the mark of a save that goes on is not on disk: %w", err)
 		}
 	}
-	e.rec.open, e.rec.ends = true, false
+	e.rec.open, e.rec.ends, e.rec.ownEnd = true, false, false
 	return nil
 }
 
@@ -402,7 +403,7 @@ func (e *SpoolEntry) dropRecordLocked(cause error) error {
 			return fmt.Errorf("spool: the record of the local copy cannot be renewed (%v) or removed: %w", cause, err)
 		}
 	}
-	e.rec.has, e.rec.open, e.rec.ends = false, false, false
+	e.rec.has, e.rec.open, e.rec.ends, e.rec.ownEnd = false, false, false, false
 	if e.rec.off {
 		recordUnavailableOnce.Do(func() {
 			jmlog.Warn("spool: the folder for waiting uploads takes no extended attribute; a save that is open when the app stops is set aside",
@@ -495,7 +496,7 @@ func (e *SpoolEntry) commitLocked(closing bool) error {
 		// before stays true, and so does its mark.
 		return e.file.Sync()
 	}
-	if e.rec.has && !e.rec.open && !e.rec.soft && len(e.rec.fresh) == 0 && e.rec.size == e.writtenEnd && (e.rec.ends || !closing) {
+	if e.rec.has && !e.rec.open && !e.rec.soft && len(e.rec.fresh) == 0 && e.rec.size == e.writtenEnd && (e.rec.ownEnd || !closing) {
 		return e.file.Sync() // the record says it all already, and a note of it stays right
 	}
 	flags := uint64(recordFlushing)
@@ -611,7 +612,7 @@ func (e *SpoolEntry) flushedLocked(r *spoolRecord) {
 	}
 	e.rec.seq, e.rec.size, e.rec.open, e.rec.openEnded, e.rec.noSoft = r.Seq, e.writtenEnd, false, false, false
 	e.rec.soft, e.rec.gapWait, e.rec.resent = false, false, false
-	e.rec.ends = r.Flags&(recordAsked|recordClosed) != 0
+	e.rec.ends, e.rec.ownEnd = r.Flags&(recordAsked|recordClosed) != 0, r.Flags&recordClosed != 0
 	e.quietNoteLocked(r)
 }
 
@@ -651,7 +652,7 @@ func (e *SpoolEntry) softRecordLocked() error {
 	e.rec.has, e.rec.soft, e.rec.seq = true, true, rec.Seq
 	// Bytes that no flush covers keep the save open, and so do bytes that the
 	// client must still send again.
-	e.rec.open, e.rec.ends = false, false
+	e.rec.open, e.rec.ends, e.rec.ownEnd = false, false, false
 	if len(e.rec.fresh) > 0 || e.rec.openEnded {
 		return e.markOpenLocked()
 	}

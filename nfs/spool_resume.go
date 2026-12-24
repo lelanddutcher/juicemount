@@ -140,7 +140,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		}
 		e.rec.has, e.rec.seq, e.rec.size = true, rec.Seq, rec.PrevSize
 		e.rec.open, e.rec.openEnded, e.rec.gapWait = after, after, kept && gaps && !after
-		e.rec.ends = rec.Flags&(recordAsked|recordClosed) != 0
+		e.rec.ends, e.rec.ownEnd = rec.Flags&(recordAsked|recordClosed) != 0, rec.Flags&recordClosed != 0
 		e.rec.grown, e.rec.unnamed = rec.Flags&recordReserved != 0, rec.Flags&recordWhole != 0
 		e.rec.durable, e.rec.fresh = rec.Durable, rec.Fresh
 		if !sameBoot {

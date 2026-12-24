@@ -1132,7 +1132,14 @@ func (s *SpoolStore) sweepOnce(idle time.Duration) int {
 	// genuinely-idle entry → drains. Orderly shutdown separately proves complete
 	// received images after quiescence. Boot holds unproved writing rows; a
 	// pathname hash alone cannot establish that every byte was received.
+	//
+	// So the row stays open, but the save's record says that it was idle for the
+	// usual time: after a kill or a power cut offline, hours of finished saves are
+	// there again. A WRITE that comes later takes that word back.
 	if pin.IsOffline() {
+		for _, e := range s.index.Snapshot() {
+			e.endIfIdle(idle)
+		}
 		return 0
 	}
 	entries := s.index.Snapshot()
@@ -4157,8 +4164,29 @@ func (e *SpoolEntry) MarkCommitted() {
 
 func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	e.mu.Lock()
-	if e.closed || e.refcount != 0 || e.awaitsWrite() || e.rec.openEnded || !e.gapsOverLocked() {
+	if !e.idleLocked(idle) {
 		e.mu.Unlock()
+		return false
+	}
+	_ = e.finalizeLocked() // releases e.mu
+	return true
+}
+
+// endIfIdle writes the record of the save's own close, and the save stays open.
+func (e *SpoolEntry) endIfIdle(idle time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.file == nil || e.shutdownSealed || e.rec.ownEnd || e.rec.off || e.punchedEnd != 0 || !e.idleLocked(idle) {
+		return
+	}
+	if err := e.commitLocked(true); err != nil {
+		jmlog.Warn("spool: the record of a save that ended offline could not be written", "path", e.nfsPath, "error", err.Error())
+	}
+}
+
+// idleLocked is the rule for the end of a save. The caller holds e.mu.
+func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
+	if e.closed || e.refcount != 0 || e.awaitsWrite() || e.rec.openEnded || !e.gapsOverLocked() {
 		return false
 	}
 	// #105 fast finalize: a COMMITted entry (the client explicitly asked for
@@ -4173,12 +4201,7 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	if (e.committed || small) && smallSpoolFinalizeIdle < effIdle {
 		effIdle = smallSpoolFinalizeIdle
 	}
-	if time.Since(time.Unix(0, e.lastWrite.Load())) < effIdle || e.waitsForClientLocked(effIdle) {
-		e.mu.Unlock()
-		return false
-	}
-	_ = e.finalizeLocked() // releases e.mu
-	return true
+	return time.Since(time.Unix(0, e.lastWrite.Load())) >= effIdle && !e.waitsForClientLocked(effIdle)
 }
 
 // escalateIfStuck force-finalizes an entry whose write handles leaked: it
