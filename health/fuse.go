@@ -779,8 +779,7 @@ type MountReceipt struct {
 	custodyUUID     string
 	custodyRecorded bool
 	exitErr         error
-	// endedHere: a Stop ended this child with SIGKILL while its mount was still
-	// there, and joined it.
+	// endedHere: a Stop sent this child SIGKILL while its mount was still there.
 	endedHere    bool
 	tailStopOnce sync.Once
 	// juiceFSLogStart is the size of ~/.juicefs/juicefs.log just before

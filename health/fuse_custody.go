@@ -655,7 +655,10 @@ var (
 	// FUSEDetachWaitOffline is how long an offline Stop waits for the
 	// custodian's own detach before it hands the mount to the helper: the
 	// detach asks JuiceFS, and JuiceFS waits for the server.
-	FUSEDetachWaitOffline     = 3 * time.Second
+	FUSEDetachWaitOffline = 3 * time.Second
+	// FUSEEndedChildJoin is how long a JuiceFS that was ended before its mount may
+	// take to exit. Then the mount goes first.
+	FUSEEndedChildJoin        = 2 * time.Second
 	fuseHelperRegisterTimeout = 5 * time.Second
 	fuseNow                   = time.Now
 )
@@ -921,17 +924,24 @@ func (fm *FUSEManager) briefStop() bool { return pin.IsOffline() || fm.endNow.Lo
 //
 // SIGKILL runs no handler, so JuiceFS cannot turn it into an unmount by path. The
 // dead mount is then removed by its fsid, as after a crash of JuiceFS.
+//
+// Its exit is no condition for that. A thread of JuiceFS can hang in the kernel,
+// telling the mount about a changed file, while the mount waits for JuiceFS: seen
+// with the real JuiceFS on Linux. Only the forced unmount ends that. JuiceFS runs
+// no more code of its own after the signal.
 func (fm *FUSEManager) endChildAndMount(r *MountReceipt, joinWait time.Duration) error {
-	if !r.endedHere {
-		if !waitFUSEChannel(r.waitDone, 0) {
-			if err := killChild(r, joinWait); err != nil {
-				return err
-			}
-			log.Printf("[fuse] ended exact JuiceFS child %d before its mount: work still hung in it", r.process.Pid)
+	liveness := client.LivenessDead
+	if !waitFUSEChannel(r.waitDone, 0) {
+		if err := signalChild(r); err != nil {
+			return err
 		}
-		r.endedHere = true
+		if !waitFUSEChannel(r.waitDone, min(joinWait, FUSEEndedChildJoin)) {
+			liveness = client.LivenessWedged
+		}
+		log.Printf("[fuse] sent SIGKILL to exact JuiceFS child %d before its mount went: work still hung in it (now %s)", r.process.Pid, liveness)
 	}
-	herr := fm.retireViaHelper(r, client.RetireRequest{Liveness: childLiveness(r)}, joinWait)
+	r.endedHere = true
+	herr := fm.retireViaHelper(r, client.RetireRequest{Liveness: liveness}, joinWait)
 	if herr == nil {
 		return nil
 	}
@@ -958,6 +968,16 @@ func killUnmountedChild(r *MountReceipt, joinWait, grace time.Duration) error {
 
 // killChild ends the exact JuiceFS child with SIGKILL and joins it.
 func killChild(r *MountReceipt, joinWait time.Duration) error {
+	if err := signalChild(r); err != nil {
+		return err
+	}
+	if !waitFUSEChannel(r.waitDone, joinWait) {
+		return errors.New("exact JuiceFS child not joined after SIGKILL")
+	}
+	return nil
+}
+
+func signalChild(r *MountReceipt) error {
 	if r.process == nil {
 		return errors.New("exact JuiceFS child handle unavailable")
 	}
@@ -970,9 +990,6 @@ func killChild(r *MountReceipt, joinWait time.Duration) error {
 	// full PID-space wrap within microseconds; improbable, not impossible.
 	if err := r.process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("SIGKILL exact JuiceFS child: %w", err)
-	}
-	if !waitFUSEChannel(r.waitDone, joinWait) {
-		return errors.New("exact JuiceFS child not joined after SIGKILL")
 	}
 	return nil
 }
