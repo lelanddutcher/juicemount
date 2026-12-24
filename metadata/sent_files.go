@@ -160,6 +160,17 @@ func (s *SpoolStore) SaveOfFile(ino uint64) (*SpoolRow, error) {
 	return row, err
 }
 
+// FailedSaveOfFile returns the name of a save whose base is the server's file ino and
+// that no upload goes on with: it was set aside, or its tries are used up. "" is none.
+func (s *SpoolStore) FailedSaveOfFile(ino uint64) (name string, _ error) {
+	err := s.db.QueryRow(`SELECT nfs_path FROM spool_entries WHERE base_ino=? AND retired_by=0
+	 AND drain_state='failed' ORDER BY id DESC LIMIT 1`, int64(ino)).Scan(&name)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	return name, nil
+}
+
 // UploadedInode returns the server's number of the file that the last save at name
 // was uploaded as, when that save had size bytes; 0 when it is not known. The
 // mirror's row can have this Mac's own number for the file until the server's word

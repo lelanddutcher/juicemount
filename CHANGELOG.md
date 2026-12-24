@@ -16,8 +16,9 @@
   file before it is back, the server ends with the last save under its last
   name. Before, the server could keep an old or half-sent file, and the user's
   own save became a conflict copy. If a teammate wrote into that file meanwhile,
-  the teammate's version stays. An upload that a newer save replaced now stops,
-  so the newer one does not wait for all of it.
+  the teammate's version stays, also when it is empty or begins like the user's
+  save. An upload that a newer save replaced now stops, so the newer one does not
+  wait for all of it.
 - Renaming a file within seconds after an app saved it no longer leaves the old
   version under the old name on the server.
 - Two quick saves no longer replace a change that a teammate made between them.

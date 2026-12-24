@@ -287,6 +287,246 @@ func TestLinkDiesBeforeTheFirstByte(t *testing.T) {
 	}
 }
 
+// Two saves by rename wait, the first one finished, as behind a long queue. This Mac
+// has not written into the server's file. When a teammate writes into it, it is
+// theirs, also while it is empty or has only the part that all versions begin with.
+func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
+	with := func(head, tail []byte) []byte { return append(append([]byte{}, head...), tail...) }
+	head := patternedPayload(3000, 9)
+	first, next := with(head, sentFirst), with(head, sentNext)
+	for name, theirs := range map[string][]byte{"empty": {}, "the common beginning": head, "no teammate": nil} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, after both saves %v", name, late), func(t *testing.T) {
+				a := startOfflineApp(t)
+				a.onServer("/x", with(head, sentOld))
+				a.known("x")
+				var hold atomic.Bool
+				ask := a.drainer.onDrainAdmission
+				a.drainer.onDrainAdmission = func(name string) *namespaceOperation {
+					if hold.Load() && name == "x" {
+						return nil
+					}
+					return ask(name)
+				}
+				hold.Store(true)
+				teammate := func(now bool) {
+					if now && theirs != nil {
+						overwrite(t, filepath.Join(a.nas, "x"), theirs, false)
+					}
+				}
+				save := func(body []byte) {
+					if !a.c.save("/x.tmp", body) || !a.c.rename("/x.tmp", "/x") {
+						t.Fatal(a.c.log)
+					}
+				}
+				save(first)
+				untilTrue(t, "the first save is finished", func() bool {
+					a.send()
+					row, err := a.spool.Meta().LookupByPath("x")
+					return err == nil && row != nil && len(row.SHA256) > 0
+				})
+				teammate(!late)
+				save(next)
+				teammate(late)
+				hold.Store(false)
+				untilTrue(t, "the upload ends", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				copies, _ := filepath.Glob(filepath.Join(a.nas, "x (conflict*"))
+				if theirs == nil {
+					if len(names) != 1 || !bytes.Equal(read("x"), next) {
+						t.Errorf("no teammate, and the server has %q", names)
+					}
+				} else if len(names) != 2 || len(copies) != 1 || !bytes.Equal(read("x"), theirs) || !bytes.Equal(read(filepath.Base(copies[0])), next) {
+					t.Errorf("the server has %q, and x has %d bytes; want the teammate's x and the save beside it", names, len(read("x")))
+				}
+			})
+		}
+	}
+}
+
+// Three saves: the first is half sent, and the second is finished when the third
+// takes its name. The half file is still known as ours.
+func TestThirdSaveAfterAHalfSentUpload(t *testing.T) {
+	a := startSentApp(t, startOfflineApp)
+	a.hang = 50 * time.Millisecond
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+	a.begunUpload("x", firstPart(t))
+	a.saveByRename("x", sentNext)
+	pin.SetOffline(false) // the link is still away, and the app does not know it
+	untilTrue(t, "the second save is finished", func() bool {
+		a.spool.sweepOnce(0)
+		row, err := a.spool.Meta().LookupByPath("x")
+		return err == nil && row != nil && len(row.SHA256) > 0 && row.DrainState == metadata.DrainReady
+	})
+	pin.SetOffline(true)
+	a.saveByRename("x", sentLast)
+	a.online()
+	a.ends(map[string][]byte{"x": sentLast})
+	a.noneKept()
+}
+
+// A teammate saves by rename under the former name of a begun upload. Their file is
+// not ours to move or to remove, whatever its bytes are: only its number says so.
+func TestTeammatesNewFileUnderTheFormerName(t *testing.T) {
+	theirs := sentFirst[:3000] // as a half-sent upload of this Mac looks
+	replace := func(t *testing.T, a *offlineApp) {
+		file := filepath.Join(a.nas, "x")
+		if err := errors.Join(os.WriteFile(file+".theirs", theirs, 0o644), os.Rename(file+".theirs", file)); err != nil {
+			t.Error(err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		late bool // after the first look, before the last one
+		then func(a *offlineApp)
+		want map[string][]byte
+	}{
+		"the save has another name": {false, func(a *offlineApp) { a.move("x", "y") }, map[string][]byte{"x": theirs, "y": sentFirst}},
+		"the save replaced a file":  {false, func(a *offlineApp) { a.move("x", "z") }, map[string][]byte{"x": theirs, "z": sentFirst}},
+		"in the last moment":        {true, func(a *offlineApp) { a.move("x", "z") }, map[string][]byte{"x": theirs, "z": sentFirst}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := startSentApp(t, startOfflineApp)
+			for _, name := range []string{"x", "z"} {
+				if _, ok := tc.want[name]; ok {
+					a.onServer("/"+name, sentOld)
+					a.known(name)
+				}
+			}
+			a.offline()
+			a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+			a.begunUpload("x", func(file string) {
+				firstPart(t)(file)
+				if !tc.late {
+					replace(t, a)
+				}
+			})
+			tc.then(a)
+			var once atomic.Bool
+			ask := a.drainer.onDrainAdmission
+			a.drainer.onDrainAdmission = func(name string) *namespaceOperation {
+				op := ask(name)
+				if tc.late && name == "x" && op != nil && once.CompareAndSwap(false, true) {
+					replace(t, a)
+				}
+				return op
+			}
+			a.online()
+			a.ends(tc.want)
+			a.noneKept()
+			if tc.late && !once.Load() {
+				t.Error("the last moment was not reached")
+			}
+		})
+	}
+}
+
+// The beginning of our bytes makes a file ours only when it is the file that our
+// upload wrote into. A teammate's new file with the same beginning is theirs.
+func TestTeammatesNewFileBeginsLikeOurUpload(t *testing.T) {
+	a := startSentApp(t, startOfflineApp)
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+	a.begunUpload("x", func(file string) {
+		if err := errors.Join(os.WriteFile(file+".theirs", sentFirst[:2000], 0o644), os.Rename(file+".theirs", file)); err != nil {
+			t.Error(err)
+		}
+	})
+	a.saveByRename("x", sentNext)
+	a.online()
+	untilTrue(t, "the upload ends", func() bool { return a.waiting() == 0 })
+	a.noneKept()
+	names, read := a.server()
+	copies, _ := filepath.Glob(filepath.Join(a.nas, "x (conflict*"))
+	if len(names) != 2 || len(copies) != 1 || !bytes.Equal(read("x"), sentFirst[:2000]) || !bytes.Equal(read(filepath.Base(copies[0])), sentNext) {
+		t.Errorf("the server has %q, and x has %d bytes", names, len(read("x")))
+	}
+}
+
+// The user renames the save once more while its file on the server gets the first
+// new name.
+func TestBegunUploadGetsAnotherNameDuringTheMove(t *testing.T) {
+	a := startSentApp(t, startOfflineApp)
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+	a.begunUpload("x", firstPart(t))
+	a.move("x", "y")
+	var once atomic.Bool
+	ask := a.drainer.onDrainAdmission
+	a.drainer.onDrainAdmission = func(name string) *namespaceOperation {
+		if name == "y" && once.CompareAndSwap(false, true) {
+			a.offline()
+			a.move("y", "w")
+			a.online()
+		}
+		return ask(name)
+	}
+	a.online()
+	a.ends(map[string][]byte{"w": sentFirst})
+	a.noneKept()
+	if !once.Load() {
+		t.Error("the file was not moved")
+	}
+}
+
+// A server that does not answer for longer than some tries take costs the file under
+// the former name nothing: it still gets its new name.
+func TestFormerNameWaitsForTheServer(t *testing.T) {
+	a := startSentApp(t, startOfflineApp)
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+	a.begunUpload("x", firstPart(t))
+	a.move("x", "y")
+	var looks atomic.Int32
+	lstat, file := kernelLstat, filepath.Join(a.nas, "x")
+	t.Cleanup(func() { kernelLstat = lstat })
+	kernelLstat = func(name string, st *unix.Stat_t) error {
+		if name == file && looks.Add(1) <= 2*sentTries {
+			return unix.ENXIO
+		}
+		return lstat(name, st)
+	}
+	a.online()
+	untilTrue(t, "the file was looked for more often than its tries", func() bool {
+		a.drainer.wakeNonBlocking()
+		return looks.Load() > 2*sentTries
+	})
+	a.ends(map[string][]byte{"y": sentFirst})
+	a.noneKept()
+}
+
+// The save of a begun upload got another name, and was set aside before it was sent.
+// The server's file stays under the former name: it is the only version there.
+func TestSetAsideSaveKeepsTheServersFile(t *testing.T) {
+	a := startSentApp(t, startOfflineApp)
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
+	a.begunUpload("x", nil)
+	a.move("x", "y")
+	row, err := a.spool.Meta().LookupByPath("y")
+	if err != nil || row == nil {
+		t.Fatal(row, err)
+	}
+	if _, err := a.store.DB().Exec(`UPDATE spool_entries SET drain_state='failed' WHERE id=?`, row.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.online()
+	a.noneKept()
+	if names, read := a.server(); len(names) != 1 || !bytes.Equal(read("x"), sentFirst) {
+		t.Errorf("the server has %q", names)
+	}
+}
+
 // While the file of a begun upload waits for its new name, no upload goes to either
 // name: a new file at the former one would meet it.
 func TestUploadsWaitForTheFormerName(t *testing.T) {
