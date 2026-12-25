@@ -151,7 +151,13 @@ func (d *Drainer) settleSentFiles(rt drainRoute) (wait map[string]bool) {
 		}
 		row, err := d.spool.Meta().SaveOfFile(f.Claim.Ino)
 		if err == nil {
+			names := []string{f.Name}
+			if row != nil {
+				names = append(names, row.NFSPath)
+			}
+			done := d.ownChanges.begin(names...)
 			err = d.settleSentFile(rt, f, row)
+			done(err)
 		}
 		if err == nil {
 			delete(sent.fails, f.Claim.Ino)

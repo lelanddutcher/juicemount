@@ -50,7 +50,8 @@ import (
 // Two things cannot be told apart. A teammate who changed the rights before us and
 // something else after us counts as newer. And once an upload of ours went into a
 // folder, the date of the folder is ours: so each folder is looked at before the first
-// one goes in (foldersReady).
+// one goes in (foldersReady). The same when one was on its way as the date was set
+// (ownChanges).
 //
 // A save that failed is not waited for: it is in the list of failed saves, and the
 // folder must not stay open for ever because of it.
@@ -177,13 +178,15 @@ func (h *JuiceMountHandler) dateLater(row *metadata.Entry, at time.Time, was int
 	if pending {
 		was = noDate // this Mac made it, so what the server has there is a teammate's
 	}
+	drainer := h.drainer.Load()
+	onItsWay := row.IsDir && drainer != nil && drainer.ownChanges.in(row.Path)
 	server := h.fileNumber(row) // the store cannot be asked inside its own change
 	err := h.store.ChangeWaitingAttrs(row.Inode, func(w *metadata.WaitingAttrs) {
 		if !w.SetsDate {
 			w.Was = was
 		}
 		// The date of a folder that the server has is known here, with a link.
-		w.Ours = row.IsDir && (w.Ours || !offline && !pending)
+		w.Ours = row.IsDir && (w.Ours || !offline && !pending || onItsWay)
 		w.Path, w.Dir, w.OnServer, w.SetsDate = row.Path, row.IsDir, server, true
 		w.Date, w.DateAt = at.UnixNano(), time.Now().UnixNano()
 	})

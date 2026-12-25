@@ -15,6 +15,18 @@ type PendingDir struct {
 	Path      string // in-mount path, no leading slash
 	Inode     uint64 // the number the mirror and the NFS file id already use
 	CreatedAt time.Time
+	// Tried: the server was asked to make it, under this name, and may have done so.
+	Tried bool
+}
+
+// SetPendingDirTried records whether the server may have the folder of row id already.
+func (s *SpoolStore) SetPendingDirTried(id int64, tried bool) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if _, err := s.db.Exec(`UPDATE pending_dirs SET tried=? WHERE id=?`, tried, id); err != nil {
+		return fmt.Errorf("pending folder %d: %w", id, err)
+	}
+	return nil
 }
 
 // PutPendingDir records a folder to create on the volume. A row for the same
@@ -39,7 +51,7 @@ func (s *SpoolStore) PutPendingDir(dirPath string, inode uint64) (int64, error) 
 // (Drainer.materializePendingDirs works in waves of folders whose ancestors
 // are not pending).
 func (s *SpoolStore) ListPendingDirs() ([]PendingDir, error) {
-	rows, err := s.db.Query(`SELECT id, dir_path, inode, created_at FROM pending_dirs ORDER BY id ASC`)
+	rows, err := s.db.Query(`SELECT id, dir_path, inode, created_at, tried FROM pending_dirs ORDER BY id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list pending folders: %w", err)
 	}
@@ -48,7 +60,7 @@ func (s *SpoolStore) ListPendingDirs() ([]PendingDir, error) {
 	for rows.Next() {
 		var p PendingDir
 		var ino, created int64
-		if err := rows.Scan(&p.ID, &p.Path, &ino, &created); err != nil {
+		if err := rows.Scan(&p.ID, &p.Path, &ino, &created, &p.Tried); err != nil {
 			return nil, err
 		}
 		p.Inode, p.CreatedAt = uint64(ino), time.Unix(created, 0)

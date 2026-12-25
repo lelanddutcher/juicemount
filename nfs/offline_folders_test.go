@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -441,6 +442,106 @@ func TestDateOfAFolderWithTheRestOfAnUpload(t *testing.T) {
 	a.arrives()
 	if _, date, _ := a.has("d"); !date.Equal(chosenDate) {
 		t.Errorf("the server has the folder with %v, want %v", date, chosenDate)
+	}
+}
+
+// An upload into the folder runs when the link goes, and the date is set before the link is
+// back. The upload ends after that: its change is older than the date for the person, and
+// newer for the server.
+func TestDateOfAFolderWithAnUploadOnItsWay(t *testing.T) {
+	for _, ended := range []bool{false, true} { // the app has got an error, and juicefs goes on
+		t.Run(fmt.Sprint("with an error ", ended), func(t *testing.T) {
+			noUploadSteps(t)
+			a := startOfflineApp(t)
+			a.hasFolder("d")
+			a.onServer("/d/x", moveOld)
+			goOn := make(chan struct{})
+			came, _ := a.atStep("d/y", "begin", func() { <-goOn })
+			a.steps(stepSave("d/y", moveSaves[0]))
+			untilTrue(t, "the upload runs", func() bool { a.send(); return came.Load() })
+			if ended {
+				a.drainer.ownChanges.begin("d/z")(syscall.EIO)
+			}
+			nextSecond()
+			a.offline()
+			if ended {
+				close(goOn)
+				a.idle()
+			}
+			a.setDate("d", chosenDate)
+			nextSecond()
+			a.behindTheLink(func() error { return os.WriteFile(filepath.Join(a.nas, "d", "z"), moveOld, 0o644) })
+			a.online()
+			if !ended {
+				close(goOn)
+			}
+			a.arrives()
+			if _, date, _ := a.has("d"); !date.Equal(chosenDate) {
+				t.Errorf("the server has the folder with %v, want %v", date, chosenDate)
+			}
+		})
+	}
+}
+
+// The server was asked to make a folder, and the link went before the answer. It can have
+// the folder under this name, so a rename or a removal here alone would leave that there
+// for everyone. Also after a restart.
+func TestFolderThatTheServerMayHave(t *testing.T) {
+	jfs, root, spool, drainer, fake := newSpooledMkdirFixture(t)
+	names := []string{"w/renamed", "w/removed"}
+	for _, name := range append(names, "w/new") {
+		if err := jfs.MkdirAll(name, 0o775); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drainer.dirInodes.ctl.testExchange = func(msg []byte, n int) ([]byte, error) {
+		answer, err := fake.exchange(msg, n)
+		if binary.BigEndian.Uint32(msg) == jfsMsgMkdirInode {
+			answer = []byte{byte(syscall.EIO)}
+		}
+		return answer, err
+	}
+	for _, name := range names {
+		p, _ := spool.pendingDir(name)
+		drainer.materializeDir(p)
+	}
+	drainer.dirInodes.ctl.testExchange = fake.exchange
+	spool.dirs.mu.Lock()
+	spool.dirs.byPath = nil // as after a restart
+	spool.dirs.mu.Unlock()
+	if err := spool.loadPendingDirs(); err != nil {
+		t.Fatal(err)
+	}
+	rename, remove := func() error { return jfs.Rename(names[0], "w/other") }, func() error { return jfs.RemoveDirectory(names[1]) }
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(false) })
+	for i, do := range []func() error{rename, remove} {
+		if err := do(); !errors.Is(err, pin.ErrOfflineNotAvailable) {
+			t.Errorf("the change of %s without a link: %v", names[i], err)
+		}
+	}
+	if err := jfs.Rename("w/new", "w/newer"); err != nil { // nobody asked for this one
+		t.Error(err)
+	}
+	pin.SetOffline(false)
+	for i, do := range []func() error{rename, remove} {
+		if err := do(); !errors.Is(err, errFUSETimeout) {
+			t.Errorf("the change of %s before it is made: %v", names[i], err)
+		}
+	}
+	drainer.dirRetry.reset()
+	drainer.materializePendingDirs()
+	for i, do := range []func() error{rename, remove} {
+		if err := do(); err != nil {
+			t.Errorf("the change of %s: %v", names[i], err)
+		}
+	}
+	there, err := os.ReadDir(filepath.Join(root, "w"))
+	if err != nil || len(there) != 2 || there[0].Name() != "newer" || there[1].Name() != "other" {
+		t.Errorf("the server has %v, %v", there, err)
+	}
+	if fi, err := os.Lstat(filepath.Join(root, "w/other")); err != nil || fi.Mode().Perm() != 0o775 {
+		t.Errorf("the renamed folder on the server: %v, %v", fi, err)
 	}
 }
 

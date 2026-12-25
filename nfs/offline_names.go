@@ -136,7 +136,7 @@ func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bo
 	if spool == nil {
 		return false, undo, h.refuseOffline("remove", name)
 	}
-	if _, ok := spool.pendingDir(name); ok {
+	if row, ok := spool.pendingDir(name); ok && !row.Tried {
 		return false, undo, nil // remove has the rule for it
 	}
 	if err := spool.meta.CheckReplacementUnder(name); err != nil {
@@ -157,7 +157,7 @@ func (h *JuiceMountHandler) renameOffline(oldpath, newpath string, save localSav
 	source := h.store.LookupByPath(oldpath)
 	spool := h.spool.Load()
 	if spool != nil && !save.waits {
-		if _, ok := spool.pendingDir(oldpath); ok {
+		if row, ok := spool.pendingDir(oldpath); ok && !row.Tried {
 			return nil, nil
 		}
 		if source == nil || source.IsDir {

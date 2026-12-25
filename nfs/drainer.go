@@ -165,6 +165,7 @@ type Drainer struct {
 	onDirAdmission            func(string) *namespaceOperation // shallow; spooled folders
 	dirCreate                 dirCreateLocks
 	dirRetry                  dirRetryBackoff
+	ownChanges                ownChanges
 	dirAmbiguous              sync.Map // pending row id -> error of an ambiguous reserved-inode create
 	idPause                   identityPause
 	onPendingDirNameTaken     func(string) (string, error) // spooled_mkdir.go
@@ -1047,6 +1048,7 @@ func (d *Drainer) materializePendingSymlinks() bool {
 			remaining = true
 			continue
 		}
+		done := d.ownChanges.begin(p.LinkPath)
 		serr := d.nsSymlink(rt, p.Target, p.LinkPath)
 		if serr != nil && os.IsNotExist(serr) {
 			// Parent dir not present yet — create it and retry once.
@@ -1056,7 +1058,11 @@ func (d *Drainer) materializePendingSymlinks() bool {
 				}
 			}
 		}
-		if serr != nil && !os.IsExist(serr) {
+		if os.IsExist(serr) {
+			serr = nil
+		}
+		done(serr)
+		if serr != nil {
 			// Transient (e.g. backend flapped back offline mid-materialize):
 			// leave the row for the next reconnect, log, keep going.
 			log.Printf("drainer: materialize symlink %q -> %q: %v", p.LinkPath, p.Target, serr)
@@ -1625,6 +1631,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		d.holdCompletion(row, errors.New("exact-size completion hook not wired"))
 		return
 	}
+	defer d.ownChanges.begin(row.NFSPath)(nil) // failTransient notes a failure
 	uploadStep("begin", row)
 	ph := &drainPhases{t0: time.Now()}
 	if v, ok := pendingLaneWait.Load(row.ID); ok {
@@ -2095,6 +2102,7 @@ const refusedForRights = "the file or its folder is read-only on the server; mak
 // that fires wakeNonBlocking after the delay; the worker returns
 // immediately, freeing its sem slot.
 func (d *Drainer) failTransient(row *metadata.SpoolRow, err error) {
+	d.ownChanges.begin(row.NFSPath)(err)
 	// H-8B: the proxy refused the write (another Mac holds the project).
 	// Keep the change on this Mac until the project is free; it is not a
 	// failure of this file.

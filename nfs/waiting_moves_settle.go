@@ -90,7 +90,9 @@ func (d *Drainer) settleWaitingMoves(rt drainRoute, sentWait map[string]bool) (w
 			wait = true // the change moves the date of its folder
 			continue
 		}
+		done := d.ownChanges.begin(touched(ino)...)
 		err := d.settleMove(rt, ino, sentWait, nil)
+		done(err)
 		if err == nil {
 			continue
 		}

@@ -39,7 +39,10 @@ package nfs
 //   - A parent was removed remotely: the drainer recreates the parent chain,
 //     as a file drain already does with os.MkdirAll.
 //   - Renamed or removed before it drains: rename moves the pending rows,
-//     rmdir drops the row; neither touches the volume.
+//     rmdir drops the row; neither touches the volume. Not when the volume was asked
+//     to make the folder and the answer was lost (Tried): it can be there under this
+//     name. Then it is made first, and without a link the change is refused, as for
+//     any folder of the volume.
 //   - Offline: rows wait; the drainer is parked until the link is back. A folder
 //     that is made offline is recorded the same way. It has a local number when no
 //     reserved one is left, or when many wait (offlineReserved), and then its file
@@ -227,6 +230,22 @@ func (s *SpoolStore) listPendingDirs() []metadata.PendingDir {
 	s.dirs.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// noteTried records whether the volume may have the folder of p already.
+func (s *SpoolStore) noteTried(p metadata.PendingDir, tried bool) error {
+	s.dirs.mu.Lock()
+	defer s.dirs.mu.Unlock()
+	cur, ok := s.dirs.byPath[p.Path]
+	if !ok || cur.ID != p.ID || cur.Tried == tried {
+		return nil
+	}
+	if err := s.meta.SetPendingDirTried(p.ID, tried); err != nil {
+		return err
+	}
+	cur.Tried = tried
+	s.dirs.byPath[p.Path] = cur
+	return nil
 }
 
 // removePendingDir drops row p if it is still the row of its path.
@@ -836,7 +855,9 @@ func (d *Drainer) materializeDir(p metadata.PendingDir) bool {
 			return false // a client operation owns the name; next round
 		}
 	}
+	done := d.ownChanges.begin(p.Path)
 	err := d.materializeDirOwned(rt, p, op)
+	done(err)
 	if op != nil {
 		op.finish(nil)
 	}
@@ -957,6 +978,9 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		p.Inode |= localFolder
 	}
 	if errors.Is(err, syscall.ESRCH) || errors.Is(err, errControlUnsupported) {
+		if err := d.spool.noteTried(p, true); err != nil {
+			return err
+		}
 		err = d.nsMkdir(rt, p.Path, mode)
 		if errors.Is(err, os.ErrNotExist) {
 			if d.spool.pendingAncestor(p.Path) {
@@ -990,17 +1014,25 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		if !fi.IsDir() {
 			// The caller renames the folder to a conflict name once it no
 			// longer holds the name (materializeDir).
-			return errPendingDirIsFile
+			return errors.Join(errPendingDirIsFile, d.spool.noteTried(p, false))
 		}
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
 			realIno = uint64(st.Ino)
 		}
-		ours = realIno == p.Inode || realIno == row
+		// After a lost answer nobody can say whose it is: most likely the one of this Mac.
+		if ours = realIno == p.Inode || realIno == row || cur.Tried; cur.Tried && fi.Mode().Perm() != mode.Perm() {
+			if err := d.nsChmodNoFollow(rt, p.Path, uint16(mode)); err != nil {
+				return err
+			}
+		}
 		jmlog.Info("folder already existed on the volume; using it", "path", p.Path,
 			"same_inode", ours)
 		err = nil
 	}
 	if err != nil {
+		if notSent := (*errControlNotSent)(nil); !cur.Tried && (definiteMkdirRefusal(err) || isLeaseRefusal(err) || errors.As(err, &notSent)) {
+			err = errors.Join(err, d.spool.noteTried(p, false)) // it is not there
+		}
 		if isLeaseRefusal(err) {
 			if leases := d.ProjectLeases(); leases != nil {
 				if project := projectOf(p.Path); project != "" {
@@ -1050,6 +1082,9 @@ func (d *Drainer) mkdirReserved(rt drainRoute, store *metadata.Store, p metadata
 	if !d.dirInodes.manyAtOnce() { // a save's message then waits for one folder at most
 		d.oneFolder.Lock()
 		defer d.oneFolder.Unlock()
+	}
+	if err := d.spool.noteTried(p, true); err != nil {
+		return err
 	}
 	err = d.dirInodes.ctl.mkdirInode(parentIno, name, mode, p.Inode)
 	if errors.Is(err, syscall.ENOENT) {
@@ -1244,7 +1279,7 @@ func (h *JuiceMountHandler) takeEmptyFolderAway(source *metadata.Entry, name str
 		return syscall.EISDIR
 	case len(children) > 0 || spool.pendingAtOrUnderExcept(name):
 		return syscall.ENOTEMPTY
-	case !pending:
+	case !pending || row.Tried:
 		return h.refuseOffline("rename", name)
 	}
 	if err := spool.removePendingDir(row); err != nil {

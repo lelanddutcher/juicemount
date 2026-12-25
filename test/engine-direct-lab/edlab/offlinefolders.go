@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,8 +26,8 @@ type thing struct {
 	body []byte
 	// A restart can set a save over a file aside, with the rights and the date that it got:
 	// only a close proves that it is whole, and the app lists it for the person. The server
-	// has the bytes of old then, or no file when it never had one (gone).
-	old  []byte
+	// has the bytes of one of the olds then, or no file when it never had one (gone).
+	old  [][]byte
 	gone bool
 	was  bool // the server has it
 }
@@ -157,7 +158,7 @@ func (l *lab) compareThings(want things) (d differ, seen map[string]os.FileInfo)
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			got, _, err := sumFile(filepath.Join(mate, l.dir, name))
-			if w := want[name]; err != nil || got != sum(w.body) && (w.old == nil || got != sum(w.old)) {
+			if w := want[name]; err != nil || got != sum(w.body) && !slices.ContainsFunc(w.old, func(old []byte) bool { return got == sum(old) }) {
 				mu.Lock()
 				d.bytes = append(d.bytes, name)
 				mu.Unlock()
@@ -558,8 +559,8 @@ func caseOfflineRandom(l *lab, r *result) {
 			did = kind + " " + name
 			if err = writeSynced(filepath.Join(here, name), body); err == nil {
 				if w := want[name]; w != nil {
-					if w.old == nil && w.was && ends {
-						w.old = w.body
+					if ends {
+						w.old = append(w.old, w.body)
 					}
 					w.gone = !w.was && ends
 					w.body, w.date = body, time.Time{}
@@ -675,9 +676,13 @@ func caseOfflineRandom(l *lab, r *result) {
 		}
 		for name, w := range want {
 			if w.old != nil {
-				if got, _, err := sumFile(filepath.Join(mate, l.dir, name)); err == nil && got == sum(w.old) {
-					w.body, w.mode, w.date = w.old, 0, time.Time{}
-					aside++
+				got, _, err := sumFile(filepath.Join(mate, l.dir, name))
+				for _, old := range w.old {
+					if err == nil && got == sum(old) {
+						w.body, w.mode, w.date = old, 0, time.Time{}
+						aside++
+						break
+					}
 				}
 			}
 			if w.gone {
