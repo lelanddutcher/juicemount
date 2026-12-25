@@ -46,7 +46,14 @@ func (a *offlineApp) setMode(name string, mode os.FileMode) {
 
 func (a *offlineApp) setDate(name string, at time.Time) {
 	a.t.Helper()
-	a.soon("date of "+name, func() error { return a.srv.Handler().Change(a.fs()).Chtimes(name, at, at) })
+	a.soon("date of "+name, func() error {
+		err := a.srv.Handler().Change(a.fs()).Chtimes(name, at, at)
+		for try := 0; errors.Is(err, errFUSETimeout) && try < 20; try++ { // the drainer had the name: the client asks again
+			time.Sleep(10 * time.Millisecond)
+			err = a.srv.Handler().Change(a.fs()).Chtimes(name, at, at)
+		}
+		return err
+	})
 	if fi, err := a.fs().Lstat(name); err != nil || !fi.IsDir() && !fi.ModTime().Equal(at) {
 		a.t.Errorf("after the change of its date this Mac shows %s as %v, %v", name, fi, err)
 	}
@@ -370,6 +377,91 @@ func TestFolderAttributesAndTheFilesInIt(t *testing.T) {
 		}
 	}
 	a.treeIs(want)
+}
+
+// A name that changed offline changes the server's folder too, and with that the date of
+// the folder: the date that was set here comes after it.
+func TestDateOfAFolderWhoseNamesChanged(t *testing.T) {
+	a := startOfflineApp(t)
+	for _, dir := range []string{"from", "to", "less", "link"} {
+		a.hasFolder(dir)
+	}
+	a.onServer("/from/x", moveOld)
+	a.onServer("/from/stays", moveOld)
+	a.onServer("/less/y", moveOld)
+	a.offline()
+	a.steps(stepMove("from/x", "to/x"), stepMove("less/y", "less/z"), stepRemove("less/z"))
+	if err := (&juiceFS{handler: a.srv.Handler()}).Symlink("x", "link/l"); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"from", "to", "less", "link"} {
+		a.setDate(dir, chosenDate)
+	}
+	a.online()
+	a.arrives()
+	for _, dir := range []string{"from", "to", "less", "link"} {
+		if _, date, _ := a.has(dir); !date.Equal(chosenDate) {
+			t.Errorf("the server has %s with %v, want %v", dir, date, chosenDate)
+		}
+	}
+}
+
+// A restart set a save over the file aside, and it stays in the person's list. What is set
+// after that is for the file that the server has.
+func TestDateBesideASaveThatWasSetAside(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart before it %v", again), func(t *testing.T) {
+			a := startStoppableApp(t, false)
+			a.onServer("/x", moveOld)
+			a.offline()
+			fh := a.emptied("x")
+			a.write(fh, 0, moveSaves[0], stOK)
+			if st := a.c.commit(fh); st != stOK {
+				t.Fatal(st)
+			}
+			a.stopAndStart(theStop{})
+			a.online()
+			if saves, err := a.spool.FailedSaves(); err != nil || len(saves) != 1 {
+				t.Fatalf("%d failed saves, %v", len(saves), err)
+			}
+			early := chosenDate.Add(-time.Hour)
+			a.setDate("x", early)
+			untilTrue(t, "the first date", func() bool { a.send(); _, date, _ := a.has("x"); return date.Equal(early) })
+			a.offline()
+			if again {
+				a.stopAndStart(theStop{})
+			}
+			a.setDate("x", chosenDate)
+			a.setMode("x", 0o600)
+			a.online()
+			a.arrives()
+			if mode, date, _ := a.has("x"); mode != 0o600 || !date.Equal(chosenDate) {
+				t.Errorf("the server has x with %o and %v", mode, date)
+			}
+			a.treeIs(map[string][]byte{"x": moveOld})
+		})
+	}
+}
+
+// A file that was made here has a number of this Mac only. After a restart its record on the
+// server is known by the name that it had before a rename without a link.
+func TestDateOfAFileThatWasRenamedBeforeARestart(t *testing.T) {
+	a := startStoppableApp(t, false)
+	a.hasFolder("d")
+	if !a.c.save("/x", moveOld) {
+		t.Fatal(a.c.log)
+	}
+	untilTrue(t, "x is there", func() bool { a.send(); _, _, there := a.has("x"); return there && a.waiting() == 0 })
+	a.offline()
+	a.steps(stepMove("x", "d/y"))
+	a.stopAndStart(theStop{})
+	a.setDate("d/y", chosenDate)
+	a.setMode("d/y", 0o600)
+	a.online()
+	a.arrives()
+	if mode, date, _ := a.has("d/y"); mode != 0o600 || !date.Equal(chosenDate) {
+		t.Errorf("the server has d/y with %o and %v", mode, date)
+	}
 }
 
 // A save over the file ends, and a rename keeps what waits for it.

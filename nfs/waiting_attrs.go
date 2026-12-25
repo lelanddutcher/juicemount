@@ -151,6 +151,9 @@ func (h *JuiceMountHandler) fileNumber(row *metadata.Entry) uint64 {
 	if row.IsDir {
 		return 0
 	}
+	if m, moved := h.spool.Load().movedTo(row.Path); moved { // after a restart only this knows it
+		return m.File.Ino
+	}
 	return h.numberOnServer(row)
 }
 
@@ -275,8 +278,8 @@ func (d *Drainer) settleAttrs(rt drainRoute) bool {
 }
 
 // foldersReady looks at the folders above names that got rights or a date without a
-// link, before the first upload goes into them: a folder that was opened here must be
-// open there, and after the upload nobody can tell whose date the folder has.
+// link, before the first upload, name or link changes them: a folder that was opened here
+// must be open there, and after the change nobody can tell whose date the folder has.
 func (d *Drainer) foldersReady(rt drainRoute, names ...string) {
 	if d.ns == nil || d.ns.store.CountWaitingAttrs() == 0 {
 		return
@@ -379,6 +382,7 @@ func (d *Drainer) settleAttr(rt drainRoute, name string, w metadata.WaitingAttrs
 	case err == nil:
 		d.attrsRetry.clear(int64(w.Inode))
 	case errors.As(err, &gone):
+		jmlog.Info("rights or a date that were set here have no file or folder on the server any more", "path", name, "why", gone.what)
 		left = metadata.WaitingAttrs{Inode: w.Inode}
 		d.attrsRetry.clear(int64(w.Inode))
 	case pin.IsOffline():

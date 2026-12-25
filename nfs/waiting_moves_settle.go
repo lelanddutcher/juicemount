@@ -68,12 +68,27 @@ func (d *Drainer) settleWaitingMoves(rt drainRoute, sentWait map[string]bool) (w
 	var inos []uint64
 	spool.eachMove(func(m metadata.WaitingMove) bool { inos = append(inos, m.File.Ino); return true })
 	slices.Sort(inos)
+	touched := func(ino uint64) []string {
+		m, _ := spool.moveOf(ino)
+		return moveNames(m)
+	}
+	if d.ns.store.CountWaitingAttrs() > 0 {
+		var all []string
+		for _, ino := range inos {
+			all = append(all, touched(ino)...)
+		}
+		d.foldersReady(rt, all...)
+	}
 	var names []string // that wait, and why the last one does
 	var why error
 	defer func() { d.tellWaitingMoves(names, why) }()
 	for _, ino := range inos {
 		if ok, _ := rt.canDrain(); !ok || pin.IsOffline() || d.stopAsked() {
 			return true
+		}
+		if slices.ContainsFunc(touched(ino), func(name string) bool { return len(d.unreadyAbove(name)) > 0 }) {
+			wait = true // the change moves the date of its folder
+			continue
 		}
 		err := d.settleMove(rt, ino, sentWait, nil)
 		if err == nil {

@@ -211,6 +211,11 @@ func (h *JuiceMountHandler) setDate(op *namespaceOperation, rel string, mtime ti
 			_, err := save.setDate(mtime, false)
 			return err
 		}
+		if row := h.store.LookupByPath(rel); row != nil && !row.IsDir && spool.heldName(rel) && h.drainer.Load() != nil {
+			// A restart set the save aside, and the name does not show the server's file
+			// yet. The date is for that one.
+			return h.dateLater(row, mtime, rowMtimeNs(row))
+		}
 		if spool.HasPending(rel) || spool.ReadFault(rel) {
 			return nil // a save that this Mac cannot read now
 		}

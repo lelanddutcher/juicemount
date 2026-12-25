@@ -1025,6 +1025,11 @@ func (d *Drainer) materializePendingSymlinks() bool {
 	}
 	materialized := 0
 	remaining := false
+	links := make([]string, len(pend))
+	for i, p := range pend {
+		links[i] = p.LinkPath
+	}
+	d.foldersReady(rt, links...)
 	for _, p := range pend {
 		// Review fix: re-check the gate PER LINK — an unmount mid-loop would
 		// otherwise land the remaining links on the plain dir. Cached (2s
@@ -1037,7 +1042,7 @@ func (d *Drainer) materializePendingSymlinks() bool {
 		}
 		// Its folder is still pending: the folder drain creates it first,
 		// with its reserved inode, then sets symlinkWake.
-		if d.spool.pendingAncestor(p.LinkPath) {
+		if d.spool.pendingAncestor(p.LinkPath) || len(d.unreadyAbove(p.LinkPath)) > 0 {
 			remaining = true
 			continue
 		}
@@ -1086,6 +1091,7 @@ func (d *Drainer) materializePendingSymlinks() bool {
 	}
 	if materialized > 0 {
 		log.Printf("drainer: reconnect materialized %d deferred symlink(s)", materialized)
+		d.wakeNonBlocking() // the date of a folder can wait for its links
 	}
 	return remaining
 }

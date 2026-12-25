@@ -133,6 +133,13 @@ func (d *Drainer) settleSentFiles(rt drainRoute) (wait map[string]bool) {
 	}
 	sent := &d.spool.sent
 	d.sweepSentCopies()
+	var moved []string
+	for _, f := range files {
+		if f.Moved {
+			moved = append(moved, f.Name)
+		}
+	}
+	d.foldersReady(rt, moved...)
 	for _, f := range files {
 		if !f.Moved {
 			sent.mu.Lock()

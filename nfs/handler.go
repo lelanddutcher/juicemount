@@ -6590,6 +6590,10 @@ func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 		if err := spool.Meta().PutPendingSymlink(link, target); err != nil {
 			return err
 		}
+		if d := jfs.handler.drainer.Load(); d != nil {
+			d.symlinkWake.Store(true) // it can sleep through a short time without a link
+			d.wakeNonBlocking()
+		}
 		op.mutated = true
 	}
 
