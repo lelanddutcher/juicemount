@@ -46,6 +46,10 @@ var (
 	user    = flag.String("user", "", "name:password of the clients there (internal)")
 	resp    = flag.String("respproxy", "", "put this jm-respproxy binary between the clients and Redis")
 	jobs    = flag.Int("jobs", 30, "causes at once")
+	rounds  = flag.Int("rounds", 0, "run the repeated cuts of the whole link (rounds.go), this many for each arm")
+	copies  = flag.Int("copies", 1, "with -rounds: clients for each arm")
+	arm     = flag.String("arm", "", "run this one arm (internal)")
+	volume  = flag.Int("db", 0, "Redis database of the arm's volume (internal)")
 )
 
 // env is one client with its own link.
@@ -506,6 +510,18 @@ func waitEnabled(rc *metadata.RedisClient) {
 func main() {
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	if *arm != "" {
+		for _, s := range roundsSpecs {
+			if s.name == *arm {
+				roundsClient(s, *volume)
+			}
+		}
+		log.Fatalf("no arm %q", *arm)
+	}
+	if *rounds > 0 {
+		runRounds()
+		return
+	}
 	if *cause != "" {
 		for _, c := range causes {
 			if c.name == *cause {
