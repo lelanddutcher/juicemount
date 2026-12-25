@@ -40,7 +40,10 @@ const (
 // server must know that this file is not new.
 var halfWays = []string{"no COMMIT", "a COMMIT after each 4 MiB", "at once after a COMMIT in the middle of a block"}
 
-type nfsCalls struct{ v *nfsc.Target }
+type nfsCalls struct {
+	v    *nfsc.Target
+	conn *rpc.Client
+}
 
 func (l *lab) dialNFS() *nfsCalls {
 	addr := fmt.Sprintf("127.0.0.1:%d", nfsPort)
@@ -53,7 +56,7 @@ func (l *lab) dialNFS() *nfsCalls {
 	must(err, "NFS connection")
 	v, err := (&nfsc.Mount{Client: c}).Mount(l.export, rpc.NewAuthUnix("edlab", 0, 0).Auth())
 	must(err, "NFS export")
-	return &nfsCalls{v: v}
+	return &nfsCalls{v: v, conn: c}
 }
 
 func nfsHeader(proc uint32) rpc.Header {

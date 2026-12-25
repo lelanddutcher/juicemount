@@ -617,6 +617,7 @@ func caseLargeKill(l *lab, r *result) {
 			unmountVol()
 			_ = syscall.Kill(l.serverPid(), syscall.SIGKILL)
 			<-l.exited
+			calls.conn.Close() // else the library connects again, and can crash on an old answer
 			l.server, l.pid = nil, 0
 			eachProcess(func(pid, _ int, _, exe string) {
 				if strings.HasPrefix(exe, binDir+"/") && pid != os.Getpid() {
