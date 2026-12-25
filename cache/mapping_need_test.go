@@ -95,7 +95,7 @@ func TestListsOfManyFilesShareRoundTrips(t *testing.T) {
 				}
 			}
 			slices.Sort(h.asked)
-			if len(h.asked) != n || len(slices.Compact(h.asked)) != n || h.trips > 13 || h.most > mappingTrips {
+			if len(h.asked) != n || len(slices.Compact(h.asked)) != n || h.trips > n/10 || h.most > mappingTrips {
 				t.Fatalf("%d lists asked for in %d round trips, %d at once", len(h.asked), h.trips, h.most)
 			}
 		})

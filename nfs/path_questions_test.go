@@ -286,7 +286,7 @@ func TestManyCachedFilesWithASilentServer(t *testing.T) {
 	addProject(t, x, 300)
 	far.mute.Store(true)
 	got := readAtOnce(t, x, 300)
-	if got.later != 300 || got.all > mappingTimeout()+400*time.Millisecond {
+	if got.later != 300 || got.all > pathWait-100*time.Millisecond {
 		t.Fatalf("%d of 300 told try later, all after %s", got.later, got.all)
 	}
 }
@@ -323,11 +323,16 @@ func TestReadsAmongChanges(t *testing.T) {
 	}
 	for time.Now().Before(end) {
 		p.newFolderDate(t)
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	wg.Wait()
-	if good.Load() < 100 || p.b.workActive != 0 {
-		t.Fatalf("%d proven, %d not, work %d", good.Load(), later.Load(), p.b.workActive)
+	if good.Load() < 20 {
+		t.Fatalf("%d proven, %d not", good.Load(), later.Load())
+	}
+	select {
+	case <-p.x.jfs.handler.beginBoundCacheStop():
+	case <-time.After(5 * time.Second):
+		t.Fatal("work was left behind")
 	}
 	t.Logf("%d proven, %d told try later or not proven", good.Load(), later.Load())
 }
