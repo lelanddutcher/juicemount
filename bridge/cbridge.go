@@ -3003,6 +3003,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		globalMonitor.SetNFSServerAddr(srv.Addr())
 		globalMonitor.SetNFSEjection(volumeEjection{flights})
 		srv.Handler().SetOnUnmounted(globalMonitor.NoteNFSGoodbye)
+		watchEjects()
 		globalMonitor.EnableNFSAbsentRemount(func() error {
 			if !mountNowInFlight.CompareAndSwap(false, true) {
 				return fmt.Errorf("mount already in flight")

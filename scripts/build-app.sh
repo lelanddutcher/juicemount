@@ -394,6 +394,7 @@ swift build -c "$SWIFT_CONFIG" --product JuiceMount \
     -Xlinker "-lnfsd" \
     -Xlinker "-lresolv" \
     -Xlinker "-framework" -Xlinker "CoreFoundation" \
+    -Xlinker "-framework" -Xlinker "DiskArbitration" \
     -Xlinker "-framework" -Xlinker "Security" \
     -Xlinker "-framework" -Xlinker "IOKit" \
     -Xlinker "-framework" -Xlinker "AppKit" \
