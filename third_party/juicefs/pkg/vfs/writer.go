@@ -20,6 +20,7 @@ import (
 	"math/rand"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -196,14 +197,14 @@ func (c *chunkWriter) commitThread() {
 	// the slices should be committed in the order that are created
 	for len(c.slices) > 0 {
 		s := c.slices[0]
-		for !s.done && !f.jmGaveUp { // JuiceMount patch 0051
+		for !s.done && !f.jmGaveUp.Load() { // JuiceMount patch 0051
 			if s.notify.WaitWithTimeout(time.Millisecond*100) && !s.freezed && time.Since(s.started) > flushDuration*2 {
 				s.freezed = true
 				go s.flushData()
 			}
 		}
 		err := s.err
-		if f.jmGaveUp { // JuiceMount patch 0051: its caller has an error, and these bytes may not come later
+		if f.jmGaveUp.Load() { // JuiceMount patch 0051: its caller has an error, and these bytes may not come later
 			err = syscall.EIO
 		}
 		ctx := f.jmCommitContext()
@@ -229,6 +230,7 @@ func (c *chunkWriter) commitThread() {
 			} else {
 				logger.Warnf("write inode:%d error: %s", f.inode, err)
 				err = syscall.EIO
+				f.jmEnd() // JuiceMount patch 0051
 			}
 			f.err = err
 			logger.Errorf("write inode:%d indx:%d %s", f.inode, c.indx, err)
@@ -250,9 +252,10 @@ type fileWriter struct {
 	flushwaiting uint16
 	writewaiting uint16
 	refs         uint16
-	jmChanges    uint64 // JuiceMount patch 0045: writes and truncates so far
-	jmCommitted  uint64 // JuiceMount patch 0051 (jm_link.go)
-	jmGaveUp     bool   // the same
+	jmChanges    uint64      // JuiceMount patch 0045: writes and truncates so far
+	jmCommitted  uint64      // JuiceMount patch 0051 (jm_link.go)
+	jmGaveUp     atomic.Bool // the same
+	jmDone       atomic.Bool // the same
 	chunks       map[uint32]*chunkWriter
 
 	flushcond *utils.Cond // wait for chunks==nil (flush)
@@ -272,6 +275,9 @@ func (f *fileWriter) findChunk(i uint32) *chunkWriter {
 // protected by file
 func (f *fileWriter) freeChunk(c *chunkWriter) {
 	delete(f.chunks, c.indx)
+	if f.jmGaveUp.Load() { // JuiceMount patch 0051
+		f.jmEnd()
+	}
 	if len(f.chunks) == 0 && f.flushwaiting > 0 {
 		f.flushcond.Broadcast()
 	}
@@ -518,7 +524,7 @@ func (w *dataWriter) Open(inode Ino, len uint64) FileWriter {
 	w.Lock()
 	defer w.Unlock()
 	f, ok := w.files[inode]
-	if !ok {
+	if !ok || f.jmReplaced() { // JuiceMount patch 0051
 		f = &fileWriter{
 			w:      w,
 			inode:  inode,
@@ -543,7 +549,7 @@ func (w *dataWriter) free(f *fileWriter) {
 	w.Lock()
 	defer w.Unlock()
 	f.refs--
-	if f.refs == 0 {
+	if f.refs == 0 && w.files[f.inode] == f { // JuiceMount patch 0051: a new writer can have taken its place
 		delete(w.files, f.inode)
 	}
 }
@@ -559,7 +565,7 @@ func (w *dataWriter) Flush(ctx meta.Context, inode Ino) syscall.Errno {
 func (w *dataWriter) GetLength(inode Ino) uint64 {
 	f := w.find(inode)
 	if f != nil {
-		return f.GetLength()
+		return f.jmLength() // JuiceMount patch 0051
 	}
 	return 0
 }

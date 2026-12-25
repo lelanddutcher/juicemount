@@ -176,6 +176,20 @@ func TestWhenTheFileCounts(t *testing.T) {
 			t.Error("an old file ended calls")
 		}
 	})
+	t.Run("a file from before the clock was set back", func(t *testing.T) {
+		file, _ := gone(t)
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		later := time.Now().Add(time.Hour)
+		if err := os.Chtimes(file, later, later); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * lookEvery)
+		if current.Load().down.Load() {
+			t.Error("a file with a date in the future ended calls")
+		}
+	})
 	t.Run("the server still answers", func(t *testing.T) {
 		file, _ := gone(t)
 		addr := server(t, func(c net.Conn) {

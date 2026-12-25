@@ -6,6 +6,7 @@ package vfs
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/jmlink"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
@@ -187,7 +189,7 @@ func TestJMLinkReadEnds(t *testing.T) {
 	select {
 	case st := <-ended:
 		t.Fatalf("the read ended before the server was gone: %v", st)
-	case <-time.After(jmReadLocal + 500*time.Millisecond):
+	case <-time.After(1500 * time.Millisecond):
 	}
 	say(true)
 	select {
@@ -204,4 +206,115 @@ func TestJMLinkReadEnds(t *testing.T) {
 		n, st := v.Read(ctx, ino, buf, 0, fh)
 		return st == 0 && bytes.Equal(buf[:n], data)
 	})
+}
+
+// slowDisk is the cache of this Mac on a disk that is busy or asleep.
+type slowDisk struct {
+	chunk.ChunkStore
+	wait time.Duration
+}
+
+type slowDiskReader struct {
+	chunk.Reader
+	wait time.Duration
+}
+
+func (s *slowDisk) NewReader(id uint64, length int) chunk.Reader {
+	return &slowDiskReader{s.ChunkStore.NewReader(id, length), s.wait}
+}
+
+func (r *slowDiskReader) ReadAt(ctx context.Context, p *chunk.Page, off int) (int, error) {
+	time.Sleep(r.wait)
+	return r.Reader.ReadAt(context.Background(), p, off) // the test's volume has no cache
+}
+
+// A block that is on this Mac is read however slow its disk is. The app has limits of its
+// own, and gives a pinned file longer than another one.
+func TestJMLinkSlowDisk(t *testing.T) {
+	data := bytes.Repeat([]byte("jm"), 300_000)
+	v, _, ino := recoverVFS(t, data)
+	r := v.reader.(*dataReader)
+	r.store = &slowDisk{r.store, 2500 * time.Millisecond}
+	say := jmLinkSay(t)
+	ctx := NewLogContext(meta.NewContext(10, 1, []uint32{2}))
+	_, fh, st := v.Open(ctx, ino, syscall.O_RDONLY)
+	if st != 0 {
+		t.Fatal(st)
+	}
+	defer v.Release(ctx, ino, fh)
+	time.AfterFunc(300*time.Millisecond, func() { say(true) })
+	buf := make([]byte, 64<<10)
+	if n, st := v.Read(ctx, ino, buf, 0, fh); st != 0 || !bytes.Equal(buf[:n], data[:len(buf)]) {
+		t.Errorf("a block on a slow disk: %d bytes, %v", n, st)
+	}
+}
+
+// jmLinkEnded is a file with 100 bytes on the server and a write at off whose fsync ended
+// because the server was gone. The link is back.
+func jmLinkEnded(t *testing.T, off uint64) (f *jmLinkFile) {
+	t.Helper()
+	f, say := jmLinkWriter(t), jmLinkSay(t)
+	jmMustWrite(t, f.v, f.ctx, f.ino, f.fh, fill('a', 100), 0)
+	jmMustFlush(t, f.v, f.ctx, f.ino, f.fh)
+	jmMustWrite(t, f.v, f.ctx, f.ino, f.fh, fill('b', 5<<20), off)
+	ended := f.flush()
+	time.Sleep(300 * time.Millisecond)
+	say(true)
+	if st := <-ended; st != syscall.EIO {
+		t.Fatalf("the fsync: %v", st)
+	}
+	say(false)
+	close(f.blob.gate)
+	w := f.v.writer.(*dataWriter).find(f.ino)
+	waitUntil(t, "the end of the writer that failed", 10*time.Second, w.jmReplaced)
+	return f
+}
+
+// The file can be written again when the link is back, also while a descriptor from before
+// stays open. That one has lost bytes, and goes on saying so.
+func TestJMLinkWriterAfterwards(t *testing.T) {
+	f := jmLinkEnded(t, 0)
+	fe, fh, st := f.v.Open(f.ctx, f.ino, syscall.O_RDWR)
+	if st != 0 {
+		t.Fatal(st)
+	}
+	jmMustWrite(t, f.v, f.ctx, fe.Inode, fh, fill('d', 300), 0)
+	jmMustFlush(t, f.v, f.ctx, fe.Inode, fh)
+	if n := f.length(t); n != 300 {
+		t.Errorf("the file has %d bytes", n)
+	}
+	_ = f.v.Write(f.ctx, f.ino, fill('c', 400), 0, f.fh)
+	if st := f.v.Flush(f.ctx, f.ino, f.fh, 0); st != syscall.EIO {
+		t.Errorf("an fsync of the descriptor that has lost bytes: %v", st)
+	}
+	f.v.Release(f.ctx, f.ino, f.fh)
+	time.Sleep(300 * time.Millisecond) // the old writer is freed in the background
+	jmMustWrite(t, f.v, f.ctx, fe.Inode, fh, fill('e', 500), 0)
+	if n := f.v.writer.GetLength(f.ino); n != 500 {
+		t.Errorf("after the old descriptor is closed the file has %d bytes for this Mac", n)
+	}
+	jmMustFlush(t, f.v, f.ctx, fe.Inode, fh)
+	if n := f.length(t); n != 500 {
+		t.Errorf("the file has %d bytes at the end", n)
+	}
+	f.v.Release(f.ctx, fe.Inode, fh)
+}
+
+// Bytes that were added and never came do not count for the length, and nobody reads
+// zeros in their place.
+func TestJMLinkLengthAfterwards(t *testing.T) {
+	f := jmLinkEnded(t, 100)
+	defer f.v.Release(f.ctx, f.ino, f.fh)
+	fe, st := f.v.GetAttr(f.ctx, f.ino, 0)
+	if st != 0 {
+		t.Fatal(st)
+	}
+	f.v.UpdateLength(f.ino, fe.Attr) // as the mount answers a look
+	if fe.Attr.Length != 100 {
+		t.Errorf("the file has 100 bytes, and this Mac shows %d", fe.Attr.Length)
+	}
+	buf := make([]byte, 4096)
+	if n, st := f.v.Read(f.ctx, f.ino, buf, 1<<20, f.fh); n != 0 || st != 0 {
+		t.Errorf("a read behind the end: %d bytes, %v", n, st)
+	}
 }

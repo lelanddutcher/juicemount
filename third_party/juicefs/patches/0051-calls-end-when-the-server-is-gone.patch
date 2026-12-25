@@ -24,6 +24,24 @@
  	metaCli.OnReload(func(fmt *meta.Format) {
  		updateFormat(c)(fmt)
  		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
+--- a/pkg/chunk/cached_store.go
++++ b/pkg/chunk/cached_store.go
+@@ -31,6 +31,7 @@
+ 	"time"
+ 
+ 	"github.com/juicedata/juicefs/pkg/compress"
++	"github.com/juicedata/juicefs/pkg/jmlink"
+ 	"github.com/juicedata/juicefs/pkg/object"
+ 	"github.com/juicedata/juicefs/pkg/utils"
+ 	"github.com/juju/ratelimit"
+@@ -148,6 +149,7 @@
+ 		}
+ 	}
+ 
++	jmlink.NotHere(ctx) // JuiceMount patch 0051
+ 	s.store.cacheMiss.Add(1)
+ 	s.store.cacheMissBytes.Add(float64(len(p)))
+ 
 --- a/pkg/meta/redis.go
 +++ b/pkg/meta/redis.go
 @@ -94,6 +94,8 @@
@@ -89,13 +107,33 @@
  }
 --- a/pkg/vfs/reader.go
 +++ b/pkg/vfs/reader.go
-@@ -598,7 +598,10 @@
+@@ -105,6 +105,7 @@
+ 	// jmSlices is the slice list this buffer was read from, nil until the
+ 	// current run has it (JuiceMount patch 0032, jm_refresh.go).
+ 	jmSlices []meta.Slice
++	jmDisk   atomic.Bool // JuiceMount patch 0051: this Mac's own disk gives the block
+ }
+ 
+ func (s *sliceReader) delay(delay time.Duration) {
+@@ -209,8 +210,9 @@
+ 	p := s.page.Slice(0, int(need))
+ 	defer p.Release()
+ 	var n int
+-	ctx := context.WithValue(context.TODO(), meta.CtxKey("inode"), inode) // Output inode in log for debugging
+-	n = f.r.Read(ctx, p, slices, (uint32(s.block.off))%meta.ChunkSize)
++	ctx := context.WithValue(context.TODO(), meta.CtxKey("inode"), inode)                     // Output inode in log for debugging
++	n = f.r.Read(jmFromDisk(ctx, &s.jmDisk), p, slices, (uint32(s.block.off))%meta.ChunkSize) // JuiceMount patch 0051
++	s.jmDisk.Store(false)
+ 
+ 	f.Lock()
+ 	if s.state != BUSY || f.shouldStop() {
+@@ -598,7 +600,10 @@
  	for _, req := range reqs {
  		s := req.s
  		for s.state != READY && uint64(s.currentPos) < s.block.len {
 -			if s.cond.WaitWithTimeout(time.Second) {
 +			if s.cond.WaitWithTimeout(jmLinkLook) {
-+				if jmLinkDown(start) { // JuiceMount patch 0051
++				if s.jmReadEnds() { // JuiceMount patch 0051
 +					return 0, syscall.EIO
 +				}
  				if ctx.Canceled() {
@@ -103,19 +141,27 @@
  					return 0, syscall.EINTR
 --- a/pkg/vfs/writer.go
 +++ b/pkg/vfs/writer.go
-@@ -196,18 +196,22 @@
+@@ -20,6 +20,7 @@
+ 	"math/rand"
+ 	"runtime"
+ 	"sync"
++	"sync/atomic"
+ 	"syscall"
+ 	"time"
+ 
+@@ -196,18 +197,22 @@
  	// the slices should be committed in the order that are created
  	for len(c.slices) > 0 {
  		s := c.slices[0]
 -		for !s.done {
-+		for !s.done && !f.jmGaveUp { // JuiceMount patch 0051
++		for !s.done && !f.jmGaveUp.Load() { // JuiceMount patch 0051
  			if s.notify.WaitWithTimeout(time.Millisecond*100) && !s.freezed && time.Since(s.started) > flushDuration*2 {
  				s.freezed = true
  				go s.flushData()
  			}
  		}
  		err := s.err
-+		if f.jmGaveUp { // JuiceMount patch 0051: its caller has an error, and these bytes may not come later
++		if f.jmGaveUp.Load() { // JuiceMount patch 0051: its caller has an error, and these bytes may not come later
 +			err = syscall.EIO
 +		}
 +		ctx := f.jmCommitContext()
@@ -128,7 +174,11 @@
  			f.w.reader.Invalidate(f.inode, uint64(c.indx)*meta.ChunkSize+uint64(s.off), uint64(ss.Len))
  		}
  
-@@ -228,6 +232,8 @@
+@@ -225,9 +230,12 @@
+ 			} else {
+ 				logger.Warnf("write inode:%d error: %s", f.inode, err)
+ 				err = syscall.EIO
++				f.jmEnd() // JuiceMount patch 0051
  			}
  			f.err = err
  			logger.Errorf("write inode:%d indx:%d %s", f.inode, c.indx, err)
@@ -137,16 +187,29 @@
  		}
  		c.slices = c.slices[1:]
  	}
-@@ -245,6 +251,8 @@
+@@ -244,7 +252,10 @@
+ 	flushwaiting uint16
  	writewaiting uint16
  	refs         uint16
- 	jmChanges    uint64 // JuiceMount patch 0045: writes and truncates so far
-+	jmCommitted  uint64 // JuiceMount patch 0051 (jm_link.go)
-+	jmGaveUp     bool   // the same
+-	jmChanges    uint64 // JuiceMount patch 0045: writes and truncates so far
++	jmChanges    uint64      // JuiceMount patch 0045: writes and truncates so far
++	jmCommitted  uint64      // JuiceMount patch 0051 (jm_link.go)
++	jmGaveUp     atomic.Bool // the same
++	jmDone       atomic.Bool // the same
  	chunks       map[uint32]*chunkWriter
  
  	flushcond *utils.Cond // wait for chunks==nil (flush)
-@@ -318,6 +326,9 @@
+@@ -264,6 +275,9 @@
+ // protected by file
+ func (f *fileWriter) freeChunk(c *chunkWriter) {
+ 	delete(f.chunks, c.indx)
++	if f.jmGaveUp.Load() { // JuiceMount patch 0051
++		f.jmEnd()
++	}
+ 	if len(f.chunks) == 0 && f.flushwaiting > 0 {
+ 		f.flushcond.Broadcast()
+ 	}
+@@ -318,6 +332,9 @@
  		// slow down
  		time.Sleep(time.Millisecond * 10)
  		for f.w.usedBufferSize() > f.w.bufferSize*2 {
@@ -156,7 +219,7 @@
  			time.Sleep(time.Millisecond * 100)
  		}
  	}
-@@ -390,7 +401,11 @@
+@@ -390,7 +407,11 @@
  				}
  			}
  		}
@@ -169,3 +232,30 @@
  			logger.Warnf("flush %d interrupted after %d", f.inode, time.Since(s))
  			err = syscall.EINTR
  			break
+@@ -503,7 +524,7 @@
+ 	w.Lock()
+ 	defer w.Unlock()
+ 	f, ok := w.files[inode]
+-	if !ok {
++	if !ok || f.jmReplaced() { // JuiceMount patch 0051
+ 		f = &fileWriter{
+ 			w:      w,
+ 			inode:  inode,
+@@ -528,7 +549,7 @@
+ 	w.Lock()
+ 	defer w.Unlock()
+ 	f.refs--
+-	if f.refs == 0 {
++	if f.refs == 0 && w.files[f.inode] == f { // JuiceMount patch 0051: a new writer can have taken its place
+ 		delete(w.files, f.inode)
+ 	}
+ }
+@@ -544,7 +565,7 @@
+ func (w *dataWriter) GetLength(inode Ino) uint64 {
+ 	f := w.find(inode)
+ 	if f != nil {
+-		return f.GetLength()
++		return f.jmLength() // JuiceMount patch 0051
+ 	}
+ 	return 0
+ }
