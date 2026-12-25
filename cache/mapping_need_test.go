@@ -122,6 +122,48 @@ func TestAListThatChangesOnTheWayIsAskedForAgain(t *testing.T) {
 	}
 }
 
+// A list that another read published while the question was on the way can be
+// newer than the answer: it stays.
+func TestAnAnswerDoesNotReplaceAListThatCameMeanwhile(t *testing.T) {
+	raw, attr := fileAttr(1700000000, 4096)
+	for name, before := range map[string]bool{"missing before": false, "old before": true} {
+		t.Run(name, func(t *testing.T) {
+			h := &slowServer{reply: func(string) (string, string) { return raw, listOf(9) }}
+			r := boundReader(t, h)
+			put := func(slice uint64, fetched time.Time) {
+				r.sliceMu.Lock()
+				defer r.sliceMu.Unlock()
+				r.sliceCache["100_0"], r.sliceFetched["100_0"] = []SliceInfo{{SliceID: slice, Size: 4096, Len: 4096}}, fetched
+				r.attrWitness["100_0"], r.inodeAttr[100] = attr, attr
+			}
+			if before {
+				put(8, time.Now().Add(-time.Hour))
+			}
+			h.during = func() { put(11, time.Now()) }
+			if err := r.NeedMappings(100, 0, 0, time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.sliceCache["100_0"][0].SliceID; got != 11 || h.trips != 1 {
+				t.Fatalf("slice %d after %d round trips", got, h.trips)
+			}
+		})
+	}
+}
+
+// A list that came between the look of a reader and its turn is not asked for.
+func TestAListThatIsThereIsNotAskedFor(t *testing.T) {
+	raw, attr := fileAttr(1700000000, 4096)
+	h := &slowServer{reply: func(string) (string, string) { return raw, listOf(9) }}
+	r := boundReader(t, h)
+	r.sliceCache["100_0"], r.sliceFetched["100_0"] = []SliceInfo{{SliceID: 11, Size: 4096, Len: 4096}}, time.Now()
+	r.attrWitness["100_0"], r.inodeAttr[100] = attr, attr
+	q := &mappingQuestion{Key: mappingKey{100, 0}}
+	r.askMappings([]*mappingQuestion{q})
+	if q.Err != nil || h.trips != 0 {
+		t.Fatalf("%d round trips, error %v", h.trips, q.Err)
+	}
+}
+
 // Another caller who comes after the change does not take the answer either.
 func TestAQuestionFromBeforeAChangeServesNobodyAfterIt(t *testing.T) {
 	r := boundReader(t, &slowServer{})
