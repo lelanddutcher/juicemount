@@ -18,6 +18,7 @@ import (
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/metadata"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
@@ -59,6 +60,11 @@ func newSaveMac(t *testing.T) *saveMac { t.Helper(); return newSaveMacIdle(t, "1
 func newSaveMacIdle(t *testing.T, idle string) *saveMac {
 	t.Helper()
 	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", idle)
+	// A test before this one can leave the app offline, and then nothing is uploaded.
+	user, auto := pin.IsUserOffline(), pin.IsAutoOffline()
+	pin.SetOffline(false)
+	pin.SetAutoOffline(false, "test")
+	t.Cleanup(func() { pin.SetOffline(user); pin.SetAutoOffline(auto, "test") })
 	m := &saveMac{deadMac: newDeadMac(t)}
 	bye, grace, look := volumeSaidGoodbye, goodbyeGrace, goodbyeLook
 	volumeSaidGoodbye, goodbyeGrace, goodbyeLook = m.goodbye.Load, 300*time.Millisecond, 20*time.Millisecond
