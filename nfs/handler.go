@@ -6467,10 +6467,16 @@ func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 			// wire layer already pre-checks existence and maps to NFSStatusExist,
 			// but map here too so a direct/raced EEXIST is reported faithfully
 			// (onSymlink turns a generic error into NFSStatusAccess otherwise).
-			if os.IsExist(err) {
+			if !os.IsExist(err) {
+				return err
+			}
+			// An earlier try can have made it. The check before this call follows the
+			// link, and does not see one to a name that is not there.
+			if ours, err := jfs.madeByATry(link, target); err != nil {
+				return err
+			} else if !ours {
 				return os.ErrExist
 			}
-			return err
 		}
 		op.mutated = true
 	} else if spool := jfs.handler.spool.Load(); spool != nil {

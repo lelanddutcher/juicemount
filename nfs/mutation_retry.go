@@ -206,17 +206,26 @@ func (jfs *juiceFS) makes(name, target string, work func(*namespaceOperation) er
 }
 
 // MadeBefore implements internal/nfs.EarlierTry: what is at name was made by an earlier
-// try of this request. An error: that try is not over, or the server does not answer. A
-// folder that a teammate made meanwhile counts as well, and so does a link to target.
+// try of this request. An error: that try is not over, or the server does not answer.
 func (jfs *juiceFS) MadeBefore(name, target string) (bool, error) {
-	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", strings.TrimPrefix(name, "/"), target)
+	name = strings.TrimPrefix(name, "/")
+	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", name, target)
 	c.mu.Lock()
 	running := c.making[key] > 0
-	at, tried := c.entries[key]
 	c.mu.Unlock()
 	if running {
 		return false, errFUSETimeout
 	}
+	return jfs.madeByATry(name, target)
+}
+
+// madeByATry is MadeBefore when no try runs, or for the try that runs. A folder that a
+// teammate made meanwhile counts as well, and so does a link to target.
+func (jfs *juiceFS) madeByATry(name, target string) (bool, error) {
+	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", name, target)
+	c.mu.Lock()
+	at, tried := c.entries[key]
+	c.mu.Unlock()
 	if !tried || c.clock().Sub(at) >= completedMutationTTL {
 		return false, nil
 	}

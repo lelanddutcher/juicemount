@@ -546,11 +546,18 @@ func TestNewFolderWhoseFirstTryEndedOffline(t *testing.T) {
 			}
 			a.link(true)
 		}
-		if ours, err := jfs.MadeBefore("/"+tc.name, tc.target); ours != tc.ours || err != nil {
-			t.Errorf("%s: ours %v, %v", tc.name, ours, err)
+		next := func() uint32 {
+			if tc.target == "" {
+				return a.c.mkdir("/" + tc.name)
+			}
+			return a.c.symlink(tc.target, "/"+tc.name) // to a name that is not there
 		}
-		if again, _ := jfs.MadeBefore("/"+tc.name, tc.target); again {
-			t.Errorf("%s: the next program does not hear that it exists", tc.name)
+		want := map[bool]uint32{true: stOK, false: stExist}[tc.ours]
+		if st := next(); st != want {
+			t.Errorf("%s: the next try hears %d, not %d", tc.name, st, want)
+		}
+		if st := next(); st != stExist {
+			t.Errorf("%s: the next program hears %d", tc.name, st)
 		}
 	}
 }
