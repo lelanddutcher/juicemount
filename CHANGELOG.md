@@ -36,6 +36,9 @@
   that uses the SQLite of macOS could not make a database there ("disk I/O error"). A
   lock holds between the programs of one Mac. Other Macs do not see it: open a database
   on the volume on one Mac at a time.
+- A folder list no longer misses files. Before, when programs made or deleted files in
+  a folder while another program listed it, the list could leave out files that were
+  there, and a backup or a sync program could take them for deleted.
 
 ### Server
 
