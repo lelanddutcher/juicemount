@@ -104,15 +104,6 @@ func (c *macClient) size(fh []byte) uint64 {
 	return uint64(a.Size())
 }
 
-// linkBack sets when the link came back last. The app has one such time, and a test that
-// moves the times of a failure into the past must not find that of the test before it.
-func (a *timeoutApp) linkBack(at time.Time) {
-	n := &a.srv.Handler().namespace
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.linkBack = func() time.Time { return at }
-}
-
 // closed waits until the helper has no file open for writing.
 func (a *timeoutApp) closed() {
 	a.t.Helper()
@@ -588,7 +579,6 @@ func TestAWriteOutlivesALongTimeWithoutAHelper(t *testing.T) {
 		t.Run(fmt.Sprintf("never back %v", never), func(t *testing.T) {
 			body := patternedPayload(9000, 3)
 			a, c, fh := folderApp(t, body)
-			a.linkBack(time.Time{})
 			old := a.helper()
 			var again func()
 			old.at("write", 1, func() error { again = old.die(); return io.EOF })
@@ -616,11 +606,6 @@ func TestAWriteOutlivesALongTimeWithoutAHelper(t *testing.T) {
 			}
 			if never {
 				earlier(refusedRunLimit)
-				a.linkBack(time.Now().Add(-refusedRunLimit + time.Minute)) // an outage ended later than that
-				if st := line(); st != stJukebox {
-					t.Errorf("a line 9 minutes after an outage: %d, want try later", st)
-				}
-				a.linkBack(time.Now().Add(-refusedRunLimit))
 				if st := line(); st != stIO {
 					t.Errorf("a line %v after the helper died: %d, want an error", refusedRunLimit, st)
 				}

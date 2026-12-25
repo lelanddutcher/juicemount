@@ -3255,6 +3255,8 @@ type juiceFS struct {
 	file uint64
 	// write is what the request writes, nil when it is not a WRITE.
 	write *byteRange
+	// place is that of a WRITE among those that the server works on (GivePlace).
+	place callerPlace
 	// retryPrincipal is the RPC credential of the request this value serves
 	// (defense in depth only); see SetMutationPrincipal.
 	retryPrincipal string
@@ -4652,7 +4654,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 				return nil, err
 			}
 			if save, ok := f.(*spoolWriteFile); ok {
-				save.file = jfs.file
+				save.file, save.place = jfs.file, jfs.place
 			}
 			if wf, ok := f.(*writeFile); ok {
 				wf.file = jfs.file

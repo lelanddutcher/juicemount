@@ -49,16 +49,12 @@ import (
 //   - a file of another user, or one that may not be written: a new one would
 //     belong to this user from then on, and a read-only one stays what it is
 //   - the files that other programs look at while they change (liveNameRe)
-//   - a file that is larger than the room for local copies
 
 // liveNameRe names files that say something at each moment, so that a copy which is
 // uploaded later does harm. SQLite empties "-journal" to end a change, and another
 // client that still finds the old journal undoes the change. A lock is only good at
 // once, and a log grows all day without the pause that starts an upload.
 var liveNameRe = regexp.MustCompile(`(?i)(-journal|-wal|-shm|\.wal|\.lock|\.lck|\.prlock|\.pid|\.log)$`)
-
-// roomToSpare is free besides the size of the old file, when a save in place starts.
-const roomToSpare = 16 << 20
 
 // savesWhole reports whether a save that empties the file of row goes to the local
 // copy. It asks nobody.
@@ -186,10 +182,6 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 			return nil, err
 		}
 	} else {
-		if !offline && !spool.hasRoomFor(row.Size+roomToSpare) {
-			jmlog.Info("no room for a local copy of this save; it goes to the server directly", "path", filename, "size_before", row.Size)
-			return nil, nil
-		}
 		var ok bool
 		var err error
 		if base, epoch, ok, err = h.baseOver(filename, row); err != nil || (!ok && !offline) {
@@ -282,7 +274,7 @@ func (h *JuiceMountHandler) baseOver(name string, e *metadata.Entry) (base metad
 // the end of an upload that nobody needs any more.
 func (s *SpoolStore) leavesUpload(save *SpoolEntry) bool {
 	save.mu.RLock()
-	closed := save.closed && save.replacement == nil && !save.shutdownSealed && save.streamDest == ""
+	closed := save.closed && save.replacement == nil && !save.shutdownSealed
 	id := save.id
 	save.mu.RUnlock()
 	if !closed || s.hasPendingBoundContinuation(id) {
@@ -296,12 +288,6 @@ func (s *SpoolStore) leavesUpload(save *SpoolEntry) bool {
 // at its name.
 func savedWhole(base metadata.SpoolBase) bool {
 	return base.Kind == metadata.SpoolBaseReplace || base.Kind == metadata.SpoolBaseAtomicConflict
-}
-
-// hasRoomFor reports whether n more bytes fit in the space for local copies.
-func (s *SpoolStore) hasRoomFor(n int64) bool {
-	limit := s.effectiveCapacity()
-	return limit <= 0 || limit-s.used.Load() >= n
 }
 
 // openOver is OpenWrite for a save of the whole file that base describes.

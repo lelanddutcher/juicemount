@@ -3,6 +3,7 @@ package nfs
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -123,9 +124,6 @@ type SpoolStore struct {
 	boundReadyTransition     func(metadata.SpoolContinuationSnapshot, func()) (bool, error)
 	// Test-only fault seam, assigned before concurrent use.
 	birthSyncFailure func(string) error
-	// Recovery publishes an immutable boot cohort for the asynchronous stage
-	// sweep. New writes after listener admission must not enter that sweep.
-	bootSweep atomic.Pointer[bootSweepInventory]
 	// Recovery runs before serving; tests inject read failure on one store.
 	hashFileOnRecovery func(string) ([]byte, int64, error)
 	// Saves that start-up did not read in time: row ID → reason
@@ -162,23 +160,10 @@ type SpoolStore struct {
 	diskAvailAt atomic.Int64 // UnixNano of that sample
 	ceilingMu   sync.Mutex   // single-flights the refresh; fast path is lock-free
 
-	// lastReleaseNanos is the wall-clock (UnixNano) of the most recent
-	// capacity release — i.e. the last time the drainer (or a write
-	// rollback) freed spool bytes. The capacity-stall waiter uses it as a
-	// drain-progress heartbeat: while ONLINE, a full spool stalls writes
-	// indefinitely (the hard NFS mount makes the client wait) AS LONG AS
-	// the drain keeps freeing space; only if NOTHING drains for the wedge
-	// backstop window does the stall give up with ErrSpoolFull (a genuinely
-	// wedged drain, which the user should see rather than hang forever).
-	// While OFFLINE the waiter never gives up — it stalls until the user
-	// reconnects and the drain frees headroom. See waitForCapacity.
-	lastReleaseNanos atomic.Int64
-
-	// stallWaiters counts writes currently parked in the capacity stall
-	// (spool full). Surfaced via metrics so the app can show "offline
-	// buffer full — N copies waiting, reconnect to drain" instead of the
-	// bare "disk is full" the NFS NOSPC used to produce.
-	stallWaiters atomic.Int64
+	clock        roomClock    // since when the room is full and nothing goes up (room.go)
+	stallWaiters atomic.Int64 // calls that wait for room at this moment
+	copies       localCopies  // local copies without all their blocks (room.go)
+	fronts       frontWork    // saves that go up while they are written (front.go)
 	// openShards serializes OpenWrite per-path. Sharded by path hash so a
 	// slow create (the new-file path holds its shard across s.meta.Insert +
 	// os.OpenFile) blocks only concurrent opens of the SAME file, never
@@ -378,6 +363,7 @@ func NewSpoolStore(root string, capacity int64, meta *metadata.SpoolStore) (*Spo
 		escalateAfter: DefaultStuckEscalationWindow,
 	}
 	s.hashFileOnRecovery = s.hashSpoolFileWatched
+	s.fronts.wake = make(chan struct{}, 1)
 	s.ended = newEndedLog(root, s.liveSaves)
 	// Seed the live ceiling synchronously, before anyone can admit a byte.
 	// cachedCeiling's single-flight is non-blocking, so a caller that loses the
@@ -481,7 +467,7 @@ func (s *SpoolStore) refreshCeiling() {
 // per diskAvailTTL PER STORE. ok=false means free disk is unreadable.
 //
 // The refresh is single-flighted under ceilingMu. Without it the TTL check was
-// per-goroutine, not per-store: N waiters parked in waitForCapacity — a parallel
+// per-goroutine, not per-store: N waiters parked in waitForRoom — a parallel
 // Finder copy with several files blocked, i.e. precisely the scenario this
 // feature exists for — would all observe the same expiry and each issue its own
 // statfs, and on failure each emit its own unrate-limited log line
@@ -521,7 +507,7 @@ func (s *SpoolStore) cachedCeiling() (int64, bool) {
 	// still true. Freeze admission at what is already used rather than keep
 	// filling a volume we cannot measure: admitting blind against a stale-roomy
 	// ceiling is precisely the founder incident this whole change exists to fix.
-	// The resulting stall is bounded by the wedge backstop in waitForCapacity,
+	// The resulting stall is bounded by the limit in waitForRoom,
 	// so this degrades to an honest ErrSpoolFull rather than a hang.
 	if at := s.diskAvailAt.Load(); at != 0 && time.Now().UnixNano()-at >= int64(staleCeilingMax) {
 		frozen := s.used.Load()
@@ -535,35 +521,6 @@ func (s *SpoolStore) cachedCeiling() (int64, bool) {
 		return 0, false
 	}
 	return c, true
-}
-
-// DiskConstrained reports whether the live free-disk clamp — not the configured
-// budget — is what is currently blocking admission. True means more spool bytes
-// cannot be accepted because the VOLUME is at its floor.
-//
-// Used by the capacity stall to decide whether waiting can ever help: while
-// offline, a stall normally waits forever on the assumption that reconnecting
-// lets the drain free space. That assumption is false when the blocker is local
-// disk consumed by something other than the spool, and waiting forever there is
-// an unbounded Finder hang with no error. See waitForCapacity.
-func (s *SpoolStore) DiskConstrained() bool {
-	if s.capacity <= 0 {
-		return false
-	}
-	ceiling, ok := s.cachedCeiling()
-	if !ok {
-		return false
-	}
-	// The DISK is the blocker only when the clamp is below the configured budget
-	// AND there is effectively no headroom left under it. Compare REMAINING
-	// headroom rather than `used >= ceiling`: at the floor with an empty spool
-	// the ceiling is the 1-byte sentinel, so `0 >= 1` would read as unconstrained
-	// exactly when the volume is fullest.
-	remaining := ceiling - s.used.Load()
-	if remaining < 0 {
-		remaining = 0
-	}
-	return ceiling < s.capacity && remaining <= minClampedCeiling
 }
 
 // effectiveCapacity is the cap to enforce RIGHT NOW: the configured capacity,
@@ -628,13 +585,6 @@ func (s *SpoolStore) Capacity() (used, total int64) {
 // the live free-disk clamp. Diagnostics only — admission must use
 // effectiveCapacity.
 func (s *SpoolStore) ConfiguredCapacity() int64 { return s.capacity }
-
-// StallWaiters returns the number of writes currently parked in the capacity
-// stall (spool full, blocking for the drainer to free headroom). Surfaced via
-// /spool so the app can show "offline buffer full — N copies waiting".
-func (s *SpoolStore) StallWaiters() int64 {
-	return s.stallWaiters.Load()
-}
 
 // spoolBaseProbe is the drainer-installed base-identity probe.
 type spoolBaseProbe func(nfsPath string) (metadata.SpoolBase, uint64)
@@ -770,7 +720,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				}
 				continue
 			}
-			if existing.punchedEnd == 0 && existing.streamDest == "" {
+			if existing.front == nil {
 				f, openErr := s.qualifyBoundContinuation(continuation, nil)
 				if openErr != nil {
 					existing.mu.Unlock()
@@ -837,18 +787,9 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			continue
 		}
 		if ec := s.effectiveCapacity(); ec > 0 && s.used.Load() >= ec {
-			// Spool full. Release the shard and STALL — block (per
-			// waitForCapacity) for the drainer to free headroom rather than
-			// hard-fail the create, so a large copy paces itself to drain
-			// throughput and an OFFLINE copy stalls to zero speed until the
-			// user reconnects, instead of aborting the whole Finder copy with
-			// NOSPC ("disk full"). waitForHeadroom returns false only on a
-			// store close or a genuinely WEDGED online drain (no bytes freed
-			// for the backstop window) — then we surface ErrSpoolFull. The
-			// hard,intr NFS mount makes the client wait through the stall.
 			shard.Unlock()
-			if !s.waitForHeadroom() {
-				return nil, ErrSpoolFull
+			if err := s.waitForHeadroom(); err != nil {
+				return nil, err
 			}
 			continue
 		}
@@ -1029,8 +970,8 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		if !reserved {
 			if !s.tryReserveCapacity(int64(len(seed))) {
 				shard.Unlock()
-				if !s.reserveCapacityOrWait(int64(len(seed)), nil) {
-					return nil, ErrSpoolFull
+				if err := s.waitForRoom(time.Now(), func() bool { return s.tryReserveCapacity(int64(len(seed))) }, nil); err != nil {
+					return nil, err
 				}
 				reserved = true
 				continue
@@ -1687,6 +1628,9 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			continue // evidence has no retry, read or namespace authority
 		}
 		fileExists := actualFiles[r.SpoolFile]
+		if fileExists && r.PunchedEnd != 0 {
+			s.knowFreed(r) // before anything counts it
+		}
 		// fail marks a row whose bytes are gone or belong to an older save.
 		fail := func(reason string) error {
 			changed, err := s.meta.MarkFailed(r.ID, reason)
@@ -1767,7 +1711,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 					continue
 				}
 				reopened[r.ID] = entry
-				s.used.Add(entry.writtenEnd)
+				s.countLocal(r.SpoolFile, entry.writtenEnd)
 				report.WritingResumed++
 				continue
 			}
@@ -1822,7 +1766,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				report.OrphanRowsFailed++
 			} else {
 				// File present; ready state preserved. Account bytes.
-				s.used.Add(r.Size)
+				s.countLocal(r.SpoolFile, r.Size)
 				report.ReadyResumed++
 			}
 
@@ -1842,7 +1786,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 					}
 					continue
 				}
-				s.used.Add(r.Size)
+				s.countLocal(r.SpoolFile, r.Size)
 				report.DrainingReset++
 			}
 
@@ -1852,7 +1796,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			// server copy and then removes this one (finishHeldWork). Without
 			// a receipt nothing proves that removal is safe: keep the bytes.
 			if fileExists && completing[r.ID] {
-				s.used.Add(r.Size)
+				s.countLocal(r.SpoolFile, r.Size)
 			} else if fileExists {
 				if _, err := s.setAsideFile(r.SpoolFile, r.NFSPath, "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."); err != nil {
 					return report, fmt.Errorf("recover: %w", err)
@@ -1892,37 +1836,18 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				continue
 			}
 			diskSize := fi.Size()
-			// A SIZE MATCH NO LONGER PROVES THE FILE IS INTACT.
-			//
-			// The streaming drain punches drained prefixes out of the spool file,
-			// and F_PUNCHHOLE leaves the LOGICAL size unchanged — so a half-punched
-			// file passes `diskSize == r.Size` exactly while its first punchedEnd
-			// bytes read as zeros. Resuming it would copy the WHOLE file to the
-			// backend and overwrite real, already-durable bytes with those zeros:
-			// silent, total loss of the streamed prefix.
-			//
-			// The preflight above refuses unresolved punched rows before any
-			// recovery mutation. Published rows may reach here; never resume
-			// their hole-punched source as a whole file.
-			punchedEnd, peErr := s.meta.PunchedEnd(r.ID)
-			if peErr != nil {
-				return report, fmt.Errorf("recover: read punched_end for failed row %d: %w", r.ID, peErr)
-			}
-
+			// A size match proves nothing for a save whose first part is on the
+			// server: SetAsideFaults held those without their hidden file, and
+			// frontProof looks at the others.
+			parted, partedErr := s.frontProof(r)
 			switch {
-			case punchedEnd > 0:
-				// Streamed and partly reclaimed. The backend already holds
-				// [0,punchedEnd) durably; the spool file cannot reconstruct it.
-				// Preserve for the operator rather than destroy or re-drain.
-				log.Printf("spool recover: row %d was streamed (punched_end=%d) — "+
-					"NOT resuming from the spool file, whose first %d bytes are holes. "+
-					"The backend holds that prefix; preserving %s",
-					r.ID, punchedEnd, punchedEnd, r.SpoolFile)
+			case partedErr != nil:
+				log.Printf("spool recover: failed row %d is in two parts that do not fit: %v", r.ID, partedErr)
 			case r.QualificationHold != "" || r.ID != latest[r.NFSPath] || isConflictCopyFailure(r.LastError) ||
 				(!r.PauseSince.IsZero() && drainPauseNow().Sub(r.PauseSince) >= drainPauseCap):
 				// Terminal and superseded failures remain operator evidence.
 			case diskSize == r.Size && (r.Size > 0 || len(r.SHA256) == sha256.Size):
-				if s.meta.Owner() != nil {
+				if s.meta.Owner() != nil && parted == nil {
 					if len(r.SHA256) != sha256.Size {
 						break
 					}
@@ -1945,7 +1870,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 					}
 				} else {
 					proven[r.ID] = s.meta.Owner() != nil
-					s.used.Add(r.Size)
+					s.countLocal(r.SpoolFile, r.Size)
 					report.FailedResumed++
 				}
 			case r.Size == 0 && diskSize > 0:
@@ -1978,7 +1903,6 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	}
 
 	log.Printf("spool recover: %+v", report)
-	s.bootSweep.Store(&bootSweepInventory{rows: rows})
 	if err := s.loadHalfWritten(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
@@ -2016,7 +1940,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 		if r.DrainState != metadata.DrainReady {
 			return // failed already, without a hold
 		}
-		s.releaseCapacity(r.Size)
+		s.releaseLocal(r.SpoolFile, r.Size)
 		// The database keeps a save that replaces a server file queued.
 		if _, err := s.meta.MarkFailed(r.ID, cause.Error()); err != nil {
 			log.Printf("spool recover: row %d stays queued until it is read: %v", r.ID, err)
@@ -2030,7 +1954,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			return fmt.Errorf("recover row %d: %w", r.ID, err)
 		}
 		if r.DrainState == metadata.DrainReady {
-			s.releaseCapacity(r.Size)
+			s.releaseLocal(r.SpoolFile, r.Size)
 		}
 		report.SetAside++
 		return nil
@@ -2057,7 +1981,9 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 				continue
 			}
 			if r.QualificationHold == "" {
-				if len(r.SHA256) == sha256.Size {
+				if parted, err := s.frontProof(r); parted != nil || err != nil {
+					qualified = err == nil
+				} else if len(r.SHA256) == sha256.Size {
 					sha, size, err := s.hashWaiting(r.SpoolFile)
 					if readPostponed(err) {
 						postpone(r, err)
@@ -2096,8 +2022,10 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			size int64
 			err  error
 		)
-		if proven[r.ID] {
+		if parted, perr := s.frontProof(r); proven[r.ID] || parted != nil {
 			sha, size = r.SHA256, r.Size
+		} else if perr != nil {
+			err = perr
 		} else {
 			sha, size, err = s.hashWaiting(r.SpoolFile)
 		}
@@ -2116,7 +2044,7 @@ func (s *SpoolStore) restoreReadAuthority(ctx context.Context, latest map[string
 			}
 			continue
 		}
-		if cloneHeld[r.ID] || r.PunchedEnd != 0 || r.QualificationHold != "" {
+		if cloneHeld[r.ID] || r.QualificationHold != "" {
 			s.blockRead(r.NFSPath, r.ID)
 			continue
 		}
@@ -2293,7 +2221,7 @@ func (s *SpoolStore) completeDrainCleanup(id int64, nfsPath, spoolFile string, s
 		s.index.DeleteIfMatches(nfsPath, e)
 	}
 	s.clearReadFault(nfsPath, id)
-	s.releaseCapacity(size)
+	s.releaseLocal(spoolFile, size)
 	// Drain-tail keep-awake: a file genuinely reached the backend, so the Mac
 	// should stay awake to finish the rest of a post-copy / post-reconnect drain
 	// before idle-sleeping. Only the real drain-complete path bumps this (not the
@@ -2302,6 +2230,7 @@ func (s *SpoolStore) completeDrainCleanup(id int64, nfsPath, spoolFile string, s
 	if rmErr := os.Remove(spoolFile); rmErr != nil && !os.IsNotExist(rmErr) {
 		log.Printf("spool: drain complete %d: remove %s: %v", id, spoolFile, rmErr)
 	}
+	s.frontEnded(spoolFile)
 	s.recordDrainDone(id, nfsPath, spoolFile, size)
 }
 
@@ -2339,7 +2268,12 @@ func (s *SpoolStore) CompleteAcknowledgedDrain(item metadata.DrainCommitItem, re
 	return s.completeAcknowledged(item, result, func() error { return os.Remove(item.SpoolFile) })
 }
 
-func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result metadata.DrainCommitResult, dispose func() error) error {
+func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result metadata.DrainCommitResult, dispose func() error) (err error) {
+	defer func() {
+		if err == nil {
+			s.frontEnded(item.SpoolFile) // it has the name now: only the record goes
+		}
+	}()
 	shard := s.pathShard(item.NFSPath)
 	shard.Lock()
 	defer shard.Unlock()
@@ -2361,7 +2295,7 @@ func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result 
 			}
 			return fmt.Errorf("retain completion after source cleanup failure: %w", err)
 		}
-		s.releaseCapacity(item.Size)
+		s.releaseLocal(item.SpoolFile, item.Size)
 		nfslib.NoteDrainProgress()
 		s.recordDrainDone(item.SpoolID, item.NFSPath, item.SpoolFile, item.Size)
 		return nil
@@ -2438,11 +2372,12 @@ func (s *SpoolStore) cancelForDelete(nfsPath string) (bool, error) {
 			// entry knows the bytes actually reserved against capacity.
 			sz = e.WrittenEnd()
 		}
-		s.releaseCapacity(sz)
+		s.releaseLocal(r.SpoolFile, sz)
 		if rmErr := os.Remove(r.SpoolFile); rmErr != nil && !os.IsNotExist(rmErr) {
 			log.Printf("spool: cancel-for-delete remove %s: %v", r.SpoolFile, rmErr)
 			cleanupErr = rmErr
 		}
+		s.frontEnded(r.SpoolFile)
 	}
 	var canceledMax int64
 	for _, r := range rows {
@@ -2694,7 +2629,7 @@ func (s *SpoolStore) QuarantineDrain(id int64, nfsPath, spoolFile string, size i
 		if err = os.MkdirAll(quarantineDir, 0o755); err == nil {
 			err = os.Rename(spoolFile, dest)
 		}
-		s.afterClaimedFailure(id, nfsPath, size)
+		s.afterClaimedFailure(id, nfsPath, spoolFile, size)
 		return err
 	})
 	if !transitioned {
@@ -2737,8 +2672,8 @@ func (s *SpoolStore) QuarantineDrain(id int64, nfsPath, spoolFile string, size i
 
 // Caller holds metadata.writeMu through FailClaimedDrain's callback. Retry,
 // cancel and migration cannot interleave between SQL failure and RAM refusal.
-func (s *SpoolStore) afterClaimedFailure(id int64, path string, size int64) {
-	s.releaseCapacity(size)
+func (s *SpoolStore) afterClaimedFailure(id int64, path, file string, size int64) {
+	s.releaseLocal(file, size)
 	if newer, err := s.meta.HasNewerRowForPath(path, id); err != nil || !newer {
 		s.blockRead(path, id)
 	}
@@ -2774,13 +2709,20 @@ func (s *SpoolStore) signalReady() {
 // both pass the cap check, both commit — over-filling the cap by up to
 // one write-payload-per-concurrent-writer. CAS bounds the over-fill to
 // zero.
-func (s *SpoolStore) tryReserveCapacity(delta int64) bool {
+func (s *SpoolStore) tryReserveCapacity(delta int64) bool { return s.tryReserveKeeping(delta, false) }
+
+// tryReserveKeeping: large leaves the last part of the room to small saves.
+func (s *SpoolStore) tryReserveKeeping(delta int64, large bool) bool {
 	if delta <= 0 {
 		return true
 	}
 	for {
 		cur := s.used.Load()
-		if ec := s.effectiveCapacity(); ec > 0 && cur+delta > ec {
+		ec := s.effectiveCapacity()
+		if large && ec > 0 {
+			ec -= roomForSmall(ec)
+		}
+		if ec > 0 && cur+delta > ec {
 			return false
 		}
 		if s.used.CompareAndSwap(cur, cur+delta) {
@@ -2788,42 +2730,6 @@ func (s *SpoolStore) tryReserveCapacity(delta int64) bool {
 		}
 	}
 }
-
-// capacityWaitPoll / capacityWaitDeadline bound the backpressure stall when the
-// spool is full. A WriteAt/OpenWrite that can't get capacity waits up to the
-// deadline (polling for the drainer to free space) before giving up with
-// ErrSpoolFull — converting a hard NOSPC abort of the whole Finder copy into a
-// brief stall the NFS client tolerates as slow I/O, pacing ingest to drain
-// throughput. The deadline stays well under the NFS soft-mount timeout so the
-// stall itself never trips ETIMEDOUT. Vars (not consts) so tests can shorten
-// them. This is the flow-control valve the spool previously lacked: before, the
-// instant ingest outran drain past the cap, every write hard-failed and the
-// copy aborted — fatal for a large SD-card offload.
-var (
-	capacityWaitPoll = 25 * time.Millisecond
-	// capacityWaitDeadline is the ONLINE "wedge backstop": how long the
-	// capacity stall tolerates the drain making ZERO progress (no spool bytes
-	// freed) before giving up with ErrSpoolFull. It is NOT a fixed total wait —
-	// any drain release resets it (see waitForCapacity), so a slow link that
-	// keeps draining files stalls/paces INDEFINITELY and never fails; only a
-	// genuinely WEDGED drain (online, nothing freed for this whole window)
-	// surfaces as NOSPC instead of hanging the client forever.
-	//
-	// While OFFLINE the stall is unconditional — it waits until the user
-	// reconnects and the drain frees headroom, never failing. (Pre-2026-06-15
-	// this was a fixed 30s deadline that DID fail: a copy that filled the spool
-	// while offline hit "disk is full" because the paused drain could never
-	// free space. The user's explicit requirement is that a full spool stall to
-	// zero speed and resume on reconnect, not abort.)
-	//
-	// 2 min (was 30s): the old value was kept under the NFS SOFT-mount timeout
-	// (~40s) to avoid ETIMEDOUT, but the mount is now HARD,intr — the client
-	// waits across an arbitrarily long stall and the user can cancel — so the
-	// backstop is sized for "is the drain actually wedged" rather than the mount
-	// timeout. Env JM_SPOOL_WEDGE_BACKSTOP_SEC overrides; 0 = never give up
-	// (infinite stall even online).
-	capacityWaitDeadline = envBackstop("JM_SPOOL_WEDGE_BACKSTOP_SEC", 2*time.Minute)
-)
 
 // envBackstop reads a non-negative seconds value from env (0 allowed = infinite),
 // falling back to def. Bad/empty values use def.
@@ -2834,110 +2740,6 @@ func envBackstop(key string, def time.Duration) time.Duration {
 		}
 	}
 	return def
-}
-
-// waitForCapacity is the spool's flow-control valve. It blocks until try()
-// succeeds (capacity reserved / headroom available), the store closes, or — only
-// while ONLINE and the drain has frozen for capacityWaitDeadline — gives up
-// (false → ErrSpoolFull at the call site). A full spool therefore STALLS the
-// copy to zero speed (the hard NFS mount keeps the client waiting) instead of
-// failing it: offline ⇒ stall until reconnect; online + draining ⇒ pace to drain
-// throughput. try() is re-evaluated each poll and MUST be cheap and lock-free.
-//
-// Callers MUST NOT hold a path shard or e.mu across this call — it can park for a
-// long time and holding those would stall the sweeper and every other open.
-//
-// touch (may be nil) is invoked each poll while parked. The WriteAt path passes a
-// closure that refreshes the entry's lastWrite, so a write parked here for minutes
-// (offline buffer full) is NOT mistaken by the sweeper's leaked-handle escalation
-// for a quiescent abandoned handle and force-finalized TRUNCATED — that would
-// silently lose the rest of the file. New-file OpenWrite has no entry yet and
-// passes nil.
-func (s *SpoolStore) waitForCapacity(try func() bool, touch func()) bool {
-	if try() {
-		return true
-	}
-	s.stallWaiters.Add(1)
-	defer s.stallWaiters.Add(-1)
-	lastSeen := s.lastReleaseNanos.Load()
-	frozenSince := time.Now()
-	wasOffline := pin.IsOffline()
-	for {
-		if s.closed.Load() {
-			return false
-		}
-		if touch != nil {
-			touch()
-		}
-		time.Sleep(capacityWaitPoll)
-		if try() {
-			return true
-		}
-		// TWO INDEPENDENT FACTS, never collapsed into one variable.
-		//
-		// `offline` is REAL connectivity and nothing else — the offline→online
-		// edge below is the only correct consumer of it. An earlier version
-		// overwrote this var to force the backstop on, which silently poisoned
-		// `wasOffline`: once disk-pressure had flipped it, a genuine reconnect
-		// was invisible to the edge check and the reconnected drain never got
-		// its fresh window (2026-08-04 review, HIGH — measured: reconnecting
-		// mid-stall changed the give-up time by 3ms, i.e. not at all).
-		offline := pin.IsOffline()
-		// `backstopApplies` answers a different question: can waiting EVER help?
-		// Online, yes — the drain may free space. Offline, only if the blocker is
-		// the link; if the blocker is the local disk (JuiceFS cache, Spotlight,
-		// Time Machine, the user's own files) then reconnecting frees nothing and
-		// waiting forever is an unbounded Finder hang on a hard mount.
-		backstopApplies := !offline || s.DiskConstrained()
-
-		// Reset the wedge window ONLY on real progress, or on a real reconnect.
-		//
-		// Deliberately NOT reset merely because we are offline, and NOT on a
-		// backstopApplies rising edge. Both were resets driven by STATE rather
-		// than PROGRESS, and a state that flaps then means the window never
-		// closes: DiskConstrained() is driven by a ~1s statfs sampled right at
-		// the floor boundary — the resting state of a chronically low-disk
-		// machine — so it flaps in normal operation. With a state-driven reset
-		// that flapping made the backstop never fire and restored the exact
-		// unbounded hang this was meant to remove (2026-08-04 review, CRITICAL —
-		// measured: no return within 500ms at 12.5x the deadline).
-		//
-		// Consequence, accepted knowingly: a long purely-offline stall that later
-		// becomes disk-constrained inherits a stale frozenSince and may give up
-		// almost at once. That is the right answer — nothing has drained for the
-		// whole window AND the volume is now full, so a prompt honest ENOSPC
-		// beats another hour of silence.
-		if rel := s.lastReleaseNanos.Load(); rel != lastSeen || (wasOffline && !offline) {
-			lastSeen = rel
-			frozenSince = time.Now()
-		}
-		wasOffline = offline // pure connectivity — edge detection stays intact
-		// Give up only where waiting cannot help and nothing has freed capacity
-		// for the whole window. capacityWaitDeadline <= 0 means "stall forever".
-		if backstopApplies && capacityWaitDeadline > 0 && time.Since(frozenSince) >= capacityWaitDeadline {
-			return false
-		}
-	}
-}
-
-// reserveCapacityOrWait reserves delta bytes, stalling (per waitForCapacity) for
-// the drainer to free space if the cap is currently exhausted. Returns true with
-// delta reserved, false only on a wedged online drain / store close. Callers MUST
-// NOT hold a per-entry e.mu or path shard across this call. touch (may be nil) is
-// forwarded to waitForCapacity — see there.
-func (s *SpoolStore) reserveCapacityOrWait(delta int64, touch func()) bool {
-	return s.waitForCapacity(func() bool { return s.tryReserveCapacity(delta) }, touch)
-}
-
-// waitForHeadroom stalls (per waitForCapacity) until the spool drops below its
-// cap, so a new-file OpenWrite during a full spool pauses instead of hard-failing
-// the copy. Returns true once there is headroom, false only on a wedged online
-// drain / store close. Must not be called with a shard held.
-func (s *SpoolStore) waitForHeadroom() bool {
-	return s.waitForCapacity(func() bool {
-		ec := s.effectiveCapacity()
-		return ec <= 0 || s.used.Load() < ec
-	}, nil)
 }
 
 // releaseCapacity returns reserved bytes to the budget. Used when a
@@ -2961,13 +2763,9 @@ func (s *SpoolStore) releaseCapacity(delta int64) {
 			next = 0
 		}
 		if s.used.CompareAndSwap(cur, next) {
-			// Drain-progress heartbeat for the capacity stall waiter. ANY release
-			// (drain-complete, fail, write-refund, truncate-shrink) frees spool
-			// bytes, so all of them legitimately reset the stall's wedge backstop.
-			// NOTE: the keep-awake drain-tail bump (NoteDrainProgress) is NOT here
-			// — it fires only on a GENUINE drain-to-backend (MarkDrainComplete),
-			// so deletes/refunds don't spuriously hold the Mac awake.
-			s.lastReleaseNanos.Store(time.Now().UnixNano())
+			// NoteDrainProgress, which keeps the Mac awake, is not here: only an
+			// upload that has ended is that (completeAcknowledged).
+			s.roomMoves()
 			return
 		}
 	}
@@ -3053,18 +2851,14 @@ func (s *SpoolStore) retryFailed(automatic bool) (int, error) {
 		// `used` upward until restart. Reserve-then-reset keeps the counter
 		// owned by whichever side wins; on a lost reset, undo via the
 		// floored release.
-		if r.Size > 0 {
-			s.used.Add(r.Size)
-		}
+		s.countLocal(r.SpoolFile, r.Size)
 		reset := s.meta.ResetForRetry
 		if automatic && !r.PauseSince.IsZero() {
 			reset = s.meta.ResumeFailedPaused
 		}
 		ok, resetErr := reset(r.ID)
 		if resetErr != nil || !ok {
-			if r.Size > 0 {
-				s.releaseCapacity(r.Size)
-			}
+			s.releaseLocal(r.SpoolFile, r.Size)
 			if resetErr != nil {
 				log.Printf("spool: retry-failed reset %d (%s): %v", r.ID, r.NFSPath, resetErr)
 			}
@@ -3200,9 +2994,7 @@ func (s *SpoolStore) RecoverStalled() int {
 //	                                                    ↓
 //	                                        SpoolStore.MarkDone (slice B) deletes file
 type SpoolEntry struct {
-	// Serializes stream admission with local replacement; replacement only TryLocks.
-	streamAdmission sync.Mutex
-	id              int64
+	id int64
 	// Mirrors id for bounded handle-resolution snapshots. Rename changes both
 	// while holding the all-shards barrier; admission rechecks id under mu.
 	cohortID atomic.Int64
@@ -3259,28 +3051,12 @@ type SpoolEntry struct {
 	// NLE reading a still-copying clip would get black frames / corrupt RAW),
 	// so the read shadow clamps to contiguousEnd. Monotonic; guarded by mu.
 	contiguousEnd int64
-	// streamDest is the path the streaming drain is writing this entry's backend
-	// copy to — the hidden sibling from streamTempPath, before the rename into
-	// place. Empty unless streaming is active.
-	//
-	// The read shadow needs it: everything below punchedEnd has been punched out
-	// of the spool file and must be served from here instead (planDest). Guarded
-	// by mu and read on the read path, so it is taken in the same snapshot as the
-	// boundaries it goes with.
-	streamDest string
-
-	// punchedEnd is the end of the prefix the streaming drain has copied to the
-	// backend AND punched out of this spool file. Monotonic; guarded by mu.
-	//
-	// Zero unless streaming is active, which keeps every read path byte-identical
-	// to the pre-streaming behaviour until the copier actually runs.
-	//
-	// ORDERING CONTRACT, and it is not negotiable: this value is PUBLISHED before
-	// the punch, never after. Readers route on it, so publishing first sends them
-	// to the destination while the spool bytes are still intact (harmless);
-	// publishing second would leave a window where a reader is routed at a hole
-	// and served zeros with no error.
-	punchedEnd int64
+	// front is the hidden file on the server that has a part of the save, freed are the
+	// ranges of the local copy without a block, and staysHere says why the save can
+	// have no front (front.go). Guarded by mu.
+	front     *front
+	freed     []spoolExtent
+	staysHere string
 
 	// writtenExtents tracks already-written regions that lie ABOVE
 	// contiguousEnd — the out-of-order writes macOS's parallel WRITE dispatch
@@ -3311,6 +3087,7 @@ type SpoolEntry struct {
 	over           bool        // it replaces a file of the server (save_in_place.go); never changes
 	lost           lostWrites  // what found no room (save_in_place.go)
 	lostSigned     atomic.Bool // the local copy says so (signLostLocked)
+	serverAway     atomic.Bool // it found no room because nothing went up (room.go)
 	parked         int         // WRITEs that wait here for room; guarded by mu
 	writeFailed    atomic.Bool // sticky: known incomplete WRITE/SETATTR is never shutdown-qualified
 	// committed records that the client issued an NFS COMMIT for this path — an
@@ -3406,156 +3183,13 @@ func (e *SpoolEntry) ContiguousEnd() int64 {
 	return n
 }
 
-// PunchedEnd returns the end of the prefix that has been drained to the backend
-// AND punched out of the spool file. Everything below it reads as ZEROS from the
-// spool (measured; punch_darwin.go) and must be served from the destination.
-// Monotonic — punching cannot be undone.
-func (e *SpoolEntry) PunchedEnd() int64 {
-	e.mu.RLock()
-	n := e.punchedEnd
-	e.mu.RUnlock()
-	return n
-}
-
-// SetStreamDest records where the streaming drain is writing this entry's
-// backend copy. Must be set BEFORE the first punch, or the read shadow will have
-// nowhere to route a punched read.
-func (e *SpoolEntry) SetStreamDest(path string) {
-	e.mu.Lock()
-	e.streamDest = path
-	e.mu.Unlock()
-}
-
-// StreamDestPath returns the in-flight backend copy's path, empty if this entry
-// is not being streamed.
-func (e *SpoolEntry) StreamDestPath() string {
-	e.mu.RLock()
-	p := e.streamDest
-	e.mu.RUnlock()
-	return p
-}
-
-// writeBelowPunchedLocked routes a write that lands in (or straddles) the
-// punched prefix. Caller holds e.mu.
-//
-// The part below punchedEnd goes to the destination, which is the only place
-// those bytes exist. Any part at or above it falls through to the normal spool
-// path, so a straddling write is split rather than rejected — a writer has no
-// idea where our punch boundary is and must not be penalised for crossing it.
-//
-// Refuses when there is no destination: that combination (punched bytes, nowhere
-// to write them) means the stream was abandoned, and silently writing into a
-// hole would be worse than an error the client can retry.
-func (e *SpoolEntry) writeBelowPunchedLocked(p []byte, off int64) (int, error) {
-	if e.streamDest == "" {
-		return 0, fmt.Errorf("spool: write at %d is below punchedEnd %d but the entry "+
-			"has no stream destination: refusing to write into a punched hole",
-			off, e.punchedEnd)
-	}
-	// A BELOW-PUNCH WRITE IS AN OUT-OF-ORDER WRITE, and the normal path's
-	// bookkeeping must not be skipped just because the bytes go elsewhere.
-	//
-	// hashValid: the streaming SHA hashes bytes in write order. A seek-back
-	// invalidates it — the normal path sets this on `off < writtenEnd`, and this
-	// branch returns before reaching that. Leaving it true would hand the drainer
-	// a hash that no longer describes the file, and the spool-side SHA check
-	// would then QUARANTINE an intact file on the mismatch. (Bug introduced with
-	// the redirect itself, caught by auditing the design doc against the code.)
-	//
-	// lastWrite: the idle sweeper finalizes entries that have gone quiet. A
-	// writer that is actively rewriting below the punch is NOT quiet, and
-	// finalizing under it would end the file mid-rewrite.
-	//
-	// writtenEnd / contiguousEnd are deliberately NOT touched: they describe the
-	// SPOOL file's extent, and these bytes are not going there.
-	e.hashValid = false
-	e.lastWrite.Store(time.Now())
-	e.noteDate(time.Now()) // the bytes do not go to the local copy
-	e.keepDateLocked()
-
-	end := off + int64(len(p))
-	belowLen := e.punchedEnd - off
-	if belowLen > int64(len(p)) {
-		belowLen = int64(len(p))
-	}
-
-	f, err := os.OpenFile(e.streamDest, os.O_WRONLY, 0o644)
-	if err != nil {
-		return 0, fmt.Errorf("spool: open stream destination for a below-punch write: %w", err)
-	}
-	defer f.Close()
-	if _, err := f.WriteAt(p[:belowLen], off); err != nil {
-		return 0, fmt.Errorf("spool: write [%d,%d) to stream destination: %w",
-			off, off+belowLen, err)
-	}
-	// Durable before returning. The spool no longer holds these bytes, so an
-	// unsynced write here is the only copy sitting in a page cache.
-	if err := f.Sync(); err != nil {
-		return 0, fmt.Errorf("spool: sync stream destination after a below-punch write: %w", err)
-	}
-
-	if belowLen == int64(len(p)) {
-		return len(p), nil
-	}
-	// Straddling: the remainder is above the punch and belongs in the spool.
-	// Released and re-acquired deliberately — writeAtLocked is not re-entrant and
-	// the recursion below re-takes the lock.
-	rest := p[belowLen:]
-	restOff := off + belowLen
-	e.mu.Unlock()
-	n, err := e.WriteAt(rest, restOff)
-	e.mu.Lock()
-	if err != nil {
-		return int(belowLen), err
-	}
-	_ = end
-	return int(belowLen) + n, nil
-}
-
-// IsClosed reports whether the entry has been finalized — no further writes will
-// arrive. The streaming session uses it to decide that a copy is FINISHED rather
-// than merely paused between WRITE RPCs, which matters because NFS does
-// OpenFile->WriteAt->Close on every RPC and refcount therefore says nothing
-// about completion.
+// IsClosed reports whether the entry has been finalized. NFS opens and closes the file
+// for each WRITE, so refcount says nothing about that.
 func (e *SpoolEntry) IsClosed() bool {
 	e.mu.RLock()
 	c := e.closed
 	e.mu.RUnlock()
 	return c
-}
-
-// publishPunchedEnd advances the punched boundary. Monotonic — a lower value is
-// ignored rather than applied, because punching cannot be undone and readers are
-// already routed at the destination for everything below the current value.
-//
-// MUST be called BEFORE the corresponding punchRange. Local readers retain
-// mu.RLock from routing through pread, so publication also waits for readers
-// admitted to the old spool range. Readers admitted after publication use the
-// destination. Publishing first without this reader barrier is insufficient.
-func (e *SpoolEntry) publishPunchedEnd(end int64) {
-	e.mu.Lock()
-	if end > e.punchedEnd {
-		e.punchedEnd = end
-	}
-	e.mu.Unlock()
-}
-
-// readableBoundsWithPunched returns all three read-routing boundaries under ONE
-// lock.
-//
-// Same reason ReadableBounds takes cend and wend together (task #65): a decision
-// assembled from two separate snapshots can classify an offset against a state
-// that never existed. Adding punchedEnd as a third independently-read value would
-// reintroduce exactly that hazard, and here the consequence is worse than a
-// mis-classified hole — it is a read routed at punched bytes, which returns zeros
-// with no error.
-func (e *SpoolEntry) readableBoundsWithPunched() (cend, wend, punched int64) {
-	e.mu.RLock()
-	cend = e.contiguousEnd
-	wend = e.writtenEnd
-	punched = e.punchedEnd
-	e.mu.RUnlock()
-	return
 }
 
 // ReadableBounds returns the contiguous-written prefix end (cend — the readable
@@ -3572,104 +3206,6 @@ func (e *SpoolEntry) ReadableBounds() (cend, wend int64) {
 	wend = e.writtenEnd
 	e.mu.RUnlock()
 	return
-}
-
-// ── STREAMING DRAIN: the sealed prefix (S1) ─────────────────────────────────
-//
-// WHY THIS EXISTS. A single file copied into JuiceMount is hard-capped at local
-// free disk, because peak spool usage is 100% of the file: the drainer only
-// takes FINALIZED rows (drainer.go ListReady) and capacity is released only at
-// MarkDrainComplete. spool_headroom.go states the consequence outright — "a
-// camera file is 20-100 GB and CANNOT free headroom for itself — a spool entry
-// only drains at close — so a single such file could never be copied at all".
-// For object-backed storage that is backwards.
-//
-// NEGATIVE RESULT worth keeping: releasing capacity as the DRAINER copies is a
-// no-op. Peak usage is reached before the drain starts. The cap only moves if
-// bytes are drained and freed WHILE the file is still being written, which is
-// what the sealed prefix is for.
-//
-// sealedEnd is the boundary below which bytes may be copied to the backend and
-// then punched out of the spool file (F_PUNCHHOLE returns real blocks on APFS —
-// measured, 256 MiB punched = 256 MiB physical freed, logical size unchanged).
-//
-// CORRECTNESS DOES NOT DEPEND ON THIS PREDICTION. There is no way to know that a
-// writer will not seek back and rewrite below the seal — NLEs rewrite headers
-// and moov atoms at close. So the streaming path REDIRECTS a write landing below
-// sealedEnd to the destination fd rather than the spool. That makes the margins
-// below a PERFORMANCE heuristic (keep the common rewrite off the slow FUSE path),
-// not a safety boundary. Read that again before "optimising" either constant to
-// zero: doing so is legal, merely slower.
-const ()
-
-// spoolSealMargin holds back bytes just under contiguousEnd. A writer that seeks
-// back a little (chunk retry, small fixup) then stays on the fast spool path
-// instead of being redirected through FUSE.
-//
-// TOGETHER WITH spoolSealHeadReserve THIS SETS THE REAL FLOOR for streaming: a
-// file must exceed head-reserve + margin before a single byte is sealable, which
-// is a much higher bar than spoolStreamMinSize alone. The gate test caught that
-// the hard way — lowering only the threshold left the margins larger than the
-// whole fixture, nothing ever sealed, and peak spool occupancy was 100% of the
-// file while every unit test still passed.
-//
-// Var (not const) so tests can scale it alongside the threshold.
-var spoolSealMargin int64 = 64 << 20 // 64 MiB
-
-// spoolSealHeadReserve keeps the head of the file unsealed until the entry
-// closes. Header/index rewrite-at-close is overwhelmingly at offset 0 (Premiere,
-// Resolve, QuickTime moov), so reserving it converts the single most likely
-// rewrite from a FUSE redirect into a plain spool write.
-var spoolSealHeadReserve int64 = 64 << 20 // 64 MiB
-
-// spoolStreamMinSize is the size below which streaming is not worth its
-// complexity: such a file cannot exhaust the disk on its own, and the whole-file
-// drain already verifies it with an at-rest SHA re-read.
-//
-// Var (not const) so a test can lower it and exercise real multi-chunk streaming
-// without a multi-gigabyte fixture — the same idiom as cacheMutationChunk in
-// metadata/store.go. Production never changes it.
-var spoolStreamMinSize int64 = 1 << 30 // 1 GiB
-
-// sealedEndLocked computes the sealed prefix. Caller holds e.mu (R or W).
-//
-// Returns 0 when nothing is sealable, which is the correct answer for every
-// small or early file — callers treat 0 as "nothing to stream yet", never as an
-// error.
-func (e *SpoolEntry) sealedEndLocked() int64 {
-	// Only stream files large enough to be the problem.
-	if e.writtenEnd < spoolStreamMinSize {
-		return 0
-	}
-	// Never seal past real data. contiguousEnd already guarantees [0,cend) holds
-	// written bytes and never spans a hole; anchoring here inherits that
-	// invariant rather than re-deriving it.
-	sealed := e.contiguousEnd - spoolSealMargin
-	if sealed > e.writtenEnd-spoolSealMargin {
-		sealed = e.writtenEnd - spoolSealMargin
-	}
-	// Hold back the head until close.
-	if sealed <= spoolSealHeadReserve {
-		return 0
-	}
-	if sealed < 0 {
-		return 0
-	}
-	return sealed
-}
-
-// SealedEnd returns the end of the prefix that may be drained and punched while
-// the writer is still active. See sealedEndLocked.
-//
-// NOT monotonic by construction — contiguousEnd is monotonic, so this only
-// retreats if writtenEnd does, which Truncate can cause. Callers must therefore
-// track what they have ALREADY punched separately and never re-punch or
-// un-punch from this value alone.
-func (e *SpoolEntry) SealedEnd() int64 {
-	e.mu.RLock()
-	n := e.sealedEndLocked()
-	e.mu.RUnlock()
-	return n
 }
 
 // Sync fsyncs the spool file to stable storage WITHOUT finalizing the entry —
@@ -3922,8 +3458,25 @@ func (e *SpoolEntry) logInflightJukebox(name string, off, cend, wend int64) {
 		"since_last_write_ms", time.Since(e.lastWrite.Load()).Milliseconds())
 }
 
+// callerPlace is the place of a request among those that the server works on at once. A
+// call that waits for room gives it back, so that others go on.
+type callerPlace struct {
+	leave func()
+	back  func() error
+}
+
 func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
+	return e.writeAt(p, off, callerPlace{})
+}
+
+func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace) (n int, err error) {
 	defer func() {
+		if errors.Is(err, errRoomLater) {
+			return // nothing changed, and the client sends it again
+		}
+		if errors.Is(err, ErrSpoolFull) && pin.IsOffline() {
+			e.serverAway.Store(true)
+		}
 		if err != nil || n != len(p) {
 			e.writeFailed.Store(true)
 			e.lost.add(off+int64(n), off+int64(len(p)), err)
@@ -3948,72 +3501,11 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 		e.mu.Unlock()
 		return 0, fmt.Errorf("spool: write to closed entry")
 	}
-	// A WRITE BELOW punchedEnd MUST NOT GO TO THE SPOOL FILE.
-	//
-	// Those bytes were drained to the backend and punched away, and reads of that
-	// range are routed to the DESTINATION. Writing them here would put the new
-	// data in a hole in the spool file that nothing ever reads, while every
-	// reader keeps getting the OLD bytes from the destination — a silently lost
-	// write, and a final file with stale content in that range. It would also
-	// re-allocate blocks we just reclaimed.
-	//
-	// This was named in the streaming design from the start ("writes landing
-	// below sealedEnd are redirected to the destination") and was missing from
-	// the implementation until 2026-08-06. spoolSealHeadReserve keeps the first
-	// 64 MiB unpunched, which covers the COMMON rewrite (an NLE rewriting a
-	// header/moov at offset 0) — but correctness must not depend on predicting
-	// where a writer seeks, so the general case is handled here.
-	if e.punchedEnd > 0 && off < e.punchedEnd {
-		n, err := e.writeBelowPunchedLocked(p, off)
-		e.mu.Unlock()
-		return n, err
-	}
 	newEnd := off + int64(len(p))
-	var reserved int64
-	if newEnd > e.writtenEnd {
-		reserved = newEnd - e.writtenEnd
-		if !e.store.tryReserveCapacity(reserved) {
-			// Spool full. Release e.mu and apply backpressure instead of
-			// hard-failing the WRITE RPC (which aborts the whole Finder copy
-			// with NOSPC). Wait briefly for the drainer to free capacity, then
-			// re-acquire and re-validate. writtenEnd may have advanced while
-			// unlocked (a concurrent write to this file); the refund logic
-			// below reconciles `reserved` (computed against the pre-wait
-			// writtenEnd) against the then-current writtenEnd — since writtenEnd
-			// only moves forward, the actual extension is <= reserved and the
-			// excess is refunded, so the accounting stays correct.
-			//
-			// The wait can take hours, and the app can stop in it. So the local copy
-			// says now that more was coming, also after a COMMIT meanwhile.
-			if err := e.beforeChangeLocked(); err != nil {
-				e.mu.Unlock()
-				return 0, err
-			}
-			e.parked++
-			e.mu.Unlock()
-			// touch refreshes lastWrite each poll so the sweeper's leaked-handle
-			// escalation never force-finalizes this entry TRUNCATED while the
-			// write is parked (offline buffer full can park for many minutes,
-			// well past the 10-min escalation window). lastWrite is atomic, safe
-			// to store with e.mu released.
-			room := e.store.reserveCapacityOrWait(reserved, func() {
-				e.lastWrite.Store(time.Now())
-			})
-			e.mu.Lock()
-			e.parked--
-			if !room {
-				e.mu.Unlock()
-				if e.store.closed.Load() {
-					return 0, fmt.Errorf("spool: store is closed") // the app quits: no room is not the reason
-				}
-				return 0, ErrSpoolFull
-			}
-			if e.closed || e.shutdownSealed || e.file == nil {
-				e.store.releaseCapacity(reserved)
-				e.mu.Unlock()
-				return 0, fmt.Errorf("spool: write to closed entry")
-			}
-		}
+	reserved, err := e.takeRoomLocked(off, newEnd, place) // it can give up e.mu for a while
+	if err != nil {
+		e.mu.Unlock()
+		return 0, err
 	}
 	// The streaming hash is the file's hash only while each write starts exactly
 	// at the end. A write PAST the end leaves a gap that the file reads as zeros
@@ -4031,22 +3523,17 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	e.committed = false // that COMMIT was not the end
 	e.rec.resent, e.rec.reserved = true, e.rec.grown
 	e.noteReopenedBusy()
+	e.changesLocked(off, newEnd)
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
 		e.noteFreshLocked(off, p[:n])
 		e.readDateLocked()
 		end := off + int64(n)
+		e.store.releaseCapacity(reserved - e.needsLocked(off, end))
+		e.writtenLocked(off, end)
 		if end > e.writtenEnd {
-			actualDelta := end - e.writtenEnd
-			if actualDelta < reserved {
-				e.store.releaseCapacity(reserved - actualDelta)
-			}
 			e.setEndLocked(end)
 			e.lastWrite.Store(time.Now())
-		} else if reserved > 0 {
-			// Wrote bytes but did not extend writtenEnd — release the
-			// whole reservation since we never actually grew the file.
-			e.store.releaseCapacity(reserved)
 		}
 		// Advance the contiguous-written prefix, COALESCING any already-written
 		// region this write makes contiguous. The old code bumped contiguousEnd
@@ -4073,14 +3560,93 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	return n, err
 }
 
+// takeRoomLocked takes the room for a WRITE of [off,end), and waits for it if there is
+// none. The caller holds e.mu; it is free during the wait, and held again at the return.
+func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved int64, err error) {
+	var began time.Time // of the first wait: all of them together have one limit
+	for {
+		if e.tooManyPartsLocked(off, end) {
+			// Not a matter of room: the mover closes the gaps of its record first.
+			e.store.wakeFronts()
+			if err := e.waitLocked(&began, place, func() bool {
+				e.mu.RLock()
+				defer e.mu.RUnlock()
+				return !e.tooManyPartsLocked(off, end)
+			}); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		need := e.needsLocked(off, end)
+		if need <= 0 || e.store.tryReserveKeeping(need, e.leavesRoom(max(end, e.writtenEnd))) {
+			return max(need, 0), nil
+		}
+		if gap := off - e.writtenEnd; gap > largeSaveBytes && e.replacement == nil {
+			// A program that writes far behind the end leaves a gap, and nothing fills it
+			// yet. It takes room when it is filled.
+			if err := e.beforeChangeLocked(); err != nil {
+				return 0, err
+			}
+			if err := e.stretchLocked(off); err != nil {
+				return 0, fmt.Errorf("spool: make the save longer: %w", err)
+			}
+			continue
+		}
+		if ec := e.store.effectiveCapacity(); e.staysHere != "" && need+e.store.localBytes(e.spoolFile, e.writtenEnd) > ec {
+			return 0, ErrSpoolFull // no upload can ever make this room
+		}
+		// What is needed can change during the wait: another WRITE makes the file longer,
+		// or the mover frees blocks that this one writes again. So nothing is taken there.
+		size := max(end, e.writtenEnd)
+		if err := e.waitLocked(&began, place, func() bool {
+			e.mu.RLock()
+			leave := e.leavesRoom(size)
+			e.mu.RUnlock()
+			return e.store.roomFor(need, leave)
+		}); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// waitLocked waits for room, without e.mu. The wait can take minutes in all, and the app
+// can stop in it. So the local copy says now that more was coming, also after a COMMIT
+// meanwhile.
+func (e *SpoolEntry) waitLocked(began *time.Time, place callerPlace, try func() bool) error {
+	if err := e.beforeChangeLocked(); err != nil {
+		return err
+	}
+	if began.IsZero() {
+		*began = time.Now()
+	}
+	e.parked++
+	e.mu.Unlock()
+	if place.leave != nil {
+		place.leave()
+	}
+	// touch refreshes lastWrite, or the sweeper takes the handle for a leaked one and ends
+	// the save in its middle (escalateIfStuck).
+	err := e.store.waitForRoom(*began, try, func() { e.lastWrite.Store(time.Now()) })
+	if place.back != nil {
+		if gone := place.back(); err == nil && gone != nil {
+			err = fmt.Errorf("%w (%w)", errRoomLater, gone)
+		}
+	}
+	e.mu.Lock()
+	e.parked--
+	if err == nil && (e.closed || e.shutdownSealed || e.file == nil) {
+		err = fmt.Errorf("spool: write to closed entry")
+	}
+	return err
+}
+
 // Truncate resizes the spool file to size and moves writtenEnd to match.
 // This is the ftruncate path: NFS SETATTR{size} against an in-flight entry
 // routes here via spoolWriteFile.Truncate (fio preallocates with ftruncate
 // before writing; cp/copyfile ftruncates to the final size after writing).
 //
-// Capacity follows the resize: growth is CAS-reserved against the cap
-// (ErrSpoolFull on exceed, nothing changed), shrink releases the
-// difference. A same-size truncate is a no-op that PRESERVES the streaming
+// Capacity follows the resize: growth takes room, or, when a large one finds none,
+// takes it later, when its bytes come (stretchLocked). Shrink gives room back. A same-size truncate is a no-op that PRESERVES the streaming
 // hash — that's cp's post-write ftruncate(dst, size==writtenEnd), the
 // dominant copy workload, and it must keep the drainer's SHA verification.
 // Any actual resize invalidates the streaming hash (the hasher saw the
@@ -4125,10 +3691,14 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	}()
 	if size > e.writtenEnd {
 		delta := size - e.writtenEnd
-		if !e.store.tryReserveCapacity(delta) {
+		if delta > largeSaveBytes && !e.store.tryReserveKeeping(delta, e.leavesRoom(size)) {
+			// Its bytes take their room when they come (front.go).
+			if err := e.stretchLocked(size); err != nil {
+				return fmt.Errorf("spool: truncate extend: %w", err)
+			}
+		} else if delta <= largeSaveBytes && !e.store.tryReserveKeeping(delta, e.leavesRoom(size)) {
 			return ErrSpoolFull
-		}
-		if err := e.file.Truncate(size); err != nil {
+		} else if err := e.file.Truncate(size); err != nil {
 			e.store.releaseCapacity(delta)
 			return fmt.Errorf("spool: truncate extend: %w", err)
 		}
@@ -4136,7 +3706,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 		if err := e.file.Truncate(size); err != nil {
 			return fmt.Errorf("spool: truncate shrink: %w", err)
 		}
-		e.store.releaseCapacity(e.writtenEnd - size)
+		e.store.releaseCapacity(e.cutLocked(size))
 	}
 	e.setEndLocked(size)
 	if e.contiguousEnd > size {
@@ -4264,9 +3834,20 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	}
 	if e.lost.some.Load() {
 		over, err := e.replacesServerFile()
-		if over || err != nil {
+		if err != nil {
 			e.mu.Unlock()
-			return err == nil && e.store.giveUp(e)
+			return false
+		}
+		large := e.writtenEnd > largeSaveBytes
+		if over && e.front == nil && !(large && e.serverAway.Load()) {
+			e.mu.Unlock()
+			return e.store.giveUp(e)
+		}
+		// Hours of an export can be in it, and its program can hardly write it again.
+		if large || e.front != nil {
+			reason := e.noRoomReasonLocked()
+			e.mu.Unlock()
+			return e.store.setAsideNow(e, reason, "its program got \"no space left\" in the middle of it")
 		}
 	}
 	_ = e.finalizeLocked() // releases e.mu
@@ -4277,7 +3858,7 @@ func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.file == nil || e.shutdownSealed || e.rec.idleSaid || e.endedAlone() || e.rec.off || e.punchedEnd != 0 || !e.idleLocked(idle) {
+	if e.file == nil || e.shutdownSealed || e.rec.idleSaid || e.endedAlone() || e.rec.off || !e.idleLocked(idle) {
 		return
 	}
 	if e.lost.some.Load() {
@@ -4432,6 +4013,7 @@ func (e *SpoolEntry) finalizeLocked() error {
 	}
 	finalSha := e.sha256 // nil if streaming hash was invalidated (out-of-order)
 	finalSpoolFile := e.spoolFile
+	inTwoParts := e.front != nil
 	finalID := e.id // capture under mu: rename migration can re-bind id
 	run := &endRun{}
 	e.ending = run
@@ -4468,7 +4050,14 @@ func (e *SpoolEntry) finalizeLocked() error {
 	// out-of-order-written file became the only copy with no detection. One
 	// extra full read, only for the rare out-of-order case; sequential
 	// cp/Finder writes keep the streaming hash and never reach here.
-	if finalSha == nil && finalSpoolFile != "" {
+	if finalSha == nil && inTwoParts {
+		// The bytes are in two places, and 60 GB do not come back over the link for a
+		// checksum. The row gets a random number instead. It proves nothing: whoever compares
+		// it with bytes finds that they are not this save's, which never loses any. The proof
+		// is the number of the front and the record (frontProof).
+		finalSha = make([]byte, sha256.Size)
+		_, _ = rand.Read(finalSha) // never fails
+	} else if finalSha == nil && finalSpoolFile != "" {
 		if sha, _, herr := hashSpoolFileUnless(finalSpoolFile, run.off.Load); herr == nil {
 			finalSha = sha
 		}
@@ -4531,6 +4120,7 @@ func (e *SpoolEntry) CloseAndDelete(reason string) error {
 	}
 	path := e.spoolFile
 	written := e.writtenEnd
+	e.retired.Store(e.front != nil || e.retired.Load())
 	// Capture identity under mu — rename migration can re-bind id/nfsPath.
 	id := e.id
 	nfsPath := e.nfsPath
@@ -4542,7 +4132,8 @@ func (e *SpoolEntry) CloseAndDelete(reason string) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		firstErr = fmt.Errorf("spool: remove file: %w", err)
 	} else if err == nil {
-		e.store.releaseCapacity(written)
+		e.store.releaseLocal(path, written)
+		e.store.frontEnded(path)
 	}
 	if _, err := e.store.meta.MarkFailed(id, reason); err != nil && firstErr == nil {
 		firstErr = err

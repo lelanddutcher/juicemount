@@ -51,6 +51,9 @@ func (s *SpoolStore) setAsideFile(file, nfsPath, reason string) (moved bool, err
 	if mvErr == nil && os.IsNotExist(statErr) {
 		mvErr = syncSpoolDir(s.root)
 	}
+	if mvErr == nil && s.hasPart(file) {
+		mvErr = errors.New("a part of it is in a hidden file on the server, whose record has this name")
+	}
 	dest := filepath.Join(dir, filepath.Base(file))
 	for n := 1; mvErr == nil; n++ {
 		if _, statErr := os.Lstat(dest); os.IsNotExist(statErr) {

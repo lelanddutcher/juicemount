@@ -52,6 +52,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -71,13 +72,14 @@ const (
 	// systems takes for one attribute (ext4: one block). A larger one goes the
 	// way of two flushes.
 	recordMaxBytes = 3500
-	recordFlushing = 1  // written just before the flush that makes its new ranges durable
-	recordWhole    = 2  // one range for the whole file: its pieces did not fit (commitTwoFlushesLocked)
-	recordAsked    = 4  // no client sends this COMMIT by itself: see askedLocked
-	recordClosed   = 8  // the save's own close: no WRITE came for the whole idle time
-	recordReserved = 16 // its size was set before its bytes came: a part can be only reserved
-	recordGoesOn   = 32 // the save went on after a COMMIT that recordAsked was for
-	recordKeep     = 64 // SpoolBase.Keep: the save emptied the server's file and writes it again
+	recordFlushing = 1   // written just before the flush that makes its new ranges durable
+	recordWhole    = 2   // one range for the whole file: its pieces did not fit (commitTwoFlushesLocked)
+	recordAsked    = 4   // no client sends this COMMIT by itself: see askedLocked
+	recordClosed   = 8   // the save's own close: no WRITE came for the whole idle time
+	recordReserved = 16  // its size was set before its bytes came: a part can be only reserved
+	recordGoesOn   = 32  // the save went on after a COMMIT that recordAsked was for
+	recordKeep     = 64  // SpoolBase.Keep: the save emptied the server's file and writes it again
+	recordFront    = 128 // Moved and Front follow (front.go): an older version cannot read it, and sets the save aside
 
 	// A client sends a COMMIT without being asked when it holds many bytes that
 	// no COMMIT covers. macOS counts blocks: 256 of them (NFS_A_LOT_OF_NEEDCOMMITS
@@ -146,10 +148,18 @@ type spoolRecord struct {
 	Base  metadata.SpoolBase
 	Epoch uint64
 	Store uint64 // the database that had the row
+	// Moved are the ranges whose bytes are only in the hidden file with the number
+	// Front. They are in Durable too: they were written.
+	Moved []spoolExtent
+	Front uint64
 }
 
 func (r *spoolRecord) encode() []byte {
 	b := make([]byte, 0, 256)
+	r.Flags &^= recordFront
+	if len(r.Moved) != 0 {
+		r.Flags |= recordFront
+	}
 	b = append(b, recordMagic...)
 	b = binary.AppendUvarint(b, uint64(r.RowID))
 	b = binary.AppendUvarint(b, r.Seq)
@@ -160,11 +170,7 @@ func (r *spoolRecord) encode() []byte {
 	b = append(b, r.Boot[:]...)
 	b = binary.AppendUvarint(b, uint64(len(r.Path)))
 	b = append(b, r.Path...)
-	b = binary.AppendUvarint(b, uint64(len(r.Durable)))
-	for _, x := range r.Durable {
-		b = binary.AppendUvarint(b, uint64(x.start))
-		b = binary.AppendUvarint(b, uint64(x.end-x.start))
-	}
+	b = appendExtents(b, r.Durable)
 	b = binary.AppendUvarint(b, uint64(len(r.Fresh)))
 	for _, x := range r.Fresh {
 		b = binary.AppendUvarint(b, uint64(x.start))
@@ -180,7 +186,20 @@ func (r *spoolRecord) encode() []byte {
 	b = binary.AppendVarint(b, r.Base.Len)
 	b = binary.AppendUvarint(b, r.Epoch)
 	b = binary.AppendUvarint(b, r.Store)
+	if len(r.Moved) != 0 {
+		b = binary.AppendUvarint(b, r.Front)
+		b = appendExtents(b, r.Moved)
+	}
 	return binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, castagnoli))
+}
+
+func appendExtents(b []byte, exts []spoolExtent) []byte {
+	b = binary.AppendUvarint(b, uint64(len(exts)))
+	for _, x := range exts {
+		b = binary.AppendUvarint(b, uint64(x.start))
+		b = binary.AppendUvarint(b, uint64(x.end-x.start))
+	}
+	return b
 }
 
 var errBadRecord = errors.New("spool: the record of the local copy is damaged")
@@ -216,10 +235,14 @@ func decodeSpoolRecord(b []byte) (*spoolRecord, error) {
 	r.PrevSize, r.Inode = i(), u()
 	copy(r.Boot[:], take(16))
 	r.Path = string(take(u()))
-	for n := u(); n > 0 && !failed; n-- {
-		start, length := int64(u()), int64(u())
-		r.Durable = append(r.Durable, spoolExtent{start, start + length})
+	extents := func() (out []spoolExtent) {
+		for n := u(); n > 0 && !failed; n-- {
+			start, length := int64(u()), int64(u())
+			out = append(out, spoolExtent{start, start + length})
+		}
+		return out
 	}
+	r.Durable = extents()
 	for n := u(); n > 0 && !failed; n-- {
 		start, length := int64(u()), int64(u())
 		sum := take(4)
@@ -232,10 +255,16 @@ func decodeSpoolRecord(b []byte) (*spoolRecord, error) {
 	r.Base = metadata.SpoolBase{Kind: metadata.SpoolBaseKind(u()), Ino: u(), MtimeNs: i(), CtimeNs: i(), Len: i()}
 	r.Epoch, r.Store = u(), u()
 	r.Base.Keep = r.Flags&recordKeep != 0
+	if r.Flags&recordFront != 0 {
+		r.Front, r.Moved = u(), extents()
+		if r.Front == 0 || len(r.Moved) == 0 {
+			return nil, errBadRecord
+		}
+	}
 	if failed || in.Len() != 0 || r.Size < 0 || r.PrevSize < -1 {
 		return nil, errBadRecord
 	}
-	for _, x := range r.Durable {
+	for _, x := range append(slices.Clone(r.Durable), r.Moved...) {
 		if x.start < 0 || x.end <= x.start || x.end > r.Size {
 			return nil, errBadRecord
 		}
@@ -448,6 +477,9 @@ func (e *SpoolEntry) recordLocked(flags uint64) (*spoolRecord, error) {
 	}
 	r := &spoolRecord{RowID: e.id, Seq: e.rec.seq + 1, Flags: flags, Size: e.writtenEnd, PrevSize: e.rec.size,
 		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Base: e.base, Epoch: e.epoch, Store: e.store.databaseID(), Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
+	if e.front != nil {
+		r.Moved, r.Front = e.front.moved, e.front.ino
+	}
 	for i := range e.rec.fresh {
 		x := &e.rec.fresh[i]
 		if x.stale {
@@ -514,10 +546,8 @@ func (e *SpoolEntry) askedLocked(r *spoolRecord) bool {
 // flush. closing: the save's own close. The caller holds e.mu and has checked
 // that the entry is open.
 func (e *SpoolEntry) commitLocked(closing bool) error {
-	if e.rec.off || e.punchedEnd != 0 {
-		// A save whose first part is on the server already has no whole local
-		// copy that a record could describe.
-		if err := e.dropRecordLocked(errors.New("part of the save is on the server already")); err != nil {
+	if e.rec.off {
+		if err := e.dropRecordLocked(errors.New("the local disk takes no record")); err != nil {
 			return err
 		}
 		return testPlainSync(e.file)
@@ -587,7 +617,7 @@ func (e *SpoolEntry) signLostLocked() error {
 		e.lostSigned.Store(false)
 		return nil
 	}
-	if err := setFileAttr(e.file, spoolLostAttr, []byte("1")); err != nil {
+	if err := setFileAttr(e.file, spoolLostAttr, []byte(e.noRoomReasonLocked())); err != nil {
 		// Without a record the copy proves nothing, which says enough.
 		e.rec.off = true
 		if err := e.dropRecordLocked(err); err != nil {
@@ -602,9 +632,18 @@ func (e *SpoolEntry) signLostLocked() error {
 }
 
 // hasLostSign reports that the local copy misses bytes that found no room.
-func hasLostSign(f *os.File) bool {
-	_, err := getFileAttr(f, spoolLostAttr)
-	return err == nil
+func hasLostSign(f *os.File) bool { return lostReason(f) != "" }
+
+// lostReason is what the sign says to the user, "" without a sign.
+func lostReason(f *os.File) string {
+	sign, err := getFileAttr(f, spoolLostAttr)
+	if err != nil {
+		return ""
+	}
+	if len(sign) < 2 { // an older version
+		return savedNoRoom
+	}
+	return string(sign)
 }
 
 // endedAlone: the record says that the save had ended, and needs no other sign
@@ -718,7 +757,7 @@ func (e *SpoolEntry) flushedLocked(r *spoolRecord) error {
 // a save, and for a change of the size, which the client does not send again.
 // After a start in the same boot it is exact. After a power cut its sums decide.
 func (e *SpoolEntry) softRecordLocked() error {
-	if e.rec.off || e.file == nil || e.punchedEnd != 0 {
+	if e.rec.off || e.file == nil {
 		return nil
 	}
 	rec, err := e.recordLocked(0)

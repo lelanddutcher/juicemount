@@ -676,7 +676,7 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		}
 	}
 	destIdentity := fmt.Sprintf("%d:%d", dev, st.Ino)
-	if d.atRestVerify && len(row.SHA256) > 0 {
+	if d.atRestVerify && len(row.SHA256) > 0 && row.PunchedEnd == 0 {
 		h := sha256.New()
 		if _, err := io.Copy(h, io.NewSectionReader(f, 0, row.Size)); err != nil {
 			d.failTransient(row, fmt.Errorf("post-copy reread for SHA verify: %w", err))

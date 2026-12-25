@@ -1,0 +1,263 @@
+package nfs
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
+)
+
+// THE ROOM: how many bytes of saves may wait on this Mac for their upload.
+//
+// used counts them. A local copy whose first part is on the server already does not have
+// all its blocks (front.go), so it counts less than its length: localCopies knows how
+// much less.
+//
+// A WRITE that finds no room waits a short time (roomPatience) and is then told to come
+// later, which a Mac does by itself. So no call hangs, and the program goes on as soon as
+// an upload has made room. Only when not one byte went up to the server for
+// capacityWaitDeadline does the program get "no space left on device".
+
+var (
+	capacityWaitPoll = 25 * time.Millisecond
+
+	// capacityWaitDeadline is that limit, on a link that is dead and on one that stands
+	// still. macOS has 128 places for WRITEs in one mount, and a file whose WRITEs wait
+	// takes them all: until the limit, the saves of other programs wait too. So it is
+	// short. JM_SPOOL_WEDGE_BACKSTOP_SEC changes it for a test; 0: no limit.
+	//
+	// The time in which the Mac sleeps does not count: Go measures time between two
+	// moments with mach_absolute_time on macOS and CLOCK_MONOTONIC on Linux, and both
+	// stand still in a sleep. Never compare UnixNano here.
+	capacityWaitDeadline = envBackstop("JM_SPOOL_WEDGE_BACKSTOP_SEC", 3*time.Minute)
+
+	// roomPatience is how long one call waits. macOS reports a server that is silent for
+	// about 12 s, and the answer needs a moment too.
+	roomPatience = 8 * time.Second
+)
+
+const (
+	// largeSaveBytes: what is larger never takes the last part of the room.
+	largeSaveBytes = smallSpoolFinalizeBytes
+	// smallRoomPart, smallRoomMax: the part that is only for smaller saves.
+	smallRoomPart = 8
+	smallRoomMax  = int64(1) << 30
+	// roomAskGap: longer than the longest wait of macOS before it asks again (30 s). Who
+	// asks after that is another WRITE, and its time begins anew.
+	roomAskGap = time.Minute
+)
+
+// errRoomLater: no room at this moment. The client asks again.
+var errRoomLater = pin.ErrSpoolNoRoom
+
+// roomClock remembers since when the room is full and nothing goes up.
+type roomClock struct {
+	progress atomic.Pointer[time.Time] // the last byte that went up, or the last release
+	mu       sync.Mutex
+	since    time.Time // the first call without room after that
+	asked    time.Time // the last one
+	offline  bool
+}
+
+// roomMoves says that an upload brought bytes to the server, or that room got free.
+func (s *SpoolStore) roomMoves() {
+	now := time.Now()
+	s.clock.progress.Store(&now)
+}
+
+// stoodStill is the time in which calls found no room and nothing went up.
+func (s *SpoolStore) stoodStill() time.Duration {
+	c := &s.clock
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now, offline := time.Now(), pin.IsOffline()
+	last := c.progress.Load()
+	if c.asked.IsZero() || now.Sub(c.asked) > roomAskGap || last != nil && !last.Before(c.since) || c.offline && !offline {
+		c.since = now
+	}
+	c.asked, c.offline = now, offline
+	return now.Sub(c.since)
+}
+
+// waitForRoom blocks until try has succeeded, but not longer than roomPatience after began.
+// ErrSpoolFull: nothing went up for the whole limit. The caller holds no shard and no
+// e.mu. touch, which can be nil, runs at each look: a save whose WRITE waits is not idle.
+func (s *SpoolStore) waitForRoom(began time.Time, try func() bool, touch func()) error {
+	if try() {
+		return nil
+	}
+	s.stallWaiters.Add(1)
+	defer s.stallWaiters.Add(-1)
+	s.wakeFronts()
+	for ; ; time.Sleep(capacityWaitPoll) {
+		if s.closed.Load() {
+			return fmt.Errorf("spool: store is closed") // the app quits: no room is not the reason
+		}
+		if touch != nil {
+			touch()
+		}
+		if try() {
+			return nil
+		}
+		if still := s.stoodStill(); capacityWaitDeadline > 0 && still >= capacityWaitDeadline {
+			jmlog.Warn("spool: a write gets \"no space left\": the room for waiting uploads is full, and nothing went up to the server",
+				"for", still.Round(time.Second).String(), "offline", pin.IsOffline(), "used", s.used.Load())
+			return ErrSpoolFull
+		}
+		if time.Since(began) >= roomPatience {
+			return errRoomLater
+		}
+	}
+}
+
+// waitForHeadroom is waitForRoom for a new save.
+func (s *SpoolStore) waitForHeadroom() error {
+	return s.waitForRoom(time.Now(), func() bool {
+		ec := s.effectiveCapacity()
+		return ec <= 0 || s.used.Load() < ec
+	}, nil)
+}
+
+// StallWaiters returns the number of calls that wait for room, also those that were just
+// told to come later.
+func (s *SpoolStore) StallWaiters() int64 {
+	n := s.stallWaiters.Load()
+	if n == 0 {
+		s.clock.mu.Lock()
+		defer s.clock.mu.Unlock()
+		if last := s.clock.progress.Load(); !s.clock.asked.IsZero() && time.Since(s.clock.asked) < refusedWriteGap &&
+			(last == nil || last.Before(s.clock.asked)) {
+			return 1
+		}
+	}
+	return n
+}
+
+// roomFor reports whether delta bytes of the room are free. leave: the save leaves the last
+// part to small ones (leavesRoom).
+func (s *SpoolStore) roomFor(delta int64, leave bool) bool {
+	ec := s.effectiveCapacity()
+	if ec > 0 && leave {
+		ec -= roomForSmall(ec)
+	}
+	return ec <= 0 || s.used.Load()+delta <= ec
+}
+
+// leavesRoom reports that the save, size bytes long, never takes the last part of the room:
+// its bytes go up while it is written. One that must stay whole here can have all of it.
+// The caller holds e.mu.
+func (e *SpoolEntry) leavesRoom(size int64) bool {
+	return size > largeSaveBytes && e.staysHere == ""
+}
+
+// roomForSmall is the last part of a room of ec bytes, which a large save cannot have.
+func roomForSmall(ec int64) int64 { return min(ec/smallRoomPart, smallRoomMax) }
+
+// ---- local copies without all their blocks ---------------------------------
+
+// localCopies has the local copies that do not have a block for each of their bytes.
+type localCopies struct {
+	mu     sync.Mutex
+	byFile map[string]*localCopy
+}
+
+type localCopy struct {
+	freed   int64 // bytes of its length that have no block here
+	counted bool  // used has the rest
+}
+
+// openLocal says that freed bytes of the local copy file have no block. A copy that is new
+// here is not counted yet.
+func (s *SpoolStore) openLocal(file string, freed int64) {
+	s.copies.mu.Lock()
+	defer s.copies.mu.Unlock()
+	c := s.copies.byFile[file]
+	if c == nil {
+		s.addLocalLocked(file, &localCopy{freed: freed})
+		return
+	}
+	if c.counted {
+		s.used.Add(c.freed - freed)
+	}
+	c.freed = freed
+}
+
+func (s *SpoolStore) addLocalLocked(file string, c *localCopy) {
+	if s.copies.byFile == nil {
+		s.copies.byFile = make(map[string]*localCopy)
+	}
+	s.copies.byFile[file] = c
+}
+
+// changeLocal: n more bytes of the copy have no block, or fewer if n is negative. Bytes
+// that lose their block give their room back. For those that get one the caller has it.
+func (s *SpoolStore) changeLocal(file string, n int64) {
+	s.copies.mu.Lock()
+	c := s.copies.byFile[file]
+	release := c != nil && c.counted && n > 0
+	if c != nil {
+		c.freed += n
+	}
+	s.copies.mu.Unlock()
+	if release {
+		s.releaseCapacity(n)
+	}
+}
+
+// localBytes is what a copy of size bytes takes of the disk.
+func (s *SpoolStore) localBytes(file string, size int64) int64 {
+	s.copies.mu.Lock()
+	defer s.copies.mu.Unlock()
+	if c := s.copies.byFile[file]; c != nil {
+		return max(0, size-c.freed)
+	}
+	return size
+}
+
+// releaseLocal gives back the room of a copy of size bytes that waits no longer.
+func (s *SpoolStore) releaseLocal(file string, size int64) {
+	s.copies.mu.Lock()
+	if c := s.copies.byFile[file]; c != nil {
+		if !c.counted {
+			size = 0
+		}
+		size, c.counted = max(0, size-c.freed), false
+	}
+	s.copies.mu.Unlock()
+	s.releaseCapacity(size)
+}
+
+// countLocal takes room for a copy of size bytes, whether there is some or not.
+func (s *SpoolStore) countLocal(file string, size int64) {
+	s.copies.mu.Lock()
+	if c := s.copies.byFile[file]; c != nil {
+		if c.counted {
+			size = 0
+		}
+		size, c.counted = max(0, size-c.freed), true
+	}
+	s.copies.mu.Unlock()
+	s.used.Add(size)
+}
+
+// forgetLocal: the copy is gone.
+func (s *SpoolStore) forgetLocal(file string) {
+	s.copies.mu.Lock()
+	delete(s.copies.byFile, file)
+	s.copies.mu.Unlock()
+}
+
+// stretchLocal: n more bytes of the copy have no block, and never had any.
+func (s *SpoolStore) stretchLocal(file string, n int64) {
+	s.copies.mu.Lock()
+	defer s.copies.mu.Unlock()
+	c := s.copies.byFile[file]
+	if c == nil {
+		c = &localCopy{counted: true}
+		s.addLocalLocked(file, c)
+	}
+	c.freed += n
+}

@@ -516,21 +516,6 @@ func TestSaveInPlaceWithoutRoom(t *testing.T) {
 	}
 }
 
-// Without room for a file of the old one's size the server's file is changed, as
-// before.
-func TestSaveInPlaceOfAFileLargerThanTheRoom(t *testing.T) {
-	a := startOfflineApp(t)
-	a.onServer("/x", patternedPayload(3<<20, 2))
-	a.spool.used.Store(a.spool.capacity - roomToSpare - 2<<20)
-	_, fh := a.c.lookup("/x")
-	if !a.c.cut(fh) {
-		t.Fatal(a.c.log)
-	}
-	if _, saved := a.spool.LookupActive("x"); saved || len(a.volume("x")) != 0 {
-		t.Errorf("in the local copy: %v, on the server %d bytes", saved, len(a.volume("x")))
-	}
-}
-
 // An attribute that cannot be given to the new file: the bytes go into the old file,
 // which keeps it.
 func TestSaveInPlaceWithAnAttributeThatCannotBeCopied(t *testing.T) {
@@ -809,8 +794,8 @@ func TestSaveInPlaceThatWasNotFinished(t *testing.T) {
 		if !ok {
 			t.Fatal("no local copy")
 		}
-		if why := streamIneligible(save); !strings.Contains(why, "it replaces a file") {
-			t.Errorf("an upload can start before the save is complete: %q", why)
+		if save.IsClosed() || save.frontNow() != nil {
+			t.Error("an upload started before the save was complete")
 		}
 		if got, _ := a.serverFile("x"); !bytes.Equal(got, old) {
 			t.Errorf("the server has %d bytes", len(got))

@@ -604,29 +604,6 @@ func TestHowLongASaveHasToBeQuiet(t *testing.T) {
 	}
 }
 
-// A large save that waits for its upload goes on at once too. It was refused from 1 GiB
-// on, and its WRITE waited for the whole upload.
-func TestALargeWaitingSaveGoesOn(t *testing.T) {
-	was := spoolStreamMinSize
-	defer func() { spoolStreamMinSize = was }()
-	spoolStreamMinSize = 1 << 10
-	s := newTestSpoolStore(t, 0)
-	e, err := s.OpenWrite("/copy.mov")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.WriteAt(make([]byte, 4<<10), 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	if now, err := s.OpenWrite("/copy.mov"); err != nil || now != e || e.IsClosed() || time.Since(start) > time.Second {
-		t.Fatalf("open: %v after %v", err, time.Since(start))
-	}
-}
-
 // The app is killed, or the power goes, after a WRITE took the save back. Nothing of the
 // save is lost, and no part of it is uploaded as if it were the whole file.
 func TestACrashAfterASaveWasTakenBack(t *testing.T) {

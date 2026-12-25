@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -107,8 +108,10 @@ func (s *SpoolStore) PreparePrivateBirth(path string, seed []byte) (c *PrivateBi
 		return nil, err
 	}
 	size := int64(len(seed))
-	if size > 0 && !s.reserveCapacityOrWait(size, nil) {
-		return nil, ErrSpoolFull
+	if size > 0 {
+		if err := s.waitForRoom(time.Now(), func() bool { return s.tryReserveCapacity(size) }, nil); err != nil {
+			return nil, err
+		}
 	}
 	reserved := size > 0
 	defer func() {

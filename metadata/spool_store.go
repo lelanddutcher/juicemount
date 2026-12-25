@@ -49,16 +49,10 @@ type SpoolRow struct {
 	// download signature — the file drains FULL-SIZE with a zero tail).
 	// Surfacing only: nothing gates a drain on this field.
 	SuspectZeroTail string
-	// PunchedEnd is the end of the prefix the streaming drain has copied to the
-	// backend AND punched out of the spool file. Zero on every row a
-	// non-streaming build ever wrote, which is the correct default: nothing
-	// punched.
-	//
-	// A NON-ZERO VALUE MEANS THE SPOOL FILE IS NOT SELF-SUFFICIENT. Its first
-	// PunchedEnd bytes read as zeros, and because F_PUNCHHOLE leaves the logical
-	// size untouched, nothing about the file on disk reveals that. Recovery MUST
-	// consult this before treating a size match as proof the copy survived — see
-	// SetPunchedEnd and nfs/spool.go's failed→ready branch.
+	// PunchedEnd is not 0 when a part of the save can be only in a hidden file on the
+	// server (spool_fronts.go). The freed parts of the local copy read as zeros, and its
+	// length does not show it. So recovery must never take a length that fits as a proof
+	// that the local copy is whole.
 	PunchedEnd int64
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
@@ -272,10 +266,8 @@ func (s *SpoolStore) MarkReady(id int64, size int64, sha []byte) error {
 // writing. It is the inverse of MarkReady for a continuation WRITE that arrives
 // after the idle sweeper finalized a file but before the drainer claimed it.
 //
-// The punched_end predicate is part of the CAS, not a caller-side check. A row
-// with a streamed/punched prefix is no longer self-contained in its spool file;
-// reopening that file as an ordinary writer could replace already-drained bytes
-// with holes. Such rows keep the normal ready->draining path and return false.
+// selfContained is part of the CAS, not a caller-side check: a local copy with freed
+// blocks and no hidden file that has their bytes is not a save any more.
 // A concurrent drainer wins by changing ready->draining first, in which case
 // this CAS also returns false and the caller waits/defers to the backend path.
 //
@@ -300,7 +292,7 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	res, err := tx.Exec(
 		`UPDATE spool_entries SET drain_state=?, updated_at=?,
 		 base_mtime_ns=CASE WHEN base_ctime_ns=? AND base_mtime_ns=? THEN 0 ELSE base_mtime_ns END
-		 WHERE id=? AND drain_state=? AND punched_end=0
+		 WHERE id=? AND drain_state=? AND `+selfContained+`
 		 AND retired_by=0 AND NOT EXISTS (SELECT 1 FROM spool_bindings WHERE spool_id=?)`,
 		DrainWriting, now, spoolBaseCtimeClaim, spoolBaseClaimStaged, id, DrainReady, id,
 	)
@@ -319,8 +311,7 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	return true, nil
 }
 
-// MarkDraining transitions a self-contained ready row to draining. A punched
-// source needs its operation-owned stage and ClaimPunchedSpool instead. A row
+// MarkDraining transitions a self-contained ready row to draining. A row
 // held as copied from another Mac (clone_hold) is never claimed.
 func (s *SpoolStore) MarkDraining(id int64) (bool, error) {
 	return s.markDraining(id, false)
@@ -352,7 +343,7 @@ func (s *SpoolStore) markDraining(id int64, noProjectLease bool) (bool, error) {
 	}
 	res, err := s.db.Exec(
 		`UPDATE spool_entries SET `+setClause+`
-		 WHERE id=? AND drain_state=? AND punched_end=0 AND clone_hold='' AND qualification_hold=''`+waitGuard+`
+		 WHERE id=? AND drain_state=? AND `+selfContained+` AND clone_hold='' AND qualification_hold=''`+waitGuard+`
 		 AND retired_by=0 AND retry_after_ns<=?
 		 AND NOT EXISTS (SELECT 1 FROM spool_entries newer WHERE newer.nfs_path=spool_entries.nfs_path AND newer.id>spool_entries.id AND newer.retired_by=0)`,
 		DrainDraining, now, id, DrainReady, time.Now().UnixNano(),
@@ -371,81 +362,6 @@ func (s *SpoolStore) markDraining(id int64, noProjectLease bool) (bool, error) {
 // cancels in-flight spool entries (QA-37, DeleteActiveByPath), and the drainer
 // uses a false return to know it must UNDO its FUSE write rather than
 // resurrect a file the user already deleted.
-// SetPunchedEnd durably records how much of a spool file has been drained to the
-// backend and punched away.
-//
-// THIS MUST COMMIT BEFORE THE CORRESPONDING PUNCH. F_PUNCHHOLE leaves the file's
-// logical size unchanged, so a half-punched spool file is indistinguishable on
-// disk from a complete one — and boot recovery decides intactness by comparing
-// sizes. Punch first and crash, and the next boot re-drains the holey file,
-// uploading its zero prefix over real bytes already durable at the backend:
-// silent, total loss of that prefix.
-//
-// The two failure directions are deliberately asymmetric. Persisted-but-not-
-// punched costs a redundant re-copy on the next boot and is completely safe;
-// punched-but-not-persisted is unrecoverable. So this is ordered first, and its
-// failure aborts the advance.
-//
-// MONOTONIC via MAX: punching cannot be undone, so a lower value must never
-// overwrite a higher one. A retry that recomputes a smaller boundary (or an
-// out-of-order write under concurrency) would otherwise re-expose a range that
-// is already a hole. Same reasoning as UpdateSize's MAX, and unlike that case
-// there is no legitimate shrink at all.
-func (s *SpoolStore) SetPunchedEnd(id int64, end int64) error {
-	if end < 0 {
-		return fmt.Errorf("spool set punched_end %d: negative end %d", id, end)
-	}
-	now := time.Now().Unix()
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return err
-	}
-	if err := rejectCompletionHold(s.db, id); err != nil {
-		return err
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("spool set punched_end %d=%d begin: %w", id, end, err)
-	}
-	defer tx.Rollback()
-	res, err := tx.Exec(
-		`UPDATE spool_entries SET punched_end=MAX(punched_end, ?), updated_at=? WHERE id=?`,
-		end, now, id,
-	)
-	if err != nil {
-		return fmt.Errorf("spool set punched_end %d=%d: %w", id, end, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("spool set punched_end %d=%d rows affected: %w", id, end, err)
-	}
-	if n != 1 {
-		return fmt.Errorf("spool set punched_end %d=%d: updated %d rows, want 1", id, end, n)
-	}
-	var persisted int64
-	if err := tx.QueryRow(`SELECT punched_end FROM spool_entries WHERE id=?`, id).Scan(&persisted); err != nil {
-		return fmt.Errorf("spool set punched_end %d=%d verify: %w", id, end, err)
-	}
-	if persisted < end {
-		return fmt.Errorf("spool set punched_end %d=%d: persisted boundary %d is too low", id, end, persisted)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("spool set punched_end %d=%d commit: %w", id, end, err)
-	}
-	return nil
-}
-
-// PunchedEnd reads the persisted punched boundary for one row.
-func (s *SpoolStore) PunchedEnd(id int64) (int64, error) {
-	var end int64
-	err := s.db.QueryRow(`SELECT punched_end FROM spool_entries WHERE id=?`, id).Scan(&end)
-	if err != nil {
-		return 0, fmt.Errorf("spool get punched_end %d: %w", id, err)
-	}
-	return end, nil
-}
-
 func (s *SpoolStore) MarkDone(id int64) (bool, error) {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
@@ -470,7 +386,7 @@ func (s *SpoolStore) MarkDone(id int64) (bool, error) {
 	return n > 0, nil
 }
 
-// batchMarkDoneTx conditionally completes the current unpunched draining row.
+// batchMarkDoneTx conditionally completes the current draining row (atItsName).
 // The caller holds s.writeMu and opened tx after acquiring that lock, so cancel
 // and requeue cannot interleave with qualification or metadata publication.
 // Results are provisional until the caller commits the cross-table transaction.
@@ -479,7 +395,7 @@ func (s *SpoolStore) batchMarkDoneTx(tx *sql.Tx, items []DrainCommitItem) ([]Dra
 	for i, it := range items {
 		res, err := tx.Exec(
 			`UPDATE spool_entries SET drain_state=?, updated_at=?
-			 WHERE id=? AND nfs_path=? AND spool_file=? AND size=? AND drain_state=? AND punched_end=0 AND retired_by=0`,
+			 WHERE id=? AND nfs_path=? AND spool_file=? AND size=? AND drain_state=? AND `+atItsName+` AND retired_by=0`,
 			DrainDone, it.Mtime.Unix(), it.SpoolID, it.NFSPath, it.SpoolFile, it.Size, DrainDraining,
 		)
 		if err != nil {
@@ -1129,7 +1045,7 @@ func (s *SpoolStore) RequeueUnadmittedDrain(item DrainCommitItem) (bool, error) 
 	defer s.writeMu.Unlock()
 	// Its bytes are on the server, also when an earlier send made the claim.
 	res, err := s.db.Exec(`UPDATE spool_entries SET drain_state='ready',updated_at=?,claim_sha256=sha256,claim_size=size,claim_earlier=NULL
- WHERE id=? AND nfs_path=? AND spool_file=? AND size=? AND drain_state='draining' AND punched_end=0
+ WHERE id=? AND nfs_path=? AND spool_file=? AND size=? AND drain_state='draining' AND `+selfContained+`
  AND NOT EXISTS (SELECT 1 FROM spool_completion_holds h WHERE h.spool_id=spool_entries.id)
  AND NOT EXISTS (SELECT 1 FROM spool_bindings b WHERE b.spool_id=spool_entries.id)`,
 		time.Now().Unix(), item.SpoolID, item.NFSPath, item.SpoolFile, item.Size)
@@ -1358,7 +1274,7 @@ func (s *SpoolStore) listReadyLarger(limit int, includeWaiting bool, minSize int
 		base = append(base, minSize)
 	}
 	const sel = `SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
-			 FROM spool_entries WHERE drain_state=? AND punched_end=0 AND clone_hold='' AND qualification_hold='' AND retired_by=0 AND replacement_witness IS NULL AND retry_after_ns<=?
+			 FROM spool_entries WHERE drain_state=? AND ` + selfContained + ` AND clone_hold='' AND qualification_hold='' AND retired_by=0 AND replacement_witness IS NULL AND retry_after_ns<=?
 			 AND NOT EXISTS (SELECT 1 FROM spool_entries newer WHERE newer.nfs_path=spool_entries.nfs_path AND newer.id>spool_entries.id AND newer.retired_by=0)`
 	full := func(extra, tail string, args []any) ([]*SpoolRow, error) {
 		rows, err := s.db.Query(sel+waitClause+sizeClause+extra+` ORDER BY created_at ASC, id ASC`+tail, args...)
@@ -1398,7 +1314,7 @@ func (s *SpoolStore) listReadyLarger(limit int, includeWaiting bool, minSize int
 		first = false
 		args = append(args, readyScanRows)
 		rows, err := s.db.Query(`SELECT id, nfs_path, created_at FROM spool_entries
-			WHERE drain_state=? AND waiting_folder=0 AND punched_end=0 AND clone_hold='' AND qualification_hold='' AND retired_by=0 AND replacement_witness IS NULL AND retry_after_ns<=?`+
+			WHERE drain_state=? AND waiting_folder=0 AND `+selfContained+` AND clone_hold='' AND qualification_hold='' AND retired_by=0 AND replacement_witness IS NULL AND retry_after_ns<=?`+
 			waitClause+sizeClause+cursor+` ORDER BY created_at ASC, id ASC LIMIT ?`, args...)
 		if err != nil {
 			return nil, fmt.Errorf("spool list ready (scan): %w", err)
@@ -2269,7 +2185,7 @@ func (s *SpoolStore) HoldRowsCopiedFromOtherMac() (int64, error) {
 	defer s.writeMu.Unlock()
 	// The other Mac looks after the files that its uploads left on the server, and
 	// after the names that it changed without a link.
-	for _, table := range []string{"spool_sent_files", "waiting_moves"} {
+	for _, table := range []string{"spool_sent_files", "waiting_moves", "spool_fronts"} {
 		if _, err := s.db.Exec(`DELETE FROM ` + table); err != nil {
 			return 0, fmt.Errorf("spool clone hold: %w", err)
 		}

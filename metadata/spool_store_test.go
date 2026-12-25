@@ -136,48 +136,15 @@ func TestSpoolStoreReopenReadyCAS(t *testing.T) {
 		t.Fatalf("second reopen was not a CAS miss: ok=%v err=%v", ok, err)
 	}
 
-	// A punched/streamed row is not self-contained and must never reopen.
+	// A local copy with freed blocks, whose bytes are nowhere else, must never reopen.
 	if err := s.MarkReady(id, 123, []byte("old-sha")); err != nil {
 		t.Fatalf("mark ready after reopen: %v", err)
 	}
-	if err := s.SetPunchedEnd(id, 64); err != nil {
+	if _, err := db.Exec(`UPDATE spool_entries SET punched_end=64 WHERE id=?`, id); err != nil {
 		t.Fatalf("set punched end: %v", err)
 	}
 	if ok, err := s.ReopenReady(id); err != nil || ok {
 		t.Fatalf("punched row reopened: ok=%v err=%v, want false nil", ok, err)
-	}
-}
-
-func TestSetPunchedEndRequiresPersistedBoundary(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		fault string
-	}{
-		{name: "deleted", fault: `DELETE FROM spool_entries WHERE id=1`},
-		{name: "ignored", fault: `CREATE TRIGGER ignore_punched_end BEFORE UPDATE ON spool_entries BEGIN SELECT RAISE(IGNORE); END`},
-		{name: "rewritten", fault: `CREATE TRIGGER reset_punched_end AFTER UPDATE ON spool_entries BEGIN UPDATE spool_entries SET punched_end=0 WHERE id=NEW.id; END`},
-		{name: "failed", fault: `CREATE TRIGGER fail_punched_end BEFORE UPDATE ON spool_entries BEGIN SELECT RAISE(FAIL, 'fault'); END`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			db := openTestDB(t)
-			s := NewSpoolStore(db)
-			id, err := s.Insert("/clip.mov", "/spool/clip")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.Exec(tc.fault); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.SetPunchedEnd(id, 4096); err == nil {
-				t.Fatal("SetPunchedEnd succeeded without a persisted boundary")
-			}
-			if tc.name != "deleted" {
-				got, err := s.PunchedEnd(id)
-				if err != nil || got != 0 {
-					t.Fatalf("punched_end after failed update = %d, err=%v; want 0", got, err)
-				}
-			}
-		})
 	}
 }
 

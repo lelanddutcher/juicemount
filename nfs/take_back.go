@@ -101,8 +101,8 @@ type endRun struct{ off atomic.Bool }
 // not now. The caller owns the name and holds the name's shard and e.mu. The save has no
 // binding (metadata.SpoolContinuationSnapshot.Legacy).
 func (s *SpoolStore) goesOnLocked(e *SpoolEntry) (bool, error) {
-	if e.shutdownSealed || e.punchedEnd != 0 || e.streamDest != "" {
-		return false, nil // the local copy does not have every byte, or must not change
+	if e.shutdownSealed || e.front != nil && e.front.placed {
+		return false, nil // the local copy must not change, or its other part has the name already
 	}
 	f, err := os.OpenFile(e.spoolFile, os.O_RDWR, 0)
 	if err != nil {
