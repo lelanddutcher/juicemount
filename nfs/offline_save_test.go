@@ -662,16 +662,24 @@ func offlineSaves(t *testing.T, start func(t *testing.T) *offlineApp) {
 	}
 }
 
-// held are the names of failed operations.
+// held are the names of failed operations. An upload gives its name back a moment
+// after its row says "done", so operations that still run have five seconds to end.
 func (a *offlineApp) held() (names []string) {
 	c := &a.srv.Handler().namespace
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, held := range c.active {
-		names = append(names, held...)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		names = nil
+		running := false
+		c.mu.Lock()
+		for op, held := range c.active {
+			names = append(names, held...)
+			running = running || !op.failed
+		}
+		c.mu.Unlock()
+		if !running || time.Now().After(end) {
+			slices.Sort(names)
+			return names
+		}
 	}
-	slices.Sort(names)
-	return names
 }
 
 // A teammate changes the file while this Mac is offline. The save never goes over
