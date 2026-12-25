@@ -3583,7 +3583,14 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 		need := e.needsLocked(off, end)
 		size := max(end, e.writtenEnd)
 		inLine := e.leavesRoom(size)
-		if need <= 0 || (!inLine || e.store.roomFor(need+e.store.line.ahead(&turn), true)) && e.store.tryReserveKeeping(need, inLine) {
+		ok, drop := true, false
+		if inLine {
+			ok, drop = e.store.goesOn(need, &turn)
+		}
+		if need <= 0 || ok && e.store.tryReserveKeeping(need, inLine) {
+			if need > 0 && drop {
+				e.store.line.dropped()
+			}
 			return max(need, 0), nil
 		}
 		if gap := off - e.writtenEnd; gap > largeSaveBytes && e.replacement == nil {
@@ -3612,7 +3619,8 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 			if !leave {
 				return e.store.roomFor(need, false)
 			}
-			return e.store.roomFor(need+e.store.line.ahead(&turn), true)
+			ok, _ := e.store.goesOn(need, &turn)
+			return ok
 		}); err != nil {
 			return 0, err
 		}

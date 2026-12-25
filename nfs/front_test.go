@@ -1079,6 +1079,7 @@ func TestSlowLinkIsNoDeadLink(t *testing.T) {
 			a := smallRoomApp(t, false)
 			was := capacityWaitDeadline
 			roomPatience, capacityWaitDeadline = 8*time.Second, 6*time.Second
+			a.spool.used.Add(testRoom) // else the limit is the longer one
 			defer func() { capacityWaitDeadline = was; pin.SetBlockCacheMetricsSource(nil) }()
 			var looks atomic.Int64
 			pin.SetBlockCacheMetricsSource(func() ([]byte, bool) {
@@ -1126,4 +1127,32 @@ func TestLargeSaveGoesOnWithRoom(t *testing.T) {
 		}
 		a.allSent(map[string][]byte{"x.mov": body})
 	})
+}
+
+// While all the WRITEs of a large save wait, macOS has no place for those of other files.
+// So the last part of the room goes to them drop by drop, and the limit is longer.
+func TestLastPartOfTheRoomGoesDropByDrop(t *testing.T) {
+	a := smallRoomApp(t, false)
+	const each = 256 << 10
+	a.spool.capacity = 32 << 20 // the last part has 8 of these WRITEs
+	fh := a.created("x.mov")
+	a.offline()
+	body := patternedPayload(32<<20, 1)
+	off, fast, began := 0, 0, time.Now()
+	var drops []time.Duration
+	for ; off < len(body); off += each {
+		one := time.Now()
+		if st := a.c.writeOnceAt(fh, uint64(off), body[off:off+each]); st != stOK {
+			break
+		}
+		if d := time.Since(one); d > dropEvery/2 {
+			drops = append(drops, d)
+		} else {
+			fast++
+		}
+	}
+	t.Logf("%d WRITEs at once, then %v, %v in all", fast, drops, time.Since(began))
+	if off != 28<<20 || len(drops) < 6 || len(drops) > 8 {
+		t.Errorf("%d MiB of the room were taken, %d WRITEs drop by drop", off>>20, len(drops))
+	}
 }

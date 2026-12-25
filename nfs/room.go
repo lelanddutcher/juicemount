@@ -21,14 +21,18 @@ import (
 // later, which a Mac does by itself. So no call hangs, and the program goes on as soon as
 // an upload has made room. Only when not one byte went up to the server for
 // capacityWaitDeadline does the program get "no space left on device".
+//
+// macOS has 128 places for WRITEs in one mount, and a file whose WRITEs wait takes them
+// all. No other program could save then. So large saves get the last part of their room
+// drop by drop (goesOn): each answer frees a place.
 
 var (
 	capacityWaitPoll = 25 * time.Millisecond
 
 	// capacityWaitDeadline is that limit, on a link that is dead and on one that stands
-	// still. macOS has 128 places for WRITEs in one mount, and a file whose WRITEs wait
-	// takes them all: until the limit, the saves of other programs wait too. So it is
-	// short. JM_SPOOL_WEDGE_BACKSTOP_SEC changes it for a test; 0: no limit.
+	// still. It is short, because other programs wait too when all of the room is taken.
+	// While there is a last part, they do not, and the limit is dropPatience times as long.
+	// JM_SPOOL_WEDGE_BACKSTOP_SEC changes it for a test; 0: no limit.
 	//
 	// The time in which the Mac sleeps does not count: Go measures time between two
 	// moments with mach_absolute_time on macOS and CLOCK_MONOTONIC on Linux, and both
@@ -46,6 +50,14 @@ const (
 	// smallRoomPart, smallRoomMax: the part that is only for smaller saves.
 	smallRoomPart = 8
 	smallRoomMax  = int64(1) << 30
+	// dropRoomPart, dropRoomMax: the part that large saves get drop by drop, one WRITE in
+	// dropEvery. Measured on macOS 26 beside a file that waits: with 4 WRITEs in a second a
+	// new small file takes at most 4 s, with 1 it takes up to 34 s, and with none it never
+	// ends. 3 GiB last for 12 minutes when a WRITE has 1 MiB.
+	dropRoomPart = 16
+	dropRoomMax  = int64(3) << 30
+	dropEvery    = 250 * time.Millisecond
+	dropPatience = 4
 	// roomAskGap: longer than the longest wait of macOS before it asks again (30 s). Who
 	// asks after that is another WRITE, and its time begins anew.
 	roomAskGap = time.Minute
@@ -125,7 +137,11 @@ func (s *SpoolStore) waitForRoom(began time.Time, try func() bool, touch func())
 			s.roomMoves()
 			continue
 		}
-		if capacityWaitDeadline > 0 && still >= capacityWaitDeadline {
+		limit := capacityWaitDeadline
+		if s.roomFor(1<<20, true) {
+			limit *= dropPatience
+		}
+		if limit > 0 && still >= limit {
 			jmlog.Warn("spool: a write gets \"no space left\": the room for waiting uploads is full, and nothing went up to the server",
 				"for", still.Round(time.Second).String(), "offline", pin.IsOffline(), "used", s.used.Load())
 			return ErrSpoolFull
@@ -185,6 +201,7 @@ func roomForSmall(ec int64) int64 { return min(ec/smallRoomPart, smallRoomMax) }
 type roomLine struct {
 	mu      sync.Mutex
 	waiting []*roomPlace
+	drop    time.Time // when the last WRITE got room of the last part
 }
 
 type roomPlace struct{ need int64 }
@@ -216,6 +233,29 @@ func (l *roomLine) ahead(p *roomPlace) (n int64) {
 		n += w.need
 	}
 	return n
+}
+
+// goesOn reports whether a WRITE of a large save can take need bytes now. drop: they are of
+// the last part.
+func (s *SpoolStore) goesOn(need int64, p *roomPlace) (ok, drop bool) {
+	ahead := s.line.ahead(p)
+	last := int64(0)
+	if ec := s.effectiveCapacity(); ec > 0 {
+		last = min(ec/dropRoomPart, dropRoomMax)
+	}
+	if s.roomFor(ahead+need+last, true) {
+		return true, false
+	}
+	s.line.mu.Lock()
+	due := time.Since(s.line.drop) >= dropEvery
+	s.line.mu.Unlock()
+	return ahead == 0 && due && s.roomFor(need, true), true
+}
+
+func (l *roomLine) dropped() {
+	l.mu.Lock()
+	l.drop = time.Now()
+	l.mu.Unlock()
 }
 
 // ---- local copies without all their blocks ---------------------------------

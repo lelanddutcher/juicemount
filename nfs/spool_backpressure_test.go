@@ -329,6 +329,9 @@ func TestWriteIsToldToComeLater(t *testing.T) {
 func TestSmallSaveHasRoomBesideALargeOne(t *testing.T) {
 	const room = 64 << 20
 	s := newFixedCapSpool(t, room)
+	was := capacityWaitDeadline
+	capacityWaitDeadline = time.Second // the last part comes drop by drop
+	t.Cleanup(func() { capacityWaitDeadline = was })
 	large, _ := s.OpenWrite("/large")
 	buf := make([]byte, 1<<20)
 	off := int64(0)

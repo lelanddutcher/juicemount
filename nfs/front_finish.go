@@ -409,9 +409,9 @@ func (e *SpoolEntry) noRoomReasonLocked() string {
 	if moved > 0 {
 		safe = fmt.Sprintf("%s of it are safe: %s on the server, in a hidden file, and %s on this Mac", sizeText(e.writtenEnd), sizeText(moved), sizeText(e.writtenEnd-moved))
 	}
-	return fmt.Sprintf("The program heard \"no space left\", but the reason is the server: for %s nothing could be sent to it, and this Mac's room for waiting files was full. "+
+	return fmt.Sprintf("The program heard \"no space left\", but the reason is the server: for some minutes nothing could be sent to it, and this Mac's room for waiting files was full. "+
 		"The rest of this file never came. %s. No other Mac sees a half file. When the server is back, save or copy the file again. Then you can delete this one.",
-		capacityWaitDeadline.Round(time.Second), safe)
+		safe)
 }
 
 // sizeText is a size for people.

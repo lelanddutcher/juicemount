@@ -15,9 +15,12 @@
   as before.
 - A copy that waits for space on the Mac no longer blocks everything else. Small saves
   keep a part of the space, and a request waits for 8 s at most before the Mac is told
-  to try again. When not one byte reaches the server for 3 minutes, the program gets
-  "no space left", and the app says that the server was the reason, how much of the
-  file is safe and what to do. Before, offline copies waited without an end.
+  to try again. A Mac sends only 128 writes of a volume at once, and a large file that
+  waits had them all: no other program could save. Now four of them get an answer in
+  each second, as long as a last part of the space lasts. When not one byte reaches the
+  server for 12 minutes, or for 3 when that part is used up, the program gets "no space
+  left", and the app says that the server was the reason, how much of the file is safe
+  and what to do. Before, offline copies waited without an end.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it left
