@@ -113,6 +113,8 @@ class Agent:
                 view = memoryview(data)
                 while view:
                     view = view[os.write(fd, view[:c.get("chunk", 1 << 20)]):]
+                if how == "inplace":  # else the end of a longer old version stays behind the save
+                    os.ftruncate(fd, len(data))
                 if c.get("fsync", how != "cp"):
                     os.fsync(fd)
             finally:
