@@ -428,6 +428,7 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 		jmlog.Warn("a rename ended without an answer and cannot wait for the server", "path", oldpath, "error", err.Error())
 		return false
 	}
+	spool.SignalReady() // the link can be back already
 	jmlog.Info("offline: a rename ended without an answer; it goes on here and the server follows", "old", oldpath, "new", newpath)
 	return true
 }
@@ -457,6 +458,9 @@ func (h *JuiceMountHandler) deleteAlone(name string, row *metadata.Entry, save l
 	}
 	if err := spool.putMoves([]metadata.WaitingMove{file}); err != nil {
 		return false, err
+	}
+	if asked {
+		spool.SignalReady() // the link can be back already
 	}
 	jmlog.Info("offline: the delete of a file that was moved away waits for the server", "path", name, "was", file.Shown)
 	return true, nil

@@ -1,15 +1,25 @@
 package nfs
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
+
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // The link dies while a change of a server's file is on its way. The server did it, or
@@ -243,5 +253,263 @@ func TestErrorOfACallThatTheLinkEnded(t *testing.T) {
 		if errors.Is(err, errFUSETimeout) != tc.later || !tc.later && !errors.Is(err, tc.err) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// flap is a link that dies under the next change: the call ends after 200 ms, and the
+// server has done it. Then meanwhile runs, and the app's doubt ends. looks: the server
+// answers again by then.
+func (a *offlineApp) flap(looks bool, meanwhile func()) (known chan struct{}) {
+	a.t.Cleanup(liveness.NoDoubt)
+	a.didIt.Store(true)
+	a.looksWork.Store(true)
+	a.hang = 200 * time.Millisecond
+	a.link(false)
+	liveness.Unanswered(liveness.Now())
+	known = make(chan struct{})
+	time.AfterFunc(500*time.Millisecond, func() {
+		defer close(known)
+		a.behindTheLink(func() error { meanwhile(); return nil })
+		a.looksWork.Store(looks)
+		if looks {
+			a.link(true)
+		}
+		liveness.NoDoubt()
+		if !looks {
+			time.Sleep(time.Second)
+			a.link(true)
+		}
+	})
+	return known
+}
+
+// teammate saves name on the server, as a new file.
+func (a *offlineApp) teammate(name string, body []byte) {
+	if a.cl == nil {
+		tmp := filepath.Join(a.dir, "teammate")
+		if err := errors.Join(os.WriteFile(tmp, body, 0o644), os.Rename(tmp, filepath.Join(a.nas, name))); err != nil {
+			a.t.Error(err)
+		}
+		return
+	}
+	ctx, server := context.Background(), a.cl.pubDoorClient
+	_ = server.Unlink(ctx, 1, name)
+	fh, _, err := server.Create(ctx, 1, name, 0o644, 0, 0)
+	if err == nil {
+		_, err = server.Write(ctx, fh, 0, body)
+	}
+	if err := errors.Join(err, server.Release(ctx, 0, fh)); err != nil {
+		a.t.Error(err)
+	}
+}
+
+// endsWithTheirs is ends when a teammate has x: the save of this Mac is beside it.
+func (a *offlineApp) endsWithTheirs(want map[string][]byte, mine []byte) {
+	a.t.Helper()
+	a.send()
+	for end := time.Now().Add(20 * time.Second); a.waiting() > 0 && time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	names, read := a.server()
+	beside := 0
+	for _, name := range names {
+		if body, ok := want[name]; ok {
+			if !bytes.Equal(read(name), body) {
+				a.t.Errorf("the server's %s has %d other bytes", name, len(read(name)))
+			}
+		} else if strings.Contains(name, "conflict") && bytes.Equal(read(name), mine) {
+			beside++
+		} else {
+			a.t.Errorf("the server also has %q", name)
+		}
+	}
+	if len(names) != len(want)+beside || beside != 1 {
+		a.t.Errorf("the server has %q", names)
+	}
+}
+
+// The server did the delete or rename, and the answer is lost. A teammate has a new
+// file at the name when the link is back. It is not deleted, and not moved: not when the
+// server says so, and not when it does not answer that question either.
+func TestATeammatesFileAfterALostAnswer(t *testing.T) {
+	theirs := patternedPayload(3333, 9)
+	for what, looks := range map[string]bool{"the server says what it did": true, "it does not answer": false} {
+		t.Run(what, func(t *testing.T) {
+			onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+				t.Run("delete", func(t *testing.T) {
+					a := start(t)
+					a.onServer("/z", moveOld)
+					a.known("z")
+					known := a.flap(looks, func() { a.teammate("z", theirs) })
+					if st := a.c.remove("/z"); st != stOK {
+						t.Errorf("the delete: %d", st)
+					}
+					<-known
+					a.ends(map[string][]byte{"z": theirs})
+				})
+				t.Run("rename", func(t *testing.T) { // TextEdit
+					a := start(t)
+					a.onServer("/x", moveOld)
+					a.known("x")
+					if !a.c.save("/x.tmp", moveSaves[0]) {
+						t.Fatal(a.c.log)
+					}
+					known := a.flap(looks, func() { a.teammate("x", theirs) })
+					if !a.c.rename("/x", "/x.sb-1a2b") {
+						t.Error("the first rename of the save")
+					}
+					<-known
+					if !a.c.rename("/x.tmp", "/x") {
+						t.Error("the second rename of the save")
+					}
+					a.endsWithTheirs(map[string][]byte{"x": theirs, "x.sb-1a2b": moveOld}, moveSaves[0])
+				})
+			})
+		})
+	}
+}
+
+// The delete did not reach the server, and the file is still there. A teammate can save
+// just before it is sent again, so it is not sent by the name.
+func TestDeleteAfterALostAnswerGoesByTheNumber(t *testing.T) {
+	theirs := patternedPayload(3333, 9)
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		a := start(t)
+		a.onServer("/z", moveOld)
+		a.known("z")
+		saves := func(name string) {
+			if name == "z" {
+				a.teammate("z", theirs)
+			}
+		}
+		a.onRemove.Store(&saves)
+		known := a.flap(true, func() {})
+		a.didIt.Store(false)
+		if st := a.c.remove("/z"); st != stOK {
+			t.Errorf("the delete: %d", st)
+		}
+		<-known
+		a.ends(nil)
+	})
+}
+
+// A call is made again three times at most. Then its names wait for the server.
+func TestACallIsNotMadeAgainForEver(t *testing.T) {
+	was := pin.IsUserOffline()
+	t.Cleanup(func() { pin.SetOffline(was); liveness.NoDoubt() })
+	pin.SetOffline(false)
+	calls := 0
+	gone, err := askAgain(func() error {
+		if calls++; calls > 20 {
+			return nil
+		}
+		liveness.Unanswered(liveness.Now())
+		time.AfterFunc(20*time.Millisecond, liveness.NoDoubt)
+		return syscall.EIO
+	}, func() (became, error) { return asBefore, nil })
+	if calls != 4 || !gone || !errors.Is(err, errNotSaid) {
+		t.Errorf("%d calls, gone %v, %v", calls, gone, err)
+	}
+}
+
+// A rename or delete of a program waits while the uploader still has the names, also
+// when the record of the change is gone already.
+func TestARenameWaitsForTheUploaderToLetGo(t *testing.T) {
+	a := startOfflineApp(t)
+	a.onServer("/x", moveOld)
+	a.offline()
+	a.steps(stepSave("x.tmp", moveSaves[0]), stepMove("x", "x.sb-1a2b"))
+	h := a.srv.Handler()
+	op := h.namespace.begin([]string{"x", "x.sb-1a2b"}) // the uploader
+	if op == nil {
+		t.Fatal("the names are taken")
+	}
+	a.link(true)
+	pin.SetOffline(false)
+	var free atomic.Bool
+	answer := make(chan error, 1)
+	go func() {
+		err := h.afterMoves("x")
+		if !free.Load() {
+			err = errors.New("it did not wait")
+		}
+		answer <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	var inos []uint64
+	a.spool.eachMove(func(m metadata.WaitingMove) bool { inos = append(inos, m.File.Ino); return true })
+	if err := a.spool.putMoves(nil, inos...); err != nil || len(inos) != 1 {
+		t.Fatal(inos, err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	free.Store(true)
+	op.finish(nil)
+	if err := <-answer; err != nil {
+		t.Error(err)
+	}
+}
+
+func (c *macClient) mkdir(name string) uint32 {
+	st, _ := c.call("MKDIR "+name, &struct {
+		rpc.Header
+		Dir   []byte
+		Name  string
+		Attrs [6]uint32
+	}{hdr(nfsc.NFSProc3Mkdir), c.dir(name), path.Base(name), [6]uint32{}})
+	return st
+}
+
+func (c *macClient) symlink(target, name string) uint32 {
+	st, _ := c.call("SYMLINK "+name, &struct {
+		rpc.Header
+		Dir    []byte
+		Name   string
+		Attrs  [6]uint32
+		Target string
+	}{hdr(nfsproc3Symlink), c.dir(name), path.Base(name), [6]uint32{}, target})
+	return st
+}
+
+const nfsproc3Symlink = 10
+
+// The server made the folder or the link, and the answer is lost. The program does not
+// hear that its own folder exists already. The next one that wants the name does.
+func TestNewFolderAfterALostAnswer(t *testing.T) {
+	t.Setenv("JM_SPOOL_MKDIR", "0")
+	for what, hang := range map[string]time.Duration{"the call ends soon": 200 * time.Millisecond, "after the client was told to try later": 1500 * time.Millisecond} {
+		t.Run(what, func(t *testing.T) {
+			a := startOfflineApp(t)
+			for name, run := range map[string]func() uint32{
+				"folder": func() uint32 { return a.c.mkdir("/d") },
+				"link":   func() uint32 { return a.c.symlink("d", "/l") },
+			} {
+				a.c.log = nil
+				a.calls.Store(0)
+				known := a.flap(true, func() { pin.SetOffline(false) })
+				if a.hang = hang; hang > time.Second { // the app says "offline" for a moment
+					time.AfterFunc(300*time.Millisecond, func() { pin.SetOffline(true) })
+				}
+				if st := run(); st != stOK || a.calls.Load() == 0 {
+					t.Errorf("%s: %d after %d calls without an answer\n%s", name, st, a.calls.Load(), strings.Join(a.c.log, "\n"))
+				}
+				<-known
+				if st := run(); st != stExist {
+					t.Errorf("%s, the next one: %d", name, st)
+				}
+			}
+			a.link(true)
+			if to, err := os.Readlink(filepath.Join(a.nas, "l")); err != nil || to != "d" {
+				t.Error(to, err)
+			}
+			// A teammate's link with another target is not ours.
+			known := a.flap(true, func() {
+				_ = os.Remove(filepath.Join(a.nas, "m"))
+				_ = os.Symlink("theirs", filepath.Join(a.nas, "m"))
+			})
+			if st := a.c.symlink("d", "/m"); st == stOK {
+				t.Error("a teammate's link counts as ours")
+			}
+			<-known
+		})
 	}
 }
