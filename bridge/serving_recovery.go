@@ -20,6 +20,9 @@ var inspectRecoveryOwner = inspectSelectedOwner
 var startRecoveryEngine = startServingRecoverySerialized
 
 func recoveryStatus() string {
+	if mountWaitsForApp.Load() {
+		return recoveryWaitsForApp
+	}
 	if value := servingRecoveryStatus.Load(); value != nil {
 		status := value.(string)
 		// The log file opens with the volume, so a volume that never comes back
@@ -87,7 +90,7 @@ func priorServingNFSRetiredInDirectory(ctx context.Context, desired servingDesir
 // not survive a reboot, so the exact original operation journaled in another
 // boot is gone even though nothing could mark it Retired. The current inventory
 // must still show nothing at the path or source. Mount creation applies the same
-// rule (mountbroker creation ignores a prior boot's FSID). Without it, every
+// rule (mountbroker CreateBound). Without it, every
 // reboot or power loss while serving held recovery at the NFS step.
 func priorServingNFSRetiredAcrossBoots(ctx context.Context, desired servingDesiredRecord, directory string, acceptPriorBoot bool) (bool, error) {
 	if desired.NFSPhase == "pending" {
@@ -157,6 +160,9 @@ func priorServingNFSRetiredAcrossBoots(ctx context.Context, desired servingDesir
 // the same lock that orders Start and every intentional Stop.
 func resumeConfirmedServingOnce(ctx context.Context) {
 	setRecoveryStatus("checking")
+	if !settleOtherBuildAtStart(ctx) {
+		return
+	}
 	desired, err := readServingDesired()
 	if err == nil && desired.Config.MountPoint != "" && desired.NFSPhase != "pending" {
 		// Service-start orphan sweep (H-3 L4): reclaim a dead previous
@@ -170,26 +176,64 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 			setRecoveryStatus("orphan-nfs-retired-by-helper")
 		}
 	}
+	if err == nil && resumesAtServiceStart(desired) {
+		resumeStoppedServing(ctx, desired.Revision)
+		return
+	}
 	if err != nil || desired.Desired != "running" {
 		setRecoveryStatus("held-no-confirmed-intent")
 		return
 	}
 	if desired.NFSPhase == "pending" {
-		setRecoveryStatus("held-nfs-admission-uncertain")
+		keepTrying(ctx, desired, "waiting-nfs-admission", func() string {
+			if desired.NFSPhase == "pending" && settlePendingAdmission(desired.Revision) {
+				resumeStoppedServing(ctx, desired.Revision+1)
+				return ""
+			}
+			// The volume's owner can outlive the service: go on with it.
+			var over bool
+			if desired, over = settleAdmission(ctx, desired); !over {
+				return recoveryHeldByAdmission
+			}
+			return resumeServingNow(ctx, desired)
+		})
 		return
 	}
-	resumeWhenPriorEnds(ctx, desired)
+	keepTrying(ctx, desired, "waiting-nfs-retirement", func() string { return resumeServingNow(ctx, desired) })
+}
+
+// settleOtherBuildAtStart reports false when this service must not go on: it
+// ends, or the user's own Start or Stop has taken over.
+func settleOtherBuildAtStart(ctx context.Context) bool {
+	err := settleServiceOfOtherBuild(ctx)
+	if err == nil {
+		return true
+	}
+	jmlog.Warn("earlier serving record not settled", "error", err.Error())
+	if scope, _, scopeErr := selectedOwnerControlScope(); scopeErr != nil {
+		return true
+	} else if _, readErr := readServingDesiredRecord(scope, servingDesiredLeaf); readErr != nil {
+		return true // nothing to wait for
+	}
+	keepTrying(ctx, servingDesiredRecord{}, "waiting-nfs-retirement", func() string {
+		if err = settleServiceOfOtherBuild(ctx); err != nil {
+			noteSettleError("the previous version's volume is not settled", "", err)
+			return recoveryHeldByNFS
+		}
+		return ""
+	})
+	return err == nil
 }
 
 // The service looks every second for a minute, then every 15 seconds for as long
 // as it runs. Nobody else would look again.
 var recoveryWindow, recoveryFast, recoverySlow = time.Minute, time.Second, 15 * time.Second
 
-func resumeWhenPriorEnds(ctx context.Context, desired servingDesiredRecord) {
-	setRecoveryStatus("waiting-nfs-retirement")
+func keepTrying(ctx context.Context, desired servingDesiredRecord, waiting string, try func() string) {
+	setRecoveryStatus(waiting)
 	started := time.Now()
 	for {
-		held := resumeServingNow(ctx, desired)
+		held := try()
 		if held == "" || ctx.Err() != nil {
 			return
 		}
@@ -198,10 +242,8 @@ func resumeWhenPriorEnds(ctx context.Context, desired servingDesiredRecord) {
 			pause = recoverySlow
 			setRecoveryStatus(held)
 		}
-		select {
-		case <-ctx.Done():
+		if !waitForRecovery(ctx, pause) {
 			return
-		case <-time.After(pause):
 		}
 		// The user's own Start or Stop takes over.
 		if latest, err := readServingDesired(); err == nil && latest.Revision != desired.Revision {
@@ -212,10 +254,53 @@ func resumeWhenPriorEnds(ctx context.Context, desired servingDesiredRecord) {
 }
 
 const (
-	recoveryHeldByNFS     = "held-nfs-retirement-timeout"
-	recoveryHeldByUnknown = "held-nfs-observation-unknown"
-	recoveryHeldByOwner   = "held-original-owner-unavailable"
+	recoveryHeldByNFS       = "held-nfs-retirement-timeout"
+	recoveryHeldByUnknown   = "held-nfs-observation-unknown"
+	recoveryHeldByOwner     = "held-original-owner-unavailable"
+	recoveryHeldByEnding    = "held-original-owner-ending" // only a restart of the Mac is sure to end it
+	recoveryHeldByAdmission = "held-nfs-admission-uncertain"
 )
+
+// settleAdmission ends the state "running, mount admission pending" of a service
+// that died while it was mounting. The journal row is written before the mount
+// command starts, so a journal without an open row of this boot, and a list of
+// mounts without the volume, prove that no mount is left or still to come.
+func settleAdmission(ctx context.Context, desired servingDesiredRecord) (servingDesiredRecord, bool) {
+	if desired.NFSPhase != "pending" {
+		return desired, true
+	}
+	globalMu.Lock()
+	live := globalNFSController != nil
+	globalMu.Unlock()
+	if live {
+		return desired, false
+	}
+	over := desired
+	over.NFSPhase, over.NFSRecord = "none", nil
+	ready, err := observePriorServingNFS(ctx, over)
+	if err == nil && !ready && settleEarlierNFS(ctx, desired.Config.MountPoint) {
+		ready, err = observePriorServingNFS(ctx, over)
+	}
+	if err != nil || !ready {
+		return desired, false
+	}
+	servingDesiredMu.Lock()
+	defer servingDesiredMu.Unlock()
+	if r, err := readServingDesired(); err != nil || !reflect.DeepEqual(r, desired) || writeServingDesired(over) != nil {
+		return desired, false
+	}
+	return over, true
+}
+
+// waitForRecovery reports false when the service ends (a test seam).
+var waitForRecovery = func(ctx context.Context, pause time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(pause):
+		return true
+	}
+}
 
 // resumeServingNow makes one attempt. It returns what holds the volume when a
 // later attempt can succeed, and "" when the matter is over.
@@ -247,6 +332,9 @@ func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string 
 	}
 	selected, err := inspectRecoveryOwner(current.Config)
 	if err == nil && selected != current.Owner || err != nil && !selectedOwnerAbandoned(current.Owner) {
+		if ownerHangsInItsEnd(current.Owner) {
+			return recoveryHeldByEnding
+		}
 		return recoveryHeldByOwner
 	}
 	// err != nil here means the original ended without retirement (crash,

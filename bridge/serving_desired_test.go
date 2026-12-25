@@ -170,10 +170,14 @@ func TestRecoveryWorkerHoldsPendingAndUnknownNFS(t *testing.T) {
 	if err := markServingNFSPending(revision); err != nil {
 		t.Fatal(err)
 	}
-	resumeConfirmedServingOnce(context.Background())
-	if observations != 0 || recoveryStatus() != "held-nfs-admission-uncertain" {
-		t.Fatalf("pending admission observed: calls=%d status=%s", observations, recoveryStatus())
+	recoveryPacing(t, 0, time.Millisecond)
+	settling, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer stop()
+	resumeConfirmedServingOnce(settling)
+	if !strings.HasPrefix(recoveryStatus(), recoveryHeldByAdmission) {
+		t.Fatalf("pending admission with an unknown inventory: status=%s", recoveryStatus())
 	}
+	observations = 0
 	if err := updateServingDesired(revision, func(r *servingDesiredRecord) error { r.NFSPhase = "none"; return nil }); err != nil {
 		t.Fatal(err)
 	}

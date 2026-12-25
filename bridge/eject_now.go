@@ -353,6 +353,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		jmlog.Info("eject-now: ordinary helper retire finished", "op", op)
+		noteVolumeEjected()
 		writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 		return
 	}
@@ -394,6 +395,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jmlog.Info("eject-now: helper retired the NFS mount", "op", op, "forced", out.Forced)
+	noteVolumeEjected()
 	writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 }
 
@@ -434,6 +436,7 @@ func handleEjectNowWithdraw(w http.ResponseWriter, r *http.Request) {
 	case out.State == "RETIRED":
 		// Nothing left to withdraw: the job had already ejected the volume.
 		jmlog.Info("eject-now: withdraw found the volume already ejected", "op", op)
+		noteVolumeEjected()
 		writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 	default:
 		jmlog.Info("eject-now: ordinary helper retirement withdrawn", "op", op, "state", out.State)

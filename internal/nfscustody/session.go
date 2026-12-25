@@ -210,6 +210,13 @@ func (s *Session) ArmPending() bool {
 	defer s.mu.Unlock()
 	return s.pending == "arm"
 }
+
+// DetachPending: this session asked for the detach and has no answer yet.
+func (s *Session) DetachPending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pending == "detach"
+}
 func sameArmRecord(a, b *mountbroker.Record) bool {
 	return a != nil && b != nil && a.Version == b.Version &&
 		a.OperationID == b.OperationID && a.BootID == b.BootID &&

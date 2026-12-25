@@ -1308,7 +1308,7 @@ public enum NFSBridge {
     /// Unfinished uploads never hold it back: the confirmation says they stay
     /// queued on this Mac and resume on the next Start.
     @discardableResult static func stop() -> ShutdownOutcome {
-        shutdown(allowPending: true)
+        outcome(of: NFSServerShutdownForced())
     }
 
     /// Legacy low-level soft stop. It leaves FUSE + NFS mounted, so it must not
@@ -1319,10 +1319,13 @@ public enum NFSBridge {
         NFSServerStop() != 0
     }
 
-    /// Hard stop (alias for `stop()`). Kept for callers that want to be
-    /// explicit about intent (e.g. applicationWillTerminate).
-    @discardableResult static func shutdown(allowPending: Bool = false) -> ShutdownOutcome {
-        let result = allowPending ? NFSServerShutdownForced() : NFSServerShutdown()
+    /// The same teardown for Quit, logout, restart and update. The service
+    /// records that the user did not stop the volume, so it comes back.
+    @discardableResult static func quit(allowPending: Bool) -> ShutdownOutcome {
+        outcome(of: NFSServerQuit(allowPending ? 1 : 0))
+    }
+
+    private static func outcome(of result: Int32) -> ShutdownOutcome {
         guard result == 0 else { return .completed }
         return ShutdownOutcome.resolve(cResult: result, fetchedJSON: lastShutdownOutcomeJSON())
     }
@@ -1351,6 +1354,12 @@ public enum NFSBridge {
 
     public static var autoStartEligible: Bool {
         NFSServerAutoStartEligible() == 1
+    }
+
+    /// The app has just been opened while the service already runs the volume. A
+    /// volume that somebody ejected comes back (bridge/ejected.go).
+    public static func appLaunched() {
+        NFSServerAppLaunched()
     }
 
     /// Feed macOS's authoritative path-cost signal into the Go policy engine.

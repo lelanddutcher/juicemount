@@ -33,6 +33,7 @@ var newNFSController = func(c mountbroker.Creator, s mountbroker.Spec, opts stri
 	if err != nil {
 		return nil, err
 	}
+	controller.SetKeptFiles(announceKeptFiles)
 	// Register-on-mount (H-3 L4): the controller records a helper receipt
 	// for the Observed fsid and holds the lease while the mount is ours.
 	if h := processUnmountHelper(); h != nil {
@@ -96,6 +97,7 @@ func startOwnedNFSMount(addr, export, path string, interactive bool) error {
 		releaseFailedNFSStart(controller, revision)
 		return err
 	}
+	clearVolumeEjected()
 	return markServingNFSBound(revision, controller.Record())
 }
 
@@ -318,6 +320,23 @@ const helperStateRegistered = "REGISTERED"
 // orphanNFSRetireWait bounds one orphan retirement. It is below the
 // daemon's per-request cap; a busy volume returns pending and is retried.
 var orphanNFSRetireWait = 45 * time.Second
+
+// nothingMountedAt is an error unless the kernel's complete mount list shows
+// nothing at the path or below it.
+func nothingMountedAt(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	snapshot, err := observeOwnedNFS(ctx)
+	if err != nil || snapshot.Version != 1 || snapshot.BootID == "" || snapshot.Entries == nil {
+		return errors.Join(errors.New("the mount table could not be read"), err)
+	}
+	for _, e := range snapshot.Entries {
+		if strings.EqualFold(e.Path, path) || strings.HasPrefix(strings.ToLower(e.Path), strings.ToLower(path)+"/") {
+			return fmt.Errorf("%s is still mounted", e.Path)
+		}
+	}
+	return nil
+}
 
 // retireOrphanNFS is the seam the Stop and service-start paths call.
 var retireOrphanNFS = retireOrphanNFSWithHelper

@@ -222,7 +222,7 @@ func exportRPC(t *testing.T, conn net.Conn, program, proc uint32, opaque []byte)
 			break
 		}
 	}
-	if len(reply) < 28 || binary.BigEndian.Uint32(reply) != 1 || binary.BigEndian.Uint32(reply[4:]) != 1 || !bytes.Equal(reply[8:24], make([]byte, 16)) {
+	if len(reply) < 24 || binary.BigEndian.Uint32(reply) != 1 || binary.BigEndian.Uint32(reply[4:]) != 1 || !bytes.Equal(reply[8:24], make([]byte, 16)) {
 		t.Fatalf("unexpected RPC reply header: %x", reply)
 	}
 	return reply[24:]
