@@ -209,7 +209,11 @@ func ejectOnce(t *testing.T, cmd []string, asks bool) {
 	}
 	took := time.Since(began)
 	t.Logf("%d WRITEs waited; the first answer after %v, gone after %v", waits, first.Round(10*time.Millisecond), took.Round(10*time.Millisecond))
-	if err != nil || took > 20*time.Second {
+	limit := 20 * time.Second // the first question after macOS has started takes 10 s
+	if !asks {
+		limit = 10 * time.Second // the ordinary look of the monitor would come later
+	}
+	if err != nil || took > limit {
 		t.Fatalf("the eject: %v %s", err, out)
 	}
 	<-wrote
