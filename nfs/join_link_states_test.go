@@ -126,7 +126,31 @@ func (a *offlineApp) next(event string, offline bool, body []byte, older ...[]by
 		if offline {
 			a.behindTheLink(func() error { a.teammate(stateName, theirs); return nil })
 		} else {
+			a.uploads(false)
+			untilTrue(a.t, "no upload is under way", func() bool {
+				time.Sleep(20 * time.Millisecond)
+				var n int
+				err := a.store.DB().QueryRow(`SELECT count(*) FROM spool_entries WHERE drain_state='draining' AND retired_by=0`).Scan(&n)
+				return err == nil && n == 0
+			})
+			_, read := a.server()
+			sent := bytes.Equal(read(stateName), body)
 			a.teammate(stateName, theirs)
+			a.uploads(true)
+			if sent { // the teammate replaced a finished save: no copy is due, and one does no harm
+				untilTrue(a.t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				for _, n := range names {
+					want := body
+					if n == stateName {
+						want = theirs
+					}
+					if !bytes.Equal(read(n), want) {
+						a.t.Errorf("the server's %s has %d bytes, want %d; %s", n, len(read(n)), len(want), a.rows())
+					}
+				}
+				return
+			}
 		}
 		back()
 		a.beside(stateName, theirs, body)
