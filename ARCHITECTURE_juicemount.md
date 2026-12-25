@@ -31,7 +31,7 @@ in 15-120 ms via the NFS loopback.
 
 ### What it is NOT
 
-- Not a full NFS server -- no AUTH, no locking (uses `nolocks,locallocks`)
+- Not a full NFS server -- no AUTH, no locking on the server (`locallocks`: a lock holds between the programs of one Mac, other Macs do not see it)
 - Not a replacement for JuiceFS -- JuiceFS does the actual cloud storage
 - Not multi-tenant -- single user, single mount, localhost only
 
@@ -131,7 +131,7 @@ Shutdown sequence (explicit, ordered):
 **Mount options:**
 ```
 port=11049,mountport=11049,soft,intr,timeo=300,retrans=5,
-nolocks,locallocks,rsize=1048576,wsize=1048576,readahead=128,
+locallocks,rsize=1048576,wsize=1048576,readahead=128,
 actimeo=3600,vers=3,tcp
 ```
 
