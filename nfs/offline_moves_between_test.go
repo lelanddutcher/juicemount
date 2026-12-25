@@ -339,6 +339,43 @@ func stopsEverywhere(t *testing.T, start func(*testing.T) *offlineApp, theirs []
 	}
 }
 
+// copySpool copies the folder of the waiting saves as a stop leaves it: with the attributes,
+// which hold the proof that a save had ended (spool_record.go).
+func copySpool(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.CopyFS(to, os.DirFS(from)); err != nil {
+		t.Error(err)
+	}
+	err := filepath.WalkDir(from, func(name string, e os.DirEntry, err error) error {
+		if err != nil || !e.Type().IsRegular() {
+			return err
+		}
+		src, err := os.Open(name)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		dst, err := os.OpenFile(filepath.Join(to, strings.TrimPrefix(name, from)), os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		defer dst.Close()
+		for _, attr := range []string{spoolRecordAttr, spoolOpenAttr, spoolLostAttr} {
+			value, err := getFileAttr(src, attr)
+			if attrMissing(err) {
+				continue
+			}
+			if err = errors.Join(err, setFileAttr(dst, attr, value)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Error(err)
+	}
+}
+
 // stopAt stops the app at the moment n, and reports whether there was such a moment. What
 // the app does after that is not in its database, as after a crash.
 func stopAt(t *testing.T, a *offlineApp, n int, server map[string][]byte, steps []moveStep, want map[string][]byte, theirs []byte, name string) bool {
@@ -366,9 +403,7 @@ func stopAt(t *testing.T, a *offlineApp, n int, server map[string][]byte, steps 
 			if _, err := a.store.DB().Exec(`VACUUM INTO ?`, image); err != nil {
 				t.Error(err)
 			}
-			if err := os.CopyFS(filepath.Join(a.dir, "stopped"), os.DirFS(filepath.Join(a.dir, "spool"))); err != nil {
-				t.Error(err)
-			}
+			copySpool(t, filepath.Join(a.dir, "spool"), filepath.Join(a.dir, "stopped"))
 			a.admission(func(func(string) *namespaceOperation, string) *namespaceOperation { return nil }) // no upload begins
 			over = true
 			stopped <- fmt.Sprintf("%s %s, after it: %v", call, file, after)
