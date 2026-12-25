@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"maps"
 	"os"
 	"path"
@@ -232,6 +233,27 @@ func (s *SpoolStore) putMoves(put []metadata.WaitingMove, drop ...uint64) error 
 	return s.changeMoves(func() error { return s.meta.PutWaitingMoves(put, drop...) }, put, drop...)
 }
 
+// putMovesFor is putMoves for a change that can still be refused here. The program
+// then hears of a failure, and undo puts the records back: the server must not follow.
+func (s *SpoolStore) putMovesFor(put []metadata.WaitingMove, drop ...uint64) (undo func() error, _ error) {
+	var was []metadata.WaitingMove
+	var added []uint64
+	before := func(ino uint64) {
+		if m, ok := s.moveOf(ino); ok {
+			was = append(was, m)
+		} else {
+			added = append(added, ino)
+		}
+	}
+	for _, m := range put {
+		before(m.File.Ino)
+	}
+	for _, ino := range drop {
+		before(ino)
+	}
+	return func() error { return s.putMoves(was, added...) }, s.putMoves(put, drop...)
+}
+
 func (s *SpoolStore) changeMoves(inDatabase func() error, put []metadata.WaitingMove, drop ...uint64) error {
 	s.moves.changing.Lock()
 	defer s.moves.changing.Unlock()
@@ -382,22 +404,38 @@ func (h *JuiceMountHandler) moveAlone(oldpath, newpath string, source, dest *met
 }
 
 // record writes the change down. The names are owned by the caller. until: the
-// caller's rows have their new names.
-func (c *serverChange) record(newpath string) (until func(), err error) {
+// caller's rows have their new names. undo: see putMovesFor.
+func (c *serverChange) record(newpath string) (until func(), undo func() error, err error) {
 	until = func() {}
+	undo = func() error { return nil }
+	forget := func() error { return nil }
 	if c.sent != nil {
 		c.spool.sent.mu.Lock()
 		until = sync.OnceFunc(c.spool.sent.mu.Unlock)
-		if err := c.spool.noteSent(newpath, *c.sent, true); err != nil {
+		former, err := c.spool.meta.SentFile(c.sent.base.Ino)
+		if err == nil {
+			err = c.spool.noteSent(newpath, *c.sent, true)
+		}
+		if err != nil {
 			until()
-			return until, err
+			return until, undo, err
+		}
+		if former == nil {
+			forget = func() error {
+				f, err := c.spool.meta.SentFile(c.sent.base.Ino)
+				if err != nil || f == nil {
+					return err
+				}
+				return c.spool.forgetSent(f)
+			}
 		}
 	}
-	if err := c.spool.putMoves(c.put, c.drop...); err != nil {
+	back, err := c.spool.putMovesFor(c.put, c.drop...)
+	if err != nil {
 		until()
-		return until, err
+		return until, undo, err
 	}
-	return until, nil
+	return until, func() error { return errors.Join(forget(), back()) }, nil
 }
 
 // afterFailedRename goes on without the server after the rename of a server's file
@@ -438,32 +476,35 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 
 // deleteAlone writes down the delete of a file that a program moved away, without a
 // link or after the call for it ended without an answer (asked). false: the usual
-// answer.
-func (h *JuiceMountHandler) deleteAlone(name string, row *metadata.Entry, save localSave, asked bool) (bool, error) {
+// answer. undo: see putMovesFor.
+func (h *JuiceMountHandler) deleteAlone(name string, row *metadata.Entry, save localSave, asked bool) (done bool, undo func() error, err error) {
+	undo = func() error { return nil }
 	spool := h.spool.Load()
 	if spool == nil {
-		return false, nil
+		return false, undo, nil
 	}
 	if save.waits && save.base.Kind == metadata.SpoolBaseClaimed {
-		return h.deleteMovedUpload(spool, name, save)
+		done, err = h.deleteMovedUpload(spool, name, save)
+		return done, undo, err
 	}
 	// A hidden name: macOS made it, and the program has closed the file.
 	if _, moved := spool.movedTo(name); !moved && !asked && !hiddenName(name) && !h.movedForSave(name) {
-		return false, nil
+		return false, undo, nil
 	}
 	file, known := h.fileOnServer(spool, name, row, save)
 	if !known || file.File.Ino == 0 {
-		return false, nil
+		return false, undo, nil
 	}
 	file.To = ""
 	if m, ok := h.recentMove(name); ok {
 		file.Shown, file.MovedNs = m.was, m.at.UnixNano()
 	}
-	if err := spool.putMoves([]metadata.WaitingMove{file}); err != nil {
-		return false, err
+	back, err := spool.putMovesFor([]metadata.WaitingMove{file})
+	if err != nil {
+		return false, undo, err
 	}
 	jmlog.Info("offline: the delete of a file that was moved away waits for the server", "path", name, "was", file.Shown)
-	return true, nil
+	return true, back, nil
 }
 
 // deleteMovedUpload is the delete of a save that a program moved away after its upload

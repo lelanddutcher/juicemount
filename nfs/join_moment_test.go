@@ -390,7 +390,7 @@ func TestKillInTheMiddleOfAMoveWithItsFile(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := c.record("z"); err != nil {
+			if _, _, err := c.record("z"); err != nil {
 				t.Fatal(err)
 			}
 			want := map[string][]byte{"x": teamAgain}
