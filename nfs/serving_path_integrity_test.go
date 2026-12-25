@@ -827,7 +827,7 @@ func TestSidecarRAMHitPrecedesDirectCacheMetadataLookup(t *testing.T) {
 	if entry == nil {
 		t.Fatal("sidecar missing from mirror")
 	}
-	h.sidecar.put(rel, body, entry.Mtime.Unix(), entry.Size)
+	h.sidecar.put(rel, body, entry.Mtime.UnixNano(), entry.Size)
 
 	before := metrics.Default().Snapshot()
 	f, err := jfs.OpenFile(rel, os.O_RDONLY, 0)

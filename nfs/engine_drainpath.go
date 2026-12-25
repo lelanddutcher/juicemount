@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -9,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 type drainReadFile interface {
@@ -89,9 +90,17 @@ func (d *Drainer) nsStat(r drainRoute, rel string, follow bool) (os.FileInfo, er
 	return engineFileInfo{name: filepath.Base(rel), a: a}, nil
 }
 
-func (d *Drainer) nsChtimes(r drainRoute, rel string, atime, mtime time.Time) error {
+// nsChtimes dates the file inode, if it still has the name.
+func (d *Drainer) nsChtimes(r drainRoute, rel string, inode uint64, at time.Time) error {
+	before := func(got uint64) error {
+		if got != inode {
+			return fmt.Errorf("the name has another file: %w", metadata.ErrMirrorConflict)
+		}
+		return nil
+	}
 	if !r.active() {
-		return os.Chtimes(d.backendPath(rel), atime, mtime)
+		_, err := dateOpenedFile(d.backendPath(rel), at, false, before)
+		return err
 	}
 	rel, err := d.engineRel(rel)
 	if err != nil {
@@ -99,11 +108,7 @@ func (d *Drainer) nsChtimes(r drainRoute, rel string, atime, mtime time.Time) er
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()
-	_, ref, err := d.ns.metaResolve(ctx, r.me, rel, true)
-	if err != nil {
-		return err
-	}
-	_, err = r.we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrAtime | wire.SetAttrMtime, Atime: atime, Mtime: mtime})
+	_, err = d.ns.engineChtimes(ctx, r.me, r.we, rel, at, false, before)
 	return err
 }
 

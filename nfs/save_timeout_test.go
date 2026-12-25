@@ -29,18 +29,24 @@ import (
 // timeoutApp is one run of the app over a plain folder that stands for the
 // volume: the real store, spool, drainer and NFS server.
 type timeoutApp struct {
-	t       *testing.T
-	dir     string
-	store   *metadata.Store
-	srv     *Server
-	spool   *SpoolStore
-	drainer *Drainer
-	atPhase atomic.Value // func(phase, name string): where an operation is
+	// atAdmission, when set, decides whether an upload, or a new folder, gets a name. admit is the
+	// app's own answer. It can change while the uploads run.
+	atAdmission atomic.Pointer[func(admit func(string) *namespaceOperation, name string) *namespaceOperation]
+	t           *testing.T
+	dir         string
+	store       *metadata.Store
+	srv         *Server
+	spool       *SpoolStore
+	drainer     *Drainer
+	atPhase     atomic.Value // func(phase, name string): where an operation is
 }
 
 func init() { rpc.DefaultReadTimeout = 5 * time.Minute } // the client must not send a call again by itself
 
-func startTimeoutApp(t *testing.T, dir string) *timeoutApp {
+func startTimeoutApp(t *testing.T, dir string) *timeoutApp { return startTimeoutAppOn(t, dir, nil) }
+
+// startTimeoutAppOn runs over eng, or over the plain folder (nil).
+func startTimeoutAppOn(t *testing.T, dir string, eng Engine) *timeoutApp {
 	t.Helper()
 	nas := filepath.Join(dir, "nas")
 	if err := os.MkdirAll(nas, 0o755); err != nil {
@@ -52,7 +58,11 @@ func startTimeoutApp(t *testing.T, dir string) *timeoutApp {
 	}
 	a := &timeoutApp{t: t, dir: dir, store: store}
 	initServerTestSpoolSchema(t, store)
-	a.srv = NewServer(Config{ListenAddr: "127.0.0.1:0", FUSEPath: nas}, store)
+	var opts []HandlerOption
+	if eng != nil {
+		nas, opts = "", []HandlerOption{WithEngine(eng)}
+	}
+	a.srv = NewServerWithOptions(Config{ListenAddr: "127.0.0.1:0", FUSEPath: nas}, store, opts...)
 	a.atPhase.Store(func(string, string) {})
 	a.srv.Handler().namespace.phase = func(phase, name string) { a.atPhase.Load().(func(string, string))(phase, name) }
 	meta := metadata.NewSpoolStore(store.DB())
@@ -60,7 +70,7 @@ func startTimeoutApp(t *testing.T, dir string) *timeoutApp {
 	if a.spool, err = NewSpoolStore(filepath.Join(dir, "spool"), 1<<30, meta); err != nil {
 		t.Fatal(err)
 	}
-	a.drainer, err = NewDrainer(a.spool, DrainerConfig{FuseRoot: nas, BackoffBase: 20 * time.Millisecond, PollFallback: 100 * time.Millisecond})
+	a.drainer, err = NewDrainer(a.spool, DrainerConfig{FuseRoot: nas, Engine: eng, BackoffBase: 20 * time.Millisecond, PollFallback: 100 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +81,16 @@ func startTimeoutApp(t *testing.T, dir string) *timeoutApp {
 	if err := a.srv.Start(); err != nil { // refuses while an upload runs, so before the drainer
 		t.Fatal(err)
 	}
+	held := func(admit func(string) *namespaceOperation) func(string) *namespaceOperation {
+		return func(name string) *namespaceOperation {
+			if at := a.atAdmission.Load(); at != nil {
+				return (*at)(admit, name)
+			}
+			return admit(name)
+		}
+	}
+	a.drainer.SetOnDrainAdmission(held(a.drainer.onDrainAdmission))
+	a.drainer.SetOnDirAdmission(held(a.drainer.onDirAdmission))
 	a.drainer.Start()
 	return a
 }
@@ -107,7 +127,8 @@ type macClient struct {
 	t    *testing.T
 	v    *nfsc.Target
 	dirs map[string][]byte
-	log  []string // every answer since the last reset
+	log  []string  // every answer since the last reset
+	end  time.Time // when set: stop to send calls again
 }
 
 func (a *timeoutApp) dial() *macClient {
@@ -145,7 +166,7 @@ func (c *macClient) call(what string, args any) (uint32, io.ReadSeeker) {
 			c.t.Fatal(err)
 		}
 		c.log = append(c.log, fmt.Sprintf("%s %s -> %d (%d ms)", start.Format("05.000"), what, st, time.Since(start).Milliseconds()))
-		if st != stJukebox || n == 4800 { // with a 10 ms limit a busy machine needs many turns
+		if st != stJukebox || n == 4800 || (!c.end.IsZero() && time.Now().After(c.end)) { // with a 10 ms limit a busy machine needs many turns
 			return st, r
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -248,6 +269,11 @@ func (c *macClient) cut(fh []byte) bool {
 
 // rename reports whether the app is told that the rename is done.
 func (c *macClient) rename(from, to string) bool {
+	st := c.renameStatus(from, to)
+	return st == stOK || st == stNoEnt
+}
+
+func (c *macClient) renameStatus(from, to string) uint32 {
 	st, _ := c.call("RENAME "+from+" "+path.Base(to), &struct {
 		rpc.Header
 		FromDir []byte
@@ -255,7 +281,7 @@ func (c *macClient) rename(from, to string) bool {
 		ToDir   []byte
 		To      string
 	}{hdr(nfsc.NFSProc3Rename), c.dir(from), path.Base(from), c.dir(to), path.Base(to)})
-	return st == stOK || st == stNoEnt
+	return st
 }
 
 // read returns the size GETATTR reports and the bytes READ returns.

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"sync"
+	"time"
 )
 
 // SQLite-direct serve path (serving-layer-decision.md §Item 1 + §Item 2).
@@ -248,6 +249,7 @@ func (s *Store) listChildrenSQLite(parentPath string) ([]*Entry, error) {
 // hashes+caches the full listing and paginates by index (nfs_onreaddir.go), so
 // this returns the whole dir — Item 1 changes the BUILD cost, not the contract.
 func (s *Store) ListChildrenForReadDir(parentPath string) ([]*Entry, error) {
+	s.listed.note(parentPath, time.Now())
 	if serveFromSQLite() {
 		// Item 2: SQLite serve substrate — listChildrenSQLite already pages
 		// internally off idx_parent_name.

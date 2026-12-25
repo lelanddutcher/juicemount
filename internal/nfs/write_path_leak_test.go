@@ -26,6 +26,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -315,4 +316,40 @@ func TestOnWriteReturnsIOWhenSizePublicationFailsOnClose(t *testing.T) {
 		t.Fatalf("WRITE lost close error or closed wrong number of times: error %v, closes %d", err, file.closeCalls)
 	}
 	assertWellFormedSetattrError(t, err) // WRITE errors use the same wcc_data body.
+}
+
+// dateChanger records the dates that Apply asks for.
+type dateChanger struct {
+	erroringChanger
+	dates []time.Time
+}
+
+func (c *dateChanger) Chtimes(_ string, _, mtime time.Time) error {
+	c.dates = append(c.dates, mtime)
+	return nil
+}
+
+// Only a date that the client sends goes to the file. The one read before
+// can be older than a WRITE, and a new size dates the file by itself.
+func TestApplySendsOnlyTheClientsDate(t *testing.T) {
+	now, chosen, size := time.Now(), time.Unix(1500000000, 7), uint64(4096)
+	for _, c := range []struct {
+		name  string
+		attrs SetFileAttributes
+		want  []time.Time
+	}{
+		{"access time", SetFileAttributes{SetAtime: &now}, []time.Time{{}}},
+		{"chosen date", SetFileAttributes{SetMtime: &chosen}, []time.Time{chosen}},
+		{"size and now", SetFileAttributes{SetSize: &size, SetMtime: &now, mtimeNow: true}, nil},
+		{"size and chosen date", SetFileAttributes{SetSize: &size, SetMtime: &chosen}, []time.Time{chosen}},
+	} {
+		fsys := &mockFS{file: &trackFile{name: "f.bin"}, lstatInfo: &mockFileInfo{name: "f.bin", size: 10, mode: 0o644}}
+		ch := &dateChanger{}
+		if err := c.attrs.Apply(ch, fsys, "f.bin"); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !slices.EqualFunc(ch.dates, c.want, time.Time.Equal) {
+			t.Errorf("%s: asked for %v, want %v", c.name, ch.dates, c.want)
+		}
+	}
 }

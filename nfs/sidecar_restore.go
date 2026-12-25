@@ -124,7 +124,11 @@ func (d *Drainer) sendSidecarAgain(row *metadata.SpoolRow, item metadata.DrainCo
 		return err
 	}
 	if owner.LookupByPath(row.NFSPath) == nil {
-		e := metadata.MakeEntry(row.NFSPath, false, row.Size, time.Now(), result.Inode)
+		at := time.Now()
+		if fi, err := os.Lstat(row.SpoolFile); err == nil {
+			at = fi.ModTime()
+		}
+		e := metadata.MakeEntry(row.NFSPath, false, row.Size, at, result.Inode)
 		e.Mode, e.LocalOnly = result.Mode, true
 		if err := owner.Insert(e); err != nil {
 			// The upload then fails with a reason and keeps the local copy.

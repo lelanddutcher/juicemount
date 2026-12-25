@@ -215,7 +215,7 @@ func TestBoundEffectsPrivateRetirementFreshBody(t *testing.T) {
 	}
 	freshHandler := &JuiceMountHandler{store: fresh, sidecar: newSidecarCache()}
 	other := bytes.Repeat([]byte{'S'}, len(body))
-	freshHandler.sidecar.put(name, body, mt.Unix(), int64(len(body))) // weak fallback must not qualify bound generation
+	freshHandler.sidecar.put(name, body, mt.UnixNano(), int64(len(body))) // weak fallback must not qualify bound generation
 	successor := metadata.MakeEntry(name, false, int64(len(body)), mt, 902)
 	successor.Mode = 0644
 	if err := fresh.Insert(successor); err != nil {
@@ -507,7 +507,7 @@ func TestBoundEffectsDelayedInvalidationPreservesSuccessor(t *testing.T) {
 	mb.Get(name, int64(len(body)), fuseFile)
 	waitBody(body)
 	h := &JuiceMountHandler{store: db, memBuf: mb, sidecar: newSidecarCache()}
-	h.sidecar.put(name, body, mt.Unix(), int64(len(body)))
+	h.sidecar.put(name, body, mt.UnixNano(), int64(len(body)))
 	beforeMem, beforeSide := mb.captureEntry(name), h.sidecar.captureEntry(name)
 	paused := make(chan struct{})
 	resume := make(chan struct{})
@@ -531,7 +531,7 @@ func TestBoundEffectsDelayedInvalidationPreservesSuccessor(t *testing.T) {
 	if current == nil || current.Version.Incarnation == receipt.Published.Incarnation || current.Size != int64(len(body)) || current.Mtime.Unix() != mt.Unix() || current.Mode != 0600 {
 		t.Fatalf("successor %+v", current)
 	}
-	h.sidecar.put(name, successorBody, mt.Unix(), int64(len(body)))
+	h.sidecar.put(name, successorBody, mt.UnixNano(), int64(len(body)))
 	mb.Invalidate(name)
 	if err := os.WriteFile(fuseFile, successorBody, 0600); err != nil {
 		t.Fatal(err)
@@ -554,7 +554,7 @@ func TestBoundEffectsDelayedInvalidationPreservesSuccessor(t *testing.T) {
 	if got := db.LookupByPath(name); got == nil || got.Version != current.Version || got.Mode != 0600 {
 		t.Fatalf("successor mirror lost %+v", got)
 	}
-	if got, ok := h.sidecar.get(name, mt.Unix(), int64(len(body))); !ok || !bytes.Equal(got, successorBody) {
+	if got, ok := h.sidecar.get(name, mt.UnixNano(), int64(len(body))); !ok || !bytes.Equal(got, successorBody) {
 		t.Fatalf("successor sidecar %q %v", got, ok)
 	}
 	if got := mb.Get(name, int64(len(body)), fuseFile); !bytes.Equal(got, successorBody) {

@@ -8,6 +8,10 @@ import (
 // DeletePathsConditional removes a captured scoped-prune set only while every
 // row and selected directory membership still matches the observation.
 func (s *Store) DeletePathsConditional(entries []*Entry) error {
+	return s.deletePathsConditional(entries, false)
+}
+
+func (s *Store) deletePathsConditional(entries []*Entry, lost bool) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -133,6 +137,9 @@ func (s *Store) DeletePathsConditional(entries []*Entry) error {
 				}
 				s.removeFromChildrenIdx(e)
 				s.shadowEvictedLocked(e)
+				if lost {
+					s.markLostLocked(e)
+				}
 				s.subtreeRemoveLocked(e)
 				delete(s.pathCache, p)
 			}

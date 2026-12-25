@@ -1,0 +1,437 @@
+package nfs
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/internal/metrics"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
+)
+
+// ONE DATE PER SAVE.
+//
+// An application keeps the date of a file it saved, to the nanosecond, and says
+// "changed by another application" when it finds another one. So a save has one
+// date from the answer to its WRITE on: while it waits, through the upload,
+// after the next look at the server, after a restart and on other clients. Only
+// a write or an application that sets a date moves it.
+//
+// The date of a waiting save is the one of its local copy, read back after each
+// write. The copy keeps it across a restart, and the upload gives exactly it to
+// the server's file. An in-place write has the date JuiceFS gave it
+// (writeFile.operationDate). The mirror keeps both with their nanoseconds, and
+// calls them known only when the server has them.
+
+// ModTime is the date of the save.
+func (e *SpoolEntry) ModTime() time.Time {
+	if at := e.wanted.Load(); at != nil {
+		return *at
+	}
+	if at := e.date.Load(); at != nil {
+		return *at
+	}
+	return e.LastWrite()
+}
+
+// readDateLocked takes the date from the local copy, which was just written or
+// cut. The caller holds e.mu, or e is not published yet.
+func (e *SpoolEntry) readDateLocked() {
+	if e.file != nil {
+		if fi, err := e.file.Stat(); err == nil {
+			e.noteDate(fi.ModTime())
+			return
+		}
+	}
+	e.noteDate(time.Now())
+	e.keepDateLocked()
+}
+
+// noteDate: the bytes changed at that time, or the copy says so. It ends a date
+// that an application wanted before.
+func (e *SpoolEntry) noteDate(at time.Time) {
+	e.date.Store(&at)
+	e.wanted.Store(nil)
+}
+
+// keepDateLocked gives the local copy the date that the client saw, if
+// something other than a write moved it (punching a hole does).
+func (e *SpoolEntry) keepDateLocked() {
+	at := e.date.Load()
+	if at == nil || e.file == nil {
+		return
+	}
+	fi, err := e.file.Stat()
+	if err == nil && fi.ModTime().Equal(*at) {
+		return
+	}
+	if err == nil {
+		err = replacementFDSetMtime(int(e.file.Fd()), at.UnixNano())
+	}
+	if err != nil {
+		jmlog.Warn("spool: the local copy did not take its date", "path", e.nfsPath, "error", err.Error())
+	}
+}
+
+// restoreDate takes the date of a save from before the start.
+func (e *SpoolEntry) restoreDate() {
+	if fi, err := os.Lstat(e.spoolFile); err == nil {
+		e.noteDate(fi.ModTime())
+	}
+}
+
+// setDate gives the save the date an application chose. writingOnly: only while
+// the save is open for writing, when no upload can run; done=false otherwise.
+func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if writingOnly && (e.closed || e.shutdownSealed || e.file == nil) {
+		return false, nil
+	}
+	if e.replacement != nil {
+		// The accepted image is proven by its date too, so the copy keeps it and
+		// the server's file gets the wanted one at the end (settledDate). A stop
+		// of the app before that loses it.
+		e.wanted.Store(&t)
+		return true, nil
+	}
+	if e.file != nil {
+		err = replacementFDSetMtime(int(e.file.Fd()), t.UnixNano())
+	} else {
+		err = os.Chtimes(e.spoolFile, t, t)
+	}
+	if err == nil {
+		e.noteDate(t)
+	}
+	return true, err
+}
+
+// Chtimes applies the date of an NFS SETATTR (cp -p, ditto, Finder, touch). The
+// access time is not kept. mtime is zero when only the access time is set.
+func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
+	h := jc.handler
+	h.clearExclusiveCreate(name)
+	if mtime.IsZero() {
+		return nil
+	}
+	rel, err := writeRel(strings.TrimPrefix(name, "/"), false)
+	if err != nil {
+		return err
+	}
+	jfs := &juiceFS{handler: h, file: jc.file}
+	if row := h.store.LookupByPath(rel); row != nil && row.IsDir && (jc.file == 0 || h.store.SameFile(jc.file, row.Inode)) {
+		h.dateLater(rel, laterDate{at: mtime, file: row.Inode, dir: true})
+		return nil
+	}
+	var waiting *SpoolEntry
+	if spool := h.spool.Load(); spool != nil {
+		if save, ok := spool.LookupActive(rel); ok {
+			waiting = save
+			if jc.file != 0 && save.Inode() != 0 {
+				if err := jfs.checkHandle(rel, save.Inode()); err != nil {
+					return err
+				}
+			}
+			if done, err := save.setDate(mtime, true); done {
+				h.laterDates.drop(rel, nil)
+				return err
+			}
+		}
+	}
+	_, err = runNamespaceOperation(h, []string{rel}, func(op *namespaceOperation) (struct{}, error) {
+		op.what = "set the date"
+		if err := jfs.checkHandleName(rel); err != nil {
+			return struct{}{}, err
+		}
+		h.laterDates.drop(rel, nil)
+		return struct{}{}, h.setDate(op, rel, mtime, jc.file)
+	}, nil)
+	if waiting != nil && errors.Is(err, errFUSETimeout) {
+		// The upload holds the name. The save shows the date, and the server's
+		// file gets it from the end of the upload (settleDate) or after it.
+		later := laterDate{at: mtime, was: waiting.ModTime(), file: jc.file}
+		if later.file == 0 {
+			later.file = waiting.Inode()
+		}
+		if _, err := waiting.setDate(mtime, false); err != nil {
+			jmlog.Debug("the copy of a save that just ended took no date", "path", rel, "error", err.Error())
+		}
+		h.dateLater(rel, later)
+		return nil
+	}
+	return err
+}
+
+// setDate runs while op owns rel, so no upload of rel ends meanwhile: one that
+// already read the old date sees the new one at its end (Drainer.settleDate).
+// file is the number of the file that the date is for (0: the row's).
+func (h *JuiceMountHandler) setDate(op *namespaceOperation, rel string, mtime time.Time, file uint64) error {
+	if spool := h.spool.Load(); spool != nil {
+		if save, ok := spool.LookupActive(rel); ok {
+			_, err := save.setDate(mtime, false)
+			return err
+		}
+		if spool.HasPending(rel) || spool.ReadFault(rel) {
+			return nil // a save that this Mac cannot read now
+		}
+	}
+	return h.setServerDate(op, rel, mtime, file)
+}
+
+// setServerDate dates the server's file at rel, and only the file that is meant:
+// the mirror can be behind a teammate's new file at the name. So the file is
+// opened, its number is judged as for a WRITE (checkOpened), and the date goes
+// through what was opened.
+func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mtime time.Time, file uint64) error {
+	row := h.store.LookupByPath(rel)
+	if row == nil || row.IsDir || !row.Mode.IsRegular() || row.MtimeNsecKnown && row.NFSMtime().Equal(mtime) {
+		return nil
+	}
+	me, we := h.writeRoute()
+	if pin.IsOffline() || h.fusePath == "" && we == nil {
+		jmlog.Info("offline: the date of an uploaded file stays as it is", "path", rel)
+		return nil
+	}
+	if file == 0 {
+		file = row.Inode
+	}
+	listed := false // the row is of the file that gets the date
+	before := func(inode uint64) error {
+		if err := (&juiceFS{handler: h, file: file}).checkOpened(rel, inode); err != nil {
+			return err
+		}
+		if listed = h.store.SameFile(row.Inode, inode); listed {
+			// Marked first: the feed can bring the change before this returns.
+			h.store.NoteOwnContent(rel, row.Size, mtime)
+		}
+		return nil
+	}
+	got, err := h.dateOnServer(me, we, rel, mtime, false, before)
+	var refused *nfslib.NFSStatusError
+	if errors.As(err, &refused) {
+		return err // checkOpened: the handle's file is gone
+	}
+	if err = h.classifyBlipError(err); err != nil {
+		if errors.Is(err, errFUSETimeout) || errors.Is(err, errBackendBlip) || errors.Is(err, context.DeadlineExceeded) {
+			return err // the client sends it again
+		}
+		if errors.Is(err, syscall.ENOENT) && h.movedAway(row, 0) {
+			return os.ErrNotExist // it has another name now (SettleHandle)
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EROFS) && !errors.Is(err, syscall.ENOTSUP) {
+			if isInfraUnavailable(err) {
+				return errFUSETimeout
+			}
+			return err // not done
+		}
+		// As a mode that the server refuses (Chmod): the copy itself is right.
+		jmlog.Warn("the server did not take the date of a file", "path", rel, "error", err.Error())
+		return nil
+	}
+	op.mutated = true
+	if !listed {
+		return nil // the feed brings the row of this file
+	}
+	if err := h.store.SetOwnMtime(rel, row.Inode, got); err != nil {
+		return err
+	}
+	h.sidecar.retag(rel, got.UnixNano(), row.Size)
+	return nil
+}
+
+// dateOnServer gives the file or folder at rel the date at, if before accepts its
+// number, and returns the date that it has then.
+func (h *JuiceMountHandler) dateOnServer(me MetaEngine, we WriteEngine, rel string, at time.Time, dir bool, before func(inode uint64) error) (time.Time, error) {
+	if we != nil {
+		ctx, cancel := foregroundCtx()
+		defer cancel()
+		got, err := h.engineChtimes(ctx, me, we, rel, at, dir, before)
+		if err = foregroundErr(err); errors.Is(err, syscall.ESTALE) {
+			err = errFileReplaced // since the look at its number: the next try decides
+		}
+		return got, err
+	}
+	start := time.Now()
+	timer := time.NewTimer(mutationOpTimeout())
+	wait, depth, ok := acquireFUSEGate(nfsLstatGate, timer)
+	timer.Stop()
+	if !ok {
+		metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
+			0, wait, time.Since(start), metrics.FUSEOutcomeGateTimeout)
+		return time.Time{}, errFUSETimeout
+	}
+	defer func() { <-nfsLstatGate }()
+	got, err := dateOpenedFile(path.Join(h.fusePath, rel), at, dir, before)
+	metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
+		depth, wait, time.Since(start), metrics.FUSEOutcomeOK)
+	return got, err
+}
+
+// checkOpened is the rule for a change through jfs's handle when the file at
+// name was opened and has inode on the volume: a file that this client does not
+// mean is refused, and one that a teammate renamed is followed (OpenFile).
+func (jfs *juiceFS) checkOpened(name string, inode uint64) error {
+	jfs.handler.store.AdoptFileInode(name, jfs.file, inode)
+	return jfs.checkHandle(name, inode)
+}
+
+// testBeforeDate runs between the look at a file's number and the change of its
+// date (tests).
+var testBeforeDate func(name string)
+
+// testOpenedInode is the number of an opened file (tests with a volume that
+// cannot choose the numbers of its folders replace it).
+var testOpenedInode = func(_ string, fi os.FileInfo) uint64 { return statInode(fi) }
+
+// dateOpenedFile opens the file or folder at name and gives it the date at, if
+// before accepts its inode. It returns the date that the file has then.
+func dateOpenedFile(name string, at time.Time, dir bool, before func(inode uint64) error) (time.Time, error) {
+	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	f, err := os.OpenFile(name, os.O_RDONLY|flags, 0)
+	if errors.Is(err, os.ErrPermission) {
+		f, err = os.OpenFile(name, os.O_WRONLY|flags, 0)
+	}
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) { // a link has the name
+			if fi, lerr := os.Lstat(name); lerr == nil {
+				if berr := before(statInode(fi)); berr != nil {
+					err = berr
+				}
+			}
+		}
+		return time.Time{}, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := before(testOpenedInode(name, fi)); err != nil {
+		return time.Time{}, err
+	}
+	if !datable(fi.Mode(), dir) {
+		return time.Time{}, syscall.ESTALE
+	}
+	if testBeforeDate != nil {
+		testBeforeDate(name)
+	}
+	return dateFile(f, at)
+}
+
+func datable(mode os.FileMode, dir bool) bool { return mode.IsRegular() && !dir || mode.IsDir() && dir }
+
+// dateFile gives f the date at and returns the one that it has then: macFUSE can
+// cut it, and a date is called known only when the server has it.
+func dateFile(f *os.File, at time.Time) (time.Time, error) {
+	if err := replacementFDSetMtime(int(f.Fd()), at.UnixNano()); err != nil {
+		return time.Time{}, err
+	}
+	fi, err := testDateRead(f)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return fi.ModTime(), nil
+}
+
+var testDateRead = (*os.File).Stat // replaced by tests
+
+// engineChtimes is dateOpenedFile over the engine, which changes a file by its
+// number and answers with the date that the file has then.
+func (h *JuiceMountHandler) engineChtimes(ctx context.Context, me MetaEngine, we WriteEngine, rel string, at time.Time, dir bool, before func(inode uint64) error) (time.Time, error) {
+	a, ref, err := h.metaResolve(ctx, me, rel, false)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := before(ref.Ino); err != nil {
+		return time.Time{}, err
+	}
+	if !datable(a.Mode, dir) {
+		return time.Time{}, syscall.ESTALE
+	}
+	if testBeforeDate != nil {
+		testBeforeDate(rel)
+	}
+	return engineDate(ctx, we, ref, at)
+}
+
+func engineDate(ctx context.Context, we WriteEngine, ref NodeRef, at time.Time) (time.Time, error) {
+	a, err := we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrAtime | wire.SetAttrMtime, Atime: at, Mtime: at})
+	return a.Mtime, err
+}
+
+func (f *engineEffectFile) SetMtime(at time.Time) (time.Time, error) {
+	ctx, cancel := writeCtx()
+	defer cancel()
+	return engineDate(ctx, f.rt.we, f.ref, at)
+}
+
+// dateUploaded gives the uploaded file the date of its save, through the
+// descriptor f that wrote it, or by its number over the engine. It returns the
+// date that the file has then.
+func (d *Drainer) dateUploaded(rt drainRoute, f *os.File, name string, inode uint64, at time.Time) (time.Time, error) {
+	if testBeforeDate != nil {
+		testBeforeDate(name)
+	}
+	if f != nil {
+		return dateFile(f, at)
+	}
+	rel, err := d.engineRel(name)
+	if err != nil {
+		return time.Time{}, syscall.EINVAL
+	}
+	ctx, cancel := writeCtx()
+	defer cancel()
+	return engineDate(ctx, rt.we, NodeRef{Ino: inode, RelPath: rel}, at)
+}
+
+// waitingFileInfo is a save that waits for its upload, in a listing. row is the
+// date of its mirror row: the listing's cookie verifier hashes dates, and one
+// that moves with each WRITE would break a listing of several pages.
+type waitingFileInfo struct {
+	os.FileInfo
+	row time.Time
+}
+
+// settleDate runs at the end of an upload, while the drainer owns the name: an
+// application can have set the date after the upload read it.
+func (d *Drainer) settleDate(p *pendingDrain) {
+	e, ok := d.spool.index.Lookup(p.row.NFSPath)
+	if !ok || e.ID() != p.row.ID {
+		return
+	}
+	want := e.ModTime()
+	if want.Equal(p.asked) || p.exact && want.Equal(p.mtime) || p.mtime.IsZero() {
+		return
+	}
+	mark := func(at time.Time) {
+		if owner := d.spool.Meta().Owner(); owner != nil {
+			owner.NoteOwnContent(p.row.NFSPath, p.row.Size, at)
+		}
+	}
+	mark(want)
+	var got time.Time
+	var err error
+	switch {
+	case p.fd != nil:
+		got, err = dateFile(p.fd, want)
+	case p.engFD != nil:
+		got, err = p.engFD.SetMtime(want)
+	default:
+		return
+	}
+	if err != nil {
+		jmlog.Warn("drain: the server's file did not take the date of the save", "path", p.row.NFSPath, "error", err.Error())
+		return
+	}
+	if !got.Equal(want) {
+		mark(got)
+	}
+	p.mtime, p.exact = got, true
+}

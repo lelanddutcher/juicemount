@@ -114,8 +114,8 @@ func (s *Store) subscriptionEventProtected(evt MetadataEvent) (protected, active
 	if _, ok := o.inodes[evt.Inode]; ok && evt.Inode != 0 {
 		return true, true, nil
 	}
-	// Directory callbacks invalidate every cached slice mapping, even for an
-	// otherwise unrelated directory. A delete/rename may omit the type on wire.
+	// A directory callback drops the read caches of a whole subtree. A
+	// delete/rename may omit the type on wire.
 	if evt.IsDir {
 		return true, true, nil
 	}

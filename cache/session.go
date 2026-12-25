@@ -240,7 +240,7 @@ func (s *Session) Qualify(caller context.Context) error {
 		reader = created
 	}
 	if err == nil && reader != nil {
-		_, _, err = reader.revalidateMappingsForSession(ctx)
+		_, _, err = reader.revalidateMappingsForSession(ctx, epoch)
 	}
 	discardMappings := false
 	if errors.Is(err, ErrSliceMapping) {

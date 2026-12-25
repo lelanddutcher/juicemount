@@ -299,7 +299,7 @@ func (f *spoolReadFile) Close() error {
 
 // spoolFileInfo is the os.FileInfo returned by Stat/Lstat for a path
 // currently in the spool. Surfaces the entry's writtenEnd as Size()
-// and lastWrite as ModTime() so Finder sees the file growing in
+// and its date as ModTime() so Finder sees the file growing in
 // real time during a copy.
 type spoolFileInfo struct {
 	name  string
@@ -383,7 +383,7 @@ func spoolFileInfoForEntry(base string, e *SpoolEntry) *spoolFileInfo {
 		// (fio ftruncate up-front) over-reports here, which is acceptable: reads into
 		// the unfilled region hold/JUKEBOX or read zeros correctly, no truncation.
 		size:  e.WrittenEnd(),
-		mtime: e.LastWrite(),
+		mtime: e.ModTime(),
 		inode: e.Inode(),
 	}
 }

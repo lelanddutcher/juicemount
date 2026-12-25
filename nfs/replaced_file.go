@@ -171,7 +171,17 @@ func (h *JuiceMountHandler) movedAway(e *metadata.Entry, found uint64) bool {
 	if h.goneInodes.has(e.Inode) {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
+	wait := fuseStatTimeout()
+	if h.endedInodes.has(e.Inode) {
+		// This Mac took the name away itself, so no answer is an answer too. It
+		// must come before the request's own limit is up, or the program gets
+		// "try later" each time and waits as long as the server is away.
+		if pin.IsOffline() {
+			return false
+		}
+		wait = max(wait, mutationOpTimeout()) / 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	there, _, err := rc.OnVolume(ctx, e.Inode)
 	return there || (err != nil && !h.endedInodes.has(e.Inode))
@@ -611,6 +621,9 @@ func (f *cachedFile) successorFile(cause error) (*cachedFile, error) {
 	row, lease, err := f.handler.reopenReplaced(f.inode, name, cause)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			if f.handler.dropGhostSidecar(name) {
+				return nil, fmt.Errorf("%q: %w", name, fs.ErrNotExist) // macOS does without tags
+			}
 			err = errFileReplaced // the retry's lookup reports it gone
 		}
 		return nil, err

@@ -529,6 +529,10 @@ func (v *VFS) jmRefreshMsg(ctx meta.Context, r *utils.Buffer, out io.Writer) {
 		return
 	}
 	start := time.Now()
+	var idle jmWriterMark // patch 0045
+	if w, ok := v.writer.(*dataWriter); ok {
+		idle = w.jmIdleWriter(inode)
+	}
 	var attr Attr
 	if eno := m.JMRefreshOpenFile(ctx, inode, &attr); eno != 0 {
 		fail(eno)
@@ -540,6 +544,7 @@ func (v *VFS) jmRefreshMsg(ctx meta.Context, r *utils.Buffer, out io.Writer) {
 	plan := jmRefreshPlan{whole: true, why: "not a file"}
 	dr, isData := v.reader.(*dataReader)
 	if attr.Typ == meta.TypeFile && isData {
+		idle.takeLength(attr.Length)
 		if v.writer != nil {
 			if w := v.writer.GetLength(inode); w > length {
 				length = w // our own write in flight

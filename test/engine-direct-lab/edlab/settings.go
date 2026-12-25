@@ -21,7 +21,6 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
 )
 
@@ -162,23 +161,7 @@ func casePins(l *lab, r *result) {
 	parallel(8, files, func(i int) {
 		must(os.WriteFile(fmt.Sprintf("%s/%s/shot-%02d.mov", mate, dir, i), content(uint64(700+i), each*mib), 0o644), "pinned file")
 	})
-	cfg, _ := json.Marshal(map[string]any{
-		"redis_url":   "redis://" + os.Getenv("ED_PRINCIPAL") + ":" + secret("mac.pass") + "@" + proxyAddr(),
-		"fuse_path":   state + "/fuse",
-		"mount_point": appVolume, "volume_name": "lab", "listen_addr": fmt.Sprintf("127.0.0.1:%d", nfsPort),
-		"db_path": state + "/metadata.db", "cache_size": strconv.Itoa(cacheMiB), "metrics_addr": httpAddr,
-		"spool_enable": true, "spool_dir": state + "/spool", "engine_level": l.arm,
-	})
-	launch := func() {
-		must(os.MkdirAll(state, 0o700), "state folder")
-		must(os.WriteFile(state+"/app.json", cfg, 0o600), "app configuration")
-		l.run(binDir+"/jmapp", nil, []string{"JM_LAB_APP_CONFIG=" + state + "/app.json", "JM_NET_FORCE_CLASS=" + l.class(), "JM_NFS_AUTOREMOUNT=0"})
-		l.mount()
-		// The app lists what it pins through its own mount path.
-		must(os.MkdirAll(appVolume, 0o755), "mount folder")
-		must(unix.Mount(vol, appVolume, "", unix.MS_BIND, ""), "second mount path")
-	}
-	launch()
+	l.startApp(cacheMiB)
 	l.visible(fmt.Sprintf("%s/shot-%02d.mov", dir, files-1), each*mib)
 	pinned := dir
 	if l.broken {
@@ -216,7 +199,7 @@ func casePins(l *lab, r *result) {
 	clean := l.stop() // not a crash: the app can clear a lost FUSE mount only on macOS
 	r.check("the app stopped by itself", clean, "within 60 s: %v", clean)
 	cleanProcesses()
-	launch()
+	l.startApp(cacheMiB)
 	lost("after a restart", true)
 	l.rec.noErrors(r)
 	l.rec.report(r)

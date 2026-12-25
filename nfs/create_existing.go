@@ -92,7 +92,10 @@ func (c *existingCreates) found(name string) {
 }
 
 // LookupFound implements internal/nfs.LookupObserver.
-func (jfs *juiceFS) LookupFound(filename string) { jfs.handler.existingCreates.found(filename) }
+func (jfs *juiceFS) LookupFound(filename string) {
+	jfs.handler.existingCreates.found(filename)
+	jfs.handler.lookForGhosts(filename)
+}
 
 // nameTaken reports whether this Mac knows a file, folder or link at filename.
 // ask: a mirror row alone is not enough when the volume surely has no such file

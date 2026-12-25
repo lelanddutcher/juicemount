@@ -607,7 +607,7 @@ func (d *Drainer) awaitPublishedName(rt drainRoute, rel string) {
 func (d *Drainer) directSetTime(rt drainRoute, rel string, mtime time.Time) {
 	fi, err := d.nsStat(rt, rel, false)
 	if err == nil && !fi.ModTime().Equal(mtime) {
-		err = d.nsChtimes(rt, rel, mtime, mtime)
+		err = d.nsChtimes(rt, rel, statInode(fi), mtime)
 	}
 	if err != nil {
 		jmlog.Warn("drain: could not set the time of an adopted file", "path", rel, "error", err.Error())
@@ -708,8 +708,6 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		}
 	}
 	ph.mark_(&ph.chtimes)
-	// Metadata and Redis events store whole Unix seconds (as the stage path).
-	drainedMtime := time.Unix(mtime.Unix(), 0)
 	var sidecarBody []byte
 	if row.Size > 0 && row.Size <= sidecarMaxFile && cacheableMetaName(filepath.Base(row.NFSPath)) {
 		if len(row.SHA256) == 0 {
@@ -726,7 +724,7 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		}
 	}
 	keep = true
-	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: drainedMtime, fd: osf, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
+	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: mtime, exact: ofi.ModTime().Equal(mtime), fd: osf, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 	} else {
