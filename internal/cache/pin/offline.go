@@ -311,6 +311,13 @@ func WasOffline(since time.Time) bool {
 	return offlineEnded.After(since)
 }
 
+// OfflineEnded is when an offline time last ended, zero when there was none.
+func OfflineEnded() time.Time {
+	autoOfflineMu.RLock()
+	defer autoOfflineMu.RUnlock()
+	return offlineEnded
+}
+
 // OfflineSince is when the offline time that lasts now began, zero when online.
 func OfflineSince() time.Time {
 	autoOfflineMu.RLock()
