@@ -83,6 +83,7 @@ func TestNFSProbeResolvedOutcomesRemainAuthoritative(t *testing.T) {
 		{name: "missing stat", mounted: true, statErr: os.ErrNotExist, want: nfsMsgNotMounted, wantTable: true},
 		{name: "stat error", mounted: true, statErr: errors.New("io"), want: "stale: io", wantTable: true},
 		{name: "table error", tableErr: errors.New("query"), want: "stale: mount table unreadable: query", wantTable: true},
+		{name: "table error, no mount point", tableErr: errors.New("query"), statErr: os.ErrNotExist, want: nfsMsgNotMounted, wantTable: true},
 		{name: "absent mount", want: nfsMsgNotMounted, wantTable: true},
 		{name: "healthy", mounted: true, want: "ok", wantHealthy: true, wantTable: true},
 	}
