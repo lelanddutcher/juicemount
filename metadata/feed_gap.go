@@ -1008,8 +1008,9 @@ func (rc *RedisClient) readLateFolders() {
 // that rows are left.
 func (rc *RedisClient) movedAway(ctx context.Context, dirInode uint64, rows []*Entry) (proven map[string]bool, more bool, err error) {
 	proven = make(map[string]bool)
+	atOnce := namesPerRead()
 	for ; len(rows) > 0; rows = rows[min(len(rows), attrMGetChunk):] {
-		if len(proven) >= namesPerRead {
+		if len(proven) >= atOnce {
 			return proven, true, nil
 		}
 		chunk := rows[:min(len(rows), attrMGetChunk)]

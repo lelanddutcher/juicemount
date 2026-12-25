@@ -1767,7 +1767,8 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		rc.folderDecided(rc.folderInode(parentPath))
 		return ownedSpared, nil
 	}
-	if len(candidates) > namesPerRead {
+	atOnce := namesPerRead()
+	if len(candidates) > atOnce {
 		// Only some are dealt with in this read. Names that must stay do not
 		// keep the others from their turn.
 		rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
@@ -1883,8 +1884,8 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	// A FUSE-present-but-Redis-absent child means JuiceFS still has it; keep
 	// it. A timed-out Lstat means FUSE is degraded; don't prune (retry later).
 	if rc.fuseRoot != "" {
-		if len(candidates) > namesPerRead {
-			candidates, more = candidates[:namesPerRead], true
+		if len(candidates) > atOnce {
+			candidates, more = candidates[:atOnce], true
 		}
 		verified := candidates[:0]
 		lstatTimeouts := 0
@@ -2032,8 +2033,14 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 
 // namesPerRead is how many missing names one read of a folder deals with. The
 // next read follows by itself. On a far link a read has the turn alone, and
-// 1,000 questions to the mount take minutes.
-const namesPerRead = 200
+// 1,000 questions to the mount take minutes. Near the server each read lists the
+// whole folder again for less than a second of questions.
+func namesPerRead() int {
+	if onFarLink() {
+		return 200
+	}
+	return 2000
+}
 
 // lstatsAtOnce is how many names scopedPrune asks the local mount about at the
 // same time: half of what lstatGate lets through.

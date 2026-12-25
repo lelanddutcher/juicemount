@@ -1145,7 +1145,7 @@ func TestMountThatIsLateIsAskedAgainSoon(t *testing.T) {
 }
 
 // A folder with many missing names is read again and again, and each read asks
-// the mount about namesPerRead of them. It ends by itself, also when the mount
+// the mount about some of them on a far link. It ends by itself, also when the mount
 // goes on showing some.
 func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
 	for _, kind := range []string{"at any time", "in the minute", "the list comes in the order of the names"} {
@@ -1156,7 +1156,8 @@ func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
 				serveFromSQLiteVal = true
 				t.Cleanup(func() { serveFromSQLiteVal = was })
 			}
-			const missing, shown = 3*namesPerRead + 50, namesPerRead + 20
+			const atOnce = 200 // namesPerRead of a far link
+			const missing, shown = 3*atOnce + 50, atOnce + 20
 			l := newFeedLab(t)
 			name := func(i int) string { return fmt.Sprintf("f%04d.mov", i) }
 			for i := range missing {
@@ -1167,7 +1168,7 @@ func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
 			l.wait("all files", func() bool { return rows() == missing+1 })
 			newLateClock(l.rc)
 			if outage {
-				outageIsOver(l.rc, 0)
+				outageIsOver(l.rc, farNewsFirst+time.Second)
 			}
 			var asked, reads atomic.Int32
 			mountSays(t, l, func(p string) (os.FileInfo, error) {
@@ -1187,10 +1188,11 @@ func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
 			next := 0
 			look := requeueFunc(func(uint64) { next++ })
 			l.rc.keyspaceRequeue.Store(&look)
+			driveNetprofileHighLatency(t)
 			if err := l.rc.reconcileDir(10); err != nil {
 				t.Fatal(err)
 			}
-			if asked.Load() != namesPerRead || next != 1 {
+			if asked.Load() != atOnce || next != 1 {
 				t.Fatalf("the mount was asked about %d names, and %d reads follow", asked.Load(), next)
 			}
 			if records > attrMGetChunk+1 { // no proofs that this read has no use for
@@ -1212,6 +1214,30 @@ func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
 				t.Error("nobody looks at the rest again")
 			}
 		})
+	}
+}
+
+// Near the server a read asks about many: each read lists the whole folder again.
+func TestFolderReadNearTheServerAsksAboutManyNames(t *testing.T) {
+	const missing = 1000
+	settleNetprofileLAN(t)
+	l := newFeedLab(t)
+	name := func(i int) string { return fmt.Sprintf("f%04d.mov", i) }
+	for i := range missing {
+		l.tree.put(10, name(i), feedChild{inode: uint64(1000 + i), size: 1})
+	}
+	l.start()
+	rows := func() int { rows, _ := l.rc.store.ListChildren("media"); return len(rows) }
+	l.wait("all files", func() bool { return rows() == missing+1 })
+	mountSays(t, l, func(string) (os.FileInfo, error) { return nil, os.ErrNotExist })
+	for i := range missing {
+		l.tree.trash(10, name(i))
+	}
+	if err := l.rc.reconcileDir(10); err != nil {
+		t.Fatal(err)
+	}
+	if n := rows(); n != 1 {
+		t.Errorf("%d names are left after one read, want 1", n)
 	}
 }
 
