@@ -771,6 +771,7 @@ func TestManyFoldersAndABusyTeammate(t *testing.T) {
 		for i := range lateFolderMax {
 			l.tree.del(uint64(1000+i), "x.mov")
 		}
+		time.Sleep(5 * time.Second)
 		l.up()
 		for s := range 900 { // 90 s
 			for i := range 3 {
@@ -803,7 +804,7 @@ func TestSilentMountIsAskedForMinutes(t *testing.T) {
 	rc.keyspaceRequeue.Store(&look)
 	start := clock.at
 	var waits []time.Duration
-	for {
+	for len(waits) < 20 {
 		rc.askMountAgain(10)
 		if clock.waiting() == 0 {
 			break
@@ -1151,7 +1152,9 @@ func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			outage := kind == "in the minute"
 			if kind == "the list comes in the order of the names" { // and the ones that must stay are the first
-				t.Setenv("JM_SERVE_FROM_SQLITE", "1")
+				was := serveFromSQLite() // it reads its variable once
+				serveFromSQLiteVal = true
+				t.Cleanup(func() { serveFromSQLiteVal = was })
 			}
 			const missing, shown = 3*namesPerRead + 50, namesPerRead + 20
 			l := newFeedLab(t)
@@ -1178,6 +1181,8 @@ func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
 			for i := range missing {
 				l.tree.trash(10, name(i))
 			}
+			records := 0
+			l.rc.testReadAttrs = func(keys []string) ([]interface{}, error) { records += len(keys); return l.tree.readAttrs(keys) }
 			feed := l.rc.keyspaceRequeue.Load()
 			next := 0
 			look := requeueFunc(func(uint64) { next++ })
@@ -1188,6 +1193,10 @@ func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
 			if asked.Load() != namesPerRead || next != 1 {
 				t.Fatalf("the mount was asked about %d names, and %d reads follow", asked.Load(), next)
 			}
+			if records > attrMGetChunk+1 { // no proofs that this read has no use for
+				t.Errorf("the server was asked for %d records", records)
+			}
+			l.rc.testReadAttrs = l.tree.readAttrs
 			l.rc.keyspaceRequeue.Store(feed)
 			(*feed)(10)
 			l.wait("the names that the mount does not show are gone", func() bool { return rows() <= shown+1+5 })
