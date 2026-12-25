@@ -37,7 +37,7 @@ type saveMac struct {
 	leaving atomic.Bool // the kernel: the unmount runs
 	asked   atomic.Int32
 	gone    []mounttable.MountEntry
-	over    bool
+	ended   bool
 }
 
 // macOS runs a step of the simulated Mac.
@@ -97,7 +97,7 @@ func newSaveMacIdle(t *testing.T, idle string) *saveMac {
 		m.asked.Add(1)
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.over {
+		if m.ended {
 			return jmnfs.VolumeUnknown
 		}
 		return volumeState()
@@ -111,7 +111,7 @@ func newSaveMacIdle(t *testing.T, idle string) *saveMac {
 	t.Cleanup(func() {
 		_ = srv.Stop()
 		drainer.Stop(10 * time.Second)
-		m.macOS(func() { m.over = true }) // a question can still be on its way
+		m.macOS(func() { m.ended = true }) // a question can still be on its way
 		globalMu.Lock()
 		globalSpool = nil
 		globalMu.Unlock()
@@ -171,14 +171,25 @@ func (m *saveMac) write(fh, body []byte, off int) uint32 {
 	})
 }
 
+// tryLater sends a call again while the server answers "try later", as macOS does. This
+// client reports that answer as os.ErrInvalid.
+func (m *saveMac) tryLater(call func() error) {
+	m.t.Helper()
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		err := call()
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, os.ErrInvalid) || time.Now().After(end) {
+			m.t.Fatal(err)
+		}
+	}
+}
+
 // file makes a new file with body. sent: it is on the server.
 func (m *saveMac) file(name string, body []byte, sent bool) []byte {
 	m.t.Helper()
-	f, err := m.v.OpenFile("/"+name, 0o644)
-	if err != nil {
-		m.t.Fatal(err)
-	}
-	_ = f
+	m.tryLater(func() error { _, err := m.v.OpenFile("/"+name, 0o644); return err })
 	_, fh, err := m.v.Lookup("/" + name)
 	if err != nil {
 		m.t.Fatal(err)
@@ -207,9 +218,10 @@ func (m *saveMac) again(name string, body []byte) []byte {
 	if err != nil {
 		m.t.Fatal(err)
 	}
-	if _, err := m.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}}); err != nil {
-		m.t.Fatal(err)
-	}
+	m.tryLater(func() error {
+		_, err := m.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}})
+		return err
+	})
 	if st := m.write(fh, body, 0); st != 0 {
 		m.t.Fatalf("WRITE: %d", st)
 	}
@@ -307,8 +319,11 @@ func TestHowTheVolumeLeftDecidesAboutASave(t *testing.T) {
 	}{
 		"an ordinary eject": {func(m *saveMac) { m.macOS(func() { m.unmount(); m.goodbye.Store(true) }) }, true},
 		"its goodbye comes late": {func(m *saveMac) {
+			before := m.asked.Load()
 			m.byForce()
-			time.AfterFunc(1200*time.Millisecond, func() { m.goodbye.Store(true) }) // the question comes after 1 s
+			m.until("the question", func() bool { return m.asked.Load() > before })
+			time.Sleep(60 * time.Millisecond)
+			m.goodbye.Store(true)
 		}, true},
 		"an ordinary eject, then Mount Now": {func(m *saveMac) {
 			m.macOS(func() { m.unmount(); m.goodbye.Store(true) })
@@ -410,13 +425,13 @@ func TestALateWriteOfACutSaveGoesNowhere(t *testing.T) {
 // The monitor has seen that the volume is gone. A save is judged then, also one that the
 // silence would end later, or never.
 func TestTheMonitorsEjectJudgesTheSaves(t *testing.T) {
-	m := newSaveMacIdle(t, "3")
+	m := newSaveMacIdle(t, "5")
 	m.over("clip.mov")
 	began := time.Now()
 	m.byForce()
 	volumeEjection{globalMountFlights}.Eject("")
 	m.oldStays("clip.mov")
-	if took := time.Since(began); took > 2500*time.Millisecond {
+	if took := time.Since(began); took > 4*time.Second {
 		t.Errorf("after %v", took)
 	}
 }
