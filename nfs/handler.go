@@ -4801,7 +4801,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 				// #100: a ._ AppleDouble sidecar read must never JUKEBOX-hold an
 				// in-flight sparse hole (the Quarantine getxattr-during-fsetxattr
 				// self-read → ~73s hang). Detect it once here.
-				isAppleDouble: strings.HasPrefix(path.Base(filename), "._"),
+				isAppleDouble: neverHeld(filename),
 			}, nil
 		}
 	}

@@ -20,6 +20,9 @@ import (
 // other number of the file leads to the id. JuiceFS never gives a number to a
 // second file, so a volume inode is of one file for good.
 //
+// Programs see one number of a file for as long as this export lives: the first that
+// they saw (ShownInode).
+//
 // The entry of a local number lives and ends with the handle that carries it
 // (syntheticHandles): no handle that still leads to a file loses its entry. An
 // entry of a volume inode is made only when a save of a file that had one is
@@ -41,6 +44,7 @@ type fileIdentities struct {
 	volume map[uint64]uint64 // later volume inode -> file id
 	newest map[uint64]uint64 // file id -> the file's inode now, if it is another
 	apart  map[uint64]uint64 // local number of a file whose inode another row holds -> that inode
+	shown  map[uint64]uint64 // file id -> the local number under which programs saw the file first
 }
 
 // of returns the id of inode's file, or inode itself and false while only a
@@ -82,8 +86,15 @@ func (f *fileIdentities) onVolume(inode uint64) (now uint64, known bool) {
 
 // forget drops what is known for a local number. The caller logs it.
 func (f *fileIdentities) forget(inode uint64) {
-	delete(f.local, inode)
+	f.dropLocal(inode)
 	delete(f.apart, inode)
+}
+
+func (f *fileIdentities) dropLocal(inode uint64) {
+	if id, _ := f.of(inode); f.shown[id] == inode {
+		delete(f.shown, id)
+	}
+	delete(f.local, inode)
 }
 
 func set(m *map[uint64]uint64, key, value uint64) {
@@ -96,10 +107,15 @@ func set(m *map[uint64]uint64, key, value uint64) {
 // noteFileLocked is NoteFileInode for a caller that holds s.mu. Without a name
 // it leaves out a local number that no handle carries.
 func (s *Store) noteFileLocked(name string, inode, volumeInode uint64) {
+	s.noteNumbersLocked(name, inode, volumeInode, s.hasRowLocked(inode))
+}
+
+// noteNumbersLocked does it. seen: programs see the file as inode, by its name.
+func (s *Store) noteNumbersLocked(name string, inode, volumeInode uint64, seen bool) {
 	if inode <= 1 || volumeInode <= 1 || volumeInode&localInode != 0 {
 		return
 	}
-	changes := s.fileInodes.sameFile(inode, volumeInode)
+	changes := s.fileInodes.sameFile(inode, volumeInode, seen)
 	if len(changes) == 0 {
 		return
 	}
@@ -124,22 +140,27 @@ type identityChange struct {
 }
 
 // sameFile returns the changes that make inode and volumeInode, the volume's number of
-// it, numbers of one file.
-func (f *fileIdentities) sameFile(inode, volumeInode uint64) []identityChange {
+// it, numbers of one file. seen: programs see it as inode, and go on with that if it is
+// a local number (ShownInode).
+func (f *fileIdentities) sameFile(inode, volumeInode uint64, seen bool) []identityChange {
 	to, _ := f.of(volumeInode)
+	local := []identityChange{{logLocalSet, inode, to}}
+	if _, other := f.shown[to]; seen && !other {
+		local = append(local, identityChange{logShownSet, to, inode})
+	}
 	if was, ok := f.apart[inode]; ok {
 		if was == volumeInode {
 			return nil
 		}
 		// A save of this file was uploaded as a new one.
-		return []identityChange{{logApartDrop, inode, 0}, {logLocalSet, inode, to}}
+		return append([]identityChange{{logApartDrop, inode, 0}}, local...)
 	}
 	file, known := f.of(inode)
 	if file == to {
 		return nil
 	}
 	if !known {
-		return []identityChange{{logLocalSet, inode, to}}
+		return local
 	}
 	return []identityChange{{logNewestSet, file, f.now(to)}, {logVolumeSet, to, file}}
 }
@@ -150,7 +171,7 @@ func (f *fileIdentities) apply(kind byte, a, v uint64) bool {
 	case logLocalSet:
 		set(&f.local, a, v)
 	case logLocalDrop:
-		delete(f.local, a)
+		f.dropLocal(a)
 	case logVolumeSet:
 		set(&f.volume, a, v)
 	case logNewestSet:
@@ -159,6 +180,8 @@ func (f *fileIdentities) apply(kind byte, a, v uint64) bool {
 		set(&f.apart, a, v)
 	case logApartDrop:
 		delete(f.apart, a)
+	case logShownSet:
+		set(&f.shown, a, v)
 	default:
 		return false
 	}
@@ -178,7 +201,7 @@ func (s *Store) logUploads(items []DrainCommitItem, results []DrainCommitResult)
 	for i, it := range items {
 		landed := backingInode(it.BackingIdentity)
 		if e := s.pathCache[it.NFSPath]; results[i].Done && e != nil && landed > 1 {
-			s.logIdentitiesLocked(s.fileInodes.sameFile(it.saveInode(e.Inode), landed))
+			s.logIdentitiesLocked(s.fileInodes.sameFile(it.saveInode(e.Inode), landed, true))
 		}
 	}
 }
@@ -216,7 +239,7 @@ func (s *Store) noteApartLocked(name string, inode, volumeInode uint64) {
 		return
 	}
 	s.recordSyntheticHandleLocked(inode, name)
-	delete(s.fileInodes.local, inode)
+	s.fileInodes.dropLocal(inode)
 	set(&s.fileInodes.apart, inode, volumeInode)
 	s.logHandleLocked(logLocalDrop, inode, 0, "")
 	s.logHandleLocked(logApartSet, inode, volumeInode, "")
@@ -243,29 +266,43 @@ func backingInode(identity string) uint64 {
 }
 
 // ShownInode is the number under which programs on this Mac see the file of
-// inode: its id, so that a save which puts a new inode at the name does not
-// change the number. An NFS client takes a file whose number changes for another
-// file, and a program that has it open gets "stale file handle". The handle, the
+// inode: the first that they saw. A file that was on the volume has its id, also
+// after a save put a new inode at the name. A file that was made here has the local
+// number of its first save, also after its upload. An NFS client takes a file whose
+// number changes for another file: a program that has it open gets "stale file
+// handle", and SQLite refuses each further change of a database. The handle, the
 // attributes and the folder listing of a name all have this number.
 // It lives as long as the export: after a stop every handle is new. After a crash with
 // the mount still there the handle log brings it back (handle_log.go).
 //
-// Not while another row has it: the volume can still have the former version, under
-// another name. A local number is shown as it is.
+// A row that has a local number shows that. No number is shown for two rows: while
+// another row has the shown number, or the file's present inode, inode is the former
+// version, which the volume can still have under another name, and is shown as it is.
 func (s *Store) ShownInode(inode uint64) uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if len(s.fileInodes.volume) == 0 || inode&localInode != 0 {
+	f := &s.fileInodes
+	if inode&localInode != 0 || (len(f.volume) == 0 && len(f.shown) == 0) {
 		return inode
 	}
-	id, _ := s.fileInodes.of(inode)
-	if id == inode || id&localInode != 0 {
+	id, _ := f.of(inode)
+	number, born := f.shown[id]
+	if !born {
+		number = id
+	}
+	if number == inode || s.hasRowLocked(number) {
 		return inode
 	}
-	if row := s.inodeCache[id]; row != nil && row.Inode == id && s.pathCache[row.Path] == row {
+	if now := f.now(id); born && now != inode && s.hasRowLocked(now) {
 		return inode
 	}
-	return id
+	return number
+}
+
+// hasRowLocked reports that a listed name has inode as its own number.
+func (s *Store) hasRowLocked(inode uint64) bool {
+	row := s.inodeCache[inode]
+	return row != nil && row.Inode == inode && s.pathCache[row.Path] == row
 }
 
 func (s *Store) sameFileLocked(a, b uint64) bool {
@@ -297,6 +334,18 @@ func (s *Store) FileOnVolume(inode uint64) (uint64, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.fileInodes.onVolume(inode)
+}
+
+// volumeInodeOf is FileOnVolume for a number that is not apart. The row with the
+// volume's inode can be a save's then, and the number never means that.
+func (s *Store) volumeInodeOf(inode uint64) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, apart := s.fileInodes.apart[inode]; apart {
+		return inode
+	}
+	now, _ := s.fileInodes.onVolume(inode)
+	return now
 }
 
 // SetClientsKept records that this start serves the NFS export of the start

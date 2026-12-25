@@ -21,6 +21,11 @@
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients
   answered "Stale file handle" from then on.
+- A program can make a database, a catalog or a library on the volume and keep it
+  open. The new file got another number after its first upload, and SQLite then
+  refused each further change ("attempt to write a readonly database"). A file now
+  keeps its first number for as long as the volume is mounted: by its name, for a
+  program that has it open and in the list of the folder.
 - After such a save an open program could still read the old bytes of the file
   for some seconds. The app now closes the replaced file when the upload ends.
 - When a Mac's disk is full and a program sends only some of the refused parts

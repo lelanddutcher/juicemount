@@ -5920,7 +5920,7 @@ func handleResidencyHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.Exists = true
-	in := entry.Inode
+	in := volumeInode(entry.Inode) // the row can still have the number from before the upload
 	resp.Inode = &in
 	resp.Total = entry.Size
 
@@ -6005,7 +6005,7 @@ func handleLookupHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.Exists = true
-	in := entry.Inode
+	in := volumeInode(entry.Inode) // the row can still have the number from before the upload
 	resp.Inode = &in
 	resp.NASRelPath = &rel
 	isDir := entry.IsDir
@@ -6117,6 +6117,20 @@ func parseInodeQuery(w http.ResponseWriter, r *http.Request) (uint64, bool) {
 	return inode, true
 }
 
+// volumeInode is the volume's inode of the file that programs on this Mac see as
+// inode. A file that was made here keeps its local number for them after the upload
+// (metadata.Store.ShownInode), and what is kept for a file has the volume's inode.
+func volumeInode(inode uint64) uint64 {
+	globalMu.Lock()
+	store := globalStore
+	globalMu.Unlock()
+	if store == nil || inode&(1<<63) == 0 {
+		return inode
+	}
+	now, _ := store.FileOnVolume(inode)
+	return now
+}
+
 // handleDerivativesHTTP serves GET /derivatives?inode=N (contract JM-14): the
 // derivative MANIFEST for one asset — which machine-derived artifacts exist,
 // their status/producer/version/integrity-hash, and (for blob kinds) the
@@ -6133,6 +6147,7 @@ func handleDerivativesHTTP(w http.ResponseWriter, r *http.Request) {
 	globalMu.Unlock()
 
 	resp := derivativesResponse{Inode: inode, Derivatives: []derivatives.DerivRow{}}
+	inode = volumeInode(inode)
 	if ds == nil {
 		// No index wired (pre-Start / post-Stop / open failed) ⇒ fail closed.
 		writeContractJSON(w, resp)
@@ -6282,9 +6297,10 @@ func handleDerivativesBatchHTTP(w http.ResponseWriter, r *http.Request) {
 		// ds == nil is pre-Start / post-Stop / open-failed ⇒ fail closed with
 		// the same empty shape an unknown inode gets, never a guess or a 500.
 		if ds != nil {
-			if known, srcHash := ds.Known(inode); known {
+			at := volumeInode(inode)
+			if known, srcHash := ds.Known(at); known {
 				entry.SourceHash = srcHash
-				rows, err := ds.Manifest(inode)
+				rows, err := ds.Manifest(at)
 				if err != nil {
 					jmlog.Warn("derivatives batch manifest query failed",
 						"inode", inode, "error", err.Error())
@@ -6371,7 +6387,7 @@ func handleMetadataHTTP(w http.ResponseWriter, r *http.Request) {
 		writeContractJSON(w, resp) // fail closed ⇒ exists:false, tech:null
 		return
 	}
-	tm, err := ds.Metadata(inode, kind)
+	tm, err := ds.Metadata(volumeInode(inode), kind)
 	if err != nil {
 		jmlog.Warn("metadata query failed", "inode", inode, "kind", kind, "error", err.Error())
 		writeContractJSON(w, resp)
@@ -6789,8 +6805,11 @@ func handleDerivativesRegisterHTTP(w http.ResponseWriter, r *http.Request) {
 				srcPath = e.Path
 			}
 		}
-		var realInode uint64
-		if srcPath != "" {
+		realInode, uploaded := store.FileOnVolume(req.Inode)
+		if !uploaded {
+			realInode = 0
+		}
+		if realInode == 0 && srcPath != "" {
 			if e := store.LookupByPath(srcPath); e != nil && e.Inode&(1<<63) == 0 {
 				realInode = e.Inode
 			}
@@ -6801,13 +6820,14 @@ func handleDerivativesRegisterHTTP(w http.ResponseWriter, r *http.Request) {
 			Inode:     req.Inode,
 			RealInode: realInode,
 			Path:      srcPath,
-			Message: "inode is a transient pre-drain identifier, not a backend inode " +
-				"(high bit set). Registering under it would key the derivative to an " +
-				"identifier that ceases to exist. If real_inode is set, rewrite the blob " +
-				"under that inode's derivative directory and register with it. If it is " +
-				"absent the source has not reconciled yet: re-list the parent directory " +
-				"to force a fresh READDIR — a cached stat can hold a stale identifier " +
-				"indefinitely — then take the inode again.",
+			Message: "inode is a local number of this Mac, not a backend inode " +
+				"(high bit set). A file that was made here keeps it on the mount, also " +
+				"after its upload, until the volume is mounted again. Registering under " +
+				"it would key the derivative to an identifier that ceases to exist. If " +
+				"real_inode is set, rewrite the blob under that inode's derivative " +
+				"directory and register with it. If it is 0 the file is not uploaded " +
+				"yet: ask again after the upload; stat and READDIR give the same local " +
+				"number then, and this answer has real_inode.",
 		})
 		return
 	}
@@ -7154,6 +7174,7 @@ func handleBlobHTTP(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = "proxy" // the only blob kind /blob serves today.
 	}
+	inode = volumeInode(inode)
 	globalMu.Lock()
 	ds := globalDerivStore
 	tc := globalThumbCache
@@ -7408,7 +7429,7 @@ func handleAssertionsGet(w http.ResponseWriter, r *http.Request) {
 	// inode/path → asset_key via the accelerator column.
 	if assetKey == "" && inode != 0 {
 		resp.Inode = inode
-		if k, err := ds.AssetKeyForInode(inode); err == nil {
+		if k, err := ds.AssetKeyForInode(volumeInode(inode)); err == nil {
 			assetKey = k
 		}
 	}

@@ -51,7 +51,8 @@ func (s *Store) savedInode(it DrainCommitItem, row *Entry) uint64 {
 	if landed <= 1 || !row.Mode.IsRegular() {
 		return row.Inode
 	}
-	// A local number stays: programs see it, until a feed reads the folder. A number
+	// A local number stays until a feed reads the folder. Programs see it after that
+	// too (ShownInode). A number
 	// of the volume is the replaced file's when the save made a new one. Programs go
 	// on with the old number (ShownInode), but what is cached and open under it here
 	// has the old bytes.
@@ -310,7 +311,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		if ok {
 			save = it.saveInode(e.Inode)
 		}
-		s.noteFileLocked(it.NFSPath, save, backingInode(it.BackingIdentity))
+		s.noteNumbersLocked(it.NFSPath, save, backingInode(it.BackingIdentity), true)
 		if ok && exactSize && it.MtimeExact {
 			s.noteOwnDate(e, inodes[it.NFSPath], it.Size, it.Mtime)
 		}

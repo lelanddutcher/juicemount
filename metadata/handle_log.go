@@ -33,6 +33,7 @@ const (
 	logNewestSet     = 'N' // file id a -> inode now b
 	logApartSet      = 'A' // local number a -> volume inode b
 	logApartDrop     = 'a'
+	logShownSet      = 'S'      // file id a -> the local number b that programs see
 	handleLogRewrite = 64 << 20 // rewrite the log from memory when it is this large
 )
 
@@ -139,6 +140,9 @@ func (s *Store) rewriteHandleLogLocked(path string) error {
 	}
 	for a, v := range f.apart {
 		b = appendHandleRecord(b, logApartSet, a, v, "")
+	}
+	for a, v := range f.shown {
+		b = appendHandleRecord(b, logShownSet, a, v, "")
 	}
 	tmp := path + ".new"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
