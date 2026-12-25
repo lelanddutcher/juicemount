@@ -172,6 +172,12 @@ func TestAListGoesOnAfterARestart(t *testing.T) {
 	if !errors.As(err, &status) || status.NFSStatus != NFSStatusIO {
 		t.Fatalf("a cookie that nobody knows: %v, want an I/O error", err)
 	}
+
+	// In a folder that is empty now, no file can be missed: rm -r goes on.
+	h.lists, fs.names = &DirLists{}, nil
+	if names, _, eof, err := readPage(t, h, cookie, 1024); err != nil || len(names) != 0 || !eof {
+		t.Fatalf("the rest of an empty folder: %v, %v, %v", names, eof, err)
+	}
 }
 
 // rm -r: the program deletes what it has listed and reads on, while another
@@ -226,6 +232,34 @@ func TestAnOlderReadDoesNotReplaceANewerList(t *testing.T) {
 	if err != nil || !slices.Contains(rest, "made-between") {
 		t.Fatalf("the second list misses a file that was there before it began: %v, %v", rest, err)
 	}
+}
+
+// The same race, seen from the first program: the last name that its page shows
+// went away before the second program began. It goes on after that name.
+func TestAnOlderReadGoesOnAfterANameThatWent(t *testing.T) {
+	fs, h := newFolder(files(60)...)
+	page, _, _, err := readPage(t, h, 0, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.lists = &DirLists{}
+	last := len(page) - 3 // place of the last name in fs.names
+	fs.onRead = func([]string) {
+		fs.onRead = nil
+		fs.names = slices.Delete(files(60), last, last+1)
+		if _, _, _, err := readPage(t, h, 0, 1024); err != nil {
+			t.Error(err)
+		}
+	}
+	_, cookie, _, err := readPage(t, h, 0, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest, err := readRest(t, h, cookie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNames(t, rest, files(60)[last+1:])
 }
 
 // A list that starts shows the folder of now, whatever verifier it brings.
