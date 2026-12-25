@@ -285,6 +285,32 @@ func TestANewListReadsTheFolder(t *testing.T) {
 	}
 }
 
+// Hashing all names of a large folder costs more than a page. A list from start
+// to end does not need it, and the other lists need it once.
+func TestAListHashesTheFolderOnceAtMost(t *testing.T) {
+	_, h := newFolder(files(200)...)
+	if _, err := readRest(t, h, 0); err != nil {
+		t.Fatal(err)
+	}
+	l := h.lists.folder([]byte{1}).listed
+	if l.cookies != nil {
+		t.Fatal("a list from start to end hashed the folder")
+	}
+	if _, err := readRest(t, h, nameCookie("f00001.mov")); err != nil {
+		t.Fatal(err)
+	}
+	if len(l.cookies) != 200 {
+		t.Fatalf("%d cookies are kept", len(l.cookies))
+	}
+	first := &l.cookies[0]
+	if _, err := readRest(t, h, nameCookie("f00002.mov")); err != nil {
+		t.Fatal(err)
+	}
+	if &l.cookies[0] != first {
+		t.Fatal("the folder was hashed again")
+	}
+}
+
 // The folder was renamed in the middle of a list. The kept entries carry the old
 // path, so they are read again.
 func TestAListGoesOnInARenamedFolder(t *testing.T) {
@@ -380,8 +406,10 @@ func TestFolderListsForgetTheOldestFolder(t *testing.T) {
 		}
 		return e
 	}
-	add := func(folder string, n int) { d.add([]byte(folder), folder, newListed(entries(n)), uint64(n), d.begin()) }
-	known := func(folder string) bool { e, _ := d.newest([]byte(folder), folder); return e.entries != nil }
+	add := func(folder string, n int) {
+		d.add([]byte(folder), folder, &listed{entries: entries(n)}, uint64(n), d.begin())
+	}
+	known := func(folder string) bool { e, _ := d.newest([]byte(folder), folder); return e != nil }
 	add("a", 300)
 	add("b", 300)
 	add("c", 300)
@@ -440,13 +468,13 @@ func TestFolderListsAreSwept(t *testing.T) {
 	}
 	l := h.lists.folder([]byte{1})
 	h.lists.Sweep(time.Minute)
-	if l.listed.entries == nil {
+	if l.listed == nil {
 		t.Fatal("a list in use was dropped")
 	}
 	l.used = time.Now().Add(-time.Hour)
 	h.lists.Sweep(time.Minute)
-	if l.listed.entries != nil || l.length() != 60 {
-		t.Fatalf("after an hour: %d entries, %d names", len(l.listed.entries), l.length())
+	if l.listed != nil || l.length() != 60 {
+		t.Fatalf("after an hour: dropped %v, %d names", l.listed == nil, l.length())
 	}
 	l.used = time.Now().Add(-25 * time.Hour)
 	h.lists.Sweep(time.Minute)

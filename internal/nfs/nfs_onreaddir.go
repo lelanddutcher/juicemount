@@ -75,6 +75,7 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 		maxBytes += readDirEntryMaxBytes(c.Name())
 		if maxBytes > obj.Count || len(entities) > maxEntities {
 			eof = false
+			list.stop(i)
 			break
 		}
 
@@ -82,7 +83,7 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 		entities = append(entities, readDirEntity{
 			FileID: attrs.Fileid,
 			Name:   []byte(c.Name()),
-			Cookie: list.cookies[i],
+			Cookie: nameCookie(c.Name()),
 			Next:   true,
 		})
 	}
@@ -135,16 +136,16 @@ func parentFileID(fs billy.Filesystem, p []string) uint64 {
 
 // dirEntries returns the entries of a folder in the order of a list: the newest
 // list that is known, or, for a list that starts, the folder of now.
-func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool) (listed, uint64, error) {
+func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool) (*listed, uint64, error) {
 	// figure out what directory it is.
 	fs, p, err := userHandle.FromHandle(fsHandle)
 	if err != nil {
-		return listed{}, 0, &NFSStatusError{NFSStatusStale, err}
+		return nil, 0, &NFSStatusError{NFSStatusStale, err}
 	}
 
 	path := fs.Join(p...)
 	if !start {
-		if kept, verifier := lists.newest(fsHandle, path); kept.entries != nil {
+		if kept, verifier := lists.newest(fsHandle, path); kept != nil {
 			// S6 grader: this paged READDIR(PLUS) was served from the list that
 			// is kept — no fs.ReadDir ran. During a scroll, a high share of
 			// these is the goal.
@@ -161,9 +162,9 @@ func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool
 	contents, err := fs.ReadDir(path)
 	if err != nil {
 		if os.IsPermission(err) {
-			return listed{}, 0, &NFSStatusError{NFSStatusAccess, err}
+			return nil, 0, &NFSStatusError{NFSStatusAccess, err}
 		}
-		return listed{}, 0, &NFSStatusError{NFSStatusNotDir, err}
+		return nil, 0, &NFSStatusError{NFSStatusNotDir, err}
 	}
 
 	orderReadDirEntries(contents)
@@ -177,7 +178,7 @@ func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool
 	} else {
 		id = hashPathAndContents(path, contents)
 	}
-	read := newListed(contents)
+	read := &listed{entries: contents}
 	lists.add(fsHandle, path, read, id, taken)
 	return read, id, nil
 }
