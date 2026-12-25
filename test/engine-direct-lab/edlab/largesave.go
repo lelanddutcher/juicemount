@@ -356,6 +356,7 @@ func caseLargeSave(l *lab, r *result) {
 	slowest := map[string]float64{}
 	var wrong, seen, failed []string
 	judges, judged := make(chan *largeSave, l.rounds), make(chan struct{})
+	judgedOne := make(chan struct{}, l.rounds)
 	go func() {
 		defer close(judged)
 		for w := range judges {
@@ -367,6 +368,7 @@ func caseLargeSave(l *lab, r *result) {
 			for _, name := range []string{w.name, w.end} { // room on the lab's disk
 				_ = os.Remove(filepath.Join(mate, l.dir, name))
 			}
+			judgedOne <- struct{}{}
 		}
 	}()
 	b := l.startBeside()
@@ -404,7 +406,10 @@ func caseLargeSave(l *lab, r *result) {
 		if _, bad, what := k.end(); bad != 0 {
 			seen = append(seen, w.name+": "+what)
 		}
-		judges <- w // it reads the file back while the next one goes up
+		judges <- w // it reads the file back
+		for l.profile != "lan" && len(judgedOne) <= i { // not beside the next round: they share the link
+			time.Sleep(100 * time.Millisecond)
+		}
 		took -= w.pause.Seconds()
 		slowest[way] = max(slowest[way], took)
 		logf("%s: the program %.1f s, on the server after %.1f s, bare %.1f s", w.name, programS, took, bare.Seconds())

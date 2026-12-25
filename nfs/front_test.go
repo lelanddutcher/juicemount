@@ -96,6 +96,8 @@ func (a *offlineApp) watched(name string, versions ...[]byte) (stop func()) {
 		}
 	}()
 	over := sync.OnceFunc(func() {
+		last := spool.used.Load() // a fast computer comes here before the second look
+		defer func() { most = max(most, last) }()
 		close(end)
 		<-done
 	})
