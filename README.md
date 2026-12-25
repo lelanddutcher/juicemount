@@ -249,7 +249,7 @@ Version 0.5 has open acceptance work across full Finder and offline workflows, L
 
 **What happens when the NAS is off, or I'm on a plane?**
 
-Pin what you need first (popover → *Pin Folder for Offline…*, or Finder right-click → Services → *JuiceMount: Pin for Offline*) and wait for the app to show that those files are ready. Offline mode uses available metadata and cached ranges; missing data cannot load while the server is unreachable. Earlier bounded recovery tests passed, but the full pin and disconnected editing workflow still needs acceptance.
+Pin what you need first (popover → *Pin Folder for Offline…*, or in Finder right-click → Services → *JuiceMount: Pin for Offline*; turn that entry on once in System Settings → Keyboard → Keyboard Shortcuts → Services) and wait for the app to show that those files are ready. Offline mode uses available metadata and cached ranges; missing data cannot load while the server is unreachable. Earlier bounded recovery tests passed, but the full pin and disconnected editing workflow still needs acceptance.
 
 **What happens to my writes if the network drops or the server dies mid-copy?**
 

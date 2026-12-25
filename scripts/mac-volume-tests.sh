@@ -16,7 +16,8 @@ go test -c -o "$work/bridge.test" ./bridge
 go test -c -o "$work/probe.test" ./cmd/juicemount-mount-probe
 C=app/JuiceMount/Sources/JuiceMount/Core
 swiftc -parse-as-library -o "$work/menu" app/JuiceMount/Tests/SilentVolumeProbe.swift \
-  "$C"/{VolumePath,VolumeAccessProbe,PermissionChecks,MountTable,ResumeOnce,MainLoop}.swift
+  "$C"/{VolumePath,VolumeAccessProbe,PermissionChecks,MountTable,ResumeOnce,MainLoop}.swift \
+  "$C"/../UI/FilePanels.swift
 export JM_EJECT_ROUNDS=$rounds JM_GIVEN_UP_ROUNDS=$rounds JM_SILENT_VOLUME_PROBE="$work/menu"
 
 parts=()

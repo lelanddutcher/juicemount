@@ -21,7 +21,9 @@ enum HelperLog {
         var text = lines.suffix(limit).joined(separator: "\n") + "\n"
         if lines.isEmpty { text = "(no line of the eject helper in the last three days)\n" }
         if dropped > 0 { text += "(\(dropped) lines left out: a word in them could belong to a login)\n" }
-        if exitCode != 0 {
+        if exitCode < 0 { // the exporter ended it, or it could not start
+            text += "(macOS did not give the whole log in time)\n"
+        } else if exitCode != 0 {
             text += "(macOS did not give the whole log. Only an administrator can read it: \(isUnsafe(stderr) ? "" : stderr.prefix(300)))\n"
         }
         return text

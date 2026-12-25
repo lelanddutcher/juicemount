@@ -25,6 +25,8 @@ class CheckTest(unittest.TestCase):
             "url.standardizedFileURL == other",
             "url.resolvingSymlinksInPath()",
             "FileManager.default.fileExists(atPath: path)",
+            "let panel = NSOpenPanel()",
+            "let panel = NSSavePanel()",
         ):
             self.assertEqual(len(self.wrong(line)), 1, line)
 

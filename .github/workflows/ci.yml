@@ -282,6 +282,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: The export for support holds the logs, no secret, and ends in 60 s
+        timeout-minutes: 10
+        run: |
+          swiftc -O -parse-as-library -o "$RUNNER_TEMP/diagnostics-canary" test/diagnostics-exporter-canary.swift \
+            app/JuiceMount/Sources/JuiceMount/Core/{DiagnosticsExporter,CredentialMarkers,HelperLog}.swift
+          "$RUNNER_TEMP/diagnostics-canary"
       - name: Fetch upstream JuiceFS archive for patch replay
         run: bash scripts/fetch-upstream-juicefs-archive.sh
       - name: Media-tool cancellation and cleanup controls

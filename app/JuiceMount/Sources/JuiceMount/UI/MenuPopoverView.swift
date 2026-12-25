@@ -839,61 +839,8 @@ struct MenuPopoverView: View {
         alert.runModal()
     }
 
-    /// Shows an NSSavePanel suggesting a timestamped filename on the
-    /// Desktop. On accept, runs DiagnosticsExporter off the main thread
-    /// and reports success/failure via NSAlert. The save panel itself
-    /// runs modal on the main thread (standard AppKit pattern); only
-    /// the gathering work is dispatched away.
     private func exportDiagnostics() {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = DiagnosticsExporter.suggestedFilename()
-        panel.title = "Export JuiceMount Diagnostics"
-        panel.message = "Save a zipped bundle of logs, metrics, and system state for support."
-        // Suggest Desktop. If unavailable (sandbox edge cases) the panel
-        // falls back to its default location, which is fine.
-        if let desktop = FileManager.default
-            .urls(for: .desktopDirectory, in: .userDomainMask)
-            .first
-        {
-            panel.directoryURL = desktop
-        }
-        panel.allowedContentTypes = [.zip]
-        panel.canCreateDirectories = true
-
-        guard panel.runModal() == .OK, let destination = panel.url else {
-            return
-        }
-
-        // Off-main: shell-outs (pluginkit, fileproviderctl, ditto) plus
-        // a couple of HTTP fetches can take several seconds. Don't freeze
-        // the popover. Capture the metrics address ON MainActor before the
-        // detached hop (preferences is MainActor-isolated).
-        let metricsAddr = server.preferences.metricsAddr
-        Task.detached(priority: .userInitiated) {
-            let exporter = DiagnosticsExporter(metricsAddr: metricsAddr)
-            do {
-                try await exporter.export(to: destination)
-                await MainActor.run {
-                    let alert = NSAlert()
-                    alert.messageText = "Diagnostics exported"
-                    alert.informativeText = "Saved to \(destination.path)"
-                    alert.alertStyle = .informational
-                    alert.addButton(withTitle: "Reveal in Finder")
-                    alert.addButton(withTitle: "OK")
-                    if alert.runModal() == .alertFirstButtonReturn {
-                        VolumePath.reveal([destination])
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    let alert = NSAlert()
-                    alert.messageText = "Export failed"
-                    alert.informativeText = error.localizedDescription
-                    alert.alertStyle = .warning
-                    alert.runModal()
-                }
-            }
-        }
+        DiagnosticsExport.start(mountPoint: server.preferences.mountPoint, metricsAddr: server.preferences.metricsAddr)
     }
 
     // MARK: - Cache section (offline-pin prototype)
@@ -1420,41 +1367,27 @@ struct MenuPopoverView: View {
     /// arrive as packages from FCP / DaVinci).
     private func pickFolderToPin() {
         let mountPoint = server.preferences.mountPoint
-        VolumePath.whenAnswering(mountPoint) {
-            pickFolderToPin(from: VolumePath.url(mountPoint, isDirectory: true))
-        } otherwise: {
-            pickFolderToPin(from: URL(fileURLWithPath: "/Volumes", isDirectory: true))
+        FilePanels.open(mountPoint: mountPoint) { panel in
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = true
+            panel.directoryURL = VolumePath.url(mountPoint, isDirectory: true)
+            panel.message = "Select folder(s) to pre-cache for offline use."
+            panel.prompt = "Pin"
+            // treatsFilePackagesAsDirectories lets us descend into video-
+            // production packages (.photoslibrary, .fcpbundle, .drp) which
+            // is the intent. Side-effect: .app bundles also become
+            // traversable — confusing but harmless; pinning the inside of
+            // an .app is a no-op for the user's typical workflow.
+            panel.treatsFilePackagesAsDirectories = true
+            panel.canCreateDirectories = false  // we're pinning existing folders, not creating new ones
+            panel.showsHiddenFiles = false
+        } chosen: {
+            pin($0)
         }
     }
 
-    private func pickFolderToPin(from folder: URL) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.directoryURL = folder
-        panel.message = "Select folder(s) to pre-cache for offline use."
-        panel.prompt = "Pin"
-        // treatsFilePackagesAsDirectories lets us descend into video-
-        // production packages (.photoslibrary, .fcpbundle, .drp) which
-        // is the intent. Side-effect: .app bundles also become
-        // traversable — confusing but harmless; pinning the inside of
-        // an .app is a no-op for the user's typical workflow.
-        panel.treatsFilePackagesAsDirectories = true
-        panel.canCreateDirectories = false  // we're pinning existing folders, not creating new ones
-        panel.showsHiddenFiles = false
-
-        // Promote the accessory app to foreground so the modal panel
-        // becomes key — without this, panel clicks fall through to
-        // whatever Foreground app the user was in. Non-parameterized
-        // form is the macOS 14+ recommended API (parameterized form is
-        // deprecated as of Sonoma).
-        NSApp.activate()
-
-        guard panel.runModal() == .OK else { return }
-        let urls = panel.urls
-        guard !urls.isEmpty else { return }
-
+    private func pin(_ urls: [URL]) {
         DispatchQueue.global(qos: .userInitiated).async {
             for url in urls {
                 do {

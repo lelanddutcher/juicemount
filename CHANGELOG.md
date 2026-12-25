@@ -4,6 +4,14 @@
 
 ### App
 
+- **Export Diagnostics keeps the logs.** A log larger than the limit was left
+  out as a whole. Now its newest part is in the zip (5 MB of `juicemount.log`,
+  1 MB of each older one). An entry that may hold a password, a key or a token
+  is left out alone, and the first line of the file says what is missing. The
+  list of plug-ins holds only those of JuiceMount, `mount.txt` holds every NFS
+  and FUSE volume, `nfsstat.txt` is no longer empty, and the export ends within
+  60 s. It no longer asks macOS about the file providers, so it should no
+  longer bring up the question about iCloud Drive.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it left
@@ -537,6 +545,9 @@
 - **The menu opens while the volume does not answer, also with a pinned folder.**
   The menu looked at the volume to show the folder's name, and it hung. No window
   of the app asks the volume on its main thread now.
+  "Pin Folder…" and "Export Diagnostics" hung too: a macOS file panel looks at
+  every volume. Now Pin Folder says that the volume does not answer, and the
+  export goes to the home folder without a question.
 - On a small screen the lists of the menu scroll, and the buttons stay in view.
 - A Quit that JuiceMount's storage engine does not answer is refused after about
   90 seconds. It took three minutes.
