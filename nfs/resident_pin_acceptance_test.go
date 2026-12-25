@@ -140,51 +140,7 @@ func ownedPinThreeChunkFixture(t *testing.T) (*boundCacheFixture, *pin.Store, *p
 	if err := os.WriteFile(middleBlock, encoded, 0600); err != nil {
 		t.Fatal(err)
 	}
-	pinDBPath := filepath.Join(t.TempDir(), "pins.db")
-	ps, err := pin.Open(pinDBPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ps.Close() })
-	h.SetPinStore(ps, "/volume")
-	provider := NewOwnedPinProvider(h, ps)
-	if err := ps.SetReadyValidator(provider.Current); err != nil {
-		t.Fatal(err)
-	}
-	if err := ps.SetReadyRevoker(provider.Revoke); err != nil {
-		t.Fatal(err)
-	}
-	pf := pin.NewPrefetcher(ps, x.fuseRoot, "/volume", 1, provider)
-	t.Cleanup(func() {
-		if !pf.StopWithin(5 * time.Second) {
-			t.Error("prefetch worker did not join")
-		}
-	})
-	canonical := "/volume/media/clip.mov"
-	if err := ps.Pin(canonical, size, "/volume"); err != nil {
-		t.Fatal(err)
-	}
-	// The fixture's FUSE source is a regular test file, not a FUSEManager.
-	// Supply the selected cache volume policy that a real admitted mount would
-	// publish before its pin worker starts.
-	cacheRoot := filepath.Dir(filepath.Dir(filepath.Dir(cacheDir)))
-	var cacheStat syscall.Stat_t
-	var volumeStat syscall.Statfs_t
-	if err := syscall.Stat(cacheRoot, &cacheStat); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Statfs(cacheRoot, &volumeStat); err != nil {
-		t.Fatal(err)
-	}
-	free := int64(volumeStat.Bsize) * int64(volumeStat.Bavail)
-	if free < 4*size {
-		t.Fatal("test cache volume lacks a full pinned working set")
-	}
-	pin.SetCachePolicy(free/2, free/4, cacheRoot, uint64(cacheStat.Dev), true)
-	t.Cleanup(func() { pin.SetCachePolicy(0, 0, "", 0, false) })
-	if v := pin.ComputeCapacity(ps, cacheRoot); !v.PolicyKnown || v.CacheCapacityBytes < size {
-		t.Fatalf("test cache policy did not admit source: %+v", v)
-	}
+	ps, pf, provider, pinDBPath := pinBoundClip(t, x, size)
 	return x, ps, pf, provider, inode, size, middleBlock, pinDBPath
 }
 

@@ -427,6 +427,32 @@ func TestDirectPublisherBatchBounds(t *testing.T) {
 	}
 }
 
+// A mount that takes only short messages: a batch, heads and names included,
+// fits into one part.
+func TestDirectPublisherShortBatches(t *testing.T) {
+	ctl := newJFSControl(t.TempDir())
+	ctl.shortUntil.Store(time.Now().Add(time.Hour).UnixNano())
+	ctl.testExchange = func(msg []byte, _ int) ([]byte, error) {
+		if len(msg)+8 > jfsControlPart {
+			t.Errorf("a message of %d bytes", len(msg))
+		}
+		return nil, errControlNotOurs
+	}
+	p := newDirectPublisher(ctl)
+	for i := 0; i < 80; i++ {
+		p.queue = append(p.queue, &directReq{done: make(chan directResult, 1), file: jfsNewFile{name: strings.Repeat("n", 200), data: make([]byte, 100+i*60)}})
+	}
+	files, batches := 0, 0
+	for len(p.queue) > 0 {
+		b := p.takeLocked()
+		files, batches = files+len(b), batches+1
+		p.sendBatch(b)
+	}
+	if files != 80 || batches > 12 {
+		t.Errorf("%d files in %d batches", files, batches)
+	}
+}
+
 // The message layout matches the juicefs parser (pkg/vfs/jm_create_files.go):
 // header, count, then per file parent, reserved inode, mode, cumask, mtime,
 // name, data.

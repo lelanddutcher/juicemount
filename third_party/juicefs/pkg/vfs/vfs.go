@@ -643,6 +643,11 @@ func (v *VFS) Release(ctx Context, ino Ino, fh uint64) {
 		if ino == logInode {
 			closeAccessLog(fh)
 		}
+		if jmIsControl(ino) { // JuiceMount patch 0044
+			if h := v.findHandle(ino, fh); h != nil {
+				h.jmControlEnd()
+			}
+		}
 		v.releaseHandle(ino, fh)
 		return
 	}
@@ -685,8 +690,8 @@ func hasReadPerm(flag uint32) bool {
 func (v *VFS) Read(ctx Context, ino Ino, buf []byte, off uint64, fh uint64) (n int, err syscall.Errno) {
 	size := uint32(len(buf))
 	if IsSpecialNode(ino) {
-		if jmIsControl(ino) && runtime.GOOS == "darwin" { // JuiceMount patch 0033
-			fh = v.getControlHandle(ino, ctx.Pid())
+		if jmIsControl(ino) { // JuiceMount patches 0033 and 0044
+			fh = v.jmControlFH(ctx, ino, fh)
 		}
 		h := v.findHandle(ino, fh)
 		if h == nil {
@@ -796,8 +801,8 @@ func (v *VFS) Read(ctx Context, ino Ino, buf []byte, off uint64, fh uint64) (n i
 
 func (v *VFS) Write(ctx Context, ino Ino, buf []byte, off, fh uint64) (err syscall.Errno) {
 	size := uint64(len(buf))
-	if jmIsControl(ino) && runtime.GOOS == "darwin" { // JuiceMount patch 0033
-		fh = v.getControlHandle(ino, ctx.Pid())
+	if jmIsControl(ino) { // JuiceMount patches 0033 and 0044
+		fh = v.jmControlFH(ctx, ino, fh)
 	}
 	defer func() { logit(ctx, "write", err, "(%d,%d,%d,%d)", ino, size, off, fh) }()
 	h := v.findHandle(ino, fh)
@@ -810,26 +815,8 @@ func (v *VFS) Write(ctx Context, ino Ino, buf []byte, off, fh uint64) (err sysca
 		return
 	}
 
-	if jmIsControl(ino) { // JuiceMount patch 0033
-		h.Lock()
-		defer h.Unlock()
-		h.pending = append(h.pending, buf...)
-		rb := utils.ReadBuffer(h.pending)
-		cmd := rb.Get32()
-		size := int(rb.Get32())
-		if rb.Left() < size {
-			logger.Debugf("message not complete: %d %d > %d", cmd, size, rb.Left())
-			return
-		}
-		h.data = append(h.data, h.pending...)
-		h.pending = h.pending[:0]
-		if rb.Left() == size {
-			h.bctx = meta.NewContext(ctx.Pid(), ctx.Uid(), ctx.Gids())
-			go v.handleInternalMsg(h.bctx, cmd, rb, h)
-		} else {
-			logger.Warnf("broken message: %d %d < %d", cmd, size, rb.Left())
-			h.data = append(h.data, uint8(syscall.EIO&0xff))
-		}
+	if jmIsControl(ino) { // JuiceMount patches 0033 and 0044
+		err = v.jmControlWrite(ctx, h, buf, off)
 		return
 	}
 
@@ -985,8 +972,8 @@ func (v *VFS) CopyFileRange(ctx Context, nodeIn Ino, fhIn, offIn uint64, nodeOut
 }
 
 func (v *VFS) Flush(ctx Context, ino Ino, fh uint64, lockOwner uint64) (err syscall.Errno) {
-	if jmIsControl(ino) && runtime.GOOS == "darwin" { // JuiceMount patch 0033
-		fh = v.getControlHandle(ino, ctx.Pid())
+	if jmIsControl(ino) && jmControlPerProcess { // JuiceMount patches 0033 and 0044
+		fh = v.jmControlFH(ctx, ino, fh)
 		defer v.releaseControlHandle(ino, ctx.Pid())
 	}
 	defer func() { logit(ctx, "flush", err, "(%d,%d,%016X)", ino, fh, lockOwner) }()
@@ -996,8 +983,8 @@ func (v *VFS) Flush(ctx Context, ino Ino, fh uint64, lockOwner uint64) (err sysc
 		return
 	}
 	if IsSpecialNode(ino) {
-		if jmIsControl(ino) && h.bctx != nil { // JuiceMount patch 0033
-			h.bctx.Cancel()
+		if jmIsControl(ino) && jmControlPerProcess { // JuiceMount patches 0033 and 0044
+			h.jmControlEnd()
 		}
 		return
 	}

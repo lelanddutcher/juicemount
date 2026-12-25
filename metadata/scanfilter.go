@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -32,10 +33,9 @@ import (
 //     while its rows cycled in pruneAbsent.
 //   - `._` AppleDouble sidecars are NOT name-filtered by the SCAN: a drained
 //     `._` file exists in Redis under a root-resolvable dentry and IS
-//     returned. Only un-drained (spool-only) sidecars are absent from Redis,
-//     and the pre-existing `._` guards (pruneAbsent ladder, scopedPrune,
-//     collectFastPathPrunes) already handle that. `._` therefore does NOT
-//     belong in this filter — its push handling is deliberately unchanged.
+//     returned, and so does HGETALL. Only un-drained (spool-only) sidecars
+//     are absent from Redis; ghost_sidecar.go keeps their rows. `._` therefore
+//     does NOT belong in this filter.
 //
 // SINGLE SOURCE OF TRUTH: scanFilteredPath MUST stay in lockstep with the
 // SCAN's effective exclusions above. If luaScanBatch / syncMetadata's path
@@ -173,6 +173,11 @@ func noteScanFilteredSkip(source, sample string, n int) {
 // nfs.streamTempPrefix exactly.
 const streamPartialPrefix = ".juicemount-streaming-"
 
+// StreamPartialSidecar can stand before streamPartialPrefix: the drainer's
+// stages carry it so that macOS does not touch the "._" file of the name they
+// are renamed to (nfs.drainStagePrefix).
+const StreamPartialSidecar = "._"
+
 // StreamPartialName reports whether a directory-entry NAME is an in-flight
 // streamed partial that must never be exposed as content.
 //
@@ -180,6 +185,7 @@ const streamPartialPrefix = ".juicemount-streaming-"
 // destination, so it can appear at any depth, and matching on the full path
 // would need every caller to split it identically.
 func StreamPartialName(name string) bool {
+	name = strings.TrimPrefix(name, StreamPartialSidecar)
 	return len(name) > len(streamPartialPrefix) &&
 		name[:len(streamPartialPrefix)] == streamPartialPrefix
 }

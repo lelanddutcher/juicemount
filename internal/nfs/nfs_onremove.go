@@ -9,6 +9,8 @@ import (
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 )
 
 // DirectoryRemover is implemented by a filesystem that tells RMDIR from
@@ -58,7 +60,7 @@ func removeEntry(w *response, userHandle Handler, rmdir bool) error {
 	preCacheData := ToFileAttribute(dirInfo, fullPath).AsCache()
 
 	toDelete := fs.Join(append(path, string(obj.Filename))...)
-	toDeleteHandle := userHandle.ToHandle(fs, append(path, string(obj.Filename)))
+	toDeleteHandle := handleToInvalidate(userHandle, fs, append(path, string(obj.Filename)))
 
 	if scoped, ok := fs.(MutationPrincipalSetter); ok {
 		scoped.SetMutationPrincipal(requestPrincipal(w.req))
@@ -105,6 +107,8 @@ func removeErrStatus(err error) (*NFSStatusError, bool) {
 		// A read-only backend refused the unlink: NFS3ERR_ROFS, not the IO
 		// fall-through. See writeRefusalStatus.
 		return &NFSStatusError{NFSStatusROFS, err}, true
+	case pin.IsOfflineNotAvailable(err):
+		return &NFSStatusError{NFSStatusNXIO, err}, true // as for a read: not an I/O error of the disk
 	case os.IsNotExist(err):
 		return &NFSStatusError{NFSStatusNoEnt, err}, true
 	case os.IsPermission(err):

@@ -710,3 +710,18 @@ func TestClearBlockPinsSweepsEverything(t *testing.T) {
 		t.Fatalf("old juicefs: %v after %d sweeps", err, old.sweeps)
 	}
 }
+
+// A start without an answer may have started the fill: it is cancelled. A
+// refused one has no fill, and another pin of the file may have.
+func TestFillWithoutAnAnswerIsCancelled(t *testing.T) {
+	p := &Prefetcher{}
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{{errors.New("no answer"), 1}, {syscall.EIO, 0}, {ErrBlockPinUnsupported, 0}, {ErrPinnedShareFull, 0}} {
+		f := &fakePinner{startErr: tc.err}
+		if _, err := p.fillBlocks(t.Context(), f, 7, nil, nil); !errors.Is(err, tc.err) || len(f.canceled) != tc.want {
+			t.Errorf("start %v: %v, %d cancels, want %d", tc.err, err, len(f.canceled), tc.want)
+		}
+	}
+}

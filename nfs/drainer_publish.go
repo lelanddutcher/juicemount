@@ -66,6 +66,9 @@ type drainStage struct {
 	// replace is set when the stage must take the name from an existing
 	// file (base "replace"): the identity that file must still have.
 	replace *replaceExpect
+	waits   int // before another last look (waitToLookAgain)
+	// mtime is the date that the finished stage has, zero when it was not set.
+	mtime time.Time
 }
 
 // replaceExpect is the destination identity a replacing install requires.
@@ -73,11 +76,20 @@ type replaceExpect struct {
 	ino     uint64
 	mtimeNs int64
 	size    int64
+	ctimeNs int64 // 0: not known; negative: not after it (knownBase)
+}
+
+func expectOf(base metadata.SpoolBase) *replaceExpect {
+	return &replaceExpect{ino: base.Ino, mtimeNs: base.MtimeNs, size: base.Len, ctimeNs: base.CtimeNs}
 }
 
 func (r *replaceExpect) matches(st *unix.Stat_t) bool {
+	if r.ctimeNs < 0 {
+		return st.Mode&unix.S_IFMT == unix.S_IFREG && uint64(st.Ino) == r.ino && //nolint:unconvert // int types differ on Darwin
+			st.Size == r.size && sinceHeard(st, r.mtimeNs, -r.ctimeNs)
+	}
 	return st.Mode&unix.S_IFMT == unix.S_IFREG && uint64(st.Ino) == r.ino &&
-		st.Mtim.Nano() == r.mtimeNs && st.Size == r.size
+		st.Mtim.Nano() == r.mtimeNs && st.Size == r.size && (r.ctimeNs == 0 || st.Ctim.Nano() == r.ctimeNs)
 }
 
 var drainStageSeq struct {
@@ -85,14 +97,20 @@ var drainStageSeq struct {
 	n uint64
 }
 
-// drainStagePrefix is the drainer's stage name prefix. It extends the stream
-// partial prefix so the mirror, farm and readdir filters already hide it.
-const drainStagePrefix = streamTempPrefix + "drain-"
+// drainStagePrefix is the drainer's stage name prefix: the stream partial
+// prefix, which the mirror, farm and readdir filters hide, behind "._".
+//
+// The "._" is for macOS. Its vn_rename (xnu bsd/vfs/kpi_vfs.c) treats "._name"
+// as a part of "name" on a mount without native extended attributes: renaming a
+// stage over clip.mov deleted ._clip.mov on the volume, because the stage has
+// no "._" file of its own. That lost the Finder data of the file just uploaded.
+// The kernel leaves a rename alone when the source name starts with "._".
+const drainStagePrefix = metadata.StreamPartialSidecar + streamTempPrefix + "drain-"
 
 // drainStageName matches exactly the names drainStagePath produces:
 // prefix + spool instance ID (16 hex) + "-" + rowID + "-" + creation UnixNano
-// (hex) + "-" + sequence + "-" + base.
-var drainStageName = regexp.MustCompile(`^` + regexp.QuoteMeta(drainStagePrefix) + `([0-9a-f]{16})-([0-9]+)-([0-9a-f]+)-([0-9]+)-`)
+// (hex) + "-" + sequence + "-" + base. Older versions wrote no "._".
+var drainStageName = regexp.MustCompile(`^(?:\._)?` + regexp.QuoteMeta(streamTempPrefix+"drain-") + `([0-9a-f]{16})-([0-9]+)-([0-9a-f]+)-([0-9]+)-`)
 
 // The spool instance ID makes stage names unique across Macs that share a
 // volume: row IDs are per-spool AUTOINCREMENT and collide between machines.
@@ -357,6 +375,7 @@ func (s *drainStage) discard() {
 type drainTarget struct {
 	f     drainWriteFile
 	path  string      // the pathname the bytes are written through
+	keep  int64       // f holds this row's bytes [0,keep) already (drain_resume.go)
 	stage *drainStage // nil when writing the existing destination in place
 	// conflict: the destination holds a file this row must not replace
 	// (H-8B base mismatch). The stage is published beside it as a conflict
@@ -539,11 +558,52 @@ func (d *Drainer) openDrainTarget(row *metadata.SpoolRow, dest string, lease lea
 }
 
 func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, dest string, lease leaseDecision, mtime time.Time) (*drainTarget, bool) {
+	var own ownBytes
+	var seen *unix.Stat_t // the server's file at the last look, which a decision was not made for yet
+	for proofs, looks := 0, 0; proofs < ownBytesProofLimit; {
+		tgt, unproved, changed, ok := d.openDrainTargetOnce(rt, row, dest, lease, mtime, &own, seen)
+		if changed != nil {
+			if looks++; looks > drainLooksLimit {
+				d.failTransient(row, fmt.Errorf("open existing dest: %w", errDestinationChanging))
+				return nil, false
+			}
+			seen = &changed.now
+			continue
+		}
+		if unproved == nil {
+			return tgt, ok
+		}
+		proofs++
+		seen = unproved
+		// Between the two leases: read the destination, then decide again. A
+		// file that changed meanwhile has another identity and is read again.
+		base, _ := d.rowDrainBase(row)
+		var err error
+		if own, err = d.proveOwnBytes(rt, row, base, dest, *unproved); err != nil {
+			d.failTransient(row, fmt.Errorf("compare the destination with this save: %w", err))
+			return nil, false
+		}
+	}
+	// Another client keeps writing the file. It is theirs.
+	own = ownBytes{changing: true, why: "the file kept changing while it was compared with this save"}
+	tgt, _, _, ok := d.openDrainTargetOnce(rt, row, dest, lease, mtime, &own, nil)
+	return tgt, ok
+}
+
+// drainLooksLimit bounds how often one attempt decides again because the last
+// look before the first byte found another file.
+const drainLooksLimit = 5
+
+// openDrainTargetOnce decides under one lease. unproved is a destination that
+// can hold this row's own bytes; the caller reads it and calls again. changed:
+// the file changed after the decision; the caller calls again with what it is
+// now (seen).
+func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, dest string, lease leaseDecision, mtime time.Time, own *ownBytes, seen *unix.Stat_t) (tgt *drainTarget, unproved *unix.Stat_t, changed *changedSinceLook, _ bool) {
 	base, accepted := d.rowDrainBase(row)
 	tainted := lease.taints(accepted)
 	op, ok := d.beginInstallLease(row)
 	if !ok {
-		return nil, false
+		return nil, nil, nil, false
 	}
 	if drainPreOpenHook != nil {
 		drainPreOpenHook(row)
@@ -558,50 +618,92 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 		} else {
 			log.Printf("drainer: row %d (%s) canceled before open — destination untouched", row.ID, row.NFSPath)
 		}
-		return nil, false
+		return nil, nil, nil, false
 	}
-	st, lerr := d.nsLstatUnix(rt, dest)
+	var st unix.Stat_t
+	var lerr error
+	if seen != nil {
+		st = *seen
+	} else if st, lerr = d.nsLstatUnix(rt, dest); lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG &&
+		base.Kind != metadata.SpoolBaseUnknown && !rt.active() && !lookFollows(base, &st, tainted) {
+		// The kernel's answer can be old (fresh_look.go). It is good enough
+		// only for a decision that a later look checks.
+		st, lerr = d.askServer(dest, st)
+	}
+	if lerr == nil && d.writers.another(row.ID, uint64(st.Ino)) { //nolint:unconvert // int types differ on Darwin
+		if op != nil {
+			op.finish(nil)
+		}
+		d.waitForOtherWriter(row)
+		return nil, nil, nil, false
+	}
 	conflict := ""
 	exactBaseRefusal := false
+	var keep int64
 	var replace *replaceExpect
 	var f drainWriteFile
+	claimedFile := lerr == nil && claimedByRow(row, base, &st, tainted)
+	mayHaveLanded := lerr == nil && !tainted && base.Kind == metadata.SpoolBaseReplace && !expectOf(base).matches(&st) &&
+		(replaceMayHaveLanded(row, base, &st) || sentMayBe(d.sentFile(base), &st))
+	original := claimedOriginal(base, &st)
+	// The recorded file may be rewritten without a look at its bytes.
+	compare := claimedFile && !original && st.Size > 0 && (st.Size <= row.Size || base.Carried(st.Size, nil))
+	if (compare || mayHaveLanded) && !own.covers(&st) {
+		if op != nil {
+			op.finish(nil)
+		}
+		return nil, &st, nil, false
+	}
+	landed := mayHaveLanded && own.landed
 	switch {
-	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && base.Kind == metadata.SpoolBaseReplace:
+	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && base.Kind == metadata.SpoolBaseReplace && !landed:
 		// F1: never truncate the file an atomic save replaces. Stage, and
 		// take the name with a replacing rename at install.
-		cur := &replaceExpect{ino: uint64(st.Ino), mtimeNs: st.Mtim.Nano(), size: st.Size}
+		cur := &replaceExpect{ino: uint64(st.Ino), mtimeNs: st.Mtim.Nano(), size: st.Size, ctimeNs: st.Ctim.Nano()}
 		switch {
 		case tainted:
 			// A peer can rewrite the same inode/length and restore mtime.
 			// This tuple cannot override known loss of writer continuity.
 			conflict = "another Mac held the project after this atomic save was accepted"
-		case cur.ino == base.Ino && cur.mtimeNs == base.MtimeNs && cur.size == base.Len:
+		case expectOf(base).matches(&st):
+			replace = expectOf(base)
+		case mayHaveLanded && own.sent:
 			replace = cur
 		case d.olderRowInstalledDestRoute(rt, row, dest, tainted):
 			replace = cur // an unfinished older row of ours put it there
 		default:
 			conflict = "the file this save replaces changed since the save"
 		}
-	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && (d.directAdoptTarget(rt, row, dest, base, &st, tainted) ||
+	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && (landed || d.directAdoptTarget(rt, row, dest, base, &st, tainted) ||
 		stagedClaimAdoptable(row, base, &st, tainted)):
 		// The bytes are this save's; an in-place attempt that wrote them may
 		// not have set the time yet (as the stage path, after the write).
 		var terr error
 		if !mtime.IsZero() && st.Mtim.Nano() != mtime.UnixNano() {
-			terr = d.nsChtimes(rt, dest, mtime, mtime)
+			terr = d.nsChtimes(rt, dest, uint64(st.Ino), mtime)
+			if terr == nil && base.Uploaded && original { // else nothing says whose bytes these are
+				d.recordUploaded(rt, row, dest, base.Ino, mtime)
+			}
 		}
 		if op != nil {
 			op.finish(nil)
 		}
 		if terr != nil {
 			d.failTransient(row, fmt.Errorf("chtimes adopted file: %w", terr))
-			return nil, false
+			return nil, nil, nil, false
 		}
 		jmlog.Info("drain: the name already holds this save's own file; completing without writing",
 			"path", row.NFSPath, "base", base.Kind.String())
-		return &drainTarget{adoptIno: uint64(st.Ino), adoptDev: uint64(st.Dev)}, true //nolint:unconvert // int32 on Darwin
+		return &drainTarget{adoptIno: uint64(st.Ino), adoptDev: uint64(st.Dev)}, nil, nil, true //nolint:unconvert // int32 on Darwin
 	case lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG:
 		inPlace, why := drainBaseAllowsInPlace(base, &st, tainted)
+		switch {
+		case !claimedFile:
+		case compare:
+			inPlace, why, keep = own.why == "", own.why, own.keep
+		case st.Size > row.Size && !original:
+			inPlace, why = false, "the file changed after this drain started writing it"
+		}
 		if !inPlace && base.Kind == metadata.SpoolBaseAbsent && d.olderRowInstalledDestRoute(rt, row, dest, tainted) {
 			// An unfinished older row of ours created the name: rewrite it in
 			// place to keep save order (same rule as installNewName).
@@ -615,11 +717,21 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 		// Claim the inode after the open proved it and BEFORE the first byte
 		// changes, so a retry after a partial rewrite recognises its own
 		// file (a partial write changes mtime, ctime and length).
-		claim := func() error { return d.spool.Meta().ClaimDrainBase(row.ID, uint64(st.Ino)) }
+		// The claim also records the file as it is before the first write.
+		claim := func() error {
+			if keep > 0 {
+				return d.spool.Meta().ClaimDrainBaseOver(row.ID, uint64(st.Ino), 0, 0, 0)
+			}
+			return d.spool.Meta().ClaimDrainBaseOver(row.ID, uint64(st.Ino), st.Mtim.Nano(), st.Ctim.Nano(), st.Size)
+		}
 		if drainCheckedHook != nil {
 			drainCheckedHook(dest)
 		}
-		f, err = d.openExistingInPlace(rt, dest, uint64(st.Ino), claim)
+		examined := &st
+		if base.Kind == metadata.SpoolBaseUnknown {
+			examined = nil // the row says nothing about the file
+		}
+		f, err = d.openExistingInPlace(rt, dest, uint64(st.Ino), examined, keep, claim)
 		if errors.Is(err, os.ErrPermission) {
 			// Our own published file may carry its final read-only mode (a
 			// Finder sidecar chmod'd 0444 by the drain effects). Rewrite it in
@@ -627,7 +739,7 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 			if cerr := claim(); cerr != nil {
 				err = cerr
 			} else {
-				f, err = d.openOwnReadOnlyInPlace(rt, dest, err)
+				f, err = d.openOwnReadOnlyInPlace(rt, dest, examined, keep, err)
 			}
 		}
 	case lerr == nil:
@@ -642,8 +754,17 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 	default:
 		err = lerr
 	}
-	if err == nil && f != nil && op != nil {
-		op.mutated = true
+	if errors.As(err, &changed) {
+		if op != nil {
+			op.finish(nil)
+		}
+		return nil, nil, changed, false
+	}
+	if err == nil && f != nil {
+		d.writers.begin(row.ID, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
+		if op != nil {
+			op.mutated = true
+		}
 	}
 	if op != nil {
 		op.finish(nil)
@@ -653,26 +774,26 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 	}
 	if conflict == "" && err == nil && f != nil {
 		d.recordInstalled(row, f)
-		return &drainTarget{f: f, path: dest}, true
+		return &drainTarget{f: f, path: dest, keep: keep}, nil, nil, true
 	}
 	if conflict == "" && replace == nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) {
 		d.failTransient(row, fmt.Errorf("open existing dest: %w", err))
-		return nil, false
+		return nil, nil, nil, false
 	}
 	if conflict == "" && replace == nil && d.directEligible(row) {
-		return &drainTarget{direct: true}, true
+		return &drainTarget{direct: true}, nil, nil, true
 	}
 	instance, _ := d.instanceID()
 	stage, err := d.createDrainStageRoute(rt, dest, instance, row.ID)
 	if err != nil {
 		d.failTransient(row, fmt.Errorf("create drain stage: %w", err))
-		return nil, false
+		return nil, nil, nil, false
 	}
 	if conflict != "" {
 		log.Printf("drainer: row %d (%s) will publish a conflict copy: %s", row.ID, row.NFSPath, conflict)
 	}
 	stage.replace = replace
-	return &drainTarget{f: stage.f, path: stage.path, stage: stage, conflict: conflict}, true
+	return &drainTarget{f: stage.f, path: stage.path, stage: stage, conflict: conflict}, nil, nil, true
 }
 
 // stagedClaimAdoptable reports whether the name holds this row's own complete
@@ -685,32 +806,57 @@ func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, de
 // file for the whole upload. A tainted row falls through to the claimed rule
 // (a conflict copy); a foreign file has another inode; a rename that never
 // landed leaves the name absent and the row stages again.
+//
+// The same goes for a file that is exactly as this row's finished upload left
+// it, while the row still holds what it sent (recordUploaded).
+//
+// The mark is worth something only for the bytes that the row had then; other
+// ones, or a mark from before their checksum was recorded, are compared.
 func stagedClaimAdoptable(row *metadata.SpoolRow, base metadata.SpoolBase, st *unix.Stat_t, tainted bool) bool {
-	return base.Kind == metadata.SpoolBaseClaimed && base.Staged && !tainted &&
+	return base.Kind == metadata.SpoolBaseClaimed && (base.Staged && base.CarriedOnly(row.SHA256) || base.Uploaded && claimedOriginal(base, st)) && !tainted &&
 		uint64(st.Ino) == base.Ino && st.Size == row.Size
 }
 
 // openExistingInPlace opens the destination for rewrite WITHOUT O_TRUNC,
 // proves it is still the inode the decision examined, runs beforeTruncate,
-// then truncates through the descriptor. A file swapped in after the Lstat
-// is never truncated.
-func (d *Drainer) openExistingInPlace(rt drainRoute, dest string, ino uint64, beforeTruncate func() error) (drainWriteFile, error) {
+// then cuts the file to keep bytes through the descriptor. A file swapped in
+// after the Lstat is never truncated. examined is the file that the decision was
+// made for, nil when the row knows nothing about it. The file on the server must
+// still have that length and those times, else the error is a changedSinceLook.
+func (d *Drainer) openExistingInPlace(rt drainRoute, dest string, ino uint64, examined *unix.Stat_t, keep int64, beforeTruncate func() error) (drainWriteFile, error) {
 	f, attr, err := d.nsOpenWriteNoFollow(rt, dest, wire.OpenFlagWrite)
 	if err != nil {
 		return nil, err
 	}
-	gotIno := attr.Ino
+	now := engineUnixStat(attr) // the engine's open answers with the server's attributes
 	if osf, isOS := f.(*os.File); isOS {
-		var st unix.Stat_t
-		if err := unix.Fstat(int(osf.Fd()), &st); err != nil {
+		if err := kernelFstat(int(osf.Fd()), &now); err != nil {
 			_ = f.Close()
 			return nil, err
 		}
-		gotIno = uint64(st.Ino)
 	}
-	if gotIno != ino {
+	if gotIno := uint64(now.Ino); gotIno != ino { //nolint:unconvert // int types differ on Darwin
 		_ = f.Close()
+		if examined != nil && !rt.active() { // the decision was for an old answer of the kernel
+			if err := d.lookAgain(dest, now, examined); err != nil {
+				return nil, err
+			}
+		}
 		return nil, fmt.Errorf("destination replaced between check and open (inode %d -> %d)", ino, gotIno)
+	}
+	if examined != nil {
+		var err error
+		if rt.active() {
+			if !sameFile(&now, examined) {
+				err = &changedSinceLook{now}
+			}
+		} else {
+			err = d.lookAgain(dest, now, examined)
+		}
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	if beforeTruncate != nil {
 		if err := beforeTruncate(); err != nil {
@@ -718,7 +864,7 @@ func (d *Drainer) openExistingInPlace(rt drainRoute, dest string, ino uint64, be
 			return nil, err
 		}
 	}
-	if err := f.Truncate(0); err != nil {
+	if err := startDrainWriteAt(f, keep); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -732,7 +878,8 @@ func (d *Drainer) openExistingInPlace(rt drainRoute, dest string, ino uint64, be
 //	         had the project since the row was accepted
 //	absent   the row expected no file here: never in place
 //	present  exact identity (inode, mtime ns, ctime ns, length) only
-//	claimed  same inode (this row already wrote it), and no foreign holder
+//	claimed  same inode (this row already wrote it), and no foreign holder;
+//	         the bytes must also be this row's (drain_resume.go)
 //	moved    same inode, mtime ns and length, and no foreign holder
 //	         (a rename resets ctime)
 //	weak     same length and whole-second mtime, and no foreign holder
@@ -792,9 +939,11 @@ func drainBaseAllowsInPlace(base metadata.SpoolBase, st *unix.Stat_t, tainted bo
 //     Lstats. The price of a mirror miss over an existing backend file
 //     (keyspace-push lag after another Mac wrote, a RAM eviction) is a
 //     conflict copy beside that file, never an overwrite or a loss.
-//   - A mirror entry, online: one bounded backend Lstat gives the exact base
-//     (present), or absent if the file is gone. A timeout or error falls
-//     back to the mirror's length and whole-second mtime (weak).
+//   - A mirror entry, online: one bounded question to Redis (or a Lstat on the
+//     engine without a mount) gives the exact base (present), or absent if the
+//     file is gone. Without an answer the kernel's own is taken, and without
+//     that the mirror's length and whole-second mtime (weak). See baseNow for a
+//     change that this Mac has not shown yet.
 //   - A mirror entry, offline: weak.
 func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	leases := d.ProjectLeases()
@@ -823,7 +972,15 @@ func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	var st unix.Stat_t
 	var err error
 	var ok bool
-	if rt := d.nsRoute(); rt.active() {
+	rt := d.nsRoute()
+	if !rt.active() && d.ns != nil && d.ns.redisClient.Load() != nil {
+		base, err := d.baseNow(nfsPath, e)
+		if err != nil {
+			return weak, epoch
+		}
+		return base, epoch
+	}
+	if rt.active() {
 		st, err = d.nsLstatUnixBounded(rt, nfsPath, drainBaseProbeTimeout)
 		ok = !metaTimedOut(err)
 	} else {
@@ -878,7 +1035,7 @@ func lstatUnixWithTimeout(p string, timeout time.Duration) (unix.Stat_t, error, 
 	ch := make(chan result, 1)
 	go func() {
 		var st unix.Stat_t
-		err := unix.Lstat(p, &st)
+		err := kernelLstat(p, &st)
 		ch <- result{st: st, err: err}
 		<-nfsLstatGate
 	}()
@@ -963,6 +1120,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 	}
 	var preClaim metadata.SpoolBase
 	staged := false
+	var over uint64 // the file this install takes the name from
 	if stage.replace == nil {
 		// A new name: claim the complete, synced stage BEFORE the rename,
 		// persisted. The rename can land on the server and still report an
@@ -990,10 +1148,16 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		if drainPreReplaceHook != nil {
 			drainPreReplaceHook(dest)
 		}
-		st, lerr := d.nsLstatUnix(rt, dest)
+		matches, lerr, rerr := d.replaceAtName(rt, stage, dest)
 		switch {
-		case lerr == nil && stage.replace.matches(&st):
-			err = d.nsRename(rt, stage.path, dest, 0)
+		case lerr == nil && matches:
+			over = stage.replace.ino
+			err = rerr
+		case lerr == nil && d.sentFileGrew(rt, row, dest):
+			finish()
+			stage.discard()
+			d.failTransient(row, errDestinationChanging)
+			return false
 		case lerr == nil:
 			published, cerr := d.installConflictCopy(rt, stage, dest)
 			if cerr == nil && op != nil {
@@ -1014,6 +1178,9 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 			err = d.nsRename(rt, stage.path, dest, wire.RenameFlagNoReplace)
 		default:
 			finish()
+			if errors.Is(lerr, errServerSilent) && d.waitToLookAgain(row, stage) {
+				return d.installNewName(rt, row, stage, dest, tainted)
+			}
 			stage.discard()
 			d.failTransient(row, fmt.Errorf("check replaced destination: %w", lerr))
 			return false
@@ -1034,13 +1201,15 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		if op != nil {
 			op.mutated = true
 		}
-		d.recordInstalledIdentity(row.ID, stage.dev, stage.ino)
+		d.recordPlacedIdentity(row.ID, stage.dev, stage.ino, over)
 		// H-8B: the name now holds THIS row's complete inode. A retry (a
 		// completion that failed after the install) adopts it untainted, and
 		// never conflict-copies it. Best-effort: on error the in-memory
 		// identity still covers this process, and a restart errs toward a
 		// conflict copy.
-		if cerr := d.spool.Meta().ClaimDrainBaseStaged(row.ID, stage.ino); cerr != nil {
+		if d.recordUploaded(rt, row, dest, stage.ino, stage.mtime) {
+			// The record says more than this mark.
+		} else if cerr := d.spool.Meta().ClaimDrainBaseStaged(row.ID, stage.ino); cerr != nil {
 			log.Printf("drainer: row %d claim installed inode: %v", row.ID, cerr)
 		}
 		finish()
@@ -1067,6 +1236,17 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		d.failTransient(row, fmt.Errorf("install drain stage: %q appeared from an older local row; retrying in place", row.NFSPath))
 		return false
 	}
+	// A direct send of this row whose outcome was unknown has made the file. The
+	// claim of its number is back (restoreUnlandedClaim), and the retry compares.
+	if staged && preClaim.Kind == metadata.SpoolBaseClaimed && preClaim.Ino != 0 {
+		d.awaitPublishedName(rt, dest)
+		if _, own := d.directOwnAtName(rt, dest, preClaim.Ino); own {
+			finish()
+			stage.discard()
+			d.failTransient(row, fmt.Errorf("install drain stage: %q appeared from an earlier send of this save; retrying in place", row.NFSPath))
+			return false
+		}
+	}
 	published, cerr := d.installConflictCopy(rt, stage, dest)
 	finish()
 	if cerr != nil {
@@ -1079,6 +1259,25 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 	d.failPermanent(row, fmt.Sprintf("name created elsewhere while this new file drained; %s %q", conflictCopyMarker, filepath.Base(published)))
 	return false
 }
+
+// waitToLookAgain waits, without the name's lease, before the last look of a large
+// upload is made again. The stage has every byte on the server, and one lost
+// answer must not send them all again. It reports false when the stage has to go.
+func (d *Drainer) waitToLookAgain(row *metadata.SpoolRow, stage *drainStage) bool {
+	if stage.waits++; row.Size <= directMaxBytes || stage.waits > silentLooksLimit || pin.IsOffline() {
+		return false
+	}
+	select {
+	case <-d.stop:
+		return false
+	case <-time.After(silentLookWait):
+		return true
+	}
+}
+
+const silentLooksLimit = 3
+
+var silentLookWait = 2 * time.Second // tests make it short
 
 // recordInstalled remembers the backend identity a row wrote, so a later row
 // can tell its own predecessor's file from another writer's.
@@ -1093,10 +1292,22 @@ func (d *Drainer) recordInstalled(row *metadata.SpoolRow, f drainWriteFile) {
 type installedIdentity struct {
 	dev, ino uint64
 	at       time.Time
+	// placed: the row gave the name a new file, and over is the inode that the
+	// name had before (0: none). Otherwise it wrote into the file that is there.
+	placed bool
+	over   uint64
 }
 
 func (d *Drainer) recordInstalledIdentity(rowID int64, dev, ino uint64) {
-	if ino == 0 {
+	d.recordIdentity(rowID, installedIdentity{dev: dev, ino: ino})
+}
+
+func (d *Drainer) recordPlacedIdentity(rowID int64, dev, ino, over uint64) {
+	d.recordIdentity(rowID, installedIdentity{dev: dev, ino: ino, placed: true, over: over})
+}
+
+func (d *Drainer) recordIdentity(rowID int64, id installedIdentity) {
+	if id.ino == 0 {
 		return
 	}
 	d.installedMu.Lock()
@@ -1113,7 +1324,8 @@ func (d *Drainer) recordInstalledIdentity(rowID int64, dev, ino uint64) {
 			}
 		}
 	}
-	d.installed[rowID] = installedIdentity{dev: dev, ino: ino, at: time.Now()}
+	id.at = time.Now()
+	d.installed[rowID] = id
 }
 
 // olderRowInstalledDest reports whether dest is the inode an UNFINISHED older
@@ -1210,7 +1422,7 @@ func stageAtName(stage *drainStage, dest string) bool {
 // descriptor.
 // Any failure restores the mode by path, but only while the path still names
 // the inode we changed. Nothing is removed.
-func (d *Drainer) openOwnReadOnlyInPlace(rt drainRoute, dest string, permErr error) (drainWriteFile, error) {
+func (d *Drainer) openOwnReadOnlyInPlace(rt drainRoute, dest string, examined *unix.Stat_t, keep int64, permErr error) (drainWriteFile, error) {
 	fi, err := d.nsStat(rt, dest, false)
 	if err != nil || !fi.Mode().IsRegular() {
 		return nil, permErr
@@ -1222,6 +1434,15 @@ func (d *Drainer) openOwnReadOnlyInPlace(rt drainRoute, dest string, permErr err
 	orig := uint32(fi.Mode().Perm())
 	if orig&0o200 != 0 {
 		return nil, permErr // already owner-writable: the denial is not the mode
+	}
+	if examined != nil { // now: the chmod below gives the file another change time
+		now, err := d.lookNow(rt, dest)
+		if err == nil && !sameFile(&now, examined) {
+			err = &changedSinceLook{now}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := d.nsChmodNoFollow(rt, dest, uint16(orig|0o200)); err != nil {
 		return nil, permErr
@@ -1250,7 +1471,18 @@ func (d *Drainer) openOwnReadOnlyInPlace(rt drainRoute, dest string, permErr err
 		restore()
 		return nil, permErr
 	}
-	if err := f.Truncate(0); err != nil {
+	if examined != nil {
+		now, err := d.lookNow(rt, dest)
+		if err == nil && (now.Ino != examined.Ino || now.Size != examined.Size || now.Mtim.Nano() != examined.Mtim.Nano()) {
+			err = errDestinationChanging // the retry decides for what it is then
+		}
+		if err != nil {
+			_ = f.Close()
+			restore()
+			return nil, err
+		}
+	}
+	if err := startDrainWriteAt(f, keep); err != nil {
 		_ = f.Close()
 		restore()
 		return nil, err

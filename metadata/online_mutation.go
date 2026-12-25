@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"path"
 	"path/filepath"
@@ -50,9 +51,7 @@ type OnlineMutation struct {
 	WriteLength     int64
 }
 
-// PendingOnlineMutation is a typed startup refusal. InspectOnlineMutations
-// returns the complete records for operator-directed recovery; neither method
-// repairs or deletes an intent.
+// PendingOnlineMutation lists journal rows that no completed write removed.
 type PendingOnlineMutation struct{ Mutations []OnlineMutation }
 
 func (e *PendingOnlineMutation) Error() string {
@@ -122,8 +121,7 @@ func (s *Store) InspectOnlineMutations() ([]OnlineMutation, error) {
 	return inspectOnlineMutations(s.db)
 }
 
-// InspectOnlineMutationsAt opens only the journal for offline recovery. It
-// works when ordinary Store Open refuses a pending operation and never starts
+// InspectOnlineMutationsAt opens only the journal for offline recovery. It never starts
 // mirror migration, cache hydration, workers or a listener.
 func InspectOnlineMutationsAt(dbPath string) ([]OnlineMutation, error) {
 	if dbPath == "" || dbPath == ":memory:" {
@@ -142,6 +140,8 @@ func InspectOnlineMutationsAt(dbPath string) ([]OnlineMutation, error) {
 	return inspectOnlineMutations(db)
 }
 
+// CheckOnlineMutationRecovery reports the rows still in the journal. Nothing
+// refuses to start because of them; SettleOnlineMutations ends them.
 func (s *Store) CheckOnlineMutationRecovery() error {
 	pending, err := s.InspectOnlineMutations()
 	if err != nil {
@@ -151,6 +151,53 @@ func (s *Store) CheckOnlineMutationRecovery() error {
 		return &PendingOnlineMutation{Mutations: pending}
 	}
 	return nil
+}
+
+// UnsettledOnlineWrites returns the paths that have a journal row, oldest
+// row first. It reads no other column, so a damaged row is still listed.
+func (s *Store) UnsettledOnlineWrites() ([]string, error) {
+	rows, err := s.db.Query(`SELECT path FROM online_mutations GROUP BY path ORDER BY MIN(rowid)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
+// SettleOnlineMutations ends the journal rows of writes to name that failed,
+// or whose process died. No client was told that such a write succeeded, so
+// the server's file is the truth: backing is what the server shows now, nil
+// when the name is gone. The mirror takes its length and time. Without a row
+// nothing changes: a mirror that differs for another reason still refuses a
+// write. The caller owns name in the namespace coordinator, so no row can
+// belong to a write in progress. It reports whether a row was removed.
+func (s *Store) SettleOnlineMutations(name string, backing fs.FileInfo) (bool, error) {
+	var pending bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM online_mutations WHERE path=?)`, name).Scan(&pending); err != nil || !pending {
+		return false, err
+	}
+	if e := s.LookupByPath(name); e != nil && !e.IsDir && backing != nil && backing.Mode().IsRegular() &&
+		(backing.Size() != e.Size || backing.ModTime().Unix() != e.Mtime.Unix()) {
+		if err := s.SetSizeExact(name, backing.Size(), backing.ModTime()); err != nil {
+			return false, err
+		}
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.Exec(`DELETE FROM online_mutations WHERE path=?`, name)
+	if err != nil {
+		return false, fmt.Errorf("settle online mutation %q: %w", name, err)
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // beginOnlineMutationTx keeps the same SQLite connection pinned through the
@@ -278,6 +325,13 @@ func (s *Store) BeginOnlineMutation(expected MirrorToken, m OnlineMutation) (Onl
 // been verified on the open descriptor and the backing mutation has been
 // durably synced. Any uncertainty leaves the intent pending for inspection.
 func (s *Store) CompleteOnlineMutation(m OnlineMutation, mtime time.Time) (*Entry, error) {
+	return s.CompleteOnlineMutationDated(m, time.Unix(mtime.Unix(), 0), false)
+}
+
+// CompleteOnlineMutationDated is CompleteOnlineMutation; exact says that the
+// server has mtime to the nanosecond. Otherwise mtime is only shown, until the
+// date of the server follows (ShowOwnMtime, the feed).
+func (s *Store) CompleteOnlineMutationDated(m OnlineMutation, mtime time.Time, exact bool) (*Entry, error) {
 	if err := validOnlineMutation(m, true); err != nil {
 		return nil, err
 	}
@@ -305,9 +359,9 @@ func (s *Store) CompleteOnlineMutation(m OnlineMutation, mtime time.Time) (*Entr
 	if storeID != m.StoreID {
 		return nil, ErrMirrorConflict
 	}
-	res, err := tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=NULL,revision=revision+1
+	res, err := tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=?,revision=revision+1
  WHERE path=? AND incarnation=? AND revision=? AND size=? AND is_dir=0`,
-		m.TargetEOF, mtime.Unix(), m.Path, m.Incarnation, m.Revision, m.OldEOF)
+		m.TargetEOF, mtime.Unix(), nsecSQL(mtime, exact), m.Path, m.Incarnation, m.Revision, m.OldEOF)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +389,11 @@ func (s *Store) CompleteOnlineMutation(m OnlineMutation, mtime time.Time) (*Entr
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	e.Mtime = mtime
 	s.mu.Lock()
+	if old := s.pathCache[m.Path]; old != nil && exact {
+		s.attrObs.noteAsIs(old.Inode, old.NFSMtime().UnixNano())
+	}
 	s.publishEntryLocked(e)
 	s.mu.Unlock()
 	return e.snapshot(), nil

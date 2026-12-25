@@ -15,6 +15,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"golang.org/x/sys/unix"
 )
 
@@ -361,7 +362,26 @@ func applySetAttr(full string, pre EngineMetaAttr, req EngineSetAttr) error {
 			return err
 		}
 	}
-	if req.Set&(wire.SetAttrAtime|wire.SetAttrMtime|wire.SetAttrAtimeNow|wire.SetAttrMtimeNow) != 0 {
+	if times := uint32(wire.SetAttrAtime | wire.SetAttrMtime); req.Set&^wire.SetAttrMode == times && req.Atime.Equal(req.Mtime) && pre.Mode.IsRegular() {
+		// The date of a save (save_date.go). By name it could reach a new file.
+		f, err := openPinned(full, os.O_RDONLY, pre)
+		if errors.Is(err, os.ErrPermission) {
+			f, err = openPinned(full, os.O_WRONLY, pre)
+		}
+		if err != nil {
+			return err
+		}
+		if testBeforeDate != nil {
+			testBeforeDate(full)
+		}
+		err = replacementFDSetMtime(int(f.Fd()), req.Mtime.UnixNano())
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
+	} else if req.Set&(wire.SetAttrAtime|wire.SetAttrMtime|wire.SetAttrAtimeNow|wire.SetAttrMtimeNow) != 0 {
 		ts := []unix.Timespec{timeSpec(req.Set, wire.SetAttrAtime, wire.SetAttrAtimeNow, req.Atime), timeSpec(req.Set, wire.SetAttrMtime, wire.SetAttrMtimeNow, req.Mtime)}
 		if err := unix.UtimesNanoAt(unix.AT_FDCWD, full, ts, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			return err
@@ -615,6 +635,9 @@ func ctxEnd(ctx context.Context) error {
 func writeErr(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, enginehost.ErrCallEnded) {
+		return err // ctx's end too
 	}
 	if cerr := ctxEnd(ctx); cerr != nil {
 		return cerr

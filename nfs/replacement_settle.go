@@ -179,6 +179,9 @@ func (h *JuiceMountHandler) settleReplacementOwned(ctx context.Context, rowID in
 	}
 	if e, ok := s.index.Lookup(row.NFSPath); ok && e.id == row.ID {
 		s.index.DeleteIfMatches(row.NFSPath, e)
+		if at := e.wanted.Load(); at != nil { // SpoolEntry.setDate
+			s.settledDates.Store(row.ID, settledDate{*at, receipt.Stage.Inode})
+		}
 	}
 	return nil
 }

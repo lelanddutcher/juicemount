@@ -749,9 +749,16 @@ Event format (JSON):
   "mtime": 1711300000,
   "inode": 67890,
   "is_dir": false,
-  "old_path": "old/path"
+  "old_path": "old/path",
+  "origin": "random id of the client that made the change"
 }
 ```
+
+A client also receives its own events. It does not apply them: the operation
+changed the mirror before it published, and a late echo would undo a newer
+save (`applyOwnEcho`). If a row is not what the own event says, another client's
+older event may have overwritten it, and the volume is read again. An event without `origin` comes from an older version
+and counts as another client's.
 
 The `subscribeLoop` runs continuously, reconnecting with 2-second delay on
 connection loss. Each received event is applied via `applyEvent()`:
@@ -1370,7 +1377,7 @@ This closes slice C's "just-written file is briefly invisible until drained"
 limitation: between `Close` and the drainer's copy-into-FUSE, the bytes live
 only in the spool, so reads are served from there. `Stat` and `Lstat` apply the
 same shadow — when a path is in the spool index they report the entry's live
-`writtenEnd` and `lastWrite` mtime (same shadowing rule §5.9's `writeSizes`
+`writtenEnd` and the date of its local copy (same shadowing rule §5.9's `writeSizes`
 established), so a file being written reports a growing size in real time rather
 than 0 / 1970-epoch. The miss case is the unchanged hot path — the index lookup
 is the ~8 ns QA-35-gated cost noted above.

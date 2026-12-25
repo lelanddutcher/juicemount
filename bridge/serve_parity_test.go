@@ -29,6 +29,7 @@ func TestServeParityNFSMountOptsDefaultsAndOverrides(t *testing.T) {
 				"mountport=11049",
 				"mutejukebox",
 				"nonegnamecache",
+				"nordirplus",
 				"dsize=1048576",
 				fmt.Sprintf("readahead=%d", netprofile.Default().NFSReadahead()),
 				"acregmin=1",

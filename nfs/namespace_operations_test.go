@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 func awaitNamespaceIdle(t *testing.T, c *namespaceCoordinator) {
@@ -294,14 +296,20 @@ func TestNamespaceSpoolCancelSQLFailurePreservesBytes(t *testing.T) {
 	if err := jfs.Remove("take.mov"); err == nil {
 		t.Fatal("Remove acknowledged failed cancellation")
 	}
+	// The name is settled from the save that is still there, so nothing is in
+	// doubt when the server stops. The save waits for the next start.
+	awaitNamespaceIdle(t, &jfs.handler.namespace)
+	if fi, err := jfs.Stat("take.mov"); err != nil || fi.Size() != int64(len("only copy")) {
+		t.Fatalf("the save is not served as it was: %+v, %v", fi, err)
+	}
+	if !jfs.handler.stopHandlerWithDeadline(30 * time.Second) {
+		t.Fatal("a settled name blocked shutdown")
+	}
 	got, err := os.ReadFile(row.SpoolFile)
 	if err != nil || string(got) != "only copy" {
 		t.Fatalf("spool bytes = %q, %v", got, err)
 	}
-	if jfs.handler.stopHandlerWithDeadline(time.Millisecond) {
-		t.Fatal("uncertain cancellation accepted shutdown")
+	if now, err := spool.Meta().Get(row.ID); err != nil || now.DrainState == metadata.DrainDone || now.RetiredBy != 0 {
+		t.Fatalf("the row of the save after the stop: %+v, %v", now, err)
 	}
-	jfs.handler.namespace.mu.Lock()
-	clear(jfs.handler.namespace.active)
-	jfs.handler.namespace.mu.Unlock()
 }

@@ -2573,31 +2573,26 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 					// drainer.Start so it doesn't race with worker
 					// claims on the `draining`-state rows it resets.
 					//
-					// Deadline is generous (5 min, up from 30s): recovery
-					// integrity outranks a slow boot. At 50k+ rows the per-row
-					// SQL writes + writing-row hashes can exceed 30s; a timeout
-					// left `draining` rows unreset so their bytes never drained
-					// to MinIO (silent loss until the next reboot re-ran
-					// recovery). 5 min completes any realistic count while still
-					// bounding a truly-wedged disk. Recovery is idempotent, so a
-					// rare timeout still recovers on the next boot.
-					recCtx, recCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-					recReport, recErr := spool.RecoverOnBoot(recCtx)
-					recCancel()
+					// It reads for one minute at most. A save that was not read by
+					// then waits, listed with a reason, and the drainer reads it
+					// when the volume is there (nfs/spool_unread.go).
+					recReport, recErr := spool.RecoverOnBoot(context.Background())
 					if recErr != nil {
 						spoolStartErr = fmt.Errorf("recover local spool before serving: %w", recErr)
 						spool.Stop()
 					} else {
 						if recReport.OrphanFilesDeleted > 0 || recReport.OrphanRowsFailed > 0 ||
 							recReport.WritingFailedRows > 0 || recReport.WritingResumed > 0 ||
-							recReport.DrainingReset > 0 || recReport.ReadyResumed > 0 {
+							recReport.DrainingReset > 0 || recReport.ReadyResumed > 0 || recReport.SetAside > 0 || recReport.Unread > 0 {
 							jmlog.Info("spool boot recovery",
 								"orphan_files_deleted", recReport.OrphanFilesDeleted,
 								"orphan_rows_failed", recReport.OrphanRowsFailed,
 								"writing_failed", recReport.WritingFailedRows,
 								"writing_resumed", recReport.WritingResumed,
 								"draining_reset", recReport.DrainingReset,
-								"ready_resumed", recReport.ReadyResumed)
+								"ready_resumed", recReport.ReadyResumed,
+								"set_aside", recReport.SetAside,
+								"unread", recReport.Unread)
 						}
 
 						globalSpool = spool
@@ -2608,7 +2603,8 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 						// The reconciler has already started, but cannot reach its first
 						// keyspace/SCAN prune before this live spool index is registered.
 						// Register all callbacks before the sweep can start the drainer.
-						rc.SetSpoolGuard(spool.HasPending)
+						rc.SetSpoolGuard(spool.KeepsName)
+						rc.SetUploadProbe(spool.HasPending)
 
 						// Check cold-start custody after recovery and before draining. Orphan stage
 						// deletion is deferred until backend writer ownership is fenced.
@@ -4552,7 +4548,7 @@ func mountNFSWithPrompt(serverAddr, exportPath, mountPoint string) error {
 
 // nfsMountOpts delegates to serve.NFSMountOpts, the canonical macOS mount_nfs
 // option string shared with internal/serve (including timeo=400, hard, intr,
-// mutejukebox, nonegnamecache, dsize=1048576, and validated JM_NFS_ACREG /
+// mutejukebox, nonegnamecache, nordirplus, dsize=1048576, and validated JM_NFS_ACREG /
 // JM_NFS_ACDIR / JM_NFS_LEGACY_ACTIMEO handling).
 func nfsMountOpts(port string) string {
 	return serve.NFSMountOpts(port)

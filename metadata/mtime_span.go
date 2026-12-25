@@ -667,6 +667,9 @@ func (a *attrObservations) putLocked(inode uint64, o attrObs, keepNewer bool) {
 		a.obs = make(map[uint64]*attrObs)
 	}
 	if prev, ok := a.obs[inode]; ok && keepNewer && prev.mtimeNS == o.mtimeNS {
+		if !o.ctimeUnknown {
+			prev.fill(o.ctimeNS, o.sig)
+		}
 		prev.touched = a.clock()
 		return
 	}
@@ -681,6 +684,47 @@ func (a *attrObservations) putLocked(inode uint64, o attrObs, keepNewer bool) {
 		a.evictLocked()
 	}
 	a.obs[inode] = &o
+}
+
+// fill adds the slice signature that a folder reconcile did not read. The same
+// ctime: no commit came between the two reads. Without it the next rename or
+// chmod of the file would look like a late commit.
+func (o *attrObs) fill(ctimeNS int64, sig sliceSig) {
+	if !o.sig.known() && !o.ctimeUnknown && o.ctimeNS == ctimeNS {
+		o.sig = sig
+	}
+}
+
+func (a *attrObservations) fillSig(inode uint64, ctimeNS int64, sig sliceSig) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if o := a.obs[inode]; o != nil {
+		o.fill(ctimeNS, sig)
+	}
+}
+
+// sliceAskMax bounds the files of one folder read whose signatures are asked for:
+// a teammate's saves, not the first look at a large folder.
+const sliceAskMax = 256
+
+// readSlicesOf asks the attr push for the signatures of the files that a folder
+// read has published, for no other event may come before a teammate's rename.
+func (rc *RedisClient) readSlicesOf(rows []*Entry) {
+	ask := rc.attrRequeue.Load()
+	if ask == nil {
+		return
+	}
+	var files []uint64
+	for _, e := range rows {
+		if o, ok := rc.store.attrObservation(e.Inode); ok && !e.IsDir && !o.sig.known() {
+			files = append(files, e.Inode)
+		}
+	}
+	if len(files) <= sliceAskMax {
+		for _, inode := range files {
+			(*ask)(inode)
+		}
+	}
 }
 
 // putIf records o only if inode's observation is still prev (review L4: a
@@ -734,6 +778,31 @@ type attrSpan struct {
 	lateCommit bool
 	own        bool   // the Mac's own bytes (own_marks.go)
 	echoGen    uint64 // the inode's echo mark when the row was judged (own_marks.go)
+	// from is the mirror row's version before Redis was read (zero: no row).
+	// fenced: refuse this row if the mirror has moved on (overtaken).
+	from   MirrorToken
+	fenced bool
+	// again is the Store's answer: read this one file again. The row was
+	// overtaken, or it landed and does not settle the size (onFreshSize).
+	again  bool
+	former []string // names the inode no longer has (former_names.go)
+}
+
+// overtaken reports that the mirror row changed while e was read from Redis,
+// and that e has another size or file. e can then be older than this client's
+// own write, so it must be read again. Versions decide, not dates: a date
+// comes from another host's clock, or from a tool that keeps an old one.
+func (e *Entry) overtaken(version MirrorToken, inode uint64, size int64) bool {
+	return e.span != nil && e.span.fenced && !e.IsDir && e.span.from != version &&
+		(e.Inode != inode || e.Size != size)
+}
+
+// proven reports that e is known to be newer than this client's last change
+// of the name: the mirror row did not change during the read (a SCAN has its
+// epoch for that). A row that changed and has e's size and file lands too, but
+// proves nothing: a late event of our own can have set that size.
+func (e *Entry) proven(version MirrorToken) bool {
+	return e.span == nil || !e.span.fenced || e.span.from == version
 }
 
 // spanPreimage is what bulkInsertBatchWithEpoch knew of a row before it.

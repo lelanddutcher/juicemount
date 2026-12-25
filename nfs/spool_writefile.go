@@ -40,6 +40,7 @@ type spoolWriteFile struct {
 	name    string
 	entry   *SpoolEntry
 	handler *JuiceMountHandler
+	file    uint64 // of the request that opened it: juiceFS.file
 
 	mu  sync.Mutex
 	pos int64 // logical seek position for Write/Read
@@ -85,6 +86,7 @@ func (f *spoolWriteFile) WriteAt(p []byte, off int64) (int, error) {
 	n, err := f.entry.WriteAt(p, off)
 	if n > 0 {
 		end := off + int64(n)
+		f.entry.writeArrived(f.file, &byteRange{off, end})
 		f.handler.trackWriteSize(f.name, end)
 		metrics.Default().AddBytesWritten(int64(n))
 	}
@@ -148,6 +150,7 @@ func (f *spoolWriteFile) Truncate(size int64) error {
 	if err := f.entry.Truncate(size); err != nil {
 		return err
 	}
+	f.entry.writeArrived(f.file, nil)
 	// Keep the Stat-shadow bookkeeping coherent. trackWriteSize is
 	// MAX-only (QA-16), so an authoritative shrink must CLAMP the sticky
 	// high-water mark — otherwise, after the drain, Stat would resurrect

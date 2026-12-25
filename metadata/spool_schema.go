@@ -125,6 +125,14 @@ CREATE TABLE IF NOT EXISTS spool_bindings (
     birth_file TEXT NOT NULL DEFAULT '',
     birth_identity TEXT NOT NULL DEFAULT ''
 );
+-- Files kept in the spool folder that no row owns (spool_set_aside.go).
+CREATE TABLE IF NOT EXISTS set_aside_files (
+    file        TEXT PRIMARY KEY,
+    path        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    reason      TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
 -- Additive, opt-in operation custody. A legacy spool row has no custody row
 -- and must never be inferred to own a stage or a public destination.
 CREATE TABLE IF NOT EXISTS spool_custody (
@@ -309,6 +317,17 @@ func InitSpoolSchema(db *sql.DB) error {
 		// cache only: cleared when that folder reaches the volume, for the
 		// rows a rename moves, and at start.
 		`ALTER TABLE spool_entries ADD COLUMN waiting_folder INTEGER NOT NULL DEFAULT 0`,
+		// The change time that belongs to a claim (ClaimDrainBaseOver);
+		// base_ctime_ns itself marks the claim.
+		`ALTER TABLE spool_entries ADD COLUMN claim_ctime_ns INTEGER NOT NULL DEFAULT 0`,
+		// What the upload with this claim sends, and claim_done: the times and
+		// the length are of the finished upload (ClaimUploaded).
+		`ALTER TABLE spool_entries ADD COLUMN claim_sha256 BLOB`,
+		`ALTER TABLE spool_entries ADD COLUMN claim_size INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE spool_entries ADD COLUMN claim_done INTEGER NOT NULL DEFAULT 0`,
+		// What earlier sends with the claimed number carried, when the
+		// application saved into the row in between (NoteResend).
+		`ALTER TABLE spool_entries ADD COLUMN claim_earlier BLOB`,
 	} {
 		if _, err := db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("init spool schema (base identity migration): %w", err)
@@ -385,6 +404,9 @@ END;
 	}
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_spool_birth_file ON spool_bindings(birth_file) WHERE birth_file<>''`); err != nil {
 		return fmt.Errorf("init spool schema (birth file index): %w", err)
+	}
+	if _, err := db.Exec(sentFilesSchema); err != nil {
+		return fmt.Errorf("init spool schema (sent files): %w", err)
 	}
 	if _, err := db.Exec(pendingSymlinkSchema); err != nil {
 		return fmt.Errorf("init pending-symlink schema: %w", err)

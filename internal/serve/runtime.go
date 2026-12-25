@@ -622,17 +622,15 @@ func (r *Runtime) prepareSpool(h *jmnfs.JuiceMountHandler) error {
 	if err != nil {
 		return fmt.Errorf("construct spool drainer before serving: %w", err)
 	}
-	recCtx, recCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	rep, recErr := ss.RecoverOnBoot(recCtx)
-	recCancel()
+	rep, recErr := ss.RecoverOnBoot(context.Background()) // it limits its own reading (nfs/spool_unread.go)
 	if recErr != nil {
 		return fmt.Errorf("recover local spool before serving: %w", recErr)
 	}
 	if rep.OrphanFilesDeleted > 0 || rep.OrphanRowsFailed > 0 || rep.WritingFailedRows > 0 ||
-		rep.DrainingReset > 0 || rep.ReadyResumed > 0 {
+		rep.DrainingReset > 0 || rep.ReadyResumed > 0 || rep.SetAside > 0 || rep.Unread > 0 {
 		jmlog.Info("spool boot recovery", "orphan_files_deleted", rep.OrphanFilesDeleted,
 			"orphan_rows_failed", rep.OrphanRowsFailed, "writing_failed", rep.WritingFailedRows,
-			"draining_reset", rep.DrainingReset, "ready_resumed", rep.ReadyResumed)
+			"draining_reset", rep.DrainingReset, "ready_resumed", rep.ReadyResumed, "set_aside", rep.SetAside, "unread", rep.Unread)
 	}
 	leases, err := NewReplacementLeases(cfg.ReplacementRecovery, cfg.RedisURL, ss, dr)
 	if err != nil {
@@ -643,7 +641,8 @@ func (r *Runtime) prepareSpool(h *jmnfs.JuiceMountHandler) error {
 		r.cleanup.Add(leases.Stop)
 	}
 	h.SetSpool(ss, dr)
-	r.rc.SetSpoolGuard(ss.HasPending)
+	r.rc.SetSpoolGuard(ss.KeepsName)
+	r.rc.SetUploadProbe(ss.HasPending)
 	r.spool = ss
 	r.drainer.Store(dr)
 	jmlog.Info("spool ready", "dir", cfg.SpoolDir, "capacity_gb", float64(capacity)/(1<<30))

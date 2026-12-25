@@ -370,13 +370,13 @@ func TestDrainProductionWiringSendsControlOverEngine(t *testing.T) {
 				t.Fatal("the shared FUSE control client was given to the engine path")
 			}
 			ctl := d.dirInodes.ctl
-			if _, _, err := ctl.reserveInodes(1); err != nil {
+			if _, _, err := ctl.reserveInodes(2); err != nil {
 				t.Fatalf("reserve: %v", err)
 			}
 			if err := ctl.mkdirInode(1, "x", 0o755, 41); err != nil {
 				t.Fatalf("mkdir: %v", err)
 			}
-			if _, err := ctl.releaseInodes(41, 1, time.Second); err != nil {
+			if _, err := ctl.releaseInodes(41, 2, time.Second); err != nil {
 				t.Fatalf("release: %v", err)
 			}
 			if _, err := d.direct.ctl.createFiles([]jfsNewFile{{parent: 1, name: "f", data: []byte("x")}}); err != nil {
@@ -413,9 +413,10 @@ func TestDrainHybridDoorENOSYSFallsBackWithoutRecursion(t *testing.T) {
 	sharedJFSControl(root).testExchange = func(msg []byte, _ int) ([]byte, error) {
 		fuseSeen = append(fuseSeen, binary.BigEndian.Uint32(msg[:4]))
 		if binary.BigEndian.Uint32(msg[:4]) == jfsMsgCreateFiles {
-			return []byte{1}, nil // an older juicefs: one errno byte
+			return []byte{byte(syscall.EINVAL)}, nil // an older juicefs: one errno byte
 		}
 		reply := make([]byte, 13)
+		binary.BigEndian.PutUint64(reply[1:], 41)
 		binary.BigEndian.PutUint32(reply[9:], 2)
 		return reply, nil
 	}
@@ -713,7 +714,7 @@ func TestDrainEngineControlGatesWithoutADoor(t *testing.T) {
 		}
 		cl := &ctlMutClient{mutClient: newMutClient()}
 		door.setClient(cl)
-		if _, _, err := d.dirInodes.ctl.reserveInodes(1); err != nil {
+		if _, _, err := d.dirInodes.ctl.reserveInodes(2); err != nil {
 			t.Fatalf("reserve after the door connected: %v", err)
 		}
 		if _, err := d.direct.ctl.createFiles([]jfsNewFile{{parent: 1, name: "f", data: []byte("x")}}); err != nil {

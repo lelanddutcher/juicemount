@@ -293,6 +293,26 @@ type dirInodePool struct {
 	retryAt   time.Time     // after a failed refill
 	capLogged bool          // the juicefs cap was reported (once per episode)
 	closed    bool          // the drainer stopped: no more numbers are taken or reserved
+	seen      []inodeRange  // the ranges juicefs gave lately (dirInodeSeen)
+}
+
+// dirInodeSeen is how many ranges the pool remembers. juicefs never gives a
+// number twice, so a range that meets one of them is not an answer to the
+// request, and the pool must not use it: two new folders would get one number.
+const dirInodeSeen = 256
+
+// freshLocked notes the range and reports whether it is new.
+func (p *dirInodePool) freshLocked(r inodeRange) bool {
+	for _, s := range p.seen {
+		if r.next < s.end && s.next < r.end {
+			return false
+		}
+	}
+	if len(p.seen) >= dirInodeSeen {
+		p.seen = append(p.seen[:0], p.seen[len(p.seen)-dirInodeSeen/2:]...)
+	}
+	p.seen = append(p.seen, r)
+	return true
 }
 
 // close stops the pool: MKDIR after the drainer stopped takes the
@@ -411,6 +431,10 @@ func (p *dirInodePool) startRefillLocked() chan struct{} {
 		case err != nil:
 			p.retryAt = time.Now().Add(5 * time.Second)
 			jmlog.Debug("reserve folder inodes failed", "error", err.Error())
+		case count > 0 && !p.freshLocked(inodeRange{next: first, end: first + uint64(count)}):
+			// Not given back either: the numbers belong to an earlier range.
+			p.retryAt = time.Now().Add(5 * time.Second)
+			jmlog.Warn("juicefs gave folder numbers that it gave before; not using them", "first", first, "count", count)
 		case count > 0 && p.closed:
 			// Stopped while this refill ran: give the numbers back.
 			go func() { _, _ = p.ctl.releaseInodes(first, count, 2*time.Second) }()
@@ -486,6 +510,9 @@ func (p *dirInodePool) stillHeld() bool {
 	p.ranges[0].next++
 	p.mu.Unlock()
 	released, err := p.ctl.releaseInodes(ino, 1, p.ctl.replyTimeout)
+	if controlUnanswered(err) {
+		return true // nothing learned; a void number is refused when it is used
+	}
 	return err == nil && released == 1
 }
 
@@ -556,6 +583,19 @@ func (jfs *juiceFS) spoolMkdir(dirname string, perm os.FileMode, op *namespaceOp
 func (h *JuiceMountHandler) onDirMaterialized(dirPath string, inode uint64) {
 	if err := h.store.ClearLocalOnly(dirPath); err != nil {
 		jmlog.Warn("folder created on the volume; clear local_only failed", "path", dirPath, "error", err.Error())
+	}
+	// The folder can have another inode than the one reserved for it: another
+	// client made it first. Its members arrive under the real one. The caller
+	// owns the name.
+	if e := h.store.LookupByPath(dirPath); e != nil && e.IsDir && inode != 0 && e.Inode != inode {
+		real := *e
+		real.Inode, real.LocalOnly, real.Version = inode, false, metadata.MirrorToken{}
+		real.ResetGetAttrCache()
+		if err := h.store.Insert(&real); err != nil {
+			jmlog.Warn("folder created on the volume; its inode was not recorded", "path", dirPath, "error", err.Error())
+		} else if rc := h.redisClient.Load(); rc != nil {
+			rc.ReadFolderAgain(inode)
+		}
 	}
 	h.publishEvent(metadata.MetadataEvent{Op: "create", Path: dirPath, Mtime: time.Now().Unix(), Inode: inode, IsDir: true})
 }
@@ -800,7 +840,11 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 			}
 			err = d.dirInodes.ctl.mkdirInode(parentIno, name, mode, p.Inode)
 		}
-		if err != nil && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, errControlUnsupported) && !definiteMkdirRefusal(err) {
+		if err == nil && d.dirInodes.ctl.answersWithoutID() {
+			err = d.folderMade(rt, p)
+		}
+		var notSent *errControlNotSent
+		if err != nil && !errors.As(err, &notSent) && !errors.Is(err, syscall.ESRCH) && !errors.Is(err, errControlUnsupported) && !definiteMkdirRefusal(err) {
 			// juicefs may have committed, and never offers the number again:
 			// remember why, for the ESRCH that the next attempt gets.
 			d.dirAmbiguous.Store(p.ID, err.Error())
@@ -839,7 +883,7 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		if err == nil {
 			if fi, lerr := d.nsLstat(rt, p.Path); lerr == nil {
 				if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
-					p.Inode = uint64(st.Ino) // published below; reconcile adopts it
+					p.Inode = uint64(st.Ino) // onDirMaterialized records it
 				}
 			}
 		}
@@ -881,6 +925,20 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 	d.dirAmbiguous.Delete(p.ID)
 	if d.onDirMaterialized != nil {
 		d.onDirMaterialized(p.Path, realIno)
+	}
+	return nil
+}
+
+// folderMade looks for the folder that juicefs said it made. Only for a
+// juicefs whose answers carry no id (before patch 0044): an id proves that
+// the answer is the one to this folder, and the look costs a round trip.
+func (d *Drainer) folderMade(rt drainRoute, p metadata.PendingDir) error {
+	fi, err := d.nsLstat(rt, p.Path)
+	if err != nil {
+		return &errControlUnknown{fmt.Errorf("juicefs said the folder is made: %w", err)}
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !fi.IsDir() || !ok || uint64(st.Ino) != p.Inode {
+		return syscall.EEXIST // the caller looks at what is there
 	}
 	return nil
 }

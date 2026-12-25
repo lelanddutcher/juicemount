@@ -334,7 +334,7 @@ func (c *dClient) SetAttr(_ context.Context, req wire.SetAttrRequest) (wire.Attr
 	if c.writeErr != nil {
 		return wire.Attr{}, c.writeErr
 	}
-	return wire.Attr{Inode: req.Ino, Type: 1, Mode: req.Mode, Size: req.Size}, nil
+	return wire.Attr{Inode: req.Ino, Type: 1, Mode: req.Mode, Size: req.Size, Mtime: req.Mtime*1e9 + int64(req.Mtimensec)}, nil
 }
 func (c *dClient) Symlink(_ context.Context, _ uint64, _, target string) (wire.Attr, error) {
 	c.rpcCount.Add(1)

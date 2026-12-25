@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -26,6 +27,14 @@ func init() {
 	globalMu.Lock()
 	if globalServer != nil {
 		fmt.Fprintln(os.Stderr, "lab app: export", globalServer.ExportPath())
+	}
+	// On a Mac the app mounts the volume itself and notes the path. A pin needs
+	// it to refresh the folders above the pinned one. Here the lab mounts.
+	var cfg struct {
+		MountPoint string `json:"mount_point"`
+	}
+	if json.Unmarshal(raw, &cfg) == nil && globalMountPath == "" {
+		globalMountPath = cfg.MountPoint
 	}
 	globalMu.Unlock()
 	quit := make(chan os.Signal, 1)

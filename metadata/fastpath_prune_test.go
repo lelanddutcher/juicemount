@@ -4,12 +4,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // V2.3 G5 (task #73): the mass-delete fast-path must converge a deleted
 // subtree in ONE cycle — double-confirmed (absent-in-Redis via pruneAbsent +
 // FUSE-Lstat-ENOENT at the subtree root) — while sparing FUSE-present paths
-// and `._` sidecars, and staying inert on degraded cycles / kill switch.
+// and a "._" file that a save here needs, and staying inert on degraded cycles / kill switch.
 
 // harness: a RedisClient with a real temp-dir fuseRoot. Paths NOT created on
 // disk read as Lstat-ENOENT (deleted); created ones read as present.
@@ -32,17 +33,31 @@ func TestFastPathPruneConvergesDeletedSubtree(t *testing.T) {
 		"Assets/Gone":           1,
 		"Assets/Gone/a.wav":     3,
 		"Assets/Gone/sub/b.wav": 1,
-		"Assets/Gone/._c.wav":   2, // AppleDouble — must be left alone
+		"Assets/Gone/._c.wav":   2,
+		"Assets/Gone/._d.wav":   2, // a save here still uploads it
 		// FUSE-present path (exists on disk) — must be left to the ladder.
 		"Assets/Keep/still.mov": 2,
 	})
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	rc.store = store
+	for i, p := range []string{"Assets/Gone/._c.wav", "Assets/Gone/._d.wav"} {
+		if err := store.Insert(MakeEntry(p, false, 4096, time.Now(), uint64(70+i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rc.SetSpoolGuard(func(p string) bool { return p == "Assets/Gone/._d.wav" })
 
 	confirmed, capped := rc.collectFastPathPrunes(false)
 
 	if capped {
 		t.Fatal("tiny set must not hit any cap")
 	}
-	for _, want := range []string{"Assets/Gone", "Assets/Gone/a.wav", "Assets/Gone/sub/b.wav"} {
+	for _, want := range []string{"Assets/Gone", "Assets/Gone/a.wav", "Assets/Gone/sub/b.wav", "Assets/Gone/._c.wav"} {
 		if _, ok := confirmed[want]; !ok {
 			t.Errorf("deleted path %q not fast-confirmed — ghost tree persists (the 125k pending_prune bug)", want)
 		}
@@ -50,8 +65,8 @@ func TestFastPathPruneConvergesDeletedSubtree(t *testing.T) {
 			t.Errorf("confirmed path %q not removed from pruneAbsent", want)
 		}
 	}
-	if _, ok := confirmed["Assets/Gone/._c.wav"]; ok {
-		t.Error("._ AppleDouble sidecar fast-pruned — violates the scan-filter guard (had_shadow STALE class)")
+	if _, ok := confirmed["Assets/Gone/._d.wav"]; ok {
+		t.Error("the row of a \"._\" file that still uploads was dropped: STALE in the middle of a copy")
 	}
 	if _, ok := confirmed["Assets/Keep/still.mov"]; ok {
 		t.Error("FUSE-PRESENT path fast-pruned — this deletes live media from the mirror")

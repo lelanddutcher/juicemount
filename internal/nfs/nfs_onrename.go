@@ -11,6 +11,8 @@ import (
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 )
 
 var doubleWccErrorBody = [16]byte{}
@@ -40,6 +42,8 @@ func renameErrStatus(err error) NFSStatus {
 	case errors.Is(err, syscall.EROFS):
 		// A read-only backend refused the rename. See writeRefusalStatus.
 		return NFSStatusROFS
+	case pin.IsOfflineNotAvailable(err):
+		return NFSStatusNXIO
 	case errors.Is(err, syscall.EAGAIN):
 		return NFSStatusJukebox
 	case errors.Is(err, syscall.ESTALE):
@@ -148,7 +152,7 @@ func onRename(ctx context.Context, w *response, userHandle Handler) error {
 	}
 	preDestData := toAttr.AsCache()
 
-	oldHandle := userHandle.ToHandle(fs, append(fromPath, string(from.Filename)))
+	oldHandle := handleToInvalidate(userHandle, fs, append(fromPath, string(from.Filename)))
 
 	fromLoc := fs.Join(append(fromPath, string(from.Filename))...)
 	toLoc := fs.Join(append(toPath, string(to.Filename))...)

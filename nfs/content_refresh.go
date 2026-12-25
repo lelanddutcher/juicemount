@@ -391,6 +391,9 @@ func (c *contentRefresher) loop(p *refreshInodeState) {
 		case errors.Is(err, syscall.ENOENT):
 			// The inode is gone: there are no caches of it to keep.
 			err = nil
+		case controlFileMissing(err):
+			// The juicefs that had caches of it is gone.
+			err = nil
 		case err != nil:
 			c.failed.Add(1)
 			jmlog.Warn("content refresh failed; reads of the file answer JUKEBOX until a refresh succeeds", "path", name, "inode", inode, "ms", time.Since(start).Milliseconds(), "err", err)

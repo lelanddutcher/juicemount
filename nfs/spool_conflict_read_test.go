@@ -3,7 +3,6 @@ package nfs
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -164,11 +163,9 @@ func TestConflictSaveBootProofAndNoFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := recovered.RecoverOnBoot(context.Background()); damage == "punched" {
-				var pending *metadata.PendingPunchedSpool
-				if !errors.As(err, &pending) || recovered.conflictRead("edit.prproj") != nil {
-					t.Fatalf("punched boot must refuse NFS serving: %v view=%v", err, recovered.conflictRead("edit.prproj"))
+				if err != nil || recovered.conflictRead("edit.prproj") != nil {
+					t.Fatalf("punched save: %v view=%v, want no local read of an incomplete copy", err, recovered.conflictRead("edit.prproj"))
 				}
-				return
 			} else if err != nil {
 				t.Fatal(err)
 			}

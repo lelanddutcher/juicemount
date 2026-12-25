@@ -202,8 +202,8 @@ func TestDrainerEmptySidecarRequiresAcknowledgedCompletion(t *testing.T) {
 	if got := d.metrics.BytesDrained.Load(); got != int64(len(body)) {
 		t.Errorf("BytesDrained=%d want%d", got, len(body))
 	}
-	if err := spool.Meta().CheckDrainCompletionRecovery(); err != nil {
-		t.Fatalf("completion marker not settled: %v", err)
+	if ids, err := spool.Meta().HeldCompletions(); err != nil || len(ids) != 0 {
+		t.Fatalf("completion marker not settled: (%v, %v)", ids, err)
 	}
 }
 

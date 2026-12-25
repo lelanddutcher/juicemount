@@ -3,16 +3,14 @@
 package main
 
 import (
-	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
-func TestH8PersistedPublicationRefusesBridgeStartup(t *testing.T) {
+func TestH8PersistedPublicationHoldsOneFileAtBridgeStartup(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		spoolRow bool
@@ -45,31 +43,19 @@ func TestH8PersistedPublicationRefusesBridgeStartup(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			attempts := 0
-			previous := startupNFSListener
-			startupNFSListener = func(server *jmnfs.Server) error {
-				attempts++
-				return previous(server)
-			}
-			t.Cleanup(func() { startupNFSListener = previous })
 			t.Cleanup(func() { _ = NFSServerStop() })
-			got := h4Start(t, cfg)
-			if !strings.Contains(got, "inspect spool publication before serving") ||
-				!strings.Contains(got, "spool publication requires reconciliation") {
-				t.Fatalf("startup response = %q", got)
+			// The fixture has no Redis, so a later step may still refuse.
+			if got := h4Start(t, cfg); strings.Contains(got, "spool") {
+				t.Fatalf("one unfinished save stopped the volume: %q", got)
 			}
-			// A later remount cannot publish a refused startup: the callback is
-			// installed only after the store gate and no server remains armed.
-			time.Sleep(20 * time.Millisecond)
-			if attempts != 0 || !h4AssertNoNFS(t, cfg.ListenAddr) {
-				t.Fatalf("refusal left listener attempts=%d", attempts)
+			if !tc.spoolRow {
+				return
 			}
+			_ = NFSServerStop()
 			store = h4OpenFixtureDB(t, cfg.DBPath)
 			defer store.Close()
-			var pending *metadata.PendingSpoolPublication
-			if err := store.CheckSpoolRecovery(); !errors.As(err, &pending) ||
-				len(pending.Paths) != 1 || pending.Paths[0] != "reel.mov" {
-				t.Fatalf("publication marker changed after refusal: %v", err)
+			if row, err := metadata.NewSpoolStore(store.DB()).Get(id); err != nil || row.DrainState != metadata.DrainFailed || row.QualificationHold == "" {
+				t.Fatalf("row is not held: (%+v, %v)", row, err)
 			}
 		})
 	}

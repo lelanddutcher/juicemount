@@ -215,7 +215,7 @@ func TestBoundEffectsPrivateRetirementFreshBody(t *testing.T) {
 	}
 	freshHandler := &JuiceMountHandler{store: fresh, sidecar: newSidecarCache()}
 	other := bytes.Repeat([]byte{'S'}, len(body))
-	freshHandler.sidecar.put(name, body, mt.Unix(), int64(len(body))) // weak fallback must not qualify bound generation
+	freshHandler.sidecar.put(name, body, mt.UnixNano(), int64(len(body))) // weak fallback must not qualify bound generation
 	successor := metadata.MakeEntry(name, false, int64(len(body)), mt, 902)
 	successor.Mode = 0644
 	if err := fresh.Insert(successor); err != nil {
@@ -507,7 +507,7 @@ func TestBoundEffectsDelayedInvalidationPreservesSuccessor(t *testing.T) {
 	mb.Get(name, int64(len(body)), fuseFile)
 	waitBody(body)
 	h := &JuiceMountHandler{store: db, memBuf: mb, sidecar: newSidecarCache()}
-	h.sidecar.put(name, body, mt.Unix(), int64(len(body)))
+	h.sidecar.put(name, body, mt.UnixNano(), int64(len(body)))
 	beforeMem, beforeSide := mb.captureEntry(name), h.sidecar.captureEntry(name)
 	paused := make(chan struct{})
 	resume := make(chan struct{})
@@ -531,7 +531,7 @@ func TestBoundEffectsDelayedInvalidationPreservesSuccessor(t *testing.T) {
 	if current == nil || current.Version.Incarnation == receipt.Published.Incarnation || current.Size != int64(len(body)) || current.Mtime.Unix() != mt.Unix() || current.Mode != 0600 {
 		t.Fatalf("successor %+v", current)
 	}
-	h.sidecar.put(name, successorBody, mt.Unix(), int64(len(body)))
+	h.sidecar.put(name, successorBody, mt.UnixNano(), int64(len(body)))
 	mb.Invalidate(name)
 	if err := os.WriteFile(fuseFile, successorBody, 0600); err != nil {
 		t.Fatal(err)
@@ -554,7 +554,7 @@ func TestBoundEffectsDelayedInvalidationPreservesSuccessor(t *testing.T) {
 	if got := db.LookupByPath(name); got == nil || got.Version != current.Version || got.Mode != 0600 {
 		t.Fatalf("successor mirror lost %+v", got)
 	}
-	if got, ok := h.sidecar.get(name, mt.Unix(), int64(len(body))); !ok || !bytes.Equal(got, successorBody) {
+	if got, ok := h.sidecar.get(name, mt.UnixNano(), int64(len(body))); !ok || !bytes.Equal(got, successorBody) {
 		t.Fatalf("successor sidecar %q %v", got, ok)
 	}
 	if got := mb.Get(name, int64(len(body)), fuseFile); !bytes.Equal(got, successorBody) {
@@ -1376,23 +1376,10 @@ func TestBoundEffectsLocalSettlementFreshProcessRecovery(t *testing.T) {
 	if err != nil || (intentPresentBefore && !exactIntent) {
 		failSetup(fmt.Sprintf("retained intent is not exact: %v", err))
 	}
-	const sentinel = int64(131071)
-	spool.used.Store(sentinel)
+	// Start-up keeps every private record and byte of this file, and starts.
 	for i := 0; i < 2; i++ {
-		var pending *metadata.PendingBoundEffectsRecovery
-		if err := db.CheckSpoolRecovery(); !errors.As(err, &pending) || len(pending.Effects) != 1 ||
-			pending.Effects[0].CompletionID != child.CompletionID ||
-			pending.Effects[0].SpoolID != child.SpoolID || pending.Effects[0].Phase != expectedPhase {
-			failSetup(fmt.Sprintf("preflight refusal attempt %d: %v", i, err))
-		}
-		report, err := spool.RecoverOnBoot(context.Background())
-		var bootPending *metadata.PendingBoundEffectsRecovery
-		if report != (RecoveryReport{}) || !errors.As(err, &bootPending) ||
-			len(bootPending.Effects) != 1 || bootPending.Effects[0] != pending.Effects[0] {
-			failSetup(fmt.Sprintf("boot refusal attempt %d: %v, report %+v", i, err, report))
-		}
-		if used, _ := spool.Capacity(); used != sentinel {
-			failSetup(fmt.Sprintf("capacity changed after refusal attempt %d: %d", i, used))
+		if err := db.CheckSpoolRecovery(); err != nil {
+			failSetup(fmt.Sprintf("preflight attempt %d: %v", i, err))
 		}
 		after, err := p53InspectSQL(db, child)
 		if err != nil {

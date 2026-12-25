@@ -36,7 +36,8 @@ import (
 //     populated by a single read that covers [0,size) or by the warmer's
 //     dedicated full read.
 //   - Validate every serve against the MIRROR's live (mtime,size) for the path
-//     (a RAM lookup, ns): a changed sidecar has a new mtime/size, so its stale
+//     (a RAM lookup; the mtime to the nanosecond, so a teammate's change in the
+//     same second counts): a changed sidecar has a new mtime/size, so its stale
 //     cache entry can never match → miss → fresh read. Resource-fork edits
 //     (Finder tags/comments) rewrite the `._` file and bump mtime.
 //   - BYPASS entirely while a writer is active for the path (a copy in flight):
@@ -57,7 +58,8 @@ type sidecarEntry struct {
 	snapshot   *sidecarSnapshot  // read-only durable last-observed image; never a write seed
 	data       []byte
 	contentKey string
-	mtime      int64
+	mtime      int64 // Unix nanoseconds
+	seconds    bool  // from a file of an older version: whole seconds are known
 	size       int64
 	lastUsed   int64
 }
@@ -133,6 +135,11 @@ func cacheableMetaName(base string) bool {
 	return isSidecarName(base) || base == ".DS_Store"
 }
 
+// at reports that the body was read under the date mtime.
+func (e *sidecarEntry) at(mtime int64) bool {
+	return e.mtime == mtime || e.seconds && e.mtime/1e9 == mtime/1e9
+}
+
 // get returns the cached complete body for path IFF it is present and its
 // (mtime,size) still match the caller-supplied current values (from the
 // mirror). Touches LRU recency on a hit.
@@ -143,7 +150,7 @@ func (c *sidecarCache) get(path string, curMtime, curSize int64) ([]byte, bool) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.m[path]
-	if !ok || e.snapshot != nil || e.mtime != curMtime || e.size != curSize {
+	if !ok || e.snapshot != nil || !e.at(curMtime) || e.size != curSize {
 		return nil, false
 	}
 	c.tick++
@@ -351,7 +358,7 @@ func (c *sidecarCache) retag(path string, mtime, size int64) bool {
 		return false // path-only retag cannot downgrade a read snapshot to a weak write seed
 	}
 	e.proof = nil // path-only drain callbacks cannot renew a strong content proof
-	e.mtime = mtime
+	e.mtime, e.seconds = mtime, false
 	atomic.AddInt64(&c.dirty, 1)
 	return true
 }
@@ -391,7 +398,7 @@ func (h *JuiceMountHandler) sidecarScopeRefused() bool {
 	return b != nil && (b.identityRefused.Load() || b.session != nil && b.session.SnapshotRefused())
 }
 
-// sidecarCurrentMeta returns the mirror's live (mtime unix, size) for a path,
+// sidecarCurrentMeta returns the mirror's live (mtime in Unix nanoseconds, size) for a path,
 // ok=false when the mirror has no row (never serve/populate a cache entry for a
 // path the mirror can't vouch for). RAM lookup, ns.
 func (h *JuiceMountHandler) sidecarCurrentMeta(name string) (mtime, size int64, ok bool) {
@@ -413,7 +420,7 @@ func (h *JuiceMountHandler) sidecarCurrentMeta(name string) (mtime, size int64, 
 		size = n
 	}
 	h.writeSizeMu.Unlock()
-	return e.Mtime.Unix(), size, true
+	return e.Mtime.UnixNano(), size, true
 }
 
 // metadataSnapshotStart returns the current write generation only when no
@@ -678,9 +685,9 @@ func (h *JuiceMountHandler) cacheDrainedMetadata(nfsPath string, size int64, mti
 		jmlog.Warn("sidecar snapshot rejected after drain", "path", nfsPath, "reason", "mirror-entry-missing")
 		return
 	}
-	if currentSize != size || currentMtime != mtime.Unix() {
+	if currentSize != size || currentMtime != mtime.UnixNano() {
 		jmlog.Warn("sidecar snapshot rejected after drain", "path", nfsPath, "reason", "mirror-tag-mismatch",
-			"drained_size", size, "drained_mtime", mtime.Unix(), "mirror_size", currentSize, "mirror_mtime", currentMtime)
+			"drained_size", size, "drained_mtime", mtime.UnixNano(), "mirror_size", currentSize, "mirror_mtime", currentMtime)
 		return
 	}
 	h.sidecar.put(nfsPath, body, currentMtime, size)
@@ -715,6 +722,9 @@ func (h *JuiceMountHandler) warmSidecar(name, fusePath string) bool {
 		// warming must not (above): open the mount file under the warm gate.
 		f, err, opened := openFileWithTimeout(metrics.FUSESrcSidecarWarm, fusePath, os.O_RDONLY, 0, warmOpTimeout())
 		if !opened || err != nil {
+			if opened && os.IsNotExist(err) {
+				h.dropGhostSidecar(name)
+			}
 			return false
 		}
 		fl = ownedFileLease(f)
@@ -725,6 +735,9 @@ func (h *JuiceMountHandler) warmSidecar(name, fusePath string) bool {
 		}
 		l, err, ok := readHandleOpenWithTimeout(h.reads, readRefOf(h.sidecarInode(name), name), warmOpTimeout())
 		if !ok || err != nil {
+			if ok && errors.Is(err, os.ErrNotExist) {
+				h.dropGhostSidecar(name)
+			}
 			return false
 		}
 		fl = l

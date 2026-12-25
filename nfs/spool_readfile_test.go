@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"testing"
+	"time"
 )
 
 // TestSpoolReadFileSatisfiesBillyFile is a compile-time-style check
@@ -156,7 +157,7 @@ func TestSpoolFileInfoForEntryReportsLiveSizeAndTime(t *testing.T) {
 	defer e.Close()
 	e.SetInode(1234)
 
-	before := e.LastWrite()
+	before := e.LastWrite().Add(-time.Second) // the kernel's clock for files is some milliseconds behind
 	if _, err := e.WriteAt(make([]byte, 999), 0); err != nil {
 		t.Fatalf("write: %v", err)
 	}

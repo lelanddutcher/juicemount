@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -195,6 +196,30 @@ func cachePathNodeFromEntry(e *Entry) (CachePathNode, bool) {
 
 func equalCachePathNode(a, b CachePathNode) bool { return a == b }
 
+// sameCachePathNode reports whether two observations of one node still prove
+// the same path and, for the file, the same version of its bytes.
+//
+// The file must be equal in everything: size, date and row revision say which
+// version it is. A folder says only where the file is: its name, its parent,
+// its inode and its row's incarnation (a folder that was removed and made
+// again gets a new one, also with the old inode). A folder's date, size and
+// row revision change each time anything is added, removed or renamed beside
+// the file. They say nothing about this file, so they do not count.
+func sameCachePathNode(a, b CachePathNode) bool {
+	if !a.IsDir || !b.IsDir {
+		return a == b
+	}
+	return a.Path == b.Path && a.ParentPath == b.ParentPath && a.Inode == b.Inode &&
+		a.Token.Path == b.Token.Path && a.Token.Incarnation == b.Token.Incarnation
+}
+
+// SameCachePath reports whether two observations prove the same file, in the
+// same version, at the same place (sameCachePathNode).
+func SameCachePath(a, b CachePathObservation) bool {
+	return a.Path == b.Path && a.Epoch.StoreID == b.Epoch.StoreID &&
+		slices.EqualFunc(a.Chain, b.Chain, sameCachePathNode)
+}
+
 func durableCachePathNode(q versionQuerier, name string) (CachePathNode, error) {
 	cq, ok := q.(cachePathContextQuerier)
 	if !ok {
@@ -312,6 +337,15 @@ func makeDummyCachePathIDs(name string) []uint64 {
 	}()
 }
 
+// proofMatchesCachePath compares the local chain with what the server says now.
+//
+// The mirror's date of a folder is often behind: a change in a folder refreshes
+// the rows of its children, and the folder's own row only when its parent is
+// read again. So a folder's date and size are not compared. What proves the
+// path is each name in its parent's list, the inode it leads to, that inode's
+// own parent, and the type. A folder or a file that was moved away, replaced or
+// restored under the same name fails on one of these, and another version of
+// the file fails on its size or date.
 func proofMatchesCachePath(b CachePathBinding, o CachePathObservation, proof RedisPathProof) bool {
 	if !validCachePathBinding(b) || !validCachePathChain(o.Path, o.Chain) || o.Epoch.StoreID == "" || proof.FormatUUID != b.FormatUUID || proof.Path != o.Path || proof.Root.Path != "." || proof.Root.Inode != 1 || proof.Root.Type != jfsTypeDir || len(proof.Nodes) != len(o.Chain) {
 		return false
@@ -323,7 +357,10 @@ func proofMatchesCachePath(b CachePathBinding, o CachePathObservation, proof Red
 		if n.IsDir {
 			typ = jfsTypeDir
 		}
-		if p.Path != n.Path || p.ParentInode != parent || p.Inode != n.Inode || p.Size > uint64(^uint64(0)>>1) || int64(p.Size) != n.Size || p.Type != typ || p.MtimeSec != n.MtimeSec || p.MtimeNsec != n.MtimeNsec {
+		if p.Path != n.Path || p.ParentInode != parent || p.Inode != n.Inode || p.Type != typ {
+			return false
+		}
+		if !n.IsDir && (p.Size > uint64(^uint64(0)>>1) || int64(p.Size) != n.Size || p.MtimeSec != n.MtimeSec || p.MtimeNsec != n.MtimeNsec) {
 			return false
 		}
 		parent = n.Inode
@@ -331,9 +368,20 @@ func proofMatchesCachePath(b CachePathBinding, o CachePathObservation, proof Red
 	return true
 }
 
+// CachePathProofMatches reports whether the server's answer proves the observed
+// path: the same file in the same version.
+func CachePathProofMatches(b CachePathBinding, o CachePathObservation, proof RedisPathProof) bool {
+	return proofMatchesCachePath(b, o, proof)
+}
+
 // ConfirmCachePath persists one path's eligibility only after the caller has
 // obtained ReadParentPathProof outside Store locks. Publication rechecks both
-// RAM and durable chain, plus the captured StoreEpoch, in one SQLite tx.
+// RAM and durable chain, and the store's identity, in one SQLite tx.
+//
+// Rows of other paths may have landed since the capture: on a far link they do
+// so during every question. They say nothing about this path. Every write of a
+// row of this path gives it another revision, and a row that was removed and
+// made again gets another incarnation, so a change that was undone shows too.
 func (g *CachePathEligibility) ConfirmCachePath(b CachePathBinding, o CachePathObservation, proof RedisPathProof) error {
 	return g.ConfirmCachePathContext(context.Background(), b, o, proof)
 }
@@ -386,7 +434,7 @@ func (g *CachePathEligibility) ConfirmCachePathContext(ctx context.Context, b Ca
 	if err != nil {
 		return err
 	}
-	if current != o.Epoch {
+	if current.StoreID != o.Epoch.StoreID {
 		return ErrCachePathIneligible
 	}
 	for _, want := range o.Chain {
@@ -421,10 +469,57 @@ func (g *CachePathEligibility) ConfirmCachePathContext(ctx context.Context, b Ca
 	return nil
 }
 
+// ForgetCachePath drops the record of a path after the server said that another
+// file or version is there. Otherwise CachePathHolds would go on to vouch for
+// the old one, and a read without a server would hand out its bytes. A record
+// of another version than the observed one (a newer proof) stays.
+func (g *CachePathEligibility) ForgetCachePath(ctx context.Context, o CachePathObservation) error {
+	if g == nil || g.store == nil {
+		return ErrCachePathIneligible
+	}
+	g.mu.Lock()
+	if rec, ok := g.records[o.Path]; ok && !slices.EqualFunc(rec.Chain, o.Chain, sameCachePathNode) {
+		g.mu.Unlock()
+		return nil
+	}
+	delete(g.records, o.Path)
+	g.mu.Unlock()
+	s := g.store
+	if err := cachePathLockContext(ctx, s.writeMu.TryLock, s.writeMu.Unlock); err != nil {
+		return err
+	}
+	defer s.writeMu.Unlock()
+	g.mu.RLock()
+	_, proven := g.records[o.Path] // a new proof came between
+	g.mu.RUnlock()
+	if proven {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM cache_path_eligibility WHERE path=?`, o.Path)
+	return err
+}
+
 // CachePathEligible is RAM only. current must be the caller's retained file
 // identity, not a fresh lookup here: a renamed/replaced open handle must not
 // inherit the successor's qualified path. All ancestors must remain resident.
+//
+// It is false once the mirror has a newer row of a folder above the file, also
+// when only the folder's date changed. A caller that can reach the server then
+// proves the path again, which costs one request and also finds a change of the
+// file that the mirror has missed. A caller that cannot, or that holds a promise
+// (a pin), asks CachePathHolds.
 func (g *CachePathEligibility) CachePathEligible(b CachePathBinding, current CachedFileIdentity) bool {
+	return g.cachePathProven(b, current, equalCachePathNode)
+}
+
+// CachePathHolds is CachePathEligible without the dates of the folders
+// (sameCachePathNode): the path was proven, and the file and every folder above
+// it are still the same ones. RAM only.
+func (g *CachePathEligibility) CachePathHolds(b CachePathBinding, current CachedFileIdentity) bool {
+	return g.cachePathProven(b, current, sameCachePathNode)
+}
+
+func (g *CachePathEligibility) cachePathProven(b CachePathBinding, current CachedFileIdentity, same func(a, b CachePathNode) bool) bool {
 	if g == nil || g.store == nil || !validCachePathBinding(b) || current.Path == "" {
 		return false
 	}
@@ -439,7 +534,7 @@ func (g *CachePathEligibility) CachePathEligible(b CachePathBinding, current Cac
 	}
 	for _, want := range rec.Chain {
 		got, ok := cachePathNodeFromEntry(s.pathCache[want.Path])
-		if !ok || !equalCachePathNode(got, want) {
+		if !ok || !same(got, want) {
 			return false
 		}
 	}
@@ -480,7 +575,8 @@ func (g *CachePathEligibility) SnapshotEligibleCachePath(b CachePathBinding, cur
 // CachePathObservationCurrent is a RAM-only postcondition for an in-flight
 // remote proof or Reader attempt. It does not confer eligibility: the caller
 // must separately compare its retained leaf CachedFileIdentity and session
-// epoch. A changed ancestor is visible here even when the leaf is unchanged.
+// epoch. A replaced or moved ancestor is visible here even when the leaf is
+// unchanged; a new date of an ancestor is not a change (sameCachePathNode).
 func (g *CachePathEligibility) CachePathObservationCurrent(o CachePathObservation) bool {
 	if g == nil || g.store == nil || !validCachePathChain(o.Path, o.Chain) {
 		return false
@@ -490,7 +586,7 @@ func (g *CachePathEligibility) CachePathObservationCurrent(o CachePathObservatio
 	defer s.mu.RUnlock()
 	for _, want := range o.Chain {
 		got, ok := cachePathNodeFromEntry(s.pathCache[want.Path])
-		if !ok || !equalCachePathNode(got, want) {
+		if !ok || !sameCachePathNode(got, want) {
 			return false
 		}
 	}

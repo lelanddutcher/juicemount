@@ -359,6 +359,7 @@ type SetFileAttributes struct {
 	SetSize  *uint64
 	SetAtime *time.Time
 	SetMtime *time.Time
+	mtimeNow bool // SetMtime is this server's time, not one the client chose
 }
 
 // FileTruncater is an optional filesystem capability for handling an
@@ -469,11 +470,14 @@ func (s *SetFileAttributes) Apply(changer billy.Change, fs billy.Filesystem, fil
 		if s.SetAtime != nil {
 			atime = s.SetAtime
 		}
-		mtime := curr.Mtime.Native()
+		// A zero mtime leaves the date alone. The one read above is not
+		// written back: a WRITE can have moved it since.
+		mtime := &time.Time{}
 		if s.SetMtime != nil {
 			mtime = s.SetMtime
 		}
-		if atime != curr.Atime.Native() || mtime != curr.Mtime.Native() {
+		// A new size dates the file already, so "now" beside it is no second change.
+		if !(s.SetSize != nil && s.mtimeNow) {
 			if changer == nil {
 				return &NFSStatusError{NFSStatusNotSupp, os.ErrPermission}
 			}
@@ -563,7 +567,7 @@ func ReadSetFileAttributes(r io.Reader) (*SetFileAttributes, error) {
 	}
 	if mTime == 1 {
 		now := time.Now()
-		attrs.SetMtime = &now
+		attrs.SetMtime, attrs.mtimeNow = &now, true
 	} else if mTime == 2 {
 		t := FileTime{}
 		if err := xdr.Read(r, &t); err != nil {

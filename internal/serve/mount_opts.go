@@ -23,6 +23,14 @@ import (
 // Never add nolocks beside it: mount_nfs applies the "no" words last, so every
 // lock is refused, and macOS's own SQLite then cannot make a database here.
 //
+// nordirplus is required for as long as nonegnamecache is set. With READDIRPLUS
+// on, macOS answers "not found" for a "._name" by itself once it holds the whole
+// folder listing. It returns that answer for a create too, so the create never
+// reaches this server and cp of a file with extended attributes fails with
+// "Operation not permitted" (issue #168; nfs_vnop_lookup in Apple's NFS client).
+// Dropping nonegnamecache instead only hides the fault, and lets an old "not
+// found" mask a file that a teammate has just delivered.
+//
 // These target Apple /sbin/mount_nfs (used by internal/nfscustody); Linux
 // remote labs run jm5 with --no-mount and talk to the NFS TCP port directly.
 // JM_NFS_ACREG="min,max", JM_NFS_ACDIR="min,max", JM_NFS_LEGACY_ACTIMEO=1, and
@@ -74,7 +82,7 @@ func NFSMountOptsWithReadahead(port string, readahead int) string {
 		ac = "actimeo=3600"
 	}
 	return fmt.Sprintf(
-		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,locallocks,rsize=1048576,wsize=1048576,dsize=1048576,readahead=%d,%s,vers=3,tcp",
+		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nordirplus,locallocks,rsize=1048576,wsize=1048576,dsize=1048576,readahead=%d,%s,vers=3,tcp",
 		port, port, readahead, ac)
 }
 

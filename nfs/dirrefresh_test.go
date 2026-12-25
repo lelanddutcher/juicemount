@@ -931,10 +931,12 @@ func TestForegroundColdListingIncompletePass(t *testing.T) {
 	wantNames(t, "ReadDir after re-list", infos, "a.txt", "b.txt", "c.txt")
 }
 
-// TestSingleRowInsertRelistsFolder: a Stat or ToHandle cache miss inserts
-// one row. Into a folder with no rows, READDIR would serve that row as the
-// whole folder (Premiere resolving a project's media). The folder is
-// recorded, so on a slow link its next readdir re-lists it.
+// TestSingleRowInsertRelistsFolder: a Stat cache miss inserts one row. Into a
+// folder with no rows, READDIR would serve that row as the whole folder
+// (Premiere resolving a project's media). The folder is recorded, so on a slow
+// link its next readdir re-lists it. A ToHandle cache miss does the same, with
+// the size and inode of the file on the volume: a row made up from the name
+// outlived it (#197).
 func TestSingleRowInsertRelistsFolder(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -959,6 +961,13 @@ func TestSingleRowInsertRelistsFolder(t *testing.T) {
 			tc.insert(jfs, "proj/media/clip1.mov")
 			if !pollUntil(t, 5*time.Second, mirrorHasNChildren(store, "proj/media", 1)) {
 				t.Fatal("the cache miss did not insert its row (test inconclusive)")
+			}
+			fi, err := os.Stat(filepath.Join(fuseRoot, "proj/media/clip1.mov"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row := store.LookupByPath("proj/media/clip1.mov"); row.Size != fi.Size() || row.Inode != statInode(fi) {
+				t.Fatalf("the cache miss left the row %+v, want the volume's size %d and inode %d", row, fi.Size(), statInode(fi))
 			}
 			if _, err := jfs.ReadDir("proj/media"); err != nil {
 				t.Fatal(err)

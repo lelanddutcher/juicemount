@@ -124,3 +124,18 @@ func TestLookupCanonicalAliasRefusals(t *testing.T) {
 		}
 	}
 }
+
+type heldLookupFS struct{ aliasLookupFS }
+
+func (*heldLookupFS) HeldName(string) error { return ErrFUSETimeout }
+
+func TestLookupOfAHeldNameIsNotNoSuchFile(t *testing.T) {
+	var args bytes.Buffer
+	if err := xdr.Write(&args, DirOpArg{Handle: []byte{1}, Filename: []byte("a.mov")}); err != nil {
+		t.Fatal(err)
+	}
+	h := &aliasLookupHandler{mockHandler: mockHandler{fs: &heldLookupFS{aliasLookupFS{mockFS: &mockFS{}}}}}
+	if err := onLookup(context.Background(), newTestResponse(args.Bytes()), h); !errors.Is(err, ErrFUSETimeout) {
+		t.Errorf("LOOKUP = %v, want the retryable error", err)
+	}
+}

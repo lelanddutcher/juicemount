@@ -108,6 +108,7 @@ func (f *engineWriteFile) Close() error { return f.h.Close() }
 type drainEffectFile interface {
 	Stat() (os.FileInfo, error)
 	Chmod(os.FileMode) error
+	SetMtime(at time.Time) (time.Time, error)
 	Close() error
 }
 
@@ -191,8 +192,9 @@ func (h *JuiceMountHandler) applyEngineDrainEffects(item metadata.DrainCommitIte
 	}
 	return h.store.ApplyLegacyDrainEffects(item, receipt, func(metadata.DrainCommitResult) {
 		if len(body) != 0 && cacheableMetaName(path.Base(item.NFSPath)) {
-			h.sidecar.putIfEntry(item.NFSPath, obsSidecar, body, receipt.Mtime.Unix(), receipt.Size)
+			h.sidecar.putIfEntry(item.NFSPath, obsSidecar, body, receipt.Mtime.UnixNano(), receipt.Size)
 		}
+		h.clearWriteSize(item.NFSPath) // as applyLegacyDrainEffects
 		if cr := h.cacheReader.Load(); cr != nil && receipt.Inode != 0 {
 			cr.InvalidateSliceCache(receipt.Inode)
 		}
@@ -243,7 +245,7 @@ func (d *Drainer) nsLstatUnix(rt drainRoute, name string) (unix.Stat_t, error) {
 func (d *Drainer) nsLstatUnixBounded(rt drainRoute, name string, timeout time.Duration) (unix.Stat_t, error) {
 	if !rt.active() {
 		var st unix.Stat_t
-		return st, unix.Lstat(d.backendPath(name), &st)
+		return st, kernelLstat(d.backendPath(name), &st)
 	}
 	rel, err := d.engineRel(name)
 	if err != nil {

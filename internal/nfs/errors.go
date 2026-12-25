@@ -312,8 +312,10 @@ func nfsStatusErrorFrom(err error) error {
 // RMDIR, RENAME, WRITE, SETATTR) returns. An error that carries
 // syscall.EROFS, at any wrapping depth and including one already wrapped in
 // an *NFSStatusError with another status, becomes NFS3ERR_ROFS (30). Every
-// other error keeps the handler's existing fallback status, so this changes
-// no mapping except the read-only one.
+// error that carries syscall.EIO is NFS3ERR_IO, never "permission denied": the
+// server answers it for a name that a failed change still holds, and a person
+// who reads "permission denied" looks for the cause in the wrong place. Every
+// other error keeps the handler's existing fallback status.
 //
 // Why: JuiceFS returns EROFS from every metadata transaction when the client
 // runs read-only (third_party/juicefs/pkg/meta/redis.go txn, base.go). Before
@@ -351,6 +353,9 @@ func nfsStatusErrorFrom(err error) error {
 func writeRefusalStatus(err error, fallback NFSStatus) *NFSStatusError {
 	if errors.Is(err, syscall.EROFS) {
 		return &NFSStatusError{NFSStatusROFS, err}
+	}
+	if fallback == NFSStatusAccess && errors.Is(err, syscall.EIO) {
+		return &NFSStatusError{NFSStatusIO, err}
 	}
 	return &NFSStatusError{fallback, err}
 }

@@ -35,7 +35,8 @@ const (
 
 type sidecarPersistEntry struct {
 	Path     string
-	Mtime    int64
+	Mtime    int64 // Unix seconds, as older versions read them
+	MtimeNS  int64 // Unix nanoseconds (0: a file of an older version)
 	Size     int64
 	Data     []byte // v1 compatibility; v2 stores the shared body in Blobs
 	Blob     uint32
@@ -145,7 +146,12 @@ func (c *sidecarCache) loadFromDisk() {
 		if _, exists := c.m[e.Path]; exists {
 			continue
 		}
-		c.putLocked(e.Path, data, e.Mtime, e.Size)
+		at := e.MtimeNS
+		if at == 0 {
+			at = e.Mtime * 1e9
+		}
+		c.putLocked(e.Path, data, at, e.Size)
+		c.m[e.Path].seconds = e.MtimeNS == 0
 		if e.Snapshot != nil {
 			copyOf := *e.Snapshot
 			c.m[e.Path].snapshot = &copyOf
@@ -163,6 +169,14 @@ func (c *sidecarCache) loadFromDisk() {
 		jmlog.Info("sidecar cache: snapshot restored — repeat-visit folders stay warm across restarts",
 			"entries", loaded, "unique_bodies", uniqueBodies, "unique_bytes", uniqueBytes, "path", c.persistPath)
 	}
+}
+
+// persistedNS keeps whole seconds what they are.
+func persistedNS(e *sidecarEntry) int64 {
+	if e.seconds {
+		return 0
+	}
+	return e.mtime
 }
 
 // saveToDisk snapshots the cache atomically (temp+rename). Entry data slices
@@ -187,7 +201,7 @@ func (c *sidecarCache) saveToDisk() {
 			blobIndex[e.contentKey] = idx
 			blobs = append(blobs, e.data)
 		}
-		entries = append(entries, sidecarPersistEntry{Path: p, Mtime: e.mtime, Size: e.size, Blob: idx, Snapshot: e.snapshot})
+		entries = append(entries, sidecarPersistEntry{Path: p, Mtime: e.mtime / 1e9, MtimeNS: persistedNS(e), Size: e.size, Blob: idx, Snapshot: e.snapshot})
 	}
 	c.mu.Unlock()
 

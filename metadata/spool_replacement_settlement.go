@@ -461,6 +461,7 @@ func (g *CachePathEligibility) settleSpoolReplacement(expected SpoolReplacementP
 		return nil, &PendingSpoolReplacement{Cause: err}
 	}
 	s.mu.Lock()
+	s.noteFileLocked(target.Path, snapshots[len(snapshots)-1].Inode, remote.Stage.Inode)
 	for _, e := range publishedEntries {
 		s.publishEntryLocked(e)
 	}

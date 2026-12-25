@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"path"
 	"path/filepath"
 	"strings"
@@ -34,15 +33,6 @@ type SpoolCustody struct {
 const spoolCustodyColumns = `operation_id,source_id,spool_id,spool_file,source_identity,store_id,incarnation,
 target_path,target_revision,epoch,phase,stage_path,stage_identity,target_eof,stage_eof,verified_end,
 punched_end,public_identity,published_revision,source_cleanup_claimed,stage_cleanup_claimed`
-
-// PendingSpoolCustody is an unresolved private-byte operation, not permission
-// to replay or remove either pathname. InspectSpoolCustody supplies the exact
-// operation records for an offline reconciler.
-type PendingSpoolCustody struct{ Operations []SpoolCustody }
-
-func (e *PendingSpoolCustody) Error() string {
-	return fmt.Sprintf("spool custody requires reconciliation for %d operation(s)", len(e.Operations))
-}
 
 // NewSpoolCustodyID produces a 128-bit operation or source identifier. A
 // producer should put the source ID into its private filename and persist it
@@ -129,23 +119,6 @@ func (s *Store) InspectSpoolCustody() ([]SpoolCustody, error) {
 		operations = append(operations, c)
 	}
 	return operations, nil
-}
-
-func (s *Store) CheckSpoolCustodyRecovery() error {
-	operations, err := s.InspectSpoolCustody()
-	if err != nil {
-		return fmt.Errorf("inspect spool custody: %w", err)
-	}
-	var pending []SpoolCustody
-	for _, c := range operations {
-		if c.Phase != "published" {
-			pending = append(pending, c)
-		}
-	}
-	if len(pending) != 0 {
-		return &PendingSpoolCustody{Operations: pending}
-	}
-	return nil
 }
 
 // withCustodyTx gives every pre-irreversible transition one pinned FULL/WAL

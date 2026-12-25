@@ -16,6 +16,231 @@
   does not try both addresses must use `127.0.0.1`. When the service refuses the
   app, the app says so and does not show old upload numbers. Other apps that read
   JuiceMount's status need an update too. See `docs/control-port.md`.
+- Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
+  to `X`. Offline, that save blocked the app until the link was back, or ended
+  with an I/O error or "Operation not permitted", because the app asked the
+  server to delete or rename files that were only on this Mac. Now such a save
+  ends at once, also with Finder tags, over a file that another app has open,
+  and several times in a row. When the link is back the server gets the last
+  save. If a teammate changed the file meanwhile, that change stays and the save
+  becomes a conflict copy beside it.
+  A program that still has the replaced file open and writes to it gets an
+  error at once; before, it hung until the server was back.
+- When the link dies during an upload and the user saves again or renames the
+  file before it is back, the server ends with the last save under its last
+  name. Before, the server could keep an old or half-sent file, and the user's
+  own save became a conflict copy. If a teammate wrote into that file meanwhile,
+  the teammate's version stays, also when it is empty or begins like the user's
+  save. An upload that a newer save replaced now stops, so the newer one does not
+  wait for all of it.
+- Renaming a file within seconds after an app saved it no longer leaves the old
+  version under the old name on the server.
+- Two quick saves no longer replace a change that a teammate made between them.
+  The second save now becomes a conflict copy, as a single save already did.
+- Offline, deleting or renaming a file that is on the server answers at once
+  with "Device not configured" and changes nothing. It waited for a minute or
+  more before. Deleting a file that an app still has open shows no error, and
+  the file stays: macOS does not tell the server that it means a delete.
+- Offline, `cp` over a file that is on the server no longer hangs. macOS first
+  reads the Finder data of that file (`._X`), and the app waited for the server
+  although it had the data in memory. A file that is not on this Mac now says
+  "Device not configured" at once, where some reads said "try later" until the
+  link was back.
+- One save has one date. TextEdit and other Mac apps said "The file has been
+  changed by another application" at every second save, although nobody else
+  wrote. The app gave one save three dates: the time of the write, whole
+  seconds when the upload ended, and some hundred nanoseconds less after the
+  next look at the server. Now the date stays the same to the nanosecond while
+  the save waits, after the upload, after a restart, after a rename and on
+  other Macs. Files that an earlier version uploaded can move by a part of a
+  second once.
+- A date that an app sets is kept. `cp -p`, `ditto`, Finder copies and `touch`
+  set the date of a file, and the app ignored that: every copy got the time of
+  the copy. While this Mac is offline, the date of a file that is already
+  uploaded still cannot be changed.
+- A date that an app sets reaches only the file that the app means. When a
+  teammate has put another file at the name, that file keeps its date, and the
+  app gets the same answer as for a write. The date of an offline save that
+  replaces a file is set when the save is on the server; quitting the app before
+  that loses the date. `1 January 1970, 00:00:00` is a date like any other.
+- Setting the date of a folder, or of a file whose upload ends just then, no
+  longer makes an app wait. JuiceMount takes the date and sets it when the
+  folder or file is on the server. Folders keep a date that an app sets, until
+  something in them changes.
+- Finder tags that another Mac changes twice in one second show the second
+  change.
+- Adding to a file that was already uploaded no longer empties it. macOS can
+  send "create this file" for a file that exists, when it does not know the
+  name yet. The server then emptied the file and kept only the new bytes. Now
+  it answers "exists", macOS looks the name up and opens the file with its
+  contents.
+- One failed operation no longer blocks its files and their folder until the
+  app restarts. The server looks at the volume, repairs its own list and frees
+  the names. It writes a warning with the operation, the names and the error.
+  While it works, a file that exists is no longer reported as missing, and a
+  folder no longer as "not a directory".
+- Uploading a file no longer deletes its `._` file (Finder tags and other
+  extended attributes) from the volume. macOS did that when the upload moved
+  into place, because the temporary name had no `._` file of its own. This was
+  also the usual cause of the blocked names. If macOS on another Mac deletes a
+  `._` file while its upload ends, the server sends it again. A file that
+  somebody deleted does not come back; its local copy is kept and listed.
+- When the last step of an upload fails because the uploaded file could not be
+  closed, the server reads the file back before it deletes the local copy.
+- A save over a name no longer fails until the next restart when the server's
+  memory and its database disagree about that name.
+- A copy that pauses with a gap in the file is uploaded now. When an app wrote
+  past the end of a new file and then paused for about 5 s, or left the gap
+  for good, JuiceMount recorded a wrong checksum. The upload then took the
+  good save for a damaged one ("sha mismatch (spool)"), moved it to the
+  `quarantine` folder and answered every later write with an I/O error. The
+  file never reached the server. Files that an earlier version set aside this
+  way are complete in `quarantine`, up to the last write that was accepted.
+- Every way to ask for a file's attributes reports the same owner and link
+  count. For a file the Mac had not seen yet, one path reported the server's
+  user. macOS refuses a "._" companion whose owner differs from its file's,
+  so this may be related to #168.
+- Reading a file a teammate has just replaced gives the new file. With the
+  default settings such a read ended in "input/output error" until the Mac
+  had heard of the change.
+- A file that an application has open stays readable while a teammate renames or
+  moves it, or a folder above it. For a moment such a file was "stale" or did
+  not exist, also on the Mac that made the change.
+- An application that writes into an open file goes on when a teammate renames
+  the file or a folder above it. Such a write failed for a moment. It never goes
+  into a new file that the teammate saved under the old name, which could happen.
+- A file is no longer "not found" for the moment in which this Mac writes to it.
+- After a teammate's rename of a folder, a save this Mac was still making in it
+  could be read back as the former version once it was uploaded. It is not now.
+  An upload that ends while the old folder name is cleaned up stays listed.
+  The former version is listed in the renamed folder at once, also when the
+  upload ends at that moment.
+- A rename on this Mac no longer fails with "input/output error" because a
+  teammate's change of the same file arrived at the same moment.
+- A Mac that moves a folder in which one of its own saves still uploads no longer
+  answers with "input/output error" for that folder afterwards.
+- All names of a file with several hard links are listed. Of two names in
+  different folders the Mac showed only the last one it had read.
+- A file or folder renamed by a machine that sends no change messages (a
+  Linux mount, a render farm) no longer comes back under its old name after
+  a restart of the app.
+  When it moves a folder to another one, the files in it stay listed.
+- For about a second after a teammate's rename or delete the volume's mount
+  can still show the old name. The app no longer takes the mount's word for
+  it: it used to put the old name back, lose the new one, or give a new file
+  the size and date of the deleted one.
+- A Mac that saves all the time shows what teammates change. Its reads of a
+  shared folder lost to its own saves, for 45 seconds and more in the lab.
+- A folder that a teammate renames or moves keeps its contents on every other
+  Mac. The Mac used to take over the folder's new name alone: the files below
+  it stayed listed at the old path, so the renamed folder looked empty, or its
+  files had 0 bytes, until the next full read of the volume. Now all rows
+  below the folder move with it, in small steps, so a folder of 10,000 files
+  does not hold up other changes. Files this Mac is still uploading into the
+  old folder stay reachable there. A save that waits for its upload, or whose
+  upload failed, keeps its own name, size and open file, and the version it
+  replaces is listed under the new name. No empty folder stays under the old
+  name.
+- A Mac that lists a folder while a teammate's rename of it is still being
+  applied waits for it. It used to get no files, or a part of them. A clip that
+  is open in the folder plays on as soon as that clip has its new name. Saves
+  elsewhere do not wait for the folder.
+- "Rename the project aside, then save a new one": other Macs list both files.
+  The new one could be missing until the next change in its folder.
+- What one Mac writes can no longer end up in another Mac's file. Every Mac
+  numbered its new files 1, 2, 3 until they were uploaded, and sent that number
+  along when it renamed one. Another Mac with an open new file of the same
+  number then wrote on into the renamed file, without an error, and its own
+  file stayed empty. The numbers are random now, and a Mac does not take over
+  a number that one of its own files has. This also keeps an unfinished upload
+  of the last session in the Mac's listing: a file saved after a restart could
+  push it out.
+- Copying a file with extended attributes (for example a downloaded file) into a
+  folder that had just been listed no longer fails with "Operation not
+  permitted" or leaves an empty file. macOS refused to create the companion
+  `._` file by itself; the volume is now mounted with `nordirplus`, which avoids
+  that path (issue #168). Plain `ls` of a folder with thousands of files is
+  slower than before; Finder and `ls -l` are about the same.
+- Finder tags, download marks and other extended attributes are no longer lost
+  when their `._` file uploads before the file they belong to. macOS deleted
+  such a `._` file on JuiceMount's internal mount without a message. Attributes
+  lost earlier do not come back; copy the file again if you need them.
+- Preview, TextEdit and other Mac apps can save a file again whose `._` file is
+  gone from the server ("The file doesn't exist"). The Mac kept listing such a
+  `._` file for as long as its main file existed, also after a restart. macOS
+  then found the name, could not read it, and gave up the save. Now the name goes
+  with the next change in the folder, the next full read of the volume, or the
+  first program that reads it. Tags that were lost do not come back; the next one
+  you set stays. `JM_PRUNE_APPLEDOUBLE=0` turns this off.
+- The first save after an update works in such a folder too. JuiceMount reads a
+  folder again, beside the app, when macOS looks for a `._` file in it for the
+  first time since the start. A full read of the volume does the same for every
+  folder with such a name, some folders at a time. So the names also go over a
+  tunnel, and without the internal mount.
+- One damaged or half-finished save no longer stops the whole volume at the next
+  start. JuiceMount keeps the file and lists it with the reason, and everything
+  else starts. An upload that a crash interrupted goes on by itself. It
+  never writes over a file that another client changed in the meantime; the save
+  then arrives as a conflict copy.
+- A failed write into a file on the server no longer seals that file until a
+  restart, and the next start is no longer refused because of it.
+- Looking at a save that waits for its upload no longer removes its name. The
+  save was then held back instead of uploaded.
+- A file that replaced a larger one no longer shows the old size. An application
+  that then added a line wrote it far behind the end of the file, with zeros in
+  between, also on the server.
+- The size of a teammate's shorter version shows after about a second. Before,
+  JuiceMount could show its own older, larger size for ten minutes, and a line
+  added in that time damaged the file on the server.
+- On a Mac, a line can be added to a file at once after a teammate made it shorter.
+  When this Mac had saved the file a moment before, the volume's mount kept the
+  old length for minutes. The line was refused, and the application got an error
+  after 2.5 minutes. Bundled JuiceFS patch 0045, `-jm31`.
+- The same after a teammate saved the file as a new one, as most programs do. The
+  first line that this Mac then added gave an I/O error at once, because JuiceMount
+  still held the old file open.
+- Changing many bytes inside a file that is on the server no longer takes minutes.
+  macOS sends many writes of a file at once. JuiceMount took one and told the
+  others to come back later, and macOS then waited up to 30 s before each next
+  try. On a Mac with a fast network, 58 MB were not done after 2 minutes; now they
+  take 3 to 5 s. The writes wait in line and go one after another, and copies of
+  other files go on. Finder and `ls -l` show the file during such a save instead
+  of waiting for its end.
+- A teammate no longer gets an I/O error at the end of a file, or its old contents
+  under the new date, right after this Mac saved it. When a program renamed a save
+  that was not uploaded yet, JuiceMount told the other Macs its new size at once,
+  while the server still had the former version. The other Macs now ask the server
+  what is there.
+- A write through a file that is still open no longer lands in another file that
+  took its name. The application gets "stale file handle" and nothing is written.
+- When macOS sends a rename again because the answer was late, the save is no
+  longer deleted or hidden, and its temporary name does not stay in the list.
+- A second save into a file whose upload was just ending no longer gets lost. If
+  the application used the file at that moment, the upload started again later,
+  and when both versions had the same length it took the first one for finished
+  and dropped the second. With another length the second save could arrive as
+  a conflict copy.
+- Saves of one Mac no longer get stuck, turn into conflict copies, end empty or
+  leave deleted names behind when the news of its own earlier change comes back
+  late. A write that could not be taken at that moment is sent again by macOS
+  instead of failing.
+- A teammate's change of a file is never taken for this Mac's own upload. When
+  an upload could not end because an application used the file, and a teammate
+  changed the file at that moment and kept its length and date, the next upload
+  replaced the change.
+- A file saved again after the app stopped at the end of its upload gets its
+  name. The save became a conflict copy, and the name kept the older version.
+- A large file whose upload could not end is not read back from the server. A
+  rename at that moment no longer leaves the old name on the server.
+- A change of a file's permissions is done on the server too when the app says
+  so. When the volume was busy, the change could stay on this Mac alone.
+- The older version of a file is its own file in every case. When you saved over
+  a file, for example without a connection, and a teammate renamed the older
+  version, that one could show your new content, and a change of it went into
+  your new file.
+- An application that still writes to a file which this Mac has replaced or
+  deleted gets an error at once, also without a connection. It could wait for a
+  minute, or without an end when the server did not answer.
 - The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
   run `defaults write com.juicemount.app engineLevel -string direct` and open
   it again. A helper process then reads and writes the volume, with no mount,
@@ -29,18 +254,109 @@
   `reads` to `writes` in the installed app: they never worked there, and the
   app ignored them without a word. The message says how to go back. `/health`
   (`engine_level`) and the log name the level in use.
+- **Pinning a folder works while somebody else works in it.** When a teammate added,
+  replaced, renamed or deleted one file, or made a new folder beside it, every
+  file of the pin that was not complete yet failed, also the unchanged ones, and
+  the retries failed too.
+- **A pin that is ready stays ready while others work on the volume.** Any new or
+  changed folder, anywhere, made the app forget where the blocks of every file
+  are. All pins then lost "ready", and each open file asked the server again.
+  Now news of a folder costs no file anything. Also after a restart of the app.
+- When the app has to ask again where the blocks of a ready pin are, the pin is
+  ready again within about a minute, and the file is not read again.
+- Without a connection, a file that is on this Mac's disk opens also when
+  something beside it had changed since it was last read.
+- **A file that a teammate changed does not stay old when the app missed the
+  news.** Small files on this Mac's disk opened in their old version until the
+  next full scan. Now the app asks the server when what it knows about a file is
+  older than 30 s, for up to 64 files in one question. Ready pins are asked about
+  in turn: 256 a minute, or 64 on a slow or metered link.
+- On a far link the app gets its connection back also when it knows the blocks of
+  many files. The check at the start of a connection used to begin again and
+  again. Now it goes on where it stopped, and the app remembers fewer files that
+  are not pinned.
+- Once a minute the app asks the server again about pinned files whose folder has
+  changed since they were checked. So a pinned file that somebody replaced does
+  not stay ready with its old version when the app missed the news, and a save
+  over a pinned file works without a connection also after the folder changed.
+- When the server has said that another file is at a path, the old bytes on this
+  Mac's disk are not used for it any more, also without a connection and after a
+  restart of the app.
+- On a far link, a pin gets ready also while somebody writes many files elsewhere
+  on the volume.
+- The pin list tells a file that has left its folder from one whose upload is
+  still waiting.
 - At `direct`, after a crash of the background service, the new helper starts
   only when the old one has sent its last writes and is gone (at most 30 s).
   Before, both ran at once, and the old one could write older bytes over a save
   that the new one had confirmed.
 - At `direct` the helper also starts when the cache is on a disk of 10 GiB or
   less, with a cache of at most 512 MiB.
+- **A teammate's change is no longer missed when the network blinks.** The app hears
+  about other people's changes through a feed from the server. When that connection broke
+  for a moment (a change of network, a sleeping Mac, a restarted router or server), the app
+  did not notice, and what a teammate changed meanwhile could stay unseen for up to 24
+  hours. Now it notices within 8 seconds (30 on a slow link) and reads the list again.
+  Folders that you looked at in the last half hour come first, within seconds. The full
+  read starts at a random moment in the next 10 seconds (60 on a slow link), so that the
+  Macs of a team do not all ask the server at once.
+- A link that breaks all the time does not cause one full read after the other. On a slow
+  or metered link the app starts at most one in 10 minutes, so there a change made during
+  a second short break can take that long to show.
+- Two more cases are fixed that could stay wrong for a day: more than 200 folders that
+  change at once, and a file that a teammate deletes in the first minute after an outage.
+  While people work on the volume, the app brings 200 changed folders up to date in one go
+  and the others in the next ones.
+- A file you saved that is still waiting for its upload keeps its size and date in the
+  list when a teammate changes another file in the same folder. Before, the list could
+  show the server's older values until the upload was through.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders
   of the volume. When the volume is unmounted, the old results and the folder
   choice go away. The "._" files that macOS writes next to a file are no longer
   in the results.
+- A save no longer turns into a "conflict" copy of itself on a Mac that is the
+  only writer. When the app started one of its helper programs at the wrong
+  moment, it read JuiceFS's answer to an earlier question. It then took a small
+  file that was saved for one that was not, sent it again, and met its own
+  file. After that all small files uploaded the slower way until a restart, and
+  a new folder could be taken for made when it was not. Every question now has
+  a number that its answer repeats. An answer that does not fit means "unknown":
+  the app looks at the volume before it does anything else.
+  Bundled JuiceFS patch 0044, `-jm30`.
+- A small file whose first upload got no answer is recognised when it appears
+  at its name during the second one. It became a conflict copy of itself.
+- Small files go the fast way again a minute after JuiceFS refused it, for
+  example while the volume was away for a moment. Before, only a restart of
+  the app helped.
+- A small file that is saved again while its first upload has no answer counts
+  as uploaded only when the volume holds the newest save. Before, an older save
+  could stay on the volume, and the app showed the file as uploaded.
+- A small file does not wait for ever when macOS hands a long message to
+  JuiceFS in an unexpected way, or when its fast upload gets no clear answer
+  three times. It then uploads the slower way.
+- A save that waits for its upload no longer replaces a change that a teammate
+  made seconds before it.
+  JuiceMount compared the server's file with the one you had opened, but the
+  Mac answered that question from its memory, which can be 10 seconds old, and
+  60 for a name. A teammate's save in that time was replaced without a
+  conflict copy. JuiceMount now asks the server itself, directly before it
+  writes, and keeps both versions. While the server does not answer, the save
+  waits. This also finds a change that kept the file's length and date.
+  It asks in the folder that has the name at that moment, also when a teammate
+  has just renamed a folder and made a new one under its name. An error that the
+  server answers with, such as a missing permission, is shown at the save.
+  As on every file server, two things still replace the other version at once: a
+  program that writes into a file on the server, and a rename of a file that is
+  already on the server over another one.
+- An application that saves by way of a folder of its own (TextEdit and other
+  Apple programs) no longer leaves that folder behind for everyone. When the
+  upload began in the moment in which the application ended its save, the upload
+  made the folder `NAME.sb-...` again, empty, and nothing removed it.
+- Reading a file in the moment in which its upload ends gives the file. The
+  application could get "input/output error" or "no such file" for a file that
+  was there.
 - `ln a b` on the volume says "Operation not supported", as on other volumes without
   hard links. Before, it said "RPC struct is bad", and the volume told programs that
   it has hard links.

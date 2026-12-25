@@ -201,11 +201,14 @@ func (rc *RedisClient) reconcileFileAttrs(inodes []uint64, generation uint64) (r
 // still syncing: foreground_owner.go). A deferred inode is not a failure: it
 // is read again after attrRetryBase, without using its retry budget.
 func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint64) (retry, deferred []uint64, err error) {
+	rc.ownedDeferrals.refresh.RLock()
+	defer rc.ownedDeferrals.refresh.RUnlock()
 	token := rc.scanToken()
+	token.refresh = true
 	if token.backend != generation || !rc.scanTokenValid(token) {
 		return nil, nil, ErrBackendUnqualified
 	}
-	guard := rc.loadSpoolGuard()
+	guard := rc.loadUploadProbe()
 	known := make([]*Entry, 0, len(inodes))
 	for _, inode := range inodes {
 		e := rc.store.LookupByInode(inode)
@@ -236,7 +239,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 		noteKeyspaceScanPromotion()
 		jmlog.Info("metadata attr push: burst over ceiling, promoting to full SCAN",
 			"files", len(known), "ceiling", attrBurstCeiling)
-		rc.keyspaceTriggerSync()
+		rc.promoteToScan("a burst of changed files")
 		return nil, deferred, nil
 	}
 	attrPushBatches.Add(1)
@@ -280,15 +283,17 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 			}
 			ctime, ctimeOK := decodeInodeAttrCtime([]byte(str))
 			if e.Mtime.Equal(mtime) && e.MtimeNsecKnown && e.Size == size {
+				rc.store.confirmSize(e)
 				if !ctimeOK {
 					continue
 				}
 				prev, have := rc.store.attrObservation(e.Inode)
 				if judgeCtime(prev, have, mtime.UnixNano(), ctime.UnixNano()) == verdictNone {
+					rc.store.attrObs.fillSig(e.Inode, ctime.UnixNano(), sig)
 					continue
 				}
 				obs := attrObs{mtimeNS: mtime.UnixNano(), ctimeNS: ctime.UnixNano(), sig: sig}
-				if rc.store.ownBytes(e.Inode, size, mtime) {
+				if rc.store.ownBytes(e.Inode, size, mtime, sig) {
 					// A later part of the Mac's own bytes: exactly the size
 					// and mtime its own change produced (own_marks.go).
 					rc.store.attrObs.putIf(e.Inode, obs, prev, have)
@@ -321,7 +326,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 					Inode:          e.Inode,
 					Mode:           e.Mode,
 					// Another client's part committed after this mtime.
-					span: &attrSpan{ctime: ctime, sig: sig, lateCommit: true, echoGen: rc.store.ownEchoGen(e.Inode)},
+					span: &attrSpan{ctime: ctime, sig: sig, lateCommit: true, echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
 				})
 				continue
 			}
@@ -337,7 +342,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 				// The Mac's own bytes (an exact content mark) are reported
 				// with their true mtime (review N6). Nothing is used up
 				// before the write (settleOwnMarks).
-				span: &attrSpan{sig: sig, own: rc.store.ownBytes(e.Inode, size, mtime), echoGen: rc.store.ownEchoGen(e.Inode)},
+				span: &attrSpan{sig: sig, own: rc.store.ownBytes(e.Inode, size, mtime, sig), echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
 			}
 			if ctimeOK {
 				up.span.ctime = ctime
@@ -379,6 +384,9 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 			continue
 		}
 		refreshed++
+		if e.span != nil && e.span.again {
+			deferred = append(deferred, e.Inode)
+		}
 		if e.span != nil && e.span.lateCommit {
 			late++
 		}

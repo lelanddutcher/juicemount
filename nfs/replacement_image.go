@@ -213,75 +213,68 @@ func (s *SpoolStore) openAcceptedReplacement(row *metadata.SpoolRow) (*replaceme
 	return p, w, nil
 }
 
-// Qualify active images and reconcile durable cleanup before capacity reset.
-func (s *SpoolStore) checkReplacementRecovery(ctx context.Context, rows []*metadata.SpoolRow) error {
-	for _, row := range rows {
-		if row.RetiredBy != 0 {
-			continue
+// checkReplacementRecovery qualifies an active image and reconciles durable
+// cleanup before capacity reset. It reports whether it compared the checksum. An
+// image that the disk did not give in time is no fault: it stays unread
+// (restoreReadAuthority), and every other check has passed.
+func (s *SpoolStore) checkReplacementRecovery(ctx context.Context, row *metadata.SpoolRow) (compared bool, _ error) {
+	if row.RetiredBy != 0 {
+		return false, nil
+	}
+	w, err := s.meta.ReplacementWitness(row)
+	if err != nil || w == nil {
+		return false, err
+	}
+	journal, err := s.meta.ReplacementPublication(row)
+	if err != nil {
+		return false, fmt.Errorf("recover replacement publication %d: %w", row.ID, err)
+	}
+	phase := ""
+	if journal != nil {
+		phase = journal.Phase
+	} // a legacy witness may await the supported lazy journal migration
+	switch phase {
+	case metadata.ReplacementPublicationCleaned:
+		return false, nil // historical evidence never authorizes pathname deletion
+	case metadata.ReplacementPublicationCleaning:
+		if err := s.finishReplacementCleanup(ctx, row, *journal); err != nil {
+			return false, fmt.Errorf("recover replacement cleanup %d: %w", row.ID, err)
 		}
-		w, err := s.meta.ReplacementWitness(row)
-		if err != nil {
-			return err
+		return false, nil
+	case metadata.ReplacementPublicationSettled:
+		if row.DrainState != metadata.DrainDone {
+			return false, metadata.ErrMirrorConflict
 		}
-		if w == nil {
-			continue
+		// Serving uses the independently qualified resident route. The old
+		// private image must never shadow a later mirror generation.
+	default:
+		if row.DrainState != metadata.DrainReady {
+			return false, fmt.Errorf("replacement row %d cannot leave queued state before conditional publication: %w", row.ID, syscall.EIO)
 		}
-		journal, err := s.meta.ReplacementPublication(row)
-		if err != nil {
-			return fmt.Errorf("recover replacement publication %d: %w", row.ID, err)
-		}
-		phase := ""
-		if journal != nil {
-			phase = journal.Phase
-		} // a legacy witness may await the supported lazy journal migration
-		switch phase {
-		case metadata.ReplacementPublicationCleaned:
-			continue // historical evidence never authorizes pathname deletion
-		case metadata.ReplacementPublicationCleaning:
-			if err := s.finishReplacementCleanup(ctx, row, *journal); err != nil {
-				return fmt.Errorf("recover replacement cleanup %d: %w", row.ID, err)
-			}
-			continue
-		case metadata.ReplacementPublicationSettled:
-			if row.DrainState != metadata.DrainDone {
-				return metadata.ErrMirrorConflict
-			}
-		default:
-			if row.DrainState != metadata.DrainReady {
-				return fmt.Errorf("replacement row %d cannot leave queued state before conditional publication: %w", row.ID, syscall.EIO)
-			}
-		}
-		p, _, err := s.openAcceptedReplacement(row)
-		if err != nil {
-			return fmt.Errorf("recover replacement %d: %w", row.ID, err)
-		}
-		image, sealErr := p.HashImage()
-		p.Close()
-		if sealErr != nil || !bytes.Equal(image.SHA256, w.Image.SHA256) {
-			return fmt.Errorf("recover replacement %d: %w", row.ID, metadata.ErrMirrorConflict)
-		}
-		if phase == metadata.ReplacementPublicationSettled {
-			// Serving uses the independently qualified resident route. The old
-			// private image must never shadow a later mirror generation.
-			continue
-		}
-		// A current acceptance requires its journal to survive with the same
-		// source and mirror. Validate it before generic recovery can reset
-		// capacity or dispose any files; this never contacts the backend.
-		if _, err := s.meta.ReplacementPublication(row); err != nil {
-			return fmt.Errorf("recover replacement publication %d: %w", row.ID, err)
-		}
+		// This never contacts the backend.
 		owner := s.meta.Owner()
 		if owner == nil {
-			return metadata.ErrMirrorConflict
+			return false, metadata.ErrMirrorConflict
 		}
 		e := owner.LookupByPath(row.NFSPath)
 		if e == nil || !e.LocalOnly || e.IsDir || e.Version.Incarnation != w.Source.Incarnation || e.Version.Revision < w.Source.Revision+1 || e.Size != w.Image.Size {
-			return metadata.ErrMirrorConflict
-		}
-		if row.DrainState == metadata.DrainWriting {
-			return fmt.Errorf("replacement checkpoint reopened without a successor: %w", syscall.EIO)
+			return false, metadata.ErrMirrorConflict
 		}
 	}
-	return nil
+	p, _, err := s.openAcceptedReplacement(row)
+	if err != nil {
+		return false, fmt.Errorf("recover replacement %d: %w", row.ID, err)
+	}
+	defer p.Close()
+	sum, _, err := s.hashWaiting(row.SpoolFile)
+	if readPostponed(err) {
+		return false, nil
+	}
+	if err == nil {
+		err = p.VerifyImage(w.Image) // the file that was read is the accepted one
+	}
+	if err != nil || !bytes.Equal(sum, w.Image.SHA256) {
+		return false, fmt.Errorf("recover replacement %d: %w", row.ID, errors.Join(err, metadata.ErrMirrorConflict))
+	}
+	return true, nil
 }

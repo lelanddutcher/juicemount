@@ -44,7 +44,7 @@ func onSymlink(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusExist, os.ErrExist}
 	}
 	if s, err := fs.Stat(fs.Join(path...)); err != nil {
-		return &NFSStatusError{NFSStatusAccess, err}
+		return writeRefusalStatus(err, NFSStatusAccess)
 	} else if !s.IsDir() {
 		return &NFSStatusError{NFSStatusNotDir, nil}
 	}
@@ -83,10 +83,7 @@ func onSymlink(ctx context.Context, w *response, userHandle Handler) error {
 	}
 
 	// "handle follows"
-	if err := xdr.Write(writer, uint32(1)); err != nil {
-		return &NFSStatusError{NFSStatusServerFault, err}
-	}
-	if err := xdr.Write(writer, fp); err != nil {
+	if err := writeHandleFollows(writer, fp); err != nil {
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}
 	if err := WritePostOpAttrs(writer, tryStat(fs, append(path, string(obj.Filename)))); err != nil {

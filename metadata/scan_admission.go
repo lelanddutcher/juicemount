@@ -33,6 +33,7 @@ func (s *Store) ScanClearLocalOnlyBatch(paths []string, expected StoreEpoch) (St
 	if err != nil {
 		return StoreEpoch{}, err
 	}
+	cleared := make([]string, 0, len(paths))
 	for _, p := range paths {
 		if _, held := protected.paths[p]; held {
 			continue
@@ -40,6 +41,7 @@ func (s *Store) ScanClearLocalOnlyBatch(paths []string, expected StoreEpoch) (St
 		if s.ForegroundOwned(p) {
 			continue // foreground_owner.go: its own publication decides
 		}
+		cleared = append(cleared, p)
 		result, err := tx.Exec(`UPDATE entries SET local_only=0 WHERE path=? AND local_only=1`, p)
 		if err != nil {
 			return StoreEpoch{}, fmt.Errorf("SCAN clear local_only %q: %w", p, err)
@@ -60,10 +62,7 @@ func (s *Store) ScanClearLocalOnlyBatch(paths []string, expected StoreEpoch) (St
 		return StoreEpoch{}, err
 	}
 	s.mu.Lock()
-	for _, p := range paths {
-		if _, held := protected.paths[p]; held {
-			continue
-		}
+	for _, p := range cleared { // a row in memory changes only with its durable one
 		if e := s.pathCache[p]; e != nil && e.LocalOnly {
 			e.LocalOnly = false
 			if !e.Version.IsZero() {
@@ -237,6 +236,7 @@ func (s *Store) ScanDeletePathsBatch(paths []string, expected StoreEpoch) (Store
 			}
 			s.removeFromChildrenIdx(e)
 			s.shadowEvictedLocked(e)
+			s.markLostLocked(e)
 			s.subtreeRemoveLocked(e)
 			delete(s.pathCache, p)
 		}

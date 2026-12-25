@@ -113,6 +113,8 @@ type Drainer struct {
 	instance          string
 	instancePersisted bool
 	installedMu       sync.Mutex
+	writers           fileWriters
+	refusedEnds       refusedEnds // uploaded_file.go
 	installed         map[int64]installedIdentity
 
 	// H-8B project leases (drain_refusal.go). nil = no lease client. Atomic:
@@ -240,6 +242,11 @@ type Drainer struct {
 	// which only happens when JM_SPOOL_STREAM_DRAIN=1 — a disabled feature
 	// allocates nothing and starts no goroutine.
 	streamer *streamer
+
+	// Uploads whose last step failed (spool_set_aside.go).
+	heldOnce sync.Once
+	heldMu   sync.Mutex
+	held     map[int64]*heldCompletion
 }
 
 // DrainerConfig controls drainer behavior. Zero values fall back to
@@ -296,6 +303,9 @@ type DrainerMetrics struct {
 	// DrainsDirect counts files published whole through JMCreateFiles
 	// (drain_direct.go) instead of a stage.
 	DrainsDirect atomic.Int64
+	// Uncompared counts conflict copies that were made because JuiceFS did not
+	// drop the cached bytes of the server's file, so nothing could be compared.
+	Uncompared atomic.Int64
 	// DirectOpenWaits counts published files whose first open answered a
 	// stale ENOENT (the kernel's negative entry) and was waited out.
 	DirectOpenWaits atomic.Int64
@@ -483,6 +493,11 @@ func (d *Drainer) Start() {
 		} else if n > 0 {
 			log.Printf("drainer: removed %d orphan drain stage(s) left by a crash", n)
 		}
+	}()
+	d.inFlight.Add(1)
+	go func() {
+		defer d.inFlight.Done()
+		d.spool.checkUnread(d.stop)
 	}()
 	d.startReplacementDispatch()
 	d.wakeNonBlocking()
@@ -765,6 +780,7 @@ func (d *Drainer) dispatchLoop() {
 	identityParked := false
 	symlinkCheckNeeded := true
 	dirsRemaining := false
+	unsettled := false
 	var nextSymlinkAttempt time.Time
 	for {
 		// When offline, poll at a tighter cadence than pollFallback so we
@@ -773,7 +789,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -839,6 +855,9 @@ func (d *Drainer) dispatchLoop() {
 				log.Printf("drainer: reconnect requeued %d failed spool row(s)", n)
 			}
 		}
+		unsettled = d.finishHeldWork(rt)
+		sentWait := d.settleSentFiles(rt)
+		unsettled = unsettled || len(sentWait) > 0
 		// The initial online wake must also recover symlinks persisted by a
 		// prior process. Only retry while unresolved; busy file-drain wakes
 		// must not issue an unbounded SQLite query for an empty link queue.
@@ -889,8 +908,11 @@ func (d *Drainer) dispatchLoop() {
 				}
 				// A file waits for its pending folder (created above, or
 				// on a later round when a lease or the link blocks it).
-				if d.spool.pendingAncestor(row.NFSPath) {
+				if d.spool.pendingAncestor(row.NFSPath) || sentWait[row.NFSPath] {
 					continue
+				}
+				if _, unread := d.spool.isUnread(row.ID); unread {
+					continue // checkUnread proves the bytes first
 				}
 				// Skip a row whose lane is full, so a large file is not
 				// stuck behind a burst of small ones (and the reverse).
@@ -1223,6 +1245,9 @@ type drainPhases struct {
 	// at all, but it is part of the row's wall clock, and leaving it untimed
 	// is what left ~495 ms/row unattributed on 2026-08-18.
 	dispatchWait time.Duration
+	// main belongs to the attempt, not to its timing: the main file of a "._"
+	// file, as it was before this attempt (sidecar_restore.go).
+	main mainFile
 }
 
 func (p *drainPhases) mark_(d *time.Duration) {
@@ -1580,8 +1605,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		return
 	}
 	dest := filepath.Join(d.fuseRoot, row.NFSPath)
-	if err := d.nsMkdirAll(rt, dirRelFromNFSPath(row.NFSPath), 0o755); err != nil {
-		d.failTransient(row, fmt.Errorf("mkdir parent: %w", err))
+	if !d.makeParentOfRow(rt, row) {
 		return
 	}
 
@@ -1642,6 +1666,10 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	// H-8: an existing destination is rewritten in place (inode kept); a new
 	// name is copied to a private O_EXCL stage. The decision, the claim
 	// recheck and the in-place open run under the namespace lease.
+	if main, ok := mainFileOf(row.NFSPath); ok {
+		ph.main = d.lookAtMainFile(rt, main)
+	}
+	defer d.writers.end(row.ID)
 	tgt, ok := d.openDrainTargetRoute(rt, row, dest, lease, spoolMtime)
 	if !ok {
 		return
@@ -1727,6 +1755,10 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if isOS {
 		copyDst = fuseDurableFile{File: osf}
 	}
+	if tgt.keep > 0 {
+		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
+	}
+	copyDst = supersededWriter{copyDst, func() (bool, error) { return d.drainStillClaimed(row) }}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
 	ph.mark_(&ph.copy)
@@ -1767,6 +1799,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		}()
 	}
 	ph.mark_(&ph.close_)
+	if errors.Is(copyErr, errSuperseded) {
+		tgt.abandon()
+		jmlog.Info("drain: stopped the upload of a save that a newer one replaced, or that has another name now", "path", row.NFSPath, "sent", n)
+		return
+	}
 	if copyErr != nil {
 		tgt.abandon() // never removes dest
 		d.failTransient(row, fmt.Errorf("copy to fuse: %w", copyErr))
@@ -1878,7 +1915,8 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	// time.Now instead, a complete cached AppleDouble body would immediately fail
 	// validation and Finder's next offline range write would surface ACCES.
 	drainedMtime := time.Now()
-	mtimeApplied := false
+	var asked time.Time
+	mtimeApplied := false // the server has drainedMtime to the nanosecond
 	// An in-place drain keeps the file's inode: its echo is this client's own
 	// bytes (metadata/own_marks.go). The value is known before the Chtimes,
 	// so it is marked first: the attr push can see the change as soon as it
@@ -1892,13 +1930,14 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	}
 	if !spoolMtime.IsZero() {
 		markOwn(spoolMtime)
-		if err := d.nsChtimes(rt, tgt.path, spoolMtime, spoolMtime); err != nil {
+		if got, err := d.dateUploaded(rt, retainedDst, tgt.path, destIno, spoolMtime); err != nil {
 			log.Printf("drain: preserve client mtime failed (non-fatal) path=%s: %v", row.NFSPath, err)
 		} else {
-			// Metadata and Redis events store whole Unix seconds, so this is the
-			// exact validation value reconcile will later read from JuiceFS.
-			drainedMtime = time.Unix(spoolMtime.Unix(), 0)
+			drainedMtime, asked = got, spoolMtime
 			mtimeApplied = true
+			if !got.Equal(spoolMtime) {
+				markOwn(got)
+			}
 		}
 	}
 	if !mtimeApplied {
@@ -1909,6 +1948,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 			drainedMtime = time.Unix(fi.ModTime().Unix(), 0)
 			markOwn(fi.ModTime()) // known only after the fact
 		}
+	}
+	if mtimeApplied && tgt.stage == nil {
+		d.recordUploaded(rt, row, dest, destIno, drainedMtime)
+	} else if mtimeApplied {
+		tgt.stage.mtime = drainedMtime // recorded once it has its name
 	}
 	ph.mark_(&ph.chtimes)
 	// Read a bounded complete metadata body from the exact source FD while it
@@ -1950,7 +1994,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 			return
 		}
 	}
-	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 		retainedDst = nil
@@ -2031,7 +2075,7 @@ func (d *Drainer) failTransient(row *metadata.SpoolRow, err error) {
 // failed because the destination FUSE mount was unavailable. Kept short so
 // recovery is prompt once the mount returns, but long enough that a sustained
 // outage doesn't tight-spin the dispatcher. Under the soft-mount timeout.
-const infraUnavailableBackoff = 5 * time.Second
+var infraUnavailableBackoff = 5 * time.Second // tests make it short
 
 // drainOfflineRecheck is how often the parked dispatcher re-checks pin state
 // while offline, so it resumes draining within a few seconds of reconnect
@@ -2058,9 +2102,9 @@ func isInfraUnavailable(err error) bool {
 // be reused by both the in-worker path (test compat) and the
 // out-of-worker delayed wake.
 func (d *Drainer) backoffDuration(attempts int) time.Duration {
-	if attempts < 1 {
-		attempts = 1
-	}
+	// The upper bound keeps the shift from overflowing: some work is retried
+	// for as long as the app runs.
+	attempts = min(max(attempts, 1), 16)
 	delay := d.backoffBase << (attempts - 1)
 	if delay > 30*time.Second {
 		delay = 30 * time.Second
@@ -2114,6 +2158,9 @@ func (d *Drainer) failPermanent(row *metadata.SpoolRow, reason string) {
 	// metadata write lock as the exact draining-row CAS.
 	d.metrics.DrainsFailed.Add(1)
 	if isConflictCopyFailure(reason) {
+		if d.ns != nil {
+			d.ns.clearWriteSize(row.NFSPath) // the name now belongs to the other file
+		}
 		if failed, err := d.spool.Meta().Get(row.ID); err == nil {
 			// Hash and SQL qualification happen after FailClaimedDrain releases
 			// its write lock. A failed proof leaves the normal EIO fault in place.
@@ -2153,6 +2200,7 @@ func (d *Drainer) quarantine(row *metadata.SpoolRow, reason string) {
 //
 // Returns the number of rows processed (claimed + handed to workers).
 func (d *Drainer) DrainOnceForTest(ctx context.Context) int {
+	d.finishHeldWork(d.nsRoute())
 	rows, _ := d.listDispatchable(d.workers * 2)
 	count := 0
 	for _, row := range rows {
