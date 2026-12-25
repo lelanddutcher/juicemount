@@ -219,6 +219,20 @@ func TestAChangeWhileTheAnswersAreOnTheirWay(t *testing.T) {
 	}
 }
 
+// The connection breaks after the answers were judged: they are no proof any more.
+func TestAConnectionThatBreaksBeforeTheRecord(t *testing.T) {
+	p := newProjectAsk(t, 5)
+	p.b.testBeforeRecord = func() {
+		p.x.session.SetOnline(false)
+		p.x.session.SetOnline(true)
+	}
+	for i, err := range p.all(t, 5) {
+		if !errors.Is(err, syscall.EAGAIN) {
+			t.Errorf("file %d: %v", i, err)
+		}
+	}
+}
+
 // Another volume under the same address ends all cached reads, not one.
 func TestAnotherVolumeRefusesTheWholeTrip(t *testing.T) {
 	p := newProjectAsk(t, 8)

@@ -35,6 +35,7 @@ type cacheBinding struct {
 	workClosed           bool
 	pathAsker            *gather.Asker[pathKey, pathState]
 	tripTimeout          time.Duration // pathTripTimeout, shorter in tests
+	testBeforeRecord     func()        // test-owned: the answers are judged, none is recorded yet
 	testPathQuestionJoin func()        // test-owned rendezvous; nil in production
 }
 

@@ -203,6 +203,9 @@ func (b *cacheBinding) askPathsOf(selected metadata.CachePathBinding, epoch uint
 	for _, q := range good {
 		q.State.expires.Store(&record)
 	}
+	if hook := b.testBeforeRecord; hook != nil {
+		hook()
+	}
 	for i, err := range b.paths.ConfirmCachePaths(record, selected, proven) {
 		q := good[i]
 		switch {
