@@ -298,3 +298,15 @@ func TestShownInodeGoesWithItsHandle(t *testing.T) {
 		t.Errorf("a listed file is shown as %x, want %x", got, kept)
 	}
 }
+
+// A handle that is known gets the name that it is given out for now.
+func TestLocalHandleOfARenamedFile(t *testing.T) {
+	s, _ := shownStore(t)
+	local := NewSyntheticInode()
+	for _, name := range []string{"a", "a", "b"} {
+		s.RecordSyntheticHandle(local, name)
+		if at, _ := s.SyntheticHandlePath(local); at != name {
+			t.Errorf("the handle leads to %q, want %q", at, name)
+		}
+	}
+}
