@@ -102,3 +102,11 @@ func TestFileAtAgainstRedis(t *testing.T) {
 		t.Errorf("a server that does not answer: %v", err)
 	}
 }
+
+// A file that Redis has no record of is gone, also for the stand-in that answers as MGET.
+func TestOnVolumeOfAFileWithoutARecord(t *testing.T) {
+	rc := &RedisClient{testReadAttrs: func(keys []string) ([]interface{}, error) { return make([]interface{}, len(keys)), nil }}
+	if there, _, err := rc.OnVolume(context.Background(), 7); there || err != nil {
+		t.Fatalf("there %v, error %v; want gone and no error", there, err)
+	}
+}
