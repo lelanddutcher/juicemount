@@ -245,12 +245,21 @@ func (r *Reader) askMappings(asked []*mappingQuestion) {
 		defer func() { r.mappingAsker.Settle(beside...) }()
 	}
 	asked = append(slices.Clip(asked), beside...)
+	now := time.Now()
+	var open []*mappingQuestion
 	r.sliceMu.RLock()
 	for _, q := range asked {
 		_, there := r.sliceCache[q.Key.String()]
+		if _, young := r.servableSlicesLocked(q.Key.String(), now); young {
+			continue // another question brought it since the caller looked
+		}
+		open = append(open, q)
 		q.State.before.Store(&mappingBefore{there, r.sliceFetched[q.Key.String()], r.generationLocked(q.Key.inode), r.remoteEpoch})
 	}
 	r.sliceMu.RUnlock()
+	if asked = open; len(asked) == 0 {
+		return
+	}
 	at := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), mappingAskTimeout)
 	defer cancel()

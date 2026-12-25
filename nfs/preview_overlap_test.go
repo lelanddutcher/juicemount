@@ -126,6 +126,7 @@ func TestCacheProofFlightExpiredRefusesFallback(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			x := newBoundCacheFixture(t)
 			b := x.jfs.handler.cacheBinding.Load()
+			b.tripTimeout = 500 * time.Millisecond
 			id, ok := x.store.LookupCachedFileIdentity("media/clip.mov")
 			if !ok {
 				t.Fatal("missing mirrored file")
@@ -196,9 +197,7 @@ func TestCacheProofFlightExpiredRefusesFallback(t *testing.T) {
 			if q == nil {
 				t.Fatal("the question is not on the way")
 			}
-			past, done := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-			defer done()
-			q.State.expires.Store(&past) // Deterministic expiry without a fixed sleep.
+			<-(*q.State.expires.Load()).Done() // the time for the server's answer is over
 			if !joinBeforeExpiry {
 				read()
 			}
@@ -313,7 +312,7 @@ func TestSlowPreviewProofOwnerCancellationRetainsLiveJoiner(t *testing.T) {
 	b.workMu.Lock()
 	active := b.workActive
 	b.workMu.Unlock()
-	if active < 2 || calls.Load() != 1 {
+	if active != 1 || calls.Load() != 1 { // the round trip; callers are no work of their own
 		t.Fatalf("physical owner or joiner lost: active=%d proofs=%d", active, calls.Load())
 	}
 	releaseOnce.Do(func() { close(release) })

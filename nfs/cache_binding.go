@@ -34,14 +34,15 @@ type cacheBinding struct {
 	workActive           int
 	workClosed           bool
 	pathAsker            *gather.Asker[pathKey, pathState]
-	testPathQuestionJoin func() // test-owned rendezvous; nil in production
+	tripTimeout          time.Duration // pathTripTimeout, shorter in tests
+	testPathQuestionJoin func()        // test-owned rendezvous; nil in production
 }
 
 // SetBoundCacheSession must precede listener publication. Reader publication
 // remains separate because an offline saved reader exists before qualification
 // and a cold online reader can appear after startup.
 func (h *JuiceMountHandler) SetBoundCacheSession(s *cache.Session, rc *metadata.RedisClient, paths *metadata.CachePathEligibility) {
-	b := &cacheBinding{session: s, rc: rc, paths: paths, workDone: make(chan struct{})}
+	b := &cacheBinding{session: s, rc: rc, paths: paths, workDone: make(chan struct{}), tripTimeout: pathTripTimeout}
 	b.workCtx, b.workCancel = context.WithCancel(context.Background())
 	b.pathAsker = b.newPathAsker()
 	if rc != nil {

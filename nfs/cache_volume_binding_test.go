@@ -118,22 +118,6 @@ func TestBoundCacheRetainedHandleRefusesReplacement(t *testing.T) {
 	}
 }
 
-func replaceBoundCacheEntry(t *testing.T, x *boundCacheFixture, name string) {
-	t.Helper()
-	e := x.store.LookupByPath(name)
-	if e == nil {
-		t.Fatal("missing replacement source")
-	}
-	if err := x.store.Delete(name); err != nil {
-		t.Fatal(err)
-	}
-	fresh := metadata.MakeEntry(e.Path, e.IsDir, e.Size, e.Mtime, e.Inode)
-	fresh.Mode, fresh.LocalOnly, fresh.MtimeNsecKnown = e.Mode, e.LocalOnly, e.MtimeNsecKnown
-	if err := x.store.Insert(fresh); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func assertBoundCacheRefusal(t *testing.T, cf *cachedFile, want error) {
 	t.Helper()
 	got := make([]byte, 4096)

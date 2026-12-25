@@ -9,10 +9,10 @@ import (
 	"hash/crc32"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -51,12 +51,17 @@ type farRedis struct {
 
 func newFarRedis(t *testing.T, raw string) *farRedis {
 	t.Helper()
-	host, rest, _ := strings.Cut(strings.TrimPrefix(raw, "redis://"), "/")
+	at, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := at.Host
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &farRedis{url: "redis://" + ln.Addr().String() + "/" + rest}
+	at.Host = ln.Addr().String()
+	f := &farRedis{url: at.String()}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var conns []net.Conn

@@ -128,7 +128,7 @@ func (b *cacheBinding) askPaths(questions []*pathQuestion) {
 }
 
 func (b *cacheBinding) askPathsOf(selected metadata.CachePathBinding, epoch uint64, questions []*pathQuestion) {
-	ctx, cancel := context.WithTimeout(b.workCtx, pathTripTimeout)
+	ctx, cancel := context.WithTimeout(b.workCtx, b.tripTimeout)
 	defer cancel()
 	names := make([]string, len(questions))
 	for i, q := range questions {
@@ -150,6 +150,8 @@ func (b *cacheBinding) askPathsOf(selected metadata.CachePathBinding, epoch uint
 	var requests []metadata.PathProofRequest
 	for i, q := range questions {
 		switch {
+		case errs[i] == nil && b.paths.CachePathEligible(selected, q.Key.current):
+			q.State.observed.Store(&seen[i]) // another question proved it since the caller looked
 		case errs[i] == nil:
 			q.State.observed.Store(&seen[i])
 			asked = append(asked, q)
@@ -196,7 +198,7 @@ func (b *cacheBinding) askPathsOf(selected metadata.CachePathBinding, epoch uint
 	if len(good) == 0 {
 		return
 	}
-	record, done := context.WithTimeout(b.workCtx, pathTripTimeout)
+	record, done := context.WithTimeout(b.workCtx, b.tripTimeout)
 	defer done()
 	for _, q := range good {
 		q.State.expires.Store(&record)

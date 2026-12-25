@@ -2,8 +2,17 @@ package nfs
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/lelanddutcher/juicemount/cache"
 	"github.com/lelanddutcher/juicemount/internal/gather"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -39,4 +48,273 @@ func TestPathQuestionIsReusedOnlyWithTheSameRows(t *testing.T) {
 // pathOnTheWay is the question for a file that the server has not answered yet.
 func pathOnTheWay(b *cacheBinding, id metadata.CachedFileIdentity) *pathQuestion {
 	return b.pathAsker.OnTheWay(func(k pathKey) bool { return k.current == id })
+}
+
+type projectAsk struct {
+	x        *boundCacheFixture
+	b        *cacheBinding
+	selected metadata.CachePathBinding
+	epoch    uint64
+}
+
+func newProjectAsk(t *testing.T, n int) *projectAsk {
+	t.Helper()
+	x := newBoundCacheFixture(t)
+	addProject(t, x, n)
+	b := x.jfs.handler.cacheBinding.Load()
+	binding, _ := x.session.Reader().VolumeBinding()
+	epoch, ready := b.session.RemoteObservation()
+	if !ready {
+		t.Fatal("no connection")
+	}
+	return &projectAsk{x, b, metadata.CachePathBinding{Digest: binding.Backend, FormatUUID: binding.UUID}, epoch}
+}
+
+func (p *projectAsk) identity(t *testing.T, i int) metadata.CachedFileIdentity {
+	t.Helper()
+	id, ok := p.x.store.LookupCachedFileIdentity(projectFile(i))
+	if !ok {
+		t.Fatalf("no row for %s", projectFile(i))
+	}
+	return id
+}
+
+// all asks about the files 0 to n-1 in one round trip.
+func (p *projectAsk) all(t *testing.T, n int) []error {
+	t.Helper()
+	questions := make([]*pathQuestion, n)
+	for i := range questions {
+		questions[i] = &pathQuestion{Key: pathKey{p.selected, p.identity(t, i), p.epoch}}
+	}
+	p.b.askPathsOf(p.selected, p.epoch, questions)
+	errs := make([]error, n)
+	for i, q := range questions {
+		errs[i] = q.Err
+	}
+	return errs
+}
+
+// One round trip has the answers for many files. Each file is judged by its own.
+func TestEachPathOfATripIsJudgedAlone(t *testing.T) {
+	const n = 40
+	changes := []struct {
+		name  string
+		want  error // nil: proven
+		apply func(p *projectAsk, i int, id metadata.CachedFileIdentity)
+	}{
+		{"nothing", nil, func(*projectAsk, int, metadata.CachedFileIdentity) {}},
+		{"a teammate renamed it", cache.ErrCacheMiss, func(p *projectAsk, i int, _ metadata.CachedFileIdentity) {
+			p.x.rdb.HDel(context.Background(), "d9000002", strings.TrimPrefix(projectFile(i), "project/peaks/"))
+		}},
+		{"a teammate saved it again", cache.ErrCacheMiss, func(p *projectAsk, i int, id metadata.CachedFileIdentity) {
+			raw, _ := p.x.rdb.Get(context.Background(), fmt.Sprintf("i%d", id.Inode)).Bytes()
+			raw[30]++ // the seconds of its date
+			p.x.rdb.Set(context.Background(), fmt.Sprintf("i%d", id.Inode), raw, 0)
+		}},
+		{"another file has its name", cache.ErrCacheMiss, func(p *projectAsk, i int, id metadata.CachedFileIdentity) {
+			name := strings.TrimPrefix(projectFile(i), "project/peaks/")
+			edge, _ := p.x.rdb.HGet(context.Background(), "d9000002", name).Bytes()
+			edge[8] ^= 1
+			p.x.rdb.HSet(context.Background(), "d9000002", name, edge)
+		}},
+	}
+	p := newProjectAsk(t, n)
+	for i := range n {
+		changes[i%len(changes)].apply(p, i, p.identity(t, i))
+	}
+	trips := countProofs(p.b)
+	for i, err := range p.all(t, n) {
+		c := changes[i%len(changes)]
+		proven := p.x.paths.CachePathHolds(p.selected, p.identity(t, i))
+		if !errors.Is(err, c.want) || proven != (c.want == nil) {
+			t.Errorf("%s: %s: %v, proven %v", projectFile(i), c.name, err, proven)
+		}
+	}
+	if trips.trips.Load() != 1 {
+		t.Fatalf("%d trips", trips.trips.Load())
+	}
+}
+
+// Answers that come in another order, or for another file, prove nothing.
+func TestAnAnswerCountsOnlyForItsOwnFile(t *testing.T) {
+	const n = 20
+	p := newProjectAsk(t, n)
+	ask := p.b.readProofs
+	p.b.readProofs = func(ctx context.Context, uuid string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+		out, err := ask(ctx, uuid, q)
+		out[3], out[4] = out[4], out[3]
+		return out, err
+	}
+	for i, err := range p.all(t, n) {
+		if swapped := i == 3 || i == 4; swapped != (err != nil) || swapped == p.x.paths.CachePathHolds(p.selected, p.identity(t, i)) {
+			t.Errorf("file %d: %v", i, err)
+		}
+	}
+	p = newProjectAsk(t, n)
+	p.b.readProofs = func(ctx context.Context, uuid string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+		return make([]metadata.PathProofResult, len(q)-1), nil // fewer answers than questions
+	}
+	for i, err := range p.all(t, n) {
+		if err == nil {
+			t.Errorf("file %d is proven without an answer", i)
+		}
+	}
+}
+
+// What happens to one file, or to a folder above all, while the answers are on
+// their way.
+func TestAChangeWhileTheAnswersAreOnTheirWay(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		do   func(t *testing.T, p *projectAsk)
+		bad  func(i int) bool
+	}{
+		{"one file is replaced", func(t *testing.T, p *projectAsk) { replaceBoundCacheEntry(t, p.x, projectFile(5)) }, func(i int) bool { return i == 5 }},
+		{"the folder is replaced", func(t *testing.T, p *projectAsk) { replaceBoundCacheEntry(t, p.x, "project") }, func(int) bool { return true }},
+		{"the connection is another one", func(t *testing.T, p *projectAsk) {
+			p.x.session.SetOnline(false)
+			p.x.session.SetOnline(true)
+		}, func(int) bool { return true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProjectAsk(t, 12)
+			ask := p.b.readProofs
+			p.b.readProofs = func(ctx context.Context, uuid string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+				out, err := ask(ctx, uuid, q)
+				tc.do(t, p)
+				return out, err
+			}
+			ids := make([]metadata.CachedFileIdentity, 12)
+			for i := range ids {
+				ids[i] = p.identity(t, i)
+			}
+			for i, err := range p.all(t, 12) {
+				if tc.bad(i) != errors.Is(err, syscall.EAGAIN) || !tc.bad(i) && err != nil {
+					t.Errorf("file %d: %v", i, err)
+				}
+				if tc.bad(i) && p.x.paths.CachePathEligible(p.selected, ids[i]) {
+					t.Errorf("file %d is proven", i)
+				}
+			}
+		})
+	}
+}
+
+// Another volume under the same address ends all cached reads, not one.
+func TestAnotherVolumeRefusesTheWholeTrip(t *testing.T) {
+	p := newProjectAsk(t, 8)
+	p.x.rdb.Set(context.Background(), "setting", `{"UUID":"another-volume","BlockSize":4096}`, 0)
+	for i, err := range p.all(t, 8) {
+		if !errors.Is(err, cache.ErrVolumeBinding) {
+			t.Errorf("file %d: %v", i, err)
+		}
+	}
+	if p.x.jfs.handler.cacheBackendError() == nil {
+		t.Fatal("the backend is still trusted")
+	}
+}
+
+// A stop waits for a round trip whose callers have all given up.
+func TestStopWaitsForTheRoundTrip(t *testing.T) {
+	p := newProjectAsk(t, 6)
+	entered, release := make(chan struct{}, 9), make(chan struct{})
+	p.b.readProof = func(context.Context, string, string, []uint64) (metadata.RedisPathProof, error) {
+		entered <- struct{}{}
+		<-release
+		return metadata.RedisPathProof{}, errors.New("late")
+	}
+	p.b.readProofs = func(ctx context.Context, uuid string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+		_, err := p.b.readProof(ctx, uuid, "", nil)
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := range 6 {
+		id := p.identity(t, i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := p.b.qualifyPath(ctx, p.selected, id, p.epoch); err != syscall.EAGAIN {
+				t.Errorf("a caller without time left: %v", err)
+			}
+		}()
+	}
+	<-entered
+	wg.Wait()
+	stopped := p.x.jfs.handler.beginBoundCacheStop()
+	select {
+	case <-stopped:
+		t.Fatal("the stop did not wait")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if _, err := p.b.qualifyPath(context.Background(), p.selected, p.identity(t, 0), p.epoch); err != syscall.EAGAIN {
+		t.Fatalf("a question after the stop: %v", err)
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stop never ended")
+	}
+}
+
+// With a server that says nothing a READ ends as fast as before: after the time
+// for one question, also with hundreds beside it.
+func TestManyCachedFilesWithASilentServer(t *testing.T) {
+	far := newFarRedis(t, startBoundRedis(t))
+	x := newBoundCacheFixtureWithRedis(t, far.url)
+	addProject(t, x, 300)
+	far.mute.Store(true)
+	got := readAtOnce(t, x, 300)
+	if got.later != 300 || got.all > mappingTimeout()+400*time.Millisecond {
+		t.Fatalf("%d of 300 told try later, all after %s", got.later, got.all)
+	}
+}
+
+// READs of the same and of other files, a folder with a new date all the time, and
+// files that are replaced: no READ ever gets bytes of another file or version.
+func TestReadsAmongChanges(t *testing.T) {
+	const n = 60
+	p := newProjectAsk(t, n)
+	end := time.Now().Add(2 * time.Second)
+	var wg sync.WaitGroup
+	var good, later atomic.Int64
+	for range 24 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(end) {
+				i := rand.IntN(n)
+				id, ok := p.x.store.LookupCachedFileIdentity(projectFile(i))
+				if !ok {
+					continue
+				}
+				_, err := p.b.proveForRead(context.Background(), p.selected, id, p.epoch, 500*time.Millisecond)
+				switch {
+				case err == nil:
+					good.Add(1)
+				case errors.Is(err, syscall.EAGAIN) || errors.Is(err, cache.ErrCacheMiss):
+					later.Add(1)
+				default:
+					t.Errorf("%v", err)
+				}
+			}
+		}()
+	}
+	for time.Now().Before(end) {
+		e := *p.x.store.LookupByPath("project/peaks")
+		e.Mtime = e.Mtime.Add(time.Second)
+		fresh := metadata.MakeEntry(e.Path, true, e.Size, e.Mtime, e.Inode)
+		fresh.MtimeNsecKnown = true
+		if err := p.x.store.Insert(fresh); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	wg.Wait()
+	if good.Load() < 100 || p.b.workActive != 0 {
+		t.Fatalf("%d proven, %d not, work %d", good.Load(), later.Load(), p.b.workActive)
+	}
+	t.Logf("%d proven, %d told try later or not proven", good.Load(), later.Load())
 }

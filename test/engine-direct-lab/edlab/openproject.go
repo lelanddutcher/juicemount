@@ -29,13 +29,17 @@ func caseOpenProject(l *lab, r *result) {
 	if n == 0 {
 		n = 500
 	}
-	const clips, clipSize = 4, 64 * mib
+	const clips = 4
+	clipSize := 64 * mib
+	if l.profile != "lan" {
+		clipSize = 16 * mib
+	}
 	sizes := []int{6 << 10, 40_000, 150_000}
 	dir := l.dir + "/peaks"
 	must(os.MkdirAll(filepath.Join(mate, dir), 0o755), "folder")
 	name := func(i int) string { return fmt.Sprintf("%s/f-%04d.pek", dir, i) }
 	want := make([][]byte, n)
-	each(n, 16, func(i int) {
+	each(n, 64, func(i int) {
 		want[i] = content(uint64(50_000+i), sizes[i%len(sizes)])
 		must(os.WriteFile(filepath.Join(mate, name(i)), want[i], 0o644), "a small file")
 	})
@@ -46,9 +50,9 @@ func caseOpenProject(l *lab, r *result) {
 	}
 	l.start(serverOpts{})
 	l.visible(name(n-1), int64(len(want[n-1])))
-	l.visible(clip(clips-1), clipSize)
+	l.visible(clip(clips-1), int64(clipSize))
 	fill := func() { // everything into the cache, without haste
-		each(n, 4, func(i int) { _, _ = os.ReadFile(filepath.Join(vol, name(i))) })
+		each(n, 16, func(i int) { _, _ = os.ReadFile(filepath.Join(vol, name(i))) })
 		for i := range clips {
 			_, _, err := sumFile(filepath.Join(vol, clip(i)))
 			must(err, "fill the cache")
@@ -91,7 +95,7 @@ func caseOpenProject(l *lab, r *result) {
 			must(err, "the new file on this Mac")
 		}
 		_, _ = os.ReadDir(filepath.Join(vol, l.dir))
-		time.Sleep(3 * time.Second)
+		time.Sleep(2 * time.Second)
 	}
 
 	l.stop()
@@ -105,16 +109,20 @@ func caseOpenProject(l *lab, r *result) {
 	// of each file in it must be proven again.
 	beside := func(i int) string { return fmt.Sprintf("%s/new-%d.pek", dir, i) }
 	above := func(i int) string { return fmt.Sprintf("%s/project-%d.prproj", l.dir, i) }
+	uploaded := func(rel string) {
+		for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+			if b, err := os.ReadFile(filepath.Join(mate, rel)); err == nil && len(b) > 0 {
+				return
+			}
+		}
+		fail("%s is not on the server", rel)
+	}
 	saved := func(root string, i int, what string) {
 		must(os.WriteFile(filepath.Join(root, beside(i)), []byte(what), 0o644), "a file beside")
-		if root == vol {
-			time.Sleep(12 * time.Second) // it is uploaded
-		}
+		uploaded(beside(i))
 		settle(beside(i))
 		must(os.WriteFile(filepath.Join(root, above(i)), []byte(what), 0o644), "the project")
-		if root == vol {
-			time.Sleep(12 * time.Second)
-		}
+		uploaded(above(i))
 		settle(above(i))
 	}
 	for i, count := range []int{min(64, n), n} {
@@ -124,7 +132,7 @@ func caseOpenProject(l *lab, r *result) {
 	saved(vol, 2, "ours")
 	open("this_mac_saved", n, n)
 
-	time.Sleep(35 * time.Second)
+	time.Sleep(31 * time.Second)
 	open("old_lists", n, n)
 
 	saved(mate, 3, "theirs")
