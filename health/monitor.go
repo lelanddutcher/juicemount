@@ -1287,18 +1287,20 @@ func (m *HealthMonitor) checkNFSWithProbe(deps nfsProbeDeps, timeout time.Durati
 		// table-read failure report stale rather than not-mounted so the UI doesn't
 		// offer a Mount Now that would fail against a busy mount point.
 		mounted, err := deps.mountTable(m.cfg.NFSMountPoint, timeout)
-		if err != nil {
-			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("stale: mount table unreadable: %v", err), nfsObserverUnavailable: true}
-			return
-		}
-		if !mounted {
+		if err == nil && !mounted {
 			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: nfsMsgNotMounted}
 			return
 		}
 		phase.Store(nfsProbeStat)
-		if _, err := deps.stat(m.cfg.NFSMountPoint); err != nil {
+		_, statErr := deps.stat(m.cfg.NFSMountPoint)
+		if err != nil && !os.IsNotExist(statErr) {
+			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("stale: mount table unreadable: %v", err), nfsObserverUnavailable: true}
+			return
+		}
+		if err := statErr; err != nil {
 			if os.IsNotExist(err) {
-				// Mount-point directory gone — nothing is mounted there.
+				// Mount-point directory gone — nothing is mounted there, also when the
+				// list could not be read.
 				// Distinct from "stale" so the UI can offer "Mount Now"
 				// (LB-2 state honesty) instead of a generic fault, and so
 				// the absent-mount recovery (#93) can key on it.

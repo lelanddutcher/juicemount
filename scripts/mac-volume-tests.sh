@@ -25,7 +25,7 @@ part() { # NAME PROGRAM TEST
   parts+=("$1:$!")
 }
 part eject-diskutil bridge.test '^TestAnEjectOnTheRealKernel$/^diskutil'
-part eject-umount bridge.test '^TestAnEjectOnTheRealKernel$/^umount'
+part eject-shell bridge.test '^TestAnEjectOnTheRealKernel$/^command'
 part given-up probe.test '^TestAVolumeThatMacOSGaveUpComesBack$'
 part menu probe.test '^TestTheMenuOnASilentVolume$'
 

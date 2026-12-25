@@ -47,7 +47,7 @@ func TestAnEjectOnTheRealKernel(t *testing.T) {
 		asks bool // macOS asks before it
 	}{
 		{"diskutil, as Finder", []string{"/usr/sbin/diskutil", "unmount"}, true},
-		{"umount", []string{"/sbin/umount"}, false},
+		{"command line", []string{"/sbin/umount"}, false},
 	} {
 		for i := range rounds {
 			t.Run(fmt.Sprintf("%s %d", how.name, i+1), func(t *testing.T) { ejectOnce(t, how.cmd, how.asks) })
