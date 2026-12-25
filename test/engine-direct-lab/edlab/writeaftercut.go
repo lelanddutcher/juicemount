@@ -39,6 +39,11 @@ func caseWriteAfterCut(l *lab, r *result) {
 		{"big-2.bin", 24 * mib, 600 * time.Millisecond, 0},
 		{"big-0.bin", 24 * mib, 0, 0},
 	}
+	if l.profile == "abroad" { // one MiB inside a file takes about 14 s there
+		for i := range files {
+			files[i].size, files[i].grow = min(files[i].size, 2*mib), min(files[i].grow, mib)
+		}
+	}
 	if l.files > 0 {
 		files = files[:min(l.files, len(files))]
 	}
@@ -242,8 +247,9 @@ var changers = []changer{
 
 // programCount is what one program met.
 type programCount struct {
-	n, failed, exists int
-	slowest           time.Duration
+	n, failed int
+	exists    []string // the errors
+	slowest   time.Duration
 }
 
 func (c *programCount) took(d time.Duration, err error) {
@@ -253,7 +259,7 @@ func (c *programCount) took(d time.Duration, err error) {
 		c.failed++
 	}
 	if errors.Is(err, os.ErrExist) {
-		c.exists++
+		c.exists = append(c.exists, errText(err))
 	}
 }
 
@@ -313,7 +319,8 @@ func caseCutDuringChanges(l *lab, r *result) {
 	}
 	time.Sleep(3 * time.Second)
 
-	changes, failed, exists, known := 0, 0, 0, 0
+	changes, failed, known := 0, 0, 0
+	var exists []string
 	var slowest time.Duration
 	var wrong []string
 	for i := range rounds {
@@ -334,6 +341,7 @@ func caseCutDuringChanges(l *lab, r *result) {
 						return
 					default:
 					}
+					alone := !unreachable().IsZero() || l.offline() // the log says "reachable" about a second before
 					began := time.Now()
 					var file, state string
 					err := l.rec.do(c.name, func() (err error) { file, state, err = c.step(dir, n); return })
@@ -344,7 +352,7 @@ func caseCutDuringChanges(l *lab, r *result) {
 						states[k][file] = s
 					}
 					if err == nil {
-						s.allowed, s.offline = []string{state}, !unreachable().IsZero()
+						s.allowed, s.offline = []string{state}, alone || l.offline()
 					} else {
 						s.allowed = append(s.allowed, state)
 					}
@@ -363,7 +371,7 @@ func caseCutDuringChanges(l *lab, r *result) {
 			fail("round %d: a program never came back", i)
 		}
 		for _, c := range busy.programs {
-			changes, failed, exists, slowest = changes+c.n, failed+c.failed, exists+c.exists, max(slowest, c.slowest)
+			changes, failed, exists, slowest = changes+c.n, failed+c.failed, append(exists, c.exists...), max(slowest, c.slowest)
 		}
 		_ = l.drained(3 * time.Minute)
 		var bad []string
@@ -399,5 +407,5 @@ func caseCutDuringChanges(l *lab, r *result) {
 	r.set("slowest_change_s", round2(slowest.Seconds()))
 	r.set("made_offline_and_not_on_the_server", known)
 	r.check("the server has what the programs were told", len(wrong) == 0, "%d: %s", len(wrong), strings.Join(wrong[:min(8, len(wrong))], "; "))
-	r.check("nobody hears that its own new folder or link exists", exists == 0, "%d", exists)
+	r.check("nobody hears that its own new folder or link exists", len(exists) == 0, "%d %s", len(exists), strings.Join(exists, "; "))
 }
