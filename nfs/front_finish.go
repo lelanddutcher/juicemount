@@ -63,7 +63,7 @@ func (d *Drainer) openFrontTarget(rt drainRoute, row *metadata.SpoolRow, e *Spoo
 		return nil, false
 	}
 	ino := uint64(st.Ino) //nolint:unconvert // int types differ on Darwin
-	if there && ino == f.ino {
+	if there && ino == f.ino.Load() {
 		// An earlier attempt gave it the name, and its answer was lost.
 		if !mtime.IsZero() && st.Mtim.Nano() != mtime.UnixNano() {
 			if err := d.nsChtimes(rt, dest, ino, mtime); err != nil {
@@ -128,7 +128,7 @@ func (d *Drainer) openFrontTarget(rt drainRoute, row *metadata.SpoolRow, e *Spoo
 		return nil, false
 	}
 	w, attr, err := d.nsOpenWriteNoFollow(rt, own, wire.OpenFlagWrite)
-	if err == nil && attr.Ino != f.ino {
+	if err == nil && attr.Ino != f.ino.Load() {
 		_ = w.Close()
 		err = errFrontGone
 	}
@@ -227,8 +227,10 @@ func (d *Drainer) placedAndReplaced(row *metadata.SpoolRow, e *SpoolEntry) {
 	}
 }
 
-// frontLost: the server has no front any more.
+// frontLost: the server has no front any more, or none was made yet.
 func (d *Drainer) frontLost(rt drainRoute, row *metadata.SpoolRow, e *SpoolEntry, f *front) {
+	f.step.Lock() // the mover can be making it
+	defer f.step.Unlock()
 	switch err := d.frontIsGone(rt, e, f); {
 	case errors.Is(err, errFrontGone):
 		d.holdParts(row)
@@ -268,8 +270,9 @@ func (d *Drainer) finishFront(rt drainRoute, row *metadata.SpoolRow, tgt *drainT
 		case !claimed || stopped():
 			jmlog.Info("drain: stopped the upload of a save that a newer one replaced, or that goes on", "path", row.NFSPath)
 			return
-		case errors.Is(err, errSaveChanged): // the app stops
+		case errors.Is(err, errSaveChanged): // the app stops, or the save has no front any more
 			_ = d.spool.Meta().ResetToReady(row.ID)
+			d.scheduleDelayedWake(d.backoffDuration(1))
 			return
 		case errors.Is(err, errFrontGone):
 			d.holdParts(row)
@@ -290,7 +293,10 @@ func (d *Drainer) finishFront(rt drainRoute, row *metadata.SpoolRow, tgt *drainT
 	}
 	uploadStep("sent", row)
 	ph.mark_(&ph.copy)
-	if err := d.cutFront(rt, e, f, row.Size); err != nil {
+	if err := d.cutFront(rt, e, f, row.Size); errors.Is(err, errSaveChanged) {
+		jmlog.Info("drain: stopped the upload of a save that goes on", "path", row.NFSPath)
+		return
+	} else if err != nil {
 		d.failTransient(row, fmt.Errorf("give the hidden file the length of the save: %w", err))
 		return
 	}
@@ -318,6 +324,15 @@ func (d *Drainer) finishFront(rt drainRoute, row *metadata.SpoolRow, tgt *drainT
 func (d *Drainer) cutFront(rt drainRoute, e *SpoolEntry, f *front, size int64) error {
 	f.step.Lock()
 	defer f.step.Unlock()
+	// A save that goes on (take_back.go) can have bytes behind size, and as soon as they are
+	// moved they are only in the front. No piece goes up while step is held, so this look
+	// holds until the cut.
+	e.mu.RLock()
+	ended := e.closed && e.front == f && e.writtenEnd == size
+	e.mu.RUnlock()
+	if !ended {
+		return errSaveChanged
+	}
 	if err := d.openFront(rt, e, f); err != nil {
 		return err
 	}
@@ -375,18 +390,10 @@ func (d *Drainer) sweepFronts(rt drainRoute) error {
 		if ok, reason := rt.canDrain(); !ok || pin.IsOffline() {
 			return fmt.Errorf("no link: %s", reason)
 		}
-		name := d.destOf(r.Stage)
-		st, err := d.nsLstatUnix(rt, name)
-		switch {
-		case missing(err) || errors.Is(err, syscall.ENOTDIR):
-		case err != nil:
+		if removed, err := d.removeFront(rt, r); err != nil {
 			failed = append(failed, err)
 			continue
-		case r.Ino == 0 || uint64(st.Ino) == r.Ino: //nolint:unconvert // int types differ on Darwin
-			if err := d.nsUnlink(rt, name); err != nil && !missing(err) {
-				failed = append(failed, err)
-				continue
-			}
+		} else if removed {
 			jmlog.Info("spool: the hidden file of a save that is gone was removed from the server", "file", r.Stage)
 		}
 		if err := d.spool.meta.ForgetFront(r.SpoolFile); err != nil {
@@ -394,6 +401,23 @@ func (d *Drainer) sweepFronts(rt drainRoute) error {
 		}
 	}
 	return errors.Join(failed...)
+}
+
+// removeFront removes the hidden file of r at its own name. Without a number that is the
+// file at the name: nobody else makes one there.
+func (d *Drainer) removeFront(rt drainRoute, r metadata.SpoolFront) (removed bool, err error) {
+	name := d.destOf(r.Stage)
+	st, err := d.nsLstatUnix(rt, name)
+	if missing(err) || errors.Is(err, syscall.ENOTDIR) || err == nil && r.Ino != 0 && uint64(st.Ino) != r.Ino { //nolint:unconvert // int types differ on Darwin
+		return false, nil
+	}
+	if err == nil {
+		err = d.nsUnlink(rt, name)
+	}
+	if missing(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // noRoomReasonLocked tells the user why bytes of the save are missing, and what is safe.

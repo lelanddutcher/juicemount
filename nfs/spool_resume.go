@@ -271,6 +271,10 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		if !kept {
 			return nil, savedMaybeHalf, errors.New("created, and no byte came")
 		}
+		// It can have been long before, and then cut to nothing.
+		if err := e.loadFront(f, &spoolRecord{}); err != nil {
+			return nil, savedFrontGone, err
+		}
 	case recErr != nil:
 		// A build before the record, or a disk without attributes.
 		return nil, savedButUnproved, fmt.Errorf("still writing at exit, no record: %w", recErr)

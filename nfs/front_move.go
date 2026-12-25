@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -92,6 +91,7 @@ var errDrainStops = errors.New("the app stops")
 // moveWithSlot moves one piece as each upload does it: with a place among the calls that
 // carry bytes to the server.
 func (d *Drainer) moveWithSlot(rt drainRoute, e *SpoolEntry) (int64, error) {
+	frontStep("chosen", e)
 	release, ok := d.acquireDrainFUSESlotFor(false)
 	if !ok {
 		return 0, errDrainStops
@@ -140,7 +140,7 @@ func (s *SpoolStore) savesToMove() []*SpoolEntry {
 		// What has a front goes up in any case, so the link need not stand still. But a
 		// program that writes the same places again and again would send them each time.
 		steady := e.front != nil && here >= frontAlign && e.front.again <= extentBytes(e.front.moved)/8
-		can := !e.closed && e.staysHere == "" && here > 0 && (scattered || steady || short && (e.front != nil || here >= least))
+		can := !e.closed && (e.front != nil || e.mayGetFrontLocked()) && e.staysHere == "" && here > 0 && (scattered || steady || short && (e.front != nil || here >= least))
 		e.mu.RUnlock()
 		if can {
 			saves = append(saves, e)
@@ -205,7 +205,8 @@ func (e *SpoolEntry) canHaveFrontLocked() string {
 }
 
 // movePiece sends up to limit bytes of e to its front, and frees their blocks here. stop
-// can be nil. It returns how many bytes were moved.
+// is nil for the mover, which leaves a save that has ended to its upload. It returns how
+// many bytes were moved.
 func (d *Drainer) movePiece(rt drainRoute, e *SpoolEntry, limit int64, stop func() bool) (int64, error) {
 	s := d.spool
 	s.fronts.busy.Store(e.spoolFile, struct{}{})
@@ -224,7 +225,7 @@ func (d *Drainer) movePiece(rt drainRoute, e *SpoolEntry, limit int64, stop func
 	defer f.inUse()
 
 	e.mu.Lock()
-	if e.retired.Load() || e.front != f || f.placed || stop != nil && stop() {
+	if e.retired.Load() || e.front != f || f.placed || stop == nil && e.closed || stop != nil && stop() {
 		e.mu.Unlock()
 		return 0, errSaveChanged
 	}
@@ -390,7 +391,7 @@ func (e *SpoolEntry) recordMovedLocked(f *os.File) error {
 		}
 		rec = old
 		rec.Durable, rec.Fresh = rec.covered(), nil
-		rec.Moved, rec.Front = e.front.moved, e.front.ino
+		rec.Moved, rec.Front = e.front.moved, e.front.ino.Load()
 	} else {
 		for _, x := range e.rec.fresh {
 			e.rec.durable = insertExtent(e.rec.durable, x.start, x.end)
@@ -451,20 +452,27 @@ func siblingOf(dest, name string) string {
 	return filepath.Join(filepath.Dir(dest), filepath.Base(name))
 }
 
-// frontOf returns the front of e, and makes one if there is none.
+// mayGetFrontLocked: the save is still written, and nothing reads its local copy as a
+// whole. The caller holds e.mu.
+func (e *SpoolEntry) mayGetFrontLocked() bool {
+	return !e.closed && !e.retired.Load() && !e.shutdownSealed && !e.store.fronts.whole.any(e.spoolFile)
+}
+
+// frontOf returns the front of e. If there is none, e gets one, which is made on the
+// server when its first piece goes up (makeFront).
 func (d *Drainer) frontOf(rt drainRoute, e *SpoolEntry) (*front, error) {
-	if f := e.frontNow(); f != nil && f.ino != 0 {
+	if f := e.frontNow(); f != nil {
 		return f, nil
 	}
 	e.mu.RLock()
-	why := e.canHaveFrontLocked()
-	id, name, gone := e.id, e.nfsPath, e.retired.Load()
+	why, may := e.canHaveFrontLocked(), e.mayGetFrontLocked()
+	id, name := e.id, e.nfsPath
 	e.mu.RUnlock()
+	if !may {
+		return nil, errSaveChanged
+	}
 	if why != "" {
 		return nil, fmt.Errorf("%w: %s", errNoFront, why)
-	}
-	if gone {
-		return nil, errSaveChanged
 	}
 	if d.spool.pendingAncestor(name) || d.spool.waitsForServer(name) {
 		return nil, errors.New("its folder is not on the server yet")
@@ -475,59 +483,111 @@ func (d *Drainer) frontOf(rt drainRoute, e *SpoolEntry) (*front, error) {
 	if err := d.canBeReplaced(rt, id, name); err != nil {
 		return nil, err
 	}
-	// The name first, on the disk: whatever happens after this, the front is known.
-	rec, found, err := d.spool.meta.Front(e.spoolFile)
+	stage, err := d.frontPath(name)
 	if err != nil {
 		return nil, err
 	}
-	stage := ""
-	if found {
-		// It was announced, and a stop came before its number was known. Its bytes
-		// were never in a record: take it away and make another one.
-		stage = d.destOf(rec.Stage)
-		if err := d.nsUnlink(rt, stage); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOENT) {
-			return nil, err
-		}
-	} else {
-		if stage, err = d.frontPath(name); err != nil {
-			return nil, err
-		}
-		if err := d.spool.meta.AnnounceFront(id, e.spoolFile, relativeName(d, rt, stage)); err != nil {
-			if errors.Is(err, metadata.ErrMirrorConflict) {
-				return nil, errSaveChanged
-			}
-			return nil, err
-		}
+	f, err := e.announceFront(id, name, relativeName(d, rt, stage))
+	if err != nil {
+		return nil, err
 	}
 	frontStep("announced", e)
-	w, attr, err := d.nsCreateExclusive(rt, stage, 0o666)
+	return f, nil
+}
+
+// announceFront: from here on the save id at name has a front, for the database and for
+// everybody who holds e. All that was looked at without the lock is looked at again: the
+// save can have ended while the mover waited for the server.
+func (e *SpoolEntry) announceFront(id int64, name, stage string) (*front, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.mayGetFrontLocked() || e.canHaveFrontLocked() != "" || e.front != nil || e.id != id || e.nfsPath != name {
+		return nil, errSaveChanged
+	}
+	if err := e.store.meta.AnnounceFront(id, e.spoolFile, stage); errors.Is(err, metadata.ErrMirrorConflict) {
+		return nil, errSaveChanged
+	} else if err != nil {
+		return nil, err
+	}
+	e.front = newFront(0, nil, false)
+	return e.front, nil
+}
+
+// makeFront makes the front f, which is announced, on the server. The caller holds f.step.
+func (d *Drainer) makeFront(rt drainRoute, e *SpoolEntry, f *front) error {
+	rec, found, err := d.spool.meta.Front(e.spoolFile)
 	if err != nil {
-		return nil, fmt.Errorf("make the hidden file: %w", err)
+		return err
+	}
+	if !found {
+		return errSaveChanged // it is gone from this Mac
+	}
+	stage := d.destOf(rec.Stage)
+	w, attr, err := d.nsCreateExclusive(rt, stage, 0o666)
+	if errors.Is(err, os.ErrExist) {
+		// An earlier try made it, and its number was never known. No byte was sent into it.
+		if err = d.nsUnlink(rt, stage); err == nil {
+			w, attr, err = d.nsCreateExclusive(rt, stage, 0o666)
+		}
+	}
+	if missing(err) {
+		return d.wholeAgain(rt, e, f) // its folder has another name by now, and so must the next one
+	}
+	if err != nil {
+		return fmt.Errorf("make the hidden file: %w", err)
 	}
 	if osf, ok := w.(*os.File); ok {
 		if err := pin.FUSEIdentityCheckFD(osf.Fd()); err != nil {
 			_ = w.Close()
-			return nil, err
+			return err
 		}
 	}
 	if attr.Ino == 0 {
 		_ = w.Close()
-		return nil, errors.New("the hidden file has no number")
+		return errors.New("the hidden file has no number")
 	}
 	if err := d.spool.meta.FrontMade(e.spoolFile, attr.Ino); err != nil {
 		_ = w.Close()
-		return nil, err
+		return err
 	}
+	f.ino.Store(attr.Ino)
+	f.w = w
 	frontStep("made", e)
+	jmlog.Info("spool: a large save goes to the server while it is written", "path", e.NFSPath(), "bytes_so_far", e.WrittenEnd(), "hidden_file", path.Base(stage))
+	return nil
+}
+
+// wholeAgain takes from e a front that holds nothing: the save is an ordinary one again.
+// The caller holds f.step. It returns errSaveChanged when that is done.
+func (d *Drainer) wholeAgain(rt drainRoute, e *SpoolEntry, f *front) error {
+	// The hidden file first, while the database still knows its name.
+	rec, found, err := d.spool.meta.Front(e.spoolFile)
+	if err == nil && found {
+		_, err = d.removeFront(rt, rec)
+	}
+	if err != nil {
+		return err
+	}
+	e.mu.RLock()
+	closed, opened := e.closed, e.wrongEnds
+	e.mu.RUnlock()
+	var sum []byte
+	if closed {
+		if sum, _, err = hashSpoolFileUnless(e.spoolFile, nil); err != nil {
+			return err
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.retired.Load() {
-		_ = w.Close()
-		return nil, errSaveChanged
+	if e.front != f || len(f.moved) != 0 || e.retired.Load() || e.closed != closed || e.wrongEnds != opened {
+		return errSaveChanged
 	}
-	e.front = &front{ino: attr.Ino, w: w}
-	jmlog.Info("spool: a large save goes to the server while it is written", "path", name, "bytes_so_far", e.writtenEnd, "hidden_file", path.Base(stage))
-	return e.front, nil
+	if err := d.spool.meta.FrontNotNeeded(e.spoolFile, sum); err != nil && !errors.Is(err, metadata.ErrMirrorConflict) {
+		return err
+	} else if err == nil {
+		e.front = nil
+	}
+	return errSaveChanged
 }
 
 // relativeName is the path of name relative to the volume.
@@ -581,10 +641,14 @@ func (d *Drainer) canBeReplaced(rt drainRoute, id int64, name string) error {
 	return nil
 }
 
-// openFront opens the front for writing, if it is not open. The caller holds f.step.
+// openFront opens the front for writing, if it is not open, and makes it if there is none
+// yet. The caller holds f.step.
 func (d *Drainer) openFront(rt drainRoute, e *SpoolEntry, f *front) error {
 	if f.w != nil {
 		return nil
+	}
+	if f.ino.Load() == 0 {
+		return d.makeFront(rt, e, f)
 	}
 	name, err := d.whereFront(rt, e, f)
 	if errors.Is(err, errFrontGone) {
@@ -600,7 +664,7 @@ func (d *Drainer) openFront(rt drainRoute, e *SpoolEntry, f *front) error {
 	if err != nil {
 		return fmt.Errorf("open the hidden file: %w", err)
 	}
-	if attr.Ino != f.ino {
+	if attr.Ino != f.ino.Load() {
 		_ = w.Close()
 		return fmt.Errorf("open the hidden file: %w", errFrontGone)
 	}
@@ -618,25 +682,24 @@ func (d *Drainer) openFront(rt drainRoute, e *SpoolEntry, f *front) error {
 var errFrontPlaced = errors.New("the save has its name on the server already")
 
 // frontIsGone looks a second time, and then sets the save aside: a part of it was only in
-// the front. If nothing was, the save gets a new front.
+// the front. If nothing was, it goes on without this front. The caller holds f.step.
 func (d *Drainer) frontIsGone(rt drainRoute, e *SpoolEntry, f *front) error {
-	select {
-	case <-d.stop:
-		return errSaveChanged
-	case <-time.After(frontRetryWait):
+	if f.ino.Load() != 0 {
+		select {
+		case <-d.stop:
+			return errSaveChanged
+		case <-time.After(frontRetryWait):
+		}
+		if _, err := d.whereFront(rt, e, f); !errors.Is(err, errFrontGone) || pin.IsOffline() {
+			return errors.Join(errors.New("the hidden file could not be found at once"), err)
+		}
 	}
-	if _, err := d.whereFront(rt, e, f); !errors.Is(err, errFrontGone) || pin.IsOffline() {
-		return errors.Join(errors.New("the hidden file could not be found at once"), err)
-	}
-	e.mu.Lock()
-	lost := extentBytes(f.moved)
+	e.mu.RLock()
+	lost, closed := extentBytes(f.moved), e.closed
+	e.mu.RUnlock()
 	if lost == 0 {
-		e.front = nil
-		e.mu.Unlock()
-		return errors.Join(d.spool.meta.FrontNotNeeded(e.spoolFile), errSaveChanged)
+		return d.wholeAgain(rt, e, f)
 	}
-	closed := e.closed
-	e.mu.Unlock()
 	jmlog.Error("spool: the hidden file with a part of a save is gone from the server; the save is set aside", "path", e.NFSPath(), "bytes_lost", lost)
 	if !closed {
 		d.spool.setAsideNow(e, savedFrontGone, "its hidden file is gone from the server")

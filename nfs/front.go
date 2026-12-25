@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,12 @@ import (
 //   - The front is known before it is made (metadata/spool_fronts.go), and only its own
 //     Mac removes it.
 //   - It is ours by its number: JuiceFS never gives a number twice.
+//   - A save gets its front, and loses one that holds nothing, in one step under
+//     SpoolEntry.mu: in the database (punched_end, spool_fronts) and in SpoolEntry.front.
+//     So its upload, the mover and the next start never see two different answers.
+//   - The blocks of a save have one owner. While it is written that is the mover, from its
+//     end on that is its upload. An upload that found no front reads the whole local copy,
+//     and until it has stopped to do so, the save gets no front (mayGetFrontLocked).
 //
 // A save that fits in the room never gets a front, and nothing here runs for it.
 
@@ -80,7 +87,7 @@ const (
 // front is the hidden file of one save. What has no other word is guarded by
 // SpoolEntry.mu.
 type front struct {
-	ino    uint64 // 0: not made yet
+	ino    atomic.Uint64 // 0: not made yet. It is set once, with step held
 	moved  []spoolExtent
 	placed bool  // it has the name of the save, or gets it now
 	again  int64 // bytes that were moved, and then written again
@@ -99,8 +106,15 @@ type front struct {
 	idle atomic.Pointer[time.Timer] // closes w and r
 }
 
+func newFront(ino uint64, moved []spoolExtent, placed bool) *front {
+	f := &front{moved: moved, placed: placed}
+	f.ino.Store(ino)
+	return f
+}
+
 // frontWork is what the store knows of all fronts.
 type frontWork struct {
+	whole   nameCounts // local copies that an upload reads from the start to the end now
 	drainer atomic.Pointer[Drainer]
 	wake    chan struct{}
 	busy    sync.Map // local copies whose front is made or written at this moment
@@ -277,7 +291,7 @@ func (d *Drainer) readFrontOnce(e *SpoolEntry, f *front, p []byte, off int64, fr
 			f.readMu.Unlock()
 			return 0, err
 		}
-		if fi, err := r.Stat(); err != nil || inodeOnVolume(fi) != f.ino {
+		if fi, err := r.Stat(); err != nil || inodeOnVolume(fi) != f.ino.Load() {
 			_ = r.Close()
 			f.readMu.Unlock()
 			return 0, errors.Join(err, errFrontGone)
@@ -307,9 +321,10 @@ func (d *Drainer) whereFront(rt drainRoute, e *SpoolEntry, f *front) (string, er
 	}
 	dest := d.destOf(e.NFSPath())
 	own := d.destOf(rec.Stage)
+	ino := f.ino.Load()
 	for _, name := range []string{own, siblingOf(dest, own), dest} {
 		st, err := d.nsLstatUnix(rt, name)
-		if err == nil && uint64(st.Ino) == f.ino { //nolint:unconvert // int types differ on Darwin
+		if err == nil && uint64(st.Ino) == ino { //nolint:unconvert // int types differ on Darwin
 			return name, nil
 		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ENOTDIR) {
@@ -328,16 +343,14 @@ func (e *SpoolEntry) loadFront(f *os.File, rec *spoolRecord) error {
 	if err != nil {
 		return err
 	}
-	switch {
-	case !found && len(rec.Moved) == 0:
+	if !found && len(rec.Moved) == 0 {
 		return nil
-	case !found, len(rec.Moved) != 0 && row.Ino != 0 && row.Ino != rec.Front:
+	}
+	ino, same := frontNumber(row, rec)
+	if !found || !same {
 		return errors.New("its local copy names another hidden file than the database")
 	}
-	e.front = &front{ino: row.Ino, moved: rec.Moved, placed: row.Placed}
-	if rec.Front != 0 {
-		e.front.ino = rec.Front // the database can have lost the number with the power
-	}
+	e.front = newFront(ino, rec.Moved, row.Placed)
 	// A stop can come between the record and the end of the freeing.
 	if _, err := punchBlocks(f, blocksIn(rec.Moved)); err != nil {
 		jmlog.Warn("spool: the blocks of a part that is on the server stay taken", "path", e.nfsPath, "error", err.Error())
@@ -345,6 +358,16 @@ func (e *SpoolEntry) loadFront(f *os.File, rec *spoolRecord) error {
 	e.freed = holesOf(f, rec.Size)
 	e.store.openLocal(e.spoolFile, extentBytes(e.freed))
 	return nil
+}
+
+// frontNumber is the number of the front that row and the record of the local copy name.
+// false: they name two. The database can have lost the number with the power, and the
+// record has it as soon as anything is in the front.
+func frontNumber(row metadata.SpoolFront, rec *spoolRecord) (uint64, bool) {
+	if row.Ino == 0 {
+		return rec.Front, true
+	}
+	return row.Ino, len(rec.Moved) == 0 || row.Ino == rec.Front
 }
 
 // knowFreed finds the blocks that the local copy of row does not have.
@@ -392,8 +415,10 @@ func (s *SpoolStore) frontProof(r *metadata.SpoolRow) (*SpoolEntry, error) {
 	return e, nil
 }
 
-// withFront returns the entry that has the front of row, or nil when it has none. A row
-// that waits again after a failure is not in the index.
+// withFront returns the entry that has the front of the claimed row, or nil when it has
+// none. A row that waits again after a failure is not in the index. errSaveChanged: the
+// save goes on under another number, or it is gone. Its local copy is not this row's any
+// more, and frontProof would free blocks that a WRITE has filled since.
 func (s *SpoolStore) withFront(row *metadata.SpoolRow) (*SpoolEntry, error) {
 	if e, ok := s.index.Lookup(row.NFSPath); ok && e.ID() == row.ID {
 		if e.frontNow() == nil {
@@ -403,6 +428,11 @@ func (s *SpoolStore) withFront(row *metadata.SpoolRow) (*SpoolEntry, error) {
 	}
 	if row.PunchedEnd == 0 {
 		return nil, nil
+	}
+	if now, err := s.meta.Get(row.ID); errors.Is(err, sql.ErrNoRows) || err == nil && now.DrainState != metadata.DrainDraining {
+		return nil, errSaveChanged
+	} else if err != nil {
+		return nil, err
 	}
 	s.stretchLocal(row.SpoolFile, 0) // the room has it, also when none of it was freed yet
 	return s.frontProof(row)

@@ -478,7 +478,7 @@ func (e *SpoolEntry) recordLocked(flags uint64) (*spoolRecord, error) {
 	r := &spoolRecord{RowID: e.id, Seq: e.rec.seq + 1, Flags: flags, Size: e.writtenEnd, PrevSize: e.rec.size,
 		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Base: e.base, Epoch: e.epoch, Store: e.store.databaseID(), Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
 	if e.front != nil {
-		r.Moved, r.Front = e.front.moved, e.front.ino
+		r.Moved, r.Front = e.front.moved, e.front.ino.Load()
 	}
 	for i := range e.rec.fresh {
 		x := &e.rec.fresh[i]

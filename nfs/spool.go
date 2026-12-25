@@ -134,7 +134,7 @@ type SpoolStore struct {
 	// Folders created by MKDIR and not yet on the volume (spooled_mkdir.go).
 	dirs          pendingDirSet
 	takenBack     sync.Map           // int64 -> struct{}: see isTakenBack (take_back.go)
-	coming        comingWrites       // see writeComes (take_back.go)
+	coming        nameCounts         // see writeComes (take_back.go)
 	sent          sentFiles          // what begun uploads left on the server (sent_files.go)
 	conflicts     fileConflicts      // whose other version nobody here has read (file_conflicts.go)
 	moves         waitingMoves       // names that the server still has to change (waiting_moves.go)

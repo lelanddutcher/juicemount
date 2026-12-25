@@ -110,7 +110,7 @@ func TestFrontNotNeeded(t *testing.T) {
 	if err := s.AnnounceFront(id, "/spool/clip", "front"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.FrontNotNeeded("/spool/clip"); err != nil {
+	if err := s.FrontNotNeeded("/spool/clip", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetAsideFaults(); err != nil {

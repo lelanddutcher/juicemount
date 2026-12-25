@@ -1717,6 +1717,10 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		ph.main = d.lookAtMainFile(rt, main)
 	}
 	defer d.writers.end(row.ID)
+	// Before the look whether the save has a hidden file: from here on it gets none, until
+	// the bytes are read (front.go).
+	bytesRead := d.spool.fronts.whole.add(row.SpoolFile)
+	defer bytesRead()
 	tgt, ok := d.openDrainTargetRoute(rt, row, dest, lease, spoolMtime)
 	if !ok {
 		return
@@ -1894,6 +1898,8 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		tgt.abandon()
 		return
 	}
+
+	bytesRead()
 
 	// HIGH-1 fix (slice B reviewer): re-read the destination through
 	// the FUSE mount and re-hash, then compare. The streaming hash

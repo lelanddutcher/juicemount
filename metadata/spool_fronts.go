@@ -35,7 +35,8 @@ type SpoolFront struct {
 }
 
 // AnnounceFront records the hidden file of the save id before it is made. It is on the
-// disk when it returns.
+// disk when it returns. Only a save that is still written gets one: the upload of one
+// that has ended may read its whole local copy already.
 func (s *SpoolStore) AnnounceFront(id int64, spoolFile, stage string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -47,7 +48,7 @@ func (s *SpoolStore) AnnounceFront(id int64, spoolFile, stage string) error {
 	}
 	return s.flushedTx(func(tx *sql.Tx) error {
 		res, err := tx.Exec(`UPDATE spool_entries SET punched_end=MAX(punched_end,1), updated_at=?
- WHERE id=? AND spool_file=? AND drain_state IN ('writing','ready','draining') AND retired_by=0
+ WHERE id=? AND spool_file=? AND drain_state='writing' AND retired_by=0
  AND clone_hold='' AND qualification_hold='' AND replacement_witness IS NULL
  AND NOT EXISTS (SELECT 1 FROM spool_bindings b WHERE b.spool_id=spool_entries.id)`, time.Now().Unix(), id, spoolFile)
 		if err != nil {
@@ -157,16 +158,26 @@ func (s *SpoolStore) ForgetFront(spoolFile string) error {
 }
 
 // FrontNotNeeded drops the record of a hidden file that holds nothing: the local copy has
-// every byte again.
-func (s *SpoolStore) FrontNotNeeded(spoolFile string) error {
+// every byte. sum is the checksum of the local copy when its upload has begun, and nil when
+// the save is still written: the row of a save with a hidden file can have a random number
+// there (nfs/spool.go, finalizeLocked), and an ordinary upload compares it with the bytes.
+func (s *SpoolStore) FrontNotNeeded(spoolFile string, sum []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	state := DrainWriting
+	if sum != nil {
+		state = DrainDraining
+	}
 	return s.flushedTx(func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`DELETE FROM spool_fronts WHERE spool_file=?`, spoolFile); err != nil {
 			return fmt.Errorf("forget the hidden file of a save: %w", err)
 		}
-		if _, err := tx.Exec(`UPDATE spool_entries SET punched_end=0 WHERE spool_file=?`, spoolFile); err != nil {
+		res, err := tx.Exec(`UPDATE spool_entries SET punched_end=0, sha256=COALESCE(?,sha256) WHERE spool_file=? AND drain_state=? AND retired_by=0`, sum, spoolFile, state)
+		if err != nil {
 			return fmt.Errorf("forget the hidden file of a save: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("forget the hidden file of a save: the save has changed (%w)", errors.Join(ErrMirrorConflict, err))
 		}
 		return nil
 	})

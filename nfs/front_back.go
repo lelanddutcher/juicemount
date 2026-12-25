@@ -24,7 +24,7 @@ const backReserve = int64(1) << 30
 // part on the server. nil: all of it is here.
 func (s *SpoolStore) partsOf(file, name string) (*SpoolEntry, *spoolRecord, error) {
 	row, found, err := s.meta.Front(file)
-	if err != nil || !found || row.Ino == 0 {
+	if err != nil || !found {
 		return nil, nil, err
 	}
 	f, err := os.Open(file)
@@ -39,11 +39,12 @@ func (s *SpoolStore) partsOf(file, name string) (*SpoolEntry, *spoolRecord, erro
 	if len(rec.Moved) == 0 {
 		return nil, nil, nil
 	}
-	if rec.Front != row.Ino {
+	ino, same := frontNumber(row, rec)
+	if !same {
 		return nil, nil, errors.New("a part of this file is on the server, and the notes about it on this Mac do not fit")
 	}
 	return &SpoolEntry{nfsPath: name, spoolFile: file, store: s, closed: true,
-		front: &front{ino: row.Ino, moved: rec.Moved, placed: row.Placed}}, rec, nil
+		front: newFront(ino, rec.Moved, row.Placed)}, rec, nil
 }
 
 // onServer is how much of a failed save is only in its hidden file.

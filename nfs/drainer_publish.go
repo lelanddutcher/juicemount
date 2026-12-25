@@ -554,7 +554,9 @@ func (d *Drainer) openDrainTarget(row *metadata.SpoolRow, dest string, lease lea
 }
 
 func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, dest string, lease leaseDecision, mtime time.Time) (*drainTarget, bool) {
-	if e, err := d.spool.withFront(row); err != nil {
+	if e, err := d.spool.withFront(row); errors.Is(err, errSaveChanged) {
+		return nil, false
+	} else if err != nil {
 		d.failTransient(row, fmt.Errorf("the two parts of the save: %w", err))
 		return nil, false
 	} else if e != nil {
