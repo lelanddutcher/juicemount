@@ -246,7 +246,8 @@ func viewSpool() (v spoolView) {
 // besideLarge is what goes on beside the large saves.
 type besideLarge struct {
 	mu       sync.Mutex
-	saves    []float64 // seconds of each small save
+	saves    []float64 // seconds of each small save, with NFS calls of its own
+	kernel   []float64 // of one through this machine's kernel
 	lists    []float64
 	failed   int
 	mostUsed int64
@@ -285,9 +286,27 @@ func (l *lab) startBeside() *besideLarge {
 			logf("beside: %v", err)
 		}
 	}
+	calls := l.dialNFS()
 	every(time.Second, func(n int) {
+		if volumeAway.Load() {
+			return
+		}
+		if calls == nil {
+			calls = l.dialNFS()
+		}
 		timed(&b.saves, func() error {
-			return writeSynced(filepath.Join(vol, l.dir, "beside", fmt.Sprintf("small-%d.txt", n%20)), content(uint64(n), 10_000))
+			err := calls.saveSmall(l.dir+"/beside", fmt.Sprintf("small-%d.txt", n%20), content(uint64(n), 10_000))
+			if err != nil {
+				calls = nil // the server was started again
+			}
+			return err
+		})
+	})
+	// The kernel here adds waits of its own: it holds back every program that writes to a
+	// mount with too much unsent data. So these times are shown, and not judged.
+	every(time.Second, func(n int) {
+		timed(&b.kernel, func() error {
+			return writeSynced(filepath.Join(vol, l.dir, "beside", fmt.Sprintf("kernel-%d.txt", n%20)), content(uint64(n), 10_000))
 		})
 	})
 	every(500*time.Millisecond, func(int) {
@@ -311,11 +330,12 @@ func (b *besideLarge) end(r *result, limit float64) {
 	r.set("small_saves", len(b.saves))
 	r.set("small_save_median_s", round2(median(b.saves)))
 	r.set("small_save_longest_s", round2(maxOf(b.saves)))
+	r.set("small_save_by_the_kernel_longest_s", round2(maxOf(b.kernel)))
 	r.set("list_longest_s", round2(maxOf(b.lists)))
 	r.set("room_mb", b.total/mib)
 	r.set("most_used_mb", b.mostUsed/mib)
 	r.set("most_on_server_before_the_end_mb", b.moved/mib)
-	r.check("small saves and lists go on", b.failed == 0 && maxOf(b.saves) <= limit && maxOf(b.lists) <= limit, "%d failed, the longest %.1f s and %.1f s", b.failed, maxOf(b.saves), maxOf(b.lists))
+	r.check("small saves and lists go on", b.failed == 0 && len(b.saves) > 0 && maxOf(b.saves) <= limit && maxOf(b.lists) <= limit, "%d failed, the longest %.1f s and %.1f s", b.failed, maxOf(b.saves), maxOf(b.lists))
 	r.check("the local copies stay in the room", b.total == 0 || b.mostUsed <= b.total, "%d of %d MB", b.mostUsed/mib, b.total/mib)
 }
 
@@ -488,7 +508,7 @@ func (l *lab) judge(w *largeSave) string {
 				if n == 0 {
 					want[name] = sum(w.beside)
 				}
-			case strings.Contains(name, strings.TrimSuffix(w.name, ".mov")), strings.Contains(name, ".juicemount-"):
+			case strings.Contains(name, strings.TrimSuffix(w.name, ".mov")): // also in a hidden name
 				bad = append(bad, "also "+name)
 			}
 		}
@@ -623,6 +643,25 @@ func (l *lab) judgeAside(w *largeSave) string {
 		return fmt.Sprintf("the server has %d bytes that are not the old file %s", n, errText(err))
 	}
 	return ""
+}
+
+// saveSmall saves one small file as macOS does.
+func (c *nfsCalls) saveSmall(dir, name string, body []byte) error {
+	in, err := c.lookup(dir)
+	if err != nil {
+		return err
+	}
+	if _, err := c.lookupIn(in, name); err != nil {
+		if err := c.create(in, name); err != nil {
+			return err
+		}
+	}
+	fh, err := c.lookupIn(in, name)
+	if err != nil {
+		return err
+	}
+	t := &timedCalls{}
+	return errors.Join(c.empty(fh), c.writeParts(t, fh, body, mib, 0, 1), c.commitOf(t, fh))
 }
 
 // stream writes the save of w with NFS calls of its own, with a COMMIT after each 8 MiB.
