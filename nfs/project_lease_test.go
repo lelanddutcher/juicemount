@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +31,9 @@ type fakeLeaseServer struct {
 	calls    []string
 	// unknown makes every JM.LEASE reply "unknown command" (plain Redis).
 	unknown bool
+	// open: the proxy does not enforce leases. It then answers a project of
+	// somebody else as notEnforcedReply in internal/respproxy/leasecmd.go.
+	open bool
 }
 
 type fakeLeaseProject struct {
@@ -177,6 +182,9 @@ func (f *fakeLeaseServer) reply(args []string) string {
 			pr.holder = f.me
 			pr.lastMine = pr.epoch
 		default:
+			if f.open {
+				return "-ERR unknown command 'JM.LEASE ACQUIRE' for a held project in passthrough mode: leases are not enforced, write without one (project 3 is held by " + pr.holder + ")\r\n"
+			}
 			status = "HELD"
 		}
 		if status == "RENEWED" {
@@ -300,6 +308,100 @@ func TestProjectLeaseUnknownCommandMeansUnsupported(t *testing.T) {
 	}
 	if s := c.Snapshot(); s.Supported {
 		t.Fatal("snapshot reports leases supported against plain Redis")
+	}
+}
+
+// A second person's saves waited on their Mac for hours in a server that does
+// not enforce leases. When such a server says so, a save that already waits
+// goes up at the next heartbeat, and the next one does not wait.
+func TestSavesDoNotWaitForALeaseThatIsNotEnforced(t *testing.T) {
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	f := newFakeLeaseServer(t)
+	f.setHolder("Film/ProjA", "mac-b@Edit-Bay-2")
+	c := newTestLeaseClient(t, f, spool, nil)
+	d.SetProjectLeases(c)
+	saved := func(name string) bool {
+		_, err := os.Stat(filepath.Join(d.fuseRoot, name))
+		return err == nil
+	}
+	first := writeSpoolEntry(t, spool, "Film/ProjA/first.txt", []byte("saved before the server was updated"))
+	drainOnce(t, d)
+	if w, _ := spool.Meta().WaitProject(first.ID()); w != "Film/ProjA" || saved("Film/ProjA/first.txt") {
+		t.Fatalf("the save does not wait for the project (waits for %q)", w)
+	}
+	f.mu.Lock()
+	f.open = true
+	f.mu.Unlock()
+	c.Tick(context.Background())
+	if w, _ := spool.Meta().WaitProject(first.ID()); w != "" {
+		t.Fatalf("the save still waits for %q", w)
+	}
+	for _, p := range c.Snapshot().Projects {
+		if p.State == "other" || p.State == "waiting" {
+			t.Fatalf("the menu still says that the project is locked: %+v", p)
+		}
+	}
+	writeSpoolEntry(t, spool, "Film/ProjA/second.txt", []byte("saved after it"))
+	if n := d.DrainOnceForTest(context.Background()); n != 2 {
+		t.Errorf("%d saves went up in one pass, want 2", n)
+	}
+	for _, name := range []string{"Film/ProjA/first.txt", "Film/ProjA/second.txt"} {
+		if !saved(name) {
+			t.Errorf("%s did not reach the volume", name)
+		}
+	}
+}
+
+// The answer is about one project. The Mac keeps its own projects, its
+// heartbeat and its menu, and does not ask for each upload again.
+func TestLeaseNotEnforcedIsAboutOneProject(t *testing.T) {
+	f := newFakeLeaseServer(t)
+	f.setHolder("Film/ProjA", "mac-b@Edit-Bay-2")
+	f.open = true
+	now := time.Unix(1_800_000_000, 0)
+	spool, _ := newTestDrainer(t, DrainerConfig{})
+	c := newTestLeaseClient(t, f, spool, func() time.Time { return now })
+	if dec, err := c.EnsureForDrain("Film/ProjB"); err != nil || !dec.held {
+		t.Fatal(dec, err)
+	}
+	asked := func() (n int) {
+		for _, call := range f.callLog() {
+			if strings.HasPrefix(call, "ACQUIRE path:Film/ProjA") {
+				n++
+			}
+		}
+		return n
+	}
+	for range 5 {
+		if _, err := c.EnsureForDrain("Film/ProjA"); err != errLeaseNotEnforced {
+			t.Fatalf("err=%v want errLeaseNotEnforced", err)
+		}
+	}
+	if n := asked(); n != 1 {
+		t.Fatalf("five uploads asked %d times, want once", n)
+	}
+	before := len(f.callLog())
+	c.Tick(context.Background())
+	if log := f.callLog(); len(log) == before || !strings.HasPrefix(log[before], "HEARTBEAT") {
+		t.Fatalf("no heartbeat after the answer: %q", log[before:])
+	}
+	s := c.Snapshot()
+	if !s.Supported || len(s.Projects) != 1 || s.Projects[0].Project != "Film/ProjB" || s.Projects[0].State != "held" {
+		t.Fatalf("the menu: %+v", s)
+	}
+	now = now.Add(projectLeaseFresh)
+	_, _ = c.EnsureForDrain("Film/ProjA")
+	if n := asked(); n != 2 {
+		t.Fatalf("asked %d times after %v, want twice", n, projectLeaseFresh)
+	}
+	// The mode goes to enforce: the server refuses an upload, and the next one
+	// asks at once.
+	f.mu.Lock()
+	f.open = false
+	f.mu.Unlock()
+	c.NoteRefused("Film/ProjA", "")
+	if dec, err := c.EnsureForDrain("Film/ProjA"); err != nil || dec.heldBy != "mac-b@Edit-Bay-2" {
+		t.Fatalf("after a refusal: %+v %v", dec, err)
 	}
 }
 
