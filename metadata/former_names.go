@@ -56,7 +56,11 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 	if fn := rc.testReadAttrs; fn != nil {
 		vals, ferr := fn([]string{key})
 		if err = ferr; err == nil {
-			raw = []byte(vals[0].(string))
+			str, ok := vals[0].(string)
+			if !ok {
+				return false, 0, nil // no such key
+			}
+			raw = []byte(str)
 		}
 	} else {
 		raw, err = rc.redisDB().Get(ctx, key).Bytes()
