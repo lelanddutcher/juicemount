@@ -264,3 +264,47 @@ func TestTeammateTakesANameThatASaveWaitsFor(t *testing.T) {
 		}
 	}
 }
+
+// A program moves the old version away without a link, and a teammate had written into
+// that file meanwhile. The link comes back, and the server follows before the program
+// goes on. Then the program deletes "the old version", which nobody here has seen.
+func TestChangedFileMovedOfflineAndDeletedOnline(t *testing.T) {
+	const away = "x.sb-1a2b"
+	for _, saved := range []bool{false, true} {
+		for _, theirs := range [][]byte{teamTheirs, nil} {
+			t.Run(map[bool]string{true: "a save waits over it, ", false: ""}[saved]+map[bool]string{true: "a teammate wrote", false: "nobody wrote"}[theirs != nil], func(t *testing.T) {
+				askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
+					a.onServer("/x", teamOld)
+					a.known("x")
+					a.offline()
+					if saved {
+						a.saveByRename("x", teamAgain)
+					}
+					a.steps(stepSave("x.tmp", teamMine), stepMove("x", away))
+					want := [][]byte{teamMine}
+					if theirs != nil {
+						a.link(true) // the teammate's
+						a.writesInto("x", theirs)
+						a.link(false)
+						want = append(want, theirs)
+					}
+					a.online()
+					untilTrue(t, "the server has followed", func() bool { a.send(); return a.waiting() == 0 })
+					a.steps(stepMove("x.tmp", "x"), stepRemove(away))
+					untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+					names, read := a.server()
+					for _, body := range want {
+						if !slices.ContainsFunc(names, func(n string) bool {
+							return (n == "x" || strings.HasPrefix(n, "x (conflict ")) && bytes.Equal(read(n), body)
+						}) {
+							t.Errorf("the version of %d bytes is not on the server under a name of x: %q", len(body), names)
+						}
+					}
+					if theirs == nil && len(names) != 1 {
+						t.Errorf("the server has %q, want x only", names)
+					}
+				})
+			})
+		}
+	}
+}
