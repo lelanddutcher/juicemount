@@ -48,9 +48,12 @@ os.mkdir(mount)
 late, stacks_taken, stacked = [], 0, set()
 
 
-def ask(what, command, limit, known=False):
+def ask(what, command, limit, known=False, again=False):
     """Runs command, waits for it at most PATIENCE seconds. It is left behind when it
-    does not end: a process that waits in the kernel cannot be killed."""
+    does not end: a process that waits in the kernel cannot be killed. again: when it
+    is late it is asked once more, and only the second time counts. hdiutil needs 11 s
+    now and then on a runner, also before the volume is mounted (36 of 246 times); what
+    waits for the volume is late again."""
     global stacks_taken
     begin = time.time()
     child = subprocess.Popen(["/bin/bash", "-c", command], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -64,7 +67,9 @@ def ask(what, command, limit, known=False):
     ended = child.poll() is not None
     words = child.stderr.read().decode(errors="replace").strip()[:120] if ended else "no answer"
     print(f"{NAME:11} {what:34} {took:7.2f} s  {'' if ended and child.returncode == 0 else words}", flush=True)
-    if took > limit and not (known and HOW != "none"):
+    if took > limit and again:
+        ask(what, command, limit, known)
+    elif took > limit and not (known and HOW != "none"):
         late.append(what)
 
 
@@ -127,11 +132,11 @@ try:
     ask("mount list", "mount", LIMIT)
     ask("diskutil info of the volume", f"diskutil info {mount}", COMMAND_LIMIT)
     ask("diskutil list", "diskutil list", COMMAND_LIMIT)
-    ask("attach and detach a disk image", DISK, COMMAND_LIMIT)
+    ask("attach and detach a disk image", DISK, COMMAND_LIMIT, again=True)
     ask("lsof of one process", "lsof -p $$", COMMAND_LIMIT)
     ask("sync", "sync", COMMAND_LIMIT)
     ask("diskutil list after sync", "diskutil list", COMMAND_LIMIT)
-    ask("disk image after sync", DISK, COMMAND_LIMIT)
+    ask("disk image after sync", DISK, COMMAND_LIMIT, again=True)
     # The file that waits itself, and who asks for all files of the Mac.
     ask("stat of the file that waits", f"stat -f %z {mount}/held.bin", LIMIT, known=True)
     ask("read the file that waits", f"head -c 4096 {mount}/held.bin", LIMIT, known=True)
@@ -139,7 +144,7 @@ try:
     ask("lsof of the whole Mac", "lsof -n >/dev/null", 20, known=True)
     ask("fuser of the volume", f"fuser -c {mount}", COMMAND_LIMIT, known=True)
     ask("diskutil list at the end", "diskutil list", COMMAND_LIMIT)
-    ask("disk image at the end", DISK, COMMAND_LIMIT)
+    ask("disk image at the end", DISK, COMMAND_LIMIT, again=True)
 finally:
     server.kill()
     subprocess.run(["sudo", "-n", "/sbin/umount", "-f", mount], timeout=60)
