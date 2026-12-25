@@ -252,7 +252,9 @@ public final class DiagnosticsExporter {
     private func collectPlugins(into stage: URL, errors: inout [String]) {
         let result = runProcess(launchPath: "/usr/bin/pluginkit", args: ["-m"], timeout: 10)
         if result.exitCode != 0 { errors.append("pluginkit.txt: exit=\(result.exitCode)") }
-        try? writeRedacted(Self.ownPlugins(result.stdout),
+        // No list is not a list of none.
+        let list = result.exitCode != 0 && result.stdout.isEmpty ? "(pluginkit did not answer)\n" : Self.ownPlugins(result.stdout)
+        try? writeRedacted(list,
                            to: stage.appendingPathComponent("pluginkit.txt"), maxBytes: 1 * 1024 * 1024)
     }
 
@@ -282,7 +284,8 @@ public final class DiagnosticsExporter {
             errors.append("mount: exit=\(mounts.exitCode) \(mounts.stderr)")
         }
         let report = Self.mountReport(mounts.stdout)
-        try? writeRedacted(report.text, to: stage.appendingPathComponent("mount.txt"), maxBytes: 1 * 1024 * 1024)
+        let listed = mounts.exitCode != 0 && mounts.stdout.isEmpty ? "(mount did not answer)\n" : report.text
+        try? writeRedacted(listed, to: stage.appendingPathComponent("mount.txt"), maxBytes: 1 * 1024 * 1024)
         let df = runProcess(launchPath: "/bin/df", args: ["-h", "-n"], timeout: 5)
         if df.exitCode != 0 && df.stdout.isEmpty {
             errors.append("df.txt: exit=\(df.exitCode) \(df.stderr)")

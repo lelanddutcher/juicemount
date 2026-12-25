@@ -180,13 +180,13 @@ struct DiagnosticsExporterCanary {
             }
         }
 
-        // An entry longer than what is read before the cut: its label is never
-        // seen, so what is left of it must go.
+        // An entry that starts before what is read: its label is never seen, so
+        // what is left of it must go. What is left is smaller than the limit.
         from = canaries.count
         let late = secret()
-        let long = jfs("api_key:\n" + String(repeating: "  .\n", count: 400_000) + "  \(late)")
-        out = try excerpt(exporter, root, long + jfs("third"), limit: limit)
-        check("an entry that started before what is read", out, from: from, keeps: ["<INFO>: third"])
+        let long = jfs("api_key:\n" + String(repeating: "  .\n", count: 650_000) + "  \(late)")
+        out = try excerpt(exporter, root, long + filler(2 << 20, "after"), limit: 3 << 20)
+        check("an entry that started before what is read", out, from: from, keeps: ["after line 0 "])
 
         // 9 MB, a secret in the middle, within the newest 5 MB.
         from = canaries.count
@@ -344,6 +344,8 @@ struct DiagnosticsExporterCanary {
         }
         let hung = try await export(exporter, root, "every tool hangs, a service that does not answer", from: from)
         expect(hung["juicemount.log"]?.contains("late line 0 ") == true, "the log is in the zip when everything hangs")
+        expect(hung["mount.txt"] == "(mount did not answer)\n", "mount.txt says that mount did not answer")
+        expect(hung["pluginkit.txt"] == "(pluginkit did not answer)\n", "pluginkit.txt says that pluginkit did not answer")
     }
 
     static func export(_ exporter: DiagnosticsExporter, _ root: URL, _ name: String,
