@@ -79,6 +79,17 @@ func (p *projectAsk) identity(t *testing.T, i int) metadata.CachedFileIdentity {
 	return id
 }
 
+// newFolderDate is what this Mac sees after a save beside the files.
+func (p *projectAsk) newFolderDate(t *testing.T) {
+	t.Helper()
+	e := p.x.store.LookupByPath("project/peaks")
+	fresh := metadata.MakeEntry(e.Path, true, e.Size, e.Mtime.Add(time.Second), e.Inode)
+	fresh.MtimeNsecKnown = true
+	if err := p.x.store.Insert(fresh); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // all asks about the files 0 to n-1 in one round trip.
 func (p *projectAsk) all(t *testing.T, n int) []error {
 	t.Helper()
@@ -119,12 +130,20 @@ func TestEachPathOfATripIsJudgedAlone(t *testing.T) {
 		}},
 	}
 	p := newProjectAsk(t, n)
+	for i, err := range p.all(t, n) {
+		if err != nil {
+			t.Fatalf("file %d: %v", i, err)
+		}
+	}
 	for i := range n {
 		changes[i%len(changes)].apply(p, i, p.identity(t, i))
 	}
+	p.newFolderDate(t) // now each path must be proven again; until then the old promise holds
 	trips := countProofs(p.b)
 	for i, err := range p.all(t, n) {
 		c := changes[i%len(changes)]
+		// A refused file loses the promise from before: a read offline would give its
+		// old bytes.
 		proven := p.x.paths.CachePathHolds(p.selected, p.identity(t, i))
 		if !errors.Is(err, c.want) || proven != (c.want == nil) {
 			t.Errorf("%s: %s: %v, proven %v", projectFile(i), c.name, err, proven)
@@ -303,13 +322,7 @@ func TestReadsAmongChanges(t *testing.T) {
 		}()
 	}
 	for time.Now().Before(end) {
-		e := *p.x.store.LookupByPath("project/peaks")
-		e.Mtime = e.Mtime.Add(time.Second)
-		fresh := metadata.MakeEntry(e.Path, true, e.Size, e.Mtime, e.Inode)
-		fresh.MtimeNsecKnown = true
-		if err := p.x.store.Insert(fresh); err != nil {
-			t.Fatal(err)
-		}
+		p.newFolderDate(t)
 		time.Sleep(20 * time.Millisecond)
 	}
 	wg.Wait()

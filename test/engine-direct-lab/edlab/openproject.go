@@ -43,8 +43,10 @@ func caseOpenProject(l *lab, r *result) {
 		want[i] = content(uint64(50_000+i), sizes[i%len(sizes)])
 		must(os.WriteFile(filepath.Join(mate, name(i)), want[i], 0o644), "a small file")
 	})
-	must(os.MkdirAll(filepath.Join(mate, l.dir, "clips"), 0o755), "folder")
-	clip := func(i int) string { return fmt.Sprintf("%s/clips/clip-%d.mov", l.dir, i) }
+	// The clips are in a folder of their own: a save of the project says nothing
+	// about their paths.
+	must(os.MkdirAll(filepath.Join(mate, l.dir+"-clips"), 0o755), "folder")
+	clip := func(i int) string { return fmt.Sprintf("%s-clips/clip-%d.mov", l.dir, i) }
 	for i := range clips {
 		must(os.WriteFile(filepath.Join(mate, clip(i)), content(uint64(60_000+i), clipSize), 0o644), "a clip")
 	}
@@ -100,6 +102,7 @@ func caseOpenProject(l *lab, r *result) {
 
 	l.stop()
 	unmountVol()
+	l.linkLater()
 	l.start(serverOpts{})
 	time.Sleep(3 * time.Second)
 	open("after_start", n, n)
@@ -183,6 +186,61 @@ func caseOpenProject(l *lab, r *result) {
 	r.set("clip_longest_read_beside_s", round3(time.Duration(longest.Load())))
 	logf("RESULT clips: %d READs, longest %.3f s before and %.3f s beside the 200 files", reads.Load(), time.Duration(quiet.Load()).Seconds(), time.Duration(longest.Load()).Seconds())
 	r.check("no clip waits", time.Duration(longest.Load()) <= 200*time.Millisecond, "%.3f s", time.Duration(longest.Load()).Seconds())
+}
+
+// caseOpenCold: a program opens -files (300) small files at the same moment that
+// this machine has never read. They come from the server, so they take their
+// time, but none may end in an error.
+func caseOpenCold(l *lab, r *result) {
+	n := l.files
+	if n == 0 {
+		n = 300
+	}
+	name := func(i int) string { return fmt.Sprintf("%s/cold-%04d.pek", l.dir, i) }
+	const size = 40_000
+	each(n, 64, func(i int) {
+		must(os.WriteFile(filepath.Join(mate, name(i)), content(uint64(70_000+i), size), 0o644), "a small file")
+	})
+	l.linkLater()
+	l.start(serverOpts{})
+	l.visible(name(n-1), size)
+	before, began := refused(), time.Now()
+	var wrong atomic.Int64
+	var first atomic.Pointer[string]
+	each(n, n, func(i int) {
+		got, err := readDirect(filepath.Join(vol, name(i)), size)
+		if err != nil || !bytes.Equal(got, content(uint64(70_000+i), size)) {
+			wrong.Add(1)
+			why := fmt.Sprintf("%s: %d bytes, %v", name(i), len(got), err)
+			first.CompareAndSwap(nil, &why)
+		}
+	})
+	r.set("all_s", round3(time.Since(began)))
+	r.set("try_later", refused()-before)
+	r.set("wrong", wrong.Load())
+	why := ""
+	if w := first.Load(); w != nil {
+		why = *w
+	}
+	logf("RESULT %d cold files at once: all after %.3f s, %d told try later, %d failed (%s)", n, time.Since(began).Seconds(), refused()-before, wrong.Load(), why)
+	r.check("no file fails", wrong.Load() == 0, "%d of %d: %s", wrong.Load(), n, why)
+}
+
+// linkLater waits, with -link-later, until somebody has changed the link: the
+// files of the case were made on a near one.
+func (l *lab) linkLater() {
+	const changed = "/var/ed-link-changed"
+	if !l.later {
+		return
+	}
+	_ = os.Remove(changed)
+	logf("READY: change the link, then make %s", changed)
+	for end := time.Now().Add(5 * time.Minute); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		if _, err := os.Stat(changed); err == nil {
+			return
+		}
+	}
+	fail("nobody changed the link")
 }
 
 func round3(d time.Duration) float64 { return round(d.Seconds()) }

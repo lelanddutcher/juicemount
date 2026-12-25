@@ -77,6 +77,7 @@ type options struct {
 	mb, pauses   int      // longcopy: the size in MB, and how often the writer stops
 	part         int      // longcopy: the KB of one WRITE
 	pause        time.Duration
+	later        bool // openproject, opencold: wait for another link before the server starts
 	over         bool // longcopy: over a file that the server has
 }
 
@@ -118,6 +119,7 @@ var cases = map[string]caseFunc{
 	"newdatabase": caseNewDatabase,
 	"oldnumber":   caseOldNumber,
 	"openproject": caseOpenProject,
+	"opencold":    caseOpenCold,
 
 	"cutduringsave": caseCutDuringSave,
 	"writeaftercut": caseWriteAfterCut,
@@ -207,6 +209,7 @@ func runCase(args []string) int {
 	fs.IntVar(&o.part, "part", 1024, "longcopy: the KB of one WRITE")
 	fs.IntVar(&o.pauses, "pauses", 2, "longcopy: how often the writer sends a COMMIT and stops")
 	fs.DurationVar(&o.pause, "pause", 6500*time.Millisecond, "longcopy: for how long")
+	fs.BoolVar(&o.later, "link-later", false, "openproject, opencold: make the files, then wait until the link was changed and /var/ed-link-changed is there")
 	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
 		o.env = append(o.env, v)
