@@ -62,9 +62,10 @@ var watchBatchOff = os.Getenv("JM_REDIS_WATCH_BATCH") == "0"
 
 // watchTxn runs txf in a WATCH transaction on keys, like rdb.Watch.
 func (m *redisMeta) watchTxn(ctx context.Context, txf func(*redis.Tx) error, keys []string) error {
-	client, ok := m.rdb.(*redis.Client)
+	rdb := m.jmClient(ctx) // patch 0051
+	client, ok := rdb.(*redis.Client)
 	if !ok || watchBatchOff {
-		return m.rdb.Watch(ctx, txf, keys...)
+		return rdb.Watch(ctx, txf, keys...)
 	}
 	return client.Watch(ctx, func(tx *redis.Tx) error {
 		w := &watchBatch{tx: tx}

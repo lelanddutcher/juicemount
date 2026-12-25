@@ -44,6 +44,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/jmengine"
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/juicedata/juicefs/pkg/jmlink"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/version"
@@ -204,6 +205,7 @@ func jmEngine(c *cli.Context) error {
 	if !direct {
 		metaConf.NoBGJob = true
 	}
+	jmlink.Prepare(os.Getenv(jmlink.Env)) // patch 0051
 	metaCli := meta.NewClient(addr, metaConf)
 	format, err := metaCli.Load(true)
 	if err != nil {
@@ -240,6 +242,7 @@ func jmEngine(c *cli.Context) error {
 		_ = ul.Close()
 		return fmt.Errorf("new session: %s", err)
 	}
+	defer jmlink.Start()() // patch 0051
 	metaCli.OnReload(func(f *meta.Format) {
 		updateFormat(c)(f)
 		store.UpdateLimit(f.UploadLimit, f.DownloadLimit)

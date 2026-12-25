@@ -37,8 +37,24 @@ type offlineApp struct {
 	// late, when set, is what the engine without a mount says to a rename at the
 	// deadline of the call.
 	late error
+	// didIt: a change that is sent to the dead server takes effect, and the answer is
+	// lost.
+	didIt atomic.Bool
+	// looksWork: the link dies between the look and the change (the engine without a
+	// mount).
+	looksWork atomic.Bool
+	// busy: so many calls find no free place in the helper, and are not sent.
+	busy atomic.Int32
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
+	// onRemove, when set, runs before each delete that reaches the server.
+	onRemove atomic.Pointer[func(name string)]
+}
+
+func (a *offlineApp) removes(name string) {
+	if f := a.onRemove.Load(); f != nil && !a.cut.Load() {
+		(*f)(name)
+	}
 }
 
 // cutClient is the helper of the engine without a mount, behind the same link.
@@ -54,6 +70,9 @@ func (c *cutClient) dead(change bool) bool {
 	if change {
 		return c.a.dead()
 	}
+	if c.a.looksWork.Load() {
+		return false
+	}
 	time.Sleep(c.a.hang)
 	return true
 }
@@ -64,6 +83,9 @@ func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, 
 }
 
 func (c *cutClient) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
+	if c.a.busy.Add(-1) >= 0 {
+		return wire.Attr{}, syscall.EBUSY
+	}
 	if c.dead(false) {
 		return wire.Attr{}, syscall.EIO
 	}
@@ -85,17 +107,32 @@ func (c *cutClient) GetAttr(ino uint64, d time.Duration) (wire.Attr, error) {
 }
 
 func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) error {
+	if c.a.busy.Add(-1) >= 0 {
+		return syscall.EBUSY
+	}
+	if c.a.cut.Load() && c.a.didIt.Load() {
+		c.a.behindTheLink(func() error { return c.pubDoorClient.Unlink(ctx, parent, name) })
+	}
 	if c.dead(true) {
 		return syscall.EIO
 	}
+	c.a.removes(name)
 	return c.pubDoorClient.Unlink(ctx, parent, name)
 }
 
 func (c *cutClient) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
+	if c.a.busy.Add(-1) >= 0 {
+		return syscall.EBUSY
+	}
 	if c.a.cut.Load() && c.a.late != nil {
 		c.a.calls.Add(1)
 		<-ctx.Done()
 		return c.a.late
+	}
+	if c.a.cut.Load() && c.a.didIt.Load() {
+		c.a.behindTheLink(func() error {
+			return c.pubDoorClient.Rename(ctx, parent, name, newParent, newName, flags)
+		})
 	}
 	if c.dead(true) {
 		return syscall.EIO
@@ -156,14 +193,39 @@ func init() {
 				return (*f)(from, to)
 			}
 		}
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(func() error { return ren(from, to) })
+		}
 		if hangs(true) {
 			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
 		}
 		return ren(from, to)
 	}
+	mkd, sym := mountMkdirAll, mountSymlink
+	made := func(change func() error) error { // a folder or a link
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(change)
+		}
+		if hangs(true) {
+			return syscall.EIO
+		}
+		return change()
+	}
+	mountMkdirAll = func(name string, perm os.FileMode) error {
+		return made(func() error { return mkd(name, perm) })
+	}
+	mountSymlink = func(target, name string) error {
+		return made(func() error { return sym(target, name) })
+	}
 	mountRemove = func(name string) error {
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(func() error { return rem(name) })
+		}
 		if hangs(true) {
 			return &os.PathError{Op: "remove", Path: name, Err: syscall.EIO}
+		}
+		if a := offlineAppNow.Load(); a != nil {
+			a.removes(filepath.Base(name))
 		}
 		return rem(name)
 	}
@@ -200,6 +262,19 @@ func (a *offlineApp) dead() bool {
 	a.calls.Add(1)
 	time.Sleep(a.hang)
 	return true
+}
+
+// behindTheLink is what the server does while nobody hears of it.
+func (a *offlineApp) behindTheLink(change func() error) {
+	if err := os.Chmod(a.nas, 0o755); err != nil {
+		a.t.Error(err)
+	}
+	if err := change(); err != nil && !os.IsNotExist(err) {
+		a.t.Error(err)
+	}
+	if err := os.Chmod(a.nas, 0); err != nil {
+		a.t.Error(err)
+	}
 }
 
 // link cuts the link, or brings it back. The app knows it only through offline.

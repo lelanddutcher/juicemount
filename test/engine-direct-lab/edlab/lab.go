@@ -67,6 +67,7 @@ type lab struct {
 	early   int           // reads that failed at the last start before one was good
 	uploads time.Duration // how long uploads may take after the case (0 = drainLimit decides)
 	planted string        // the file a planted fault changed or removed on the server
+	outside *outside      // cuts the link, when set (cutduringsave.go)
 }
 
 func newLab(o options, name string) *lab {
@@ -330,6 +331,15 @@ func (l *lab) link(up bool) {
 	op := "-I"
 	if up {
 		op = "-D"
+	}
+	if l.outside != nil {
+		n := os.Getenv("ED_NAS_SUBNET")
+		// Both directions in one step: on a busy computer a step can take seconds.
+		if err := l.outside.run(fmt.Sprintf(`printf '*filter\n%s INPUT -s %s -j DROP\n%s OUTPUT -d %s -j DROP\nCOMMIT\n' | iptables-restore -n`, op, n, op, n)); err != nil && !up {
+			fail("cut the link: %v", err)
+		}
+		l.cut = !up
+		return
 	}
 	for _, rule := range [][]string{{"INPUT", "-s"}, {"OUTPUT", "-d"}} {
 		cmd := exec.Command("iptables", op, rule[0], rule[1], os.Getenv("ED_NAS_SUBNET"), "-j", "DROP")

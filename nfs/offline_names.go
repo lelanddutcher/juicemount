@@ -73,16 +73,17 @@ func (s localSave) onlyHere(offline bool) bool {
 
 // doneAlone reports that a change of the volume failed because the link went away,
 // and that the volume has no part in it: the save is on this Mac only.
-func (s localSave) doneAlone(err error) bool {
-	return s.onlyHere(true) && !os.IsNotExist(err) && endedOffline(err)
+func (s localSave) doneAlone(gone bool, err error) bool {
+	return s.onlyHere(true) && !os.IsNotExist(err) && endedOffline(gone, err)
 }
 
-// endedOffline reports that a call to the volume failed and the link is gone. A call
+// endedOffline reports that a call to the volume failed and the link is gone
+// (askAgain). A call
 // that only ran out of time does not count: it can still take effect later, on
 // whatever has the name then. Its names stay held.
-func endedOffline(err error) bool {
+func endedOffline(gone bool, err error) bool {
 	ended := !errors.Is(err, errFUSETimeout) || errors.Is(err, errCallEnded)
-	return err != nil && ended && pin.IsOffline()
+	return err != nil && ended && gone
 }
 
 // canMoveOffline reports whether the save can take a new name without the volume.
@@ -180,8 +181,8 @@ func (h *JuiceMountHandler) keepOpenFile(name, hidden string) error {
 // failed and that there is no link now. The save that wants the name can go on: if
 // the volume did the rename after all, the name is free there, and macOS deletes the
 // hidden file when the program closes it.
-func hiddenRenameFailed(newpath string, err error) bool {
-	return hiddenName(newpath) && endedOffline(err)
+func hiddenRenameFailed(newpath string, gone bool, err error) bool {
+	return hiddenName(newpath) && endedOffline(gone, err)
 }
 
 // knownFile is the file that a save takes the name of, as this Mac knows it.

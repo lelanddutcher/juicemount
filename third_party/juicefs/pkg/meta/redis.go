@@ -94,6 +94,8 @@ type redisMeta struct {
 	prefix     string
 	shaLookup  string // The SHA returned by Redis for the loaded `scriptLookup`
 	shaResolve string // The SHA returned by Redis for the loaded `scriptResolve`
+
+	jmWaiting redis.UniversalClient // JuiceMount patch 0051 (jm_link.go)
 }
 
 var _ Meta = &redisMeta{}
@@ -217,6 +219,7 @@ func newRedisMeta(driver, addr string, conf *Config) (Meta, error) {
 	} else {
 		if !strings.Contains(hosts, ",") {
 			c := redis.NewClient(opt)
+			c.AddHook(jmLinkHook{cut: true}) // JuiceMount patch 0051, before the first connection
 			info, err := c.ClusterInfo(Background()).Result()
 			if err != nil && strings.Contains(err.Error(), "cluster mode") || err == nil && strings.Contains(info, "cluster_state:") {
 				logger.Infof("redis %s is in cluster mode", hosts)
@@ -268,11 +271,15 @@ func newRedisMeta(driver, addr string, conf *Config) (Meta, error) {
 		prefix:   prefix,
 	}
 	m.en = m
+	m.jmWatchLink(opt) // JuiceMount patch 0051
 	m.checkServerConfig()
 	return m, nil
 }
 
 func (m *redisMeta) Shutdown() error {
+	if m.jmWaiting != nil { // JuiceMount patch 0051
+		_ = m.jmWaiting.Close()
+	}
 	return m.rdb.Close()
 }
 

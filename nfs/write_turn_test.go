@@ -612,15 +612,21 @@ func (x *oldHandleCase) failedFolder(age time.Duration) (end func()) {
 		return errors.New("the server does not answer")
 	}
 	op.finish(errors.New("the answer of the server was lost"))
-	c.mu.Lock()
-	op.failedAt = time.Now().Add(-age)
-	c.mu.Unlock()
+	op.fails(age)
 	return func() {
 		back.Store(true)
 		for end := time.Now().Add(20 * time.Second); c.has(op) && time.Now().Before(end); {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+}
+
+// fails makes op one that failed that long ago, with no outage since.
+func (op *namespaceOperation) fails(ago time.Duration) {
+	op.owner.mu.Lock()
+	defer op.owner.mu.Unlock()
+	op.failedAt = time.Now().Add(-ago)
+	op.owner.linkBack = func() time.Time { return time.Time{} }
 }
 
 func (c *namespaceCoordinator) has(op *namespaceOperation) bool {
@@ -715,7 +721,7 @@ func TestTheGraceBeginsWithTheFirstFailure(t *testing.T) {
 	if held, _ := c.held("a", false); !held {
 		t.Error("a WRITE does not wait for the drainer")
 	}
-	op.failedAt = time.Now().Add(100*time.Millisecond - settleGrace)
+	op.fails(settleGrace - 100*time.Millisecond)
 	at := time.Now()
 	if err := c.awaitFree("a", gateWait{patience: 20 * time.Second}, at); err != nil || time.Since(at) > 5*time.Second {
 		t.Errorf("a WRITE that waits when the grace ends: %v after %v", err, time.Since(at))
@@ -727,6 +733,43 @@ func TestTheGraceBeginsWithTheFirstFailure(t *testing.T) {
 	op.finish(nil)
 	if held, _ := c.held("a", false); held {
 		t.Error("a WRITE waits again after the grace")
+	}
+}
+
+// A write failed because the link died, and the outage was longer than the grace. When
+// the link is back the drainer looks at the file within seconds: the next write and the
+// next open wait for that, and do not hear of an I/O error.
+func TestTheGraceBeginsAgainWhenTheLinkIsBack(t *testing.T) {
+	c := &namespaceCoordinator{}
+	op := c.begin([]string{"a"})
+	op.setSettles()
+	op.poison = true
+	op.finish(nil)
+	op.fails(5 * settleGrace)
+	for _, tc := range []struct {
+		what  string
+		back  time.Time
+		later bool
+	}{
+		{"no outage", time.Time{}, false},
+		{"an outage before it", time.Now().Add(-6 * settleGrace), false},
+		{"the link is back", time.Now(), true},
+		{"the link is back for longer than the grace", time.Now().Add(-settleGrace), false},
+	} {
+		c.linkBack = func() time.Time { return tc.back }
+		if held, _ := c.held("a", false); held != tc.later {
+			t.Errorf("%s: a WRITE waits: %v", tc.what, held)
+		}
+		want := error(syscall.EIO)
+		if tc.later {
+			want = errFUSETimeout
+		}
+		if err := c.refusal("a"); !errors.Is(err, want) {
+			t.Errorf("%s: a change hears %v, want %v", tc.what, err, want)
+		}
+		if err := c.servingError("a"); !errors.Is(err, want) {
+			t.Errorf("%s: an open hears %v, want %v", tc.what, err, want)
+		}
 	}
 }
 

@@ -58,14 +58,16 @@ def saves(vol, back, files, n):
 
 
 def inplace(vol, back, name, n):
+    out = []
     for k in range(n):
         body = b"%d" % k * 9000
+        out.append(hashlib.sha256(body).hexdigest())
         with open(vol + "/" + name, "wb") as f:
             f.write(body)
         end = time.time() + 60
-        while sha(back + "/" + name) != hashlib.sha256(body).hexdigest() and time.time() < end:
+        while sha(back + "/" + name) != out[-1] and time.time() < end:
             time.sleep(0.1)
-    return n
+    return out
 
 
 def tell(p):

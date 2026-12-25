@@ -354,6 +354,9 @@ func (f *writeFile) settleFailedMutation(op *namespaceOperation) {
 	if !op.poison {
 		return
 	}
+	// JuiceFS keeps the error of a write for as long as the descriptor is open, and the
+	// pool would give the next write the same one.
+	f.handler.invalidateWriteFDs(f.name, false)
 	if _, err := f.settleMutations(); err != nil {
 		jmlog.Warn("a failed write is not settled yet; it is checked again when the server answers", "path", f.name, "error", err.Error())
 		op.setSettles()

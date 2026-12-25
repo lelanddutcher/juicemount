@@ -364,9 +364,7 @@ func TestNameInDoubtIsNeverNotFound(t *testing.T) {
 			t.Errorf("%s while the name is settled = %v, want try later", what, st)
 		}
 	}
-	jfs.handler.namespace.mu.Lock()
-	op.failedAt = op.failedAt.Add(-settleGrace)
-	jfs.handler.namespace.mu.Unlock()
+	op.fails(settleGrace)
 	for what, call := range calls {
 		if st := call(); st != nfslib.NFSStatusIO {
 			t.Errorf("%s after the grace = %v, want an I/O error", what, st)

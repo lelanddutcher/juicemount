@@ -5883,17 +5883,26 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if uploaded != nil && migrated > 0 {
 			uploaded.beforeMove(oldpath)
 		}
-		err := move(oldpath, newpath)
-		if migrated > 0 && uploaded == nil && save.doneAlone(err) {
+		var file uint64 // set when the server is asked what became of the rename
+		gone, err := askAgain(func() error { return move(oldpath, newpath) }, func() (became, error) {
+			if file = jfs.handler.numberOf(oldpath, oldEntry, save); uploaded != nil {
+				file = uploaded.ino
+			}
+			return jfs.handler.renameBecame(oldpath, newpath, file)
+		})
+		if migrated > 0 && uploaded == nil && save.doneAlone(gone, err) {
 			here, skipFUSERename, err = true, true, os.ErrNotExist // as when the volume says that it has no such file
 		}
-		if endedOffline(err) && !os.IsNotExist(err) && jfs.handler.afterFailedRename(oldpath, newpath, oldEntry, destEntry, save) {
+		if endedOffline(gone, err) && !os.IsNotExist(err) && jfs.handler.afterFailedRename(oldpath, newpath, oldEntry, destEntry, save) {
 			here, skipFUSERename, err = true, true, nil
 			alone = &serverChange{}
 		}
 		if err != nil && !(migrated > 0 && os.IsNotExist(err)) {
 			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0, &source)
-			if !landed && migrated == 0 && hiddenRenameFailed(newpath, err) {
+			if file != 0 && source != file {
+				source = 0 // a teammate's: settleRename leaves it
+			}
+			if !landed && migrated == 0 && hiddenRenameFailed(newpath, gone, err) {
 				op.mutated = false
 				return jfs.handler.keepOpenFile(oldpath, newpath)
 			}
@@ -6107,6 +6116,9 @@ func (jfs *juiceFS) RemoveDirectory(dirname string) error {
 
 func (jfs *juiceFS) removeAs(proc, filename string) error {
 	filename = strings.TrimPrefix(filename, "/")
+	if err := jfs.handler.afterMoves(filename); err != nil {
+		return err
+	}
 	return jfs.namespaceMutation([]string{filename}, func(op *namespaceOperation) error {
 		return jfs.removeOnce(proc, filename, op)
 	})
@@ -6190,10 +6202,15 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// retains ownership if the waiting RPC times out.
 	op.checkpoint("remove", filename)
 	var removeErr error
+	taken := false // a teammate has a new file at the name by now
 	if !skipBackendRemove {
-		if removeErr = jfs.handler.fsRemove(filename); save.doneAlone(removeErr) {
+		var gone bool
+		if gone, removeErr = askAgain(func() error { return jfs.handler.fsRemove(filename) }, func() (is became, _ error) {
+			is, taken = jfs.handler.deleteBecame(filename, e, jfs.handler.numberOf(filename, e, save))
+			return is, nil
+		}); save.doneAlone(gone, removeErr) {
 			skipBackendRemove, removeErr = true, nil
-		} else if !rmdir && endedOffline(removeErr) && !os.IsNotExist(removeErr) {
+		} else if !rmdir && endedOffline(gone, removeErr) && !os.IsNotExist(removeErr) {
 			// It can have happened. This Mac goes on, and the server follows.
 			if done, err := jfs.handler.deleteAlone(filename, e, save, true); err != nil {
 				removeErr = errors.Join(removeErr, err)
@@ -6252,8 +6269,9 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	jfs.handler.clearWriteSize(filename)
 	jfs.handler.inPlaceHoles.forget(filename)
 
-	// Publish delete event
-	if e != nil && !waits {
+	// Publish delete event. It goes by the name, and other Macs would drop a teammate's
+	// new file from their lists.
+	if e != nil && !waits && !taken {
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "delete", Path: filename, Inode: e.Inode,
 		})
@@ -6295,7 +6313,7 @@ func (jfs *juiceFS) removeKind(filename string, rmdir bool) error {
 
 func (jfs *juiceFS) MkdirAll(dirname string, perm os.FileMode) error {
 	dirname = strings.TrimPrefix(dirname, "/")
-	return jfs.namespaceMutation([]string{dirname}, func(op *namespaceOperation) error {
+	return jfs.makes(dirname, "", func(op *namespaceOperation) error {
 		return jfs.mkdirAll(dirname, perm, op)
 	})
 }
@@ -6328,7 +6346,9 @@ func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOper
 			}
 		}
 		// The namespace runner bounds the RPC, retaining the worker on timeout.
-		err := jfs.handler.fsMkdirAll(dirname, perm)
+		// A second try does no harm: a folder that is there is what was asked for.
+		_, err := askAgain(func() error { return jfs.handler.fsMkdirAll(dirname, perm) },
+			func() (became, error) { return asBefore, nil })
 		if err != nil {
 			return err
 		}
@@ -6404,7 +6424,7 @@ func (jfs *juiceFS) TempFile(dir, prefix string) (billy.File, error) {
 // follow-up LOOKUP/GETATTR/READLINK and handle resolution see it immediately.
 func (jfs *juiceFS) Symlink(target, link string) error {
 	link = strings.TrimPrefix(link, "/")
-	return jfs.namespaceMutation([]string{link}, func(op *namespaceOperation) error {
+	return jfs.makes(link, target, func(op *namespaceOperation) error {
 		return jfs.symlink(target, link, op)
 	})
 }
@@ -6440,16 +6460,23 @@ func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 	}
 	if !offline {
 		// The namespace runner bounds the RPC, retaining the worker on timeout.
-		err := jfs.handler.fsSymlink(target, link)
+		_, err := askAgain(func() error { return jfs.handler.fsSymlink(target, link) },
+			func() (became, error) { return jfs.handler.linkBecame(target, link) })
 		if err != nil {
 			// os.Symlink wraps the syscall errno in *os.LinkError; the onSymlink
 			// wire layer already pre-checks existence and maps to NFSStatusExist,
 			// but map here too so a direct/raced EEXIST is reported faithfully
 			// (onSymlink turns a generic error into NFSStatusAccess otherwise).
-			if os.IsExist(err) {
+			if !os.IsExist(err) {
+				return err
+			}
+			// An earlier try can have made it. The check before this call follows the
+			// link, and does not see one to a name that is not there.
+			if ours, err := jfs.madeByATry(link, target); err != nil {
+				return err
+			} else if !ours {
 				return os.ErrExist
 			}
-			return err
 		}
 		op.mutated = true
 	} else if spool := jfs.handler.spool.Load(); spool != nil {

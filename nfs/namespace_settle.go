@@ -32,7 +32,25 @@ import (
 // settleGrace is how long a caller that needs such a name is told to try
 // later. After it the answer is an I/O error, so no call waits without end;
 // the loop goes on and the name comes back when the volume answers.
+//
+// Without a link nobody can settle a name. When the link is back the grace begins again:
+// a write that came during a long outage must not hear of an I/O error in the seconds
+// that the look needs.
 const settleGrace = 20 * time.Second
+
+func (op *namespaceOperation) graceLeftLocked() time.Duration {
+	if back := op.owner.linkBackLocked(); back.After(op.failedAt) {
+		return settleGrace - time.Since(back)
+	}
+	return settleGrace - time.Since(op.failedAt)
+}
+
+func (c *namespaceCoordinator) linkBackLocked() time.Time {
+	if c.linkBack != nil {
+		return c.linkBack()
+	}
+	return pin.OfflineEnded()
+}
 
 const (
 	// settleFirstWait is how long the failed operation itself waits for the
@@ -48,9 +66,11 @@ const (
 var errHeldByJournal = errors.New("an unfinished change is recorded for this name")
 
 // tryLaterLocked reports whether a caller of a failed operation's name should
-// come back: the names are being settled, and not for too long yet.
+// come back: the names are being settled, and not for too long yet. The settle loop does
+// it, or the drainer (settles) as soon as the link is back.
 func (op *namespaceOperation) tryLaterLocked() bool {
-	return op.settling && time.Since(op.failedAt) < settleGrace
+	drainer := op.settles && !pin.IsOffline() && op.owner.linkBackLocked().After(op.failedAt)
+	return (op.settling || drainer) && op.graceLeftLocked() > 0
 }
 
 // refusal is the answer to a caller whose begin was refused: try later while
@@ -60,12 +80,18 @@ func (c *namespaceCoordinator) refusal(names ...string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for op, held := range c.active {
-		if !op.failed || op.tryLaterLocked() {
+		// Without a link a write inside a file of the server is refused, also behind one
+		// whose outcome nobody knows until the link is back.
+		alone := op.failed && op.settles && pin.IsOffline()
+		if !alone && (!op.failed || op.tryLaterLocked()) {
 			continue
 		}
 		for _, name := range names {
 			for _, other := range held {
 				if namespaceConflict(cleanNamespaceName(name), false, other, op.shallow) {
+					if alone {
+						return pin.ErrOfflineNotAvailable
+					}
 					return syscall.EIO
 				}
 			}
