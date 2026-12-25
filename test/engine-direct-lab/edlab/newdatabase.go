@@ -106,6 +106,9 @@ func caseNewDatabase(l *lab, r *result) {
 		each = 10
 	}
 	if l.again {
+		if l.arm != "direct" {
+			fail("-again needs -arm direct: a start after a kill needs macOS for the mount")
+		}
 		l.starter = newStarter()
 	}
 	l.start(serverOpts{})
