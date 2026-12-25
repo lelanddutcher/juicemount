@@ -84,6 +84,10 @@ var inflightDumpDir = func() string {
 // spool and the JuiceFS cache share the SSD). Keeps the newest maxStallDumps.
 const maxStallDumps = 40
 
+// retryStorm says that clients are told to try later, many times. The export for support
+// leaves out each log entry with a word of CredentialMarkers.swift, so this has none.
+const retryStorm = "JUKEBOX-RATE (per ~15s):%s — a high rate means a retry storm ('error 100060')"
+
 func pruneStallDumps(dir string) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -215,7 +219,7 @@ func inflightWatchdog() {
 					total += g.d
 				}
 				if isJukeboxStormWindow(total) {
-					Log.Errorf("JUKEBOX-RATE (per ~15s):%s — a high retry rate is the 'error 100060' retry-storm signature", parts)
+					Log.Errorf(retryStorm, parts)
 				} else {
 					Log.Warnf("JUKEBOX-RETRY (per ~15s):%s — isolated idempotent retry recovered", parts)
 				}

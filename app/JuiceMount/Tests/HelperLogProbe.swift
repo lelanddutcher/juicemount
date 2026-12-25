@@ -22,6 +22,8 @@ struct HelperLogProbe {
         check(!shown.contains("Timestamp"), "no column titles")
         check(report("Timestamp  Ty\n").contains("no line of the eject helper"), "an empty log says so")
         check(report("", 77, "log: must be admin").contains("Only an administrator") , "a refusal says so")
+        let late = report("\(head)forcing\n", -1)
+        check(late.contains("forcing") && late.contains("in time") && !late.contains("administrator"), "a log that took too long is no refusal: \(late)")
         let many = report((1...5000).map { "\(head)line \($0)" }.joined(separator: "\n"))
         check(many.contains("line 5000") && !many.contains("line 1000\n"), "a long log keeps its end")
         if failures > 0 { exit(1) }
