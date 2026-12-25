@@ -43,6 +43,8 @@ const (
 	inPlaceLooks = time.Second
 	// inPlacePause is between two tries at a helper that is busy or starts again.
 	inPlacePause = 25 * time.Millisecond
+	// dropWait is how long the close of a handle after a failure is waited for.
+	dropWait = 500 * time.Millisecond
 	// inPlaceAtOnce leaves half of the lanes for writing (enginehost) to the uploads: a
 	// change holds its lane until the server has the bytes. The WRITEs of one file take
 	// turns, so this many files.
@@ -249,12 +251,24 @@ func (f *inPlaceFile) open(ctx context.Context) error {
 	return err
 }
 
-// drop gives up a handle after a failure. Its close sends what the helper still has,
-// which can take as long as the change that failed, and the caller has its answer.
+// drop gives up a handle after a failure. JuiceFS keeps the error of a write until the
+// file is closed, so the close comes before the next look at the file and before the next
+// open. It also sends what the helper still has, which can take as long as the change
+// that failed, so the caller waits for it only dropWait.
 func (f *inPlaceFile) drop() {
-	if h := f.h; h != nil {
-		f.h = nil
-		go h.Close()
+	h := f.h
+	if h == nil {
+		return
+	}
+	f.h = nil
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		h.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(dropWait):
 	}
 }
 

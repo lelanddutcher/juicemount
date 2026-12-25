@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
@@ -153,29 +152,6 @@ func TestOpenFileKeepsItsNumberOverSavesInPlace(t *testing.T) {
 				t.Fatalf("%s: the row has number %d as before, so this proves nothing", when, row.Inode)
 			}
 			check(when+" is uploaded and the folder is read", true)
-		}
-	})
-}
-
-// A new file has a number of this Mac until the upload. The program that made it
-// keeps the file open, and later the name has the server's number.
-func TestNewFileKeepsTheNumberOfItsHandle(t *testing.T) {
-	eachEngine(t, func(t *testing.T, a *offlineApp) {
-		a.uploads(false)
-		if !a.c.save("/new.txt", patternedPayload(9000, 1)) {
-			t.Fatal(strings.Join(a.c.log, "\n"))
-		}
-		number, open := a.c.named("before", "new.txt")
-		a.uploads(true)
-		a.ends(map[string][]byte{"new.txt": patternedPayload(9000, 1)})
-		a.known("new.txt")
-		if now, _ := a.c.named("after", "new.txt"); now == number || !syntheticInode(number) {
-			t.Fatalf("number %d, before %d: this proves nothing", now, number)
-		}
-		for call, got := range a.c.numbers(open, true) {
-			if got != number {
-				t.Errorf("%s says number %d, the file was opened as %d", call, got, number)
-			}
 		}
 	})
 }

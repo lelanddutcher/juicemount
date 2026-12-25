@@ -71,7 +71,9 @@ func startComparing(t *testing.T) *comparingJuiceFS {
 	compare := func(rename func(string, string) error) func(string, string) error {
 		return func(from, to string) error {
 			var src, dst unix.Stat_t
-			if err := unix.Lstat(from, &src); err != nil {
+			if err := unix.Lstat(from, &src); errors.Is(err, unix.EACCES) {
+				return rename(from, to) // the link is cut (offline_save_test.go), which answers in its own way
+			} else if err != nil {
 				return err
 			}
 			want, known := c.want[src.Ino]

@@ -4800,7 +4800,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 				// #100: a ._ AppleDouble sidecar read must never JUKEBOX-hold an
 				// in-flight sparse hole (the Quarantine getxattr-during-fsetxattr
 				// self-read → ~73s hang). Detect it once here.
-				isAppleDouble: strings.HasPrefix(path.Base(filename), "._"),
+				isAppleDouble: neverHeld(filename),
 			}, nil
 		}
 	}
@@ -5959,7 +5959,14 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
 			jfs.handler.noteMovedAway(oldpath, newpath, shownFile{entry: oldEntry, save: save})
 		}
-		gone, err := askAgain(func() error { return move(oldpath, newpath) })
+		var file uint64 // set when the server is asked what became of the rename
+		gone, err := askAgain(func() error { return move(oldpath, newpath) }, func() (became, error) {
+			if file = jfs.handler.numberOf(oldpath, oldEntry, save); uploaded != nil {
+				file = uploaded.ino
+			}
+			guess.only = file
+			return jfs.handler.renameBecame(oldpath, newpath, file)
+		})
 		if errors.Is(err, errTheirs) {
 			if migrated == 0 {
 				return jfs.handler.renameBeside(oldEntry, oldpath, newpath, op)
@@ -5981,6 +5988,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		if err != nil && !(migrated > 0 && os.IsNotExist(err)) {
 			landed, lookErr := jfs.handler.renameLanded(oldEntry, oldpath, newpath, migrated > 0, &source)
+			if file != 0 && source != file {
+				source = 0 // a teammate's: settleRename leaves it
+			}
 			if !landed && migrated == 0 && hiddenRenameFailed(newpath, gone, err) {
 				op.mutated = false
 				return jfs.handler.keepOpenFile(oldpath, newpath)
@@ -6289,9 +6299,13 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// retains ownership if the waiting RPC times out.
 	op.checkpoint("remove", filename)
 	var removeErr error
+	taken := false // a teammate has a new file at the name by now
 	if !skipBackendRemove {
 		var gone bool
-		if gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, save) }); save.doneAlone(gone, removeErr) {
+		if gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, save) }, func() (is became, _ error) {
+			is, taken = jfs.handler.deleteBecame(filename, e, jfs.handler.numberOf(filename, e, save))
+			return is, nil
+		}); save.doneAlone(gone, removeErr) {
 			skipBackendRemove, removeErr = true, nil
 		} else if !rmdir && endedOffline(gone, removeErr) && !os.IsNotExist(removeErr) {
 			// It can have happened. This Mac goes on, and the server follows.
@@ -6355,8 +6369,9 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		spool.conflicts.over(filename, true)
 	}
 
-	// Publish delete event
-	if e != nil && !waits {
+	// Publish delete event. It goes by the name, and other Macs would drop a teammate's
+	// new file from their lists.
+	if e != nil && !waits && !taken {
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "delete", Path: filename, Inode: e.Inode,
 		})
@@ -6431,7 +6446,9 @@ func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOper
 			}
 		}
 		// The namespace runner bounds the RPC, retaining the worker on timeout.
-		err := jfs.handler.fsMkdirAll(dirname, perm)
+		// A second try does no harm: a folder that is there is what was asked for.
+		_, err := askAgain(func() error { return jfs.handler.fsMkdirAll(dirname, perm) },
+			func() (became, error) { return asBefore, nil })
 		if err != nil {
 			return err
 		}
@@ -6507,7 +6524,7 @@ func (jfs *juiceFS) TempFile(dir, prefix string) (billy.File, error) {
 // follow-up LOOKUP/GETATTR/READLINK and handle resolution see it immediately.
 func (jfs *juiceFS) Symlink(target, link string) error {
 	link = strings.TrimPrefix(link, "/")
-	return jfs.namespaceMutation([]string{link}, func(op *namespaceOperation) error {
+	return jfs.makes(link, target, func(op *namespaceOperation) error {
 		return jfs.symlink(target, link, op)
 	})
 }
@@ -6543,16 +6560,23 @@ func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 	}
 	if !offline {
 		// The namespace runner bounds the RPC, retaining the worker on timeout.
-		err := jfs.handler.fsSymlink(target, link)
+		_, err := askAgain(func() error { return jfs.handler.fsSymlink(target, link) },
+			func() (became, error) { return jfs.handler.linkBecame(target, link) })
 		if err != nil {
 			// os.Symlink wraps the syscall errno in *os.LinkError; the onSymlink
 			// wire layer already pre-checks existence and maps to NFSStatusExist,
 			// but map here too so a direct/raced EEXIST is reported faithfully
 			// (onSymlink turns a generic error into NFSStatusAccess otherwise).
-			if os.IsExist(err) {
+			if !os.IsExist(err) {
+				return err
+			}
+			// An earlier try can have made it. The check before this call follows the
+			// link, and does not see one to a name that is not there.
+			if ours, err := jfs.madeByATry(link, target); err != nil {
+				return err
+			} else if !ours {
 				return os.ErrExist
 			}
-			return err
 		}
 		op.mutated = true
 	} else if spool := jfs.handler.spool.Load(); spool != nil {

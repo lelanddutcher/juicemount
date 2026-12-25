@@ -266,3 +266,18 @@ func (c *conn) cut() {
 	}
 	_ = raw.Close()
 }
+
+type notHere struct{}
+
+// WithNotHere is ctx for a read of blocks. The store calls not when it has to ask the
+// server for one: it is not in the cache of this Mac.
+func WithNotHere(ctx context.Context, not func()) context.Context {
+	return context.WithValue(ctx, notHere{}, not)
+}
+
+// NotHere says so.
+func NotHere(ctx context.Context) {
+	if not, ok := ctx.Value(notHere{}).(func()); ok {
+		not()
+	}
+}

@@ -80,7 +80,8 @@ PATCH_FILES = {
     "patches/0049-one-owner.patch": ["cmd/flags.go", "cmd/mount.go", "pkg/fuse/fuse.go", "pkg/meta/base.go", "pkg/meta/config.go", "pkg/meta/redis.go"],
     "patches/0050-trash-folder-before-the-rename.patch": ["pkg/meta/redis.go"],
     "patches/0051-calls-end-when-the-server-is-gone.patch": [
-        "cmd/mount.go", "pkg/meta/redis.go", "pkg/meta/utils.go", "pkg/vfs/reader.go", "pkg/vfs/writer.go"],
+        "cmd/mount.go", "pkg/chunk/cached_store.go", "pkg/meta/redis.go", "pkg/meta/utils.go",
+        "pkg/vfs/reader.go", "pkg/vfs/writer.go"],
     "patches/0052-free-ratio-atomic.patch": ["pkg/chunk/disk_cache.go"],
     "patches/0053-slow-link-is-no-error.patch": [
         "pkg/chunk/cached_store.go", "pkg/object/encrypt.go", "pkg/vfs/writer.go"],

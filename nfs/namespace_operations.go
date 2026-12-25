@@ -33,6 +33,8 @@ type namespaceCoordinator struct {
 	// not there. nil: with a mount that cannot be.
 	away  func() bool
 	turns *continuationGate // of the WRITEs in place; nil: no request waits (write_turn.go)
+	// linkBack is when the app was last offline; nil: pin.OfflineEnded. Guarded by mu.
+	linkBack func() time.Time
 	// Tests install immutable phase barriers before starting any operations.
 	phase func(string, string)
 }

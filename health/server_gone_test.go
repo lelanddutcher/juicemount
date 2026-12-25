@@ -184,3 +184,27 @@ func TestAnswerAfterAnOutageIsNoMeasure(t *testing.T) {
 		t.Errorf("a slow link gets %v", got)
 	}
 }
+
+// The writer of the file can be in the middle of it when the server is back. The file
+// is taken away after that, or it came back and new calls were refused.
+func TestServerGoneFileIsNotWrittenLater(t *testing.T) {
+	r, d, file := goneMonitor(t)
+	began := make(chan struct{}, 64)
+	writeGoneFile = func(name string, data []byte, mode os.FileMode) error {
+		began <- struct{}{}
+		time.Sleep(300 * time.Millisecond)
+		return os.WriteFile(name, data, mode)
+	}
+	defer func() { r.Stop(); writeGoneFile = os.WriteFile }()
+	var back atomic.Bool
+	r.OnChange(func(up bool, _ string) { back.Store(up) })
+	d.setReachable(false)
+	r.Start()
+	<-began
+	d.setReachable(true)
+	within(t, "online", 3*time.Second, back.Load)
+	time.Sleep(400 * time.Millisecond)
+	if there(file) {
+		t.Error("the file came back after the app had said that it is online")
+	}
+}

@@ -116,11 +116,16 @@ var cases = map[string]caseFunc{
 	"longcopy":    caseLongCopy,
 	"inside":      caseInside,
 	"insidekill":  caseInsideKill,
+	"newdatabase": caseNewDatabase,
 
 	"cutduringsave": caseCutDuringSave,
 
 	"offlinefolders": caseOfflineFolders,
 	"offlinerandom":  caseOfflineRandom,
+
+	"writeaftercut": caseWriteAfterCut,
+
+	"cutduringchanges": caseCutDuringChanges,
 }
 
 func main() {

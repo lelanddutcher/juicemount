@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -95,6 +96,41 @@ func TestOnlineMutationSyncFailureKeepsFileUsable(t *testing.T) {
 	jfs.handler.testSyncOnlineMutation = nil
 	if err := f.Truncate(2048); err != nil {
 		t.Fatalf("the retry was refused: %v", err)
+	}
+}
+
+// JuiceFS keeps the error of a write for as long as a descriptor of the file is open. So
+// the next write gets another one, whoever settled the first: the write itself, or the
+// uploader when the server answers again.
+func TestNextWriteAfterAFailedOneHasANewDescriptor(t *testing.T) {
+	jfs, store, root := newIntegrityHarness(t)
+	t.Cleanup(func() { discardFailedNamespaceForTest(jfs.handler) })
+	seedFile(t, jfs, store, root, "reel.mov", patternedPayload(4096, 3))
+	dead := map[*os.File]bool{}
+	fail := true
+	jfs.handler.testSyncOnlineMutation = func(f *os.File) error {
+		if fail || dead[f] {
+			fail, dead[f] = false, true
+			return syscall.EIO
+		}
+		return f.Sync()
+	}
+	write := func() error { // one WRITE of the client
+		f, err := jfs.OpenFile("reel.mov", os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		_, err = f.(io.WriterAt).WriteAt([]byte("line"), 0)
+		return errors.Join(err, f.Close())
+	}
+	if err := write(); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("the write that fails: %v", err)
+	}
+	for f := range dead {
+		untilTrue(t, "the old descriptor is closed", func() bool { _, err := f.Stat(); return errors.Is(err, os.ErrClosed) })
+	}
+	if err := write(); err != nil {
+		t.Errorf("the next one: %v", err)
 	}
 }
 

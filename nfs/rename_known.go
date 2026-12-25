@@ -67,7 +67,9 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 			if err != nil {
 				return err
 			}
-			src = statInode(fi)
+			if src = statInode(fi); guess.only != 0 && src != guess.only {
+				return &os.PathError{Op: "rename", Path: from, Err: unix.ENOENT} // a teammate's
+			}
 			ends.guess.src = src
 		}
 		if over.Inode == src {

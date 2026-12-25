@@ -8,7 +8,7 @@
  	"context"
  	"errors"
  	"fmt"
-@@ -400,10 +399,10 @@
+@@ -402,10 +401,10 @@
  		reqID string
  		sc    = object.DefaultStorageClass
  	)
@@ -21,7 +21,7 @@
  		used := time.Since(st)
  		logRequest("PUT", key, "", reqID, err, used)
  		store.objectDataBytes.WithLabelValues("PUT", sc).Add(float64(len(p.Data)))
-@@ -412,7 +411,7 @@
+@@ -414,7 +413,7 @@
  			store.objectReqErrors.Add(1)
  		}
  		return err
@@ -30,7 +30,7 @@
  }
  
  func (store *cachedStore) delete(key string) error {
-@@ -756,6 +755,7 @@
+@@ -758,6 +757,7 @@
  	seekable      bool
  	spans         *spanCache   // JuiceMount: --demand-first (demand_spans.go)
  	link          jmLinkPolicy // JuiceMount patch 0027: live link policy (jm_link_policy.go)
@@ -52,7 +52,7 @@
  
 --- a/pkg/vfs/writer.go
 +++ b/pkg/vfs/writer.go
-@@ -387,8 +387,8 @@
+@@ -393,8 +393,8 @@
  	var err syscall.Errno
  	retries := jmLiveRetries(f.w.store, f.w.maxRetries) // JuiceMount patch 0027
  	var wait = time.Second * time.Duration((retries+2)*(retries+2)/2)
@@ -63,7 +63,7 @@
  	}
  	var deadline = time.Now().Add(wait)
  	for len(f.chunks) > 0 && err == 0 {
-@@ -410,11 +410,12 @@
+@@ -416,11 +416,12 @@
  			err = syscall.EINTR
  			break
  		}

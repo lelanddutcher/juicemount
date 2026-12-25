@@ -56,9 +56,17 @@ type offlineApp struct {
 	onBytes atomic.Pointer[func(op string)]
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
+	// onRemove, when set, runs before each delete that reaches the server.
+	onRemove atomic.Pointer[func(name string)]
 	cfg      Config // of the next start
 	forced   bool   // a restart ejects the volume by force
 	untold   bool   // a restart does not say how the volume went away
+}
+
+func (a *offlineApp) removes(name string) {
+	if f := a.onRemove.Load(); f != nil && !a.cut.Load() {
+		(*f)(name)
+	}
 }
 
 // cutClient is the helper of the engine without a mount, behind the same link.
@@ -163,6 +171,7 @@ func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) erro
 	if c.dead(true) {
 		return syscall.EIO
 	}
+	c.a.removes(name)
 	return c.pubDoorClient.Unlink(ctx, parent, name)
 }
 
@@ -197,6 +206,9 @@ func (a *offlineApp) run() {
 		eng = folderEngine(a.t, a.nas)
 	}
 	a.timeoutApp = startTimeoutAppWith(a.t, a.dir, eng, a.cfg)
+	// The app keeps 10 GiB of its disk free, and the memory of a CI runner has less.
+	a.spool.capCeiling.Store(1 << 50)
+	a.spool.diskAvailAt.Store(time.Now().Add(time.Hour).UnixNano())
 	a.c = a.dial()
 }
 
@@ -249,12 +261,48 @@ func init() {
 		}
 		return ren(from, to)
 	}
+	mkd, sym := mountMkdirAll, mountSymlink
+	made := func(change func() error) error { // a folder or a link
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(change)
+		}
+		if hangs(true) {
+			return syscall.EIO
+		}
+		return change()
+	}
+	mountMkdirAll = func(name string, perm os.FileMode) error {
+		return made(func() error { return mkd(name, perm) })
+	}
+	mountSymlink = func(target, name string) error {
+		return made(func() error { return sym(target, name) })
+	}
+	// The two renames of the uploader, and of a rename to a free name.
+	dead := func(rename func(from, to string) error) func(from, to string) error {
+		return func(from, to string) error {
+			a := offlineAppNow.Load()
+			if a == nil || !a.cut.Load() || a.cl != nil {
+				return rename(from, to)
+			}
+			if a.didIt.Load() {
+				a.behindTheLink(func() error { return rename(from, to) })
+			}
+			if hangs(true) {
+				return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
+			}
+			return rename(from, to)
+		}
+	}
+	drainRenameNoReplace, drainRenameReplace = dead(drainRenameNoReplace), dead(drainRenameReplace)
 	mountRemove = func(name string) error {
 		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
 			a.behindTheLink(func() error { return rem(name) })
 		}
 		if hangs(true) {
 			return &os.PathError{Op: "remove", Path: name, Err: syscall.EIO}
+		}
+		if a := offlineAppNow.Load(); a != nil {
+			a.removes(filepath.Base(name))
 		}
 		return rem(name)
 	}
@@ -268,7 +316,7 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "1")
 	was := pin.IsUserOffline()
 	liveness.Reset() // an answer that the test before got says nothing about this link
-	a := &offlineApp{timeoutApp: &timeoutApp{t: t, dir: t.TempDir()}, hang: 1500 * time.Millisecond}
+	a := &offlineApp{timeoutApp: &timeoutApp{t: t, dir: memoryDir(t)}, hang: 1500 * time.Millisecond}
 	a.nas = filepath.Join(a.dir, "nas")
 	if direct {
 		a.cl = &cutClient{newPubDoorClient(), a}
@@ -283,6 +331,34 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 		offlineAppNow.Store(nil)
 	})
 	return a
+}
+
+// memoryDir is a new folder in memory, if there is one with room, or else on the disk.
+//
+// The offline tests say that no call takes a second (quick). That is about waits for the
+// server. A rename also flushes the app's databases 3 to 5 times, and the disk of a busy
+// CI runner took 1.2 s for them once.
+func memoryDir(t *testing.T) string {
+	t.Helper()
+	const memory = "/dev/shm" // Linux
+	var fs unix.Statfs_t
+	if unix.Statfs(memory, &fs) != nil || uint64(fs.Bavail)*uint64(fs.Bsize) < 2<<30 {
+		return t.TempDir()
+	}
+	dir, err := os.MkdirTemp(memory, "jm-offline-")
+	if err != nil {
+		return t.TempDir()
+	}
+	if unix.Setxattr(dir, "user.jm.probe", []byte("1"), 0) != nil { // before Linux 6.6
+		_ = os.Remove(dir)
+		return t.TempDir()
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
 }
 
 // noAnswer is the time that a call waits for the dead server.

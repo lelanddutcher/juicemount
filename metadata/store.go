@@ -490,6 +490,11 @@ func (s *Store) RecordSyntheticHandle(inode uint64, path string) {
 	if inode&(1<<63) == 0 {
 		return
 	}
+	// Most handles are known, and a file that was made here has a local number for
+	// good (ShownInode): no writer lock for each name of a listing.
+	if was, ok := s.SyntheticHandlePath(inode); ok && was == path {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recordSyntheticHandleLocked(inode, path)
@@ -1807,10 +1812,10 @@ func (s *Store) evictPathOrphanLocked(old, new *Entry) {
 // complete; JM_DURABLE_SERVE_FALLBACK=0 restores strict RAM-only misses.
 func (s *Store) LookupByInode(inode uint64) *Entry {
 	e := s.lookupByOneInode(inode)
-	if e == nil && inode&localInode == 0 {
+	if e == nil {
 		// The row left the cache, and what led there from the number that
 		// programs know went with it (ShownInode).
-		if now, _ := s.FileOnVolume(inode); now != inode {
+		if now := s.volumeInodeOf(inode); now != inode {
 			return s.lookupByOneInode(now)
 		}
 	}

@@ -29,7 +29,7 @@ import (
 type spoolReadFile struct {
 	name  string
 	entry *SpoolEntry
-	// isAppleDouble marks a ._ AppleDouble sidecar. Such a read NEVER
+	// isAppleDouble marks a file of neverHeld (._ and -shm). Such a read NEVER
 	// JUKEBOX-holds an in-flight hole (see ReadAt / IncompleteAt, #100).
 	isAppleDouble bool
 
