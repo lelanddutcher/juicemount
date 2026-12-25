@@ -24,7 +24,12 @@ click **Mount Now**.
 ## Ejecting the volume
 
 Eject the volume in Finder and it stays away. Uploads go on. It comes back with **Mount Now**, when you open JuiceMount the next
-time, or at the next login.
+time, or at the next login. The menu says "Ejected" and shows **Mount Now**. Files that wait for upload stay on this Mac, and
+their upload goes on.
+
+When the server is away and the local buffer is full, a program that writes waits for room. An eject ends that wait: the program
+gets an error, its file is not complete, and the volume goes. Copy that one file again later. If the program does not close its
+file in time, Finder says that the volume is in use. Eject it once more then.
 
 JuiceMount mounts the volume again by itself only when nobody ejected it: after a crash of its service, when the volume had
 stopped answering, when macOS dropped it while the Mac slept, or when it went away while JuiceMount's service stood still. When
