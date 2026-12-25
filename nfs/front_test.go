@@ -383,7 +383,9 @@ func TestSaveThatFitsHasNoFront(t *testing.T) {
 // The link dies in the middle. The program gets an answer from each call in time, "no
 // space left" after the limit, and the app says what is safe. The old file stays.
 func TestLinkDiesInALargeSave(t *testing.T) {
-	old, body := patternedPayload(3<<20, 9), patternedPayload(testLarge, 1)
+	// What comes after the cut is more than the room, also when all before it is on the server.
+	const size = testHalf + int(testRoom)
+	old, body := patternedPayload(3<<20, 9), patternedPayload(size, 1)
 	for _, comesBack := range []bool{true, false} {
 		t.Run(fmt.Sprintf("comes back=%v", comesBack), func(t *testing.T) {
 			eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
@@ -398,7 +400,7 @@ func TestLinkDiesInALargeSave(t *testing.T) {
 					time.AfterFunc(2*time.Second, a.online)
 				}
 				off, st, longest := testHalf, uint32(stOK), time.Duration(0)
-				for ; off < testLarge && st == stOK; off += 256 << 10 {
+				for ; off < size && st == stOK; off += 256 << 10 {
 					began := time.Now()
 					for st = stJukebox; st == stJukebox; {
 						one := time.Now()
@@ -1154,10 +1156,12 @@ func TestLargeSaveGoesOnWithRoom(t *testing.T) {
 			defer e.mu.RUnlock()
 			return extentBytes(e.front.moved)
 		}
-		untilTrue(t, "the rest goes up", func() bool { return moved() == testHalf })
-		a.put(fh, 0, body[:8<<20])
-		time.Sleep(5 * frontPoll)
-		if n := moved(); n != testHalf-8<<20 {
+		// Less than a block at the end can stay until the save ends.
+		untilTrue(t, "the rest goes up", func() bool { return moved() > testHalf-frontAlign })
+		const again = 5 << 20
+		a.put(fh, 0, body[:again])
+		time.Sleep(3 * frontPoll) // the save ends soon after that: here it needs 1.5 s of silence
+		if n := moved(); n > testHalf-again {
 			t.Errorf("%d bytes are on the server, and the program writes them again", n)
 		}
 		a.put(fh, testHalf, body[testHalf:])

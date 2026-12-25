@@ -65,7 +65,7 @@ func (a *offlineApp) atStep(name, step string, do func()) (came *atomic.Bool, do
 		once.Do(func() {
 			came.Store(true)
 			go func() { defer close(done); do() }()
-			wait := 10 * time.Second
+			wait := stepWait
 			if step == "naming" || step == "opening" || step == "ending" {
 				wait = 150 * time.Millisecond
 			}
@@ -97,8 +97,9 @@ func (a *offlineApp) atStep(name, step string, do func()) (came *atomic.Bool, do
 
 // stepNow is what atStep waits for, and stepped the drainer that it watches.
 var (
-	stepNow atomic.Pointer[func(step string, row *metadata.SpoolRow)]
-	stepped *Drainer
+	stepNow  atomic.Pointer[func(step string, row *metadata.SpoolRow)]
+	stepped  *Drainer
+	stepWait = 10 * time.Second // how long a step waits for what comes in it
 )
 
 // noUploadSteps takes the hooks away after the app has stopped, so call it before the app

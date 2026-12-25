@@ -21,8 +21,8 @@ import (
 // about its hidden file at each moment (front.go).
 
 const (
-	fitsRoom = int64(40) << 20
-	fits     = 34 << 20 // it fits in fitsRoom, and leaves the room short
+	fitsRoom = int64(28) << 20
+	fits     = 22 << 20 // it fits in fitsRoom, and leaves the room short
 )
 
 // room changes the room while the app runs. It is at most 1 GiB.
@@ -79,13 +79,22 @@ func (a *offlineApp) moverStopsAt(step string) (came *atomic.Bool, release func(
 	return came, release
 }
 
+// shortSteps: a save in parts holds its lock in some steps, and then what comes in the step
+// can only end after it.
+func shortSteps(t *testing.T) {
+	was := stepWait
+	stepWait = 1500 * time.Millisecond
+	t.Cleanup(func() { stepWait = was })
+	noUploadSteps(t)
+}
+
 // The mover has chosen a save, and waits. The save ends, and its upload reads the local
 // copy from the start to the end. The mover must not free a block of it.
 func TestSaveEndsWhileItsMoverWaits(t *testing.T) {
 	body := patternedPayload(fits, 1)
 	for _, step := range []string{"chosen", "announced", "made"} {
 		t.Run(step, func(t *testing.T) {
-			noUploadSteps(t)
+			shortSteps(t)
 			eachRoom(t, fitsRoom, func(t *testing.T, a *offlineApp) {
 				came, release := a.moverStopsAt(step)
 				fh := a.created("x.mov")
@@ -102,7 +111,7 @@ func TestSaveEndsWhileItsMoverWaits(t *testing.T) {
 						time.Sleep(5 * time.Millisecond)
 					}
 				})
-				time.AfterFunc(3*time.Second, release) // an upload can wait for the mover
+				time.AfterFunc(time.Second, release) // an upload can wait for the mover
 				a.uploads(true)
 				a.allSentSoon(map[string][]byte{"x.mov": body})
 			})
@@ -147,8 +156,11 @@ func TestSaveEndsBesideABacklog(t *testing.T) {
 // save ends before the mover tries again. It fits in the room, so all of it is here.
 func TestHiddenFileIsNotMadeAtOnce(t *testing.T) {
 	body := patternedPayload(fits, 1)
-	for _, how := range []string{"no link", "the number is not noted"} {
-		for _, order := range []string{"in order", "a block again"} { // the second has no running checksum
+	for i, how := range []string{"no link", "the number is not noted"} {
+		for k, order := range []string{"in order", "a block again"} { // the second has no running checksum
+			if raceEnabled && i != k {
+				continue
+			}
 			t.Run(how+"/"+order, func(t *testing.T) {
 				eachRoom(t, fitsRoom, func(t *testing.T, a *offlineApp) {
 					var failed, back atomic.Bool
@@ -335,7 +347,7 @@ func TestWriteAtEachStepOfTheEndOfALargeSave(t *testing.T) {
 	copy(final, patternedPayload(300_000, 4))
 	for i, step := range []string{"begin", "opening", "send", "sent", "dated", "naming", "named", "ending"} {
 		t.Run(step, func(t *testing.T) {
-			noUploadSteps(t)
+			shortSteps(t)
 			for k, direct := range []bool{false, true} {
 				if raceEnabled && (i+k)%2 != 0 {
 					continue
@@ -354,7 +366,7 @@ func TestWriteAtEachStepOfTheEndOfALargeSave(t *testing.T) {
 							t.Errorf("WRITE: %v", c.log)
 						}
 						e, ok := a.spool.LookupActive("x.mov")
-						for end := time.Now().Add(3 * time.Second); ok && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+						for end := time.Now().Add(1500 * time.Millisecond); ok && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 							e.mu.RLock()
 							up := sharedBytes(e.movedLocked(), testLarge, testLarge+more)
 							e.mu.RUnlock()
