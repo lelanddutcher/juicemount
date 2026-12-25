@@ -74,7 +74,7 @@ func startOwnedNFSMount(addr, export, path string, interactive bool) (result err
 	// for example when the user cancelled the prompt after some minutes. Or its
 	// mount is gone (an eject, a mount that macOS dropped).
 	if existing != nil {
-		clean := leftCleanly(existing)
+		clean := leftCleanly(existing, false) // an unmount of our own has told already
 		if !releaseFailedNFSStart(existing, boundServingNFSRevision()) {
 			return errors.New("previous NFS operation retained; complete Stop Mount before starting again")
 		}
@@ -197,7 +197,7 @@ func stopOwnedNFSMount(path string) bool {
 	if path == "" || c.Path() != path {
 		return false
 	}
-	dead := saveInPlaceOpen() && volumeDead(c) // then its programs have errors, and nothing opens a file
+	alive := !saveInPlaceOpen() || volumeAlive(c) // a dead one: its programs have errors, and nothing opens a file
 	if err := c.Stop(context.Background(), 30*time.Second); err != nil {
 		lastNFSStopError.Store(err.Error())
 		jmlog.Warn("the volume was not unmounted", "mount_point", path, "error", err.Error())
@@ -228,7 +228,7 @@ func stopOwnedNFSMount(path string) bool {
 	}
 	globalNFSController = nil
 	globalMu.Unlock()
-	tellVolumeLeft(!dead && leftCleanly(c))
+	tellVolumeLeft(leftCleanly(c, alive))
 	return true
 }
 

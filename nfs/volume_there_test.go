@@ -69,7 +69,7 @@ func TestOfflineSilenceIsNoEndWithoutTheVolume(t *testing.T) {
 	untilTrue(t, "it is set aside", func() bool { _, open := a.spool.LookupActive("x"); return !open })
 	a.link(true)
 	pin.SetOffline(false)
-	a.kept("x", savedMaybeHalf, len(a.part), a.old)
+	a.kept("x", cutMaybeHalf, len(a.part), a.old)
 }
 
 // A WRITE that never came back must not end the save either, after a long standstill.
@@ -82,7 +82,7 @@ func TestAStuckWriteIsNoEndWithoutTheVolume(t *testing.T) {
 	save.refcount = 1
 	save.lastWrite.Store(time.Now().Add(-time.Hour))
 	save.mu.Unlock()
-	a.kept("x", savedNotFinished, len(a.part), a.old)
+	a.kept("x", cutNotFinished, len(a.part), a.old)
 }
 
 // An answer counts for the silence before the question, and not for later bytes.
@@ -127,7 +127,7 @@ func TestAnAnswerCountsOnlyForTheSilenceBefore(t *testing.T) {
 			a.ends(map[string][]byte{"x": append(append([]byte{}, a.part...), a.part...)})
 			continue
 		}
-		a.kept("x", savedNotFinished, 2*len(a.part), a.old)
+		a.kept("x", cutNotFinished, 2*len(a.part), a.old)
 	}
 }
 
@@ -173,6 +173,23 @@ func TestASlowAnswerIsAskedForOnce(t *testing.T) {
 	}
 }
 
+// Each question starts a program. Without an answer they come less and less often.
+func TestQuestionsWithoutAnAnswerBecomeRare(t *testing.T) {
+	s := &SpoolStore{}
+	for _, want := range []time.Duration{1, 2, 4, 8, 10, 10} {
+		before := time.Now()
+		s.volumeAnswered(VolumeUnknown, before)
+		if got := s.volume.next.Sub(before).Round(100 * time.Millisecond); got != want*time.Second {
+			t.Errorf("the next one after %v, want %v", got, want*time.Second)
+		}
+	}
+	s.volumeAnswered(VolumeThere, time.Now())
+	s.volumeAnswered(VolumeUnknown, time.Now())
+	if got := time.Until(s.volume.next); got > volumeAskPause {
+		t.Errorf("after an answer the next one after %v", got)
+	}
+}
+
 // A clean end is over when the program of a new mount goes on.
 func TestAWriteTakesTheEndBack(t *testing.T) {
 	a := startVolumeApp(t)
@@ -180,7 +197,7 @@ func TestAWriteTakesTheEndBack(t *testing.T) {
 	a.srv.Handler().VolumeLeft(true)
 	a.write(fh, len(a.part), a.part, stOK)
 	a.mac(VolumeCut)
-	a.kept("x", savedNotFinished, 2*len(a.part), a.old)
+	a.kept("x", cutNotFinished, 2*len(a.part), a.old)
 }
 
 // The database refuses the list for a moment. The save is not uploaded meanwhile, also not
@@ -207,7 +224,7 @@ func TestACutSaveIsNeverUploaded(t *testing.T) {
 	if _, err := db.Exec(`DROP TRIGGER no_list`); err != nil {
 		t.Fatal(err)
 	}
-	a.kept("x", savedNotFinished, len(a.part), a.old)
+	a.kept("x", cutNotFinished, len(a.part), a.old)
 }
 
 // A program that starts the file again makes it whole again.

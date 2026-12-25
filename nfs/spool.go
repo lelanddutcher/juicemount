@@ -3936,8 +3936,12 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 		if err != nil || n != len(p) {
 			e.writeFailed.Store(true)
 			why := err
-			if e.over && errors.Is(err, ErrVolumeEnds) {
-				why = syscall.ENOSPC // no room, and an eject ended the wait for it: the same hole
+			if errors.Is(err, ErrVolumeEnds) {
+				e.mu.RLock()
+				if e.inPlace() {
+					why = syscall.ENOSPC // no room, and an eject ended the wait for it: the same hole
+				}
+				e.mu.RUnlock()
 			}
 			e.lost.add(off+int64(n), off+int64(len(p)), why)
 		} else {

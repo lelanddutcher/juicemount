@@ -31,6 +31,31 @@ var volumeSaidGoodbye = func() bool {
 	return mon != nil && mon.NFSSaidGoodbye()
 }
 
+// goodbyeCheck is how long after a goodbye the kernel is asked whether our mount is still
+// there.
+var goodbyeCheck = time.Second
+
+// noteNFSGoodbye: an NFS client sent the UMNT request. It can be of another mount of the
+// same export, one that somebody made by hand. macOS takes our mount out of its list when
+// the unmount begins, before it sends the goodbye, and never puts it back after that. So a
+// mount of ours that is in the list a moment later, alive, did not say this goodbye, and it
+// must not make a later forced eject look like an ordinary one.
+func noteNFSGoodbye() {
+	globalMu.Lock()
+	mon := globalMonitor
+	globalMu.Unlock()
+	if mon == nil {
+		return
+	}
+	mon.NoteNFSGoodbye()
+	heard := time.Now()
+	time.AfterFunc(goodbyeCheck, func() {
+		if state, _ := lookAtVolume(); state == jmnfs.VolumeThere {
+			mon.ForgetNFSGoodbye(heard)
+		}
+	})
+}
+
 // volumeState answers for the mount of this service. It can take some seconds.
 func volumeState() jmnfs.VolumeState {
 	for began := time.Now(); ; time.Sleep(goodbyeLook) {
@@ -91,8 +116,10 @@ func lookAtVolume() (state jmnfs.VolumeState, gone bool) {
 	return jmnfs.VolumeThere, false
 }
 
-// volumeDead reports that macOS has given the mount of c up.
-func volumeDead(c nfsMountController) bool {
+// volumeAlive reports that the kernel has the mount of c and has not given it up. It is
+// asked before an unmount of our own. No answer is not alive: an ordinary unmount of a mount
+// that macOS has given up succeeds as soon as no file is open, and its programs have errors.
+func volumeAlive(c nfsMountController) bool {
 	r := c.Record()
 	if r == nil || r.Mount == nil {
 		return false
@@ -100,17 +127,20 @@ func volumeDead(c nfsMountController) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	s, err := askNFSState(ctx, r.Mount.FSID)
-	return err == nil && s.BootID == r.BootID && s.FSID == r.Mount.FSID && s.Dead
+	return err == nil && s.BootID == r.BootID && s.FSID == r.Mount.FSID && !s.Dead
 }
 
-// leftCleanly says how the mount of c left. A Stop after an eject in Finder finds no mount,
-// and then only the goodbye tells. It waits for it only when a save depends on it.
-func leftCleanly(c nfsMountController) bool {
+// leftCleanly says how the mount of c left. alive: the kernel had it, and had not given it
+// up, just before an unmount of our own; only then that unmount proves that every file was
+// closed by its program. Otherwise only the goodbye tells (a mount that macOS has given up
+// sends none): a Stop after an eject in Finder finds no mount. It waits for the goodbye only
+// when a save depends on it.
+func leftCleanly(c nfsMountController, alive bool) bool {
 	if r := c.Record(); r == nil || r.Mount == nil {
 		return true // nothing was mounted
 	}
 	for began := time.Now(); ; time.Sleep(50 * time.Millisecond) {
-		if c.LeftCleanly() || volumeSaidGoodbye() {
+		if alive && c.LeftCleanly() || volumeSaidGoodbye() {
 			return true
 		}
 		if time.Since(began) >= goodbyeGrace || !saveInPlaceOpen() {

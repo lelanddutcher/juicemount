@@ -174,6 +174,16 @@ func (m *HealthMonitor) NFSSaidGoodbye() bool {
 	return !m.presence.goodbye.IsZero()
 }
 
+// ForgetNFSGoodbye: a goodbye that was heard by the time `heard` was not of our mount. A
+// second mount of the same export (made by hand) sends one too when it is unmounted.
+func (m *HealthMonitor) ForgetNFSGoodbye(heard time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.presence.goodbye.After(heard) {
+		m.presence.goodbye = time.Time{}
+	}
+}
+
 // NoteNFSEjectAsked: somebody ejects the volume, and macOS is about to unmount it.
 func (m *HealthMonitor) NoteNFSEjectAsked() {
 	m.mu.Lock()

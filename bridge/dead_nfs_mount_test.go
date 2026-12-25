@@ -29,7 +29,7 @@ func (c *simHelped) RetireWithHelper(_ context.Context, rr client.RetireRequest,
 	if c.refuses != nil {
 		return client.Outcome{}, c.refuses
 	}
-	c.clean = true // no file is open on a dead mount, so no force was needed
+	c.clean = rr.Liveness != client.LivenessWedged // for a dead mount the helper uses force at once
 	c.mac.unmount()
 	return client.Outcome{State: "RETIRED"}, nil
 }

@@ -44,8 +44,9 @@ const (
 )
 
 const (
-	volumeAskPause = time.Second // between two questions after one without an answer
-	volumeAskWarn  = time.Minute // without an answer; then the log says so
+	volumeAskPause   = time.Second      // to the next question after one without an answer
+	volumeAskLongest = 10 * time.Second // each time twice as long, up to this
+	volumeAskWarn    = time.Minute      // without an answer; then the log says so
 )
 
 type volumeWatch struct {
@@ -55,6 +56,7 @@ type volumeWatch struct {
 	asking   bool
 	began    time.Time     // the question that is on its way, or was last
 	next     time.Time     // no question before this
+	pause    time.Duration // the last pause; zero: the last question had an answer
 	silent   time.Time     // no answer since; zero: the last question had one
 	answered chan struct{} // wakes the sweeper
 }
@@ -182,7 +184,8 @@ func (s *SpoolStore) volumeAnswered(state VolumeState, began time.Time) {
 	v.asking = false
 	if state == VolumeUnknown {
 		now := time.Now()
-		v.next = now.Add(volumeAskPause)
+		v.pause = min(max(2*v.pause, volumeAskPause), volumeAskLongest)
+		v.next = now.Add(v.pause)
 		if v.silent.IsZero() {
 			v.silent = now
 		} else if now.Sub(v.silent) >= volumeAskWarn {
@@ -191,7 +194,7 @@ func (s *SpoolStore) volumeAnswered(state VolumeState, began time.Time) {
 		}
 		return
 	}
-	v.silent = time.Time{}
+	v.silent, v.pause = time.Time{}, 0
 	if state == VolumeThere {
 		v.there = began
 	}
@@ -221,12 +224,12 @@ func (s *SpoolStore) setAsideCut(e *SpoolEntry, by time.Time) {
 		e.mu.Unlock()
 		return
 	}
-	reason := savedMaybeHalf
+	reason := cutMaybeHalf
 	switch {
 	case e.lost.some.Load():
 		reason = savedNoRoom
 	case e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0:
-		reason = savedNotFinished
+		reason = cutNotFinished
 	}
 	e.cut = true // until it is set aside, nothing may upload it
 	size := e.writtenEnd

@@ -333,6 +333,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	if phase == ejectNowPhaseStart {
 		ordinary = rc.StartRetireWithHelperAt
 	}
+	alive := !saveInPlaceOpen() || volumeAlive(c) // before the unmount: a dead mount is no clean exit
 	out, err := ordinary(ctx, gen, client.RetireRequest{Liveness: client.LivenessAlive}, ejectNowOrdinaryWait)
 	if errors.Is(err, nfscustody.ErrHelperRetireWithdrawn) {
 		writeEjectNowWithdrawn(w, op)
@@ -354,7 +355,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		jmlog.Info("eject-now: ordinary helper retire finished", "op", op)
-		if c.LeftCleanly() {
+		if alive && c.LeftCleanly() || volumeSaidGoodbye() {
 			tellVolumeLeft(true)
 		}
 		noteVolumeEjected()

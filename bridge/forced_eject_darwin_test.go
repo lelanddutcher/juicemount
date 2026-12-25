@@ -37,25 +37,27 @@ func TestAForcedEjectOnTheRealKernel(t *testing.T) {
 		name  string
 		cmd   []string
 		force bool
+		other bool // just before it, a second mount of the export says goodbye
 	}{
-		{"umount -f", []string{"/sbin/umount", "-f"}, true},
-		{"Force Eject", []string{"/usr/sbin/diskutil", "unmount", "force"}, true},
-		{"umount", []string{"/sbin/umount"}, false},
-		{"Eject", []string{"/usr/sbin/diskutil", "unmount"}, false},
+		{"umount -f", []string{"/sbin/umount", "-f"}, true, false},
+		{"Force Eject", []string{"/usr/sbin/diskutil", "unmount", "force"}, true, false},
+		{"umount -f after the goodbye of another mount", []string{"/sbin/umount", "-f"}, true, true},
+		{"umount", []string{"/sbin/umount"}, false, false},
+		{"Eject", []string{"/usr/sbin/diskutil", "unmount"}, false, false},
 	} {
-		t.Run(c.name, func(t *testing.T) { saveAndEject(t, c.cmd, c.force) })
+		t.Run(c.name, func(t *testing.T) { saveAndEject(t, c.cmd, c.force, c.other) })
 	}
 }
 
-func saveAndEject(t *testing.T, cmd []string, force bool) {
+func saveAndEject(t *testing.T, cmd []string, force, other bool) {
 	servingDesiredFixture(t)
 	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "3")
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, dir := filepath.Join(base, "files"), filepath.Join(base, "volume")
-	for _, d := range []string{files, dir} {
+	files, dir, dir2 := filepath.Join(base, "files"), filepath.Join(base, "volume"), filepath.Join(base, "second")
+	for _, d := range []string{files, dir, dir2} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -82,7 +84,7 @@ func saveAndEject(t *testing.T, cmd []string, force bool) {
 	h := srv.Handler()
 	mon := health.New(health.Config{NFSMountPoint: dir})
 	var bye atomic.Pointer[time.Time]
-	h.SetOnUnmounted(func() { now := time.Now(); bye.CompareAndSwap(nil, &now); mon.NoteNFSGoodbye() })
+	h.SetOnUnmounted(func() { now := time.Now(); bye.CompareAndSwap(nil, &now); noteNFSGoodbye() })
 	h.SetVolumeAsk(func() jmnfs.VolumeState {
 		began := time.Now()
 		state := volumeState()
@@ -96,14 +98,18 @@ func saveAndEject(t *testing.T, cmd []string, force bool) {
 	}
 	defer func() { _ = srv.Stop(); drainer.Stop(10 * time.Second); h.StopHandler() }()
 	_, port, _ := net.SplitHostPort(srv.Addr())
-	if out, err := exec.Command("/sbin/mount_nfs", "-o", serve.NFSMountOpts(port), "-o", "nobg,retrycnt=1", "127.0.0.1:"+srv.ExportPath(), dir).CombinedOutput(); err != nil {
-		t.Fatalf("%v %s", err, out)
+	mount := func(at string) ([]byte, error) {
+		return exec.Command("/sbin/mount_nfs", "-o", serve.NFSMountOpts(port), "-o", "nobg,retrycnt=1", "127.0.0.1:"+srv.ExportPath(), at).CombinedOutput()
 	}
-	defer func() {
+	unmount := func(at string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = exec.CommandContext(ctx, "/sbin/umount", "-f", dir).Run()
-	}()
+		_ = exec.CommandContext(ctx, "/sbin/umount", "-f", at).Run()
+	}
+	if out, err := mount(dir); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	defer unmount(dir)
 	exe, _ := os.Executable()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -173,8 +179,40 @@ func saveAndEject(t *testing.T, cmd []string, force bool) {
 	if !h.SavesInPlaceOpen() {
 		t.Fatal("the save is not open; the test does not reach its case")
 	}
+	if other {
+		bye.Store(nil)
+		out, err := mount(dir2)
+		t.Logf("a second mount: %v %s", err, out)
+		defer unmount(dir2)
+		if err == nil {
+			if out, err := exec.Command("/sbin/umount", dir2).CombinedOutput(); err != nil {
+				t.Fatalf("%v %s", err, out)
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+		t.Logf("its goodbye was heard: %v", bye.Load() != nil)
+		until("nobody has said goodbye for our mount", func() bool { return !mon.NFSSaidGoodbye() })
+	}
 	began := time.Now()
 	bye.Store(nil)
+	// After its own goodbye our mount must not be found there again: noteNFSGoodbye would
+	// take that goodbye for one of another mount.
+	var thereLast time.Duration
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		for !force && time.Since(began) < time.Minute {
+			asked, at := time.Now(), bye.Load()
+			if at != nil && asked.Sub(*at) > goodbyeCheck+time.Second {
+				return
+			}
+			if state, _ := lookAtVolume(); at != nil && state == jmnfs.VolumeThere {
+				thereLast = asked.Sub(*at)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	defer func() { <-watched }()
 	limit, stop := context.WithTimeout(context.Background(), 60*time.Second)
 	defer stop()
 	out, err := exec.CommandContext(limit, cmd[0], append(cmd[1:], dir)...).CombinedOutput()
@@ -193,6 +231,13 @@ func saveAndEject(t *testing.T, cmd []string, force bool) {
 	}
 	t.Logf("gone after %v, the goodbye after %s, judged after %v", took.Round(time.Millisecond), heard, time.Since(began).Round(time.Millisecond))
 	time.Sleep(4 * time.Second) // one more silence
+	<-watched
+	if thereLast > 0 {
+		t.Logf("our mount was still found there %v after its goodbye", thereLast.Round(time.Millisecond))
+	}
+	if thereLast > goodbyeCheck/2 {
+		t.Error("too close to the look that tells whose goodbye it was")
+	}
 	saves, err := spool.FailedSaves()
 	if force {
 		if !bytes.Equal(server(), wholeOld) || err != nil || len(saves) != 1 || saves[0].Kind != jmnfs.FailedKept || saves[0].Size < int64(len(halfNew)) || heard != "none" {

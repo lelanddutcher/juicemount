@@ -57,6 +57,12 @@ const savedNotFinished = "This save was not finished when the app stopped: the p
 // savedMaybeHalf: no byte is known to be missing, and nothing says that all came.
 const savedMaybeHalf = "The app stopped while this save was under way, and nothing shows that the program had written all of the file. Open the file and check it, or save it again."
 
+// The same two for a volume that went away by force while the app went on.
+const (
+	cutNotFinished = "This save was not finished when the volume went away: the program had sent bytes that it had not yet asked to keep, and it can no longer send them again."
+	cutMaybeHalf   = "The volume went away while this save was under way, and nothing shows that the program had written all of the file. Open the file and check it, or save it again."
+)
+
 // savedNoRoom: the program got "no space left", and never sent the bytes again.
 const savedNoRoom = "This Mac had no room for all of this save, so a part of the file is missing. Nothing of it was uploaded."
 
