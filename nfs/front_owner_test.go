@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -296,8 +298,8 @@ func TestWhoGetsAHiddenFile(t *testing.T) {
 	}
 }
 
-// The hidden file is announced, the program cuts the file to nothing, and the app dies:
-// there is no record of the local copy. The save goes on, and its upload ends.
+// The hidden file is announced, the program cuts the file to nothing, and the app dies
+// before the record of the local copy is written. The save goes on, and its upload ends.
 func TestEmptiedSaveKeepsItsNote(t *testing.T) {
 	body := patternedPayload(1<<20, 1)
 	eachRoom(t, fitsRoom, func(t *testing.T, a *offlineApp) {
@@ -308,6 +310,10 @@ func TestEmptiedSaveKeepsItsNote(t *testing.T) {
 		untilTrue(t, "the mover has stopped", dead.Load)
 		if !a.c.cutAt(fh, 0) {
 			t.Fatal(a.c.log)
+		}
+		e, _ := a.spool.LookupActive("x.mov")
+		if err := unix.Removexattr(e.spoolFile, spoolRecordAttr); err != nil {
+			t.Fatal(err)
 		}
 		a.stopAndStart(theStop{kept: true})
 		a.put(fh, 0, body)
