@@ -106,5 +106,15 @@ class WholeRun(unittest.TestCase):
             run.log.close()
 
 
+class Save(unittest.TestCase):
+    def test_a_shorter_save_leaves_nothing_of_the_old_version(self):
+        with tempfile.TemporaryDirectory() as root:
+            a = Agent("a", root)
+            for sid, how, size in (("1", "new", 100000), ("2", "inplace", 9000), ("3", "cp", 5000)):
+                a.op_save({"path": "f", "id": sid, "how": how, "size": size})
+                with open(os.path.join(root, "f"), "rb") as f:
+                    self.assertEqual(verify(f.read()), {"id": sid, "parent": None, "size": size})
+
+
 if __name__ == "__main__":
     unittest.main()
