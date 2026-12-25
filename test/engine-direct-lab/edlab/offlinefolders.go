@@ -261,7 +261,11 @@ func caseOfflineFolders(l *lab, r *result) {
 	file := func(name string, body []byte) {
 		want.put(name, func(t *thing) { *t = thing{body: body, mode: 0o644} })
 	}
-	for _, dir := range []string{"old", "old/closed", "trip"} {
+	atTheServer := []string{"old", "old/closed", "trip"}
+	if l.peer {
+		atTheServer = append(atTheServer, "trip/renamed", "trip/deleted")
+	}
+	for _, dir := range atTheServer {
 		must(os.Mkdir(filepath.Join(there, dir), 0o755), "a folder of the server")
 		folder(dir, 0)
 	}
@@ -286,6 +290,7 @@ func caseOfflineFolders(l *lab, r *result) {
 			{At: 11, What: "mkdir", Name: at("trip/both")}, {At: 11, What: "file", Name: at("trip/both/theirs.txt")}, {At: 11, What: "file", Name: at("trip/taken")},
 			{At: 26, What: "chmod", Name: at("old/f2.mov"), Mode: 0o600}, {At: 26, What: "date", Name: at("old/f3.mov"), Date: theirs},
 			{At: 26, What: "chmod", Name: at("old/d2"), Mode: 0o700}, {At: 26, What: "date", Name: at("old/d3"), Date: theirs}, {At: 26.5, What: "file", Name: at("trip/last")}}
+		deeds = append(deeds, deed{At: 11, What: "rename", Name: at("trip/renamed"), To: at("trip/elsewhere")}, deed{At: 11, What: "remove", Name: at("trip/deleted")})
 		must(os.MkdirAll(peerDir, 0o755), "the teammate's folder")
 		must(errors.Join(os.RemoveAll(peerFile(0, "done")), peerWrite(0, "deeds", deeds)), "ask the teammate")
 		for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
@@ -376,6 +381,12 @@ func caseOfflineFolders(l *lab, r *result) {
 		do("save trip/both/ours.txt", func() error { return writeSynced(at("trip/both/ours.txt"), content(5, 3000)) })
 		file("trip/both/ours.txt", content(5, 3000))
 		want.put("trip/both/theirs.txt", func(t *thing) { t.body = []byte("the teammate's theirs.txt") })
+		for _, dir := range []string{"trip/renamed", "trip/deleted"} { // a teammate renames or deletes them
+			mkdir(dir+"/ours", 0o755)
+			do("save "+dir+"/ours/note.txt", func() error { return writeSynced(at(dir+"/ours/note.txt"), content(6, 3000)) })
+			file(dir+"/ours/note.txt", content(6, 3000))
+			delete(want, "trip/renamed")
+		}
 		mkdir("trip/taken", 0o755)
 		mkdir("trip/taken/in", 0o755)
 		delete(want, "trip/taken/in")
@@ -436,6 +447,28 @@ func caseOfflineFolders(l *lab, r *result) {
 			}
 		}
 		r.check("the folder whose name a teammate's file took is beside it", taken != "", "%q", taken)
+		// Our folder is in the folder that the teammate renamed, or in a new one with the former
+		// name. Either way it is there for everybody.
+		folder("trip/elsewhere", 0)
+		where := ""
+		for end := time.Now().Add(time.Until(back.Add(limit))); where == "" && time.Now().Before(end); time.Sleep(300 * time.Millisecond) {
+			for _, dir := range []string{"trip/elsewhere", "trip/renamed"} {
+				if _, err := os.Stat(filepath.Join(there, dir, "ours/note.txt")); err == nil {
+					where = dir
+				}
+			}
+		}
+		r.check("what was made in a folder that a teammate renamed is on the server", where != "", "%q", where)
+		logf("a folder made in one that a teammate renamed is in %q", where)
+		for _, name := range want.under("trip/renamed") {
+			if where == "trip/elsewhere" {
+				want[where+strings.TrimPrefix(name, "trip/renamed")] = want[name]
+				delete(want, name)
+			}
+		}
+		if where == "trip/renamed" {
+			folder(where, 0)
+		}
 		var errs []string
 		must(peerRead(0, "done", &errs, time.Minute), "the teammate")
 		r.check("the teammate's changes worked", len(errs) == 0, "%v", errs)
