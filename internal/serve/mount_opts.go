@@ -19,6 +19,9 @@ import (
 // netprofile's metered-safe floor (2) so a Wi-Fi->cellular handoff never
 // retains a large burst. mutejukebox suppresses alerts on deliberate
 // NFS3ERR_JUKEBOX retries, and hard avoids ETIMEDOUT->SIGBUS on mmap reads.
+// locallocks: macOS keeps the locks itself, between the programs of this Mac.
+// Never add nolocks beside it: mount_nfs applies the "no" words last, so every
+// lock is refused, and macOS's own SQLite then cannot make a database here.
 //
 // nordirplus is required for as long as nonegnamecache is set. With READDIRPLUS
 // on, macOS answers "not found" for a "._name" by itself once it holds the whole
@@ -79,7 +82,7 @@ func NFSMountOptsWithReadahead(port string, readahead int) string {
 		ac = "actimeo=3600"
 	}
 	return fmt.Sprintf(
-		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nordirplus,nolocks,locallocks,rsize=1048576,wsize=%d,dsize=1048576,readahead=%d,%s,vers=3,tcp",
+		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nordirplus,locallocks,rsize=1048576,wsize=%d,dsize=1048576,readahead=%d,%s,vers=3,tcp",
 		port, port, writeSizeFor(networkBuffers()), readahead, ac)
 }
 

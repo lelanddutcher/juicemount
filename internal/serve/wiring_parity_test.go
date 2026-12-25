@@ -270,8 +270,7 @@ func TestNFSMountOptsCanonicalAndOverrides(t *testing.T) {
 		"hard,intr,timeo=400,retrans=2",
 		"mutejukebox",
 		"nonegnamecache",
-		"nordirplus",
-		"nolocks,locallocks",
+		"nonegnamecache,nordirplus,locallocks",
 		"rsize=1048576,wsize=", // write_size_test.go
 		"dsize=1048576",
 		"readahead=2",
@@ -282,7 +281,7 @@ func TestNFSMountOptsCanonicalAndOverrides(t *testing.T) {
 			t.Errorf("NFSMountOpts missing %q: %s", want, opts)
 		}
 	}
-	for _, forbid := range []string{"acregmin=3600", "acregmax=3600", "readahead=16"} {
+	for _, forbid := range []string{"acregmin=3600", "acregmax=3600", "readahead=16", "nolocks"} {
 		if strings.Contains(opts, forbid) {
 			t.Errorf("NFSMountOpts must not emit legacy %q: %s", forbid, opts)
 		}

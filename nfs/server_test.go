@@ -145,7 +145,7 @@ func mountNFS(t *testing.T, srv *Server) string {
 	})
 
 	// macOS mount_nfs: port goes in -o options, server:/path is the source
-	opts := fmt.Sprintf("port=%s,mountport=%s,soft,intr,timeo=50,retrans=3,nolocks,locallocks,rsize=1048576,wsize=1048576,actimeo=3600,vers=3,tcp", port, port)
+	opts := fmt.Sprintf("port=%s,mountport=%s,soft,intr,timeo=50,retrans=3,locallocks,rsize=1048576,wsize=1048576,actimeo=3600,vers=3,tcp", port, port)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sudo", "-n", "mount_nfs",
