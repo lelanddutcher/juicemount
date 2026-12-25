@@ -158,6 +158,7 @@ type saverRun struct {
 	slow    time.Duration
 	slowAt  time.Time
 	online  []float64 // seconds of each save before the cut
+	backAt  time.Time // the app is online again
 }
 
 // cutRound is what happens to the link in a round.
@@ -274,7 +275,15 @@ func caseCutDuringSave(l *lab, r *result) {
 		l.cut = true
 		l.link(true)
 		back := time.Now()
-		time.Sleep(time.Second) // they save while the link comes back
+		for time.Since(back) < 30*time.Second && !unreachable().IsZero() {
+			time.Sleep(50 * time.Millisecond) // they save while the link comes back
+		}
+		for _, run := range runs {
+			run.mu.Lock()
+			run.backAt = time.Now()
+			run.mu.Unlock()
+		}
+		time.Sleep(3 * time.Second)
 		if !l.again {
 			close(stop)
 		}
@@ -390,8 +399,8 @@ func (s *saverRun) once(l *lab, n int, seed uint64, cutAt time.Time) {
 	if s.name == "new" {
 		file = newName(n)
 	}
-	if err != nil && s.name == "inplace" {
-		s.refused++ // without a link a write inside a file of the server is refused
+	if err != nil && s.name == "inplace" && (l.arm == "direct" || s.backAt.IsZero() || begin.Before(s.backAt)) {
+		s.refused++ // without a link, or a mount, a write inside a file of the server is refused
 		s.want[file] = append(s.want[file], sum(body))
 		return
 	}
