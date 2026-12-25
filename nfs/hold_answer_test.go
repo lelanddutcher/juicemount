@@ -514,3 +514,43 @@ func TestNewFolderAfterALostAnswer(t *testing.T) {
 		})
 	}
 }
+
+// The call ended without an answer while the app was offline, and the link is back when
+// the client tries again. What is there counts as made by the first try, but a link only
+// with the same target.
+func TestNewFolderWhoseFirstTryEndedOffline(t *testing.T) {
+	a := startOfflineApp(t)
+	jfs := &juiceFS{handler: a.srv.Handler()}
+	for _, tc := range []struct {
+		name, target, there string
+		err                 error
+		ours                bool
+	}{
+		{"link", "mine", "mine", syscall.EIO, true},
+		{"link of a teammate", "mine", "theirs", syscall.EIO, false},
+		{"link and the call timed out", "mine", "mine", errCallEnded, true},
+		{"link that the server refused", "mine", "mine", syscall.EACCES, false},
+		{"folder", "", "", syscall.EIO, true},
+	} {
+		at := filepath.Join(a.nas, tc.name)
+		_ = jfs.makes(tc.name, tc.target, func(*namespaceOperation) error {
+			if tc.target == "" {
+				return errors.Join(os.Mkdir(at, 0o755), tc.err)
+			}
+			return errors.Join(os.Symlink(tc.there, at), tc.err)
+		})
+		if tc.target != "" && !errors.Is(tc.err, syscall.EACCES) {
+			a.link(false) // no answer to that question: not known yet
+			if ours, err := jfs.MadeBefore("/"+tc.name, tc.target); ours || !errors.Is(err, errFUSETimeout) {
+				t.Errorf("%s, without a link: ours %v, %v", tc.name, ours, err)
+			}
+			a.link(true)
+		}
+		if ours, err := jfs.MadeBefore("/"+tc.name, tc.target); ours != tc.ours || err != nil {
+			t.Errorf("%s: ours %v, %v", tc.name, ours, err)
+		}
+		if again, _ := jfs.MadeBefore("/"+tc.name, tc.target); again {
+			t.Errorf("%s: the next program does not hear that it exists", tc.name)
+		}
+	}
+}

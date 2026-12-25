@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -177,7 +178,7 @@ func (jfs *juiceFS) replayOrRun(op *namespaceOperation, key completedMutationKey
 
 // makes runs work, which makes a folder, or a link to target. A client that was told to
 // try later finds it at its next try, and must not hear "file exists" about its own folder
-// (MadeBefore).
+// (MadeBefore). A try that ended without an answer can have made it too.
 func (jfs *juiceFS) makes(name, target string, work func(*namespaceOperation) error) error {
 	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", name, target)
 	err := jfs.namespaceMutation([]string{name}, func(op *namespaceOperation) error {
@@ -193,7 +194,7 @@ func (jfs *juiceFS) makes(name, target string, work func(*namespaceOperation) er
 		if c.making[key]--; c.making[key] == 0 {
 			delete(c.making, key)
 		}
-		if err == nil {
+		if err == nil || noAnswer(err) || errors.Is(err, errFUSETimeout) {
 			c.recordLocked(key)
 		}
 		return err
@@ -205,14 +206,30 @@ func (jfs *juiceFS) makes(name, target string, work func(*namespaceOperation) er
 }
 
 // MadeBefore implements internal/nfs.EarlierTry: what is at name was made by an earlier
-// try of this request. An error: that try is not over.
+// try of this request. An error: that try is not over, or the server does not answer. A
+// folder that a teammate made meanwhile counts as well, and so does a link to target.
 func (jfs *juiceFS) MadeBefore(name, target string) (bool, error) {
 	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", strings.TrimPrefix(name, "/"), target)
 	c.mu.Lock()
 	running := c.making[key] > 0
+	at, tried := c.entries[key]
 	c.mu.Unlock()
 	if running {
 		return false, errFUSETimeout
+	}
+	if !tried || c.clock().Sub(at) >= completedMutationTTL {
+		return false, nil
+	}
+	if target != "" {
+		there, err := jfs.Readlink(name)
+		switch {
+		case err == nil && there == target:
+		case err == nil, os.IsNotExist(err), errors.Is(err, syscall.EINVAL): // no link
+			c.take(key)
+			return false, nil
+		default:
+			return false, errFUSETimeout // no answer; the memory of that try ends this
+		}
 	}
 	return c.take(key), nil
 }
