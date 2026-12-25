@@ -46,7 +46,10 @@ func TestNFSSessionTimedOutCommandsReconcileSameIDs(t *testing.T) {
 
 func (*fakeRoot) FSID() [2]int32  { return [2]int32{31, 41} }
 func (f *fakeRoot) Detach() error { f.detaches++; return nil }
-func (f *fakeRoot) Close() error  { f.closes++; return nil }
+func (f *fakeRoot) DetachDead() error {
+	panic("a live controller's custodian never forces an unmount")
+}
+func (f *fakeRoot) Close() error { f.closes++; return nil }
 
 func TestNFSHelperCorrelatedDescriptorDetachAndRelease(t *testing.T) {
 	var in, out bytes.Buffer

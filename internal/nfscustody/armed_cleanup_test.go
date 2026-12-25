@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,19 +21,22 @@ import (
 type cleanupRoot struct {
 	mounted          *bool
 	detaches, closes int
+	forced           int
 	failDetach       bool
+	refuseOrdinary   bool
 }
 
 func (*cleanupRoot) FSID() [2]int32 { return [2]int32{31, 41} }
 func (r *cleanupRoot) Detach() error {
 	r.detaches++
-	if r.failDetach {
+	if r.failDetach || r.refuseOrdinary && r.forced == 0 {
 		return errors.New("original detach uncertain")
 	}
 	*r.mounted = false
 	return nil
 }
-func (r *cleanupRoot) Close() error { r.closes++; return nil }
+func (r *cleanupRoot) DetachDead() error { r.forced++; return r.Detach() }
+func (r *cleanupRoot) Close() error      { r.closes++; return nil }
 
 type cleanupHeld struct{}
 
@@ -46,7 +51,7 @@ func cleanupFixture(t *testing.T) (mountbroker.Creator, mountbroker.Record, *cle
 		Source:       "127.0.0.1:/jm-abcdef0123456789abcdef0123456789",
 		MetadataPath: "/private/meta.db"}
 	mounted := false
-	creator := mountbroker.Creator{Directory: dir}
+	creator := mountbroker.Creator{Directory: dir, ServiceDead: func() bool { return true }}
 	creator.Observe = func(context.Context) (mounttable.Snapshot, error) {
 		rows := []mounttable.MountEntry{}
 		if mounted {
@@ -83,7 +88,7 @@ func TestOriginalHelperArmedCleanEOFAndOutputFailure(t *testing.T) {
 				record.Spec.MountPath, record.Spec.Source, &in, writer,
 				func(string, string) (rootCustody, error) { return root, nil },
 				func() (mountbroker.Creator, error) { return creator, nil })
-			if rc != 0 || root.detaches != 1 || root.closes != 1 {
+			if rc != 0 || root.detaches != 1 || root.forced != 1 || root.closes != 1 {
 				t.Fatalf("clean original EOF did not settle: rc=%d detach=%d close=%d", rc, root.detaches, root.closes)
 			}
 			r := bufio.NewReader(&out)
@@ -157,6 +162,120 @@ func TestFailedArmAckDoesNotTreatLiveStdinAsDeath(t *testing.T) {
 	}
 }
 
+// The end of the pipe is no proof that the service died: only a custodian that
+// launchd has inherited, or whose service is provably ending, may force.
+func TestCustodianProvesTheEndOfItsParent(t *testing.T) {
+	parent, ended, grace := 4711, false, 40*time.Second
+	creator, err := custodianCreator(func() (mountbroker.Creator, error) {
+		return mountbroker.Creator{HelperGrace: grace}, nil
+	}, func() int { return parent }, func() bool { return ended })()
+	if err != nil || creator.HelperGrace != grace || creator.ServiceDead == nil || creator.ServiceDead() {
+		t.Fatalf("a live parent: %+v %v", creator, err)
+	}
+	if ended = true; !creator.ServiceDead() {
+		t.Fatal("the service hangs in its end, and still counts as alive")
+	}
+	if parent, ended = 1, false; !creator.ServiceDead() {
+		t.Fatal("launchd is the parent now, and the service still counts as alive")
+	}
+}
+
+// deadServiceRun starts an armed custodian whose pipe stays open, after the
+// frames of the service. It returns the exit, or a hold.
+func deadServiceRun(t *testing.T, dead func() bool, root *cleanupRoot, creator mountbroker.Creator, record mountbroker.Record, after ...string) (exit chan int, held chan struct{}, send func(op string) error) {
+	t.Helper()
+	old := servicePoll
+	servicePoll = 5 * time.Millisecond
+	reader, writer := io.Pipe()
+	exit, held = make(chan int, 1), make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release); _ = writer.Close(); _ = reader.Close(); servicePoll = old })
+	creator.ServiceDead = dead
+	const session = "0123456789abcdef0123456789abcdef"
+	go func() {
+		exit <- runWithOpenAndCreatorHold(session, record.BootID, record.OperationID,
+			record.Spec.MountPath, record.Spec.Source, reader, io.Discard,
+			func(string, string) (rootCustody, error) { return root, nil },
+			func() (mountbroker.Creator, error) { return creator, nil },
+			func() { close(held); <-release; runtime.Goexit() })
+	}()
+	var id uint64
+	send = func(op string) error {
+		id++
+		req := request{Version: protocolVersion, Session: session, ID: id, Op: op}
+		if op == "arm" {
+			req.Record = &record
+		}
+		return writeRequestFrame(writer, req)
+	}
+	for _, op := range append([]string{"arm"}, after...) {
+		if err := send(op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return exit, held, send
+}
+
+// Between its looks the custodian still obeys a living service.
+func TestCustodianObeysALivingServiceAfterManyLooks(t *testing.T) {
+	creator, record, root := cleanupFixture(t)
+	exit, held, send := deadServiceRun(t, func() bool { return false }, root, creator, record)
+	time.Sleep(20 * servicePoll)
+	go func() { _, _ = send("detach"), send("release") }() // blocks when nobody listens
+	select {
+	case rc := <-exit:
+		if rc != 0 || root.detaches != 1 || root.forced != 0 || root.closes != 1 {
+			t.Fatalf("rc=%d detaches=%d forced=%d", rc, root.detaches, root.forced)
+		}
+	case <-held:
+		t.Fatal("held for ever")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the custodian no longer listens")
+	}
+}
+
+// A service that is killed while one of its threads waits for its own mount
+// stays, with its side of the pipe. No end of the pipe comes.
+func TestCustodianEndsTheMountOfAServiceThatHangsInItsEnd(t *testing.T) {
+	creator, record, root := cleanupFixture(t)
+	var dead atomic.Bool
+	exit, held, _ := deadServiceRun(t, dead.Load, root, creator, record)
+	select {
+	case <-exit:
+		t.Fatal("the custodian acted while its service lives")
+	case <-time.After(100 * time.Millisecond):
+	}
+	dead.Store(true)
+	select {
+	case rc := <-exit:
+		if rc != 0 || root.forced != 1 || root.closes != 1 {
+			t.Fatalf("rc=%d forced=%d closed=%d", rc, root.forced, root.closes)
+		}
+	case <-held:
+		t.Fatal("held for ever")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the custodian waits for the end of the pipe")
+	}
+}
+
+// A Stop asked for an ordinary detach, macOS refused it, then the service died.
+// The dead mount must still go, by force.
+func TestCustodianForcesAfterAFailedStop(t *testing.T) {
+	creator, record, root := cleanupFixture(t)
+	root.refuseOrdinary = true
+	exit, held, _ := deadServiceRun(t, func() bool { return true }, root, creator, record, "detach")
+	select {
+	case rc := <-exit:
+		if rc != 0 || root.detaches != 2 || root.forced != 1 {
+			t.Fatalf("rc=%d detaches=%d forced=%d", rc, root.detaches, root.forced)
+		}
+	case <-held:
+		t.Fatal("held for ever")
+	case <-time.After(5 * time.Second):
+		t.Fatal("no end")
+	}
+}
+
 type failSecondWrite struct {
 	dest   io.Writer
 	writes int
@@ -197,6 +316,9 @@ func TestOriginalHelperUnarmedOrPartialEOFNeverDetaches(t *testing.T) {
 	}
 }
 
+// A broken command or a detach that succeeded: the custodian holds. A detach that
+// failed is over, so after the service's death there is one forced try, and never
+// a second one.
 func TestArmedPartialEOFAndNormalDetachNeverCleanup(t *testing.T) {
 	for _, variant := range []string{"partial", "failed-normal-detach", "successful-normal-detach"} {
 		creator, record, root := cleanupFixture(t)
@@ -227,8 +349,9 @@ func TestArmedPartialEOFAndNormalDetachNeverCleanup(t *testing.T) {
 				func() (mountbroker.Creator, error) { return creator, nil },
 				func() { panic(cleanupHeld{}) })
 		}()
-		if root.closes != 0 || root.detaches != map[string]int{"partial": 0, "failed-normal-detach": 1, "successful-normal-detach": 1}[variant] {
-			t.Fatal("ambiguous or normal detach was repeated by armed cleanup")
+		want := map[string][2]int{"partial": {0, 0}, "failed-normal-detach": {2, 1}, "successful-normal-detach": {1, 0}}[variant]
+		if root.closes != 0 || [2]int{root.detaches, root.forced} != want {
+			t.Fatalf("%s: detaches=%d forced=%d closes=%d", variant, root.detaches, root.forced, root.closes)
 		}
 	}
 }

@@ -89,10 +89,8 @@ func TestCreationPersistsIntentBeforeCommandAndObservedReceiptAfter(t *testing.T
 		t.Fatalf("receipt=%+v", rec)
 	}
 	// Even a successful old observation is not permission for a fresh generation/replay.
-	c.Observe = func(context.Context) (mounttable.Snapshot, error) {
-		t.Fatal("replayed receipt inspected")
-		return mounttable.Snapshot{}, nil
-	}
+	// Same boot, already absent from the mount table: still not permission.
+	c.Observe = func(context.Context) (mounttable.Snapshot, error) { return testSnapshot(), nil }
 	if r := c.Create(context.Background(), testSpec(), func() error { t.Fatal("replayed mount"); return nil }); r.State != InFlight || r.Attempted || r.Err == nil {
 		t.Fatalf("replay=%+v", r)
 	}
@@ -304,10 +302,8 @@ func TestCreationCrashRetainsIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cmd.Wait()
-	c.Observe = func(context.Context) (mounttable.Snapshot, error) {
-		t.Fatal("crashed intent replayed")
-		return mounttable.Snapshot{}, nil
-	}
+	// Same boot: the dead process may have left a mount command behind.
+	c.Observe = func(context.Context) (mounttable.Snapshot, error) { return testSnapshot(), nil }
 	r := c.Create(context.Background(), testSpec(), func() error { t.Fatal("crashed intent ran command"); return nil })
 	if r.State != InFlight || r.Attempted || r.Record == nil || r.Record.Mount != nil {
 		t.Fatalf("reopened %+v", r)
@@ -468,4 +464,63 @@ func TestExportTokenAndSpecValidate(t *testing.T) {
 			t.Fatalf("named export persisted record mismatch: %+v", rec)
 		}
 	})
+}
+
+// A power loss leaves the record of a mount that nothing can retire any more.
+// Only a different boot with a complete, clean mount table may supersede it.
+func TestCreationSupersedesUnretiredRecordOnlyAfterReboot(t *testing.T) {
+	elsewhere := testEntry()
+	elsewhere.Path = "/Volumes/elsewhere"
+	reused := elsewhere
+	reused.Source = "other:/export" // a reboot reuses FSIDs
+	boot := func(id string, entries ...mounttable.MountEntry) mounttable.Snapshot {
+		s := testSnapshot(entries...)
+		s.BootID = id
+		return s
+	}
+	for _, state := range []State{InFlight, Observed} {
+		for _, tc := range []struct {
+			name   string
+			before mounttable.Snapshot
+			err    error
+			admit  bool
+		}{
+			{"next boot", boot("boot-b"), nil, true},
+			{"next boot, reused fsid", boot("boot-b", reused), nil, true},
+			{"same boot", boot("boot-a"), nil, false},
+			{"next boot, path occupied", boot("boot-b", testEntry()), nil, false},
+			{"next boot, source mounted elsewhere", boot("boot-b", elsewhere), nil, false},
+			{"unknown boot", boot(""), nil, false},
+			{"incomplete table", mounttable.Snapshot{Version: 1, BootID: "boot-b"}, nil, false},
+			{"table unavailable", mounttable.Snapshot{}, errors.New("probe failed"), false},
+		} {
+			t.Run(string(state)+"/"+tc.name, func(t *testing.T) {
+				c := testCreator(t)
+				if state == Observed {
+					observedOperation(t, &c)
+				} else {
+					c.Observe = func(context.Context) (mounttable.Snapshot, error) { return testSnapshot(), nil }
+					c.Create(context.Background(), testSpec(), func() error { return errors.New("power lost") })
+				}
+				before, n := readRecord(t, c), 0
+				c.Observe = func(context.Context) (mounttable.Snapshot, error) {
+					if n++; n == 1 {
+						return tc.before, tc.err
+					}
+					return boot("boot-b", append(append([]mounttable.MountEntry{}, tc.before.Entries...), testEntry())...), nil
+				}
+				ran := false
+				r := c.Create(context.Background(), testSpec(), func() error { ran = true; return nil })
+				if ran != tc.admit {
+					t.Fatalf("mount command ran=%v want %v: %+v", ran, tc.admit, r)
+				}
+				if tc.admit && (!r.Attempted || readRecord(t, c).BootID != "boot-b") {
+					t.Fatalf("successor not recorded in the new boot: %+v", r)
+				}
+				if !tc.admit && readRecord(t, c).OperationID != before.OperationID {
+					t.Fatal("refusal changed the old record")
+				}
+			})
+		}
+	}
 }

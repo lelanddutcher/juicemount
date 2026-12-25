@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
 )
 
@@ -20,7 +21,13 @@ var startRecoveryEngine = startServingRecoverySerialized
 
 func recoveryStatus() string {
 	if value := servingRecoveryStatus.Load(); value != nil {
-		return value.(string)
+		status := value.(string)
+		// The log file opens with the volume, so a volume that never comes back
+		// has no other place for the reason.
+		if reason := settleReason(); reason != "" && strings.HasPrefix(status, "held-") {
+			status += ": " + reason
+		}
+		return status
 	}
 	return "not-observed"
 }
@@ -157,6 +164,7 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 		// its retirement, so the wait below can observe a retired journal.
 		// Unknown or unproven outcomes change nothing.
 		if retired, rerr := retireOrphanNFS(ctx, desired.Config.MountPoint); rerr != nil {
+			noteSettleError("orphan NFS operation not retired by the unmount helper", desired.Config.MountPoint, rerr)
 			setRecoveryStatus("orphan-nfs-helper-unresolved")
 		} else if retired {
 			setRecoveryStatus("orphan-nfs-retired-by-helper")
@@ -170,45 +178,76 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 		setRecoveryStatus("held-nfs-admission-uncertain")
 		return
 	}
+	resumeWhenPriorEnds(ctx, desired)
+}
+
+// The service looks every second for a minute, then every 15 seconds for as long
+// as it runs. Nobody else would look again.
+var recoveryWindow, recoveryFast, recoverySlow = time.Minute, time.Second, 15 * time.Second
+
+func resumeWhenPriorEnds(ctx context.Context, desired servingDesiredRecord) {
 	setRecoveryStatus("waiting-nfs-retirement")
-	window, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	started := time.Now()
 	for {
-		if ctx.Err() != nil {
+		held := resumeServingNow(ctx, desired)
+		if held == "" || ctx.Err() != nil {
 			return
 		}
-		ready, err := observePriorServingNFS(window, desired)
-		if err != nil {
-			setRecoveryStatus("held-nfs-observation-unknown")
-			return
-		} // unknown observation is HOLD, not permission
-		if ready {
-			break
+		pause := recoveryFast
+		if time.Since(started) >= recoveryWindow {
+			pause = recoverySlow
+			setRecoveryStatus(held)
 		}
 		select {
-		case <-window.Done():
-			setRecoveryStatus("held-nfs-retirement-timeout")
+		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-time.After(pause):
 		}
+		// The user's own Start or Stop takes over.
+		if latest, err := readServingDesired(); err == nil && latest.Revision != desired.Revision {
+			setRecoveryStatus("superseded")
+			return
+		}
+	}
+}
+
+const (
+	recoveryHeldByNFS     = "held-nfs-retirement-timeout"
+	recoveryHeldByUnknown = "held-nfs-observation-unknown"
+	recoveryHeldByOwner   = "held-original-owner-unavailable"
+)
+
+// resumeServingNow makes one attempt. It returns what holds the volume when a
+// later attempt can succeed, and "" when the matter is over.
+func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string {
+	ready, err := observePriorServingNFS(ctx, desired)
+	if err == nil && !ready {
+		// Every attempt asks the helper again: one refusal, for example while
+		// the killed service's connection still counts, must not decide.
+		if settleEarlierNFS(ctx, desired.Config.MountPoint) {
+			ready, err = observePriorServingNFS(ctx, desired)
+		}
+	}
+	if err != nil {
+		return recoveryHeldByUnknown // unknown observation is HOLD, not permission
+	}
+	if !ready {
+		return recoveryHeldByNFS
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
 	if ctx.Err() != nil {
-		return
+		return ""
 	}
 	current, err := readServingDesired()
 	if err != nil || current.Revision != desired.Revision || current.Desired != "running" ||
 		current.Config != desired.Config || current.Owner != desired.Owner || current.NFSPhase != desired.NFSPhase ||
 		!reflect.DeepEqual(current.NFSRecord, desired.NFSRecord) {
-		return
+		return ""
 	}
 	selected, err := inspectRecoveryOwner(current.Config)
 	if err == nil && selected != current.Owner || err != nil && !selectedOwnerAbandoned(current.Owner) {
-		setRecoveryStatus("held-original-owner-unavailable")
-		return
+		return recoveryHeldByOwner
 	}
 	// err != nil here means the original ended without retirement (crash,
 	// kill, power loss, reboot). The recovery Start selects a successor.
@@ -217,20 +256,28 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 	}
 	// The inventory may change while owner inspection crosses a socket. The
 	// second observation fences admission against a newly occupied NFS path.
-	ready, err := observePriorServingNFS(window, current)
-	if err != nil || !ready {
-		return
+	ready, err = observePriorServingNFS(ctx, current)
+	if err != nil {
+		return recoveryHeldByUnknown
+	}
+	if !ready {
+		return recoveryHeldByNFS
 	}
 	admitted, err := admitServingRecovery(current)
 	if err != nil {
 		setRecoveryStatus("held-recovery-admission")
-		return
+		return ""
 	}
 	setRecoveryStatus("resuming")
 	if err := startRecoveryEngine(admitted); err != nil {
 		// The durable recovering state intentionally prevents another replay.
 		setRecoveryStatus("held-replacement-start")
-		return
+		return ""
 	}
 	setRecoveryStatus("resumed")
+	if reason := settleReason(); reason != "" {
+		jmlog.Info("the volume came back by itself; earlier tries had failed", "last_reason", reason)
+		clearSettleReason()
+	}
+	return ""
 }

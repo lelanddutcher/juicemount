@@ -590,6 +590,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.reply(toApplicationShouldTerminate: true)
             } else {
                 NFSBridge.appLog("quit: shutdown incomplete reason=\(outcome.reason) detail=\(outcome.detail)")
+                if outcome.reason == .uploadsPending {
+                    // Nothing was changed. Offer the usual choice with numbers.
+                    let metricsAddr = self.server?.preferences.metricsAddr ?? "127.0.0.1:11050"
+                    let sp = await Task.detached { NFSBridge.spoolStatus(metricsAddr: metricsAddr) }.value
+                    if let sp, sp.safetyState == .pending {
+                        self.quitCheckInFlight = true
+                        self.presentQuitPendingAlert(sp, metricsAddr: metricsAddr)
+                        return
+                    }
+                }
                 self.presentIncompleteShutdownAlert(outcome, ejectNote: ejectNote)
             }
         }

@@ -52,7 +52,7 @@ int jm_ud_listen(const char *name, int listener) {
 			xpc_connection_cancel(peer);
 		});
 		int ok = jmUnmountdPeerOpen(listener, id, (uintptr_t)peer,
-			(uint32_t)xpc_connection_get_euid(peer), (int)xpc_connection_get_asid(peer));
+			(uint32_t)xpc_connection_get_euid(peer), (int)xpc_connection_get_asid(peer), (int)xpc_connection_get_pid(peer));
 		xpc_connection_activate(peer);
 		if (!ok) xpc_connection_cancel(peer);
 	});
@@ -108,6 +108,20 @@ int jm_ud_static_satisfies(const char *path, int is_dir, const char *requirement
 	if (st == errSecSuccess) {
 		st = SecStaticCodeCheckValidity(code, kSecCSDefaultFlags | kSecCSCheckAllArchitectures, req);
 	}
+	if (req != NULL) CFRelease(req);
+	CFRelease(code);
+	return (int)st;
+}
+
+int jm_ud_self_satisfies(const char *requirement) {
+	SecCodeRef code = NULL;
+	OSStatus st = SecCodeCopySelf(kSecCSDefaultFlags, &code);
+	if (st != errSecSuccess) return (int)st;
+	CFStringRef s = jm_ud_cfstr(requirement);
+	SecRequirementRef req = NULL;
+	st = s ? SecRequirementCreateWithString(s, kSecCSDefaultFlags, &req) : -1;
+	if (s != NULL) CFRelease(s);
+	if (st == errSecSuccess) st = SecCodeCheckValidity(code, kSecCSDefaultFlags, req);
 	if (req != NULL) CFRelease(req);
 	CFRelease(code);
 	return (int)st;

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
+	"github.com/lelanddutcher/juicemount/internal/procid"
 )
 
 const protocolVersion = 1
@@ -41,7 +42,8 @@ type request struct {
 }
 type rootCustody interface {
 	FSID() [2]int32
-	Detach() error
+	Detach() error     // ordinary; for a server that answers
+	DetachDead() error // forced; see mountbroker.DescriptorRetirementCustody
 	Close() error
 }
 
@@ -172,12 +174,71 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return runWithOpen(args[0], args[1], args[2], args[3], args[4], stdin, stdout, openNativeRoot)
 }
 func runWithOpen(session, boot, operation, path, source string, stdin io.Reader, stdout io.Writer, open func(string, string) (rootCustody, error)) int {
-	return runWithOpenAndCreator(session, boot, operation, path, source, stdin, stdout, open, mountbroker.LocalCreator)
+	return runWithOpenAndCreator(session, boot, operation, path, source, stdin, stdout, open,
+		custodianCreator(mountbroker.LocalCreator, os.Getppid, procid.Of(os.Getppid()).Gone))
+}
+
+// custodianCreator adds the proof that the service is dead. The service starts
+// its custodian itself, and the NFS server runs in the service's process. Two
+// facts prove it, and the end of the command pipe alone is none of them:
+//
+//   - The parent is launchd (process 1). macOS does that only at the very end of
+//     the service.
+//   - ended: the service's process is ending. One of its threads can wait for its
+//     own dead mount. Then it hangs in that state, keeps its children and its
+//     side of the pipe, and only the forced unmount lets it go.
+func custodianCreator(local func() (mountbroker.Creator, error), parent func() int, ended func() bool) func() (mountbroker.Creator, error) {
+	return func() (mountbroker.Creator, error) {
+		creator, err := local()
+		creator.ServiceDead = func() bool { return parent() == 1 || ended() }
+		return creator, err
+	}
 }
 func runWithOpenAndCreator(session, boot, operation, path, source string, stdin io.Reader, stdout io.Writer, open func(string, string) (rootCustody, error), makeCreator func() (mountbroker.Creator, error)) int {
 	return runWithOpenAndCreatorHold(session, boot, operation, path, source,
 		stdin, stdout, open, makeCreator, holdLostControl)
 }
+
+type requestFrame struct {
+	req request
+	err error
+}
+
+// requestFrames reads the command pipe beside the loop, up to its first error.
+func requestFrames(stdin io.Reader) <-chan requestFrame {
+	frames := make(chan requestFrame)
+	go func() {
+		r := bufio.NewReaderSize(stdin, maxArmFrame+1)
+		for {
+			var f requestFrame
+			f.err = readRequestFrame(r, &f.req)
+			frames <- f
+			if f.err != nil {
+				return
+			}
+		}
+	}()
+	return frames
+}
+
+// servicePoll is the pause between two looks at the service.
+var servicePoll = time.Second
+
+// nextRequest waits for a command. A service that hangs in its end keeps the
+// pipe open, so its proven death counts as the end of the pipe.
+func nextRequest(frames <-chan requestFrame, serviceDead func() bool) (request, error) {
+	for {
+		select {
+		case f := <-frames:
+			return f.req, f.err
+		case <-time.After(servicePoll):
+			if serviceDead() {
+				return request{}, io.EOF
+			}
+		}
+	}
+}
+
 func runWithOpenAndCreatorHold(session, boot, operation, path, source string, stdin io.Reader, stdout io.Writer, open func(string, string) (rootCustody, error), makeCreator func() (mountbroker.Creator, error), hold func()) int {
 	var armed *mountbroker.ArmedDescriptorRetirement
 	emit := func(id uint64, state string, fsid [2]int32) {
@@ -197,14 +258,15 @@ func runWithOpenAndCreatorHold(session, boot, operation, path, source string, st
 		return 78
 	}
 	emit(0, "root_admitted", root.FSID())
-	r := bufio.NewReaderSize(stdin, maxArmFrame+1)
+	frames := requestFrames(stdin)
 	detached := false
-	normalDetachAttempted := false
+	serviceDead := func() bool { return false } // until it is armed
 	var last uint64
 	for {
-		var req request
-		readErr := readRequestFrame(r, &req)
-		if readErr == io.EOF && armed != nil && !detached && !normalDetachAttempted {
+		req, readErr := nextRequest(frames, serviceDead)
+		// Also after an ordinary detach that failed: it has returned, so nothing
+		// of it is left in the kernel, and Cleanup checks the mount again.
+		if readErr == io.EOF && armed != nil && !detached {
 			if err := armed.Cleanup(context.Background()); err != nil {
 				hold()
 			}
@@ -231,6 +293,9 @@ func runWithOpenAndCreatorHold(session, boot, operation, path, source string, st
 			if err != nil {
 				hold()
 			}
+			if creator.ServiceDead != nil {
+				serviceDead = creator.ServiceDead
+			}
 			// A failed acknowledgment does not imply controller death. Keep the
 			// original descriptor and continue reading the original stdin.
 			_ = writeFrame(stdout, event{Version: protocolVersion, Session: session,
@@ -241,7 +306,6 @@ func runWithOpenAndCreatorHold(session, boot, operation, path, source string, st
 				emit(req.ID, "already_detached", [2]int32{})
 				continue
 			}
-			normalDetachAttempted = true
 			if root.Detach() != nil {
 				emit(req.ID, "retained_retry", [2]int32{})
 				continue

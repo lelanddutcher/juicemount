@@ -10,6 +10,8 @@ enum ShutdownReason: Equatable {
     case fuseOrLinkRetained
     case fuseAdmissionPending
     case networkVolumesPermissionDenied
+    /// Refused before anything changed: the volume is still on.
+    case uploadsPending
     /// The engine sent a reason this build does not know, or none at all.
     case unknown(String)
 
@@ -20,6 +22,7 @@ enum ShutdownReason: Equatable {
         case "fuse_or_link_retained": self = .fuseOrLinkRetained
         case "fuse_admission_pending": self = .fuseAdmissionPending
         case "network_volumes_permission_denied": self = .networkVolumesPermissionDenied
+        case "uploads_pending": self = .uploadsPending
         default: self = .unknown(raw)
         }
     }
@@ -83,6 +86,11 @@ struct ShutdownMessage: Equatable {
                 title: "JuiceMount could not finish disconnecting",
                 body: "The cache filesystem or the JuiceMount Link connection is still in use. JuiceMount kept them open for a safe retry.",
                 offersPrivacySettings: false)
+        case .uploadsPending:
+            return ShutdownMessage(
+                title: "Uploads are not finished",
+                body: "Saved files are still on their way to the server. The volume stays on. Wait for the uploads, or use Stop everything: the files stay queued on this Mac and upload after the next Start.",
+                offersPrivacySettings: false)
         case .complete, .incomplete, .unknown:
             return ShutdownMessage(
                 title: "JuiceMount could not finish disconnecting",
@@ -100,6 +108,8 @@ struct ShutdownMessage: Equatable {
             return "Shutdown is incomplete: waiting for macOS to open the volume (a pending Network Volumes prompt or an unresponsive filesystem). Retry Stop."
         case .fuseOrLinkRetained:
             return "Shutdown is incomplete: the cache filesystem or Link is still in use. Retry Stop before starting again."
+        case .uploadsPending:
+            return "Uploads are not finished. The volume stays on."
         case .complete, .incomplete, .unknown:
             return "Shutdown is incomplete. Retry Stop before starting again."
         }

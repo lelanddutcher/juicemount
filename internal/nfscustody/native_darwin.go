@@ -11,8 +11,8 @@ static int jm_nfs_funmount_available(void) {
     if (__builtin_available(macOS 16.0, *)) return 1;
     return 0;
 }
-static int jm_nfs_funmount_fd(int fd) {
-    if (__builtin_available(macOS 16.0, *)) return funmount(fd, 0);
+static int jm_nfs_funmount_fd(int fd, int force) {
+    if (__builtin_available(macOS 16.0, *)) return funmount(fd, force ? MNT_FORCE : 0);
     errno = ENOTSUP;
     return -1;
 }
@@ -47,12 +47,26 @@ func sameMount(a, b unix.Statfs_t) bool {
 	return a.Fsid == b.Fsid && a.Flags == b.Flags && a.Owner == b.Owner &&
 		a.Fstypename == b.Fstypename && a.Mntonname == b.Mntonname && a.Mntfromname == b.Mntfromname
 }
-func (r *nativeRoot) Detach() error {
+func (r *nativeRoot) Detach() error     { return r.detach(false) }
+func (r *nativeRoot) DetachDead() error { return r.detach(true) }
+
+var funmount = func(fd int, force bool) error {
+	flag := C.int(0)
+	if force {
+		flag = 1
+	}
+	if rc, err := C.jm_nfs_funmount_fd(C.int(fd), flag); rc != 0 {
+		return err
+	}
+	return nil
+}
+
+func (r *nativeRoot) detach(force bool) error {
 	var current unix.Statfs_t
 	if err := unix.Fstatfs(r.fd, &current); err != nil || !sameMount(r.before, current) {
 		return errors.New("retained NFS descriptor identity changed")
 	}
-	if rc, err := C.jm_nfs_funmount_fd(C.int(r.fd)); rc != 0 {
+	if err := funmount(r.fd, force); err != nil {
 		return fmt.Errorf("descriptor NFS detach: %w", err)
 	}
 	return nil
