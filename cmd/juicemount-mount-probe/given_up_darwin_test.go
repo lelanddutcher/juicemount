@@ -110,14 +110,16 @@ func (w *nobodysWish) Leaving() bool {
 func TestAVolumeThatMacOSGaveUpComesBack(t *testing.T) {
 	rounds, _ := strconv.Atoi(os.Getenv("JM_GIVEN_UP_ROUNDS"))
 	if rounds == 0 {
-		t.Skip("set JM_GIVEN_UP_ROUNDS; it takes about a minute")
+		t.Skip("set JM_GIVEN_UP_ROUNDS; it takes about a minute, all rounds at once")
 	}
 	exe, _ := os.Executable()
 	probe := filepath.Join(filepath.Dir(exe), "juicemount-mount-probe")
 	for i := range rounds {
 		t.Run(strconv.Itoa(i+1), func(t *testing.T) {
 			t.Parallel()
-			v := newSuspendable(t, ",deadtimeout=5")
+			// The app has 300 s. It must be longer than the time between two looks, or
+			// no look finds the volume silent before it is gone.
+			v := newSuspendable(t, ",deadtimeout=20")
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			list, err := mounttable.SnapshotFromHelper(ctx, probe)
 			cancel()
