@@ -33,8 +33,7 @@ func TestNFSMountOptsKeepsIncidentDrivenOptions(t *testing.T) {
 		"timeo=400":      "QA-36: a CREATE stall past the ~60s budget aborted Finder copies with error 100060",
 		"retrans=2":      "bounds dead-server detection; inert under hard but load-bearing if hard is ever revisited",
 		"nonegnamecache": "a pre-push ENOENT must not mask a child already delivered into the local mirror",
-		"nolocks":        "we do not serve NLM",
-		"locallocks":     "locking is handled client-side",
+		"locallocks":     "locks between the programs of one Mac; the server has none",
 		"rsize=1048576":  "the loopback server and connection buffers support 1 MiB data replies",
 		"dsize=1048576":  "large Finder directories must not be fragmented into dozens of 32 KiB READDIRPLUS round trips",
 		"vers=3":         "the server speaks NFSv3",
@@ -43,6 +42,11 @@ func TestNFSMountOptsKeepsIncidentDrivenOptions(t *testing.T) {
 	for opt, why := range required {
 		if !hasOpt(opts, opt) {
 			t.Errorf("mount options lost %q\n  why it exists: %s\n  got: %s", opt, why, opts)
+		}
+	}
+	for _, opt := range []string{"nolocks", "nolock", "nolockd", "nonlm", "nolocallocks"} {
+		if hasOpt(opts, opt) {
+			t.Errorf("%s cancels locallocks: mount_nfs applies it last, and every lock is refused\n  got: %s", opt, opts)
 		}
 	}
 }

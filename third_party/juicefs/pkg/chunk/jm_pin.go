@@ -543,7 +543,7 @@ func (s *jmPinSet) total() int64 {
 // floor (both 0 when unknown). A variable for tests.
 var jmDiskRoom = func(s *cacheStore) (free, floor int64) {
 	usage := s.curFreeRatio()
-	return int64(float64(usage.br) * float64(usage.spaceCap)), int64(float64(s.freeRatio) * float64(usage.spaceCap))
+	return int64(float64(usage.br) * float64(usage.spaceCap)), int64(float64(s.freeRatio.Load()) * float64(usage.spaceCap))
 }
 
 // jmLimit is a store's cap on pinned bytes; disk is set when free disk

@@ -107,7 +107,7 @@ start_jm5() {
   "$LAB" exec sh -c 'rm -rf /var/jm && mkdir -p /var/jm/spool /jfs/roam/runs'
   # shellcheck disable=SC2016
   "$LAB" exec sh -c 'cd /var/jm && HOME=/var/jm JM_SPOOL_ENABLE=1 JM_SPOOL_DIR=/var/jm/spool JM_SPOOL_SIZE_GB=8 JM_NET_FORCE_CLASS=slow '"${ROAM_JM5_ENV:-}"' \
-    nohup '"$BIN"'/jm5 --redis "redis://admin:$META_PASSWORD@'"$PROXY"'/1" --replacement-recovery \
+    nohup '"$BIN"'/jm5 --redis "redis://admin@'"$PROXY"'/1" --replacement-recovery \
       --fuse-path /jfs --no-fuse --no-mount --listen 127.0.0.1:21049 --metrics-addr 127.0.0.1:21050 \
       --db /var/jm/metadata.db >/var/jm/jm5.log 2>&1 & echo $! > /var/jm/jm5.pid'
   for _ in $(seq 120); do

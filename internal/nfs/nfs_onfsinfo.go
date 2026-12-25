@@ -75,9 +75,8 @@ func onFSInfo(ctx context.Context, w *response, userHandle Handler) error {
 
 	res := defaultFSInfoResponse()
 
-	// TODO: these aren't great indications of support, really.
+	// No FSInfoPropertyLink: onLink refuses hard links.
 	if _, ok := fs.(billy.Symlink); ok {
-		res.Properties |= FSInfoPropertyLink
 		res.Properties |= FSInfoPropertySymlink
 	}
 	// TODO: if the nfs share spans multiple virtual mounts, may need

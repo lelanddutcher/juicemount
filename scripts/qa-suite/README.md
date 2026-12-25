@@ -5,7 +5,6 @@ A 3-hour pressure-test suite for JuiceMount that combines:
 - Synthetic IO benchmarks via `fio`
 - Concurrency stress tests
 - Failure injection (kill juicefs, toggle offline)
-- macOS network shaping (dnctl/pfctl: bandwidth, latency, packet loss, full block)
 - 20-minute endurance loop with memory/fd leak detection
 - HTTP control-plane stress
 
@@ -21,7 +20,7 @@ A 3-hour pressure-test suite for JuiceMount that combines:
 | 05 | metadata | 15 min | 5000-file flat dir, readdir storm, stat storm, deep tree, find, 8-way concurrent stat |
 | 06 | concurrency | 25 min | 16 parallel writers, 32 readers across 16 files, mixed 8R+8W, churn loop, tar archive round-trip |
 | 07 | failure | 20 min | SIGSTOP juicefs daemon, cancel mid-copy, pin/unpin cycle, force /sync |
-| 08 | netshape | 20 min | 5 Mbps cap, 200 ms latency, 5% packet loss, full backend block (auto-offline trigger + recovery) |
+| 08 | netshape | 1 min | Retired: it changes no network and tests no slow link. It names the tools that do, and looks whether the backend answers |
 | 09 | endurance | 25 min | 4 writers + 4 readers for 20 min, samples RSS / fd / RPC counters every 10s, fails on >50% RSS growth |
 | 10 | control-plane | 10 min | All HTTP endpoints (`/health`, `/metrics`, `/offline`, `/cache/status`, `/selftest`, `/sync`, `/pin`, `/unpin`, `/search`), 100-way parallel `/health` hammer |
 
@@ -51,7 +50,7 @@ Required: `curl`, `python3`, `md5`, `stat`, `dd`, `lsof` (all built-in on macOS)
 
 Optional: `ffmpeg` for media tests, `rsync` for incremental-sync test, `tar` for archive round-trip. Missing optional tools log `[WARN]` and skip their test.
 
-Phase 08 (netshape) needs **passwordless sudo** for `pfctl` and `dnctl` — if sudo prompts for a password, the phase warns and skips.
+Phase 08 (netshape) is retired. For a slow or lossy link use `test/perf/cellular_synthetic_acceptance.py` (no change of the Mac's network) or `scripts/netshape-dev.sh` (needs sudo, limits only the ports of JuiceMount).
 
 ## Env knobs
 
@@ -59,10 +58,9 @@ Phase 08 (netshape) needs **passwordless sudo** for `pfctl` and `dnctl` — if s
 |-----|---------|---------|
 | `MOUNT` | `/Volumes/zpool-dev` | NFS mount path to test against |
 | `JM_METRICS_ADDR` | `127.0.0.1:11050` | JuiceMount HTTP metrics endpoint; the suite reads the control token by itself |
-| `JM_QA_NAS_IP` | *(required for 08-netshape)* | NAS/backend IP used as the default shaping + Redis-block target |
-| `BACKEND_HOST` | `$JM_QA_NAS_IP` | Backend MinIO IP (for shaping target), if distinct from the NAS IP |
+| `JM_QA_NAS_IP` | *(none)* | NAS/backend IP; phase 08 looks whether it answers |
+| `BACKEND_HOST` | `$JM_QA_NAS_IP` | IP of the store, if it is another one |
 | `BACKEND_PORT` | `9000` | Backend MinIO port |
-| `REDIS_HOST` | `$JM_QA_NAS_IP` | Redis IP (08-netshape case 4), if distinct from the NAS IP |
 | `ENDURANCE_DURATION` | `1200` | Endurance phase length in seconds (1200 = 20 min) |
 | `ARTIFACTS_ROOT` | `/tmp/jm-qa-artifacts` | Artifact root |
 | `RUN_ID` | timestamp | Override the dated artifact subdir name |

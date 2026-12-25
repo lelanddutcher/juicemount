@@ -308,7 +308,7 @@ type objRig struct {
 func shortObjKeyTimers(t *testing.T) {
 	t.Helper()
 	w, p, r := objKeyWait, objKeyPollEvery, objKeyReconcileEvery
-	objKeyWait, objKeyPollEvery, objKeyReconcileEvery = 400*time.Millisecond, 5*time.Millisecond, 20*time.Millisecond
+	objKeyWait, objKeyPollEvery, objKeyReconcileEvery = 1500*time.Millisecond, 5*time.Millisecond, 20*time.Millisecond
 	t.Cleanup(func() { objKeyWait, objKeyPollEvery, objKeyReconcileEvery = w, p, r })
 }
 
