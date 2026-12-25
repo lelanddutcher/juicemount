@@ -152,6 +152,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, "edlab peer:", err)
 			os.Exit(1)
 		}
+	case "stream":
+		if err := streamLarge(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab stream:", err)
+			os.Exit(1)
+		}
 	case "summary":
 		if err := summary(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "edlab summary:", err)

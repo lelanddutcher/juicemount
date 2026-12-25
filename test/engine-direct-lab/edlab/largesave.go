@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -292,6 +294,7 @@ func (l *lab) startBeside() *besideLarge {
 	calls := l.dialNFS()
 	every(time.Second, func(n int) {
 		if volumeAway.Load() {
+			calls = nil // the next server has another export, and does not know these handles
 			return
 		}
 		if calls == nil {
@@ -667,22 +670,22 @@ func caseLargeKill(l *lab, r *result) {
 				went++
 			}
 		} else {
-			calls := l.dialNFS()
-			dir, err := calls.lookup(l.dir)
-			must(err, "the folder")
-			go func() { ended <- calls.stream(dir, w) }()
+			// The program is a process of its own: the NFS library crashes sometimes when its
+			// server dies, and took the results of the case with it.
+			cmd := exec.Command(os.Args[0], "stream", l.export, l.dir, w.name, fmt.Sprint(1000+i), fmt.Sprint(len(w.body)), fmt.Sprint(w.old != nil))
+			cmd.Dir = "/"
+			program := l.starter.start(cmd, "/var/ed-logs/program.log")
 			time.Sleep(moment)
 			unmountVol()
 			_ = syscall.Kill(l.serverPid(), syscall.SIGKILL)
 			<-l.exited
-			calls.conn.Close() // else the library connects again, and can crash on an old answer
+			_ = syscall.Kill(program, syscall.SIGKILL)
 			l.server, l.pid = nil, 0
 			eachProcess(func(pid, _ int, _, exe string) {
 				if strings.HasPrefix(exe, binDir+"/") && pid != os.Getpid() {
 					_ = syscall.Kill(pid, syscall.SIGKILL)
 				}
 			})
-			<-ended
 			if l.arm == "fuse" {
 				l.dropFuse()
 			}
@@ -747,6 +750,28 @@ func (c *nfsCalls) saveSmall(dir, name string, body []byte) error {
 	}
 	t := &timedCalls{}
 	return errors.Join(c.empty(fh), c.writeParts(t, fh, body, mib, 0, 1), c.commitOf(t, fh))
+}
+
+// streamLarge is the program of largekill: edlab stream EXPORT FOLDER NAME SEED BYTES OLD.
+func streamLarge(args []string) error {
+	if len(args) != 6 {
+		return errors.New("usage: edlab stream EXPORT FOLDER NAME SEED BYTES OLD")
+	}
+	seed, err1 := strconv.ParseUint(args[3], 10, 64)
+	size, err2 := strconv.Atoi(args[4])
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
+	w := &largeSave{name: args[2], body: content(seed, size)}
+	if args[5] == "true" {
+		w.old = []byte{}
+	}
+	calls := (&lab{export: args[0]}).dialNFS()
+	dir, err := calls.lookup(args[1])
+	if err != nil {
+		return err
+	}
+	return calls.stream(dir, w)
 }
 
 // stream writes the save of w with NFS calls of its own, with a COMMIT after each 8 MiB.
