@@ -3003,6 +3003,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		globalMonitor.SetNFSServerAddr(srv.Addr())
 		globalMonitor.SetNFSEjection(volumeEjection{flights})
 		srv.Handler().SetOnUnmounted(globalMonitor.NoteNFSGoodbye)
+		watchEjects()
 		globalMonitor.EnableNFSAbsentRemount(func() error {
 			if !mountNowInFlight.CompareAndSwap(false, true) {
 				return fmt.Errorf("mount already in flight")
@@ -4071,6 +4072,7 @@ func shutdownServerLocked(reason stopReason, allowPending bool) C.int {
 		return 0
 	}
 	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
+	beginOwnerStop()
 	_, wish, err := recordServingStop(reason)
 	if err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
@@ -4226,7 +4228,9 @@ func shutdownServerLocked(reason stopReason, allowPending bool) C.int {
 	}
 
 	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})
-	jmlog.Close()
+	if !servingProcessMode.Load() {
+		jmlog.Close() // the service goes on, and so does its log
+	}
 	return 1
 }
 

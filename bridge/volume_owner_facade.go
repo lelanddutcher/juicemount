@@ -541,9 +541,14 @@ func (f *ownerFacade) transportStatus() (string, uint64, uint64) {
 }
 
 func (f *ownerFacade) stop(id string) (volumeOwnerReceipt, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel, err := ownerStopContext()
+	if err != nil {
+		return volumeOwnerReceipt{}, err
+	}
 	defer cancel()
-	return selectedOwnerOperation(ctx, f.client.path, f.intent, "stop", id, nil, nil)
+	r, err := selectedOwnerOperation(ctx, f.client.path, f.intent, "stop", id, nil, nil)
+	noteOwnerSilent(ctx, err)
+	return r, err
 }
 
 func cachePolicyFromOwner(r volumeOwnerReceipt) {

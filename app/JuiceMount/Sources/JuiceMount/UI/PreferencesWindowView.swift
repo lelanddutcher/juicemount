@@ -1080,22 +1080,22 @@ struct PreferencesWindowView: View {
     }
 
     private func chooseMountPoint() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = URL(fileURLWithPath: "/Volumes")
-        if panel.runModal() == .OK, let url = panel.url {
-            preferences.mountPoint = url.path
+        FilePanels.open(mountPoint: preferences.mountPoint) { panel in
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+            panel.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+        } chosen: {
+            preferences.mountPoint = $0[0].path
         }
     }
 
     private func chooseDBPath() {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.database]
-        panel.nameFieldStringValue = "metadata.db"
-        if panel.runModal() == .OK, let url = panel.url {
-            preferences.dbPath = url.path
+        FilePanels.save(mountPoint: preferences.mountPoint) { panel in
+            panel.allowedContentTypes = [.database]
+            panel.nameFieldStringValue = "metadata.db"
+        } chosen: {
+            preferences.dbPath = $0.path
         }
     }
 
@@ -1254,54 +1254,8 @@ struct PreferencesWindowView: View {
 
     // MARK: - Diagnostics export
 
-    /// Same flow as the popover's exporter: NSSavePanel suggesting a
-    /// timestamped name on the Desktop, gathering work off the main thread.
     private func exportDiagnostics() {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = DiagnosticsExporter.suggestedFilename()
-        panel.title = "Export JuiceMount Diagnostics"
-        panel.message = "Save a zipped bundle of logs, metrics, and system state for support."
-        if let desktop = FileManager.default
-            .urls(for: .desktopDirectory, in: .userDomainMask)
-            .first
-        {
-            panel.directoryURL = desktop
-        }
-        panel.allowedContentTypes = [.zip]
-        panel.canCreateDirectories = true
-
-        guard panel.runModal() == .OK, let destination = panel.url else {
-            return
-        }
-
-        // Capture on MainActor before the detached hop (preferences is
-        // MainActor-isolated).
-        let metricsAddr = server.preferences.metricsAddr
-        Task.detached(priority: .userInitiated) {
-            let exporter = DiagnosticsExporter(metricsAddr: metricsAddr)
-            do {
-                try await exporter.export(to: destination)
-                await MainActor.run {
-                    let alert = NSAlert()
-                    alert.messageText = "Diagnostics exported"
-                    alert.informativeText = "Saved to \(destination.path)"
-                    alert.alertStyle = .informational
-                    alert.addButton(withTitle: "Reveal in Finder")
-                    alert.addButton(withTitle: "OK")
-                    if alert.runModal() == .alertFirstButtonReturn {
-                        NSWorkspace.shared.activateFileViewerSelecting([destination])
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    let alert = NSAlert()
-                    alert.messageText = "Export failed"
-                    alert.informativeText = error.localizedDescription
-                    alert.alertStyle = .warning
-                    alert.runModal()
-                }
-            }
-        }
+        DiagnosticsExport.start(mountPoint: server.preferences.mountPoint, metricsAddr: server.preferences.metricsAddr)
     }
 }
 

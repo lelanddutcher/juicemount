@@ -2,9 +2,11 @@ package health
 
 import (
 	"bytes"
+	"context"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,13 +14,18 @@ import (
 )
 
 type fakeEjection struct {
-	held, ejected bool
-	listed        []bool
-	why           string
+	held, ejected           bool
+	leaving, silent, writes atomic.Bool
+	listed                  []bool
+	why                     string
 }
 
-func (f *fakeEjection) Held() bool        { return f.held }
-func (f *fakeEjection) Ejected() bool     { return f.ejected }
+func (f *fakeEjection) Held() bool    { return f.held }
+func (f *fakeEjection) Ejected() bool { return f.ejected }
+func (f *fakeEjection) Kernel() (known, silent bool) {
+	return f.leaving.Load(), f.silent.Load()
+}
+func (f *fakeEjection) Waits() bool       { return f.writes.Load() }
 func (f *fakeEjection) Listed(there bool) { f.listed = append(f.listed, there) }
 func (f *fakeEjection) Eject(why string)  { f.ejected, f.why = true, why }
 
@@ -111,6 +118,49 @@ func TestAnEjectIsRespectedAndADroppedMountComesBack(t *testing.T) {
 				m.look(ComponentStatus{Message: "stale: mount table unreadable", nfsObserverUnavailable: true})
 			}
 		}, true},
+
+		{"Finder's eject of a volume that does not answer", func(m *ejectMonitor) { m.well(); m.stuck(); m.NoteNFSEjectAsked(); m.stuck() }, true},
+		{"Finder's eject, then the kernel gives the volume up", func(m *ejectMonitor) {
+			m.stuck()
+			m.NoteNFSEjectAsked()
+			m.wish.leaving.Store(true)
+			m.gone()
+			m.standStill(330 * time.Second)
+			m.wish.leaving.Store(false)
+		}, true},
+		{"Finder's eject of a stuck volume was refused, and macOS drops it later", func(m *ejectMonitor) {
+			m.NoteNFSEjectAsked()
+			m.presence.asked = time.Now().Add(-ejectNoticeAge)
+			m.stuck()
+		}, false},
+
+		{"umount of a volume whose server is silent", func(m *ejectMonitor) { m.wish.silent.Store(true); m.well(); m.NoteNFSGoodbye() }, true},
+		{"the server was silent, healthy since", func(m *ejectMonitor) {
+			m.wish.silent.Store(true)
+			m.well()
+			m.wish.silent.Store(false)
+			m.well()
+		}, true},
+		{"umount of a volume while a WRITE waits, seen during a stat", func(m *ejectMonitor) {
+			m.well()
+			m.wish.leaving.Store(true)
+			m.look(ComponentStatus{Message: nfsMsgNotMounted, nfsWentSilent: true})
+			m.wish.leaving.Store(false)
+		}, true},
+		{"Finder's eject, over during a stat", func(m *ejectMonitor) {
+			m.well()
+			m.NoteNFSEjectAsked()
+			m.look(ComponentStatus{Message: nfsMsgNotMounted, nfsWentSilent: true})
+		}, true},
+		{"the server was silent, macOS answered from its cache, then dropped it", func(m *ejectMonitor) {
+			m.well()
+			m.wish.silent.Store(true)
+			m.well()
+		}, false},
+		{"macOS gives it up during the first stat without an answer", func(m *ejectMonitor) {
+			m.well()
+			m.look(ComponentStatus{Message: nfsMsgNotMounted, nfsWentSilent: true})
+		}, false},
 
 		{"the service stood still", func(m *ejectMonitor) { m.well(); m.standStill(330 * time.Second) }, false},
 		{"the service stood still, then an unreadable list of mounts", func(m *ejectMonitor) {
@@ -287,5 +337,95 @@ func TestTheEjectionHearsWhetherTheMountIsListed(t *testing.T) {
 	m.gone()
 	if want := []bool{true, false, true}; !slices.Equal(m.wish.listed, want) {
 		t.Fatalf("heard %v, want %v", m.wish.listed, want)
+	}
+}
+
+// The unmount runs and can still be refused: no decision, and no mount over it.
+func TestAnUnmountThatRunsIsNoEjectYet(t *testing.T) {
+	m := newEjectMonitor(t)
+	m.well()
+	m.wish.leaving.Store(true)
+	if m.mountsAgain() || m.wish.ejected {
+		t.Fatalf("ejected=%v, or mounted over the unmount", m.wish.ejected)
+	}
+	if want := []bool{true, false}; !slices.Equal(m.wish.listed[:2], want) {
+		t.Fatalf("a WRITE holds the unmount: %v", m.wish.listed)
+	}
+	m.wish.leaving.Store(false)
+	m.well() // macOS has refused it
+	if m.wish.ejected || !m.wish.listed[len(m.wish.listed)-1] {
+		t.Fatalf("after the refusal: ejected=%v %v", m.wish.ejected, m.wish.listed)
+	}
+}
+
+// Between macOS's question and the unmount the mount is still in the list. A look in
+// that time must not let WRITEs wait again.
+func TestALookAfterTheQuestionLetsNoWriteWait(t *testing.T) {
+	m := newEjectMonitor(t)
+	m.well()
+	m.NoteNFSEjectAsked()
+	m.well()
+	if want := []bool{true}; !slices.Equal(m.wish.listed, want) {
+		t.Fatalf("%v, want %v", m.wish.listed, want)
+	}
+	m.presence.asked = time.Now().Add(-ejectNoticeAge) // another program objected
+	m.well()
+	if want := []bool{true, true}; !slices.Equal(m.wish.listed, want) {
+		t.Fatalf("%v, want %v", m.wish.listed, want)
+	}
+}
+
+// umount(8) asks nobody. While a WRITE waits, the list is looked at more often.
+func TestAnUnmountThatAskedNobodyIsSeenSoon(t *testing.T) {
+	m := newEjectMonitor(t)
+	oldLooks, oldListed := unmountLooks, nfsListed
+	t.Cleanup(func() { unmountLooks, nfsListed = oldLooks, oldListed })
+	unmountLooks = time.Millisecond
+	var looks atomic.Int32
+	var there atomic.Bool
+	there.Store(true)
+	nfsListed = func(string, time.Duration) (bool, error) { looks.Add(1); return there.Load(), nil }
+	heard := make(chan bool, 100)
+	m.SetNFSEjection(tellingEjection{m.wish, heard})
+	run := func(until func() bool) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { m.watchForUnmount(ctx); close(done) }()
+		for end := time.Now().Add(10 * time.Second); !until() && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+		<-done
+		if !until() {
+			t.Fatal("not seen")
+		}
+	}
+	begin := time.Now()
+	run(func() bool { return time.Since(begin) > 30*time.Millisecond })
+	if looks.Load() != 0 {
+		t.Fatal("it looks although no WRITE waits")
+	}
+	m.wish.writes.Store(true)
+	run(func() bool { return looks.Load() > 3 })
+	if len(heard) != 0 {
+		t.Fatal("the WRITEs of a volume that is there were ended")
+	}
+	there.Store(false)
+	run(func() bool { return len(heard) > 0 })
+	if <-heard {
+		t.Fatal("listed")
+	}
+}
+
+type tellingEjection struct {
+	*fakeEjection
+	heard chan bool
+}
+
+func (f tellingEjection) Listed(there bool) {
+	select {
+	case f.heard <- there:
+	default:
 	}
 }

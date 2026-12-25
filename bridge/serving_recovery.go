@@ -278,8 +278,21 @@ var recoveryPauses = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time
 // appStartFailed wakes the recovery after the app's own Start at its launch.
 var appStartFailed = make(chan struct{}, 1)
 
+// openServiceLog: a Start opens the log, but the service works before it: it finishes
+// a stop, or brings a volume back. Those lines went nowhere.
+func openServiceLog() {
+	r, err := readServingDesired()
+	if err != nil || r.Config.LogFile == "" {
+		return
+	}
+	if err := jmlog.Init(jmlog.Config{LogFile: r.Config.LogFile, Level: jmlog.ParseLevel(r.Config.LogLevel)}); err != nil {
+		jmlog.Warn("the log file does not open before the start of the volume", "error", err.Error())
+	}
+}
+
 // serveRecovery is the one worker of the service that brings the volume back.
 func serveRecovery(ctx context.Context) {
+	openServiceLog()
 	resumeConfirmedServingOnce(ctx)
 	firstRecoveryOver()
 	bringBackAfterQuit(ctx) // the last service died after a Quit that did not end the app

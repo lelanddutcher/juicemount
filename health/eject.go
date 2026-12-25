@@ -1,6 +1,7 @@
 package health
 
 import (
+	"context"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -15,6 +16,8 @@ import (
 //   - The NFS client said goodbye (the UMNT request): an ordinary unmount, which
 //     somebody asked for. macOS does not send it for a mount that it drops or
 //     that is force-ejected.
+//   - macOS asked before the unmount (internal/ejectwatch): Finder and diskutil do
+//     that, also for a volume that no longer answers. Somebody asked for it.
 //   - The volume did not answer at the last look before it went away (a dead or
 //     stuck server, "Disconnect" in the macOS dialog): macOS dropped it.
 //   - The Mac slept since the last look: macOS dropped it at the wake-up.
@@ -41,11 +44,22 @@ type NFSEjection interface {
 	// Listed: whether the mount is in the kernel's list. macOS takes it out when an
 	// unmount begins, and the unmount may still wait for an answer of ours.
 	Listed(bool)
+	// Kernel is the kernel's own word about our mount. known: it has the mount and
+	// has not given it up. For a mount that has left the list this means that its
+	// unmount still runs; macOS can refuse it at the end, and then the mount is back.
+	// silent: the server has stopped answering.
+	Kernel() (known, silent bool)
+	// Waits: a WRITE waits for room in the local buffer. An unmount waits for it.
+	Waits() bool
 }
 
 // ejectNoticeAge: the UMNT request comes before the mount leaves the kernel's
 // list, so a look between the two still finds the volume.
 const ejectNoticeAge = 15 * time.Second
+
+// unmountLooks lie between two looks at the kernel's list while a WRITE waits.
+// umount(8) does not ask anybody before it begins.
+var unmountLooks = 2 * time.Second
 
 // sleptEnough is the shortest sleep that counts.
 const sleptEnough = time.Second
@@ -64,6 +78,7 @@ type nfsPresence struct {
 	answered  bool // a mount was there and answered at the last look
 	slept     time.Duration
 	goodbye   time.Time     // the last UMNT request
+	asked     time.Time     // macOS asked whether somebody may eject the volume
 	ownDetach bool          // JuiceMount retired a dead mount
 	stood     time.Duration // no look for this long since; 0: the looks went on
 	told      bool          // the log says how it went away
@@ -100,12 +115,12 @@ func (w wakeWatch) traces(now time.Time, p nfsPresence) []any {
 }
 
 type absenceEvidence struct {
-	answered, goodbye, slept, ownDetach, stoodStill bool
+	answered, goodbye, asked, slept, ownDetach, stoodStill bool
 }
 
 func (p nfsPresence) evidence(slept time.Duration) absenceEvidence {
 	return absenceEvidence{answered: p.answered, ownDetach: p.ownDetach, stoodStill: p.stood > 0,
-		goodbye: !p.goodbye.IsZero(), slept: slept-p.slept >= sleptEnough}
+		goodbye: !p.goodbye.IsZero(), asked: !p.asked.IsZero(), slept: slept-p.slept >= sleptEnough}
 }
 
 // ejected decides about a volume that is gone, and why.
@@ -115,6 +130,8 @@ func (e absenceEvidence) ejected() (bool, string) {
 		return false, "JuiceMount ended a dead mount"
 	case e.goodbye:
 		return true, "somebody unmounted it"
+	case e.asked:
+		return true, "somebody ejected it"
 	case !e.answered: // or it was not mounted yet
 		return false, "it had stopped answering"
 	case e.stoodStill:
@@ -148,6 +165,39 @@ func (m *HealthMonitor) NoteNFSGoodbye() {
 	m.presence.goodbye = time.Now()
 }
 
+// NoteNFSEjectAsked: somebody ejects the volume, and macOS is about to unmount it.
+func (m *HealthMonitor) NoteNFSEjectAsked() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.presence.asked = time.Now()
+}
+
+// watchForUnmount ends the wait of a WRITE for an unmount that asked nobody. The
+// ordinary look comes every 10 s, and later when the servers are silent.
+func (m *HealthMonitor) watchForUnmount(ctx context.Context) {
+	ticker := time.NewTicker(unmountLooks)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		m.mu.Lock()
+		e, point := m.ejection, m.cfg.NFSMountPoint
+		m.mu.Unlock()
+		if e == nil || point == "" || !e.Waits() || !e.Held() {
+			continue
+		}
+		if mounted, err := nfsListed(point, NFSStatTimeout); err == nil && !mounted && e.Held() {
+			e.Listed(false)
+		}
+	}
+}
+
+// nfsListed is mountTableHas (a test seam).
+var nfsListed = mountTableHas
+
 // noteNFSLook sees when this process stood still, between two looks or inside
 // one. It runs for every look, also while the remounts are paused.
 func (m *HealthMonitor) noteNFSLook(st ComponentStatus) {
@@ -174,18 +224,32 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 	now, slept := time.Now(), sleptSoFar()
 	absent := !st.Healthy && st.Message == nfsMsgNotMounted
 	m.mu.Lock()
-	m.wake.look(now, slept)
 	e := m.ejection
+	m.mu.Unlock()
+	answered := st.Healthy
+	if answered && e != nil && e.Held() {
+		// macOS answers a stat of the mount point from its cache while the server is
+		// silent. The kernel knows better.
+		_, silent := e.Kernel()
+		answered = !silent
+	}
+	m.mu.Lock()
+	m.wake.look(now, slept)
 	if !absent {
+		soon := false                   // the unmount can still begin
 		if !st.nfsObserverUnavailable { // else: not known whether it is there
-			p := nfsPresence{answered: st.Healthy, slept: slept}
+			p := nfsPresence{answered: answered, slept: slept}
 			if now.Sub(m.presence.goodbye) < ejectNoticeAge {
 				p.goodbye = m.presence.goodbye
+			}
+			// Other programs are asked too, and an unmount can begin only then.
+			if soon = now.Sub(m.presence.asked) < ejectNoticeAge; soon {
+				p.asked = m.presence.asked
 			}
 			m.presence = p
 		}
 		m.mu.Unlock()
-		if e != nil && !st.nfsObserverUnavailable {
+		if e != nil && !st.nfsObserverUnavailable && !soon {
 			e.Listed(true)
 		}
 		return false
@@ -202,6 +266,15 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 		return false
 	}
 	e.Listed(false)
+	if known, _ := e.Kernel(); known {
+		return true // no decision yet, and no mount over it
+	}
+	if st.nfsWentSilent {
+		m.mu.Lock()
+		m.presence.answered = false
+		evidence, traces = m.presence.evidence(slept), m.wake.traces(now, m.presence)
+		m.mu.Unlock()
+	}
 	ejected, why := evidence.ejected()
 	if !ejected && evidence.stoodStill && !told {
 		time.Sleep(goodbyeWait)

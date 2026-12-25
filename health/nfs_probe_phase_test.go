@@ -3,6 +3,7 @@ package health
 import (
 	"errors"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,11 +23,12 @@ func TestNFSProbeTimeoutNamesLastObservedPhaseAndJoinsWorker(t *testing.T) {
 			m := New(Config{NFSMountPoint: "/owned/probe"})
 			entered := make(chan struct{})
 			release := make(chan struct{})
+			enter := sync.OnceFunc(func() { close(entered) })
 			var tableCalls atomic.Int32
 			deps := nfsProbeDeps{
 				stat: func(string) (os.FileInfo, error) {
 					if tc.holdStat {
-						close(entered)
+						enter()
 						<-release
 					}
 					return nil, nil
@@ -34,7 +36,7 @@ func TestNFSProbeTimeoutNamesLastObservedPhaseAndJoinsWorker(t *testing.T) {
 				mountTable: func(string, time.Duration) (bool, error) {
 					tableCalls.Add(1)
 					if !tc.holdStat {
-						close(entered)
+						enter()
 						<-release
 					}
 					return true, nil
@@ -59,10 +61,10 @@ func TestNFSProbeTimeoutNamesLastObservedPhaseAndJoinsWorker(t *testing.T) {
 			if status.Healthy || status.Message != tc.want {
 				t.Fatalf("timeout status = %#v, want unhealthy %q", status, tc.want)
 			}
-			if tableCalls.Load() != 1 {
-				// The stat-held worker reaches the table only after release; both
-				// cases must complete the original probe, not abandon it.
-				t.Fatalf("table calls after joined worker = %d, want 1", tableCalls.Load())
+			// After a stat that hung, the list is asked once more: an unmount may have
+			// begun in between.
+			if want := map[bool]int32{true: 2, false: 1}[tc.holdStat]; tableCalls.Load() != want {
+				t.Fatalf("table calls after joined worker = %d, want %d", tableCalls.Load(), want)
 			}
 		})
 	}
@@ -78,9 +80,10 @@ func TestNFSProbeResolvedOutcomesRemainAuthoritative(t *testing.T) {
 		wantHealthy bool
 		wantTable   bool
 	}{
-		{name: "missing stat", statErr: os.ErrNotExist, want: nfsMsgNotMounted},
-		{name: "stat error", statErr: errors.New("io"), want: "stale: io"},
+		{name: "missing stat", mounted: true, statErr: os.ErrNotExist, want: nfsMsgNotMounted, wantTable: true},
+		{name: "stat error", mounted: true, statErr: errors.New("io"), want: "stale: io", wantTable: true},
 		{name: "table error", tableErr: errors.New("query"), want: "stale: mount table unreadable: query", wantTable: true},
+		{name: "table error, no mount point", tableErr: errors.New("query"), statErr: os.ErrNotExist, want: nfsMsgNotMounted, wantTable: true},
 		{name: "absent mount", want: nfsMsgNotMounted, wantTable: true},
 		{name: "healthy", mounted: true, want: "ok", wantHealthy: true, wantTable: true},
 	}
@@ -127,5 +130,33 @@ func TestNFSProbeBusySuppressionStillCoversTableTimeout(t *testing.T) {
 	<-workerDone
 	if !status.Healthy || status.Message != "busy (heavy ingest)" {
 		t.Fatalf("busy timeout status changed: %#v", status)
+	}
+}
+
+// An unmount that waits for a WRITE: the mount has left the list, and a stat of the
+// mount point hangs until the unmount ends. The list decides, before and after.
+func TestAnUnmountUnderWayIsNotAVolumeThatDoesNotAnswer(t *testing.T) {
+	for name, listed := range map[string][]bool{
+		"it began before the look":   {false},
+		"it began during the stat":   {true, false},
+		"during the stat of a drain": {true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := New(Config{NFSMountPoint: "/owned/probe"})
+			if name == "during the stat of a drain" {
+				m.SetDrainProbe(func() (int64, time.Duration) { return 1, 0 })
+			}
+			release := make(chan struct{})
+			var looks atomic.Int32
+			st, done := m.checkNFSWithProbe(nfsProbeDeps{
+				stat:       func(string) (os.FileInfo, error) { <-release; return nil, nil },
+				mountTable: func(string, time.Duration) (bool, error) { return listed[looks.Add(1)-1], nil },
+			}, 50*time.Millisecond)
+			close(release)
+			<-done
+			if st.Healthy || st.Message != nfsMsgNotMounted || st.nfsWentSilent != (len(listed) == 2) {
+				t.Fatalf("%+v", st)
+			}
+		})
 	}
 }
