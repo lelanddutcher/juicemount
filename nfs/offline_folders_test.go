@@ -6,7 +6,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -389,6 +391,7 @@ func TestDateOfAFolderWhoseNamesChanged(t *testing.T) {
 	a.onServer("/from/x", moveOld)
 	a.onServer("/from/stays", moveOld)
 	a.onServer("/less/y", moveOld)
+	nextSecond()
 	a.offline()
 	a.steps(stepMove("from/x", "to/x"), stepMove("less/y", "less/z"), stepRemove("less/z"))
 	if err := (&juiceFS{handler: a.srv.Handler()}).Symlink("x", "link/l"); err != nil {
@@ -397,12 +400,47 @@ func TestDateOfAFolderWhoseNamesChanged(t *testing.T) {
 	for _, dir := range []string{"from", "to", "less", "link"} {
 		a.setDate(dir, chosenDate)
 	}
+	a.looksLate()
 	a.online()
 	a.arrives()
 	for _, dir := range []string{"from", "to", "less", "link"} {
 		if _, date, _ := a.has(dir); !date.Equal(chosenDate) {
 			t.Errorf("the server has %s with %v, want %v", dir, date, chosenDate)
 		}
+	}
+}
+
+// nextSecond waits for it. This Mac knows a date by its second only: a change by the app in
+// the second in which the folder was made would look like the date that it knew.
+func nextSecond() { time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second))) }
+
+// looksLate holds back the look at everything that waits, so that a change of a folder on
+// the server finds only the look that it makes itself.
+func (a *offlineApp) looksLate() {
+	a.drainer.attrsNotBefore.Store(time.Now().Add(700 * time.Millisecond).UnixNano())
+}
+
+// A stop in the middle of an upload leaves a hidden file on the server. The app removes it
+// after the next start, and that moves the date of its folder.
+func TestDateOfAFolderWithTheRestOfAnUpload(t *testing.T) {
+	a := startOfflineApp(t)
+	a.hasFolder("d")
+	a.onServer("/d/x", moveOld)
+	instance, _ := a.drainer.instanceID()
+	rest := filepath.Join(a.nas, "d", fmt.Sprintf("%s%s-1-%x-1-x", drainStagePrefix, instance, time.Now().Add(-time.Hour).UnixNano()))
+	if err := errors.Join(os.WriteFile(rest, moveTag, 0o644), a.spool.Meta().NoteStageDir("d", time.Now().UnixNano())); err != nil {
+		t.Fatal(err)
+	}
+	nextSecond()
+	a.offline()
+	a.setDate("d", chosenDate)
+	a.restart()
+	a.looksLate()
+	a.online()
+	untilTrue(t, "the rest of the upload goes away", func() bool { a.send(); _, err := os.Lstat(rest); return os.IsNotExist(err) })
+	a.arrives()
+	if _, date, _ := a.has("d"); !date.Equal(chosenDate) {
+		t.Errorf("the server has the folder with %v, want %v", date, chosenDate)
 	}
 }
 
@@ -515,10 +553,6 @@ func TestMacOSFilesLeaveNothingWaiting(t *testing.T) {
 func TestSavesGoBeforeWaitingFolders(t *testing.T) {
 	jfs, root, spool, d, fake := newSpooledMkdirFixture(t)
 	reservedNumbers(t, jfs, root, fake)
-	d.dirInodes.ctl.testExchange = func(msg []byte, n int) ([]byte, error) {
-		time.Sleep(20 * time.Millisecond) // a distant server: 1,500 folders take 4 s and more
-		return fake.exchange(msg, n)
-	}
 	pin.SetOffline(true)
 	t.Cleanup(func() { pin.SetOffline(false) })
 	const folders = 1500
@@ -533,24 +567,49 @@ func TestSavesGoBeforeWaitingFolders(t *testing.T) {
 	if err := jfs.MkdirAll(last, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// The server is far away: after w it makes no more folders until go on. The order is
+	// counted and not timed, because the machine of a test can be slow.
+	var mu sync.Mutex
+	var order []string
+	goOn := make(chan struct{})
+	made := d.onDirMaterialized
+	d.SetOnDirMaterialized(func(name string, inode uint64) {
+		made(name, inode)
+		mu.Lock()
+		order = append(order, name)
+		mu.Unlock()
+		if name != "w" {
+			<-goOn
+		}
+	})
+	save := func(name string) {
+		simulateNFSCreateThenWrite(t, jfs, name, moveOld, 1<<20)
+		spool.sweepOnce(0)
+	}
+	arrives := func(name string) {
+		if !pollUntil(t, 20*time.Second, func() bool { _, err := os.Stat(filepath.Join(root, name)); return err == nil }) {
+			t.Errorf("%s did not arrive, %d folders wait", name, spool.pendingDirCount())
+		}
+	}
 	pin.SetOffline(false)
 	d.Start()
 	defer d.Stop(20 * time.Second)
-	time.Sleep(100 * time.Millisecond)
-	for _, name := range []string{"w/beside.mov", last + "/deep.mov"} {
-		begin := time.Now()
-		simulateNFSCreateThenWrite(t, jfs, name, moveOld, 1<<20)
-		spool.sweepOnce(0)
-		if !pollUntil(t, 20*time.Second, func() bool { _, err := os.Stat(filepath.Join(root, name)); return err == nil }) {
-			t.Fatalf("%s did not arrive", name)
-		}
-		left := spool.pendingDirCount()
-		t.Logf("%s arrived after %v, %d folders waited", name, time.Since(begin).Round(time.Millisecond), left)
-		if left < folders/4 {
-			t.Errorf("%s waited for the folders: only %d are left", name, left)
-		}
+	save("w/beside.mov")
+	arrives("w/beside.mov") // while every folder that is on its way hangs
+	save(last + "/deep.mov")
+	mu.Lock()
+	before := len(order)
+	mu.Unlock()
+	close(goOn)
+	arrives(last + "/deep.mov")
+	mu.Lock()
+	after := slices.Index(order, last) - before
+	mu.Unlock()
+	// The ones that are on their way, and the ones that were chosen before the save came.
+	if after < 0 || after > 4*foldersAtOnce {
+		t.Errorf("%d folders were made before the one that the save needs", after)
 	}
-	if !pollUntil(t, 40*time.Second, func() bool { return spool.pendingDirCount() == 0 }) {
+	if !pollUntil(t, 60*time.Second, func() bool { return spool.pendingDirCount() == 0 }) {
 		t.Errorf("%d folders are left", spool.pendingDirCount())
 	}
 }

@@ -297,6 +297,23 @@ func (d *Drainer) foldersReady(rt drainRoute, names ...string) {
 	wg.Wait()
 }
 
+// folderReady looks at the folders above name, a path of the volume or below the mount,
+// before the app itself removes or renames something there. false: try again later.
+func (d *Drainer) folderReady(rt drainRoute, name string) bool {
+	if d.ns == nil || d.ns.store.CountWaitingAttrs() == 0 {
+		return true
+	}
+	rel, err := d.engineRel(name)
+	if err != nil {
+		return true // no change there either
+	}
+	d.foldersReady(rt, rel)
+	return len(d.unreadyAbove(rel)) == 0
+}
+
+// errFolderNotReady: see folderReady.
+var errFolderNotReady = errors.New("the rights and the date of its folder were not compared yet")
+
 // unreadyAbove returns what waits for the folders above name and was not compared with
 // the server yet.
 func (d *Drainer) unreadyAbove(name string) (out []metadata.WaitingAttrs) {
@@ -334,7 +351,7 @@ func (d *Drainer) attrsDue(name string, w metadata.WaitingAttrs, below bool) (mo
 		return
 	}
 	mode = w.SetsMode && !(closes(w) && (uploads || below))
-	date = w.SetsDate && !(w.Dir && uploads)
+	date = w.SetsDate && !(w.Dir && (uploads || d.stageIsLeftIn(name)))
 	return mode, date, mode || date || unasked(w)
 }
 

@@ -29,7 +29,10 @@ func settlesAlone(t *testing.T, d *Drainer) {
 	go func() {
 		defer close(ended)
 		for {
-			d.settleAttrs(d.nsRoute())
+			// Not settleAttrs: it adds to inFlight, and the test waits for that to be zero.
+			for _, w := range d.ns.store.ListWaitingAttrs() {
+				d.settleAttr(d.nsRoute(), d.attrName(w), w, false)
+			}
 			select {
 			case <-stop:
 				return
@@ -40,7 +43,6 @@ func settlesAlone(t *testing.T, d *Drainer) {
 	t.Cleanup(func() {
 		close(stop)
 		<-ended
-		pollUntil(t, 10*time.Second, func() bool { return !d.settlingAttrs.Load() })
 	})
 }
 

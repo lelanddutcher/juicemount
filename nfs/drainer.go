@@ -500,6 +500,7 @@ func (d *Drainer) Start() {
 	// H-8: the dispatcher sweeps the stages that an earlier process left
 	// (stage_sweep.go). Only stages made before this instant can be swept.
 	d.sweep.started = time.Now()
+	d.noteLeft()
 	d.inFlight.Add(1)
 	go func() {
 		defer d.inFlight.Done()
