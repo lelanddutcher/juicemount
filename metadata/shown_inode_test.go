@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -78,5 +79,222 @@ func TestShownInodeAfterManySaves(t *testing.T) {
 	row("y", 900) // renamed
 	if e := s.LookupByInode(100); e == nil || e.Path != "y" || e.Inode != 900 {
 		t.Errorf("after a rename the first number leads to %+v", e)
+	}
+}
+
+// A file that was made here has its local number for programs for good, over uploads,
+// renames and a teammate's changes, and it leads to the file.
+func TestShownInodeOfANewFile(t *testing.T) {
+	s, row := shownStore(t)
+	local := NewSyntheticInode()
+	shows := func(when, name string, inode uint64) {
+		t.Helper()
+		if got := s.ShownInode(inode); got != local {
+			t.Errorf("%s: %d is shown as %x, want %x", when, inode, got, local)
+		}
+		if e := s.LookupByInode(local); e == nil || e.Path != name {
+			t.Errorf("%s: the number leads to %+v", when, e)
+		}
+	}
+	row("x", local)
+	shows("new", "x", local)
+	s.NoteFileInode("x", local, 100)
+	shows("uploaded", "x", local) // the row's number
+	row("x", 100)
+	shows("the folder is read", "x", 100)
+	s.NoteFileInode("x", 100, 200)
+	shows("saved again, and the row is still the former one", "x", 100)
+	row("x", 200)
+	shows("saved again", "x", 200)
+	row("y", 200)
+	shows("renamed", "y", 200)
+
+	// A teammate's file at the name is another one.
+	row("y", 900)
+	if got := s.ShownInode(900); got != 900 {
+		t.Errorf("another file is shown as %x", got)
+	}
+}
+
+// Two names in the list never have one number, also when both are versions of a file
+// that was made here.
+func TestShownInodeOfTwoVersionsOfANewFile(t *testing.T) {
+	numbers := func(s *Store, names ...string) (out []uint64) {
+		for _, name := range names {
+			out = append(out, s.ShownInode(s.LookupByPath(name).Inode))
+		}
+		return out
+	}
+	t.Run("the save has the local row", func(t *testing.T) {
+		s, row := shownStore(t)
+		local := NewSyntheticInode()
+		row("x", local)
+		s.NoteFileInode("x", local, 100)
+		row("old", 100) // renamed there; x is still listed
+		if n := numbers(s, "x", "old"); n[0] != local || n[1] != 100 {
+			t.Errorf("x and old are shown as %x, want %x and 100", n, local)
+		}
+	})
+	t.Run("the save is uploaded as another file", func(t *testing.T) {
+		s, row := shownStore(t)
+		local := NewSyntheticInode()
+		row("x", local)
+		s.NoteFileInode("x", local, 100)
+		row("x", 100)
+		s.NoteFileInode("x", 100, 200)
+		row("x", 200)
+		row("old", 100)
+		if n := numbers(s, "x", "old"); n[0] != local || n[1] != 100 {
+			t.Errorf("x and old are shown as %x, want %x and 100", n, local)
+		}
+	})
+}
+
+// A local number counts only when programs saw the file under it. A handle that names a
+// path has one too, and the name can have shown the server's number before.
+func TestShownInodeIsTheFirstThatProgramsSaw(t *testing.T) {
+	s, row := shownStore(t)
+	row("x", 100)
+	handle, later := NewSyntheticInode(), NewSyntheticInode()
+	s.AdoptFileInode("x", handle, 100)
+	if got := s.ShownInode(100); got != 100 || !s.SameFile(handle, 100) {
+		t.Errorf("a file of the server is shown as %x", got)
+	}
+	first := NewSyntheticInode()
+	row("y", first)
+	s.NoteFileInode("y", first, 300)
+	row("y", later) // the same file under another local number
+	s.NoteFileInode("y", later, 300)
+	row("y", 300)
+	if got := s.ShownInode(300); got != first {
+		t.Errorf("the file is shown as %x, first as %x", got, first)
+	}
+}
+
+// Another client's event brought the row before the server's number was known.
+func TestShownInodeOfARowFromAnEvent(t *testing.T) {
+	s, row := shownStore(t)
+	local := NewSyntheticInode()
+	row("x", local)
+	s.RecordSyntheticHandle(local, "x") // a program looked it up
+	e := MakeEntry("x", false, 10, time.Now(), 100)
+	epoch, err := s.CaptureStoreEpoch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.bulkInsertBatchWithEpoch([]*Entry{e}, true, &epoch, nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ShownInode(100); got != local {
+		t.Errorf("the file is shown as %x, before as %x", got, local)
+	}
+}
+
+// The number of a new file leads to it also when only the durable row is left.
+func TestShownInodeOfANewFileWithoutTheCache(t *testing.T) {
+	s, row := shownStore(t)
+	local, apart := NewSyntheticInode(), NewSyntheticInode()
+	row("x", local)
+	s.NoteFileInode("x", local, 100)
+	row("x", 100)
+	row("save", 500)
+	s.mu.Lock()
+	s.noteApartLocked("former", apart, 500) // the inode is a save's; the number is not
+	s.mu.Unlock()
+	s.cacheEvicted.Store(true)
+	s.mu.Lock()
+	clear(s.inodeCache)
+	clear(s.pathCache)
+	s.mu.Unlock()
+	if e := s.LookupByInode(s.ShownInode(100)); e == nil || e.Path != "x" {
+		t.Errorf("the handle leads to %+v", e)
+	}
+	if e := s.LookupByInode(apart); e != nil {
+		t.Errorf("the number of a former version leads to %+v", e)
+	}
+}
+
+// An upload ends. The row can be of the file that the save replaces: a folder read
+// brought it back. Programs saw the save's number all the same. The service can die
+// right after the commit: the log has the number then, also after it is written anew.
+func TestShownInodeAtTheEndOfAnUpload(t *testing.T) {
+	for what, replaced := range map[string]bool{"a new name": false, "over another file": true} {
+		t.Run(what, func(t *testing.T) {
+			s, spool := openStoreWithSpool(t)
+			log := filepath.Join(t.TempDir(), "handles.log")
+			if err := s.OpenHandleLog(log, false); err != nil {
+				t.Fatal(err)
+			}
+			local := NewSyntheticInode()
+			id := seedReadyRow(t, s, spool, "x", 4096)
+			at := uint64(local)
+			if replaced {
+				at = 42
+			}
+			if err := s.Insert(MakeEntry("x", false, 10, time.Now(), at)); err != nil {
+				t.Fatal(err)
+			}
+			var atCommit []byte
+			s.SetOnScanContentInvalidated(func(string, uint64) { atCommit, _ = os.ReadFile(log) }) // before the maps change
+			res, err := s.DrainComplete(DrainCommitItem{SpoolID: id, NFSPath: "x", SpoolFile: "/spool/files/x", Size: 4096,
+				Mtime: time.Now(), BackingIdentity: "1:77", Inode: local})
+			if err != nil || !res.Done {
+				t.Fatal(res, err)
+			}
+			if atCommit == nil { // the row keeps its number, so nothing was dropped
+				atCommit, _ = os.ReadFile(log)
+			}
+			if err := s.Insert(MakeEntry("x", false, 4096, time.Now(), 77)); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.ShownInode(77); got != local {
+				t.Errorf("the upload is shown as %x, want %x", got, local)
+			}
+			for _, when := range []string{"the log as the commit left it", "a log that was written anew"} {
+				if when == "a log that was written anew" {
+					s.mu.Lock()
+					err := s.rewriteHandleLogLocked(log)
+					s.mu.Unlock()
+					if atCommit, _ = os.ReadFile(log); err != nil {
+						t.Fatal(err)
+					}
+				}
+				after, row := shownStore(t)
+				copied := filepath.Join(t.TempDir(), "handles.log")
+				if err := os.WriteFile(copied, atCommit, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := after.OpenHandleLog(copied, true); err != nil {
+					t.Fatal(err)
+				}
+				row("x", 77)
+				if got := after.ShownInode(77); got != local {
+					t.Errorf("%s: after a crash the file is shown as %x, want %x", when, got, local)
+				}
+			}
+		})
+	}
+}
+
+// The number goes with the last handle that carries it, and the table with it.
+func TestShownInodeGoesWithItsHandle(t *testing.T) {
+	limit := maxSyntheticHandles
+	maxSyntheticHandles = 100
+	defer func() { maxSyntheticHandles = limit }()
+	s, row := shownStore(t)
+	kept := NewSyntheticInode()
+	row("kept", kept)
+	s.NoteFileInode("kept", kept, 7)
+	row("kept", 7)
+	for i := uint64(0); i < 1000; i++ {
+		s.mu.Lock()
+		s.noteNumbersLocked("gone", NewSyntheticInode(), 1000+i, true) // uploaded, and gone
+		s.mu.Unlock()
+	}
+	if n := len(s.fileInodes.shown); n != len(s.syntheticHandles) || n > 100 {
+		t.Errorf("%d numbers are kept, with room for 100 handles", n)
+	}
+	if got := s.ShownInode(7); got != kept {
+		t.Errorf("a listed file is shown as %x, want %x", got, kept)
 	}
 }
