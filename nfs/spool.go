@@ -2228,6 +2228,7 @@ func (s *SpoolStore) completeDrainCleanup(id int64, nfsPath, spoolFile string, s
 	// before idle-sleeping. Only the real drain-complete path bumps this (not the
 	// shared releaseCapacity), so deletes/refunds never hold the assertion.
 	nfslib.NoteDrainProgress()
+	s.roomMoves()
 	if rmErr := os.Remove(spoolFile); rmErr != nil && !os.IsNotExist(rmErr) {
 		log.Printf("spool: drain complete %d: remove %s: %v", id, spoolFile, rmErr)
 	}
@@ -2298,6 +2299,7 @@ func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result 
 		}
 		s.releaseLocal(item.SpoolFile, item.Size)
 		nfslib.NoteDrainProgress()
+		s.roomMoves()
 		s.recordDrainDone(item.SpoolID, item.NFSPath, item.SpoolFile, item.Size)
 		return nil
 	})
@@ -2764,9 +2766,10 @@ func (s *SpoolStore) releaseCapacity(delta int64) {
 			next = 0
 		}
 		if s.used.CompareAndSwap(cur, next) {
-			// NoteDrainProgress, which keeps the Mac awake, is not here: only an
-			// upload that has ended is that (completeAcknowledged).
-			s.roomMoves()
+			// NoteDrainProgress and roomMoves are not here: a save that is deleted, or
+			// saved again, gives room back too, and brings nothing to the server.
+			now := time.Now()
+			s.clock.freed.Store(&now)
 			return
 		}
 	}

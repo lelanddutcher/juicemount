@@ -68,7 +68,8 @@ var errRoomLater = pin.ErrSpoolNoRoom
 
 // roomClock remembers since when the room is full and nothing goes up.
 type roomClock struct {
-	progress atomic.Pointer[time.Time] // the last byte that went up, or the last release
+	progress atomic.Pointer[time.Time] // when the last bytes went up
+	freed    atomic.Pointer[time.Time] // when room got free, for any reason
 	mu       sync.Mutex
 	since    time.Time // the first call without room after that
 	asked    time.Time // the last one
@@ -76,7 +77,7 @@ type roomClock struct {
 	put, bad int64 // what JuiceFS had sent, and how many requests had failed, at the last look
 }
 
-// roomMoves says that an upload brought bytes to the server, or that room got free.
+// roomMoves says that an upload brought bytes to the server.
 func (s *SpoolStore) roomMoves() {
 	now := time.Now()
 	s.clock.progress.Store(&now)
@@ -167,7 +168,7 @@ func (s *SpoolStore) StallWaiters() int64 {
 	if n == 0 {
 		s.clock.mu.Lock()
 		defer s.clock.mu.Unlock()
-		if last := s.clock.progress.Load(); !s.clock.asked.IsZero() && time.Since(s.clock.asked) < refusedWriteGap &&
+		if last := s.clock.freed.Load(); !s.clock.asked.IsZero() && time.Since(s.clock.asked) < refusedWriteGap &&
 			(last == nil || last.Before(s.clock.asked)) {
 			return 1
 		}

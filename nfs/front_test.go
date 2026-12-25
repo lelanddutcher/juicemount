@@ -748,12 +748,12 @@ func TestStopAtTheEndOfALargeSave(t *testing.T) {
 					a.onServer("/x.mov", old)
 					fh := a.emptied("x.mov")
 					a.uploads(false)
+					looks := a.watched("x.mov", old, body) // before the mover can empty the room
 					a.put(fh, 0, body)
 					save, _ := a.spool.LookupActive("x.mov")
 					if done, err := save.setDate(time.Unix(1700000000, 0), true); !done || err != nil {
 						t.Fatal(done, err)
 					}
-					looks := a.watched("x.mov", old, body)
 					a.atStep("x.mov", "never", func() {}) // the hooks
 					var dead atomic.Bool
 					at := func(now string, row *metadata.SpoolRow) {

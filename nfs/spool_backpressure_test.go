@@ -307,6 +307,8 @@ func TestWriteIsToldToComeLater(t *testing.T) {
 			}
 			began := time.Now()
 			for {
+				s.countLocal("a small file", 10)   // another program saves it again, and
+				s.releaseLocal("a small file", 10) // its last copy gives room back
 				err, took := ask()
 				if took > 350*time.Millisecond {
 					t.Fatalf("one call waited %v", took)
