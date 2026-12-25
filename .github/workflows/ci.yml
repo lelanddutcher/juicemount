@@ -372,6 +372,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
             app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
           "$scratch/serving-agent-decision-probe"
+          swiftc -parse-as-library -o "$scratch/shutdown-outcome-probe" \
+            app/JuiceMount/Tests/ShutdownOutcomeProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ShutdownOutcome.swift
+          "$scratch/shutdown-outcome-probe"
           JM_PRIVATE_NETWORK_BUILD_CACHE="$scratch/preflight" python3 app/JuiceMount/Tests/private_network_preflight_probe.py
           swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
             app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift

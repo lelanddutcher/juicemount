@@ -278,6 +278,28 @@
   only when the old one has sent its last writes and is gone (at most 30 s).
   Before, both ran at once, and the old one could write older bytes over a save
   that the new one had confirmed.
+- **After a crash of the background service the volume comes back without a
+  restart of the Mac.** The new service asked the eject helper once, hid a
+  refusal, waited for one minute and then never looked again, also when the old
+  mount was long gone. It now asks at every try, closes the record of a mount
+  that is gone, and goes on for as long as it runs. The log and the service's
+  status name the reason. A crash in the middle of mounting still needs a restart
+  of the Mac.
+- After a crash of the background service a leftover process could block the
+  volume until the Mac restarted: it unmounted the dead volume itself, macOS
+  held it in that step for ever, and it kept the record of the mount locked. The
+  eject helper now does this unmount. The leftover process does it only when the
+  helper has not done it 40 seconds after the crash. It then forces it, which
+  does not hang, and it locks nothing. A new service also takes the record over
+  from such a process of an older version.
+- A background service that ended while a program still wrote to the volume could
+  hang in its end, with the volume, until the Mac restarted: every later unmount
+  waited behind one ordinary try. The eject helper and the leftover process now
+  see that the service is ending, and their first try is then a forced one. They
+  never force the volume of a service that lives.
+- The eject helper starts again by itself after the app was replaced on the disk,
+  also by a copy of the same build. Before, macOS could refuse the helper that
+  still ran from the deleted copy.
 - At `direct` the helper also starts when the cache is on a disk of 10 GiB or
   less, with a cache of at most 512 MiB.
 - **A teammate's change is no longer missed when the network blinks.** The app hears

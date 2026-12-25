@@ -25,6 +25,8 @@ struct ShutdownOutcomeProbe {
         check(outcome("network_volumes_permission_denied").reason == .networkVolumesPermissionDenied, "decode NV denied")
         check(outcome("fuse_admission_pending").reason == .fuseAdmissionPending, "decode admission pending")
         check(outcome("fuse_or_link_retained").reason == .fuseOrLinkRetained, "decode retained")
+        check(outcome("uploads_pending").reason == .uploadsPending, "decode uploads pending")
+        check(ShutdownMessage.forOutcome(outcome("uploads_pending")).body.contains("The volume stays on"), "uploads pending says nothing was changed")
         check(outcome("brand_new").reason == .unknown("brand_new"), "unknown reason kept as unknown")
         check(outcome("network_volumes_permission_denied").detail == "d", "detail carried")
 
