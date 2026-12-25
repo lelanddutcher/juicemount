@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,8 @@ import (
 
 	"github.com/lelanddutcher/juicemount/cache"
 	"github.com/lelanddutcher/juicemount/internal/gather"
+	"github.com/lelanddutcher/juicemount/internal/netprofile"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -349,4 +353,104 @@ func TestReadsAmongChanges(t *testing.T) {
 		t.Fatal("work was left behind")
 	}
 	t.Logf("%d proven, %d told try later or not proven", good.Load(), later.Load())
+}
+
+// The files are proven and their block lists are older than the limit. A server
+// that says nothing costs a READ the time of one question for a list, as before,
+// not of two: on a near link the READ's own time, on a far link the time of the
+// connection (2 s).
+func TestOldListsWithASilentServer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		far   bool
+		count uint32
+		limit time.Duration
+	}{
+		{"near, inside the file", false, 4096, 750 * time.Millisecond},
+		{"near, to its end", false, 40960, 750 * time.Millisecond},
+		{"far, inside the file", true, 4096, 2500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			far := newFarRedis(t, startBoundRedis(t))
+			x := newBoundCacheFixtureWithRedis(t, far.url)
+			addProject(t, x, 8)
+			if got := readAtOnce(t, x, 8); got.later+got.mount+got.wrong != 0 {
+				t.Fatalf("not read from the cache: %+v", got)
+			}
+			if tc.far {
+				slow := netprofile.ClassSlow
+				netprofile.Default().ForceClass(&slow)
+				for range 20 {
+					netprofile.Default().ObserveRTT(200 * time.Millisecond)
+				}
+				t.Cleanup(func() { netprofile.Default().ForceClass(nil); netprofile.Default().ResetForTransportChange() })
+			}
+			x.session.Reader().SetMappingMaxAge(30 * time.Millisecond)
+			time.Sleep(60 * time.Millisecond)
+			far.mute.Store(true)
+			defer far.mute.Store(false)
+			f, err := x.jfs.OpenFile(projectFile(3), os.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cf := f.(*cachedFile)
+			cf.memBuf, cf.readahead = nil, nil
+			defer cf.Close()
+			began := time.Now()
+			got := make([]byte, min(int(tc.count), projectFileSize))
+			if ask := cf.ServerQuestion(0, tc.count); ask != nil {
+				err = ask()
+			}
+			var r *nfslib.ResidentRead
+			if err == nil {
+				r, err = cf.PrepareResidentRead(0, tc.count)
+			}
+			if err == nil && r == nil {
+				_, err = cf.ReadAt(got, 0)
+			}
+			took := time.Since(began)
+			if err != nil && !errors.Is(err, io.EOF) || r != nil || got[0] != 'F' {
+				t.Fatalf("not read from the mount: %v", err)
+			}
+			if took > tc.limit {
+				t.Fatalf("the READ took %s, more than the time of one question", took.Round(time.Millisecond))
+			}
+		})
+	}
+}
+
+// A READ that comes after the server has answered, while the answer is being
+// recorded, asks the server itself: a teammate's save from the time between is
+// found, and the READ does not get the bytes of the version before it.
+func TestAnAnswerThatHasComeServesNoNewCaller(t *testing.T) {
+	p := newProjectAsk(t, 3)
+	id := p.identity(t, 1)
+	asked := countProofs(p.b)
+	recording, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p.b.testBeforeRecord = func() {
+		once.Do(func() {
+			close(recording)
+			<-release
+		})
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := p.b.proveForRead(context.Background(), p.selected, id, p.epoch, time.Second)
+		first <- err
+	}()
+	<-recording
+	// A teammate saves the file again.
+	key := fmt.Sprintf("i%d", id.Inode)
+	raw, _ := p.x.rdb.Get(context.Background(), key).Bytes()
+	raw[30]++
+	p.x.rdb.Set(context.Background(), key, raw, 0)
+	_, err := p.b.proveForRead(context.Background(), p.selected, id, p.epoch, time.Second)
+	if !errors.Is(err, cache.ErrCacheMiss) || asked.questions.Load() != 2 {
+		t.Errorf("the READ that came after the save: %v, %d questions to the server", err, asked.questions.Load())
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Errorf("the READ from before the save: %v", err)
+	}
 }

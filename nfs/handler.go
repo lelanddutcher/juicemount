@@ -6969,7 +6969,7 @@ func readAtCallBoundedLate(read func([]byte, int64) (int, error), buf []byte, of
 type cachedFile struct {
 	snapshotProof         *sidecarSnapshotHandle // immutable read-only body, attrs and terminal size
 	sidecarProof          *sidecarReadProof      // immutable body pinned through the entire READ RPC
-	pathRefused           bool                   // the server was asked for this READ: no cached bytes (ServerQuestion)
+	pathRefused           bool                   // the server was asked for this READ and refused or said nothing: no cached bytes (ServerQuestion)
 	sourceProofMu         sync.Mutex
 	sourceProof           *sidecarReadProof // authoritative size observation, captured before a FUSE body read
 	completedSourceProof  *sidecarReadProof // first complete FUSE read; protected by sourceProofMu

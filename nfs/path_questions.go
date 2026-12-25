@@ -43,6 +43,7 @@ type pathKey struct {
 
 type pathState struct {
 	observed atomic.Pointer[metadata.CachePathObservation] // nil until the rows were read
+	answered atomic.Bool                                   // the server's answers have come
 	expires  atomic.Pointer[context.Context]               // of the wait for the server, then of the record
 }
 
@@ -62,7 +63,9 @@ func (b *cacheBinding) reusePathQuestion(q *pathQuestion) gather.Use {
 	if ctx := q.State.expires.Load(); ctx != nil && errors.Is((*ctx).Err(), context.DeadlineExceeded) {
 		return gather.Refuse
 	}
-	if o := q.State.observed.Load(); o == nil || !b.paths.CachePathObservationFresh(*o) {
+	// An answer that has come is as old as its question. A caller that comes now
+	// asks the server again, and finds what a teammate changed meanwhile.
+	if o := q.State.observed.Load(); o == nil || q.State.answered.Load() || !b.paths.CachePathObservationFresh(*o) {
 		return gather.AskAnew
 	}
 	if hook := b.testPathQuestionJoin; hook != nil {
@@ -167,6 +170,9 @@ func (b *cacheBinding) askPathsOf(selected metadata.CachePathBinding, epoch uint
 	}
 	answers := b.askServer(ctx, selected.FormatUUID, requests)
 	late := ctx.Err() != nil
+	for _, q := range asked {
+		q.State.answered.Store(true)
+	}
 
 	var good []*pathQuestion
 	var proven []metadata.ProvenCachePath

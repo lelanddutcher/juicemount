@@ -225,12 +225,11 @@ func readOnce(ctx context.Context, w *response, userHandle Handler, obj nfsReadA
 	if asker, ok := fh.(serverAsker); ok {
 		if ask := asker.ServerQuestion(obj.Offset, obj.Count); ask != nil {
 			w.slot.leave()
-			err := ask()
-			if gone := w.slot.comeBack(ctx); gone != nil {
-				return gone
+			if err := ask(); err != nil {
+				return readTransientStatusError(w, err) // this answer needs no place
 			}
-			if err != nil {
-				return readTransientStatusError(w, err)
+			if err := comeBackToRead(ctx, w); err != nil {
+				return err
 			}
 		}
 	}

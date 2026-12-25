@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"context"
+	"syscall"
 	"time"
 )
 
@@ -25,6 +26,21 @@ func (c *conn) waitForReadPlace(ctx context.Context, w *response) bool {
 		}
 	}
 	return false
+}
+
+// comeBackToRead gives a READ that has asked the server its place again. It
+// waits as long as a READ that is new (readPlaceWait), and is then told to try
+// later: the places are held by READs of a slow server.
+func comeBackToRead(ctx context.Context, w *response) error {
+	wait, cancel := context.WithTimeout(ctx, readPlaceWait)
+	defer cancel()
+	if w.slot.comeBack(wait) == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err // the client has gone
+	}
+	return readTransientStatusError(w, syscall.EAGAIN)
 }
 
 // rejectSaturatedRead answers "try later" without the handler: on the connection

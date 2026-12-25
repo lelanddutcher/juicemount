@@ -72,6 +72,24 @@ func newReadStorm(t *testing.T, fs *askingFS) *readStorm {
 	return &readStorm{s, c}
 }
 
+// leftNothing: no READ waits, holds a place or is noted as running. A READ gives its
+// place back a moment after its answer.
+func (s *readStorm) leftNothing(t *testing.T) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		inflightMu.Lock()
+		noted := len(inflightMap)
+		inflightMu.Unlock()
+		waiting, places := s.server.readsWaiting.Load(), len(s.server.dataReadSem)
+		if noted == 0 && waiting == 0 && places == 0 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%d calls are noted as running, %d wait, %d places are taken", noted, waiting, places)
+		}
+	}
+}
+
 func (s *readStorm) send(t *testing.T, xid, proc uint32, args any) {
 	t.Helper()
 	var b bytes.Buffer
@@ -137,9 +155,10 @@ func TestManyReadsWaitForAPlace(t *testing.T) {
 			t.Fatalf("READ %d: %v", xid, status)
 		}
 	}
-	if most.Load() > DataReadRPCSemaphoreSize || s.server.readsWaiting.Load() != 0 || len(s.server.dataReadSem) != 0 {
-		t.Fatalf("%d at once, %d still wait, %d places taken", most.Load(), s.server.readsWaiting.Load(), len(s.server.dataReadSem))
+	if most.Load() > DataReadRPCSemaphoreSize {
+		t.Fatalf("%d at once", most.Load())
 	}
+	s.leftNothing(t)
 }
 
 // READs that ask the server hold no place: a READ beside them goes on.
@@ -196,9 +215,5 @@ func TestReadsThatFindNoPlace(t *testing.T) {
 			t.Fatal(status)
 		}
 	}
-	inflightMu.Lock()
-	defer inflightMu.Unlock()
-	if len(inflightMap) != 0 {
-		t.Fatalf("%d calls are still noted as running", len(inflightMap))
-	}
+	s.leftNothing(t)
 }

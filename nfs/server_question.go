@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net"
 	"path"
 	"syscall"
 
 	"github.com/lelanddutcher/juicemount/cache"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/gather"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -57,11 +59,20 @@ func (f *cachedFile) ServerQuestion(offset uint64, count uint32) func() error {
 		var listed chan struct{}
 		if lists {
 			listed = make(chan struct{})
+			silent := false
 			go func() {
 				defer close(listed)
-				b.refuseIdentity(f.cacheReader.NeedMappings(f.inode, first, last, timeout))
+				err := f.cacheReader.NeedMappings(f.inode, first, last, timeout)
+				b.refuseIdentity(err)
+				silent = noAnswerInTime(err)
 			}()
-			defer func() { <-listed }()
+			defer func() {
+				// The server said nothing for the time of one question. The routes
+				// below must not ask again and wait that time once more.
+				if <-listed; silent {
+					f.pathRefused = true
+				}
+			}()
 		}
 		if !unproven {
 			return nil
@@ -83,4 +94,11 @@ func (f *cachedFile) ServerQuestion(offset uint64, count uint32) func() error {
 		f.pathRefused = errors.Is(err, cache.ErrCacheMiss)
 		return nil
 	}
+}
+
+// noAnswerInTime reports that a question ended because the server said nothing:
+// for the time that the caller gave it, or for the time of the connection.
+func noAnswerInTime(err error) bool {
+	var late net.Error
+	return errors.Is(err, gather.ErrSilent) || errors.As(err, &late) && late.Timeout()
 }
