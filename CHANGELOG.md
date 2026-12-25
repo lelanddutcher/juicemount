@@ -157,7 +157,9 @@
   crashed meanwhile, and a folder that you removed or renamed before that never shows
   up under its old name. If a teammate made a folder with the same name, there is one
   folder with the files of both. If a teammate made a file with that name, the file
-  stays, and your folder is beside it with "conflict" in its name.
+  stays, and your folder is beside it with "conflict" in its name. A folder that was
+  just on its way when the link went cannot be renamed or removed until the link is
+  back, as any folder that is on the server.
 - Rights and dates that you set while the Mac is offline reach the server too, for
   files and folders. Before, they were on the Mac only and went away later. If a
   teammate changed the same file after you did, the teammate's change stays. The
