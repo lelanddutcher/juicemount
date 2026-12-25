@@ -85,7 +85,7 @@ func (r *Reader) beginMappingTrip() bool {
 func (r *Reader) reuseMappingQuestion(q *mappingQuestion) gather.Use {
 	before := q.State.before.Load()
 	if before == nil {
-		return gather.AskAnew
+		return gather.Join // it has not gone out: its answer is newer than the caller's look
 	}
 	r.sliceMu.RLock()
 	defer r.sliceMu.RUnlock()
