@@ -567,7 +567,9 @@ func caseOfflineRandom(l *lab, r *result) {
 					want[name] = &thing{body: body, mode: 0o644}
 					touched(name)
 				}
-			} else if w := want[name]; kind == "resave" && w.old == nil && !w.gone { // a part of it can be there; a name whose save was set aside is closed until the link is back
+			} else if w, at := want[name], (*os.PathError)(nil); kind == "resave" && w.old == nil && !w.gone && !(errors.As(err, &at) && at.Op == "open") {
+				// A part of it can be there. Not when the open fails: a name whose save was set
+				// aside, or whose upload lacks its last step, is closed until the link is back.
 				fail("a save over %s failed: %v", name, err)
 			}
 		case "chmod", "date":
