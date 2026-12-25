@@ -200,8 +200,8 @@ type Drainer struct {
 	// handler's write engine (engine_writepath.go); nil: the mount.
 	ns          *JuiceMountHandler
 	symlinkWake atomic.Bool
-	// The rights of folders that wait for uploads (folder_rights.go).
-	settlingAttrs  atomic.Bool // waiting_attrs.go
+	// Rights and dates that wait (waiting_attrs.go).
+	settlingAttrs  atomic.Bool
 	attrsNotBefore atomic.Int64
 	attrsRetry     dirRetryBackoff
 	makingFolders  atomic.Bool // spooled_mkdir.go

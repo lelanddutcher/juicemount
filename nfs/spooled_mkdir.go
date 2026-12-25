@@ -665,8 +665,8 @@ func (d *Drainer) materializePendingDirs() bool {
 	if d.spool.loadPendingDirs() != nil {
 		return true
 	}
-	failed := map[int64]bool{}    // in this pass
-	running := map[int64]string{} // the folders that are being made
+	failed := map[int64]bool{} // in this pass
+	running := map[int64]metadata.PendingDir{}
 	type end struct {
 		id int64
 		ok bool
@@ -687,7 +687,7 @@ func (d *Drainer) materializePendingDirs() bool {
 		}
 		if len(queue) > 0 && len(running) < foldersAtOnce {
 			p := queue[0]
-			queue, running[p.ID] = queue[1:], p.Path
+			queue, running[p.ID] = queue[1:], p
 			go func() { ends <- end{p.ID, d.materializeDir(p)} }()
 			continue
 		}
@@ -704,7 +704,7 @@ func (d *Drainer) materializePendingDirs() bool {
 // nextFolders returns folders to make now: their own folder is there, they did not fail
 // in this pass, and they are not backing off. The ones that a waiting save needs come
 // first, then the oldest ones.
-func (d *Drainer) nextFolders(failed map[int64]bool, running map[int64]string) (next []metadata.PendingDir) {
+func (d *Drainer) nextFolders(failed map[int64]bool, running map[int64]metadata.PendingDir) (next []metadata.PendingDir) {
 	dirs := d.spool.listPendingDirs()
 	if len(dirs) == 0 {
 		return nil
@@ -724,8 +724,11 @@ func (d *Drainer) nextFolders(failed map[int64]bool, running map[int64]string) (
 		}
 	}
 	inOne := map[string]int{} // folders on their way, by the folder they are in
+	// With the mount, one folder with a reserved number is made at a time (mkdirReserved).
+	oneByOne, message := !d.dirInodes.manyAtOnce(), false
 	for _, p := range running {
-		inOne[path.Dir(p)]++
+		inOne[path.Dir(p.Path)]++
+		message = message || !syntheticInode(p.Inode)
 	}
 	for _, first := range []bool{true, false} {
 		for _, p := range dirs {
@@ -734,9 +737,10 @@ func (d *Drainer) nextFolders(failed map[int64]bool, running map[int64]string) (
 			}
 			_, runs := running[p.ID]
 			if runs || needed[p.Path] != first || failed[p.ID] || inOne[path.Dir(p.Path)] >= siblingsAtOnce ||
-				hasAncestorIn(byPath, p.Path) || !d.dirRetry.due(p.ID) {
+				oneByOne && message && !syntheticInode(p.Inode) || hasAncestorIn(byPath, p.Path) || !d.dirRetry.due(p.ID) {
 				continue
 			}
+			message = message || !syntheticInode(p.Inode)
 			inOne[path.Dir(p.Path)]++
 			next = append(next, p)
 		}
