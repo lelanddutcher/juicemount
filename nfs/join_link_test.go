@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -71,23 +73,56 @@ func TestTwoKindsOfBusy(t *testing.T) {
 		}
 		a.beside("x", theirs, mine)
 	})
-	t.Run("no place", func(t *testing.T) {
+	for _, name := range []string{"/x", "/d/x"} { // the folder is asked for too
+		t.Run("no place for the rename of "+name, func(t *testing.T) {
+			a := startOfflineDirectApp(t)
+			a.asks()
+			if name == "/d/x" {
+				if _, err := a.c.v.Mkdir("/d", 0o755); err != nil {
+					t.Fatal(err)
+				}
+				a.idle()
+			}
+			a.onServer(name, moveOld)
+			a.onServer(name+".tmp", mine)
+			a.c.log = nil
+			a.busy.Store(6)
+			if !a.c.rename(name+".tmp", name) || a.c.triedAgain() {
+				t.Fatal(strings.Join(a.c.log, "\n"))
+			}
+			if left := a.busy.Load(); left > 0 {
+				t.Fatalf("%d calls less found no place than this test wants", left)
+			}
+			a.uploaded(20 * time.Second)
+			if got, _ := a.cl.fileBytes(name[1:]); !bytes.Equal(got, mine) {
+				t.Errorf("the server's %s has %d bytes", name, len(got))
+			}
+		})
+	}
+	t.Run("no place for the last step of an upload", func(t *testing.T) {
+		noUploadSteps(t)
+		soonLooksForStages(t)
 		a := startOfflineDirectApp(t)
 		a.asks()
 		a.onServer("/x", moveOld)
 		a.known("x")
-		a.onServer("/x.tmp", mine)
-		a.known("x.tmp")
-		a.c.log = nil
-		a.busy.Store(6)
-		if !a.c.rename("/x.tmp", "/x") || a.c.triedAgain() {
+		if !a.c.save("/x.tmp", mine) || !a.c.rename("/x.tmp", "/x") {
 			t.Fatal(strings.Join(a.c.log, "\n"))
 		}
+		_, done := a.atStep("x", "naming", func() { a.busy.Store(3) })
+		a.untilStep(done)
+		a.ends(map[string][]byte{"x": mine}) // and no conflict copy
 		if left := a.busy.Load(); left > 0 {
 			t.Fatalf("%d calls less found no place than this test wants", left)
 		}
-		a.ends(map[string][]byte{"x": mine})
 	})
+}
+
+// Only the server's answer says that a name is taken.
+func TestNoPlaceIsNoTakenName(t *testing.T) {
+	if nameTaken(fmt.Errorf("rename: %w", enginehost.ErrNoPlace)) || !nameTaken(&os.LinkError{Op: "rename", Err: syscall.EBUSY}) {
+		t.Error("the two kinds of busy are the same")
+	}
 }
 
 // linkDies cuts the link while something waits for the server: a question to it gets no
