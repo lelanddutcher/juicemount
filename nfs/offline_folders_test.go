@@ -491,11 +491,14 @@ func TestDateOfAFolderWithAnUploadOnItsWay(t *testing.T) {
 func TestFolderThatTheServerMayHave(t *testing.T) {
 	jfs, root, spool, drainer, fake := newSpooledMkdirFixture(t)
 	names := []string{"w/renamed", "w/removed"}
-	for _, name := range append(names, "w/new") {
+	t.Cleanup(func() { pin.SetOffline(false) })
+	for i, name := range names {
+		pin.SetOffline(i == 1) // one is made with a link, and one without
 		if err := jfs.MkdirAll(name, 0o775); err != nil {
 			t.Fatal(err)
 		}
 	}
+	pin.SetOffline(false)
 	drainer.dirInodes.ctl.testExchange = func(msg []byte, n int) ([]byte, error) {
 		answer, err := fake.exchange(msg, n)
 		if binary.BigEndian.Uint32(msg) == jfsMsgMkdirInode {
@@ -508,6 +511,10 @@ func TestFolderThatTheServerMayHave(t *testing.T) {
 		drainer.materializeDir(p)
 	}
 	drainer.dirInodes.ctl.testExchange = fake.exchange
+	pin.SetOffline(true)
+	if err := jfs.MkdirAll("w/new", 0o755); err != nil {
+		t.Fatal(err)
+	}
 	spool.dirs.mu.Lock()
 	spool.dirs.byPath = nil // as after a restart
 	spool.dirs.mu.Unlock()
@@ -515,8 +522,6 @@ func TestFolderThatTheServerMayHave(t *testing.T) {
 		t.Fatal(err)
 	}
 	rename, remove := func() error { return jfs.Rename(names[0], "w/other") }, func() error { return jfs.RemoveDirectory(names[1]) }
-	pin.SetOffline(true)
-	t.Cleanup(func() { pin.SetOffline(false) })
 	for i, do := range []func() error{rename, remove} {
 		if err := do(); !errors.Is(err, pin.ErrOfflineNotAvailable) {
 			t.Errorf("the change of %s without a link: %v", names[i], err)

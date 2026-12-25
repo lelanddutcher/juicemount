@@ -168,6 +168,9 @@
 - A program that sets the rights of a file is no longer stuck until the link is back.
   It happened when the link went at the very end of an upload of that file. Now it
   gets the answer "not available offline" at once.
+- A volume that is stopped and started again at once no longer fails now and then with
+  "metadata store already open". A helper program that began at that moment kept the
+  lock for some milliseconds.
 - A save after a trip does not wait for thousands of new folders: they go to the server
   beside the uploads, and the folders that a save needs go first.
 - Offline, a delete or a rename no longer takes six seconds when the disk of the Mac

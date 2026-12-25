@@ -116,11 +116,12 @@ func (s *SpoolStore) addPendingDir(dirPath string, inode uint64) error {
 	if err != nil {
 		return err
 	}
-	id, err := s.meta.PutPendingDir(dirPath, inode)
+	online := !pin.IsOffline() // then the volume is asked at once
+	id, err := s.meta.PutPendingDir(dirPath, inode, online)
 	if err != nil {
 		return err
 	}
-	m[dirPath] = metadata.PendingDir{ID: id, Path: dirPath, Inode: inode, CreatedAt: time.Now()}
+	m[dirPath] = metadata.PendingDir{ID: id, Path: dirPath, Inode: inode, CreatedAt: time.Now(), Noted: online}
 	return nil
 }
 
@@ -232,19 +233,45 @@ func (s *SpoolStore) listPendingDirs() []metadata.PendingDir {
 	return out
 }
 
-// noteTried records whether the volume may have the folder of p already.
+// noteTried records whether the volume may have the folder of p already. That it may is
+// in the database before (noteAsked).
 func (s *SpoolStore) noteTried(p metadata.PendingDir, tried bool) error {
 	s.dirs.mu.Lock()
 	defer s.dirs.mu.Unlock()
 	cur, ok := s.dirs.byPath[p.Path]
-	if !ok || cur.ID != p.ID || cur.Tried == tried {
+	if !ok || cur.ID != p.ID {
 		return nil
 	}
-	if err := s.meta.SetPendingDirTried(p.ID, tried); err != nil {
-		return err
+	if !tried && cur.Noted {
+		if err := s.meta.NotePendingDirsTried(false, p.ID); err != nil {
+			return err
+		}
+		cur.Noted = false
 	}
 	cur.Tried = tried
 	s.dirs.byPath[p.Path] = cur
+	return nil
+}
+
+// noteAsked records that the volume is asked for these folders now, in one write.
+func (s *SpoolStore) noteAsked(dirs ...metadata.PendingDir) error {
+	s.dirs.mu.Lock()
+	defer s.dirs.mu.Unlock()
+	var ids []int64
+	var names []string
+	for _, p := range dirs {
+		if cur, ok := s.dirs.byPath[p.Path]; ok && cur.ID == p.ID && !cur.Noted {
+			ids, names = append(ids, p.ID), append(names, p.Path)
+		}
+	}
+	if err := s.meta.NotePendingDirsTried(true, ids...); err != nil {
+		return err
+	}
+	for _, name := range names {
+		cur := s.dirs.byPath[name]
+		cur.Noted = true
+		s.dirs.byPath[name] = cur
+	}
 	return nil
 }
 
@@ -700,6 +727,9 @@ func (d *Drainer) materializePendingDirs() bool {
 				d.wakeNonBlocking()
 			}
 			queue, look, created = d.nextFolders(failed, running), false, false
+			if err := d.spool.noteAsked(queue...); err != nil {
+				jmlog.Info("the list of new folders was not changed", "error", err.Error()) // each one tries again
+			}
 		}
 		if pin.IsOffline() || d.stopAsked() {
 			queue, look = nil, false
@@ -926,6 +956,9 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 	cur, ok := d.spool.pendingDir(p.Path)
 	if !ok || cur.ID != p.ID {
 		return nil // removed or renamed meanwhile: nothing to create here
+	}
+	if err := d.spool.noteAsked(cur); err != nil {
+		return err
 	}
 	var store *metadata.Store
 	if d.spool.Meta() != nil {

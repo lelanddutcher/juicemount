@@ -87,7 +87,7 @@ func TestUploadWaitsBelow(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("failed", "d", false)
-	if _, err := s.PutPendingDir("d/new", 5); err != nil {
+	if _, err := s.PutPendingDir("d/new", 5, false); err != nil {
 		t.Fatal(err)
 	}
 	want("a folder", "d", true)
