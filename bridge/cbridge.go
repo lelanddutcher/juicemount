@@ -5920,7 +5920,7 @@ func handleResidencyHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.Exists = true
-	in := entry.Inode
+	in := volumeInode(entry.Inode) // the row can still have the number from before the upload
 	resp.Inode = &in
 	resp.Total = entry.Size
 
@@ -6005,7 +6005,7 @@ func handleLookupHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.Exists = true
-	in := entry.Inode
+	in := volumeInode(entry.Inode) // the row can still have the number from before the upload
 	resp.Inode = &in
 	resp.NASRelPath = &rel
 	isDir := entry.IsDir

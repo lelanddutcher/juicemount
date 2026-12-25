@@ -85,6 +85,13 @@ func TestTheNumberOfAFileMadeHereLeadsToItsDerivatives(t *testing.T) {
 			t.Errorf("%s: %s (%v)", what, body, err)
 		}
 	}
+	for what, h := range map[string]http.HandlerFunc{"lookup": handleLookupHTTP, "residency": handleResidencyHTTP} {
+		var got struct{ Inode uint64 }
+		_, body := ask(h, "GET", "/"+what+"?path=clip.mov", nil)
+		if err := json.Unmarshal(body, &got); err != nil || got.Inode != onVolume {
+			t.Errorf("%s: %s (%v), want inode %d", what, body, err, onVolume)
+		}
+	}
 	var batch map[string]struct {
 		ReadyKinds []string `json:"ready_kinds"`
 	}

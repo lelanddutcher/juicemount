@@ -135,6 +135,20 @@ func TestShownInodeOfTwoVersionsOfANewFile(t *testing.T) {
 			t.Errorf("x and old are shown as %x, want %x and 100", n, local)
 		}
 	})
+	t.Run("a second link", func(t *testing.T) {
+		s, row := shownStore(t)
+		local, second := NewSyntheticInode(), NewSyntheticInode()
+		row("x", local)
+		s.NoteFileInode("x", local, 100)
+		row("x", 100)
+		s.mu.Lock()
+		s.noteApartLocked("link", second, 100)
+		s.mu.Unlock()
+		row("link", second)
+		if n := numbers(s, "x", "link"); n[0] != local || n[1] != second {
+			t.Errorf("x and its link are shown as %x, want %x and %x", n, local, second)
+		}
+	})
 	t.Run("the save is uploaded as another file", func(t *testing.T) {
 		s, row := shownStore(t)
 		local := NewSyntheticInode()
