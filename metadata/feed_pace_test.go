@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -316,7 +317,7 @@ func TestGapIsNotedBeforeTheStateShowsIt(t *testing.T) {
 func TestOnlyTheCatchUpScansWhileItWaits(t *testing.T) {
 	t.Setenv("JM_RECONCILE_BACKSTOP_SEC", "1")
 	l := newFeedLab(t)
-	catchUpSpread = func(bool) time.Duration { return 3 * time.Second } // not for the first session
+	catchUpSpread = func() time.Duration { return 3 * time.Second } // not for the first session
 	l.start()
 	l.srv.cut()
 	l.wait("the catch-up waits", l.rc.catchUpPending)
@@ -356,20 +357,19 @@ func TestNetworkChangeLeavesTheScanToTheNextSession(t *testing.T) {
 // limits.
 func TestCatchUpsOfATeamAreSpread(t *testing.T) {
 	settleNetprofileLAN(t)
-	for far, limit := range map[bool]time.Duration{false: 10 * time.Second, true: time.Minute} {
-		var all []time.Duration
-		for range 2001 {
-			all = append(all, catchUpSpread(far))
-		}
-		slices.Sort(all)
-		if all[0] < 0 || all[0] > limit/10 || all[2000] > limit || all[2000] < limit*9/10 ||
-			all[1000] < limit*4/10 || all[1000] > limit*6/10 {
-			t.Errorf("far=%v: from %s, median %s, to %s", far, all[0], all[1000], all[2000])
-		}
+	const limit = 10 * time.Second
+	var all []time.Duration
+	for range 2001 {
+		all = append(all, catchUpSpread())
+	}
+	slices.Sort(all)
+	if all[0] < 0 || all[0] > limit/10 || all[2000] > limit || all[2000] < limit*9/10 ||
+		all[1000] < limit*4/10 || all[1000] > limit*6/10 {
+		t.Errorf("from %s, median %s, to %s", all[0], all[1000], all[2000])
 	}
 	old := catchUpSpread
 	defer func() { catchUpSpread = old }()
-	catchUpSpread = func(bool) time.Duration { return time.Hour }
+	catchUpSpread = func() time.Duration { return time.Hour }
 	rc := &RedisClient{stopCh: make(chan struct{})}
 	rc.catchUp.running = true // nothing scans here
 	rc.requestCatchUp("test")
@@ -415,6 +415,12 @@ func TestFirstGapOnAFarLinkDoesNotWait(t *testing.T) {
 	l.wait("the catch-up", func() bool {
 		return l.scans.Load() == before+1 && l.state() == keyspaceEnabled && !l.rc.catchUpPending()
 	})
+	l.rc.catchUp.mu.Lock()
+	if l.rc.catchUp.farEvery != catchUpSettle {
+		t.Errorf("SCANs of this small volume are %s apart", l.rc.catchUp.farEvery)
+	}
+	l.rc.catchUp.farEvery = 0 // as if nobody knew what a SCAN costs here
+	l.rc.catchUp.mu.Unlock()
 	if d := wait(); d < 9*time.Minute || d > catchUpFarEvery {
 		t.Errorf("the next one waits %s", d)
 	}
@@ -488,15 +494,22 @@ func (rc *RedisClient) sessionOpenForTest() bool {
 // session bookkeeping are the real ones; time is simulated. One SCAN is that of
 // 300,000 files: 1,212 requests, 4.8 s near and 194 s on a far link.
 func TestAnHourOfTroubleHasABoundedCost(t *testing.T) {
-	const batches = 1212
-	for _, c := range []struct {
+	type trouble struct {
 		name    string
 		far     bool
 		every   time.Duration // 0: once
 		burst   bool
 		maxRead float64 // whole SCANs' worth of requests
 		trusted bool    // at the end of the hour
-	}{
+	}
+	hour := func(name string, batches int, office bool, cases []trouble) {
+		t.Run(name, func(t *testing.T) {
+			for _, c := range cases {
+				t.Run(c.name, func(t *testing.T) { hourOfTrouble(t, batches, office, c.far, c.every, c.burst, c.maxRead, c.trusted) })
+			}
+		})
+	}
+	all := []trouble{
 		{"one cut, near", false, 0, false, 1, true},
 		{"one cut, far", true, 0, false, 1, true},
 		{"a cut a minute, near", false, time.Minute, false, 60, true},
@@ -505,80 +518,104 @@ func TestAnHourOfTroubleHasABoundedCost(t *testing.T) {
 		{"a cut every 10 s, far", true, 10 * time.Second, false, 1, false},
 		{"a burst a minute, near", false, time.Minute, true, 60, true},
 		{"a burst a minute, far", true, time.Minute, true, 2.5, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			settleNetprofileLAN(t)
-			batch := 4 * time.Millisecond
-			if c.far {
-				t.Setenv("JM_WAN_MODE", "1")
-				batch = 160 * time.Millisecond
-			}
-			synctest.Test(t, func(t *testing.T) {
-				store := openTestStore(t)
-				rc := &RedisClient{store: store, stopCh: make(chan struct{}), syncNowCh: make(chan struct{}, 1), backstopChangedCh: make(chan struct{}, 1)}
-				var read, whole atomic.Int64
-				rc.testScanBatch = func(_ context.Context, cursor, _ string) ([]string, error) {
-					time.Sleep(batch)
-					read.Add(1)
-					n, _ := strconv.Atoi(cursor)
-					if n++; n == batches {
-						whole.Add(1)
-						return []string{"0"}, nil
-					}
-					return []string{strconv.Itoa(n)}, nil
-				}
-				rc.lastSyncDuration = batches * batch
-				rc.setEngagement(keyspaceEnabled)
-				open := func() uint64 {
-					s, err := rc.openPushSession()
-					if err != nil {
-						t.Fatal(err)
-					}
-					rc.noteFeedSession(time.Now())
-					return s
-				}
-				session := open()
-				rc.background.Add(1)
-				go func() { defer rc.background.Done(); rc.reconcileLoop() }()
-				trouble := func() {
-					if c.burst {
-						rc.promoteToScan("a burst")
-						return
-					}
-					rc.closePushSession(session, false)
-					rc.setEngagement(keyspaceDegraded)
-					rc.noteFeedGap(time.Now())
-					time.Sleep(feedRetryPause)
-					session = open()
-					rc.requestCatchUp("new session")
-				}
-				start := time.Now()
-				for trouble(); c.every > 0 && time.Since(start) < time.Hour-c.every; trouble() {
-					time.Sleep(c.every - time.Since(start)%c.every)
-				}
-				time.Sleep(time.Hour - time.Since(start))
-				scans := float64(read.Load()) / batches
-				trusted := keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled
-				t.Logf("COST %-24s %5.1f SCANs of requests, %2d whole, %3.0f %% of the time, trusted %v",
-					c.name, scans, whole.Load(), 100*float64(read.Load())*batch.Seconds()/3600, trusted)
-				if scans > c.maxRead {
-					t.Errorf("%.1f SCANs in the hour, want at most %.1f", scans, c.maxRead)
-				}
-				if c.trusted && whole.Load() == 0 {
-					t.Error("no SCAN ended")
-				}
-				time.Sleep(20 * time.Minute) // and then the trouble is over
-				if keyspaceEngagement(rc.engaged.Load()) != keyspaceEnabled {
-					t.Error("not trusted 20 minutes after the last one")
-				}
-				close(rc.stopCh)
-				rc.background.Wait()
-				if err := store.Close(); err != nil {
-					t.Error(err)
-				}
-			})
-		})
 	}
+	hour("300,000 files", 1212, false, all)
+	// The Mac was at the office when its last SCAN ran.
+	hour("300,000 files, started at the office", 1212, true, []trouble{all[3], all[5], all[7]})
+	// Small volumes on a far link have more SCANs, and each is small. A file is
+	// 83 bytes, so these limits are 12 MB (farPace).
+	hour("10,000 files", 41, false, []trouble{
+		{"a cut a minute, far", true, time.Minute, false, 14.5, false},
+		{"a cut every 10 s, far", true, 10 * time.Second, false, 14.5, false},
+		{"a burst a minute, far", true, time.Minute, true, 14.5, false},
+	})
+	hour("1,000 files", 4, false, []trouble{
+		{"a cut a minute, far", true, time.Minute, false, 145, true},
+		{"a cut every 10 s, far", true, 10 * time.Second, false, 145, true},
+		{"a burst a minute, far", true, time.Minute, true, 145, true},
+	})
+}
+
+func hourOfTrouble(t *testing.T, batches int, office, far bool, every time.Duration, burst bool, maxRead float64, trusted bool) {
+	settleNetprofileLAN(t)
+	batch := 4 * time.Millisecond
+	if far && !office {
+		t.Setenv("JM_WAN_MODE", "1")
+		batch = 160 * time.Millisecond
+	}
+	synctest.Test(t, func(t *testing.T) {
+		store := openTestStore(t)
+		rc := &RedisClient{store: store, stopCh: make(chan struct{}), syncNowCh: make(chan struct{}, 1), backstopChangedCh: make(chan struct{}, 1)}
+		var read, whole atomic.Int64
+		rc.testScanBatch = func(_ context.Context, cursor, _ string) ([]string, error) {
+			time.Sleep(batch)
+			read.Add(1)
+			n, _ := strconv.Atoi(cursor)
+			if n++; n == batches {
+				whole.Add(1)
+				return []string{"0"}, nil
+			}
+			return []string{strconv.Itoa(n)}, nil
+		}
+		if office { // and then the laptop goes home
+			if err := rc.SyncOnce(); err != nil {
+				t.Fatal(err)
+			}
+			read.Store(0)
+			whole.Store(0)
+			t.Setenv("JM_WAN_MODE", "1")
+			batch = 160 * time.Millisecond
+		}
+		rc.lastSyncDuration = time.Duration(batches) * batch
+		rc.setEngagement(keyspaceEnabled)
+		open := func() uint64 {
+			s, err := rc.openPushSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc.noteFeedSession(time.Now())
+			return s
+		}
+		session := open()
+		rc.background.Add(1)
+		go func() { defer rc.background.Done(); rc.reconcileLoop() }()
+		trouble := func() {
+			if burst {
+				rc.promoteToScan("a burst")
+				return
+			}
+			rc.closePushSession(session, false)
+			rc.setEngagement(keyspaceDegraded)
+			rc.noteFeedGap(time.Now())
+			time.Sleep(feedRetryPause)
+			session = open()
+			rc.requestCatchUp("new session")
+		}
+		start := time.Now()
+		for trouble(); every > 0 && time.Since(start) < time.Hour-every; trouble() {
+			time.Sleep(every - time.Since(start)%every)
+		}
+		time.Sleep(time.Hour - time.Since(start))
+		scans := float64(read.Load()) / float64(batches)
+		isTrusted := keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled
+		t.Logf("COST %-24s %5.1f SCANs of requests, %2d whole, %3.0f %% of the time, trusted %v",
+			path.Base(t.Name()), scans, whole.Load(), 100*float64(read.Load())*batch.Seconds()/3600, isTrusted)
+		if scans > maxRead {
+			t.Errorf("%.1f SCANs in the hour, want at most %.1f", scans, maxRead)
+		}
+		if trusted && whole.Load() == 0 {
+			t.Error("no SCAN ended")
+		}
+		time.Sleep(20 * time.Minute) // and then the trouble is over
+		if keyspaceEngagement(rc.engaged.Load()) != keyspaceEnabled {
+			t.Error("not trusted 20 minutes after the last one")
+		}
+		close(rc.stopCh)
+		rc.background.Wait()
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 // ---- what a person looks at ----
@@ -600,13 +637,14 @@ func TestListedFoldersKeepsTheLatest(t *testing.T) {
 }
 
 // The folder that somebody listed lately is right long before the SCAN runs,
-// after a cut and after a dropped burst; and not more than once a minute.
+// after a cut and after a dropped burst; and not more
+// than listedLooks times in a row.
 func TestListedFolderDoesNotWaitForTheScan(t *testing.T) {
 	for _, by := range []string{"cut", "burst"} {
 		t.Run(by, func(t *testing.T) {
 			l := newFeedLab(t)
 			l.tree.put(1, "other", feedChild{inode: 20, dir: true})
-			catchUpSpread = func(bool) time.Duration { return time.Hour } // not for the first session
+			catchUpSpread = func() time.Duration { return time.Hour } // not for the first session
 			l.start()
 			if _, err := l.rc.store.ListChildrenForReadDir("media"); err != nil {
 				t.Fatal(err)
@@ -625,21 +663,27 @@ func TestListedFolderDoesNotWaitForTheScan(t *testing.T) {
 			}
 			l.tree.put(10, "newer.mov", feedChild{inode: 14, size: 7})
 			l.rc.readListedFolders()
+			l.sees("media/newer.mov", 7)
+			l.rc.readListedFolders()
+			l.tree.put(10, "newest.mov", feedChild{inode: 15, size: 7})
+			time.Sleep(time.Second) // the third look is over
+			l.rc.store.Delete("media/newest.mov")
+			l.rc.readListedFolders()
 			time.Sleep(time.Second)
-			if l.rc.store.LookupByPath("media/newer.mov") != nil {
-				t.Error("read twice in a minute")
+			if l.rc.store.LookupByPath("media/newest.mov") != nil {
+				t.Errorf("read %d times in a row", listedLooks+1)
 			}
 		})
 	}
 }
 
-// A gap within a minute of the last look gets its own look when the minute is
-// over, once, and only while the feed is not trusted.
+// A gap that finds the looks used up gets its own look when the next one is
+// paid back, once, and only while the feed is not trusted.
 func TestSecondGapInAMinuteGetsItsLook(t *testing.T) {
 	for _, trusted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("trusted=%v", trusted), func(t *testing.T) {
 			l := newFeedLab(t)
-			catchUpSpread = func(bool) time.Duration { return time.Hour }
+			catchUpSpread = func() time.Duration { return time.Hour }
 			l.start()
 			if _, err := l.rc.store.ListChildrenForReadDir("media"); err != nil {
 				t.Fatal(err)
@@ -647,7 +691,7 @@ func TestSecondGapInAMinuteGetsItsLook(t *testing.T) {
 			var reads atomic.Int32
 			l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) { reads.Add(1); return l.tree.readDir(d) }
 			l.rc.catchUp.mu.Lock()
-			l.rc.catchUp.lastLook = wallClock(time.Now().Add(2*time.Second - catchUpRepeat))
+			l.rc.catchUp.looksPaid = wallClock(time.Now().Add(2*time.Second + (listedLooks-1)*catchUpRepeat))
 			l.rc.catchUp.mu.Unlock()
 			l.tree.put(10, "second.mov", feedChild{inode: 13, size: 7})
 			if trusted {
@@ -674,8 +718,8 @@ func TestSecondGapInAMinuteGetsItsLook(t *testing.T) {
 	}
 }
 
-// However many gaps come within the minute, one look follows it.
-func TestManyGapsInAMinuteGetOneLook(t *testing.T) {
+// However many gaps come, listedLooks looks run at once and then one a minute.
+func TestManyGapsGetFewLooks(t *testing.T) {
 	settleNetprofileLAN(t)
 	synctest.Test(t, func(t *testing.T) {
 		rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{})}
@@ -687,13 +731,25 @@ func TestManyGapsInAMinuteGetOneLook(t *testing.T) {
 		look := requeueFunc(func(uint64) { looks.Add(1) })
 		rc.keyspaceRequeue.Store(&look)
 		rc.store.listed.note("", time.Now()) // the volume's top folder
-		for range 5 {
+		for range 8 {
 			rc.readListedFolders()
 			time.Sleep(time.Second)
 		}
+		if n := looks.Load(); n != listedLooks {
+			t.Errorf("%d looks at once, want %d", n, listedLooks)
+		}
 		time.Sleep(20 * time.Minute)
-		if n := looks.Load(); n != 2 {
-			t.Errorf("%d looks, want 2: at once, and after the minute", n)
+		if n := looks.Load(); n != listedLooks+1 {
+			t.Errorf("%d looks, want %d: one more after the minute", n, listedLooks+1)
+		}
+		looks.Store(0)
+		for range 360 { // an hour of cuts, one every 10 s
+			rc.store.listed.note("", time.Now())
+			rc.readListedFolders()
+			time.Sleep(10 * time.Second)
+		}
+		if n := looks.Load(); n < 55 || n > 60+listedLooks {
+			t.Errorf("%d looks in an hour of cuts", n)
 		}
 		close(rc.stopCh)
 		rc.background.Wait()
@@ -718,7 +774,7 @@ func TestPaceTimesAreTimesOfDay(t *testing.T) {
 	c := &l.rc.catchUp
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for name, at := range map[string]time.Time{"gap": c.lastGap, "start": c.lastStart, "end": c.lastEnd, "look": c.lastLook} {
+	for name, at := range map[string]time.Time{"gap": c.lastGap, "start": c.lastStart, "end": c.lastEnd, "look": c.looksPaid} {
 		if at.IsZero() || at != at.Round(0) {
 			t.Errorf("%s is measured with the clock that stands still in sleep: %v", name, at)
 		}
@@ -754,6 +810,9 @@ func TestPaceCountsSleep(t *testing.T) {
 		cut()
 		time.Sleep(2 * time.Minute)
 		c := &rc.catchUp
+		c.mu.Lock()
+		c.farEvery = catchUpFarEvery // a large volume
+		c.mu.Unlock()
 		cut()
 		time.Sleep(time.Minute)
 		if n := scans.Load(); n != 1 {
@@ -1003,45 +1062,39 @@ func TestFoldersThatDoNotDiffer(t *testing.T) {
 // has all its tries again.
 func TestLateFolderTries(t *testing.T) {
 	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
-	var fire func()
-	rc.lateFolders.after = func(_ time.Duration, f func()) { fire = f }
+	clock := newLateClock(rc)
 	read := 0
 	again := requeueFunc(func(uint64) { read++ })
 	rc.keyspaceRequeue.Store(&again)
 	for try, rounds := range []int{1, 1, lateFolderRounds} {
 		rc.readFolderLater(10)
-		for i := range rounds {
-			if read != try {
-				t.Fatalf("try %d: read after %d delays", try+1, i)
-			}
-			f := fire
-			fire = nil
-			f()
+		clock.pass(time.Duration(rounds)*lateFolderDelay - time.Second)
+		if read != try {
+			t.Fatalf("try %d: read too early", try+1)
 		}
+		clock.pass(time.Second)
 		if read != try+1 {
 			t.Fatalf("try %d: not read after %d delays", try+1, rounds)
 		}
 	}
 	rc.readFolderLater(10)
-	if fire != nil {
+	if clock.waiting() != 0 {
 		t.Error("a fourth try")
 	}
-	old := rc.lateFolders.tries[10]
-	old.at = time.Now().Add(-lateFolderForget - time.Second)
-	rc.lateFolders.tries[10] = old
+	clock.pass(lateFolderForget + time.Second)
 	rc.readFolderLater(10)
-	if fire == nil {
+	if clock.waiting() != 1 {
 		t.Fatal("the tries never start again")
 	}
-	fire()
-	if read != len([]int{1, 1, 1})+1 {
+	clock.pass(lateFolderDelay)
+	if read != 4 {
 		t.Errorf("read %d times", read)
 	}
 }
 
 func TestManyLateFoldersGetOneScan(t *testing.T) {
 	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
-	rc.lateFolders.after = func(time.Duration, func()) {}
+	clock := newLateClock(rc)
 	rc.catchUp.running = true // nothing scans here
 	read := 0
 	again := requeueFunc(func(uint64) { read++ })
@@ -1049,7 +1102,7 @@ func TestManyLateFoldersGetOneScan(t *testing.T) {
 	for i := range lateFolderMax + 1 {
 		rc.readFolderLater(uint64(100 + i))
 	}
-	rc.readLateFolders()
+	clock.pass(lateFolderDelay)
 	if read != 0 || !rc.catchUp.wanted {
 		t.Errorf("%d single reads, a SCAN wanted: %v", read, rc.catchUp.wanted)
 	}
