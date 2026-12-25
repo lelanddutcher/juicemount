@@ -1185,26 +1185,38 @@ func TestWhatEndsAWaitingMove(t *testing.T) {
 		{errServerSilent, 0, moveStuckAfter, true}, // the server is away, and the link counts as up
 		{errServerSilent, moveGivesUpAfter, moveGivesUpAfter, false},
 	} {
-		a.spool.forgetMoveFails()
-		for range sentTries {
-			if a.drainer.moveFailed(ino, tc.err) {
-				t.Errorf("%v ends it at once", tc.err)
+		// The uploader starts the count again at any moment without a link. Then once more.
+		untilTrue(t, "a try that the uploader left alone", func() bool {
+			a.spool.forgetMoveFails()
+			for range sentTries {
+				if a.drainer.moveFailed(ino, tc.err) {
+					t.Errorf("%v ends it at once", tc.err)
+				}
 			}
-		}
-		a.spool.moves.mu.Lock()
-		if f := a.spool.moves.fails[ino]; true {
-			if !f.refused.IsZero() {
-				f.refused = f.refused.Add(-tc.refused)
+			a.spool.moves.mu.Lock()
+			f, ok := a.spool.moves.fails[ino]
+			if ok {
+				if !f.refused.IsZero() {
+					f.refused = f.refused.Add(-tc.refused)
+				}
+				if !f.since.IsZero() {
+					f.since = f.since.Add(-tc.lasted)
+				}
+				a.spool.moves.fails[ino] = f
 			}
-			if !f.since.IsZero() {
-				f.since = f.since.Add(-tc.lasted)
+			a.spool.moves.mu.Unlock()
+			got := a.drainer.moveFailed(ino, tc.err)
+			a.spool.moves.mu.RLock()
+			now := a.spool.moves.fails[ino]
+			a.spool.moves.mu.RUnlock()
+			if !ok || !now.since.Equal(f.since) {
+				return false
 			}
-			a.spool.moves.fails[ino] = f
-		}
-		a.spool.moves.mu.Unlock()
-		if got := a.drainer.moveFailed(ino, tc.err); got != tc.ends {
-			t.Errorf("%v after %v and %v ends it: %v", tc.err, tc.refused, tc.lasted, got)
-		}
+			if got != tc.ends {
+				t.Errorf("%v after %v and %v ends it: %v", tc.err, tc.refused, tc.lasted, got)
+			}
+			return true
+		})
 	}
 	// A file on its way back to its name has no other place to go.
 	back := moves[0]
@@ -1213,7 +1225,7 @@ func TestWhatEndsAWaitingMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.spool.moves.mu.Lock()
-	a.spool.moves.fails[ino] = moveFails{refusals: sentTries, refused: time.Now().Add(-moveStuckAfter), since: time.Now().Add(-moveStuckAfter)}
+	a.spool.moves.fails = map[uint64]moveFails{ino: {refusals: sentTries, refused: time.Now().Add(-moveStuckAfter), since: time.Now().Add(-moveStuckAfter)}}
 	a.spool.moves.mu.Unlock()
 	if a.drainer.moveFailed(ino, syscall.EROFS) {
 		t.Error("the way back is given up")

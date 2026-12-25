@@ -33,6 +33,7 @@ type staleKernel struct {
 func startStaleKernel(t *testing.T, root string) *staleKernel {
 	t.Helper()
 	k := &staleKernel{t: t, root: root, redis: startVolumeRedis(t, root), was: map[string]unix.Stat_t{}}
+	lstat, fstat := kernelLstat, kernelFstat // offline_save_test.go has its own, for good
 	kernelLstat = func(p string, st *unix.Stat_t) error {
 		k.mu.Lock()
 		old, ok := k.was[p]
@@ -69,7 +70,7 @@ func startStaleKernel(t *testing.T, root string) *staleKernel {
 	}
 	drainRenameReplace, drainRenameNoReplace = own(replace), own(noReplace)
 	t.Cleanup(func() {
-		kernelLstat, kernelFstat = unix.Lstat, unix.Fstat
+		kernelLstat, kernelFstat = lstat, fstat
 		dropCachedBytes = (*JuiceMountHandler).refreshContentNow
 		drainRenameReplace, drainRenameNoReplace = replace, noReplace
 	})

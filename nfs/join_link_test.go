@@ -374,6 +374,7 @@ func TestManyWritesWhileTheLinkDies(t *testing.T) {
 		a.hang = 6200 * time.Millisecond
 		a.bytesDie.Store(true)
 		a.callsEnd.Store(true)
+		a.uploads(false) // a new one would hear "permission denied" of the folder that stands for the mount
 		a.link(false)
 		liveness.Unanswered(liveness.Now())
 		time.AfterFunc(6*time.Second, func() { pin.SetOffline(true) })
@@ -425,6 +426,7 @@ func TestManyWritesWhileTheLinkDies(t *testing.T) {
 			}
 			t.Logf("the longest WRITE %v, %d told to come again", longest.Round(time.Millisecond), again)
 			a.linkComesBack()
+			a.uploads(true)
 			a.ends(map[string][]byte{"other": moveTag, name: append(slices.Clone(first), rest...)})
 			a.noneKept()
 		})
@@ -457,6 +459,7 @@ func TestManyWritesWhileTheLinkDies(t *testing.T) {
 				t.Errorf("%d WRITEs are told as done without a link", count[stOK])
 			}
 			a.linkComesBack()
+			a.uploads(true)
 			start := time.Now()
 			if _, _, ok := a.c.writeAt(fh, 0, rest); !ok || time.Since(start) > 3*time.Second {
 				t.Errorf("the same bytes with the link: %v after %v\n%s", ok, time.Since(start), strings.Join(a.c.log, "\n"))
