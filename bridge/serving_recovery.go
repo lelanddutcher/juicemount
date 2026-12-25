@@ -164,6 +164,10 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 		return
 	}
 	desired, err := readServingDesired()
+	if err == nil && startedHere(desired) {
+		setRecoveryStatus("resumed")
+		return
+	}
 	if err == nil && desired.Config.MountPoint != "" && desired.NFSPhase != "pending" {
 		// Service-start orphan sweep (H-3 L4): reclaim a dead previous
 		// owner's helper receipt inside the helper's 30 s window and drive
@@ -177,7 +181,9 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 		}
 	}
 	if err == nil && resumesAtServiceStart(desired) {
-		resumeStoppedServing(ctx, desired.Revision)
+		if resumeStoppedServing(ctx, desired.Revision) != "" {
+			startUntilItRuns(ctx)
+		}
 		return
 	}
 	if err != nil || desired.Desired != "running" {
@@ -187,8 +193,7 @@ func resumeConfirmedServingOnce(ctx context.Context) {
 	if desired.NFSPhase == "pending" {
 		keepTrying(ctx, desired, "waiting-nfs-admission", func() string {
 			if desired.NFSPhase == "pending" && settlePendingAdmission(desired.Revision) {
-				resumeStoppedServing(ctx, desired.Revision+1)
-				return ""
+				return resumeStoppedServing(ctx, desired.Revision+1)
 			}
 			// The volume's owner can outlive the service: go on with it.
 			var over bool
@@ -234,6 +239,10 @@ func keepTrying(ctx context.Context, desired servingDesiredRecord, waiting strin
 	started := time.Now()
 	for {
 		held := try()
+		if held == recoveryStartFailed {
+			startUntilItRuns(ctx)
+			return
+		}
 		if held == "" || ctx.Err() != nil {
 			return
 		}
@@ -259,7 +268,93 @@ const (
 	recoveryHeldByOwner     = "held-original-owner-unavailable"
 	recoveryHeldByEnding    = "held-original-owner-ending" // only a restart of the Mac is sure to end it
 	recoveryHeldByAdmission = "held-nfs-admission-uncertain"
+	recoveryStartFailed     = "held-replacement-start"
 )
+
+// recoveryPauses lie between two Starts of a volume that did not come up. The
+// last one repeats.
+var recoveryPauses = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute}
+
+// appStartFailed wakes the recovery after the app's own Start at its launch.
+var appStartFailed = make(chan struct{}, 1)
+
+// serveRecovery is the one worker of the service that brings the volume back.
+func serveRecovery(ctx context.Context) {
+	resumeConfirmedServingOnce(ctx)
+	firstRecoveryOver()
+	bringBackAfterQuit(ctx) // the last service died after a Quit that did not end the app
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-appStartFailed:
+			startUntilItRuns(ctx)
+		case <-stopFailed:
+			finishStopUntilDone(ctx)
+		}
+	}
+}
+
+// startFailed notes a Start that no person asked for.
+func startFailed(status string) string {
+	noteSettleError("the volume did not start", "", errors.New(strings.TrimPrefix(status, "error: ")))
+	setRecoveryStatus(recoveryStartFailed)
+	return recoveryStartFailed
+}
+
+// startUntilItRuns repeats a Start that failed, for as long as the volume is
+// wanted. Nobody else does it: the app tries once, at its launch.
+//
+// Up to 0.5.2 one failed Start was the end, so that an interrupted Start was
+// "never repeated blindly". A repeat is not blind any more. It is the Start behind
+// the button, and that one proves first that the earlier owner is gone or goes on
+// with it: an owner holds its lifetime lock until its process ends, a new one takes
+// the lock before it does anything, and it leaves when the record names another.
+// A mount that is still there is refused, and one of this boot has a journal row.
+func startUntilItRuns(ctx context.Context) {
+	firstRecoveryOver() // the app need not wait for the next one
+	for i := 0; ; i++ {
+		pause := recoveryPauses[min(i, len(recoveryPauses)-1)]
+		if last := finishPauses[len(finishPauses)-1]; pause > last && stopUnderWay() {
+			pause = last
+		}
+		if !waitForRecovery(ctx, pause) {
+			return
+		}
+		if startOnceMore(ctx) {
+			return
+		}
+	}
+}
+
+// startOnceMore reports true when the matter is over.
+func startOnceMore(ctx context.Context) bool {
+	globalLifecycleMu.Lock()
+	defer globalLifecycleMu.Unlock()
+	if ctx.Err() != nil {
+		return true
+	}
+	globalMu.Lock()
+	server := globalServer
+	globalMu.Unlock()
+	if server != nil && !stopUnderWay() {
+		setRecoveryStatus("resumed") // the app's own Start, or the person's
+		clearSettleReason()
+		return true
+	}
+	r, err := readServingDesired()
+	if errors.Is(err, os.ErrNotExist) {
+		return true // it failed before it wrote anything down
+	}
+	if err != nil {
+		return false
+	}
+	if r.Desired == "stopped" && !resumesAtServiceStart(r) {
+		setRecoveryStatus("superseded")
+		return true
+	}
+	return startRecordedServing(r) == ""
+}
 
 // settleAdmission ends the state "running, mount admission pending" of a service
 // that died while it was mounting. The journal row is written before the mount
@@ -302,9 +397,19 @@ var waitForRecovery = func(ctx context.Context, pause time.Duration) bool {
 	}
 }
 
+// startedHere: a person's Start in this service was faster than the recovery. The
+// volume is this service's own, and not left over from one that died.
+func startedHere(r servingDesiredRecord) bool {
+	return r.Desired == "running" && !servingEngineIdle()
+}
+
 // resumeServingNow makes one attempt. It returns what holds the volume when a
 // later attempt can succeed, and "" when the matter is over.
 func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string {
+	if r, err := readServingDesired(); err == nil && startedHere(r) {
+		setRecoveryStatus("resumed")
+		return ""
+	}
 	ready, err := observePriorServingNFS(ctx, desired)
 	if err == nil && !ready {
 		// Every attempt asks the helper again: one refusal, for example while
@@ -353,14 +458,11 @@ func resumeServingNow(ctx context.Context, desired servingDesiredRecord) string 
 	}
 	admitted, err := admitServingRecovery(current)
 	if err != nil {
-		setRecoveryStatus("held-recovery-admission")
-		return ""
+		return startFailed("the volume's record could not be written: " + err.Error())
 	}
 	setRecoveryStatus("resuming")
 	if err := startRecoveryEngine(admitted); err != nil {
-		// The durable recovering state intentionally prevents another replay.
-		setRecoveryStatus("held-replacement-start")
-		return ""
+		return startFailed(err.Error())
 	}
 	setRecoveryStatus("resumed")
 	if reason := settleReason(); reason != "" {

@@ -23,6 +23,7 @@ struct MenuPopoverView: View {
     @State private var diskFreeGB: Double = 0
     @State private var diskImportantGB: Double = 0
     @State private var diskTotalGB: Double = 0
+    @State private var diskSpaceInFlight = false
     @State private var reclaimBusy = false
     @State private var cacheClearBusy = false
     // Pin-progress rate readout (QA-1 perception fix). Tracks
@@ -81,6 +82,10 @@ struct MenuPopoverView: View {
     @State private var helperFetchedAt: Date = .distantPast
     @State private var helperFetchInFlight = false
     @State private var helperSetUpInFlight = false
+
+    /// The tick comes every two seconds, whether the service answers or not.
+    private static let healthQuery = OneAtATime()
+    private static let leaseQuery = OneAtATime()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -230,10 +235,10 @@ struct MenuPopoverView: View {
     /// the list so a stale "being edited" line never outlives the core.
     private func refreshProjectLeases() {
         let metricsAddr = server.preferences.metricsAddr
-        DispatchQueue.global(qos: .utility).async {
+        Self.leaseQuery.run {
             var items: [ProjectLeaseItem] = []
             if let url = URL(string: "http://\(metricsAddr)/project-leases"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlFetch.data(url),
                let body = try? JSONDecoder().decode(ProjectLeaseStatusBody.self, from: data),
                body.enabled, body.supported {
                 items = (body.projects ?? []).filter { $0.state != "idle" }
@@ -391,10 +396,10 @@ struct MenuPopoverView: View {
         // BEFORE hopping to the global queue (preferences is MainActor-
         // isolated state).
         let metricsAddr = server.preferences.metricsAddr
-        DispatchQueue.global(qos: .utility).async {
+        Self.healthQuery.run {
             // /health — 4 components
             if let url = URL(string: "http://\(metricsAddr)/health"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlFetch.data(url),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let comps = obj["components"] as? [String: String] {
                 let r = comps["redis"] ?? ""
@@ -411,7 +416,7 @@ struct MenuPopoverView: View {
             }
             // /metrics — bytes_read delta → MB/s
             if let url = URL(string: "http://\(metricsAddr)/metrics"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlFetch.data(url),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let br = (obj["bytes_read"] as? Int64) ?? (obj["bytes_read"] as? Double).map({ Int64($0) }) {
                 let now = Date()
@@ -514,20 +519,30 @@ struct MenuPopoverView: View {
     /// (what the system would free for an important request, including
     /// purgeable Time Machine snapshots and system caches). The gap between
     /// these is what the "Reclaim" button can recover.
+    ///
+    /// Not on the main thread: a program of macOS answers this question, and the
+    /// menu opens only after it. That program can wait for a volume that hangs.
     private func refreshDiskSpace() {
-        let url = URL(fileURLWithPath: "/")
-        let keys: Set<URLResourceKey> = [
-            .volumeAvailableCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeTotalCapacityKey,
-        ]
-        guard let v = try? url.resourceValues(forKeys: keys) else { return }
-        let toGB: (Int?) -> Double = { ($0.map { Double($0) / 1e9 }) ?? 0 }
-        diskFreeGB = toGB(v.volumeAvailableCapacity)
-        diskTotalGB = toGB(v.volumeTotalCapacity)
-        diskImportantGB = (v.volumeAvailableCapacityForImportantUsage.map {
-            Double($0) / 1e9
-        }) ?? diskFreeGB
+        guard !diskSpaceInFlight else { return }
+        diskSpaceInFlight = true
+        DispatchQueue.global(qos: .utility).async {
+            let keys: Set<URLResourceKey> = [
+                .volumeAvailableCapacityKey,
+                .volumeAvailableCapacityForImportantUsageKey,
+                .volumeTotalCapacityKey,
+            ]
+            let v = try? URL(fileURLWithPath: "/").resourceValues(forKeys: keys)
+            DispatchQueue.main.async {
+                diskSpaceInFlight = false
+                guard let v else { return }
+                let toGB: (Int?) -> Double = { ($0.map { Double($0) / 1e9 }) ?? 0 }
+                diskFreeGB = toGB(v.volumeAvailableCapacity)
+                diskTotalGB = toGB(v.volumeTotalCapacity)
+                diskImportantGB = (v.volumeAvailableCapacityForImportantUsage.map {
+                    Double($0) / 1e9
+                }) ?? diskFreeGB
+            }
+        }
     }
 
     /// "Cache disk: 38 GB free · 283 GB reclaimable" with a Reclaim button.
@@ -1847,7 +1862,7 @@ struct MenuPopoverView: View {
                     .foregroundStyle(Self.glanceAmber)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                if MountRowDecision.offersMountNow(server.mountProblem) {
+                if MountRowDecision.offersMountNow(server.mountProblem, volumeMounted: server.volumeMounted) {
                     Button {
                         server.mountNow()
                     } label: {
@@ -2053,8 +2068,8 @@ struct MenuPopoverView: View {
             // Running-but-unmounted is its own honest message (review B-gap:
             // this used to fall through to .running's "Connected" — amber dot
             // with a green word). The Mount Now remedy row sits right below.
-            if !server.volumeMounted, isRunningLikeForMountRemedy {
-                return MountRowDecision.headline(server.mountProblem)
+            if let trouble = server.volumeTrouble, isRunningLikeForMountRemedy {
+                return trouble
             }
             // Keep the reason visible ("Degraded — Redis unreachable …",
             // "Starting…").
@@ -2162,6 +2177,7 @@ struct MenuPopoverView: View {
                 healthRow(label: "Redis", healthy: server.stats.healthRedis)
                 healthRow(label: "MinIO", healthy: server.stats.healthMinIO)
                 healthRow(label: server.preferences.engineName, healthy: server.stats.healthFUSE)
+                healthRow(label: "Volume", healthy: server.volumeDetail.ok, word: server.volumeDetail.word)
                 if let row = helperReadiness.map(UnmountHelperDecision.row(for:)), row.visible {
                     healthRow(label: row.title, healthy: row.tone == .ok)
                 }
@@ -2194,10 +2210,10 @@ struct MenuPopoverView: View {
     }
 
     private var allComponentsHealthy: Bool {
-        server.stats.healthRedis && server.stats.healthMinIO && server.stats.healthFUSE
+        server.stats.healthRedis && server.stats.healthMinIO && server.stats.healthFUSE && server.volumeDetail.ok
     }
 
-    private func healthRow(label: String, healthy: Bool) -> some View {
+    private func healthRow(label: String, healthy: Bool, word: String? = nil) -> some View {
         HStack {
             Image(systemName: healthy ? "checkmark.circle.fill" : "xmark.circle.fill")
                 .foregroundStyle(healthy ? .green : .red)
@@ -2205,7 +2221,7 @@ struct MenuPopoverView: View {
             Text(label)
                 .font(.caption)
             Spacer()
-            Text(healthy ? "OK" : "down")
+            Text(word ?? (healthy ? "OK" : "down"))
                 .font(.caption.monospaced())
                 .foregroundStyle(healthy ? Color.gray : Color.red)
         }

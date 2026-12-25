@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 
@@ -137,27 +136,6 @@ func keptFilesSeen(folder string) error {
 		return nil
 	}
 	return writeKeptFolders(slices.DeleteFunc(folders, is))
-}
-
-// releaseMountFolder is nfscustody.ReleaseFolder (a test seam).
-var releaseMountFolder = nfscustody.ReleaseFolder
-
-// releaseFolderAfterStop hands the mount folder back after the user's own Stop:
-// an older JuiceMount, which somebody may install next, refuses the marker. The
-// volume is gone; a mount of anybody else at the path keeps us away.
-func releaseFolderAfterStop() {
-	r, err := readServingDesired()
-	if err != nil || !filepath.IsAbs(r.Config.MountPoint) {
-		return
-	}
-	path := r.Config.MountPoint
-	if err := nothingMountedAt(path); err != nil {
-		jmlog.Warn("mount folder not released", "mount_point", path, "error", err.Error())
-		return
-	}
-	if err := releaseMountFolder(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		jmlog.Info("mount folder stays closed", "mount_point", path, "reason", err.Error())
-	}
 }
 
 //export NFSServerMountStatus

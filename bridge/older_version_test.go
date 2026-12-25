@@ -147,10 +147,23 @@ func start052(root, journalDirectory string, now mounttable.Snapshot) error {
 	return nil
 }
 
-// olderVersionStarts: after "Stop everything" somebody installs 0.5.2 again. It
-// refuses a service of another build, so the Mac restarts in between.
+// olderVersionStarts: after "Stop everything" and Quit somebody installs 0.5.2
+// again, as docs/mount-folder.md says. It refuses a mount folder with anything in
+// it, so the line from the document opens that one. It refuses a service of
+// another build too, so the Mac restarts in between.
 func (m *simMac) olderVersionStarts() {
 	m.t.Helper()
+	if !m.marked {
+		m.t.Fatal("something opened the folder before the line did")
+	}
+	closedMountFolder(m.t, m.cfg.MountPoint)
+	if out, ok := openForOlderVersion(m.t, m.cfg.MountPoint, ""); !ok || folderState(m.t, m.cfg.MountPoint) != "-rwx------" {
+		m.t.Fatalf("the line of the document: %s; the folder: %s", out, folderState(m.t, m.cfg.MountPoint))
+	}
+	m.marked = false
+	if err := os.Remove(m.cfg.MountPoint); err != nil {
+		m.t.Fatal(err)
+	}
 	scope, _, err := selectedOwnerControlScope()
 	if err != nil {
 		m.t.Fatal(err)

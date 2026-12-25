@@ -37,7 +37,8 @@ type stopReason string
 const (
 	stopByUser  stopReason = "user"        // Stop: stays stopped until Start
 	stopByQuit  stopReason = "quit"        // Quit, logout, restart, update: comes back
-	stopByFault stopReason = "interrupted" // was running when its boot or build ended
+	stopByFault stopReason = "interrupted" // was running when its boot or build ended, or is wanted again
+	stopAgain   stopReason = ""            // a stop that goes on: the reason that is written down
 )
 
 const servingStopLeaf = "serving-stop-reason.json"
@@ -84,6 +85,18 @@ func writeStopNote(scope appisolation.Scope, n servingStopNote) {
 	if err != nil {
 		jmlog.Warn("could not record why the volume was stopped; it may need a manual Start", "error", err.Error())
 	}
+}
+
+// writtenStopReason: why the volume was stopped.
+func writtenStopReason() stopReason {
+	if scope, _, err := selectedOwnerControlScope(); err == nil && servingProcessMode.Load() {
+		if r, err := readServingDesiredRecord(scope, servingDesiredLeaf); err == nil {
+			if n := readStopNote(scope, r.Revision); n.Reason != "" {
+				return n.Reason
+			}
+		}
+	}
+	return stopByUser
 }
 
 // servingComesBack is the one rule for "start it again at the next launch".
@@ -384,18 +397,29 @@ func startServingAutomatically(raw string, engine func() string) string {
 	globalMu.Lock()
 	server := globalServer
 	globalMu.Unlock()
-	if server != nil {
+	if server != nil && !stopUnderWay() {
 		bringBackEjected()
 		return automaticStartSuperseded
 	}
 	if !automaticStartEligible() {
 		return automaticStartSuperseded
 	}
-	return settleThenStart(raw, engine)
+	status := settleThenStart(raw, engine)
+	if strings.HasPrefix(status, "error:") {
+		startFailed(status)
+		select {
+		case appStartFailed <- struct{}{}:
+		default:
+		}
+	}
+	return status
 }
 
 // settleThenStart is every fresh Start. The caller holds globalLifecycleMu.
 func settleThenStart(raw string, engine func() string) string {
+	if !finishStopForStart() {
+		return stopNotFinished
+	}
 	if _, err := settleUnreadableServing(); err != nil {
 		return "error: the volume's earlier session is not over: " + err.Error()
 	}
@@ -446,8 +470,15 @@ func automaticStartEligible() bool {
 	return servingComesBack(r, readStopNote(scope, r.Revision).Reason)
 }
 
-// Closed when the service's start-up recovery has ended.
+// Closed when the service's start-up recovery has ended, or its first Start has
+// failed.
 var servingRecoveryDone atomic.Pointer[chan struct{}]
+
+func firstRecoveryOver() {
+	if done := servingRecoveryDone.Swap(nil); done != nil {
+		close(*done)
+	}
+}
 
 // resumesAtServiceStart: the service returns a stopped volume without the app
 // only in a new login session, or right after it settled an interrupted one.
@@ -461,16 +492,26 @@ func resumesAtServiceStart(r servingDesiredRecord) bool {
 	return n.Reason == stopByFault || n.Reason == stopByQuit && n.Session != "" && now != "" && n.Session != now
 }
 
-func resumeStoppedServing(ctx context.Context, revision uint64) {
+// resumeStoppedServing returns recoveryStartFailed when the Start failed.
+func resumeStoppedServing(ctx context.Context, revision uint64) string {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
 	r, err := readServingDesired()
 	if ctx.Err() != nil || err != nil || r.Revision != revision || r.Desired != "stopped" {
-		return
+		return ""
 	}
+	return startRecordedServing(r)
+}
+
+// startRecordedServing is the Start behind the button, with the recorded
+// settings, for nobody. The caller holds globalLifecycleMu.
+func startRecordedServing(r servingDesiredRecord) string {
 	data, err := json.Marshal(hydrateServingConfig(r.Config))
 	if err != nil {
-		return
+		return startFailed(err.Error())
+	}
+	if !finishStopForStart() {
+		return startFailed(stopNotFinished)
 	}
 	setRecoveryStatus("resuming")
 	servingResuming = true
@@ -481,11 +522,11 @@ func resumeStoppedServing(ctx context.Context, revision uint64) {
 		return takeCString(nfsServerStartSerialized(input, nil))
 	})
 	if strings.HasPrefix(status, "error:") {
-		jmlog.Error("the volume did not come back at service start", "error", status)
-		setRecoveryStatus("held-resume-start")
-		return
+		return startFailed(status)
 	}
 	setRecoveryStatus("resumed")
+	clearSettleReason()
+	return ""
 }
 
 // settlePendingAdmission handles "running, mount admission pending": the

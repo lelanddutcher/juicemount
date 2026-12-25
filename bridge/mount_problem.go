@@ -19,9 +19,10 @@ const (
 	mountProblemPassword = "password" // the folder needs an administrator
 	mountProblemFiles    = "files"    // files in the folder could not be moved
 	mountProblemOther    = "other"
-	mountProblemEarlier  = "earlier" // the last connection has not ended; the service goes on trying
-	mountProblemRestart  = "restart" // only a restart of the Mac ends it
-	mountProblemEjected  = "ejected" // somebody ejected the volume (ejected.go)
+	mountProblemEarlier  = "earlier"  // the last connection has not ended; the service goes on trying
+	mountProblemRestart  = "restart"  // only a restart of the Mac ends it
+	mountProblemEjected  = "ejected"  // somebody ejected the volume (ejected.go)
+	mountProblemStopping = "stopping" // the last Stop or Quit did not finish (unfinished_stop.go)
 )
 
 var lastMountProblem atomic.Pointer[mountProblem]
@@ -76,6 +77,10 @@ func heldRecoveryProblem(status string) *mountProblem {
 // password window), and while the volume is there. Without a running volume the
 // service's own recovery has the word.
 func currentMountProblem() *mountProblem {
+	if unfinishedStop.Load() {
+		return &mountProblem{Kind: mountProblemStopping,
+			Text: "The last Stop or Quit did not finish. JuiceMount goes on with it by itself. To use the volume, click Mount Now. Files that wait for upload are safe on this Mac."}
+	}
 	globalMu.Lock()
 	flights, running, custody := globalMountFlights, globalServer != nil, globalNFSController
 	globalMu.Unlock()

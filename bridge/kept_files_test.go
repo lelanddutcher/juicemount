@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/lelanddutcher/juicemount/internal/appisolation"
-	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/servicecontrol"
 	"github.com/lelanddutcher/juicemount/internal/version"
 )
@@ -82,29 +81,5 @@ func TestKeptFilesAreToldOnce(t *testing.T) {
 				t.Fatal("the files must stay")
 			}
 		})
-	}
-}
-
-// Stop hands the folder back only when nothing is mounted at its path.
-func TestStopReleasesTheFolderOnlyWhenNothingIsMounted(t *testing.T) {
-	m := newSimMac(t)
-	released := 0
-	releaseMountFolder = func(string) error { released++; return nil }
-	m.launch()
-	releaseFolderAfterStop()
-	if released != 0 {
-		t.Fatal("released while the volume is on")
-	}
-	m.quit()
-	mine := m.mounts
-	m.mounts = append(m.mounts, mounttable.MountEntry{Path: m.cfg.MountPoint, Source: "other", Type: "smbfs", FSID: [2]int32{7, 7}})
-	releaseFolderAfterStop()
-	if released != 0 {
-		t.Fatal("released below another mount")
-	}
-	m.mounts = mine
-	releaseFolderAfterStop()
-	if released != 1 {
-		t.Fatal("not released")
 	}
 }

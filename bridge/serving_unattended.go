@@ -56,6 +56,7 @@ func noteAppRequest(method string) {
 		return
 	}
 	servingAppOpen.Store(true)
+	appAskedAt.Store(time.Now().UnixNano())
 	mountForApp()
 }
 

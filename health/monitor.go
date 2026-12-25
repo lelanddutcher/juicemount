@@ -55,12 +55,18 @@ const (
 	// unmounts by pathname, so it keeps serving and waits. The user remedy
 	// until the helper ships is to quit JuiceMount and restart the Mac.
 	NFSRecoveryHelperRequired NFSRecoveryState = "stale_mount_helper_required"
+	// NFSRecoveryGivenUp: macOS has given the mount up for good, and JuiceMount
+	// replaces it (dead_mount.go).
+	NFSRecoveryGivenUp NFSRecoveryState = "given_up_by_macos"
 )
 
 // NFSStaleHelperRequiredMessage is the NFS component message while
 // NFSRecoveryHelperRequired holds. It reaches the app through /health.
 // It must not contain "not mounted": the app reads that phrase as absence.
 const NFSStaleHelperRequiredMessage = "stale mount: recovery requires the JuiceMount unmount helper"
+
+// NFSGivenUpMessage is the same for NFSRecoveryGivenUp.
+const NFSGivenUpMessage = "stale mount: macOS has given the volume up; JuiceMount mounts it again"
 
 // StaleMountRetirer is the seam for the privileged JuiceMount unmount
 // helper (H-3 design §2, lanes L1/L4), implemented in the bridge.
@@ -220,6 +226,7 @@ type HealthMonitor struct {
 	presence nfsPresence
 	lookedAt time.Duration // awakeSoFar at the last NFS look or mount; guarded by mu
 	wake     wakeWatch
+	dead     deadWatch // dead_mount.go
 
 	// #106: per-component "local-network-permission suspected" latches, so
 	// the guidance WARN fires once per suspicion streak instead of every
@@ -609,7 +616,9 @@ func (m *HealthMonitor) runChecks(ctx context.Context) {
 	// up), the legacy handler is fed "healthy" so the two paths can never
 	// double-act on the same condition — no more per-tick "deferring to the
 	// fuse watchdog" spam, no 180s hard remount racing this path.
-	m.routeNFSRecovery(nfsStatus, rawFUSEHealthy)
+	if m.routeNFSRecovery(nfsStatus, rawFUSEHealthy) {
+		nfsStatus = m.checkNFS()
+	}
 	m.mu.RLock()
 	nfsRecovery := m.nfsRecovery
 	m.mu.RUnlock()
@@ -675,11 +684,19 @@ func (m *HealthMonitor) runChecks(ctx context.Context) {
 // Route one probe verdict through both recovery paths. An unreadable mount
 // table is still an unhealthy observation, but cannot authorize an unmount or
 // contribute to a stale-mount streak. The legacy bool handler stays unchanged.
-func (m *HealthMonitor) routeNFSRecovery(st ComponentStatus, rawFUSEHealthy bool) {
+// It reports whether the volume was replaced, so that st is out of date.
+func (m *HealthMonitor) routeNFSRecovery(st ComponentStatus, rawFUSEHealthy bool) (replaced bool) {
 	m.noteNFSLook(st)
 	claimed := m.handleNFSAbsentRecovery(st, rawFUSEHealthy)
+	if dead, back := m.handleDeadNFS(st); dead {
+		m.mu.Lock()
+		m.nfsStaleStreak = 0
+		m.mu.Unlock()
+		return back
+	}
 	m.handleNFSAutoRemount(st.Healthy || claimed || st.nfsObserverUnavailable,
 		st.Message == nfsMsgNotMounted)
+	return false
 }
 
 // overlayNFSRecovery makes the typed stale-recovery state user-visible: while
@@ -688,8 +705,14 @@ func (m *HealthMonitor) routeNFSRecovery(st ComponentStatus, rawFUSEHealthy bool
 // is never rewritten, and neither is a verified-absent one: the app decides
 // mounted-vs-absent by looking for "not mounted" in this message.
 func overlayNFSRecovery(st ComponentStatus, state NFSRecoveryState) ComponentStatus {
-	if !st.Healthy && st.Message != nfsMsgNotMounted && state == NFSRecoveryHelperRequired {
+	if st.Healthy || st.Message == nfsMsgNotMounted {
+		return st
+	}
+	switch state {
+	case NFSRecoveryHelperRequired:
 		st.Message = NFSStaleHelperRequiredMessage
+	case NFSRecoveryGivenUp:
+		st.Message = NFSGivenUpMessage
 	}
 	return st
 }

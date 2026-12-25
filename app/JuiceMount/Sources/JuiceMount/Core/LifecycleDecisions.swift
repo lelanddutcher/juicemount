@@ -55,7 +55,7 @@ enum StoppedDecision {
             return "The earlier session does not end. Restart the Mac, then open JuiceMount. Files that wait for upload are safe on this Mac."
         }
         if stopsFailed == 1 {
-            return "Click \"Stop everything\" again. It can need a moment to finish."
+            return "JuiceMount goes on finishing the stop by itself. To use the volume again, click \"Start JuiceMount\"."
         }
         if loginItems {
             return "Click \"Open Login Items…\" and switch JuiceMount off and on, or restart the Mac. Then click \"Start JuiceMount\"."
@@ -63,6 +63,8 @@ enum StoppedDecision {
         if disconnected {
             return "JuiceMount tries again by itself. If this lasts, click \"Stop everything\", then \"Start JuiceMount\"."
         }
+        if let names = StartRefusal.environmentNames(error) { return StartRefusal.environmentStep(names) }
+        if error.contains("is not finished yet") { return "JuiceMount tries again by itself every few seconds. If this lasts, restart the Mac." }
         if error.contains("shutdown is incomplete") || error.contains("cleanup is incomplete") || error.contains("still in use") {
             return "Click \"Stop everything\", then \"Start JuiceMount\"."
         }
@@ -90,23 +92,138 @@ public struct MountStatus: Decodable, Equatable, Sendable {
     }
 }
 
-/// What the menu says about a volume that is not mounted. The text always comes
-/// with a button that helps, or names it.
+/// A Start that the service refuses because of a JM_ variable in the app's
+/// environment (unsupportedServingEnv in bridge/service_control.go).
+enum StartRefusal {
+    static let environmentPrefix = "JuiceMount does not start with these environment variables: "
+
+    static func environmentNames(_ error: String) -> [String]? {
+        guard let start = error.range(of: environmentPrefix)?.upperBound else { return nil }
+        let names = error[start...].split(whereSeparator: { $0 == "," || $0.isWhitespace })
+            .map(String.init).filter { $0.hasPrefix("JM_") }
+        return names.isEmpty ? nil : names
+    }
+
+    static func environmentCause(_ names: [String]) -> String {
+        "\(names.joined(separator: ", ")) \(names.count == 1 ? "is" : "are") set on this Mac. " +
+            "JuiceMount's background service does not know \(names.count == 1 ? "it" : "them"), so JuiceMount does not start."
+    }
+
+    static func environmentStep(_ names: [String]) -> String {
+        "Type in Terminal:\n" + names.map { "  launchctl unsetenv \($0)\n" }.joined() +
+            "Then quit JuiceMount and open it again from the Applications folder."
+    }
+}
+
+/// Why a Start failed, when nothing more special is known. The settings are to
+/// blame only when a server refused them.
+enum StartFailure {
+    static func settingsRefused(_ error: String) -> Bool {
+        let lower = error.lowercased()
+        return ["wrongpass", "noauth", "invalid username-password", "user is disabled", "invalidaccesskeyid",
+                "signaturedoesnotmatch", "accessdenied", "nosuchbucket", "parse config", "redis url"].contains { lower.contains($0) }
+    }
+
+    /// The process that holds the volume was slow or ended.
+    static func backgroundProcess(_ error: String) -> Bool {
+        ["selected owner", "volume owner", "the volume's background process", "serving service unavailable"].contains { error.contains($0) }
+    }
+
+    static func cause(_ error: String) -> String {
+        if settingsRefused(error) {
+            return "The server refused the settings: wrong Redis URL, wrong bucket, or wrong credentials."
+        }
+        if backgroundProcess(error) {
+            return "JuiceMount's background process did not answer in time. This can happen when the Mac has just started."
+        }
+        let reason = error.hasPrefix("Failed to start: ") ? String(error.dropFirst("Failed to start: ".count)) : error
+        return "JuiceMount gave this reason: \(reason)"
+    }
+
+    /// nil: check the settings.
+    static func step(_ error: String) -> String? {
+        settingsRefused(error) ? nil :
+            "Click \"Start JuiceMount\" again. If this repeats, restart the Mac. Files that wait for upload are safe on this Mac."
+    }
+}
+
+/// Whether the mounted volume answers, from the word of the service's own look
+/// at it ("nfs" in /health, health/monitor.go). "busy (heavy ingest)" is a volume
+/// that works.
+enum VolumeAnswer {
+    static func silent(_ word: String?) -> Bool {
+        guard let word else { return false }
+        return word.hasPrefix("stale") || word.hasPrefix("unresponsive")
+    }
+
+    static let headline = "Volume not answering"
+
+    static func text(_ word: String) -> String {
+        "The volume does not answer. " + (word.contains("unmount helper")
+            ? "JuiceMount needs its background helper to bring it back. Turn on JuiceMount in System Settings → General → Login Items & Extensions."
+            : "JuiceMount tries to bring it back by itself. If this lasts, click \"Stop everything\", then \"Start JuiceMount\".")
+    }
+}
+
+/// Whether JuiceMount's background service answers at all. While it stands still
+/// it says nothing about the volume, and the last state would stay on for ever.
+/// It counts the app's looks, one every two seconds, and no time: a Mac that
+/// wakes up has missed none.
+struct ServiceSilence {
+    static let looks = 5
+    private var unanswered = 0
+
+    mutating func asks() { unanswered += 1 }
+    mutating func answers() { unanswered = 0 }
+    var silent: Bool { unanswered >= Self.looks }
+
+    /// The text of the transport when nothing came back (serviceUnreachedPrefix in
+    /// bridge/service_control.go). Everything else is an answer.
+    static func isAnswer(_ text: String) -> Bool { !text.hasPrefix("error: serving service unavailable") }
+
+    /// Stands in for the service's own word about the volume.
+    static let word = "no answer from the background service"
+    static let headline = "Background service not answering"
+    static let text = "JuiceMount's background service does not answer. Programs that use the volume wait for it. " +
+        "If this lasts longer than some minutes, restart the Mac. Files that wait for upload are safe on this Mac."
+}
+
+/// What the menu says about a volume that is not mounted, or that does not
+/// answer. The text always comes with a button that helps, or names it.
 enum MountRowDecision {
-    static func text(problem: MountStatus.Problem?, volumeMounted: Bool, serving: Bool) -> String? {
+    /// `silent`: the word of a volume that does not answer (VolumeAnswer), else nil.
+    static func text(problem: MountStatus.Problem?, volumeMounted: Bool, silent: String?, serving: Bool) -> String? {
         if let problem { return problem.text }
-        return !volumeMounted && serving ? "Volume not mounted. Finder can't see your files." : nil
+        guard serving else { return nil }
+        if !volumeMounted { return "Volume not mounted. Finder can't see your files." }
+        return silent.map { $0 == ServiceSilence.word ? ServiceSilence.text : VolumeAnswer.text($0) }
     }
 
-    /// Mount Now needs a service that serves the volume. While that waits for
-    /// the volume's last connection, the text names Start or a restart.
-    static func offersMountNow(_ problem: MountStatus.Problem?) -> Bool {
-        problem?.kind != "earlier" && problem?.kind != "restart"
+    /// Mount Now needs a service that serves the volume, and no volume in the
+    /// way. While the service waits for the volume's last connection, the text
+    /// names Start or a restart.
+    static func offersMountNow(_ problem: MountStatus.Problem?, volumeMounted: Bool) -> Bool {
+        problem.map { $0.kind != "earlier" && $0.kind != "restart" } ?? !volumeMounted
     }
 
-    /// The short word for a volume that is not there.
-    static func headline(_ problem: MountStatus.Problem?) -> String {
-        problem?.kind == "ejected" ? "Ejected" : "Volume not mounted"
+    /// The short word for a volume that is not there or does not answer.
+    /// Nil: nothing is wrong with it.
+    static func headline(_ problem: MountStatus.Problem?, volumeMounted: Bool, silent: String?) -> String? {
+        if problem?.kind == "ejected" { return "Ejected" }
+        if problem != nil || !volumeMounted { return "Volume not mounted" }
+        return silent.map { $0 == ServiceSilence.word ? ServiceSilence.headline : VolumeAnswer.headline }
+    }
+
+    /// The line "Volume" in the health details.
+    static func detail(_ problem: MountStatus.Problem?, volumeMounted: Bool, silent: String?, serving: Bool) -> (word: String, ok: Bool) {
+        guard serving else { return ("down", false) }
+        switch headline(problem, volumeMounted: volumeMounted, silent: silent) {
+        case nil: return ("OK", true)
+        case "Ejected": return ("ejected", true) // what the person asked for
+        case VolumeAnswer.headline: return ("not answering", false)
+        case ServiceSilence.headline: return ("not known", false)
+        default: return ("not mounted", false)
+        }
     }
 
     /// The next step after a Mount Now that failed; nil: the usual advice.

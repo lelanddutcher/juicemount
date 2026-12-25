@@ -11,6 +11,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/privatefile"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -56,6 +57,20 @@ func (e volumeEjection) Held() bool {
 }
 
 func (volumeEjection) Eject(string) { noteVolumeEjected() }
+
+// Listed ends the wait of a WRITE that would hold Finder's eject for minutes.
+func (volumeEjection) Listed(there bool) {
+	globalMu.Lock()
+	spool := globalSpool
+	globalMu.Unlock()
+	switch {
+	case spool == nil:
+	case there:
+		spool.AllowWaits(jmnfs.WaitsEndedByEject)
+	default:
+		spool.EndWaits(jmnfs.WaitsEndedByEject)
+	}
+}
 
 func noteVolumeEjected() {
 	if volumeEjected.Swap(true) {

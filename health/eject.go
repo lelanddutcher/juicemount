@@ -38,6 +38,9 @@ type NFSEjection interface {
 	Held() bool
 	Ejected() bool
 	Eject(why string)
+	// Listed: whether the mount is in the kernel's list. macOS takes it out when an
+	// unmount begins, and the unmount may still wait for an answer of ours.
+	Listed(bool)
 }
 
 // ejectNoticeAge: the UMNT request comes before the mount leaves the kernel's
@@ -182,6 +185,9 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 			m.presence = p
 		}
 		m.mu.Unlock()
+		if e != nil && !st.nfsObserverUnavailable {
+			e.Listed(true)
+		}
 		return false
 	}
 	evidence, traces, told := m.presence.evidence(slept), m.wake.traces(now, m.presence), m.presence.told
@@ -195,6 +201,7 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 	if !e.Held() {
 		return false
 	}
+	e.Listed(false)
 	ejected, why := evidence.ejected()
 	if !ejected && evidence.stoodStill && !told {
 		time.Sleep(goodbyeWait)

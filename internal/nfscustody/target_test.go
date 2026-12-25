@@ -352,27 +352,27 @@ func output(name string, args ...string) string {
 	return string(out)
 }
 
-// "Stop everything" hands the folder back as 0.5.2 expects it: empty and open.
-func TestReleasedFolderSuitsAnOlderApp(t *testing.T) {
+// The folder that a mount leaves behind, closed and with the marker, is ready for
+// the next one: no administrator, and nothing in it changes.
+func TestAClosedFolderNeedsNoAdministrator(t *testing.T) {
+	requireDarwinNativeTarget(t)
 	f := newMountFolder(t)
 	if err := f.prepare(); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := f.guard().release(); err != nil {
-			t.Fatal(err)
-		}
-		if got := f.names(f.path); len(got) != 0 || f.mode() != openFolder {
-			t.Fatalf("released: %q mode %o", got, f.mode())
-		}
-	}
-	if err := f.prepare(); err != nil {
+	path, err := filepath.EvalSymlinks(f.path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	f.put("cut.mov", "frames")
-	if err := f.guard().release(); err == nil || f.mode() != closedFolder || len(f.names(f.path)) != 2 {
-		t.Fatalf("a folder with files was released: %v mode %o %q", err, f.mode(), f.names(f.path))
+	g, err := openOwnedTarget(path) // an error here is what asks for the password
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer g.Close()
+	if err := g.prepare(keptPlace{}); err != nil {
+		t.Fatal(err)
+	}
+	f.wantReady()
 }
 
 // The checks of the folder itself stay: owner, mode, and no swap.
@@ -424,9 +424,6 @@ func TestStartCommandPreparesTheFolder(t *testing.T) {
 	}
 	if text, err := os.ReadFile(filepath.Join(announced[0], "cut.mov")); err != nil || string(text) != "frames" {
 		t.Fatalf("kept: %q %v", text, err)
-	}
-	if err := ReleaseFolder(spec.MountPath); err != nil {
-		t.Fatal(err)
 	}
 	if err := c.Stop(context.Background(), 2*time.Second); err != nil {
 		t.Fatal(err)

@@ -21,6 +21,44 @@
   only when the old one has sent its last writes and is gone (at most 30 s).
   Before, both ran at once, and the old one could write older bytes over a save
   that the new one had confirmed.
+- **A volume that macOS has given up comes back by itself.** When JuiceMount's
+  service stood still for more than five minutes, macOS could mark the volume
+  dead and still leave it in the list of volumes. Every call on it then failed,
+  and nothing brought it back. JuiceMount now asks macOS about its own mount,
+  twice, and mounts the volume again within about one minute.
+- **The volume comes back after a restart of a slow Mac.** JuiceMount asked an
+  old socket file for a tenth of a second and gave up when no answer came in
+  time. One failed start was also the end, and the message blamed the settings.
+  JuiceMount now gives each step the time it needs, and its service starts the
+  volume again, with pauses, until it is on or you stop it. The message names the
+  true reason, and it blames the settings only when the server refused them.
+- **The menu says when the volume does not answer.** It showed "Healthy" before.
+  The health details have a line "Volume". The menu also keeps up while a
+  message of JuiceMount is open.
+  It also says when JuiceMount's background service itself does not answer; the
+  icon stayed green then. The menu no longer waits for that service or for the
+  free disk space before it opens.
+- **A Stop or a Quit that could not finish no longer needs a second one.** The
+  volume was off then, the uploads stood still, "Mount Now" and Start failed, and
+  a new start of the app did nothing. Now every start finishes the old stop
+  first. Without a click JuiceMount finishes it by itself. After a Quit, when you
+  leave the app open, the volume then comes back and the uploads go on. After a
+  Stop the volume stays off.
+- "Stop everything" during a large copy with a full local buffer ends at the first
+  click. The copy waited for room, macOS waited for the copy, and Finder hung for
+  up to five minutes. Now the copy gets an error at once, also at a Quit and when
+  you eject the volume in Finder. JuiceMount also said that the stop was complete
+  while macOS was still busy with it. It now waits for the end.
+- The open menu no longer collects more and more waiting questions while the
+  background service does not answer.
+- After "Stop everything" the volume's folder stays closed, also when you quit.
+  Before, a copy that was still running could go on into the folder on the Mac's
+  own disk, and after a restart of the Mac the next Start could ask for an
+  administrator password. To go back to 0.5.2 you now run one line in Terminal;
+  see "Going back" below.
+- When an environment variable stops the start, the message names it and the
+  command that removes it. `JM_NFS_DEADTIMEOUT`, which
+  `docs/mount-folder.md` describes, no longer stops the start of the app.
 - **After a crash of the background service the volume comes back without a
   restart of the Mac.** The new service asked the eject helper once, hid a
   refusal, waited for one minute and then never looked again, also when the old
@@ -134,12 +172,17 @@
 - `scripts/uninstall.sh` leaves the mount folder as it was when it cannot remove it
   without a password, so a second run finds it.
 - **Going back to 0.5.2 or older:** click "Stop everything", quit, replace the
-  app, restart the Mac, then open the older app. Before, 0.5.2 never started
-  again after that restart. Saves that wait for upload stay. Without "Stop
-  everything" the older app still refuses to start: open the newer app again and
-  click it there. It also refuses the folder then; `docs/mount-folder.md` has the
-  two commands that help: `chmod 700 /Volumes/<name>` and
-  `rm /Volumes/<name>/.juicemount-mount-point`.
+  app, restart the Mac, run the line below in Terminal, then open the older app.
+  Before, 0.5.2 never started again after that restart. Saves that wait for
+  upload stay. Without "Stop everything" the older app still refuses to start:
+  open the newer app again and click it there. The line opens the volume's
+  folder, which 0.5.2 refuses with JuiceMount's hidden file in it. Put the name of
+  your volume at its end. It changes nothing while a volume is mounted there or
+  when the folder holds other files. `docs/mount-folder.md` has all steps.
+
+  ```sh
+  sh -c 'd="/Volumes/$1" m=.juicemount-mount-point; if mount | grep -qiF " on $d ("; then echo "Nothing changed: a volume is mounted at $d."; exit 1; elif [ -L "$d" ] || [ ! -O "$d" ] || [ "$(ls -A "$d")" != "$m" ] || [ -s "$d/$m" ]; then echo "Nothing changed: $d is not there, is not yours, or holds other files."; exit 1; fi; chmod 700 "$d" && rm -f "${d:?}/${m:?}" && echo "Open: $d"' sh '<name>'
+  ```
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

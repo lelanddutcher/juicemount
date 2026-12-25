@@ -16,6 +16,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/nfscustody"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
 type nfsMountController interface {
@@ -90,6 +91,10 @@ func startOwnedNFSMount(addr, export, path string, interactive bool) (result err
 	}
 	globalNFSController = controller
 	globalMountPath = path
+	if globalSpool != nil { // after a Stop Mount or an eject the volume is wanted again
+		globalSpool.AllowWaits(jmnfs.WaitsEndedByStop)
+		globalSpool.AllowWaits(jmnfs.WaitsEndedByEject)
+	}
 	globalMu.Unlock()
 	revision := boundServingNFSRevision()
 	if err := markServingNFSPending(revision); err != nil {

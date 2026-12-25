@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/internal/nfscustody"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
@@ -28,6 +29,7 @@ type stopAttempt struct {
 	wish    servingWish
 	flights *nfsMountFlights
 	server  *jmnfs.Server
+	spool   *jmnfs.SpoolStore
 	path    string
 	resume  func() // the health monitor's remounts
 	armed   bool   // the write check was on
@@ -42,7 +44,7 @@ func newStopAttempt(wish servingWish) *stopAttempt {
 	lastNFSStopError.Store("")
 	globalMu.Lock()
 	defer globalMu.Unlock()
-	a := &stopAttempt{wish: wish, flights: globalMountFlights, server: globalServer,
+	a := &stopAttempt{wish: wish, flights: globalMountFlights, server: globalServer, spool: globalSpool,
 		path: retainedNFSPathLocked(), armed: globalNFSWriteVerifyArmed.Load()}
 	if a.path == "" {
 		a.path = globalWantMountPoint // a mount attempt may still be under way
@@ -51,6 +53,9 @@ func newStopAttempt(wish servingWish) *stopAttempt {
 		a.earlier, a.armed, a.resume = e, a.armed || e.armed, e.resume
 	}
 	unsettledStop = nil
+	if a.spool != nil {
+		a.spool.EndWaits(jmnfs.WaitsEndedByStop) // they would hold the unmount
+	}
 	return a
 }
 
@@ -80,6 +85,12 @@ func (a *stopAttempt) unmount(path string) bool {
 	}
 	a.refused()
 	return false
+}
+
+// unmountRuns: the last unmount call has not come back.
+func unmountRuns() bool {
+	reason, _ := lastNFSStopError.Load().(string)
+	return reason == nfscustody.ErrUnmountRuns.Error()
 }
 
 type volumeSight int
@@ -125,6 +136,10 @@ func (a *stopAttempt) refused() bool {
 	}
 	sight := lookForVolume(a.path)
 	if sight != volumeThere && !a.flights.busy() {
+		if sight == volumeGone && unmountRuns() {
+			unsettledStop = a // macOS can still refuse it, and then the volume is back
+			jmlog.Warn("the volume has left the list of mounts, but macOS has not finished the unmount", "mount_point", a.path)
+		}
 		if sight == volumeUnknown {
 			unsettledStop = a
 			recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonVolumeUnknown})
@@ -138,6 +153,9 @@ func (a *stopAttempt) refused() bool {
 	}
 	if err != nil {
 		jmlog.Error("the volume stays on after a refused stop, but it may not come back after a fault", "error", err.Error())
+	}
+	if a.spool != nil {
+		a.spool.AllowWaits(jmnfs.WaitsEndedByStop)
 	}
 	a.server.EnableRestart()
 	if a.resume != nil {
