@@ -214,6 +214,10 @@ func (w *largeSave) teammate() error {
 // volumeAway: the errors of the programs beside do not count now.
 var volumeAway atomic.Bool
 
+// volumeStarts counts the starts of the app in a round. Each has another export, and does
+// not know the handles of the one before.
+var volumeStarts atomic.Int64
+
 // quit ends the app while the rest goes up, and starts it again.
 func (w *largeSave) quit() error {
 	if err := w.write(w.path(), w.body, false); err != nil {
@@ -225,6 +229,7 @@ func (w *largeSave) quit() error {
 	if !w.l.stop() {
 		return errors.New("the server did not stop by itself")
 	}
+	volumeStarts.Add(1)
 	w.l.start(serverOpts{})
 	return nil
 }
@@ -291,11 +296,13 @@ func (l *lab) startBeside() *besideLarge {
 			logf("beside: %v", err)
 		}
 	}
-	calls := l.dialNFS()
+	calls, start := l.dialNFS(), volumeStarts.Load()
 	every(time.Second, func(n int) {
 		if volumeAway.Load() {
-			calls = nil // the next server has another export, and does not know these handles
 			return
+		}
+		if now := volumeStarts.Load(); now != start {
+			calls, start = nil, now
 		}
 		if calls == nil {
 			calls = l.dialNFS()
