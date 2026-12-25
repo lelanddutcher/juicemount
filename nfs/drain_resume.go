@@ -27,7 +27,7 @@ import (
 //	                                            nothing, or a rewrite when the
 //	                                            application saved again since
 //	a start of this Mac's copy                  continue after it
-//	the version that an upload of this row sent rewrite from the start
+//	a version that an upload of this row sent   rewrite from the start
 //	anything else                               conflict copy; not one byte changes
 //
 // Only the last three cases read from the server: at most what an earlier
@@ -74,20 +74,18 @@ func claimedOriginal(base metadata.SpoolBase, st *unix.Stat_t) bool {
 		st.Mtim.Nano() == base.MtimeNs && st.Ctim.Nano() == base.CtimeNs
 }
 
-// contentUnchanged reports whether the open file still has the length and time
-// that the decision examined.
-func contentUnchanged(f drainWriteFile, examined *unix.Stat_t) error {
-	fi, err := f.Stat()
-	if err == nil && (fi.Size() != examined.Size || fi.ModTime().UnixNano() != examined.Mtim.Nano()) {
-		err = errDestinationChanging
-	}
-	return err
-}
-
 // proveOwnBytes reads dest, so the caller must not hold the name's lease: a
 // long read would block every operation on the name.
 func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base metadata.SpoolBase, dest string, st unix.Stat_t) (ownBytes, error) {
 	own := ownBytes{st: st, valid: true}
+	why, err := d.bytesNow(rt, row, dest, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
+	if err != nil {
+		return ownBytes{}, err
+	}
+	if why != "" {
+		own.why = why
+		return own, nil
+	}
 	if base.Kind == metadata.SpoolBaseReplace {
 		sum, _, err := d.nsHashFile(rt, dest)
 		if err != nil {
@@ -108,12 +106,12 @@ func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base meta
 	}
 	// The application saved into the row after an upload of it: the server's file
 	// is then the version that this upload sent, and it may be rewritten.
-	if base.SentSHA != "" && base.SentSHA != string(row.SHA256) && st.Size == base.SentLen {
+	if !base.CarriedOnly(row.SHA256) && base.Carried(st.Size, nil) {
 		sum, _, err := d.nsHashFile(rt, dest)
 		if err != nil {
 			return ownBytes{}, err
 		}
-		if string(sum) == base.SentSHA {
+		if base.Carried(st.Size, sum) {
 			return own, nil
 		}
 	}

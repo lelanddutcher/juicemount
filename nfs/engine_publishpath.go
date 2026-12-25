@@ -244,7 +244,7 @@ func (d *Drainer) nsLstatUnix(rt drainRoute, name string) (unix.Stat_t, error) {
 func (d *Drainer) nsLstatUnixBounded(rt drainRoute, name string, timeout time.Duration) (unix.Stat_t, error) {
 	if !rt.active() {
 		var st unix.Stat_t
-		return st, unix.Lstat(d.backendPath(name), &st)
+		return st, kernelLstat(d.backendPath(name), &st)
 	}
 	rel, err := d.engineRel(name)
 	if err != nil {

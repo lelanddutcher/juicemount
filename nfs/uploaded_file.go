@@ -44,7 +44,7 @@ func (d *Drainer) recordUploaded(rt drainRoute, row *metadata.SpoolRow, dest str
 	if drainRecordHook != nil {
 		drainRecordHook(dest)
 	}
-	st, err := d.nsLstatUnix(rt, dest)
+	st, err := d.lookNow(rt, dest)
 	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || uint64(st.Ino) != ino ||
 		st.Size != row.Size || st.Mtim.Nano() != mtime.UnixNano() {
 		return false
@@ -86,6 +86,9 @@ func (h *JuiceMountHandler) uploadedAt(name string) (*uploadedAtName, error) {
 	}
 	u := &uploadedAtName{d: d, rt: d.nsRoute(), ino: base.Ino, base: base}
 	u.st, err = u.look(name)
+	if errors.Is(err, errServerRefuses) || errors.Is(err, metadata.ErrMirrorConflict) {
+		err = nil // trying again does not help; u.st is the kernel's answer, and the record stays behind (beforeMove)
+	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return nil, nil
@@ -105,15 +108,17 @@ func (u *uploadedAtName) look(name string) (unix.Stat_t, error) {
 	if !ok {
 		return st, errFUSETimeout
 	}
-	return st, err
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return st, err
+	}
+	return u.d.askServer(name, st)
 }
 
 // beforeMove looks again directly before the rename on the volume. The rows have
 // moved since the first look, and a teammate can have changed the file meanwhile.
 func (u *uploadedAtName) beforeMove(name string) {
 	st, err := u.look(name)
-	u.same = err == nil && st.Ino == u.st.Ino && st.Size == u.st.Size &&
-		st.Mtim.Nano() == u.st.Mtim.Nano() && st.Ctim.Nano() == u.st.Ctim.Nano()
+	u.same = err == nil && sameFile(&st, &u.st)
 }
 
 // moved follows this Mac's own rename to name, which gave the file another

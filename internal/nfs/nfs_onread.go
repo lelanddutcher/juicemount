@@ -160,6 +160,23 @@ func onReadWithOpenTrace(ctx context.Context, w *response, userHandle Handler, t
 	if err != nil {
 		return &NFSStatusError{NFSStatusInval, err}
 	}
+	for try := 0; ; try++ {
+		err = readOnce(w, userHandle, obj, traceOpen, logf)
+		if !pin.IsSpoolDrained(err) {
+			return err
+		}
+		// The local copy went away between the open and the read: its upload has
+		// just ended. The file is there, on the volume, so open it again. "No
+		// such file" would reach the program.
+		if try == resolveTries {
+			recordJukebox(inflightOpName(w.req))
+			return &NFSStatusError{NFSStatusJukebox, err}
+		}
+	}
+}
+
+// readOnce opens the file of one READ and answers it.
+func readOnce(w *response, userHandle Handler, obj nfsReadArgs, traceOpen bool, logf func(string, ...interface{})) error {
 	fs, path, err := userHandle.FromHandle(obj.Handle)
 	if err != nil {
 		return &NFSStatusError{NFSStatusStale, err}
@@ -475,14 +492,14 @@ func onReadWithOpenTrace(ctx context.Context, w *response, userHandle Handler, t
 		// directly, bypassing the size-clamp gate above:
 		//   - incomplete in-flight hole → JUKEBOX hold (client retries until the
 		//     bytes land), same outcome as the size-clamp path.
-		//   - drained+evicted mid-read → NOENT so the client reopens onto the
-		//     now-drained FUSE copy (GAP A), NOT a copy-aborting NFSStatusIO.
+		//   - drained+evicted mid-read → the caller opens the file again and gets
+		//     the now-drained FUSE copy (GAP A).
 		if pin.IsSpoolIncomplete(ioErr) {
 			recordJukebox(inflightOpName(w.req))
 			return &NFSStatusError{NFSStatusJukebox, ioErr}
 		}
 		if pin.IsSpoolDrained(ioErr) {
-			return &NFSStatusError{NFSStatusNoEnt, ioErr}
+			return ioErr
 		}
 		if errors.Is(ioErr, syscall.EAGAIN) {
 			return readAdmissionStatusError(w, ioErr)

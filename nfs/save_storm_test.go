@@ -83,7 +83,9 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 			_ = jfs.handler.store.Delete(from)
 		}
 	}
-	if url := os.Getenv("JM_SAVE_STORM_REDIS"); url != "" {
+	url := os.Getenv("JM_SAVE_STORM_REDIS")
+	truthfulRedis(t, jfs, root, url != "")
+	if url != "" {
 		report = lateRedisEvents(t, jfs, url, feed.Done)
 	}
 

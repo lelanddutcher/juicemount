@@ -170,6 +170,47 @@
   of the volume. When the volume is unmounted, the old results and the folder
   choice go away. The "._" files that macOS writes next to a file are no longer
   in the results.
+- A save no longer turns into a "conflict" copy of itself on a Mac that is the
+  only writer. When the app started one of its helper programs at the wrong
+  moment, it read JuiceFS's answer to an earlier question. It then took a small
+  file that was saved for one that was not, sent it again, and met its own
+  file. After that all small files uploaded the slower way until a restart, and
+  a new folder could be taken for made when it was not. Every question now has
+  a number that its answer repeats. An answer that does not fit means "unknown":
+  the app looks at the volume before it does anything else.
+  Bundled JuiceFS patch 0044, `-jm30`.
+- A small file whose first upload got no answer is recognised when it appears
+  at its name during the second one. It became a conflict copy of itself.
+- Small files go the fast way again a minute after JuiceFS refused it, for
+  example while the volume was away for a moment. Before, only a restart of
+  the app helped.
+- A small file that is saved again while its first upload has no answer counts
+  as uploaded only when the volume holds the newest save. Before, an older save
+  could stay on the volume, and the app showed the file as uploaded.
+- A small file does not wait for ever when macOS hands a long message to
+  JuiceFS in an unexpected way, or when its fast upload gets no clear answer
+  three times. It then uploads the slower way.
+- A save that waits for its upload no longer replaces a change that a teammate
+  made seconds before it.
+  JuiceMount compared the server's file with the one you had opened, but the
+  Mac answered that question from its memory, which can be 10 seconds old, and
+  60 for a name. A teammate's save in that time was replaced without a
+  conflict copy. JuiceMount now asks the server itself, directly before it
+  writes, and keeps both versions. While the server does not answer, the save
+  waits. This also finds a change that kept the file's length and date.
+  It asks in the folder that has the name at that moment, also when a teammate
+  has just renamed a folder and made a new one under its name. An error that the
+  server answers with, such as a missing permission, is shown at the save.
+  As on every file server, two things still replace the other version at once: a
+  program that writes into a file on the server, and a rename of a file that is
+  already on the server over another one.
+- An application that saves by way of a folder of its own (TextEdit and other
+  Apple programs) no longer leaves that folder behind for everyone. When the
+  upload began in the moment in which the application ended its save, the upload
+  made the folder `NAME.sb-...` again, empty, and nothing removed it.
+- Reading a file in the moment in which its upload ends gives the file. The
+  application could get "input/output error" or "no such file" for a file that
+  was there.
 - `ln a b` on the volume says "Operation not supported", as on other volumes without
   hard links. Before, it said "RPC struct is bad", and the volume told programs that
   it has hard links.

@@ -325,6 +325,9 @@ func InitSpoolSchema(db *sql.DB) error {
 		`ALTER TABLE spool_entries ADD COLUMN claim_sha256 BLOB`,
 		`ALTER TABLE spool_entries ADD COLUMN claim_size INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE spool_entries ADD COLUMN claim_done INTEGER NOT NULL DEFAULT 0`,
+		// What earlier sends with the claimed number carried, when the
+		// application saved into the row in between (NoteResend).
+		`ALTER TABLE spool_entries ADD COLUMN claim_earlier BLOB`,
 	} {
 		if _, err := db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("init spool schema (base identity migration): %w", err)
