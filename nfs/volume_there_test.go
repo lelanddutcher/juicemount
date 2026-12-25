@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -127,6 +128,31 @@ func TestAnAnswerCountsOnlyForTheSilenceBefore(t *testing.T) {
 			continue
 		}
 		a.kept("x", savedNotFinished, 2*len(a.part), a.old)
+	}
+}
+
+// Many saves over files of the server wait for one answer, and a copy of new files for none.
+func TestOneQuestionServesEverySave(t *testing.T) {
+	a := startVolumeApp(t)
+	a.mac(VolumeThere)
+	const n = 20
+	want := map[string][]byte{}
+	for i := range n {
+		name := fmt.Sprint("f", i)
+		a.onServer("/"+name, a.old[:5000])
+		want[name] = a.part[:4000+i]
+	}
+	if got := a.asked.Load(); got != 0 {
+		t.Errorf("%d questions for %d new files", got, n)
+	}
+	for i := range n {
+		name := fmt.Sprint("f", i)
+		a.write(a.emptied(name), 0, want[name], stOK)
+	}
+	untilTrue(t, "the saves end", func() bool { return a.waiting() == 0 })
+	a.ends(want)
+	if got := a.asked.Load(); got == 0 || got > 4 {
+		t.Errorf("%d questions for %d saves", got, n)
 	}
 }
 

@@ -37,6 +37,7 @@ type saveMac struct {
 	leaving atomic.Bool // the kernel: the unmount runs
 	asked   atomic.Int32
 	gone    []mounttable.MountEntry
+	over    bool
 }
 
 // macOS runs a step of the simulated Mac.
@@ -96,6 +97,9 @@ func newSaveMacIdle(t *testing.T, idle string) *saveMac {
 		m.asked.Add(1)
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if m.over {
+			return jmnfs.VolumeUnknown
+		}
 		return volumeState()
 	})
 	srv.Handler().SetSpool(spool, drainer)
@@ -107,6 +111,7 @@ func newSaveMacIdle(t *testing.T, idle string) *saveMac {
 	t.Cleanup(func() {
 		_ = srv.Stop()
 		drainer.Stop(10 * time.Second)
+		m.macOS(func() { m.over = true }) // a question can still be on its way
 		globalMu.Lock()
 		globalSpool = nil
 		globalMu.Unlock()

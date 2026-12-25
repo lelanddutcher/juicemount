@@ -1,6 +1,7 @@
 #!/bin/bash
 # Tests with real NFS mounts on macOS, without an administrator:
 #   - an eject while the servers are away and a WRITE waits, five times each way;
+#   - the volume leaves in the middle of a save, by force, and right after one;
 #   - a volume that macOS gave up comes back, five times;
 #   - the menu's code on a volume that does not answer.
 # usage: mac-volume-tests.sh PATH-TO-juicemount-mount-probe [ROUNDS]
@@ -27,6 +28,7 @@ part() { # NAME PROGRAM TEST
 }
 part eject-diskutil bridge.test '^TestAnEjectOnTheRealKernel$/^diskutil'
 part eject-shell bridge.test '^TestAnEjectOnTheRealKernel$/^command'
+part eject-save bridge.test '^TestAForcedEjectOnTheRealKernel$'
 part given-up probe.test '^TestAVolumeThatMacOSGaveUpComesBack$'
 part menu probe.test '^TestTheMenuOnASilentVolume$'
 

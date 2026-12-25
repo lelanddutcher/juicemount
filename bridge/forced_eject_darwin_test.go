@@ -1,0 +1,202 @@
+//go:build darwin && cgo && !serviceclient
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/health"
+	"github.com/lelanddutcher/juicemount/internal/mountbroker"
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"github.com/lelanddutcher/juicemount/internal/serve"
+	"github.com/lelanddutcher/juicemount/metadata"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
+)
+
+// A save over a file of the server, and the volume leaves: on the real macOS, with our
+// server, the kernel's own answers and its own goodbye. By force in the middle of the save,
+// the server keeps the whole old file and the half one is in the list. An ordinary eject
+// right after the save: the new one goes up.
+//
+// Set JM_EJECT_ROUNDS, and put juicemount-mount-probe beside this test program.
+func TestAForcedEjectOnTheRealKernel(t *testing.T) {
+	if os.Getenv("JM_EJECT_ROUNDS") == "" {
+		t.Skip("set JM_EJECT_ROUNDS; it mounts a volume, and one case takes about 10 s")
+	}
+	for _, c := range []struct {
+		name  string
+		cmd   []string
+		force bool
+	}{
+		{"umount -f", []string{"/sbin/umount", "-f"}, true},
+		{"Force Eject", []string{"/usr/sbin/diskutil", "unmount", "force"}, true},
+		{"umount", []string{"/sbin/umount"}, false},
+		{"Eject", []string{"/usr/sbin/diskutil", "unmount"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) { saveAndEject(t, c.cmd, c.force) })
+	}
+}
+
+func saveAndEject(t *testing.T, cmd []string, force bool) {
+	servingDesiredFixture(t)
+	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "3")
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, dir := filepath.Join(base, "files"), filepath.Join(base, "volume")
+	for _, d := range []string{files, dir} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := metadata.Open(filepath.Join(base, "list.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	meta := metadata.NewSpoolStore(store.DB())
+	store.SetSpoolStore(meta)
+	spool, err := jmnfs.NewSpoolStore(filepath.Join(base, "spool"), 1<<30, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainer, err := jmnfs.NewDrainer(spool, jmnfs.DrainerConfig{FuseRoot: files, BackoffBase: 20 * time.Millisecond, PollFallback: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := jmnfs.NewServer(jmnfs.Config{ListenAddr: "127.0.0.1:0", FUSEPath: files}, store)
+	h := srv.Handler()
+	mon := health.New(health.Config{NFSMountPoint: dir})
+	var bye atomic.Pointer[time.Time]
+	h.SetOnUnmounted(func() { now := time.Now(); bye.CompareAndSwap(nil, &now); mon.NoteNFSGoodbye() })
+	h.SetVolumeAsk(func() jmnfs.VolumeState {
+		began := time.Now()
+		state := volumeState()
+		t.Logf("asked: the answer is %d after %v", state, time.Since(began).Round(time.Millisecond))
+		return state
+	})
+	h.SetSpool(spool, drainer)
+	drainer.Start()
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Stop(); drainer.Stop(10 * time.Second); h.StopHandler() }()
+	_, port, _ := net.SplitHostPort(srv.Addr())
+	if out, err := exec.Command("/sbin/mount_nfs", "-o", serve.NFSMountOpts(port), "-o", "nobg,retrycnt=1", "127.0.0.1:"+srv.ExportPath(), dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "/sbin/umount", "-f", dir).Run()
+	}()
+	exe, _ := os.Executable()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	list, err := mounttable.SnapshotFromHelper(ctx, filepath.Join(filepath.Dir(exe), "juicemount-mount-probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry *mounttable.MountEntry
+	for _, e := range list.Entries {
+		if e.Path == dir {
+			entry = &e
+		}
+	}
+	if entry == nil {
+		t.Fatal("not mounted")
+	}
+	globalMu.Lock()
+	globalNFSController = &fakeNFSCustody{path: dir, record: &mountbroker.Record{BootID: list.BootID, OperationID: "op", Mount: entry}}
+	globalServer, globalSpool, globalMonitor, globalMountFlights = srv, spool, mon, newNFSMountFlights()
+	globalMu.Unlock()
+	defer func() {
+		globalMu.Lock()
+		globalNFSController, globalServer, globalSpool, globalMonitor, globalMountFlights = nil, nil, nil, nil, nil
+		globalMu.Unlock()
+	}()
+	server := func() []byte { b, _ := os.ReadFile(filepath.Join(files, "clip.mov")); return b }
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(40 * time.Second); !ok(); time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(end) {
+				saves, err := spool.FailedSaves()
+				t.Fatalf("not in time: %s; the server has %d bytes, the list %+v, %v", what, len(server()), saves, err)
+			}
+		}
+	}
+	// write is a program that empties the file, writes n pieces and asks to keep them. It
+	// closes the file only when it is told to.
+	write := func(piece string, n int) (end func()) {
+		w := exec.Command("/usr/bin/perl", "-e", `use IO::Handle; $|=1; open(F,">",$ARGV[0]) or die $!; print F $ARGV[1] x $ARGV[2]; F->flush or die $!; F->sync or die $!; print "ready\n"; <STDIN>; close(F) or die $!; print "closed\n"; <STDIN>`,
+			filepath.Join(dir, "clip.mov"), piece, fmt.Sprint(n))
+		in, _ := w.StdinPipe()
+		out, _ := w.StdoutPipe()
+		w.Stderr = os.Stderr
+		if err := w.Start(); err != nil {
+			t.Fatal(err)
+		}
+		lines := bufio.NewReader(out)
+		t.Cleanup(func() { _ = w.Process.Kill(); _ = w.Wait() })
+		if s, err := lines.ReadString('\n'); s != "ready\n" {
+			t.Fatalf("the program said %q, %v", s, err)
+		}
+		return func() {
+			_, _ = in.Write([]byte("\n"))
+			if s, err := lines.ReadString('\n'); s != "closed\n" {
+				t.Fatalf("the program said %q, %v", s, err)
+			}
+		}
+	}
+	write("old take ", 300_000)()
+	until("the old file is on the server", func() bool { return bytes.Equal(server(), wholeOld) && !h.SavesInPlaceOpen() })
+	end := write("new take ", 100_000)
+	if !force {
+		end()
+	}
+	if !h.SavesInPlaceOpen() {
+		t.Fatal("the save is not open; the test does not reach its case")
+	}
+	began := time.Now()
+	bye.Store(nil)
+	limit, stop := context.WithTimeout(context.Background(), 60*time.Second)
+	defer stop()
+	out, err := exec.CommandContext(limit, cmd[0], append(cmd[1:], dir)...).CombinedOutput()
+	took := time.Since(began)
+	if err != nil {
+		t.Fatalf("the eject: %v %s", err, out)
+	}
+	if force {
+		until("the half save is in the list", func() bool { s, err := spool.FailedSaves(); return err == nil && len(s) == 1 })
+	} else {
+		until("the new file is on the server", func() bool { return bytes.Equal(server(), halfNew) })
+	}
+	heard := "none"
+	if at := bye.Load(); at != nil {
+		heard = at.Sub(began).Round(time.Millisecond).String()
+	}
+	t.Logf("gone after %v, the goodbye after %s, judged after %v", took.Round(time.Millisecond), heard, time.Since(began).Round(time.Millisecond))
+	time.Sleep(4 * time.Second) // one more silence
+	saves, err := spool.FailedSaves()
+	if force {
+		if !bytes.Equal(server(), wholeOld) || err != nil || len(saves) != 1 || saves[0].Kind != jmnfs.FailedKept || saves[0].Size != int64(len(halfNew)) || heard != "none" {
+			t.Fatalf("the server has %d bytes, the list %+v, %v", len(server()), saves, err)
+		}
+	} else if !bytes.Equal(server(), halfNew) || err != nil || len(saves) != 0 || heard == "none" {
+		t.Fatalf("the server has %d bytes, the list %+v, %v", len(server()), saves, err)
+	}
+}
