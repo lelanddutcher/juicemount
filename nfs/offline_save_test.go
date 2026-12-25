@@ -206,6 +206,9 @@ func (a *offlineApp) run() {
 		eng = folderEngine(a.t, a.nas)
 	}
 	a.timeoutApp = startTimeoutAppWith(a.t, a.dir, eng, a.cfg)
+	// The app keeps 10 GiB of its disk free, and the memory of a CI runner has less.
+	a.spool.capCeiling.Store(1 << 50)
+	a.spool.diskAvailAt.Store(time.Now().Add(time.Hour).UnixNano())
 	a.c = a.dial()
 }
 
@@ -313,7 +316,7 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "1")
 	was := pin.IsUserOffline()
 	liveness.Reset() // an answer that the test before got says nothing about this link
-	a := &offlineApp{timeoutApp: &timeoutApp{t: t, dir: t.TempDir()}, hang: 1500 * time.Millisecond}
+	a := &offlineApp{timeoutApp: &timeoutApp{t: t, dir: memoryDir(t)}, hang: 1500 * time.Millisecond}
 	a.nas = filepath.Join(a.dir, "nas")
 	if direct {
 		a.cl = &cutClient{newPubDoorClient(), a}
@@ -328,6 +331,34 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 		offlineAppNow.Store(nil)
 	})
 	return a
+}
+
+// memoryDir is a new folder in memory, if there is one with room, or else on the disk.
+//
+// The offline tests say that no call takes a second (quick). That is about waits for the
+// server. A rename also flushes the app's databases 3 to 5 times, and the disk of a busy
+// CI runner took 1.2 s for them once.
+func memoryDir(t *testing.T) string {
+	t.Helper()
+	const memory = "/dev/shm" // Linux
+	var fs unix.Statfs_t
+	if unix.Statfs(memory, &fs) != nil || uint64(fs.Bavail)*uint64(fs.Bsize) < 2<<30 {
+		return t.TempDir()
+	}
+	dir, err := os.MkdirTemp(memory, "jm-offline-")
+	if err != nil {
+		return t.TempDir()
+	}
+	if unix.Setxattr(dir, "user.jm.probe", []byte("1"), 0) != nil { // before Linux 6.6
+		_ = os.Remove(dir)
+		return t.TempDir()
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
 }
 
 // noAnswer is the time that a call waits for the dead server.
