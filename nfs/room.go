@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,6 +61,7 @@ type roomClock struct {
 	since    time.Time // the first call without room after that
 	asked    time.Time // the last one
 	offline  bool
+	put, bad int64 // what JuiceFS had sent, and how many requests had failed, at the last look
 }
 
 // roomMoves says that an upload brought bytes to the server, or that room got free.
@@ -82,6 +84,21 @@ func (s *SpoolStore) stoodStill() time.Duration {
 	return now.Sub(c.since)
 }
 
+// sentMore looks at the counters of JuiceFS. On a link that became slow, one flush can take
+// longer than the limit while bytes go up all the time.
+func (s *SpoolStore) sentMore() bool {
+	now, ok := pin.BackendStatsSnapshot() // it asks at most every 2 s
+	if !ok || pin.IsOffline() {
+		return false
+	}
+	c := &s.clock
+	c.mu.Lock()
+	more := c.put != 0 && now.ObjectPutBytes > c.put && now.ObjectErrors == c.bad
+	c.put, c.bad = now.ObjectPutBytes, now.ObjectErrors
+	c.mu.Unlock()
+	return more
+}
+
 // waitForRoom blocks until try has succeeded, but not longer than roomPatience after began.
 // ErrSpoolFull: nothing went up for the whole limit. The caller holds no shard and no
 // e.mu. touch, which can be nil, runs at each look: a save whose WRITE waits is not idle.
@@ -102,7 +119,13 @@ func (s *SpoolStore) waitForRoom(began time.Time, try func() bool, touch func())
 		if try() {
 			return nil
 		}
-		if still := s.stoodStill(); capacityWaitDeadline > 0 && still >= capacityWaitDeadline {
+		still := s.stoodStill()
+		if capacityWaitDeadline > 0 && still >= capacityWaitDeadline/3 &&
+			time.Since(began) < roomPatience-3*time.Second && s.sentMore() { // the look can take 3 s
+			s.roomMoves()
+			continue
+		}
+		if capacityWaitDeadline > 0 && still >= capacityWaitDeadline {
 			jmlog.Warn("spool: a write gets \"no space left\": the room for waiting uploads is full, and nothing went up to the server",
 				"for", still.Round(time.Second).String(), "offline", pin.IsOffline(), "used", s.used.Load())
 			return ErrSpoolFull
@@ -155,6 +178,45 @@ func (e *SpoolEntry) leavesRoom(size int64) bool {
 
 // roomForSmall is the last part of a room of ec bytes, which a large save cannot have.
 func roomForSmall(ec int64) int64 { return min(ec/smallRoomPart, smallRoomMax) }
+
+// roomLine is the line of the WRITEs of large saves that wait for room. Who comes later
+// leaves the room of those before it alone. Else one WRITE can wait until it is told to come
+// later while newer ones pass it, and macOS then sleeps for up to 30 s before it asks again.
+type roomLine struct {
+	mu      sync.Mutex
+	waiting []*roomPlace
+}
+
+type roomPlace struct{ need int64 }
+
+func (l *roomLine) join(p *roomPlace, need int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if p.need = need; !slices.Contains(l.waiting, p) {
+		l.waiting = append(l.waiting, p)
+	}
+}
+
+func (l *roomLine) leave(p *roomPlace) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if i := slices.Index(l.waiting, p); i >= 0 {
+		l.waiting = slices.Delete(l.waiting, i, i+1)
+	}
+}
+
+// ahead is the room that those before p wait for; everybody, when p is not in the line.
+func (l *roomLine) ahead(p *roomPlace) (n int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, w := range l.waiting {
+		if w == p {
+			break
+		}
+		n += w.need
+	}
+	return n
+}
 
 // ---- local copies without all their blocks ---------------------------------
 

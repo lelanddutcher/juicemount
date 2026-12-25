@@ -98,21 +98,27 @@ func (d *Drainer) moveWithSlot(rt drainRoute, e *SpoolEntry) (int64, error) {
 	return d.movePiece(rt, e, d.spool.pieceSize(d.durableSyncInterval()), nil)
 }
 
-// pieceSize is how much goes up before room gets free.
+// pieceSize is how much goes up before room gets free: what the link carries in
+// frontPieceTime, and at first one checkpoint of an upload. Between two pieces the link
+// stands still for some round trips, because JuiceFS takes no bytes during a flush.
 func (s *SpoolStore) pieceSize(checkpoint int64) int64 {
-	n := min(frontPieceMax, checkpoint)
+	n := checkpoint
+	if rate := s.fronts.rate.Load(); rate > 0 {
+		n = rate * int64(frontPieceTime/time.Second)
+	}
+	n = min(n, frontPieceMax)
 	if ec := s.effectiveCapacity(); ec > 0 {
-		n = min(n, ec/4)
+		n = min(n, ec/2)
 	}
 	return max(n&^(frontAlign-1), frontAlign)
 }
 
-// savesToMove returns the open saves that can give room, the largest first. It is empty
-// while there is enough room.
+// savesToMove returns the open saves that can give room, the largest first. No save gets a
+// front while there is enough room.
 func (s *SpoolStore) savesToMove() []*SpoolEntry {
 	ec := s.effectiveCapacity()
 	if ec <= 0 {
-		return nil
+		return nil // no limit
 	}
 	waiting := s.StallWaiters() > 0
 	short := waiting || ec-s.used.Load() < min(ec/4, frontRoomMax)
@@ -129,7 +135,10 @@ func (s *SpoolStore) savesToMove() []*SpoolEntry {
 		e.mu.RLock()
 		here := extentBytes(e.toMoveLocked())
 		scattered := e.front != nil && len(e.front.moved) >= frontMaxParts/2
-		can := !e.closed && e.staysHere == "" && here > 0 && (scattered || short && (e.front != nil || here >= least))
+		// What has a front goes up in any case, so the link need not stand still. But a
+		// program that writes the same places again and again would send them each time.
+		steady := e.front != nil && here >= frontAlign && e.front.again <= extentBytes(e.front.moved)/8
+		can := !e.closed && e.staysHere == "" && here > 0 && (scattered || steady || short && (e.front != nil || here >= least))
 		e.mu.RUnlock()
 		if can {
 			saves = append(saves, e)
@@ -261,6 +270,7 @@ func (d *Drainer) sendPiece(rt drainRoute, e *SpoolEntry, f *front, piece []spoo
 	}
 	defer src.Close()
 	buf := make([]byte, 1<<20)
+	began := time.Now()
 	for _, x := range piece {
 		for off := x.start; off < x.end; {
 			if e.retired.Load() || stop != nil && stop() {
@@ -282,10 +292,20 @@ func (d *Drainer) sendPiece(rt drainRoute, e *SpoolEntry, f *front, piece []spoo
 		}
 	}
 	frontStep("written", e)
+	written := time.Since(began)
 	if err := syncFront(f.w); err != nil {
 		return nil, fmt.Errorf("flush the hidden file: %w", err)
 	}
+	jmlog.Debug("spool: a piece of a large save is on the server", "path", e.NFSPath(), "bytes", extentBytes(piece), "written_ms", written.Milliseconds(), "ms", time.Since(began).Milliseconds())
 	d.spool.roomMoves()
+	if n := extentBytes(piece); n >= frontAlign {
+		rate := &d.spool.fronts.rate
+		now := int64(float64(n) / max(time.Since(began).Seconds(), 0.001))
+		if was := rate.Load(); was > 0 {
+			now = (was + now) / 2
+		}
+		rate.Store(max(now, 1))
+	}
 	return piece, nil
 }
 

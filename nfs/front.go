@@ -51,8 +51,10 @@ const (
 	// frontAlign is the block of JuiceFS: a piece ends at one, so that each block is sent
 	// once.
 	frontAlign = int64(4) << 20
-	// frontPieceMax bounds a piece. The room of its bytes gets free when all of it is up.
-	frontPieceMax = int64(32) << 20
+	// frontPieceTime and frontPieceMax bound a piece. The room of its bytes gets free when
+	// all of it is up, and a stop sends it again.
+	frontPieceTime = 20 * time.Second
+	frontPieceMax  = int64(64) << 20
 	// frontMinSmall is the smallest save that moves when a call waits for room.
 	// Otherwise it is largeSaveBytes.
 	frontMinSmall = frontAlign
@@ -80,7 +82,8 @@ const (
 type front struct {
 	ino    uint64 // 0: not made yet
 	moved  []spoolExtent
-	placed bool // it has the name of the save, or gets it now
+	placed bool  // it has the name of the save, or gets it now
+	again  int64 // bytes that were moved, and then written again
 
 	// While a piece goes up: what it is, and what WRITEs changed of it.
 	sending []spoolExtent
@@ -102,7 +105,8 @@ type frontWork struct {
 	wake    chan struct{}
 	busy    sync.Map // local copies whose front is made or written at this moment
 	sweep   sideJob
-	dirty   atomic.Bool // a front can have lost its save
+	dirty   atomic.Bool  // a front can have lost its save
+	rate    atomic.Int64 // bytes that a piece brought to the server in a second
 }
 
 func (s *SpoolStore) wakeFronts() {
@@ -131,7 +135,8 @@ func (e *SpoolEntry) MovedBytes() int64 {
 
 // needsLocked is the room that a WRITE of [off,end) takes. The caller holds e.mu.
 func (e *SpoolEntry) needsLocked(off, end int64) int64 {
-	return max(0, end-e.writtenEnd) + sharedBytes(e.freed, off, end)
+	from, to := blocksAround(off, end) // one byte gives its whole block back to the file
+	return max(0, end-e.writtenEnd) + sharedBytes(e.freed, from, to)
 }
 
 // changesLocked runs before bytes of [off,end) change. The caller holds e.mu.
@@ -144,11 +149,13 @@ func (e *SpoolEntry) changesLocked(off, end int64) {
 // writtenLocked: the local copy has the bytes of [off,end) now. The caller holds e.mu, and
 // has taken their room.
 func (e *SpoolEntry) writtenLocked(off, end int64) {
-	if n := sharedBytes(e.freed, off, end); n != 0 {
-		e.freed = cutExtent(e.freed, off, end)
+	from, to := blocksAround(off, end)
+	if n := sharedBytes(e.freed, from, to); n != 0 {
+		e.freed = cutExtent(e.freed, from, to)
 		e.store.changeLocal(e.spoolFile, -n)
 	}
 	if e.front != nil {
+		e.front.again += sharedBytes(e.front.moved, off, end)
 		e.front.moved = cutExtent(e.front.moved, off, end)
 	}
 }
@@ -179,9 +186,10 @@ func (e *SpoolEntry) stretchLocked(size int64) error {
 // cutLocked: the save ends at size now. It returns the room that this gives back. The
 // caller holds e.mu.
 func (e *SpoolEntry) cutLocked(size int64) int64 {
-	none := sharedBytes(e.freed, size, e.writtenEnd)
+	from, to := blocksAround(size, e.writtenEnd)
+	none := sharedBytes(e.freed, from, to)
 	if none != 0 {
-		e.freed = cutExtent(e.freed, size, e.writtenEnd)
+		e.freed = cutExtent(e.freed, from, to)
 		e.store.changeLocal(e.spoolFile, -none)
 	}
 	if e.front != nil {

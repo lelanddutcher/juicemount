@@ -1,6 +1,9 @@
 package nfs
 
-import "os"
+import (
+	"fmt"
+	"os"
+)
 
 // punchBlockSize is the size of a block on APFS and on ext4. A range is freed only in
 // whole blocks: to free one too few wastes 4 KiB, one too many loses data.
@@ -12,7 +15,11 @@ const punchBlockSize = 4096
 func punchBlocks(f *os.File, ranges []spoolExtent) (freed []spoolExtent, err error) {
 	for _, x := range ranges {
 		if err := punchHole(f, x.start, x.end-x.start); err != nil {
-			return freed, err
+			size := int64(-1)
+			if fi, statErr := f.Stat(); statErr == nil {
+				size = fi.Size()
+			}
+			return freed, fmt.Errorf("free %d bytes at %d of a file with %d: %w", x.end-x.start, x.start, size, err)
 		}
 		freed = append(freed, x)
 	}

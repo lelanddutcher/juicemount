@@ -5,6 +5,7 @@ package nfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -17,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -91,9 +95,13 @@ func (a *offlineApp) watched(name string, versions ...[]byte) (stop func()) {
 			}
 		}
 	}()
-	return func() {
+	over := sync.OnceFunc(func() {
 		close(end)
 		<-done
+	})
+	a.t.Cleanup(over) // of a test that stops earlier
+	return func() {
+		over()
 		if most > testRoom {
 			a.t.Errorf("the local copies took %d MiB of a room of %d", most>>20, testRoom>>20)
 		}
@@ -343,7 +351,8 @@ func TestSaveThatFitsHasNoFront(t *testing.T) {
 		var steps atomic.Int32
 		count := func(string, *SpoolEntry) { steps.Add(1) }
 		testFrontStep.Store(&count)
-		body := patternedPayload(int(testRoom*3/4)-1<<20, 1)
+		a.spool.capacity = 64 << 20
+		body := patternedPayload(40<<20, 1)
 		if !a.c.save("/x.mov", body) {
 			t.Fatal(a.c.log)
 		}
@@ -795,17 +804,20 @@ func TestHiddenFileOfALargeSaveIsDeleted(t *testing.T) {
 				}
 				a.movedAlready("x.mov")
 				e, _ := a.spool.LookupActive("x.mov")
-				e.frontNow().closeFiles()
+				f := e.frontNow()
+				f.step.Lock() // the mover must not open it again before it is gone
+				if f.w != nil {
+					_ = f.w.Close()
+					f.w = nil
+				}
 				a.gone(a.fronts()[0])
-				if ended {
-					a.uploads(true)
-				} else {
-					for off := size; off < testLarge; off += 256 << 10 {
-						if st := a.c.writeOnceAt(fh, uint64(off), body[off:off+256<<10]); st != stOK && st != stJukebox {
-							break // the program hears of it
-						}
+				f.step.Unlock()
+				for off := size; off < testLarge; off += 256 << 10 {
+					if st := a.c.writeOnceAt(fh, uint64(off), body[off:off+256<<10]); st != stOK && st != stJukebox {
+						break // the program hears of it
 					}
 				}
+				a.uploads(true) // if all of it found room, the upload finds it out
 				untilTrue(t, "the save is set aside", func() bool { a.send(); f, _ := a.spool.FailedSaves(); return len(f) == 1 })
 				if f, _ := a.spool.FailedSaves(); f[0].LastError != savedFrontGone || f[0].Kind != FailedKept {
 					t.Errorf("listed as %+v", f[0])
@@ -915,4 +927,203 @@ func TestLargeSaveOverAFileWithTwoNames(t *testing.T) {
 	if why := e.noRoomReasonLocked(); !strings.Contains(why, "the file on the server has other names") {
 		t.Errorf("the reason: %q", why)
 	}
+}
+
+// A program changes bytes in the moment in which they go up. The server must end with the
+// new ones, whatever the hidden file got first.
+func TestWriteDuringAPiece(t *testing.T) {
+	for _, step := range []string{"written", "sent"} {
+		t.Run(step, func(t *testing.T) {
+			eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+				body := patternedPayload(testLarge, 1)
+				var n atomic.Int32
+				at := func(now string, e *SpoolEntry) {
+					if now != step || n.Add(1) > 4 {
+						return
+					}
+					e.mu.RLock()
+					off := e.front.sending[0].start + 12_345
+					e.mu.RUnlock()
+					part := patternedPayload(100_000, byte(40+n.Load()))
+					if _, err := e.WriteAt(part, off); err != nil {
+						t.Error(err)
+					}
+					copy(body[off:], part) // the program does not send this part again
+				}
+				testFrontStep.Store(&at)
+				fh := a.created("x.mov")
+				sent := slices.Clone(body)
+				a.put(fh, 0, sent)
+				if a.c.commit(fh) != stOK {
+					t.Fatal(a.c.log)
+				}
+				untilTrue(t, "the upload ends", func() bool { a.send(); return a.waiting() == 0 })
+				a.allSent(map[string][]byte{"x.mov": body})
+				if n.Load() < 4 {
+					t.Errorf("only %d pieces", n.Load())
+				}
+			})
+		})
+	}
+}
+
+// A large save over a file keeps the mode of the file, and has the date that the program
+// gave it.
+func TestLargeSaveKeepsWhatTheOldFileHad(t *testing.T) {
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		body, date := patternedPayload(testLarge, 1), time.Unix(1700000000, 0)
+		a.onServer("/x.mov", patternedPayload(3<<20, 9))
+		a.chmod("x.mov", 0o600)
+		mode := func() (os.FileMode, time.Time) {
+			if a.cl != nil {
+				attr, _ := a.cl.fileAttr("x.mov")
+				return os.FileMode(attr.Mode).Perm(), time.Unix(0, attr.Mtime)
+			}
+			fi, err := os.Stat(filepath.Join(a.nas, "x.mov"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return fi.Mode().Perm(), fi.ModTime()
+		}
+		untilTrue(t, "the server has the mode", func() bool { m, _ := mode(); return m == 0o600 })
+		file, tag := filepath.Join(a.nas, "x.mov"), make([]byte, 10)
+		if a.cl == nil {
+			if err := unix.Setxattr(file, "user.tag", []byte("red"), 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a.put(a.emptied("x.mov"), 0, body)
+		a.movedAlready("x.mov")
+		save, _ := a.spool.LookupActive("x.mov")
+		if done, err := save.setDate(date, true); !done || err != nil {
+			t.Fatal(done, err)
+		}
+		a.allSent(map[string][]byte{"x.mov": body})
+		if m, at := mode(); m != 0o600 || !at.Equal(date) {
+			t.Errorf("mode %v, date %v", m, at)
+		}
+		if n, err := unix.Getxattr(file, "user.tag", tag); a.cl == nil && (err != nil || string(tag[:n]) != "red") {
+			t.Errorf("the attribute: %q, %v", tag[:max(n, 0)], err)
+		}
+	})
+}
+
+// Another file has the hidden name: it is not a part of the save, and it stays.
+func TestHiddenFileIsReplaced(t *testing.T) {
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		was := frontRetryWait
+		frontRetryWait = 50 * time.Millisecond
+		defer func() { a.stop(); a.run(); frontRetryWait = was }()
+		a.uploads(false)
+		fh := a.created("x.mov")
+		a.put(fh, 0, patternedPayload(testLarge, 1))
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		a.movedAlready("x.mov")
+		e, _ := a.spool.LookupActive("x.mov")
+		e.frontNow().closeFiles()
+		hidden, other := a.fronts()[0], patternedPayload(testLarge, 7)
+		a.gone(hidden)
+		a.teammate(hidden, other)
+		a.uploads(true)
+		untilTrue(t, "the save is set aside", func() bool { a.send(); f, _ := a.spool.FailedSaves(); return len(f) == 1 })
+		if names, _ := a.server(); slices.Contains(names, "x.mov") {
+			t.Error("the server has x.mov")
+		}
+		f, _ := a.spool.FailedSaves()
+		if _, _, err := a.spool.DiscardFailed(FailedListID(f)); err != nil {
+			t.Fatal(err)
+		}
+		untilTrue(t, "the note goes", func() bool { a.send(); f, _ := a.spool.meta.Fronts(); return len(f) == 0 })
+		if got, _ := a.serverFile(hidden); !bytes.Equal(got, other) {
+			t.Errorf("the other file has %d bytes", len(got))
+		}
+	})
+}
+
+// A WRITE was told to come later, and macOS comes back after half a minute at the latest.
+// Until then the save is not taken for complete.
+func TestSaveStaysOpenWhileItsWriteWaits(t *testing.T) {
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(2<<20, 1)
+		fh := a.created("x")
+		a.put(fh, 0, body[:1<<20])
+		a.full(func() {
+			if st := a.c.writeOnceAt(fh, 1<<20, body[1<<20:1<<20+4096]); st != stJukebox {
+				t.Fatalf("a WRITE without room: %d", st)
+			}
+			if a.c.commit(fh) != stOK {
+				t.Fatal(a.c.log)
+			}
+			for range 3 {
+				a.spool.sweepOnce(0)
+			}
+			if e, ok := a.spool.LookupActive("x"); !ok || e.IsClosed() {
+				t.Error("the save was closed without its last part")
+			}
+		})
+		a.put(fh, 1<<20, body[1<<20:])
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		a.allSent(map[string][]byte{"x": body})
+	})
+}
+
+// On a link that became slow, one flush takes longer than the limit. The bytes that go up
+// count, but not those of requests that fail.
+func TestSlowLinkIsNoDeadLink(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("requests fail=%v", fails), func(t *testing.T) {
+			a := smallRoomApp(t, false)
+			was := capacityWaitDeadline
+			roomPatience, capacityWaitDeadline = 8*time.Second, 6*time.Second
+			defer func() { capacityWaitDeadline = was; pin.SetBlockCacheMetricsSource(nil) }()
+			var looks atomic.Int64
+			pin.SetBlockCacheMetricsSource(func() ([]byte, bool) {
+				n, bad := looks.Add(1), int64(0)
+				if fails {
+					bad = n
+				}
+				return fmt.Appendf(nil, "juicefs_object_request_data_bytes{method=\"PUT\"} %d\njuicefs_object_request_errors %d\n", n<<22, bad), true
+			})
+			want := errRoomLater
+			if fails {
+				want = ErrSpoolFull
+			}
+			if err := a.spool.waitForRoom(time.Now(), func() bool { return false }, nil); !errors.Is(err, want) || errors.Is(err, ErrSpoolFull) != fails {
+				t.Errorf("the wait ended with %v after %d looks", err, looks.Load())
+			}
+		})
+	}
+}
+
+// A save that has a hidden file goes on to it when there is room again, so the link does
+// not stand still. A program that writes the same place again and again waits for its end.
+func TestLargeSaveGoesOnWithRoom(t *testing.T) {
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(testLarge, 1)
+		fh := a.created("x.mov")
+		a.put(fh, 0, body[:testHalf])
+		a.movedAlready("x.mov")
+		a.spool.capacity = 1 << 30
+		e, _ := a.spool.LookupActive("x.mov")
+		moved := func() int64 {
+			e.mu.RLock()
+			defer e.mu.RUnlock()
+			return extentBytes(e.front.moved)
+		}
+		untilTrue(t, "the rest goes up", func() bool { return moved() == testHalf })
+		a.put(fh, 0, body[:8<<20])
+		time.Sleep(5 * frontPoll)
+		if n := moved(); n != testHalf-8<<20 {
+			t.Errorf("%d bytes are on the server, and the program writes them again", n)
+		}
+		a.put(fh, testHalf, body[testHalf:])
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		a.allSent(map[string][]byte{"x.mov": body})
+	})
 }

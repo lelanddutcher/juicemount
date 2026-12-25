@@ -162,6 +162,7 @@ type SpoolStore struct {
 
 	clock        roomClock    // since when the room is full and nothing goes up (room.go)
 	stallWaiters atomic.Int64 // calls that wait for room at this moment
+	line         roomLine     // those of large saves (room.go)
 	copies       localCopies  // local copies without all their blocks (room.go)
 	fronts       frontWork    // saves that go up while they are written (front.go)
 	// openShards serializes OpenWrite per-path. Sharded by path hash so a
@@ -3564,6 +3565,8 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace) (n int, err
 // none. The caller holds e.mu; it is free during the wait, and held again at the return.
 func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved int64, err error) {
 	var began time.Time // of the first wait: all of them together have one limit
+	var turn roomPlace
+	defer e.store.line.leave(&turn)
 	for {
 		if e.tooManyPartsLocked(off, end) {
 			// Not a matter of room: the mover closes the gaps of its record first.
@@ -3578,7 +3581,9 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 			continue
 		}
 		need := e.needsLocked(off, end)
-		if need <= 0 || e.store.tryReserveKeeping(need, e.leavesRoom(max(end, e.writtenEnd))) {
+		size := max(end, e.writtenEnd)
+		inLine := e.leavesRoom(size)
+		if need <= 0 || (!inLine || e.store.roomFor(need+e.store.line.ahead(&turn), true)) && e.store.tryReserveKeeping(need, inLine) {
 			return max(need, 0), nil
 		}
 		if gap := off - e.writtenEnd; gap > largeSaveBytes && e.replacement == nil {
@@ -3597,12 +3602,17 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 		}
 		// What is needed can change during the wait: another WRITE makes the file longer,
 		// or the mover frees blocks that this one writes again. So nothing is taken there.
-		size := max(end, e.writtenEnd)
+		if inLine {
+			e.store.line.join(&turn, need)
+		}
 		if err := e.waitLocked(&began, place, func() bool {
 			e.mu.RLock()
 			leave := e.leavesRoom(size)
 			e.mu.RUnlock()
-			return e.store.roomFor(need, leave)
+			if !leave {
+				return e.store.roomFor(need, false)
+			}
+			return e.store.roomFor(need+e.store.line.ahead(&turn), true)
 		}); err != nil {
 			return 0, err
 		}

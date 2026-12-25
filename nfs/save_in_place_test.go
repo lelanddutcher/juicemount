@@ -822,7 +822,11 @@ func TestSaveInPlaceIntoAFileEmptyByTheRow(t *testing.T) {
 	a.onServer("/x", nil)
 	h := a.srv.Handler()
 	start := func() *SpoolEntry {
-		op := h.namespace.begin([]string{"x"})
+		var op *namespaceOperation
+		untilTrue(t, "the upload before has let the name go", func() bool {
+			op = h.namespace.begin([]string{"x"})
+			return op != nil
+		})
 		defer op.finish(nil)
 		save, err := (&juiceFS{handler: h}).startOver(op, "x", false)
 		if err != nil {
