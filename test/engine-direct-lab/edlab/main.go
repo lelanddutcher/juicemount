@@ -117,6 +117,7 @@ var cases = map[string]caseFunc{
 	"insidekill":  caseInsideKill,
 	"newdatabase": caseNewDatabase,
 	"oldnumber":   caseOldNumber,
+	"openproject": caseOpenProject,
 
 	"cutduringsave": caseCutDuringSave,
 	"writeaftercut": caseWriteAfterCut,

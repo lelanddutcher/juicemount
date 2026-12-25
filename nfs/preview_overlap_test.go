@@ -25,7 +25,7 @@ func TestSlowPreviewForegroundOverlapsHeldPathProof(t *testing.T) {
 	originalProof := b.readProof
 	entered := make(chan int64, 2)
 	joined := make(chan struct{}, 1)
-	b.testProofFlightJoin = func() { joined <- struct{}{} }
+	b.testPathQuestionJoin = func() { joined <- struct{}{} }
 	release := make(chan struct{})
 	var once sync.Once
 	var calls atomic.Int64
@@ -141,7 +141,7 @@ func TestCacheProofFlightExpiredRefusesFallback(t *testing.T) {
 			}
 			entered := make(chan struct{}, 1)
 			joined := make(chan struct{}, 1)
-			b.testProofFlightJoin = func() { joined <- struct{}{} }
+			b.testPathQuestionJoin = func() { joined <- struct{}{} }
 			release := make(chan struct{})
 			var releaseOnce sync.Once
 			var calls atomic.Int64
@@ -192,15 +192,13 @@ func TestCacheProofFlightExpiredRefusesFallback(t *testing.T) {
 					t.Fatal("foreground did not join physical proof")
 				}
 			}
-			b.proofMu.Lock()
-			flightCount := len(b.proofFlights)
-			if flightCount != 1 {
-				b.proofMu.Unlock()
-				t.Fatalf("physical flight count=%d", flightCount)
+			q := pathOnTheWay(b, id)
+			if q == nil {
+				t.Fatal("the question is not on the way")
 			}
-			flight := b.proofFlights[0]
-			b.proofMu.Unlock()
-			flight.cancel() // Deterministic expiry without a fixed sleep.
+			past, done := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer done()
+			q.State.expires.Store(&past) // Deterministic expiry without a fixed sleep.
 			if !joinBeforeExpiry {
 				read()
 			}
@@ -255,7 +253,7 @@ func TestSlowPreviewProofOwnerCancellationRetainsLiveJoiner(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	var calls atomic.Int64
-	b.testProofFlightJoin = func() { joined <- struct{}{} }
+	b.testPathQuestionJoin = func() { joined <- struct{}{} }
 	b.readProof = func(ctx context.Context, uuid, path string, ids []uint64) (metadata.RedisPathProof, error) {
 		calls.Add(1)
 		entered <- struct{}{}
@@ -334,39 +332,6 @@ func TestSlowPreviewProofOwnerCancellationRetainsLiveJoiner(t *testing.T) {
 	}
 }
 
-func TestCacheProofFlightKeyRetainsFullObservation(t *testing.T) {
-	x := newBoundCacheFixture(t)
-	observed, err := x.paths.CaptureCachePathContext(context.Background(), "media/clip.mov")
-	if err != nil {
-		t.Fatal(err)
-	}
-	binding, bound := x.session.Reader().VolumeBinding()
-	if !bound {
-		t.Fatal("missing binding")
-	}
-	selected := metadata.CachePathBinding{Digest: binding.Backend, FormatUUID: binding.UUID}
-	flight := &cacheProofFlight{selected: selected, observed: observed, epoch: 7}
-	if !sameProofFlight(flight, selected, observed, 7) {
-		t.Fatal("identical complete proof observation did not match")
-	}
-	otherBinding := selected
-	otherBinding.Digest += "changed"
-	if sameProofFlight(flight, otherBinding, observed, 7) || sameProofFlight(flight, selected, observed, 8) {
-		t.Fatal("changed binding or remote epoch shared the flight")
-	}
-	other := observed
-	other.Epoch.Epoch++
-	if sameProofFlight(flight, selected, other, 7) {
-		t.Fatal("changed store epoch shared the flight")
-	}
-	other = observed
-	other.Chain = append([]metadata.CachePathNode(nil), observed.Chain...)
-	other.Chain[0].Token.Revision++
-	if sameProofFlight(flight, selected, other, 7) {
-		t.Fatal("changed ancestor token shared the flight")
-	}
-}
-
 func TestCacheProofFlightChangedAncestorStartsIndependentProof(t *testing.T) {
 	x := newBoundCacheFixture(t)
 	b := x.jfs.handler.cacheBinding.Load()
@@ -427,7 +392,7 @@ func TestCacheProofFlightChangedAncestorStartsIndependentProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sameProofFlight(&cacheProofFlight{selected: selected, observed: before, epoch: epoch}, selected, after, epoch) || before.Chain[len(before.Chain)-1] != after.Chain[len(after.Chain)-1] {
+	if metadata.SameCachePath(before, after) || before.Chain[len(before.Chain)-1] != after.Chain[len(after.Chain)-1] {
 		t.Fatal("ancestor mutation did not preserve the leaf while changing the full observation")
 	}
 	startedSecond = true

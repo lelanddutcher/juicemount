@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/cache"
+	"github.com/lelanddutcher/juicemount/internal/gather"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -18,24 +19,22 @@ import (
 // Per-path provenance remains conditional on the current mirror ancestry;
 // the cache volume record never labels every row in a legacy database.
 type cacheBinding struct {
-	session             *cache.Session
-	rc                  *metadata.RedisClient
-	paths               *metadata.CachePathEligibility
-	identityRefused     atomic.Bool
-	readProof           func(context.Context, string, string, []uint64) (metadata.RedisPathProof, error)
-	readProofs          func(context.Context, string, []metadata.PathProofRequest) ([]metadata.PathProofResult, error)
-	beforeCacheRead     func()
-	beforeNewToken      func() // test-owned, between the compare and the new token of relist
-	workMu              sync.Mutex
-	workCtx             context.Context
-	workCancel          context.CancelFunc
-	workDone            chan struct{}
-	workActive          int
-	qualificationActive int // bounded foreground proof slots; owned pins do not consume them
-	workClosed          bool
-	proofMu             sync.Mutex
-	proofFlights        []*cacheProofFlight // at most the four admitted qualifiers
-	testProofFlightJoin func()              // test-owned rendezvous; nil in production
+	session              *cache.Session
+	rc                   *metadata.RedisClient
+	paths                *metadata.CachePathEligibility
+	identityRefused      atomic.Bool
+	readProof            func(context.Context, string, string, []uint64) (metadata.RedisPathProof, error)
+	readProofs           func(context.Context, string, []metadata.PathProofRequest) ([]metadata.PathProofResult, error)
+	beforeCacheRead      func()
+	beforeNewToken       func() // test-owned, between the compare and the new token of relist
+	workMu               sync.Mutex
+	workCtx              context.Context
+	workCancel           context.CancelFunc
+	workDone             chan struct{}
+	workActive           int
+	workClosed           bool
+	pathAsker            *gather.Asker[pathKey, pathState]
+	testPathQuestionJoin func() // test-owned rendezvous; nil in production
 }
 
 // SetBoundCacheSession must precede listener publication. Reader publication
@@ -44,6 +43,7 @@ type cacheBinding struct {
 func (h *JuiceMountHandler) SetBoundCacheSession(s *cache.Session, rc *metadata.RedisClient, paths *metadata.CachePathEligibility) {
 	b := &cacheBinding{session: s, rc: rc, paths: paths, workDone: make(chan struct{})}
 	b.workCtx, b.workCancel = context.WithCancel(context.Background())
+	b.pathAsker = b.newPathAsker()
 	if rc != nil {
 		b.readProof, b.readProofs = rc.ReadParentPathProof, rc.ReadParentPathProofs
 	}
@@ -134,14 +134,12 @@ func (h *JuiceMountHandler) readCacheBlockTraced(ctx context.Context, r *cache.R
 			if timeout <= 0 {
 				timeout = 2 * time.Second
 			}
-			proofCtx, cancel := context.WithTimeout(ctx, timeout)
-			defer cancel()
 			b.prepareMappingBesideProof(r, inode, off, timeout)
 			qualificationStart := time.Time{}
 			if trace != nil {
 				qualificationStart = time.Now()
 			}
-			observed, err = b.qualifyPath(proofCtx, selected, current, epoch)
+			observed, err = b.proveForRead(ctx, selected, current, epoch, timeout)
 			if trace != nil {
 				trace.QualificationNS += time.Since(qualificationStart).Nanoseconds()
 			}
@@ -205,51 +203,6 @@ func (h *JuiceMountHandler) beginBoundCacheStop() <-chan struct{} {
 	return b.workDone
 }
 
-type cacheQualificationResult struct {
-	observed metadata.CachePathObservation
-	err      error
-}
-
-// qualifyPath caps actual outstanding work, including jobs whose caller already
-// timed out. Deadline means retry; it never grants backing access. The handler
-// retains and joins SQL commit/rollback even if the driver outlasts cancellation.
-func (b *cacheBinding) qualifyPath(ctx context.Context, selected metadata.CachePathBinding, current metadata.CachedFileIdentity, epoch uint64) (metadata.CachePathObservation, error) {
-	b.workMu.Lock()
-	if b.workClosed || b.qualificationActive >= 4 {
-		b.workMu.Unlock()
-		return metadata.CachePathObservation{}, syscall.EAGAIN
-	}
-	b.workActive++
-	b.qualificationActive++
-	b.workMu.Unlock()
-	jobCtx, cancel := context.WithCancel(ctx)
-	stopCancel := context.AfterFunc(b.workCtx, cancel)
-	result := make(chan cacheQualificationResult, 1)
-	go func() {
-		defer func() {
-			stopCancel()
-			cancel()
-			b.workMu.Lock()
-			b.workActive--
-			b.qualificationActive--
-			if b.workClosed && b.workActive == 0 {
-				close(b.workDone)
-			}
-			b.workMu.Unlock()
-		}()
-		observed, err := b.qualifyPathSharedOwned(jobCtx, selected, current, epoch)
-		result <- cacheQualificationResult{observed, err}
-	}()
-	select {
-	case r := <-result:
-		return r.observed, r.err
-	case <-ctx.Done():
-		return metadata.CachePathObservation{}, syscall.EAGAIN
-	case <-b.workCtx.Done():
-		return metadata.CachePathObservation{}, syscall.EAGAIN
-	}
-}
-
 // forgetPathTimeout bounds how long forgetPaths waits for the store.
 var forgetPathTimeout = 5 * time.Second
 
@@ -271,17 +224,9 @@ func (b *cacheBinding) forgetPaths(refused ...metadata.CachePathObservation) {
 	}
 }
 
+// qualifyPathOwned proves one path for a job that is itself work of the binding
+// (a pin, a preparation). It asks on its own, under the job's own deadline.
 func (b *cacheBinding) qualifyPathOwned(ctx context.Context, selected metadata.CachePathBinding, current metadata.CachedFileIdentity, epoch uint64) (observed metadata.CachePathObservation, err error) {
-	return b.qualifyPathWithProof(ctx, selected, current, epoch, false)
-}
-
-// Only foreground/preview qualifiers share the remote read. Owned pin jobs
-// retain their original direct, cancellation-bound proof acquisition.
-func (b *cacheBinding) qualifyPathSharedOwned(ctx context.Context, selected metadata.CachePathBinding, current metadata.CachedFileIdentity, epoch uint64) (observed metadata.CachePathObservation, err error) {
-	return b.qualifyPathWithProof(ctx, selected, current, epoch, true)
-}
-
-func (b *cacheBinding) qualifyPathWithProof(ctx context.Context, selected metadata.CachePathBinding, current metadata.CachedFileIdentity, epoch uint64, share bool) (observed metadata.CachePathObservation, err error) {
 	defer func() {
 		if len(observed.Chain) != 0 && !b.paths.CachePathObservationCurrent(observed) && !errors.Is(err, cache.ErrVolumeBinding) {
 			err = syscall.EAGAIN
@@ -294,12 +239,7 @@ func (b *cacheBinding) qualifyPathWithProof(ctx context.Context, selected metada
 		}
 		return observed, cache.ErrCacheMiss
 	}
-	var proof metadata.RedisPathProof
-	if share {
-		proof, err = b.sharedPathProof(ctx, selected, observed, epoch)
-	} else {
-		proof, err = b.readProof(ctx, selected.FormatUUID, current.Path, observed.ExpectedInodes())
-	}
+	proof, err := b.readProof(ctx, selected.FormatUUID, current.Path, observed.ExpectedInodes())
 	if err != nil {
 		if errors.Is(err, metadata.ErrReadProofVolume) {
 			err = fmt.Errorf("%w: %w", cache.ErrVolumeBinding, err)
@@ -308,11 +248,6 @@ func (b *cacheBinding) qualifyPathWithProof(ctx context.Context, selected metada
 		}
 		if errors.Is(err, metadata.ErrReadProofOtherFile) {
 			b.forgetPaths(observed)
-		}
-		// A shared flight can expire while this caller still has time left.
-		// That is a retryable refusal, not permission to read the backing FUSE.
-		if share && (errors.Is(err, syscall.EAGAIN) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-			return observed, syscall.EAGAIN
 		}
 		if ctx.Err() != nil {
 			return observed, syscall.EAGAIN
