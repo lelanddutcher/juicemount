@@ -40,6 +40,12 @@ struct SilentVolumeProbe {
     static func main() {
         setbuf(stdout, nil)
         let mount = CommandLine.arguments[1], silent = CommandLine.arguments[2] == "silent"
+        if CommandLine.arguments[2] == "panel" { // a process of its own: a panel hangs the main thread
+            _ = NSApplication.shared
+            let panel = NSOpenPanel()
+            print("made", panel.canChooseFiles)
+            exit(0)
+        }
         let fresh = { mount + "/" + UUID().uuidString }
         // A main thread that hangs ends the probe.
         Thread.detachNewThread { sleep(45); print("FAIL the main thread hangs"); exit(1) }
@@ -80,6 +86,27 @@ struct SilentVolumeProbe {
         let took = Date().timeIntervalSince(began)
         check(silent ? otherwise == 10 : work == 10, "answers: \(work) yes, \(otherwise) no after \(String(format: "%.1f", took)) s")
         check(took < 4, "in time")
+
+        // Pin Folder and Export Diagnostics hung here: a panel looks at every volume.
+        let maker = Process()
+        maker.executableURL = URL(fileURLWithPath: CommandLine.arguments[0], isDirectory: false)
+        maker.arguments = [mount, "panel"]
+        try? maker.run()
+        spin(8) { !maker.isRunning }
+        let panelHung = maker.isRunning
+        if panelHung { kill(maker.processIdentifier, SIGKILL) }
+        print("note a plain panel hangs: \(panelHung)")
+        if silent {
+            var instead = 0, panels = 0
+            let asked = Date()
+            fast("a panel while the volume is silent") {
+                FilePanels.open(mountPoint: mount) { _ in panels += 1 } silent: { instead += 1 } chosen: { _ in }
+                FilePanels.save(mountPoint: mount) { _ in panels += 1 } silent: { instead += 1 } chosen: { _ in }
+            }
+            spin(6) { instead == 2 }
+            check(instead == 2 && panels == 0, "no panel, the other way \(instead) of 2 times")
+            check(Date().timeIntervalSince(asked) < 4, "the other way in time")
+        }
         check(longest < 0.5, "the main thread stood still for at most \(String(format: "%.2f", longest)) s")
         ticks.invalidate()
         exit(failures == 0 ? 0 : 1)

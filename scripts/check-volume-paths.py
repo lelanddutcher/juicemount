@@ -21,7 +21,8 @@ CALLS = {
     ".resourceValues(": "", ".checkResourceIsReachable(": "",
     ".standardizedFileURL": "", ".resolvingSymlinksInPath(": "", ".standardizingPath": "",
     ".icon(forFile": "", ".activateFileViewerSelecting(": "", "NSWorkspace.shared.open(": "",
-    ".directoryURL =": "",
+    # A panel looks at every volume of the Mac as soon as it is made.
+    "NSOpenPanel(": "", "NSSavePanel(": "", ".directoryURL =": "",
     ".fileExists(": "", ".contentsOfDirectory(": "", ".enumerator(": "",
     ".attributesOfItem(": "", ".attributesOfFileSystem(": "",
     ".isReadableFile(": "", ".isWritableFile(": "", ".isExecutableFile(": "",
@@ -50,14 +51,16 @@ ALLOWED = {
     "Core/ServingService.swift": (OWN, {".resourceValues(": 1, ".standardizedFileURL": 1}),
     "Core/VolumeHolders.swift": (OWN, {".resolvingSymlinksInPath(": 1}),
     "Core/VolumePath.swift": (OFF, {"NSWorkspace.shared.open(": 1, ".activateFileViewerSelecting(": 1}),
+    "UI/DiagnosticsExport.swift": ("a panel that starts on the desktop (FilePanels)", {".directoryURL =": 1}),
+    "UI/FilePanels.swift": ("made after the volume has answered", {"NSOpenPanel(": 1, "NSSavePanel(": 1}),
     "UI/MenuBarController.swift": (OWN, {".appendingPathComponent(": 1, "Data(contentsOf:": 1}),
     "UI/MenuPopoverView.swift": (
-        "the free space of the start disk, off the main thread; a page of System Settings; the panel to save "
-        "diagnostics starts on the desktop; the panel to pin a folder opens after the volume has answered", {
-            ".resourceValues(": 1, "NSWorkspace.shared.open(": 1, ".directoryURL =": 2}),
+        "the free space of the start disk, off the main thread; a page of System Settings; the panel to pin "
+        "a folder (FilePanels)", {
+            ".resourceValues(": 1, "NSWorkspace.shared.open(": 1, ".directoryURL =": 1}),
     "UI/OnboardingWindowView.swift": (OWN, {
         "URL(fileURLWithPath:": 2, ".appendingPathComponent(": 1, ".fileExists(": 1, ".isExecutableFile(": 1}),
-    "UI/PreferencesWindowView.swift": ("panels that start in /Volumes and on the desktop", {".directoryURL =": 2}),
+    "UI/PreferencesWindowView.swift": ("a panel that starts in /Volumes (FilePanels)", {".directoryURL =": 1}),
     "UI/RemediationAlert.swift": ("a folder in the home folder", {"NSWorkspace.shared.open(": 1}),
 }
 
