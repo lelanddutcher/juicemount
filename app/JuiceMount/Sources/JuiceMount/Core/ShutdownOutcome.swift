@@ -98,7 +98,7 @@ struct ShutdownMessage: Equatable {
         case .earlierSessionAlive:
             return ShutdownMessage(
                 title: "An earlier JuiceMount session is still open",
-                body: "It ended without cleaning up, and its cache filesystem or one of its processes is still active. JuiceMount leaves it alone. Restart the Mac, then open JuiceMount. Files that wait for upload are safe on this Mac.",
+                body: "It ended without cleaning up, and its cache filesystem or one of its processes is still active. JuiceMount leaves it alone. Wait a minute, then try again. If this repeats, restart the Mac. Files that wait for upload are safe on this Mac.",
                 offersPrivacySettings: false)
         case .complete, .incomplete, .unknown:
             return ShutdownMessage(
@@ -120,7 +120,7 @@ struct ShutdownMessage: Equatable {
         case .uploadsPending:
             return "Uploads are not finished. The volume stays on."
         case .earlierSessionAlive:
-            return "An earlier JuiceMount session is still open. Restart the Mac, then open JuiceMount."
+            return "An earlier JuiceMount session is still open. Wait a minute, then try again. If this repeats, restart the Mac."
         case .complete, .incomplete, .unknown:
             return "Shutdown is incomplete. Retry Stop before starting again."
         }

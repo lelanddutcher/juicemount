@@ -71,6 +71,8 @@ enum PermissionClassifier {
 
     // MARK: Local Network
 
+    static let localNetworkNotAsked = "Not asked yet. macOS may ask when JuiceMount first starts. Then click Allow."
+
     /// Outcome of a bounded TCP dial to the configured Redis host.
     enum DialOutcome: Equatable {
         case connected
@@ -90,7 +92,10 @@ enum PermissionClassifier {
     /// - serviceReportsPermission: the serving engine's health monitor
     ///   reports "local-network-permission" (health/localnet.go applies the
     ///   attached-subnet and network-up tests that rule out a plain outage).
-    static func localNetwork(_ outcome: DialOutcome, privateTarget: Bool, serviceReportsPermission: Bool) -> PermissionStatus {
+    /// - serviceReachesBackend: the background service has a working backend
+    ///   connection now. Only that proves an answer: macOS has no way to ask
+    ///   whether it asked, and a dial by this app can succeed before it does.
+    static func localNetwork(_ outcome: DialOutcome, privateTarget: Bool, serviceReportsPermission: Bool, serviceReachesBackend: Bool) -> PermissionStatus {
         if serviceReportsPermission {
             return .denied("The background service cannot reach your NAS because macOS Local Network access is off for JuiceMount.")
         }
@@ -98,7 +103,7 @@ enum PermissionClassifier {
         case .noTarget(let why):
             return .notYetRequested(why)
         case .connected, .refused:
-            return .granted
+            return serviceReachesBackend ? .granted : .notYetRequested(localNetworkNotAsked)
         case .pathLocalNetworkDenied:
             return .denied("macOS Local Network access is off for JuiceMount.")
         case .failed(let code) where code == EPERM || code == EACCES:
@@ -143,9 +148,13 @@ enum PermissionClassifier {
 
     // MARK: Background service approval (Login Items)
 
-    static func serviceApproval(_ status: SMAppService.Status, isolated: Bool) -> PermissionStatus {
+    /// nil: macOS gave no answer in time.
+    static func serviceApproval(_ status: SMAppService.Status?, isolated: Bool) -> PermissionStatus {
         if isolated {
             return .notApplicable("Isolated test install: the background service is started by its harness.")
+        }
+        guard let status else {
+            return .unknown("macOS is checking the app. This can take a few minutes. Then click Re-check.")
         }
         switch status {
         case .enabled:

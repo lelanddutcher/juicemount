@@ -72,7 +72,7 @@ func (c *simController) Start(ctx context.Context) error {
 			c.mac.prompts++
 		}
 		if c.mac.declinePrompt {
-			return errors.New("JuiceMount needs an administrator")
+			return &nfscustody.PromptDeclinedError{Path: c.spec.MountPath, Mode: "create"}
 		}
 		c.mac.folderGone, c.mac.marked = false, true
 		c.mac.generation++
@@ -236,6 +236,11 @@ func (m *simMac) engine(raw string, recovery *servingDesiredRecord) string {
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return fail(err)
 	}
+	level, err := engineLevel(cfg)
+	if err != nil {
+		return fail(err)
+	}
+	cfg, _, _ = resolveStartEngineConfigs(cfg, level) // what Start saves
 	globalMu.Lock()
 	busy := globalServer != nil || globalNFSController != nil
 	globalMu.Unlock()

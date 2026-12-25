@@ -48,11 +48,13 @@ var pendingNetworkCost struct {
 
 func serviceDeadline(method string) time.Duration {
 	switch method {
+	case "quit-state":
+		return time.Second
 	case "is-running", "is-offline", "ready", "auto-start-eligible", "network-cost":
 		return 250 * time.Millisecond
 	case "log":
 		return 100 * time.Millisecond
-	case "start", "start-automatic", "link-test", "stop", "stop-mount", "shutdown", "shutdown-forced", "quit", "sync":
+	case "start", "start-automatic", "link-test", "stop", "stop-mount", "shutdown", "shutdown-forced", "quit", handOverMethod, "sync":
 		return 240 * time.Second
 	case "enroll-verify":
 		// The serving process's login check is bounded by principalAuthTimeout
@@ -294,13 +296,24 @@ const (
 // a GUI socket cannot revoke a mount already admitted to the serving runtime.
 func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response {
 	result := servicecontrol.Response{Version: 1}
+	if req.Version == 1 && req.Method == handOverMethod && len(req.Strings) == 0 && len(req.Ints) == 1 {
+		// The one request another build may make. Its answer is JSON text, so
+		// both sides may add fields later.
+		reply := handOverReply{State: handOverSameBuild}
+		if req.Build != version.Commit {
+			reply = handOver(req.Ints[0] != 0)
+		}
+		data, _ := json.Marshal(reply)
+		result.Text = string(data)
+		return result
+	}
 	if req.Version != 1 || req.Build != version.Commit {
 		result.Error = servingErrBuildDiffers
 		return result
 	}
 	shapes := map[string][2]int{
 		"ready": {}, "app-launched": {}, "auto-start-eligible": {}, "recovery-status": {}, "start": {1, 0}, "start-automatic": {1, 0}, "link-test": {1, 0}, "stop": {}, "stop-mount": {},
-		"shutdown": {}, "shutdown-forced": {}, "quit": {0, 1}, "is-running": {}, "stats": {}, "metrics": {},
+		"shutdown": {}, "shutdown-forced": {}, "quit": {0, 1}, "quit-state": {}, "is-running": {}, "stats": {}, "metrics": {},
 		"sync": {}, "search": {2, 1}, "pin": {1, 0}, "unpin": {1, 0}, "cache-status": {},
 		"set-offline": {0, 1}, "is-offline": {}, "network-cost": {0, 2}, "log": {1, 0},
 		"shutdown-outcome": {}, "mount-status": {}, "kept-files-seen": {1, 0}, "enroll-verify": {3, 0}, enrollHTTPMethod: {3, 0},
@@ -376,6 +389,8 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		result.Int = int(NFSServerShutdownForced())
 	case "quit":
 		result.Int = int(NFSServerQuit(C.int(req.Ints[0])))
+	case "quit-state":
+		result.Int = int(NFSServerQuitState())
 	case "is-running":
 		result.Int = int(NFSServerIsRunning())
 	case "stats":
@@ -471,7 +486,7 @@ func runServingProcess(args []string) error {
 	}()
 	// A recovered Start holds lifecycle custody through completion. Join this
 	// worker before Close releases the listener's process-lifetime fence.
-	serveErr := server.Serve(dispatchServingRequest)
+	serveErr := server.ServeWithReplyHook(dispatchServingRequest, leaveAfterHandOver)
 	cancelRecovery()
 	<-recoveryDone
 	closeErr := server.Close()

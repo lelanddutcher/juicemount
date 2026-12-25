@@ -44,7 +44,8 @@ type keptFilesNotice struct {
 // mountStatus is what the app shows about the user's volume beside /health. The
 // app gets it over the private control socket.
 type mountStatus struct {
-	Kept []keptFilesNotice `json:"kept,omitempty"`
+	Problem *mountProblem     `json:"problem,omitempty"`
+	Kept    []keptFilesNotice `json:"kept,omitempty"`
 }
 
 var keptFilesMu sync.Mutex
@@ -168,7 +169,9 @@ func NFSServerMountStatus() *C.char {
 	return C.CString(string(data))
 }
 
-func currentMountStatus() mountStatus { return mountStatus{Kept: keptFilesNotices()} }
+func currentMountStatus() mountStatus {
+	return mountStatus{Problem: currentMountProblem(), Kept: keptFilesNotices()}
+}
 
 //export NFSServerKeptFilesSeen
 func NFSServerKeptFilesSeen(folder *C.char) C.int {

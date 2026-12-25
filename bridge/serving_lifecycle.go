@@ -330,14 +330,15 @@ func startServingAutomatically(raw string, engine func() string) string {
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
+	if addr := runningServerAddress(raw); addr != "" {
+		bringBackEjected()
+		return addr // recovery already brought this volume back
+	}
 	globalMu.Lock()
 	server := globalServer
 	globalMu.Unlock()
 	if server != nil {
 		bringBackEjected()
-		if servingRunsConfig(raw) {
-			return server.Addr() // recovery already brought this volume back
-		}
 		return automaticStartSuperseded
 	}
 	if !automaticStartEligible() {
@@ -354,13 +355,29 @@ func settleThenStart(raw string, engine func() string) string {
 	return startServingEngine(raw, engine)
 }
 
+// runningServerAddress is the server's address when it already serves exactly
+// this configuration, else "". The caller holds globalLifecycleMu.
+func runningServerAddress(raw string) string {
+	globalMu.Lock()
+	server, stopping := globalServer, globalStopPending
+	globalMu.Unlock()
+	if server == nil || stopping || !servingRunsConfig(raw) {
+		return ""
+	}
+	return server.Addr()
+}
+
 func servingRunsConfig(raw string) bool {
 	var cfg ServerConfig
 	if json.Unmarshal([]byte(raw), &cfg) != nil {
 		return false
 	}
-	cfg = canonicalServerConfig(cfg)
-	cfg.EngineLevel = "" // never part of the saved intent
+	level, err := engineLevel(cfg)
+	if err != nil {
+		return false
+	}
+	// Compare as Start saves it: the intent names the level direct.
+	cfg, _, _ = resolveStartEngineConfigs(canonicalServerConfig(cfg), level)
 	servingDesiredMu.Lock()
 	defer servingDesiredMu.Unlock()
 	r, err := readServingDesired()

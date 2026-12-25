@@ -355,6 +355,7 @@ struct OnboardingWindowView: View {
         let needsMacFUSE = server.preferences.needsMacFUSE
         let volumePath = Preferences.fuseMountPath()
         let serviceReportsLocalNetwork = server.localNetworkPermissionSuspected
+        let serviceReachesBackend = server.stats.running && server.stats.healthRedis
         // Single-flight: a burst of focus/activation notifications (or a
         // Re-check click during a check) starts at most one check.
         recheck.run {
@@ -362,7 +363,8 @@ struct OnboardingWindowView: View {
             async let preflight = OnboardingPreflight.run(redisURL: redisURL, needsMacFUSE: needsMacFUSE)
             async let perms = PermissionProbes.run(
                 redisURL: redisURL, volumePath: volumePath,
-                serviceReportsLocalNetwork: serviceReportsLocalNetwork)
+                serviceReportsLocalNetwork: serviceReportsLocalNetwork,
+                serviceReachesBackend: serviceReachesBackend)
             async let helperState = Task.detached(priority: .userInitiated) {
                 UnmountHelperService.shared.readiness(isolated: AppIsolation.active != nil)
             }.value

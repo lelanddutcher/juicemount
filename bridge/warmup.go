@@ -159,7 +159,12 @@ func handleWarmupHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	problem := currentMountProblem()
 	switch {
+	case problem != nil && !resp.Serving:
+		// Nothing starts up any more: the user has to do something first. The
+		// menu says what, beside "Mount Now".
+		resp.Phase, resp.Progress, resp.Hint = "steady", 100, problem.Text
 	case !running || !resp.Serving:
 		resp.Phase, resp.Progress = "starting", 5
 		resp.Hint = "Starting up — connecting to the volume."

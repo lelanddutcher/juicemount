@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -58,7 +59,8 @@ func retainedNFSPathLocked() string {
 	return globalMountPath
 }
 
-func startOwnedNFSMount(addr, export, path string, interactive bool) error {
+func startOwnedNFSMount(addr, export, path string, interactive bool) (result error) {
+	defer func() { noteMountResult(result) }()
 	source, opts, err := nfsMountArgs(addr, export)
 	if err != nil {
 		return err
@@ -130,6 +132,8 @@ func releaseFailedNFSStart(c nfsMountController, revision uint64) bool {
 	return true
 }
 
+var lastNFSStopError atomic.Value // string: why the last unmount failed
+
 // A table row alone cannot adopt a mount. Only the live controller's admitted
 // descriptor plus a fresh complete matching observation can report ready.
 func currentOwnedNFSMount(path string) bool {
@@ -182,6 +186,8 @@ func stopOwnedNFSMount(path string) bool {
 		return false
 	}
 	if err := c.Stop(context.Background(), 30*time.Second); err != nil {
+		lastNFSStopError.Store(err.Error())
+		jmlog.Warn("the volume was not unmounted", "mount_point", path, "error", err.Error())
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
