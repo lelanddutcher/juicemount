@@ -1857,6 +1857,12 @@ func (s *Store) lookupByInodeRAM(inode uint64) *Entry {
 			e = at
 		}
 	}
+	// A former number whose entry no name has any more leads nowhere: the entry keeps
+	// the name that the file had when the number changed, and another file can have
+	// that name by now.
+	if e != nil && e.Inode != inode && s.pathCache[e.Path] != e {
+		return nil
+	}
 	return e.snapshot()
 }
 

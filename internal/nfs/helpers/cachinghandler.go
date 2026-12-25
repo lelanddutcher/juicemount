@@ -16,23 +16,16 @@ import (
 
 // NewCachingHandler wraps a handler to provide a basic to/from-file handle cache.
 func NewCachingHandler(h nfs.Handler, limit int) nfs.Handler {
-	return NewCachingHandlerWithVerifierLimit(h, limit, limit)
-}
-
-// NewCachingHandlerWithVerifierLimit provides a basic to/from-file handle cache that can be tuned with a smaller cache of active directory listings.
-func NewCachingHandlerWithVerifierLimit(h nfs.Handler, limit int, verifierLimit int) nfs.Handler {
-	if limit < 2 || verifierLimit < 2 {
-		nfs.Log.Warnf("Caching handler created with insufficient cache to support directory listing", "size", limit, "verifiers", verifierLimit)
+	if limit < 2 {
+		nfs.Log.Warnf("Caching handler created with insufficient cache to support directory listing", "size", limit)
 	}
 	cache, _ := lru.New[uuid.UUID, entry](limit)
 	reverseCache := make(map[string][]uuid.UUID)
-	verifiers, _ := lru.New[uint64, verifier](verifierLimit)
 	return &CachingHandler{
-		Handler:         h,
-		activeHandles:   cache,
-		reverseHandles:  reverseCache,
-		activeVerifiers: verifiers,
-		cacheLimit:      limit,
+		Handler:        h,
+		activeHandles:  cache,
+		reverseHandles: reverseCache,
+		cacheLimit:     limit,
 	}
 }
 
@@ -40,11 +33,11 @@ func NewCachingHandlerWithVerifierLimit(h nfs.Handler, limit int, verifierLimit 
 // [JM5] Added mutex for concurrent RPC dispatch safety.
 type CachingHandler struct {
 	nfs.Handler
-	mu              sync.Mutex // protects reverseHandles
-	activeHandles   *lru.Cache[uuid.UUID, entry]
-	reverseHandles  map[string][]uuid.UUID
-	activeVerifiers *lru.Cache[uint64, verifier]
-	cacheLimit      int
+	mu             sync.Mutex // protects reverseHandles
+	activeHandles  *lru.Cache[uuid.UUID, entry]
+	reverseHandles map[string][]uuid.UUID
+	dirLists       nfs.DirLists
+	cacheLimit     int
 }
 
 type entry struct {
@@ -171,11 +164,6 @@ func hasPrefix(path, prefix []string) bool {
 	return true
 }
 
-type verifier struct {
-	path     string
-	contents []fs.FileInfo
-}
-
 func hashPathAndContents(path string, contents []fs.FileInfo) uint64 {
 	//calculate a cookie-verifier.
 	vHash := sha256.New()
@@ -193,14 +181,7 @@ func hashPathAndContents(path string, contents []fs.FileInfo) uint64 {
 }
 
 func (c *CachingHandler) VerifierFor(path string, contents []fs.FileInfo) uint64 {
-	id := hashPathAndContents(path, contents)
-	c.activeVerifiers.Add(id, verifier{path, contents})
-	return id
+	return hashPathAndContents(path, contents)
 }
 
-func (c *CachingHandler) DataForVerifier(path string, id uint64) []fs.FileInfo {
-	if cache, ok := c.activeVerifiers.Get(id); ok {
-		return cache.contents
-	}
-	return nil
-}
+func (c *CachingHandler) DirLists() *nfs.DirLists { return &c.dirLists }

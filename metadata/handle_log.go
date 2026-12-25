@@ -34,7 +34,7 @@ const (
 	logApartSet      = 'A' // local number a -> volume inode b
 	logApartDrop     = 'a'
 	logShownSet      = 'S'      // file id a -> the local number b that programs see
-	handleLogRewrite = 64 << 20 // rewrite the log from memory when it is this large
+	handleLogRewrite = 64 << 20 // the log is not written anew below this size
 )
 
 type handleLog struct {
@@ -113,7 +113,9 @@ func (s *Store) writeHandleLogLocked(records []byte) {
 		s.handles = nil
 		return
 	}
-	if h.size > handleLogRewrite && h.size > 4*h.base {
+	// With a million numbers the log has 110 MB when it is new, and 220 MB here. The
+	// list stands still for half a second then, once in about a million new files.
+	if h.size > handleLogRewrite && h.size > 2*h.base {
 		if err := s.rewriteHandleLogLocked(h.f.Name()); err != nil {
 			jmlog.Warn("the handle log cannot be rewritten", "error", err.Error())
 		}

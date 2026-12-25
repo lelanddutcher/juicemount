@@ -161,9 +161,8 @@ type JuiceMountHandler struct {
 	// (bounded) FUSE read.
 	activeWriterGen map[string]uint64
 
-	// READDIRPLUS cookie tracking
-	verifierMu sync.Mutex
-	verifiers  map[string]verifierData
+	// What the lists of each folder showed, for the lists that go on
+	dirLists nfslib.DirLists
 
 	// Directory prefetch tracking — prevents redundant prefetches
 	prefetchMu  sync.Mutex
@@ -265,12 +264,6 @@ type JuiceMountHandler struct {
 	spoolLifecycleMu sync.Mutex
 	spoolSweeperStop func()        // guarded by spoolLifecycleMu
 	spoolSweeperDone chan struct{} // guarded by spoolLifecycleMu
-}
-
-type verifierData struct {
-	verifier   uint64
-	entries    []os.FileInfo
-	lastAccess time.Time
 }
 
 // lstatNotExistWithTimeout runs os.Lstat in a goroutine bounded by the
@@ -1051,7 +1044,6 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		writeSizes:                 make(map[string]int64),
 		activeWriters:              make(map[string]int),
 		activeWriterGen:            make(map[string]uint64),
-		verifiers:                  make(map[string]verifierData),
 		prefetched:                 make(map[string]time.Time),
 		prefetchSem:                make(chan struct{}, 4), // max 4 concurrent prefetches
 		phantomPurgeInFlight:       make(map[string]struct{}),
@@ -2337,7 +2329,7 @@ func (h *JuiceMountHandler) publishEvent(evt metadata.MetadataEvent) {
 // writer). It is idleness, not absolute age: any new write re-stamps the entry.
 const writeSizeMaxAge = 10 * time.Minute
 
-// verifierCleanupLoop periodically removes stale verifier, prefetch and
+// verifierCleanupLoop periodically removes stale folder lists, prefetch and
 // write-size entries.
 func (h *JuiceMountHandler) verifierCleanupLoop(interval, ttl time.Duration) {
 	ticker := time.NewTicker(interval)
@@ -2345,7 +2337,7 @@ func (h *JuiceMountHandler) verifierCleanupLoop(interval, ttl time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			h.evictStaleVerifiers(ttl)
+			h.dirLists.Sweep(ttl)
 			h.evictStalePrefetched(2 * time.Minute)
 			h.evictStaleWriteSizes(writeSizeMaxAge)
 			// A writer that died mid-hole would otherwise leak its record
@@ -2435,18 +2427,6 @@ func (h *JuiceMountHandler) evictStalePrefetched(ttl time.Duration) {
 		}
 	}
 	h.prefetchMu.Unlock()
-}
-
-// evictStaleVerifiers removes verifier entries whose lastAccess is older than ttl.
-func (h *JuiceMountHandler) evictStaleVerifiers(ttl time.Duration) {
-	cutoff := time.Now().Add(-ttl)
-	h.verifierMu.Lock()
-	for k, vd := range h.verifiers {
-		if vd.lastAccess.Before(cutoff) {
-			delete(h.verifiers, k)
-		}
-	}
-	h.verifierMu.Unlock()
 }
 
 // Stop cleans up handler resources.
@@ -2858,6 +2838,16 @@ func (h *JuiceMountHandler) fromHandle(handle []byte, kind metadata.WaitKind) (b
 		if inode&(1<<63) != 0 {
 			if p, ok := h.store.SyntheticHandlePath(inode); ok {
 				row := h.store.LookupByPath(p)
+				// The file of this number was uploaded, and another file has the name
+				// that the number was given out for: the name leads to the wrong bytes.
+				if _, uploaded := h.store.FileOnVolume(inode); uploaded && row != nil && !h.store.SameFile(inode, row.Inode) {
+					if e, err := h.awaitFile(inode); err != nil {
+						return nil, nil, err
+					} else if e != nil {
+						return h.continuationFS(inode, e), splitPath(e.Path), nil
+					}
+					return nil, nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
+				}
 				fs := h.fileFS(inode, row)
 				if row == nil {
 					fs.file = inode // no row to compare with: the descriptor decides
@@ -3210,25 +3200,10 @@ func (h *JuiceMountHandler) VerifierFor(path string, contents []os.FileInfo) uin
 		binary.BigEndian.PutUint64(b[:], uint64(at.Unix()))
 		hash.Write(b[:])
 	}
-	v := hash.Sum64()
-
-	h.verifierMu.Lock()
-	h.verifiers[path] = verifierData{verifier: v, entries: contents, lastAccess: time.Now()}
-	h.verifierMu.Unlock()
-
-	return v
+	return hash.Sum64()
 }
 
-func (h *JuiceMountHandler) DataForVerifier(path string, verifier uint64) []os.FileInfo {
-	h.verifierMu.Lock()
-	defer h.verifierMu.Unlock()
-	if vd, ok := h.verifiers[path]; ok && vd.verifier == verifier {
-		vd.lastAccess = time.Now()
-		h.verifiers[path] = vd
-		return vd.entries
-	}
-	return nil
-}
+func (h *JuiceMountHandler) DirLists() *nfslib.DirLists { return &h.dirLists }
 
 // splitPath splits "a/b/c" into ["a", "b", "c"]
 func splitPath(p string) []string {

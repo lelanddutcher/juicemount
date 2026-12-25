@@ -51,46 +51,33 @@ func onReadDirPlus(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusStale, err}
 	}
 
-	contents, verifier, err := getDirListingWithVerifier(userHandle, obj.Handle, obj.CookieVerif)
+	list, err := listFrom(userHandle, obj.Handle, obj.Cookie)
 	if err != nil {
 		return err
-	}
-	if obj.Cookie > 0 && obj.CookieVerif > 0 && verifier != obj.CookieVerif {
-		return &NFSStatusError{NFSStatusBadCookie, nil}
 	}
 
 	entities := make([]readDirPlusEntity, 0)
 	dirBytes := uint32(0)
 	maxBytes := uint32(100) // conservative overhead measure
 
-	if obj.Cookie == 0 {
-		// add '.' and '..' to entities
-		dotdotFileID := uint64(0)
-		if len(p) > 0 {
-			dda := tryStat(fs, p[0:len(p)-1])
-			if dda != nil {
-				dotdotFileID = dda.Fileid
-			}
-		}
+	if list.dot {
 		dotFileID := uint64(0)
 		da := tryStat(fs, p)
 		if da != nil {
 			dotFileID = da.Fileid
 		}
-		entities = append(entities,
-			readDirPlusEntity{Name: []byte("."), Cookie: 0, Next: true, FileID: dotFileID, Attributes: da},
-			readDirPlusEntity{Name: []byte(".."), Cookie: 1, Next: true, FileID: dotdotFileID},
-		)
+		entities = append(entities, readDirPlusEntity{Name: []byte("."), Cookie: dotCookie, Next: true, FileID: dotFileID, Attributes: da})
+	}
+	if list.dotdot {
+		entities = append(entities, readDirPlusEntity{Name: []byte(".."), Cookie: dotdotCookie, Next: true, FileID: parentFileID(fs, p)})
 	}
 
 	eof := true
 	maxEntities := userHandle.HandleLimit() / 2
 	fb := 0
 	fss := 0
-	for i := readDirStartIndex(obj.Cookie, len(contents)); i < len(contents); i++ {
-		c := contents[i]
-		// cookie equates to index within contents + 2 (for '.' and '..')
-		cookie := uint64(i + 2)
+	for i := list.next; i < len(list.entries); i++ {
+		c := list.entries[i]
 		fb++
 		fss++
 		// [JM5] Accurate XDR size estimation per entry.
@@ -108,6 +95,7 @@ func onReadDirPlus(ctx context.Context, w *response, userHandle Handler) error {
 		maxBytes += entryMaxBytes
 		if dirBytes > obj.DirCount || maxBytes > obj.MaxCount || len(entities) > maxEntities {
 			eof = false
+			list.stop(i)
 			break
 		}
 
@@ -121,7 +109,7 @@ func onReadDirPlus(ctx context.Context, w *response, userHandle Handler) error {
 		entities = append(entities, readDirPlusEntity{
 			FileID:     attrs.Fileid,
 			Name:       []byte(c.Name()),
-			Cookie:     cookie,
+			Cookie:     nameCookie(c.Name()),
 			Attributes: attrs,
 			Handle:     fh,
 			Next:       true,
@@ -135,7 +123,7 @@ func onReadDirPlus(ctx context.Context, w *response, userHandle Handler) error {
 	if err := WritePostOpAttrs(writer, tryStat(fs, p)); err != nil {
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}
-	if err := xdr.Write(writer, verifier); err != nil {
+	if err := xdr.Write(writer, list.verifier); err != nil {
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}
 
