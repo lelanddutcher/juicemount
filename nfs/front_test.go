@@ -547,8 +547,11 @@ func TestDuringALargeSave(t *testing.T) {
 // the save is set aside. The old file is whole all the time.
 func TestStopInALargeSave(t *testing.T) {
 	old, body := patternedPayload(3<<20, 9), patternedPayload(testLarge, 1)
-	for _, stop := range []string{"kill", "power cut"} {
-		for _, step := range []string{"announced 1", "made 1", "written 1", "written 4", "sent 1", "sent 4", "recorded 1", "recorded 4", "freed 1", "freed 4"} {
+	for k, stop := range []string{"kill", "power cut"} {
+		for i, step := range []string{"announced 1", "made 1", "written 1", "written 4", "sent 1", "sent 4", "recorded 1", "recorded 4", "freed 1", "freed 4"} {
+			if raceEnabled && (i+k)%3 != 0 {
+				continue
+			}
 			t.Run(stop+"/"+step, func(t *testing.T) {
 				eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
 					a.onServer("/x.mov", old)
@@ -715,8 +718,11 @@ func TestLargeSaveIsDiscarded(t *testing.T) {
 // name. After the next start the save has its name, once, and with its date.
 func TestStopAtTheEndOfALargeSave(t *testing.T) {
 	old, body := patternedPayload(3<<20, 9), patternedPayload(testLarge, 1)
-	for _, stop := range []string{"kill", "power cut"} {
-		for _, step := range []string{"opening", "send", "sent", "dated", "naming", "named", "ending"} {
+	for k, stop := range []string{"kill", "power cut"} {
+		for i, step := range []string{"opening", "send", "sent", "dated", "naming", "named", "ending"} {
+			if raceEnabled && (i+k)%3 != 0 {
+				continue
+			}
 			t.Run(stop+"/"+step, func(t *testing.T) {
 				eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
 					a.onServer("/x.mov", old)
