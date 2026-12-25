@@ -49,6 +49,9 @@
 - **The menu opens while the volume does not answer, also with a pinned folder.**
   The menu looked at the volume to show the folder's name, and it hung. No window
   of the app asks the volume on its main thread now.
+  "Pin Folder…" and "Export Diagnostics" hung too: a macOS file panel looks at
+  every volume. Now Pin Folder says that the volume does not answer, and the
+  export goes to the home folder without a question.
 - On a small screen the lists of the menu scroll, and the buttons stay in view.
 - A Quit that JuiceMount's storage engine does not answer is refused after about
   90 seconds. It took three minutes.
