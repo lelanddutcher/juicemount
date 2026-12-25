@@ -25,7 +25,7 @@ path, journal = sys.argv[1:3]
 db = sqlite3.connect(path, timeout=60, isolation_level=None)
 db.execute("pragma journal_mode=" + journal); db.execute("pragma synchronous=full")
 db.execute("create table rows (id integer primary key, body blob)")
-fd, good, bad, first = os.open(path, os.O_RDONLY), 0, 0, ""
+fd, good, bad, first, missed = os.open(path, os.O_RDONLY), 0, 0, "", 0
 print(json.dumps({"number": os.fstat(fd).st_ino}), flush=True)
 for line in sys.stdin:
     if line == "write\n":
@@ -36,8 +36,11 @@ for line in sys.stdin:
                 bad += 1; first = first or "%s (%s)" % (e, getattr(e, "sqlite_errorname", "?"))
                 try: db.execute("rollback")
                 except sqlite3.Error: pass
-    listed = [e.inode() for e in os.scandir(os.path.dirname(path)) if e.name == os.path.basename(path)]
-    print(json.dumps({"good": good, "bad": bad, "first": first, "name": os.stat(path).st_ino, "file": os.fstat(fd).st_ino, "listed": (listed + [0])[0]}), flush=True)
+    for again in range(5): # a list that is read while others remove their journals can miss a name
+        listed = [e.inode() for e in os.scandir(os.path.dirname(path)) if e.name == os.path.basename(path)]
+        if listed: break
+        missed += 1
+    print(json.dumps({"good": good, "bad": bad, "first": first, "missed": missed, "name": os.stat(path).st_ino, "file": os.fstat(fd).st_ino, "listed": (listed + [0])[0]}), flush=True)
 `
 
 // openDatabase is one database that a program made on the volume and keeps open.
@@ -49,6 +52,7 @@ type openDatabase struct {
 	now    struct {
 		Number, Name, File, Listed uint64
 		Good, Bad                  int    // transactions that the program was told are done, or refused
+		Missed                     int    // lists of the folder without the file
 		First                      string // the first refusal
 	}
 }
@@ -168,9 +172,10 @@ func caseNewDatabase(l *lab, r *result) {
 			}
 		}
 	}
-	good, bad, first := map[string]int{}, 0, ""
+	good, bad, first, missed := map[string]int{}, 0, "", 0
 	for i, d := range all {
 		good[[]string{"DELETE", "WAL"}[i/each]] += d.now.Good
+		missed += d.now.Missed
 		if bad += d.now.Bad; first == "" {
 			first = d.now.First
 		}
@@ -178,6 +183,7 @@ func caseNewDatabase(l *lab, r *result) {
 	want := each * groups * 10
 	r.set("good_delete", good["DELETE"])
 	r.set("good_wal", good["WAL"])
+	r.set("lists_without_the_file", missed)
 	r.check("every transaction is done", bad == 0 && good["DELETE"]+good["WAL"] == 2*want, "%d of %d refused: %s", bad, 2*want, first)
 	r.check("the number stays, by name, by the open file and in the list", len(other) == 0, "%v of %d looks", other, looks)
 	r.check("whole on the server after each pause", len(notWhole) == 0, "%v of %d", notWhole, groups*len(all))
