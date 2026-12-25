@@ -181,12 +181,14 @@ struct DiagnosticsExporterCanary {
         }
 
         // An entry that starts before what is read: its label is never seen, so
-        // what is left of it must go. What is left is smaller than the limit.
+        // what is left of it must go. The newer entries are all left out here,
+        // so the limit alone would have room for it.
         from = canaries.count
         let late = secret()
         let long = jfs("api_key:\n" + String(repeating: "  .\n", count: 650_000) + "  \(late)")
-        out = try excerpt(exporter, root, long + filler(2 << 20, "after"), limit: 3 << 20)
-        check("an entry that started before what is read", out, from: from, keeps: ["after line 0 "])
+        let newerUnsafe = String(repeating: app("[swift] token " + String(repeating: "x", count: 100)), count: 11_000)
+        out = try excerpt(exporter, root, long + newerUnsafe + app("after"), limit: 3 << 20)
+        check("an entry that started before what is read", out, from: from, keeps: ["\"after\""])
 
         // 9 MB, a secret in the middle, within the newest 5 MB.
         from = canaries.count
