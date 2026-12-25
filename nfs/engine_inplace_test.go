@@ -346,6 +346,49 @@ func TestAChangeThatTheServerRefuses(t *testing.T) {
 	a.closed()
 }
 
+// JuiceFS keeps the error of a write until the file is closed. So after a failed write
+// the file is closed before anybody looks at it or opens it again. A close that takes
+// long does not hold the program.
+func TestAFailedWriteIsClosedBeforeTheNextLook(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		takes time.Duration
+	}{{"a close as usual", 100 * time.Millisecond}, {"a close that takes long", 3 * time.Second}} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := patternedPayload(9000, 3)
+			a, c, fh := folderApp(t, body)
+			var failed, closed atomic.Bool
+			var early atomic.Int64
+			f := func(op string) error {
+				switch {
+				case op == "fsync" && !failed.Swap(true):
+					return syscall.EIO
+				case op == "release" && failed.Load() && !closed.Load():
+					time.Sleep(tc.takes)
+					closed.Store(true)
+				case failed.Load() && !closed.Load():
+					early.Add(1)
+				}
+				return nil
+			}
+			a.helper().onCall.Store(&f)
+			start := time.Now()
+			if st := c.writeOnceAt(fh, uint64(len(body)), oneLine); st == stOK {
+				t.Error("the line is told as done")
+			}
+			took := time.Since(start)
+			if tc.takes < dropWait {
+				if n := early.Load(); n != 0 || !closed.Load() {
+					t.Errorf("%d calls came before the close of the file; closed: %v", n, closed.Load())
+				}
+			} else if took > dropWait+time.Second {
+				t.Errorf("the program waited %v for the close", took)
+			}
+			a.closed()
+		})
+	}
+}
+
 // All lanes of the helper are taken for a moment, by uploads for example. That is no
 // error: nothing was sent yet.
 func TestAChangeWaitsForABusyHelper(t *testing.T) {
