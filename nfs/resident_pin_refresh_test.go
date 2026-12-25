@@ -36,11 +36,8 @@ func reconcileOwnedPinAncestors(t *testing.T, x *boundCacheFixture) {
 }
 
 func TestOwnedPinAcquisitionDuringRealDirectoryRefresh(t *testing.T) {
-	for _, changedAncestor := range []bool{false, true} {
-		name := "unchanged-root-and-media"
-		if changedAncestor {
-			name = "changed-media-ancestor"
-		}
+	for _, name := range []string{"unchanged-root-and-media", "new-media-date", "replaced-media"} {
+		newDate, changedAncestor := name == "new-media-date", name == "replaced-media"
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("JM_PIN_WARM_METADATA", "1")
 			x, pins, _, provider, _, _, _, _ := ownedPinThreeChunkFixture(t)
@@ -76,8 +73,25 @@ func TestOwnedPinAcquisitionDuringRealDirectoryRefresh(t *testing.T) {
 				t.Fatal("captured producer did not retain normalized full ancestry")
 			}
 			if changedAncestor {
+				// Another folder takes the name. The root reconcile publishes
+				// its row; the clip stays in the folder that had the name.
+				attr := (&meta.Attr{Typ: meta.TypeDirectory, Parent: 1,
+					Mtime: 1700000000, Mtimensec: 123}).Marshal()
+				if err := x.rdb.Set(ctx, "i99", attr, 0).Err(); err != nil {
+					t.Fatal(err)
+				}
+				setRedisEdge(t, x, 1, "media", meta.TypeDirectory, 99)
+				clip, err := x.rdb.HGet(ctx, "d2", "clip.mov").Bytes()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := x.rdb.HSet(ctx, "d99", "clip.mov", clip).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if newDate {
 				// Change only the authoritative media directory mtime. The
-				// real root reconcile must publish that new ancestor identity.
+				// real root reconcile must publish it.
 				attr := (&meta.Attr{Typ: meta.TypeDirectory, Parent: 1,
 					Mtime: 1700000000, Mtimensec: 124}).Marshal()
 				if err := x.rdb.Set(ctx, "i2", attr, 0).Err(); err != nil {
@@ -100,9 +114,9 @@ func TestOwnedPinAcquisitionDuringRealDirectoryRefresh(t *testing.T) {
 					job.SourceCurrent() || x.paths.CachePathObservationCurrent(job.observed) {
 					t.Fatal("actual ancestor change failed to revoke captured path authority")
 				}
-			} else if !reflect.DeepEqual(after.Chain, before.Chain) ||
+			} else if newDate == reflect.DeepEqual(after.Chain, before.Chain) ||
 				!job.SourceCurrent() || !x.paths.CachePathObservationCurrent(job.observed) {
-				t.Fatal("same-identity real refresh revoked captured path authority")
+				t.Fatal("a refresh of the same folder revoked captured path authority")
 			}
 
 			source, err := os.Open(filepath.Join(x.fuseRoot, leafPath))

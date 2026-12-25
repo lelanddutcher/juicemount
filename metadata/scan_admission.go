@@ -236,6 +236,7 @@ func (s *Store) ScanDeletePathsBatch(paths []string, expected StoreEpoch) (Store
 			}
 			s.removeFromChildrenIdx(e)
 			s.shadowEvictedLocked(e)
+			s.markLostLocked(e)
 			s.subtreeRemoveLocked(e)
 			delete(s.pathCache, p)
 		}

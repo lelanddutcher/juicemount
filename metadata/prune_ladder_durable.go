@@ -51,9 +51,8 @@ func pruneLadderDurableEnabled() bool {
 //
 // Defensive load filter (mirrors the ladder's own guards): rows in
 // scan-filtered namespaces (scanFilteredPath: .trash/, .juicemount/ — the
-// SCAN can never return them, so absence carries zero delete signal) and `._`
-// AppleDouble basenames (tracked but never pruned; qualification drops them)
-// are NOT resumed. Dropped rows are still recorded in ladderPersisted so the
+// SCAN can never return them, so absence carries zero delete signal) are NOT
+// resumed. Dropped rows are still recorded in ladderPersisted so the
 // next cycle-end diff deletes them from the table durably — the load itself
 // stays read-only (no write on the boot path).
 func (rc *RedisClient) loadDurablePruneLadder() {
@@ -83,10 +82,9 @@ func (rc *RedisClient) loadDurablePruneLadder() {
 		// the next cycle-end diff then sees dropped rows in ladderPersisted
 		// but not in pruneAbsent and deletes them from the table.
 		rc.ladderPersisted[p] = c
-		// ._-pair rule (task #73 completion): `._` rows are now legitimate
-		// ladder candidates (they prune when their principal is gone), so
-		// their persisted progress must survive restarts — only the
-		// scan-filtered namespaces stay dropped.
+		// `._` rows are ladder candidates like any other (ghost_sidecar.go), so
+		// their persisted progress survives restarts — only the scan-filtered
+		// namespaces stay dropped.
 		if scanFilteredPath(p) {
 			dropped++
 			continue

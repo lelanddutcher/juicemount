@@ -266,6 +266,7 @@ type Store struct {
 	// overlays this timestamp on FileInfo without changing canonical SQLite
 	// metadata or adding a write to the cellular hot path. Guarded by mu.
 	dirVisibilityMtime map[string]time.Time
+	listed             listedFolders // the folders listed last (feed_gap.go)
 	maxCacheSize       int
 	pinChecker         PinChecker // optional (QA-30); see PinChecker docstring
 
@@ -567,7 +568,12 @@ type evictedShadow struct {
 	// eviction/pruning. NFS clients may keep using the unlinked inode's handle;
 	// the serving layer must preserve that handle without recovering the name
 	// back into pathCache/childrenIdx.
-	Deleted   bool
+	Deleted bool
+	// Lost marks a "._" file that the server lost, without this Mac's doing. Its
+	// handle is stale, as on any NFS server: macOS then looks the name up again
+	// and goes on without tags. A handle that still answered would show the old
+	// attributes, and take a write and drop it.
+	Lost      bool
 	ExpiresAt time.Time
 }
 
@@ -1631,7 +1637,7 @@ func (s *Store) InsertToCache(e *Entry) {
 
 // DeleteFromCache removes an entry from the in-memory cache without touching SQLite.
 func (s *Store) DeleteFromCache(entryPath string) {
-	s.deleteFromCache(entryPath, false)
+	s.deleteFromCache(entryPath, shadowEvicted)
 }
 
 // DeleteFromCacheForUnlink removes an entry from the live namespace and marks
@@ -1639,10 +1645,19 @@ func (s *Store) DeleteFromCache(entryPath string) {
 // an NFS handle retained across REMOVE: ordinary eviction may be recovered if
 // the path still exists, while an unlink must never relist the old generation.
 func (s *Store) DeleteFromCacheForUnlink(entryPath string) {
-	s.deleteFromCache(entryPath, true)
+	s.deleteFromCache(entryPath, shadowUnlinked)
 }
 
-func (s *Store) deleteFromCache(entryPath string, unlinked bool) {
+// shadowReason says why a row leaves the live namespace.
+type shadowReason int
+
+const (
+	shadowEvicted  shadowReason = iota
+	shadowUnlinked              // removed by this Mac (evictedShadow.Deleted)
+	shadowLost                  // removed on the server (evictedShadow.Lost)
+)
+
+func (s *Store) deleteFromCache(entryPath string, why shadowReason) {
 	s.cachePublicationMu.Lock()
 	defer s.cachePublicationMu.Unlock()
 	s.mu.Lock()
@@ -1654,10 +1669,13 @@ func (s *Store) deleteFromCache(entryPath string, unlinked bool) {
 		s.removeFromChildrenIdx(e)
 		// QA-30 Layer B: shadow for possible recovery (see Delete).
 		s.shadowEvictedLocked(e)
-		if unlinked {
+		switch why {
+		case shadowUnlinked:
 			rec := s.recentlyEvicted[e.Inode]
 			rec.Deleted = true
 			s.recentlyEvicted[e.Inode] = rec
+		case shadowLost:
+			s.markLostLocked(e)
 		}
 		s.subtreeRemoveLocked(e) // INSTANT-NAV #2
 		delete(s.pathCache, entryPath)
@@ -2352,8 +2370,8 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 			}
 		}
 	}
-	// A directory content callback invalidates every cached slice mapping,
-	// including those owned by an accepted replacement elsewhere in the tree.
+	// A directory content callback drops the path-keyed read caches below it,
+	// also those of an accepted replacement in that tree.
 	// Refuse an admitted directory before any row or callback in this batch can
 	// change; a later reconciliation can retry after the publication is cleaned.
 	// A folder this mirror never held has nothing cached below it: it lands
@@ -2442,7 +2460,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		// that turns out to be the Mac's own is its echo: nothing moves and
 		// no content hook fires, as when the push judges it own.
 		ownEcho := false
-		if sp := e.span; sp != nil && !sp.own && !e.IsDir && e.Inode != 0 && s.ownBytes(e.Inode, e.Size, e.Mtime) {
+		if sp := e.span; sp != nil && !sp.own && !e.IsDir && e.Inode != 0 && s.ownBytes(e.Inode, e.Size, e.Mtime, sp.sig) {
 			ownEcho = sp.lateCommit
 			sp.own, sp.lateCommit = true, false
 		}

@@ -325,6 +325,9 @@ func InitSpoolSchema(db *sql.DB) error {
 		`ALTER TABLE spool_entries ADD COLUMN claim_sha256 BLOB`,
 		`ALTER TABLE spool_entries ADD COLUMN claim_size INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE spool_entries ADD COLUMN claim_done INTEGER NOT NULL DEFAULT 0`,
+		// What earlier sends with the claimed number carried, when the
+		// application saved into the row in between (NoteResend).
+		`ALTER TABLE spool_entries ADD COLUMN claim_earlier BLOB`,
 	} {
 		if _, err := db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("init spool schema (base identity migration): %w", err)
@@ -401,6 +404,9 @@ END;
 	}
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_spool_birth_file ON spool_bindings(birth_file) WHERE birth_file<>''`); err != nil {
 		return fmt.Errorf("init spool schema (birth file index): %w", err)
+	}
+	if _, err := db.Exec(sentFilesSchema); err != nil {
+		return fmt.Errorf("init spool schema (sent files): %w", err)
 	}
 	if _, err := db.Exec(pendingSymlinkSchema); err != nil {
 		return fmt.Errorf("init pending-symlink schema: %w", err)

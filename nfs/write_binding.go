@@ -49,13 +49,30 @@ func (f *writeFile) BeginReadAdmission() (func() error, func(), error) {
 	return r.check, r.release, nil
 }
 
+// descriptorInfo is the file behind the descriptor. The pool keeps a descriptor
+// that wrote, also when another client then deletes or replaces its file. The
+// server knows that file no more, and the mount says "no such file"; macFUSE says
+// "device not configured" from then on. That is a conflict like a descriptor of
+// another file, and not the state of the name: the name has to be opened again.
+func (f *writeFile) descriptorInfo() (os.FileInfo, error) {
+	stat := (*os.File).Stat
+	if f.handler.testWriteFDStat != nil {
+		stat = f.handler.testWriteFDStat
+	}
+	info, err := stat(f.File)
+	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.ESTALE) {
+		return nil, fmt.Errorf("%w: the open file is gone: %v", metadata.ErrMirrorConflict, err) // not ErrNotExist: the name can have a file
+	}
+	return info, err
+}
+
 // bind runs while the foreground namespace owns this pathname. The mirror
 // token is not a backing identity: pooled descriptors must be checked too.
 func (f *writeFile) bind(expected metadata.MirrorToken) error {
 	if expected.Incarnation == "" {
 		return metadata.ErrMirrorConflict
 	}
-	info, err := f.File.Stat()
+	info, err := f.descriptorInfo()
 	if err != nil {
 		return err
 	}
@@ -91,7 +108,7 @@ func (f *writeFile) validateBinding() (metadata.MirrorToken, error) {
 	if f.bound.Incarnation == "" || expected.Incarnation != f.bound.Incarnation || expected.Path != f.bound.Path {
 		return metadata.MirrorToken{}, metadata.ErrMirrorConflict
 	}
-	info, err := f.File.Stat()
+	info, err := f.descriptorInfo()
 	if err != nil {
 		return metadata.MirrorToken{}, err
 	}
@@ -239,37 +256,57 @@ func (f *writeFile) verifyMutation(m metadata.OnlineMutation) error {
 // publishMutation publishes an in-place WRITE or truncate. from and to
 // bracket that one operation, from its syscall to the end of its sync: the
 // Mac's own bytes, whose mtime JuiceFS stamps inside the operation on this
-// host's clock (lab 11-16: 0.2–0.3 ms after the syscall began). An fstat
-// cannot give the exact value: JuiceFS serves the open file's cached
-// attributes, which still hold the previous WRITE's mtime. Each operation
+// host's clock (lab 11-16: 0.2–0.3 ms after the syscall began). Each operation
 // passes its own interval, so a truncate never reuses a WRITE's (review 99e
-// M2). Marked while the operation holds the path (metadata/own_marks.go).
+// M2). Marked while the operation holds the path (metadata/own_marks.go): a
+// WRITE that JuiceFS commits in parts shows each part's date to the feed.
 func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Time) error {
 	if !from.IsZero() && !to.Before(from) {
 		f.handler.store.NoteOwnBytes(f.name, m.TargetEOF, from, to)
 		jmlog.Debug("own write marked", "path", f.name, "kind", m.Kind, "size", m.TargetEOF,
 			"from_ns", from.UnixNano(), "to_ns", to.UnixNano())
 	}
-	// The row's mtime is the operation's start, not its end: JuiceFS
-	// stamps the true mtime just after the syscall began, and the row keeps
-	// whole seconds only. A finish time abroad (1-16 s later) showed the Mac
-	// a later mtime that then stepped back to the true one (laptop runs
-	// 2026-11-16, B1). The start's second is at or below this operation's
-	// true mtime, so the true value arriving later moves it forward. (Two own
-	// operations starting in the same second can still step back a fraction
-	// of a second, as on main.)
-	stamp := time.Now()
-	if !from.IsZero() && from.Before(stamp) {
-		stamp = from
+	// The row gets the date JuiceFS gave this operation (inPlaceDates: or keeps
+	// the date it has for a moment). When that cannot be read, it gets the
+	// operation's start in whole seconds, not its end: the true date is just
+	// after the start, and arrives later. A finish time abroad (1-16 s later)
+	// showed the Mac a later date that then stepped back.
+	at, exact := f.operationDate(from, to)
+	if !exact {
+		if at = time.Now(); !from.IsZero() && from.Before(at) {
+			at = from
+		}
+		at = time.Unix(at.Unix(), 0)
 	}
-	e, err := f.handler.store.CompleteOnlineMutation(m, stamp)
+	shown := at
+	if exact {
+		shown = f.handler.inPlaceDates.shown(f.handler.store.LookupByPath(f.name), at, m.Kind == "truncate")
+	}
+	e, err := f.handler.store.CompleteOnlineMutationDated(m, shown, exact && shown.Equal(at))
 	if err != nil {
 		return err
 	}
+	f.handler.inPlaceDates.wrote(e, at)
 	f.handler.setInPlaceSize(f.name, e.Size, e.Inode)
 	f.handler.invalidateReadCaches(f.name)
-	f.handler.publishEvent(metadata.MetadataEvent{Op: "create", Path: f.name, Size: e.Size, Mtime: e.Mtime.Unix(), Inode: e.Inode})
+	f.handler.publishEvent(metadata.MetadataEvent{Op: "create", Path: f.name, Size: e.Size, Mtime: at.Unix(), MtimeNsec: uint32(at.Nanosecond()), Inode: e.Inode})
 	return nil
+}
+
+// operationDate is the date that JuiceFS gave the operation between from and to.
+// Nothing may stat the file between the operation and the end of its sync: the
+// kernel would keep the date of before the commit and answer with it here. A
+// date outside the interval is such an old one, or another client's.
+func (f *writeFile) operationDate(from, to time.Time) (time.Time, bool) {
+	if from.IsZero() || to.Before(from) {
+		return time.Time{}, false
+	}
+	info, err := f.File.Stat()
+	if err != nil {
+		return time.Time{}, false
+	}
+	at := info.ModTime()
+	return at, !at.Before(from) && !at.After(to)
 }
 
 // beginMutation starts the journal row of one write. A row that an earlier
@@ -366,10 +403,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	if hook := f.handler.testAfterInPlaceMutation; hook != nil {
 		hook(f.name, "truncate")
 	}
-	if err := f.verifyMutation(m); err != nil {
-		return err
-	}
-	if err := f.handler.syncOnlineMutation(f.File); err != nil {
+	if err := f.handler.syncOnlineMutation(f.File); err != nil { // no stat before it: operationDate
 		return err
 	}
 	to := time.Now()
@@ -442,7 +476,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if err != nil {
 		return 0, req.sendAgain(f.name, err) // no byte is written yet
 	}
-	op.blockReads()
+	op.blockReadsOf(m.TargetEOF == oldEOF)
 	op.poison = true
 	defer f.settleFailedMutation(op)
 	if hook := f.handler.testBeforeInPlaceMutation; hook != nil {
@@ -470,10 +504,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if n != len(p) {
 		return n, io.ErrShortWrite
 	}
-	if err = f.verifyMutation(m); err != nil {
-		return n, err
-	}
-	if err = f.handler.syncOnlineMutation(f.File); err != nil {
+	if err = f.handler.syncOnlineMutation(f.File); err != nil { // no stat before it: operationDate
 		return n, f.handler.classifyBlipError(err)
 	}
 	to := time.Now()

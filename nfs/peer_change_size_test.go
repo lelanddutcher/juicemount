@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -35,11 +36,15 @@ type volumeRedis struct {
 	ln   net.Listener
 	mu   sync.Mutex
 	subs map[net.Conn]bool
+	// broken: names whose file has no attributes, as in a damaged volume.
+	broken string
 	// late, when set, sees each reply that is ready to go; it can wait.
 	late func(cmd, key string)
 	// noEcho: what the server publishes does not come back to it. (A late
 	// echo of a delete or rename can hold up the next upload of the name.)
 	noEcho bool
+	// slices: a change of a file's bytes changes its slices, as in JuiceFS.
+	slices bool
 }
 
 func startVolumeRedis(t *testing.T, root string) *volumeRedis {
@@ -115,6 +120,16 @@ func (m *volumeRedis) serve(c net.Conn) {
 			reply = ":0\r\n"
 		case "LINDEX":
 			reply = "$-1\r\n"
+			m.mu.Lock()
+			slices := m.slices
+			m.mu.Unlock()
+			for _, f := range m.files() {
+				if slices && "c"+strconv.FormatUint(f.ino, 10)+"_0" == args[1] {
+					if b, err := os.ReadFile(f.path); err == nil {
+						reply = bulk(fmt.Sprintf("%x", sha256.Sum256(b)))
+					}
+				}
+			}
 		case "HGETALL":
 			var out []string
 			for _, f := range m.files() {
@@ -126,10 +141,35 @@ func (m *volumeRedis) serve(c net.Conn) {
 				}
 			}
 			reply = bulks(out...)
+		case "HGET":
+			reply = "$-1\r\n"
+			for _, f := range m.files() {
+				if "d"+f.parent == args[1] && f.name == args[2] {
+					reply = bulk(string(binary.BigEndian.AppendUint64([]byte{f.kind()}, f.ino)))
+				}
+			}
+		case "HMGET":
+			byName := map[string]string{}
+			for _, f := range m.files() {
+				if "d"+f.parent == args[1] {
+					val := make([]byte, 9)
+					val[0] = f.kind()
+					binary.BigEndian.PutUint64(val[1:], f.ino)
+					byName[f.name] = string(val)
+				}
+			}
+			reply = fmt.Sprintf("*%d\r\n", len(args)-2)
+			for _, name := range args[2:] {
+				if val, ok := byName[name]; ok {
+					reply += bulk(val)
+				} else {
+					reply += "$-1\r\n"
+				}
+			}
 		case "GET":
 			reply = "$-1\r\n"
 			for _, f := range m.files() {
-				if "i"+strconv.FormatUint(f.ino, 10) == args[1] {
+				if "i"+strconv.FormatUint(f.ino, 10) == args[1] && f.name != m.broken {
 					reply = bulk(f.attr())
 				}
 			}
@@ -194,8 +234,8 @@ func (m *volumeRedis) send(pattern bool, msg string) {
 
 type volumeFile struct {
 	fs.FileInfo
-	name, parent string
-	ino          uint64
+	name, parent, path string
+	ino                uint64
 }
 
 func inodeOf(info os.FileInfo) uint64 { return info.Sys().(*syscall.Stat_t).Ino }
@@ -220,6 +260,7 @@ func (f volumeFile) kind() byte {
 // attr is JuiceFS's Attr.Marshal, as far as the feeds read it.
 func (f volumeFile) attr() string {
 	b, ctime := make([]byte, 71), ctimeOf(f.FileInfo)
+	b[1] = f.kind() << 4 // the file type is in the upper bits of the mode
 	binary.BigEndian.PutUint64(b[23:], uint64(f.ModTime().Unix()))
 	binary.BigEndian.PutUint32(b[31:], uint32(f.ModTime().Nanosecond()))
 	binary.BigEndian.PutUint64(b[35:], uint64(ctime.Sec))
@@ -238,7 +279,7 @@ func (m *volumeRedis) files() (all []volumeFile) {
 		if err != nil {
 			return nil // removed meanwhile
 		}
-		f := volumeFile{info, d.Name(), inodes[filepath.Dir(p)], inodeOf(info)}
+		f := volumeFile{info, d.Name(), inodes[filepath.Dir(p)], p, inodeOf(info)}
 		inodes[p] = strconv.FormatUint(f.ino, 10)
 		all = append(all, f)
 		return nil
@@ -270,7 +311,13 @@ type peerApp struct {
 
 func startPeerApp(t *testing.T) *peerApp {
 	t.Helper()
-	dir := t.TempDir()
+	return startPeerAppIn(t, t.TempDir())
+}
+
+// startPeerAppIn starts the app over the state in dir: a second run in the same
+// dir is a restart.
+func startPeerAppIn(t *testing.T, dir string) *peerApp {
+	t.Helper()
 	a := startSaveApp(t, dir)
 	nas := filepath.Join(dir, "nas")
 	p := &peerApp{saveApp: a, redis: startVolumeRedis(t, nas)}
@@ -280,7 +327,7 @@ func startPeerApp(t *testing.T) *peerApp {
 	}
 	p.rc = rc
 	rc.SetPathConfig(nas, nas)
-	rc.SetSpoolGuard(a.spool.HasPending)
+	rc.SetSpoolGuard(a.spool.KeepsName) // as internal/serve/runtime.go
 	a.srv.Handler().SetRedisClient(rc)
 	rc.Start()
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {

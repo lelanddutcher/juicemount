@@ -79,10 +79,10 @@ func TestH8BProductionRowRecordsBaseIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	row3, _ := spool.Meta().Get(tmp.ID())
-	// F1: an exact destination base becomes "replace" (same inode, mtime
-	// and length; ctime is not carried), so the drain stages and replaces
+	// F1: an exact destination base becomes "replace" (the same inode, times
+	// and length), so the drain stages and replaces
 	// instead of truncating the file the save replaces.
-	wantReplace := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: want.Ino, MtimeNs: want.MtimeNs, Len: want.Len}
+	wantReplace := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: want.Ino, MtimeNs: want.MtimeNs, CtimeNs: want.CtimeNs, Len: want.Len}
 	if got, _ := d.rowDrainBase(row3); got != wantReplace {
 		t.Errorf("H8B: rename onto an existing name recorded base %+v, want %+v", got, wantReplace)
 	}

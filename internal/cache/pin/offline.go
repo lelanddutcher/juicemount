@@ -288,6 +288,12 @@ var OfflineReadStallWindow = 90 * time.Second
 // online, and false once we've been continuously offline longer than
 // OfflineReadStallWindow (give up — don't beach-ball the copy forever).
 func WithinOfflineReadStallWindow() bool {
+	since := OfflineSince()
+	return !since.IsZero() && time.Since(since) < OfflineReadStallWindow
+}
+
+// OfflineSince is when the offline time that lasts now began, zero when online.
+func OfflineSince() time.Time {
 	autoOfflineMu.RLock()
 	auto := autoOfflineSince
 	user := userOfflineSince
@@ -295,14 +301,10 @@ func WithinOfflineReadStallWindow() bool {
 	// "Since" = the EARLIEST still-active engage = how long we've been
 	// continuously offline. An in-flight copy is caught at the transition, so
 	// measuring from the first engage is what bounds its stall correctly.
-	since := auto
-	if since.IsZero() || (!user.IsZero() && user.Before(since)) {
-		since = user
+	if auto.IsZero() || (!user.IsZero() && user.Before(auto)) {
+		return user
 	}
-	if since.IsZero() {
-		return false
-	}
-	return time.Since(since) < OfflineReadStallWindow
+	return auto
 }
 
 // ErrSpoolIncomplete signals an NFS read landed at/past the contiguous-written
@@ -322,9 +324,9 @@ func IsSpoolIncomplete(err error) bool { return errors.Is(err, ErrSpoolIncomplet
 // ErrSpoolDrained signals the spool file was evicted + unlinked (drain
 // completed) between a read's LookupActive hit and its first fd open — the
 // drain-evict race. The bytes are now in FUSE at the published size (the drainer
-// publishes BEFORE it evicts), so the NFS read path maps this to NFS3ERR_NOENT
-// so the client reissues OPEN and lands on the drained backend copy, rather than
-// a terminal NFSStatusIO that would abort the copy ("error 100060").
+// publishes BEFORE it evicts), so the NFS READ opens the file again itself and
+// answers from the drained backend copy. A program sees neither "no such file"
+// nor an I/O error ("error 100060").
 var ErrSpoolDrained = errors.New("spool: file drained+evicted before read (reopen)")
 
 // IsSpoolDrained reports whether err is (or wraps) ErrSpoolDrained.

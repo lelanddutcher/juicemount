@@ -839,10 +839,10 @@ func TestInternalFile(t *testing.T) {
 	w.Put([]byte("/"))
 	w.Put16(2)
 	w.Put8(0)
-	if e := v.Write(ctx, fe.Inode, w.Bytes()[:10], 0, fh); e != 0 {
+	if e := v.Write(ctx, fe.Inode, w.Bytes()[:10], off, fh); e != 0 {
 		t.Fatalf("write fill 1: %s", e)
 	}
-	if e := v.Write(ctx, fe.Inode, w.Bytes()[10:], 0, fh); e != 0 {
+	if e := v.Write(ctx, fe.Inode, w.Bytes()[10:], off+10, fh); e != 0 {
 		t.Fatalf("write fill 2: %s", e)
 	}
 	off += uint64(len(buf))

@@ -113,6 +113,7 @@ type Drainer struct {
 	instance          string
 	instancePersisted bool
 	installedMu       sync.Mutex
+	writers           fileWriters
 	refusedEnds       refusedEnds // uploaded_file.go
 	installed         map[int64]installedIdentity
 
@@ -302,6 +303,9 @@ type DrainerMetrics struct {
 	// DrainsDirect counts files published whole through JMCreateFiles
 	// (drain_direct.go) instead of a stage.
 	DrainsDirect atomic.Int64
+	// Uncompared counts conflict copies that were made because JuiceFS did not
+	// drop the cached bytes of the server's file, so nothing could be compared.
+	Uncompared atomic.Int64
 	// DirectOpenWaits counts published files whose first open answered a
 	// stale ENOENT (the kernel's negative entry) and was waited out.
 	DirectOpenWaits atomic.Int64
@@ -852,6 +856,8 @@ func (d *Drainer) dispatchLoop() {
 			}
 		}
 		unsettled = d.finishHeldWork(rt)
+		sentWait := d.settleSentFiles(rt)
+		unsettled = unsettled || len(sentWait) > 0
 		// The initial online wake must also recover symlinks persisted by a
 		// prior process. Only retry while unresolved; busy file-drain wakes
 		// must not issue an unbounded SQLite query for an empty link queue.
@@ -902,7 +908,7 @@ func (d *Drainer) dispatchLoop() {
 				}
 				// A file waits for its pending folder (created above, or
 				// on a later round when a lease or the link blocks it).
-				if d.spool.pendingAncestor(row.NFSPath) {
+				if d.spool.pendingAncestor(row.NFSPath) || sentWait[row.NFSPath] {
 					continue
 				}
 				if _, unread := d.spool.isUnread(row.ID); unread {
@@ -1599,8 +1605,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		return
 	}
 	dest := filepath.Join(d.fuseRoot, row.NFSPath)
-	if err := d.nsMkdirAll(rt, dirRelFromNFSPath(row.NFSPath), 0o755); err != nil {
-		d.failTransient(row, fmt.Errorf("mkdir parent: %w", err))
+	if !d.makeParentOfRow(rt, row) {
 		return
 	}
 
@@ -1664,6 +1669,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if main, ok := mainFileOf(row.NFSPath); ok {
 		ph.main = d.lookAtMainFile(rt, main)
 	}
+	defer d.writers.end(row.ID)
 	tgt, ok := d.openDrainTargetRoute(rt, row, dest, lease, spoolMtime)
 	if !ok {
 		return
@@ -1752,6 +1758,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if tgt.keep > 0 {
 		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
 	}
+	copyDst = supersededWriter{copyDst, func() (bool, error) { return d.drainStillClaimed(row) }}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
 	ph.mark_(&ph.copy)
@@ -1792,6 +1799,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		}()
 	}
 	ph.mark_(&ph.close_)
+	if errors.Is(copyErr, errSuperseded) {
+		tgt.abandon()
+		jmlog.Info("drain: stopped the upload of a save that a newer one replaced, or that has another name now", "path", row.NFSPath, "sent", n)
+		return
+	}
 	if copyErr != nil {
 		tgt.abandon() // never removes dest
 		d.failTransient(row, fmt.Errorf("copy to fuse: %w", copyErr))
@@ -1903,7 +1915,8 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	// time.Now instead, a complete cached AppleDouble body would immediately fail
 	// validation and Finder's next offline range write would surface ACCES.
 	drainedMtime := time.Now()
-	mtimeApplied := false
+	var asked time.Time
+	mtimeApplied := false // the server has drainedMtime to the nanosecond
 	// An in-place drain keeps the file's inode: its echo is this client's own
 	// bytes (metadata/own_marks.go). The value is known before the Chtimes,
 	// so it is marked first: the attr push can see the change as soon as it
@@ -1917,13 +1930,14 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	}
 	if !spoolMtime.IsZero() {
 		markOwn(spoolMtime)
-		if err := d.nsChtimes(rt, tgt.path, spoolMtime, spoolMtime); err != nil {
+		if got, err := d.dateUploaded(rt, retainedDst, tgt.path, destIno, spoolMtime); err != nil {
 			log.Printf("drain: preserve client mtime failed (non-fatal) path=%s: %v", row.NFSPath, err)
 		} else {
-			// Metadata and Redis events store whole Unix seconds, so this is the
-			// exact validation value reconcile will later read from JuiceFS.
-			drainedMtime = time.Unix(spoolMtime.Unix(), 0)
+			drainedMtime, asked = got, spoolMtime
 			mtimeApplied = true
+			if !got.Equal(spoolMtime) {
+				markOwn(got)
+			}
 		}
 	}
 	if !mtimeApplied {
@@ -1936,9 +1950,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		}
 	}
 	if mtimeApplied && tgt.stage == nil {
-		d.recordUploaded(rt, row, dest, destIno, spoolMtime)
+		d.recordUploaded(rt, row, dest, destIno, drainedMtime)
 	} else if mtimeApplied {
-		tgt.stage.mtime = spoolMtime // recorded once it has its name
+		tgt.stage.mtime = drainedMtime // recorded once it has its name
 	}
 	ph.mark_(&ph.chtimes)
 	// Read a bounded complete metadata body from the exact source FD while it
@@ -1980,7 +1994,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 			return
 		}
 	}
-	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 		retainedDst = nil
@@ -2061,7 +2075,7 @@ func (d *Drainer) failTransient(row *metadata.SpoolRow, err error) {
 // failed because the destination FUSE mount was unavailable. Kept short so
 // recovery is prompt once the mount returns, but long enough that a sustained
 // outage doesn't tight-spin the dispatcher. Under the soft-mount timeout.
-const infraUnavailableBackoff = 5 * time.Second
+var infraUnavailableBackoff = 5 * time.Second // tests make it short
 
 // drainOfflineRecheck is how often the parked dispatcher re-checks pin state
 // while offline, so it resumes draining within a few seconds of reconnect

@@ -7,42 +7,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 )
-
-// This wrapper changes an actual captured authority after the prefetcher's
-// final source proof, just before Complete. It does not replace Complete or
-// manufacture the error that is saved to the pin store.
-type pinStageProvider struct {
-	*OwnedPinProvider
-	afterSource func()
-}
-
-func (p *pinStageProvider) Capture(ctx context.Context, e pin.Entry) (pin.OwnedAuthorityJob, error) {
-	job, err := p.OwnedPinProvider.Capture(ctx, e)
-	if err != nil {
-		return nil, err
-	}
-	return &pinStageJob{OwnedAuthorityJob: job, afterSource: p.afterSource}, nil
-}
-
-type pinStageJob struct {
-	pin.OwnedAuthorityJob
-	afterSource func()
-	once        sync.Once
-}
-
-func (j *pinStageJob) SourceCurrent() bool {
-	current := j.OwnedAuthorityJob.SourceCurrent()
-	if current {
-		j.once.Do(j.afterSource)
-	}
-	return current
-}
 
 func TestOwnedPinCompleteReasonRetainedAtFirstRejection(t *testing.T) {
 	for _, tc := range []struct {

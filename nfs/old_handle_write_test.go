@@ -2,7 +2,6 @@ package nfs
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path"
@@ -172,21 +171,14 @@ func (x *oldHandleCase) unmirroredHandle() []byte {
 	return h.ToHandle(&juiceFS{handler: h}, []string{x.name[1:]})
 }
 
-// event is a message of a teammate's client.
+// event leaves the row that a teammate's message with his own number made. Former
+// versions took each such message; this one does so while no push session runs
+// (metadata/peer_move.go notByNumber). The rows of both are in databases.
 func (x *oldHandleCase) event(evt metadata.MetadataEvent) {
 	x.Helper()
-	raw, err := json.Marshal(evt)
-	if err != nil {
-		x.Fatal(err)
-	}
-	x.p.redis.send(false, bulks("message", "juicemount:metadata", string(raw)))
-	for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if row := x.p.store.LookupByPath(evt.Path); row != nil && row.Inode == evt.Inode {
-			return
-		}
-		if time.Now().After(end) {
-			x.Fatalf("the event did not reach the mirror: %+v", x.p.store.LookupByPath(evt.Path))
-		}
+	row := metadata.MakeEntry(evt.Path, false, evt.Size, time.Unix(evt.Mtime, 0), evt.Inode)
+	if done, err := x.p.store.InsertFromFeed(row); err != nil || !done {
+		x.Fatalf("the row of the event: %v, %v", done, err)
 	}
 }
 
@@ -199,9 +191,12 @@ func (x *oldHandleCase) onVolume(name string) []byte {
 	return got
 }
 
-func runOldHandleCases(t *testing.T, cases map[string]func(x *oldHandleCase)) {
+func runOldHandleCases(t *testing.T, cases map[string]func(x *oldHandleCase), prepare ...func(h *JuiceMountHandler)) {
 	p := startPeerApp(t)
 	defer p.stop()
+	for _, f := range prepare {
+		f(p.srv.Handler())
+	}
 	p.redis.mu.Lock()
 	p.redis.noEcho = true
 	p.redis.mu.Unlock()
@@ -244,13 +239,15 @@ func TestWriteThroughAnOldHandleNeverReachesAnotherFile(t *testing.T) {
 			status, err = x.c.writeAt(fh, 100, oldHandleBytes)
 		case "cut":
 			err = x.c.setAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true, Size: 10}})
+		case "date":
+			err = x.c.setAttr(fh, dateAttr(chosenDate.UnixNano()))
 		case "chmod":
 			err = x.c.setAttr(fh, nfsc.Sattr3{Mode: nfsc.SetMode{SetIt: true, Mode: 0o400}})
 		}
 		x.p.uploaded(x.name)
 		got := x.onVolume(x.name)
 		info, _ := os.Stat(x.p.volume(x.name))
-		same := bytes.Equal(got, body) && info.Mode() == mode
+		same := bytes.Equal(got, body) && info.Mode() == mode && !info.ModTime().Equal(chosenDate)
 		x.Logf("RESULT wrong file | %s | status %d, %v | other file unchanged: %v", x.Name(), status, err, same)
 		if !same {
 			x.Errorf("%s reached the file that has the name now", how)
@@ -274,7 +271,7 @@ func TestWriteThroughAnOldHandleNeverReachesAnotherFile(t *testing.T) {
 	for _, pooled := range []bool{true, false} {
 		for _, known := range []bool{true, false} {
 			for _, size := range []int{150014, 700} {
-				for _, how := range []string{"write", "cut", "chmod"} {
+				for _, how := range []string{"write", "cut", "date", "chmod"} {
 					if how == "chmod" && (!known || pooled || size == 700) {
 						continue // it goes by the mirror row, and needs no descriptor
 					}

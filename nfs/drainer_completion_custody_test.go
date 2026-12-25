@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -302,8 +303,17 @@ func TestCompletionAcknowledgedCleanupIsOnceOnly(t *testing.T) {
 	if err != nil || !result.Done {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
+	reading, ok := f.spool.LookupActive(f.row.NFSPath)
+	if !ok {
+		t.Fatal("no save waits")
+	}
 	if err := f.spool.CompleteAcknowledgedDrain(item, result); err != nil {
 		t.Fatal(err)
+	}
+	// A READ found the save just before its upload ended. It has to open the
+	// file on the volume, so this must not look like a lost local file.
+	if _, err := (&spoolReadFile{name: f.row.NFSPath, entry: reading}).ReadAt(make([]byte, 1), 0); !pin.IsSpoolDrained(err) {
+		t.Errorf("a read at the end of the upload: %v", err)
 	}
 	if used, _ := f.spool.Capacity(); used != 0 {
 		t.Fatalf("cleanup reservation=%d", used)
@@ -349,6 +359,9 @@ func TestCompletionCleanupFailureRetainsHold(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(parent, 0700) })
 	if err := f.spool.CompleteAcknowledgedDrain(item, result); err == nil {
 		t.Fatal("cleanup unexpectedly accepted read-only directory")
+	}
+	if e, ok := f.spool.LookupActive(f.row.NFSPath); !ok || e.retired.Load() {
+		t.Fatal("the save is not in use any more, but its upload did not end")
 	}
 	f.assertLocalCustody(t)
 	if ids, err := f.spool.Meta().HeldCompletions(); err != nil || len(ids) != 1 || ids[0] != f.row.ID {

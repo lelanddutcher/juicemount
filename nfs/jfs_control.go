@@ -5,16 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 )
 
@@ -33,7 +30,8 @@ var errControlUnsupported = errors.New("juicefs control: folder inode messages n
 // jfsControl talks to the JuiceFS mount through its .control file (or the
 // control lane, see jfsControlLaneFile). A message is written, and the reply
 // follows it in the same open file. On macOS juicefs keeps one control handle
-// per process and control file, so one message per file runs at a time.
+// per process and control file, so one message per file runs at a time. What
+// makes the answer the right one is in jfs_control_wire.go.
 type jfsControl struct {
 	root string
 	// eng is set only on a private control client. Shared FUSE clients never
@@ -42,6 +40,12 @@ type jfsControl struct {
 	// file is the control file in root: ".control", or the lane (below).
 	file string
 	mu   sync.Mutex
+	wire jfsControlWire // guarded by mu
+	// noIDs: the juicefs of the last exchange does not repeat message ids.
+	noIDs atomic.Bool
+	// shortUntil (unix nanoseconds): until then no message of more than one part
+	// is sent, because one did not arrive whole (tryLong).
+	shortUntil atomic.Int64
 	// replyTimeout bounds one exchange; a metadata transaction on a slow
 	// link may need several round trips.
 	replyTimeout time.Duration
@@ -53,12 +57,18 @@ type jfsControl struct {
 	// it while the channel's lock is held.
 	testExchange func(msg []byte, replyLen int) ([]byte, error)
 	testLocked   func(msg []byte, replyLen int) ([]byte, error)
+	// testOpen replaces the control file itself.
+	testOpen func() (controlFile, uint64, error)
 	// testReachable replaces the check that the control file exists.
 	testReachable func() bool
 }
 
 func newJFSControl(root string) *jfsControl {
 	return &jfsControl{root: root, file: ".control", replyTimeout: 60 * time.Second}
+}
+
+func (c *jfsControl) onlyShort() bool {
+	return c != nil && time.Now().UnixNano() < c.shortUntil.Load()
 }
 
 func newEngineJFSControl(root string, eng Engine) *jfsControl {
@@ -119,8 +129,7 @@ func (c *jfsControl) exchangeUntilTimed(msg []byte, maxLen int, want func([]byte
 		return c.fallback.exchangeUntilTimed(msg, maxLen, want, timeout)
 	}
 	reply, wait, hold, err := c.exchangeOwn(msg, maxLen, want, timeout)
-	var notSent *errControlNotSent
-	if c.fallback != nil && errors.As(err, &notSent) && errors.Is(err, fs.ErrNotExist) {
+	if c.fallback != nil && controlFileMissing(err) {
 		// No lane: nothing was sent. Switch to the shared channel for good
 		// only when the mount answers for .control: a mount that is briefly
 		// gone (a juicefs restart) has neither file, and must not turn the
@@ -198,61 +207,19 @@ func (c *jfsControl) controlFile() string {
 // is logged.
 const controlWaitLog = 200 * time.Millisecond
 
-func (c *jfsControl) exchangeLocked(msg []byte, maxLen int, want func([]byte) int, timeout time.Duration) ([]byte, error) {
-	// juicefs keys the macOS control handle by the caller's pid, and FUSE
-	// requests carry the thread's identity on Linux. Keep the whole exchange
-	// on one thread.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	f, err := os.OpenFile(filepath.Join(c.root, c.controlFile()), os.O_RDWR, 0)
-	if err != nil {
-		return nil, &errControlNotSent{err}
-	}
-	defer f.Close()
-	// Never send a message to a plain folder that stands in for a missing
-	// mount (the V2.3 G0 identity rule): it is not juicefs. The device check
-	// answers from fstat; fstatfs would cost juicefs a metadata round trip.
-	var st syscall.Stat_t
-	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
-		return nil, &errControlNotSent{err}
-	}
-	if err := pin.FUSEIdentityCheckDev(uint64(st.Dev)); err != nil { //nolint:unconvert // int32 on Darwin
-		return nil, &errControlNotSent{err}
-	}
-	if _, err := f.Write(msg); err != nil {
-		return nil, err
-	}
-	reply := make([]byte, 0, maxLen)
-	buf := make([]byte, maxLen)
-	deadline := time.Now().Add(timeout)
-	wait := time.Millisecond
-	for len(reply) < want(reply) {
-		n, err := f.Read(buf[:want(reply)-len(reply)])
-		reply = append(reply, buf[:n]...)
-		if n > 0 {
-			continue
+// answersWithoutID reports whether the last exchange was with a juicefs
+// whose answers do not repeat the id of their message (before patch 0044).
+// The engine's socket needs none: a request and its answer are one exchange
+// on one connection.
+func (c *jfsControl) answersWithoutID() bool {
+	if c.eng != nil {
+		if _, direct := c.eng.(*DirectEngine); direct || c.root == "" {
+			return false
 		}
-		if err != nil && err != io.EOF {
-			return nil, err
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("juicefs control: no reply after %s", timeout)
-		}
-		// The reply is written when the transaction ends; poll briefly.
-		time.Sleep(wait)
-		if wait < 20*time.Millisecond {
-			wait *= 2
-		}
+		return sharedJFSControl(c.root).noIDs.Load()
 	}
-	return reply, nil
+	return c.noIDs.Load()
 }
-
-// errControlNotSent: the exchange failed before any byte of the message
-// reached juicefs.
-type errControlNotSent struct{ err error }
-
-func (e *errControlNotSent) Error() string { return e.err.Error() }
-func (e *errControlNotSent) Unwrap() error { return e.err }
 
 func controlHeader(cmd uint32, body int) []byte {
 	msg := make([]byte, 8, 8+body)
@@ -289,7 +256,11 @@ func (c *jfsControl) reserveInodes(n uint32) (first uint64, count uint32, err er
 	if err := controlErrno(reply[0]); err != nil {
 		return 0, 0, err
 	}
-	return binary.BigEndian.Uint64(reply[1:9]), binary.BigEndian.Uint32(reply[9:13]), nil
+	first, count = binary.BigEndian.Uint64(reply[1:9]), binary.BigEndian.Uint32(reply[9:13])
+	if count > n || (count > 0 && (first <= 1 || syntheticInode(first) || syntheticInode(first+uint64(count)-1))) {
+		return 0, 0, &errControlUnknown{fmt.Errorf("%d folder numbers from %d for a request of %d", count, first, n)}
+	}
+	return first, count, nil
 }
 
 // releaseInodes gives back reserved numbers first..first+n-1 that were not
@@ -312,7 +283,11 @@ func (c *jfsControl) releaseInodes(first uint64, n uint32, timeout time.Duration
 	if err := controlErrno(reply[0]); err != nil {
 		return 0, err
 	}
-	return binary.BigEndian.Uint32(reply[1:5]), nil
+	released := binary.BigEndian.Uint32(reply[1:5])
+	if released > n {
+		return 0, &errControlUnknown{fmt.Errorf("%d numbers given back of %d", released, n)}
+	}
+	return released, nil
 }
 
 // mkdirInode creates name in the folder with inode parent, using a number
@@ -376,6 +351,7 @@ const (
 	jfsCreateFilesTimeoutBase = 2 * time.Minute
 	jfsCreateFilesTimeoutRate = 16 << 10
 	jfsCreateFilesBodyBase    = 2
+	jfsNewFileHead            = 8 + 8 + 2 + 2 + 8 + 4 + 1 + 4 // of each file, without its name and bytes
 )
 
 // jfsCreateFilesTimeout bounds one exchange carrying total bytes. The
@@ -452,7 +428,7 @@ func (c *jfsControl) createFiles(files []jfsNewFile) ([]jfsCreated, error) {
 		if len(f.data) > jfsCreateFileMaxBytes {
 			return nil, &errCreateFilesRefused{syscall.EFBIG}
 		}
-		body += 8 + 8 + 2 + 2 + 8 + 4 + 1 + len(f.name) + 4 + len(f.data)
+		body += jfsNewFileHead + len(f.name) + len(f.data)
 		total += len(f.data)
 	}
 	msg := controlHeader(jfsMsgCreateFiles, body)
@@ -491,13 +467,15 @@ func (c *jfsControl) createFiles(files []jfsNewFile) ([]jfsCreated, error) {
 		}
 		return nil, err
 	}
-	if len(reply) >= 1 && reply[0] != jfsCreateFilesReplyMarker {
+	if len(reply) == 1 && syscall.Errno(reply[0]) == syscall.EINVAL {
 		// A juicefs without the message ("unknown message type"): it wrote
 		// nothing.
 		return nil, &errCreateFilesRefused{errControlUnsupported}
 	}
-	if len(reply) != replyLen || int(binary.BigEndian.Uint16(reply[2:4])) != len(files) {
-		return nil, fmt.Errorf("juicefs control: malformed create-files reply")
+	// Anything else that is not the answer to these files says nothing about
+	// them: juicefs may have created them.
+	if len(reply) != replyLen || reply[0] != jfsCreateFilesReplyMarker || int(binary.BigEndian.Uint16(reply[2:4])) != len(files) {
+		return nil, &errControlUnknown{fmt.Errorf("no answer to create-files: %x", reply[:min(len(reply), 16)])}
 	}
 	reply = reply[1:]
 	if err := controlErrno(reply[0]); err != nil {

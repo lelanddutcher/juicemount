@@ -500,6 +500,8 @@ func TestLimitOfRefusedWrites(t *testing.T) {
 				passed.Add(30)
 			}
 			op := a.own("x") // an upload has the name
+			patience := writeTurnPatience
+			writeTurnPatience = 50 * time.Millisecond
 			for range 10 {
 				if st := c.writeOnce(fh, []byte("body")); st != stJukebox {
 					t.Fatalf("a WRITE while the upload has the name: %d", st)
@@ -507,6 +509,7 @@ func TestLimitOfRefusedWrites(t *testing.T) {
 				passed.Add(30)
 			}
 			op.finish(nil)
+			writeTurnPatience = patience
 			for n := range 3 {
 				if st := refuse(fh); st != stJukebox {
 					t.Fatalf("refusal %d after a wait of 5 minutes: %d", n, st)
@@ -1018,7 +1021,7 @@ func TestRepeatedSidecarWriteReachesOnlyItsOwnFile(t *testing.T) {
 	a.replaceThere("._x", []byte("theirs"))
 	a.rowAnew("._x")
 	row := a.store.LookupByPath("._x")
-	h.sidecar.put("._x", []byte("theirs"), row.Mtime.Unix(), row.Size)
+	h.sidecar.put("._x", []byte("theirs"), row.Mtime.UnixNano(), row.Size)
 	if _, ok := h.offlineMetadataSeed("._x"); !ok {
 		t.Fatal("the body is not cached")
 	}

@@ -36,6 +36,16 @@ type WriteAnnouncer interface {
 	AnnounceWrite(offset uint64, count uint32)
 }
 
+// WriteOrderer is a filesystem in which only one WRITE at a time may change a
+// file. WriteTurn waits for the turn of a WRITE to filename. The turn lasts
+// until done is called: over the open, the write, the close and the attributes
+// of the reply. waits is called once if the WRITE has to wait. The error is that
+// of a WRITE that the client sends again; it also ends the wait of a WRITE whose
+// connection is gone, because the client sends that one again too.
+type WriteOrderer interface {
+	WriteTurn(ctx context.Context, filename string, waits func()) (done func(), err error)
+}
+
 func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	w.errorFmt = wccDataErrorFormatter
 	var req writeArgs
@@ -54,12 +64,27 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	var path []string
 	var writtenCount int
 	stability := unstable
+	done := func() {}
+	defer func() { done() }()
 	if err := followRename(userHandle, req.Handle, func(at billy.Filesystem, name []string) (err error) {
 		fs, path = at, name
 		if !billy.CapabilityCheck(fs, billy.WriteCapability) {
 			return &NFSStatusError{NFSStatusROFS, os.ErrPermission}
 		}
-		writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req)
+		if o, ok := fs.(WriteOrderer); ok {
+			turn, err := o.WriteTurn(ctx, fs.Join(path...), w.slot.leave)
+			if err != nil {
+				return nfsStatusErrorFrom(err)
+			}
+			done = turn
+			if err := w.slot.comeBack(ctx); err != nil {
+				return &NFSStatusError{NFSStatusJukebox, err}
+			}
+		}
+		if writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req); err != nil {
+			done() // not while the reason is looked for
+			done = func() {}
+		}
 		return err
 	}); err != nil {
 		return err

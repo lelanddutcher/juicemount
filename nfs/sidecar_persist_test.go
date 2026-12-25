@@ -63,7 +63,7 @@ func TestSidecarPersistLoadsVersionOneSnapshot(t *testing.T) {
 	c := &sidecarCache{enabled: true, m: map[string]*sidecarEntry{}, maxBytes: 1 << 20}
 	c.persistPath = snap
 	c.loadFromDisk()
-	if got, ok := c.get("d/._legacy.mov", 42, int64(len(body))); !ok || string(got) != string(body) {
+	if got, ok := c.get("d/._legacy.mov", 42e9+7, int64(len(body))); !ok || string(got) != string(body) {
 		t.Fatalf("v1 snapshot migration failed: ok=%v bytes=%q", ok, got)
 	}
 }

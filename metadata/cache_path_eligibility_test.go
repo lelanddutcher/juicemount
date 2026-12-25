@@ -355,15 +355,16 @@ func TestCachePathObservationCurrentSeesChangedAncestor(t *testing.T) {
 	if !gate.CachePathObservationCurrent(observed) {
 		t.Fatal("fresh chain refused")
 	}
-	if err := s.Insert(cachePathTestEntry("a", true, 11, 1700000019)); err != nil {
+	// Another folder of the same name. (A new date alone is not a change:
+	// cache_path_folder_date_test.go.)
+	if err := s.Insert(cachePathTestEntry("a", true, 19, 1700000000)); err != nil {
 		t.Fatal(err)
 	}
-	if !gate.CachePathObservationCurrent(observed) {
-		if leaf, ok := s.LookupCachedFileIdentity(retained.Path); !ok || leaf != retained {
-			t.Fatal("test did not keep the leaf identity unchanged")
-		}
-	} else {
+	if gate.CachePathObservationCurrent(observed) {
 		t.Fatal("changed ancestor retained in-flight observation")
+	}
+	if leaf, ok := s.LookupCachedFileIdentity(retained.Path); !ok || leaf != retained {
+		t.Fatal("test did not keep the leaf identity unchanged")
 	}
 }
 

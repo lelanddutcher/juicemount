@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 	"golang.org/x/sys/unix"
 )
@@ -102,7 +104,24 @@ func (h *JuiceMountHandler) cleanupReplacementOwned(ctx context.Context, id int6
 	}
 	// This fast path uses the exact charge established in this store epoch,
 	// never the mere existence of historical cleaned evidence.
-	return s.refundReplacementCleanup(row)
+	if err := s.refundReplacementCleanup(row); err != nil {
+		return err
+	}
+	// Not before: the clean-up starts only while the row is the published one.
+	if v, ok := s.settledDates.LoadAndDelete(id); ok {
+		want := v.(settledDate)
+		if err := h.setServerDate(op, row.NFSPath, want.at, want.inode); err != nil {
+			jmlog.Warn("the date of an offline save was not set", "path", row.NFSPath, "error", err.Error())
+		}
+	}
+	return nil
+}
+
+// settledDate is the date that an application gave an offline save
+// (SpoolEntry.setDate), and the file that the save became.
+type settledDate struct {
+	at    time.Time
+	inode uint64
 }
 
 // finishReplacementCleanup is also called at boot before capacity is rebuilt.
