@@ -115,6 +115,7 @@ var cases = map[string]caseFunc{
 	"longcopy":    caseLongCopy,
 	"inside":      caseInside,
 	"insidekill":  caseInsideKill,
+	"newdatabase": caseNewDatabase,
 
 	"cutduringsave": caseCutDuringSave,
 }

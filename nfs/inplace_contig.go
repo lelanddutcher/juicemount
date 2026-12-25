@@ -361,7 +361,7 @@ func (t *inPlaceTracker) inPlaceReadPlan(path string, off int64) (readPlan, bool
 		contiguousEnd: cend,
 		writtenEnd:    wend,
 		writerActive:  active,
-		isAppleDouble: isAppleDoubleNFSPath(path),
+		isAppleDouble: neverHeld(path),
 	}), true
 }
 
@@ -382,7 +382,7 @@ func (t *inPlaceTracker) inPlaceReadBound(path string, off int64, n int) (limit 
 	if !ok {
 		return n, false
 	}
-	appleDouble := isAppleDoubleNFSPath(path)
+	appleDouble := neverHeld(path)
 	switch planReadAt(off, readPlanInputs{
 		contiguousEnd: cend,
 		writtenEnd:    wend,

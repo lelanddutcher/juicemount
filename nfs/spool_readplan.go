@@ -1,5 +1,7 @@
 package nfs
 
+import "strings"
+
 // READ ROUTING FOR A PARTIALLY-PUNCHED SPOOL FILE (S3).
 //
 // Once the streaming drain punches a drained prefix out of the spool file, that
@@ -68,8 +70,17 @@ type readPlanInputs struct {
 	// writerActive — the writer has touched this entry inside the stall window.
 	writerActive bool
 	// isAppleDouble — ._ sidecars never JUKEBOX-hold (#100); a hold there caused
-	// the ~73s-per-file copy stall.
+	// the ~73s-per-file copy stall. Nor does the other file of neverHeld.
 	isAppleDouble bool
+}
+
+// neverHeld names the files whose unwritten parts are read as zeros, as on any server:
+// the "._" files (#100), and the "-shm" file of an SQLite database. SQLite reserves that
+// one by writing the last byte of each page, and reads the pages at once: they are its
+// memory, and zeros are what it expects. Held, each new database with a journal of the
+// kind WAL took more than 90 s to open.
+func neverHeld(name string) bool {
+	return isAppleDoubleNFSPath(name) || strings.HasSuffix(name, "-shm")
 }
 
 // planReadAt classifies a read of one offset.
