@@ -772,12 +772,12 @@ func TestManyFoldersAndABusyTeammate(t *testing.T) {
 			l.tree.del(uint64(1000+i), "x.mov")
 		}
 		l.up()
-		for s := range 300 { // 90 s
+		for s := range 900 { // 90 s
 			for i := range 3 {
 				l.tree.put(uint64(20+i), "busy.mov", feedChild{inode: uint64(30 + i), size: int64(s + 1)})
 				l.co.add(uint64(20 + i))
 			}
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
 		}
 		if n := scans() - before; n != 1 {
 			t.Errorf("%d SCANs after one cut", n)
@@ -946,24 +946,22 @@ func TestPaceIsMeasuredOnALargeRead(t *testing.T) {
 		t.Errorf("a whole read took %s", took)
 	}
 	// At the office a SCAN is quick. That is no measure for the way home, also
-	// when the Mac leaves while it reads.
-	for _, leaves := range []bool{false, true} {
+	// when the Mac leaves or arrives while it reads.
+	for _, wan := range [][2]string{{"0", "0"}, {"0", "1"}, {"1", "0"}} {
 		rc.scanReadTook.Store(0)
-		t.Setenv("JM_WAN_MODE", "0")
-		if near := !onFarLink(); !near {
-			t.Fatal("the link is not near")
+		t.Setenv("JM_WAN_MODE", wan[0])
+		if onFarLink() != (wan[0] == "1") {
+			t.Fatal("the link is not as the test wants it")
 		}
 		rc.testScanBatch = func(context.Context, string, string) ([]string, error) {
-			if leaves {
-				t.Setenv("JM_WAN_MODE", "1")
-			}
+			t.Setenv("JM_WAN_MODE", wan[1])
 			return []string{"0"}, nil
 		}
 		if err := rc.SyncOnce(); err != nil {
 			t.Fatal(err)
 		}
 		if took := rc.scanReadTook.Load(); took != 0 {
-			t.Errorf("leaves %v: a read on a near link counts", leaves)
+			t.Errorf("%v: a read on a near link counts", wan)
 		}
 	}
 }
@@ -1149,8 +1147,12 @@ func TestMountThatIsLateIsAskedAgainSoon(t *testing.T) {
 // the mount about namesPerRead of them. It ends by itself, also when the mount
 // goes on showing some.
 func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
-	for _, outage := range []bool{false, true} {
-		t.Run(fmt.Sprintf("in the minute=%v", outage), func(t *testing.T) {
+	for _, kind := range []string{"at any time", "in the minute", "the list comes in the order of the names"} {
+		t.Run(kind, func(t *testing.T) {
+			outage := kind == "in the minute"
+			if kind == "the list comes in the order of the names" { // and the ones that must stay are the first
+				t.Setenv("JM_SERVE_FROM_SQLITE", "1")
+			}
 			const missing, shown = 3*namesPerRead + 50, namesPerRead + 20
 			l := newFeedLab(t)
 			name := func(i int) string { return fmt.Sprintf("f%04d.mov", i) }
@@ -1254,16 +1256,26 @@ func TestScanOfAnUnchangedServerMovesNoDate(t *testing.T) {
 			}
 		})
 	}
-	// Another name for a file is a change.
+	// Another name for a file is a change, and so is a rename, also back to a
+	// name that the file had before.
 	l := newFeedLab(t)
 	l.start()
-	before := l.rc.store.DirectoryVisibilityMtime(".", time.Time{})
-	l.tree.put(1, "h1.mov", feedChild{inode: 11, size: 100})
-	if err := l.rc.SyncOnce(); err != nil {
-		t.Fatal(err)
-	}
-	if !l.rc.store.DirectoryVisibilityMtime(".", time.Time{}).After(before) {
-		t.Error("a second name for a file did not move the date")
+	date := func() time.Time { return l.rc.store.DirectoryVisibilityMtime(".", time.Time{}) }
+	for _, step := range []struct{ what, comes, goes string }{
+		{"a second name for a file", "h1.mov", ""}, {"a rename", "h2.mov", "h1.mov"}, {"and back", "h1.mov", "h2.mov"},
+	} {
+		if step.goes != "" { // the first name is in another folder
+			l.tree.del(10, "a.mov")
+			l.tree.del(1, step.goes)
+		}
+		l.tree.put(1, step.comes, feedChild{inode: 11, size: 100})
+		before := date()
+		if err := l.rc.SyncOnce(); err != nil {
+			t.Fatal(err)
+		}
+		if !date().After(before) {
+			t.Errorf("%s did not move the date", step.what)
+		}
 	}
 }
 
@@ -1417,7 +1429,14 @@ func TestFileRefreshDoesNotWaitForTheMount(t *testing.T) {
 			l.sees("media/b.mov", 5)
 			driveNetprofileHighLatency(t)
 			asked, answer := make(chan struct{}), make(chan struct{})
-			mountSays(t, l, func(string) (os.FileInfo, error) { close(asked); <-answer; return nil, os.ErrNotExist })
+			var questions atomic.Int32
+			mountSays(t, l, func(string) (os.FileInfo, error) {
+				if questions.Add(1) == 1 {
+					close(asked)
+				}
+				<-answer
+				return nil, os.ErrNotExist
+			})
 			none := requeueFunc(func(uint64) {})
 			l.rc.keyspaceRequeue.Store(&none)
 			l.tree.del(10, "a.mov")
@@ -1447,8 +1466,9 @@ func TestFileRefreshDoesNotWaitForTheMount(t *testing.T) {
 			if e := l.rc.store.LookupByPath("media/b.mov"); e == nil || e.Size != 6 {
 				t.Errorf("the refreshed file: %v", e)
 			}
-			if gone := l.rc.store.LookupByPath("media/a.mov") == nil; gone == other {
-				t.Errorf("the deleted file is gone: %v", gone)
+			gone := l.rc.store.LookupByPath("media/a.mov") == nil
+			if sameRead := gone && questions.Load() == 1; sameRead == other {
+				t.Errorf("the deleted file is gone: %v, after %d questions", gone, questions.Load())
 			}
 		})
 	}

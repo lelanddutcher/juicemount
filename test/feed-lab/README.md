@@ -52,8 +52,8 @@ mount remembers them for a minute.
 
 Right means: news within 30 s and deletions within 90 s in every round, and
 "names lost" is 0. Lost are files that nobody deleted and a file with an unsent
-save. A deletion is gone within 30 s when the volume keeps a trash and nobody
-asked for the name in the last minute.
+save. A deletion is gone within 30 s when the volume keeps a trash, nobody asked
+for the name in the last minute, and the folder still has other files.
 
 `JM_LAB_RESPPROXY=/path/jm-respproxy` puts the server's real proxy between the
 clients and Redis. `JM_LAB_JUICEFS_IMAGE` is any Alpine image with `juicefs` and `fuse3`.
