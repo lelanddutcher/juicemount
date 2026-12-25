@@ -40,6 +40,7 @@ type ComponentStatus struct {
 	// mount or an absent one. Keep reporting unhealthy, but do not recover
 	// from this uncertainty. Unexported to preserve the public status shape.
 	nfsObserverUnavailable bool
+	nfsWentSilent          bool          // not mounted, and it had not answered this look
 	began                  time.Duration // awakeSoFar when an NFS look began
 }
 
@@ -386,8 +387,11 @@ func (m *HealthMonitor) Start() {
 	// Run an initial check immediately.
 	m.runChecks(ctx)
 
+	var watch sync.WaitGroup
+	watch.Go(func() { m.watchForUnmount(ctx) })
 	go func() {
 		defer close(m.done)
+		defer watch.Wait()
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -1242,7 +1246,7 @@ func (m *HealthMonitor) logWedgeDiagnostics(reason string) {
 	)
 }
 
-// checkNFS verifies both the mount-point stat and kernel mount-table entry.
+// checkNFS verifies the kernel mount-table entry, then the mount-point stat.
 // The combined probe is time-bounded; the last observed phase identifies
 // how far the worker progressed without changing the health decision.
 func (m *HealthMonitor) checkNFS() ComponentStatus {
@@ -1274,8 +1278,24 @@ func (m *HealthMonitor) checkNFSWithProbe(deps nfsProbeDeps, timeout time.Durati
 
 	done := make(chan ComponentStatus, 1)
 	var phase atomic.Uint32
+	phase.Store(nfsProbeMountTable)
 	go func() {
 		defer close(workerDone)
+		// The kernel's list first. A stat can hang for as long as an unmount runs,
+		// and macOS takes the mount out of its list when the unmount begins. A plain
+		// directory left behind after an unmount also stats fine (LB-2). On a
+		// table-read failure report stale rather than not-mounted so the UI doesn't
+		// offer a Mount Now that would fail against a busy mount point.
+		mounted, err := deps.mountTable(m.cfg.NFSMountPoint, timeout)
+		if err != nil {
+			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("stale: mount table unreadable: %v", err), nfsObserverUnavailable: true}
+			return
+		}
+		if !mounted {
+			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: nfsMsgNotMounted}
+			return
+		}
+		phase.Store(nfsProbeStat)
 		if _, err := deps.stat(m.cfg.NFSMountPoint); err != nil {
 			if os.IsNotExist(err) {
 				// Mount-point directory gone — nothing is mounted there.
@@ -1287,22 +1307,6 @@ func (m *HealthMonitor) checkNFSWithProbe(deps nfsProbeDeps, timeout time.Durati
 			}
 			jmlog.Debug("nfs stat failed", "mount_point", m.cfg.NFSMountPoint, "error", err.Error())
 			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("stale: %v", err)}
-			return
-		}
-		// A successful stat is NOT enough: a plain directory left behind
-		// after an unmount stats fine too. Verify the kernel mount table
-		// actually lists the path (LB-2). Bounded — getfsstat can hang on
-		// a wedged entry; on table-read failure report stale rather than
-		// not-mounted so the UI doesn't offer a Mount Now that would fail
-		// against a busy mount point.
-		phase.Store(nfsProbeMountTable)
-		mounted, err := deps.mountTable(m.cfg.NFSMountPoint, timeout)
-		if err != nil {
-			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("stale: mount table unreadable: %v", err), nfsObserverUnavailable: true}
-			return
-		}
-		if !mounted {
-			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: nfsMsgNotMounted}
 			return
 		}
 		done <- ComponentStatus{Healthy: true, LastCheck: now, Message: "ok"}
@@ -1320,6 +1324,10 @@ func (m *HealthMonitor) checkNFSWithProbe(deps nfsProbeDeps, timeout time.Durati
 		if phase.Load() == nfsProbeMountTable {
 			observedPhase = "mount_table"
 			message = "unresponsive (mount table timeout)"
+		} else if mounted, err := deps.mountTable(m.cfg.NFSMountPoint, timeout); err == nil && !mounted {
+			// The mount left the list during a stat without an answer: an unmount
+			// began, and the stat waits for its end, or macOS has given it up.
+			return ComponentStatus{Healthy: false, LastCheck: now, Message: nfsMsgNotMounted, nfsWentSilent: true}, workerDone
 		}
 		// #89 online busy-suppression (same rationale as checkFUSE): an NFS stat
 		// that TIMES OUT while a heavy ingest is draining is the drain saturating

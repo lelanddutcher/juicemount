@@ -149,7 +149,7 @@ enum AppIsolation {
 extension AppIsolation.Scope {
     private func withPrivateFile<T>(_ path: String, _ body: (Int32, String) throws -> T) throws -> T {
         try requireChild(path)
-        guard URL(fileURLWithPath: path).deletingLastPathComponent().path == root.path else {
+        guard URL(fileURLWithPath: path, isDirectory: false).deletingLastPathComponent().path == root.path else {
             throw AppIsolation.Failure.invalid("private state must be directly under the isolation root")
         }
         let dir = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -160,7 +160,7 @@ extension AppIsolation.Scope {
               info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o777 == 0o700 else {
             throw AppIsolation.Failure.invalid("private root ownership or mode changed")
         }
-        return try body(dir, URL(fileURLWithPath: path).lastPathComponent)
+        return try body(dir, (path as NSString).lastPathComponent)
     }
 
     private func validateState(_ info: stat) throws {

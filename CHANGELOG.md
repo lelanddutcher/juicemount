@@ -337,6 +337,18 @@
   JuiceMount now gives each step the time it needs, and its service starts the
   volume again, with pauses, until it is on or you stop it. The message names the
   true reason, and it blames the settings only when the server refused them.
+- **An eject in Finder ends in seconds while the server is away.** A program that
+  waited for room in the full local buffer held the eject for four to five
+  minutes, and then the volume came back by itself. JuiceMount now hears of the
+  eject before it begins and ends that wait. An ejected volume stays away until
+  Mount Now, the next start of the app or a login. A volume that macOS drops by
+  itself still comes back.
+- **The menu opens while the volume does not answer, also with a pinned folder.**
+  The menu looked at the volume to show the folder's name, and it hung. No window
+  of the app asks the volume on its main thread now.
+- On a small screen the lists of the menu scroll, and the buttons stay in view.
+- A Quit that JuiceMount's storage engine does not answer is refused after about
+  90 seconds. It took three minutes.
 - **The menu says when the volume does not answer.** It showed "Healthy" before.
   The health details have a line "Volume". The menu also keeps up while a
   message of JuiceMount is open.

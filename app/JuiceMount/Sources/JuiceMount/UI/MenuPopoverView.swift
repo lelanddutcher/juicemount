@@ -85,11 +85,21 @@ struct MenuPopoverView: View {
     private static let healthQuery = OneAtATime()
     private static let leaseQuery = OneAtATime()
 
+    @State private var heightLimit = Self.roomForMenu()
+
+    /// The height of the screen with the menu bar that was clicked, less the edge and
+    /// the arrow of the popover.
+    private static func roomForMenu() -> CGFloat {
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        return (screen?.visibleFrame.height ?? 768) - 24
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        MenuColumn(limit: heightLimit - 16) { // 16: the padding below
             warmupCard
             header
             Divider()
+        } lists: {
             volumeSection
             activitySection
             Divider()
@@ -108,6 +118,7 @@ struct MenuPopoverView: View {
                 Divider()
                 pendingUploadsSection
             }
+        } buttons: {
             Divider()
             actionsSection
         }
@@ -115,6 +126,7 @@ struct MenuPopoverView: View {
         .padding(.vertical, 8)
         .background(.ultraThinMaterial)
         .onAppear {
+            heightLimit = Self.roomForMenu()
             refreshCacheStatus()
             refreshDiskSpace()
             cacheTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
@@ -529,7 +541,7 @@ struct MenuPopoverView: View {
                 .volumeAvailableCapacityForImportantUsageKey,
                 .volumeTotalCapacityKey,
             ]
-            let v = try? URL(fileURLWithPath: "/").resourceValues(forKeys: keys)
+            let v = try? URL(fileURLWithPath: "/", isDirectory: true).resourceValues(forKeys: keys)
             DispatchQueue.main.async {
                 diskSpaceInFlight = false
                 guard let v else { return }
@@ -869,7 +881,7 @@ struct MenuPopoverView: View {
                     alert.addButton(withTitle: "Reveal in Finder")
                     alert.addButton(withTitle: "OK")
                     if alert.runModal() == .alertFirstButtonReturn {
-                        NSWorkspace.shared.activateFileViewerSelecting([destination])
+                        VolumePath.reveal([destination])
                     }
                 }
             } catch {
@@ -1040,7 +1052,7 @@ struct MenuPopoverView: View {
                                 Image(systemName: entryIcon(e))
                                     .foregroundStyle(entryColor(e))
                                     .font(.caption2)
-                                Text(URL(fileURLWithPath: e.path).lastPathComponent)
+                                Text(VolumePath.name(e.path))
                                     .font(.caption2)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
@@ -1407,11 +1419,20 @@ struct MenuPopoverView: View {
     /// .app, .bundle etc. behave like directories (some video assets
     /// arrive as packages from FCP / DaVinci).
     private func pickFolderToPin() {
+        let mountPoint = server.preferences.mountPoint
+        VolumePath.whenAnswering(mountPoint) {
+            pickFolderToPin(from: VolumePath.url(mountPoint, isDirectory: true))
+        } otherwise: {
+            pickFolderToPin(from: URL(fileURLWithPath: "/Volumes", isDirectory: true))
+        }
+    }
+
+    private func pickFolderToPin(from folder: URL) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.directoryURL = URL(fileURLWithPath: server.preferences.mountPoint)
+        panel.directoryURL = folder
         panel.message = "Select folder(s) to pre-cache for offline use."
         panel.prompt = "Pin"
         // treatsFilePackagesAsDirectories lets us descend into video-
@@ -1636,7 +1657,7 @@ struct MenuPopoverView: View {
             Image(systemName: "arrow.down.circle.fill")
                 .foregroundStyle(.blue)
                 .frame(width: 12)
-            Text(URL(fileURLWithPath: cacheStatus.live.CurrentFile).lastPathComponent)
+            Text(VolumePath.name(cacheStatus.live.CurrentFile))
                 .font(.caption2.monospaced())
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -1658,7 +1679,7 @@ struct MenuPopoverView: View {
                     ProgressView()
                         .controlSize(.mini)
                         .frame(width: 12)
-                    Text(URL(fileURLWithPath: s.root).lastPathComponent)
+                    Text(VolumePath.name(s.root))
                         .font(.caption2.monospaced())
                         .lineLimit(1)
                     Spacer()
@@ -1679,7 +1700,7 @@ struct MenuPopoverView: View {
                     Image(systemName: "pin.fill")
                         .foregroundStyle(.orange)
                         .font(.caption2)
-                    Text(URL(fileURLWithPath: root.Root).lastPathComponent)
+                    Text(VolumePath.name(root.Root))
                         .font(.caption2.monospaced())
                         .lineLimit(1)
                     Spacer()
@@ -1700,7 +1721,7 @@ struct MenuPopoverView: View {
                     // tab-navigators can reach this control (vs .plain
                     // which suppresses the focus ring entirely).
                     .buttonStyle(.borderless)
-                    .help("Un-pin \(URL(fileURLWithPath: root.Root).lastPathComponent)")
+                    .help("Un-pin \(VolumePath.name(root.Root))")
                 }
             }
             if cacheStatus.roots.count > 3 {
@@ -2266,8 +2287,7 @@ struct MenuPopoverView: View {
                 systemImage: "folder",
                 disabled: !isRunningLike,
                 action: {
-                    let url = URL(fileURLWithPath: server.preferences.mountPoint)
-                    NSWorkspace.shared.open(url)
+                    VolumePath.open(VolumePath.url(server.preferences.mountPoint, isDirectory: true))
                 }
             )
 
@@ -2455,7 +2475,7 @@ struct MenuPopoverView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Unmounts the volume and kills the JuiceFS daemon. Next Start may prompt for your password to re-mount. Use \"Stop mount and finish sync\" if you'll restart soon." + stopEverythingSpoolWarning)
+                Text("Unmounts the volume and kills the JuiceFS daemon. The next Start asks for your password only if the volume has a new name. Use \"Stop mount and finish sync\" if you'll restart soon." + stopEverythingSpoolWarning)
             }
         }
     }

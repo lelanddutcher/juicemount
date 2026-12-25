@@ -200,6 +200,8 @@ jobs:
           JM_NET_NAS_ROUTE: 192.0.2.0/24
         run: |
           bash test/lifecycle/test_run.sh
+          python3 scripts/check-volume-paths.py
+          python3 scripts/test_check_volume_paths.py
           find scripts server/scripts test -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
           node --check internal/manager/static/app.js
           docker compose -f server/docker-compose.yml config --quiet
@@ -358,6 +360,9 @@ jobs:
         run: |
           export JM_DEAD_MOUNT_PROBE="$PWD/build/JuiceMount.app/Contents/MacOS/juicemount-mount-probe"
           go test -count=1 -v -timeout 9m -run '^TestMacOSCallsAGivenUpMountDead$' ./cmd/juicemount-mount-probe
+      - name: An eject while the server is away, a volume that comes back, and the menu, on the real kernel
+        timeout-minutes: 12
+        run: bash scripts/mac-volume-tests.sh "$PWD/build/JuiceMount.app/Contents/MacOS/juicemount-mount-probe"
       - name: The eject helper's lines are in the system log
         run: |
           export JM_SYSLOG_MARK="probe-$RANDOM-$RANDOM"
@@ -401,6 +406,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/main-loop-probe" \
             app/JuiceMount/Tests/MainLoopProbe.swift app/JuiceMount/Sources/JuiceMount/Core/MainLoop.swift
           "$scratch/main-loop-probe"
+          swiftc -parse-as-library -o "$scratch/menu-column-probe" \
+            app/JuiceMount/Tests/MenuColumnProbe.swift app/JuiceMount/Sources/JuiceMount/UI/MenuColumn.swift
+          "$scratch/menu-column-probe"
           swiftc -parse-as-library -o "$scratch/control-fetch-probe" \
             app/JuiceMount/Tests/ControlFetchProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ControlFetch.swift
           "$scratch/control-fetch-probe"
