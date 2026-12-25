@@ -23,8 +23,9 @@ import (
 // no other answer of Redis is younger than 4 seconds. That is enough to refuse new
 // work, but a server that only pauses for some seconds answers a call that waits. So
 // this file asks goneLooks more times in the next goneLook, and one answer to any
-// question is enough to leave the calls alone. In all, the server has then been
-// silent for more than 4 seconds.
+// question is enough to leave the calls alone. So calls end when for about 5 seconds no
+// answer came within 1.7 s. That is not silence: a server that answers each question, but
+// needs longer than that for each, is taken for gone too.
 
 const (
 	goneLook  = 1700 * time.Millisecond // with the file and its reader, an ended call within 2 s
@@ -71,6 +72,8 @@ func (r *Reachability) EndCallsWhenGone(path string) {
 	})
 }
 
+var writeGoneFile = os.WriteFile // tests: a slow disk
+
 type goneFile struct {
 	path string
 	r    *Reachability
@@ -110,10 +113,10 @@ func (g *goneFile) lost() {
 			}
 		}
 		if ctx.Err() == nil {
-			jmlog.Warn("the server gave no sign for more than 4 seconds; calls that wait for it end now", "target", g.r.target)
+			jmlog.Warn("the server gave no answer in time for about 5 seconds; calls that wait for it end now", "target", g.r.target)
 		}
 		for ctx.Err() == nil {
-			if err := os.WriteFile(g.path, []byte("the server is gone\n"), 0o600); err != nil {
+			if err := writeGoneFile(g.path, []byte("the server is gone\n"), 0o600); err != nil {
 				jmlog.Warn("cannot tell juicefs that the server is gone; its calls wait", "error", err.Error())
 			}
 			select {
