@@ -4,10 +4,11 @@ import os.log
 
 /// Bundles the artifacts a support engineer needs to triage a JuiceMount
 /// install into a single zip: app + JuiceFS logs, control-plane snapshots,
-/// FileProvider/pluginkit state, mount/df state, and a small system
-/// summary. Best-effort: every step is wrapped so one failing tool doesn't
-/// torpedo the whole export. Failures are recorded in `errors.txt` inside
-/// the zip.
+/// our own plug-ins, mount/df state, and a small system summary.
+/// Best-effort: every step is wrapped so one failing tool doesn't torpedo
+/// the whole export. Failures are recorded in `errors.txt` inside the zip.
+/// The steps run side by side and each one has a time limit, so the export
+/// ends within 60 s. No step asks the volume anything.
 ///
 /// Usage:
 ///     let exporter = DiagnosticsExporter()
@@ -26,6 +27,10 @@ public final class DiagnosticsExporter {
     /// control-plane snapshot — exactly the configs where support needs them.
     /// Callers pass preferences.metricsAddr (captured on MainActor).
     private let metricsAddr: String
+
+    /// Test/diagnostics-exporter-canary.swift puts stand-ins here: the path of a
+    /// tool to the file that runs in its place.
+    var toolStandIns: [String: String] = [:]
 
     public init(metricsAddr: String = "127.0.0.1:11050") {
         self.metricsAddr = metricsAddr
@@ -68,34 +73,39 @@ public final class DiagnosticsExporter {
         }
 
         // 2. Collect each artifact. Each helper records its own error
-        //    into `errors` rather than throwing.
-        collectAppLog(into: stageRoot, errors: &errors)
-        collectJuiceFSLog(into: stageRoot, errors: &errors)
-        collectHTTPSnapshot(path: "/metrics",
-                            file: "metrics.json",
-                            into: stageRoot, errors: &errors)
-        collectHTTPSnapshot(path: "/cache-status",
-                            file: "cache-status.json",
-                            into: stageRoot, errors: &errors)
-        // Spool state (pending/in-progress/drain queue) — the write-spool + NFS
-        // in/out-node work's live snapshot, so a diagnostics bundle shows the
-        // drain backlog alongside the spool: COMMIT/JUKEBOX/drain log lines.
-        collectHTTPSnapshot(path: "/spool",
-                            file: "spool.json",
-                            into: stageRoot, errors: &errors)
-        collectCommand(["/usr/bin/pluginkit", "-m"],
-                       file: "pluginkit.txt",
-                       into: stageRoot, errors: &errors)
-        collectFileProviderDump(into: stageRoot, errors: &errors)
-        collectCommand(["/bin/df", "-h", "/"],
-                       file: "df.txt",
-                       into: stageRoot, errors: &errors)
-        collectMount(into: stageRoot, errors: &errors)
-        collectCommand(["/usr/sbin/nfsstat", "-m"],
-                       file: "nfsstat.txt",
-                       into: stageRoot, errors: &errors)
-        collectHelperLog(into: stageRoot, errors: &errors)
-        collectSystemInfo(into: stageRoot, errors: &errors)
+        //    into `errors` rather than throwing. Side by side: one step that
+        //    hangs costs its own limit and no more.
+        var collectors: [(inout [String]) -> Void] = [
+            { self.collectAppLog(into: stageRoot, errors: &$0) },
+            { self.collectJuiceFSLog(into: stageRoot, errors: &$0) },
+            { self.collectPlugins(into: stageRoot, errors: &$0) },
+            { self.collectVolumes(into: stageRoot, errors: &$0) },
+            { self.collectCommand([Self.nfsstatTool(exists: FileManager.default.isExecutableFile(atPath:)), "-m"],
+                                  file: "nfsstat.txt", into: stageRoot, errors: &$0) },
+            { self.collectHelperLog(into: stageRoot, errors: &$0) },
+            { self.collectSystemInfo(into: stageRoot, errors: &$0) },
+        ]
+        // /spool is the write spool's live state (pending, in progress, drain
+        // queue): the drain backlog beside the COMMIT/JUKEBOX lines of the log.
+        for (path, file) in [("/metrics", "metrics.json"), ("/cache-status", "cache-status.json"),
+                             ("/spool", "spool.json")] {
+            collectors.append { self.collectHTTPSnapshot(path: path, file: file, into: stageRoot, errors: &$0) }
+        }
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var found = [[String]](repeating: [], count: collectors.count)
+        for (index, collect) in collectors.enumerated() {
+            // A queue of its own: each step blocks while it waits.
+            DispatchQueue(label: "diag.collect.\(index)").async(group: group) {
+                var own: [String] = []
+                collect(&own)
+                lock.lock()
+                found[index] = own
+                lock.unlock()
+            }
+        }
+        group.wait()
+        errors += found.flatMap { $0 }
 
         // Write any errors.txt last so it captures everything above.
         if !errors.isEmpty {
@@ -114,7 +124,7 @@ public final class DiagnosticsExporter {
         let dittoResult = runProcess(launchPath: "/usr/bin/ditto",
                                      args: ["-c", "-k", "--keepParent",
                                             stageRoot.path, tmpZip.path],
-                                     timeout: 60)
+                                     timeout: 15)
         if dittoResult.exitCode != 0 {
             throw ExportError.zipFailed(
                 "ditto exit=\(dittoResult.exitCode): \(dittoResult.stderr)"
@@ -146,12 +156,10 @@ public final class DiagnosticsExporter {
         let logURL = logDir.appendingPathComponent("juicemount.log")
         let dest = stage.appendingPathComponent("juicemount.log")
         do {
-            try copyRedactedLog(of: logURL, to: dest, maxBytes: 4 * 1024 * 1024)
+            try copyRedactedLog(of: logURL, to: dest, maxBytes: 5 * 1024 * 1024)
         } catch {
             errors.append("juicemount.log: \(error.localizedDescription)")
         }
-        // Keep bounded complete segments. A partial tail can lose the label
-        // belonging to a multiline credential value, so oversized logs omit.
         for i in 1...5 {
             let backup = logDir.appendingPathComponent("juicemount.log.\(i)")
             guard FileManager.default.fileExists(atPath: backup.path) else { continue }
@@ -239,44 +247,104 @@ public final class DiagnosticsExporter {
         }
     }
 
-    private func collectFileProviderDump(into stage: URL,
-                                         errors: inout [String]) {
-        // fileproviderctl dump can be very long; cap to first 200 lines.
-        // The binary lives in /usr/bin on modern macOS.
-        let dest = stage.appendingPathComponent("fileproviderctl-dump.txt")
-        let result = runProcess(launchPath: "/usr/bin/fileproviderctl",
-                                args: ["dump"],
-                                timeout: 15)
-        if result.exitCode != 0 && result.stdout.isEmpty {
-            errors.append("fileproviderctl: exit=\(result.exitCode) \(result.stderr)")
-        }
-        let lines = result.stdout.split(separator: "\n",
-                                        omittingEmptySubsequences: false)
-        let head = lines.prefix(200).joined(separator: "\n")
-        try? writeRedacted(head, to: dest, maxBytes: 1 * 1024 * 1024)
+    /// Only our own plug-ins. The others are the person's business, and their
+    /// names alone made the marker rules leave the whole list out.
+    private func collectPlugins(into stage: URL, errors: inout [String]) {
+        let result = runProcess(launchPath: "/usr/bin/pluginkit", args: ["-m"], timeout: 10)
+        if result.exitCode != 0 { errors.append("pluginkit.txt: exit=\(result.exitCode)") }
+        // No list is not a list of none.
+        let list = result.exitCode != 0 && result.stdout.isEmpty ? "(pluginkit did not answer)\n" : Self.ownPlugins(result.stdout)
+        try? writeRedacted(list,
+                           to: stage.appendingPathComponent("pluginkit.txt"), maxBytes: 1 * 1024 * 1024)
     }
 
-    private func collectMount(into stage: URL, errors: inout [String]) {
-        let dest = stage.appendingPathComponent("mount.txt")
-        let result = runProcess(launchPath: "/sbin/mount",
-                                args: [],
-                                timeout: 5)
-        if result.exitCode != 0 {
-            errors.append("mount: exit=\(result.exitCode) \(result.stderr)")
+    static func ownPlugins(_ listing: String) -> String {
+        let lines = listing.split(separator: "\n").map(String.init)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        // "+    com.example.name(1.0)": the first character is the user's choice.
+        let own = lines.filter { line in
+            let id = line.drop { " \t+-!=?".contains($0) }
+            return id.hasPrefix("com.juicemount.") || id.hasPrefix("com.lelanddutcher.")
         }
-        // Filter to lines mentioning our mounts. Case-insensitive match.
-        let needles = ["juicemount", "juicefs", "zpool"]
-        let filtered = result.stdout
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .filter { line in
-                let l = line.lowercased()
-                return needles.contains { l.contains($0) }
+        return (own + ["(\(lines.count - own.count) other plug-ins of this Mac are not listed)"])
+            .joined(separator: "\n") + "\n"
+    }
+
+    /// macOS has nfsstat in /usr/bin. The old place stays as a second try.
+    static func nfsstatTool(exists: (String) -> Bool) -> String {
+        ["/usr/bin/nfsstat", "/usr/sbin/nfsstat"].first(where: exists) ?? "/usr/bin/nfsstat"
+    }
+
+    /// mount.txt and df.txt. Neither asks a volume: `mount` reads the list the
+    /// kernel holds, and `df -n` the figures the kernel already has, so a dead
+    /// volume cannot stop the export.
+    private func collectVolumes(into stage: URL, errors: inout [String]) {
+        let mounts = runProcess(launchPath: "/sbin/mount", args: [], timeout: 5)
+        if mounts.exitCode != 0 {
+            errors.append("mount: exit=\(mounts.exitCode) \(mounts.stderr)")
+        }
+        let report = Self.mountReport(mounts.stdout)
+        let listed = mounts.exitCode != 0 && mounts.stdout.isEmpty ? "(mount did not answer)\n" : report.text
+        try? writeRedacted(listed, to: stage.appendingPathComponent("mount.txt"), maxBytes: 1 * 1024 * 1024)
+        let df = runProcess(launchPath: "/bin/df", args: ["-h", "-n"], timeout: 5)
+        if df.exitCode != 0 && df.stdout.isEmpty {
+            errors.append("df.txt: exit=\(df.exitCode) \(df.stderr)")
+        }
+        try? writeRedacted(Self.dfReport(df.stdout, mountPoints: ["/"] + report.ownMountPoints),
+                           to: stage.appendingPathComponent("df.txt"), maxBytes: 1 * 1024 * 1024)
+    }
+
+    /// Lines of `mount`: "source on /path (type, options)". Every NFS and FUSE
+    /// volume and every one served by this Mac; of the others only the number.
+    /// Each line stands alone, so a line with a marker goes and the others stay.
+    static func mountReport(_ listing: String) -> (text: String, ownMountPoints: [String]) {
+        var shown: [String] = []
+        var own: [String] = []
+        var others = 0
+        var unsafe = 0
+        for line in listing.split(separator: "\n").map(String.init) {
+            guard let on = line.range(of: " on "),
+                  let open = line.range(of: " (", options: .backwards), on.upperBound <= open.lowerBound else {
+                others += 1
+                continue
             }
-            .joined(separator: "\n")
-        let body = filtered.isEmpty
-            ? "(no juicemount/juicefs/zpool mounts found)\n"
-            : filtered + "\n"
-        try? writeRedacted(body, to: dest, maxBytes: 1 * 1024 * 1024)
+            var source = String(line[..<on.lowerBound])
+            let type = line[open.upperBound...].prefix { $0 != "," && $0 != ")" }
+            // "//user@host/share": the account name is not needed.
+            if source.hasPrefix("//"), let at = source.range(of: "@", options: .backwards) {
+                source = "//" + source[at.upperBound...]
+            }
+            let host = source.hasPrefix("//") ? source.dropFirst(2) : source[...]
+            let thisMac = ["127.0.0.1", "localhost", "[::1]"].contains { name in
+                host == name || host.hasPrefix(name + ":") || host.hasPrefix(name + "/")
+            }
+            guard thisMac || ["nfs", "macfuse", "osxfuse", "fusefs"].contains(String(type)) else {
+                others += 1
+                continue
+            }
+            let entry = source + line[on.lowerBound...]
+            guard !CredentialMarkers.found(in: entry) else {
+                unsafe += 1
+                continue
+            }
+            shown.append(entry)
+            let name = entry.lowercased()
+            if thisMac || name.contains("juicefs") || name.contains("juicemount") {
+                own.append(String(line[on.upperBound..<open.lowerBound]))
+            }
+        }
+        var text = shown.isEmpty ? "(no NFS or FUSE volume is mounted)\n" : shown.joined(separator: "\n") + "\n"
+        text += "(\(others) other volumes are not listed)\n"
+        if unsafe > 0 { text += "(\(unsafe) lines left out: a word in them could belong to a login)\n" }
+        return (text, own)
+    }
+
+    static func dfReport(_ listing: String, mountPoints: [String]) -> String {
+        let lines = listing.split(separator: "\n").map(String.init)
+        let rows = lines.dropFirst().filter { line in
+            mountPoints.contains { line.hasSuffix(" " + $0) } && !CredentialMarkers.found(in: line)
+        }
+        return (lines.prefix(1) + rows).joined(separator: "\n") + "\n"
     }
 
     private func collectCommand(_ argv: [String],
@@ -287,7 +355,7 @@ public final class DiagnosticsExporter {
         let dest = stage.appendingPathComponent(file)
         let result = runProcess(launchPath: argv[0],
                                 args: Array(argv.dropFirst()),
-                                timeout: 15)
+                                timeout: 10)
         if result.exitCode != 0 && result.stdout.isEmpty {
             errors.append("\(file): exit=\(result.exitCode) \(result.stderr)")
         }
@@ -296,7 +364,7 @@ public final class DiagnosticsExporter {
 
     private func collectHelperLog(into stage: URL, errors: inout [String]) {
         let result = runProcess(launchPath: HelperLog.command[0],
-                                args: Array(HelperLog.command.dropFirst()), timeout: 60)
+                                args: Array(HelperLog.command.dropFirst()), timeout: 35)
         if result.exitCode != 0 { errors.append("eject-helper.log: exit=\(result.exitCode)") }
         let body = HelperLog.report(stdout: result.stdout, stderr: result.stderr,
                                     exitCode: result.exitCode, isUnsafe: { CredentialMarkers.found(in: $0) })
@@ -332,7 +400,9 @@ public final class DiagnosticsExporter {
         lines.append(iso.string(from: Date()))
 
         // Anonymized hostname — show only the suffix length, hash the value.
-        let host = ProcessInfo.processInfo.hostName
+        var name = [CChar](repeating: 0, count: 256)
+        gethostname(&name, name.count - 1)
+        let host = String(cString: name)
         let hash = String(format: "%08x", abs(host.hashValue))
         lines.append("")
         lines.append("=== host (anonymized) ===")
@@ -374,8 +444,8 @@ public final class DiagnosticsExporter {
             .map { String($0) }
     }
 
-    /// Redact a bounded complete log before staging. Omit oversized logs:
-    /// a credential label can occur arbitrarily far before a multiline value.
+    /// Puts the newest whole entries of a log into `dest`, at most `maxBytes`,
+    /// without the entries that may hold a credential. See LogExcerpt.
     func copyRedactedLog(of src: URL,
                                   to dest: URL,
                                   maxBytes: UInt64) throws {
@@ -390,18 +460,15 @@ public final class DiagnosticsExporter {
         defer { try? handle.close() }
 
         let size = try handle.seekToEnd()
-        guard size <= maxBytes else {
-            try writeRedacted("(content omitted: oversized log)\n", to: dest, maxBytes: Int(maxBytes))
-            return
-        }
-        try handle.seek(toOffset: 0)
-        // One extra byte detects a file that grew past the cap after seek.
-        let data = handle.readData(ofLength: Int(maxBytes) + 1)
-        guard data.count <= Int(maxBytes) else {
-            try writeRedacted("(content omitted: oversized log)\n", to: dest, maxBytes: Int(maxBytes))
-            return
-        }
-        try writeRedacted(String(decoding: data, as: UTF8.self),
+        // More than the limit is read, so that what stands just before the cut
+        // is seen too (a label, the first line of a key).
+        let window = maxBytes + LogExcerpt.lookBack
+        let start = size > window ? size - window : 0
+        // One byte earlier, to know whether `start` is the start of a line.
+        try handle.seek(toOffset: start > 0 ? start - 1 : 0)
+        let data = handle.readData(ofLength: Int(size - start) + (start > 0 ? 1 : 0))
+        try writeRedacted(LogExcerpt.make([UInt8](data), offset: start > 0 ? start - 1 : 0,
+                                          maxBytes: Int(maxBytes)),
                           to: dest, maxBytes: Int(maxBytes))
     }
 
@@ -464,6 +531,7 @@ public final class DiagnosticsExporter {
                     args: [String],
                     timeout: TimeInterval,
                     captureCompletion: DispatchGroup? = nil) -> ProcessResult {
+        let launchPath = toolStandIns[launchPath] ?? launchPath
         guard FileManager.default.isExecutableFile(atPath: launchPath) else {
             return ProcessResult(stdout: "",
                                  stderr: "executable not found: \(launchPath)",
@@ -558,5 +626,117 @@ public final class DiagnosticsExporter {
     /// have to duplicate the format string.
     public static func suggestedFilename() -> String {
         return "JuiceMount-diagnostics-\(timestamp()).zip"
+    }
+}
+
+/// Which part of a log goes into the report. Pure, so the canary checks it.
+///
+/// A log is a row of entries. An entry starts with a JSON record of JuiceMount
+/// or with a time stamp (juicefs); the lines that follow belong to it. A cut is
+/// only made between entries, and a marker takes away its whole entry: a label
+/// on one line and its value on the next stay together.
+enum LogExcerpt {
+    /// How far before the cut the log is read.
+    static let lookBack: UInt64 = 1 << 20
+    /// The most entries that follow the first line of a private key and are
+    /// taken for its lines, when its last line never comes.
+    private static let keyEntries = 200
+    private static let headerRoom = 400
+
+    /// `bytes` is the end of the log; `offset` is where it starts in the file
+    /// (above 0: its first line is not whole).
+    static func make(_ bytes: [UInt8], offset: UInt64, maxBytes: Int) -> String {
+        var starts: [Int] = []
+        var line = 0
+        if offset > 0 { line = (bytes.firstIndex(of: 0x0A) ?? bytes.count - 1) + 1 }
+        // What stands before the first entry of a cut log belongs to an entry
+        // whose start is not here. In a whole log it is kept as one entry.
+        if offset == 0 && !bytes.isEmpty && !startsEntry(bytes, 0) { starts.append(0) }
+        while line < bytes.count {
+            if startsEntry(bytes, line) { starts.append(line) }
+            line = (bytes[line...].firstIndex(of: 0x0A) ?? bytes.count - 1) + 1
+        }
+
+        var entries: [(text: String, at: Int, safe: Bool)] = []
+        var openKey = 0
+        var afterLabel = false
+        for (index, start) in starts.enumerated() {
+            let end = index + 1 < starts.count ? starts[index + 1] : bytes.count
+            let text = String(decoding: bytes[start..<end], as: UTF8.self)
+            let marked = CredentialMarkers.found(in: text)
+            var safe = !marked && openKey == 0 && !afterLabel
+            let privateKey = text.contains("PRIVATE KEY")
+            let begin = text.range(of: "-----BEGIN ", options: [.backwards, .literal])
+            let stop = text.range(of: "-----END ", options: [.backwards, .literal])
+            if let begin, privateKey, stop.map({ $0.lowerBound < begin.lowerBound }) ?? true {
+                openKey = keyEntries
+            } else if stop != nil {
+                // The last line of a key whose first line was never seen: what
+                // came before it may be the key.
+                if openKey == 0 && begin == nil && privateKey {
+                    for i in entries.indices.suffix(keyEntries) { entries[i].safe = false }
+                    safe = false
+                }
+                openKey = 0
+            } else if openKey > 0 {
+                openKey -= 1
+            }
+            // "api_key:" and the value in the next entry.
+            afterLabel = marked && endsAtLabel(text)
+            entries.append((text, start, safe))
+        }
+
+        var chosen: [String] = []
+        var size = 0
+        var leftOut = 0
+        var tooLong = 0
+        var cut = offset > 0
+        var oldest = bytes.count
+        for entry in entries.reversed() {
+            if entry.safe {
+                let length = entry.text.utf8.count
+                if length > maxBytes - headerRoom {
+                    tooLong += 1
+                } else if size + length > maxBytes - headerRoom {
+                    cut = true
+                    break
+                } else {
+                    size += length
+                    chosen.append(entry.text)
+                }
+            } else {
+                leftOut += 1
+            }
+            oldest = entry.at
+        }
+
+        var notes: [String] = []
+        if cut { notes.append("cut: the oldest \(offset + UInt64(oldest)) bytes are not here") }
+        if leftOut > 0 { notes.append("\(leftOut) entries left out because a word in them could belong to a login") }
+        if tooLong > 0 { notes.append("\(tooLong) entries left out because they are longer than the limit") }
+        let header = notes.isEmpty ? "" : "(export: \(notes.joined(separator: "; ")))\n"
+        return header + chosen.reversed().joined()
+    }
+
+    /// `{"time":"…` of JuiceMount, or `2026/01/02 15:04:05` (also with - and T).
+    private static func startsEntry(_ bytes: [UInt8], _ at: Int) -> Bool {
+        if bytes[at...].starts(with: Array(#"{"time":""#.utf8)) { return true }
+        let shape = Array("0000-00-00 00:00:00".utf8)
+        guard bytes.count - at >= shape.count else { return false }
+        return shape.indices.allSatisfy { i in
+            let byte = bytes[at + i]
+            switch i {
+            case 4, 7: return byte == UInt8(ascii: "-") || byte == UInt8(ascii: "/")
+            case 10: return byte == UInt8(ascii: " ") || byte == UInt8(ascii: "T")
+            case 13, 16: return byte == UInt8(ascii: ":")
+            default: return byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9")
+            }
+        }
+    }
+
+    private static func endsAtLabel(_ text: String) -> Bool {
+        var rest = Substring(text)
+        while let last = rest.last, last.isWhitespace || "\"}]".contains(last) { rest.removeLast() }
+        return rest.hasSuffix(":") || rest.hasSuffix("=")
     }
 }

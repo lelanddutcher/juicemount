@@ -4,6 +4,14 @@
 
 ### App
 
+- **Export Diagnostics keeps the logs.** A log larger than the limit was left
+  out as a whole. Now its newest part is in the zip (5 MB of `juicemount.log`,
+  1 MB of each older one). An entry that may hold a password, a key or a token
+  is left out alone, and the first line of the file says what is missing. The
+  list of plug-ins holds only those of JuiceMount, `mount.txt` holds every NFS
+  and FUSE volume, `nfsstat.txt` is no longer empty, and the export ends within
+  60 s. It no longer asks macOS about the file providers, so it should no
+  longer bring up the question about iCloud Drive.
 - The app can run without macFUSE, as a test (off by default). Quit JuiceMount,
   run `defaults write com.juicemount.app engineLevel -string direct` and open
   it again. A helper process then reads and writes the volume, with no mount,

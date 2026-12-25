@@ -40,8 +40,8 @@ ALLOWED = {
         "URL(fileURLWithPath:": 5, ".appendingPathComponent(": 1, ".attributesOfItem(": 1,
         ".resolvingSymlinksInPath(": 3, ".standardizedFileURL": 2, "String(contentsOf": 1}),
     "Core/DiagnosticsExporter.swift": (OWN + ". It runs off the main thread, also for the place where the person saves it", {
-        "URL(fileURLWithPath:": 3, ".appendingPathComponent(": 16, ".fileExists(": 4,
-        ".isExecutableFile(": 1, "FileHandle(for": 1}),
+        "URL(fileURLWithPath:": 3, ".appendingPathComponent(": 17, ".fileExists(": 4,
+        ".isExecutableFile(": 2, "FileHandle(for": 1}),
     "Core/FinderService.swift": (OFF, {".resourceValues(": 1}),
     "Core/PermissionProbes.swift": (SYSTEM, {"NSWorkspace.shared.open(": 1}),
     "Core/Preferences.swift": (OWN, {
