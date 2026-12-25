@@ -74,7 +74,9 @@ source "$(dirname "$0")/lib.sh"
 
 # State the EXIT trap must always undo.
 _PF_TOKEN=""        # pfctl anchor token, if we loaded a block rule
-_PF_ANCHOR="com.juicemount.qa07"
+# Below com.apple/: /etc/pf.conf of macOS reads only "com.apple/*". A rule in any
+# other anchor loads without an error and blocks nothing.
+_PF_ANCHOR="com.apple/juicemount.qa07"
 _ROUTE_DELETED=""   # NAS IP we `route delete`d, if we used that path
 _OFFLINE_FORCED=0   # 1 once we have forced offline and must restore off
 
@@ -159,6 +161,33 @@ _derive_nas_ip() {
         | sed -n 's/.*->\([0-9.][0-9.]*\):.*/\1/p' \
         | grep -vE '^127\.' | head -1)"
     printf '%s' "$ip"
+}
+
+# _open_ports IP — the ports of IP that this Mac has a connection to, three at most.
+_open_ports() {
+    qa_timeout 8 lsof -nP -iTCP -sTCP:ESTABLISHED 2>/dev/null \
+        | awk '{print $9}' | sed -n "s/.*->${1//./\\.}:\([0-9][0-9]*\)$/\1/p" | sort -u | head -3
+}
+
+# _answers IP PORTS — one of PORTS takes a new connection within 2 s.
+_answers() {
+    local port
+    for port in $2; do nc -z -G 2 "$1" "$port" >/dev/null 2>&1 && return 0; done
+    return 1
+}
+
+# _reconnect takes the block of case B away.
+_reconnect() {
+    if [ -n "$_PF_TOKEN" ]; then
+        sudo -n pfctl -a "$_PF_ANCHOR" -F all >/dev/null 2>&1 || true
+        sudo -n pfctl -X "$_PF_TOKEN" >/dev/null 2>&1 || true
+        _PF_TOKEN=""
+        qa_info "B: pfctl block flushed — connectivity restored"
+    fi
+    if [ -n "$_ROUTE_DELETED" ]; then
+        _ROUTE_DELETED=""
+        qa_info "B: route re-resolves on next dial (on-subnet host) — connectivity restored"
+    fi
 }
 
 # _kick_finder_bg SRC DEST_PARENT — start a REAL Finder duplicate in the
@@ -409,14 +438,17 @@ WARN
         # loopback (control plane) intact. EXACT COMMANDS DOCUMENTED HERE:
         #   sudo pfctl -E                       # enable pf, capture the token
         #   printf 'block drop quick to %s\nblock drop quick from %s\n' IP IP \
-        #       | sudo pfctl -a com.juicemount.qa07 -f -   # load anchor rules
+        #       | sudo pfctl -a com.apple/juicemount.qa07 -f -   # load anchor rules
         #   ... test ...
-        #   sudo pfctl -a com.juicemount.qa07 -F all       # flush our anchor
+        #   sudo pfctl -a com.apple/juicemount.qa07 -F all       # flush our anchor
         #   sudo pfctl -X <token>                          # release the enable ref
         # ALTERNATIVE (if pf is unavailable): sudo route delete <NAS>  (and the
         # EXIT trap notes the OS re-resolves the route on next dial for an
         # on-subnet host; for an off-subnet host pass NAS_GW to re-add).
         B_BLOCKED=0
+        B_PORTS="$(_open_ports "$NAS")"
+        B_SEEN=0
+        _answers "$NAS" "$B_PORTS" && B_SEEN=1
         _PF_TOKEN="$(sudo -n pfctl -E 2>&1 | sed -n 's/.*Token : *//p' | head -1)"
         if [ -n "$_PF_TOKEN" ]; then
             if printf 'block drop quick to %s\nblock drop quick from %s\n' "$NAS" "$NAS" \
@@ -436,6 +468,20 @@ WARN
             else
                 qa_fail "B: could not block $NAS via pfctl OR route delete — cannot run real-disconnect (dest $B_DEST)"
             fi
+        fi
+        # A rule that loads can still block nothing. Without this look the case
+        # passes on a link that was never cut.
+        if [ "$B_BLOCKED" = "1" ]; then
+            if [ "$B_SEEN" = "0" ]; then
+                qa_fail "B: $NAS did not answer before the cut (ports: ${B_PORTS:-none}), so nothing shows that the cut works"
+                B_BLOCKED=0
+            elif _answers "$NAS" "$B_PORTS"; then
+                qa_fail "B: $NAS still answers after the block — the link was not cut (dest $B_DEST)"
+                B_BLOCKED=0
+            else
+                qa_info "B: $NAS no longer answers: the link is cut"
+            fi
+            [ "$B_BLOCKED" = "1" ] || _reconnect
         fi
 
         if [ "$B_BLOCKED" = "1" ]; then
@@ -465,17 +511,7 @@ WARN
             done
             [ "$B_OUTAGE_CLEAN" = "1" ] && qa_pass "B: writes spooled WITHOUT error during the real network outage"
 
-            # ---- Restore connectivity.
-            if [ -n "$_PF_TOKEN" ]; then
-                sudo -n pfctl -a "$_PF_ANCHOR" -F all >/dev/null 2>&1 || true
-                sudo -n pfctl -X "$_PF_TOKEN" >/dev/null 2>&1 || true
-                _PF_TOKEN=""
-                qa_info "B: pfctl block flushed — connectivity restored"
-            fi
-            if [ -n "$_ROUTE_DELETED" ]; then
-                _ROUTE_DELETED=""
-                qa_info "B: route re-resolves on next dial (on-subnet host) — connectivity restored"
-            fi
+            _reconnect
 
             # Let the copy finish, then auto-drain + custody.
             _wait_pid_or_timeout "$B_PID" 120 || { qa_warn "B: bg copy still running after 120s; terminating"; kill -TERM "$B_PID" 2>/dev/null || true; }

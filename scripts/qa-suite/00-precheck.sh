@@ -14,8 +14,6 @@ section "tool availability"
 TOOLS=(
     "fio:required (synthetic IO benchmarks)"
     "ffmpeg:optional (media tests)"
-    "dnctl:required (network shaping; system tool)"
-    "pfctl:required (packet filter; system tool)"
     "curl:required"
     "python3:required (JSON parsing)"
     "md5:required"
