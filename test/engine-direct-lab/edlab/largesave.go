@@ -674,7 +674,7 @@ func caseLargeKill(l *lab, r *result) {
 			// server dies, and took the results of the case with it.
 			cmd := exec.Command(os.Args[0], "stream", l.export, l.dir, w.name, fmt.Sprint(1000+i), fmt.Sprint(len(w.body)), fmt.Sprint(w.old != nil))
 			cmd.Dir = "/"
-			program := l.starter.start(cmd, "/var/ed-logs/program.log")
+			program := l.starter.start(cmd, state+"/program.log")
 			time.Sleep(moment)
 			unmountVol()
 			_ = syscall.Kill(l.serverPid(), syscall.SIGKILL)
