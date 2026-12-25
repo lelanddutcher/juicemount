@@ -36,6 +36,58 @@ type ownedDeferralQueue struct {
 	// overtook (deferOvertakenDir).
 	overtaken map[uint64]int
 	again     map[uint64]int // consecutive reads per folder that met an owned row
+
+	// turn: a folder read that lost a race runs alone, and on a far link every
+	// folder read does. Every publication
+	// outdates every read that is under way, whatever folder it is of. On a
+	// far link a read takes two round trips, and a teammate who saves a few
+	// files a second publishes more often than that, so the read lost each
+	// time, the budget ran out, and the whole feed counted as cut.
+	turn sync.RWMutex
+	// refresh: a refresh of files waits for a read that has the turn alone, but
+	// not while that read asks the local mount (refreshesPass).
+	refresh sync.RWMutex // taken after turn
+}
+
+// takeTurn is held by a background read from its first look at the server until
+// it has published. Reads run side by side, but one that lost has the turn
+// alone, and on a far link the read of a folder has it from the start: there it
+// would nearly always lose first. SCANs do not take part.
+func (rc *RedisClient) takeTurn(dirInode uint64) (alone bool, release func()) {
+	q := &rc.ownedDeferrals
+	q.mu.Lock()
+	lost := q.races[dirInode] > 0
+	q.mu.Unlock()
+	if lost || onFarLink() {
+		q.turn.Lock()
+		q.refresh.Lock()
+		return true, func() { q.refresh.Unlock(); q.turn.Unlock() }
+	}
+	q.turn.RLock()
+	return false, q.turn.RUnlock
+}
+
+// refreshesPass runs ask, in which a folder read asks the local mount about
+// names, and lets refreshes of files go on meanwhile: a slow mount takes many
+// seconds. A refresh changes the size and date of a row and no folder's names,
+// so the read stays valid when nothing else was published. A row that was
+// refreshed is not removed: its version moved (DeletePathsConditional).
+func (rc *RedisClient) refreshesPass(token *scanBaselineToken, ask func()) {
+	rc.lifecycleMu.Lock()
+	before := rc.refreshPublications
+	rc.lifecycleMu.Unlock()
+	if token.alone {
+		rc.ownedDeferrals.refresh.Unlock()
+	}
+	ask()
+	if token.alone {
+		rc.ownedDeferrals.refresh.Lock()
+	}
+	rc.lifecycleMu.Lock()
+	defer rc.lifecycleMu.Unlock()
+	if token.publication+rc.refreshPublications-before == rc.publicationGeneration {
+		token.publication = rc.publicationGeneration
+	}
 }
 
 // publicationRaceBudget bounds the consecutive folder re-reads after a

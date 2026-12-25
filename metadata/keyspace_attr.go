@@ -201,7 +201,10 @@ func (rc *RedisClient) reconcileFileAttrs(inodes []uint64, generation uint64) (r
 // still syncing: foreground_owner.go). A deferred inode is not a failure: it
 // is read again after attrRetryBase, without using its retry budget.
 func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint64) (retry, deferred []uint64, err error) {
+	rc.ownedDeferrals.refresh.RLock()
+	defer rc.ownedDeferrals.refresh.RUnlock()
 	token := rc.scanToken()
+	token.refresh = true
 	if token.backend != generation || !rc.scanTokenValid(token) {
 		return nil, nil, ErrBackendUnqualified
 	}
