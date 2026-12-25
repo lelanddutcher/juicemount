@@ -283,9 +283,12 @@ func TestJMLinkWriterAfterwards(t *testing.T) {
 	if n := f.length(t); n != 300 {
 		t.Errorf("the file has %d bytes", n)
 	}
-	_ = f.v.Write(f.ctx, f.ino, fill('c', 400), 0, f.fh)
 	if st := f.v.Flush(f.ctx, f.ino, f.fh, 0); st != syscall.EIO {
 		t.Errorf("an fsync of the descriptor that has lost bytes: %v", st)
+	}
+	_ = f.v.Write(f.ctx, f.ino, fill('c', 400), 0, f.fh)
+	if st := f.v.Flush(f.ctx, f.ino, f.fh, 0); st != syscall.EIO {
+		t.Errorf("an fsync of it after one more write: %v", st)
 	}
 	f.v.Release(f.ctx, f.ino, f.fh)
 	time.Sleep(300 * time.Millisecond) // the old writer is freed in the background
