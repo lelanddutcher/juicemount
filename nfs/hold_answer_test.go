@@ -369,6 +369,30 @@ func TestATeammatesFileAfterALostAnswer(t *testing.T) {
 	}
 }
 
+// The same for a symbolic link, which no uploader deletes by its number.
+func TestATeammatesLinkAfterALostAnswer(t *testing.T) {
+	a := startOfflineApp(t)
+	link := filepath.Join(a.nas, "l")
+	if st := a.c.symlink("mine", "/l"); st != stOK {
+		t.Fatal(st)
+	}
+	if err := os.Link(link, filepath.Join(a.dir, "keep")); err != nil { // its number is not used again
+		t.Fatal(err)
+	}
+	known := a.flap(true, func() {
+		if err := os.Symlink("theirs", link); err != nil {
+			t.Error(err)
+		}
+	})
+	if st := a.c.remove("/l"); st != stOK {
+		t.Errorf("the delete: %d", st)
+	}
+	<-known
+	if to, err := os.Readlink(link); err != nil || to != "theirs" {
+		t.Errorf("the teammate's link: %q, %v", to, err)
+	}
+}
+
 // The delete did not reach the server, and the file is still there. A teammate can save
 // just before it is sent again, so it is not sent by the name.
 func TestDeleteAfterALostAnswerGoesByTheNumber(t *testing.T) {
@@ -380,6 +404,7 @@ func TestDeleteAfterALostAnswerGoesByTheNumber(t *testing.T) {
 		saves := func(name string) {
 			if name == "z" {
 				a.teammate("z", theirs)
+				t.Error("the delete goes by the name, and hits what a teammate saved just now")
 			}
 		}
 		a.onRemove.Store(&saves)

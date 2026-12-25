@@ -126,11 +126,11 @@ func TestNextWriteAfterAFailedOneHasANewDescriptor(t *testing.T) {
 	if err := write(); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("the write that fails: %v", err)
 	}
-	if err := write(); err != nil {
-		t.Errorf("the next one: %v", err)
-	}
 	for f := range dead {
 		untilTrue(t, "the old descriptor is closed", func() bool { _, err := f.Stat(); return errors.Is(err, os.ErrClosed) })
+	}
+	if err := write(); err != nil {
+		t.Errorf("the next one: %v", err)
 	}
 }
 
