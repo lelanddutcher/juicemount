@@ -342,8 +342,9 @@ func (d *Drainer) cutFront(rt drainRoute, e *SpoolEntry, f *front, size int64) e
 
 // startFrontSweep removes the hidden files whose save is gone from this Mac. Nobody else
 // does: another Mac cannot know whether the save goes on.
-func (d *Drainer) startFrontSweep(rt drainRoute) {
-	if !d.spool.fronts.dirty.Load() {
+func (d *Drainer) startFrontSweep() {
+	rt := d.nsRoute()
+	if ok, _ := rt.canDrain(); !d.spool.fronts.dirty.Load() || !ok || pin.IsOffline() {
 		return
 	}
 	d.runBeside(&d.spool.fronts.sweep, func() bool {

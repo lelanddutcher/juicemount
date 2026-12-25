@@ -39,7 +39,9 @@ func (d *Drainer) moveFronts() {
 		case <-tick.C:
 		case <-s.fronts.wake:
 		}
+		d.startFrontSweep() // not in the dispatcher: many small saves keep that busy
 		for d.moveOne() {
+			d.startFrontSweep()
 			select {
 			case <-d.stop:
 				return

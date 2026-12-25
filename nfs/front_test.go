@@ -513,6 +513,24 @@ func TestDuringALargeSave(t *testing.T) {
 			}
 			return nil
 		},
+		"delete during a piece": func(a *offlineApp) map[string][]byte {
+			var gone, held atomic.Bool
+			hold := func(step string, e *SpoolEntry) {
+				for end := time.Now().Add(20 * time.Second); step == "written" && e.WrittenEnd() == testHalf && !gone.Load() && time.Now().Before(end); {
+					held.Store(true)
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			testFrontStep.Store(&hold)
+			a.put(a.created("x.mov"), 0, body[:testHalf])
+			untilTrue(a.t, "a piece is on its way", held.Load)
+			if st := a.c.remove("/x.mov"); st != stOK {
+				a.t.Fatal(st)
+			}
+			time.Sleep(300 * time.Millisecond) // the first look for hidden files without a save
+			gone.Store(true)
+			return nil
+		},
 		"cut to nothing and saved again": func(a *offlineApp) map[string][]byte {
 			fh := half(a)
 			if !a.c.cut(fh) || !a.c.fill(fh, again) {
@@ -1206,4 +1224,61 @@ func TestPauseInALargeSaveIsNotItsEnd(t *testing.T) {
 		}
 		a.allSent(map[string][]byte{"x.mov": body})
 	})
+}
+
+// A teammate deletes the file, or saves over it, before the last step of its upload has
+// ended here. All of the save was on the server, so nothing of it is left to keep.
+func TestFileOfALargeSaveChangesAtOnce(t *testing.T) {
+	body, theirs := patternedPayload(testLarge, 1), patternedPayload(4096, 9)
+	for what, want := range map[string]map[string][]byte{"deleted": nil, "saved over": {"x.mov": theirs}} {
+		t.Run(what, func(t *testing.T) {
+			a := smallRoomApp(t, false)
+			ran := failLastStepOnce(a.drainer, "x.mov", func() {
+				keepInode(t, filepath.Join(a.nas, "x.mov"))
+				a.gone("x.mov")
+				if want != nil {
+					a.teammate("x.mov", theirs)
+				}
+			})
+			if fh := a.created("x.mov"); !a.c.fill(fh, body) {
+				t.Fatal(a.c.log)
+			}
+			a.allSent(want)
+			if !*ran {
+				t.Error("the last step did not fail, so this proves nothing")
+			}
+		})
+	}
+}
+
+// The dispatcher waits for a slot, because slow uploads of small saves have them all. The
+// hidden file of a deleted save goes all the same.
+func TestHiddenFileGoesWhileSmallSavesCome(t *testing.T) {
+	a := smallRoomApp(t, false)
+	fh := a.created("x.mov")
+	a.put(fh, 0, patternedPayload(testHalf, 1))
+	a.movedAlready("x.mov")
+	a.atStep("x.mov", "never", func() {}) // the hooks
+	var waiting atomic.Int32
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) }) // before the app stops
+	slow := func(step string, row *metadata.SpoolRow) {
+		if strings.HasPrefix(row.NFSPath, "small") && step == "naming" {
+			waiting.Add(1)
+			<-release
+		}
+	}
+	stepNow.Store(&slow)
+	for n := range 40 {
+		if !a.c.save(fmt.Sprintf("/small%d", n), []byte("x")) {
+			t.Fatal(a.c.log)
+		}
+	}
+	a.send()
+	untilTrue(t, "uploads wait", func() bool { return waiting.Load() > 0 })
+	time.Sleep(300 * time.Millisecond)
+	if st := a.c.remove("/x.mov"); st != stOK {
+		t.Fatal(st)
+	}
+	untilTrue(t, "the hidden file goes", func() bool { return len(a.fronts()) == 0 })
 }

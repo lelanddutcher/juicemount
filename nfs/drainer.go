@@ -867,7 +867,6 @@ func (d *Drainer) dispatchLoop() {
 			d.runBeside(&d.showNames, d.showServerNames)
 		}
 		d.startLostStages(rt)
-		d.startFrontSweep(rt)
 		unsettled = d.finishHeldWork(rt)
 		sentWait := d.settleSentFiles(rt)
 		unsettled = unsettled || len(sentWait) > 0

@@ -324,11 +324,19 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 		seen := d.lookAtMainFile(rt, main)
 		d.noteHeld(id, func(h *heldCompletion) { h.main = seen })
 	}
+	parts := false
 	if !proven {
 		if h.looks < heldCompletionLooks && !different {
 			return true, fmt.Errorf("%w: %q", errServerCopyNotSeen, row.NFSPath)
 		}
-		if _, err := os.Lstat(row.SpoolFile); err == nil {
+		if _, parts, err = meta.Front(row.SpoolFile); err != nil {
+			return true, err
+		}
+		if parts {
+			// The hidden file got the name, so all of the save was on the server. What is left
+			// here is its last part, which is no file that anybody can open.
+			jmlog.Warn("drain: the file of a large save was changed or removed on the server right after its upload", "path", row.NFSPath)
+		} else if _, err := os.Lstat(row.SpoolFile); err == nil {
 			if isSidecar && missing {
 				took, err := d.macOSTookSidecar(rt, main, h.main)
 				if took && err == nil {
@@ -358,7 +366,7 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 	}
 	save, waits := d.spool.index.Lookup(row.NFSPath)
 	if err := d.spool.completeAcknowledged(item, result, func() error {
-		if !proven {
+		if !proven && !parts {
 			return nil // the local copy is in quarantine/; nothing here may be removed
 		}
 		if err := os.Remove(item.SpoolFile); err != nil && !os.IsNotExist(err) {
