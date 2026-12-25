@@ -31,6 +31,7 @@ func macRenames(t *testing.T) {
 	noReplace, replace := drainRenameNoReplace, drainRenameReplace
 	wrap := func(rename func(a, b string) error) func(a, b string) error {
 		return func(a, b string) error {
+			keepInode(t, a) // it gets a name now, and this Mac remembers its number
 			err := rename(a, b)
 			if err == nil && !strings.HasPrefix(filepath.Base(a), "._") {
 				_ = os.Remove(filepath.Join(filepath.Dir(b), "._"+filepath.Base(b)))

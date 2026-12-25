@@ -599,7 +599,7 @@ func TestStopBetweenTheRecordAndTheList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.record("y"); err != nil {
+	if _, _, err := c.record("y"); err != nil {
 		t.Fatal(err)
 	}
 	a.restart()
@@ -1160,4 +1160,62 @@ func TestNamesAreAnsweredWhileARecordIsWritten(t *testing.T) {
 	}
 	a.online()
 	a.ends(map[string][]byte{"x.sb-1a2b": moveOld})
+}
+
+// Without a link, an upload can be done on the server while this Mac waits to finish
+// its last step. The names of that save cannot change then. The program hears of a
+// failure, so nothing has happened: the server must not follow later.
+func TestRefusedOfflineChangeLeavesTheServer(t *testing.T) {
+	for name, change := range map[string]func(*juiceFS) error{
+		"it is moved away":           func(j *juiceFS) error { return j.Rename("x", "x.old") },
+		"another file moves over it": func(j *juiceFS) error { return j.Rename("y", "x") },
+		"it is deleted":              func(j *juiceFS) error { return j.Remove("x") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := startOfflineApp(t)
+			a.onServer("/x", moveOld)
+			a.onServer("/y", moveBackup)
+			a.known("x")
+			a.known("y")
+			a.offline()
+			hold := func() {
+				t.Helper()
+				if _, err := a.store.DB().Exec(`INSERT INTO spool_completion_holds(completion_id,spool_id,nfs_path,spool_file,size)
+ SELECT 'held',id,nfs_path,spool_file,size FROM spool_entries WHERE nfs_path='x' ORDER BY id DESC LIMIT 1`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hold()
+			jfs := &juiceFS{handler: a.srv.Handler()}
+			a.spool.noteRecentMove("y", "x") // as after the first step of such a save
+			var held *metadata.PendingDrainCompletion
+			if err := change(jfs); !errors.As(err, &held) {
+				t.Fatalf("the change ended with %v", err)
+			}
+			if n := a.spool.movesWaiting(); n != 0 {
+				t.Errorf("%d changes wait for the server", n)
+			}
+			if _, err := a.store.DB().Exec(`DELETE FROM spool_completion_holds`); err != nil {
+				t.Fatal(err)
+			}
+			a.online()
+			a.ends(map[string][]byte{"x": moveOld, "y": moveBackup})
+			untilTrue(t, "the names are free again", func() bool { return len(a.held()) == 0 })
+		})
+	}
+}
+
+// A save that replaces a file of the server moves over a new file whose upload had
+// begun. Both leave something on the server, and both are written down.
+func TestSaveMovesOverABegunUploadOffline(t *testing.T) {
+	a := startSentApp(t, startOfflineApp)
+	a.onServer("/x", moveOld)
+	a.known("x")
+	a.offline()
+	a.steps(stepSave("n", moveSaves[0]))
+	a.begunUpload("n", nil)
+	a.steps(stepSave("x", moveSaves[1]), stepMove("x", "n"))
+	a.online()
+	a.treeIs(map[string][]byte{"n": moveSaves[1]})
+	a.noneKept()
 }

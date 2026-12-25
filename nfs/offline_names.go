@@ -126,28 +126,29 @@ func (h *JuiceMountHandler) refuseOffline(what, name string) error {
 }
 
 // removeOffline decides about a REMOVE or RMDIR without a link: local when this
-// Mac can do it alone, or the refusal.
-func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bool, err error) {
+// Mac can do it alone, or the refusal. undo: see putMovesFor.
+func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bool, undo func() error, err error) {
+	undo = func() error { return nil }
 	if save.onlyHere(true) {
-		return true, nil
+		return true, undo, nil
 	}
 	spool := h.spool.Load()
 	if spool == nil {
-		return false, h.refuseOffline("remove", name)
+		return false, undo, h.refuseOffline("remove", name)
 	}
 	if _, ok := spool.pendingDir(name); ok {
-		return false, nil // remove has the rule for it
+		return false, undo, nil // remove has the rule for it
 	}
 	if err := spool.meta.CheckReplacementUnder(name); err != nil {
-		return false, err
+		return false, undo, err
 	}
-	if alone, err := h.deleteAlone(name, h.store.LookupByPath(name), save, false); alone || err != nil {
-		return alone, err
+	if alone, back, err := h.deleteAlone(name, h.store.LookupByPath(name), save, false); alone || err != nil {
+		return alone, back, err
 	}
 	if target, err := spool.Meta().GetPendingSymlink(name); err == nil && target != "" {
-		return true, spool.Meta().DeletePendingSymlink(name) // a link that was made offline
+		return true, undo, spool.Meta().DeletePendingSymlink(name) // a link that was made offline
 	}
-	return false, h.refuseOffline("remove", name)
+	return false, undo, h.refuseOffline("remove", name)
 }
 
 // renameOffline decides about a RENAME without a link: nil when the volume has no part
@@ -264,7 +265,9 @@ func (h *JuiceMountHandler) numberOnServer(e *metadata.Entry) (ino uint64) {
 // keepSent keeps what the uploads of two saves left on the volume when the first is
 // renamed over the second (over; nil: to a free name), before their rows change. The
 // caller calls moved when they have.
-func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath string, over *knownFile, unasked bool) (moved func(), _ error) {
+//
+// alone has made its own record already, and then has the lock (serverChange.record).
+func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath string, over *knownFile, unasked bool, alone *serverChange) (moved func(), _ error) {
 	left := unasked && save.waits && save.base.Kind == metadata.SpoolBaseClaimed
 	var there localSave
 	if over != nil && over.waits {
@@ -275,8 +278,11 @@ func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath str
 		return func() {}, nil
 	}
 	spool := h.spool.Load()
-	spool.sent.mu.Lock()
-	moved = sync.OnceFunc(spool.sent.mu.Unlock)
+	moved = func() {}
+	if alone == nil || alone.sent == nil {
+		spool.sent.mu.Lock()
+		moved = sync.OnceFunc(spool.sent.mu.Unlock)
+	}
 	var err error
 	if left {
 		err = spool.noteSent(oldpath, save, true)

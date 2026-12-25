@@ -710,13 +710,13 @@ func TestTeammateChangesAFileAfterItWasMoved(t *testing.T) {
 func TestStopBetweenTheSecondRecordAndTheList(t *testing.T) {
 	for name, second := range map[string]func(h *JuiceMountHandler, row *metadata.Entry) error{
 		"delete": func(h *JuiceMountHandler, row *metadata.Entry) error {
-			_, err := h.deleteAlone("y", row, h.localSave("y"), false)
+			_, _, err := h.deleteAlone("y", row, h.localSave("y"), false)
 			return err
 		},
 		"rename": func(h *JuiceMountHandler, row *metadata.Entry) error {
 			c, err := h.moveAlone("y", "z", row, nil, localSave{})
 			if err == nil {
-				_, err = c.record("z")
+				_, _, err = c.record("z")
 			}
 			return err
 		},

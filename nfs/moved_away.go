@@ -48,14 +48,27 @@ type movedFile struct {
 	shown shownFile
 	file  uint64 // the number of the file shown, where its date is not exact; 0: not known
 	at    time.Time
+	// theirs: the file with this number got the name with a teammate's change in it
+	// that this Mac had not shown.
+	theirs uint64
+}
+
+// noteTheirsMoved records that a rename of from, done without a link, took a file along
+// that a teammate had changed meanwhile.
+func (h *JuiceMountHandler) noteTheirsMoved(from, to string, file uint64) {
+	h.moves.put(to, movedFile{was: from, at: time.Now(), theirs: file})
 }
 
 // noteMovedAway records that this Mac renames the file that it shows at from.
 func (h *JuiceMountHandler) noteMovedAway(from, to string, shown shownFile) {
-	m, moved := &h.moves, movedFile{was: from, shown: shown, at: time.Now()}
+	moved := movedFile{was: from, shown: shown, at: time.Now()}
 	if !shown.save.waits && !shown.entry.MtimeNsecKnown {
 		moved.file = h.numberOnServer(shown.entry) // the save that comes to the name has a record of its own
 	}
+	h.moves.put(to, moved)
+}
+
+func (m *movedAway) put(to string, moved movedFile) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.files == nil {
@@ -159,6 +172,9 @@ func (h *JuiceMountHandler) isMoved(f movedFile, name string, save localSave, no
 		return false
 	}
 	there := fileNow(now)
+	if f.theirs != 0 {
+		return there.Inode != f.theirs // it went, and what is there came by its own way
+	}
 	if f.shown.save.waits {
 		// A save that arrived has compared the file that it replaced.
 		return !save.waits || h.drainer.Load().saveIsAbout(h.drainer.Load().nsRoute(), save, h.drainer.Load().backendPath(name), now, true)

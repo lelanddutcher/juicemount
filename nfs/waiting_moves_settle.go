@@ -749,7 +749,8 @@ func (d *Drainer) renameBeside(rt drainRoute, at, name, whose string) (string, e
 }
 
 func (d *Drainer) settleRenamed(rt drainRoute, f foundMove, leave bool) (again bool, _ error) {
-	if f.at != f.To {
+	moved := f.at != f.To
+	if moved {
 		if save, _ := d.saveAt(f.name()); save != nil && !f.known && f.To != f.Home {
 			// A program put its new version in the place of the one it moved away, and
 			// a teammate changed that one meanwhile. The save becomes a conflict copy
@@ -815,6 +816,9 @@ func (d *Drainer) settleRenamed(rt drainRoute, f foundMove, leave bool) (again b
 	}
 	if err := d.endMove(f.WaitingMove, ctime); err != nil {
 		return false, err
+	}
+	if moved && !f.known && f.To != f.Home {
+		d.ns.noteTheirsMoved(old, f.To, f.File.Ino) // the program can delete it next (moved_away.go)
 	}
 	d.ns.store.NameArrived(f.File.Ino, f.To) // a listing from before the rename can have marked it
 	if !f.known || f.To == f.Home {

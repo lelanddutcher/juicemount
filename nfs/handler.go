@@ -5791,19 +5791,27 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		known = &knownFile{base: metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, epoch: save.epoch, waits: true, offline: true, own: alone.own}
 	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
+		stays := func() {} // the names stay: the server must not follow
 		if alone != nil {
-			written, err := alone.record(newpath)
+			written, undo, err := alone.record(newpath)
 			if err != nil {
 				return err // nothing has changed yet
 			}
 			defer written()
+			stays = func() {
+				if err := undo(); err != nil {
+					op.poison = true
+					jmlog.Warn("a rename failed here, and the server can still follow it", "old", oldpath, "new", newpath, "error", err.Error())
+				}
+			}
 		} else if pendingSource {
 			if err := spool.moveFolder(oldpath, newpath); err != nil {
 				return err
 			}
 		}
-		rowMoved, err := jfs.handler.keepSent(oldpath, save, newpath, known, offline)
+		rowMoved, err := jfs.handler.keepSent(oldpath, save, newpath, known, offline, alone)
 		if err != nil {
+			stays()
 			return err // nothing has changed yet
 		}
 		defer rowMoved()
@@ -5817,11 +5825,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		changed, cancelErr := spool.cancelForDelete(newpath)
 		op.mutated = changed
 		if cancelErr != nil {
+			stays()
 			return cancelErr
 		}
 		n, needSignal, err := spool.migrateForRename(oldpath, newpath, known)
 		rowMoved()
 		if err != nil {
+			stays()
 			op.poison = true // a failed durable migration needs recovery
 			jmlog.Warn("rename: spool migration failed — failing RPC",
 				"old", oldpath, "new", newpath, "error", err.Error())
@@ -6212,9 +6222,10 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		skipBackendRemove = true
 		defer jfs.handler.showAgain(filename)
 	}
+	stays := func() error { return nil }
 	if offline {
 		var err error
-		if skipBackendRemove, err = jfs.handler.removeOffline(filename, save); err != nil {
+		if skipBackendRemove, stays, err = jfs.handler.removeOffline(filename, save); err != nil {
 			return err
 		}
 	}
@@ -6232,7 +6243,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		changed, err := spool.cancelForDelete(filename)
 		op.mutated = changed
 		if err != nil {
-			return err
+			return errors.Join(err, stays())
 		}
 	}
 
@@ -6273,7 +6284,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 			skipBackendRemove, removeErr = true, nil
 		} else if !rmdir && endedOffline(gone, removeErr) && !os.IsNotExist(removeErr) {
 			// It can have happened. This Mac goes on, and the server follows.
-			if done, err := jfs.handler.deleteAlone(filename, e, save, true); err != nil {
+			if done, _, err := jfs.handler.deleteAlone(filename, e, save, true); err != nil {
 				removeErr = errors.Join(removeErr, err)
 			} else if done {
 				skipBackendRemove, removeErr, waits = true, nil, true
