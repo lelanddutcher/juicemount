@@ -3,12 +3,15 @@ package nfs
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/metadata"
+	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 )
@@ -260,5 +263,88 @@ func TestAnotherFileAtTheNameOfANewOne(t *testing.T) {
 				check("uploaded")
 			})
 		})
+	}
+}
+
+// readBy reads the start of a file through a handle that a program holds.
+func (c *macClient) readBy(fh []byte) (st uint32, body []byte) {
+	c.t.Helper()
+	st, r := c.call("READ by the open file", &struct {
+		rpc.Header
+		FH     []byte
+		Offset uint64
+		Count  uint32
+	}{hdr(6), fh, 0, 256 << 10})
+	if st != stOK {
+		return st, nil
+	}
+	var attr nfsc.PostOpAttr
+	var countAndEOF [2]uint32
+	if err := errors.Join(xdr.Read(r, &attr), xdr.Read(r, &countAndEOF)); err != nil {
+		c.t.Fatal(err)
+	}
+	body, err := xdr.ReadOpaque(r)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return st, body
+}
+
+// A program has a file open. The file is renamed, another one is made at its first name,
+// and then a teammate replaces or deletes the renamed one. The program reads its own
+// bytes, or the file that took its name, or it hears that the file is gone. The other
+// file at the first name has nothing to do with it.
+func TestAnOpenFileNeverReadsTheOneAtItsFirstName(t *testing.T) {
+	body, other, theirs := patternedPayload(5000, 1), patternedPayload(6100, 3), patternedPayload(7300, 7)
+	for _, opened := range []string{"when it was made", "after the rename"} {
+		for what, change := range map[string]func(a *offlineApp){
+			"a teammate replaces it": func(a *offlineApp) {
+				a.teammate("out_old.mov", theirs)
+				_, inode := a.serverFile("out_old.mov")
+				if err := a.store.Insert(metadata.MakeEntry("out_old.mov", false, int64(len(theirs)), time.Now(), inode)); err != nil {
+					a.t.Fatal(err)
+				}
+			},
+			"a teammate deletes it": func(a *offlineApp) {
+				if a.cl != nil {
+					a.cl.mu.Lock()
+					delete(a.cl.children[1], "out_old.mov")
+					a.cl.mu.Unlock()
+				} else if err := os.Remove(filepath.Join(a.nas, "out_old.mov")); err != nil {
+					a.t.Fatal(err)
+				}
+				a.store.DeleteFromCache("out_old.mov")
+				if err := a.store.Delete("out_old.mov"); err != nil {
+					a.t.Fatal(err)
+				}
+			},
+		} {
+			t.Run("opened "+opened+"/"+what, func(t *testing.T) {
+				askingApps(t, func(t *testing.T, a *offlineApp) {
+					open := a.madeHere("out.mov", body).open
+					a.ends(map[string][]byte{"out.mov": body})
+					a.known("out.mov")
+					if !a.c.rename("/out.mov", "/out_old.mov") {
+						t.Fatal(a.c.log)
+					}
+					if opened == "after the rename" {
+						_, open = a.c.named("renamed", "out_old.mov")
+					}
+					if !a.c.save("/out.mov", other) {
+						t.Fatal(a.c.log)
+					}
+					a.ends(map[string][]byte{"out.mov": other, "out_old.mov": body})
+					a.known("out.mov")
+					if st, got := a.c.readBy(open); st != stOK || !bytes.Equal(got, body) {
+						t.Fatalf("before the teammate the open file gives status %d and %d bytes, want its own %d", st, len(got), len(body))
+					}
+					change(a)
+					st, got := a.c.readBy(open)
+					if st == stOK && !bytes.Equal(got, body) && !bytes.Equal(got, theirs) {
+						t.Errorf("the open file gives %d bytes of another file (the one at its first name: %v)", len(got), bytes.Equal(got, other))
+					}
+				})
+			})
+		}
 	}
 }

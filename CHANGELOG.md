@@ -26,6 +26,11 @@
   refused each further change ("attempt to write a readonly database"). A file now
   keeps its first number for as long as the volume is mounted: by its name, for a
   program that has it open and in the list of the folder.
+- A program that has a file open never reads another file through it. Before: a render
+  `out.mov` was renamed to `out_old.mov`, a new `out.mov` was written, and a teammate
+  replaced or deleted `out_old.mov`. A player or a copy that still had the old one open
+  then got the bytes of the new `out.mov`, with no error. Files on the server were never
+  damaged this way.
 - After such a save an open program could still read the old bytes of the file
   for some seconds. The app now closes the replaced file when the upload ends.
 - When a Mac's disk is full and a program sends only some of the refused parts

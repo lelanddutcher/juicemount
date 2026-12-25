@@ -324,3 +324,87 @@ func TestLocalHandleOfARenamedFile(t *testing.T) {
 		}
 	}
 }
+
+// A model of what programs hold, over a working day: every number that a name showed
+// leads to the file that it was shown for, or nowhere.
+func TestNoNumberLeadsToAnotherFile(t *testing.T) {
+	s, _ := shownStore(t)
+	rows, files := map[string]uint64{}, map[string]string{} // name -> inode of the row, name -> file
+	held := map[uint64]string{}                             // number that a program got -> its file
+	server := uint64(0)
+	row := func(name string, inode uint64) {
+		if err := s.Insert(MakeEntry(name, false, 10, time.Now(), inode)); err != nil {
+			t.Fatal(err)
+		}
+		rows[name] = inode
+	}
+	look := func(name string) {
+		n := s.ShownInode(rows[name])
+		s.RecordSyntheticHandle(n, name)
+		if was, ok := held[n]; ok && was != files[name] {
+			t.Errorf("the number %x of file %s is shown for file %s too", n, was, files[name])
+		}
+		held[n] = files[name]
+	}
+	made := func(name, file string) { files[name] = file; row(name, NewSyntheticInode()); look(name) }
+	uploaded := func(name string) {
+		server += 100
+		s.mu.Lock()
+		s.noteNumbersLocked(name, rows[name], server, true)
+		s.mu.Unlock()
+		row(name, server)
+		look(name)
+	}
+	renamed := func(from, to string) {
+		inode, file := rows[from], files[from]
+		delete(rows, from)
+		delete(files, from)
+		files[to] = file
+		row(to, inode)
+		look(to)
+	}
+	theirs := func(name, file string) { server += 100; files[name] = file; row(name, server); look(name) }
+	for _, step := range []struct {
+		what string
+		do   func()
+	}{
+		{"a is made", func() { made("a", "A1") }},
+		{"a is uploaded", func() { uploaded("a") }},
+		{"a is saved in place", func() { uploaded("a") }},
+		{"a is renamed to b", func() { renamed("a", "b") }},
+		{"another a is made", func() { made("a", "A2") }},
+		{"the other a is uploaded", func() { uploaded("a") }},
+		{"a teammate makes c", func() { theirs("c", "C1") }},
+		{"c is saved in place", func() { uploaded("c") }},
+		{"c.tmp is made", func() { made("c.tmp", "C2") }},
+		{"c.tmp is uploaded", func() { uploaded("c.tmp") }},
+		{"c.tmp is renamed over c", func() { renamed("c.tmp", "c") }},
+		{"a teammate replaces b", func() { theirs("b", "B1") }},
+		{"b is saved in place", func() { uploaded("b") }},
+		{"a is renamed to d", func() { renamed("a", "d") }},
+		{"a third a is made", func() { made("a", "A3") }},
+		{"the third a is uploaded", func() { uploaded("a") }},
+		{"d is saved in place", func() { uploaded("d") }},
+		{"a teammate deletes d", func() {
+			delete(rows, "d")
+			delete(files, "d")
+			s.DeleteFromCache("d")
+			if err := s.Delete("d"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a is saved in place again", func() { uploaded("a") }},
+	} {
+		step.do()
+		for number, file := range held {
+			if e := s.LookupByInode(number); e != nil && s.SameFile(number, e.Inode) && files[e.Path] != file {
+				t.Errorf("%s: the number %x of file %s leads to %s, which is file %q", step.what, number, file, e.Path, files[e.Path])
+			}
+		}
+		for name, inode := range rows {
+			if e := s.LookupByInode(s.ShownInode(inode)); e == nil || e.Path != name {
+				t.Errorf("%s: the number that %s shows leads to %+v", step.what, name, e)
+			}
+		}
+	}
+}

@@ -2864,6 +2864,16 @@ func (h *JuiceMountHandler) fromHandle(handle []byte, kind metadata.WaitKind) (b
 		if inode&(1<<63) != 0 {
 			if p, ok := h.store.SyntheticHandlePath(inode); ok {
 				row := h.store.LookupByPath(p)
+				// The file of this number was uploaded, and another file has the name
+				// that the number was given out for: the name leads to the wrong bytes.
+				if _, uploaded := h.store.FileOnVolume(inode); uploaded && row != nil && !h.store.SameFile(inode, row.Inode) {
+					if e, err := h.awaitFile(inode); err != nil {
+						return nil, nil, err
+					} else if e != nil {
+						return h.continuationFS(inode, e), splitPath(e.Path), nil
+					}
+					return nil, nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
+				}
 				fs := h.fileFS(inode, row)
 				if row == nil {
 					fs.file = inode // no row to compare with: the descriptor decides
