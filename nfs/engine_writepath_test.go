@@ -725,7 +725,7 @@ func TestWritePathSpooledMkdirNoFUSE(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake.mu.Lock()
-	fake.reserved = map[uint64]bool{} // the numbers are void: the plain mkdir runs
+	fake.reserved, fake.reserveErr = map[uint64]bool{}, syscall.ENOTSUP // the numbers are void, and there are no others: the plain mkdir runs
 	fake.mu.Unlock()
 	if drainer.materializePendingDirs() {
 		t.Fatal("folder not created")

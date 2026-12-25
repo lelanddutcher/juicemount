@@ -32,11 +32,12 @@ func chmodNow(t *testing.T, jfs *juiceFS, name string, mode os.FileMode) {
 	}
 }
 
-// closeNow is one round of closeFolders, to its end.
+// closeNow is one round of settleAttrs, to its end.
 func closeNow(t *testing.T, d *Drainer) bool {
 	t.Helper()
-	waits := d.closeFolders(d.nsRoute())
-	if !pollUntil(t, 10*time.Second, func() bool { return !d.closingFolders.Load() }) {
+	d.attrsNotBefore.Store(0)
+	waits := d.settleAttrs(d.nsRoute())
+	if !pollUntil(t, 10*time.Second, func() bool { return !d.settlingAttrs.Load() }) {
 		t.Fatal("the round did not end")
 	}
 	return waits
@@ -79,8 +80,8 @@ func TestCopyOfAReadOnlyFolderArrives(t *testing.T) {
 			wantRights(t, root, "w/card", 0o755)
 		}
 		d.Start()
-		if !pollUntil(t, 20*time.Second, func() bool { return len(jfs.handler.store.ListFolderRights()) == 0 }) {
-			t.Fatalf("still open: %+v", jfs.handler.store.ListFolderRights())
+		if !pollUntil(t, 20*time.Second, func() bool { return len(jfs.handler.store.ListWaitingAttrs()) == 0 }) {
+			t.Fatalf("still open: %+v", jfs.handler.store.ListWaitingAttrs())
 		}
 		d.Stop(10 * time.Second)
 		for _, name := range clips {
@@ -123,7 +124,7 @@ func TestFolderChangesWhileItsRightsWait(t *testing.T) {
 	ended := func(t *testing.T, d *Drainer) {
 		t.Helper()
 		closeNow(t, d)
-		if w := d.ns.store.ListFolderRights(); len(w) != 0 {
+		if w := d.ns.store.ListWaitingAttrs(); len(w) != 0 {
 			t.Errorf("still waits: %+v", w)
 		}
 	}
@@ -198,18 +199,18 @@ func TestFolderChangesWhileItsRightsWait(t *testing.T) {
 		if err := os.Rename(filepath.Join(root, "w/d"), filepath.Join(root, "w/away")); err != nil {
 			t.Fatal(err)
 		}
-		for i := 1; i < giveUpFolderRights; i++ {
+		for i := 1; i < giveUpAttrs; i++ {
 			closeNow(t, d)
-			d.rightsRetry.mu.Lock()
-			for id, st := range d.rightsRetry.rows {
+			d.attrsRetry.mu.Lock()
+			for id, st := range d.attrsRetry.rows {
 				if st.failures != i {
 					t.Errorf("%d failures after %d rounds", st.failures, i)
 				}
 				st.nextAt = time.Time{}
-				d.rightsRetry.rows[id] = st
+				d.attrsRetry.rows[id] = st
 			}
-			d.rightsRetry.mu.Unlock()
-			if len(d.ns.store.ListFolderRights()) != 1 {
+			d.attrsRetry.mu.Unlock()
+			if len(d.ns.store.ListWaitingAttrs()) != 1 {
 				t.Fatalf("given up after %d refusals", i)
 			}
 		}
@@ -226,7 +227,7 @@ func TestFolderChangesWhileItsRightsWait(t *testing.T) {
 		if e := jfs.handler.store.LookupByPath("w/d"); e.Mode.Perm() != 0o755 {
 			t.Errorf("a chmod that is not done shows %v", e.Mode)
 		}
-		if w := d.ns.store.ListFolderRights(); len(w) != 0 {
+		if w := d.ns.store.ListWaitingAttrs(); len(w) != 0 {
 			t.Errorf("a chmod that is not done left the wish %+v", w)
 		}
 		_ = root
@@ -301,11 +302,11 @@ func TestFoldersAreClosedFromBelow(t *testing.T) {
 	// The folder below waits after a refusal. The one above is not closed before it.
 	below := int64(jfs.handler.store.LookupByPath("w/card/DCIM").Inode)
 	for range 6 {
-		d.rightsRetry.failed(below) // the next try is in 16 s
+		d.attrsRetry.failed(below) // the next try is in 16 s
 	}
 	closeNow(t, d)
 	wantRights(t, root, "w/card", 0o700)
-	d.rightsRetry.clear(below)
+	d.attrsRetry.clear(below)
 	closeNow(t, d)
 	wantRights(t, root, "w/card", 0o700)
 	wantRights(t, root, "w/card/DCIM", 0o555)
@@ -329,7 +330,7 @@ func TestFolderFarAwayIsClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := f.h.store.PutFolderRights(metadata.FolderRights{Inode: ino, Path: "w/card/DCIM", Mode: 0o555, Open: 0o755}); err != nil {
+	if err := putRights(f.h.store, metadata.WaitingAttrs{Dir: true, SetsMode: true, Inode: ino, Path: "w/card/DCIM", Mode: 0o555, Open: 0o755}); err != nil {
 		t.Fatal(err)
 	}
 	f.cl.mu.Lock()
@@ -346,10 +347,14 @@ func TestFolderFarAwayIsClosed(t *testing.T) {
 	if got := f.cl.attrs[ino].Mode; got&0o777 != 0o555 {
 		t.Errorf("the folder has %o", got)
 	}
-	if w := f.h.store.ListFolderRights(); len(w) != 0 {
+	if w := f.h.store.ListWaitingAttrs(); len(w) != 0 {
 		t.Errorf("still waits: %+v", w)
 	}
 	if n := len(f.cl.lookups); n != 3 {
 		t.Errorf("%d questions for a path of 3 names", n)
 	}
+}
+
+func putRights(store *metadata.Store, to metadata.WaitingAttrs) error {
+	return store.ChangeWaitingAttrs(to.Inode, func(w *metadata.WaitingAttrs) { *w = to })
 }

@@ -135,7 +135,6 @@ type JuiceMountHandler struct {
 	inPlaceDates           inPlaceDates // in_place_date.go
 	namespace              namespaceCoordinator
 	volumeDev              atomic.Uint64 // see onVolume
-	laterDates             laterDates    // dates that wait for the volume (later_date.go)
 	completedMutations     completedMutations
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
@@ -2483,11 +2482,6 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 		return false
 	}
 	select {
-	case <-h.laterDates.ended():
-	case <-time.After(deadline):
-		return false
-	}
-	select {
 	case <-previewDone:
 	case <-time.After(deadline):
 		// Retain spool, FD pool, session, and store while source/proof owns them.
@@ -3388,6 +3382,11 @@ func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
 	if e != nil && e.IsDir {
 		mtime := jfs.handler.store.DirectoryVisibilityMtime(e.Path, e.Mtime)
 		return e.FileInfoWithModTime(mtime)
+	}
+	if at, waits := jfs.handler.store.ShownDate(e.Inode); waits {
+		clone := *e
+		clone.ResetGetAttrCache()
+		return clone.FileInfoWithModTime(at).WithNumber(jfs.number(e.Inode))
 	}
 	return e.FileInfo().WithNumber(jfs.number(e.Inode))
 }
@@ -5661,7 +5660,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		dest := jfs.handler.store.LookupByPath(newpath)
 		local := src != nil && src.LocalOnly && !save.overAFile() && (dest == nil || (dest.Mode.IsRegular() && save.onlyHere(offline))) &&
 			(srcPending || (!src.IsDir && spool.HasPending(oldpath)))
-		if !local {
+		if !local && !offline { // without a link the volume has no part in this, or it would have been refused
 			drainer := jfs.handler.drainer.Load()
 			if drainer == nil {
 				return errFUSETimeout
@@ -5728,8 +5727,20 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// waits for the link (ErrPendingDirConflict documents the same rule
 		// for the durable rows).
 		if spool.pendingAtOrUnder(newpath) || (pendingSource && destEntry != nil) {
-			spool.SignalReady()
-			return errFUSETimeout
+			if !offline {
+				spool.SignalReady()
+				return errFUSETimeout
+			}
+			if err := jfs.handler.takeEmptyFolderAway(oldEntry, newpath); err != nil {
+				return err
+			}
+			op.mutated = true
+			if destEntry, destinationToken = nil, (metadata.MirrorToken{}); !sourceToken.IsZero() {
+				if _, destEntry, tokens, err = jfs.observeRename(oldpath, newpath); err != nil {
+					return err
+				}
+				sourceToken, destinationToken, destinationParentToken = tokens.source, tokens.destination, tokens.destinationParent
+			}
 		}
 	}
 
@@ -6717,9 +6728,9 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 				_, result.spoolPending = spool.pendingDir(rel)
 			}
 		}
-		// A folder that this closes stays open on the volume while uploads
-		// into it wait (folder_rights.go).
-		rights, err := h.planFolderRights(row, mode, backendEligible)
+		// The volume gets them later without a link, and a folder that this closes
+		// stays open there while uploads into it wait (waiting_attrs.go).
+		rights, err := h.planRights(row, mode, backendEligible)
 		if err != nil {
 			return result, errFUSETimeout
 		}

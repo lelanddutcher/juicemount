@@ -201,8 +201,10 @@ type Drainer struct {
 	ns          *JuiceMountHandler
 	symlinkWake atomic.Bool
 	// The rights of folders that wait for uploads (folder_rights.go).
-	closingFolders atomic.Bool
-	rightsRetry    dirRetryBackoff
+	settlingAttrs  atomic.Bool // waiting_attrs.go
+	attrsNotBefore atomic.Int64
+	attrsRetry     dirRetryBackoff
+	makingFolders  atomic.Bool // spooled_mkdir.go
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.
@@ -784,7 +786,7 @@ func (d *Drainer) dispatchLoop() {
 	symlinkCheckNeeded := true
 	dirsRemaining := false
 	unsettled := false
-	foldersOpen := false
+	attrsWait := false
 	var nextSymlinkAttempt time.Time
 	for {
 		// When offline, poll at a tighter cadence than pollFallback so we
@@ -793,7 +795,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled || foldersOpen {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled || attrsWait {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -854,6 +856,9 @@ func (d *Drainer) dispatchLoop() {
 		if wasOffline {
 			wasOffline = false
 			symlinkCheckNeeded = true
+			// What failed while the link was going says nothing about now.
+			d.dirRetry.reset()
+			d.attrsRetry.reset()
 			if n, err := d.spool.RetryFailedAutomatic(); err != nil {
 				log.Printf("drainer: reconnect RetryFailed: %v", err)
 			} else if n > 0 {
@@ -875,13 +880,12 @@ func (d *Drainer) dispatchLoop() {
 		// Folders first: a file or link inside a pending folder needs it.
 		// The spooled MKDIR row is created before any file in it, and each
 		// round creates parents before children (spooled_mkdir.go).
-		dirsRemaining = d.materializePendingDirs()
-		if movesWait { // for a folder, for example
-			movesWait = d.settleWaitingMoves(rt, sentWait)
-		}
-		unsettled = unsettled || movesWait
+		// This runs beside the uploads: a tree of thousands that was laid out
+		// without a link takes minutes on a distant one.
+		dirsRemaining = d.makeFolders()
+		unsettled = unsettled || movesWait // for a folder, for example
 		d.dirInodes.topUp()
-		foldersOpen = d.closeFolders(rt)
+		attrsWait = d.settleAttrs(rt)
 		if d.symlinkWake.Swap(false) {
 			symlinkCheckNeeded = true
 			nextSymlinkAttempt = time.Time{}
@@ -916,6 +920,13 @@ func (d *Drainer) dispatchLoop() {
 			if len(rows) == 0 {
 				break
 			}
+			if d.ns != nil && d.ns.store.CountWaitingAttrs() > 0 {
+				names := make([]string, len(rows))
+				for i, row := range rows {
+					names[i] = row.NFSPath
+				}
+				d.foldersReady(rt, names...)
+			}
 			dispatched := 0
 			var laneFull *metadata.SpoolRow
 			for _, row := range rows {
@@ -925,6 +936,10 @@ func (d *Drainer) dispatchLoop() {
 				// A file waits for its pending folder (created above, or
 				// on a later round when a lease or the link blocks it).
 				if d.spool.pendingAncestor(row.NFSPath) || sentWait[row.NFSPath] {
+					continue
+				}
+				if len(d.unreadyAbove(row.NFSPath)) > 0 {
+					unsettled = true // its folder can be closed on the server still
 					continue
 				}
 				if d.spool.waitsForServer(row.NFSPath) {

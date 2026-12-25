@@ -263,11 +263,10 @@ func TestSpooledMkdirClientWorksInsideFolderBeingCreated(t *testing.T) {
 	}
 
 	fake.mkdirGate <- struct{}{} // w/new
-	<-done
-	// w/new/inner arrived after this pass listed the rows: the next pass
-	// creates it.
-	fake.mkdirGate = nil
-	if remaining := drainer.materializePendingDirs(); remaining {
+	// w/new/inner arrived while this pass was at work: it creates it too.
+	<-fake.mkdirEntered
+	fake.mkdirGate <- struct{}{}
+	if remaining := <-done; remaining {
 		t.Fatal("folders left after materialization")
 	}
 	if got := fake.createdOrder(); len(got) != 2 || got[0] != "w/new" || got[1] != "w/new/inner" {
@@ -392,26 +391,31 @@ func TestSpooledMkdirRecreatesParentRemovedRemotely(t *testing.T) {
 	}
 }
 
-func TestSpooledMkdirFallsBackToPlainMkdirWhenNumberUnknown(t *testing.T) {
+func TestSpooledMkdirTakesANewNumberWhenItsOwnIsVoid(t *testing.T) {
 	jfs, fuseRoot, _, drainer, fake := newSpooledMkdirFixture(t)
 	if err := jfs.MkdirAll("w/restart", 0o755); err != nil {
 		t.Fatal(err)
 	}
 	fake.mu.Lock()
 	fake.reserved = map[uint64]bool{} // juicefs restarted and forgot its numbers
+	old := fake.next
 	fake.mu.Unlock()
 	if drainer.materializePendingDirs() {
 		t.Fatal("folder not created")
 	}
 	if _, err := os.Stat(filepath.Join(fuseRoot, "w/restart")); err != nil {
-		t.Fatalf("plain mkdir fallback: %v", err)
+		t.Fatal(err)
+	}
+	if e := jfs.handler.store.LookupByPath("w/restart"); e == nil || e.Inode < old || e.LocalOnly {
+		t.Fatalf("the folder is %+v, want a number from %d on", e, old)
 	}
 	drainer.dirInodes.mu.Lock()
-	n := drainer.dirInodes.availableLocked()
-	drainer.dirInodes.mu.Unlock()
-	if n != 0 {
-		t.Fatalf("pool kept %d numbers of a restarted juicefs", n)
+	for _, r := range drainer.dirInodes.ranges {
+		if r.next < old {
+			t.Errorf("the pool kept numbers of a restarted juicefs: %+v", r)
+		}
 	}
+	drainer.dirInodes.mu.Unlock()
 	// L1: the unused numbers went back to juicefs, so a juicefs that did not
 	// in fact restart does not keep them reserved.
 	fake.mu.Lock()
@@ -496,8 +500,8 @@ func TestSpooledMkdirKeepsSynchronousPathWithoutReservation(t *testing.T) {
 	if err := jfs2.MkdirAll("w/off", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if spool2.pendingDirCount() != 0 {
-		t.Fatal("offline MKDIR took the online spooled path")
+	if spool2.pendingDirCount() != 1 {
+		t.Fatal("nothing brings a folder that was made offline to the volume")
 	}
 	if _, err := os.Lstat(filepath.Join(fuseRoot2, "w/off")); !os.IsNotExist(err) {
 		t.Fatal("offline MKDIR touched the volume")
@@ -1073,7 +1077,7 @@ func TestSpooledMkdirESRCHForOneNumberKeepsThePool(t *testing.T) {
 	fake.mu.Unlock()
 	drainer.materializePendingDirs()
 	if _, err := os.Stat(filepath.Join(fuseRoot, "w/odd")); err != nil {
-		t.Fatalf("folder not created plainly: %v", err)
+		t.Fatalf("folder not created: %v", err)
 	}
 	drainer.dirInodes.mu.Lock()
 	after := drainer.dirInodes.availableLocked()
@@ -1081,7 +1085,7 @@ func TestSpooledMkdirESRCHForOneNumberKeepsThePool(t *testing.T) {
 	fake.mu.Lock()
 	releases := fake.releaseSeen - releasesBefore
 	fake.mu.Unlock()
-	if after != before-1 || releases != 1 {
-		t.Fatalf("pool %d -> %d numbers with %d release messages; want one number given back as the probe", before, after, releases)
+	if after != before-2 || releases != 1 {
+		t.Fatalf("pool %d -> %d numbers with %d release messages; want one number given back as the probe, and one used", before, after, releases)
 	}
 }

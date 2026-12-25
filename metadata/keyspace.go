@@ -1653,7 +1653,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict bool
 	}
 	toUpsert, newDirs = buildReconcileChildEntries(children, attrByInode, rc.store.LookupByPath)
 	for _, e := range toUpsert {
-		if e.IsDir && rc.store.folderRightsWait(e.Inode) {
+		if rc.store.rightsWait(e.Inode) {
 			e.Mode = keepRights(e.Mode, rc.store.LookupByInode(e.Inode))
 		}
 	}

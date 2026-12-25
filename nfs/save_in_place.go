@@ -207,7 +207,7 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 		inode = h.nextSyntheticInode()
 	}
 	save.SetInode(inode)
-	h.laterDates.drop(filename, nil) // it was for the bytes before
+	h.dropDate(filename) // it was for the bytes before
 	h.clampWriteSize(filename, 0)
 	if err := h.store.SetSizeExact(filename, 0, time.Now()); err != nil {
 		// Nobody has seen this save yet, so ending it takes everything back.
