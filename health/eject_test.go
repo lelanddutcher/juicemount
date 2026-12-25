@@ -14,15 +14,17 @@ import (
 )
 
 type fakeEjection struct {
-	held, ejected   bool
-	leaving, writes atomic.Bool
-	listed          []bool
-	why             string
+	held, ejected           bool
+	leaving, silent, writes atomic.Bool
+	listed                  []bool
+	why                     string
 }
 
-func (f *fakeEjection) Held() bool        { return f.held }
-func (f *fakeEjection) Ejected() bool     { return f.ejected }
-func (f *fakeEjection) Leaving() bool     { return f.leaving.Load() }
+func (f *fakeEjection) Held() bool    { return f.held }
+func (f *fakeEjection) Ejected() bool { return f.ejected }
+func (f *fakeEjection) Kernel() (known, silent bool) {
+	return f.leaving.Load(), f.silent.Load()
+}
 func (f *fakeEjection) Waits() bool       { return f.writes.Load() }
 func (f *fakeEjection) Listed(there bool) { f.listed = append(f.listed, there) }
 func (f *fakeEjection) Eject(why string)  { f.ejected, f.why = true, why }
@@ -132,6 +134,13 @@ func TestAnEjectIsRespectedAndADroppedMountComesBack(t *testing.T) {
 			m.stuck()
 		}, false},
 
+		{"umount of a volume whose server is silent", func(m *ejectMonitor) { m.wish.silent.Store(true); m.well(); m.NoteNFSGoodbye() }, true},
+		{"the server was silent, healthy since", func(m *ejectMonitor) {
+			m.wish.silent.Store(true)
+			m.well()
+			m.wish.silent.Store(false)
+			m.well()
+		}, true},
 		{"umount of a volume while a WRITE waits, seen during a stat", func(m *ejectMonitor) {
 			m.well()
 			m.wish.leaving.Store(true)
@@ -143,6 +152,11 @@ func TestAnEjectIsRespectedAndADroppedMountComesBack(t *testing.T) {
 			m.NoteNFSEjectAsked()
 			m.look(ComponentStatus{Message: nfsMsgNotMounted, nfsWentSilent: true})
 		}, true},
+		{"the server was silent, macOS answered from its cache, then dropped it", func(m *ejectMonitor) {
+			m.well()
+			m.wish.silent.Store(true)
+			m.well()
+		}, false},
 		{"macOS gives it up during the first stat without an answer", func(m *ejectMonitor) {
 			m.well()
 			m.look(ComponentStatus{Message: nfsMsgNotMounted, nfsWentSilent: true})

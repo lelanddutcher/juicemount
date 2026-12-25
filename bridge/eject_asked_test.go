@@ -62,11 +62,13 @@ func TestTheKernelSaysThatTheUnmountRuns(t *testing.T) {
 		change func(*mounttable.NFSState)
 		err    error
 		want   bool
+		silent bool
 	}{
-		"it knows the mount":        {want: true},
-		"it does not know it":       {err: errors.New("no such file or directory")},
-		"it has given the mount up": {change: func(s *mounttable.NFSState) { s.Dead = true }},
-		"of another boot":           {change: func(s *mounttable.NFSState) { s.BootID = "other" }},
+		"it knows the mount":         {want: true},
+		"the server does not answer": {change: func(s *mounttable.NFSState) { s.Waiting = true }, want: true, silent: true},
+		"it does not know it":        {err: errors.New("no such file or directory")},
+		"it has given the mount up":  {change: func(s *mounttable.NFSState) { s.Dead = true }, silent: true},
+		"of another boot":            {change: func(s *mounttable.NFSState) { s.BootID = "other" }},
 	} {
 		askNFSState = func(_ context.Context, fsid [2]int32) (mounttable.NFSState, error) {
 			s := mounttable.NFSState{Version: 1, BootID: r.BootID, FSID: fsid}
@@ -75,8 +77,8 @@ func TestTheKernelSaysThatTheUnmountRuns(t *testing.T) {
 			}
 			return s, c.err
 		}
-		if got := e.Leaving(); got != c.want {
-			t.Errorf("%s: %v", name, got)
+		if known, silent := e.Kernel(); known != c.want || silent != c.silent {
+			t.Errorf("%s: known %v, silent %v", name, known, silent)
 		}
 	}
 }

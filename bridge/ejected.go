@@ -77,23 +77,26 @@ func (volumeEjection) Listed(there bool) {
 	}
 }
 
-// Leaving asks the kernel about the number of our own mount. It knows a mount until
-// its unmount has ended. One that macOS has given up is as good as gone.
-func (volumeEjection) Leaving() bool {
+// Kernel asks about the number of our own mount. The kernel knows a mount until its
+// unmount has ended. One that macOS has given up is as good as gone.
+func (volumeEjection) Kernel() (known, silent bool) {
 	globalMu.Lock()
 	c := globalNFSController
 	globalMu.Unlock()
 	if c == nil {
-		return false
+		return false, false
 	}
 	r := c.Record()
 	if r == nil || r.Mount == nil || r.Mount.FSID == [2]int32{} {
-		return false
+		return false, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	s, err := askNFSState(ctx, r.Mount.FSID)
-	return err == nil && s.BootID == r.BootID && s.FSID == r.Mount.FSID && !s.Dead
+	if err != nil || s.BootID != r.BootID || s.FSID != r.Mount.FSID {
+		return false, false
+	}
+	return !s.Dead, s.Dead || s.Waiting
 }
 
 func (volumeEjection) Waits() bool {

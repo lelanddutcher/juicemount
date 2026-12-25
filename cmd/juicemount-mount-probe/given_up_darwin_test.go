@@ -98,11 +98,11 @@ func (w *nobodysWish) Eject(why string) {
 	defer w.mu.Unlock()
 	w.why = why
 }
-func (w *nobodysWish) Leaving() bool {
+func (w *nobodysWish) Kernel() (known, silent bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	s, err := mounttable.NFSStateFromHelper(ctx, w.probe, w.fsid)
-	return err == nil && !s.Dead
+	return err == nil && !s.Dead, err == nil && (s.Dead || s.Waiting)
 }
 
 // macOS gives a volume up by itself, and the real health monitor brings it back.
