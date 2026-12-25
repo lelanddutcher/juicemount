@@ -271,9 +271,11 @@ func TestWhatComesDuringAWriteInPlace(t *testing.T) {
 				}
 				sendsAgain := func() { // macOS sends a WRITE without an answer again
 					t.Helper()
-					_, fh := a.c.lookup("/" + stateName)
-					if st := a.c.writeOnceAt(fh, 100<<10, line); st != stOK {
-						t.Fatalf("the WRITE again: %d", st)
+					if event != "offline" { // this app does not know the handles of the one before
+						_, fh = a.c.lookup("/" + stateName)
+					}
+					if _, _, ok := a.c.writeAt(fh, 100<<10, line); !ok {
+						t.Fatalf("the WRITE again:\n%s", strings.Join(a.c.log, "\n"))
 					}
 				}
 				switch event {
