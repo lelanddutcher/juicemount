@@ -86,6 +86,7 @@ process of the machine that asks for memory. If `ps` hangs during a run, kill th
 | `stages` | Run the app's library (`jmapp`) and stop everything at once in the middle of uploads, 5 times. Then ask it to save the set-aside files to this machine. Only `direct`; not a part of `all`. | A minute after each start no half-uploaded file of the stopped process is on the server, and no name is listed with 0 bytes. The app lists each set-aside file with its size. At the end every finished copy is whole, on the server or in the folder of kept files. |
 | `replace` | A teammate replaces a file. Open and read it at once. 100 files. | New bytes, 100 of 100. A retry that ends in new bytes is good. |
 | `rename` | Rename files in a folder eight levels deep, 5 runs. | `direct` takes at most 1.5 times the fuse time (the table compares the medians). |
+| `renamekinds` | The same folder, five kinds of rename, 5 runs of 4 each: a file to a free name (`plain`), over a file (`over`), a new file over a file as an app saves (`save`), into another folder (`into`), a folder (`folder`). Not in `all`: `./run.sh case renamekinds abroad`. | Every call succeeds, every save is on the server, every name is right on the teammate's mount. The numbers `s_<kind>` are the medians. With `-trace`: two renames of each kind, one by one, each printed with its start time, for a count of round trips. |
 | `spool` | Copy 1.5 GiB with a write buffer of 1 GiB. | No error, equal SHA-256. |
 | `freeze` | Stop the helper with SIGSTOP while reading, saving and listing. | No call takes longer than 90 s. No accepted save is lost. |
 | `linkdown` | Drop every packet for 60 s during the same work. | The same. |
@@ -93,6 +94,7 @@ process of the machine that asks for memory. If `ps` hangs during a run, kill th
 | `folders` | Read a 4 GiB file that stays open and 100 small files once a second, all from the local disk, while the teammate makes a folder every second elsewhere. | Every read gives the right bytes. The numbers are what counts: the times of the reads, and `from_unix` and `to_unix` to count the questions in the log of Redis (`MONITOR`). |
 | `reopen` | Read 100 small files from the local disk, one after the other, again after a pause (`-settle`, 31 s) in which the server's lists of their blocks got too old to trust. `-rounds` times. | Every read gives the right bytes. The numbers are what counts: the seconds for the 100 files. |
 | `offlinesave` | Cut the link. Save by rename over files of the server, as macOS does: with "._" files, with a file that is open, twice, and `cp` over a file. First before the app knows that it is offline, then offline. Bring the link back. | Offline each call works in less than 1 s. The server ends with the last save of each file and no other name. |
+| `offlinemove` | Cut the link for 40 s, `-rounds` times (at most 5; `-seconds` for a longer cut). Meanwhile three programs save as TextEdit, Preview and Blender do: they move the old file away, give its name to the new one, and delete the old one or keep it as a backup. The first save is before the app knows that it is offline. With `-again` the app is killed during each cut and starts without a link. With `-peer` a teammate saves over a file just when the app gives it another name on the server (start `edlab peer` in the client of the other arm first, and clear `/mate/peer`). | Every save works, and each one after the first takes less than 0.5 s. A minute after the link is back the server has the last saves, the backup, and no other name. With `-peer`: every file that the program or the teammate saved is there, and no file has a technical name. |
 | `begunupload` | Save three files with a second name (hard link) in place offline: such a file is written over by its upload. Bring the link back until their uploads have begun, and cut it: the server has empty or half files. Offline, save over one by rename, rename one, and do both with one. Bring the link back. Use `abroad`, else the uploads are too fast. | The server ends with the last saves under the last names, and no other name. |
 | `manysaves` | Save by rename 200 times over ten files, with short pauses, and 50 times offline. | No conflict copy, and the last save of each file is on the server. `own_number_after_*` counts the files that the app's list still has under its own number after the uploads. |
 | `saveinplace` | Programs that empty a file of the server and write it again (`cat > x`): 50 MB once, 1 MB many times, 20 files that a teammate changes at the same moment, a file with a mode and an attribute. The server's file is looked at every 100 ms. For the times: a line added to a file and a change in its middle, on `fuse` only. | The 50 MB take the program less than 2 s, with no error. Each look sees a whole old or a whole new file. The teammate's change stays, 20 of 20, and the save is beside it as a conflict copy. Mode and attribute stay. |
@@ -158,7 +160,7 @@ Most cases take one to two minutes. `pins` takes up to four: the app makes its
 cache larger for a pinned set on a pass that runs once a minute. A case that
 fails can take longer, because it waits 60 s for uploads and 90 s for a call.
 
-`pinchange`, `folders`, `reopen`, `offlinesave`, `begunupload` and `manysaves` are not part of `all` and `selfcheck`; run them with `case`.
+`pinchange`, `folders`, `reopen`, `offlinesave`, `offlinemove`, `begunupload` and `manysaves` are not part of `all` and `selfcheck`; run them with `case`.
 `pinchange` asks for one
 change at a time: `./run.sh case pinchange lan fuse -change add`. With `folder`
 it passes when no file is ready under the old name. On `abroad` its files are 1 MiB
@@ -180,6 +182,7 @@ Flags after the arm change a case, for example
 | `-hang-limit D` | The longest that one call may take. |
 | `-change WHAT` | `pinchange`: `replace` (the default), `add`, `rename` or `delete` one file, `storm` (small new files for 10 s), `folder` (rename the pinned folder), `none`, or `fresh` (no change, but the folder was filled a moment ago). |
 | `-rounds N` | `pinchange`: how many folders. `reopen`: how many pauses. `killsave`: how many kills. |
+| `-trace` | `renamekinds`: one rename at a time, printed, with a pause of `-settle` after each. |
 | `-env NAME=VALUE` | One more variable for the server. |
 | `-break` | Plant the fault of `selfcheck`. |
 

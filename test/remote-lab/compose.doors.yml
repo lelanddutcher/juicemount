@@ -1,0 +1,47 @@
+# The door for real Macs on the local network. lab.sh adds this file when the
+# lab was set up with JMLAB_DOOR=<address of this host>.
+#
+#   Mac --> this host's port --> door --> nas network            ("near")
+#                                 door --> wan --> nas network    ("far")
+#
+# A Mac needs no tunnel and no administrator rights: it uses this host's address
+# with the two ports below, for Redis and for the object store (juicefs
+# --bucket, or the app's setting for another storage address). lab.sh door
+# changes the way of one Mac while it works, or cuts it off (lib/door.sh).
+#
+# The ports are published on one address of this host. Only a Mac that lab.sh
+# door has named gets through; the server's own passwords are the lab's
+# throwaway ones.
+services:
+  door:
+    image: jmlab:${JMLAB_TAG:-local}
+    init: true
+    depends_on:
+      wan:
+        condition: service_healthy
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      # The answers of the far way come in where the near way goes out.
+      net.ipv4.conf.all.rp_filter: "0"
+      net.ipv4.conf.default.rp_filter: "0"
+    environment:
+      NAS_SUBNET: ${JMLAB_NAS_SUBNET:-10.231.10.0/24}
+      WAN_REMOTE_IP: ${JMLAB_WAN_REMOTE_IP:-10.231.20.2}
+      PROXY_IP: ${JMLAB_PROXY_IP:-10.231.10.20}
+      SILO_IP: ${JMLAB_SILO_IP:-10.231.10.30}
+    entrypoint: ["/lab/lib/door.sh", "run"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/door.ready"]
+      interval: 1s
+      retries: 30
+    ports:
+      - "${JMLAB_DOOR:?the address of this host that the Macs use}:${JMLAB_DOOR_REDIS_PORT:-36379}:6379/tcp"
+      - "${JMLAB_DOOR}:${JMLAB_DOOR_S3_PORT:-39000}:9000/tcp"
+    volumes:
+      - ./:/lab:ro
+    networks:
+      nas:
+        ipv4_address: ${JMLAB_DOOR_NAS_IP:-10.231.10.60}
+      remote:
+        ipv4_address: ${JMLAB_DOOR_REMOTE_IP:-10.231.20.60}

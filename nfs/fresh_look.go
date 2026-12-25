@@ -39,7 +39,8 @@ import (
 // The rules for the callers:
 //
 //   - The last look comes directly before the act (the rename or the truncate).
-//     What is left is the time of one call.
+//     A rename compares once more in the same step (rename_expect.go); for a
+//     truncate the time of one call is left.
 //   - What the row records about the server's file (its base, and the upload's
 //     record) is read the same way. Two looks from two sources can differ for
 //     this Mac's own change.
@@ -97,6 +98,8 @@ func setStat(st *unix.Stat_t, now metadata.FileNow) {
 	st.Ino, st.Size = now.Inode, now.Size
 	st.Mtim, st.Ctim = unix.NsecToTimespec(now.MtimeNs), unix.NsecToTimespec(now.CtimeNs)
 	setNum(&st.Nlink, now.Nlink)
+	st.Uid = now.Owner
+	setNum(&st.Mode, uint64(st.Mode)&^0o7777|uint64(now.Mode))
 }
 
 // setNum stores n in a field of a stat, whose size differs between systems.
@@ -164,19 +167,33 @@ func (d *Drainer) fileInRedis(name string, inode uint64) (metadata.FileNow, erro
 
 // replaceAtName renames stage over the file at dest, if that is still the file
 // that the save expects. matches is false when it is another one, and lookErr is
-// set when the look has no answer; nothing is renamed then.
-//
+// set when the look has no answer; nothing is renamed then. juicefs compares once
+// more inside the rename (rename_expect.go), and when it finds another file than
+// the look did, the look is made again.
+func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
+	for looks := 0; looks <= drainLooksLimit; looks++ {
+		matches, lookErr, err = d.replaceOnce(rt, stage, dest)
+		if !matches || !errors.Is(err, errNameTaken) {
+			if errors.Is(err, errExpectNotSaid) {
+				return false, err, nil
+			}
+			return matches, lookErr, err
+		}
+	}
+	return false, errDestinationChanging, nil
+}
+
 // A teammate can swap the folder between the look and the rename. Through the
 // mount the rename then finds no stage in the new folder, and fails. Without a
 // mount the two ends of a rename are resolved one after the other, so the folder
 // is resolved once, for the look and for both ends.
-func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
+func (d *Drainer) replaceOnce(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
 	if !rt.active() {
 		st, err := d.lookNow(rt, dest)
 		if err != nil || !stage.replace.matches(&st) {
 			return false, err, nil
 		}
-		return true, nil, d.nsRename(rt, stage.path, dest, 0)
+		return true, nil, d.ns.renameOver(stage.ino, fileNow(&st), func() error { return d.nsRename(rt, stage.path, dest, 0) })
 	}
 	rel, err := d.engineRel(dest)
 	if err != nil {
@@ -192,10 +209,13 @@ func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (
 	if err != nil {
 		return false, err, nil
 	}
-	if st := engineUnixStat(a); !stage.replace.matches(&st) {
+	st := engineUnixStat(a)
+	if !stage.replace.matches(&st) {
 		return false, nil, nil
 	}
-	return true, nil, rt.we.Rename(ctx, folder, path.Base(stage.path), folder, name, 0)
+	return true, nil, d.ns.renameOver(stage.ino, fileNow(&st), func() error {
+		return rt.we.Rename(ctx, folder, path.Base(stage.path), folder, name, 0)
+	})
 }
 
 // sameFile reports whether two looks found one file that did not change in
@@ -306,12 +326,13 @@ func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, u
 	was := <-kernel
 	st := was.st // for what only the kernel says, when Redis has no answer
 	if err == nil {
-		st = unix.Stat_t{Uid: now.Uid}
-		setNum(&st.Mode, uint64(now.Mode))
+		st = unix.Stat_t{}
 		if now.Regular {
 			st.Mode |= unix.S_IFREG
 		}
 		setStat(&st, now)
+	} else if d.ns.redisClient.Load() != nil {
+		st.Uid = ownerUnknown // the kernel does not know it
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) && was.ok {
 		now, err = metadata.FileNow{Inode: uint64(was.st.Ino), Regular: was.st.Mode&unix.S_IFMT == unix.S_IFREG, //nolint:unconvert // int types differ on Darwin
@@ -340,21 +361,49 @@ func (d *Drainer) baseNow(name string, e *metadata.Entry) (metadata.SpoolBase, u
 	return base, st, nil
 }
 
-// shownBase returns base, the server's file now, or the version of row e when that
-// is what this Mac shows. own: the difference is this Mac's own upload or write.
+// shownBase returns base, the server's file now, or what the save may replace when
+// this Mac shows another version: that one, or nothing when its number on the server
+// is not known. own: the difference is this Mac's own upload or write.
 func (d *Drainer) shownBase(name string, e *metadata.Entry, now metadata.FileNow, base metadata.SpoolBase) (_ metadata.SpoolBase, own bool) {
-	file := e.Inode
+	file, other, own := d.showsOther(name, e, now)
+	switch {
+	case !other:
+		return base, own
+	case syntheticInode(file): // a base needs a number
+		return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}, false
+	}
+	return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: file, MtimeNs: e.Mtime.UnixNano(), Len: e.Size}, false
+}
+
+// showsOther reports whether row e shows another version than now, the server's file
+// at name. file is the number that the version of the row has on the server, or a
+// local one while that is not known.
+//
+// The row can be this Mac's own note of its last upload: no word of the server has
+// confirmed it yet. It says as much as any other row. The upload knows the number of
+// the file that it made, and has read the date back from the server. After a restart
+// the number can be unknown. The length and the date then decide, and where the date
+// is not exact, the record of the upload.
+func (d *Drainer) showsOther(name string, e *metadata.Entry, now metadata.FileNow) (file uint64, other, own bool) {
+	file = e.Inode
 	if d.ns != nil {
 		file = d.ns.fileOf(e.Inode)
 	}
 	if d.placedNow(now) || // or this Mac's own write into that file
 		(file == now.Inode && d.spool.Meta().Owner().OwnBytesMarked(name, now.Size, time.Unix(0, now.MtimeNs))) {
-		return base, true
+		return file, false, true
 	}
-	if !e.LocalOnly && !syntheticInode(e.Inode) && (file != now.Inode || e.Size != now.Size || !sameDate(e, now.MtimeNs)) {
-		return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: file, MtimeNs: e.Mtime.UnixNano(), Len: e.Size}, false
+	if e.Size != now.Size || !sameDate(e, now.MtimeNs) {
+		return file, true, false
 	}
-	return base, false
+	if !syntheticInode(file) {
+		return file, file != now.Inode, false
+	}
+	if e.MtimeNsecKnown {
+		return file, false, false
+	}
+	sent, err := d.spool.Meta().UploadedInode(name, e.Size)
+	return file, err != nil || sent != 0 && sent != now.Inode, false
 }
 
 // sameDate reports whether the mirror's row has the date mtimeNs. A row without

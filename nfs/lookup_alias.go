@@ -7,7 +7,6 @@ import (
 	"unicode/utf8"
 
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
-	"github.com/lelanddutcher/juicemount/metadata"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -96,56 +95,39 @@ func (jfs *juiceFS) boundLookupAlias(name string) (*nfslib.LookupAlias, error) {
 }
 
 // afterSnapshot is a per-call test barrier, nil in production. No serving lock
-// spans metadata lookup or a conflict's local Stat. Recheck the captured cohort
-// instead: the drainer can publish a conflict without a namespace operation.
+// spans the metadata lookup. Recheck the captured cohort instead.
 func (jfs *juiceFS) boundLookupAliasSnapshot(name string, afterSnapshot func()) (*nfslib.LookupAlias, error) {
 	if err := jfs.handler.namespace.servingError(name); err != nil {
 		return nil, err
 	}
 	spool := jfs.handler.spool.Load()
-	var view *conflictReadView
 	var active *SpoolEntry
 	if spool != nil {
 		if spool.index == nil || spool.closed.Load() {
 			return nil, errFUSETimeout
 		}
-		view = spool.conflictRead(name)
 		active, _ = spool.LookupActive(name)
 	}
 	var info os.FileInfo
-	var inode uint64
-	var entry *metadata.Entry
-	if view != nil {
-		if view.inode == 0 {
+	entry := jfs.handler.store.LookupByPath(name)
+	if entry == nil {
+		return nil, nil // no handleable mirror identity; never fabricate one
+	}
+	inode := entry.Inode
+	if active != nil {
+		activeInfo := spoolFileInfoForEntry(path.Base(name), active)
+		if activeInfo.inode == 0 || activeInfo.inode != inode {
 			return nil, errFUSETimeout
 		}
-		if err := view.check(); err != nil {
-			return nil, err
-		}
-		inode, info = view.inode, view.info()
+		activeInfo.inode = jfs.number(inode)
+		info = activeInfo
+	} else if size := jfs.handler.markedSize(name, entry); size > entry.Size {
+		clone := *entry
+		clone.Size = size
+		clone.ResetGetAttrCache()
+		info = jfs.entryToFileInfo(&clone)
 	} else {
-		entry = jfs.handler.store.LookupByPath(name)
-		if entry == nil {
-			return nil, nil // no handleable mirror identity; never fabricate one
-		}
-		inode = entry.Inode
-		if active != nil {
-			activeInfo := spoolFileInfoForEntry(path.Base(name), active)
-			if activeInfo.inode == 0 || activeInfo.inode != inode {
-				return nil, errFUSETimeout
-			}
-			activeInfo.inode = jfs.number(inode)
-			info = activeInfo
-		} else {
-			if size := jfs.handler.markedSize(name, entry); size > entry.Size {
-				clone := *entry
-				clone.Size = size
-				clone.ResetGetAttrCache()
-				info = jfs.entryToFileInfo(&clone)
-			} else {
-				info = jfs.entryToFileInfo(entry)
-			}
-		}
+		info = jfs.entryToFileInfo(entry)
 	}
 	if afterSnapshot != nil {
 		afterSnapshot()
@@ -158,21 +140,15 @@ func (jfs *juiceFS) boundLookupAliasSnapshot(name string, afterSnapshot func()) 
 	}
 	if spool != nil {
 		currentActive, _ := spool.LookupActive(name)
-		if spool.closed.Load() || spool.conflictRead(name) != view || currentActive != active || (active != nil && active.Inode() != inode) {
+		if spool.closed.Load() || currentActive != active || (active != nil && active.Inode() != inode) {
 			return nil, errFUSETimeout
 		}
 	}
-	if view != nil {
-		if err := view.check(); err != nil {
-			return nil, err
-		}
-	} else {
-		current := jfs.handler.store.LookupByPath(name)
-		if current == nil || current.Inode != inode || current.Version != entry.Version {
-			return nil, errFUSETimeout
-		}
-		jfs.handler.store.RecordSyntheticHandle(inode, name)
+	current := jfs.handler.store.LookupByPath(name)
+	if current == nil || current.Inode != inode || current.Version != entry.Version {
+		return nil, errFUSETimeout
 	}
+	jfs.handler.store.RecordSyntheticHandle(inode, name)
 	return &nfslib.LookupAlias{Name: path.Base(name), Handle: jfs.handler.export.handle(jfs.handler.store.ShownInode(inode)), Info: info}, nil
 }
 
@@ -195,11 +171,6 @@ func (s *SpoolStore) lookupReservedPaths() ([]string, error) {
 		names = append(names, name)
 	}
 	s.index.mu.RUnlock()
-	s.conflictMu.RLock()
-	for name := range s.conflictByPath {
-		names = append(names, name)
-	}
-	s.conflictMu.RUnlock()
 	s.pendingContinuationMu.Lock()
 	for name := range s.pendingContinuationPaths {
 		names = append(names, name)

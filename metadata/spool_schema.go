@@ -427,6 +427,14 @@ END;
 	if _, err := db.Exec(sentFilesSchema); err != nil {
 		return fmt.Errorf("init spool schema (sent files): %w", err)
 	}
+	if _, err := db.Exec(fileConflictsSchema); err != nil {
+		return fmt.Errorf("init spool schema (file conflicts): %w", err)
+	}
+	// An older app does not know this table. It then shows each file under the name
+	// that the server has, and a save at that name becomes a conflict copy.
+	if _, err := db.Exec(waitingMovesSchema); err != nil {
+		return fmt.Errorf("init spool schema (waiting moves): %w", err)
+	}
 	if _, err := db.Exec(pendingSymlinkSchema); err != nil {
 		return fmt.Errorf("init pending-symlink schema: %w", err)
 	}

@@ -94,6 +94,10 @@ type redisMeta struct {
 	prefix     string
 	shaLookup  string // The SHA returned by Redis for the loaded `scriptLookup`
 	shaResolve string // The SHA returned by Redis for the loaded `scriptResolve`
+	// JuiceMount (patch 0046): answers asked ahead and rename guesses.
+	jmAhead jmAhead
+	// JuiceMount (patch 0048): what a rename may replace.
+	jmExpect jmRenameExpects
 }
 
 var _ Meta = &redisMeta{}
@@ -848,6 +852,16 @@ func (m *redisMeta) handleLuaResult(op string, res interface{}, err error, retur
 		} else if strings.Contains(msg, "ENOTSUP") {
 			return syscall.ENOTSUP
 		} else {
+			// JuiceMount (patch 0046): only an answer of the server turns a
+			// script off. A link that failed says nothing about the script.
+			// Before, one timeout cost every later lookup a second round
+			// trip, until the next mount.
+			if !isReplyError(err) {
+				if op == "resolve" {
+					return errno(err) // the caller does not walk a dead link
+				}
+				return syscall.ENOTSUP // this lookup goes the plain way
+			}
 			logger.Warnf("unexpected error for %s: %s", op, msg)
 			switch op {
 			case "lookup":
@@ -884,6 +898,11 @@ func (m *redisMeta) doLookup(ctx Context, parent Ino, name string, inode *Ino, a
 	var foundType uint8
 	var encodedAttr []byte
 	var err error
+	if attr != nil && inode != nil { // JuiceMount (patch 0046): a name asked ahead
+		if st, ok := m.jmAheadLookup(parent, name, inode, attr); ok {
+			return st
+		}
+	}
 	entryKey := m.entryKey(parent)
 	if len(m.shaLookup) > 0 && attr != nil && !m.conf.CaseInsensi && m.prefix == "" {
 		var res interface{}
@@ -949,6 +968,9 @@ func (m *redisMeta) Resolve(ctx Context, parent Ino, path string, inode *Ino, at
 }
 
 func (m *redisMeta) doGetAttr(ctx Context, inode Ino, attr *Attr) syscall.Errno {
+	if m.jmAheadAttr(inode, attr) { // JuiceMount (patch 0046): a folder asked ahead
+		return 0
+	}
 	a, err := m.rdb.Get(ctx, m.inodeKey(inode)).Bytes()
 	if err == nil {
 		m.parseAttr(a, attr)
@@ -1611,7 +1633,7 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 		}
 		if rs[1] != nil {
 			m.parseAttr([]byte(rs[1].(string)), attr)
-			if ctx.Uid() != 0 && pattr.Mode&01000 != 0 && ctx.Uid() != pattr.Uid && ctx.Uid() != attr.Uid {
+			if pattr.Mode&01000 != 0 && !m.jmOwns(ctx, &pattr) && !m.jmOwns(ctx, attr) {
 				return syscall.EACCES
 			}
 			if (attr.Flags&FlagAppend) != 0 || (attr.Flags&FlagImmutable) != 0 {
@@ -1757,7 +1779,7 @@ func (m *redisMeta) doRmdir(ctx Context, parent Ino, name string, pinode *Ino, s
 		}
 		if rs[1] != nil {
 			m.parseAttr([]byte(rs[1].(string)), &attr)
-			if ctx.Uid() != 0 && pattr.Mode&01000 != 0 && ctx.Uid() != pattr.Uid && ctx.Uid() != attr.Uid {
+			if pattr.Mode&01000 != 0 && !m.jmOwns(ctx, &pattr) && !m.jmOwns(ctx, &attr) {
 				return syscall.EACCES
 			}
 			if trash > 0 {
@@ -1809,17 +1831,38 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 	var dtyp uint8
 	var tattr Attr
 	var newSpace, newInode int64
+	var noNote bool // JuiceMount (patch 0047)
+	// JuiceMount (patch 0048): what the caller said ends with this rename.
+	var expected Ino
+	defer func() { m.jmExpect.forget(expected) }()
 	keys := []string{m.inodeKey(parentSrc), m.entryKey(parentSrc), m.inodeKey(parentDst), m.entryKey(parentDst)}
 	if isTrash(parentSrc) {
 		// lock the parentDst
 		keys[0], keys[2] = keys[2], keys[0]
 	}
-	err := m.txn(ctx, func(tx *redis.Tx) error {
+	// JuiceMount (patch 0046): with a guess of the two inodes, every read below
+	// comes from one round trip (redis_jm_ahead.go). pre is nil without one,
+	// and from the first answer on that is not the guessed inode.
+	guess, guessed := m.jmTakeRenameGuess(parentSrc, nameSrc, parentDst, nameDst)
+	// JuiceMount (patch 0050): the trash folder of this hour is never made
+	// inside the transaction (jm_trash_hour.go).
+	hourTrash, haveTrash := m.jmHourTrash(parentDst)
+	rename := func(tx *redis.Tx) error {
 		opened = false
 		dino, dtyp = 0, 0
 		tattr = Attr{}
 		newSpace, newInode = 0, 0
-		buf, err := tx.HGet(ctx, m.entryKey(parentSrc), nameSrc).Bytes()
+		var pre *jmRenamePre
+		var buf []byte
+		var err error
+		if guessed {
+			if pre, err = m.jmRenamePrefetch(ctx, tx, guess, parentSrc, nameSrc, parentDst, nameDst); err != nil {
+				return err
+			}
+			buf, err = pre.src.Bytes()
+		} else {
+			buf, err = tx.HGet(ctx, m.entryKey(parentSrc), nameSrc).Bytes()
+		}
 		if err == redis.Nil && m.conf.CaseInsensi {
 			if e := m.resolveCase(ctx, parentSrc, nameSrc); e != nil {
 				nameSrc = string(e.Name)
@@ -1831,6 +1874,9 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			return err
 		}
 		typ, ino := m.parseEntry(buf)
+		if pre != nil && ino != pre.g.src {
+			pre = nil // another file has the old name: the sequence below
+		}
 		// JuiceMount (patch 0023): the guard record, the destination entry
 		// and the attributes of both parents and the source depend only on
 		// ino, so they share one round trip. Each key is WATCHed before that
@@ -1846,20 +1892,24 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			guardKey = replaceguard.Key(uint64(ino))
 			watch = append(watch, guardKey)
 		}
-		if err := tx.Watch(ctx, watch...).Err(); err != nil {
-			return err
-		}
 		var gcmd, dcmd *redis.StringCmd
 		var acmd *redis.SliceCmd
-		if _, err := tx.Pipelined(ctx, func(p redis.Pipeliner) error {
-			if guardKey != "" {
-				gcmd = p.Get(ctx, guardKey)
+		if pre != nil {
+			gcmd, dcmd, acmd = pre.guard, pre.dst, pre.attrs
+		} else {
+			if err := tx.Watch(ctx, watch...).Err(); err != nil {
+				return err
 			}
-			dcmd = p.HGet(ctx, m.entryKey(parentDst), nameDst)
-			acmd = p.MGet(ctx, m.inodeKey(parentSrc), m.inodeKey(parentDst), m.inodeKey(ino))
-			return nil
-		}); err != nil && !isReplyError(err) {
-			return err
+			if _, err := tx.Pipelined(ctx, func(p redis.Pipeliner) error {
+				if guardKey != "" {
+					gcmd = p.Get(ctx, guardKey)
+				}
+				dcmd = p.HGet(ctx, m.entryKey(parentDst), nameDst)
+				acmd = p.MGet(ctx, m.inodeKey(parentSrc), m.inodeKey(parentDst), m.inodeKey(ino))
+				return nil
+			}); err != nil && !isReplyError(err) {
+				return err
+			}
 		}
 		var protected *replaceguard.Record
 		if guardKey != "" {
@@ -1920,12 +1970,16 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				keys = append(keys, m.entryKey(dino))
 			}
 			if !exchange {
-				if st := m.checkTrash(parentDst, &trash); st != 0 {
-					return st
+				if !haveTrash {
+					return errJMTrashFirst
 				}
+				trash = hourTrash
 			}
 		}
-		if len(keys) > 0 {
+		// preDst: the guess named this destination, so its keys are WATCHed
+		// and read already.
+		preDst := pre != nil && dino > 0 && dino == pre.g.dst && (dtyp != TypeDirectory || pre.g.dstDir)
+		if len(keys) > 0 && !preDst {
 			if err := tx.Watch(ctx, keys...).Err(); err != nil {
 				return err
 			}
@@ -1949,7 +2003,13 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		if err != nil {
 			return err
 		}
-		if dino > 0 {
+		if len(rs) < 3 || (preDst && len(rs) < 4) {
+			return syscall.EIO
+		}
+		if !preDst {
+			rs = rs[:3] // a guessed destination that is not the one there
+		}
+		if dino > 0 && !preDst {
 			// Read only after the WATCH above; a replaced destination costs
 			// this one extra round trip.
 			v, err := tx.Get(ctx, m.inodeKey(dino)).Result()
@@ -1996,11 +2056,21 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 		if (sattr.Flags&FlagAppend) != 0 || (sattr.Flags&FlagImmutable) != 0 || (dattr.Flags&FlagImmutable) != 0 || (iattr.Flags&FlagAppend) != 0 || (iattr.Flags&FlagImmutable) != 0 {
 			return syscall.EPERM
 		}
-		if parentSrc != parentDst && sattr.Mode&0o1000 != 0 && ctx.Uid() != 0 &&
-			ctx.Uid() != iattr.Uid && (ctx.Uid() != sattr.Uid || iattr.Typ == TypeDirectory) {
+		if parentSrc != parentDst && sattr.Mode&0o1000 != 0 &&
+			!m.jmOwns(ctx, &iattr) && (!m.jmOwns(ctx, &sattr) || iattr.Typ == TypeDirectory) {
 			return syscall.EACCES
 		}
 
+		if flags&(RenameNoReplace|RenameExchange) == 0 { // JuiceMount (patch 0048)
+			var there interface{}
+			if dino > 0 {
+				there = rs[3]
+			}
+			expected = ino
+			if !m.jmMayReplace(ino, nameSrc, dino, there) {
+				return syscall.EBUSY
+			}
+		}
 		var supdate, dupdate bool
 		now := time.Now()
 		if dino > 0 {
@@ -2028,7 +2098,12 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				}
 			} else {
 				if dtyp == TypeDirectory {
-					cnt, err := tx.HLen(ctx, m.entryKey(dino)).Result()
+					var cnt int64
+					if preDst && pre.dlen != nil {
+						cnt, err = pre.dlen.Result()
+					} else {
+						cnt, err = tx.HLen(ctx, m.entryKey(dino)).Result()
+					}
 					if err != nil {
 						return err
 					}
@@ -2052,7 +2127,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 					}
 				}
 			}
-			if ctx.Uid() != 0 && dattr.Mode&01000 != 0 && ctx.Uid() != dattr.Uid && ctx.Uid() != tattr.Uid {
+			if dattr.Mode&01000 != 0 && !m.jmOwns(ctx, &dattr) && !m.jmOwns(ctx, &tattr) {
 				return syscall.EACCES
 			}
 		} else {
@@ -2060,7 +2135,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 				return syscall.ENOENT
 			}
 		}
-		if ctx.Uid() != 0 && sattr.Mode&01000 != 0 && ctx.Uid() != sattr.Uid && ctx.Uid() != iattr.Uid {
+		if sattr.Mode&01000 != 0 && !m.jmOwns(ctx, &sattr) && !m.jmOwns(ctx, &iattr) {
 			return syscall.EACCES
 		}
 
@@ -2101,6 +2176,10 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			*tAttr = tattr
 		}
 
+		noted := false
+		if jmBeforeExec != nil { // JuiceMount (patch 0048): tests
+			jmBeforeExec()
+		}
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			if exchange { // dbuf, tattr are valid
 				pipe.Set(ctx, m.inodeKey(dino), m.marshal(&tattr), 0)
@@ -2172,10 +2251,25 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			if dupdate {
 				pipe.Set(ctx, m.inodeKey(parentDst), m.marshal(&dattr), 0)
 			}
+			if !exchange && !noNote { // JuiceMount (patch 0047)
+				noted = jmNoteFormerName(ctx, pipe, m.xattrKey(ino), parentSrc, nameSrc, parentDst, nameDst, &iattr)
+			}
 			return nil
 		})
+		if noted && jmNoteRefused(err) {
+			noNote = true
+			return redis.TxFailedErr // once more, without it
+		}
 		return err
-	}, keys...)
+	}
+	err := m.txn(ctx, rename, keys...)
+	if err == errJMTrashFirst {
+		if st := m.checkTrash(parentDst, &hourTrash); st != 0 {
+			return st
+		}
+		haveTrash = true
+		err = m.txn(ctx, rename, keys...)
+	}
 	if err == nil && !exchange && trash == 0 {
 		if dino > 0 && dtyp == TypeFile && tattr.Nlink == 0 {
 			m.fileDeleted(opened, false, dino, tattr.Length)
@@ -5011,7 +5105,7 @@ func (m *redisMeta) doSetFacl(ctx Context, ino Ino, aclType uint8, rule *aclAPI.
 		attr := &Attr{}
 		m.parseAttr(val, attr)
 
-		if ctx.Uid() != 0 && ctx.Uid() != attr.Uid {
+		if !m.jmOwns(ctx, attr) {
 			return syscall.EPERM
 		}
 

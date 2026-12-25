@@ -248,6 +248,9 @@ func (h *JuiceMountHandler) waitsHere(name string) bool {
 	if _, ok := spool.pendingDir(name); ok || spool.HasPending(name) {
 		return true
 	}
+	if _, moved := spool.movedTo(name); moved {
+		return true // the server does not have it under this name yet
+	}
 	if row, err := spool.Meta().LookupUndrainedByPath(name); err == nil && row != nil && row.RetiredBy == 0 && row.QualificationHold == "" {
 		return true // a save without an open entry, also one whose upload failed
 	}
@@ -299,8 +302,21 @@ func (h *JuiceMountHandler) settleName(name string) error {
 			e.LocalOnly = true
 			return h.settledRow(e)
 		}
+		if m, moved := spool.movedTo(name); moved && !spool.waitsForUpload(name) {
+			return h.showMoved(name, m)
+		}
 		if h.waitsHere(name) {
 			return nil // a link, or a save from before the start: its row stands
+		}
+		if spool.movedFrom(name) {
+			if err := h.store.Delete(name); err != nil { // the server's file has another name here
+				return err
+			}
+			if row != nil {
+				h.dropNameCaches(name)
+				h.clearWriteSize(name)
+			}
+			return nil
 		}
 	}
 	fi, err := h.volumeLstat(name)
@@ -418,7 +434,12 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 		return false, err
 	}
 	if oldInfo != nil && localMoved && !h.waitsHere(oldpath) && *source != 0 && statInode(oldInfo) == *source {
-		if err := h.fsRename(oldpath, newpath); err != nil && !os.IsNotExist(err) {
+		err := h.renameKnown(oldpath, newpath, shownFile{entry: h.store.LookupByPath(newpath)}, renameGuess{src: *source})
+		if errors.Is(err, errTheirs) {
+			err = h.leaveUploaded(oldpath, newpath, h.localSave(newpath))
+			*source = 0
+		}
+		if err != nil && !os.IsNotExist(err) {
 			return false, err
 		}
 		if oldInfo, err = h.volumeLstat(oldpath); err != nil {

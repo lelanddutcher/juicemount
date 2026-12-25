@@ -380,10 +380,6 @@ type drainTarget struct {
 	path  string      // the pathname the bytes are written through
 	keep  int64       // f holds this row's bytes [0,keep) already (drain_resume.go)
 	stage *drainStage // nil when writing the existing destination in place
-	// conflict: the destination holds a file this row must not replace
-	// (H-8B base mismatch). The stage is published beside it as a conflict
-	// copy instead of at the destination.
-	conflict string
 	// direct: the name is free and the file small; drainDirect publishes it
 	// whole (no f, path or stage).
 	direct bool
@@ -413,7 +409,6 @@ var (
 	drainPreReplaceHook func(dest string)
 	drainConflictHost   = defaultConflictHost
 	drainConflictNow    = time.Now
-	drainGeteuid        = os.Geteuid
 	// drainOwnReadOnlyHook runs between the chmod and the reopen. Test-only.
 	drainOwnReadOnlyHook func(dest string)
 	// drainPreInstallHook runs inside the install lease, before the claim
@@ -481,31 +476,13 @@ func truncateUTF8(s string, n int) string {
 	return s[:n]
 }
 
-// conflictCopyMarker is in the last_error of every row whose bytes were
-// published as a conflict copy. Such a row is finished: RetryFailed skips it,
-// or a retry would publish a duplicate copy.
+// conflictCopyMarker is in the last_error of the rows that older versions left
+// when they published a conflict copy (now save_beside.go). Such a row is
+// finished: RetryFailed skips it, and the next start ends it.
 const conflictCopyMarker = "published as conflict copy"
 
 func isConflictCopyFailure(lastError string) bool {
 	return strings.Contains(lastError, conflictCopyMarker)
-}
-
-// installConflictCopy publishes the stage beside dest with a no-replace rename.
-func (d *Drainer) installConflictCopy(rt drainRoute, stage *drainStage, dest string) (string, error) {
-	host, now := drainConflictHost(), drainConflictNow()
-	var last error
-	for n := 1; n <= 9; n++ {
-		target := conflictCopyPath(dest, host, now, n)
-		err := d.nsRename(rt, stage.path, target, wire.RenameFlagNoReplace)
-		if err == nil {
-			return target, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-		last = err
-	}
-	return "", fmt.Errorf("drain install: no free conflict name for %q: %w", dest, last)
 }
 
 // beginInstallLease takes the same namespace lease the completion path takes.
@@ -627,14 +604,24 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		}
 		return nil, nil, nil, false
 	}
+	if d.spool.waitsForServer(row.NFSPath) {
+		if op != nil {
+			op.finish(nil)
+		}
+		if err := d.spool.Meta().DeferReady(row.ID, time.Now()); err != nil {
+			jmlog.Warn("drain: put back an upload whose name waits for the server", "path", row.NFSPath, "error", err.Error())
+		}
+		return nil, nil, nil, false
+	}
 	var st unix.Stat_t
 	var lerr error
 	if seen != nil {
 		st = *seen
 	} else if st, lerr = d.nsLstatUnix(rt, dest); lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG &&
-		base.Kind != metadata.SpoolBaseUnknown && !rt.active() && !lookFollows(base, &st, tainted) {
+		base.Kind != metadata.SpoolBaseUnknown && !rt.active() && (base.Keep || !lookFollows(base, &st, tainted)) {
 		// The kernel's answer can be old (fresh_look.go). It is good enough
-		// only for a decision that a later look checks.
+		// only for a decision that a later look checks. It never says whose
+		// the file is, and a save in place needs that (ordinaryFile).
 		st, lerr = d.askServer(dest, st)
 	}
 	if lerr == nil && d.writers.another(row.ID, uint64(st.Ino)) { //nolint:unconvert // int types differ on Darwin
@@ -730,6 +717,16 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 			conflict = why
 			break
 		}
+		if !claimedFile && st.Mode&0o200 == 0 && !strings.HasPrefix(filepath.Base(dest), "._") {
+			var theirs bool
+			if theirs, err = d.madeBySomebodyElse(rt, dest); err != nil {
+				break
+			}
+			if theirs {
+				conflict = "somebody else made the file read-only"
+				break
+			}
+		}
 		// Claim the inode after the open proved it and BEFORE the first byte
 		// changes, so a retry after a partial rewrite recognises its own
 		// file (a partial write changes mtime, ctime and length).
@@ -750,8 +747,8 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		f, err = d.openExistingInPlace(rt, dest, uint64(st.Ino), examined, keep, claim)
 		if errors.Is(err, os.ErrPermission) {
 			// Our own published file may carry its final read-only mode (a
-			// Finder sidecar chmod'd 0444 by the drain effects). Rewrite it in
-			// place; never remove it. Another owner's read-only file still fails.
+			// Finder sidecar chmod'd 0444 by the drain effects), or be a
+			// teammate's sidecar. Rewrite it in place; never remove it.
 			if cerr := claim(); cerr != nil {
 				err = cerr
 			} else {
@@ -788,15 +785,19 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 	if exactBaseRefusal {
 		logExactBaseRefusal(row, base, &st, accepted, lease, conflict)
 	}
-	if conflict == "" && err == nil && f != nil {
+	if conflict != "" {
+		d.saveBeside(rt, row, nil, dest, conflict)
+		return nil, nil, nil, false
+	}
+	if err == nil && f != nil {
 		d.recordInstalled(row, f)
 		return &drainTarget{f: f, path: dest, keep: keep}, nil, nil, true
 	}
-	if conflict == "" && replace == nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) {
+	if replace == nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOENT) {
 		d.failTransient(row, fmt.Errorf("open existing dest: %w", err))
 		return nil, nil, nil, false
 	}
-	if conflict == "" && replace == nil && d.directEligible(row) {
+	if replace == nil && d.directEligible(row) {
 		return &drainTarget{direct: true}, nil, nil, true
 	}
 	instance, _ := d.instanceID()
@@ -804,9 +805,6 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 	if err != nil {
 		d.failTransient(row, fmt.Errorf("create drain stage: %w", err))
 		return nil, nil, nil, false
-	}
-	if conflict != "" {
-		log.Printf("drainer: row %d (%s) will publish a conflict copy: %s", row.ID, row.NFSPath, conflict)
 	}
 	stage.replace = replace
 	if replace != nil && base.Keep {
@@ -820,7 +818,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 			return nil, nil, &changedSinceLook{now: st, inPlace: err.Error()}, false
 		}
 	}
-	return &drainTarget{f: stage.f, path: stage.path, stage: stage, conflict: conflict}, nil, nil, true
+	return &drainTarget{f: stage.f, path: stage.path, stage: stage}, nil, nil, true
 }
 
 // stagedClaimAdoptable reports whether the name holds this row's own complete
@@ -972,12 +970,17 @@ func drainBaseAllowsInPlace(base metadata.SpoolBase, st *unix.Stat_t, tainted bo
 //     that the mirror's length and whole-second mtime (weak). See baseNow for a
 //     change that this Mac has not shown yet.
 //   - A mirror entry, offline: weak.
+//   - A teammate's version that no program here has read since a save of this Mac
+//     went beside it: a conflict, whatever the server has (file_conflicts.go).
 func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	leases := d.ProjectLeases()
 	epoch := leases.EpochFor(nfsPath)
 	leases.Touch(nfsPath)
 	if isDerivativePath(nfsPath) {
 		return metadata.SpoolBase{}, epoch
+	}
+	if d.spool.conflicts.unseen(strings.TrimPrefix(nfsPath, "/"), d.ns) != nil {
+		return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}, epoch
 	}
 	var e *metadata.Entry
 	if store := d.spool.Meta().Owner(); store != nil {
@@ -999,6 +1002,9 @@ func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	base, _, err := d.baseOfRow(nfsPath, e)
 	if err != nil {
 		return weak, epoch
+	}
+	if base.Kind == metadata.SpoolBasePresent && d.nsRoute().active() { // baseNow has done it for the mount
+		base, _ = d.shownBase(strings.TrimPrefix(nfsPath, "/"), e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
 	}
 	return base, epoch
 }
@@ -1084,46 +1090,6 @@ func lstatUnixWithTimeout(p string, timeout time.Duration) (unix.Stat_t, error, 
 	}
 }
 
-// publishConflictCopy installs a verified stage beside dest under the
-// install lease. The row is then retired exactly like installNewName's
-// conflict branch: failed with the published name, spool source retained.
-func (d *Drainer) publishConflictCopy(rt drainRoute, row *metadata.SpoolRow, stage *drainStage, dest, why string) {
-	op, ok := d.beginInstallLease(row)
-	if !ok {
-		stage.discard()
-		return
-	}
-	finish := func() {
-		if op != nil {
-			op.finish(nil)
-		}
-	}
-	claimed, err := d.drainStillClaimed(row)
-	if err != nil || !claimed {
-		finish()
-		stage.discard()
-		if err != nil {
-			d.failTransient(row, fmt.Errorf("recheck drain claim: %w", err))
-		} else {
-			log.Printf("drainer: row %d (%s) canceled before conflict install — stage discarded", row.ID, row.NFSPath)
-		}
-		return
-	}
-	published, cerr := d.installConflictCopy(rt, stage, dest)
-	if cerr == nil && op != nil {
-		op.mutated = true
-	}
-	finish()
-	if cerr != nil {
-		stage.discard()
-		d.failTransient(row, fmt.Errorf("install conflict copy: %w", cerr))
-		return
-	}
-	jmlog.Warn("drain: published a conflict copy instead of replacing a file this save did not expect",
-		"path", row.NFSPath, "conflict_copy", filepath.Base(published), "reason", why)
-	d.failPermanent(row, fmt.Sprintf("%s; %s %q", why, conflictCopyMarker, filepath.Base(published)))
-}
-
 // installNewName publishes a staged new file under the install lease. It
 // returns ok=false when it has already disposed of the row.
 func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *drainStage, dest string, tainted bool) bool {
@@ -1192,20 +1158,8 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 			d.failTransient(row, errDestinationChanging)
 			return false
 		case lerr == nil:
-			published, cerr := d.installConflictCopy(rt, stage, dest)
-			if cerr == nil && op != nil {
-				op.mutated = true
-			}
 			finish()
-			if cerr != nil {
-				stage.discard()
-				d.failTransient(row, fmt.Errorf("install conflict copy: %w", cerr))
-				return false
-			}
-			why := "the file this save replaces changed while it uploaded"
-			jmlog.Warn("drain: published a conflict copy instead of replacing a file this save did not expect",
-				"path", row.NFSPath, "conflict_copy", filepath.Base(published), "reason", why)
-			d.failPermanent(row, fmt.Sprintf("%s; %s %q", why, conflictCopyMarker, filepath.Base(published)))
+			d.saveBeside(rt, row, stage, dest, "the file this save replaces changed while it uploaded")
 			return false
 		case errors.Is(lerr, unix.ENOENT) || os.IsNotExist(lerr):
 			err = d.nsRename(rt, stage.path, dest, wire.RenameFlagNoReplace)
@@ -1280,16 +1234,8 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 			return false
 		}
 	}
-	published, cerr := d.installConflictCopy(rt, stage, dest)
 	finish()
-	if cerr != nil {
-		stage.discard()
-		d.failTransient(row, fmt.Errorf("install conflict copy: %w", cerr))
-		return false
-	}
-	// The bytes are safe beside dest. Completing the row would publish them at
-	// row.NFSPath, so retain the spool source and stop.
-	d.failPermanent(row, fmt.Sprintf("name created elsewhere while this new file drained; %s %q", conflictCopyMarker, filepath.Base(published)))
+	d.saveBeside(rt, row, stage, dest, "the name was created elsewhere while this new file drained")
 	return false
 }
 
@@ -1448,8 +1394,27 @@ func stageAtName(stage *drainStage, dest string) bool {
 	return uint64(st.Ino) == stage.ino && (uint64(st.Dev) == stage.dev || stage.dev == 0 || st.Dev == 0) //nolint:unconvert // int32 on Darwin
 }
 
-// openOwnReadOnlyInPlace rewrites a read-only file that this process's user
-// owns, keeping its inode. Sequence: Lstat (regular, our uid) -> add owner
+// madeBySomebodyElse reports whether the file at dest has another owner than this
+// Mac's user. The app is refused when it opens a read-only file for writing
+// (internal/nfs/nfs_onaccess.go), so a save of one gets here only when this Mac
+// learned of the rights too late. Then the teammate's file stays as it is and the
+// save goes beside it, as for a file that the teammate changed. The number is good
+// enough for that: at worst, two people with the same one share a computer.
+func (d *Drainer) madeBySomebodyElse(rt drainRoute, dest string) (bool, error) {
+	var unknown error
+	fi, err := d.statWithOwner(rt, &unknown)(dest)
+	if err != nil {
+		return false, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) != derivClobberEUID(), nil
+}
+
+// openOwnReadOnlyInPlace rewrites a read-only file, keeping its inode: the app took
+// the save before the file became read-only, or it is a sidecar. A teammate's
+// sidecar too: two Macs of a team have different user numbers, and the save would
+// wait here for ever. A teammate's file does not get here (madeBySomebodyElse).
+// Sequence: Lstat (regular) -> add owner
 // write without following a symlink -> reopen O_RDWR|O_NOFOLLOW -> fstat must
 // equal the Lstat inode -> ftruncate -> restore the original mode on the
 // descriptor.
@@ -1461,7 +1426,7 @@ func (d *Drainer) openOwnReadOnlyInPlace(rt drainRoute, dest string, examined *u
 		return nil, permErr
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != drainGeteuid() {
+	if !ok {
 		return nil, permErr
 	}
 	orig := uint32(fi.Mode().Perm())
@@ -1534,17 +1499,6 @@ func statT(fi os.FileInfo, err error) (*syscall.Stat_t, bool) {
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	return st, ok
-}
-
-// chmodNoFollow changes a mode without following a final symlink. Linux
-// rejects AT_SYMLINK_NOFOLLOW for chmod; the caller has just Lstat'd a
-// regular file there, so fall back to a plain chmod on that platform only.
-func chmodNoFollow(path string, mode uint32) error {
-	err := unix.Fchmodat(unix.AT_FDCWD, path, mode, unix.AT_SYMLINK_NOFOLLOW)
-	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
-		return os.Chmod(path, os.FileMode(mode))
-	}
-	return err
 }
 
 // A DRAIN THAT ALREADY CHANGED THE SERVER COPY IS PAUSED, NOT FAILED (F2).

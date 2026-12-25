@@ -127,8 +127,13 @@ func onCreate(ctx context.Context, w *response, userHandle Handler) error {
 	// gone. The old FUSE-Stat fallback (with the ErrFUSETimeout proceed guard)
 	// is kept for filesystems without the cache-only stat.
 	if cs, ok := fs.(cacheStater); ok {
-		if s, found := cs.StatCacheOnly(fs.Join(path...)); found && !s.IsDir() {
-			return &NFSStatusError{NFSStatusNotDir, nil}
+		if s, found := cs.StatCacheOnly(fs.Join(path...)); found {
+			if !s.IsDir() {
+				return &NFSStatusError{NFSStatusNotDir, nil}
+			}
+			if _, exists := cs.StatCacheOnly(newFilePath); !exists && madeReadOnly(s.Mode()) {
+				return &NFSStatusError{NFSStatusAccess, os.ErrPermission}
+			}
 		}
 	} else if s, err := fs.Stat(fs.Join(path...)); err != nil {
 		if !errors.Is(err, ErrFUSETimeout) {

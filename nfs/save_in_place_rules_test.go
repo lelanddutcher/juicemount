@@ -83,12 +83,16 @@ func TestSaveInPlaceNeverWritesIntoAFileAnotherMacHad(t *testing.T) {
 			a.uploads(true)
 			tgt, _, _, ok := a.drainer.openDrainTargetOnce(a.drainer.nsRoute(), row, filepath.Join(a.nas, "x"),
 				lease, time.Now(), &ownBytes{}, nil, "")
-			if !ok || tgt == nil {
-				t.Fatal("no target")
+			if ok == foreign {
+				t.Fatalf("goes on with the name: %v, %+v", ok, tgt)
 			}
-			_ = tgt.f.Close()
-			if conflict := tgt.conflict != ""; conflict != foreign || (tgt.stage != nil) != foreign {
-				t.Errorf("a conflict copy: %v (%s), a new file: %v", conflict, tgt.conflict, tgt.stage != nil)
+			if foreign {
+				wentBeside(t, a.spool, "x")
+			} else {
+				_ = tgt.f.Close()
+				if tgt.stage != nil {
+					t.Error("a new file")
+				}
 			}
 			if got := a.volume("x"); foreign && !bytes.Equal(got, old) {
 				t.Errorf("the server's file has %d bytes", len(got))

@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/historypath"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -34,6 +35,10 @@ import (
 // to the whole new one. If the server's file is not the one that was emptied, it
 // stays, and the save becomes a conflict copy.
 //
+// A teammate's version that nobody at this Mac has read stays too, whatever this Mac
+// lists (file_conflicts.go). The save goes beside it. Only a change of a part of that
+// file is refused: its bytes would have to go into the teammate's.
+//
 // The program did not make a new file, so the new one keeps what the old one had
 // (SpoolBase.Keep): its mode, its group and its extended attributes. On this Mac it
 // also keeps its handle (metadata/file_identity.go).
@@ -41,8 +46,8 @@ import (
 // These go to the server's file directly, as before (savesWhole, ordinaryFile):
 //
 //   - a file with more than one name (hard links): all names must get the bytes
-//   - a file of another user, or one that may not be written: only the server's own
-//     file system knows whether this save is allowed
+//   - a file of another user, or one that may not be written: a new one would
+//     belong to this user from then on, and a read-only one stays what it is
 //   - the files that other programs look at while they change (liveNameRe)
 //   - a file that is larger than the room for local copies
 
@@ -62,10 +67,14 @@ func (h *JuiceMountHandler) savesWhole(name string, row *metadata.Entry) bool {
 }
 
 // ordinaryFile reports whether a new file can take the place of st without a
-// difference that a person would see.
+// difference that a person would see. The owner in st is the one that the volume has:
+// the macFUSE mount shows every file as this user's (juicefs patch 0049), so there it
+// comes from Redis (setStat), and nobody (ownerUnknown) without an answer of Redis.
 func ordinaryFile(st *unix.Stat_t) bool {
-	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink <= 1 && int(st.Uid) == drainGeteuid() && st.Mode&0o200 != 0
+	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Nlink <= 1 && int(st.Uid) == derivClobberEUID() && st.Mode&0o200 != 0
 }
+
+const ownerUnknown = ^uint32(0)
 
 // TruncateFile implements internal/nfs.FileTruncater for a SETATTR of the size. It
 // starts a save in the local copy when nothing of the old bytes is left. handled is
@@ -95,6 +104,9 @@ func (jfs *juiceFS) TruncateFile(filename string, size int64) (handled bool, err
 	_ = spool.endedOver.refuses(jfs.file, true, h.store.SameFile) // it starts the file again
 	if !offline && !h.savesWhole(filename, h.store.LookupByPath(filename)) {
 		return false, nil
+	}
+	if err := h.movesFirstUnlessSaved(filename); err != nil {
+		return true, err
 	}
 	h.clearExclusiveCreate(filename)
 	defer func() { jfs.noteWait(err) }()
@@ -154,15 +166,20 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 		// while this operation owns it. The new save replaces the same file.
 		before := h.localSave(filename)
 		base, epoch, inode = before.base, before.epoch, save.Inode()
-		if base.Kind != metadata.SpoolBaseReplace {
+		if !savedWhole(base) {
 			return nil, nil
+		}
+		if base.Kind == metadata.SpoolBaseAtomicConflict {
+			base.Keep = true // the server's file is not touched, and half a save is not the end
 		}
 		// That upload can have taken the name without an answer. The record of what it
 		// sent lets the upload of the new save replace that file too (sent_files.go).
 		spool.sent.mu.Lock() // until the new row is there
 		defer spool.sent.mu.Unlock()
-		if err := spool.noteSent(filename, before, false); err != nil {
-			return nil, err // nothing has changed yet
+		if before.base.Kind == metadata.SpoolBaseReplace { // else nothing of it was sent under this name
+			if err := spool.noteSent(filename, before, false); err != nil {
+				return nil, err // nothing has changed yet
+			}
 		}
 		if _, err := spool.cancelForDelete(filename); err != nil {
 			op.mutated = true
@@ -217,15 +234,22 @@ func (h *JuiceMountHandler) baseOver(name string, e *metadata.Entry) (base metad
 	leases := d.ProjectLeases()
 	epoch = leases.EpochFor(name)
 	leases.Touch(name)
+	if d.spool.conflicts.unseen(name, h) != nil {
+		return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict, Keep: true}, epoch, true, nil
+	}
 	offline := pin.IsOffline()
 	if !offline {
 		base, st, err := d.baseOfRow(name, e)
 		if err == nil {
+			if base.Kind == metadata.SpoolBasePresent && d.nsRoute().active() { // baseNow has done it for the mount
+				base, _ = d.shownBase(name, e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
+			}
+			if base.Kind == metadata.SpoolBaseAtomicConflict {
+				base.Keep = true // a version that this Mac did not show stays as it is
+				return base, epoch, true, nil
+			}
 			if base.Kind != metadata.SpoolBasePresent || !ordinaryFile(&st) {
 				return base, epoch, false, nil
-			}
-			if d.nsRoute().active() { // baseNow has done it for the mount
-				base, _ = d.shownBase(name, e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
 			}
 			// The end of the upload gives the file the mode that this Mac shows
 			// (applyLegacyDrainEffects), and nobody told it about a teammate's chmod.
@@ -265,7 +289,13 @@ func (s *SpoolStore) leavesUpload(save *SpoolEntry) bool {
 		return false
 	}
 	base, _, err := s.meta.DrainBase(id)
-	return err == nil && base.Kind == metadata.SpoolBaseReplace
+	return err == nil && savedWhole(base)
+}
+
+// savedWhole: the upload of a save with this base never writes into the server's file
+// at its name.
+func savedWhole(base metadata.SpoolBase) bool {
+	return base.Kind == metadata.SpoolBaseReplace || base.Kind == metadata.SpoolBaseAtomicConflict
 }
 
 // hasRoomFor reports whether n more bytes fit in the space for local copies.
@@ -354,7 +384,7 @@ func (e *SpoolEntry) replacesServerFile() (bool, error) {
 // giveUp ends a save over a file of the server that had no room. The file on the
 // server was never touched, and this Mac shows it again.
 func (s *SpoolStore) giveUp(e *SpoolEntry) bool {
-	h, name := s.conflictHandler, e.NFSPath()
+	h, name := s.handler.Load(), e.NFSPath()
 	if h == nil {
 		return false
 	}
@@ -489,7 +519,8 @@ func (d *Drainer) nsChgrp(rt drainRoute, stage *drainStage, gid uint32) error {
 	return os.Lchown(d.backendPath(stage.path), -1, int(gid))
 }
 
-// attrsOf reads the extended attributes of the file at name with that inode.
+// attrsOf reads the extended attributes of the file at name with that inode. The name
+// that a file had before a program hid it belongs to that file alone.
 func (d *Drainer) attrsOf(rt drainRoute, name string, inode uint64) (map[string][]byte, error) {
 	inRedis := func() (map[string][]byte, error) {
 		var rc *metadata.RedisClient
@@ -501,7 +532,9 @@ func (d *Drainer) attrsOf(rt drainRoute, name string, inode uint64) (map[string]
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), lookNowTimeout)
 		defer cancel()
-		return rc.FileAttrs(ctx, inode)
+		attrs, err := rc.FileAttrs(ctx, inode)
+		delete(attrs, historypath.FormerNameAttr)
+		return attrs, err
 	}
 	if rt.active() {
 		return inRedis()
@@ -525,7 +558,7 @@ func (d *Drainer) attrsOf(rt drainRoute, name string, inode uint64) (map[string]
 	}
 	attrs := make(map[string][]byte)
 	for _, name := range strings.Split(strings.TrimSuffix(string(names[:size]), "\x00"), "\x00") {
-		if name == "" || ownedBySystem(name) {
+		if name == "" || ownedBySystem(name) || name == historypath.FormerNameAttr {
 			continue
 		}
 		n, err := unix.Lgetxattr(file, name, nil)

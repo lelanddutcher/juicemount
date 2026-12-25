@@ -253,12 +253,10 @@ func TestDrainBaseDiagnosticRefusalPreservesConflict(t *testing.T) {
 			}
 			row := rowOf(t, spool, e)
 			lease := leaseDecision{foreignBefore: tc.foreignBefore}
-			target, ok := d.openDrainTarget(row, dest, lease, time.Time{})
-			if !ok || target == nil || target.stage == nil || target.conflict == "" {
-				t.Fatalf("refusal bypassed: ok=%v target=%+v", ok, target)
+			if target, ok := d.openDrainTarget(row, dest, lease, time.Time{}); ok {
+				t.Fatalf("refusal bypassed: target=%+v", target)
 			}
-			_ = target.f.Close()
-			target.stage.discard()
+			wentBeside(t, spool, name)
 			if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, wantBody) {
 				t.Fatalf("refusal changed destination: %q, %v", got, err)
 			}

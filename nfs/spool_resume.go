@@ -163,13 +163,17 @@ func (e *SpoolEntry) endedForQuit() bool {
 // intoServerFile: the save writes into a file that the server has, or it emptied that
 // file and writes it again (Keep), also when the file got another name since (moved). An
 // empty file is no whole one: often it is the CREATE of this very save, which was
-// uploaded while the client waited to send its request again.
+// uploaded while the client waited to send its request again. A save in place beside a
+// version that nobody read can take the place of the whole copy that this Mac made
+// before (besideName).
 func intoServerFile(base metadata.SpoolBase) bool {
 	switch base.Kind {
 	case metadata.SpoolBasePresent, metadata.SpoolBaseWeak, metadata.SpoolBaseMoved:
 		return base.Len > 0
 	case metadata.SpoolBaseReplace:
 		return base.Len > 0 && base.Keep
+	case metadata.SpoolBaseAtomicConflict:
+		return base.Keep
 	}
 	return false
 }

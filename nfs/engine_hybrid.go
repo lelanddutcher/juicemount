@@ -281,13 +281,14 @@ func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []by
 		if cmd == jfsMsgCreateFiles {
 			send, limit = hybridClient.ControlBulk, wire.MaxBulkControlBody-wire.ControlHeaderLen
 		}
-		if cmd >= jfsMsgReserveInodes && cmd <= jfsMsgCreateFiles && int(binary.BigEndian.Uint32(msg[4:8])) == len(payload) && len(payload) <= limit {
+		// 1109 goes where the rename goes that it is about.
+		if (cmd >= jfsMsgReserveInodes && cmd <= jfsMsgCreateFiles || cmd == jfsMsgRenameExpect) && int(binary.BigEndian.Uint32(msg[4:8])) == len(payload) && len(payload) <= limit {
 			if cl := e.door.Client(); cl != nil && cl.SupportsControl() && cl.SupportsWrites() {
 				reply, err := send(cl, ctx, cmd, payload)
 				if err == nil {
 					return reply, nil
 				}
-				// 1101-1104 mutate: only ENOSYS (refused unrun) may run again on FUSE.
+				// They mutate: only ENOSYS (refused unrun) may run again on FUSE.
 				if cerr := ctxEnd(ctx); cerr != nil || !errors.Is(err, syscall.ENOSYS) {
 					return nil, writeErr(ctx, err)
 				}

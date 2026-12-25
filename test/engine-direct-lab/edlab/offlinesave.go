@@ -149,12 +149,12 @@ func caseOfflineSave(l *lab, r *result) {
 		return errors.Join(writeSynced(p, []byte("x")), os.Rename(p, filepath.Join(dir, "second.txt")))
 	})
 	for what, f := range map[string]func() error{
-		"delete": func() error { return os.Remove(filepath.Join(dir, "._early.prproj")) },
-		"rename": func() error { return os.Rename(filepath.Join(dir, "._early.prproj"), filepath.Join(dir, "other")) },
+		"delete of a file":   func() error { return os.Remove(filepath.Join(dir, "._early.prproj")) },
+		"rename of a folder": func() error { return os.Rename(dir, dir+"-other") },
 	} {
 		begin := time.Now()
 		err := within(20*time.Second, what, f)
-		r.check(what+" of a file that is only on the server says so at once", errors.Is(err, syscall.ENXIO) && time.Since(begin) < time.Second,
+		r.check(what+" that is only on the server says so at once", errors.Is(err, syscall.ENXIO) && time.Since(begin) < time.Second,
 			"%.2f s, %s", time.Since(begin).Seconds(), errText(err))
 	}
 

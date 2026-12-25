@@ -20,6 +20,15 @@ type FolderConflictView struct {
 	AtUnix       int64  `json:"at_unix"`
 }
 
+// FileConflictView is one save that is beside another version of its file.
+type FileConflictView struct {
+	Path         string `json:"path"`
+	ConflictPath string `json:"conflict_path"`
+	AtUnix       int64  `json:"at_unix"`
+	// Unread: no program on this Mac has read the other version yet.
+	Unread bool `json:"unread"`
+}
+
 type SpoolStatusResponse struct {
 	Enabled         bool   `json:"enabled"`
 	RecoveryEnabled *bool  `json:"recovery_enabled,omitempty"`
@@ -33,15 +42,18 @@ type SpoolStatusResponse struct {
 	PendingFolders int `json:"pending_folders"`
 	// DrainPaused is set while the mount check has kept the drainer parked
 	// for over 2 minutes: saved files stay on this Mac until it answers.
-	DrainPaused          string               `json:"drain_paused,omitempty"`
-	FolderConflicts      []FolderConflictView `json:"folder_conflicts,omitempty"`
-	PendingBytes         int64                `json:"pending_bytes"`
-	InProgress           int64                `json:"in_progress"`
-	Succeeded            int64                `json:"succeeded"`
-	Failed               int64                `json:"failed"`
-	Quarantined          int64                `json:"quarantined"`
-	ReplacementConflicts int                  `json:"replacement_conflicts"`
-	ReplacementWaiting   int                  `json:"replacement_waiting"`
+	DrainPaused     string               `json:"drain_paused,omitempty"`
+	FolderConflicts []FolderConflictView `json:"folder_conflicts,omitempty"`
+	// FileConflicts lists (newest first, at most 20) the saves that went to a
+	// conflict copy. Each of them is an ordinary save, and none is a failed one.
+	FileConflicts        []FileConflictView `json:"file_conflicts,omitempty"`
+	PendingBytes         int64              `json:"pending_bytes"`
+	InProgress           int64              `json:"in_progress"`
+	Succeeded            int64              `json:"succeeded"`
+	Failed               int64              `json:"failed"`
+	Quarantined          int64              `json:"quarantined"`
+	ReplacementConflicts int                `json:"replacement_conflicts"`
+	ReplacementWaiting   int                `json:"replacement_waiting"`
 	// SidecarsSkipped counts ._ AppleDouble rows completed WITHOUT writing a
 	// backend file (the empty-sidecar elision, JM_DRAIN_SKIP_EMPTY_SIDECARS).
 	//
@@ -179,7 +191,7 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 		resp.Error = "pending stats: " + err.Error()
 		return resp, err
 	}
-	resp.PendingFiles = pendingFiles
+	resp.PendingFiles = pendingFiles + spool.movesWaiting()
 	resp.PendingBytes = pendingBytes
 	links, err := spool.Meta().CountPendingSymlinks()
 	if err != nil {
@@ -193,6 +205,13 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 		for _, c := range conflicts {
 			resp.FolderConflicts = append(resp.FolderConflicts, FolderConflictView{
 				Path: c.OriginalPath, ConflictPath: c.ConflictPath, AtUnix: c.CreatedAt.Unix()})
+		}
+	}
+
+	if conflicts, cerr := spool.Meta().ListFileConflicts(20); cerr == nil {
+		for _, c := range conflicts {
+			resp.FileConflicts = append(resp.FileConflicts, FileConflictView{
+				Path: c.Path, ConflictPath: c.Copy, AtUnix: c.CreatedAt.Unix(), Unread: c.Unseen})
 		}
 	}
 

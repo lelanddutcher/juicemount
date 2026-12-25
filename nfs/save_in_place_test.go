@@ -937,7 +937,7 @@ func TestSaveInPlaceDropsAWaitingDate(t *testing.T) {
 
 func TestOrdinaryFile(t *testing.T) {
 	st := func(change func(st *unix.Stat_t)) *unix.Stat_t {
-		s := &unix.Stat_t{Mode: unix.S_IFREG | 0o644, Uid: uint32(drainGeteuid()), Nlink: 1}
+		s := &unix.Stat_t{Mode: unix.S_IFREG | 0o644, Uid: uint32(derivClobberEUID()), Nlink: 1}
 		change(s)
 		return s
 	}

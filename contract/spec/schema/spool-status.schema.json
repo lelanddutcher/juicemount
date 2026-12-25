@@ -28,6 +28,21 @@
         }
       }
     },
+    "file_conflicts": {
+      "type": "array",
+      "description": "Newest first, at most 20: saves of this Mac that went to a conflict copy because a teammate's version had the name. They are not failed saves.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "conflict_path", "at_unix", "unread"],
+        "properties": {
+          "path": { "type": "string" },
+          "conflict_path": { "type": "string" },
+          "at_unix": { "type": "integer" },
+          "unread": { "type": "boolean", "description": "No program on this Mac has read the teammate's version yet; the next save goes to the conflict copy too." }
+        }
+      }
+    },
     "pending_bytes": { "type": "integer", "minimum": 0 },
     "in_progress": { "type": "integer", "minimum": 0 },
     "succeeded": { "type": "integer", "minimum": 0 },

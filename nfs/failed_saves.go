@@ -231,7 +231,6 @@ func (s *SpoolStore) discard(f FailedSave) (took bool, err error) {
 // until it shows the server's file (held_names.go): the entry of a save that is
 // gone must not look like a file.
 func (s *SpoolStore) failedRowGone(name string, id int64) {
-	s.revokeConflictReadIf(name, id)
 	if v, ok := s.readFaults.Load(name); ok && v.(int64) == id {
 		s.blockHeld(name, id) // as a set-aside save: the folders above it are free
 	}

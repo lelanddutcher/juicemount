@@ -15,6 +15,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"golang.org/x/sys/unix"
 )
 
 // Engine-direct step 5 (Issue #120): the handler's namespace and attribute
@@ -101,10 +102,15 @@ func foregroundErr(err error) error {
 // the helper said that its call is over, or the change was never sent.
 var errCallEnded = fmt.Errorf("%w: the call has ended", errFUSETimeout)
 
-// notSent is foregroundErr of a look before the change.
+// errNotSent is an errCallEnded of a look before the change: nothing was sent at all.
+// The names need no hold, and the client can try again at once.
+var errNotSent = fmt.Errorf("%w before the change", errCallEnded)
+
+// notSent is foregroundErr of a look before the change. A look that says nothing about
+// the name (EIO: the server did not answer the helper) is one that ran out of time.
 func notSent(err error) error {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return errCallEnded
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errFUSETimeout) || errors.Is(err, syscall.EIO) {
+		return errNotSent
 	}
 	return err
 }
@@ -157,21 +163,130 @@ var mountRename, mountRemove, mountOpen = os.Rename, os.Remove, os.OpenFile
 
 // fsRename is os.Rename of two volume paths.
 func (h *JuiceMountHandler) fsRename(oldrel, newrel string) error {
-	me, we := h.writeRoute()
-	if we == nil {
-		return mountRename(path.Join(h.fusePath, oldrel), path.Join(h.fusePath, newrel))
+	return h.fsRenameGuessed(oldrel, newrel, renameGuess{})
+}
+
+// renameGuess is the file that the mirror has at the old name of a rename
+// (src; 0: no guess) and at the new name (dst; 0: none).
+type renameGuess struct {
+	src, dst uint64
+	dstDir   bool
+}
+
+// fsRenameGuessed is fsRename with the mirror's guess of the two files. Only
+// the engine without a mount uses it; a wrong guess costs round trips there,
+// and nothing else (engine_direct_path.go).
+func (h *JuiceMountHandler) fsRenameGuessed(oldrel, newrel string, g renameGuess) error {
+	return h.renameEnds(oldrel, newrel, g).rename(0)
+}
+
+// renameEnds are the two names of one rename. The engine without a mount resolves
+// their folders once, however often the rename is tried.
+type renameEnds struct {
+	h        *JuiceMountHandler
+	from, to string
+	guess    renameGuess
+	me       MetaEngine
+	we       WriteEngine // nil: through the mount
+	op, np   NodeRef
+	ob, nb   string
+	resolved bool
+}
+
+func (h *JuiceMountHandler) renameEnds(from, to string, g renameGuess) *renameEnds {
+	e := &renameEnds{h: h, from: from, to: to, guess: g}
+	e.me, e.we = h.writeRoute()
+	return e
+}
+
+func (e *renameEnds) resolve() (err error) {
+	if e.resolved || e.we == nil {
+		return nil
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	op, ob, err := h.writeParent(ctx, me, oldrel)
-	if err != nil {
-		return notSent(err)
+	e.op, e.ob, e.np, e.nb, err = e.h.writeParents(ctx, e.me, e.from, e.to)
+	e.resolved = err == nil
+	return notSent(err)
+}
+
+// look is an lstat of the old name. Without a mount it is a round trip, and so are the
+// folders of the rename: both travel at the same time.
+func (e *renameEnds) look() (os.FileInfo, error) {
+	if e.we == nil {
+		return e.h.lstatErr(e.from)
 	}
-	np, nb, err := h.writeParent(ctx, me, newrel)
-	if err != nil {
-		return notSent(err)
+	folders := make(chan error, 1)
+	go func() { folders <- e.resolve() }()
+	fi, err := e.h.metaStatBounded(e.me, e.from, false, mutationOpTimeout())
+	if ferr := <-folders; err == nil {
+		err = ferr
 	}
-	return foregroundErr(we.Rename(ctx, op, ob, np, nb, 0))
+	return fi, notSent(err)
+}
+
+func (e *renameEnds) rename(flags uint32) error {
+	if e.we == nil {
+		from, to := path.Join(e.h.fusePath, e.from), path.Join(e.h.fusePath, e.to)
+		if flags == wire.RenameFlagNoReplace {
+			return drainRenameNoReplace(from, to)
+		}
+		return mountRename(from, to)
+	}
+	if err := e.resolve(); err != nil {
+		return err
+	}
+	ctx, cancel := foregroundCtx()
+	defer cancel()
+	if gr, ok := e.we.(renameGuesser); ok && e.guess.src != 0 {
+		return foregroundErr(gr.RenameGuessed(ctx, e.op, e.ob, e.np, e.nb, flags, e.guess.src, e.guess.dst, e.guess.dstDir))
+	}
+	return foregroundErr(e.we.Rename(ctx, e.op, e.ob, e.np, e.nb, flags))
+}
+
+// writeParents is writeParent of both ends of a rename. Each folder is a round
+// trip to the metadata server at least, so two different folders are resolved
+// side by side, and one folder for both names is resolved once. An error of the
+// old name's folder comes first, as when they were resolved in turn.
+func (h *JuiceMountHandler) writeParents(ctx context.Context, me MetaEngine, oldrel, newrel string) (op NodeRef, ob string, np NodeRef, nb string, err error) {
+	if _, ok := me.(pathResolver); !ok {
+		if op, ob, err = h.writeParent(ctx, me, oldrel); err == nil {
+			np, nb, err = h.writeParent(ctx, me, newrel)
+		}
+		return op, ob, np, nb, err
+	}
+	oldDir, _, oldErr := splitWriteRel(oldrel)
+	newDir, newBase, newErr := splitWriteRel(newrel)
+	if oldErr == nil && newErr == nil && oldDir == newDir {
+		if op, ob, err = h.writeParent(ctx, me, oldrel); err == nil {
+			np, nb = op, newBase
+		}
+		return op, ob, np, nb, err
+	}
+	var nerr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		np, nb, nerr = h.writeParent(ctx, me, newrel)
+	}()
+	op, ob, err = h.writeParent(ctx, me, oldrel)
+	<-done
+	if err == nil {
+		err = nerr
+	}
+	return op, ob, np, nb, err
+}
+
+// splitWriteRel is the folder and the name of rel as writeParent takes them.
+func splitWriteRel(rel string) (dir, base string, err error) {
+	if rel, err = writeRel(rel, false); err != nil {
+		return "", "", err
+	}
+	dir, base = path.Split(path.Clean("/" + rel))
+	if !validWriteName(base) {
+		return "", "", syscall.EINVAL
+	}
+	return dir, base, nil
 }
 
 // fsRemove is os.Remove: a directory by rmdir, anything else by unlink.
@@ -263,7 +378,64 @@ func (h *JuiceMountHandler) engineSymlink(ctx context.Context, me MetaEngine, we
 	return err
 }
 
-// engineChmod is os.Chmod: a symlink is followed, to its target.
+// errIsLink: the name is a symbolic link, and its rights are nobody's.
+var errIsLink = errors.New("a symbolic link has no rights of its own")
+
+// fsChmod changes the rights of what has the name rel, and never those of what a
+// symbolic link points to.
+func (h *JuiceMountHandler) fsChmod(me MetaEngine, we WriteEngine, rel string, mode os.FileMode) error {
+	if we != nil {
+		return h.engineChmod(me, we, rel, mode)
+	}
+	err := chmodNoFollow(path.Join(h.fusePath, rel), uint32(mode.Perm()), h.onVolume)
+	if errors.Is(err, syscall.ESTALE) {
+		return errFileReplaced // since the look: the client's next try decides
+	}
+	return err
+}
+
+// chmodNoFollow changes the rights of the thing named full through a descriptor
+// that was opened without following a link, so nothing can put a link in its place
+// after the look. onVolume, if any, says whether a device is the volume's: a folder
+// above the name can have been replaced by a link to this Mac's own disk. A file
+// that nobody may read has no such descriptor on macOS; it is changed by name
+// there, still without following a link.
+func chmodNoFollow(full string, mode uint32, onVolume func(dev uint64) bool) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(full, &st); err != nil {
+		return err
+	}
+	pre := EngineMetaAttr{EngineAttr: EngineAttr{Ino: uint64(st.Ino), Dev: uint64(st.Dev), Mode: fuseFileMode(uint32(st.Mode))}} //nolint:unconvert // int types differ on Darwin
+	switch {
+	case pre.Mode&fs.ModeSymlink != 0:
+		return errIsLink
+	case onVolume != nil && !onVolume(pre.Dev):
+		return syscall.EXDEV
+	}
+	if testBeforeChmod != nil {
+		testBeforeChmod(full)
+	}
+	return chmodPinned(full, pre, uint16(mode))
+}
+
+// testBeforeChmod runs between the look at a thing and the change of its rights.
+var testBeforeChmod func(name string)
+
+// onVolume reports whether dev is the device of the mounted volume. The mount is
+// asked only when the number is another than the last time.
+func (h *JuiceMountHandler) onVolume(dev uint64) bool {
+	if h.volumeDev.Load() == dev {
+		return true
+	}
+	var st unix.Stat_t
+	if unix.Stat(h.fusePath, &st) != nil {
+		return false
+	}
+	h.volumeDev.Store(uint64(st.Dev)) //nolint:unconvert // int32 on Darwin
+	return h.volumeDev.Load() == dev
+}
+
+// engineChmod changes the rights of what has the name, by its number.
 func (h *JuiceMountHandler) engineChmod(me MetaEngine, we WriteEngine, rel string, mode os.FileMode) error {
 	cleanRel, err := writeRel(rel, false)
 	if err != nil {
@@ -271,9 +443,12 @@ func (h *JuiceMountHandler) engineChmod(me MetaEngine, we WriteEngine, rel strin
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	_, ref, err := h.metaResolve(ctx, me, cleanRel, true)
+	a, ref, err := h.metaResolve(ctx, me, cleanRel, false)
 	if err != nil {
 		return foregroundErr(err)
+	}
+	if a.Mode&fs.ModeSymlink != 0 {
+		return errIsLink
 	}
 	_, err = we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrMode, Mode: uint16(mode.Perm())})
 	return foregroundErr(err)

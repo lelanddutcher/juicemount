@@ -184,7 +184,7 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 		if err := jfs.rename(oldpath, newpath, op); err != nil {
 			return err
 		}
-		jfs.flushNames(waits, newpath)
+		jfs.flushNames(waits || jfs.handler.spool.Load().waitsForServer(cleanNamespaceName(newpath)), newpath)
 		jfs.handler.clearExclusiveCreate(oldpath)
 		jfs.handler.clearExclusiveCreate(newpath)
 		return nil
@@ -196,11 +196,12 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 // a late REMOVE must not answer an RMDIR of the same name (or the reverse).
 func (jfs *juiceFS) removeOnce(proc, filename string, op *namespaceOperation) error {
 	return jfs.replayOrRun(op, jfs.mutationKey(proc, filename, ""), nil, func() error {
-		waits := jfs.waitsHere(filename)
+		name, spool := cleanNamespaceName(filename), jfs.handler.spool.Load()
+		waits := jfs.waitsHere(filename) || spool.waitsForServer(name)
 		if err := jfs.remove(filename, proc == "rmdir", op); err != nil {
 			return err
 		}
-		jfs.flushNames(waits, filename)
+		jfs.flushNames(waits || spool.waitsForServer(name), filename)
 		jfs.handler.clearExclusiveCreate(filename)
 		return nil
 	})
@@ -247,7 +248,7 @@ func (jfs *juiceFS) waitsHere(name string) bool {
 var testFlushLog = (*metadata.Store).FlushLog
 
 // flushNames: a change of a name that only this Mac has is answered when it is on
-// disk. The change is made, so an error of the flush is no error of the request.
+// disk, and so is one that the server still has to make (waiting_moves.go). The change is made, so an error of the flush is no error of the request.
 func (jfs *juiceFS) flushNames(waits bool, name string) {
 	if !waits {
 		return

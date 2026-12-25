@@ -387,8 +387,8 @@ func TestOwnBytesAreNotComparedFromTheCache(t *testing.T) {
 				wantFiles(t, u.dest, theirs, patternedPayload(smallFile, 2))
 			} else {
 				wantFiles(t, u.dest, u.first, patternedPayload(smallFile, 2))
-				if n, why := u.d.metrics.Uncompared.Load(), u.row().LastError; n != 1 || !strings.Contains(why, "could not be compared") {
-					t.Errorf("counted %d times, and the reason of the copy is %q", n, why)
+				if n := u.d.metrics.Uncompared.Load(); n != 1 {
+					t.Errorf("counted %d times", n)
 				}
 			}
 		})

@@ -1046,6 +1046,10 @@ func (m *baseMeta) Access(ctx Context, inode Ino, mmask uint8, attr *Attr) sysca
 		}
 	}
 
+	if m.conf.OneOwner {
+		return jmOwnerAccess(attr, mmask)
+	}
+
 	// ref: https://github.com/torvalds/linux/blob/e5eb28f6d1afebed4bb7d740a797d0390bd3a357/fs/namei.c#L352-L357
 	// dont check acl if mask is 0
 	if attr.AccessACL != aclAPI.None && (attr.Mode&00070) != 0 {
@@ -3003,13 +3007,17 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 	if (set&(SetAttrUID|SetAttrGID)) != 0 && (set&SetAttrMode) != 0 {
 		attr.Mode |= (cur.Mode & 06000)
 	}
+	set, st := m.jmSetOwner(ctx, set, cur, attr)
+	if st != 0 {
+		return nil, st
+	}
 	var changed bool
 	if (cur.Mode&06000) != 0 && (set&(SetAttrUID|SetAttrGID)) != 0 {
 		clearSUGID(ctx, &dirtyAttr, attr)
 		changed = true
 	}
 	if set&SetAttrGID != 0 {
-		if ctx.Uid() != 0 && ctx.Uid() != cur.Uid {
+		if !m.jmOwns(ctx, cur) {
 			return nil, syscall.EPERM
 		}
 		if cur.Gid != attr.Gid {
@@ -3039,7 +3047,7 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 			dirtyAttr.Mode = attr.Mode&07000 | rule.GetMode()
 			changed = true
 		} else if attr.Mode != cur.Mode {
-			if ctx.Uid() != 0 && ctx.Uid() != cur.Uid &&
+			if !m.jmOwns(ctx, cur) &&
 				(cur.Mode&01777 != attr.Mode&01777 || attr.Mode&02000 > cur.Mode&02000 || attr.Mode&04000 > cur.Mode&04000) {
 				return nil, syscall.EPERM
 			}
@@ -3048,17 +3056,17 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 		}
 	}
 	if set&SetAttrAtimeNow != 0 || (set&SetAttrAtime) != 0 && attr.Atime < 0 {
-		if st := m.Access(ctx, inode, MODE_MASK_W, cur); ctx.Uid() != cur.Uid && st != 0 {
+		if st := m.Access(ctx, inode, MODE_MASK_W, cur); !m.jmOwns(ctx, cur) && st != 0 {
 			return nil, syscall.EACCES
 		}
 		dirtyAttr.Atime = now.Unix()
 		dirtyAttr.Atimensec = uint32(now.Nanosecond())
 		changed = true
 	} else if set&SetAttrAtime != 0 && (cur.Atime != attr.Atime || cur.Atimensec != attr.Atimensec) {
-		if cur.Uid == 0 && ctx.Uid() != 0 {
+		if cur.Uid == 0 && !m.jmOwns(ctx, cur) {
 			return nil, syscall.EPERM
 		}
-		if st := m.Access(ctx, inode, MODE_MASK_W, cur); ctx.Uid() != cur.Uid && st != 0 {
+		if st := m.Access(ctx, inode, MODE_MASK_W, cur); !m.jmOwns(ctx, cur) && st != 0 {
 			return nil, syscall.EACCES
 		}
 		dirtyAttr.Atime = attr.Atime
@@ -3066,17 +3074,17 @@ func (m *baseMeta) mergeAttr(ctx Context, inode Ino, set uint16, cur, attr *Attr
 		changed = true
 	}
 	if set&SetAttrMtimeNow != 0 || (set&SetAttrMtime) != 0 && attr.Mtime < 0 {
-		if st := m.Access(ctx, inode, MODE_MASK_W, cur); ctx.Uid() != cur.Uid && st != 0 {
+		if st := m.Access(ctx, inode, MODE_MASK_W, cur); !m.jmOwns(ctx, cur) && st != 0 {
 			return nil, syscall.EACCES
 		}
 		dirtyAttr.Mtime = now.Unix()
 		dirtyAttr.Mtimensec = uint32(now.Nanosecond())
 		changed = true
 	} else if set&SetAttrMtime != 0 && (cur.Mtime != attr.Mtime || cur.Mtimensec != attr.Mtimensec) {
-		if cur.Uid == 0 && ctx.Uid() != 0 {
+		if cur.Uid == 0 && !m.jmOwns(ctx, cur) {
 			return nil, syscall.EPERM
 		}
-		if st := m.Access(ctx, inode, MODE_MASK_W, cur); ctx.Uid() != cur.Uid && st != 0 {
+		if st := m.Access(ctx, inode, MODE_MASK_W, cur); !m.jmOwns(ctx, cur) && st != 0 {
 			return nil, syscall.EACCES
 		}
 		dirtyAttr.Mtime = attr.Mtime

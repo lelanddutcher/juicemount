@@ -134,6 +134,16 @@ func saveOver(t *testing.T, spool *SpoolStore, path string, payload []byte) *Spo
 	return e
 }
 
+// drainEntryUntilSettled follows a save that gets another row and name.
+func drainEntryUntilSettled(t *testing.T, spool *SpoolStore, d *Drainer, e *SpoolEntry) *metadata.SpoolRow {
+	t.Helper()
+	for i := 0; i < 60 && mustRow(t, spool, e.ID()).DrainState == metadata.DrainReady; i++ {
+		drainOnce(t, d)
+		time.Sleep(20 * time.Millisecond)
+	}
+	return mustRow(t, spool, e.ID())
+}
+
 func drainRowUntilSettled(t *testing.T, spool *SpoolStore, d *Drainer, id int64) *metadata.SpoolRow {
 	t.Helper()
 	for i := 0; i < 60; i++ {
@@ -272,14 +282,19 @@ func TestDrainStageMeetsTheFileOfAnEarlierDirectSend(t *testing.T) {
 				}
 			}
 			defer func() { drainPreInstallHook = nil }()
-			row := drainRowUntilSettled(t, spool, d, id)
-			got, _ := os.ReadFile(dest)
 			if foreign {
-				if row.DrainState != metadata.DrainFailed || string(got) != "theirs" {
-					t.Fatalf("row %s (%s), want a conflict copy beside another client's file", row.DrainState, row.LastError)
+				drainAllForTest(t, d)
+				copied := filepath.Join(d.fuseRoot, wentBeside(t, spool, path).Copy)
+				if got, _ := os.ReadFile(dest); string(got) != "theirs" {
+					t.Fatalf("another client's file has %d bytes now", len(got))
+				}
+				if got, _ := os.ReadFile(copied); !bytes.Equal(got, big) {
+					t.Fatalf("the conflict copy has %d bytes", len(got))
 				}
 				return
 			}
+			row := drainRowUntilSettled(t, spool, d, id)
+			got, _ := os.ReadFile(dest)
 			entries, _ := os.ReadDir(filepath.Dir(dest))
 			if row.DrainState != metadata.DrainDone || !bytes.Equal(got, big) || len(entries) != 1 {
 				t.Fatalf("row %s (%s), %d names, newest bytes %v", row.DrainState, row.LastError, len(entries), bytes.Equal(got, big))
@@ -342,8 +357,8 @@ func TestDrainDirectNumberWithoutARecordOfTheBytes(t *testing.T) {
 	}{
 		"same bytes":          {v1, false, metadata.DrainDone},
 		"same bytes, hidden":  {v1, true, metadata.DrainDone},
-		"other bytes":         {v2, false, metadata.DrainFailed},
-		"other bytes, hidden": {v2, true, metadata.DrainFailed},
+		"other bytes":         {v2, false, metadata.DrainDone},
+		"other bytes, hidden": {v2, true, metadata.DrainDone},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixConflictClock(t)
@@ -351,7 +366,7 @@ func TestDrainDirectNumberWithoutARecordOfTheBytes(t *testing.T) {
 			const path = "/proj/old.xml"
 			dest := filepath.Join(d.fuseRoot, path)
 			j := newNumberJuiceFS(t, d, dest, "lost")
-			id := writeSpoolEntry(t, spool, path, v1).ID()
+			e := writeSpoolEntry(t, spool, path, v1)
 			drainOnce(t, d)
 			if !tc.hide {
 				j.show()
@@ -361,7 +376,7 @@ func TestDrainDirectNumberWithoutARecordOfTheBytes(t *testing.T) {
 			}
 			saveOver(t, spool, path, tc.second)
 			time.Sleep(50 * time.Millisecond)
-			row := drainRowUntilSettled(t, spool, d, id)
+			row := drainEntryUntilSettled(t, spool, d, e)
 			if row.DrainState != tc.state {
 				t.Fatalf("row %s (%s), want %s", row.DrainState, row.LastError, tc.state)
 			}

@@ -68,6 +68,9 @@ func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, 
 
 func (c *cutClient) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
 	if c.dead(false) {
+		if ctx.Err() != nil {
+			return wire.Attr{}, ctx.Err()
+		}
 		return wire.Attr{}, syscall.EIO
 	}
 	return c.pubDoorClient.Lookup(ctx, parent, name)
@@ -288,7 +291,12 @@ func (a *offlineApp) ends(want map[string][]byte) {
 	if n := a.uploaded(100 * time.Millisecond); n != 0 {
 		a.t.Errorf("%d uploads left: %s", n, a.rows())
 	}
+	// An upload that is canceled gives the name free first and then removes its own file.
 	names, read := a.server()
+	for end := time.Now().Add(5 * time.Second); slices.ContainsFunc(names, drainStageName.MatchString) && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+		names, read = a.server()
+	}
 	for _, name := range names {
 		if _, ok := want[name]; !ok {
 			a.t.Errorf("the server also has %q", name)
@@ -316,10 +324,11 @@ func (a *offlineApp) server() (names []string, read func(name string) []byte) {
 	return names, func(name string) []byte { b, _ := os.ReadFile(filepath.Join(a.nas, name)); return b }
 }
 
-// waiting counts the saves whose upload is still tried.
+// waiting counts the saves whose upload is still tried, and the names that the server
+// still has to change.
 func (a *offlineApp) waiting() (n int) {
 	if err := a.store.DB().QueryRow(`SELECT (SELECT count(*) FROM spool_entries WHERE drain_state NOT IN ('done','failed') AND retired_by=0)+
- (SELECT count(*) FROM spool_completion_holds)`).Scan(&n); err != nil {
+ (SELECT count(*) FROM spool_completion_holds) + (SELECT count(*) FROM waiting_moves)`).Scan(&n); err != nil {
 		a.t.Fatal(err)
 	}
 	return n
@@ -527,8 +536,9 @@ func TestOfflineSaveKeepsATeammatesChange(t *testing.T) {
 	}
 }
 
-// What is on the server only cannot change without it. The answer comes at once,
-// is not "try later", and nothing has changed.
+// A delete of a file that is on the server, and any change of a folder there, needs
+// the link. The answer comes at once, is not "try later", and nothing has changed. A
+// new name for a file needs no link (offline_moves_test.go).
 func TestOfflineChangeOfAServersFileIsRefused(t *testing.T) {
 	a := startOfflineApp(t)
 	body := patternedPayload(5000, 1)
@@ -549,17 +559,17 @@ func TestOfflineChangeOfAServersFileIsRefused(t *testing.T) {
 		return true
 	}
 	a.quick("remove", func() bool { return a.c.remove("/x") == stNxio })
-	a.quick("rename", func() bool { return a.c.renameStatus("/x", "/y") == stNxio })
 	a.quick("rmdir", func() bool { return refused("rmdir", jfs.RemoveDirectory("d")) })
 	a.quick("rename of a folder", func() bool { return refused("rename d", jfs.Rename("d", "e")) })
 	a.quick("remove of a name that is not there", func() bool { return a.c.remove("/z") == stNoEnt })
 	a.quick("rename of a name that is not there", func() bool { return a.c.renameStatus("/z", "/y") == stNoEnt })
 	a.quick("hidden name", func() bool { return a.c.renameStatus("/x", "/.nfs.2005111e.4617") == stNoEnt })
-	a.quick("another name that begins like it", func() bool { return a.c.renameStatus("/x", "/.nfs.x") == stNxio })
+	a.quick("another name that begins like it", func() bool {
+		return a.c.renameStatus("/x", "/.nfs.x") == stOK && a.c.renameStatus("/.nfs.x", "/x") == stOK
+	})
 	// The same for a save that waits over it: the server's file would stay.
 	a.quick("save", func() bool { return a.c.save("/x.tmp", mine) && a.c.rename("/x.tmp", "/x") })
 	a.quick("remove a save over it", func() bool { return a.c.remove("/x") == stNxio })
-	a.quick("rename a save over it", func() bool { return a.c.renameStatus("/x", "/y") == stNxio })
 	want := map[string][]byte{"x": mine, "d": nil}
 	delete(want, "d")
 	a.holds(a.c, "offline", "/x", mine, false)

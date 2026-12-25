@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -78,11 +79,13 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 type FileNow struct {
 	Inode            uint64
 	Mode             uint32 // the permission bits
-	Uid              uint32
 	Nlink            uint64
 	Regular          bool
 	Size             int64
 	MtimeNs, CtimeNs int64
+	// Owner is the number of the owner in the volume. The macFUSE mount shows
+	// every file as this Mac's user's (juicefs patch 0049).
+	Owner uint32
 }
 
 // FileAt asks Redis which file folder has at name, and for its attributes.
@@ -127,7 +130,7 @@ func (rc *RedisClient) FileAt(ctx context.Context, folder uint64, name string, e
 	}
 	const typeFile = 1 // meta.TypeFile, the upper 4 bits of the mode
 	return FileNow{Inode: inode, Regular: raw[1]>>4 == typeFile, Size: size, MtimeNs: mtime.UnixNano(), CtimeNs: ctime.UnixNano(),
-		Mode: uint32(raw[1]&0xf)<<8 | uint32(raw[2]), Uid: uint32(be64(raw, 3) >> 32), Nlink: decodeInodeNlink(raw)}, nil // meta.Attr.Marshal
+		Mode: uint32(raw[1]&0xf)<<8 | uint32(raw[2]), Owner: binary.BigEndian.Uint32(raw[3:7]), Nlink: decodeInodeNlink(raw)}, nil // meta.Attr.Marshal
 }
 
 // FileAttrs returns the extended attributes of the file inode.

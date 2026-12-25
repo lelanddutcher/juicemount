@@ -301,6 +301,7 @@ const (
 var directExtraFlags = map[string]extraFlagKind{
 	"demand-first":          flagBool,
 	"no-bgjob":              flagBool,
+	"one-owner":             flagBool,
 	"no-read-compaction":    flagBool,
 	"cache-partial-only":    flagBool,
 	"cache-large-write":     flagBool,

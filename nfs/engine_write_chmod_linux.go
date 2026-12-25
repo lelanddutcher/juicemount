@@ -24,7 +24,7 @@ func chmodNoOpen(full string, pre EngineMetaAttr, mode uint32) error {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return err
 	}
-	if uint64(st.Ino) != pre.Ino || fuseFileMode(uint32(st.Mode)).Type() != pre.Mode.Type() { //nolint:unconvert
+	if uint64(st.Ino) != pre.Ino || pre.Dev != 0 && uint64(st.Dev) != pre.Dev || fuseFileMode(uint32(st.Mode)).Type() != pre.Mode.Type() { //nolint:unconvert
 		return syscall.ESTALE
 	}
 	if err := pin.FUSEIdentityCheckDev(uint64(st.Dev)); err != nil { //nolint:unconvert

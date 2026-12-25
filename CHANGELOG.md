@@ -32,6 +32,62 @@
   the save, also if the program closed its file as if nothing had happened. A program
   that goes on writing after "no space left" gets that answer again, and no longer
   changes the old file.
+- Two people who save the same file in the same moment keep both versions. In
+  about one of ten such saves the version of the first one vanished without a
+  word: both Macs looked, saw the old file, and the second save replaced the
+  first. Now the server compares the file in the same step that replaces it.
+- After such a conflict both Macs show the same files within seconds. The name
+  has the version that arrived first, and the other one is beside it as
+  "NAME (conflict MAC DATE)". Before, the Mac that came second went on showing
+  its own version under the name and never the teammate's.
+- If an app still has the document open and saves again, the new version goes to
+  the conflict copy, and the teammate's version stays. When somebody on this Mac
+  has opened the teammate's version, the next save replaces it, as usual. A
+  Finder preview that reads a whole small file counts as opened.
+- After a conflict the file can be saved, renamed and deleted again on that Mac.
+  Until now all of that ended with "input/output error", also after a restart.
+  `cp` over the file goes beside the teammate's version too. Only a program that
+  changes a part of the file (a line added) gets "read-only file system", until
+  somebody on this Mac has opened that version: it would be gone, and no copy of
+  it exists.
+- Some apps save by moving the old file away, putting the new one in its place and
+  deleting the old one. When a teammate had saved a moment before, that deleted
+  the teammate's version. Now it stays as "NAME (conflict teammate DATE)".
+- A save that became a conflict copy is no longer in the list of failed uploads.
+  `/spool` lists these files as `file_conflicts`. Conflicts from earlier versions
+  leave the failed list at the next start, and their names show the server's file.
+- Every Mac of a team can change everything on the volume, whatever user number
+  its account has. macOS gives the first account of a Mac the number 501 and the
+  second one 502, and folders that the server made belong to user 0. A save into
+  a folder, or over a file, of another number was taken by the Mac and never got
+  to the server, and nobody was told. New files, saves, renames, deletes, new
+  folders, dates, rights and Finder tags now all arrive, also in folders with
+  private rights. A changed file keeps its owner; a new one belongs to the user
+  who made it. Bundled JuiceFS patch 0049, `-jm35`.
+- A read-only file is read-only on every Mac. Each Mac knew only the rights that
+  it had set itself and took all other files for writable, so an app could open
+  a teammate's read-only file and save. The rights now come from the server, and
+  the app that opens such a file for writing, or adds to a read-only folder, gets
+  the error at once. "Get Info" can still make it writable. A program that saves
+  by replacing the file can still do so, as on any disk. macOS may use an older
+  answer for up to a minute; a save made in that time becomes a copy beside the
+  read-only file.
+- Update all Macs of a team at the same time. A Mac with an older version still
+  cannot change files and folders of another user number, and an updated Mac now
+  puts such files into its folders: a save by replacing gives the file the number
+  of the Mac that saved. The older Mac then gets "Permission denied" for its own
+  former file, or its new file in such a folder waits on that Mac for a day.
+  After the update it can change everything again, and what waited is sent.
+- A copy of a read-only folder (from a disc image, or with `cp -R`) arrives whole.
+  The folder was closed on the server at the end of the copy, before its files
+  were uploaded, and the server refused all of them. Teammates now see the
+  folder open until its last file is there; on the Mac that copies it is
+  read-only at once.
+- A new symbolic link no longer opens what it points to. The rights of the link
+  went to its target, so a read-only or private file, also one on the Mac's own
+  disk, became writable for everybody.
+- A save that the server refuses because of the rights goes to the list of failed
+  saves within a minute, with the reason. It waited for a day before.
 - Saving works while the Mac is offline. Most apps write `X.tmp` and rename it
   to `X`. Offline, that save blocked the app until the link was back, or ended
   with an I/O error or "Operation not permitted", because the app asked the
@@ -53,10 +109,29 @@
   version under the old name on the server.
 - Two quick saves no longer replace a change that a teammate made between them.
   The second save now becomes a conflict copy, as a single save already did.
-- Offline, deleting or renaming a file that is on the server answers at once
-  with "Device not configured" and changes nothing. It waited for a minute or
-  more before. Deleting a file that an app still has open shows no error, and
-  the file stays: macOS does not tell the server that it means a delete.
+- TextEdit, Preview, Blender and other programs can save offline over a file that
+  is on the server. They move the old file away before they give its name to the
+  new one, and every such save failed with "Device not configured", the first one
+  after two minutes. Now a file of the server can get another name without the
+  server, also with `mv` and in another folder. The Mac shows the new names at
+  once, and after a restart. When the link is back the server follows before
+  anything is uploaded: an old file that was moved away and deleted is replaced in
+  one step, a backup gets its name. If a teammate changed, renamed or deleted the
+  file meanwhile, that stays, and your own version is beside it. An earlier version
+  of the app does not know about names that still wait: it shows the server's names
+  again, and a save that waits becomes a conflict copy.
+  A teammate's file is never deleted or renamed by mistake, also when it arrives in
+  the moment in which the server follows: each file first gets a hidden name for a
+  moment, and the app looks at what it has there. When a file was replaced by a moved
+  one, it goes only after that one has its name. A change that the server refuses for
+  a minute, or cannot do for ten, is given up, and every file has its name again.
+- Offline, a delete or a rename no longer takes six seconds when the disk of the Mac
+  is slow for one.
+- Offline, deleting a file that is on the server, and renaming or deleting a
+  folder there, answers at once with "Device not configured" and changes nothing.
+  It waited for a minute or more before. Deleting a file that an app still has
+  open shows no error, and the file stays: macOS does not tell the server that it
+  means a delete.
 - Offline, `cp` over a file that is on the server no longer hangs. macOS first
   reads the Finder data of that file (`._X`), and the app waited for the server
   although it had the data in memory. A file that is not on this Mac now says
@@ -88,6 +163,38 @@
 - Half-uploaded hidden files (`._.juicemount-streaming-drain-…`) that a crash left
   on the server are removed at the next start, as soon as the server answers.
   Before, they stayed for ever.
+- A rename far from the NAS no longer stands still. On a link with 200 ms, a
+  rename in a folder eight levels deep took 5 s, and 7 s with the engine
+  without macFUSE. The app and the kernel asked the server 16 to 23 questions,
+  one after the other; after 2 s the app answered "try later", and the Mac
+  came back seconds later. They now ask 3 questions. In the lab a rename on
+  that link takes 0.7 s, with macFUSE and without it: a file, a file over
+  another file, a file into another folder, a folder. At home nothing is
+  slower. The server still decides every rename, the look before an upload
+  writes over a file is as before, and a Mac that is offline behaves as
+  before. Measured on Linux; the time through macFUSE on a real Mac is still
+  to be measured. `JM_ASK_AHEAD=0` gives the old way through macFUSE.
+  When a teammate changes a file during such a rename, this Mac shows the new
+  size at once and does not go back to the old one. Bundled JuiceFS patch
+  0046, `-jm32`.
+- Still slow on such a link: a rename while the same Mac uploads several
+  saves into the same folder. Changes in one folder go to the server one at a
+  time, so the rename waits behind the upload steps and can take 7 s. In the
+  lab this was 7 of 100 renames with macFUSE and 4 of 100 without it; before,
+  47 and 100 of 100.
+- After one question that failed on a bad link, JuiceFS asked the server twice
+  for every file name until the next start. It now goes back to one question.
+- JuiceFS no longer asks the server for every folder above a file before a
+  rename, a new file or a delete when no folder on the volume has a quota.
+
+- Uploads into a folder no longer stop for good at the first replaced file of
+  an hour. In about one folder of 1,000, the first save over a file in an hour
+  made JuiceFS wait for itself, when this Mac had deleted or replaced nothing
+  else in that hour. From then on every change in that folder waited until the
+  app started again. No save was lost: they stayed on the Mac and were sent
+  after the restart. Every version so far has this fault. Bundled JuiceFS patch
+  0050, `-jm36`.
+
 - One save has one date. TextEdit and other Mac apps said "The file has been
   changed by another application" at every second save, although nobody else
   wrote. The app gave one save three dates: the time of the write, whole
@@ -391,9 +498,8 @@
   It asks in the folder that has the name at that moment, also when a teammate
   has just renamed a folder and made a new one under its name. An error that the
   server answers with, such as a missing permission, is shown at the save.
-  As on every file server, two things still replace the other version at once: a
-  program that writes into a file on the server, and a rename of a file that is
-  already on the server over another one.
+  As on every file server, a program that writes into a file on the server still
+  replaces the other version at once.
 - An application that saves by way of a folder of its own (TextEdit and other
   Apple programs) no longer leaves that folder behind for everyone. When the
   upload began in the moment in which the application ended its save, the upload
@@ -435,6 +541,10 @@
   `docs/HISTORY.md` says what is kept and for how long.
 - Emptying the trash and shortening its time first take the versions out of it, when the
   version history is on.
+- The version history keeps the saves of Preview and of other programs that replace a file
+  while they still have it open. macOS hides the old file as `.nfs.<number>` then, and its
+  name was lost. JuiceMount on the Mac now writes the name down in the same step, so a save
+  takes no longer than before.
 - The version history finds the former saves of Blender, TextEdit and other programs that
   move the old file away before they save, and lists them under the file itself. The
   versions of a deleted file leave after 90 days. You can remove the versions of one file.
