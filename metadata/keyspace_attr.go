@@ -205,7 +205,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 	if token.backend != generation || !rc.scanTokenValid(token) {
 		return nil, nil, ErrBackendUnqualified
 	}
-	guard := rc.loadSpoolGuard()
+	guard := rc.loadUploadProbe()
 	known := make([]*Entry, 0, len(inodes))
 	for _, inode := range inodes {
 		e := rc.store.LookupByInode(inode)
@@ -280,6 +280,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 			}
 			ctime, ctimeOK := decodeInodeAttrCtime([]byte(str))
 			if e.Mtime.Equal(mtime) && e.MtimeNsecKnown && e.Size == size {
+				rc.store.confirmSize(e)
 				if !ctimeOK {
 					continue
 				}
@@ -321,7 +322,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 					Inode:          e.Inode,
 					Mode:           e.Mode,
 					// Another client's part committed after this mtime.
-					span: &attrSpan{ctime: ctime, sig: sig, lateCommit: true, echoGen: rc.store.ownEchoGen(e.Inode)},
+					span: &attrSpan{ctime: ctime, sig: sig, lateCommit: true, echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
 				})
 				continue
 			}
@@ -337,7 +338,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 				// The Mac's own bytes (an exact content mark) are reported
 				// with their true mtime (review N6). Nothing is used up
 				// before the write (settleOwnMarks).
-				span: &attrSpan{sig: sig, own: rc.store.ownBytes(e.Inode, size, mtime), echoGen: rc.store.ownEchoGen(e.Inode)},
+				span: &attrSpan{sig: sig, own: rc.store.ownBytes(e.Inode, size, mtime), echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
 			}
 			if ctimeOK {
 				up.span.ctime = ctime
@@ -379,6 +380,9 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 			continue
 		}
 		refreshed++
+		if e.span != nil && e.span.again {
+			deferred = append(deferred, e.Inode)
+		}
 		if e.span != nil && e.span.lateCommit {
 			late++
 		}

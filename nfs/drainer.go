@@ -113,6 +113,7 @@ type Drainer struct {
 	instance          string
 	instancePersisted bool
 	installedMu       sync.Mutex
+	refusedEnds       refusedEnds // uploaded_file.go
 	installed         map[int64]installedIdentity
 
 	// H-8B project leases (drain_refusal.go). nil = no lease client. Atomic:
@@ -240,6 +241,11 @@ type Drainer struct {
 	// which only happens when JM_SPOOL_STREAM_DRAIN=1 — a disabled feature
 	// allocates nothing and starts no goroutine.
 	streamer *streamer
+
+	// Uploads whose last step failed (spool_set_aside.go).
+	heldOnce sync.Once
+	heldMu   sync.Mutex
+	held     map[int64]*heldCompletion
 }
 
 // DrainerConfig controls drainer behavior. Zero values fall back to
@@ -483,6 +489,11 @@ func (d *Drainer) Start() {
 		} else if n > 0 {
 			log.Printf("drainer: removed %d orphan drain stage(s) left by a crash", n)
 		}
+	}()
+	d.inFlight.Add(1)
+	go func() {
+		defer d.inFlight.Done()
+		d.spool.checkUnread(d.stop)
 	}()
 	d.startReplacementDispatch()
 	d.wakeNonBlocking()
@@ -765,6 +776,7 @@ func (d *Drainer) dispatchLoop() {
 	identityParked := false
 	symlinkCheckNeeded := true
 	dirsRemaining := false
+	unsettled := false
 	var nextSymlinkAttempt time.Time
 	for {
 		// When offline, poll at a tighter cadence than pollFallback so we
@@ -773,7 +785,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -839,6 +851,7 @@ func (d *Drainer) dispatchLoop() {
 				log.Printf("drainer: reconnect requeued %d failed spool row(s)", n)
 			}
 		}
+		unsettled = d.finishHeldWork(rt)
 		// The initial online wake must also recover symlinks persisted by a
 		// prior process. Only retry while unresolved; busy file-drain wakes
 		// must not issue an unbounded SQLite query for an empty link queue.
@@ -891,6 +904,9 @@ func (d *Drainer) dispatchLoop() {
 				// on a later round when a lease or the link blocks it).
 				if d.spool.pendingAncestor(row.NFSPath) {
 					continue
+				}
+				if _, unread := d.spool.isUnread(row.ID); unread {
+					continue // checkUnread proves the bytes first
 				}
 				// Skip a row whose lane is full, so a large file is not
 				// stuck behind a burst of small ones (and the reverse).
@@ -1223,6 +1239,9 @@ type drainPhases struct {
 	// at all, but it is part of the row's wall clock, and leaving it untimed
 	// is what left ~495 ms/row unattributed on 2026-08-18.
 	dispatchWait time.Duration
+	// main belongs to the attempt, not to its timing: the main file of a "._"
+	// file, as it was before this attempt (sidecar_restore.go).
+	main mainFile
 }
 
 func (p *drainPhases) mark_(d *time.Duration) {
@@ -1642,6 +1661,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	// H-8: an existing destination is rewritten in place (inode kept); a new
 	// name is copied to a private O_EXCL stage. The decision, the claim
 	// recheck and the in-place open run under the namespace lease.
+	if main, ok := mainFileOf(row.NFSPath); ok {
+		ph.main = d.lookAtMainFile(rt, main)
+	}
 	tgt, ok := d.openDrainTargetRoute(rt, row, dest, lease, spoolMtime)
 	if !ok {
 		return
@@ -1726,6 +1748,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	var copyDst durableSyncWriter = dst
 	if isOS {
 		copyDst = fuseDurableFile{File: osf}
+	}
+	if tgt.keep > 0 {
+		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
 	}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
@@ -1910,6 +1935,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 			markOwn(fi.ModTime()) // known only after the fact
 		}
 	}
+	if mtimeApplied && tgt.stage == nil {
+		d.recordUploaded(rt, row, dest, destIno, spoolMtime)
+	} else if mtimeApplied {
+		tgt.stage.mtime = spoolMtime // recorded once it has its name
+	}
 	ph.mark_(&ph.chtimes)
 	// Read a bounded complete metadata body from the exact source FD while it
 	// is still owned by this worker. Never rediscover it by public pathname.
@@ -1950,7 +1980,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 			return
 		}
 	}
-	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 		retainedDst = nil
@@ -2058,9 +2088,9 @@ func isInfraUnavailable(err error) bool {
 // be reused by both the in-worker path (test compat) and the
 // out-of-worker delayed wake.
 func (d *Drainer) backoffDuration(attempts int) time.Duration {
-	if attempts < 1 {
-		attempts = 1
-	}
+	// The upper bound keeps the shift from overflowing: some work is retried
+	// for as long as the app runs.
+	attempts = min(max(attempts, 1), 16)
 	delay := d.backoffBase << (attempts - 1)
 	if delay > 30*time.Second {
 		delay = 30 * time.Second
@@ -2114,6 +2144,9 @@ func (d *Drainer) failPermanent(row *metadata.SpoolRow, reason string) {
 	// metadata write lock as the exact draining-row CAS.
 	d.metrics.DrainsFailed.Add(1)
 	if isConflictCopyFailure(reason) {
+		if d.ns != nil {
+			d.ns.clearWriteSize(row.NFSPath) // the name now belongs to the other file
+		}
 		if failed, err := d.spool.Meta().Get(row.ID); err == nil {
 			// Hash and SQL qualification happen after FailClaimedDrain releases
 			// its write lock. A failed proof leaves the normal EIO fault in place.
@@ -2153,6 +2186,7 @@ func (d *Drainer) quarantine(row *metadata.SpoolRow, reason string) {
 //
 // Returns the number of rows processed (claimed + handed to workers).
 func (d *Drainer) DrainOnceForTest(ctx context.Context) int {
+	d.finishHeldWork(d.nsRoute())
 	rows, _ := d.listDispatchable(d.workers * 2)
 	count := 0
 	for _, row := range rows {

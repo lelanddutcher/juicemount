@@ -25,6 +25,31 @@ type DrainCommitItem struct {
 	// Mtime is the publish timestamp for the entries row.
 	Mtime           time.Time
 	BackingIdentity string
+	// Inode is the save's own number, which its handles carry (0: not known).
+	// The mirror row can have another: a folder read during the wait brings
+	// back the file that the save replaces.
+	Inode uint64
+}
+
+// saveInode is the save's own number. A local number in the row is the save's
+// too when no other is known.
+func (it *DrainCommitItem) saveInode(row uint64) uint64 {
+	if it.Inode == 0 && row&localInode != 0 {
+		return row
+	}
+	return it.Inode
+}
+
+// savedInode returns the number that row gets when the save it has landed: the
+// uploaded file's, if row is of another file. Otherwise a new LOOKUP would get
+// the replaced file's handle, and its writes would be refused, until a feed
+// reads the folder. Caller holds s.mu.
+func (s *Store) savedInode(it DrainCommitItem, row *Entry) uint64 {
+	landed := backingInode(it.BackingIdentity)
+	if landed <= 1 || !row.Mode.IsRegular() || s.sameFileLocked(it.saveInode(row.Inode), row.Inode) {
+		return row.Inode
+	}
+	return landed
 }
 
 // DrainCommitResult is aligned with the input items. Done authorizes local
@@ -120,6 +145,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 	s.spoolStore.writeMu.Lock()
 	defer s.spoolStore.writeMu.Unlock()
 	preimages := make(map[string]*Entry, len(items))
+	inodes := make(map[string]uint64, len(items))
 	if exactSize {
 		for _, it := range items {
 			var eligible int
@@ -141,6 +167,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 			conflict := s.preparedCreateConflictLocked(it.NFSPath) || cached == nil ||
 				cached.Version != e.Version || cached.Inode != e.Inode || cached.Mode != e.Mode ||
 				cached.Size != e.Size || cached.Mtime.Unix() != e.Mtime.Unix()
+			inodes[it.NFSPath] = s.savedInode(it, e)
 			s.mu.RUnlock()
 			if conflict {
 				return nil, ErrMirrorConflict
@@ -184,8 +211,9 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		query := `UPDATE entries SET size = MAX(size, ?), mtime = ?, mtime_nsec = NULL WHERE path = ?`
 		args := []any{it.Size, it.Mtime.Unix(), it.NFSPath}
 		if exactSize {
-			query = `UPDATE entries SET size = ?, mtime = ?, mtime_nsec = NULL WHERE path = ? AND incarnation=? AND revision=? AND inode=?`
+			query = `UPDATE entries SET inode = ?, size = ?, mtime = ?, mtime_nsec = NULL WHERE path = ? AND incarnation=? AND revision=? AND inode=?`
 			pre := preimages[it.NFSPath]
+			args = append([]any{int64(inodes[it.NFSPath])}, args...)
 			args = append(args, pre.Version.Incarnation, pre.Version.Revision, int64(pre.Inode))
 		}
 		updated, err := tx.Exec(query, args...)
@@ -212,7 +240,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		if err != nil || e.Version.IsZero() || e.Version.Path != it.NFSPath {
 			return nil, fmt.Errorf("drain complete missing versioned mirror %q: %w", it.NFSPath, ErrMirrorConflict)
 		}
-		if exactSize && (e.Size != it.Size || e.Mtime.Unix() != it.Mtime.Unix()) {
+		if e.Inode != inodes[it.NFSPath] || e.Size != it.Size || e.Mtime.Unix() != it.Mtime.Unix() {
 			return nil, ErrMirrorConflict
 		}
 		res, err := tx.Exec(`UPDATE spool_completion_holds SET incarnation=?,published_revision=?,original_inode=?,original_mode=?,backing_identity=?
@@ -239,6 +267,17 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		}
 	}
 
+	// A row that goes to the uploaded file: what is cached for the replaced one
+	// goes first, as when a feed brings the new inode (same hook, same locks).
+	s.mu.RLock()
+	invalidate := s.onScanContentInvalidated
+	s.mu.RUnlock()
+	for i, it := range items {
+		if pre := preimages[it.NFSPath]; invalidate != nil && results[i].Done && pre != nil && pre.Inode != inodes[it.NFSPath] {
+			invalidate(it.NFSPath, pre.Inode)
+		}
+	}
+
 	// Post-commit: publish the selected size policy and mtime to RAM,
 	// invalidate cached XDR bytes) only for accepted items that carried a size. Done
 	// under s.mu, AFTER the durable commit, so a reader either sees the old
@@ -246,10 +285,27 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 	// caller) or the freshly-published one.
 	s.mu.Lock()
 	for i, it := range items {
-		if !results[i].Done || (!exactSize && it.Size == 0) {
+		if !results[i].Done {
 			continue
 		}
-		if e, ok := s.pathCache[it.NFSPath]; ok {
+		// Before a write can miss the save, and before the row shows.
+		e, ok := s.pathCache[it.NFSPath]
+		save := it.Inode
+		if ok {
+			save = it.saveInode(e.Inode)
+		}
+		s.noteFileLocked(it.NFSPath, save, backingInode(it.BackingIdentity))
+		if !exactSize && it.Size == 0 {
+			continue
+		}
+		if ok && exactSize && e.Inode != inodes[it.NFSPath] {
+			// Another inode is another row: the old number leads to the new one.
+			at := e.snapshot()
+			at.Inode, at.Size, at.Mtime, at.MtimeNsecKnown = inodes[it.NFSPath], it.Size, results[i].Mtime, false
+			at.Version = results[i].Published
+			at.ResetGetAttrCache()
+			s.publishEntryLocked(at)
+		} else if ok {
 			oldSize := e.Size
 			if exactSize || it.Size > e.Size {
 				e.Size = it.Size

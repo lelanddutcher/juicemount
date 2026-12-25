@@ -33,6 +33,22 @@ type Handler interface {
 	HandleLimit() int
 }
 
+// StableHandler is implemented by a Handler whose handles never need
+// InvalidateHandle.
+type StableHandler interface {
+	StableHandles()
+}
+
+// handleToInvalidate returns the handle of a name that a RENAME or REMOVE is
+// about to take away, for InvalidateHandle. A resent call names something that
+// is gone already, so a StableHandler is not asked to make a handle for it.
+func handleToInvalidate(h Handler, fs billy.Filesystem, path []string) []byte {
+	if _, ok := h.(StableHandler); ok {
+		return nil
+	}
+	return h.ToHandle(fs, path)
+}
+
 // ParentRenameObservation is the original export handle and the scalar file ID
 // obtained from a successful parent Stat before the rename interleaving window.
 // Proven is false when ToFileAttribute had to synthesize a pathname hash.

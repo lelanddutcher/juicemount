@@ -175,6 +175,16 @@ func (h *JuiceMountHandler) lstatRel(src metrics.FUSESource, rel string, timeout
 	return fi, err == nil || os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR)
 }
 
+// lstatErrRel is lstatRel with the error.
+func (h *JuiceMountHandler) lstatErrRel(src metrics.FUSESource, rel string, timeout time.Duration) (os.FileInfo, error, bool) {
+	me := h.metaRoute()
+	if me == nil {
+		return lstatErrWithTimeout(src, path.Join(h.fusePath, rel), timeout)
+	}
+	fi, err := h.metaStatBounded(me, rel, false, timeout)
+	return fi, err, !metaTimedOut(err)
+}
+
 // statRel is statWithTimeout of rel (follows a symlink).
 func (h *JuiceMountHandler) statRel(src metrics.FUSESource, rel string, timeout time.Duration) (os.FileInfo, error, bool) {
 	me := h.metaRoute()

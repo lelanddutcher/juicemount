@@ -193,6 +193,7 @@ func (h *JuiceMountHandler) applyEngineDrainEffects(item metadata.DrainCommitIte
 		if len(body) != 0 && cacheableMetaName(path.Base(item.NFSPath)) {
 			h.sidecar.putIfEntry(item.NFSPath, obsSidecar, body, receipt.Mtime.Unix(), receipt.Size)
 		}
+		h.clearWriteSize(item.NFSPath) // as applyLegacyDrainEffects
 		if cr := h.cacheReader.Load(); cr != nil && receipt.Inode != 0 {
 			cr.InvalidateSliceCache(receipt.Inode)
 		}

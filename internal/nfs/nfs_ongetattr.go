@@ -22,6 +22,18 @@ func onGetAttr(ctx context.Context, w *response, userHandle Handler) error {
 
 	fullPath := fs.Join(path...)
 	info, err := fs.Lstat(fullPath)
+	for try := 0; err != nil && os.IsNotExist(err) && try < resolveTries; try++ {
+		// Another client renamed it since the handle was resolved.
+		now, moved, rerr := resolveAgain(userHandle, handle, path)
+		if rerr != nil {
+			return &NFSStatusError{NFSStatusStale, rerr}
+		}
+		if !moved {
+			break
+		}
+		path, fullPath = now, fs.Join(now...)
+		info, err = fs.Lstat(fullPath)
+	}
 	if err != nil {
 		// [JM6 tier-1.7] Offline fail-fast: distinguish "media not
 		// available offline" from "file doesn't exist." Returning

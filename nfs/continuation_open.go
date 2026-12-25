@@ -21,10 +21,11 @@ type continuationFS struct {
 }
 
 func (h *JuiceMountHandler) continuationFS(inode uint64, e *metadata.Entry) billy.Filesystem {
-	base := &juiceFS{handler: h}
+	base := h.fileFS(inode, e)
 	if e == nil || e.IsDir || e.Inode != inode || e.Version.Revision <= 0 || e.Version.Incarnation == "" || e.Version.Path != e.Path {
 		return base
 	}
+	base.file = inode
 	spool := h.spool.Load()
 	if spool == nil {
 		return base
@@ -51,6 +52,7 @@ func (fs *continuationFS) OpenFile(name string, flag int, perm os.FileMode) (bil
 		}
 	})
 	if err != nil {
+		fs.noteWait(err)
 		return nil, err
 	}
 	defer release()

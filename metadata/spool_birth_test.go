@@ -429,7 +429,7 @@ func TestBoundSpoolBirthRefusesPreparedCreate(t *testing.T) {
 	}
 }
 
-func TestBoundSpoolBirthCheckSpoolRecoveryRefusesWriting(t *testing.T) {
+func TestBoundSpoolBirthRecoverySetsUnfinishedWriteAside(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "mirror.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -443,13 +443,7 @@ func TestBoundSpoolBirthCheckSpoolRecoveryRefusesWriting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CheckSpoolRecovery(); err == nil {
-		t.Fatalf("boot preflight admitted unresolved born writing row %+v", r)
-	}
-	row, err := NewSpoolStore(s.DB()).Get(r.SpoolID)
-	if err != nil || row.DrainState != DrainWriting {
-		t.Fatalf("preflight mutated writing row: row=%+v err=%v", row, err)
-	}
+	requireSetAside(t, s, r.SpoolID)
 }
 
 func TestBoundSpoolBirthNoReturnByNonceReopens(t *testing.T) {
@@ -517,9 +511,7 @@ func TestBoundSpoolBirthNoReturnByNonceReopens(t *testing.T) {
 	if err != nil || r.Outcome != SpoolBirthCommitted || r.SpoolID <= 0 || born == nil || born.Version.Incarnation != r.Incarnation {
 		t.Fatalf("by-nonce recovery receipt=%+v entry=%+v err=%v", r, born, err)
 	}
-	if err := reopened.CheckSpoolRecovery(); err == nil {
-		t.Fatal("reopened birth admitted boot scrub before reconciliation")
-	}
+	requireSetAside(t, reopened, r.SpoolID)
 }
 
 func TestResolveBoundSpoolBirthByNonceRefusesAmbiguity(t *testing.T) {
@@ -596,7 +588,7 @@ func TestResolveBoundSpoolBirthByNonceRefusesAmbiguity(t *testing.T) {
 	}
 }
 
-func TestBoundSpoolBirthRecoveryFencesAllBindingPhases(t *testing.T) {
+func TestBoundSpoolBirthRecoverySetsAsideAllBindingPhases(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "mirror.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -625,9 +617,17 @@ func TestBoundSpoolBirthRecoveryFencesAllBindingPhases(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var pending *PendingSpoolBirthRecovery
-		if err := spool.CheckSpoolBirthRecovery(); !errors.As(err, &pending) || len(pending.Births) != 1 || pending.Births[0].BirthID != r.BirthID || pending.Births[0].DrainState.Valid != phase.rowPresent {
-			t.Fatalf("%s guard=%v pending=%+v", phase.name, err, pending)
+		if phase.rowPresent {
+			requireSetAside(t, s, r.SpoolID)
+			if _, err := s.DB().Exec(`UPDATE spool_entries SET qualification_hold='' WHERE id=?`, r.SpoolID); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := s.CheckSpoolRecovery(); err != nil {
+			t.Fatalf("%s: a record without a row refused the volume: %v", phase.name, err)
+		}
+		var bindings int
+		if err := s.DB().QueryRow(`SELECT count(*) FROM spool_bindings WHERE birth_id=?`, r.BirthID).Scan(&bindings); err != nil || bindings != 1 {
+			t.Fatalf("%s: record lost: %d %v", phase.name, bindings, err)
 		}
 	}
 }

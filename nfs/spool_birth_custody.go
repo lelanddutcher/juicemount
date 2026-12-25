@@ -340,39 +340,37 @@ func (c *PrivateBirthCustody) Close() error {
 	return errors.Join(errs...)
 }
 
-// checkPrivateBirthIntentRecovery runs before any recovery capacity reset or
-// SQL-driven file cleanup. Every discoverable marker, including a partial or
-// malformed one, is an unresolved birth; no negative SQL lookup settles it.
-func (s *SpoolStore) checkPrivateBirthIntentRecovery() error {
+// setAsidePrivateBirths runs before any recovery capacity reset or SQL-driven
+// file cleanup. Every marker, including a partial or malformed one, is an
+// unfinished file: the marker stays where it is and is listed, and the scan of
+// the files folder lists its image. No negative SQL lookup settles it.
+func (s *SpoolStore) setAsidePrivateBirths() error {
 	s.birthMu.Lock()
 	pending := len(s.pendingBirths)
 	s.birthMu.Unlock()
 	if pending != 0 {
 		return fmt.Errorf("%d process-owned private birth(s): %w", pending, ErrPendingPrivateBirth)
 	}
-	rootFD, err := unix.Open(s.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("birth root scan: %w", err)
-	}
-	root := os.NewFile(uintptr(rootFD), s.root)
-	defer root.Close()
-	intents, err := birthOpenDirectoryAt(root, privateBirthIntentDir)
-	if errors.Is(err, unix.ENOENT) {
+	const reason = "This is the record of a file that was not finished when the app stopped."
+	dir := filepath.Join(s.root, privateBirthIntentDir)
+	fi, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("birth intent directory changed: %w: %w", err, ErrPendingPrivateBirth)
+	if err == nil && !fi.IsDir() {
+		return s.recordAside(asideFile(dir, dir, "", reason))
 	}
-	defer intents.Close()
-	entries, err := intents.ReadDir(1)
-	if errors.Is(err, io.EOF) {
-		return nil
-	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("birth intent scan: %w", err)
 	}
-	if len(entries) != 1 {
-		return ErrPendingPrivateBirth
+	var found []metadata.SetAsideFile
+	for _, e := range entries {
+		if osLitter[e.Name()] {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		found = append(found, asideFile(full, full, "", reason))
 	}
-	return fmt.Errorf("birth intent %q preserved: %w", entries[0].Name(), ErrPendingPrivateBirth)
+	return s.recordAside(found...)
 }

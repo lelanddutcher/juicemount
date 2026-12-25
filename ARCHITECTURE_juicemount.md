@@ -749,9 +749,16 @@ Event format (JSON):
   "mtime": 1711300000,
   "inode": 67890,
   "is_dir": false,
-  "old_path": "old/path"
+  "old_path": "old/path",
+  "origin": "random id of the client that made the change"
 }
 ```
+
+A client also receives its own events. It does not apply them: the operation
+changed the mirror before it published, and a late echo would undo a newer
+save (`applyOwnEcho`). If a row is not what the own event says, another client's
+older event may have overwritten it, and the volume is read again. An event without `origin` comes from an older version
+and counts as another client's.
 
 The `subscribeLoop` runs continuously, reconnecting with 2-second delay on
 connection loss. Each received event is applied via `applyEvent()`:

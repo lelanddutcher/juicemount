@@ -557,6 +557,19 @@ func (h *JuiceMountHandler) onDirMaterialized(dirPath string, inode uint64) {
 	if err := h.store.ClearLocalOnly(dirPath); err != nil {
 		jmlog.Warn("folder created on the volume; clear local_only failed", "path", dirPath, "error", err.Error())
 	}
+	// The folder can have another inode than the one reserved for it: another
+	// client made it first. Its members arrive under the real one. The caller
+	// owns the name.
+	if e := h.store.LookupByPath(dirPath); e != nil && e.IsDir && inode != 0 && e.Inode != inode {
+		real := *e
+		real.Inode, real.LocalOnly, real.Version = inode, false, metadata.MirrorToken{}
+		real.ResetGetAttrCache()
+		if err := h.store.Insert(&real); err != nil {
+			jmlog.Warn("folder created on the volume; its inode was not recorded", "path", dirPath, "error", err.Error())
+		} else if rc := h.redisClient.Load(); rc != nil {
+			rc.ReadFolderAgain(inode)
+		}
+	}
 	h.publishEvent(metadata.MetadataEvent{Op: "create", Path: dirPath, Mtime: time.Now().Unix(), Inode: inode, IsDir: true})
 }
 
@@ -839,7 +852,7 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		if err == nil {
 			if fi, lerr := d.nsLstat(rt, p.Path); lerr == nil {
 				if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
-					p.Inode = uint64(st.Ino) // published below; reconcile adopts it
+					p.Inode = uint64(st.Ino) // onDirMaterialized records it
 				}
 			}
 		}

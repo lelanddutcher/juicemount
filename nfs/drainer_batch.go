@@ -81,6 +81,7 @@ type pendingDrain struct {
 	engFD           drainEffectFile // retained engine destination capability when fd == nil
 	sidecarBody     []byte          // bounded body read from the exact private source FD
 	backingIdentity string
+	main            mainFile // of a "._" file (sidecar_restore.go)
 }
 
 func (p *pendingDrain) closeFD() error {
@@ -217,16 +218,11 @@ func (b *drainBatcher) commitExactCohort(batch []pendingDrain) {
 	for _, p := range batch {
 		op := d.onDrainAdmission(p.row.NFSPath)
 		if op == nil {
-			if ok, err := d.spool.Meta().RequeueUnadmittedDrain(itemsForPending(p)); err != nil || !ok {
-				log.Printf("drainer: lease refusal could not requeue row %d: %v", p.row.ID, err)
-			}
-			if err := p.closeFD(); err != nil {
-				log.Printf("drainer: close refused row %d: %v", p.row.ID, err)
-			}
+			d.requeueUnadmitted(&p)
 			continue
 		}
 		ready = append(ready, admitted{p: p, op: op})
-		items = append(items, itemsForPending(p))
+		items = append(items, d.commitItem(p))
 	}
 	if len(ready) == 0 {
 		return
@@ -277,7 +273,7 @@ func (b *drainBatcher) commitAndDisposeLegacy(batch []pendingDrain) {
 
 	items := make([]metadata.DrainCommitItem, len(batch))
 	for i, p := range batch {
-		items[i] = itemsForPending(p)
+		items[i] = d.commitItem(p)
 	}
 
 	results, err := d.onBatchDrainComplete(items)
@@ -332,6 +328,7 @@ func (b *drainBatcher) commitAndDisposeLegacy(batch []pendingDrain) {
 		// tail the per-file path runs after MarkDrainComplete.
 		if err := d.spool.CompleteAcknowledgedDrain(metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size}, result); err != nil {
 			log.Printf("drainer: completion cleanup held row %d: %v", p.row.ID, err)
+			d.retryCompletionLater(p.row.ID, err)
 			continue
 		}
 		d.metrics.DrainsSucceeded.Add(1)
@@ -373,9 +370,7 @@ func (d *Drainer) completeInline(p pendingDrain) {
 	if d.onDrainAdmission != nil {
 		op = d.onDrainAdmission(p.row.NFSPath)
 		if op == nil {
-			if ok, err := d.spool.Meta().RequeueUnadmittedDrain(itemsForPending(p)); err != nil || !ok {
-				log.Printf("drainer: inline lease refusal could not requeue row %d: %v", p.row.ID, err)
-			}
+			d.requeueUnadmitted(&p)
 			return
 		}
 		defer op.finish(nil)
@@ -384,7 +379,7 @@ func (d *Drainer) completeInline(p pendingDrain) {
 		d.holdCompletion(p.row, errors.New("drainer: exact-size completion hook not wired"))
 		return
 	}
-	result, err := d.onDrainCommit(itemsForPending(p))
+	result, err := d.onDrainCommit(d.commitItem(p))
 	if err != nil {
 		d.holdCompletion(p.row, err)
 		return
@@ -421,6 +416,7 @@ func (d *Drainer) completeInline(p pendingDrain) {
 	}
 	if err := d.spool.CompleteAcknowledgedDrain(metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size}, result); err != nil {
 		log.Printf("drainer: completion cleanup held row %d: %v", p.row.ID, err)
+		d.retryCompletionLater(p.row.ID, err)
 		return
 	}
 	d.metrics.DrainsSucceeded.Add(1)
@@ -464,26 +460,25 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 		effErr = errDrainEffectsUnwired
 	}
 	if effErr != nil {
-		if op != nil {
-			op.poison = true
-		}
+		d.noteHeld(p.row.ID, func(h *heldCompletion) { h.main = p.main })
 		d.holdCompletion(p.row, effErr)
 		return
 	}
 	// Even a verified original Close does not qualify an error from the
-	// retained description. Retire this final FD before private cleanup.
+	// retained description: it can be a write that did not reach the server.
+	// The retry then reads the server's copy before the local one may go.
 	if err := p.closeFD(); err != nil {
-		if op != nil {
-			op.poison = true
+		d.noteHeld(p.row.ID, func(h *heldCompletion) { h.main, h.unproved = p.main, true })
+		if markErr := d.spool.Meta().MarkHeldCopyUnproved(p.row.ID); markErr != nil {
+			err = errors.Join(err, markErr)
 		}
 		d.holdCompletion(p.row, err)
 		return
 	}
 	if err := d.spool.CompleteAcknowledgedDrain(item, result); err != nil {
-		if op != nil {
-			op.poison = true
-		}
+		d.noteHeld(p.row.ID, func(h *heldCompletion) { h.main = p.main })
 		log.Printf("drainer: completion cleanup held row %d: %v", p.row.ID, err)
+		d.retryCompletionLater(p.row.ID, err)
 		return
 	}
 	d.metrics.DrainsSucceeded.Add(1)
@@ -494,14 +489,47 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 	}
 }
 
+// requeueUnadmitted makes a row wait again whose bytes are all on the server:
+// something else uses the name, so the upload could not end. Until the retry
+// the application can save into the same row; uploaded_file.go says how the
+// retry knows the server's file then.
+func (d *Drainer) requeueUnadmitted(p *pendingDrain) {
+	d.noteRefusedEnd(p.row.NFSPath)
+	err := p.closeFD() // an error can be a write that did not reach the server
+	if err != nil {
+		log.Printf("drainer: close refused row %d: %v", p.row.ID, err)
+	}
+	if base, _ := d.rowDrainBase(p.row); err != nil || !base.Uploaded {
+		// Without a record the retry reads the file: until then a teammate can
+		// change it and keep its length, which the mark of a stage does not show.
+		if err := d.spool.Meta().DoubtUploaded(p.row.ID); err != nil {
+			log.Printf("drainer: refused row %d: %v", p.row.ID, err)
+		}
+	}
+	if ok, err := d.spool.Meta().RequeueUnadmittedDrain(itemsForPending(*p)); err != nil || !ok {
+		log.Printf("drainer: lease refusal could not requeue row %d: %v", p.row.ID, err)
+	}
+}
+
+// commitItem is itemsForPending with the number that the save's handles carry.
+func (d *Drainer) commitItem(p pendingDrain) metadata.DrainCommitItem {
+	item := itemsForPending(p)
+	if e, ok := d.spool.index.Lookup(p.row.NFSPath); ok && e.ID() == p.row.ID {
+		item.Inode = e.Inode()
+	}
+	return item
+}
+
 func itemsForPending(p pendingDrain) metadata.DrainCommitItem {
 	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, BackingIdentity: p.backingIdentity}
 }
 
-// Completion errors are not file-copy failures. Never requeue, exhaust the
-// file budget or evict custody on a response whose commit outcome is unknown.
+// Completion errors are not file-copy failures. The local source stays under a
+// durable hold, because the outcome of the commit may be unknown, and
+// finishHeldWork repeats the step from the row's durable state.
 func (d *Drainer) holdCompletion(row *metadata.SpoolRow, cause error) {
 	item := metadata.DrainCommitItem{SpoolID: row.ID, NFSPath: row.NFSPath, SpoolFile: row.SpoolFile, Size: row.Size}
+	defer d.retryCompletionLater(row.ID, cause)
 	if err := d.spool.Meta().HoldDrainCompletion(item); err != nil {
 		log.Printf("drainer: completion hold row %d: %v (original: %v)", row.ID, err, cause)
 		return
