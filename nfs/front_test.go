@@ -188,6 +188,20 @@ func TestSaveLargerThanTheRoom(t *testing.T) {
 	} {
 		t.Run(how, func(t *testing.T) {
 			eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+				// The link is slow at the end: the save ends while a part of it is only here.
+				slow := func(step string, e *SpoolEntry) {
+					a.spool.fronts.rate.Store(1) // the smallest pieces
+					if step != "written" {
+						return // some hold e.mu
+					}
+					e.mu.RLock()
+					moved := extentBytes(e.movedLocked())
+					e.mu.RUnlock()
+					for end := time.Now().Add(20 * time.Second); moved >= testLarge-9<<20 && !e.IsClosed() && time.Now().Before(end); {
+						time.Sleep(5 * time.Millisecond)
+					}
+				}
+				testFrontStep.Store(&slow)
 				stop := a.watched("x.mov", old, body)
 				save(a)
 				a.movedAlready("x.mov")

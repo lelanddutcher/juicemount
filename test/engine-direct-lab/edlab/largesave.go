@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -205,11 +206,16 @@ func (w *largeSave) teammate() error {
 	return w.fill(f, w.body, false)
 }
 
+// volumeAway: the errors of the programs beside do not count now.
+var volumeAway atomic.Bool
+
 // quit ends the app while the rest goes up, and starts it again.
 func (w *largeSave) quit() error {
 	if err := w.write(w.path(), w.body, false); err != nil {
 		return err
 	}
+	volumeAway.Store(true)
+	defer volumeAway.Store(false)
 	unmountVol()
 	if !w.l.stop() {
 		return errors.New("the server did not stop by itself")
@@ -267,8 +273,11 @@ func (l *lab) startBeside() *besideLarge {
 		}()
 	}
 	timed := func(to *[]float64, do func() error) {
-		began := time.Now()
+		began, away := time.Now(), volumeAway.Load()
 		err := do()
+		if away || volumeAway.Load() {
+			return
+		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if *to = append(*to, time.Since(began).Seconds()); err != nil {
