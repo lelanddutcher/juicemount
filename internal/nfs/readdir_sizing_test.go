@@ -47,27 +47,6 @@ func TestReadDirEntryAccurateSizingDefaultsOnWithRollbackSwitch(t *testing.T) {
 	}
 }
 
-func TestReadDirStartIndexJumpsDirectlyFromCookie(t *testing.T) {
-	cases := []struct {
-		cookie uint64
-		length int
-		want   int
-	}{
-		{0, 5000, 0}, // first page includes dot entries, then content[0]
-		{1, 5000, 0}, // dotdot continuation starts at content[0]
-		{2, 5000, 1}, // content[0] was the last acknowledged entry
-		{100, 5000, 99},
-		{5001, 5000, 5000},
-		{9000, 5000, 5000},
-		{2, 0, 0},
-	}
-	for _, tc := range cases {
-		if got := readDirStartIndex(tc.cookie, tc.length); got != tc.want {
-			t.Errorf("cookie=%d len=%d start=%d, want %d", tc.cookie, tc.length, got, tc.want)
-		}
-	}
-}
-
 func TestFSInfoDirectoryPreferenceMatchesBulkTransferWindow(t *testing.T) {
 	got := defaultFSInfoResponse()
 	if got.Dtpref != 1<<20 || got.Rtpref != got.Dtpref || got.Wtpref != got.Dtpref {

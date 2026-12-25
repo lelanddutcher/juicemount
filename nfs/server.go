@@ -127,7 +127,7 @@ func (s *Server) Start() error {
 
 	// [JM5] Serve the handler directly — JuiceMountHandler implements
 	// deterministic inode-based ToHandle/FromHandle plus VerifierFor/
-	// DataForVerifier for READDIRPLUS. The CachingHandler wrapper was
+	// DirLists for READDIRPLUS. The CachingHandler wrapper was
 	// adding redundant UUID-based LRU caching with unnecessary mutex
 	// contention and memory overhead.
 
