@@ -406,7 +406,7 @@ func caseLargeSave(l *lab, r *result) {
 		if _, bad, what := k.end(); bad != 0 {
 			seen = append(seen, w.name+": "+what)
 		}
-		judges <- w // it reads the file back
+		judges <- w                                     // it reads the file back
 		for l.profile != "lan" && len(judgedOne) <= i { // not beside the next round: they share the link
 			time.Sleep(100 * time.Millisecond)
 		}
