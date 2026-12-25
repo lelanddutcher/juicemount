@@ -78,7 +78,11 @@ func onSymlink(ctx context.Context, w *response, userHandle Handler) error {
 	fp := userHandle.ToHandle(fs, append(path, string(obj.Filename)))
 	changer := userHandle.Change(fs)
 	if changer != nil {
-		if err := attrs.Apply(changer, fs, newFilePath); err != nil {
+		// The link is there. "Try later" now would make the client's next try hear that
+		// it exists, and nobody asks for the mode of a link.
+		if err := attrs.Apply(changer, fs, newFilePath); tryLater(err) {
+			Log.Warnf("onSymlink: %s is made, but its attributes could not be set in time: %v", newFilePath, err)
+		} else if err != nil {
 			return writeRefusalStatus(err, NFSStatusIO)
 		}
 	}
