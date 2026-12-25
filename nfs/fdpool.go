@@ -735,11 +735,18 @@ func (p *FDPool) Release(path string) {
 	p.releaseLocked(fdKey{path: path, write: false})
 }
 
-// ReleaseWrite decrements the refcount for a path on the WRITE-side slot.
+// ReleaseWrite decrements the refcount for a path on the WRITE-side slot. A stale one
+// closes with its last holder and not at the next tick: a write failed, and JuiceFS keeps
+// that error until then.
 func (p *FDPool) ReleaseWrite(path string) {
+	k := fdKey{path: path, write: true}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.releaseLocked(fdKey{path: path, write: true})
+	p.releaseLocked(k)
+	if e, ok := p.entries[k]; ok && e.stale && e.refCount == 0 {
+		delete(p.entries, k)
+		go p.closeAll([]*os.File{e.fd})
+	}
 }
 
 // releaseLocked pays down exactly ONE outstanding ref on a key. Caller holds p.mu.
