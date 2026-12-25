@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -493,15 +494,22 @@ func (rc *RedisClient) sessionOpenForTest() bool {
 // session bookkeeping are the real ones; time is simulated. One SCAN is that of
 // 300,000 files: 1,212 requests, 4.8 s near and 194 s on a far link.
 func TestAnHourOfTroubleHasABoundedCost(t *testing.T) {
-	const batches = 1212
-	for _, c := range []struct {
+	type trouble struct {
 		name    string
 		far     bool
 		every   time.Duration // 0: once
 		burst   bool
 		maxRead float64 // whole SCANs' worth of requests
 		trusted bool    // at the end of the hour
-	}{
+	}
+	hour := func(name string, batches int, office bool, cases []trouble) {
+		t.Run(name, func(t *testing.T) {
+			for _, c := range cases {
+				t.Run(c.name, func(t *testing.T) { hourOfTrouble(t, batches, office, c.far, c.every, c.burst, c.maxRead, c.trusted) })
+			}
+		})
+	}
+	all := []trouble{
 		{"one cut, near", false, 0, false, 1, true},
 		{"one cut, far", true, 0, false, 1, true},
 		{"a cut a minute, near", false, time.Minute, false, 60, true},
@@ -510,80 +518,104 @@ func TestAnHourOfTroubleHasABoundedCost(t *testing.T) {
 		{"a cut every 10 s, far", true, 10 * time.Second, false, 1, false},
 		{"a burst a minute, near", false, time.Minute, true, 60, true},
 		{"a burst a minute, far", true, time.Minute, true, 2.5, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			settleNetprofileLAN(t)
-			batch := 4 * time.Millisecond
-			if c.far {
-				t.Setenv("JM_WAN_MODE", "1")
-				batch = 160 * time.Millisecond
-			}
-			synctest.Test(t, func(t *testing.T) {
-				store := openTestStore(t)
-				rc := &RedisClient{store: store, stopCh: make(chan struct{}), syncNowCh: make(chan struct{}, 1), backstopChangedCh: make(chan struct{}, 1)}
-				var read, whole atomic.Int64
-				rc.testScanBatch = func(_ context.Context, cursor, _ string) ([]string, error) {
-					time.Sleep(batch)
-					read.Add(1)
-					n, _ := strconv.Atoi(cursor)
-					if n++; n == batches {
-						whole.Add(1)
-						return []string{"0"}, nil
-					}
-					return []string{strconv.Itoa(n)}, nil
-				}
-				rc.lastSyncDuration = batches * batch
-				rc.setEngagement(keyspaceEnabled)
-				open := func() uint64 {
-					s, err := rc.openPushSession()
-					if err != nil {
-						t.Fatal(err)
-					}
-					rc.noteFeedSession(time.Now())
-					return s
-				}
-				session := open()
-				rc.background.Add(1)
-				go func() { defer rc.background.Done(); rc.reconcileLoop() }()
-				trouble := func() {
-					if c.burst {
-						rc.promoteToScan("a burst")
-						return
-					}
-					rc.closePushSession(session, false)
-					rc.setEngagement(keyspaceDegraded)
-					rc.noteFeedGap(time.Now())
-					time.Sleep(feedRetryPause)
-					session = open()
-					rc.requestCatchUp("new session")
-				}
-				start := time.Now()
-				for trouble(); c.every > 0 && time.Since(start) < time.Hour-c.every; trouble() {
-					time.Sleep(c.every - time.Since(start)%c.every)
-				}
-				time.Sleep(time.Hour - time.Since(start))
-				scans := float64(read.Load()) / batches
-				trusted := keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled
-				t.Logf("COST %-24s %5.1f SCANs of requests, %2d whole, %3.0f %% of the time, trusted %v",
-					c.name, scans, whole.Load(), 100*float64(read.Load())*batch.Seconds()/3600, trusted)
-				if scans > c.maxRead {
-					t.Errorf("%.1f SCANs in the hour, want at most %.1f", scans, c.maxRead)
-				}
-				if c.trusted && whole.Load() == 0 {
-					t.Error("no SCAN ended")
-				}
-				time.Sleep(20 * time.Minute) // and then the trouble is over
-				if keyspaceEngagement(rc.engaged.Load()) != keyspaceEnabled {
-					t.Error("not trusted 20 minutes after the last one")
-				}
-				close(rc.stopCh)
-				rc.background.Wait()
-				if err := store.Close(); err != nil {
-					t.Error(err)
-				}
-			})
-		})
 	}
+	hour("300,000 files", 1212, false, all)
+	// The Mac was at the office when its last SCAN ran.
+	hour("300,000 files, started at the office", 1212, true, []trouble{all[3], all[5], all[7]})
+	// Small volumes on a far link have more SCANs, and each is small. A file is
+	// 83 bytes, so these limits are 12 MB (farPace).
+	hour("10,000 files", 41, false, []trouble{
+		{"a cut a minute, far", true, time.Minute, false, 14.5, false},
+		{"a cut every 10 s, far", true, 10 * time.Second, false, 14.5, false},
+		{"a burst a minute, far", true, time.Minute, true, 14.5, false},
+	})
+	hour("1,000 files", 4, false, []trouble{
+		{"a cut a minute, far", true, time.Minute, false, 145, true},
+		{"a cut every 10 s, far", true, 10 * time.Second, false, 145, true},
+		{"a burst a minute, far", true, time.Minute, true, 145, true},
+	})
+}
+
+func hourOfTrouble(t *testing.T, batches int, office, far bool, every time.Duration, burst bool, maxRead float64, trusted bool) {
+	settleNetprofileLAN(t)
+	batch := 4 * time.Millisecond
+	if far && !office {
+		t.Setenv("JM_WAN_MODE", "1")
+		batch = 160 * time.Millisecond
+	}
+	synctest.Test(t, func(t *testing.T) {
+		store := openTestStore(t)
+		rc := &RedisClient{store: store, stopCh: make(chan struct{}), syncNowCh: make(chan struct{}, 1), backstopChangedCh: make(chan struct{}, 1)}
+		var read, whole atomic.Int64
+		rc.testScanBatch = func(_ context.Context, cursor, _ string) ([]string, error) {
+			time.Sleep(batch)
+			read.Add(1)
+			n, _ := strconv.Atoi(cursor)
+			if n++; n == batches {
+				whole.Add(1)
+				return []string{"0"}, nil
+			}
+			return []string{strconv.Itoa(n)}, nil
+		}
+		if office { // and then the laptop goes home
+			if err := rc.SyncOnce(); err != nil {
+				t.Fatal(err)
+			}
+			read.Store(0)
+			whole.Store(0)
+			t.Setenv("JM_WAN_MODE", "1")
+			batch = 160 * time.Millisecond
+		}
+		rc.lastSyncDuration = time.Duration(batches) * batch
+		rc.setEngagement(keyspaceEnabled)
+		open := func() uint64 {
+			s, err := rc.openPushSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc.noteFeedSession(time.Now())
+			return s
+		}
+		session := open()
+		rc.background.Add(1)
+		go func() { defer rc.background.Done(); rc.reconcileLoop() }()
+		trouble := func() {
+			if burst {
+				rc.promoteToScan("a burst")
+				return
+			}
+			rc.closePushSession(session, false)
+			rc.setEngagement(keyspaceDegraded)
+			rc.noteFeedGap(time.Now())
+			time.Sleep(feedRetryPause)
+			session = open()
+			rc.requestCatchUp("new session")
+		}
+		start := time.Now()
+		for trouble(); every > 0 && time.Since(start) < time.Hour-every; trouble() {
+			time.Sleep(every - time.Since(start)%every)
+		}
+		time.Sleep(time.Hour - time.Since(start))
+		scans := float64(read.Load()) / float64(batches)
+		isTrusted := keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled
+		t.Logf("COST %-24s %5.1f SCANs of requests, %2d whole, %3.0f %% of the time, trusted %v",
+			path.Base(t.Name()), scans, whole.Load(), 100*float64(read.Load())*batch.Seconds()/3600, isTrusted)
+		if scans > maxRead {
+			t.Errorf("%.1f SCANs in the hour, want at most %.1f", scans, maxRead)
+		}
+		if trusted && whole.Load() == 0 {
+			t.Error("no SCAN ended")
+		}
+		time.Sleep(20 * time.Minute) // and then the trouble is over
+		if keyspaceEngagement(rc.engaged.Load()) != keyspaceEnabled {
+			t.Error("not trusted 20 minutes after the last one")
+		}
+		close(rc.stopCh)
+		rc.background.Wait()
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 // ---- what a person looks at ----

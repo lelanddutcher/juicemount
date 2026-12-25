@@ -327,6 +327,7 @@ func TestHalfAServerRemovesNothing(t *testing.T) {
 		name  string
 		reply []interface{}
 		err   error
+		empty bool // the list of the folder has no name at all
 		goes  bool
 	}{
 		{name: "no data at all", reply: []interface{}{nil}},
@@ -338,27 +339,33 @@ func TestHalfAServerRemovesNothing(t *testing.T) {
 		{name: "too few answers", reply: nil},
 		{name: "in the trash", reply: record(file, trashFolder), goes: true},
 		{name: "moved to another folder", reply: record(file, 20), goes: true},
+		{name: "in the trash, and the list of the folder is empty", reply: record(file, trashFolder), empty: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			l := justBack(t)
+			l.tree.put(10, "other.mov", feedChild{inode: 77, size: 1})
 			l.rc.testReadAttrs = func(keys []string) ([]interface{}, error) {
 				if keys[0] != "i11" {
-					return make([]interface{}, len(keys)), nil
+					return l.tree.readAttrs(keys)
 				}
 				return c.reply, c.err
 			}
-			l.rc.testReadDirRaw = func(uint64) (map[string]string, error) { return map[string]string{}, nil }
+			l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) {
+				list, err := l.tree.readDir(d)
+				delete(list, "a.mov")
+				if c.empty {
+					clear(list)
+				}
+				return list, err
+			}
 			if err := l.rc.reconcileDir(10); err != nil {
 				t.Fatal(err)
 			}
 			if there := l.rc.store.LookupByPath("media/a.mov") != nil; there == c.goes {
 				t.Errorf("in the list: %v", there)
 			}
-			l.rc.lateFolders.mu.Lock()
-			waits := !l.rc.lateFolders.due[10].IsZero()
-			l.rc.lateFolders.mu.Unlock()
-			if waits == c.goes {
-				t.Errorf("read again: %v", waits)
+			if !waitsForLook(l.rc, 10) {
+				t.Error("the folder is not read again when the minute is over")
 			}
 			// The whole volume is missing, and a SCAN says so.
 			l.rc.testScanBatch = func(context.Context, string, string) ([]string, error) { return []string{"0"}, nil }
@@ -371,6 +378,135 @@ func TestHalfAServerRemovesNothing(t *testing.T) {
 			}
 		})
 	}
+}
+
+func waitsForLook(rc *RedisClient, inode uint64) bool {
+	rc.lateFolders.mu.Lock()
+	defer rc.lateFolders.mu.Unlock()
+	return !rc.lateFolders.due[inode].IsZero()
+}
+
+func mountSays(t *testing.T, l *feedLab, f func(string) (os.FileInfo, error)) {
+	t.Helper()
+	l.rc.SetPathConfig("/Volumes/x", t.TempDir())
+	prev := setLstatFn(f)
+	t.Cleanup(func() { setLstatFn(prev) })
+}
+
+func notThere(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+
+// During the cut a teammate saved a file again, as most programs do: a new file
+// under the old name, and the old one is in the trash. The server's record of
+// the old file is a proof about the file, not about the name. So when the
+// server then answers the list of the folder wrongly, an empty list takes
+// nothing away, and what a short one takes away is back after the minute.
+func TestFileSavedAgainStaysOnHalfAServer(t *testing.T) {
+	for _, short := range []bool{false, true} {
+		t.Run(fmt.Sprintf("short=%v", short), func(t *testing.T) {
+			l := justBack(t)
+			clock := newLateClock(l.rc)
+			mountSays(t, l, notThere)
+			l.tree.put(10, "b.mov", feedChild{inode: 13, size: 5})
+			l.tree.trash(10, "a.mov")
+			l.tree.put(10, "a.mov", feedChild{inode: 12, size: 200})
+			l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) {
+				list, err := l.tree.readDir(d)
+				delete(list, "a.mov")
+				if !short {
+					clear(list)
+				}
+				return list, err
+			}
+			if err := l.rc.reconcileDir(10); err != nil {
+				t.Fatal(err)
+			}
+			if there := l.rc.store.LookupByPath("media/a.mov") != nil; there == short {
+				t.Errorf("in the list: %v", there)
+			}
+			if !waitsForLook(l.rc, 10) {
+				t.Fatal("the folder is not read again when the minute is over")
+			}
+			l.rc.testReadDirRaw = l.tree.readDir // the server is whole again
+			outageIsOver(l.rc, outageRest)
+			clock.pass(outageRest + time.Second)
+			l.wait("the new file", func() bool {
+				e := l.rc.store.LookupByPath("media/a.mov")
+				return e != nil && e.Inode == 12
+			})
+		})
+	}
+}
+
+// An empty list counts in the minute only when the folder itself is gone.
+func TestEmptyListProvesNothingInTheMinute(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		dir  uint64
+		gone bool // the folder is in the trash too
+		goes bool
+	}{
+		{name: "the only file was deleted", dir: 10},
+		{name: "the folder was deleted with it", dir: 10, gone: true, goes: true},
+		{name: "the top folder", dir: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l := justBack(t)
+			mountSays(t, l, notThere)
+			l.tree.trash(10, "a.mov")
+			if c.gone || c.dir == 1 {
+				l.tree.trash(1, "media")
+			}
+			if err := l.rc.reconcileDir(c.dir); err != nil {
+				t.Fatal(err)
+			}
+			if gone := l.rc.store.LookupByPath("media/a.mov") == nil; gone != c.goes {
+				t.Errorf("gone %v", gone)
+			}
+			if !waitsForLook(l.rc, c.dir) {
+				t.Error("the folder is not read again when the minute is over")
+			}
+		})
+	}
+}
+
+// The proof of one name is not given to another: 600 names are missing, more
+// than one question to the server holds, and 100 of them are proven.
+func TestProofIsForItsOwnName(t *testing.T) {
+	const missing, proven = 600, 100
+	l := newFeedLab(t)
+	l.tree.put(10, "stays.mov", feedChild{inode: 900, size: 1})
+	name := func(i int) string { return fmt.Sprintf("f%03d.mov", i) }
+	for i := range missing {
+		l.tree.put(10, name(i), feedChild{inode: uint64(1000 + i), size: 1})
+	}
+	l.start()
+	l.wait("all files", func() bool { rows, _ := l.rc.store.ListChildren("media"); return len(rows) == missing+2 })
+	newLateClock(l.rc)
+	outageIsOver(l.rc, 0)
+	mountSays(t, l, notThere)
+	for i := range missing {
+		if i < missing-proven {
+			l.tree.del(10, name(i))
+		} else {
+			l.tree.trash(10, name(i))
+		}
+	}
+	if err := l.rc.reconcileDir(10); err != nil {
+		t.Fatal(err)
+	}
+	for i := range missing {
+		if there := l.rc.store.LookupByPath("media/"+name(i)) != nil; there != (i < missing-proven) {
+			t.Fatalf("%s in the list: %v", name(i), there)
+		}
+	}
+}
+
+// outageIsOver: the server came back this long ago.
+func outageIsOver(rc *RedisClient, ago time.Duration) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.lastReconnect = time.Now().Add(-ago)
+	rc.lastDisconnect = rc.lastReconnect.Add(-time.Second)
 }
 
 // While the server is away nothing is asked and nothing goes.
@@ -396,11 +532,13 @@ func TestNothingGoesWhileTheServerIsAway(t *testing.T) {
 
 // What this Mac holds stays, however well the server proves a deletion.
 func TestProvenDeletionPassesEveryGuard(t *testing.T) {
-	for _, by := range []string{"unsent save", "unsent save in the folder", "not published yet", "pinned", "the mount shows it"} {
+	for _, by := range []string{"unsent save", "unsent save in the folder", "not published yet", "not published yet, in the folder",
+		"pinned", "pinned, in the folder", "the mount shows it"} {
 		t.Run(by, func(t *testing.T) {
 			l := newFeedLab(t)
 			l.tree.put(1, "shots", feedChild{inode: 30, dir: true})
 			l.tree.put(30, "b.mov", feedChild{inode: 31, size: 3})
+			l.tree.put(30, "c.mov", feedChild{inode: 32, size: 3})
 			l.start()
 			l.sees("shots/b.mov", 3)
 			newLateClock(l.rc)
@@ -426,6 +564,16 @@ func TestProvenDeletionPassesEveryGuard(t *testing.T) {
 			case "unsent save in the folder":
 				kept = "shots/b.mov"
 				l.rc.SetSpoolGuard(func(p string) bool { return p == kept })
+			case "not published yet, in the folder":
+				kept = "shots/mine.mov"
+				e := MakeEntry(kept, false, 3, time.Unix(1700000000, 0), 9000001)
+				e.LocalOnly = true
+				if err := l.rc.store.Insert(e); err != nil {
+					t.Fatal(err)
+				}
+			case "pinned, in the folder":
+				kept = "shots/b.mov"
+				l.rc.store.SetPinChecker(&fakePinChecker{paths: map[string]struct{}{"/Volumes/x/shots/b.mov": {}}})
 			case "not published yet":
 				dir, name, kept = 30, "b.mov", "shots/b.mov"
 				e := MakeEntry(kept, false, 3, time.Unix(1700000000, 0), 31)
@@ -443,6 +591,9 @@ func TestProvenDeletionPassesEveryGuard(t *testing.T) {
 			}
 			if l.rc.store.LookupByPath(kept) == nil || l.rc.store.LookupByPath("shots") == nil {
 				t.Errorf("%s left the list", kept)
+			}
+			if gone := l.rc.store.LookupByPath("shots/c.mov") == nil; gone != (dir == 1 && by != "the mount shows it") {
+				t.Errorf("the other file of the folder is gone: %v", gone)
 			}
 		})
 	}
@@ -571,6 +722,142 @@ func TestManyFoldersWaitForTheEndOfTheMinute(t *testing.T) {
 	}
 }
 
+// Folders go to the feed in batches that leave room for a teammate's changes: a
+// batch over the feed's limit is dropped, and a SCAN takes its place.
+func TestFoldersGoToTheFeedInBatches(t *testing.T) {
+	if room := tuningForClass(classTunnel).burstCeiling - lateFoldersAtOnce; room < 50 {
+		t.Errorf("room for %d folders of a teammate", room)
+	}
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
+	clock := newLateClock(rc)
+	read := 0
+	look := requeueFunc(func(uint64) { read++ })
+	rc.keyspaceRequeue.Store(&look)
+	for i := range lateFolderMax {
+		rc.readFolderAfterOutage(uint64(100 + i))
+	}
+	clock.pass(0)
+	if read != lateFoldersAtOnce || rc.catchUp.wanted {
+		t.Errorf("%d folders at once, a SCAN wanted: %v", read, rc.catchUp.wanted)
+	}
+	clock.pass(lateFolderBatch)
+	if read != lateFolderMax || clock.waiting() != 0 {
+		t.Errorf("%d folders read, %d wait", read, clock.waiting())
+	}
+}
+
+// 200 folders with a deletion that nobody can prove, and a teammate who changes
+// other folders all the time: one cut gives one SCAN, not one after the other.
+func TestManyFoldersAndABusyTeammate(t *testing.T) {
+	settleNetprofileLAN(t)
+	synctest.Test(t, func(t *testing.T) {
+		l := newCutLab(t)
+		l.unlisted = true
+		defer setLstatFn(setLstatFn(l.lstat))
+		for i := range lateFolderMax {
+			d := uint64(1000 + i)
+			l.tree.put(1, fmt.Sprintf("d%03d", i), feedChild{inode: d, dir: true})
+			l.tree.put(d, "stays.mov", feedChild{inode: uint64(5000 + i), size: 1})
+			l.tree.put(d, "x.mov", feedChild{inode: uint64(6000 + i), size: 1})
+		}
+		for i := range 3 {
+			l.tree.put(1, fmt.Sprintf("busy%d", i), feedChild{inode: uint64(20 + i), dir: true})
+		}
+		l.up()
+		time.Sleep(time.Minute)
+		scans := func() int { l.mu.Lock(); defer l.mu.Unlock(); return l.scans }
+		before := scans()
+		l.down()
+		for i := range lateFolderMax {
+			l.tree.del(uint64(1000+i), "x.mov")
+		}
+		l.up()
+		for s := range 300 { // 90 s
+			for i := range 3 {
+				l.tree.put(uint64(20+i), "busy.mov", feedChild{inode: uint64(30 + i), size: int64(s + 1)})
+				l.co.add(uint64(20 + i))
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		if n := scans() - before; n != 1 {
+			t.Errorf("%d SCANs after one cut", n)
+		}
+		left := 0
+		for i := range lateFolderMax {
+			if l.shows(fmt.Sprintf("d%03d/x.mov", i)) {
+				left++
+			}
+		}
+		if left != 0 {
+			t.Errorf("%d deleted names are left after 90 s", left)
+		}
+		l.end()
+	})
+}
+
+// A mount that does not answer for two minutes costs no wait of eleven.
+func TestSilentMountIsAskedForMinutes(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
+	clock := newLateClock(rc)
+	look := requeueFunc(func(uint64) {})
+	rc.keyspaceRequeue.Store(&look)
+	start := clock.at
+	var waits []time.Duration
+	for {
+		rc.askMountAgain(10)
+		if clock.waiting() == 0 {
+			break
+		}
+		rc.lateFolders.mu.Lock()
+		wait := rc.lateFolders.due[10].Sub(clock.at)
+		rc.lateFolders.mu.Unlock()
+		waits = append(waits, wait)
+		clock.pass(wait)
+	}
+	want := []time.Duration{10, 20, 40, 80, 65, 65, 650}
+	for i := range want {
+		want[i] *= time.Second
+	}
+	if !slices.Equal(waits, want) {
+		t.Errorf("asked again after %v, in all %s", waits, clock.at.Sub(start))
+	}
+}
+
+// The signal that says whether the server can be reached is asked without rc.mu.
+func TestReachabilityIsAskedWithoutTheLock(t *testing.T) {
+	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{}), connected: true}
+	outageIsOver(rc, 0)
+	SetClassSignals(nil, func() bool {
+		if !rc.mu.TryLock() {
+			t.Error("asked under rc.mu")
+			return true
+		}
+		rc.mu.Unlock()
+		return true
+	})
+	defer SetClassSignals(nil, nil)
+	if left := rc.outageLeft(); left < outageRest-5*time.Second {
+		t.Errorf("%s left", left)
+	}
+}
+
+// The read of a folder asks for records in pieces of 1,000.
+func TestFolderReadAsksForManyRecordsAtOnce(t *testing.T) {
+	l := newFeedLab(t)
+	for i := range 1500 {
+		l.tree.put(10, fmt.Sprintf("f%04d.mov", i), feedChild{inode: uint64(1000 + i), size: 1})
+	}
+	l.start()
+	asked := 0
+	l.rc.testReadAttrs = func(keys []string) ([]interface{}, error) { asked++; return l.tree.readAttrs(keys) }
+	if err := l.rc.reconcileDir(10); err != nil {
+		t.Fatal(err)
+	}
+	if asked != 2 {
+		t.Errorf("1,501 records in %d questions", asked)
+	}
+}
+
 // A folder that is due while the server is away keeps its place: a read then
 // would fail, and nobody would ask again.
 func TestSecondLookWaitsWhileTheServerIsAway(t *testing.T) {
@@ -630,6 +917,8 @@ func TestSecondLookKeepsTheEarlierTime(t *testing.T) {
 // The pace follows what the read of the whole server takes, not the folder
 // reads after it, and a read that went on from an earlier one is no measure.
 func TestPaceIsMeasuredOnALargeRead(t *testing.T) {
+	settleNetprofileLAN(t)
+	t.Setenv("JM_WAN_MODE", "1")
 	rc := &RedisClient{store: openTestStore(t), stopCh: make(chan struct{})}
 	fail := true
 	rc.testScanBatch = func(_ context.Context, cursor, _ string) ([]string, error) {
@@ -655,6 +944,27 @@ func TestPaceIsMeasuredOnALargeRead(t *testing.T) {
 	}
 	if took := time.Duration(rc.scanReadTook.Load()); took < 40*time.Millisecond {
 		t.Errorf("a whole read took %s", took)
+	}
+	// At the office a SCAN is quick. That is no measure for the way home, also
+	// when the Mac leaves while it reads.
+	for _, leaves := range []bool{false, true} {
+		rc.scanReadTook.Store(0)
+		t.Setenv("JM_WAN_MODE", "0")
+		if near := !onFarLink(); !near {
+			t.Fatal("the link is not near")
+		}
+		rc.testScanBatch = func(context.Context, string, string) ([]string, error) {
+			if leaves {
+				t.Setenv("JM_WAN_MODE", "1")
+			}
+			return []string{"0"}, nil
+		}
+		if err := rc.SyncOnce(); err != nil {
+			t.Fatal(err)
+		}
+		if took := rc.scanReadTook.Load(); took != 0 {
+			t.Errorf("leaves %v: a read on a near link counts", leaves)
+		}
 	}
 }
 
@@ -835,7 +1145,127 @@ func TestMountThatIsLateIsAskedAgainSoon(t *testing.T) {
 	}
 }
 
+// A folder with many missing names is read again and again, and each read asks
+// the mount about namesPerRead of them. It ends by itself, also when the mount
+// goes on showing some.
+func TestFolderReadAsksTheMountAboutSomeNames(t *testing.T) {
+	for _, outage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in the minute=%v", outage), func(t *testing.T) {
+			const missing, shown = 3*namesPerRead + 50, namesPerRead + 20
+			l := newFeedLab(t)
+			name := func(i int) string { return fmt.Sprintf("f%04d.mov", i) }
+			for i := range missing {
+				l.tree.put(10, name(i), feedChild{inode: uint64(1000 + i), size: 1})
+			}
+			l.start()
+			rows := func() int { rows, _ := l.rc.store.ListChildren("media"); return len(rows) }
+			l.wait("all files", func() bool { return rows() == missing+1 })
+			newLateClock(l.rc)
+			if outage {
+				outageIsOver(l.rc, 0)
+			}
+			var asked, reads atomic.Int32
+			mountSays(t, l, func(p string) (os.FileInfo, error) {
+				asked.Add(1)
+				if path.Base(p) < name(shown) {
+					return anyFile{}, nil
+				}
+				return nil, os.ErrNotExist
+			})
+			l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) { reads.Add(1); return l.tree.readDir(d) }
+			for i := range missing {
+				l.tree.trash(10, name(i))
+			}
+			feed := l.rc.keyspaceRequeue.Load()
+			next := 0
+			look := requeueFunc(func(uint64) { next++ })
+			l.rc.keyspaceRequeue.Store(&look)
+			if err := l.rc.reconcileDir(10); err != nil {
+				t.Fatal(err)
+			}
+			if asked.Load() != namesPerRead || next != 1 {
+				t.Fatalf("the mount was asked about %d names, and %d reads follow", asked.Load(), next)
+			}
+			l.rc.keyspaceRequeue.Store(feed)
+			(*feed)(10)
+			l.wait("the names that the mount does not show are gone", func() bool { return rows() <= shown+1+5 })
+			l.wait("the reads end", func() bool {
+				before := reads.Load()
+				time.Sleep(700 * time.Millisecond)
+				return reads.Load() == before
+			})
+			if n := reads.Load(); n > 30 {
+				t.Errorf("%d reads", n)
+			}
+			if !waitsForLook(l.rc, 10) {
+				t.Error("nobody looks at the rest again")
+			}
+		})
+	}
+}
+
 // ---- a SCAN and macOS ----
+
+// A SCAN of a server on which nothing changes moves no folder's date.
+func TestScanOfAnUnchangedServerMovesNoDate(t *testing.T) {
+	two := func(l *feedLab) {
+		l.tree.put(1, "h1.mov", feedChild{inode: 50, size: 9})
+		l.tree.put(1, "h2.mov", feedChild{inode: 50, size: 9})
+		l.tree.put(10, "h3.mov", feedChild{inode: 50, size: 9})
+	}
+	for _, c := range []struct {
+		name string
+		add  func(l *feedLab)
+		late func(l *feedLab) // after the first SCAN
+	}{
+		{name: "a file with three names", add: two},
+		{name: "a file that is being streamed", add: func(l *feedLab) {
+			l.tree.put(1, streamPartialPrefix+"x.mov", feedChild{inode: 62, size: 9})
+		}},
+		{name: "a name that this Mac's own operation holds", add: func(l *feedLab) {
+			l.tree.put(1, "owned.mov", feedChild{inode: 82, size: 9})
+		}, late: func(l *feedLab) {
+			if err := l.rc.store.Delete("owned.mov"); err != nil {
+				l.t.Fatal(err)
+			}
+			l.rc.store.SetForegroundOwner(func(p string) bool { return p == "owned.mov" })
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l := newFeedLab(t)
+			c.add(l)
+			l.start()
+			if c.late != nil {
+				c.late(l)
+			}
+			// No folder reads here: they move the date in any case.
+			none := requeueFunc(func(uint64) {})
+			l.rc.keyspaceRequeue.Store(&none)
+			date := func(dir string) time.Time { return l.rc.store.DirectoryVisibilityMtime(dir, time.Time{}) }
+			top, media := date("."), date("media")
+			for range 3 {
+				time.Sleep(time.Millisecond)
+				if err := l.rc.SyncOnce(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if date(".") != top || date("media") != media {
+				t.Errorf("top moved %v, media %v", date(".") != top, date("media") != media)
+			}
+		})
+	}
+	// Another name for a file is a change.
+	l := newFeedLab(t)
+	l.start()
+	before := l.rc.store.DirectoryVisibilityMtime(".", time.Time{})
+	l.tree.put(1, "h1.mov", feedChild{inode: 11, size: 100})
+	if err := l.rc.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if !l.rc.store.DirectoryVisibilityMtime(".", time.Time{}).After(before) {
+		t.Error("a second name for a file did not move the date")
+	}
+}
 
 // macOS lists a folder again only when its date moves. A SCAN that writes or
 // removes names moves it, for the top folder too, and for no other folder.
@@ -963,7 +1393,7 @@ func TestFileRefreshWaitsForTheTurn(t *testing.T) {
 	q.mu.Lock()
 	q.races = map[uint64]int{10: 1}
 	q.mu.Unlock()
-	release := l.rc.takeTurn(10)
+	_, release := l.rc.takeTurn(10)
 	done := make(chan struct{})
 	generation, _, _ := l.rc.backendAdmission()
 	go func() { _, _ = l.rc.reconcileFileAttrs([]uint64{11}, generation); close(done) }()
@@ -974,6 +1404,54 @@ func TestFileRefreshWaitsForTheTurn(t *testing.T) {
 	}
 	release()
 	<-done
+}
+
+// It does not wait for a folder read that asks the mount, and that read stays
+// valid. When something else was published meanwhile, the read has lost.
+func TestFileRefreshDoesNotWaitForTheMount(t *testing.T) {
+	for _, other := range []bool{false, true} {
+		t.Run(fmt.Sprintf("something else published=%v", other), func(t *testing.T) {
+			l := newFeedLab(t)
+			l.tree.put(10, "b.mov", feedChild{inode: 12, size: 5})
+			l.start()
+			l.sees("media/b.mov", 5)
+			driveNetprofileHighLatency(t)
+			asked, answer := make(chan struct{}), make(chan struct{})
+			mountSays(t, l, func(string) (os.FileInfo, error) { close(asked); <-answer; return nil, os.ErrNotExist })
+			none := requeueFunc(func(uint64) {})
+			l.rc.keyspaceRequeue.Store(&none)
+			l.tree.del(10, "a.mov")
+			l.tree.put(10, "b.mov", feedChild{inode: 12, size: 5})
+			read := make(chan error, 1)
+			go func() { read <- l.rc.reconcileDir(10) }()
+			<-asked
+			l.tree.put(10, "b.mov", feedChild{inode: 12, size: 6, mtime: 1700000050})
+			generation, _, _ := l.rc.backendAdmission()
+			refreshed := make(chan struct{})
+			go func() { _, _ = l.rc.reconcileFileAttrs([]uint64{12}, generation); close(refreshed) }()
+			select {
+			case <-refreshed:
+			case <-time.After(2 * time.Second):
+				t.Error("the refresh waited for the mount")
+			}
+			if other {
+				token := l.rc.scanToken()
+				if err := l.rc.fencedScanMutation(&token, func() error { return nil }); err != nil {
+					t.Error(err)
+				}
+			}
+			close(answer)
+			if err := <-read; err != nil {
+				t.Error(err)
+			}
+			if e := l.rc.store.LookupByPath("media/b.mov"); e == nil || e.Size != 6 {
+				t.Errorf("the refreshed file: %v", e)
+			}
+			if gone := l.rc.store.LookupByPath("media/a.mov") == nil; gone == other {
+				t.Errorf("the deleted file is gone: %v", gone)
+			}
+		})
+	}
 }
 
 // A SCAN whose folder reads were overtaken did not fail: a failure would count

@@ -177,6 +177,7 @@ type RedisClient struct {
 	sessionGeneration     uint64
 	eventGeneration       uint64
 	publicationGeneration uint64
+	refreshPublications   uint64 // those of them that were refreshes of files
 	sessionActive         bool
 	sessionClean          bool
 	// G7 (task #80): truthful IsSyncing across failed/deferred syncs.
@@ -354,7 +355,7 @@ type RedisClient struct {
 	unsentRows     unsentRows  // files a list from the server left alone
 	settled        settledFolders
 	scansDone      atomic.Int64 // SCANs that made the feed trusted
-	scanReadTook   atomic.Int64 // ns that the last whole read of the server took; 0: used
+	scanReadTook   atomic.Int64 // ns that the last whole read of a far server took; 0: used
 	noAttrFeed     atomic.Bool  // a session is up that does not report file changes
 	// peerGate holds another client's later content changes of a file
 	// until its interval ends (finding R1, peer_refresh_gate.go).
@@ -1378,6 +1379,9 @@ func (rc *RedisClient) clearBaselineIncomplete() error {
 type scanBaselineToken struct {
 	debt, session, events, publication, backend uint64
 	store                                       StoreEpoch
+
+	alone   bool // the folder read has the turn alone (takeTurn)
+	refresh bool // of a refresh of files: it changes no folder's names
 }
 
 var errScanPublicationInvalidated = errors.New("SCAN invalidated by newer mirror publication")
@@ -1544,6 +1548,9 @@ func (rc *RedisClient) fencedScanMutation(token *scanBaselineToken, mutate func(
 	}
 	err := mutate()
 	rc.publicationGeneration++
+	if token.refresh {
+		rc.refreshPublications++
+	}
 	token.publication = rc.publicationGeneration
 	return err
 }
@@ -2916,7 +2923,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		}
 		token.store = storeEpoch
 	}
-	resumed, readFrom := cursor != "0", time.Now()
+	resumed, readFrom, far := cursor != "0", time.Now(), onFarLink()
 	for {
 		var res []string
 		var err error
@@ -2961,7 +2968,9 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 			break
 		}
 	}
-	if !resumed { // one that read on from another is no measure
+	// It paces the SCANs of a far link (farPace). One that read on from another
+	// is no measure, and one of the office says nothing about the way home.
+	if !resumed && far && onFarLink() {
 		rc.scanReadTook.Store(max(1, int64(time.Since(readFrom))))
 	}
 	overtaken := !rc.scanTokenValid(token)
@@ -3055,7 +3064,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 	newNames := make(map[string]struct{}) // the name is new, or another file's
 	for _, e := range redisEntries {
 		existing := rc.store.LookupByPath(e.Path)
-		if existing == nil || existing.Inode != e.Inode || existing.IsDir != e.IsDir {
+		if (existing == nil || existing.Inode != e.Inode || existing.IsDir != e.IsDir) && !rc.otherNameListed(e, redisPaths) {
 			newNames[e.Path] = struct{}{}
 		}
 		if existing == nil ||
@@ -3127,10 +3136,15 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 			}
 			// macOS lists a folder again only when the folder's date moved. A
 			// SCAN has to say so as the read of a folder does; the top folder
-			// has no other date at all (nfs rootFileInfo).
+			// has no other date at all (nfs rootFileInfo). Only a name that the
+			// list took counts: it leaves out what this Mac's own operation holds
+			// and a file that is still being streamed.
 			noteFoldersChanged(rc.store, chunk, func(e *Entry) (string, bool) {
-				_, isNew := newNames[e.Path]
-				return e.ParentPath, isNew
+				if _, isNew := newNames[e.Path]; !isNew {
+					return e.ParentPath, false
+				}
+				row := rc.store.LookupByPath(e.Path)
+				return e.ParentPath, row != nil && row.Inode == e.Inode && row.IsDir == e.IsDir
 			})
 			if rc.testAfterScanUpsertChunk != nil {
 				rc.testAfterScanUpsertChunk()
@@ -3504,6 +3518,25 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		"duration_ms", duration.Round(time.Millisecond).Milliseconds(),
 	)
 	return nil
+}
+
+// otherNameListed: e is one of several names of a file (hard links), and nothing
+// changed. The list in memory holds one name for each file number, so another
+// name of it is always missing there and every SCAN writes it again. The
+// database has a row for each name.
+func (rc *RedisClient) otherNameListed(e *Entry, inRedis map[string]struct{}) bool {
+	if e.IsDir {
+		return false
+	}
+	other := rc.store.LookupByInode(e.Inode)
+	if other == nil || other.Path == e.Path {
+		return false
+	}
+	if _, there := inRedis[other.Path]; !there {
+		return false // renamed
+	}
+	row := rc.store.lookupByPathSQLite(e.Path)
+	return row != nil && row.Inode == e.Inode
 }
 
 // noteFoldersChanged tells macOS once for each folder that its list changed.

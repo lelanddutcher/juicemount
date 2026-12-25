@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path"
 	"strconv"
@@ -1233,6 +1234,9 @@ func (rc *RedisClient) readAttrs(ctx context.Context, keys []string) ([]interfac
 	return rc.redisDB().MGet(ctx, keys...).Result()
 }
 
+// dirAttrChunk is how many records the read of a folder asks for at once.
+const dirAttrChunk = 1000
+
 // dirChild is one decoded, mirrorable child of a reconciling directory
 // (reconcileDir PASS 1 output).
 type dirChild struct {
@@ -1368,10 +1372,12 @@ func (rc *RedisClient) reconcileDir(dirInode uint64) error {
 }
 
 func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) error {
-	defer rc.takeTurn(dirInode)()
+	alone, release := rc.takeTurn(dirInode)
+	defer release()
 	// The parent lookup below is part of the Redis observation's authority: a
 	// SCAN that replaces that row must invalidate this whole reconcile too.
 	token := rc.scanToken()
+	token.alone = alone
 	if token.backend != generation || !rc.scanTokenValid(token) {
 		return ErrBackendUnqualified
 	}
@@ -1503,8 +1509,8 @@ func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) erro
 	// PASS 2: bulk attr fetch (mtime/size) via chunked MGET.
 	attrByInode := make(map[uint64][]byte, len(children))
 	attrFetchErr := false
-	for start := 0; start < len(children); start += attrMGetChunk {
-		end := start + attrMGetChunk
+	for start := 0; start < len(children); start += dirAttrChunk {
+		end := start + dirAttrChunk
 		if end > len(children) {
 			end = len(children)
 		}
@@ -1761,26 +1767,39 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		rc.folderDecided(rc.folderInode(parentPath))
 		return ownedSpared, nil
 	}
+	if len(candidates) > namesPerRead {
+		// Only some are dealt with in this read. Names that must stay do not
+		// keep the others from their turn.
+		rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
+	}
 	// === The minute after an outage (NFSv3 sprint slow-link false-flap, fix b.2,
 	// task #66; feed_gap.go outageRest) ===
 	// While the server is away or came back a moment ago, a name that is missing
 	// proves nothing: one such observation once removed real files in the middle
 	// of a copy. Such a name stays, and the folder is read again when the minute
 	// is over. Only what the server proves goes on (movedAway), and it still
-	// passes every guard below. A folder with no missing name is not put off.
+	// passes every guard below. The proof is about the file and not about the
+	// name: a teammate may have saved a new file under it. So the folder is read
+	// again in any case. A folder with no missing name is not put off.
 	// This holds no rc.mu, so RecentlyDegraded's RLock cannot deadlock here.
 	outage := rc.RecentlyDegraded(outageRest)
 	if left := rc.newsFirst(); outage && left > 0 {
 		rc.readFolderAfterNews(rc.folderInode(parentPath), left)
 		return ownedSpared, nil
 	}
+	more := false // names are left for the next read
 	if outage {
-		proven := rc.provenGone(rc.folderInode(parentPath), candidates, candidateEntries)
+		var proven []string
+		// A list without a single name is what a half server gives. It counts
+		// only when the folder itself is gone.
+		if len(freshNames) > 0 || rc.folderProvenGone(parentPath) {
+			proven, more = rc.provenGone(rc.folderInode(parentPath), candidates, candidateEntries)
+		}
 		if n := len(candidates) - len(proven); n > 0 {
 			jmlog.Info("metadata keyspace push: scoped prune deferred (backend degraded)",
 				"parent", parentPath, "candidates", n, "proven", len(proven))
-			rc.readFolderAfterOutage(rc.folderInode(parentPath))
 		}
+		rc.readFolderAfterOutage(rc.folderInode(parentPath))
 		if candidates = proven; len(candidates) == 0 {
 			return ownedSpared, nil
 		}
@@ -1864,33 +1883,38 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	// A FUSE-present-but-Redis-absent child means JuiceFS still has it; keep
 	// it. A timed-out Lstat means FUSE is degraded; don't prune (retry later).
 	if rc.fuseRoot != "" {
+		if len(candidates) > namesPerRead {
+			candidates, more = candidates[:namesPerRead], true
+		}
 		verified := candidates[:0]
 		lstatTimeouts := 0
 		// A few at once: on a far link each question is a round trip. When the
 		// mount does not answer, not every name is asked.
 		degraded := func() bool { return lstatTimeouts >= 4 && lstatTimeouts*4 > len(candidates) }
-		for start := 0; start < len(candidates) && !degraded(); start += lstatsAtOnce {
-			names := candidates[start:min(start+lstatsAtOnce, len(candidates))]
-			var absent, answered [lstatsAtOnce]bool
-			var asked sync.WaitGroup
-			for i, p := range names {
-				asked.Add(1)
-				go func() {
-					defer asked.Done()
-					absent[i], answered[i] = lstatNotExistWithTimeout(rc.fusePathFor(p), lstatLimit())
-				}()
+		rc.refreshesPass(token, func() {
+			for start := 0; start < len(candidates) && !degraded(); start += lstatsAtOnce {
+				names := candidates[start:min(start+lstatsAtOnce, len(candidates))]
+				var absent, answered [lstatsAtOnce]bool
+				var asked sync.WaitGroup
+				for i, p := range names {
+					asked.Add(1)
+					go func() {
+						defer asked.Done()
+						absent[i], answered[i] = lstatNotExistWithTimeout(rc.fusePathFor(p), lstatLimit())
+					}()
+				}
+				asked.Wait()
+				for i, p := range names {
+					switch {
+					case !answered[i]:
+						lstatTimeouts++
+					case absent[i]:
+						verified = append(verified, p)
+					} // else: FUSE says present — keep it (drop from candidates)
+				}
 			}
-			asked.Wait()
-			for i, p := range names {
-				switch {
-				case !answered[i]:
-					lstatTimeouts++
-				case absent[i]:
-					verified = append(verified, p)
-				} // else: FUSE says present — keep it (drop from candidates)
-			}
-		}
-		if len(verified) < len(candidates) {
+		})
+		if len(verified) < len(candidates) || more {
 			// The local mount may only remember the name. Ask once more. What
 			// went while the server was away is forgotten when the minute after
 			// the outage is over.
@@ -1898,7 +1922,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 			case outage:
 				rc.readFolderAfterOutage(rc.folderInode(parentPath))
 			case lstatTimeouts > 0:
-				rc.tryFolderAgain(rc.folderInode(parentPath), lateFolderNoAnswer)
+				rc.askMountAgain(rc.folderInode(parentPath))
 			default:
 				rc.readFolderLater(rc.folderInode(parentPath))
 			}
@@ -1998,8 +2022,18 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	}
 	jmlog.Info("metadata keyspace push: scoped prune",
 		"parent", parentPath, "removed_roots", len(candidates), "removed_total", len(toDelete))
+	// Only after a read that removed something: names that all have to stay would
+	// have the folder read without end.
+	if read := rc.keyspaceRequeue.Load(); more && read != nil {
+		(*read)(rc.folderInode(parentPath))
+	}
 	return ownedSpared, nil
 }
+
+// namesPerRead is how many missing names one read of a folder deals with. The
+// next read follows by itself. On a far link a read has the turn alone, and
+// 1,000 questions to the mount take minutes.
+const namesPerRead = 200
 
 // lstatsAtOnce is how many names scopedPrune asks the local mount about at the
 // same time: half of what lstatGate lets through.
@@ -2014,11 +2048,23 @@ func lstatLimit() time.Duration {
 	return time.Second
 }
 
+// folderProvenGone reports that the server proves that a folder of the list is
+// not where the list has it. The top folder is never gone.
+func (rc *RedisClient) folderProvenGone(dir string) bool {
+	row := rc.store.LookupByPath(dir)
+	if row == nil || !row.IsDir {
+		return false
+	}
+	gone, _ := rc.provenGone(rc.folderInode(parentKeyOf(dir)), []string{dir}, map[string]*Entry{dir: row})
+	return len(gone) == 1
+}
+
 // provenGone keeps the candidates whose deletion or move the server proves. No
-// answer proves nothing.
-func (rc *RedisClient) provenGone(dirInode uint64, candidates []string, rows map[string]*Entry) []string {
+// answer proves nothing. More than one read deals with are not looked for; then
+// more is true.
+func (rc *RedisClient) provenGone(dirInode uint64, candidates []string, rows map[string]*Entry) (kept []string, more bool) {
 	if dirInode == 0 || !rc.Connected() || !reachableNow() {
-		return nil
+		return nil, false
 	}
 	entries := make([]*Entry, len(candidates))
 	for i, p := range candidates {
@@ -2026,18 +2072,17 @@ func (rc *RedisClient) provenGone(dirInode uint64, candidates []string, rows map
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	proven, err := rc.movedAway(ctx, dirInode, entries)
+	proven, more, err := rc.movedAway(ctx, dirInode, entries)
 	if err != nil {
 		jmlog.Info("metadata keyspace push: scoped prune: no answer about missing names", "error", err.Error())
-		return nil
+		return nil, false
 	}
-	var kept []string
 	for _, p := range candidates {
 		if proven[p] {
 			kept = append(kept, p)
 		}
 	}
-	return kept
+	return kept, more
 }
 
 // filterSpoolPending applies QA-30 Layer D to a prune candidate set: it removes
