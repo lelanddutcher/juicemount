@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -102,10 +103,16 @@ func caseWriteAfterCut(l *lab, r *result) {
 			lost++
 			say("the program was told that its write is done, and the server does not have it")
 		}
+		// A write is many WRITEs, and the kernel reports the errors of the last ones at the
+		// next fsync, also when nothing was written since. They are of the write during the cut.
+		if err != nil {
+			refused := writeErrors()
+			say("an fsync with nothing written: %s, %d WRITEs refused", errText(fd.Sync()), writeErrors()-refused)
+		}
 		try := func(what string, count *int, write func(body []byte) error) {
-			t := time.Now()
+			t, refused := time.Now(), writeErrors()
 			err := within(3*time.Minute, what, func() error { return write(bodies[what]) })
-			say("the next write, with %s: %s after %.1f s", what, errText(err), time.Since(t).Seconds())
+			say("the next write, with %s: %s after %.1f s, %d WRITEs refused", what, errText(err), time.Since(t).Seconds(), writeErrors()-refused)
 			if err != nil {
 				*count++
 			} else if !bytes.Equal(server(), bodies[what]) {
@@ -132,6 +139,17 @@ func caseWriteAfterCut(l *lab, r *result) {
 	r.check("the same open file can be written at once when the app is online", sameFile == 0, "%d of %d", sameFile, len(files))
 	r.check("a new open of the file can be written", newFile == 0, "%d of %d", newFile, len(files))
 	r.check("nobody reads bytes that were never written", shown == 0, "%d of %d reads", shown, reads)
+}
+
+// writeErrors is how many WRITEs the kernel's client got an error for, "try later" too.
+func writeErrors() (n int) {
+	b, _ := os.ReadFile("/proc/self/mountstats")
+	for line := range strings.Lines(string(b)) {
+		if f := strings.Fields(line); len(f) == 10 && f[0] == "WRITE:" {
+			n, _ = strconv.Atoi(f[9])
+		}
+	}
+	return n
 }
 
 func writeInside(f *os.File, body []byte) error {

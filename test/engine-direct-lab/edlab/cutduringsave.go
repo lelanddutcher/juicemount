@@ -275,7 +275,8 @@ func caseCutDuringSave(l *lab, r *result) {
 		l.cut = true
 		l.link(true)
 		back := time.Now()
-		for time.Since(back) < 30*time.Second && !unreachable().IsZero() {
+		// The log says it first; the app is offline until it has looked at its cache.
+		for time.Since(back) < 30*time.Second && (!unreachable().IsZero() || l.offline()) {
 			time.Sleep(50 * time.Millisecond) // they save while the link comes back
 		}
 		for _, run := range runs {
