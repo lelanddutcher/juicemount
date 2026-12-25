@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -87,6 +88,7 @@ type completedMutationKey struct {
 type completedMutations struct {
 	mu      sync.Mutex
 	entries map[completedMutationKey]time.Time // completion time
+	making  map[completedMutationKey]int       // folders and links that are made now
 	now     func() time.Time                   // tests only
 }
 
@@ -100,6 +102,10 @@ func (c *completedMutations) clock() time.Time {
 func (c *completedMutations) record(key completedMutationKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.recordLocked(key)
+}
+
+func (c *completedMutations) recordLocked(key completedMutationKey) {
 	now := c.clock()
 	if c.entries == nil {
 		c.entries = make(map[completedMutationKey]time.Time)
@@ -174,6 +180,73 @@ func (jfs *juiceFS) replayOrRun(op *namespaceOperation, key completedMutationKey
 	}
 	op.completed = remember
 	return nil
+}
+
+// makes runs work, which makes a folder, or a link to target. A client that was told to
+// try later finds it at its next try, and must not hear "file exists" about its own folder
+// (MadeBefore). A try that ended without an answer can have made it too.
+func (jfs *juiceFS) makes(name, target string, work func(*namespaceOperation) error) error {
+	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", name, target)
+	err := jfs.namespaceMutation([]string{name}, func(op *namespaceOperation) error {
+		c.mu.Lock()
+		if c.making == nil {
+			c.making = make(map[completedMutationKey]int)
+		}
+		c.making[key]++
+		c.mu.Unlock()
+		err := work(op)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.making[key]--; c.making[key] == 0 {
+			delete(c.making, key)
+		}
+		if err == nil || noAnswer(err) || errors.Is(err, errFUSETimeout) {
+			c.recordLocked(key)
+		}
+		return err
+	})
+	if err == nil {
+		c.take(key) // the client hears of it now
+	}
+	return err
+}
+
+// MadeBefore implements internal/nfs.EarlierTry: what is at name was made by an earlier
+// try of this request. An error: that try is not over, or the server does not answer.
+func (jfs *juiceFS) MadeBefore(name, target string) (bool, error) {
+	name = strings.TrimPrefix(name, "/")
+	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", name, target)
+	c.mu.Lock()
+	running := c.making[key] > 0
+	c.mu.Unlock()
+	if running {
+		return false, errFUSETimeout
+	}
+	return jfs.madeByATry(name, target)
+}
+
+// madeByATry is MadeBefore when no try runs, or for the try that runs. A folder that a
+// teammate made meanwhile counts as well, and so does a link to target.
+func (jfs *juiceFS) madeByATry(name, target string) (bool, error) {
+	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", name, target)
+	c.mu.Lock()
+	at, tried := c.entries[key]
+	c.mu.Unlock()
+	if !tried || c.clock().Sub(at) >= completedMutationTTL {
+		return false, nil
+	}
+	if target != "" {
+		there, err := jfs.Readlink(name)
+		switch {
+		case err == nil && there == target:
+		case err == nil, os.IsNotExist(err), errors.Is(err, syscall.EINVAL): // no link
+			c.take(key)
+			return false, nil
+		default:
+			return false, errFUSETimeout // no answer; the memory of that try ends this
+		}
+	}
+	return c.take(key), nil
 }
 
 // renameOnce is rename with replay of a late success.

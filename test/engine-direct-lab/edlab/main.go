@@ -117,6 +117,9 @@ var cases = map[string]caseFunc{
 	"insidekill":  caseInsideKill,
 
 	"cutduringsave": caseCutDuringSave,
+	"writeaftercut": caseWriteAfterCut,
+
+	"cutduringchanges": caseCutDuringChanges,
 }
 
 func main() {

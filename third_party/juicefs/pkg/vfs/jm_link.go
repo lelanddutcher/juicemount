@@ -5,6 +5,8 @@
 package vfs
 
 import (
+	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmlink"
@@ -18,9 +20,6 @@ import (
 const (
 	// jmLinkLook is how often a waiting call looks.
 	jmLinkLook = 250 * time.Millisecond
-	// jmReadLocal: a block of the local cache needs no server, and a busy disk gets
-	// this long for it.
-	jmReadLocal = time.Second
 	// jmWorthKeeping: a file that has sent this much waits for the link, as before.
 	// JuiceFS keeps the first error of an open file, so to end it means to send the
 	// file again, and nobody but the app's uploader writes this much. A program that
@@ -28,8 +27,40 @@ const (
 	jmWorthKeeping = 64 << 20
 )
 
-func jmLinkDown(start time.Time) bool {
-	return time.Since(start) >= jmReadLocal && jmlink.Down()
+// jmReadEnds reports that the read of s ends now. While the cache of this Mac gives the
+// block it does not, however slow the disk is: how long a program waits for that is for
+// the app to say.
+func (s *sliceReader) jmReadEnds() bool { return !s.jmDisk.Load() && jmlink.Down() }
+
+// jmFromDisk is ctx for a read of blocks. disk is true until one is not in the cache.
+func jmFromDisk(ctx context.Context, disk *atomic.Bool) context.Context {
+	disk.Store(true)
+	return jmlink.WithNotHere(ctx, func() { disk.Store(false) })
+}
+
+// THE WRITER AFTERWARDS. JuiceFS has one writer for each open file, however many
+// descriptors have it open, and it keeps its first error until the last of them is closed.
+// That is right for a descriptor whose bytes are lost: each fsync has to say so. But a
+// descriptor that is opened later has lost nothing. So it gets a new writer (jmReplaced), as
+// soon as nothing of the old one can reach the server any more. The old one goes on giving
+// its error to those that had the file open before.
+// Its length counts bytes that never came, so nobody is told it (jmLength).
+
+// jmEnd is the end of f: nothing is committed after it. Locked by f.
+func (f *fileWriter) jmEnd() {
+	f.jmGaveUp.Store(true)
+	if len(f.chunks) == 0 {
+		f.jmDone.Store(true)
+	}
+}
+
+func (f *fileWriter) jmReplaced() bool { return f.jmDone.Load() }
+
+func (f *fileWriter) jmLength() uint64 {
+	if f.jmGaveUp.Load() {
+		return 0
+	}
+	return f.GetLength()
 }
 
 func (f *fileWriter) jmGiveUp() bool {
@@ -42,10 +73,10 @@ func (f *fileWriter) jmGiveUp() bool {
 // yet never will be: the caller gets an error and the app looks at the server when the
 // link is back, so nothing may come after that.
 func (f *fileWriter) jmGiveUpLocked() bool {
-	if !f.jmGaveUp && f.jmCommitted < jmWorthKeeping && jmlink.Down() {
-		f.jmGaveUp = true
+	if !f.jmGaveUp.Load() && f.jmCommitted < jmWorthKeeping && jmlink.Down() {
+		f.jmEnd()
 	}
-	return f.jmGaveUp
+	return f.jmGaveUp.Load()
 }
 
 // jmCommitContext is the context of a commit of f.

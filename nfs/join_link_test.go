@@ -631,3 +631,158 @@ func TestALineBelowAFolderWaitsForTheHelper(t *testing.T) {
 		})
 	}
 }
+
+// slowFlap is flap (hold_answer_test.go) with the times of a real link, for a call that
+// asks the server first: the question is answered, and then nothing for longer than a
+// second. A call does not end sooner. did: the server has done it.
+func (a *offlineApp) slowFlap(did, looks bool, meanwhile func()) (known chan struct{}) {
+	a.t.Cleanup(liveness.NoDoubt)
+	a.didIt.Store(did)
+	a.looksWork.Store(true)
+	a.hang = 1300 * time.Millisecond
+	a.link(false)
+	known = make(chan struct{})
+	go func() {
+		defer close(known)
+		for end := time.Now().Add(1700 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			liveness.Unanswered(liveness.Now())
+		}
+		a.behindTheLink(func() error { meanwhile(); return nil })
+		a.looksWork.Store(looks)
+		a.link(looks)
+		liveness.NoDoubt()
+		time.Sleep(time.Second)
+		a.link(true)
+	}()
+	return known
+}
+
+// A program moves the old version away, and a teammate had written into that file. Then
+// the program deletes it, and the answer gets lost. Nobody here has seen the teammate's
+// version, so it stays on the server, whether the server did the call or not.
+func TestLinkDiesDuringTheDeleteOfAnUnreadVersion(t *testing.T) {
+	const away = "x.sb-1a2b"
+	for _, did := range []bool{false, true} {
+		for _, looks := range []bool{false, true} {
+			t.Run(fmt.Sprintf("the server did it %v, and says so %v", did, looks), func(t *testing.T) {
+				askingApps(t, func(t *testing.T, a *offlineApp) {
+					a.onServer("/x", teamOld)
+					a.known("x")
+					a.writesInto("x", teamTheirs)
+					a.steps(stepSave("x.tmp", teamMine), stepMove("x", away), stepMove("x.tmp", "x"))
+					known := a.slowFlap(did, looks, func() {})
+					if st := a.c.remove("/" + away); st != stOK {
+						t.Errorf("the delete: %d\n%s", st, strings.Join(a.c.log, "\n"))
+					}
+					<-known
+					untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+					names, read := a.server()
+					for _, body := range [][]byte{teamMine, teamTheirs} {
+						if !slices.ContainsFunc(names, func(n string) bool { return bytes.Equal(read(n), body) }) {
+							t.Errorf("the version of %d bytes is gone: %q", len(body), names)
+						}
+					}
+					t.Logf("the server has %q", names)
+				})
+			})
+		}
+	}
+}
+
+// The grace for a name in doubt counts from the last of three moments: the failure, the
+// return of the link, the return of the helper. The limit for a caller without a helper
+// does not count an outage: nobody waits then, each call is refused at once.
+func TestGraceAfterAnOutageAndWithoutAHelper(t *testing.T) {
+	const never = -1
+	for _, tc := range []struct {
+		failed, link, helper time.Duration // ago; helper 0: it is away now
+		want                 time.Duration
+	}{
+		{5 * time.Second, never, never, settleGrace - 5*time.Second},
+		{time.Hour, never, never, 0},
+		{time.Hour, 5 * time.Second, never, settleGrace - 5*time.Second},
+		{time.Hour, 5 * time.Second, 0, settleGrace},
+		{time.Hour, 15 * time.Second, 3 * time.Second, settleGrace - 3*time.Second},
+		{time.Hour, 3 * time.Second, 15 * time.Second, settleGrace - 3*time.Second},
+		{time.Hour, refusedRunLimit, 0, 0},
+		{refusedRunLimit, never, 0, 0},
+		{refusedRunLimit / 2, never, 0, settleGrace},
+	} {
+		now := time.Now()
+		c := &namespaceCoordinator{away: func() bool { return tc.helper == 0 }, linkBack: func() (at time.Time) {
+			if tc.link != never {
+				at = now.Add(-tc.link)
+			}
+			return at
+		}}
+		op := &namespaceOperation{owner: c, failedAt: now.Add(-tc.failed)}
+		if tc.helper > 0 {
+			op.noHelper, op.backAt = true, now.Add(-tc.helper)
+		}
+		if got := max(0, op.graceLeftLocked()); (got - tc.want).Abs() > time.Second {
+			t.Errorf("failed %v ago, link back %v, helper back %v: %v left, want %v", tc.failed, tc.link, tc.helper, got, tc.want)
+		}
+	}
+}
+
+// TextEdit moves the old version away, and the answer gets lost. A teammate saves at the
+// free name. The program goes on and gives its new version that name: the teammate's
+// stays, and the save is beside it.
+func TestTheSecondHalfOfASaveAfterALostAnswer(t *testing.T) {
+	for _, looks := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the server answers the look %v", looks), func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				if !a.c.save("/x.tmp", teamMine) {
+					t.Fatal(a.c.log)
+				}
+				known := a.slowFlap(true, looks, func() { a.teammate("x", teamTheirs) })
+				if !a.c.rename("/x", "/x.sb-1a2b") {
+					t.Fatal("the first rename of the save\n" + strings.Join(a.c.log, "\n")) // the program ends here
+				}
+				<-known
+				if !a.c.rename("/x.tmp", "/x") {
+					t.Error("the second rename of the save")
+				}
+				untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				if !bytes.Equal(read("x"), teamTheirs) || !bytes.Equal(read("x.sb-1a2b"), teamOld) {
+					t.Errorf("a version is gone: %q", names)
+				}
+				if len(names) != 3 || !slices.ContainsFunc(names, func(n string) bool { return strings.Contains(n, "(conflict ") && bytes.Equal(read(n), teamMine) }) {
+					t.Errorf("the save is not beside the teammate's: %q", names)
+				}
+			})
+		})
+	}
+}
+
+// The second try of a rename finds another file at the old name than the first one did.
+func TestASecondTryRenamesOnlyTheSameFile(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		h := a.srv.Handler()
+		a.onServer("/x", teamOld)
+		a.onServer("/y", teamMine)
+		a.known("x")
+		a.known("y")
+		ours, err := h.numberAt("x")
+		if err != nil || ours == 0 {
+			t.Fatal(ours, err)
+		}
+		a.teammate("x", teamTheirs)
+		dest := shownFile{entry: h.store.LookupByPath("y")}
+		if err := h.renameKnown("x", "y", dest, renameGuess{only: ours}); !os.IsNotExist(err) {
+			t.Errorf("the rename: %v, want no such file", err)
+		}
+		if _, read := a.server(); !bytes.Equal(read("x"), teamTheirs) || !bytes.Equal(read("y"), teamMine) {
+			t.Error("the teammate's file was renamed")
+		}
+		if ours, err = h.numberAt("x"); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.renameKnown("x", "y", dest, renameGuess{only: ours}); err != nil {
+			t.Errorf("the rename of the same file: %v", err)
+		}
+	})
+}

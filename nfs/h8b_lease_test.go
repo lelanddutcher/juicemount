@@ -198,10 +198,11 @@ func TestH8BDrainRefusalHoldsRowNotifies(t *testing.T) {
 		const name = proj + "/new.mov"
 		e := writeSpoolEntry(t, spool, name, []byte("refused at install"))
 		// The proxy refused the commit (JMDENY -> EROFS from bundled juicefs).
+		was := drainRenameNoReplace
 		drainRenameNoReplace = func(string, string) error {
 			return &os.LinkError{Op: "rename", Err: syscall.EROFS}
 		}
-		t.Cleanup(func() { drainRenameNoReplace = renameStreamNoReplace })
+		t.Cleanup(func() { drainRenameNoReplace = was })
 
 		drainOnce(t, d)
 

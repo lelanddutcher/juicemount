@@ -56,9 +56,17 @@ type offlineApp struct {
 	onBytes atomic.Pointer[func(op string)]
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
+	// onRemove, when set, runs before each delete that reaches the server.
+	onRemove atomic.Pointer[func(name string)]
 	cfg      Config // of the next start
 	forced   bool   // a restart ejects the volume by force
 	untold   bool   // a restart does not say how the volume went away
+}
+
+func (a *offlineApp) removes(name string) {
+	if f := a.onRemove.Load(); f != nil && !a.cut.Load() {
+		(*f)(name)
+	}
 }
 
 // cutClient is the helper of the engine without a mount, behind the same link.
@@ -163,6 +171,7 @@ func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) erro
 	if c.dead(true) {
 		return syscall.EIO
 	}
+	c.a.removes(name)
 	return c.pubDoorClient.Unlink(ctx, parent, name)
 }
 
@@ -249,12 +258,48 @@ func init() {
 		}
 		return ren(from, to)
 	}
+	mkd, sym := mountMkdirAll, mountSymlink
+	made := func(change func() error) error { // a folder or a link
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(change)
+		}
+		if hangs(true) {
+			return syscall.EIO
+		}
+		return change()
+	}
+	mountMkdirAll = func(name string, perm os.FileMode) error {
+		return made(func() error { return mkd(name, perm) })
+	}
+	mountSymlink = func(target, name string) error {
+		return made(func() error { return sym(target, name) })
+	}
+	// The two renames of the uploader, and of a rename to a free name.
+	dead := func(rename func(from, to string) error) func(from, to string) error {
+		return func(from, to string) error {
+			a := offlineAppNow.Load()
+			if a == nil || !a.cut.Load() || a.cl != nil {
+				return rename(from, to)
+			}
+			if a.didIt.Load() {
+				a.behindTheLink(func() error { return rename(from, to) })
+			}
+			if hangs(true) {
+				return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
+			}
+			return rename(from, to)
+		}
+	}
+	drainRenameNoReplace, drainRenameReplace = dead(drainRenameNoReplace), dead(drainRenameReplace)
 	mountRemove = func(name string) error {
 		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
 			a.behindTheLink(func() error { return rem(name) })
 		}
 		if hangs(true) {
 			return &os.PathError{Op: "remove", Path: name, Err: syscall.EIO}
+		}
+		if a := offlineAppNow.Load(); a != nil {
+			a.removes(filepath.Base(name))
 		}
 		return rem(name)
 	}

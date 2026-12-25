@@ -490,6 +490,9 @@ func (d *Drainer) settleOnlineWrites(rt drainRoute) (left bool) {
 			left = true // a write is in progress; the row may be its own
 			continue
 		}
+		if d.ns != nil {
+			d.ns.invalidateWriteFDs(name, false) // it can have the error of that write
+		}
 		fi, err := d.nsStat(rt, filepath.Join(d.fuseRoot, name), true)
 		settled := false
 		if err == nil || errors.Is(err, os.ErrNotExist) {

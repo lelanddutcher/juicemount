@@ -88,3 +88,20 @@ func whenKnown(ctx context.Context, r *request, run, again func() error) error {
 	}
 	return err
 }
+
+// EarlierTry is a filesystem that knows what an earlier try of a MKDIR or SYMLINK made
+// after its client was told to try later.
+type EarlierTry interface {
+	// MadeBefore gives ErrFUSETimeout while that try still runs.
+	MadeBefore(name, target string) (bool, error)
+}
+
+// madeBefore is for a name that exists. nil: an earlier try of this request made it.
+func madeBefore(fs any, name, target string) error {
+	if e, ok := fs.(EarlierTry); ok {
+		if made, err := e.MadeBefore(name, target); made || err != nil {
+			return err
+		}
+	}
+	return &NFSStatusError{NFSStatusExist, nil}
+}

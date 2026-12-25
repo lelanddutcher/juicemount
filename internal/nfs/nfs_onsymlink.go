@@ -40,13 +40,16 @@ func onSymlink(ctx context.Context, w *response, userHandle Handler) error {
 	}
 
 	newFilePath := fs.Join(append(path, string(obj.Filename))...)
-	made := false // the same request made the link before the crash
+	made := false // the same request made the link: before the crash, or in an earlier try
 	if w.resent {
 		at, err := fs.Readlink(newFilePath)
 		made = err == nil && at == string(target)
 	}
 	if _, err := fs.Stat(newFilePath); err == nil && !made {
-		return &NFSStatusError{NFSStatusExist, os.ErrExist}
+		if err := madeBefore(fs, newFilePath, string(target)); err != nil {
+			return err
+		}
+		made = true
 	}
 	if s, err := fs.Stat(fs.Join(path...)); err != nil {
 		return writeRefusalStatus(err, NFSStatusAccess)
@@ -79,7 +82,11 @@ func onSymlink(ctx context.Context, w *response, userHandle Handler) error {
 	fp := userHandle.ToHandle(fs, append(path, string(obj.Filename)))
 	changer := userHandle.Change(fs)
 	if changer != nil {
-		if err := attrs.Apply(changer, fs, newFilePath); err != nil {
+		// The link is there. "Try later" now would make the client's next try hear that
+		// it exists, and nobody asks for the mode of a link.
+		if err := attrs.Apply(changer, fs, newFilePath); tryLater(err) {
+			Log.Warnf("onSymlink: %s is made, but its attributes could not be set in time: %v", newFilePath, err)
+		} else if err != nil {
 			return writeRefusalStatus(err, NFSStatusIO)
 		}
 	}

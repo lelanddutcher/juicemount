@@ -32,7 +32,46 @@ import (
 // settleGrace is how long a caller that needs such a name is told to try
 // later. After it the answer is an I/O error, so no call waits without end;
 // the loop goes on and the name comes back when the volume answers.
+//
+// Without a link nobody can settle a name. When the link is back the grace begins again:
+// a write that came during a long outage must not hear of an I/O error in the seconds
+// that the look needs.
+//
+// A time without the engine helper does not count either: nobody can settle a name then,
+// and an error would make macOS throw away the bytes of a WRITE that the next helper
+// takes. The limit of refusedRunLimit holds all the same, so no program hangs for ever.
 const settleGrace = 20 * time.Second
+
+// graceLeftLocked is how much of settleGrace is left.
+func (op *namespaceOperation) graceLeftLocked() time.Duration {
+	from := op.failedAt
+	if back := op.owner.linkBackLocked(); back.After(from) {
+		from = back
+	}
+	if time.Since(from) >= refusedRunLimit {
+		return 0
+	}
+	if away := op.owner.away; away != nil && away() {
+		op.noHelper, op.backAt = true, time.Time{}
+		return settleGrace
+	}
+	if op.noHelper {
+		if op.backAt.IsZero() {
+			op.backAt = time.Now()
+		}
+		if op.backAt.After(from) {
+			from = op.backAt
+		}
+	}
+	return settleGrace - time.Since(from)
+}
+
+func (c *namespaceCoordinator) linkBackLocked() time.Time {
+	if c.linkBack != nil {
+		return c.linkBack()
+	}
+	return pin.OfflineEnded()
+}
 
 const (
 	// settleFirstWait is how long the failed operation itself waits for the
@@ -48,31 +87,11 @@ const (
 var errHeldByJournal = errors.New("an unfinished change is recorded for this name")
 
 // tryLaterLocked reports whether a caller of a failed operation's name should
-// come back: the names are being settled, and not for too long yet.
+// come back: the names are being settled, and not for too long yet. The settle loop does
+// it, or the drainer (settles) as soon as the link is back.
 func (op *namespaceOperation) tryLaterLocked() bool {
-	return (op.settling || op.settles && op.noHelper) && op.graceLeftLocked() > 0
-}
-
-// graceLeftLocked is how much of settleGrace is left. A time without the engine helper
-// does not count: nobody can settle a name then, and an error would make macOS throw
-// away the bytes of a WRITE that the next helper takes. The limit of refusedRunLimit
-// holds all the same, so no program hangs for ever.
-func (op *namespaceOperation) graceLeftLocked() time.Duration {
-	from := op.failedAt
-	if time.Since(from) >= refusedRunLimit {
-		return 0
-	}
-	if away := op.owner.away; away != nil && away() {
-		op.noHelper, op.backAt = true, time.Time{}
-		return settleGrace
-	}
-	if op.noHelper {
-		if op.backAt.IsZero() {
-			op.backAt = time.Now()
-		}
-		from = op.backAt
-	}
-	return settleGrace - time.Since(from)
+	drainer := op.settles && !pin.IsOffline() && op.owner.linkBackLocked().After(op.failedAt)
+	return (op.settling || op.settles && op.noHelper || drainer) && op.graceLeftLocked() > 0
 }
 
 // refusal is the answer to a caller whose begin was refused: try later while

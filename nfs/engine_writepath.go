@@ -177,7 +177,10 @@ func (h *JuiceMountHandler) writeParent(ctx context.Context, me MetaEngine, rel 
 }
 
 // Calls that go through the mount. Tests put a mount there that does not answer.
-var mountRename, mountRemove, mountOpen = os.Rename, os.Remove, os.OpenFile
+var (
+	mountRename, mountRemove, mountOpen = os.Rename, os.Remove, os.OpenFile
+	mountMkdirAll, mountSymlink         = os.MkdirAll, os.Symlink
+)
 
 // fsRename is os.Rename of two volume paths.
 func (h *JuiceMountHandler) fsRename(oldrel, newrel string) error {
@@ -189,6 +192,9 @@ func (h *JuiceMountHandler) fsRename(oldrel, newrel string) error {
 type renameGuess struct {
 	src, dst uint64
 	dstDir   bool
+	// only, when set, is no guess: a second try renames this file, and nothing when another
+	// one has the old name by now (hold_answer.go).
+	only uint64
 }
 
 // fsRenameGuessed is fsRename with the mirror's guess of the two files. Only
@@ -346,7 +352,7 @@ func (h *JuiceMountHandler) fsRemove(rel string) error {
 func (h *JuiceMountHandler) fsMkdirAll(rel string, perm os.FileMode) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		return os.MkdirAll(path.Join(h.fusePath, rel), perm)
+		return mountMkdirAll(path.Join(h.fusePath, rel), perm)
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
@@ -393,7 +399,7 @@ func (h *JuiceMountHandler) engineMkdirAll(ctx context.Context, me MetaEngine, w
 func (h *JuiceMountHandler) fsSymlink(target, rel string) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		return os.Symlink(target, path.Join(h.fusePath, rel))
+		return mountSymlink(target, path.Join(h.fusePath, rel))
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()

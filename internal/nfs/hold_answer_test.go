@@ -1,10 +1,13 @@
 package nfs
 
 import (
+	"bytes"
 	"context"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/go-git/go-billy/v5"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -86,5 +89,25 @@ func TestHeldRequestsLeavePlaces(t *testing.T) {
 	}
 	if n := heldChanges.n.Load(); n != 0 {
 		t.Errorf("%d places are still taken", n)
+	}
+}
+
+type slowModeHandler struct{ followUpHandler }
+
+type slowModeChanger struct{ followUpChanger }
+
+func (h *slowModeHandler) Change(billy.Filesystem) billy.Change { return slowModeChanger{} }
+
+func (slowModeChanger) Chmod(string, os.FileMode) error { return ErrFUSETimeout }
+
+// The server made the link, and then it did not answer in time when its mode was set. At
+// "try later" the client would send the SYMLINK again and hear that the link exists.
+func TestNewLinkWhoseModeCannotBeSetInTime(t *testing.T) {
+	fsys := &followUpFS{mockFS: &mockFS{}, created: map[string]bool{}}
+	h := &slowModeHandler{followUpHandler{mockHandler: mockHandler{fs: fsys}, fs: fsys}}
+	body := xdrBody(t, DirOpArg{Handle: []byte{1}, Filename: []byte("ln")}, [7]uint32{1, 0o644}, []byte("target"))
+	w := &response{conn: &conn{Server: &Server{}}, writer: &bytes.Buffer{}, req: &request{Body: body}}
+	if err := onSymlink(context.Background(), w, h); err != nil || !fsys.created["f.bin/ln"] {
+		t.Errorf("made %v, the client hears: %v", fsys.created, err)
 	}
 }
