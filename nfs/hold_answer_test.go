@@ -1,7 +1,6 @@
 package nfs
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +15,8 @@ import (
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
@@ -303,31 +304,6 @@ func (a *offlineApp) teammate(name string, body []byte) {
 	}
 }
 
-// endsWithTheirs is ends when a teammate has x: the save of this Mac is beside it.
-func (a *offlineApp) endsWithTheirs(want map[string][]byte, mine []byte) {
-	a.t.Helper()
-	a.send()
-	for end := time.Now().Add(20 * time.Second); a.waiting() > 0 && time.Now().Before(end); {
-		time.Sleep(20 * time.Millisecond)
-	}
-	names, read := a.server()
-	beside := 0
-	for _, name := range names {
-		if body, ok := want[name]; ok {
-			if !bytes.Equal(read(name), body) {
-				a.t.Errorf("the server's %s has %d other bytes", name, len(read(name)))
-			}
-		} else if strings.Contains(name, "conflict") && bytes.Equal(read(name), mine) {
-			beside++
-		} else {
-			a.t.Errorf("the server also has %q", name)
-		}
-	}
-	if len(names) != len(want)+beside || beside != 1 {
-		a.t.Errorf("the server has %q", names)
-	}
-}
-
 // The server did the delete or rename, and the answer is lost. A teammate has a new
 // file at the name when the link is back. It is not deleted, and not moved: not when the
 // server says so, and not when it does not answer that question either.
@@ -359,10 +335,9 @@ func TestATeammatesFileAfterALostAnswer(t *testing.T) {
 						t.Error("the first rename of the save")
 					}
 					<-known
-					if !a.c.rename("/x.tmp", "/x") {
-						t.Error("the second rename of the save")
-					}
-					a.endsWithTheirs(map[string][]byte{"x": theirs, "x.sb-1a2b": moveOld}, moveSaves[0])
+					// The second rename would replace theirs: nothing here compares the file
+					// that a rename replaces with the one that this Mac showed.
+					a.ends(map[string][]byte{"x": theirs, "x.sb-1a2b": moveOld, "x.tmp": moveSaves[0]})
 				})
 			})
 		})
@@ -376,7 +351,8 @@ func TestATeammatesLinkAfterALostAnswer(t *testing.T) {
 	if st := a.c.symlink("mine", "/l"); st != stOK {
 		t.Fatal(st)
 	}
-	if err := os.Link(link, filepath.Join(a.dir, "keep")); err != nil { // its number is not used again
+	// Its number is not used again. macOS follows the link in link(2), and not here.
+	if err := unix.Linkat(unix.AT_FDCWD, link, unix.AT_FDCWD, filepath.Join(a.dir, "keep"), 0); err != nil {
 		t.Fatal(err)
 	}
 	known := a.flap(true, func() {

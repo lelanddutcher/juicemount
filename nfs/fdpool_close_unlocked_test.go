@@ -175,7 +175,7 @@ func TestFDPoolDisplacedStaleClosesOutsideLock(t *testing.T) {
 	p.Release(clip)
 }
 
-// The same for the WRITE slot.
+// The same for the WRITE slot, whose stale descriptor closes with its last holder.
 func TestFDPoolDisplacedStaleWriteClosesOutsideLock(t *testing.T) {
 	files := fdPoolTestFiles(t, "proj.prproj", "hot.mov", "fresh.mov")
 	proj := files[0]
@@ -185,21 +185,15 @@ func TestFDPoolDisplacedStaleWriteClosesOutsideLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Invalidate(proj)
-	p.ReleaseWrite(proj)
 	bc := newBlockingCloser(t, p)
-
-	done := make(chan struct{})
-	go func() {
-		if _, err := p.GetWrite(proj, os.O_RDWR, 0); err != nil {
-			t.Errorf("displacing GetWrite: %v", err)
-		}
-		close(done)
-	}()
+	p.ReleaseWrite(proj)
 	bc.waitClose(t)
 	otherPathsProceed(t, p, bc, files[1], files[2])
-	bc.unblock()
-	<-done
+	if _, err := p.GetWrite(proj, os.O_RDWR, 0); err != nil { // the same path too
+		t.Errorf("GetWrite during the close: %v", err)
+	}
 	p.ReleaseWrite(proj)
+	bc.unblock()
 }
 
 // A concurrent joiner waiting on <-lead.done wakes up and receives the pooled
