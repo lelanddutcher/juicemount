@@ -4072,6 +4072,7 @@ func shutdownServerLocked(reason stopReason, allowPending bool) C.int {
 		return 0
 	}
 	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
+	beginOwnerStop()
 	_, wish, err := recordServingStop(reason)
 	if err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
@@ -4227,7 +4228,9 @@ func shutdownServerLocked(reason stopReason, allowPending bool) C.int {
 	}
 
 	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})
-	jmlog.Close()
+	if !servingProcessMode.Load() {
+		jmlog.Close() // the service goes on, and so does its log
+	}
 	return 1
 }
 
