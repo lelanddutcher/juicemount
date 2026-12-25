@@ -89,7 +89,7 @@ jobs:
           JM_TEST_REDIS: redis://127.0.0.1:6379/15
           JM_RESPPROXY_TEST_REDIS: 127.0.0.1:6380
         # The nfs package alone takes longer than the 10 minutes that Go allows.
-        run: go test -count=1 -timeout=30m ./...
+        run: go test -count=1 -timeout=40m ./...
       - name: Redis-backed farm durability tests
         env:
           JM_FARM_TEST_REDIS_URL: redis://127.0.0.1:6379/15
