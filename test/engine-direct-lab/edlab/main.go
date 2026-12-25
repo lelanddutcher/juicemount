@@ -117,6 +117,10 @@ var cases = map[string]caseFunc{
 	"insidekill":  caseInsideKill,
 	"newdatabase": caseNewDatabase,
 
+	"largesave": caseLargeSave,
+	"largekill": caseLargeKill,
+	"largecut":  caseLargeCut,
+
 	"cutduringsave": caseCutDuringSave,
 	"writeaftercut": caseWriteAfterCut,
 
@@ -196,7 +200,7 @@ func runCase(args []string) int {
 	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state; offlinemove: kill the app during each cut and start it without a link")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read; reopen: the pause (31s)")
 	fs.BoolVar(&o.peer, "peer", false, "offlinemove: a teammate saves when the link is back; run `edlab peer` in the client of the other arm")
-	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait")
+	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait; largesave: the ways to save, with commas between them")
 	fs.StringVar(&o.journal, "journal", "", "powerwrite, powercheck: the journal of calls, outside the server's state")
 	fs.Int64Var(&o.cutNS, "cut", 0, "powercheck: the moment of the cut, in ns since 1970")
 	fs.StringVar(&o.change, "change", "replace", "pinchange: what the teammate does: "+strings.Join(pinChanges, ", "))
