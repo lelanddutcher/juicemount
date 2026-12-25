@@ -53,6 +53,7 @@ type volumeWatch struct {
 	there    time.Time // the last question that found the volume began then
 	wanted   bool
 	asking   bool
+	began    time.Time     // the question that is on its way, or was last
 	next     time.Time     // no question before this
 	silent   time.Time     // no answer since; zero: the last question had one
 	answered chan struct{} // wakes the sweeper
@@ -140,10 +141,13 @@ func (e *SpoolEntry) unsureLocked(quiet time.Duration) bool {
 	v := &e.store.volume
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !v.there.Before(e.lastWrite.Load().Add(quiet)) {
+	since := e.lastWrite.Load().Add(quiet)
+	if !v.there.Before(since) {
 		return false
 	}
-	v.wanted = true
+	if !v.asking || v.began.Before(since) { // else the answer is on its way
+		v.wanted = true
+	}
 	return true
 }
 
@@ -160,7 +164,7 @@ func (s *SpoolStore) askVolume() {
 	if !v.wanted || v.asking || ask == nil || began.Before(v.next) {
 		return
 	}
-	v.wanted, v.asking = false, true
+	v.wanted, v.asking, v.began = false, true, began
 	go func() {
 		state := (*ask)()
 		switch state {

@@ -156,6 +156,23 @@ func TestOneQuestionServesEverySave(t *testing.T) {
 	}
 }
 
+// macOS can take seconds for the answer. The next looks do not ask again meanwhile.
+func TestASlowAnswerIsAskedForOnce(t *testing.T) {
+	a := startVolumeApp(t)
+	var n atomic.Int32
+	a.half("x")
+	a.srv.Handler().SetVolumeAsk(func() VolumeState {
+		n.Add(1)
+		time.Sleep(2500 * time.Millisecond)
+		return VolumeCut
+	})
+	untilTrue(t, "it is set aside", func() bool { _, open := a.spool.LookupActive("x"); return !open })
+	time.Sleep(1200 * time.Millisecond)
+	if got := n.Load(); got != 1 {
+		t.Errorf("%d questions", got)
+	}
+}
+
 // A clean end is over when the program of a new mount goes on.
 func TestAWriteTakesTheEndBack(t *testing.T) {
 	a := startVolumeApp(t)

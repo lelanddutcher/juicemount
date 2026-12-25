@@ -140,10 +140,12 @@ func saveAndEject(t *testing.T, cmd []string, force bool) {
 		}
 	}
 	// write is a program that empties the file, writes n pieces and asks to keep them. It
-	// closes the file only when it is told to.
-	write := func(piece string, n int) (end func()) {
-		w := exec.Command("/usr/bin/perl", "-e", `use IO::Handle; $|=1; open(F,">",$ARGV[0]) or die $!; print F $ARGV[1] x $ARGV[2]; F->flush or die $!; F->sync or die $!; print "ready\n"; <STDIN>; close(F) or die $!; print "closed\n"; <STDIN>`,
-			filepath.Join(dir, "clip.mov"), piece, fmt.Sprint(n))
+	// closes the file when it is told to. One that goes on writes more until it gets an
+	// error: the first eject after a start of macOS takes 10 s, longer than the silence that
+	// ends a save.
+	write := func(piece string, n int, goesOn bool) (end func()) {
+		w := exec.Command("/usr/bin/perl", "-e", `use IO::Handle; $|=1; open(F,">",$ARGV[0]) or die $!; print F $ARGV[1] x $ARGV[2]; F->flush or die $!; F->sync or die $!; print "ready\n"; if ($ARGV[3]) { while (F->print($ARGV[1] x 1000) && F->flush && F->sync) { select(undef,undef,undef,0.3) } sleep 600 } <STDIN>; close(F) or die $!; print "closed\n"; <STDIN>`,
+			filepath.Join(dir, "clip.mov"), piece, fmt.Sprint(n), map[bool]string{true: "1", false: "0"}[goesOn])
 		in, _ := w.StdinPipe()
 		out, _ := w.StdoutPipe()
 		w.Stderr = os.Stderr
@@ -162,9 +164,9 @@ func saveAndEject(t *testing.T, cmd []string, force bool) {
 			}
 		}
 	}
-	write("old take ", 300_000)()
+	write("old take ", 300_000, false)()
 	until("the old file is on the server", func() bool { return bytes.Equal(server(), wholeOld) && !h.SavesInPlaceOpen() })
-	end := write("new take ", 100_000)
+	end := write("new take ", 100_000, force)
 	if !force {
 		end()
 	}
@@ -193,7 +195,7 @@ func saveAndEject(t *testing.T, cmd []string, force bool) {
 	time.Sleep(4 * time.Second) // one more silence
 	saves, err := spool.FailedSaves()
 	if force {
-		if !bytes.Equal(server(), wholeOld) || err != nil || len(saves) != 1 || saves[0].Kind != jmnfs.FailedKept || saves[0].Size != int64(len(halfNew)) || heard != "none" {
+		if !bytes.Equal(server(), wholeOld) || err != nil || len(saves) != 1 || saves[0].Kind != jmnfs.FailedKept || saves[0].Size < int64(len(halfNew)) || heard != "none" {
 			t.Fatalf("the server has %d bytes, the list %+v, %v", len(server()), saves, err)
 		}
 	} else if !bytes.Equal(server(), halfNew) || err != nil || len(saves) != 0 || heard == "none" {
