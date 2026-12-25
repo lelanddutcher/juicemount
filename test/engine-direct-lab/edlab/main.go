@@ -122,6 +122,7 @@ var cases = map[string]caseFunc{
 
 	"offlinefolders": caseOfflineFolders,
 	"offlinerandom":  caseOfflineRandom,
+	"onlinecost":     caseOnlineCost,
 
 	"writeaftercut": caseWriteAfterCut,
 

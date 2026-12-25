@@ -23,6 +23,12 @@ type thing struct {
 	mode os.FileMode // 0: any
 	date time.Time   // zero: any
 	body []byte
+	// A restart can set a save over a file aside, with the rights and the date that it got:
+	// only a close proves that it is whole, and the app lists it for the person. The server
+	// has the bytes of old then, or no file when it never had one (gone).
+	old  []byte
+	gone bool
+	was  bool // the server has it
 }
 
 type things map[string]*thing
@@ -125,18 +131,18 @@ func (l *lab) compareThings(want things) (d differ, seen map[string]os.FileInfo)
 		case fi.IsDir() != w.dir:
 			d.missing = append(d.missing, name)
 			continue
-		case w.mode != 0 && fi.Mode().Perm() != w.mode:
+		case w.mode != 0 && w.old == nil && fi.Mode().Perm() != w.mode:
 			d.modes = append(d.modes, fmt.Sprintf("%s has %o, not %o", name, fi.Mode().Perm(), w.mode))
 		}
-		if !w.date.IsZero() && !fi.ModTime().Equal(w.date) {
+		if !w.date.IsZero() && w.old == nil && !fi.ModTime().Equal(w.date) {
 			d.dates = append(d.dates, fmt.Sprintf("%s has %s, not %s", name, fi.ModTime().UTC().Format("2006-01-02T15:04:05.999"), w.date.UTC().Format("2006-01-02T15:04:05.999")))
 		}
 		if !w.dir {
 			bodies = append(bodies, name)
 		}
 	}
-	for name := range want {
-		if seen[name] == nil {
+	for name, w := range want {
+		if seen[name] == nil && !w.gone {
 			d.missing = append(d.missing, name)
 		}
 	}
@@ -150,7 +156,8 @@ func (l *lab) compareThings(want things) (d differ, seen map[string]os.FileInfo)
 		all.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			if got, _, err := sumFile(filepath.Join(mate, l.dir, name)); err != nil || got != sum(want[name].body) {
+			got, _, err := sumFile(filepath.Join(mate, l.dir, name))
+			if w := want[name]; err != nil || got != sum(w.body) && (w.old == nil || got != sum(w.old)) {
 				mu.Lock()
 				d.bytes = append(d.bytes, name)
 				mu.Unlock()
@@ -455,8 +462,8 @@ func caseOfflineFolders(l *lab, r *result) {
 
 // caseOfflineRandom: random changes of a tree, with a cut every few seconds, against a
 // model: make, rename and remove folders, save files, set rights and dates. -rounds
-// cuts; with -again the app ends in every second one. A call that fails changed
-// nothing. After each cut the server has what the model has, within 60 s.
+// cuts; with -again the app ends in every second one, without an eject, and can set a save
+// over a file of the server aside. A call that fails changed nothing. After each cut the server has what the model has, within 60 s.
 func caseOfflineRandom(l *lab, r *result) {
 	seed := uint64(time.Now().UnixNano())
 	if l.files > 0 {
@@ -481,6 +488,7 @@ func caseOfflineRandom(l *lab, r *result) {
 		sort.Strings(names)
 		return names[rnd.IntN(len(names))]
 	}
+	ends := false                  // the app ends before the link is back
 	touched := func(name string) { // an entry of the folder changed, and that moves its date
 		if w := want[path.Dir(name)]; w != nil {
 			w.date = time.Time{}
@@ -494,12 +502,14 @@ func caseOfflineRandom(l *lab, r *result) {
 		}
 		kind := []string{"mkdir", "mkdir", "mkdir", "save", "save", "chmod", "chmod", "date", "date", "rename", "remove", "resave"}[rnd.IntN(12)]
 		var err error
+		target, did := "", ""
 		switch kind {
 		case "mkdir":
 			name, mode := path.Join(parent, fmt.Sprintf("d%d", n)), []os.FileMode{0o755, 0o700, 0o750}[rnd.IntN(3)]
 			if strings.Count(name, "/") > 6 {
 				return
 			}
+			did = fmt.Sprintf("mkdir %s %o", name, mode)
 			if err = os.Mkdir(filepath.Join(here, name), mode); err == nil {
 				want[name] = &thing{dir: true, mode: mode}
 				touched(name)
@@ -512,14 +522,19 @@ func caseOfflineRandom(l *lab, r *result) {
 				}
 			}
 			body := content(uint64(n), 1000+rnd.IntN(60_000))
+			did = kind + " " + name
 			if err = writeSynced(filepath.Join(here, name), body); err == nil {
 				if w := want[name]; w != nil {
+					if w.old == nil && w.was && ends {
+						w.old = w.body
+					}
+					w.gone = !w.was && ends
 					w.body, w.date = body, time.Time{}
 				} else {
 					want[name] = &thing{body: body, mode: 0o644}
 					touched(name)
 				}
-			} else if kind == "resave" { // a part of it can be there
+			} else if w := want[name]; kind == "resave" && w.old == nil && !w.gone { // a part of it can be there; a name whose save was set aside is closed until the link is back
 				fail("a save over %s failed: %v", name, err)
 			}
 		case "chmod", "date":
@@ -529,11 +544,13 @@ func caseOfflineRandom(l *lab, r *result) {
 			}
 			if kind == "chmod" {
 				mode := []os.FileMode{0o755, 0o700, 0o775, 0o744}[rnd.IntN(4)]
+				did = fmt.Sprintf("chmod %s %o", name, mode)
 				if err = os.Chmod(filepath.Join(here, name), mode); err == nil {
 					want[name].mode = mode
 				}
 			} else {
 				at := time.Unix(1_400_000_000+int64(n)*1000, 250_000_000)
+				did = fmt.Sprintf("date %s %s", name, at.UTC().Format("2006-01-02T15:04:05.99"))
 				if err = os.Chtimes(filepath.Join(here, name), at, at); err == nil {
 					want[name].date = at
 				}
@@ -544,6 +561,7 @@ func caseOfflineRandom(l *lab, r *result) {
 			if from == "" || to == from || strings.HasPrefix(to, from+"/") {
 				return
 			}
+			target, did = from, "rename "+from+" "+to
 			if err = os.Rename(filepath.Join(here, from), filepath.Join(here, to)); err == nil {
 				for _, name := range want.under(from) {
 					want[to+strings.TrimPrefix(name, from)] = want[name]
@@ -557,25 +575,39 @@ func caseOfflineRandom(l *lab, r *result) {
 			if name == "" || len(want.under(name)) > 1 {
 				return
 			}
+			target, did = name, "remove "+name
 			if err = os.Remove(filepath.Join(here, name)); err == nil {
 				delete(want, name)
 				touched(name)
 			}
 		}
 		if err != nil {
+			why := err
+			for errors.Unwrap(why) != nil {
+				why = errors.Unwrap(why)
+			}
+			if kind += ": " + why.Error(); l.offline() {
+				kind += " (no link)"
+			}
+			if target != "" {
+				kind += fmt.Sprintf(", the server has it: %v", want[target].was)
+			}
 			refused[kind]++
 			return
 		}
 		counts[kind]++
+		logf("%d %s", n, did)
 	}
 	steps := func(k int) {
 		for range k {
 			step()
 		}
 	}
-	worst := time.Duration(0)
+	worst, aside := time.Duration(0), 0
 	wrong := []string{}
 	for round := 1; round <= l.rounds && len(wrong) < 3; round++ {
+		ends = l.again && round%2 == 0
+		logf("round %d", round)
 		steps(15)
 		time.Sleep(time.Duration(rnd.IntN(1500)) * time.Millisecond)
 		l.link(false)
@@ -584,8 +616,9 @@ func caseOfflineRandom(l *lab, r *result) {
 		}
 		l.untilOffline()
 		steps(40)
-		if l.again && round%2 == 0 {
+		if ends {
 			l.startAgainOffline()
+			ends = false
 			steps(15)
 		}
 		l.cut = true
@@ -605,11 +638,29 @@ func caseOfflineRandom(l *lab, r *result) {
 				}
 			}
 		}
+		for name, w := range want {
+			if w.old != nil {
+				if got, _, err := sumFile(filepath.Join(mate, l.dir, name)); err == nil && got == sum(w.old) {
+					w.body, w.mode, w.date = w.old, 0, time.Time{}
+					aside++
+				}
+			}
+			if w.gone {
+				if _, err := os.Lstat(filepath.Join(mate, l.dir, name)); err != nil {
+					delete(want, name)
+					aside++
+				}
+			}
+			w.old, w.gone, w.was = nil, false, true
+		}
 	}
 	r.set("changes", counts)
+	r.set("saves_over_files_set_aside_by_the_restart", aside)
 	r.set("refused", refused)
 	r.set("server_right_after_s", round(worst.Seconds()))
 	r.check("the server has what the model has within 60 s of each cut", len(wrong) == 0, "%d of %d wrong; %s", len(wrong), l.rounds, strings.Join(wrong, " | "))
 	err := l.drained(l.drainLimit())
 	r.check("nothing waits at the end", err == nil, "%s", errText(err))
+	listed := l.spoolStatus().Failed
+	r.check("each save that was set aside is in the person's list", listed >= aside, "%d of %d", listed, aside)
 }
