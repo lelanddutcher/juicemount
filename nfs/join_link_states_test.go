@@ -339,3 +339,66 @@ func TestWhatComesDuringAWriteInPlace(t *testing.T) {
 		}
 	}
 }
+
+// A write into the middle of a teammate's version that nobody here has read has no other
+// place for its bytes. It is refused at both engines, also when the version came between
+// two writes of the program, and the version keeps each byte.
+func TestAWriteInsideAnUnreadVersion(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		a.unread("x", teamMine)
+		_, fh := a.c.lookup("/x")
+		for _, off := range []uint64{0, 100, uint64(len(teamTheirs))} {
+			if st := a.c.writeOnceAt(fh, off, oneLine); st != stRofs {
+				t.Errorf("a write at %d: %d, want %d", off, st, stRofs)
+			}
+		}
+		a.beside("x", teamTheirs, teamMine)
+
+		// The program writes inside a file, and a teammate puts another one at the name.
+		a.onServer("/y", teamOld)
+		a.known("y")
+		_, fh = a.c.lookup("/y")
+		if st := a.c.writeOnceAt(fh, 100, oneLine); st != stOK {
+			t.Fatalf("a line inside the known version: %d", st)
+		}
+		a.teammate("y", teamTheirs)
+		time.Sleep(inPlaceLooks + 100*time.Millisecond)
+		if st := a.c.writeOnceAt(fh, 200, oneLine); st == stOK {
+			t.Error("a write after the teammate's save is told as done")
+		}
+		if _, read := a.server(); !bytes.Equal(read("y"), teamTheirs) {
+			t.Error("the teammate's version has bytes of this Mac")
+		}
+	})
+}
+
+// A program gives a file its real name while the upload is under way, and goes on with
+// the file that it has open.
+func TestAFileIsRenamedDuringItsUploadAndGoesOn(t *testing.T) {
+	first, rest := patternedPayload(3<<20, 1), patternedPayload(400<<10, 2)
+	whole := append(slices.Clone(first), rest...)
+	for _, step := range uploadSteps[1:] {
+		t.Run(step, func(t *testing.T) {
+			soonLooksForStages(t)
+			noUploadSteps(t)
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				fh := a.firstPart(nil, first)
+				c := a.dial()
+				var renamed bool
+				_, done := a.atStep(stateName, step, func() { renamed = c.rename("/"+stateName, "/"+otherName) })
+				a.untilStep(done)
+				if !renamed {
+					t.Fatal("the rename failed\n" + strings.Join(c.log, "\n"))
+				}
+				if _, _, ok := c.writeAt(fh, len(first), rest); !ok {
+					t.Errorf("the program could not go on\n%s", strings.Join(c.log, "\n"))
+				}
+				a.ends(map[string][]byte{otherName: whole})
+				if failed := a.failedRows(); failed != "" {
+					t.Error("failed saves: " + failed)
+				}
+				a.noneKept()
+			})
+		})
+	}
+}

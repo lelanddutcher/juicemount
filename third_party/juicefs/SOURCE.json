@@ -1111,7 +1111,7 @@
     "cmd/jm_engine.go": "df02e79d96a7215fd7f9011ddb3ea64dd84939fb17f649239292d024acf26a00",
     "cmd/jm_engine_door.go": "82dc9b19e789b658036baf283c5bb29bf6efadd5304b455012ca95811fe5972f",
     "cmd/jm_engine_door_path_test.go": "fe50cda954fd3dfcc8600bfad53d3db8dc6105360ac71d64b30752ded0a65d56",
-    "cmd/jm_engine_door_test.go": "7b875d50782cccc0a5e2040d1bd188103ba12b3b758cbaed8b3369c489a44f6e",
+    "cmd/jm_engine_door_test.go": "203aac2d75d7dcd6a338369da0e92c5351c2482027eb1676d5acfef91bf7ed8d",
     "cmd/jm_fence.go": "11959cce13a1e10985fed61e172cff969bd04c1d8200ab79e723d611b9210b33",
     "cmd/jm_sync_login.go": "eb3a8f291390a1192dd41e8509a4a5625b2d83351e09af74cc8f8688e8d5304d",
     "cmd/jm_sync_login_test.go": "221574230c3395e9e295e7a23c7ad7939b4f285dff70ca3cc8a68f1ec9f7b5ce",

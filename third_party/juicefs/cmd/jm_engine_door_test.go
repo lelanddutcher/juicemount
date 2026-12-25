@@ -1932,3 +1932,79 @@ func TestJMDoorDirectEndToEnd(t *testing.T) {
 		roDoor.Release(uint64(fileIno), fh)
 	})
 }
+
+// The app without a mount writes inside a file by its number. With --one-owner a file of
+// a teammate, who has another user number, takes the bytes and a new length, also with
+// private rights and in a folder that takes no new names: the same answers as through the
+// mount (TestJMOneOwner). A read-only file takes nothing, and without the option all of
+// it is refused.
+func TestJMDoorWritesInsideATeammatesFile(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root may do everything")
+	}
+	for _, one := range []bool{true, false} {
+		t.Run(fmt.Sprintf("one owner %v", one), func(t *testing.T) {
+			v, _, _ := jmDoorTestVFS(t)
+			v.Conf.Meta.OneOwner = one
+			root, teammate := meta.Background(), meta.NewContext(1, uint32(os.Getuid()+1), []uint32{uint32(os.Getgid() + 1)})
+			ok := func(what string, st syscall.Errno) {
+				t.Helper()
+				if st != 0 {
+					t.Fatalf("%s: %v", what, st)
+				}
+			}
+			var attr meta.Attr
+			var dir meta.Ino
+			ok("the root", v.Meta.SetAttr(root, meta.RootInode, meta.SetAttrMode, 0, &meta.Attr{Mode: 0o777}))
+			ok("mkdir", v.Meta.Mkdir(teammate, meta.RootInode, "theirs", 0o755, 0, 0, &dir, &attr))
+			files := map[uint16]meta.Ino{0o600: 0, 0o644: 0, 0o444: 0}
+			for mode := range files {
+				var ino meta.Ino
+				ok("create", v.Meta.Create(teammate, dir, fmt.Sprintf("%o", mode), 0o644, 0, 0, &ino, &attr))
+				ok("mode", v.Meta.SetAttr(root, ino, meta.SetAttrMode, 0, &meta.Attr{Mode: mode}))
+				files[mode] = ino
+			}
+			ok("lock the folder", v.Meta.SetAttr(root, dir, meta.SetAttrMode, 0, &meta.Attr{Mode: 0o555}))
+			token := bytes.Repeat([]byte{31}, 32)
+			path, _, stop := jmDoorStart(t, v, token)
+			defer stop()
+			c, err := jmDoorDial(t, path, token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for mode, ino := range files {
+				allowed := one && mode != 0o444
+				b, _ := json.Marshal(wire.OpenRequest{Inode: uint64(ino), Flags: wire.OpenFlagWrite})
+				r := jmDoorCall(t, c, wire.OpOpen, b)
+				if allowed != (r.Status == 0) {
+					t.Fatalf("open %o: status %d", mode, r.Status)
+				}
+				b, _ = json.Marshal(wire.SetAttrRequest{Ino: uint64(ino), Set: wire.SetAttrSize, Size: 3})
+				if st := jmDoorCall(t, c, wire.OpSetAttr, b).Status; allowed != (st == 0) {
+					t.Errorf("a new length for %o: status %d", mode, st)
+				}
+				if !allowed {
+					continue
+				}
+				var o wire.OpenReply
+				if err := json.Unmarshal(r.Body, &o); err != nil {
+					t.Fatal(err)
+				}
+				if st := jmDoorCall(t, c, wire.OpWrite, wire.EncodeWrite(o.Handle, 3, []byte("a line"))).Status; st != 0 {
+					t.Errorf("write %o: status %d", mode, st)
+				}
+				b, _ = json.Marshal(wire.FsyncRequest{FH: o.Handle, Ino: uint64(ino), Flush: true})
+				if st := jmDoorCall(t, c, wire.OpFsync, b).Status; st != 0 {
+					t.Errorf("fsync %o: status %d", mode, st)
+				}
+				if ok("attributes", v.Meta.GetAttr(root, ino, &attr)); attr.Length != 9 || attr.Uid != uint32(os.Getuid()+1) || attr.Mode != mode {
+					t.Errorf("after the line: %d bytes, user %d, mode %o", attr.Length, attr.Uid, attr.Mode)
+				}
+			}
+			b, _ := json.Marshal(wire.CreateRequest{Parent: uint64(dir), Name: []byte("new"), Mode: 0o644})
+			if st := jmDoorCall(t, c, wire.OpCreate, b).Status; st == 0 {
+				t.Error("the locked folder took a new name")
+			}
+		})
+	}
+}
