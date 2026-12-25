@@ -3908,6 +3908,11 @@ func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	if e.committed || small {
 		effIdle = quietTime(smallSpoolFinalizeIdle, idle, e.wrongEnds)
 	}
+	if e.front != nil {
+		// A program that pauses for half a minute must not leave a half file under the
+		// name. All that is here goes up in the meantime, so little time is lost.
+		effIdle = idle + idle/2
+	}
 	return time.Since(e.lastWrite.Load()) >= effIdle && !e.waitsForClientLocked(effIdle)
 }
 

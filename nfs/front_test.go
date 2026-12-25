@@ -1122,7 +1122,6 @@ func TestLargeSaveGoesOnWithRoom(t *testing.T) {
 		fh := a.created("x.mov")
 		a.put(fh, 0, body[:testHalf])
 		a.movedAlready("x.mov")
-		a.spool.capacity = 1 << 30
 		e, _ := a.spool.LookupActive("x.mov")
 		moved := func() int64 {
 			e.mu.RLock()
@@ -1169,4 +1168,34 @@ func TestLastPartOfTheRoomGoesDropByDrop(t *testing.T) {
 	if off != 28<<20 || len(drops) < 6 || len(drops) > 8 {
 		t.Errorf("%d MiB of the room were taken, %d WRITEs drop by drop", off>>20, len(drops))
 	}
+}
+
+// The program pauses in the middle of a large save. That is not its end for the usual
+// time, or a teammate would see half of the file under its name.
+func TestPauseInALargeSaveIsNotItsEnd(t *testing.T) {
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(testLarge, 1)
+		fh := a.created("x.mov")
+		a.put(fh, 0, body[:testHalf])
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		a.movedAlready("x.mov")
+		e, _ := a.spool.LookupActive("x.mov")
+		for quiet, ends := range map[time.Duration]bool{31 * time.Second: false, 44 * time.Second: false, 46 * time.Second: true} {
+			e.mu.Lock()
+			was := e.lastWrite.Load()
+			e.lastWrite.Store(time.Now().Add(-quiet))
+			if got := e.idleLocked(30 * time.Second); got != ends {
+				t.Errorf("after %v of silence the save has ended: %v, want %v", quiet, got, ends)
+			}
+			e.lastWrite.Store(was)
+			e.mu.Unlock()
+		}
+		a.put(fh, testHalf, body[testHalf:])
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		a.allSent(map[string][]byte{"x.mov": body})
+	})
 }
