@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ type folderFS struct {
 	mockFS
 	names  []string
 	onRead func(names []string)
+	read   func() []string // instead of names
 	reads  int
 }
 
@@ -29,8 +31,13 @@ func (f *folderFS) Lstat(name string) (os.FileInfo, error) {
 	return &mockFileInfo{name: name, dir: true}, nil
 }
 func (f *folderFS) ReadDir(string) ([]os.FileInfo, error) {
-	f.reads++
-	names := slices.Clone(f.names)
+	var names []string
+	if f.read != nil {
+		names = f.read()
+	} else {
+		f.reads++
+		names = slices.Clone(f.names)
+	}
 	if f.onRead != nil {
 		f.onRead(names)
 	}
@@ -296,6 +303,65 @@ func TestAListGoesOnInARenamedFolder(t *testing.T) {
 	if fs.reads != 2 {
 		t.Fatalf("the folder was read %d times, want 2", fs.reads)
 	}
+}
+
+// Programs list, make and delete at the same time, and the sweep runs too.
+func TestFolderListsWithManyPrograms(t *testing.T) {
+	setLimit(t, &dirListMaxGone, 2000)
+	stay := files(100)
+	fs, h := newFolder()
+	var mu sync.Mutex
+	there := map[string]bool{}
+	fs.read = func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		names := slices.Clone(stay)
+		for n := range there {
+			names = append(names, n)
+		}
+		return names
+	}
+	stop := make(chan struct{})
+	var others, listers sync.WaitGroup
+	others.Go(func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			name := fmt.Sprintf("f%05d.mov-tmp", i*7%100)
+			mu.Lock()
+			if there[name] {
+				delete(there, name)
+			} else {
+				there[name] = true
+			}
+			mu.Unlock()
+			if i%100 == 0 {
+				h.lists.Sweep(-1)
+			}
+		}
+	})
+	for range 4 {
+		listers.Go(func() {
+			for range 200 {
+				got, err := readRest(t, h, 0)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				got = slices.DeleteFunc(got, func(n string) bool { return !slices.Contains(stay, n) })
+				if !slices.Equal(got, stay) {
+					t.Errorf("a list has %d of the %d files that stay", len(got), len(stay))
+					return
+				}
+			}
+		})
+	}
+	listers.Wait()
+	close(stop)
+	others.Wait()
 }
 
 func setLimit[T any](t *testing.T, v *T, to T) {
