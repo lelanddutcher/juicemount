@@ -52,6 +52,8 @@ type offlineApp struct {
 	// bytesDie: writes into a file of the helper get no answer either. On the mount an
 	// open file goes on.
 	bytesDie atomic.Bool
+	// onBytes, when set, runs inside each write ("write") and flush ("fsync") of the helper.
+	onBytes atomic.Pointer[func(op string)]
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
 	cfg      Config // of the next start
@@ -131,6 +133,9 @@ func (c *cutClient) Create(ctx context.Context, parent uint64, name string, mode
 }
 
 func (c *cutClient) Write(ctx context.Context, fh, off uint64, data []byte) (uint32, error) {
+	if at := c.a.onBytes.Load(); at != nil {
+		(*at)("write")
+	}
 	if c.bytesDead() {
 		return 0, syscall.EIO
 	}
@@ -139,6 +144,9 @@ func (c *cutClient) Write(ctx context.Context, fh, off uint64, data []byte) (uin
 
 // Fsync: the bytes can be on the server without an answer.
 func (c *cutClient) Fsync(ctx context.Context, fh, ino uint64, data bool) error {
+	if at := c.a.onBytes.Load(); at != nil {
+		(*at)("fsync")
+	}
 	if c.bytesDead() {
 		return syscall.EIO
 	}

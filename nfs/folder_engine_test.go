@@ -414,6 +414,20 @@ func (c *folderHelper) Lookup(ctx context.Context, parent uint64, name string) (
 	return c.attr(at)
 }
 
+func (c *folderHelper) SupportsResolve() bool { return true }
+
+// Resolve walks the whole path in one call.
+func (c *folderHelper) Resolve(ctx context.Context, parent uint64, rel string) (wire.Attr, error) {
+	if err := c.begin(ctx, "resolve"); err != nil {
+		return wire.Attr{}, err
+	}
+	at, err := c.child(parent, rel)
+	if err != nil {
+		return wire.Attr{}, err
+	}
+	return c.attr(at)
+}
+
 func (c *folderHelper) ReadDir(ctx context.Context, ino uint64, plus bool, _ uint64, _ uint32, _ uint64, after []byte) (wire.ReadDirReply, error) {
 	if err := c.begin(ctx, "readdir"); err != nil {
 		return wire.ReadDirReply{}, err

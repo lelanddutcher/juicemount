@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"path"
 	"syscall"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 )
@@ -66,7 +67,9 @@ func (e *DirectEngine) ResolvePath(ctx context.Context, rel string) (EngineMetaA
 	}
 	cl := e.src.Client()
 	if cl == nil {
-		return EngineMetaAttr{}, syscall.EIO
+		// Said as every other call says it: a write in place waits for the next helper.
+		e.awayAt.CompareAndSwap(0, time.Now().UnixNano())
+		return EngineMetaAttr{}, errNoHelper
 	}
 	pc, ok := cl.(pathClient)
 	if !ok || !pc.SupportsResolve() {

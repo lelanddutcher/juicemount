@@ -1,12 +1,15 @@
 package nfs
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // The calls that end with a dead link, together with the other rules of a save.
@@ -28,9 +32,19 @@ func askingApps(t *testing.T, run func(t *testing.T, a *offlineApp)) {
 	})
 }
 
-// asks gives the app its Redis, also after a restart.
+// asks gives the app its Redis, also after a restart. The stand-ins keep no bytes, so
+// there are none to drop.
 func (a *offlineApp) asks() {
 	a.t.Helper()
+	was := dropCachedBytes
+	a.t.Cleanup(func() { dropCachedBytes = was })
+	dropCachedBytes = func(*JuiceMountHandler, uint64, string) error {
+		if a.cut.Load() {
+			a.noAnswer()
+			return syscall.EIO
+		}
+		return nil
+	}
 	root := a.nas
 	if a.cl != nil {
 		root = a.t.TempDir() // the helper answers, but the app needs a client
@@ -97,11 +111,12 @@ func (a *offlineApp) linkComesBack() {
 	a.online()
 }
 
-// soonLooksForStages looks for the hidden files of uploads without the usual pause.
+// soonLooksForStages looks for the hidden files of uploads, and begins an upload again,
+// without the usual pauses.
 func soonLooksForStages(t *testing.T) {
-	was := lostStageEvery
-	lostStageEvery = 20 * time.Millisecond
-	t.Cleanup(func() { lostStageEvery = was })
+	was, pause := lostStageEvery, infraUnavailableBackoff
+	lostStageEvery, infraUnavailableBackoff = 20*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { lostStageEvery, infraUnavailableBackoff = was, pause })
 }
 
 // A copy goes on during its upload, and the link dies at that moment: the call of the
@@ -159,6 +174,90 @@ func TestTheLinkDiesWhenAWriteStopsTheUpload(t *testing.T) {
 					})
 				})
 			}
+		}
+	}
+}
+
+// The same for a save that lost its name to a teammate. The file that was sent becomes the
+// conflict copy, the program goes on, and the new upload of that copy has the same steps. The teammate's version keeps the name, and
+// there is one copy, with all that the program wrote.
+func TestTheLinkDiesWhenAWriteStopsTheUploadOfAConflictCopy(t *testing.T) {
+	const name = "clip.mov"
+	first, second, rest := patternedPayload(3<<20, 1), patternedPayload(100<<10, 4), patternedPayload(400<<10, 2)
+	theirs, sent := patternedPayload(1<<20, 7), append(slices.Clone(first), second...)
+	for _, step := range uploadSteps[1:] { // its checksum is there from the first upload
+		for _, did := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/the server did it %v", step, did), func(t *testing.T) {
+				soonLooksForStages(t)
+				noUploadSteps(t)
+				askingApps(t, func(t *testing.T, a *offlineApp) {
+					var fh []byte
+					a.quick("the first part", func() bool {
+						ok := a.c.save("/"+name, first)
+						_, fh = a.c.lookup("/" + name)
+						return ok && fh != nil
+					})
+					a.atStep(name, "no such step", func() {}) // sets the hooks
+					c := a.dial()
+					var teammate, goesOn, again sync.Once
+					var longest time.Duration
+					var wentOn, ok bool
+					wrote := make(chan struct{})
+					at := func(now string, row *metadata.SpoolRow) {
+						if now == "sent" && row.NFSPath == name {
+							teammate.Do(func() { a.teammate(name, theirs) })
+						}
+						if !strings.Contains(row.NFSPath, " (conflict ") {
+							return
+						}
+						took := false
+						goesOn.Do(func() {
+							took = true
+							_, _, wentOn = c.writeAt(fh, len(first), second)
+							wentOn = wentOn && c.commit(fh) == stOK
+						})
+						if took || now != step {
+							return
+						}
+						again.Do(func() {
+							go func() {
+								defer close(wrote)
+								a.linkDies(did)
+								longest, _, ok = c.writeAt(fh, len(sent), rest)
+							}()
+							select {
+							case <-wrote:
+							case <-time.After(150 * time.Millisecond):
+							}
+						})
+					}
+					stepNow.Store(&at)
+					a.untilStep(wrote)
+					if !wentOn {
+						t.Fatalf("the program could not go on\n%s", strings.Join(c.log, "\n"))
+					}
+					if longest > 10*time.Second {
+						t.Errorf("a WRITE took %v", longest)
+					}
+					want := append(slices.Clone(sent), rest...)
+					if !ok {
+						want = sent
+						if step != "ending" {
+							t.Errorf("the WRITEs failed:\n%s", strings.Join(c.log, "\n"))
+						}
+					}
+					a.linkComesBack()
+					untilTrue(t, "no hidden file of an upload is left", func() bool {
+						names, _ := a.server()
+						return a.waiting() == 0 && !slices.ContainsFunc(names, drainStageName.MatchString)
+					})
+					a.beside(name, theirs, want)
+					if failed := a.failedRows(); failed != "" {
+						t.Error("failed saves: " + failed)
+					}
+					a.noneKept()
+				})
+			})
 		}
 	}
 }
@@ -443,4 +542,54 @@ func TestLooksWhileTheDatabaseIsBusy(t *testing.T) {
 			return len(read(name)) == len(first)+len(rest)
 		})
 	})
+}
+
+// The helper of the engine without a mount is not there for a moment, or dies while the
+// app asks for the folder of a file. A line that is added then waits for the next helper,
+// also in a file below a folder, whose path the app resolves in one call. An error would
+// make macOS throw the line away.
+func TestALineBelowAFolderWaitsForTheHelper(t *testing.T) {
+	for _, op := range []string{"away", "lookup", "resolve"} {
+		t.Run(op, func(t *testing.T) {
+			a, c, _ := folderApp(t, []byte("1"))
+			for _, dir := range []string{"/d", "/d/e"} {
+				if _, err := c.v.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := patternedPayload(9000, 3)
+			fh := a.onVolume(c, "/d/e/log.txt", body)
+			old := a.helper()
+			dies := func() error {
+				old.onCall.Store(nil)
+				again := old.die()
+				time.AfterFunc(500*time.Millisecond, again)
+				return io.EOF
+			}
+			switch op {
+			case "away":
+				_ = dies()
+			case "resolve": // asked for when the number of the folder in the list is of no use
+				first := func(now string) error {
+					if now == "resolve" {
+						return dies()
+					}
+					if now == "lookup" {
+						return syscall.ENOENT
+					}
+					return nil
+				}
+				old.onCall.Store(&first)
+			default:
+				old.at(op, 1, dies)
+			}
+			if st := c.writeOnceAt(fh, uint64(len(body)), oneLine); st != stOK {
+				t.Errorf("the line: %d", st)
+			}
+			if got := a.volume("d/e/log.txt"); !bytes.Equal(got, append(body, oneLine...)) {
+				t.Errorf("the server has %d bytes after the line", len(got))
+			}
+			a.closed()
+		})
+	}
 }

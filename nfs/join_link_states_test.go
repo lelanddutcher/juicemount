@@ -1,0 +1,341 @@
+package nfs
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/metadata"
+)
+
+// Three states of a save that came together from different changes, and what can happen
+// to it next. In each case the server has at the end what the last save has, a
+// teammate's version stays, and nothing is hidden or lost.
+//
+//	an upload that a WRITE stopped
+//	a call that ended with a dead link, whose outcome nobody knows
+//	a write inside a file of the server that is under way
+
+var nextEvents = []string{"kill", "quit", "offline", "save by rename", "save in place", "rename", "delete", "a teammate's save"}
+
+const (
+	stateName = "clip.mov"
+	otherName = "clip final.mov"
+)
+
+// whole checks what the state left when nothing came after it: body on the server, or, when
+// the app was killed, set aside on this Mac beside a whole older version.
+func (a *offlineApp) whole(killed bool, body []byte, older ...[]byte) {
+	a.t.Helper()
+	untilTrue(a.t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+	names, read := a.server()
+	got := read(stateName)
+	if bytes.Equal(got, body) {
+		a.ends(map[string][]byte{stateName: body})
+		return
+	}
+	if !killed {
+		a.t.Fatalf("the server has %d bytes in %q, want %d; %s", len(got), names, len(body), a.rows())
+	}
+	if !slices.ContainsFunc(older, func(v []byte) bool { return bytes.Equal(v, got) }) {
+		a.t.Errorf("the server has %d bytes, which is no whole version", len(got))
+	}
+	rows, err := a.spool.Meta().ListAll()
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	for _, r := range rows {
+		if kept, err := os.ReadFile(r.SpoolFile); err == nil && r.DrainState == metadata.DrainFailed && bytes.Equal(kept, body) {
+			return
+		}
+	}
+	a.t.Errorf("the save is gone; %s", a.rows())
+}
+
+// next lets event happen and checks the end. body is what the program saved, older what
+// the server can have had before. offline: the link is dead and the app knows it.
+func (a *offlineApp) next(event string, offline bool, body []byte, older ...[]byte) {
+	a.t.Helper()
+	again, theirs := patternedPayload(5000, 8), patternedPayload(6000, 7)
+	back := func() {
+		if offline {
+			a.linkComesBack()
+		}
+	}
+	must := func(ok bool) {
+		a.t.Helper()
+		if !ok {
+			a.t.Fatalf("%s failed:\n%s", event, strings.Join(a.c.log[max(0, len(a.c.log)-12):], "\n"))
+		}
+	}
+	a.c.log = nil
+	switch event {
+	case "kill", "quit":
+		if event == "kill" {
+			a.kill()
+		} else {
+			a.restart()
+		}
+		a.asks()
+		back()
+		a.whole(event == "kill", body, older...)
+	case "offline":
+		if !offline {
+			a.offline()
+			time.Sleep(50 * time.Millisecond)
+			a.online()
+		} else {
+			back()
+			a.offline() // once more, before all is sent
+			time.Sleep(50 * time.Millisecond)
+			a.online()
+		}
+		a.whole(false, body)
+	case "save by rename":
+		must(a.c.save("/x.tmp", again) && a.c.rename("/x.tmp", "/"+stateName))
+		back()
+		a.whole(false, again)
+	case "save in place":
+		_, fh := a.c.lookup("/" + stateName)
+		must(fh != nil && a.c.cut(fh) && a.c.fill(fh, again))
+		back()
+		a.whole(false, again)
+	case "rename":
+		must(a.c.rename("/"+stateName, "/"+otherName))
+		back()
+		a.ends(map[string][]byte{otherName: body})
+	case "delete":
+		if offline { // the server can have a version of it, and nobody can ask
+			if st := a.c.remove("/" + stateName); st != stNxio {
+				a.t.Fatalf("the delete without a link: %d, want %d", st, stNxio)
+			}
+			back()
+		}
+		if st := a.c.remove("/" + stateName); st != stOK {
+			a.t.Fatalf("the delete: %d", st)
+		}
+		a.ends(nil)
+	case "a teammate's save":
+		if offline {
+			a.behindTheLink(func() error { a.teammate(stateName, theirs); return nil })
+		} else {
+			a.teammate(stateName, theirs)
+		}
+		back()
+		a.beside(stateName, theirs, body)
+	}
+	if failed := a.failedRows(); failed != "" && event != "kill" {
+		a.t.Error("failed saves: " + failed)
+	}
+}
+
+// firstPart saves body at stateName, over old when there is one.
+func (a *offlineApp) firstPart(old, body []byte) (fh []byte) {
+	a.t.Helper()
+	if old != nil {
+		a.onServer("/"+stateName, old)
+		a.known(stateName)
+	}
+	a.quick("the first part", func() bool {
+		ok := a.c.save("/"+stateName, body)
+		_, fh = a.c.lookup("/" + stateName)
+		return ok && fh != nil
+	})
+	return fh
+}
+
+// A WRITE stops the upload of its own save, and the next thing comes before the upload
+// begins again.
+func TestWhatComesAfterAStoppedUpload(t *testing.T) {
+	first, rest, old := patternedPayload(3<<20, 1), patternedPayload(400<<10, 2), patternedPayload(200<<10, 3)
+	whole := append(slices.Clone(first), rest...)
+	for _, event := range nextEvents {
+		for _, step := range []string{"send", "naming", "named"} {
+			for _, over := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/over %v", event, step, over), func(t *testing.T) {
+					soonLooksForStages(t)
+					noUploadSteps(t)
+					askingApps(t, func(t *testing.T, a *offlineApp) {
+						older := [][]byte{first, nil}
+						var fh []byte
+						if over {
+							older = append(older, old)
+							fh = a.firstPart(old, first)
+						} else {
+							fh = a.firstPart(nil, first)
+						}
+						c, ok := a.dial(), false
+						_, done := a.atStep(stateName, step, func() {
+							_, _, ok = c.writeAt(fh, len(first), rest)
+							ok = ok && c.commit(fh) == stOK
+						})
+						a.untilStep(done)
+						if !ok {
+							t.Fatal("the WRITE failed\n" + strings.Join(c.log, "\n"))
+						}
+						a.next(event, false, whole, older...)
+						if event != "kill" {
+							a.noneKept()
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// The link dies while the server gives an upload its name, and nobody knows whether it
+// did. Offline the next thing comes.
+func TestWhatComesAfterACallWithoutAnAnswer(t *testing.T) {
+	body, old := patternedPayload(3<<20, 1), patternedPayload(200<<10, 3)
+	for _, event := range nextEvents {
+		for _, over := range []bool{false, true} {
+			for _, did := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/over %v/the server did it %v", event, over, did), func(t *testing.T) {
+					soonLooksForStages(t)
+					noUploadSteps(t)
+					askingApps(t, func(t *testing.T, a *offlineApp) {
+						older := [][]byte{nil}
+						if over {
+							older = append(older, old)
+							a.firstPart(old, body)
+						} else {
+							a.firstPart(nil, body)
+						}
+						_, done := a.atStep(stateName, "naming", func() { a.linkDies(did) })
+						a.untilStep(done)
+						untilTrue(t, "the app is offline", pin.IsOffline)
+						time.Sleep(200 * time.Millisecond) // the call ends
+						a.didIt.Store(false)               // nothing after it reaches the server
+						a.next(event, true, body, older...)
+						if event != "kill" {
+							a.noneKept()
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// At the engine without a mount a program changes the middle of a file on the server. The
+// helper has the bytes, or has not yet flushed them, and something else happens. A file that took the
+// name never gets a byte of it.
+func TestWhatComesDuringAWriteInPlace(t *testing.T) {
+	old, line := patternedPayload(300<<10, 1), patternedPayload(64<<10, 9)
+	changed := slices.Clone(old)
+	copy(changed[100<<10:], line)
+	for _, event := range nextEvents {
+		for _, op := range []string{"write", "fsync"} {
+			t.Run(event+"/"+op, func(t *testing.T) {
+				a := startOfflineDirectApp(t)
+				a.asks()
+				a.onServer("/"+stateName, old)
+				a.known(stateName)
+				_, fh := a.c.lookup("/" + stateName)
+				again := patternedPayload(5000, 8)
+				if event == "save by rename" {
+					if !a.c.save("/x.tmp", again) {
+						t.Fatal(a.c.log)
+					}
+				}
+				at, goOn := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				hook := func(now string) {
+					if now == op {
+						once.Do(func() { close(at); <-goOn })
+					}
+				}
+				a.onBytes.Store(&hook)
+				w := a.dial()
+				var status atomic.Uint32
+				wrote := make(chan struct{})
+				go func() { defer close(wrote); status.Store(w.writeOnceAt(fh, 100<<10, line)) }()
+				<-at
+				release := sync.OnceFunc(func() { close(goOn) })
+				defer release()
+				time.AfterFunc(400*time.Millisecond, release)
+				a.c.log = nil
+				must := func(ok bool) {
+					t.Helper()
+					if !ok {
+						t.Fatalf("%s failed:\n%s", event, strings.Join(a.c.log, "\n"))
+					}
+				}
+				sendsAgain := func() { // macOS sends a WRITE without an answer again
+					t.Helper()
+					_, fh := a.c.lookup("/" + stateName)
+					if st := a.c.writeOnceAt(fh, 100<<10, line); st != stOK {
+						t.Fatalf("the WRITE again: %d", st)
+					}
+				}
+				switch event {
+				case "kill", "quit":
+					if event == "kill" {
+						a.kill()
+					} else {
+						a.restart()
+					}
+					a.asks()
+					<-wrote
+					if status.Load() != stOK {
+						sendsAgain()
+					}
+					a.ends(map[string][]byte{stateName: changed})
+				case "offline":
+					a.linkDies(op == "fsync")
+					<-wrote
+					a.linkComesBack()
+					if status.Load() != stOK {
+						sendsAgain()
+					}
+					a.ends(map[string][]byte{stateName: changed})
+				case "save by rename":
+					must(a.c.rename("/x.tmp", "/"+stateName))
+					<-wrote
+					a.ends(map[string][]byte{stateName: again})
+				case "save in place":
+					c := a.dial()
+					_, same := c.lookup("/" + stateName)
+					must(c.cut(same) && c.fill(same, again))
+					<-wrote
+					a.ends(map[string][]byte{stateName: again})
+				case "rename":
+					must(a.c.rename("/"+stateName, "/"+otherName))
+					<-wrote
+					want := changed
+					if status.Load() != stOK {
+						want = nil
+						for _, v := range [][]byte{old, changed} {
+							if got, _ := a.cl.fileBytes(otherName); bytes.Equal(got, v) {
+								want = v
+							}
+						}
+					}
+					a.ends(map[string][]byte{otherName: want})
+				case "delete":
+					must(a.c.remove("/"+stateName) == stOK)
+					<-wrote
+					a.ends(nil)
+				case "a teammate's save":
+					theirs := patternedPayload(320<<10, 7)
+					a.teammate(stateName, theirs)
+					<-wrote
+					a.ends(map[string][]byte{stateName: theirs})
+				}
+				t.Logf("the WRITE: %d", status.Load())
+				if failed := a.failedRows(); failed != "" {
+					t.Error("failed saves: " + failed)
+				}
+				a.noneKept()
+			})
+		}
+	}
+}
