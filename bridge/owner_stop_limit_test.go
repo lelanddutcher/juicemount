@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"os"
@@ -59,6 +60,28 @@ func TestAllQuestionsToASilentOwnerShareOneLimit(t *testing.T) {
 	}
 	if ownerStop.silent != nil {
 		t.Fatal("an owner that is gone at once counts as one that had its time")
+	}
+}
+
+// notDoneYet is a context whose limit has passed and that does not say so yet.
+type notDoneYet struct {
+	context.Context
+	until time.Time
+}
+
+func (c notDoneYet) Deadline() (time.Time, bool) { return c.until, true }
+
+func TestTheConnectionCanEndBeforeItsContext(t *testing.T) {
+	t.Cleanup(func() { ownerStop.silent = nil })
+	for _, c := range []struct {
+		left   time.Duration
+		silent bool
+	}{{-time.Millisecond, true}, {time.Minute, false}} {
+		beginOwnerStop()
+		noteOwnerSilent(notDoneYet{context.Background(), time.Now().Add(c.left)}, os.ErrDeadlineExceeded)
+		if got := ownerStop.silent != nil; got != c.silent {
+			t.Errorf("%v before the limit: counts as silent %v, want %v", c.left, got, c.silent)
+		}
 	}
 }
 
