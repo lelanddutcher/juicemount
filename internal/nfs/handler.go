@@ -70,8 +70,9 @@ type UnixChange interface {
 // CachingHandler represents the optional caching work that a user may wish to over-ride with
 // their own implementations, but which can be otherwise provided through defaults.
 type CachingHandler interface {
+	// VerifierFor is a hash of a folder list: another list, another verifier.
 	VerifierFor(path string, contents []fs.FileInfo) uint64
 
-	// fs.FileInfo needs to be sorted by Name(), nil in case of a cache-miss
-	DataForVerifier(path string, verifier uint64) []fs.FileInfo
+	// DirLists is where the handler keeps its folder lists. Always the same one.
+	DirLists() *DirLists
 }

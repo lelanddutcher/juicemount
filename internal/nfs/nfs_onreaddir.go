@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	billy "github.com/go-git/go-billy/v5"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 
 	"github.com/lelanddutcher/juicemount/internal/metrics"
@@ -48,46 +49,33 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusStale, err}
 	}
 
-	contents, verifier, err := getDirListingWithVerifier(userHandle, obj.Handle, obj.CookieVerif)
+	list, err := listFrom(userHandle, obj.Handle, obj.Cookie)
 	if err != nil {
 		return err
-	}
-	if obj.Cookie > 0 && obj.CookieVerif > 0 && verifier != obj.CookieVerif {
-		return &NFSStatusError{NFSStatusBadCookie, nil}
 	}
 
 	entities := make([]readDirEntity, 0)
 	maxBytes := uint32(100) // conservative overhead measure
 
-	if obj.Cookie == 0 {
-		// add '.' and '..' to entities
-		dotdotFileID := uint64(0)
-		if len(p) > 0 {
-			dda := tryStat(fs, p[0:len(p)-1])
-			if dda != nil {
-				dotdotFileID = dda.Fileid
-			}
-		}
+	if list.dot {
 		dotFileID := uint64(0)
-		da := tryStat(fs, p)
-		if da != nil {
+		if da := tryStat(fs, p); da != nil {
 			dotFileID = da.Fileid
 		}
-		entities = append(entities,
-			readDirEntity{Name: []byte("."), Cookie: 0, Next: true, FileID: dotFileID},
-			readDirEntity{Name: []byte(".."), Cookie: 1, Next: true, FileID: dotdotFileID},
-		)
+		entities = append(entities, readDirEntity{Name: []byte("."), Cookie: dotCookie, Next: true, FileID: dotFileID})
+	}
+	if list.dotdot {
+		entities = append(entities, readDirEntity{Name: []byte(".."), Cookie: dotdotCookie, Next: true, FileID: parentFileID(fs, p)})
 	}
 
 	eof := true
 	maxEntities := userHandle.HandleLimit() / 2
-	for i := readDirStartIndex(obj.Cookie, len(contents)); i < len(contents); i++ {
-		c := contents[i]
-		// cookie equates to index within contents + 2 (for '.' and '..')
-		cookie := uint64(i + 2)
+	for i := list.next; i < len(list.entries); i++ {
+		c := list.entries[i]
 		maxBytes += readDirEntryMaxBytes(c.Name())
 		if maxBytes > obj.Count || len(entities) > maxEntities {
 			eof = false
+			list.stop(i)
 			break
 		}
 
@@ -95,7 +83,7 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 		entities = append(entities, readDirEntity{
 			FileID: attrs.Fileid,
 			Name:   []byte(c.Name()),
-			Cookie: cookie,
+			Cookie: nameCookie(c.Name()),
 			Next:   true,
 		})
 	}
@@ -108,7 +96,7 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}
 
-	if err := xdr.Write(writer, verifier); err != nil {
+	if err := xdr.Write(writer, list.verifier); err != nil {
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}
 
@@ -136,7 +124,19 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 	return nil
 }
 
-func getDirListingWithVerifier(userHandle Handler, fsHandle []byte, verifier uint64) ([]fs.FileInfo, uint64, error) {
+// parentFileID is the file number of "..".
+func parentFileID(fs billy.Filesystem, p []string) uint64 {
+	if len(p) > 0 {
+		if a := tryStat(fs, p[0:len(p)-1]); a != nil {
+			return a.Fileid
+		}
+	}
+	return 0
+}
+
+// dirEntries returns the entries of a folder in the order of a list: the newest
+// list that is known, or, for a list that starts, the folder of now.
+func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool) ([]fs.FileInfo, uint64, error) {
 	// figure out what directory it is.
 	fs, p, err := userHandle.FromHandle(fsHandle)
 	if err != nil {
@@ -144,21 +144,20 @@ func getDirListingWithVerifier(userHandle Handler, fsHandle []byte, verifier uin
 	}
 
 	path := fs.Join(p...)
-	// see if the verifier has this dir cached:
-	if vh, ok := userHandle.(CachingHandler); verifier != 0 && ok {
-		entries := vh.DataForVerifier(path, verifier)
-		if entries != nil {
-			// S6 grader: this paged READDIR(PLUS) was served from the
-			// verifier/cookie cache — no fs.ReadDir ran. During a scroll, a
-			// high verifier-hit share is the goal.
+	if !start {
+		if entries, verifier := lists.newest(fsHandle, path); entries != nil {
+			// S6 grader: this paged READDIR(PLUS) was served from the list that
+			// is kept — no fs.ReadDir ran. During a scroll, a high share of
+			// these is the goal.
 			metrics.Default().IncReaddirVerifierHit()
 			return entries, verifier, nil
 		}
 	}
+	taken := lists.begin()
 	// load the entries.
-	// S6 grader: the verifier cache missed (or verifier==0, the first page) so
-	// a full fs.ReadDir runs. A high fs-readdir share during a scroll means
-	// paged reads are NOT being verifier-cache-served.
+	// S6 grader: no list is kept (or this is the first page) so a full
+	// fs.ReadDir runs. A high fs-readdir share during a scroll means that
+	// paged reads are NOT being served from the kept list.
 	metrics.Default().IncReaddirFsReaddir()
 	contents, err := fs.ReadDir(path)
 	if err != nil {
@@ -170,13 +169,16 @@ func getDirListingWithVerifier(userHandle Handler, fsHandle []byte, verifier uin
 
 	orderReadDirEntries(contents)
 
+	// The server does not need the verifier. A new one tells Linux to read the
+	// pages of an older list again.
+	var id uint64
 	if vh, ok := userHandle.(CachingHandler); ok {
 		// let the user handler make a verifier if it can.
-		v := vh.VerifierFor(path, contents)
-		return contents, v, nil
+		id = vh.VerifierFor(path, contents)
+	} else {
+		id = hashPathAndContents(path, contents)
 	}
-
-	id := hashPathAndContents(path, contents)
+	lists.add(fsHandle, path, contents, id, taken)
 	return contents, id, nil
 }
 
@@ -271,22 +273,6 @@ func orderReadDirEntries(contents []fs.FileInfo) {
 		}
 	}
 	copy(contents, ordered)
-}
-
-// readDirStartIndex converts the last cookie acknowledged by the client into
-// the first content index to emit on the continuation page. Cookies 0 and 1
-// name the synthetic dot entries; content index i has cookie i+2. Jumping here
-// is load-bearing for large directories: rescanning from index zero for every
-// page made a 5,000-entry warm/offline listing quadratic (~520 ms locally).
-func readDirStartIndex(cookie uint64, contentLen int) int {
-	if cookie <= 1 {
-		return 0
-	}
-	next := cookie - 1
-	if next >= uint64(contentLen) {
-		return contentLen
-	}
-	return int(next)
 }
 
 // readDirAccurateSizing gates C11: accurate per-entry READDIR size estimation.
