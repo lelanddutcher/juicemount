@@ -110,6 +110,9 @@ func (l *lab) killServer(down time.Duration) (answer, read time.Duration) {
 	<-l.exited
 	l.worstExit = max(l.worstExit, time.Since(begin)) // how long the killed process took to end
 	time.Sleep(down)
+	if l.arm == "fuse" {
+		l.dropFuse()
+	}
 	l.launch(serverOpts{})
 	// A dead mount answers with an error at once and for ever: give up after 60 s.
 	limit := begin.Add(down + 60*time.Second)
@@ -125,6 +128,20 @@ func (l *lab) killServer(down time.Duration) (answer, read time.Duration) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	return answer, time.Since(begin)
+}
+
+// dropFuse takes away the mount that a killed server left, with its process. In the app
+// the helper does it; the server alone does not start beside it.
+func (l *lab) dropFuse() {
+	eachProcess(func(pid, _ int, _, exe string) {
+		if exe == binDir+"/juicefs" {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	for _, m := range fuseMounts() {
+		_ = unix.Unmount(m, unix.MNT_DETACH)
+	}
+	must(errors.Join(os.RemoveAll(state+"/fuse.generations"), os.RemoveAll(state+"/fuse.generations.anchor")), "take the old mount away")
 }
 
 // copySizes are the sizes of a copy of n files, 4 KB to `largest`: mostly small

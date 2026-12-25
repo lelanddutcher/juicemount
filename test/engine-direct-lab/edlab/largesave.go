@@ -624,6 +624,9 @@ func caseLargeKill(l *lab, r *result) {
 				}
 			})
 			<-ended
+			if l.arm == "fuse" {
+				l.dropFuse()
+			}
 			l.start(serverOpts{})
 			time.Sleep(8 * time.Second)
 			_ = l.drained(4*bare + 2*time.Minute)
