@@ -197,7 +197,7 @@ func runCase(args []string) int {
 	fs.BoolVar(&o.trace, "trace", false, "renamekinds: print each rename, and wait -settle after it")
 	fs.DurationVar(&o.hangLimit, "hang-limit", retryWindow, "the longest one call may take")
 	fs.IntVar(&o.spoolGB, "spool-gb", 1, "spool: the write buffer; with 3 the file fits, and the case must pass")
-	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10)")
+	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10); largesave: small files that wait when each save begins")
 	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state; offlinemove: kill the app during each cut and start it without a link")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read; reopen: the pause (31s)")
 	fs.BoolVar(&o.peer, "peer", false, "offlinemove: a teammate saves when the link is back; run `edlab peer` in the client of the other arm")

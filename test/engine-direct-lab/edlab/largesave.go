@@ -26,6 +26,8 @@ import (
 // largesave: each round saves one file in one of largeWays, while a teammate looks at its
 // name every 100 ms and another program saves a small file every second. With -seconds N
 // the old file is new too: its bytes came N/10 s after its name, just before the save.
+// With -files N, N small files wait for their upload when a save begins (use it with a room
+// in which the save fits: -env JM_SPOOL_SIZE_MB=240).
 // largekill: the server is killed at a random moment of such a save.
 // largecut: the link is dead for -seconds in the middle of such a save.
 
@@ -414,6 +416,9 @@ func caseLargeSave(l *lab, r *result) {
 		if way == "second" {
 			k.allow(content(uint64(len(w.name))+77, len(w.body)-3*mib-5))
 		}
+		if l.files > 0 {
+			must(l.backlog(i), "the small files before the save")
+		}
 		began := time.Now()
 		if err := largeWays[way](w); err != nil {
 			failed = append(failed, fmt.Sprintf("%s: %v", w.name, err))
@@ -431,6 +436,12 @@ func caseLargeSave(l *lab, r *result) {
 		took -= w.pause.Seconds()
 		slowest[way] = max(slowest[way], took)
 		logf("%s: the program %.1f s, on the server after %.1f s, bare %.1f s", w.name, programS, took, bare.Seconds())
+	}
+	if l.files > 0 {
+		missing := l.backlogMissing(2 * time.Minute)
+		r.set("small_files_before_each_save", l.files)
+		r.check("the small files are on the server", missing == 0, "%d are not", missing)
+		r.check("no save is in the app's list", kept(viewSpool()) == "", "%s", kept(viewSpool()))
 	}
 	b.end(r, 10)
 	close(judges)
@@ -458,6 +469,53 @@ func caseLargeSave(l *lab, r *result) {
 			r.check("the time of "+way, slowest[way] <= limit, "%.1f s, the bare link needs %.1f", slowest[way], bare.Seconds())
 		}
 	}
+}
+
+const backlogFile = 10_000 // bytes
+
+// backlog saves -files small files, eight at a time, and waits for no upload.
+func (l *lab) backlog(round int) error {
+	dir := filepath.Join(vol, l.dir, fmt.Sprintf("backlog-%d", round))
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return err
+	}
+	errs := make([]error, 8)
+	var wg sync.WaitGroup
+	for k := range errs {
+		wg.Go(func() {
+			for n := k; n < l.files && errs[k] == nil; n += len(errs) {
+				errs[k] = os.WriteFile(filepath.Join(dir, fmt.Sprintf("%04d.txt", n)), content(uint64(n), backlogFile), 0o644)
+			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// backlogMissing is how many small files of all rounds the server does not have at the end.
+func (l *lab) backlogMissing(limit time.Duration) (missing int) {
+	for end := time.Now().Add(limit); ; time.Sleep(time.Second) {
+		missing = l.rounds * l.files
+		files, _ := filepath.Glob(filepath.Join(mate, l.dir, "backlog-*", "*.txt"))
+		for _, name := range files {
+			if fi, err := os.Stat(name); err == nil && fi.Size() == backlogFile {
+				missing--
+			}
+		}
+		if missing == 0 || time.Now().After(end) {
+			return missing
+		}
+	}
+}
+
+// kept names the saves that the app has set aside.
+func kept(v spoolView) (names string) {
+	for _, e := range v.Entries {
+		if e.State == "failed" {
+			names += e.Path + ": " + e.Error + "; "
+		}
+	}
+	return names
 }
 
 // bareLink is how long JuiceFS itself needs for as many bytes.
