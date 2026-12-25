@@ -165,6 +165,9 @@
   teammate changed the same file after you did, the teammate's change stays. The
   server has one time for all changes of a file, and it comes from the clock of the
   Mac that made the change. A folder gets its date after the files that go into it.
+- A program that sets the rights of a file is no longer stuck until the link is back.
+  It happened when the link went at the very end of an upload of that file. Now it
+  gets the answer "not available offline" at once.
 - A save after a trip does not wait for thousands of new folders: they go to the server
   beside the uploads, and the folders that a save needs go first.
 - Offline, a delete or a rename no longer takes six seconds when the disk of the Mac

@@ -6798,8 +6798,8 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			}
 		}
 		err = h.store.UpdateMode(rel, mode)
-		var pending *metadata.PendingDrainCompletion
-		if errors.Is(err, metadata.ErrMirrorConflict) || errors.As(err, &pending) {
+		var held *metadata.PendingDrainCompletion // heldUploads has the answer
+		if errors.Is(err, metadata.ErrMirrorConflict) && !errors.As(err, &held) {
 			err = errFUSETimeout
 		}
 		return result, err
